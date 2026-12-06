@@ -73,8 +73,12 @@ pub fn compute_auto_vram_cap_bytes(
             cap = cap.min(max_safe);
         }
     } else if global_mem_bytes > 0 {
-        let max_calibrated = global_mem_bytes.saturating_sub(CALIBRATED_MIN_VRAM_RESERVE_BYTES);
-        cap = cap.min(max_calibrated);
+        // Explicit/calibrated caps (`calibration.json` `safe_cap_mb` or `--vram-cap-gb`) already
+        // include their measured safety margin (`peak_no_evict - 256 MiB`), and Linux DRM `xe`
+        // `zeDeviceGetMemoryProperties` already excludes ~520 MiB of driver-reserved VRAM from
+        // `global_mem_bytes`. Clamp only at `global_mem_bytes` so calibrated caps are not
+        // double-penalized below their validated safe ceiling.
+        cap = cap.min(global_mem_bytes);
     }
     cap.saturating_sub(extra_reserve_bytes)
 }
@@ -319,7 +323,7 @@ pub fn estimate_vram_budget_slots(
     } else {
         0
     };
-    let workspace_bytes = estimate_workspace_bytes(
+    let (workspace_base, pcie_staging_bytes) = estimate_workspace_bytes(
         cfg,
         params,
         [gu_qw_b, gu_sc_b, dn_qw_b, dn_sc_b],
@@ -329,7 +333,8 @@ pub fn estimate_vram_budget_slots(
         n_qsa,
         n_gdn,
         has_ple,
-    ) + extra_ple_hist_bytes;
+    );
+    let workspace_without_pcie = workspace_base + extra_ple_hist_bytes;
 
     let backbone_weights_bytes = n_gdn * gdn_w_per_layer
         + n_qsa * qsa_w_per_layer
@@ -337,17 +342,30 @@ pub fn estimate_vram_budget_slots(
         + lm_bytes
         + dhc_bytes
         + ple_gpu_bytes;
-    let fixed_vram_bytes = backbone_weights_bytes
+    let fixed_without_pcie = backbone_weights_bytes
         + gdn_state_bytes
         + kv_vram_bytes
         + idx_cache_bytes
-        + workspace_bytes;
+        + workspace_without_pcie;
     let expert_slot_bytes_all_layers = n_layers * expert_bytes;
-    let recommended_hot_cap = if params.effective_vram_cap_bytes > fixed_vram_bytes {
-        let avail = params.effective_vram_cap_bytes - fixed_vram_bytes;
-        (avail / expert_slot_bytes_all_layers.max(1)).min(num_experts)
+    let all_experts_bytes = num_experts.saturating_mul(expert_slot_bytes_all_layers);
+
+    // When all experts fit in VRAM, `loader/mod.rs` skips PCIe cold-expert staging buffers.
+    let (workspace_bytes, fixed_vram_bytes, recommended_hot_cap) = if params
+        .effective_vram_cap_bytes
+        >= fixed_without_pcie.saturating_add(all_experts_bytes)
+    {
+        (workspace_without_pcie, fixed_without_pcie, num_experts)
     } else {
-        0
+        let ws_total = workspace_without_pcie + pcie_staging_bytes;
+        let fixed_total = fixed_without_pcie + pcie_staging_bytes;
+        let hot_cap = if params.effective_vram_cap_bytes > fixed_total {
+            let avail = params.effective_vram_cap_bytes - fixed_total;
+            (avail / expert_slot_bytes_all_layers.max(1)).min(num_experts)
+        } else {
+            0
+        };
+        (ws_total, fixed_total, hot_cap)
     };
 
     Ok(VramBudgetEstimate {
@@ -373,7 +391,7 @@ fn estimate_workspace_bytes(
     n_qsa: usize,
     n_gdn: usize,
     has_ple: bool,
-) -> usize {
+) -> (usize, usize) {
     let (h, inter) = (cfg.hidden_size as usize, cfg.moe_intermediate_size as usize);
     let (hd, q_dim, qkv_dim) = (
         cfg.head_dim as usize,
@@ -442,11 +460,11 @@ fn estimate_workspace_bytes(
         + align_arena(m * (cfg.num_experts as usize) * 4)
         + align_arena(SIZEOF_ROUTED_PACK)
         + align_arena(SIZEOF_DISPATCH_PACK)
-        + align_arena(MAX_PCIE_MISSES * expert_parts[0])
+        + 2 * align_arena(MAX_VERIFY_M * 64 * 4);
+    let pcie_staging_bytes = align_arena(MAX_PCIE_MISSES * expert_parts[0])
         + align_arena(MAX_PCIE_MISSES * expert_parts[1])
         + align_arena(MAX_PCIE_MISSES * expert_parts[2])
-        + align_arena(MAX_PCIE_MISSES * expert_parts[3])
-        + 2 * align_arena(MAX_VERIFY_M * 64 * 4);
+        + align_arena(MAX_PCIE_MISSES * expert_parts[3]);
 
     ws += align_arena(active_vocab * 4) + align_arena(active_vocab * 2) + 2 * align_arena(4);
 
@@ -463,20 +481,18 @@ fn estimate_workspace_bytes(
         ws += align_arena(n_qsa * MAX_VERIFY_M * idx_hd * 4)
             + align_arena(n_qsa * MAX_VERIFY_M * (idx_h + 1) * idx_hd * 2);
     }
+    // Actual lazy `VerifyWorkspace` logits + top-k + aux hidden buffers (`verify_ws.rs`).
     ws += align_arena(MAX_VERIFY_M * active_vocab * 2)
-        + align_arena(MAX_VERIFY_M * active_vocab * 4)
-        + align_arena(MAX_VERIFY_M * active_vocab * 6);
+        + align_arena(MAX_VERIFY_M * EAGLE3_MAX_AUX_LAYERS * h * 2);
     ws += align_arena(SIZEOF_PREFILL_MOE_META)
         + align_arena(SIZEOF_MOE_BATCH_META)
         + align_arena(SIZEOF_PREFILL_ROUTED_PACK)
         + align_arena(SIZEOF_BATCH_ROUTED_PACK)
-        + align_arena(SIZEOF_DEVICE_HOT_BATCH_META)
-        + align_arena(m * EAGLE3_MAX_AUX_LAYERS * h * 2)
-        + align_arena(m * 3 * h * 2);
+        + align_arena(SIZEOF_DEVICE_HOT_BATCH_META);
     if n_layers >= 16 {
-        ws += 32 * 1024 * 1024;
+        ws += 8 * VRAM_MIB;
     }
-    ws
+    (ws, pcie_staging_bytes)
 }
 
 /// Plans per-layer hot expert capacities using empirical counts or the 48-layer R60 prior.
@@ -736,5 +752,49 @@ mod tests {
             est_nv.backbone_weights_bytes - est_w4.backbone_weights_bytes,
             expected_lm_delta,
         );
+    }
+
+    #[test]
+    fn qwen4_35b_a3b_w3gu_w4dn_fits_full_resident_with_embedded_mtp_on_calibrated_a770() {
+        let mut cfg = ModelConfig::qwen4_35b_a3b();
+        cfg.normalize_active_vocab();
+        // Calibrated A770 safe cap (15,744 MiB) minus tight Qwen4 MTP reserve (~426 MiB).
+        let mtp_reserve = 426 * VRAM_MIB;
+        let effective_cap = 15_744 * VRAM_MIB - mtp_reserve;
+        let params = VramBudgetParams {
+            max_ctx: 8_192,
+            lm_head_quant: WeightQuant::Q8G128,
+            has_dynamic_hc: true,
+            dhc_quant: WeightQuant::W4A16G128,
+            dhc_lowrank: 256,
+            dhc_up_k_pad: 256,
+            real_ple_mode: true,
+            ple_proj_quant: WeightQuant::W4A16G128,
+            host_sparse_kv: false,
+            effective_vram_cap_bytes: effective_cap,
+            gu_dtype: TensorDType::W3A16G64,
+            dn_dtype: TensorDType::W4A16G128,
+        };
+        let est = estimate_vram_budget(&cfg, &params).unwrap();
+        assert_eq!(
+            est.recommended_hot_cap, 256,
+            "Qwen4-35B-A3B W3_GU_W4_DN + Q8 lm_head + embedded MTP must fit 256/256 full-resident under 15.375 GiB"
+        );
+        assert!(
+            est.fixed_vram_bytes + 256 * est.expert_slot_bytes_all_layers <= effective_cap,
+            "budget total exceeded effective cap"
+        );
+
+        // Linux `xe` reports ~15,864 MiB `global_mem_bytes` on 16 GiB Arc A770 after driver reserve;
+        // calibrated `15,744 MiB` (`15.375 GiB`) must not be double-clamped below `safe_cap_mb`.
+        let xe_reported_vram = 15_864 * VRAM_MIB;
+        let resolved = compute_auto_vram_cap_bytes(
+            xe_reported_vram,
+            xe_reported_vram,
+            DEFAULT_VRAM_HEADROOM_BYTES,
+            15_744 * VRAM_MIB,
+            mtp_reserve,
+        );
+        assert_eq!(resolved, effective_cap);
     }
 }

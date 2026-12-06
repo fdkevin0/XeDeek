@@ -496,7 +496,8 @@ pub fn load_flash_next_model(
         + d_kv_page_table.len()
         + extra_pt_bytes
         + batch_scratch_bytes) as u64;
-    let pcie_miss_cap = opts.pcie_miss_cap;
+    let all_resident = layer_hot_caps.iter().all(|&c| (c as usize) >= num_experts);
+    let pcie_miss_cap = if all_resident { 0 } else { opts.pcie_miss_cap };
     let (workspace_arena, ws) = alloc_workspace(
         &cfg,
         &ctx,
