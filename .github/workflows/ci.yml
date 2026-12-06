@@ -18,7 +18,7 @@ concurrency:
 jobs:
   changes:
     name: Detect Changed Paths
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
       pull-requests: read
@@ -93,7 +93,7 @@ jobs:
 
   hygiene:
     name: Hygiene, Shell, TOML, Docs, Typos & Workflows
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -120,7 +120,7 @@ jobs:
 
   kernels:
     name: Kernel Format, ESIMD Lint & ABI Parity
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     needs: [changes]
     if: needs.changes.outputs.kernels == 'true' || needs.changes.outputs.rust == 'true'
     steps:
@@ -136,7 +136,7 @@ jobs:
 
   python:
     name: Python Format, Lint & Unit Tests
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     needs: [changes]
     if: needs.changes.outputs.python == 'true' || needs.changes.outputs.rust == 'true'
     steps:
@@ -161,7 +161,7 @@ jobs:
 
   rust-check:
     name: Rust Format, Clippy, Architecture & Docs
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     env:
@@ -199,7 +199,7 @@ jobs:
 
   rust-test:
     name: Rust Offline Tests (nextest + doctests)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     env:
@@ -233,7 +233,7 @@ jobs:
 
   rust-supply-chain:
     name: Rust Supply Chain & MSRV (1.95.0)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     steps:
@@ -267,7 +267,7 @@ jobs:
 
   ci-gate:
     name: CI Gate
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     if: always()
     needs: [changes, hygiene, kernels, python, rust-check, rust-test, rust-supply-chain]
     steps:
