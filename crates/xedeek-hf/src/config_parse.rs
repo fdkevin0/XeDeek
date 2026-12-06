@@ -13,6 +13,7 @@ use std::time::UNIX_EPOCH;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use xedeek_core::quant::w3a16::W3A16G64Spec;
 use xedeek_core::quant::w4a16::W4A16G128Spec;
 use xedeek_core::{
     AttnGateType, DFlash2Config, ModelConfig, ModelFamily, TensorDType, EAGLE3_MAX_AUX_LAYERS,
@@ -1702,16 +1703,39 @@ fn detect_dflash_layer_prefix(loader: &SafetensorsLoader) -> String {
     "layers.".to_owned()
 }
 
+const DEFAULT_QWEN4_MTP_PRUNED_VOCAB: u32 = 32_768;
+
 fn estimate_qwen4_mtp_vram(cfg: &ModelConfig) -> u64 {
-    let e = u64::from(cfg.num_experts);
-    let h = u64::from(cfg.hidden_size);
-    let inter = u64::from(cfg.moe_intermediate_size);
-    let v = u64::from(cfg.active_lm_head_vocab.max(32_768));
-    // W3_GU (~0.41 B/elem) + W4_DN (~0.53 B/elem) + pruned W4 LM head + 1-layer QSA KV + scratch
-    let gu = (e * 2 * inter * h * 45) / 100;
-    let dn = (e * h * inter * 55) / 100;
-    let lm = (v * h * 55) / 100;
-    gu + dn + lm + 256 * 1024 * 1024
+    let e = cfg.num_experts as usize;
+    let h = cfg.hidden_size as usize;
+    let inter = cfg.moe_intermediate_size as usize;
+    // `mtp_loader.rs` always prunes the MTP draft LM head to `DEFAULT_QWEN4_MTP_PRUNED_VOCAB`
+    // (`32768`, aligned down to a multiple of 64) when the target vocabulary is larger.
+    let v = (cfg.vocab_size.max(cfg.active_lm_head_vocab) as usize)
+        .min(DEFAULT_QWEN4_MTP_PRUNED_VOCAB as usize)
+        .max(64);
+    let gu =
+        e * (W3A16G64Spec::qweights_bytes(2 * inter, h) + W3A16G64Spec::scales_bytes(2 * inter, h));
+    let dn = e * W4A16G128Spec::total_weight_bytes(h, inter);
+    let lm = W4A16G128Spec::total_weight_bytes(v, h);
+    let fc = 2 * W4A16G128Spec::total_weight_bytes(h, h);
+    let q_dim = cfg.q_dim() as usize;
+    let qkv_dim = cfg.qkv_dim() as usize;
+    let qsa = W4A16G128Spec::total_weight_bytes(qkv_dim, h)
+        + W4A16G128Spec::total_weight_bytes(q_dim, h)
+        + W4A16G128Spec::total_weight_bytes(h, q_dim);
+    let shared_inter = cfg.shared_inter as usize;
+    let shared = if shared_inter > 0 {
+        W4A16G128Spec::total_weight_bytes(2 * shared_inter, h)
+            + W4A16G128Spec::total_weight_bytes(h, shared_inter)
+            + h * 2
+    } else {
+        0
+    };
+    let router = e * h * 2 + e * 4;
+    // Covers 3x W4 DHC (~6.5 MiB), 1-layer Q8_0 QSA KV up to 16K (~17 MiB), scratch (~2 MiB), and arena slack.
+    let dhc_kv_scratch = 32 * 1024 * 1024;
+    (gu + dn + lm + fc + qsa + shared + router + dhc_kv_scratch) as u64
 }
 
 const DEFAULT_DFLASH2_PRUNED_VOCAB: u32 = 32_768;
@@ -1905,4 +1929,26 @@ pub(crate) fn opt_f64(val: &Value, key: &str) -> Option<f64> {
 
 pub(crate) fn opt_bool(val: &Value, key: &str) -> Option<bool> {
     val.get(key).and_then(Value::as_bool)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::estimate_qwen4_mtp_vram;
+    use xedeek_core::ModelConfig;
+
+    #[test]
+    fn estimate_qwen4_mtp_vram_uses_pruned_vocab_and_exact_quant_specs() {
+        const MIB: u64 = 1024 * 1024;
+        let mut cfg = ModelConfig::qwen4_35b_a3b();
+        cfg.normalize_active_vocab();
+        assert_eq!(cfg.active_lm_head_vocab, 248_320);
+
+        let reserve = estimate_qwen4_mtp_vram(&cfg);
+        // Actual Qwen4-35B-A3B MTP footprint is ~410 MiB (8K KV) to ~419 MiB (16K KV).
+        assert!(
+            (415 * MIB..=440 * MIB).contains(&reserve),
+            "expected tight MTP reserve in 415..=440 MiB, got {} MiB",
+            reserve / MIB
+        );
+    }
 }

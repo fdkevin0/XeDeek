@@ -168,12 +168,24 @@ pub(crate) fn reserve_real_ple(
 }
 
 const BYTES_PER_GIB: f64 = 1_073_741_824.0;
+/// Minimum host RAM headroom kept free for OS, runtime, and prefix cache when prewarming
+/// read-only PLE shard mmaps into the Linux page cache (`8 GiB`).
+const PLE_PREWARM_MIN_HEADROOM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
-/// Returns `true` when host `MemAvailable` is at least `2x` the PLE table size,
-/// allowing safe 2 MiB THP + background RAM prewarm without risking OOM or swap thrash.
+/// Returns `true` when host `MemAvailable` can hold the read-only PLE shard table in
+/// Linux page cache while retaining at least `max(8 GiB, ple_bytes / 8)` of free headroom.
+///
+/// Unlike in-RAM quantized tables (which allocate anonymous heap memory), `MADV_WILLNEED` /
+/// `MADV_POPULATE_READ` populates clean, reclaimable file-backed page cache in place without
+/// duplicating pages, so a `2x` threshold falsely disables RAM prewarm on 64-96 GiB hosts.
 #[must_use]
 pub(crate) fn should_prewarm_ple_in_ram(ple_bytes: u64, mem_available_bytes: Option<u64>) -> bool {
-    ple_bytes > 0 && mem_available_bytes.is_some_and(|avail| avail >= ple_bytes.saturating_mul(2))
+    if ple_bytes == 0 {
+        return false;
+    }
+    let headroom = (ple_bytes / 8).max(PLE_PREWARM_MIN_HEADROOM_BYTES);
+    let required = ple_bytes.saturating_add(headroom);
+    mem_available_bytes.is_some_and(|avail| avail >= required)
 }
 
 /// Uploads Real Layer-1 PLE weights from HF safetensors and initializes the direct mmap / in-RAM backing.
@@ -223,15 +235,28 @@ pub(crate) fn upload_real_ple(
     upload_f32_arena(weight_arena, list, ring, conv_w, &meta.conv_w)?;
 
     let backing = PleTableBacking::open_from_hf(hf_ple, ple_quant)?;
-    if let PleTableBacking::DirectHfMmap { ref mmaps, .. } = backing {
+    if let PleTableBacking::DirectHfMmap {
+        ref mmaps,
+        ref spans,
+        ..
+    } = backing
+    {
         let ple_bytes: u64 = hf_ple.shards.iter().map(|s| s.byte_len).sum();
         let mem_available_bytes = xedeek_cpu_moe::mmap::host_mem_available_bytes();
         let ple_gib = ple_bytes as f64 / BYTES_PER_GIB;
         let mem_avail_gib = mem_available_bytes.map(|b| b as f64 / BYTES_PER_GIB);
         if should_prewarm_ple_in_ram(ple_bytes, mem_available_bytes) {
-            for mmap in mmaps {
+            let mut per_mmap_ranges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); mmaps.len()];
+            for span in spans {
+                let len = (span.row_count as usize).saturating_mul(span.row_bytes);
+                if len > 0 {
+                    per_mmap_ranges[span.mmap_idx]
+                        .push((span.byte_offset, span.byte_offset.saturating_add(len)));
+                }
+            }
+            for (mmap, ranges) in mmaps.iter().zip(per_mmap_ranges) {
                 let _ = mmap.advise_hugepage();
-                mmap.prewarm_background_then_advise_random(1);
+                mmap.prewarm_ranges_then_advise_random(ranges, 1);
             }
             tracing::info!(
                 ple_mmap_mode = "ram_prewarm",
@@ -300,12 +325,18 @@ mod tests {
     use super::should_prewarm_ple_in_ram;
 
     #[test]
-    fn should_prewarm_ple_requires_double_available_ram() {
+    fn should_prewarm_ple_enforces_page_cache_plus_headroom() {
         const GIB: u64 = 1024 * 1024 * 1024;
         assert!(!should_prewarm_ple_in_ram(0, Some(64 * GIB)));
         assert!(!should_prewarm_ple_in_ram(10 * GIB, None));
-        assert!(!should_prewarm_ple_in_ram(10 * GIB, Some(19 * GIB)));
-        assert!(should_prewarm_ple_in_ram(10 * GIB, Some(20 * GIB)));
-        assert!(should_prewarm_ple_in_ram(10 * GIB, Some(48 * GIB)));
+        // 10 GiB PLE needs 10 + 8 = 18 GiB available.
+        assert!(!should_prewarm_ple_in_ram(10 * GIB, Some(17 * GIB)));
+        assert!(should_prewarm_ple_in_ram(10 * GIB, Some(18 * GIB)));
+        // 38.15 GiB Qwen4 BF16 PLE needs ~46.15 GiB available: enabled on 69 GiB avail, disabled on 32-44 GiB.
+        let qwen4_ple_bytes = (38.15 * GIB as f64) as u64;
+        assert!(!should_prewarm_ple_in_ram(qwen4_ple_bytes, Some(32 * GIB)));
+        assert!(!should_prewarm_ple_in_ram(qwen4_ple_bytes, Some(44 * GIB)));
+        assert!(should_prewarm_ple_in_ram(qwen4_ple_bytes, Some(48 * GIB)));
+        assert!(should_prewarm_ple_in_ram(qwen4_ple_bytes, Some(69 * GIB)));
     }
 }
