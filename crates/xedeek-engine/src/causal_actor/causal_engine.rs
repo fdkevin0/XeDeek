@@ -47,6 +47,17 @@ impl Drop for CausalInFlightGuard {
     }
 }
 
+/// Decrements `in_flight` strictly before signaling the caller so an immediate
+/// post-`generate` [`ManagedCausalEngine::enter_idle`] never observes a stale count.
+fn finish_pending(
+    item: PendingRequest<CausalInFlightGuard>,
+    res: Result<GenMetrics, InferenceError>,
+) {
+    let PendingRequest { reply, guard, .. } = item;
+    drop(guard);
+    let _ = reply.send(res);
+}
+
 type TargetMutFn<T> = Box<dyn FnOnce(&mut T) -> Result<(), EngineError> + Send + 'static>;
 
 enum CausalGpuCmd<T: CausalTarget> {
@@ -120,7 +131,7 @@ fn causal_worker_loop<T: CausalTarget>(
                 tx,
                 cancel,
                 reply,
-                guard: _guard,
+                guard,
             } => {
                 let res = (|| -> Result<GenMetrics, InferenceError> {
                     let max_gen = req
@@ -169,6 +180,7 @@ fn causal_worker_loop<T: CausalTarget>(
                     }
                     Ok(metrics)
                 })();
+                drop(guard);
                 let _ = reply.send(res);
             }
             CausalGpuCmd::EnterIdle { reply } => {
@@ -189,7 +201,7 @@ fn causal_worker_loop<T: CausalTarget>(
                 prompt_ids,
                 gen_steps,
                 reply,
-                _guard,
+                _guard: guard,
             } => {
                 let res = (|| {
                     st.target.reset_state()?;
@@ -218,6 +230,7 @@ fn causal_worker_loop<T: CausalTarget>(
                         decode_ms,
                     })
                 })();
+                drop(guard);
                 let _ = reply.send(res);
             }
             CausalGpuCmd::Shutdown => break,
@@ -275,7 +288,7 @@ fn handle_non_generate_cmd<T: CausalTarget>(
             prompt_ids,
             gen_steps,
             reply,
-            _guard,
+            _guard: guard,
         } => {
             let res = (|| {
                 st.target.reset_state()?;
@@ -303,6 +316,7 @@ fn handle_non_generate_cmd<T: CausalTarget>(
                     decode_ms,
                 })
             })();
+            drop(guard);
             let _ = reply.send(res);
             false
         }
@@ -345,10 +359,13 @@ fn causal_worker_loop_batched<T: CausalTarget>(
         if shutdown {
             slots.cancel_all(&mut st.target);
             while let Some(item) = pending.pop_front() {
-                let _ = item.reply.send(Ok(GenMetrics {
-                    cancelled: true,
-                    ..Default::default()
-                }));
+                finish_pending(
+                    item,
+                    Ok(GenMetrics {
+                        cancelled: true,
+                        ..Default::default()
+                    }),
+                );
             }
             break;
         }
@@ -384,7 +401,7 @@ fn causal_worker_loop_batched<T: CausalTarget>(
                     .map(|()| metrics)
                     .map_err(EngineError::into_server_error)
                 };
-                let _ = item.reply.send(res);
+                finish_pending(item, res);
                 continue;
             }
         }
@@ -403,10 +420,14 @@ fn causal_worker_loop_batched<T: CausalTarget>(
                 .max_tokens
                 .min(max_ctx.saturating_sub(item.req.prompt_ids.len()));
             if max_gen == 0 || item.cancel.is_cancelled() || item.tx.is_closed() {
-                let _ = item.reply.send(Ok(GenMetrics {
-                    cancelled: item.cancel.is_cancelled() || item.tx.is_closed(),
-                    ..Default::default()
-                }));
+                let cancelled = item.cancel.is_cancelled() || item.tx.is_closed();
+                finish_pending(
+                    item,
+                    Ok(GenMetrics {
+                        cancelled,
+                        ..Default::default()
+                    }),
+                );
                 continue;
             }
             if st.target.has_custom_speculative() {
@@ -427,14 +448,14 @@ fn causal_worker_loop_batched<T: CausalTarget>(
                 {
                     Ok(Some(out)) => {
                         fill_custom_spec(&mut metrics, out);
-                        let _ = item.reply.send(Ok(metrics));
+                        finish_pending(item, Ok(metrics));
                         continue;
                     }
                     Ok(None) => {
                         pending.push_front(item);
                     }
                     Err(err) => {
-                        let _ = item.reply.send(Err(err.into_server_error()));
+                        finish_pending(item, Err(err.into_server_error()));
                         continue;
                     }
                 }
@@ -499,11 +520,11 @@ fn causal_worker_loop_batched<T: CausalTarget>(
                         slots.adopt_spec_continuation(0, item, max_gen, cont);
                     }
                     Ok(None) => {
-                        let _ = item.reply.send(Ok(metrics));
+                        finish_pending(item, Ok(metrics));
                         continue;
                     }
                     Err(err) => {
-                        let _ = item.reply.send(Err(err.into_server_error()));
+                        finish_pending(item, Err(err.into_server_error()));
                         continue;
                     }
                 }
@@ -517,10 +538,13 @@ fn causal_worker_loop_batched<T: CausalTarget>(
         if slots.active_count() > 0 {
             slots.step_once(&mut st.target, max_ctx, &mut vvals, &mut vids);
         } else if let Some(item) = pending.pop_front() {
-            let _ = item.reply.send(Err(EngineError::InvalidKvPlan(
-                "prompt exceeds shared KV page pool",
-            )
-            .into_server_error()));
+            finish_pending(
+                item,
+                Err(
+                    EngineError::InvalidKvPlan("prompt exceeds shared KV page pool")
+                        .into_server_error(),
+                ),
+            );
         }
     }
 }
