@@ -204,19 +204,17 @@ def quantize_pack_w3a16_g64(w_f32: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
     shifts_lo = np.arange(16, dtype=np.uint32) * 2
     u_lo = (u_tile & np.uint32(3)).reshape(num_nt, num_kg, TILE_N, 4, 16)
-    lo2 = (
-        np.sum(u_lo << shifts_lo[None, None, None, None, :], axis=4, dtype=np.uint32)
-        .transpose(0, 1, 3, 2)
-        .reshape(num_nt, num_kg, 64)
-    )
+    lo2 = np.transpose(
+        np.sum(u_lo << shifts_lo[None, None, None, None, :], axis=4, dtype=np.uint32),
+        (0, 1, 3, 2),
+    ).reshape(num_nt, num_kg, 64)
 
     shifts_hi = np.arange(32, dtype=np.uint32)
     u_hi = ((u_tile >> np.uint32(2)) & np.uint32(1)).reshape(num_nt, num_kg, TILE_N, 2, 32)
-    hi1 = (
-        np.sum(u_hi << shifts_hi[None, None, None, None, :], axis=4, dtype=np.uint32)
-        .transpose(0, 1, 3, 2)
-        .reshape(num_nt, num_kg, 32)
-    )
+    hi1 = np.transpose(
+        np.sum(u_hi << shifts_hi[None, None, None, None, :], axis=4, dtype=np.uint32),
+        (0, 1, 3, 2),
+    ).reshape(num_nt, num_kg, 32)
 
     packed = np.concatenate([lo2, hi1], axis=2)
     scales = best_scale_f16.reshape(num_nt, TILE_N, num_kg).transpose(0, 2, 1)

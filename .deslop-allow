@@ -1,5 +1,8 @@
 # Existing architectural debt suppressed by `deslop-please --allow`.
 # Fixing an entry here never fails CI; new issues not listed here fail.
+# Both `::lib::` and non-`::lib::` forms are kept for rust-analyzer SCIP path compatibility.
+field-leak xedeek_core::daemon_config::DaemonConfig::keep_alive_secs
+field-leak xedeek_core::daemon_config::DaemonConfig::port
 field-leak xedeek_core::lib::daemon_config::DaemonConfig::keep_alive_secs
 field-leak xedeek_core::lib::daemon_config::DaemonConfig::port
 long-file crates/xedeek-l0/examples/op_bench.rs
