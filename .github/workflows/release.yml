@@ -124,19 +124,15 @@ jobs:
       - name: Setup Intel oneAPI & GPU APT repositories
         run: |
           set -euo pipefail
-          CODENAME="$(. /etc/os-release && echo "$VERSION_CODENAME")"
           curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
             | gpg --dearmor \
             | sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg >/dev/null
           echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
             | sudo tee /etc/apt/sources.list.d/oneAPI.list >/dev/null
 
-          curl -fsSL https://repositories.intel.com/gpu/intel-graphics.key \
-            | gpg --dearmor \
-            | sudo tee /usr/share/keyrings/intel-graphics.gpg >/dev/null
-          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/intel-graphics.gpg] https://repositories.intel.com/gpu/ubuntu ${CODENAME} unified" \
-            | sudo tee "/etc/apt/sources.list.d/intel-gpu-${CODENAME}.list" >/dev/null
-
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends software-properties-common
+          sudo add-apt-repository -y ppa:kobuk-team/intel-graphics
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             intel-oneapi-compiler-dpcpp-cpp \
