@@ -1,0 +1,160 @@
+{
+  "schema_version": 1,
+  "panel_id": "xedeek-canonical-v1",
+  "seed": 20261128,
+  "description": "Frozen canonical benchmark and qualification prompt panel for reproducible cross-round comparison.",
+  "prompts": [
+    {
+      "id": "en_chat",
+      "category": "chat",
+      "temperature": 0.0,
+      "max_tokens": 512,
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a concise systems engineering assistant. Answer accurately in two short sentences."
+        },
+        {
+          "role": "user",
+          "content": "Explain why decode throughput in large language models is typically memory-bandwidth bound while prefill is compute bound."
+        }
+      ]
+    },
+    {
+      "id": "cpp20_greenfield",
+      "category": "code_greenfield",
+      "temperature": 0.0,
+      "max_tokens": 512,
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a C++20 systems engineer. Output clean, self-contained C++20 code with brief inline comments."
+        },
+        {
+          "role": "user",
+          "content": "Implement a fixed-capacity, single-producer single-consumer lock-free ring buffer template `SpscRing<T, Capacity>` in C++20 using `std::atomic` with acquire/release ordering, `try_push`, `try_pop`, and `size_approx`."
+        }
+      ]
+    },
+    {
+      "id": "cpp20_refactor",
+      "category": "code_refactor",
+      "temperature": 0.0,
+      "max_tokens": 512,
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a C++20 systems engineer. Output only the refactored C++20 code."
+        },
+        {
+          "role": "user",
+          "content": "Refactor this C++20 struct so every member has a trailing underscore, add `[[nodiscard]]` const getters for each member, and keep the exact constructor parameters and eviction logic:\n\n```cpp\nstruct CacheBlock {\n  uint64_t block_hash;\n  uint32_t layer_id;\n  uint32_t page_index;\n  uint32_t token_count;\n  uint64_t last_access_tick;\n  bool pinned_in_l1;\n  bool dirty_writeback;\n\n  CacheBlock(uint64_t h, uint32_t l, uint32_t p, uint32_t tc, uint64_t tick, bool pin, bool dirty)\n      : block_hash(h), layer_id(l), page_index(p), token_count(tc),\n        last_access_tick(tick), pinned_in_l1(pin), dirty_writeback(dirty) {}\n\n  bool is_evictable(uint64_t current_tick, uint64_t min_age) const {\n    return !pinned_in_l1 && !dirty_writeback && (current_tick - last_access_tick) >= min_age;\n  }\n};\n```"
+        }
+      ]
+    },
+    {
+      "id": "zh_long",
+      "category": "zh_longform",
+      "temperature": 0.0,
+      "max_tokens": 512,
+      "messages": [
+        {
+          "role": "system",
+          "content": "你是一名资深推理引擎架构师，请用清晰、结构化的中文技术文档风格作答。"
+        },
+        {
+          "role": "user",
+          "content": "请系统性地阐述混合专家模型（MoE）在统一内存与离散显存架构下的权重常驻策略、KV Cache 量化（Q8/Q4）对长上下文精度的影响，以及前缀缓存（Radix Prefix Cache）如何降低多轮对话的首字延迟（TTFT）。"
+        }
+      ]
+    },
+    {
+      "id": "reasoning_math",
+      "category": "reasoning",
+      "temperature": 0.0,
+      "max_tokens": 512,
+      "expected_answer": "955",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a precise mathematical reasoner. Show your step-by-step reasoning inside <think>...</think> tags, then give ONLY the final integer after </think>."
+        },
+        {
+          "role": "user",
+          "content": "Compute (37 * 29) - 118. Show your work in <think>...</think> and output the final integer."
+        }
+      ]
+    },
+    {
+      "id": "tool_roundtrip",
+      "category": "tools",
+      "temperature": 0.0,
+      "max_tokens": 512,
+      "tool_name": "get_vault_passcode",
+      "tool_arg_key": "vault_id",
+      "tool_arg_value": "ARC-770-VAULT",
+      "tool_secret_code": "VLT-9482-XMX",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_vault_passcode",
+            "description": "Retrieve the current secret passcode for a named hardware vault.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "vault_id": {
+                  "type": "string",
+                  "description": "Identifier of the vault to query."
+                }
+              },
+              "required": ["vault_id"]
+            }
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "system",
+          "content": "You have access to the tool `get_vault_passcode(vault_id)`. Always call the tool to retrieve live passcodes, and once the tool returns, quote the exact passcode verbatim."
+        },
+        {
+          "role": "user",
+          "content": "Call get_vault_passcode for vault_id 'ARC-770-VAULT' and report the exact passcode returned."
+        }
+      ]
+    }
+  ],
+  "soak_prompt": {
+    "id": "decode_soak_30s",
+    "temperature": 0.0,
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are a principal GPU compiler and inference engine architect. Write thorough, original technical prose and C++20 pseudocode without repeating paragraphs."
+      },
+      {
+        "role": "user",
+        "content": "Write an exhaustive engineering specification for a high-throughput LLM serving engine targeting Intel Arc and unified-memory GPUs. Cover: (1) paged KV cache memory layout and block table compaction, (2) speculative decoding verification trees and adaptive draft length scheduling, (3) quantized W4A16 GEMV register tiling and subgroup reductions, (4) Radix prefix cache eviction policies under multi-tenant load, and (5) end-to-end telemetry and qualification gates."
+      }
+    ]
+  },
+  "needle_config": {
+    "seed": 20260401,
+    "contexts": [16384, 32768],
+    "depths": [0.15, 0.50, 0.85],
+    "passkey_prefix": "NK",
+    "passkey_length": 8,
+    "approx_tokens_per_sentence": 26,
+    "filler_sentences": [
+      "The quarterly architecture audit reviewed memory alignment, cache line residency, asynchronous command queues, and deterministic page table reclamation across nodes.",
+      "Subgroup matrix multiply pipelines sustain peak arithmetic intensity when weight tiles remain resident in shared local memory across consecutive micro-batches.",
+      "Radix prefix trees deduplicate shared system prompts by hashing aligned token blocks and tracking reference counts for zero-copy eviction.",
+      "Hardware telemetry counters confirmed stable boost clocks, balanced thermal headroom, and minimal PCIe host-to-device stall cycles during sustained decode.",
+      "Quantized key-value pages pack per-group scale factors alongside 8-bit payloads so attention kernels stream contiguous cache lines without bank conflicts.",
+      "Speculative verification batches draft proposals into a single target forward pass, amortizing weight bandwidth across accepted continuation tokens.",
+      "Lock-free scheduler queues separate tokenization, admission control, and token detokenization so GPU command submission never blocks on host I/O.",
+      "Continuous batching interleaves chunked prefill slices with active decode steps to bound tail latency while preserving steady memory bus utilization."
+    ]
+  }
+}

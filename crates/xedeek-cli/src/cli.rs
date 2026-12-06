@@ -1,0 +1,657 @@
+//! Clean Ollama-like subcommand tree (`clap`) and duration parsing for `xedeek`.
+
+use std::fmt;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{bail, Result};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
+
+/// Prefix-cache control mode for direct-engine `xedeek bench` sweeps.
+#[derive(ValueEnum, Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheMode {
+    /// Generate uniquely salted prompts per sweep point and repetition to prevent
+    /// accidental L1/L2/L3 prefix-cache contamination (default, `llama-bench` parity).
+    #[default]
+    Cold,
+    /// Reuse the identical prompt across warmup and measured repetitions within each
+    /// sweep point to benchmark warm prefix-cache hit paths explicitly.
+    Warm,
+}
+
+impl fmt::Display for CacheMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cold => f.write_str("cold"),
+            Self::Warm => f.write_str("warm"),
+        }
+    }
+}
+
+/// Output serialization format for `xedeek bench` and `xedeek bench serve`.
+#[derive(ValueEnum, Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BenchOutputFormat {
+    /// Human-readable aligned terminal table (default unless `--json` is passed).
+    #[default]
+    Table,
+    /// Disclosure-ready GitHub Flavored Markdown table suitable for `docs/BENCHMARKS.md`.
+    Markdown,
+    /// Structured pretty-printed JSON (`schema_version = 2`).
+    Json,
+}
+
+impl fmt::Display for BenchOutputFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Table => f.write_str("table"),
+            Self::Markdown => f.write_str("markdown"),
+            Self::Json => f.write_str("json"),
+        }
+    }
+}
+
+/// PLE N-gram table backing mode for `xedeek bench --ple-quant`.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PleQuantArg {
+    /// Zero-copy read-only mmap directly over HuggingFace safetensors shards (default).
+    Bf16,
+    /// Compress PLE rows in host RAM to symmetric `Q8_0` (`~2x` RAM reduction).
+    Q8,
+    /// Compress PLE rows in host RAM to symmetric `W4A16_G128` (`~4x` RAM reduction).
+    W4,
+}
+
+impl PleQuantArg {
+    /// Canonical lowercase configuration string accepted by [`xedeek_hf::PleRamQuant::parse`].
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Q8 => "q8",
+            Self::W4 => "w4",
+        }
+    }
+}
+
+/// Top-level `xedeek` CLI entrypoint.
+#[derive(Parser, Debug, Clone, PartialEq)]
+#[command(
+    name = "xedeek",
+    version,
+    about = "XeDeek Pure-Rust LLM Inference Daemon & CLI"
+)]
+pub struct Cli {
+    /// Emit machine-readable JSON instead of human-readable tables.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Subcommand to execute.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Top-level `xedeek` subcommands.
+#[derive(Subcommand, Debug, Clone, PartialEq)]
+pub enum Command {
+    /// Show unified daemon, active model, VRAM, slots, spec, context, TTL, and endpoint status.
+    #[command(visible_alias = "ps")]
+    Status,
+    /// List registered models (via daemon UDS or offline `models.json`).
+    #[command(visible_alias = "models")]
+    Ls,
+    /// Download a standard HuggingFace (or ModelScope) model repository into `models_dir` and register it.
+    Pull(PullArgs),
+    /// Load, hot-switch, or modify the active model in-place.
+    #[command(visible_aliases = ["load", "switch"])]
+    Use(UseArgs),
+    /// Unload the currently active model from GPU VRAM.
+    #[command(visible_alias = "stop")]
+    Unload(UnloadArgs),
+    /// Send a chat prompt to the currently loaded model via the daemon HTTP API.
+    #[command(visible_alias = "run")]
+    Chat(ChatArgs),
+    /// Diagnose environment health, roofline baselines, and auto-tune CPU/GPU dispatch + VRAM cap.
+    Doctor(DoctorArgs),
+    /// Run a direct engine benchmark (`xedeek bench <model>`) or online concurrency benchmark (`xedeek bench serve`).
+    Bench(BenchArgs),
+    /// Run the 5-gate OpenAI correctness & memory qualification harness against a live server.
+    Qualify(QualifyArgs),
+    /// Manage or run the XeDeek background daemon service.
+    Daemon {
+        /// Daemon management action.
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+    /// Internal isolated model runner subprocess (spawned by `xedeek daemon run`).
+    #[command(name = "__runner", hide = true)]
+    Runner(RunnerArgs),
+}
+
+/// Subcommands under `xedeek daemon`.
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum DaemonAction {
+    /// Generate and enable the systemd user service and default XDG configs.
+    Install(DaemonInstallArgs),
+    /// Disable and remove the systemd user service.
+    Uninstall(DaemonUninstallArgs),
+    /// Start the systemd user service (`xedeek.service`).
+    Start,
+    /// Stop the systemd user service (`xedeek.service`).
+    Stop,
+    /// Restart the systemd user service (`xedeek.service`).
+    Restart,
+    /// Stream or inspect `journalctl --user` logs for `xedeek.service`.
+    Logs(DaemonLogsArgs),
+    /// Run the daemon supervisor in the foreground (used by systemd `ExecStart`).
+    Run(DaemonRunArgs),
+}
+
+/// Arguments for `xedeek daemon install`.
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct DaemonInstallArgs {
+    /// HTTP data-plane bind host written to default `daemon.json` if absent.
+    #[arg(long, default_value = "127.0.0.1")]
+    pub host: String,
+    /// HTTP data-plane bind port written to default `daemon.json` if absent.
+    #[arg(long, default_value_t = 8080, value_parser = clap::value_parser!(u16).range(1..))]
+    pub port: u16,
+    /// Run `loginctl enable-linger` so the user service starts at boot.
+    #[arg(long)]
+    pub enable_linger: bool,
+    /// Copy the current `xedeek` binary to `~/.local/bin/xedeek` and point the service at it.
+    #[arg(long)]
+    pub install_bin: bool,
+}
+
+/// Arguments for `xedeek daemon uninstall`.
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct DaemonUninstallArgs {
+    /// Also delete XeDeek XDG config, state, cache, and runtime directories.
+    #[arg(long)]
+    pub purge: bool,
+}
+
+/// Arguments for `xedeek daemon logs`.
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct DaemonLogsArgs {
+    /// Follow log output continuously (`journalctl -f`).
+    #[arg(short = 'f', long)]
+    pub follow: bool,
+    /// Number of recent log lines to display (`journalctl -n`).
+    #[arg(short = 'n', long, default_value_t = 100)]
+    pub lines: usize,
+}
+
+/// Arguments for `xedeek daemon run`.
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct DaemonRunArgs {
+    /// Explicit path to `daemon.json` (defaults to `$XDG_CONFIG_HOME/xedeek/daemon.json`).
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+    /// Use the deterministic in-process/subprocess mock engine (no GPU required).
+    #[arg(long)]
+    pub mock_engine: bool,
+}
+
+/// Arguments for `xedeek pull <REPO_ID>`.
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct PullArgs {
+    /// HuggingFace (or opt-in ModelScope) repository ID (e.g. `Qwen/Qwen3-8B`).
+    pub repo_id: String,
+    /// Optional logical model alias and subdirectory name under `models_dir` (defaults to lowercased repo basename).
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Optional explicit HuggingFace Hub endpoint override (defaults to `HF_ENDPOINT` / `https://huggingface.co`).
+    #[arg(long)]
+    pub hf_endpoint: Option<String>,
+    /// Download via ModelScope mirror (opt-in; default is HuggingFace Hub).
+    #[arg(long)]
+    pub modelscope: bool,
+    /// Download files without registering or updating an entry in `models.json`.
+    #[arg(long)]
+    pub no_register: bool,
+    /// Re-download files even when local copies with matching size already exist.
+    #[arg(long)]
+    pub force: bool,
+    /// Per-request HTTP timeout in seconds (default `1800`).
+    #[arg(long, default_value_t = 1800)]
+    pub timeout: u64,
+}
+
+/// Arguments for `xedeek use [model] ...`.
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct UseArgs {
+    /// Registered model ID from `models.json` (omit to modify the currently loaded model in-place).
+    pub model: Option<String>,
+    /// Require speculative decoding using the model's configured `draft_model` or embedded MTP weights.
+    #[arg(long, conflicts_with = "no_spec")]
+    pub spec: bool,
+    /// Disable speculative decoding even if `draft_model` or embedded MTP is present.
+    #[arg(long, conflicts_with = "spec")]
+    pub no_spec: bool,
+    /// Optional context length override.
+    #[arg(long)]
+    pub max_ctx: Option<usize>,
+    /// Optional continuous-batching concurrency override (`1..=8`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=8))]
+    pub max_batch_size: Option<u8>,
+    /// Optional idle auto-unload TTL (e.g. `30m`, `1h`, `90s`, `0` to disable).
+    #[arg(long)]
+    pub keep_alive: Option<String>,
+    /// Immediately cancel in-flight requests instead of waiting for graceful drain.
+    #[arg(long)]
+    pub force: bool,
+    /// Persist overrides (`--spec`/`--no-spec`, `--max-ctx`, `--max-batch-size`, `--keep-alive`)
+    /// into `models.json` (and `daemon.json` for `--keep-alive`).
+    #[arg(long)]
+    pub save: bool,
+}
+
+impl UseArgs {
+    /// Resolves the `--spec` / `--no-spec` flags into `LoadRequest::spec_enabled`.
+    #[must_use]
+    pub const fn spec_enabled_override(&self) -> Option<bool> {
+        if self.spec {
+            Some(true)
+        } else if self.no_spec {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
+/// Arguments for `xedeek unload`.
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct UnloadArgs {
+    /// Immediately cancel in-flight requests instead of waiting for graceful drain.
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// Arguments for `xedeek chat [prompt]`.
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct ChatArgs {
+    /// Prompt text (if omitted and stdin is piped, reads from stdin).
+    pub prompt: Option<String>,
+}
+
+/// Subcommands under `xedeek bench`.
+#[derive(Subcommand, Debug, Clone, PartialEq)]
+pub enum BenchSubcommand {
+    /// Run a native zero-Python online concurrency benchmark against an OpenAI-compatible server.
+    Serve(BenchServeArgs),
+}
+
+/// Arguments for `xedeek bench`.
+#[derive(Args, Debug, Clone, PartialEq)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct BenchArgs {
+    /// Optional subcommand (e.g. `xedeek bench serve` for online HTTP/SSE benchmarking).
+    #[command(subcommand)]
+    pub subcommand: Option<BenchSubcommand>,
+    /// Registered model ID from `models.json` or direct path to a HuggingFace Safetensors directory.
+    pub model: Option<String>,
+    /// Comma-separated prefill prompt lengths (default: `512,4096`).
+    #[arg(long = "pp", visible_alias = "prefill", value_delimiter = ',')]
+    pub prefill: Vec<usize>,
+    /// Comma-separated decode step counts (default: `32,128`).
+    #[arg(long = "tg", visible_alias = "gen", value_delimiter = ',')]
+    pub gen: Vec<usize>,
+    /// Comma-separated KV context-depth sweep lengths for decode (e.g. `0,512,4096`).
+    #[arg(long, value_delimiter = ',')]
+    pub depth: Vec<usize>,
+    /// Number of unmeasured warmup runs per sweep point (default: `1`).
+    #[arg(long, default_value_t = 1)]
+    pub warmup: usize,
+    /// Number of measured repetitions aggregated per sweep point (default: `3`).
+    #[arg(long, visible_alias = "reps", default_value_t = 3)]
+    pub repetitions: usize,
+    /// Prefix-cache mode: `cold` (default, uniquely salted prompts) or `warm` (reused prompts).
+    #[arg(long, value_enum, default_value_t = CacheMode::Cold)]
+    pub cache_mode: CacheMode,
+    /// Output format (`table`, `markdown`, or `json`; defaults to `table`, or `json` when global `--json` is passed).
+    #[arg(long, value_enum)]
+    pub format: Option<BenchOutputFormat>,
+    /// Write the structured schema-v2 JSON benchmark report to this file path.
+    #[arg(long)]
+    pub json_out: Option<PathBuf>,
+    /// Deterministic PRNG seed for synthetic prompt generation.
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+    /// Run a short greedy determinism check and include `golden_tokens` in JSON output.
+    #[arg(long)]
+    pub verify_golden: bool,
+    /// Capture true GPU hardware timestamp per-op waterfall (`M=1` decode) and measured D2D bandwidth.
+    #[arg(long)]
+    pub profile_ops: bool,
+    /// Optional PLE N-gram table mode (`bf16` zero-copy mmap default, or `q8`/`w4` in-RAM compression).
+    #[arg(long, value_enum)]
+    pub ple_quant: Option<PleQuantArg>,
+    /// Optional context length override.
+    #[arg(long)]
+    pub max_ctx: Option<usize>,
+    /// Optional continuous-batching concurrency override (`1..=8`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=8))]
+    pub max_batch_size: Option<u8>,
+    /// Optional GPU VRAM cap override in GiB (e.g. `15.375` for 15744 MiB calibrated cap).
+    #[arg(long)]
+    pub vram_cap_gb: Option<f64>,
+    /// Use the deterministic mock engine (skips GPU and daemon conflict check).
+    #[arg(long)]
+    pub mock_engine: bool,
+}
+
+impl BenchArgs {
+    /// Effective prefill lengths to sweep (defaults to `[512, 4096]`).
+    #[must_use]
+    pub fn effective_prefill(&self) -> Vec<usize> {
+        if self.prefill.is_empty() {
+            vec![512, 4096]
+        } else {
+            self.prefill.clone()
+        }
+    }
+
+    /// Effective decode step counts to sweep (defaults to `[32, 128]`).
+    #[must_use]
+    pub fn effective_gen(&self) -> Vec<usize> {
+        if self.gen.is_empty() {
+            vec![32, 128]
+        } else {
+            self.gen.clone()
+        }
+    }
+
+    /// Configured KV context-depth sweep points (empty = default single depth).
+    #[must_use]
+    pub fn effective_depth(&self) -> &[usize] {
+        &self.depth
+    }
+
+    /// Resolves effective output format (`--format` > global `--json` > `table`).
+    #[must_use]
+    pub const fn effective_format(&self, global_json: bool) -> BenchOutputFormat {
+        if let Some(fmt) = self.format {
+            fmt
+        } else if global_json {
+            BenchOutputFormat::Json
+        } else {
+            BenchOutputFormat::Table
+        }
+    }
+}
+
+/// Arguments for `xedeek bench serve`.
+#[derive(Args, Debug, Clone, PartialEq)]
+pub struct BenchServeArgs {
+    /// OpenAI-compatible server base URL (e.g. `http://127.0.0.1:8080`).
+    #[arg(long, visible_alias = "url", default_value = "http://127.0.0.1:8080")]
+    pub base_url: String,
+    /// Served model identifier passed in `/v1/chat/completions`.
+    #[arg(long)]
+    pub model: String,
+    /// Concurrent in-flight worker slots (`1..=16`, default `1`).
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=16))]
+    pub concurrency: u8,
+    /// Target input prompt length in approximate tokens (default `512`).
+    #[arg(long, default_value_t = 512)]
+    pub isl: usize,
+    /// Target output length (`max_tokens`, default `128`).
+    #[arg(long, default_value_t = 128)]
+    pub osl: usize,
+    /// Number of measured prompt chains/conversations (default `8`).
+    #[arg(long, default_value_t = 8)]
+    pub prompts: usize,
+    /// Number of unmeasured warmup requests executed before timing starts (default `1`).
+    #[arg(long, default_value_t = 1)]
+    pub warmup: usize,
+    /// Turns per conversation sharing a common system prefix + history (default `1`).
+    #[arg(long, default_value_t = 1)]
+    pub multi_turn: usize,
+    /// Pass `"ignore_eos": true` in request JSON so decode runs to exact `--osl` (default `true`).
+    #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
+    pub ignore_eos: bool,
+    /// Deterministic PRNG seed for synthetic prompt generation.
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+    /// Optional server PID for peak Linux DRM VRAM/GTT + `VmRSS` sampling.
+    #[arg(long, visible_alias = "pid")]
+    pub server_pid: Option<u32>,
+    /// Per-request HTTP timeout in seconds (default `600`).
+    #[arg(long, default_value_t = 600.0)]
+    pub timeout: f64,
+    /// Optional Bearer API key for authenticated OpenAI endpoints.
+    #[arg(long)]
+    pub api_key: Option<String>,
+    /// Output format (`table`, `markdown`, or `json`; defaults to `table`, or `json` when global `--json` is passed).
+    #[arg(long, value_enum)]
+    pub format: Option<BenchOutputFormat>,
+    /// Write the structured schema-v2 JSON serving benchmark report to this file path.
+    #[arg(long)]
+    pub json_out: Option<PathBuf>,
+}
+
+impl BenchServeArgs {
+    /// Resolves effective output format (`--format` > global `--json` > `table`).
+    #[must_use]
+    pub const fn effective_format(&self, global_json: bool) -> BenchOutputFormat {
+        if let Some(fmt) = self.format {
+            fmt
+        } else if global_json {
+            BenchOutputFormat::Json
+        } else {
+            BenchOutputFormat::Table
+        }
+    }
+}
+
+/// Arguments for `xedeek doctor`.
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct DoctorArgs {
+    /// Run live CPU/GPU roofline probes + VRAM calibration and save `hardware_profile.json` and `calibration.json`.
+    #[arg(long)]
+    pub tune: bool,
+    /// Run `--tune` even when the daemon currently has a model loaded on GPU.
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// Arguments for `xedeek qualify`.
+#[derive(Args, Debug, Clone, PartialEq)]
+pub struct QualifyArgs {
+    /// OpenAI-compatible server base URL (e.g. `http://127.0.0.1:8080/v1`).
+    #[arg(long, visible_alias = "url", default_value = "http://127.0.0.1:8080")]
+    pub base_url: String,
+    /// Served model identifier expected in `/v1/models` and chat completions.
+    #[arg(long)]
+    pub model: String,
+    /// Optional path to a custom `prompts.json` panel (defaults to embedded `bench/prompts.json`).
+    #[arg(long)]
+    pub prompts: Option<PathBuf>,
+    /// Target context tokens for the long-context needle retrieval gate.
+    #[arg(long, default_value_t = 16_384)]
+    pub needle_ctx: usize,
+    /// Optional server PID for peak Linux DRM VRAM/GTT + `VmRSS` sampling.
+    #[arg(long, visible_alias = "pid")]
+    pub server_pid: Option<u32>,
+    /// Fail qualification (`MEMORY_CAP_EXCEEDED`) if peak DRM + RSS exceeds this GiB cap.
+    #[arg(long)]
+    pub memory_cap_gib: Option<f64>,
+    /// Skip DRM VRAM/RSS memory sampling and cap checks even when `--server-pid` is provided.
+    #[arg(long)]
+    pub skip_vram_gate: bool,
+    /// Per-request HTTP timeout in seconds.
+    #[arg(long, default_value_t = 600.0)]
+    pub timeout: f64,
+    /// Optional Bearer API key for authenticated OpenAI endpoints.
+    #[arg(long)]
+    pub api_key: Option<String>,
+    /// Write the structured schema-v2 JSON qualification report to this file path.
+    #[arg(long)]
+    pub json_out: Option<PathBuf>,
+    /// Maximum number of concurrent gates (`1` runs sequentially in canonical order).
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=16))]
+    pub concurrency: u8,
+    /// Use SSE streaming (`"stream": true`) for chat completion gates instead of non-streaming JSON.
+    #[arg(long)]
+    pub stream: bool,
+}
+
+/// Hidden arguments for `xedeek __runner`.
+///
+/// The [`crate::RunnerLaunchPayload`] JSON is delivered as a single newline-terminated
+/// line on `stdin` rather than via argv (preventing `/proc/<pid>/cmdline` exposure).
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct RunnerArgs {
+    /// Unix domain socket path to bind (`runner-<gen>.sock`).
+    #[arg(long)]
+    pub socket: PathBuf,
+    /// Logical model identifier being served.
+    #[arg(long)]
+    pub model_id: String,
+    /// Use the deterministic mock engine instead of Level Zero GPU hardware.
+    #[arg(long)]
+    pub mock_engine: bool,
+}
+
+/// Parses a human duration string (`"30m"`, `"1h"`, `"1h 30m"`, `"1m30s"`, `"90s"`, `"45"`, `"0"`)
+/// into whole seconds.
+///
+/// Accepts bare integer seconds as well as one or more `<amount><unit>` segments separated by
+/// optional whitespace (`ns`, `us`/`µs`, `ms`, `s`/`sec`/`secs`, `m`/`min`/`mins`,
+/// `h`/`hr`/`hrs`/`hour`/`hours`, `d`/`day`/`days`, `w`/`wk`/`week`/`weeks`).
+///
+/// # Errors
+///
+/// Returns an error if the string is empty, malformed, overflows [`Duration`], or represents a
+/// non-zero sub-second duration that would silently truncate to `0` (disabling keep-alive).
+pub fn parse_duration_secs(raw: &str) -> Result<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("duration must not be empty");
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Ok(secs);
+    }
+
+    let mut total = Duration::ZERO;
+    let mut rest = trimmed;
+    let mut parsed_any = false;
+
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let digit_end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if digit_end == 0 {
+            bail!("invalid duration '{trimmed}': expected digits near '{rest}'");
+        }
+        let value: u64 = rest[..digit_end]
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid duration '{trimmed}': integer overflow"))?;
+        rest = rest[digit_end..].trim_start();
+
+        let unit_end = rest
+            .find(|c: char| c.is_ascii_digit() || c.is_whitespace())
+            .unwrap_or(rest.len());
+        if unit_end == 0 {
+            bail!("invalid duration '{trimmed}': missing time unit after '{value}'");
+        }
+        let unit = &rest[..unit_end];
+        rest = &rest[unit_end..];
+
+        let segment = match unit {
+            "ns" | "nsec" | "nsecs" | "nanosecond" | "nanoseconds" => Duration::from_nanos(value),
+            "us" | "µs" | "μs" | "usec" | "usecs" | "microsecond" | "microseconds" => {
+                Duration::from_micros(value)
+            }
+            "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => {
+                Duration::from_millis(value)
+            }
+            "s" | "sec" | "secs" | "second" | "seconds" => Duration::from_secs(value),
+            "m" | "min" | "mins" | "minute" | "minutes" => value
+                .checked_mul(60)
+                .map(Duration::from_secs)
+                .ok_or_else(|| anyhow::anyhow!("invalid duration '{trimmed}': overflow"))?,
+            "h" | "hr" | "hrs" | "hour" | "hours" => value
+                .checked_mul(3_600)
+                .map(Duration::from_secs)
+                .ok_or_else(|| anyhow::anyhow!("invalid duration '{trimmed}': overflow"))?,
+            "d" | "day" | "days" => value
+                .checked_mul(86_400)
+                .map(Duration::from_secs)
+                .ok_or_else(|| anyhow::anyhow!("invalid duration '{trimmed}': overflow"))?,
+            "w" | "wk" | "wks" | "week" | "weeks" => value
+                .checked_mul(604_800)
+                .map(Duration::from_secs)
+                .ok_or_else(|| anyhow::anyhow!("invalid duration '{trimmed}': overflow"))?,
+            other => bail!("invalid duration '{trimmed}': unknown unit '{other}'"),
+        };
+
+        total = total
+            .checked_add(segment)
+            .ok_or_else(|| anyhow::anyhow!("invalid duration '{trimmed}': total overflow"))?;
+        parsed_any = true;
+    }
+
+    if !parsed_any {
+        bail!("duration must not be empty");
+    }
+    if !total.is_zero() && total.as_secs() == 0 {
+        bail!("duration '{trimmed}' must be at least 1s (or 0 to disable)");
+    }
+    Ok(total.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_duration_suffixes() {
+        assert_eq!(parse_duration_secs("0").unwrap(), 0);
+        assert_eq!(parse_duration_secs("0s").unwrap(), 0);
+        assert_eq!(parse_duration_secs("0ms").unwrap(), 0);
+        assert_eq!(parse_duration_secs("45").unwrap(), 45);
+        assert_eq!(parse_duration_secs("90s").unwrap(), 90);
+        assert_eq!(parse_duration_secs("30m").unwrap(), 1800);
+        assert_eq!(parse_duration_secs("2h").unwrap(), 7200);
+        assert_eq!(parse_duration_secs("1d").unwrap(), 86_400);
+        assert_eq!(parse_duration_secs("1w").unwrap(), 604_800);
+        assert_eq!(parse_duration_secs("1h 30m").unwrap(), 5400);
+        assert_eq!(parse_duration_secs("1m30s").unwrap(), 90);
+        assert_eq!(parse_duration_secs("1000ms").unwrap(), 1);
+        assert_eq!(parse_duration_secs("2 min 5 sec").unwrap(), 125);
+        assert!(parse_duration_secs("500ms").is_err());
+        assert!(parse_duration_secs("1ns").is_err());
+        assert!(parse_duration_secs("999us").is_err());
+        assert!(parse_duration_secs("").is_err());
+        assert!(parse_duration_secs("   ").is_err());
+        assert!(parse_duration_secs("10x").is_err());
+        assert!(parse_duration_secs("-5m").is_err());
+        assert!(parse_duration_secs("1h 30").is_err());
+        assert!(parse_duration_secs("99999999999999999999d").is_err());
+    }
+
+    #[test]
+    fn parses_bench_ple_quant_and_rejects_removed_convert_commands() {
+        let bench = Cli::try_parse_from(["xedeek", "bench", "qwen4-35b-a3b", "--ple-quant", "q8"])
+            .expect("parse bench with --ple-quant");
+        let Command::Bench(args) = bench.command else {
+            panic!("expected Bench command");
+        };
+        assert_eq!(args.ple_quant, Some(PleQuantArg::Q8));
+        assert!(Cli::try_parse_from(["xedeek", "convert", "qwen3"]).is_err());
+        assert!(Cli::try_parse_from(["xedeek", "verify", "model.bin"]).is_err());
+        assert!(Cli::try_parse_from(["xedeek", "repack", "a", "b"]).is_err());
+        assert!(Cli::try_parse_from(["xedeek", "pull", "Qwen/Qwen3-8B", "--precompile"]).is_err());
+    }
+}

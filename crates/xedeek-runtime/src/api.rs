@@ -1,0 +1,223 @@
+//! GPU-agnostic async [`InferenceEngine`] trait and pure request/metric DTOs.
+//!
+//! Decouples hardware inference implementations (`xedeek-engine`) from HTTP/SSE
+//! serving transport (`xedeek-server`) while keeping `xedeek-core` strictly
+//! synchronous and free of `tokio`/`async-trait` dependencies.
+
+pub use crate::sampler::{ResponseFormatMode, SamplingParams, TokenLogprob, MAX_TOP_LOGPROBS};
+use crate::telemetry::{HardwareCostMetrics, ModelRuntimeInfo};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+/// Minimum prefix length before persisting a KV checkpoint.
+pub const MIN_PREFIX_CHECKPOINT_TOKENS: usize = 64;
+
+/// Prefix cache checkpoint hints extracted from chat turns and `cache_control`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptCachePlan {
+    /// Length in tokens of the leading system turn (`0` if none).
+    pub sys_prefix_len: usize,
+    /// Length in tokens up to the previous turn boundary (`0` if none).
+    pub turn_prefix_len: usize,
+    /// Explicit Anthropic-style `cache_control: ephemeral` breakpoint offsets.
+    pub explicit_breakpoints: Vec<usize>,
+    /// Whether `prompt_cache_key` was supplied by the caller.
+    pub has_cache_key: bool,
+    /// Whether L3 NVMe spill is permitted (`false` when `prompt_cache_retention == "in_memory"`).
+    pub allow_l3_spill: bool,
+}
+
+/// Visual token embeddings and M-RoPE geometry injected at `token_offset` during prefill.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultimodalEmbedding {
+    /// Start index in [`GenerateRequest::prompt_ids`] of the `<|image_pad|>` span to overwrite.
+    pub token_offset: usize,
+    /// Raw pre-merge ViT patch grid `[grid_t, grid_h, grid_w]`.
+    pub grid_thw: [u32; 3],
+    /// Merged visual token embeddings in IEEE-754 FP16 (`[num_tokens * hidden_size]`).
+    pub embeddings_f16: Vec<u16>,
+}
+
+/// Request handed off to [`InferenceEngine::generate`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenerateRequest {
+    /// Encoded prompt token IDs.
+    pub prompt_ids: Vec<i32>,
+    /// Prefix cache checkpoint plan.
+    pub cache_plan: PromptCachePlan,
+    /// Maximum new tokens to generate.
+    pub max_tokens: usize,
+    /// Effective EOS token ID (`-1` disables EOS stop).
+    pub eos_id: i32,
+    /// Sampling hyperparameters.
+    pub sampling: SamplingParams,
+    /// Optional multimodal visual embeddings to inject during prefill (empty for text-only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multimodal_inputs: Vec<MultimodalEmbedding>,
+}
+
+/// Incremental batch of newly generated token IDs streamed from the engine.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TokenBatch {
+    /// Newly emitted token IDs (1 for greedy/sampled, `1..=K+1` for speculative verify).
+    pub tokens: Vec<i32>,
+    /// Optional per-token log-probabilities aligned 1:1 with [`Self::tokens`] when
+    /// `SamplingParams::logprobs` is enabled (empty otherwise).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logprobs: Vec<TokenLogprob>,
+}
+
+impl TokenBatch {
+    /// Creates a [`TokenBatch`] carrying only token IDs with no log-probabilities.
+    #[must_use]
+    pub fn from_tokens(tokens: Vec<i32>) -> Self {
+        Self {
+            tokens,
+            logprobs: Vec::new(),
+        }
+    }
+}
+
+/// Detailed execution & hardware telemetry returned when [`InferenceEngine::generate`] finishes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenMetrics {
+    /// Full sequence of generated token IDs (including EOS if reached).
+    pub generated: Vec<i32>,
+    /// Prompt tokens restored from prefix cache.
+    pub cached_tokens: i32,
+    /// Compute prefill time in milliseconds.
+    pub prefill_ms: f64,
+    /// Compute decode time in milliseconds.
+    pub decode_ms: f64,
+    /// Aggregate decode throughput in tokens/second.
+    pub tok_s: f64,
+    /// Total speculative verification rounds.
+    pub verify_rounds: usize,
+    /// Speculative draft tokens proposed.
+    pub spec_proposed_tokens: u64,
+    /// Speculative draft tokens accepted.
+    pub spec_accepted_tokens: u64,
+    /// Speculative acceptance ratio (`0..=1`).
+    pub accept_rate: f64,
+    /// Mean speculative draft burst length `K`.
+    pub avg_k: f64,
+    /// Mean tokens emitted per verification step.
+    pub tokens_per_step: f64,
+    /// Mean milliseconds per verification step.
+    pub ms_per_step: f64,
+    /// Overall MoE hot-expert VRAM hit rate (`< 0.0` means N/A).
+    pub vram_hit_rate: f64,
+    /// Decode-phase MoE VRAM hit rate (`< 0.0` means N/A).
+    pub decode_vram_hit_rate: f64,
+    /// Prefill-phase MoE VRAM hit rate (`< 0.0` means N/A).
+    pub prefill_vram_hit_rate: f64,
+    /// MoE EPLB promotions during prefill.
+    pub prefill_promotions: u64,
+    /// MoE EPLB promotions during decode.
+    pub decode_promotions: u64,
+    /// Prefix cache hit tier (`-1`=unset, `0`=miss, `1`=l1, `2`=l2, `3`=l3).
+    pub cache_tier: i32,
+    /// Prefix KV restore time in milliseconds.
+    pub prefix_restore_ms: f64,
+    /// Router wait latency during decode verify in milliseconds.
+    pub route_wait_ms: f64,
+    /// Cold CPU MoE latency during decode verify in milliseconds.
+    pub cpu_cold_ms: f64,
+    /// Measured DDR5 bandwidth in GB/s.
+    pub ddr5_gb_s: f64,
+    /// Speculative draft execution latency in milliseconds.
+    pub draft_ms: f64,
+    /// Target LM-head projection & sampling latency in milliseconds.
+    pub lm_head_ms: f64,
+    /// Token commit & snapshot latency in milliseconds.
+    pub commit_ms: f64,
+    /// Residual submit-gap latency in milliseconds.
+    pub submit_gap_ms: f64,
+    /// Adaptive-K RLS slope `beta1` in ms/token.
+    pub adaptive_k_rls_slope_ms: f64,
+    /// L3 cross-layer prefetch recall (`< 0.0` means N/A).
+    pub l3_prefetch_recall: f64,
+    /// Histogram of draft `K` choices (`0..=8`).
+    pub k_hist: [u64; 9],
+    /// Mean active routed experts per token.
+    pub mean_active_experts: f64,
+    /// Actual 5-medium hardware cost and execution-physics diagnostics.
+    pub hw: HardwareCostMetrics,
+    /// Whether generation terminated due to cancellation.
+    pub cancelled: bool,
+}
+
+impl Default for GenMetrics {
+    fn default() -> Self {
+        Self {
+            generated: Vec::new(),
+            cached_tokens: 0,
+            prefill_ms: 0.0,
+            decode_ms: 0.0,
+            tok_s: 0.0,
+            verify_rounds: 0,
+            spec_proposed_tokens: 0,
+            spec_accepted_tokens: 0,
+            accept_rate: 0.0,
+            avg_k: 0.0,
+            tokens_per_step: 0.0,
+            ms_per_step: 0.0,
+            vram_hit_rate: -1.0,
+            decode_vram_hit_rate: -1.0,
+            prefill_vram_hit_rate: -1.0,
+            prefill_promotions: 0,
+            decode_promotions: 0,
+            cache_tier: -1,
+            prefix_restore_ms: 0.0,
+            route_wait_ms: 0.0,
+            cpu_cold_ms: 0.0,
+            ddr5_gb_s: 0.0,
+            draft_ms: 0.0,
+            lm_head_ms: 0.0,
+            commit_ms: 0.0,
+            submit_gap_ms: 0.0,
+            adaptive_k_rls_slope_ms: 0.0,
+            l3_prefetch_recall: -1.0,
+            k_hist: [0; 9],
+            mean_active_experts: 0.0,
+            hw: HardwareCostMetrics::default(),
+            cancelled: false,
+        }
+    }
+}
+
+/// Errors returned by an [`InferenceEngine`] implementation.
+#[derive(Debug, Error)]
+pub enum InferenceError {
+    /// Invalid request configuration or context overflow detected by the engine.
+    #[error("invalid inference request: {0}")]
+    InvalidRequest(String),
+    /// Runtime execution or device error.
+    #[error("inference engine failed: {0}")]
+    Execution(String),
+}
+
+/// GPU-agnostic async inference engine abstraction decoupling HTTP/SSE transport
+/// from concrete hardware runners.
+#[async_trait]
+pub trait InferenceEngine: Send + Sync + 'static {
+    /// Returns static model and VRAM capacity metadata for `/metrics` and `/api/metrics`.
+    fn runtime_info(&self) -> ModelRuntimeInfo;
+
+    /// Returns `true` when background weight page-cache prewarming has completed.
+    fn is_prewarm_complete(&self) -> bool {
+        true
+    }
+
+    /// Generates completion tokens for `req`, streaming batches non-blockingly over `tx`
+    /// and aborting promptly when `cancel` is triggered.
+    async fn generate(
+        &self,
+        req: GenerateRequest,
+        tx: mpsc::Sender<TokenBatch>,
+        cancel: CancellationToken,
+    ) -> Result<GenMetrics, InferenceError>;
+}

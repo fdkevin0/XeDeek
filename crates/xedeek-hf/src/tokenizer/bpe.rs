@@ -1,0 +1,518 @@
+//! HuggingFace `tokenizers`-backed BPE tokenizer and UTF-8-safe incremental detokenizer.
+
+use std::path::Path;
+
+use serde_json::Value;
+use thiserror::Error;
+use tokenizers::Tokenizer;
+
+use crate::tokenizer::bpe_json::{
+    compute_max_vocab_len, detect_eos_id, detect_pretokenizer_mode, detect_qwen4_special_think,
+    normalize_minimal_tokenizer_json, PreTokenizerMode,
+};
+
+/// Declarative formatting specification for a [`ChatTemplateStyle`] dialect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatTemplateSpec {
+    /// Whether `enable_thinking = true` pre-opens `<think>` in the generation prompt.
+    pub opens_think_prefix_when_enabled: bool,
+    /// Whether tool calls use `<tool_call><function=...>...</function></tool_call>` XML syntax.
+    pub uses_xml_tool_calls: bool,
+    /// Whether tool results use a native `<|im_start|>tool` turn instead of `<tool_response>`.
+    pub uses_native_tool_role: bool,
+    /// Assistant generation prompt suffix emitted after `<|im_start|>assistant\n` when thinking is enabled.
+    pub gen_prefix_thinking: &'static str,
+    /// Assistant generation prompt suffix emitted after `<|im_start|>assistant\n` when thinking is disabled.
+    pub gen_prefix_no_thinking: &'static str,
+    /// Opening reasoning wrapper used when formatting historical assistant turns.
+    pub history_think_open: &'static str,
+    /// Closing reasoning wrapper used when formatting historical assistant turns.
+    pub history_think_close: &'static str,
+    /// Whether historical assistant turns always emit the `<think>...</think>` wrapper even when reasoning is empty.
+    pub always_wrap_assistant_think: bool,
+    /// Whether historical assistant reasoning is retained only after the last non-tool user query.
+    pub reasoning_only_after_last_user_query: bool,
+}
+
+impl ChatTemplateSpec {
+    /// Returns the assistant generation prompt suffix for `enable_thinking`.
+    #[must_use]
+    pub const fn generation_prefix(&self, enable_thinking: bool) -> &'static str {
+        if enable_thinking {
+            self.gen_prefix_thinking
+        } else {
+            self.gen_prefix_no_thinking
+        }
+    }
+
+    /// Returns the assistant prefix emitted before cached spliced assistant tokens.
+    #[must_use]
+    pub const fn splice_prefix(
+        &self,
+        had_open_think_prefix: bool,
+        enable_thinking: bool,
+        has_reasoning: bool,
+    ) -> &'static str {
+        if had_open_think_prefix {
+            self.gen_prefix_thinking
+        } else if self.always_wrap_assistant_think || (!enable_thinking && !has_reasoning) {
+            self.gen_prefix_no_thinking
+        } else {
+            ""
+        }
+    }
+}
+
+const QWEN3_SPEC: ChatTemplateSpec = ChatTemplateSpec {
+    opens_think_prefix_when_enabled: false,
+    uses_xml_tool_calls: false,
+    uses_native_tool_role: false,
+    gen_prefix_thinking: "",
+    gen_prefix_no_thinking: "<think>\n\n</think>\n\n",
+    history_think_open: "<think>\n",
+    history_think_close: "\n</think>\n\n",
+    always_wrap_assistant_think: false,
+    reasoning_only_after_last_user_query: true,
+};
+
+const QWEN3_INSTRUCT_SPEC: ChatTemplateSpec = ChatTemplateSpec {
+    opens_think_prefix_when_enabled: false,
+    uses_xml_tool_calls: false,
+    uses_native_tool_role: false,
+    gen_prefix_thinking: "",
+    gen_prefix_no_thinking: "",
+    history_think_open: "<think>\n",
+    history_think_close: "\n</think>\n\n",
+    always_wrap_assistant_think: false,
+    reasoning_only_after_last_user_query: false,
+};
+
+const INKLING_SPEC: ChatTemplateSpec = ChatTemplateSpec {
+    opens_think_prefix_when_enabled: false,
+    uses_xml_tool_calls: false,
+    uses_native_tool_role: true,
+    gen_prefix_thinking: "",
+    gen_prefix_no_thinking: "",
+    history_think_open: "<|content_thinking|>",
+    history_think_close: "<|end_message|>",
+    always_wrap_assistant_think: false,
+    reasoning_only_after_last_user_query: false,
+};
+
+const QWEN38_SPEC: ChatTemplateSpec = ChatTemplateSpec {
+    opens_think_prefix_when_enabled: true,
+    uses_xml_tool_calls: true,
+    uses_native_tool_role: false,
+    gen_prefix_thinking: "<think>\n",
+    gen_prefix_no_thinking: "<think>\n\n</think>\n\n",
+    history_think_open: "<think>\n",
+    history_think_close: "\n</think>\n\n",
+    always_wrap_assistant_think: true,
+    reasoning_only_after_last_user_query: false,
+};
+
+const QWEN4_SPEC: ChatTemplateSpec = ChatTemplateSpec {
+    opens_think_prefix_when_enabled: true,
+    uses_xml_tool_calls: true,
+    uses_native_tool_role: true,
+    gen_prefix_thinking: "<think>",
+    gen_prefix_no_thinking: "<think></think>",
+    history_think_open: "<think>",
+    history_think_close: "</think>",
+    always_wrap_assistant_think: true,
+    reasoning_only_after_last_user_query: false,
+};
+
+/// Chat prompt formatting dialect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatTemplateStyle {
+    /// Qwen3 hybrid-thinking ChatML (`<think>\n\n</think>\n\n` when thinking is disabled).
+    Qwen3,
+    /// Qwen3 non-thinking Instruct ChatML (e.g. `Qwen3-30B-A3B-Instruct-2507`; omits empty `<think>` tags).
+    Qwen3Instruct,
+    /// Inkling-2-Mini native protocol (`<|message_*|>` / `<|content_*|>` / `<|end_message|>` / `<|content_model_end_sampling|>`).
+    Inkling,
+    /// Qwen3.8 ChatML (`>= 240k` vocab; preserves `<think>` wrapper on assistant turns).
+    Qwen38,
+    /// Qwen4 ChatML (`>= 240k` vocab with special `<think>`/`<tool_call>`; uses `<think></think>` when off).
+    Qwen4,
+}
+
+impl ChatTemplateStyle {
+    /// Returns the declarative [`ChatTemplateSpec`] for this dialect.
+    #[must_use]
+    pub const fn spec(self) -> &'static ChatTemplateSpec {
+        match self {
+            Self::Qwen3 => &QWEN3_SPEC,
+            Self::Qwen3Instruct => &QWEN3_INSTRUCT_SPEC,
+            Self::Inkling => &INKLING_SPEC,
+            Self::Qwen38 => &QWEN38_SPEC,
+            Self::Qwen4 => &QWEN4_SPEC,
+        }
+    }
+
+    /// Returns true when `enable_thinking = true` pre-opens `<think>` in the generation prompt.
+    #[must_use]
+    pub const fn opens_think_prefix_when_enabled(self) -> bool {
+        self.spec().opens_think_prefix_when_enabled
+    }
+
+    /// Returns true when tool calls use `<tool_call><function=...>...</function></tool_call>` XML syntax.
+    #[must_use]
+    pub const fn uses_xml_tool_calls(self) -> bool {
+        self.spec().uses_xml_tool_calls
+    }
+
+    /// Returns true when tool results use a native `<|im_start|>tool` turn instead of `<tool_response>`.
+    #[must_use]
+    pub const fn uses_native_tool_role(self) -> bool {
+        self.spec().uses_native_tool_role
+    }
+}
+
+/// Errors returned when loading, encoding, or decoding with [`BpeTokenizer`].
+#[non_exhaustive]
+#[derive(Debug, Error)]
+pub enum TokenizerError {
+    /// Failed to read a `tokenizer.json` file from disk.
+    #[error("failed to read tokenizer file {path}: {source}")]
+    Io {
+        /// File path that failed to open/read.
+        path: String,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Invalid JSON syntax or structure in `tokenizer.json`.
+    #[error("invalid tokenizer JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    /// HuggingFace `tokenizers` backend error.
+    #[error("tokenizer backend error: {0}")]
+    Backend(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+/// Byte-level BPE tokenizer backed by HuggingFace [`tokenizers::Tokenizer`].
+#[derive(Clone)]
+pub struct BpeTokenizer {
+    inner: Tokenizer,
+    eos_id: i32,
+    vocab_size: usize,
+    pretok_mode: PreTokenizerMode,
+    is_qwen4_tokenizer: bool,
+    has_thinking_template: bool,
+}
+
+impl std::fmt::Debug for BpeTokenizer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BpeTokenizer")
+            .field("eos_id", &self.eos_id)
+            .field("vocab_size", &self.vocab_size)
+            .field("pretok_mode", &self.pretok_mode)
+            .field("chat_template_style", &self.chat_template_style())
+            .finish_non_exhaustive()
+    }
+}
+
+impl BpeTokenizer {
+    /// Loads a [`BpeTokenizer`] from a HuggingFace `tokenizer.json` file.
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, TokenizerError> {
+        let p = path.as_ref();
+        let bytes = std::fs::read(p).map_err(|source| TokenizerError::Io {
+            path: p.display().to_string(),
+            source,
+        })?;
+        let val: Value = serde_json::from_slice(&bytes)?;
+        let mut tok = Self::from_json_value(val)?;
+        if let Some(dir) = p.parent() {
+            tok.has_thinking_template = detect_thinking_template_in_dir(dir);
+        }
+        Ok(tok)
+    }
+
+    /// Loads a [`BpeTokenizer`] from a JSON string.
+    pub fn from_json_str(json_str: &str) -> Result<Self, TokenizerError> {
+        let val: Value = serde_json::from_str(json_str)?;
+        Self::from_json_value(val)
+    }
+
+    /// Loads a [`BpeTokenizer`] from a parsed [`serde_json::Value`].
+    pub fn from_json_value(mut val: Value) -> Result<Self, TokenizerError> {
+        let vocab_size = compute_max_vocab_len(&val).max(1);
+        let pretok_mode = detect_pretokenizer_mode(&val, vocab_size);
+        let eos_id = detect_eos_id(&val);
+        let is_qwen4_tokenizer = detect_qwen4_special_think(&val);
+
+        normalize_minimal_tokenizer_json(&mut val, pretok_mode);
+        let serialized = serde_json::to_vec(&val)?;
+        let inner = Tokenizer::from_bytes(&serialized).map_err(TokenizerError::Backend)?;
+        let vocab_size = vocab_size.max(inner.get_vocab_size(true));
+
+        Ok(Self {
+            inner,
+            eos_id,
+            vocab_size,
+            pretok_mode,
+            is_qwen4_tokenizer,
+            has_thinking_template: true,
+        })
+    }
+
+    /// Encodes `text` into token IDs (matching added/special tokens atomically).
+    pub fn encode(&self, text: &str) -> Result<Vec<i32>, TokenizerError> {
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        let enc = self
+            .inner
+            .encode(text, false)
+            .map_err(TokenizerError::Backend)?;
+        Ok(enc.get_ids().iter().map(|&id| id as i32).collect())
+    }
+
+    /// Decodes token IDs into UTF-8 text, ignoring negative or out-of-range IDs.
+    pub fn decode(&self, ids: &[i32], skip_special_tokens: bool) -> Result<String, TokenizerError> {
+        if ids.is_empty() {
+            return Ok(String::new());
+        }
+        let u32_ids: Vec<u32> = ids
+            .iter()
+            .copied()
+            .filter(|&id| id >= 0 && (id as usize) < self.vocab_size)
+            .map(|id| id as u32)
+            .collect();
+        if u32_ids.is_empty() {
+            return Ok(String::new());
+        }
+        self.inner
+            .decode(&u32_ids, skip_special_tokens)
+            .map_err(TokenizerError::Backend)
+    }
+
+    /// Infers the [`ChatTemplateStyle`] from pre-tokenizer mode, vocabulary size, and sibling chat template metadata.
+    #[must_use]
+    pub const fn chat_template_style(&self) -> ChatTemplateStyle {
+        match self.pretok_mode {
+            PreTokenizerMode::O200kBase => ChatTemplateStyle::Inkling,
+            PreTokenizerMode::Qwen3 if self.vocab_size >= 240_000 && self.is_qwen4_tokenizer => {
+                ChatTemplateStyle::Qwen4
+            }
+            PreTokenizerMode::Qwen3 if self.vocab_size >= 240_000 => ChatTemplateStyle::Qwen38,
+            PreTokenizerMode::Qwen3 if !self.has_thinking_template => {
+                ChatTemplateStyle::Qwen3Instruct
+            }
+            PreTokenizerMode::Qwen3 => ChatTemplateStyle::Qwen3,
+        }
+    }
+
+    /// Returns the EOS token ID (`-1` if none was found in `added_tokens`).
+    #[must_use]
+    pub const fn eos_token_id(&self) -> i32 {
+        self.eos_id
+    }
+
+    /// Returns the effective vocabulary size (`max_id + 1`).
+    #[must_use]
+    pub const fn vocab_size(&self) -> usize {
+        self.vocab_size
+    }
+
+    /// Extracts per-token raw byte pieces (`vocab_pieces[token_id]`) for grammar-constrained
+    /// sampling (`response_format: {"type": "json_object"}`).
+    ///
+    /// Special tokens are left empty (`Vec::new()`) so grammar masks reject them mid-object.
+    #[must_use]
+    pub fn vocab_pieces(&self) -> Vec<Vec<u8>> {
+        if self.vocab_size == 0 {
+            return Vec::new();
+        }
+        let char_to_byte = crate::vocab::build_bpe_char_to_byte();
+        let mut pieces = vec![Vec::new(); self.vocab_size];
+        for (tok_str, id) in self.inner.get_vocab(false) {
+            let idx = id as usize;
+            if idx >= pieces.len() {
+                continue;
+            }
+            let mut decoded = Vec::with_capacity(tok_str.len());
+            let mut all_mapped = true;
+            for ch in tok_str.chars() {
+                if let Some(&b) = char_to_byte.get(&ch) {
+                    decoded.push(b);
+                } else {
+                    all_mapped = false;
+                    break;
+                }
+            }
+            pieces[idx] = if all_mapped {
+                decoded
+            } else {
+                tok_str.into_bytes()
+            };
+        }
+        for (id, added) in self.inner.get_added_tokens_decoder() {
+            let idx = id as usize;
+            if idx >= pieces.len() {
+                continue;
+            }
+            if added.special {
+                pieces[idx].clear();
+            } else {
+                pieces[idx] = added.content.into_bytes();
+            }
+        }
+        pieces
+    }
+}
+
+/// Sliding-window BPE detokenizer that holds back incomplete trailing UTF-8 sequences
+/// (`U+FFFD`) in $O(1)$ amortized work per token so multi-byte CJK or emoji tokens never
+/// split mid-stream.
+#[derive(Debug)]
+pub struct IncrementalDetokenizer<'a> {
+    tok: &'a BpeTokenizer,
+    all_ids: Vec<i32>,
+    window_start: usize,
+    window_emitted: String,
+}
+
+impl<'a> IncrementalDetokenizer<'a> {
+    /// Window length at which we attempt to advance `window_start`.
+    const WINDOW_SLIDE_THRESHOLD: usize = 16;
+    /// Trailing context tokens preserved across window slides for decoder parity.
+    const WINDOW_CONTEXT_TOKENS: usize = 4;
+    /// Hard cap bounding decode work even on adversarial invalid UTF-8 byte streams.
+    const WINDOW_HARD_CAP: usize = 64;
+
+    /// Creates a new [`IncrementalDetokenizer`] bound to `tok`.
+    #[must_use]
+    pub const fn new(tok: &'a BpeTokenizer) -> Self {
+        Self {
+            tok,
+            all_ids: Vec::new(),
+            window_start: 0,
+            window_emitted: String::new(),
+        }
+    }
+
+    /// Appends newly generated token IDs and returns the newly valid UTF-8 delta.
+    pub fn push(&mut self, ids: &[i32]) -> Result<String, TokenizerError> {
+        if ids.is_empty() {
+            return Ok(String::new());
+        }
+        self.all_ids.extend_from_slice(ids);
+        self.diff(false)
+    }
+
+    /// Flushes any trailing bytes at end-of-stream (including incomplete UTF-8).
+    pub fn flush(&mut self) -> Result<String, TokenizerError> {
+        self.diff(true)
+    }
+
+    /// Returns all token IDs pushed so far.
+    #[must_use]
+    pub fn token_ids(&self) -> &[i32] {
+        &self.all_ids
+    }
+
+    fn diff(&mut self, is_final: bool) -> Result<String, TokenizerError> {
+        if self.all_ids.len() <= self.window_start {
+            return Ok(String::new());
+        }
+        let raw = self.tok.decode(&self.all_ids[self.window_start..], true)?;
+        let mut safe = raw;
+        let mut stripped_incomplete = false;
+        if !is_final {
+            while safe.ends_with('\u{FFFD}') {
+                safe.truncate(safe.len() - '\u{FFFD}'.len_utf8());
+                stripped_incomplete = true;
+            }
+        }
+        let delta = if let Some(rest) = safe.strip_prefix(&self.window_emitted) {
+            rest.to_owned()
+        } else {
+            let mut lcp = 0;
+            for (a, b) in self.window_emitted.bytes().zip(safe.bytes()) {
+                if a != b {
+                    break;
+                }
+                lcp += 1;
+            }
+            while lcp > 0 && !safe.is_char_boundary(lcp) {
+                lcp -= 1;
+            }
+            safe[lcp..].to_owned()
+        };
+        self.window_emitted = safe;
+
+        if !is_final {
+            self.maybe_slide_window(stripped_incomplete)?;
+        }
+        Ok(delta)
+    }
+
+    fn maybe_slide_window(&mut self, stripped_incomplete: bool) -> Result<(), TokenizerError> {
+        let win_len = self.all_ids.len() - self.window_start;
+        if win_len < Self::WINDOW_SLIDE_THRESHOLD {
+            return Ok(());
+        }
+        if stripped_incomplete && win_len < Self::WINDOW_HARD_CAP {
+            return Ok(());
+        }
+
+        // Probe split points near `all_ids.len() - WINDOW_CONTEXT_TOKENS` and only slide when
+        // `decode(head) + decode(tail)` matches `window_emitted` exactly, guaranteeing zero
+        // UTF-8 or BPE/space-prefix boundary drift.
+        let target = self
+            .all_ids
+            .len()
+            .saturating_sub(Self::WINDOW_CONTEXT_TOKENS);
+        let min_probe = (self.window_start + 1).max(target.saturating_sub(4));
+        for candidate in (min_probe..=target).rev() {
+            let head = self
+                .tok
+                .decode(&self.all_ids[self.window_start..candidate], true)?;
+            let mut tail = self.tok.decode(&self.all_ids[candidate..], true)?;
+            if stripped_incomplete {
+                while tail.ends_with('\u{FFFD}') {
+                    tail.truncate(tail.len() - '\u{FFFD}'.len_utf8());
+                }
+            }
+            if head.len() + tail.len() == self.window_emitted.len()
+                && self.window_emitted.starts_with(&head)
+                && self.window_emitted.ends_with(&tail)
+            {
+                self.window_start = candidate;
+                self.window_emitted = tail;
+                return Ok(());
+            }
+        }
+
+        // Adversarial fallback: if a long stream of malformed bytes exceeds the hard cap,
+        // advance past the oldest prefix to guarantee bounded O(1) decode work.
+        if win_len >= Self::WINDOW_HARD_CAP {
+            let forced = self.all_ids.len() - Self::WINDOW_CONTEXT_TOKENS;
+            let mut tail = self.tok.decode(&self.all_ids[forced..], true)?;
+            while tail.ends_with('\u{FFFD}') {
+                tail.truncate(tail.len() - '\u{FFFD}'.len_utf8());
+            }
+            self.window_start = forced;
+            self.window_emitted = tail;
+        }
+        Ok(())
+    }
+}
+
+fn detect_thinking_template_in_dir(dir: &Path) -> bool {
+    let jinja_path = dir.join("chat_template.jinja");
+    if let Ok(template) = std::fs::read_to_string(&jinja_path) {
+        return template.contains("enable_thinking");
+    }
+    let cfg_path = dir.join("tokenizer_config.json");
+    if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(template) = val.get("chat_template").and_then(Value::as_str) {
+                return template.contains("enable_thinking");
+            }
+        }
+    }
+    true
+}

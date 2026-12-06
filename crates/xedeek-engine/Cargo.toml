@@ -1,0 +1,37 @@
+[package]
+name = "xedeek-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure Safe Rust hybrid Level Zero GPU + AVX-512 / AVX2 CPU inference engine, KV cache, and speculative scheduling policies for XeDeek."
+
+[dependencies]
+async-trait.workspace = true
+bytemuck.workspace = true
+half.workspace = true
+hex.workspace = true
+rustix = { version = "1", features = ["fs"] }
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "rt"] }
+tokio-util.workspace = true
+tracing.workspace = true
+xedeek-core.workspace = true
+xedeek-cpu-moe.workspace = true
+xedeek-hf = { workspace = true, features = ["vision"] }
+xedeek-l0.workspace = true
+xedeek-runtime.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros"] }
+
+[lints]
+workspace = true

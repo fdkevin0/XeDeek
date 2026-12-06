@@ -1,0 +1,373 @@
+//! Shared types and ISA detection for `xedeek-cpu-moe`.
+
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use xedeek_core::quant::w3a16::W3A16G64Spec;
+use xedeek_core::quant::w4a16::W4A16G128Spec;
+pub use xedeek_core::CpuIsaChoice;
+
+use crate::error::CpuMoeError;
+
+/// Weight quantization format for an expert projection matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoeWeightFormat {
+    /// 4-bit symmetric per-group-128 tiled layout (`W4A16_G128`).
+    W4A16G128,
+    /// 3-bit 2+1 split-plane per-group-64 tiled layout (`W3A16_G64`).
+    W3A16G64,
+}
+
+impl MoeWeightFormat {
+    /// Group size along `K` (`128` for W4A16, `64` for W3A16).
+    #[must_use]
+    pub const fn group_size(self) -> usize {
+        match self {
+            Self::W4A16G128 => W4A16G128Spec::GROUP_SIZE,
+            Self::W3A16G64 => W3A16G64Spec::GROUP_SIZE,
+        }
+    }
+
+    /// Quantized zero-point bias multiplier (`-8.0` for W4A16, `-4.0` for W3A16).
+    #[must_use]
+    pub const fn bias_scale(self) -> f32 {
+        match self {
+            Self::W4A16G128 => -8.0,
+            Self::W3A16G64 => -4.0,
+        }
+    }
+
+    /// `u32` words per `(n_tile, k_group)` block (`256` for W4A16, `96` for W3A16).
+    #[must_use]
+    pub const fn u32_per_tile_group(self) -> usize {
+        match self {
+            Self::W4A16G128 => W4A16G128Spec::SUBS_PER_GROUP * W4A16G128Spec::TILE_N,
+            Self::W3A16G64 => W3A16G64Spec::U32_PER_TILE_GROUP,
+        }
+    }
+
+    /// Validates `(n, k)` against the format's tiling and group-size constraints.
+    pub fn validate_shape(self, n: usize, k: usize) -> Result<(), CpuMoeError> {
+        match self {
+            Self::W4A16G128 => xedeek_core::quant::w4a16::validate_w4a16_shape(n, k)?,
+            Self::W3A16G64 => xedeek_core::quant::w3a16::validate_w3a16_shape(n, k)?,
+        }
+        Ok(())
+    }
+
+    /// Required `u32` element count for `[n, k]` quantized weights.
+    #[must_use]
+    pub const fn qweight_u32_count(self, n: usize, k: usize) -> usize {
+        match self {
+            Self::W4A16G128 => W4A16G128Spec::qweight_u32_count(n, k),
+            Self::W3A16G64 => W3A16G64Spec::qweights_u32_count(n, k),
+        }
+    }
+
+    /// Required `u16` FP16 scale count for `[n, k]` weights.
+    #[must_use]
+    pub const fn scale_f16_count(self, n: usize, k: usize) -> usize {
+        match self {
+            Self::W4A16G128 => W4A16G128Spec::scale_f16_count(n, k),
+            Self::W3A16G64 => W3A16G64Spec::scales_f16_count(n, k),
+        }
+    }
+}
+
+/// Active SIMD ISA backend used by `CpuMoeEngine`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuMoeIsa {
+    /// Portable scalar fallback.
+    Scalar,
+    /// x86-64 AVX2 (`avx2 + f16c + fma`).
+    Avx2,
+    /// x86-64 AVX-512 (`avx512f + avx512bw + avx512vl + f16c + fma`).
+    Avx512,
+}
+
+impl CpuMoeIsa {
+    /// Human-readable ISA label.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Scalar => "Scalar",
+            Self::Avx2 => "AVX2",
+            Self::Avx512 => "AVX-512",
+        }
+    }
+
+    /// Clamps `self` to the highest ISA supported by the current host CPU.
+    ///
+    /// Guarantees that dispatching to `Avx512` or `Avx2` target-feature kernels
+    /// cannot execute unsupported instructions on older CPUs.
+    #[must_use]
+    pub fn clamp_to_supported(self) -> Self {
+        match self {
+            Self::Avx512 if cpu_supports_avx512_moe() => Self::Avx512,
+            Self::Avx512 | Self::Avx2 if cpu_supports_avx2_moe() => Self::Avx2,
+            _ => Self::Scalar,
+        }
+    }
+
+    /// Converts this concrete ISA into a [`CpuIsaChoice`].
+    #[must_use]
+    pub const fn to_isa_choice(self) -> CpuIsaChoice {
+        match self {
+            Self::Scalar => CpuIsaChoice::Scalar,
+            Self::Avx2 => CpuIsaChoice::Avx2,
+            Self::Avx512 => CpuIsaChoice::Avx512,
+        }
+    }
+}
+
+/// Process-wide per-format CPU MoE ISA dispatch policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CpuMoeIsaPolicy {
+    /// Preferred ISA for `W4A16_G128` cold-MoE kernels.
+    pub w4a16: CpuIsaChoice,
+    /// Preferred ISA for `W3A16_G64` cold-MoE kernels.
+    pub w3a16: CpuIsaChoice,
+}
+
+const ISA_CHOICE_AUTO: u8 = 0;
+const ISA_CHOICE_AVX512: u8 = 1;
+const ISA_CHOICE_AVX2: u8 = 2;
+const ISA_CHOICE_SCALAR: u8 = 3;
+
+static POLICY_W4A16_ISA: AtomicU8 = AtomicU8::new(ISA_CHOICE_AUTO);
+static POLICY_W3A16_ISA: AtomicU8 = AtomicU8::new(ISA_CHOICE_AUTO);
+
+const fn encode_isa_choice(choice: CpuIsaChoice) -> u8 {
+    match choice {
+        CpuIsaChoice::Auto => ISA_CHOICE_AUTO,
+        CpuIsaChoice::Avx512 => ISA_CHOICE_AVX512,
+        CpuIsaChoice::Avx2 => ISA_CHOICE_AVX2,
+        CpuIsaChoice::Scalar => ISA_CHOICE_SCALAR,
+    }
+}
+
+const fn decode_isa_choice(raw: u8) -> CpuIsaChoice {
+    match raw {
+        ISA_CHOICE_AVX512 => CpuIsaChoice::Avx512,
+        ISA_CHOICE_AVX2 => CpuIsaChoice::Avx2,
+        ISA_CHOICE_SCALAR => CpuIsaChoice::Scalar,
+        _ => CpuIsaChoice::Auto,
+    }
+}
+
+/// Sets the process-wide CPU MoE ISA dispatch policy for `W4A16_G128` and `W3A16_G64`.
+///
+/// Unsupported ISAs are safely clamped to the highest ISA supported by the host CPU
+/// at dispatch time, and an explicit `XEDEEK_CPU_ISA` environment variable still takes
+/// precedence when set.
+pub fn set_cpu_moe_isa_policy(w4a16: CpuIsaChoice, w3a16: CpuIsaChoice) {
+    POLICY_W4A16_ISA.store(encode_isa_choice(w4a16), Ordering::Release);
+    POLICY_W3A16_ISA.store(encode_isa_choice(w3a16), Ordering::Release);
+}
+
+/// Returns the current process-wide CPU MoE ISA dispatch policy.
+#[must_use]
+pub fn cpu_moe_isa_policy() -> CpuMoeIsaPolicy {
+    CpuMoeIsaPolicy {
+        w4a16: decode_isa_choice(POLICY_W4A16_ISA.load(Ordering::Acquire)),
+        w3a16: decode_isa_choice(POLICY_W3A16_ISA.load(Ordering::Acquire)),
+    }
+}
+
+/// Resolves a requested [`CpuIsaChoice`] against explicit host capability flags.
+///
+/// Always falls back safely (`Avx512 -> Avx2 -> Scalar`) if the requested ISA is not
+/// supported on the target CPU.
+#[must_use]
+pub const fn resolve_isa_choice(
+    choice: CpuIsaChoice,
+    supports_avx512: bool,
+    supports_avx2: bool,
+) -> CpuMoeIsa {
+    match choice {
+        CpuIsaChoice::Auto | CpuIsaChoice::Avx512 => {
+            if supports_avx512 {
+                CpuMoeIsa::Avx512
+            } else if supports_avx2 {
+                CpuMoeIsa::Avx2
+            } else {
+                CpuMoeIsa::Scalar
+            }
+        }
+        CpuIsaChoice::Avx2 => {
+            if supports_avx2 {
+                CpuMoeIsa::Avx2
+            } else {
+                CpuMoeIsa::Scalar
+            }
+        }
+        CpuIsaChoice::Scalar => CpuMoeIsa::Scalar,
+    }
+}
+
+/// Returns `true` if the host CPU supports AVX2 + F16C + FMA (`x86-64-v3`).
+#[must_use]
+pub fn cpu_supports_avx2_moe() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("f16c")
+            && std::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Returns `true` if the host CPU supports all required AVX-512 instructions.
+#[must_use]
+pub fn cpu_supports_avx512_moe() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512bw")
+            && std::is_x86_feature_detected!("avx512vl")
+            && std::is_x86_feature_detected!("f16c")
+            && std::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Resolves active CPU MoE ISA (`AVX-512 -> AVX2 -> Scalar`), respecting `XEDEEK_CPU_ISA=scalar|avx2|avx512`.
+#[must_use]
+pub fn resolve_cpu_moe_isa() -> CpuMoeIsa {
+    if let Some(env_isa) = parse_env_isa_override() {
+        return env_isa;
+    }
+    resolve_isa_choice(
+        CpuIsaChoice::Auto,
+        cpu_supports_avx512_moe(),
+        cpu_supports_avx2_moe(),
+    )
+}
+
+/// Resolves the active CPU MoE ISA for a specific weight format (`W4A16_G128` vs `W3A16_G64`).
+///
+/// Precedence:
+/// 1. Explicit `XEDEEK_CPU_ISA=scalar|avx2|avx512` environment override (clamped to host support).
+/// 2. Process-wide policy set via [`set_cpu_moe_isa_policy`] (clamped to host support).
+/// 3. Highest ISA supported by the host (`AVX-512 -> AVX2 -> Scalar`).
+#[must_use]
+pub fn resolve_cpu_moe_isa_for(fmt: MoeWeightFormat) -> CpuMoeIsa {
+    if let Some(env_isa) = parse_env_isa_override() {
+        return env_isa;
+    }
+    let policy = cpu_moe_isa_policy();
+    let choice = match fmt {
+        MoeWeightFormat::W4A16G128 => policy.w4a16,
+        MoeWeightFormat::W3A16G64 => policy.w3a16,
+    };
+    resolve_isa_choice(choice, cpu_supports_avx512_moe(), cpu_supports_avx2_moe())
+}
+
+fn parse_env_isa_override() -> Option<CpuMoeIsa> {
+    let env_val = std::env::var("XEDEEK_CPU_ISA").ok()?;
+    let trimmed = env_val.trim();
+    if trimmed.eq_ignore_ascii_case("scalar") {
+        return Some(CpuMoeIsa::Scalar);
+    }
+    if trimmed.eq_ignore_ascii_case("avx2") {
+        return Some(resolve_isa_choice(
+            CpuIsaChoice::Avx2,
+            cpu_supports_avx512_moe(),
+            cpu_supports_avx2_moe(),
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case("avx512") {
+        return Some(resolve_isa_choice(
+            CpuIsaChoice::Avx512,
+            cpu_supports_avx512_moe(),
+            cpu_supports_avx2_moe(),
+        ));
+    }
+    None
+}
+
+/// Non-owning borrowed view of one MoE expert's quantized weights in DDR5 RAM.
+#[derive(Debug, Clone, Copy)]
+pub struct CpuExpertView<'a> {
+    /// Tile-interleaved `[2 * inter, hidden]` `gate_up` quantized words.
+    pub gate_up_qw: &'a [u32],
+    /// Tile-interleaved `[2 * inter, hidden]` `gate_up` FP16 scales.
+    pub gate_up_sc: &'a [u16],
+    /// Standard `[hidden, inter]` `down` quantized words.
+    pub down_qw: &'a [u32],
+    /// Standard `[hidden, inter]` `down` FP16 scales.
+    pub down_sc: &'a [u16],
+}
+
+impl CpuExpertView<'_> {
+    /// Validates that all four backing slices match the expected sizes for `(hidden, inter)`.
+    pub fn validate(
+        &self,
+        gu_fmt: MoeWeightFormat,
+        dn_fmt: MoeWeightFormat,
+        hidden: usize,
+        inter: usize,
+    ) -> Result<(), CpuMoeError> {
+        let checks = [
+            (
+                "gate_up_qw",
+                gu_fmt.qweight_u32_count(2 * inter, hidden),
+                self.gate_up_qw.len(),
+            ),
+            (
+                "gate_up_sc",
+                gu_fmt.scale_f16_count(2 * inter, hidden),
+                self.gate_up_sc.len(),
+            ),
+            (
+                "down_qw",
+                dn_fmt.qweight_u32_count(hidden, inter),
+                self.down_qw.len(),
+            ),
+            (
+                "down_sc",
+                dn_fmt.scale_f16_count(hidden, inter),
+                self.down_sc.len(),
+            ),
+        ];
+        for (what, expected, actual) in checks {
+            if actual < expected {
+                return Err(CpuMoeError::BufferLengthMismatch {
+                    what,
+                    expected,
+                    actual,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One unique cold expert grouped across `1..=8` tokens for microbatch / verify.
+#[derive(Debug, Clone, Copy)]
+pub struct CpuExpertBatchGroup<'a> {
+    /// Borrowed quantized expert weights.
+    pub expert: CpuExpertView<'a>,
+    /// Active token count in `[0, 8]`.
+    pub num_tokens: usize,
+    /// Token indices into `x_f16[num_tokens, hidden]` and `y_out[num_tokens, hidden]`.
+    pub token_indices: [usize; 8],
+    /// Routing weights aligned with `token_indices[..num_tokens]`.
+    pub route_weights: [f32; 8],
+}
+
+/// One unique cold expert grouped across an arbitrary prefill chunk (`M >= 1`).
+#[derive(Debug, Clone, Copy)]
+pub struct CpuExpertPrefillGroup<'a> {
+    /// Borrowed quantized expert weights.
+    pub expert: CpuExpertView<'a>,
+    /// Token indices routed to this expert.
+    pub token_indices: &'a [usize],
+    /// Routing weights aligned with `token_indices`.
+    pub route_weights: &'a [f32],
+}

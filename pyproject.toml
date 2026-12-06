@@ -1,0 +1,53 @@
+[project]
+name = "xedeek-dev-tools"
+version = "0.1.0"
+description = "Optional Python benchmarking, evaluation, and independent FP64 golden oracle tooling for XeDeek"
+readme = "README.md"
+license = { text = "MIT OR Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = ["numpy>=2.0"]
+
+[project.urls]
+Homepage = "https://github.com/fdkevin0/XeDeek"
+Repository = "https://github.com/fdkevin0/XeDeek"
+Issues = "https://github.com/fdkevin0/XeDeek/issues"
+
+[dependency-groups]
+dev = ["pytest>=8.0", "ruff>=0.8", "ty>=1.2,<2.0"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests/python"]
+pythonpath = ["tools"]
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+xfail_strict = true
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["tools", "tests"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "PT"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+
+[tool.ty.environment]
+extra-paths = ["tools", "tools/golden"]
+
+[[tool.ty.overrides]]
+include = ["tools/quantize_autoround.py"]
+
+[tool.ty.overrides.rules]
+# Optional Colab/GPU quantization stack (`torch`, `auto_round`, `transformers`, `huggingface_hub`)
+# is lazy-imported only when running quantization and is intentionally absent from the offline venv.
+import-not-found = "ignore"

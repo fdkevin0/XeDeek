@@ -1,0 +1,15 @@
+{
+  "host": "127.0.0.1",
+  "port": 8080,
+  "default_model": "qwen4-35b-a3b",
+  "idle_timeout_secs": 30,
+  "keep_alive_secs": 0,
+  "drain_timeout_secs": 30,
+  "kv_cache_disk_gb": 32.0,
+  "kv_cache_ttl_hours": 72.0,
+  "session_log_max_mb": 100,
+  "max_batch_size": 1,
+  "max_queued_requests": 4,
+  "fail_fast_on_full": false,
+  "moe_cpu_threads": 0
+}

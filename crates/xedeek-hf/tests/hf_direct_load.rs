@@ -1,0 +1,1116 @@
+//! Integration tests for direct HuggingFace Safetensors loading and inspection.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use tempfile::TempDir;
+use xedeek_core::quant::nvfp4::quantize_pack_nvfp4_g16;
+use xedeek_core::quant::w4a16::dequantize_unpack_w4a16_g128;
+use xedeek_core::{ModelFamily, TensorDType};
+use xedeek_hf::{
+    compute_hf_dir_fingerprint, concat_packed_linears, dequantize_ple_q8_row, dir_has_dspark_mtp,
+    dir_has_embedded_mtp, dir_has_vision_weights, inspect_hf_dir, inspect_hf_draft_dir,
+    load_deinterleaved_q_gate, load_dspark_mtp_weights, load_dynamic_hc, load_fused_gate_up,
+    load_fused_qkv, load_inkling_experts_layer, load_inkling_f32, load_linear,
+    load_moe_experts_layer, load_norm_f32, load_ple_meta, load_ple_proj, pack_f32_linear,
+    pack_ple_ram_table, write_safetensors, HfDraftFamily, HfPleDtype, HfPleMeta, HfPleShardSpan,
+    MoeQuantMode, PackedExpertBank, PleRamQuant, SafetensorsLoader, SafetensorsOutputTensor,
+    EXPECTED_MTP_TENSORS, MTP_TENSORS_FILENAME,
+};
+
+fn f32_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
+    vals.iter()
+        .flat_map(|&v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+        .collect()
+}
+
+fn f32_to_le_bytes(vals: &[f32]) -> Vec<u8> {
+    vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn i64_to_le_bytes(vals: &[i64]) -> Vec<u8> {
+    vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn make_deterministic_matrix(rows: usize, cols: usize, scale: f32) -> Vec<f32> {
+    (0..rows * cols)
+        .map(|i| {
+            let x = ((i.wrapping_mul(2654435761) >> 20) & 0xFF) as f32 / 128.0 - 1.0;
+            x * scale
+        })
+        .collect()
+}
+
+fn write_st(path: &Path, entries: &[(String, &'static str, Vec<usize>, Vec<u8>)]) {
+    let mut map = BTreeMap::new();
+    for (name, dtype, shape, data) in entries {
+        map.insert(
+            name.clone(),
+            SafetensorsOutputTensor {
+                dtype,
+                shape: shape.clone(),
+                data: data.as_slice(),
+            },
+        );
+    }
+    write_safetensors(path, &map, None).expect("write_safetensors");
+}
+
+fn st_entry(
+    name: impl Into<String>,
+    dtype: &'static str,
+    shape: Vec<usize>,
+    data: Vec<u8>,
+) -> (String, &'static str, Vec<usize>, Vec<u8>) {
+    (name.into(), dtype, shape, data)
+}
+
+fn build_dspark_entries() -> Vec<(String, &'static str, Vec<usize>, Vec<u8>)> {
+    let mut entries = vec![
+        st_entry(
+            "fuse_weight",
+            "BF16",
+            vec![4, 4],
+            f32_to_bf16_bytes(&[0.25; 16]),
+        ),
+        st_entry(
+            "mask_embed",
+            "BF16",
+            vec![256],
+            f32_to_bf16_bytes(&vec![0.1; 256]),
+        ),
+        st_entry(
+            "norm.weight",
+            "BF16",
+            vec![256],
+            f32_to_bf16_bytes(&vec![1.0; 256]),
+        ),
+        st_entry(
+            "markov_head.dflare_norm.weight",
+            "BF16",
+            vec![256],
+            f32_to_bf16_bytes(&vec![1.0; 256]),
+        ),
+        st_entry(
+            "markov_head.hidden_out.weight",
+            "BF16",
+            vec![256, 16],
+            f32_to_bf16_bytes(&vec![0.01; 256 * 16]),
+        ),
+        st_entry(
+            "markov_head.hidden_out.bias",
+            "BF16",
+            vec![256],
+            f32_to_bf16_bytes(&vec![0.0; 256]),
+        ),
+        st_entry(
+            "markov_head.markov_w1.weight",
+            "BF16",
+            vec![64, 16],
+            f32_to_bf16_bytes(&vec![0.02; 64 * 16]),
+        ),
+        st_entry(
+            "markov_head.rnn_proj.weight",
+            "BF16",
+            vec![48, 2 * 16 + 2 * 256],
+            f32_to_bf16_bytes(&vec![0.03; 48 * (2 * 16 + 2 * 256)]),
+        ),
+        st_entry(
+            "markov_head.rnn_proj.bias",
+            "BF16",
+            vec![48],
+            f32_to_bf16_bytes(&[0.0; 48]),
+        ),
+    ];
+    for l in 0..3 {
+        let lp = format!("layers.{l}");
+        entries.extend([
+            st_entry(
+                format!("{lp}.input_layernorm.weight"),
+                "BF16",
+                vec![256],
+                f32_to_bf16_bytes(&vec![1.0; 256]),
+            ),
+            st_entry(
+                format!("{lp}.dflare_norm.weight"),
+                "BF16",
+                vec![256],
+                f32_to_bf16_bytes(&vec![1.0; 256]),
+            ),
+            st_entry(
+                format!("{lp}.post_attention_layernorm.weight"),
+                "BF16",
+                vec![256],
+                f32_to_bf16_bytes(&vec![1.0; 256]),
+            ),
+            st_entry(
+                format!("{lp}.self_attn.q_proj.weight"),
+                "BF16",
+                vec![256, 256],
+                f32_to_bf16_bytes(&vec![0.01; 256 * 256]),
+            ),
+            st_entry(
+                format!("{lp}.self_attn.k_proj.weight"),
+                "BF16",
+                vec![128, 256],
+                f32_to_bf16_bytes(&vec![0.01; 128 * 256]),
+            ),
+            st_entry(
+                format!("{lp}.self_attn.v_proj.weight"),
+                "BF16",
+                vec![128, 256],
+                f32_to_bf16_bytes(&vec![0.01; 128 * 256]),
+            ),
+            st_entry(
+                format!("{lp}.self_attn.k_proj_ctx.weight"),
+                "BF16",
+                vec![128, 256],
+                f32_to_bf16_bytes(&vec![0.01; 128 * 256]),
+            ),
+            st_entry(
+                format!("{lp}.self_attn.v_proj_ctx.weight"),
+                "BF16",
+                vec![128, 256],
+                f32_to_bf16_bytes(&vec![0.01; 128 * 256]),
+            ),
+            st_entry(
+                format!("{lp}.self_attn.o_proj.weight"),
+                "BF16",
+                vec![256, 256],
+                f32_to_bf16_bytes(&vec![0.01; 256 * 256]),
+            ),
+            st_entry(
+                format!("{lp}.self_attn.q_norm.weight"),
+                "BF16",
+                vec![64],
+                f32_to_bf16_bytes(&vec![1.0; 64]),
+            ),
+            st_entry(
+                format!("{lp}.self_attn.k_norm.weight"),
+                "BF16",
+                vec![64],
+                f32_to_bf16_bytes(&vec![1.0; 64]),
+            ),
+            st_entry(
+                format!("{lp}.self_attn.k_norm_ctx.weight"),
+                "BF16",
+                vec![64],
+                f32_to_bf16_bytes(&vec![1.0; 64]),
+            ),
+            st_entry(
+                format!("{lp}.mlp.gate_proj.weight"),
+                "BF16",
+                vec![128, 256],
+                f32_to_bf16_bytes(&vec![0.125; 128 * 256]),
+            ),
+            st_entry(
+                format!("{lp}.mlp.up_proj.weight"),
+                "BF16",
+                vec![128, 256],
+                f32_to_bf16_bytes(&vec![0.5; 128 * 256]),
+            ),
+            st_entry(
+                format!("{lp}.mlp.down_proj.weight"),
+                "BF16",
+                vec![256, 128],
+                f32_to_bf16_bytes(&vec![0.01; 256 * 128]),
+            ),
+        ]);
+    }
+    entries
+}
+
+#[test]
+fn inspect_hf_dir_detects_qwen38_flash_next_ple_mtp_vision_and_fingerprint() {
+    let dir = TempDir::new().expect("tempdir");
+    let cfg = r#"{
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "model_type": "qwen4_moe",
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "hidden_size": 256,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "intermediate_size": 512,
+            "moe_intermediate_size": 128,
+            "shared_expert_intermediate_size": 128,
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "vocab_size": 1024,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0,
+            "full_attention_interval": 4,
+            "linear_num_key_heads": 2,
+            "linear_key_head_dim": 32,
+            "linear_num_value_heads": 4,
+            "linear_value_head_dim": 32,
+            "linear_conv_kernel_dim": 4,
+            "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+            "hc_count": 4,
+            "hc_lowrank": 32,
+            "ple_layer_ids": [2],
+            "ngram_size": 3,
+            "heads_per_ngram": 8,
+            "ple_embed_dim": 256
+        }
+    }"#;
+    fs::write(dir.path().join("config.json"), cfg).expect("write config");
+
+    let ple_rows = f32_to_bf16_bytes(&make_deterministic_matrix(32, 16, 0.5));
+    let ple_key = f32_to_bf16_bytes(&make_deterministic_matrix(1024, 256, 0.1));
+    let ple_val = f32_to_bf16_bytes(&make_deterministic_matrix(256, 256, 0.1));
+    let ple_conv = f32_to_le_bytes(&vec![0.1; 1024 * 4]);
+    let hc_down = f32_to_bf16_bytes(&vec![0.01; 32 * 1024]);
+    let hc_up = f32_to_bf16_bytes(&vec![0.01; 1024 * 32]);
+    let vis_w = f32_to_bf16_bytes(&[0.1; 16]);
+    let lm_w = f32_to_bf16_bytes(&vec![0.01; 1024 * 256]);
+
+    write_st(
+        &dir.path().join("model.safetensors"),
+        &[
+            st_entry(
+                "model.language_model.embed_tokens.weight",
+                "BF16",
+                vec![1024, 256],
+                lm_w.clone(),
+            ),
+            st_entry("lm_head.weight", "BF16", vec![1024, 256], lm_w),
+            st_entry(
+                "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight",
+                "BF16",
+                vec![32, 1024],
+                hc_down,
+            ),
+            st_entry(
+                "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight",
+                "BF16",
+                vec![1024, 32],
+                hc_up,
+            ),
+            st_entry(
+                "model.language_model.layers.1.ple.key_proj.weight",
+                "BF16",
+                vec![1024, 256],
+                ple_key,
+            ),
+            st_entry(
+                "model.language_model.layers.1.ple.value_proj.weight",
+                "BF16",
+                vec![256, 256],
+                ple_val,
+            ),
+            st_entry(
+                "model.language_model.layers.1.ple.conv1d.weight",
+                "F32",
+                vec![1024, 1, 4],
+                ple_conv,
+            ),
+            st_entry(
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
+                "BF16",
+                vec![32, 16],
+                ple_rows,
+            ),
+            st_entry(
+                "model.visual.patch_embed.proj.weight",
+                "BF16",
+                vec![4, 4],
+                vis_w,
+            ),
+        ],
+    );
+
+    let mtp_w = f32_to_bf16_bytes(&vec![0.2; 256]);
+    write_st(
+        &dir.path().join("model_extra_tensors.safetensors"),
+        &[st_entry(
+            "mtp.pre_fc_norm_embedding.weight",
+            "BF16",
+            vec![256],
+            mtp_w,
+        )],
+    );
+
+    let manifest = inspect_hf_dir(dir.path()).expect("inspect_hf_dir");
+    assert_eq!(manifest.family, ModelFamily::FlashNextMoe);
+    assert_eq!(manifest.config.hidden_size, 256);
+    assert_eq!(manifest.config.num_hidden_layers, 4);
+    assert!(manifest.has_vision);
+    assert!(!manifest.has_dspark_mtp);
+    assert!(dir_has_vision_weights(dir.path()));
+    assert!(!dir_has_dspark_mtp(dir.path()));
+    // Only 1 of 31 MTP tensors present -> not complete embedded MTP
+    assert!(!dir_has_embedded_mtp(dir.path()));
+
+    let ple = manifest.ple_meta.expect("real PLE detected");
+    assert_eq!(ple.total_rows, 32);
+    assert_eq!(ple.ple_dim, 16);
+    assert_eq!(ple.shards.len(), 1);
+    assert_eq!(ple.shards[0].dtype, HfPleDtype::Bf16);
+    assert_eq!(ple.shards[0].row_count, 32);
+    assert_eq!(ple.shards[0].byte_len, 32 * 16 * 2);
+
+    let fhc = manifest.final_dhc.expect("final DHC detected");
+    assert_eq!(fhc.lowrank, 32);
+    assert_eq!(fhc.up_k_pad, 128);
+
+    let fp1 = compute_hf_dir_fingerprint(dir.path()).expect("fp1");
+    assert_eq!(fp1, manifest.fingerprint);
+
+    let loader = SafetensorsLoader::open(dir.path()).expect("open");
+    assert!(loader.has("mtp.pre_fc_norm_embedding.weight"));
+    let span = loader
+        .tensor_file_span(
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
+        )
+        .expect("span");
+    assert_eq!(span.byte_len, 32 * 16 * 2);
+}
+
+#[test]
+fn inspect_hf_dir_detects_inkling_dspark_and_dflash2_draft() {
+    let dir = TempDir::new().expect("tempdir");
+    let cfg = r#"{
+        "architectures": ["Inkling2LoopForConditionalGeneration"],
+        "model_type": "inkling2_loop",
+        "text_config": {
+            "model_type": "inkling2_loop_text",
+            "hidden_size": 256,
+            "num_hidden_layers": 24,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "intermediate_size": 128,
+            "n_routed_experts": 4,
+            "num_experts_per_tok": 2,
+            "vocab_size": 512,
+            "rms_norm_eps": 1e-6,
+            "sliding_window_size": 1024,
+            "loop_config": {
+                "core_start": 6,
+                "core_end": 18,
+                "num_passes": 3,
+                "gate_rank": 32
+            }
+        }
+    }"#;
+    fs::write(dir.path().join("config.json"), cfg).expect("write config");
+    write_st(
+        &dir.path().join("model.safetensors"),
+        &[
+            st_entry(
+                "model.llm.embed.weight",
+                "BF16",
+                vec![512, 256],
+                f32_to_bf16_bytes(&vec![0.1; 512 * 256]),
+            ),
+            st_entry(
+                "model.llm.norm.weight",
+                "BF16",
+                vec![256],
+                f32_to_bf16_bytes(&vec![1.0; 256]),
+            ),
+            st_entry(
+                "model.llm.layers.0.mlp.experts.w13_weight",
+                "U8",
+                vec![4, 256, 128],
+                vec![0x11; 4 * 256 * 128],
+            ),
+            st_entry(
+                "model.llm.layers.0.mlp.experts.w13_weight_scale",
+                "F8_E4M3",
+                vec![4, 256, 16],
+                vec![0x38; 4 * 256 * 16],
+            ),
+            st_entry(
+                "model.llm.layers.0.mlp.experts.w13_weight_amax",
+                "F32",
+                vec![4],
+                f32_to_le_bytes(&[2.0, 4.0, 6.0, 8.0]),
+            ),
+            st_entry(
+                "model.llm.layers.0.mlp.experts.w13_weight_outer_scale_denominator",
+                "F32",
+                vec![1],
+                f32_to_le_bytes(&[2.0]),
+            ),
+            st_entry(
+                "model.llm.layers.0.mlp.experts.w2_weight",
+                "U8",
+                vec![4, 256, 64],
+                vec![0x22; 4 * 256 * 64],
+            ),
+            st_entry(
+                "model.llm.layers.0.mlp.experts.w2_weight_scale",
+                "F8_E4M3",
+                vec![4, 256, 8],
+                vec![0x38; 4 * 256 * 8],
+            ),
+            st_entry(
+                "model.llm.layers.0.mlp.experts.w2_weight_amax",
+                "F32",
+                vec![4],
+                f32_to_le_bytes(&[1.0, 2.0, 3.0, 4.0]),
+            ),
+            st_entry(
+                "model.llm.layers.0.mlp.experts.w2_weight_outer_scale_denominator",
+                "F32",
+                vec![1],
+                f32_to_le_bytes(&[4.0]),
+            ),
+        ],
+    );
+
+    write_st(
+        &dir.path().join(MTP_TENSORS_FILENAME),
+        &build_dspark_entries(),
+    );
+
+    let manifest = inspect_hf_dir(dir.path()).expect("inspect inkling");
+    assert_eq!(manifest.family, ModelFamily::InklingLoopedMoe);
+    assert_eq!(manifest.config.num_experts, 4);
+    assert_eq!(manifest.config.loop_start_layer, 6);
+    assert_eq!(manifest.config.loop_end_layer, 18);
+    assert_eq!(manifest.config.loop_count, 3);
+    assert_eq!(manifest.config.controller_rank, 32);
+    assert_eq!(manifest.gu_dtype, TensorDType::Nvfp4G16);
+    assert_eq!(manifest.dn_dtype, TensorDType::Nvfp4G16);
+    assert!(manifest.has_dspark_mtp);
+    assert!(dir_has_dspark_mtp(dir.path()));
+
+    let main_loader = SafetensorsLoader::open(dir.path()).expect("open main");
+    assert!(!main_loader.has("layers.0.input_layernorm.weight"));
+    let (gu_bank, dn_bank) =
+        load_inkling_experts_layer(&main_loader, "model.llm.layers.", 0, 4, 128, 256)
+            .expect("load inkling nvfp4 experts via amax/denom");
+    assert_eq!(gu_bank.dtype(), TensorDType::Nvfp4G16);
+    assert_eq!(dn_bank.dtype(), TensorDType::Nvfp4G16);
+    assert_eq!(
+        gu_bank.global_scales(),
+        &[1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0][..]
+    );
+    assert_eq!(dn_bank.global_scales(), &[0.25, 0.5, 0.75, 1.0][..]);
+
+    let dspark = load_dspark_mtp_weights(dir.path(), &manifest.config).expect("load dspark");
+    assert_eq!(dspark.layers.len(), 3);
+    assert_eq!(dspark.rank, 16);
+    assert_eq!(dspark.fuse_alpha.len(), 16);
+    assert_eq!(dspark.markov_w1_f16.len(), 64 * 16 * 2);
+    assert_eq!(dspark.rnn_w_sp_f16.len(), 48 * 32 * 2);
+    // Regression guard: `launch_inkling_dspark_swiglu` requires contiguous `[gate; up]` rows,
+    // not TILE_N=16 interleaved `load_fused_gate_up`.
+    let gate_ref = pack_f32_linear(&vec![0.125; 128 * 256], 128, 256, TensorDType::W4A16G128)
+        .expect("pack gate ref");
+    let up_ref = pack_f32_linear(&vec![0.5; 128 * 256], 128, 256, TensorDType::W4A16G128)
+        .expect("pack up ref");
+    let expected_gu = concat_packed_linears(&[gate_ref, up_ref]).expect("concat gate_up ref");
+    assert_eq!(
+        dspark.layers[0].gate_up.qweight_bytes(),
+        expected_gu.qweight_bytes(),
+        "DSpark gate_up qweight must be contiguous [gate; up]"
+    );
+    assert_eq!(
+        dspark.layers[0].gate_up.scale_bytes(),
+        expected_gu.scale_bytes(),
+        "DSpark gate_up scales must be contiguous [gate; up]"
+    );
+
+    let draft_dir = TempDir::new().expect("draft dir");
+    let draft_cfg = r#"{
+        "architectures": ["DFlashDraftModel"],
+        "model_type": "dflash_qwen3",
+        "hidden_size": 256,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 64,
+        "intermediate_size": 512,
+        "vocab_size": 1024,
+        "block_size": 16,
+        "mask_token_id": 151669,
+        "target_layer_ids": [1, 3, 5, 7]
+    }"#;
+    fs::write(draft_dir.path().join("config.json"), draft_cfg).expect("write draft config");
+    write_st(
+        &draft_dir.path().join("model.safetensors"),
+        &[st_entry(
+            "norm.weight",
+            "BF16",
+            vec![256],
+            f32_to_bf16_bytes(&vec![1.0; 256]),
+        )],
+    );
+    let draft_info = inspect_hf_draft_dir(draft_dir.path()).expect("inspect draft");
+    assert_eq!(draft_info.draft_family, Some(HfDraftFamily::DFlash2));
+    let dcfg = draft_info.dflash2.expect("dflash2 config");
+    assert_eq!(dcfg.block_size, 16);
+    assert_eq!(dcfg.mask_token_id, 151669);
+}
+
+#[test]
+fn load_linear_fusions_moe_dhc_and_ple_roundtrip_end_to_end() {
+    let dir = TempDir::new().expect("tempdir");
+
+    let q_mat = make_deterministic_matrix(128, 128, 0.4);
+    let k_mat = make_deterministic_matrix(64, 128, 0.4);
+    let v_mat = make_deterministic_matrix(64, 128, 0.4);
+    let q_interleaved = make_deterministic_matrix(256, 128, 0.3);
+    let gate_mat = make_deterministic_matrix(128, 128, 0.4);
+    let up_mat = make_deterministic_matrix(128, 128, 0.4);
+    let dn_mat = make_deterministic_matrix(128, 128, 0.4);
+
+    let nv_src = make_deterministic_matrix(32, 128, 0.5);
+    let (nv_qw_expected, nv_sc_expected, nv_gs_expected) =
+        quantize_pack_nvfp4_g16(&nv_src, 32, 128).expect("quant nvfp4");
+    assert!(!nv_qw_expected.is_empty() && !nv_sc_expected.is_empty() && nv_gs_expected > 0.0);
+
+    let hc_down = make_deterministic_matrix(32, 128, 0.1);
+    let hc_up = make_deterministic_matrix(128, 32, 0.1);
+    let hc_inj = make_deterministic_matrix(4, 128, 0.1);
+    let ple_key = make_deterministic_matrix(256, 128, 0.2);
+    let ple_val = make_deterministic_matrix(128, 128, 0.2);
+    let ple_shard = make_deterministic_matrix(16, 16, 0.5);
+
+    let st_path = dir.path().join("model.safetensors");
+    write_st(
+        &st_path,
+        &[
+            st_entry(
+                "l0.q_proj.weight",
+                "BF16",
+                vec![128, 128],
+                f32_to_bf16_bytes(&q_mat),
+            ),
+            st_entry(
+                "l0.k_proj.weight",
+                "BF16",
+                vec![64, 128],
+                f32_to_bf16_bytes(&k_mat),
+            ),
+            st_entry(
+                "l0.v_proj.weight",
+                "BF16",
+                vec![64, 128],
+                f32_to_bf16_bytes(&v_mat),
+            ),
+            st_entry(
+                "l0.q_gated.weight",
+                "BF16",
+                vec![256, 128],
+                f32_to_bf16_bytes(&q_interleaved),
+            ),
+            st_entry(
+                "l0.gate_proj.weight",
+                "BF16",
+                vec![128, 128],
+                f32_to_bf16_bytes(&gate_mat),
+            ),
+            st_entry(
+                "l0.up_proj.weight",
+                "BF16",
+                vec![128, 128],
+                f32_to_bf16_bytes(&up_mat),
+            ),
+            st_entry(
+                "l0.norm.weight",
+                "BF16",
+                vec![128],
+                f32_to_bf16_bytes(&vec![0.5; 128]),
+            ),
+            st_entry(
+                "model.layers.0.mlp.experts.0.gate_proj.weight",
+                "BF16",
+                vec![128, 128],
+                f32_to_bf16_bytes(&gate_mat),
+            ),
+            st_entry(
+                "model.layers.0.mlp.experts.0.up_proj.weight",
+                "BF16",
+                vec![128, 128],
+                f32_to_bf16_bytes(&up_mat),
+            ),
+            st_entry(
+                "model.layers.0.mlp.experts.0.down_proj.weight",
+                "BF16",
+                vec![128, 128],
+                f32_to_bf16_bytes(&dn_mat),
+            ),
+            st_entry(
+                "model.layers.0.mlp.experts.1.gate_proj.weight",
+                "BF16",
+                vec![128, 128],
+                f32_to_bf16_bytes(&gate_mat),
+            ),
+            st_entry(
+                "model.layers.0.mlp.experts.1.up_proj.weight",
+                "BF16",
+                vec![128, 128],
+                f32_to_bf16_bytes(&up_mat),
+            ),
+            st_entry(
+                "model.layers.0.mlp.experts.1.down_proj.weight",
+                "BF16",
+                vec![128, 128],
+                f32_to_bf16_bytes(&dn_mat),
+            ),
+            st_entry(
+                "hc.input_mix_weight_down.weight",
+                "BF16",
+                vec![32, 128],
+                f32_to_bf16_bytes(&hc_down),
+            ),
+            st_entry(
+                "hc.input_mix_weight_up.weight",
+                "BF16",
+                vec![128, 32],
+                f32_to_bf16_bytes(&hc_up),
+            ),
+            st_entry(
+                "hc.block_inject_weight.weight",
+                "F32",
+                vec![4, 128],
+                f32_to_le_bytes(&hc_inj),
+            ),
+            st_entry(
+                "model.layers.1.ple.key_proj.weight",
+                "BF16",
+                vec![256, 128],
+                f32_to_bf16_bytes(&ple_key),
+            ),
+            st_entry(
+                "model.layers.1.ple.value_proj.weight",
+                "BF16",
+                vec![128, 128],
+                f32_to_bf16_bytes(&ple_val),
+            ),
+            st_entry(
+                "model.layers.1.ple.ple_embedding.layer_multipliers",
+                "I64",
+                vec![3],
+                i64_to_le_bytes(&[1, 31, 997]),
+            ),
+            st_entry(
+                "model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes",
+                "I64",
+                vec![4],
+                i64_to_le_bytes(&[17, 19, 23, 29]),
+            ),
+            st_entry(
+                "model.layers.1.ple.ple_embedding.ngram_heads_offsets",
+                "I64",
+                vec![4],
+                i64_to_le_bytes(&[0, 17, 36, 59]),
+            ),
+            st_entry(
+                "model.layers.1.ple.norm_key.weight",
+                "F32",
+                vec![256],
+                f32_to_le_bytes(&vec![0.0; 256]),
+            ),
+            st_entry(
+                "model.layers.1.ple.norm_query.weight",
+                "F32",
+                vec![256],
+                f32_to_le_bytes(&vec![0.0; 256]),
+            ),
+            st_entry(
+                "model.layers.1.ple.norm_conv.weight",
+                "F32",
+                vec![256],
+                f32_to_le_bytes(&vec![0.0; 256]),
+            ),
+            st_entry(
+                "model.layers.1.ple.conv1d.weight",
+                "F32",
+                vec![256, 1, 4],
+                f32_to_le_bytes(&vec![0.25; 256 * 4]),
+            ),
+            st_entry(
+                "model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
+                "BF16",
+                vec![16, 16],
+                f32_to_bf16_bytes(&ple_shard),
+            ),
+        ],
+    );
+    let loader = SafetensorsLoader::open(dir.path()).expect("open");
+
+    let qkv = load_fused_qkv(
+        &loader,
+        "l0.q_proj",
+        "l0.k_proj",
+        "l0.v_proj",
+        TensorDType::W4A16G128,
+        (128, 128),
+    )
+    .expect("load_fused_qkv");
+    assert_eq!(qkv.dtype(), TensorDType::W4A16G128);
+    assert_eq!((qkv.rows(), qkv.cols()), (256, 128));
+
+    let q_q8 = load_linear(&loader, "l0.q_proj", TensorDType::Q8_0, (128, 128)).expect("q8");
+    assert_eq!(q_q8.dtype(), TensorDType::Q8_0);
+
+    let (q_only, gate_only) = load_deinterleaved_q_gate(
+        &loader,
+        "l0.q_gated",
+        2,
+        64,
+        TensorDType::W4A16G128,
+        (128, 128),
+    )
+    .expect("deinterleave");
+    assert_eq!((q_only.rows(), q_only.cols()), (128, 128));
+    assert_eq!((gate_only.rows(), gate_only.cols()), (128, 128));
+
+    let gu = load_fused_gate_up(
+        &loader,
+        "l0.gate_proj",
+        "l0.up_proj",
+        TensorDType::W4A16G128,
+        (128, 128),
+    )
+    .expect("fused gate_up");
+    assert_eq!((gu.rows(), gu.cols()), (256, 128));
+
+    let norm = load_norm_f32(&loader, "l0.norm.weight", true).expect("norm");
+    assert!((norm[0] - 1.5).abs() < 1e-3);
+
+    // MoE bank loading (W4A16_G128)
+    let (gu_bank, dn_bank) = load_moe_experts_layer(
+        &loader,
+        "model.layers.",
+        0,
+        2,
+        128,
+        128,
+        MoeQuantMode::W4a16G128,
+        (128, 128),
+    )
+    .expect("moe");
+    assert_eq!(gu_bank.dtype(), TensorDType::W4A16G128);
+    assert_eq!(dn_bank.dtype(), TensorDType::W4A16G128);
+    let PackedExpertBank::W4a16 {
+        num_experts,
+        rows_per_expert,
+        cols,
+        qw,
+        sc,
+    } = dn_bank
+    else {
+        panic!("expected W4a16 expert bank");
+    };
+    assert_eq!((num_experts, rows_per_expert, cols), (2, 128, 128));
+    let e0_qw_len = qw.len() / 2;
+    let e0_sc_len = sc.len() / 2;
+    let recon = dequantize_unpack_w4a16_g128(&qw[..e0_qw_len], &sc[..e0_sc_len], 128, 128)
+        .expect("dequant");
+    assert_eq!(recon.len(), 128 * 128);
+
+    // Dynamic HC
+    let dhc = load_dynamic_hc(&loader, "hc", false, true).expect("dhc");
+    assert_eq!((dhc.lowrank, dhc.up_k_pad), (32, 128));
+    assert!(dhc.inject_f16.is_some());
+
+    // PLE proj + meta + RAM compressed Q8_0 / W4A16 packing
+    let ple_proj = load_ple_proj(&loader, "model.layers.", 1, false).expect("ple proj");
+    assert_eq!((ple_proj.key_rows, ple_proj.val_rows), (256, 128));
+    let ple_meta = load_ple_meta(&loader, "model.layers.", 1, 151645).expect("ple meta");
+    assert_eq!(
+        (ple_meta.ngram_size, ple_meta.n_heads, ple_meta.conv_k),
+        (3, 4, 4)
+    );
+
+    let span = loader
+        .tensor_file_span("model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight")
+        .expect("span");
+    let hf_ple = HfPleMeta {
+        proj_dtype: TensorDType::W4A16G128,
+        conv_k: 4,
+        ple_dim: 16,
+        total_rows: 16,
+        shards: vec![HfPleShardSpan {
+            shard_index: 0,
+            path: span.path,
+            byte_offset: span.byte_offset,
+            byte_len: span.byte_len,
+            row_start: 0,
+            row_count: 16,
+            dtype: HfPleDtype::Bf16,
+        }],
+        weight_scale: None,
+        eos_token_id: 248_044,
+    };
+
+    let q8_bytes = pack_ple_ram_table(&hf_ple, PleRamQuant::Q8_0).expect("pack ple q8");
+    assert_eq!(q8_bytes.len(), 16 * (16 + 2));
+    let mut row0_out = vec![0.0f32; 16];
+    dequantize_ple_q8_row(&q8_bytes[..18], &mut row0_out, 16).expect("dequant q8");
+    assert!((row0_out[0] - ple_shard[0]).abs() < 0.05);
+
+    let w4_bytes = pack_ple_ram_table(&hf_ple, PleRamQuant::W4a16).expect("pack ple w4");
+    assert_eq!(w4_bytes.len(), 16 * (8 + 2));
+}
+
+fn build_mtp_core_entries() -> Vec<(String, &'static str, Vec<usize>, Vec<u8>)> {
+    let dummy = f32_to_bf16_bytes(&[0.5; 4]);
+    EXPECTED_MTP_TENSORS
+        .iter()
+        .filter(|&&n| {
+            n != "mtp.layers.0.mlp.experts.gate_up_proj"
+                && n != "mtp.layers.0.mlp.experts.down_proj"
+        })
+        .map(|&n| st_entry(n, "BF16", vec![4], dummy.clone()))
+        .collect()
+}
+
+#[test]
+fn embedded_mtp_detects_unfused_2d_autoround_experts() {
+    let dir = TempDir::new().expect("tempdir");
+    let cfg = r#"{
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "model_type": "qwen4_moe",
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "hidden_size": 256,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "intermediate_size": 512,
+            "moe_intermediate_size": 128,
+            "shared_expert_intermediate_size": 128,
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "vocab_size": 1024,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0,
+            "full_attention_interval": 4,
+            "linear_num_key_heads": 2,
+            "linear_key_head_dim": 32,
+            "linear_num_value_heads": 4,
+            "linear_value_head_dim": 32,
+            "linear_conv_kernel_dim": 4,
+            "hc_count": 4,
+            "hc_lowrank": 32
+        }
+    }"#;
+    fs::write(dir.path().join("config.json"), cfg).expect("write config");
+    write_st(
+        &dir.path().join("model.safetensors"),
+        &[st_entry(
+            "lm_head.weight",
+            "BF16",
+            vec![1024, 256],
+            f32_to_bf16_bytes(&vec![0.01; 1024 * 256]),
+        )],
+    );
+
+    // Core 29 tensors alone without experts must NOT report embedded MTP.
+    let mut extra = build_mtp_core_entries();
+    write_st(&dir.path().join("model_extra_tensors.safetensors"), &extra);
+    assert!(!dir_has_embedded_mtp(dir.path()));
+
+    // Adding AutoRound 0.18.0 unfused 2D per-expert weights enables embedded MTP detection.
+    let dummy = f32_to_bf16_bytes(&[0.25; 16]);
+    extra.extend([
+        st_entry(
+            "mtp.layers.0.mlp.experts.0.gate_proj.weight",
+            "BF16",
+            vec![4, 4],
+            dummy.clone(),
+        ),
+        st_entry(
+            "mtp.layers.0.mlp.experts.0.up_proj.weight",
+            "BF16",
+            vec![4, 4],
+            dummy.clone(),
+        ),
+        st_entry(
+            "mtp.layers.0.mlp.experts.0.down_proj.weight",
+            "BF16",
+            vec![4, 4],
+            dummy,
+        ),
+    ]);
+    write_st(&dir.path().join("model_extra_tensors.safetensors"), &extra);
+
+    assert!(dir_has_embedded_mtp(dir.path()));
+    let manifest = inspect_hf_dir(dir.path()).expect("inspect unfused mtp");
+    assert!(manifest.has_embedded_mtp);
+    assert_eq!(manifest.draft_family, Some(HfDraftFamily::Qwen4Mtp));
+}
+
+#[test]
+fn load_inkling_experts_mxfp8_applies_ue8m0_scales_and_rejects_missing_scale() {
+    let dir = TempDir::new().expect("tempdir");
+    // FP8 E4M3FN byte 0x38 == +1.0; UE8M0 byte 124 == 2^(124 - 127) == 0.125.
+    // Raw unscaled F8_E4M3 would decode to 1.0, whereas scaled MXFP8 decodes to 0.125.
+    let w13_raw = vec![0x38u8; 2 * 256 * 128];
+    let w13_sc = vec![124u8; 2 * 256 * 4];
+    let w2_raw = vec![0x38u8; 2 * 128 * 128];
+    let w2_sc = vec![123u8; 2 * 128 * 4]; // 2^-4 = 0.0625
+
+    write_st(
+        &dir.path().join("model.safetensors"),
+        &[
+            st_entry(
+                "model.llm.layers.20.mlp.experts.w13_weight",
+                "F8_E4M3",
+                vec![2, 256, 128],
+                w13_raw.clone(),
+            ),
+            st_entry(
+                "model.llm.layers.20.mlp.experts.w13_weight_scale",
+                "U8",
+                vec![2, 256, 4],
+                w13_sc,
+            ),
+            st_entry(
+                "model.llm.layers.20.mlp.experts.w2_weight",
+                "F8_E4M3",
+                vec![2, 128, 128],
+                w2_raw,
+            ),
+            st_entry(
+                "model.llm.layers.20.mlp.experts.w2_weight_scale",
+                "U8",
+                vec![2, 128, 4],
+                w2_sc,
+            ),
+            // Missing scale tensor must error instead of silently decoding unscaled FP8.
+            st_entry(
+                "model.llm.layers.21.mlp.experts.w13_weight",
+                "F8_E4M3",
+                vec![2, 256, 128],
+                w13_raw,
+            ),
+        ],
+    );
+
+    let loader = SafetensorsLoader::open(dir.path()).expect("open");
+    let (sh13, vals13) =
+        load_inkling_f32(&loader, "model.llm.layers.20.mlp.experts.w13_weight").expect("mxfp8 w13");
+    assert_eq!(sh13, vec![2, 256, 128]);
+    assert!((vals13[0] - 0.125).abs() < 1e-6, "got {}", vals13[0]);
+
+    let (gu_bank, dn_bank) =
+        load_inkling_experts_layer(&loader, "model.llm.layers.", 20, 2, 128, 128)
+            .expect("load inkling mxfp8 layer");
+    let PackedExpertBank::W4a16 { qw, sc, .. } = dn_bank else {
+        panic!("expected W4a16 down bank from MXFP8");
+    };
+    assert_eq!(gu_bank.dtype(), TensorDType::W4A16G128);
+    let e0_recon = dequantize_unpack_w4a16_g128(&qw[..qw.len() / 2], &sc[..sc.len() / 2], 128, 128)
+        .expect("dequant w2");
+    assert!(
+        (e0_recon[0] - 0.0625).abs() < 0.01,
+        "expected ~0.0625 (scaled MXFP8), got {}",
+        e0_recon[0]
+    );
+
+    assert!(load_inkling_f32(&loader, "model.llm.layers.21.mlp.experts.w13_weight").is_err());
+}
+
+#[test]
+fn has_available_draft_and_resolve_tokenizer_path_cover_all_tiers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    assert!(!xedeek_hf::has_available_draft(dir.path(), None));
+    assert!(!xedeek_hf::has_available_draft(
+        dir.path(),
+        Some(Path::new(""))
+    ));
+    assert!(xedeek_hf::has_available_draft(
+        dir.path(),
+        Some(Path::new("/tmp/custom-draft"))
+    ));
+
+    // DSpark MTP in model_dir triggers has_available_draft even without explicit draft_model.
+    write_st(
+        &dir.path().join(xedeek_hf::MTP_TENSORS_FILENAME),
+        &[
+            st_entry(
+                "markov_head.markov_w1.weight",
+                "F32",
+                vec![4],
+                vec![0u8; 16],
+            ),
+            st_entry("fuse_weight", "F32", vec![4], vec![0u8; 16]),
+        ],
+    );
+    assert!(xedeek_hf::has_available_draft(dir.path(), None));
+
+    // Tokenizer path resolution: empty -> None, compat -> compat, primary -> primary, override -> override.
+    assert_eq!(xedeek_hf::resolve_tokenizer_path(dir.path(), None), None);
+    let compat_dir = dir.path().join("tokenizer-compat");
+    fs::create_dir_all(&compat_dir).expect("mkdir compat");
+    let compat_tok = compat_dir.join("tokenizer.json");
+    fs::write(&compat_tok, "{}").expect("write compat");
+    assert_eq!(
+        xedeek_hf::resolve_tokenizer_path(dir.path(), None),
+        Some(compat_tok)
+    );
+
+    let primary_tok = dir.path().join("tokenizer.json");
+    fs::write(&primary_tok, "{}").expect("write primary");
+    assert_eq!(
+        xedeek_hf::resolve_tokenizer_path(dir.path(), Some(Path::new(""))),
+        Some(primary_tok)
+    );
+    assert_eq!(
+        xedeek_hf::resolve_tokenizer_path(dir.path(), Some(Path::new("/custom/tok.json"))),
+        Some(std::path::PathBuf::from("/custom/tok.json"))
+    );
+}
+
+#[test]
+fn inspect_dflash2_supports_8_aux_layers_and_rope_parameters_theta() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = r#"{
+        "architectures": ["DFlashDraftModel"],
+        "model_type": "qwen3",
+        "hidden_size": 256,
+        "intermediate_size": 512,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 64,
+        "vocab_size": 1024,
+        "rope_parameters": { "rope_theta": 10000000, "rope_type": "default" },
+        "dflash_config": {
+            "block_size": 16,
+            "mask_token_id": 248077,
+            "target_layer_ids": [1, 10, 18, 27, 35, 44, 52, 61]
+        }
+    }"#;
+    fs::write(dir.path().join("config.json"), cfg).expect("write config");
+    write_st(
+        &dir.path().join("model.safetensors"),
+        &[st_entry(
+            "fc.weight",
+            "BF16",
+            vec![256, 2048],
+            vec![0u8; 256 * 2048 * 2],
+        )],
+    );
+
+    let manifest = xedeek_hf::inspect_hf_draft_dir(dir.path()).expect("inspect 8-layer dflash");
+    assert_eq!(manifest.config.num_aux_layers, 8);
+    assert_eq!(
+        manifest.config.aux_layers(),
+        &[1, 10, 18, 27, 35, 44, 52, 61]
+    );
+    assert!((manifest.config.rope_theta - 10_000_000.0).abs() < 1.0);
+    assert_eq!(manifest.dflash2.expect("dflash2").mask_token_id, 248_077);
+
+    // >8 target_layer_ids must return an explicit error instead of silent truncation.
+    let bad_cfg = cfg.replace(
+        "[1, 10, 18, 27, 35, 44, 52, 61]",
+        "[1, 2, 3, 4, 5, 6, 7, 8, 9]",
+    );
+    fs::write(dir.path().join("config.json"), bad_cfg).expect("write bad config");
+    assert!(xedeek_hf::inspect_hf_draft_dir(dir.path()).is_err());
+}

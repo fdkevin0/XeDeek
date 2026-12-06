@@ -1,0 +1,55 @@
+[package]
+name = "xedeek-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Safe Rust Ollama-like daemon CLI and OpenAI server entrypoint (xedeek) for XeDeek"
+
+[[bin]]
+name = "xedeek"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+async-trait.workspace = true
+bytes.workspace = true
+clap = { version = "4", features = ["derive"] }
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+sd-notify = "0.4"
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = [
+  "rt-multi-thread",
+  "macros",
+  "sync",
+  "signal",
+  "net",
+  "time",
+  "process",
+  "io-util",
+] }
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+xedeek-core.workspace = true
+xedeek-cpu-moe.workspace = true
+xedeek-engine.workspace = true
+xedeek-hf = { workspace = true, features = ["hub", "tokenizer"] }
+xedeek-l0.workspace = true
+xedeek-runtime.workspace = true
+xedeek-server.workspace = true
+
+[dev-dependencies]
+hyper = { workspace = true, features = ["server"] }
+schemars.workspace = true
+tokio = { workspace = true, features = ["io-util", "test-util"] }
+
+[lints]
+workspace = true

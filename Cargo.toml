@@ -1,0 +1,120 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/xedeek-core",
+  "crates/xedeek-runtime",
+  "crates/xedeek-hf",
+  "crates/xedeek-l0",
+  "crates/xedeek-cpu-moe",
+  "crates/xedeek-engine",
+  "crates/xedeek-server",
+  "crates/xedeek-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/fdkevin0/XeDeek"
+
+[workspace.dependencies]
+async-trait = "0.1"
+base64 = { version = "0.23", default-features = false, features = ["std"] }
+bytemuck = { version = "1", default-features = false, features = ["derive"] }
+bytes = "1"
+half = { version = "2", default-features = false, features = [
+  "std",
+  "bytemuck",
+] }
+hex = { version = "0.4", default-features = false, features = ["std"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+llguidance = { version = "1.9", default-features = false, features = ["ahash"] }
+proptest = "1"
+rand = { version = "0.9", default-features = false, features = [
+  "std",
+  "std_rng",
+  "os_rng",
+] }
+rand_chacha = { version = "0.9", default-features = false, features = [
+  "std",
+  "os_rng",
+] }
+rayon = "1"
+schemars = "1"
+serde = { version = "1", default-features = false, features = [
+  "derive",
+  "std",
+] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", default-features = false }
+tokio-util = { version = "0.7", default-features = false }
+toktrie = { version = "1.9", default-features = false }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+rustls = { version = "0.23", default-features = false, features = [
+  "aws-lc-rs",
+  "std",
+  "tls12",
+] }
+rustls-native-certs = "0.8"
+ureq = { version = "3", default-features = false, features = [
+  "rustls-no-provider",
+] }
+
+xedeek-core = { version = "0.1.0", path = "crates/xedeek-core" }
+xedeek-cpu-moe = { version = "0.1.0", path = "crates/xedeek-cpu-moe" }
+xedeek-engine = { version = "0.1.0", path = "crates/xedeek-engine" }
+xedeek-hf = { version = "0.1.0", path = "crates/xedeek-hf" }
+xedeek-l0 = { version = "0.1.0", path = "crates/xedeek-l0" }
+xedeek-runtime = { version = "0.1.0", path = "crates/xedeek-runtime" }
+xedeek-server = { version = "0.1.0", path = "crates/xedeek-server" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# High-signal restriction lints
+allow_attributes_without_reason = "warn"
+dbg_macro = "warn"
+print_stdout = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "warn"
+# Pragmatic pedantic allows for hot-path numeric/ML/FFI systems code
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_ptr_alignment = "allow"
+cast_sign_loss = "allow"
+doc_markdown = "allow"
+fn_params_excessive_bools = "allow"
+items_after_statements = "allow"
+many_single_char_names = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+return_self_not_must_use = "allow"
+similar_names = "allow"
+struct_excessive_bools = "allow"
+struct_field_names = "allow"
+too_many_arguments = "allow"
+too_many_lines = "allow"
+unreadable_literal = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

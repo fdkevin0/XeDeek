@@ -1,0 +1,19 @@
+[package]
+name = "xedeek-cpu-moe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Quarantined pure-Rust AVX-512 / AVX2 CPU MoE execution engine (W3A16_G64, W4A16_G128, mixed) with CCX-aware SpinPool and ReadOnlyMmap."
+
+[dependencies]
+half.workspace = true
+libc = "0.2"
+memmap2 = "0.9"
+thiserror.workspace = true
+xedeek-core.workspace = true
+
+# Quarantined SIMD/mmap boundary; `src/lib.rs` opts in with `#![allow(unsafe_code)]`.
+[lints]
+workspace = true

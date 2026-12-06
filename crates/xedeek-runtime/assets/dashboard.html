@@ -1,0 +1,843 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>XeDeek Observability</title>
+<style>
+:root{
+  --bg:#090d14;--panel:#101620;--panel-2:#151d29;--border:#222e40;--border-hi:#31435c;
+  --text:#e6edf3;--text-dim:#b6c2d1;--muted:#7e90a8;
+  --accent:#38bdf8;--green:#22c55e;--amber:#f59e0b;--red:#ef4444;
+  --purple:#a78bfa;--cyan:#06b6d4;--indigo:#818cf8;--rose:#f43f5e;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{
+  background:var(--bg);color:var(--text);
+  font:12.5px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+  padding:14px 18px 28px;max-width:1600px;margin:0 auto;
+}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
+header{
+  display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;
+  gap:10px;padding:11px 15px;background:var(--panel);border:1px solid var(--border);
+  border-radius:10px;margin-bottom:12px;
+}
+.title-group,.hdr-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.brand{font-weight:700;font-size:14.5px;letter-spacing:.4px;color:var(--accent)}
+.model-name{font-weight:600;font-size:13.5px;color:var(--text)}
+.model-name.muted{font-weight:500;color:var(--muted)}
+.chip{
+  display:inline-flex;align-items:center;gap:5px;padding:2px 8px;
+  border-radius:999px;font-size:11px;font-weight:600;line-height:1.4;
+  background:var(--panel-2);border:1px solid var(--border);color:var(--muted);
+}
+.chip.ok,.chip.on{color:var(--green);border-color:rgba(34,197,94,.35);background:rgba(34,197,94,.1)}
+.chip.active{color:var(--green);border-color:rgba(34,197,94,.45);background:rgba(34,197,94,.14)}
+.chip.warn{color:var(--amber);border-color:rgba(245,158,11,.4);background:rgba(245,158,11,.12)}
+.chip.err{color:var(--red);border-color:rgba(239,68,68,.45);background:rgba(239,68,68,.13)}
+.chip.info{color:var(--accent);border-color:rgba(56,189,248,.35);background:rgba(56,189,248,.1)}
+.dot{width:7px;height:7px;border-radius:50%;background:currentColor}
+.chip.active .dot{animation:pulse 1.2s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.8)}}
+.seg{
+  display:inline-flex;background:var(--panel-2);border:1px solid var(--border);
+  border-radius:7px;overflow:hidden;
+}
+.seg button{
+  background:transparent;border:none;color:var(--muted);cursor:pointer;
+  padding:3px 8px;font-size:11px;font-weight:600;border-right:1px solid var(--border);
+}
+.seg button:last-child{border-right:none}
+.seg button:hover{color:var(--text)}
+.seg button.sel{background:rgba(56,189,248,.16);color:var(--accent)}
+.hdr-link{
+  color:var(--muted);text-decoration:none;font-size:11.5px;padding:3px 8px;
+  border:1px solid var(--border);border-radius:6px;background:var(--panel-2);
+}
+.hdr-link:hover{color:var(--text);border-color:var(--accent)}
+
+.active-banner{
+  display:none;margin-bottom:12px;padding:9px 14px;border-radius:9px;
+  background:rgba(56,189,248,.08);border:1px solid rgba(56,189,248,.35);
+  justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;font-size:12px;
+}
+.active-banner.show{display:flex}
+.error-banner{
+  display:none;margin-bottom:12px;padding:9px 14px;border-radius:9px;
+  background:rgba(239,68,68,.1);border:1px solid rgba(239,68,68,.4);
+  color:var(--red);font-size:12px;word-break:break-word;
+}
+.error-banner.show{display:block}
+
+.kpi-grid{
+  display:grid;grid-template-columns:repeat(4,minmax(0,1fr));
+  gap:12px;margin-bottom:12px;
+}
+@media(max-width:1100px){.kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:600px){.kpi-grid{grid-template-columns:1fr}}
+
+.two-col{
+  display:grid;grid-template-columns:1.05fr 1fr;gap:12px;margin-bottom:12px;
+}
+@media(max-width:1040px){.two-col{grid-template-columns:1fr}}
+
+.card{
+  background:var(--panel);border:1px solid var(--border);border-radius:10px;
+  padding:12px 14px;min-width:0;
+}
+.card-head{
+  font-size:10.5px;text-transform:uppercase;letter-spacing:.65px;color:var(--muted);
+  margin-bottom:7px;display:flex;justify-content:space-between;align-items:center;gap:8px;
+}
+.kpi-val{font-size:25px;font-weight:700;letter-spacing:-.5px;line-height:1.15}
+.kpi-val .unit{font-size:12px;font-weight:500;color:var(--muted);margin-left:3px}
+.kpi-row{
+  display:flex;flex-wrap:wrap;gap:6px 12px;margin-top:6px;
+  font-size:11.5px;color:var(--text-dim);
+}
+.kpi-row b{color:var(--text);font-weight:600}
+.kpi-sub{font-size:11px;color:var(--muted);margin-top:5px}
+
+.wf-svg{width:100%;height:34px;display:block;border-radius:6px;background:var(--panel-2)}
+.wf-legend{
+  display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px 10px;
+  margin-top:9px;
+}
+@media(max-width:600px){.wf-legend{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.wf-item{
+  display:flex;align-items:center;justify-content:space-between;gap:6px;
+  background:var(--panel-2);border:1px solid var(--border);border-radius:6px;
+  padding:4px 8px;font-size:11px;
+}
+.wf-lbl{display:inline-flex;align-items:center;gap:6px;color:var(--text-dim)}
+.swatch{width:8px;height:8px;border-radius:2px;flex-shrink:0}
+
+.gauge-list{display:flex;flex-direction:column;gap:8px}
+.g-head{display:flex;justify-content:space-between;align-items:baseline;font-size:11px;color:var(--text-dim);margin-bottom:3px;gap:8px}
+.g-track{height:7px;background:#1b2433;border-radius:999px;overflow:hidden}
+.g-fill{height:100%;border-radius:999px;transition:width .3s ease}
+.hw-strip{
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(108px,1fr));
+  gap:6px;margin-top:10px;
+}
+.hw-cell{
+  background:var(--panel-2);border:1px solid var(--border);border-radius:6px;
+  padding:5px 8px;
+}
+.hw-k{font-size:10px;text-transform:uppercase;letter-spacing:.45px;color:var(--muted)}
+.hw-v{font-size:12px;font-weight:600;color:var(--text);margin-top:1px}
+
+.dist-split{display:flex;flex-direction:column;gap:12px}
+.sub-title{
+  display:flex;justify-content:space-between;align-items:baseline;
+  font-size:11px;color:var(--muted);margin-bottom:5px;
+}
+.sub-title strong{color:var(--text-dim);font-size:11.5px}
+.k-svg{width:100%;height:112px;display:block;background:var(--panel-2);border:1px solid var(--border);border-radius:7px}
+.tier-svg{width:100%;height:22px;display:block;border-radius:5px;background:var(--panel-2)}
+.tier-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;font-size:11px}
+
+.spark-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+@media(max-width:600px){.spark-grid{grid-template-columns:1fr}}
+.spark-box{
+  position:relative;background:var(--panel-2);border:1px solid var(--border);
+  border-radius:8px;padding:8px 10px;
+}
+.spark-head{
+  display:flex;justify-content:space-between;align-items:baseline;
+  margin-bottom:4px;font-size:11px;color:var(--muted);gap:6px;
+}
+.spark-head strong{color:var(--text);font-size:11.5px}
+svg.spark{width:100%;height:70px;display:block;cursor:crosshair}
+.spark-tip{
+  position:absolute;pointer-events:none;display:none;z-index:20;
+  background:#0a0f18;border:1px solid var(--border-hi);border-radius:5px;
+  padding:3px 7px;font-size:10.5px;color:var(--text);white-space:nowrap;
+  box-shadow:0 4px 12px rgba(0,0,0,.45);
+}
+
+.table-wrap{overflow-x:auto;max-height:520px}
+table{width:100%;border-collapse:collapse;font-size:11.5px}
+th{
+  position:sticky;top:0;background:var(--panel);z-index:2;
+  text-align:left;padding:7px 8px;font-size:10.5px;text-transform:uppercase;
+  letter-spacing:.45px;color:var(--muted);border-bottom:1px solid var(--border);
+  white-space:nowrap;
+}
+td{
+  padding:6px 8px;border-bottom:1px solid rgba(34,46,64,.65);
+  white-space:nowrap;color:var(--text-dim);
+}
+tr:last-child td{border-bottom:none}
+tr:hover td{background:rgba(56,189,248,.04)}
+.num{text-align:right}
+.pill{
+  display:inline-block;padding:1px 6px;border-radius:999px;font-size:10.5px;font-weight:600;
+}
+.pill-stop,.pill-l1{background:rgba(34,197,94,.14);color:var(--green)}
+.pill-tool_calls,.pill-l2{background:rgba(6,182,212,.16);color:var(--cyan)}
+.pill-length,.pill-l3{background:rgba(245,158,11,.15);color:var(--amber)}
+.pill-disconnect,.pill-shutdown,.pill-miss{background:rgba(126,144,168,.16);color:var(--muted)}
+.pill-error{background:rgba(239,68,68,.16);color:var(--red)}
+.c-ok{color:var(--green)}.c-warn{color:var(--amber)}.c-err{color:var(--red)}.c-hi{color:var(--accent)}
+.empty{color:var(--muted);text-align:center;padding:20px}
+</style>
+</head>
+<body>
+<header>
+  <div class="title-group">
+    <span class="brand">XeDeek</span>
+    <span id="h-model" class="model-name mono">—</span>
+    <span id="h-ctx" class="chip mono">ctx —</span>
+    <span id="h-quant" class="chip mono" style="display:none"></span>
+    <span id="h-experts" class="chip mono" style="display:none"></span>
+    <span id="h-dflash" class="chip">DFlash2 OFF</span>
+    <span id="h-status" class="chip"><span class="dot"></span><span id="h-status-txt">UNLOADED</span></span>
+    <span id="h-pid" class="chip mono" style="display:none"></span>
+    <span id="h-ttl" class="chip mono" style="display:none"></span>
+    <span id="h-queue" class="chip mono">act 0 · q 0</span>
+    <span id="h-rej" class="chip err mono" style="display:none"></span>
+  </div>
+  <div class="hdr-right">
+    <span id="h-uptime" class="mono" style="color:var(--muted);font-size:11.5px"></span>
+    <div id="poll-seg" class="seg" role="group" aria-label="Refresh interval">
+      <button type="button" data-ms="1000" class="sel">1s</button>
+      <button type="button" data-ms="2000">2s</button>
+      <button type="button" data-ms="5000">5s</button>
+      <button type="button" data-ms="0">Pause</button>
+    </div>
+    <a class="hdr-link mono" href="/metrics" target="_blank">/metrics</a>
+    <a class="hdr-link mono" href="/api/metrics" target="_blank">/api/metrics</a>
+  </div>
+</header>
+
+<div id="daemon-err-banner" class="error-banner mono"></div>
+
+<div id="active-banner" class="active-banner mono">
+  <div><strong class="c-hi">IN-FLIGHT</strong> &nbsp; prompt=<span id="ab-prompt">0</span> &nbsp; cached=<span id="ab-cached">0</span> &nbsp; gen=<span id="ab-gen">0</span> &nbsp; kv=<span id="ab-kv">0.0%</span> &nbsp; queued=<span id="ab-queued">0</span></div>
+  <div>live=<strong id="ab-toks" class="c-hi">0.0</strong> tok/s &nbsp; elapsed=<span id="ab-elapsed">0.0</span>s</div>
+</div>
+
+<section class="kpi-grid">
+  <div class="card">
+    <div class="card-head"><span>Decode Throughput</span><span id="k-tok-tag" class="chip mono">last</span></div>
+    <div class="kpi-val mono c-hi"><span id="k-toks">0.0</span><span class="unit">tok/s</span></div>
+    <div id="k-tpot-slo" class="kpi-row mono"><span>TPOT P50 <b>—</b></span><span>P95 <b>—</b></span><span>P99 <b>—</b></span></div>
+    <div id="k-tok-sub" class="kpi-sub mono">0 tok · 0 reqs</div>
+  </div>
+  <div class="card">
+    <div class="card-head"><span>TTFT Latency</span><span id="k-dur-p95" class="mono">dur P95 —</span></div>
+    <div class="kpi-val mono"><span id="k-ttft">0.0</span><span class="unit">ms</span></div>
+    <div id="k-ttft-slo" class="kpi-row mono"><span>P50 <b>—</b></span><span>P95 <b>—</b></span><span>P99 <b>—</b></span></div>
+    <div id="k-queue-slo" class="kpi-sub mono">Queue P50 — · P95 — · P99 —</div>
+  </div>
+  <div class="card">
+    <div class="card-head"><span>Speculative Decode</span><span id="k-slope" class="mono">k_slope —</span></div>
+    <div class="kpi-val mono" style="color:var(--purple)"><span id="k-accept">0.0</span><span class="unit">%</span></div>
+    <div id="k-spec-row" class="kpi-row mono"><span>avg_k <b>—</b></span><span>tok/step <b>—</b></span></div>
+    <div id="k-spec-sub" class="kpi-sub mono">0 / 0 accepted · 0 rounds</div>
+  </div>
+  <div class="card">
+    <div class="card-head"><span>MoE Residency &amp; EPLB</span><span id="k-swaps-badge" class="chip ok mono">swaps/r 0.00</span></div>
+    <div class="kpi-val mono" style="color:var(--green)"><span id="k-dechit">—</span><span class="unit">dec</span></div>
+    <div id="k-res-row" class="kpi-row mono"><span>pre <b>—</b></span><span>slots <b>—</b></span></div>
+    <div id="k-res-sub" class="kpi-sub mono">swaps 0 pre + 0 dec</div>
+  </div>
+</section>
+
+<section class="two-col">
+  <div class="card">
+    <div class="card-head"><span>Verify Step Waterfall (Mean ms/step)</span><span id="wf-total" class="mono">0.00 ms/step</span></div>
+    <svg id="svg-wf" class="wf-svg" viewBox="0 0 600 34" preserveAspectRatio="none"></svg>
+    <div id="wf-legend" class="wf-legend mono"></div>
+  </div>
+  <div class="card">
+    <div class="card-head"><span>Hardware Health &amp; Roofline</span><span id="hw-throttle" class="chip mono">GPU —</span></div>
+    <div class="gauge-list">
+      <div>
+        <div class="g-head"><span>VRAM Resident vs Safe Cap</span><span id="g-vram-txt" class="mono">—</span></div>
+        <div class="g-track"><div id="g-vram" class="g-fill" style="width:0%;background:var(--accent)"></div></div>
+      </div>
+      <div>
+        <div class="g-head"><span>GTT Resident / Host RAM</span><span id="g-gtt-txt" class="mono">—</span></div>
+        <div class="g-track"><div id="g-gtt" class="g-fill" style="width:0%;background:var(--purple)"></div></div>
+      </div>
+      <div>
+        <div class="g-head"><span>DDR5 Cold-MoE Bandwidth (64 GB/s cap)</span><span id="g-ddr5-txt" class="mono">—</span></div>
+        <div class="g-track"><div id="g-ddr5" class="g-fill" style="width:0%;background:var(--amber)"></div></div>
+      </div>
+    </div>
+    <div class="hw-strip mono">
+      <div class="hw-cell"><div class="hw-k">GPU Clock</div><div id="hw-clk" class="hw-v">—</div></div>
+      <div class="hw-cell"><div class="hw-k">CCS Busy</div><div id="hw-ccs" class="hw-v">—</div></div>
+      <div class="hw-cell"><div class="hw-k">Pkg / VRAM °C</div><div id="hw-gtemp" class="hw-v">—</div></div>
+      <div class="hw-cell"><div class="hw-k">CPU °C</div><div id="hw-ctemp" class="hw-v">—</div></div>
+      <div class="hw-cell"><div class="hw-k">GPU Energy</div><div id="hw-eng" class="hw-v">—</div></div>
+      <div class="hw-cell"><div class="hw-k">Disk / Cache</div><div id="hw-io" class="hw-v">—</div></div>
+    </div>
+  </div>
+</section>
+
+<section class="two-col">
+  <div class="card">
+    <div class="card-head"><span>Distributions &amp; Prefix Cache Tiers</span><span id="l3-recall-chip" class="chip mono">L3 recall —</span></div>
+    <div class="dist-split">
+      <div>
+        <div class="sub-title"><strong>Draft k Distribution (k=1..8)</strong><span id="k-dist-tot" class="mono">0 rounds</span></div>
+        <svg id="svg-khist" class="k-svg" viewBox="0 0 420 112" preserveAspectRatio="none"></svg>
+      </div>
+      <div>
+        <div class="sub-title"><strong>Prefix Cache Tiers (L1 / L2 / L3 / Miss)</strong><span id="tier-hit-pct" class="mono">token hit 0.0%</span></div>
+        <svg id="svg-tiers" class="tier-svg" viewBox="0 0 420 22" preserveAspectRatio="none"></svg>
+        <div id="tier-chips" class="tier-chips mono"></div>
+      </div>
+    </div>
+  </div>
+  <div class="card">
+    <div class="card-head"><span>Recent 50 Requests Sparklines</span><span id="sp-count" class="mono">0 reqs</span></div>
+    <div class="spark-grid">
+      <div class="spark-box" data-sp="tok">
+        <div class="spark-head"><strong>Decode tok/s</strong><span id="sp-tok-range" class="mono">—</span></div>
+        <svg id="svg-tok" class="spark" viewBox="0 0 300 70" preserveAspectRatio="none"></svg>
+        <div class="spark-tip mono"></div>
+      </div>
+      <div class="spark-box" data-sp="step">
+        <div class="spark-head"><strong>ms / step</strong><span id="sp-step-range" class="mono">—</span></div>
+        <svg id="svg-step" class="spark" viewBox="0 0 300 70" preserveAspectRatio="none"></svg>
+        <div class="spark-tip mono"></div>
+      </div>
+      <div class="spark-box" data-sp="hit">
+        <div class="spark-head"><strong>dec_hit %</strong><span id="sp-hit-range" class="mono">—</span></div>
+        <svg id="svg-hit" class="spark" viewBox="0 0 300 70" preserveAspectRatio="none"></svg>
+        <div class="spark-tip mono"></div>
+      </div>
+      <div class="spark-box" data-sp="ddr5">
+        <div class="spark-head"><strong>DDR5 GB/s</strong><span id="sp-ddr5-range" class="mono">—</span></div>
+        <svg id="svg-ddr5" class="spark" viewBox="0 0 300 70" preserveAspectRatio="none"></svg>
+        <div class="spark-tip mono"></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="card">
+  <div class="card-head"><span>Forensic Recent Requests</span><span id="tbl-summary" class="mono">last 50</span></div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Time</th><th>Client</th><th>Tier+Restore</th><th class="num">Cached/Prompt</th>
+          <th class="num">Gen</th><th class="num">TTFT</th><th class="num">Decode</th>
+          <th class="num">Acc% / k / t·s</th><th class="num">ms/step</th>
+          <th class="num">dec / pre hit</th><th class="num">DDR5</th>
+          <th class="num">swaps/r</th><th class="num">GAP (d+lm+c+s)</th><th>Finish</th>
+        </tr>
+      </thead>
+      <tbody id="req-tbody">
+        <tr><td colspan="14" class="empty">Waiting for requests…</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+const fmtMiB = b => (b / 1048576).toFixed(0) + ' MiB';
+const fmtGiB = b => (b / 1073741824).toFixed(2) + ' GiB';
+const fmtInt = n => Number(n || 0).toLocaleString();
+const fmtNum = (v, dp = 1) => (v == null || !Number.isFinite(Number(v))) ? '—' : Number(v).toFixed(dp);
+const fmtPct = (v, dp = 1) => (v == null || !Number.isFinite(Number(v))) ? '—' : (Number(v) * 100).toFixed(dp) + '%';
+const fmtUp = s => {
+  s = Math.floor(s || 0);
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  return 'up ' + (h ? h + 'h ' : '') + m + 'm ' + sec + 's';
+};
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function shortTime(ts) {
+  const s = String(ts || '');
+  const idx = s.indexOf(' ');
+  return idx >= 0 ? s.slice(idx + 1) : s;
+}
+function swapsClass(v) {
+  if (v == null || !Number.isFinite(Number(v))) return '';
+  const n = Number(v);
+  return n <= 1.5 ? 'ok' : (n <= 4.0 ? 'warn' : 'err');
+}
+
+const WF_SEGS = [
+  ['route_wait', 'route_wait', '#818cf8'],
+  ['cpu_cold',   'cpu_cold',   '#f59e0b'],
+  ['draft',      'draft',      '#a78bfa'],
+  ['lm_head',    'lm_head',    '#06b6d4'],
+  ['commit',     'commit',     '#22c55e'],
+  ['submit_gap', 'submit_gap', '#f43f5e'],
+];
+
+function renderWaterfall(wf) {
+  const total = Number(wf.total_step || 0);
+  $('wf-total').textContent = total.toFixed(2) + ' ms/step';
+  const svg = $('svg-wf');
+  const leg = $('wf-legend');
+  if (total <= 0) {
+    svg.innerHTML = `<rect x="0" y="0" width="600" height="34" fill="#151d29"/>` +
+      `<text x="300" y="21" text-anchor="middle" fill="#7e90a8" font-size="11" font-family="ui-monospace,monospace">No verify steps recorded</text>`;
+    leg.innerHTML = WF_SEGS.map(([, lbl, col]) =>
+      `<div class="wf-item"><span class="wf-lbl"><span class="swatch" style="background:${col}"></span>${lbl}</span><span>0.00ms · 0%</span></div>`
+    ).join('');
+    return;
+  }
+  let x = 0, rects = '';
+  const W = 600;
+  for (const [key, lbl, col] of WF_SEGS) {
+    const v = Math.max(0, Number(wf[key] || 0));
+    const pct = (v / total) * 100;
+    const rw = (v / total) * W;
+    if (rw > 0.3) {
+      rects += `<rect x="${x.toFixed(2)}" y="0" width="${rw.toFixed(2)}" height="34" fill="${col}"><title>${lbl}: ${v.toFixed(2)} ms (${pct.toFixed(1)}%)</title></rect>`;
+      if (rw > 44) {
+        rects += `<text x="${(x + rw / 2).toFixed(1)}" y="21" text-anchor="middle" fill="#090d14" font-weight="700" font-size="10.5" font-family="ui-monospace,monospace">${pct.toFixed(0)}%</text>`;
+      }
+      x += rw;
+    }
+  }
+  svg.innerHTML = rects;
+  leg.innerHTML = WF_SEGS.map(([key, lbl, col]) => {
+    const v = Math.max(0, Number(wf[key] || 0));
+    const pct = (v / total) * 100;
+    return `<div class="wf-item"><span class="wf-lbl"><span class="swatch" style="background:${col}"></span>${lbl}</span><span>${v.toFixed(2)}ms · ${pct.toFixed(1)}%</span></div>`;
+  }).join('');
+}
+
+function renderKHist(arr) {
+  const counts = Array.isArray(arr) && arr.length === 8 ? arr.map(n => Number(n || 0)) : [0,0,0,0,0,0,0,0];
+  const tot = counts.reduce((a, b) => a + b, 0);
+  $('k-dist-tot').textContent = fmtInt(tot) + ' rounds';
+  const maxC = Math.max(1, ...counts);
+  const W = 420, H = 112, padL = 10, padR = 10, padT = 18, padB = 22;
+  const innerW = W - padL - padR, innerH = H - padT - padB;
+  const slot = innerW / 8, bw = slot * 0.62;
+  let out = '';
+  for (let i = 0; i < 8; i++) {
+    const c = counts[i];
+    const bh = tot > 0 ? Math.max(c > 0 ? 3 : 0, (c / maxC) * innerH) : 0;
+    const x = padL + i * slot + (slot - bw) / 2;
+    const y = padT + innerH - bh;
+    const pct = tot > 0 ? ((c / tot) * 100).toFixed(1) : '0.0';
+    const col = i >= 4 ? '#38bdf8' : (i >= 2 ? '#a78bfa' : '#818cf8');
+    out += `<rect x="${x.toFixed(1)}" y="${padT}" width="${bw.toFixed(1)}" height="${innerH}" rx="3" fill="#1b2433"/>`;
+    if (bh > 0) {
+      out += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" rx="3" fill="${col}"><title>k=${i+1}: ${fmtInt(c)} (${pct}%)</title></rect>`;
+    }
+    out += `<text x="${(x + bw / 2).toFixed(1)}" y="${H - 6}" text-anchor="middle" fill="#7e90a8" font-size="10.5" font-family="ui-monospace,monospace">k${i+1}</text>`;
+    if (c > 0) {
+      out += `<text x="${(x + bw / 2).toFixed(1)}" y="${Math.max(12, y - 4).toFixed(1)}" text-anchor="middle" fill="#e6edf3" font-size="9.5" font-family="ui-monospace,monospace">${pct}%</text>`;
+    }
+  }
+  $('svg-khist').innerHTML = out;
+}
+
+function renderCacheTiers(tiers, cnt) {
+  const items = [
+    ['L1', Number(tiers.l1 || 0), '#22c55e', 'pill-l1'],
+    ['L2', Number(tiers.l2 || 0), '#06b6d4', 'pill-l2'],
+    ['L3', Number(tiers.l3 || 0), '#f59e0b', 'pill-l3'],
+    ['Miss', Number(tiers.miss || 0), '#64748b', 'pill-miss'],
+  ];
+  const tot = items.reduce((a, b) => a + b[1], 0);
+  const hitPct = (Number(cnt.prefix_cache_hit_ratio || 0) * 100).toFixed(1);
+  $('tier-hit-pct').textContent = `token hit ${hitPct}% (${fmtInt(cnt.cached_tokens_total)}/${fmtInt(cnt.prompt_tokens_total)})`;
+  const svg = $('svg-tiers');
+  if (tot <= 0) {
+    svg.innerHTML = `<rect x="0" y="0" width="420" height="22" fill="#1b2433"/>`;
+  } else {
+    let x = 0, s = '';
+    for (const [lbl, val, col] of items) {
+      const rw = (val / tot) * 420;
+      if (rw > 0.3) {
+        const p = ((val / tot) * 100).toFixed(1);
+        s += `<rect x="${x.toFixed(2)}" y="0" width="${rw.toFixed(2)}" height="22" fill="${col}"><title>${lbl}: ${fmtInt(val)} (${p}%)</title></rect>`;
+        x += rw;
+      }
+    }
+    svg.innerHTML = s;
+  }
+  const l3Extra = (cnt.l3_entries || 0) > 0
+    ? `<span class="chip">L3 disk ${fmtInt(cnt.l3_entries)} · ${fmtGiB(cnt.l3_disk_bytes || 0)}</span>` : '';
+  $('tier-chips').innerHTML = items.map(([lbl, val, , cls]) => {
+    const p = tot > 0 ? ((val / tot) * 100).toFixed(0) : '0';
+    return `<span class="pill ${cls}">${lbl} ${fmtInt(val)} (${p}%)</span>`;
+  }).join('') + l3Extra;
+}
+
+const sparkState = {};
+function renderSparkline(key, svgEl, points, color, rangeEl, unit, dp = 1) {
+  sparkState[key] = {points, color, unit, dp};
+  if (!points.length) {
+    svgEl.innerHTML = '';
+    rangeEl.textContent = '—';
+    return;
+  }
+  const vals = points.map(p => p.v);
+  const min = Math.min(...vals), max = Math.max(...vals);
+  const span = max - min;
+  const W = 300, H = 70, pad = 6;
+  const coords = points.map((p, i) => {
+    const x = points.length === 1 ? W / 2 : (i / (points.length - 1)) * (W - pad * 2) + pad;
+    const y = span > 0 ? (H - pad - ((p.v - min) / span) * (H - pad * 2)) : (H / 2);
+    return {x, y, ...p};
+  });
+  sparkState[key].coords = coords;
+  const poly = coords.map(c => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
+  const area = `${pad},${H - pad} ${poly} ${W - pad},${H - pad}`;
+  const last = coords[coords.length - 1];
+  svgEl.innerHTML =
+    `<polygon points="${area}" fill="${color}" fill-opacity="0.14"/>` +
+    `<polyline points="${poly}" fill="none" stroke="${color}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>` +
+    `<circle cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="2.6" fill="${color}"/>` +
+    `<line class="sp-x" x1="0" y1="0" x2="0" y2="${H}" stroke="${color}" stroke-opacity="0" stroke-width="1" stroke-dasharray="2,2"/>` +
+    `<circle class="sp-dot" cx="0" cy="0" r="3.5" fill="${color}" stroke="#090d14" stroke-width="1.5" opacity="0"/>`;
+  rangeEl.textContent = `${min.toFixed(dp)}–${max.toFixed(dp)} ${unit}`;
+}
+
+document.querySelectorAll('.spark-box').forEach(box => {
+  const key = box.dataset.sp;
+  const svg = box.querySelector('svg.spark');
+  const tip = box.querySelector('.spark-tip');
+  svg.addEventListener('mousemove', ev => {
+    const st = sparkState[key];
+    if (!st || !st.coords || !st.coords.length) return;
+    const rect = svg.getBoundingClientRect();
+    const rx = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * 300;
+    let best = st.coords[0], bestD = Math.abs(best.x - rx);
+    for (let i = 1; i < st.coords.length; i++) {
+      const d = Math.abs(st.coords[i].x - rx);
+      if (d < bestD) { best = st.coords[i]; bestD = d; }
+    }
+    const ln = svg.querySelector('.sp-x'), dt = svg.querySelector('.sp-dot');
+    if (ln) { ln.setAttribute('x1', best.x.toFixed(1)); ln.setAttribute('x2', best.x.toFixed(1)); ln.setAttribute('stroke-opacity', '0.55'); }
+    if (dt) { dt.setAttribute('cx', best.x.toFixed(1)); dt.setAttribute('cy', best.y.toFixed(1)); dt.setAttribute('opacity', '1'); }
+    tip.textContent = `#${best.idx} ${shortTime(best.ts)} · ${best.v.toFixed(st.dp)} ${st.unit}`;
+    tip.style.display = 'block';
+    const leftPx = Math.min(box.clientWidth - tip.offsetWidth - 6, Math.max(6, ev.clientX - box.getBoundingClientRect().left + 8));
+    tip.style.left = leftPx + 'px';
+    tip.style.top = '26px';
+  });
+  svg.addEventListener('mouseleave', () => {
+    tip.style.display = 'none';
+    const ln = svg.querySelector('.sp-x'), dt = svg.querySelector('.sp-dot');
+    if (ln) ln.setAttribute('stroke-opacity', '0');
+    if (dt) dt.setAttribute('opacity', '0');
+  });
+});
+
+function updateUI(d) {
+  const daemon = d.daemon || null;
+  const daemonState = daemon && daemon.state ? String(daemon.state).toLowerCase() : null;
+  const rt = d.runtime || {}, act = d.active || {}, cnt = d.counters || {}, last = d.last || {};
+  const host = d.host || {}, hw = d.hardware || {}, slo = d.slo || {};
+  const spec = d.speculative || {}, res = d.residency || {}, wf = d.waterfall_ms || {};
+  const tiers = d.cache_tiers || {};
+  const reqs = d.requests || {}, rej = d.rejections || {};
+  const rec = d.recent_requests || [];
+
+  const modelEl = $('h-model');
+  const displayModel = (daemon && daemon.active_model)
+    || (daemonState === 'loading' && daemon.target_model)
+    || (daemonState !== 'unloaded' && rt.model_name)
+    || '';
+  if (displayModel) {
+    modelEl.textContent = displayModel;
+    modelEl.className = 'model-name mono';
+  } else {
+    modelEl.textContent = 'No model loaded';
+    modelEl.className = 'model-name mono muted';
+  }
+  $('h-ctx').textContent = rt.max_ctx > 0 ? 'ctx ' + fmtInt(rt.max_ctx) : 'ctx —';
+  if (rt.moe_quant) {
+    $('h-quant').style.display = '';
+    $('h-quant').textContent = rt.moe_quant;
+  } else {
+    $('h-quant').style.display = 'none';
+  }
+  if (rt.num_experts > 0) {
+    $('h-experts').style.display = '';
+    $('h-experts').textContent = `hot ${rt.hot_cap}/${rt.num_experts}`;
+  } else {
+    $('h-experts').style.display = 'none';
+  }
+  const df = $('h-dflash');
+  df.textContent = rt.dflash2_enabled ? 'DFlash2 ON' : 'DFlash2 OFF';
+  df.className = 'chip ' + (rt.dflash2_enabled ? 'on' : '');
+  $('h-uptime').textContent = fmtUp(rt.uptime_s);
+
+  const actCnt = Number(act.active_requests || 0);
+  const qCnt = Number(act.queued_requests || 0);
+  const isActive = actCnt > 0;
+  const statusEl = $('h-status');
+  const statusTxt = $('h-status-txt');
+  const errBanner = $('daemon-err-banner');
+  statusEl.title = '';
+  errBanner.classList.remove('show');
+  if (daemonState === 'unloaded') {
+    statusEl.className = 'chip';
+    statusTxt.textContent = daemon.gpu_idle ? 'UNLOADED · IDLE (gt-c0)' : 'UNLOADED';
+  } else if (daemonState === 'loading') {
+    const stage = daemon.loading_stage || daemon.target_model || '';
+    statusEl.className = 'chip info active';
+    statusTxt.textContent = stage ? `LOADING (${stage})` : 'LOADING';
+  } else if (daemonState === 'ready') {
+    statusEl.className = 'chip ' + (isActive ? 'active' : 'ok');
+    statusTxt.textContent = isActive ? 'READY · ACTIVE' : (daemon.gpu_idle ? 'READY · IDLE (gt-c0)' : 'READY');
+  } else if (daemonState === 'draining') {
+    statusEl.className = 'chip warn active';
+    statusTxt.textContent = 'DRAINING';
+  } else if (daemonState === 'unloading') {
+    statusEl.className = 'chip warn active';
+    statusTxt.textContent = 'UNLOADING';
+  } else if (daemonState === 'failed') {
+    statusEl.className = 'chip err';
+    statusTxt.textContent = 'FAILED';
+    statusEl.title = daemon.last_error || 'Daemon transition failed';
+    if (daemon.last_error) {
+      errBanner.textContent = 'FAILED: ' + daemon.last_error;
+      errBanner.classList.add('show');
+    }
+  } else {
+    statusEl.className = 'chip ' + (isActive ? 'active' : '');
+    statusTxt.textContent = isActive ? 'Active' : 'Idle';
+  }
+
+  const pidEl = $('h-pid');
+  if (daemon && daemon.runner_pid != null) {
+    pidEl.style.display = '';
+    pidEl.textContent = `pid ${daemon.runner_pid}`;
+  } else {
+    pidEl.style.display = 'none';
+  }
+  const ttlEl = $('h-ttl');
+  if (daemon && daemon.keep_alive_remaining_s != null) {
+    ttlEl.style.display = '';
+    ttlEl.textContent = `ttl ${daemon.keep_alive_remaining_s}s`;
+  } else {
+    ttlEl.style.display = 'none';
+  }
+
+  const qChip = $('h-queue');
+  qChip.textContent = `act ${actCnt} · q ${qCnt}`;
+  qChip.className = 'chip mono ' + (qCnt > 0 ? 'warn' : (isActive ? 'info' : ''));
+
+  const r400 = Number(rej.http_400 || 0);
+  const r429 = Number(rej.http_429 || 0);
+  const r503 = Number(rej.http_503 || 0);
+  const rejEl = $('h-rej');
+  if (r400 > 0 || r429 > 0 || r503 > 0) {
+    rejEl.style.display = '';
+    const parts = [`429:${r429}`, `400:${r400}`];
+    if (r503 > 0) parts.unshift(`503:${r503}`);
+    rejEl.textContent = parts.join(' · ');
+  } else {
+    rejEl.style.display = 'none';
+  }
+
+  $('active-banner').classList.toggle('show', isActive);
+  if (isActive) {
+    $('ab-prompt').textContent = fmtInt(act.prompt_tokens);
+    $('ab-cached').textContent = fmtInt(act.cached_tokens);
+    $('ab-gen').textContent = fmtInt(act.gen_tokens);
+    $('ab-kv').textContent = fmtPct(act.kv_cache_usage_ratio, 1);
+    $('ab-queued').textContent = fmtInt(qCnt);
+    $('ab-toks').textContent = Number(act.live_tok_s || 0).toFixed(1);
+    $('ab-elapsed').textContent = Number(act.elapsed_s || 0).toFixed(1);
+  }
+
+  // Row 1 KPIs
+  const showTok = isActive && Number(act.live_tok_s || 0) > 0 ? act.live_tok_s : (last.decode_tok_s || 0);
+  $('k-toks').textContent = Number(showTok).toFixed(1);
+  $('k-tok-tag').textContent = isActive ? 'LIVE' : 'last';
+  $('k-tok-tag').className = 'chip mono ' + (isActive ? 'active' : '');
+  const tpot = slo.tpot_ms || {};
+  $('k-tpot-slo').innerHTML = `<span>TPOT P50 <b>${fmtNum(tpot.p50,1)}ms</b></span><span>P95 <b>${fmtNum(tpot.p95,1)}ms</b></span><span>P99 <b>${fmtNum(tpot.p99,1)}ms</b></span>`;
+  const toolN = Number(reqs.tool_calls || 0);
+  $('k-tok-sub').textContent = `${fmtInt(cnt.generated_tokens_total)} tok · ${fmtInt(reqs.total)} reqs (${reqs.stop||0} stop, ${toolN} tools, ${reqs.error||0} err)`;
+
+  $('k-ttft').textContent = Number(last.ttft_ms || 0).toFixed(1);
+  const ttftSlo = slo.ttft_ms || {}, durSlo = slo.duration_s || {}, qSlo = slo.queue_ms || {};
+  $('k-dur-p95').textContent = `dur P95 ${fmtNum(durSlo.p95,2)}s`;
+  $('k-ttft-slo').innerHTML = `<span>P50 <b>${fmtNum(ttftSlo.p50,1)}ms</b></span><span>P95 <b>${fmtNum(ttftSlo.p95,1)}ms</b></span><span>P99 <b>${fmtNum(ttftSlo.p99,1)}ms</b></span>`;
+  $('k-queue-slo').textContent = `Queue P50 ${fmtNum(qSlo.p50,1)}ms · P95 ${fmtNum(qSlo.p95,1)}ms · P99 ${fmtNum(qSlo.p99,1)}ms`;
+
+  const accPct = (spec.proposed_total > 0)
+    ? (spec.accepted_total / spec.proposed_total) * 100
+    : Number(last.accept_rate || 0) * 100;
+  $('k-accept').textContent = accPct.toFixed(1);
+  const slopeMs = Number(spec.rls_slope_ms ?? last.adaptive_k_rls_slope_ms ?? 0);
+  $('k-slope').textContent = slopeMs > 0 ? `k_slope ${slopeMs.toFixed(2)}ms` : 'k_slope —';
+  $('k-spec-row').innerHTML = `<span>avg_k <b>${fmtNum(spec.avg_k,2)}</b></span><span>tok/step <b>${fmtNum(spec.tokens_per_step,2)}</b></span>`;
+  $('k-spec-sub').textContent = `${fmtInt(spec.accepted_total)} / ${fmtInt(spec.proposed_total)} acc · ${fmtInt(spec.verify_rounds_total)} rounds`;
+
+  const decHit = res.dec_hit_rate != null ? res.dec_hit_rate : last.vram_hit_rate;
+  $('k-dechit').textContent = decHit != null ? (Number(decHit) * 100).toFixed(1) + '%' : '—';
+  $('k-res-row').innerHTML = `<span>pre <b>${fmtPct(res.pre_hit_rate)}</b></span><span>slots <b>${rt.hot_cap && rt.num_experts ? `${rt.hot_cap}/${rt.num_experts}` : '—'}</b></span>`;
+  $('k-res-sub').textContent = `swaps ${fmtInt(res.prefill_promotions_total ?? 0)} pre + ${fmtInt(res.decode_promotions_total ?? 0)} dec (${fmtInt(res.eplb_promotions_total ?? 0)} tot)`;
+  const spr = Number(res.swaps_per_round ?? last.eplb_swaps_per_round ?? 0);
+  const sb = $('k-swaps-badge');
+  sb.textContent = `swaps/r ${spr.toFixed(2)}`;
+  sb.className = 'chip mono ' + swapsClass(spr);
+
+  // Row 2: Waterfall + Hardware Roofline
+  renderWaterfall(wf);
+
+  const vramRes = hw.gpu_vram_resident_bytes != null ? hw.gpu_vram_resident_bytes : (rt.vram_used_bytes || 0);
+  const vramCap = rt.vram_cap_bytes || (vramRes > 0 ? Math.max(vramRes, 16 * 1073741824) : 0);
+  const vramPct = vramCap > 0 ? Math.min(100, (vramRes / vramCap) * 100) : 0;
+  const headroom = hw.gpu_vram_headroom_bytes != null ? hw.gpu_vram_headroom_bytes : Math.max(0, vramCap - vramRes);
+  const vBar = $('g-vram');
+  vBar.style.width = vramPct.toFixed(1) + '%';
+  vBar.style.background = vramCap <= 0 ? 'var(--accent)' : (headroom < 134217728 ? 'var(--red)' : (headroom < 536870912 ? 'var(--amber)' : 'var(--accent)'));
+  $('g-vram-txt').textContent = vramCap > 0
+    ? `${fmtMiB(vramRes)} / ${fmtMiB(vramCap)} (headroom ${fmtMiB(headroom)})`
+    : (vramRes > 0 ? fmtMiB(vramRes) : '0 MiB (unloaded)');
+
+  const gttB = hw.gpu_gtt_resident_bytes;
+  const memTot = host.mem_total_bytes || 0, memUsed = host.mem_used_bytes || 0;
+  const gttPct = gttB != null && memTot > 0 ? Math.min(100, (gttB / memTot) * 100)
+    : (memTot > 0 ? Math.min(100, (memUsed / memTot) * 100) : 0);
+  $('g-gtt').style.width = gttPct.toFixed(1) + '%';
+  $('g-gtt-txt').textContent = (gttB != null ? `GTT ${fmtGiB(gttB)} · ` : '') +
+    (memTot > 0 ? `RAM ${fmtGiB(memUsed)}/${fmtGiB(memTot)}` : '—');
+
+  let lastDdr5 = 0;
+  for (let i = rec.length - 1; i >= 0; i--) {
+    if (rec[i].ddr5_gb_s != null && Number(rec[i].ddr5_gb_s) > 0) { lastDdr5 = Number(rec[i].ddr5_gb_s); break; }
+  }
+  const ddr5Pct = Math.min(100, (lastDdr5 / 64.0) * 100);
+  $('g-ddr5').style.width = ddr5Pct.toFixed(1) + '%';
+  $('g-ddr5').style.background = ddr5Pct >= 85 ? 'var(--red)' : (ddr5Pct >= 60 ? 'var(--amber)' : 'var(--green)');
+  $('g-ddr5-txt').textContent = `${lastDdr5.toFixed(1)} GB/s (${ddr5Pct.toFixed(1)}% of 64 GB/s)`;
+
+  const thEl = $('hw-throttle');
+  if (hw.gpu_throttled == null) {
+    thEl.textContent = 'GPU N/A'; thEl.className = 'chip mono';
+  } else if (Number(hw.gpu_throttled) > 0) {
+    thEl.textContent = 'THROTTLED'; thEl.className = 'chip err mono';
+  } else {
+    thEl.textContent = 'THERMAL OK'; thEl.className = 'chip ok mono';
+  }
+  $('hw-clk').textContent = hw.gpu_clock_mhz != null ? `${hw.gpu_clock_mhz} MHz` : '—';
+  $('hw-ccs').textContent = hw.gpu_ccs_busy_ratio != null ? fmtPct(hw.gpu_ccs_busy_ratio) : '—';
+  $('hw-gtemp').textContent = (hw.gpu_temp_pkg_c != null || hw.gpu_temp_vram_c != null)
+    ? `${fmtNum(hw.gpu_temp_pkg_c,1)} / ${fmtNum(hw.gpu_temp_vram_c,1)}°C` : '—';
+  $('hw-ctemp').textContent = hw.cpu_temp_c != null ? `${Number(hw.cpu_temp_c).toFixed(1)}°C` : '—';
+  $('hw-eng').textContent = hw.gpu_energy_joules != null ? `${Number(hw.gpu_energy_joules).toFixed(1)} J` : '—';
+  $('hw-io').textContent = `${Number(host.disk_read_mb_s || 0).toFixed(1)} MB/s · ${fmtGiB(host.page_cache_bytes || 0)}`;
+
+  // Row 3: Distributions + Sparklines
+  const l3Rec = res.l3_prefetch_recall ?? last.l3_prefetch_recall_ratio;
+  const l3Chip = $('l3-recall-chip');
+  l3Chip.textContent = 'L3 recall ' + fmtPct(l3Rec);
+  l3Chip.className = 'chip mono ' + (l3Rec == null ? '' : (l3Rec >= 0.7 ? 'ok' : (l3Rec >= 0.4 ? 'warn' : 'err')));
+  renderKHist(spec.k_hist);
+  renderCacheTiers(tiers, cnt);
+
+  $('sp-count').textContent = rec.length + ' reqs';
+  const indexedRec = rec.map((r, i) => ({idx: i + 1, r}));
+  renderSparkline('tok', $('svg-tok'),
+    indexedRec.map(e => ({idx: e.idx, ts: e.r.timestamp, v: Number(e.r.decode_tok_s || 0)})),
+    '#38bdf8', $('sp-tok-range'), 'tok/s', 1);
+  renderSparkline('step', $('svg-step'),
+    indexedRec.filter(e => e.r.ms_per_step != null).map(e => ({idx: e.idx, ts: e.r.timestamp, v: Number(e.r.ms_per_step)})),
+    '#f59e0b', $('sp-step-range'), 'ms', 1);
+  renderSparkline('hit', $('svg-hit'),
+    indexedRec.filter(e => e.r.decode_vram_hit_rate != null || e.r.vram_hit_rate != null)
+       .map(e => ({idx: e.idx, ts: e.r.timestamp, v: Number(e.r.decode_vram_hit_rate ?? e.r.vram_hit_rate) * 100})),
+    '#22c55e', $('sp-hit-range'), '%', 1);
+  renderSparkline('ddr5', $('svg-ddr5'),
+    indexedRec.filter(e => e.r.ddr5_gb_s != null).map(e => ({idx: e.idx, ts: e.r.timestamp, v: Number(e.r.ddr5_gb_s)})),
+    '#a78bfa', $('sp-ddr5-range'), 'GB/s', 1);
+
+  // Row 4: Forensic Table
+  $('tbl-summary').textContent = `${rec.length} shown · ${fmtInt(reqs.total)} total`;
+  const tb = $('req-tbody');
+  if (!rec.length) {
+    tb.innerHTML = '<tr><td colspan="14" class="empty">Waiting for requests…</td></tr>';
+  } else {
+    tb.innerHTML = rec.slice().reverse().map(r => {
+      const f = esc(r.finish_reason || 'unknown');
+      const fCls = ['stop','tool_calls','length','disconnect','shutdown','error'].includes(f) ? f : 'disconnect';
+      const tierRaw = String(r.cache_tier || '').toLowerCase();
+      const tierHtml = tierRaw
+        ? `<span class="pill pill-${['l1','l2','l3','miss'].includes(tierRaw) ? tierRaw : 'miss'}">${esc(tierRaw.toUpperCase())}</span>` +
+          (r.prefix_restore_ms != null ? ` ${Number(r.prefix_restore_ms).toFixed(1)}ms` : '')
+        : '—';
+      const acc = (Number(r.accept_rate || 0) * 100).toFixed(0) + '%';
+      const specCol = (r.avg_k != null || r.tokens_per_step != null)
+        ? `${acc} / ${fmtNum(r.avg_k,1)} / ${fmtNum(r.tokens_per_step,1)}`
+        : acc;
+      const dHit = r.decode_vram_hit_rate ?? r.vram_hit_rate;
+      const hitCol = (dHit != null || r.prefill_vram_hit_rate != null)
+        ? `${fmtPct(dHit,0)} / ${fmtPct(r.prefill_vram_hit_rate,0)}` : '—';
+      const sprVal = r.swaps_per_round;
+      const sprCls = sprVal != null ? 'c-' + swapsClass(sprVal) : '';
+      const hasGap = r.draft_ms != null || r.lm_head_ms != null || r.commit_ms != null || r.submit_gap_ms != null;
+      const gapCol = hasGap
+        ? `${Number(r.draft_ms||0).toFixed(0)}+${Number(r.lm_head_ms||0).toFixed(0)}+${Number(r.commit_ms||0).toFixed(0)}+${Number(r.submit_gap_ms||0).toFixed(0)}`
+        : '—';
+      return `<tr class="mono">` +
+        `<td title="${esc(r.timestamp)}">${esc(shortTime(r.timestamp))}</td>` +
+        `<td>${esc(r.client || '-')}</td>` +
+        `<td>${tierHtml}</td>` +
+        `<td class="num">${fmtInt(r.cached_tokens)}/${fmtInt(r.prompt_tokens)}</td>` +
+        `<td class="num">${fmtInt(r.gen_tokens)}</td>` +
+        `<td class="num">${Number(r.ttft_ms || 0).toFixed(1)}ms</td>` +
+        `<td class="num c-hi">${Number(r.decode_tok_s || 0).toFixed(1)}</td>` +
+        `<td class="num">${specCol}</td>` +
+        `<td class="num">${r.ms_per_step != null ? Number(r.ms_per_step).toFixed(1) : '—'}</td>` +
+        `<td class="num">${hitCol}</td>` +
+        `<td class="num">${r.ddr5_gb_s != null ? Number(r.ddr5_gb_s).toFixed(1) : '—'}</td>` +
+        `<td class="num ${sprCls}">${sprVal != null ? Number(sprVal).toFixed(2) : '—'}</td>` +
+        `<td class="num">${gapCol}</td>` +
+        `<td><span class="pill pill-${fCls}">${f}</span></td>` +
+        `</tr>`;
+    }).join('');
+  }
+}
+
+let pollMs = 1000;
+let timer = null;
+async function poll() {
+  if (document.hidden || pollMs <= 0) return;
+  try {
+    const r = await fetch('/api/metrics', {cache: 'no-store'});
+    if (!r.ok) throw new Error(r.status);
+    updateUI(await r.json());
+  } catch (_) {
+    $('h-status').className = 'chip err';
+    $('h-status-txt').textContent = 'Offline';
+  }
+}
+function stopPoll() {
+  if (timer) { clearInterval(timer); timer = null; }
+}
+function startPoll() {
+  stopPoll();
+  if (pollMs <= 0 || document.hidden) return;
+  poll();
+  timer = setInterval(poll, pollMs);
+}
+$('poll-seg').addEventListener('click', ev => {
+  const btn = ev.target.closest('button[data-ms]');
+  if (!btn) return;
+  pollMs = Number(btn.dataset.ms || 0);
+  $('poll-seg').querySelectorAll('button').forEach(b => b.classList.toggle('sel', b === btn));
+  startPoll();
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) stopPoll(); else startPoll();
+});
+startPoll();
+</script>
+</body>
+</html>

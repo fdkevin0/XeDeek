@@ -1,0 +1,6 @@
+[global]
+disable = ["MD013", "MD033"]
+exclude = [".agents", "target", ".venv"]
+
+[per-file-ignores]
+".github/PULL_REQUEST_TEMPLATE.md" = ["MD041"]

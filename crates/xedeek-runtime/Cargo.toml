@@ -1,0 +1,31 @@
+[package]
+name = "xedeek-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "GPU-agnostic async InferenceEngine API, deterministic token sampling, structured output constraints, and Prometheus/sysfs telemetry for XeDeek."
+
+[dependencies]
+async-trait.workspace = true
+llguidance.workspace = true
+prometheus-client = "0.26"
+rand.workspace = true
+rand_chacha.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time = { version = "0.3", features = ["formatting"] }
+tokio = { workspace = true, features = ["sync"] }
+tokio-util.workspace = true
+toktrie.workspace = true
+tracing.workspace = true
+xedeek-core.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

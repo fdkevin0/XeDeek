@@ -1,0 +1,226 @@
+//! Built-in architecture presets for [`crate::ModelConfig`].
+
+use crate::{AttnGateType, ModelConfig, ModelFamily};
+
+impl ModelConfig {
+    /// Qwen3-0.6B dense draft preset (default `pruned_vocab = 24576`).
+    #[must_use]
+    pub fn qwen3_0_6b(pruned_vocab: u32) -> Self {
+        Self {
+            family: ModelFamily::Qwen3Dense,
+            num_hidden_layers: 28,
+            hidden_size: 1024,
+            intermediate_size: 3072,
+            num_attention_heads: 16,
+            num_key_value_heads: 8,
+            active_lm_head_vocab: pruned_vocab,
+            tie_word_embeddings: true,
+            ..Self::default()
+        }
+    }
+
+    /// Qwen3-8B dense preset.
+    #[must_use]
+    pub fn qwen3_8b() -> Self {
+        Self {
+            family: ModelFamily::Qwen3Dense,
+            num_hidden_layers: 36,
+            hidden_size: 4096,
+            intermediate_size: 12_288,
+            num_attention_heads: 32,
+            num_key_value_heads: 8,
+            ..Self::default()
+        }
+    }
+
+    /// Qwen3-14B dense preset.
+    #[must_use]
+    pub fn qwen3_14b() -> Self {
+        Self {
+            family: ModelFamily::Qwen3Dense,
+            num_hidden_layers: 40,
+            hidden_size: 5120,
+            intermediate_size: 17_408,
+            num_attention_heads: 40,
+            num_key_value_heads: 8,
+            ..Self::default()
+        }
+    }
+
+    /// Qwen3-14B EAGLE-3 single-layer drafter preset.
+    #[must_use]
+    pub fn qwen3_14b_eagle3(draft_vocab: u32, norm_before_res: bool) -> Self {
+        Self {
+            family: ModelFamily::Eagle3Draft,
+            num_hidden_layers: 1,
+            hidden_size: 5120,
+            intermediate_size: 17_408,
+            num_attention_heads: 40,
+            num_key_value_heads: 8,
+            active_lm_head_vocab: draft_vocab,
+            norm_before_residual: norm_before_res,
+            has_qk_norm: false,
+            qkv_input_dim: 10_240,
+            num_aux_layers: 3,
+            aux_layer_ids: [2, 20, 37, 0, 0, 0, 0, 0],
+            ..Self::default()
+        }
+    }
+
+    /// Qwen3-30B-A3B Sparse MoE preset.
+    #[must_use]
+    pub fn qwen3_30b_a3b() -> Self {
+        Self {
+            family: ModelFamily::HybridMoe,
+            num_hidden_layers: 48,
+            hidden_size: 2048,
+            intermediate_size: 768,
+            num_attention_heads: 32,
+            num_key_value_heads: 4,
+            num_experts: 128,
+            num_experts_per_tok: 8,
+            moe_intermediate_size: 768,
+            ..Self::default()
+        }
+    }
+
+    /// Inkling-2-Mini looped Sparse MoE preset.
+    #[must_use]
+    pub fn inkling2_mini() -> Self {
+        Self {
+            family: ModelFamily::InklingLoopedMoe,
+            num_hidden_layers: 24,
+            hidden_size: 2304,
+            intermediate_size: 1152,
+            num_attention_heads: 24,
+            num_key_value_heads: 8,
+            vocab_size: 201_024,
+            active_lm_head_vocab: 201_024,
+            max_position_embeddings: 1_048_576,
+            num_experts: 128,
+            num_experts_per_tok: 8,
+            moe_intermediate_size: 1152,
+            loop_start_layer: 6,
+            loop_end_layer: 18,
+            loop_count: 3,
+            swa_window_size: 1024,
+            global_attn_stride: 6,
+            sconv_taps: 4,
+            controller_rank: 64,
+            swiglu_gate_cap: 4.0,
+            swiglu_up_cap: 25.0,
+            final_logit_softcap: 30.0,
+            qk_clip: 22.627,
+            rel_pos_clip: 8.0,
+            ..Self::default()
+        }
+    }
+
+    /// Qwen3.8-27B hybrid GDN + Full attention preset.
+    #[must_use]
+    pub fn qwen38_27b() -> Self {
+        Self {
+            family: ModelFamily::Qwen38Dense,
+            num_hidden_layers: 64,
+            hidden_size: 5120,
+            intermediate_size: 17_408,
+            num_attention_heads: 24,
+            num_key_value_heads: 4,
+            head_dim: 256,
+            vocab_size: 248_320,
+            active_lm_head_vocab: 248_320,
+            max_position_embeddings: 262_144,
+            rope_theta: 10_000_000.0,
+            full_attn_stride: 4,
+            gdn_num_k_heads: 16,
+            gdn_num_v_heads: 48,
+            gdn_head_dim: 128,
+            gdn_conv_k: 4,
+            partial_rotary_dim: 64,
+            attn_gate_type: AttnGateType::Swish,
+            ..Self::default()
+        }
+    }
+
+    /// Qwen3.8-Flash-Next 180B hybrid GDN / QSA / MoE / Hyper-Connections / PLE preset.
+    #[must_use]
+    pub fn qwen38_flash_next() -> Self {
+        Self {
+            family: ModelFamily::FlashNextMoe,
+            num_hidden_layers: 48,
+            hidden_size: 2560,
+            intermediate_size: 640,
+            num_attention_heads: 24,
+            num_key_value_heads: 2,
+            head_dim: 256,
+            vocab_size: 248_320,
+            active_lm_head_vocab: 248_320,
+            max_position_embeddings: 262_144,
+            rope_theta: 10_000_000.0,
+            num_experts: 512,
+            num_experts_per_tok: 10,
+            moe_intermediate_size: 640,
+            num_shared_experts: 1,
+            full_attn_stride: 4,
+            gdn_num_k_heads: 16,
+            gdn_num_v_heads: 48,
+            gdn_head_dim: 128,
+            gdn_conv_k: 4,
+            partial_rotary_dim: 64,
+            attn_gate_type: AttnGateType::Sigmoid,
+            qsa_indexer_heads: 4,
+            qsa_indexer_head_dim: 128,
+            qsa_compress: 4,
+            qsa_budget: 2048,
+            hc_count: 4,
+            hc_lowrank: 320,
+            shared_inter: 640,
+            ple_layer: 1,
+            ple_ngram: 3,
+            ple_heads: 16,
+            ple_dim: 160,
+            ..Self::default()
+        }
+    }
+
+    /// Qwen4-35B-A3B hybrid GDN / QSA / 256E MoE / Hyper-Connections / PLE preset.
+    #[must_use]
+    pub fn qwen4_35b_a3b() -> Self {
+        Self {
+            family: ModelFamily::FlashNextMoe,
+            num_hidden_layers: 40,
+            hidden_size: 2048,
+            intermediate_size: 512,
+            num_attention_heads: 16,
+            num_key_value_heads: 2,
+            head_dim: 256,
+            vocab_size: 248_320,
+            active_lm_head_vocab: 248_320,
+            max_position_embeddings: 1_048_576,
+            rope_theta: 10_000_000.0,
+            num_experts: 256,
+            num_experts_per_tok: 8,
+            moe_intermediate_size: 512,
+            num_shared_experts: 1,
+            full_attn_stride: 4,
+            gdn_num_k_heads: 16,
+            gdn_num_v_heads: 32,
+            gdn_head_dim: 128,
+            gdn_conv_k: 4,
+            partial_rotary_dim: 64,
+            attn_gate_type: AttnGateType::Sigmoid,
+            qsa_indexer_heads: 4,
+            qsa_indexer_head_dim: 128,
+            qsa_compress: 4,
+            qsa_budget: 2048,
+            hc_count: 4,
+            hc_lowrank: 256,
+            shared_inter: 512,
+            ple_layer: 1,
+            ple_ngram: 3,
+            ple_heads: 16,
+            ple_dim: 128,
+            ..Self::default()
+        }
+    }
+}

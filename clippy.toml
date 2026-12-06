@@ -1,0 +1,7 @@
+# Workspace Clippy configuration.
+# Allows `dbg!`, `println!`/`print!`, `.unwrap()`, and `.expect()` in `#[cfg(test)]`
+# and integration tests while keeping them restricted in library code.
+allow-dbg-in-tests = true
+allow-print-in-tests = true
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

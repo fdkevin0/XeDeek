@@ -1,0 +1,68 @@
+# Build outputs & compiler artifacts
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dll
+*.exp
+*.exe
+*.pdb
+*.ilk
+*.spv
+*.asm
+
+# Model weights, tensors & large binaries
+/models
+/models/
+*.q3a
+*.q3p
+*.safetensors
+*.gguf
+*.bin
+*.npy
+*.npz
+
+# Python virtualenvs & caches
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+tools/.pytest_cache/
+tools/.ruff_cache/
+.cache/
+
+# Temporary, probe & scratch files
+_win_gap_probe*
+tmp*
+*.tmp
+*.log
+bench/eval_results/
+
+# Local secrets & environment overrides
+.env
+.env.*
+*.pem
+*.key
+xedeek.json
+
+# Editor, agent & OS metadata
+.vscode/
+.idea/
+.pi/
+.DS_Store
+Thumbs.db
+
+# Local agent skills and configs
+.agents/
+skills-lock.json
+
+# Rust workspace build artifacts & PGO profiles
+/target/
+/pgo-data/
+
+# Standalone compiled Level Zero kernel packs
+kernels/*.zebin_pack

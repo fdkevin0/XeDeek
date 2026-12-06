@@ -1,0 +1,213 @@
+//! Configuration and device-slice primitives for [`crate::flash_next::model_types::LoadedModel`].
+
+use std::path::PathBuf;
+
+pub use xedeek_hf::PleRamQuant;
+use xedeek_l0::{ComputeSink, KernelCatalog, L0Result};
+
+pub use crate::causal_target::{DevSlice, ZERO_ALLOC};
+pub use crate::lm_head::{LinearWeight, WeightQuant};
+
+/// Maximum concurrent continuous-batching slots supported by `FlashNextRunner` (`1..=8`).
+pub const MAX_FLASH_NEXT_BATCH_SIZE: usize = 8;
+/// Maximum prefill chunk token count (`512`).
+pub const PREFILL_CHUNK_M: usize = 512;
+/// Maximum PCIe cold-miss staging slots per prefill wave (`16`).
+pub const MAX_PCIE_MISSES: usize = 16;
+
+/// Unclassified kernel launch tag (default).
+pub const OP_TAG_UNCLASSIFIED: u8 = 0;
+/// Dynamic Hyper-Connections (`dhc4_fused_2k`: split into `dhc_down` vs `dhc_up` by kernel name).
+pub const OP_TAG_DHC: u8 = 1;
+/// Hyper-Connections residual block injection (`hc_block_inject`, `hc_dual_block_inject_with_residual`).
+pub const OP_TAG_HC_INJECT: u8 = 2;
+/// GDN QKV + Z input projection.
+pub const OP_TAG_GDN_QKV_Z: u8 = 3;
+/// GDN A/B projection + causal Conv1D + SiLU.
+pub const OP_TAG_GDN_AB_CONV: u8 = 4;
+/// GDN linear recurrent state update step.
+pub const OP_TAG_GDN_RECURRENT: u8 = 5;
+/// GDN output projection.
+pub const OP_TAG_GDN_OUT: u8 = 6;
+/// QSA full-attention layers (QKV/gate/idx proj + QKNorm/RoPE/KV-write + indexer + GQA decode + O-proj).
+pub const OP_TAG_QSA_ALL: u8 = 7;
+/// MoE router top-k + device hot-pack builder.
+pub const OP_TAG_MOE_ROUTER_PACK: u8 = 8;
+/// MoE routed experts gate+up+SwiGLU (W3A16 or W4A16).
+pub const OP_TAG_MOE_W3_GU: u8 = 9;
+/// MoE routed experts down projection + weighted accumulate (W4A16 or W3A16).
+pub const OP_TAG_MOE_W4_DN: u8 = 10;
+/// Shared expert gate+up+SiLU and down projection.
+pub const OP_TAG_SHARED_EXPERT: u8 = 11;
+/// Layer-1 PLE N-gram projection + gate/conv/add + embedding staging.
+pub const OP_TAG_PLE_EMBED: u8 = 12;
+/// Final LM head projection + GPU argmax.
+pub const OP_TAG_LM_HEAD_ARGMAX: u8 = 13;
+
+/// Options controlling model loading and heterogeneous execution.
+#[derive(Debug, Clone)]
+pub struct FlashNextLoadOptions {
+    /// Directory holding compiled `*.cpp.o` `.zebin` bundles.
+    pub kernels_dir: PathBuf,
+    /// Layer-1 PLE N-gram table backing mode (`Bf16Direct` zero-copy HF mmap by default, or `Q8_0`/`W4a16` in RAM).
+    pub ple_quant: PleRamQuant,
+    /// Maximum sequence length in tokens (clamped to `config.max_position_embeddings`).
+    pub max_ctx: usize,
+    /// Optional explicit hot experts per layer (`None` = auto-fit VRAM budget).
+    pub hot_experts_per_layer: Option<usize>,
+    /// Optional explicit VRAM cap in bytes (`None` = auto probe / default 14.83 GiB cap).
+    pub vram_cap_bytes: Option<u64>,
+    /// Enable non-uniform water-filled hot slot capacities across the 48 layers.
+    pub nonuniform_slots: bool,
+    /// Enable async TinyLFU hot/cold promotions during decode.
+    pub enable_eplb: bool,
+    /// CPU worker thread count for AVX-512 cold MoE (`0` = auto detect).
+    pub cpu_threads: usize,
+    /// Maximum prompt tokens processed per prefill chunk (`<= 512`).
+    pub prefill_chunk_m: usize,
+    /// Reserved PCIe staging capacity in experts (default `MAX_PCIE_MISSES`).
+    pub pcie_miss_cap: usize,
+    /// Extra VRAM headroom subtracted from the effective budget cap (e.g. for DFlash2 drafter).
+    pub vram_extra_reserve_bytes: u64,
+    /// Host RAM L2 radix prefix cache budget in MiB (`0` disables L2).
+    pub l2_cache_mb: usize,
+    /// Optional L3 NVMe SSD persistent prefix cache directory (`None` disables L3).
+    pub kv_cache_dir: Option<PathBuf>,
+    /// Maximum L3 NVMe SSD prefix cache disk usage in GiB.
+    pub kv_cache_disk_gb: f64,
+    /// Sliding TTL in hours for L3 NVMe prefix cache entries (`<= 0.0` disables expiry).
+    pub kv_cache_ttl_hours: f64,
+    /// Maximum concurrent continuous-batching slots (`1..=8`, default `1` = zero extra VRAM).
+    pub max_batch_size: usize,
+}
+
+impl Default for FlashNextLoadOptions {
+    fn default() -> Self {
+        Self {
+            kernels_dir: xedeek_l0::resolve_kernels_path(),
+            ple_quant: PleRamQuant::Bf16Direct,
+            max_ctx: 4096,
+            hot_experts_per_layer: None,
+            vram_cap_bytes: None,
+            nonuniform_slots: true,
+            enable_eplb: true,
+            cpu_threads: 0,
+            prefill_chunk_m: PREFILL_CHUNK_M,
+            pcie_miss_cap: MAX_PCIE_MISSES,
+            vram_extra_reserve_bytes: 0,
+            l2_cache_mb: 512,
+            kv_cache_dir: None,
+            kv_cache_disk_gb: 32.0,
+            kv_cache_ttl_hours: 72.0,
+            max_batch_size: 1,
+        }
+    }
+}
+
+/// Device slices for one `DHC1` (`W4A16_G128`) or `DHC2` (`Q8_0_G128`) block.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DynamicHcDeviceWeights {
+    pub(crate) active: bool,
+    pub(crate) quant: WeightQuant,
+    pub(crate) lowrank: i32,
+    pub(crate) up_k_pad: i32,
+    pub(crate) hc_norm: DevSlice,
+    pub(crate) down: LinearWeight,
+    pub(crate) up: LinearWeight,
+    pub(crate) inject_w: DevSlice,
+}
+
+impl DynamicHcDeviceWeights {
+    /// Returns whether these DHC weights and `(hidden, m)` satisfy the fused 2-kernel pipeline.
+    #[inline]
+    pub(crate) const fn supports_fused_2k(&self, hidden: i32, m: i32) -> bool {
+        matches!(self.quant, WeightQuant::W4A16G128 | WeightQuant::Q8G128)
+            && m > 0
+            && m <= 8
+            && hidden > 0
+            && hidden % 32 == 0
+            && self.lowrank > 0
+            && self.lowrank % 16 == 0
+            && self.up_k_pad >= self.lowrank
+            && self.up_k_pad % 128 == 0
+    }
+
+    /// Launches the fused 2-kernel Dynamic HC-4 pipeline for the weight quantization format.
+    #[inline]
+    pub(crate) fn fused_2k<S: ComputeSink + ?Sized>(
+        &self,
+        catalog: &KernelCatalog,
+        sink: &mut S,
+        x_hc: u64,
+        hc_normed_scratch: u64,
+        hc_mid_pad_scratch: u64,
+        out_mixed: u64,
+        out_post: Option<u64>,
+        hidden: i32,
+        eps: f32,
+        m: i32,
+    ) -> L0Result<()> {
+        let format = match self.quant {
+            WeightQuant::W4A16G128 => xedeek_l0::DhcWeightFormat::W4A16,
+            WeightQuant::Q8G128 => xedeek_l0::DhcWeightFormat::Q8_0,
+            other @ WeightQuant::Nvfp4G16 => {
+                return Err(xedeek_l0::L0Error::InvalidArgument(format!(
+                    "DHC fused_2k supports only W4A16G128 or Q8G128 (got {other:?})"
+                )));
+            }
+        };
+        xedeek_l0::MiscKernels::new(catalog).dhc4_fused_2k(
+            sink,
+            &xedeek_l0::DhcFused2kArgs {
+                format,
+                x_hc,
+                hc_norm_w: self.hc_norm.addr,
+                inject_w_f16: self.inject_w.opt_addr(),
+                down_w: self.down.w.addr,
+                down_s: self.down.s.addr,
+                up_w: self.up.w.addr,
+                up_s: self.up.s.addr,
+                hc_normed_scratch,
+                hc_mid_pad_scratch,
+                out_mixed,
+                out_post,
+                hidden,
+                lowrank: self.lowrank,
+                up_k_pad: self.up_k_pad,
+                eps,
+                m,
+                prev_block_out: None,
+                prev_h_post: None,
+                x_hc_injected_out: None,
+            },
+            None,
+            &[],
+        )
+    }
+
+    /// Launches the DHC down-projection `out[m, lowrank] = x[m, 4*hidden] * W_down^T`.
+    #[inline]
+    pub(crate) fn down_linear_f16<S: ComputeSink + ?Sized>(
+        &self,
+        catalog: &KernelCatalog,
+        sink: &mut S,
+        x: u64,
+        out: u64,
+        m: i32,
+    ) -> L0Result<()> {
+        self.down.linear_f16(catalog, sink, x, out, m)
+    }
+
+    /// Launches the DHC up-projection `out[m, 4*hidden] = x[m, up_k_pad] * W_up^T`.
+    #[inline]
+    pub(crate) fn up_linear_f16<S: ComputeSink + ?Sized>(
+        &self,
+        catalog: &KernelCatalog,
+        sink: &mut S,
+        x: u64,
+        out: u64,
+        m: i32,
+    ) -> L0Result<()> {
+        self.up.linear_f16(catalog, sink, x, out, m)
+    }
+}

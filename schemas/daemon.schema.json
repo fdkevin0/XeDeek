@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "XeDeek Daemon Configuration",
+  "description": "Top-level daemon configuration persisted in `$XDG_CONFIG_HOME/xedeek/daemon.json`.",
+  "type": "object",
+  "properties": {
+    "host": {
+      "description": "HTTP bind host address (default `\"127.0.0.1\"`).",
+      "type": "string",
+      "minLength": 1,
+      "default": "127.0.0.1"
+    },
+    "port": {
+      "description": "HTTP bind port (default `8080`).",
+      "type": "integer",
+      "format": "uint16",
+      "minimum": 1,
+      "maximum": 65535,
+      "default": 8080
+    },
+    "socket_path": {
+      "description": "Optional override path for the daemon control Unix socket (`daemon.sock`).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "models_dir": {
+      "description": "Base directory for resolving relative model asset paths in `models.json`.\n\nEmpty (the default) defers to `XEDEEK_MODELS_DIR` and then `$XDG_DATA_HOME/xedeek/models`.",
+      "type": "string",
+      "default": ""
+    },
+    "default_model": {
+      "description": "Optional default model identifier to load on startup.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1
+    },
+    "idle_timeout_secs": {
+      "description": "Tier-1 GPU idle timeout in seconds before entering `gt-c0` residency (default `30`).",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 30
+    },
+    "keep_alive_secs": {
+      "description": "Tier-2 idle timeout in seconds before full runner unload (`0` = never auto-unload).",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 0
+    },
+    "drain_timeout_secs": {
+      "description": "Graceful drain timeout in seconds during model switch or shutdown (default `30`).",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 30
+    },
+    "kv_cache_dir": {
+      "description": "Optional override root directory for NVMe KV prefix caches.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "kv_cache_disk_gb": {
+      "description": "Maximum NVMe KV prefix cache disk budget in GiB (default `32.0`; `0.0` disables disk cache).",
+      "type": "number",
+      "format": "double",
+      "minimum": 0.0,
+      "default": 32.0
+    },
+    "kv_cache_ttl_hours": {
+      "description": "NVMe KV prefix cache entry time-to-live in hours (default `72.0`).",
+      "type": "number",
+      "format": "double",
+      "minimum": 0.0,
+      "default": 72.0
+    },
+    "session_log_dir": {
+      "description": "Optional override directory for session logs.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "session_log_max_mb": {
+      "description": "Maximum retained session log size in MiB (default `100`).",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 100
+    },
+    "max_batch_size": {
+      "description": "Default maximum continuous-batching concurrency (default `1`).",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 1,
+      "default": 1
+    },
+    "max_queued_requests": {
+      "description": "Maximum queued inference requests awaiting a batch slot (default `4`).",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 4
+    },
+    "fail_fast_on_full": {
+      "description": "Whether to reject new requests immediately with HTTP 503 when the queue is full.",
+      "type": "boolean",
+      "default": false
+    },
+    "moe_cpu_threads": {
+      "description": "CPU thread count for hybrid MoE expert execution (`0` = auto-detect).",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 0
+    }
+  },
+  "additionalProperties": false
+}

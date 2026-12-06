@@ -1,0 +1,52 @@
+[package]
+name = "xedeek-hf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure safe-Rust streaming HuggingFace Safetensors loader, lossless pre-quantized tile repacker, optional Hub downloader, CPU vision encoder, and BPE tokenizer/chat templates for XeDeek."
+
+[features]
+default = []
+hub = ["dep:rustls", "dep:rustls-native-certs", "dep:ureq"]
+vision = ["dep:faer", "dep:image"]
+tokenizer = ["dep:tokenizers", "serde_json/preserve_order"]
+
+[dependencies]
+bytemuck.workspace = true
+faer = { version = "0.24", default-features = false, features = [
+  "std",
+  "rayon",
+], optional = true }
+half.workspace = true
+hex.workspace = true
+image = { version = "0.25", default-features = false, features = [
+  "png",
+  "jpeg",
+  "webp",
+], optional = true }
+rayon.workspace = true
+rustls = { workspace = true, optional = true }
+rustls-native-certs = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokenizers = { version = "0.22", default-features = false, features = [
+  "fancy-regex",
+], optional = true }
+ureq = { workspace = true, optional = true }
+xedeek-core.workspace = true
+
+[[test]]
+name = "vision_golden_parity"
+required-features = ["vision"]
+
+[[test]]
+name = "tokenizer_unit"
+required-features = ["tokenizer"]
+
+[lints]
+workspace = true

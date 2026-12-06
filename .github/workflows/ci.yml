@@ -1,0 +1,301 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Weekly RustSec / dependency-advisory & governance sweep (Monday 04:17 UTC)
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect Changed Paths
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      rust: ${{ steps.resolve.outputs.rust }}
+      python: ${{ steps.resolve.outputs.python }}
+      kernels: ${{ steps.resolve.outputs.kernels }}
+    steps:
+      - name: Filter pull request paths
+        id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
+        with:
+          filters: |
+            rust:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'clippy.toml'
+              - 'rustfmt.toml'
+              - 'deny.toml'
+              - '.deslop-allow'
+              - 'crates/**'
+              - 'schemas/**'
+              - 'examples/**'
+              - 'bench/prompts.json'
+              - 'scripts/check.sh'
+              - '.github/workflows/ci.yml'
+            python:
+              - 'pyproject.toml'
+              - 'uv.lock'
+              - 'tools/**'
+              - 'tests/python/**'
+              - 'bench/**'
+              - 'scripts/lint_esimd_kernels.py'
+              - 'scripts/check_kernel_abi.py'
+              - 'scripts/check.sh'
+              - '.github/workflows/ci.yml'
+            kernels:
+              - 'src/kernels/**'
+              - '.clang-format'
+              - 'scripts/build_zebin_pack.sh'
+              - 'scripts/lint_esimd_kernels.py'
+              - 'scripts/check_kernel_abi.py'
+              - 'crates/xedeek-core/**'
+              - 'crates/xedeek-l0/**'
+              - 'crates/xedeek-engine/**'
+              - 'scripts/check.sh'
+              - '.github/workflows/ci.yml'
+
+      - name: Resolve job matrix flags
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          F_RUST: ${{ steps.filter.outputs.rust }}
+          F_PYTHON: ${{ steps.filter.outputs.python }}
+          F_KERNELS: ${{ steps.filter.outputs.kernels }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "python=true" >> "$GITHUB_OUTPUT"
+            echo "kernels=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust=${F_RUST:-false}" >> "$GITHUB_OUTPUT"
+            echo "python=${F_PYTHON:-false}" >> "$GITHUB_OUTPUT"
+            echo "kernels=${F_KERNELS:-false}" >> "$GITHUB_OUTPUT"
+          fi
+
+  hygiene:
+    name: Hygiene, Shell, TOML, Docs, Typos & Workflows
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+
+      - name: Install actionlint
+        run: uv tool install actionlint-py==1.7.12.25
+
+      - name: Install hygiene & workflow linters
+        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: zizmor,taplo,typos,cargo-binstall
+
+      - name: Install rumdl and lychee
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo binstall -y --disable-telemetry rumdl@0.3.11 lychee@0.24.2
+
+      - name: Run hygiene, shell, TOML, docs, typos, and workflow checks
+        run: ./scripts/check.sh --strict hygiene shell toml docs typos workflows
+
+  kernels:
+    name: Kernel Format, ESIMD Lint & ABI Parity
+    runs-on: ubuntu-24.04
+    needs: [changes]
+    if: needs.changes.outputs.kernels == 'true' || needs.changes.outputs.rust == 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install clang-format
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang-format
+
+      - name: Run kernel format, ESIMD lint, and ABI checks
+        run: ./scripts/check.sh --strict kernels
+
+  python:
+    name: Python Format, Lint & Unit Tests
+    runs-on: ubuntu-24.04
+    needs: [changes]
+    if: needs.changes.outputs.python == 'true' || needs.changes.outputs.rust == 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Set up Python
+        run: uv python install 3.11
+
+      - name: Sync Python environment (with dev group)
+        run: uv sync --frozen --group dev
+
+      - name: Run Python format, lint, and unit tests
+        run: ./scripts/check.sh --strict python-fmt python-lint python-test
+
+  rust-check:
+    name: Rust Format, Clippy, Architecture & Docs
+    runs-on: ubuntu-24.04
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install mold linker
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mold
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-binstall
+
+      - name: Install deslop-please
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo binstall -y --disable-telemetry deslop-please@0.1.6
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: rust-check
+
+      - name: Run Rust format, clippy, architecture, and rustdoc checks
+        run: ./scripts/check.sh --strict rust-fmt rust-lint rust-arch rust-doc
+
+  rust-test:
+    name: Rust Offline Tests (nextest + doctests)
+    runs-on: ubuntu-24.04
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install mold linker
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mold
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: nextest
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: rust-test
+
+      - name: Run unified offline Rust test suite and schema parity
+        run: |
+          set -euo pipefail
+          cargo nextest --version
+          ./scripts/check.sh --strict rust-test schema
+
+  rust-supply-chain:
+    name: Rust Supply Chain & MSRV (1.95.0)
+    runs-on: ubuntu-24.04
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Check licenses, advisories, and bans (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+
+      - name: Install cargo-machete
+        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-machete
+
+      - name: Check for unused Cargo dependencies
+        run: cargo machete
+
+      - name: Install MSRV Rust toolchain (1.95.0)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.95.0"
+
+      - name: Cache MSRV Rust build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: msrv-1.95.0
+
+      - name: Verify MSRV workspace compilation
+        run: cargo check --workspace --all-targets --locked
+
+  ci-gate:
+    name: CI Gate
+    runs-on: ubuntu-24.04
+    if: always()
+    needs: [changes, hygiene, kernels, python, rust-check, rust-test, rust-supply-chain]
+    steps:
+      - name: Verify all required CI jobs passed or skipped cleanly
+        env:
+          R_CHANGES: ${{ needs.changes.result }}
+          R_HYGIENE: ${{ needs.hygiene.result }}
+          R_KERNELS: ${{ needs.kernels.result }}
+          R_PYTHON: ${{ needs.python.result }}
+          R_RUST_CHECK: ${{ needs.rust-check.result }}
+          R_RUST_TEST: ${{ needs.rust-test.result }}
+          R_RUST_SC: ${{ needs.rust-supply-chain.result }}
+        run: |
+          set -euo pipefail
+          FAILED=0
+          check_result() {
+            local name="$1"
+            local res="$2"
+            echo "  $name: $res"
+            if [ "$res" != "success" ] && [ "$res" != "skipped" ]; then
+              FAILED=1
+            fi
+          }
+          check_result "changes" "$R_CHANGES"
+          check_result "hygiene" "$R_HYGIENE"
+          check_result "kernels" "$R_KERNELS"
+          check_result "python" "$R_PYTHON"
+          check_result "rust-check" "$R_RUST_CHECK"
+          check_result "rust-test" "$R_RUST_TEST"
+          check_result "rust-supply-chain" "$R_RUST_SC"
+          if [ "$FAILED" -ne 0 ]; then
+            echo "FAIL: one or more CI jobs did not succeed." >&2
+            exit 1
+          fi
+          echo "OK: CI gate passed."

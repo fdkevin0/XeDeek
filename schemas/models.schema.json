@@ -1,0 +1,184 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "XeDeek Model Registry",
+  "description": "Persisted registry mapping `model_id -> ModelSpec` (`models.json`).\n\nBacked by a [`BTreeMap`] so serialized JSON output has deterministic key ordering.",
+  "type": "object",
+  "additionalProperties": {
+    "$ref": "#/$defs/ModelSpec"
+  },
+  "$defs": {
+    "ModelSpec": {
+      "description": "Per-model configuration entry stored in `models.json`.\n\nOptional fields override daemon defaults when present.",
+      "type": "object",
+      "properties": {
+        "model": {
+          "description": "Target HuggingFace Safetensors model directory path (relative to `models_dir` or absolute).",
+          "type": "string"
+        },
+        "draft_model": {
+          "description": "Optional standalone HuggingFace speculative draft model directory (`DFlash2` / `EAGLE-3`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "spec_enabled": {
+          "description": "Optional default speculative decoding toggle (`None` = enabled when `draft_model` or embedded MTP is present).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "ple_quant": {
+          "description": "Optional PLE N-gram table mode (`\"bf16\"` default zero-copy mmap, or `\"q8\"` / `\"w4\"` in-RAM compression).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tokenizer": {
+          "description": "Optional tokenizer JSON path override (auto-probes `<model>/tokenizer.json` when omitted).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_ctx": {
+          "description": "Optional maximum context length in tokens.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 1
+        },
+        "kv_quant": {
+          "description": "Optional KV cache quantization mode (`\"q8\"` or `\"q4\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "draft_k": {
+          "description": "Optional speculative draft token count `K`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 1,
+          "maximum": 7
+        },
+        "adaptive_k": {
+          "description": "Optional adaptive-K policy (`\"streak\"`, `\"calibrated\"`, or `\"off\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "draft_conf": {
+          "description": "Optional speculative draft confidence threshold in `[0.0, 1.0]`.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "lookup_chain": {
+          "description": "Optional toggle for chained prompt-lookup + draft speculation.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "no_prompt_lookup": {
+          "description": "Optional toggle disabling prompt-lookup speculation.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "l2_cache_mb": {
+          "description": "Optional L2 host KV cache budget in MiB.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "max_batch_size": {
+          "description": "Optional per-model maximum continuous-batching concurrency.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 1,
+          "maximum": 8
+        },
+        "vram_cap_gb": {
+          "description": "Optional explicit VRAM cap in GiB (`0.0` = auto probe).",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "minimum": 0.0
+        },
+        "vram_headroom_mb": {
+          "description": "Optional VRAM headroom reserve in MiB.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "moe_top_p": {
+          "description": "Optional MoE router top-p threshold in `(0.0, 1.0]`.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "moe_min_k": {
+          "description": "Optional minimum active MoE experts per token.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 1
+        },
+        "default_max_tokens": {
+          "description": "Optional default max generation tokens (`0` = unlimited).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "eos_id": {
+          "description": "Optional explicit EOS token ID override.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "model"
+      ]
+    }
+  }
+}

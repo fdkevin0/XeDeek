@@ -1,0 +1,48 @@
+[package]
+name = "xedeek-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OpenAI-compatible Axum HTTP/SSE inference server and daemon control plane for XeDeek."
+
+[dependencies]
+async-trait.workspace = true
+axum = "0.8"
+base64.workspace = true
+bytes.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = [
+  "rt",
+  "sync",
+  "net",
+  "macros",
+  "time",
+  "io-util",
+] }
+tokio-stream = "0.1"
+tokio-util.workspace = true
+tower-http = { version = "0.6", features = ["cors"] }
+tracing.workspace = true
+xedeek-core.workspace = true
+xedeek-hf = { workspace = true, features = ["vision", "tokenizer"] }
+xedeek-runtime.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = [
+  "io-util",
+  "rt-multi-thread",
+  "macros",
+  "time",
+  "test-util",
+] }
+
+[lints]
+workspace = true

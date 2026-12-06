@@ -1,0 +1,19 @@
+name: Feature request
+description: Propose a new model architecture, kernel optimization, CLI/API capability, or governance improvement.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Describe the use case, hardware bottleneck, or workflow gap.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Suggested solution and alternatives
+      description: Describe the proposed design, trade-offs, and any alternatives considered.
+    validations:
+      required: true

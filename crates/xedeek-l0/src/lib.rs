@@ -1,0 +1,99 @@
+//! `xedeek-l0`: Thin, safe Level Zero FFI and offline `.zebin` loader for Intel Arc GPUs.
+//!
+//! All `unsafe` FFI calls to `libze_loader.so.1` are quarantined inside this crate.
+//! Downstream control-plane crates remain `#![forbid(unsafe_code)]`, and runtime
+//! execution has **zero** dependency on `libsycl` or `libur_loader`.
+//!
+//! # Key Capabilities
+//! - Dynamic loading of `libze_loader.so.1` via `libloading`
+//! - Compute vs. dedicated Blitter/Copy-Engine (BCS) queue group ordinal separation
+//! - Safe RAII handles: [`L0Context`], [`DeviceBuffer`], [`DeviceArena`],
+//!   [`PinnedHostBuffer`], [`PinnedHostPool`], [`ImmediateList`],
+//!   [`L0Runtime`], [`EventPool`], [`Event`], [`Module`], [`Kernel`], [`KernelCatalog`]
+//! - `20 µs` bounded-spin polling (`std::hint::spin_loop()`) before OS futex wait
+//! - Explicit [`L0Runtime::enter_idle`] queue drain for Linux `xe` `gt-c0` power residency
+//! - Native `EM_INTELGT` (`0xcd`) `.zebin` extractor + `.ze_info` YAML parser & schema guard
+
+// Quarantined Level Zero C ABI FFI boundary.
+#![allow(
+    unsafe_code,
+    reason = "Quarantined Level Zero C FFI boundary wrapping ze_* driver calls"
+)]
+#![cfg_attr(not(test), warn(clippy::unwrap_used))]
+
+#[path = "ops/attn.rs"]
+pub mod attn_ops;
+pub mod catalog;
+pub mod cmdlist;
+pub mod context;
+pub mod doctor_probe;
+pub mod error;
+pub mod event;
+mod ffi;
+#[path = "ops/gdn.rs"]
+pub mod gdn_ops;
+pub mod hot_kernels;
+#[path = "ops/loop_ops.rs"]
+pub mod loop_ops;
+pub mod memory;
+#[path = "ops/misc.rs"]
+pub mod misc_ops;
+pub mod module;
+#[path = "ops/moe.rs"]
+pub mod moe_ops;
+#[path = "ops/nvfp4.rs"]
+pub mod nvfp4_ops;
+mod pack;
+pub mod unit;
+#[path = "ops/w4a16.rs"]
+pub mod w4a16_ops;
+
+pub use pack::{zebin, zebin_pack};
+
+pub use attn_ops::{AttnGateType, AttnKernels};
+pub use catalog::{AsL0Context, ComputeSink, KernelCatalog};
+pub use cmdlist::{
+    measure_d2d_copy_bandwidth_gb_s, D2dBandwidthReport, ImmediateList, KernelTimestampRecord,
+    L0Counters, L0Runtime, QueueKind, StepGpuTimestamps,
+};
+pub use context::{DeviceInfo, L0Context, QueueOrdinals};
+pub use doctor_probe::{
+    evaluate_f16_differential, evaluate_f32_differential, f16_bits_to_f32, f32_to_f16_bits,
+    run_gpu_doctor_probe, run_gpu_doctor_probe_with_catalog, splitmix64,
+    verify_gdn_recurrent_m2_pingpong, verify_gpu_argmax_f16_2stage,
+    verify_qsa_gqa_decode_256_split, verify_w4a16_linear_m2, GpuDoctorReport, GpuOpProbeSample,
+    GpuOpRegime, OpCorrectnessResult, COLD_L2_TARGET_BYTES, D2D_PROBE_BYTES, F16_CANARY_NAN,
+    GPU_DIFF_MAX_ABS_TOL, GPU_DIFF_MIN_COS_SIM, PCIE_PROBE_BYTES,
+};
+pub use error::{L0Error, L0Result};
+pub use event::{
+    ticks_delta, ticks_to_ns, valid_bits_mask, Event, EventPool, TimestampEventPool,
+    DEFAULT_SPIN_BUDGET,
+};
+pub use gdn_ops::GdnKernels;
+pub use hot_kernels::HotKernel;
+pub use loop_ops::{LoopKernels, SwaAttnParams};
+pub use memory::{
+    ArenaAlloc, DeviceArena, DeviceBuffer, PinnedHostBuffer, PinnedHostPool,
+    DEFAULT_ARENA_ALIGNMENT, DEFAULT_MAX_SLAB_BYTES, DEFAULT_USM_ALIGNMENT,
+};
+pub use misc_ops::{
+    DhcFused2kArgs, DhcNormDownSiluArgs, DhcUpGatedMixArgs, DhcWeightFormat, MiscKernels,
+};
+pub use module::{GroupCount, GroupSize, Kernel, LaunchArgs, Module};
+pub use moe_ops::MoeKernels;
+pub use nvfp4_ops::Nvfp4Kernels;
+pub use unit::{
+    pack_filename_for_arch, resolve_kernels_path, resolve_kernels_path_for_arch, KernelUnit,
+    BMG_G21_PACK_FILENAME, DEFAULT_PACK_FILENAME,
+};
+pub use w4a16_ops::{PlanarSplit3, W4a16Kernels};
+pub use zebin::{
+    parse_ze_info, parse_ze_info_from_zebin, parse_zebin_blob, ZeArgKind, ZeArgSchema,
+    ZeExecutionEnv, ZeInfo, ZeKernelInfo, ZePayloadArg, ZebinBlob, ZebinBundle, EM_INTELGT,
+    SYCL_GEN_OFFLOAD_SECTION, ZE_INFO_SECTION,
+};
+pub use zebin_pack::{
+    resolve_pack_path, resolve_pack_path_for_arch, ZebinPack, ZebinPackEntry, BMG_G21_DEVICE_ARCH,
+    DEFAULT_DEVICE_ARCH, ZEBIN_PACK_MAGIC, ZEBIN_PACK_VERSION,
+};

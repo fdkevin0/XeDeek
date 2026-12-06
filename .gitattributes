@@ -1,0 +1,25 @@
+# Enforce LF line endings across all text files
+* text=auto eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.rs text eol=lf
+*.cpp text eol=lf
+*.hpp text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+
+# Binary assets
+*.zebin_pack binary
+*.q3a binary
+*.q3p binary
+*.safetensors binary
+*.png binary
+*.jpg binary
+*.webp binary
+
+# Exclude lockfiles from GitHub language stats and default PR diffs
+Cargo.lock linguist-generated=true
+uv.lock linguist-generated=true

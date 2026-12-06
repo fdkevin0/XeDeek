@@ -1,0 +1,51 @@
+name: Bug report
+description: Report a crash, incorrect output, build failure, or unexpected runtime behavior.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Never paste secrets (`HF_TOKEN`, API keys), private prompts, or personal filesystem paths.
+        Report security vulnerabilities privately via the **Security** tab instead of a public issue.
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: XeDeek commit/version, OS/kernel, CPU, GPU, Level Zero / Intel compute-runtime version, and model preset.
+      placeholder: |
+        - XeDeek commit/version:
+        - OS & kernel:
+        - CPU & RAM:
+        - GPU & compute-runtime / Level Zero version:
+        - Model / quantization / `.zebin_pack` version:
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Minimal command or configuration to reproduce the issue.
+      placeholder: |
+        1. Run `xedeek ...`
+        2. Send request ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected vs. actual behavior
+      description: Describe what you expected to happen and what happened instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs or `xedeek doctor` output
+      description: Optional. Scrub credentials, tokens, and private paths before pasting.
+      render: text
+    validations:
+      required: false
