@@ -9,6 +9,40 @@ Single source of truth for measured Intel Arc A770 and host CPU MoE performance.
 - **Runtime**: Ubuntu 26.04 Linux `xe`, Intel `compute-runtime 26.44.40734.8`, Level Zero `1.36.0`, `icpx 2026.2.1`, standalone `acm-g10` `.zebin_pack` (`128-GRF`, `0 B` spill, zero `libsycl`).
 - **Release Line**: Measured on `v0.1.1` (direct HF Safetensors engine, `0 B` compiled disk cache).
 
+## Declarative Benchmark Matrix
+
+<!-- BENCHMARK_MATRIX:START -->
+Locked protocol SHA-256: `39368d7bdb78` (source: `benchmarks/matrix.json`).
+
+### Layer 1: Hardware Roofline — Pure Only (`xedeek bench`, `spec = off`)
+
+Cold salted prompts (`--pp 512,2048 --tg 128 --depth 0,4096 --warmup 1 --repetitions 2 --cache-mode cold`):
+
+| Model | Quant | Host | Cold Load | `pp512` | `pp2048` | `tg128@d0` | `tg128@d4096` | Peak VRAM |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| `Qwen4-35B-A3B` | `W3_GU_W4_DN` | `a770-7500f` | `10.7 s` | `1,990.3 tok/s` | `2,036.2 tok/s` | `137.1 tok/s` | `95.7 tok/s` | `15.00 GiB` |
+| `Qwen3.8-Flash-Next (180B)` | `W4A16_G128` | `a770-7500f` | `45.1 s` | `446.0 tok/s` | `697.0 tok/s` | `54.0 tok/s` | `42.8 tok/s` | `15.21 GiB` |
+
+### Layer 2: Real-Workload Speculative Decoding (`aiperf spec_bench`, `B=1`)
+
+Locked dataset (`--public-dataset spec_bench --tokenizer builtin --warmup-request-count 8 --request-count 24 --random-seed 42`, `temperature=0.0`, `max_tokens=256`):
+
+| Model | Strategy | Host | TTFT p50 | ITL p50 | User tok/s (p50 / mean) | Sys tok/s | Accept / T/STP | Speedup vs Pure |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| `Qwen4-35B-A3B` | Pure | `a770-7500f` | `98.0 ms` | `7.48 ms` | `133.7 / 133.1` | `126.1 tok/s` | — | `1.00x` |
+| `Qwen4-35B-A3B` | Embedded MTP | `a770-7500f` | `167.6 ms` | `6.44 ms` | `155.3 / 155.8` | `134.1 tok/s` | `53.5% / 1.53` | `1.17x` |
+| `Qwen3.8-Flash-Next (180B)` | Pure | `a770-7500f` | `531.5 ms` | `23.65 ms` | `42.3 / 42.8` | `38.2 tok/s` | — | `1.00x` |
+| `Qwen3.8-Flash-Next (180B)` | Embedded MTP | `a770-7500f` | `891.4 ms` | `21.15 ms` | `47.3 / 47.2` | `37.1 tok/s` | `69.5% / 1.69` | `1.10x` |
+| `Qwen3.8-Flash-Next (180B)` | DFlash2 | `a770-7500f` | `881.1 ms` | `33.34 ms` | `30.0 / 30.1` | `24.8 tok/s` | `— / 1.91` | `0.70x` |
+
+### Layer 3: Qualification (`xedeek qualify`, `--needle-ctx 16384`)
+
+| Model | Host | Verdict | Gates | Peak VRAM |
+|---|---|---|---|---:|
+| `Qwen4-35B-A3B` | `a770-7500f` | `PASS` | `6/6` | `15.47 GiB` |
+| `Qwen3.8-Flash-Next (180B)` | `a770-7500f` | `PASS` | `6/6` | `15.31 GiB` |
+<!-- BENCHMARK_MATRIX:END -->
+
 ## Offline Hardware (`xedeek bench`)
 
 Cold salted prompts (`--cache-mode cold --warmup 1 --repetitions 2`, greedy `temp = 0.0`), measured on the Primary Host:

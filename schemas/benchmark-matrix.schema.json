@@ -1,0 +1,169 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "XeDeek Declarative Benchmark Matrix",
+  "description": "Locked 3-layer benchmark protocol and model registry (`benchmarks/matrix.json`). Canonical `protocol_sha256` is computed strictly over `protocol` (`layer1_hardware`, `layer2_serving`, `layer3_qualify`).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "protocol", "models"],
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "protocol": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["layer1_hardware", "layer2_serving", "layer3_qualify"],
+      "properties": {
+        "layer1_hardware": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "tool",
+            "spec_enabled",
+            "pp",
+            "tg",
+            "depth",
+            "warmup",
+            "repetitions",
+            "cache_mode"
+          ],
+          "properties": {
+            "tool": { "type": "string", "const": "xedeek bench" },
+            "spec_enabled": { "type": "boolean", "const": false },
+            "pp": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "integer", "minimum": 1 }
+            },
+            "tg": { "type": "integer", "minimum": 1 },
+            "depth": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "integer", "minimum": 0 }
+            },
+            "warmup": { "type": "integer", "minimum": 0 },
+            "repetitions": { "type": "integer", "minimum": 1 },
+            "cache_mode": { "type": "string", "enum": ["cold", "warm"] }
+          }
+        },
+        "layer2_serving": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "tool",
+            "public_dataset",
+            "endpoint_type",
+            "streaming",
+            "tokenizer",
+            "use_server_token_count",
+            "temperature",
+            "max_tokens",
+            "warmup_requests",
+            "requests",
+            "concurrency",
+            "seed"
+          ],
+          "properties": {
+            "tool": { "type": "string", "const": "aiperf" },
+            "public_dataset": { "type": "string", "minLength": 1 },
+            "endpoint_type": { "type": "string", "enum": ["chat", "completions"] },
+            "streaming": { "type": "boolean" },
+            "tokenizer": { "type": "string", "minLength": 1 },
+            "use_server_token_count": { "type": "boolean" },
+            "temperature": { "type": "number", "minimum": 0.0 },
+            "max_tokens": { "type": "integer", "minimum": 1 },
+            "warmup_requests": { "type": "integer", "minimum": 0 },
+            "requests": { "type": "integer", "minimum": 1 },
+            "concurrency": { "type": "integer", "minimum": 1 },
+            "seed": { "type": "integer" }
+          }
+        },
+        "layer3_qualify": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tool", "needle_ctx", "gates"],
+          "properties": {
+            "tool": { "type": "string", "const": "xedeek qualify" },
+            "needle_ctx": { "type": "integer", "minimum": 1 },
+            "gates": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      }
+    },
+    "hosts": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["label"],
+        "properties": {
+          "label": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "models": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "$ref": "#/$defs/ModelEntry"
+      }
+    }
+  },
+  "$defs": {
+    "Strategy": {
+      "type": "string",
+      "enum": ["pure", "mtp", "dflash", "dflash2", "dspark"]
+    },
+    "ModelEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["display_name", "quant", "hf_repo", "max_ctx", "vram_cap_gb", "strategies"],
+      "properties": {
+        "display_name": { "type": "string", "minLength": 1 },
+        "quant": { "type": "string", "minLength": 1 },
+        "hf_repo": { "type": "string", "minLength": 1 },
+        "max_ctx": { "type": "integer", "minimum": 1 },
+        "vram_cap_gb": { "type": "number", "exclusiveMinimum": 0.0 },
+        "strategies": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/Strategy" }
+        }
+      }
+    },
+    "LedgerResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "model",
+        "host",
+        "git_sha",
+        "protocol_sha256",
+        "timestamp_utc",
+        "hardware"
+      ],
+      "properties": {
+        "schema_version": { "type": "integer", "const": 1 },
+        "model": { "type": "string", "minLength": 1 },
+        "host": { "type": "string", "minLength": 1 },
+        "git_sha": { "type": "string", "minLength": 7 },
+        "protocol_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "timestamp_utc": { "type": "string", "minLength": 10 },
+        "hardware": { "type": "object" },
+        "layer1": { "type": "object" },
+        "layer2": { "type": "object" },
+        "layer3": { "type": "object" }
+      }
+    }
+  }
+}

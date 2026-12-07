@@ -11,8 +11,8 @@ Measured live on a single Intel Arc A770 16GB (`16.0 Gbps` GDDR6) + Ryzen 5 7500
 
 | Model | Quant | Prefill (`pp512`) | Decode (`tg128`) | Peak (Spec / Batch) |
 |---|---|---:|---:|---|
-| `Qwen4-35B-A3B` | `W3_GU_W4_DN` | `1,992 tok/s` | `137.4 tok/s` | `140.8` MTP (`B=1`) · `162.5` (`B=4`) |
-| `Qwen3.8-Flash-Next` (180B) | `W4A16_G128` | `449 tok/s` | `54.5 tok/s` | `56.5` MTP · `72.3` DFlash2 (code) |
+| `Qwen4-35B-A3B` | `W3_GU_W4_DN` | `1,990 tok/s` | `137.1 tok/s` | `155.8` MTP (Spec-Bench) · `162.5` (`B=4`) |
+| `Qwen3.8-Flash-Next` (180B) | `W4A16_G128` | `446 tok/s` | `54.0 tok/s` | `47.2` MTP (Spec-Bench) · `72.3` DFlash2 (code) |
 | `Qwen3-30B-A3B` | `W4A16_G128` | `2,087 tok/s` | `161.4 tok/s` | `162.6` (`B=2`) |
 | `Qwen3.5-27B` | `W4A16_G128` | `991 tok/s` | `27.0 tok/s` | `82.3` DFlash · `38.1` (`B=2`) |
 | `Qwen3-8B` | `W4A16_G128` | `4,222 tok/s` | `80.9 tok/s` | `196.9` DFlash · `268.7` (`B=8`) |

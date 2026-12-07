@@ -258,6 +258,7 @@ run_python_lint() {
 run_python_test() {
   step "python-test"
   uv run --frozen --group dev pytest -v
+  uv run --frozen --group dev python tools/bench.py check
 }
 
 run_kernels() {
