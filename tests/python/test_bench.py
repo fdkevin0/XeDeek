@@ -20,7 +20,7 @@ def _sample_matrix() -> dict[str, Any]:
     return bench.load_json(REPO_ROOT / bench.MATRIX_REL_PATH)
 
 
-def _sample_ledger(matrix: dict[str, Any], *, host: str = "a770-7500f") -> dict[str, Any]:
+def _sample_ledger(matrix: dict[str, Any], *, host: str = "a770-16g-zen4") -> dict[str, Any]:
     return {
         "schema_version": 1,
         "model": "qwen4-35b-a3b",
@@ -157,6 +157,84 @@ def _make_fake_runner(captured: list[list[str]]) -> bench.CommandRunner:
     return _runner
 
 
+def _has_substr(items: Sequence[str], needle: str) -> bool:
+    return any(needle in item for item in items)
+
+
+def _check_object_schema(obj: dict[str, Any], subschema: dict[str, Any], label: str) -> list[str]:
+    errors: list[str] = []
+    required = subschema.get("required", [])
+    props = subschema.get("properties", {})
+    for key in required:
+        if key not in obj:
+            errors.append(f"{label}: missing required key {key!r}")
+    if subschema.get("additionalProperties") is False:
+        extra = sorted(set(obj) - set(props))
+        if extra:
+            errors.append(f"{label}: unexpected keys {extra}")
+    return errors
+
+
+def _validate_matrix_and_ledgers_against_schema(repo_root: Path) -> list[str]:
+    schema = bench.load_json(repo_root / "schemas" / "benchmark-matrix.schema.json")
+    defs = schema["$defs"]
+    matrix = bench.load_json(repo_root / bench.MATRIX_REL_PATH)
+    errors = _check_object_schema(matrix, schema, "matrix")
+    errors.extend(
+        _check_object_schema(
+            matrix["protocol"], schema["properties"]["protocol"], "matrix.protocol"
+        )
+    )
+    for key in bench.PROTOCOL_KEYS:
+        errors.extend(
+            _check_object_schema(
+                matrix["protocol"][key],
+                schema["properties"]["protocol"]["properties"][key],
+                f"matrix.protocol.{key}",
+            )
+        )
+    for host_key, host_entry in matrix.get("hosts", {}).items():
+        errors.extend(
+            _check_object_schema(
+                host_entry,
+                schema["properties"]["hosts"]["additionalProperties"],
+                f"matrix.hosts.{host_key}",
+            )
+        )
+    for mid, model_entry in matrix["models"].items():
+        errors.extend(_check_object_schema(model_entry, defs["ModelEntry"], f"matrix.models.{mid}"))
+
+    allowed_strategies = set(defs["Strategy"]["enum"])
+    if allowed_strategies != set(bench.VALID_STRATEGIES):
+        errors.append(
+            f"Strategy enum drift: schema={sorted(allowed_strategies)} vs bench={sorted(bench.VALID_STRATEGIES)}"
+        )
+
+    for host, model_stem, _path, ledger in bench.discover_ledgers(repo_root):
+        prefix = f"ledger[{host}/{model_stem}]"
+        errors.extend(_check_object_schema(ledger, defs["LedgerResult"], prefix))
+        if "layer1" in ledger:
+            errors.extend(
+                _check_object_schema(ledger["layer1"], defs["Layer1Result"], f"{prefix}.layer1")
+            )
+        if "layer2" in ledger:
+            for strategy_name, entry in ledger["layer2"].items():
+                if strategy_name not in allowed_strategies:
+                    errors.append(f"{prefix}.layer2: invalid strategy {strategy_name!r}")
+                errors.extend(
+                    _check_object_schema(
+                        entry,
+                        defs["Layer2StrategyResult"],
+                        f"{prefix}.layer2.{strategy_name}",
+                    )
+                )
+        if "layer3" in ledger:
+            errors.extend(
+                _check_object_schema(ledger["layer3"], defs["Layer3Result"], f"{prefix}.layer3")
+            )
+    return errors
+
+
 def test_protocol_sha256_stable_across_model_changes_and_sensitive_to_knobs() -> None:
     base = _sample_matrix()
     base_sha = bench.compute_protocol_sha256(base)
@@ -205,7 +283,11 @@ def test_validate_ledger_catches_protocol_drift_and_undeclared_strategy() -> Non
     good = _sample_ledger(matrix)
     assert (
         bench.validate_ledger(
-            good, matrix, expected_sha, expected_host="a770-7500f", expected_model="qwen4-35b-a3b"
+            good,
+            matrix,
+            expected_sha,
+            expected_host="a770-16g-zen4",
+            expected_model="qwen4-35b-a3b",
         )
         == []
     )
@@ -214,7 +296,7 @@ def test_validate_ledger_catches_protocol_drift_and_undeclared_strategy() -> Non
     bad["protocol_sha256"] = "0" * 64
     bad["layer2"]["dflash2"] = {"tok_s_total": 99.0}
     errors = bench.validate_ledger(
-        bad, matrix, expected_sha, expected_host="a770-7500f", expected_model="qwen4-35b-a3b"
+        bad, matrix, expected_sha, expected_host="a770-16g-zen4", expected_model="qwen4-35b-a3b"
     )
     joined = "\n".join(errors)
     assert "protocol_sha256 drift" in joined
@@ -231,7 +313,7 @@ def test_run_benchmark_executes_all_three_layers_and_writes_valid_ledger(tmp_pat
     out_path = bench.run_benchmark(
         tmp_path,
         model_id="qwen4-35b-a3b",
-        host="a770-7500f",
+        host="a770-16g-zen4",
         layer="all",
         base_url="http://127.0.0.1:8080",
         xedeek_bin=fake_xedeek,
@@ -243,7 +325,7 @@ def test_run_benchmark_executes_all_three_layers_and_writes_valid_ledger(tmp_pat
         },
     )
 
-    assert out_path == tmp_path / "benchmarks" / "results" / "a770-7500f" / "qwen4-35b-a3b.json"
+    assert out_path == tmp_path / "benchmarks" / "results" / "a770-16g-zen4" / "qwen4-35b-a3b.json"
     written = bench.load_json(out_path)
     expected_sha = bench.compute_protocol_sha256(matrix)
     assert (
@@ -251,7 +333,7 @@ def test_run_benchmark_executes_all_three_layers_and_writes_valid_ledger(tmp_pat
             written,
             matrix,
             expected_sha,
-            expected_host="a770-7500f",
+            expected_host="a770-16g-zen4",
             expected_model="qwen4-35b-a3b",
         )
         == []
@@ -300,7 +382,7 @@ def test_render_determinism_and_check_catches_doc_and_protocol_drift(tmp_path: P
     tampered_doc = doc_text.replace("`1.25x`", "`9.99x`")
     (repo / bench.BENCHMARKS_DOC_REL_PATH).write_text(tampered_doc, encoding="utf-8")
     doc_errors = bench.check_benchmark_repo(repo)
-    assert any("out of sync" in err for err in doc_errors)
+    assert _has_substr(doc_errors, "out of sync")
 
     # Restore doc, then mutate protocol knob -> ledger protocol_sha256 drift must fail `check`.
     (repo / bench.BENCHMARKS_DOC_REL_PATH).write_text(doc_text, encoding="utf-8")
@@ -310,7 +392,11 @@ def test_render_determinism_and_check_catches_doc_and_protocol_drift(tmp_path: P
         json.dumps(drifted_matrix, indent=2) + "\n", encoding="utf-8"
     )
     drift_errors = bench.check_benchmark_repo(repo)
-    assert any("protocol_sha256 drift" in err for err in drift_errors)
+    assert _has_substr(drift_errors, "protocol_sha256 drift")
+
+
+def test_benchmark_matrix_schema_matches_matrix_and_ledgers() -> None:
+    assert _validate_matrix_and_ledgers_against_schema(REPO_ROOT) == []
 
 
 def test_check_passes_on_live_repository_and_rejects_missing_xedeek_bin(tmp_path: Path) -> None:

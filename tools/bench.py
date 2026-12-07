@@ -19,6 +19,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypeGuard
 
+from _env import strip_socks_proxy_env
+
 MATRIX_REL_PATH = Path("benchmarks/matrix.json")
 RESULTS_REL_DIR = Path("benchmarks/results")
 BENCHMARKS_DOC_REL_PATH = Path("docs/BENCHMARKS.md")
@@ -247,9 +249,7 @@ def validate_ledger(
     return errors
 
 
-def build_subprocess_env(base_env: Mapping[str, str]) -> dict[str, str]:
-    """Strip SOCKS proxy env vars that trigger missing-`socksio` errors in `aiperf`/`httpx`."""
-    return {k: v for k, v in base_env.items() if k not in ("ALL_PROXY", "all_proxy")}
+build_subprocess_env = strip_socks_proxy_env
 
 
 def _default_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -779,7 +779,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     run_p = sub.add_parser("run", help="Run locked benchmark layers and write a JSON ledger")
     run_p.add_argument("--model", required=True, help="Model ID declared in benchmarks/matrix.json")
-    run_p.add_argument("--host", default="a770-7500f", help="Host key for ledger directory")
+    run_p.add_argument("--host", default="a770-16g-zen4", help="Host key for ledger directory")
     run_p.add_argument("--layer", choices=("1", "2", "3", "all"), default="all")
     run_p.add_argument("--strategy", choices=VALID_STRATEGIES, default=None)
     run_p.add_argument("--base-url", default="http://127.0.0.1:8080")

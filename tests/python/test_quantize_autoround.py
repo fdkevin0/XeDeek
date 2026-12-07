@@ -662,7 +662,11 @@ def test_validate_output_config_accepts_live_autoround_018_w3gu_w4dn_regex_and_i
         r".*model\.language_model\.layers\.[0-1]\.mlp\.experts\.down_proj.*"
     ] = {"bits": 3, "group_size": 64}
     errs = qa.validate_output_config(bad_regex_cfg, "w3gu-w4dn")
-    assert any("not a gate/up projection" in e for e in errs)
+    assert _has_error_containing(errs, "not a gate/up projection")
+
+
+def _has_error_containing(errors: list[str], needle: str) -> bool:
+    return any(needle in err for err in errors)
 
 
 def test_shard_path_traversal_and_symlink_escape_rejected(tmp_path: Path) -> None:

@@ -5,7 +5,7 @@
     "host_label": "Arc A770 16GB @ 16.0 Gbps + Ryzen 5 7500F (91.7 GiB DDR5)",
     "hot_cap": 108
   },
-  "host": "a770-7500f",
+  "host": "a770-16g-zen4",
   "layer1": {
     "decode_tok_s": {
       "tg128@d0": 54.0,
