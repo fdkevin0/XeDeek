@@ -1,0 +1,79 @@
+{
+  "git_sha": "6ac06b5",
+  "hardware": {
+    "backing": "heap + direct_io_uring",
+    "host_label": "Arc A770 16GB @ 16.0 Gbps + Ryzen 5 7500F (91.7 GiB DDR5)",
+    "hot_cap": 126,
+    "hot_cap_dflash2": 120,
+    "hot_cap_mtp": 114,
+    "swap_delta_bytes": 0
+  },
+  "host": "a770-16g-zen4",
+  "layer1": {
+    "decode_tok_s": {
+      "tg128@d0": 51.05,
+      "tg128@d4096": 43.64
+    },
+    "load_s": 39.98,
+    "majflt": 0,
+    "peak_rss_gib": 55.13,
+    "peak_vram_gib": 15.26,
+    "prefill_tok_s": {
+      "pp2048": 695.3,
+      "pp512": 468.3
+    }
+  },
+  "layer2": {
+    "dflash2": {
+      "completed_requests": 24,
+      "error_rate_pct": 0.0,
+      "itl_p50_ms": 28.57,
+      "tok_s_per_user_mean": 34.74,
+      "tok_s_per_user_p50": 35.01,
+      "tok_s_total": 28.72,
+      "ttft_mean_ms": 994.4,
+      "ttft_p50_ms": 901.2,
+      "vram_gib": 15.11
+    },
+    "mtp": {
+      "completed_requests": 24,
+      "error_rate_pct": 0.0,
+      "itl_p50_ms": 18.28,
+      "tok_s_per_user_mean": 53.43,
+      "tok_s_per_user_p50": 54.71,
+      "tok_s_total": 41.16,
+      "ttft_mean_ms": 1053.6,
+      "ttft_p50_ms": 945.3,
+      "vram_gib": 15.35
+    },
+    "pure": {
+      "completed_requests": 24,
+      "error_rate_pct": 0.0,
+      "itl_p50_ms": 21.73,
+      "tok_s_per_user_mean": 45.87,
+      "tok_s_per_user_p50": 46.03,
+      "tok_s_total": 41.94,
+      "ttft_mean_ms": 460.8,
+      "ttft_p50_ms": 426.8,
+      "vram_gib": 15.26
+    }
+  },
+  "layer3": {
+    "flags": [],
+    "gates": {
+      "chat": true,
+      "load": true,
+      "memory": true,
+      "needle": true,
+      "reasoning": true,
+      "tools": true
+    },
+    "ok": true,
+    "peak_rss_gib": 53.893,
+    "peak_vram_gib": 15.831
+  },
+  "model": "qwen3.8-flash-next-w3guw4dn",
+  "protocol_sha256": "39368d7bdb78d7eccd0ee1961e4d0cb93f75aa419840a39a4cfea7e54d67b909",
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-07T21:38:31Z"
+}
