@@ -14,8 +14,9 @@ use crate::flash_next::runtime_ops::pinned_addr;
 use crate::EngineError;
 
 use super::sparse_qsa_nvme::{
-    dispatch_nvme_sliding_window_row_slot, dispatch_nvme_streamed_sparse_decode,
-    gather_host_kv_for_layer, kv_page_byte_strides, upload_vram_prefix_from_cold_pool,
+    dispatch_nvme_sliding_window_row_slot, dispatch_nvme_sliding_window_rows,
+    dispatch_nvme_streamed_sparse_decode, gather_host_kv_for_layer, kv_page_byte_strides,
+    upload_vram_prefix_from_cold_pool,
 };
 
 #[inline]
@@ -745,6 +746,23 @@ pub(crate) fn run_host_sparse_qsa_rows(
         return Ok(());
     }
 
+    if is_nvme_streaming {
+        return dispatch_nvme_sliding_window_rows(
+            model,
+            qi,
+            pos_start + m_dense,
+            m_sparse,
+            sparse_budget,
+            effective_vram_cap,
+            model.ws.q_rot.offset_bytes(m_dense * q_dim * 2).addr,
+            has_gate.then_some(model.ws.attn_gate.offset_bytes(m_dense * q_dim * 2).addr),
+            model.ws.attn_out.offset_bytes(m_dense * q_dim * 2).addr,
+            n_heads,
+            n_kv,
+            gate_type,
+        );
+    }
+
     // 3b. Indexer-free sliding-window fallback (still zero CPU KV gather/scatter and zero ev_qsa_sync.wait).
     const ROW_COUNTS_ALIGNED_BYTES: usize = 64;
     let row_slot_stride = (sparse_budget + 15) & !15;
@@ -771,39 +789,6 @@ pub(crate) fn run_host_sparse_qsa_rows(
             .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?;
         hsk.h_qsa_upload_buf = Some(PinnedHostBuffer::alloc_aligned(&ctx, alloc_bytes)?);
     }
-    let pt_read = if is_nvme_streaming {
-        let mut cold_pages = Vec::new();
-        let max_hist = sparse_budget.saturating_sub(1);
-        for s in 0..m_sparse {
-            let pos_t = pos_start + m_dense + s;
-            let hist_begin = pos_t.saturating_sub(max_hist);
-            for p in hist_begin..=pos_t {
-                if p >= effective_vram_cap {
-                    cold_pages.push(p / KV_PAGE_TOKENS);
-                }
-            }
-        }
-        let hsk = model
-            .host_sparse_kv
-            .as_mut()
-            .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?;
-        if let Some(ref mut pool) = hsk.cold_pool {
-            pool.ensure_layer_pages_resident(
-                qi,
-                &cold_pages,
-                hsk.host_k_pages[qi].as_bytes_mut(),
-                hsk.host_v_pages[qi].as_bytes_mut(),
-                hsk.host_k_scales[qi].as_bytes_mut(),
-                hsk.host_v_scales[qi].as_bytes_mut(),
-            )?;
-        }
-        hsk.d_read_page_table
-            .as_ref()
-            .ok_or_else(|| EngineError::Runtime("missing d_read_page_table".into()))?
-            .device_addr()
-    } else {
-        pt_h
-    };
     let list = model.runtime.compute()?;
     let hsk = model
         .host_sparse_kv
@@ -827,18 +812,8 @@ pub(crate) fn run_host_sparse_qsa_rows(
             let hist_begin = pos_t.saturating_sub(max_hist);
             let cnt = pos_t - hist_begin + 1;
             let dst_start = s * row_slot_stride;
-            if let Some(ref pool) = hsk.cold_pool {
-                let raw: Vec<i32> = (hist_begin..=pos_t).map(|p| p as i32).collect();
-                pool.remap_positions_for_decode(
-                    qi,
-                    &raw,
-                    effective_vram_cap,
-                    &mut h_row_slots[dst_start..dst_start + cnt],
-                )?;
-            } else {
-                for (j, p) in (hist_begin..=pos_t).enumerate() {
-                    h_row_slots[dst_start + j] = p as i32;
-                }
+            for (j, p) in (hist_begin..=pos_t).enumerate() {
+                h_row_slots[dst_start + j] = p as i32;
             }
             *row_cnt = cnt as i32;
         }
@@ -868,7 +843,7 @@ pub(crate) fn run_host_sparse_qsa_rows(
         ks_h,
         vp_h,
         vs_h,
-        pt_read,
+        pt_h,
         d_scratch.addr,
         d_row_counts,
         row_slot_stride as i32,

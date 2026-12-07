@@ -274,6 +274,12 @@ impl QsaColdBlockPool {
         self.window_pages - self.write_ring_pages
     }
 
+    #[inline]
+    #[must_use]
+    pub(crate) const fn vram_cap_pages(&self) -> usize {
+        self.vram_cap_pages
+    }
+
     #[cfg(test)]
     #[inline]
     #[must_use]
@@ -616,34 +622,6 @@ impl QsaColdBlockPool {
         Ok(())
     }
 
-    /// Remaps `positions` directly into `[0..window_pages * 64)` for `gather_host_kv_tokens`.
-    pub(crate) fn remap_positions_for_gather(
-        &self,
-        qi: usize,
-        positions: &[i32],
-        out: &mut Vec<i32>,
-    ) -> Result<(), EngineError> {
-        out.clear();
-        out.reserve(positions.len());
-        for &pos_i32 in positions {
-            if pos_i32 < 0 {
-                return Err(EngineError::SparseSlotCache(
-                    "negative token position in gather remap",
-                ));
-            }
-            let pos = pos_i32 as usize;
-            let lpage = pos / KV_PAGE_TOKENS;
-            let off = pos % KV_PAGE_TOKENS;
-            let phys_slot =
-                self.resident_slot_of(qi, lpage)
-                    .ok_or(EngineError::SparseSlotCache(
-                        "cold QSA page missing during gather remap",
-                    ))?;
-            out.push((phys_slot * KV_PAGE_TOKENS + off) as i32);
-        }
-        Ok(())
-    }
-
     /// Reads logical pages `[start_page .. start_page + num_pages)` for layer `qi` into
     /// contiguous destination slices (combining live write-ring/LRU RAM and NVMe reads).
     #[expect(
@@ -868,7 +846,6 @@ impl Drop for QsaColdBlockPool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flash_next::prep::sparse_slot_cache::gather_host_kv_tokens;
     use std::io::Write as _;
 
     const TEST_NUM_QSA: usize = 2;
@@ -1010,32 +987,6 @@ mod tests {
         }
     }
 
-    fn copy_token_from_reference(
-        qi: usize,
-        logical_pos: usize,
-        dst_k: &mut [u8],
-        dst_v: &mut [u8],
-        dst_ks: &mut [u8],
-        dst_vs: &mut [u8],
-        dst_tok_idx: usize,
-    ) {
-        let (ref_k, ref_v, ref_ks, ref_vs) =
-            deterministic_page_bytes(qi, logical_pos / KV_PAGE_TOKENS);
-        let src_off = logical_pos % KV_PAGE_TOKENS;
-        let dst_page = dst_tok_idx / KV_PAGE_TOKENS;
-        let dst_off = dst_tok_idx % KV_PAGE_TOKENS;
-        for h in 0..TEST_N_KVH {
-            let src_k = (h * KV_PAGE_TOKENS + src_off) * TEST_TOK_K_B;
-            let src_s = (h * KV_PAGE_TOKENS + src_off) * TEST_TOK_S_B;
-            let dk = dst_page * TEST_PAGE_K_B + (h * KV_PAGE_TOKENS + dst_off) * TEST_TOK_K_B;
-            let ds = dst_page * TEST_PAGE_S_B + (h * KV_PAGE_TOKENS + dst_off) * TEST_TOK_S_B;
-            dst_k[dk..dk + TEST_TOK_K_B].copy_from_slice(&ref_k[src_k..src_k + TEST_TOK_K_B]);
-            dst_v[dk..dk + TEST_TOK_K_B].copy_from_slice(&ref_v[src_k..src_k + TEST_TOK_K_B]);
-            dst_ks[ds..ds + TEST_TOK_S_B].copy_from_slice(&ref_ks[src_s..src_s + TEST_TOK_S_B]);
-            dst_vs[ds..ds + TEST_TOK_S_B].copy_from_slice(&ref_vs[src_s..src_s + TEST_TOK_S_B]);
-        }
-    }
-
     #[test]
     fn qsa_cold_pool_1m_spill_stream_and_remap_parity_vs_contiguous_ram() {
         let max_pages = 1_048_576 / KV_PAGE_TOKENS; // 16,384 pages = 1M logical tokens
@@ -1122,67 +1073,6 @@ mod tests {
         host.assert_remapped_token_matches_reference(&read_pt, 1, 262_177, remapped[2]);
         host.assert_remapped_token_matches_reference(&read_pt, 1, 524_300, remapped[3]);
         host.assert_remapped_token_matches_reference(&read_pt, 1, 1_048_575, remapped[4]);
-
-        // Verify `remap_positions_for_gather` + `gather_host_kv_tokens` matches contiguous RAM reference bit-for-bit.
-        let gather_sel = [16_389_i32, 262_177, 1_048_575];
-        let mut gather_remapped = Vec::new();
-        pool.remap_positions_for_gather(1, &gather_sel, &mut gather_remapped)
-            .expect("remap_positions_for_gather");
-        let mut stage_k = vec![0u8; TEST_PAGE_K_B];
-        let mut stage_v = vec![0u8; TEST_PAGE_K_B];
-        let mut stage_ks = vec![0u8; TEST_PAGE_S_B];
-        let mut stage_vs = vec![0u8; TEST_PAGE_S_B];
-        gather_host_kv_tokens(
-            &host.k[1],
-            bytemuck::cast_slice(&host.ks[1]),
-            &host.v[1],
-            bytemuck::cast_slice(&host.vs[1]),
-            &mut stage_k,
-            bytemuck::cast_slice_mut(&mut stage_ks),
-            &mut stage_v,
-            bytemuck::cast_slice_mut(&mut stage_vs),
-            &gather_remapped,
-            TEST_N_KVH,
-            TEST_HD,
-        )
-        .expect("gather_host_kv_tokens");
-
-        let mut ref_k = vec![0u8; TEST_PAGE_K_B];
-        let mut ref_v = vec![0u8; TEST_PAGE_K_B];
-        let mut ref_ks = vec![0u8; TEST_PAGE_S_B];
-        let mut ref_vs = vec![0u8; TEST_PAGE_S_B];
-        copy_token_from_reference(
-            1,
-            16_389,
-            &mut ref_k,
-            &mut ref_v,
-            &mut ref_ks,
-            &mut ref_vs,
-            0,
-        );
-        copy_token_from_reference(
-            1,
-            262_177,
-            &mut ref_k,
-            &mut ref_v,
-            &mut ref_ks,
-            &mut ref_vs,
-            1,
-        );
-        copy_token_from_reference(
-            1,
-            1_048_575,
-            &mut ref_k,
-            &mut ref_v,
-            &mut ref_ks,
-            &mut ref_vs,
-            2,
-        );
-
-        assert_eq!(stage_k, ref_k);
-        assert_eq!(stage_v, ref_v);
-        assert_eq!(stage_ks, ref_ks);
-        assert_eq!(stage_vs, ref_vs);
     }
 
     #[test]

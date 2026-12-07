@@ -75,7 +75,9 @@ fn alloc_one_host_sparse_kv(
             page_s_b,
             vram_cap_pages,
             write_ring_pages: DEFAULT_QSA_COLD_WRITE_RING_PAGES,
-            window_pages: qsa_cold_window_pages.unwrap_or(DEFAULT_QSA_COLD_WINDOW_PAGES),
+            window_pages: qsa_cold_window_pages
+                .unwrap_or(DEFAULT_QSA_COLD_WINDOW_PAGES)
+                .max(stage_layout.max_pages),
         })?;
         let write_pt = pool.build_write_page_table();
         let write_pt_bytes: Vec<u8> = write_pt.iter().flat_map(|&v| v.to_le_bytes()).collect();

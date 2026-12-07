@@ -363,3 +363,83 @@ pub fn gather_host_kv_tokens(
 
     Ok(())
 }
+
+/// Scatters `(src_phys_pos, dst_packed_idx)` token pairs from paged Q8_0 host KV storage
+/// into exact destination slots of contiguous staging pages.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "scatters K/V data and scales for chunked NVMe-streamed sparse KV gathers"
+)]
+pub fn gather_host_kv_token_pairs(
+    src_k_pages: &[u8],
+    src_k_scales: &[u16],
+    src_v_pages: &[u8],
+    src_v_scales: &[u16],
+    dst_k_pages: &mut [u8],
+    dst_k_scales: &mut [u16],
+    dst_v_pages: &mut [u8],
+    dst_v_scales: &mut [u16],
+    src_dst_pairs: &[(usize, usize)],
+    n_kv_heads: usize,
+    head_dim: usize,
+) -> Result<(), EngineError> {
+    if n_kv_heads == 0 || head_dim == 0 {
+        return Err(EngineError::SparseSlotCache(
+            "n_kv_heads and head_dim must be > 0",
+        ));
+    }
+    if src_dst_pairs.is_empty() {
+        return Ok(());
+    }
+
+    let mut max_src = 0usize;
+    let mut max_dst = 0usize;
+    for &(src_pos, dst_idx) in src_dst_pairs {
+        max_src = max_src.max(src_pos);
+        max_dst = max_dst.max(dst_idx);
+    }
+
+    let needed_src_pages = (max_src / KV_PAGE_TOKENS) + 1;
+    let needed_dst_pages = (max_dst / KV_PAGE_TOKENS) + 1;
+    let min_src_scales = needed_src_pages * n_kv_heads * KV_PAGE_TOKENS;
+    let min_dst_scales = needed_dst_pages * n_kv_heads * KV_PAGE_TOKENS;
+    if src_k_scales.len() < min_src_scales
+        || src_v_scales.len() < min_src_scales
+        || src_k_pages.len() < min_src_scales * head_dim
+        || src_v_pages.len() < min_src_scales * head_dim
+    {
+        return Err(EngineError::SparseSlotCache(
+            "source KV page/scale slices too small for scattered pairs",
+        ));
+    }
+    if dst_k_scales.len() < min_dst_scales
+        || dst_v_scales.len() < min_dst_scales
+        || dst_k_pages.len() < min_dst_scales * head_dim
+        || dst_v_pages.len() < min_dst_scales * head_dim
+    {
+        return Err(EngineError::SparseSlotCache(
+            "destination staging KV page/scale slices too small for scattered pairs",
+        ));
+    }
+
+    for &(src_pos, dst_i) in src_dst_pairs {
+        let src_page = src_pos / KV_PAGE_TOKENS;
+        let src_slot = src_pos % KV_PAGE_TOKENS;
+        let dst_page = dst_i / KV_PAGE_TOKENS;
+        let dst_slot = dst_i % KV_PAGE_TOKENS;
+        for kvh in 0..n_kv_heads {
+            let src_s_off = (src_page * n_kv_heads + kvh) * KV_PAGE_TOKENS + src_slot;
+            let dst_s_off = (dst_page * n_kv_heads + kvh) * KV_PAGE_TOKENS + dst_slot;
+            dst_k_scales[dst_s_off] = src_k_scales[src_s_off];
+            dst_v_scales[dst_s_off] = src_v_scales[src_s_off];
+            let src_d_off = src_s_off * head_dim;
+            let dst_d_off = dst_s_off * head_dim;
+            dst_k_pages[dst_d_off..dst_d_off + head_dim]
+                .copy_from_slice(&src_k_pages[src_d_off..src_d_off + head_dim]);
+            dst_v_pages[dst_d_off..dst_d_off + head_dim]
+                .copy_from_slice(&src_v_pages[src_d_off..src_d_off + head_dim]);
+        }
+    }
+
+    Ok(())
+}
