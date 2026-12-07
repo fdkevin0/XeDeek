@@ -39,6 +39,30 @@ ESIMD_INLINE void quantize_store_q8_hd64(const esimd::simd<float, 64>& v, int8_t
   dst_scale[0] = static_cast<sycl::half>(scale);
 }
 
+ESIMD_INLINE void attn64_scalar_step(const esimd::simd<float, 64>& q, const int8_t* k_pages,
+                                     const sycl::half* k_scales, const int8_t* v_pages,
+                                     const sycl::half* v_scales, size_t page_scale_base,
+                                     size_t page_data_base, int slot, float& m_max, float& l_sum,
+                                     esimd::simd<float, 64>& o) {
+  const size_t off = page_data_base + static_cast<size_t>(slot) * kHeadDim;
+  esimd::simd<uint32_t, 16> k_raw = esimd::block_load<uint32_t, 16>(
+      reinterpret_cast<const uint32_t*>(k_pages + off), kLoadProps64);
+  esimd::simd<uint32_t, 16> v_raw = esimd::block_load<uint32_t, 16>(
+      reinterpret_cast<const uint32_t*>(v_pages + off), kLoadProps64);
+  const float ks = static_cast<float>(k_scales[page_scale_base + slot]);
+  const float vs = static_cast<float>(v_scales[page_scale_base + slot]);
+  const float score =
+      esimd::reduce<float>(q * esimd::simd<float, 64>(k_raw.bit_cast_view<int8_t>()),
+                           std::plus<>{}) *
+      ks;
+  const float new_max = (score > m_max) ? score : m_max;
+  const float exp_old = (l_sum > 0.0f) ? esimd::exp(m_max - new_max) : 0.0f;
+  const float p = esimd::exp(score - new_max);
+  o = o * exp_old + esimd::simd<float, 64>(v_raw.bit_cast_view<int8_t>()) * (p * vs);
+  l_sum = l_sum * exp_old + p;
+  m_max = new_max;
+}
+
 // Accumulates Q*K^T online softmax + V for one head (hd=64) across logical positions `[kv_begin, kv_end)`.
 ESIMD_INLINE void attn64_accumulate_range(const esimd::simd<float, 64>& q, const int8_t* k_pages,
                                           const sycl::half* k_scales, const int8_t* v_pages,
@@ -61,7 +85,13 @@ ESIMD_INLINE void attn64_accumulate_range(const esimd::simd<float, 64>& q, const
     const size_t page_data_base = page_scale_base * kHeadDim;
 
     int s = 0;
-    // 4-token unrolled inner loop (4 * 64B = 256B K + 256B V + 8B scales).
+    // Peel unaligned prefix until `(slot_begin + s) % 4 == 0` so `kScaleLoad8` (8B-aligned)
+    // never truncates low pointer bits on SWA or SPLIT_KV boundaries.
+    for (; s < seg_len && ((slot_begin + s) & 3) != 0; ++s) {
+      attn64_scalar_step(q, k_pages, k_scales, v_pages, v_scales, page_scale_base, page_data_base,
+                         slot_begin + s, m_max, l_sum, o);
+    }
+    // 4-token aligned vector inner loop (4 * 64B = 256B K + 256B V + 8B-aligned scales).
     for (; s + 4 <= seg_len; s += 4) {
       const int slot = slot_begin + s;
       const size_t off = page_data_base + static_cast<size_t>(slot) * kHeadDim;
@@ -106,24 +136,8 @@ ESIMD_INLINE void attn64_accumulate_range(const esimd::simd<float, 64>& q, const
       o += esimd::simd<float, 64>(vb.select<64, 1>(192)) * static_cast<float>(w[3]);
     }
     for (; s < seg_len; ++s) {
-      const int slot = slot_begin + s;
-      const size_t off = page_data_base + static_cast<size_t>(slot) * kHeadDim;
-      esimd::simd<uint32_t, 16> k_raw = esimd::block_load<uint32_t, 16>(
-          reinterpret_cast<const uint32_t*>(k_pages + off), kLoadProps64);
-      esimd::simd<uint32_t, 16> v_raw = esimd::block_load<uint32_t, 16>(
-          reinterpret_cast<const uint32_t*>(v_pages + off), kLoadProps64);
-      const float ks = static_cast<float>(k_scales[page_scale_base + slot]);
-      const float vs = static_cast<float>(v_scales[page_scale_base + slot]);
-      const float score =
-          esimd::reduce<float>(q * esimd::simd<float, 64>(k_raw.bit_cast_view<int8_t>()),
-                               std::plus<>{}) *
-          ks;
-      const float new_max = (score > m_max) ? score : m_max;
-      const float exp_old = (l_sum > 0.0f) ? esimd::exp(m_max - new_max) : 0.0f;
-      const float p = esimd::exp(score - new_max);
-      o = o * exp_old + esimd::simd<float, 64>(v_raw.bit_cast_view<int8_t>()) * (p * vs);
-      l_sum = l_sum * exp_old + p;
-      m_max = new_max;
+      attn64_scalar_step(q, k_pages, k_scales, v_pages, v_scales, page_scale_base, page_data_base,
+                         slot_begin + s, m_max, l_sum, o);
     }
 
     t += seg_len;
@@ -165,7 +179,7 @@ inline sycl::event launch_gqa64_sink_decode_impl(sycl::queue& q, const sycl::hal
                 q_rot + static_cast<size_t>(head) * kHeadDim, kLoadProps64)) *
             kAttnScale64;
 
-        const int chunk = (win_len + SPLIT_KV - 1) / SPLIT_KV;
+        const int chunk = (((win_len + SPLIT_KV - 1) / SPLIT_KV) + 3) & ~3;
         const int b0 = kv_start + s * chunk;
         const int e0 = (b0 + chunk < kv_len) ? (b0 + chunk) : kv_len;
 
