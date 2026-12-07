@@ -1,6 +1,6 @@
 [project]
 name = "xedeek-dev-tools"
-version = "0.1.0"
+version = "0.1.1"
 description = "Optional Python benchmarking, evaluation, and independent FP64 golden oracle tooling for XeDeek"
 readme = "README.md"
 license = { text = "MIT OR Apache-2.0" }
