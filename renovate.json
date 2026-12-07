@@ -31,6 +31,18 @@
       "automerge": true
     },
     {
+      "description": "Treat Cargo 0.x minor updates as breaking (ungrouped, manual review)",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchCurrentVersion": "/^0\\./",
+      "matchUpdateTypes": [
+        "minor"
+      ],
+      "groupName": null,
+      "automerge": false
+    },
+    {
       "description": "Group and automerge non-major and digest GitHub Actions updates weekly",
       "matchManagers": [
         "github-actions"
