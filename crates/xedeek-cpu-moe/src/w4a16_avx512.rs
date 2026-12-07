@@ -975,5 +975,39 @@ mod tests {
         );
         assert!((y9_avx[8 * hidden] - y9_ref[8 * hidden]).abs() < 1e-2);
         assert!((y9_avx[9 * hidden - 1] - y9_ref[9 * hidden - 1]).abs() < 1e-2);
+
+        let mut mid9_avx2 = vec![0.0f32; 9 * inter];
+        moe_gate_up_swiglu_batch_w4a16(
+            CpuMoeIsa::Avx2,
+            &x9,
+            &xb9,
+            &gu_qw,
+            &gu_sc,
+            &mut mid9_avx2,
+            inter,
+            0,
+            inter / 16,
+            hidden,
+        );
+        assert!((mid9_avx2[8 * inter] - mid9_ref[8 * inter]).abs() < 1e-3);
+        assert!((mid9_avx2[9 * inter - 1] - mid9_ref[9 * inter - 1]).abs() < 1e-3);
+
+        let mut y9_avx2 = vec![0.0f32; 9 * hidden];
+        moe_down_batch_w4a16(
+            CpuMoeIsa::Avx2,
+            &m9_ptrs,
+            &mb9_ptrs,
+            &tok9,
+            &wts9,
+            &dn_qw,
+            &dn_sc,
+            &mut y9_avx2,
+            hidden,
+            0,
+            hidden / 16,
+            inter,
+        );
+        assert!((y9_avx2[8 * hidden] - y9_ref[8 * hidden]).abs() < 1e-2);
+        assert!((y9_avx2[9 * hidden - 1] - y9_ref[9 * hidden - 1]).abs() < 1e-2);
     }
 }

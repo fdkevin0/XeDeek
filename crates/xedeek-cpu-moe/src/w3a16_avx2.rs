@@ -89,7 +89,7 @@ macro_rules! dispatch_batch_2_to_8 {
     };
 }
 
-/// Evaluates batched (`2..=8`) `W3A16_G64` `gate_up + SwiGLU` directly into disjoint row slices.
+/// Evaluates batched (`>= 1`) `W3A16_G64` `gate_up + SwiGLU` directly into disjoint row slices.
 pub(crate) fn moe_gate_up_swiglu_batch_w3a16_avx2_slices(
     x_ptrs: &[&[f32]],
     xb_ptrs: &[&[f32]],
@@ -103,36 +103,41 @@ pub(crate) fn moe_gate_up_swiglu_batch_w3a16_avx2_slices(
     #[cfg(target_arch = "x86_64")]
     {
         let len = x_ptrs.len();
-        if len == 1 {
-            // SAFETY: Caller verified `CpuMoeIsa::Avx2` (`avx2 + f16c + fma`).
-            unsafe {
-                gu_m1_impl(
-                    x_ptrs[0],
-                    xb_ptrs[0],
-                    gu_qw,
-                    gu_sc,
-                    mid_out_ptrs[0],
-                    tile_begin,
-                    tile_end,
-                    hidden,
-                );
+        let mut off = 0usize;
+        while off < len {
+            let take = (len - off).min(8);
+            if take == 1 {
+                // SAFETY: Caller verified `CpuMoeIsa::Avx2` (`avx2 + f16c + fma`).
+                unsafe {
+                    gu_m1_impl(
+                        x_ptrs[off],
+                        xb_ptrs[off],
+                        gu_qw,
+                        gu_sc,
+                        mid_out_ptrs[off],
+                        tile_begin,
+                        tile_end,
+                        hidden,
+                    );
+                }
+            } else {
+                // SAFETY: Caller verified `CpuMoeIsa::Avx2` (`avx2 + f16c + fma`), `take` in `2..=8`.
+                unsafe {
+                    dispatch_batch_2_to_8!(
+                        take,
+                        gu_batch_impl,
+                        &x_ptrs[off..off + take],
+                        &xb_ptrs[off..off + take],
+                        gu_qw,
+                        gu_sc,
+                        &mut mid_out_ptrs[off..off + take],
+                        tile_begin,
+                        tile_end,
+                        hidden
+                    );
+                }
             }
-        } else if (2..=8).contains(&len) {
-            // SAFETY: Caller verified `CpuMoeIsa::Avx2` (`avx2 + f16c + fma`), `len` in `2..=8`.
-            unsafe {
-                dispatch_batch_2_to_8!(
-                    len,
-                    gu_batch_impl,
-                    x_ptrs,
-                    xb_ptrs,
-                    gu_qw,
-                    gu_sc,
-                    mid_out_ptrs,
-                    tile_begin,
-                    tile_end,
-                    hidden
-                );
-            }
+            off += take;
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -148,7 +153,7 @@ pub(crate) fn moe_gate_up_swiglu_batch_w3a16_avx2_slices(
     );
 }
 
-/// Evaluates batched (`2..=8`) `W3A16_G64` `down_proj` using AVX2+FMA+F16C.
+/// Evaluates batched (`>= 1`) `W3A16_G64` `down_proj` using AVX2+FMA+F16C.
 pub fn moe_down_batch_w3a16_avx2(
     mid_ptrs: &[&[f32]],
     midb_ptrs: &[&[f32]],
@@ -165,42 +170,47 @@ pub fn moe_down_batch_w3a16_avx2(
     #[cfg(target_arch = "x86_64")]
     {
         let len = mid_ptrs.len();
-        if len == 1 {
-            let tok = token_indices[0];
-            // SAFETY: Caller verified `CpuMoeIsa::Avx2` (`avx2 + f16c + fma`).
-            unsafe {
-                dn_m1_impl(
-                    mid_ptrs[0],
-                    midb_ptrs[0],
-                    dn_qw,
-                    dn_sc,
-                    &mut y_accum_batch[tok * hidden..(tok + 1) * hidden],
-                    route_weights[0],
-                    true,
-                    tile_begin,
-                    tile_end,
-                    inter,
-                );
+        let mut off = 0usize;
+        while off < len {
+            let take = (len - off).min(8);
+            if take == 1 {
+                let tok = token_indices[off];
+                // SAFETY: Caller verified `CpuMoeIsa::Avx2` (`avx2 + f16c + fma`).
+                unsafe {
+                    dn_m1_impl(
+                        mid_ptrs[off],
+                        midb_ptrs[off],
+                        dn_qw,
+                        dn_sc,
+                        &mut y_accum_batch[tok * hidden..(tok + 1) * hidden],
+                        route_weights[off],
+                        true,
+                        tile_begin,
+                        tile_end,
+                        inter,
+                    );
+                }
+            } else {
+                // SAFETY: Caller verified `CpuMoeIsa::Avx2` (`avx2 + f16c + fma`), `take` in `2..=8`.
+                unsafe {
+                    dispatch_batch_2_to_8!(
+                        take,
+                        dn_batch_impl,
+                        &mid_ptrs[off..off + take],
+                        &midb_ptrs[off..off + take],
+                        &token_indices[off..off + take],
+                        &route_weights[off..off + take],
+                        dn_qw,
+                        dn_sc,
+                        y_accum_batch,
+                        hidden,
+                        tile_begin,
+                        tile_end,
+                        inter
+                    );
+                }
             }
-        } else if (2..=8).contains(&len) {
-            // SAFETY: Caller verified `CpuMoeIsa::Avx2` (`avx2 + f16c + fma`), `len` in `2..=8`.
-            unsafe {
-                dispatch_batch_2_to_8!(
-                    len,
-                    dn_batch_impl,
-                    mid_ptrs,
-                    midb_ptrs,
-                    token_indices,
-                    route_weights,
-                    dn_qw,
-                    dn_sc,
-                    y_accum_batch,
-                    hidden,
-                    tile_begin,
-                    tile_end,
-                    inter
-                );
-            }
+            off += take;
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
