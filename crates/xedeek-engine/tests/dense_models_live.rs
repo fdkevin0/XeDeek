@@ -57,6 +57,7 @@ fn run_generate_sync(
         cache_plan: PromptCachePlan::default(),
         max_tokens,
         eos_id,
+        stop_token_ids: Vec::new(),
         sampling,
         multimodal_inputs: Vec::new(),
     };

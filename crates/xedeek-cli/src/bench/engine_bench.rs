@@ -369,6 +369,7 @@ async fn run_single_generate(
         cache_plan: PromptCachePlan::default(),
         max_tokens,
         eos_id,
+        stop_token_ids: Vec::new(),
         sampling: SamplingParams::greedy(),
         multimodal_inputs: Vec::new(),
     };

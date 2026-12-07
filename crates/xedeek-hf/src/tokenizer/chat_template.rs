@@ -454,7 +454,13 @@ fn encode_harmony_messages(
     Ok((out, breakpoint_lens))
 }
 
-fn append_glm4_message(out: &mut String, msg: &ChatMessage, idx: usize, last_query_idx: usize) {
+fn append_glm4_message(
+    out: &mut String,
+    msg: &ChatMessage,
+    prev_role: Option<&str>,
+    idx: usize,
+    last_query_idx: usize,
+) {
     let role = if msg.role.is_empty() {
         "user"
     } else {
@@ -462,25 +468,34 @@ fn append_glm4_message(out: &mut String, msg: &ChatMessage, idx: usize, last_que
     };
     match role {
         "system" => {
-            out.push_str("<|system|>\n");
+            out.push_str("<|system|>");
             out.push_str(&msg.content);
         }
         "assistant" => {
-            out.push_str("<|assistant|>\n");
-            let reasoning = trim_rn(&msg.reasoning_content);
+            out.push_str("<|assistant|>");
+            let reasoning = trim_ws(&msg.reasoning_content);
             if !reasoning.is_empty() && last_query_idx < usize::MAX && idx > last_query_idx {
                 out.push_str("<think>");
                 out.push_str(reasoning);
                 out.push_str("</think>");
+            } else {
+                out.push_str("</think>");
             }
-            out.push_str(&msg.content);
+            let content = trim_ws(&msg.content);
+            if !content.is_empty() {
+                out.push_str(content);
+            }
         }
         "tool" => {
-            out.push_str("<|observation|>\n");
+            if prev_role != Some("tool") {
+                out.push_str("<|observation|>");
+            }
+            out.push_str("<tool_response>");
             out.push_str(&msg.content);
+            out.push_str("</tool_response>");
         }
         _ => {
-            out.push_str("<|user|>\n");
+            out.push_str("<|user|>");
             out.push_str(&msg.content);
         }
     }
@@ -495,10 +510,16 @@ fn apply_glm4_chat_template(messages: &[ChatMessage], enable_thinking: bool) -> 
         usize::MAX
     };
     let mut out = String::from("[gMASK]<sop>");
+    let mut prev_role: Option<&str> = None;
     for (i, msg) in messages.iter().enumerate() {
-        append_glm4_message(&mut out, msg, i, last_query_idx);
+        append_glm4_message(&mut out, msg, prev_role, i, last_query_idx);
+        prev_role = Some(if msg.role.is_empty() {
+            "user"
+        } else {
+            &msg.role
+        });
     }
-    out.push_str("<|assistant|>\n");
+    out.push_str("<|assistant|>");
     out.push_str(spec.generation_prefix(enable_thinking));
     out
 }
@@ -526,14 +547,16 @@ fn encode_glm4_messages(
         }
         Ok(())
     };
+    let mut prev_role: Option<&str> = None;
     for (i, m) in messages.iter().enumerate() {
-        append_glm4_message(&mut pending, m, i, last_query_idx);
+        append_glm4_message(&mut pending, m, prev_role, i, last_query_idx);
+        prev_role = Some(if m.role.is_empty() { "user" } else { &m.role });
         if m.cache_breakpoint {
             flush_pending(&mut pending, &mut out)?;
             breakpoint_lens.push(out.len());
         }
     }
-    pending.push_str("<|assistant|>\n");
+    pending.push_str("<|assistant|>");
     pending.push_str(spec.generation_prefix(enable_thinking));
     flush_pending(&mut pending, &mut out)?;
     Ok((out, breakpoint_lens))

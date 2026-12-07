@@ -50,13 +50,30 @@ pub struct GenerateRequest {
     pub cache_plan: PromptCachePlan,
     /// Maximum new tokens to generate.
     pub max_tokens: usize,
-    /// Effective EOS token ID (`-1` disables EOS stop).
+    /// Effective primary EOS token ID (`-1` disables EOS stop).
     pub eos_id: i32,
+    /// Additional EOS / turn-stop token IDs (e.g. GLM-4 `<|user|>`, `<|observation|>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stop_token_ids: Vec<i32>,
     /// Sampling hyperparameters.
     pub sampling: SamplingParams,
     /// Optional multimodal visual embeddings to inject during prefill (empty for text-only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub multimodal_inputs: Vec<MultimodalEmbedding>,
+}
+
+impl GenerateRequest {
+    /// Returns `true` if `token_id` matches either `eos_id` or any entry in `stop_token_ids`.
+    #[must_use]
+    pub fn is_eos_token(&self, token_id: i32) -> bool {
+        (self.eos_id >= 0 && token_id == self.eos_id) || self.stop_token_ids.contains(&token_id)
+    }
+
+    /// Returns `true` if at least one EOS / stop token ID is active for this request.
+    #[must_use]
+    pub fn has_eos(&self) -> bool {
+        self.eos_id >= 0 || !self.stop_token_ids.is_empty()
+    }
 }
 
 /// Incremental batch of newly generated token IDs streamed from the engine.

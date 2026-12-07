@@ -280,21 +280,21 @@ impl<'a> MlaKernels<'a> {
                 )
             },
         )?;
-        let num_head_groups = p.n_heads / 4;
+        let num_h_blocks = (p.n_heads + 31) / 32;
         let d_qk = p.d_nope + MLA_ROPE_DIM;
         let base_args = LaunchArgs::new()
-            .scalar_i32(num_head_groups)
+            .scalar_i32(num_h_blocks)
+            .scalar_i32(p.n_heads)
             .scalar_i32(p.pos_start)
             .scalar_i32(p.num_splits)
-            .scalar_i32(p.n_heads)
+            .device_addr(p.c_kv_sc)
+            .device_addr(p.c_kv_i8)
+            .device_addr(p.k_pe_f16)
             .device_addr(p.q_abs)
-            .scalar_f32(p.softmax_scale)
             .scalar_i32(d_qk)
             .scalar_i32(p.d_nope)
             .device_addr(p.q_b)
-            .device_addr(p.c_kv_i8)
-            .device_addr(p.c_kv_sc)
-            .device_addr(p.k_pe_f16);
+            .scalar_f32(p.softmax_scale);
         let args = if single_split {
             base_args.device_addr(p.o_latent)
         } else {
@@ -303,11 +303,11 @@ impl<'a> MlaKernels<'a> {
                 .device_addr(p.part_m)
                 .device_addr(p.part_l)
         };
-        // nd_range<3>(m * num_head_groups, num_splits, 16)
+        // nd_range<3>(m * num_h_blocks, num_splits, 32)
         sink.launch_kernel(
             kernel,
-            GroupSize::new(16, 1, 1),
-            GroupCount::new(1, p.num_splits as u32, (p.m * num_head_groups) as u32),
+            GroupSize::new(32, 1, 1),
+            GroupCount::new(1, p.num_splits as u32, (p.m * num_h_blocks) as u32),
             &args,
             if single_split { signal } else { None },
             wait,
@@ -363,10 +363,11 @@ impl<'a> MlaKernels<'a> {
             .device_addr(part_m)
             .device_addr(part_o)
             .device_addr(o_latent);
+        // nd_range<3>(m * n_heads, 4, 4) -> L0 (x=4, y=4, z=m * n_heads)
         sink.launch_kernel(
             kernel,
-            GroupSize::new(16, 1, 1),
-            GroupCount::new(1, (m * n_heads) as u32, 1),
+            GroupSize::new(4, 1, 1),
+            GroupCount::new(1, 4, (m * n_heads) as u32),
             &args,
             signal,
             wait,
@@ -413,16 +414,16 @@ impl<'a> MlaKernels<'a> {
         let head_tile_stride = (d_nope + d_v) / 16;
         let v_tile_offset = d_nope / 16;
         let num_m_tiles = (m + 3) / 4;
-        let num_v_wgs = (num_v_tiles + 15) / 16;
+        let num_v_wgs = (num_v_tiles + 3) / 4;
         let args = LaunchArgs::new()
-            .scalar_i32(num_v_tiles)
             .scalar_i32(m)
+            .scalar_i32(num_v_tiles)
             .scalar_i32(head_tile_stride)
             .scalar_i32(v_tile_offset)
             .device_addr(kv_b_sc)
-            .device_addr(kv_b_qw)
             .scalar_i32(n_heads)
             .device_addr(o_latent)
+            .device_addr(kv_b_qw)
             .scalar_i32(d_v)
             .device_addr(o_h);
         sink.launch_kernel(
@@ -528,7 +529,7 @@ impl<'a> MlaKernels<'a> {
             .device_addr(p.out_keff.unwrap_or(0));
         sink.launch_kernel(
             kernel,
-            GroupSize::new(32, 1, 1),
+            GroupSize::new(64, 1, 1),
             GroupCount::new(1, p.m as u32, 1),
             &args,
             signal,
@@ -585,14 +586,14 @@ impl<'a> MlaKernels<'a> {
     #[must_use]
     pub const fn choose_num_splits(kv_len: usize, m: usize) -> i32 {
         let _ = MLA_KV_LORA_RANK;
-        if m > 1 || kv_len < 128 {
+        if m > 1 || kv_len < 256 {
             1
-        } else if kv_len < 512 {
-            4
-        } else if kv_len < 2048 {
+        } else if kv_len < 1024 {
             8
-        } else {
+        } else if kv_len < 4096 {
             16
+        } else {
+            32
         }
     }
 }

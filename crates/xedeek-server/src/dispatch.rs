@@ -47,6 +47,7 @@ pub(crate) async fn dispatch_generation(
         });
     let prompt_len = req.gen_req.prompt_ids.len();
     let effective_eos_id = req.gen_req.eos_id;
+    let effective_stop_token_ids = req.gen_req.stop_token_ids.clone();
     let temperature = req.gen_req.sampling.temperature;
     let logprobs_enabled = req.gen_req.sampling.logprobs.is_some();
 
@@ -61,6 +62,7 @@ pub(crate) async fn dispatch_generation(
         session_log_enabled: req.session_log_enabled,
         prompt_len,
         effective_eos_id,
+        effective_stop_token_ids,
         temperature,
         stop_sequences: req.stop_sequences,
         include_usage: req.include_usage,

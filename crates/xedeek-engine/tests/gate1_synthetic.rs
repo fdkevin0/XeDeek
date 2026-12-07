@@ -118,6 +118,7 @@ fn verify_mode_and_streaming(moe_quant: &str, hot_cap: usize, chunk_m: usize) {
         cache_plan: PromptCachePlan::default(),
         max_tokens: golden.generated_ids.len(),
         eos_id: -1,
+        stop_token_ids: Vec::new(),
         sampling: SamplingParams::greedy(),
         multimodal_inputs: Vec::new(),
     };

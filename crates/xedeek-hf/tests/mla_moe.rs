@@ -15,7 +15,8 @@ use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
 use xedeek_core::{build_rope_cos_sin_f16, ModelFamily, TensorDType};
 #[cfg(feature = "tokenizer")]
 use xedeek_hf::tokenizer::{
-    apply_chat_template, extract_tool_calls, ChatMessage, ChatStreamParser, ChatTemplateStyle,
+    apply_chat_template, extract_tool_calls, BpeTokenizer, ChatMessage, ChatStreamParser,
+    ChatTemplateStyle,
 };
 use xedeek_hf::{
     detect_model_family, inspect_hf_dir, load_mla_kv_b_proj, pack_w_uk_t_q8_g64, write_safetensors,
@@ -574,9 +575,25 @@ fn glm4_and_deepseek_v3_chat_templates_and_arg_key_tool_parsing() {
     ];
 
     let glm_prompt = apply_chat_template(&msgs, ChatTemplateStyle::Glm4, false);
-    assert!(glm_prompt.starts_with("[gMASK]<sop><|system|>\nBe brief."));
-    assert!(glm_prompt.contains("<|user|>\nCheck Tokyo weather."));
-    assert!(glm_prompt.ends_with("<|assistant|>\n<think></think>\n"));
+    assert!(glm_prompt.starts_with("[gMASK]<sop><|system|>Be brief."));
+    assert!(glm_prompt.contains("<|user|>Check Tokyo weather."));
+    assert!(glm_prompt.ends_with("<|assistant|></think>"));
+
+    let glm_think_prompt = apply_chat_template(&msgs, ChatTemplateStyle::Glm4, true);
+    assert!(glm_think_prompt.ends_with("<|assistant|><think>"));
+
+    let msgs_with_tool = vec![
+        ChatMessage::new("user", "Check Tokyo weather."),
+        ChatMessage::new(
+            "assistant",
+            "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value></tool_call>",
+        ),
+        ChatMessage::new("tool", "{\"temp_c\": 18}"),
+    ];
+    let glm_tool_prompt = apply_chat_template(&msgs_with_tool, ChatTemplateStyle::Glm4, false);
+    assert!(
+        glm_tool_prompt.contains("<|observation|><tool_response>{\"temp_c\": 18}</tool_response>")
+    );
 
     let ds_prompt = apply_chat_template(&msgs, ChatTemplateStyle::DeepSeekV3, true);
     assert!(ds_prompt.starts_with("<｜begin▁of▁sentence｜>Be brief."));
@@ -610,4 +627,41 @@ fn glm4_and_deepseek_v3_chat_templates_and_arg_key_tool_parsing() {
         .or_else(|| out3.tool_calls.first())
         .expect("stream tool call");
     assert_eq!(first_call.name, "get_weather");
+}
+
+#[cfg(feature = "tokenizer")]
+#[test]
+fn glm4_multi_eos_token_ids_loaded_from_config_and_added_tokens() {
+    let dir = TempDir::new().expect("tempdir");
+    let tok_json = serde_json::json!({
+        "version": "1.0",
+        "added_tokens": [
+            {"id": 10, "content": "[gMASK]", "special": true},
+            {"id": 11, "content": "<sop>", "special": true},
+            {"id": 12, "content": "<|endoftext|>", "special": true},
+            {"id": 13, "content": "<|user|>", "special": true},
+            {"id": 14, "content": "<|assistant|>", "special": true},
+            {"id": 15, "content": "<|observation|>", "special": true}
+        ],
+        "model": {
+            "type": "BPE",
+            "vocab": {"a": 0, "b": 1},
+            "merges": []
+        }
+    });
+    fs::write(
+        dir.path().join("tokenizer.json"),
+        serde_json::to_string(&tok_json).unwrap(),
+    )
+    .expect("write tokenizer.json");
+    fs::write(
+        dir.path().join("config.json"),
+        r#"{"model_type": "glm4_moe_lite", "eos_token_id": [12, 13, 15]}"#,
+    )
+    .expect("write config.json");
+
+    let tok = BpeTokenizer::from_file(dir.path().join("tokenizer.json")).expect("load tokenizer");
+    assert_eq!(tok.chat_template_style(), ChatTemplateStyle::Glm4);
+    assert_eq!(tok.eos_token_id(), 12);
+    assert_eq!(tok.eos_token_ids(), &[12, 13, 15]);
 }

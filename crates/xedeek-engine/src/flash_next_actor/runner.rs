@@ -1569,8 +1569,7 @@ fn generate_standard(
         }
         let (mut pos, mut hit_eos) = (
             req.prompt_ids.len(),
-            (req.eos_id >= 0 && cur_tok == req.eos_id)
-                || (req.eos_id < 0 && sampler.is_grammar_complete()),
+            req.is_eos_token(cur_tok) || (!req.has_eos() && sampler.is_grammar_complete()),
         );
         while !hit_eos && !metrics.cancelled && metrics.generated.len() < max_gen {
             if cancel.is_cancelled() {
@@ -1597,8 +1596,8 @@ fn generate_standard(
             model.step_tracker.mark_step_emitted();
             cur_tok = next_tok;
             pos += 1;
-            hit_eos = (req.eos_id >= 0 && cur_tok == req.eos_id)
-                || (req.eos_id < 0 && sampler.is_grammar_complete());
+            hit_eos =
+                req.is_eos_token(cur_tok) || (!req.has_eos() && sampler.is_grammar_complete());
         }
     } else if cancel.is_cancelled() {
         metrics.cancelled = true;

@@ -310,7 +310,7 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
             + max_mlp_inter * 4
             + top_k * moe_inter * 2
             + top_k * hidden * 2)
-        + 8 * n_heads * MLA_MAX_SPLITS * kv_lora * 4
+        + n_heads * MLA_MAX_SPLITS * kv_lora * 4
         + SIZEOF_PREFILL_MOE_META
         + 64 * 1024 * 1024;
 
@@ -484,9 +484,9 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
     let a_proj_tmp = ws_arena.reserve(prefill_chunk_m * hidden * 2)?;
     let a_mlp_gate = ws_arena.reserve(prefill_chunk_m * max_mlp_inter * 2)?;
     let a_mlp_up = ws_arena.reserve(prefill_chunk_m * max_mlp_inter * 2)?;
-    let a_part_o = ws_arena.reserve(8 * n_heads * MLA_MAX_SPLITS * kv_lora * 4)?;
-    let a_part_m = ws_arena.reserve(8 * n_heads * MLA_MAX_SPLITS * 4)?;
-    let a_part_l = ws_arena.reserve(8 * n_heads * MLA_MAX_SPLITS * 4)?;
+    let a_part_o = ws_arena.reserve(n_heads * MLA_MAX_SPLITS * kv_lora * 4)?;
+    let a_part_m = ws_arena.reserve(n_heads * MLA_MAX_SPLITS * 4)?;
+    let a_part_l = ws_arena.reserve(n_heads * MLA_MAX_SPLITS * 4)?;
     let a_router_ids = ws_arena.reserve(prefill_chunk_m * top_k * 4)?;
     let a_router_wts = ws_arena.reserve(prefill_chunk_m * top_k * 4)?;
     let a_router_keff = ws_arena.reserve(prefill_chunk_m * 4)?;

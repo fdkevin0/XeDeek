@@ -174,6 +174,7 @@ fn launch_m1_hot_experts(
             0,
         )?;
     } else {
+        let dn_sk = if ((inter / 128) % 4) == 0 { 4 } else { 0 };
         MoeKernels::new(&target.catalog).moe_w4a16_down_accum(
             list,
             target.ws.d_moe_mid.addr,
@@ -186,7 +187,7 @@ fn launch_m1_hot_experts(
             hidden,
             inter,
             Some(d_res),
-            1,
+            dn_sk,
             None,
             &[],
         )?;

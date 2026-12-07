@@ -84,6 +84,7 @@ pub(crate) async fn handle_completion_with_context(
                 cache_plan: encoded.cache_plan,
                 max_tokens: encoded.max_tokens,
                 eos_id: encoded.effective_eos_id,
+                stop_token_ids: encoded.effective_stop_token_ids,
                 sampling: validated.sampling,
                 multimodal_inputs: Vec::new(),
             },

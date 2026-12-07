@@ -215,6 +215,41 @@ pub(crate) fn detect_eos_id(val: &Value) -> i32 {
         .map_or(-1, |id| id as i32)
 }
 
+pub(crate) fn detect_eos_ids(
+    val: &Value,
+    primary_eos_id: i32,
+    dialect: ExplicitTemplateDialect,
+) -> Vec<i32> {
+    let mut ids = Vec::new();
+    if primary_eos_id >= 0 {
+        ids.push(primary_eos_id);
+    }
+    let extra_tags: &[&str] = match dialect {
+        ExplicitTemplateDialect::Glm4 => &["<|endoftext|>", "<|user|>", "<|observation|>"],
+        ExplicitTemplateDialect::Llama3 => &["<|eot_id|>", "<|eom_id|>", "<|end_of_text|>"],
+        ExplicitTemplateDialect::DeepSeekV3 => &["<｜end▁of▁sentence｜>"],
+        _ => &[],
+    };
+    if !extra_tags.is_empty() {
+        if let Some(added) = val.get("added_tokens").and_then(Value::as_array) {
+            for item in added {
+                let Some(content) = item.get("content").and_then(Value::as_str) else {
+                    continue;
+                };
+                if extra_tags.contains(&content) {
+                    if let Some(id) = item.get("id").and_then(Value::as_i64) {
+                        let id = id as i32;
+                        if id >= 0 && !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ids
+}
+
 pub(crate) fn normalize_minimal_tokenizer_json(
     val: &mut Value,
     mode: PreTokenizerMode,

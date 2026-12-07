@@ -39,6 +39,7 @@ fn run_dflash_greedy(runner: &HybridMoeRunner, prompt: &[i32], max_tokens: usize
         cache_plan: PromptCachePlan::default(),
         max_tokens,
         eos_id: EOS_ID,
+        stop_token_ids: Vec::new(),
         sampling: SamplingParams::greedy(),
         multimodal_inputs: Vec::new(),
     };

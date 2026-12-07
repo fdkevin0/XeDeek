@@ -286,7 +286,7 @@ impl<G> SlotPool<G> {
                     TokenBatch::from_tokens(vec![first_tok]),
                     &item.cancel,
                 );
-                let hit_eos = item.req.eos_id >= 0 && first_tok == item.req.eos_id;
+                let hit_eos = item.req.is_eos_token(first_tok);
                 if send_err
                     || item.cancel.is_cancelled()
                     || hit_eos
@@ -420,7 +420,7 @@ impl<G> SlotPool<G> {
             &slot.cancel,
         );
         let cancelled = send_err || slot.cancel.is_cancelled();
-        let hit_eos = slot.req.eos_id >= 0 && first_tok == slot.req.eos_id;
+        let hit_eos = slot.req.is_eos_token(first_tok);
         if cancelled
             || hit_eos
             || slot.metrics.generated.len() >= slot.max_gen
@@ -508,7 +508,7 @@ impl<G> SlotPool<G> {
                 &slot.cancel,
             );
             let cancelled = send_err || slot.cancel.is_cancelled();
-            let hit_eos = slot.req.eos_id >= 0 && next_tok == slot.req.eos_id;
+            let hit_eos = slot.req.is_eos_token(next_tok);
             let next_pos = positions[i] + 1;
             if let SlotPhase::Decoding { cur_tok, pos, .. } = &mut slot.phase {
                 *cur_tok = next_tok;
@@ -643,6 +643,7 @@ mod tests {
             cache_plan: PromptCachePlan::default(),
             max_tokens,
             eos_id: -1,
+            stop_token_ids: Vec::new(),
             sampling: SamplingParams::greedy(),
             multimodal_inputs: Vec::new(),
         };

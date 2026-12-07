@@ -298,7 +298,7 @@ impl ModelSession {
         prompt_len: usize,
         requested_max_tokens: Option<usize>,
         ignore_eos: bool,
-    ) -> Result<(usize, i32, i32), usize> {
+    ) -> Result<(usize, i32, i32, Vec<i32>), usize> {
         let max_ctx = self.session_cfg.max_ctx.max(1);
         if prompt_len >= max_ctx {
             return Err(max_ctx);
@@ -319,7 +319,22 @@ impl ModelSession {
             self.tokenizer.eos_token_id()
         };
         let effective_eos_id = if ignore_eos { -1 } else { base_eos_id };
-        Ok((max_tokens, base_eos_id, effective_eos_id))
+        let effective_stop_token_ids = if ignore_eos {
+            Vec::new()
+        } else {
+            self.tokenizer
+                .eos_token_ids()
+                .iter()
+                .copied()
+                .filter(|&id| id >= 0 && id != effective_eos_id)
+                .collect()
+        };
+        Ok((
+            max_tokens,
+            base_eos_id,
+            effective_eos_id,
+            effective_stop_token_ids,
+        ))
     }
 
     pub(crate) fn resolve_vision_token_ids(&self) -> Result<VisionTokenIds, String> {
@@ -496,6 +511,7 @@ pub(crate) struct EncodedCompletionPrompt {
     pub(crate) cache_plan: PromptCachePlan,
     pub(crate) max_tokens: usize,
     pub(crate) effective_eos_id: i32,
+    pub(crate) effective_stop_token_ids: Vec<i32>,
     pub(crate) cache_key_hash: Option<u32>,
     pub(crate) allow_l3_spill: bool,
     pub(crate) lcp: LcpResult,
@@ -511,6 +527,7 @@ pub(crate) struct EncodedChatPrompt {
     pub(crate) cache_plan: PromptCachePlan,
     pub(crate) max_tokens: usize,
     pub(crate) effective_eos_id: i32,
+    pub(crate) effective_stop_token_ids: Vec<i32>,
     pub(crate) sys_tokens: usize,
     pub(crate) splice_hits: usize,
     pub(crate) assistant_turns: usize,
@@ -828,12 +845,13 @@ impl ChatContext {
         } else {
             (raw_prompt_ids, Vec::new())
         };
-        let (max_tokens, base_eos_id, effective_eos_id) = self.resolve_generation_limits(
-            prompt_ids.len(),
-            req.requested_max_tokens,
-            req.ignore_eos,
-            "Empty prompt after chat formatting",
-        )?;
+        let (max_tokens, base_eos_id, effective_eos_id, effective_stop_token_ids) = self
+            .resolve_generation_limits(
+                prompt_ids.len(),
+                req.requested_max_tokens,
+                req.ignore_eos,
+                "Empty prompt after chat formatting",
+            )?;
 
         let mut cache_plan = PromptCachePlan::default();
         for bp in explicit_bps {
@@ -883,6 +901,7 @@ impl ChatContext {
             cache_plan,
             max_tokens,
             effective_eos_id,
+            effective_stop_token_ids,
             sys_tokens,
             splice_hits,
             assistant_turns,
@@ -931,12 +950,13 @@ impl ChatContext {
             }
         };
 
-        let (max_tokens, _base_eos_id, effective_eos_id) = self.resolve_generation_limits(
-            prompt_ids.len(),
-            req.requested_max_tokens,
-            req.ignore_eos,
-            "Prompt tokenized to zero tokens",
-        )?;
+        let (max_tokens, _base_eos_id, effective_eos_id, effective_stop_token_ids) = self
+            .resolve_generation_limits(
+                prompt_ids.len(),
+                req.requested_max_tokens,
+                req.ignore_eos,
+                "Prompt tokenized to zero tokens",
+            )?;
 
         let cache_key_hash = req
             .prompt_cache_key
@@ -956,6 +976,7 @@ impl ChatContext {
             cache_plan,
             max_tokens,
             effective_eos_id,
+            effective_stop_token_ids,
             cache_key_hash,
             allow_l3_spill,
             lcp,
@@ -970,7 +991,7 @@ impl ChatContext {
         requested_max_tokens: Option<usize>,
         ignore_eos: bool,
         empty_prompt_msg: &str,
-    ) -> Result<(usize, i32, i32), Box<Response>> {
+    ) -> Result<(usize, i32, i32, Vec<i32>), Box<Response>> {
         if prompt_len == 0 {
             return Err(Box::new(
                 self.reject_bad_request(empty_prompt_msg, Some("empty_prompt")),
@@ -1098,12 +1119,13 @@ impl ChatContext {
         reasoning: &str,
         generated: &[i32],
         effective_eos_id: i32,
+        effective_stop_token_ids: &[i32],
         initially_in_think: bool,
     ) {
-        if effective_eos_id >= 0
-            && generated.last() == Some(&effective_eos_id)
-            && generated.len() > 1
-        {
+        let ended_with_eos = generated.last().is_some_and(|&tok| {
+            crate::timings::is_eos_token_id(tok, effective_eos_id, effective_stop_token_ids)
+        });
+        if ended_with_eos && generated.len() > 1 {
             let keep = generated.len() - 1;
             self.session.cache_assistant_tokens(
                 prev_turn_fnv1a,

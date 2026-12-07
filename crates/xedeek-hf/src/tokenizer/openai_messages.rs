@@ -261,6 +261,9 @@ pub fn parse_chat_messages(body: &Value, style: ChatTemplateStyle) -> Vec<ChatMe
                 }
                 prev_was_tool = false;
                 out.push(cm);
+            } else if style == ChatTemplateStyle::Glm4 {
+                prev_was_tool = false;
+                out.push(cm);
             } else if style.uses_native_tool_role() {
                 // Qwen4 uses native `<|im_start|>tool\n{content}\n<|im_end|>`
                 // (`<tool_response>` is no longer used in Qwen4 chat encoding).
@@ -478,15 +481,20 @@ fn inject_harmony_tools(out: &mut Vec<ChatMessage>, tools: &[Value]) {
 fn inject_tools_into_system(out: &mut Vec<ChatMessage>, tools: &[Value], style: ChatTemplateStyle) {
     let mut block = String::new();
     if style == ChatTemplateStyle::Glm4 {
-        block.push_str("# Tools\n\nYou may call one or more functions to assist with the user query.\n\n<tools>\n");
+        block.push_str(
+            "# Tools\n\n\
+            You may call one or more functions to assist with the user query.\n\n\
+            You are provided with function signatures within <tools></tools> XML tags:\n\
+            <tools>\n",
+        );
         for t in tools {
             block.push_str(&t.to_string());
             block.push('\n');
         }
         block.push_str(
             "</tools>\n\n\
-            For each function call, reply with:\n\
-            <tool_call>{function_name}<arg_key>{arg_name}</arg_key><arg_value>{arg_value}</arg_value></tool_call>",
+            For each function call, output the function name and arguments within the following XML format:\n\
+            <tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>",
         );
     } else if style.uses_xml_tool_calls() {
         block.push_str("# Tools\n\nYou have access to the following functions:\n\n<tools>\n");

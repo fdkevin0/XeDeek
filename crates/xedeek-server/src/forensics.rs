@@ -59,6 +59,7 @@ pub(crate) struct ChatCompletionParams {
     pub(crate) session_log_enabled: bool,
     pub(crate) prompt_len: usize,
     pub(crate) effective_eos_id: i32,
+    pub(crate) effective_stop_token_ids: Vec<i32>,
     pub(crate) temperature: f32,
     pub(crate) stop_sequences: Vec<String>,
     pub(crate) include_usage: bool,

@@ -42,6 +42,7 @@ fn run_dspark_greedy(
         cache_plan: PromptCachePlan::default(),
         max_tokens,
         eos_id: -1,
+        stop_token_ids: Vec::new(),
         sampling: SamplingParams::greedy(),
         multimodal_inputs: Vec::new(),
     };

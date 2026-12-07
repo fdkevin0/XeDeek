@@ -173,6 +173,7 @@ async fn uds_runner_round_trip_ready_generate_idle_and_shutdown() {
         },
         max_tokens: 32,
         eos_id: 302,
+        stop_token_ids: Vec::new(),
         sampling: SamplingParams::greedy(),
         multimodal_inputs: Vec::new(),
     };
@@ -237,6 +238,7 @@ async fn uds_runner_cancels_engine_on_mid_stream_client_disconnect() {
             cache_plan: PromptCachePlan::default(),
             max_tokens: 16,
             eos_id: -1,
+            stop_token_ids: Vec::new(),
             sampling: SamplingParams::greedy(),
             multimodal_inputs: Vec::new(),
         };
@@ -343,6 +345,7 @@ async fn uds_runner_graceful_shutdown_drains_inflight_generation_and_rejects_new
                     cache_plan: PromptCachePlan::default(),
                     max_tokens: 16,
                     eos_id: -1,
+                    stop_token_ids: Vec::new(),
                     sampling: SamplingParams::greedy(),
                     multimodal_inputs: Vec::new(),
                 },
@@ -371,6 +374,7 @@ async fn uds_runner_graceful_shutdown_drains_inflight_generation_and_rejects_new
                 cache_plan: PromptCachePlan::default(),
                 max_tokens: 4,
                 eos_id: -1,
+                stop_token_ids: Vec::new(),
                 sampling: SamplingParams::greedy(),
                 multimodal_inputs: Vec::new(),
             },

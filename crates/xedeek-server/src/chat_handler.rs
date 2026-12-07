@@ -50,13 +50,8 @@ pub(crate) async fn handle_chat_with_context(
         Err(resp) => return *resp,
     };
 
-    if !validated.ignore_eos {
-        let extra_stops: &[&str] = match encoded.template_style {
-            ChatTemplateStyle::Harmony => &["<|call|>", "<|endoftext|>"],
-            ChatTemplateStyle::Glm4 => &["<|user|>", "<|observation|>", "<|endoftext|>"],
-            _ => &[],
-        };
-        for &stop in extra_stops {
+    if !validated.ignore_eos && encoded.template_style == ChatTemplateStyle::Harmony {
+        for &stop in &["<|call|>", "<|endoftext|>"] {
             if !validated.stop_sequences.iter().any(|s| s == stop) {
                 validated.stop_sequences.push(stop.to_owned());
             }
@@ -115,6 +110,7 @@ pub(crate) async fn handle_chat_with_context(
                 cache_plan: encoded.cache_plan,
                 max_tokens: encoded.max_tokens,
                 eos_id: encoded.effective_eos_id,
+                stop_token_ids: encoded.effective_stop_token_ids,
                 sampling: validated.sampling,
                 multimodal_inputs: encoded.multimodal_inputs,
             },

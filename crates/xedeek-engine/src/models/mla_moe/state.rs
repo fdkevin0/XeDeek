@@ -29,7 +29,7 @@ pub const MLA_KV_GROUPS: usize = MLA_KV_LORA_RANK / 32;
 /// Total compressed KV bytes per token per layer (`512 + 32 + 128 = 672 B`).
 pub const MLA_KV_BYTES_PER_TOK_LAYER: usize = 672;
 /// Maximum Split-KV split count allocated in workspace (`16`).
-pub(crate) const MLA_MAX_SPLITS: usize = 16;
+pub(crate) const MLA_MAX_SPLITS: usize = 32;
 /// Reusable pinned staging cap for L2 compressed KV D2H/H2D transfers (`16 MiB`).
 pub(crate) const MLA_L2_STAGE_CAP_BYTES: usize = 16 * 1024 * 1024;
 
