@@ -85,8 +85,8 @@ enum LazyCatalogSource {
 pub struct KernelCatalog {
     ctx: L0Context,
     source: Option<LazyCatalogSource>,
-    pub(crate) units: [OnceLock<UnitEntry>; 13],
-    unit_locks: [Mutex<()>; 13],
+    pub(crate) units: [OnceLock<UnitEntry>; KernelUnit::ALL.len()],
+    unit_locks: [Mutex<()>; KernelUnit::ALL.len()],
     hot_kernels: Box<[AtomicU32]>,
 }
 
@@ -310,7 +310,7 @@ impl KernelCatalog {
     }
 
     fn rebuild_all_hot_kernels(&self) {
-        let unit_kernels: [&[Kernel]; 13] = std::array::from_fn(|uid| {
+        let unit_kernels: [&[Kernel]; KernelUnit::ALL.len()] = std::array::from_fn(|uid| {
             self.units[uid]
                 .get()
                 .map_or(&[][..], |entry| entry.kernels.as_slice())
@@ -329,7 +329,7 @@ impl KernelCatalog {
         let Some(entry) = self.units[uid].get() else {
             return;
         };
-        let mut unit_kernels: [&[Kernel]; 13] = [&[]; 13];
+        let mut unit_kernels: [&[Kernel]; KernelUnit::ALL.len()] = [&[]; KernelUnit::ALL.len()];
         unit_kernels[uid] = entry.kernels.as_slice();
         let table = build_hot_kernel_table(&unit_kernels);
         for (idx, slot) in table.into_iter().enumerate() {
@@ -498,15 +498,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kernel_unit_all_covers_13_unique_ids_and_filenames() {
+    fn kernel_unit_all_covers_all_unique_ids_and_filenames() {
         use std::collections::HashSet;
-        assert_eq!(KernelUnit::ALL.len(), 13);
+        assert_eq!(KernelUnit::ALL.len(), 15);
         let mut names = HashSet::new();
         for (idx, &unit) in KernelUnit::ALL.iter().enumerate() {
             assert_eq!(unit.id() as usize, idx);
             assert_eq!(KernelUnit::from_id(unit.id()), Some(unit));
             assert!(names.insert(unit.file_name()));
         }
-        assert_eq!(KernelUnit::from_id(13), None);
+        assert_eq!(KernelUnit::from_id(KernelUnit::ALL.len() as u32), None);
     }
 }

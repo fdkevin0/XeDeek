@@ -8,6 +8,7 @@ use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Extension};
 use axum::response::Response;
 use serde_json::Value;
+use xedeek_hf::tokenizer::ChatTemplateStyle;
 use xedeek_runtime::telemetry::fnv1a_32;
 
 use crate::dispatch::{dispatch_generation, GenerationDispatch};
@@ -48,6 +49,14 @@ pub(crate) async fn handle_chat_with_context(
         Ok(enc) => enc,
         Err(resp) => return *resp,
     };
+
+    if encoded.template_style == ChatTemplateStyle::Harmony && !validated.ignore_eos {
+        for stop in ["<|call|>", "<|endoftext|>"] {
+            if !validated.stop_sequences.iter().any(|s| s == stop) {
+                validated.stop_sequences.push(stop.to_owned());
+            }
+        }
+    }
 
     let t_enqueue = Instant::now();
     let checkpoints = build_prefill_checkpoints(

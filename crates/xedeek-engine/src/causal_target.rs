@@ -1262,6 +1262,20 @@ pub(crate) fn eval_cold_nvfp4_experts_f16(
     Ok(())
 }
 
+/// Allocates a device buffer and synchronously uploads `bytes` via a pinned staging buffer.
+pub(crate) fn upload_buf(
+    ctx: &L0Context,
+    list: &mut ImmediateList,
+    bytes: &[u8],
+) -> Result<DeviceBuffer, EngineError> {
+    let mut dev = DeviceBuffer::alloc_aligned(ctx, bytes.len())?;
+    let mut stage = PinnedHostBuffer::alloc_aligned(ctx, bytes.len())?;
+    stage.write_bytes(bytes)?;
+    list.copy_h2d(&mut dev, &stage, bytes.len(), None, &[])?;
+    list.synchronize()?;
+    Ok(dev)
+}
+
 #[cfg(test)]
 mod nvfp4_meta_tests {
     use super::*;

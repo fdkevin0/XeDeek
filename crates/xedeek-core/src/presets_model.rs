@@ -226,4 +226,41 @@ impl ModelConfig {
             ..Self::default()
         }
     }
+
+    /// OpenAI `gpt-oss-20b` (`21B-A3.6B`) native `MXFP4_G32` Sparse MoE preset.
+    #[must_use]
+    pub fn gpt_oss_20b() -> Self {
+        Self {
+            family: ModelFamily::GptOssMoe,
+            num_hidden_layers: 24,
+            hidden_size: 2880,
+            intermediate_size: 2880,
+            num_attention_heads: 64,
+            num_key_value_heads: 8,
+            head_dim: 64,
+            vocab_size: 201_088,
+            active_lm_head_vocab: 201_088,
+            max_position_embeddings: 131_072,
+            rms_norm_eps: 1e-5,
+            rope_theta: 150_000.0,
+            has_qk_norm: false,
+            num_experts: 32,
+            num_experts_per_tok: 4,
+            moe_intermediate_size: 2880,
+            norm_topk_prob: true,
+            decoder_sparse_step: 1,
+            swa_window_size: 128,
+            global_attn_stride: 2,
+            has_attention_bias: true,
+            swiglu_limit: 7.0,
+            rope_yarn: Some(crate::RopeYarnParams {
+                factor: 32.0,
+                original_max_pos: 4096,
+                beta_fast: 32.0,
+                beta_slow: 1.0,
+                truncate: false,
+            }),
+            ..Self::default()
+        }
+    }
 }

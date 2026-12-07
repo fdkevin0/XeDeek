@@ -918,3 +918,106 @@ fn qwen3_instruct_strips_untrained_think_added_tokens_while_thinking_preserves_t
     assert!(think_ids.contains(&303));
     assert!(think_ids.contains(&304));
 }
+
+#[test]
+fn harmony_tokenizer_detection_template_and_stream_parser() {
+    let mut j = make_synthetic_tokenizer_json();
+    j["added_tokens"] = json!([
+        {"id": 199998, "content": "<|startoftext|>", "special": true},
+        {"id": 199999, "content": "<|endoftext|>", "special": true},
+        {"id": 200002, "content": "<|return|>", "special": true},
+        {"id": 200003, "content": "<|constrain|>", "special": true},
+        {"id": 200005, "content": "<|channel|>", "special": true},
+        {"id": 200006, "content": "<|start|>", "special": true},
+        {"id": 200007, "content": "<|end|>", "special": true},
+        {"id": 200008, "content": "<|message|>", "special": true},
+        {"id": 200012, "content": "<|call|>", "special": true}
+    ]);
+    let tok = BpeTokenizer::from_json_value(j).unwrap();
+    assert_eq!(tok.chat_template_style(), ChatTemplateStyle::Harmony);
+    assert_eq!(tok.eos_token_id(), 200002);
+
+    // Structural Harmony tags survive `decode(..., true)` while `<|return|>` is stripped as EOS.
+    let ids = tok
+        .encode("<|channel|>final<|message|>hi<|return|>")
+        .unwrap();
+    assert_eq!(
+        tok.decode(&ids, true).unwrap(),
+        "<|channel|>final<|message|>hi"
+    );
+
+    // OpenAI messages + tools render into Harmony system + developer TS namespace + user turns.
+    let body = json!({
+        "messages": [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Weather in Tokyo?"}
+        ],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Fetch weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string", "description": "City name"}
+                    },
+                    "required": ["city"]
+                }
+            }
+        }]
+    });
+    let msgs = parse_chat_messages(&body, ChatTemplateStyle::Harmony);
+    let rendered = apply_chat_template(&msgs, ChatTemplateStyle::Harmony, true);
+    assert!(rendered.contains("Reasoning: medium"));
+    assert!(
+        rendered.contains("Calls to these tools must go to the commentary channel: 'functions'.")
+    );
+    assert!(rendered.contains(
+        "<|start|>developer<|message|># Instructions\n\nBe brief.\n\n# Tools\n\n## functions"
+    ));
+    assert!(rendered.contains("type get_weather = (_: {\n// City name\ncity: string,\n}) => any;"));
+    assert!(
+        rendered.ends_with("<|start|>user<|message|>Weather in Tokyo?<|end|><|start|>assistant")
+    );
+
+    // Stream parser: analysis -> reasoning, final -> content.
+    let mut p1 = ChatStreamParser::new(ChatTemplateStyle::Harmony, false, true);
+    let a = p1.push("<|channel|>analysis<|message|>Thinking");
+    let b = p1.push(" hard.<|end|><|start|>assistant<|channel|>final<|message|>42");
+    let c = p1.flush();
+    assert_eq!(
+        format!("{}{}{}", a.reasoning, b.reasoning, c.reasoning),
+        "Thinking hard."
+    );
+    assert_eq!(format!("{}{}{}", a.content, b.content, c.content), "42");
+    assert!(a.tool_calls.is_empty() && b.tool_calls.is_empty() && c.tool_calls.is_empty());
+
+    // Stream parser: tool call with `<|call|>` stripped by stop-sequence -> finalized on `flush()`.
+    let mut p2 = ChatStreamParser::new(ChatTemplateStyle::Harmony, false, true).with_id_prefix("h");
+    let t1 = p2.push("<|channel|>analysis<|message|>Need weather.<|end|>");
+    let t2 = p2.push("<|start|>assistant to=functions.get_weather<|channel|>commentary <|constrain|>json<|message|>{\"city\":\"Tokyo\"}");
+    let t3 = p2.flush();
+    assert_eq!(t1.reasoning, "Need weather.");
+    assert_eq!(t2.tool_calls.len(), 0);
+    assert_eq!(t3.tool_calls.len(), 1);
+    assert_eq!(t3.tool_calls[0].id, "h_1");
+    assert_eq!(t3.tool_calls[0].name, "get_weather");
+    assert_eq!(t3.tool_calls[0].arguments, "{\"city\":\"Tokyo\"}");
+
+    // Stream parser: reversed `<|channel|>commentary to=functions.foo` header order with inline `<|call|>`.
+    let mut p3 = ChatStreamParser::new(ChatTemplateStyle::Harmony, false, true).with_id_prefix("r");
+    let r1 =
+        p3.push("<|channel|>commentary to=functions.ping <|constrain|>json<|message|>{}<|call|>");
+    assert_eq!(r1.tool_calls.len(), 1);
+    assert_eq!(r1.tool_calls[0].name, "ping");
+    assert_eq!(r1.tool_calls[0].arguments, "{}");
+
+    // Non-tool commentary response emits to user-visible content (not reasoning or tool_calls).
+    let mut p4 = ChatStreamParser::new(ChatTemplateStyle::Harmony, false, true);
+    let c1 = p4.push("<|channel|>analysis<|message|>step<|end|><|start|>assistant<|channel|>commentary to=commentary <|constrain|>response<|message|>955");
+    let c2 = p4.flush();
+    assert_eq!(format!("{}{}", c1.reasoning, c2.reasoning), "step");
+    assert_eq!(format!("{}{}", c1.content, c2.content), "955");
+    assert_eq!(c1.tool_calls.len() + c2.tool_calls.len(), 0);
+}

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use xedeek_core::quant::w4a16::W4A16G128Spec;
-use xedeek_core::{AttnGateType, ModelConfig, ModelFamily, TensorDType};
+use xedeek_core::{AttnGateType, ModelConfig, ModelFamily, RopeYarnParams, TensorDType};
 
 use crate::draft_parse::{
     estimate_qwen4_mtp_vram, has_dflash2_config_markers, has_eagle3_config_markers,
@@ -52,6 +52,9 @@ pub fn detect_model_family(hf_cfg: &Value) -> Result<ModelFamily, HfError> {
         let lower = mtype.to_ascii_lowercase();
         if lower.starts_with("inkling") {
             return Ok(ModelFamily::InklingLoopedMoe);
+        }
+        if lower.starts_with("gpt_oss") {
+            return Ok(ModelFamily::GptOssMoe);
         }
         if matches!(lower.as_str(), "llama" | "mistral") {
             explicit_dense_only = true;
@@ -348,6 +351,7 @@ pub fn inspect_hf_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
         ModelFamily::Qwen38Dense => parse_qwen38_dense_manifest(&hf_cfg, &loader)?,
         ModelFamily::HybridMoe => parse_hybrid_moe_manifest(&hf_cfg, &loader)?,
         ModelFamily::InklingLoopedMoe => parse_inkling_manifest(&hf_cfg, &loader)?,
+        ModelFamily::GptOssMoe => parse_gpt_oss_manifest(&hf_cfg, &loader)?,
         ModelFamily::Qwen3Dense | ModelFamily::Eagle3Draft => {
             parse_qwen3_dense_manifest(&hf_cfg, &loader)?
         }
@@ -1229,6 +1233,105 @@ fn parse_qwen3_dense_manifest(
         lm_head_dtype,
         TensorDType::W4A16G128,
         TensorDType::W4A16G128,
+        None,
+        Vec::new(),
+        None,
+    ))
+}
+
+fn resolve_gpt_oss_global_stride(tcfg: &Value) -> u32 {
+    if let Some(arr) = tcfg.get("layer_types").and_then(Value::as_array) {
+        if let Some(first_full) = arr
+            .iter()
+            .position(|v| v.as_str() == Some("full_attention"))
+        {
+            return (first_full as u32) + 1;
+        }
+        return 0;
+    }
+    opt_u32(tcfg, "global_attn_stride").unwrap_or(2)
+}
+
+fn parse_gpt_oss_manifest(
+    hf_cfg: &Value,
+    loader: &SafetensorsLoader,
+) -> Result<ParsedFamilyTuple, HfError> {
+    let tcfg = hf_cfg.get("text_config").unwrap_or(hf_cfg);
+    let num_layers = req_u32(tcfg, "num_hidden_layers")?;
+    let hidden = req_u32(tcfg, "hidden_size")?;
+    let inter = req_u32(tcfg, "intermediate_size")?;
+    let n_heads = req_u32(tcfg, "num_attention_heads")?;
+    let n_kv = req_u32(tcfg, "num_key_value_heads")?;
+    let head_dim = opt_u32(tcfg, "head_dim").unwrap_or(hidden / n_heads.max(1));
+    let vocab_size = req_u32(tcfg, "vocab_size")?;
+    let num_experts = opt_u32(tcfg, "num_local_experts")
+        .or_else(|| opt_u32(tcfg, "num_experts"))
+        .unwrap_or(32);
+    let top_k = opt_u32(tcfg, "experts_per_token")
+        .or_else(|| opt_u32(tcfg, "num_experts_per_tok"))
+        .unwrap_or(4);
+    let swa_window = opt_u32(tcfg, "sliding_window").unwrap_or(128);
+    let global_attn_stride = resolve_gpt_oss_global_stride(tcfg);
+
+    let rope_yarn = tcfg.get("rope_scaling").and_then(|rs| {
+        let rtype = rs
+            .get("rope_type")
+            .or_else(|| rs.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !rtype.eq_ignore_ascii_case("yarn") {
+            return None;
+        }
+        Some(RopeYarnParams {
+            factor: opt_f32(rs, "factor").unwrap_or(32.0),
+            original_max_pos: opt_u32(rs, "original_max_position_embeddings").unwrap_or(4096),
+            beta_fast: opt_f32(rs, "beta_fast").unwrap_or(32.0),
+            beta_slow: opt_f32(rs, "beta_slow").unwrap_or(1.0),
+            truncate: opt_bool(rs, "truncate").unwrap_or(false),
+        })
+    });
+
+    let cfg = ModelConfig {
+        family: ModelFamily::GptOssMoe,
+        num_hidden_layers: num_layers,
+        hidden_size: hidden,
+        intermediate_size: inter,
+        num_attention_heads: n_heads,
+        num_key_value_heads: n_kv,
+        head_dim,
+        vocab_size,
+        active_lm_head_vocab: vocab_size,
+        max_position_embeddings: opt_u32(tcfg, "max_position_embeddings").unwrap_or(131_072),
+        rms_norm_eps: opt_f32(tcfg, "rms_norm_eps").unwrap_or(1e-5),
+        rope_theta: opt_f32(tcfg, "rope_theta").unwrap_or(150_000.0),
+        tie_word_embeddings: opt_bool(tcfg, "tie_word_embeddings").unwrap_or(false),
+        num_experts,
+        num_experts_per_tok: top_k,
+        moe_intermediate_size: inter,
+        norm_topk_prob: true,
+        decoder_sparse_step: 1,
+        swa_window_size: swa_window,
+        global_attn_stride,
+        has_attention_bias: opt_bool(tcfg, "attention_bias").unwrap_or(true),
+        swiglu_limit: opt_f32(tcfg, "swiglu_limit").unwrap_or(7.0),
+        rope_yarn,
+        ..ModelConfig::default()
+    };
+    cfg.validate()?;
+
+    let layer_prefix = if loader.has("model.language_model.layers.0.input_layernorm.weight") {
+        "model.language_model.layers.".to_owned()
+    } else {
+        "model.layers.".to_owned()
+    };
+
+    Ok((
+        cfg,
+        layer_prefix,
+        MoeQuantMode::W4a16G128,
+        TensorDType::Q8_0,
+        TensorDType::Mxfp4G32,
+        TensorDType::Mxfp4G32,
         None,
         Vec::new(),
         None,

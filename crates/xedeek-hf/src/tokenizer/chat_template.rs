@@ -277,6 +277,183 @@ fn apply_mistral_chat_template(messages: &[ChatMessage]) -> String {
     out
 }
 
+fn append_harmony_system_and_developer(
+    out: &mut String,
+    dev_instructions: &str,
+    tools_ts: &str,
+    enable_thinking: bool,
+) {
+    let effort = if enable_thinking { "medium" } else { "low" };
+    out.push_str(
+        "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\n\
+         Knowledge cutoff: 2024-06\n\n\
+         Reasoning: ",
+    );
+    out.push_str(effort);
+    out.push_str(
+        "\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.",
+    );
+    if !tools_ts.is_empty() {
+        out.push_str("\nCalls to these tools must go to the commentary channel: 'functions'.");
+    }
+    out.push_str("<|end|>");
+
+    if !dev_instructions.is_empty() || !tools_ts.is_empty() {
+        out.push_str("<|start|>developer<|message|>");
+        if !dev_instructions.is_empty() {
+            out.push_str("# Instructions\n\n");
+            out.push_str(dev_instructions);
+            out.push_str("\n\n");
+        }
+        if !tools_ts.is_empty() {
+            out.push_str("# Tools\n\n");
+            out.push_str(tools_ts);
+        }
+        out.push_str("<|end|>");
+    }
+}
+
+fn append_harmony_message(
+    out: &mut String,
+    msg: &ChatMessage,
+    has_future_final: bool,
+    last_tool_name: &mut Option<String>,
+) {
+    let role = if msg.role.is_empty() {
+        "user"
+    } else {
+        &msg.role
+    };
+    match role {
+        "assistant" => {
+            if msg.tool_calls_markup.is_empty() {
+                out.push_str("<|start|>assistant<|channel|>final<|message|>");
+                out.push_str(&msg.content);
+                out.push_str("<|end|>");
+                *last_tool_name = None;
+            } else {
+                if !has_future_final && !msg.reasoning_content.is_empty() {
+                    out.push_str("<|start|>assistant<|channel|>analysis<|message|>");
+                    out.push_str(&msg.reasoning_content);
+                    out.push_str("<|end|>");
+                }
+                out.push_str(&msg.tool_calls_markup);
+                if let Some(ref name) = msg.name {
+                    if !name.is_empty() {
+                        *last_tool_name = Some(name.clone());
+                    }
+                }
+            }
+        }
+        "tool" => {
+            let fn_name = msg
+                .name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or(last_tool_name.as_deref())
+                .unwrap_or("tool");
+            out.push_str("<|start|>functions.");
+            out.push_str(fn_name);
+            out.push_str(" to=assistant<|channel|>commentary<|message|>");
+            let json_content =
+                serde_json::to_string(&msg.content).unwrap_or_else(|_| "\"\"".to_owned());
+            out.push_str(&json_content);
+            out.push_str("<|end|>");
+        }
+        _ => {
+            out.push_str("<|start|>user<|message|>");
+            out.push_str(&msg.content);
+            out.push_str("<|end|>");
+        }
+    }
+}
+
+fn collect_harmony_header(messages: &[ChatMessage]) -> (String, String, usize) {
+    let mut dev = String::new();
+    let mut tools = String::new();
+    let mut start_idx = 0;
+    while start_idx < messages.len() {
+        let role = messages[start_idx].role.as_str();
+        if role == "tool_declare" {
+            if !tools.is_empty() {
+                tools.push_str("\n\n");
+            }
+            tools.push_str(&messages[start_idx].content);
+            start_idx += 1;
+        } else if matches!(role, "system" | "developer") {
+            if !messages[start_idx].content.is_empty() {
+                if !dev.is_empty() {
+                    dev.push_str("\n\n");
+                }
+                dev.push_str(&messages[start_idx].content);
+            }
+            start_idx += 1;
+        } else {
+            break;
+        }
+    }
+    (dev, tools, start_idx)
+}
+
+fn apply_harmony_chat_template(messages: &[ChatMessage], enable_thinking: bool) -> String {
+    let mut out = String::new();
+    let (dev, tools, start_idx) = collect_harmony_header(messages);
+    append_harmony_system_and_developer(&mut out, &dev, &tools, enable_thinking);
+    let body = &messages[start_idx..];
+    let mut last_tool_name = None;
+    for (i, msg) in body.iter().enumerate() {
+        let has_future_final = body[i + 1..]
+            .iter()
+            .any(|m| m.role == "assistant" && m.tool_calls_markup.is_empty());
+        append_harmony_message(&mut out, msg, has_future_final, &mut last_tool_name);
+    }
+    out.push_str("<|start|>assistant");
+    out
+}
+
+fn encode_harmony_messages(
+    tok: &BpeTokenizer,
+    messages: &[ChatMessage],
+    enable_thinking: bool,
+) -> Result<(Vec<i32>, Vec<usize>), TokenizerError> {
+    let mut out = Vec::new();
+    let mut breakpoint_lens = Vec::new();
+    let mut pending = String::new();
+    let flush_pending = |pending: &mut String, out: &mut Vec<i32>| -> Result<(), TokenizerError> {
+        if !pending.is_empty() {
+            let ids = tok.encode(pending)?;
+            out.extend_from_slice(&ids);
+            pending.clear();
+        }
+        Ok(())
+    };
+
+    let (dev, tools, start_idx) = collect_harmony_header(messages);
+    let header_bp = messages[..start_idx].iter().any(|m| m.cache_breakpoint);
+    append_harmony_system_and_developer(&mut pending, &dev, &tools, enable_thinking);
+    if header_bp {
+        flush_pending(&mut pending, &mut out)?;
+        breakpoint_lens.push(out.len());
+    }
+
+    let body = &messages[start_idx..];
+    let mut last_tool_name = None;
+    for (i, m) in body.iter().enumerate() {
+        let has_future_final = body[i + 1..]
+            .iter()
+            .any(|fm| fm.role == "assistant" && fm.tool_calls_markup.is_empty());
+        append_harmony_message(&mut pending, m, has_future_final, &mut last_tool_name);
+        if m.cache_breakpoint {
+            flush_pending(&mut pending, &mut out)?;
+            breakpoint_lens.push(out.len());
+        }
+    }
+
+    pending.push_str("<|start|>assistant");
+    flush_pending(&mut pending, &mut out)?;
+    Ok((out, breakpoint_lens))
+}
+
 /// Formats `messages` into a prompt string for the target `style`.
 ///
 /// # Example
@@ -303,6 +480,9 @@ pub fn apply_chat_template(
         }
         ChatTemplateStyle::Llama3 => return apply_llama3_chat_template(messages),
         ChatTemplateStyle::Mistral => return apply_mistral_chat_template(messages),
+        ChatTemplateStyle::Harmony => {
+            return apply_harmony_chat_template(messages, enable_thinking)
+        }
         ChatTemplateStyle::Qwen3
         | ChatTemplateStyle::Qwen3Instruct
         | ChatTemplateStyle::Qwen38
@@ -564,6 +744,9 @@ pub fn encode_chat_messages(
         }
         ChatTemplateStyle::Mistral => {
             return encode_mistral_messages(tok, messages, assistant_token_lookup);
+        }
+        ChatTemplateStyle::Harmony => {
+            return encode_harmony_messages(tok, messages, enable_thinking);
         }
         ChatTemplateStyle::Qwen3
         | ChatTemplateStyle::Qwen3Instruct

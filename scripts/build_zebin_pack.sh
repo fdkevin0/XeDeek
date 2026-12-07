@@ -125,10 +125,12 @@ TUS=(
   esimd_moe_w4a16.cpp
   esimd_moe_w3a16.cpp
   esimd_nvfp4.cpp
+  esimd_mxfp4.cpp
   esimd_norms_rope.cpp
   esimd_flash_attn.cpp
   esimd_loop_ops.cpp
   esimd_swa_attn.cpp
+  esimd_gqa64_sink.cpp
   esimd_dflash2.cpp
   esimd_gated_deltanet.cpp
   esimd_gqa_rope.cpp

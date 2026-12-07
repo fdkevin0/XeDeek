@@ -242,10 +242,25 @@ fn hot_kernel_indices_are_bijective_and_resolve_parity() {
         mark(HotKernel::MoeNvfp4GateUpSwigluGrouped { softcap });
     }
     mark(HotKernel::MoeNvfp4DownGroupedStage1);
+    for sk_idx in 0..SK_MOE_DN.len() {
+        mark(HotKernel::MoeMxfp4GateUpSwiglu { sk_idx });
+        mark(HotKernel::MoeMxfp4DownAccum { sk_idx });
+    }
+    mark(HotKernel::MoeMxfp4GateUpSwigluGrouped);
+    mark(HotKernel::MoeMxfp4DownGroupedStage1);
+    mark(HotKernel::GptOssRouterTopk);
+    mark(HotKernel::QkvBiasRopeKvwrite64);
+    for sk_idx in 0..SK_INKLING.len() {
+        mark(HotKernel::Gqa64SinkDecode { sk_idx });
+    }
+    mark(HotKernel::Gqa64SinkPrefill);
+    mark(HotKernel::AddBiasResidualF16);
+    mark(HotKernel::ZeroPadRowsF16);
     assert!(seen.into_iter().all(|v| v), "unmapped HotKernel slot");
 
     // Verify metadata resolution parity (preferring ESIMD simd_size==1, slm_size, and suffix flags).
-    let mut units: [Vec<KernelMeta<'_>>; 13] = std::array::from_fn(|_| Vec::new());
+    let mut units: [Vec<KernelMeta<'_>>; KernelUnit::ALL.len()] =
+        std::array::from_fn(|_| Vec::new());
     units[KernelUnit::W4a16Gemv.id() as usize] = vec![
         KernelMeta {
             idx: 0,

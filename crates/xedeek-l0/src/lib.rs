@@ -32,6 +32,8 @@ pub mod event;
 mod ffi;
 #[path = "ops/gdn.rs"]
 pub mod gdn_ops;
+#[path = "ops/gqa64_sink.rs"]
+pub mod gqa64_sink_ops;
 pub mod hot_kernels;
 #[path = "ops/loop_ops.rs"]
 pub mod loop_ops;
@@ -41,6 +43,8 @@ pub mod misc_ops;
 pub mod module;
 #[path = "ops/moe.rs"]
 pub mod moe_ops;
+#[path = "ops/mxfp4.rs"]
+pub mod mxfp4_ops;
 #[path = "ops/nvfp4.rs"]
 pub mod nvfp4_ops;
 mod pack;
@@ -71,6 +75,7 @@ pub use event::{
     DEFAULT_SPIN_BUDGET,
 };
 pub use gdn_ops::GdnKernels;
+pub use gqa64_sink_ops::Gqa64SinkKernels;
 pub use hot_kernels::HotKernel;
 pub use loop_ops::{LoopKernels, SwaAttnParams};
 pub use memory::{
@@ -82,6 +87,7 @@ pub use misc_ops::{
 };
 pub use module::{GroupCount, GroupSize, Kernel, LaunchArgs, Module};
 pub use moe_ops::MoeKernels;
+pub use mxfp4_ops::Mxfp4Kernels;
 pub use nvfp4_ops::Nvfp4Kernels;
 pub use unit::{
     pack_filename_for_arch, resolve_kernels_path, resolve_kernels_path_for_arch, KernelUnit,

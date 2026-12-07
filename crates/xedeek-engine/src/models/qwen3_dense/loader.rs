@@ -12,8 +12,8 @@ use xedeek_hf::{
     probe_linear_dtype, probe_qkv_dtype, SafetensorsLoader,
 };
 use xedeek_l0::{
-    ArenaAlloc, DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, KernelUnit, L0Context,
-    L0Runtime, PinnedHostBuffer,
+    ArenaAlloc, DeviceArena, DeviceBuffer, KernelCatalog, KernelUnit, L0Context, L0Runtime,
+    PinnedHostBuffer,
 };
 
 use crate::causal_target::{
@@ -78,18 +78,7 @@ pub(crate) fn build_rope_tables(max_ctx: usize, rot_dim: usize, theta: f32) -> (
     (cos_b, sin_b)
 }
 
-pub(crate) fn upload_buf(
-    ctx: &L0Context,
-    list: &mut ImmediateList,
-    bytes: &[u8],
-) -> Result<DeviceBuffer, EngineError> {
-    let mut dev = DeviceBuffer::alloc_aligned(ctx, bytes.len())?;
-    let mut stage = PinnedHostBuffer::alloc_aligned(ctx, bytes.len())?;
-    stage.write_bytes(bytes)?;
-    list.copy_h2d(&mut dev, &stage, bytes.len(), None, &[])?;
-    list.synchronize()?;
-    Ok(dev)
-}
+pub(crate) use crate::causal_target::upload_buf;
 
 pub(crate) fn stage_embed_rows(
     embed_mmap: &[u8],

@@ -26,15 +26,14 @@ pub(crate) mod causal_target;
 pub(crate) mod dflash2;
 pub(crate) mod flash_next;
 pub(crate) mod flash_next_actor;
-pub mod hybrid_moe;
-pub mod inkling;
 pub(crate) mod kernels;
 pub mod kv;
 pub(crate) mod lm_head;
+pub mod models;
 pub mod policy;
 pub mod prefix_cache;
-pub mod qwen38_dense;
-pub mod qwen3_dense;
+
+pub use models::{gpt_oss, hybrid_moe, inkling, qwen38_dense, qwen3_dense};
 
 pub use causal_actor::ManagedCausalEngine;
 pub use causal_target::{CausalTarget, ParityOutput};

@@ -15,6 +15,7 @@ use xedeek_core::{
     CalibrationStore, DaemonConfig, DispatchPolicy, HardwareProfileStore, ModelFamily, ModelSpec,
     VramCalibrationLookupStatus, XdgPaths,
 };
+use xedeek_engine::gpt_oss::{GptOssLoadOptions, GptOssRunner};
 use xedeek_engine::hybrid_moe::{HybridMoeOptions, HybridMoeRunner};
 use xedeek_engine::inkling::{InklingLoadOptions, InklingRunner};
 use xedeek_engine::qwen38_dense::{Qwen38DenseOptions, Qwen38DenseRunner};
@@ -559,6 +560,14 @@ impl DefaultEngineBuilder {
                     },
                     None => Arc::new(Qwen3DenseRunner::load(model_path, &q3_opts)?),
                 }
+            }
+            ModelFamily::GptOssMoe => {
+                let goss_opts = GptOssLoadOptions {
+                    kernels_dir,
+                    max_ctx,
+                    prefill_chunk_m: 256,
+                };
+                Arc::new(GptOssRunner::load(model_path, &goss_opts)?)
             }
             ModelFamily::Eagle3Draft => {
                 bail!(

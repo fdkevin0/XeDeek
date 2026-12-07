@@ -84,6 +84,24 @@ struct Nvfp4G16Spec {
   }
 };
 
+struct Mxfp4G32Spec {
+  static constexpr int kGroupSize = 32;
+  static constexpr int kKBlock = 64;
+  static constexpr int kGroupsPerKBlock = kKBlock / kGroupSize;
+  static constexpr int kPackPerU32 = 8;
+  static constexpr int kSubsPerGroup = kGroupSize / kPackPerU32;
+  static constexpr int kSubsPerKBlock = kKBlock / kPackPerU32;
+  static constexpr int kTileN = 16;
+
+  [[nodiscard]] static constexpr size_t qweight_u32_count(int n, int k) noexcept {
+    return static_cast<size_t>(n) * static_cast<size_t>(k) / kPackPerU32;
+  }
+
+  [[nodiscard]] static constexpr size_t scale_u8_count(int n, int k) noexcept {
+    return static_cast<size_t>(n) * static_cast<size_t>(k / kGroupSize);
+  }
+};
+
 // ---------------------------------------------------------------------------
 // Host-device POD ABI structs shared with Rust (`xedeek-l0`, `xedeek-engine`).
 // All padding fields are explicit and layouts are enforced via static_assert.

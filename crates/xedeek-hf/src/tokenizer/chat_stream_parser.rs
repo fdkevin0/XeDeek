@@ -76,6 +76,7 @@ enum ParserDialect {
         tools: Option<ToolCallStreamParser>,
     },
     Inkling(InklingStreamParser),
+    Harmony(HarmonyStreamParser),
 }
 
 impl ChatStreamParser {
@@ -89,6 +90,9 @@ impl ChatStreamParser {
         let inner = match style {
             ChatTemplateStyle::Inkling => {
                 ParserDialect::Inkling(InklingStreamParser::new(parse_tools))
+            }
+            ChatTemplateStyle::Harmony => {
+                ParserDialect::Harmony(HarmonyStreamParser::new(parse_tools))
             }
             ChatTemplateStyle::Qwen3
             | ChatTemplateStyle::Qwen3Instruct
@@ -121,6 +125,7 @@ impl ChatStreamParser {
             }
             ParserDialect::ChatMl { tools: None, .. } => {}
             ParserDialect::Inkling(ref mut ink) => ink.set_id_prefix(p),
+            ParserDialect::Harmony(ref mut har) => har.set_id_prefix(p),
         }
         self
     }
@@ -147,6 +152,7 @@ impl ChatStreamParser {
                 out
             }
             ParserDialect::Inkling(ink) => ink.push(text),
+            ParserDialect::Harmony(har) => har.push(text),
         }
     }
 
@@ -175,6 +181,7 @@ impl ChatStreamParser {
                 out
             }
             ParserDialect::Inkling(ink) => ink.flush(),
+            ParserDialect::Harmony(har) => har.flush(),
         }
     }
 }
@@ -449,4 +456,297 @@ impl InklingStreamParser {
 
 fn is_prefix_of_any(s: &str, tags: &[&str]) -> bool {
     tags.iter().any(|tag| tag.starts_with(s))
+}
+
+const HARMONY_START: &str = "<|start|>";
+const HARMONY_END: &str = "<|end|>";
+const HARMONY_CHANNEL: &str = "<|channel|>";
+const HARMONY_MESSAGE: &str = "<|message|>";
+const HARMONY_CALL: &str = "<|call|>";
+const HARMONY_RETURN: &str = "<|return|>";
+
+const HARMONY_END_TAGS: &[&str] = &[HARMONY_END, HARMONY_CALL, HARMONY_RETURN];
+const HARMONY_IDLE_TAGS: &[&str] = &[
+    HARMONY_START,
+    HARMONY_CHANNEL,
+    HARMONY_END,
+    HARMONY_CALL,
+    HARMONY_RETURN,
+];
+
+const MAX_HARMONY_HEADER_BYTES: usize = 512;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HarmonyState {
+    Header,
+    Idle,
+    InAnalysis,
+    InFinal,
+    InToolCall(String),
+}
+
+#[derive(Debug, Clone)]
+struct HarmonyStreamParser {
+    state: HarmonyState,
+    parse_tools: bool,
+    buf: String,
+    max_tool_bytes: usize,
+    id_prefix: Option<String>,
+    local_seq: u64,
+}
+
+impl HarmonyStreamParser {
+    const fn new(parse_tools: bool) -> Self {
+        Self {
+            // Generation prompt ends with `<|start|>assistant`, so the first token begins the header.
+            state: HarmonyState::Header,
+            parse_tools,
+            buf: String::new(),
+            max_tool_bytes: DEFAULT_MAX_TOOL_CALL_BYTES,
+            id_prefix: None,
+            local_seq: 0,
+        }
+    }
+
+    fn set_id_prefix(&mut self, prefix: String) {
+        self.id_prefix = Some(prefix);
+        self.local_seq = 0;
+    }
+
+    fn next_call_id(&mut self) -> String {
+        if let Some(ref prefix) = self.id_prefix {
+            self.local_seq += 1;
+            format!("{prefix}_{}", self.local_seq)
+        } else {
+            next_inkling_call_id()
+        }
+    }
+
+    fn push(&mut self, text: &str) -> ChatStreamOutput {
+        let mut out = ChatStreamOutput::default();
+        self.buf.push_str(text);
+        self.drain(&mut out, false);
+        out
+    }
+
+    fn flush(&mut self) -> ChatStreamOutput {
+        let mut out = ChatStreamOutput::default();
+        self.drain(&mut out, true);
+        if let HarmonyState::InToolCall(fn_name) =
+            std::mem::replace(&mut self.state, HarmonyState::Idle)
+        {
+            if !fn_name.is_empty() {
+                self.finalize_tool_body(&fn_name, "", &mut out);
+            }
+        }
+        out
+    }
+
+    fn drain(&mut self, out: &mut ChatStreamOutput, flush: bool) {
+        while !self.buf.is_empty() {
+            let progressed = match self.state.clone() {
+                HarmonyState::Header => self.step_header(out, flush),
+                HarmonyState::Idle => self.step_idle(out, flush),
+                HarmonyState::InAnalysis => self.step_delimited(out, flush, true),
+                HarmonyState::InFinal => self.step_delimited(out, flush, false),
+                HarmonyState::InToolCall(fn_name) => self.step_tool_call(out, flush, &fn_name),
+            };
+            if !progressed {
+                break;
+            }
+        }
+    }
+
+    fn classify_header(&self, header: &str) -> HarmonyState {
+        // Parse optional `to=functions.<name>` and `<|channel|><chan>` in either order,
+        // ignoring `<|constrain|>json` / `json` suffixes.
+        let mut channel: Option<&str> = None;
+        if let Some(ch_pos) = header.find(HARMONY_CHANNEL) {
+            let after = &header[ch_pos + HARMONY_CHANNEL.len()..];
+            let chan = after
+                .split(|c: char| c.is_ascii_whitespace() || c == '<')
+                .find(|s| !s.is_empty());
+            channel = chan;
+        }
+        let mut tool_name: Option<String> = None;
+        for token in header.split(|c: char| c.is_ascii_whitespace() || c == '<' || c == '>') {
+            if let Some(target) = token.strip_prefix("to=") {
+                let clean = target.strip_prefix("functions.").unwrap_or(target);
+                if !clean.is_empty()
+                    && !matches!(clean, "assistant" | "commentary" | "analysis" | "final")
+                {
+                    tool_name = Some(clean.to_owned());
+                    break;
+                }
+            }
+        }
+        if self.parse_tools {
+            if let Some(name) = tool_name {
+                return HarmonyState::InToolCall(name);
+            }
+        }
+        match channel {
+            Some("analysis") => HarmonyState::InAnalysis,
+            _ => HarmonyState::InFinal,
+        }
+    }
+
+    fn step_header(&mut self, out: &mut ChatStreamOutput, flush: bool) -> bool {
+        if let Some(msg_pos) = self.buf.find(HARMONY_MESSAGE) {
+            let header = self.buf[..msg_pos].to_owned();
+            self.buf.drain(..msg_pos + HARMONY_MESSAGE.len());
+            self.state = self.classify_header(&header);
+            return true;
+        }
+        if flush || self.buf.len() > MAX_HARMONY_HEADER_BYTES {
+            out.content.push_str(&self.buf);
+            out.raw_content.push_str(&self.buf);
+            self.buf.clear();
+            self.state = HarmonyState::Idle;
+        }
+        false
+    }
+
+    fn step_idle(&mut self, out: &mut ChatStreamOutput, flush: bool) -> bool {
+        if self.buf.starts_with(HARMONY_START) {
+            self.buf.drain(..HARMONY_START.len());
+            self.state = HarmonyState::Header;
+            return true;
+        }
+        if self.buf.starts_with(HARMONY_CHANNEL) {
+            self.state = HarmonyState::Header;
+            return true;
+        }
+        for &tag in HARMONY_END_TAGS {
+            if self.buf.starts_with(tag) {
+                self.buf.drain(..tag.len());
+                return true;
+            }
+        }
+        if !flush && is_prefix_of_any(&self.buf, HARMONY_IDLE_TAGS) {
+            return false;
+        }
+        if let Some(lt_pos) = self.buf.find('<') {
+            if lt_pos > 0 {
+                let piece = &self.buf[..lt_pos];
+                out.content.push_str(piece);
+                out.raw_content.push_str(piece);
+                self.buf.drain(..lt_pos);
+                return true;
+            }
+            if !flush && is_prefix_of_any(&self.buf, HARMONY_IDLE_TAGS) {
+                return false;
+            }
+            out.content.push('<');
+            out.raw_content.push('<');
+            self.buf.drain(..1);
+            return true;
+        }
+        out.content.push_str(&self.buf);
+        out.raw_content.push_str(&self.buf);
+        self.buf.clear();
+        false
+    }
+
+    fn find_earliest_end_tag(&self) -> Option<(usize, usize)> {
+        let mut best: Option<(usize, usize)> = None;
+        for &tag in HARMONY_END_TAGS {
+            if let Some(pos) = self.buf.find(tag) {
+                if best.is_none_or(|(bpos, _)| pos < bpos) {
+                    best = Some((pos, tag.len()));
+                }
+            }
+        }
+        best
+    }
+
+    fn max_end_tag_holdback(&self) -> usize {
+        HARMONY_END_TAGS
+            .iter()
+            .map(|tag| partial_tag_suffix_len(&self.buf, tag))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn step_delimited(&mut self, out: &mut ChatStreamOutput, flush: bool, is_think: bool) -> bool {
+        if let Some((pos, tag_len)) = self.find_earliest_end_tag() {
+            if pos > 0 {
+                let piece = &self.buf[..pos];
+                if is_think {
+                    out.reasoning.push_str(piece);
+                } else {
+                    out.content.push_str(piece);
+                    out.raw_content.push_str(piece);
+                }
+            }
+            self.buf.drain(..pos + tag_len);
+            self.state = HarmonyState::Idle;
+            return true;
+        }
+        if flush {
+            if is_think {
+                out.reasoning.push_str(&self.buf);
+            } else {
+                out.content.push_str(&self.buf);
+                out.raw_content.push_str(&self.buf);
+            }
+            self.buf.clear();
+            self.state = HarmonyState::Idle;
+            return false;
+        }
+        let hold = self.max_end_tag_holdback();
+        let safe = self.buf.len() - hold;
+        if safe > 0 {
+            let piece = &self.buf[..safe];
+            if is_think {
+                out.reasoning.push_str(piece);
+            } else {
+                out.content.push_str(piece);
+                out.raw_content.push_str(piece);
+            }
+            self.buf.drain(..safe);
+        }
+        false
+    }
+
+    fn finalize_tool_body(&mut self, fn_name: &str, raw_body: &str, out: &mut ChatStreamOutput) {
+        let trimmed = raw_body.trim();
+        let arguments = if trimmed.is_empty() {
+            "{}".to_owned()
+        } else if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            val.to_string()
+        } else {
+            trimmed.to_owned()
+        };
+        out.tool_calls.push(ParsedToolCall {
+            id: self.next_call_id(),
+            name: fn_name.to_owned(),
+            arguments,
+        });
+    }
+
+    fn step_tool_call(&mut self, out: &mut ChatStreamOutput, flush: bool, fn_name: &str) -> bool {
+        if let Some((pos, tag_len)) = self.find_earliest_end_tag() {
+            let body = self.buf[..pos].to_owned();
+            self.buf.drain(..pos + tag_len);
+            self.state = HarmonyState::Idle;
+            self.finalize_tool_body(fn_name, &body, out);
+            return true;
+        }
+        if flush {
+            let body = std::mem::take(&mut self.buf);
+            self.state = HarmonyState::Idle;
+            if !body.trim().is_empty() || !fn_name.is_empty() {
+                self.finalize_tool_body(fn_name, &body, out);
+            }
+            return false;
+        }
+        if self.buf.len() > self.max_tool_bytes {
+            out.content.push_str(&self.buf);
+            out.raw_content.push_str(&self.buf);
+            self.buf.clear();
+            self.state = HarmonyState::Idle;
+        }
+        false
+    }
 }

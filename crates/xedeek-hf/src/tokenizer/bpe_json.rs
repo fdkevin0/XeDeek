@@ -28,6 +28,8 @@ pub(crate) enum ExplicitTemplateDialect {
     Mistral,
     /// Inkling native protocol (`<|message_model|>` / `<|content_model_end_sampling|>`).
     Inkling,
+    /// OpenAI Harmony protocol (`<|start|>` / `<|channel|>` / `<|message|>` / `<|return|>`).
+    Harmony,
 }
 
 fn json_has_o200k_regex(node: &Value) -> bool {
@@ -103,6 +105,9 @@ pub(crate) fn detect_explicit_dialect(val: &Value) -> ExplicitTemplateDialect {
     let mut has_mistral_inst = false;
     let mut has_mistral_end_inst = false;
     let mut has_inkling = false;
+    let mut has_harmony_channel = false;
+    let mut has_harmony_message = false;
+    let mut has_harmony_return = false;
 
     if let Some(added) = val.get("added_tokens").and_then(Value::as_array) {
         for item in added {
@@ -114,6 +119,9 @@ pub(crate) fn detect_explicit_dialect(val: &Value) -> ExplicitTemplateDialect {
                 Some("<|message_model|>" | "<|content_model_end_sampling|>") => {
                     has_inkling = true;
                 }
+                Some("<|channel|>") => has_harmony_channel = true,
+                Some("<|message|>") => has_harmony_message = true,
+                Some("<|return|>") => has_harmony_return = true,
                 _ => {}
             }
         }
@@ -135,6 +143,8 @@ pub(crate) fn detect_explicit_dialect(val: &Value) -> ExplicitTemplateDialect {
         ExplicitTemplateDialect::Mistral
     } else if has_inkling {
         ExplicitTemplateDialect::Inkling
+    } else if has_harmony_channel && has_harmony_message && has_harmony_return {
+        ExplicitTemplateDialect::Harmony
     } else {
         ExplicitTemplateDialect::Auto
     }
@@ -153,12 +163,10 @@ pub(crate) fn detect_eos_id(val: &Value) -> i32 {
             };
             let id = id as i32;
             match content {
-                "<|im_end|>" | "<|content_model_end_sampling|>" | "<|eot_id|>" => {
+                "<|im_end|>" | "<|content_model_end_sampling|>" | "<|eot_id|>" | "<|return|>" => {
                     primary_eos_id = id;
                 }
-                "<|end_of_text|>" | "</s>" | "<|endoftext|>" | "<|return|>"
-                    if fallback_eos_id < 0 =>
-                {
+                "<|end_of_text|>" | "</s>" | "<|endoftext|>" if fallback_eos_id < 0 => {
                     fallback_eos_id = id;
                 }
                 _ => {}
@@ -239,6 +247,12 @@ pub(crate) fn normalize_minimal_tokenizer_json(
         "<|content_invoke_tool_json|>",
         "<|content_invoke_tool_text|>",
         "<|end_message|>",
+        "<|start|>",
+        "<|end|>",
+        "<|channel|>",
+        "<|message|>",
+        "<|constrain|>",
+        "<|call|>",
     ];
 
     let mut added_to_vocab: Vec<(String, i64)> = Vec::new();

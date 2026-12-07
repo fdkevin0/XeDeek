@@ -8,7 +8,7 @@ use xedeek_hf::vision::{
 use xedeek_l0::{DeviceBuffer, ImmediateList, L0Context};
 use xedeek_runtime::api::MultimodalEmbedding;
 
-use crate::qwen3_dense::upload_buf;
+use crate::causal_target::upload_buf;
 use crate::EngineError;
 
 /// Spatial merge factor for Qwen4-VL (`2x2` patches merged per LLM visual token).
