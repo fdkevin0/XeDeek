@@ -14,8 +14,18 @@ pub const PREFILL_BLOCK_TOKENS: u32 = 4;
 pub const PREFILL_WINDOW_BLOCKS: u32 = 1024;
 /// Maximum experts retained per layer in a persisted prefix sketch.
 pub const MAX_SKETCH_EXPERTS: usize = 32;
-/// Minimum adaptive swaps emitted per layer by `plan_prompt_hot_fill`.
+/// Minimum adaptive swaps emitted per layer by `plan_prompt_hot_fill` on warm startups.
 pub const MIN_PROMPT_FILL_SWAPS: usize = 8;
+/// Minimum per-layer prompt hot-fill swap cap during cold start (unpersisted heuristic seed).
+pub const COLD_START_PROMPT_FILL_MIN_SWAPS: usize = 24;
+/// Recent decode hit rate below which EPLB scales up to [`COLD_START_DEEP_ROUND_SWAPS`].
+pub const COLD_START_DEEP_HIT_THRESHOLD: f64 = 0.55;
+/// Recent decode hit rate below which EPLB scales up to [`COLD_START_WARM_ROUND_SWAPS`].
+pub const COLD_START_WARM_HIT_THRESHOLD: f64 = 0.65;
+/// Global per-round EPLB swap burst cap when recent decode hit rate is `< 55%`.
+pub const COLD_START_DEEP_ROUND_SWAPS: u32 = 8;
+/// Global per-round EPLB swap burst cap when recent decode hit rate is in `[55%, 65%)`.
+pub const COLD_START_WARM_ROUND_SWAPS: u32 = 4;
 
 /// Computes the adaptive per-layer prompt hot-fill swap cap
 /// `min(lcap / 2, (prompt_tokens / 128).max(8))`, bounded by `lcap`.
@@ -32,6 +42,31 @@ pub const fn adaptive_prompt_fill_swaps(lcap: usize, prompt_tokens: usize) -> us
         desired
     } else {
         half_cap
+    }
+}
+
+/// Computes the per-layer prompt hot-fill swap budget, expanding up to `min(lcap / 2, 24)`
+/// during unpersisted cold-start warmup while preserving [`adaptive_prompt_fill_swaps`] once warmed.
+#[must_use]
+pub const fn prompt_fill_swap_budget(
+    lcap: usize,
+    prompt_tokens: usize,
+    is_cold_start: bool,
+) -> usize {
+    let base = adaptive_prompt_fill_swaps(lcap, prompt_tokens);
+    if !is_cold_start {
+        return base;
+    }
+    let half_cap = lcap / 2;
+    let cold_target = if COLD_START_PROMPT_FILL_MIN_SWAPS < half_cap {
+        COLD_START_PROMPT_FILL_MIN_SWAPS
+    } else {
+        half_cap
+    };
+    if base > cold_target {
+        base
+    } else {
+        cold_target
     }
 }
 

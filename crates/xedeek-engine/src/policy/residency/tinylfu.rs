@@ -2,8 +2,9 @@
 
 use crate::policy::error::PolicyError;
 use crate::policy::residency::config::{
-    ExpertResidencyConfig, LayerResidencyStats, SwapDecision, DISK_HALVE_TOKENS, MAX_EXPERTS,
-    PREFILL_BLOCK_TOKENS, PREFILL_WINDOW_BLOCKS,
+    ExpertResidencyConfig, LayerResidencyStats, SwapDecision, COLD_START_DEEP_HIT_THRESHOLD,
+    COLD_START_DEEP_ROUND_SWAPS, COLD_START_WARM_HIT_THRESHOLD, COLD_START_WARM_ROUND_SWAPS,
+    DISK_HALVE_TOKENS, MAX_EXPERTS, PREFILL_BLOCK_TOKENS, PREFILL_WINDOW_BLOCKS,
 };
 use crate::policy::residency::layer::{
     emit_swaps, layer_has_swap_candidate, LayerState, SwapMode, SwapScratch,
@@ -17,6 +18,8 @@ pub struct ExpertResidencyTracker {
     pub(crate) layers: Vec<LayerState>,
     scratch: SwapScratch,
     pub(crate) lifetime_total_routed: u64,
+    recent_decode_routed: u64,
+    recent_decode_hits: u64,
     step_budget_step: u64,
     step_budget_swaps: u32,
 }
@@ -42,6 +45,8 @@ impl ExpertResidencyTracker {
             layers,
             scratch: SwapScratch::with_capacity(num_experts),
             lifetime_total_routed: 0,
+            recent_decode_routed: 0,
+            recent_decode_hits: 0,
             step_budget_step: u64::MAX,
             step_budget_swaps: 0,
         })
@@ -59,8 +64,29 @@ impl ExpertResidencyTracker {
         self.cfg.num_experts
     }
 
-    /// Seeds initial VRAM slot mapping from `hot_order` (most-hot first) with gentle `[9..16]` priors.
+    /// Seeds initial VRAM slot mapping from `hot_order` (most-hot first) with gentle `[9..16]` priors
+    /// backed by a persisted empirical profile (`XDHOT02`).
     pub fn init_hot_order(&mut self, layer_idx: u32, hot_order: &[u32]) -> Result<(), PolicyError> {
+        self.init_hot_order_inner(layer_idx, hot_order, true)
+    }
+
+    /// Seeds initial VRAM slot mapping from a cold-start heuristic `hot_order` (e.g. router norm
+    /// when no persisted `XDHOT02` exists) with zero frequency prior so prompt hot-fill and early
+    /// decode EPLB can replace unobserved heuristic slots immediately.
+    pub fn init_heuristic_hot_order(
+        &mut self,
+        layer_idx: u32,
+        hot_order: &[u32],
+    ) -> Result<(), PolicyError> {
+        self.init_hot_order_inner(layer_idx, hot_order, false)
+    }
+
+    fn init_hot_order_inner(
+        &mut self,
+        layer_idx: u32,
+        hot_order: &[u32],
+        with_empirical_prior: bool,
+    ) -> Result<(), PolicyError> {
         let num_experts = self.cfg.num_experts;
         let st = self.layer_state_mut(layer_idx)?;
         let cap = st.hot_capacity as usize;
@@ -87,13 +113,18 @@ impl ExpertResidencyTracker {
         st.slot_was_promoted.fill(0);
         st.expert_in_flight.fill(0);
         st.sketch_count = 0;
+        st.is_cold_seeded = !with_empirical_prior;
         st.clear_prefill_window();
 
         let denom = st.hot_capacity.max(1);
         for (s, &e) in hot_order[..cap].iter().enumerate() {
             st.slot_table[e as usize] = s as i16;
             st.slot_owner[s] = e;
-            st.freq[e as usize] = (16 - ((s as u32) * 8) / denom) as u16;
+            st.freq[e as usize] = if with_empirical_prior {
+                (16 - ((s as u32) * 8) / denom) as u16
+            } else {
+                0
+            };
         }
         Ok(())
     }
@@ -153,6 +184,7 @@ impl ExpertResidencyTracker {
         let max_routes = accepted_routes.len().min(num_tokens.saturating_mul(top_k));
         let mut seen = [false; MAX_EXPERTS];
         let mut routed_this_round = 0u64;
+        let mut hits_this_round = 0u64;
 
         for &eid in &accepted_routes[..max_routes] {
             if eid < 0 || (eid as u32) >= num_experts {
@@ -172,6 +204,7 @@ impl ExpertResidencyTracker {
             if slot >= 0 {
                 st.stats.vram_hits += 1;
                 st.stats.decode_vram_hits += 1;
+                hits_this_round += 1;
                 let su = slot as usize;
                 if st.slot_was_promoted[su] != 0 {
                     st.slot_hits_since_promo[su] = st.slot_hits_since_promo[su].saturating_add(1);
@@ -185,10 +218,26 @@ impl ExpertResidencyTracker {
             return Ok(());
         }
         st.step_count += 1;
+        if st.is_cold_seeded
+            && st.step_count >= 32
+            && st.stats.decode_routed > 0
+            && (st.stats.decode_vram_hits as f64) / (st.stats.decode_routed as f64)
+                >= COLD_START_WARM_HIT_THRESHOLD
+        {
+            st.is_cold_seeded = false;
+        }
         if st.step_count.is_multiple_of(halve_interval) {
             for f in &mut st.freq {
                 *f >>= 1;
             }
+        }
+        self.recent_decode_routed += routed_this_round;
+        self.recent_decode_hits += hits_this_round;
+        let recent_window_cap =
+            64u64 * u64::from(self.cfg.num_layers.max(1)) * (top_k.max(1) as u64);
+        if self.recent_decode_routed >= recent_window_cap {
+            self.recent_decode_routed >>= 1;
+            self.recent_decode_hits >>= 1;
         }
         self.lifetime_total_routed += routed_this_round;
         self.maybe_halve_lifetime_hits(top_k as u32);
@@ -436,6 +485,47 @@ impl ExpertResidencyTracker {
         st.sketch_count = 0;
         st.clear_prefill_window();
         Ok(())
+    }
+
+    /// Returns `true` if any layer is still running on an unpersisted cold-start heuristic seed.
+    #[must_use]
+    pub fn has_cold_seeded_layers(&self) -> bool {
+        self.layers.iter().any(|st| st.is_cold_seeded)
+    }
+
+    /// Trailing exponentially-decayed decode VRAM hit rate in `[0.0, 1.0]` (`0.0` before decode).
+    #[must_use]
+    pub fn recent_decode_hit_rate(&self) -> f64 {
+        if self.recent_decode_routed > 0 {
+            (self.recent_decode_hits as f64) / (self.recent_decode_routed as f64)
+        } else {
+            0.0
+        }
+    }
+
+    /// Returns `true` while cold-seeded layers are still below the warmed hit-rate threshold.
+    #[must_use]
+    pub fn is_cold_warmup(&self) -> bool {
+        self.has_cold_seeded_layers()
+            && (self.recent_decode_routed == 0
+                || self.recent_decode_hit_rate() < COLD_START_WARM_HIT_THRESHOLD)
+    }
+
+    /// Computes the per-round global EPLB swap cap: bursts to `8` (`< 55%` hit) or `4` (`< 65%`
+    /// hit) during cold start or severe domain shift, and tapers back to `steady_max` once warmed.
+    #[must_use]
+    pub fn adaptive_round_swap_budget(&self, steady_max: u32) -> u32 {
+        if steady_max == 0 || self.recent_decode_routed == 0 {
+            return steady_max;
+        }
+        let hit_rate = self.recent_decode_hit_rate();
+        if hit_rate < COLD_START_DEEP_HIT_THRESHOLD {
+            steady_max.max(COLD_START_DEEP_ROUND_SWAPS)
+        } else if hit_rate < COLD_START_WARM_HIT_THRESHOLD {
+            steady_max.max(COLD_START_WARM_ROUND_SWAPS)
+        } else {
+            steady_max
+        }
     }
 
     /// Number of swaps already scheduled during `step_id`.

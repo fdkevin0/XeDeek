@@ -56,7 +56,7 @@ pub(crate) fn seed_layer_hot_order(
             .total_cmp(&scores[a as usize])
             .then(a.cmp(&b))
     });
-    residency.init_hot_order(layer as u32, &order)?;
+    residency.init_heuristic_hot_order(layer as u32, &order)?;
     Ok(())
 }
 

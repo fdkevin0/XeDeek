@@ -35,6 +35,7 @@ pub(crate) struct LayerState {
     pub prefill_prior_tokens: u32,
     pub step_count: u64,
     pub last_rebalance_step: u64,
+    pub is_cold_seeded: bool,
     pub stats: LayerResidencyStats,
 }
 
@@ -69,6 +70,7 @@ impl LayerState {
             prefill_prior_tokens: 0,
             step_count: 0,
             last_rebalance_step: 0,
+            is_cold_seeded: false,
             stats: LayerResidencyStats::default(),
         }
     }
@@ -155,6 +157,25 @@ fn passes_hysteresis(cfg: &ExpertResidencyConfig, cold_freq: u16, hot_freq: u16)
     let min_required =
         ((cfg.hysteresis_ratio * f32::from(hot_freq)) as u32).saturating_add(cfg.min_freq_margin);
     cold_freq > hot_freq && u32::from(cold_freq) >= min_required
+}
+
+#[inline]
+#[must_use]
+fn passes_hysteresis_for_layer(
+    cfg: &ExpertResidencyConfig,
+    st: &LayerState,
+    mode: SwapMode,
+    cold_freq: u16,
+    hot_freq: u16,
+) -> bool {
+    // On unpersisted heuristic-seeded layers, hot slots with `hot_freq == 0` have zero observed
+    // prefill or decode hits; allow prompt-active cold experts (>= 2 blocks, or >= 1 on very
+    // short <= 2-block prompts) to replace them without waiting for `min_freq_margin`.
+    if mode == SwapMode::PrefillWindow && st.is_cold_seeded && hot_freq == 0 {
+        let min_blocks = if st.prefill_window_blocks <= 2 { 1 } else { 2 };
+        return cold_freq >= min_blocks;
+    }
+    passes_hysteresis(cfg, cold_freq, hot_freq)
 }
 
 fn for_each_candidate(
@@ -247,6 +268,7 @@ pub(crate) fn select_swaps_from_scratch(
     cfg: &ExpertResidencyConfig,
     layer_idx: u32,
     st: &LayerState,
+    mode: SwapMode,
     max_swaps: usize,
     scratch: &mut SwapScratch,
     out_swaps: &mut Vec<SwapDecision>,
@@ -272,7 +294,7 @@ pub(crate) fn select_swaps_from_scratch(
     });
 
     for (cold, hot) in cold_scratch[..limit].iter().zip(&hot_scratch[..limit]) {
-        if !passes_hysteresis(cfg, cold.freq, hot.freq) {
+        if !passes_hysteresis_for_layer(cfg, st, mode, cold.freq, hot.freq) {
             break;
         }
         out_swaps.push(SwapDecision {
@@ -304,7 +326,7 @@ pub(crate) fn emit_swaps(
         |c| scratch.cold.push(c),
         |h| scratch.hot.push(h),
     );
-    select_swaps_from_scratch(cfg, layer_idx, st, max_swaps, scratch, out_swaps);
+    select_swaps_from_scratch(cfg, layer_idx, st, mode, max_swaps, scratch, out_swaps);
 }
 
 #[must_use]
@@ -326,5 +348,5 @@ pub(crate) fn layer_has_swap_candidate(
             any_hot = true;
         },
     );
-    any_hot && max_cold > 0 && passes_hysteresis(cfg, max_cold, min_hot)
+    any_hot && max_cold > 0 && passes_hysteresis_for_layer(cfg, st, mode, max_cold, min_hot)
 }
