@@ -96,7 +96,7 @@ jobs:
           cat "dist/${PKG_NAME}.tar.gz.sha256"
 
       - name: Upload linux-x86_64 artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-linux-x86_64
           path: |
@@ -182,7 +182,7 @@ jobs:
           cat "dist/${PROV_NAME}"
 
       - name: Upload kernel pack artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-kernels-${{ matrix.arch }}
           path: |
@@ -204,7 +204,7 @@ jobs:
       contents: write
     steps:
       - name: Download all release artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: release-assets
           merge-multiple: true
