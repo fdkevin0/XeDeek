@@ -300,8 +300,10 @@ pub struct ModelConfig {
     pub gdn_conv_k: u32,
     /// Partial RoPE dimension (`0` = full `head_dim`).
     pub partial_rotary_dim: u32,
-    /// Attention output gate activation.
+    /// Full-attention output gate activation.
     pub attn_gate_type: AttnGateType,
+    /// GDN (`linear_attn`) output gate activation (`None` falls back to `attn_gate_type`).
+    pub gdn_gate_type: AttnGateType,
     /// QSA indexer head count.
     pub qsa_indexer_heads: u32,
     /// QSA indexer head dimension.
@@ -375,6 +377,7 @@ impl Default for ModelConfig {
             gdn_conv_k: 0,
             partial_rotary_dim: 0,
             attn_gate_type: AttnGateType::None,
+            gdn_gate_type: AttnGateType::None,
             qsa_indexer_heads: 0,
             qsa_indexer_head_dim: 0,
             qsa_compress: 0,
@@ -395,6 +398,16 @@ impl ModelConfig {
     #[must_use]
     pub const fn model_family(&self) -> ModelFamily {
         self.family
+    }
+
+    /// Returns the effective GDN (`linear_attn`) output gate activation, falling back to
+    /// `attn_gate_type` when `gdn_gate_type` is unset (`AttnGateType::None`).
+    #[must_use]
+    pub const fn effective_gdn_gate_type(&self) -> AttnGateType {
+        match self.gdn_gate_type {
+            AttnGateType::None => self.attn_gate_type,
+            other => other,
+        }
     }
 
     /// Query projection width `num_attention_heads * head_dim`.

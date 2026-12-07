@@ -565,6 +565,7 @@ fn run_pre_moe_attn_or_gdn(
         model.config.rms_norm_eps,
     );
     let gate_type = model.config.attn_gate_type;
+    let gdn_gate_type = model.config.effective_gdn_gate_type();
     let a_post = if dl.attn_dhc.active {
         model.ws.hc_post.addr
     } else {
@@ -601,7 +602,7 @@ fn run_pre_moe_attn_or_gdn(
         };
         let rec_state_addr = model.layer_gdn_rec_addr(layer, 0);
         let list = model.runtime.compute()?;
-        let has_z = dl.gdn_z_w.addr != 0 && gate_type != AttnGateType::None;
+        let has_z = dl.gdn_z_w.addr != 0 && gdn_gate_type != AttnGateType::None;
         list.set_profile_tag(OP_TAG_GDN_QKV_Z);
         dispatch_gdn_qkv_z(
             &model.catalog,
@@ -687,7 +688,7 @@ fn run_pre_moe_attn_or_gdn(
                     gdn_vh as i32,
                     eps,
                     q_scale,
-                    gate_type,
+                    gdn_gate_type,
                     None,
                     &[],
                 )?;
@@ -710,7 +711,7 @@ fn run_pre_moe_attn_or_gdn(
                     gdn_vh as i32,
                     eps,
                     q_scale,
-                    gate_type,
+                    gdn_gate_type,
                     None,
                     &[],
                 )?;
@@ -733,7 +734,7 @@ fn run_pre_moe_attn_or_gdn(
                     gdn_vh as i32,
                     eps,
                     q_scale,
-                    gate_type,
+                    gdn_gate_type,
                 )?;
             }
             _ => {
@@ -753,7 +754,7 @@ fn run_pre_moe_attn_or_gdn(
                     gdn_vh as i32,
                     eps,
                     q_scale,
-                    gate_type,
+                    gdn_gate_type,
                     None,
                     &[],
                 )?;

@@ -539,6 +539,21 @@ fn parse_flash_next_manifest(
     }
     let hc_count = 4;
 
+    let mtype_lower = tcfg
+        .get("model_type")
+        .or_else(|| hf_cfg.get("model_type"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    // Qwen3.5 / Qwen3-Next GDN (`RMSNormGated`) gates output with SiLU (`Swish`) while
+    // full-attention uses `Sigmoid`; Qwen4 / Flash-Next uses `Sigmoid` for both.
+    let gdn_gate_type =
+        if mtype_lower.starts_with("qwen3_5") || mtype_lower.starts_with("qwen3_next") {
+            AttnGateType::Swish
+        } else {
+            AttnGateType::Sigmoid
+        };
+
     let mut cfg = ModelConfig {
         family: ModelFamily::FlashNextMoe,
         num_hidden_layers: n_layers,
@@ -567,6 +582,7 @@ fn parse_flash_next_manifest(
         gdn_conv_k,
         partial_rotary_dim,
         attn_gate_type: AttnGateType::Sigmoid,
+        gdn_gate_type,
         qsa_indexer_heads,
         qsa_indexer_head_dim: opt_u32(tcfg, "indexer_head_dim").unwrap_or(128),
         qsa_compress: opt_u32(tcfg, "indexer_compress_ratio").unwrap_or(4),
@@ -874,6 +890,7 @@ fn parse_qwen38_dense_manifest(
         gdn_conv_k: opt_u32(tcfg, "linear_conv_kernel_dim").unwrap_or(4),
         partial_rotary_dim,
         attn_gate_type: AttnGateType::Sigmoid,
+        gdn_gate_type: AttnGateType::Swish,
         ..ModelConfig::default()
     };
     cfg.validate()?;

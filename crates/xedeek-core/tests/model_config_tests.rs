@@ -119,6 +119,7 @@ fn v3_moe_v4_inkling_v5_qwen38_presets_and_role_ids() {
     assert_eq!(c27.gdn_qkv_dim(), 10_240);
     assert_eq!(c27.gdn_v_dim(), 6144);
     assert_eq!(c27.attn_gate_type, AttnGateType::Swish);
+    assert_eq!(c27.effective_gdn_gate_type(), AttnGateType::Swish);
 
     let cfn = ModelConfig::qwen38_flash_next();
     cfn.validate().unwrap();
@@ -127,6 +128,16 @@ fn v3_moe_v4_inkling_v5_qwen38_presets_and_role_ids() {
     assert_eq!(cfn.num_experts_per_tok, 10);
     assert_eq!(cfn.num_full_attn_layers(), 12);
     assert_eq!(cfn.attn_gate_type, AttnGateType::Sigmoid);
+    assert_eq!(cfn.effective_gdn_gate_type(), AttnGateType::Sigmoid);
+
+    let mut fallback_cfg = ModelConfig::qwen4_35b_a3b();
+    fallback_cfg.gdn_gate_type = AttnGateType::None;
+    assert_eq!(
+        fallback_cfg.effective_gdn_gate_type(),
+        AttnGateType::Sigmoid
+    );
+    fallback_cfg.gdn_gate_type = AttnGateType::Swish;
+    assert_eq!(fallback_cfg.effective_gdn_gate_type(), AttnGateType::Swish);
 
     assert_eq!(TensorDType::W3A16G64 as u32, 5);
     assert_eq!(TensorDType::Nvfp4G16 as u32, 6);

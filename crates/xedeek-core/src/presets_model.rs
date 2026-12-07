@@ -138,6 +138,7 @@ impl ModelConfig {
             gdn_conv_k: 4,
             partial_rotary_dim: 64,
             attn_gate_type: AttnGateType::Swish,
+            gdn_gate_type: AttnGateType::Swish,
             ..Self::default()
         }
     }
@@ -168,6 +169,7 @@ impl ModelConfig {
             gdn_conv_k: 4,
             partial_rotary_dim: 64,
             attn_gate_type: AttnGateType::Sigmoid,
+            gdn_gate_type: AttnGateType::Sigmoid,
             qsa_indexer_heads: 4,
             qsa_indexer_head_dim: 128,
             qsa_compress: 4,
@@ -209,6 +211,7 @@ impl ModelConfig {
             gdn_conv_k: 4,
             partial_rotary_dim: 64,
             attn_gate_type: AttnGateType::Sigmoid,
+            gdn_gate_type: AttnGateType::Sigmoid,
             qsa_indexer_heads: 4,
             qsa_indexer_head_dim: 128,
             qsa_compress: 4,

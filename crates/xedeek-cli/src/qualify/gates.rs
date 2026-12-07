@@ -382,7 +382,7 @@ pub async fn gate_reasoning(
     );
     let req = ChatCompletionRequest {
         messages: messages_to_json(&spec.messages),
-        max_tokens: spec.max_tokens.unwrap_or(512),
+        max_tokens: spec.max_tokens.unwrap_or(1024),
         temperature: spec.temperature.unwrap_or(0.0),
         tools: None,
         extra_body: Some(extra),

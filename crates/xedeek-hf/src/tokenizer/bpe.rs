@@ -254,13 +254,16 @@ impl BpeTokenizer {
             source,
         })?;
         let val: Value = serde_json::from_slice(&bytes)?;
-        let mut tok = Self::from_json_value(val)?;
-        if let Some(dir) = p.parent() {
-            let (has_thinking, dir_dialect) = detect_dir_template_hints(dir);
-            tok.has_thinking_template = has_thinking;
-            if tok.explicit_dialect == ExplicitTemplateDialect::Auto {
-                tok.explicit_dialect = dir_dialect;
-            }
+        let (has_thinking, template_mentions_think, dir_dialect) = p
+            .parent()
+            .map_or((true, true, ExplicitTemplateDialect::Auto), |dir| {
+                detect_dir_template_hints(dir)
+            });
+        let strip_unused_think = !has_thinking && !template_mentions_think;
+        let mut tok = Self::from_json_value_inner(val, strip_unused_think)?;
+        tok.has_thinking_template = has_thinking;
+        if tok.explicit_dialect == ExplicitTemplateDialect::Auto {
+            tok.explicit_dialect = dir_dialect;
         }
         Ok(tok)
     }
@@ -272,14 +275,21 @@ impl BpeTokenizer {
     }
 
     /// Loads a [`BpeTokenizer`] from a parsed [`serde_json::Value`].
-    pub fn from_json_value(mut val: Value) -> Result<Self, TokenizerError> {
+    pub fn from_json_value(val: Value) -> Result<Self, TokenizerError> {
+        Self::from_json_value_inner(val, false)
+    }
+
+    fn from_json_value_inner(
+        mut val: Value,
+        strip_unused_think: bool,
+    ) -> Result<Self, TokenizerError> {
         let vocab_size = compute_max_vocab_len(&val).max(1);
         let pretok_mode = detect_pretokenizer_mode(&val, vocab_size);
         let explicit_dialect = detect_explicit_dialect(&val);
         let eos_id = detect_eos_id(&val);
         let is_qwen4_tokenizer = detect_qwen4_special_think(&val);
 
-        normalize_minimal_tokenizer_json(&mut val, pretok_mode);
+        normalize_minimal_tokenizer_json(&mut val, pretok_mode, strip_unused_think);
         let serialized = serde_json::to_vec(&val)?;
         let inner = Tokenizer::from_bytes(&serialized).map_err(TokenizerError::Backend)?;
         let vocab_size = vocab_size.max(inner.get_vocab_size(true));
@@ -558,18 +568,21 @@ fn classify_template_str(template: &str) -> ExplicitTemplateDialect {
     }
 }
 
-fn detect_dir_template_hints(dir: &Path) -> (bool, ExplicitTemplateDialect) {
+fn detect_dir_template_hints(dir: &Path) -> (bool, bool, ExplicitTemplateDialect) {
     let mut has_thinking = true;
+    let mut mentions_think = true;
     let mut dialect = ExplicitTemplateDialect::Auto;
 
     let jinja_path = dir.join("chat_template.jinja");
     if let Ok(template) = std::fs::read_to_string(&jinja_path) {
         has_thinking = template.contains("enable_thinking");
+        mentions_think = template.contains("<think>");
         dialect = classify_template_str(&template);
     } else if let Ok(raw) = std::fs::read_to_string(dir.join("tokenizer_config.json")) {
         if let Ok(val) = serde_json::from_str::<Value>(&raw) {
             if let Some(template) = val.get("chat_template").and_then(Value::as_str) {
                 has_thinking = template.contains("enable_thinking");
+                mentions_think = template.contains("<think>");
                 dialect = classify_template_str(template);
             }
         }
@@ -593,5 +606,5 @@ fn detect_dir_template_hints(dir: &Path) -> (bool, ExplicitTemplateDialect) {
         }
     }
 
-    (has_thinking, dialect)
+    (has_thinking, mentions_think, dialect)
 }

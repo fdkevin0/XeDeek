@@ -887,8 +887,10 @@ pub fn load_norm_f32(
     Ok(vals)
 }
 
-/// Loads a float tensor (`BF16`/`F16`/`F32`/`F8_E4M3`) converted to packed IEEE-754 FP16 LE bytes
-/// directly in parallel without allocating an intermediate `Vec<f32>`.
+/// Loads a float tensor (`BF16`/`F16`/`F32`/`F8_E4M3`) — or transparently dequantizes a
+/// pre-quantized AutoRound/GPTQ/compressed-tensors `W4A16_G128` or `NVFP4_G16` linear projection
+/// when `<prefix>.weight` is absent (e.g. `Qwen3.5-35B-A3B` AutoRound `linear_attn.in_proj_{a,b}`)
+/// — converted to packed IEEE-754 FP16 LE bytes.
 ///
 /// # Errors
 ///
@@ -897,6 +899,29 @@ pub fn load_tensor_f16_bytes(
     loader: &SafetensorsLoader,
     key: &str,
 ) -> Result<(Vec<usize>, Vec<u8>), HfError> {
+    if !loader.has(key) {
+        if let Some(prefix) = key.strip_suffix(".weight") {
+            if loader_has_nvfp4(loader, prefix) {
+                let m = load_nvfp4_matrix(loader, prefix)?;
+                let vals =
+                    dequantize_unpack_nvfp4_g16(&m.qw, &m.sc, m.global_scale, m.rows, m.cols)?;
+                let f16_bits = f32_slice_to_f16_bits(&vals);
+                return Ok((
+                    vec![m.rows, m.cols],
+                    cast_slice::<u16, u8>(&f16_bits).to_vec(),
+                ));
+            }
+            if loader_has_prequant(loader, prefix) {
+                let m = load_prequant_matrix(loader, prefix, TensorDType::W4A16G128)?;
+                let vals = dequantize_unpack_w4a16_g128(&m.qw, &m.sc, m.rows, m.cols)?;
+                let f16_bits = f32_slice_to_f16_bits(&vals);
+                return Ok((
+                    vec![m.rows, m.cols],
+                    cast_slice::<u16, u8>(&f16_bits).to_vec(),
+                ));
+            }
+        }
+    }
     let (info, raw) = loader.load_raw_bytes(key)?;
     match info.dtype.as_str() {
         "F16" => {

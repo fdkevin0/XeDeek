@@ -125,6 +125,7 @@ pub fn forward_batch_decode_slots(
         let gdn_vh = model.config.gdn_num_v_heads as usize;
         let gdn_q_scale = 1.0f32 / (model.config.gdn_head_dim as f32).sqrt();
         let gate_type = model.config.attn_gate_type;
+        let gdn_gate_type = model.config.effective_gdn_gate_type();
         let idx_qk_dim =
             ((model.config.qsa_indexer_heads + 1) * model.config.qsa_indexer_head_dim) as usize;
         let ple_layer = model.config.ple_layer as usize;
@@ -191,7 +192,7 @@ pub fn forward_batch_decode_slots(
             }
 
             if dl.is_gdn {
-                let has_z = dl.gdn_z_w.addr != 0 && gate_type != AttnGateType::None;
+                let has_z = dl.gdn_z_w.addr != 0 && gdn_gate_type != AttnGateType::None;
                 let mut conv_states = [0u64; MAX_FLASH_NEXT_BATCH_SIZE];
                 let mut rec_states = [0u64; MAX_FLASH_NEXT_BATCH_SIZE];
                 for (bi, inp) in slots.iter().enumerate() {
@@ -268,7 +269,7 @@ pub fn forward_batch_decode_slots(
                         gdn_vh as i32,
                         eps,
                         gdn_q_scale,
-                        gate_type,
+                        gdn_gate_type,
                         None,
                         &[],
                     )?;
