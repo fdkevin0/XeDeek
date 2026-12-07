@@ -114,6 +114,8 @@ pub enum Command {
     /// Send a chat prompt to the currently loaded model via the daemon HTTP API.
     #[command(visible_alias = "run")]
     Chat(ChatArgs),
+    /// Launch the interactive terminal workbench (streaming chat, live telemetry, parameters, models).
+    Tui(TuiArgs),
     /// Diagnose environment health, roofline baselines, and auto-tune CPU/GPU dispatch + VRAM cap.
     Doctor(DoctorArgs),
     /// Run a direct engine benchmark (`xedeek bench <model>`) or online concurrency benchmark (`xedeek bench serve`).
@@ -278,6 +280,17 @@ pub struct UnloadArgs {
 pub struct ChatArgs {
     /// Prompt text (if omitted and stdin is piped, reads from stdin).
     pub prompt: Option<String>,
+}
+
+/// Arguments for `xedeek tui [--base-url <URL>] [--model <NAME>]`.
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct TuiArgs {
+    /// Optional OpenAI server base URL override (defaults to daemon.json `http://<host>:<port>`).
+    #[arg(long)]
+    pub base_url: Option<String>,
+    /// Optional initial model ID override (switches active model or targets this model in requests).
+    #[arg(long)]
+    pub model: Option<String>,
 }
 
 /// Subcommands under `xedeek bench`.

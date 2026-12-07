@@ -23,6 +23,12 @@ async-trait = "0.1"
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 bytemuck = { version = "1", default-features = false, features = ["derive"] }
 bytes = "1"
+crossterm = { version = "0.28", default-features = false, features = [
+  "bracketed-paste",
+  "event-stream",
+  "events",
+] }
+futures-util = { version = "0.3", default-features = false }
 half = { version = "2", default-features = false, features = [
   "std",
   "bytemuck",
@@ -34,6 +40,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 io-uring = { version = "0.7", default-features = false }
 llguidance = { version = "1.9", default-features = false, features = ["ahash"] }
 proptest = "1"
+pulldown-cmark = { version = "0.13", default-features = false }
 rand = { version = "0.9", default-features = false, features = [
   "std",
   "std_rng",
@@ -42,6 +49,9 @@ rand = { version = "0.9", default-features = false, features = [
 rand_chacha = { version = "0.9", default-features = false, features = [
   "std",
   "os_rng",
+] }
+ratatui = { version = "0.29", default-features = false, features = [
+  "crossterm",
 ] }
 rayon = "1"
 schemars = "1"
@@ -57,6 +67,7 @@ tokio = { version = "1", default-features = false }
 tokio-util = { version = "0.7", default-features = false }
 toktrie = { version = "1.9", default-features = false }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
+unicode-width = "0.2"
 rustls = { version = "0.23", default-features = false, features = [
   "aws-lc-rs",
   "std",

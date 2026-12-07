@@ -123,13 +123,6 @@ pub fn format_pull_report(report: &PullReport) -> String {
 /// Returns an error if the alias/config is invalid, remote download fails, or registry saving
 /// fails.
 pub fn run_pull(args: &PullArgs, xdg: &XdgPaths) -> Result<PullReport> {
-    let model_name = resolve_pull_model_name(&args.repo_id, args.name.as_deref())?;
-    let daemon_cfg_path = xdg.daemon_config_path();
-    let daemon_cfg = DaemonConfig::load_or_default(&daemon_cfg_path)
-        .with_context(|| format!("failed to load {}", daemon_cfg_path.display()))?;
-    let models_dir = daemon_cfg.effective_models_dir(xdg);
-    let dest_dir = models_dir.join(&model_name);
-
     let progress_cb = Arc::new(|p: &RepoDownloadProgress| {
         let status = if p.skipped { "skipped" } else { "downloaded" };
         let mib = (p.bytes as f64) / (1024.0 * 1024.0);
@@ -138,6 +131,21 @@ pub fn run_pull(args: &PullArgs, xdg: &XdgPaths) -> Result<PullReport> {
             p.file_index, p.total_files, status, p.filename
         );
     });
+    run_pull_with_progress(args, xdg, Some(progress_cb))
+}
+
+/// Executes the `xedeek pull` workflow with a caller-supplied progress callback (e.g. for TUI).
+pub(crate) fn run_pull_with_progress(
+    args: &PullArgs,
+    xdg: &XdgPaths,
+    progress_cb: Option<xedeek_hf::RepoProgressCallback>,
+) -> Result<PullReport> {
+    let model_name = resolve_pull_model_name(&args.repo_id, args.name.as_deref())?;
+    let daemon_cfg_path = xdg.daemon_config_path();
+    let daemon_cfg = DaemonConfig::load_or_default(&daemon_cfg_path)
+        .with_context(|| format!("failed to load {}", daemon_cfg_path.display()))?;
+    let models_dir = daemon_cfg.effective_models_dir(xdg);
+    let dest_dir = models_dir.join(&model_name);
 
     let client = HfClient::new(
         format!("xedeek/{}", env!("CARGO_PKG_VERSION")),
@@ -148,7 +156,7 @@ pub fn run_pull(args: &PullArgs, xdg: &XdgPaths) -> Result<PullReport> {
         skip_existing: !args.force,
         hf_endpoint: args.hf_endpoint.clone(),
         modelscope: args.modelscope,
-        progress_cb: Some(progress_cb),
+        progress_cb,
     };
     let dl = client
         .download_repo(&args.repo_id, &dest_dir, &download_opts)

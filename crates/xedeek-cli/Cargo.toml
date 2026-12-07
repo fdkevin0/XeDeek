@@ -16,11 +16,15 @@ anyhow = "1"
 async-trait.workspace = true
 bytes.workspace = true
 clap = { version = "4", features = ["derive"] }
+crossterm.workspace = true
+futures-util.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+pulldown-cmark.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
+ratatui.workspace = true
 sd-notify = "0.4"
 serde.workspace = true
 serde_json.workspace = true
@@ -38,6 +42,7 @@ tokio = { workspace = true, features = [
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+unicode-width.workspace = true
 xedeek-core.workspace = true
 xedeek-cpu-moe.workspace = true
 xedeek-engine.workspace = true
