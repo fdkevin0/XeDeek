@@ -9,8 +9,8 @@ description = "Thin, safe Level Zero FFI and offline .zebin loader for Intel Arc
 
 [dependencies]
 hex.workspace = true
-libloading = "0.8"
-object = { version = "0.36", default-features = false, features = [
+libloading = "0.9"
+object = { version = "0.41", default-features = false, features = [
   "read_core",
   "elf",
 ] }
