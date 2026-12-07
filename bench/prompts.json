@@ -72,7 +72,7 @@
       "id": "reasoning_math",
       "category": "reasoning",
       "temperature": 0.0,
-      "max_tokens": 512,
+      "max_tokens": 1024,
       "expected_answer": "955",
       "messages": [
         {

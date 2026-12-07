@@ -313,6 +313,7 @@ pub(crate) fn run_layer_pre_moe_slot(
     let gdn_vh = model.config.gdn_num_v_heads as i32;
     let gdn_q_scale = 1.0f32 / (model.config.gdn_head_dim as f32).sqrt();
     let gate_type = model.config.attn_gate_type;
+    let gdn_gate_type = model.config.effective_gdn_gate_type();
     let idx_qk_dim =
         ((model.config.qsa_indexer_heads + 1) * model.config.qsa_indexer_head_dim) as i32;
     let ple_layer = model.config.ple_layer as usize;
@@ -378,7 +379,7 @@ pub(crate) fn run_layer_pre_moe_slot(
         let conv_state = model.layer_gdn_conv_slot(l, slot).addr;
         let rec_state = model.layer_gdn_rec_addr(l, slot);
         let list = model.runtime.compute()?;
-        let has_z = dl.gdn_z_w.addr != 0 && gate_type != AttnGateType::None;
+        let has_z = dl.gdn_z_w.addr != 0 && gdn_gate_type != AttnGateType::None;
         dispatch_gdn_qkv_z(
             &model.catalog,
             list,
@@ -436,7 +437,7 @@ pub(crate) fn run_layer_pre_moe_slot(
                 gdn_vh,
                 eps,
                 gdn_q_scale,
-                gate_type,
+                gdn_gate_type,
             )?;
         } else {
             xedeek_l0::GdnKernels::new(&model.catalog).gdn_recurrent_step(
@@ -455,7 +456,7 @@ pub(crate) fn run_layer_pre_moe_slot(
                 gdn_vh,
                 eps,
                 gdn_q_scale,
-                gate_type,
+                gdn_gate_type,
                 None,
                 &[],
             )?;

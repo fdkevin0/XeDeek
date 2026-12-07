@@ -377,7 +377,11 @@ pub fn build_needle_haystack(
         });
     }
 
-    let overhead_tokens = 128 + needles.len() * 20;
+    // Reserve chat-template wrapper, needle records, Turn-1/Turn-2 completion tokens,
+    // and cross-tokenizer BPE variance (~8%, clamped to 256..=1536) so `--needle-ctx N`
+    // stays safely under `--max-ctx N` on both Turn 1 and Turn 2.
+    let headroom = (target_ctx / 12).clamp(256, 1536);
+    let overhead_tokens = 128 + needles.len() * 24 + headroom;
     let filler_budget = (approx_tok_per_sent * 4).max(target_ctx.saturating_sub(overhead_tokens));
     let total_sentences = (needles.len() + 2).max(filler_budget / approx_tok_per_sent);
 
@@ -484,5 +488,18 @@ mod tests {
         assert!(doc1.contains(&n1[0].passkey));
         assert!(doc1.contains(&n1[2].passkey));
         assert!(doc1.starts_with("[DOCUMENT-RUN tag-a | TARGET-CTX 2048]\n"));
+
+        let (doc16k, n16k) =
+            build_needle_haystack(&panel.needle_config, 16_384, "tag-16k").expect("build 16k");
+        assert_eq!(n16k.len(), 3);
+        let body_lines = doc16k.lines().count() - 1;
+        assert!(
+            body_lines <= 580,
+            "16K haystack should leave Turn-1/Turn-2 + BPE headroom (got {body_lines} lines)"
+        );
+        assert!(
+            body_lines >= 540,
+            "16K haystack should remain genuinely long-context (got {body_lines} lines)"
+        );
     }
 }

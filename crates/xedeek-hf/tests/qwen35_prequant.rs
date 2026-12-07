@@ -155,6 +155,18 @@ fn load_tensor_f16_bytes_dequantizes_prequant_autoround_in_proj_ab_and_skips_non
     assert_eq!(manifest.family, ModelFamily::FlashNextMoe);
     assert_eq!(manifest.layer_prefix, "model.language_model.layers.");
     assert_eq!(manifest.config.qsa_indexer_heads, 0);
+    assert_eq!(
+        manifest.config.attn_gate_type,
+        xedeek_core::AttnGateType::Sigmoid
+    );
+    assert_eq!(
+        manifest.config.gdn_gate_type,
+        xedeek_core::AttnGateType::Swish
+    );
+    assert_eq!(
+        manifest.config.effective_gdn_gate_type(),
+        xedeek_core::AttnGateType::Swish
+    );
     assert!(manifest.layer_dhc[0].is_none());
     assert!(manifest.final_dhc.is_none());
     assert!(!dir_has_embedded_mtp(dir.path()));
