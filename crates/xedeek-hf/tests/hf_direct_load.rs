@@ -13,10 +13,10 @@ use xedeek_hf::{
     dir_has_embedded_mtp, dir_has_vision_weights, inspect_hf_dir, inspect_hf_draft_dir,
     load_deinterleaved_q_gate, load_dspark_mtp_weights, load_dynamic_hc, load_fused_gate_up,
     load_fused_qkv, load_inkling_experts_layer, load_inkling_f32, load_linear,
-    load_moe_experts_layer, load_norm_f32, load_ple_meta, load_ple_proj, pack_f32_linear,
-    pack_ple_ram_table, write_safetensors, HfDraftFamily, HfPleDtype, HfPleMeta, HfPleShardSpan,
-    MoeQuantMode, PackedExpertBank, PleRamQuant, SafetensorsLoader, SafetensorsOutputTensor,
-    EXPECTED_MTP_TENSORS, MTP_TENSORS_FILENAME,
+    load_moe_experts_layer, load_norm_f32, load_ple_meta, load_ple_proj, load_tensor_f16_bytes,
+    pack_f32_linear, pack_ple_ram_table, write_safetensors, HfDraftFamily, HfPleDtype, HfPleMeta,
+    HfPleShardSpan, MoeQuantMode, PackedExpertBank, PleRamQuant, SafetensorsLoader,
+    SafetensorsOutputTensor, EXPECTED_MTP_TENSORS, MTP_TENSORS_FILENAME,
 };
 
 fn f32_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
@@ -1113,4 +1113,426 @@ fn inspect_dflash2_supports_8_aux_layers_and_rope_parameters_theta() {
     );
     fs::write(dir.path().join("config.json"), bad_cfg).expect("write bad config");
     assert!(xedeek_hf::inspect_hf_draft_dir(dir.path()).is_err());
+}
+
+fn fp8_one_byte() -> u8 {
+    // IEEE FP8 E4M3FN encoding of +1.0 (sign=0, exp=7, mant=0 -> 0x38).
+    0x38
+}
+
+fn le_f16_to_f32(bytes: &[u8], idx: usize) -> f32 {
+    let bits = u16::from_le_bytes([bytes[idx * 2], bytes[idx * 2 + 1]]);
+    half::f16::from_bits(bits).to_f32()
+}
+
+fn autoround_sym_w4_entries(
+    prefix: &str,
+    out_rows: usize,
+    in_cols: usize,
+    nibble: u32,
+    scale_f32: f32,
+) -> Vec<(String, &'static str, Vec<usize>, Vec<u8>)> {
+    let packed_k = in_cols / 8;
+    let packed_word = nibble * 0x1111_1111u32;
+    let qw_bytes: Vec<u8> = vec![packed_word; packed_k * out_rows]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let num_groups = in_cols / 128;
+    let sc_bits = half::f16::from_f32(scale_f32).to_bits();
+    let sc_bytes: Vec<u8> = vec![sc_bits; num_groups * out_rows]
+        .iter()
+        .flat_map(|s| s.to_le_bytes())
+        .collect();
+    let qz_bytes: Vec<u8> = vec![0x7777_7777u32; num_groups * (out_rows / 8)]
+        .iter()
+        .flat_map(|z| z.to_le_bytes())
+        .collect();
+    vec![
+        st_entry(
+            format!("{prefix}.qweight"),
+            "I32",
+            vec![packed_k, out_rows],
+            qw_bytes,
+        ),
+        st_entry(
+            format!("{prefix}.scales"),
+            "F16",
+            vec![num_groups, out_rows],
+            sc_bytes,
+        ),
+        st_entry(
+            format!("{prefix}.qzeros"),
+            "I32",
+            vec![num_groups, out_rows / 8],
+            qz_bytes,
+        ),
+    ]
+}
+
+#[test]
+fn load_tensor_f16_bytes_applies_fp8_weight_scale_inv_and_scalar_scale() {
+    let dir = TempDir::new().expect("tempdir");
+    // 2x4 FP8 matrix of +1.0 with 1x2 block scales [0.5, 2.0] (2x2 blocks),
+    // plus a 2x2 FP8 matrix of +1.0 with scalar weight_scale [0.25].
+    let entries = vec![
+        st_entry(
+            "model.layers.0.mlp.gate.weight",
+            "F8_E4M3",
+            vec![2, 4],
+            vec![fp8_one_byte(); 8],
+        ),
+        st_entry(
+            "model.layers.0.mlp.gate.weight_scale_inv",
+            "F32",
+            vec![1, 2],
+            f32_to_le_bytes(&[0.5, 2.0]),
+        ),
+        st_entry(
+            "model.layers.0.linear_attn.in_proj_a.weight",
+            "F8_E4M3",
+            vec![2, 2],
+            vec![fp8_one_byte(); 4],
+        ),
+        st_entry(
+            "model.layers.0.linear_attn.in_proj_a.weight_scale",
+            "F32",
+            vec![1],
+            f32_to_le_bytes(&[0.25]),
+        ),
+    ];
+    write_st(&dir.path().join("model.safetensors"), &entries);
+    let loader = SafetensorsLoader::open(dir.path()).expect("open");
+
+    let (gate_sh, gate_f16) =
+        load_tensor_f16_bytes(&loader, "model.layers.0.mlp.gate.weight").expect("gate f16");
+    assert_eq!(gate_sh, vec![2, 4]);
+    assert!((le_f16_to_f32(&gate_f16, 0) - 0.5).abs() < 1e-3);
+    assert!((le_f16_to_f32(&gate_f16, 1) - 0.5).abs() < 1e-3);
+    assert!((le_f16_to_f32(&gate_f16, 2) - 2.0).abs() < 1e-3);
+    assert!((le_f16_to_f32(&gate_f16, 3) - 2.0).abs() < 1e-3);
+    assert!((le_f16_to_f32(&gate_f16, 4) - 0.5).abs() < 1e-3);
+    assert!((le_f16_to_f32(&gate_f16, 7) - 2.0).abs() < 1e-3);
+
+    let (a_sh, a_f16) =
+        load_tensor_f16_bytes(&loader, "model.layers.0.linear_attn.in_proj_a.weight")
+            .expect("in_proj_a f16");
+    assert_eq!(a_sh, vec![2, 2]);
+    assert!((le_f16_to_f32(&a_f16, 0) - 0.25).abs() < 1e-3);
+    assert!((le_f16_to_f32(&a_f16, 3) - 0.25).abs() < 1e-3);
+}
+
+#[test]
+fn dhc_and_ple_support_fp8_scales_and_prequant_autoround() {
+    // 1. Blockwise FP8 DHC (lr=128, hc_h=512) + FP8 PLE key/value projections.
+    let fp8_dir = TempDir::new().expect("fp8 tempdir");
+    let fp8_entries = vec![
+        st_entry(
+            "hc.input_mix_weight_down.weight",
+            "F8_E4M3",
+            vec![128, 512],
+            vec![fp8_one_byte(); 128 * 512],
+        ),
+        st_entry(
+            "hc.input_mix_weight_down.weight_scale_inv",
+            "F32",
+            vec![1, 4],
+            f32_to_le_bytes(&[0.5, 0.5, 0.5, 0.5]),
+        ),
+        st_entry(
+            "hc.input_mix_weight_up.weight",
+            "F8_E4M3",
+            vec![512, 128],
+            vec![fp8_one_byte(); 512 * 128],
+        ),
+        st_entry(
+            "hc.input_mix_weight_up.weight_scale_inv",
+            "F32",
+            vec![4, 1],
+            f32_to_le_bytes(&[0.25, 0.25, 0.25, 0.25]),
+        ),
+        st_entry(
+            "hc.block_inject_weight.weight",
+            "F8_E4M3",
+            vec![4, 512],
+            vec![fp8_one_byte(); 4 * 512],
+        ),
+        st_entry(
+            "hc.block_inject_weight.weight_scale",
+            "F32",
+            vec![1],
+            f32_to_le_bytes(&[0.75]),
+        ),
+        st_entry(
+            "model.layers.1.ple.key_proj.weight",
+            "F8_E4M3",
+            vec![512, 128],
+            vec![fp8_one_byte(); 512 * 128],
+        ),
+        st_entry(
+            "model.layers.1.ple.key_proj.weight_scale_inv",
+            "F32",
+            vec![4, 1],
+            f32_to_le_bytes(&[0.5, 0.5, 0.5, 0.5]),
+        ),
+        st_entry(
+            "model.layers.1.ple.value_proj.weight",
+            "F8_E4M3",
+            vec![128, 128],
+            vec![fp8_one_byte(); 128 * 128],
+        ),
+        st_entry(
+            "model.layers.1.ple.value_proj.weight_scale_inv",
+            "F32",
+            vec![1, 1],
+            f32_to_le_bytes(&[0.25]),
+        ),
+    ];
+    write_st(&fp8_dir.path().join("model.safetensors"), &fp8_entries);
+    let fp8_loader = SafetensorsLoader::open(fp8_dir.path()).expect("open fp8");
+
+    let dhc_fp8 = load_dynamic_hc(&fp8_loader, "hc", false, true).expect("fp8 dhc");
+    assert_eq!(dhc_fp8.dtype, TensorDType::W4A16G128);
+    assert_eq!(dhc_fp8.lowrank, 128);
+    assert_eq!(dhc_fp8.up_k_pad, 128);
+    let down_deq = dequantize_unpack_w4a16_g128(
+        bytemuck::cast_slice(&dhc_fp8.down_qw),
+        bytemuck::cast_slice(&dhc_fp8.down_sc),
+        128,
+        512,
+    )
+    .expect("deq dhc down");
+    assert!((down_deq[0] - 0.5).abs() < 0.05);
+    let inj_bytes = dhc_fp8.inject_f16.expect("inject_f16");
+    assert!((le_f16_to_f32(&inj_bytes, 0) - 0.75).abs() < 1e-3);
+
+    let ple_fp8 = load_ple_proj(&fp8_loader, "model.layers.", 1, false).expect("fp8 ple");
+    let ple_key_deq = dequantize_unpack_w4a16_g128(
+        bytemuck::cast_slice(&ple_fp8.key_qw),
+        bytemuck::cast_slice(&ple_fp8.key_sc),
+        512,
+        128,
+    )
+    .expect("deq ple key");
+    assert!((ple_key_deq[0] - 0.5).abs() < 0.05);
+
+    // 2. Pre-quantized AutoRound DHC + PLE projections: discovery + lossless repack.
+    let ar_dir = TempDir::new().expect("ar tempdir");
+    let cfg = r#"{
+        "model_type": "qwen3_next",
+        "num_hidden_layers": 2,
+        "hidden_size": 128,
+        "num_attention_heads": 1,
+        "num_key_value_heads": 1,
+        "head_dim": 128,
+        "vocab_size": 256,
+        "num_experts": 4,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 128,
+        "linear_num_key_heads": 1,
+        "linear_num_value_heads": 2,
+        "linear_value_head_dim": 128,
+        "hc_count": 4,
+        "hc_lowrank": 128,
+        "ple_layer_ids": [2],
+        "ngram_size": 3,
+        "heads_per_ngram": 8,
+        "ple_embed_dim": 128,
+        "quantization_config": {
+            "quant_method": "auto-round",
+            "bits": 4,
+            "group_size": 128,
+            "sym": true
+        }
+    }"#;
+    fs::write(ar_dir.path().join("config.json"), cfg).expect("write ar config");
+    let mut ar_entries = Vec::new();
+    ar_entries.extend(autoround_sym_w4_entries(
+        "model.layers.0.attn_hyper_connection.input_mix_weight_down",
+        128,
+        512,
+        10, // (10 - 8) * 0.25 = +0.5
+        0.25,
+    ));
+    ar_entries.extend(autoround_sym_w4_entries(
+        "model.layers.0.attn_hyper_connection.input_mix_weight_up",
+        512,
+        128,
+        12, // (12 - 8) * 0.25 = +1.0
+        0.25,
+    ));
+    ar_entries.extend(autoround_sym_w4_entries(
+        "model.hyper_connection_mixer.input_mix_weight_down",
+        128,
+        512,
+        10,
+        0.25,
+    ));
+    ar_entries.extend(autoround_sym_w4_entries(
+        "model.layers.1.ple.key_proj",
+        512,
+        128,
+        10,
+        0.25,
+    ));
+    ar_entries.extend(autoround_sym_w4_entries(
+        "model.layers.1.ple.value_proj",
+        128,
+        128,
+        12,
+        0.25,
+    ));
+    ar_entries.push(st_entry(
+        "model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
+        "BF16",
+        vec![4, 8],
+        vec![0u8; 4 * 8 * 2],
+    ));
+    write_st(&ar_dir.path().join("model.safetensors"), &ar_entries);
+
+    let manifest = inspect_hf_dir(ar_dir.path()).expect("inspect prequant dhc+ple");
+    assert_eq!(manifest.family, ModelFamily::FlashNextMoe);
+    let l0_dhc = manifest.layer_dhc[0].expect("l0 dhc discovered from qweight");
+    assert_eq!(l0_dhc.lowrank, 128);
+    assert_eq!(l0_dhc.up_k_pad, 128);
+    assert_eq!(l0_dhc.dtype, TensorDType::W4A16G128);
+    assert_eq!(manifest.final_dhc.expect("final dhc").lowrank, 128);
+    let ple_meta = manifest.ple_meta.expect("ple discovered from qweight");
+    assert_eq!(ple_meta.proj_dtype, TensorDType::W4A16G128);
+    assert_eq!(ple_meta.ple_dim, 8);
+
+    let ar_loader = SafetensorsLoader::open(ar_dir.path()).expect("open ar");
+    let ar_dhc = load_dynamic_hc(
+        &ar_loader,
+        "model.layers.0.attn_hyper_connection",
+        false,
+        false,
+    )
+    .expect("load prequant dhc");
+    let ar_down = dequantize_unpack_w4a16_g128(
+        bytemuck::cast_slice(&ar_dhc.down_qw),
+        bytemuck::cast_slice(&ar_dhc.down_sc),
+        128,
+        512,
+    )
+    .expect("deq ar dhc down");
+    assert!((ar_down[0] - 0.5).abs() < 1e-4);
+
+    let ar_ple = load_ple_proj(&ar_loader, "model.layers.", 1, false).expect("load prequant ple");
+    let ar_val = dequantize_unpack_w4a16_g128(
+        bytemuck::cast_slice(&ar_ple.val_qw),
+        bytemuck::cast_slice(&ar_ple.val_sc),
+        128,
+        128,
+    )
+    .expect("deq ar ple val");
+    assert!((ar_val[0] - 1.0).abs() < 1e-4);
+}
+
+#[test]
+fn inspect_qwen38_flash_next_180b_manifest_full_geometry() {
+    let dir = TempDir::new().expect("180b tempdir");
+    let cfg = r#"{
+        "model_type": "qwen3_next",
+        "num_hidden_layers": 48,
+        "hidden_size": 2560,
+        "moe_intermediate_size": 640,
+        "shared_expert_intermediate_size": 640,
+        "num_attention_heads": 24,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "partial_rotary_factor": 0.25,
+        "vocab_size": 248320,
+        "max_position_embeddings": 262144,
+        "num_experts": 512,
+        "num_experts_per_tok": 10,
+        "full_attention_interval": 4,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 48,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "indexer_n_heads": 4,
+        "indexer_head_dim": 128,
+        "indexer_compress_ratio": 4,
+        "indexer_budget": 2048,
+        "hc_count": 4,
+        "hc_lowrank": 320,
+        "ple_layer_ids": [2],
+        "ngram_size": 3,
+        "heads_per_ngram": 8,
+        "ple_embed_dim": 2560,
+        "quantization_config": {
+            "quant_method": "auto-round",
+            "bits": 4,
+            "group_size": 128,
+            "sym": true,
+            "extra_config": {
+                "model.layers.0.mlp.experts.0.gate_proj": {"bits": 3, "group_size": 64, "sym": true},
+                "model.layers.0.mlp.experts.0.up_proj": {"bits": 3, "group_size": 64, "sym": true},
+                "model.layers.0.mlp.experts.0.down_proj": {"bits": 4, "group_size": 128, "sym": true}
+            }
+        }
+    }"#;
+    fs::write(dir.path().join("config.json"), cfg).expect("write 180b config");
+    // Minimal header-only safetensors exercising lr=320->up_k_pad=384 and ple_dim=160 discovery.
+    let entries = vec![
+        st_entry(
+            "model.layers.0.attn_hyper_connection.input_mix_weight_down.weight",
+            "BF16",
+            vec![320, 4],
+            vec![0u8; 320 * 4 * 2],
+        ),
+        st_entry(
+            "model.layers.0.attn_hyper_connection.block_inject_weight.weight",
+            "BF16",
+            vec![4, 4],
+            vec![0u8; 4 * 4 * 2],
+        ),
+        st_entry(
+            "model.hyper_connection_mixer.input_mix_weight_down.weight",
+            "BF16",
+            vec![320, 4],
+            vec![0u8; 320 * 4 * 2],
+        ),
+        st_entry(
+            "model.layers.1.ple.key_proj.weight",
+            "BF16",
+            vec![4, 4],
+            vec![0u8; 4 * 4 * 2],
+        ),
+        st_entry(
+            "model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
+            "F8_E4M3",
+            vec![2, 160],
+            vec![0u8; 2 * 160],
+        ),
+    ];
+    write_st(&dir.path().join("model.safetensors"), &entries);
+
+    let m = inspect_hf_dir(dir.path()).expect("inspect 180b");
+    assert_eq!(m.family, ModelFamily::FlashNextMoe);
+    assert_eq!(m.config.num_hidden_layers, 48);
+    assert_eq!(m.config.hidden_size, 2560);
+    assert_eq!(m.config.num_experts, 512);
+    assert_eq!(m.config.num_experts_per_tok, 10);
+    assert_eq!(m.config.moe_intermediate_size, 640);
+    assert_eq!(m.config.shared_inter, 640);
+    assert_eq!(m.config.num_attention_heads, 24);
+    assert_eq!(m.config.num_key_value_heads, 2);
+    assert_eq!(m.config.head_dim, 256);
+    assert_eq!(m.config.gdn_num_k_heads, 16);
+    assert_eq!(m.config.gdn_num_v_heads, 48);
+    assert_eq!(m.config.ple_dim, 160);
+    assert_eq!(m.gu_dtype, TensorDType::W3A16G64);
+    assert_eq!(m.dn_dtype, TensorDType::W4A16G128);
+    let dhc0 = m.layer_dhc[0].expect("l0 dhc");
+    assert_eq!(dhc0.lowrank, 320);
+    assert_eq!(dhc0.up_k_pad, 384);
+    assert!(dhc0.has_inject);
+    let final_dhc = m.final_dhc.expect("final dhc");
+    assert_eq!(final_dhc.lowrank, 320);
+    assert_eq!(final_dhc.up_k_pad, 384);
+    let ple = m.ple_meta.expect("ple");
+    assert_eq!(ple.ple_dim, 160);
+    assert_eq!(ple.shards[0].dtype, HfPleDtype::Fp8E4M3);
 }

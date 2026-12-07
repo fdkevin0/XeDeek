@@ -18,6 +18,33 @@ use crate::flash_next::moe_packs::{RoutedPack, MAX_ROUTED_EXPERTS_CAP};
 use crate::lm_head::{dispatch_shared_gu_silu, WeightQuant};
 use crate::EngineError;
 
+/// Maximum `shared_inter` eligible for fused router + `shared_gu` stage-1 dispatch (`1024`).
+///
+/// Both `launch_moe_router_stage1_shared_gu_gate_m1` and `launch_moe_router_stage1_with_shared_gu_impl`
+/// assign one independent 16-row workgroup per tile (`sh_inter / 16`) with fixed per-WG SLM (`2-8 KiB`),
+/// so `Qwen3.8-Flash-Next` (`sh_inter = 640`) executes cleanly with zero SLM/GRF growth.
+pub(crate) const MAX_FUSED_ROUTER_SHARED_INTER: i32 = 1024;
+
+/// Returns `true` when the layer's `shared_expert` gate+up projection can be fused into router stage 1.
+#[must_use]
+pub(crate) const fn supports_fused_router_shared_gu(
+    has_shared: bool,
+    shared_gu_quant: WeightQuant,
+    hidden: i32,
+    sh_inter: i32,
+    num_e: i32,
+) -> bool {
+    has_shared
+        && matches!(shared_gu_quant, WeightQuant::W4A16G128)
+        && hidden >= 2048
+        && (hidden % 128) == 0
+        && sh_inter > 0
+        && sh_inter <= MAX_FUSED_ROUTER_SHARED_INTER
+        && (sh_inter % 16) == 0
+        && num_e > 0
+        && num_e <= 512
+}
+
 fn launch_moe_m1_router(
     model: &mut LoadedModel,
     layer: usize,
@@ -35,21 +62,14 @@ fn launch_moe_m1_router(
         dl.mlp_hc_post.addr
     };
 
-    let shared_gu = (has_shared
-        && dl.shared_gu_quant == WeightQuant::W4A16G128
-        && hidden >= 2048
-        && (hidden % 128) == 0
-        && sh_inter > 0
-        && sh_inter <= 512
-        && (sh_inter % 16) == 0
-        && num_e > 0
-        && num_e <= 512)
-        .then_some(SharedGuFusedArgs {
-            qw: dl.shared_gu_w.addr,
-            sc: dl.shared_gu_s.addr,
-            out_mid: model.ws.shared_mid.addr,
-            sh_inter,
-        });
+    let shared_gu =
+        supports_fused_router_shared_gu(has_shared, dl.shared_gu_quant, hidden, sh_inter, num_e)
+            .then_some(SharedGuFusedArgs {
+                qw: dl.shared_gu_w.addr,
+                sc: dl.shared_gu_s.addr,
+                out_mid: model.ws.shared_mid.addr,
+                sh_inter,
+            });
 
     let list = model.runtime.compute()?;
     list.set_profile_tag(OP_TAG_MOE_ROUTER_PACK);
@@ -829,4 +849,73 @@ pub(super) fn maybe_apply_eplb_swap(
         *promo_ev_pending = true;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::supports_fused_router_shared_gu;
+    use crate::lm_head::WeightQuant;
+
+    #[test]
+    fn supports_fused_router_shared_gu_accepts_qwen4_512_and_qwen38_640() {
+        // Qwen4-35B-A3B geometry
+        assert!(supports_fused_router_shared_gu(
+            true,
+            WeightQuant::W4A16G128,
+            2048,
+            512,
+            256,
+        ));
+        // Qwen3.8-Flash-Next 180B geometry (`shared_inter = 640`, `H = 2560`, `E = 512`)
+        assert!(supports_fused_router_shared_gu(
+            true,
+            WeightQuant::W4A16G128,
+            2560,
+            640,
+            512,
+        ));
+        // Upper bound and alignment / quant / expert-count rejection guards
+        assert!(supports_fused_router_shared_gu(
+            true,
+            WeightQuant::W4A16G128,
+            2560,
+            1024,
+            512,
+        ));
+        assert!(!supports_fused_router_shared_gu(
+            true,
+            WeightQuant::W4A16G128,
+            2560,
+            1040,
+            512,
+        ));
+        assert!(!supports_fused_router_shared_gu(
+            true,
+            WeightQuant::W4A16G128,
+            2560,
+            648,
+            512,
+        ));
+        assert!(!supports_fused_router_shared_gu(
+            true,
+            WeightQuant::Q8G128,
+            2560,
+            640,
+            512,
+        ));
+        assert!(!supports_fused_router_shared_gu(
+            true,
+            WeightQuant::W4A16G128,
+            2560,
+            640,
+            513,
+        ));
+        assert!(!supports_fused_router_shared_gu(
+            false,
+            WeightQuant::W4A16G128,
+            2560,
+            640,
+            512,
+        ));
+    }
 }

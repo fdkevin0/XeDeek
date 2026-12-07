@@ -5,6 +5,7 @@ mod moe;
 pub(crate) mod sparse_qsa;
 
 pub use batch::forward_batch_decode_slots;
+pub(crate) use moe::supports_fused_router_shared_gu;
 
 use xedeek_core::AttnGateType;
 
