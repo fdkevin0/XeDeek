@@ -54,6 +54,19 @@
         "rust-toolchain"
       ],
       "automerge": false
+    },
+    {
+      "description": "Pin ubuntu-24.04 runners for actionlint compatibility and glibc 2.39 release portability",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchPackageNames": [
+        "ubuntu"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "enabled": false
     }
   ]
 }
