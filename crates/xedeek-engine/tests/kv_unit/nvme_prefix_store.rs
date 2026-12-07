@@ -47,7 +47,7 @@ fn make_meta(
     m.qsa_k_bytes_per_layer = 512;
     m.qsa_s_bytes_per_layer = 128;
     m.qsa_idx_bytes_per_layer = 64;
-    m.real_ple_hist_bytes = 256;
+    m.ple_hist_bytes = 256;
     m.tok_hist = [101, 202];
     m
 }

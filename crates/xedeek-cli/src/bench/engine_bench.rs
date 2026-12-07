@@ -107,8 +107,8 @@ pub struct WaterfallMs {
     pub route_wait_ms: f64,
     /// Time spent evaluating cold experts on CPU (`cpu_cold_ms`).
     pub cpu_cold_ms: f64,
-    /// Effective DDR5 cold-expert bandwidth in GB/s (`ddr5_gb_s`).
-    pub ddr5_gb_s: f64,
+    /// Effective DDR5 cold-expert bandwidth in GB/s (`host_ram_gb_s`).
+    pub host_ram_gb_s: f64,
     /// Speculative draft execution latency in milliseconds (`draft_ms`).
     pub draft_ms: f64,
     /// Target LM-head projection and sampling latency in milliseconds (`lm_head_ms`).
@@ -124,7 +124,7 @@ impl WaterfallMs {
         Self {
             route_wait_ms: m.route_wait_ms,
             cpu_cold_ms: m.cpu_cold_ms,
-            ddr5_gb_s: m.ddr5_gb_s,
+            host_ram_gb_s: m.host_ram_gb_s,
             draft_ms: m.draft_ms,
             lm_head_ms: m.lm_head_ms,
             commit_ms: m.commit_ms,
@@ -143,7 +143,10 @@ impl WaterfallMs {
                 4,
             ),
             cpu_cold_ms: round_metric(items.iter().map(|w| w.cpu_cold_ms).sum::<f64>() * inv, 4),
-            ddr5_gb_s: round_metric(items.iter().map(|w| w.ddr5_gb_s).sum::<f64>() * inv, 4),
+            host_ram_gb_s: round_metric(
+                items.iter().map(|w| w.host_ram_gb_s).sum::<f64>() * inv,
+                4,
+            ),
             draft_ms: round_metric(items.iter().map(|w| w.draft_ms).sum::<f64>() * inv, 4),
             lm_head_ms: round_metric(items.iter().map(|w| w.lm_head_ms).sum::<f64>() * inv, 4),
             commit_ms: round_metric(items.iter().map(|w| w.commit_ms).sum::<f64>() * inv, 4),
@@ -827,7 +830,7 @@ mod tests {
         let m = GenMetrics {
             route_wait_ms: 1.5,
             cpu_cold_ms: 2.5,
-            ddr5_gb_s: 32.0,
+            host_ram_gb_s: 32.0,
             draft_ms: 3.0,
             lm_head_ms: 1.0,
             commit_ms: 0.5,
@@ -844,7 +847,7 @@ mod tests {
             ..Default::default()
         };
         let wf = WaterfallMs::from_metrics(&m);
-        assert!((wf.ddr5_gb_s - 32.0).abs() < 1e-9);
+        assert!((wf.host_ram_gb_s - 32.0).abs() < 1e-9);
         assert!((wf.submit_gap_ms - 1.5).abs() < 1e-9);
         let ptb = PerTokenBytes::from_hw(&m.hw, 10);
         assert!((ptb.ddr5_read_bytes - 2000.0).abs() < 1e-9);

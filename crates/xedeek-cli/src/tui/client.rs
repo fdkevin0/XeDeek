@@ -47,13 +47,11 @@ pub(super) struct TuiClient {
 impl TuiClient {
     /// Builds a [`TuiClient`] from optional `--base-url` and local `XdgPaths`.
     pub(super) fn from_config(base_url_override: Option<&str>, xdg: &XdgPaths) -> Result<Self> {
-        let daemon_cfg = DaemonConfig::load_or_default(xdg.daemon_config_path())
-            .unwrap_or_else(|_| DaemonConfig::default());
+        let cfg_path = xdg.daemon_config_path();
+        let daemon_cfg = DaemonConfig::load_or_default(&cfg_path)
+            .with_context(|| format!("failed to load {}", cfg_path.display()))?;
         let socket_path = daemon_cfg.effective_socket_path(xdg);
-        let default_url = format!(
-            "http://{}",
-            format_connect_addr(&daemon_cfg.host, daemon_cfg.port)
-        );
+        let default_url = daemon_cfg.endpoint_url();
         let raw_url = base_url_override.unwrap_or(&default_url);
         let normalized = normalize_base_url(raw_url);
         let uri: Uri = normalized
@@ -109,8 +107,9 @@ impl TuiClient {
     }
 
     /// Queries daemon UDS status + HTTP `/api/metrics` + local `models.json` registry.
-    pub(super) async fn poll_telemetry(&self) -> (TelemetrySnapshot, Vec<ModelRow>) {
+    pub(super) async fn poll_telemetry(&self) -> (TelemetrySnapshot, Vec<ModelRow>, Vec<String>) {
         let mut snap = TelemetrySnapshot::default();
+        let mut warnings = Vec::new();
         let control = DaemonControlClient::new(&self.socket_path);
         if let Ok(Ok(st)) = timeout(Duration::from_millis(800), control.status()).await {
             snap.connected = true;
@@ -174,12 +173,28 @@ impl TuiClient {
             }
         }
 
-        let daemon_cfg = DaemonConfig::load_or_default(self.xdg.daemon_config_path())
-            .unwrap_or_else(|_| DaemonConfig::default());
+        let daemon_path = self.xdg.daemon_config_path();
+        let daemon_cfg = match DaemonConfig::load_or_default(&daemon_path) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                let msg = format!("warning: failed to load {}: {err}", daemon_path.display());
+                tracing::warn!("{msg}");
+                warnings.push(msg);
+                DaemonConfig::default()
+            }
+        };
         snap.default_model.clone_from(&daemon_cfg.default_model);
         let models_dir = daemon_cfg.effective_models_dir(&self.xdg);
-        let registry = ModelRegistry::load_or_empty(self.xdg.models_registry_path())
-            .unwrap_or_else(|_| ModelRegistry::new());
+        let registry_path = self.xdg.models_registry_path();
+        let registry = match ModelRegistry::load_or_empty(&registry_path) {
+            Ok(reg) => reg,
+            Err(err) => {
+                let msg = format!("warning: failed to load {}: {err}", registry_path.display());
+                tracing::warn!("{msg}");
+                warnings.push(msg);
+                ModelRegistry::new()
+            }
+        };
 
         let models: Vec<ModelRow> = registry
             .iter()
@@ -203,7 +218,7 @@ impl TuiClient {
             })
             .collect();
 
-        (snap, models)
+        (snap, models, warnings)
     }
 
     fn cached_family(&self, model_dir: &PathBuf) -> (Option<ModelFamily>, String) {

@@ -73,7 +73,7 @@ fn server_metrics_prometheus_and_json_roundtrip() {
             spec_accepted_tokens: 24,
             spec_verify_rounds: 8,
             cache_tier: 2,
-            ddr5_gb_s: 28.5,
+            host_ram_gb_s: 28.5,
             hw: HardwareCostMetrics {
                 nvme_read_bytes: 4096,
                 nvme_write_bytes: 1024,
@@ -714,7 +714,7 @@ fn http_503_rejection_and_session_stop_last_gauge_reset() {
             decode_promotions: 2,
             adaptive_k_rls_slope_ms: 2.5,
             l3_prefetch_recall: 0.75,
-            ddr5_gb_s: 31.0,
+            host_ram_gb_s: 31.0,
             hw: HardwareCostMetrics {
                 cpu_dominated_layers_pct: 18.0,
                 itl_p95_ms: 14.0,
@@ -758,7 +758,7 @@ fn http_503_rejection_and_session_stop_last_gauge_reset() {
         Value::Null
     );
     assert_eq!(js_stopped["physics"]["max_stall_ms"], 0.0);
-    assert_eq!(js_stopped["physics"]["ddr5_gb_s"], 0.0);
+    assert_eq!(js_stopped["physics"]["host_ram_gb_s"], 0.0);
     assert_eq!(
         js_stopped["physics"]["eplb_hits_before_eviction"],
         Value::Null

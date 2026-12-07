@@ -326,6 +326,85 @@ impl DaemonConfig {
             .clone()
             .unwrap_or_else(|| xdg.sessions_dir())
     }
+
+    /// Returns the configured socket bind address (`host:port`, bracketing bare IPv6 literals).
+    #[must_use]
+    pub fn bind_addr(&self) -> String {
+        format_host_port(&self.host, self.port)
+    }
+
+    /// Returns the local HTTP endpoint URL (mapping wildcard bind addresses to loopback).
+    #[must_use]
+    pub fn endpoint_url(&self) -> String {
+        format!(
+            "http://{}",
+            format_host_port(connect_host(&self.host), self.port)
+        )
+    }
+
+    /// Returns the effective idle keep-alive timeout in seconds, preferring `override_secs`.
+    #[must_use]
+    pub const fn effective_keep_alive_secs(&self, override_secs: Option<u64>) -> u64 {
+        match override_secs {
+            Some(secs) => secs,
+            None => self.keep_alive_secs,
+        }
+    }
+
+    /// Loads `path` (or defaults), updates the default idle keep-alive timeout, validates, and
+    /// atomically saves `daemon.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Validation`], [`CoreError::Json`], or [`CoreError::Io`].
+    pub fn save_keep_alive_secs(
+        path: impl AsRef<Path>,
+        keep_alive_secs: u64,
+    ) -> Result<(), CoreError> {
+        let path = path.as_ref();
+        let mut cfg = Self::load_or_default(path)?;
+        cfg.keep_alive_secs = keep_alive_secs;
+        cfg.save(path)
+    }
+
+    /// Consumes this config and returns its configured `(host, port)` listener pair.
+    #[must_use]
+    pub fn into_listen_host_port(self) -> (String, u16) {
+        (self.host, self.port)
+    }
+
+    /// Records the actual OS-assigned listener `addr` after binding (updating `port` when bound
+    /// to ephemeral port `0`) and validates the resulting configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Validation`] if `addr.port() == 0` or config invariants fail.
+    pub fn record_bound_addr(&mut self, addr: std::net::SocketAddr) -> Result<(), CoreError> {
+        if addr.port() == 0 {
+            return Err(CoreError::Validation(
+                "bound listener port must be non-zero".into(),
+            ));
+        }
+        self.port = addr.port();
+        self.validate()
+    }
+}
+
+fn connect_host(host: &str) -> &str {
+    match host.trim() {
+        "0.0.0.0" => "127.0.0.1",
+        "::" | "[::]" => "::1",
+        other => other,
+    }
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    let h = host.trim();
+    if h.contains(':') && !h.starts_with('[') {
+        format!("[{h}]:{port}")
+    } else {
+        format!("{h}:{port}")
+    }
 }
 
 #[cfg(test)]
@@ -527,5 +606,33 @@ mod tests {
         assert_eq!(schema["properties"]["host"]["default"], DEFAULT_DAEMON_HOST);
         assert_eq!(schema["properties"]["port"]["default"], DEFAULT_DAEMON_PORT);
         assert!(schema.get("required").is_none());
+    }
+
+    #[test]
+    fn bind_addr_endpoint_url_and_effective_keep_alive_handle_wildcards_and_ipv6() {
+        let loopback = DaemonConfig::default();
+        assert_eq!(loopback.bind_addr(), "127.0.0.1:8080");
+        assert_eq!(loopback.endpoint_url(), "http://127.0.0.1:8080");
+        assert_eq!(loopback.effective_keep_alive_secs(None), 0);
+        assert_eq!(loopback.effective_keep_alive_secs(Some(300)), 300);
+
+        let wildcard_v4 = DaemonConfig {
+            host: "0.0.0.0".into(),
+            port: 9090,
+            keep_alive_secs: 600,
+            ..DaemonConfig::default()
+        };
+        assert_eq!(wildcard_v4.bind_addr(), "0.0.0.0:9090");
+        assert_eq!(wildcard_v4.endpoint_url(), "http://127.0.0.1:9090");
+        assert_eq!(wildcard_v4.effective_keep_alive_secs(None), 600);
+        assert_eq!(wildcard_v4.effective_keep_alive_secs(Some(120)), 120);
+
+        let bare_v6 = DaemonConfig {
+            host: "::".into(),
+            port: 8081,
+            ..DaemonConfig::default()
+        };
+        assert_eq!(bare_v6.bind_addr(), "[::]:8081");
+        assert_eq!(bare_v6.endpoint_url(), "http://[::1]:8081");
     }
 }

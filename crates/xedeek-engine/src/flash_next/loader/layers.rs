@@ -14,11 +14,10 @@ use xedeek_hf::{
 use xedeek_l0::{ArenaAlloc, DeviceArena, EventPool, ImmediateList, L0Context, PinnedHostBuffer};
 
 use crate::causal_target::{
-    qkv_scales_equal, upload_bytes_arena, upload_f32_arena, UploadStagingRing,
+    qkv_scales_equal, upload_bytes_arena, upload_f32_arena, ExpertByteLens, UploadStagingRing,
 };
 use crate::flash_next::loader::experts::{
-    cold_experts_from_banks, seed_layer_hot_order, upload_layer_hot_experts, ExpertByteLens,
-    PersistedHotOrder,
+    cold_experts_from_banks, seed_layer_hot_order, upload_layer_hot_experts, PersistedHotOrder,
 };
 use crate::flash_next::loader::ple::upload_dhc;
 use crate::flash_next::loader::reserve::LayerReserve;

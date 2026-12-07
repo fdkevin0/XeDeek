@@ -7,27 +7,19 @@ use std::sync::Mutex;
 
 use crate::policy::dequantize_ple_w4a16_row;
 use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
+use xedeek_core::IMAGE_PAD_TOKEN_ID;
 use xedeek_cpu_moe::{DirectPleReader, DirectReadReq, ReadOnlyMmap, DIRECT_PLE_MAX_BATCH};
 pub use xedeek_hf::PleMetaPacked as PleMetaBlob;
 use xedeek_hf::{fp8_e4m3fn_lut, pack_ple_ram_table, HfPleDtype, HfPleMeta, PleRamQuant};
 
 use crate::EngineError;
 
-/// Default number of cache sets in [`RealPleCache`] (`16384`, ~45 MiB for `ple_dim = 160`).
-pub const REAL_PLE_CACHE_SETS: usize = 16384;
-/// Associativity (ways per set) in [`RealPleCache`] (`8`).
-pub const REAL_PLE_CACHE_WAYS: usize = 8;
-/// Minimum host RAM headroom kept free for OS, KV, and runtime when auto-sizing the bounded
-/// user-space PLE cache under `DirectIoUring` (`12 GiB`).
-pub const DIRECT_PLE_CACHE_RAM_FLOOR_BYTES: u64 = 12 * 1024 * 1024 * 1024;
-/// Minimum target size for the bounded user-space PLE cache under `DirectIoUring` (`256 MiB`).
-pub const DIRECT_PLE_CACHE_MIN_BYTES: u64 = 256 * 1024 * 1024;
-/// Maximum target size for the bounded user-space PLE cache under `DirectIoUring` (`6 GiB`).
-pub const DIRECT_PLE_CACHE_MAX_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+/// Default number of cache sets in [`PleCache`] (`16384`, ~45 MiB for `ple_dim = 160`).
+pub const PLE_CACHE_SETS: usize = 16384;
+/// Associativity (ways per set) in [`PleCache`] (`8`).
+pub const PLE_CACHE_WAYS: usize = 8;
 /// Default lookahead distance in tokens for `MADV_WILLNEED` shard prefetching.
 pub const PLE_LOOKAHEAD_TOKENS: usize = 16;
-/// Qwen4 multimodal image placeholder token ID whose PLE lookup rows are zeroed.
-pub const QWEN4_IMAGE_TOKEN_ID: i32 = 248_056;
 
 /// Row quantization format of an optional in-RAM compressed PLE N-gram table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -494,7 +486,7 @@ fn decode_raw_ple_row_f16(src: &[u8], dtype: HfPleDtype, weight_scale: f32, dst:
 /// and startup telemetry metadata returned by [`open_direct_io_uring_with_cache`].
 pub(crate) struct DirectPleInit {
     pub(crate) backing: PleTableBacking,
-    pub(crate) cache: RealPleCache,
+    pub(crate) cache: PleCache,
     pub(crate) io_uring_active: bool,
     pub(crate) direct_io_active: bool,
     pub(crate) cache_sets: usize,
@@ -502,15 +494,14 @@ pub(crate) struct DirectPleInit {
 }
 
 /// Opens HF PLE shards with `O_DIRECT` + `io_uring` (`0 B` OS Page Cache pollution) and
-/// constructs a RAM-headroom-bounded user-space FP16 LRU cache.
+/// constructs a bounded user-space FP16 LRU cache sized to `cache_sets` from `HostMemoryPlan`.
 pub(crate) fn open_direct_io_uring_with_cache(
     hf_ple: &HfPleMeta,
-    avail_ram_bytes: Option<u64>,
+    cache_sets: usize,
 ) -> Result<DirectPleInit, EngineError> {
     let backing = PleTableBacking::open_direct_io_uring(hf_ple)?;
     let total_rows = backing.total_rows();
-    let cache_sets = compute_direct_ple_cache_sets(hf_ple.ple_dim, total_rows, avail_ram_bytes);
-    let cache = RealPleCache::with_sets(cache_sets, hf_ple.ple_dim, total_rows)?;
+    let cache = PleCache::with_sets(cache_sets, hf_ple.ple_dim, total_rows)?;
     let (io_uring_active, direct_io_active) = backing.direct_io_status().unwrap_or((false, false));
     let cache_bytes = cache.capacity_bytes();
     Ok(DirectPleInit {
@@ -523,46 +514,7 @@ pub(crate) fn open_direct_io_uring_with_cache(
     })
 }
 
-/// Computes a power-of-two set count for the bounded user-space FP16 PLE cache under
-/// [`PleTableBacking::DirectIoUring`] from remaining host RAM headroom.
-///
-/// Reserves [`DIRECT_PLE_CACHE_RAM_FLOOR_BYTES`] (`12 GiB`) for OS/KV/runtime, takes half of the
-/// remaining headroom clamped to `[256 MiB, 6 GiB]`, and rounds down to a power of two (never
-/// exceeding the full table row count).
-#[must_use]
-fn compute_direct_ple_cache_sets(
-    ple_dim: usize,
-    total_rows: u64,
-    avail_ram_bytes: Option<u64>,
-) -> usize {
-    if ple_dim == 0 || total_rows == 0 {
-        return 1;
-    }
-    let bytes_per_line = (2 * std::mem::size_of::<u64>()) + ple_dim * std::mem::size_of::<u16>();
-    let bytes_per_set = REAL_PLE_CACHE_WAYS.saturating_mul(bytes_per_line).max(1);
-    let target_bytes = match avail_ram_bytes {
-        Some(avail) => {
-            let headroom = avail.saturating_sub(DIRECT_PLE_CACHE_RAM_FLOOR_BYTES);
-            (headroom / 2).clamp(DIRECT_PLE_CACHE_MIN_BYTES, DIRECT_PLE_CACHE_MAX_BYTES)
-        }
-        None => DIRECT_PLE_CACHE_MIN_BYTES,
-    };
-    let raw_sets = usize::try_from(target_bytes / (bytes_per_set as u64)).unwrap_or(usize::MAX);
-    let pow2_sets = if raw_sets == 0 {
-        1
-    } else {
-        1usize << (usize::BITS - 1 - raw_sets.leading_zeros())
-    };
-    let table_sets_u64 = total_rows.div_ceil(REAL_PLE_CACHE_WAYS as u64);
-    let table_cap = usize::try_from(table_sets_u64)
-        .ok()
-        .and_then(usize::checked_next_power_of_two)
-        .unwrap_or(usize::MAX)
-        .max(1);
-    pow2_sets.min(table_cap).max(1)
-}
-
-/// Token N-gram context window passed to [`compute_real_ple_global_rows`] and [`RealPleCache::stage_token_f16`].
+/// Token N-gram context window passed to [`compute_ple_global_rows`] and [`PleCache::stage_token_f16`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PleNgramWindow {
     /// Token at `pos - 2`.
@@ -578,7 +530,7 @@ pub struct PleNgramWindow {
 /// Computes the global PLE table row index per head for `window`.
 ///
 /// The EOS of `tok_cur` itself does not cut its own context.
-pub fn compute_real_ple_global_rows(
+pub fn compute_ple_global_rows(
     meta: &PleMetaBlob,
     window: PleNgramWindow,
     out_rows: &mut [u64],
@@ -624,9 +576,9 @@ struct PendingDirectRow {
     row_bytes: usize,
 }
 
-/// Hit/miss counters for [`RealPleCache`].
+/// Hit/miss counters for [`PleCache`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RealPleCacheStats {
+pub struct PleCacheStats {
     /// Total row fetches.
     pub lookups: u64,
     /// Cache hits.
@@ -638,7 +590,7 @@ pub struct RealPleCacheStats {
 /// Backing vectors (`tags`, `values`) are zero-initialized primitive slices so Linux maps them
 /// lazily via `calloc` zero pages (`0 ms` startup latency, bounded physical RSS).
 #[derive(Clone, Debug)]
-pub struct RealPleCache {
+pub struct PleCache {
     ple_dim: usize,
     total_rows: u64,
     set_mask: usize,
@@ -647,7 +599,7 @@ pub struct RealPleCache {
     tags: Vec<u64>,
     values: Vec<u16>,
     lru_clock: u64,
-    stats: RealPleCacheStats,
+    stats: PleCacheStats,
     pending_direct: Vec<PendingDirectRow>,
     direct_reqs: Vec<DirectReadReq>,
     direct_rows: Vec<u64>,
@@ -655,10 +607,10 @@ pub struct RealPleCache {
     direct_decode_tmp: Vec<u16>,
 }
 
-impl RealPleCache {
-    /// Creates an 8-way FP16 cache with the default [`REAL_PLE_CACHE_SETS`] (`16384`) sets.
+impl PleCache {
+    /// Creates an 8-way FP16 cache with the default [`PLE_CACHE_SETS`] (`16384`) sets.
     pub fn new(ple_dim: usize, total_rows: u64) -> Result<Self, EngineError> {
-        Self::with_sets(REAL_PLE_CACHE_SETS, ple_dim, total_rows)
+        Self::with_sets(PLE_CACHE_SETS, ple_dim, total_rows)
     }
 
     /// Creates an 8-way FP16 cache with `num_sets` (must be a non-zero power of two).
@@ -672,7 +624,7 @@ impl RealPleCache {
             ));
         }
         let lines = num_sets
-            .checked_mul(REAL_PLE_CACHE_WAYS)
+            .checked_mul(PLE_CACHE_WAYS)
             .ok_or(EngineError::InvalidPle("PLE cache line count overflow"))?;
         let tag_len = lines
             .checked_mul(2)
@@ -684,11 +636,11 @@ impl RealPleCache {
             ple_dim,
             total_rows,
             set_mask: num_sets - 1,
-            zero_token_id: Some(QWEN4_IMAGE_TOKEN_ID),
+            zero_token_id: Some(IMAGE_PAD_TOKEN_ID),
             tags: vec![0u64; tag_len],
             values: vec![0u16; val_len],
             lru_clock: 0,
-            stats: RealPleCacheStats::default(),
+            stats: PleCacheStats::default(),
             pending_direct: Vec::new(),
             direct_reqs: Vec::new(),
             direct_rows: Vec::new(),
@@ -727,7 +679,7 @@ impl RealPleCache {
 
     /// Returns lookup and hit statistics.
     #[must_use]
-    pub const fn stats(&self) -> RealPleCacheStats {
+    pub const fn stats(&self) -> PleCacheStats {
         self.stats
     }
 
@@ -743,8 +695,8 @@ impl RealPleCache {
         let Some(tag_key) = global_row.checked_add(1) else {
             return false;
         };
-        let set_base = ((global_row as usize) & self.set_mask) * REAL_PLE_CACHE_WAYS;
-        for w in 0..REAL_PLE_CACHE_WAYS {
+        let set_base = ((global_row as usize) & self.set_mask) * PLE_CACHE_WAYS;
+        for w in 0..PLE_CACHE_WAYS {
             if self.tags[(set_base + w) * 2] == tag_key {
                 return true;
             }
@@ -756,13 +708,13 @@ impl RealPleCache {
         let Some(tag_key) = global_row.checked_add(1) else {
             return;
         };
-        let set_base = ((global_row as usize) & self.set_mask) * REAL_PLE_CACHE_WAYS;
+        let set_base = ((global_row as usize) & self.set_mask) * PLE_CACHE_WAYS;
         let mut victim_way = 0usize;
         let mut oldest_tick = u64::MAX;
         let mut victim_is_unread = true;
         let mut found_empty = false;
 
-        for w in 0..REAL_PLE_CACHE_WAYS {
+        for w in 0..PLE_CACHE_WAYS {
             let line = set_base + w;
             let entry_tag = self.tags[line * 2];
             if entry_tag == tag_key {
@@ -804,7 +756,7 @@ impl RealPleCache {
         let tag_key = global_row
             .checked_add(1)
             .ok_or(EngineError::InvalidPle("PLE global_row overflow"))?;
-        let set_base = ((global_row as usize) & self.set_mask) * REAL_PLE_CACHE_WAYS;
+        let set_base = ((global_row as usize) & self.set_mask) * PLE_CACHE_WAYS;
 
         self.stats.lookups += 1;
         self.lru_clock += 1;
@@ -813,7 +765,7 @@ impl RealPleCache {
         let mut victim_way = 0usize;
         let mut oldest_tick = u64::MAX;
         let mut found_empty = false;
-        for w in 0..REAL_PLE_CACHE_WAYS {
+        for w in 0..PLE_CACHE_WAYS {
             let line = set_base + w;
             let entry_tag = self.tags[line * 2];
             if entry_tag == tag_key {
@@ -889,7 +841,7 @@ impl RealPleCache {
                     if self.zero_token_id == Some(win.tok_cur) {
                         continue;
                     }
-                    compute_real_ple_global_rows(meta, win, rows)?;
+                    compute_ple_global_rows(meta, win, rows)?;
                     for &gr in rows.iter() {
                         if gr >= self.total_rows || self.contains_row(gr) {
                             continue;
@@ -1105,7 +1057,7 @@ impl RealPleCache {
                         self.direct_rows[row_base..row_base + n_heads].fill(u64::MAX);
                         continue;
                     }
-                    compute_real_ple_global_rows(
+                    compute_ple_global_rows(
                         meta,
                         win,
                         &mut self.direct_rows[row_base..row_base + n_heads],
@@ -1261,7 +1213,7 @@ impl RealPleCache {
             heap_rows.resize(meta.n_heads, 0);
             &mut heap_rows
         };
-        compute_real_ple_global_rows(meta, window, rows)?;
+        compute_ple_global_rows(meta, window, rows)?;
         for (h, &gr) in rows.iter().enumerate() {
             let row = self.fetch_row_f16(backing, gr)?;
             out_f16[h * ple_dim..(h + 1) * ple_dim].copy_from_slice(row);
@@ -1291,7 +1243,7 @@ impl RealPleCache {
                 continue;
             }
             let win = token_window(tok_hist, toks, pos_start, ti, tok_cur);
-            if compute_real_ple_global_rows(meta, win, rows).is_ok() {
+            if compute_ple_global_rows(meta, win, rows).is_ok() {
                 self.advise_rows_willneed(backing, rows);
             }
         }
@@ -1316,7 +1268,7 @@ impl RealPleCache {
             if self.zero_token_id == Some(win.tok_cur) {
                 continue;
             }
-            if compute_real_ple_global_rows(meta, win, rows).is_ok() {
+            if compute_ple_global_rows(meta, win, rows).is_ok() {
                 self.advise_rows_willneed(backing, rows);
             }
         }
@@ -1384,7 +1336,7 @@ impl RealPleCache {
             if self.zero_token_id == Some(toks[ahead]) {
                 continue;
             }
-            if compute_real_ple_global_rows(
+            if compute_ple_global_rows(
                 meta,
                 token_window(tok_hist, toks, pos_start, ahead, toks[ahead]),
                 rows,
@@ -1399,7 +1351,7 @@ impl RealPleCache {
         for (ti, &tok_cur) in toks.iter().enumerate() {
             if let Some(la) = ti.checked_add(PLE_LOOKAHEAD_TOKENS).filter(|&i| i < m) {
                 if self.zero_token_id != Some(toks[la])
-                    && compute_real_ple_global_rows(
+                    && compute_ple_global_rows(
                         meta,
                         token_window(tok_hist, toks, pos_start, la, toks[la]),
                         rows,
@@ -1509,12 +1461,12 @@ mod tests {
         let win = PleNgramWindow {
             tok_prev2: 10,
             tok_prev1: 20,
-            tok_cur: QWEN4_IMAGE_TOKEN_ID,
+            tok_cur: IMAGE_PAD_TOKEN_ID,
             pos: 5,
         };
 
-        let mut cache_default = RealPleCache::new(ple_dim, n_rows as u64).unwrap();
-        assert_eq!(cache_default.zero_token_id(), Some(QWEN4_IMAGE_TOKEN_ID));
+        let mut cache_default = PleCache::new(ple_dim, n_rows as u64).unwrap();
+        assert_eq!(cache_default.zero_token_id(), Some(IMAGE_PAD_TOKEN_ID));
         let mut out_zeroed = vec![0xFFFFu16; n_heads * ple_dim];
         cache_default
             .stage_token_f16(&backing, &meta, win, &mut out_zeroed)
@@ -1522,7 +1474,7 @@ mod tests {
         assert_eq!(out_zeroed, vec![0u16; n_heads * ple_dim]);
         assert_eq!(cache_default.stats().lookups, 0);
 
-        let mut cache_none = RealPleCache::new(ple_dim, n_rows as u64)
+        let mut cache_none = PleCache::new(ple_dim, n_rows as u64)
             .unwrap()
             .with_zero_token_id(None);
         let mut out_loaded = vec![0u16; n_heads * ple_dim];
@@ -1552,7 +1504,7 @@ mod tests {
             bytes,
         )
         .unwrap();
-        let mut cache = RealPleCache::new(ple_dim, total_rows).unwrap();
+        let mut cache = PleCache::new(ple_dim, total_rows).unwrap();
         let f16_row = cache.fetch_row_f16(&backing, 1).unwrap().to_vec();
         let max_err = f16_row
             .iter()
@@ -1645,9 +1597,9 @@ mod tests {
             conv_w: vec![0.0; 64],
         };
 
-        let mut mmap_cache = RealPleCache::with_sets(4, ple_dim, total_rows).unwrap();
-        let mut direct_cache = RealPleCache::with_sets(4, ple_dim, total_rows).unwrap();
-        let toks = [10i32, 20, 10, QWEN4_IMAGE_TOKEN_ID, 33];
+        let mut mmap_cache = PleCache::with_sets(4, ple_dim, total_rows).unwrap();
+        let mut direct_cache = PleCache::with_sets(4, ple_dim, total_rows).unwrap();
+        let toks = [10i32, 20, 10, IMAGE_PAD_TOKEN_ID, 33];
         let stride = meta.n_heads * ple_dim;
         let mut out_mmap = vec![0xFFFFu16; toks.len() * stride];
         let mut out_direct = vec![0xFFFFu16; toks.len() * stride];
@@ -1719,7 +1671,7 @@ mod tests {
         );
 
         // Verify 8-way LRU eviction with a 1-set cache: row 0 stays hot while oldest row 1 evicts.
-        let mut tiny = RealPleCache::with_sets(1, ple_dim, total_rows).unwrap();
+        let mut tiny = PleCache::with_sets(1, ple_dim, total_rows).unwrap();
         let row0_ref = tiny.fetch_row_f16(&direct_backing, 0).unwrap().to_vec();
         let _ = tiny.fetch_row_f16(&direct_backing, 1).unwrap();
         let _ = tiny.fetch_row_f16(&direct_backing, 2).unwrap();
@@ -1730,7 +1682,7 @@ mod tests {
         let _ = tiny.fetch_row_f16(&direct_backing, 7).unwrap();
         assert_eq!(
             tiny.stats(),
-            RealPleCacheStats {
+            PleCacheStats {
                 lookups: 8,
                 hits: 0
             }
@@ -1741,7 +1693,7 @@ mod tests {
         );
         assert_eq!(
             tiny.stats(),
-            RealPleCacheStats {
+            PleCacheStats {
                 lookups: 9,
                 hits: 1
             }
@@ -1749,7 +1701,7 @@ mod tests {
         let _ = tiny.fetch_row_f16(&direct_backing, 8).unwrap();
         assert_eq!(
             tiny.stats(),
-            RealPleCacheStats {
+            PleCacheStats {
                 lookups: 10,
                 hits: 1
             }
@@ -1760,7 +1712,7 @@ mod tests {
         );
         assert_eq!(
             tiny.stats(),
-            RealPleCacheStats {
+            PleCacheStats {
                 lookups: 11,
                 hits: 2
             }
@@ -1768,34 +1720,12 @@ mod tests {
         let _ = tiny.fetch_row_f16(&direct_backing, 1).unwrap();
         assert_eq!(
             tiny.stats(),
-            RealPleCacheStats {
+            PleCacheStats {
                 lookups: 12,
                 hits: 2
             }
         );
 
         let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn compute_direct_ple_cache_sets_scales_by_ram_headroom() {
-        const GIB: u64 = 1024 * 1024 * 1024;
-        let ple_dim = 160usize;
-        let total_rows = 320_000_000u64;
-
-        let sets_none = compute_direct_ple_cache_sets(ple_dim, total_rows, None);
-        let sets_low = compute_direct_ple_cache_sets(ple_dim, total_rows, Some(10 * GIB));
-        let sets_mid = compute_direct_ple_cache_sets(ple_dim, total_rows, Some(20 * GIB));
-        let sets_91g_host = compute_direct_ple_cache_sets(ple_dim, total_rows, Some(27 * GIB));
-        let sets_capped = compute_direct_ple_cache_sets(ple_dim, total_rows, Some(80 * GIB));
-        let sets_tiny_table = compute_direct_ple_cache_sets(ple_dim, 16, Some(27 * GIB));
-
-        assert_eq!(sets_none, 65_536);
-        assert_eq!(sets_low, 65_536);
-        assert_eq!(sets_mid, 1_048_576);
-        assert_eq!(sets_91g_host, 2_097_152);
-        assert_eq!(sets_capped, 2_097_152);
-        assert_eq!(sets_tiny_table, 2);
-        assert!(sets_91g_host.is_power_of_two());
     }
 }

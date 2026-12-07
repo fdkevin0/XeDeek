@@ -22,15 +22,6 @@ const WORKSPACE_BUDGET_MARGIN_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum concurrent continuous-batching slots supported by [`super::HybridMoeTarget`] (`8`).
 pub const MAX_HYBRID_MOE_BATCH_SIZE: usize = MAX_VERIFY_M;
 
-/// Per-expert byte lengths for packed gate+up and down projections.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct ExpertByteLens {
-    pub(crate) gu_qw: usize,
-    pub(crate) gu_sc: usize,
-    pub(crate) dn_qw: usize,
-    pub(crate) dn_sc: usize,
-}
-
 /// Configuration options for loading and executing a Sparse MoE [`super::HybridMoeRunner`].
 #[derive(Debug, Clone)]
 pub struct HybridMoeOptions {

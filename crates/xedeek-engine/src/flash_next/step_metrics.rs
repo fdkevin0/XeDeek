@@ -10,7 +10,7 @@ use xedeek_runtime::telemetry::{
     compute_submit_gap_ms, global_host_prober, HardwareCostMetrics, RequestResourceSnapshot,
 };
 
-use crate::flash_next::prep::ple_real::RealPleCacheStats;
+use crate::flash_next::prep::ple_table::PleCacheStats;
 
 /// Minimum TTL between OS `/proc` + DRM `fdinfo` + `hwmon` snapshots for `B >= 2` slot boundaries.
 pub(crate) const SLOT_PROC_CACHE_TTL: Duration = Duration::from_millis(250);
@@ -115,7 +115,7 @@ const fn apportion_u64(val: u64, bi: usize, b: usize) -> u64 {
 pub(crate) struct StepResourceSnapshot {
     residency: ResidencySnapshot,
     l0: L0Counters,
-    ple: RealPleCacheStats,
+    ple: PleCacheStats,
     proc: RequestResourceSnapshot,
 }
 
@@ -125,7 +125,7 @@ impl StepResourceSnapshot {
         residency: &ExpertResidencyTracker,
         n_layers: usize,
         l0: L0Counters,
-        ple: RealPleCacheStats,
+        ple: PleCacheStats,
     ) -> Self {
         Self::capture_with_proc(
             residency,
@@ -142,7 +142,7 @@ impl StepResourceSnapshot {
         residency: &ExpertResidencyTracker,
         n_layers: usize,
         l0: L0Counters,
-        ple: RealPleCacheStats,
+        ple: PleCacheStats,
     ) -> Self {
         Self::capture_with_proc(
             residency,
@@ -164,7 +164,7 @@ impl StepResourceSnapshot {
         residency: &ExpertResidencyTracker,
         n_layers: usize,
         l0: L0Counters,
-        ple: RealPleCacheStats,
+        ple: PleCacheStats,
         proc: RequestResourceSnapshot,
     ) -> Self {
         Self {
@@ -299,7 +299,7 @@ pub(crate) struct EngineStepTracker {
     acc_cpu_cold_ns: u64,
     acc_lm_head_ns: u64,
     acc_commit_ns: u64,
-    acc_ddr5_bw_cold_bytes: u64,
+    acc_host_ram_bw_cold_bytes: u64,
     acc_batch_cold_visits: u64,
     acc_batch_cold_unique: u64,
     acc_cold_moe_layers: u64,
@@ -334,7 +334,7 @@ impl EngineStepTracker {
         residency: &ExpertResidencyTracker,
         n_layers: usize,
         l0_start: L0Counters,
-        ple_stats: RealPleCacheStats,
+        ple_stats: PleCacheStats,
     ) {
         let mut lat = std::mem::take(&mut self.step_latencies_ms);
         lat.clear();
@@ -404,7 +404,7 @@ impl EngineStepTracker {
         residency: &ExpertResidencyTracker,
         n_layers: usize,
         l0_now: L0Counters,
-        ple_now: RealPleCacheStats,
+        ple_now: PleCacheStats,
         proc_now: RequestResourceSnapshot,
     ) {
         self.clear_step_counters();
@@ -420,7 +420,7 @@ impl EngineStepTracker {
         bytes: &PrecomputedStepBytes,
         residency: &ExpertResidencyTracker,
         l0_now: L0Counters,
-        ple_now: RealPleCacheStats,
+        ple_now: PleCacheStats,
         dflash2_vram_bytes: u64,
         prompt_new_tokens: usize,
     ) -> Option<RequestResourceSnapshot> {
@@ -624,7 +624,7 @@ impl EngineStepTracker {
         self.acc_cpu_cold_ns += c.cpu_cold_ns;
         self.acc_lm_head_ns += c.lm_head_ns;
         self.acc_commit_ns += c.commit_ns;
-        self.acc_ddr5_bw_cold_bytes += c.decode_cold_moe_bytes;
+        self.acc_host_ram_bw_cold_bytes += c.decode_cold_moe_bytes;
         self.acc_batch_cold_visits += c.batch_cold_visits;
         self.acc_batch_cold_unique += c.batch_cold_unique;
         self.acc_cold_moe_layers += c.cold_moe_layers;
@@ -746,7 +746,7 @@ impl EngineStepTracker {
         bytes: &PrecomputedStepBytes,
         residency: &ExpertResidencyTracker,
         l0_end: L0Counters,
-        ple_stats: RealPleCacheStats,
+        ple_stats: PleCacheStats,
         dflash2_vram_bytes: u64,
         prompt_new_tokens: usize,
         rls_slope_ms: f64,
@@ -782,8 +782,9 @@ impl EngineStepTracker {
         metrics.cpu_cold_ms = (self.acc_cpu_cold_ns as f64) / 1_000_000.0;
         metrics.lm_head_ms = (self.acc_lm_head_ns as f64) / 1_000_000.0;
         metrics.commit_ms = (self.acc_commit_ns as f64) / 1_000_000.0;
-        metrics.ddr5_gb_s = if metrics.cpu_cold_ms > 0.0 && self.acc_ddr5_bw_cold_bytes > 0 {
-            (self.acc_ddr5_bw_cold_bytes as f64) / (metrics.cpu_cold_ms * 1_000_000.0)
+        metrics.host_ram_gb_s = if metrics.cpu_cold_ms > 0.0 && self.acc_host_ram_bw_cold_bytes > 0
+        {
+            (self.acc_host_ram_bw_cold_bytes as f64) / (metrics.cpu_cold_ms * 1_000_000.0)
         } else {
             0.0
         };

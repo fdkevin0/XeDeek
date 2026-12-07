@@ -221,7 +221,7 @@ pub struct CompletedRequestRecord {
     /// Cold CPU MoE latency during decode verify in milliseconds.
     pub cpu_cold_ms: f64,
     /// Measured DDR5 cold-expert bandwidth in GB/s.
-    pub ddr5_gb_s: f64,
+    pub host_ram_gb_s: f64,
     /// Speculative draft execution latency in milliseconds.
     pub draft_ms: f64,
     /// Target LM-head projection & sampling latency in milliseconds.
@@ -275,7 +275,7 @@ impl Default for CompletedRequestRecord {
             prefix_restore_ms: 0.0,
             route_wait_ms: 0.0,
             cpu_cold_ms: 0.0,
-            ddr5_gb_s: 0.0,
+            host_ram_gb_s: 0.0,
             draft_ms: 0.0,
             lm_head_ms: 0.0,
             commit_ms: 0.0,

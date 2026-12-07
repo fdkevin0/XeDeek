@@ -21,8 +21,8 @@ use crate::flash_next::runtime_ops::{
     ensure_kv_backing_for_range_slot, run_dynamic_hc_input, stage_token_embeddings,
 };
 use crate::flash_next::runtime_ple_lm::{
-    begin_real_ple_prefetch_slot, launch_real_ple_gpu_slot, run_last_token_lm_head,
-    run_real_ple_step_slot, stage_real_ple_host_slot,
+    begin_ple_prefetch_slot, launch_ple_gpu_slot, run_last_token_lm_head, run_ple_step_slot,
+    stage_ple_host_slot,
 };
 use crate::flash_next::sparse_qsa::{
     run_host_sparse_qsa_row_slot, run_in_vram_sparse_qsa_row_slot, sparse_budget_for,
@@ -140,7 +140,7 @@ pub(super) fn run_layers_m1_slot(
         && layers[ple_layer].attn_dhc.active;
     let mut promo_ev_pending = false;
     if ple_overlap {
-        begin_real_ple_prefetch_slot(model, slot, &[clamped_tok], pos)?;
+        begin_ple_prefetch_slot(model, slot, &[clamped_tok], pos)?;
     }
 
     for l in 0..n_layers {
@@ -148,9 +148,9 @@ pub(super) fn run_layers_m1_slot(
         let is_ple = l == ple_layer;
         if model.ple.is_real() && dl.attn_dhc.active && is_ple {
             if ple_overlap {
-                launch_real_ple_gpu_slot(model, slot, 1, pos)?;
+                launch_ple_gpu_slot(model, slot, 1, pos)?;
             } else {
-                run_real_ple_step_slot(model, slot, &[clamped_tok], pos)?;
+                run_ple_step_slot(model, slot, &[clamped_tok], pos)?;
             }
         }
 
@@ -513,7 +513,7 @@ pub(super) fn run_layers_m1_slot(
         }
         run_moe_m1(model, l, allow_eplb, is_prefill, &mut promo_ev_pending)?;
         if l == 0 && ple_overlap {
-            stage_real_ple_host_slot(model, slot, &[clamped_tok], pos)?;
+            stage_ple_host_slot(model, slot, &[clamped_tok], pos)?;
         }
     }
     Ok(())

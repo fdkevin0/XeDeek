@@ -39,7 +39,7 @@ pub fn encode_index<'a>(entries: impl ExactSizeIterator<Item = &'a DiskCheckpoin
         body.extend_from_slice(&m.qsa_k_bytes_per_layer.to_le_bytes());
         body.extend_from_slice(&m.qsa_s_bytes_per_layer.to_le_bytes());
         body.extend_from_slice(&m.qsa_idx_bytes_per_layer.to_le_bytes());
-        body.extend_from_slice(&m.real_ple_hist_bytes.to_le_bytes());
+        body.extend_from_slice(&m.ple_hist_bytes.to_le_bytes());
         body.extend_from_slice(&m.tok_hist[0].to_le_bytes());
         body.extend_from_slice(&m.tok_hist[1].to_le_bytes());
         body.extend_from_slice(&m.hit_count.to_le_bytes());
@@ -112,7 +112,7 @@ pub fn decode_index(raw: &[u8]) -> Result<Vec<DiskCheckpointMeta>, KvError> {
         let qsa_k_bytes_per_layer = r.read_u64()?;
         let qsa_s_bytes_per_layer = r.read_u64()?;
         let qsa_idx_bytes_per_layer = r.read_u64()?;
-        let real_ple_hist_bytes = r.read_u64()?;
+        let ple_hist_bytes = r.read_u64()?;
         let tok_hist = [r.read_i32()?, r.read_i32()?];
         let hit_count = r.read_u32()?;
 
@@ -171,7 +171,7 @@ pub fn decode_index(raw: &[u8]) -> Result<Vec<DiskCheckpointMeta>, KvError> {
             qsa_k_bytes_per_layer,
             qsa_s_bytes_per_layer,
             qsa_idx_bytes_per_layer,
-            real_ple_hist_bytes,
+            ple_hist_bytes,
             tok_hist,
             tokens,
             hot_expert_sketch,

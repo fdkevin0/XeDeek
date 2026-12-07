@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use xedeek_engine::{
-    FlashNextLoadOptions, FlashNextRunner, PleCompressedFormat, PleMetaBlob, PleNgramWindow,
-    PleTableBacking, RealPleCache,
+    FlashNextLoadOptions, FlashNextRunner, PleCache, PleCompressedFormat, PleMetaBlob,
+    PleNgramWindow, PleTableBacking,
 };
 
 fn test_model_dir() -> PathBuf {
@@ -39,8 +39,8 @@ fn prefill_options_default_and_ple_cache_unit() {
     let table = vec![0u8; 256 * PleCompressedFormat::W4a16.row_bytes(4)];
     let backing =
         PleTableBacking::from_ram_compressed(PleCompressedFormat::W4a16, 4, 256, table).unwrap();
-    let mut cache_a = RealPleCache::new(4, 256).unwrap();
-    let mut cache_b = RealPleCache::new(4, 256).unwrap();
+    let mut cache_a = PleCache::new(4, 256).unwrap();
+    let mut cache_b = PleCache::new(4, 256).unwrap();
     let mut out_a = vec![0u16; 16];
     let mut out_b = vec![0u16; 16];
     cache_a

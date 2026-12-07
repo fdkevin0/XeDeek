@@ -586,9 +586,9 @@ impl Collector for XedeekCollector {
         )?;
         emit_gauge_f64(
             &mut enc,
-            "xedeek_ddr5_bandwidth_gb_per_second",
-            "Most recent cold MoE DDR5 bandwidth in GB/s.",
-            s.last_ddr5_gb_s,
+            "xedeek_host_ram_bandwidth_gb_per_second",
+            "Most recent cold MoE host RAM bandwidth in GB/s.",
+            s.last_host_ram_gb_s,
         )?;
         if s.last_cpu_dominated_layers_pct >= 0.0 {
             emit_gauge_f64(

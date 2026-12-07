@@ -9,11 +9,10 @@ use xedeek_l0::{ArenaAlloc, DeviceArena, ImmediateList};
 
 pub(crate) use crate::causal_target::{upload_bytes_arena, upload_f32_arena, UploadStagingRing};
 use crate::flash_next::model_types::{
-    DevSlice, DynamicHcDeviceWeights, LinearWeight, RealPleState, WeightQuant, ZERO_ALLOC,
+    DevSlice, DynamicHcDeviceWeights, LinearWeight, PleTableState, WeightQuant, ZERO_ALLOC,
 };
-use crate::flash_next::prep::ple_real::{
-    open_direct_io_uring_with_cache, PleTableBacking, RealPleCache, REAL_PLE_CACHE_SETS,
-    REAL_PLE_CACHE_WAYS,
+use crate::flash_next::prep::ple_table::{
+    open_direct_io_uring_with_cache, PleCache, PleTableBacking, PLE_CACHE_SETS, PLE_CACHE_WAYS,
 };
 use crate::EngineError;
 
@@ -135,7 +134,7 @@ pub(crate) fn upload_dhc(
 
 /// Real PLE arena allocation handles reserved prior to `weight_arena.materialize()`.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct RealPleAllocs {
+pub(crate) struct PleTableAllocs {
     pub(crate) quant: WeightQuant,
     pub(crate) key_w: ArenaAlloc,
     pub(crate) key_s: ArenaAlloc,
@@ -148,14 +147,14 @@ pub(crate) struct RealPleAllocs {
 }
 
 /// Reserves Real Layer-1 PLE tensors in `weight_arena`.
-pub(crate) fn reserve_real_ple(
+pub(crate) fn reserve_ple_table(
     arena: &mut DeviceArena,
     hidden: usize,
     conv_k: usize,
     quant: WeightQuant,
-) -> Result<RealPleAllocs, EngineError> {
+) -> Result<PleTableAllocs, EngineError> {
     let hc_h = 4 * hidden;
-    Ok(RealPleAllocs {
+    Ok(PleTableAllocs {
         quant,
         key_w: arena.reserve(quant.qweight_bytes(hc_h, hidden))?,
         key_s: arena.reserve(quant.scale_bytes(hc_h, hidden))?,
@@ -168,44 +167,28 @@ pub(crate) fn reserve_real_ple(
     })
 }
 
-const BYTES_PER_GIB: f64 = 1_073_741_824.0;
-/// Minimum host RAM headroom kept free for OS, runtime, and prefix cache when prewarming
-/// read-only PLE shard mmaps into the Linux page cache (`8 GiB`).
-const PLE_PREWARM_MIN_HEADROOM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+use crate::flash_next::prep::budget::{HostMemoryPlan, PleHostStrategy};
 
-/// Returns `true` when host `MemAvailable` can hold the read-only PLE shard table in
-/// Linux page cache while retaining at least `max(8 GiB, ple_bytes / 8)` of free headroom.
-///
-/// Unlike in-RAM quantized tables (which allocate anonymous heap memory), `MADV_WILLNEED` /
-/// `MADV_POPULATE_READ` populates clean, reclaimable file-backed page cache in place without
-/// duplicating pages, so a `2x` threshold falsely disables RAM prewarm on 64-96 GiB hosts.
-#[must_use]
-pub(crate) fn should_prewarm_ple_in_ram(ple_bytes: u64, mem_available_bytes: Option<u64>) -> bool {
-    if ple_bytes == 0 {
-        return false;
-    }
-    let headroom = (ple_bytes / 8).max(PLE_PREWARM_MIN_HEADROOM_BYTES);
-    let required = ple_bytes.saturating_add(headroom);
-    mem_available_bytes.is_some_and(|avail| avail >= required)
-}
+const BYTES_PER_GIB: f64 = 1_073_741_824.0;
 
 /// Uploads Real Layer-1 PLE weights from HF safetensors and initializes the direct mmap / in-RAM backing.
 #[expect(
     clippy::too_many_arguments,
     reason = "bridges HF loader metadata, reserved device allocations, and runtime upload handles"
 )]
-pub(crate) fn upload_real_ple(
+pub(crate) fn upload_ple_table(
     cfg: &ModelConfig,
     loader: &SafetensorsLoader,
     layer_prefix: &str,
     hf_ple: &HfPleMeta,
     ple_quant: PleRamQuant,
-    allocs: RealPleAllocs,
+    host_plan: HostMemoryPlan,
+    allocs: PleTableAllocs,
     weight_arena: &mut DeviceArena,
     list: &mut ImmediateList,
     ring: &mut UploadStagingRing,
     conv_hist: DevSlice,
-) -> Result<RealPleState, EngineError> {
+) -> Result<PleTableState, EngineError> {
     let hidden = cfg.hidden_size as usize;
     let use_q8 = hf_ple.proj_dtype == TensorDType::Q8_0;
     let proj = load_ple_proj(loader, layer_prefix, cfg.ple_layer, use_q8)?;
@@ -236,12 +219,10 @@ pub(crate) fn upload_real_ple(
     upload_f32_arena(weight_arena, list, ring, conv_w, &meta.conv_w)?;
 
     let ple_dim = hf_ple.ple_dim;
-    let (backing, cache, cache_sets) = if ple_quant == PleRamQuant::Bf16Direct {
-        let ple_bytes: u64 = hf_ple.shards.iter().map(|s| s.byte_len).sum();
-        let mem_available_bytes = xedeek_cpu_moe::mmap::host_mem_available_bytes();
-        let ple_gib = ple_bytes as f64 / BYTES_PER_GIB;
-        let mem_avail_gib = mem_available_bytes.map(|b| b as f64 / BYTES_PER_GIB);
-        if should_prewarm_ple_in_ram(ple_bytes, mem_available_bytes) {
+    let ple_bytes: u64 = hf_ple.shards.iter().map(|s| s.byte_len).sum();
+    let ple_gib = ple_bytes as f64 / BYTES_PER_GIB;
+    let (backing, cache, cache_sets) = match host_plan.ple_strategy {
+        PleHostStrategy::RamPrewarmMmap => {
             let backing = PleTableBacking::open_direct_hf_mmap(hf_ple)?;
             if let PleTableBacking::DirectHfMmap {
                 ref mmaps,
@@ -265,15 +246,15 @@ pub(crate) fn upload_real_ple(
                     ple_mmap_mode = "ram_prewarm",
                     shards = mmaps.len(),
                     ple_gib,
-                    mem_avail_gib,
                     "configured direct HF PLE shard mmap strategy"
                 );
             }
             let total_rows = backing.total_rows();
-            let cache = RealPleCache::new(ple_dim, total_rows)?;
-            (backing, cache, REAL_PLE_CACHE_SETS)
-        } else {
-            let init = open_direct_io_uring_with_cache(hf_ple, mem_available_bytes)?;
+            let cache = PleCache::new(ple_dim, total_rows)?;
+            (backing, cache, PLE_CACHE_SETS)
+        }
+        PleHostStrategy::DirectIoUring => {
+            let init = open_direct_io_uring_with_cache(hf_ple, host_plan.ple_cache_sets)?;
             let cache_mib = init.cache_bytes as f64 / (1024.0 * 1024.0);
             tracing::info!(
                 ple_mmap_mode = "direct_io_uring",
@@ -281,18 +262,18 @@ pub(crate) fn upload_real_ple(
                 direct_io_active = init.direct_io_active,
                 shards = hf_ple.shards.len(),
                 ple_gib,
-                mem_avail_gib,
                 cache_sets = init.cache_sets,
                 cache_mib = format_args!("{cache_mib:.1}"),
                 "configured direct HF PLE O_DIRECT + io_uring strategy"
             );
             (init.backing, init.cache, init.cache_sets)
         }
-    } else {
-        let backing = PleTableBacking::open_from_hf(hf_ple, ple_quant)?;
-        let total_rows = backing.total_rows();
-        let cache = RealPleCache::new(ple_dim, total_rows)?;
-        (backing, cache, REAL_PLE_CACHE_SETS)
+        PleHostStrategy::InRamQuantized | PleHostStrategy::Disabled => {
+            let backing = PleTableBacking::open_from_hf(hf_ple, ple_quant)?;
+            let total_rows = backing.total_rows();
+            let cache = PleCache::new(ple_dim, total_rows)?;
+            (backing, cache, PLE_CACHE_SETS)
+        }
     };
 
     let total_rows = backing.total_rows();
@@ -301,11 +282,11 @@ pub(crate) fn upload_real_ple(
         ple_dim,
         total_rows,
         cache_sets,
-        cache_ways = REAL_PLE_CACHE_WAYS,
+        cache_ways = PLE_CACHE_WAYS,
         "initialized Layer-1 PLE table directly from HF shards"
     );
 
-    Ok(RealPleState {
+    Ok(PleTableState {
         backing,
         cache,
         meta,
@@ -331,25 +312,4 @@ pub(crate) fn upload_real_ple(
         conv_w,
         conv_hist,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::should_prewarm_ple_in_ram;
-
-    #[test]
-    fn should_prewarm_ple_enforces_page_cache_plus_headroom() {
-        const GIB: u64 = 1024 * 1024 * 1024;
-        assert!(!should_prewarm_ple_in_ram(0, Some(64 * GIB)));
-        assert!(!should_prewarm_ple_in_ram(10 * GIB, None));
-        // 10 GiB PLE needs 10 + 8 = 18 GiB available.
-        assert!(!should_prewarm_ple_in_ram(10 * GIB, Some(17 * GIB)));
-        assert!(should_prewarm_ple_in_ram(10 * GIB, Some(18 * GIB)));
-        // 38.15 GiB Qwen4 BF16 PLE needs ~46.15 GiB available: enabled on 69 GiB avail, disabled on 32-44 GiB.
-        let qwen4_ple_bytes = (38.15 * GIB as f64) as u64;
-        assert!(!should_prewarm_ple_in_ram(qwen4_ple_bytes, Some(32 * GIB)));
-        assert!(!should_prewarm_ple_in_ram(qwen4_ple_bytes, Some(44 * GIB)));
-        assert!(should_prewarm_ple_in_ram(qwen4_ple_bytes, Some(48 * GIB)));
-        assert!(should_prewarm_ple_in_ram(qwen4_ple_bytes, Some(69 * GIB)));
-    }
 }

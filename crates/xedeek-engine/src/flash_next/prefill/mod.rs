@@ -22,8 +22,8 @@ use crate::flash_next::runtime_ops::{
     run_dynamic_hc_input, stage_token_embeddings,
 };
 use crate::flash_next::runtime_ple_lm::{
-    begin_real_ple_prefetch_slot, launch_real_ple_gpu_slot, run_last_token_lm_head,
-    run_real_ple_step_slot, stage_real_ple_host_slot,
+    begin_ple_prefetch_slot, launch_ple_gpu_slot, run_last_token_lm_head, run_ple_step_slot,
+    stage_ple_host_slot,
 };
 use crate::flash_next::sparse_qsa::{
     run_host_sparse_qsa_row_slot, run_host_sparse_qsa_rows, sparse_budget_for,
@@ -170,14 +170,14 @@ pub(crate) fn run_prefill_chunk_layers(
         && model.ple.is_real()
         && model.layers[ple_layer].attn_dhc.active;
     if model.ple.is_real() {
-        begin_real_ple_prefetch_slot(model, 0, clamped, pos_start)?;
+        begin_ple_prefetch_slot(model, 0, clamped, pos_start)?;
     }
     for l in 0..n_layers {
         let pre_staged = ple_overlap && l == ple_layer;
         run_layer_pre_moe_slot(model, 0, l, clamped, pos_start, false, pre_staged)?;
         run_moe_prefill(model, l, m)?;
         if l == 0 && ple_overlap {
-            stage_real_ple_host_slot(model, 0, clamped, pos_start)?;
+            stage_ple_host_slot(model, 0, clamped, pos_start)?;
         }
     }
     Ok(())
@@ -247,7 +247,7 @@ pub fn prefill_chunk_slot(
     let clamped: Vec<i32> = toks.iter().map(|&t| t.clamp(0, vocab_max)).collect();
     stage_token_embeddings(model, &clamped, pos_start)?;
     if model.ple.is_real() {
-        begin_real_ple_prefetch_slot(model, slot, &clamped, pos_start)?;
+        begin_ple_prefetch_slot(model, slot, &clamped, pos_start)?;
     }
     let n_layers = model.layers.len();
     let ple_layer = model.config.ple_layer as usize;
@@ -260,7 +260,7 @@ pub fn prefill_chunk_slot(
         run_layer_pre_moe_slot(model, slot, l, &clamped, pos_start, false, pre_staged)?;
         run_moe_prefill(model, l, m)?;
         if l == 0 && ple_overlap {
-            stage_real_ple_host_slot(model, slot, &clamped, pos_start)?;
+            stage_ple_host_slot(model, slot, &clamped, pos_start)?;
         }
     }
     if m >= 2 {
@@ -320,9 +320,9 @@ pub(crate) fn run_layer_pre_moe_slot(
 
     if model.ple.is_real() && dl.attn_dhc.active && is_ple {
         if ple_pre_staged {
-            launch_real_ple_gpu_slot(model, slot, m, pos_start)?;
+            launch_ple_gpu_slot(model, slot, m, pos_start)?;
         } else {
-            run_real_ple_step_slot(model, slot, clamped, pos_start)?;
+            run_ple_step_slot(model, slot, clamped, pos_start)?;
         }
     }
 

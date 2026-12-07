@@ -452,9 +452,8 @@ impl LifecycleActor {
     fn compute_live_snapshot(&self) -> DaemonLifecycleSnapshot {
         let mut snap = self.snapshot.clone();
         if let Some(ref live) = self.live {
-            let keep_alive_secs = live
-                .keep_alive_override
-                .unwrap_or_else(|| read_unpoison(&self.shared.daemon_cfg).keep_alive_secs);
+            let keep_alive_secs = read_unpoison(&self.shared.daemon_cfg)
+                .effective_keep_alive_secs(live.keep_alive_override);
             if keep_alive_secs > 0 {
                 if let Some(entered_at) = live.idle_entered_at {
                     let deadline = entered_at + Duration::from_secs(keep_alive_secs);
@@ -475,7 +474,7 @@ impl LifecycleActor {
             let cfg = read_unpoison(&self.shared.daemon_cfg);
             (
                 cfg.idle_timeout_secs,
-                live.keep_alive_override.unwrap_or(cfg.keep_alive_secs),
+                cfg.effective_keep_alive_secs(live.keep_alive_override),
             )
         };
 
@@ -628,13 +627,16 @@ impl LifecycleActor {
                 }
                 drop(permit);
 
-                let default_keep_alive = read_unpoison(&self.shared.daemon_cfg).keep_alive_secs;
-                let mut keep_alive_secs = default_keep_alive;
-                if let Some(ref mut live) = self.live {
-                    live.gpu_idle = true;
-                    live.idle_entered_at = Some(TokioInstant::now());
-                    keep_alive_secs = live.keep_alive_override.unwrap_or(default_keep_alive);
-                }
+                let keep_alive_secs = {
+                    let cfg = read_unpoison(&self.shared.daemon_cfg);
+                    if let Some(ref mut live) = self.live {
+                        live.gpu_idle = true;
+                        live.idle_entered_at = Some(TokioInstant::now());
+                        cfg.effective_keep_alive_secs(live.keep_alive_override)
+                    } else {
+                        cfg.effective_keep_alive_secs(None)
+                    }
+                };
                 let snap = DaemonLifecycleSnapshot {
                     state: DaemonStateKind::Ready,
                     active_model: Some(model_id),
@@ -917,7 +919,7 @@ impl LifecycleActor {
             .max_batch_size
             .unwrap_or(daemon_cfg.max_batch_size)
             .clamp(1, 8);
-        let desired_keep_alive = req.keep_alive_secs.unwrap_or(daemon_cfg.keep_alive_secs);
+        let desired_keep_alive = daemon_cfg.effective_keep_alive_secs(req.keep_alive_secs);
 
         // Canonicalize effective values for idempotent comparison so explicit defaults
         // match implicit defaults while any reloaded ModelSpec change triggers reload.

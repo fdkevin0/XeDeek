@@ -23,8 +23,8 @@ use crate::flash_next::runtime_ops::{
     ensure_kv_backing_for_range_slot, run_dynamic_hc_input, stage_token_embeddings,
 };
 use crate::flash_next::runtime_ple_lm::{
-    begin_real_ple_prefetch_batch, launch_real_ple_gpu_batch, run_real_ple_batch_slots,
-    stage_real_ple_host_batch, PleSlotInput,
+    begin_ple_prefetch_batch, launch_ple_gpu_batch, run_ple_batch_slots, stage_ple_host_batch,
+    PleSlotInput,
 };
 use crate::flash_next::sparse_qsa::{
     run_host_sparse_qsa_row_slot, run_in_vram_sparse_qsa_row_slot, sparse_budget_for,
@@ -38,7 +38,7 @@ use super::{run_layers_m1_slot, DecodeSlotInput};
 /// Executes a batched (`M = B, k = 0`) decode step across `1..=max_batch_size` heterogeneous slots,
 /// writing Top-64 logits (`[B, 64]`) into `out_topk_vals` and `out_topk_ids`.
 ///
-/// Reuses existing `M = B` batched kernels (`stage_token_embeddings`, `run_real_ple_batch_slots`,
+/// Reuses existing `M = B` batched kernels (`stage_token_embeddings`, `run_ple_batch_slots`,
 /// `run_dynamic_hc_input`, `rmsnorm`, `w4a16_linear*`, `gdn_ab_proj_f16`, `hc_block_inject`,
 /// GPU Hot-MoE `moe_router_512_topk` / `moe_gate_up_swiglu_grouped` / `moe_down_grouped_accum`,
 /// `CpuMoeEngine::eval_cold_experts_batch_f16`, and LM Head `gpu_topk64_logits_f16`) while
@@ -135,7 +135,7 @@ pub fn forward_batch_decode_slots(
         let sparse_budget = sparse_budget_for(model);
         let mut promo_ev_pending = false;
         if ple_overlap {
-            begin_real_ple_prefetch_batch(model, &ple_inputs)?;
+            begin_ple_prefetch_batch(model, &ple_inputs)?;
         }
 
         for l in 0..n_layers {
@@ -143,9 +143,9 @@ pub fn forward_batch_decode_slots(
             let is_ple = l == ple_layer;
             if model.ple.is_real() && dl.attn_dhc.active && is_ple {
                 if ple_overlap {
-                    launch_real_ple_gpu_batch(model, &ple_inputs)?;
+                    launch_ple_gpu_batch(model, &ple_inputs)?;
                 } else {
-                    run_real_ple_batch_slots(model, &ple_inputs)?;
+                    run_ple_batch_slots(model, &ple_inputs)?;
                 }
             }
 
@@ -530,7 +530,7 @@ pub fn forward_batch_decode_slots(
             // Batched M = B MoE (GPU Hot-MoE + CPU Cold-MoE)
             run_moe_batch_slots(model, l, b, &mut promo_ev_pending)?;
             if l == 0 && ple_overlap {
-                stage_real_ple_host_batch(model, &ple_inputs)?;
+                stage_ple_host_batch(model, &ple_inputs)?;
             }
         }
     }

@@ -115,7 +115,7 @@ pub(crate) struct MetricsCoreSnapshot {
     pub(crate) last_batch_cold_dedup_ratio: f64,
     pub(crate) last_eplb_hits_before_eviction: f64,
     pub(crate) last_spin_wait_fallback_rate: f64,
-    pub(crate) last_ddr5_gb_s: f64,
+    pub(crate) last_host_ram_gb_s: f64,
     pub(crate) prewarm_complete: bool,
 }
 
@@ -283,7 +283,7 @@ pub(crate) struct MetricsState {
     last_batch_cold_dedup_ratio: AtomicF64,
     last_eplb_hits_before_eviction: AtomicF64,
     last_spin_wait_fallback_rate: AtomicF64,
-    last_ddr5_gb_s: AtomicF64,
+    last_host_ram_gb_s: AtomicF64,
     hist_ttft_s: Arc<AtomicHistogram<12>>,
     hist_tpot_s: Arc<AtomicHistogram<15>>,
     hist_itl_s: Arc<AtomicHistogram<12>>,
@@ -378,7 +378,7 @@ impl MetricsState {
             last_batch_cold_dedup_ratio: AtomicF64::new(0.0),
             last_eplb_hits_before_eviction: AtomicF64::new(-1.0),
             last_spin_wait_fallback_rate: AtomicF64::new(-1.0),
-            last_ddr5_gb_s: AtomicF64::new(0.0),
+            last_host_ram_gb_s: AtomicF64::new(0.0),
             hist_ttft_s: Arc::new(AtomicHistogram::new(TTFT_BUCKETS)),
             hist_tpot_s: Arc::new(AtomicHistogram::new(TPOT_BUCKETS)),
             hist_itl_s: Arc::new(AtomicHistogram::new(ITL_BUCKETS)),
@@ -593,7 +593,7 @@ impl MetricsState {
         self.last_batch_cold_dedup_ratio.store(0.0);
         self.last_eplb_hits_before_eviction.store(-1.0);
         self.last_spin_wait_fallback_rate.store(-1.0);
-        self.last_ddr5_gb_s.store(0.0);
+        self.last_host_ram_gb_s.store(0.0);
     }
 
     fn runtime_status(&self) -> RuntimeStatus {
@@ -1051,7 +1051,7 @@ impl MetricsState {
             last_batch_cold_dedup_ratio: self.last_batch_cold_dedup_ratio.load(),
             last_eplb_hits_before_eviction: self.last_eplb_hits_before_eviction.load(),
             last_spin_wait_fallback_rate: self.last_spin_wait_fallback_rate.load(),
-            last_ddr5_gb_s: self.last_ddr5_gb_s.load(),
+            last_host_ram_gb_s: self.last_host_ram_gb_s.load(),
             prewarm_complete: status.prewarm_complete,
         }
     }
@@ -1184,8 +1184,8 @@ impl MetricsState {
             self.last_l3_prefetch_recall
                 .store(rec.l3_prefetch_recall.clamp(0.0, 1.0));
         }
-        if rec.ddr5_gb_s.is_finite() && rec.ddr5_gb_s > 0.0 {
-            self.last_ddr5_gb_s.store(rec.ddr5_gb_s);
+        if rec.host_ram_gb_s.is_finite() && rec.host_ram_gb_s > 0.0 {
+            self.last_host_ram_gb_s.store(rec.host_ram_gb_s);
         }
         if rec.hw.cpu_dominated_layers_pct.is_finite() && rec.hw.cpu_dominated_layers_pct >= 0.0 {
             self.last_cpu_dominated_layers_pct

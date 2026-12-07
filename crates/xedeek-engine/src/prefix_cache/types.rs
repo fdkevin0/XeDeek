@@ -224,7 +224,7 @@ pub(crate) fn layout_from_disk_meta(
         && meta.qsa_k_bytes_per_layer as usize == exp.qsa_k_bytes_per_layer
         && meta.qsa_s_bytes_per_layer as usize == exp.qsa_s_bytes_per_layer
         && meta.qsa_idx_bytes_per_layer as usize == exp.qsa_idx_bytes_per_layer
-        && meta.real_ple_hist_bytes as usize == exp.ple_hist_bytes
+        && meta.ple_hist_bytes as usize == exp.ple_hist_bytes
         && meta.state_bytes as usize == exp.total_bytes;
     ok.then_some(exp)
 }

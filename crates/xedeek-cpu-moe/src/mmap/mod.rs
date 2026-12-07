@@ -2,6 +2,7 @@
 //! and unlinked `O_TMPFILE` spill mappings for large cold-expert banks.
 
 mod direct_block;
+mod direct_io;
 mod direct_ple;
 mod spill;
 

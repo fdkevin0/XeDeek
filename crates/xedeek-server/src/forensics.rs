@@ -208,7 +208,7 @@ fn emit_session_log(
             "wall_s": round_metric(ctx.wall_s, 4),
             "route_wait_ms": round_metric(ctx.gen.route_wait_ms, 2),
             "cpu_cold_ms": round_metric(ctx.gen.cpu_cold_ms, 2),
-            "ddr5_gb_s": round_metric(ctx.gen.ddr5_gb_s, 2),
+            "host_ram_gb_s": round_metric(ctx.gen.host_ram_gb_s, 2),
             "draft_ms": round_metric(ctx.gen.draft_ms, 2),
             "lm_head_ms": round_metric(ctx.gen.lm_head_ms, 2),
             "commit_ms": round_metric(ctx.gen.commit_ms, 2),

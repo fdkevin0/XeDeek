@@ -351,10 +351,9 @@ fn check_daemon_config(xdg: &XdgPaths) -> EnvDiagnostic {
             name: "daemon_config".into(),
             status: EnvCheckStatus::Ok,
             detail: format!(
-                "{} (bind {}:{}, batch={}, moe_threads={})",
+                "{} (bind {}, batch={}, moe_threads={})",
                 path.display(),
-                cfg.host,
-                cfg.port,
+                cfg.bind_addr(),
                 cfg.max_batch_size,
                 cfg.moe_cpu_threads
             ),

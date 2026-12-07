@@ -137,8 +137,11 @@ pub fn make_timings_json(
     if m.cpu_cold_ms > 0.0 {
         j.insert("cpu_cold_ms".into(), json!(round_metric(m.cpu_cold_ms, 2)));
     }
-    if m.ddr5_gb_s > 0.0 {
-        j.insert("ddr5_gb_s".into(), json!(round_metric(m.ddr5_gb_s, 2)));
+    if m.host_ram_gb_s > 0.0 {
+        j.insert(
+            "host_ram_gb_s".into(),
+            json!(round_metric(m.host_ram_gb_s, 2)),
+        );
     }
     if m.draft_ms > 0.0 {
         j.insert("draft_ms".into(), json!(round_metric(m.draft_ms, 2)));
@@ -284,7 +287,7 @@ pub fn make_completed_record(
         prefix_restore_ms: m.prefix_restore_ms,
         route_wait_ms: m.route_wait_ms,
         cpu_cold_ms: m.cpu_cold_ms,
-        ddr5_gb_s: m.ddr5_gb_s,
+        host_ram_gb_s: m.host_ram_gb_s,
         draft_ms: m.draft_ms,
         lm_head_ms: m.lm_head_ms,
         commit_ms: m.commit_ms,

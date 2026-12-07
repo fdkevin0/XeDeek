@@ -218,7 +218,10 @@ pub async fn run_tui(args: &TuiArgs, xdg: &XdgPaths) -> Result<()> {
 
 fn spawn_telemetry_poll(client: TuiClient, tx: UnboundedSender<TuiEvent>) {
     tokio::spawn(async move {
-        let (snapshot, models) = client.poll_telemetry().await;
+        let (snapshot, models, warnings) = client.poll_telemetry().await;
+        for warning in warnings {
+            let _ = tx.send(TuiEvent::LogLine(warning));
+        }
         let _ = tx.send(TuiEvent::Telemetry { snapshot, models });
     });
 }

@@ -264,7 +264,7 @@ tr:hover td{background:rgba(56,189,248,.04)}
         <div class="g-track"><div id="g-gtt" class="g-fill" style="width:0%;background:var(--purple)"></div></div>
       </div>
       <div>
-        <div class="g-head"><span>DDR5 Cold-MoE Bandwidth (64 GB/s cap)</span><span id="g-ddr5-txt" class="mono">—</span></div>
+        <div class="g-head"><span>Host RAM Cold-MoE Bandwidth</span><span id="g-ddr5-txt" class="mono">—</span></div>
         <div class="g-track"><div id="g-ddr5" class="g-fill" style="width:0%;background:var(--amber)"></div></div>
       </div>
     </div>
@@ -313,7 +313,7 @@ tr:hover td{background:rgba(56,189,248,.04)}
         <div class="spark-tip mono"></div>
       </div>
       <div class="spark-box" data-sp="ddr5">
-        <div class="spark-head"><strong>DDR5 GB/s</strong><span id="sp-ddr5-range" class="mono">—</span></div>
+        <div class="spark-head"><strong>Host RAM GB/s</strong><span id="sp-ddr5-range" class="mono">—</span></div>
         <svg id="svg-ddr5" class="spark" viewBox="0 0 300 70" preserveAspectRatio="none"></svg>
         <div class="spark-tip mono"></div>
       </div>
@@ -330,7 +330,7 @@ tr:hover td{background:rgba(56,189,248,.04)}
           <th>Time</th><th>Client</th><th>Tier+Restore</th><th class="num">Cached/Prompt</th>
           <th class="num">Gen</th><th class="num">TTFT</th><th class="num">Decode</th>
           <th class="num">Acc% / k / t·s</th><th class="num">ms/step</th>
-          <th class="num">dec / pre hit</th><th class="num">DDR5</th>
+          <th class="num">dec / pre hit</th><th class="num">RAM GB/s</th>
           <th class="num">swaps/r</th><th class="num">GAP (d+lm+c+s)</th><th>Finish</th>
         </tr>
       </thead>
@@ -711,7 +711,7 @@ function updateUI(d) {
 
   let lastDdr5 = 0;
   for (let i = rec.length - 1; i >= 0; i--) {
-    if (rec[i].ddr5_gb_s != null && Number(rec[i].ddr5_gb_s) > 0) { lastDdr5 = Number(rec[i].ddr5_gb_s); break; }
+    if (rec[i].host_ram_gb_s != null && Number(rec[i].host_ram_gb_s) > 0) { lastDdr5 = Number(rec[i].host_ram_gb_s); break; }
   }
   const ddr5Pct = Math.min(100, (lastDdr5 / 64.0) * 100);
   $('g-ddr5').style.width = ddr5Pct.toFixed(1) + '%';
@@ -755,7 +755,7 @@ function updateUI(d) {
        .map(e => ({idx: e.idx, ts: e.r.timestamp, v: Number(e.r.decode_vram_hit_rate ?? e.r.vram_hit_rate) * 100})),
     '#22c55e', $('sp-hit-range'), '%', 1);
   renderSparkline('ddr5', $('svg-ddr5'),
-    indexedRec.filter(e => e.r.ddr5_gb_s != null).map(e => ({idx: e.idx, ts: e.r.timestamp, v: Number(e.r.ddr5_gb_s)})),
+    indexedRec.filter(e => e.r.host_ram_gb_s != null).map(e => ({idx: e.idx, ts: e.r.timestamp, v: Number(e.r.host_ram_gb_s)})),
     '#a78bfa', $('sp-ddr5-range'), 'GB/s', 1);
 
   // Row 4: Forensic Table
@@ -796,7 +796,7 @@ function updateUI(d) {
         `<td class="num">${specCol}</td>` +
         `<td class="num">${r.ms_per_step != null ? Number(r.ms_per_step).toFixed(1) : '—'}</td>` +
         `<td class="num">${hitCol}</td>` +
-        `<td class="num">${r.ddr5_gb_s != null ? Number(r.ddr5_gb_s).toFixed(1) : '—'}</td>` +
+        `<td class="num">${r.host_ram_gb_s != null ? Number(r.host_ram_gb_s).toFixed(1) : '—'}</td>` +
         `<td class="num ${sprCls}">${sprVal != null ? Number(sprVal).toFixed(2) : '—'}</td>` +
         `<td class="num">${gapCol}</td>` +
         `<td><span class="pill pill-${fCls}">${f}</span></td>` +

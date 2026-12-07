@@ -5,21 +5,22 @@
 //! in a single `io_uring` batch (with automatic `tmpfs` non-`O_DIRECT` and `pread` fallbacks for
 //! restricted sandboxes and unit tests).
 
-use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
 use std::path::Path;
-use std::ptr::NonNull;
 
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::OpenOptionsExt;
 
+use super::direct_io::{
+    init_io_uring, open_direct_read, AlignedDmaPool, DirectIoBackend, DIRECT_IO_ALIGN,
+};
+#[cfg(target_os = "linux")]
+use super::direct_io::{submit_and_wait_all, submit_nonblocking};
 use crate::error::CpuMoeError;
 
 /// Alignment and sector block size in bytes for `O_DIRECT` I/O (`4 KiB`).
-pub const DIRECT_PLE_BLOCK_BYTES: usize = 4096;
+pub const DIRECT_PLE_BLOCK_BYTES: usize = DIRECT_IO_ALIGN;
 /// Default and maximum concurrent queue depth per `io_uring` batch submission (`256`).
 pub const DIRECT_PLE_MAX_BATCH: usize = 256;
 
@@ -47,69 +48,6 @@ struct OpenedShard {
     file: File,
     file_len: u64,
     direct_io: bool,
-}
-
-/// Reusable 4 KiB-aligned DMA bounce buffer pool (`0` per-step heap allocations).
-struct AlignedBouncePool {
-    ptr: NonNull<u8>,
-    layout: Layout,
-}
-
-// SAFETY: `AlignedBouncePool` owns its heap allocation exclusively and is only mutated through
-// `&mut DirectPleReader`.
-unsafe impl Send for AlignedBouncePool {}
-// SAFETY: Shared references only allow read access after all in-flight I/O completes.
-unsafe impl Sync for AlignedBouncePool {}
-
-impl AlignedBouncePool {
-    fn new(total_bytes: usize) -> Result<Self, CpuMoeError> {
-        let size = total_bytes.max(DIRECT_PLE_BLOCK_BYTES);
-        let layout = Layout::from_size_align(size, DIRECT_PLE_BLOCK_BYTES)
-            .map_err(|_| CpuMoeError::InvalidArgument("invalid bounce pool layout"))?;
-        // SAFETY: `layout.size() > 0` and alignment is a power of two (`4096`).
-        let raw = unsafe { alloc_zeroed(layout) };
-        let Some(ptr) = NonNull::new(raw) else {
-            handle_alloc_error(layout);
-        };
-        Ok(Self { ptr, layout })
-    }
-
-    #[inline]
-    fn slot_ptr_mut(&mut self, slot: usize, slot_bytes: usize) -> *mut u8 {
-        let off = slot * slot_bytes;
-        debug_assert!(off + slot_bytes <= self.layout.size());
-        // SAFETY: Caller bounds `slot < batch_cap` so `off + slot_bytes <= layout.size()`.
-        unsafe { self.ptr.as_ptr().add(off) }
-    }
-
-    #[inline]
-    fn slot_slice(&self, slot: usize, slot_bytes: usize) -> &[u8] {
-        let off = slot * slot_bytes;
-        debug_assert!(off + slot_bytes <= self.layout.size());
-        // SAFETY: `[off .. off + slot_bytes]` is within the live zero-initialized allocation
-        // and all in-flight kernel reads into this slot have completed before reading.
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(off), slot_bytes) }
-    }
-}
-
-impl Drop for AlignedBouncePool {
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` was allocated by `alloc_zeroed(self.layout)`.
-        unsafe {
-            dealloc(self.ptr.as_ptr(), self.layout);
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-enum IoBackend {
-    IoUring(Box<io_uring::IoUring>),
-    Pread,
-}
-
-#[cfg(not(target_os = "linux"))]
-enum IoBackend {
-    Pread,
 }
 
 /// Computes the 4 KiB-aligned bounce slot byte size guaranteed to cover any unaligned read of up to
@@ -141,11 +79,11 @@ pub const fn align_direct_range(byte_offset: u64, byte_len: usize) -> (u64, usiz
 /// Batched `O_DIRECT` + `io_uring` shard reader with reusable 4 KiB-aligned DMA bounce buffers.
 pub struct DirectPleReader {
     files: Vec<OpenedShard>,
-    bounce: AlignedBouncePool,
+    bounce: AlignedDmaPool,
     slot_bytes: usize,
     max_row_bytes: usize,
     batch_cap: usize,
-    backend: IoBackend,
+    backend: DirectIoBackend,
     pending_meta: Vec<PendingSlotMeta>,
     pending_count: usize,
     pending_submitted: bool,
@@ -185,8 +123,8 @@ impl DirectPleReader {
         for p in paths {
             files.push(open_shard_direct(p.as_ref())?);
         }
-        let bounce = AlignedBouncePool::new(total_bounce)?;
-        let backend = init_backend(cap);
+        let bounce = AlignedDmaPool::new(total_bounce)?;
+        let backend = init_io_uring(cap);
 
         Ok(Self {
             files,
@@ -216,14 +154,7 @@ impl DirectPleReader {
     /// Returns `true` when backed by Linux `io_uring` (vs `pread` fallback).
     #[must_use]
     pub fn is_io_uring_active(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            matches!(self.backend, IoBackend::IoUring(_))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            false
-        }
+        self.backend.is_io_uring()
     }
 
     /// Returns `true` when every opened shard succeeded with `O_DIRECT`.
@@ -268,7 +199,7 @@ impl DirectPleReader {
         self.pending_submitted = false;
 
         #[cfg(target_os = "linux")]
-        if let IoBackend::IoUring(ref mut ring) = self.backend {
+        if let DirectIoBackend::IoUring(ref mut ring) = self.backend {
             let mut pushed = 0usize;
             for slot in 0..count {
                 let meta = self.pending_meta[slot];
@@ -435,19 +366,13 @@ impl DirectPleReader {
 
     fn finish_pending_into_bounce(&mut self, count: usize) -> Result<(), CpuMoeError> {
         #[cfg(target_os = "linux")]
-        if let IoBackend::IoUring(ref mut ring) = self.backend {
+        if let DirectIoBackend::IoUring(ref mut ring) = self.backend {
             if self.pending_submitted {
                 let mut completed = 0usize;
                 let mut first_err: Option<io::Error> = None;
                 while completed < count {
                     let want = count - completed;
-                    loop {
-                        match ring.submit_and_wait(want) {
-                            Ok(_) => break,
-                            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                            Err(err) => return Err(err.into()),
-                        }
-                    }
+                    submit_and_wait_all(ring, want)?;
                     let mut cq = ring.completion();
                     for cqe in &mut cq {
                         completed += 1;
@@ -508,72 +433,14 @@ impl Drop for DirectPleReader {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn submit_nonblocking(ring: &mut io_uring::IoUring) -> Result<(), CpuMoeError> {
-    loop {
-        match ring.submit() {
-            Ok(_) => return Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(err) => return Err(err.into()),
-        }
-    }
-}
-
-fn init_backend(batch_cap: usize) -> IoBackend {
-    #[cfg(target_os = "linux")]
-    {
-        match io_uring::IoUring::new(batch_cap as u32) {
-            Ok(ring) => IoBackend::IoUring(Box::new(ring)),
-            Err(_) => IoBackend::Pread,
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = batch_cap;
-        IoBackend::Pread
-    }
-}
-
 fn open_shard_direct(path: &Path) -> Result<OpenedShard, CpuMoeError> {
-    #[cfg(target_os = "linux")]
-    {
-        match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECT | libc::O_CLOEXEC)
-            .open(path)
-        {
-            Ok(file) => {
-                let file_len = file.metadata()?.len();
-                return Ok(OpenedShard {
-                    file,
-                    file_len,
-                    direct_io: true,
-                });
-            }
-            Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {}
-            Err(err) => return Err(err.into()),
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_CLOEXEC)
-            .open(path)?;
-        let file_len = file.metadata()?.len();
-        Ok(OpenedShard {
-            file,
-            file_len,
-            direct_io: false,
-        })
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let file = OpenOptions::new().read(true).open(path)?;
-        let file_len = file.metadata()?.len();
-        Ok(OpenedShard {
-            file,
-            file_len,
-            direct_io: false,
-        })
-    }
+    let (file, direct_io) = open_direct_read(path)?;
+    let file_len = file.metadata()?.len();
+    Ok(OpenedShard {
+        file,
+        file_len,
+        direct_io,
+    })
 }
 
 fn pread_into_aligned(

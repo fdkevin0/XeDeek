@@ -1,7 +1,8 @@
 //! VRAM budget estimation and 48-layer non-uniform hot-slot water-fill planner.
 
-use crate::flash_next::model_config_types::MAX_FLASH_NEXT_BATCH_SIZE;
+use crate::flash_next::model_config_types::{ColdExpertBackingOverride, MAX_FLASH_NEXT_BATCH_SIZE};
 pub use crate::flash_next::model_config_types::{MAX_PCIE_MISSES, PREFILL_CHUNK_M};
+use crate::flash_next::prep::ple_table::{PLE_CACHE_SETS, PLE_CACHE_WAYS};
 use crate::kv::KV_PAGE_TOKENS;
 use crate::lm_head::WeightQuant;
 use crate::policy::{compute_greedy_waterfill_caps, compute_nonuniform_layer_caps};
@@ -11,6 +12,7 @@ use xedeek_core::quant::nvfp4::Nvfp4G16Spec;
 use xedeek_core::quant::w3a16::W3A16G64Spec;
 use xedeek_core::quant::w4a16::W4A16G128Spec;
 use xedeek_core::{ModelConfig, TensorDType, EAGLE3_MAX_AUX_LAYERS};
+use xedeek_hf::PleRamQuant;
 
 /// 1 MiB in bytes (`1024 * 1024`).
 pub const VRAM_MIB: usize = 1024 * 1024;
@@ -99,7 +101,7 @@ pub struct VramBudgetParams {
     /// Padded DHC up-projection K dimension (`>= dhc_lowrank`, multiple of `128`).
     pub dhc_up_k_pad: usize,
     /// True when real Layer-1 PLE N-gram lookup is active.
-    pub real_ple_mode: bool,
+    pub ple_mode: bool,
     /// Real Layer-1 PLE projection quantization format (`W4A16G128` for `PLE1`, `Q8G128` for `PLE2`).
     pub ple_proj_quant: WeightQuant,
     /// True when 12-layer QSA KV cache spills to pinned host DDR5 beyond 16K VRAM slots.
@@ -123,7 +125,7 @@ impl VramBudgetParams {
             dhc_quant: WeightQuant::W4A16G128,
             dhc_lowrank: 320,
             dhc_up_k_pad: 384,
-            real_ple_mode: true,
+            ple_mode: true,
             ple_proj_quant: WeightQuant::W4A16G128,
             host_sparse_kv: false,
             effective_vram_cap_bytes,
@@ -208,7 +210,7 @@ pub fn estimate_vram_budget_slots(
         .filter(|&l| !cfg.is_gdn_layer(l as u32))
         .count();
     let n_gdn = n_layers.saturating_sub(n_qsa);
-    let has_ple = params.real_ple_mode;
+    let has_ple = params.ple_mode;
 
     let hidden = cfg.hidden_size as usize;
     let inter = cfg.moe_intermediate_size as usize;
@@ -553,6 +555,234 @@ pub fn plan_nonuniform_hot_caps(
     Ok(uniform)
 }
 
+/// Minimum free disk headroom retained beyond the unlinked cold-expert spill size (`4 GiB`).
+pub const COLD_EXPERT_SPILL_DISK_HEADROOM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Auto-mode host RAM threshold (`45%`) when PLE resides in Linux Page Cache (`RamPrewarmMmap`).
+pub const COLD_EXPERT_RAM_PCT_WITH_PLE_PAGE_CACHE: u64 = 45;
+/// Auto-mode host RAM threshold (`75%`) when PLE bypasses Linux Page Cache (`DirectIoUring` or disabled).
+pub const COLD_EXPERT_RAM_PCT_WITHOUT_PLE_PAGE_CACHE: u64 = 75;
+/// Minimum host RAM headroom kept free for OS, runtime, and prefix cache when prewarming
+/// read-only PLE shard mmaps into the Linux page cache (`8 GiB`).
+pub const PLE_PREWARM_MIN_HEADROOM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// Minimum host RAM headroom kept free for OS, KV, and runtime when auto-sizing the bounded
+/// user-space PLE cache under `DirectIoUring` (`12 GiB`).
+pub const DIRECT_PLE_CACHE_RAM_FLOOR_BYTES: u64 = 12 * 1024 * 1024 * 1024;
+/// Minimum target size for the bounded user-space PLE cache under `DirectIoUring` (`256 MiB`).
+pub const DIRECT_PLE_CACHE_MIN_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum target size for the bounded user-space PLE cache under `DirectIoUring` (`6 GiB`).
+pub const DIRECT_PLE_CACHE_MAX_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+
+/// Backing mode selected for `FlashNextMoe` host cold expert weights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColdExpertBacking {
+    /// Resident heap `Vec` storage.
+    Heap,
+    /// Unlinked `O_TMPFILE` read-only file-backed mmap (`MADV_RANDOM`, 0 B persistent residue).
+    TmpFileMmap,
+}
+
+impl ColdExpertBacking {
+    /// Short telemetry identifier (`"heap"` or `"tmpfile_mmap"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Heap => "heap",
+            Self::TmpFileMmap => "tmpfile_mmap",
+        }
+    }
+}
+
+/// Host backing strategy selected for the Layer-1 PLE N-gram table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PleHostStrategy {
+    /// Model has no PLE table.
+    Disabled,
+    /// Quantized in-RAM compressed PLE table (`Q8_0` or `W4a16`).
+    InRamQuantized,
+    /// Read-only direct HF shard mmap prewarmed into Linux Page Cache (`MADV_POPULATE_READ`).
+    RamPrewarmMmap,
+    /// `O_DIRECT` + `io_uring` shard reads backed by a bounded user-space FP16 LRU cache.
+    DirectIoUring,
+}
+
+/// Pure deterministic input snapshot for [`HostMemoryPlan::plan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostMemoryInput {
+    /// Total byte size of all host cold expert banks across all layers.
+    pub total_cold_bytes: u64,
+    /// Requested PLE quantization / direct-mmap mode.
+    pub ple_quant: PleRamQuant,
+    /// Total byte size of HF PLE shards (`0` if the model has no PLE table).
+    pub ple_bytes: u64,
+    /// PLE embedding dimension (`0` if the model has no PLE table).
+    pub ple_dim: usize,
+    /// Total PLE N-gram table row count (`0` if the model has no PLE table).
+    pub ple_total_rows: u64,
+    /// Host `MemAvailable` probed once before loading begins.
+    pub avail_ram_bytes: Option<u64>,
+    /// Free disk bytes on the cold-expert spill filesystem probed once before loading begins.
+    pub avail_disk_bytes: Option<u64>,
+    /// Optional explicit cold-expert backing override.
+    pub cold_backing_override: ColdExpertBackingOverride,
+}
+
+/// Unified, deterministic host memory placement plan for cold MoE experts and Layer-1 PLE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostMemoryPlan {
+    /// Cold-expert backing (`Heap` vs `TmpFileMmap`).
+    pub cold_backing: ColdExpertBacking,
+    /// Machine-readable reason code for `cold_backing`.
+    pub cold_backing_reason: &'static str,
+    /// Selected Layer-1 PLE host strategy.
+    pub ple_strategy: PleHostStrategy,
+    /// Power-of-two set count for the user-space FP16 PLE cache.
+    pub ple_cache_sets: usize,
+}
+
+impl HostMemoryPlan {
+    /// Computes the complete cold-expert and PLE host memory plan from a single upfront probe.
+    #[must_use]
+    pub fn plan(input: &HostMemoryInput) -> Self {
+        let ple_strategy = if input.ple_bytes == 0 {
+            PleHostStrategy::Disabled
+        } else if input.ple_quant != PleRamQuant::Bf16Direct {
+            PleHostStrategy::InRamQuantized
+        } else {
+            let rem_after_cold = input
+                .avail_ram_bytes
+                .map(|ram| ram.saturating_sub(input.total_cold_bytes));
+            if should_prewarm_ple_in_ram(input.ple_bytes, rem_after_cold) {
+                PleHostStrategy::RamPrewarmMmap
+            } else {
+                PleHostStrategy::DirectIoUring
+            }
+        };
+
+        let ple_uses_page_cache = matches!(ple_strategy, PleHostStrategy::RamPrewarmMmap);
+        let (cold_backing, cold_backing_reason) = select_cold_expert_backing(
+            input.total_cold_bytes,
+            input.avail_ram_bytes,
+            input.avail_disk_bytes,
+            ple_uses_page_cache,
+            input.cold_backing_override,
+        );
+
+        let ple_cache_sets = if matches!(ple_strategy, PleHostStrategy::DirectIoUring) {
+            let rem_ram = match cold_backing {
+                ColdExpertBacking::Heap => input
+                    .avail_ram_bytes
+                    .map(|ram| ram.saturating_sub(input.total_cold_bytes)),
+                ColdExpertBacking::TmpFileMmap => input.avail_ram_bytes,
+            };
+            compute_direct_ple_cache_sets(input.ple_dim, input.ple_total_rows, rem_ram)
+        } else {
+            PLE_CACHE_SETS
+        };
+
+        Self {
+            cold_backing,
+            cold_backing_reason,
+            ple_strategy,
+            ple_cache_sets,
+        }
+    }
+}
+
+/// Returns `true` when host `MemAvailable` can hold the read-only PLE shard table in Linux
+/// page cache while retaining at least `max(8 GiB, ple_bytes / 8)` of free headroom.
+#[must_use]
+pub(crate) fn should_prewarm_ple_in_ram(ple_bytes: u64, mem_available_bytes: Option<u64>) -> bool {
+    if ple_bytes == 0 {
+        return false;
+    }
+    let headroom = (ple_bytes / 8).max(PLE_PREWARM_MIN_HEADROOM_BYTES);
+    let required = ple_bytes.saturating_add(headroom);
+    mem_available_bytes.is_some_and(|avail| avail >= required)
+}
+
+/// Selects cold-expert host backing (`Heap` vs `TmpFileMmap`) from cold footprint, host RAM,
+/// spill disk headroom, whether PLE uses Linux Page Cache, and optional override.
+#[must_use]
+pub(crate) fn select_cold_expert_backing(
+    total_cold_bytes: u64,
+    avail_ram_bytes: Option<u64>,
+    avail_disk_bytes: Option<u64>,
+    ple_uses_page_cache: bool,
+    override_mode: ColdExpertBackingOverride,
+) -> (ColdExpertBacking, &'static str) {
+    if total_cold_bytes == 0 {
+        return (ColdExpertBacking::Heap, "empty");
+    }
+    let required_disk = total_cold_bytes.saturating_add(COLD_EXPERT_SPILL_DISK_HEADROOM_BYTES);
+    let has_enough_disk = avail_disk_bytes.is_none_or(|free| free >= required_disk);
+
+    match override_mode {
+        ColdExpertBackingOverride::ForceHeap => (ColdExpertBacking::Heap, "env_override_heap"),
+        ColdExpertBackingOverride::ForceTmpFileMmap => {
+            if has_enough_disk {
+                (ColdExpertBacking::TmpFileMmap, "env_override_tmpfile_mmap")
+            } else {
+                (ColdExpertBacking::Heap, "env_override_insufficient_disk")
+            }
+        }
+        ColdExpertBackingOverride::Auto => {
+            let ram_pct = if ple_uses_page_cache {
+                COLD_EXPERT_RAM_PCT_WITH_PLE_PAGE_CACHE
+            } else {
+                COLD_EXPERT_RAM_PCT_WITHOUT_PLE_PAGE_CACHE
+            };
+            let exceeds_ram_threshold = avail_ram_bytes.is_some_and(|ram| {
+                let threshold = (ram / 100) * ram_pct + ((ram % 100) * ram_pct) / 100;
+                total_cold_bytes > threshold
+            });
+            if exceeds_ram_threshold {
+                if has_enough_disk {
+                    (ColdExpertBacking::TmpFileMmap, "ram_threshold_exceeded")
+                } else {
+                    (ColdExpertBacking::Heap, "insufficient_disk_fallback")
+                }
+            } else {
+                (ColdExpertBacking::Heap, "fits_in_ram")
+            }
+        }
+    }
+}
+
+/// Computes a power-of-two set count for the bounded user-space FP16 PLE cache under
+/// [`PleHostStrategy::DirectIoUring`] from remaining host RAM headroom.
+#[must_use]
+pub(crate) fn compute_direct_ple_cache_sets(
+    ple_dim: usize,
+    total_rows: u64,
+    avail_ram_bytes: Option<u64>,
+) -> usize {
+    if ple_dim == 0 || total_rows == 0 {
+        return 1;
+    }
+    let bytes_per_line = (2 * std::mem::size_of::<u64>()) + ple_dim * std::mem::size_of::<u16>();
+    let bytes_per_set = PLE_CACHE_WAYS.saturating_mul(bytes_per_line).max(1);
+    let target_bytes = match avail_ram_bytes {
+        Some(avail) => {
+            let headroom = avail.saturating_sub(DIRECT_PLE_CACHE_RAM_FLOOR_BYTES);
+            (headroom / 2).clamp(DIRECT_PLE_CACHE_MIN_BYTES, DIRECT_PLE_CACHE_MAX_BYTES)
+        }
+        None => DIRECT_PLE_CACHE_MIN_BYTES,
+    };
+    let raw_sets = usize::try_from(target_bytes / (bytes_per_set as u64)).unwrap_or(usize::MAX);
+    let pow2_sets = if raw_sets == 0 {
+        1
+    } else {
+        1usize << (usize::BITS - 1 - raw_sets.leading_zeros())
+    };
+    let table_sets_u64 = total_rows.div_ceil(PLE_CACHE_WAYS as u64);
+    let table_cap = usize::try_from(table_sets_u64)
+        .ok()
+        .and_then(usize::checked_next_power_of_two)
+        .unwrap_or(usize::MAX)
+        .max(1);
+    pow2_sets.min(table_cap).max(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -768,7 +998,7 @@ mod tests {
             dhc_quant: WeightQuant::W4A16G128,
             dhc_lowrank: 256,
             dhc_up_k_pad: 256,
-            real_ple_mode: true,
+            ple_mode: true,
             ple_proj_quant: WeightQuant::W4A16G128,
             host_sparse_kv: false,
             effective_vram_cap_bytes: effective_cap,
@@ -796,5 +1026,100 @@ mod tests {
             mtp_reserve,
         );
         assert_eq!(resolved, effective_cap);
+    }
+
+    #[test]
+    fn host_memory_plan_selects_optimal_backing_across_64g_92g_and_192g_hosts() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let ple_bytes = (38.15 * GIB as f64) as u64;
+        let base = HostMemoryInput {
+            total_cold_bytes: 58 * GIB,
+            ple_quant: PleRamQuant::Bf16Direct,
+            ple_bytes,
+            ple_dim: 160,
+            ple_total_rows: 320_000_000,
+            avail_ram_bytes: None,
+            avail_disk_bytes: Some(200 * GIB),
+            cold_backing_override: ColdExpertBackingOverride::Auto,
+        };
+
+        // 64 GiB host (~58 GiB avail): O_DIRECT PLE + TmpFileMmap cold experts.
+        let plan_64g = HostMemoryPlan::plan(&HostMemoryInput {
+            avail_ram_bytes: Some(58 * GIB),
+            ..base
+        });
+        assert_eq!(plan_64g.cold_backing, ColdExpertBacking::TmpFileMmap);
+        assert_eq!(plan_64g.cold_backing_reason, "ram_threshold_exceeded");
+        assert_eq!(plan_64g.ple_strategy, PleHostStrategy::DirectIoUring);
+        assert_eq!(plan_64g.ple_cache_sets, 2_097_152);
+
+        // 91.7 GiB host (~85 GiB avail): O_DIRECT PLE + Heap cold experts (75% threshold = 63.75 GiB >= 58 GiB)
+        // + 5.25 GiB user-space PLE cache sized from remaining 27 GiB headroom.
+        let plan_92g = HostMemoryPlan::plan(&HostMemoryInput {
+            avail_ram_bytes: Some(85 * GIB),
+            ..base
+        });
+        assert_eq!(plan_92g.cold_backing, ColdExpertBacking::Heap);
+        assert_eq!(plan_92g.cold_backing_reason, "fits_in_ram");
+        assert_eq!(plan_92g.ple_strategy, PleHostStrategy::DirectIoUring);
+        assert_eq!(plan_92g.ple_cache_sets, 2_097_152);
+
+        // 192 GiB EPYC (~184 GiB avail): RamPrewarmMmap PLE + Heap cold experts.
+        let plan_192g = HostMemoryPlan::plan(&HostMemoryInput {
+            avail_ram_bytes: Some(184 * GIB),
+            ..base
+        });
+        assert_eq!(plan_192g.cold_backing, ColdExpertBacking::Heap);
+        assert_eq!(plan_192g.cold_backing_reason, "fits_in_ram");
+        assert_eq!(plan_192g.ple_strategy, PleHostStrategy::RamPrewarmMmap);
+        assert_eq!(plan_192g.ple_cache_sets, PLE_CACHE_SETS);
+
+        // Low disk headroom on 64 GiB host falls back safely to Heap.
+        let plan_low_disk = HostMemoryPlan::plan(&HostMemoryInput {
+            avail_ram_bytes: Some(58 * GIB),
+            avail_disk_bytes: Some(50 * GIB),
+            ..base
+        });
+        assert_eq!(plan_low_disk.cold_backing, ColdExpertBacking::Heap);
+        assert_eq!(
+            plan_low_disk.cold_backing_reason,
+            "insufficient_disk_fallback"
+        );
+
+        // Explicit env overrides & parser checks.
+        assert_eq!(
+            ColdExpertBackingOverride::parse_env(Some("heap")),
+            ColdExpertBackingOverride::ForceHeap
+        );
+        assert_eq!(
+            ColdExpertBackingOverride::parse_env(Some("tmpfile")),
+            ColdExpertBackingOverride::ForceTmpFileMmap
+        );
+        assert_eq!(
+            ColdExpertBackingOverride::parse_env(None),
+            ColdExpertBackingOverride::Auto
+        );
+        let plan_force_heap = HostMemoryPlan::plan(&HostMemoryInput {
+            avail_ram_bytes: Some(58 * GIB),
+            cold_backing_override: ColdExpertBackingOverride::ForceHeap,
+            ..base
+        });
+        assert_eq!(plan_force_heap.cold_backing, ColdExpertBacking::Heap);
+        assert_eq!(plan_force_heap.cold_backing_reason, "env_override_heap");
+
+        // Cache-set headroom scaling bounds.
+        assert_eq!(
+            compute_direct_ple_cache_sets(160, 320_000_000, None),
+            65_536
+        );
+        assert_eq!(
+            compute_direct_ple_cache_sets(160, 320_000_000, Some(10 * GIB)),
+            65_536
+        );
+        assert_eq!(
+            compute_direct_ple_cache_sets(160, 320_000_000, Some(20 * GIB)),
+            1_048_576
+        );
+        assert_eq!(compute_direct_ple_cache_sets(160, 16, Some(27 * GIB)), 2);
     }
 }

@@ -53,7 +53,7 @@ fn real_r60_hf_dir_manifest_and_budget_under_50ms() {
             dhc_quant,
             dhc_lowrank: dhc0.lowrank,
             dhc_up_k_pad: dhc0.up_k_pad,
-            real_ple_mode: true,
+            ple_mode: true,
             ple_proj_quant,
             host_sparse_kv: true,
             effective_vram_cap_bytes: cap_1483,

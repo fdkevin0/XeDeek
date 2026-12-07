@@ -20,7 +20,10 @@ use xedeek_engine::inkling::{InklingLoadOptions, InklingRunner};
 use xedeek_engine::qwen38_dense::{Qwen38DenseOptions, Qwen38DenseRunner};
 use xedeek_engine::qwen3_dense::{Qwen3DenseOptions, Qwen3DenseRunner};
 use xedeek_engine::spec_decode::{parse_adaptive_k_mode, SpecDecodeConfig};
-use xedeek_engine::{CausalTarget, FlashNextLoadOptions, FlashNextRunner, ManagedCausalEngine};
+use xedeek_engine::{
+    CausalTarget, ColdExpertBackingOverride, FlashNextLoadOptions, FlashNextRunner,
+    ManagedCausalEngine,
+};
 use xedeek_hf::tokenizer::BpeTokenizer;
 use xedeek_hf::{
     detect_draft_family, estimate_draft_vram_reserve_bytes, has_available_draft, inspect_hf_dir,
@@ -444,6 +447,10 @@ impl DefaultEngineBuilder {
                     kv_cache_disk_gb: daemon_cfg.kv_cache_disk_gb,
                     kv_cache_ttl_hours: daemon_cfg.kv_cache_ttl_hours,
                     max_batch_size,
+                    cold_expert_spill_dir: Some(xdg.cache_dir.clone()),
+                    cold_expert_backing: ColdExpertBackingOverride::parse_env(
+                        std::env::var("XEDEEK_COLD_EXPERT_MMAP").ok().as_deref(),
+                    ),
                     ..FlashNextLoadOptions::default()
                 };
                 Arc::new(
