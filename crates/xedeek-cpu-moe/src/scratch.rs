@@ -35,6 +35,8 @@ pub(crate) struct GuTask {
     pub(crate) ag: usize,
     pub(crate) base: usize,
     pub(crate) bn: usize,
+    pub(crate) tile_b: usize,
+    pub(crate) tile_n: usize,
     pub(crate) mg: usize,
 }
 

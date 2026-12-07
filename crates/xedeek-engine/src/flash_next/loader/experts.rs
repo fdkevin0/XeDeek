@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::policy::residency::{adaptive_prompt_fill_swaps, SwapDecision};
+use crate::policy::residency::{prompt_fill_swap_budget, SwapDecision};
 use crate::policy::ExpertResidencyTracker;
 use half::f16;
 use xedeek_core::TensorDType;
@@ -69,7 +69,7 @@ pub(crate) fn seed_layer_hot_order(
             .total_cmp(&scores[a as usize])
             .then(a.cmp(&b))
     });
-    residency.init_hot_order(layer as u32, &order)?;
+    residency.init_heuristic_hot_order(layer as u32, &order)?;
     Ok(())
 }
 
@@ -454,12 +454,13 @@ pub(crate) fn apply_prompt_hot_fill(
     let num_e = model.config.num_experts as usize;
     let mut decisions: Vec<SwapDecision> = Vec::new();
     let mut promo_pending = false;
+    let is_cold_start = !from_sketch && model.residency.is_cold_warmup();
     for l in 0..model.layers.len() {
         let lcap = model.layer_hot_caps[l] as usize;
         if lcap == 0 || lcap >= num_e {
             continue;
         }
-        let max_swaps = adaptive_prompt_fill_swaps(lcap, prompt_tokens);
+        let max_swaps = prompt_fill_swap_budget(lcap, prompt_tokens, is_cold_start);
         if max_swaps == 0 {
             continue;
         }

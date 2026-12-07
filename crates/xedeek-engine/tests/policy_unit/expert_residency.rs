@@ -4,7 +4,8 @@ use proptest::prelude::*;
 use rand::{seq::SliceRandom, Rng, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use xedeek_engine::policy::residency::{
-    adaptive_prompt_fill_swaps, SwapDecision, INVALID_SKETCH_EXPERT,
+    adaptive_prompt_fill_swaps, prompt_fill_swap_budget, SwapDecision, COLD_START_DEEP_ROUND_SWAPS,
+    COLD_START_WARM_ROUND_SWAPS, INVALID_SKETCH_EXPERT,
 };
 use xedeek_engine::policy::{
     compute_auto_l2_prefix_cache_bytes, compute_greedy_waterfill_caps, compute_l3_prefetch_experts,
@@ -569,6 +570,81 @@ fn has_prompt_hot_fill_candidates_matches_plan_across_all_modes() {
         .unwrap();
     assert_eq!(swaps.len(), 1);
     assert_eq!(swaps[0].promote_expert, 6);
+}
+
+#[test]
+fn cold_start_heuristic_seed_enables_short_prompt_fill_and_adaptive_round_budget() {
+    assert_eq!(prompt_fill_swap_budget(101, 256, false), 8);
+    assert_eq!(prompt_fill_swap_budget(101, 256, true), 24);
+    assert_eq!(prompt_fill_swap_budget(101, 4_096, true), 32);
+    assert_eq!(prompt_fill_swap_budget(10, 256, true), 5);
+
+    let cfg = ExpertResidencyConfig {
+        num_layers: 1,
+        num_experts: 8,
+        hot_capacity: 2,
+        hysteresis_ratio: 1.5,
+        min_freq_margin: 5,
+        halve_interval: 384,
+        ..Default::default()
+    };
+    let order = [0u32, 1, 2, 3, 4, 5, 6, 7];
+
+    // Persisted XDHOT02 seed keeps [9..16] priors and resists a short 8-token (2-block) prompt.
+    let mut persisted = ExpertResidencyTracker::new(cfg.clone()).unwrap();
+    persisted.init_hot_order(0, &order).unwrap();
+    assert!(!persisted.is_cold_warmup());
+    assert_eq!(persisted.freq(0, 0).unwrap(), 16);
+    persisted.record_prefill_token(0, &[0, 5], 2).unwrap();
+    persisted.record_prefill_token(0, &[0, 5], 2).unwrap();
+    persisted.record_prefill_token(0, &[0, 5], 2).unwrap();
+    persisted.record_prefill_token(0, &[0, 5], 2).unwrap();
+    persisted.record_prefill_token(0, &[0, 5], 2).unwrap();
+    persisted.record_prefill_token(0, &[0, 5], 2).unwrap();
+    persisted.record_prefill_token(0, &[0, 5], 2).unwrap();
+    persisted.record_prefill_token(0, &[0, 5], 2).unwrap();
+    assert!(!persisted.has_prompt_hot_fill_candidates(false));
+
+    // Heuristic cold seed starts at freq=0 so prompt-active expert 5 replaces unobserved slot 1
+    // while protecting prompt-active hot slot 0.
+    let mut cold = ExpertResidencyTracker::new(cfg).unwrap();
+    cold.init_heuristic_hot_order(0, &order).unwrap();
+    assert!(cold.is_cold_warmup());
+    assert_eq!(cold.freq(0, 0).unwrap(), 0);
+    assert_eq!(cold.freq(0, 1).unwrap(), 0);
+    cold.record_prefill_token(0, &[0, 5], 2).unwrap();
+    cold.record_prefill_token(0, &[0, 5], 2).unwrap();
+    cold.record_prefill_token(0, &[0, 5], 2).unwrap();
+    cold.record_prefill_token(0, &[0, 5], 2).unwrap();
+    cold.record_prefill_token(0, &[0, 5], 2).unwrap();
+    cold.record_prefill_token(0, &[0, 5], 2).unwrap();
+    cold.record_prefill_token(0, &[0, 5], 2).unwrap();
+    cold.record_prefill_token(0, &[0, 5], 2).unwrap();
+    assert!(cold.has_prompt_hot_fill_candidates(false));
+    let mut swaps = Vec::new();
+    cold.plan_prompt_hot_fill(0, 2, &mut swaps, false).unwrap();
+    assert_eq!(swaps.len(), 1);
+    assert_eq!(swaps[0].promote_expert, 5);
+    assert_eq!(swaps[0].evict_expert, 1);
+
+    // Adaptive round swap budget: 8 (< 55% hit) -> 4 (55%..65% hit) -> 2 (>= 65% steady state).
+    assert_eq!(cold.adaptive_round_swap_budget(2), 2);
+    // 1 hit out of 5 routed (20% < 55%) -> 8 swaps/round.
+    cold.record_decode_round(0, &[0, 2, 3, 4, 5], 1, 5).unwrap();
+    assert_eq!(
+        cold.adaptive_round_swap_budget(2),
+        COLD_START_DEEP_ROUND_SWAPS
+    );
+    // Add 5 hits (6/10 = 60%, in [55%, 65%)) -> 4 swaps/round.
+    cold.record_decode_round(0, &[0, 1, 0, 1, 0], 1, 5).unwrap();
+    assert_eq!(
+        cold.adaptive_round_swap_budget(2),
+        COLD_START_WARM_ROUND_SWAPS
+    );
+    // Add 5 more hits (11/15 = 73.3% >= 65%) -> steady-state 2 swaps/round.
+    cold.record_decode_round(0, &[0, 1, 0, 1, 0], 1, 5).unwrap();
+    assert_eq!(cold.adaptive_round_swap_budget(2), 2);
+    assert!(!cold.is_cold_warmup());
 }
 
 proptest! {

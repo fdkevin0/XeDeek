@@ -1693,13 +1693,16 @@ impl VerifyWorkspace {
         if model.enable_eplb {
             let step_id = self.eplb_step_id;
             self.eplb_step_id = self.eplb_step_id.wrapping_add(1);
+            let round_swap_budget = model
+                .residency
+                .adaptive_round_swap_budget(MAX_GLOBAL_EPLB_SWAPS_PER_ROUND);
             let swaps = select_round_robin_eplb_swaps(
                 &mut model.residency,
                 &model.layer_hot_caps,
                 num_e,
                 step_id,
                 &mut self.eplb_layer_cursor,
-                MAX_GLOBAL_EPLB_SWAPS_PER_ROUND,
+                round_swap_budget,
             )?;
             for dec in &swaps {
                 execute_expert_swap(model, dec, false, &mut self.promo_ev_pending)?;

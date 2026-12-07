@@ -14,14 +14,15 @@ use std::thread::{self, JoinHandle, Thread};
 
 const SPIN_LIMIT: u32 = 200_000;
 
-/// Detected CPU core topology with physical cores ordered CCX-contiguously before SMT siblings.
+/// Detected CPU core topology with physical cores spread round-robin across L3/CCD domains
+/// before SMT siblings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpuTopology {
     /// Number of distinct physical cores detected.
     pub physical_cores: usize,
     /// Number of physical cores in each detected `(package, L3/CCX)` cache domain.
     pub l3_domain_sizes: Vec<usize>,
-    /// Logical CPU IDs ordered CCX-contiguously (physical cores first, then SMT siblings).
+    /// Logical CPU IDs ordered round-robin across L3/CCD domains (physical cores first, then SMT siblings).
     pub cpu_order: Vec<usize>,
 }
 
@@ -45,7 +46,7 @@ impl CpuTopology {
     }
 }
 
-/// Detects physical-cores-first, CCX/L3-contiguous logical CPU ordering restricted to
+/// Detects physical-cores-first, L3/CCD-spread logical CPU ordering restricted to
 /// the process's `sched_getaffinity` mask (safe inside non-contiguous container / LXC `cpuset`s).
 #[must_use]
 pub fn detect_cpu_topology() -> CpuTopology {
@@ -62,8 +63,9 @@ pub fn detect_cpu_topology() -> CpuTopology {
     order_cpus_from_info(&entries)
 }
 
-/// Orders `(cpu_id, pkg_id, core_id, l3_id)` physical-cores-first and contiguous within each
-/// L3/CCX domain so `SpinPool` workers fill 1 CCX -> 2 CCXs -> ... before crossing Infinity Fabric.
+/// Orders `(cpu_id, pkg_id, core_id, l3_id)` physical-cores-first and round-robin across
+/// L3/CCD domains so `SpinPool` saturates all memory channels on multi-CCD EPYC at `1T-2T/CCD`
+/// while preserving identical linear core order on single-CCD CPUs.
 #[must_use]
 pub fn order_cpus_from_info(entries: &[(usize, i32, i32, usize)]) -> CpuTopology {
     if entries.is_empty() {
@@ -92,11 +94,12 @@ pub fn order_cpus_from_info(entries: &[(usize, i32, i32, usize)]) -> CpuTopology
     }
 
     let l3_domain_sizes: Vec<usize> = ccd_cores.values().map(Vec::len).collect();
+    let max_in_ccd = ccd_cores.values().map(Vec::len).max().unwrap_or(0);
     let mut cpu_order = Vec::with_capacity(entries.len());
     for smt_slot in 0..max_smt {
-        for cores in ccd_cores.values() {
-            for core_cpus in cores {
-                if let Some(&cpu) = core_cpus.get(smt_slot) {
+        for ccd_idx in 0..max_in_ccd {
+            for cores in ccd_cores.values() {
+                if let Some(cpu) = cores.get(ccd_idx).and_then(|c| c.get(smt_slot).copied()) {
                     cpu_order.push(cpu);
                 }
             }
@@ -527,9 +530,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn container_lxc_non_contiguous_cpuset_ccx_contiguous() {
-        // EPYC 7532 mock: 8 CCXs (4 cores/CCX, SMT +32), non-contiguous container / LXC cpuset
-        // mixing SMT pairs like 0/32, 6/38, 9/41 while omitting offline CPUs.
+    fn container_lxc_non_contiguous_cpuset_ccd_spread() {
+        // EPYC 7532 mock: 8 L3/CCD domains (4 cores/domain, SMT +32), non-contiguous container / LXC
+        // cpuset mixing SMT pairs like 0/32, 6/38, 9/41 while omitting offline CPUs.
         let allowed: [usize; 32] = [
             0, 1, 4, 5, 6, 9, 10, 11, 12, 14, 16, 17, 20, 23, 24, 25, 26, 27, 28, 29, 32, 38, 39,
             40, 41, 45, 50, 56, 58, 61, 62, 63,
@@ -546,14 +549,19 @@ mod tests {
         // Physical cores = 26 unique cores (32 CPUs minus 6 SMT sibling pairs: 0/32, 6/38, 9/41, 24/56, 26/58, 29/61).
         assert_eq!(topo.physical_cores, 26);
         assert_eq!(topo.cpu_order.len(), 32);
-        // CCX-contiguous ordering fills CCX 0 (2 cores: 0,1), then CCX 1 (4 cores: 4,5,6,39->7), then CCX 2...
         assert_eq!(topo.l3_domain_sizes, vec![2, 4, 4, 3, 3, 2, 4, 4]);
         assert_eq!(
             topo.ccx_cumulative_physical_counts(),
             vec![2, 6, 10, 13, 16, 18, 22, 26]
         );
-        let first6_ccxs: Vec<usize> = topo.cpu_order[..6].iter().map(|&c| (c % 32) / 4).collect();
-        assert_eq!(first6_ccxs, vec![0, 0, 1, 1, 1, 1]);
+        // Round-robin CCD-spread hits all 8 L3/CCD domains once in first 8T and twice in first 16T.
+        let first8_ccds: Vec<usize> = topo.cpu_order[..8].iter().map(|&c| (c % 32) / 4).collect();
+        assert_eq!(first8_ccds, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        let next8_ccds: Vec<usize> = topo.cpu_order[8..16]
+            .iter()
+            .map(|&c| (c % 32) / 4)
+            .collect();
+        assert_eq!(next8_ccds, vec![0, 1, 2, 3, 4, 5, 6, 7]);
         // All first `physical_cores` entries must have distinct core IDs (no SMT collision).
         let mut phys_cores: Vec<usize> = topo.cpu_order[..topo.physical_cores]
             .iter()

@@ -477,8 +477,8 @@ pub fn build_thread_sweep(topo: &CpuTopology, selected_threads: usize) -> Vec<us
     set.into_iter().collect()
 }
 
-/// Builds CCX-aligned physical-core thread candidates (`1 CCX`, `2 CCXs`, `4 CCXs`, ...)
-/// for real Cold-L3 MoE expert GEMV latency sweeping.
+/// Builds L3/CCD-aligned physical-core thread candidates (`1T/CCD`, `2T/CCD`, `3T/CCD`, plus
+/// cumulative L3 domain boundaries) for real Cold-L3 MoE expert GEMV latency sweeping.
 #[must_use]
 pub fn build_moe_gemv_thread_candidates(topo: &CpuTopology) -> Vec<usize> {
     let phys = topo.physical_cores.max(1).min(topo.cpu_order.len().max(1));
@@ -488,10 +488,19 @@ pub fn build_moe_gemv_thread_candidates(topo: &CpuTopology) -> Vec<usize> {
             set.insert(t);
         }
     }
+    let domains = topo.l3_domain_sizes.len();
+    if domains > 1 {
+        for mult in 1..=3 {
+            let count = domains * mult;
+            if count <= phys {
+                set.insert(count);
+            }
+        }
+    }
     let ccx_cum = topo.ccx_cumulative_physical_counts();
     for (idx, &c) in ccx_cum.iter().enumerate() {
         let ccx_num = idx + 1;
-        // Sample 1..=4 CCXs individually, then power-of-two/half-step CCX counts up to all physical cores.
+        // Sample 1..=4 domains individually, then power-of-two/half-step domain counts up to all physical cores.
         if (ccx_num <= 4 || ccx_num == 6 || ccx_num == 8 || ccx_num == 12 || ccx_num == 16)
             && c <= phys
         {
@@ -1495,12 +1504,25 @@ mod tests {
             cpu_order: (0..24).collect(),
         };
         let cands3 = build_moe_gemv_thread_candidates(&topo_3core_ccx);
-        for required in [3, 6, 9, 12] {
-            assert!(
-                cands3.contains(&required),
-                "missing 3-core CCX boundary {required} in {cands3:?}"
-            );
-        }
+        assert!(cands3.contains(&3));
+        assert!(cands3.contains(&6));
+        assert!(cands3.contains(&9));
+        assert!(cands3.contains(&12));
+    }
+
+    #[test]
+    fn build_moe_gemv_thread_candidates_includes_per_ccd_multiples() {
+        let topo_epyc_7532 = CpuTopology {
+            physical_cores: 26,
+            l3_domain_sizes: vec![2, 4, 4, 3, 3, 2, 4, 4],
+            cpu_order: (0..32).collect(),
+        };
+        let cands = build_moe_gemv_thread_candidates(&topo_epyc_7532);
+        assert!(cands.contains(&8));
+        assert!(cands.contains(&16));
+        assert!(cands.contains(&24));
+        assert!(cands.contains(&26));
+        assert!(!cands.contains(&32));
     }
 
     #[test]
