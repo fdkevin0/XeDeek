@@ -1,5 +1,7 @@
 //! Paged KV cache, host-pinned sparse KV mirror, and aliased device workspace allocation.
 
+use std::path::Path;
+
 use xedeek_core::ModelConfig;
 use xedeek_l0::{DeviceArena, DeviceBuffer, ImmediateList, L0Context, PinnedHostBuffer};
 
@@ -17,7 +19,11 @@ use crate::flash_next::moe_packs::{
 use crate::flash_next::prep::budget::{
     host_sparse_kv_vram_cap_for_layers, MAX_VERIFY_M, PREFILL_CHUNK_M,
 };
-use crate::flash_next::prep::kv_paged::{HostSparseKvPlan, KvSlotAllocator};
+use crate::flash_next::prep::kv_paged::{HostSparseKvPlan, KvSlotAllocator, KV_PAGE_TOKENS};
+use crate::flash_next::prep::qsa_cold_pool::{
+    QsaColdBlockPool, QsaColdPoolConfig, DEFAULT_QSA_COLD_WINDOW_PAGES,
+    DEFAULT_QSA_COLD_WRITE_RING_PAGES, DEFAULT_QSA_NVME_THRESHOLD_TOKENS,
+};
 use crate::flash_next::prep::sparse_slot_cache::HostSparseKvSlotCache;
 use crate::EngineError;
 
@@ -33,12 +39,19 @@ pub(crate) struct AllocatedKvBuffers {
     pub(crate) kv_pool: Option<FlashNextKvPool>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "initializes Host-USM page tables, staging buffers, and optional 1M NVMe cold pool"
+)]
 fn alloc_one_host_sparse_kv(
     cfg: &ModelConfig,
     ctx: &L0Context,
     list: &mut ImmediateList,
     max_ctx: usize,
     plan: &HostSparseKvPlan,
+    spill_root: &Path,
+    qsa_nvme_threshold_tokens: Option<usize>,
+    qsa_cold_window_pages: Option<usize>,
 ) -> Result<QsaHostSparseKv, EngineError> {
     let host_layout = plan
         .host_layout
@@ -47,14 +60,73 @@ fn alloc_one_host_sparse_kv(
         .stage_layout
         .ok_or_else(|| EngineError::Runtime("missing stage KV layout for sparse mode".into()))?;
 
-    let mut d_host_page_table = DeviceBuffer::alloc_aligned(ctx, host_layout.page_table_bytes)?;
-    let h_pt: Vec<u8> = (0..host_layout.max_pages as i32)
-        .flat_map(i32::to_le_bytes)
-        .collect();
-    let mut h_pt_stage = PinnedHostBuffer::alloc_aligned(ctx, h_pt.len())?;
-    h_pt_stage.write_bytes(&h_pt)?;
-    list.copy_h2d(&mut d_host_page_table, &h_pt_stage, h_pt.len(), None, &[])?;
-    list.synchronize()?;
+    let nvme_threshold = qsa_nvme_threshold_tokens.unwrap_or(DEFAULT_QSA_NVME_THRESHOLD_TOKENS);
+    let enable_nvme_pool = max_ctx > nvme_threshold && host_layout.num_kv_layers > 0;
+    let (cold_pool, d_host_page_table, d_read_page_table) = if enable_nvme_pool {
+        let page_k_b = host_layout.num_kv_heads * KV_PAGE_TOKENS * host_layout.data_bytes_per_ht;
+        let page_s_b =
+            host_layout.num_kv_heads * KV_PAGE_TOKENS * host_layout.scale_halves_per_ht * 2;
+        let vram_cap_pages = plan.vram_cap_tokens.div_ceil(KV_PAGE_TOKENS);
+        let pool = QsaColdBlockPool::new(&QsaColdPoolConfig {
+            spill_root: spill_root.to_path_buf(),
+            num_kv_layers: host_layout.num_kv_layers,
+            max_pages: host_layout.max_pages,
+            page_k_b,
+            page_s_b,
+            vram_cap_pages,
+            write_ring_pages: DEFAULT_QSA_COLD_WRITE_RING_PAGES,
+            window_pages: qsa_cold_window_pages.unwrap_or(DEFAULT_QSA_COLD_WINDOW_PAGES),
+        })?;
+        let write_pt = pool.build_write_page_table();
+        let write_pt_bytes: Vec<u8> = write_pt.iter().flat_map(|&v| v.to_le_bytes()).collect();
+        let mut d_write_pt = DeviceBuffer::alloc_aligned(ctx, write_pt_bytes.len())?;
+        let mut h_write_stage = PinnedHostBuffer::alloc_aligned(ctx, write_pt_bytes.len())?;
+        h_write_stage.write_bytes(&write_pt_bytes)?;
+        list.copy_h2d(
+            &mut d_write_pt,
+            &h_write_stage,
+            write_pt_bytes.len(),
+            None,
+            &[],
+        )?;
+
+        let read_pt = pool.build_read_page_table();
+        let read_pt_bytes: Vec<u8> = read_pt.iter().flat_map(|&v| v.to_le_bytes()).collect();
+        let mut d_read_pt = DeviceBuffer::alloc_aligned(ctx, read_pt_bytes.len())?;
+        let mut h_read_stage = PinnedHostBuffer::alloc_aligned(ctx, read_pt_bytes.len())?;
+        h_read_stage.write_bytes(&read_pt_bytes)?;
+        list.copy_h2d(
+            &mut d_read_pt,
+            &h_read_stage,
+            read_pt_bytes.len(),
+            None,
+            &[],
+        )?;
+        list.synchronize()?;
+
+        let host_usm_mib =
+            (pool.window_pages() * host_layout.num_kv_layers * 2 * (page_k_b + page_s_b)) as f64
+                / (1024.0 * 1024.0);
+        tracing::info!(
+            max_ctx,
+            nvme_threshold,
+            window_pages = pool.window_pages(),
+            write_ring_pages = pool.write_ring_pages(),
+            host_usm_mib = format_args!("{host_usm_mib:.1}"),
+            "QSA NVMe cold sparse KV block streaming enabled"
+        );
+        (Some(pool), d_write_pt, Some(d_read_pt))
+    } else {
+        let mut d_host_page_table = DeviceBuffer::alloc_aligned(ctx, host_layout.page_table_bytes)?;
+        let h_pt: Vec<u8> = (0..host_layout.max_pages as i32)
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let mut h_pt_stage = PinnedHostBuffer::alloc_aligned(ctx, h_pt.len())?;
+        h_pt_stage.write_bytes(&h_pt)?;
+        list.copy_h2d(&mut d_host_page_table, &h_pt_stage, h_pt.len(), None, &[])?;
+        list.synchronize()?;
+        (None, d_host_page_table, None)
+    };
 
     let qsa_budget = (if cfg.qsa_budget > 0 {
         cfg.qsa_budget as usize
@@ -78,6 +150,8 @@ fn alloc_one_host_sparse_kv(
         host_k_scales: Vec::new(),
         host_v_scales: Vec::new(),
         d_host_page_table,
+        d_read_page_table,
+        cold_pool,
         stage_k_pages: PinnedHostBuffer::alloc_aligned(ctx, stage_layout.data_bytes_per_layer)?,
         stage_v_pages: PinnedHostBuffer::alloc_aligned(ctx, stage_layout.data_bytes_per_layer)?,
         stage_k_scales: PinnedHostBuffer::alloc_aligned(
@@ -100,6 +174,10 @@ fn alloc_one_host_sparse_kv(
 
 /// Allocates paged VRAM KV cache and optional host-pinned sparse KV mirror for `num_kv_layers`
 /// across `max_batch_size` (`1..=8`) concurrent slots (`max_batch_size == 1` has zero overhead).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "allocates paged VRAM KV, multi-slot page pools, and optional NVMe cold KV streaming"
+)]
 pub(crate) fn alloc_kv_buffers(
     cfg: &ModelConfig,
     num_kv_layers: usize,
@@ -107,6 +185,9 @@ pub(crate) fn alloc_kv_buffers(
     list: &mut ImmediateList,
     max_ctx: usize,
     max_batch_size: usize,
+    spill_root: &Path,
+    qsa_nvme_threshold_tokens: Option<usize>,
+    qsa_cold_window_pages: Option<usize>,
 ) -> Result<AllocatedKvBuffers, EngineError> {
     let slots = max_batch_size.clamp(1, MAX_FLASH_NEXT_BATCH_SIZE);
     let host_sparse = max_ctx > host_sparse_kv_vram_cap_for_layers(num_kv_layers);
@@ -169,11 +250,27 @@ pub(crate) fn alloc_kv_buffers(
         });
     }
 
-    let host_sparse_kv = Some(alloc_one_host_sparse_kv(cfg, ctx, list, max_ctx, &plan)?);
+    let host_sparse_kv = Some(alloc_one_host_sparse_kv(
+        cfg,
+        ctx,
+        list,
+        max_ctx,
+        &plan,
+        spill_root,
+        qsa_nvme_threshold_tokens,
+        qsa_cold_window_pages,
+    )?);
     let mut extra_host_sparse_kv = Vec::with_capacity(slots.saturating_sub(1));
     for _ in 1..slots {
         extra_host_sparse_kv.push(Some(alloc_one_host_sparse_kv(
-            cfg, ctx, list, max_ctx, &plan,
+            cfg,
+            ctx,
+            list,
+            max_ctx,
+            &plan,
+            spill_root,
+            qsa_nvme_threshold_tokens,
+            qsa_cold_window_pages,
         )?));
     }
 
@@ -335,12 +432,15 @@ pub(crate) fn alloc_workspace(
     let rope_sin = DevSlice::from_alloc(&arena, h_rsin)?;
 
     let rot_dim = (2 * half_rot) as f64;
+    let freqs: Vec<f64> = (0..half_rot)
+        .map(|i| 1.0_f64 / f64::from(cfg.rope_theta).powf(((2 * i) as f64) / rot_dim))
+        .collect();
     let mut cos_bytes = Vec::with_capacity(max_ctx * half_rot * 4);
     let mut sin_bytes = Vec::with_capacity(max_ctx * half_rot * 4);
     for pos in 0..max_ctx {
-        for i in 0..half_rot {
-            let freq = 1.0_f64 / f64::from(cfg.rope_theta).powf(((2 * i) as f64) / rot_dim);
-            let angle = (pos as f64) * freq;
+        let pos_f = pos as f64;
+        for &freq in &freqs {
+            let angle = pos_f * freq;
             cos_bytes.extend_from_slice(&(angle.cos() as f32).to_le_bytes());
             sin_bytes.extend_from_slice(&(angle.sin() as f32).to_le_bytes());
         }

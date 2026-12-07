@@ -85,6 +85,9 @@ pub(crate) fn restore_snapshot_slot(
             model.runtime.synchronize_active()?;
         }
         if let Some(hsk) = model.host_sparse_kv_slot_mut(slot) {
+            if let Some(ref mut pool) = hsk.cold_pool {
+                pool.reset();
+            }
             if restore_to_host {
                 hsk.ensure_host_backing_capacity(&ctx, None, snap.tokens.len())?;
             }
@@ -166,6 +169,7 @@ pub(crate) fn restore_snapshot_slot(
                 )?;
             }
         }
+        let k_cur = cur;
         if k_len > vram_k_b {
             let hsk = if slot == 0 {
                 model.host_sparse_kv.as_mut()
@@ -176,10 +180,12 @@ pub(crate) fn restore_snapshot_slot(
                     .and_then(Option::as_mut)
             }
             .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?;
-            hsk.host_k_pages[qi].as_bytes_mut()[vram_k_b..k_len]
-                .copy_from_slice(&buf[cur + vram_k_b..cur + k_len]);
-            hsk.host_v_pages[qi].as_bytes_mut()[vram_k_b..k_len]
-                .copy_from_slice(&buf[v_off + vram_k_b..v_off + k_len]);
+            if !hsk.is_nvme_streaming() {
+                hsk.host_k_pages[qi].as_bytes_mut()[vram_k_b..k_len]
+                    .copy_from_slice(&buf[cur + vram_k_b..cur + k_len]);
+                hsk.host_v_pages[qi].as_bytes_mut()[vram_k_b..k_len]
+                    .copy_from_slice(&buf[v_off + vram_k_b..v_off + k_len]);
+            }
         }
         cur = align64(v_off + k_len);
 
@@ -230,10 +236,24 @@ pub(crate) fn restore_snapshot_slot(
                     .and_then(Option::as_mut)
             }
             .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?;
-            hsk.host_k_scales[qi].as_bytes_mut()[vram_s_b..s_len]
-                .copy_from_slice(&buf[cur + vram_s_b..cur + s_len]);
-            hsk.host_v_scales[qi].as_bytes_mut()[vram_s_b..s_len]
-                .copy_from_slice(&buf[vs_off + vram_s_b..vs_off + s_len]);
+            if let Some(ref mut pool) = hsk.cold_pool {
+                let start_page = vram_k_b / page_k_b;
+                let num_pages = (k_len - vram_k_b) / page_k_b;
+                pool.spill_layer_contiguous_pages(
+                    qi,
+                    start_page,
+                    num_pages,
+                    &buf[k_cur + vram_k_b..k_cur + k_len],
+                    &buf[v_off + vram_k_b..v_off + k_len],
+                    &buf[cur + vram_s_b..cur + s_len],
+                    &buf[vs_off + vram_s_b..vs_off + s_len],
+                )?;
+            } else {
+                hsk.host_k_scales[qi].as_bytes_mut()[vram_s_b..s_len]
+                    .copy_from_slice(&buf[cur + vram_s_b..cur + s_len]);
+                hsk.host_v_scales[qi].as_bytes_mut()[vram_s_b..s_len]
+                    .copy_from_slice(&buf[vs_off + vram_s_b..vs_off + s_len]);
+            }
         }
         cur = align64(vs_off + s_len);
 

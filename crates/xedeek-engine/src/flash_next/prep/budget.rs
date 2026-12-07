@@ -3,6 +3,9 @@
 use crate::flash_next::model_config_types::{ColdExpertBackingOverride, MAX_FLASH_NEXT_BATCH_SIZE};
 pub use crate::flash_next::model_config_types::{MAX_PCIE_MISSES, PREFILL_CHUNK_M};
 use crate::flash_next::prep::ple_table::{PLE_CACHE_SETS, PLE_CACHE_WAYS};
+use crate::flash_next::prep::qsa_cold_pool::{
+    DEFAULT_QSA_COLD_WINDOW_PAGES, DEFAULT_QSA_NVME_THRESHOLD_TOKENS,
+};
 use crate::kv::KV_PAGE_TOKENS;
 use crate::lm_head::WeightQuant;
 use crate::policy::{compute_greedy_waterfill_caps, compute_nonuniform_layer_caps};
@@ -301,10 +304,19 @@ pub fn estimate_vram_budget_slots(
         let vram_pages = max_ctx
             .min(qsa_budget.max(host_sparse_kv_vram_cap_for_layers(n_qsa)))
             .div_ceil(KV_PAGE_TOKENS);
-        (
-            vram_pages * bytes_per_page + (vram_pages + full_pages) * 4,
-            full_pages * bytes_per_page,
-        )
+        if max_ctx > DEFAULT_QSA_NVME_THRESHOLD_TOKENS {
+            let window_pages = DEFAULT_QSA_COLD_WINDOW_PAGES.min(full_pages);
+            let read_pt_bytes = (vram_pages + window_pages) * 4;
+            (
+                vram_pages * bytes_per_page + (vram_pages + full_pages) * 4 + read_pt_bytes,
+                window_pages * bytes_per_page,
+            )
+        } else {
+            (
+                vram_pages * bytes_per_page + (vram_pages + full_pages) * 4,
+                full_pages * bytes_per_page,
+            )
+        }
     } else {
         (full_pages * bytes_per_page + full_pages * 4, 0)
     };
@@ -1121,5 +1133,66 @@ mod tests {
             1_048_576
         );
         assert_eq!(compute_direct_ple_cache_sets(160, 16, Some(27 * GIB)), 2);
+    }
+
+    #[test]
+    fn vram_budget_1m_context_uses_bounded_host_kv_and_fits_16g_a770() {
+        let cap_1536 = 15_360 * VRAM_MIB;
+        let base_180b = VramBudgetParams::mixed_w3_gu_w4_dn(cap_1536);
+        let params_1m_180b = VramBudgetParams {
+            max_ctx: 1_048_576,
+            host_sparse_kv: true,
+            ..base_180b
+        };
+        let params_128k_180b = VramBudgetParams {
+            max_ctx: DEFAULT_QSA_NVME_THRESHOLD_TOKENS,
+            host_sparse_kv: true,
+            ..base_180b
+        };
+
+        // Qwen3.8-Flash-Next (180B): 6 QSA layers, 16 GiB A770 budget.
+        let cfg_180b = ModelConfig::qwen38_flash_next();
+        let est_180b_1m = estimate_vram_budget(&cfg_180b, &params_1m_180b).unwrap();
+        let est_180b_128k = estimate_vram_budget(&cfg_180b, &params_128k_180b).unwrap();
+        // Bounded 512-page host window (~387 MiB) is 4x smaller than 128K contiguous (~1.55 GiB)
+        // and 32x smaller than 1M contiguous (~12.4 GiB).
+        assert!(est_180b_1m.kv_host_bytes < 420 * VRAM_MIB);
+        assert!(est_180b_1m.kv_host_bytes < est_180b_128k.kv_host_bytes);
+        assert!(est_180b_1m.fixed_vram_bytes < cap_1536);
+        assert!(est_180b_1m.recommended_hot_cap >= 64);
+
+        // Qwen4-35B-A3B: 10 QSA layers (no PLE / no DHC), 16 GiB A770 budget.
+        let cfg_35b = ModelConfig::qwen4_35b_a3b();
+        let base_35b = VramBudgetParams {
+            has_dynamic_hc: false,
+            ple_mode: false,
+            gu_dtype: TensorDType::W4A16G128,
+            dn_dtype: TensorDType::W4A16G128,
+            ..base_180b
+        };
+        let est_35b_1m = estimate_vram_budget(
+            &cfg_35b,
+            &VramBudgetParams {
+                max_ctx: 1_048_576,
+                host_sparse_kv: true,
+                ..base_35b
+            },
+        )
+        .unwrap();
+        let est_35b_128k = estimate_vram_budget(
+            &cfg_35b,
+            &VramBudgetParams {
+                max_ctx: DEFAULT_QSA_NVME_THRESHOLD_TOKENS,
+                host_sparse_kv: true,
+                ..base_35b
+            },
+        )
+        .unwrap();
+        // Bounded 512-page host window (~645 MiB) is 4x smaller than 128K contiguous (~2.58 GiB)
+        // and 32x smaller than 1M contiguous (~20.6 GiB).
+        assert!(est_35b_1m.kv_host_bytes < 700 * VRAM_MIB);
+        assert!(est_35b_1m.kv_host_bytes < est_35b_128k.kv_host_bytes);
+        assert!(est_35b_1m.fixed_vram_bytes < cap_1536);
+        assert!(est_35b_1m.recommended_hot_cap >= 128);
     }
 }

@@ -451,6 +451,12 @@ impl DefaultEngineBuilder {
                     cold_expert_backing: ColdExpertBackingOverride::parse_env(
                         std::env::var("XEDEEK_COLD_EXPERT_MMAP").ok().as_deref(),
                     ),
+                    qsa_nvme_threshold_tokens: std::env::var("XEDEEK_QSA_NVME_THRESHOLD_TOKENS")
+                        .ok()
+                        .and_then(|s| s.trim().parse::<usize>().ok()),
+                    qsa_cold_window_pages: std::env::var("XEDEEK_QSA_COLD_WINDOW_PAGES")
+                        .ok()
+                        .and_then(|s| s.trim().parse::<usize>().ok()),
                     ..FlashNextLoadOptions::default()
                 };
                 Arc::new(

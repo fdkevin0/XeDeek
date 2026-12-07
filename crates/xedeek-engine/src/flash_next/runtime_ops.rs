@@ -141,14 +141,25 @@ pub(crate) fn ensure_kv_backing_for_range_slot(
         }
         KvBackingAction::UseHost => {
             let needed = pos_start + m;
-            if model
+            let need_alloc = model.host_sparse_kv_slot(slot).is_some_and(|h| {
+                h.host_k_pages.is_empty() || (!h.is_nvme_streaming() && needed > h.host_cap_tokens)
+            });
+            let need_cold_sync = model
                 .host_sparse_kv_slot(slot)
-                .is_some_and(|h| needed > h.host_cap_tokens)
-            {
+                .and_then(|h| h.cold_pool.as_ref())
+                .is_some_and(|p| p.needs_sync_before_write(pos_start, m));
+            if need_alloc || need_cold_sync {
                 let ctx = model.runtime.context().clone();
                 model.runtime.synchronize_active()?;
                 if let Some(hsk) = model.host_sparse_kv_slot_mut(slot) {
-                    hsk.ensure_host_backing_capacity(&ctx, None, needed)?;
+                    if need_alloc {
+                        hsk.ensure_host_backing_capacity(&ctx, None, needed)?;
+                    }
+                }
+            }
+            if let Some(hsk) = model.host_sparse_kv_slot_mut(slot) {
+                if hsk.is_nvme_streaming() {
+                    hsk.prepare_cold_write_range(pos_start, m)?;
                 }
             }
             Ok(())
@@ -207,6 +218,9 @@ pub(crate) fn migrate_vram_kv_to_host_slot(
                 .enumerate()
                 .all(|(logical, &phys)| phys >= 0 && (phys as usize) == logical);
 
+        let is_nvme_streaming = model
+            .host_sparse_kv_slot(slot)
+            .is_some_and(super::model_types::QsaHostSparseKv::is_nvme_streaming);
         let runtime = &mut model.runtime;
         let kv_layers = &model.kv_layers;
         let hsk = if slot == 0 {
@@ -220,96 +234,208 @@ pub(crate) fn migrate_vram_kv_to_host_slot(
         .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?;
         let list = runtime.compute()?;
 
-        for (qi, kv) in kv_layers.iter().enumerate() {
-            if is_identity {
-                let k_bytes = n_pages * page_k_b;
-                let s_bytes = n_pages * page_s_b;
-                list.copy_d2h_at(
-                    &mut hsk.host_k_pages[qi],
-                    0,
-                    &kv.k_pages,
-                    0,
-                    k_bytes,
-                    None,
-                    &[],
-                )?;
-                list.copy_d2h_at(
-                    &mut hsk.host_v_pages[qi],
-                    0,
-                    &kv.v_pages,
-                    0,
-                    k_bytes,
-                    None,
-                    &[],
-                )?;
-                list.copy_d2h_at(
-                    &mut hsk.host_k_scales[qi],
-                    0,
-                    &kv.k_scales,
-                    0,
-                    s_bytes,
-                    None,
-                    &[],
-                )?;
-                list.copy_d2h_at(
-                    &mut hsk.host_v_scales[qi],
-                    0,
-                    &kv.v_scales,
-                    0,
-                    s_bytes,
-                    None,
-                    &[],
-                )?;
-            } else {
-                for (lpage, &phys_i32) in page_table.iter().take(n_pages).enumerate() {
-                    let phys = usize::try_from(phys_i32)
-                        .map_err(|_| EngineError::InvalidKvPlan("negative physical KV page id"))?;
-                    let dst_k = lpage * page_k_b;
-                    let src_k = phys * page_k_b;
-                    let dst_s = lpage * page_s_b;
-                    let src_s = phys * page_s_b;
+        if is_nvme_streaming {
+            let win_pages = hsk.cold_pool.as_ref().map_or(
+                n_pages,
+                super::prep::qsa_cold_pool::QsaColdBlockPool::window_pages,
+            );
+            for (qi, kv) in kv_layers.iter().enumerate() {
+                let mut p_off = 0usize;
+                while p_off < n_pages {
+                    let chunk = (n_pages - p_off).min(win_pages);
+                    if is_identity {
+                        let k_bytes = chunk * page_k_b;
+                        let s_bytes = chunk * page_s_b;
+                        list.copy_d2h_at(
+                            &mut hsk.host_k_pages[qi],
+                            0,
+                            &kv.k_pages,
+                            p_off * page_k_b,
+                            k_bytes,
+                            None,
+                            &[],
+                        )?;
+                        list.copy_d2h_at(
+                            &mut hsk.host_v_pages[qi],
+                            0,
+                            &kv.v_pages,
+                            p_off * page_k_b,
+                            k_bytes,
+                            None,
+                            &[],
+                        )?;
+                        list.copy_d2h_at(
+                            &mut hsk.host_k_scales[qi],
+                            0,
+                            &kv.k_scales,
+                            p_off * page_s_b,
+                            s_bytes,
+                            None,
+                            &[],
+                        )?;
+                        list.copy_d2h_at(
+                            &mut hsk.host_v_scales[qi],
+                            0,
+                            &kv.v_scales,
+                            p_off * page_s_b,
+                            s_bytes,
+                            None,
+                            &[],
+                        )?;
+                    } else {
+                        for (c, &phys_i32) in page_table[p_off..p_off + chunk].iter().enumerate() {
+                            let phys = usize::try_from(phys_i32).map_err(|_| {
+                                EngineError::InvalidKvPlan("negative physical KV page id")
+                            })?;
+                            list.copy_d2h_at(
+                                &mut hsk.host_k_pages[qi],
+                                c * page_k_b,
+                                &kv.k_pages,
+                                phys * page_k_b,
+                                page_k_b,
+                                None,
+                                &[],
+                            )?;
+                            list.copy_d2h_at(
+                                &mut hsk.host_v_pages[qi],
+                                c * page_k_b,
+                                &kv.v_pages,
+                                phys * page_k_b,
+                                page_k_b,
+                                None,
+                                &[],
+                            )?;
+                            list.copy_d2h_at(
+                                &mut hsk.host_k_scales[qi],
+                                c * page_s_b,
+                                &kv.k_scales,
+                                phys * page_s_b,
+                                page_s_b,
+                                None,
+                                &[],
+                            )?;
+                            list.copy_d2h_at(
+                                &mut hsk.host_v_scales[qi],
+                                c * page_s_b,
+                                &kv.v_scales,
+                                phys * page_s_b,
+                                page_s_b,
+                                None,
+                                &[],
+                            )?;
+                        }
+                    }
+                    list.synchronize()?;
+                    if let Some(ref mut pool) = hsk.cold_pool {
+                        pool.spill_layer_contiguous_pages(
+                            qi,
+                            p_off,
+                            chunk,
+                            &hsk.host_k_pages[qi].as_bytes()[..chunk * page_k_b],
+                            &hsk.host_v_pages[qi].as_bytes()[..chunk * page_k_b],
+                            &hsk.host_k_scales[qi].as_bytes()[..chunk * page_s_b],
+                            &hsk.host_v_scales[qi].as_bytes()[..chunk * page_s_b],
+                        )?;
+                    }
+                    p_off += chunk;
+                }
+            }
+        } else {
+            for (qi, kv) in kv_layers.iter().enumerate() {
+                if is_identity {
+                    let k_bytes = n_pages * page_k_b;
+                    let s_bytes = n_pages * page_s_b;
                     list.copy_d2h_at(
                         &mut hsk.host_k_pages[qi],
-                        dst_k,
+                        0,
                         &kv.k_pages,
-                        src_k,
-                        page_k_b,
+                        0,
+                        k_bytes,
                         None,
                         &[],
                     )?;
                     list.copy_d2h_at(
                         &mut hsk.host_v_pages[qi],
-                        dst_k,
+                        0,
                         &kv.v_pages,
-                        src_k,
-                        page_k_b,
+                        0,
+                        k_bytes,
                         None,
                         &[],
                     )?;
                     list.copy_d2h_at(
                         &mut hsk.host_k_scales[qi],
-                        dst_s,
+                        0,
                         &kv.k_scales,
-                        src_s,
-                        page_s_b,
+                        0,
+                        s_bytes,
                         None,
                         &[],
                     )?;
                     list.copy_d2h_at(
                         &mut hsk.host_v_scales[qi],
-                        dst_s,
+                        0,
                         &kv.v_scales,
-                        src_s,
-                        page_s_b,
+                        0,
+                        s_bytes,
                         None,
                         &[],
                     )?;
+                } else {
+                    for (lpage, &phys_i32) in page_table.iter().take(n_pages).enumerate() {
+                        let phys = usize::try_from(phys_i32).map_err(|_| {
+                            EngineError::InvalidKvPlan("negative physical KV page id")
+                        })?;
+                        let dst_k = lpage * page_k_b;
+                        let src_k = phys * page_k_b;
+                        let dst_s = lpage * page_s_b;
+                        let src_s = phys * page_s_b;
+                        list.copy_d2h_at(
+                            &mut hsk.host_k_pages[qi],
+                            dst_k,
+                            &kv.k_pages,
+                            src_k,
+                            page_k_b,
+                            None,
+                            &[],
+                        )?;
+                        list.copy_d2h_at(
+                            &mut hsk.host_v_pages[qi],
+                            dst_k,
+                            &kv.v_pages,
+                            src_k,
+                            page_k_b,
+                            None,
+                            &[],
+                        )?;
+                        list.copy_d2h_at(
+                            &mut hsk.host_k_scales[qi],
+                            dst_s,
+                            &kv.k_scales,
+                            src_s,
+                            page_s_b,
+                            None,
+                            &[],
+                        )?;
+                        list.copy_d2h_at(
+                            &mut hsk.host_v_scales[qi],
+                            dst_s,
+                            &kv.v_scales,
+                            src_s,
+                            page_s_b,
+                            None,
+                            &[],
+                        )?;
+                    }
                 }
             }
+            list.synchronize()?;
         }
-        list.synchronize()?;
     }
     if let Some(hsk) = model.host_sparse_kv_slot_mut(slot) {
+        if hsk.is_nvme_streaming() && needed_tokens > n_tok {
+            hsk.prepare_cold_write_range(n_tok, needed_tokens - n_tok)?;
+        }
         for sc in &mut hsk.slot_caches {
             if is_identity {
                 sc.seed_identity_prefix(n_tok);
@@ -411,6 +537,9 @@ pub fn reset_slot_state(model: &mut LoadedModel, slot: usize) -> Result<(), Engi
     let max_ctx = model.max_ctx;
     if let Some(hsk) = model.host_sparse_kv_slot_mut(slot) {
         hsk.migrated = false;
+        if let Some(ref mut pool) = hsk.cold_pool {
+            pool.reset();
+        }
         let cap = hsk.slot_caches.first().map_or(
             0,
             super::prep::sparse_slot_cache::HostSparseKvSlotCache::slot_cap,
@@ -445,6 +574,9 @@ pub fn reset_states(model: &mut LoadedModel) -> Result<(), EngineError> {
     for s in 0..model.max_batch_size {
         if let Some(hsk) = model.host_sparse_kv_slot_mut(s) {
             hsk.migrated = false;
+            if let Some(ref mut pool) = hsk.cold_pool {
+                pool.reset();
+            }
             let cap = hsk.slot_caches.first().map_or(
                 0,
                 super::prep::sparse_slot_cache::HostSparseKvSlotCache::slot_cap,

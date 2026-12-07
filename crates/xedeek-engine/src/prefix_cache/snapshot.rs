@@ -333,14 +333,18 @@ pub(crate) fn stage_snapshot_d2h_slot(
     }
     cur = align64(cur + layout.gdn_rec_bytes);
 
-    let hsk_ref = if slot == 0 {
-        model.host_sparse_kv.as_ref()
+    let mut hsk_opt = if slot == 0 {
+        model.host_sparse_kv.as_mut()
     } else {
         model
             .extra_host_sparse_kv
-            .get(slot - 1)
-            .and_then(Option::as_ref)
+            .get_mut(slot - 1)
+            .and_then(Option::as_mut)
     };
+    let host_pages = layout
+        .qsa_num_pages
+        .saturating_sub(if migrated { 0 } else { vram_pages });
+    let host_start_page = if migrated { 0 } else { vram_pages };
     for (l, dl) in model.layers.iter().enumerate() {
         if dl.is_gdn {
             continue;
@@ -348,6 +352,33 @@ pub(crate) fn stage_snapshot_d2h_slot(
         let qi = dl.qsa_idx as usize;
         let (k_len, s_len) = (layout.qsa_k_bytes_per_layer, layout.qsa_s_bytes_per_layer);
         let v_off = align64(cur + k_len);
+        type StreamedHostKv = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+        let mut streamed_host_kv: Option<StreamedHostKv> = None;
+        if (k_len > vram_k_b || s_len > vram_s_b)
+            && hsk_opt
+                .as_deref()
+                .is_some_and(crate::flash_next::model_types::QsaHostSparseKv::is_nvme_streaming)
+        {
+            let hsk = hsk_opt
+                .as_deref_mut()
+                .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?;
+            let hk_len = host_pages * page_k_b;
+            let hs_len = host_pages * page_s_b;
+            let mut dk = vec![0u8; hk_len];
+            let mut dv = vec![0u8; hk_len];
+            let mut dks = vec![0u8; hs_len];
+            let mut dvs = vec![0u8; hs_len];
+            hsk.read_logical_kv_pages(
+                qi,
+                host_start_page,
+                host_pages,
+                &mut dk,
+                &mut dv,
+                &mut dks,
+                &mut dvs,
+            )?;
+            streamed_host_kv = Some((dk, dv, dks, dvs));
+        }
         if vram_k_b > 0 {
             let kv = &model.kv_layers[qi];
             if use_paged_vram {
@@ -377,16 +408,22 @@ pub(crate) fn stage_snapshot_d2h_slot(
             }
         }
         if k_len > vram_k_b {
-            let hsk =
-                hsk_ref.ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?;
-            batch.push_host(
-                cur + vram_k_b,
-                &hsk.host_k_pages[qi].as_bytes()[vram_k_b..k_len],
-            );
-            batch.push_host(
-                v_off + vram_k_b,
-                &hsk.host_v_pages[qi].as_bytes()[vram_k_b..k_len],
-            );
+            if let Some((ref dk, ref dv, _, _)) = streamed_host_kv {
+                batch.push_host(cur + vram_k_b, &dk[..k_len - vram_k_b]);
+                batch.push_host(v_off + vram_k_b, &dv[..k_len - vram_k_b]);
+            } else {
+                let hsk = hsk_opt
+                    .as_deref()
+                    .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?;
+                batch.push_host(
+                    cur + vram_k_b,
+                    &hsk.host_k_pages[qi].as_bytes()[vram_k_b..k_len],
+                );
+                batch.push_host(
+                    v_off + vram_k_b,
+                    &hsk.host_v_pages[qi].as_bytes()[vram_k_b..k_len],
+                );
+            }
         }
         cur = align64(v_off + k_len);
 
@@ -426,16 +463,22 @@ pub(crate) fn stage_snapshot_d2h_slot(
             }
         }
         if s_len > vram_s_b {
-            let hsk =
-                hsk_ref.ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?;
-            batch.push_host(
-                cur + vram_s_b,
-                &hsk.host_k_scales[qi].as_bytes()[vram_s_b..s_len],
-            );
-            batch.push_host(
-                vs_off + vram_s_b,
-                &hsk.host_v_scales[qi].as_bytes()[vram_s_b..s_len],
-            );
+            if let Some((_, _, ref dks, ref dvs)) = streamed_host_kv {
+                batch.push_host(cur + vram_s_b, &dks[..s_len - vram_s_b]);
+                batch.push_host(vs_off + vram_s_b, &dvs[..s_len - vram_s_b]);
+            } else {
+                let hsk = hsk_opt
+                    .as_deref()
+                    .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?;
+                batch.push_host(
+                    cur + vram_s_b,
+                    &hsk.host_k_scales[qi].as_bytes()[vram_s_b..s_len],
+                );
+                batch.push_host(
+                    vs_off + vram_s_b,
+                    &hsk.host_v_scales[qi].as_bytes()[vram_s_b..s_len],
+                );
+            }
         }
         cur = align64(vs_off + s_len);
 

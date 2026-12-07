@@ -22,6 +22,7 @@ use crate::flash_next::moe_packs::{LblHostWorkspace, PrefillMoeScratch};
 use crate::flash_next::prep::hot_order::save_persisted_hot_order;
 use crate::flash_next::prep::kv_paged::{KvPageLayout, KvSlotAllocator};
 use crate::flash_next::prep::ple_table::{PleCache, PleMetaBlob, PleTableBacking};
+use crate::flash_next::prep::qsa_cold_pool::QsaColdBlockPool;
 use crate::flash_next::prep::sparse_slot_cache::HostSparseKvSlotCache;
 use crate::flash_next::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
 use crate::kv::paged::MultiSlotPagePool;
@@ -460,6 +461,10 @@ pub struct QsaHostSparseKv {
     pub(crate) host_k_scales: Vec<PinnedHostBuffer>,
     pub(crate) host_v_scales: Vec<PinnedHostBuffer>,
     pub(crate) d_host_page_table: DeviceBuffer,
+    /// Optional read page-table (`vram_cap_pages + window_pages`) when NVMe cold streaming is active.
+    pub(crate) d_read_page_table: Option<DeviceBuffer>,
+    /// Optional NVMe cold KV block pool (`Some` when `max_ctx > qsa_nvme_threshold_tokens`).
+    pub(crate) cold_pool: Option<QsaColdBlockPool>,
     pub(crate) stage_k_pages: PinnedHostBuffer,
     pub(crate) stage_v_pages: PinnedHostBuffer,
     pub(crate) stage_k_scales: PinnedHostBuffer,
@@ -486,7 +491,17 @@ impl QsaHostSparseKv {
         pow2.min(max_tokens).max(1)
     }
 
-    /// Lazily allocates or grows pinned DDR5 KV backing buffers to cover `needed_tokens`.
+    /// Returns `true` when cold QSA KV pages spill/stream via [`QsaColdBlockPool`] over NVMe.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_nvme_streaming(&self) -> bool {
+        self.cold_pool.is_some()
+    }
+
+    /// Lazily allocates or grows pinned Host-USM KV backing buffers to cover `needed_tokens`.
+    ///
+    /// When [`QsaColdBlockPool`] NVMe streaming is active, Host-USM is strictly bounded at
+    /// `pool.window_pages()` 64-token pages regardless of `needed_tokens` (up to `1M` ctx).
     pub(crate) fn ensure_host_backing_capacity(
         &mut self,
         ctx: &L0Context,
@@ -495,6 +510,33 @@ impl QsaHostSparseKv {
     ) -> Result<(), EngineError> {
         let n_kv = self.host_layout.num_kv_layers;
         if n_kv == 0 {
+            return Ok(());
+        }
+        if let Some(ref pool) = self.cold_pool {
+            if self.host_k_pages.len() == n_kv {
+                return Ok(());
+            }
+            let win_pages = pool.window_pages();
+            let page_stride = win_pages
+                * self.host_layout.num_kv_heads
+                * crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
+            let data_bytes = page_stride * self.host_layout.data_bytes_per_ht;
+            let scale_bytes = page_stride * self.host_layout.scale_halves_per_ht * 2;
+            let mut host_k_pages = Vec::with_capacity(n_kv);
+            let mut host_v_pages = Vec::with_capacity(n_kv);
+            let mut host_k_scales = Vec::with_capacity(n_kv);
+            let mut host_v_scales = Vec::with_capacity(n_kv);
+            for _ in 0..n_kv {
+                host_k_pages.push(PinnedHostBuffer::alloc_aligned(ctx, data_bytes)?);
+                host_v_pages.push(PinnedHostBuffer::alloc_aligned(ctx, data_bytes)?);
+                host_k_scales.push(PinnedHostBuffer::alloc_aligned(ctx, scale_bytes)?);
+                host_v_scales.push(PinnedHostBuffer::alloc_aligned(ctx, scale_bytes)?);
+            }
+            self.host_k_pages = host_k_pages;
+            self.host_v_pages = host_v_pages;
+            self.host_k_scales = host_k_scales;
+            self.host_v_scales = host_v_scales;
+            self.host_cap_tokens = self.host_layout.max_tokens;
             return Ok(());
         }
         if self.host_k_pages.len() == n_kv && needed_tokens <= self.host_cap_tokens {
@@ -549,6 +591,90 @@ impl QsaHostSparseKv {
             grow_buf(&mut self.host_v_scales[i], scale_bytes)?;
         }
         self.host_cap_tokens = target_pages * crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
+        Ok(())
+    }
+
+    /// Prepares the bounded NVMe cold write-ring for writing `[pos_start..pos_start + m)`.
+    pub(crate) fn prepare_cold_write_range(
+        &mut self,
+        pos_start: usize,
+        m: usize,
+    ) -> Result<usize, EngineError> {
+        let Some(ref mut pool) = self.cold_pool else {
+            return Ok(0);
+        };
+        let mut hk: Vec<&mut [u8]> = self
+            .host_k_pages
+            .iter_mut()
+            .map(PinnedHostBuffer::as_bytes_mut)
+            .collect();
+        let mut hv: Vec<&mut [u8]> = self
+            .host_v_pages
+            .iter_mut()
+            .map(PinnedHostBuffer::as_bytes_mut)
+            .collect();
+        let mut hks: Vec<&mut [u8]> = self
+            .host_k_scales
+            .iter_mut()
+            .map(PinnedHostBuffer::as_bytes_mut)
+            .collect();
+        let mut hvs: Vec<&mut [u8]> = self
+            .host_v_scales
+            .iter_mut()
+            .map(PinnedHostBuffer::as_bytes_mut)
+            .collect();
+        pool.prepare_write_range(pos_start, m, &mut hk, &mut hv, &mut hks, &mut hvs)
+    }
+
+    /// Reads contiguous logical pages `[start_page .. start_page + num_pages)` for layer `qi`
+    /// into destination buffers (works identically for contiguous Host-USM and NVMe cold pool).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "copies K/V pages and scales from either contiguous Host-USM or NVMe cold pool"
+    )]
+    pub(crate) fn read_logical_kv_pages(
+        &mut self,
+        qi: usize,
+        start_page: usize,
+        num_pages: usize,
+        dst_k: &mut [u8],
+        dst_v: &mut [u8],
+        dst_ks: &mut [u8],
+        dst_vs: &mut [u8],
+    ) -> Result<(), EngineError> {
+        if num_pages == 0 {
+            return Ok(());
+        }
+        if let Some(ref mut pool) = self.cold_pool {
+            return pool.read_logical_pages(
+                qi,
+                start_page,
+                num_pages,
+                self.host_k_pages[qi].as_bytes(),
+                self.host_v_pages[qi].as_bytes(),
+                self.host_k_scales[qi].as_bytes(),
+                self.host_v_scales[qi].as_bytes(),
+                dst_k,
+                dst_v,
+                dst_ks,
+                dst_vs,
+            );
+        }
+        let page_k_b = self.host_layout.num_kv_heads
+            * crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS
+            * self.host_layout.data_bytes_per_ht;
+        let page_s_b = self.host_layout.num_kv_heads
+            * crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS
+            * self.host_layout.scale_halves_per_ht
+            * 2;
+        let k0 = start_page * page_k_b;
+        let k_len = num_pages * page_k_b;
+        let s0 = start_page * page_s_b;
+        let s_len = num_pages * page_s_b;
+        dst_k[..k_len].copy_from_slice(&self.host_k_pages[qi].as_bytes()[k0..k0 + k_len]);
+        dst_v[..k_len].copy_from_slice(&self.host_v_pages[qi].as_bytes()[k0..k0 + k_len]);
+        dst_ks[..s_len].copy_from_slice(&self.host_k_scales[qi].as_bytes()[s0..s0 + s_len]);
+        dst_vs[..s_len].copy_from_slice(&self.host_v_scales[qi].as_bytes()[s0..s0 + s_len]);
         Ok(())
     }
 }
