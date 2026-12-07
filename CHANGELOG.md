@@ -1,0 +1,34 @@
+# Changelog
+
+All notable changes to XeDeek are documented here following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+
+- Interactive terminal workbench (`xedeek tui`) with streaming chat, live `/api/metrics` telemetry, and model switching.
+- Declarative 3-layer benchmark matrix (`benchmarks/matrix.json`, `schemas/benchmark-matrix.schema.json`, `tools/bench.py`) using `aiperf spec_bench` with CI drift verification (`just bench-check`).
+- Content-addressed 4 KiB-aligned L3 NVMe KV block pool (`DirectBlockIo` + `io_uring` `O_DIRECT`) with cross-session Radix prefix deduplication, refcounted eviction, and non-blocking session prefetch.
+
+### Changed
+
+- Consolidated `O_DIRECT` + `io_uring` DMA pooling into shared `xedeek-cpu-moe::mmap::direct_io` and unified host memory budgeting into deterministic `HostMemoryPlan::plan()`.
+- Renamed `ddr5_gb_s` telemetry field to `host_ram_gb_s` and cleared all production allowlist entries from `.deslop-allow`.
+
+## [0.1.1] - 2026-12-07
+
+### Added
+
+- `O_DIRECT` + `io_uring` Layer-0 batched PLE prefetch (`DirectPleReader`) with dynamic 8-way LRU caching (`majflt = 0` on `91.7 GiB` hosts running `Qwen3.8-Flash-Next` 180B).
+- Zero-spill AVX2 `M >= 2` cold-MoE kernels, CCD-spread thread pinning on multi-CCX EPYC hosts, and accelerated cold `XDHOT02` warmup.
+
+### Security
+
+- Updated `serde_json` to `1.0.157` (`RUSTSEC-2026-0649`).
+
+## [0.1.0] - 2026-12-07
+
+### Added
+
+- Initial open-source release of XeDeek: 8-crate Pure Safe Rust (`6/8` `#![forbid(unsafe_code)]`) and zero-SYCL Intel Level Zero ESIMD inference engine for Intel Arc A770 16GB (`acm-g10`, plus AOT `bmg-g21` shader pack) and heterogeneous AVX-512 / AVX2 CPU MoE.
+- Direct HuggingFace Safetensors loading with zero compiled disk cache across `FlashNextMoe`, `HybridMoe`, `Qwen38Dense`, `Qwen3Dense`, and `InklingLoopedMoe`, plus CPU Vision (`0 B` VRAM), speculative decoding (MTP, `DFlash`/`DFlash2`, `EAGLE-3`, `DSpark`), and single-binary daemon CLI (`pull`, `daemon`, `use`, `chat`, `bench`, `qualify`, `doctor`).

@@ -86,7 +86,7 @@ Optional developer scripts under `tools/` are never required to pull, benchmark,
 - **Declarative Matrix & External Eval Wrappers (`tools/bench.py` & `lm-evaluation-harness`)**:
 
   ```bash
-  uv run --frozen python tools/bench.py run --model qwen4-35b-a3b --host a770-7500f --layer all
+  uv run --frozen python tools/bench.py run --model qwen4-35b-a3b --host a770-16g-zen4 --layer all
   uv run --frozen python tools/bench.py render --write
   uv run --frozen python tools/bench.py check
   uv run --frozen python tools/run_lm_eval.py \

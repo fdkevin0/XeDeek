@@ -140,6 +140,58 @@
         }
       }
     },
+    "Layer1Result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["load_s", "prefill_tok_s", "decode_tok_s"],
+      "properties": {
+        "load_s": { "type": "number", "minimum": 0.0 },
+        "prefill_tok_s": {
+          "type": "object",
+          "additionalProperties": { "type": "number", "minimum": 0.0 }
+        },
+        "decode_tok_s": {
+          "type": "object",
+          "additionalProperties": { "type": "number", "minimum": 0.0 }
+        },
+        "peak_vram_gib": { "type": "number", "minimum": 0.0 },
+        "peak_rss_gib": { "type": "number", "minimum": 0.0 },
+        "majflt": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "Layer2StrategyResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["completed_requests", "error_rate_pct"],
+      "properties": {
+        "ttft_p50_ms": { "type": ["number", "null"], "minimum": 0.0 },
+        "ttft_mean_ms": { "type": ["number", "null"], "minimum": 0.0 },
+        "itl_p50_ms": { "type": ["number", "null"], "minimum": 0.0 },
+        "tok_s_per_user_p50": { "type": ["number", "null"], "minimum": 0.0 },
+        "tok_s_per_user_mean": { "type": ["number", "null"], "minimum": 0.0 },
+        "tok_s_total": { "type": ["number", "null"], "minimum": 0.0 },
+        "completed_requests": { "type": "integer", "minimum": 0 },
+        "error_rate_pct": { "type": "number", "minimum": 0.0 },
+        "accept_rate": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "tokens_per_step": { "type": "number", "minimum": 0.0 },
+        "vram_gib": { "type": "number", "minimum": 0.0 }
+      }
+    },
+    "Layer3Result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "flags", "gates"],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "flags": { "type": "array", "items": { "type": "string" } },
+        "gates": {
+          "type": "object",
+          "additionalProperties": { "type": "boolean" }
+        },
+        "peak_vram_gib": { "type": "number", "minimum": 0.0 },
+        "peak_rss_gib": { "type": "number", "minimum": 0.0 }
+      }
+    },
     "LedgerResult": {
       "type": "object",
       "additionalProperties": false,
@@ -160,9 +212,13 @@
         "protocol_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
         "timestamp_utc": { "type": "string", "minLength": 10 },
         "hardware": { "type": "object" },
-        "layer1": { "type": "object" },
-        "layer2": { "type": "object" },
-        "layer3": { "type": "object" }
+        "layer1": { "$ref": "#/$defs/Layer1Result" },
+        "layer2": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/Strategy" },
+          "additionalProperties": { "$ref": "#/$defs/Layer2StrategyResult" }
+        },
+        "layer3": { "$ref": "#/$defs/Layer3Result" }
       }
     }
   }

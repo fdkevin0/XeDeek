@@ -23,6 +23,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from _env import strip_socks_proxy_env
+
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1/chat/completions"
 DEFAULT_MODEL_NAME = "qwen4-35b-a3b"
 DEFAULT_OUTPUT_DIR = Path("bench/eval_results")
@@ -230,9 +232,7 @@ def build_env(base_env: Mapping[str, str], hf_endpoint: str | None) -> dict[str,
     in ``uvx`` sandboxes) and forces ``UV_NO_CONFIG=1`` (avoids stale mirror
     timeouts in user ``~/.config/uv/uv.toml``).
     """
-    env = dict(base_env)
-    env.pop("ALL_PROXY", None)
-    env.pop("all_proxy", None)
+    env = strip_socks_proxy_env(base_env)
     env["UV_NO_CONFIG"] = "1"
     if hf_endpoint:
         env["HF_ENDPOINT"] = hf_endpoint

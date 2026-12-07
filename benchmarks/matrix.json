@@ -33,10 +33,10 @@
     }
   },
   "hosts": {
-    "a770-7500f": {
+    "a770-16g-zen4": {
       "label": "Arc A770 16GB @ 16.0 Gbps + Ryzen 5 7500F (91.7 GiB DDR5)"
     },
-    "a770-epyc-7532": {
+    "a770-16g-epyc": {
       "label": "Arc A770 16GB @ 17.5 Gbps + EPYC 7532 (192 GiB DDR4)"
     }
   },

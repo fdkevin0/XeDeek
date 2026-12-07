@@ -24,11 +24,14 @@ def _find_matches(files: list[Path], pattern: str) -> list[str]:
     ]
 
 
-def test_no_personal_home_paths_in_python_sources() -> None:
-    files = _python_files(TOOLS_DIR) + [
+def _audited_python_files() -> list[Path]:
+    return _python_files(TOOLS_DIR) + [
         p for p in _python_files(TESTS_DIR) if p.name != Path(__file__).name
     ]
-    hits = _find_matches(files, r"(/home/|/Users/|/root/)")
+
+
+def test_no_personal_home_paths_in_python_sources() -> None:
+    hits = _find_matches(_audited_python_files(), r"(/home/|/Users/|/root/)")
     assert hits == []
 
 
@@ -38,10 +41,7 @@ def test_no_default_third_party_mirrors_in_tools() -> None:
 
 
 def test_no_sys_path_mutations_in_tools_or_tests() -> None:
-    files = _python_files(TOOLS_DIR) + [
-        p for p in _python_files(TESTS_DIR) if p.name != Path(__file__).name
-    ]
-    hits = _find_matches(files, r"sys\.path\.(insert|append)\(")
+    hits = _find_matches(_audited_python_files(), r"sys\.path\.(insert|append)\(")
     assert hits == []
 
 

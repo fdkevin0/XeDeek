@@ -69,6 +69,14 @@ python-lint:
 python-test:
     ./scripts/check.sh python-test
 
+# Verify declarative benchmark matrix, ledgers, and docs/BENCHMARKS.md parity
+bench-check:
+    uv run --frozen --group dev python tools/bench.py check
+
+# Render tracked benchmark ledgers into docs/BENCHMARKS.md
+bench-render:
+    uv run --frozen --group dev python tools/bench.py render --write
+
 # Check C++/ESIMD kernel formatting, alignment lint, and ABI parity
 kernels:
     ./scripts/check.sh kernels
