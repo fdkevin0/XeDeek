@@ -13,7 +13,8 @@ use std::time::Instant;
 
 use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
 use xedeek_core::quant::kv_q4::KvQuantMode;
-use xedeek_cpu_moe::CpuMoeEngine;
+use xedeek_core::XdgPaths;
+use xedeek_cpu_moe::{fs_available_bytes, host_mem_available_bytes, CpuMoeEngine};
 use xedeek_hf::{
     inspect_hf_dir, load_dynamic_hc, load_linear, load_norm_f32, load_tensor_f16_bytes,
     SafetensorsLoader,
@@ -30,7 +31,8 @@ use crate::flash_next::loader::alloc::{
     alloc_batch_decode_scratch, alloc_kv_buffers, alloc_workspace,
 };
 use crate::flash_next::loader::experts::{
-    parse_persisted_hot_order, ExpertByteLens, PersistedHotOrder,
+    parse_cold_expert_backing_override, parse_persisted_hot_order, select_cold_expert_backing,
+    ColdExpertBacking, ExpertByteLens, PersistedHotOrder,
 };
 use crate::flash_next::loader::layers::{upload_all_layers, LayerUploadCtx};
 use crate::flash_next::loader::ple::{
@@ -370,6 +372,45 @@ pub fn load_flash_next_model(
     } else {
         format!("{root_prefix}embed_tokens")
     };
+    let total_cold_bytes = (n_layers as u64)
+        .saturating_mul(num_experts as u64)
+        .saturating_mul((lens.gu_qw + lens.gu_sc + lens.dn_qw + lens.dn_sc) as u64);
+    let spill_dir = XdgPaths::from_env().cache_dir;
+    let avail_ram = host_mem_available_bytes();
+    let avail_disk = fs_available_bytes(&spill_dir);
+    let backing_override = parse_cold_expert_backing_override(
+        std::env::var("XEDEEK_COLD_EXPERT_MMAP").ok().as_deref(),
+    );
+    let (cold_backing, backing_reason) =
+        select_cold_expert_backing(total_cold_bytes, avail_ram, avail_disk, backing_override);
+    let gib = 1024.0 * 1024.0 * 1024.0;
+    if matches!(
+        backing_reason,
+        "insufficient_disk_fallback" | "env_override_insufficient_disk"
+    ) {
+        tracing::warn!(
+            cold_expert_backing = cold_backing.as_str(),
+            reason = backing_reason,
+            total_cold_gib = format_args!("{:.2}", total_cold_bytes as f64 / gib),
+            avail_ram_gib = format_args!("{:.2}", avail_ram.unwrap_or(0) as f64 / gib),
+            avail_disk_gib = format_args!("{:.2}", avail_disk.unwrap_or(0) as f64 / gib),
+            spill_dir = %spill_dir.display(),
+            "FlashNextMoe cold-expert spill skipped due to low disk headroom; falling back to heap"
+        );
+    } else {
+        tracing::info!(
+            cold_expert_backing = cold_backing.as_str(),
+            reason = backing_reason,
+            total_cold_gib = format_args!("{:.2}", total_cold_bytes as f64 / gib),
+            avail_ram_gib = format_args!("{:.2}", avail_ram.unwrap_or(0) as f64 / gib),
+            avail_disk_gib = format_args!("{:.2}", avail_disk.unwrap_or(0) as f64 / gib),
+            spill_dir = %spill_dir.display(),
+            "FlashNextMoe cold-expert backing selected"
+        );
+    }
+    let cold_expert_spill_dir =
+        (cold_backing == ColdExpertBacking::TmpFileMmap).then_some(spill_dir.as_path());
+
     let u_ctx = LayerUploadCtx {
         manifest: &manifest,
         ctx: &ctx,
@@ -384,6 +425,7 @@ pub fn load_flash_next_model(
         gdn_conv_layer_b,
         gdn_rec_layer_b,
         persisted_hot_order: persisted_hot_order.as_ref(),
+        cold_expert_spill_dir,
     };
     let (lm_head, final_dhc, embed_tokens_f16, uploaded, ple) =
         with_upload_ring(&ctx, list, |ring, list| {

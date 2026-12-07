@@ -1,4 +1,9 @@
-//! Safe read-only `mmap` wrapper for large HuggingFace `.safetensors` weight files.
+//! Safe read-only `mmap` wrapper for large HuggingFace `.safetensors` weight files
+//! and unlinked `O_TMPFILE` spill mappings for large cold-expert banks.
+
+mod spill;
+
+pub use spill::{fs_available_bytes, TempFileMmap, TempFileMmapWriter};
 
 use std::fs::File;
 use std::ops::Deref;
