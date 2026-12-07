@@ -161,6 +161,33 @@ pub(crate) fn eval_grouped_core(
     ensure_zeroed(&mut sc.tls_y_tile, nt * tid_y_floats);
     ensure_expert_rem(&mut sc.expert_rem, num_active);
 
+    let raw_mid_tasks: usize = sc
+        .active_groups
+        .iter()
+        .map(|&g_idx| groups.get(g_idx).1.len().div_ceil(8) * mid_grps)
+        .sum();
+    let max_bn: usize = sc
+        .active_groups
+        .first()
+        .map_or(1, |&g_idx| groups.get(g_idx).1.len().min(8));
+    // Sub-split each `mid_grp` when coarse `mid_grps` tasks would starve threads on high-core CPUs
+    // (e.g. 4 cold experts x 5 `mid_grps` = 20 tasks on 16T-26T EPYC) or when the heaviest `ag = 0`
+    // (`bn >= 2`) has fewer `mid_grps` than half the pool, ensuring `ag = 0` finishes first in Wave 1
+    // so sequential Pass 2 stays both stall-free and bit-identical across thread counts.
+    let sub_splits = if nt > 1 && tiles_per_mid_grp >= 4 {
+        if tiles_per_mid_grp >= 8 && raw_mid_tasks < nt {
+            4
+        } else if raw_mid_tasks < 2 * nt || (max_bn >= 2 && nt >= 2 * mid_grps) {
+            2
+        } else {
+            1
+        }
+    } else {
+        1
+    };
+    let sub_tiles = tiles_per_mid_grp / sub_splits;
+    let deferred_mid_bias = sub_splits > 1;
+
     sc.group_slot_off.clear();
     sc.gu_tasks.clear();
     let mut slot_acc = 0usize;
@@ -174,18 +201,31 @@ pub(crate) fn eval_grouped_core(
         while base < cnt {
             let bn = 8.min(cnt - base);
             for mg in 0..mid_grps {
-                sc.gu_tasks.push(GuTask { ag, base, bn, mg });
+                for sub in 0..sub_splits {
+                    sc.gu_tasks.push(GuTask {
+                        ag,
+                        base,
+                        bn,
+                        tile_b: mg * tiles_per_mid_grp + sub * sub_tiles,
+                        tile_n: sub_tiles,
+                        mg,
+                    });
+                }
             }
-            task_cnt += mid_grps;
+            task_cnt += mid_grps * sub_splits;
             base += bn;
         }
-        sc.expert_rem[ag].0.store(task_cnt, Ordering::Relaxed);
+        // When `deferred_mid_bias` is active, reserve `+1` so the final completing Pass-1 worker
+        // computes `mid_bias` for `ag` once before storing `0` (`Release`) for Pass-2 consumers.
+        sc.expert_rem[ag]
+            .0
+            .store(task_cnt + usize::from(deferred_mid_bias), Ordering::Relaxed);
     }
     sc.gu_tasks.sort_unstable_by(|a, b| {
         b.bn.cmp(&a.bn)
             .then_with(|| a.ag.cmp(&b.ag))
             .then_with(|| a.base.cmp(&b.base))
-            .then_with(|| a.mg.cmp(&b.mg))
+            .then_with(|| a.tile_b.cmp(&b.tile_b))
     });
 
     let ScratchBuffers {
@@ -237,6 +277,8 @@ pub(crate) fn eval_grouped_core(
             ag: 0,
             base: 0,
             bn: 0,
+            tile_b: 0,
+            tile_n: 0,
             mg: 0,
         },
     );
@@ -275,18 +317,18 @@ pub(crate) fn eval_grouped_core(
         let (start, end) = (gu_lpt_offsets[tid], gu_lpt_offsets[tid + 1]);
         for &task in &gu_lpt_tasks[start..end] {
             let (expert, tok_ids, _) = groups.get(active_groups[task.ag]);
-            let (tb, te) = (
-                task.mg * tiles_per_mid_grp,
-                (task.mg + 1) * tiles_per_mid_grp,
-            );
+            let tb = task.tile_b;
+            let tn = task.tile_n;
+            let elem_off = tb * 16;
+            let elem_len = tn * 16;
             let slot_off = group_slot_off[task.ag] + task.base;
             if task.bn == 1 {
                 let tok = tok_ids[task.base];
-                // SAFETY: `(slot_off, task.mg)` owns a disjoint `dn_grp`-float slice in `mid_f32`.
+                // SAFETY: `(slot_off, tb..tb+tn)` owns a disjoint `elem_len`-float slice in `mid_f32`.
                 let m_dst = unsafe {
                     std::slice::from_raw_parts_mut(
-                        mid_p.ptr().add(slot_off * inter + task.mg * dn_grp),
-                        dn_grp,
+                        mid_p.ptr().add(slot_off * inter + elem_off),
+                        elem_len,
                     )
                 };
                 run_gu(
@@ -298,29 +340,31 @@ pub(crate) fn eval_grouped_core(
                     &expert.gate_up_sc[2 * tb * gu_sc_s..],
                     m_dst,
                     0,
-                    te - tb,
+                    tn,
                     hidden,
                 );
-                let mut mb_val = [0.0f32; 1];
-                prepare_x_bias_from_f32(dn_isa, dn_fmt, m_dst, &mut mb_val, dn_grp);
-                // SAFETY: `(slot_off, task.mg)` owns a unique element in `mid_bias`.
-                unsafe {
-                    midb_p
-                        .ptr()
-                        .add(slot_off * mid_grps + task.mg)
-                        .write(mb_val[0]);
-                };
+                if !deferred_mid_bias {
+                    let mut mb_val = [0.0f32; 1];
+                    prepare_x_bias_from_f32(dn_isa, dn_fmt, m_dst, &mut mb_val, dn_grp);
+                    // SAFETY: `(slot_off, task.mg)` owns a unique element in `mid_bias`.
+                    unsafe {
+                        midb_p
+                            .ptr()
+                            .add(slot_off * mid_grps + task.mg)
+                            .write(mb_val[0]);
+                    };
+                }
             } else {
                 let mut mid_ptrs: [&mut [f32]; 8] = Default::default();
                 for j in 0..task.bn {
                     let tok = tok_ids[task.base + j];
                     x_ptrs[j] = &x_f32[tok * hidden..(tok + 1) * hidden];
                     xb_ptrs[j] = &x_bias[tok * x_grps..(tok + 1) * x_grps];
-                    // SAFETY: `(slot_off + j, task.mg)` owns a strictly disjoint `dn_grp`-float slice in `mid_f32`.
+                    // SAFETY: `(slot_off + j, tb..tb+tn)` owns a strictly disjoint `elem_len`-float slice in `mid_f32`.
                     mid_ptrs[j] = unsafe {
                         std::slice::from_raw_parts_mut(
-                            mid_p.ptr().add((slot_off + j) * inter + task.mg * dn_grp),
-                            dn_grp,
+                            mid_p.ptr().add((slot_off + j) * inter + elem_off),
+                            elem_len,
                         )
                     };
                 }
@@ -333,22 +377,51 @@ pub(crate) fn eval_grouped_core(
                     &expert.gate_up_sc[2 * tb * gu_sc_s..],
                     &mut mid_ptrs[..task.bn],
                     0,
-                    te - tb,
+                    tn,
                     hidden,
                 );
-                for (j, m_dst) in mid_ptrs[..task.bn].iter().enumerate() {
-                    let mut mb_val = [0.0f32; 1];
-                    prepare_x_bias_from_f32(dn_isa, dn_fmt, m_dst, &mut mb_val, dn_grp);
-                    // SAFETY: `(slot_off + j, task.mg)` owns a unique element in `mid_bias`.
-                    unsafe {
-                        midb_p
-                            .ptr()
-                            .add((slot_off + j) * mid_grps + task.mg)
-                            .write(mb_val[0]);
-                    };
+                if !deferred_mid_bias {
+                    for (j, m_dst) in mid_ptrs[..task.bn].iter().enumerate() {
+                        let mut mb_val = [0.0f32; 1];
+                        prepare_x_bias_from_f32(dn_isa, dn_fmt, m_dst, &mut mb_val, dn_grp);
+                        // SAFETY: `(slot_off + j, task.mg)` owns a unique element in `mid_bias`.
+                        unsafe {
+                            midb_p
+                                .ptr()
+                                .add((slot_off + j) * mid_grps + task.mg)
+                                .write(mb_val[0]);
+                        };
+                    }
                 }
             }
-            expert_rem[task.ag].0.fetch_sub(1, Ordering::Release);
+            if deferred_mid_bias {
+                if expert_rem[task.ag].0.fetch_sub(1, Ordering::AcqRel) == 2 {
+                    let ag_slot_off = group_slot_off[task.ag];
+                    let cnt = tok_ids.len();
+                    for s in 0..cnt {
+                        // SAFETY: `fetch_sub(AcqRel) == 2` guarantees all Pass-1 writes to `ag`'s
+                        // `mid_f32` rows happened-before.
+                        let m_row = unsafe {
+                            std::slice::from_raw_parts(
+                                mid_p.ptr().add((ag_slot_off + s) * inter),
+                                inter,
+                            )
+                        };
+                        // SAFETY: This single completing worker exclusively owns `ag`'s `mid_bias`
+                        // slice until storing `0` (`Release`) below.
+                        let mb_row = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                midb_p.ptr().add((ag_slot_off + s) * mid_grps),
+                                mid_grps,
+                            )
+                        };
+                        prepare_x_bias_from_f32(dn_isa, dn_fmt, m_row, mb_row, inter);
+                    }
+                    expert_rem[task.ag].0.store(0, Ordering::Release);
+                }
+            } else {
+                expert_rem[task.ag].0.fetch_sub(1, Ordering::Release);
+            }
         }
 
         let (tb, te, chunk_cols) = tile_range_for_tid(dn_tiles, nt, tid);
@@ -365,10 +438,8 @@ pub(crate) fn eval_grouped_core(
         y_tile.fill(0.0);
         let (mut m_ptrs, mut mb_ptrs) = ([&[][..]; 8], [&[][..]; 8]);
         let chunk_tiles = te - tb;
-        for (ag, &g_idx) in active_groups.iter().enumerate() {
-            while expert_rem[ag].0.load(Ordering::Acquire) != 0 {
-                spin_loop();
-            }
+        let mut run_down_for_ag = |ag: usize| {
+            let g_idx = active_groups[ag];
             let (expert, tok_ids, route_wts) = groups.get(g_idx);
             let slot_off = group_slot_off[ag];
             let cnt = tok_ids.len();
@@ -426,6 +497,14 @@ pub(crate) fn eval_grouped_core(
                 }
                 base += bn;
             }
+        };
+
+        // Deterministic Pass 2 in `active_groups` order (bit-identical between `1T` and `NT`).
+        for (ag, rem) in expert_rem.iter().enumerate() {
+            while rem.0.load(Ordering::Acquire) != 0 {
+                spin_loop();
+            }
+            run_down_for_ag(ag);
         }
         let col_off = tb * 16;
         for t in 0..num_tokens {
@@ -530,4 +609,55 @@ fn prefetch_slice_l3<T>(
         chunk += stride;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::engine::CpuMoeEngine;
+    use crate::types::{CpuExpertBatchGroup, CpuExpertView, CpuMoeIsa, MoeWeightFormat};
+    use xedeek_core::quant::f32_to_f16_bits;
+
+    #[test]
+    fn grouped_sub_split_deferred_mid_bias_is_bit_identical_between_1t_and_6t_avx2() {
+        const H: usize = 256;
+        const I: usize = 256;
+        let fmt = MoeWeightFormat::W4A16G128;
+        let gu_qw = vec![0x3579_2468u32; fmt.qweight_u32_count(2 * I, H)];
+        let gu_sc = vec![f32_to_f16_bits(0.03); fmt.scale_f16_count(2 * I, H)];
+        let dn_qw = vec![0x8642_9753u32; fmt.qweight_u32_count(H, I)];
+        let dn_sc = vec![f32_to_f16_bits(0.025); fmt.scale_f16_count(H, I)];
+        let view = CpuExpertView {
+            gate_up_qw: &gu_qw,
+            gate_up_sc: &gu_sc,
+            down_qw: &dn_qw,
+            down_sc: &dn_sc,
+        };
+        let x_f16 = vec![f32_to_f16_bits(0.125); 3 * H];
+        let groups = [
+            CpuExpertBatchGroup {
+                expert: view,
+                num_tokens: 2,
+                token_indices: [0, 2, 0, 0, 0, 0, 0, 0],
+                route_weights: [0.6, 0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            },
+            CpuExpertBatchGroup {
+                expert: view,
+                num_tokens: 1,
+                token_indices: [1, 0, 0, 0, 0, 0, 0, 0],
+                route_weights: [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            },
+        ];
+        // 2 cold experts x 2 mid_grps = 4 raw tasks < 6T -> triggers `sub_splits = 4` + deferred `mid_bias`.
+        let eng_1t = CpuMoeEngine::with_isa(1, CpuMoeIsa::Avx2);
+        let eng_6t = CpuMoeEngine::with_isa(6, CpuMoeIsa::Avx2);
+        let mut y_1t = vec![0.0f32; 3 * H];
+        let mut y_6t = vec![0.0f32; 3 * H];
+        eng_1t
+            .eval_cold_experts_batch_f32(fmt, fmt, &x_f16, 3, &groups, H, I, &mut y_1t)
+            .unwrap();
+        eng_6t
+            .eval_cold_experts_batch_f32(fmt, fmt, &x_f16, 3, &groups, H, I, &mut y_6t)
+            .unwrap();
+        assert_eq!(y_6t, y_1t);
+    }
 }
