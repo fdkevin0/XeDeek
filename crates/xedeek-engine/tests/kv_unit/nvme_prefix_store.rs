@@ -5,8 +5,11 @@ use std::io::Write;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use tempfile::TempDir;
-use xedeek_engine::kv::nvme::{fnv1a_64, DiskCheckpointMeta, PrefixHash, DIRECT_IO_ALIGN};
-use xedeek_engine::kv::{NvmePrefixStore, NvmePrefixStoreConfig};
+use xedeek_engine::kv::nvme::{
+    block_disk_bytes, fnv1a_64, DiskCheckpointMeta, PrefixHash, BLOCK_HEADER_BYTES,
+    DIRECT_IO_ALIGN, KV_BLOCK_DATA_BYTES,
+};
+use xedeek_engine::kv::{KvError, NvmePrefixStore, NvmePrefixStoreConfig};
 
 fn make_pattern_slab(bytes: usize, seed: u8) -> Arc<Vec<u8>> {
     let buf: Vec<u8> = (0..bytes)
@@ -279,18 +282,18 @@ fn ttl_expiry_gc_and_lru_disk_cap_eviction() {
 }
 
 #[test]
-fn startup_cleans_torn_tmp_and_orphan_xck_files() {
+fn startup_cleans_torn_tmp_and_orphan_blk_files() {
     let tmp = TempDir::new().unwrap();
-    let shard_dir = tmp.path().join("blobs").join("ab");
+    let shard_dir = tmp.path().join("blocks").join("ab");
     fs::create_dir_all(&shard_dir).unwrap();
 
     let torn_index = tmp.path().join("index.bin.tmp");
-    let torn_blob = shard_dir.join("abcdef0123456789abcdef0123456789.xck.tmp");
-    let orphan_blob = shard_dir.join("abcdef0123456789abcdef0123456789.xck");
+    let torn_block = shard_dir.join("abcdef0123456789abcdef0123456789.blk.tmp");
+    let orphan_block = shard_dir.join("abcdef0123456789abcdef0123456789.blk");
 
     fs::write(&torn_index, b"partial-index").unwrap();
-    fs::write(&torn_blob, b"partial-blob").unwrap();
-    fs::write(&orphan_blob, b"orphan-blob").unwrap();
+    fs::write(&torn_block, b"partial-block").unwrap();
+    fs::write(&orphan_block, b"orphan-block").unwrap();
 
     let cfg = NvmePrefixStoreConfig {
         cache_dir: tmp.path().to_path_buf(),
@@ -299,8 +302,8 @@ fn startup_cleans_torn_tmp_and_orphan_xck_files() {
     let store = NvmePrefixStore::new(cfg).unwrap();
 
     assert!(!torn_index.exists());
-    assert!(!torn_blob.exists());
-    assert!(!orphan_blob.exists());
+    assert!(!torn_block.exists());
+    assert!(!orphan_block.exists());
     assert_eq!(store.l3_entries(), 0);
     assert_eq!(store.l3_disk_bytes(), 0);
 }
@@ -415,12 +418,12 @@ fn load_blob_rejects_mismatched_sizes_and_startup_prunes_truncated_blob() {
         let hit = store
             .find_longest_prefix("fp-corrupt", &toks, false, false, 0, 0)
             .unwrap();
-        let hash = hit.hash.unwrap();
+        let blk_hash = hit.block_hashes[0];
         blob_path = tmp
             .path()
-            .join("blobs")
-            .join(hash.shard_prefix())
-            .join(format!("{hash}.xck"));
+            .join("blocks")
+            .join(blk_hash.shard_prefix())
+            .join(format!("{blk_hash}.blk"));
         assert!(blob_path.exists());
 
         let mut dst_slab = vec![0u8; 8192];
@@ -459,11 +462,11 @@ fn load_blob_rejects_mismatched_sizes_and_startup_prunes_truncated_blob() {
 }
 
 #[test]
-fn stale_non_v4_index_is_discarded_and_recreated_cleanly() {
+fn stale_non_v5_index_is_discarded_and_recreated_cleanly() {
     let tmp = TempDir::new().unwrap();
     let mut stale_idx = Vec::new();
     stale_idx.extend_from_slice(b"XDKIDX01");
-    stale_idx.extend_from_slice(&3u32.to_le_bytes());
+    stale_idx.extend_from_slice(&4u32.to_le_bytes());
     stale_idx.extend_from_slice(&0u32.to_le_bytes());
     stale_idx.extend_from_slice(&fnv1a_64(&[]).to_le_bytes());
     let mut f = File::create(tmp.path().join("index.bin")).unwrap();
@@ -643,4 +646,229 @@ fn clean_index_flush_and_gc_skip_redundant_index_rewrites() {
         .find_longest_prefix("fp-debounce", &toks, false, false, 0, 0)
         .unwrap();
     assert_eq!(reloaded.hit_count, 2);
+}
+
+#[test]
+fn cross_session_prefix_dedup_delta_writes_and_refcounted_eviction() {
+    let tmp = TempDir::new().unwrap();
+    let fake_now = Arc::new(AtomicI64::new(1_700_000_000));
+    let mut cfg = cfg_with_clock(&tmp, &fake_now);
+    cfg.ttl_seconds = 1000;
+    let store = NvmePrefixStore::new(cfg).unwrap();
+
+    let blk0 = make_pattern_slab(KV_BLOCK_DATA_BYTES, 0x11);
+    let blk1 = make_pattern_slab(KV_BLOCK_DATA_BYTES, 0x22);
+    let blk2 = make_pattern_slab(KV_BLOCK_DATA_BYTES, 0x33);
+
+    let mut slab_a = Vec::with_capacity(2 * KV_BLOCK_DATA_BYTES);
+    slab_a.extend_from_slice(&blk0);
+    slab_a.extend_from_slice(&blk1);
+    let slab_a = Arc::new(slab_a);
+
+    let mut slab_b = Vec::with_capacity(3 * KV_BLOCK_DATA_BYTES);
+    slab_b.extend_from_slice(&blk0);
+    slab_b.extend_from_slice(&blk1);
+    slab_b.extend_from_slice(&blk2);
+    let slab_b = Arc::new(slab_b);
+
+    let toks_a = vec![10, 20, 30, 40];
+    let toks_b = vec![10, 20, 30, 40, 50, 60];
+    let one_blk_disk = block_disk_bytes(KV_BLOCK_DATA_BYTES) as u64;
+
+    // Session A writes 2 fresh 64 KiB blocks.
+    store.store_async(
+        make_meta(
+            "fp-dedup",
+            toks_a.clone(),
+            slab_a.len(),
+            true,
+            50,
+            false,
+            0,
+            0,
+        ),
+        Some(Arc::clone(&slab_a)),
+        slab_a.len(),
+        None,
+    );
+    store.flush();
+    assert_eq!(store.l3_entries(), 1);
+    assert_eq!(store.l3_unique_blocks(), 2);
+    assert_eq!(store.l3_blocks_written(), 2);
+    assert_eq!(store.l3_blocks_deduped(), 0);
+    assert_eq!(store.l3_disk_bytes(), 2 * one_blk_disk);
+
+    // Session B shares [blk0, blk1] and appends [blk2]: only 1 delta block hits SSD!
+    fake_now.fetch_add(600, Ordering::SeqCst);
+    store.store_async(
+        make_meta(
+            "fp-dedup",
+            toks_b.clone(),
+            slab_b.len(),
+            true,
+            70,
+            false,
+            0,
+            0,
+        ),
+        Some(Arc::clone(&slab_b)),
+        slab_b.len(),
+        None,
+    );
+    store.flush();
+    assert_eq!(store.l3_entries(), 2);
+    assert_eq!(store.l3_unique_blocks(), 3);
+    assert_eq!(store.l3_blocks_written(), 3);
+    assert_eq!(store.l3_blocks_deduped(), 2);
+    assert_eq!(store.l3_disk_bytes(), 3 * one_blk_disk);
+
+    let meta_b = store
+        .find_longest_prefix("fp-dedup", &toks_b, false, false, 0, 0)
+        .unwrap();
+    let bh0 = meta_b.block_hashes[0];
+    let bh1 = meta_b.block_hashes[1];
+    let bh2 = meta_b.block_hashes[2];
+    let p0 = tmp
+        .path()
+        .join("blocks")
+        .join(bh0.shard_prefix())
+        .join(format!("{bh0}.blk"));
+    let p1 = tmp
+        .path()
+        .join("blocks")
+        .join(bh1.shard_prefix())
+        .join(format!("{bh1}.blk"));
+    let p2 = tmp
+        .path()
+        .join("blocks")
+        .join(bh2.shard_prefix())
+        .join(format!("{bh2}.blk"));
+
+    // Expire Session A while Session B stays live: shared [blk0, blk1] MUST remain on SSD.
+    fake_now.fetch_add(500, Ordering::SeqCst);
+    assert_eq!(store.gc(), 1);
+    assert_eq!(store.l3_entries(), 1);
+    assert_eq!(store.l3_unique_blocks(), 3);
+    assert_eq!(store.l3_disk_bytes(), 3 * one_blk_disk);
+    assert!(p0.exists());
+    assert!(p1.exists());
+    assert!(p2.exists());
+
+    let mut loaded_b = vec![0u8; slab_b.len()];
+    store
+        .load_blob(&meta_b, &mut loaded_b, slab_b.len(), None)
+        .unwrap();
+    assert_eq!(loaded_b, *slab_b);
+
+    // Expire Session B too: refcounts drop to 0 and all 3 `.blk` files are unlinked.
+    fake_now.fetch_add(1500, Ordering::SeqCst);
+    assert_eq!(store.gc(), 1);
+    assert_eq!(store.l3_entries(), 0);
+    assert_eq!(store.l3_unique_blocks(), 0);
+    assert_eq!(store.l3_disk_bytes(), 0);
+    assert!(!p0.exists());
+    assert!(!p1.exists());
+    assert!(!p2.exists());
+}
+
+#[test]
+fn load_blob_rejects_single_bit_flip_in_persisted_block() {
+    let tmp = TempDir::new().unwrap();
+    let store = NvmePrefixStore::new(NvmePrefixStoreConfig {
+        cache_dir: tmp.path().to_path_buf(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let toks = vec![41, 42, 43, 44];
+    let slab = make_pattern_slab(8192, 0x5c);
+    store.store_async(
+        make_meta(
+            "fp-bitflip",
+            toks.clone(),
+            slab.len(),
+            true,
+            45,
+            false,
+            0,
+            0,
+        ),
+        Some(Arc::clone(&slab)),
+        slab.len(),
+        None,
+    );
+    store.flush();
+
+    let hit = store
+        .find_longest_prefix("fp-bitflip", &toks, false, false, 0, 0)
+        .unwrap();
+    let bh = hit.block_hashes[0];
+    let blk_path = tmp
+        .path()
+        .join("blocks")
+        .join(bh.shard_prefix())
+        .join(format!("{bh}.blk"));
+    let mut raw = fs::read(&blk_path).unwrap();
+    raw[BLOCK_HEADER_BYTES + 17] ^= 0x01;
+    fs::write(&blk_path, &raw).unwrap();
+
+    let mut dst = vec![0u8; slab.len()];
+    let err = store.load_blob(&hit, &mut dst, slab.len(), None);
+    assert!(matches!(err, Err(KvError::NvmeCorruptBlob(_))));
+}
+
+#[test]
+fn prefetch_session_blocks_warms_cache_for_bit_exact_hit() {
+    let tmp = TempDir::new().unwrap();
+    let toks = vec![71, 72, 73, 74, 75];
+    let slab = make_pattern_slab(2 * KV_BLOCK_DATA_BYTES, 0x6b);
+    let aux = make_aux_pattern(64, 0x300);
+
+    {
+        let store = NvmePrefixStore::new(NvmePrefixStoreConfig {
+            cache_dir: tmp.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
+        store.store_async(
+            make_meta(
+                "fp-prefetch",
+                toks.clone(),
+                slab.len(),
+                true,
+                76,
+                true,
+                0,
+                5,
+            ),
+            Some(Arc::clone(&slab)),
+            slab.len(),
+            Some(Arc::clone(&aux)),
+        );
+        store.flush();
+    }
+
+    let reopened = NvmePrefixStore::new(NvmePrefixStoreConfig {
+        cache_dir: tmp.path().to_path_buf(),
+        ..Default::default()
+    })
+    .unwrap();
+    let hit = reopened
+        .find_longest_prefix("fp-prefetch", &toks, false, true, 0, 0)
+        .unwrap();
+    assert_eq!(hit.block_hashes.len(), 3);
+    assert_eq!(reopened.l3_prefetch_hits(), 0);
+
+    reopened.prefetch_session_blocks(&hit);
+    reopened.flush();
+
+    let mut dst_state = vec![0u8; slab.len()];
+    let mut dst_aux = vec![0u16; aux.len()];
+    reopened
+        .load_blob(&hit, &mut dst_state, slab.len(), Some(&mut dst_aux))
+        .unwrap();
+    assert_eq!(reopened.l3_prefetch_hits(), 3);
+    assert_eq!(reopened.l3_hits(), 1);
+    assert_eq!(dst_state, *slab);
+    assert_eq!(dst_aux, *aux);
 }

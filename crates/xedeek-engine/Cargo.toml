@@ -12,7 +12,6 @@ async-trait.workspace = true
 bytemuck.workspace = true
 half.workspace = true
 hex.workspace = true
-rustix = { version = "1", features = ["fs"] }
 serde.workspace = true
 sha2.workspace = true
 thiserror.workspace = true

@@ -2,7 +2,8 @@
 
 use proptest::prelude::*;
 use xedeek_engine::kv::nvme::{
-    decode_index, fnv1a_64, BlobHeader, PrefixHash, INDEX_MAGIC, INDEX_VERSION_V4,
+    block_disk_bytes, decode_index, fnv1a_64, BlockHeader, PrefixHash, INDEX_MAGIC,
+    INDEX_VERSION_V5, KV_BLOCK_DATA_BYTES,
 };
 use xedeek_engine::kv::KvError;
 
@@ -39,7 +40,7 @@ fn decode_index_rejects_oversized_token_count_without_oom() {
 
     let mut full = Vec::new();
     full.extend_from_slice(&INDEX_MAGIC);
-    full.extend_from_slice(&INDEX_VERSION_V4.to_le_bytes());
+    full.extend_from_slice(&INDEX_VERSION_V5.to_le_bytes());
     full.extend_from_slice(&1u32.to_le_bytes());
     full.extend_from_slice(&fnv1a_64(&body).to_le_bytes());
     full.extend_from_slice(&body);
@@ -52,29 +53,29 @@ fn decode_index_rejects_oversized_token_count_without_oom() {
 
 proptest! {
     #[test]
-    fn decode_index_and_blob_never_panic_on_corrupt_bytes(
+    fn decode_index_and_block_header_never_panic_on_corrupt_bytes(
         bytes in prop::collection::vec(any::<u8>(), 0..512),
     ) {
         let _ = decode_index(&bytes);
-        let _ = BlobHeader::decode(&bytes);
+        let _ = BlockHeader::decode(&bytes);
     }
 
     #[test]
-    fn blob_header_roundtrips(
-        state_bytes in any::<u64>(),
-        aux_bytes in any::<u64>(),
-        total_file_bytes in any::<u64>(),
-        tokens in prop::collection::vec(any::<i32>(), 1..32),
+    fn block_header_roundtrips(
+        payload_bytes in 0u32..=(KV_BLOCK_DATA_BYTES as u32),
+        payload_checksum in any::<u64>(),
+        payload_seed in prop::collection::vec(any::<u8>(), 1..32),
     ) {
-        let hash = PrefixHash::compute("fp", &tokens);
-        let hdr = BlobHeader {
-            state_bytes,
-            aux_bytes,
+        let hash = PrefixHash::compute_block("fp", &payload_seed);
+        let total_file_bytes = block_disk_bytes(payload_bytes as usize) as u32;
+        let hdr = BlockHeader {
+            payload_bytes,
             total_file_bytes,
+            payload_checksum,
             hash_bytes: hash.to_hex_bytes(),
         };
         let encoded = hdr.encode();
-        let decoded = BlobHeader::decode(&encoded).unwrap();
+        let decoded = BlockHeader::decode(&encoded).unwrap();
         prop_assert_eq!(decoded, hdr);
     }
 }

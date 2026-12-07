@@ -1,35 +1,38 @@
-//! Disk I/O helpers for atomic `.xck` and `index.bin` persistence.
+//! Batched 4 KiB-aligned `O_DIRECT` + `io_uring` block pool I/O and `index.bin` v5 persistence.
+//!
+//! All raw `O_DIRECT` / `io_uring` unsafe operations stay quarantined inside
+//! [`xedeek_cpu_moe::DirectBlockIo`], keeping `xedeek-engine` `#![forbid(unsafe_code)]`.
 
 use crate::kv::error::KvError;
 use crate::kv::nvme::format::{
-    checked_align_up_4k, checked_align_up_4k_u64, decode_index, BlobHeader, DiskCheckpointMeta,
-    PrefixHash, BLOB_HEADER_BYTES, BOUNCE_CHUNK_BYTES, DIRECT_IO_ALIGN,
+    block_disk_bytes, decode_index, expected_block_payload_lens, fnv1a_64, BlockHeader, PrefixHash,
+    BLOCK_HEADER_BYTES,
 };
 use crate::kv::nvme::index::NvmeIndex;
-#[cfg(target_os = "linux")]
-use rustix::fs::{fadvise, Advice};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::collections::HashMap;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
+use xedeek_cpu_moe::{CpuMoeError, DirectBlockIo, DirectBlockRead, DirectBlockWrite};
 
 pub(crate) fn index_path(cache_dir: &Path) -> PathBuf {
     cache_dir.join("index.bin")
 }
 
-pub(crate) fn blobs_dir(cache_dir: &Path) -> PathBuf {
-    cache_dir.join("blobs")
+pub(crate) fn blocks_dir(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("blocks")
 }
 
-pub(crate) fn blob_path_for_hash(cache_dir: &Path, hash: PrefixHash) -> PathBuf {
-    blobs_dir(cache_dir)
-        .join(hash.shard_prefix())
-        .join(format!("{hash}.xck"))
+pub(crate) fn block_path_for_hash(cache_dir: &Path, block_hash: PrefixHash) -> PathBuf {
+    blocks_dir(cache_dir)
+        .join(block_hash.shard_prefix())
+        .join(format!("{block_hash}.blk"))
 }
 
 pub(crate) fn cleanup_torn_files(cache_dir: &Path) {
     let _ = fs::remove_file(cache_dir.join("index.bin.tmp"));
-    remove_matching_files_recursive(&blobs_dir(cache_dir), &|p| {
+    remove_matching_files_recursive(&blocks_dir(cache_dir), &|p| {
         p.extension().is_some_and(|e| e == "tmp")
     });
 }
@@ -64,40 +67,58 @@ pub(crate) fn load_index_from_disk(
                     pruned = true;
                     continue;
                 };
-                let bpath = blob_path_for_hash(cache_dir, hash);
-                let Ok(meta) = fs::metadata(&bpath) else {
+                let Ok(state_bytes) = usize::try_from(m.state_bytes) else {
                     pruned = true;
                     continue;
                 };
-                let actual_size = meta.len();
                 let expected_aux_bytes = if m.has_aux {
-                    m.aux_elems.checked_mul(2)
+                    usize::try_from(m.aux_elems)
+                        .ok()
+                        .and_then(|n| n.checked_mul(2))
                 } else {
                     Some(0)
                 };
-                let expected_size = expected_aux_bytes
-                    .and_then(|aux| {
-                        (BLOB_HEADER_BYTES as u64)
-                            .checked_add(m.state_bytes)?
-                            .checked_add(aux)
-                    })
-                    .and_then(checked_align_up_4k_u64);
-                if actual_size < BLOB_HEADER_BYTES as u64
-                    || !actual_size.is_multiple_of(DIRECT_IO_ALIGN as u64)
-                    || expected_size != Some(actual_size)
-                {
-                    let _ = fs::remove_file(&bpath);
+                let Some(aux_bytes) = expected_aux_bytes else {
+                    pruned = true;
+                    continue;
+                };
+                let Ok(expected_lens) = expected_block_payload_lens(state_bytes, aux_bytes) else {
+                    pruned = true;
+                    continue;
+                };
+                if m.block_hashes.len() != expected_lens.len() {
                     pruned = true;
                     continue;
                 }
-                m.payload_bytes = actual_size;
-                idx.insert_loaded(hash, m);
+
+                let mut block_disk_sizes = Vec::with_capacity(expected_lens.len());
+                let mut all_valid = true;
+                for (&bh, &payload_len) in m.block_hashes.iter().zip(expected_lens.iter()) {
+                    let expected_file_bytes = block_disk_bytes(payload_len) as u64;
+                    let bpath = block_path_for_hash(cache_dir, bh);
+                    let Ok(fmeta) = fs::metadata(&bpath) else {
+                        all_valid = false;
+                        break;
+                    };
+                    if fmeta.len() != expected_file_bytes {
+                        all_valid = false;
+                        break;
+                    }
+                    block_disk_sizes.push(expected_file_bytes);
+                }
+                if !all_valid {
+                    pruned = true;
+                    continue;
+                }
+
+                m.payload_bytes = block_disk_sizes.iter().copied().sum();
+                idx.insert_loaded(hash, m, &block_disk_sizes);
             }
         }
     }
 
     let mut orphans = Vec::new();
-    collect_orphan_blobs(&blobs_dir(cache_dir), index_mutex, &mut orphans);
+    collect_orphan_blocks(&blocks_dir(cache_dir), index_mutex, &mut orphans);
     for orphan in orphans {
         let _ = fs::remove_file(orphan);
     }
@@ -117,15 +138,15 @@ pub(crate) fn load_index_from_disk(
     }
 }
 
-fn collect_orphan_blobs(dir: &Path, index_mutex: &Mutex<NvmeIndex>, out: &mut Vec<PathBuf>) {
+fn collect_orphan_blocks(dir: &Path, index_mutex: &Mutex<NvmeIndex>, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_orphan_blobs(&path, index_mutex, out);
-        } else if path.is_file() && path.extension().is_some_and(|e| e == "xck") {
+            collect_orphan_blocks(&path, index_mutex, out);
+        } else if path.is_file() && path.extension().is_some_and(|e| e == "blk") {
             let keep = path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -134,7 +155,7 @@ fn collect_orphan_blobs(dir: &Path, index_mutex: &Mutex<NvmeIndex>, out: &mut Ve
                     index_mutex
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .contains(h)
+                        .has_block(h)
                 });
             if !keep {
                 out.push(path);
@@ -143,167 +164,115 @@ fn collect_orphan_blobs(dir: &Path, index_mutex: &Mutex<NvmeIndex>, out: &mut Ve
     }
 }
 
-pub(crate) fn write_blob_tmp(
-    tmp_path: &Path,
-    hash: PrefixHash,
-    state_slab: Option<&Arc<Vec<u8>>>,
-    state_bytes: usize,
-    aux_hidden: Option<&Arc<[u16]>>,
-    total_file_bytes: usize,
-    aux_bytes: usize,
-) -> std::io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(tmp_path)?;
-
-    let hdr = BlobHeader {
-        state_bytes: state_bytes as u64,
-        aux_bytes: aux_bytes as u64,
-        total_file_bytes: total_file_bytes as u64,
-        hash_bytes: hash.to_hex_bytes(),
+pub(crate) fn encode_block_file(block_hash: PrefixHash, payload: &[u8]) -> Vec<u8> {
+    let total_file_bytes = block_disk_bytes(payload.len());
+    let hdr = BlockHeader {
+        payload_bytes: payload.len() as u32,
+        total_file_bytes: total_file_bytes as u32,
+        payload_checksum: fnv1a_64(payload),
+        hash_bytes: block_hash.to_hex_bytes(),
     };
-    file.write_all(&hdr.encode())?;
-
-    let state_slice = state_slab.map_or(&[][..], |s| s.as_slice());
-    let avail_state = state_slice.len().min(state_bytes);
-    if avail_state > 0 {
-        file.write_all(&state_slice[..avail_state])?;
-    }
-    if avail_state < state_bytes {
-        write_zeroes(&mut file, state_bytes - avail_state)?;
-    }
-    if let Some(aux) = aux_hidden {
-        write_u16_le_slice(&mut file, aux)?;
-    }
-
-    let used = BLOB_HEADER_BYTES
-        .saturating_add(state_bytes)
-        .saturating_add(aux_bytes);
-    let padding = total_file_bytes.saturating_sub(used);
-    if padding > 0 {
-        write_zeroes(&mut file, padding)?;
-    }
-    file.sync_data()?;
-    // Drop written `.xck` pages from Linux page cache so L3 writes don't evict resident weight mmaps.
-    #[cfg(target_os = "linux")]
-    let _ = fadvise(&file, 0, None, Advice::DontNeed);
-    Ok(())
+    let mut buf = vec![0u8; total_file_bytes];
+    buf[..BLOCK_HEADER_BYTES].copy_from_slice(&hdr.encode());
+    buf[BLOCK_HEADER_BYTES..BLOCK_HEADER_BYTES + payload.len()].copy_from_slice(payload);
+    buf
 }
 
-pub(crate) fn read_blob_from_disk(
+pub(crate) fn write_blocks_direct(
+    io: &mut DirectBlockIo,
     cache_dir: &Path,
-    meta: &DiskCheckpointMeta,
-    hash: PrefixHash,
-    dst_state: &mut [u8],
-    state_bytes: usize,
-    mut dst_aux: Option<&mut [u16]>,
+    blocks: &[(PrefixHash, &[u8])],
 ) -> Result<(), KvError> {
-    let path = blob_path_for_hash(cache_dir, hash);
-    let mut file = File::open(&path)?;
-
-    let mut hdr_buf = [0u8; BLOB_HEADER_BYTES];
-    file.read_exact(&mut hdr_buf)?;
-    let hdr = BlobHeader::decode(&hdr_buf)?;
-    if hdr.hash_bytes != hash.to_hex_bytes() {
-        return Err(KvError::NvmeCorruptBlob("blob hash header mismatch"));
+    if blocks.is_empty() {
+        return Ok(());
+    }
+    let mut encoded: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(blocks.len());
+    for &(bh, payload) in blocks {
+        let path = block_path_for_hash(cache_dir, bh);
+        encoded.push((path, encode_block_file(bh, payload)));
     }
 
-    let file_state_bytes = usize::try_from(hdr.state_bytes)
-        .map_err(|_| KvError::NvmeSizeMismatch("blob state_bytes overflows usize"))?;
-    let file_aux_bytes = usize::try_from(hdr.aux_bytes)
-        .map_err(|_| KvError::NvmeSizeMismatch("blob aux_bytes overflows usize"))?;
-    let expected_aux_bytes = if meta.has_aux {
-        usize::try_from(meta.aux_elems)
-            .ok()
-            .and_then(|n| n.checked_mul(2))
-            .ok_or(KvError::NvmeSizeMismatch(
-                "blob expected aux_bytes overflow",
-            ))?
-    } else {
-        0
-    };
-    let expected_total_bytes = BLOB_HEADER_BYTES
-        .checked_add(file_state_bytes)
-        .and_then(|v| v.checked_add(file_aux_bytes))
-        .and_then(checked_align_up_4k)
-        .ok_or(KvError::NvmeCorruptBlob(
-            "blob total size arithmetic overflow",
-        ))?;
+    let writes: Vec<DirectBlockWrite<'_>> = encoded
+        .iter()
+        .map(|(path, data)| DirectBlockWrite { path, data })
+        .collect();
+    io.write_blocks_batch(&writes).map_err(map_block_io_err)?;
+    Ok(())
+}
 
-    let file_len = file.metadata()?.len();
-    if hdr.state_bytes != meta.state_bytes
-        || file_state_bytes > state_bytes
-        || file_state_bytes > dst_state.len()
-        || file_aux_bytes != expected_aux_bytes
-        || hdr.total_file_bytes != expected_total_bytes as u64
-        || file_len < hdr.total_file_bytes
+pub(crate) fn read_and_verify_blocks_direct(
+    io: &mut DirectBlockIo,
+    cache_dir: &Path,
+    model_fingerprint: &str,
+    reqs: &[(PrefixHash, usize)],
+) -> Result<HashMap<PrefixHash, Vec<u8>>, KvError> {
+    if reqs.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut seen: HashMap<PrefixHash, usize> = HashMap::with_capacity(reqs.len());
+    let mut unique: Vec<(PrefixHash, usize, PathBuf, usize)> = Vec::with_capacity(reqs.len());
+    for &(bh, payload_len) in reqs {
+        if let Some(&prev_len) = seen.get(&bh) {
+            if prev_len != payload_len {
+                return Err(KvError::NvmeCorruptBlob(
+                    "conflicting expected block payload length",
+                ));
+            }
+            continue;
+        }
+        seen.insert(bh, payload_len);
+        let path = block_path_for_hash(cache_dir, bh);
+        let expected_file_bytes = block_disk_bytes(payload_len);
+        unique.push((bh, payload_len, path, expected_file_bytes));
+    }
+
+    let reads: Vec<DirectBlockRead<'_>> = unique
+        .iter()
+        .map(|(_, _, path, expected_len)| DirectBlockRead {
+            path,
+            expected_len: *expected_len,
+        })
+        .collect();
+    let mut raw_bufs: Vec<Vec<u8>> = vec![Vec::new(); reads.len()];
+    io.read_blocks_batch(&reads, &mut raw_bufs)
+        .map_err(map_block_io_err)?;
+
+    let mut verified = HashMap::with_capacity(unique.len());
+    for ((bh, expected_payload_len, _, expected_file_bytes), raw) in
+        unique.into_iter().zip(raw_bufs)
     {
-        return Err(KvError::NvmeSizeMismatch(
-            "blob payload or file size mismatch",
-        ));
-    }
-
-    if let Some(aux_slice) = dst_aux.as_ref() {
-        if aux_slice.len().saturating_mul(2) != file_aux_bytes {
-            return Err(KvError::NvmeSizeMismatch(
-                "aux destination slice length mismatch",
-            ));
+        if raw.len() != expected_file_bytes || raw.len() < BLOCK_HEADER_BYTES {
+            return Err(KvError::NvmeCorruptBlob("block file size mismatch"));
         }
-    }
-
-    file.seek(SeekFrom::Start(BLOB_HEADER_BYTES as u64))?;
-    if file_state_bytes > 0 {
-        file.read_exact(&mut dst_state[..file_state_bytes])?;
-    }
-    if let Some(aux_slice) = dst_aux.as_mut() {
-        if file_aux_bytes > 0 {
-            read_u16_le_slice(&mut file, aux_slice)?;
+        let hdr = BlockHeader::decode(&raw[..BLOCK_HEADER_BYTES])?;
+        if hdr.hash_bytes != bh.to_hex_bytes() {
+            return Err(KvError::NvmeCorruptBlob("block hash header mismatch"));
         }
+        if hdr.payload_bytes as usize != expected_payload_len
+            || hdr.total_file_bytes as usize != expected_file_bytes
+        {
+            return Err(KvError::NvmeCorruptBlob("block payload size mismatch"));
+        }
+        let payload = &raw[BLOCK_HEADER_BYTES..BLOCK_HEADER_BYTES + expected_payload_len];
+        if fnv1a_64(payload) != hdr.payload_checksum {
+            return Err(KvError::NvmeCorruptBlob("block payload checksum mismatch"));
+        }
+        if PrefixHash::compute_block(model_fingerprint, payload) != bh {
+            return Err(KvError::NvmeCorruptBlob("block content hash mismatch"));
+        }
+        verified.insert(bh, payload.to_vec());
     }
-    Ok(())
+    Ok(verified)
 }
 
-fn write_zeroes(file: &mut File, mut remaining: usize) -> std::io::Result<()> {
-    const ZERO_CHUNK: usize = 65_536;
-    static ZERO_BUF: [u8; ZERO_CHUNK] = [0u8; ZERO_CHUNK];
-    while remaining > 0 {
-        let n = remaining.min(ZERO_CHUNK);
-        file.write_all(&ZERO_BUF[..n])?;
-        remaining -= n;
-    }
-    Ok(())
-}
-
-fn write_u16_le_slice(file: &mut File, data: &[u16]) -> std::io::Result<()> {
-    let chunk_elems = BOUNCE_CHUNK_BYTES / 2;
-    let mut buf = Vec::with_capacity(data.len().min(chunk_elems) * 2);
-    for chunk in data.chunks(chunk_elems) {
-        buf.clear();
-        for &v in chunk {
-            buf.extend_from_slice(&v.to_le_bytes());
+pub(crate) fn map_block_io_err(err: CpuMoeError) -> KvError {
+    match err {
+        CpuMoeError::Io(io_err) if io_err.kind() == ErrorKind::UnexpectedEof => {
+            KvError::NvmeCorruptBlob("truncated block file")
         }
-        file.write_all(&buf)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn read_u16_le_slice(file: &mut File, dst: &mut [u16]) -> std::io::Result<()> {
-    let chunk_elems = BOUNCE_CHUNK_BYTES / 2;
-    let mut buf = vec![0u8; dst.len().min(chunk_elems) * 2];
-    for chunk in dst.chunks_mut(chunk_elems) {
-        let byte_len = chunk.len() * 2;
-        file.read_exact(&mut buf[..byte_len])?;
-        for (out, &bytes) in chunk.iter_mut().zip(buf[..byte_len].as_chunks::<2>().0) {
-            *out = u16::from_le_bytes(bytes);
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn fsync_dir_best_effort(dir: &Path) {
-    if let Ok(dfd) = File::open(dir) {
-        let _ = dfd.sync_all();
+        CpuMoeError::Io(io_err) => KvError::Io(io_err),
+        CpuMoeError::InvalidArgument(msg) => KvError::NvmeCorruptBlob(msg),
+        other => KvError::Io(std::io::Error::other(other.to_string())),
     }
 }
