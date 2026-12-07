@@ -16,6 +16,7 @@ use rayon::prelude::*;
 use xedeek_core::quant::nvfp4::{
     dequantize_unpack_nvfp4_g16, interleave_nvfp4_gate_up, Nvfp4G16Spec,
 };
+use xedeek_core::quant::w4a16::{dequantize_unpack_w4a16_g128, W4A16G128Spec};
 use xedeek_core::TensorDType;
 
 use crate::config_parse::{HfPleDtype, HfPleMeta, PleRamQuant};
@@ -332,6 +333,95 @@ pub fn f32_slice_to_f16_bits(vals: &[f32]) -> Vec<u16> {
     vals.par_iter()
         .map(|&v| f16::from_f32(v).to_bits())
         .collect()
+}
+
+fn dequant_fp8_tensor_with_scale(
+    raw: &[u8],
+    w_shape: &[usize],
+    scale_shape: &[usize],
+    scales: &[f32],
+    key: &str,
+) -> Result<Vec<f32>, HfError> {
+    let numel: usize = w_shape.iter().product();
+    if raw.len() != numel {
+        return Err(HfError::InvalidShape(format!(
+            "F8_E4M3 byte length {} mismatch for {key} ({w_shape:?})",
+            raw.len()
+        )));
+    }
+    if scales.len() == 1 {
+        let lut = fp8_e4m3fn_lut();
+        let s = scales[0];
+        let mut out = vec![0.0f32; numel];
+        out.par_chunks_mut(65_536)
+            .zip(raw.par_chunks(65_536))
+            .for_each(|(dst, src)| {
+                for (&b, d) in src.iter().zip(dst.iter_mut()) {
+                    *d = lut[usize::from(b)] * s;
+                }
+            });
+        return Ok(out);
+    }
+    if w_shape.len() == 2 {
+        let (rows, cols) = (w_shape[0], w_shape[1]);
+        if scale_shape.len() == 2 && scale_shape[0] > 0 && scale_shape[1] > 0 {
+            let (sb_r, sb_c) = (scale_shape[0], scale_shape[1]);
+            let (br, bc) = (rows.div_ceil(sb_r), cols.div_ceil(sb_c));
+            if rows.div_ceil(br) == sb_r && cols.div_ceil(bc) == sb_c {
+                if (br, bc) == (128, 128) {
+                    return dequant_fp8_block128(raw, scales, rows, cols);
+                }
+                return dequant_fp8_block_generic(raw, scales, rows, cols, (br, bc));
+            }
+        }
+        if scale_shape.len() == 1 && scale_shape[0] == rows && cols > 0 {
+            return dequant_fp8_block_generic(raw, scales, rows, cols, (1, cols));
+        }
+    }
+    Err(HfError::InvalidShape(format!(
+        "unsupported FP8 scale shape {scale_shape:?} for {key} ({w_shape:?})"
+    )))
+}
+
+fn find_fp8_scale_key(loader: &SafetensorsLoader, prefix: &str) -> Option<String> {
+    let inv = format!("{prefix}.weight_scale_inv");
+    if loader.has(&inv) {
+        return Some(inv);
+    }
+    let sc = format!("{prefix}.weight_scale");
+    if loader.has(&sc) {
+        return Some(sc);
+    }
+    None
+}
+
+fn load_f32_or_fp8_inferred(
+    loader: &SafetensorsLoader,
+    prefix: &str,
+) -> Result<(Vec<usize>, Vec<f32>), HfError> {
+    let w_key = format!("{prefix}.weight");
+    if let Some(s_key) = find_fp8_scale_key(loader, prefix) {
+        let (w_info, w_raw) = loader.load_raw_bytes(&w_key)?;
+        if w_info.dtype == "F8_E4M3" {
+            let (s_shape, scales) = loader.load_f32(&s_key)?;
+            let vals =
+                dequant_fp8_tensor_with_scale(&w_raw, &w_info.shape, &s_shape, &scales, &w_key)?;
+            return Ok((w_info.shape, vals));
+        }
+    }
+    loader.load_f32(&w_key)
+}
+
+fn load_linear_or_fp8_f32(
+    loader: &SafetensorsLoader,
+    prefix: &str,
+) -> Result<(Vec<usize>, Vec<f32>), HfError> {
+    if loader_has_prequant(loader, prefix) {
+        let m = load_linear_as_w4a16(loader, prefix)?;
+        let vals = dequantize_unpack_w4a16_g128(&m.qw, &m.sc, m.rows, m.cols)?;
+        return Ok((vec![m.rows, m.cols], vals));
+    }
+    load_f32_or_fp8_inferred(loader, prefix)
 }
 
 /// Loads a float weight tensor (`<prefix>.weight`), transparently dequantizing blockwise FP8
@@ -857,6 +947,16 @@ pub fn load_tensor_f16_bytes(
                     info.shape
                 )));
             }
+            if let Some(s_key) = key
+                .strip_suffix(".weight")
+                .and_then(|pfx| find_fp8_scale_key(loader, pfx))
+            {
+                let (s_shape, scales) = loader.load_f32(&s_key)?;
+                let f32_vals =
+                    dequant_fp8_tensor_with_scale(&raw, &info.shape, &s_shape, &scales, key)?;
+                let f16_bits = f32_slice_to_f16_bits(&f32_vals);
+                return Ok((info.shape, cast_slice::<u16, u8>(&f16_bits).to_vec()));
+            }
             let lut = fp8_e4m3fn_lut();
             let mut out = vec![0u8; raw.len() * 2];
             out.par_chunks_mut(65_536)
@@ -1126,70 +1226,118 @@ pub fn load_dynamic_hc(
     use_q8: bool,
     has_inject: bool,
 ) -> Result<DynamicHcPacked, HfError> {
-    let down_key = format!("{prefix}.input_mix_weight_down.weight");
-    let up_key = format!("{prefix}.input_mix_weight_up.weight");
-    let (_, _, d_info) = loader.tensor_info(&down_key)?;
-    let (_, _, u_info) = loader.tensor_info(&up_key)?;
-    if d_info.dtype == "BF16"
-        && u_info.dtype == "BF16"
-        && d_info.shape.len() == 2
-        && u_info.shape.len() == 2
+    let down_prefix = format!("{prefix}.input_mix_weight_down");
+    let up_prefix = format!("{prefix}.input_mix_weight_up");
+    let down_key = format!("{down_prefix}.weight");
+    let up_key = format!("{up_prefix}.weight");
+    let inject_prefix = format!("{prefix}.block_inject_weight");
+    let inject_key = format!("{inject_prefix}.weight");
+
+    if !use_q8
+        && loader_has_prequant(loader, &down_prefix)
+        && loader_has_prequant(loader, &up_prefix)
     {
-        let (hc_lowrank, hc_hidden) = (d_info.shape[0], d_info.shape[1]);
-        if u_info.shape[0] == hc_hidden && u_info.shape[1] == hc_lowrank {
-            let up_k_pad = align_up_u64(
-                hc_lowrank as u64,
-                xedeek_core::quant::w4a16::W4A16G128Spec::GROUP_SIZE as u64,
-            ) as usize;
-            if up_k_pad == hc_lowrank {
-                let (down_res, up_res) = rayon::join(
-                    || loader.load_raw_bytes(&down_key),
-                    || loader.load_raw_bytes(&up_key),
-                );
-                let ((_, down_raw), (_, up_raw)) = (down_res?, up_res?);
-                let (dtype, down_qw, down_sc, up_qw, up_sc) = if use_q8 {
-                    let (dq, ds) = quantize_pack_q8_g128_bf16(&down_raw, hc_lowrank, hc_hidden)?;
-                    let (uq, us) = quantize_pack_q8_g128_bf16(&up_raw, hc_hidden, up_k_pad)?;
-                    (TensorDType::Q8_0, dq, ds, uq, us)
-                } else {
-                    let (dq, ds) = quantize_pack_w4a16_g128_bf16(&down_raw, hc_lowrank, hc_hidden)?;
-                    let (uq, us) = quantize_pack_w4a16_g128_bf16(&up_raw, hc_hidden, up_k_pad)?;
-                    (TensorDType::W4A16G128, dq, ds, uq, us)
-                };
-                let inject_f16 = if has_inject {
-                    Some(
-                        load_tensor_f16_bytes(
-                            loader,
-                            &format!("{prefix}.block_inject_weight.weight"),
-                        )?
-                        .1,
-                    )
-                } else {
-                    None
-                };
-                return Ok(DynamicHcPacked {
-                    dtype,
-                    lowrank: hc_lowrank,
-                    up_k_pad,
-                    down_qw: cast_slice::<u32, u8>(&down_qw).to_vec(),
-                    down_sc: cast_slice::<u16, u8>(&down_sc).to_vec(),
-                    up_qw: cast_slice::<u32, u8>(&up_qw).to_vec(),
-                    up_sc: cast_slice::<u16, u8>(&up_sc).to_vec(),
-                    inject_f16,
-                });
+        let (down_res, up_res) = rayon::join(
+            || load_linear_as_w4a16(loader, &down_prefix),
+            || load_linear_as_w4a16(loader, &up_prefix),
+        );
+        let (dm, um) = (down_res?, up_res?);
+        if dm.cols != um.rows || dm.rows != um.cols {
+            return Err(HfError::InvalidShape(format!(
+                "DHC {prefix} incompatible pre-quantized down ({},{}) vs up ({},{})",
+                dm.rows, dm.cols, um.rows, um.cols
+            )));
+        }
+        let up_k_pad = align_up_u64(dm.rows as u64, W4A16G128Spec::GROUP_SIZE as u64) as usize;
+        if up_k_pad == um.cols {
+            let inject_f16 = if has_inject {
+                Some(load_tensor_f16_bytes(loader, &inject_key)?.1)
+            } else {
+                None
+            };
+            return Ok(DynamicHcPacked {
+                dtype: TensorDType::W4A16G128,
+                lowrank: dm.rows,
+                up_k_pad,
+                down_qw: cast_slice::<u32, u8>(&dm.qw).to_vec(),
+                down_sc: cast_slice::<u16, u8>(&dm.sc).to_vec(),
+                up_qw: cast_slice::<u32, u8>(&um.qw).to_vec(),
+                up_sc: cast_slice::<u16, u8>(&um.sc).to_vec(),
+                inject_f16,
+            });
+        }
+        let down = dequantize_unpack_w4a16_g128(&dm.qw, &dm.sc, dm.rows, dm.cols)?;
+        let up = dequantize_unpack_w4a16_g128(&um.qw, &um.sc, um.rows, um.cols)?;
+        let inj = if has_inject {
+            Some(load_f32_or_fp8_inferred(loader, &inject_prefix)?.1)
+        } else {
+            None
+        };
+        return pack_dynamic_hc(&down, &up, inj.as_deref(), dm.rows, dm.cols, use_q8);
+    }
+
+    if loader.has(&down_key)
+        && loader.has(&up_key)
+        && find_fp8_scale_key(loader, &down_prefix).is_none()
+        && find_fp8_scale_key(loader, &up_prefix).is_none()
+    {
+        let (_, _, d_info) = loader.tensor_info(&down_key)?;
+        let (_, _, u_info) = loader.tensor_info(&up_key)?;
+        if d_info.dtype == "BF16"
+            && u_info.dtype == "BF16"
+            && d_info.shape.len() == 2
+            && u_info.shape.len() == 2
+        {
+            let (hc_lowrank, hc_hidden) = (d_info.shape[0], d_info.shape[1]);
+            if u_info.shape[0] == hc_hidden && u_info.shape[1] == hc_lowrank {
+                let up_k_pad =
+                    align_up_u64(hc_lowrank as u64, W4A16G128Spec::GROUP_SIZE as u64) as usize;
+                if up_k_pad == hc_lowrank {
+                    let (down_res, up_res) = rayon::join(
+                        || loader.load_raw_bytes(&down_key),
+                        || loader.load_raw_bytes(&up_key),
+                    );
+                    let ((_, down_raw), (_, up_raw)) = (down_res?, up_res?);
+                    let (dtype, down_qw, down_sc, up_qw, up_sc) = if use_q8 {
+                        let (dq, ds) =
+                            quantize_pack_q8_g128_bf16(&down_raw, hc_lowrank, hc_hidden)?;
+                        let (uq, us) = quantize_pack_q8_g128_bf16(&up_raw, hc_hidden, up_k_pad)?;
+                        (TensorDType::Q8_0, dq, ds, uq, us)
+                    } else {
+                        let (dq, ds) =
+                            quantize_pack_w4a16_g128_bf16(&down_raw, hc_lowrank, hc_hidden)?;
+                        let (uq, us) = quantize_pack_w4a16_g128_bf16(&up_raw, hc_hidden, up_k_pad)?;
+                        (TensorDType::W4A16G128, dq, ds, uq, us)
+                    };
+                    let inject_f16 = if has_inject {
+                        Some(load_tensor_f16_bytes(loader, &inject_key)?.1)
+                    } else {
+                        None
+                    };
+                    return Ok(DynamicHcPacked {
+                        dtype,
+                        lowrank: hc_lowrank,
+                        up_k_pad,
+                        down_qw: cast_slice::<u32, u8>(&down_qw).to_vec(),
+                        down_sc: cast_slice::<u16, u8>(&down_sc).to_vec(),
+                        up_qw: cast_slice::<u32, u8>(&up_qw).to_vec(),
+                        up_sc: cast_slice::<u16, u8>(&up_sc).to_vec(),
+                        inject_f16,
+                    });
+                }
             }
         }
     }
-    let (dsh, down) = loader.load_f32(&down_key)?;
-    let (ush, up) = loader.load_f32(&up_key)?;
+
+    let (dsh, down) = load_linear_or_fp8_f32(loader, &down_prefix)?;
+    let (ush, up) = load_linear_or_fp8_f32(loader, &up_prefix)?;
     if dsh.len() != 2 || ush.len() != 2 || dsh[0] != ush[1] || dsh[1] != ush[0] {
         return Err(HfError::InvalidShape(format!(
             "DHC {prefix} incompatible down {dsh:?} vs up {ush:?}"
         )));
     }
     let inj = if has_inject {
-        let (_, v) = loader.load_f32(&format!("{prefix}.block_inject_weight.weight"))?;
-        Some(v)
+        Some(load_f32_or_fp8_inferred(loader, &inject_prefix)?.1)
     } else {
         None
     };
@@ -1207,8 +1355,36 @@ pub fn load_ple_proj(
     ple_layer: u32,
     use_q8: bool,
 ) -> Result<PleProjPacked, HfError> {
-    let (ksh, kp) = loader.load_f32(&format!("{layer_prefix}{ple_layer}.ple.key_proj.weight"))?;
-    let (vsh, vp) = loader.load_f32(&format!("{layer_prefix}{ple_layer}.ple.value_proj.weight"))?;
+    let kp_prefix = format!("{layer_prefix}{ple_layer}.ple.key_proj");
+    let vp_prefix = format!("{layer_prefix}{ple_layer}.ple.value_proj");
+
+    if !use_q8 && loader_has_prequant(loader, &kp_prefix) && loader_has_prequant(loader, &vp_prefix)
+    {
+        let (k_res, v_res) = rayon::join(
+            || load_linear_as_w4a16(loader, &kp_prefix),
+            || load_linear_as_w4a16(loader, &vp_prefix),
+        );
+        let (km, vm) = (k_res?, v_res?);
+        if km.cols != vm.cols {
+            return Err(HfError::InvalidShape(format!(
+                "PLE pre-quantized proj cols mismatch: key=({},{}) val=({},{})",
+                km.rows, km.cols, vm.rows, vm.cols
+            )));
+        }
+        return Ok(PleProjPacked {
+            dtype: TensorDType::W4A16G128,
+            key_rows: km.rows,
+            val_rows: vm.rows,
+            in_cols: km.cols,
+            key_qw: cast_slice::<u32, u8>(&km.qw).to_vec(),
+            key_sc: cast_slice::<u16, u8>(&km.sc).to_vec(),
+            val_qw: cast_slice::<u32, u8>(&vm.qw).to_vec(),
+            val_sc: cast_slice::<u16, u8>(&vm.sc).to_vec(),
+        });
+    }
+
+    let (ksh, kp) = load_linear_or_fp8_f32(loader, &kp_prefix)?;
+    let (vsh, vp) = load_linear_or_fp8_f32(loader, &vp_prefix)?;
     if ksh.len() != 2 || vsh.len() != 2 || ksh[1] != vsh[1] {
         return Err(HfError::InvalidShape(format!(
             "PLE proj shapes mismatch: key={ksh:?} val={vsh:?}"

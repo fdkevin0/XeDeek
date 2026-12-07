@@ -7,6 +7,7 @@ use xedeek_l0::{DeviceBuffer, Event, EventPool, PinnedHostBuffer};
 use crate::causal_target::capture_aux_slice;
 use crate::dflash2::kernels::{gdn_restore_and_replay_36l, moe_build_batch_hot_meta_dev};
 use crate::dflash2::runner::DFlash2Runner;
+use crate::flash_next::decode::supports_fused_router_shared_gu;
 use crate::flash_next::kernels::{
     moe_router_512_topk_mb_with_batch_meta, moe_router_512_topk_with_hot_pack, qsa_indexer_prep_qk,
     SharedGuFusedArgs,
@@ -762,22 +763,20 @@ impl VerifyWorkspace {
             pack_addr + BATCH_ROUTED_WTS_OFF as u64,
             pack_addr + BATCH_ROUTED_KEFF_OFF as u64,
         );
-        let shared_gu = (has_shared
-            && dl.shared_gu_quant == WeightQuant::W4A16G128
-            && supports_fused_verify_m1_4(m)
-            && hidden >= 2048
-            && (hidden % 128) == 0
-            && sh_inter > 0
-            && sh_inter <= 512
-            && (sh_inter % 16) == 0
-            && num_e > 0
-            && num_e <= 512)
-            .then_some(SharedGuFusedArgs {
-                qw: dl.shared_gu_w.addr,
-                sc: dl.shared_gu_s.addr,
-                out_mid: model.ws.shared_mid.addr,
+        let shared_gu = (supports_fused_verify_m1_4(m)
+            && supports_fused_router_shared_gu(
+                has_shared,
+                dl.shared_gu_quant,
+                hidden,
                 sh_inter,
-            });
+                num_e,
+            ))
+        .then_some(SharedGuFusedArgs {
+            qw: dl.shared_gu_w.addr,
+            sc: dl.shared_gu_s.addr,
+            out_mid: model.ws.shared_mid.addr,
+            sh_inter,
+        });
         let list = model.runtime.compute()?;
         list.set_profile_tag(OP_TAG_MOE_ROUTER_PACK);
         if supports_fused_verify_mb(m) {

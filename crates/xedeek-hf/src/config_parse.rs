@@ -362,6 +362,28 @@ pub fn dir_has_vision_weights(hf_dir: &Path) -> bool {
         .any(|k| k.starts_with(VISUAL_PREFIX) || k.starts_with("visual."))
 }
 
+fn probe_linear_out_rows(
+    loader: &SafetensorsLoader,
+    prefix: &str,
+) -> Result<Option<usize>, HfError> {
+    let w_key = format!("{prefix}.weight");
+    if loader.has(&w_key) {
+        let (_, _, info) = loader.tensor_info(&w_key)?;
+        return Ok(info.shape.first().copied());
+    }
+    let wp_key = format!("{prefix}.weight_packed");
+    if loader.has(&wp_key) {
+        let (_, _, info) = loader.tensor_info(&wp_key)?;
+        return Ok(info.shape.first().copied());
+    }
+    let qw_key = format!("{prefix}.qweight");
+    if loader.has(&qw_key) {
+        let (_, _, info) = loader.tensor_info(&qw_key)?;
+        return Ok(info.shape.get(1).copied());
+    }
+    Ok(None)
+}
+
 fn has_proj_tensor(loader: &SafetensorsLoader, prefix: &str) -> bool {
     loader.has(&format!("{prefix}.weight"))
         || loader.has(&format!("{prefix}.qweight"))
@@ -889,27 +911,25 @@ fn parse_flash_next_manifest(
         TensorDType::Q8_0
     };
 
-    let dhc_dtype = if is_autoround {
-        TensorDType::W4A16G128
-    } else {
-        TensorDType::Q8_0
-    };
     let mut layer_dhc = Vec::with_capacity(n_layers as usize);
     for l in 0..n_layers {
-        let down_key =
-            format!("{layer_prefix}{l}.attn_hyper_connection.input_mix_weight_down.weight");
-        let meta = if loader.has(&down_key) {
-            let (_, _, info) = loader.tensor_info(&down_key)?;
-            let lr = info
-                .shape
-                .first()
-                .copied()
-                .unwrap_or(cfg.hc_lowrank as usize);
+        let down_prefix = format!("{layer_prefix}{l}.attn_hyper_connection.input_mix_weight_down");
+        let meta = if let Some(lr_raw) = probe_linear_out_rows(loader, &down_prefix)? {
+            let lr = if lr_raw > 0 {
+                lr_raw
+            } else {
+                cfg.hc_lowrank as usize
+            };
             let up_k_pad = align_up_u64(lr as u64, W4A16G128Spec::GROUP_SIZE as u64) as usize;
             let inj_key =
                 format!("{layer_prefix}{l}.attn_hyper_connection.block_inject_weight.weight");
+            let layer_dhc_dtype = if is_autoround || loader_has_prequant(loader, &down_prefix) {
+                TensorDType::W4A16G128
+            } else {
+                TensorDType::Q8_0
+            };
             Some(HfDynamicHcMeta {
-                dtype: dhc_dtype,
+                dtype: layer_dhc_dtype,
                 lowrank: lr,
                 up_k_pad,
                 has_inject: loader.has(&inj_key),
@@ -920,21 +940,25 @@ fn parse_flash_next_manifest(
         layer_dhc.push(meta);
     }
 
-    let final_down = if layer_prefix.starts_with("model.language_model.") {
-        "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight"
+    let final_down_prefix = if layer_prefix.starts_with("model.language_model.") {
+        "model.language_model.hyper_connection_mixer.input_mix_weight_down"
     } else {
-        "model.hyper_connection_mixer.input_mix_weight_down.weight"
+        "model.hyper_connection_mixer.input_mix_weight_down"
     };
-    let final_dhc = if loader.has(final_down) {
-        let (_, _, info) = loader.tensor_info(final_down)?;
-        let lr = info
-            .shape
-            .first()
-            .copied()
-            .unwrap_or(cfg.hc_lowrank as usize);
+    let final_dhc = if let Some(lr_raw) = probe_linear_out_rows(loader, final_down_prefix)? {
+        let lr = if lr_raw > 0 {
+            lr_raw
+        } else {
+            cfg.hc_lowrank as usize
+        };
         let up_k_pad = align_up_u64(lr as u64, W4A16G128Spec::GROUP_SIZE as u64) as usize;
+        let final_dhc_dtype = if is_autoround || loader_has_prequant(loader, final_down_prefix) {
+            TensorDType::W4A16G128
+        } else {
+            TensorDType::Q8_0
+        };
         Some(HfDynamicHcMeta {
-            dtype: dhc_dtype,
+            dtype: final_dhc_dtype,
             lowrank: lr,
             up_k_pad,
             has_inject: false,
@@ -984,8 +1008,8 @@ fn discover_ple_meta(
     if ple_dim == 0 {
         return Ok(None);
     }
-    let key_proj = format!("{layer_prefix}{ple_layer}.ple.key_proj.weight");
-    if !loader.has(&key_proj) {
+    let key_proj_prefix = format!("{layer_prefix}{ple_layer}.ple.key_proj");
+    if !has_proj_tensor(loader, &key_proj_prefix) {
         return Ok(None);
     }
     let conv_key = format!("{layer_prefix}{ple_layer}.ple.conv1d.weight");
@@ -1052,7 +1076,7 @@ fn discover_ple_meta(
         None
     };
 
-    let proj_dtype = if is_autoround {
+    let proj_dtype = if is_autoround || loader_has_prequant(loader, &key_proj_prefix) {
         TensorDType::W4A16G128
     } else {
         TensorDType::Q8_0
