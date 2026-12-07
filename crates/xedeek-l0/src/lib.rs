@@ -40,6 +40,8 @@ pub mod loop_ops;
 pub mod memory;
 #[path = "ops/misc.rs"]
 pub mod misc_ops;
+#[path = "ops/mla.rs"]
+pub mod mla_ops;
 pub mod module;
 #[path = "ops/moe.rs"]
 pub mod moe_ops;
@@ -84,6 +86,9 @@ pub use memory::{
 };
 pub use misc_ops::{
     DhcFused2kArgs, DhcNormDownSiluArgs, DhcUpGatedMixArgs, DhcWeightFormat, MiscKernels,
+};
+pub use mla_ops::{
+    MlaAbsorbedDecodeArgs, MlaFlashPrefillArgs, MlaKernels, MlaRopeKvWriteArgs, MlaRouterArgs,
 };
 pub use module::{GroupCount, GroupSize, Kernel, LaunchArgs, Module};
 pub use moe_ops::MoeKernels;

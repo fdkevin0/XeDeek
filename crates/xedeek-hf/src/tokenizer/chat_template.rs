@@ -454,6 +454,154 @@ fn encode_harmony_messages(
     Ok((out, breakpoint_lens))
 }
 
+fn append_glm4_message(out: &mut String, msg: &ChatMessage, idx: usize, last_query_idx: usize) {
+    let role = if msg.role.is_empty() {
+        "user"
+    } else {
+        &msg.role
+    };
+    match role {
+        "system" => {
+            out.push_str("<|system|>\n");
+            out.push_str(&msg.content);
+        }
+        "assistant" => {
+            out.push_str("<|assistant|>\n");
+            let reasoning = trim_rn(&msg.reasoning_content);
+            if !reasoning.is_empty() && last_query_idx < usize::MAX && idx > last_query_idx {
+                out.push_str("<think>");
+                out.push_str(reasoning);
+                out.push_str("</think>");
+            }
+            out.push_str(&msg.content);
+        }
+        "tool" => {
+            out.push_str("<|observation|>\n");
+            out.push_str(&msg.content);
+        }
+        _ => {
+            out.push_str("<|user|>\n");
+            out.push_str(&msg.content);
+        }
+    }
+}
+
+fn apply_glm4_chat_template(messages: &[ChatMessage], enable_thinking: bool) -> String {
+    let spec = ChatTemplateStyle::Glm4.spec();
+    let raw_last = find_last_query_index(messages, spec);
+    let last_query_idx = if raw_last < messages.len() {
+        raw_last
+    } else {
+        usize::MAX
+    };
+    let mut out = String::from("[gMASK]<sop>");
+    for (i, msg) in messages.iter().enumerate() {
+        append_glm4_message(&mut out, msg, i, last_query_idx);
+    }
+    out.push_str("<|assistant|>\n");
+    out.push_str(spec.generation_prefix(enable_thinking));
+    out
+}
+
+fn encode_glm4_messages(
+    tok: &BpeTokenizer,
+    messages: &[ChatMessage],
+    enable_thinking: bool,
+) -> Result<(Vec<i32>, Vec<usize>), TokenizerError> {
+    let spec = ChatTemplateStyle::Glm4.spec();
+    let raw_last = find_last_query_index(messages, spec);
+    let last_query_idx = if raw_last < messages.len() {
+        raw_last
+    } else {
+        usize::MAX
+    };
+    let mut out = Vec::new();
+    let mut breakpoint_lens = Vec::new();
+    let mut pending = String::from("[gMASK]<sop>");
+    let flush_pending = |pending: &mut String, out: &mut Vec<i32>| -> Result<(), TokenizerError> {
+        if !pending.is_empty() {
+            let ids = tok.encode(pending)?;
+            out.extend_from_slice(&ids);
+            pending.clear();
+        }
+        Ok(())
+    };
+    for (i, m) in messages.iter().enumerate() {
+        append_glm4_message(&mut pending, m, i, last_query_idx);
+        if m.cache_breakpoint {
+            flush_pending(&mut pending, &mut out)?;
+            breakpoint_lens.push(out.len());
+        }
+    }
+    pending.push_str("<|assistant|>\n");
+    pending.push_str(spec.generation_prefix(enable_thinking));
+    flush_pending(&mut pending, &mut out)?;
+    Ok((out, breakpoint_lens))
+}
+
+fn append_deepseek_v3_message(out: &mut String, msg: &ChatMessage) {
+    let role = if msg.role.is_empty() {
+        "user"
+    } else {
+        &msg.role
+    };
+    match role {
+        "system" => {
+            out.push_str(&msg.content);
+        }
+        "assistant" => {
+            out.push_str("<｜Assistant｜>");
+            out.push_str(&msg.content);
+            out.push_str("<｜end▁of▁sentence｜>");
+        }
+        _ => {
+            out.push_str("<｜User｜>");
+            out.push_str(&msg.content);
+        }
+    }
+}
+
+fn apply_deepseek_v3_chat_template(messages: &[ChatMessage], enable_thinking: bool) -> String {
+    let spec = ChatTemplateStyle::DeepSeekV3.spec();
+    let mut out = String::from("<｜begin▁of▁sentence｜>");
+    for msg in messages {
+        append_deepseek_v3_message(&mut out, msg);
+    }
+    out.push_str("<｜Assistant｜>");
+    out.push_str(spec.generation_prefix(enable_thinking));
+    out
+}
+
+fn encode_deepseek_v3_messages(
+    tok: &BpeTokenizer,
+    messages: &[ChatMessage],
+    enable_thinking: bool,
+) -> Result<(Vec<i32>, Vec<usize>), TokenizerError> {
+    let spec = ChatTemplateStyle::DeepSeekV3.spec();
+    let mut out = Vec::new();
+    let mut breakpoint_lens = Vec::new();
+    let mut pending = String::from("<｜begin▁of▁sentence｜>");
+    let flush_pending = |pending: &mut String, out: &mut Vec<i32>| -> Result<(), TokenizerError> {
+        if !pending.is_empty() {
+            let ids = tok.encode(pending)?;
+            out.extend_from_slice(&ids);
+            pending.clear();
+        }
+        Ok(())
+    };
+    for m in messages {
+        append_deepseek_v3_message(&mut pending, m);
+        if m.cache_breakpoint {
+            flush_pending(&mut pending, &mut out)?;
+            breakpoint_lens.push(out.len());
+        }
+    }
+    pending.push_str("<｜Assistant｜>");
+    pending.push_str(spec.generation_prefix(enable_thinking));
+    flush_pending(&mut pending, &mut out)?;
+    Ok((out, breakpoint_lens))
+}
+
 /// Formats `messages` into a prompt string for the target `style`.
 ///
 /// # Example
@@ -482,6 +630,10 @@ pub fn apply_chat_template(
         ChatTemplateStyle::Mistral => return apply_mistral_chat_template(messages),
         ChatTemplateStyle::Harmony => {
             return apply_harmony_chat_template(messages, enable_thinking)
+        }
+        ChatTemplateStyle::Glm4 => return apply_glm4_chat_template(messages, enable_thinking),
+        ChatTemplateStyle::DeepSeekV3 => {
+            return apply_deepseek_v3_chat_template(messages, enable_thinking)
         }
         ChatTemplateStyle::Qwen3
         | ChatTemplateStyle::Qwen3Instruct
@@ -747,6 +899,12 @@ pub fn encode_chat_messages(
         }
         ChatTemplateStyle::Harmony => {
             return encode_harmony_messages(tok, messages, enable_thinking);
+        }
+        ChatTemplateStyle::Glm4 => {
+            return encode_glm4_messages(tok, messages, enable_thinking);
+        }
+        ChatTemplateStyle::DeepSeekV3 => {
+            return encode_deepseek_v3_messages(tok, messages, enable_thinking);
         }
         ChatTemplateStyle::Qwen3
         | ChatTemplateStyle::Qwen3Instruct

@@ -131,6 +131,7 @@ TUS=(
   esimd_loop_ops.cpp
   esimd_swa_attn.cpp
   esimd_gqa64_sink.cpp
+  esimd_mla.cpp
   esimd_dflash2.cpp
   esimd_gated_deltanet.cpp
   esimd_gqa_rope.cpp

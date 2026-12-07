@@ -50,8 +50,13 @@ pub(crate) async fn handle_chat_with_context(
         Err(resp) => return *resp,
     };
 
-    if encoded.template_style == ChatTemplateStyle::Harmony && !validated.ignore_eos {
-        for stop in ["<|call|>", "<|endoftext|>"] {
+    if !validated.ignore_eos {
+        let extra_stops: &[&str] = match encoded.template_style {
+            ChatTemplateStyle::Harmony => &["<|call|>", "<|endoftext|>"],
+            ChatTemplateStyle::Glm4 => &["<|user|>", "<|observation|>", "<|endoftext|>"],
+            _ => &[],
+        };
+        for &stop in extra_stops {
             if !validated.stop_sequences.iter().any(|s| s == stop) {
                 validated.stop_sequences.push(stop.to_owned());
             }

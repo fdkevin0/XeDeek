@@ -99,7 +99,9 @@ impl ChatStreamParser {
             | ChatTemplateStyle::Qwen38
             | ChatTemplateStyle::Qwen4
             | ChatTemplateStyle::Llama3
-            | ChatTemplateStyle::Mistral => ParserDialect::ChatMl {
+            | ChatTemplateStyle::Mistral
+            | ChatTemplateStyle::Glm4
+            | ChatTemplateStyle::DeepSeekV3 => ParserDialect::ChatMl {
                 think: ThinkStreamParser::new(initially_in_think),
                 tools: if parse_tools {
                     Some(ToolCallStreamParser::new())

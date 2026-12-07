@@ -64,7 +64,7 @@ pub use config::{
 };
 pub use error::CoreError;
 pub use roles::{AttnGateType, ExpertQuant, TensorDType, WeightQuant};
-pub use rope::{build_rope_cos_sin_f16, compute_rope_inv_freq, RopeYarnParams};
+pub use rope::{build_rope_cos_sin_f16, compute_rope_inv_freq, yarn_get_mscale, RopeYarnParams};
 pub use util::{
     fnv1a_32, fnv1a_64, fnv1a_64_update, write_atomic, FNV1A_32_OFFSET_BASIS, FNV1A_32_PRIME,
     FNV1A_64_OFFSET_BASIS, FNV1A_64_PRIME,

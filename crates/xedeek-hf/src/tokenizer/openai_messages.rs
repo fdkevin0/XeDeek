@@ -132,7 +132,24 @@ fn format_assistant_tool_calls(msg: &Value, cm: &mut ChatMessage, style: ChatTem
         if !cm.content.is_empty() {
             cm.content.push('\n');
         }
-        if style.uses_xml_tool_calls() {
+        if style == ChatTemplateStyle::Glm4 {
+            cm.content.push_str("<tool_call>");
+            cm.content.push_str(fn_name);
+            if let Some(obj) = args_val.as_object() {
+                for (k, v) in obj {
+                    cm.content.push_str("<arg_key>");
+                    cm.content.push_str(k);
+                    cm.content.push_str("</arg_key><arg_value>");
+                    if let Some(s) = v.as_str() {
+                        cm.content.push_str(s);
+                    } else {
+                        cm.content.push_str(&v.to_string());
+                    }
+                    cm.content.push_str("</arg_value>");
+                }
+            }
+            cm.content.push_str("</tool_call>");
+        } else if style.uses_xml_tool_calls() {
             cm.content.push_str("<tool_call>\n<function=");
             cm.content.push_str(fn_name);
             cm.content.push('>');
@@ -460,7 +477,18 @@ fn inject_harmony_tools(out: &mut Vec<ChatMessage>, tools: &[Value]) {
 
 fn inject_tools_into_system(out: &mut Vec<ChatMessage>, tools: &[Value], style: ChatTemplateStyle) {
     let mut block = String::new();
-    if style.uses_xml_tool_calls() {
+    if style == ChatTemplateStyle::Glm4 {
+        block.push_str("# Tools\n\nYou may call one or more functions to assist with the user query.\n\n<tools>\n");
+        for t in tools {
+            block.push_str(&t.to_string());
+            block.push('\n');
+        }
+        block.push_str(
+            "</tools>\n\n\
+            For each function call, reply with:\n\
+            <tool_call>{function_name}<arg_key>{arg_name}</arg_key><arg_value>{arg_value}</arg_value></tool_call>",
+        );
+    } else if style.uses_xml_tool_calls() {
         block.push_str("# Tools\n\nYou have access to the following functions:\n\n<tools>\n");
         for t in tools {
             block.push_str(&t.to_string());

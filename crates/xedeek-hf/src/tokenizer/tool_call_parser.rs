@@ -119,8 +119,75 @@ fn try_parse_tool_call_json(
     })
 }
 
+fn try_parse_tool_call_glm4(
+    inner: &str,
+    next_id: &mut dyn FnMut() -> String,
+) -> Option<ParsedToolCall> {
+    const KEY_OPEN: &str = "<arg_key>";
+    const KEY_CLOSE: &str = "</arg_key>";
+    const VAL_OPEN: &str = "<arg_value>";
+    const VAL_CLOSE: &str = "</arg_value>";
+
+    let first_key = inner.find(KEY_OPEN);
+    let trimmed_all = trim_ws(inner);
+    if trimmed_all.is_empty() || trimmed_all.starts_with('{') || trimmed_all.starts_with('<') {
+        return None;
+    }
+    let fn_name = if let Some(pos) = first_key {
+        trim_ws(&inner[..pos])
+    } else {
+        // Parameterless GLM-4 tool call: `<tool_call>get_time</tool_call>`
+        if trimmed_all.contains(char::is_whitespace) {
+            return None;
+        }
+        trimmed_all
+    };
+    if fn_name.is_empty() {
+        return None;
+    }
+
+    let mut args = Map::new();
+    let mut pos = first_key.unwrap_or(inner.len());
+    while pos < inner.len() {
+        let Some(rel_ko) = inner[pos..].find(KEY_OPEN) else {
+            break;
+        };
+        let ks = pos + rel_ko + KEY_OPEN.len();
+        let Some(rel_kc) = inner[ks..].find(KEY_CLOSE) else {
+            break;
+        };
+        let key = trim_ws(&inner[ks..ks + rel_kc]);
+        let after_kc = ks + rel_kc + KEY_CLOSE.len();
+        let Some(rel_vo) = inner[after_kc..].find(VAL_OPEN) else {
+            break;
+        };
+        let vs = after_kc + rel_vo + VAL_OPEN.len();
+        let Some(rel_vc) = inner[vs..].find(VAL_CLOSE) else {
+            break;
+        };
+        let val_sv = trim_ws(&inner[vs..vs + rel_vc]);
+        if !key.is_empty() {
+            let parsed = serde_json::from_str::<Value>(val_sv);
+            let json_val = match parsed {
+                Ok(v) if !v.is_string() => v,
+                _ => Value::String(val_sv.to_owned()),
+            };
+            args.insert(key.to_owned(), json_val);
+        }
+        pos = vs + rel_vc + VAL_CLOSE.len();
+    }
+
+    Some(ParsedToolCall {
+        id: next_id(),
+        name: fn_name.to_owned(),
+        arguments: Value::Object(args).to_string(),
+    })
+}
+
 fn try_parse_tool_call(inner: &str, next_id: &mut dyn FnMut() -> String) -> Option<ParsedToolCall> {
-    try_parse_tool_call_xml(inner, next_id).or_else(|| try_parse_tool_call_json(inner, next_id))
+    try_parse_tool_call_xml(inner, next_id)
+        .or_else(|| try_parse_tool_call_json(inner, next_id))
+        .or_else(|| try_parse_tool_call_glm4(inner, next_id))
 }
 
 /// Extracts `<tool_call>...</tool_call>` blocks (both Qwen3.8 XML and Qwen3 JSON)

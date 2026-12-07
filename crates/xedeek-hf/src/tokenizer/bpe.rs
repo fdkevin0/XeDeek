@@ -160,6 +160,30 @@ const HARMONY_SPEC: ChatTemplateSpec = ChatTemplateSpec {
     reasoning_only_after_last_user_query: true,
 };
 
+const GLM4_SPEC: ChatTemplateSpec = ChatTemplateSpec {
+    opens_think_prefix_when_enabled: true,
+    uses_xml_tool_calls: false,
+    uses_native_tool_role: true,
+    gen_prefix_thinking: "<think>",
+    gen_prefix_no_thinking: "<think></think>\n",
+    history_think_open: "<think>",
+    history_think_close: "</think>",
+    always_wrap_assistant_think: false,
+    reasoning_only_after_last_user_query: true,
+};
+
+const DEEPSEEK_V3_SPEC: ChatTemplateSpec = ChatTemplateSpec {
+    opens_think_prefix_when_enabled: true,
+    uses_xml_tool_calls: false,
+    uses_native_tool_role: false,
+    gen_prefix_thinking: "<think>\n",
+    gen_prefix_no_thinking: "",
+    history_think_open: "<think>\n",
+    history_think_close: "\n</think>",
+    always_wrap_assistant_think: false,
+    reasoning_only_after_last_user_query: true,
+};
+
 /// Chat prompt formatting dialect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatTemplateStyle {
@@ -179,6 +203,10 @@ pub enum ChatTemplateStyle {
     Mistral,
     /// OpenAI Harmony protocol (`gpt-oss`: `<|start|>` / `<|channel|>` / `<|message|>` / `<|end|>` / `<|call|>` / `<|return|>`).
     Harmony,
+    /// GLM-4 / GLM-4.7-Flash template (`[gMASK]<sop><|system|><|user|><|assistant|><|observation|>`).
+    Glm4,
+    /// DeepSeek-V3 / R1 template (`<｜begin▁of▁sentence｜><｜User｜><｜Assistant｜>`).
+    DeepSeekV3,
 }
 
 impl ChatTemplateStyle {
@@ -194,6 +222,8 @@ impl ChatTemplateStyle {
             Self::Llama3 => &LLAMA3_SPEC,
             Self::Mistral => &MISTRAL_SPEC,
             Self::Harmony => &HARMONY_SPEC,
+            Self::Glm4 => &GLM4_SPEC,
+            Self::DeepSeekV3 => &DEEPSEEK_V3_SPEC,
         }
     }
 
@@ -359,6 +389,8 @@ impl BpeTokenizer {
             ExplicitTemplateDialect::Mistral => ChatTemplateStyle::Mistral,
             ExplicitTemplateDialect::Inkling => ChatTemplateStyle::Inkling,
             ExplicitTemplateDialect::Harmony => ChatTemplateStyle::Harmony,
+            ExplicitTemplateDialect::Glm4 => ChatTemplateStyle::Glm4,
+            ExplicitTemplateDialect::DeepSeekV3 => ChatTemplateStyle::DeepSeekV3,
             ExplicitTemplateDialect::Auto => match self.pretok_mode {
                 PreTokenizerMode::O200kBase => ChatTemplateStyle::Inkling,
                 PreTokenizerMode::Qwen3

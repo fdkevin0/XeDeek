@@ -239,3 +239,45 @@ fn dflash2_config_flags_report_conv_and_causal_modes() {
     assert!(!v1_causal.gated_conv_enabled());
     assert!(v1_causal.causal_block_enabled());
 }
+
+#[test]
+fn mla_presets_and_yarn_mscale_invariants() {
+    let glm = ModelConfig::glm47_flash();
+    glm.validate().expect("glm47_flash preset valid");
+    assert_eq!(glm.family, ModelFamily::MlaMoe);
+    assert!(glm.family.is_mla());
+    assert!(glm.is_dense_mlp_layer(0));
+    assert!(!glm.is_dense_mlp_layer(1));
+    assert_eq!(glm.mla_qk_head_dim(), 256);
+    assert_eq!(glm.kv_bytes_per_token(), 47 * 672);
+    assert!((glm.mla_softmax_scale() - (256.0f32).powf(-0.5)).abs() < 1e-7);
+
+    let dsv3 = ModelConfig::deepseek_v3();
+    dsv3.validate().expect("deepseek_v3 preset valid");
+    assert_eq!(dsv3.family, ModelFamily::MlaMoe);
+    assert!(dsv3.family.is_mla());
+    assert!(dsv3.is_dense_mlp_layer(0));
+    assert!(dsv3.is_dense_mlp_layer(2));
+    assert!(!dsv3.is_dense_mlp_layer(3));
+    assert_eq!(dsv3.mla_qk_head_dim(), 192);
+    assert_eq!(dsv3.kv_bytes_per_token(), 61 * 672);
+
+    let yarn = dsv3.rope_yarn.expect("deepseek_v3 YaRN");
+    let m = xedeek_core::yarn_get_mscale(40.0, 1.0);
+    assert!((m - (0.1 * 40.0f64.ln() + 1.0)).abs() < 1e-12);
+    assert!((yarn.attention_factor() - 1.0).abs() < 1e-12);
+    assert!((yarn.softmax_scale_multiplier() - m * m).abs() < 1e-12);
+    let expected_scale = ((192.0f64).powf(-0.5) * m * m) as f32;
+    assert!((dsv3.mla_softmax_scale() - expected_scale).abs() < 1e-6);
+
+    let gpt_oss_yarn = xedeek_core::RopeYarnParams {
+        factor: 32.0,
+        mscale: 1.0,
+        mscale_all_dim: 0.0,
+        ..Default::default()
+    };
+    assert!(
+        (gpt_oss_yarn.attention_factor() - xedeek_core::yarn_get_mscale(32.0, 1.0)).abs() < 1e-12
+    );
+    assert!((gpt_oss_yarn.softmax_scale_multiplier() - 1.0).abs() < 1e-12);
+}

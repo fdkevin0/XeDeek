@@ -56,6 +56,12 @@ pub fn detect_model_family(hf_cfg: &Value) -> Result<ModelFamily, HfError> {
         if lower.starts_with("gpt_oss") {
             return Ok(ModelFamily::GptOssMoe);
         }
+        if matches!(
+            lower.as_str(),
+            "glm4_moe_lite" | "deepseek_v3" | "deepseek_v2"
+        ) {
+            return Ok(ModelFamily::MlaMoe);
+        }
         if matches!(lower.as_str(), "llama" | "mistral") {
             explicit_dense_only = true;
         } else if !lower.starts_with("qwen")
@@ -352,6 +358,7 @@ pub fn inspect_hf_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
         ModelFamily::HybridMoe => parse_hybrid_moe_manifest(&hf_cfg, &loader)?,
         ModelFamily::InklingLoopedMoe => parse_inkling_manifest(&hf_cfg, &loader)?,
         ModelFamily::GptOssMoe => parse_gpt_oss_manifest(&hf_cfg, &loader)?,
+        ModelFamily::MlaMoe => parse_mla_moe_manifest(&hf_cfg, &loader, prequant)?,
         ModelFamily::Qwen3Dense | ModelFamily::Eagle3Draft => {
             parse_qwen3_dense_manifest(&hf_cfg, &loader)?
         }
@@ -1288,6 +1295,7 @@ fn parse_gpt_oss_manifest(
             beta_fast: opt_f32(rs, "beta_fast").unwrap_or(32.0),
             beta_slow: opt_f32(rs, "beta_slow").unwrap_or(1.0),
             truncate: opt_bool(rs, "truncate").unwrap_or(false),
+            ..RopeYarnParams::default()
         })
     });
 
@@ -1332,6 +1340,140 @@ fn parse_gpt_oss_manifest(
         TensorDType::Q8_0,
         TensorDType::Mxfp4G32,
         TensorDType::Mxfp4G32,
+        None,
+        Vec::new(),
+        None,
+    ))
+}
+
+fn parse_mla_moe_manifest(
+    hf_cfg: &Value,
+    loader: &SafetensorsLoader,
+    _prequant: PreQuantFormat,
+) -> Result<ParsedFamilyTuple, HfError> {
+    let tcfg = hf_cfg.get("text_config").unwrap_or(hf_cfg);
+    let rope_p = tcfg.get("rope_parameters");
+    let num_layers = req_u32(tcfg, "num_hidden_layers")?;
+    let hidden = req_u32(tcfg, "hidden_size")?;
+    let inter = req_u32(tcfg, "intermediate_size")?;
+    let n_heads = req_u32(tcfg, "num_attention_heads")?;
+    let n_kv = opt_u32(tcfg, "num_key_value_heads").unwrap_or(n_heads);
+    let vocab_size = req_u32(tcfg, "vocab_size")?;
+
+    let q_lora_rank = req_u32(tcfg, "q_lora_rank")?;
+    let kv_lora_rank = req_u32(tcfg, "kv_lora_rank")?;
+    let qk_nope = req_u32(tcfg, "qk_nope_head_dim")?;
+    let qk_rope = req_u32(tcfg, "qk_rope_head_dim")?;
+    let v_head_dim = req_u32(tcfg, "v_head_dim")?;
+    let head_dim = qk_nope + qk_rope;
+
+    let num_experts = opt_u32(tcfg, "n_routed_experts")
+        .or_else(|| opt_u32(tcfg, "num_experts"))
+        .ok_or_else(|| {
+            HfError::InvalidInput("MLA config.json missing n_routed_experts/num_experts".into())
+        })?;
+    let top_k = req_u32(tcfg, "num_experts_per_tok")?;
+    let moe_inter = req_u32(tcfg, "moe_intermediate_size")?;
+    let n_shared = opt_u32(tcfg, "n_shared_experts").unwrap_or(1);
+    let shared_inter = opt_u32(tcfg, "shared_expert_intermediate_size")
+        .unwrap_or(moe_inter.saturating_mul(n_shared.max(1)));
+    let first_k_dense = opt_u32(tcfg, "first_k_dense_replace").unwrap_or(1);
+    let n_group = opt_u32(tcfg, "n_group").unwrap_or(1);
+    let topk_group = opt_u32(tcfg, "topk_group").unwrap_or(1);
+    let routed_scaling_factor = opt_f32(tcfg, "routed_scaling_factor").unwrap_or(1.0);
+    let norm_topk_prob = opt_bool(tcfg, "norm_topk_prob").unwrap_or(true);
+    let rope_interleave = opt_bool(tcfg, "rope_interleave")
+        .or_else(|| rope_p.and_then(|r| opt_bool(r, "rope_interleave")))
+        .unwrap_or(true);
+    let rope_theta = rope_p
+        .and_then(|r| opt_f64(r, "rope_theta"))
+        .or_else(|| opt_f64(tcfg, "rope_theta"))
+        .unwrap_or(1_000_000.0) as f32;
+
+    let rope_yarn = tcfg
+        .get("rope_scaling")
+        .or(rope_p)
+        .filter(|v| !v.is_null())
+        .and_then(|rs| {
+            let rtype = rs
+                .get("rope_type")
+                .or_else(|| rs.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !rtype.eq_ignore_ascii_case("yarn") {
+                return None;
+            }
+            Some(RopeYarnParams {
+                factor: opt_f32(rs, "factor").unwrap_or(1.0),
+                original_max_pos: opt_u32(rs, "original_max_position_embeddings").unwrap_or(4096),
+                beta_fast: opt_f32(rs, "beta_fast").unwrap_or(32.0),
+                beta_slow: opt_f32(rs, "beta_slow").unwrap_or(1.0),
+                truncate: opt_bool(rs, "truncate").unwrap_or(true),
+                mscale: opt_f32(rs, "mscale").unwrap_or(1.0),
+                mscale_all_dim: opt_f32(rs, "mscale_all_dim").unwrap_or(0.0),
+            })
+        });
+    let mscale_all_dim = rope_yarn.map_or(0.0, |y| y.mscale_all_dim);
+
+    let cfg = ModelConfig {
+        family: ModelFamily::MlaMoe,
+        num_hidden_layers: num_layers,
+        hidden_size: hidden,
+        intermediate_size: inter,
+        num_attention_heads: n_heads,
+        num_key_value_heads: n_kv,
+        head_dim,
+        vocab_size,
+        active_lm_head_vocab: vocab_size,
+        max_position_embeddings: opt_u32(tcfg, "max_position_embeddings").unwrap_or(131_072),
+        rms_norm_eps: opt_f32(tcfg, "rms_norm_eps").unwrap_or(1e-5),
+        rope_theta,
+        tie_word_embeddings: opt_bool(tcfg, "tie_word_embeddings").unwrap_or(false),
+        has_qk_norm: false,
+        num_experts,
+        num_experts_per_tok: top_k,
+        moe_intermediate_size: moe_inter,
+        norm_topk_prob,
+        decoder_sparse_step: 1,
+        num_shared_experts: n_shared,
+        shared_inter,
+        router_use_sigmoid: true,
+        q_lora_rank,
+        kv_lora_rank,
+        qk_nope_head_dim: qk_nope,
+        qk_rope_head_dim: qk_rope,
+        v_head_dim,
+        first_k_dense_replace: first_k_dense,
+        n_group,
+        topk_group,
+        routed_scaling_factor,
+        rope_interleave,
+        mscale_all_dim,
+        rope_yarn,
+        ..ModelConfig::default()
+    };
+    cfg.validate()?;
+
+    let layer_prefix = if loader.has("model.language_model.layers.0.input_layernorm.weight") {
+        "model.language_model.layers.".to_owned()
+    } else {
+        "model.layers.".to_owned()
+    };
+
+    let moe_quant = infer_prequant_moe_mode(hf_cfg).unwrap_or(MoeQuantMode::W4a16G128);
+    let lm_head_dtype = if loader_has_prequant(loader, "lm_head") {
+        TensorDType::W4A16G128
+    } else {
+        TensorDType::Q8_0
+    };
+
+    Ok((
+        cfg,
+        layer_prefix,
+        moe_quant,
+        lm_head_dtype,
+        moe_quant.gate_up_dtype(),
+        moe_quant.down_dtype(),
         None,
         Vec::new(),
         None,

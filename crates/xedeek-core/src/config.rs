@@ -82,6 +82,8 @@ pub enum ModelFamily {
     FlashNextMoe,
     /// OpenAI `gpt-oss` Sparse MoE with native `MXFP4_G32`, `head_dim=64` SWA/Sink, and Harmony protocol.
     GptOssMoe,
+    /// Multi-Head Latent Attention (MLA) Sparse MoE (`GLM-4.7-Flash` `glm4_moe_lite`, `DeepSeek-V3 / R1`).
+    MlaMoe,
 }
 
 impl ModelFamily {
@@ -96,6 +98,7 @@ impl ModelFamily {
             Self::Qwen38Dense => "qwen38-dense",
             Self::FlashNextMoe => "flash-next-moe",
             Self::GptOssMoe => "gpt-oss-moe",
+            Self::MlaMoe => "mla-moe",
         }
     }
 
@@ -143,6 +146,14 @@ impl ModelFamily {
                 supports_moe_pruning: true,
                 max_batch_size: 8,
             },
+            Self::MlaMoe => ModelFamilyCapabilities {
+                supports_ple_quant: false,
+                supports_kv_quant: false,
+                supports_vram_headroom: true,
+                supports_l2_cache: true,
+                supports_moe_pruning: false,
+                max_batch_size: 1,
+            },
             Self::Eagle3Draft | Self::GptOssMoe => ModelFamilyCapabilities {
                 supports_ple_quant: false,
                 supports_kv_quant: false,
@@ -159,8 +170,18 @@ impl ModelFamily {
     pub const fn is_moe(self) -> bool {
         matches!(
             self,
-            Self::HybridMoe | Self::InklingLoopedMoe | Self::FlashNextMoe | Self::GptOssMoe
+            Self::HybridMoe
+                | Self::InklingLoopedMoe
+                | Self::FlashNextMoe
+                | Self::GptOssMoe
+                | Self::MlaMoe
         )
+    }
+
+    /// Returns `true` if this family uses Multi-Head Latent Attention (MLA).
+    #[must_use]
+    pub const fn is_mla(self) -> bool {
+        matches!(self, Self::MlaMoe)
     }
 
     /// Returns `true` if this family uses the Qwen3.8/Qwen4 hybrid GDN + Full/QSA architecture.
@@ -338,6 +359,30 @@ pub struct ModelConfig {
     pub swiglu_limit: f32,
     /// Optional YaRN long-context RoPE parameters (`None` = standard RoPE).
     pub rope_yarn: Option<RopeYarnParams>,
+
+    // Unified MLA (`GLM-4.7-Flash` / `DeepSeek-V3`) extensions
+    /// Query LoRA compression rank (`768` GLM-4.7-Flash, `1536` DeepSeek-V3).
+    pub q_lora_rank: u32,
+    /// KV latent compression rank (`512`).
+    pub kv_lora_rank: u32,
+    /// Non-RoPE query/key head dimension (`192` GLM-4.7-Flash, `128` DeepSeek-V3).
+    pub qk_nope_head_dim: u32,
+    /// RoPE query/key head dimension (`64`).
+    pub qk_rope_head_dim: u32,
+    /// Value head dimension (`256` GLM-4.7-Flash, `128` DeepSeek-V3).
+    pub v_head_dim: u32,
+    /// Number of leading dense MLP layers before Sparse MoE begins (`1` GLM, `3` DeepSeek).
+    pub first_k_dense_replace: u32,
+    /// `noaux_tc` MoE router expert group count (`1` GLM, `8` DeepSeek).
+    pub n_group: u32,
+    /// `noaux_tc` MoE router retained group count (`1` GLM, `4` DeepSeek).
+    pub topk_group: u32,
+    /// `noaux_tc` MoE routed weight scaling factor (`1.8` GLM, `2.5` DeepSeek).
+    pub routed_scaling_factor: f32,
+    /// Whether MLA RoPE pairs even/odd interleaved channels (`true` for GLM-4.7-Flash & DeepSeek-V3).
+    pub rope_interleave: bool,
+    /// DeepSeek-V3 YaRN `mscale_all_dim` exponent (`1.0` DeepSeek-V3, `0.0` GLM-4.7-Flash).
+    pub mscale_all_dim: f32,
 }
 
 impl Default for ModelConfig {
@@ -404,6 +449,17 @@ impl Default for ModelConfig {
             has_attention_bias: false,
             swiglu_limit: 0.0,
             rope_yarn: None,
+            q_lora_rank: 0,
+            kv_lora_rank: 0,
+            qk_nope_head_dim: 0,
+            qk_rope_head_dim: 0,
+            v_head_dim: 0,
+            first_k_dense_replace: 0,
+            n_group: 1,
+            topk_group: 1,
+            routed_scaling_factor: 1.0,
+            rope_interleave: false,
+            mscale_all_dim: 0.0,
         }
     }
 }
@@ -543,9 +599,34 @@ impl ModelConfig {
             + (self.loop_count - 1) * (self.loop_end_layer - self.loop_start_layer)
     }
 
+    /// Returns `true` when `layer_idx` uses a dense SwiGLU MLP instead of Sparse MoE (`MlaMoe`).
+    #[must_use]
+    pub const fn is_dense_mlp_layer(&self, layer_idx: u32) -> bool {
+        self.family.is_mla() && layer_idx < self.first_k_dense_replace
+    }
+
+    /// Total MLA Q/K head dimension (`qk_nope_head_dim + qk_rope_head_dim`).
+    #[must_use]
+    pub const fn mla_qk_head_dim(&self) -> u32 {
+        self.qk_nope_head_dim + self.qk_rope_head_dim
+    }
+
+    /// Effective MLA attention softmax scale (`(d_nope + d_rope)^(-0.5) * mscale_attn^2`).
+    #[must_use]
+    pub fn mla_softmax_scale(&self) -> f32 {
+        let qk = f64::from(self.mla_qk_head_dim().max(1));
+        let base = 1.0 / qk.sqrt();
+        let mult = self.rope_yarn.map_or(1.0, |y| y.softmax_scale_multiplier());
+        (base * mult) as f32
+    }
+
     /// Bytes per token for a Q8_0 KV cache across all full-attention layers.
     #[must_use]
     pub const fn kv_bytes_per_token(&self) -> usize {
+        if self.family.is_mla() {
+            // Compressed MLA KV: c_kv[512] Q8_0_G32 (512B i8 + 32B f16 scales) + k_pe[64] FP16 (128B).
+            return (self.num_hidden_layers as usize) * 672;
+        }
         (self.num_full_attn_layers() as usize)
             * 2
             * (self.num_key_value_heads as usize)
@@ -644,6 +725,10 @@ impl ModelConfig {
             || self.rel_pos_clip < 0.0
             || !self.route_scale.is_finite()
             || self.route_scale <= 0.0
+            || !self.routed_scaling_factor.is_finite()
+            || self.routed_scaling_factor <= 0.0
+            || !self.mscale_all_dim.is_finite()
+            || self.mscale_all_dim < 0.0
         {
             return Err(CoreError::InvalidConfig(
                 "Invalid softcap, norm/rope parameter, or routing scale in ModelConfig",
@@ -714,6 +799,28 @@ impl ModelConfig {
                     "Invalid Qwen3.8 PLE parameters in ModelConfig",
                 ));
             }
+        }
+
+        if self.family.is_mla()
+            && (self.kv_lora_rank != 512
+                || self.qk_rope_head_dim != 64
+                || self.qk_nope_head_dim == 0
+                || !self.qk_nope_head_dim.is_multiple_of(64)
+                || self.v_head_dim == 0
+                || !self.v_head_dim.is_multiple_of(16)
+                || self.q_lora_rank == 0
+                || !self.q_lora_rank.is_multiple_of(128)
+                || !self.num_attention_heads.is_multiple_of(4)
+                || self.first_k_dense_replace > self.num_hidden_layers
+                || self.n_group == 0
+                || self.n_group > 16
+                || !self.num_experts.is_multiple_of(self.n_group)
+                || self.topk_group == 0
+                || self.topk_group > self.n_group)
+        {
+            return Err(CoreError::InvalidConfig(
+                "Invalid MLA ModelConfig parameters",
+            ));
         }
         Ok(())
     }
