@@ -1,18 +1,18 @@
-//! Bounds-checked `index.bin` (v4) serializer and deserializer.
+//! Bounds-checked `index.bin` (v5) serializer and deserializer for the content-addressed L3 block pool.
 
 use crate::kv::error::KvError;
 use crate::kv::nvme::format::{
-    fnv1a_64, DiskCheckpointMeta, PrefixHash, INDEX_MAGIC, INDEX_VERSION_V4, MAX_ENTRY_COUNT,
-    MAX_SKETCH_ELEMS, MAX_TOKEN_COUNT,
+    fnv1a_64, DiskCheckpointMeta, PrefixHash, INDEX_MAGIC, INDEX_VERSION_V5, MAX_BLOCK_COUNT,
+    MAX_ENTRY_COUNT, MAX_SKETCH_ELEMS, MAX_TOKEN_COUNT,
 };
 
 const INDEX_HEADER_BYTES: usize = 24;
 
-/// Serializes index entries into the `index.bin` v4 binary format.
+/// Serializes index entries into the `index.bin` v5 binary format (including `block_hashes`).
 #[must_use]
 pub fn encode_index<'a>(entries: impl ExactSizeIterator<Item = &'a DiskCheckpointMeta>) -> Vec<u8> {
     let count = entries.len();
-    let mut body = Vec::with_capacity(count * 256);
+    let mut body = Vec::with_capacity(count * 320);
 
     for m in entries {
         let hex = m
@@ -51,18 +51,23 @@ pub fn encode_index<'a>(entries: impl ExactSizeIterator<Item = &'a DiskCheckpoin
         for &s in &m.hot_expert_sketch[..sketch_n] {
             body.extend_from_slice(&s.to_le_bytes());
         }
+        let block_n = m.block_hashes.len().min(MAX_BLOCK_COUNT);
+        body.extend_from_slice(&(block_n as u32).to_le_bytes());
+        for &bh in &m.block_hashes[..block_n] {
+            body.extend_from_slice(&bh.as_bytes());
+        }
     }
 
     let mut full = Vec::with_capacity(INDEX_HEADER_BYTES + body.len());
     full.extend_from_slice(&INDEX_MAGIC);
-    full.extend_from_slice(&INDEX_VERSION_V4.to_le_bytes());
+    full.extend_from_slice(&INDEX_VERSION_V5.to_le_bytes());
     full.extend_from_slice(&(count as u32).to_le_bytes());
     full.extend_from_slice(&fnv1a_64(&body).to_le_bytes());
     full.extend_from_slice(&body);
     full
 }
 
-/// Decodes `index.bin` (v4) with checksum verification and allocation bounds checks.
+/// Decodes `index.bin` (v5) with checksum verification and allocation bounds checks.
 pub fn decode_index(raw: &[u8]) -> Result<Vec<DiskCheckpointMeta>, KvError> {
     if raw.len() < INDEX_HEADER_BYTES {
         return Err(KvError::NvmeCorruptIndex(
@@ -74,7 +79,7 @@ pub fn decode_index(raw: &[u8]) -> Result<Vec<DiskCheckpointMeta>, KvError> {
         return Err(KvError::NvmeCorruptIndex("invalid index magic"));
     }
     let version = r.read_u32()?;
-    if version != INDEX_VERSION_V4 {
+    if version != INDEX_VERSION_V5 {
         return Err(KvError::NvmeCorruptIndex("unsupported index version"));
     }
     let count = r.read_u32()? as usize;
@@ -133,6 +138,17 @@ pub fn decode_index(raw: &[u8]) -> Result<Vec<DiskCheckpointMeta>, KvError> {
             hot_expert_sketch.push(r.read_u16()?);
         }
 
+        let block_count = r.read_u32()? as usize;
+        if block_count > MAX_BLOCK_COUNT || block_count.saturating_mul(16) > r.remaining() {
+            return Err(KvError::NvmeCorruptIndex(
+                "block_count exceeds bounds or remaining bytes",
+            ));
+        }
+        let mut block_hashes = Vec::with_capacity(block_count);
+        for _ in 0..block_count {
+            block_hashes.push(PrefixHash::from_bytes(r.read_array::<16>()?));
+        }
+
         out.push(DiskCheckpointMeta {
             hash,
             model_fingerprint,
@@ -159,6 +175,7 @@ pub fn decode_index(raw: &[u8]) -> Result<Vec<DiskCheckpointMeta>, KvError> {
             tok_hist,
             tokens,
             hot_expert_sketch,
+            block_hashes,
         });
     }
     Ok(out)

@@ -155,7 +155,7 @@ pub(crate) fn finalize_staged_checkpoint(
     }
 }
 
-/// Computes a deterministic model fingerprint invalidating stale L3 `.xck` blobs across model/ctx edits.
+/// Computes a deterministic model fingerprint invalidating stale L3 `.blk` pools across model/ctx edits.
 #[must_use]
 pub fn compute_model_fingerprint(hf_dir: &Path, model: &LoadedModel) -> String {
     let dir_fp = if model.hf_fingerprint.is_empty() {

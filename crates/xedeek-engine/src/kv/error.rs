@@ -38,7 +38,7 @@ pub enum KvError {
     #[error("corrupt NVMe prefix index: {0}")]
     NvmeCorruptIndex(&'static str),
 
-    /// Corrupt or mismatched `.xck` checkpoint blob.
+    /// Corrupt or mismatched `.blk` checkpoint block.
     #[error("corrupt NVMe checkpoint blob: {0}")]
     NvmeCorruptBlob(&'static str),
 

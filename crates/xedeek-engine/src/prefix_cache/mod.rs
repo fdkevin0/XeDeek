@@ -63,8 +63,16 @@ pub struct PrefixCacheStats {
     pub l2_used_bytes: usize,
     /// Current number of entries indexed in L3 NVMe SSD.
     pub l3_entries: usize,
-    /// Current `.xck` disk usage in bytes on L3 NVMe SSD.
+    /// Current `.blk` disk usage in bytes on L3 NVMe SSD.
     pub l3_disk_bytes: u64,
+    /// Current unique content-addressed `.blk` files live in the L3 block pool.
+    pub l3_unique_blocks: usize,
+    /// Cumulative physical `.blk` blocks written to SSD.
+    pub l3_blocks_written: u64,
+    /// Cumulative block writes skipped via content-addressed deduplication.
+    pub l3_blocks_deduped: u64,
+    /// Cumulative block reads served from the L3 background prefetch cache.
+    pub l3_prefetch_hits: u64,
 }
 
 /// Manages L1 in-place sequence reuse, L2 host-RAM radix checkpoints, and L3 NVMe persistence.
@@ -176,6 +184,17 @@ impl PrefixCacheManager {
         }
     }
 
+    /// Non-blocking hint to warm L3 NVMe blocks for the longest cached prefix of `prompt_ids`.
+    pub fn prefetch_l3_prefix(&self, prompt_ids: &[i32]) {
+        if let Some(nvme) = self.nvme.as_ref() {
+            if let Some(meta) =
+                match_l3_meta(nvme, &self.model_fingerprint, prompt_ids, false, false, 0)
+            {
+                nvme.prefetch_session_blocks(&meta);
+            }
+        }
+    }
+
     /// Returns aggregate L1/L2/L3 cache statistics.
     #[must_use]
     pub fn stats(&self) -> PrefixCacheStats {
@@ -187,6 +206,22 @@ impl PrefixCacheManager {
             l2_used_bytes: self.l2.used_bytes(),
             l3_entries: self.nvme.as_ref().map_or(0, NvmePrefixStore::l3_entries),
             l3_disk_bytes: self.nvme.as_ref().map_or(0, NvmePrefixStore::l3_disk_bytes),
+            l3_unique_blocks: self
+                .nvme
+                .as_ref()
+                .map_or(0, NvmePrefixStore::l3_unique_blocks),
+            l3_blocks_written: self
+                .nvme
+                .as_ref()
+                .map_or(0, NvmePrefixStore::l3_blocks_written),
+            l3_blocks_deduped: self
+                .nvme
+                .as_ref()
+                .map_or(0, NvmePrefixStore::l3_blocks_deduped),
+            l3_prefetch_hits: self
+                .nvme
+                .as_ref()
+                .map_or(0, NvmePrefixStore::l3_prefetch_hits),
         }
     }
 
