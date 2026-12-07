@@ -112,6 +112,14 @@
       "max_ctx": 16384,
       "vram_cap_gb": 15.375,
       "strategies": ["pure", "dspark"]
+    },
+    "gpt-oss-20b": {
+      "display_name": "gpt-oss-20b",
+      "quant": "MXFP4_G32",
+      "hf_repo": "openai/gpt-oss-20b",
+      "max_ctx": 32768,
+      "vram_cap_gb": 15.375,
+      "strategies": ["pure"]
     }
   }
 }

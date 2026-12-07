@@ -1,6 +1,6 @@
 # Supported Models & `models.json` Recipes
 
-XeDeek loads **standard HuggingFace Safetensors directories** directly with zero conversion and zero disk caching across 5 target `ModelFamily` implementations. Supported weight formats: Intel AutoRound (`W3_GU_W4_DN`, `W4A16_G128`), native lossless `NVFP4_G16`, symmetric GPTQ (`sym=true, desc_act=false`), symmetric `compressed-tensors` (`g=128`), and unquantized BF16/FP8 (quantized on load).
+XeDeek loads **standard HuggingFace Safetensors directories** directly with zero conversion and zero disk caching across 6 target `ModelFamily` implementations. Supported weight formats: Intel AutoRound (`W3_GU_W4_DN`, `W4A16_G128`), native lossless `MXFP4_G32` and `NVFP4_G16`, symmetric GPTQ (`sym=true, desc_act=false`), symmetric `compressed-tensors` (`g=128`), and unquantized BF16/FP8 (quantized on load).
 
 ## Verified HuggingFace Checkpoints
 
@@ -15,6 +15,7 @@ XeDeek loads **standard HuggingFace Safetensors directories** directly with zero
 | `Llama-3.1-8B-Instruct` | `Qwen3Dense` | [`OPEA/Meta-Llama-3.1-8B-Instruct-int4-sym-inc`](https://huggingface.co/OPEA/Meta-Llama-3.1-8B-Instruct-int4-sym-inc) | `W4A16_G128` | Pure (`16K` 6/6 qualify) | `128K` |
 | `Qwen3-8B` | `Qwen3Dense` | [`Intel/Qwen3-8B-int4-AutoRound`](https://huggingface.co/Intel/Qwen3-8B-int4-AutoRound) | `W4A16_G128` | `z-lab/Qwen3-8B-DFlash-b16`, `EAGLE-3` | `32K+` |
 | `Inkling-2-Mini` | `InklingLoopedMoe` | [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | `NVFP4_G16` | Embedded `DSpark` MTP (`mtp.safetensors`) | `16K` |
+| `gpt-oss-20b` | `GptOssMoe` | [`openai/gpt-oss-20b`](https://huggingface.co/openai/gpt-oss-20b) | `MXFP4_G32` | Harmony reasoning/tools (`16K` 6/6 qualify, `128K` in `12.25 GiB`) | `128K` |
 
 Available sibling checkpoints supported by the same loaders include [`fdkevin/Qwen3.8-Flash-Next-W3GuW4Dn-AutoRound`](https://huggingface.co/fdkevin/Qwen3.8-Flash-Next-W3GuW4Dn-AutoRound) (`W3_GU_W4_DN` sibling of `Qwen3.8-Flash-Next` with 32 isolated pure-PLE shards), `Qwen4-35B-A3B-W4A16-AutoRound`, `Qwen3.8-27B`, `Qwen3.5-9B`, `Qwen3-Coder-Next`, `Qwen3-{0.6B,1.7B,4B,14B,32B}`, `Llama-3.2/3.3` (`head_dim=128`), and non-SWA `Mistral` (`head_dim=128`, e.g. `Mistral-Small-24B`; note: >24B W4 models exceed a single 16 GB Arc A770).
 
@@ -70,7 +71,7 @@ Tokenizer (`tokenizer.json`), CPU Vision weights (`model.visual.*`), and embedde
 
 ## Family Capability Differences
 
-All 5 families share `model`, `tokenizer`, `draft_model`, `spec_enabled`, `max_ctx`, `default_max_tokens`, and `eos_id`. Only knobs that differ by family are listed below (unsupported options log a startup warning):
+All 6 families share `model`, `tokenizer`, `draft_model`, `spec_enabled`, `max_ctx`, `default_max_tokens`, and `eos_id`. Only knobs that differ by family are listed below (unsupported options log a startup warning):
 
 | `ModelFamily` | `ple_quant` | `kv_quant` | `l2_cache_mb` | L3 NVMe | `moe_top_p` / `min_k` | `max_batch_size` | Auto Vision / MTP |
 |---|---|---|---|---|---|---:|---|
@@ -79,6 +80,7 @@ All 5 families share `model`, `tokenizer`, `draft_model`, `spec_enabled`, `max_c
 | `Qwen38Dense` | — | — (`Q8`) | Yes | — | — | `1..=4` | — |
 | `Qwen3Dense` | — | Yes (`q8`/`q4`) | Yes | — | — | `1..=8` | — |
 | `InklingLoopedMoe` | — | — (`Q8_0`) | — | — | Yes | `1` | `DSpark` MTP |
+| `GptOssMoe` | — | — (`Q8_0`) | — | — | — | `1` | Harmony template |
 
 `vram_cap_gb` applies to hybrid MoE families (`FlashNextMoe`, `HybridMoe`); `vram_headroom_mb` applies to `HybridMoe` only.
 
@@ -90,3 +92,4 @@ All 5 families share `model`, `tokenizer`, `draft_model`, `spec_enabled`, `max_c
 - **`Qwen3.5-27B` (`Qwen38Dense`)**: Set `"l2_cache_mb": 2048` to cache both Full-Attn KV pages and 48-layer GDN recurrent/conv states (`13.7×` pure / `6.2×` DFlash warm `8K` speedup). `z-lab/Qwen3.5-27B-DFlash` automatically uses all 8 aux layers, nested `rope_parameters.rope_theta`, and Target's 4-bit LM head with zero extra head VRAM.
 - **`Qwen3-8B` (`Qwen3Dense`)**: Pairing with `z-lab/Qwen3-8B-DFlash-b16` automatically synthesizes a lossless `32K` `W4A16_G128` draft LM head (`~197 tok/s` @ `4K` depth). Switch `"kv_quant": "q4"` for extended context budgets.
 - **`Inkling-2-Mini` (`InklingLoopedMoe`)**: Packs official `NVFP4_G16` weights verbatim with per-head `Q8_0` KV (`16K` context in `13.66 GiB` VRAM) and auto-selects the native Inkling `<|message_*|>` chat/tool/thinking template. Optional `"moe_top_p": 0.85, "moe_min_k": 4` raises pure prefill/decode by `+7–11%`.
+- **`gpt-oss-20b` (`GptOssMoe`)**: Losslessly tiles official OCP `MXFP4_G32` (`E2M1` + `UE8M0`, `4.25 bpp`) expert weights with `32/32` experts resident in VRAM (`11.08 GiB` VRAM / `0.00 GiB` GTT at `32K`; `12.25 GiB` VRAM / `0.00 GiB` GTT at native `128K`), alternating SWA-128 / Full-Attn `head_dim=64` with learned attention sinks & YaRN RoPE, and auto-selects the OpenAI Harmony `<|channel|>` chat/reasoning/tool protocol.

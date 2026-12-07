@@ -25,6 +25,7 @@ Cold salted prompts (`--pp 512,2048 --tg 128 --depth 0,4096 --warmup 1 --repetit
 | `Qwen3.5-35B-A3B` | `W4A16_G128` | `a770-16g-zen4` | `12.5 s` | `1,199.8 tok/s` | `1,179.0 tok/s` | `143.2 tok/s` | `114.3 tok/s` | `15.32 GiB` |
 | `Qwen3-Coder-30B-A3B` | `W4A16_G128` | `a770-16g-zen4` | `8.3 s` | `1,493.4 tok/s` | `1,417.0 tok/s` | `142.5 tok/s` | `90.0 tok/s` | `15.28 GiB` |
 | `Llama-3.1-8B-Instruct` | `W4A16_G128` | `a770-16g-zen4` | `5.3 s` | `3,715.7 tok/s` | `3,362.1 tok/s` | `86.5 tok/s` | `71.2 tok/s` | `4.93 GiB` |
+| `gpt-oss-20b` | `MXFP4_G32` | `a770-16g-zen4` | `12.8 s` | `622.4 tok/s` | `606.4 tok/s` | `108.7 tok/s` | `97.7 tok/s` | `11.08 GiB` |
 
 ### Layer 2: Real-Workload Speculative Decoding (`aiperf spec_bench`, `B=1`)
 
@@ -40,6 +41,7 @@ Locked dataset (`--public-dataset spec_bench --tokenizer builtin --warmup-reques
 | `Qwen3.5-35B-A3B` | Pure | `a770-16g-zen4` | `97.2 ms` | `7.50 ms` | `133.3 / 130.5` | `123.4 tok/s` | — | `1.00x` |
 | `Qwen3-Coder-30B-A3B` | Pure | `a770-16g-zen4` | `60.8 ms` | `7.11 ms` | `140.7 / 140.9` | `134.7 tok/s` | — | `1.00x` |
 | `Llama-3.1-8B-Instruct` | Pure | `a770-16g-zen4` | `42.2 ms` | `11.63 ms` | `86.0 / 87.5` | `84.3 tok/s` | — | `1.00x` |
+| `gpt-oss-20b` | Pure | `a770-16g-zen4` | `139.6 ms` | `9.20 ms` | `108.7 / 110.6` | `101.0 tok/s` | — | `1.00x` |
 
 ### Layer 3: Qualification (`xedeek qualify`, `--needle-ctx 16384`)
 
@@ -50,6 +52,7 @@ Locked dataset (`--public-dataset spec_bench --tokenizer builtin --warmup-reques
 | `Qwen3.5-35B-A3B` | `a770-16g-zen4` | `PASS` | `6/6` | `15.71 GiB` |
 | `Qwen3-Coder-30B-A3B` | `a770-16g-zen4` | `PASS` | `6/6` | `15.29 GiB` |
 | `Llama-3.1-8B-Instruct` | `a770-16g-zen4` | `PASS` | `6/6` | `4.93 GiB` |
+| `gpt-oss-20b` | `a770-16g-zen4` | `PASS` | `6/6` | `11.09 GiB` |
 <!-- BENCHMARK_MATRIX:END -->
 
 ## Pre-Matrix Sweeps (Pending Ledger Backfill)
@@ -88,6 +91,7 @@ Notes:
 
 - `Qwen4-35B-A3B` peak continuous batching reaches `162.5 tok/s` at `B=4` (`15.7×` `16K` L2/L3 warm cache speedup), and its 27L CPU Vision encoder (`xedeek-hf::vision`) verifies at `cos = 0.99999998` with `0 B` VRAM.
 - `Qwen3.8-Flash-Next` (`180B`) reaches `72.3 tok/s` on high-acceptance multi-turn code editing with `DFlash2` (`majflt = 0`), and `71.3 tok/s` MTP `d0` on the `192 GiB` Secondary Host (`ram_prewarm` + CCD-spread `16T` AVX2).
+- `gpt-oss-20b` (`MXFP4_G32`, `32/32` experts resident in VRAM, `0.00 GiB` GTT) achieves `40.1×` L1 warm prefix-cache speedup on `needle@16384` (`0.700 s` Turn 2), `0.516 req/s` (`195.71` avg output tokens) on Spec-Bench, bit-exact cold/warm greedy parity, and boots native `128K` context in `12.25 GiB` VRAM / `0.00 GiB` GTT (`tg16@d512 = 105.50 tok/s`).
 - `Qwen3-8B` and `Qwen3.5-27B` `reasoning` gates exceed the default token budget inside `<think>` blocks; `Qwen3-30B-A3B-Instruct-2507` is a non-thinking checkpoint (`exact_match = true`, `think_sep = false`).
 
 ## Secondary Host (Arc A770 16GB @ `17.5 Gbps` + EPYC 7532)
