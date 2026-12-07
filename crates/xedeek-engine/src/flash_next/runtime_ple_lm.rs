@@ -30,8 +30,68 @@ fn ple_ngram_window_for_slot(tok_cur: i32, hist: [i32; 2], pos: usize) -> PleNgr
     }
 }
 
+/// Non-blocking Layer-0 async prefetch for Real Layer-1 PLE (`io_uring` `O_DIRECT` submit or
+/// `MADV_WILLNEED` hint) for `slot`.
+pub fn begin_real_ple_prefetch_slot(
+    model: &mut LoadedModel,
+    slot: usize,
+    toks: &[i32],
+    pos_start: usize,
+) -> Result<(), EngineError> {
+    if toks.is_empty() {
+        return Ok(());
+    }
+    let slot_hist = model.tok_hist_slot(slot);
+    let Some(rp) = model.ple.real_state_mut() else {
+        return Ok(());
+    };
+    rp.cache
+        .begin_direct_prefetch_tokens(&rp.backing, &rp.meta, slot_hist, toks, pos_start)
+}
+
+/// Non-blocking Layer-0 async prefetch for batched (`M = B`) Real Layer-1 PLE across active slots.
+pub fn begin_real_ple_prefetch_batch(
+    model: &mut LoadedModel,
+    slots: &[PleSlotInput],
+) -> Result<(), EngineError> {
+    let b = slots.len();
+    if b == 0 {
+        return Ok(());
+    }
+    let mut stack_wins = [PleNgramWindow {
+        tok_prev2: 0,
+        tok_prev1: 0,
+        tok_cur: 0,
+        pos: 0,
+    }; MAX_FLASH_NEXT_BATCH_SIZE];
+    let mut heap_wins = Vec::new();
+    let windows: &mut [PleNgramWindow] = if b <= stack_wins.len() {
+        &mut stack_wins[..b]
+    } else {
+        heap_wins.resize(
+            b,
+            PleNgramWindow {
+                tok_prev2: 0,
+                tok_prev1: 0,
+                tok_cur: 0,
+                pos: 0,
+            },
+        );
+        &mut heap_wins
+    };
+    for (dst, s) in windows.iter_mut().zip(slots.iter()) {
+        *dst = ple_ngram_window_for_slot(s.tok_id, model.tok_hist_slot(s.slot_id), s.pos);
+    }
+    let Some(rp) = model.ple.real_state_mut() else {
+        return Ok(());
+    };
+    rp.cache
+        .begin_direct_prefetch_windows(&rp.backing, &rp.meta, windows)
+}
+
 /// Pure-CPU Phase 1 of Real Layer-1 PLE: stages `toks` N-gram FP16 embeddings into `model.h_ple_emb`
-/// for `slot` with zero per-step heap allocation on the hot path (and `MADV_WILLNEED` lookahead for `m > 1`).
+/// for `slot` with zero per-step heap allocation on the hot path (reaping any in-flight `io_uring`
+/// Layer-0 prefetch or using `MADV_WILLNEED` lookahead for `m > 1`).
 pub fn stage_real_ple_host_slot(
     model: &mut LoadedModel,
     slot: usize,
@@ -43,13 +103,11 @@ pub fn stage_real_ple_host_slot(
         return Ok(());
     }
     let hidden = model.config.hidden_size as usize;
-    let ple_dim = model.config.ple_dim as usize;
     let slot_hist = model.tok_hist_slot(slot);
     let rp = model
         .ple
         .real_state_mut()
         .ok_or(EngineError::InvalidPle("missing real_ple state"))?;
-    let total = rp.meta.n_heads * ple_dim;
     let h_u16: &mut [u16] = bytemuck::cast_slice_mut(model.h_ple_emb.as_bytes_mut());
 
     if m > 1 {
@@ -70,22 +128,8 @@ pub fn stage_real_ple_host_slot(
         tok_cur: toks[0],
         pos: pos_start as i32,
     };
-    if total <= hidden {
-        rp.cache
-            .stage_token_f16(&rp.backing, &rp.meta, win, &mut h_u16[..total])?;
-    } else {
-        let mut stack_tmp = [0u16; 2048];
-        let mut heap_tmp = Vec::new();
-        let tmp: &mut [u16] = if total <= stack_tmp.len() {
-            &mut stack_tmp[..total]
-        } else {
-            heap_tmp.resize(total, 0);
-            &mut heap_tmp
-        };
-        rp.cache.stage_token_f16(&rp.backing, &rp.meta, win, tmp)?;
-        h_u16[..hidden].copy_from_slice(&tmp[..hidden]);
-    }
-    Ok(())
+    rp.cache
+        .stage_windows_f16(&rp.backing, &rp.meta, &[win], hidden, &mut h_u16[..hidden])
 }
 
 /// Pure-GPU Phase 2 of Real Layer-1 PLE: uploads `model.h_ple_emb` and runs `key_proj`, `val_proj`,
@@ -190,7 +234,6 @@ pub fn stage_real_ple_host_batch(
         return Ok(());
     }
     let hidden = model.config.hidden_size as usize;
-    let ple_dim = model.config.ple_dim as usize;
     let mut stack_wins = [PleNgramWindow {
         tok_prev2: 0,
         tok_prev1: 0,
@@ -220,31 +263,14 @@ pub fn stage_real_ple_host_batch(
         .ple
         .real_state_mut()
         .ok_or(EngineError::InvalidPle("missing real_ple state"))?;
-    if b > 1 {
-        rp.cache
-            .prefetch_windows_willneed(&rp.backing, &rp.meta, windows);
-    }
-    let total = rp.meta.n_heads * ple_dim;
     let h_u16: &mut [u16] = bytemuck::cast_slice_mut(model.h_ple_emb.as_bytes_mut());
-    let mut stack_tmp = [0u16; 2048];
-    let mut heap_tmp = Vec::new();
-    for (bi, &win) in windows.iter().enumerate() {
-        let dst_row = &mut h_u16[bi * hidden..(bi + 1) * hidden];
-        if total <= hidden {
-            rp.cache
-                .stage_token_f16(&rp.backing, &rp.meta, win, &mut dst_row[..total])?;
-        } else {
-            let tmp: &mut [u16] = if total <= stack_tmp.len() {
-                &mut stack_tmp[..total]
-            } else {
-                heap_tmp.resize(total, 0);
-                &mut heap_tmp
-            };
-            rp.cache.stage_token_f16(&rp.backing, &rp.meta, win, tmp)?;
-            dst_row.copy_from_slice(&tmp[..hidden]);
-        }
-    }
-    Ok(())
+    rp.cache.stage_windows_f16(
+        &rp.backing,
+        &rp.meta,
+        windows,
+        hidden,
+        &mut h_u16[..b * hidden],
+    )
 }
 
 /// Pure-GPU Phase 2 of batched (`M = B`) Real Layer-1 PLE across heterogeneous active slots.

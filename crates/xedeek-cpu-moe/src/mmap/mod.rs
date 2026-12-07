@@ -1,8 +1,13 @@
 //! Safe read-only `mmap` wrapper for large HuggingFace `.safetensors` weight files
 //! and unlinked `O_TMPFILE` spill mappings for large cold-expert banks.
 
+mod direct_ple;
 mod spill;
 
+pub use direct_ple::{
+    align_direct_range, direct_ple_slot_bytes, DirectPleReader, DirectReadReq,
+    DIRECT_PLE_BLOCK_BYTES, DIRECT_PLE_MAX_BATCH,
+};
 pub use spill::{fs_available_bytes, TempFileMmap, TempFileMmapWriter};
 
 use std::fs::File;

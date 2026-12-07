@@ -21,8 +21,8 @@ use crate::flash_next::runtime_ops::{
     ensure_kv_backing_for_range_slot, run_dynamic_hc_input, stage_token_embeddings,
 };
 use crate::flash_next::runtime_ple_lm::{
-    launch_real_ple_gpu_slot, run_last_token_lm_head, run_real_ple_step_slot,
-    stage_real_ple_host_slot,
+    begin_real_ple_prefetch_slot, launch_real_ple_gpu_slot, run_last_token_lm_head,
+    run_real_ple_step_slot, stage_real_ple_host_slot,
 };
 use crate::flash_next::sparse_qsa::{
     run_host_sparse_qsa_row_slot, run_in_vram_sparse_qsa_row_slot, sparse_budget_for,
@@ -139,6 +139,9 @@ pub(super) fn run_layers_m1_slot(
         && model.ple.is_real()
         && layers[ple_layer].attn_dhc.active;
     let mut promo_ev_pending = false;
+    if ple_overlap {
+        begin_real_ple_prefetch_slot(model, slot, &[clamped_tok], pos)?;
+    }
 
     for l in 0..n_layers {
         let dl = &layers[l];

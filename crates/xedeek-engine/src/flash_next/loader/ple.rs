@@ -12,7 +12,8 @@ use crate::flash_next::model_types::{
     DevSlice, DynamicHcDeviceWeights, LinearWeight, RealPleState, WeightQuant, ZERO_ALLOC,
 };
 use crate::flash_next::prep::ple_real::{
-    PleTableBacking, RealPleCache, REAL_PLE_CACHE_SETS, REAL_PLE_CACHE_WAYS,
+    open_direct_io_uring_with_cache, PleTableBacking, RealPleCache, REAL_PLE_CACHE_SETS,
+    REAL_PLE_CACHE_WAYS,
 };
 use crate::EngineError;
 
@@ -234,60 +235,72 @@ pub(crate) fn upload_real_ple(
     upload_f32_arena(weight_arena, list, ring, norm_conv_w, &meta.norm_conv_w)?;
     upload_f32_arena(weight_arena, list, ring, conv_w, &meta.conv_w)?;
 
-    let backing = PleTableBacking::open_from_hf(hf_ple, ple_quant)?;
-    if let PleTableBacking::DirectHfMmap {
-        ref mmaps,
-        ref spans,
-        ..
-    } = backing
-    {
+    let ple_dim = hf_ple.ple_dim;
+    let (backing, cache, cache_sets) = if ple_quant == PleRamQuant::Bf16Direct {
         let ple_bytes: u64 = hf_ple.shards.iter().map(|s| s.byte_len).sum();
         let mem_available_bytes = xedeek_cpu_moe::mmap::host_mem_available_bytes();
         let ple_gib = ple_bytes as f64 / BYTES_PER_GIB;
         let mem_avail_gib = mem_available_bytes.map(|b| b as f64 / BYTES_PER_GIB);
         if should_prewarm_ple_in_ram(ple_bytes, mem_available_bytes) {
-            let mut per_mmap_ranges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); mmaps.len()];
-            for span in spans {
-                let len = (span.row_count as usize).saturating_mul(span.row_bytes);
-                if len > 0 {
-                    per_mmap_ranges[span.mmap_idx]
-                        .push((span.byte_offset, span.byte_offset.saturating_add(len)));
+            let backing = PleTableBacking::open_direct_hf_mmap(hf_ple)?;
+            if let PleTableBacking::DirectHfMmap {
+                ref mmaps,
+                ref spans,
+                ..
+            } = backing
+            {
+                let mut per_mmap_ranges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); mmaps.len()];
+                for span in spans {
+                    let len = (span.row_count as usize).saturating_mul(span.row_bytes);
+                    if len > 0 {
+                        per_mmap_ranges[span.mmap_idx]
+                            .push((span.byte_offset, span.byte_offset.saturating_add(len)));
+                    }
                 }
+                for (mmap, ranges) in mmaps.iter().zip(per_mmap_ranges) {
+                    let _ = mmap.advise_hugepage();
+                    mmap.prewarm_ranges_then_advise_random(ranges, 1);
+                }
+                tracing::info!(
+                    ple_mmap_mode = "ram_prewarm",
+                    shards = mmaps.len(),
+                    ple_gib,
+                    mem_avail_gib,
+                    "configured direct HF PLE shard mmap strategy"
+                );
             }
-            for (mmap, ranges) in mmaps.iter().zip(per_mmap_ranges) {
-                let _ = mmap.advise_hugepage();
-                mmap.prewarm_ranges_then_advise_random(ranges, 1);
-            }
-            tracing::info!(
-                ple_mmap_mode = "ram_prewarm",
-                shards = mmaps.len(),
-                ple_gib,
-                mem_avail_gib,
-                "configured direct HF PLE shard mmap strategy"
-            );
+            let total_rows = backing.total_rows();
+            let cache = RealPleCache::new(ple_dim, total_rows)?;
+            (backing, cache, REAL_PLE_CACHE_SETS)
         } else {
-            for mmap in mmaps {
-                mmap.advise_nohugepage()?;
-                mmap.advise_random()?;
-            }
+            let init = open_direct_io_uring_with_cache(hf_ple, mem_available_bytes)?;
+            let cache_mib = init.cache_bytes as f64 / (1024.0 * 1024.0);
             tracing::info!(
-                ple_mmap_mode = "nvme_ondemand",
-                shards = mmaps.len(),
+                ple_mmap_mode = "direct_io_uring",
+                io_uring_active = init.io_uring_active,
+                direct_io_active = init.direct_io_active,
+                shards = hf_ple.shards.len(),
                 ple_gib,
                 mem_avail_gib,
-                "configured direct HF PLE shard mmap strategy"
+                cache_sets = init.cache_sets,
+                cache_mib = format_args!("{cache_mib:.1}"),
+                "configured direct HF PLE O_DIRECT + io_uring strategy"
             );
+            (init.backing, init.cache, init.cache_sets)
         }
-    }
+    } else {
+        let backing = PleTableBacking::open_from_hf(hf_ple, ple_quant)?;
+        let total_rows = backing.total_rows();
+        let cache = RealPleCache::new(ple_dim, total_rows)?;
+        (backing, cache, REAL_PLE_CACHE_SETS)
+    };
 
-    let ple_dim = hf_ple.ple_dim;
     let total_rows = backing.total_rows();
-    let cache = RealPleCache::new(ple_dim, total_rows)?;
     tracing::info!(
         backing = backing.mode_name(),
         ple_dim,
         total_rows,
-        cache_sets = REAL_PLE_CACHE_SETS,
+        cache_sets,
         cache_ways = REAL_PLE_CACHE_WAYS,
         "initialized Layer-1 PLE table directly from HF shards"
     );

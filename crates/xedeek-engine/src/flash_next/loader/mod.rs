@@ -17,7 +17,7 @@ use xedeek_core::XdgPaths;
 use xedeek_cpu_moe::{fs_available_bytes, host_mem_available_bytes, CpuMoeEngine};
 use xedeek_hf::{
     inspect_hf_dir, load_dynamic_hc, load_linear, load_norm_f32, load_tensor_f16_bytes,
-    SafetensorsLoader,
+    PleRamQuant, SafetensorsLoader,
 };
 use xedeek_l0::{
     DeviceArena, DeviceBuffer, EventPool, KernelCatalog, KernelUnit, L0Context, L0Runtime,
@@ -36,7 +36,8 @@ use crate::flash_next::loader::experts::{
 };
 use crate::flash_next::loader::layers::{upload_all_layers, LayerUploadCtx};
 use crate::flash_next::loader::ple::{
-    reserve_dhc, reserve_real_ple, upload_dhc, upload_real_ple, DhcAllocs,
+    reserve_dhc, reserve_real_ple, should_prewarm_ple_in_ram, upload_dhc, upload_real_ple,
+    DhcAllocs,
 };
 use crate::flash_next::loader::reserve::reserve_layer;
 use crate::flash_next::model_types::{
@@ -381,8 +382,20 @@ pub fn load_flash_next_model(
     let backing_override = parse_cold_expert_backing_override(
         std::env::var("XEDEEK_COLD_EXPERT_MMAP").ok().as_deref(),
     );
-    let (cold_backing, backing_reason) =
-        select_cold_expert_backing(total_cold_bytes, avail_ram, avail_disk, backing_override);
+    let ple_uses_page_cache = manifest.ple_meta.as_ref().is_some_and(|pm| {
+        opts.ple_quant == PleRamQuant::Bf16Direct && {
+            let ple_bytes: u64 = pm.shards.iter().map(|s| s.byte_len).sum();
+            let rem_after_cold = avail_ram.map(|r| r.saturating_sub(total_cold_bytes));
+            should_prewarm_ple_in_ram(ple_bytes, rem_after_cold)
+        }
+    });
+    let (cold_backing, backing_reason) = select_cold_expert_backing(
+        total_cold_bytes,
+        avail_ram,
+        avail_disk,
+        ple_uses_page_cache,
+        backing_override,
+    );
     let gib = 1024.0 * 1024.0 * 1024.0;
     if matches!(
         backing_reason,

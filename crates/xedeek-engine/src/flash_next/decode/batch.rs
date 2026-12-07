@@ -23,7 +23,8 @@ use crate::flash_next::runtime_ops::{
     ensure_kv_backing_for_range_slot, run_dynamic_hc_input, stage_token_embeddings,
 };
 use crate::flash_next::runtime_ple_lm::{
-    launch_real_ple_gpu_batch, run_real_ple_batch_slots, stage_real_ple_host_batch, PleSlotInput,
+    begin_real_ple_prefetch_batch, launch_real_ple_gpu_batch, run_real_ple_batch_slots,
+    stage_real_ple_host_batch, PleSlotInput,
 };
 use crate::flash_next::sparse_qsa::{
     run_host_sparse_qsa_row_slot, run_in_vram_sparse_qsa_row_slot, sparse_budget_for,
@@ -133,6 +134,9 @@ pub fn forward_batch_decode_slots(
             && layers[ple_layer].attn_dhc.active;
         let sparse_budget = sparse_budget_for(model);
         let mut promo_ev_pending = false;
+        if ple_overlap {
+            begin_real_ple_prefetch_batch(model, &ple_inputs)?;
+        }
 
         for l in 0..n_layers {
             let dl = &layers[l];

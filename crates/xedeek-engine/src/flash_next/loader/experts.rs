@@ -101,6 +101,10 @@ pub(crate) enum ColdExpertBackingOverride {
 
 /// Minimum free disk headroom retained beyond the unlinked cold-expert spill size (`4 GiB`).
 pub(crate) const COLD_EXPERT_SPILL_DISK_HEADROOM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Auto-mode host RAM threshold (`45%`) when PLE resides in Linux Page Cache (`DirectHfMmap`).
+pub(crate) const COLD_EXPERT_RAM_PCT_WITH_PLE_PAGE_CACHE: u64 = 45;
+/// Auto-mode host RAM threshold (`75%`) when PLE bypasses Linux Page Cache (`DirectIoUring` or no PLE).
+pub(crate) const COLD_EXPERT_RAM_PCT_WITHOUT_PLE_PAGE_CACHE: u64 = 75;
 
 /// Parses `XEDEEK_COLD_EXPERT_MMAP` (`"0"`/`"false"`/`"heap"` vs `"1"`/`"true"`/`"mmap"`/`"tmpfile"`).
 #[must_use]
@@ -113,15 +117,19 @@ pub(crate) fn parse_cold_expert_backing_override(raw: Option<&str>) -> ColdExper
 }
 
 /// Selects cold-expert host backing (`Heap` vs `TmpFileMmap`) from total cold-expert size,
-/// available host RAM, available disk space on the spill filesystem, and optional env override.
+/// available host RAM, available disk space on the spill filesystem, whether PLE uses Linux
+/// Page Cache, and optional env override.
 ///
-/// Auto mode selects `TmpFileMmap` when `total_cold_bytes > avail_ram * 45 / 100` and the spill
-/// filesystem has at least `total_cold_bytes + 4 GiB` available.
+/// Auto mode selects `TmpFileMmap` when `total_cold_bytes` exceeds `45%` of `avail_ram`
+/// (`ple_uses_page_cache == true`) or `75%` of `avail_ram` (`ple_uses_page_cache == false`, e.g.
+/// `O_DIRECT` + `io_uring` PLE or no PLE) and the spill filesystem has at least
+/// `total_cold_bytes + 4 GiB` available.
 #[must_use]
 pub(crate) fn select_cold_expert_backing(
     total_cold_bytes: u64,
     avail_ram_bytes: Option<u64>,
     avail_disk_bytes: Option<u64>,
+    ple_uses_page_cache: bool,
     override_mode: ColdExpertBackingOverride,
 ) -> (ColdExpertBacking, &'static str) {
     if total_cold_bytes == 0 {
@@ -140,8 +148,13 @@ pub(crate) fn select_cold_expert_backing(
             }
         }
         ColdExpertBackingOverride::Auto => {
+            let ram_pct = if ple_uses_page_cache {
+                COLD_EXPERT_RAM_PCT_WITH_PLE_PAGE_CACHE
+            } else {
+                COLD_EXPERT_RAM_PCT_WITHOUT_PLE_PAGE_CACHE
+            };
             let exceeds_ram_threshold = avail_ram_bytes.is_some_and(|ram| {
-                let threshold = (ram / 100) * 45 + ((ram % 100) * 45) / 100;
+                let threshold = (ram / 100) * ram_pct + ((ram % 100) * ram_pct) / 100;
                 total_cold_bytes > threshold
             });
             if exceeds_ram_threshold {
@@ -488,12 +501,49 @@ mod tests {
 
     #[test]
     fn select_cold_expert_backing_auto_threshold_disk_headroom_and_overrides() {
-        // 180B cold experts (~58 GiB) on 90 GiB available RAM (> 45% = 40.5 GiB) with 100 GiB disk -> TmpFileMmap.
+        // 180B cold experts (~58 GiB) with O_DIRECT PLE (ple_uses_page_cache = false, 75% threshold):
+        // - 91.7 GiB host (~85 GiB avail -> 75% = 63.75 GiB >= 58 GiB) -> Heap!
+        assert_eq!(
+            select_cold_expert_backing(
+                58 * GIB,
+                Some(85 * GIB),
+                Some(100 * GIB),
+                false,
+                ColdExpertBackingOverride::Auto,
+            ),
+            (ColdExpertBacking::Heap, "fits_in_ram")
+        );
+        // - 64 GiB host (~58 GiB avail -> 75% = 43.5 GiB < 58 GiB) -> TmpFileMmap!
+        assert_eq!(
+            select_cold_expert_backing(
+                58 * GIB,
+                Some(58 * GIB),
+                Some(100 * GIB),
+                false,
+                ColdExpertBackingOverride::Auto,
+            ),
+            (ColdExpertBacking::TmpFileMmap, "ram_threshold_exceeded")
+        );
+        // - 192 GiB EPYC (~184 GiB avail, ple_uses_page_cache = true -> 45% = 82.8 GiB >= 58 GiB) -> Heap!
+        assert_eq!(
+            select_cold_expert_backing(
+                58 * GIB,
+                Some(184 * GIB),
+                Some(100 * GIB),
+                true,
+                ColdExpertBackingOverride::Auto,
+            ),
+            (ColdExpertBacking::Heap, "fits_in_ram")
+        );
+
+        // With Linux Page Cache PLE (ple_uses_page_cache = true, 45% threshold):
+        // 58 GiB on 90 GiB available RAM (> 45% = 40.5 GiB) with 100 GiB disk -> TmpFileMmap.
         assert_eq!(
             select_cold_expert_backing(
                 58 * GIB,
                 Some(90 * GIB),
                 Some(100 * GIB),
+                true,
                 ColdExpertBackingOverride::Auto,
             ),
             (ColdExpertBacking::TmpFileMmap, "ram_threshold_exceeded")
@@ -505,17 +555,19 @@ mod tests {
                 15 * GIB,
                 Some(90 * GIB),
                 Some(100 * GIB),
+                true,
                 ColdExpertBackingOverride::Auto,
             ),
             (ColdExpertBacking::Heap, "fits_in_ram")
         );
 
-        // Exact boundary (45% of 100 GiB = 45 GiB): <= threshold stays Heap, +1 byte spills to TmpFileMmap.
+        // Exact boundaries on 100 GiB RAM (45% when PLE uses page cache, 75% when O_DIRECT/no PLE).
         assert_eq!(
             select_cold_expert_backing(
                 45 * GIB,
                 Some(100 * GIB),
                 Some(100 * GIB),
+                true,
                 ColdExpertBackingOverride::Auto,
             ),
             (ColdExpertBacking::Heap, "fits_in_ram")
@@ -525,6 +577,27 @@ mod tests {
                 45 * GIB + 1,
                 Some(100 * GIB),
                 Some(100 * GIB),
+                true,
+                ColdExpertBackingOverride::Auto,
+            ),
+            (ColdExpertBacking::TmpFileMmap, "ram_threshold_exceeded")
+        );
+        assert_eq!(
+            select_cold_expert_backing(
+                75 * GIB,
+                Some(100 * GIB),
+                Some(100 * GIB),
+                false,
+                ColdExpertBackingOverride::Auto,
+            ),
+            (ColdExpertBacking::Heap, "fits_in_ram")
+        );
+        assert_eq!(
+            select_cold_expert_backing(
+                75 * GIB + 1,
+                Some(100 * GIB),
+                Some(100 * GIB),
+                false,
                 ColdExpertBackingOverride::Auto,
             ),
             (ColdExpertBacking::TmpFileMmap, "ram_threshold_exceeded")
@@ -534,8 +607,9 @@ mod tests {
         assert_eq!(
             select_cold_expert_backing(
                 58 * GIB,
-                Some(90 * GIB),
+                Some(58 * GIB),
                 Some(60 * GIB),
+                false,
                 ColdExpertBackingOverride::Auto,
             ),
             (ColdExpertBacking::Heap, "insufficient_disk_fallback")
@@ -545,8 +619,9 @@ mod tests {
         assert_eq!(
             select_cold_expert_backing(
                 58 * GIB,
-                Some(90 * GIB),
+                Some(58 * GIB),
                 Some(100 * GIB),
+                false,
                 ColdExpertBackingOverride::ForceHeap,
             ),
             (ColdExpertBacking::Heap, "env_override_heap")
@@ -556,6 +631,7 @@ mod tests {
                 15 * GIB,
                 Some(90 * GIB),
                 Some(100 * GIB),
+                true,
                 ColdExpertBackingOverride::ForceTmpFileMmap,
             ),
             (ColdExpertBacking::TmpFileMmap, "env_override_tmpfile_mmap")
@@ -565,6 +641,7 @@ mod tests {
                 58 * GIB,
                 Some(90 * GIB),
                 Some(50 * GIB),
+                true,
                 ColdExpertBackingOverride::ForceTmpFileMmap,
             ),
             (ColdExpertBacking::Heap, "env_override_insufficient_disk")
@@ -574,6 +651,7 @@ mod tests {
                 0,
                 Some(90 * GIB),
                 Some(100 * GIB),
+                true,
                 ColdExpertBackingOverride::ForceTmpFileMmap,
             ),
             (ColdExpertBacking::Heap, "empty")
