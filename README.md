@@ -12,6 +12,7 @@ Measured live on a single Intel Arc A770 16GB (`16.0 Gbps` GDDR6) + Ryzen 5 7500
 | Model | Quant | Prefill (`pp512`) | Decode (`tg128`) | Peak (Spec / Batch) |
 |---|---|---:|---:|---|
 | `Qwen4-35B-A3B` | `W3_GU_W4_DN` | `1,990 tok/s` | `137.1 tok/s` | `155.8` MTP (Spec-Bench) · `162.5` (`B=4`) |
+| `Qwen3.8-Flash-Next` (180B) | `W3_GU_W4_DN` | `468 tok/s` | `51.1 tok/s` | `53.4` MTP (Spec-Bench) · `-8.2 GiB` RAM vs W4 |
 | `Qwen3.8-Flash-Next` (180B) | `W4A16_G128` | `446 tok/s` | `54.0 tok/s` | `47.2` MTP (Spec-Bench) · `72.3` DFlash2 (code) |
 | `Qwen3.5-35B-A3B` | `W4A16_G128` | `1,200 tok/s` | `143.2 tok/s` | `130.5` Pure (Spec-Bench) |
 | `Qwen3-Coder-30B-A3B` | `W4A16_G128` | `1,493 tok/s` | `142.5 tok/s` | `140.9` Pure (Spec-Bench) |

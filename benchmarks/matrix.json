@@ -57,6 +57,14 @@
       "vram_cap_gb": 15.375,
       "strategies": ["pure", "mtp", "dflash2"]
     },
+    "qwen3.8-flash-next-w3guw4dn": {
+      "display_name": "Qwen3.8-Flash-Next (180B W3/W4)",
+      "quant": "W3_GU_W4_DN",
+      "hf_repo": "fdkevin/Qwen3.8-Flash-Next-W3GuW4Dn-AutoRound",
+      "max_ctx": 32768,
+      "vram_cap_gb": 15.375,
+      "strategies": ["pure", "mtp", "dflash2"]
+    },
     "qwen3.5-35b-a3b": {
       "display_name": "Qwen3.5-35B-A3B",
       "quant": "W4A16_G128",
