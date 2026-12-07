@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -66,13 +66,13 @@ ureq = { version = "3", default-features = false, features = [
   "rustls-no-provider",
 ] }
 
-xedeek-core = { version = "0.1.0", path = "crates/xedeek-core" }
-xedeek-cpu-moe = { version = "0.1.0", path = "crates/xedeek-cpu-moe" }
-xedeek-engine = { version = "0.1.0", path = "crates/xedeek-engine" }
-xedeek-hf = { version = "0.1.0", path = "crates/xedeek-hf" }
-xedeek-l0 = { version = "0.1.0", path = "crates/xedeek-l0" }
-xedeek-runtime = { version = "0.1.0", path = "crates/xedeek-runtime" }
-xedeek-server = { version = "0.1.0", path = "crates/xedeek-server" }
+xedeek-core = { version = "0.1.1", path = "crates/xedeek-core" }
+xedeek-cpu-moe = { version = "0.1.1", path = "crates/xedeek-cpu-moe" }
+xedeek-engine = { version = "0.1.1", path = "crates/xedeek-engine" }
+xedeek-hf = { version = "0.1.1", path = "crates/xedeek-hf" }
+xedeek-l0 = { version = "0.1.1", path = "crates/xedeek-l0" }
+xedeek-runtime = { version = "0.1.1", path = "crates/xedeek-runtime" }
+xedeek-server = { version = "0.1.1", path = "crates/xedeek-server" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

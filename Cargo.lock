@@ -3276,7 +3276,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "xedeek-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3307,7 +3307,7 @@ dependencies = [
 
 [[package]]
 name = "xedeek-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "half",
  "proptest",
@@ -3320,7 +3320,7 @@ dependencies = [
 
 [[package]]
 name = "xedeek-cpu-moe"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "half",
  "libc",
@@ -3331,7 +3331,7 @@ dependencies = [
 
 [[package]]
 name = "xedeek-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytemuck",
@@ -3358,7 +3358,7 @@ dependencies = [
 
 [[package]]
 name = "xedeek-hf"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "faer",
@@ -3380,7 +3380,7 @@ dependencies = [
 
 [[package]]
 name = "xedeek-l0"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "half",
  "hex",
@@ -3395,7 +3395,7 @@ dependencies = [
 
 [[package]]
 name = "xedeek-runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "llguidance",
@@ -3417,7 +3417,7 @@ dependencies = [
 
 [[package]]
 name = "xedeek-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "axum",
