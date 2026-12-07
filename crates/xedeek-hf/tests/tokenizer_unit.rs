@@ -843,3 +843,78 @@ fn mistral_tokenizer_detection_from_tokens_and_sibling_config_and_chat_template(
     let flush = parser.flush();
     assert_eq!(format!("{}{}", out.content, flush.content), "hello world");
 }
+
+#[test]
+fn tokenizer_clears_baked_in_truncation_and_padding() {
+    let mut j = make_synthetic_tokenizer_json();
+    j["truncation"] = json!({
+        "direction": "Right",
+        "max_length": 2048,
+        "strategy": "LongestFirst",
+        "stride": 0
+    });
+    j["padding"] = json!({
+        "strategy": { "Fixed": 16 },
+        "direction": "Right",
+        "pad_to_multiple_of": null,
+        "pad_id": 0,
+        "pad_type_id": 0,
+        "pad_token": "<|endoftext|>"
+    });
+
+    let tok = BpeTokenizer::from_json_value(j).unwrap();
+    // >2048-token prompt must NOT be silently truncated to 2048.
+    let long_input = "hi ".repeat(2500);
+    let long_ids = tok.encode(&long_input).unwrap();
+    assert!(long_ids.len() > 2048);
+
+    // Short prompt must NOT be padded to 16.
+    let short_ids = tok.encode("hi").unwrap();
+    assert!(short_ids.len() < 16);
+}
+
+#[test]
+fn qwen3_instruct_strips_untrained_think_added_tokens_while_thinking_preserves_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let tok_path = dir.path().join("tokenizer.json");
+    // `make_synthetic_tokenizer_json()` defines `<think>` = 303 and `</think>` = 304.
+    std::fs::write(
+        &tok_path,
+        serde_json::to_string(&make_synthetic_tokenizer_json()).unwrap(),
+    )
+    .unwrap();
+
+    // Non-thinking Instruct template (no `enable_thinking` and no `<think>`):
+    // must strip untrained atomic `<think>`/`</think>` IDs while preserving vocab_size.
+    std::fs::write(
+        dir.path().join("chat_template.jinja"),
+        "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}{%- endif %}",
+    )
+    .unwrap();
+    let tok_inst = BpeTokenizer::from_file(&tok_path).unwrap();
+    assert_eq!(
+        tok_inst.chat_template_style(),
+        ChatTemplateStyle::Qwen3Instruct
+    );
+    assert_eq!(tok_inst.vocab_size(), 305);
+    let inst_ids = tok_inst.encode("<think>hi</think>").unwrap();
+    assert!(!inst_ids.contains(&303));
+    assert!(!inst_ids.contains(&304));
+    assert_eq!(
+        tok_inst.decode(&inst_ids, true).unwrap(),
+        "<think>hi</think>"
+    );
+
+    // Hybrid-thinking template (contains `enable_thinking`):
+    // must keep atomic `<think>`/`</think>` token IDs intact.
+    std::fs::write(
+        dir.path().join("chat_template.jinja"),
+        "{%- if enable_thinking is defined and enable_thinking is false %}<think>\\n\\n</think>\\n\\n{%- endif %}",
+    )
+    .unwrap();
+    let tok_think = BpeTokenizer::from_file(&tok_path).unwrap();
+    assert_eq!(tok_think.chat_template_style(), ChatTemplateStyle::Qwen3);
+    let think_ids = tok_think.encode("<think>hi</think>").unwrap();
+    assert!(think_ids.contains(&303));
+    assert!(think_ids.contains(&304));
+}

@@ -179,10 +179,18 @@ pub(crate) fn detect_eos_id(val: &Value) -> i32 {
         .map_or(-1, |id| id as i32)
 }
 
-pub(crate) fn normalize_minimal_tokenizer_json(val: &mut Value, mode: PreTokenizerMode) {
+pub(crate) fn normalize_minimal_tokenizer_json(
+    val: &mut Value,
+    mode: PreTokenizerMode,
+    strip_unused_think_tokens: bool,
+) {
     let Some(root) = val.as_object_mut() else {
         return;
     };
+    // Always clear baked-in calibration truncation/padding (e.g. AutoRound `max_length: 2048`):
+    // sequence length enforcement belongs strictly to the engine's `max_ctx` check.
+    root.insert("truncation".into(), Value::Null);
+    root.insert("padding".into(), Value::Null);
     let has_pre = root.get("pre_tokenizer").is_some_and(|v| !v.is_null());
     if !has_pre {
         let regex = match mode {
@@ -235,6 +243,17 @@ pub(crate) fn normalize_minimal_tokenizer_json(val: &mut Value, mode: PreTokeniz
 
     let mut added_to_vocab: Vec<(String, i64)> = Vec::new();
     if let Some(added) = root.get_mut("added_tokens").and_then(Value::as_array_mut) {
+        if strip_unused_think_tokens {
+            // Non-thinking Instruct checkpoints (e.g. Qwen3-Coder-30B-A3B-Instruct) often inherit
+            // untrained `<think>`/`</think>` placeholder IDs from the base tokenizer; drop them
+            // from `added_tokens` so literal `<think>` text encodes with trained BPE subwords.
+            added.retain(|item| {
+                !matches!(
+                    item.get("content").and_then(Value::as_str),
+                    Some("<think>" | "</think>")
+                )
+            });
+        }
         for item in added.iter_mut() {
             if let Some(obj) = item.as_object_mut() {
                 obj.entry("single_word").or_insert(Value::Bool(false));
