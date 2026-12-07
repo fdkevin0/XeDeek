@@ -82,10 +82,12 @@ Optional developer scripts under `tools/` are never required to pull, benchmark,
     --batch-size 2 --gradient-accumulate-steps 4 --iters 200 --nsamples 128 --seqlen 2048
   ```
 
-- **External Eval Wrappers (`aiperf` & `lm-evaluation-harness`)**:
+- **Declarative Matrix & External Eval Wrappers (`tools/bench.py` & `lm-evaluation-harness`)**:
 
   ```bash
-  uv run --frozen python tools/bench.py --model qwen4-35b-a3b --suites a1,a4,b,qualify
+  uv run --frozen python tools/bench.py run --model qwen4-35b-a3b --host a770-7500f --layer all
+  uv run --frozen python tools/bench.py render --write
+  uv run --frozen python tools/bench.py check
   uv run --frozen python tools/run_lm_eval.py \
     --base-url http://127.0.0.1:8080/v1/chat/completions --model qwen4-35b-a3b --tasks gsm8k --limit 100
   ```

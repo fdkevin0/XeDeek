@@ -1,493 +1,264 @@
 #!/usr/bin/env python3
-"""Unified XeDeek performance & correctness benchmark runner powered by `aiperf`.
-
-Merges Tier A (Synthetic Random Floor B=1 / B=4 / Long-ISL), Tier B (Random
-Multi-Turn Conversation), and optional native `xedeek qualify` correctness gates
-into a single command with both a visual terminal report and structured JSON
-output for LLM-assisted optimization decisions.
-"""
+"""Declarative, drift-proof 3-layer XeDeek benchmark orchestrator, renderer, and CI gate."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
-SUITE_DEFAULTS: dict[str, dict[str, Any]] = {
-    "a1": {
-        "label": "Tier A: Random B=1",
-        "tier": "A",
-        "concurrency": 1,
-        "isl": 512,
-        "osl": 256,
-        "request_count": 8,
-        "warmup": 2,
-        "multi_turn": False,
-    },
-    "a4": {
-        "label": "Tier A: Random B=4",
-        "tier": "A",
-        "concurrency": 4,
-        "isl": 512,
-        "osl": 256,
-        "request_count": 16,
-        "warmup": 4,
-        "multi_turn": False,
-    },
-    "a1_long": {
-        "label": "Tier A: Random 4K B=1",
-        "tier": "A",
-        "concurrency": 1,
-        "isl": 4096,
-        "osl": 256,
-        "request_count": 4,
-        "warmup": 1,
-        "multi_turn": False,
-    },
-    "b": {
-        "label": "Tier B: Multi-Turn B=4",
-        "tier": "B",
-        "concurrency": 4,
-        "isl": 256,
-        "osl": 256,
-        "shared_sys": 512,
-        "num_sessions": 8,
-        "turns_mean": 4,
-        "multi_turn": True,
-    },
+MATRIX_REL_PATH = Path("benchmarks/matrix.json")
+RESULTS_REL_DIR = Path("benchmarks/results")
+BENCHMARKS_DOC_REL_PATH = Path("docs/BENCHMARKS.md")
+MARKER_START = "<!-- BENCHMARK_MATRIX:START -->"
+MARKER_END = "<!-- BENCHMARK_MATRIX:END -->"
+PROTOCOL_KEYS = ("layer1_hardware", "layer2_serving", "layer3_qualify")
+VALID_STRATEGIES = ("pure", "mtp", "dflash", "dflash2", "dspark")
+STRATEGY_LABELS = {
+    "pure": "Pure",
+    "mtp": "Embedded MTP",
+    "dflash": "DFlash",
+    "dflash2": "DFlash2",
+    "dspark": "DSpark",
 }
+
+CommandRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
 
 
 def find_repo_root() -> Path:
     here = Path(__file__).resolve()
-    for p in (here.parent, *here.parents):
-        if (p / "Cargo.toml").is_file() and (p / "tools").is_dir():
-            return p
-    return Path.cwd()
+    return next(
+        (p for p in (here.parent, *here.parents) if (p / "Cargo.toml").is_file()), Path.cwd()
+    )
 
 
-def xdg_config_dir(env: Mapping[str, str] | None = None) -> Path:
-    src = os.environ if env is None else env
-    xdg = src.get("XDG_CONFIG_HOME", "").strip()
-    base = Path(xdg) if xdg and Path(xdg).is_absolute() else Path.home() / ".config"
-    return base / "xedeek"
+def load_json(path: Path) -> dict[str, Any]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object in {path}")
+    return data
 
 
-def xdg_models_dir(env: Mapping[str, str] | None = None) -> Path:
-    src = os.environ if env is None else env
-    xdg = src.get("XDG_DATA_HOME", "").strip()
-    base = Path(xdg) if xdg and Path(xdg).is_absolute() else Path.home() / ".local" / "share"
-    return base / "xedeek" / "models"
+def compute_protocol_sha256(matrix: Mapping[str, Any]) -> str:
+    """Hash strictly the 3 protocol blocks (`layer1_hardware`, `layer2_serving`, `layer3_qualify`)."""
+    proto = matrix.get("protocol")
+    if not isinstance(proto, Mapping):
+        raise ValueError("matrix.json missing `protocol` object")
+    canonical = json.dumps(
+        {k: proto[k] for k in PROTOCOL_KEYS},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def resolve_tokenizer_dir(
-    repo_root: Path,
-    models_config: Path | None,
-    daemon_config: Path | None,
-    model: str,
-    explicit: str | None,
-    *,
-    env: Mapping[str, str] | None = None,
-) -> Path:
-    if explicit:
-        p = Path(explicit)
-        return p.parent if p.is_file() else p
-    src = os.environ if env is None else env
-    cfg_dir = xdg_config_dir(src)
-    models_path = models_config or (cfg_dir / "models.json")
-    daemon_path = daemon_config or (cfg_dir / "daemon.json")
-    env_models_dir = src.get("XEDEEK_MODELS_DIR", "").strip()
-    if env_models_dir:
-        models_dir = Path(env_models_dir)
+def _is_int(v: Any) -> TypeGuard[int]:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_num(v: Any) -> TypeGuard[int | float]:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def validate_matrix(matrix: Mapping[str, Any]) -> list[str]:
+    """Validate `benchmarks/matrix.json` schema and locked protocol invariants."""
+    errors: list[str] = []
+    if matrix.get("schema_version") != 1:
+        errors.append(f"matrix schema_version must be 1, got {matrix.get('schema_version')!r}")
+    proto = matrix.get("protocol")
+    if not isinstance(proto, Mapping):
+        return [*errors, "matrix missing `protocol` object"]
+
+    l1 = proto.get("layer1_hardware")
+    if not isinstance(l1, Mapping):
+        errors.append("protocol missing `layer1_hardware`")
     else:
-        models_dir = xdg_models_dir(src)
-        if daemon_path.is_file():
-            dcfg = json.loads(daemon_path.read_text(encoding="utf-8"))
-            raw_dir = dcfg.get("models_dir", "")
-            if raw_dir:
-                p = Path(raw_dir)
-                models_dir = p if p.is_absolute() else (daemon_path.parent / p).resolve()
-    if models_path.is_file():
-        reg = json.loads(models_path.read_text(encoding="utf-8"))
-        entry = reg.get(model, {}) if isinstance(reg, dict) else {}
-        if isinstance(entry, dict):
-            target_rel = entry.get("tokenizer") or entry.get("model")
-            if target_rel:
-                tok_path = Path(target_rel)
-                if not tok_path.is_absolute():
-                    tok_path = models_dir / tok_path
-                return tok_path.parent if tok_path.is_file() else tok_path
-    fallback = (models_dir / model).resolve()
-    return fallback if fallback.is_dir() else (repo_root / "models" / model).resolve()
+        checks = [
+            (l1.get("tool") == "xedeek bench", "layer1_hardware.tool must be 'xedeek bench'"),
+            (
+                l1.get("spec_enabled") is False,
+                "layer1_hardware.spec_enabled must be false (Pure hardware roofline)",
+            ),
+            (
+                isinstance(l1.get("pp"), list)
+                and bool(l1["pp"])
+                and all(_is_int(x) and x > 0 for x in l1["pp"]),
+                "layer1_hardware.pp must be a non-empty list of positive integers",
+            ),
+            (_is_int(l1.get("tg")) and l1["tg"] > 0, "layer1_hardware.tg must be > 0"),
+            (
+                isinstance(l1.get("depth"), list)
+                and bool(l1["depth"])
+                and all(_is_int(x) and x >= 0 for x in l1["depth"]),
+                "layer1_hardware.depth must be a non-empty list of non-negative integers",
+            ),
+            (
+                _is_int(l1.get("warmup")) and l1["warmup"] >= 0,
+                "layer1_hardware.warmup must be >= 0",
+            ),
+            (
+                _is_int(l1.get("repetitions")) and l1["repetitions"] >= 1,
+                "layer1_hardware.repetitions must be >= 1",
+            ),
+            (l1.get("cache_mode") in ("cold", "warm"), "layer1_hardware.cache_mode invalid"),
+        ]
+        errors.extend(msg for ok, msg in checks if not ok)
+
+    l2 = proto.get("layer2_serving")
+    if not isinstance(l2, Mapping):
+        errors.append("protocol missing `layer2_serving`")
+    else:
+        checks = [
+            (l2.get("tool") == "aiperf", "layer2_serving.tool must be 'aiperf'"),
+            (
+                isinstance(l2.get("public_dataset"), str) and bool(l2["public_dataset"].strip()),
+                "layer2_serving.public_dataset must be non-empty",
+            ),
+            (
+                l2.get("endpoint_type") in ("chat", "completions"),
+                "layer2_serving.endpoint_type invalid",
+            ),
+            (isinstance(l2.get("streaming"), bool), "layer2_serving.streaming must be boolean"),
+            (
+                isinstance(l2.get("tokenizer"), str) and bool(l2["tokenizer"].strip()),
+                "layer2_serving.tokenizer must be non-empty",
+            ),
+            (
+                isinstance(l2.get("use_server_token_count"), bool),
+                "layer2_serving.use_server_token_count must be boolean",
+            ),
+            (_is_num(l2.get("temperature")) and l2["temperature"] >= 0.0, "temperature >= 0"),
+            (_is_int(l2.get("max_tokens")) and l2["max_tokens"] >= 1, "max_tokens >= 1"),
+            (
+                _is_int(l2.get("warmup_requests")) and l2["warmup_requests"] >= 0,
+                "warmup_requests >= 0",
+            ),
+            (_is_int(l2.get("requests")) and l2["requests"] >= 1, "requests >= 1"),
+            (_is_int(l2.get("concurrency")) and l2["concurrency"] >= 1, "concurrency >= 1"),
+            (_is_int(l2.get("seed")), "seed must be an integer"),
+        ]
+        errors.extend(msg for ok, msg in checks if not ok)
+
+    l3 = proto.get("layer3_qualify")
+    if not isinstance(l3, Mapping):
+        errors.append("protocol missing `layer3_qualify`")
+    else:
+        if l3.get("tool") != "xedeek qualify":
+            errors.append("layer3_qualify.tool must be 'xedeek qualify'")
+        if not (_is_int(l3.get("needle_ctx")) and l3["needle_ctx"] > 0):
+            errors.append("layer3_qualify.needle_ctx must be > 0")
+        gates = l3.get("gates")
+        if not (isinstance(gates, list) and gates and all(isinstance(g, str) and g for g in gates)):
+            errors.append("layer3_qualify.gates must be a non-empty list of strings")
+
+    models = matrix.get("models")
+    if not isinstance(models, Mapping) or not models:
+        return [*errors, "matrix missing non-empty `models` mapping"]
+    for model_id, spec in models.items():
+        if not isinstance(spec, Mapping):
+            errors.append(f"models[{model_id!r}] must be an object")
+            continue
+        for field in ("display_name", "quant", "hf_repo"):
+            if not (isinstance(spec.get(field), str) and spec[field].strip()):
+                errors.append(f"models[{model_id!r}].{field} must be non-empty")
+        if not (_is_int(spec.get("max_ctx")) and spec["max_ctx"] > 0):
+            errors.append(f"models[{model_id!r}].max_ctx must be > 0")
+        if not (_is_num(spec.get("vram_cap_gb")) and spec["vram_cap_gb"] > 0.0):
+            errors.append(f"models[{model_id!r}].vram_cap_gb must be > 0")
+        strategies = spec.get("strategies")
+        if not (
+            isinstance(strategies, list)
+            and strategies
+            and strategies[0] == "pure"
+            and len(set(strategies)) == len(strategies)
+            and all(s in VALID_STRATEGIES for s in strategies)
+        ):
+            errors.append(
+                f"models[{model_id!r}].strategies must be unique values in {VALID_STRATEGIES} starting with 'pure'"
+            )
+    return errors
 
 
-def prepare_disposable_daemon_config(
-    src_cfg: Mapping[str, Any],
+def validate_ledger(
+    ledger: Mapping[str, Any],
+    matrix: Mapping[str, Any],
+    expected_sha: str,
     *,
-    src_daemon_dir: Path,
-    port: int,
-    socket_path: Path,
-    model_name: str,
-    max_batch_size: int,
-    moe_cpu_threads: int,
-) -> dict[str, Any]:
-    """Build an isolated disposable `daemon.json`, absolutizing any relative `models_dir`."""
-    dcfg = dict(src_cfg)
-    raw_dir = dcfg.get("models_dir", "")
-    if isinstance(raw_dir, str) and raw_dir.strip():
-        p = Path(raw_dir)
-        if not p.is_absolute():
-            dcfg["models_dir"] = str((src_daemon_dir / p).resolve())
-    dcfg.update(
-        {
-            "host": "127.0.0.1",
-            "port": port,
-            "socket_path": str(socket_path),
-            "default_model": model_name,
-            "max_batch_size": max_batch_size,
-            "moe_cpu_threads": moe_cpu_threads,
-        }
-    )
-    return dcfg
-
-
-def _tail_log(log_path: Path | None, max_chars: int = 2000) -> str:
-    if log_path is None or not log_path.is_file():
-        return ""
-    try:
-        content = log_path.read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
-        return ""
-    if not content:
-        return ""
-    tail = content[-max_chars:]
-    return f"\n--- {log_path.name} (tail) ---\n{tail}"
-
-
-def wait_ready(
-    base_url: str,
-    timeout_s: float = 120.0,
-    *,
-    proc: subprocess.Popen[str] | None = None,
-    log_path: Path | None = None,
-) -> None:
-    deadline = time.monotonic() + timeout_s
-    url = _validate_http_url(f"{base_url.rstrip('/')}/ready")
-    while time.monotonic() < deadline:
-        if proc is not None:
-            rc = proc.poll()
-            if rc is not None:
-                raise RuntimeError(
-                    f"Disposable XeDeek daemon exited early with code {rc} before {url} became ready."
-                    f"{_tail_log(log_path)}"
-                )
-        try:
-            with urllib.request.urlopen(url, timeout=2.0) as resp:
-                if resp.status == 200:
-                    return
-        except Exception:
-            pass
-        time.sleep(0.5)
-    raise RuntimeError(
-        f"Server did not become ready at {url} within {timeout_s:.0f}s{_tail_log(log_path)}"
-    )
-
-
-def _validate_http_url(url: str) -> str:
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError(f"Unsupported URL (expected http:// or https://): {url}")
-    return url
-
-
-def fetch_server_metrics(
-    base_url: str,
-    *,
-    api_key: str | None = None,
-    timeout_s: float = 5.0,
-) -> dict[str, Any]:
-    """Query `GET /api/metrics` JSON from a live XeDeek server (spawned or `--url` attached)."""
-    url = _validate_http_url(f"{base_url.rstrip('/')}/api/metrics")
-    headers = {"Accept": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    req = urllib.request.Request(url, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            if resp.status != 200:
-                print(
-                    f"[xedeek-benchmark] Warning: GET {url} returned HTTP {resp.status}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                return {}
-            payload = json.loads(resp.read().decode("utf-8"))
-            return payload if isinstance(payload, dict) else {}
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
-        print(
-            f"[xedeek-benchmark] Warning: failed to fetch {url}: {exc}",
-            file=sys.stderr,
-            flush=True,
-        )
-        return {}
-
-
-def _bytes_to_mib(val: Any) -> float | None:
-    if isinstance(val, (int, float)) and val >= 0:
-        return round(float(val) / (1024.0 * 1024.0), 1)
-    return None
-
-
-def _bytes_to_gib(val: Any) -> float | None:
-    if isinstance(val, (int, float)) and val >= 0:
-        return round(float(val) / (1024.0 * 1024.0 * 1024.0), 3)
-    return None
-
-
-def _as_dict(val: Any) -> dict[str, Any]:
-    return val if isinstance(val, dict) else {}
-
-
-def extract_server_provenance(
-    metrics: dict[str, Any],
-    *,
-    qualify_result: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Extract normalized runtime, hardware, and speculative provenance from `/api/metrics`."""
-    if not metrics and not qualify_result:
-        return {}
-
-    runtime = _as_dict(metrics.get("runtime"))
-    hardware = _as_dict(metrics.get("hardware"))
-    spec = _as_dict(metrics.get("speculative"))
-    last = _as_dict(metrics.get("last"))
-
-    info: dict[str, Any] = {}
-    if runtime:
-        if runtime.get("model_name"):
-            info["model_name"] = str(runtime["model_name"])
-        if runtime.get("moe_quant"):
-            info["moe_quant"] = str(runtime["moe_quant"])
-        if runtime.get("max_ctx") is not None:
-            info["max_ctx"] = int(runtime["max_ctx"])
-        if runtime.get("hot_cap") is not None:
-            info["hot_cap"] = int(runtime["hot_cap"])
-        if runtime.get("num_experts") is not None:
-            info["num_experts"] = int(runtime["num_experts"])
-        if runtime.get("dflash2_enabled") is not None:
-            info["spec"] = bool(runtime["dflash2_enabled"])
-        vram_used_mib = _bytes_to_mib(runtime.get("vram_used_bytes"))
-        if vram_used_mib is not None:
-            info["vram_used_mib"] = vram_used_mib
-        vram_cap_mib = _bytes_to_mib(runtime.get("vram_cap_bytes"))
-        if vram_cap_mib is not None:
-            info["vram_cap_mib"] = vram_cap_mib
-
-    hw_out: dict[str, Any] = {}
-    drm_vram_gib = _bytes_to_gib(hardware.get("gpu_vram_resident_bytes"))
-    if drm_vram_gib is not None:
-        hw_out["drm_vram_gib"] = drm_vram_gib
-    drm_gtt_gib = _bytes_to_gib(hardware.get("gpu_gtt_resident_bytes"))
-    if drm_gtt_gib is not None:
-        hw_out["drm_gtt_gib"] = drm_gtt_gib
-    if hardware.get("drm_gtt_spill_mb") is not None:
-        hw_out["drm_gtt_spill_mb"] = round(float(hardware["drm_gtt_spill_mb"]), 3)
-    if hardware.get("gpu_clock_mhz") is not None:
-        hw_out["gpu_clock_mhz"] = int(hardware["gpu_clock_mhz"])
-    if hardware.get("gpu_temp_pkg_c") is not None:
-        hw_out["gpu_temp_pkg_c"] = round(float(hardware["gpu_temp_pkg_c"]), 2)
-    if qualify_result is not None:
-        if qualify_result.get("peak_drm_vram_gib") is not None:
-            hw_out["peak_drm_vram_gib"] = round(float(qualify_result["peak_drm_vram_gib"]), 3)
-        if qualify_result.get("peak_rss_gib") is not None:
-            hw_out["peak_rss_gib"] = round(float(qualify_result["peak_rss_gib"]), 3)
-    if hw_out:
-        info["hardware"] = hw_out
-
-    spec_out: dict[str, Any] = {}
-    proposed = int(spec.get("proposed_total") or 0)
-    accepted = int(spec.get("accepted_total") or 0)
-    rounds = int(spec.get("verify_rounds_total") or 0)
-    if proposed > 0:
-        spec_out["accept_rate"] = round(accepted / proposed, 4)
-    elif last.get("accept_rate") is not None and float(last["accept_rate"]) > 0.0:
-        spec_out["accept_rate"] = round(float(last["accept_rate"]), 4)
-    if spec.get("tokens_per_step") is not None and float(spec["tokens_per_step"]) > 0.0:
-        spec_out["tokens_per_step"] = round(float(spec["tokens_per_step"]), 2)
-    if spec.get("avg_k") is not None and float(spec["avg_k"]) > 0.0:
-        spec_out["avg_k"] = round(float(spec["avg_k"]), 2)
-    if rounds > 0:
-        spec_out["verify_rounds_total"] = rounds
-    if spec_out:
-        info["speculative"] = spec_out
-
-    return info
-
-
-def extract_stat(d: dict[str, Any], key: str, field: str = "avg") -> float | None:
-    obj = d.get(key)
-    if isinstance(obj, dict) and field in obj and obj[field] is not None:
-        return round(float(obj[field]), 2)
-    return None
-
-
-def parse_aiperf_export(export_path: Path, suite_id: str, spec: dict[str, Any]) -> dict[str, Any]:
-    raw = json.loads(export_path.read_text(encoding="utf-8"))
-    return {
-        "suite": suite_id,
-        "label": spec["label"],
-        "tier": spec["tier"],
-        "concurrency": spec["concurrency"],
-        "isl_avg": extract_stat(raw, "input_sequence_length", "avg"),
-        "osl_avg": extract_stat(raw, "output_sequence_length", "avg"),
-        "completed_requests": int(raw.get("completed_request_count", {}).get("avg", 0) or 0),
-        "error_rate_pct": extract_stat(raw, "request_error_rate", "avg") or 0.0,
-        "ttft_ms": {
-            "p50": extract_stat(raw, "time_to_first_token", "p50"),
-            "p95": extract_stat(raw, "time_to_first_token", "p95"),
-            "avg": extract_stat(raw, "time_to_first_token", "avg"),
-        },
-        "itl_ms": {
-            "p50": extract_stat(raw, "inter_token_latency", "p50"),
-            "p95": extract_stat(raw, "inter_token_latency", "p95"),
-            "avg": extract_stat(raw, "inter_token_latency", "avg"),
-        },
-        "tok_s_per_user": {
-            "p50": extract_stat(raw, "output_token_throughput_per_user", "p50"),
-            "avg": extract_stat(raw, "output_token_throughput_per_user", "avg"),
-        },
-        "tok_s_total": extract_stat(raw, "output_token_throughput", "avg"),
-        "req_s": extract_stat(raw, "request_throughput", "avg"),
-        "prompt_cache_read_pct": extract_stat(raw, "overall_usage_prompt_cache_read_pct", "avg")
-        or 0.0,
-        "duration_s": extract_stat(raw, "benchmark_duration", "avg"),
-    }
-
-
-def build_aiperf_cmd(
-    aiperf_bin: str,
-    model_name: str,
-    base_url: str,
-    tokenizer_dir: Path,
-    spec: dict[str, Any],
-    seed: int,
-    out_dir: Path,
-    *,
-    ignore_eos: bool = True,
-    api_key: str | None = None,
+    expected_host: str | None = None,
+    expected_model: str | None = None,
 ) -> list[str]:
-    """Construct `aiperf profile` argv with fixed-OSL `ignore_eos:true` enforcement."""
-    cmd = [
-        aiperf_bin,
-        "profile",
-        "--model",
-        model_name,
-        "--url",
-        base_url,
-        "--endpoint-type",
-        "chat",
-        "--streaming",
-        "--tokenizer",
-        str(tokenizer_dir),
-        "--isl",
-        str(spec["isl"]),
-        "--osl",
-        str(spec["osl"]),
-        "--concurrency",
-        str(spec["concurrency"]),
-        "--random-seed",
-        str(seed),
-        "--ui-type",
-        "none",
-        "--server-metrics",
-        f"{base_url.rstrip('/')}/metrics",
-        "--artifact-dir",
-        str(out_dir),
-    ]
-    if ignore_eos:
-        cmd += ["--extra-inputs", "ignore_eos:true"]
-    if api_key:
-        cmd += ["--api-key", api_key]
-    if spec["multi_turn"]:
-        cmd += [
-            "--shared-system-prompt-length",
-            str(spec["shared_sys"]),
-            "--num-sessions",
-            str(spec["num_sessions"]),
-            "--session-turns-mean",
-            str(spec["turns_mean"]),
-        ]
-    else:
-        cmd += [
-            "--request-count",
-            str(spec["request_count"]),
-            "--warmup-request-count",
-            str(spec["warmup"]),
-        ]
-    return cmd
+    """Validate a single `benchmarks/results/<host>/<model>.json` ledger."""
+    errors: list[str] = []
+    if ledger.get("schema_version") != 1:
+        errors.append(f"ledger schema_version must be 1, got {ledger.get('schema_version')!r}")
+    model_id = ledger.get("model")
+    models = matrix.get("models", {})
+    if not isinstance(model_id, str) or model_id not in models:
+        errors.append(f"unknown ledger model {model_id!r} (not declared in benchmarks/matrix.json)")
+    elif expected_model is not None and model_id != expected_model:
+        errors.append(f"ledger model {model_id!r} mismatches filename stem {expected_model!r}")
+
+    host = ledger.get("host")
+    if not isinstance(host, str) or not host.strip():
+        errors.append("ledger host must be non-empty")
+    elif expected_host is not None and host != expected_host:
+        errors.append(f"ledger host {host!r} mismatches directory {expected_host!r}")
+
+    for field in ("git_sha", "timestamp_utc"):
+        if not (isinstance(ledger.get(field), str) and ledger[field].strip()):
+            errors.append(f"ledger missing `{field}`")
+    if ledger.get("protocol_sha256") != expected_sha:
+        errors.append(
+            f"protocol_sha256 drift: ledger has {ledger.get('protocol_sha256')!r}, matrix expects {expected_sha!r}"
+        )
+    if not isinstance(ledger.get("hardware"), Mapping):
+        errors.append("ledger missing `hardware` object")
+
+    if "layer2" in ledger:
+        l2 = ledger["layer2"]
+        if not isinstance(l2, Mapping):
+            errors.append("ledger `layer2` must be an object")
+        elif isinstance(model_id, str) and model_id in models:
+            allowed = set(models[model_id]["strategies"])
+            for strategy_name, metrics in l2.items():
+                if strategy_name not in allowed:
+                    errors.append(
+                        f"ledger layer2 strategy {strategy_name!r} not declared for {model_id!r}"
+                    )
+                if not isinstance(metrics, Mapping):
+                    errors.append(f"ledger layer2[{strategy_name!r}] must be an object")
+    if "layer3" in ledger and not (
+        isinstance(ledger["layer3"], Mapping) and isinstance(ledger["layer3"].get("ok"), bool)
+    ):
+        errors.append("ledger `layer3` must be an object with boolean `ok`")
+    return errors
 
 
-def run_aiperf_suite(
-    aiperf_bin: str,
-    model_name: str,
-    base_url: str,
-    tokenizer_dir: Path,
-    suite_id: str,
-    spec: dict[str, Any],
-    seed: int,
-    artifact_root: Path,
-    verbose: bool,
-    *,
-    ignore_eos: bool = True,
-    api_key: str | None = None,
-) -> dict[str, Any]:
-    out_dir = artifact_root / suite_id
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    cmd = build_aiperf_cmd(
-        aiperf_bin=aiperf_bin,
-        model_name=model_name,
-        base_url=base_url,
-        tokenizer_dir=tokenizer_dir,
-        spec=spec,
-        seed=seed,
-        out_dir=out_dir,
-        ignore_eos=ignore_eos,
-        api_key=api_key,
-    )
+def build_subprocess_env(base_env: Mapping[str, str]) -> dict[str, str]:
+    """Strip SOCKS proxy env vars that trigger missing-`socksio` errors in `aiperf`/`httpx`."""
+    return {k: v for k, v in base_env.items() if k not in ("ALL_PROXY", "all_proxy")}
 
-    print(
-        f"[xedeek-benchmark] Running {spec['label']} ({suite_id})...", file=sys.stderr, flush=True
+
+def _default_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        list(cmd), capture_output=True, text=True, check=False, env=build_subprocess_env(os.environ)
     )
-    proc = subprocess.run(
-        cmd,
-        stdout=None if verbose else subprocess.PIPE,
-        stderr=None if verbose else subprocess.STDOUT,
-        text=True,
-        check=False,
-    )
-    export_json = out_dir / "profile_export_aiperf.json"
-    if proc.returncode != 0 or not export_json.is_file():
-        tail = (proc.stdout or "")[-1500:]
-        raise RuntimeError(f"aiperf suite '{suite_id}' failed (rc={proc.returncode}).\n{tail}")
-    return parse_aiperf_export(export_json, suite_id, spec)
 
 
 def resolve_xedeek_binary(repo_root: Path, explicit: str | None = None) -> Path:
-    """Resolve `xedeek` executable via `--xedeek-bin`, `PATH`, or local `target/release/xedeek`."""
     if explicit:
         candidate = Path(explicit).expanduser()
         if candidate.is_file():
@@ -499,24 +270,101 @@ def resolve_xedeek_binary(repo_root: Path, explicit: str | None = None) -> Path:
     release_bin = repo_root / "target" / "release" / "xedeek"
     if release_bin.is_file():
         return release_bin
-    raise FileNotFoundError(
-        f"`xedeek` binary not found in PATH or at {release_bin}; pass --xedeek-bin or build release"
-    )
+    raise FileNotFoundError(f"`xedeek` binary not found in PATH or at {release_bin}")
 
 
-def build_qualify_cmd(
+def build_layer1_cmd(
     xedeek_bin: Path,
+    model_id: str,
+    model_spec: Mapping[str, Any],
+    l1: Mapping[str, Any],
+    json_out: Path,
+) -> list[str]:
+    return [
+        str(xedeek_bin),
+        "bench",
+        model_id,
+        "--pp",
+        ",".join(str(x) for x in l1["pp"]),
+        "--tg",
+        str(l1["tg"]),
+        "--depth",
+        ",".join(str(x) for x in l1["depth"]),
+        "--warmup",
+        str(l1["warmup"]),
+        "--repetitions",
+        str(l1["repetitions"]),
+        "--cache-mode",
+        str(l1["cache_mode"]),
+        "--max-ctx",
+        str(model_spec["max_ctx"]),
+        "--vram-cap-gb",
+        str(model_spec["vram_cap_gb"]),
+        "--format",
+        "json",
+        "--json-out",
+        str(json_out),
+    ]
+
+
+def build_layer2_cmd(
+    aiperf_bin: str,
+    model_id: str,
     base_url: str,
-    model_name: str,
+    l2: Mapping[str, Any],
+    artifact_dir: Path,
     *,
-    needle_ctx: int,
-    prompts_path: Path | None = None,
-    server_pid: int | None = None,
-    memory_cap_gib: float | None = None,
-    timeout_s: float | None = None,
+    tokenizer: str | None = None,
     api_key: str | None = None,
 ) -> list[str]:
-    """Construct the argv for native `xedeek --json qualify`."""
+    cmd = [
+        aiperf_bin,
+        "profile",
+        "--model",
+        model_id,
+        "--url",
+        base_url.rstrip("/"),
+        "--endpoint-type",
+        str(l2["endpoint_type"]),
+        "--public-dataset",
+        str(l2["public_dataset"]),
+        "--concurrency",
+        str(l2["concurrency"]),
+        "--warmup-request-count",
+        str(l2["warmup_requests"]),
+        "--request-count",
+        str(l2["requests"]),
+        "--random-seed",
+        str(l2["seed"]),
+        "--tokenizer",
+        tokenizer or str(l2.get("tokenizer") or "builtin"),
+        "--extra-inputs",
+        f"temperature:{l2['temperature']}",
+        "--extra-inputs",
+        f"max_tokens:{l2['max_tokens']}",
+        "--ui-type",
+        "none",
+        "--artifact-dir",
+        str(artifact_dir),
+    ]
+    if l2.get("streaming"):
+        cmd.append("--streaming")
+    if l2.get("use_server_token_count"):
+        cmd.append("--use-server-token-count")
+    if api_key:
+        cmd.extend(["--api-key", api_key])
+    return cmd
+
+
+def build_layer3_cmd(
+    xedeek_bin: Path,
+    base_url: str,
+    model_id: str,
+    l3: Mapping[str, Any],
+    *,
+    server_pid: int | None = None,
+    api_key: str | None = None,
+) -> list[str]:
     cmd = [
         str(xedeek_bin),
         "--json",
@@ -524,385 +372,482 @@ def build_qualify_cmd(
         "--base-url",
         base_url.rstrip("/"),
         "--model",
-        model_name,
+        model_id,
         "--needle-ctx",
-        str(needle_ctx),
+        str(l3["needle_ctx"]),
     ]
-    if prompts_path is not None and prompts_path.is_file():
-        cmd.extend(["--prompts", str(prompts_path)])
     if server_pid is not None:
         cmd.extend(["--server-pid", str(server_pid)])
-    if memory_cap_gib is not None:
-        cmd.extend(["--memory-cap-gib", str(memory_cap_gib)])
-    if timeout_s is not None:
-        cmd.extend(["--timeout", str(timeout_s)])
     if api_key:
         cmd.extend(["--api-key", api_key])
     return cmd
 
 
-def parse_qualify_report(raw_json: str) -> dict[str, Any]:
-    """Extract normalized bench summary from `xedeek --json qualify` schema-v2 stdout."""
-    data = json.loads(raw_json)
-    return {
-        "ok": bool(data.get("ok")),
-        "flags": data.get("flags", []),
-        "peak_drm_vram_gib": data.get("peak_drm_vram_gib"),
-        "peak_rss_gib": data.get("peak_rss_gib"),
-        "gates": {k: bool(v.get("passed")) for k, v in data.get("gates", {}).items()},
+def _stat(raw: Mapping[str, Any], key: str, field: str) -> float | None:
+    obj = raw.get(key)
+    return (
+        round(float(obj[field]), 2)
+        if isinstance(obj, Mapping) and obj.get(field) is not None
+        else None
+    )
+
+
+def parse_layer1_report(raw: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "load_s": round(float(raw.get("load_ms", 0.0)) / 1000.0, 2),
+        "prefill_tok_s": {
+            str(p["label"]): round(float(p["prefill_tok_s"]), 2)
+            for p in raw.get("prefill", [])
+            if isinstance(p, Mapping) and "label" in p and "prefill_tok_s" in p
+        },
+        "decode_tok_s": {
+            str(p["label"]): round(float(p["decode_tok_s"]), 2)
+            for p in raw.get("decode", [])
+            if isinstance(p, Mapping) and "label" in p and "decode_tok_s" in p
+        },
     }
+    peak = raw.get("peak_memory")
+    if isinstance(peak, Mapping):
+        if peak.get("peak_drm_vram_gib") is not None:
+            out["peak_vram_gib"] = round(float(peak["peak_drm_vram_gib"]), 2)
+        if peak.get("peak_rss_gib") is not None:
+            out["peak_rss_gib"] = round(float(peak["peak_rss_gib"]), 2)
+    return out
 
 
-def _default_qualify_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(list(cmd), capture_output=True, text=True, check=False)
-
-
-def run_qualify_gate(
-    repo_root: Path,
-    base_url: str,
-    model_name: str,
-    server_pid: int | None,
-    needle_ctx: int,
-    *,
-    xedeek_bin: Path | None = None,
-    memory_cap_gib: float | None = None,
-    timeout_s: float | None = None,
-    api_key: str | None = None,
-    runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]] = _default_qualify_runner,
+def parse_layer2_export(
+    raw: Mapping[str, Any], metrics: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
-    resolved_bin = xedeek_bin or resolve_xedeek_binary(repo_root)
-    prompts_path = repo_root / "bench" / "prompts.json"
-    cmd = build_qualify_cmd(
-        resolved_bin,
-        base_url,
-        model_name,
-        needle_ctx=needle_ctx,
-        prompts_path=prompts_path if prompts_path.is_file() else None,
-        server_pid=server_pid,
-        memory_cap_gib=memory_cap_gib,
-        timeout_s=timeout_s,
-        api_key=api_key,
-    )
-    print(
-        f"[xedeek-benchmark] Running correctness gate ({resolved_bin.name} --json qualify)...",
-        file=sys.stderr,
-        flush=True,
-    )
-    proc = runner(cmd)
-    stdout = (proc.stdout or "").strip()
-    if not stdout:
-        stderr_tail = (proc.stderr or "")[-1000:]
-        raise RuntimeError(
-            f"`xedeek --json qualify` produced empty stdout (rc={proc.returncode}).\n{stderr_tail}"
-        )
-    return parse_qualify_report(stdout)
+    out: dict[str, Any] = {
+        "ttft_p50_ms": _stat(raw, "time_to_first_token", "p50"),
+        "ttft_mean_ms": _stat(raw, "time_to_first_token", "avg"),
+        "itl_p50_ms": _stat(raw, "inter_token_latency", "p50"),
+        "tok_s_per_user_p50": _stat(raw, "output_token_throughput_per_user", "p50"),
+        "tok_s_per_user_mean": _stat(raw, "output_token_throughput_per_user", "avg"),
+        "tok_s_total": _stat(raw, "output_token_throughput", "avg"),
+        "completed_requests": int(_stat(raw, "completed_request_count", "avg") or 0),
+        "error_rate_pct": _stat(raw, "request_error_rate", "avg") or 0.0,
+    }
+    if isinstance(metrics, Mapping):
+        spec = metrics.get("speculative")
+        if isinstance(spec, Mapping):
+            proposed = int(spec.get("proposed_total") or 0)
+            if proposed > 0:
+                out["accept_rate"] = round(int(spec.get("accepted_total") or 0) / proposed, 4)
+            if _is_num(spec.get("tokens_per_step")) and float(spec["tokens_per_step"]) > 0.0:
+                out["tokens_per_step"] = round(float(spec["tokens_per_step"]), 2)
+        hw = metrics.get("hardware")
+        if isinstance(hw, Mapping) and hw.get("gpu_vram_resident_bytes") is not None:
+            out["vram_gib"] = round(float(hw["gpu_vram_resident_bytes"]) / (1024.0**3), 2)
+    return out
 
 
-def render_bar(val: float, max_val: float, width: int = 28) -> str:
-    if max_val <= 0 or val <= 0:
-        return " " * width
-    filled = round((val / max_val) * width)
-    filled = max(1, min(width, filled))
-    return "█" * filled + "░" * (width - filled)
-
-
-def format_num(val: float | None, fmt: str = ".1f") -> str:
-    return "-" if val is None else format(val, fmt)
-
-
-def render_visual_report(report: dict[str, Any]) -> str:
-    lines: list[str] = []
-    srv = report.get("server", {})
-    meta = report.get("meta", {})
-    lines.append("=" * 98)
-    lines.append(
-        f"  XeDeek Standardized Benchmark Report  |  Model: {meta['model']}  |  {meta['timestamp_utc']}"
-    )
-    if srv:
-        lines.append(
-            f"  Engine: quant={srv.get('moe_quant', '?')}  hot_cap={srv.get('hot_cap', '?')}  "
-            f"vram={srv.get('vram_used_mib', '?')} MiB  max_ctx={srv.get('max_ctx', '?')}  "
-            f"spec={srv.get('spec', '?')}"
-        )
-        hw = srv.get("hardware", {})
-        spec_stats = srv.get("speculative", {})
-        extras: list[str] = []
-        if hw.get("peak_drm_vram_gib") is not None:
-            extras.append(f"peak_vram={hw['peak_drm_vram_gib']:.2f} GiB")
-        elif hw.get("drm_vram_gib") is not None:
-            extras.append(f"drm_vram={hw['drm_vram_gib']:.2f} GiB")
-        if hw.get("drm_gtt_gib") is not None:
-            extras.append(f"drm_gtt={hw['drm_gtt_gib']:.2f} GiB")
-        if spec_stats.get("accept_rate") is not None:
-            extras.append(f"spec_alpha={spec_stats['accept_rate']:.3f}")
-        if spec_stats.get("tokens_per_step") is not None:
-            extras.append(f"tok/step={spec_stats['tokens_per_step']:.2f}")
-        if extras:
-            lines.append("  Telemetry: " + "  ".join(extras))
-    lines.append("=" * 98)
-
-    header = (
-        f"{'Suite':<24} {'B':>2} {'ISL/OSL':>9} {'TTFT p50/p95(ms)':>18} "
-        f"{'ITL p50/p95(ms)':>16} {'User t/s':>9} {'Tot t/s':>9} {'Cache%':>7}"
-    )
-    lines.append(header)
-    lines.append("-" * 98)
-
-    suites = report.get("suites", [])
-    for s in suites:
-        isl_osl = f"{round(s['isl_avg'] or 0)}/{round(s['osl_avg'] or 0)}"
-        ttft = f"{format_num(s['ttft_ms']['p50'])}/{format_num(s['ttft_ms']['p95'])}"
-        itl = f"{format_num(s['itl_ms']['p50'], '.2f')}/{format_num(s['itl_ms']['p95'], '.2f')}"
-        lines.append(
-            f"{s['label']:<24} {s['concurrency']:>2} {isl_osl:>9} {ttft:>18} "
-            f"{itl:>16} {format_num(s['tok_s_per_user']['p50']):>9} "
-            f"{format_num(s['tok_s_total']):>9} {format_num(s['prompt_cache_read_pct']):>6}%"
-        )
-
-    if suites:
-        lines.append("")
-        lines.append("Throughput Comparison (Aggregate Output tok/s vs Per-User p50 tok/s):")
-        max_tot = max((s["tok_s_total"] or 0.0) for s in suites)
-        for s in suites:
-            tot = s["tok_s_total"] or 0.0
-            usr = s["tok_s_per_user"]["p50"] or 0.0
-            bar = render_bar(tot, max_tot, width=32)
-            lines.append(f"  {s['label']:<24} {bar}  {tot:6.1f} tot | {usr:5.1f} /user")
-
-    qual = report.get("qualify")
-    if qual is not None:
-        lines.append("")
-        gate_str = "  ".join(
-            f"{k}:{'PASS' if v else 'FAIL'}" for k, v in qual.get("gates", {}).items()
-        )
-        lines.append(f"Correctness Gate (xedeek qualify): ok={qual.get('ok')}  [{gate_str}]")
-
-    lines.append("=" * 98)
-    return "\n".join(lines)
-
-
-def main() -> int:
-    ap = argparse.ArgumentParser(description="Unified XeDeek aiperf + qualify benchmark runner")
-    ap.add_argument("--model", default="qwen4-35b-a3b", help="Registered model ID in models.json")
-    ap.add_argument(
-        "--daemon-config",
-        default=None,
-        help="Path to daemon.json (default: $XDG_CONFIG_HOME/xedeek/daemon.json)",
-    )
-    ap.add_argument(
-        "--models-config",
-        default=None,
-        help="Path to models.json (default: $XDG_CONFIG_HOME/xedeek/models.json)",
-    )
-    ap.add_argument(
-        "--url",
-        default=None,
-        help="Attach to existing daemon URL (e.g. http://127.0.0.1:8080) instead of launching a disposable daemon",
-    )
-    ap.add_argument(
-        "--xedeek-bin",
-        default=None,
-        help="Path to `xedeek` executable (default: PATH, then target/release/xedeek)",
-    )
-    ap.add_argument(
-        "--port",
-        type=int,
-        default=18080,
-        help="Port for auto-launched disposable `xedeek daemon run`",
-    )
-    ap.add_argument(
-        "--tokenizer",
-        default=None,
-        help="Local tokenizer directory (auto-resolved from models.json)",
-    )
-    ap.add_argument(
-        "--suites", default="a1,a4,b", help="Comma-separated suites: a1,a4,a1_long,b,qualify"
-    )
-    ap.add_argument(
-        "--max-batch-size", type=int, default=4, help="Daemon max_batch_size when auto-launching"
-    )
-    ap.add_argument(
-        "--max-ctx", type=int, default=16384, help="Model max_ctx override when auto-launching"
-    )
-    ap.add_argument(
-        "--moe-cpu-threads", type=int, default=6, help="Daemon moe_cpu_threads when auto-launching"
-    )
-    ap.add_argument(
-        "--l2-cache-mb",
-        type=int,
-        default=1024,
-        help="Model l2_cache_mb override when auto-launching",
-    )
-    ap.add_argument("--random-seed", type=int, default=42, help="Deterministic seed for aiperf")
-    ap.add_argument(
-        "--no-ignore-eos",
-        action="store_true",
-        help="Disable passing ignore_eos:true to aiperf (allows early EOS)",
-    )
-    ap.add_argument("--api-key", default=None, help="Optional Bearer API key for server requests")
-    ap.add_argument("--json-out", default=None, help="Write structured JSON report to this path")
-    ap.add_argument(
-        "--json-only", action="store_true", help="Print only JSON to stdout (no visual table)"
-    )
-    ap.add_argument("--artifact-dir", default=None, help="Directory for raw aiperf artifacts")
-    ap.add_argument("--verbose", action="store_true", help="Stream raw aiperf output")
-    args = ap.parse_args()
-
-    repo_root = find_repo_root()
-    aiperf_bin = shutil.which("aiperf")
-    if not aiperf_bin:
-        print(
-            "ERROR: `aiperf` not found in PATH. Install via: uv tool install --python 3.12 aiperf",
-            file=sys.stderr,
-        )
-        return 2
-
-    model_name = args.model
-    daemon_cfg_path = Path(args.daemon_config).resolve() if args.daemon_config else None
-    models_cfg_path = Path(args.models_config).resolve() if args.models_config else None
-    tokenizer_dir = resolve_tokenizer_dir(
-        repo_root, models_cfg_path, daemon_cfg_path, model_name, args.tokenizer
-    )
-    if not tokenizer_dir.is_dir():
-        print(f"ERROR: tokenizer directory not found: {tokenizer_dir}", file=sys.stderr)
-        return 2
-
-    requested = [s.strip() for s in args.suites.split(",") if s.strip()]
-    run_qualify = "qualify" in requested
-    aiperf_suites = [s for s in requested if s != "qualify"]
-    for s in aiperf_suites:
-        if s not in SUITE_DEFAULTS:
-            print(
-                f"ERROR: unknown suite '{s}'. Valid: {', '.join(SUITE_DEFAULTS)}, qualify",
-                file=sys.stderr,
-            )
-            return 2
-
-    artifact_root = (
-        Path(args.artifact_dir)
-        if args.artifact_dir
-        else Path(tempfile.mkdtemp(prefix=f"xedeek-bench-{model_name}-"))
-    )
-    artifact_root.mkdir(parents=True, exist_ok=True)
-
-    srv_proc: subprocess.Popen[str] | None = None
-    log_fh = None
-    srv_log = artifact_root / "xedeek_daemon.log"
-    base_url = args.url or f"http://127.0.0.1:{args.port}"
-
-    try:
-        if not args.url:
-            xedeek_bin = resolve_xedeek_binary(repo_root, args.xedeek_bin)
-            cfg_dir = xdg_config_dir()
-            src_daemon = daemon_cfg_path or (cfg_dir / "daemon.json")
-            src_models = models_cfg_path or (cfg_dir / "models.json")
-            src_dcfg: dict[str, Any] = (
-                json.loads(src_daemon.read_text(encoding="utf-8")) if src_daemon.is_file() else {}
-            )
-            dcfg = prepare_disposable_daemon_config(
-                src_dcfg,
-                src_daemon_dir=src_daemon.parent,
-                port=args.port,
-                socket_path=artifact_root / "bench-daemon.sock",
-                model_name=model_name,
-                max_batch_size=args.max_batch_size,
-                moe_cpu_threads=args.moe_cpu_threads,
-            )
-            reg: dict[str, Any] = (
-                json.loads(src_models.read_text(encoding="utf-8")) if src_models.is_file() else {}
-            )
-            if model_name in reg and isinstance(reg[model_name], dict):
-                reg[model_name]["max_ctx"] = args.max_ctx
-                reg[model_name]["max_batch_size"] = args.max_batch_size
-                reg[model_name]["l2_cache_mb"] = args.l2_cache_mb
-            tmp_daemon = artifact_root / "daemon.json"
-            tmp_models = artifact_root / "models.json"
-            tmp_daemon.write_text(json.dumps(dcfg, indent=2) + "\n", encoding="utf-8")
-            tmp_models.write_text(json.dumps(reg, indent=2) + "\n", encoding="utf-8")
-
-            srv_cmd = [str(xedeek_bin), "daemon", "run", "--config", str(tmp_daemon)]
-            print(
-                f"[xedeek-benchmark] Launching disposable daemon for model '{model_name}'...",
-                file=sys.stderr,
-                flush=True,
-            )
-            log_fh = srv_log.open("w", encoding="utf-8")
-            srv_proc = subprocess.Popen(srv_cmd, stdout=log_fh, stderr=subprocess.STDOUT, text=True)
-            wait_ready(base_url, timeout_s=120.0, proc=srv_proc, log_path=srv_log)
-            log_fh.flush()
-
-        pre_metrics = fetch_server_metrics(base_url, api_key=args.api_key)
-        suite_results = [
-            run_aiperf_suite(
-                aiperf_bin=aiperf_bin,
-                model_name=model_name,
-                base_url=base_url,
-                tokenizer_dir=tokenizer_dir,
-                suite_id=s,
-                spec=SUITE_DEFAULTS[s],
-                seed=args.random_seed,
-                artifact_root=artifact_root,
-                verbose=args.verbose,
-                ignore_eos=not args.no_ignore_eos,
-                api_key=args.api_key,
-            )
-            for s in aiperf_suites
-        ]
-
-        qualify_result = (
-            run_qualify_gate(
-                repo_root=repo_root,
-                base_url=base_url,
-                model_name=model_name,
-                server_pid=srv_proc.pid if srv_proc else None,
-                needle_ctx=min(args.max_ctx, 16384),
-                xedeek_bin=resolve_xedeek_binary(repo_root, args.xedeek_bin),
-                api_key=args.api_key,
-            )
-            if run_qualify
-            else None
-        )
-        post_metrics = fetch_server_metrics(base_url, api_key=args.api_key) or pre_metrics
-        server_info = extract_server_provenance(post_metrics, qualify_result=qualify_result)
-
-        report: dict[str, Any] = {
-            "schema_version": 1,
-            "meta": {
-                "model": model_name,
-                "timestamp_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "random_seed": args.random_seed,
-                "max_batch_size": args.max_batch_size,
-                "max_ctx": args.max_ctx,
-                "artifact_dir": str(artifact_root),
-            },
-            "server": server_info,
-            "suites": suite_results,
+def parse_layer3_report(raw: Mapping[str, Any]) -> dict[str, Any]:
+    raw_gates = raw.get("gates")
+    out: dict[str, Any] = {
+        "ok": bool(raw.get("ok")),
+        "flags": list(raw.get("flags", [])),
+        "gates": {
+            str(k): bool(v.get("passed")) for k, v in raw_gates.items() if isinstance(v, Mapping)
         }
-        if qualify_result is not None:
-            report["qualify"] = qualify_result
+        if isinstance(raw_gates, Mapping)
+        else {},
+    }
+    if raw.get("peak_drm_vram_gib") is not None:
+        out["peak_vram_gib"] = round(float(raw["peak_drm_vram_gib"]), 2)
+    if raw.get("peak_rss_gib") is not None:
+        out["peak_rss_gib"] = round(float(raw["peak_rss_gib"]), 2)
+    return out
 
-        if args.json_out:
-            out_p = Path(args.json_out)
-            out_p.parent.mkdir(parents=True, exist_ok=True)
-            out_p.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
-        if args.json_only:
-            print(json.dumps(report, indent=2))
-        else:
-            print(render_visual_report(report))
-            if args.json_out:
-                print(f"JSON metrics saved -> {args.json_out}")
+def fetch_server_metrics(base_url: str, *, api_key: str | None = None) -> dict[str, Any]:
+    parsed = urllib.parse.urlparse(base_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Unsupported URL (expected http:// or https://): {base_url}")
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    try:
+        req = urllib.request.Request(f"{base_url.rstrip('/')}/api/metrics", headers=headers)
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            body = json.loads(resp.read().decode("utf-8")) if resp.status == 200 else {}
+            return body if isinstance(body, dict) else {}
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+        return {}
+
+
+def run_benchmark(
+    repo_root: Path,
+    *,
+    model_id: str,
+    host: str,
+    layer: str = "all",
+    strategy: str | None = None,
+    base_url: str = "http://127.0.0.1:8080",
+    xedeek_bin: Path | None = None,
+    aiperf_bin: str | None = None,
+    tokenizer: str | None = None,
+    api_key: str | None = None,
+    server_pid: int | None = None,
+    runner: CommandRunner = _default_runner,
+    metrics_fetcher: Callable[[str], dict[str, Any]] | None = None,
+) -> Path:
+    """Execute requested layers and write a protocol-stamped JSON ledger."""
+    matrix = load_json(repo_root / MATRIX_REL_PATH)
+    errs = validate_matrix(matrix)
+    if errs:
+        raise ValueError(f"Invalid benchmarks/matrix.json: {'; '.join(errs)}")
+    if model_id not in matrix["models"]:
+        raise ValueError(f"Unknown model {model_id!r}; declared: {sorted(matrix['models'])}")
+
+    model_spec, proto = matrix["models"][model_id], matrix["protocol"]
+    proto_sha = compute_protocol_sha256(matrix)
+    ledger_path = repo_root / RESULTS_REL_DIR / host / f"{model_id}.json"
+    existing = load_json(ledger_path) if ledger_path.is_file() else {}
+    ledger: dict[str, Any] = existing if existing.get("protocol_sha256") == proto_sha else {}
+
+    git_proc = runner(["git", "-C", str(repo_root), "rev-parse", "--short=12", "HEAD"])
+    git_sha = (git_proc.stdout or "").strip() if git_proc.returncode == 0 else "unknown"
+    ledger.update(
+        {
+            "schema_version": 1,
+            "model": model_id,
+            "host": host,
+            "git_sha": git_sha or "unknown",
+            "protocol_sha256": proto_sha,
+            "timestamp_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "hardware": {"host_label": matrix.get("hosts", {}).get(host, {}).get("label", host)},
+        }
+    )
+
+    with tempfile.TemporaryDirectory(prefix=f"xedeek-matrix-{model_id}-") as tmp:
+        tmp_dir = Path(tmp)
+        if layer in ("1", "all"):
+            l1_out = tmp_dir / "layer1.json"
+            proc = runner(
+                build_layer1_cmd(
+                    xedeek_bin or resolve_xedeek_binary(repo_root),
+                    model_id,
+                    model_spec,
+                    proto["layer1_hardware"],
+                    l1_out,
+                )
+            )
+            if proc.returncode != 0 or not l1_out.is_file():
+                raise RuntimeError(
+                    f"Layer 1 failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[-800:]}"
+                )
+            ledger["layer1"] = parse_layer1_report(load_json(l1_out))
+
+        if layer in ("2", "all"):
+            resolved_aiperf = aiperf_bin or shutil.which("aiperf")
+            if not resolved_aiperf:
+                raise FileNotFoundError("`aiperf` not found in PATH")
+            strategies = [strategy] if strategy else list(model_spec["strategies"])
+            for s in strategies:
+                if s not in model_spec["strategies"]:
+                    raise ValueError(f"Strategy {s!r} not declared for {model_id!r}")
+            l2_results: dict[str, Any] = dict(ledger.get("layer2", {}))
+            fetch_fn = metrics_fetcher or (lambda u: fetch_server_metrics(u, api_key=api_key))
+            for strategy_name in strategies:
+                art_dir = tmp_dir / f"layer2_{strategy_name}"
+                proc = runner(
+                    build_layer2_cmd(
+                        resolved_aiperf,
+                        model_id,
+                        base_url,
+                        proto["layer2_serving"],
+                        art_dir,
+                        tokenizer=tokenizer,
+                        api_key=api_key,
+                    )
+                )
+                export_json = art_dir / "profile_export_aiperf.json"
+                if proc.returncode != 0 or not export_json.is_file():
+                    raise RuntimeError(
+                        f"Layer 2 ({strategy_name}) failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[-800:]}"
+                    )
+                l2_results[strategy_name] = parse_layer2_export(
+                    load_json(export_json), fetch_fn(base_url)
+                )
+            ledger["layer2"] = l2_results
+
+        if layer in ("3", "all"):
+            proc = runner(
+                build_layer3_cmd(
+                    xedeek_bin or resolve_xedeek_binary(repo_root),
+                    base_url,
+                    model_id,
+                    proto["layer3_qualify"],
+                    server_pid=server_pid,
+                    api_key=api_key,
+                )
+            )
+            stdout = (proc.stdout or "").strip()
+            if proc.returncode != 0 or not stdout:
+                raise RuntimeError(
+                    f"Layer 3 failed (rc={proc.returncode}): {(proc.stderr or stdout)[-800:]}"
+                )
+            ledger["layer3"] = parse_layer3_report(json.loads(stdout))
+
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    ledger_path.write_text(json.dumps(ledger, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return ledger_path
+
+
+def discover_ledgers(repo_root: Path) -> list[tuple[str, str, Path, dict[str, Any]]]:
+    results_dir = repo_root / RESULTS_REL_DIR
+    if not results_dir.is_dir():
+        return []
+    return [
+        (p.parent.name, p.stem, p, load_json(p))
+        for p in sorted(results_dir.glob("*/*.json"))
+        if p.is_file()
+    ]
+
+
+def _fmt(val: Any, suffix: str = "", digits: int = 1) -> str:
+    return f"`{val:,.{digits}f}{suffix}`" if _is_num(val) else "—"
+
+
+def render_matrix_markdown(
+    matrix: Mapping[str, Any], ledgers: Sequence[tuple[str, str, Path, dict[str, Any]]]
+) -> str:
+    """Deterministically render Layer 1/2/3 tables from tracked ledgers."""
+    sha = compute_protocol_sha256(matrix)
+    l1_cfg, l2_cfg, l3_cfg = (matrix["protocol"][k] for k in PROTOCOL_KEYS)
+    models = matrix["models"]
+    order = {mid: i for i, mid in enumerate(models)}
+    ordered = sorted(ledgers, key=lambda x: (x[0], order.get(x[1], 999), x[1]))
+
+    l1_lines = [
+        f"Locked protocol SHA-256: `{sha[:12]}` (source: `benchmarks/matrix.json`).",
+        "",
+        "### Layer 1: Hardware Roofline — Pure Only (`xedeek bench`, `spec = off`)",
+        "",
+        f"Cold salted prompts (`--pp {','.join(str(x) for x in l1_cfg['pp'])} --tg {l1_cfg['tg']} "
+        f"--depth {','.join(str(x) for x in l1_cfg['depth'])} --warmup {l1_cfg['warmup']} "
+        f"--repetitions {l1_cfg['repetitions']} --cache-mode {l1_cfg['cache_mode']}`):",
+        "",
+        "| Model | Quant | Host | Cold Load | `pp512` | `pp2048` | `tg128@d0` | `tg128@d4096` | Peak VRAM |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    l1_rows: list[str] = []
+    for host, mid, _, ledger in ordered:
+        l1 = ledger.get("layer1")
+        if not isinstance(l1, Mapping) or mid not in models:
+            continue
+        spec = models[mid]
+        pf = l1.get("prefill_tok_s") if isinstance(l1.get("prefill_tok_s"), Mapping) else {}
+        dc = l1.get("decode_tok_s") if isinstance(l1.get("decode_tok_s"), Mapping) else {}
+        l1_rows.append(
+            f"| `{spec['display_name']}` | `{spec['quant']}` | `{host}` | {_fmt(l1.get('load_s'), ' s')} | "
+            f"{_fmt(pf.get('pp512'), ' tok/s')} | {_fmt(pf.get('pp2048'), ' tok/s')} | "
+            f"{_fmt(dc.get('tg128@d0'), ' tok/s')} | {_fmt(dc.get('tg128@d4096'), ' tok/s')} | "
+            f"{_fmt(l1.get('peak_vram_gib'), ' GiB', 2)} |"
+        )
+    l1_lines.extend(
+        l1_rows or ["| _Pending live matrix ledgers_ | — | — | — | — | — | — | — | — |"]
+    )
+
+    l2_lines = [
+        "",
+        f"### Layer 2: Real-Workload Speculative Decoding (`{l2_cfg['tool']} {l2_cfg['public_dataset']}`, `B={l2_cfg['concurrency']}`)",
+        "",
+        f"Locked dataset (`--public-dataset {l2_cfg['public_dataset']} --tokenizer {l2_cfg['tokenizer']} "
+        f"--warmup-request-count {l2_cfg['warmup_requests']} --request-count {l2_cfg['requests']} "
+        f"--random-seed {l2_cfg['seed']}`, `temperature={l2_cfg['temperature']}`, `max_tokens={l2_cfg['max_tokens']}`):",
+        "",
+        "| Model | Strategy | Host | TTFT p50 | ITL p50 | User tok/s (p50 / mean) | Sys tok/s | Accept / T/STP | Speedup vs Pure |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    l2_rows: list[str] = []
+    for host, mid, _, ledger in ordered:
+        l2 = ledger.get("layer2")
+        if not isinstance(l2, Mapping) or mid not in models:
+            continue
+        spec = models[mid]
+        pure_m = l2.get("pure") if isinstance(l2.get("pure"), Mapping) else {}
+        pure_u = pure_m.get("tok_s_per_user_mean") or pure_m.get("tok_s_per_user_p50")
+        for strategy_name in spec["strategies"]:
+            m = l2.get(strategy_name)
+            if not isinstance(m, Mapping):
+                continue
+            p50, mean = m.get("tok_s_per_user_p50"), m.get("tok_s_per_user_mean")
+            user_s = (
+                f"`{float(p50):.1f} / {float(mean):.1f}`"
+                if _is_num(p50) and _is_num(mean)
+                else _fmt(mean if mean is not None else p50, " tok/s")
+            )
+            acc, tps = m.get("accept_rate"), m.get("tokens_per_step")
+            spec_s = (
+                f"`{float(acc) * 100.0:.1f}% / {float(tps):.2f}`"
+                if _is_num(acc) and _is_num(tps)
+                else (f"`— / {float(tps):.2f}`" if _is_num(tps) else "—")
+            )
+            cur_u = mean if _is_num(mean) else p50
+            speedup = (
+                "`1.00x`"
+                if strategy_name == "pure"
+                else (
+                    f"`{float(cur_u) / float(pure_u):.2f}x`"
+                    if _is_num(cur_u) and _is_num(pure_u) and float(pure_u) > 0.0
+                    else "—"
+                )
+            )
+            l2_rows.append(
+                f"| `{spec['display_name']}` | {STRATEGY_LABELS.get(strategy_name, strategy_name)} | `{host}` | "
+                f"{_fmt(m.get('ttft_p50_ms'), ' ms')} | {_fmt(m.get('itl_p50_ms'), ' ms', 2)} | "
+                f"{user_s} | {_fmt(m.get('tok_s_total'), ' tok/s')} | {spec_s} | {speedup} |"
+            )
+    l2_lines.extend(
+        l2_rows or ["| _Pending live matrix ledgers_ | — | — | — | — | — | — | — | — |"]
+    )
+
+    l3_lines: list[str] = []
+    l3_entries = [
+        (host, mid, ledger["layer3"])
+        for host, mid, _, ledger in ordered
+        if isinstance(ledger.get("layer3"), Mapping) and mid in models
+    ]
+    if l3_entries:
+        l3_lines = [
+            "",
+            f"### Layer 3: Qualification (`{l3_cfg['tool']}`, `--needle-ctx {l3_cfg['needle_ctx']}`)",
+            "",
+            "| Model | Host | Verdict | Gates | Peak VRAM |",
+            "|---|---|---|---|---:|",
+        ]
+        for host, mid, l3 in l3_entries:
+            gates = l3.get("gates") if isinstance(l3.get("gates"), Mapping) else {}
+            passed = sum(1 for v in gates.values() if v)
+            l3_lines.append(
+                f"| `{models[mid]['display_name']}` | `{host}` | `{'PASS' if l3.get('ok') else 'FAIL'}` | "
+                f"`{passed}/{len(gates)}` | {_fmt(l3.get('peak_vram_gib'), ' GiB', 2)} |"
+            )
+    return "\n".join([*l1_lines, *l2_lines, *l3_lines])
+
+
+def update_benchmarks_doc(doc_text: str, rendered_block: str) -> str:
+    start_idx, end_idx = doc_text.find(MARKER_START), doc_text.find(MARKER_END)
+    if start_idx == -1 or end_idx == -1 or end_idx < start_idx:
+        raise ValueError(f"Missing {MARKER_START} ... {MARKER_END} markers in docs/BENCHMARKS.md")
+    return f"{doc_text[: start_idx + len(MARKER_START)]}\n{rendered_block}\n{doc_text[end_idx:]}"
+
+
+def check_benchmark_repo(repo_root: Path) -> list[str]:
+    """Offline CI drift gate validating matrix, all ledgers, and rendered docs/BENCHMARKS.md."""
+    matrix_path = repo_root / MATRIX_REL_PATH
+    if not matrix_path.is_file():
+        return [f"Missing declarative benchmark spec: {MATRIX_REL_PATH}"]
+    matrix = load_json(matrix_path)
+    errors = validate_matrix(matrix)
+    if errors:
+        return errors
+
+    expected_sha = compute_protocol_sha256(matrix)
+    ledgers = discover_ledgers(repo_root)
+    for host, model_stem, path, ledger in ledgers:
+        rel = path.relative_to(repo_root)
+        errors.extend(
+            f"{rel}: {err}"
+            for err in validate_ledger(
+                ledger, matrix, expected_sha, expected_host=host, expected_model=model_stem
+            )
+        )
+
+    doc_path = repo_root / BENCHMARKS_DOC_REL_PATH
+    if not doc_path.is_file():
+        return [*errors, f"Missing benchmark doc: {BENCHMARKS_DOC_REL_PATH}"]
+    doc_text = doc_path.read_text(encoding="utf-8")
+    try:
+        expected_doc = update_benchmarks_doc(doc_text, render_matrix_markdown(matrix, ledgers))
+    except ValueError as exc:
+        errors.append(str(exc))
+    else:
+        if doc_text != expected_doc:
+            errors.append(
+                f"{BENCHMARKS_DOC_REL_PATH} rendered matrix section is out of sync; "
+                "run `uv run python tools/bench.py render --write`"
+            )
+    return errors
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Declarative 3-layer XeDeek benchmark tool")
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    run_p = sub.add_parser("run", help="Run locked benchmark layers and write a JSON ledger")
+    run_p.add_argument("--model", required=True, help="Model ID declared in benchmarks/matrix.json")
+    run_p.add_argument("--host", default="a770-7500f", help="Host key for ledger directory")
+    run_p.add_argument("--layer", choices=("1", "2", "3", "all"), default="all")
+    run_p.add_argument("--strategy", choices=VALID_STRATEGIES, default=None)
+    run_p.add_argument("--base-url", default="http://127.0.0.1:8080")
+    run_p.add_argument("--xedeek-bin", default=None)
+    run_p.add_argument("--aiperf-bin", default=None)
+    run_p.add_argument("--tokenizer", default=None)
+    run_p.add_argument("--server-pid", type=int, default=None)
+    run_p.add_argument("--api-key", default=None)
+
+    ren_p = sub.add_parser("render", help="Render Layer 1/2/3 Markdown tables from ledgers")
+    ren_p.add_argument("--write", action="store_true", help="Update docs/BENCHMARKS.md in place")
+    sub.add_parser("check", help="Offline CI gate: verify matrix, ledgers, and docs/BENCHMARKS.md")
+    return ap
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    repo_root = find_repo_root()
+
+    if args.command == "run":
+        out_path = run_benchmark(
+            repo_root,
+            model_id=args.model,
+            host=args.host,
+            layer=args.layer,
+            strategy=args.strategy,
+            base_url=args.base_url,
+            xedeek_bin=Path(args.xedeek_bin) if args.xedeek_bin else None,
+            aiperf_bin=args.aiperf_bin,
+            tokenizer=args.tokenizer,
+            api_key=args.api_key,
+            server_pid=args.server_pid,
+        )
+        print(f"Wrote benchmark ledger -> {out_path}")
         return 0
-    finally:
-        if srv_proc is not None and srv_proc.poll() is None:
-            srv_proc.send_signal(signal.SIGTERM)
-            try:
-                srv_proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                srv_proc.kill()
-                srv_proc.wait()
-        if log_fh is not None:
-            log_fh.close()
+
+    if args.command == "render":
+        matrix = load_json(repo_root / MATRIX_REL_PATH)
+        errs = validate_matrix(matrix)
+        if errs:
+            print("\n".join(f"ERROR: {e}" for e in errs), file=sys.stderr)
+            return 1
+        rendered = render_matrix_markdown(matrix, discover_ledgers(repo_root))
+        if args.write:
+            doc_path = repo_root / BENCHMARKS_DOC_REL_PATH
+            doc_path.write_text(
+                update_benchmarks_doc(doc_path.read_text(encoding="utf-8"), rendered),
+                encoding="utf-8",
+            )
+            print(f"Updated {BENCHMARKS_DOC_REL_PATH}")
+        else:
+            print(rendered)
+        return 0
+
+    errors = check_benchmark_repo(repo_root)
+    if errors:
+        print(
+            f"ERROR: benchmark matrix drift check failed ({len(errors)} issue(s)):", file=sys.stderr
+        )
+        print("\n".join(f"  - {e}" for e in errors), file=sys.stderr)
+        return 1
+    matrix = load_json(repo_root / MATRIX_REL_PATH)
+    print(
+        f"OK [benchmark-matrix]: protocol={compute_protocol_sha256(matrix)[:12]}, "
+        f"models={len(matrix['models'])}, ledgers={len(discover_ledgers(repo_root))}, "
+        "docs/BENCHMARKS.md in sync."
+    )
+    return 0
 
 
 if __name__ == "__main__":

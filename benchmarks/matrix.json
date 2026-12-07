@@ -1,0 +1,93 @@
+{
+  "$schema": "../schemas/benchmark-matrix.schema.json",
+  "schema_version": 1,
+  "protocol": {
+    "layer1_hardware": {
+      "tool": "xedeek bench",
+      "spec_enabled": false,
+      "pp": [512, 2048],
+      "tg": 128,
+      "depth": [0, 4096],
+      "warmup": 1,
+      "repetitions": 2,
+      "cache_mode": "cold"
+    },
+    "layer2_serving": {
+      "tool": "aiperf",
+      "public_dataset": "spec_bench",
+      "endpoint_type": "chat",
+      "streaming": true,
+      "tokenizer": "builtin",
+      "use_server_token_count": true,
+      "temperature": 0.0,
+      "max_tokens": 256,
+      "warmup_requests": 8,
+      "requests": 24,
+      "concurrency": 1,
+      "seed": 42
+    },
+    "layer3_qualify": {
+      "tool": "xedeek qualify",
+      "needle_ctx": 16384,
+      "gates": ["load", "chat", "reasoning", "tools", "needle", "memory"]
+    }
+  },
+  "hosts": {
+    "a770-7500f": {
+      "label": "Arc A770 16GB @ 16.0 Gbps + Ryzen 5 7500F (91.7 GiB DDR5)"
+    },
+    "a770-epyc-7532": {
+      "label": "Arc A770 16GB @ 17.5 Gbps + EPYC 7532 (192 GiB DDR4)"
+    }
+  },
+  "models": {
+    "qwen4-35b-a3b": {
+      "display_name": "Qwen4-35B-A3B",
+      "quant": "W3_GU_W4_DN",
+      "hf_repo": "fdkevin/Qwen4-35B-A3B-W3GuW4Dn-AutoRound",
+      "max_ctx": 16384,
+      "vram_cap_gb": 15.375,
+      "strategies": ["pure", "mtp"]
+    },
+    "qwen3.8-flash-next": {
+      "display_name": "Qwen3.8-Flash-Next (180B)",
+      "quant": "W4A16_G128",
+      "hf_repo": "Intel/Qwen3.8-Flash-Next-W4A16-AutoRound",
+      "max_ctx": 16384,
+      "vram_cap_gb": 15.375,
+      "strategies": ["pure", "mtp", "dflash2"]
+    },
+    "qwen3-30b-a3b": {
+      "display_name": "Qwen3-30B-A3B",
+      "quant": "W4A16_G128",
+      "hf_repo": "Intel/Qwen3-30B-A3B-Instruct-2507-int4-AutoRound",
+      "max_ctx": 32768,
+      "vram_cap_gb": 15.375,
+      "strategies": ["pure"]
+    },
+    "qwen3.5-27b": {
+      "display_name": "Qwen3.5-27B",
+      "quant": "W4A16_G128",
+      "hf_repo": "Intel/Qwen3.5-27B-int4-AutoRound",
+      "max_ctx": 32768,
+      "vram_cap_gb": 15.375,
+      "strategies": ["pure", "dflash"]
+    },
+    "qwen3-8b": {
+      "display_name": "Qwen3-8B",
+      "quant": "W4A16_G128",
+      "hf_repo": "Intel/Qwen3-8B-int4-AutoRound",
+      "max_ctx": 16384,
+      "vram_cap_gb": 15.375,
+      "strategies": ["pure", "dflash"]
+    },
+    "inkling-2-mini": {
+      "display_name": "Inkling-2-Mini",
+      "quant": "NVFP4_G16",
+      "hf_repo": "thinkingmachines/Inkling-2-Mini",
+      "max_ctx": 16384,
+      "vram_cap_gb": 15.375,
+      "strategies": ["pure", "dspark"]
+    }
+  }
+}

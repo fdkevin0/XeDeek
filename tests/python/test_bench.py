@@ -1,13 +1,11 @@
-"""Tier-1 unit tests for `tools/bench.py` (`/api/metrics`, `aiperf`, and `xedeek qualify`)."""
+"""Tier-1 unit tests for the declarative 3-layer benchmark framework (`tools/bench.py`)."""
 
 from __future__ import annotations
 
+import copy
 import json
 import subprocess
-import sys
-import threading
 from collections.abc import Sequence
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -15,412 +13,307 @@ import pytest
 
 import bench
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
-def _sample_dashboard_metrics_payload() -> dict[str, Any]:
-    """Payload matching `crates/xedeek-runtime/src/telemetry/dashboard_json.rs`."""
+
+def _sample_matrix() -> dict[str, Any]:
+    return bench.load_json(REPO_ROOT / bench.MATRIX_REL_PATH)
+
+
+def _sample_ledger(matrix: dict[str, Any], *, host: str = "a770-7500f") -> dict[str, Any]:
     return {
-        "runtime": {
-            "model_name": "qwen4-35b-a3b",
-            "max_ctx": 131072,
-            "hot_cap": 256,
-            "num_experts": 256,
-            "moe_quant": "w3_gu_w4_dn",
-            "vram_used_bytes": 14_712 * 1024 * 1024,
-            "vram_cap_bytes": 15_744 * 1024 * 1024,
-            "dflash2_enabled": True,
-            "uptime_s": 42.5,
+        "schema_version": 1,
+        "model": "qwen4-35b-a3b",
+        "host": host,
+        "git_sha": "ce913d0",
+        "protocol_sha256": bench.compute_protocol_sha256(matrix),
+        "timestamp_utc": "2026-12-07T10:00:00Z",
+        "hardware": {"host_label": "Arc A770 16GB @ 16.0 Gbps + Ryzen 5 7500F (91.7 GiB DDR5)"},
+        "layer1": {
+            "load_s": 10.9,
+            "prefill_tok_s": {"pp512": 1992.0, "pp2048": 2028.0},
+            "decode_tok_s": {"tg128@d0": 137.4, "tg128@d4096": 122.1},
+            "peak_vram_gib": 14.92,
+            "peak_rss_gib": 3.2,
         },
-        "hardware": {
-            "gpu_vram_resident_bytes": int(14.375 * 1024**3),
-            "gpu_gtt_resident_bytes": int(1.25 * 1024**3),
-            "drm_gtt_spill_mb": 12.5,
-            "gpu_clock_mhz": 2400,
-            "gpu_temp_pkg_c": 61.25,
+        "layer2": {
+            "pure": {
+                "ttft_p50_ms": 210.4,
+                "ttft_mean_ms": 215.0,
+                "itl_p50_ms": 8.1,
+                "tok_s_per_user_p50": 123.5,
+                "tok_s_per_user_mean": 120.0,
+                "tok_s_total": 120.0,
+                "completed_requests": 24,
+                "error_rate_pct": 0.0,
+            },
+            "mtp": {
+                "ttft_p50_ms": 212.1,
+                "ttft_mean_ms": 216.0,
+                "itl_p50_ms": 6.45,
+                "tok_s_per_user_p50": 155.0,
+                "tok_s_per_user_mean": 150.0,
+                "tok_s_total": 150.0,
+                "completed_requests": 24,
+                "error_rate_pct": 0.0,
+                "accept_rate": 0.54,
+                "tokens_per_step": 1.54,
+            },
         },
-        "speculative": {
-            "proposed_total": 400,
-            "accepted_total": 310,
-            "verify_rounds_total": 200,
-            "avg_k": 2.0,
-            "tokens_per_step": 2.55,
-        },
-        "last": {
-            "accept_rate": 0.75,
-        },
-    }
-
-
-def test_fetch_server_metrics_and_extract_provenance_against_loopback() -> None:
-    expected = _sample_dashboard_metrics_payload()
-    seen_auth: list[str | None] = []
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            seen_auth.append(self.headers.get("Authorization"))
-            if self.path == "/api/metrics":
-                body = json.dumps(expected).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            self.send_response(404)
-            self.end_headers()
-
-        def log_message(self, format: str, *args: object) -> None:
-            return
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        base_url = f"http://127.0.0.1:{server.server_port}"
-        payload = bench.fetch_server_metrics(base_url, api_key="secret-key", timeout_s=5.0)
-    finally:
-        server.shutdown()
-        server.server_close()
-
-    assert seen_auth == ["Bearer secret-key"]
-    assert payload == expected
-
-    prov = bench.extract_server_provenance(
-        payload,
-        qualify_result={"ok": True, "peak_drm_vram_gib": 14.512, "peak_rss_gib": 5.125},
-    )
-    assert prov == {
-        "model_name": "qwen4-35b-a3b",
-        "moe_quant": "w3_gu_w4_dn",
-        "max_ctx": 131072,
-        "hot_cap": 256,
-        "num_experts": 256,
-        "spec": True,
-        "vram_used_mib": 14712.0,
-        "vram_cap_mib": 15744.0,
-        "hardware": {
-            "drm_vram_gib": 14.375,
-            "drm_gtt_gib": 1.25,
-            "drm_gtt_spill_mb": 12.5,
-            "gpu_clock_mhz": 2400,
-            "gpu_temp_pkg_c": 61.25,
-            "peak_drm_vram_gib": 14.512,
-            "peak_rss_gib": 5.125,
-        },
-        "speculative": {
-            "accept_rate": 0.775,
-            "tokens_per_step": 2.55,
-            "avg_k": 2.0,
-            "verify_rounds_total": 200,
+        "layer3": {
+            "ok": True,
+            "flags": [],
+            "gates": {
+                "load": True,
+                "chat": True,
+                "reasoning": True,
+                "tools": True,
+                "needle": True,
+                "memory": True,
+            },
+            "peak_vram_gib": 15.35,
+            "peak_rss_gib": 4.1,
         },
     }
 
 
-def test_fetch_server_metrics_rejects_non_http_scheme() -> None:
-    with pytest.raises(ValueError, match="Unsupported URL"):
-        bench.fetch_server_metrics("file:///etc/passwd")
-
-
-def test_build_aiperf_cmd_forwards_ignore_eos_and_api_key(tmp_path: Path) -> None:
-    tok_dir = tmp_path / "tok"
-    out_dir = tmp_path / "out"
-
-    cmd_default = bench.build_aiperf_cmd(
-        aiperf_bin="aiperf",
-        model_name="qwen4-35b-a3b",
-        base_url="http://127.0.0.1:8080",
-        tokenizer_dir=tok_dir,
-        spec=bench.SUITE_DEFAULTS["a1"],
-        seed=42,
-        out_dir=out_dir,
-        api_key="tok-123",
+def _make_fake_repo(tmp_path: Path, matrix: dict[str, Any], ledger: dict[str, Any] | None) -> Path:
+    (tmp_path / "benchmarks").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "docs").mkdir(parents=True, exist_ok=True)
+    (tmp_path / bench.MATRIX_REL_PATH).write_text(
+        json.dumps(matrix, indent=2) + "\n", encoding="utf-8"
     )
-    idx = cmd_default.index("--extra-inputs")
-    assert cmd_default[idx + 1] == "ignore_eos:true"
-    key_idx = cmd_default.index("--api-key")
-    assert cmd_default[key_idx + 1] == "tok-123"
-    assert "--request-count" in cmd_default
-
-    cmd_no_ignore = bench.build_aiperf_cmd(
-        aiperf_bin="aiperf",
-        model_name="qwen4-35b-a3b",
-        base_url="http://127.0.0.1:8080",
-        tokenizer_dir=tok_dir,
-        spec=bench.SUITE_DEFAULTS["b"],
-        seed=42,
-        out_dir=out_dir,
-        ignore_eos=False,
-    )
-    assert "--extra-inputs" not in cmd_no_ignore
-    assert "--shared-system-prompt-length" in cmd_no_ignore
+    if ledger is not None:
+        ledger_path = tmp_path / bench.RESULTS_REL_DIR / ledger["host"] / f"{ledger['model']}.json"
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        ledger_path.write_text(json.dumps(ledger, indent=2) + "\n", encoding="utf-8")
+    rendered = bench.render_matrix_markdown(matrix, bench.discover_ledgers(tmp_path))
+    doc = f"# Benchmarks\n\n{bench.MARKER_START}\n{rendered}\n{bench.MARKER_END}\n"
+    (tmp_path / bench.BENCHMARKS_DOC_REL_PATH).write_text(doc, encoding="utf-8")
+    return tmp_path
 
 
-def test_build_qualify_cmd_includes_expected_native_cli_flags(tmp_path: Path) -> None:
-    xedeek_bin = tmp_path / "xedeek"
-    prompts = tmp_path / "prompts.json"
-    prompts.write_text("{}", encoding="utf-8")
-
-    cmd = bench.build_qualify_cmd(
-        xedeek_bin,
-        "http://127.0.0.1:8080/",
-        "qwen4-35b-a3b",
-        needle_ctx=8192,
-        prompts_path=prompts,
-        server_pid=4242,
-        memory_cap_gib=15.5,
-        timeout_s=120.0,
-        api_key="test-token",
-    )
-    assert cmd == [
-        str(xedeek_bin),
-        "--json",
-        "qualify",
-        "--base-url",
-        "http://127.0.0.1:8080",
-        "--model",
-        "qwen4-35b-a3b",
-        "--needle-ctx",
-        "8192",
-        "--prompts",
-        str(prompts),
-        "--server-pid",
-        "4242",
-        "--memory-cap-gib",
-        "15.5",
-        "--timeout",
-        "120.0",
-        "--api-key",
-        "test-token",
-    ]
-
-
-def test_run_qualify_gate_invokes_native_binary_and_parses_schema_v2(tmp_path: Path) -> None:
-    fake_bin = tmp_path / "xedeek"
-    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
-    (tmp_path / "bench").mkdir()
-    (tmp_path / "bench" / "prompts.json").write_text("{}", encoding="utf-8")
-
-    recorded: list[list[str]] = []
-    payload = {
-        "schema_version": 2,
-        "timestamp_utc": "2026-12-05T00:00:00Z",
-        "base_url": "http://127.0.0.1:8080",
-        "model": "test-model",
-        "ok": True,
-        "flags": [],
-        "peak_drm_vram_gib": 12.34,
-        "peak_rss_gib": 4.56,
-        "gates": {
-            "load": {"passed": True},
-            "chat": {"passed": True},
-            "reasoning": {"passed": True},
-            "tools": {"passed": True},
-            "needle": {"passed": True},
-        },
-    }
-
-    def fake_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        recorded.append(list(cmd))
-        return subprocess.CompletedProcess(list(cmd), 0, stdout=json.dumps(payload), stderr="")
-
-    res = bench.run_qualify_gate(
-        repo_root=tmp_path,
-        base_url="http://127.0.0.1:8080",
-        model_name="test-model",
-        server_pid=999,
-        needle_ctx=4096,
-        xedeek_bin=fake_bin,
-        runner=fake_runner,
-    )
-    assert len(recorded) == 1
-    assert recorded[0][:3] == [str(fake_bin), "--json", "qualify"]
-    assert res == {
-        "ok": True,
-        "flags": [],
-        "peak_drm_vram_gib": 12.34,
-        "peak_rss_gib": 4.56,
-        "gates": {
-            "load": True,
-            "chat": True,
-            "reasoning": True,
-            "tools": True,
-            "needle": True,
-        },
-    }
-
-
-def test_run_qualify_gate_preserves_failure_report_and_rejects_empty_stdout(tmp_path: Path) -> None:
-    fake_bin = tmp_path / "xedeek"
-    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
-
-    fail_payload = {
-        "schema_version": 2,
-        "ok": False,
-        "flags": ["FAIL_NEEDLE", "MEMORY_CAP_EXCEEDED"],
-        "peak_drm_vram_gib": 16.5,
-        "peak_rss_gib": 6.0,
-        "gates": {"load": {"passed": True}, "needle": {"passed": False}},
-    }
-
-    def fail_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(
-            list(cmd), 1, stdout=json.dumps(fail_payload), stderr="gate failed"
-        )
-
-    res = bench.run_qualify_gate(
-        repo_root=tmp_path,
-        base_url="http://127.0.0.1:8080",
-        model_name="test-model",
-        server_pid=None,
-        needle_ctx=2048,
-        xedeek_bin=fake_bin,
-        runner=fail_runner,
-    )
-    assert res["ok"] is False
-    assert res["flags"] == ["FAIL_NEEDLE", "MEMORY_CAP_EXCEEDED"]
-    assert res["gates"] == {"load": True, "needle": False}
-
-    def empty_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(list(cmd), 2, stdout="", stderr="binary crashed")
-
-    with pytest.raises(RuntimeError, match="empty stdout"):
-        bench.run_qualify_gate(
-            repo_root=tmp_path,
-            base_url="http://127.0.0.1:8080",
-            model_name="test-model",
-            server_pid=None,
-            needle_ctx=2048,
-            xedeek_bin=fake_bin,
-            runner=empty_runner,
-        )
-
-
-def test_resolve_xedeek_binary_explicit_and_missing(tmp_path: Path) -> None:
-    fake_bin = tmp_path / "xedeek"
-    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
-    assert bench.resolve_xedeek_binary(tmp_path, str(fake_bin)) == fake_bin
-    with pytest.raises(FileNotFoundError, match="does not exist"):
-        bench.resolve_xedeek_binary(tmp_path, str(tmp_path / "nonexistent-xedeek"))
-
-
-def test_parse_aiperf_export_and_visual_report_with_provenance(tmp_path: Path) -> None:
-    export = tmp_path / "profile_export_aiperf.json"
-    export.write_text(
-        json.dumps(
-            {
-                "input_sequence_length": {"avg": 512.0},
-                "output_sequence_length": {"avg": 256.0},
-                "time_to_first_token": {"p50": 180.5, "p95": 210.2, "avg": 185.0},
-                "inter_token_latency": {"p50": 18.25, "p95": 21.1, "avg": 19.0},
-                "output_token_throughput_per_user": {"p50": 54.8, "avg": 53.9},
-                "output_token_throughput": {"avg": 54.8},
-                "request_throughput": {"avg": 1.67},
-                "completed_request_count": {"avg": 8},
-                "overall_usage_prompt_cache_read_pct": {"avg": 50.0},
-                "benchmark_duration": {"avg": 4.8},
+def _make_fake_runner(captured: list[list[str]]) -> bench.CommandRunner:
+    def _runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        argv = list(cmd)
+        captured.append(argv)
+        if argv[0] == "git":
+            return subprocess.CompletedProcess(argv, 0, stdout="deadbeef1234\n", stderr="")
+        if "bench" in argv:
+            out_path = Path(argv[argv.index("--json-out") + 1])
+            out_path.write_text(
+                json.dumps(
+                    {
+                        "load_ms": 11200.0,
+                        "prefill": [
+                            {"label": "pp512", "prefill_tok_s": 1950.5},
+                            {"label": "pp2048", "prefill_tok_s": 2010.25},
+                        ],
+                        "decode": [
+                            {"label": "tg128@d0", "decode_tok_s": 138.4},
+                            {"label": "tg128@d4096", "decode_tok_s": 121.8},
+                        ],
+                        "peak_memory": {"peak_drm_vram_gib": 14.95, "peak_rss_gib": 3.1},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        if "profile" in argv:
+            art_dir = Path(argv[argv.index("--artifact-dir") + 1])
+            art_dir.mkdir(parents=True, exist_ok=True)
+            (art_dir / "profile_export_aiperf.json").write_text(
+                json.dumps(
+                    {
+                        "time_to_first_token": {"p50": 180.5, "avg": 185.0},
+                        "inter_token_latency": {"p50": 7.25},
+                        "output_token_throughput_per_user": {"p50": 140.2, "avg": 138.0},
+                        "output_token_throughput": {"avg": 138.0},
+                        "completed_request_count": {"avg": 24},
+                        "request_error_rate": {"avg": 0.0},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        if "qualify" in argv:
+            payload = {
+                "ok": True,
+                "flags": [],
+                "peak_drm_vram_gib": 15.32,
+                "peak_rss_gib": 3.9,
+                "gates": {
+                    "load": {"passed": True},
+                    "chat": {"passed": True},
+                    "reasoning": {"passed": True},
+                    "tools": {"passed": True},
+                    "needle": {"passed": True},
+                    "memory": {"passed": True},
+                },
             }
-        ),
-        encoding="utf-8",
-    )
-    parsed = bench.parse_aiperf_export(export, "a1", bench.SUITE_DEFAULTS["a1"])
-    assert parsed["suite"] == "a1"
-    assert parsed["prompt_cache_read_pct"] == 50.0
-    assert parsed["tok_s_total"] == 54.8
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+        return subprocess.CompletedProcess(argv, 1, stdout="", stderr="unexpected command")
 
-    prov = bench.extract_server_provenance(
-        _sample_dashboard_metrics_payload(),
-        qualify_result={"ok": True, "peak_drm_vram_gib": 14.51},
+    return _runner
+
+
+def test_protocol_sha256_stable_across_model_changes_and_sensitive_to_knobs() -> None:
+    base = _sample_matrix()
+    base_sha = bench.compute_protocol_sha256(base)
+    assert len(base_sha) == 64
+
+    added_model = copy.deepcopy(base)
+    added_model["models"]["extra-model"] = {
+        "display_name": "Extra",
+        "quant": "W4A16_G128",
+        "hf_repo": "org/extra",
+        "max_ctx": 8192,
+        "vram_cap_gb": 15.0,
+        "strategies": ["pure"],
+    }
+    assert bench.compute_protocol_sha256(added_model) == base_sha
+
+    changed_l1 = copy.deepcopy(base)
+    changed_l1["protocol"]["layer1_hardware"]["tg"] = 256
+    assert bench.compute_protocol_sha256(changed_l1) != base_sha
+
+    changed_l2 = copy.deepcopy(base)
+    changed_l2["protocol"]["layer2_serving"]["requests"] = 32
+    assert bench.compute_protocol_sha256(changed_l2) != base_sha
+
+    changed_l3 = copy.deepcopy(base)
+    changed_l3["protocol"]["layer3_qualify"]["needle_ctx"] = 8192
+    assert bench.compute_protocol_sha256(changed_l3) != base_sha
+
+
+def test_validate_matrix_accepts_repo_spec_and_rejects_invalid_knobs() -> None:
+    matrix = _sample_matrix()
+    assert bench.validate_matrix(matrix) == []
+
+    bad = copy.deepcopy(matrix)
+    bad["protocol"]["layer1_hardware"]["spec_enabled"] = True
+    bad["models"]["qwen4-35b-a3b"]["strategies"] = ["mtp", "pure"]
+    errors = bench.validate_matrix(bad)
+    joined = "\n".join(errors)
+    assert "spec_enabled must be false" in joined
+    assert "starting with 'pure'" in joined
+
+
+def test_validate_ledger_catches_protocol_drift_and_undeclared_strategy() -> None:
+    matrix = _sample_matrix()
+    expected_sha = bench.compute_protocol_sha256(matrix)
+    good = _sample_ledger(matrix)
+    assert (
+        bench.validate_ledger(
+            good, matrix, expected_sha, expected_host="a770-7500f", expected_model="qwen4-35b-a3b"
+        )
+        == []
     )
-    rendered = bench.render_visual_report(
+
+    bad = copy.deepcopy(good)
+    bad["protocol_sha256"] = "0" * 64
+    bad["layer2"]["dflash2"] = {"tok_s_total": 99.0}
+    errors = bench.validate_ledger(
+        bad, matrix, expected_sha, expected_host="a770-7500f", expected_model="qwen4-35b-a3b"
+    )
+    joined = "\n".join(errors)
+    assert "protocol_sha256 drift" in joined
+    assert "strategy 'dflash2' not declared" in joined
+
+
+def test_run_benchmark_executes_all_three_layers_and_writes_valid_ledger(tmp_path: Path) -> None:
+    matrix = _sample_matrix()
+    _make_fake_repo(tmp_path, matrix, ledger=None)
+    fake_xedeek = tmp_path / "xedeek"
+    fake_xedeek.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    captured: list[list[str]] = []
+    out_path = bench.run_benchmark(
+        tmp_path,
+        model_id="qwen4-35b-a3b",
+        host="a770-7500f",
+        layer="all",
+        base_url="http://127.0.0.1:8080",
+        xedeek_bin=fake_xedeek,
+        aiperf_bin="aiperf",
+        runner=_make_fake_runner(captured),
+        metrics_fetcher=lambda _url: {
+            "speculative": {"proposed_total": 100, "accepted_total": 55, "tokens_per_step": 1.55},
+            "hardware": {"gpu_vram_resident_bytes": int(15.2 * (1024**3))},
+        },
+    )
+
+    assert out_path == tmp_path / "benchmarks" / "results" / "a770-7500f" / "qwen4-35b-a3b.json"
+    written = bench.load_json(out_path)
+    expected_sha = bench.compute_protocol_sha256(matrix)
+    assert (
+        bench.validate_ledger(
+            written,
+            matrix,
+            expected_sha,
+            expected_host="a770-7500f",
+            expected_model="qwen4-35b-a3b",
+        )
+        == []
+    )
+    assert written["git_sha"] == "deadbeef1234"
+    assert written["layer1"]["load_s"] == 11.2
+    assert written["layer1"]["prefill_tok_s"]["pp2048"] == 2010.25
+    assert written["layer1"]["decode_tok_s"]["tg128@d4096"] == 121.8
+    assert sorted(written["layer2"].keys()) == ["mtp", "pure"]
+    assert written["layer2"]["mtp"]["accept_rate"] == 0.55
+    assert written["layer2"]["mtp"]["tokens_per_step"] == 1.55
+    assert written["layer3"]["ok"] is True
+    assert len(captured) == 5  # git + L1 bench + L2 pure + L2 mtp + L3 qualify
+    l2_cmd = captured[2]
+    assert "--public-dataset" in l2_cmd
+    assert l2_cmd[l2_cmd.index("--public-dataset") + 1] == "spec_bench"
+    assert l2_cmd[l2_cmd.index("--tokenizer") + 1] == "builtin"
+    assert "--use-server-token-count" in l2_cmd
+
+    clean_env = bench.build_subprocess_env(
         {
-            "meta": {"model": "qwen4-35b-a3b", "timestamp_utc": "2026-12-05T00:00:00Z"},
-            "server": prov,
-            "suites": [parsed],
-            "qualify": {"ok": True, "gates": {"load": True, "needle": True}},
+            "PATH": "/usr/bin",
+            "ALL_PROXY": "socks5://127.0.0.1:1080",
+            "all_proxy": "socks5h://127.0.0.1:1080",
+            "HTTPS_PROXY": "http://127.0.0.1:7890",
         }
     )
-    assert "quant=w3_gu_w4_dn" in rendered
-    assert "peak_vram=14.51 GiB" in rendered
-    assert "drm_gtt=1.25 GiB" in rendered
-    assert "spec_alpha=0.775" in rendered
-    assert "tok/step=2.55" in rendered
-    assert "Correctness Gate (xedeek qualify): ok=True  [load:PASS  needle:PASS]" in rendered
+    assert "ALL_PROXY" not in clean_env
+    assert "all_proxy" not in clean_env
+    assert clean_env["HTTPS_PROXY"] == "http://127.0.0.1:7890"
 
 
-def test_resolve_tokenizer_dir_uses_xdg_models_dir_and_hf_model_dir(tmp_path: Path) -> None:
-    models_root = tmp_path / "xdg_data" / "xedeek" / "models"
-    hf_dir = models_root / "qwen4-35b-a3b-w3guw4dn-autoround"
-    hf_dir.mkdir(parents=True)
-    (hf_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+def test_render_determinism_and_check_catches_doc_and_protocol_drift(tmp_path: Path) -> None:
+    matrix = _sample_matrix()
+    ledger = _sample_ledger(matrix)
+    repo = _make_fake_repo(tmp_path, matrix, ledger)
 
-    models_json = tmp_path / "models.json"
-    models_json.write_text(
-        json.dumps({"qwen4": {"model": "qwen4-35b-a3b-w3guw4dn-autoround"}}),
-        encoding="utf-8",
+    assert bench.check_benchmark_repo(repo) == []
+    doc_text = (repo / bench.BENCHMARKS_DOC_REL_PATH).read_text(encoding="utf-8")
+    assert f"`{bench.compute_protocol_sha256(matrix)[:12]}`" in doc_text
+    assert "`1.25x`" in doc_text
+    assert "`54.0% / 1.54`" in doc_text
+    assert "`6/6`" in doc_text
+
+    # Tampering with a rendered number in docs/BENCHMARKS.md must fail `check`.
+    tampered_doc = doc_text.replace("`1.25x`", "`9.99x`")
+    (repo / bench.BENCHMARKS_DOC_REL_PATH).write_text(tampered_doc, encoding="utf-8")
+    doc_errors = bench.check_benchmark_repo(repo)
+    assert any("out of sync" in err for err in doc_errors)
+
+    # Restore doc, then mutate protocol knob -> ledger protocol_sha256 drift must fail `check`.
+    (repo / bench.BENCHMARKS_DOC_REL_PATH).write_text(doc_text, encoding="utf-8")
+    drifted_matrix = copy.deepcopy(matrix)
+    drifted_matrix["protocol"]["layer2_serving"]["max_tokens"] = 512
+    (repo / bench.MATRIX_REL_PATH).write_text(
+        json.dumps(drifted_matrix, indent=2) + "\n", encoding="utf-8"
     )
-    resolved = bench.resolve_tokenizer_dir(
-        tmp_path,
-        models_json,
-        tmp_path / "missing_daemon.json",
-        "qwen4",
-        None,
-        env={"XDG_DATA_HOME": str(tmp_path / "xdg_data")},
-    )
-    assert resolved == hf_dir
-
-    override_dir = tmp_path / "override_models"
-    resolved_env = bench.resolve_tokenizer_dir(
-        tmp_path,
-        models_json,
-        tmp_path / "missing_daemon.json",
-        "qwen4",
-        None,
-        env={"XEDEEK_MODELS_DIR": str(override_dir)},
-    )
-    assert resolved_env == override_dir / "qwen4-35b-a3b-w3guw4dn-autoround"
+    drift_errors = bench.check_benchmark_repo(repo)
+    assert any("protocol_sha256 drift" in err for err in drift_errors)
 
 
-def test_prepare_disposable_daemon_config_absolutizes_relative_models_dir(tmp_path: Path) -> None:
-    cfg_dir = tmp_path / "xdg_cfg" / "xedeek"
-    cfg_dir.mkdir(parents=True)
-    dcfg = bench.prepare_disposable_daemon_config(
-        {"models_dir": "./models", "idle_timeout_secs": 30},
-        src_daemon_dir=cfg_dir,
-        port=18080,
-        socket_path=tmp_path / "bench.sock",
-        model_name="qwen4-35b-a3b",
-        max_batch_size=4,
-        moe_cpu_threads=6,
-    )
-    assert dcfg["models_dir"] == str((cfg_dir / "models").resolve())
-    assert dcfg["default_model"] == "qwen4-35b-a3b"
-    assert dcfg["idle_timeout_secs"] == 30
-
-    empty_dir_cfg = bench.prepare_disposable_daemon_config(
-        {"models_dir": ""},
-        src_daemon_dir=cfg_dir,
-        port=18080,
-        socket_path=tmp_path / "bench.sock",
-        model_name="qwen4-35b-a3b",
-        max_batch_size=1,
-        moe_cpu_threads=0,
-    )
-    assert empty_dir_cfg["models_dir"] == ""
-
-
-def test_wait_ready_fails_fast_when_daemon_exits_early(tmp_path: Path) -> None:
-    log_path = tmp_path / "xedeek_daemon.log"
-    log_path.write_text("FATAL: missing zebin_pack\n", encoding="utf-8")
-    proc = subprocess.Popen(
-        [sys.executable, "-c", "import sys; sys.exit(7)"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        text=True,
-    )
-    proc.wait(timeout=5)
-    with pytest.raises(RuntimeError, match="exited early with code 7"):
-        bench.wait_ready(
-            "http://127.0.0.1:1",
-            timeout_s=30.0,
-            proc=proc,
-            log_path=log_path,
-        )
+def test_check_passes_on_live_repository_and_rejects_missing_xedeek_bin(tmp_path: Path) -> None:
+    assert bench.check_benchmark_repo(REPO_ROOT) == []
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        bench.resolve_xedeek_binary(tmp_path, str(tmp_path / "missing-xedeek"))
