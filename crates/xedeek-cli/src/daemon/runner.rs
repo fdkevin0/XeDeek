@@ -332,8 +332,8 @@ pub async fn run_runner_subprocess(args: &RunnerArgs) -> Result<()> {
                 match stdin_reader.read(&mut buf) {
                     Ok(0) | Err(_) => {
                         orphan_trigger.cancel();
-                        // Give graceful shutdown a brief window, then hard-exit to guarantee VRAM release.
-                        std::thread::sleep(Duration::from_millis(250));
+                        // Allow graceful L3 index flush & engine teardown before hard exit.
+                        std::thread::sleep(Duration::from_secs(2));
                         std::process::exit(0);
                     }
                     Ok(_) => {}

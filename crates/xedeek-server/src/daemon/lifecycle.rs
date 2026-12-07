@@ -705,7 +705,13 @@ impl LifecycleActor {
         if let Some(live) = self.live.take() {
             live.session.cancel();
             *write_unpoison(&self.shared.active_session) = None;
-            let _ = live.control.shutdown(true).await;
+            let _ = live.control.shutdown(false).await;
+            if tokio::time::timeout(Duration::from_secs(3), live.exit_rx)
+                .await
+                .is_err()
+            {
+                let _ = live.control.shutdown(true).await;
+            }
             self.shared.metrics.on_session_stopped();
             let snap = DaemonLifecycleSnapshot {
                 state: DaemonStateKind::Unloaded,

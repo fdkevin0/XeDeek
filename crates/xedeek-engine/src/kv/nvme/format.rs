@@ -11,8 +11,8 @@ pub use crate::kv::nvme::codec::{decode_index, encode_index};
 
 /// Alignment granularity (4 KiB) for `O_DIRECT` block files and headers.
 pub const DIRECT_IO_ALIGN: usize = 4096;
-/// Maximum logical payload bytes stored in one content-addressed KV pool block (`64 KiB`).
-pub const KV_BLOCK_DATA_BYTES: usize = 64 * 1024;
+/// Maximum logical payload bytes stored in one content-addressed KV pool block (`1 MiB`).
+pub const KV_BLOCK_DATA_BYTES: usize = 1024 * 1024;
 /// Default bounded in-memory prefetch cache budget for multi-session L3 warm-up (`64 MiB`).
 pub const DEFAULT_PREFETCH_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -26,7 +26,7 @@ pub const MAX_SKETCH_ELEMS: usize = 65_536;
 pub const MAX_TOKEN_COUNT: usize = 4_194_304;
 /// Upper bound on entry count accepted during index decoding.
 pub const MAX_ENTRY_COUNT: usize = 1_048_576;
-/// Upper bound on block references per single checkpoint (`262_144 * 64 KiB = 16 GiB`).
+/// Upper bound on block references per single checkpoint (`262_144 * 1 MiB = 256 GiB`).
 pub const MAX_BLOCK_COUNT: usize = 262_144;
 
 /// Magic header for 4 KiB-aligned content-addressed `.blk` pool files.

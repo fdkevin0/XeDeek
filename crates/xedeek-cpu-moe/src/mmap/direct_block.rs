@@ -21,8 +21,8 @@ use crate::error::CpuMoeError;
 
 /// Alignment granularity in bytes for `O_DIRECT` block files (`4 KiB`).
 pub const DIRECT_BLOCK_ALIGN: usize = 4096;
-/// Default concurrent `io_uring` queue depth for batched L3 block I/O (`64`).
-pub const DIRECT_BLOCK_DEFAULT_QD: usize = 64;
+/// Default concurrent `io_uring` queue depth for batched L3 block I/O (`16`, ~16 MiB DMA pool at 1 MiB blocks).
+pub const DIRECT_BLOCK_DEFAULT_QD: usize = 16;
 
 /// One 4 KiB-aligned atomic block write request.
 #[derive(Debug, Clone, Copy)]
@@ -272,13 +272,9 @@ impl DirectBlockIo {
             return Err(err);
         }
 
-        for (file, _, _, _) in &opened {
-            if let Err(err) = file.sync_data() {
-                cleanup_opened_tmps(opened);
-                return Err(err.into());
-            }
-        }
-
+        // L3 `.blk` files are rebuildable cache entries written with `O_DIRECT` + atomic `.tmp`
+        // rename and verified by `XDKBLK01` checksum + SHA-256 on load; skip per-file `fdatasync`
+        // so multi-hundred-block checkpoints commit at NVMe bandwidth instead of journal-flush rate.
         let mut rename_pairs: Vec<(PathBuf, &Path)> = Vec::with_capacity(opened.len());
         for (file, tmp, dst, _) in opened {
             drop(file);

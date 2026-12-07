@@ -9,8 +9,8 @@ use crate::kv::nvme::format::{
     BLOCK_HEADER_BYTES,
 };
 use crate::kv::nvme::index::NvmeIndex;
-use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::collections::HashMap;
+use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -187,12 +187,8 @@ pub(crate) fn write_blocks_direct(
         return Ok(());
     }
     let mut encoded: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(blocks.len());
-    let mut dirs_to_sync: HashSet<PathBuf> = HashSet::new();
     for &(bh, payload) in blocks {
         let path = block_path_for_hash(cache_dir, bh);
-        if let Some(parent) = path.parent() {
-            dirs_to_sync.insert(parent.to_path_buf());
-        }
         encoded.push((path, encode_block_file(bh, payload)));
     }
 
@@ -201,10 +197,6 @@ pub(crate) fn write_blocks_direct(
         .map(|(path, data)| DirectBlockWrite { path, data })
         .collect();
     io.write_blocks_batch(&writes).map_err(map_block_io_err)?;
-
-    for dir in dirs_to_sync {
-        fsync_dir_best_effort(&dir);
-    }
     Ok(())
 }
 
@@ -282,11 +274,5 @@ pub(crate) fn map_block_io_err(err: CpuMoeError) -> KvError {
         CpuMoeError::Io(io_err) => KvError::Io(io_err),
         CpuMoeError::InvalidArgument(msg) => KvError::NvmeCorruptBlob(msg),
         other => KvError::Io(std::io::Error::other(other.to_string())),
-    }
-}
-
-pub(crate) fn fsync_dir_best_effort(dir: &Path) {
-    if let Ok(dfd) = File::open(dir) {
-        let _ = dfd.sync_all();
     }
 }

@@ -23,7 +23,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use xedeek_cpu_moe::{DirectBlockIo, DIRECT_BLOCK_DEFAULT_QD};
 
 const INDEX_DEBOUNCE: Duration = Duration::from_millis(1500);
@@ -418,6 +418,7 @@ impl NvmePrefixStore {
             }
         }
 
+        let t0 = Instant::now();
         let fetched = if missing_reqs.is_empty() {
             HashMap::new()
         } else {
@@ -433,6 +434,7 @@ impl NvmePrefixStore {
                 &missing_reqs,
             )?
         };
+        let blocks_read = fetched.len();
 
         let mut state_off = 0usize;
         for i in 0..state_block_count {
@@ -474,6 +476,13 @@ impl NvmePrefixStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .record_hit(hash, now_s);
+        tracing::info!(
+            tokens = meta.token_count,
+            blocks_read,
+            prefetch_hits = prefetch_hit_count,
+            elapsed_ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
+            "L3 NVMe block pool restore complete"
+        );
         Ok(())
     }
 
@@ -733,11 +742,21 @@ fn writer_loop(shared: &SharedState, mut worker_io: DirectBlockIo) {
             if wrote {
                 q.unpersisted_writes += 1;
             }
-            let batch_due = q.unpersisted_writes >= INDEX_PERSIST_BATCH;
-            if batch_due {
+            // Persist `index.bin` immediately when the write queue drains (so crash/restart never
+            // loses committed blocks), while still batching rapid bursts up to `INDEX_PERSIST_BATCH`.
+            let persist_now = q.unpersisted_writes >= INDEX_PERSIST_BATCH
+                || (q.unpersisted_writes > 0 && q.queue.is_empty());
+            if persist_now {
                 q.unpersisted_writes = 0;
                 drop(q);
                 persist_index_if_dirty(shared);
+                let q = shared
+                    .queue_mutex
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if q.queue.is_empty() && q.prefetch_queue.is_empty() && !q.flush_requested {
+                    shared.flush_cv.notify_all();
+                }
             } else if q.queue.is_empty() && q.prefetch_queue.is_empty() && !q.flush_requested {
                 shared.flush_cv.notify_all();
             }
@@ -848,6 +867,8 @@ fn process_write_job(
     worker_io: &mut DirectBlockIo,
     mut job: WriteJob,
 ) -> bool {
+    let t0 = Instant::now();
+    let tokens = job.meta.token_count;
     let aux_slice = if job.meta.has_aux {
         job.aux_hidden.as_deref()
     } else {
@@ -935,6 +956,22 @@ fn process_write_job(
     shared.blocks_deduped.fetch_add(deduped, Ordering::Relaxed);
     shared.stores.fetch_add(1, Ordering::Relaxed);
     let _ = run_gc(shared, Some(job.hash), false);
+    let (unique_blocks, disk_bytes) = {
+        let idx = shared
+            .index_mutex
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (idx.unique_blocks(), idx.total_disk_bytes())
+    };
+    tracing::info!(
+        tokens,
+        blocks_written = physically_written,
+        blocks_deduped = deduped,
+        unique_blocks,
+        disk_mb = format_args!("{:.1}", disk_bytes as f64 / (1024.0 * 1024.0)),
+        elapsed_ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
+        "L3 NVMe block pool store complete"
+    );
     true
 }
 
