@@ -23,7 +23,8 @@ use crate::flash_next::model_types::{DevSlice, DynamicHcDeviceWeights, LoadedMod
 use crate::flash_next::prep::budget::MAX_VERIFY_M;
 use crate::flash_next::runtime_ops::{run_dynamic_hc_input, stage_token_embeddings};
 use crate::flash_next::runtime_ple_lm::{
-    launch_real_ple_gpu_slot, run_real_ple_step, stage_real_ple_host_slot,
+    begin_real_ple_prefetch_slot, launch_real_ple_gpu_slot, run_real_ple_step,
+    stage_real_ple_host_slot,
 };
 use crate::flash_next::sparse_qsa::{
     mirror_vram_kv_pages_to_host, run_host_sparse_qsa_rows, run_in_vram_sparse_qsa,
@@ -461,14 +462,8 @@ pub(crate) fn run_verify_layers(
     dense_prefix_m: usize,
 ) -> Result<(), EngineError> {
     let (m, m_i32) = (clamped.len(), clamped.len() as i32);
-    if let Some(rp) = model.ple.real_state() {
-        rp.cache.prefetch_tokens_willneed(
-            &rp.backing,
-            &rp.meta,
-            model.tok_hist,
-            clamped,
-            pos_start,
-        );
+    if model.ple.is_real() {
+        begin_real_ple_prefetch_slot(model, 0, clamped, pos_start)?;
     }
 
     let layers = std::sync::Arc::clone(&model.layers);

@@ -22,8 +22,8 @@ use crate::flash_next::runtime_ops::{
     run_dynamic_hc_input, stage_token_embeddings,
 };
 use crate::flash_next::runtime_ple_lm::{
-    launch_real_ple_gpu_slot, run_last_token_lm_head, run_real_ple_step_slot,
-    stage_real_ple_host_slot,
+    begin_real_ple_prefetch_slot, launch_real_ple_gpu_slot, run_last_token_lm_head,
+    run_real_ple_step_slot, stage_real_ple_host_slot,
 };
 use crate::flash_next::sparse_qsa::{
     run_host_sparse_qsa_row_slot, run_host_sparse_qsa_rows, sparse_budget_for,
@@ -169,14 +169,8 @@ pub(crate) fn run_prefill_chunk_layers(
         && ple_layer < n_layers
         && model.ple.is_real()
         && model.layers[ple_layer].attn_dhc.active;
-    if let Some(rp) = model.ple.real_state() {
-        rp.cache.prefetch_tokens_willneed(
-            &rp.backing,
-            &rp.meta,
-            model.tok_hist,
-            clamped,
-            pos_start,
-        );
+    if model.ple.is_real() {
+        begin_real_ple_prefetch_slot(model, 0, clamped, pos_start)?;
     }
     for l in 0..n_layers {
         let pre_staged = ple_overlap && l == ple_layer;
@@ -252,10 +246,8 @@ pub fn prefill_chunk_slot(
     let vocab_max = model.config.vocab_size.saturating_sub(1) as i32;
     let clamped: Vec<i32> = toks.iter().map(|&t| t.clamp(0, vocab_max)).collect();
     stage_token_embeddings(model, &clamped, pos_start)?;
-    let slot_hist = model.tok_hist_slot(slot);
-    if let Some(rp) = model.ple.real_state() {
-        rp.cache
-            .prefetch_tokens_willneed(&rp.backing, &rp.meta, slot_hist, &clamped, pos_start);
+    if model.ple.is_real() {
+        begin_real_ple_prefetch_slot(model, slot, &clamped, pos_start)?;
     }
     let n_layers = model.layers.len();
     let ple_layer = model.config.ple_layer as usize;

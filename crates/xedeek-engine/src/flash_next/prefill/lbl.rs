@@ -125,14 +125,15 @@ fn run_lbl_inner(
             mm.overlay_embeddings(pos_start, win_m, hidden, dst);
         }
     }
-    if let Some(rp) = model.ple.real_state() {
-        rp.cache.prefetch_tokens_willneed(
+    let lbl_tok_hist = model.tok_hist;
+    if let Some(rp) = model.ple.real_state_mut() {
+        rp.cache.begin_direct_prefetch_tokens(
             &rp.backing,
             &rp.meta,
-            model.tok_hist,
+            lbl_tok_hist,
             &lbl_ws.clamped_toks[..win_m.min(64)],
             pos_start,
-        );
+        )?;
     }
 
     let win_tok_hist = model.tok_hist;

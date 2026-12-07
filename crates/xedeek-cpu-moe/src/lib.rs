@@ -40,8 +40,10 @@ pub use doctor_probe::{
 pub use engine::CpuMoeEngine;
 pub use error::CpuMoeError;
 pub use mmap::{
-    fs_available_bytes, host_mem_available_bytes, inference_active_count, is_prewarm_complete,
-    InferenceActiveGuard, ReadOnlyMmap, TempFileMmap, TempFileMmapWriter,
+    align_direct_range, direct_ple_slot_bytes, fs_available_bytes, host_mem_available_bytes,
+    inference_active_count, is_prewarm_complete, DirectPleReader, DirectReadReq,
+    InferenceActiveGuard, ReadOnlyMmap, TempFileMmap, TempFileMmapWriter, DIRECT_PLE_BLOCK_BYTES,
+    DIRECT_PLE_MAX_BATCH,
 };
 pub use simd_util::{convert_f32_to_f16, prepare_x_bias_from_f32, prepare_x_f32, sum_u64_stream};
 pub use spin_pool::{build_physical_first_cpu_order, detect_cpu_topology, CpuTopology, SpinPool};

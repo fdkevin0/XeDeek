@@ -14,6 +14,9 @@ memmap2 = "0.9"
 thiserror.workspace = true
 xedeek-core.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring.workspace = true
+
 # Quarantined SIMD/mmap boundary; `src/lib.rs` opts in with `#![allow(unsafe_code)]`.
 [lints]
 workspace = true
