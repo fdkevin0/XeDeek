@@ -3,6 +3,7 @@
 mod batch;
 mod moe;
 pub(crate) mod sparse_qsa;
+mod sparse_qsa_nvme;
 
 pub use batch::forward_batch_decode_slots;
 pub(crate) use moe::supports_fused_router_shared_gu;

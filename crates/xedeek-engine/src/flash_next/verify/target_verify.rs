@@ -119,8 +119,8 @@ pub fn prefill_prompt_with_mtp(
         )?;
         mtp.reset_context(pos_start + prefix_len);
         off = prefix_len;
-    } else if pos_start == 0 {
-        mtp.reset_context(0);
+    } else if pos_start == 0 || mtp.remaining_ctx() < prompt_ids.len() {
+        mtp.reset_context(pos_start);
     }
     let (mut topk_vals, mut topk_ids) = (
         vec![0.0f32; MAX_VERIFY_M * GPU_VERIFY_TOPK],

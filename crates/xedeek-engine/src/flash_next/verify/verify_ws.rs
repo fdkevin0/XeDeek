@@ -1828,10 +1828,16 @@ impl VerifyWorkspace {
                 for sc in &mut hsk.slot_caches {
                     sc.invalidate_from(valid_end as i32);
                 }
+                if let Some(ref mut pool) = hsk.cold_pool {
+                    pool.invalidate_from_pos(valid_end);
+                }
             }
         } else if let Some(hsk) = model.host_sparse_kv.as_mut().filter(|h| h.migrated) {
             for sc in &mut hsk.slot_caches {
                 sc.invalidate_from(valid_end as i32);
+            }
+            if let Some(ref mut pool) = hsk.cold_pool {
+                pool.invalidate_from_pos(valid_end);
             }
         }
         model.kv_alloc.truncate_to_tokens(valid_end);

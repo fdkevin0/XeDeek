@@ -529,7 +529,17 @@ pub fn load_flash_next_model(
         .then(|| DenseNvfp4SeqBuf::allocate(&ctx, list, PREFILL_CHUNK_M.max(MAX_VERIFY_M)))
         .transpose()?;
 
-    let alloc_kv = alloc_kv_buffers(&cfg, num_qsa, &ctx, list, max_ctx, max_batch_size)?;
+    let alloc_kv = alloc_kv_buffers(
+        &cfg,
+        num_qsa,
+        &ctx,
+        list,
+        max_ctx,
+        max_batch_size,
+        &spill_dir,
+        opts.qsa_nvme_threshold_tokens,
+        opts.qsa_cold_window_pages,
+    )?;
     let kv_layers = alloc_kv.kv_layers;
     let d_kv_page_table = alloc_kv.d_kv_page_table;
     let extra_kv_page_tables = alloc_kv.extra_kv_page_tables;

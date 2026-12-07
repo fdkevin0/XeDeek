@@ -107,6 +107,12 @@ pub struct FlashNextLoadOptions {
     pub cold_expert_spill_dir: Option<PathBuf>,
     /// Optional explicit override for cold-expert host backing (`Auto` by default).
     pub cold_expert_backing: ColdExpertBackingOverride,
+    /// Optional `max_ctx` threshold above which QSA cold KV pages spill/stream via NVMe
+    /// (`None` = `131_072` tokens so `<= 128K` stays on the zero-overhead contiguous Host-USM path).
+    pub qsa_nvme_threshold_tokens: Option<usize>,
+    /// Optional bounded Pinned Host-USM window size in 64-token pages when QSA NVMe streaming is
+    /// active (`None` = `512` pages = `32,768` tokens).
+    pub qsa_cold_window_pages: Option<usize>,
 }
 
 impl Default for FlashNextLoadOptions {
@@ -130,6 +136,8 @@ impl Default for FlashNextLoadOptions {
             max_batch_size: 1,
             cold_expert_spill_dir: None,
             cold_expert_backing: ColdExpertBackingOverride::Auto,
+            qsa_nvme_threshold_tokens: None,
+            qsa_cold_window_pages: None,
         }
     }
 }
