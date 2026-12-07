@@ -1,0 +1,53 @@
+{
+  "git_sha": "fd02a39",
+  "hardware": {
+    "family": "FlashNextMoe",
+    "host_label": "Arc A770 16GB @ 16.0 Gbps + Ryzen 5 7500F (91.7 GiB DDR5)",
+    "hot_cap": 228
+  },
+  "host": "a770-16g-zen4",
+  "layer1": {
+    "decode_tok_s": {
+      "tg128@d0": 143.19,
+      "tg128@d4096": 114.27
+    },
+    "load_s": 12.47,
+    "peak_rss_gib": 18.3,
+    "peak_vram_gib": 15.32,
+    "prefill_tok_s": {
+      "pp2048": 1179.0,
+      "pp512": 1199.8
+    }
+  },
+  "layer2": {
+    "pure": {
+      "completed_requests": 24,
+      "error_rate_pct": 0.0,
+      "itl_p50_ms": 7.5,
+      "tok_s_per_user_mean": 130.46,
+      "tok_s_per_user_p50": 133.26,
+      "tok_s_total": 123.39,
+      "ttft_mean_ms": 108.44,
+      "ttft_p50_ms": 97.24,
+      "vram_gib": 15.32
+    }
+  },
+  "layer3": {
+    "flags": [],
+    "gates": {
+      "chat": true,
+      "load": true,
+      "memory": true,
+      "needle": true,
+      "reasoning": true,
+      "tools": true
+    },
+    "ok": true,
+    "peak_rss_gib": 18.534,
+    "peak_vram_gib": 15.715
+  },
+  "model": "qwen3.5-35b-a3b",
+  "protocol_sha256": "39368d7bdb78d7eccd0ee1961e4d0cb93f75aa419840a39a4cfea7e54d67b909",
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-07T15:39:17Z"
+}

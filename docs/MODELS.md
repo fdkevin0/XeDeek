@@ -8,12 +8,15 @@ XeDeek loads **standard HuggingFace Safetensors directories** directly with zero
 |---|---|---|---|---|---|
 | `Qwen4-35B-A3B` | `FlashNextMoe` | [`fdkevin/Qwen4-35B-A3B-W3GuW4Dn-AutoRound`](https://huggingface.co/fdkevin/Qwen4-35B-A3B-W3GuW4Dn-AutoRound) | `W3_GU_W4_DN` | Embedded MTP, `DFlash2`, CPU ViT | `256K` |
 | `Qwen3.8-Flash-Next` (180B) | `FlashNextMoe` | [`Intel/Qwen3.8-Flash-Next-W4A16-AutoRound`](https://huggingface.co/Intel/Qwen3.8-Flash-Next-W4A16-AutoRound) | `W4A16_G128` | Embedded MTP, `incoai/Qwen3.8-Flash-Next-DFlash2` | `256K` |
+| `Qwen3.5-35B-A3B` | `FlashNextMoe` | [`Intel/Qwen3.5-35B-A3B-int4-AutoRound`](https://huggingface.co/Intel/Qwen3.5-35B-A3B-int4-AutoRound) | `W4A16_G128` | Pure (`16K` 6/6 qualify) | `256K` |
+| `Qwen3-Coder-30B-A3B` | `HybridMoe` | [`Intel/Qwen3-Coder-30B-A3B-Instruct-int4-AutoRound`](https://huggingface.co/Intel/Qwen3-Coder-30B-A3B-Instruct-int4-AutoRound) | `W4A16_G128` | `PromptLookup` (`16K` 6/6 qualify) | `32K+` |
 | `Qwen3-30B-A3B` | `HybridMoe` | [`Intel/Qwen3-30B-A3B-Instruct-2507-int4-AutoRound`](https://huggingface.co/Intel/Qwen3-30B-A3B-Instruct-2507-int4-AutoRound) | `W4A16_G128` | `DFlash`/`DFlash2`, `PromptLookup` | `32K+` |
 | `Qwen3.5-27B` | `Qwen38Dense` | [`Intel/Qwen3.5-27B-int4-AutoRound`](https://huggingface.co/Intel/Qwen3.5-27B-int4-AutoRound) | `W4A16_G128` | `z-lab/Qwen3.5-27B-DFlash` | `32K+` |
+| `Llama-3.1-8B-Instruct` | `Qwen3Dense` | [`OPEA/Meta-Llama-3.1-8B-Instruct-int4-sym-inc`](https://huggingface.co/OPEA/Meta-Llama-3.1-8B-Instruct-int4-sym-inc) | `W4A16_G128` | Pure (`16K` 6/6 qualify) | `128K` |
 | `Qwen3-8B` | `Qwen3Dense` | [`Intel/Qwen3-8B-int4-AutoRound`](https://huggingface.co/Intel/Qwen3-8B-int4-AutoRound) | `W4A16_G128` | `z-lab/Qwen3-8B-DFlash-b16`, `EAGLE-3` | `32K+` |
 | `Inkling-2-Mini` | `InklingLoopedMoe` | [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | `NVFP4_G16` | Embedded `DSpark` MTP (`mtp.safetensors`) | `16K` |
 
-Compatible unbenchmarked siblings supported by the same loaders include `Qwen4-35B-A3B-W4A16-AutoRound`, `Qwen3.8-27B`, `Qwen3.5-{9B,35B-A3B}`, `Qwen3-Coder-Next`, `Qwen3-Coder-30B-A3B-Instruct`, `Qwen3-{0.6B,1.7B,4B,14B,32B}`, `Llama-3.1/3.2/3.3` (`head_dim=128`), and non-SWA `Mistral` (`head_dim=128`, e.g. `Mistral-Small-24B`; note: >24B W4 models exceed a single 16 GB Arc A770).
+Available sibling checkpoints supported by the same loaders include [`fdkevin/Qwen3.8-Flash-Next-W3GuW4Dn-AutoRound`](https://huggingface.co/fdkevin/Qwen3.8-Flash-Next-W3GuW4Dn-AutoRound) (`W3_GU_W4_DN` sibling of `Qwen3.8-Flash-Next` with 32 isolated pure-PLE shards), `Qwen4-35B-A3B-W4A16-AutoRound`, `Qwen3.8-27B`, `Qwen3.5-9B`, `Qwen3-Coder-Next`, `Qwen3-{0.6B,1.7B,4B,14B,32B}`, `Llama-3.2/3.3` (`head_dim=128`), and non-SWA `Mistral` (`head_dim=128`, e.g. `Mistral-Small-24B`; note: >24B W4 models exceed a single 16 GB Arc A770).
 
 ## Ready-to-Use `models.json` Recipes
 
