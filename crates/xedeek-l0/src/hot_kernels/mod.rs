@@ -343,6 +343,24 @@ pub enum HotKernel {
         softcap: bool,
     },
     MoeNvfp4DownGroupedStage1,
+
+    MoeMxfp4GateUpSwiglu {
+        sk_idx: usize,
+    },
+    MoeMxfp4DownAccum {
+        sk_idx: usize,
+    },
+    MoeMxfp4GateUpSwigluGrouped,
+    MoeMxfp4DownGroupedStage1,
+    GptOssRouterTopk,
+
+    QkvBiasRopeKvwrite64,
+    Gqa64SinkDecode {
+        sk_idx: usize,
+    },
+    Gqa64SinkPrefill,
+    AddBiasResidualF16,
+    ZeroPadRowsF16,
 }
 
 // Flat offset layout for `HotKernel::index` (total = 426 slots).
@@ -422,7 +440,9 @@ const OFF_GDN_CHUNK_A: usize = OFF_GDN_STATE_CPY + 1; // 3
 const OFF_GDN_CHUNK_B: usize = OFF_GDN_CHUNK_A + 3; // 3
 const OFF_GDN_RESTORE_36L: usize = OFF_GDN_CHUNK_B + 3; // 1
 
-const OFF_Q38_QKNORM: usize = OFF_GDN_RESTORE_36L + 1; // 2
+// Anchor midpoint to bound const-eval recursion depth well below rustc's default limit (128).
+const OFF_Q38_QKNORM: usize = 376; // 2
+const _: () = assert!(OFF_Q38_QKNORM == OFF_GDN_RESTORE_36L + 1);
 const OFF_Q38_QKNORM_IDX: usize = OFF_Q38_QKNORM + 2; // 2
 const OFF_Q38_GQA_DEC: usize = OFF_Q38_QKNORM_IDX + 2; // 3
 const OFF_Q38_GQA_DEC_S1: usize = OFF_Q38_GQA_DEC + 3; // 1
@@ -478,8 +498,18 @@ const OFF_MOE_NVFP4_DN: usize = OFF_MOE_NVFP4_GU + 6; // 3
 const OFF_MOE_NVFP4_DN_SCONV: usize = OFF_MOE_NVFP4_DN + 3; // 3
 const OFF_MOE_NVFP4_GU_GRP: usize = OFF_MOE_NVFP4_DN_SCONV + 3; // 2
 const OFF_MOE_NVFP4_DN_GRP: usize = OFF_MOE_NVFP4_GU_GRP + 2; // 1
+const OFF_MOE_MXFP4_GU: usize = OFF_MOE_NVFP4_DN_GRP + 1; // 3
+const OFF_MOE_MXFP4_DN: usize = OFF_MOE_MXFP4_GU + 3; // 3
+const OFF_MOE_MXFP4_GU_GRP: usize = OFF_MOE_MXFP4_DN + 3; // 1
+const OFF_MOE_MXFP4_DN_GRP: usize = OFF_MOE_MXFP4_GU_GRP + 1; // 1
+const OFF_GPT_OSS_ROUTER: usize = OFF_MOE_MXFP4_DN_GRP + 1; // 1
+const OFF_QKV_BIAS_ROPE_64: usize = OFF_GPT_OSS_ROUTER + 1; // 1
+const OFF_GQA64_SINK_DEC: usize = OFF_QKV_BIAS_ROPE_64 + 1; // 4
+const OFF_GQA64_SINK_PRE: usize = OFF_GQA64_SINK_DEC + 4; // 1
+const OFF_ADD_BIAS_RES_F16: usize = OFF_GQA64_SINK_PRE + 1; // 1
+const OFF_ZERO_PAD_ROWS_F16: usize = OFF_ADD_BIAS_RES_F16 + 1; // 1
 
-pub(crate) const HOT_KERNEL_COUNT: usize = OFF_MOE_NVFP4_DN_GRP + 1;
+pub(crate) const HOT_KERNEL_COUNT: usize = OFF_ZERO_PAD_ROWS_F16 + 1;
 
 impl HotKernel {
     #[inline]
@@ -671,6 +701,16 @@ impl HotKernel {
                 OFF_MOE_NVFP4_GU_GRP + softcap as usize
             }
             Self::MoeNvfp4DownGroupedStage1 => OFF_MOE_NVFP4_DN_GRP,
+            Self::MoeMxfp4GateUpSwiglu { sk_idx } => OFF_MOE_MXFP4_GU + sk_idx,
+            Self::MoeMxfp4DownAccum { sk_idx } => OFF_MOE_MXFP4_DN + sk_idx,
+            Self::MoeMxfp4GateUpSwigluGrouped => OFF_MOE_MXFP4_GU_GRP,
+            Self::MoeMxfp4DownGroupedStage1 => OFF_MOE_MXFP4_DN_GRP,
+            Self::GptOssRouterTopk => OFF_GPT_OSS_ROUTER,
+            Self::QkvBiasRopeKvwrite64 => OFF_QKV_BIAS_ROPE_64,
+            Self::Gqa64SinkDecode { sk_idx } => OFF_GQA64_SINK_DEC + sk_idx,
+            Self::Gqa64SinkPrefill => OFF_GQA64_SINK_PRE,
+            Self::AddBiasResidualF16 => OFF_ADD_BIAS_RES_F16,
+            Self::ZeroPadRowsF16 => OFF_ZERO_PAD_ROWS_F16,
         }
     }
 
@@ -768,7 +808,7 @@ struct KernelMeta<'a> {
 }
 
 fn find_in_meta<F>(
-    units: &[Vec<KernelMeta<'_>>; 13],
+    units: &[Vec<KernelMeta<'_>>; KernelUnit::ALL.len()],
     unit: KernelUnit,
     mut pred: F,
 ) -> Option<(u8, u16)>
@@ -789,8 +829,10 @@ fn is_esimd_sub(m: KernelMeta<'_>, sub: &str) -> bool {
     m.simd_size == 1 && m.name.contains(sub)
 }
 
-pub(crate) fn build_hot_kernel_table(units: &[&[Kernel]; 13]) -> Vec<Option<(u8, u16)>> {
-    let meta: [Vec<KernelMeta<'_>>; 13] = std::array::from_fn(|uid| {
+pub(crate) fn build_hot_kernel_table(
+    units: &[&[Kernel]; KernelUnit::ALL.len()],
+) -> Vec<Option<(u8, u16)>> {
+    let meta: [Vec<KernelMeta<'_>>; KernelUnit::ALL.len()] = std::array::from_fn(|uid| {
         units[uid]
             .iter()
             .enumerate()
@@ -805,7 +847,9 @@ pub(crate) fn build_hot_kernel_table(units: &[&[Kernel]; 13]) -> Vec<Option<(u8,
     resolve_hot_table_from_meta(&meta)
 }
 
-fn resolve_hot_table_from_meta(units: &[Vec<KernelMeta<'_>>; 13]) -> Vec<Option<(u8, u16)>> {
+fn resolve_hot_table_from_meta(
+    units: &[Vec<KernelMeta<'_>>; KernelUnit::ALL.len()],
+) -> Vec<Option<(u8, u16)>> {
     let mut table = vec![None; HOT_KERNEL_COUNT];
     let mut set =
         |key: HotKernel, unit: KernelUnit, pred: &mut dyn FnMut(KernelMeta<'_>) -> bool| {
@@ -1713,6 +1757,63 @@ fn resolve_hot_table_from_meta(units: &[Vec<KernelMeta<'_>>; 13]) -> Vec<Option<
         KernelUnit::Nvfp4,
         &mut |k| is_esimd_sub(k, "launch_moe_nvfp4_down_grouped_xmx_stage1E"),
     );
+
+    // 14. Mxfp4
+    for (sk_idx, sk) in SK_MOE_DN.into_iter().enumerate() {
+        let p = format!("launch_moe_mxfp4_gate_up_swiglu_implILi{sk}EE");
+        set(
+            HotKernel::MoeMxfp4GateUpSwiglu { sk_idx },
+            KernelUnit::Mxfp4,
+            &mut |k| is_esimd_sub(k, &p),
+        );
+        let pd = format!("launch_moe_mxfp4_down_accum_implILi{sk}EE");
+        set(
+            HotKernel::MoeMxfp4DownAccum { sk_idx },
+            KernelUnit::Mxfp4,
+            &mut |k| is_esimd_sub(k, &pd),
+        );
+    }
+    set(
+        HotKernel::MoeMxfp4GateUpSwigluGrouped,
+        KernelUnit::Mxfp4,
+        &mut |k| is_esimd_sub(k, "launch_moe_mxfp4_gate_up_swiglu_grouped_xmxE"),
+    );
+    set(
+        HotKernel::MoeMxfp4DownGroupedStage1,
+        KernelUnit::Mxfp4,
+        &mut |k| is_esimd_sub(k, "launch_moe_mxfp4_down_grouped_xmx_stage1E"),
+    );
+    set(HotKernel::GptOssRouterTopk, KernelUnit::Mxfp4, &mut |k| {
+        is_esimd_sub(k, "launch_gpt_oss_router_topkE")
+    });
+
+    // 15. Gqa64Sink
+    set(
+        HotKernel::QkvBiasRopeKvwrite64,
+        KernelUnit::Gqa64Sink,
+        &mut |k| is_esimd_sub(k, "launch_qkv_bias_rope_kvwrite_64E"),
+    );
+    for (sk_idx, sk) in SK_INKLING.into_iter().enumerate() {
+        let p = format!("launch_gqa64_sink_decode_implILi{sk}EE");
+        set(
+            HotKernel::Gqa64SinkDecode { sk_idx },
+            KernelUnit::Gqa64Sink,
+            &mut |k| is_esimd_sub(k, &p),
+        );
+    }
+    set(
+        HotKernel::Gqa64SinkPrefill,
+        KernelUnit::Gqa64Sink,
+        &mut |k| is_esimd_sub(k, "launch_gqa64_sink_prefillE"),
+    );
+    set(
+        HotKernel::AddBiasResidualF16,
+        KernelUnit::Gqa64Sink,
+        &mut |k| is_esimd_sub(k, "launch_add_bias_residual_f16E"),
+    );
+    set(HotKernel::ZeroPadRowsF16, KernelUnit::Gqa64Sink, &mut |k| {
+        is_esimd_sub(k, "launch_zero_pad_rows_f16E")
+    });
 
     table
 }

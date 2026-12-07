@@ -141,8 +141,22 @@ fn v3_moe_v4_inkling_v5_qwen38_presets_and_role_ids() {
 
     assert_eq!(TensorDType::W3A16G64 as u32, 5);
     assert_eq!(TensorDType::Nvfp4G16 as u32, 6);
+    assert_eq!(TensorDType::Mxfp4G32 as u32, 8);
     assert!(TensorDType::try_from(99).is_err());
     assert!(AttnGateType::try_from(99).is_err());
+
+    let goss = ModelConfig::gpt_oss_20b();
+    goss.validate().unwrap();
+    assert_eq!(goss.family, ModelFamily::GptOssMoe);
+    assert!(goss.family.is_moe());
+    assert_eq!(goss.num_full_attn_layers(), 12);
+    assert!(goss.is_swa_layer(0));
+    assert!(!goss.is_swa_layer(1));
+    assert!(goss.is_swa_layer(22));
+    assert!(!goss.is_swa_layer(23));
+    assert_eq!(goss.q_dim(), 4096);
+    assert_eq!(goss.kv_dim(), 512);
+    assert_eq!(goss.qkv_dim(), 5120);
 }
 
 #[test]

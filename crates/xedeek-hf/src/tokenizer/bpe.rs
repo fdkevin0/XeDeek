@@ -148,6 +148,18 @@ const MISTRAL_SPEC: ChatTemplateSpec = ChatTemplateSpec {
     reasoning_only_after_last_user_query: false,
 };
 
+const HARMONY_SPEC: ChatTemplateSpec = ChatTemplateSpec {
+    opens_think_prefix_when_enabled: false,
+    uses_xml_tool_calls: false,
+    uses_native_tool_role: true,
+    gen_prefix_thinking: "",
+    gen_prefix_no_thinking: "",
+    history_think_open: "<|channel|>analysis<|message|>",
+    history_think_close: "<|end|>",
+    always_wrap_assistant_think: false,
+    reasoning_only_after_last_user_query: true,
+};
+
 /// Chat prompt formatting dialect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatTemplateStyle {
@@ -165,6 +177,8 @@ pub enum ChatTemplateStyle {
     Llama3,
     /// Mistral Instruct template (`<s>[INST] ... [/INST]...</s>`).
     Mistral,
+    /// OpenAI Harmony protocol (`gpt-oss`: `<|start|>` / `<|channel|>` / `<|message|>` / `<|end|>` / `<|call|>` / `<|return|>`).
+    Harmony,
 }
 
 impl ChatTemplateStyle {
@@ -179,6 +193,7 @@ impl ChatTemplateStyle {
             Self::Qwen4 => &QWEN4_SPEC,
             Self::Llama3 => &LLAMA3_SPEC,
             Self::Mistral => &MISTRAL_SPEC,
+            Self::Harmony => &HARMONY_SPEC,
         }
     }
 
@@ -343,6 +358,7 @@ impl BpeTokenizer {
             ExplicitTemplateDialect::Llama3 => ChatTemplateStyle::Llama3,
             ExplicitTemplateDialect::Mistral => ChatTemplateStyle::Mistral,
             ExplicitTemplateDialect::Inkling => ChatTemplateStyle::Inkling,
+            ExplicitTemplateDialect::Harmony => ChatTemplateStyle::Harmony,
             ExplicitTemplateDialect::Auto => match self.pretok_mode {
                 PreTokenizerMode::O200kBase => ChatTemplateStyle::Inkling,
                 PreTokenizerMode::Qwen3
@@ -563,6 +579,8 @@ fn classify_template_str(template: &str) -> ExplicitTemplateDialect {
         ExplicitTemplateDialect::Mistral
     } else if template.contains("<|message_model|>") {
         ExplicitTemplateDialect::Inkling
+    } else if template.contains("<|channel|>") && template.contains("<|message|>") {
+        ExplicitTemplateDialect::Harmony
     } else {
         ExplicitTemplateDialect::Auto
     }
@@ -600,6 +618,7 @@ fn detect_dir_template_hints(dir: &Path) -> (bool, bool, ExplicitTemplateDialect
                 dialect = match mtype.as_deref() {
                     Some("llama") => ExplicitTemplateDialect::Llama3,
                     Some("mistral") => ExplicitTemplateDialect::Mistral,
+                    Some("gpt_oss") => ExplicitTemplateDialect::Harmony,
                     _ => ExplicitTemplateDialect::Auto,
                 };
             }

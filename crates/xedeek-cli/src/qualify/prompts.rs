@@ -286,12 +286,13 @@ pub fn parse_reasoning_output(content: &str, reasoning_content: &str) -> ParsedR
         if let Some(close_rel) = after_open.find("</think>") {
             let think_text = after_open[..close_rel].trim().to_owned();
             let answer_text = after_open[close_rel + "</think>".len()..].trim().to_owned();
-            let has_separation = !think_text.is_empty() && !answer_text.is_empty();
-            return ParsedReasoning {
-                has_separation,
-                think_text,
-                answer_text,
-            };
+            if !think_text.is_empty() && !answer_text.is_empty() {
+                return ParsedReasoning {
+                    has_separation: true,
+                    think_text,
+                    answer_text,
+                };
+            }
         }
     }
 
@@ -467,6 +468,18 @@ mod tests {
 
         let missing_think = parse_reasoning_output("955", "");
         assert!(!missing_think.has_separation);
+
+        // Native channel separation (`reasoning_content`) takes precedence when `content` wraps its
+        // final answer inside literal `<think>...</think>` without trailing text.
+        let harmony_wrapped = parse_reasoning_output(
+            "<think>1073 - 118 = 955</think>",
+            "Compute (37 * 29) - 118 = 955.",
+        );
+        assert!(harmony_wrapped.has_separation);
+        assert!(contains_isolated_answer(
+            &harmony_wrapped.answer_text,
+            "955"
+        ));
 
         assert!(contains_isolated_answer("955", "955"));
         assert!(contains_isolated_answer("The final answer is 955.", "955"));

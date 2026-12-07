@@ -109,6 +109,7 @@ def main() -> int:
     w3_rs = read_text(os.path.join(root, "crates/xedeek-core/src/quant/w3a16.rs"))
     q8_rs = read_text(os.path.join(root, "crates/xedeek-core/src/quant/q8.rs"))
     nvfp4_rs = read_text(os.path.join(root, "crates/xedeek-core/src/quant/nvfp4.rs"))
+    mxfp4_rs = read_text(os.path.join(root, "crates/xedeek-core/src/quant/mxfp4.rs"))
     unit_rs = read_text(os.path.join(root, "crates/xedeek-l0/src/unit.rs"))
     w4_ops_rs = read_text(os.path.join(root, "crates/xedeek-l0/src/ops/w4a16.rs"))
     build_sh = read_text(os.path.join(root, "scripts/build_zebin_pack.sh"))
@@ -193,6 +194,19 @@ def main() -> int:
         if cpp_nvfp4.get(ck) != rust_nvfp4.get(rk):
             errors.append(
                 f"Nvfp4G16Spec drift: C++ {ck}={cpp_nvfp4.get(ck)} vs Rust {rk}={rust_nvfp4.get(rk)}"
+            )
+
+    cpp_mxfp4 = parse_cpp_struct_consts(abi_hpp, "Mxfp4G32Spec")
+    rust_mxfp4 = parse_rust_impl_consts(mxfp4_rs, "Mxfp4G32Spec")
+    for ck, rk in [
+        ("kGroupSize", "GROUP_SIZE"),
+        ("kKBlock", "K_BLOCK"),
+        ("kPackPerU32", "PACK_PER_U32"),
+        ("kTileN", "TILE_N"),
+    ]:
+        if cpp_mxfp4.get(ck) != rust_mxfp4.get(rk):
+            errors.append(
+                f"Mxfp4G32Spec drift: C++ {ck}={cpp_mxfp4.get(ck)} vs Rust {rk}={rust_mxfp4.get(rk)}"
             )
 
     # 3. ABI struct layout static_asserts in esimd_abi_types.hpp

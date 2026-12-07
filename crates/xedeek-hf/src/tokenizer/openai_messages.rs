@@ -92,6 +92,14 @@ fn format_inkling_tool_call(out: &mut String, fn_name: &str, args_val: &Value) {
     out.push_str("}<|end_message|>");
 }
 
+fn format_harmony_tool_call(out: &mut String, fn_name: &str, args_val: &Value) {
+    out.push_str("<|start|>assistant to=functions.");
+    out.push_str(fn_name);
+    out.push_str("<|channel|>commentary json<|message|>");
+    out.push_str(&serde_json::to_string(args_val).unwrap_or_else(|_| "{}".to_owned()));
+    out.push_str("<|call|>");
+}
+
 fn format_assistant_tool_calls(msg: &Value, cm: &mut ChatMessage, style: ChatTemplateStyle) {
     let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) else {
         return;
@@ -111,6 +119,13 @@ fn format_assistant_tool_calls(msg: &Value, cm: &mut ChatMessage, style: ChatTem
 
         if style == ChatTemplateStyle::Inkling {
             format_inkling_tool_call(&mut cm.tool_calls_markup, fn_name, &args_val);
+            continue;
+        }
+        if style == ChatTemplateStyle::Harmony {
+            if !fn_name.is_empty() {
+                cm.name = Some(fn_name.to_owned());
+            }
+            format_harmony_tool_call(&mut cm.tool_calls_markup, fn_name, &args_val);
             continue;
         }
 
@@ -183,7 +198,12 @@ pub fn parse_chat_messages(body: &Value, style: ChatTemplateStyle) -> Vec<ChatMe
             {
                 r.clone_into(&mut cm.reasoning_content);
             }
-            if cm.reasoning_content.is_empty() && style != ChatTemplateStyle::Inkling {
+            if cm.reasoning_content.is_empty()
+                && !matches!(
+                    style,
+                    ChatTemplateStyle::Inkling | ChatTemplateStyle::Harmony
+                )
+            {
                 if let Some(open) = cm.content.find("<think>") {
                     let body_start = open + "<think>".len();
                     if let Some(rel_close) = cm.content[body_start..].find("</think>") {
@@ -196,7 +216,10 @@ pub fn parse_chat_messages(body: &Value, style: ChatTemplateStyle) -> Vec<ChatMe
                     }
                 }
             }
-            if style != ChatTemplateStyle::Inkling {
+            if !matches!(
+                style,
+                ChatTemplateStyle::Inkling | ChatTemplateStyle::Harmony
+            ) {
                 let trimmed_reasoning = trim_rn(&cm.reasoning_content).to_owned();
                 cm.reasoning_content = trimmed_reasoning;
                 let trimmed_content = trim_leading_rn(&cm.content).to_owned();
@@ -206,7 +229,10 @@ pub fn parse_chat_messages(body: &Value, style: ChatTemplateStyle) -> Vec<ChatMe
             prev_was_tool = false;
             out.push(cm);
         } else if cm.role == "tool" {
-            if style == ChatTemplateStyle::Inkling {
+            if matches!(
+                style,
+                ChatTemplateStyle::Inkling | ChatTemplateStyle::Harmony
+            ) {
                 if cm.name.is_none() {
                     if let Some(call_id) = msg
                         .get("tool_call_id")
@@ -256,6 +282,8 @@ pub fn parse_chat_messages(body: &Value, style: ChatTemplateStyle) -> Vec<ChatMe
     {
         if style == ChatTemplateStyle::Inkling {
             inject_inkling_tools(&mut out, tools);
+        } else if style == ChatTemplateStyle::Harmony {
+            inject_harmony_tools(&mut out, tools);
         } else {
             inject_tools_into_system(&mut out, tools, style);
         }
@@ -295,6 +323,139 @@ fn inject_inkling_tools(out: &mut Vec<ChatMessage>, tools: &[Value]) {
     }
     let json_str = serde_json::to_string(&Value::Array(specs)).unwrap_or_else(|_| "[]".to_owned());
     out.insert(0, ChatMessage::new("tool_declare", json_str));
+}
+
+fn render_harmony_ts_type(spec: &Value) -> String {
+    let nullable = spec
+        .get("nullable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut base = match spec.get("type") {
+        Some(Value::String(t)) => match t.as_str() {
+            "string" => {
+                if let Some(en) = spec.get("enum").and_then(Value::as_array) {
+                    let parts: Vec<String> = en
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| format!("\"{s}\""))
+                        .collect();
+                    if !parts.is_empty() {
+                        return parts.join(" | ");
+                    }
+                }
+                "string".to_owned()
+            }
+            "number" | "integer" => "number".to_owned(),
+            "boolean" => "boolean".to_owned(),
+            "array" => {
+                let inner = spec
+                    .get("items")
+                    .map_or_else(|| "any".to_owned(), render_harmony_ts_type);
+                if inner.len() > 50 {
+                    "any[]".to_owned()
+                } else {
+                    format!("{inner}[]")
+                }
+            }
+            "object" => {
+                if let Some(props) = spec.get("properties").and_then(Value::as_object) {
+                    let req: Vec<&str> = spec
+                        .get("required")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    let mut s = String::from("{\n");
+                    for (idx, (k, v)) in props.iter().enumerate() {
+                        s.push_str(k);
+                        if !req.contains(&k.as_str()) {
+                            s.push('?');
+                        }
+                        s.push_str(": ");
+                        s.push_str(&render_harmony_ts_type(v));
+                        if idx + 1 < props.len() {
+                            s.push_str(", ");
+                        }
+                    }
+                    s.push('}');
+                    s
+                } else {
+                    "object".to_owned()
+                }
+            }
+            _ => "any".to_owned(),
+        },
+        Some(Value::Array(arr)) => {
+            let parts: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+            if parts.is_empty() {
+                "any".to_owned()
+            } else {
+                parts.join(" | ")
+            }
+        }
+        _ => "any".to_owned(),
+    };
+    if nullable && !base.contains("null") {
+        base.push_str(" | null");
+    }
+    base
+}
+
+fn inject_harmony_tools(out: &mut Vec<ChatMessage>, tools: &[Value]) {
+    let mut ts = String::from("## functions\n\nnamespace functions {\n\n");
+    for tool in tools {
+        let fn_val = tool.get("function").unwrap_or(tool);
+        let desc = fn_val
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let name = fn_val.get("name").and_then(Value::as_str).unwrap_or("");
+        if !desc.is_empty() {
+            ts.push_str("// ");
+            ts.push_str(desc);
+            ts.push('\n');
+        }
+        ts.push_str("type ");
+        ts.push_str(name);
+        ts.push_str(" = ");
+        if let Some(props) = fn_val
+            .get("parameters")
+            .and_then(|p| p.get("properties"))
+            .and_then(Value::as_object)
+        {
+            let req: Vec<&str> = fn_val
+                .get("parameters")
+                .and_then(|p| p.get("required"))
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            ts.push_str("(_: {\n");
+            for (k, v) in props {
+                if let Some(pdesc) = v.get("description").and_then(Value::as_str) {
+                    if !pdesc.is_empty() {
+                        ts.push_str("// ");
+                        ts.push_str(pdesc);
+                        ts.push('\n');
+                    }
+                }
+                ts.push_str(k);
+                if !req.contains(&k.as_str()) {
+                    ts.push('?');
+                }
+                ts.push_str(": ");
+                ts.push_str(&render_harmony_ts_type(v));
+                if let Some(def) = v.get("default") {
+                    ts.push_str(", // default: ");
+                    ts.push_str(&def.to_string());
+                }
+                ts.push_str(",\n");
+            }
+            ts.push_str("}) => any;\n\n");
+        } else {
+            ts.push_str("() => any;\n\n");
+        }
+    }
+    ts.push_str("} // namespace functions");
+    out.insert(0, ChatMessage::new("tool_declare", ts));
 }
 
 fn inject_tools_into_system(out: &mut Vec<ChatMessage>, tools: &[Value], style: ChatTemplateStyle) {

@@ -6,6 +6,8 @@ All notable changes to XeDeek are documented here following [Keep a Changelog](h
 
 ### Added
 
+- Native `openai/gpt-oss-20b` (`GptOssMoe`) support: lossless OCP `MXFP4_G32` (`esimd_mxfp4.cpp`), `head_dim=64` SWA-128 / learned-sink attention (`esimd_gqa64_sink.cpp`, aligned `kScaleLoad8`), OpenAI Harmony chat/reasoning/tool protocol, `128K` native context in `12.25 GiB` VRAM (`0.00 GiB` GTT), and live 3-layer benchmark ledger (`6/6` `16K` qualify PASS).
+- Live 3-layer benchmark ledgers and loader/tokenizer compatibility for `Qwen3.5-35B-A3B` (pre-quantized GDN linear projections + Swish GDN gate), `Qwen3-Coder-30B-A3B` (disabling baked-in `tokenizer.json` truncation + non-thinking template detection), and `Llama-3.1-8B-Instruct`.
 - Interactive terminal workbench (`xedeek tui`) with streaming chat, live `/api/metrics` telemetry, and model switching.
 - Declarative 3-layer benchmark matrix (`benchmarks/matrix.json`, `schemas/benchmark-matrix.schema.json`, `tools/bench.py`) using `aiperf spec_bench` with CI drift verification (`just bench-check`).
 - Content-addressed 4 KiB-aligned L3 NVMe KV block pool (`DirectBlockIo` + `io_uring` `O_DIRECT`) with cross-session Radix prefix deduplication, refcounted eviction, and non-blocking session prefetch.

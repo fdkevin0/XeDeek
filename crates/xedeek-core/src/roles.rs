@@ -28,6 +28,8 @@ pub enum TensorDType {
     Nvfp4G16 = 6,
     /// Raw OCP `FP8_E4M3FN` byte tensor (e.g. `NVFP4_G16` group-16 block scales).
     Fp8E4M3 = 7,
+    /// Lossless MXFP4 (`E2M1` 4-bit nibbles, `UE8M0` group-32 scales, `4.25 bpp`).
+    Mxfp4G32 = 8,
 }
 
 impl TryFrom<u32> for TensorDType {
@@ -43,6 +45,7 @@ impl TryFrom<u32> for TensorDType {
             5 => Ok(Self::W3A16G64),
             6 => Ok(Self::Nvfp4G16),
             7 => Ok(Self::Fp8E4M3),
+            8 => Ok(Self::Mxfp4G32),
             _ => Err(CoreError::UnknownDiscriminant {
                 kind: "TensorDType",
                 value,

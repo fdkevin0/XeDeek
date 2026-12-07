@@ -181,7 +181,9 @@ pub fn detect_prequant_format(hf_cfg: &Value) -> Result<PreQuantFormat, HfError>
                 Ok(PreQuantFormat::None)
             }
         }
-        "fp8" | "mxfp8" | "nvfp4" | "fbgemm_fp8" | "finegrained_fp8" => Ok(PreQuantFormat::None),
+        "fp8" | "mxfp8" | "nvfp4" | "mxfp4" | "fbgemm_fp8" | "finegrained_fp8" => {
+            Ok(PreQuantFormat::None)
+        }
         "modelopt" => {
             let algo = qcfg
                 .get("quant_algo")

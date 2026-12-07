@@ -16,6 +16,7 @@ pub mod hf;
 pub mod inkling;
 pub mod load;
 mod manifest;
+pub mod mxfp4;
 pub mod prequant;
 pub mod quant_ext;
 pub mod safetensors;
@@ -53,6 +54,10 @@ pub use load::{
     load_tensor_f16_bytes, pack_f32_linear, pack_ple_ram_table, probe_expert_dtypes,
     probe_gate_up_dtype, probe_linear_dtype, probe_qkv_dtype, DynamicHcPacked, PackedExpertBank,
     PackedLinear, PleMetaPacked, PleProjPacked, PrunedDraftLmHead,
+};
+pub use mxfp4::{
+    load_fused_qkv_bias_f16, load_fused_qkv_q8_padded_k, load_linear_q8_padded_k,
+    load_mxfp4_experts_layer, PackedMxfp4Experts,
 };
 pub use prequant::{
     concat_nvfp4_rows, concat_w4a16_rows, deinterleave_nvfp4_q_gate, deinterleave_w4a16_q_gate,

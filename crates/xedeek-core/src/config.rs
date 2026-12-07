@@ -1,5 +1,6 @@
 //! Validated runtime model configuration (`ModelConfig`) and built-in architecture presets.
 
+use crate::rope::RopeYarnParams;
 use crate::{AttnGateType, CoreError};
 
 /// Maximum number of EAGLE-3 / DFlash auxiliary hidden-state layers (`8`).
@@ -79,6 +80,8 @@ pub enum ModelFamily {
     Qwen38Dense,
     /// Hybrid GDN + QSA + Sparse MoE + Hyper-Connections / PLE (Qwen3.8-Flash-Next, Qwen4-35B-A3B).
     FlashNextMoe,
+    /// OpenAI `gpt-oss` Sparse MoE with native `MXFP4_G32`, `head_dim=64` SWA/Sink, and Harmony protocol.
+    GptOssMoe,
 }
 
 impl ModelFamily {
@@ -92,6 +95,7 @@ impl ModelFamily {
             Self::InklingLoopedMoe => "inkling-moe",
             Self::Qwen38Dense => "qwen38-dense",
             Self::FlashNextMoe => "flash-next-moe",
+            Self::GptOssMoe => "gpt-oss-moe",
         }
     }
 
@@ -139,7 +143,7 @@ impl ModelFamily {
                 supports_moe_pruning: true,
                 max_batch_size: 8,
             },
-            Self::Eagle3Draft => ModelFamilyCapabilities {
+            Self::Eagle3Draft | Self::GptOssMoe => ModelFamilyCapabilities {
                 supports_ple_quant: false,
                 supports_kv_quant: false,
                 supports_vram_headroom: false,
@@ -155,7 +159,7 @@ impl ModelFamily {
     pub const fn is_moe(self) -> bool {
         matches!(
             self,
-            Self::HybridMoe | Self::InklingLoopedMoe | Self::FlashNextMoe
+            Self::HybridMoe | Self::InklingLoopedMoe | Self::FlashNextMoe | Self::GptOssMoe
         )
     }
 
@@ -326,6 +330,14 @@ pub struct ModelConfig {
     pub ple_heads: u32,
     /// PLE per-head dimension.
     pub ple_dim: u32,
+
+    // GptOss extensions
+    /// Whether `self_attn.{q,k,v,o}_proj` carry additive FP16 biases (`gpt-oss`).
+    pub has_attention_bias: bool,
+    /// Clamped SwiGLU limit (`7.0` for `gpt-oss`; `0.0` disables clamping).
+    pub swiglu_limit: f32,
+    /// Optional YaRN long-context RoPE parameters (`None` = standard RoPE).
+    pub rope_yarn: Option<RopeYarnParams>,
 }
 
 impl Default for ModelConfig {
@@ -389,6 +401,9 @@ impl Default for ModelConfig {
             ple_ngram: 0,
             ple_heads: 0,
             ple_dim: 0,
+            has_attention_bias: false,
+            swiglu_limit: 0.0,
+            rope_yarn: None,
         }
     }
 }
@@ -448,9 +463,23 @@ impl ModelConfig {
             && !(layer_idx + 1).is_multiple_of(self.full_attn_stride)
     }
 
+    /// Returns `true` when `layer_idx` uses sliding-window attention (`GptOssMoe` / `Inkling`).
+    #[must_use]
+    pub const fn is_swa_layer(&self, layer_idx: u32) -> bool {
+        self.swa_window_size > 0
+            && self.global_attn_stride > 1
+            && !(layer_idx + 1).is_multiple_of(self.global_attn_stride)
+    }
+
     /// Number of layers that maintain a full-attention KV cache.
     #[must_use]
     pub const fn num_full_attn_layers(&self) -> u32 {
+        if matches!(self.family, ModelFamily::GptOssMoe)
+            && self.swa_window_size > 0
+            && self.global_attn_stride > 1
+        {
+            return self.num_hidden_layers / self.global_attn_stride;
+        }
         if !self.family.is_qwen38() || self.full_attn_stride <= 1 {
             return self.logical_num_layers();
         }
@@ -542,6 +571,11 @@ impl ModelConfig {
         let Some(kv_dim) = self.num_key_value_heads.checked_mul(self.head_dim) else {
             return Err(CoreError::InvalidConfig("ModelConfig kv_dim overflow"));
         };
+        let dim_align = if self.family == ModelFamily::GptOssMoe {
+            64
+        } else {
+            128
+        };
         if self.num_hidden_layers == 0
             || self.hidden_size == 0
             || self.num_attention_heads == 0
@@ -550,10 +584,10 @@ impl ModelConfig {
             || !self
                 .num_attention_heads
                 .is_multiple_of(self.num_key_value_heads)
-            || !self.hidden_size.is_multiple_of(128)
+            || !self.hidden_size.is_multiple_of(dim_align)
             || !q_dim.is_multiple_of(128)
             || !kv_dim.is_multiple_of(128)
-            || !self.effective_qkv_in_dim().is_multiple_of(128)
+            || !self.effective_qkv_in_dim().is_multiple_of(dim_align)
             || self.active_lm_head_vocab == 0
             || self.active_lm_head_vocab > self.vocab_size
         {
@@ -563,17 +597,22 @@ impl ModelConfig {
     }
 
     fn validate_mlp_and_moe(&self) -> Result<(), CoreError> {
+        let dim_align = if self.family == ModelFamily::GptOssMoe {
+            64
+        } else {
+            128
+        };
         if self.family.is_moe() {
             if self.num_experts == 0
                 || self.num_experts_per_tok == 0
                 || self.num_experts_per_tok > self.num_experts
                 || self.moe_intermediate_size == 0
-                || !self.moe_intermediate_size.is_multiple_of(128)
+                || !self.moe_intermediate_size.is_multiple_of(dim_align)
                 || self.decoder_sparse_step == 0
             {
                 return Err(CoreError::InvalidConfig("Invalid MoE ModelConfig fields"));
             }
-            if self.intermediate_size != 0 && !self.intermediate_size.is_multiple_of(128) {
+            if self.intermediate_size != 0 && !self.intermediate_size.is_multiple_of(dim_align) {
                 return Err(CoreError::InvalidConfig(
                     "Invalid intermediate_size in MoE ModelConfig",
                 ));
@@ -595,6 +634,8 @@ impl ModelConfig {
             || self.swiglu_gate_cap < 0.0
             || !self.swiglu_up_cap.is_finite()
             || self.swiglu_up_cap < 0.0
+            || !self.swiglu_limit.is_finite()
+            || self.swiglu_limit < 0.0
             || !self.final_logit_softcap.is_finite()
             || self.final_logit_softcap < 0.0
             || !self.qk_clip.is_finite()

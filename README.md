@@ -2,7 +2,7 @@
 
 **XeDeek** is a Pure Safe Rust (`#![forbid(unsafe_code)]` across 6 of 8 workspace crates) and zero-SYCL Intel Level Zero ESIMD LLM inference engine for **Intel Arc A770 16GB** (`acm-g10`) and heterogeneous **AVX-512 / AVX2 CPU MoE**.
 
-- **Direct HuggingFace Safetensors, Zero Disk Cache**: Loads standard HF checkpoints (Intel AutoRound, native lossless `NVFP4_G16`, symmetric GPTQ, `compressed-tensors`, FP8/BF16, plus standalone `DFlash`/`DFlash2`/`EAGLE-3` drafters) straight into VRAM and host RAM with zero custom weight format and zero duplicate disk storage.
+- **Direct HuggingFace Safetensors, Zero Disk Cache**: Loads standard HF checkpoints (Intel AutoRound, native lossless `MXFP4_G32` and `NVFP4_G16`, symmetric GPTQ, `compressed-tensors`, FP8/BF16, plus standalone `DFlash`/`DFlash2`/`EAGLE-3` drafters) straight into VRAM and host RAM with zero custom weight format and zero duplicate disk storage.
 - **Zero-SYCL Runtime, Single Binary**: One native `xedeek` binary handles pulling models, daemon serving (OpenAI `/v1/chat/completions`, `/v1/completions`, `json_schema`, `logprobs`, CPU Vision `image_url`, `/metrics`, `/dashboard`), hardware calibration, benchmarking, and qualification—with zero `libsycl` or Python runtime dependencies.
 
 ## Headline Benchmarks (Arc A770 16GB)
@@ -20,6 +20,7 @@ Measured live on a single Intel Arc A770 16GB (`16.0 Gbps` GDDR6) + Ryzen 5 7500
 | `Llama-3.1-8B-Instruct` | `W4A16_G128` | `3,716 tok/s` | `86.5 tok/s` | `87.5` Pure (Spec-Bench) |
 | `Qwen3-8B` | `W4A16_G128` | `4,222 tok/s` | `80.9 tok/s` | `196.9` DFlash · `268.7` (`B=8`) |
 | `Inkling-2-Mini` | `NVFP4_G16` | `739 tok/s` | `90.1 tok/s` | `131.3` DSpark |
+| `gpt-oss-20b` | `MXFP4_G32` | `622 tok/s` | `108.7 tok/s` | `110.6` Pure (Spec-Bench) · `128K` in `12.25 GiB` |
 
 ## Quick Start
 

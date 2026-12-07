@@ -45,10 +45,14 @@ pub enum KernelUnit {
     LoopOps,
     /// Native lossless NVFP4_G16 dense linear and MoE expert kernels.
     Nvfp4,
+    /// Native lossless MXFP4_G32 MoE expert and GptOss router kernels.
+    Mxfp4,
+    /// Head-dim=64 GQA attention with SWA ring buffer, learned sinks, and FP16 bias/pad epilogues.
+    Gqa64Sink,
 }
 
 impl KernelUnit {
-    /// The 9 required `.o` kernel units (excludes optional `dflash2`/`flash_attn`/`swa_attn`/`loop_ops`).
+    /// The 9 required `.o` kernel units (excludes optional `dflash2`/`flash_attn`/`swa_attn`/`loop_ops`/`mxfp4`/`gqa64_sink`).
     pub const REQUIRED: [KernelUnit; 9] = [
         Self::HcQsaPle,
         Self::GatedDeltanet,
@@ -61,8 +65,8 @@ impl KernelUnit {
         Self::Nvfp4,
     ];
 
-    /// All 13 supported kernel units (9 core + `Dflash2` + `FlashAttn` + `SwaAttn` + `LoopOps`).
-    pub const ALL: [KernelUnit; 13] = [
+    /// All 15 supported kernel units (9 core + `Dflash2` + `FlashAttn` + `SwaAttn` + `LoopOps` + `Mxfp4` + `Gqa64Sink`).
+    pub const ALL: [KernelUnit; 15] = [
         Self::HcQsaPle,
         Self::GatedDeltanet,
         Self::GqaRope,
@@ -76,6 +80,8 @@ impl KernelUnit {
         Self::SwaAttn,
         Self::LoopOps,
         Self::Nvfp4,
+        Self::Mxfp4,
+        Self::Gqa64Sink,
     ];
 
     /// Compiled object filename for unit extraction from CMake object outputs.
@@ -95,6 +101,8 @@ impl KernelUnit {
             Self::SwaAttn => "esimd_swa_attn.cpp.o",
             Self::LoopOps => "esimd_loop_ops.cpp.o",
             Self::Nvfp4 => "esimd_nvfp4.cpp.o",
+            Self::Mxfp4 => "esimd_mxfp4.cpp.o",
+            Self::Gqa64Sink => "esimd_gqa64_sink.cpp.o",
         }
     }
 
@@ -115,6 +123,8 @@ impl KernelUnit {
             Self::SwaAttn => 10,
             Self::LoopOps => 11,
             Self::Nvfp4 => 12,
+            Self::Mxfp4 => 13,
+            Self::Gqa64Sink => 14,
         }
     }
 
@@ -135,6 +145,8 @@ impl KernelUnit {
             10 => Some(Self::SwaAttn),
             11 => Some(Self::LoopOps),
             12 => Some(Self::Nvfp4),
+            13 => Some(Self::Mxfp4),
+            14 => Some(Self::Gqa64Sink),
             _ => None,
         }
     }

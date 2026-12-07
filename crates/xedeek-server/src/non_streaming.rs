@@ -197,7 +197,10 @@ pub(crate) async fn finish_non_streaming_chat(
     let (payload, finish_reason, logged_content, logged_reasoning, logged_tc) = match params.format
     {
         ResponseFormat::Chat(style) => {
-            let (reasoning, content, tool_calls) = if style == ChatTemplateStyle::Inkling {
+            let (reasoning, content, tool_calls) = if matches!(
+                style,
+                ChatTemplateStyle::Inkling | ChatTemplateStyle::Harmony
+            ) {
                 let mut parser =
                     ChatStreamParser::new(style, params.initially_in_think, params.has_tools);
                 let a = parser.push(&raw_content);
