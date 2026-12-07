@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 use xedeek_cli::{
-    commands, daemon, install_daemon_with, journalctl_logs, runner, systemctl_action,
+    commands, daemon, install_daemon_with, journalctl_logs, runner, systemctl_action, tui,
     uninstall_daemon_with, Cli, Command, DaemonAction, OsCommandRunner,
 };
 use xedeek_core::XdgPaths;
@@ -24,8 +24,10 @@ fn init_tracing() {
 
 #[expect(clippy::print_stdout, reason = "CLI install/uninstall summary output")]
 async fn run() -> Result<()> {
-    init_tracing();
     let cli = Cli::parse();
+    if !matches!(cli.command, Command::Tui(_)) {
+        init_tracing();
+    }
     let xdg = XdgPaths::from_env();
 
     match cli.command {
@@ -40,6 +42,7 @@ async fn run() -> Result<()> {
         Command::Use(args) => commands::cmd_use(&args, &xdg).await?,
         Command::Unload(args) => commands::cmd_unload(&args, &xdg).await?,
         Command::Chat(args) => commands::cmd_chat(&args, &xdg).await?,
+        Command::Tui(args) => tui::run_tui(&args, &xdg).await?,
         Command::Doctor(args) => commands::cmd_doctor(&args, cli.json, &xdg).await?,
         Command::Bench(args) => commands::cmd_bench(&args, cli.json, &xdg).await?,
         Command::Qualify(args) => commands::cmd_qualify(&args, cli.json).await?,

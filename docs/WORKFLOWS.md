@@ -40,6 +40,7 @@ xedeek ls                                       # alias: models
 xedeek use qwen4-35b-a3b                        # aliases: load, switch
 xedeek use --no-spec --max-ctx 65536 --save     # update active model in-place and persist
 xedeek chat "Explain Level Zero immediate command lists."   # alias: run (also reads stdin)
+xedeek tui [--base-url http://127.0.0.1:8080] [--model <name>]  # interactive terminal workbench
 xedeek unload                                   # alias: stop (zero-VRAM idle)
 ```
 

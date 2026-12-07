@@ -49,6 +49,7 @@ xedeek daemon start
 xedeek pull fdkevin/Qwen4-35B-A3B-W3GuW4Dn-AutoRound --name qwen4-35b-a3b
 xedeek use qwen4-35b-a3b
 xedeek chat "Explain Level Zero immediate command lists."
+xedeek tui                             # interactive streaming chat, telemetry & model workbench
 ```
 
 ## Documentation

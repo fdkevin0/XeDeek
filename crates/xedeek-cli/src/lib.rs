@@ -18,6 +18,7 @@ pub mod engine;
 pub mod pull;
 pub mod qualify;
 pub mod systemd;
+pub mod tui;
 
 pub use daemon::{notify, runner};
 pub use engine::{mock, traits};
@@ -36,7 +37,7 @@ pub use bench::{
 pub use cli::{
     parse_duration_secs, BenchArgs, BenchServeArgs, BenchSubcommand, ChatArgs, Cli, Command,
     DaemonAction, DaemonInstallArgs, DaemonLogsArgs, DaemonRunArgs, DaemonUninstallArgs,
-    DoctorArgs, PleQuantArg, PullArgs, QualifyArgs, RunnerArgs, UnloadArgs, UseArgs,
+    DoctorArgs, PleQuantArg, PullArgs, QualifyArgs, RunnerArgs, TuiArgs, UnloadArgs, UseArgs,
 };
 pub use client::{format_connect_addr, send_chat_completion, ChatOutcome, DaemonControlClient};
 pub use daemon::{run_daemon_foreground, start_daemon_supervisor, DaemonHandle};
