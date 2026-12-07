@@ -27,10 +27,24 @@ use crate::EngineError;
 
 /// Maximum tokens processed per single MTP chunk (`== MAX_VERIFY_M = 8`).
 pub(crate) const MTP_MAX_M: usize = MAX_VERIFY_M;
+/// Upper bound on MTP's 1-layer local decode KV cache (`16,384` tokens = `~17 MiB` Q8_0 VRAM),
+/// matching `estimate_qwen4_mtp_vram` so `1M`-context targets never overshoot VRAM budget.
+pub(crate) const MTP_MAX_LOCAL_KV_CTX: usize = 16_384;
 /// Default pruned draft LM head vocabulary size (`32768`, multiple of `64`).
 const DEFAULT_MTP_PRUNED_VOCAB: usize = 32_768;
 /// Default bilingual CJK fraction for pruned MTP vocab.
 const DEFAULT_MTP_CJK_RATIO: f64 = 1.0 / 3.0;
+
+#[inline]
+pub(crate) const fn effective_mtp_kv_ctx(model_max_ctx: usize) -> usize {
+    if model_max_ctx == 0 {
+        1
+    } else if model_max_ctx > MTP_MAX_LOCAL_KV_CTX {
+        MTP_MAX_LOCAL_KV_CTX
+    } else {
+        model_max_ctx
+    }
+}
 
 /// All GPU weights and host vocab map loaded directly from Qwen4 Native MTP HF weights.
 pub(crate) struct MtpDeviceWeights {
@@ -628,7 +642,8 @@ pub(crate) fn load_mtp_hf_dir(
 
     let weight_vram_bytes = arena.total_reserved_bytes() as u64;
 
-    let kv_layout = KvPageLayout::plan_with_layers(&cfg, 1, max_ctx, KvQuantMode::Q8_0)?;
+    let mtp_max_ctx = effective_mtp_kv_ctx(max_ctx);
+    let kv_layout = KvPageLayout::plan_with_layers(&cfg, 1, mtp_max_ctx, KvQuantMode::Q8_0)?;
     let kv = QsaLayerKvBuffers {
         k_pages: DeviceBuffer::alloc_aligned(ctx, kv_layout.data_bytes_per_layer)?,
         v_pages: DeviceBuffer::alloc_aligned(ctx, kv_layout.data_bytes_per_layer)?,
@@ -744,4 +759,29 @@ pub(crate) fn load_mtp_hf_dir(
         kv_layout.max_tokens,
         total_vram_bytes,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mtp_local_kv_ctx_is_capped_for_1m_models_within_vram_reserve() {
+        assert_eq!(effective_mtp_kv_ctx(0), 1);
+        assert_eq!(effective_mtp_kv_ctx(8_192), 8_192);
+        assert_eq!(effective_mtp_kv_ctx(16_384), 16_384);
+        assert_eq!(effective_mtp_kv_ctx(1_048_576), MTP_MAX_LOCAL_KV_CTX);
+
+        let cfg = ModelConfig::qwen4_35b_a3b();
+        let layout = KvPageLayout::plan_with_layers(
+            &cfg,
+            1,
+            effective_mtp_kv_ctx(1_048_576),
+            KvQuantMode::Q8_0,
+        )
+        .expect("plan 1L MTP KV layout at 1M target ctx");
+        assert_eq!(layout.max_tokens, MTP_MAX_LOCAL_KV_CTX);
+        // Fits comfortably inside `estimate_qwen4_mtp_vram`'s 32 MiB DHC+KV+scratch reserve (~17 MiB).
+        assert!(layout.total_vram_bytes < 20 * 1024 * 1024);
+    }
 }
