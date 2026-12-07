@@ -1,0 +1,62 @@
+{
+  "git_sha": "12366c4",
+  "hardware": {
+    "family": "MlaMoe",
+    "host_label": "Arc A770 16GB @ 16.0 Gbps + Ryzen 5 7500F (91.7 GiB DDR5)",
+    "hot_cap": 62,
+    "native_128k_gtt_gib": 0.03,
+    "native_128k_hot_cap": 48,
+    "native_128k_tg16_tok_s": 51.0,
+    "native_128k_vram_gib": 15.3,
+    "resident_16k_hot_cap": 64,
+    "resident_16k_pp512_tok_s": 861.3,
+    "resident_16k_rss_gib": 1.85,
+    "resident_16k_tg128_tok_s": 60.6,
+    "resident_16k_vram_gib": 15.25
+  },
+  "host": "a770-16g-zen4",
+  "layer1": {
+    "decode_tok_s": {
+      "tg128@d0": 59.4,
+      "tg128@d4096": 49.21
+    },
+    "load_s": 8.87,
+    "peak_rss_gib": 15.35,
+    "peak_vram_gib": 15.31,
+    "prefill_tok_s": {
+      "pp2048": 514.6,
+      "pp512": 697.8
+    }
+  },
+  "layer2": {
+    "pure": {
+      "completed_requests": 24,
+      "error_rate_pct": 0.0,
+      "itl_p50_ms": 19.03,
+      "tok_s_per_user_mean": 56.92,
+      "tok_s_per_user_p50": 52.56,
+      "tok_s_total": 51.51,
+      "ttft_mean_ms": 118.33,
+      "ttft_p50_ms": 107.61,
+      "vram_gib": 15.31
+    }
+  },
+  "layer3": {
+    "flags": [],
+    "gates": {
+      "chat": true,
+      "load": true,
+      "memory": true,
+      "needle": true,
+      "reasoning": true,
+      "tools": true
+    },
+    "ok": true,
+    "peak_rss_gib": 15.603,
+    "peak_vram_gib": 15.342
+  },
+  "model": "glm-4.7-flash",
+  "protocol_sha256": "39368d7bdb78d7eccd0ee1961e4d0cb93f75aa419840a39a4cfea7e54d67b909",
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-07T19:44:13Z"
+}
