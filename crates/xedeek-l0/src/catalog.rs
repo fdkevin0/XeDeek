@@ -500,7 +500,7 @@ mod tests {
     #[test]
     fn kernel_unit_all_covers_all_unique_ids_and_filenames() {
         use std::collections::HashSet;
-        assert_eq!(KernelUnit::ALL.len(), 15);
+        assert_eq!(KernelUnit::ALL.len(), 16);
         let mut names = HashSet::new();
         for (idx, &unit) in KernelUnit::ALL.iter().enumerate() {
             assert_eq!(unit.id() as usize, idx);

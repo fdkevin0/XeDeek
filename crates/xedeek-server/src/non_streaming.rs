@@ -21,7 +21,8 @@ use crate::openai::{
 };
 use crate::session::{ChatContext, EngineTaskHandle};
 use crate::timings::{
-    compute_finish_reason, compute_tpot_ms, compute_ttft_ms, make_timings_json, make_usage_json,
+    compute_finish_reason_with_stops, compute_tpot_ms, compute_ttft_ms, is_eos_token_id,
+    make_timings_json, make_usage_json,
 };
 
 pub(crate) async fn finish_non_streaming_chat(
@@ -47,7 +48,11 @@ pub(crate) async fn finish_non_streaming_chat(
         state.record_active_tokens(&params.cmpl_id, batch.tokens.len());
         if params.logprobs_enabled && !stop_holdback.hit_stop() {
             for lp in batch.logprobs {
-                if params.effective_eos_id >= 0 && lp.token_id == params.effective_eos_id as u32 {
+                if is_eos_token_id(
+                    lp.token_id as i32,
+                    params.effective_eos_id,
+                    &params.effective_stop_token_ids,
+                ) {
                     continue;
                 }
                 collected_logprobs.push(lp);
@@ -219,6 +224,7 @@ pub(crate) async fn finish_non_streaming_chat(
                         &reasoning,
                         &m.generated,
                         params.effective_eos_id,
+                        &params.effective_stop_token_ids,
                         params.initially_in_think,
                     );
                 }
@@ -237,6 +243,7 @@ pub(crate) async fn finish_non_streaming_chat(
                         &reasoning,
                         &m.generated,
                         params.effective_eos_id,
+                        &params.effective_stop_token_ids,
                         params.initially_in_think,
                     );
                 }
@@ -254,7 +261,11 @@ pub(crate) async fn finish_non_streaming_chat(
             } else if hit_stop_seq || truncated_by_stop {
                 "stop"
             } else {
-                compute_finish_reason(&m.generated, params.effective_eos_id)
+                compute_finish_reason_with_stops(
+                    &m.generated,
+                    params.effective_eos_id,
+                    &params.effective_stop_token_ids,
+                )
             };
 
             let mut msg_obj = Map::new();
@@ -309,7 +320,11 @@ pub(crate) async fn finish_non_streaming_chat(
             let finish_reason = if hit_stop_seq || truncated_by_stop {
                 "stop"
             } else {
-                compute_finish_reason(&m.generated, params.effective_eos_id)
+                compute_finish_reason_with_stops(
+                    &m.generated,
+                    params.effective_eos_id,
+                    &params.effective_stop_token_ids,
+                )
             };
             let logprobs_val = if params.logprobs_enabled {
                 let mut offset = 0usize;

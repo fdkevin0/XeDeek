@@ -20,7 +20,8 @@ use crate::forensics::{CancelOnDrop, ChatCompletionParams, CompletionOutcome};
 use crate::session::{ChatContext, EngineTaskHandle};
 use crate::sse_emitter::SseEmitter;
 use crate::timings::{
-    compute_finish_reason, compute_tpot_ms, compute_ttft_ms, make_timings_json, make_usage_json,
+    compute_finish_reason_with_stops, compute_tpot_ms, compute_ttft_ms, is_eos_token_id,
+    make_timings_json, make_usage_json,
 };
 
 pub(crate) fn spawn_sse_response(
@@ -72,8 +73,11 @@ pub(crate) fn spawn_sse_response(
                         .logprobs
                         .into_iter()
                         .filter(|lp| {
-                            params.effective_eos_id < 0
-                                || lp.token_id != params.effective_eos_id as u32
+                            !is_eos_token_id(
+                                lp.token_id as i32,
+                                params.effective_eos_id,
+                                &params.effective_stop_token_ids,
+                            )
                         })
                         .collect();
                     emitter.emit_batch(
@@ -147,6 +151,7 @@ pub(crate) fn spawn_sse_response(
                                 cached_reasoning,
                                 &final_metrics.generated,
                                 params.effective_eos_id,
+                                &params.effective_stop_token_ids,
                                 params.initially_in_think,
                             );
                         }
@@ -172,7 +177,11 @@ pub(crate) fn spawn_sse_response(
                     } else if holdback.hit_stop() {
                         "stop"
                     } else {
-                        compute_finish_reason(&final_metrics.generated, params.effective_eos_id)
+                        compute_finish_reason_with_stops(
+                            &final_metrics.generated,
+                            params.effective_eos_id,
+                            &params.effective_stop_token_ids,
+                        )
                     };
 
                     let usage = params.include_usage.then(|| {

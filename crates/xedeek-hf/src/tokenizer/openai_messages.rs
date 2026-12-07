@@ -132,7 +132,24 @@ fn format_assistant_tool_calls(msg: &Value, cm: &mut ChatMessage, style: ChatTem
         if !cm.content.is_empty() {
             cm.content.push('\n');
         }
-        if style.uses_xml_tool_calls() {
+        if style == ChatTemplateStyle::Glm4 {
+            cm.content.push_str("<tool_call>");
+            cm.content.push_str(fn_name);
+            if let Some(obj) = args_val.as_object() {
+                for (k, v) in obj {
+                    cm.content.push_str("<arg_key>");
+                    cm.content.push_str(k);
+                    cm.content.push_str("</arg_key><arg_value>");
+                    if let Some(s) = v.as_str() {
+                        cm.content.push_str(s);
+                    } else {
+                        cm.content.push_str(&v.to_string());
+                    }
+                    cm.content.push_str("</arg_value>");
+                }
+            }
+            cm.content.push_str("</tool_call>");
+        } else if style.uses_xml_tool_calls() {
             cm.content.push_str("<tool_call>\n<function=");
             cm.content.push_str(fn_name);
             cm.content.push('>');
@@ -242,6 +259,9 @@ pub fn parse_chat_messages(body: &Value, style: ChatTemplateStyle) -> Vec<ChatMe
                         cm.name = lookup_tool_name_by_call_id(msgs, call_id);
                     }
                 }
+                prev_was_tool = false;
+                out.push(cm);
+            } else if style == ChatTemplateStyle::Glm4 {
                 prev_was_tool = false;
                 out.push(cm);
             } else if style.uses_native_tool_role() {
@@ -460,7 +480,23 @@ fn inject_harmony_tools(out: &mut Vec<ChatMessage>, tools: &[Value]) {
 
 fn inject_tools_into_system(out: &mut Vec<ChatMessage>, tools: &[Value], style: ChatTemplateStyle) {
     let mut block = String::new();
-    if style.uses_xml_tool_calls() {
+    if style == ChatTemplateStyle::Glm4 {
+        block.push_str(
+            "# Tools\n\n\
+            You may call one or more functions to assist with the user query.\n\n\
+            You are provided with function signatures within <tools></tools> XML tags:\n\
+            <tools>\n",
+        );
+        for t in tools {
+            block.push_str(&t.to_string());
+            block.push('\n');
+        }
+        block.push_str(
+            "</tools>\n\n\
+            For each function call, output the function name and arguments within the following XML format:\n\
+            <tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>",
+        );
+    } else if style.uses_xml_tool_calls() {
         block.push_str("# Tools\n\nYou have access to the following functions:\n\n<tools>\n");
         for t in tools {
             block.push_str(&t.to_string());

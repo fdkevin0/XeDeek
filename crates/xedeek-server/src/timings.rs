@@ -10,10 +10,29 @@ use xedeek_runtime::telemetry::{
 
 use crate::engine_trait::GenMetrics;
 
+/// Returns `true` if `token_id` matches either `eos_id` or any entry in `stop_token_ids`.
+#[must_use]
+pub fn is_eos_token_id(token_id: i32, eos_id: i32, stop_token_ids: &[i32]) -> bool {
+    (eos_id >= 0 && token_id == eos_id) || stop_token_ids.contains(&token_id)
+}
+
 /// Computes OpenAI `finish_reason` from generated tokens and EOS ID.
 #[must_use]
 pub fn compute_finish_reason(generated: &[i32], eos_id: i32) -> &'static str {
-    if eos_id >= 0 && generated.last() == Some(&eos_id) {
+    compute_finish_reason_with_stops(generated, eos_id, &[])
+}
+
+/// Computes OpenAI `finish_reason` from generated tokens, primary EOS ID, and additional stop token IDs.
+#[must_use]
+pub fn compute_finish_reason_with_stops(
+    generated: &[i32],
+    eos_id: i32,
+    stop_token_ids: &[i32],
+) -> &'static str {
+    if generated
+        .last()
+        .is_some_and(|&tok| is_eos_token_id(tok, eos_id, stop_token_ids))
+    {
         "stop"
     } else {
         "length"

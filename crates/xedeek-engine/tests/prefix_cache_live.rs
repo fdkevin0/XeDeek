@@ -86,6 +86,7 @@ fn run_generate_sync(
             cache_plan,
             max_tokens,
             eos_id,
+            stop_token_ids: Vec::new(),
             sampling: SamplingParams::greedy(),
             multimodal_inputs: Vec::new(),
         };

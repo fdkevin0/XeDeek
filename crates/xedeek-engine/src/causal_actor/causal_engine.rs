@@ -837,8 +837,7 @@ fn run_standard<T: CausalTarget>(
     }
     let (mut pos, mut hit_eos) = (
         req.prompt_ids.len(),
-        (req.eos_id >= 0 && cur_tok == req.eos_id)
-            || (req.eos_id < 0 && sampler.is_grammar_complete()),
+        req.is_eos_token(cur_tok) || (!req.has_eos() && sampler.is_grammar_complete()),
     );
     while !hit_eos && !metrics.cancelled && metrics.generated.len() < max_gen {
         if cancel.is_cancelled() {
@@ -865,8 +864,7 @@ fn run_standard<T: CausalTarget>(
         }
         cur_tok = next_tok;
         pos += 1;
-        hit_eos = (req.eos_id >= 0 && cur_tok == req.eos_id)
-            || (req.eos_id < 0 && sampler.is_grammar_complete());
+        hit_eos = req.is_eos_token(cur_tok) || (!req.has_eos() && sampler.is_grammar_complete());
     }
     metrics.decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
     metrics.tok_s = crate::compute_decode_tok_s(metrics.generated.len(), metrics.decode_ms);
@@ -945,6 +943,7 @@ mod tests {
             cache_plan: PromptCachePlan::default(),
             max_tokens: 4,
             eos_id: 9,
+            stop_token_ids: Vec::new(),
             sampling: SamplingParams::greedy(),
             multimodal_inputs: Vec::new(),
         };
@@ -1053,6 +1052,7 @@ mod tests {
             cache_plan: PromptCachePlan::default(),
             max_tokens: 2,
             eos_id: -1,
+            stop_token_ids: Vec::new(),
             sampling: SamplingParams::greedy(),
             multimodal_inputs: Vec::new(),
         };
@@ -1191,6 +1191,7 @@ mod tests {
             cache_plan: PromptCachePlan::default(),
             max_tokens: 4,
             eos_id: -1,
+            stop_token_ids: Vec::new(),
             sampling: SamplingParams::greedy(),
             multimodal_inputs: Vec::new(),
         };
@@ -1199,6 +1200,7 @@ mod tests {
             cache_plan: PromptCachePlan::default(),
             max_tokens: 4,
             eos_id: -1,
+            stop_token_ids: Vec::new(),
             sampling: SamplingParams::greedy(),
             multimodal_inputs: Vec::new(),
         };
@@ -1339,6 +1341,7 @@ mod tests {
             cache_plan: PromptCachePlan::default(),
             max_tokens: 8,
             eos_id: 6,
+            stop_token_ids: Vec::new(),
             sampling,
             multimodal_inputs: Vec::new(),
         };
@@ -1462,6 +1465,7 @@ mod tests {
                 cache_plan: PromptCachePlan::default(),
                 max_tokens: 16,
                 eos_id: 11,
+                stop_token_ids: Vec::new(),
                 sampling,
                 multimodal_inputs: Vec::new(),
             }

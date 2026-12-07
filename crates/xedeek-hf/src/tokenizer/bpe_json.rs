@@ -30,6 +30,10 @@ pub(crate) enum ExplicitTemplateDialect {
     Inkling,
     /// OpenAI Harmony protocol (`<|start|>` / `<|channel|>` / `<|message|>` / `<|return|>`).
     Harmony,
+    /// GLM-4 / GLM-4.7-Flash template (`[gMASK]<sop><|user|><|assistant|><|observation|>`).
+    Glm4,
+    /// DeepSeek-V3 / R1 template (`<｜begin▁of▁sentence｜><｜User｜><｜Assistant｜>`).
+    DeepSeekV3,
 }
 
 fn json_has_o200k_regex(node: &Value) -> bool {
@@ -108,6 +112,11 @@ pub(crate) fn detect_explicit_dialect(val: &Value) -> ExplicitTemplateDialect {
     let mut has_harmony_channel = false;
     let mut has_harmony_message = false;
     let mut has_harmony_return = false;
+    let mut has_glm_user = false;
+    let mut has_glm_assistant = false;
+    let mut has_glm_marker = false;
+    let mut has_ds_user = false;
+    let mut has_ds_assistant = false;
 
     if let Some(added) = val.get("added_tokens").and_then(Value::as_array) {
         for item in added {
@@ -122,6 +131,11 @@ pub(crate) fn detect_explicit_dialect(val: &Value) -> ExplicitTemplateDialect {
                 Some("<|channel|>") => has_harmony_channel = true,
                 Some("<|message|>") => has_harmony_message = true,
                 Some("<|return|>") => has_harmony_return = true,
+                Some("<|user|>") => has_glm_user = true,
+                Some("<|assistant|>") => has_glm_assistant = true,
+                Some("[gMASK]" | "<|observation|>" | "<sop>") => has_glm_marker = true,
+                Some("<｜User｜>") => has_ds_user = true,
+                Some("<｜Assistant｜>") => has_ds_assistant = true,
                 _ => {}
             }
         }
@@ -134,6 +148,12 @@ pub(crate) fn detect_explicit_dialect(val: &Value) -> ExplicitTemplateDialect {
         {
             has_mistral_inst |= vocab.contains_key("[INST]");
             has_mistral_end_inst |= vocab.contains_key("[/INST]");
+            has_glm_user |= vocab.contains_key("<|user|>");
+            has_glm_assistant |= vocab.contains_key("<|assistant|>");
+            has_glm_marker |=
+                vocab.contains_key("[gMASK]") || vocab.contains_key("<|observation|>");
+            has_ds_user |= vocab.contains_key("<｜User｜>");
+            has_ds_assistant |= vocab.contains_key("<｜Assistant｜>");
         }
     }
 
@@ -145,6 +165,10 @@ pub(crate) fn detect_explicit_dialect(val: &Value) -> ExplicitTemplateDialect {
         ExplicitTemplateDialect::Inkling
     } else if has_harmony_channel && has_harmony_message && has_harmony_return {
         ExplicitTemplateDialect::Harmony
+    } else if has_glm_user && has_glm_assistant && has_glm_marker {
+        ExplicitTemplateDialect::Glm4
+    } else if has_ds_user && has_ds_assistant {
+        ExplicitTemplateDialect::DeepSeekV3
     } else {
         ExplicitTemplateDialect::Auto
     }
@@ -163,7 +187,11 @@ pub(crate) fn detect_eos_id(val: &Value) -> i32 {
             };
             let id = id as i32;
             match content {
-                "<|im_end|>" | "<|content_model_end_sampling|>" | "<|eot_id|>" | "<|return|>" => {
+                "<|im_end|>"
+                | "<|content_model_end_sampling|>"
+                | "<|eot_id|>"
+                | "<|return|>"
+                | "<｜end▁of▁sentence｜>" => {
                     primary_eos_id = id;
                 }
                 "<|end_of_text|>" | "</s>" | "<|endoftext|>" if fallback_eos_id < 0 => {
@@ -185,6 +213,41 @@ pub(crate) fn detect_eos_id(val: &Value) -> i32 {
         .and_then(|vocab| vocab.get("</s>"))
         .and_then(Value::as_i64)
         .map_or(-1, |id| id as i32)
+}
+
+pub(crate) fn detect_eos_ids(
+    val: &Value,
+    primary_eos_id: i32,
+    dialect: ExplicitTemplateDialect,
+) -> Vec<i32> {
+    let mut ids = Vec::new();
+    if primary_eos_id >= 0 {
+        ids.push(primary_eos_id);
+    }
+    let extra_tags: &[&str] = match dialect {
+        ExplicitTemplateDialect::Glm4 => &["<|endoftext|>", "<|user|>", "<|observation|>"],
+        ExplicitTemplateDialect::Llama3 => &["<|eot_id|>", "<|eom_id|>", "<|end_of_text|>"],
+        ExplicitTemplateDialect::DeepSeekV3 => &["<｜end▁of▁sentence｜>"],
+        _ => &[],
+    };
+    if !extra_tags.is_empty() {
+        if let Some(added) = val.get("added_tokens").and_then(Value::as_array) {
+            for item in added {
+                let Some(content) = item.get("content").and_then(Value::as_str) else {
+                    continue;
+                };
+                if extra_tags.contains(&content) {
+                    if let Some(id) = item.get("id").and_then(Value::as_i64) {
+                        let id = id as i32;
+                        if id >= 0 && !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ids
 }
 
 pub(crate) fn normalize_minimal_tokenizer_json(
@@ -253,6 +316,15 @@ pub(crate) fn normalize_minimal_tokenizer_json(
         "<|message|>",
         "<|constrain|>",
         "<|call|>",
+        "<arg_key>",
+        "</arg_key>",
+        "<arg_value>",
+        "</arg_value>",
+        "<｜tool▁calls▁begin｜>",
+        "<｜tool▁calls▁end｜>",
+        "<｜tool▁call▁begin｜>",
+        "<｜tool▁call▁end｜>",
+        "<｜tool▁sep｜>",
     ];
 
     let mut added_to_vocab: Vec<(String, i64)> = Vec::new();

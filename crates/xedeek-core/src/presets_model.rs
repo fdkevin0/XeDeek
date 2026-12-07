@@ -259,6 +259,96 @@ impl ModelConfig {
                 beta_fast: 32.0,
                 beta_slow: 1.0,
                 truncate: false,
+                ..crate::RopeYarnParams::default()
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// `zai-org/GLM-4.7-Flash` (`30B-A3B`, `glm4_moe_lite`) Unified MLA Sparse MoE preset.
+    #[must_use]
+    pub fn glm47_flash() -> Self {
+        Self {
+            family: ModelFamily::MlaMoe,
+            num_hidden_layers: 47,
+            hidden_size: 2048,
+            intermediate_size: 10_240,
+            num_attention_heads: 20,
+            num_key_value_heads: 20,
+            head_dim: 256,
+            vocab_size: 154_880,
+            active_lm_head_vocab: 154_880,
+            max_position_embeddings: 202_752,
+            rms_norm_eps: 1e-5,
+            rope_theta: 1_000_000.0,
+            has_qk_norm: false,
+            num_experts: 64,
+            num_experts_per_tok: 4,
+            moe_intermediate_size: 1536,
+            norm_topk_prob: true,
+            decoder_sparse_step: 1,
+            num_shared_experts: 1,
+            shared_inter: 1536,
+            router_use_sigmoid: true,
+            q_lora_rank: 768,
+            kv_lora_rank: 512,
+            qk_nope_head_dim: 192,
+            qk_rope_head_dim: 64,
+            v_head_dim: 256,
+            first_k_dense_replace: 1,
+            n_group: 1,
+            topk_group: 1,
+            routed_scaling_factor: 1.8,
+            rope_interleave: true,
+            mscale_all_dim: 0.0,
+            ..Self::default()
+        }
+    }
+
+    /// `deepseek-ai/DeepSeek-V3` (`671B-A37B`, `deepseek_v3`) Unified MLA Sparse MoE preset.
+    #[must_use]
+    pub fn deepseek_v3() -> Self {
+        Self {
+            family: ModelFamily::MlaMoe,
+            num_hidden_layers: 61,
+            hidden_size: 7168,
+            intermediate_size: 18_432,
+            num_attention_heads: 128,
+            num_key_value_heads: 128,
+            head_dim: 192,
+            vocab_size: 129_280,
+            active_lm_head_vocab: 129_280,
+            max_position_embeddings: 163_840,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10_000.0,
+            has_qk_norm: false,
+            num_experts: 256,
+            num_experts_per_tok: 8,
+            moe_intermediate_size: 2048,
+            norm_topk_prob: true,
+            decoder_sparse_step: 1,
+            num_shared_experts: 1,
+            shared_inter: 2048,
+            router_use_sigmoid: true,
+            q_lora_rank: 1536,
+            kv_lora_rank: 512,
+            qk_nope_head_dim: 128,
+            qk_rope_head_dim: 64,
+            v_head_dim: 128,
+            first_k_dense_replace: 3,
+            n_group: 8,
+            topk_group: 4,
+            routed_scaling_factor: 2.5,
+            rope_interleave: true,
+            mscale_all_dim: 1.0,
+            rope_yarn: Some(crate::RopeYarnParams {
+                factor: 40.0,
+                original_max_pos: 4096,
+                beta_fast: 32.0,
+                beta_slow: 1.0,
+                truncate: true,
+                mscale: 1.0,
+                mscale_all_dim: 1.0,
             }),
             ..Self::default()
         }

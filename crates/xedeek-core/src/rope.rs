@@ -6,10 +6,20 @@
 
 use crate::quant::f32_to_f16_bits;
 
-/// Optional `YaRN` long-context RoPE scaling parameters (e.g. `openai/gpt-oss-20b`).
+/// Computes YaRN attention concentration scale `0.1 * mscale * ln(scale) + 1.0` when `scale > 1.0`.
+#[must_use]
+pub fn yarn_get_mscale(scale: f64, mscale: f64) -> f64 {
+    if scale <= 1.0 {
+        1.0
+    } else {
+        0.1 * mscale * scale.ln() + 1.0
+    }
+}
+
+/// Optional `YaRN` long-context RoPE scaling parameters (e.g. `openai/gpt-oss-20b`, `DeepSeek-V3`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RopeYarnParams {
-    /// Context extension scale factor (`factor > 1.0`, e.g. `32.0`).
+    /// Context extension scale factor (`factor > 1.0`, e.g. `32.0` or `40.0`).
     pub factor: f32,
     /// Pre-extension context window (`original_max_position_embeddings`, e.g. `4096`).
     pub original_max_pos: u32,
@@ -19,6 +29,10 @@ pub struct RopeYarnParams {
     pub beta_slow: f32,
     /// Whether to floor/ceil correction dim bounds (`truncate`, `false` for `gpt-oss-20b`).
     pub truncate: bool,
+    /// Numerator attention scale exponent (`mscale`, default `1.0`).
+    pub mscale: f32,
+    /// Full-dimension softmax scale exponent (`mscale_all_dim`, `1.0` for `DeepSeek-V3`, `0.0` for `gpt-oss`).
+    pub mscale_all_dim: f32,
 }
 
 impl Default for RopeYarnParams {
@@ -29,6 +43,8 @@ impl Default for RopeYarnParams {
             beta_fast: 32.0,
             beta_slow: 1.0,
             truncate: true,
+            mscale: 1.0,
+            mscale_all_dim: 0.0,
         }
     }
 }
@@ -40,15 +56,29 @@ impl RopeYarnParams {
         self.factor > 1.0
     }
 
-    /// Computes YaRN attention concentration scale (`mscale = 0.1 * ln(factor) + 1.0` when `factor > 1.0`).
+    /// Computes YaRN cos/sin table concentration factor (`mscale / mscale_all_dim` when `mscale_all_dim > 0`).
     #[must_use]
     pub fn attention_factor(&self) -> f64 {
         let f = f64::from(self.factor);
         if f <= 1.0 {
-            1.0
-        } else {
-            0.1 * f.ln() + 1.0
+            return 1.0;
         }
+        let num = yarn_get_mscale(f, f64::from(self.mscale));
+        if self.mscale_all_dim > 0.0 {
+            num / yarn_get_mscale(f, f64::from(self.mscale_all_dim))
+        } else {
+            num
+        }
+    }
+
+    /// Computes DeepSeek-V3 MLA softmax-scale multiplier (`yarn_get_mscale(factor, mscale_all_dim)^2`).
+    #[must_use]
+    pub fn softmax_scale_multiplier(&self) -> f64 {
+        if !self.is_active() || self.mscale_all_dim <= 0.0 {
+            return 1.0;
+        }
+        let m = yarn_get_mscale(f64::from(self.factor), f64::from(self.mscale_all_dim));
+        m * m
     }
 }
 
@@ -141,6 +171,7 @@ mod tests {
             beta_fast: 32.0,
             beta_slow: 1.0,
             truncate: false,
+            ..RopeYarnParams::default()
         };
         let (inv_freq, mscale) = compute_rope_inv_freq(64, 150_000.0, Some(yarn));
         assert_eq!(inv_freq.len(), 32);

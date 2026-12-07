@@ -454,7 +454,7 @@ impl<G> FlashSlotPool<G> {
                     &item.cancel,
                 );
                 backend.mark_slot_first_token(slot_id, outcome.cached_tokens, 0);
-                let hit_eos = item.req.eos_id >= 0 && first_tok == item.req.eos_id;
+                let hit_eos = item.req.is_eos_token(first_tok);
                 if send_err
                     || item.cancel.is_cancelled()
                     || hit_eos
@@ -623,7 +623,7 @@ impl<G> FlashSlotPool<G> {
                 *decode_steps += 1;
                 slot.metrics.k_hist[0] += 1;
             }
-            let hit_eos = slot.req.eos_id >= 0 && next_tok == slot.req.eos_id;
+            let hit_eos = slot.req.is_eos_token(next_tok);
             let reached_limit = slot.metrics.generated.len() >= slot.max_gen;
             let cancelled = send_err || slot.cancel.is_cancelled();
             if cancelled || hit_eos || reached_limit {
@@ -704,7 +704,7 @@ impl<G> FlashSlotPool<G> {
                 );
                 let cached = slot.metrics.cached_tokens.max(0) as usize;
                 backend.mark_slot_first_token(slot_id, cached, prompt_len.saturating_sub(cached));
-                let hit_eos = slot.req.eos_id >= 0 && first_tok == slot.req.eos_id;
+                let hit_eos = slot.req.is_eos_token(first_tok);
                 let cancelled = send_err || slot.cancel.is_cancelled();
                 if cancelled || hit_eos || slot.metrics.generated.len() >= slot.max_gen {
                     if let Some(done) = self.slots[slot_id].take() {
@@ -843,6 +843,7 @@ mod tests {
                 prompt_ids,
                 max_tokens,
                 eos_id: -1,
+                stop_token_ids: Vec::new(),
                 sampling: SamplingParams::greedy(),
                 cache_plan: PromptCachePlan::default(),
                 multimodal_inputs: Vec::new(),

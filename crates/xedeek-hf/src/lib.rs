@@ -49,11 +49,12 @@ pub use inkling::{
 pub use load::{
     concat_packed_linears, extract_pruned_lm_head_from_hf, f32_slice_to_f16_bits,
     load_conv1d_tap_major_f32, load_deinterleaved_q_gate, load_dynamic_hc, load_fused_gate_up,
-    load_fused_qkv, load_linear, load_moe_experts_layer, load_norm_f32, load_ple_meta,
-    load_ple_proj, load_pruned_draft_lm_head_for_dirs, load_pruned_draft_vocab_map,
-    load_tensor_f16_bytes, pack_f32_linear, pack_ple_ram_table, probe_expert_dtypes,
-    probe_gate_up_dtype, probe_linear_dtype, probe_qkv_dtype, DynamicHcPacked, PackedExpertBank,
-    PackedLinear, PleMetaPacked, PleProjPacked, PrunedDraftLmHead,
+    load_fused_qkv, load_linear, load_mla_kv_b_proj, load_moe_experts_layer, load_norm_f32,
+    load_ple_meta, load_ple_proj, load_pruned_draft_lm_head_for_dirs, load_pruned_draft_vocab_map,
+    load_tensor_f16_bytes, pack_f32_linear, pack_ple_ram_table, pack_w_uk_t_q8_g64,
+    probe_expert_dtypes, probe_gate_up_dtype, probe_linear_dtype, probe_qkv_dtype, DynamicHcPacked,
+    MlaKvBProjPacked, PackedExpertBank, PackedLinear, PleMetaPacked, PleProjPacked,
+    PrunedDraftLmHead,
 };
 pub use mxfp4::{
     load_fused_qkv_bias_f16, load_fused_qkv_q8_padded_k, load_linear_q8_padded_k,

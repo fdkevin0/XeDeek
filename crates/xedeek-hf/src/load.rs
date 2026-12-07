@@ -1691,3 +1691,152 @@ pub fn load_pruned_draft_lm_head_for_dirs(
         draft_to_target,
     }))
 }
+
+/// Packed MLA `kv_b_proj` (`W_uv` sliced in-place) + pre-transposed `W_uk_T` (`Q8_0_G64`).
+#[derive(Debug, Clone)]
+pub struct MlaKvBProjPacked {
+    /// Tiled `kv_b_proj` (`W4A16_G128` or `Q8_0`) of shape `[H * (d_nope + d_v), kv_lora_rank]`.
+    pub kv_b: PackedLinear,
+    /// Transposed `W_uk_T` `Q8_0_G64` weights of shape `[H, kv_lora_rank, d_nope]`.
+    pub w_uk_t_q8: Vec<i8>,
+    /// Transposed `W_uk_T` `FP16` group-64 scales of shape `[H, kv_lora_rank, d_nope / 64]`.
+    pub w_uk_t_sc: Vec<u16>,
+}
+
+/// Extracts `W_uk[h]` (`[d_nope, kv_lora_rank]`) per head from row-major FP32 `kv_b_proj`
+/// (`[H * (d_nope + d_v), kv_lora_rank]`), transposes each head to `W_uk_T[h, kv_lora_rank, d_nope]`,
+/// and quantizes along `d_nope` in `Q8_0_G64` blocks.
+///
+/// # Errors
+///
+/// Returns [`HfError::InvalidShape`] if dimensions violate `d_nope % 64 == 0` or buffer length mismatches.
+pub fn pack_w_uk_t_q8_g64(
+    w_kv_b_f32: &[f32],
+    n_heads: usize,
+    d_nope: usize,
+    d_v: usize,
+    kv_lora_rank: usize,
+) -> Result<(Vec<i8>, Vec<u16>), HfError> {
+    let expected = n_heads * (d_nope + d_v) * kv_lora_rank;
+    if d_nope == 0
+        || !d_nope.is_multiple_of(64)
+        || kv_lora_rank == 0
+        || w_kv_b_f32.len() != expected
+    {
+        return Err(HfError::InvalidShape(format!(
+            "pack_w_uk_t_q8_g64 shape mismatch: len={}, expected={expected}, d_nope={d_nope}",
+            w_kv_b_f32.len()
+        )));
+    }
+    let num_g = d_nope / 64;
+    let head_rows = d_nope + d_v;
+    let per_head_q8 = kv_lora_rank * d_nope;
+    let per_head_sc = kv_lora_rank * num_g;
+    let mut out_q8 = vec![0i8; n_heads * per_head_q8];
+    let mut out_sc = vec![0u16; n_heads * per_head_sc];
+
+    out_q8
+        .par_chunks_mut(per_head_q8)
+        .zip(out_sc.par_chunks_mut(per_head_sc))
+        .enumerate()
+        .for_each(|(h, (h_q8, h_sc))| {
+            let row_base = h * head_rows;
+            for r in 0..kv_lora_rank {
+                for g in 0..num_g {
+                    let mut vals = [0.0f32; 64];
+                    let mut amax = 0.0f32;
+                    for j in 0..64 {
+                        let v = w_kv_b_f32[(row_base + g * 64 + j) * kv_lora_rank + r];
+                        vals[j] = v;
+                        amax = amax.max(v.abs());
+                    }
+                    let sc_f32 = if amax > 1e-12 { amax / 127.0 } else { 0.0 };
+                    let sc_h = xedeek_core::quant::f32_to_f16_bits(sc_f32);
+                    let q_sc = xedeek_core::quant::f16_bits_to_f32(sc_h);
+                    let inv_sc = if q_sc > 0.0 { 1.0 / q_sc } else { 0.0 };
+                    h_sc[r * num_g + g] = sc_h;
+                    let dst = &mut h_q8[r * d_nope + g * 64..r * d_nope + (g + 1) * 64];
+                    for j in 0..64 {
+                        dst[j] =
+                            ((vals[j] * inv_sc).round_ties_even() as i32).clamp(-127, 127) as i8;
+                    }
+                }
+            }
+        });
+
+    Ok((out_q8, out_sc))
+}
+
+fn dequantize_q8_g128_row_major(qw: &[u32], sc: &[u16], rows: usize, cols: usize) -> Vec<f32> {
+    use xedeek_core::quant::q8::Q8G128Spec;
+    let num_kg = cols / Q8G128Spec::GROUP_SIZE;
+    let mut out = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        for kg in 0..num_kg {
+            let s = xedeek_core::quant::f16_bits_to_f32(sc[Q8G128Spec::scale_index(r, kg, num_kg)]);
+            for sub in 0..Q8G128Spec::SUBS_PER_GROUP {
+                let word = qw[Q8G128Spec::qweight_index(r, kg, sub, num_kg)];
+                let base = r * cols + kg * Q8G128Spec::GROUP_SIZE + sub * 4;
+                for j in 0..4 {
+                    let q = ((word >> (8 * j)) & 0xFF) as u8 as i8;
+                    out[base + j] = f32::from(q) * s;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Loads `kv_b_proj` (`W4A16_G128` losslessly if pre-quantized, else `fallback_dtype`) and builds
+/// the pre-transposed `Q8_0_G64` `W_uk_T` matrix for `MlaAbsorbQ`.
+///
+/// # Errors
+///
+/// Returns [`HfError`] on missing tensors, unsupported dtypes, or shape mismatches.
+pub fn load_mla_kv_b_proj(
+    loader: &SafetensorsLoader,
+    prefix: &str,
+    fallback_dtype: TensorDType,
+    fp8_block: (usize, usize),
+    n_heads: usize,
+    d_nope: usize,
+    d_v: usize,
+    kv_lora_rank: usize,
+) -> Result<MlaKvBProjPacked, HfError> {
+    let kv_b = load_linear(loader, prefix, fallback_dtype, fp8_block)?;
+    let expected_rows = n_heads * (d_nope + d_v);
+    if kv_b.rows() != expected_rows || kv_b.cols() != kv_lora_rank {
+        return Err(HfError::InvalidShape(format!(
+            "MLA kv_b_proj {prefix} shape [{}, {}] != [{expected_rows}, {kv_lora_rank}]",
+            kv_b.rows(),
+            kv_b.cols()
+        )));
+    }
+    let w_f32 = match &kv_b {
+        PackedLinear::W4a16 { qw, sc, rows, cols } => {
+            dequantize_unpack_w4a16_g128(qw, sc, *rows, *cols)?
+        }
+        PackedLinear::Q8 { qw, sc, rows, cols } => {
+            dequantize_q8_g128_row_major(qw, sc, *rows, *cols)
+        }
+        PackedLinear::Nvfp4 {
+            qw,
+            sc,
+            global_scales,
+            rows,
+            cols,
+        } => dequantize_unpack_nvfp4_g16(
+            qw,
+            sc,
+            global_scales.first().copied().unwrap_or(1.0),
+            *rows,
+            *cols,
+        )?,
+    };
+    let (w_uk_t_q8, w_uk_t_sc) = pack_w_uk_t_q8_g64(&w_f32, n_heads, d_nope, d_v, kv_lora_rank)?;
+    Ok(MlaKvBProjPacked {
+        kv_b,
+        w_uk_t_q8,
+        w_uk_t_sc,
+    })
+}

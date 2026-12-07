@@ -18,6 +18,7 @@ use xedeek_core::{
 use xedeek_engine::gpt_oss::{GptOssLoadOptions, GptOssRunner};
 use xedeek_engine::hybrid_moe::{HybridMoeOptions, HybridMoeRunner};
 use xedeek_engine::inkling::{InklingLoadOptions, InklingRunner};
+use xedeek_engine::mla_moe::{MlaLoadOptions, MlaMoeRunner};
 use xedeek_engine::qwen38_dense::{Qwen38DenseOptions, Qwen38DenseRunner};
 use xedeek_engine::qwen3_dense::{Qwen3DenseOptions, Qwen3DenseRunner};
 use xedeek_engine::spec_decode::{parse_adaptive_k_mode, SpecDecodeConfig};
@@ -568,6 +569,20 @@ impl DefaultEngineBuilder {
                     prefill_chunk_m: 256,
                 };
                 Arc::new(GptOssRunner::load(model_path, &goss_opts)?)
+            }
+            ModelFamily::MlaMoe => {
+                let mla_opts = MlaLoadOptions {
+                    kernels_dir,
+                    max_ctx,
+                    prefill_chunk_m: 256,
+                    hot_experts_per_layer: None,
+                    cpu_threads,
+                    vram_cap_bytes: resolve_vram_cap_bytes(spec, xdg),
+                    vram_headroom_bytes: spec.vram_headroom_mb.unwrap_or(512) * 1024 * 1024,
+                    enable_eplb: true,
+                    l2_cache_mb,
+                };
+                Arc::new(MlaMoeRunner::load(model_path, &mla_opts)?)
             }
             ModelFamily::Eagle3Draft => {
                 bail!(

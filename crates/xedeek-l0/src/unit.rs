@@ -49,10 +49,12 @@ pub enum KernelUnit {
     Mxfp4,
     /// Head-dim=64 GQA attention with SWA ring buffer, learned sinks, and FP16 bias/pad epilogues.
     Gqa64Sink,
+    /// Multi-Head Latent Attention (MLA) compressed KV, absorbed decode, XMX prefill, and `noaux_tc` router.
+    Mla,
 }
 
 impl KernelUnit {
-    /// The 9 required `.o` kernel units (excludes optional `dflash2`/`flash_attn`/`swa_attn`/`loop_ops`/`mxfp4`/`gqa64_sink`).
+    /// The 9 required `.o` kernel units (excludes optional `dflash2`/`flash_attn`/`swa_attn`/`loop_ops`/`mxfp4`/`gqa64_sink`/`mla`).
     pub const REQUIRED: [KernelUnit; 9] = [
         Self::HcQsaPle,
         Self::GatedDeltanet,
@@ -65,8 +67,8 @@ impl KernelUnit {
         Self::Nvfp4,
     ];
 
-    /// All 15 supported kernel units (9 core + `Dflash2` + `FlashAttn` + `SwaAttn` + `LoopOps` + `Mxfp4` + `Gqa64Sink`).
-    pub const ALL: [KernelUnit; 15] = [
+    /// All 16 supported kernel units (9 core + `Dflash2` + `FlashAttn` + `SwaAttn` + `LoopOps` + `Mxfp4` + `Gqa64Sink` + `Mla`).
+    pub const ALL: [KernelUnit; 16] = [
         Self::HcQsaPle,
         Self::GatedDeltanet,
         Self::GqaRope,
@@ -82,6 +84,7 @@ impl KernelUnit {
         Self::Nvfp4,
         Self::Mxfp4,
         Self::Gqa64Sink,
+        Self::Mla,
     ];
 
     /// Compiled object filename for unit extraction from CMake object outputs.
@@ -103,6 +106,7 @@ impl KernelUnit {
             Self::Nvfp4 => "esimd_nvfp4.cpp.o",
             Self::Mxfp4 => "esimd_mxfp4.cpp.o",
             Self::Gqa64Sink => "esimd_gqa64_sink.cpp.o",
+            Self::Mla => "esimd_mla.cpp.o",
         }
     }
 
@@ -125,6 +129,7 @@ impl KernelUnit {
             Self::Nvfp4 => 12,
             Self::Mxfp4 => 13,
             Self::Gqa64Sink => 14,
+            Self::Mla => 15,
         }
     }
 
@@ -147,6 +152,7 @@ impl KernelUnit {
             12 => Some(Self::Nvfp4),
             13 => Some(Self::Mxfp4),
             14 => Some(Self::Gqa64Sink),
+            15 => Some(Self::Mla),
             _ => None,
         }
     }

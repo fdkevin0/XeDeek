@@ -361,6 +361,19 @@ pub enum HotKernel {
     Gqa64SinkPrefill,
     AddBiasResidualF16,
     ZeroPadRowsF16,
+
+    MlaRopeKvWrite,
+    MlaAbsorbQ,
+    MlaAbsorbedDecode {
+        single_split: bool,
+    },
+    MlaSplitReduce,
+    MlaExpandV {
+        is_q8: bool,
+    },
+    MlaFlashPrefill,
+    MlaRouterNoAuxTc,
+    MlaSiluMulF16,
 }
 
 // Flat offset layout for `HotKernel::index` (total = 426 slots).
@@ -508,8 +521,16 @@ const OFF_GQA64_SINK_DEC: usize = OFF_QKV_BIAS_ROPE_64 + 1; // 4
 const OFF_GQA64_SINK_PRE: usize = OFF_GQA64_SINK_DEC + 4; // 1
 const OFF_ADD_BIAS_RES_F16: usize = OFF_GQA64_SINK_PRE + 1; // 1
 const OFF_ZERO_PAD_ROWS_F16: usize = OFF_ADD_BIAS_RES_F16 + 1; // 1
+const OFF_MLA_ROPE_KV_WRITE: usize = OFF_ZERO_PAD_ROWS_F16 + 1; // 1
+const OFF_MLA_ABSORB_Q: usize = OFF_MLA_ROPE_KV_WRITE + 1; // 1
+const OFF_MLA_ABSORBED_DEC: usize = OFF_MLA_ABSORB_Q + 1; // 2
+const OFF_MLA_SPLIT_REDUCE: usize = OFF_MLA_ABSORBED_DEC + 2; // 1
+const OFF_MLA_EXPAND_V: usize = OFF_MLA_SPLIT_REDUCE + 1; // 2
+const OFF_MLA_FLASH_PREFILL: usize = OFF_MLA_EXPAND_V + 2; // 1
+const OFF_MLA_ROUTER_NOAUX: usize = OFF_MLA_FLASH_PREFILL + 1; // 1
+const OFF_MLA_SILU_MUL: usize = OFF_MLA_ROUTER_NOAUX + 1; // 1
 
-pub(crate) const HOT_KERNEL_COUNT: usize = OFF_ZERO_PAD_ROWS_F16 + 1;
+pub(crate) const HOT_KERNEL_COUNT: usize = OFF_MLA_SILU_MUL + 1;
 
 impl HotKernel {
     #[inline]
@@ -711,6 +732,16 @@ impl HotKernel {
             Self::Gqa64SinkPrefill => OFF_GQA64_SINK_PRE,
             Self::AddBiasResidualF16 => OFF_ADD_BIAS_RES_F16,
             Self::ZeroPadRowsF16 => OFF_ZERO_PAD_ROWS_F16,
+            Self::MlaRopeKvWrite => OFF_MLA_ROPE_KV_WRITE,
+            Self::MlaAbsorbQ => OFF_MLA_ABSORB_Q,
+            Self::MlaAbsorbedDecode { single_split } => {
+                OFF_MLA_ABSORBED_DEC + single_split as usize
+            }
+            Self::MlaSplitReduce => OFF_MLA_SPLIT_REDUCE,
+            Self::MlaExpandV { is_q8 } => OFF_MLA_EXPAND_V + is_q8 as usize,
+            Self::MlaFlashPrefill => OFF_MLA_FLASH_PREFILL,
+            Self::MlaRouterNoAuxTc => OFF_MLA_ROUTER_NOAUX,
+            Self::MlaSiluMulF16 => OFF_MLA_SILU_MUL,
         }
     }
 
@@ -1813,6 +1844,43 @@ fn resolve_hot_table_from_meta(
     );
     set(HotKernel::ZeroPadRowsF16, KernelUnit::Gqa64Sink, &mut |k| {
         is_esimd_sub(k, "launch_zero_pad_rows_f16E")
+    });
+
+    // 16. Mla
+    set(HotKernel::MlaRopeKvWrite, KernelUnit::Mla, &mut |k| {
+        is_esimd_sub(k, "launch_mla_rope_kv_writeE")
+    });
+    set(HotKernel::MlaAbsorbQ, KernelUnit::Mla, &mut |k| {
+        is_esimd_sub(k, "launch_mla_absorb_qE")
+    });
+    for single_split in [false, true] {
+        let p = format!(
+            "launch_mla_absorbed_decode_implILb{}EE",
+            usize::from(single_split)
+        );
+        set(
+            HotKernel::MlaAbsorbedDecode { single_split },
+            KernelUnit::Mla,
+            &mut |k| is_esimd_sub(k, &p),
+        );
+    }
+    set(HotKernel::MlaSplitReduce, KernelUnit::Mla, &mut |k| {
+        is_esimd_sub(k, "launch_mla_split_reduceE")
+    });
+    for is_q8 in [false, true] {
+        let p = format!("launch_mla_expand_v_implILb{}EE", usize::from(is_q8));
+        set(HotKernel::MlaExpandV { is_q8 }, KernelUnit::Mla, &mut |k| {
+            is_esimd_sub(k, &p)
+        });
+    }
+    set(HotKernel::MlaFlashPrefill, KernelUnit::Mla, &mut |k| {
+        is_esimd_sub(k, "launch_mla_flash_prefillE")
+    });
+    set(HotKernel::MlaRouterNoAuxTc, KernelUnit::Mla, &mut |k| {
+        is_esimd_sub(k, "launch_mla_router_noaux_tcE")
+    });
+    set(HotKernel::MlaSiluMulF16, KernelUnit::Mla, &mut |k| {
+        is_esimd_sub(k, "launch_mla_silu_mul_f16E")
     });
 
     table

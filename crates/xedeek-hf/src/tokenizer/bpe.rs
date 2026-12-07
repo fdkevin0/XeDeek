@@ -7,9 +7,9 @@ use thiserror::Error;
 use tokenizers::Tokenizer;
 
 use crate::tokenizer::bpe_json::{
-    compute_max_vocab_len, detect_eos_id, detect_explicit_dialect, detect_pretokenizer_mode,
-    detect_qwen4_special_think, normalize_minimal_tokenizer_json, ExplicitTemplateDialect,
-    PreTokenizerMode,
+    compute_max_vocab_len, detect_eos_id, detect_eos_ids, detect_explicit_dialect,
+    detect_pretokenizer_mode, detect_qwen4_special_think, normalize_minimal_tokenizer_json,
+    ExplicitTemplateDialect, PreTokenizerMode,
 };
 
 /// Declarative formatting specification for a [`ChatTemplateStyle`] dialect.
@@ -160,6 +160,30 @@ const HARMONY_SPEC: ChatTemplateSpec = ChatTemplateSpec {
     reasoning_only_after_last_user_query: true,
 };
 
+const GLM4_SPEC: ChatTemplateSpec = ChatTemplateSpec {
+    opens_think_prefix_when_enabled: true,
+    uses_xml_tool_calls: false,
+    uses_native_tool_role: true,
+    gen_prefix_thinking: "<think>",
+    gen_prefix_no_thinking: "</think>",
+    history_think_open: "<think>",
+    history_think_close: "</think>",
+    always_wrap_assistant_think: false,
+    reasoning_only_after_last_user_query: true,
+};
+
+const DEEPSEEK_V3_SPEC: ChatTemplateSpec = ChatTemplateSpec {
+    opens_think_prefix_when_enabled: true,
+    uses_xml_tool_calls: false,
+    uses_native_tool_role: false,
+    gen_prefix_thinking: "<think>\n",
+    gen_prefix_no_thinking: "",
+    history_think_open: "<think>\n",
+    history_think_close: "\n</think>",
+    always_wrap_assistant_think: false,
+    reasoning_only_after_last_user_query: true,
+};
+
 /// Chat prompt formatting dialect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatTemplateStyle {
@@ -179,6 +203,10 @@ pub enum ChatTemplateStyle {
     Mistral,
     /// OpenAI Harmony protocol (`gpt-oss`: `<|start|>` / `<|channel|>` / `<|message|>` / `<|end|>` / `<|call|>` / `<|return|>`).
     Harmony,
+    /// GLM-4 / GLM-4.7-Flash template (`[gMASK]<sop><|system|><|user|><|assistant|><|observation|>`).
+    Glm4,
+    /// DeepSeek-V3 / R1 template (`<｜begin▁of▁sentence｜><｜User｜><｜Assistant｜>`).
+    DeepSeekV3,
 }
 
 impl ChatTemplateStyle {
@@ -194,6 +222,8 @@ impl ChatTemplateStyle {
             Self::Llama3 => &LLAMA3_SPEC,
             Self::Mistral => &MISTRAL_SPEC,
             Self::Harmony => &HARMONY_SPEC,
+            Self::Glm4 => &GLM4_SPEC,
+            Self::DeepSeekV3 => &DEEPSEEK_V3_SPEC,
         }
     }
 
@@ -242,6 +272,7 @@ pub enum TokenizerError {
 pub struct BpeTokenizer {
     inner: Tokenizer,
     eos_id: i32,
+    eos_ids: Vec<i32>,
     vocab_size: usize,
     pretok_mode: PreTokenizerMode,
     explicit_dialect: ExplicitTemplateDialect,
@@ -280,6 +311,18 @@ impl BpeTokenizer {
         if tok.explicit_dialect == ExplicitTemplateDialect::Auto {
             tok.explicit_dialect = dir_dialect;
         }
+        if let Some(dir) = p.parent() {
+            for id in detect_dir_eos_ids(dir) {
+                if id >= 0 && !tok.eos_ids.contains(&id) {
+                    tok.eos_ids.push(id);
+                }
+            }
+            if tok.eos_id < 0 {
+                if let Some(&first) = tok.eos_ids.first() {
+                    tok.eos_id = first;
+                }
+            }
+        }
         Ok(tok)
     }
 
@@ -302,6 +345,7 @@ impl BpeTokenizer {
         let pretok_mode = detect_pretokenizer_mode(&val, vocab_size);
         let explicit_dialect = detect_explicit_dialect(&val);
         let eos_id = detect_eos_id(&val);
+        let eos_ids = detect_eos_ids(&val, eos_id, explicit_dialect);
         let is_qwen4_tokenizer = detect_qwen4_special_think(&val);
 
         normalize_minimal_tokenizer_json(&mut val, pretok_mode, strip_unused_think);
@@ -312,6 +356,7 @@ impl BpeTokenizer {
         Ok(Self {
             inner,
             eos_id,
+            eos_ids,
             vocab_size,
             pretok_mode,
             explicit_dialect,
@@ -359,6 +404,8 @@ impl BpeTokenizer {
             ExplicitTemplateDialect::Mistral => ChatTemplateStyle::Mistral,
             ExplicitTemplateDialect::Inkling => ChatTemplateStyle::Inkling,
             ExplicitTemplateDialect::Harmony => ChatTemplateStyle::Harmony,
+            ExplicitTemplateDialect::Glm4 => ChatTemplateStyle::Glm4,
+            ExplicitTemplateDialect::DeepSeekV3 => ChatTemplateStyle::DeepSeekV3,
             ExplicitTemplateDialect::Auto => match self.pretok_mode {
                 PreTokenizerMode::O200kBase => ChatTemplateStyle::Inkling,
                 PreTokenizerMode::Qwen3
@@ -375,10 +422,16 @@ impl BpeTokenizer {
         }
     }
 
-    /// Returns the EOS token ID (`-1` if none was found in `added_tokens`).
+    /// Returns the primary EOS token ID (`-1` if none was found in `added_tokens`).
     #[must_use]
     pub const fn eos_token_id(&self) -> i32 {
         self.eos_id
+    }
+
+    /// Returns all EOS / turn-stop token IDs recognized by this checkpoint (primary first).
+    #[must_use]
+    pub fn eos_token_ids(&self) -> &[i32] {
+        &self.eos_ids
     }
 
     /// Returns the effective vocabulary size (`max_id + 1`).
@@ -581,9 +634,49 @@ fn classify_template_str(template: &str) -> ExplicitTemplateDialect {
         ExplicitTemplateDialect::Inkling
     } else if template.contains("<|channel|>") && template.contains("<|message|>") {
         ExplicitTemplateDialect::Harmony
+    } else if template.contains("[gMASK]") && template.contains("<|user|>") {
+        ExplicitTemplateDialect::Glm4
+    } else if template.contains("<｜User｜>") && template.contains("<｜Assistant｜>") {
+        ExplicitTemplateDialect::DeepSeekV3
     } else {
         ExplicitTemplateDialect::Auto
     }
+}
+
+fn collect_json_eos_ids(val: &Value, out: &mut Vec<i32>) {
+    let Some(eos) = val.get("eos_token_id") else {
+        return;
+    };
+    if let Some(id) = eos.as_i64() {
+        let id = id as i32;
+        if id >= 0 && !out.contains(&id) {
+            out.push(id);
+        }
+    } else if let Some(arr) = eos.as_array() {
+        for item in arr {
+            if let Some(id) = item.as_i64() {
+                let id = id as i32;
+                if id >= 0 && !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+    }
+}
+
+fn detect_dir_eos_ids(dir: &Path) -> Vec<i32> {
+    let mut out = Vec::new();
+    for file in ["generation_config.json", "config.json"] {
+        if let Ok(raw) = std::fs::read_to_string(dir.join(file)) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                collect_json_eos_ids(&val, &mut out);
+                if let Some(tcfg) = val.get("text_config") {
+                    collect_json_eos_ids(tcfg, &mut out);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn detect_dir_template_hints(dir: &Path) -> (bool, bool, ExplicitTemplateDialect) {
@@ -619,6 +712,8 @@ fn detect_dir_template_hints(dir: &Path) -> (bool, bool, ExplicitTemplateDialect
                     Some("llama") => ExplicitTemplateDialect::Llama3,
                     Some("mistral") => ExplicitTemplateDialect::Mistral,
                     Some("gpt_oss") => ExplicitTemplateDialect::Harmony,
+                    Some("glm4_moe_lite") => ExplicitTemplateDialect::Glm4,
+                    Some("deepseek_v3" | "deepseek_v2") => ExplicitTemplateDialect::DeepSeekV3,
                     _ => ExplicitTemplateDialect::Auto,
                 };
             }

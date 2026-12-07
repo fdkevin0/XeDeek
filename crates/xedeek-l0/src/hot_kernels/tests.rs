@@ -256,6 +256,18 @@ fn hot_kernel_indices_are_bijective_and_resolve_parity() {
     mark(HotKernel::Gqa64SinkPrefill);
     mark(HotKernel::AddBiasResidualF16);
     mark(HotKernel::ZeroPadRowsF16);
+    mark(HotKernel::MlaRopeKvWrite);
+    mark(HotKernel::MlaAbsorbQ);
+    mark(HotKernel::MlaAbsorbedDecode {
+        single_split: false,
+    });
+    mark(HotKernel::MlaAbsorbedDecode { single_split: true });
+    mark(HotKernel::MlaSplitReduce);
+    mark(HotKernel::MlaExpandV { is_q8: false });
+    mark(HotKernel::MlaExpandV { is_q8: true });
+    mark(HotKernel::MlaFlashPrefill);
+    mark(HotKernel::MlaRouterNoAuxTc);
+    mark(HotKernel::MlaSiluMulF16);
     assert!(seen.into_iter().all(|v| v), "unmapped HotKernel slot");
 
     // Verify metadata resolution parity (preferring ESIMD simd_size==1, slm_size, and suffix flags).

@@ -21,6 +21,7 @@ Measured live on a single Intel Arc A770 16GB (`16.0 Gbps` GDDR6) + Ryzen 5 7500
 | `Qwen3-8B` | `W4A16_G128` | `4,222 tok/s` | `80.9 tok/s` | `196.9` DFlash · `268.7` (`B=8`) |
 | `Inkling-2-Mini` | `NVFP4_G16` | `739 tok/s` | `90.1 tok/s` | `131.3` DSpark |
 | `gpt-oss-20b` | `MXFP4_G32` | `622 tok/s` | `108.7 tok/s` | `110.6` Pure (Spec-Bench) · `128K` in `12.25 GiB` |
+| `GLM-4.7-Flash` | `W4A16_G128` | `698 tok/s` | `59.4 tok/s` | `56.9` Pure (Spec-Bench) · `128K` MLA in `15.30 GiB` |
 
 ## Quick Start
 

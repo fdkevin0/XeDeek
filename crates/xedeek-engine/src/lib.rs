@@ -33,7 +33,7 @@ pub mod models;
 pub mod policy;
 pub mod prefix_cache;
 
-pub use models::{gpt_oss, hybrid_moe, inkling, qwen38_dense, qwen3_dense};
+pub use models::{gpt_oss, hybrid_moe, inkling, mla_moe, qwen38_dense, qwen3_dense};
 
 pub use causal_actor::ManagedCausalEngine;
 pub use causal_target::{CausalTarget, ParityOutput};

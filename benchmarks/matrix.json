@@ -120,6 +120,14 @@
       "max_ctx": 32768,
       "vram_cap_gb": 15.375,
       "strategies": ["pure"]
+    },
+    "glm-4.7-flash": {
+      "display_name": "GLM-4.7-Flash",
+      "quant": "W4A16_G128",
+      "hf_repo": "Intel/GLM-4.7-Flash-int4-AutoRound",
+      "max_ctx": 32768,
+      "vram_cap_gb": 15.375,
+      "strategies": ["pure"]
     }
   }
 }

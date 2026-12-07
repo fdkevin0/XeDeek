@@ -204,7 +204,7 @@ pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
         cur_tok,
     );
     if !send_stream_event(tx, TokenBatch::from_tokens(vec![cur_tok]), cancel)
-        || (req.eos_id >= 0 && cur_tok == req.eos_id)
+        || req.is_eos_token(cur_tok)
     {
         metrics.generated = generated;
         metrics.cancelled = cancel.is_cancelled() || tx.is_closed();
@@ -250,7 +250,7 @@ pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
                 stats.cancelled = true;
                 break;
             }
-            if req.eos_id >= 0 && next_tok == req.eos_id {
+            if req.is_eos_token(next_tok) {
                 break;
             }
             continue;
