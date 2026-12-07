@@ -5,6 +5,10 @@ use crate::{AttnGateType, CoreError};
 /// Maximum number of EAGLE-3 / DFlash auxiliary hidden-state layers (`8`).
 pub const EAGLE3_MAX_AUX_LAYERS: usize = 8;
 
+/// Default multimodal image-placeholder token ID (`<|image_pad|>`) shared across PLE zeroing
+/// and OpenAI vision prompt expansion.
+pub const IMAGE_PAD_TOKEN_ID: i32 = 248_056;
+
 /// Typed configuration for a DFlash1/DFlash2 block-diffusion speculative drafter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DFlash2Config {

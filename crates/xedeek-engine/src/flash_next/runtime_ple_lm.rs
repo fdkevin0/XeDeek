@@ -3,7 +3,7 @@
 use crate::flash_next::kernels::{f16_to_f32, hc_input_mix, real_ple_gate_conv_add};
 use crate::flash_next::model_config_types::{OP_TAG_LM_HEAD_ARGMAX, OP_TAG_PLE_EMBED};
 use crate::flash_next::model_types::{DevSlice, LoadedModel, MAX_FLASH_NEXT_BATCH_SIZE};
-use crate::flash_next::prep::ple_real::PleNgramWindow;
+use crate::flash_next::prep::ple_table::PleNgramWindow;
 use crate::flash_next::runtime_ops::run_dynamic_hc_input;
 use crate::EngineError;
 
@@ -32,7 +32,7 @@ fn ple_ngram_window_for_slot(tok_cur: i32, hist: [i32; 2], pos: usize) -> PleNgr
 
 /// Non-blocking Layer-0 async prefetch for Real Layer-1 PLE (`io_uring` `O_DIRECT` submit or
 /// `MADV_WILLNEED` hint) for `slot`.
-pub fn begin_real_ple_prefetch_slot(
+pub fn begin_ple_prefetch_slot(
     model: &mut LoadedModel,
     slot: usize,
     toks: &[i32],
@@ -50,7 +50,7 @@ pub fn begin_real_ple_prefetch_slot(
 }
 
 /// Non-blocking Layer-0 async prefetch for batched (`M = B`) Real Layer-1 PLE across active slots.
-pub fn begin_real_ple_prefetch_batch(
+pub fn begin_ple_prefetch_batch(
     model: &mut LoadedModel,
     slots: &[PleSlotInput],
 ) -> Result<(), EngineError> {
@@ -92,7 +92,7 @@ pub fn begin_real_ple_prefetch_batch(
 /// Pure-CPU Phase 1 of Real Layer-1 PLE: stages `toks` N-gram FP16 embeddings into `model.h_ple_emb`
 /// for `slot` with zero per-step heap allocation on the hot path (reaping any in-flight `io_uring`
 /// Layer-0 prefetch or using `MADV_WILLNEED` lookahead for `m > 1`).
-pub fn stage_real_ple_host_slot(
+pub fn stage_ple_host_slot(
     model: &mut LoadedModel,
     slot: usize,
     toks: &[i32],
@@ -134,7 +134,7 @@ pub fn stage_real_ple_host_slot(
 
 /// Pure-GPU Phase 2 of Real Layer-1 PLE: uploads `model.h_ple_emb` and runs `key_proj`, `val_proj`,
 /// and `real_ple_gate_conv_add` into `ws.x_hc` for `slot`.
-pub fn launch_real_ple_gpu_slot(
+pub fn launch_ple_gpu_slot(
     model: &mut LoadedModel,
     slot: usize,
     m: usize,
@@ -205,27 +205,27 @@ pub fn launch_real_ple_gpu_slot(
 }
 
 /// Runs Real Layer-1 PLE N-gram fetch + projection + conv1d + residual add into `ws.x_hc` for slot `0`.
-pub fn run_real_ple_step(
+pub fn run_ple_step(
     model: &mut LoadedModel,
     toks: &[i32],
     pos_start: usize,
 ) -> Result<(), EngineError> {
-    run_real_ple_step_slot(model, 0, toks, pos_start)
+    run_ple_step_slot(model, 0, toks, pos_start)
 }
 
 /// Runs Real Layer-1 PLE N-gram fetch + projection + conv1d + residual add into `ws.x_hc` for `slot`.
-pub fn run_real_ple_step_slot(
+pub fn run_ple_step_slot(
     model: &mut LoadedModel,
     slot: usize,
     toks: &[i32],
     pos_start: usize,
 ) -> Result<(), EngineError> {
-    stage_real_ple_host_slot(model, slot, toks, pos_start)?;
-    launch_real_ple_gpu_slot(model, slot, toks.len(), pos_start)
+    stage_ple_host_slot(model, slot, toks, pos_start)?;
+    launch_ple_gpu_slot(model, slot, toks.len(), pos_start)
 }
 
 /// Pure-CPU Phase 1 of batched (`M = B`) Real Layer-1 PLE across heterogeneous active slots.
-pub fn stage_real_ple_host_batch(
+pub fn stage_ple_host_batch(
     model: &mut LoadedModel,
     slots: &[PleSlotInput],
 ) -> Result<(), EngineError> {
@@ -274,7 +274,7 @@ pub fn stage_real_ple_host_batch(
 }
 
 /// Pure-GPU Phase 2 of batched (`M = B`) Real Layer-1 PLE across heterogeneous active slots.
-pub fn launch_real_ple_gpu_batch(
+pub fn launch_ple_gpu_batch(
     model: &mut LoadedModel,
     slots: &[PleSlotInput],
 ) -> Result<(), EngineError> {
@@ -359,12 +359,12 @@ pub fn launch_real_ple_gpu_batch(
 /// Stages each slot's [`PleNgramWindow`] from its own `(slot_tok, slot_tok_hist, slot_pos)` into
 /// `h_ple_emb[s * hidden..]`, runs a single batched H2D copy + `LinearWeight::linear_f16(m = B)`,
 /// and dispatches per-slot `real_ple_gate_conv_add` against each slot's own `conv_hist`.
-pub fn run_real_ple_batch_slots(
+pub fn run_ple_batch_slots(
     model: &mut LoadedModel,
     slots: &[PleSlotInput],
 ) -> Result<(), EngineError> {
-    stage_real_ple_host_batch(model, slots)?;
-    launch_real_ple_gpu_batch(model, slots)
+    stage_ple_host_batch(model, slots)?;
+    launch_ple_gpu_batch(model, slots)
 }
 
 /// Runs Final 4-stream collapse (`final_dhc` or mean `[0.25; 4]`) -> FinalNorm -> LM Head -> Argmax/Logits.

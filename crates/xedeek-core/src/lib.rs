@@ -59,6 +59,7 @@ pub use xdg::{sanitize_model_id, XdgPaths, ENV_MODELS_DIR, KERNEL_PACK_FILENAME,
 // Core re-exports
 pub use config::{
     DFlash2Config, ModelConfig, ModelFamily, ModelFamilyCapabilities, EAGLE3_MAX_AUX_LAYERS,
+    IMAGE_PAD_TOKEN_ID,
 };
 pub use error::CoreError;
 pub use roles::{AttnGateType, ExpertQuant, TensorDType, WeightQuant};

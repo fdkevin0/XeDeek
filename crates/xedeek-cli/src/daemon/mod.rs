@@ -76,12 +76,14 @@ pub async fn start_daemon_supervisor(
     })?;
 
     let socket_path = daemon_cfg.effective_socket_path(&xdg);
-    let bind_addr = format!("{}:{}", daemon_cfg.host, daemon_cfg.port);
+    let bind_addr = daemon_cfg.bind_addr();
     let listener = TcpListener::bind(&bind_addr)
         .await
         .with_context(|| format!("failed to bind HTTP data plane on {bind_addr}"))?;
     let addr = listener.local_addr()?;
-    daemon_cfg.port = addr.port();
+    daemon_cfg
+        .record_bound_addr(addr)
+        .context("failed to record bound daemon listener address")?;
 
     let uds_listener = bind_control_uds(&socket_path).with_context(|| {
         format!(

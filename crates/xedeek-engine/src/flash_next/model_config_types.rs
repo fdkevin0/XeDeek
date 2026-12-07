@@ -8,6 +8,30 @@ use xedeek_l0::{ComputeSink, KernelCatalog, L0Result};
 pub use crate::causal_target::{DevSlice, ZERO_ALLOC};
 pub use crate::lm_head::{LinearWeight, WeightQuant};
 
+/// Optional explicit override for cold-expert host backing (e.g. parsed from `XEDEEK_COLD_EXPERT_MMAP`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ColdExpertBackingOverride {
+    /// Choose automatically from probed host RAM and spill filesystem headroom.
+    #[default]
+    Auto,
+    /// Force resident heap vectors.
+    ForceHeap,
+    /// Force unlinked `O_TMPFILE` mmap when sufficient disk headroom is available.
+    ForceTmpFileMmap,
+}
+
+impl ColdExpertBackingOverride {
+    /// Parses `"0"`/`"false"`/`"heap"` vs `"1"`/`"true"`/`"mmap"`/`"tmpfile"` into an override.
+    #[must_use]
+    pub fn parse_env(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("0" | "false" | "heap") => Self::ForceHeap,
+            Some("1" | "true" | "mmap" | "tmpfile") => Self::ForceTmpFileMmap,
+            _ => Self::Auto,
+        }
+    }
+}
+
 /// Maximum concurrent continuous-batching slots supported by `FlashNextRunner` (`1..=8`).
 pub const MAX_FLASH_NEXT_BATCH_SIZE: usize = 8;
 /// Maximum prefill chunk token count (`512`).
@@ -79,6 +103,10 @@ pub struct FlashNextLoadOptions {
     pub kv_cache_ttl_hours: f64,
     /// Maximum concurrent continuous-batching slots (`1..=8`, default `1` = zero extra VRAM).
     pub max_batch_size: usize,
+    /// Optional spill directory for unlinked `O_TMPFILE` cold-expert mmaps (`None` = OS temp dir).
+    pub cold_expert_spill_dir: Option<PathBuf>,
+    /// Optional explicit override for cold-expert host backing (`Auto` by default).
+    pub cold_expert_backing: ColdExpertBackingOverride,
 }
 
 impl Default for FlashNextLoadOptions {
@@ -100,6 +128,8 @@ impl Default for FlashNextLoadOptions {
             kv_cache_disk_gb: 32.0,
             kv_cache_ttl_hours: 72.0,
             max_batch_size: 1,
+            cold_expert_spill_dir: None,
+            cold_expert_backing: ColdExpertBackingOverride::Auto,
         }
     }
 }

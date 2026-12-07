@@ -210,6 +210,7 @@ async fn handle_status(State(state): State<Arc<DaemonState>>) -> Response {
         ),
         None => (cfg.max_batch_size.max(1), 0, 0, false, 0, 0, 0),
     };
+    let (host, port) = cfg.into_listen_host_port();
     Json(DaemonStatusResponse {
         lifecycle,
         active_requests: state.active_requests(),
@@ -221,8 +222,8 @@ async fn handle_status(State(state): State<Arc<DaemonState>>) -> Response {
         max_ctx,
         vram_used_bytes,
         vram_cap_bytes,
-        host: cfg.host,
-        port: cfg.port,
+        host,
+        port,
     })
     .into_response()
 }

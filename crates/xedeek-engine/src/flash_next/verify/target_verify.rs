@@ -23,8 +23,7 @@ use crate::flash_next::model_types::{DevSlice, DynamicHcDeviceWeights, LoadedMod
 use crate::flash_next::prep::budget::MAX_VERIFY_M;
 use crate::flash_next::runtime_ops::{run_dynamic_hc_input, stage_token_embeddings};
 use crate::flash_next::runtime_ple_lm::{
-    begin_real_ple_prefetch_slot, launch_real_ple_gpu_slot, run_real_ple_step,
-    stage_real_ple_host_slot,
+    begin_ple_prefetch_slot, launch_ple_gpu_slot, run_ple_step, stage_ple_host_slot,
 };
 use crate::flash_next::sparse_qsa::{
     mirror_vram_kv_pages_to_host, run_host_sparse_qsa_rows, run_in_vram_sparse_qsa,
@@ -463,7 +462,7 @@ pub(crate) fn run_verify_layers(
 ) -> Result<(), EngineError> {
     let (m, m_i32) = (clamped.len(), clamped.len() as i32);
     if model.ple.is_real() {
-        begin_real_ple_prefetch_slot(model, 0, clamped, pos_start)?;
+        begin_ple_prefetch_slot(model, 0, clamped, pos_start)?;
     }
 
     let layers = std::sync::Arc::clone(&model.layers);
@@ -477,9 +476,9 @@ pub(crate) fn run_verify_layers(
         let is_ple = l == ple_layer;
         if model.ple.is_real() && dl.attn_dhc.active && is_ple {
             if ple_overlap {
-                launch_real_ple_gpu_slot(model, 0, m, pos_start)?;
+                launch_ple_gpu_slot(model, 0, m, pos_start)?;
             } else {
-                run_real_ple_step(model, clamped, pos_start)?;
+                run_ple_step(model, clamped, pos_start)?;
             }
         }
         hc_input_and_norm(
@@ -543,7 +542,7 @@ pub(crate) fn run_verify_layers(
         )?;
         run_moe_verify_batch(model, vws, l, m, record_replay)?;
         if l == 0 && ple_overlap {
-            stage_real_ple_host_slot(model, 0, clamped, pos_start)?;
+            stage_ple_host_slot(model, 0, clamped, pos_start)?;
         }
     }
     Ok(())

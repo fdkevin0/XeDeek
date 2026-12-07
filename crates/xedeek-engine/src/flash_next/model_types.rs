@@ -15,13 +15,13 @@ use xedeek_l0::{
 
 use crate::causal_target::{DenseNvfp4SeqBuf, ExpertQuant};
 pub use crate::flash_next::model_config_types::{
-    DevSlice, DynamicHcDeviceWeights, FlashNextLoadOptions, LinearWeight, PleRamQuant, WeightQuant,
-    MAX_FLASH_NEXT_BATCH_SIZE, ZERO_ALLOC,
+    ColdExpertBackingOverride, DevSlice, DynamicHcDeviceWeights, FlashNextLoadOptions,
+    LinearWeight, PleRamQuant, WeightQuant, MAX_FLASH_NEXT_BATCH_SIZE, ZERO_ALLOC,
 };
 use crate::flash_next::moe_packs::{LblHostWorkspace, PrefillMoeScratch};
 use crate::flash_next::prep::hot_order::save_persisted_hot_order;
 use crate::flash_next::prep::kv_paged::{KvPageLayout, KvSlotAllocator};
-use crate::flash_next::prep::ple_real::{PleMetaBlob, PleTableBacking, RealPleCache};
+use crate::flash_next::prep::ple_table::{PleCache, PleMetaBlob, PleTableBacking};
 use crate::flash_next::prep::sparse_slot_cache::HostSparseKvSlotCache;
 use crate::flash_next::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
 use crate::kv::paged::MultiSlotPagePool;
@@ -554,9 +554,9 @@ impl QsaHostSparseKv {
 }
 
 /// Real Layer-1 GPU + direct HF PLE table state.
-pub struct RealPleState {
+pub struct PleTableState {
     pub(crate) backing: PleTableBacking,
-    pub(crate) cache: RealPleCache,
+    pub(crate) cache: PleCache,
     pub(crate) meta: PleMetaBlob,
     pub(crate) key_proj: LinearWeight,
     pub(crate) val_proj: LinearWeight,
@@ -692,7 +692,7 @@ pub(crate) enum PleBackend {
     None,
     /// Real Layer-1 PLE with GPU weights and per-slot VRAM causal conv1d histories.
     Real {
-        state: Box<RealPleState>,
+        state: Box<PleTableState>,
         extra_conv_hist: Vec<DevSlice>,
     },
 }
@@ -708,7 +708,7 @@ impl PleBackend {
     /// Borrows the Real PLE state if active.
     #[inline]
     #[must_use]
-    pub(crate) fn real_state(&self) -> Option<&RealPleState> {
+    pub(crate) fn real_state(&self) -> Option<&PleTableState> {
         match self {
             Self::Real { state, .. } => Some(state),
             Self::None => None,
@@ -717,7 +717,7 @@ impl PleBackend {
 
     /// Mutably borrows the Real PLE state if active.
     #[inline]
-    pub(crate) fn real_state_mut(&mut self) -> Option<&mut RealPleState> {
+    pub(crate) fn real_state_mut(&mut self) -> Option<&mut PleTableState> {
         match self {
             Self::Real { state, .. } => Some(state),
             Self::None => None,

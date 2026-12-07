@@ -275,12 +275,8 @@ pub struct StateArenaPlan {
 }
 
 impl StateArenaPlan {
-    /// Plans exact 256B-aligned offsets inside `state_arena_` for `cfg`, `max_ctx`, and `real_ple_mode`.
-    pub fn plan(
-        cfg: &ModelConfig,
-        max_ctx: usize,
-        real_ple_mode: bool,
-    ) -> Result<Self, EngineError> {
+    /// Plans exact 256B-aligned offsets inside `state_arena_` for `cfg`, `max_ctx`, and `ple_mode`.
+    pub fn plan(cfg: &ModelConfig, max_ctx: usize, ple_mode: bool) -> Result<Self, EngineError> {
         let gdn = GdnStateLayout::from_config(cfg)?;
         let max_ctx = max_ctx.max(1);
         let qsa_max_blocks = if cfg.qsa_compress > 0 {
@@ -316,7 +312,7 @@ impl StateArenaPlan {
             }
         }
 
-        let ple_conv_hist_offset = if real_ple_mode {
+        let ple_conv_hist_offset = if ple_mode {
             Some(alloc(10 * 4 * (cfg.hidden_size as usize) * 4))
         } else {
             None

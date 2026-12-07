@@ -6,21 +6,23 @@
 //! reads or writes per `io_uring` batch (with automatic `tmpfs` non-`O_DIRECT` and `pread`/`pwrite`
 //! fallbacks in restricted sandboxes).
 
-use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::ptr::NonNull;
 
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::OpenOptionsExt;
 
+#[cfg(target_os = "linux")]
+use super::direct_io::submit_and_wait_all;
+use super::direct_io::{
+    init_io_uring, open_direct_read, open_direct_write, AlignedDmaPool, DirectIoBackend,
+    DIRECT_IO_ALIGN,
+};
 use crate::error::CpuMoeError;
 
 /// Alignment granularity in bytes for `O_DIRECT` block files (`4 KiB`).
-pub const DIRECT_BLOCK_ALIGN: usize = 4096;
+pub const DIRECT_BLOCK_ALIGN: usize = DIRECT_IO_ALIGN;
 /// Default concurrent `io_uring` queue depth for batched L3 block I/O (`16`, ~16 MiB DMA pool at 1 MiB blocks).
 pub const DIRECT_BLOCK_DEFAULT_QD: usize = 16;
 
@@ -42,100 +44,11 @@ pub struct DirectBlockRead<'a> {
     pub expected_len: usize,
 }
 
-/// Reusable 4 KiB-aligned DMA bounce buffer pool (`0` per-batch heap allocations in steady state).
-struct AlignedDmaPool {
-    ptr: NonNull<u8>,
-    layout: Layout,
-}
-
-// SAFETY: `AlignedDmaPool` exclusively owns its allocation and is only mutated through `&mut DirectBlockIo`.
-unsafe impl Send for AlignedDmaPool {}
-// SAFETY: Shared references only allow read access after all in-flight kernel I/O completes.
-unsafe impl Sync for AlignedDmaPool {}
-
-impl AlignedDmaPool {
-    fn new(total_bytes: usize) -> Result<Self, CpuMoeError> {
-        let size = total_bytes
-            .max(DIRECT_BLOCK_ALIGN)
-            .next_multiple_of(DIRECT_BLOCK_ALIGN);
-        let layout = Layout::from_size_align(size, DIRECT_BLOCK_ALIGN)
-            .map_err(|_| CpuMoeError::InvalidArgument("invalid DMA bounce pool layout"))?;
-        // SAFETY: `layout.size() > 0` and alignment is a power of two (`4096`).
-        let raw = unsafe { alloc_zeroed(layout) };
-        let Some(ptr) = NonNull::new(raw) else {
-            handle_alloc_error(layout);
-        };
-        Ok(Self { ptr, layout })
-    }
-
-    fn ensure_size(&mut self, required_bytes: usize) -> Result<(), CpuMoeError> {
-        if required_bytes <= self.layout.size() {
-            return Ok(());
-        }
-        *self = Self::new(required_bytes)?;
-        Ok(())
-    }
-
-    #[inline]
-    fn slot_mut(&mut self, slot: usize, slot_bytes: usize) -> &mut [u8] {
-        let off = slot * slot_bytes;
-        debug_assert!(off + slot_bytes <= self.layout.size());
-        // SAFETY: Caller guarantees `off + slot_bytes <= self.layout.size()` and no concurrent I/O.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().add(off), slot_bytes) }
-    }
-
-    #[inline]
-    fn slot_slice(&self, slot: usize, slot_bytes: usize) -> &[u8] {
-        let off = slot * slot_bytes;
-        debug_assert!(off + slot_bytes <= self.layout.size());
-        // SAFETY: Caller guarantees `off + slot_bytes <= self.layout.size()` and completed I/O.
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(off), slot_bytes) }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[inline]
-    fn slot_ptr_mut(&mut self, slot: usize, slot_bytes: usize) -> *mut u8 {
-        let off = slot * slot_bytes;
-        debug_assert!(off + slot_bytes <= self.layout.size());
-        // SAFETY: Caller guarantees `off + slot_bytes <= self.layout.size()`.
-        unsafe { self.ptr.as_ptr().add(off) }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[inline]
-    fn slot_ptr(&self, slot: usize, slot_bytes: usize) -> *const u8 {
-        let off = slot * slot_bytes;
-        debug_assert!(off + slot_bytes <= self.layout.size());
-        // SAFETY: Caller guarantees `off + slot_bytes <= self.layout.size()`.
-        unsafe { self.ptr.as_ptr().add(off) }
-    }
-}
-
-impl Drop for AlignedDmaPool {
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` was allocated with `alloc_zeroed(self.layout)`.
-        unsafe {
-            dealloc(self.ptr.as_ptr(), self.layout);
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-enum BlockBackend {
-    IoUring(Box<io_uring::IoUring>),
-    PreadPwrite,
-}
-
-#[cfg(not(target_os = "linux"))]
-enum BlockBackend {
-    PreadPwrite,
-}
-
 /// Quarantined 4 KiB-aligned `O_DIRECT` + `io_uring` batched block reader and writer.
 pub struct DirectBlockIo {
     queue_depth: usize,
     bounce: AlignedDmaPool,
-    backend: BlockBackend,
+    backend: DirectIoBackend,
 }
 
 impl DirectBlockIo {
@@ -152,13 +65,7 @@ impl DirectBlockIo {
                 "DirectBlockIo bounce overflow",
             ))?;
         let bounce = AlignedDmaPool::new(total)?;
-        #[cfg(target_os = "linux")]
-        let backend = match io_uring::IoUring::new(qd as u32) {
-            Ok(ring) => BlockBackend::IoUring(Box::new(ring)),
-            Err(_) => BlockBackend::PreadPwrite,
-        };
-        #[cfg(not(target_os = "linux"))]
-        let backend = BlockBackend::PreadPwrite;
+        let backend = init_io_uring(qd);
         Ok(Self {
             queue_depth: qd,
             bounce,
@@ -169,14 +76,7 @@ impl DirectBlockIo {
     /// Returns `true` when `io_uring` submissions are active (false on `pread`/`pwrite` fallback).
     #[must_use]
     pub const fn is_io_uring_active(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            matches!(self.backend, BlockBackend::IoUring(_))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            false
-        }
+        self.backend.is_io_uring()
     }
 
     /// Atomically writes a batch of 4 KiB-aligned block files via `O_DIRECT` + `io_uring`.
@@ -297,7 +197,7 @@ impl DirectBlockIo {
         slot_bytes: usize,
     ) -> Result<(), CpuMoeError> {
         #[cfg(target_os = "linux")]
-        if let BlockBackend::IoUring(ref mut ring) = self.backend {
+        if let DirectIoBackend::IoUring(ref mut ring) = self.backend {
             let mut offsets = vec![0usize; opened.len()];
             loop {
                 let mut submitted = 0usize;
@@ -392,7 +292,7 @@ impl DirectBlockIo {
 
         let mut files: Vec<(File, usize)> = Vec::with_capacity(chunk.len());
         for r in chunk {
-            let file = open_direct_read(r.path)?;
+            let (file, _) = open_direct_read(r.path)?;
             let meta = file.metadata()?;
             if meta.len() < r.expected_len as u64 {
                 return Err(io::Error::new(
@@ -425,7 +325,7 @@ impl DirectBlockIo {
         slot_bytes: usize,
     ) -> Result<(), CpuMoeError> {
         #[cfg(target_os = "linux")]
-        if let BlockBackend::IoUring(ref mut ring) = self.backend {
+        if let DirectIoBackend::IoUring(ref mut ring) = self.backend {
             let mut offsets = vec![0usize; files.len()];
             loop {
                 let mut submitted = 0usize;
@@ -513,69 +413,6 @@ fn cleanup_opened_tmps(opened: Vec<(File, PathBuf, &Path, usize)>) {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn submit_and_wait_all(ring: &mut io_uring::IoUring, want: usize) -> io::Result<()> {
-    loop {
-        match ring.submit_and_wait(want) {
-            Ok(_) => return Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(err) => return Err(err),
-        }
-    }
-}
-
-fn open_direct_write(path: &Path) -> io::Result<File> {
-    #[cfg(target_os = "linux")]
-    {
-        match OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(libc::O_DIRECT | libc::O_CLOEXEC)
-            .open(path)
-        {
-            Ok(file) => Ok(file),
-            Err(err) if err.raw_os_error() == Some(libc::EINVAL) => OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .custom_flags(libc::O_CLOEXEC)
-                .open(path),
-            Err(err) => Err(err),
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)
-    }
-}
-
-fn open_direct_read(path: &Path) -> io::Result<File> {
-    #[cfg(target_os = "linux")]
-    {
-        match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECT | libc::O_CLOEXEC)
-            .open(path)
-        {
-            Ok(file) => Ok(file),
-            Err(err) if err.raw_os_error() == Some(libc::EINVAL) => OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_CLOEXEC)
-                .open(path),
-            Err(err) => Err(err),
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        File::open(path)
-    }
-}
-
 fn pwrite_all(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -641,6 +478,7 @@ fn pread_exact(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TempDirGuard(PathBuf);

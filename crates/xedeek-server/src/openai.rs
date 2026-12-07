@@ -22,8 +22,8 @@ use crate::engine_trait::{MultimodalEmbedding, PromptCachePlan, MIN_PREFIX_CHECK
 pub const VISION_START_TOKEN_ID: i32 = 248_053;
 /// Fallback Qwen4-VL `<|vision_end|>` special token ID.
 pub const VISION_END_TOKEN_ID: i32 = 248_054;
-/// Fallback Qwen4-VL `<|image_pad|>` special token ID.
-pub const IMAGE_PAD_TOKEN_ID: i32 = 248_056;
+/// Fallback Qwen4-VL `<|image_pad|>` special token ID (re-exported from `xedeek-core`).
+pub use xedeek_core::IMAGE_PAD_TOKEN_ID;
 /// Maximum number of `image_url` parts accepted per chat completion request.
 pub const MAX_IMAGES_PER_REQUEST: usize = 8;
 /// Maximum decoded byte size per `image_url` payload (`16 MiB`).

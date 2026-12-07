@@ -6,7 +6,7 @@ pub(crate) mod dhc;
 pub(crate) mod hot_order;
 pub(crate) mod kv_paged;
 pub(crate) mod moe_packs;
-pub(crate) mod ple_real;
+pub(crate) mod ple_table;
 pub(crate) mod sparse_slot_cache;
 
 pub use budget::{
@@ -21,8 +21,8 @@ pub use kv_paged::{
     GdnStateLayout, HostSparseKvPlan, KvPageLayout, KvSlotAllocator, StateArenaPlan,
     GDN_CONV_HISTORY_TAPS, KV_PAGE_TOKENS,
 };
-pub use ple_real::{
-    compute_real_ple_global_rows, PleCompressedFormat, PleMetaBlob, PleMmapSpan, PleNgramWindow,
-    PleTableBacking, RealPleCache, RealPleCacheStats, REAL_PLE_CACHE_SETS, REAL_PLE_CACHE_WAYS,
+pub use ple_table::{
+    compute_ple_global_rows, PleCache, PleCacheStats, PleCompressedFormat, PleMetaBlob,
+    PleMmapSpan, PleNgramWindow, PleTableBacking, PLE_CACHE_SETS, PLE_CACHE_WAYS,
 };
 pub use sparse_slot_cache::{gather_host_kv_tokens, HostSparseKvSlotCache, SparseSlotCacheStats};

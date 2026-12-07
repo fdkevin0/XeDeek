@@ -898,29 +898,67 @@ impl ConstrainedSampler {
     }
 }
 
+/// Per-expert byte lengths for packed gate+up and down projections shared across MoE loaders.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ExpertByteLens {
+    pub(crate) gu_qw: usize,
+    pub(crate) gu_sc: usize,
+    pub(crate) dn_qw: usize,
+    pub(crate) dn_sc: usize,
+}
+
 /// Sends a `TokenBatch` on a bounded `tokio::sync::mpsc::Sender` from the synchronous
 /// `xedeek-gpu` worker thread without deadlocking if the SSE consumer stalls or cancels.
 ///
-/// Uses lock-free `try_send` on the fast path; if the channel is full, briefly sleeps while
-/// checking `cancel.is_cancelled()` so cancellation or receiver drop unblocks promptly.
+/// Uses lock-free `try_send` on the fast path; if the channel is full, parks event-driven on
+/// `tx.reserve()` vs `cancel.cancelled()` (zero sleep polling) so capacity release, receiver drop,
+/// or cancellation wakes immediately.
 pub(crate) fn send_stream_event(
     tx: &mpsc::Sender<TokenBatch>,
-    mut ev: TokenBatch,
+    ev: TokenBatch,
     cancel: &CancellationToken,
 ) -> bool {
-    loop {
-        if cancel.is_cancelled() {
-            return false;
-        }
-        match tx.try_send(ev) {
-            Ok(()) => return true,
-            Err(mpsc::error::TrySendError::Closed(_)) => return false,
-            Err(mpsc::error::TrySendError::Full(returned)) => {
-                ev = returned;
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
+    if cancel.is_cancelled() {
+        return false;
+    }
+    let ev = match tx.try_send(ev) {
+        Ok(()) => return true,
+        Err(mpsc::error::TrySendError::Closed(_)) => return false,
+        Err(mpsc::error::TrySendError::Full(returned)) => returned,
+    };
+
+    static BACKPRESSURE_RT: std::sync::OnceLock<Option<tokio::runtime::Runtime>> =
+        std::sync::OnceLock::new();
+    let rt =
+        BACKPRESSURE_RT.get_or_init(|| tokio::runtime::Builder::new_current_thread().build().ok());
+    if tokio::runtime::Handle::try_current().is_err() {
+        if let Some(rt) = rt.as_ref() {
+            let permit = rt.block_on(async {
+                let mut reserve = std::pin::pin!(tx.reserve());
+                let mut cancelled = std::pin::pin!(cancel.cancelled());
+                std::future::poll_fn(|cx| {
+                    use std::future::Future;
+                    use std::task::Poll;
+                    if cancelled.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(None);
+                    }
+                    match reserve.as_mut().poll(cx) {
+                        Poll::Ready(Ok(permit)) => Poll::Ready(Some(permit)),
+                        Poll::Ready(Err(_)) => Poll::Ready(None),
+                        Poll::Pending => Poll::Pending,
+                    }
+                })
+                .await
+            });
+            return if let Some(permit) = permit {
+                permit.send(ev);
+                true
+            } else {
+                false
+            };
         }
     }
+    tx.blocking_send(ev).is_ok()
 }
 
 /// Copies speculative execution stats from [`CustomSpecOutput`] into [`GenMetrics`].
@@ -1334,5 +1372,61 @@ mod nvfp4_meta_tests {
         assert_eq!(got0.to_bits(), got0_last.to_bits());
         assert!((got1 - exp1).abs() < 0.05, "got1={got1} exp1={exp1}");
         assert_eq!(got1.to_bits(), got1_last.to_bits());
+    }
+
+    #[test]
+    fn send_stream_event_wakes_on_capacity_cancel_and_closed_receiver() {
+        let (tx, mut rx) = mpsc::channel::<TokenBatch>(1);
+        let cancel = CancellationToken::new();
+
+        // Fast path succeeds without blocking when capacity is available.
+        assert!(send_stream_event(
+            &tx,
+            TokenBatch::from_tokens(vec![1]),
+            &cancel
+        ));
+
+        // Channel full: unblock deterministically when receiver drains.
+        let tx_drain = tx.clone();
+        let cancel_drain = cancel.clone();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let b_sender = std::sync::Arc::clone(&barrier);
+        let sender = std::thread::spawn(move || {
+            b_sender.wait();
+            send_stream_event(&tx_drain, TokenBatch::from_tokens(vec![2]), &cancel_drain)
+        });
+        barrier.wait();
+        let first = rx.blocking_recv().unwrap();
+        assert_eq!(first.tokens, vec![1]);
+        assert!(sender.join().unwrap());
+        let second = rx.blocking_recv().unwrap();
+        assert_eq!(second.tokens, vec![2]);
+
+        // Channel full: unblock immediately on cancellation token.
+        assert!(send_stream_event(
+            &tx,
+            TokenBatch::from_tokens(vec![3]),
+            &cancel
+        ));
+        let tx_cancel = tx.clone();
+        let cancel_worker = cancel.clone();
+        let b2 = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let b2_sender = std::sync::Arc::clone(&b2);
+        let cancelled_sender = std::thread::spawn(move || {
+            b2_sender.wait();
+            send_stream_event(&tx_cancel, TokenBatch::from_tokens(vec![4]), &cancel_worker)
+        });
+        b2.wait();
+        cancel.cancel();
+        assert!(!cancelled_sender.join().unwrap());
+
+        // Receiver closed: returns false immediately.
+        drop(rx);
+        let fresh_cancel = CancellationToken::new();
+        assert!(!send_stream_event(
+            &tx,
+            TokenBatch::from_tokens(vec![5]),
+            &fresh_cancel
+        ));
     }
 }

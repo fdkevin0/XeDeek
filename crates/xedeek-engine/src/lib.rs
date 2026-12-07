@@ -1,6 +1,6 @@
 //! Pure Safe Rust inference engine for XeDeek `Qwen3.8-Flash-Next` (`#![forbid(unsafe_code)]`).
 //!
-//! Covers both Wave 3A host preparation (`budget`, `dhc`, `ple_real`, `kv_paged`,
+//! Covers both Wave 3A host preparation (`budget`, `dhc`, `ple_table`, `kv_paged`,
 //! `sparse_slot_cache`) and heterogeneous Level Zero GPU + Zen 4 CPU execution
 //! across `flash_next`, `hybrid_moe`, `inkling`, `qwen3_dense`, and `qwen38_dense`.
 //!
@@ -39,18 +39,18 @@ pub mod qwen3_dense;
 pub use causal_actor::ManagedCausalEngine;
 pub use causal_target::{CausalTarget, ParityOutput};
 pub use flash_next::kernels as kernels_ext;
-pub use flash_next::model_types::{FlashNextLoadOptions, PleRamQuant};
+pub use flash_next::model_types::{ColdExpertBackingOverride, FlashNextLoadOptions, PleRamQuant};
 pub use flash_next::op_profiler::{OpClass, OpProfileEntry, OpProfileReport};
 pub use flash_next::prep::{
-    compute_auto_vram_cap_bytes, compute_real_ple_global_rows, estimate_vram_budget,
+    compute_auto_vram_cap_bytes, compute_ple_global_rows, estimate_vram_budget,
     gather_host_kv_tokens, host_sparse_kv_vram_cap_for_layers, plan_nonuniform_hot_caps,
     GdnStateLayout, HostSparseKvPlan, HostSparseKvSlotCache, KvPageLayout, KvSlotAllocator,
-    PleCompressedFormat, PleMetaBlob, PleMmapSpan, PleNgramWindow, PleTableBacking, RealPleCache,
-    RealPleCacheStats, SparseSlotCacheStats, StateArenaPlan, VramBudgetEstimate, VramBudgetParams,
+    PleCache, PleCacheStats, PleCompressedFormat, PleMetaBlob, PleMmapSpan, PleNgramWindow,
+    PleTableBacking, SparseSlotCacheStats, StateArenaPlan, VramBudgetEstimate, VramBudgetParams,
     CALIBRATED_MIN_VRAM_RESERVE_BYTES, DEFAULT_HC_PARAMS, DEFAULT_VRAM_HEADROOM_BYTES,
     GDN_CONV_HISTORY_TAPS, HOST_SPARSE_KV_VRAM_CAP_TOKENS, KV_PAGE_TOKENS, MAX_PCIE_MISSES,
-    MAX_VERIFY_M, MIN_VRAM_DRIVER_RESERVE_BYTES, PREFILL_CHUNK_M,
-    QWEN38_FLASH_NEXT_48_LAYER_WEIGHTS, REAL_PLE_CACHE_SETS, REAL_PLE_CACHE_WAYS, VRAM_ARENA_ALIGN,
+    MAX_VERIFY_M, MIN_VRAM_DRIVER_RESERVE_BYTES, PLE_CACHE_SETS, PLE_CACHE_WAYS, PREFILL_CHUNK_M,
+    QWEN38_FLASH_NEXT_48_LAYER_WEIGHTS, VRAM_ARENA_ALIGN,
 };
 pub use flash_next::{decode, loader, model_types, op_profiler, prefill, runtime_ops, spec_decode};
 pub use flash_next_actor::FlashNextRunner;

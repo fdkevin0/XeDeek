@@ -47,7 +47,7 @@ fn render_hw_summary_blocks(snap: &DashboardSnapshot, gen_tot: u64) -> (Value, V
         "batch_cold_dedup_ratio": round_metric(core.last_batch_cold_dedup_ratio, 3),
         "eplb_hits_before_eviction": opt(core.last_eplb_hits_before_eviction, 2),
         "spin_wait_fallback_rate": opt(core.last_spin_wait_fallback_rate, 4),
-        "ddr5_gb_s": round_metric(core.last_ddr5_gb_s, 2),
+        "host_ram_gb_s": round_metric(core.last_host_ram_gb_s, 2),
         "accept_len_hist": core.accept_len_hist,
     });
     (cost_per_token, physics)
@@ -430,8 +430,11 @@ fn recent_record_to_json(r: &CompletedRequestRecord) -> Value {
     if r.k_hist[1..].iter().any(|&c| c > 0) {
         item.insert("k_hist".into(), json!(r.k_hist));
     }
-    if r.ddr5_gb_s > 0.0 {
-        item.insert("ddr5_gb_s".into(), json!(round_metric(r.ddr5_gb_s, 2)));
+    if r.host_ram_gb_s > 0.0 {
+        item.insert(
+            "host_ram_gb_s".into(),
+            json!(round_metric(r.host_ram_gb_s, 2)),
+        );
     }
     item.insert("hw".into(), r.hw.to_json_value(r.gen_tokens));
     Value::Object(item)

@@ -20,7 +20,7 @@ use xedeek_l0::{
 
 use crate::causal_target::{
     qkv_scales_equal, upload_bytes_arena, upload_f32_arena, with_upload_ring, AuxCaptureBuf,
-    DevSlice, ExpertQuant, MAX_VERIFY_M, ZERO_ALLOC,
+    DevSlice, ExpertByteLens, ExpertQuant, MAX_VERIFY_M, ZERO_ALLOC,
 };
 use crate::flash_next::prep::budget::PREFILL_CHUNK_M;
 use crate::flash_next::verify::verify_ws::VerifyRouteEntry;
@@ -28,7 +28,7 @@ use crate::hybrid_moe::hot_order::{
     hot_order_cache_path, seed_layer_hot_order, try_load_persisted_hot_order,
 };
 use crate::hybrid_moe::types::{
-    resolve_vram_budget, ExpertByteLens, HybridMoeLayerWeights, HybridMoeOptions, OwnedExpertStore,
+    resolve_vram_budget, HybridMoeLayerWeights, HybridMoeOptions, OwnedExpertStore,
     OwnedLayerExperts, MAX_HYBRID_MOE_BATCH_SIZE,
 };
 use crate::hybrid_moe::workspace::HybridMoeWorkspace;

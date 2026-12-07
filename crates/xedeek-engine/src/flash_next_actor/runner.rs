@@ -35,7 +35,7 @@ use crate::flash_next::op_profiler::{
 };
 use crate::flash_next::prefill::{prefill_chunk_slot, prefill_tokens};
 use crate::flash_next::prep::budget::PREFILL_CHUNK_M;
-use crate::flash_next::prep::ple_real::RealPleCacheStats;
+use crate::flash_next::prep::ple_table::PleCacheStats;
 use crate::flash_next::runtime_ops::{reset_slot_state, reset_states};
 use crate::flash_next::spec_decode::{SpecDecodeConfig, SpeculativeDecoder};
 use crate::flash_next::step_metrics::{
@@ -176,7 +176,7 @@ impl RunnerState {
             .model
             .ple
             .real_state()
-            .map_or(RealPleCacheStats::default(), |rp| rp.cache.stats());
+            .map_or(PleCacheStats::default(), |rp| rp.cache.stats());
         StepResourceSnapshot::capture_in_process(
             &self.model.residency,
             self.model.layers.len(),
@@ -416,7 +416,7 @@ impl FlashBatchBackend for RunnerState {
             .model
             .ple
             .real_state()
-            .map_or(RealPleCacheStats::default(), |rp| rp.cache.stats());
+            .map_or(PleCacheStats::default(), |rp| rp.cache.stats());
         let dflash2_vram = self.spec.as_ref().map_or(0, SpeculativeDecoder::vram_bytes);
         let end_proc = self.model.step_tracker.flush_live_window(
             &self.model.step_bytes,
@@ -444,7 +444,7 @@ impl FlashBatchBackend for RunnerState {
                     .model
                     .ple
                     .real_state()
-                    .map_or(RealPleCacheStats::default(), |rp| rp.cache.stats());
+                    .map_or(PleCacheStats::default(), |rp| rp.cache.stats());
                 tracker.resume_live_window_with_proc(
                     &self.model.residency,
                     self.model.layers.len(),
@@ -496,7 +496,7 @@ impl FlashBatchBackend for RunnerState {
                 .model
                 .ple
                 .real_state()
-                .map_or(RealPleCacheStats::default(), |rp| rp.cache.stats());
+                .map_or(PleCacheStats::default(), |rp| rp.cache.stats());
             tracker.finish_into_metrics(
                 metrics,
                 &self.model.step_bytes,
@@ -750,7 +750,7 @@ fn gpu_worker_loop_batched(mut st: RunnerState, rx: &std_mpsc::Receiver<GpuCmd>)
                 .model
                 .ple
                 .real_state()
-                .map_or(RealPleCacheStats::default(), |rp| rp.cache.stats());
+                .map_or(PleCacheStats::default(), |rp| rp.cache.stats());
             st.model.step_tracker.begin_request(
                 &st.model.residency,
                 st.model.layers.len(),
@@ -814,7 +814,7 @@ fn gpu_worker_loop_batched(mut st: RunnerState, rx: &std_mpsc::Receiver<GpuCmd>)
                         .model
                         .ple
                         .real_state()
-                        .map_or(RealPleCacheStats::default(), |rp| rp.cache.stats());
+                        .map_or(PleCacheStats::default(), |rp| rp.cache.stats());
                     let prompt_new = item
                         .req
                         .prompt_ids
@@ -1007,7 +1007,7 @@ fn resume_slot0_spec_decode(
                 .model
                 .ple
                 .real_state()
-                .map_or(RealPleCacheStats::default(), |rp| rp.cache.stats());
+                .map_or(PleCacheStats::default(), |rp| rp.cache.stats());
             let prompt_new = r
                 .req
                 .prompt_ids
@@ -1058,7 +1058,7 @@ fn execute_generate(
     let ple_start = model
         .ple
         .real_state()
-        .map_or(RealPleCacheStats::default(), |rp| rp.cache.stats());
+        .map_or(PleCacheStats::default(), |rp| rp.cache.stats());
     model.step_tracker.begin_request(
         &model.residency,
         model.layers.len(),
@@ -1120,7 +1120,7 @@ fn execute_generate(
     let ple_end = model
         .ple
         .real_state()
-        .map_or(RealPleCacheStats::default(), |rp| rp.cache.stats());
+        .map_or(PleCacheStats::default(), |rp| rp.cache.stats());
     let prompt_new = req
         .prompt_ids
         .len()
@@ -1659,7 +1659,7 @@ impl InferenceEngine for FlashNextRunner {
 
 #[cfg(test)]
 mod tests {
-    use crate::flash_next::prep::ple_real::RealPleCacheStats;
+    use crate::flash_next::prep::ple_table::PleCacheStats;
     use crate::flash_next::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
     use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker, SwapDecision};
     use std::time::Duration;
@@ -1694,12 +1694,7 @@ mod tests {
         b.n_layers = 1;
         let mut st = EngineStepTracker::default();
         // Request 1: 1 promotion + 1 hit.
-        st.begin_request(
-            &tracker,
-            1,
-            L0Counters::default(),
-            RealPleCacheStats::default(),
-        );
+        st.begin_request(&tracker, 1, L0Counters::default(), PleCacheStats::default());
         tracker
             .commit_swap(
                 &SwapDecision {
@@ -1739,7 +1734,7 @@ mod tests {
                 event_futex_fallbacks: 1,
                 ..Default::default()
             },
-            RealPleCacheStats {
+            PleCacheStats {
                 lookups: 10,
                 hits: 7,
             },
@@ -1748,7 +1743,7 @@ mod tests {
             0.25,
         );
         assert_eq!(m1.decode_promotions, 1);
-        assert!((m1.ddr5_gb_s - 2.0).abs() < 1e-6);
+        assert!((m1.host_ram_gb_s - 2.0).abs() < 1e-6);
         assert!((m1.submit_gap_ms - 4.0).abs() < 1e-6);
         assert!((m1.hw.cpu_dominated_layers_pct - 50.0).abs() < 1e-6);
         assert!((m1.hw.batch_cold_dedup_ratio - 2.0).abs() < 1e-6);
@@ -1764,7 +1759,7 @@ mod tests {
                 d2h_bytes: 512,
                 ..Default::default()
             },
-            RealPleCacheStats {
+            PleCacheStats {
                 lookups: 10,
                 hits: 7,
             },
@@ -1784,7 +1779,7 @@ mod tests {
                 d2h_bytes: 512,
                 ..Default::default()
             },
-            RealPleCacheStats {
+            PleCacheStats {
                 lookups: 10,
                 hits: 7,
             },

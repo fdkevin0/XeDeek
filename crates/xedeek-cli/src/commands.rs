@@ -195,7 +195,7 @@ pub async fn cmd_status(json: bool, xdg: &XdgPaths) -> Result<()> {
         let models_count = ModelRegistry::load_or_empty(&models_path)
             .with_context(|| format!("failed to load {}", models_path.display()))?
             .len();
-        let configured_endpoint = format!("http://{}:{}", daemon_cfg.host, daemon_cfg.port);
+        let configured_endpoint = daemon_cfg.endpoint_url();
 
         if json {
             let payload = StatusJsonOutput::Stopped {
@@ -368,11 +368,8 @@ fn persist_use_overrides(
 
     if let Some(ka_secs) = keep_alive_secs {
         let daemon_path = xdg.daemon_config_path();
-        let mut cfg = DaemonConfig::load_or_default(&daemon_path)
-            .with_context(|| format!("failed to load {}", daemon_path.display()))?;
-        cfg.keep_alive_secs = ka_secs;
-        cfg.save(&daemon_path)
-            .with_context(|| format!("failed to save {}", daemon_path.display()))?;
+        DaemonConfig::save_keep_alive_secs(&daemon_path, ka_secs)
+            .with_context(|| format!("failed to update {}", daemon_path.display()))?;
     }
 
     Ok(())

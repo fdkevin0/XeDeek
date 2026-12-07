@@ -214,7 +214,7 @@ impl InferenceEngine for MockEngine {
             cache_tier: 2,
             route_wait_ms: 2.0,
             cpu_cold_ms: 8.0,
-            ddr5_gb_s: 32.0,
+            host_ram_gb_s: 32.0,
             draft_ms: 4.0,
             lm_head_ms: 1.5,
             commit_ms: 0.5,

@@ -185,7 +185,7 @@ pub struct DiskCheckpointMeta {
     /// QSA index bytes per layer.
     pub qsa_idx_bytes_per_layer: u64,
     /// PLE history byte size.
-    pub real_ple_hist_bytes: u64,
+    pub ple_hist_bytes: u64,
     /// Recent two-token history.
     pub tok_hist: [i32; 2],
     /// Exact token prefix sequence.
@@ -223,7 +223,7 @@ impl DiskCheckpointMeta {
             qsa_k_bytes_per_layer: 0,
             qsa_s_bytes_per_layer: 0,
             qsa_idx_bytes_per_layer: 0,
-            real_ple_hist_bytes: 0,
+            ple_hist_bytes: 0,
             tok_hist: [0, 0],
             tokens,
             hot_expert_sketch: Vec::new(),

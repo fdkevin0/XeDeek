@@ -123,7 +123,7 @@ pub(crate) fn spill_to_l3(nvme: &NvmePrefixStore, fingerprint: &str, snap: &mut 
     meta.qsa_k_bytes_per_layer = snap.layout.qsa_k_bytes_per_layer as u64;
     meta.qsa_s_bytes_per_layer = snap.layout.qsa_s_bytes_per_layer as u64;
     meta.qsa_idx_bytes_per_layer = snap.layout.qsa_idx_bytes_per_layer as u64;
-    meta.real_ple_hist_bytes = snap.layout.ple_hist_bytes as u64;
+    meta.ple_hist_bytes = snap.layout.ple_hist_bytes as u64;
     meta.tok_hist = snap.tok_hist;
     meta.hot_expert_sketch.clone_from(&snap.hot_expert_sketch);
 

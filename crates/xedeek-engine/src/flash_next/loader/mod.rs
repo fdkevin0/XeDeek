@@ -13,11 +13,10 @@ use std::time::Instant;
 
 use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
 use xedeek_core::quant::kv_q4::KvQuantMode;
-use xedeek_core::XdgPaths;
 use xedeek_cpu_moe::{fs_available_bytes, host_mem_available_bytes, CpuMoeEngine};
 use xedeek_hf::{
     inspect_hf_dir, load_dynamic_hc, load_linear, load_norm_f32, load_tensor_f16_bytes,
-    PleRamQuant, SafetensorsLoader,
+    SafetensorsLoader,
 };
 use xedeek_l0::{
     DeviceArena, DeviceBuffer, EventPool, KernelCatalog, KernelUnit, L0Context, L0Runtime,
@@ -25,19 +24,16 @@ use xedeek_l0::{
 };
 
 use crate::causal_target::{
-    upload_bytes_arena, upload_f32_arena, with_upload_ring, DenseNvfp4SeqBuf, ExpertQuant,
+    upload_bytes_arena, upload_f32_arena, with_upload_ring, DenseNvfp4SeqBuf, ExpertByteLens,
+    ExpertQuant,
 };
 use crate::flash_next::loader::alloc::{
     alloc_batch_decode_scratch, alloc_kv_buffers, alloc_workspace,
 };
-use crate::flash_next::loader::experts::{
-    parse_cold_expert_backing_override, parse_persisted_hot_order, select_cold_expert_backing,
-    ColdExpertBacking, ExpertByteLens, PersistedHotOrder,
-};
+use crate::flash_next::loader::experts::{parse_persisted_hot_order, PersistedHotOrder};
 use crate::flash_next::loader::layers::{upload_all_layers, LayerUploadCtx};
 use crate::flash_next::loader::ple::{
-    reserve_dhc, reserve_real_ple, should_prewarm_ple_in_ram, upload_dhc, upload_real_ple,
-    DhcAllocs,
+    reserve_dhc, reserve_ple_table, upload_dhc, upload_ple_table, DhcAllocs,
 };
 use crate::flash_next::loader::reserve::reserve_layer;
 use crate::flash_next::model_types::{
@@ -49,8 +45,8 @@ use crate::flash_next::moe_packs::{
 };
 use crate::flash_next::prep::budget::{
     compute_auto_vram_cap_bytes, estimate_vram_budget_slots, host_sparse_kv_vram_cap_for_layers,
-    plan_nonuniform_hot_caps, VramBudgetParams, DEFAULT_VRAM_HEADROOM_BYTES, MAX_VERIFY_M,
-    PREFILL_CHUNK_M,
+    plan_nonuniform_hot_caps, ColdExpertBacking, HostMemoryInput, HostMemoryPlan, VramBudgetParams,
+    DEFAULT_VRAM_HEADROOM_BYTES, MAX_VERIFY_M, PREFILL_CHUNK_M,
 };
 use crate::flash_next::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
 use crate::lm_head::upload_packed_linear_arena;
@@ -111,7 +107,7 @@ pub fn load_flash_next_model(
             (false, WeightQuant::W4A16G128, 0usize, 0usize)
         };
 
-    let (real_ple_mode, ple_proj_quant, ple_conv_k) = if let Some(ref pm) = manifest.ple_meta {
+    let (ple_mode, ple_proj_quant, ple_conv_k) = if let Some(ref pm) = manifest.ple_meta {
         (
             true,
             WeightQuant::from_tensor_dtype(pm.proj_dtype)?,
@@ -150,7 +146,7 @@ pub fn load_flash_next_model(
             dhc_quant,
             dhc_lowrank: dhc_lr,
             dhc_up_k_pad: dhc_upk,
-            real_ple_mode,
+            ple_mode,
             ple_proj_quant,
             host_sparse_kv: max_ctx > host_sparse_kv_vram_cap_for_layers(num_qsa),
             effective_vram_cap_bytes: vram_cap_bytes as usize,
@@ -222,8 +218,8 @@ pub fn load_flash_next_model(
         Some(dm) => reserve_dhc(&mut weight_arena, dm, hidden)?,
         None => DhcAllocs::default(),
     };
-    let real_ple_allocs = real_ple_mode
-        .then(|| reserve_real_ple(&mut weight_arena, hidden, ple_conv_k, ple_proj_quant))
+    let ple_table_allocs = ple_mode
+        .then(|| reserve_ple_table(&mut weight_arena, hidden, ple_conv_k, ple_proj_quant))
         .transpose()?;
 
     let mut lr = Vec::with_capacity(n_layers);
@@ -264,7 +260,7 @@ pub fn load_flash_next_model(
             .transpose()?;
         h_kidx.push(alloc);
     }
-    let h_ple_hist = real_ple_mode
+    let h_ple_hist = ple_mode
         .then(|| state_arena.reserve(10 * 4 * hidden * 4))
         .transpose()?;
 
@@ -293,7 +289,7 @@ pub fn load_flash_next_model(
         }
         h_extra_kidx.push(slot_kidx);
         h_extra_ple_hist.push(
-            real_ple_mode
+            ple_mode
                 .then(|| state_arena.reserve(10 * 4 * hidden * 4))
                 .transpose()?,
         );
@@ -322,7 +318,7 @@ pub fn load_flash_next_model(
     let mut extra_gdn_conv_all = Vec::with_capacity(extra_slots);
     let mut extra_gdn_rec_all = Vec::with_capacity(extra_slots);
     let mut extra_qsa_k_idx = Vec::with_capacity(extra_slots);
-    let mut extra_real_ple_conv_hist = Vec::with_capacity(extra_slots);
+    let mut extra_ple_conv_hist = Vec::with_capacity(extra_slots);
     for s in 0..extra_slots {
         extra_gdn_conv_all.push(
             h_extra_gdn_conv[s]
@@ -346,7 +342,7 @@ pub fn load_flash_next_model(
             );
         }
         extra_qsa_k_idx.push(slot_kidx);
-        extra_real_ple_conv_hist.push(
+        extra_ple_conv_hist.push(
             h_extra_ple_hist[s]
                 .map(|a| DevSlice::from_alloc(&state_arena, a))
                 .transpose()?
@@ -376,34 +372,35 @@ pub fn load_flash_next_model(
     let total_cold_bytes = (n_layers as u64)
         .saturating_mul(num_experts as u64)
         .saturating_mul((lens.gu_qw + lens.gu_sc + lens.dn_qw + lens.dn_sc) as u64);
-    let spill_dir = XdgPaths::from_env().cache_dir;
+    let spill_dir = opts
+        .cold_expert_spill_dir
+        .clone()
+        .unwrap_or_else(std::env::temp_dir);
     let avail_ram = host_mem_available_bytes();
     let avail_disk = fs_available_bytes(&spill_dir);
-    let backing_override = parse_cold_expert_backing_override(
-        std::env::var("XEDEEK_COLD_EXPERT_MMAP").ok().as_deref(),
-    );
-    let ple_uses_page_cache = manifest.ple_meta.as_ref().is_some_and(|pm| {
-        opts.ple_quant == PleRamQuant::Bf16Direct && {
-            let ple_bytes: u64 = pm.shards.iter().map(|s| s.byte_len).sum();
-            let rem_after_cold = avail_ram.map(|r| r.saturating_sub(total_cold_bytes));
-            should_prewarm_ple_in_ram(ple_bytes, rem_after_cold)
-        }
+    let (ple_bytes, ple_dim, ple_total_rows) = manifest.ple_meta.as_ref().map_or((0, 0, 0), |pm| {
+        let bytes: u64 = pm.shards.iter().map(|s| s.byte_len).sum();
+        let rows: u64 = pm.shards.iter().map(|s| s.row_count).sum();
+        (bytes, pm.ple_dim, rows)
     });
-    let (cold_backing, backing_reason) = select_cold_expert_backing(
+    let host_plan = HostMemoryPlan::plan(&HostMemoryInput {
         total_cold_bytes,
-        avail_ram,
-        avail_disk,
-        ple_uses_page_cache,
-        backing_override,
-    );
+        ple_quant: opts.ple_quant,
+        ple_bytes,
+        ple_dim,
+        ple_total_rows,
+        avail_ram_bytes: avail_ram,
+        avail_disk_bytes: avail_disk,
+        cold_backing_override: opts.cold_expert_backing,
+    });
     let gib = 1024.0 * 1024.0 * 1024.0;
     if matches!(
-        backing_reason,
+        host_plan.cold_backing_reason,
         "insufficient_disk_fallback" | "env_override_insufficient_disk"
     ) {
         tracing::warn!(
-            cold_expert_backing = cold_backing.as_str(),
-            reason = backing_reason,
+            cold_expert_backing = host_plan.cold_backing.as_str(),
+            reason = host_plan.cold_backing_reason,
             total_cold_gib = format_args!("{:.2}", total_cold_bytes as f64 / gib),
             avail_ram_gib = format_args!("{:.2}", avail_ram.unwrap_or(0) as f64 / gib),
             avail_disk_gib = format_args!("{:.2}", avail_disk.unwrap_or(0) as f64 / gib),
@@ -412,17 +409,19 @@ pub fn load_flash_next_model(
         );
     } else {
         tracing::info!(
-            cold_expert_backing = cold_backing.as_str(),
-            reason = backing_reason,
+            cold_expert_backing = host_plan.cold_backing.as_str(),
+            reason = host_plan.cold_backing_reason,
+            ple_strategy = ?host_plan.ple_strategy,
+            ple_cache_sets = host_plan.ple_cache_sets,
             total_cold_gib = format_args!("{:.2}", total_cold_bytes as f64 / gib),
             avail_ram_gib = format_args!("{:.2}", avail_ram.unwrap_or(0) as f64 / gib),
             avail_disk_gib = format_args!("{:.2}", avail_disk.unwrap_or(0) as f64 / gib),
             spill_dir = %spill_dir.display(),
-            "FlashNextMoe cold-expert backing selected"
+            "FlashNextMoe host memory plan selected"
         );
     }
     let cold_expert_spill_dir =
-        (cold_backing == ColdExpertBacking::TmpFileMmap).then_some(spill_dir.as_path());
+        (host_plan.cold_backing == ColdExpertBacking::TmpFileMmap).then_some(spill_dir.as_path());
 
     let u_ctx = LayerUploadCtx {
         manifest: &manifest,
@@ -497,13 +496,14 @@ pub fn load_flash_next_model(
                 &mut residency,
             )?;
 
-            let ple = if let (Some(pa), Some(ref hf_ple)) = (real_ple_allocs, &manifest.ple_meta) {
-                let state = upload_real_ple(
+            let ple = if let (Some(pa), Some(ref hf_ple)) = (ple_table_allocs, &manifest.ple_meta) {
+                let state = upload_ple_table(
                     &cfg,
                     &loader,
                     &manifest.layer_prefix,
                     hf_ple,
                     opts.ple_quant,
+                    host_plan,
                     pa,
                     &mut weight_arena,
                     list,
@@ -512,7 +512,7 @@ pub fn load_flash_next_model(
                 )?;
                 PleBackend::Real {
                     state: Box::new(state),
-                    extra_conv_hist: extra_real_ple_conv_hist,
+                    extra_conv_hist: extra_ple_conv_hist,
                 }
             } else {
                 PleBackend::None

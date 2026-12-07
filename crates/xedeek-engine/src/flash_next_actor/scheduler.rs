@@ -942,7 +942,7 @@ mod tests {
 
     #[test]
     fn flash_slot_pool_populates_step_metrics_on_completed_b2_slots() {
-        use crate::flash_next::prep::ple_real::RealPleCacheStats;
+        use crate::flash_next::prep::ple_table::PleCacheStats;
         use crate::flash_next::step_metrics::{
             EngineStepTracker, PrecomputedStepBytes, StepDelta, StepResourceSnapshot,
         };
@@ -972,7 +972,7 @@ mod tests {
                     &self.residency,
                     1,
                     self.l0,
-                    RealPleCacheStats::default(),
+                    PleCacheStats::default(),
                     self.proc,
                 )
             }
@@ -1180,7 +1180,7 @@ mod tests {
                         &self.bytes,
                         &self.residency,
                         self.l0,
-                        RealPleCacheStats::default(),
+                        PleCacheStats::default(),
                         0,
                         prompt_new_tokens,
                         0.0,
@@ -1255,7 +1255,7 @@ mod tests {
         assert!((m0.route_wait_ms - 4.0).abs() < 1e-6);
         assert!((m0.cpu_cold_ms - 8.0).abs() < 1e-6);
         assert!((m0.lm_head_ms - 2.0).abs() < 1e-6);
-        assert!((m0.ddr5_gb_s - 0.5).abs() < 1e-6);
+        assert!((m0.host_ram_gb_s - 0.5).abs() < 1e-6);
 
         assert_eq!(m1.verify_rounds, 2);
         assert_eq!(m1.k_hist[0], 2);
@@ -1264,7 +1264,7 @@ mod tests {
         assert!((m1.route_wait_ms - 4.0).abs() < 1e-6);
         assert!((m1.cpu_cold_ms - 8.0).abs() < 1e-6);
         assert!((m1.lm_head_ms - 2.0).abs() < 1e-6);
-        assert!((m1.ddr5_gb_s - 0.5).abs() < 1e-6);
+        assert!((m1.host_ram_gb_s - 0.5).abs() < 1e-6);
 
         // Zero cross-slot prefill contamination.
         assert!((m0.prefill_vram_hit_rate - 1.0).abs() < 1e-6);
@@ -1341,7 +1341,7 @@ mod tests {
 
     #[test]
     fn flash_slot_pool_supports_b8_and_zero_proc_storm_decode_metrics() {
-        use crate::flash_next::prep::ple_real::RealPleCacheStats;
+        use crate::flash_next::prep::ple_table::PleCacheStats;
         use crate::flash_next::step_metrics::{
             EngineStepTracker, PrecomputedStepBytes, StepDelta, StepResourceSnapshot,
         };
@@ -1370,7 +1370,7 @@ mod tests {
                     &self.residency,
                     1,
                     self.l0,
-                    RealPleCacheStats::default(),
+                    PleCacheStats::default(),
                 )
             }
 
@@ -1543,7 +1543,7 @@ mod tests {
                         &self.bytes,
                         &self.residency,
                         self.l0,
-                        RealPleCacheStats::default(),
+                        PleCacheStats::default(),
                         0,
                         prompt_new_tokens,
                         0.0,
@@ -1650,7 +1650,7 @@ mod tests {
         assert!((m7.route_wait_ms - 27.0).abs() < 1e-6);
         assert!((m7.cpu_cold_ms - 45.0).abs() < 1e-6);
         assert!((m7.lm_head_ms - 9.0).abs() < 1e-6);
-        assert!((m7.ddr5_gb_s - 0.8).abs() < 1e-6);
+        assert!((m7.host_ram_gb_s - 0.8).abs() < 1e-6);
         assert!((m7.decode_vram_hit_rate - 0.75).abs() < 1e-6);
 
         // Exact 1.0x conservation of extensive OS/GPU counters across all 8 concurrent slots (16 steps).

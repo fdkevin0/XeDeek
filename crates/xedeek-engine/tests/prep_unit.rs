@@ -10,11 +10,11 @@ use xedeek_core::quant::w4a16::W4A16G128Spec;
 use xedeek_core::{ModelConfig, TensorDType};
 use xedeek_engine::policy::{dequantize_ple_w4a16_row, pack_ple_w4a16_row};
 use xedeek_engine::{
-    compute_auto_vram_cap_bytes, compute_real_ple_global_rows, estimate_vram_budget,
+    compute_auto_vram_cap_bytes, compute_ple_global_rows, estimate_vram_budget,
     gather_host_kv_tokens, plan_nonuniform_hot_caps, GdnStateLayout, HostSparseKvPlan,
-    HostSparseKvSlotCache, KvPageLayout, KvSlotAllocator, PleCompressedFormat, PleMetaBlob,
-    PleNgramWindow, PleTableBacking, RealPleCache, StateArenaPlan, VramBudgetParams, WeightQuant,
-    KV_PAGE_TOKENS, REAL_PLE_CACHE_SETS,
+    HostSparseKvSlotCache, KvPageLayout, KvSlotAllocator, PleCache, PleCompressedFormat,
+    PleMetaBlob, PleNgramWindow, PleTableBacking, StateArenaPlan, VramBudgetParams, WeightQuant,
+    KV_PAGE_TOKENS, PLE_CACHE_SETS,
 };
 use xedeek_hf::{
     write_safetensors, HfPleDtype, HfPleMeta, HfPleShardSpan, SafetensorsLoader,
@@ -35,7 +35,7 @@ fn budget_matches_cpp_r60_and_test_cases() {
             dhc_quant: WeightQuant::W4A16G128,
             dhc_lowrank: 320,
             dhc_up_k_pad: 384,
-            real_ple_mode: true,
+            ple_mode: true,
             ple_proj_quant: WeightQuant::W4A16G128,
             host_sparse_kv: false,
             effective_vram_cap_bytes: vram_15gib,
@@ -124,7 +124,7 @@ fn qwen4_35b_a3b_budget_and_40l_caps() {
             dhc_quant: WeightQuant::W4A16G128,
             dhc_lowrank: 256,
             dhc_up_k_pad: 256,
-            real_ple_mode: true,
+            ple_mode: true,
             ple_proj_quant: WeightQuant::W4A16G128,
             host_sparse_kv: false,
             effective_vram_cap_bytes: cap_15gib,
@@ -149,7 +149,7 @@ fn qwen4_35b_a3b_budget_and_40l_caps() {
             dhc_quant: WeightQuant::W4A16G128,
             dhc_lowrank: 256,
             dhc_up_k_pad: 256,
-            real_ple_mode: true,
+            ple_mode: true,
             ple_proj_quant: WeightQuant::W4A16G128,
             host_sparse_kv: false,
             effective_vram_cap_bytes: cap_15gib,
@@ -262,7 +262,7 @@ fn ple_direct_hf_mmap_multishard_bf16_f16_fp8_and_cache() {
     backing.advise_row_willneed(7);
     backing.advise_row_willneed(999);
 
-    let mut cache = RealPleCache::new(ple_dim, backing.total_rows()).expect("cache");
+    let mut cache = PleCache::new(ple_dim, backing.total_rows()).expect("cache");
     let row0 = cache.fetch_row_f16(&backing, 0).expect("row0").to_vec();
     let expected_row0: Vec<u16> = shard0_vals[..ple_dim]
         .iter()
@@ -305,7 +305,7 @@ fn ple_ngram_hash_and_in_ram_w4_cache_work() {
     };
 
     let mut rows = [0u64; 4];
-    compute_real_ple_global_rows(
+    compute_ple_global_rows(
         &meta,
         PleNgramWindow {
             tok_prev2: 10,
@@ -317,7 +317,7 @@ fn ple_ngram_hash_and_in_ram_w4_cache_work() {
     )
     .unwrap();
     let mut rows_explicit_eos = [0u64; 4];
-    compute_real_ple_global_rows(
+    compute_ple_global_rows(
         &meta,
         PleNgramWindow {
             tok_prev2: 2,
@@ -355,7 +355,7 @@ fn ple_ngram_hash_and_in_ram_w4_cache_work() {
     .unwrap();
     assert_eq!(backing.mode_name(), "w4-ram");
 
-    let mut cache = RealPleCache::new(ple_dim as usize, total_rows as u64).unwrap();
+    let mut cache = PleCache::new(ple_dim as usize, total_rows as u64).unwrap();
     let mut f16_out = vec![0u16; n_heads * (ple_dim as usize)];
     let win = PleNgramWindow {
         tok_prev2: 10,
@@ -376,8 +376,8 @@ fn ple_ngram_hash_and_in_ram_w4_cache_work() {
 }
 
 #[test]
-fn real_ple_cache_f16_hit_miss_parity_and_capacity() {
-    assert_eq!(REAL_PLE_CACHE_SETS, 16_384);
+fn ple_cache_f16_hit_miss_parity_and_capacity() {
+    assert_eq!(PLE_CACHE_SETS, 16_384);
 
     let ple_dim = 128usize;
     let row_bytes = PleCompressedFormat::W4a16.row_bytes(ple_dim);
@@ -409,7 +409,7 @@ fn real_ple_cache_f16_hit_miss_parity_and_capacity() {
         table,
     )
     .unwrap();
-    let mut cache = RealPleCache::new(ple_dim, n_rows as u64).unwrap();
+    let mut cache = PleCache::new(ple_dim, n_rows as u64).unwrap();
     let miss_row = cache.fetch_row_f16(&backing, 1).unwrap().to_vec();
     assert_eq!(cache.stats().lookups, 1);
     assert_eq!(cache.stats().hits, 0);
@@ -432,7 +432,7 @@ fn vram_budget_ple_proj_quant_q8_vs_w4_delta() {
         dhc_quant: WeightQuant::W4A16G128,
         dhc_lowrank: 256,
         dhc_up_k_pad: 256,
-        real_ple_mode: true,
+        ple_mode: true,
         ple_proj_quant: WeightQuant::W4A16G128,
         host_sparse_kv: false,
         effective_vram_cap_bytes: cap,
@@ -466,7 +466,7 @@ fn vram_budget_ple_proj_quant_q8_vs_w4_delta() {
     let est_no_ple_w4 = estimate_vram_budget(
         &cfg,
         &VramBudgetParams {
-            real_ple_mode: false,
+            ple_mode: false,
             ple_proj_quant: WeightQuant::W4A16G128,
             ..base
         },
@@ -475,7 +475,7 @@ fn vram_budget_ple_proj_quant_q8_vs_w4_delta() {
     let est_no_ple_q8 = estimate_vram_budget(
         &cfg,
         &VramBudgetParams {
-            real_ple_mode: false,
+            ple_mode: false,
             ple_proj_quant: WeightQuant::Q8G128,
             ..base
         },
