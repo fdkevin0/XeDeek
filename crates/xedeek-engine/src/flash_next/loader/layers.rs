@@ -1,6 +1,8 @@
 //! Per-layer direct HuggingFace Safetensors weight loading, GPU arena upload,
 //! hot expert double-buffering, and owned cold expert storage.
 
+use std::path::Path;
+
 use crate::policy::ExpertResidencyTracker;
 use bytemuck::cast_slice;
 use xedeek_core::TensorDType;
@@ -40,6 +42,7 @@ pub(crate) struct LayerUploadCtx<'a> {
     pub(crate) gdn_conv_layer_b: usize,
     pub(crate) gdn_rec_layer_b: usize,
     pub(crate) persisted_hot_order: Option<&'a PersistedHotOrder>,
+    pub(crate) cold_expert_spill_dir: Option<&'a Path>,
 }
 
 /// Output bundle returned by [`upload_all_layers`].
@@ -477,7 +480,8 @@ pub(crate) fn upload_all_layers(
             u.manifest.moe_quant,
             fp8_block,
         )?;
-        let (cold, gu_gs_vec, dn_gs_vec) = cold_experts_from_banks(gu_bank, dn_bank);
+        let (cold, gu_gs_vec, dn_gs_vec) =
+            cold_experts_from_banks(gu_bank, dn_bank, u.cold_expert_spill_dir)?;
         let lcap = u.layer_hot_caps[l] as usize;
         if lcap > 0 {
             dl.hot_gu_qw = DevSlice::from_alloc(weight_arena, r.hot_gu_qw)?;

@@ -7,12 +7,13 @@ XeDeek loads **standard HuggingFace Safetensors directories** directly with zero
 | Model | `ModelFamily` | Verified HF Repo | Quant | Spec / Vision | Max Ctx |
 |---|---|---|---|---|---|
 | `Qwen4-35B-A3B` | `FlashNextMoe` | [`fdkevin/Qwen4-35B-A3B-W3GuW4Dn-AutoRound`](https://huggingface.co/fdkevin/Qwen4-35B-A3B-W3GuW4Dn-AutoRound) | `W3_GU_W4_DN` | Embedded MTP, `DFlash2`, CPU ViT | `256K` |
+| `Qwen3.8-Flash-Next` (180B) | `FlashNextMoe` | `Intel/Qwen3.8-Flash-Next-W4A16-AutoRound` | `W4A16_G128` | Embedded MTP, `incoai/Qwen3.8-Flash-Next-DFlash2` | `256K` |
 | `Qwen3-30B-A3B` | `HybridMoe` | `Intel/Qwen3-30B-A3B-Instruct-2507-int4-AutoRound` | `W4A16_G128` | `DFlash`/`DFlash2`, `PromptLookup` | `32K+` |
 | `Qwen3.5-27B` | `Qwen38Dense` | `Intel/Qwen3.5-27B-int4-AutoRound` | `W4A16_G128` | `z-lab/Qwen3.5-27B-DFlash` | `32K+` |
 | `Qwen3-8B` | `Qwen3Dense` | `Intel/Qwen3-8B-int4-AutoRound` | `W4A16_G128` | `z-lab/Qwen3-8B-DFlash-b16`, `EAGLE-3` | `32K+` |
 | `Inkling-2-Mini` | `InklingLoopedMoe` | `thinkingmachines/Inkling-2-Mini` | `NVFP4_G16` | Embedded `DSpark` MTP (`mtp.safetensors`) | `16K` |
 
-Compatible unbenchmarked siblings supported by the same loaders include `Qwen4-35B-A3B-W4A16-AutoRound`, `Qwen3.8-Flash-Next` (180B), `Qwen3.8-27B`, `Qwen3.5-{9B,35B-A3B}`, `Qwen3-Coder-Next`, `Qwen3-Coder-30B-A3B-Instruct`, `Qwen3-{0.6B,1.7B,4B,14B,32B}`, `Llama-3.1/3.2/3.3` (`head_dim=128`), and non-SWA `Mistral` (`head_dim=128`, e.g. `Mistral-Small-24B`; note: >24B W4 models exceed a single 16 GB Arc A770).
+Compatible unbenchmarked siblings supported by the same loaders include `Qwen4-35B-A3B-W4A16-AutoRound`, `Qwen3.8-27B`, `Qwen3.5-{9B,35B-A3B}`, `Qwen3-Coder-Next`, `Qwen3-Coder-30B-A3B-Instruct`, `Qwen3-{0.6B,1.7B,4B,14B,32B}`, `Llama-3.1/3.2/3.3` (`head_dim=128`), and non-SWA `Mistral` (`head_dim=128`, e.g. `Mistral-Small-24B`; note: >24B W4 models exceed a single 16 GB Arc A770).
 
 ## Ready-to-Use `models.json` Recipes
 
@@ -75,6 +76,7 @@ All 5 families share `model`, `tokenizer`, `draft_model`, `spec_enabled`, `max_c
 ## Model-Specific Tuning Notes
 
 - **`Qwen4-35B-A3B` (`FlashNextMoe`)**: Defaults to zero-copy BF16 PLE shard mmap (`0 B` VRAM); pass `"ple_quant": "q8"` (`~2×` less RAM) or `"w4"` (`~4×` less RAM) on RAM-constrained hosts. Above `16K` context, QSA automatically overflows to GPU-mapped pinned Host USM up to `256K`. Embedded MTP (`k=1`, `32K` bilingual pruned head) outperforms standalone `RadixArk/Qwen4-35B-A3B-Dflash2` on `W3_GU_W4_DN`.
+- **`Qwen3.8-Flash-Next` (180B, `FlashNextMoe`)**: Automatically streams cold experts (`~58 GiB`) into an unlinked `O_TMPFILE` mmap (`0 B` persistent disk cache) while keeping `~99–105/512` hot experts in VRAM; `>= 96 GiB` host RAM is recommended and default `bf16-mmap` PLE should be kept so cold experts and PLE share Linux page cache smoothly.
 - **`Qwen3-30B-A3B` (`HybridMoe`)**: Run `xedeek doctor --tune` (or set `"vram_cap_gb": 15.375` on A770 16GB) so shared KV pooling packs all `128/128` experts in VRAM, unlocking the zero-sync fast path and cutting host RSS from `~15.8 GiB` to `1.49 GiB`. Auto-detects non-thinking `Qwen3Instruct` chat templates from sibling `chat_template.jinja`.
 - **`Qwen3.5-27B` (`Qwen38Dense`)**: Set `"l2_cache_mb": 2048` to cache both Full-Attn KV pages and 48-layer GDN recurrent/conv states (`13.7×` pure / `6.2×` DFlash warm `8K` speedup). `z-lab/Qwen3.5-27B-DFlash` automatically uses all 8 aux layers, nested `rope_parameters.rope_theta`, and Target's 4-bit LM head with zero extra head VRAM.
 - **`Qwen3-8B` (`Qwen3Dense`)**: Pairing with `z-lab/Qwen3-8B-DFlash-b16` automatically synthesizes a lossless `32K` `W4A16_G128` draft LM head (`~197 tok/s` @ `4K` depth). Switch `"kv_quant": "q4"` for extended context budgets.

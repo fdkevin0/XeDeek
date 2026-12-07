@@ -1,13 +1,14 @@
 //! Data structures, arena sub-slices, and loaded runtime state for
 //! the heterogeneous `Qwen3.8-Flash-Next` engine.
 
-use std::path::PathBuf;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::policy::ExpertResidencyTracker;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::ModelConfig;
-use xedeek_cpu_moe::{CpuExpertView, CpuMoeEngine};
+use xedeek_cpu_moe::{CpuExpertView, CpuMoeEngine, TempFileMmap, TempFileMmapWriter};
 use xedeek_l0::{
     DeviceArena, DeviceBuffer, Event, KernelCatalog, L0Context, L0Runtime, PinnedHostBuffer,
 };
@@ -168,24 +169,180 @@ impl Default for LayerDeviceWeights {
     }
 }
 
+enum ColdExpertStorage {
+    Heap {
+        gu_qw: Vec<u32>,
+        gu_sc: Vec<u16>,
+        gu_nv_sc: Vec<u8>,
+        dn_qw: Vec<u32>,
+        dn_sc: Vec<u16>,
+        dn_nv_sc: Vec<u8>,
+    },
+    TmpFileMmap {
+        mmap: TempFileMmap,
+        gu_qw: Range<usize>,
+        gu_sc: Range<usize>,
+        gu_nv_sc: Range<usize>,
+        dn_qw: Range<usize>,
+        dn_sc: Range<usize>,
+        dn_nv_sc: Range<usize>,
+    },
+}
+
+impl Default for ColdExpertStorage {
+    fn default() -> Self {
+        Self::Heap {
+            gu_qw: Vec::new(),
+            gu_sc: Vec::new(),
+            gu_nv_sc: Vec::new(),
+            dn_qw: Vec::new(),
+            dn_sc: Vec::new(),
+            dn_nv_sc: Vec::new(),
+        }
+    }
+}
+
 /// Host backing storage for cold routed experts of one MoE layer.
+///
+/// Backed either by owned heap vectors (when cold experts fit comfortably in host RAM)
+/// or by a single unlinked `O_TMPFILE` read-only mapping (`MADV_RANDOM`, 64-byte aligned
+/// sub-regions) when total cold-expert size exceeds the host RAM threshold.
 #[derive(Default)]
 pub struct HostLayerColdExperts {
-    /// Owned Gate+Up packed qweight words.
-    pub gu_qw: Vec<u32>,
-    /// Owned Gate+Up FP16 scale words (`W4A16_G128` / `W3A16_G64`).
-    pub gu_sc: Vec<u16>,
-    /// Owned Gate+Up FP8 E4M3FN scale bytes (`NVFP4_G16`).
-    pub gu_nv_sc: Vec<u8>,
-    /// Owned Down packed qweight words.
-    pub dn_qw: Vec<u32>,
-    /// Owned Down FP16 scale words (`W4A16_G128` / `W3A16_G64`).
-    pub dn_sc: Vec<u16>,
-    /// Owned Down FP8 E4M3FN scale bytes (`NVFP4_G16`).
-    pub dn_nv_sc: Vec<u8>,
+    storage: ColdExpertStorage,
 }
 
 impl HostLayerColdExperts {
+    /// Moves owned heap vectors into [`HostLayerColdExperts`] with zero copies.
+    #[must_use]
+    pub fn from_heap(
+        gu_qw: Vec<u32>,
+        gu_sc: Vec<u16>,
+        gu_nv_sc: Vec<u8>,
+        dn_qw: Vec<u32>,
+        dn_sc: Vec<u16>,
+        dn_nv_sc: Vec<u8>,
+    ) -> Self {
+        Self {
+            storage: ColdExpertStorage::Heap {
+                gu_qw,
+                gu_sc,
+                gu_nv_sc,
+                dn_qw,
+                dn_sc,
+                dn_nv_sc,
+            },
+        }
+    }
+
+    /// Streams one layer's packed expert buffers into a single unlinked `O_TMPFILE` mapping
+    /// inside `spill_dir`, seals it read-only (`MADV_RANDOM`), and closes the file descriptor.
+    pub fn from_tmpfile_mmap(
+        spill_dir: &Path,
+        gu_qw: &[u32],
+        gu_sc: &[u16],
+        gu_nv_sc: &[u8],
+        dn_qw: &[u32],
+        dn_sc: &[u16],
+        dn_nv_sc: &[u8],
+    ) -> Result<Self, EngineError> {
+        let gu_qw_b: &[u8] = bytemuck::cast_slice(gu_qw);
+        let gu_sc_b: &[u8] = bytemuck::cast_slice(gu_sc);
+        let dn_qw_b: &[u8] = bytemuck::cast_slice(dn_qw);
+        let dn_sc_b: &[u8] = bytemuck::cast_slice(dn_sc);
+
+        let r_gu_qw = 0..gu_qw_b.len();
+        let off = align64(r_gu_qw.end);
+        let r_gu_sc = off..off + gu_sc_b.len();
+        let off = align64(r_gu_sc.end);
+        let r_gu_nv_sc = off..off + gu_nv_sc.len();
+        let off = align64(r_gu_nv_sc.end);
+        let r_dn_qw = off..off + dn_qw_b.len();
+        let off = align64(r_dn_qw.end);
+        let r_dn_sc = off..off + dn_sc_b.len();
+        let off = align64(r_dn_sc.end);
+        let r_dn_nv_sc = off..off + dn_nv_sc.len();
+        let total = r_dn_nv_sc.end;
+
+        let mut writer = TempFileMmapWriter::create(spill_dir, total)?;
+        let dst = writer.as_mut_slice();
+        dst[r_gu_qw.clone()].copy_from_slice(gu_qw_b);
+        dst[r_gu_sc.clone()].copy_from_slice(gu_sc_b);
+        dst[r_gu_nv_sc.clone()].copy_from_slice(gu_nv_sc);
+        dst[r_dn_qw.clone()].copy_from_slice(dn_qw_b);
+        dst[r_dn_sc.clone()].copy_from_slice(dn_sc_b);
+        dst[r_dn_nv_sc.clone()].copy_from_slice(dn_nv_sc);
+        let mmap = writer.seal()?;
+
+        Ok(Self {
+            storage: ColdExpertStorage::TmpFileMmap {
+                mmap,
+                gu_qw: r_gu_qw,
+                gu_sc: r_gu_sc,
+                gu_nv_sc: r_gu_nv_sc,
+                dn_qw: r_dn_qw,
+                dn_sc: r_dn_sc,
+                dn_nv_sc: r_dn_nv_sc,
+            },
+        })
+    }
+
+    /// Returns `true` when this layer's cold experts are backed by an unlinked `O_TMPFILE` mmap.
+    #[must_use]
+    pub fn is_tmpfile_mmap(&self) -> bool {
+        matches!(self.storage, ColdExpertStorage::TmpFileMmap { .. })
+    }
+
+    fn as_gu_qw(&self) -> &[u32] {
+        match &self.storage {
+            ColdExpertStorage::Heap { gu_qw, .. } => gu_qw,
+            ColdExpertStorage::TmpFileMmap { mmap, gu_qw, .. } => {
+                bytemuck::cast_slice(&mmap[gu_qw.clone()])
+            }
+        }
+    }
+
+    fn as_gu_sc(&self) -> &[u16] {
+        match &self.storage {
+            ColdExpertStorage::Heap { gu_sc, .. } => gu_sc,
+            ColdExpertStorage::TmpFileMmap { mmap, gu_sc, .. } => {
+                bytemuck::cast_slice(&mmap[gu_sc.clone()])
+            }
+        }
+    }
+
+    fn as_gu_nv_sc(&self) -> &[u8] {
+        match &self.storage {
+            ColdExpertStorage::Heap { gu_nv_sc, .. } => gu_nv_sc,
+            ColdExpertStorage::TmpFileMmap { mmap, gu_nv_sc, .. } => &mmap[gu_nv_sc.clone()],
+        }
+    }
+
+    fn as_dn_qw(&self) -> &[u32] {
+        match &self.storage {
+            ColdExpertStorage::Heap { dn_qw, .. } => dn_qw,
+            ColdExpertStorage::TmpFileMmap { mmap, dn_qw, .. } => {
+                bytemuck::cast_slice(&mmap[dn_qw.clone()])
+            }
+        }
+    }
+
+    fn as_dn_sc(&self) -> &[u16] {
+        match &self.storage {
+            ColdExpertStorage::Heap { dn_sc, .. } => dn_sc,
+            ColdExpertStorage::TmpFileMmap { mmap, dn_sc, .. } => {
+                bytemuck::cast_slice(&mmap[dn_sc.clone()])
+            }
+        }
+    }
+
+    fn as_dn_nv_sc(&self) -> &[u8] {
+        match &self.storage {
+            ColdExpertStorage::Heap { dn_nv_sc, .. } => dn_nv_sc,
+            ColdExpertStorage::TmpFileMmap { mmap, dn_nv_sc, .. } => &mmap[dn_nv_sc.clone()],
+        }
+    }
+
     /// Returns a zero-copy [`CpuExpertView`] for `expert_id` (`W4A16_G128` / `W3A16_G64`).
     pub fn view(
         &self,
@@ -196,10 +353,10 @@ impl HostLayerColdExperts {
         dn_sc_f16: usize,
     ) -> Result<CpuExpertView<'_>, EngineError> {
         Ok(CpuExpertView {
-            gate_up_qw: slice_owned_expert(&self.gu_qw, expert_id, gu_qw_u32, "gu_qw")?,
-            gate_up_sc: slice_owned_expert(&self.gu_sc, expert_id, gu_sc_f16, "gu_sc")?,
-            down_qw: slice_owned_expert(&self.dn_qw, expert_id, dn_qw_u32, "dn_qw")?,
-            down_sc: slice_owned_expert(&self.dn_sc, expert_id, dn_sc_f16, "dn_sc")?,
+            gate_up_qw: slice_owned_expert(self.as_gu_qw(), expert_id, gu_qw_u32, "gu_qw")?,
+            gate_up_sc: slice_owned_expert(self.as_gu_sc(), expert_id, gu_sc_f16, "gu_sc")?,
+            down_qw: slice_owned_expert(self.as_dn_qw(), expert_id, dn_qw_u32, "dn_qw")?,
+            down_sc: slice_owned_expert(self.as_dn_sc(), expert_id, dn_sc_f16, "dn_sc")?,
         })
     }
 
@@ -212,17 +369,19 @@ impl HostLayerColdExperts {
         dn_qw_b: usize,
         dn_sc_b: usize,
     ) -> Result<[&[u8]; 4], EngineError> {
-        let gu_qw_all: &[u8] = bytemuck::cast_slice(&self.gu_qw);
-        let gu_sc_all: &[u8] = if self.gu_nv_sc.is_empty() {
-            bytemuck::cast_slice(&self.gu_sc)
+        let gu_qw_all: &[u8] = bytemuck::cast_slice(self.as_gu_qw());
+        let gu_nv_sc = self.as_gu_nv_sc();
+        let gu_sc_all: &[u8] = if gu_nv_sc.is_empty() {
+            bytemuck::cast_slice(self.as_gu_sc())
         } else {
-            &self.gu_nv_sc
+            gu_nv_sc
         };
-        let dn_qw_all: &[u8] = bytemuck::cast_slice(&self.dn_qw);
-        let dn_sc_all: &[u8] = if self.dn_nv_sc.is_empty() {
-            bytemuck::cast_slice(&self.dn_sc)
+        let dn_qw_all: &[u8] = bytemuck::cast_slice(self.as_dn_qw());
+        let dn_nv_sc = self.as_dn_nv_sc();
+        let dn_sc_all: &[u8] = if dn_nv_sc.is_empty() {
+            bytemuck::cast_slice(self.as_dn_sc())
         } else {
-            &self.dn_nv_sc
+            dn_nv_sc
         };
         Ok([
             slice_owned_expert(gu_qw_all, expert_id, gu_qw_b, "gu_qw")?,
@@ -249,12 +408,12 @@ impl HostLayerColdExperts {
         down_s2: f32,
     ) -> Result<crate::causal_target::Nvfp4ColdExpertView<'_>, EngineError> {
         Ok(crate::causal_target::Nvfp4ColdExpertView {
-            gate_up_qw: slice_owned_expert(&self.gu_qw, expert_id, gu_qw_u32, "gu_qw")?,
-            gate_up_sc: slice_owned_expert(&self.gu_nv_sc, expert_id, gu_sc_u8, "gu_sc")?,
+            gate_up_qw: slice_owned_expert(self.as_gu_qw(), expert_id, gu_qw_u32, "gu_qw")?,
+            gate_up_sc: slice_owned_expert(self.as_gu_nv_sc(), expert_id, gu_sc_u8, "gu_sc")?,
             gate_s2,
             up_s2,
-            down_qw: slice_owned_expert(&self.dn_qw, expert_id, dn_qw_u32, "dn_qw")?,
-            down_sc: slice_owned_expert(&self.dn_nv_sc, expert_id, dn_sc_u8, "dn_sc")?,
+            down_qw: slice_owned_expert(self.as_dn_qw(), expert_id, dn_qw_u32, "dn_qw")?,
+            down_sc: slice_owned_expert(self.as_dn_nv_sc(), expert_id, dn_sc_u8, "dn_sc")?,
             down_s2,
         })
     }
@@ -1056,18 +1215,62 @@ mod tests {
 
     #[test]
     fn owned_cold_expert_view_rejects_oob_and_overflow_without_panicking() {
-        let cold = HostLayerColdExperts {
-            gu_qw: vec![1, 2, 3, 4],
-            gu_sc: vec![5, 6],
-            dn_qw: vec![7, 8],
-            dn_sc: vec![9, 10],
-            ..Default::default()
-        };
+        let cold = HostLayerColdExperts::from_heap(
+            vec![1, 2, 3, 4],
+            vec![5, 6],
+            Vec::new(),
+            vec![7, 8],
+            vec![9, 10],
+            Vec::new(),
+        );
+        assert!(!cold.is_tmpfile_mmap());
         let ok = cold.view(0, 2, 1, 1, 1).unwrap();
         assert_eq!(ok.gate_up_qw, &[1, 2]);
         assert_eq!(ok.down_sc, &[9]);
 
         assert!(cold.view(2, 2, 1, 1, 1).is_err());
         assert!(cold.view(usize::MAX, 2, 1, 1, 1).is_err());
+    }
+
+    #[test]
+    fn tmpfile_mmap_cold_expert_view_matches_heap_and_leaves_zero_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let cold = HostLayerColdExperts::from_tmpfile_mmap(
+            dir.path(),
+            &[1, 2, 3, 4],
+            &[5, 6],
+            &[11, 12],
+            &[7, 8],
+            &[9, 10],
+            &[13, 14],
+        )
+        .unwrap();
+        assert!(cold.is_tmpfile_mmap());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let v0 = cold.view(0, 2, 1, 1, 1).unwrap();
+        assert_eq!(v0.gate_up_qw, &[1, 2]);
+        assert_eq!(v0.gate_up_sc, &[5]);
+        assert_eq!(v0.down_qw, &[7]);
+        assert_eq!(v0.down_sc, &[9]);
+
+        let v1 = cold.view(1, 2, 1, 1, 1).unwrap();
+        assert_eq!(v1.gate_up_qw, &[3, 4]);
+        assert_eq!(v1.gate_up_sc, &[6]);
+        assert_eq!(v1.down_qw, &[8]);
+        assert_eq!(v1.down_sc, &[10]);
+
+        let nv1 = cold.view_nvfp4(1, 2, 1, 1, 1, 0.5, 0.25, 0.75).unwrap();
+        assert_eq!(nv1.gate_up_qw, &[3, 4]);
+        assert_eq!(nv1.gate_up_sc, &[12]);
+        assert_eq!(nv1.down_qw, &[8]);
+        assert_eq!(nv1.down_sc, &[14]);
+
+        let raw = cold.view_raw_bytes(1, 8, 1, 4, 1).unwrap();
+        assert_eq!(raw[1], &[12]);
+        assert_eq!(raw[3], &[14]);
+
+        drop(cold);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }

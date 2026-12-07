@@ -1,5 +1,7 @@
 //! Expert hot/cold staging helpers, prompt hot-fill, and slot table assembly.
 
+use std::path::Path;
+
 use crate::policy::residency::{adaptive_prompt_fill_swaps, SwapDecision};
 use crate::policy::ExpertResidencyTracker;
 use half::f16;
@@ -71,12 +73,98 @@ pub(crate) fn seed_layer_hot_order(
     Ok(())
 }
 
-/// Moves packed per-layer MoE expert banks directly into [`HostLayerColdExperts`] and optional
-/// NVFP4 per-expert global scale vectors with zero extra copies.
+/// Backing mode selected for `FlashNextMoe` host cold expert weights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColdExpertBacking {
+    /// Resident heap `Vec` storage.
+    Heap,
+    /// Unlinked `O_TMPFILE` read-only file-backed mmap (`MADV_RANDOM`, 0 B persistent residue).
+    TmpFileMmap,
+}
+
+impl ColdExpertBacking {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Heap => "heap",
+            Self::TmpFileMmap => "tmpfile_mmap",
+        }
+    }
+}
+
+/// Optional explicit override parsed from `XEDEEK_COLD_EXPERT_MMAP`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColdExpertBackingOverride {
+    Auto,
+    ForceHeap,
+    ForceTmpFileMmap,
+}
+
+/// Minimum free disk headroom retained beyond the unlinked cold-expert spill size (`4 GiB`).
+pub(crate) const COLD_EXPERT_SPILL_DISK_HEADROOM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Parses `XEDEEK_COLD_EXPERT_MMAP` (`"0"`/`"false"`/`"heap"` vs `"1"`/`"true"`/`"mmap"`/`"tmpfile"`).
+#[must_use]
+pub(crate) fn parse_cold_expert_backing_override(raw: Option<&str>) -> ColdExpertBackingOverride {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "false" | "heap") => ColdExpertBackingOverride::ForceHeap,
+        Some("1" | "true" | "mmap" | "tmpfile") => ColdExpertBackingOverride::ForceTmpFileMmap,
+        _ => ColdExpertBackingOverride::Auto,
+    }
+}
+
+/// Selects cold-expert host backing (`Heap` vs `TmpFileMmap`) from total cold-expert size,
+/// available host RAM, available disk space on the spill filesystem, and optional env override.
+///
+/// Auto mode selects `TmpFileMmap` when `total_cold_bytes > avail_ram * 45 / 100` and the spill
+/// filesystem has at least `total_cold_bytes + 4 GiB` available.
+#[must_use]
+pub(crate) fn select_cold_expert_backing(
+    total_cold_bytes: u64,
+    avail_ram_bytes: Option<u64>,
+    avail_disk_bytes: Option<u64>,
+    override_mode: ColdExpertBackingOverride,
+) -> (ColdExpertBacking, &'static str) {
+    if total_cold_bytes == 0 {
+        return (ColdExpertBacking::Heap, "empty");
+    }
+    let required_disk = total_cold_bytes.saturating_add(COLD_EXPERT_SPILL_DISK_HEADROOM_BYTES);
+    let has_enough_disk = avail_disk_bytes.is_none_or(|free| free >= required_disk);
+
+    match override_mode {
+        ColdExpertBackingOverride::ForceHeap => (ColdExpertBacking::Heap, "env_override_heap"),
+        ColdExpertBackingOverride::ForceTmpFileMmap => {
+            if has_enough_disk {
+                (ColdExpertBacking::TmpFileMmap, "env_override_tmpfile_mmap")
+            } else {
+                (ColdExpertBacking::Heap, "env_override_insufficient_disk")
+            }
+        }
+        ColdExpertBackingOverride::Auto => {
+            let exceeds_ram_threshold = avail_ram_bytes.is_some_and(|ram| {
+                let threshold = (ram / 100) * 45 + ((ram % 100) * 45) / 100;
+                total_cold_bytes > threshold
+            });
+            if exceeds_ram_threshold {
+                if has_enough_disk {
+                    (ColdExpertBacking::TmpFileMmap, "ram_threshold_exceeded")
+                } else {
+                    (ColdExpertBacking::Heap, "insufficient_disk_fallback")
+                }
+            } else {
+                (ColdExpertBacking::Heap, "fits_in_ram")
+            }
+        }
+    }
+}
+
+/// Moves packed per-layer MoE expert banks into [`HostLayerColdExperts`] (either owned heap
+/// vectors or an unlinked `O_TMPFILE` mmap inside `spill_dir`) and returns optional NVFP4
+/// per-expert global scale vectors.
 pub(crate) fn cold_experts_from_banks(
     gu_bank: PackedExpertBank,
     dn_bank: PackedExpertBank,
-) -> (HostLayerColdExperts, Vec<f32>, Vec<f32>) {
+    spill_dir: Option<&Path>,
+) -> Result<(HostLayerColdExperts, Vec<f32>, Vec<f32>), EngineError> {
     let (gu_qw, gu_sc, gu_nv_sc, gu_gs) = match gu_bank {
         PackedExpertBank::W4a16 { qw, sc, .. } | PackedExpertBank::W3a16 { qw, sc, .. } => {
             (qw, sc, Vec::new(), Vec::new())
@@ -99,18 +187,16 @@ pub(crate) fn cold_experts_from_banks(
             ..
         } => (qw, Vec::new(), sc, global_scales),
     };
-    (
-        HostLayerColdExperts {
-            gu_qw,
-            gu_sc,
-            gu_nv_sc,
-            dn_qw,
-            dn_sc,
-            dn_nv_sc,
-        },
-        gu_gs,
-        dn_gs,
-    )
+    let cold = if let Some(dir) = spill_dir {
+        // Stream this layer directly into an unlinked `O_TMPFILE` mapping so transient heap
+        // vectors drop immediately before the next layer loads.
+        HostLayerColdExperts::from_tmpfile_mmap(
+            dir, &gu_qw, &gu_sc, &gu_nv_sc, &dn_qw, &dn_sc, &dn_nv_sc,
+        )?
+    } else {
+        HostLayerColdExperts::from_heap(gu_qw, gu_sc, gu_nv_sc, dn_qw, dn_sc, dn_nv_sc)
+    };
+    Ok((cold, gu_gs, dn_gs))
 }
 
 /// Expert payload byte counts shared during hot expert packing.
@@ -388,4 +474,130 @@ pub(crate) fn apply_prompt_hot_fill(
         model.ev_promo.wait()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        parse_cold_expert_backing_override, select_cold_expert_backing, ColdExpertBacking,
+        ColdExpertBackingOverride,
+    };
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn select_cold_expert_backing_auto_threshold_disk_headroom_and_overrides() {
+        // 180B cold experts (~58 GiB) on 90 GiB available RAM (> 45% = 40.5 GiB) with 100 GiB disk -> TmpFileMmap.
+        assert_eq!(
+            select_cold_expert_backing(
+                58 * GIB,
+                Some(90 * GIB),
+                Some(100 * GIB),
+                ColdExpertBackingOverride::Auto,
+            ),
+            (ColdExpertBacking::TmpFileMmap, "ram_threshold_exceeded")
+        );
+
+        // Qwen4-35B-A3B (~15 GiB) on 90 GiB available RAM (<= 45% = 40.5 GiB) -> Heap.
+        assert_eq!(
+            select_cold_expert_backing(
+                15 * GIB,
+                Some(90 * GIB),
+                Some(100 * GIB),
+                ColdExpertBackingOverride::Auto,
+            ),
+            (ColdExpertBacking::Heap, "fits_in_ram")
+        );
+
+        // Exact boundary (45% of 100 GiB = 45 GiB): <= threshold stays Heap, +1 byte spills to TmpFileMmap.
+        assert_eq!(
+            select_cold_expert_backing(
+                45 * GIB,
+                Some(100 * GIB),
+                Some(100 * GIB),
+                ColdExpertBackingOverride::Auto,
+            ),
+            (ColdExpertBacking::Heap, "fits_in_ram")
+        );
+        assert_eq!(
+            select_cold_expert_backing(
+                45 * GIB + 1,
+                Some(100 * GIB),
+                Some(100 * GIB),
+                ColdExpertBackingOverride::Auto,
+            ),
+            (ColdExpertBacking::TmpFileMmap, "ram_threshold_exceeded")
+        );
+
+        // Insufficient disk headroom (< total + 4 GiB) falls back safely to Heap.
+        assert_eq!(
+            select_cold_expert_backing(
+                58 * GIB,
+                Some(90 * GIB),
+                Some(60 * GIB),
+                ColdExpertBackingOverride::Auto,
+            ),
+            (ColdExpertBacking::Heap, "insufficient_disk_fallback")
+        );
+
+        // Explicit env overrides.
+        assert_eq!(
+            select_cold_expert_backing(
+                58 * GIB,
+                Some(90 * GIB),
+                Some(100 * GIB),
+                ColdExpertBackingOverride::ForceHeap,
+            ),
+            (ColdExpertBacking::Heap, "env_override_heap")
+        );
+        assert_eq!(
+            select_cold_expert_backing(
+                15 * GIB,
+                Some(90 * GIB),
+                Some(100 * GIB),
+                ColdExpertBackingOverride::ForceTmpFileMmap,
+            ),
+            (ColdExpertBacking::TmpFileMmap, "env_override_tmpfile_mmap")
+        );
+        assert_eq!(
+            select_cold_expert_backing(
+                58 * GIB,
+                Some(90 * GIB),
+                Some(50 * GIB),
+                ColdExpertBackingOverride::ForceTmpFileMmap,
+            ),
+            (ColdExpertBacking::Heap, "env_override_insufficient_disk")
+        );
+        assert_eq!(
+            select_cold_expert_backing(
+                0,
+                Some(90 * GIB),
+                Some(100 * GIB),
+                ColdExpertBackingOverride::ForceTmpFileMmap,
+            ),
+            (ColdExpertBacking::Heap, "empty")
+        );
+
+        // Env parser cases.
+        assert_eq!(
+            parse_cold_expert_backing_override(None),
+            ColdExpertBackingOverride::Auto
+        );
+        assert_eq!(
+            parse_cold_expert_backing_override(Some("0")),
+            ColdExpertBackingOverride::ForceHeap
+        );
+        assert_eq!(
+            parse_cold_expert_backing_override(Some("heap")),
+            ColdExpertBackingOverride::ForceHeap
+        );
+        assert_eq!(
+            parse_cold_expert_backing_override(Some("1")),
+            ColdExpertBackingOverride::ForceTmpFileMmap
+        );
+        assert_eq!(
+            parse_cold_expert_backing_override(Some("tmpfile")),
+            ColdExpertBackingOverride::ForceTmpFileMmap
+        );
+    }
 }
