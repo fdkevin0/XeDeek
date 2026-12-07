@@ -12,7 +12,7 @@ XeDeek loads **standard HuggingFace Safetensors directories** directly with zero
 | `Qwen3-8B` | `Qwen3Dense` | `Intel/Qwen3-8B-int4-AutoRound` | `W4A16_G128` | `z-lab/Qwen3-8B-DFlash-b16`, `EAGLE-3` | `32K+` |
 | `Inkling-2-Mini` | `InklingLoopedMoe` | `thinkingmachines/Inkling-2-Mini` | `NVFP4_G16` | Embedded `DSpark` MTP (`mtp.safetensors`) | `16K` |
 
-Compatible unbenchmarked siblings supported by the same loaders include `Qwen4-35B-A3B-W4A16-AutoRound`, `Qwen3.8-Flash-Next` (180B), `Qwen3.8-27B`, and `Qwen3-{0.6B,1.7B,4B,14B,32B}` (note: `Qwen3-32B` exceeds a single 16 GB Arc A770).
+Compatible unbenchmarked siblings supported by the same loaders include `Qwen4-35B-A3B-W4A16-AutoRound`, `Qwen3.8-Flash-Next` (180B), `Qwen3.8-27B`, `Qwen3.5-{9B,35B-A3B}`, `Qwen3-Coder-Next`, `Qwen3-Coder-30B-A3B-Instruct`, `Qwen3-{0.6B,1.7B,4B,14B,32B}`, `Llama-3.1/3.2/3.3` (`head_dim=128`), and non-SWA `Mistral` (`head_dim=128`, e.g. `Mistral-Small-24B`; note: >24B W4 models exceed a single 16 GB Arc A770).
 
 ## Ready-to-Use `models.json` Recipes
 

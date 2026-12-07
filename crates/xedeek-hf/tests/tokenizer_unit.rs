@@ -625,3 +625,221 @@ fn qwen3_instruct_template_detected_from_sibling_jinja_and_omits_empty_think_tag
     let tok_hybrid = BpeTokenizer::from_file(&tok_path).unwrap();
     assert_eq!(tok_hybrid.chat_template_style(), ChatTemplateStyle::Qwen3);
 }
+
+fn make_llama3_tokenizer_json(extra_added: &[Value]) -> Value {
+    let mut j = make_synthetic_tokenizer_json();
+    // Llama-3 uses cl100k/tiktoken `\p{N}{1,3}` regex; must NOT misclassify as Inkling.
+    j["pre_tokenizer"] = json!({
+        "type": "Sequence",
+        "pretokenizers": [{
+            "type": "Split",
+            "pattern": {
+                "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+            }
+        }]
+    });
+    let mut added = vec![
+        json!({"id": 128000, "content": "<|begin_of_text|>", "special": true}),
+        json!({"id": 128001, "content": "<|end_of_text|>", "special": true}),
+        json!({"id": 128006, "content": "<|start_header_id|>", "special": true}),
+        json!({"id": 128007, "content": "<|end_header_id|>", "special": true}),
+    ];
+    added.extend_from_slice(extra_added);
+    j["added_tokens"] = Value::Array(added);
+    j
+}
+
+fn make_mistral_tokenizer_json(extra_added: &[Value]) -> Value {
+    let mut j = make_synthetic_tokenizer_json();
+    let mut added = vec![
+        json!({"id": 300, "content": "<s>", "special": true}),
+        json!({"id": 301, "content": "</s>", "special": true}),
+    ];
+    added.extend_from_slice(extra_added);
+    j["added_tokens"] = Value::Array(added);
+    j
+}
+
+#[test]
+fn llama3_tokenizer_detection_with_tiktoken_regex_eos_and_chat_template() {
+    let eot = [json!({"id": 128009, "content": "<|eot_id|>", "special": true})];
+    let tok = BpeTokenizer::from_json_value(make_llama3_tokenizer_json(&eot)).unwrap();
+    assert_eq!(tok.chat_template_style(), ChatTemplateStyle::Llama3);
+    assert_eq!(tok.eos_token_id(), 128_009);
+
+    let tok_base = BpeTokenizer::from_json_value(make_llama3_tokenizer_json(&[])).unwrap();
+    assert_eq!(tok_base.eos_token_id(), 128_001);
+
+    let msgs = vec![
+        ChatMessage::new("system", "Be concise."),
+        ChatMessage::new("user", "Hi"),
+    ];
+    let rendered = apply_chat_template(&msgs, ChatTemplateStyle::Llama3, false);
+    assert_eq!(
+        rendered,
+        "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nBe concise.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+    );
+
+    let (encoded, bps) =
+        encode_chat_messages(&tok, &msgs, ChatTemplateStyle::Llama3, false, None).unwrap();
+    assert_eq!(encoded, tok.encode(&rendered).unwrap());
+    assert_eq!(bps, Vec::<usize>::new());
+
+    // Assistant-turn splicing preserves prefix parity and closes with `<|eot_id|>`.
+    let turn1 = vec![ChatMessage::new("user", "Hi")];
+    let (prompt1, _) =
+        encode_chat_messages(&tok, &turn1, ChatTemplateStyle::Llama3, false, None).unwrap();
+    let gen1 = vec![259, 264];
+    let mut gen1_with_eos = gen1.clone();
+    gen1_with_eos.push(128_009);
+    let mut turn2 = vec![
+        ChatMessage::new("user", "Hi"),
+        ChatMessage::new("assistant", "hello world"),
+        ChatMessage::new("user", "Again"),
+    ];
+    turn2[1].cache_breakpoint = true;
+    let prev_hash = hash_chat_turn_fnv1a("user", "Hi");
+    let mut lookup = |h: u64, c: &str, r: &str| -> Option<AssistantTokenEntry> {
+        (h == prev_hash && c == "hello world" && r.is_empty()).then(|| AssistantTokenEntry {
+            tokens: gen1_with_eos.clone(),
+            had_open_think_prefix: false,
+        })
+    };
+    let (spliced, splice_bps) = encode_chat_messages(
+        &tok,
+        &turn2,
+        ChatTemplateStyle::Llama3,
+        false,
+        Some(&mut lookup),
+    )
+    .unwrap();
+    let mut expected_prefix = prompt1;
+    expected_prefix.extend_from_slice(&gen1);
+    assert!(spliced.starts_with(&expected_prefix));
+    assert_eq!(spliced[expected_prefix.len()], 128_009);
+    assert_eq!(splice_bps, vec![expected_prefix.len() + 1]);
+
+    let mut parser = ChatStreamParser::new(ChatTemplateStyle::Llama3, false, false);
+    let out = parser.push("hello world");
+    let flush = parser.flush();
+    assert_eq!(format!("{}{}", out.content, flush.content), "hello world");
+    assert_eq!(out.reasoning, "");
+}
+
+#[test]
+fn mistral_tokenizer_detection_from_tokens_and_sibling_config_and_chat_template() {
+    // 1. Direct detection via added `[INST]` / `[/INST]` tokens.
+    let inst_tokens = [
+        json!({"id": 302, "content": "[INST]", "special": true}),
+        json!({"id": 303, "content": "[/INST]", "special": true}),
+    ];
+    let tok = BpeTokenizer::from_json_value(make_mistral_tokenizer_json(&inst_tokens)).unwrap();
+    assert_eq!(tok.chat_template_style(), ChatTemplateStyle::Mistral);
+    assert_eq!(tok.eos_token_id(), 301);
+
+    // 2. Fallback detection via sibling `tokenizer_config.json` and `config.json`.
+    let dir_cfg = tempfile::tempdir().unwrap();
+    let tok_path_cfg = dir_cfg.path().join("tokenizer.json");
+    std::fs::write(
+        &tok_path_cfg,
+        serde_json::to_string(&make_mistral_tokenizer_json(&[])).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir_cfg.path().join("tokenizer_config.json"),
+        r#"{"chat_template":"{{ bos_token }}{% for m in messages %}[INST] {{ m['content'] }} [/INST]{% endfor %}"}"#,
+    )
+    .unwrap();
+    let tok_from_jinja = BpeTokenizer::from_file(&tok_path_cfg).unwrap();
+    assert_eq!(
+        tok_from_jinja.chat_template_style(),
+        ChatTemplateStyle::Mistral
+    );
+    assert_eq!(tok_from_jinja.eos_token_id(), 301);
+
+    let dir_model = tempfile::tempdir().unwrap();
+    let tok_path_model = dir_model.path().join("tokenizer.json");
+    std::fs::write(
+        &tok_path_model,
+        serde_json::to_string(&make_mistral_tokenizer_json(&[])).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir_model.path().join("config.json"),
+        r#"{"model_type":"mistral"}"#,
+    )
+    .unwrap();
+    let tok_from_model = BpeTokenizer::from_file(&tok_path_model).unwrap();
+    assert_eq!(
+        tok_from_model.chat_template_style(),
+        ChatTemplateStyle::Mistral
+    );
+
+    // 3. Formatting with and without a system prompt + multi-turn history.
+    let msgs_no_sys = vec![ChatMessage::new("user", "Hi")];
+    assert_eq!(
+        apply_chat_template(&msgs_no_sys, ChatTemplateStyle::Mistral, false),
+        "<s>[INST] Hi [/INST]"
+    );
+
+    let msgs_with_sys = vec![
+        ChatMessage::new("system", "Be concise."),
+        ChatMessage::new("user", "Hi"),
+        ChatMessage::new("assistant", "hello world"),
+        ChatMessage::new("user", "Again"),
+    ];
+    let rendered = apply_chat_template(&msgs_with_sys, ChatTemplateStyle::Mistral, false);
+    assert_eq!(
+        rendered,
+        "<s>[INST] Be concise.\n\nHi [/INST]hello world</s>[INST] Again [/INST]"
+    );
+
+    let (encoded, _) = encode_chat_messages(
+        &tok,
+        &msgs_with_sys,
+        ChatTemplateStyle::Mistral,
+        false,
+        None,
+    )
+    .unwrap();
+    assert_eq!(encoded, tok.encode(&rendered).unwrap());
+
+    // 4. Assistant-turn splicing closes with `</s>` and honors cache breakpoints.
+    let turn1 = vec![ChatMessage::new("user", "Hi")];
+    let (prompt1, _) =
+        encode_chat_messages(&tok, &turn1, ChatTemplateStyle::Mistral, false, None).unwrap();
+    let gen1 = vec![259, 264];
+    let mut gen1_with_eos = gen1.clone();
+    gen1_with_eos.push(301);
+    let mut turn2 = vec![
+        ChatMessage::new("user", "Hi"),
+        ChatMessage::new("assistant", "hello world"),
+        ChatMessage::new("user", "Again"),
+    ];
+    turn2[1].cache_breakpoint = true;
+    let prev_hash = hash_chat_turn_fnv1a("user", "Hi");
+    let mut lookup = |h: u64, c: &str, r: &str| -> Option<AssistantTokenEntry> {
+        (h == prev_hash && c == "hello world" && r.is_empty()).then(|| AssistantTokenEntry {
+            tokens: gen1_with_eos.clone(),
+            had_open_think_prefix: false,
+        })
+    };
+    let (spliced, splice_bps) = encode_chat_messages(
+        &tok,
+        &turn2,
+        ChatTemplateStyle::Mistral,
+        false,
+        Some(&mut lookup),
+    )
+    .unwrap();
+    let mut expected_prefix = prompt1;
+    expected_prefix.extend_from_slice(&gen1);
+    assert!(spliced.starts_with(&expected_prefix));
+    assert_eq!(spliced[expected_prefix.len()], 301);
+    assert_eq!(splice_bps, vec![expected_prefix.len() + 1]);
+
+    let mut parser = ChatStreamParser::new(ChatTemplateStyle::Mistral, false, false);
+    let out = parser.push("hello world");
+    let flush = parser.flush();
+    assert_eq!(format!("{}{}", out.content, flush.content), "hello world");
+}

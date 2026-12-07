@@ -9,11 +9,13 @@
 #![warn(missing_docs)]
 
 pub mod config_parse;
+mod draft_parse;
 pub mod error;
 #[cfg(feature = "hub")]
 pub mod hf;
 pub mod inkling;
 pub mod load;
+mod manifest;
 pub mod prequant;
 pub mod quant_ext;
 pub mod safetensors;

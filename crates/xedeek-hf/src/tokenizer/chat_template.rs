@@ -1,4 +1,4 @@
-//! Qwen3, Qwen3.8, Qwen4, and Inkling chat template formatting and assistant-turn token splicing.
+//! Qwen3, Qwen3.8, Qwen4, Inkling, Llama-3, and Mistral chat template formatting and assistant-turn token splicing.
 
 use crate::tokenizer::bpe::{BpeTokenizer, ChatTemplateSpec, ChatTemplateStyle, TokenizerError};
 
@@ -213,6 +213,70 @@ fn apply_inkling_chat_template(messages: &[ChatMessage], enable_thinking: bool) 
     out
 }
 
+fn append_llama3_message(out: &mut String, msg: &ChatMessage) {
+    let role = if msg.role.is_empty() {
+        "user"
+    } else {
+        &msg.role
+    };
+    out.push_str("<|start_header_id|>");
+    out.push_str(role);
+    out.push_str("<|end_header_id|>\n\n");
+    out.push_str(&msg.content);
+    out.push_str("<|eot_id|>");
+}
+
+fn apply_llama3_chat_template(messages: &[ChatMessage]) -> String {
+    let mut out = String::from("<|begin_of_text|>");
+    for msg in messages {
+        append_llama3_message(&mut out, msg);
+    }
+    out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+    out
+}
+
+fn append_mistral_inst(out: &mut String, system_prefix: &mut String, content: &str) {
+    out.push_str("[INST] ");
+    if !system_prefix.is_empty() {
+        out.push_str(system_prefix);
+        if !content.is_empty() {
+            out.push_str("\n\n");
+        }
+        system_prefix.clear();
+    }
+    out.push_str(content);
+    out.push_str(" [/INST]");
+}
+
+fn apply_mistral_chat_template(messages: &[ChatMessage]) -> String {
+    let mut out = String::from("<s>");
+    let mut pending_sys = String::new();
+    for msg in messages {
+        let role = if msg.role.is_empty() {
+            "user"
+        } else {
+            &msg.role
+        };
+        if role == "system" {
+            if !msg.content.is_empty() {
+                if !pending_sys.is_empty() {
+                    pending_sys.push_str("\n\n");
+                }
+                pending_sys.push_str(&msg.content);
+            }
+        } else if role == "assistant" {
+            out.push_str(&msg.content);
+            out.push_str("</s>");
+        } else {
+            append_mistral_inst(&mut out, &mut pending_sys, &msg.content);
+        }
+    }
+    if !pending_sys.is_empty() {
+        append_mistral_inst(&mut out, &mut pending_sys, "");
+    }
+    out
+}
+
 /// Formats `messages` into a prompt string for the target `style`.
 ///
 /// # Example
@@ -233,8 +297,16 @@ pub fn apply_chat_template(
     style: ChatTemplateStyle,
     enable_thinking: bool,
 ) -> String {
-    if style == ChatTemplateStyle::Inkling {
-        return apply_inkling_chat_template(messages, enable_thinking);
+    match style {
+        ChatTemplateStyle::Inkling => {
+            return apply_inkling_chat_template(messages, enable_thinking)
+        }
+        ChatTemplateStyle::Llama3 => return apply_llama3_chat_template(messages),
+        ChatTemplateStyle::Mistral => return apply_mistral_chat_template(messages),
+        ChatTemplateStyle::Qwen3
+        | ChatTemplateStyle::Qwen3Instruct
+        | ChatTemplateStyle::Qwen38
+        | ChatTemplateStyle::Qwen4 => {}
     }
     let spec = style.spec();
     let raw_last = find_last_query_index(messages, spec);
@@ -324,6 +396,156 @@ fn encode_inkling_messages(
     Ok((out, breakpoint_lens))
 }
 
+fn encode_llama3_messages(
+    tok: &BpeTokenizer,
+    messages: &[ChatMessage],
+    mut assistant_token_lookup: Option<AssistantTokenLookup<'_>>,
+) -> Result<(Vec<i32>, Vec<usize>), TokenizerError> {
+    let mut out = Vec::new();
+    let mut breakpoint_lens = Vec::new();
+    let mut pending = String::from("<|begin_of_text|>");
+    let eos_id = tok.eos_token_id();
+
+    let flush_pending = |pending: &mut String, out: &mut Vec<i32>| -> Result<(), TokenizerError> {
+        if !pending.is_empty() {
+            let ids = tok.encode(pending)?;
+            out.extend_from_slice(&ids);
+            pending.clear();
+        }
+        Ok(())
+    };
+
+    for (i, m) in messages.iter().enumerate() {
+        let role = if m.role.is_empty() { "user" } else { &m.role };
+        if let Some(lookup) = assistant_token_lookup.as_deref_mut() {
+            if role == "assistant" {
+                let norm_c = trim_ws(&m.content);
+                if !norm_c.is_empty() {
+                    let prev_hash = if i > 0 {
+                        hash_chat_turn_fnv1a(&messages[i - 1].role, &messages[i - 1].content)
+                    } else {
+                        0
+                    };
+                    if let Some(spliced) = lookup(prev_hash, norm_c, "") {
+                        let mut splice_len = spliced.tokens.len();
+                        if eos_id >= 0 && spliced.tokens.last() == Some(&eos_id) {
+                            splice_len = splice_len.saturating_sub(1);
+                        }
+                        if splice_len > 0 {
+                            pending.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+                            flush_pending(&mut pending, &mut out)?;
+                            out.extend_from_slice(&spliced.tokens[..splice_len]);
+                            pending.push_str("<|eot_id|>");
+                            if m.cache_breakpoint {
+                                flush_pending(&mut pending, &mut out)?;
+                                breakpoint_lens.push(out.len());
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        append_llama3_message(&mut pending, m);
+        if m.cache_breakpoint {
+            flush_pending(&mut pending, &mut out)?;
+            breakpoint_lens.push(out.len());
+        }
+    }
+
+    pending.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+    flush_pending(&mut pending, &mut out)?;
+    Ok((out, breakpoint_lens))
+}
+
+fn encode_mistral_messages(
+    tok: &BpeTokenizer,
+    messages: &[ChatMessage],
+    mut assistant_token_lookup: Option<AssistantTokenLookup<'_>>,
+) -> Result<(Vec<i32>, Vec<usize>), TokenizerError> {
+    let mut out = Vec::new();
+    let mut breakpoint_lens = Vec::new();
+    let mut pending = String::from("<s>");
+    let mut pending_sys = String::new();
+    let mut pending_sys_bp = false;
+    let eos_id = tok.eos_token_id();
+
+    let flush_pending = |pending: &mut String, out: &mut Vec<i32>| -> Result<(), TokenizerError> {
+        if !pending.is_empty() {
+            let ids = tok.encode(pending)?;
+            out.extend_from_slice(&ids);
+            pending.clear();
+        }
+        Ok(())
+    };
+
+    for (i, m) in messages.iter().enumerate() {
+        let role = if m.role.is_empty() { "user" } else { &m.role };
+        if role == "system" {
+            if !m.content.is_empty() {
+                if !pending_sys.is_empty() {
+                    pending_sys.push_str("\n\n");
+                }
+                pending_sys.push_str(&m.content);
+            }
+            pending_sys_bp |= m.cache_breakpoint;
+            continue;
+        }
+        if role == "assistant" {
+            if let Some(lookup) = assistant_token_lookup.as_deref_mut() {
+                let norm_c = trim_ws(&m.content);
+                if !norm_c.is_empty() {
+                    let prev_hash = if i > 0 {
+                        hash_chat_turn_fnv1a(&messages[i - 1].role, &messages[i - 1].content)
+                    } else {
+                        0
+                    };
+                    if let Some(spliced) = lookup(prev_hash, norm_c, "") {
+                        let mut splice_len = spliced.tokens.len();
+                        if eos_id >= 0 && spliced.tokens.last() == Some(&eos_id) {
+                            splice_len = splice_len.saturating_sub(1);
+                        }
+                        if splice_len > 0 {
+                            flush_pending(&mut pending, &mut out)?;
+                            out.extend_from_slice(&spliced.tokens[..splice_len]);
+                            pending.push_str("</s>");
+                            if m.cache_breakpoint {
+                                flush_pending(&mut pending, &mut out)?;
+                                breakpoint_lens.push(out.len());
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            pending.push_str(&m.content);
+            pending.push_str("</s>");
+            if m.cache_breakpoint {
+                flush_pending(&mut pending, &mut out)?;
+                breakpoint_lens.push(out.len());
+            }
+        } else {
+            append_mistral_inst(&mut pending, &mut pending_sys, &m.content);
+            if m.cache_breakpoint || pending_sys_bp {
+                flush_pending(&mut pending, &mut out)?;
+                breakpoint_lens.push(out.len());
+                pending_sys_bp = false;
+            }
+        }
+    }
+
+    if !pending_sys.is_empty() {
+        append_mistral_inst(&mut pending, &mut pending_sys, "");
+        if pending_sys_bp {
+            flush_pending(&mut pending, &mut out)?;
+            breakpoint_lens.push(out.len());
+        }
+    }
+    flush_pending(&mut pending, &mut out)?;
+    Ok((out, breakpoint_lens))
+}
+
 /// Encodes `messages` into token IDs, optionally splicing exact cached
 /// assistant-turn tokens and recording explicit cache breakpoint token lengths.
 pub fn encode_chat_messages(
@@ -333,8 +555,20 @@ pub fn encode_chat_messages(
     enable_thinking: bool,
     mut assistant_token_lookup: Option<AssistantTokenLookup<'_>>,
 ) -> Result<(Vec<i32>, Vec<usize>), TokenizerError> {
-    if style == ChatTemplateStyle::Inkling {
-        return encode_inkling_messages(tok, messages, enable_thinking, assistant_token_lookup);
+    match style {
+        ChatTemplateStyle::Inkling => {
+            return encode_inkling_messages(tok, messages, enable_thinking, assistant_token_lookup);
+        }
+        ChatTemplateStyle::Llama3 => {
+            return encode_llama3_messages(tok, messages, assistant_token_lookup);
+        }
+        ChatTemplateStyle::Mistral => {
+            return encode_mistral_messages(tok, messages, assistant_token_lookup);
+        }
+        ChatTemplateStyle::Qwen3
+        | ChatTemplateStyle::Qwen3Instruct
+        | ChatTemplateStyle::Qwen38
+        | ChatTemplateStyle::Qwen4 => {}
     }
 
     let spec = style.spec();

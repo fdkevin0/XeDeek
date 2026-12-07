@@ -17,6 +17,19 @@ pub enum PreTokenizerMode {
     O200kBase,
 }
 
+/// Explicit chat template dialect detected from special tokens or sibling config files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExplicitTemplateDialect {
+    /// Fall back to `PreTokenizerMode` / vocabulary-size / Jinja heuristics.
+    Auto,
+    /// Llama-3 / 3.1 / 3.2 / 3.3 (`<|start_header_id|>` / `<|eot_id|>`).
+    Llama3,
+    /// Mistral Instruct (`[INST]` / `[/INST]` / `</s>`).
+    Mistral,
+    /// Inkling native protocol (`<|message_model|>` / `<|content_model_end_sampling|>`).
+    Inkling,
+}
+
 fn json_has_o200k_regex(node: &Value) -> bool {
     match node {
         Value::Object(map) => {
@@ -84,8 +97,52 @@ pub(crate) fn detect_qwen4_special_think(val: &Value) -> bool {
         })
 }
 
+pub(crate) fn detect_explicit_dialect(val: &Value) -> ExplicitTemplateDialect {
+    let mut has_llama3_header = false;
+    let mut has_llama3_eot = false;
+    let mut has_mistral_inst = false;
+    let mut has_mistral_end_inst = false;
+    let mut has_inkling = false;
+
+    if let Some(added) = val.get("added_tokens").and_then(Value::as_array) {
+        for item in added {
+            match item.get("content").and_then(Value::as_str) {
+                Some("<|start_header_id|>") => has_llama3_header = true,
+                Some("<|eot_id|>") => has_llama3_eot = true,
+                Some("[INST]") => has_mistral_inst = true,
+                Some("[/INST]") => has_mistral_end_inst = true,
+                Some("<|message_model|>" | "<|content_model_end_sampling|>") => {
+                    has_inkling = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if !(has_mistral_inst && has_mistral_end_inst) {
+        if let Some(vocab) = val
+            .get("model")
+            .and_then(|m| m.get("vocab"))
+            .and_then(Value::as_object)
+        {
+            has_mistral_inst |= vocab.contains_key("[INST]");
+            has_mistral_end_inst |= vocab.contains_key("[/INST]");
+        }
+    }
+
+    if has_llama3_header && has_llama3_eot {
+        ExplicitTemplateDialect::Llama3
+    } else if has_mistral_inst && has_mistral_end_inst {
+        ExplicitTemplateDialect::Mistral
+    } else if has_inkling {
+        ExplicitTemplateDialect::Inkling
+    } else {
+        ExplicitTemplateDialect::Auto
+    }
+}
+
 pub(crate) fn detect_eos_id(val: &Value) -> i32 {
-    let mut eos_id = -1;
+    let mut primary_eos_id = -1;
+    let mut fallback_eos_id = -1;
     if let Some(added) = val.get("added_tokens").and_then(Value::as_array) {
         for item in added {
             let Some(id) = item.get("id").and_then(Value::as_i64) else {
@@ -95,15 +152,31 @@ pub(crate) fn detect_eos_id(val: &Value) -> i32 {
                 continue;
             };
             let id = id as i32;
-            if content == "<|im_end|>"
-                || content == "<|content_model_end_sampling|>"
-                || ((content == "<|endoftext|>" || content == "<|return|>") && eos_id < 0)
-            {
-                eos_id = id;
+            match content {
+                "<|im_end|>" | "<|content_model_end_sampling|>" | "<|eot_id|>" => {
+                    primary_eos_id = id;
+                }
+                "<|end_of_text|>" | "</s>" | "<|endoftext|>" | "<|return|>"
+                    if fallback_eos_id < 0 =>
+                {
+                    fallback_eos_id = id;
+                }
+                _ => {}
             }
         }
     }
-    eos_id
+    if primary_eos_id >= 0 {
+        return primary_eos_id;
+    }
+    if fallback_eos_id >= 0 {
+        return fallback_eos_id;
+    }
+    val.get("model")
+        .and_then(|m| m.get("vocab"))
+        .and_then(Value::as_object)
+        .and_then(|vocab| vocab.get("</s>"))
+        .and_then(Value::as_i64)
+        .map_or(-1, |id| id as i32)
 }
 
 pub(crate) fn normalize_minimal_tokenizer_json(val: &mut Value, mode: PreTokenizerMode) {
@@ -230,10 +303,13 @@ fn ensure_byte_level_after_split(pre: &mut Value) {
                     }
                 }
             }
-            let has_byte_level = arr
-                .iter()
-                .any(|p| p.get("type").and_then(Value::as_str) == Some("ByteLevel"));
-            if !has_byte_level {
+            let has_byte_level_or_metaspace = arr.iter().any(|p| {
+                matches!(
+                    p.get("type").and_then(Value::as_str),
+                    Some("ByteLevel" | "Metaspace")
+                )
+            });
+            if !has_byte_level_or_metaspace {
                 arr.push(json!({
                     "type": "ByteLevel",
                     "add_prefix_space": false,

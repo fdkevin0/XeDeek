@@ -1536,3 +1536,367 @@ fn inspect_qwen38_flash_next_180b_manifest_full_geometry() {
     assert_eq!(ple.ple_dim, 160);
     assert_eq!(ple.shards[0].dtype, HfPleDtype::Fp8E4M3);
 }
+
+#[test]
+fn inspect_llama3_and_mistral_dense_manifests_and_boundary_rejections() {
+    // 1. Llama-3.1-8B-Instruct (AutoRound W4A16, head_dim=128, no qk_norm, rope_theta=500000).
+    let llama_dir = TempDir::new().expect("llama tempdir");
+    let llama_cfg = r#"{
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "num_hidden_layers": 32,
+        "hidden_size": 4096,
+        "intermediate_size": 14336,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "vocab_size": 128256,
+        "max_position_embeddings": 131072,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 500000.0,
+        "attention_bias": false,
+        "mlp_bias": false,
+        "tie_word_embeddings": false,
+        "quantization_config": {
+            "quant_method": "auto-round",
+            "bits": 4,
+            "group_size": 128,
+            "sym": true
+        }
+    }"#;
+    fs::write(llama_dir.path().join("config.json"), llama_cfg).expect("write llama config");
+    let mut llama_entries = vec![
+        st_entry(
+            "model.embed_tokens.weight",
+            "BF16",
+            vec![16, 128],
+            vec![0u8; 16 * 128 * 2],
+        ),
+        st_entry(
+            "model.layers.0.input_layernorm.weight",
+            "BF16",
+            vec![128],
+            f32_to_bf16_bytes(&vec![1.0; 128]),
+        ),
+    ];
+    llama_entries.extend(autoround_sym_w4_entries(
+        "model.layers.0.self_attn.q_proj",
+        128,
+        128,
+        10,
+        0.25,
+    ));
+    llama_entries.extend(autoround_sym_w4_entries(
+        "model.layers.0.self_attn.k_proj",
+        128,
+        128,
+        10,
+        0.25,
+    ));
+    llama_entries.extend(autoround_sym_w4_entries(
+        "model.layers.0.self_attn.v_proj",
+        128,
+        128,
+        10,
+        0.25,
+    ));
+    write_st(&llama_dir.path().join("model.safetensors"), &llama_entries);
+
+    let llama_m = inspect_hf_dir(llama_dir.path()).expect("inspect llama3");
+    assert_eq!(llama_m.family, ModelFamily::Qwen3Dense);
+    assert_eq!(llama_m.config.head_dim, 128);
+    assert!(!llama_m.config.has_qk_norm);
+    assert!((llama_m.config.rope_theta - 500_000.0).abs() < 1.0);
+    assert_eq!(llama_m.layer_prefix, "model.layers.");
+    let llama_loader = SafetensorsLoader::open(llama_dir.path()).expect("open llama");
+    let fused_qkv = load_fused_qkv(
+        &llama_loader,
+        "model.layers.0.self_attn.q_proj",
+        "model.layers.0.self_attn.k_proj",
+        "model.layers.0.self_attn.v_proj",
+        TensorDType::W4A16G128,
+        (128, 128),
+    )
+    .expect("load llama fused qkv");
+    assert_eq!(fused_qkv.dtype(), TensorDType::W4A16G128);
+    assert_eq!((fused_qkv.rows(), fused_qkv.cols()), (384, 128));
+
+    // 2. Llama-3 FP8 checkpoint loads linear projections into W4A16G128.
+    let llama_fp8_dir = TempDir::new().expect("llama fp8 tempdir");
+    let llama_fp8_cfg = r#"{
+        "model_type": "llama",
+        "num_hidden_layers": 2,
+        "hidden_size": 256,
+        "intermediate_size": 512,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "vocab_size": 128256,
+        "rope_parameters": { "rope_theta": 500000.0 }
+    }"#;
+    fs::write(llama_fp8_dir.path().join("config.json"), llama_fp8_cfg).expect("write fp8 cfg");
+    write_st(
+        &llama_fp8_dir.path().join("model.safetensors"),
+        &[
+            st_entry(
+                "model.layers.0.self_attn.q_proj.weight",
+                "F8_E4M3",
+                vec![256, 256],
+                vec![fp8_one_byte(); 256 * 256],
+            ),
+            st_entry(
+                "model.layers.0.self_attn.q_proj.weight_scale_inv",
+                "F32",
+                vec![2, 2],
+                f32_to_le_bytes(&[0.5, 0.5, 0.5, 0.5]),
+            ),
+        ],
+    );
+    let fp8_m = inspect_hf_dir(llama_fp8_dir.path()).expect("inspect llama fp8");
+    assert_eq!(fp8_m.family, ModelFamily::Qwen3Dense);
+    assert_eq!(fp8_m.config.head_dim, 128);
+    assert!((fp8_m.config.rope_theta - 500_000.0).abs() < 1.0);
+    let fp8_loader = SafetensorsLoader::open(llama_fp8_dir.path()).expect("open fp8 llama");
+    let fp8_q = load_linear(
+        &fp8_loader,
+        "model.layers.0.self_attn.q_proj",
+        TensorDType::W4A16G128,
+        (128, 128),
+    )
+    .expect("load fp8 llama q_proj");
+    assert_eq!(fp8_q.dtype(), TensorDType::W4A16G128);
+
+    // 3. Mistral-Small-24B (non-SWA `sliding_window: null`, head_dim=128, GPTQ sym=true).
+    let mistral_dir = TempDir::new().expect("mistral tempdir");
+    let mistral_cfg = r#"{
+        "architectures": ["MistralForCausalLM"],
+        "model_type": "mistral",
+        "num_hidden_layers": 40,
+        "hidden_size": 5120,
+        "intermediate_size": 32768,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "vocab_size": 131072,
+        "max_position_embeddings": 32768,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 100000000.0,
+        "sliding_window": null,
+        "quantization_config": {
+            "quant_method": "gptq",
+            "bits": 4,
+            "group_size": 128,
+            "sym": true,
+            "desc_act": false
+        }
+    }"#;
+    fs::write(mistral_dir.path().join("config.json"), mistral_cfg).expect("write mistral config");
+    write_st(
+        &mistral_dir.path().join("model.safetensors"),
+        &[st_entry(
+            "model.embed_tokens.weight",
+            "BF16",
+            vec![16, 128],
+            vec![0u8; 16 * 128 * 2],
+        )],
+    );
+    let mistral_m = inspect_hf_dir(mistral_dir.path()).expect("inspect mistral");
+    assert_eq!(mistral_m.family, ModelFamily::Qwen3Dense);
+    assert_eq!(mistral_m.config.head_dim, 128);
+    assert_eq!(mistral_m.config.hidden_size, 5120);
+    assert!(!mistral_m.config.has_qk_norm);
+
+    // 4. Explicit boundary rejections: SWA Mistral v0.1, head_dim!=128 Llama, attention/mlp bias, Mixtral.
+    let swa_err = {
+        fs::write(
+            mistral_dir.path().join("config.json"),
+            mistral_cfg.replace("\"sliding_window\": null", "\"sliding_window\": 4096"),
+        )
+        .expect("write swa");
+        inspect_hf_dir(mistral_dir.path()).expect_err("must reject Mistral sliding_window")
+    };
+    assert!(swa_err.to_string().contains("sliding_window"));
+
+    let hd64_err = {
+        fs::write(
+            llama_dir.path().join("config.json"),
+            llama_cfg.replace("\"head_dim\": 128", "\"head_dim\": 64"),
+        )
+        .expect("write hd64");
+        inspect_hf_dir(llama_dir.path()).expect_err("must reject Llama head_dim=64")
+    };
+    assert!(hd64_err.to_string().contains("head_dim=128"));
+
+    let attn_bias_err = {
+        fs::write(
+            llama_dir.path().join("config.json"),
+            llama_cfg.replace("\"attention_bias\": false", "\"attention_bias\": true"),
+        )
+        .expect("write attn_bias");
+        inspect_hf_dir(llama_dir.path()).expect_err("must reject attention_bias=true")
+    };
+    assert!(attn_bias_err.to_string().contains("attention_bias"));
+
+    let mlp_bias_err = {
+        fs::write(
+            llama_dir.path().join("config.json"),
+            llama_cfg.replace("\"mlp_bias\": false", "\"mlp_bias\": true"),
+        )
+        .expect("write mlp_bias");
+        inspect_hf_dir(llama_dir.path()).expect_err("must reject mlp_bias=true")
+    };
+    assert!(mlp_bias_err.to_string().contains("mlp_bias"));
+
+    let mixtral_err = {
+        fs::write(
+            mistral_dir.path().join("config.json"),
+            mistral_cfg.replace("\"model_type\": \"mistral\"", "\"model_type\": \"mixtral\""),
+        )
+        .expect("write mixtral");
+        inspect_hf_dir(mistral_dir.path()).expect_err("must reject mixtral")
+    };
+    assert!(mixtral_err.to_string().contains("unsupported"));
+}
+
+#[test]
+fn inspect_qwen35_35b_a3b_and_qwen3_coder_next_manifests_without_dhc_ple_indexer() {
+    // 1. Qwen3.5-35B-A3B (`qwen3_5_moe`, nested `text_config`, `layer_types` stride derivation,
+    //    no `indexer_n_heads`, no `ple_layer_ids`, no DHC weights).
+    let q35_dir = TempDir::new().expect("qwen35 tempdir");
+    let q35_cfg = r#"{
+        "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+        "model_type": "qwen3_5_moe",
+        "text_config": {
+            "model_type": "qwen3_5_moe_text",
+            "num_hidden_layers": 8,
+            "hidden_size": 2048,
+            "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "vocab_size": 248320,
+            "max_position_embeddings": 262144,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {
+                "rope_theta": 10000000.0,
+                "partial_rotary_factor": 0.25
+            },
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "layer_types": [
+                "linear_attention", "linear_attention", "linear_attention", "full_attention",
+                "linear_attention", "linear_attention", "linear_attention", "full_attention"
+            ]
+        }
+    }"#;
+    fs::write(q35_dir.path().join("config.json"), q35_cfg).expect("write q35 cfg");
+    write_st(
+        &q35_dir.path().join("model.safetensors"),
+        &[
+            st_entry(
+                "model.language_model.embed_tokens.weight",
+                "BF16",
+                vec![16, 128],
+                vec![0u8; 16 * 128 * 2],
+            ),
+            st_entry(
+                "lm_head.weight",
+                "BF16",
+                vec![16, 128],
+                vec![0u8; 16 * 128 * 2],
+            ),
+        ],
+    );
+    let q35_m = inspect_hf_dir(q35_dir.path()).expect("inspect qwen3.5-35b-a3b");
+    assert_eq!(q35_m.family, ModelFamily::FlashNextMoe);
+    assert_eq!(q35_m.layer_prefix, "model.language_model.layers.");
+    assert_eq!(q35_m.config.num_hidden_layers, 8);
+    assert_eq!(q35_m.config.full_attn_stride, 4);
+    assert_eq!(q35_m.config.num_experts, 256);
+    assert_eq!(q35_m.config.num_experts_per_tok, 8);
+    assert_eq!(q35_m.config.moe_intermediate_size, 512);
+    assert_eq!(q35_m.config.shared_inter, 512);
+    assert_eq!(q35_m.config.partial_rotary_dim, 64);
+    assert_eq!(q35_m.config.qsa_indexer_heads, 0);
+    assert_eq!(q35_m.config.ple_heads, 0);
+    assert_eq!(q35_m.config.ple_dim, 0);
+    assert_eq!(q35_m.config.hc_count, 4);
+    assert!(q35_m.ple_meta.is_none());
+    assert!(q35_m.final_dhc.is_none());
+    assert!(q35_m.layer_dhc[0].is_none());
+
+    // 2. Qwen3-Coder-Next (`qwen3_next`, flat config, 512 experts top-10, no DHC/PLE/indexer).
+    let coder_dir = TempDir::new().expect("coder tempdir");
+    let coder_cfg = r#"{
+        "architectures": ["Qwen3NextForCausalLM"],
+        "model_type": "qwen3_next",
+        "num_hidden_layers": 48,
+        "hidden_size": 2048,
+        "moe_intermediate_size": 512,
+        "shared_expert_intermediate_size": 512,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "partial_rotary_factor": 0.25,
+        "vocab_size": 151936,
+        "max_position_embeddings": 262144,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 10000000.0,
+        "num_experts": 512,
+        "num_experts_per_tok": 10,
+        "full_attention_interval": 4,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4
+    }"#;
+    fs::write(coder_dir.path().join("config.json"), coder_cfg).expect("write coder cfg");
+    write_st(
+        &coder_dir.path().join("model.safetensors"),
+        &[st_entry(
+            "model.embed_tokens.weight",
+            "BF16",
+            vec![16, 128],
+            vec![0u8; 16 * 128 * 2],
+        )],
+    );
+    let coder_m = inspect_hf_dir(coder_dir.path()).expect("inspect qwen3-coder-next");
+    assert_eq!(coder_m.family, ModelFamily::FlashNextMoe);
+    assert_eq!(coder_m.layer_prefix, "model.layers.");
+    assert_eq!(coder_m.config.num_hidden_layers, 48);
+    assert_eq!(coder_m.config.num_experts, 512);
+    assert_eq!(coder_m.config.num_experts_per_tok, 10);
+    assert_eq!(coder_m.config.shared_inter, 512);
+    assert_eq!(coder_m.config.qsa_indexer_heads, 0);
+    assert_eq!(coder_m.config.ple_heads, 0);
+    assert!(coder_m.ple_meta.is_none());
+    assert!(coder_m.final_dhc.is_none());
+    assert!(coder_m.layer_dhc[0].is_none());
+
+    // 3. Explicit boundary errors: non-uniform layer_types & mismatched linear_key_head_dim.
+    fs::write(
+        q35_dir.path().join("config.json"),
+        q35_cfg.replace(
+            "\"linear_attention\", \"linear_attention\", \"linear_attention\", \"full_attention\",\n                \"linear_attention\", \"linear_attention\", \"linear_attention\", \"full_attention\"",
+            "\"linear_attention\", \"full_attention\", \"linear_attention\", \"linear_attention\",\n                \"linear_attention\", \"full_attention\", \"linear_attention\", \"linear_attention\"",
+        ),
+    )
+    .expect("write non-uniform layer_types");
+    assert!(inspect_hf_dir(q35_dir.path()).is_err());
+
+    fs::write(
+        coder_dir.path().join("config.json"),
+        coder_cfg.replace(
+            "\"linear_key_head_dim\": 128",
+            "\"linear_key_head_dim\": 64",
+        ),
+    )
+    .expect("write mismatched linear_key_head_dim");
+    assert!(inspect_hf_dir(coder_dir.path()).is_err());
+}
