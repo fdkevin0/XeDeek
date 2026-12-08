@@ -21,26 +21,20 @@ import numpy as np
 
 if __package__:
     from ._hf_synth import (
+        fake_quant_g128,
         quantize_autoround_w3_g64,
         quantize_autoround_w4_g128,
-        quantize_pack_q8_g128,
-        quantize_pack_w4a16_g128,
         round_to_bf16_f32,
         tensor_entry,
-        unpack_q8_g128,
-        unpack_w4a16_g128,
         write_safetensors,
     )
 else:
     from _hf_synth import (
+        fake_quant_g128,
         quantize_autoround_w3_g64,
         quantize_autoround_w4_g128,
-        quantize_pack_q8_g128,
-        quantize_pack_w4a16_g128,
         round_to_bf16_f32,
         tensor_entry,
-        unpack_q8_g128,
-        unpack_w4a16_g128,
         write_safetensors,
     )
 
@@ -68,12 +62,7 @@ def softplus_f64(x: np.ndarray) -> np.ndarray:
 
 
 def _quant_dequant_linear(w_bf16_f32: np.ndarray, *, use_q8: bool) -> np.ndarray:
-    n, k = w_bf16_f32.shape
-    if use_q8:
-        qw, sc = quantize_pack_q8_g128(w_bf16_f32)
-        return unpack_q8_g128(qw, sc, n, k).astype(np.float64)
-    qw, sc = quantize_pack_w4a16_g128(w_bf16_f32)
-    return unpack_w4a16_g128(qw, sc, n, k).astype(np.float64)
+    return fake_quant_g128(w_bf16_f32, bits=8 if use_q8 else 4).astype(np.float64)
 
 
 def _quant_dequant_dhc_up(up_bf16_f32: np.ndarray, *, use_q8: bool) -> np.ndarray:

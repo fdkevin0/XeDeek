@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Standard EleutherAI lm-evaluation-harness runner for XeDeek via uvx.
-
-Runs ``uvx --from "lm-eval[api]" lm_eval`` against an OpenAI-compatible
-XeDeek server endpoint (``local-chat-completions``) without adding torch or
-transformers dependencies to ``uv.lock``.
-"""
+"""EleutherAI lm-evaluation-harness runner for XeDeek via uvx (`local-chat-completions`)."""
 
 from __future__ import annotations
 
@@ -28,39 +23,12 @@ from _env import strip_socks_proxy_env
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1/chat/completions"
 DEFAULT_MODEL_NAME = "qwen4-35b-a3b"
 DEFAULT_OUTPUT_DIR = Path("bench/eval_results")
-DEFAULT_NUM_CONCURRENT = 1
-DEFAULT_MAX_GEN_TOKS = 2048
-DEFAULT_HEALTH_TIMEOUT_S = 5.0
 
-
-@dataclass(frozen=True)
-class SuiteSpec:
-    tasks: str
-    default_limit: int | None
-    description: str
-
-
-SUITES: dict[str, SuiteSpec] = {
-    "quick": SuiteSpec(
-        tasks="gsm8k",
-        default_limit=20,
-        description="Fast ~2-3 min math sanity check (gsm8k, limit 20)",
-    ),
-    "standard": SuiteSpec(
-        tasks="gsm8k,ifeval",
-        default_limit=100,
-        description="Balanced math + instruction-following benchmark (gsm8k,ifeval, limit 100)",
-    ),
-    "zh": SuiteSpec(
-        tasks="ceval-valid",
-        default_limit=50,
-        description="Chinese knowledge & reasoning benchmark (ceval-valid, limit 50)",
-    ),
-    "full": SuiteSpec(
-        tasks="gsm8k,ifeval,ceval-valid",
-        default_limit=None,
-        description="Full suite without default sample limit (gsm8k,ifeval,ceval-valid)",
-    ),
+SUITES: dict[str, tuple[str, int | None]] = {
+    "quick": ("gsm8k", 20),
+    "standard": ("gsm8k,ifeval", 100),
+    "zh": ("ceval-valid", 50),
+    "full": ("gsm8k,ifeval,ceval-valid", None),
 }
 
 
@@ -74,101 +42,24 @@ class MetricRow:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    suite_help = "; ".join(f"{name}: {spec.description}" for name, spec in SUITES.items())
-    parser = argparse.ArgumentParser(
-        description="Run EleutherAI lm-evaluation-harness against a XeDeek OpenAI endpoint via uvx.",
+    ap = argparse.ArgumentParser(
+        description="Run lm_eval against a XeDeek OpenAI endpoint via uvx."
     )
-    parser.add_argument(
-        "--suite",
-        choices=tuple(SUITES.keys()),
-        default="quick",
-        help=f"Built-in evaluation suite ({suite_help}). Default: quick.",
-    )
-    parser.add_argument(
-        "--tasks",
-        type=str,
-        default=None,
-        help="Comma-separated lm_eval task list overriding --suite (omits suite default --limit unless --limit is set).",
-    )
-    parser.add_argument(
-        "--limit",
-        type=int,
-        default=None,
-        help="Maximum number of samples per task (overrides suite default limit).",
-    )
-    parser.add_argument(
-        "--base-url",
-        type=str,
-        default=DEFAULT_BASE_URL,
-        help=f"OpenAI chat completions endpoint URL. Default: {DEFAULT_BASE_URL}.",
-    )
-    parser.add_argument(
-        "--model-name",
-        "--model",
-        dest="model_name",
-        type=str,
-        default=DEFAULT_MODEL_NAME,
-        help=f"Model identifier sent in API requests. Default: {DEFAULT_MODEL_NAME}.",
-    )
-    parser.add_argument(
-        "--num-concurrent",
-        type=int,
-        default=DEFAULT_NUM_CONCURRENT,
-        help=f"Concurrent HTTP requests (keep 1 for single-GPU Arc A770). Default: {DEFAULT_NUM_CONCURRENT}.",
-    )
-    parser.add_argument(
-        "--max-gen-toks",
-        type=int,
-        default=DEFAULT_MAX_GEN_TOKS,
-        help=(
-            "Maximum generated tokens per sample passed via --gen_kwargs max_gen_toks=<N> "
-            f"(avoids lm_eval's 256-token truncation on reasoning models). Default: {DEFAULT_MAX_GEN_TOKS}."
-        ),
-    )
-    parser.add_argument(
-        "--apply-chat-template",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Pass --apply_chat_template to lm_eval (enabled by default for local-chat-completions).",
-    )
-    parser.add_argument(
-        "--output-dir",
-        type=Path,
-        default=DEFAULT_OUTPUT_DIR,
-        help=f"Directory for lm_eval JSON results. Default: {DEFAULT_OUTPUT_DIR}.",
-    )
-    parser.add_argument(
-        "--hf-endpoint",
-        type=str,
-        default=None,
-        help="Optional HuggingFace Hub mirror URL passed as HF_ENDPOINT (preserves existing HF_ENDPOINT if unset).",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Print the exact uvx command without performing health checks or running evaluation.",
-    )
-    return parser
-
-
-def resolve_tasks_and_limit(
-    suite: str,
-    tasks: str | None,
-    limit: int | None,
-) -> tuple[str, int | None]:
-    """Return effective (tasks, limit) for the requested suite/overrides."""
-    if tasks is not None:
-        cleaned = tasks.strip()
-        if not cleaned:
-            raise ValueError("--tasks must not be empty")
-        return cleaned, limit
-    spec = SUITES[suite]
-    effective_limit = limit if limit is not None else spec.default_limit
-    return spec.tasks, effective_limit
+    ap.add_argument("--suite", choices=tuple(SUITES), default="quick")
+    ap.add_argument("--tasks", default=None, help="Comma-separated tasks overriding --suite.")
+    ap.add_argument("--limit", type=int, default=None, help="Max samples per task.")
+    ap.add_argument("--base-url", default=DEFAULT_BASE_URL)
+    ap.add_argument("--model-name", "--model", dest="model_name", default=DEFAULT_MODEL_NAME)
+    ap.add_argument("--num-concurrent", type=int, default=1)
+    ap.add_argument("--max-gen-toks", type=int, default=2048)
+    ap.add_argument("--apply-chat-template", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    ap.add_argument("--hf-endpoint", default=None)
+    ap.add_argument("--dry-run", action="store_true")
+    return ap
 
 
 def health_url_for(base_url: str) -> str:
-    """Derive ``<origin>/health`` from an HTTP(S) endpoint URL."""
     parts = urllib.parse.urlsplit(base_url)
     if parts.scheme not in ("http", "https") or not parts.netloc:
         raise ValueError(f"Invalid --base-url (expected http(s)://host[:port]/...): {base_url!r}")
@@ -182,12 +73,11 @@ def build_command(
     limit: int | None = None,
     base_url: str = DEFAULT_BASE_URL,
     model_name: str = DEFAULT_MODEL_NAME,
-    num_concurrent: int = DEFAULT_NUM_CONCURRENT,
-    max_gen_toks: int = DEFAULT_MAX_GEN_TOKS,
+    num_concurrent: int = 1,
+    max_gen_toks: int = 2048,
     apply_chat_template: bool = True,
     output_dir: Path = DEFAULT_OUTPUT_DIR,
 ) -> list[str]:
-    """Construct the ``uvx --from "lm-eval[api]" lm_eval ...`` argv list."""
     if num_concurrent < 1:
         raise ValueError("--num-concurrent must be >= 1")
     if max_gen_toks < 1:
@@ -195,13 +85,15 @@ def build_command(
     if limit is not None and limit < 1:
         raise ValueError("--limit must be >= 1")
 
-    effective_tasks, effective_limit = resolve_tasks_and_limit(suite, tasks, limit)
-    model_args = (
-        f"model={model_name},"
-        f"base_url={base_url},"
-        f"num_concurrent={num_concurrent},"
-        "tokenized_requests=False"
-    )
+    if tasks is not None:
+        effective_tasks, effective_limit = tasks.strip(), limit
+        if not effective_tasks:
+            raise ValueError("--tasks must not be empty")
+    else:
+        effective_tasks, default_limit = SUITES[suite]
+        effective_limit = limit if limit is not None else default_limit
+
+    model_args = f"model={model_name},base_url={base_url},num_concurrent={num_concurrent},tokenized_requests=False"
     cmd = [
         "uvx",
         "--from",
@@ -226,12 +118,6 @@ def build_command(
 
 
 def build_env(base_env: Mapping[str, str], hf_endpoint: str | None) -> dict[str, str]:
-    """Build sanitized subprocess environment for ``uvx`` / ``lm_eval``.
-
-    Drops ``ALL_PROXY``/``all_proxy`` (prevents ``httpx`` ``socksio`` ImportError
-    in ``uvx`` sandboxes) and forces ``UV_NO_CONFIG=1`` (avoids stale mirror
-    timeouts in user ``~/.config/uv/uv.toml``).
-    """
     env = strip_socks_proxy_env(base_env)
     env["UV_NO_CONFIG"] = "1"
     if hf_endpoint:
@@ -239,111 +125,70 @@ def build_env(base_env: Mapping[str, str], hf_endpoint: str | None) -> dict[str,
     return env
 
 
-def format_dry_run_command(cmd: Sequence[str], env: Mapping[str, str]) -> str:
-    """Format a copy-pasteable shell command, prefixing HF_ENDPOINT when set."""
-    quoted = shlex.join(cmd)
-    hf_endpoint = env.get("HF_ENDPOINT")
-    if hf_endpoint:
-        return f"HF_ENDPOINT={shlex.quote(hf_endpoint)} {quoted}"
-    return quoted
-
-
-def check_health(base_url: str, timeout: float = DEFAULT_HEALTH_TIMEOUT_S) -> tuple[bool, str]:
-    """Hit ``GET <origin>/health`` to verify XeDeek server availability."""
+def check_health(base_url: str, timeout: float = 5.0) -> tuple[bool, str]:
     url = health_url_for(base_url)
-    req = urllib.request.Request(url, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(
+            urllib.request.Request(url, method="GET"), timeout=timeout
+        ) as resp:
             status = getattr(resp, "status", 200)
-            if 200 <= status < 300:
-                return True, f"Health check OK ({status}) at {url}"
-            return False, f"Health check failed with HTTP {status} at {url}"
+            return (200 <= status < 300, f"Health check ({status}) at {url}")
     except urllib.error.HTTPError as exc:
         return False, f"Health check failed with HTTP {exc.code} at {url}: {exc.reason}"
     except (urllib.error.URLError, OSError) as exc:
-        return (
-            False,
-            f"Cannot reach XeDeek server at {url} ({exc}). "
-            "Ensure the XeDeek daemon is running (`xedeek daemon start` and `xedeek use <model>`) "
-            "or pass --base-url.",
-        )
-
-
-def find_latest_results_json(output_dir: Path, since_mtime: float = 0.0) -> Path | None:
-    """Find the most recently modified ``results*.json`` file under ``output_dir``."""
-    if not output_dir.exists():
-        return None
-    candidates: list[tuple[float, Path]] = []
-    for path in output_dir.rglob("results*.json"):
-        if not path.is_file():
-            continue
-        mtime = path.stat().st_mtime
-        if mtime >= since_mtime:
-            candidates.append((mtime, path))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: item[0])
-    return candidates[-1][1]
+        return False, f"Cannot reach XeDeek server at {url} ({exc})."
 
 
 def parse_eval_summary(payload: Mapping[str, Any]) -> list[MetricRow]:
-    """Extract normalized metric rows from an ``lm_eval`` output JSON payload."""
     results = payload.get("results")
     if not isinstance(results, Mapping):
         return []
-
     rows: list[MetricRow] = []
     for task_name, metrics in results.items():
         if not isinstance(metrics, Mapping):
             continue
         for key, raw_val in metrics.items():
-            if not isinstance(key, str) or key == "alias":
+            if (
+                not isinstance(key, str)
+                or key == "alias"
+                or isinstance(raw_val, bool)
+                or not isinstance(raw_val, (int, float))
+            ):
                 continue
-            if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
-                continue
-
             metric_name, sep, filter_name = key.partition(",")
             if metric_name.endswith("_stderr"):
                 continue
-
-            stderr_key = f"{metric_name}_stderr,{filter_name}" if sep else f"{metric_name}_stderr"
-            raw_stderr = metrics.get(stderr_key)
-            stderr_val = (
-                float(raw_stderr)
-                if not isinstance(raw_stderr, bool) and isinstance(raw_stderr, (int, float))
+            raw_se = metrics.get(
+                f"{metric_name}_stderr,{filter_name}" if sep else f"{metric_name}_stderr"
+            )
+            stderr = (
+                float(raw_se)
+                if not isinstance(raw_se, bool) and isinstance(raw_se, (int, float))
                 else None
             )
             rows.append(
                 MetricRow(
-                    task=str(task_name),
-                    metric=metric_name,
-                    filter_name=filter_name or "none",
-                    value=float(raw_val),
-                    stderr=stderr_val,
+                    str(task_name), metric_name, filter_name or "none", float(raw_val), stderr
                 )
             )
     return rows
 
 
 def format_summary_table(rows: Sequence[MetricRow]) -> str:
-    """Render a concise ASCII summary table for parsed ``lm_eval`` metrics."""
     if not rows:
         return "No numeric evaluation metrics found in results JSON."
-
     headers = ("Task", "Metric", "Filter", "Score", "Stderr")
-    formatted_rows = [
+    table = [
         (
-            row.task,
-            row.metric,
-            row.filter_name,
-            f"{row.value:.4f}",
-            f"±{row.stderr:.4f}" if row.stderr is not None else "N/A",
+            r.task,
+            r.metric,
+            r.filter_name,
+            f"{r.value:.4f}",
+            f"±{r.stderr:.4f}" if r.stderr is not None else "N/A",
         )
-        for row in rows
+        for r in rows
     ]
-    widths = [
-        max(len(headers[i]), *(len(r[i]) for r in formatted_rows)) for i in range(len(headers))
-    ]
+    widths = [max(len(headers[i]), *(len(r[i]) for r in table)) for i in range(len(headers))]
 
     def _fmt(cols: Sequence[str]) -> str:
         return " | ".join(
@@ -351,14 +196,9 @@ def format_summary_table(rows: Sequence[MetricRow]) -> str:
             for i in range(len(cols))
         )
 
-    sep = "-+-".join("-" * w for w in widths)
-    lines = [_fmt(headers), sep, *(_fmt(r) for r in formatted_rows)]
-    return "\n".join(lines)
-
-
-def _default_runner(cmd: list[str], env: dict[str, str]) -> int:
-    proc = subprocess.run(cmd, env=env, check=False)
-    return proc.returncode
+    return "\n".join(
+        [_fmt(headers), "-+-".join("-" * w for w in widths), *(_fmt(r) for r in table)]
+    )
 
 
 def main(
@@ -368,9 +208,7 @@ def main(
     health_checker: Callable[[str], tuple[bool, str]] | None = None,
     runner: Callable[[list[str], dict[str, str]], int] | None = None,
 ) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-
+    args = build_parser().parse_args(argv)
     try:
         cmd = build_command(
             suite=args.suite,
@@ -390,31 +228,34 @@ def main(
 
     effective_env = build_env(os.environ if env is None else env, args.hf_endpoint)
     if args.dry_run:
-        print(format_dry_run_command(cmd, effective_env))
+        hf_ep = effective_env.get("HF_ENDPOINT")
+        prefix = f"HF_ENDPOINT={shlex.quote(hf_ep)} " if hf_ep else ""
+        print(f"{prefix}{shlex.join(cmd)}")
         return 0
 
-    check_fn = check_health if health_checker is None else health_checker
-    ok, msg = check_fn(args.base_url)
+    ok, msg = (check_health if health_checker is None else health_checker)(args.base_url)
     if not ok:
         print(f"Error: {msg}", file=sys.stderr)
         return 1
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     started_at = time.time() - 1.0
-    run_fn = _default_runner if runner is None else runner
+    run_fn = runner or (lambda c, e: subprocess.run(c, env=e, check=False).returncode)
     rc = run_fn(cmd, effective_env)
     if rc != 0:
         return rc
 
-    results_path = find_latest_results_json(args.output_dir, since_mtime=started_at)
-    if results_path is None:
+    candidates = [
+        (p.stat().st_mtime, p)
+        for p in args.output_dir.rglob("results*.json")
+        if p.is_file() and p.stat().st_mtime >= started_at
+    ]
+    if not candidates:
         print(f"Warning: no results*.json found under {args.output_dir}", file=sys.stderr)
         return 0
-
-    payload = json.loads(results_path.read_text(encoding="utf-8"))
-    rows = parse_eval_summary(payload)
-    print(f"\n=== lm-evaluation-harness summary ({results_path}) ===")
-    print(format_summary_table(rows))
+    results_path = max(candidates, key=lambda item: item[0])[1]
+    rows = parse_eval_summary(json.loads(results_path.read_text(encoding="utf-8")))
+    print(f"\n=== lm-evaluation-harness summary ({results_path}) ===\n{format_summary_table(rows)}")
     return 0
 
 

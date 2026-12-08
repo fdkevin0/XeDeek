@@ -58,7 +58,7 @@ def test_synthetic_flash_next_cli_generates_hf_safetensors_and_golden(tmp_path: 
     assert cfg["text_config"]["num_hidden_layers"] == 4
     assert qa.validate_output_config(cfg, "w3gu-w4dn") == []
 
-    hdr = synth.read_safetensors_header(st_path)
+    hdr = qa.read_safetensors_header(st_path)
     assert hdr["model.language_model.embed_tokens.weight"]["dtype"] == "BF16"
     assert hdr["model.language_model.embed_tokens.weight"]["shape"] == [512, 256]
     assert hdr["model.language_model.hyper_connection_mixer.hc_norm.weight"]["shape"] == [1024]
@@ -108,7 +108,7 @@ def test_synthetic_flash_next_bf16_mode_emits_fused_experts(tmp_path: Path) -> N
     )
     cfg = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
     assert "quantization_config" not in cfg
-    hdr = synth.read_safetensors_header(out_dir / "model.safetensors")
+    hdr = qa.read_safetensors_header(out_dir / "model.safetensors")
     assert hdr["model.language_model.layers.0.mlp.experts.gate_up_proj"]["dtype"] == "BF16"
     assert hdr["model.language_model.layers.0.mlp.experts.gate_up_proj"]["shape"] == [20, 256, 256]
     assert hdr["model.language_model.layers.0.mlp.experts.down_proj"]["shape"] == [20, 256, 128]
