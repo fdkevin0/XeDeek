@@ -1,4 +1,9 @@
-//! Target model family runners (`gpt_oss`, `hybrid_moe`, `inkling`, `mla_moe`, `qwen3_dense`, `qwen38_dense`).
+//! Model-family inference runners and shared causal/MoE/L2/loader primitives.
+
+pub(crate) mod causal;
+pub(crate) mod hybrid_moe_exec;
+pub(crate) mod l2_cache;
+pub(crate) mod loader;
 
 pub mod gpt_oss;
 pub mod hybrid_moe;

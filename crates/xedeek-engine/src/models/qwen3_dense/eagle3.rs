@@ -5,27 +5,36 @@ use std::path::Path;
 
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{ModelConfig, TensorDType};
-use xedeek_hf::{
-    inspect_hf_draft_dir, load_fused_gate_up, load_fused_qkv, load_linear, load_norm_f32,
-    HfDraftFamily, SafetensorsLoader,
-};
+use xedeek_hf::{inspect_hf_draft_dir, load_linear, HfDraftFamily, SafetensorsLoader};
 use xedeek_l0::{
-    ComputeSink, DeviceArena, DeviceBuffer, GroupCount, GroupSize, HotKernel, ImmediateList,
-    KernelCatalog, KernelUnit, L0Context, L0Result, PinnedHostBuffer,
+    AttnKernels, ComputeSink, DeviceArena, DeviceBuffer, GroupCount, GroupSize, HotKernel,
+    ImmediateList, KernelCatalog, KernelUnit, L0Context, L0Result, MiscKernels, PinnedHostBuffer,
 };
 
-use crate::causal_target::{
-    capture_aux_slice, upload_bytes_arena, upload_f32_arena, with_upload_ring, DevSlice, ZERO_ALLOC,
+use crate::causal_target::{capture_aux_slice, with_upload_ring, DevSlice};
+use crate::kv::paged::{fused_qknorm_rope_kvwrite, PagedKvConfig, PagedKvDevice};
+use crate::lm_head::{LinearWeight, LmHeadDevice, WeightQuant, LM_VERIFY_TOPK};
+use crate::models::loader::{
+    reserve_if, stage_embed_to_dev, upload_rope_tables_buf, ArenaUploader, DenseMlpWeights,
+    LinearAlloc, QkvWeight,
 };
-use crate::kernels::fused_w4a16_gate_up_silu;
-use crate::kv::paged::fused_qknorm_rope_kvwrite;
-use crate::kv::paged::{PagedKvConfig, PagedKvDevice};
-use crate::lm_head::{LmHeadDevice, WeightQuant, LM_VERIFY_TOPK};
-use crate::qwen3_dense::loader::{build_rope_tables, stage_embed_rows, upload_buf};
 use crate::EngineError;
 
 pub(crate) const EAGLE_CHUNK_M: usize = 256;
 pub(crate) const EAGLE_AUX_QUEUE_CAP: usize = 64;
+
+struct Eagle3Weights {
+    fc: LinearWeight,
+    final_norm: DevSlice,
+    attn_norm: DevSlice,
+    hidden_norm: DevSlice,
+    qkv: QkvWeight,
+    q_norm: DevSlice,
+    k_norm: DevSlice,
+    o_proj: LinearWeight,
+    mlp_norm: DevSlice,
+    mlp: DenseMlpWeights,
+}
 
 pub(crate) struct Eagle3Drafter {
     cfg: ModelConfig,
@@ -33,26 +42,11 @@ pub(crate) struct Eagle3Drafter {
     #[expect(dead_code, reason = "owns device weight slabs referenced via DevSlice")]
     weight_arena: DeviceArena,
     ws_arena: DeviceArena,
-    d_fc_w: DevSlice,
-    d_fc_s: DevSlice,
-    d_final_norm: DevSlice,
+    w: Eagle3Weights,
     lm_head: LmHeadDevice,
     draft_vocab_map: Vec<i32>,
     kv: PagedKvDevice,
     l2_boundary_aux: Vec<Vec<u8>>,
-    attn_norm: DevSlice,
-    hidden_norm: DevSlice,
-    qkv_w: DevSlice,
-    qkv_s: DevSlice,
-    q_norm: DevSlice,
-    k_norm: DevSlice,
-    o_w: DevSlice,
-    o_s: DevSlice,
-    mlp_norm: DevSlice,
-    gate_up_w: DevSlice,
-    gate_up_s: DevSlice,
-    down_w: DevSlice,
-    down_s: DevSlice,
     d_rope_cos: DeviceBuffer,
     d_rope_sin: DeviceBuffer,
     d_eagle_emb: DevSlice,
@@ -114,17 +108,19 @@ impl Eagle3Drafter {
             cfg.aux_layer_ids[2] = target_cfg.num_hidden_layers.saturating_sub(3);
         }
 
-        let fc_key = loader
+        let fc_prefix = loader
             .find_first(&["fc.weight", "model.fc.weight"])
-            .ok_or_else(|| EngineError::Runtime("EAGLE-3 missing fc.weight".into()))?;
-        let fc_prefix = fc_key.strip_suffix(".weight").unwrap_or("fc");
+            .ok_or_else(|| EngineError::Runtime("EAGLE-3 missing fc.weight".into()))?
+            .strip_suffix(".weight")
+            .unwrap_or("fc");
         let norm_key = loader
             .find_first(&["norm.weight", "model.norm.weight"])
             .ok_or_else(|| EngineError::Runtime("EAGLE-3 missing norm.weight".into()))?;
-        let lm_key = loader
+        let lm_prefix = loader
             .find_first(&["lm_head.weight", "model.lm_head.weight"])
-            .ok_or_else(|| EngineError::Runtime("EAGLE-3 missing lm_head.weight".into()))?;
-        let lm_prefix = lm_key.strip_suffix(".weight").unwrap_or("lm_head");
+            .ok_or_else(|| EngineError::Runtime("EAGLE-3 missing lm_head.weight".into()))?
+            .strip_suffix(".weight")
+            .unwrap_or("lm_head");
 
         let lm_packed = load_linear(&loader, lm_prefix, TensorDType::W4A16G128, fp8_block)?;
         cfg.active_lm_head_vocab = lm_packed.rows() as u32;
@@ -143,7 +139,7 @@ impl Eagle3Drafter {
             ));
         }
         cfg.normalize_active_vocab();
-        let max_ctx = max_ctx.min(cfg.max_position_embeddings as usize).max(1);
+        let max_ctx = max_ctx.clamp(1, cfg.max_position_embeddings as usize);
         let lm_head = LmHeadDevice::load_from_packed(ctx, list, &lm_packed, 1)?;
         let active_vocab = lm_packed.rows();
         drop(lm_packed);
@@ -156,29 +152,32 @@ impl Eagle3Drafter {
                     d2t.len()
                 )));
             }
-            let mut mapped = Vec::with_capacity(d2t.len());
-            for (i, &delta) in d2t.iter().enumerate() {
-                let tid = (i as i64) + delta;
-                if tid < 0 || tid >= i64::from(cfg.vocab_size) {
-                    return Err(EngineError::Runtime(format!(
-                        "EAGLE-3 d2t entry produced out-of-range target ID {tid}"
-                    )));
-                }
-                mapped.push(tid as i32);
-            }
-            mapped
+            d2t.iter()
+                .enumerate()
+                .map(|(i, &delta)| {
+                    let tid = (i as i64) + delta;
+                    if tid < 0 || tid >= i64::from(cfg.vocab_size) {
+                        Err(EngineError::Runtime(format!(
+                            "EAGLE-3 d2t entry produced out-of-range target ID {tid}"
+                        )))
+                    } else {
+                        Ok(tid as i32)
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else if cfg.active_lm_head_vocab < cfg.vocab_size {
+            return Err(EngineError::Runtime(
+                "pruned EAGLE-3 LM head missing d2t tensor".into(),
+            ));
         } else {
-            if cfg.active_lm_head_vocab < cfg.vocab_size {
-                return Err(EngineError::Runtime(
-                    "pruned EAGLE-3 LM head missing d2t tensor".into(),
-                ));
-            }
             Vec::new()
         };
 
         let l2_mb = if target_l2_mb > 0 { 32 } else { 0 };
-        let kv_cfg = PagedKvConfig::from_qwen3_config(&cfg, max_ctx, kv_quant, l2_mb)?;
-        let kv = PagedKvDevice::new(ctx, kv_cfg)?;
+        let kv = PagedKvDevice::new(
+            ctx,
+            PagedKvConfig::from_qwen3_config(&cfg, max_ctx, kv_quant, l2_mb)?,
+        )?;
         let l2_cap = kv.l2_stats().0;
 
         let (h, inter, q_dim, qkv_dim, qkv_in, fc_in) = (
@@ -191,210 +190,53 @@ impl Eagle3Drafter {
         );
         let w4 = WeightQuant::W4A16G128;
 
-        // Pass 1: reserve exact DeviceArena sizes upfront.
         let mut weight_arena = DeviceArena::new();
-        let (a_fc_w, a_fc_s, a_fn) = (
-            weight_arena.reserve(w4.qweight_bytes(h, fc_in))?,
-            weight_arena.reserve(w4.scale_bytes(h, fc_in))?,
-            weight_arena.reserve(h * 4)?,
-        );
-        let (a_an, a_hn, a_qkv_w, a_qkv_s) = (
-            weight_arena.reserve(h * 4)?,
-            weight_arena.reserve(h * 4)?,
-            weight_arena.reserve(w4.qweight_bytes(qkv_dim, qkv_in))?,
-            weight_arena.reserve(w4.scale_bytes(qkv_dim, qkv_in))?,
-        );
-        let (a_qn, a_kn) = if has_qk_norm {
-            (
-                weight_arena.reserve(128 * 4)?,
-                weight_arena.reserve(128 * 4)?,
-            )
-        } else {
-            (ZERO_ALLOC, ZERO_ALLOC)
-        };
-        let (a_ow, a_os, a_mn, a_guw, a_gus, a_dw, a_ds) = (
-            weight_arena.reserve(w4.qweight_bytes(h, q_dim))?,
-            weight_arena.reserve(w4.scale_bytes(h, q_dim))?,
-            weight_arena.reserve(h * 4)?,
-            weight_arena.reserve(w4.qweight_bytes(2 * inter, h))?,
-            weight_arena.reserve(w4.scale_bytes(2 * inter, h))?,
-            weight_arena.reserve(w4.qweight_bytes(h, inter))?,
-            weight_arena.reserve(w4.scale_bytes(h, inter))?,
-        );
+        let a_fc = LinearAlloc::reserve(&mut weight_arena, w4, h, fc_in)?;
+        let a_fn = weight_arena.reserve(h * 4)?;
+        let a_an = weight_arena.reserve(h * 4)?;
+        let a_hn = weight_arena.reserve(h * 4)?;
+        let a_qkv = LinearAlloc::reserve(&mut weight_arena, w4, qkv_dim, qkv_in)?;
+        let a_qn = reserve_if(&mut weight_arena, has_qk_norm, 128 * 4)?;
+        let a_kn = reserve_if(&mut weight_arena, has_qk_norm, 128 * 4)?;
+        let a_o = LinearAlloc::reserve(&mut weight_arena, w4, h, q_dim)?;
+        let a_mn = weight_arena.reserve(h * 4)?;
+        let a_mlp = DenseMlpWeights::reserve_probed(&mut weight_arena, &loader, lp, inter, h)?;
         weight_arena.materialize(ctx)?;
 
-        // Pass 2: load from Safetensors and upload to DeviceArena via staging ring.
-        let (
-            d_fc_w,
-            d_fc_s,
-            d_final_norm,
-            attn_norm,
-            hidden_norm,
-            qkv_w,
-            qkv_s,
-            q_norm,
-            k_norm,
-            o_w,
-            o_s,
-            mlp_norm,
-            gate_up_w,
-            gate_up_s,
-            down_w,
-            down_s,
-        ) = with_upload_ring(ctx, list, |ring, list| {
-            let fc_p = load_linear(&loader, fc_prefix, TensorDType::W4A16G128, fp8_block)?;
-            let (d_fc_w, d_fc_s) = (
-                DevSlice::from_alloc(&weight_arena, a_fc_w)?,
-                DevSlice::from_alloc(&weight_arena, a_fc_s)?,
-            );
-            upload_bytes_arena(&mut weight_arena, list, ring, d_fc_w, fc_p.qweight_bytes())?;
-            upload_bytes_arena(&mut weight_arena, list, ring, d_fc_s, fc_p.scale_bytes())?;
-            drop(fc_p);
-
-            let d_final_norm = DevSlice::from_alloc(&weight_arena, a_fn)?;
-            upload_f32_arena(
-                &mut weight_arena,
-                list,
-                ring,
-                d_final_norm,
-                &load_norm_f32(&loader, norm_key, false)?,
-            )?;
-
-            let attn_norm = DevSlice::from_alloc(&weight_arena, a_an)?;
-            upload_f32_arena(
-                &mut weight_arena,
-                list,
-                ring,
-                attn_norm,
-                &load_norm_f32(&loader, &format!("{lp}.input_layernorm.weight"), false)?,
-            )?;
-            let hidden_norm = DevSlice::from_alloc(&weight_arena, a_hn)?;
-            upload_f32_arena(
-                &mut weight_arena,
-                list,
-                ring,
-                hidden_norm,
-                &load_norm_f32(&loader, &format!("{lp}.hidden_norm.weight"), false)?,
-            )?;
-
-            let qkv_p = load_fused_qkv(
-                &loader,
-                &format!("{lp}.self_attn.q_proj"),
-                &format!("{lp}.self_attn.k_proj"),
-                &format!("{lp}.self_attn.v_proj"),
-                TensorDType::W4A16G128,
-                fp8_block,
-            )?;
-            let (qkv_w, qkv_s) = (
-                DevSlice::from_alloc(&weight_arena, a_qkv_w)?,
-                DevSlice::from_alloc(&weight_arena, a_qkv_s)?,
-            );
-            upload_bytes_arena(&mut weight_arena, list, ring, qkv_w, qkv_p.qweight_bytes())?;
-            upload_bytes_arena(&mut weight_arena, list, ring, qkv_s, qkv_p.scale_bytes())?;
-            drop(qkv_p);
-
-            let (q_norm, k_norm) = if has_qk_norm {
-                let qn = DevSlice::from_alloc(&weight_arena, a_qn)?;
-                let kn = DevSlice::from_alloc(&weight_arena, a_kn)?;
-                upload_f32_arena(
-                    &mut weight_arena,
-                    list,
-                    ring,
-                    qn,
-                    &load_norm_f32(&loader, &format!("{lp}.self_attn.q_norm.weight"), false)?,
-                )?;
-                upload_f32_arena(
-                    &mut weight_arena,
-                    list,
-                    ring,
-                    kn,
-                    &load_norm_f32(&loader, &format!("{lp}.self_attn.k_norm.weight"), false)?,
-                )?;
-                (qn, kn)
-            } else {
-                (DevSlice::null(), DevSlice::null())
-            };
-
-            let o_p = load_linear(
-                &loader,
+        let w = with_upload_ring(ctx, list, |ring, list| {
+            let mut up = ArenaUploader::new(&mut weight_arena, list, ring, &loader, fp8_block);
+            let fc = up.linear(a_fc, fc_prefix, TensorDType::W4A16G128)?;
+            let final_norm = up.norm(norm_key, false, a_fn)?;
+            let attn_norm = up.norm(&format!("{lp}.input_layernorm.weight"), false, a_an)?;
+            let hidden_norm = up.norm(&format!("{lp}.hidden_norm.weight"), false, a_hn)?;
+            let (qkv, _) = QkvWeight::upload_from_hf(&mut up, lp, a_qkv)?;
+            let q_norm = up.norm(&format!("{lp}.self_attn.q_norm.weight"), false, a_qn)?;
+            let k_norm = up.norm(&format!("{lp}.self_attn.k_norm.weight"), false, a_kn)?;
+            let o_proj = up.linear(
+                a_o,
                 &format!("{lp}.self_attn.o_proj"),
                 TensorDType::W4A16G128,
-                fp8_block,
             )?;
-            let (o_w, o_s) = (
-                DevSlice::from_alloc(&weight_arena, a_ow)?,
-                DevSlice::from_alloc(&weight_arena, a_os)?,
-            );
-            upload_bytes_arena(&mut weight_arena, list, ring, o_w, o_p.qweight_bytes())?;
-            upload_bytes_arena(&mut weight_arena, list, ring, o_s, o_p.scale_bytes())?;
-            drop(o_p);
-
-            let mlp_norm = DevSlice::from_alloc(&weight_arena, a_mn)?;
-            upload_f32_arena(
-                &mut weight_arena,
-                list,
-                ring,
-                mlp_norm,
-                &load_norm_f32(
-                    &loader,
-                    &format!("{lp}.post_attention_layernorm.weight"),
-                    false,
-                )?,
+            let mlp_norm = up.norm(
+                &format!("{lp}.post_attention_layernorm.weight"),
+                false,
+                a_mn,
             )?;
-
-            let gu_p = load_fused_gate_up(
-                &loader,
-                &format!("{lp}.mlp.gate_proj"),
-                &format!("{lp}.mlp.up_proj"),
-                TensorDType::W4A16G128,
-                fp8_block,
-            )?;
-            let (gate_up_w, gate_up_s) = (
-                DevSlice::from_alloc(&weight_arena, a_guw)?,
-                DevSlice::from_alloc(&weight_arena, a_gus)?,
-            );
-            upload_bytes_arena(
-                &mut weight_arena,
-                list,
-                ring,
-                gate_up_w,
-                gu_p.qweight_bytes(),
-            )?;
-            upload_bytes_arena(&mut weight_arena, list, ring, gate_up_s, gu_p.scale_bytes())?;
-            drop(gu_p);
-
-            let dn_p = load_linear(
-                &loader,
-                &format!("{lp}.mlp.down_proj"),
-                TensorDType::W4A16G128,
-                fp8_block,
-            )?;
-            let (down_w, down_s) = (
-                DevSlice::from_alloc(&weight_arena, a_dw)?,
-                DevSlice::from_alloc(&weight_arena, a_ds)?,
-            );
-            upload_bytes_arena(&mut weight_arena, list, ring, down_w, dn_p.qweight_bytes())?;
-            upload_bytes_arena(&mut weight_arena, list, ring, down_s, dn_p.scale_bytes())?;
-            drop(dn_p);
-            Ok((
-                d_fc_w,
-                d_fc_s,
-                d_final_norm,
+            let mlp = DenseMlpWeights::upload_from_hf(&mut up, lp, a_mlp)?;
+            Ok(Eagle3Weights {
+                fc,
+                final_norm,
                 attn_norm,
                 hidden_norm,
-                qkv_w,
-                qkv_s,
+                qkv,
                 q_norm,
                 k_norm,
-                o_w,
-                o_s,
+                o_proj,
                 mlp_norm,
-                gate_up_w,
-                gate_up_s,
-                down_w,
-                down_s,
-            ))
+                mlp,
+            })
         })?;
+
         let mut ws_arena = DeviceArena::new();
         let (r_emb, r_hst, r_qkv_in, r_res, r_nrm, r_qkv, r_qr, r_ao, r_mlp) = (
             ws_arena.reserve(EAGLE_CHUNK_M * h * 2)?,
@@ -409,9 +251,8 @@ impl Eagle3Drafter {
         );
         ws_arena.materialize(ctx)?;
 
-        let (cos_b, sin_b) = build_rope_tables(max_ctx, 128, cfg.rope_theta);
-        let d_rope_cos = upload_buf(ctx, list, &cos_b)?;
-        let d_rope_sin = upload_buf(ctx, list, &sin_b)?;
+        let (d_rope_cos, d_rope_sin) =
+            upload_rope_tables_buf(ctx, list, max_ctx, 128, cfg.rope_theta)?;
         let d_aux_queue = DeviceBuffer::alloc_aligned(ctx, EAGLE_AUX_QUEUE_CAP * fc_in * 2)?;
         let d_boundary_aux = DeviceBuffer::alloc_aligned(ctx, fc_in * 2)?;
         let h_boundary_aux = PinnedHostBuffer::alloc_aligned(ctx, fc_in * 2)?;
@@ -423,64 +264,28 @@ impl Eagle3Drafter {
                 as u64
             + kv.vram_bytes()
             + lm_head.vram_bytes();
-        let (
-            d_eagle_emb,
-            d_eagle_h_state,
-            d_eagle_qkv_in,
-            d_residual,
-            d_norm,
-            d_qkv,
-            d_q_rot,
-            d_attn_out,
-            d_mlp_mid,
-        ) = (
-            DevSlice::from_alloc(&ws_arena, r_emb)?,
-            DevSlice::from_alloc(&ws_arena, r_hst)?,
-            DevSlice::from_alloc(&ws_arena, r_qkv_in)?,
-            DevSlice::from_alloc(&ws_arena, r_res)?,
-            DevSlice::from_alloc(&ws_arena, r_nrm)?,
-            DevSlice::from_alloc(&ws_arena, r_qkv)?,
-            DevSlice::from_alloc(&ws_arena, r_qr)?,
-            DevSlice::from_alloc(&ws_arena, r_ao)?,
-            DevSlice::from_alloc(&ws_arena, r_mlp)?,
-        );
 
         Ok(Self {
             cfg,
             max_ctx,
+            d_eagle_emb: DevSlice::from_alloc(&ws_arena, r_emb)?,
+            d_eagle_h_state: DevSlice::from_alloc(&ws_arena, r_hst)?,
+            d_eagle_qkv_in: DevSlice::from_alloc(&ws_arena, r_qkv_in)?,
+            d_residual: DevSlice::from_alloc(&ws_arena, r_res)?,
+            d_norm: DevSlice::from_alloc(&ws_arena, r_nrm)?,
+            d_qkv: DevSlice::from_alloc(&ws_arena, r_qkv)?,
+            d_q_rot: DevSlice::from_alloc(&ws_arena, r_qr)?,
+            d_attn_out: DevSlice::from_alloc(&ws_arena, r_ao)?,
+            d_mlp_mid: DevSlice::from_alloc(&ws_arena, r_mlp)?,
             weight_arena,
             ws_arena,
-            d_fc_w,
-            d_fc_s,
-            d_final_norm,
+            w,
             lm_head,
             draft_vocab_map,
             kv,
             l2_boundary_aux: vec![Vec::new(); l2_cap],
-            attn_norm,
-            hidden_norm,
-            qkv_w,
-            qkv_s,
-            q_norm,
-            k_norm,
-            o_w,
-            o_s,
-            mlp_norm,
-            gate_up_w,
-            gate_up_s,
-            down_w,
-            down_s,
             d_rope_cos,
             d_rope_sin,
-            d_eagle_emb,
-            d_eagle_h_state,
-            d_eagle_qkv_in,
-            d_residual,
-            d_norm,
-            d_qkv,
-            d_q_rot,
-            d_attn_out,
-            d_mlp_mid,
             d_aux_queue,
             d_boundary_aux,
             h_boundary_aux,
@@ -504,23 +309,12 @@ impl Eagle3Drafter {
     ) -> Result<(), EngineError> {
         let mut off = 0usize;
         let fc_in = self.cfg.eagle_fc_in_dim() as usize;
-        let hidden = self.cfg.hidden_size as i32;
         while off < tokens.len() {
             let cm = (tokens.len() - off).min(EAGLE_CHUNK_M);
             let aux_ptr = aux_dev + (off * fc_in * 2) as u64;
-            xedeek_l0::W4a16Kernels::new(catalog).w4a16_linear(
-                list,
-                aux_ptr,
-                self.d_fc_w.addr,
-                self.d_fc_s.addr,
-                self.d_eagle_h_state.addr,
-                cm as i32,
-                hidden,
-                fc_in as i32,
-                None,
-                None,
-                &[],
-            )?;
+            self.w
+                .fc
+                .linear_f16(catalog, list, aux_ptr, self.d_eagle_h_state.addr, cm as i32)?;
             self.forward_1layer(
                 embed_mmap,
                 catalog,
@@ -542,21 +336,10 @@ impl Eagle3Drafter {
         aux_dev: u64,
         m: usize,
     ) -> Result<(), EngineError> {
-        xedeek_l0::W4a16Kernels::new(catalog)
-            .w4a16_linear(
-                list,
-                aux_dev,
-                self.d_fc_w.addr,
-                self.d_fc_s.addr,
-                self.d_eagle_h_state.addr,
-                m as i32,
-                self.cfg.hidden_size as i32,
-                self.cfg.eagle_fc_in_dim() as i32,
-                None,
-                None,
-                &[],
-            )
-            .map_err(EngineError::from)
+        self.w
+            .fc
+            .linear_f16(catalog, list, aux_dev, self.d_eagle_h_state.addr, m as i32)?;
+        Ok(())
     }
 
     pub(crate) fn forward_1layer(
@@ -575,42 +358,32 @@ impl Eagle3Drafter {
             self.cfg.hidden_size as i32,
             self.cfg.intermediate_size as i32,
         );
-        let (n_heads, n_kv) = (
+        let (n_heads, n_kv, qkv_dim, qkv_in, eps) = (
             self.cfg.num_attention_heads as i32,
             self.cfg.num_key_value_heads as i32,
-        );
-        let (q_dim, qkv_dim, qkv_in) = (
-            self.cfg.q_dim() as i32,
             self.cfg.qkv_dim() as i32,
             self.cfg.effective_qkv_in_dim() as i32,
+            self.cfg.rms_norm_eps,
         );
-        let eps = self.cfg.rms_norm_eps;
 
-        let emb_bytes = stage_embed_rows(
+        self.kv.ensure_tokens(list, pos_start + m)?;
+        stage_embed_to_dev(
             embed_mmap,
             self.cfg.vocab_size,
             hidden as usize,
             tokens,
             &mut self.h_embed_stage,
-        )?;
-        self.kv.ensure_tokens(list, pos_start + m)?;
-        self.d_eagle_emb.copy_h2d(
             &mut self.ws_arena,
             list,
-            &self.h_embed_stage,
-            0,
-            emb_bytes,
-            None,
-            &[],
+            self.d_eagle_emb,
         )?;
-
         eagle3_dual_rmsnorm_concat(
             catalog,
             list,
             self.d_eagle_emb.addr,
             self.d_eagle_h_state.addr,
-            self.attn_norm.addr,
-            self.hidden_norm.addr,
+            self.w.attn_norm.addr,
+            self.w.hidden_norm.addr,
             self.d_eagle_qkv_in.addr,
             Some(self.d_residual.addr),
             m_i32,
@@ -621,8 +394,8 @@ impl Eagle3Drafter {
         xedeek_l0::W4a16Kernels::new(catalog).w4a16_linear(
             list,
             self.d_eagle_qkv_in.addr,
-            self.qkv_w.addr,
-            self.qkv_s.addr,
+            self.w.qkv.w.addr,
+            self.w.qkv.s.addr,
             self.d_qkv.addr,
             m_i32,
             qkv_dim,
@@ -634,19 +407,25 @@ impl Eagle3Drafter {
 
         let kv_l = self.kv.layer(0)?;
         let (pt_addr, is_q4) = (self.kv.page_table_addr(), self.kv.is_q4());
-        fused_qknorm_rope_kvwrite(
-            catalog,
-            list,
-            self.d_qkv.addr,
-            self.q_norm.opt_addr(),
-            self.k_norm.opt_addr(),
-            self.d_rope_cos.device_addr(),
-            self.d_rope_sin.device_addr(),
-            self.d_q_rot.addr,
+        let (kp, ks, vp, vs) = (
             kv_l.k_pages_addr(),
             kv_l.k_scales_addr(),
             kv_l.v_pages_addr(),
             kv_l.v_scales_addr(),
+        );
+        fused_qknorm_rope_kvwrite(
+            catalog,
+            list,
+            self.d_qkv.addr,
+            self.w.q_norm.opt_addr(),
+            self.w.k_norm.opt_addr(),
+            self.d_rope_cos.device_addr(),
+            self.d_rope_sin.device_addr(),
+            self.d_q_rot.addr,
+            kp,
+            ks,
+            vp,
+            vs,
             pt_addr,
             m_i32,
             pos_start as i32,
@@ -656,14 +435,15 @@ impl Eagle3Drafter {
             eps,
             is_q4,
         )?;
+        let attn = AttnKernels::new(catalog);
         if m <= 8 {
-            xedeek_l0::AttnKernels::new(catalog).gqa_flash_decoding(
+            attn.gqa_flash_decoding(
                 list,
                 self.d_q_rot.addr,
-                kv_l.k_pages_addr(),
-                kv_l.k_scales_addr(),
-                kv_l.v_pages_addr(),
-                kv_l.v_scales_addr(),
+                kp,
+                ks,
+                vp,
+                vs,
                 pt_addr,
                 self.d_attn_out.addr,
                 m_i32,
@@ -677,13 +457,13 @@ impl Eagle3Drafter {
                 &[],
             )?;
         } else {
-            xedeek_l0::AttnKernels::new(catalog).gqa_xmx_prefill_128(
+            attn.gqa_xmx_prefill_128(
                 list,
                 self.d_q_rot.addr,
-                kv_l.k_pages_addr(),
-                kv_l.k_scales_addr(),
-                kv_l.v_pages_addr(),
-                kv_l.v_scales_addr(),
+                kp,
+                ks,
+                vp,
+                vs,
                 pt_addr,
                 self.d_attn_out.addr,
                 m_i32,
@@ -695,23 +475,19 @@ impl Eagle3Drafter {
                 &[],
             )?;
         }
-        xedeek_l0::W4a16Kernels::new(catalog).w4a16_linear(
+        self.w.o_proj.linear_f16_residual(
+            catalog,
             list,
             self.d_attn_out.addr,
-            self.o_w.addr,
-            self.o_s.addr,
             self.d_residual.addr,
             m_i32,
-            hidden,
-            q_dim,
             Some(self.d_residual.addr),
-            None,
-            &[],
         )?;
-        xedeek_l0::MiscKernels::new(catalog).rmsnorm(
+        let misc = MiscKernels::new(catalog);
+        misc.rmsnorm(
             list,
             self.d_residual.addr,
-            self.mlp_norm.addr,
+            self.w.mlp_norm.addr,
             self.d_norm.addr,
             m_i32,
             hidden,
@@ -719,59 +495,32 @@ impl Eagle3Drafter {
             None,
             &[],
         )?;
-        fused_w4a16_gate_up_silu(
-            catalog,
-            list,
-            self.d_norm.addr,
-            self.gate_up_w.addr,
-            self.gate_up_s.addr,
-            self.d_mlp_mid.addr,
-            m_i32,
-            inter,
-            hidden,
-        )?;
-
-        if m == 1 && save_h_state {
-            xedeek_l0::W4a16Kernels::new(catalog).w4a16_linear(
+        let final_src = if m == 1 && save_h_state {
+            self.w.mlp.dispatch_from_norm(
+                catalog,
                 list,
+                self.d_norm.addr,
                 self.d_mlp_mid.addr,
-                self.down_w.addr,
-                self.down_s.addr,
+                self.d_residual.addr,
                 self.d_eagle_h_state.addr,
+                None,
                 1,
                 hidden,
                 inter,
-                Some(self.d_residual.addr),
-                None,
-                &[],
             )?;
-            if !run_lm_head {
-                return Ok(());
-            }
-            xedeek_l0::MiscKernels::new(catalog).rmsnorm(
-                list,
-                self.d_eagle_h_state.addr,
-                self.d_final_norm.addr,
-                self.d_norm.addr,
-                1,
-                hidden,
-                eps,
-                None,
-                &[],
-            )?;
+            self.d_eagle_h_state.addr
         } else {
-            xedeek_l0::W4a16Kernels::new(catalog).w4a16_linear(
+            self.w.mlp.dispatch_from_norm(
+                catalog,
                 list,
+                self.d_norm.addr,
                 self.d_mlp_mid.addr,
-                self.down_w.addr,
-                self.down_s.addr,
                 self.d_residual.addr,
+                self.d_residual.addr,
+                None,
                 m_i32,
                 hidden,
                 inter,
-                Some(self.d_residual.addr),
-                None,
-                &[],
             )?;
             let last_row = self
                 .d_residual
@@ -789,13 +538,13 @@ impl Eagle3Drafter {
                     0,
                 )?;
             }
-            if !run_lm_head {
-                return Ok(());
-            }
-            xedeek_l0::MiscKernels::new(catalog).rmsnorm(
+            last_row
+        };
+        if run_lm_head {
+            misc.rmsnorm(
                 list,
-                last_row,
-                self.d_final_norm.addr,
+                final_src,
+                self.w.final_norm.addr,
                 self.d_norm.addr,
                 1,
                 hidden,

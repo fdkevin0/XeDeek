@@ -1,42 +1,43 @@
-//! Host-RAM L2 prefix cache for `Qwen3.8-27B` hybrid GDN + Full-Attn (`48` GDN recurrent/conv
-//! layers + `16` Full-Attn paged KV layers), backed by [`crate::kv::RadixPrefixIndex`].
+//! Generic byte-budgeted host-RAM radix L2 prefix snapshot cache, chunked D2H/H2D
+//! staging helpers, and shared L1/paged-KV prefix restore helpers.
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
-use xedeek_l0::{DeviceBuffer, ImmediateList, PinnedHostBuffer};
+use xedeek_l0::{DeviceArena, DeviceBuffer, ImmediateList, PinnedHostBuffer};
 
+use crate::causal_target::{DevSlice, PrefixRestore};
+use crate::kv::paged::PagedKvDevice;
 use crate::kv::{RadixPrefixIndex, KV_PAGE_TOKENS, MIN_EXACT_PREFIX_LEN};
 use crate::EngineError;
 
-/// Cap on the reusable pinned staging buffer for L2 D2H/H2D transfers (`16 MiB`).
-pub(crate) const QWEN38_L2_STAGE_CAP_BYTES: usize = 16 * 1024 * 1024;
+/// Reusable pinned staging cap for L2 D2H/H2D transfers (`16 MiB`).
+pub(crate) const L2_STAGE_CAP_BYTES: usize = 16 * 1024 * 1024;
 
-/// Host-RAM snapshot of `Qwen3.8-27B` Full-Attn KV pages and GDN conv/recurrent state at an
-/// exact prefix token boundary.
-#[derive(Debug, Clone)]
-pub(crate) struct Qwen38L2Snapshot {
-    pub(crate) tokens: Vec<i32>,
-    pub(crate) kv_pages: Vec<u8>,
-    pub(crate) gdn_conv: Vec<u8>,
-    pub(crate) gdn_rec: Vec<u8>,
-    pub(crate) exact_next_token: Option<i32>,
-    pub(crate) lru_tick: u64,
+/// Host-RAM prefix checkpoint stored inside [`RadixSnapshotCache`].
+pub(crate) trait L2Snapshot: Clone {
+    /// Exact token sequence represented by this snapshot.
+    fn tokens(&self) -> &[i32];
+    /// Total heap byte footprint charged against the cache budget.
+    fn byte_size(&self) -> usize;
+    /// Optional greedy next token at the exact prompt boundary.
+    fn exact_next_token(&self) -> Option<i32>;
+    /// Updates the stored greedy next token.
+    fn set_exact_next_token(&mut self, tok: Option<i32>);
+    /// Monotonic LRU clock value.
+    fn lru_tick(&self) -> u64;
+    /// Updates the monotonic LRU clock value.
+    fn set_lru_tick(&mut self, tick: u64);
 }
 
-impl Qwen38L2Snapshot {
-    #[must_use]
-    pub(crate) fn byte_size(&self) -> usize {
-        self.kv_pages.len() + self.gdn_conv.len() + self.gdn_rec.len() + self.tokens.len() * 4
-    }
-}
-
-/// Byte-budgeted host-RAM radix L2 prefix cache for [`super::Qwen38DenseRunner`].
-pub(crate) struct Qwen38L2Cache {
+/// Byte-budgeted host-RAM radix L2 prefix cache shared across hybrid-state runners
+/// (`Qwen3.8-27B` GDN+Full-Attn, `GLM-4.7-Flash` / `DeepSeek-V3` MLA).
+pub(crate) struct RadixSnapshotCache<S: L2Snapshot> {
     max_bytes: usize,
     used_bytes: usize,
     radix: Option<RadixPrefixIndex>,
-    entries: HashMap<u64, Arc<Qwen38L2Snapshot>>,
+    entries: HashMap<u64, Arc<S>>,
     page_entries: HashMap<usize, Vec<u64>>,
     page_hashes: HashMap<usize, u64>,
     short_entries: Vec<u64>,
@@ -45,14 +46,14 @@ pub(crate) struct Qwen38L2Cache {
     hits: u64,
 }
 
-impl Qwen38L2Cache {
+impl<S: L2Snapshot> RadixSnapshotCache<S> {
     pub(crate) fn new(l2_cache_mb: usize) -> Result<Self, EngineError> {
         let max_bytes = l2_cache_mb.saturating_mul(1024 * 1024);
         let radix = if max_bytes > 0 {
             let max_pages = (l2_cache_mb * 16).clamp(512, 65_536);
             Some(
                 RadixPrefixIndex::new(max_pages)
-                    .map_err(|e| EngineError::Runtime(format!("qwen38 L2 radix init: {e}")))?,
+                    .map_err(|e| EngineError::Runtime(format!("L2 radix init: {e}")))?,
             )
         } else {
             None
@@ -81,24 +82,6 @@ impl Qwen38L2Cache {
         self.max_bytes
     }
 
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn used_bytes(&self) -> usize {
-        self.used_bytes
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn hits(&self) -> u64 {
-        self.hits
-    }
-
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.page_entries.clear();
@@ -123,12 +106,12 @@ impl Qwen38L2Cache {
             if let Some(existing) = self
                 .entries
                 .get(&id)
-                .filter(|s| s.exact_next_token.is_none())
+                .filter(|s| s.exact_next_token().is_none())
             {
                 self.clock += 1;
                 let mut updated = (**existing).clone();
-                updated.exact_next_token = Some(tok);
-                updated.lru_tick = self.clock;
+                updated.set_exact_next_token(Some(tok));
+                updated.set_lru_tick(self.clock);
                 self.entries.insert(id, Arc::new(updated));
                 return true;
             }
@@ -138,33 +121,34 @@ impl Qwen38L2Cache {
     }
 
     /// Returns `true` when storing a checkpoint of `tokens` (`snap_bytes`) would force evicting
-    /// a cached prefix boundary within `<= KV_PAGE_TOKENS` of `tokens.len()` (e.g. a Turn-1
-    /// full prompt with `<think>\n` tail evicting its own reusable `turn_prefix_len` boundary
-    /// under a tight single-snapshot L2 budget).
+    /// a cached prefix boundary within `<= KV_PAGE_TOKENS` of `tokens.len()`.
     #[must_use]
     pub(crate) fn should_skip_for_nearby_prefix(&self, tokens: &[i32], snap_bytes: usize) -> bool {
         if self.used_bytes.saturating_add(snap_bytes) <= self.max_bytes {
             return false;
         }
         self.entries.values().any(|existing| {
-            let elen = existing.tokens.len();
+            let etoks = existing.tokens();
+            let elen = etoks.len();
             elen < tokens.len()
                 && tokens.len() - elen <= KV_PAGE_TOKENS
-                && tokens.starts_with(&existing.tokens)
+                && tokens.starts_with(etoks)
         })
     }
 
     /// Inserts `snap` into the L2 radix store, evicting LRU entries as needed.
-    pub(crate) fn insert(&mut self, mut snap: Qwen38L2Snapshot) -> bool {
+    pub(crate) fn insert(&mut self, mut snap: S) -> bool {
         let bytes = snap.byte_size();
-        if self.max_bytes == 0 || snap.tokens.len() < MIN_EXACT_PREFIX_LEN || bytes > self.max_bytes
+        if self.max_bytes == 0
+            || snap.tokens().len() < MIN_EXACT_PREFIX_LEN
+            || bytes > self.max_bytes
         {
             return false;
         }
-        if self.touch_if_exact(&snap.tokens, snap.exact_next_token) {
+        if self.touch_if_exact(snap.tokens(), snap.exact_next_token()) {
             return true;
         }
-        if self.should_skip_for_nearby_prefix(&snap.tokens, bytes) {
+        if self.should_skip_for_nearby_prefix(snap.tokens(), bytes) {
             return false;
         }
         while self.used_bytes.saturating_add(bytes) > self.max_bytes && !self.entries.is_empty() {
@@ -174,17 +158,17 @@ impl Qwen38L2Cache {
             return false;
         }
         self.clock += 1;
-        snap.lru_tick = self.clock;
+        snap.set_lru_tick(self.clock);
         let id = self.next_id;
         self.next_id += 1;
 
-        if snap.tokens.len() >= KV_PAGE_TOKENS {
+        if snap.tokens().len() >= KV_PAGE_TOKENS {
             let Some(radix) = self.radix.as_mut() else {
                 return false;
             };
             let mut parent_h = 0u64;
             let mut last_page = None;
-            for block in snap.tokens.as_chunks::<KV_PAGE_TOKENS>().0 {
+            for block in snap.tokens().as_chunks::<KV_PAGE_TOKENS>().0 {
                 let Ok(ins) = radix.insert_block(parent_h, block) else {
                     return false;
                 };
@@ -209,15 +193,13 @@ impl Qwen38L2Cache {
         true
     }
 
-    /// Finds the longest cached snapshot up to `max_restore_tokens` that matches `prompt_ids`
-    /// as a prefix. Exact-length matches (`len == prompt_ids.len()`) are only returned when
-    /// `!need_logits` and the snapshot carries `exact_next_token`.
+    /// Finds the longest cached snapshot up to `max_restore_tokens` matching `prompt_ids`.
     pub(crate) fn match_longest(
         &mut self,
         prompt_ids: &[i32],
         max_restore_tokens: usize,
         need_logits: bool,
-    ) -> Option<Arc<Qwen38L2Snapshot>> {
+    ) -> Option<Arc<S>> {
         let cap = max_restore_tokens.min(prompt_ids.len());
         let max_len = if need_logits {
             cap.min(prompt_ids.len().saturating_sub(1))
@@ -227,17 +209,18 @@ impl Qwen38L2Cache {
         if max_len < MIN_EXACT_PREFIX_LEN || self.entries.is_empty() {
             return None;
         }
-        let is_usable = |s: &Qwen38L2Snapshot| -> bool {
-            let elen = s.tokens.len();
-            if elen > max_len || !prompt_ids.starts_with(&s.tokens) {
+        let is_usable = |s: &S| -> bool {
+            let etoks = s.tokens();
+            let elen = etoks.len();
+            if elen > max_len || !prompt_ids.starts_with(etoks) {
                 return false;
             }
-            if elen == prompt_ids.len() && (need_logits || s.exact_next_token.is_none()) {
+            if elen == prompt_ids.len() && (need_logits || s.exact_next_token().is_none()) {
                 return false;
             }
             true
         };
-        let mut best: Option<(u64, Arc<Qwen38L2Snapshot>)> = None;
+        let mut best: Option<(u64, Arc<S>)> = None;
         if let Some(radix) = self.radix.as_mut() {
             let matched = radix.match_prefix(&prompt_ids[..max_len]);
             for &page_id in matched.l2_page_ids.iter().rev() {
@@ -246,7 +229,7 @@ impl Qwen38L2Cache {
                         if let Some(snap) = self.entries.get(&id).filter(|s| is_usable(s)) {
                             if best
                                 .as_ref()
-                                .is_none_or(|(_, b)| snap.tokens.len() > b.tokens.len())
+                                .is_none_or(|(_, b)| snap.tokens().len() > b.tokens().len())
                             {
                                 best = Some((id, Arc::clone(snap)));
                             }
@@ -263,7 +246,7 @@ impl Qwen38L2Cache {
                 if let Some(snap) = self.entries.get(&id).filter(|s| is_usable(s)) {
                     if best
                         .as_ref()
-                        .is_none_or(|(_, b)| snap.tokens.len() > b.tokens.len())
+                        .is_none_or(|(_, b)| snap.tokens().len() > b.tokens().len())
                     {
                         best = Some((id, Arc::clone(snap)));
                     }
@@ -288,12 +271,12 @@ impl Qwen38L2Cache {
                 .get(&last_page)?
                 .iter()
                 .copied()
-                .find(|id| self.entries.get(id).is_some_and(|s| s.tokens == tokens))
+                .find(|id| self.entries.get(id).is_some_and(|s| s.tokens() == tokens))
         } else {
             self.short_entries
                 .iter()
                 .copied()
-                .find(|id| self.entries.get(id).is_some_and(|s| s.tokens == tokens))
+                .find(|id| self.entries.get(id).is_some_and(|s| s.tokens() == tokens))
         }
     }
 
@@ -301,13 +284,13 @@ impl Qwen38L2Cache {
         self.clock += 1;
         if let Some(existing) = self.entries.get(&id) {
             let mut updated = (**existing).clone();
-            updated.lru_tick = self.clock;
+            updated.set_lru_tick(self.clock);
             self.entries.insert(id, Arc::new(updated));
         }
     }
 
     fn evict_oldest(&mut self) {
-        let Some((&victim_id, _)) = self.entries.iter().min_by_key(|(_, s)| s.lru_tick) else {
+        let Some((&victim_id, _)) = self.entries.iter().min_by_key(|(_, s)| s.lru_tick()) else {
             return;
         };
         if let Some(victim) = self.entries.remove(&victim_id) {
@@ -319,6 +302,49 @@ impl Qwen38L2Cache {
             });
         }
     }
+}
+
+/// Computes the longest common prefix length of `cached_tokens` and `prompt_ids`, capped below
+/// `prompt_ids.len()` so at least the final token is always evaluated for logits.
+#[must_use]
+pub(crate) fn l1_lcp_prefix_len(
+    cached_tokens: &[i32],
+    prompt_ids: &[i32],
+    max_restore_tokens: usize,
+) -> usize {
+    let cap = max_restore_tokens.min(prompt_ids.len().saturating_sub(1));
+    if cap == 0 || cached_tokens.is_empty() {
+        return 0;
+    }
+    cached_tokens
+        .iter()
+        .zip(prompt_ids.iter())
+        .take_while(|(a, b)| a == b)
+        .count()
+        .min(cap)
+}
+
+/// Restores matching 64-token L2 pages from `kv` into `slot`.
+pub(crate) fn restore_paged_kv_l2_slot(
+    kv: &mut PagedKvDevice,
+    list: &mut ImmediateList,
+    slot: usize,
+    prompt_ids: &[i32],
+    max_restore_tokens: usize,
+) -> Result<PrefixRestore, EngineError> {
+    let cap = max_restore_tokens.min(prompt_ids.len().saturating_sub(1));
+    let l2_ids = kv.match_l2_prefix(prompt_ids, cap);
+    if l2_ids.is_empty() {
+        return Ok(PrefixRestore::default());
+    }
+    let t0 = Instant::now();
+    let cached_tokens = kv.restore_l2_pages_slot(slot, list, &l2_ids)?;
+    Ok(PrefixRestore {
+        cache_tier: 2,
+        cached_tokens,
+        restore_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        exact_next_token: None,
+    })
 }
 
 /// Copies a full [`DeviceBuffer`] to host RAM in `stage.len()`-bounded chunks.
@@ -350,7 +376,7 @@ pub(crate) fn copy_host_to_dev_chunked(
 ) -> Result<(), EngineError> {
     if dst.len() != src.len() {
         return Err(EngineError::Runtime(format!(
-            "qwen38 L2 state restore size mismatch: host={} device={}",
+            "L2 state restore size mismatch: host={} device={}",
             src.len(),
             dst.len()
         )));
@@ -368,76 +394,136 @@ pub(crate) fn copy_host_to_dev_chunked(
     Ok(())
 }
 
+/// Copies `slice[0..total_bytes]` from a [`DeviceArena`] to `dst` using chunked pinned staging.
+pub(crate) fn copy_dev_slice_d2h_chunked(
+    arena: &DeviceArena,
+    list: &mut ImmediateList,
+    slice: DevSlice,
+    total_bytes: usize,
+    stage: &mut PinnedHostBuffer,
+    dst: &mut Vec<u8>,
+) -> Result<(), EngineError> {
+    let cap = stage.as_bytes().len().max(1);
+    let mut off = 0usize;
+    while off < total_bytes {
+        let n = (total_bytes - off).min(cap);
+        slice
+            .offset_bytes(off)
+            .copy_d2h(arena, list, stage, 0, n, None, &[])?;
+        list.synchronize()?;
+        dst.extend_from_slice(&stage.as_bytes()[..n]);
+        off += n;
+    }
+    Ok(())
+}
+
+/// Copies `src` into `slice` inside a [`DeviceArena`] using chunked pinned staging.
+pub(crate) fn copy_dev_slice_h2d_chunked(
+    arena: &mut DeviceArena,
+    list: &mut ImmediateList,
+    slice: DevSlice,
+    src: &[u8],
+    stage: &mut PinnedHostBuffer,
+) -> Result<(), EngineError> {
+    let cap = stage.as_bytes().len().max(1);
+    let mut off = 0usize;
+    while off < src.len() {
+        let n = (src.len() - off).min(cap);
+        stage.as_bytes_mut()[..n].copy_from_slice(&src[off..off + n]);
+        slice
+            .offset_bytes(off)
+            .copy_h2d(arena, list, stage, 0, n, None, &[])?;
+        list.synchronize()?;
+        off += n;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn mk_snap(
+    #[derive(Debug, Clone)]
+    struct TestSnap {
         tokens: Vec<i32>,
-        payload_bytes: usize,
-        tag: u8,
+        payload: Vec<u8>,
         exact_next_token: Option<i32>,
-    ) -> Qwen38L2Snapshot {
-        Qwen38L2Snapshot {
+        lru_tick: u64,
+    }
+
+    impl L2Snapshot for TestSnap {
+        fn tokens(&self) -> &[i32] {
+            &self.tokens
+        }
+        fn byte_size(&self) -> usize {
+            self.payload.len() + self.tokens.len() * 4
+        }
+        fn exact_next_token(&self) -> Option<i32> {
+            self.exact_next_token
+        }
+        fn set_exact_next_token(&mut self, tok: Option<i32>) {
+            self.exact_next_token = tok;
+        }
+        fn lru_tick(&self) -> u64 {
+            self.lru_tick
+        }
+        fn set_lru_tick(&mut self, tick: u64) {
+            self.lru_tick = tick;
+        }
+    }
+
+    fn mk_snap(tokens: Vec<i32>, payload_bytes: usize, tag: u8, exact: Option<i32>) -> TestSnap {
+        TestSnap {
             tokens,
-            kv_pages: vec![tag; payload_bytes / 2],
-            gdn_conv: vec![tag.wrapping_add(1); payload_bytes / 4],
-            gdn_rec: vec![tag.wrapping_add(2); payload_bytes / 4],
-            exact_next_token,
+            payload: vec![tag; payload_bytes],
+            exact_next_token: exact,
             lru_tick: 0,
         }
     }
 
     #[test]
     fn radix_prefix_match_restores_non_page_aligned_turn_boundary() {
-        let mut cache = Qwen38L2Cache::new(4).expect("init 4 MiB cache");
+        let mut cache = RadixSnapshotCache::new(4).expect("init 4 MiB cache");
         assert!(cache.enabled());
 
-        // Multi-turn Turn-1 prompt (150 tokens) with a turn boundary at 142 (non-64-aligned)
-        // and a system boundary at 32 (< 64 short entry).
         let sys_32: Vec<i32> = (100..132).collect();
         let turn_142: Vec<i32> = (100..242).collect();
         let mut full_150 = turn_142.clone();
-        full_150.extend(900..908); // e.g. `<|im_start|>assistant\n<think>\n`
+        full_150.extend(900..908);
 
         assert!(cache.insert(mk_snap(sys_32.clone(), 16 * 1024, 1, None)));
         assert!(cache.insert(mk_snap(turn_142.clone(), 64 * 1024, 2, None)));
         assert!(cache.insert(mk_snap(full_150.clone(), 64 * 1024, 3, Some(42))));
-        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.entries.len(), 3);
 
-        // Turn-2 shares `turn_142` then diverges at token 142 (no `<think>\n`).
         let mut turn2 = turn_142.clone();
         turn2.extend(500..540);
         let hit = cache
             .match_longest(&turn2, turn2.len(), false)
             .expect("should hit turn_142 boundary");
         assert_eq!(hit.tokens, turn_142);
-        assert_eq!(hit.kv_pages[0], 2);
-        assert_eq!(cache.hits(), 1);
+        assert_eq!(hit.payload[0], 2);
+        assert_eq!(cache.hits, 1);
 
-        // Exact greedy repeat hits `full_150` with `exact_next_token = Some(42)`.
         let exact_hit = cache
             .match_longest(&full_150, full_150.len(), false)
             .expect("should hit exact full_150");
         assert_eq!(exact_hit.tokens, full_150);
         assert_eq!(exact_hit.exact_next_token, Some(42));
 
-        // Non-greedy (`need_logits=true`) skips exact `full_150` and falls back to `turn_142`.
         let logits_hit = cache
             .match_longest(&full_150, full_150.len(), true)
             .expect("falls back to turn_142 when logits needed");
         assert_eq!(logits_hit.tokens, turn_142);
 
-        // Unrelated user prompt sharing only `sys_32` hits the short system boundary.
         let mut other_user = sys_32.clone();
         other_user.extend(700..740);
         let sys_hit = cache
             .match_longest(&other_user, other_user.len(), false)
             .expect("should hit sys_32 short entry");
         assert_eq!(sys_hit.tokens, sys_32);
-        assert_eq!(cache.hits(), 4);
+        assert_eq!(cache.hits, 4);
 
-        // Exact-prompt match without `exact_next_token` falls back to strictly shorter prefix.
         let cap_hit = cache
             .match_longest(&turn_142, turn_142.len(), false)
             .expect("falls back to sys_32 when exact entry has no next_token");
@@ -446,17 +532,15 @@ mod tests {
 
     #[test]
     fn tight_budget_preserves_nearby_turn_boundary_over_tail_eviction() {
-        // 1 MiB budget: fits one ~768 KiB snapshot, not two.
-        let mut cache = Qwen38L2Cache::new(1).expect("init 1 MiB cache");
+        let mut cache = RadixSnapshotCache::new(1).expect("init 1 MiB cache");
         let turn_142: Vec<i32> = (1..143).collect();
         let mut full_148 = turn_142.clone();
         full_148.extend(900..906);
 
         assert!(cache.insert(mk_snap(turn_142.clone(), 768 * 1024, 7, None)));
-        // Inserting `full_148` would evict `turn_142` (only 6 tokens shorter), so it is skipped.
         assert!(!cache.insert(mk_snap(full_148, 768 * 1024, 8, Some(99))));
-        assert_eq!(cache.len(), 1);
-        assert!(cache.used_bytes() <= cache.max_bytes());
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.used_bytes <= cache.max_bytes());
 
         let mut turn2 = turn_142.clone();
         turn2.extend(500..520);
@@ -466,29 +550,25 @@ mod tests {
         assert_eq!(hit.tokens, turn_142);
 
         cache.clear();
-        assert_eq!(cache.len(), 0);
-        assert_eq!(cache.used_bytes(), 0);
+        assert_eq!(cache.entries.len(), 0);
+        assert_eq!(cache.used_bytes, 0);
     }
 
     #[test]
     fn dflash2_fast_end_checkpoint_hits_on_turn2_even_with_sys_prefix() {
-        let mut cache = Qwen38L2Cache::new(16).expect("init 16 MiB cache");
+        let mut cache = RadixSnapshotCache::new(16).expect("init 16 MiB cache");
         let sys_26: Vec<i32> = (10..36).collect();
         let fast_end_192: Vec<i32> = (10..202).collect();
         let full_256: Vec<i32> = (10..266).collect();
 
-        // Turn-1 saves sys_prefix (26), fast_end (len - 64 = 192), and full prompt (256).
         assert!(cache.insert(mk_snap(sys_26, 64 * 1024, 1, None)));
         assert!(cache.insert(mk_snap(fast_end_192.clone(), 512 * 1024, 2, None)));
         assert!(cache.insert(mk_snap(full_256, 512 * 1024, 3, Some(77))));
 
-        // Turn-2 (300 tokens) queries with DFlash2's `max_restore = len - 64 = 236`:
-        // must hit `fast_end_192` instead of falling back to `sys_26`.
         let mut turn2 = fast_end_192.clone();
         turn2.extend(500..608);
-        let max_restore = turn2.len() - 64;
         let hit = cache
-            .match_longest(&turn2, max_restore, false)
+            .match_longest(&turn2, turn2.len() - 64, false)
             .expect("should hit fast_end_192");
         assert_eq!(hit.tokens, fast_end_192);
     }

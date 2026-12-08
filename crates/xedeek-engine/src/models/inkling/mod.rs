@@ -6,7 +6,6 @@ pub(crate) mod kernels;
 pub(crate) mod kernels_dspark;
 pub(crate) mod loader;
 pub(crate) mod state;
-pub(crate) mod verify;
 
 use std::time::Instant;
 

@@ -2,7 +2,6 @@
 
 mod forward;
 mod loader;
-mod moe_exec;
 mod state;
 
 use std::path::Path;
@@ -13,9 +12,12 @@ use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::causal_actor::ManagedCausalEngine;
 use crate::causal_target::{CausalTarget, PrefixRestore};
+use crate::models::l2_cache::{
+    copy_dev_slice_d2h_chunked, copy_dev_slice_h2d_chunked, l1_lcp_prefix_len,
+};
 use crate::EngineError;
 
-use state::{copy_dev_slice_d2h_chunked, copy_dev_slice_h2d_chunked, MlaL2Snapshot, MlaMoeState};
+use state::{MlaL2Snapshot, MlaMoeState};
 pub use state::{
     MlaLoadOptions, MLA_KV_BYTES_PER_TOK_LAYER, MLA_KV_GROUPS, MLA_KV_LORA_RANK, MLA_ROPE_DIM,
 };
@@ -47,19 +49,19 @@ impl MlaMoeTarget {
 
     /// Number of VRAM-pinned hot experts per MoE layer.
     #[must_use]
-    pub const fn hot_cap(&self) -> usize {
-        self.state.hot_cap
+    pub fn hot_cap(&self) -> usize {
+        self.state.moe_exec.runtime_meta().0
     }
 }
 
 impl CausalTarget for MlaMoeTarget {
     fn runtime_info(&self) -> ModelRuntimeInfo {
         let st = &self.state;
-        let moe_quant = format!("{:?}/{:?}", st.gu_quant, st.dn_quant).to_ascii_lowercase();
+        let (hot_cap, _, moe_quant) = st.moe_exec.runtime_meta();
         ModelRuntimeInfo {
             model_name: st.model_name.clone(),
             max_ctx: st.max_ctx as i32,
-            hot_cap: st.hot_cap as i32,
+            hot_cap: hot_cap as i32,
             num_experts: st.cfg.num_experts as i32,
             moe_quant,
             vram_used_bytes: st.vram_used_bytes,
@@ -73,13 +75,13 @@ impl CausalTarget for MlaMoeTarget {
     }
 
     fn enter_idle(&mut self) -> Result<(), EngineError> {
-        moe_exec::flush_pending_mla_promotions(&mut self.state)?;
+        self.state.moe_exec.flush_and_save(None)?;
         self.state.runtime.enter_idle()?;
         Ok(())
     }
 
     fn reset_state(&mut self) -> Result<(), EngineError> {
-        moe_exec::flush_pending_mla_promotions(&mut self.state)?;
+        self.state.moe_exec.flush_and_save(None)?;
         self.state.cached_tokens.clear();
         Ok(())
     }
@@ -91,24 +93,15 @@ impl CausalTarget for MlaMoeTarget {
         need_logits: bool,
     ) -> Result<PrefixRestore, EngineError> {
         let st = &mut self.state;
-        let cap = max_restore_tokens.min(prompt_ids.len().saturating_sub(1));
-        if cap > 0 && !st.cached_tokens.is_empty() {
-            let lcp = st
-                .cached_tokens
-                .iter()
-                .zip(prompt_ids.iter())
-                .take_while(|(a, b)| a == b)
-                .count()
-                .min(cap);
-            if lcp > 0 {
-                st.cached_tokens.truncate(lcp);
-                return Ok(PrefixRestore {
-                    cache_tier: 1,
-                    cached_tokens: lcp,
-                    restore_ms: 0.0,
-                    exact_next_token: None,
-                });
-            }
+        let lcp = l1_lcp_prefix_len(&st.cached_tokens, prompt_ids, max_restore_tokens);
+        if lcp > 0 {
+            st.cached_tokens.truncate(lcp);
+            return Ok(PrefixRestore {
+                cache_tier: 1,
+                cached_tokens: lcp,
+                restore_ms: 0.0,
+                exact_next_token: None,
+            });
         }
 
         if let Some(snap) = st
@@ -117,30 +110,32 @@ impl CausalTarget for MlaMoeTarget {
         {
             let t0 = Instant::now();
             let n_tok = snap.tokens.len();
-            let c_i8_per_l = n_tok * MLA_KV_LORA_RANK;
-            let c_sc_per_l = n_tok * MLA_KV_GROUPS * 2;
-            let k_pe_per_l = n_tok * MLA_ROPE_DIM * 2;
+            let (c_i8_l, c_sc_l, k_pe_l) = (
+                n_tok * MLA_KV_LORA_RANK,
+                n_tok * MLA_KV_GROUPS * 2,
+                n_tok * MLA_ROPE_DIM * 2,
+            );
             let list = st.runtime.compute()?;
             for (l, lw) in st.layers.iter().enumerate() {
                 copy_dev_slice_h2d_chunked(
                     &mut st.kv_arena,
                     list,
                     lw.kv_c_i8,
-                    &snap.c_kv_i8[l * c_i8_per_l..(l + 1) * c_i8_per_l],
+                    &snap.c_kv_i8[l * c_i8_l..(l + 1) * c_i8_l],
                     &mut st.ws.h_l2_stage,
                 )?;
                 copy_dev_slice_h2d_chunked(
                     &mut st.kv_arena,
                     list,
                     lw.kv_c_sc,
-                    &snap.c_kv_sc[l * c_sc_per_l..(l + 1) * c_sc_per_l],
+                    &snap.c_kv_sc[l * c_sc_l..(l + 1) * c_sc_l],
                     &mut st.ws.h_l2_stage,
                 )?;
                 copy_dev_slice_h2d_chunked(
                     &mut st.kv_arena,
                     list,
                     lw.kv_k_pe,
-                    &snap.k_pe_f16[l * k_pe_per_l..(l + 1) * k_pe_per_l],
+                    &snap.k_pe_f16[l * k_pe_l..(l + 1) * k_pe_l],
                     &mut st.ws.h_l2_stage,
                 )?;
             }
@@ -166,8 +161,7 @@ impl CausalTarget for MlaMoeTarget {
         {
             return Ok(());
         }
-        let n_tok = prefix_tokens.len();
-        let n_layers = st.layers.len();
+        let (n_tok, n_layers) = (prefix_tokens.len(), st.layers.len());
         let mut c_kv_i8 = Vec::with_capacity(n_layers * n_tok * MLA_KV_LORA_RANK);
         let mut c_kv_sc = Vec::with_capacity(n_layers * n_tok * MLA_KV_GROUPS * 2);
         let mut k_pe_f16 = Vec::with_capacity(n_layers * n_tok * MLA_ROPE_DIM * 2);
@@ -246,7 +240,6 @@ pub type MlaMoeRunner = ManagedCausalEngine<MlaMoeTarget>;
 impl MlaMoeRunner {
     /// Loads a `ModelFamily::MlaMoe` HuggingFace Safetensors directory.
     pub fn load(hf_dir: impl AsRef<Path>, opts: &MlaLoadOptions) -> Result<Self, EngineError> {
-        let target = MlaMoeTarget::load(hf_dir.as_ref(), opts)?;
-        Ok(Self::new(target))
+        Ok(Self::new(MlaMoeTarget::load(hf_dir.as_ref(), opts)?))
     }
 }

@@ -4,7 +4,8 @@ use xedeek_l0::{Gqa64SinkKernels, MiscKernels, MoeKernels, Mxfp4Kernels, W4a16Ke
 
 use crate::flash_next::moe_packs::{MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE};
 use crate::flash_next::prefill::moe::resident_prefill_max_groups;
-use crate::qwen3_dense::stage_embed_rows;
+use crate::models::causal::run_prefill_chunks;
+use crate::models::loader::stage_embed_to_dev;
 use crate::EngineError;
 
 use super::state::{GptOssTarget, GPT_OSS_SWIGLU_ALPHA};
@@ -18,32 +19,17 @@ impl GptOssTarget {
         compute_last: bool,
         want_logits: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        if tokens.is_empty() {
-            return Err(EngineError::Runtime(
-                "GptOssTarget::prefill_tokens requires non-empty tokens".into(),
-            ));
-        }
-        if pos_start + tokens.len() > self.max_ctx {
-            return Err(EngineError::Runtime(format!(
-                "sequence length {} exceeds max_ctx={}",
-                pos_start + tokens.len(),
-                self.max_ctx
-            )));
-        }
-        let mut out = (0i32, None);
-        let mut offset = 0usize;
-        while offset < tokens.len() {
-            let chunk_len = (tokens.len() - offset).min(self.prefill_chunk_m);
-            let is_last = offset + chunk_len == tokens.len();
-            out = self.forward_chunk(
-                &tokens[offset..offset + chunk_len],
-                pos_start + offset,
-                compute_last && is_last,
-                want_logits && is_last,
-            )?;
-            offset += chunk_len;
-        }
-        Ok(out)
+        let (max_ctx, chunk_m) = (self.max_ctx, self.prefill_chunk_m);
+        run_prefill_chunks(
+            "GptOssTarget",
+            tokens,
+            pos_start,
+            max_ctx,
+            chunk_m,
+            compute_last,
+            want_logits,
+            |chunk, pos, comp_last, logits| self.forward_chunk(chunk, pos, comp_last, logits),
+        )
     }
 
     /// Executes one contiguous token chunk (`1 <= tokens.len() <= prefill_chunk_m`).
@@ -80,24 +66,17 @@ impl GptOssTarget {
         let needs_pad = self.pad_k > hidden;
         let m_i32 = m as i32;
 
-        // 1. Stage embedding rows on host -> H2D into `d_residual`.
-        let emb_bytes = stage_embed_rows(
-            &self.embed_tokens_f16,
-            self.cfg.vocab_size,
-            hidden,
-            tokens,
-            &mut self.ws.h_embed_stage,
-        )?;
         {
             let list = self.runtime.compute()?;
-            self.ws.d_residual.copy_h2d(
+            stage_embed_to_dev(
+                &self.embed_tokens_f16,
+                self.cfg.vocab_size,
+                hidden,
+                tokens,
+                &mut self.ws.h_embed_stage,
                 &mut self.ws_arena,
                 list,
-                &self.ws.h_embed_stage,
-                0,
-                emb_bytes,
-                None,
-                &[],
+                self.ws.d_residual,
             )?;
         }
 

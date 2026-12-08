@@ -1,27 +1,26 @@
-//! Direct HuggingFace Safetensors 2-pass weight loading, RoPE/KV allocation, and shared staging
-//! helpers for dense Qwen3 (`0.6B` / `8B` / `14B`, `head_dim == 128`).
+//! Direct HuggingFace Safetensors 2-pass weight loading and workspace allocation for dense Qwen3
+//! (`0.6B` / `8B` / `14B`, `head_dim == 128`).
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{ModelConfig, TensorDType};
-use xedeek_hf::{
-    inspect_hf_dir, load_fused_gate_up, load_fused_qkv, load_linear, load_norm_f32,
-    load_tensor_f16_bytes, loader_has_nvfp4, loader_has_prequant, probe_gate_up_dtype,
-    probe_linear_dtype, probe_qkv_dtype, SafetensorsLoader,
-};
+use xedeek_hf::{inspect_hf_dir, SafetensorsLoader};
 use xedeek_l0::{
     ArenaAlloc, DeviceArena, DeviceBuffer, KernelCatalog, KernelUnit, L0Context, L0Runtime,
     PinnedHostBuffer,
 };
 
 use crate::causal_target::{
-    qkv_scales_equal, upload_bytes_arena, upload_f32_arena, with_upload_ring, AuxCaptureBuf,
-    DenseNvfp4SeqBuf, DevSlice, MAX_VERIFY_M, ZERO_ALLOC,
+    with_upload_ring, AuxCaptureBuf, DenseNvfp4SeqBuf, DevSlice, MAX_VERIFY_M,
 };
 use crate::kv::paged::PagedKvDevice;
-use crate::lm_head::{LmHeadDevice, WeightQuant};
+use crate::lm_head::{LinearWeight, LmHeadDevice};
+use crate::models::loader::{
+    load_embed_and_lm_head, opt_slice, reserve_if, upload_rope_tables_buf, ArenaUploader,
+    DenseMlpAlloc, DenseMlpWeights, LinearAlloc, QkvWeight,
+};
 use crate::EngineError;
 
 const DENSE_HD: usize = 128;
@@ -56,75 +55,15 @@ impl Default for Qwen3DenseOptions {
     }
 }
 
-pub(crate) fn build_rope_tables(max_ctx: usize, rot_dim: usize, theta: f32) -> (Vec<u8>, Vec<u8>) {
-    let half = rot_dim / 2;
-    let theta_d = f64::from(theta);
-    let dim_d = rot_dim as f64;
-    let inv_freq: Vec<f64> = (0..half)
-        .map(|i| 1.0 / theta_d.powf((2.0 * (i as f64)) / dim_d))
-        .collect();
-    let (mut cos_b, mut sin_b) = (
-        Vec::with_capacity(max_ctx * half * 4),
-        Vec::with_capacity(max_ctx * half * 4),
-    );
-    for pos in 0..max_ctx {
-        let p = pos as f64;
-        for &f in &inv_freq {
-            let ang = p * f;
-            cos_b.extend_from_slice(&(ang.cos() as f32).to_le_bytes());
-            sin_b.extend_from_slice(&(ang.sin() as f32).to_le_bytes());
-        }
-    }
-    (cos_b, sin_b)
-}
-
-pub(crate) use crate::causal_target::upload_buf;
-
-pub(crate) fn stage_embed_rows(
-    embed_mmap: &[u8],
-    vocab_size: u32,
-    hidden: usize,
-    toks: &[i32],
-    stage: &mut PinnedHostBuffer,
-) -> Result<usize, EngineError> {
-    let row_b = hidden * 2;
-    let vmax = vocab_size.saturating_sub(1) as i32;
-    let dst = stage.as_bytes_mut();
-    for (ti, &tok) in toks.iter().enumerate() {
-        let off = (tok.clamp(0, vmax) as usize) * row_b;
-        let end = off + row_b;
-        if end > embed_mmap.len() {
-            return Err(EngineError::Runtime(
-                "embed_tokens slice out of bounds".into(),
-            ));
-        }
-        dst[ti * row_b..(ti + 1) * row_b].copy_from_slice(&embed_mmap[off..end]);
-    }
-    Ok(toks.len() * row_b)
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct DenseLayerWeights {
     pub(crate) attn_norm: DevSlice,
-    pub(crate) qkv_quant: WeightQuant,
-    pub(crate) qkv_w: DevSlice,
-    pub(crate) qkv_s: DevSlice,
-    pub(crate) qkv_gs: [f32; 3],
+    pub(crate) qkv: QkvWeight,
     pub(crate) q_norm: DevSlice,
     pub(crate) k_norm: DevSlice,
-    pub(crate) o_quant: WeightQuant,
-    pub(crate) o_w: DevSlice,
-    pub(crate) o_s: DevSlice,
-    pub(crate) o_gs: f32,
+    pub(crate) o_proj: LinearWeight,
     pub(crate) mlp_norm: DevSlice,
-    pub(crate) gate_up_quant: WeightQuant,
-    pub(crate) gate_up_w: DevSlice,
-    pub(crate) gate_up_s: DevSlice,
-    pub(crate) gate_up_gs: DevSlice,
-    pub(crate) down_quant: WeightQuant,
-    pub(crate) down_w: DevSlice,
-    pub(crate) down_s: DevSlice,
-    pub(crate) down_gs: f32,
+    pub(crate) mlp: DenseMlpWeights,
 }
 
 pub(crate) struct DenseWorkspace {
@@ -167,6 +106,16 @@ pub(crate) struct DenseLoaded {
     pub(crate) last_verify_m: usize,
 }
 
+struct LayerAllocs {
+    an: ArenaAlloc,
+    qkv: LinearAlloc,
+    qn: ArenaAlloc,
+    kn: ArenaAlloc,
+    o: LinearAlloc,
+    mn: ArenaAlloc,
+    mlp: DenseMlpAlloc,
+}
+
 impl DenseLoaded {
     pub(crate) fn load(hf_dir: &Path, opts: &Qwen3DenseOptions) -> Result<Self, EngineError> {
         let t0 = Instant::now();
@@ -187,10 +136,7 @@ impl DenseLoaded {
             && loader.has(&format!("{layer_prefix}0.self_attn.k_norm.weight"));
         cfg.has_qk_norm = has_qk_norm;
 
-        let max_ctx = opts
-            .max_ctx
-            .min(cfg.max_position_embeddings as usize)
-            .max(1);
+        let max_ctx = opts.max_ctx.clamp(1, cfg.max_position_embeddings as usize);
         let prefill_chunk_m = opts.prefill_chunk_m.clamp(1, 512);
 
         let ctx = L0Context::new()?;
@@ -208,30 +154,8 @@ impl DenseLoaded {
         )?;
         let list = runtime.compute()?;
 
-        let embed_key = loader
-            .find_first(&[
-                "model.embed_tokens.weight",
-                "model.language_model.embed_tokens.weight",
-            ])
-            .ok_or_else(|| {
-                EngineError::Runtime("missing model.embed_tokens.weight in HF directory".into())
-            })?;
-        let (_, embed_tokens_f16) = load_tensor_f16_bytes(&loader, embed_key)?;
-
-        let has_lm_head = loader.has("lm_head.weight")
-            || loader_has_nvfp4(&loader, "lm_head")
-            || loader_has_prequant(&loader, "lm_head");
-        let lm_prefix = if cfg.tie_word_embeddings || !has_lm_head {
-            embed_key
-                .strip_suffix(".weight")
-                .unwrap_or("model.embed_tokens")
-        } else {
-            "lm_head"
-        };
-        let lm_packed = load_linear(&loader, lm_prefix, manifest.lm_head_dtype, fp8_block)?;
-        let lm_head = LmHeadDevice::load_from_packed(&ctx, list, &lm_packed, MAX_VERIFY_M)?;
-        drop(lm_packed);
-
+        let (embed_tokens_f16, lm_head) =
+            load_embed_and_lm_head(&loader, &ctx, list, &manifest, &cfg, MAX_VERIFY_M)?;
         let max_slots = opts.max_batch_size.clamp(1, MAX_VERIFY_M);
         let kv = PagedKvDevice::from_qwen3_config_with_slots(
             &cfg,
@@ -253,82 +177,30 @@ impl DenseLoaded {
         // Pass 1: metadata-only dtype probing to reserve exact DeviceArena sizes upfront.
         let mut weight_arena = DeviceArena::new();
         let final_norm_a = weight_arena.reserve(hidden * 4)?;
-        struct LayerAllocs {
-            an: ArenaAlloc,
-            qkv_quant: WeightQuant,
-            qkv_w: ArenaAlloc,
-            qkv_s: ArenaAlloc,
-            qn: ArenaAlloc,
-            kn: ArenaAlloc,
-            o_quant: WeightQuant,
-            o_w: ArenaAlloc,
-            o_s: ArenaAlloc,
-            mn: ArenaAlloc,
-            gu_quant: WeightQuant,
-            gu_w: ArenaAlloc,
-            gu_s: ArenaAlloc,
-            gu_gs: ArenaAlloc,
-            dn_quant: WeightQuant,
-            dn_w: ArenaAlloc,
-            dn_s: ArenaAlloc,
-        }
         let mut la = Vec::with_capacity(n_layers);
         for l in 0..n_layers {
             let lp = format!("{layer_prefix}{l}");
-            let qkv_quant = WeightQuant::from_tensor_dtype(probe_qkv_dtype(
-                &loader,
-                &format!("{lp}.self_attn.q_proj"),
-                &format!("{lp}.self_attn.k_proj"),
-                &format!("{lp}.self_attn.v_proj"),
-                TensorDType::W4A16G128,
-            ))?;
-            let o_quant = WeightQuant::from_tensor_dtype(probe_linear_dtype(
-                &loader,
-                &format!("{lp}.self_attn.o_proj"),
-                TensorDType::W4A16G128,
-            ))?;
-            let gu_quant = WeightQuant::from_tensor_dtype(probe_gate_up_dtype(
-                &loader,
-                &format!("{lp}.mlp.gate_proj"),
-                &format!("{lp}.mlp.up_proj"),
-                TensorDType::W4A16G128,
-            ))?;
-            let dn_quant = WeightQuant::from_tensor_dtype(probe_linear_dtype(
-                &loader,
-                &format!("{lp}.mlp.down_proj"),
-                TensorDType::W4A16G128,
-            ))?;
-            let gu_gs = if gu_quant == WeightQuant::Nvfp4G16 {
-                weight_arena.reserve(8)?
-            } else {
-                ZERO_ALLOC
-            };
             la.push(LayerAllocs {
                 an: weight_arena.reserve(hidden * 4)?,
-                qkv_quant,
-                qkv_w: weight_arena.reserve(qkv_quant.qweight_bytes(qkv_dim, hidden))?,
-                qkv_s: weight_arena.reserve(qkv_quant.scale_bytes(qkv_dim, hidden))?,
-                qn: if has_qk_norm {
-                    weight_arena.reserve(DENSE_HD * 4)?
-                } else {
-                    ZERO_ALLOC
-                },
-                kn: if has_qk_norm {
-                    weight_arena.reserve(DENSE_HD * 4)?
-                } else {
-                    ZERO_ALLOC
-                },
-                o_quant,
-                o_w: weight_arena.reserve(o_quant.qweight_bytes(hidden, q_dim))?,
-                o_s: weight_arena.reserve(o_quant.scale_bytes(hidden, q_dim))?,
+                qkv: QkvWeight::reserve_probed(&mut weight_arena, &loader, &lp, qkv_dim, hidden)?,
+                qn: reserve_if(&mut weight_arena, has_qk_norm, DENSE_HD * 4)?,
+                kn: reserve_if(&mut weight_arena, has_qk_norm, DENSE_HD * 4)?,
+                o: LinearAlloc::reserve_probed(
+                    &mut weight_arena,
+                    &loader,
+                    &format!("{lp}.self_attn.o_proj"),
+                    TensorDType::W4A16G128,
+                    hidden,
+                    q_dim,
+                )?,
                 mn: weight_arena.reserve(hidden * 4)?,
-                gu_quant,
-                gu_w: weight_arena.reserve(gu_quant.qweight_bytes(2 * inter, hidden))?,
-                gu_s: weight_arena.reserve(gu_quant.scale_bytes(2 * inter, hidden))?,
-                gu_gs,
-                dn_quant,
-                dn_w: weight_arena.reserve(dn_quant.qweight_bytes(hidden, inter))?,
-                dn_s: weight_arena.reserve(dn_quant.scale_bytes(hidden, inter))?,
+                mlp: DenseMlpWeights::reserve_probed(
+                    &mut weight_arena,
+                    &loader,
+                    &lp,
+                    inter,
+                    hidden,
+                )?,
             });
         }
         weight_arena.materialize(&ctx)?;
@@ -339,135 +211,41 @@ impl DenseLoaded {
             .ok_or_else(|| {
                 EngineError::Runtime("missing model.norm.weight in HF directory".into())
             })?;
-        let final_norm = DevSlice::from_alloc(&weight_arena, final_norm_a)?;
         let mut layers = Vec::with_capacity(n_layers);
-        let mut need_qkv_planar = false;
-        let mut need_nvfp4_seq = false;
-        with_upload_ring(&ctx, list, |ring, list| {
-            let fn_vals = load_norm_f32(&loader, final_norm_key, false)?;
-            upload_f32_arena(&mut weight_arena, list, ring, final_norm, &fn_vals)?;
-            drop(fn_vals);
-
+        let (mut need_qkv_planar, mut need_nvfp4_seq) = (false, false);
+        let final_norm = with_upload_ring(&ctx, list, |ring, list| {
+            let mut up = ArenaUploader::new(&mut weight_arena, list, ring, &loader, fp8_block);
+            let final_norm = up.norm(final_norm_key, false, final_norm_a)?;
             for (l, a) in la.iter().enumerate() {
                 let lp = format!("{layer_prefix}{l}");
-
-                let attn_norm = DevSlice::from_alloc(&weight_arena, a.an)?;
-                let an_vals =
-                    load_norm_f32(&loader, &format!("{lp}.input_layernorm.weight"), false)?;
-                upload_f32_arena(&mut weight_arena, list, ring, attn_norm, &an_vals)?;
-
-                let qkv = load_fused_qkv(
-                    &loader,
-                    &format!("{lp}.self_attn.q_proj"),
-                    &format!("{lp}.self_attn.k_proj"),
-                    &format!("{lp}.self_attn.v_proj"),
-                    TensorDType::W4A16G128,
-                    fp8_block,
-                )?;
-                let qkv_w = DevSlice::from_alloc(&weight_arena, a.qkv_w)?;
-                let qkv_s = DevSlice::from_alloc(&weight_arena, a.qkv_s)?;
-                upload_bytes_arena(&mut weight_arena, list, ring, qkv_w, qkv.qweight_bytes())?;
-                upload_bytes_arena(&mut weight_arena, list, ring, qkv_s, qkv.scale_bytes())?;
-                let qkv_gs = qkv.qkv_global_scales();
-                if a.qkv_quant == WeightQuant::Nvfp4G16 && !qkv_scales_equal(qkv_gs) {
-                    need_qkv_planar = true;
-                }
-                drop(qkv);
-
-                let (q_norm, k_norm) = if has_qk_norm {
-                    let qn = DevSlice::from_alloc(&weight_arena, a.qn)?;
-                    let kn = DevSlice::from_alloc(&weight_arena, a.kn)?;
-                    let qn_v =
-                        load_norm_f32(&loader, &format!("{lp}.self_attn.q_norm.weight"), false)?;
-                    let kn_v =
-                        load_norm_f32(&loader, &format!("{lp}.self_attn.k_norm.weight"), false)?;
-                    upload_f32_arena(&mut weight_arena, list, ring, qn, &qn_v)?;
-                    upload_f32_arena(&mut weight_arena, list, ring, kn, &kn_v)?;
-                    (qn, kn)
-                } else {
-                    (DevSlice::null(), DevSlice::null())
-                };
-
-                let o = load_linear(
-                    &loader,
+                let attn_norm = up.norm(&format!("{lp}.input_layernorm.weight"), false, a.an)?;
+                let (qkv, planar) = QkvWeight::upload_from_hf(&mut up, &lp, a.qkv)?;
+                need_qkv_planar |= planar;
+                let q_norm = up.norm(&format!("{lp}.self_attn.q_norm.weight"), false, a.qn)?;
+                let k_norm = up.norm(&format!("{lp}.self_attn.k_norm.weight"), false, a.kn)?;
+                let o_proj = up.linear(
+                    a.o,
                     &format!("{lp}.self_attn.o_proj"),
                     TensorDType::W4A16G128,
-                    fp8_block,
                 )?;
-                let o_w = DevSlice::from_alloc(&weight_arena, a.o_w)?;
-                let o_s = DevSlice::from_alloc(&weight_arena, a.o_s)?;
-                upload_bytes_arena(&mut weight_arena, list, ring, o_w, o.qweight_bytes())?;
-                upload_bytes_arena(&mut weight_arena, list, ring, o_s, o.scale_bytes())?;
-                let o_gs = o.global_scale();
-                drop(o);
-
-                let mlp_norm = DevSlice::from_alloc(&weight_arena, a.mn)?;
-                let mn_vals = load_norm_f32(
-                    &loader,
+                let mlp_norm = up.norm(
                     &format!("{lp}.post_attention_layernorm.weight"),
                     false,
+                    a.mn,
                 )?;
-                upload_f32_arena(&mut weight_arena, list, ring, mlp_norm, &mn_vals)?;
-
-                let gu = load_fused_gate_up(
-                    &loader,
-                    &format!("{lp}.mlp.gate_proj"),
-                    &format!("{lp}.mlp.up_proj"),
-                    TensorDType::W4A16G128,
-                    fp8_block,
-                )?;
-                let gate_up_w = DevSlice::from_alloc(&weight_arena, a.gu_w)?;
-                let gate_up_s = DevSlice::from_alloc(&weight_arena, a.gu_s)?;
-                upload_bytes_arena(&mut weight_arena, list, ring, gate_up_w, gu.qweight_bytes())?;
-                upload_bytes_arena(&mut weight_arena, list, ring, gate_up_s, gu.scale_bytes())?;
-                let gate_up_gs = if a.gu_quant == WeightQuant::Nvfp4G16 {
-                    need_nvfp4_seq = true;
-                    let pair = gu.gate_up_global_scales();
-                    let ds = DevSlice::from_alloc(&weight_arena, a.gu_gs)?;
-                    upload_f32_arena(&mut weight_arena, list, ring, ds, &pair)?;
-                    ds
-                } else {
-                    DevSlice::null()
-                };
-                drop(gu);
-
-                let dn = load_linear(
-                    &loader,
-                    &format!("{lp}.mlp.down_proj"),
-                    TensorDType::W4A16G128,
-                    fp8_block,
-                )?;
-                let down_w = DevSlice::from_alloc(&weight_arena, a.dn_w)?;
-                let down_s = DevSlice::from_alloc(&weight_arena, a.dn_s)?;
-                upload_bytes_arena(&mut weight_arena, list, ring, down_w, dn.qweight_bytes())?;
-                upload_bytes_arena(&mut weight_arena, list, ring, down_s, dn.scale_bytes())?;
-                let down_gs = dn.global_scale();
-                drop(dn);
-
+                let mlp = DenseMlpWeights::upload_from_hf(&mut up, &lp, a.mlp)?;
+                need_nvfp4_seq |= mlp.gate_up_is_nvfp4();
                 layers.push(DenseLayerWeights {
                     attn_norm,
-                    qkv_quant: a.qkv_quant,
-                    qkv_w,
-                    qkv_s,
-                    qkv_gs,
+                    qkv,
                     q_norm,
                     k_norm,
-                    o_quant: a.o_quant,
-                    o_w,
-                    o_s,
-                    o_gs,
+                    o_proj,
                     mlp_norm,
-                    gate_up_quant: a.gu_quant,
-                    gate_up_w,
-                    gate_up_s,
-                    gate_up_gs,
-                    down_quant: a.dn_quant,
-                    down_w,
-                    down_s,
-                    down_gs,
+                    mlp,
                 });
             }
-            Ok(())
+            Ok(final_norm)
         })?;
 
         let mut ws_arena = DeviceArena::new();
@@ -479,15 +257,14 @@ impl DenseLoaded {
             ws_arena.reserve(prefill_chunk_m * q_dim * 2)?,
             ws_arena.reserve(prefill_chunk_m * inter * 2)?,
         );
-        let r_qkv_planar = if need_qkv_planar {
-            ws_arena.reserve(prefill_chunk_m * qkv_dim * 2)?
-        } else {
-            ZERO_ALLOC
-        };
+        let r_qkv_planar = reserve_if(
+            &mut ws_arena,
+            need_qkv_planar,
+            prefill_chunk_m * qkv_dim * 2,
+        )?;
         ws_arena.materialize(&ctx)?;
-        let (cos_b, sin_b) = build_rope_tables(max_ctx, DENSE_HD, cfg.rope_theta);
-        let d_rope_cos = upload_buf(&ctx, list, &cos_b)?;
-        let d_rope_sin = upload_buf(&ctx, list, &sin_b)?;
+        let (d_rope_cos, d_rope_sin) =
+            upload_rope_tables_buf(&ctx, list, max_ctx, DENSE_HD, cfg.rope_theta)?;
         let nvfp4_seq = need_nvfp4_seq
             .then(|| DenseNvfp4SeqBuf::allocate(&ctx, list, prefill_chunk_m.max(MAX_VERIFY_M)))
             .transpose()?;
@@ -498,11 +275,7 @@ impl DenseLoaded {
             d_residual: DevSlice::from_alloc(&ws_arena, r_res)?,
             d_norm: DevSlice::from_alloc(&ws_arena, r_nrm)?,
             d_qkv: DevSlice::from_alloc(&ws_arena, r_qkv)?,
-            d_qkv_planar: if r_qkv_planar == ZERO_ALLOC {
-                DevSlice::null()
-            } else {
-                DevSlice::from_alloc(&ws_arena, r_qkv_planar)?
-            },
+            d_qkv_planar: opt_slice(&ws_arena, r_qkv_planar)?,
             d_q_rot: DevSlice::from_alloc(&ws_arena, r_qr)?,
             d_attn_out: DevSlice::from_alloc(&ws_arena, r_ao)?,
             d_mlp_mid: DevSlice::from_alloc(&ws_arena, r_mlp)?,
@@ -543,5 +316,58 @@ impl DenseLoaded {
             last_verify_pos_start: 0,
             last_verify_m: 0,
         })
+    }
+
+    pub(crate) fn kv_l2_stats(&self) -> (usize, usize, u64) {
+        self.kv.l2_stats()
+    }
+
+    pub(crate) fn enter_idle(&mut self) -> Result<(), EngineError> {
+        self.runtime.enter_idle().map_err(EngineError::from)
+    }
+
+    pub(crate) fn reset_kv(&mut self) {
+        self.kv.reset();
+    }
+
+    pub(crate) fn clear_l2(&mut self) {
+        self.kv.clear_l2();
+    }
+
+    pub(crate) fn max_batch_size(&self) -> usize {
+        self.kv.max_slots()
+    }
+
+    pub(crate) fn can_fit_slot(&self, slot: usize, total_tokens: usize) -> bool {
+        self.kv.can_fit_tokens_slot(slot, total_tokens)
+    }
+
+    pub(crate) fn reset_slot(&mut self, slot: usize) {
+        self.kv.reset_slot(slot);
+    }
+
+    pub(crate) fn dflash_target_ref(&mut self) -> crate::causal_target::DFlashTargetRef<'_> {
+        crate::models::causal::make_dflash_target_ref(
+            &mut self.runtime,
+            &self.catalog,
+            &self.embed_tokens_f16,
+            &self.lm_head,
+            &self.cfg,
+        )
+    }
+
+    pub(crate) fn load_dflash2(
+        &mut self,
+        draft_dir: &Path,
+        hf_dir: &Path,
+    ) -> Result<crate::dflash2::DFlash2Runner, EngineError> {
+        crate::models::causal::load_dflash2_for_target(
+            &mut self.runtime,
+            &self.lm_head,
+            &self.cfg,
+            draft_dir,
+            hf_dir,
+            self.max_ctx,
+        )
     }
 }

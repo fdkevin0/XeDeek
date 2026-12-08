@@ -8,21 +8,18 @@ use xedeek_core::quant::mxfp4::Mxfp4G32Spec;
 use xedeek_core::rope::build_rope_cos_sin_f16;
 use xedeek_core::{ModelFamily, TensorDType};
 use xedeek_hf::{
-    inspect_hf_dir, load_fused_qkv_bias_f16, load_fused_qkv_q8_padded_k, load_linear,
-    load_linear_q8_padded_k, load_mxfp4_experts_layer, load_norm_f32, load_tensor_f16_bytes,
-    SafetensorsLoader,
+    inspect_hf_dir, load_fused_qkv_bias_f16, load_fused_qkv_q8_padded_k, load_linear_q8_padded_k,
+    load_mxfp4_experts_layer, load_tensor_f16_bytes, SafetensorsLoader,
 };
 use xedeek_l0::{
     ArenaAlloc, DeviceArena, KernelCatalog, KernelUnit, L0Context, L0Runtime, PinnedHostBuffer,
 };
 
-use crate::causal_target::{
-    upload_bytes_arena, upload_f32_arena, with_upload_ring, DevSlice, ZERO_ALLOC,
-};
+use crate::causal_target::{upload_buf, with_upload_ring, DevSlice};
 use crate::flash_next::moe_packs::{MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE};
 use crate::flash_next::prefill::moe::resident_prefill_max_groups;
-use crate::lm_head::{upload_packed_linear_arena, LmHeadDevice};
-use crate::qwen3_dense::upload_buf;
+use crate::lm_head::{LmHeadDevice, WeightQuant};
+use crate::models::loader::{reserve_if, ArenaUploader, LinearAlloc};
 use crate::EngineError;
 
 use super::state::{
@@ -33,11 +30,9 @@ use super::state::{
 struct LayerWeightAllocs {
     input_ln: ArenaAlloc,
     post_ln: ArenaAlloc,
-    qkv_w: ArenaAlloc,
-    qkv_s: ArenaAlloc,
+    qkv: LinearAlloc,
     qkv_bias: ArenaAlloc,
-    o_w: ArenaAlloc,
-    o_s: ArenaAlloc,
+    o: LinearAlloc,
     o_bias: ArenaAlloc,
     sinks: ArenaAlloc,
     router_w: ArenaAlloc,
@@ -133,10 +128,6 @@ impl GptOssTarget {
         let mut weight_arena = DeviceArena::new();
         let final_norm_alloc = weight_arena.reserve(hidden * 4)?;
 
-        let qkv_qw_bytes = qkv_dim * pad_k;
-        let qkv_sc_bytes = qkv_dim * (pad_k / 128) * 2;
-        let o_qw_bytes = hidden * q_dim;
-        let o_sc_bytes = hidden * (q_dim / 128) * 2;
         let gu_qw_bytes = num_experts * Mxfp4G32Spec::qweight_u32_count(2 * inter, hidden) * 4;
         let gu_sc_bytes = num_experts * Mxfp4G32Spec::scale_u8_count(2 * inter, hidden);
         let gu_bias_bytes = num_experts * (2 * inter) * 2;
@@ -147,55 +138,46 @@ impl GptOssTarget {
         let mut layer_w_allocs = Vec::with_capacity(n_layers);
         for l in 0..n_layers {
             let lp = format!("{layer_prefix}{l}");
-            let has_qkv_bias = loader.has(&format!("{lp}.self_attn.q_proj.bias"));
-            let has_o_bias = loader.has(&format!("{lp}.self_attn.o_proj.bias"));
-            let has_sinks = loader.has(&format!("{lp}.self_attn.sinks"));
-            let has_router_bias = loader.has(&format!("{lp}.mlp.router.bias"));
-            let has_gu_bias = loader.has(&format!("{lp}.mlp.experts.gate_up_proj_bias"));
-            let has_dn_bias = loader.has(&format!("{lp}.mlp.experts.down_proj_bias"));
-
             layer_w_allocs.push(LayerWeightAllocs {
                 input_ln: weight_arena.reserve(hidden * 4)?,
                 post_ln: weight_arena.reserve(hidden * 4)?,
-                qkv_w: weight_arena.reserve(qkv_qw_bytes)?,
-                qkv_s: weight_arena.reserve(qkv_sc_bytes)?,
-                qkv_bias: if has_qkv_bias {
-                    weight_arena.reserve(qkv_dim * 2)?
-                } else {
-                    ZERO_ALLOC
-                },
-                o_w: weight_arena.reserve(o_qw_bytes)?,
-                o_s: weight_arena.reserve(o_sc_bytes)?,
-                o_bias: if has_o_bias {
-                    weight_arena.reserve(hidden * 2)?
-                } else {
-                    ZERO_ALLOC
-                },
-                sinks: if has_sinks {
-                    weight_arena.reserve(n_heads * 4)?
-                } else {
-                    ZERO_ALLOC
-                },
+                qkv: LinearAlloc::reserve(&mut weight_arena, WeightQuant::Q8G128, qkv_dim, pad_k)?,
+                qkv_bias: reserve_if(
+                    &mut weight_arena,
+                    loader.has(&format!("{lp}.self_attn.q_proj.bias")),
+                    qkv_dim * 2,
+                )?,
+                o: LinearAlloc::reserve(&mut weight_arena, WeightQuant::Q8G128, hidden, q_dim)?,
+                o_bias: reserve_if(
+                    &mut weight_arena,
+                    loader.has(&format!("{lp}.self_attn.o_proj.bias")),
+                    hidden * 2,
+                )?,
+                sinks: reserve_if(
+                    &mut weight_arena,
+                    loader.has(&format!("{lp}.self_attn.sinks")),
+                    n_heads * 4,
+                )?,
                 router_w: weight_arena.reserve(num_experts * hidden * 2)?,
-                router_bias: if has_router_bias {
-                    weight_arena.reserve(num_experts * 2)?
-                } else {
-                    ZERO_ALLOC
-                },
+                router_bias: reserve_if(
+                    &mut weight_arena,
+                    loader.has(&format!("{lp}.mlp.router.bias")),
+                    num_experts * 2,
+                )?,
                 gu_qw: weight_arena.reserve(gu_qw_bytes)?,
                 gu_sc: weight_arena.reserve(gu_sc_bytes)?,
-                gu_bias: if has_gu_bias {
-                    weight_arena.reserve(gu_bias_bytes)?
-                } else {
-                    ZERO_ALLOC
-                },
+                gu_bias: reserve_if(
+                    &mut weight_arena,
+                    loader.has(&format!("{lp}.mlp.experts.gate_up_proj_bias")),
+                    gu_bias_bytes,
+                )?,
                 dn_qw: weight_arena.reserve(dn_qw_bytes)?,
                 dn_sc: weight_arena.reserve(dn_sc_bytes)?,
-                dn_bias: if has_dn_bias {
-                    weight_arena.reserve(dn_bias_bytes)?
-                } else {
-                    ZERO_ALLOC
-                },
+                dn_bias: reserve_if(
+                    &mut weight_arena,
+                    loader.has(&format!("{lp}.mlp.experts.down_proj_bias")),
+                    dn_bias_bytes,
+                )?,
             });
         }
         weight_arena.materialize(&ctx)?;
@@ -231,31 +213,29 @@ impl GptOssTarget {
         kv_arena.materialize(&ctx)?;
 
         // 5. Pass 2: Stream-load & upload weights into `weight_arena`.
-        let final_norm = DevSlice::from_alloc(&weight_arena, final_norm_alloc)?;
         let mut layers = Vec::with_capacity(n_layers);
-        {
+        let final_norm = {
             let list = runtime.compute()?;
             with_upload_ring(&ctx, list, |ring, list| {
-                let norm_w = load_norm_f32(&loader, &format!("{model_prefix}norm.weight"), false)?;
-                upload_f32_arena(&mut weight_arena, list, ring, final_norm, &norm_w)?;
+                let mut up = ArenaUploader::new(&mut weight_arena, list, ring, &loader, (1, 1));
+                let final_norm = up.norm(
+                    &format!("{model_prefix}norm.weight"),
+                    false,
+                    final_norm_alloc,
+                )?;
 
                 for l in 0..n_layers {
                     let lp = format!("{layer_prefix}{l}");
                     let wa = &layer_w_allocs[l];
                     let ka = &layer_kv_allocs[l];
 
-                    let input_ln = DevSlice::from_alloc(&weight_arena, wa.input_ln)?;
-                    let post_ln = DevSlice::from_alloc(&weight_arena, wa.post_ln)?;
-                    let in_ln_w =
-                        load_norm_f32(&loader, &format!("{lp}.input_layernorm.weight"), false)?;
-                    let post_ln_w = load_norm_f32(
-                        &loader,
+                    let input_ln =
+                        up.norm(&format!("{lp}.input_layernorm.weight"), false, wa.input_ln)?;
+                    let post_ln = up.norm(
                         &format!("{lp}.post_attention_layernorm.weight"),
                         false,
+                        wa.post_ln,
                     )?;
-                    upload_f32_arena(&mut weight_arena, list, ring, input_ln, &in_ln_w)?;
-                    upload_f32_arena(&mut weight_arena, list, ring, post_ln, &post_ln_w)?;
-
                     let qkv_packed = load_fused_qkv_q8_padded_k(
                         &loader,
                         &format!("{lp}.self_attn.q_proj"),
@@ -263,84 +243,29 @@ impl GptOssTarget {
                         &format!("{lp}.self_attn.v_proj"),
                         pad_k,
                     )?;
-                    let qkv_w_sl = DevSlice::from_alloc(&weight_arena, wa.qkv_w)?;
-                    let qkv_s_sl = DevSlice::from_alloc(&weight_arena, wa.qkv_s)?;
-                    let qkv = upload_packed_linear_arena(
-                        &mut weight_arena,
-                        list,
-                        ring,
-                        &qkv_packed,
-                        qkv_w_sl,
-                        qkv_s_sl,
-                    )?;
+                    let qkv = up.packed(wa.qkv, &qkv_packed)?;
                     drop(qkv_packed);
 
                     let qkv_bias = if wa.qkv_bias.size > 0 {
-                        let sl = DevSlice::from_alloc(&weight_arena, wa.qkv_bias)?;
                         if let Some(b) = load_fused_qkv_bias_f16(
                             &loader,
                             &format!("{lp}.self_attn.q_proj"),
                             &format!("{lp}.self_attn.k_proj"),
                             &format!("{lp}.self_attn.v_proj"),
                         )? {
-                            upload_bytes_arena(&mut weight_arena, list, ring, sl, &b)?;
+                            up.bytes(wa.qkv_bias, &b)?
+                        } else {
+                            DevSlice::null()
                         }
-                        sl
                     } else {
                         DevSlice::null()
                     };
-
-                    let o_packed = load_linear(
-                        &loader,
-                        &format!("{lp}.self_attn.o_proj"),
-                        TensorDType::Q8_0,
-                        (1, 1),
-                    )?;
-                    let o_w_sl = DevSlice::from_alloc(&weight_arena, wa.o_w)?;
-                    let o_s_sl = DevSlice::from_alloc(&weight_arena, wa.o_s)?;
-                    let o_proj = upload_packed_linear_arena(
-                        &mut weight_arena,
-                        list,
-                        ring,
-                        &o_packed,
-                        o_w_sl,
-                        o_s_sl,
-                    )?;
-                    drop(o_packed);
-
-                    let o_bias = if wa.o_bias.size > 0 {
-                        let sl = DevSlice::from_alloc(&weight_arena, wa.o_bias)?;
-                        let (_, b) =
-                            load_tensor_f16_bytes(&loader, &format!("{lp}.self_attn.o_proj.bias"))?;
-                        upload_bytes_arena(&mut weight_arena, list, ring, sl, &b)?;
-                        sl
-                    } else {
-                        DevSlice::null()
-                    };
-
-                    let sinks = if wa.sinks.size > 0 {
-                        let sl = DevSlice::from_alloc(&weight_arena, wa.sinks)?;
-                        let (_, s_vals) = loader.load_f32(&format!("{lp}.self_attn.sinks"))?;
-                        upload_f32_arena(&mut weight_arena, list, ring, sl, &s_vals)?;
-                        sl
-                    } else {
-                        DevSlice::null()
-                    };
-
-                    let router_w = DevSlice::from_alloc(&weight_arena, wa.router_w)?;
-                    let (_, rw_bytes) =
-                        load_tensor_f16_bytes(&loader, &format!("{lp}.mlp.router.weight"))?;
-                    upload_bytes_arena(&mut weight_arena, list, ring, router_w, &rw_bytes)?;
-
-                    let router_bias = if wa.router_bias.size > 0 {
-                        let sl = DevSlice::from_alloc(&weight_arena, wa.router_bias)?;
-                        let (_, rb_bytes) =
-                            load_tensor_f16_bytes(&loader, &format!("{lp}.mlp.router.bias"))?;
-                        upload_bytes_arena(&mut weight_arena, list, ring, sl, &rb_bytes)?;
-                        sl
-                    } else {
-                        DevSlice::null()
-                    };
+                    let o_proj =
+                        up.linear(wa.o, &format!("{lp}.self_attn.o_proj"), TensorDType::Q8_0)?;
+                    let o_bias = up.f16(&format!("{lp}.self_attn.o_proj.bias"), wa.o_bias)?;
+                    let sinks = up.f32(&format!("{lp}.self_attn.sinks"), wa.sinks)?;
+                    let router_w = up.f16(&format!("{lp}.mlp.router.weight"), wa.router_w)?;
+                    let router_bias = up.f16(&format!("{lp}.mlp.router.bias"), wa.router_bias)?;
 
                     let experts = load_mxfp4_experts_layer(
                         &loader,
@@ -350,57 +275,22 @@ impl GptOssTarget {
                         inter,
                         hidden,
                     )?;
-                    let experts_gu_qw = DevSlice::from_alloc(&weight_arena, wa.gu_qw)?;
-                    let experts_gu_sc = DevSlice::from_alloc(&weight_arena, wa.gu_sc)?;
-                    upload_bytes_arena(
-                        &mut weight_arena,
-                        list,
-                        ring,
-                        experts_gu_qw,
-                        cast_slice(&experts.gu_qw),
-                    )?;
-                    upload_bytes_arena(
-                        &mut weight_arena,
-                        list,
-                        ring,
-                        experts_gu_sc,
-                        &experts.gu_sc,
-                    )?;
-                    let experts_gu_bias = if wa.gu_bias.size > 0 {
-                        let sl = DevSlice::from_alloc(&weight_arena, wa.gu_bias)?;
-                        if let Some(ref b) = experts.gu_bias_f16 {
-                            upload_bytes_arena(&mut weight_arena, list, ring, sl, b)?;
-                        }
-                        sl
-                    } else {
-                        DevSlice::null()
-                    };
-
-                    let experts_dn_qw = DevSlice::from_alloc(&weight_arena, wa.dn_qw)?;
-                    let experts_dn_sc = DevSlice::from_alloc(&weight_arena, wa.dn_sc)?;
-                    upload_bytes_arena(
-                        &mut weight_arena,
-                        list,
-                        ring,
-                        experts_dn_qw,
-                        cast_slice(&experts.dn_qw),
-                    )?;
-                    upload_bytes_arena(
-                        &mut weight_arena,
-                        list,
-                        ring,
-                        experts_dn_sc,
-                        &experts.dn_sc,
-                    )?;
-                    let experts_dn_bias = if wa.dn_bias.size > 0 {
-                        let sl = DevSlice::from_alloc(&weight_arena, wa.dn_bias)?;
-                        if let Some(ref b) = experts.dn_bias_f16 {
-                            upload_bytes_arena(&mut weight_arena, list, ring, sl, b)?;
-                        }
-                        sl
-                    } else {
-                        DevSlice::null()
-                    };
+                    let experts_gu_qw = up.bytes(wa.gu_qw, cast_slice(&experts.gu_qw))?;
+                    let experts_gu_sc = up.bytes(wa.gu_sc, &experts.gu_sc)?;
+                    let experts_gu_bias = experts
+                        .gu_bias_f16
+                        .as_deref()
+                        .map(|b| up.bytes(wa.gu_bias, b))
+                        .transpose()?
+                        .unwrap_or_else(DevSlice::null);
+                    let experts_dn_qw = up.bytes(wa.dn_qw, cast_slice(&experts.dn_qw))?;
+                    let experts_dn_sc = up.bytes(wa.dn_sc, &experts.dn_sc)?;
+                    let experts_dn_bias = experts
+                        .dn_bias_f16
+                        .as_deref()
+                        .map(|b| up.bytes(wa.dn_bias, b))
+                        .transpose()?
+                        .unwrap_or_else(DevSlice::null);
                     drop(experts);
 
                     layers.push(GptOssLayer {
@@ -427,9 +317,9 @@ impl GptOssTarget {
                         v_scales: DevSlice::from_alloc(&kv_arena, ka.v_scales)?,
                     });
                 }
-                Ok(())
-            })?;
-        }
+                Ok(final_norm)
+            })?
+        };
 
         // 6. YaRN RoPE FP16 tables + identity page/slot tables + zero-tailed m=1 pad buffer.
         let (rope_cos, rope_sin) =

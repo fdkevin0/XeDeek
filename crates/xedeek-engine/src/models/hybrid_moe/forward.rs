@@ -1,31 +1,31 @@
-//! Forward pass execution (`prefill`, `decode_one`, `verify_batch_topk64`, `commit_verify`)
-//! for [`HybridMoeState`].
+//! Unified forward execution (`prefill`, `decode_one`, `verify_batch_topk64`,
+//! `forward_batch_decode`, `commit_verify`) for [`HybridMoeState`].
+
+use xedeek_l0::MiscKernels;
 
 use crate::causal_target::MAX_VERIFY_M;
+use crate::flash_next::prep::budget::PREFILL_CHUNK_M;
 use crate::hybrid_moe::loader::HybridMoeState;
-use crate::hybrid_moe::moe_exec::{run_moe_m1, run_moe_verify_batch};
-use crate::hybrid_moe::moe_prefill_eplb::{
-    commit_eplb_routes, flush_pending_promotions, run_moe_prefill_chunk,
+use crate::kernels::{moe_router_512_topk, moe_router_512_topk_prefill};
+use crate::models::causal::{
+    commit_paged_verify, dispatch_paged_gqa_128, finalize_last_token_lm_head,
+    finalize_verify_topk64, run_prefill_chunks, validate_batch_decode, PagedAttnSlots,
 };
-use crate::kv::paged::fused_qknorm_rope_kvwrite;
-use crate::lm_head::WeightQuant;
-use crate::lm_head::{
-    dispatch_linear_f16, dispatch_linear_residual, dispatch_qkv_nvfp4, dispatch_qkv_nvfp4_arena,
-};
+use crate::models::loader::stage_embed_to_dev;
 use crate::EngineError;
 
-enum ChunkOut<'a> {
-    None,
-    LastToken {
-        want_logits: bool,
-        allow_eplb: bool,
-        result: &'a mut (i32, Option<Vec<f32>>),
-    },
-    VerifyTopk64 {
-        aux_layer_ids: &'a [u32],
+#[derive(Clone, Copy)]
+enum AttnMode<'a> {
+    Single {
+        slot: usize,
+        pos_start: usize,
         capture_aux: bool,
-        out_vals: &'a mut [f32],
-        out_ids: &'a mut [i32],
+        allow_eplb: bool,
+        defer_residency: bool,
+    },
+    Multi {
+        slots: &'a [usize],
+        positions: &'a [usize],
     },
 }
 
@@ -36,36 +36,19 @@ pub(crate) fn prefill_impl(
     compute_last: bool,
     want_logits: bool,
 ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-    if prompt_ids.is_empty() {
-        return Err(EngineError::Runtime(
-            "HybridMoeTarget::prefill empty prompt".into(),
-        ));
-    }
-    let total = prompt_ids.len();
-    let mut off = 0usize;
-    let mut out = (0i32, None);
-    while off < total {
-        let chunk = (total - off).min(target.max_chunk_m);
-        let is_last = off + chunk == total;
-        let mode = if is_last && compute_last {
-            ChunkOut::LastToken {
-                want_logits,
-                allow_eplb: false,
-                result: &mut out,
-            }
-        } else {
-            ChunkOut::None
-        };
-        run_chunk_slot(
-            target,
-            0,
-            &prompt_ids[off..off + chunk],
-            pos_start + off,
-            mode,
-        )?;
-        off += chunk;
-    }
-    Ok(out)
+    let (max_ctx, chunk_m) = (target.max_ctx, target.max_chunk_m);
+    run_prefill_chunks(
+        "HybridMoeTarget",
+        prompt_ids,
+        pos_start,
+        max_ctx,
+        chunk_m,
+        compute_last,
+        want_logits,
+        |chunk, pos, comp_last, logits| {
+            prefill_chunk_slot_impl(target, 0, chunk, pos, comp_last, logits)
+        },
+    )
 }
 
 pub(crate) fn prefill_chunk_slot_impl(
@@ -76,18 +59,15 @@ pub(crate) fn prefill_chunk_slot_impl(
     compute_last: bool,
     want_logits: bool,
 ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-    let mut out = (0i32, None);
-    let mode = if compute_last {
-        ChunkOut::LastToken {
-            want_logits,
-            allow_eplb: false,
-            result: &mut out,
-        }
-    } else {
-        ChunkOut::None
-    };
-    run_chunk_slot(target, slot, chunk_ids, pos_start, mode)?;
-    Ok(out)
+    run_chunk_for_last(
+        target,
+        slot,
+        chunk_ids,
+        pos_start,
+        compute_last,
+        want_logits,
+        false,
+    )
 }
 
 pub(crate) fn decode_one_impl(
@@ -96,24 +76,74 @@ pub(crate) fn decode_one_impl(
     pos: usize,
     want_logits: bool,
 ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-    let mut out = (0i32, None);
-    run_chunk_slot(
-        target,
-        0,
-        &[token_id],
-        pos,
-        ChunkOut::LastToken {
-            want_logits,
-            allow_eplb: true,
-            result: &mut out,
-        },
-    )?;
-    Ok(out)
+    run_chunk_for_last(target, 0, &[token_id], pos, true, want_logits, true)
 }
 
-/// Executes one batched `M = B` decode step across `B` independent active sequence slots,
-/// amortizing QKV, O-proj, and MoE weights across all `B` tokens while running per-slot
-/// RoPE+KVWrite and GQA FlashDecoding on each slot's page table.
+fn run_chunk_for_last(
+    target: &mut HybridMoeState,
+    slot: usize,
+    tokens: &[i32],
+    pos_start: usize,
+    compute_last: bool,
+    want_logits: bool,
+    allow_eplb: bool,
+) -> Result<(i32, Option<Vec<f32>>), EngineError> {
+    let m = tokens.len();
+    if m == 0
+        || m > target.max_chunk_m
+        || slot >= target.kv.max_slots()
+        || pos_start + m > target.max_ctx
+    {
+        return Err(EngineError::Runtime(format!(
+            "HybridMoeTarget invalid chunk slot={slot} m={m} pos={pos_start}"
+        )));
+    }
+    target.moe_exec.flush_and_save(None)?;
+    {
+        let list = target.runtime.compute()?;
+        target.kv.ensure_tokens_slot(slot, list, pos_start + m)?;
+        stage_embed_to_dev(
+            &target.embed_tokens_f16,
+            target.cfg.vocab_size,
+            target.cfg.hidden_size as usize,
+            tokens,
+            &mut target.ws.h_embed_stage,
+            &mut target.ws.arena,
+            list,
+            target.ws.d_residual,
+        )?;
+    }
+    run_layers(
+        target,
+        m,
+        AttnMode::Single {
+            slot,
+            pos_start,
+            capture_aux: false,
+            allow_eplb,
+            defer_residency: false,
+        },
+    )?;
+    if !compute_last {
+        target.runtime.compute()?.synchronize()?;
+        return Ok((0, None));
+    }
+    let list = target.runtime.compute()?;
+    finalize_last_token_lm_head(
+        &target.catalog,
+        list,
+        target.ws.d_residual,
+        target.d_final_norm,
+        target.ws.d_norm,
+        &mut target.lm_head,
+        m,
+        target.cfg.hidden_size as usize,
+        target.cfg.rms_norm_eps,
+        want_logits,
+    )
+}
+
+/// Executes one batched `M = B` decode step across `B` independent active sequence slots.
 pub(crate) fn forward_batch_decode_impl(
     target: &mut HybridMoeState,
     slots: &[usize],
@@ -122,25 +152,15 @@ pub(crate) fn forward_batch_decode_impl(
     out_vals: &mut [f32],
     out_ids: &mut [i32],
 ) -> Result<(), EngineError> {
-    let b = slots.len();
-    if b == 0 || b > MAX_VERIFY_M || tokens.len() != b || positions.len() != b {
-        return Err(EngineError::Runtime(format!(
-            "HybridMoeTarget forward_batch_decode invalid batch b={b} (tokens={}, positions={})",
-            tokens.len(),
-            positions.len(),
-        )));
-    }
-    let max_slots = target.kv.max_slots();
-    for i in 0..b {
-        if slots[i] >= max_slots || positions[i] >= target.max_ctx {
-            return Err(EngineError::Runtime(format!(
-                "HybridMoeTarget forward_batch_decode out of bounds slot={} (max={max_slots}) pos={} (max_ctx={})",
-                slots[i], positions[i], target.max_ctx
-            )));
-        }
-    }
-
-    flush_pending_promotions(target)?;
+    let b = validate_batch_decode(
+        "HybridMoeTarget",
+        slots,
+        tokens,
+        positions,
+        target.kv.max_slots().min(MAX_VERIFY_M),
+        target.max_ctx,
+    )?;
+    target.moe_exec.flush_and_save(None)?;
     {
         let list = target.runtime.compute()?;
         for i in 0..b {
@@ -148,175 +168,29 @@ pub(crate) fn forward_batch_decode_impl(
                 .kv
                 .ensure_tokens_slot(slots[i], list, positions[i] + 1)?;
         }
+        stage_embed_to_dev(
+            &target.embed_tokens_f16,
+            target.cfg.vocab_size,
+            target.cfg.hidden_size as usize,
+            tokens,
+            &mut target.ws.h_embed_stage,
+            &mut target.ws.arena,
+            list,
+            target.ws.d_residual,
+        )?;
     }
-    stage_embed_rows(target, tokens)?;
-
-    let (b_i32, hidden, q_dim_usize, kv_dim_usize, qkv_dim_usize) = (
-        b as i32,
-        target.cfg.hidden_size as i32,
-        target.cfg.q_dim() as usize,
-        target.cfg.kv_dim() as usize,
-        target.cfg.qkv_dim() as usize,
-    );
-    let (q_dim, kv_dim, qkv_dim) = (
-        q_dim_usize as i32,
-        kv_dim_usize as i32,
-        qkv_dim_usize as i32,
-    );
-    let (n_heads, n_kv, eps) = (
-        target.cfg.num_attention_heads as i32,
-        target.cfg.num_key_value_heads as i32,
-        target.cfg.rms_norm_eps,
-    );
-    let is_q4 = target.kv.is_q4();
-
-    for l in 0..(target.cfg.num_hidden_layers as usize) {
-        let lw = target.layers[l];
-        let kv_l = target.kv.layer(l)?;
-        let (kp, ks, vp, vs) = (
-            kv_l.k_pages_addr(),
-            kv_l.k_scales_addr(),
-            kv_l.v_pages_addr(),
-            kv_l.v_scales_addr(),
-        );
-        let list = target.runtime.compute()?;
-        xedeek_l0::MiscKernels::new(&target.catalog).rmsnorm(
-            list,
-            target.ws.d_residual.addr,
-            lw.attn_norm.addr,
-            target.ws.d_norm.addr,
-            b_i32,
-            hidden,
-            eps,
-            None,
-            &[],
-        )?;
-        if lw.qkv_quant == WeightQuant::Nvfp4G16 {
-            dispatch_qkv_nvfp4(
-                &target.catalog,
-                list,
-                target.ws.d_norm.addr,
-                lw.qkv_w.addr,
-                lw.qkv_s.addr,
-                lw.qkv_gs,
-                target.ws.d_qkv.addr,
-                b_i32,
-                q_dim,
-                kv_dim,
-                hidden,
-            )?;
-        } else {
-            dispatch_linear_f16(
-                &target.catalog,
-                list,
-                lw.qkv_quant,
-                target.ws.d_norm.addr,
-                lw.qkv_w.addr,
-                lw.qkv_s.addr,
-                lw.qkv_gs[0],
-                target.ws.d_qkv.addr,
-                b_i32,
-                qkv_dim,
-                hidden,
-            )?;
-        }
-        for i in 0..b {
-            let pt_addr = target.kv.page_table_addr_slot(slots[i]);
-            let qkv_row = target.ws.d_qkv.offset_bytes(i * qkv_dim_usize * 2).addr;
-            let q_rot_row = target.ws.d_q_rot.offset_bytes(i * q_dim_usize * 2).addr;
-            let attn_out_row = target.ws.d_attn_out.offset_bytes(i * q_dim_usize * 2).addr;
-            let pos_i32 = positions[i] as i32;
-            fused_qknorm_rope_kvwrite(
-                &target.catalog,
-                list,
-                qkv_row,
-                lw.q_norm.opt_addr(),
-                lw.k_norm.opt_addr(),
-                target.ws.d_rope_cos.addr,
-                target.ws.d_rope_sin.addr,
-                q_rot_row,
-                kp,
-                ks,
-                vp,
-                vs,
-                pt_addr,
-                1,
-                pos_i32,
-                None,
-                n_heads,
-                n_kv,
-                eps,
-                is_q4,
-            )?;
-            xedeek_l0::AttnKernels::new(&target.catalog).gqa_flash_decoding(
-                list,
-                q_rot_row,
-                kp,
-                ks,
-                vp,
-                vs,
-                pt_addr,
-                attn_out_row,
-                1,
-                pos_i32,
-                None,
-                n_heads,
-                n_kv,
-                0,
-                is_q4,
-                None,
-                &[],
-            )?;
-        }
-        dispatch_linear_residual(
-            &target.catalog,
-            list,
-            lw.o_quant,
-            target.ws.d_attn_out.addr,
-            lw.o_w.addr,
-            lw.o_s.addr,
-            lw.o_gs,
-            target.ws.d_residual.addr,
-            b_i32,
-            hidden,
-            q_dim,
-            Some(target.ws.d_residual.addr),
-        )?;
-        xedeek_l0::MiscKernels::new(&target.catalog).rmsnorm(
-            list,
-            target.ws.d_residual.addr,
-            lw.mlp_norm.addr,
-            target.ws.d_norm.addr,
-            b_i32,
-            hidden,
-            eps,
-            None,
-            &[],
-        )?;
-        if b == 1 {
-            run_moe_m1(target, l, true, false)?;
-        } else {
-            run_moe_verify_batch(target, l, b, false)?;
-        }
-    }
-
+    run_layers(target, b, AttnMode::Multi { slots, positions })?;
     let list = target.runtime.compute()?;
-    xedeek_l0::MiscKernels::new(&target.catalog).rmsnorm(
-        list,
-        target.ws.d_residual.addr,
-        target.d_final_norm.addr,
-        target.ws.d_norm.addr,
-        b_i32,
-        hidden,
-        eps,
-        None,
-        &[],
-    )?;
-    target.lm_head.forward_verify_topk64(
+    finalize_verify_topk64(
         &target.catalog,
         list,
-        target.ws.d_norm.addr,
+        target.ws.d_residual,
+        target.d_final_norm,
+        target.ws.d_norm,
+        &mut target.lm_head,
         b,
+        target.cfg.hidden_size as usize,
+        target.cfg.rms_norm_eps,
         out_vals,
         out_ids,
     )
@@ -332,9 +206,9 @@ pub(crate) fn verify_batch_impl(
     out_topk_ids: &mut [i32],
 ) -> Result<u64, EngineError> {
     let m = tokens.len();
-    if !(1..=MAX_VERIFY_M).contains(&m) {
+    if !(1..=MAX_VERIFY_M).contains(&m) || pos_start + m > target.max_ctx {
         return Err(EngineError::Runtime(format!(
-            "HybridMoeTarget verify_batch_topk64 requires 1<=m<={MAX_VERIFY_M} (got {m})"
+            "HybridMoeTarget verify_batch_topk64 invalid m={m} pos={pos_start}"
         )));
     }
     if capture_aux {
@@ -347,21 +221,48 @@ pub(crate) fn verify_batch_impl(
             target.cfg.num_hidden_layers as usize,
         )?;
     }
+    target.moe_exec.flush_and_save(None)?;
+    {
+        let list = target.runtime.compute()?;
+        target.kv.ensure_tokens_slot(0, list, pos_start + m)?;
+        stage_embed_to_dev(
+            &target.embed_tokens_f16,
+            target.cfg.vocab_size,
+            target.cfg.hidden_size as usize,
+            tokens,
+            &mut target.ws.h_embed_stage,
+            &mut target.ws.arena,
+            list,
+            target.ws.d_residual,
+        )?;
+    }
     target.last_verify_pos_start = pos_start;
     target.last_verify_m = m;
-    target.last_verify_routes_pending = target.hot_cap < (target.cfg.num_experts as usize);
 
-    run_chunk_slot(
+    run_layers(
         target,
-        0,
-        tokens,
-        pos_start,
-        ChunkOut::VerifyTopk64 {
-            aux_layer_ids,
+        m,
+        AttnMode::Single {
+            slot: 0,
+            pos_start,
             capture_aux,
-            out_vals: out_topk_vals,
-            out_ids: out_topk_ids,
+            allow_eplb: false,
+            defer_residency: true,
         },
+    )?;
+    let list = target.runtime.compute()?;
+    finalize_verify_topk64(
+        &target.catalog,
+        list,
+        target.ws.d_residual,
+        target.d_final_norm,
+        target.ws.d_norm,
+        &mut target.lm_head,
+        m,
+        target.cfg.hidden_size as usize,
+        target.cfg.rms_norm_eps,
+        out_topk_vals,
+        out_topk_ids,
     )?;
     Ok(target.aux.addr())
 }
@@ -370,263 +271,123 @@ pub(crate) fn commit_verify_impl(
     target: &mut HybridMoeState,
     n_valid: usize,
 ) -> Result<(), EngineError> {
-    if n_valid > target.last_verify_m {
-        return Err(EngineError::Runtime(format!(
-            "HybridMoeTarget commit_verify n_valid={n_valid} > last_verify_m={}",
-            target.last_verify_m
-        )));
-    }
-    target
-        .kv
-        .truncate_to_tokens(target.last_verify_pos_start + n_valid);
-    commit_eplb_routes(target, n_valid)?;
-    target.last_verify_m = n_valid;
-    Ok(())
+    commit_paged_verify(
+        &mut target.kv,
+        target.last_verify_pos_start,
+        &mut target.last_verify_m,
+        n_valid,
+    )?;
+    let layers = &target.layers;
+    target.moe_exec.commit_verify_routes(
+        n_valid,
+        &mut target.weight_arena,
+        &mut target.runtime,
+        |l| layers[l].hot,
+    )
 }
 
-fn run_chunk_slot(
+fn run_layers(
     target: &mut HybridMoeState,
-    slot: usize,
-    tokens: &[i32],
-    pos_start: usize,
-    mut out: ChunkOut<'_>,
+    m: usize,
+    mode: AttnMode<'_>,
 ) -> Result<(), EngineError> {
-    let m = tokens.len();
-    if m == 0 || m > target.max_chunk_m {
-        return Err(EngineError::Runtime(format!(
-            "HybridMoeTarget invalid chunk m={m}"
-        )));
-    }
-    if slot >= target.kv.max_slots() || pos_start + m > target.max_ctx {
-        return Err(EngineError::Runtime(format!(
-            "HybridMoeTarget exceeded bounds: slot={slot} (max={}), {} + {m} > {}",
-            target.kv.max_slots(),
-            pos_start,
-            target.max_ctx
-        )));
-    }
-
-    flush_pending_promotions(target)?;
-    {
-        let list = target.runtime.compute()?;
-        target.kv.ensure_tokens_slot(slot, list, pos_start + m)?;
-    }
-    stage_embed_rows(target, tokens)?;
-
-    let (hidden, q_dim, kv_dim, qkv_dim) = (
+    let (hidden, q_dim, kv_dim, eps) = (
         target.cfg.hidden_size as i32,
         target.cfg.q_dim() as i32,
         target.cfg.kv_dim() as i32,
-        target.cfg.qkv_dim() as i32,
-    );
-    let (n_heads, n_kv, eps) = (
-        target.cfg.num_attention_heads as i32,
-        target.cfg.num_key_value_heads as i32,
         target.cfg.rms_norm_eps,
     );
-    let is_q4 = target.kv.is_q4();
-    let page_table = target.kv.page_table_addr_slot(slot);
-    let (capture_aux, defer_residency, allow_eplb) = match &out {
-        ChunkOut::VerifyTopk64 { capture_aux, .. } => (*capture_aux, true, false),
-        ChunkOut::LastToken { allow_eplb, .. } => (false, false, *allow_eplb),
-        ChunkOut::None => (false, false, false),
-    };
+    let (num_e, top_k) = (
+        target.cfg.num_experts as i32,
+        target.cfg.num_experts_per_tok as usize,
+    );
     let m_i32 = m as i32;
+    let (capture_aux, allow_eplb, defer_residency, attn_slots) = match mode {
+        AttnMode::Single {
+            slot,
+            pos_start,
+            capture_aux,
+            allow_eplb,
+            defer_residency,
+        } => (
+            capture_aux,
+            allow_eplb,
+            defer_residency,
+            PagedAttnSlots::Single { slot, pos_start },
+        ),
+        AttnMode::Multi { slots, positions } => (
+            false,
+            m == 1,
+            false,
+            PagedAttnSlots::Multi { slots, positions },
+        ),
+    };
 
-    for l in 0..(target.cfg.num_hidden_layers as usize) {
+    for l in 0..target.layers.len() {
         let lw = target.layers[l];
-        let kv_l = target.kv.layer(l)?;
-        let (kp, ks, vp, vs) = (
-            kv_l.k_pages_addr(),
-            kv_l.k_scales_addr(),
-            kv_l.v_pages_addr(),
-            kv_l.v_scales_addr(),
-        );
-        let list = target.runtime.compute()?;
-        if capture_aux {
-            target
-                .aux
-                .capture_layer(&target.catalog, list, l, target.ws.d_residual.addr, m_i32)?;
-        }
-        xedeek_l0::MiscKernels::new(&target.catalog).rmsnorm(
-            list,
-            target.ws.d_residual.addr,
-            lw.attn_norm.addr,
-            target.ws.d_norm.addr,
-            m_i32,
-            hidden,
-            eps,
-            None,
-            &[],
-        )?;
-        if lw.qkv_quant == WeightQuant::Nvfp4G16 {
-            dispatch_qkv_nvfp4_arena(
+        {
+            let list = target.runtime.compute()?;
+            if capture_aux {
+                target.aux.capture_layer(
+                    &target.catalog,
+                    list,
+                    l,
+                    target.ws.d_residual.addr,
+                    m_i32,
+                )?;
+            }
+            MiscKernels::new(&target.catalog).rmsnorm(
+                list,
+                target.ws.d_residual.addr,
+                lw.attn_norm.addr,
+                target.ws.d_norm.addr,
+                m_i32,
+                hidden,
+                eps,
+                None,
+                &[],
+            )?;
+            lw.qkv.dispatch_arena(
                 &target.catalog,
                 &mut target.ws.arena,
                 list,
                 target.ws.d_norm.addr,
-                lw.qkv_w.addr,
-                lw.qkv_s.addr,
-                lw.qkv_gs,
                 target.ws.d_qkv,
-                (target.ws.d_qkv_planar.addr != 0).then_some(target.ws.d_qkv_planar),
+                target.ws.d_qkv_planar,
                 m_i32,
                 q_dim,
                 kv_dim,
                 hidden,
             )?;
-        } else {
-            dispatch_linear_f16(
+            dispatch_paged_gqa_128(
                 &target.catalog,
                 list,
-                lw.qkv_quant,
-                target.ws.d_norm.addr,
-                lw.qkv_w.addr,
-                lw.qkv_s.addr,
-                lw.qkv_gs[0],
-                target.ws.d_qkv.addr,
-                m_i32,
-                qkv_dim,
-                hidden,
+                &target.kv,
+                l,
+                &target.cfg,
+                lw.q_norm.opt_addr(),
+                lw.k_norm.opt_addr(),
+                target.ws.d_rope_cos.addr,
+                target.ws.d_rope_sin.addr,
+                target.ws.d_qkv,
+                target.ws.d_q_rot,
+                target.ws.d_attn_out,
+                m,
+                attn_slots,
             )?;
-        }
-        fused_qknorm_rope_kvwrite(
-            &target.catalog,
-            list,
-            target.ws.d_qkv.addr,
-            lw.q_norm.opt_addr(),
-            lw.k_norm.opt_addr(),
-            target.ws.d_rope_cos.addr,
-            target.ws.d_rope_sin.addr,
-            target.ws.d_q_rot.addr,
-            kp,
-            ks,
-            vp,
-            vs,
-            page_table,
-            m_i32,
-            pos_start as i32,
-            None,
-            n_heads,
-            n_kv,
-            eps,
-            is_q4,
-        )?;
-        if m <= 8 {
-            xedeek_l0::AttnKernels::new(&target.catalog).gqa_flash_decoding(
-                list,
-                target.ws.d_q_rot.addr,
-                kp,
-                ks,
-                vp,
-                vs,
-                page_table,
-                target.ws.d_attn_out.addr,
-                m_i32,
-                pos_start as i32,
-                None,
-                n_heads,
-                n_kv,
-                0,
-                is_q4,
-                None,
-                &[],
-            )?;
-        } else {
-            xedeek_l0::AttnKernels::new(&target.catalog).gqa_xmx_prefill_128(
-                list,
-                target.ws.d_q_rot.addr,
-                kp,
-                ks,
-                vp,
-                vs,
-                page_table,
-                target.ws.d_attn_out.addr,
-                m_i32,
-                pos_start as i32,
-                n_heads,
-                n_kv,
-                is_q4,
-                None,
-                &[],
-            )?;
-        }
-        dispatch_linear_residual(
-            &target.catalog,
-            list,
-            lw.o_quant,
-            target.ws.d_attn_out.addr,
-            lw.o_w.addr,
-            lw.o_s.addr,
-            lw.o_gs,
-            target.ws.d_residual.addr,
-            m_i32,
-            hidden,
-            q_dim,
-            Some(target.ws.d_residual.addr),
-        )?;
-        xedeek_l0::MiscKernels::new(&target.catalog).rmsnorm(
-            list,
-            target.ws.d_residual.addr,
-            lw.mlp_norm.addr,
-            target.ws.d_norm.addr,
-            m_i32,
-            hidden,
-            eps,
-            None,
-            &[],
-        )?;
 
-        if m == 1 {
-            run_moe_m1(target, l, allow_eplb, defer_residency)?;
-        } else if m <= 8 {
-            run_moe_verify_batch(target, l, m, defer_residency)?;
-        } else {
-            run_moe_prefill_chunk(target, l, m)?;
-        }
-    }
-
-    match &mut out {
-        ChunkOut::None => {
-            target.runtime.compute()?.synchronize()?;
-        }
-        ChunkOut::LastToken {
-            want_logits,
-            result,
-            ..
-        } => {
-            let last_off = (m - 1) * (hidden as usize) * 2;
-            let list = target.runtime.compute()?;
-            xedeek_l0::MiscKernels::new(&target.catalog).rmsnorm(
-                list,
-                target.ws.d_residual.offset_bytes(last_off).addr,
-                target.d_final_norm.addr,
-                target.ws.d_norm.addr,
-                1,
-                hidden,
-                eps,
-                None,
-                &[],
-            )?;
-            **result = target.lm_head.forward_last_token(
+            lw.o_proj.linear_f16_residual(
                 &target.catalog,
                 list,
-                target.ws.d_norm.addr,
-                *want_logits,
+                target.ws.d_attn_out.addr,
+                target.ws.d_residual.addr,
+                m_i32,
+                Some(target.ws.d_residual.addr),
             )?;
-        }
-        ChunkOut::VerifyTopk64 {
-            aux_layer_ids,
-            out_vals,
-            out_ids,
-            ..
-        } => {
-            let _ = aux_layer_ids;
-            let list = target.runtime.compute()?;
-            xedeek_l0::MiscKernels::new(&target.catalog).rmsnorm(
+            MiscKernels::new(&target.catalog).rmsnorm(
                 list,
                 target.ws.d_residual.addr,
-                target.d_final_norm.addr,
+                lw.mlp_norm.addr,
                 target.ws.d_norm.addr,
                 m_i32,
                 hidden,
@@ -634,42 +395,106 @@ fn run_chunk_slot(
                 None,
                 &[],
             )?;
-            target.lm_head.forward_verify_topk64(
-                &target.catalog,
-                list,
-                target.ws.d_norm.addr,
+            dispatch_router(
+                target,
+                lw.router_w.addr,
+                lw.router_bias.opt_addr(),
                 m,
-                out_vals,
-                out_ids,
+                num_e,
+                hidden,
+                top_k,
             )?;
         }
+
+        target.total_layer_tokens += m as u64;
+        target.moe_exec.exec_routed(
+            l,
+            m,
+            lw.hot,
+            &target.ws.moe,
+            &mut target.weight_arena,
+            &mut target.ws.arena,
+            &mut target.runtime,
+            &target.catalog,
+            target.ws.d_norm,
+            target.ws.d_residual.addr,
+            allow_eplb,
+            defer_residency,
+        )?;
     }
     Ok(())
 }
 
-fn stage_embed_rows(target: &mut HybridMoeState, tokens: &[i32]) -> Result<(), EngineError> {
-    let hidden = target.cfg.hidden_size as usize;
-    let row_b = hidden * 2;
-    let vmax = target.cfg.vocab_size.saturating_sub(1) as i32;
-    let raw = target.embed_tokens_f16.as_slice();
-    let dst = target.ws.h_embed_stage.as_bytes_mut();
-    for (ti, &tok) in tokens.iter().enumerate() {
-        let off = (tok.clamp(0, vmax) as usize) * row_b;
-        let end = off
-            .checked_add(row_b)
-            .filter(|&e| e <= raw.len())
-            .ok_or_else(|| EngineError::Runtime("embed row slice out of bounds".into()))?;
-        dst[ti * row_b..(ti + 1) * row_b].copy_from_slice(&raw[off..end]);
-    }
+fn dispatch_router(
+    target: &mut HybridMoeState,
+    router_w: u64,
+    router_bias: Option<u64>,
+    m: usize,
+    num_e: i32,
+    hidden: i32,
+    top_k: usize,
+) -> Result<(), EngineError> {
     let list = target.runtime.compute()?;
-    target.ws.d_residual.copy_h2d(
-        &mut target.ws.arena,
-        list,
-        &target.ws.h_embed_stage,
-        0,
-        tokens.len() * row_b,
-        None,
-        &[],
-    )?;
+    let sc = target.ws.moe;
+    if m > 8 && m <= PREFILL_CHUNK_M {
+        moe_router_512_topk_prefill(
+            &target.catalog,
+            list,
+            target.ws.d_norm.addr,
+            router_w,
+            router_bias,
+            target.ws.d_router_logits.addr,
+            sc.d_router_ids.addr,
+            sc.d_router_wts.addr,
+            Some(sc.d_router_keff.addr),
+            num_e,
+            hidden,
+            top_k as i32,
+            target.cfg.router_use_sigmoid,
+            target.cfg.norm_topk_prob,
+            target.cfg.route_scale,
+            target.moe_top_p,
+            target.moe_min_k,
+            None,
+            None,
+            None,
+            m as i32,
+            false,
+        )?;
+        return Ok(());
+    }
+    let mut off = 0usize;
+    while off < m {
+        let sub_m = (m - off).min(8);
+        moe_router_512_topk(
+            &target.catalog,
+            list,
+            target
+                .ws
+                .d_norm
+                .offset_bytes(off * (hidden as usize) * 2)
+                .addr,
+            router_w,
+            router_bias,
+            target.ws.d_router_logits.addr,
+            sc.d_router_ids.offset_bytes(off * top_k * 4).addr,
+            sc.d_router_wts.offset_bytes(off * top_k * 4).addr,
+            Some(sc.d_router_keff.offset_bytes(off * 4).addr),
+            num_e,
+            hidden,
+            top_k as i32,
+            target.cfg.router_use_sigmoid,
+            target.cfg.norm_topk_prob,
+            target.cfg.route_scale,
+            target.moe_top_p,
+            target.moe_min_k,
+            None,
+            None,
+            None,
+            sub_m as i32,
+            false,
+        )?;
+        off += sub_m;
+    }
     Ok(())
 }
