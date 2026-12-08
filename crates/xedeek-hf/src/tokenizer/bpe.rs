@@ -64,54 +64,46 @@ impl ChatTemplateSpec {
     }
 }
 
-const QWEN3_SPEC: ChatTemplateSpec = ChatTemplateSpec {
+const BASE_SPEC: ChatTemplateSpec = ChatTemplateSpec {
     opens_think_prefix_when_enabled: false,
     uses_xml_tool_calls: false,
     uses_native_tool_role: false,
     gen_prefix_thinking: "",
+    gen_prefix_no_thinking: "",
+    history_think_open: "",
+    history_think_close: "",
+    always_wrap_assistant_think: false,
+    reasoning_only_after_last_user_query: false,
+};
+
+const QWEN3_SPEC: ChatTemplateSpec = ChatTemplateSpec {
     gen_prefix_no_thinking: "<think>\n\n</think>\n\n",
     history_think_open: "<think>\n",
     history_think_close: "\n</think>\n\n",
-    always_wrap_assistant_think: false,
     reasoning_only_after_last_user_query: true,
+    ..BASE_SPEC
 };
-
 const QWEN3_INSTRUCT_SPEC: ChatTemplateSpec = ChatTemplateSpec {
-    opens_think_prefix_when_enabled: false,
-    uses_xml_tool_calls: false,
-    uses_native_tool_role: false,
-    gen_prefix_thinking: "",
-    gen_prefix_no_thinking: "",
     history_think_open: "<think>\n",
     history_think_close: "\n</think>\n\n",
-    always_wrap_assistant_think: false,
-    reasoning_only_after_last_user_query: false,
+    ..BASE_SPEC
 };
-
 const INKLING_SPEC: ChatTemplateSpec = ChatTemplateSpec {
-    opens_think_prefix_when_enabled: false,
-    uses_xml_tool_calls: false,
     uses_native_tool_role: true,
-    gen_prefix_thinking: "",
-    gen_prefix_no_thinking: "",
     history_think_open: "<|content_thinking|>",
     history_think_close: "<|end_message|>",
-    always_wrap_assistant_think: false,
-    reasoning_only_after_last_user_query: false,
+    ..BASE_SPEC
 };
-
 const QWEN38_SPEC: ChatTemplateSpec = ChatTemplateSpec {
     opens_think_prefix_when_enabled: true,
     uses_xml_tool_calls: true,
-    uses_native_tool_role: false,
     gen_prefix_thinking: "<think>\n",
     gen_prefix_no_thinking: "<think>\n\n</think>\n\n",
     history_think_open: "<think>\n",
     history_think_close: "\n</think>\n\n",
     always_wrap_assistant_think: true,
-    reasoning_only_after_last_user_query: false,
+    ..BASE_SPEC
 };
-
 const QWEN4_SPEC: ChatTemplateSpec = ChatTemplateSpec {
     opens_think_prefix_when_enabled: true,
     uses_xml_tool_calls: true,
@@ -121,67 +113,32 @@ const QWEN4_SPEC: ChatTemplateSpec = ChatTemplateSpec {
     history_think_open: "<think>",
     history_think_close: "</think>",
     always_wrap_assistant_think: true,
-    reasoning_only_after_last_user_query: false,
+    ..BASE_SPEC
 };
-
-const LLAMA3_SPEC: ChatTemplateSpec = ChatTemplateSpec {
-    opens_think_prefix_when_enabled: false,
-    uses_xml_tool_calls: false,
-    uses_native_tool_role: false,
-    gen_prefix_thinking: "",
-    gen_prefix_no_thinking: "",
-    history_think_open: "",
-    history_think_close: "",
-    always_wrap_assistant_think: false,
-    reasoning_only_after_last_user_query: false,
-};
-
-const MISTRAL_SPEC: ChatTemplateSpec = ChatTemplateSpec {
-    opens_think_prefix_when_enabled: false,
-    uses_xml_tool_calls: false,
-    uses_native_tool_role: false,
-    gen_prefix_thinking: "",
-    gen_prefix_no_thinking: "",
-    history_think_open: "",
-    history_think_close: "",
-    always_wrap_assistant_think: false,
-    reasoning_only_after_last_user_query: false,
-};
-
 const HARMONY_SPEC: ChatTemplateSpec = ChatTemplateSpec {
-    opens_think_prefix_when_enabled: false,
-    uses_xml_tool_calls: false,
     uses_native_tool_role: true,
-    gen_prefix_thinking: "",
-    gen_prefix_no_thinking: "",
     history_think_open: "<|channel|>analysis<|message|>",
     history_think_close: "<|end|>",
-    always_wrap_assistant_think: false,
     reasoning_only_after_last_user_query: true,
+    ..BASE_SPEC
 };
-
 const GLM4_SPEC: ChatTemplateSpec = ChatTemplateSpec {
     opens_think_prefix_when_enabled: true,
-    uses_xml_tool_calls: false,
     uses_native_tool_role: true,
     gen_prefix_thinking: "<think>",
     gen_prefix_no_thinking: "</think>",
     history_think_open: "<think>",
     history_think_close: "</think>",
-    always_wrap_assistant_think: false,
     reasoning_only_after_last_user_query: true,
+    ..BASE_SPEC
 };
-
 const DEEPSEEK_V3_SPEC: ChatTemplateSpec = ChatTemplateSpec {
     opens_think_prefix_when_enabled: true,
-    uses_xml_tool_calls: false,
-    uses_native_tool_role: false,
     gen_prefix_thinking: "<think>\n",
-    gen_prefix_no_thinking: "",
     history_think_open: "<think>\n",
     history_think_close: "\n</think>",
-    always_wrap_assistant_think: false,
     reasoning_only_after_last_user_query: true,
+    ..BASE_SPEC
 };
 
 /// Chat prompt formatting dialect.
@@ -219,8 +176,7 @@ impl ChatTemplateStyle {
             Self::Inkling => &INKLING_SPEC,
             Self::Qwen38 => &QWEN38_SPEC,
             Self::Qwen4 => &QWEN4_SPEC,
-            Self::Llama3 => &LLAMA3_SPEC,
-            Self::Mistral => &MISTRAL_SPEC,
+            Self::Llama3 | Self::Mistral => &BASE_SPEC,
             Self::Harmony => &HARMONY_SPEC,
             Self::Glm4 => &GLM4_SPEC,
             Self::DeepSeekV3 => &DEEPSEEK_V3_SPEC,
@@ -541,32 +497,23 @@ impl<'a> IncrementalDetokenizer<'a> {
         if self.all_ids.len() <= self.window_start {
             return Ok(String::new());
         }
-        let raw = self.tok.decode(&self.all_ids[self.window_start..], true)?;
-        let mut safe = raw;
-        let mut stripped_incomplete = false;
-        if !is_final {
-            while safe.ends_with('\u{FFFD}') {
-                safe.truncate(safe.len() - '\u{FFFD}'.len_utf8());
-                stripped_incomplete = true;
-            }
-        }
+        let mut safe = self.tok.decode(&self.all_ids[self.window_start..], true)?;
+        let stripped_incomplete = !is_final && strip_trailing_fffd(&mut safe);
         let delta = if let Some(rest) = safe.strip_prefix(&self.window_emitted) {
             rest.to_owned()
         } else {
-            let mut lcp = 0;
-            for (a, b) in self.window_emitted.bytes().zip(safe.bytes()) {
-                if a != b {
-                    break;
-                }
-                lcp += 1;
-            }
+            let mut lcp = self
+                .window_emitted
+                .bytes()
+                .zip(safe.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
             while lcp > 0 && !safe.is_char_boundary(lcp) {
                 lcp -= 1;
             }
             safe[lcp..].to_owned()
         };
         self.window_emitted = safe;
-
         if !is_final {
             self.maybe_slide_window(stripped_incomplete)?;
         }
@@ -575,16 +522,11 @@ impl<'a> IncrementalDetokenizer<'a> {
 
     fn maybe_slide_window(&mut self, stripped_incomplete: bool) -> Result<(), TokenizerError> {
         let win_len = self.all_ids.len() - self.window_start;
-        if win_len < Self::WINDOW_SLIDE_THRESHOLD {
+        if win_len < Self::WINDOW_SLIDE_THRESHOLD
+            || (stripped_incomplete && win_len < Self::WINDOW_HARD_CAP)
+        {
             return Ok(());
         }
-        if stripped_incomplete && win_len < Self::WINDOW_HARD_CAP {
-            return Ok(());
-        }
-
-        // Probe split points near `all_ids.len() - WINDOW_CONTEXT_TOKENS` and only slide when
-        // `decode(head) + decode(tail)` matches `window_emitted` exactly, guaranteeing zero
-        // UTF-8 or BPE/space-prefix boundary drift.
         let target = self
             .all_ids
             .len()
@@ -596,9 +538,7 @@ impl<'a> IncrementalDetokenizer<'a> {
                 .decode(&self.all_ids[self.window_start..candidate], true)?;
             let mut tail = self.tok.decode(&self.all_ids[candidate..], true)?;
             if stripped_incomplete {
-                while tail.ends_with('\u{FFFD}') {
-                    tail.truncate(tail.len() - '\u{FFFD}'.len_utf8());
-                }
+                strip_trailing_fffd(&mut tail);
             }
             if head.len() + tail.len() == self.window_emitted.len()
                 && self.window_emitted.starts_with(&head)
@@ -609,20 +549,23 @@ impl<'a> IncrementalDetokenizer<'a> {
                 return Ok(());
             }
         }
-
-        // Adversarial fallback: if a long stream of malformed bytes exceeds the hard cap,
-        // advance past the oldest prefix to guarantee bounded O(1) decode work.
         if win_len >= Self::WINDOW_HARD_CAP {
             let forced = self.all_ids.len() - Self::WINDOW_CONTEXT_TOKENS;
             let mut tail = self.tok.decode(&self.all_ids[forced..], true)?;
-            while tail.ends_with('\u{FFFD}') {
-                tail.truncate(tail.len() - '\u{FFFD}'.len_utf8());
-            }
+            strip_trailing_fffd(&mut tail);
             self.window_start = forced;
             self.window_emitted = tail;
         }
         Ok(())
     }
+}
+
+fn strip_trailing_fffd(s: &mut String) -> bool {
+    let orig = s.len();
+    while s.ends_with('\u{FFFD}') {
+        s.truncate(s.len() - '\u{FFFD}'.len_utf8());
+    }
+    s.len() != orig
 }
 
 fn classify_template_str(template: &str) -> ExplicitTemplateDialect {
@@ -644,35 +587,38 @@ fn classify_template_str(template: &str) -> ExplicitTemplateDialect {
 }
 
 fn collect_json_eos_ids(val: &Value, out: &mut Vec<i32>) {
-    let Some(eos) = val.get("eos_token_id") else {
-        return;
-    };
-    if let Some(id) = eos.as_i64() {
+    let push_id = |id: i64, out: &mut Vec<i32>| {
         let id = id as i32;
         if id >= 0 && !out.contains(&id) {
             out.push(id);
         }
-    } else if let Some(arr) = eos.as_array() {
-        for item in arr {
-            if let Some(id) = item.as_i64() {
-                let id = id as i32;
-                if id >= 0 && !out.contains(&id) {
-                    out.push(id);
-                }
+    };
+    match val.get("eos_token_id") {
+        Some(Value::Number(n)) => {
+            if let Some(id) = n.as_i64() {
+                push_id(id, out);
             }
         }
+        Some(Value::Array(arr)) => {
+            for id in arr.iter().filter_map(Value::as_i64) {
+                push_id(id, out);
+            }
+        }
+        _ => {}
     }
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
 fn detect_dir_eos_ids(dir: &Path) -> Vec<i32> {
     let mut out = Vec::new();
     for file in ["generation_config.json", "config.json"] {
-        if let Ok(raw) = std::fs::read_to_string(dir.join(file)) {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                collect_json_eos_ids(&val, &mut out);
-                if let Some(tcfg) = val.get("text_config") {
-                    collect_json_eos_ids(tcfg, &mut out);
-                }
+        if let Some(val) = read_json(&dir.join(file)) {
+            collect_json_eos_ids(&val, &mut out);
+            if let Some(tcfg) = val.get("text_config") {
+                collect_json_eos_ids(tcfg, &mut out);
             }
         }
     }
@@ -687,45 +633,37 @@ fn template_emits_think_in_generation_prompt(template: &str) -> bool {
 }
 
 fn detect_dir_template_hints(dir: &Path) -> (bool, bool, ExplicitTemplateDialect) {
-    let mut has_thinking = true;
-    let mut emits_think_in_gen_prompt = true;
-    let mut dialect = ExplicitTemplateDialect::Auto;
-
-    let jinja_path = dir.join("chat_template.jinja");
-    if let Ok(template) = std::fs::read_to_string(&jinja_path) {
-        has_thinking = template.contains("enable_thinking");
-        emits_think_in_gen_prompt = template_emits_think_in_generation_prompt(&template);
-        dialect = classify_template_str(&template);
-    } else if let Ok(raw) = std::fs::read_to_string(dir.join("tokenizer_config.json")) {
-        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-            if let Some(template) = val.get("chat_template").and_then(Value::as_str) {
-                has_thinking = template.contains("enable_thinking");
-                emits_think_in_gen_prompt = template_emits_think_in_generation_prompt(template);
-                dialect = classify_template_str(template);
-            }
-        }
-    }
-
+    let template = std::fs::read_to_string(dir.join("chat_template.jinja"))
+        .ok()
+        .or_else(|| {
+            read_json(&dir.join("tokenizer_config.json"))
+                .and_then(|v| v.get("chat_template")?.as_str().map(str::to_owned))
+        });
+    let (has_thinking, emits_think, mut dialect) = match template {
+        Some(t) => (
+            t.contains("enable_thinking"),
+            template_emits_think_in_generation_prompt(&t),
+            classify_template_str(&t),
+        ),
+        None => (true, true, ExplicitTemplateDialect::Auto),
+    };
     if dialect == ExplicitTemplateDialect::Auto {
-        if let Ok(raw) = std::fs::read_to_string(dir.join("config.json")) {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                let mtype = val
-                    .get("text_config")
-                    .and_then(|t| t.get("model_type"))
-                    .or_else(|| val.get("model_type"))
-                    .and_then(Value::as_str)
-                    .map(str::to_ascii_lowercase);
-                dialect = match mtype.as_deref() {
-                    Some("llama") => ExplicitTemplateDialect::Llama3,
-                    Some("mistral") => ExplicitTemplateDialect::Mistral,
-                    Some("gpt_oss") => ExplicitTemplateDialect::Harmony,
-                    Some("glm4_moe_lite") => ExplicitTemplateDialect::Glm4,
-                    Some("deepseek_v3" | "deepseek_v2") => ExplicitTemplateDialect::DeepSeekV3,
-                    _ => ExplicitTemplateDialect::Auto,
-                };
-            }
+        if let Some(val) = read_json(&dir.join("config.json")) {
+            let mtype = val
+                .get("text_config")
+                .and_then(|t| t.get("model_type"))
+                .or_else(|| val.get("model_type"))
+                .and_then(Value::as_str)
+                .map(str::to_ascii_lowercase);
+            dialect = match mtype.as_deref() {
+                Some("llama") => ExplicitTemplateDialect::Llama3,
+                Some("mistral") => ExplicitTemplateDialect::Mistral,
+                Some("gpt_oss") => ExplicitTemplateDialect::Harmony,
+                Some("glm4_moe_lite") => ExplicitTemplateDialect::Glm4,
+                Some("deepseek_v3" | "deepseek_v2") => ExplicitTemplateDialect::DeepSeekV3,
+                _ => ExplicitTemplateDialect::Auto,
+            };
         }
     }
-
-    (has_thinking, emits_think_in_gen_prompt, dialect)
+    (has_thinking, emits_think, dialect)
 }

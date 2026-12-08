@@ -78,62 +78,28 @@ impl VisionConfig {
     }
 
     /// Parses `vision_config` from `<hf_dir>/config.json` (falling back to [`Self::qwen4_35b_a3b`] defaults).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VisionError`] if `config.json` cannot be read/parsed or fails validation.
     pub fn from_hf_dir(hf_dir: &Path) -> Result<Self, VisionError> {
         let mut cfg = Self::qwen4_35b_a3b();
         let cfg_path = hf_dir.join("config.json");
         if cfg_path.is_file() {
-            let text = fs::read_to_string(&cfg_path)?;
-            let root: serde_json::Value = serde_json::from_str(&text)
+            let root: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cfg_path)?)
                 .map_err(|e| VisionError::InvalidConfig(format!("invalid config.json: {e}")))?;
             if let Some(vc) = root.get("vision_config") {
-                if let Some(v) = vc.get("depth").and_then(serde_json::Value::as_u64) {
-                    cfg.depth = v as usize;
-                }
-                if let Some(v) = vc.get("hidden_size").and_then(serde_json::Value::as_u64) {
-                    cfg.hidden_size = v as usize;
-                }
-                if let Some(v) = vc.get("num_heads").and_then(serde_json::Value::as_u64) {
-                    cfg.num_heads = v as usize;
-                }
-                if let Some(v) = vc
-                    .get("intermediate_size")
-                    .and_then(serde_json::Value::as_u64)
-                {
-                    cfg.intermediate_size = v as usize;
-                }
-                if let Some(v) = vc
-                    .get("out_hidden_size")
-                    .and_then(serde_json::Value::as_u64)
-                {
-                    cfg.out_hidden_size = v as usize;
-                }
-                if let Some(v) = vc.get("in_channels").and_then(serde_json::Value::as_u64) {
-                    cfg.in_channels = v as usize;
-                }
-                if let Some(v) = vc.get("patch_size").and_then(serde_json::Value::as_u64) {
-                    cfg.patch_size = v as usize;
-                }
-                if let Some(v) = vc
-                    .get("spatial_merge_size")
-                    .and_then(serde_json::Value::as_u64)
-                {
-                    cfg.spatial_merge_size = v as usize;
-                }
-                if let Some(v) = vc
-                    .get("temporal_patch_size")
-                    .and_then(serde_json::Value::as_u64)
-                {
-                    cfg.temporal_patch_size = v as usize;
-                }
-                if let Some(v) = vc
-                    .get("num_position_embeddings")
-                    .and_then(serde_json::Value::as_u64)
-                {
-                    cfg.num_position_embeddings = v as usize;
+                for (key, dst) in [
+                    ("depth", &mut cfg.depth),
+                    ("hidden_size", &mut cfg.hidden_size),
+                    ("num_heads", &mut cfg.num_heads),
+                    ("intermediate_size", &mut cfg.intermediate_size),
+                    ("out_hidden_size", &mut cfg.out_hidden_size),
+                    ("in_channels", &mut cfg.in_channels),
+                    ("patch_size", &mut cfg.patch_size),
+                    ("spatial_merge_size", &mut cfg.spatial_merge_size),
+                    ("temporal_patch_size", &mut cfg.temporal_patch_size),
+                    ("num_position_embeddings", &mut cfg.num_position_embeddings),
+                ] {
+                    if let Some(v) = vc.get(key).and_then(serde_json::Value::as_u64) {
+                        *dst = v as usize;
+                    }
                 }
             }
         }
@@ -142,82 +108,77 @@ impl VisionConfig {
     }
 
     /// Validates all [`VisionConfig`] geometry and preprocessing invariants.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VisionError::InvalidConfig`] if any dimension, divisibility, or
-    /// normalization parameter is invalid.
     pub fn validate(&self) -> Result<(), VisionError> {
-        if self.depth == 0
-            || self.hidden_size == 0
-            || self.num_heads == 0
-            || self.intermediate_size == 0
-            || self.out_hidden_size == 0
-            || self.patch_size == 0
-            || self.spatial_merge_size == 0
-            || self.temporal_patch_size == 0
-        {
-            return Err(VisionError::InvalidConfig(
-                "all vision architecture dimensions must be > 0".into(),
-            ));
-        }
-        if self.in_channels != 3 {
-            return Err(VisionError::InvalidConfig(format!(
+        let check = |ok: bool, msg: String| ok.then_some(()).ok_or(VisionError::InvalidConfig(msg));
+        let dims = [
+            self.depth,
+            self.hidden_size,
+            self.num_heads,
+            self.intermediate_size,
+            self.out_hidden_size,
+            self.patch_size,
+            self.spatial_merge_size,
+            self.temporal_patch_size,
+        ];
+        check(
+            !dims.contains(&0),
+            "all vision architecture dimensions must be > 0".into(),
+        )?;
+        check(
+            self.in_channels == 3,
+            format!(
                 "unsupported in_channels={} (expected 3 for RGB)",
                 self.in_channels
-            )));
-        }
-        if !self.hidden_size.is_multiple_of(self.num_heads) {
-            return Err(VisionError::InvalidConfig(format!(
+            ),
+        )?;
+        check(
+            self.hidden_size.is_multiple_of(self.num_heads),
+            format!(
                 "hidden_size ({}) must be divisible by num_heads ({})",
                 self.hidden_size, self.num_heads
-            )));
-        }
+            ),
+        )?;
         let head_dim = self.head_dim();
-        if head_dim == 0 || !head_dim.is_multiple_of(4) {
-            return Err(VisionError::InvalidConfig(format!(
-                "head_dim ({head_dim}) must be a positive multiple of 4 for 2D axial RoPE"
-            )));
-        }
+        check(
+            head_dim > 0 && head_dim.is_multiple_of(4),
+            format!("head_dim ({head_dim}) must be a positive multiple of 4 for 2D axial RoPE"),
+        )?;
         let side = self.num_grid_per_side();
-        if self.num_position_embeddings == 0
-            || side.checked_mul(side) != Some(self.num_position_embeddings)
-        {
-            return Err(VisionError::InvalidConfig(format!(
+        check(
+            self.num_position_embeddings > 0
+                && side.checked_mul(side) == Some(self.num_position_embeddings),
+            format!(
                 "num_position_embeddings ({}) must be a positive perfect square",
                 self.num_position_embeddings
-            )));
-        }
-        if !self.rope_theta.is_finite() || self.rope_theta <= 0.0 {
-            return Err(VisionError::InvalidConfig(
-                "rope_theta must be finite and > 0".into(),
-            ));
-        }
-        if !self.layer_norm_eps.is_finite() || self.layer_norm_eps < 0.0 {
-            return Err(VisionError::InvalidConfig(
-                "layer_norm_eps must be finite and >= 0".into(),
-            ));
-        }
-        if self.image_mean.iter().any(|v| !v.is_finite())
-            || self.image_std.iter().any(|v| !v.is_finite() || *v <= 0.0)
-        {
-            return Err(VisionError::InvalidConfig(
-                "image_mean must be finite and image_std must be finite and > 0".into(),
-            ));
-        }
-        if self.min_pixels > self.max_pixels {
-            return Err(VisionError::InvalidConfig(format!(
+            ),
+        )?;
+        check(
+            self.rope_theta.is_finite() && self.rope_theta > 0.0,
+            "rope_theta must be finite and > 0".into(),
+        )?;
+        check(
+            self.layer_norm_eps.is_finite() && self.layer_norm_eps >= 0.0,
+            "layer_norm_eps must be finite and >= 0".into(),
+        )?;
+        check(
+            self.image_mean.iter().all(|v| v.is_finite())
+                && self.image_std.iter().all(|v| v.is_finite() && *v > 0.0),
+            "image_mean must be finite and image_std must be finite and > 0".into(),
+        )?;
+        check(
+            self.min_pixels <= self.max_pixels,
+            format!(
                 "min_pixels ({}) must be <= max_pixels ({})",
                 self.min_pixels, self.max_pixels
-            )));
-        }
-        if self.max_pixels == 0 || self.max_pixels > MAX_CPU_VISION_PIXELS {
-            return Err(VisionError::InvalidConfig(format!(
+            ),
+        )?;
+        check(
+            self.max_pixels > 0 && self.max_pixels <= MAX_CPU_VISION_PIXELS,
+            format!(
                 "max_pixels ({}) must be in 1..={MAX_CPU_VISION_PIXELS} for CPU vision attention",
                 self.max_pixels
-            )));
-        }
-        Ok(())
+            ),
+        )
     }
 
     /// Spatial resize divisibility factor (`patch_size * spatial_merge_size = 32`).

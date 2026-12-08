@@ -100,6 +100,13 @@ fn format_harmony_tool_call(out: &mut String, fn_name: &str, args_val: &Value) {
     out.push_str("<|call|>");
 }
 
+fn append_json_or_str(out: &mut String, v: &Value) {
+    match v.as_str() {
+        Some(s) => out.push_str(s),
+        None => out.push_str(&v.to_string()),
+    }
+}
+
 fn format_assistant_tool_calls(msg: &Value, cm: &mut ChatMessage, style: ChatTemplateStyle) {
     let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) else {
         return;
@@ -140,11 +147,7 @@ fn format_assistant_tool_calls(msg: &Value, cm: &mut ChatMessage, style: ChatTem
                     cm.content.push_str("<arg_key>");
                     cm.content.push_str(k);
                     cm.content.push_str("</arg_key><arg_value>");
-                    if let Some(s) = v.as_str() {
-                        cm.content.push_str(s);
-                    } else {
-                        cm.content.push_str(&v.to_string());
-                    }
+                    append_json_or_str(&mut cm.content, v);
                     cm.content.push_str("</arg_value>");
                 }
             }
@@ -158,11 +161,7 @@ fn format_assistant_tool_calls(msg: &Value, cm: &mut ChatMessage, style: ChatTem
                     cm.content.push_str("\n<parameter=");
                     cm.content.push_str(k);
                     cm.content.push_str(">\n");
-                    if let Some(s) = v.as_str() {
-                        cm.content.push_str(s);
-                    } else {
-                        cm.content.push_str(&v.to_string());
-                    }
+                    append_json_or_str(&mut cm.content, v);
                     cm.content.push_str("\n</parameter>");
                 }
             }
@@ -345,6 +344,13 @@ fn inject_inkling_tools(out: &mut Vec<ChatMessage>, tools: &[Value]) {
     out.insert(0, ChatMessage::new("tool_declare", json_str));
 }
 
+fn required_keys(val: &Value) -> Vec<&str> {
+    val.get("required")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
 fn render_harmony_ts_type(spec: &Value) -> String {
     let nullable = spec
         .get("nullable")
@@ -379,25 +385,15 @@ fn render_harmony_ts_type(spec: &Value) -> String {
             }
             "object" => {
                 if let Some(props) = spec.get("properties").and_then(Value::as_object) {
-                    let req: Vec<&str> = spec
-                        .get("required")
-                        .and_then(Value::as_array)
-                        .map(|a| a.iter().filter_map(Value::as_str).collect())
-                        .unwrap_or_default();
-                    let mut s = String::from("{\n");
-                    for (idx, (k, v)) in props.iter().enumerate() {
-                        s.push_str(k);
-                        if !req.contains(&k.as_str()) {
-                            s.push('?');
-                        }
-                        s.push_str(": ");
-                        s.push_str(&render_harmony_ts_type(v));
-                        if idx + 1 < props.len() {
-                            s.push_str(", ");
-                        }
-                    }
-                    s.push('}');
-                    s
+                    let req = required_keys(spec);
+                    let fields: Vec<String> = props
+                        .iter()
+                        .map(|(k, v)| {
+                            let opt = if req.contains(&k.as_str()) { "" } else { "?" };
+                            format!("{k}{opt}: {}", render_harmony_ts_type(v))
+                        })
+                        .collect();
+                    format!("{{\n{}}}", fields.join(", "))
                 } else {
                     "object".to_owned()
                 }
@@ -424,85 +420,68 @@ fn inject_harmony_tools(out: &mut Vec<ChatMessage>, tools: &[Value]) {
     let mut ts = String::from("## functions\n\nnamespace functions {\n\n");
     for tool in tools {
         let fn_val = tool.get("function").unwrap_or(tool);
-        let desc = fn_val
+        if let Some(desc) = fn_val
             .get("description")
             .and_then(Value::as_str)
-            .unwrap_or("");
-        let name = fn_val.get("name").and_then(Value::as_str).unwrap_or("");
-        if !desc.is_empty() {
+            .filter(|s| !s.is_empty())
+        {
             ts.push_str("// ");
             ts.push_str(desc);
             ts.push('\n');
         }
         ts.push_str("type ");
-        ts.push_str(name);
+        ts.push_str(fn_val.get("name").and_then(Value::as_str).unwrap_or(""));
         ts.push_str(" = ");
-        if let Some(props) = fn_val
-            .get("parameters")
-            .and_then(|p| p.get("properties"))
-            .and_then(Value::as_object)
-        {
-            let req: Vec<&str> = fn_val
-                .get("parameters")
-                .and_then(|p| p.get("required"))
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            ts.push_str("(_: {\n");
-            for (k, v) in props {
-                if let Some(pdesc) = v.get("description").and_then(Value::as_str) {
-                    if !pdesc.is_empty() {
+        if let Some(params) = fn_val.get("parameters") {
+            if let Some(props) = params.get("properties").and_then(Value::as_object) {
+                let req = required_keys(params);
+                ts.push_str("(_: {\n");
+                for (k, v) in props {
+                    if let Some(pdesc) = v
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
                         ts.push_str("// ");
                         ts.push_str(pdesc);
                         ts.push('\n');
                     }
+                    ts.push_str(k);
+                    if !req.contains(&k.as_str()) {
+                        ts.push('?');
+                    }
+                    ts.push_str(": ");
+                    ts.push_str(&render_harmony_ts_type(v));
+                    if let Some(def) = v.get("default") {
+                        ts.push_str(", // default: ");
+                        ts.push_str(&def.to_string());
+                    }
+                    ts.push_str(",\n");
                 }
-                ts.push_str(k);
-                if !req.contains(&k.as_str()) {
-                    ts.push('?');
-                }
-                ts.push_str(": ");
-                ts.push_str(&render_harmony_ts_type(v));
-                if let Some(def) = v.get("default") {
-                    ts.push_str(", // default: ");
-                    ts.push_str(&def.to_string());
-                }
-                ts.push_str(",\n");
+                ts.push_str("}) => any;\n\n");
+                continue;
             }
-            ts.push_str("}) => any;\n\n");
-        } else {
-            ts.push_str("() => any;\n\n");
         }
+        ts.push_str("() => any;\n\n");
     }
     ts.push_str("} // namespace functions");
     out.insert(0, ChatMessage::new("tool_declare", ts));
 }
 
 fn inject_tools_into_system(out: &mut Vec<ChatMessage>, tools: &[Value], style: ChatTemplateStyle) {
-    let mut block = String::new();
-    if style == ChatTemplateStyle::Glm4 {
-        block.push_str(
+    let (header, footer) = if style == ChatTemplateStyle::Glm4 {
+        (
             "# Tools\n\n\
             You may call one or more functions to assist with the user query.\n\n\
             You are provided with function signatures within <tools></tools> XML tags:\n\
             <tools>\n",
-        );
-        for t in tools {
-            block.push_str(&t.to_string());
-            block.push('\n');
-        }
-        block.push_str(
             "</tools>\n\n\
             For each function call, output the function name and arguments within the following XML format:\n\
             <tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>",
-        );
+        )
     } else if style.uses_xml_tool_calls() {
-        block.push_str("# Tools\n\nYou have access to the following functions:\n\n<tools>\n");
-        for t in tools {
-            block.push_str(&t.to_string());
-            block.push('\n');
-        }
-        block.push_str(
+        (
+            "# Tools\n\nYou have access to the following functions:\n\n<tools>\n",
             "</tools>\n\n\
             If you choose to call a function ONLY reply in the following format with NO suffix:\n\n\
             <tool_call>\n\
@@ -517,23 +496,23 @@ fn inject_tools_into_system(out: &mut Vec<ChatMessage>, tools: &[Value], style: 
             - You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n\
             - If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n\
             </IMPORTANT>",
-        );
+        )
     } else {
-        block.push_str(
+        (
             "# Tools\n\n\
             You may call one or more functions to assist with the user query.\n\n\
             You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
-        );
-        for t in tools {
-            block.push_str(&t.to_string());
-            block.push('\n');
-        }
-        block.push_str(
             "</tools>\n\n\
             For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n\
             <tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
-        );
+        )
+    };
+    let mut block = String::from(header);
+    for t in tools {
+        block.push_str(&t.to_string());
+        block.push('\n');
     }
+    block.push_str(footer);
 
     if out.first().is_some_and(|m| m.role == "system") {
         if !out[0].content.is_empty() {
