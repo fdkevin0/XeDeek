@@ -389,8 +389,8 @@ pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
                 t_dec,
                 stats,
                 cache_tier: metrics.cache_tier,
-                cached_tokens: metrics.cached_tokens,
-                prefix_restore_ms: metrics.prefix_restore_ms,
+                cached_tokens: metrics.cached_tokens.max(0) as usize,
+                restore_ms: metrics.prefix_restore_ms,
                 prefill_ms: metrics.prefill_ms,
             }));
         }

@@ -160,8 +160,6 @@ mod decode_tok_s_tests {
     use crate::causal_target::{fill_custom_spec, CustomSpecOutput};
     use crate::compute_decode_tok_s;
     use crate::flash_next::spec_decode::SpeculativeStats;
-    use crate::flash_next_actor::fill_spec_metrics;
-    use crate::prefix_cache::spec_runner::SpecRunOutput;
 
     #[test]
     fn compute_decode_tok_s_uses_gen_minus_one_denominator() {
@@ -181,22 +179,9 @@ mod decode_tok_s_tests {
             ..Default::default()
         };
 
-        let mut flash_metrics = GenMetrics::default();
-        fill_spec_metrics(
-            &mut flash_metrics,
-            SpecRunOutput {
-                generated: (0..17).collect(),
-                stats: stats.clone(),
-                cache_tier: 0,
-                cached_tokens: 0,
-                restore_ms: 0.0,
-            },
-        );
-        assert!((flash_metrics.tok_s - 16.0).abs() < 1e-12);
-
-        let mut causal_metrics = GenMetrics::default();
+        let mut metrics = GenMetrics::default();
         fill_custom_spec(
-            &mut causal_metrics,
+            &mut metrics,
             CustomSpecOutput {
                 generated: (0..17).collect(),
                 stats,
@@ -205,6 +190,6 @@ mod decode_tok_s_tests {
                 restore_ms: 0.0,
             },
         );
-        assert!((causal_metrics.tok_s - 16.0).abs() < 1e-12);
+        assert!((metrics.tok_s - 16.0).abs() < 1e-12);
     }
 }

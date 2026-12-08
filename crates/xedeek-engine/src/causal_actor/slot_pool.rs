@@ -1,26 +1,40 @@
-//! Iteration-level continuous batching slot pool (`SlotPool`) for `ManagedCausalEngine`.
+//! Unified iteration-level continuous-batching slot pool (`SlotPool`) shared by
+//! `ManagedCausalEngine` and `FlashNextRunner` on the immortal `xedeek-gpu` OS thread.
 //!
-//! Runs on the immortal `xedeek-gpu` OS thread: interleaves chunked prefill (`CB_PREFILL_CHUNK_M = 256`)
-//! with batched `M = B` decode (`k = 0`), immediately reclaims cancelled/closed streams, and adopts
-//! yielded `B == 1` speculative continuations when a second concurrent request arrives.
+//! Interleaves chunked prefill (`CB_PREFILL_CHUNK_M = 256` when decoding slots are active,
+//! up to `idle_prefill_chunk_m` when idle) with batched `M = B, k = 0` decode, immediately
+//! reaps cancelled/closed streams, and supports smooth `B == 1` speculative <-> `B >= 2`
+//! batched decode transitions.
 
 use std::collections::VecDeque;
 use std::time::Instant;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use xedeek_runtime::api::{GenMetrics, GenerateRequest, InferenceError, TokenBatch};
+use xedeek_runtime::api::{
+    GenMetrics, GenerateRequest, InferenceError, PromptCachePlan, TokenBatch,
+};
 use xedeek_runtime::sampler::TokenSampler;
 
-use crate::causal_target::{fill_custom_spec, send_stream_event, CausalTarget, CustomSpecOutput};
-use crate::causal_target::{SpeculativeStats, MAX_VERIFY_M};
+use crate::causal_target::{
+    fill_custom_spec, send_stream_event, CustomSpecOutput, PrefixRestore, SpeculativeStats,
+    MAX_VERIFY_M,
+};
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::EngineError;
 
 /// Maximum prompt tokens prefilled per chunk when interleaving prefill with active decode slots.
 pub const CB_PREFILL_CHUNK_M: usize = 256;
 
-/// Live single-sequence speculative state handed off into [`SlotPool`] when `B` grows from `1` to `>= 2`.
+/// One active slot's input for a batched `M = B` decode step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DecodeBatchItem {
+    pub(crate) slot_id: usize,
+    pub(crate) tok_id: i32,
+    pub(crate) pos: usize,
+}
+
+/// Live `B == 1` speculative state handed off into [`SlotPool`] when `B` grows from `1` to `>= 2`.
 pub(crate) struct SpecContinuation {
     pub(crate) cur_tok: i32,
     pub(crate) cur_pos: usize,
@@ -29,9 +43,28 @@ pub(crate) struct SpecContinuation {
     pub(crate) t_dec: Instant,
     pub(crate) stats: SpeculativeStats,
     pub(crate) cache_tier: i32,
-    pub(crate) cached_tokens: i32,
-    pub(crate) prefix_restore_ms: f64,
+    pub(crate) cached_tokens: usize,
+    pub(crate) restore_ms: f64,
     pub(crate) prefill_ms: f64,
+}
+
+/// Extracted lone Slot-0 decoding state ready to resume `B == 1` speculative decoding.
+pub(crate) struct LoneSlot0SpecResume<G> {
+    pub(crate) req: GenerateRequest,
+    pub(crate) max_gen: usize,
+    pub(crate) tx: mpsc::Sender<TokenBatch>,
+    pub(crate) cancel: CancellationToken,
+    pub(crate) reply: oneshot::Sender<Result<GenMetrics, InferenceError>>,
+    pub(crate) guard: G,
+    pub(crate) cur_tok: i32,
+    pub(crate) cur_pos: usize,
+    pub(crate) generated: Vec<i32>,
+    pub(crate) recent: Vec<i32>,
+    pub(crate) sampler: Option<TokenSampler>,
+    pub(crate) stats: SpeculativeStats,
+    pub(crate) cache_tier: i32,
+    pub(crate) cached_tokens: usize,
+    pub(crate) restore_ms: f64,
 }
 
 /// Queued generation request waiting for admission into [`SlotPool`].
@@ -43,6 +76,76 @@ pub(crate) struct PendingRequest<G> {
     pub(crate) guard: G,
 }
 
+/// Drops `guard` strictly before sending `res` so post-`generate` `enter_idle` never sees a stale count.
+pub(crate) fn finish_pending<G>(item: PendingRequest<G>, res: Result<GenMetrics, InferenceError>) {
+    let PendingRequest { reply, guard, .. } = item;
+    drop(guard);
+    let _ = reply.send(res);
+}
+
+/// Hardware-independent continuous-batching backend seam implemented by `RunnerState`,
+/// [`CausalTargetBatchAdapter`], and unit-test doubles.
+pub(crate) trait BatchSlotBackend {
+    fn max_ctx(&self) -> usize;
+    fn max_prefill_chunk_m(&self) -> usize {
+        usize::MAX
+    }
+    fn save_mid_prefill_checkpoints(&self) -> bool {
+        false
+    }
+    fn can_fit_slot(&self, slot: usize, total_tokens: usize) -> bool;
+    fn reset_slot(&mut self, slot: usize) -> Result<(), EngineError>;
+    fn try_restore_prefix_slot(
+        &mut self,
+        slot: usize,
+        prompt_ids: &[i32],
+        need_logits: bool,
+        allow_l1: bool,
+    ) -> Result<PrefixRestore, EngineError>;
+    fn save_prefix_checkpoint_slot(
+        &mut self,
+        slot: usize,
+        prompt_ids: &[i32],
+        next_tok: Option<i32>,
+        cache_plan: &PromptCachePlan,
+    ) -> Result<(), EngineError>;
+    fn prefill_chunk_slot(
+        &mut self,
+        slot: usize,
+        toks: &[i32],
+        pos_start: usize,
+        compute_logits: bool,
+        want_logits: bool,
+    ) -> Result<(i32, Option<Vec<f32>>), EngineError>;
+    fn decode_batch_slots(
+        &mut self,
+        inputs: &[DecodeBatchItem],
+        out_topk_vals: &mut [f32],
+        out_topk_ids: &mut [i32],
+    ) -> Result<(), EngineError>;
+    fn decode_single_slot_greedy(&mut self, inp: DecodeBatchItem) -> Result<i32, EngineError> {
+        let mut vals = [0.0f32; LM_VERIFY_TOPK];
+        let mut ids = [0i32; LM_VERIFY_TOPK];
+        self.decode_batch_slots(&[inp], &mut vals, &mut ids)?;
+        Ok(ids[0])
+    }
+    fn record_recent_prompt(&mut self, _prompt_ids: &[i32]) {}
+    fn invalidate_l1(&mut self) {}
+    fn begin_slot_metrics(&mut self, _slot: usize) {}
+    fn adopt_slot_metrics(&mut self, _slot: usize, _prompt_new_tokens: usize) {}
+    fn restore_slot0_metrics(&mut self) {}
+    fn mark_slot_first_token(&mut self, _slot: usize, _cached_tokens: usize, _new_tokens: usize) {}
+    fn mark_slot_step_emitted(&mut self, _slot: usize) {}
+    fn finish_slot_metrics(
+        &mut self,
+        _slot: usize,
+        _metrics: &mut GenMetrics,
+        _prompt_new_tokens: usize,
+    ) {
+    }
+    fn discard_slot_metrics(&mut self, _slot: usize) {}
+}
+
 enum SlotPhase {
     Prefilling {
         cursor: usize,
@@ -52,6 +155,7 @@ enum SlotPhase {
         cur_tok: i32,
         pos: usize,
         t_dec: Instant,
+        decode_steps: usize,
     },
 }
 
@@ -62,7 +166,7 @@ struct ActiveSlot<G> {
     tx: mpsc::Sender<TokenBatch>,
     cancel: CancellationToken,
     reply: oneshot::Sender<Result<GenMetrics, InferenceError>>,
-    _guard: G,
+    guard: G,
     phase: SlotPhase,
     sampler: Option<TokenSampler>,
     recent: Vec<i32>,
@@ -75,12 +179,17 @@ impl<G> ActiveSlot<G> {
         self.cancel.is_cancelled() || self.tx.is_closed()
     }
 
-    fn finish(mut self, target: &mut impl CausalTarget, cancelled: bool) {
-        target.reset_slot(self.slot_id).ok();
-        if let SlotPhase::Decoding { t_dec, .. } = self.phase {
+    fn finish(mut self, backend: &mut impl BatchSlotBackend, cancelled: bool) {
+        backend.record_recent_prompt(&self.req.prompt_ids);
+        if let SlotPhase::Decoding {
+            t_dec,
+            decode_steps,
+            ..
+        } = self.phase
+        {
             let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
             if let Some(mut stats) = self.spec_stats.take() {
-                stats.decode_ms = decode_ms;
+                stats.decode_ms += decode_ms;
                 stats.cancelled = cancelled;
                 let out = CustomSpecOutput {
                     generated: std::mem::take(&mut self.metrics.generated),
@@ -92,24 +201,45 @@ impl<G> ActiveSlot<G> {
                 fill_custom_spec(&mut self.metrics, out);
             } else {
                 self.metrics.decode_ms = decode_ms;
+                self.metrics.verify_rounds = decode_steps;
+                let emitted = self.metrics.generated.len().saturating_sub(1);
+                if decode_steps > 0 {
+                    let steps = decode_steps as f64;
+                    self.metrics.ms_per_step = decode_ms / steps;
+                    self.metrics.tokens_per_step = (emitted as f64) / steps;
+                }
                 self.metrics.tok_s =
                     crate::compute_decode_tok_s(self.metrics.generated.len(), decode_ms);
             }
         }
         self.metrics.cancelled = cancelled;
+        let prompt_new = self
+            .req
+            .prompt_ids
+            .len()
+            .saturating_sub(self.metrics.cached_tokens.max(0) as usize);
+        backend.finish_slot_metrics(self.slot_id, &mut self.metrics, prompt_new);
+        let _ = backend.reset_slot(self.slot_id);
+        drop(self.guard);
         let _ = self.reply.send(Ok(self.metrics));
     }
 
-    fn fail(self, target: &mut impl CausalTarget, err: EngineError) {
-        target.reset_slot(self.slot_id).ok();
+    fn fail(self, backend: &mut impl BatchSlotBackend, err: EngineError) {
+        backend.discard_slot_metrics(self.slot_id);
+        let _ = backend.reset_slot(self.slot_id);
+        drop(self.guard);
         let _ = self.reply.send(Err(err.into_server_error()));
     }
 }
 
-/// Fixed-capacity continuous-batching slot pool (`0..max_slots`) driven by the `xedeek-gpu` thread.
+/// Fixed-capacity continuous-batching slot pool (`0..max_slots`, `max_slots <= 8`)
+/// driven by the immortal `xedeek-gpu` thread.
 pub(crate) struct SlotPool<G> {
     slots: Vec<Option<ActiveSlot<G>>>,
     prefill_chunk_m: usize,
+    idle_prefill_chunk_m: usize,
+    topk_vals: [f32; MAX_VERIFY_M * LM_VERIFY_TOPK],
+    topk_ids: [i32; MAX_VERIFY_M * LM_VERIFY_TOPK],
 }
 
 impl<G> SlotPool<G> {
@@ -117,20 +247,28 @@ impl<G> SlotPool<G> {
     #[must_use]
     pub(crate) fn new(max_slots: usize) -> Self {
         let cap = max_slots.clamp(1, MAX_VERIFY_M);
-        let mut slots = Vec::with_capacity(cap);
-        for _ in 0..cap {
-            slots.push(None);
-        }
         Self {
-            slots,
+            slots: (0..cap).map(|_| None).collect(),
             prefill_chunk_m: CB_PREFILL_CHUNK_M,
+            idle_prefill_chunk_m: CB_PREFILL_CHUNK_M,
+            topk_vals: [0.0f32; MAX_VERIFY_M * LM_VERIFY_TOPK],
+            topk_ids: [0i32; MAX_VERIFY_M * LM_VERIFY_TOPK],
         }
     }
 
-    /// Overrides the chunked-prefill size (primarily for deterministic unit testing).
+    /// Configures the chunk size used when no slots are actively decoding (`decoding_slots == 0`).
+    #[must_use]
+    pub(crate) fn with_idle_prefill_chunk_m(mut self, chunk_m: usize) -> Self {
+        self.idle_prefill_chunk_m = chunk_m.max(1);
+        self
+    }
+
+    /// Overrides the interleaved prefill chunk size (for deterministic unit testing).
     #[cfg(test)]
     pub(crate) fn with_prefill_chunk_m(mut self, chunk_m: usize) -> Self {
-        self.prefill_chunk_m = chunk_m.max(1);
+        let c = chunk_m.max(1);
+        self.prefill_chunk_m = c;
+        self.idle_prefill_chunk_m = self.idle_prefill_chunk_m.min(c);
         self
     }
 
@@ -149,18 +287,25 @@ impl<G> SlotPool<G> {
     /// Adopts a `B == 1` speculative continuation directly into `slot_id` in `Decoding` phase.
     pub(crate) fn adopt_spec_continuation(
         &mut self,
+        backend: &mut impl BatchSlotBackend,
         slot_id: usize,
         pending: PendingRequest<G>,
         max_gen: usize,
         cont: SpecContinuation,
     ) {
+        let prompt_new = pending
+            .req
+            .prompt_ids
+            .len()
+            .saturating_sub(cont.cached_tokens);
+        backend.adopt_slot_metrics(slot_id, prompt_new);
         let greedy = pending.req.sampling.is_pure_greedy();
         let sampler = (!greedy).then(|| TokenSampler::new(pending.req.sampling.clone()));
         let metrics = GenMetrics {
             generated: cont.generated,
             cache_tier: cont.cache_tier,
-            cached_tokens: cont.cached_tokens,
-            prefix_restore_ms: cont.prefix_restore_ms,
+            cached_tokens: cont.cached_tokens as i32,
+            prefix_restore_ms: cont.restore_ms,
             prefill_ms: cont.prefill_ms,
             ..Default::default()
         };
@@ -171,11 +316,12 @@ impl<G> SlotPool<G> {
             tx: pending.tx,
             cancel: pending.cancel,
             reply: pending.reply,
-            _guard: pending.guard,
+            guard: pending.guard,
             phase: SlotPhase::Decoding {
                 cur_tok: cont.cur_tok,
                 pos: cont.cur_pos,
                 t_dec: cont.t_dec,
+                decode_steps: 0,
             },
             sampler,
             recent: cont.recent,
@@ -184,8 +330,65 @@ impl<G> SlotPool<G> {
         });
     }
 
+    /// If Slot `0` is the sole active slot and is in `Decoding` phase, extracts it so the
+    /// runner can resume `B == 1` speculative decoding cleanly.
+    pub(crate) fn take_lone_slot0_for_spec(
+        &mut self,
+        backend: &mut impl BatchSlotBackend,
+    ) -> Option<LoneSlot0SpecResume<G>> {
+        if self.active_count() != 1
+            || !matches!(
+                self.slots
+                    .first()
+                    .and_then(Option::as_ref)
+                    .map(|s| &s.phase),
+                Some(SlotPhase::Decoding { .. })
+            )
+        {
+            return None;
+        }
+        let mut slot = self.slots[0].take()?;
+        let SlotPhase::Decoding {
+            cur_tok,
+            pos,
+            t_dec,
+            decode_steps,
+        } = slot.phase
+        else {
+            return None;
+        };
+        backend.restore_slot0_metrics();
+        let mut stats = slot.spec_stats.take().unwrap_or_else(|| SpeculativeStats {
+            verify_rounds: decode_steps,
+            total_emitted: slot.metrics.generated.len().saturating_sub(1),
+            k_choice_counts: slot.metrics.k_hist,
+            ..Default::default()
+        });
+        if stats.prefill_ms <= 0.0 {
+            stats.prefill_ms = slot.metrics.prefill_ms;
+        }
+        stats.decode_ms += t_dec.elapsed().as_secs_f64() * 1000.0;
+        Some(LoneSlot0SpecResume {
+            req: slot.req,
+            max_gen: slot.max_gen,
+            tx: slot.tx,
+            cancel: slot.cancel,
+            reply: slot.reply,
+            guard: slot.guard,
+            cur_tok,
+            cur_pos: pos,
+            generated: slot.metrics.generated,
+            recent: slot.recent,
+            sampler: slot.sampler,
+            stats,
+            cache_tier: slot.metrics.cache_tier,
+            cached_tokens: slot.metrics.cached_tokens.max(0) as usize,
+            restore_ms: slot.metrics.prefix_restore_ms,
+        })
+    }
+
     /// Immediately reaps any active slot whose client disconnected or cancelled, reclaiming its KV pages.
-    pub(crate) fn reap_cancelled(&mut self, target: &mut impl CausalTarget) -> usize {
+    pub(crate) fn reap_cancelled(&mut self, backend: &mut impl BatchSlotBackend) -> usize {
         let mut reaped = 0usize;
         for slot_opt in &mut self.slots {
             if slot_opt
@@ -193,7 +396,7 @@ impl<G> SlotPool<G> {
                 .is_some_and(ActiveSlot::is_cancelled_or_closed)
             {
                 if let Some(slot) = slot_opt.take() {
-                    slot.finish(target, true);
+                    slot.finish(backend, true);
                     reaped += 1;
                 }
             }
@@ -202,10 +405,10 @@ impl<G> SlotPool<G> {
     }
 
     /// Cancels and reclaims all active slots (used on engine shutdown).
-    pub(crate) fn cancel_all(&mut self, target: &mut impl CausalTarget) {
+    pub(crate) fn cancel_all(&mut self, backend: &mut impl BatchSlotBackend) {
         for slot_opt in &mut self.slots {
             if let Some(slot) = slot_opt.take() {
-                slot.finish(target, true);
+                slot.finish(backend, true);
             }
         }
     }
@@ -213,58 +416,62 @@ impl<G> SlotPool<G> {
     /// Admits queued requests into free slots whenever both a slot and sufficient shared KV pages exist.
     pub(crate) fn admit_from_pending(
         &mut self,
-        target: &mut impl CausalTarget,
-        max_ctx: usize,
+        backend: &mut impl BatchSlotBackend,
         pending: &mut VecDeque<PendingRequest<G>>,
     ) {
+        let max_ctx = backend.max_ctx();
         while let Some(slot_id) = self.first_free_slot() {
             let Some(front) = pending.front() else {
                 break;
             };
+            // Multimodal requests wait for active text slots to drain and run exclusively on Slot 0.
+            if !front.req.multimodal_inputs.is_empty() {
+                break;
+            }
             let prompt_len = front.req.prompt_ids.len();
             let max_gen = front.req.max_tokens.min(max_ctx.saturating_sub(prompt_len));
             if max_gen == 0 || front.cancel.is_cancelled() || front.tx.is_closed() {
                 let item = pending.pop_front().expect("front exists");
-                let _ = item.reply.send(Ok(GenMetrics {
-                    cancelled: item.cancel.is_cancelled() || item.tx.is_closed(),
-                    ..Default::default()
-                }));
+                let cancelled = item.cancel.is_cancelled() || item.tx.is_closed();
+                finish_pending(
+                    item,
+                    Ok(GenMetrics {
+                        cancelled,
+                        ..Default::default()
+                    }),
+                );
                 continue;
             }
-            if !target.can_fit_slot(slot_id, prompt_len) {
+            if !backend.can_fit_slot(slot_id, prompt_len) {
                 break;
             }
             let item = pending.pop_front().expect("front exists");
             let greedy = item.req.sampling.is_pure_greedy();
-            let max_restore = if greedy {
-                prompt_len
-            } else {
-                prompt_len.saturating_sub(1)
-            };
+            let allow_l1 = self.active_count() == 0 && slot_id == 0 && pending.is_empty();
+            if !allow_l1 {
+                backend.invalidate_l1();
+            }
             let t_pre = Instant::now();
-            let restore = match target.try_restore_prefix_slot(
+            backend.begin_slot_metrics(slot_id);
+            let outcome = match backend.try_restore_prefix_slot(
                 slot_id,
                 &item.req.prompt_ids,
-                max_restore,
                 !greedy,
+                allow_l1,
             ) {
-                Ok(r) => r,
+                Ok(o) => o,
                 Err(err) => {
-                    target.reset_slot(slot_id).ok();
-                    let _ = item.reply.send(Err(err.into_server_error()));
+                    backend.discard_slot_metrics(slot_id);
+                    let _ = backend.reset_slot(slot_id);
+                    finish_pending(item, Err(err.into_server_error()));
                     continue;
                 }
             };
-            if restore.cached_tokens == 0 {
-                if let Err(err) = target.reset_slot(slot_id) {
-                    let _ = item.reply.send(Err(err.into_server_error()));
-                    continue;
-                }
-            }
+
             let mut metrics = GenMetrics {
-                cache_tier: restore.cache_tier,
-                cached_tokens: restore.cached_tokens as i32,
-                prefix_restore_ms: restore.restore_ms,
+                cache_tier: outcome.cache_tier,
+                cached_tokens: outcome.cached_tokens as i32,
+                prefix_restore_ms: outcome.restore_ms,
                 ..Default::default()
             };
             let sampler = (!greedy).then(|| TokenSampler::new(item.req.sampling.clone()));
@@ -274,9 +481,9 @@ impl<G> SlotPool<G> {
                 item.req.prompt_ids.clone()
             };
 
-            if restore.cached_tokens == prompt_len {
-                let first_tok = restore.exact_next_token.unwrap_or(0);
-                metrics.prefill_ms = restore.restore_ms;
+            let phase = if outcome.cached_tokens == prompt_len {
+                let first_tok = outcome.exact_next_token.unwrap_or(0);
+                metrics.prefill_ms = outcome.restore_ms;
                 metrics.generated.push(first_tok);
                 if !greedy {
                     recent.push(first_tok);
@@ -286,72 +493,68 @@ impl<G> SlotPool<G> {
                     TokenBatch::from_tokens(vec![first_tok]),
                     &item.cancel,
                 );
-                let hit_eos = item.req.is_eos_token(first_tok);
-                if send_err
-                    || item.cancel.is_cancelled()
-                    || hit_eos
+                backend.mark_slot_first_token(slot_id, outcome.cached_tokens, 0);
+                let cancelled = send_err || item.cancel.is_cancelled();
+                if cancelled
+                    || item.req.is_eos_token(first_tok)
                     || metrics.generated.len() >= max_gen
+                    || prompt_len >= max_ctx
                 {
-                    target.reset_slot(slot_id).ok();
-                    metrics.cancelled = send_err || item.cancel.is_cancelled();
-                    let _ = item.reply.send(Ok(metrics));
+                    backend.record_recent_prompt(&item.req.prompt_ids);
+                    metrics.cancelled = cancelled;
+                    backend.finish_slot_metrics(slot_id, &mut metrics, 0);
+                    let _ = backend.reset_slot(slot_id);
+                    finish_pending(item, Ok(metrics));
                     continue;
                 }
-                self.slots[slot_id] = Some(ActiveSlot {
-                    slot_id,
-                    req: item.req,
-                    max_gen,
-                    tx: item.tx,
-                    cancel: item.cancel,
-                    reply: item.reply,
-                    _guard: item.guard,
-                    phase: SlotPhase::Decoding {
-                        cur_tok: first_tok,
-                        pos: prompt_len,
-                        t_dec: Instant::now(),
-                    },
-                    sampler,
-                    recent,
-                    metrics,
-                    spec_stats: None,
-                });
+                SlotPhase::Decoding {
+                    cur_tok: first_tok,
+                    pos: prompt_len,
+                    t_dec: Instant::now(),
+                    decode_steps: 0,
+                }
             } else {
-                self.slots[slot_id] = Some(ActiveSlot {
-                    slot_id,
-                    req: item.req,
-                    max_gen,
-                    tx: item.tx,
-                    cancel: item.cancel,
-                    reply: item.reply,
-                    _guard: item.guard,
-                    phase: SlotPhase::Prefilling {
-                        cursor: restore.cached_tokens,
-                        t_pre,
-                    },
-                    sampler,
-                    recent,
-                    metrics,
-                    spec_stats: None,
-                });
-            }
+                SlotPhase::Prefilling {
+                    cursor: outcome.cached_tokens,
+                    t_pre,
+                }
+            };
+            self.slots[slot_id] = Some(ActiveSlot {
+                slot_id,
+                req: item.req,
+                max_gen,
+                tx: item.tx,
+                cancel: item.cancel,
+                reply: item.reply,
+                guard: item.guard,
+                phase,
+                sampler,
+                recent,
+                metrics,
+                spec_stats: None,
+            });
         }
     }
 
-    /// Executes one iteration of chunked prefill (at most one chunk) + one batched decode step
-    /// across all currently decoding slots.
-    pub(crate) fn step_once(
-        &mut self,
-        target: &mut impl CausalTarget,
-        max_ctx: usize,
-        vvals: &mut [f32],
-        vids: &mut [i32],
-    ) {
-        self.step_one_prefill_chunk(target, max_ctx);
-        self.step_decode_batch(target, max_ctx, vvals, vids);
+    /// Executes one iteration: reap cancelled -> at most 1 prefill chunk -> 1 batched `M = B, k = 0`
+    /// decode step across all currently decoding slots.
+    pub(crate) fn step_once(&mut self, backend: &mut impl BatchSlotBackend) {
+        self.reap_cancelled(backend);
+        if self.active_count() > 1 {
+            backend.invalidate_l1();
+        }
+        self.step_one_prefill_chunk(backend);
+        self.reap_cancelled(backend);
+        self.step_decode_batch(backend);
     }
 
-    fn step_one_prefill_chunk(&mut self, target: &mut impl CausalTarget, max_ctx: usize) {
-        let Some(idx) = self.slots.iter().position(|s| {
+    fn step_one_prefill_chunk(&mut self, backend: &mut impl BatchSlotBackend) {
+        let has_decoding_slots = self
+            .slots
+            .iter()
+            .flatten()
+            .any(|s| matches!(s.phase, SlotPhase::Decoding { .. }));
+        let Some(slot_id) = self.slots.iter().position(|s| {
             matches!(
                 s.as_ref().map(|a| &a.phase),
                 Some(SlotPhase::Prefilling { .. })
@@ -359,52 +562,65 @@ impl<G> SlotPool<G> {
         }) else {
             return;
         };
-        let mut slot = self.slots[idx].take().expect("slot present");
+        let Some(slot) = self.slots[slot_id].as_mut() else {
+            return;
+        };
         let SlotPhase::Prefilling { cursor, t_pre } = slot.phase else {
-            unreachable!()
+            return;
         };
         let prompt_len = slot.req.prompt_ids.len();
-        let next_cp = crate::kv::build_checkpoints(prompt_len, cursor, 0, &slot.req.cache_plan)
-            .into_iter()
-            .next();
-        let mut take = (prompt_len - cursor).min(self.prefill_chunk_m);
-        let hit_cp = next_cp.is_some_and(|cp| cp <= cursor + take);
-        if let Some(cp) = next_cp.filter(|&cp| cp <= cursor + take) {
-            take = cp - cursor;
+        let chunk_limit = if has_decoding_slots {
+            self.prefill_chunk_m
+        } else {
+            self.idle_prefill_chunk_m
         }
+        .min(backend.max_prefill_chunk_m().max(1));
+        let mut take = (prompt_len - cursor).min(chunk_limit);
+        let hit_cp = if backend.save_mid_prefill_checkpoints() {
+            let next_cp = crate::kv::build_checkpoints(prompt_len, cursor, 0, &slot.req.cache_plan)
+                .into_iter()
+                .next();
+            if let Some(cp) = next_cp.filter(|&cp| cp <= cursor + take) {
+                take = cp - cursor;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let is_last = cursor + take == prompt_len;
         let greedy = slot.sampler.is_none();
-
-        let res = target.prefill_chunk_slot(
-            slot.slot_id,
+        let (argmax_tok, logits_opt) = match backend.prefill_chunk_slot(
+            slot_id,
             &slot.req.prompt_ids[cursor..cursor + take],
             cursor,
             is_last,
             is_last && !greedy,
-        );
-        let (argmax_tok, logits_opt) = match res {
+        ) {
             Ok(v) => v,
             Err(err) => {
-                slot.fail(target, err);
+                if let Some(failed) = self.slots[slot_id].take() {
+                    failed.fail(backend, err);
+                }
                 return;
             }
         };
-
-        if hit_cp {
-            let _ = target
-                .save_prefix_checkpoint_slot(slot.slot_id, &slot.req.prompt_ids[..cursor + take]);
+        if hit_cp && !is_last {
+            let _ = backend.save_prefix_checkpoint_slot(
+                slot_id,
+                &slot.req.prompt_ids[..cursor + take],
+                None,
+                &slot.req.cache_plan,
+            );
         }
-
         if !is_last {
             slot.phase = SlotPhase::Prefilling {
                 cursor: cursor + take,
                 t_pre,
             };
-            self.slots[idx] = Some(slot);
             return;
         }
-
-        let _ = target.save_prefix_checkpoint_slot(slot.slot_id, &slot.req.prompt_ids);
         slot.metrics.prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
         let first_tok = match (slot.sampler.as_mut(), logits_opt) {
             (Some(smp), Some(mut logits)) => smp.sample(&mut logits, &slot.recent),
@@ -414,89 +630,107 @@ impl<G> SlotPool<G> {
         if slot.sampler.is_some() {
             slot.recent.push(first_tok);
         }
+        let _ = backend.save_prefix_checkpoint_slot(
+            slot_id,
+            &slot.req.prompt_ids,
+            Some(argmax_tok),
+            &slot.req.cache_plan,
+        );
         let send_err = !send_stream_event(
             &slot.tx,
             TokenBatch::from_tokens(vec![first_tok]),
             &slot.cancel,
         );
+        let cached = slot.metrics.cached_tokens.max(0) as usize;
+        backend.mark_slot_first_token(slot_id, cached, prompt_len.saturating_sub(cached));
         let cancelled = send_err || slot.cancel.is_cancelled();
-        let hit_eos = slot.req.is_eos_token(first_tok);
         if cancelled
-            || hit_eos
+            || slot.req.is_eos_token(first_tok)
             || slot.metrics.generated.len() >= slot.max_gen
-            || prompt_len >= max_ctx
+            || prompt_len >= backend.max_ctx()
         {
-            slot.finish(target, cancelled);
-            return;
+            if let Some(done) = self.slots[slot_id].take() {
+                done.finish(backend, cancelled);
+            }
+        } else {
+            slot.phase = SlotPhase::Decoding {
+                cur_tok: first_tok,
+                pos: prompt_len,
+                t_dec: Instant::now(),
+                decode_steps: 0,
+            };
         }
-        slot.phase = SlotPhase::Decoding {
-            cur_tok: first_tok,
-            pos: prompt_len,
-            t_dec: Instant::now(),
-        };
-        self.slots[idx] = Some(slot);
     }
 
-    fn step_decode_batch(
-        &mut self,
-        target: &mut impl CausalTarget,
-        max_ctx: usize,
-        vvals: &mut [f32],
-        vids: &mut [i32],
-    ) {
-        let mut dec_indices = [0usize; MAX_VERIFY_M];
-        let mut slot_ids = [0usize; MAX_VERIFY_M];
-        let mut cur_toks = [0i32; MAX_VERIFY_M];
-        let mut positions = [0usize; MAX_VERIFY_M];
+    fn step_decode_batch(&mut self, backend: &mut impl BatchSlotBackend) {
+        let mut inputs = [DecodeBatchItem {
+            slot_id: 0,
+            tok_id: 0,
+            pos: 0,
+        }; MAX_VERIFY_M];
         let mut b = 0usize;
-
-        for (idx, slot_opt) in self.slots.iter().enumerate() {
+        for slot in self.slots.iter().flatten() {
             if b >= MAX_VERIFY_M {
                 break;
             }
-            if let Some(slot) = slot_opt {
-                if let SlotPhase::Decoding { cur_tok, pos, .. } = slot.phase {
-                    dec_indices[b] = idx;
-                    slot_ids[b] = slot.slot_id;
-                    cur_toks[b] = cur_tok;
-                    positions[b] = pos;
-                    b += 1;
-                }
+            if let SlotPhase::Decoding { cur_tok, pos, .. } = slot.phase {
+                inputs[b] = DecodeBatchItem {
+                    slot_id: slot.slot_id,
+                    tok_id: cur_tok,
+                    pos,
+                };
+                b += 1;
             }
         }
         if b == 0 {
             return;
         }
-
-        let need = b * LM_VERIFY_TOPK;
-        if let Err(err) = target.decode_batch_topk64(
-            &slot_ids[..b],
-            &cur_toks[..b],
-            &positions[..b],
-            &mut vvals[..need],
-            &mut vids[..need],
+        let batch = &inputs[..b];
+        let single_greedy = b == 1
+            && self.slots[batch[0].slot_id]
+                .as_ref()
+                .is_some_and(|s| s.sampler.is_none());
+        let mut single_greedy_tok = 0i32;
+        if single_greedy {
+            match backend.decode_single_slot_greedy(batch[0]) {
+                Ok(tok) => single_greedy_tok = tok,
+                Err(err) => {
+                    if let Some(slot) = self.slots[batch[0].slot_id].take() {
+                        slot.fail(backend, EngineError::Runtime(err.to_string()));
+                    }
+                    return;
+                }
+            }
+        } else if let Err(err) = backend.decode_batch_slots(
+            batch,
+            &mut self.topk_vals[..b * LM_VERIFY_TOPK],
+            &mut self.topk_ids[..b * LM_VERIFY_TOPK],
         ) {
-            for &idx in &dec_indices[..b] {
-                if let Some(slot) = self.slots[idx].take() {
-                    slot.fail(target, EngineError::Runtime(err.to_string()));
+            for inp in batch {
+                if let Some(slot) = self.slots[inp.slot_id].take() {
+                    slot.fail(backend, EngineError::Runtime(err.to_string()));
                 }
             }
             return;
         }
 
-        for i in 0..b {
-            let idx = dec_indices[i];
-            let Some(mut slot) = self.slots[idx].take() else {
+        let max_ctx = backend.max_ctx();
+        for (bi, inp) in batch.iter().enumerate() {
+            let Some(slot) = self.slots[inp.slot_id].as_mut() else {
                 continue;
             };
-            let r = i * LM_VERIFY_TOPK;
-            let next_tok = match slot.sampler.as_mut() {
-                Some(smp) => smp.sample_from_topk(
-                    &vvals[r..r + LM_VERIFY_TOPK],
-                    &vids[r..r + LM_VERIFY_TOPK],
-                    &slot.recent,
-                ),
-                None => vids[r],
+            let next_tok = if single_greedy {
+                single_greedy_tok
+            } else {
+                let r = bi * LM_VERIFY_TOPK;
+                match slot.sampler.as_mut() {
+                    Some(smp) => smp.sample_from_topk(
+                        &self.topk_vals[r..r + LM_VERIFY_TOPK],
+                        &self.topk_ids[r..r + LM_VERIFY_TOPK],
+                        &slot.recent,
+                    ),
+                    None => self.topk_ids[r],
+                }
             };
             slot.metrics.generated.push(next_tok);
             if slot.sampler.is_some() {
@@ -507,88 +741,65 @@ impl<G> SlotPool<G> {
                 TokenBatch::from_tokens(vec![next_tok]),
                 &slot.cancel,
             );
+            backend.mark_slot_step_emitted(inp.slot_id);
+            if let Some(stats) = slot.spec_stats.as_mut() {
+                stats.verify_rounds += 1;
+                stats.total_emitted += 1;
+                stats.k_choice_counts[0] += 1;
+            } else if let SlotPhase::Decoding { decode_steps, .. } = &mut slot.phase {
+                *decode_steps += 1;
+                slot.metrics.k_hist[0] += 1;
+            }
             let cancelled = send_err || slot.cancel.is_cancelled();
-            let hit_eos = slot.req.is_eos_token(next_tok);
-            let next_pos = positions[i] + 1;
+            let next_pos = inp.pos + 1;
             if let SlotPhase::Decoding { cur_tok, pos, .. } = &mut slot.phase {
                 *cur_tok = next_tok;
                 *pos = next_pos;
             }
             if cancelled
-                || hit_eos
+                || slot.req.is_eos_token(next_tok)
                 || slot.metrics.generated.len() >= slot.max_gen
                 || next_pos >= max_ctx
             {
-                slot.finish(target, cancelled);
-            } else {
-                self.slots[idx] = Some(slot);
+                if let Some(done) = self.slots[inp.slot_id].take() {
+                    done.finish(backend, cancelled);
+                }
             }
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
     use crate::kv::paged::MultiSlotPagePool;
-    use xedeek_runtime::api::PromptCachePlan;
     use xedeek_runtime::sampler::SamplingParams;
-    use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
-    struct MockBatchedTarget {
-        kv: MultiSlotPagePool,
-        prefill_chunks: usize,
-        batch_sizes: Vec<usize>,
+    pub(crate) struct FakeBatchBackend {
+        pub(crate) max_ctx: usize,
+        pub(crate) kv: MultiSlotPagePool,
+        pub(crate) l1_invalidations: usize,
+        pub(crate) allow_l1_calls: Vec<(usize, bool)>,
+        pub(crate) prefill_chunks: Vec<(usize, usize, usize)>,
+        pub(crate) decode_batches: Vec<Vec<(usize, i32, usize)>>,
     }
 
-    impl MockBatchedTarget {
-        fn new(max_pages: usize, per_slot_pages: usize, max_slots: usize) -> Self {
+    impl FakeBatchBackend {
+        pub(crate) fn new(max_pages: usize, per_slot_pages: usize, max_slots: usize) -> Self {
             Self {
+                max_ctx: per_slot_pages * 64,
                 kv: MultiSlotPagePool::new(max_pages, per_slot_pages, max_slots).unwrap(),
-                prefill_chunks: 0,
-                batch_sizes: Vec::new(),
+                l1_invalidations: 0,
+                allow_l1_calls: Vec::new(),
+                prefill_chunks: Vec::new(),
+                decode_batches: Vec::new(),
             }
         }
     }
 
-    impl CausalTarget for MockBatchedTarget {
-        fn runtime_info(&self) -> ModelRuntimeInfo {
-            ModelRuntimeInfo {
-                model_name: "mock-cb".into(),
-                max_ctx: 256,
-                ..Default::default()
-            }
-        }
-        fn load_ms(&self) -> f64 {
-            1.0
-        }
-        fn enter_idle(&mut self) -> Result<(), EngineError> {
-            Ok(())
-        }
-        fn reset_state(&mut self) -> Result<(), EngineError> {
-            self.kv.reset_slot(0);
-            Ok(())
-        }
-        fn prefill(
-            &mut self,
-            prompt: &[i32],
-            pos: usize,
-            _: bool,
-            _: bool,
-        ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-            self.prefill_chunk_slot(0, prompt, pos, true, false)
-        }
-        fn decode_one(
-            &mut self,
-            tok: i32,
-            pos: usize,
-            _: bool,
-        ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-            self.kv.ensure_tokens(0, pos + 1)?;
-            Ok((tok + 1, None))
-        }
-        fn max_batch_size(&self) -> usize {
-            self.kv.max_slots()
+    impl BatchSlotBackend for FakeBatchBackend {
+        fn max_ctx(&self) -> usize {
+            self.max_ctx
         }
         fn can_fit_slot(&self, slot: usize, total_tokens: usize) -> bool {
             self.kv.can_fit_tokens(slot, total_tokens)
@@ -597,173 +808,265 @@ mod tests {
             self.kv.reset_slot(slot);
             Ok(())
         }
+        fn try_restore_prefix_slot(
+            &mut self,
+            slot: usize,
+            _prompt_ids: &[i32],
+            _need_logits: bool,
+            allow_l1: bool,
+        ) -> Result<PrefixRestore, EngineError> {
+            self.allow_l1_calls.push((slot, allow_l1));
+            self.kv.reset_slot(slot);
+            Ok(PrefixRestore::default())
+        }
+        fn save_prefix_checkpoint_slot(
+            &mut self,
+            _slot: usize,
+            _prompt_ids: &[i32],
+            _next_tok: Option<i32>,
+            _cache_plan: &PromptCachePlan,
+        ) -> Result<(), EngineError> {
+            Ok(())
+        }
         fn prefill_chunk_slot(
             &mut self,
             slot: usize,
-            chunk: &[i32],
+            toks: &[i32],
             pos_start: usize,
-            _: bool,
-            _: bool,
+            _compute_logits: bool,
+            _want_logits: bool,
         ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-            self.prefill_chunks += 1;
-            self.kv.ensure_tokens(slot, pos_start + chunk.len())?;
-            Ok((chunk.last().copied().unwrap_or(0) + 1, None))
+            self.kv.ensure_tokens(slot, pos_start + toks.len())?;
+            self.prefill_chunks.push((slot, pos_start, toks.len()));
+            Ok((100 + slot as i32, None))
         }
-        fn decode_batch_topk64(
+        fn decode_batch_slots(
             &mut self,
-            slots: &[usize],
-            tokens: &[i32],
-            positions: &[usize],
-            out_vals: &mut [f32],
-            out_ids: &mut [i32],
+            inputs: &[DecodeBatchItem],
+            out_topk_vals: &mut [f32],
+            out_topk_ids: &mut [i32],
         ) -> Result<(), EngineError> {
-            self.batch_sizes.push(slots.len());
-            for i in 0..slots.len() {
-                self.kv.ensure_tokens(slots[i], positions[i] + 1)?;
-                out_vals[i * LM_VERIFY_TOPK] = 1.0;
-                out_ids[i * LM_VERIFY_TOPK] = tokens[i] + 1;
+            let mut rec = Vec::with_capacity(inputs.len());
+            for (bi, inp) in inputs.iter().enumerate() {
+                self.kv.ensure_tokens(inp.slot_id, inp.pos + 1)?;
+                rec.push((inp.slot_id, inp.tok_id, inp.pos));
+                out_topk_vals[bi * LM_VERIFY_TOPK] = 10.0;
+                out_topk_ids[bi * LM_VERIFY_TOPK] = inp.tok_id + 1;
             }
+            self.decode_batches.push(rec);
             Ok(())
+        }
+        fn invalidate_l1(&mut self) {
+            self.l1_invalidations += 1;
         }
     }
 
-    fn make_pending(
-        prompt: Vec<i32>,
-        max_tokens: usize,
-        cancel: CancellationToken,
-    ) -> (
+    pub(crate) type TestReqTuple = (
         PendingRequest<()>,
         mpsc::Receiver<TokenBatch>,
+        CancellationToken,
         oneshot::Receiver<Result<GenMetrics, InferenceError>>,
-    ) {
-        let (tx, rx) = mpsc::channel(16);
+    );
+
+    pub(crate) fn make_pending_req(prompt_ids: Vec<i32>, max_tokens: usize) -> TestReqTuple {
+        let (tx, rx) = mpsc::channel(32);
+        let cancel = CancellationToken::new();
         let (reply_tx, reply_rx) = oneshot::channel();
-        let req = GenerateRequest {
-            prompt_ids: prompt,
-            cache_plan: PromptCachePlan::default(),
-            max_tokens,
-            eos_id: -1,
-            stop_token_ids: Vec::new(),
-            sampling: SamplingParams::greedy(),
-            multimodal_inputs: Vec::new(),
-        };
-        (
-            PendingRequest {
-                req,
-                tx,
-                cancel,
-                reply: reply_tx,
-                guard: (),
+        let pending = PendingRequest {
+            req: GenerateRequest {
+                prompt_ids,
+                max_tokens,
+                eos_id: -1,
+                stop_token_ids: Vec::new(),
+                sampling: SamplingParams::greedy(),
+                cache_plan: PromptCachePlan::default(),
+                multimodal_inputs: Vec::new(),
             },
-            rx,
-            reply_rx,
-        )
+            tx,
+            cancel: cancel.clone(),
+            reply: reply_tx,
+            guard: (),
+        };
+        (pending, rx, cancel, reply_rx)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{make_pending_req, FakeBatchBackend};
+    use super::*;
 
     #[test]
     fn slot_pool_interleaves_chunked_prefill_batches_decode_and_reclaims_cancelled() {
-        let mut target = MockBatchedTarget::new(6, 3, 2);
+        let mut backend = FakeBatchBackend::new(6, 3, 2);
         let mut pool = SlotPool::new(2).with_prefill_chunk_m(2);
         let mut pending = VecDeque::new();
-        let mut vvals = [0.0f32; MAX_VERIFY_M * LM_VERIFY_TOPK];
-        let mut vids = [0i32; MAX_VERIFY_M * LM_VERIFY_TOPK];
 
-        let (p0, _rx0, mut r0) = make_pending(vec![10, 11, 12, 13], 3, CancellationToken::new());
-        let (p1, _rx1, mut r1) = make_pending(vec![100, 101], 3, CancellationToken::new());
+        let (p0, _rx0, _c0, mut r0) = make_pending_req(vec![10, 11, 12, 13], 3);
+        let (p1, _rx1, _c1, mut r1) = make_pending_req(vec![100, 101], 3);
         pending.push_back(p0);
         pending.push_back(p1);
 
-        pool.admit_from_pending(&mut target, 256, &mut pending);
+        pool.admit_from_pending(&mut backend, &mut pending);
         assert_eq!(pool.active_count(), 2);
+        assert_eq!(backend.allow_l1_calls, vec![(0, false), (1, false)]);
+        assert!(backend.l1_invalidations >= 2);
 
-        // Step 1: slot 0 prefills chunk 1 (tokens 0..2), no decode slots yet.
-        pool.step_once(&mut target, 256, &mut vvals, &mut vids);
-        assert_eq!(target.prefill_chunks, 1);
-        assert_eq!(target.batch_sizes, [] as [usize; 0]);
+        pool.step_once(&mut backend);
+        assert_eq!(backend.prefill_chunks, vec![(0, 0, 2)]);
+        assert_eq!(backend.decode_batches.len(), 0);
 
-        // Step 2: slot 0 finishes prefill (tokens 2..4 -> emits 14) and decodes 15.
-        pool.step_once(&mut target, 256, &mut vvals, &mut vids);
-        assert_eq!(target.prefill_chunks, 2);
-        assert_eq!(target.batch_sizes, vec![1]);
+        pool.step_once(&mut backend);
+        assert_eq!(backend.prefill_chunks, vec![(0, 0, 2), (0, 2, 2)]);
+        assert_eq!(backend.decode_batches.len(), 1);
+        assert_eq!(backend.decode_batches[0].len(), 1);
 
-        // Step 3: slot 1 finishes prefill (emits 102) and BOTH slots decode together (B = 2)!
-        pool.step_once(&mut target, 256, &mut vvals, &mut vids);
-        assert_eq!(target.prefill_chunks, 3);
-        assert_eq!(target.batch_sizes, vec![1, 2]);
-        let m0 = r0.try_recv().unwrap().unwrap();
-        assert_eq!(m0.generated, vec![14, 15, 16]);
+        pool.step_once(&mut backend);
+        assert_eq!(backend.prefill_chunks.len(), 3);
+        assert_eq!(backend.decode_batches[1].len(), 2);
+        assert_eq!(
+            r0.try_recv().unwrap().unwrap().generated,
+            vec![100, 101, 102]
+        );
         assert_eq!(pool.active_count(), 1);
 
-        // Step 4: slot 1 completes its final token and releases its KV pages.
-        pool.step_once(&mut target, 256, &mut vvals, &mut vids);
-        let m1 = r1.try_recv().unwrap().unwrap();
-        assert_eq!(m1.generated, vec![102, 103, 104]);
+        pool.step_once(&mut backend);
+        assert_eq!(
+            r1.try_recv().unwrap().unwrap().generated,
+            vec![101, 102, 103]
+        );
         assert_eq!(pool.active_count(), 0);
-        assert_eq!(target.kv.free_pages(), 6);
+        assert_eq!(backend.kv.free_pages(), 6);
 
-        // Mid-stream cancellation immediately reaps slot and reclaims KV pages.
-        let cancel = CancellationToken::new();
-        let (p2, _rx2, mut r2) = make_pending(vec![50, 51], 5, cancel.clone());
+        let (p2, _rx2, cancel, mut r2) = make_pending_req(vec![50, 51], 5);
         pending.push_back(p2);
-        pool.admit_from_pending(&mut target, 256, &mut pending);
-        pool.step_once(&mut target, 256, &mut vvals, &mut vids);
+        pool.admit_from_pending(&mut backend, &mut pending);
+        pool.step_once(&mut backend);
         assert_eq!(pool.active_count(), 1);
-        assert_eq!(target.kv.free_pages(), 5);
+        assert_eq!(backend.kv.free_pages(), 5);
 
         cancel.cancel();
-        assert_eq!(pool.reap_cancelled(&mut target), 1);
+        assert_eq!(pool.reap_cancelled(&mut backend), 1);
         assert_eq!(pool.active_count(), 0);
-        assert_eq!(target.kv.free_pages(), 6);
-        let m2 = r2.try_recv().unwrap().unwrap();
-        assert!(m2.cancelled);
+        assert_eq!(backend.kv.free_pages(), 6);
+        assert!(r2.try_recv().unwrap().unwrap().cancelled);
     }
 
     #[test]
-    fn slot_pool_adopts_spec_continuation_into_batched_decode() {
-        let mut target = MockBatchedTarget::new(6, 3, 2);
-        let mut pool = SlotPool::new(2);
+    fn slot_pool_adopts_spec_continuation_and_hands_back_lone_slot0() {
+        let mut backend = FakeBatchBackend::new(16, 8, 4);
+        let mut pool = SlotPool::new(4).with_prefill_chunk_m(8);
         let mut pending = VecDeque::new();
-        let mut vvals = [0.0f32; MAX_VERIFY_M * LM_VERIFY_TOPK];
-        let mut vids = [0i32; MAX_VERIFY_M * LM_VERIFY_TOPK];
 
-        let (p0, _rx0, mut r0) = make_pending(vec![1, 2], 4, CancellationToken::new());
-        let (p1, _rx1, mut r1) = make_pending(vec![20, 21], 2, CancellationToken::new());
-        target.kv.ensure_tokens(0, 4).unwrap();
+        let (req0, _rx0, _c0, _rep0) = make_pending_req(vec![1, 2], 5);
         pool.adopt_spec_continuation(
+            &mut backend,
             0,
-            p0,
-            4,
+            req0,
+            5,
             SpecContinuation {
-                cur_tok: 4,
-                cur_pos: 4,
-                generated: vec![3, 4],
-                recent: Vec::new(),
+                cur_tok: 50,
+                cur_pos: 3,
+                generated: vec![50],
+                recent: vec![1, 2, 50],
                 t_dec: Instant::now(),
-                stats: SpeculativeStats {
-                    verify_rounds: 1,
-                    total_emitted: 2,
-                    ..Default::default()
-                },
+                stats: SpeculativeStats::default(),
                 cache_tier: 0,
                 cached_tokens: 0,
-                prefix_restore_ms: 0.0,
+                restore_ms: 0.0,
                 prefill_ms: 1.0,
             },
         );
-        pending.push_back(p1);
-        pool.admit_from_pending(&mut target, 256, &mut pending);
+        let (req1, _rx1, _c1, mut rep1) = make_pending_req(vec![7, 8], 1);
+        pending.push_back(req1);
+        pool.admit_from_pending(&mut backend, &mut pending);
         assert_eq!(pool.active_count(), 2);
 
-        // Slot 1 prefills (emits 22), then BOTH slots decode in one B=2 step (5 and 23).
-        pool.step_once(&mut target, 256, &mut vvals, &mut vids);
-        assert_eq!(target.batch_sizes, vec![2]);
-        let m1 = r1.try_recv().unwrap().unwrap();
-        assert_eq!(m1.generated, vec![22, 23]);
+        pool.step_once(&mut backend);
+        assert_eq!(pool.active_count(), 1);
+        assert_eq!(rep1.try_recv().unwrap().unwrap().generated, vec![101]);
 
-        // Slot 0 finishes its final token (6).
-        pool.step_once(&mut target, 256, &mut vvals, &mut vids);
-        let m0 = r0.try_recv().unwrap().unwrap();
-        assert_eq!(m0.generated, vec![3, 4, 5, 6]);
-        assert_eq!(target.kv.free_pages(), 6);
+        let resume = pool
+            .take_lone_slot0_for_spec(&mut backend)
+            .expect("lone slot 0 ready for spec resume");
+        assert_eq!(pool.active_count(), 0);
+        assert_eq!(resume.cur_tok, 51);
+        assert_eq!(resume.cur_pos, 4);
+        assert_eq!(resume.generated, vec![50, 51]);
+    }
+
+    #[test]
+    fn slot_pool_uses_full_chunk_when_idle_and_256_when_decoding() {
+        let mut backend = FakeBatchBackend::new(32, 16, 4);
+        let mut pool = SlotPool::new(4).with_idle_prefill_chunk_m(512);
+        let mut pending = VecDeque::new();
+
+        let (req0, _rx0, _c0, _rep0) = make_pending_req(vec![1; 512], 5);
+        pending.push_back(req0);
+        pool.admit_from_pending(&mut backend, &mut pending);
+        assert_eq!(pool.active_count(), 1);
+        assert_eq!(backend.allow_l1_calls, vec![(0, true)]);
+
+        pool.step_once(&mut backend);
+        assert_eq!(backend.prefill_chunks, vec![(0, 0, 512)]);
+        assert_eq!(backend.decode_batches, vec![vec![(0, 100, 512)]]);
+
+        let (req1, _rx1, _c1, _rep1) = make_pending_req(vec![2; 512], 3);
+        pending.push_back(req1);
+        pool.admit_from_pending(&mut backend, &mut pending);
+        assert_eq!(pool.active_count(), 2);
+        assert!(backend.l1_invalidations >= 1);
+
+        pool.step_once(&mut backend);
+        assert_eq!(backend.prefill_chunks, vec![(0, 0, 512), (1, 0, 256)]);
+        assert_eq!(
+            backend.decode_batches,
+            vec![vec![(0, 100, 512)], vec![(0, 101, 513)]]
+        );
+
+        pool.step_once(&mut backend);
+        assert_eq!(
+            backend.prefill_chunks,
+            vec![(0, 0, 512), (1, 0, 256), (1, 256, 256)]
+        );
+        assert_eq!(
+            backend.decode_batches,
+            vec![
+                vec![(0, 100, 512)],
+                vec![(0, 101, 513)],
+                vec![(0, 102, 514), (1, 101, 512)],
+            ]
+        );
+    }
+
+    #[test]
+    fn admit_from_pending_stops_before_multimodal_request() {
+        let mut backend = FakeBatchBackend::new(16, 8, 4);
+        let mut pool = SlotPool::new(4);
+        let mut pending = VecDeque::new();
+
+        let (text_req, _rx0, _c0, _rep0) = make_pending_req(vec![1, 2, 3], 4);
+        let (mut mm_req, _rx1, _c1, _rep1) = make_pending_req(vec![10, 11, 12, 13], 4);
+        mm_req
+            .req
+            .multimodal_inputs
+            .push(xedeek_runtime::api::MultimodalEmbedding {
+                token_offset: 1,
+                grid_thw: [1, 2, 2],
+                embeddings_f16: vec![0u16; 4],
+            });
+        let (trailing_text, _rx2, _c2, _rep2) = make_pending_req(vec![20, 21], 4);
+        pending.push_back(text_req);
+        pending.push_back(mm_req);
+        pending.push_back(trailing_text);
+
+        pool.admit_from_pending(&mut backend, &mut pending);
+        assert_eq!(pool.active_count(), 1);
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending.front().unwrap().req.multimodal_inputs.len(), 1);
+
+        pool.admit_from_pending(&mut backend, &mut pending);
+        assert_eq!(pool.active_count(), 1);
+        assert_eq!(pending.len(), 2);
     }
 }

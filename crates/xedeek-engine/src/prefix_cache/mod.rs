@@ -1,19 +1,14 @@
 //! Cross-request L1/L2/L3 prefix cache manager (`PrefixCacheManager`) for
 //! `FlashNextRunner`, backed by `crate::kv::{RadixPrefixIndex, NvmePrefixStore}`.
 
-mod l2_index;
-mod l3_store;
-mod restore;
-mod snapshot;
 pub(crate) mod spec_runner;
-mod types;
+mod store;
+mod transfer;
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Instant;
 
-use crate::kv::NvmePrefixStore;
 use xedeek_l0::PinnedHostBuffer;
 use xedeek_runtime::api::PromptCachePlan;
 
@@ -21,32 +16,20 @@ use crate::dflash2::DFlash2Runner;
 use crate::flash_next::model_types::{FlashNextLoadOptions, LoadedModel};
 use crate::flash_next::runtime_ops::{reset_slot_state, reset_states};
 use crate::flash_next::verify::VerifyWorkspace;
+use crate::kv::NvmePrefixStore;
 use crate::EngineError;
-use l2_index::L2SnapshotStore;
-use l3_store::{
-    finalize_staged_checkpoint, load_l3_snapshot, match_l3_meta, open_nvme_store, spill_to_l3,
+use store::{
+    compute_state_layout, finalize_staged_checkpoint, load_l3_snapshot, match_l3_meta,
+    open_nvme_store, AuxTailSnapshot, L2SnapshotStore, PrefixSnapshot, StagedSnapshot,
 };
-use restore::{capture_tail_aux, restore_snapshot_slot};
-use snapshot::{capture_snapshot_slot, ensure_stage_buf, stage_snapshot_d2h};
-use types::{compute_state_layout, AuxTailSnapshot, StagedSnapshot};
+use transfer::{
+    capture_tail_aux, ensure_stage_buf, restore_snapshot_slot, stage_snapshot_d2h_slot,
+};
 
-pub use l3_store::{build_checkpoints, compute_model_fingerprint};
-pub use types::MIN_EXACT_PREFIX_LEN;
+pub use crate::causal_target::PrefixRestore as CacheLookupOutcome;
+pub use store::{build_checkpoints, compute_model_fingerprint, MIN_EXACT_PREFIX_LEN};
 
 const MAX_RECENT_PROMPTS: usize = 8;
-
-/// Outcome of a cross-request L1/L2/L3 prefix cache lookup + restore.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CacheLookupOutcome {
-    /// Cache hit tier (`0`=miss, `1`=L1 in-place, `2`=L2 host RAM, `3`=L3 NVMe SSD).
-    pub cache_tier: i32,
-    /// Number of prompt tokens restored from cache (`0` on miss).
-    pub cached_tokens: usize,
-    /// Time spent restoring cached state into GPU/host memory in milliseconds.
-    pub restore_ms: f64,
-    /// Greedy next token ID when `cached_tokens == prompt_ids.len()`.
-    pub exact_next_token: Option<i32>,
-}
 
 /// Runtime telemetry counters for [`PrefixCacheManager`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -132,12 +115,6 @@ impl PrefixCacheManager {
         self.nvme.is_some() && (plan.allow_l3_spill || *plan == PromptCachePlan::default())
     }
 
-    pub(crate) fn can_save_local(&self, token_len: usize, max_ctx: usize, allow_l3: bool) -> bool {
-        token_len >= MIN_EXACT_PREFIX_LEN
-            && token_len <= max_ctx
-            && (self.l2.max_bytes() > 0 || (allow_l3 && self.nvme.is_some()))
-    }
-
     /// Returns whether live DFlash2 context matches the resident L1 prefix tokens.
     #[must_use]
     pub const fn l1_dflash2_synced(&self) -> bool {
@@ -198,31 +175,23 @@ impl PrefixCacheManager {
     /// Returns aggregate L1/L2/L3 cache statistics.
     #[must_use]
     pub fn stats(&self) -> PrefixCacheStats {
-        PrefixCacheStats {
+        let mut s = PrefixCacheStats {
             l1_hits: self.l1_hits,
             l2_hits: self.l2_hits,
             l3_hits: self.l3_hits,
             l2_entries: self.l2.len(),
             l2_used_bytes: self.l2.used_bytes(),
-            l3_entries: self.nvme.as_ref().map_or(0, NvmePrefixStore::l3_entries),
-            l3_disk_bytes: self.nvme.as_ref().map_or(0, NvmePrefixStore::l3_disk_bytes),
-            l3_unique_blocks: self
-                .nvme
-                .as_ref()
-                .map_or(0, NvmePrefixStore::l3_unique_blocks),
-            l3_blocks_written: self
-                .nvme
-                .as_ref()
-                .map_or(0, NvmePrefixStore::l3_blocks_written),
-            l3_blocks_deduped: self
-                .nvme
-                .as_ref()
-                .map_or(0, NvmePrefixStore::l3_blocks_deduped),
-            l3_prefetch_hits: self
-                .nvme
-                .as_ref()
-                .map_or(0, NvmePrefixStore::l3_prefetch_hits),
+            ..Default::default()
+        };
+        if let Some(n) = self.nvme.as_ref() {
+            s.l3_entries = n.l3_entries();
+            s.l3_disk_bytes = n.l3_disk_bytes();
+            s.l3_unique_blocks = n.l3_unique_blocks();
+            s.l3_blocks_written = n.l3_blocks_written();
+            s.l3_blocks_deduped = n.l3_blocks_deduped();
+            s.l3_prefetch_hits = n.l3_prefetch_hits();
         }
+        s
     }
 
     /// Records the live GPU/host resident sequence after a completed request.
@@ -279,11 +248,29 @@ impl PrefixCacheManager {
         self.lookup_and_restore_slot(model, 0, prompt_ids, need_logits, dflash2_ctx, true)
     }
 
+    fn restore_snap_into_outcome(
+        &mut self,
+        model: &mut LoadedModel,
+        slot: usize,
+        prompt_ids: &[i32],
+        snap: &PrefixSnapshot,
+        dflash2_ctx: Option<(&mut DFlash2Runner, &mut VerifyWorkspace)>,
+        cache_tier: i32,
+    ) -> Result<CacheLookupOutcome, EngineError> {
+        let t0 = Instant::now();
+        restore_snapshot_slot(model, slot, &mut self.stage, snap, dflash2_ctx)?;
+        let cached_tokens = snap.tokens.len();
+        Ok(CacheLookupOutcome {
+            cache_tier,
+            cached_tokens,
+            restore_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            exact_next_token: (cached_tokens == prompt_ids.len())
+                .then_some(snap.next_token)
+                .flatten(),
+        })
+    }
+
     /// Finds the longest prefix match for `prompt_ids` and restores it into `slot`.
-    ///
-    /// Single-sequence L1 in-place reuse is enabled ONLY when `allow_l1 && slot == 0`;
-    /// when `active_slots > 1`, callers pass `allow_l1 = false` so L1 is bypassed and
-    /// all slots share the content-hashed L2/L3 stores safely without disturbing other slots.
     pub(crate) fn lookup_and_restore_slot(
         &mut self,
         model: &mut LoadedModel,
@@ -308,78 +295,55 @@ impl PrefixCacheManager {
             let l2_len = l2_hit.as_ref().map_or(0, |(_, s)| s.tokens.len());
             let best_floor = l1_len.max(l2_len);
 
-            let l3_meta = if best_floor < prompt_ids.len() {
-                self.nvme.as_ref().and_then(|n| {
-                    match_l3_meta(
-                        n,
-                        &self.model_fingerprint,
-                        prompt_ids,
-                        need_logits,
-                        is_dflash2,
-                        best_floor,
-                    )
+            let l3_meta = (best_floor < prompt_ids.len())
+                .then(|| {
+                    self.nvme.as_ref().and_then(|n| {
+                        match_l3_meta(
+                            n,
+                            &self.model_fingerprint,
+                            prompt_ids,
+                            need_logits,
+                            is_dflash2,
+                            best_floor,
+                        )
+                    })
                 })
-            } else {
-                None
-            };
-            let l3_len = l3_meta.as_ref().map_or(0, |m| m.token_count as usize);
-
-            if let Some(meta) = l3_meta.filter(|_| l3_len > l2_len) {
+                .flatten();
+            if let Some(meta) = l3_meta.filter(|m| (m.token_count as usize) > l2_len) {
                 let tick = self.l2.next_tick();
                 if let Some(snap) = self
                     .nvme
                     .as_ref()
                     .and_then(|n| load_l3_snapshot(n, model, &meta, tick))
                 {
-                    let t0 = Instant::now();
                     let df2_pass = dflash2_ctx.as_mut().map(|(d, v)| (&mut **d, &mut **v));
-                    restore_snapshot_slot(model, slot, &mut self.stage, &snap, df2_pass)?;
-                    let restore_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    let cached_tokens = snap.tokens.len();
-                    let exact_next_token = (cached_tokens == prompt_ids.len())
-                        .then_some(snap.next_token)
-                        .flatten();
+                    let out = self
+                        .restore_snap_into_outcome(model, slot, prompt_ids, &snap, df2_pass, 3)?;
                     self.l2.insert(snap);
                     self.l3_hits += 1;
-                    return Ok(CacheLookupOutcome {
-                        cache_tier: 3,
-                        cached_tokens,
-                        restore_ms,
-                        exact_next_token,
-                    });
+                    return Ok(out);
                 }
             }
 
             if let Some((entry_id, snap)) = l2_hit.filter(|(_, s)| s.tokens.len() > l1_len) {
-                let tok_len = snap.tokens.len();
                 self.l2.touch(entry_id);
-                let t0 = Instant::now();
-                restore_snapshot_slot(model, slot, &mut self.stage, &snap, dflash2_ctx)?;
-                let restore_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let out =
+                    self.restore_snap_into_outcome(model, slot, prompt_ids, &snap, dflash2_ctx, 2)?;
                 self.l2_hits += 1;
-                let exact_next_token = (tok_len == prompt_ids.len())
-                    .then_some(snap.next_token)
-                    .flatten();
-                return Ok(CacheLookupOutcome {
-                    cache_tier: 2,
-                    cached_tokens: tok_len,
-                    restore_ms,
-                    exact_next_token,
-                });
+                return Ok(out);
             }
         }
 
         if l1_len > 0 {
             self.l1_hits += 1;
             model.residency.reset_prefill_window(l1_len as u32);
-            let exact_next_token = (l1_len == prompt_ids.len())
-                .then_some(self.l1_last_first_tok)
-                .flatten();
             return Ok(CacheLookupOutcome {
                 cache_tier: 1,
                 cached_tokens: l1_len,
                 restore_ms: 0.0,
-                exact_next_token,
+                exact_next_token: (l1_len == prompt_ids.len())
+                    .then_some(self.l1_last_first_tok)
+                    .flatten(),
             });
         }
 
@@ -390,6 +354,44 @@ impl PrefixCacheManager {
             reset_slot_state(model, slot)?;
         }
         Ok(CacheLookupOutcome::default())
+    }
+
+    fn stage_checkpoint_slot(
+        &mut self,
+        model: &mut LoadedModel,
+        slot: usize,
+        tokens: &[i32],
+        next_token: Option<i32>,
+        aux_tail: Option<AuxTailSnapshot>,
+        allow_l3: bool,
+    ) -> Result<Option<StagedSnapshot>, EngineError> {
+        let l3_capable = allow_l3 && self.nvme.is_some();
+        if tokens.len() < MIN_EXACT_PREFIX_LEN
+            || tokens.len() > model.max_ctx
+            || (self.l2.max_bytes() == 0 && !l3_capable)
+        {
+            return Ok(None);
+        }
+        if let Some((existing_id, existing)) = self.l2.find_exact(tokens) {
+            let needs_upgrade = (next_token.is_some() && existing.next_token.is_none())
+                || (aux_tail.is_some() && existing.aux_tail.is_none());
+            if !needs_upgrade {
+                self.l2.touch(existing_id);
+                return Ok(None);
+            }
+        }
+        let tick = self.l2.next_tick();
+        stage_snapshot_d2h_slot(
+            model,
+            slot,
+            &mut self.stage,
+            tokens,
+            next_token,
+            aux_tail,
+            tick,
+            allow_l3,
+        )
+        .map(Some)
     }
 
     /// Captures and stores a checkpoint of slot `0` at `tokens` into L2 and (when permitted) L3.
@@ -414,42 +416,10 @@ impl PrefixCacheManager {
         aux_tail: Option<AuxTailSnapshot>,
         allow_l3: bool,
     ) -> Result<(), EngineError> {
-        if tokens.len() < MIN_EXACT_PREFIX_LEN || tokens.len() > model.max_ctx {
-            return Ok(());
-        }
-        let local_enabled = self.can_save_local(tokens.len(), model.max_ctx, allow_l3);
-        if !local_enabled {
-            return Ok(());
-        }
-        let l3_capable = allow_l3 && self.nvme.is_some();
-        let mut already_present = false;
-        if let Some((existing_id, existing)) = self.l2.find_exact(tokens) {
-            let needs_upgrade = (next_token.is_some() && existing.next_token.is_none())
-                || (aux_tail.is_some() && existing.aux_tail.is_none());
-            if !needs_upgrade {
-                self.l2.touch(existing_id);
-                already_present = true;
-            }
-        }
-        if !already_present {
-            let tick = self.l2.next_tick();
-            let mut snap = capture_snapshot_slot(
-                model,
-                slot,
-                &mut self.stage,
-                tokens,
-                next_token,
-                aux_tail,
-                tick,
-                allow_l3,
-            )?;
-            if let Some(nvme) = self.nvme.as_ref().filter(|_| l3_capable) {
-                spill_to_l3(nvme, &self.model_fingerprint, &mut snap);
-            }
-            let arc_snap = Arc::new(snap);
-            if self.l2.max_bytes() > 0 && arc_snap.byte_size() <= self.l2.max_bytes() {
-                self.l2.insert(arc_snap);
-            }
+        if let Some(staged) =
+            self.stage_checkpoint_slot(model, slot, tokens, next_token, aux_tail, allow_l3)?
+        {
+            self.finalize_staged_checkpoint(staged);
         }
         Ok(())
     }
@@ -462,32 +432,7 @@ impl PrefixCacheManager {
         aux_tail: Option<AuxTailSnapshot>,
         allow_l3: bool,
     ) -> Result<Option<StagedSnapshot>, EngineError> {
-        if tokens.len() < MIN_EXACT_PREFIX_LEN || tokens.len() > model.max_ctx {
-            return Ok(None);
-        }
-        let l3_capable = allow_l3 && self.nvme.is_some();
-        if self.l2.max_bytes() == 0 && !l3_capable {
-            return Ok(None);
-        }
-        if let Some((existing_id, existing)) = self.l2.find_exact(tokens) {
-            let needs_upgrade = (next_token.is_some() && existing.next_token.is_none())
-                || (aux_tail.is_some() && existing.aux_tail.is_none());
-            if !needs_upgrade {
-                self.l2.touch(existing_id);
-                return Ok(None);
-            }
-        }
-        let tick = self.l2.next_tick();
-        stage_snapshot_d2h(
-            model,
-            &mut self.stage,
-            tokens,
-            next_token,
-            aux_tail,
-            tick,
-            allow_l3,
-        )
-        .map(Some)
+        self.stage_checkpoint_slot(model, 0, tokens, next_token, aux_tail, allow_l3)
     }
 
     fn match_l1_len(&self, prompt_ids: &[i32], need_logits: bool, is_dflash2: bool) -> usize {
