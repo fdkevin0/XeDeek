@@ -1,7 +1,5 @@
 # Changelog
 
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) + [SemVer](https://semver.org/). Metrics: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
-
 ## [Unreleased]
 
 ### Added

@@ -1,9 +1,6 @@
 # XeDeek Benchmarks
 
-Live `v0.1.1`–`v0.2.0` measurements, direct HF Safetensors (`0 B` disk cache), Ubuntu 26.04 `xe`, `compute-runtime 26.44.40734.8`, L0 `1.36.0`, `icpx 2026.2.1`, `128-GRF` `0 B`-spill `.zebin_pack`.
-
-- **`a770-16g-zen4`**: A770 16GB (`16.0 Gbps`, `429–438 GB/s` D2D, `safe_cap 15.38 GiB`, PCIe4 x16 `22.95/22.44 GB/s`), Ryzen 5 7500F (6C AVX-512, `63.7 GB/s`), `91.7 GiB` DDR5, NVMe L3.
-- **`a770-16g-epyc`**: A770 16GB (`17.5 Gbps`, `450.8 GB/s` D2D, VFIO D2H `1.96 GB/s`), EPYC 7532 (32C Zen 2, `192 GiB` DDR4; CCX `20T` AVX2 `24.5/24.7 GB/s`, `+34–64%`).
+Live `v0.1.1`–`v0.2.0` measurements, direct HF Safetensors (`0 B` disk cache), `a770-16g-zen4`: Arc A770 16GB (`16.0 Gbps`, `safe_cap 15.38 GiB`, PCIe4 x16), Ryzen 5 7500F (AVX-512), `91.7 GiB` DDR5, NVMe L3, Ubuntu 26.04 `xe`, `compute-runtime 26.44.40734.8`, L0 `1.36.0`, `icpx 2026.2.1`, `128-GRF` `0 B`-spill `.zebin_pack`.
 
 ## Declarative Benchmark Matrix
 
@@ -75,17 +72,9 @@ Locked dataset (`--public-dataset spec_bench --tokenizer builtin --warmup-reques
 | `GLM-4.7-Flash` | `a770-16g-zen4` | `PASS` | `6/6` | `15.34 GiB` |
 <!-- BENCHMARK_MATRIX:END -->
 
-## Notes
-
-- **Batch / ViT**: `Qwen3-8B` `268.7` (`B=8`), `Qwen3-30B-A3B` `162.6` (`B=2`), `Qwen4-35B-A3B` `162.5` (`B=4`; 27L CPU ViT `cos=0.99999998`, `0 B` VRAM).
-- **180B**: `W3/W4` `+18` hot VRAM (`126/512`), `-8.2 GiB` RSS (`55.1 GiB`, `Δmajflt=0`, `Δswap=0`), `57.0` L1 MTP `d4096`; `DFlash2` code `72.3`; EPYC `192 GiB` MTP `d0` `71.3`.
-- **`128K` / `16K`**: `gpt-oss-20b` `128K` `12.25G` VRAM / `0 GTT` (`105.5 tok/s`, `40.1×` needle); `GLM-4.7-Flash` `16K` `64/64` VRAM (`15.25G`/`1.85G` RSS, `861 pp512`, `60.6 tg128`) & `128K` `15.30G` (`48/64`, `51.0 tg16`, `68.0×` needle).
-- **L1 Spec (`d4096`)**: `Qwen3-8B` DFlash `155.5` (`4.17 t/s`), `Inkling-2-Mini` DSpark `104.9` (`5.09 t/s`), `Qwen3.5-27B` DFlash `58.4` (`3.46 t/s`).
-- **`5/6` Causes**: `Qwen3-8B`/`Qwen3.5-27B` hit `1,024`-tok `<think>` cap on `reasoning`; `Inkling-2-Mini` passes both `16K` needles (`t1_hit`/`t2_hit=true`) without L1 prefix reuse (`t2_cached=0`).
+`5/6` qualify notes: `Qwen3-8B`/`Qwen3.5-27B` hit the `1,024`-tok `<think>` cap on `reasoning`; `Inkling-2-Mini` passes both `16K` needles (`t1_hit`/`t2_hit=true`) without L1 prefix reuse (`t2_cached=0`).
 
 ## Reproduce
-
-[benchmarks/matrix.json](../benchmarks/matrix.json) ([schema](../schemas/benchmark-matrix.schema.json)); [WORKFLOWS.md](WORKFLOWS.md), [MODELS.md](MODELS.md).
 
 ```bash
 uv run --frozen python tools/bench.py run --model qwen4-35b-a3b --host a770-16g-zen4 --layer all
