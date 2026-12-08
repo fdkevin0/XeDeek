@@ -5,11 +5,9 @@
 //! async persistence ([`store`]) into clean modules so `index_mutex` is never held across disk
 //! `fsync` or unlink syscalls.
 
-mod codec;
 pub mod format;
 pub mod hgdsf;
 pub mod index;
-mod io;
 pub mod store;
 
 pub use format::{

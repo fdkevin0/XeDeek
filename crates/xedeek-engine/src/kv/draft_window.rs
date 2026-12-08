@@ -1,9 +1,6 @@
 //! Deterministic Sink + Sliding Window KV address mapper for Draft models.
 //!
-//! Keeps Draft KV bounded to `sink_tokens + window_tokens` slots regardless of
-//! Target context length (e.g. `256 + 4096 = 4352` tokens), preventing Draft KV
-//! from saturating VRAM or decode bandwidth at long contexts while the Target
-//! verifies losslessly against full context.
+//! Keeps Draft KV bounded to `sink_tokens + window_tokens` slots regardless of Target length.
 
 use crate::kv::error::KvError;
 
@@ -53,27 +50,26 @@ impl DraftKvWindow {
     }
 
     /// Total physical KV slots (`sink_tokens + window_tokens`).
-    #[must_use]
     pub const fn capacity(&self) -> usize {
         self.sink_tokens + self.window_tokens
     }
 
     /// Validates that `window_tokens > 0` and both fields are multiples of 64.
     pub fn validate(&self) -> Result<(), KvError> {
-        if self.window_tokens == 0
-            || !self.sink_tokens.is_multiple_of(DRAFT_KV_ALIGN_TOKENS)
-            || !self.window_tokens.is_multiple_of(DRAFT_KV_ALIGN_TOKENS)
+        let (sink_tokens, window_tokens) = (self.sink_tokens, self.window_tokens);
+        if window_tokens == 0
+            || !sink_tokens.is_multiple_of(DRAFT_KV_ALIGN_TOKENS)
+            || !window_tokens.is_multiple_of(DRAFT_KV_ALIGN_TOKENS)
         {
             return Err(KvError::DraftWindowInvalid {
-                sink_tokens: self.sink_tokens,
-                window_tokens: self.window_tokens,
+                sink_tokens,
+                window_tokens,
             });
         }
         Ok(())
     }
 
     /// Maps a logical sequence position `pos` to its physical KV slot in `[0, capacity())`.
-    #[must_use]
     pub const fn physical_slot(&self, pos: usize) -> usize {
         if pos < self.sink_tokens {
             pos
@@ -83,12 +79,12 @@ impl DraftKvWindow {
     }
 
     /// Effective number of valid KV entries visible to attention at logical length `seq_len`.
-    #[must_use]
     pub const fn active_kv_len(&self, seq_len: usize) -> usize {
-        if seq_len < self.capacity() {
+        let cap = self.capacity();
+        if seq_len < cap {
             seq_len
         } else {
-            self.capacity()
+            cap
         }
     }
 }
@@ -99,47 +95,34 @@ mod tests {
 
     #[test]
     fn sink_preservation_and_ring_wrap() {
-        let win = DraftKvWindow {
-            sink_tokens: 256,
-            window_tokens: 4096,
-        };
-        win.validate().unwrap();
-        assert_eq!(win.capacity(), 4352);
-        assert_eq!(win.physical_slot(0), 0);
-        assert_eq!(win.physical_slot(255), 255);
-        assert_eq!(win.physical_slot(256), 256);
-        assert_eq!(win.physical_slot(4351), 4351);
-        assert_eq!(win.physical_slot(4352), 256);
-        assert_eq!(win.physical_slot(32768), 256 + ((32768 - 256) % 4096));
-        assert_eq!(win.active_kv_len(1000), 1000);
-        assert_eq!(win.active_kv_len(32768), 4352);
+        let w = DraftKvWindow::new(256, 4096).unwrap();
+        assert_eq!(w.capacity(), 4352);
+        assert_eq!(
+            (
+                w.physical_slot(0),
+                w.physical_slot(255),
+                w.physical_slot(256)
+            ),
+            (0, 255, 256)
+        );
+        assert_eq!((w.physical_slot(4351), w.physical_slot(4352)), (4351, 256));
+        assert_eq!(w.physical_slot(32768), 256 + ((32768 - 256) % 4096));
+        assert_eq!(
+            (w.active_kv_len(1000), w.active_kv_len(32768)),
+            (1000, 4352)
+        );
     }
 
     #[test]
     fn rejects_non_64_aligned_or_zero_window() {
         assert!(matches!(
-            DraftKvWindow {
-                sink_tokens: 100,
-                window_tokens: 4096
-            }
-            .validate(),
+            DraftKvWindow::new(100, 4096),
             Err(KvError::DraftWindowInvalid { .. })
         ));
         assert!(matches!(
-            DraftKvWindow {
-                sink_tokens: 256,
-                window_tokens: 0
-            }
-            .validate(),
+            DraftKvWindow::new(256, 0),
             Err(KvError::DraftWindowInvalid { .. })
         ));
-        assert!(matches!(
-            DraftKvWindow {
-                sink_tokens: 0,
-                window_tokens: 64
-            }
-            .validate(),
-            Ok(())
-        ));
+        assert!(DraftKvWindow::new(0, 64).is_ok());
     }
 }
