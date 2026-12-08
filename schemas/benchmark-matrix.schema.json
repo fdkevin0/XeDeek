@@ -145,7 +145,7 @@
       "additionalProperties": false,
       "required": ["load_s", "prefill_tok_s", "decode_tok_s"],
       "properties": {
-        "load_s": { "type": "number", "minimum": 0.0 },
+        "load_s": { "type": ["number", "null"], "minimum": 0.0 },
         "prefill_tok_s": {
           "type": "object",
           "additionalProperties": { "type": "number", "minimum": 0.0 }

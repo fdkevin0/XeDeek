@@ -4,7 +4,14 @@
 
 ### Added
 
-- `12/12` declarative benchmark matrix (`Qwen3-30B-A3B`, `Qwen3.5-27B`, `Qwen3-8B`, `Inkling-2-Mini`, `Qwen4-35B-A3B` `DFlash2`); retired pre-matrix tables.
+- `12/12` declarative benchmark matrix (`Qwen3-30B-A3B`, `Qwen3.5-27B`, `Qwen3-8B`, `Inkling-2-Mini`, `Qwen4-35B-A3B` `DFlash2`) and dual-host `a770-16g-epyc` ledgers; retired pre-matrix tables.
+
+### Changed
+
+- **Lossless prefill & decode kernels (`#35`, `#36`, `#37`, `691/691` `0 B`-spill)**:
+  - Shared XMX DPAS `Q8G128` GEMM with fused bias/residual, zero-sync device MoE prefill + XMX `gqa64_sink_prefill` (`gpt-oss-20b` `2.3x` prefill, `-37%` p99 TTFT), and un-absorbed `kv_b_proj` XMX prefill (`GLM-4.7-Flash` `2.3x–2.75x` prefill).
+  - Zero-XMX cooperative-SLM `MlaAbsorbedDecode` (single `c_kv` dequant, no `SYSTOLIC_MODE` clock throttle), 2-stage multi-WG `MlaRouterM1`, fused `Q8G128GateUpSiluF16`, fused `q_a+kv_a`, and widened `MlaExpandV` (`GLM-4.7-Flash` `+55–71%` Spec-Bench decode, `1.72x–1.74x` at `d14K`, `5/5` bit-exact).
+  - Split-KV GQA-grouped sparse QSA decode (`6.1x`), 32-thread parallel QSA radix select (`2.67x`), 3-barrier `M=2` / `E<=512` MoE router, widened `dhc4`, and `180B` MTP 512E CPU offload reclaiming `+11` target hot slots/layer (`Qwen4-35B` `+24%` `d4096` decode, `180B` `+12%` Pure / `+8–14%` MTP `d4096` decode).
 
 ### Fixed
 

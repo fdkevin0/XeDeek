@@ -1,0 +1,53 @@
+{
+  "git_sha": "dcf657b",
+  "hardware": {
+    "backing": "heap + ram_prewarm",
+    "host_label": "Arc A770 16GB @ 17.5 Gbps + EPYC 7532 (192 GiB DDR4)",
+    "hot_cap": 123,
+    "hot_cap_mtp": 122
+  },
+  "host": "a770-16g-epyc",
+  "layer1": {
+    "decode_tok_s": {
+      "tg128@d0": 42.18,
+      "tg128@d4096": 41.56
+    },
+    "load_s": null,
+    "peak_rss_gib": 109.66,
+    "peak_vram_gib": 15.58,
+    "prefill_tok_s": {}
+  },
+  "layer2": {
+    "mtp": {
+      "completed_requests": 24,
+      "error_rate_pct": 0.0,
+      "itl_p50_ms": 20.14,
+      "tok_s_per_user_mean": 48.75,
+      "tok_s_per_user_p50": 49.65,
+      "tok_s_total": 37.3
+    },
+    "pure": {
+      "completed_requests": 24,
+      "error_rate_pct": 0.0,
+      "tok_s_per_user_mean": 37.7
+    }
+  },
+  "layer3": {
+    "flags": [],
+    "gates": {
+      "chat": true,
+      "load": true,
+      "memory": true,
+      "needle": true,
+      "reasoning": true,
+      "tools": true
+    },
+    "ok": true,
+    "peak_rss_gib": 109.66,
+    "peak_vram_gib": 15.58
+  },
+  "model": "qwen3.8-flash-next-w3guw4dn",
+  "protocol_sha256": "39368d7bdb78d7eccd0ee1961e4d0cb93f75aa419840a39a4cfea7e54d67b909",
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-09T01:56:09Z"
+}
