@@ -2,9 +2,9 @@
 
 ## Crates (`6/8` `#![forbid(unsafe_code)]`, zero `libsycl`/Python)
 
-- **Safe**: `xedeek-core` (configs/XDG/quant), `xedeek-runtime` (trait, `llguidance`, `/metrics`, `/dashboard`), `xedeek-hf` (Safetensors repacker, `pull`, multi-EOS/ChatML/Inkling/Harmony/GLM-4/DS-V3 tokenizers, 0-VRAM ViT), `xedeek-server` (Axum OpenAI/SSE, UDS daemon), `xedeek-engine` (single `xedeek-gpu` thread isolating `libze_intel_gpu` TLS, 7 runners, spec decode, L1–L3 KV, `TinyLFU`), `xedeek-cli` (CLI/`tui`).
+- **Safe**: `xedeek-core` (configs/XDG/quant), `xedeek-runtime` (trait, `llguidance`, `/metrics`, `/dashboard`), `xedeek-hf` (Safetensors repacker, `pull`, multi-EOS/ChatML/Inkling/Harmony/GLM-4/DS-V3 tokenizers, 0-VRAM ViT), `xedeek-server` (Axum OpenAI/SSE, UDS daemon), `xedeek-engine` (single `xedeek-gpu` thread isolating `libze_intel_gpu` TLS, family runners, spec decode, L1–L3 KV, `TinyLFU`), `xedeek-cli` (CLI/`tui`).
 - **Quarantined `unsafe`**: `xedeek-l0` (`libze_loader.so.1` FFI, `DeviceArena`, `ZebinPack`), `xedeek-cpu-moe` (AVX-512/AVX2 cold MoE, CCX `SpinPool`, `O_DIRECT`+`io_uring` `DirectIo`).
-- **AOT (`src/kernels/`)**: 16 ESIMD TUs → SHA-256 `XZBP` packs (`128-GRF`, `0 B` spill on `acm-g10`/`bmg-g21`; B580 untested).
+- **AOT (`src/kernels/`)**: ESIMD TUs → SHA-256 `XZBP` packs (`128-GRF`, `0 B` spill on `acm-g10`/`bmg-g21`; B580 untested).
 
 ## Invariants
 

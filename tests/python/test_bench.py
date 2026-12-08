@@ -90,6 +90,11 @@ def _make_fake_repo(tmp_path: Path, matrix: dict[str, Any], ledger: dict[str, An
     rendered = bench.render_matrix_markdown(matrix, bench.discover_ledgers(tmp_path))
     doc = f"# Benchmarks\n\n{bench.MARKER_START}\n{rendered}\n{bench.MARKER_END}\n"
     (tmp_path / bench.BENCHMARKS_DOC_REL_PATH).write_text(doc, encoding="utf-8")
+    rendered_models = bench.render_models_markdown(matrix)
+    models_doc = (
+        f"# Models\n\n{bench.MODELS_MARKER_START}\n{rendered_models}\n{bench.MODELS_MARKER_END}\n"
+    )
+    (tmp_path / bench.MODELS_DOC_REL_PATH).write_text(models_doc, encoding="utf-8")
     return tmp_path
 
 
@@ -393,6 +398,27 @@ def test_render_determinism_and_check_catches_doc_and_protocol_drift(tmp_path: P
     )
     drift_errors = bench.check_benchmark_repo(repo)
     assert _has_substr(drift_errors, "protocol_sha256 drift")
+
+
+def test_render_models_markdown_and_check_catches_models_doc_drift(tmp_path: Path) -> None:
+    matrix = _sample_matrix()
+    ledger = _sample_ledger(matrix)
+    repo = _make_fake_repo(tmp_path, matrix, ledger)
+
+    rendered = bench.render_models_markdown(matrix)
+    assert "| Model | Quant | Strategies |" in rendered
+    assert (
+        "| [`Qwen4-35B-A3B`](https://huggingface.co/fdkevin/Qwen4-35B-A3B-W3GuW4Dn-AutoRound) "
+        "| `W3_GU_W4_DN` | Pure, Embedded MTP, DFlash2 |"
+    ) in rendered
+    assert "tok/s" not in rendered
+
+    models_path = repo / bench.MODELS_DOC_REL_PATH
+    original = models_path.read_text(encoding="utf-8")
+    models_path.write_text(original.replace("W3_GU_W4_DN", "BROKEN_QUANT"), encoding="utf-8")
+    errors = bench.check_benchmark_repo(repo)
+    assert _has_substr(errors, "docs/MODELS.md")
+    assert _has_substr(errors, "out of sync")
 
 
 def test_benchmark_matrix_schema_matches_matrix_and_ledgers() -> None:

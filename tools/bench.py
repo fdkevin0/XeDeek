@@ -26,6 +26,9 @@ RESULTS_REL_DIR = Path("benchmarks/results")
 BENCHMARKS_DOC_REL_PATH = Path("docs/BENCHMARKS.md")
 MARKER_START = "<!-- BENCHMARK_MATRIX:START -->"
 MARKER_END = "<!-- BENCHMARK_MATRIX:END -->"
+MODELS_DOC_REL_PATH = Path("docs/MODELS.md")
+MODELS_MARKER_START = "<!-- MODELS_TABLE:START -->"
+MODELS_MARKER_END = "<!-- MODELS_TABLE:END -->"
 PROTOCOL_KEYS = ("layer1_hardware", "layer2_serving", "layer3_qualify")
 VALID_STRATEGIES = ("pure", "mtp", "dflash", "dflash2", "dspark")
 STRATEGY_LABELS = {
@@ -728,15 +731,70 @@ def render_matrix_markdown(
     return "\n".join([*l1_lines, *l2_lines, *l3_lines])
 
 
-def update_benchmarks_doc(doc_text: str, rendered_block: str) -> str:
-    start_idx, end_idx = doc_text.find(MARKER_START), doc_text.find(MARKER_END)
+def render_models_markdown(matrix: Mapping[str, Any]) -> str:
+    """Deterministically render the verified models table from `benchmarks/matrix.json`."""
+    lines = [
+        "| Model | Quant | Strategies |",
+        "|---|---|---|",
+    ]
+    for spec in matrix["models"].values():
+        strategies = ", ".join(STRATEGY_LABELS.get(s, s) for s in spec["strategies"])
+        lines.append(
+            f"| [`{spec['display_name']}`](https://huggingface.co/{spec['hf_repo']}) | "
+            f"`{spec['quant']}` | {strategies} |"
+        )
+    return "\n".join(lines)
+
+
+def _replace_marker_block(
+    doc_text: str,
+    rendered_block: str,
+    start_marker: str,
+    end_marker: str,
+    doc_label: Path,
+) -> str:
+    start_idx, end_idx = doc_text.find(start_marker), doc_text.find(end_marker)
     if start_idx == -1 or end_idx == -1 or end_idx < start_idx:
-        raise ValueError(f"Missing {MARKER_START} ... {MARKER_END} markers in docs/BENCHMARKS.md")
-    return f"{doc_text[: start_idx + len(MARKER_START)]}\n{rendered_block}\n{doc_text[end_idx:]}"
+        raise ValueError(f"Missing {start_marker} ... {end_marker} markers in {doc_label}")
+    return f"{doc_text[: start_idx + len(start_marker)]}\n{rendered_block}\n{doc_text[end_idx:]}"
+
+
+def update_benchmarks_doc(doc_text: str, rendered_block: str) -> str:
+    return _replace_marker_block(
+        doc_text, rendered_block, MARKER_START, MARKER_END, BENCHMARKS_DOC_REL_PATH
+    )
+
+
+def update_models_doc(doc_text: str, rendered_block: str) -> str:
+    return _replace_marker_block(
+        doc_text, rendered_block, MODELS_MARKER_START, MODELS_MARKER_END, MODELS_DOC_REL_PATH
+    )
+
+
+def _check_rendered_doc(
+    repo_root: Path,
+    rel_path: Path,
+    rendered_block: str,
+    updater: Callable[[str, str], str],
+) -> list[str]:
+    doc_path = repo_root / rel_path
+    if not doc_path.is_file():
+        return [f"Missing generated doc: {rel_path}"]
+    doc_text = doc_path.read_text(encoding="utf-8")
+    try:
+        expected_doc = updater(doc_text, rendered_block)
+    except ValueError as exc:
+        return [str(exc)]
+    if doc_text != expected_doc:
+        return [
+            f"{rel_path} rendered section is out of sync; "
+            "run `uv run python tools/bench.py render --write`"
+        ]
+    return []
 
 
 def check_benchmark_repo(repo_root: Path) -> list[str]:
-    """Offline CI drift gate validating matrix, all ledgers, and rendered docs/BENCHMARKS.md."""
+    """Offline CI drift gate validating matrix, all ledgers, and rendered BENCHMARKS/MODELS docs."""
     matrix_path = repo_root / MATRIX_REL_PATH
     if not matrix_path.is_file():
         return [f"Missing declarative benchmark spec: {MATRIX_REL_PATH}"]
@@ -756,20 +814,22 @@ def check_benchmark_repo(repo_root: Path) -> list[str]:
             )
         )
 
-    doc_path = repo_root / BENCHMARKS_DOC_REL_PATH
-    if not doc_path.is_file():
-        return [*errors, f"Missing benchmark doc: {BENCHMARKS_DOC_REL_PATH}"]
-    doc_text = doc_path.read_text(encoding="utf-8")
-    try:
-        expected_doc = update_benchmarks_doc(doc_text, render_matrix_markdown(matrix, ledgers))
-    except ValueError as exc:
-        errors.append(str(exc))
-    else:
-        if doc_text != expected_doc:
-            errors.append(
-                f"{BENCHMARKS_DOC_REL_PATH} rendered matrix section is out of sync; "
-                "run `uv run python tools/bench.py render --write`"
-            )
+    errors.extend(
+        _check_rendered_doc(
+            repo_root,
+            BENCHMARKS_DOC_REL_PATH,
+            render_matrix_markdown(matrix, ledgers),
+            update_benchmarks_doc,
+        )
+    )
+    errors.extend(
+        _check_rendered_doc(
+            repo_root,
+            MODELS_DOC_REL_PATH,
+            render_models_markdown(matrix),
+            update_models_doc,
+        )
+    )
     return errors
 
 
@@ -789,9 +849,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--server-pid", type=int, default=None)
     run_p.add_argument("--api-key", default=None)
 
-    ren_p = sub.add_parser("render", help="Render Layer 1/2/3 Markdown tables from ledgers")
-    ren_p.add_argument("--write", action="store_true", help="Update docs/BENCHMARKS.md in place")
-    sub.add_parser("check", help="Offline CI gate: verify matrix, ledgers, and docs/BENCHMARKS.md")
+    ren_p = sub.add_parser(
+        "render", help="Render BENCHMARKS.md and MODELS.md tables from matrix/ledgers"
+    )
+    ren_p.add_argument(
+        "--write", action="store_true", help="Update docs/BENCHMARKS.md and docs/MODELS.md in place"
+    )
+    sub.add_parser(
+        "check",
+        help="Offline CI gate: verify matrix, ledgers, docs/BENCHMARKS.md, and docs/MODELS.md",
+    )
     return ap
 
 
@@ -823,13 +890,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("\n".join(f"ERROR: {e}" for e in errs), file=sys.stderr)
             return 1
         rendered = render_matrix_markdown(matrix, discover_ledgers(repo_root))
+        rendered_models = render_models_markdown(matrix)
         if args.write:
             doc_path = repo_root / BENCHMARKS_DOC_REL_PATH
             doc_path.write_text(
                 update_benchmarks_doc(doc_path.read_text(encoding="utf-8"), rendered),
                 encoding="utf-8",
             )
-            print(f"Updated {BENCHMARKS_DOC_REL_PATH}")
+            models_path = repo_root / MODELS_DOC_REL_PATH
+            models_path.write_text(
+                update_models_doc(models_path.read_text(encoding="utf-8"), rendered_models),
+                encoding="utf-8",
+            )
+            print(f"Updated {BENCHMARKS_DOC_REL_PATH} and {MODELS_DOC_REL_PATH}")
         else:
             print(rendered)
         return 0
@@ -845,7 +918,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(
         f"OK [benchmark-matrix]: protocol={compute_protocol_sha256(matrix)[:12]}, "
         f"models={len(matrix['models'])}, ledgers={len(discover_ledgers(repo_root))}, "
-        "docs/BENCHMARKS.md in sync."
+        "docs/{BENCHMARKS,MODELS}.md in sync."
     )
     return 0
 
