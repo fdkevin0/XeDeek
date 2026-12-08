@@ -11,7 +11,7 @@ use crate::lm_head::WeightQuant;
 use crate::EngineError;
 
 use super::kernels::{
-    inkling_attn_decode_q8, inkling_attn_prep_store_q8, inkling_controller_v2, inkling_depth_norm,
+    inkling_attn_prep_store_q8, inkling_controller_v2, inkling_depth_norm,
     inkling_f16_softcap_argmax, inkling_moe_down_sconv_res, inkling_moe_gate_up_swiglu,
     inkling_moe_router_topk, inkling_o_proj_sconv_res, inkling_qrgs_kv_w4a16,
     inkling_sconv_res_batched, AttnPrepStoreQ8Args, ControllerV2Args, DepthNormArgs,
@@ -438,8 +438,7 @@ impl InklingRunner {
                 is_global,
                 rel_extent: lw.rel_buckets,
             };
-            inkling_attn_decode_q8(
-                &self.catalog,
+            xedeek_l0::LoopKernels::new(&self.catalog).swa_attn_decode_q8(
                 list,
                 qrgs_a,
                 Some(qrgs_a + (q_dim * 2) as u64),
@@ -448,10 +447,16 @@ impl InklingRunner {
                 k_scales.addr,
                 v_cache.addr,
                 v_scales.addr,
+                None,
                 lw.rel_bias.opt_addr(),
+                None,
                 Some(qrgs_a + ((q_dim + r_dim + q_dim) * 2) as u64),
                 self.ws.d_attn_out.addr,
                 &ap,
+                None,
+                0,
+                None,
+                &[],
             )?;
 
             if is_boundary {

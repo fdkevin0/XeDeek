@@ -6,7 +6,6 @@ use xedeek_core::quant::kv_q4::KvQ4G32Spec;
 use xedeek_l0::event::ROUTE_SPIN_BUDGET_US;
 use xedeek_l0::PinnedHostBuffer;
 
-use crate::flash_next::kernels::gqa_usm_sparse_decode_256;
 use crate::flash_next::model_types::{LoadedModel, QsaHostSparseKv};
 use crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
 use crate::flash_next::prep::qsa_cold_pool::QsaColdBlockPool;
@@ -793,8 +792,7 @@ fn dispatch_nvme_remapped_rows(
                 &[],
             )?;
         } else {
-            gqa_usm_sparse_decode_256(
-                &model.catalog,
+            xedeek_l0::AttnKernels::new(&model.catalog).gqa_usm_sparse_decode_256(
                 list,
                 q_rot_base + row_byte_off,
                 gate_base.map(|a| a + row_byte_off),
@@ -817,6 +815,8 @@ fn dispatch_nvme_remapped_rows(
                 n_heads,
                 n_kv,
                 gate_type,
+                None,
+                &[],
             )?;
         }
         if used_stage {

@@ -1,12 +1,12 @@
 //! W4A16_G128 linear and planar-split GEMV/DPAS kernel launchers.
 
-use crate::error::{L0Error, L0Result};
+use crate::catalog::{ComputeSink, KernelCatalog};
+use crate::ensure_l0_arg;
+use crate::error::L0Result;
 use crate::event::Event;
 use crate::hot_kernels::HotKernel;
-use crate::module::{GroupCount, GroupSize, LaunchArgs};
+use crate::launch_args;
 use crate::unit::KernelUnit;
-
-use crate::catalog::{ComputeSink, KernelCatalog};
 
 /// 40-byte by-value split output descriptor matching C++ `PlanarSplit3` (`esimd_w4a16_gemv.cpp`).
 #[repr(C)]
@@ -70,6 +70,19 @@ const _: () = {
     assert!(core::mem::offset_of!(PlanarSplit3, pad) == 36);
 };
 
+#[inline]
+fn select_q8_split_k(num_k_groups: i32) -> i32 {
+    if num_k_groups >= 16 {
+        8
+    } else if num_k_groups >= 8 {
+        4
+    } else if num_k_groups >= 2 {
+        2
+    } else {
+        1
+    }
+}
+
 /// Zero-cost borrowed facade for W4A16_G128 linear and planar-split GEMV/DPAS kernels.
 #[derive(Clone, Copy)]
 pub struct W4a16Kernels<'a>(&'a KernelCatalog);
@@ -80,9 +93,6 @@ impl<'a> W4a16Kernels<'a> {
     pub const fn new(catalog: &'a KernelCatalog) -> Self {
         Self(catalog)
     }
-    // -----------------------------------------------------------------------
-    // 1. W4A16_G128 Linear & Split Linear (`esimd_w4a16_gemv.cpp.o`)
-    // -----------------------------------------------------------------------
 
     /// Launch unified W4A16_G128 linear projection `Y[M, N] = X[M, K] * W^T + residual_add`.
     pub fn w4a16_linear<S: ComputeSink + ?Sized>(
@@ -100,9 +110,7 @@ impl<'a> W4a16Kernels<'a> {
         wait: &[&Event],
     ) -> L0Result<()> {
         validate_w4a16_dims(m, n, k)?;
-        let sk = select_w4a16_split_k(n, k);
-        let res = residual_add.unwrap_or(0);
-
+        let (sk, res) = (select_w4a16_split_k(n, k), residual_add.unwrap_or(0));
         if m == 1 {
             return self.launch_w4a16_gemv_slm(
                 sink, x, qweight, scales, y, n, k, sk, res, None, signal, wait,
@@ -113,12 +121,9 @@ impl<'a> W4a16Kernels<'a> {
                 sink, x, qweight, scales, y, m, n, k, sk, res, None, signal, wait,
             );
         }
-        if m >= 32 {
-            return self.launch_w4a16_dpas_prefill_slm(
-                sink, x, qweight, scales, y, m, n, k, res, signal, wait,
-            );
-        }
-        self.launch_w4a16_dpas_prefill(sink, x, qweight, scales, y, m, n, k, res, signal, wait)
+        self.launch_w4a16_dpas_prefill(
+            sink, x, qweight, scales, y, m, n, k, res, None, signal, wait,
+        )
     }
 
     /// Launch fused planar-split W4A16_G128 projection into up to 3 separate outputs
@@ -129,7 +134,7 @@ impl<'a> W4a16Kernels<'a> {
         x: u64,
         qweight: u64,
         scales: u64,
-        mut y0: u64,
+        y0: u64,
         n0: i32,
         mut y1: u64,
         mut n1: i32,
@@ -140,33 +145,28 @@ impl<'a> W4a16Kernels<'a> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        if m <= 0
-            || n0 <= 0
-            || n1 < 0
-            || n2 < 0
-            || (n0 % 16) != 0
-            || (n1 % 16) != 0
-            || (n2 % 16) != 0
-        {
-            return Err(L0Error::InvalidArgument(format!(
-                "w4a16_linear_split invalid shapes: m={m}, n0={n0}, n1={n1}, n2={n2}, k={k}"
-            )));
-        }
+        ensure_l0_arg!(
+            m > 0
+                && n0 > 0
+                && n1 >= 0
+                && n2 >= 0
+                && (n0 % 16) == 0
+                && (n1 % 16) == 0
+                && (n2 % 16) == 0,
+            "w4a16_linear_split invalid shapes: m={m}, n0={n0}, n1={n1}, n2={n2}, k={k}"
+        );
         if n1 == 0 && n2 == 0 {
             return self.w4a16_linear(sink, x, qweight, scales, y0, m, n0, k, None, signal, wait);
         }
         if n1 == 0 {
-            y1 = y2;
-            n1 = n2;
-            y2 = 0;
-            n2 = 0;
+            (y1, n1, y2, n2) = (y2, n2, 0, 0);
         }
         let n = n0 + n1 + n2;
         validate_w4a16_dims(m, n, k)?;
-        let sk = select_w4a16_split_k(n, k);
-        let split = PlanarSplit3::new(y0, n0, y1, n1, y2, n2);
-        let _ = &mut y0;
-
+        let (sk, split) = (
+            select_w4a16_split_k(n, k),
+            PlanarSplit3::new(y0, n0, y1, n1, y2, n2),
+        );
         if m == 1 {
             return self.launch_w4a16_gemv_slm(
                 sink,
@@ -200,14 +200,89 @@ impl<'a> W4a16Kernels<'a> {
                 wait,
             );
         }
-        Err(L0Error::InvalidArgument(format!(
-            "w4a16_linear_split prefill M={m} > 8 not yet wrapped; use m <= 8 or w4a16_linear"
-        )))
+        self.launch_w4a16_dpas_prefill(
+            sink,
+            x,
+            qweight,
+            scales,
+            0,
+            m,
+            n,
+            k,
+            0,
+            Some(split),
+            signal,
+            wait,
+        )
     }
 
-    /// Launch W4A16_G128 linear projection with fused 4-stream HC post-injection epilogue
-    /// for `m in {1..4}`: `x_hc[r, s, :] += hc_post[r * hc_post_stride + s] * (x * W^T)[r, :]`.
-    /// Pass `hc_post_stride = 4` for dynamic per-token `hc_post[m, 4]` or `0` for static `hc_post[4]`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal DPAS prefill dispatcher"
+    )]
+    fn launch_w4a16_dpas_prefill<S: ComputeSink + ?Sized>(
+        self,
+        sink: &mut S,
+        x: u64,
+        qweight: u64,
+        scales: u64,
+        y: u64,
+        m: i32,
+        n: i32,
+        k: i32,
+        residual_add: u64,
+        split: Option<PlanarSplit3>,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        let (is_split, num_n_tiles, num_k_groups, sp_bytes) = (
+            split.is_some(),
+            n / 16,
+            k / 128,
+            split.map(|s| s.to_le_bytes()),
+        );
+        let split_flag = usize::from(is_split);
+        if m >= 32 {
+            let kernel = self.0.hot_or_find_esimd(
+                Some(HotKernel::W4a16DpasPrefillSlm { split: is_split }),
+                KernelUnit::W4a16Gemv,
+                || format!("launch_w4a16_dpas_prefill_slmILb{split_flag}E"),
+            )?;
+            let (num_m_wgs, num_n_wgs) = ((m + 127) / 128, (num_n_tiles + 7) / 8);
+            let args = launch_args![
+                i32: num_n_wgs, i32: num_m_wgs, i32: num_n_tiles, i32: m, i32: k, i32: num_k_groups,
+                ptr: scales, ptr: qweight, ptr: x, i32: num_k_groups * 4,
+                if let Some(sp) = sp_bytes => { pod: &sp } else { i32: n, ptr: residual_add, ptr: y },
+            ];
+            return sink.launch_1d(
+                kernel,
+                32,
+                (num_m_wgs * num_n_wgs) as u32,
+                &args,
+                signal,
+                wait,
+            );
+        }
+        let kernel = self.0.hot_or_find_esimd(
+            Some(HotKernel::W4a16DpasPrefill { split: is_split }),
+            KernelUnit::W4a16Gemv,
+            || format!("launch_w4a16_dpas_prefillILb{split_flag}E"),
+        )?;
+        let args = launch_args![
+            i32: num_n_tiles, i32: m, i32: num_k_groups, ptr: qweight, ptr: x, i32: k, ptr: scales,
+            if let Some(sp) = sp_bytes => { pod: &sp } else { i32: n, ptr: residual_add, ptr: y },
+        ];
+        sink.launch_2d(
+            kernel,
+            (16, 1),
+            (((num_n_tiles + 15) / 16) as u32, ((m + 7) / 8) as u32),
+            &args,
+            signal,
+            wait,
+        )
+    }
+
+    /// Launch W4A16_G128 linear projection with fused 4-stream HC post-injection epilogue (`m in 1..=4`).
     pub fn w4a16_linear_hc_inject<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
@@ -223,101 +298,51 @@ impl<'a> W4a16Kernels<'a> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        if !(1..=4).contains(&m) {
-            return Err(L0Error::InvalidArgument(format!(
-                "w4a16_linear_hc_inject requires m in {{1..4}} (got m={m})"
-            )));
-        }
+        ensure_l0_arg!(
+            (1..=4).contains(&m),
+            "w4a16_linear_hc_inject requires m in {{1..4}} (got m={m})"
+        );
         validate_w4a16_dims(m, n, k)?;
-        let sk = select_w4a16_split_k(n, k);
-        let num_n_tiles = n / 16;
-        let num_k_groups = k / 128;
-
-        if m == 1 {
-            let hot =
-                HotKernel::w4a16_sk_idx(sk).map(|sk_idx| HotKernel::W4a16GemvHcInject { sk_idx });
-            let kernel = self.0.hot_or_find_esimd(hot, KernelUnit::W4a16Gemv, || {
-                format!("launch_w4a16_gemv_hc_inject_slmILi{sk}EE")
-            })?;
-            let wg_tiles = if sk <= 2 { 32 / sk } else { 16 / sk };
-            let local = (wg_tiles * sk) as u32;
-            let num_wgs = ((num_n_tiles + wg_tiles - 1) / wg_tiles) as u32;
-            let args = LaunchArgs::new()
-                .scalar_i32(num_k_groups)
-                .scalar_i32(num_n_tiles)
-                .device_addr(x)
-                .device_addr(qweight)
-                .device_addr(scales)
-                .device_addr(x_hc)
-                .device_addr(hc_post)
-                .scalar_i32(n);
-            return sink.launch_kernel(
-                kernel,
-                GroupSize::d1(local),
-                GroupCount::d1(num_wgs),
-                &args,
-                signal,
-                wait,
-            );
-        }
-
-        let wg_tiles = if sk <= 16 { 16 / sk } else { 1 };
-        let local = (wg_tiles * sk) as u32;
-        let num_wgs = ((num_n_tiles + wg_tiles - 1) / wg_tiles) as u32;
-        if m == 2 {
-            let hot =
-                HotKernel::w4a16_sk_idx(sk).map(|sk_idx| HotKernel::W4a16M2HcInject { sk_idx });
-            let kernel = self.0.hot_or_find_esimd(hot, KernelUnit::W4a16Gemv, || {
-                format!("launch_w4a16_m2_hc_inject_slmILi{sk}EE")
-            })?;
-            let args = LaunchArgs::new()
-                .scalar_i32(num_k_groups)
-                .scalar_i32(num_n_tiles)
-                .device_addr(qweight)
-                .device_addr(x)
-                .scalar_i32(k)
-                .device_addr(scales)
-                .device_addr(x_hc)
-                .device_addr(hc_post)
-                .scalar_i32(hc_post_stride)
-                .scalar_i32(n);
-            return sink.launch_kernel(
-                kernel,
-                GroupSize::d1(local),
-                GroupCount::d1(num_wgs),
-                &args,
-                signal,
-                wait,
-            );
-        }
-
-        let m_idx = (m - 3) as usize;
-        let hot =
-            HotKernel::w4a16_sk_idx(sk).map(|sk_idx| HotKernel::W4a16MbHcInject { m_idx, sk_idx });
-        let kernel = self.0.hot_or_find_esimd(hot, KernelUnit::W4a16Gemv, || {
-            format!("launch_w4a16_mb_hc_inject_slmILi{m}ELi{sk}EE")
-        })?;
-        let args = LaunchArgs::new()
-            .scalar_i32(num_k_groups)
-            .scalar_i32(num_n_tiles)
-            .scalar_i32(k)
-            .device_addr(qweight)
-            .device_addr(x)
-            .device_addr(scales)
-            .device_addr(x_hc)
-            .device_addr(hc_post)
-            .scalar_i32(hc_post_stride)
-            .scalar_i32(n);
-        sink.launch_kernel(
+        let (sk, num_n_tiles, num_k_groups) = (select_w4a16_split_k(n, k), n / 16, k / 128);
+        let (hot, name, wg_tiles, args) = if m == 1 {
+            (
+                HotKernel::w4a16_sk_idx(sk).map(|sk_idx| HotKernel::W4a16GemvHcInject { sk_idx }),
+                format!("launch_w4a16_gemv_hc_inject_slmILi{sk}EE"),
+                if sk <= 2 { 32 / sk } else { 16 / sk },
+                launch_args![i32: num_k_groups, i32: num_n_tiles, ptr: x, ptr: qweight, ptr: scales, ptr: x_hc, ptr: hc_post, i32: n],
+            )
+        } else if m == 2 {
+            (
+                HotKernel::w4a16_sk_idx(sk).map(|sk_idx| HotKernel::W4a16M2HcInject { sk_idx }),
+                format!("launch_w4a16_m2_hc_inject_slmILi{sk}EE"),
+                if sk <= 16 { 16 / sk } else { 1 },
+                launch_args![i32: num_k_groups, i32: num_n_tiles, ptr: qweight, ptr: x, i32: k, ptr: scales, ptr: x_hc, ptr: hc_post, i32: hc_post_stride, i32: n],
+            )
+        } else {
+            (
+                HotKernel::w4a16_sk_idx(sk).map(|sk_idx| HotKernel::W4a16MbHcInject {
+                    m_idx: (m - 3) as usize,
+                    sk_idx,
+                }),
+                format!("launch_w4a16_mb_hc_inject_slmILi{m}ELi{sk}EE"),
+                if sk <= 16 { 16 / sk } else { 1 },
+                launch_args![i32: num_k_groups, i32: num_n_tiles, i32: k, ptr: qweight, ptr: x, ptr: scales, ptr: x_hc, ptr: hc_post, i32: hc_post_stride, i32: n],
+            )
+        };
+        let kernel = self
+            .0
+            .hot_or_find_esimd(hot, KernelUnit::W4a16Gemv, || name)?;
+        sink.launch_1d(
             kernel,
-            GroupSize::d1(local),
-            GroupCount::d1(num_wgs),
+            (wg_tiles * sk) as u32,
+            ((num_n_tiles + wg_tiles - 1) / wg_tiles) as u32,
             &args,
             signal,
             wait,
         )
     }
 
+    #[allow(clippy::too_many_arguments, reason = "internal GEMV SLM dispatcher")]
     fn launch_w4a16_gemv_slm<S: ComputeSink + ?Sized>(
         self,
         sink: &mut S,
@@ -338,45 +363,35 @@ impl<'a> W4a16Kernels<'a> {
             split: split.is_some(),
         });
         let kernel = self.0.hot_or_find_esimd(hot, KernelUnit::W4a16Gemv, || {
-            let split_tag = if split.is_some() { "Lb1E" } else { "Lb0E" };
-            format!("launch_w4a16_gemv_slmILi{split_k}E{split_tag}")
+            format!(
+                "launch_w4a16_gemv_slmILi{split_k}E{}",
+                if split.is_some() { "Lb1E" } else { "Lb0E" }
+            )
         })?;
-
-        let wg_tiles = if split_k <= 2 {
-            32 / split_k
-        } else {
-            16 / split_k
-        };
-        let local = (wg_tiles * split_k) as u32;
-        let num_n_tiles = n / 16;
-        let num_wgs = ((num_n_tiles + wg_tiles - 1) / wg_tiles) as u32;
-        let num_k_groups = k / 128;
-
-        // Capture order from launch_w4a16_gemv_slm:
-        // [0] num_k_groups (i32), [1] num_n_tiles (i32), [2] x (ptr), [3] qweight (ptr),
-        // [4] scales (ptr), and if split_out: [5] PlanarSplit3 (40B),
-        // else: [5] res_arg (ptr), [6] out_arg (ptr).
-        let mut args = LaunchArgs::new()
-            .scalar_i32(num_k_groups)
-            .scalar_i32(num_n_tiles)
-            .device_addr(x)
-            .device_addr(qweight)
-            .device_addr(scales);
-        args = match split {
-            Some(sp) => args.pod_bytes(&sp.to_le_bytes()),
-            None => args.device_addr(residual_add).device_addr(y),
-        };
-
-        sink.launch_kernel(
+        let (wg_tiles, num_n_tiles) = (
+            if split_k <= 2 {
+                32 / split_k
+            } else {
+                16 / split_k
+            },
+            n / 16,
+        );
+        let sp_bytes = split.map(|s| s.to_le_bytes());
+        let args = launch_args![
+            i32: k / 128, i32: num_n_tiles, ptr: x, ptr: qweight, ptr: scales,
+            if let Some(sp) = sp_bytes => { pod: &sp } else { ptr: residual_add, ptr: y },
+        ];
+        sink.launch_1d(
             kernel,
-            GroupSize::d1(local),
-            GroupCount::d1(num_wgs),
+            (wg_tiles * split_k) as u32,
+            ((num_n_tiles + wg_tiles - 1) / wg_tiles) as u32,
             &args,
             signal,
             wait,
         )
     }
 
+    #[allow(clippy::too_many_arguments, reason = "internal DPAS verify dispatcher")]
     fn launch_w4a16_dpas_verify<S: ComputeSink + ?Sized>(
         self,
         sink: &mut S,
@@ -393,152 +408,32 @@ impl<'a> W4a16Kernels<'a> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        let hot = if (1..=8).contains(&m) {
-            HotKernel::w4a16_sk_idx(split_k).map(|sk_idx| HotKernel::W4a16DpasVerify {
-                m_idx: (m - 1) as usize,
-                sk_idx,
-                split: split.is_some(),
+        let hot = (1..=8)
+            .contains(&m)
+            .then(|| {
+                HotKernel::w4a16_sk_idx(split_k).map(|sk_idx| HotKernel::W4a16DpasVerify {
+                    m_idx: (m - 1) as usize,
+                    sk_idx,
+                    split: split.is_some(),
+                })
             })
-        } else {
-            None
-        };
+            .flatten();
         let kernel = self.0.hot_or_find_esimd(hot, KernelUnit::W4a16Gemv, || {
-            let split_tag = if split.is_some() { "Lb1E" } else { "Lb0E" };
-            format!("launch_w4a16_dpas_verify_slmILi{m}ELi{split_k}E{split_tag}")
+            format!(
+                "launch_w4a16_dpas_verify_slmILi{m}ELi{split_k}E{}",
+                if split.is_some() { "Lb1E" } else { "Lb0E" }
+            )
         })?;
-
-        let wg_tiles = if split_k <= 16 { 16 / split_k } else { 1 };
-        let local = (wg_tiles * split_k) as u32;
-        let num_n_tiles = n / 16;
-        let num_wgs = ((num_n_tiles + wg_tiles - 1) / wg_tiles) as u32;
-        let num_k_groups = k / 128;
-
-        // Capture order:
-        // [0] num_k_groups (i32), [1] num_n_tiles (i32), [2] qweight (ptr), [3] x (ptr),
-        // [4] k (i32), [5] scales (ptr), and if split: [6] PlanarSplit3 (40B),
-        // else: [6] n (i32), [7] res_arg (ptr), [8] out_arg (ptr).
-        let mut args = LaunchArgs::new()
-            .scalar_i32(num_k_groups)
-            .scalar_i32(num_n_tiles)
-            .device_addr(qweight)
-            .device_addr(x)
-            .scalar_i32(k)
-            .device_addr(scales);
-        args = match split {
-            Some(sp) => args.pod_bytes(&sp.to_le_bytes()),
-            None => args.scalar_i32(n).device_addr(residual_add).device_addr(y),
-        };
-
-        sink.launch_kernel(
+        let (wg_tiles, num_n_tiles) = (if split_k <= 16 { 16 / split_k } else { 1 }, n / 16);
+        let sp_bytes = split.map(|s| s.to_le_bytes());
+        let args = launch_args![
+            i32: k / 128, i32: num_n_tiles, ptr: qweight, ptr: x, i32: k, ptr: scales,
+            if let Some(sp) = sp_bytes => { pod: &sp } else { i32: n, ptr: residual_add, ptr: y },
+        ];
+        sink.launch_1d(
             kernel,
-            GroupSize::d1(local),
-            GroupCount::d1(num_wgs),
-            &args,
-            signal,
-            wait,
-        )
-    }
-
-    fn launch_w4a16_dpas_prefill<S: ComputeSink + ?Sized>(
-        self,
-        sink: &mut S,
-        x: u64,
-        qweight: u64,
-        scales: u64,
-        y: u64,
-        m: i32,
-        n: i32,
-        k: i32,
-        residual_add: u64,
-        signal: Option<&Event>,
-        wait: &[&Event],
-    ) -> L0Result<()> {
-        let kernel = self.0.hot_or_find_esimd(
-            Some(HotKernel::W4a16DpasPrefill { split: false }),
-            KernelUnit::W4a16Gemv,
-            || "launch_w4a16_dpas_prefillILb0E".to_owned(),
-        )?;
-        let num_n_tiles = n / 16;
-        let num_k_groups = k / 128;
-        let m_blocks = (m + 7) / 8;
-        const LOCAL_N: i32 = 16;
-        let n_wgs = (num_n_tiles + LOCAL_N - 1) / LOCAL_N;
-
-        // SYCL nd_range<2>((m_blocks, n_wgs * 16), (1, 16)) -> L0 (X=n_wgs*16, Y=m_blocks)
-        // Capture order:
-        // [0] num_n_tiles (i32), [1] m (i32), [2] num_k_groups (i32), [3] qweight (ptr),
-        // [4] x (ptr), [5] k (i32), [6] scales (ptr), [7] n (i32),
-        // [8] res_arg (ptr), [9] out_arg (ptr)
-        let args = LaunchArgs::new()
-            .scalar_i32(num_n_tiles)
-            .scalar_i32(m)
-            .scalar_i32(num_k_groups)
-            .device_addr(qweight)
-            .device_addr(x)
-            .scalar_i32(k)
-            .device_addr(scales)
-            .scalar_i32(n)
-            .device_addr(residual_add)
-            .device_addr(y);
-
-        sink.launch_kernel(
-            kernel,
-            GroupSize::new(LOCAL_N as u32, 1, 1),
-            GroupCount::new(n_wgs as u32, m_blocks as u32, 1),
-            &args,
-            signal,
-            wait,
-        )
-    }
-
-    fn launch_w4a16_dpas_prefill_slm<S: ComputeSink + ?Sized>(
-        self,
-        sink: &mut S,
-        x: u64,
-        qweight: u64,
-        scales: u64,
-        y: u64,
-        m: i32,
-        n: i32,
-        k: i32,
-        residual_add: u64,
-        signal: Option<&Event>,
-        wait: &[&Event],
-    ) -> L0Result<()> {
-        let kernel = self.0.hot_or_find_esimd(
-            Some(HotKernel::W4a16DpasPrefillSlm { split: false }),
-            KernelUnit::W4a16Gemv,
-            || "launch_w4a16_dpas_prefill_slmILb0E".to_owned(),
-        )?;
-        let num_n_tiles = n / 16;
-        let num_k_groups = k / 128;
-        let total_chunks = num_k_groups * 4;
-        let num_m_wgs = (m + 127) / 128;
-        let num_n_wgs = (num_n_tiles + 7) / 8;
-        let total_wgs = (num_m_wgs * num_n_wgs) as u32;
-
-        // Capture order from launch_w4a16_dpas_prefill_slm<false>:
-        // [0] num_n_wgs, [1] num_m_wgs, [2] num_n_tiles, [3] m, [4] k, [5] num_k_groups,
-        // [6] scales, [7] qweight, [8] x, [9] total_chunks, [10] n, [11] res_arg, [12] out_arg
-        let args = LaunchArgs::new()
-            .scalar_i32(num_n_wgs)
-            .scalar_i32(num_m_wgs)
-            .scalar_i32(num_n_tiles)
-            .scalar_i32(m)
-            .scalar_i32(k)
-            .scalar_i32(num_k_groups)
-            .device_addr(scales)
-            .device_addr(qweight)
-            .device_addr(x)
-            .scalar_i32(total_chunks)
-            .scalar_i32(n)
-            .device_addr(residual_add)
-            .device_addr(y);
-
-        sink.launch_kernel(
-            kernel,
-            GroupSize::d1(32),
-            GroupCount::d1(total_wgs),
+            (wg_tiles * split_k) as u32,
+            ((num_n_tiles + wg_tiles - 1) / wg_tiles) as u32,
             &args,
             signal,
             wait,
@@ -575,9 +470,7 @@ impl<'a> W4a16Kernels<'a> {
         )
     }
 
-    /// Launch `Q8_0_G128` linear projection with optional fused `bias[out_features]` and in-place
-    /// `residual_add[m, out_features]`. Dispatches XMX DPAS SLM GEMM (`BM=128, BN=128`) for `m > 8`,
-    /// cooperative SLM verify for `2..=8`, and split-K SLM GEMV for `m == 1`.
+    /// Launch `Q8_0_G128` linear projection with optional fused `bias[out_features]` and `residual_add`.
     #[allow(
         clippy::too_many_arguments,
         reason = "mirrors flat Level-Zero ESIMD kernel ABI arguments"
@@ -597,71 +490,40 @@ impl<'a> W4a16Kernels<'a> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        if m <= 0
-            || out_features <= 0
-            || (out_features % 16) != 0
-            || in_features <= 0
-            || (in_features % 128) != 0
-        {
-            return Err(L0Error::InvalidArgument(format!(
-                "q8_g128_linear_f16 invalid dims: m={m}, out={out_features}, in={in_features}"
-            )));
-        }
-        let num_n_tiles = out_features / 16;
-        let num_k_groups = in_features / 128;
-        let bias_addr = bias.unwrap_or(0);
-        let res_addr = residual_add.unwrap_or(0);
-
+        ensure_l0_arg!(
+            m > 0
+                && out_features > 0
+                && (out_features % 16) == 0
+                && in_features > 0
+                && (in_features % 128) == 0,
+            "q8_g128_linear_f16 invalid dims: m={m}, out={out_features}, in={in_features}"
+        );
+        let (num_n_tiles, num_k_groups) = (out_features / 16, in_features / 128);
         if m > 8 {
             let kernel = self.0.hot_or_find_esimd(
                 Some(HotKernel::Q8G128DpasPrefillSlm),
                 KernelUnit::EmbedSample,
                 || "launch_q8_g128_dpas_prefill_slmE".to_owned(),
             )?;
-            let total_chunks = num_k_groups * 4;
-            let num_m_wgs = (m + 127) / 128;
-            let num_n_wgs = (num_n_tiles + 7) / 8;
-            let total_wgs = (num_m_wgs * num_n_wgs) as u32;
-            // Capture order from launch_q8_g128_dpas_prefill_slm:
-            // [0] num_n_wgs, [1] num_m_wgs, [2] num_n_tiles, [3] m, [4] in_features,
-            // [5] num_k_groups, [6] scales, [7] qweight, [8] x, [9] total_chunks,
-            // [10] bias, [11] out_features, [12] residual_add, [13] out
-            let args = LaunchArgs::new()
-                .scalar_i32(num_n_wgs)
-                .scalar_i32(num_m_wgs)
-                .scalar_i32(num_n_tiles)
-                .scalar_i32(m)
-                .scalar_i32(in_features)
-                .scalar_i32(num_k_groups)
-                .device_addr(scales)
-                .device_addr(qweight)
-                .device_addr(x)
-                .scalar_i32(total_chunks)
-                .device_addr(bias_addr)
-                .scalar_i32(out_features)
-                .device_addr(res_addr)
-                .device_addr(out);
-            return sink.launch_kernel(
+            let (num_m_wgs, num_n_wgs) = ((m + 127) / 128, (num_n_tiles + 7) / 8);
+            let args = launch_args![
+                i32: num_n_wgs, i32: num_m_wgs, i32: num_n_tiles, i32: m, i32: in_features,
+                i32: num_k_groups, ptr: scales, ptr: qweight, ptr: x, i32: num_k_groups * 4,
+                opt: bias, i32: out_features, opt: residual_add, ptr: out,
+            ];
+            return sink.launch_1d(
                 kernel,
-                GroupSize::d1(32),
-                GroupCount::d1(total_wgs),
+                32,
+                (num_m_wgs * num_n_wgs) as u32,
                 &args,
                 signal,
                 wait,
             );
         }
-
-        let split_k = if num_k_groups >= 16 {
-            8
-        } else if num_k_groups >= 8 {
-            4
-        } else if num_k_groups >= 2 {
-            2
-        } else {
-            1
-        };
+        let split_k = select_q8_split_k(num_k_groups);
         let split_k_idx = HotKernel::q8_linear_sk_idx(split_k);
-        let kg_per_split = (num_k_groups + split_k - 1) / split_k;
+        let (kg_per_split, wg_tiles) = ((num_k_groups + split_k - 1) / split_k, 16 / split_k);
+        let num_wgs = ((num_n_tiles + wg_tiles - 1) / wg_tiles) as u32;
         if (2..=8).contains(&m) {
             let kernel = self.0.hot_or_find_esimd(
                 split_k_idx.map(|split_k_idx| HotKernel::Q8G128LinearF16Verify {
@@ -671,67 +533,26 @@ impl<'a> W4a16Kernels<'a> {
                 KernelUnit::EmbedSample,
                 || format!("launch_q8_g128_linear_f16_verify_slmILi{m}ELi{split_k}EE"),
             )?;
-            let wg_tiles = 16 / split_k;
-            let num_wgs = ((num_n_tiles + wg_tiles - 1) / wg_tiles) as u32;
-            // Capture order: [0] kg_per_split, [1] num_k_groups, [2] num_n_tiles,
-            // [3] qweight, [4] x, [5] in_features, [6] scales, [7] bias,
-            // [8] out_features, [9] residual_add, [10] out
-            let args = LaunchArgs::new()
-                .scalar_i32(kg_per_split)
-                .scalar_i32(num_k_groups)
-                .scalar_i32(num_n_tiles)
-                .device_addr(qweight)
-                .device_addr(x)
-                .scalar_i32(in_features)
-                .device_addr(scales)
-                .device_addr(bias_addr)
-                .scalar_i32(out_features)
-                .device_addr(res_addr)
-                .device_addr(out);
-            return sink.launch_kernel(
-                kernel,
-                GroupSize::d1(16),
-                GroupCount::d1(num_wgs),
-                &args,
-                signal,
-                wait,
-            );
+            let args = launch_args![
+                i32: kg_per_split, i32: num_k_groups, i32: num_n_tiles, ptr: qweight, ptr: x,
+                i32: in_features, ptr: scales, opt: bias, i32: out_features, opt: residual_add, ptr: out,
+            ];
+            return sink.launch_1d(kernel, 16, num_wgs, &args, signal, wait);
         }
         let kernel = self.0.hot_or_find_esimd(
             split_k_idx.map(|split_k_idx| HotKernel::Q8G128LinearF16 { split_k_idx }),
             KernelUnit::EmbedSample,
             || format!("launch_q8_g128_linear_f16_slmILi{split_k}EE"),
         )?;
-        let wg_tiles = 16 / split_k;
-        let num_wgs_n = ((num_n_tiles + wg_tiles - 1) / wg_tiles) as u32;
-        // Capture order: [0] kg_per_split, [1] num_k_groups, [2] num_n_tiles,
-        // [3] x, [4] in_features, [5] qweight, [6] scales, [7] out_features,
-        // [8] bias, [9] residual_add, [10] out
-        let args = LaunchArgs::new()
-            .scalar_i32(kg_per_split)
-            .scalar_i32(num_k_groups)
-            .scalar_i32(num_n_tiles)
-            .device_addr(x)
-            .scalar_i32(in_features)
-            .device_addr(qweight)
-            .device_addr(scales)
-            .scalar_i32(out_features)
-            .device_addr(bias_addr)
-            .device_addr(res_addr)
-            .device_addr(out);
-        sink.launch_kernel(
-            kernel,
-            GroupSize::new(16, 1, 1),
-            GroupCount::new(num_wgs_n, m as u32, 1),
-            &args,
-            signal,
-            wait,
-        )
+        let args = launch_args![
+            i32: kg_per_split, i32: num_k_groups, i32: num_n_tiles, ptr: x, i32: in_features,
+            ptr: qweight, ptr: scales, i32: out_features, opt: bias, opt: residual_add, ptr: out,
+        ];
+        sink.launch_2d(kernel, (16, 1), (num_wgs, m as u32), &args, signal, wait)
     }
 
     /// Launch fused `Q8_0_G128` SwiGLU gate+up projection:
     /// `out[m, inter] = silu(x[m, K] * W_gate^T) * (x[m, K] * W_up^T)`.
-    /// Reads `x` once and eliminates separate `up` and `silu_mul` launches.
     #[allow(
         clippy::too_many_arguments,
         reason = "mirrors flat Level-Zero ESIMD kernel ABI arguments"
@@ -751,55 +572,28 @@ impl<'a> W4a16Kernels<'a> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        if m <= 0
-            || inter_features <= 0
-            || (inter_features % 16) != 0
-            || in_features <= 0
-            || (in_features % 128) != 0
-        {
-            return Err(L0Error::InvalidArgument(format!(
-                "q8_g128_gate_up_silu_f16 invalid dims: m={m}, inter={inter_features}, in={in_features}"
-            )));
-        }
-        let num_n_tiles = inter_features / 16;
-        let num_k_groups = in_features / 128;
-        let split_k = if num_k_groups >= 16 {
-            8
-        } else if num_k_groups >= 8 {
-            4
-        } else if num_k_groups >= 2 {
-            2
-        } else {
-            1
-        };
-        let split_k_idx = HotKernel::q8_linear_sk_idx(split_k);
-        let kg_per_split = (num_k_groups + split_k - 1) / split_k;
+        ensure_l0_arg!(
+            m > 0 && inter_features > 0 && (inter_features % 16) == 0 && in_features > 0 && (in_features % 128) == 0,
+            "q8_g128_gate_up_silu_f16 invalid dims: m={m}, inter={inter_features}, in={in_features}"
+        );
+        let (num_n_tiles, num_k_groups) = (inter_features / 16, in_features / 128);
+        let split_k = select_q8_split_k(num_k_groups);
         let kernel = self.0.hot_or_find_esimd(
-            split_k_idx.map(|split_k_idx| HotKernel::Q8G128GateUpSiluF16 { split_k_idx }),
+            HotKernel::q8_linear_sk_idx(split_k)
+                .map(|split_k_idx| HotKernel::Q8G128GateUpSiluF16 { split_k_idx }),
             KernelUnit::EmbedSample,
             || format!("launch_q8_g128_gate_up_silu_f16_slmILi{split_k}EE"),
         )?;
         let wg_tiles = 16 / split_k;
-        let num_wgs_n = ((num_n_tiles + wg_tiles - 1) / wg_tiles) as u32;
-        // Capture order: [0] kg_per_split, [1] num_k_groups, [2] num_n_tiles,
-        // [3] x, [4] in_features, [5] gate_qw, [6] up_qw, [7] gate_sc,
-        // [8] up_sc, [9] inter_features, [10] out
-        let args = LaunchArgs::new()
-            .scalar_i32(kg_per_split)
-            .scalar_i32(num_k_groups)
-            .scalar_i32(num_n_tiles)
-            .device_addr(x)
-            .scalar_i32(in_features)
-            .device_addr(gate_qw)
-            .device_addr(up_qw)
-            .device_addr(gate_sc)
-            .device_addr(up_sc)
-            .scalar_i32(inter_features)
-            .device_addr(out);
-        sink.launch_kernel(
+        let args = launch_args![
+            i32: (num_k_groups + split_k - 1) / split_k, i32: num_k_groups, i32: num_n_tiles,
+            ptr: x, i32: in_features, ptr: gate_qw, ptr: up_qw, ptr: gate_sc, ptr: up_sc,
+            i32: inter_features, ptr: out,
+        ];
+        sink.launch_2d(
             kernel,
-            GroupSize::new(16, 1, 1),
-            GroupCount::new(num_wgs_n, m as u32, 1),
+            (16, 1),
+            (((num_n_tiles + wg_tiles - 1) / wg_tiles) as u32, m as u32),
             &args,
             signal,
             wait,
@@ -808,17 +602,15 @@ impl<'a> W4a16Kernels<'a> {
 }
 
 fn validate_w4a16_dims(m: i32, n: i32, k: i32) -> L0Result<()> {
-    if m <= 0 || n <= 0 || k <= 0 || (n % 16) != 0 || (k % 128) != 0 {
-        return Err(L0Error::InvalidArgument(format!(
-            "W4A16_G128 requires m>0, n>0 && n%16==0, k>0 && k%128==0 (got m={m}, n={n}, k={k})"
-        )));
-    }
+    ensure_l0_arg!(
+        m > 0 && n > 0 && k > 0 && (n % 16) == 0 && (k % 128) == 0,
+        "W4A16_G128 requires m>0, n>0 && n%16==0, k>0 && k%128==0 (got m={m}, n={n}, k={k})"
+    );
     Ok(())
 }
 
 fn select_w4a16_split_k(n: i32, k: i32) -> i32 {
-    let num_kg = k / 128;
-    let num_n_tiles = n / 16;
+    let (num_kg, num_n_tiles) = (k / 128, n / 16);
     let desired = if num_n_tiles >= 4096 {
         1
     } else if num_n_tiles <= 128 && num_kg >= 16 {

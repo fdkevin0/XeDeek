@@ -8,7 +8,6 @@ use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::causal_target::{DFlashTargetRef, PrefixRestore, MAX_VERIFY_M};
 use crate::dflash2::kernels::gdn_restore_and_replay_36l;
-use crate::flash_next::kernels::w4a16_linear_split_ext;
 use crate::kernels::{
     fused_w4a16_gate_up_silu, gdn_ab_proj_f16, gdn_chunked_prefill, gqa_prefill_256,
 };
@@ -42,8 +41,7 @@ fn dispatch_gdn_qkv_z(
     hidden: i32,
 ) -> Result<(), EngineError> {
     if lw.gdn_qkv_quant == WeightQuant::W4A16G128 && lw.gdn_z_quant == WeightQuant::W4A16G128 {
-        w4a16_linear_split_ext(
-            catalog,
+        xedeek_l0::W4a16Kernels::new(catalog).w4a16_linear_split(
             list,
             x,
             lw.gdn_qkv_w.addr,
@@ -56,6 +54,8 @@ fn dispatch_gdn_qkv_z(
             0,
             m,
             hidden,
+            None,
+            &[],
         )?;
         return Ok(());
     }

@@ -1,10 +1,8 @@
 //! Level Zero `.zebin` kernel dispatch wrappers for Inkling-2-Mini Target attention,
-//! depth-norm, cross-pass controller, and SConv ops (`KernelUnit::LoopOps` & `SwaAttn`).
+//! depth-norm, cross-pass controller, MoE, LM head softcap/argmax, and SConv ops (`KernelUnit::LoopOps`).
 
-use xedeek_l0::{
-    ComputeSink, GroupCount, GroupSize, KernelCatalog, KernelUnit, L0Error, L0Result, LaunchArgs,
-    SwaAttnParams,
-};
+use xedeek_core::quant::w4a16::W4A16G128Spec;
+use xedeek_l0::{ensure_l0_arg, launch_args, ComputeSink, KernelCatalog, KernelUnit, L0Result};
 
 use crate::kernels::find_esimd_kernel;
 
@@ -12,11 +10,6 @@ pub(crate) const INKLING_HIDDEN: i32 = 2304;
 pub(crate) const INKLING_CROSS_PASS_RANK: i32 = 64;
 pub(crate) const INKLING_SCONV_RING_SLOTS: usize = 16;
 pub(crate) const INKLING_ATTNRES_MAX_BLOCKS: usize = 5;
-
-pub use super::kernels_moe::{
-    inkling_f16_softcap_argmax, inkling_moe_down_sconv_res, inkling_moe_gate_up_swiglu,
-    inkling_moe_router_topk, inkling_sconv_res_batched,
-};
 
 /// Arguments for [`inkling_depth_norm`].
 #[derive(Clone, Copy)]
@@ -44,16 +37,14 @@ pub fn inkling_depth_norm<S: ComputeSink + ?Sized>(
     sink: &mut S,
     a: &DepthNormArgs,
 ) -> L0Result<()> {
-    if a.hidden != INKLING_HIDDEN
-        || !(0..=4).contains(&a.n_blocks)
-        || a.n_out <= 0
-        || a.batch_m <= 0
-    {
-        return Err(L0Error::InvalidArgument(format!(
-            "inkling_depth_norm invalid dims: hidden={}, n_blocks={}, n_out={}, m={}",
-            a.hidden, a.n_blocks, a.n_out, a.batch_m
-        )));
-    }
+    ensure_l0_arg!(
+        a.hidden == INKLING_HIDDEN && (0..=4).contains(&a.n_blocks) && a.n_out > 0 && a.batch_m > 0,
+        "inkling_depth_norm invalid dims: hidden={}, n_blocks={}, n_out={}, m={}",
+        a.hidden,
+        a.n_blocks,
+        a.n_out,
+        a.batch_m
+    );
     let tag = if a.batch_m == 1 {
         "integral_constantIbLb0EEE"
     } else {
@@ -64,37 +55,13 @@ pub fn inkling_depth_norm<S: ComputeSink + ?Sized>(
         KernelUnit::LoopOps,
         &["launch_inkling_depth_norm", tag],
     )?;
-    let inv_hidden = 1.0f32 / (a.hidden as f32);
-    let inv_sqrt_hidden = 1.0f32 / (a.hidden as f32).sqrt();
-    let blk_stride = (a.batch_m as u64) * (a.hidden as u64);
-
-    let args = LaunchArgs::new()
-        .scalar_i32(a.n_out)
-        .scalar_i32(a.hidden)
-        .device_addr(a.norm0.unwrap_or(0))
-        .device_addr(a.norm1.unwrap_or(0))
-        .device_addr(a.norm2.unwrap_or(0))
-        .device_addr(a.out0.unwrap_or(0))
-        .device_addr(a.out1.unwrap_or(0))
-        .device_addr(a.out2.unwrap_or(0))
-        .device_addr(a.x)
-        .device_addr(a.blocks.unwrap_or(0))
-        .device_addr(a.partial_out.unwrap_or(0))
-        .device_addr(a.queries.unwrap_or(0))
-        .scalar_i32(a.n_blocks)
-        .scalar_u64(blk_stride)
-        .scalar_f32(inv_hidden)
-        .scalar_f32(a.eps)
-        .scalar_f32(inv_sqrt_hidden);
-
-    sink.launch_kernel(
-        kernel,
-        GroupSize::new(36, 1, 1),
-        GroupCount::new(1, (a.batch_m * a.n_out) as u32, 1),
-        &args,
-        None,
-        &[],
-    )
+    let args = launch_args![
+        i32: a.n_out, i32: a.hidden, opt: a.norm0, opt: a.norm1, opt: a.norm2,
+        opt: a.out0, opt: a.out1, opt: a.out2, ptr: a.x, opt: a.blocks, opt: a.partial_out,
+        opt: a.queries, i32: a.n_blocks, u64: (a.batch_m as u64) * (a.hidden as u64),
+        f32: 1.0f32 / (a.hidden as f32), f32: a.eps, f32: 1.0f32 / (a.hidden as f32).sqrt(),
+    ];
+    sink.exec_2d(kernel, (36, 1), (1, (a.batch_m * a.n_out) as u32), &args)
 }
 
 /// Arguments for [`inkling_controller_v2`].
@@ -132,47 +99,29 @@ pub fn inkling_controller_v2<S: ComputeSink + ?Sized>(
     sink: &mut S,
     a: &ControllerV2Args,
 ) -> L0Result<()> {
-    if a.hidden != INKLING_HIDDEN || !(1..=3).contains(&a.n_streams) || a.batch_m <= 0 {
-        return Err(L0Error::InvalidArgument(format!(
-            "inkling_controller_v2 invalid dims: hidden={}, n_streams={}, m={}",
-            a.hidden, a.n_streams, a.batch_m
-        )));
-    }
-    let cat_dim = 2 * a.hidden;
-    let inv_hidden = 1.0f32 / (a.hidden as f32);
-    let inv_sqrt_hidden = 1.0f32 / (a.hidden as f32).sqrt();
-    let total_groups = (a.batch_m * a.n_streams) as u32;
-
+    ensure_l0_arg!(
+        a.hidden == INKLING_HIDDEN && (1..=3).contains(&a.n_streams) && a.batch_m > 0,
+        "inkling_controller_v2 invalid dims: hidden={}, n_streams={}, m={}",
+        a.hidden,
+        a.n_streams,
+        a.batch_m
+    );
+    let (cat_dim, inv_hidden, total_groups) = (
+        2 * a.hidden,
+        1.0f32 / (a.hidden as f32),
+        (a.batch_m * a.n_streams) as u32,
+    );
     let k1 = find_esimd_kernel(
         catalog,
         KernelUnit::LoopOps,
         &["launch_inkling_controller_v2", "nd_itemILi2EEEE_"],
     )?;
-    let args1 = LaunchArgs::new()
-        .scalar_i32(a.n_streams)
-        .scalar_i32(a.hidden)
-        .device_addr(a.x0)
-        .device_addr(a.x1.unwrap_or(0))
-        .device_addr(a.x2.unwrap_or(0))
-        .device_addr(a.cp_q0)
-        .device_addr(a.cp_q1.unwrap_or(0))
-        .device_addr(a.cp_q2.unwrap_or(0))
-        .device_addr(a.saved)
-        .device_addr(a.prior_last)
-        .scalar_f32(inv_sqrt_hidden)
-        .scalar_f32(inv_hidden)
-        .scalar_f32(a.eps)
-        .device_addr(a.msg_scratch)
-        .device_addr(a.cat_scratch)
-        .scalar_i32(cat_dim);
-    sink.launch_kernel(
-        k1,
-        GroupSize::new(36, 1, 1),
-        GroupCount::new(1, total_groups, 1),
-        &args1,
-        None,
-        &[],
-    )?;
+    let args1 = launch_args![
+        i32: a.n_streams, i32: a.hidden, ptr: a.x0, opt: a.x1, opt: a.x2, ptr: a.cp_q0, opt: a.cp_q1,
+        opt: a.cp_q2, ptr: a.saved, ptr: a.prior_last, f32: 1.0f32 / (a.hidden as f32).sqrt(),
+        f32: inv_hidden, f32: a.eps, ptr: a.msg_scratch, ptr: a.cat_scratch, i32: cat_dim,
+    ];
+    sink.exec_2d(k1, (36, 1), (1, total_groups), &args1)?;
 
     let batched = a.batch_m > 1;
     let tail_tag = if batched {
@@ -180,84 +129,39 @@ pub fn inkling_controller_v2<S: ComputeSink + ?Sized>(
     } else {
         "launch_controller_v2_tail_2304ILb0EE"
     };
-
     let k2 = find_esimd_kernel(
         catalog,
         KernelUnit::LoopOps,
         &[tail_tag, "nd_itemILi2EEEE_"],
     )?;
-    let mut args2 = LaunchArgs::new();
-    if batched {
-        args2 = args2.scalar_i32(a.n_streams);
-    }
-    args2 = args2
-        .device_addr(a.cat_scratch)
-        .scalar_i32(cat_dim)
-        .device_addr(a.w_down)
-        .scalar_i32(cat_dim / 8)
-        .device_addr(a.d_scratch);
-    sink.launch_kernel(
-        k2,
-        GroupSize::new(16, 1, 1),
-        GroupCount::new(32, total_groups, 1),
-        &args2,
-        None,
-        &[],
-    )?;
+    let args2 = launch_args![
+        if batched => { i32: a.n_streams },
+        ptr: a.cat_scratch, i32: cat_dim, ptr: a.w_down, i32: cat_dim / 8, ptr: a.d_scratch,
+    ];
+    sink.exec_2d(k2, (16, 1), (32, total_groups), &args2)?;
 
     let k3a = find_esimd_kernel(
         catalog,
         KernelUnit::LoopOps,
         &[tail_tag, "nd_itemILi2EEEE0_"],
     )?;
-    let args3a = LaunchArgs::new()
-        .scalar_i32(a.n_streams)
-        .scalar_i32(a.hidden)
-        .device_addr(a.w_up_forget)
-        .device_addr(a.w_up_gain)
-        .device_addr(a.d_scratch)
-        .device_addr(a.x0)
-        .device_addr(a.x1.unwrap_or(0))
-        .device_addr(a.x2.unwrap_or(0))
-        .device_addr(a.out0)
-        .device_addr(a.out1.unwrap_or(0))
-        .device_addr(a.out2.unwrap_or(0))
-        .device_addr(a.msg_scratch);
-    sink.launch_kernel(
-        k3a,
-        GroupSize::new(4, 1, 1),
-        GroupCount::new((a.hidden / 32) as u32, total_groups, 1),
-        &args3a,
-        None,
-        &[],
-    )?;
+    let args3a = launch_args![
+        i32: a.n_streams, i32: a.hidden, ptr: a.w_up_forget, ptr: a.w_up_gain, ptr: a.d_scratch,
+        ptr: a.x0, opt: a.x1, opt: a.x2, ptr: a.out0, opt: a.out1, opt: a.out2, ptr: a.msg_scratch,
+    ];
+    sink.exec_2d(k3a, (4, 1), ((a.hidden / 32) as u32, total_groups), &args3a)?;
 
     let k3b = find_esimd_kernel(
         catalog,
         KernelUnit::LoopOps,
         &[tail_tag, "nd_itemILi2EEEE1_"],
     )?;
-    let mut args3b = LaunchArgs::new();
-    if batched {
-        args3b = args3b.scalar_i32(a.n_streams).scalar_i32(a.hidden);
-    }
-    args3b = args3b
-        .device_addr(a.norm0)
-        .device_addr(a.norm1.unwrap_or(0))
-        .device_addr(a.norm2.unwrap_or(0))
-        .device_addr(a.out0)
-        .device_addr(a.out1.unwrap_or(0))
-        .device_addr(a.out2.unwrap_or(0))
-        .scalar_f32(inv_hidden)
-        .scalar_f32(a.eps);
-    sink.launch_kernel(
-        k3b,
-        GroupSize::new(36, 1, 1),
-        GroupCount::new(1, total_groups, 1),
-        &args3b,
-        None,
-        &[],
-    )
+    let args3b = launch_args![
+        if batched => { i32: a.n_streams, i32: a.hidden },
+        ptr: a.norm0, opt: a.norm1, opt: a.norm2, ptr: a.out0, opt: a.out1, opt: a.out2,
+        f32: inv_hidden, f32: a.eps,
+    ];
+    sink.exec_2d(k3b, (36, 1), (1, total_groups), &args3b)
 }
 
 /// Fused 3-stream W4A16_G128 GEMV for QRGS + K + V.
@@ -285,35 +189,14 @@ pub fn inkling_qrgs_kv_w4a16<S: ComputeSink + ?Sized>(
         KernelUnit::LoopOps,
         &["launch_inkling_qrgs_kv_w4a16"],
     )?;
-    let qrgs_tiles = qrgs_rows / 16;
-    let kv_tiles = kv_dim / 16;
+    let (qrgs_tiles, kv_tiles) = (qrgs_rows / 16, kv_dim / 16);
     let total_tiles = qrgs_tiles + 2 * kv_tiles;
-    let num_wgs = ((total_tiles + 3) / 4) as u32;
-    let args = LaunchArgs::new()
-        .scalar_i32(total_tiles)
-        .device_addr(in_q)
-        .device_addr(qrgs_w)
-        .device_addr(qrgs_s)
-        .device_addr(qrgs_out)
-        .scalar_i32(qrgs_tiles)
-        .scalar_i32(kv_tiles)
-        .device_addr(in_k)
-        .device_addr(wk_w)
-        .device_addr(wk_s)
-        .device_addr(k_out)
-        .device_addr(in_v)
-        .device_addr(wv_w)
-        .device_addr(wv_s)
-        .device_addr(v_out)
-        .scalar_i32(hidden / 128);
-    sink.launch_kernel(
-        kernel,
-        GroupSize::d1(12),
-        GroupCount::d1(num_wgs),
-        &args,
-        None,
-        &[],
-    )
+    let args = launch_args![
+        i32: total_tiles, ptr: in_q, ptr: qrgs_w, ptr: qrgs_s, ptr: qrgs_out, i32: qrgs_tiles,
+        i32: kv_tiles, ptr: in_k, ptr: wk_w, ptr: wk_s, ptr: k_out, ptr: in_v, ptr: wv_w,
+        ptr: wv_s, ptr: v_out, i32: hidden / 128,
+    ];
+    sink.exec_1d(kernel, 12, ((total_tiles + 3) / 4) as u32, &args)
 }
 
 /// Arguments for [`inkling_attn_prep_store_q8`].
@@ -364,135 +247,16 @@ pub fn inkling_attn_prep_store_q8<S: ComputeSink + ?Sized>(
     let kernel = find_esimd_kernel(catalog, KernelUnit::LoopOps, &[tag])?;
     let r_wgs = (a.num_heads + 3) / 4;
     let total_wgs = (a.num_heads + r_wgs + 2 * a.num_kv_heads) as u32;
-    let q_dim = a.num_heads * a.head_dim;
-    let kv_dim = a.num_kv_heads * a.head_dim;
-
-    let mut args = LaunchArgs::new()
-        .device_addr(a.pos_dev.unwrap_or(0))
-        .scalar_i32(a.pos_imm)
-        .scalar_i32(a.num_heads)
-        .scalar_i32(a.head_dim)
-        .device_addr(a.qrgs)
-        .device_addr(a.q_clip_scale)
-        .scalar_f32(a.qk_clip)
-        .scalar_i32(r_wgs)
-        .scalar_i32(a.d_rel)
-        .scalar_i32(q_dim)
-        .device_addr(a.rel_clip_scale)
-        .scalar_f32(a.rel_clip)
-        .scalar_i32(a.num_kv_heads)
-        .device_addr(a.k_proj)
-        .device_addr(a.v_proj)
-        .device_addr(a.k_sconv_w)
-        .device_addr(a.v_sconv_w)
-        .device_addr(a.k_sconv_proj.unwrap_or(0))
-        .device_addr(a.v_sconv_proj.unwrap_or(0))
-        .device_addr(a.in_k.unwrap_or(0))
-        .device_addr(a.in_v.unwrap_or(0))
-        .device_addr(a.k_ring)
-        .device_addr(a.v_ring)
-        .device_addr(a.k_cache)
-        .device_addr(a.v_cache)
-        .device_addr(a.k_scales)
-        .device_addr(a.v_scales);
-    if a.is_global {
-        args = args.scalar_i32(a.hidden);
-    }
-    args = args
-        .scalar_i32(kv_dim)
-        .scalar_f32(a.eps)
-        .scalar_i32(a.max_kv_slots);
-
-    sink.launch_kernel(
-        kernel,
-        GroupSize::new(4, 1, 1),
-        GroupCount::new(1, total_wgs, 1),
-        &args,
-        None,
-        &[],
-    )
-}
-
-/// Forwarding helper to [`xedeek_l0::LoopKernels::swa_attn_decode_q8`] (`KernelUnit::SwaAttn`).
-pub fn inkling_attn_decode_q8<S: ComputeSink + ?Sized>(
-    catalog: &KernelCatalog,
-    sink: &mut S,
-    q_in: u64,
-    r_in: Option<u64>,
-    gate_in: Option<u64>,
-    k_cache: u64,
-    k_scales: u64,
-    v_cache: u64,
-    v_scales: u64,
-    rel_logits_proj: Option<u64>,
-    sinks: Option<u64>,
-    out: u64,
-    p: &SwaAttnParams,
-) -> L0Result<()> {
-    xedeek_l0::LoopKernels::new(catalog).swa_attn_decode_q8(
-        sink,
-        q_in,
-        r_in,
-        gate_in,
-        k_cache,
-        k_scales,
-        v_cache,
-        v_scales,
-        None,
-        rel_logits_proj,
-        None,
-        sinks,
-        out,
-        p,
-        None,
-        0,
-        None,
-        &[],
-    )
-}
-
-/// Forwarding helper to [`xedeek_l0::LoopKernels::swa_attn_verify_q8`] (`KernelUnit::SwaAttn`).
-pub fn inkling_attn_verify_q8<S: ComputeSink + ?Sized>(
-    catalog: &KernelCatalog,
-    sink: &mut S,
-    q_in: u64,
-    r_in: Option<u64>,
-    gate_in: Option<u64>,
-    k_cache: u64,
-    k_scales: u64,
-    v_cache: u64,
-    v_scales: u64,
-    rel_logits_proj: Option<u64>,
-    sinks: Option<u64>,
-    out: u64,
-    p: &SwaAttnParams,
-    m: i32,
-    qrgs_stride: i32,
-) -> L0Result<()> {
-    xedeek_l0::LoopKernels::new(catalog).swa_attn_verify_q8(
-        sink,
-        q_in,
-        r_in,
-        gate_in,
-        k_cache,
-        k_scales,
-        v_cache,
-        v_scales,
-        None,
-        rel_logits_proj,
-        None,
-        sinks,
-        out,
-        p,
-        m,
-        qrgs_stride,
-        qrgs_stride,
-        qrgs_stride,
-        qrgs_stride,
-        0,
-        None,
-        &[],
-    )
+    let args = launch_args![
+        opt: a.pos_dev, i32: a.pos_imm, i32: a.num_heads, i32: a.head_dim, ptr: a.qrgs,
+        ptr: a.q_clip_scale, f32: a.qk_clip, i32: r_wgs, i32: a.d_rel, i32: a.num_heads * a.head_dim,
+        ptr: a.rel_clip_scale, f32: a.rel_clip, i32: a.num_kv_heads, ptr: a.k_proj, ptr: a.v_proj,
+        ptr: a.k_sconv_w, ptr: a.v_sconv_w, opt: a.k_sconv_proj, opt: a.v_sconv_proj, opt: a.in_k,
+        opt: a.in_v, ptr: a.k_ring, ptr: a.v_ring, ptr: a.k_cache, ptr: a.v_cache, ptr: a.k_scales,
+        ptr: a.v_scales, if a.is_global => { i32: a.hidden },
+        i32: a.num_kv_heads * a.head_dim, f32: a.eps, i32: a.max_kv_slots,
+    ];
+    sink.exec_2d(kernel, (4, 1), (1, total_wgs), &args)
 }
 
 /// Fused O-projection W4A16_G128 GEMV + post-attention static 4-tap sconv + optional residual add.
@@ -517,26 +281,210 @@ pub fn inkling_o_proj_sconv_res<S: ComputeSink + ?Sized>(
         &["launch_inkling_o_proj_sconv_res"],
     )?;
     let num_n_tiles = hidden / 16;
-    let num_wgs = ((num_n_tiles + 1) / 2) as u32;
-    let args = LaunchArgs::new()
-        .scalar_i32(q_dim / 128)
-        .scalar_i32(num_n_tiles)
-        .device_addr(o_w)
-        .device_addr(o_s)
-        .device_addr(x)
-        .device_addr(pos_dev.unwrap_or(0))
-        .scalar_i32(pos_imm)
-        .device_addr(ring)
-        .scalar_i32(hidden)
-        .device_addr(w_static)
-        .device_addr(res_in.unwrap_or(0))
-        .device_addr(out);
-    sink.launch_kernel(
+    let args = launch_args![
+        i32: q_dim / 128, i32: num_n_tiles, ptr: o_w, ptr: o_s, ptr: x, opt: pos_dev,
+        i32: pos_imm, ptr: ring, i32: hidden, ptr: w_static, opt: res_in, ptr: out,
+    ];
+    sink.exec_1d(kernel, 12, ((num_n_tiles + 1) / 2) as u32, &args)
+}
+
+/// Inkling-2-Mini MoE sigmoid router + top-k (+ optional dynamic top-p truncation).
+pub fn inkling_moe_router_topk<S: ComputeSink + ?Sized>(
+    catalog: &KernelCatalog,
+    sink: &mut S,
+    x: u64,
+    router_weight: u64,
+    router_bias: Option<u64>,
+    out_expert_ids: u64,
+    out_expert_weights: u64,
+    num_experts: i32,
+    hidden: i32,
+    top_k: i32,
+    route_scale: f32,
+    logits_scratch: u64,
+    batch_m: i32,
+    top_p: f32,
+    min_k: i32,
+    k_eff_accum: Option<u64>,
+) -> L0Result<()> {
+    ensure_l0_arg!(
+        (hidden % 256) == 0 && num_experts == 128 && top_k == 8 && batch_m > 0,
+        "inkling_moe_router_topk invalid dims: E={num_experts}, H={hidden}, top_k={top_k}, m={batch_m}"
+    );
+    let num_wgs = (num_experts + 3) / 4;
+    let batched = batch_m > 1;
+    let k1_tag = if batched {
+        "integral_constantIbLb1EEE"
+    } else {
+        "integral_constantIbLb0EEE"
+    };
+    let k1 = find_esimd_kernel(
+        catalog,
+        KernelUnit::LoopOps,
+        &["launch_inkling_moe_router_topk", k1_tag],
+    )?;
+    let args1 = launch_args![
+        if batched => { i32: num_wgs },
+        ptr: x, i32: hidden, i32: num_experts, ptr: router_weight, i32: hidden / 4, ptr: logits_scratch,
+    ];
+    sink.exec_1d(k1, 16, (batch_m * num_wgs) as u32, &args1)?;
+
+    let k2 = find_esimd_kernel(
+        catalog,
+        KernelUnit::LoopOps,
+        &["launch_inkling_moe_router_topk", "nd_itemILi1EEEE0_"],
+    )?;
+    let args2 = launch_args![
+        ptr: logits_scratch, opt: router_bias, f32: top_p, i32: min_k, f32: route_scale,
+        ptr: out_expert_ids, ptr: out_expert_weights, opt: k_eff_accum,
+    ];
+    sink.exec_1d(k2, 1, batch_m as u32, &args2)
+}
+
+/// MoE active-expert Gate+Up+softcapped SwiGLU (`M=1`).
+pub fn inkling_moe_gate_up_swiglu<S: ComputeSink + ?Sized>(
+    catalog: &KernelCatalog,
+    sink: &mut S,
+    x: u64,
+    experts_qw: u64,
+    experts_sc: u64,
+    active_expert_ids: u64,
+    out_mid: u64,
+    num_active: i32,
+    inter: i32,
+    hidden: i32,
+    gate_cap: f32,
+    up_cap: f32,
+) -> L0Result<()> {
+    let (num_tiles, num_k_groups) = (inter / 16, hidden / 128);
+    let total_tiles = num_active * num_tiles;
+    let split_k = if total_tiles <= 1024 && num_k_groups >= 8 {
+        2
+    } else {
+        1
+    };
+    let sym = format!("launch_inkling_moe_gate_up_swiglu_implILi{split_k}EE");
+    let kernel = find_esimd_kernel(catalog, KernelUnit::LoopOps, &[&sym])?;
+    let schemas = kernel.arg_schemas();
+    let args = launch_args![
+        i32: num_tiles, i32: total_tiles, ptr: active_expert_ids, i32: num_k_groups, ptr: experts_qw,
+        u64s(schemas): W4A16G128Spec::qweight_u32_count((2 * inter) as usize, hidden as usize) as u64,
+        ptr: experts_sc,
+        u64s(schemas): W4A16G128Spec::scale_f16_count((2 * inter) as usize, hidden as usize) as u64,
+        ptr: x, f32: gate_cap, f32: up_cap, ptr: out_mid, i32: inter,
+    ];
+    sink.exec_1d(
         kernel,
-        GroupSize::d1(12),
-        GroupCount::d1(num_wgs),
+        (8 * split_k) as u32,
+        ((total_tiles + 7) / 8) as u32,
         &args,
-        None,
-        &[],
     )
+}
+
+/// Fused MoE active-expert down-proj + post-MLP static 4-tap sconv + residual add.
+pub fn inkling_moe_down_sconv_res<S: ComputeSink + ?Sized>(
+    catalog: &KernelCatalog,
+    sink: &mut S,
+    x_mid: u64,
+    experts_qw: u64,
+    experts_sc: u64,
+    active_expert_ids: u64,
+    active_expert_weights: u64,
+    w_static: u64,
+    ring: u64,
+    res_in: Option<u64>,
+    out: u64,
+    num_active: i32,
+    hidden: i32,
+    inter: i32,
+    pos_imm: i32,
+    pos_dev: Option<u64>,
+) -> L0Result<()> {
+    let kernel = find_esimd_kernel(
+        catalog,
+        KernelUnit::LoopOps,
+        &["launch_inkling_moe_down_sconv_res"],
+    )?;
+    let schemas = kernel.arg_schemas();
+    let num_n_tiles = hidden / 16;
+    let args = launch_args![
+        i32: num_n_tiles, i32: inter / 128, i32: num_active, ptr: active_expert_ids,
+        ptr: active_expert_weights, ptr: x_mid, i32: inter, ptr: experts_qw,
+        u64s(schemas): W4A16G128Spec::qweight_u32_count(hidden as usize, inter as usize) as u64,
+        ptr: experts_sc,
+        u64s(schemas): W4A16G128Spec::scale_f16_count(hidden as usize, inter as usize) as u64,
+        opt: pos_dev, i32: pos_imm, ptr: ring, i32: hidden, ptr: w_static, opt: res_in, ptr: out,
+    ];
+    sink.exec_1d(kernel, 16, ((num_n_tiles + 1) / 2) as u32, &args)
+}
+
+/// Fused FP16 logits -> optional softcapped FP32 write + exact 2-stage GPU argmax.
+pub fn inkling_f16_softcap_argmax<S: ComputeSink + ?Sized>(
+    catalog: &KernelCatalog,
+    sink: &mut S,
+    logits_f16: u64,
+    logits_f32_out: Option<u64>,
+    out_token: u64,
+    draft_vocab_map: Option<u64>,
+    argmax_vals: u64,
+    argmax_idxs: u64,
+    active_vocab: i32,
+    argmax_vocab: i32,
+    softcap: f32,
+) -> L0Result<()> {
+    let k1 = find_esimd_kernel(
+        catalog,
+        KernelUnit::LoopOps,
+        &["launch_inkling_f16_softcap_argmax", "nd_itemILi1EEEE_"],
+    )?;
+    let (do_softcap, write_f32) = (softcap > 0.0, logits_f32_out.is_some());
+    let args1 = launch_args![
+        i32: if write_f32 { active_vocab } else { argmax_vocab }, ptr: logits_f16, bool: do_softcap,
+        f32: if do_softcap { 1.0f32 / softcap } else { 0.0f32 }, f32: softcap, bool: write_f32,
+        opt: logits_f32_out, i32: argmax_vocab, ptr: argmax_vals, ptr: argmax_idxs,
+    ];
+    sink.exec_1d(k1, 16, 64, &args1)?;
+    let k2 = find_esimd_kernel(
+        catalog,
+        KernelUnit::LoopOps,
+        &["launch_inkling_f16_softcap_argmax", "nd_itemILi1EEEE0_"],
+    )?;
+    let args2 =
+        launch_args![ptr: argmax_vals, ptr: argmax_idxs, ptr: out_token, opt: draft_vocab_map];
+    sink.exec_1d(k2, 1, 1, &args2)
+}
+
+/// Standalone GPU static 4-tap `sconv` + optional residual add for batched `[batch_m, hidden]` FP16.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors flat Level-Zero ESIMD kernel ABI arguments"
+)]
+pub fn inkling_sconv_res_batched<S: ComputeSink + ?Sized>(
+    catalog: &KernelCatalog,
+    sink: &mut S,
+    cur_in: u64,
+    w_static: u64,
+    ring: u64,
+    res_in: Option<u64>,
+    out: u64,
+    hidden: i32,
+    batch_m: i32,
+    pos_imm: i32,
+    pos_dev: Option<u64>,
+) -> L0Result<()> {
+    ensure_l0_arg!(
+        hidden > 0 && (hidden % 16) == 0 && batch_m > 0,
+        "inkling_sconv_res_batched invalid dims: H={hidden}, m={batch_m}"
+    );
+    let kernel = find_esimd_kernel(
+        catalog,
+        KernelUnit::LoopOps,
+        &["launch_inkling_sconv_res_batched"],
+    )?;
+    let num_tiles = hidden / 16;
+    let args = launch_args![
+        i32: num_tiles, opt: pos_dev, i32: pos_imm, ptr: w_static, i32: hidden, ptr: ring,
+        i32: batch_m, ptr: cur_in, opt: res_in, ptr: out,
+    ];
+    sink.exec_1d(kernel, 16, ((num_tiles + 15) / 16) as u32, &args)
 }

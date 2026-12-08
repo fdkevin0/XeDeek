@@ -19,7 +19,6 @@ use crate::flash_next::kernels::{
     fused_w4a16_gate_up_silu, hc_block_inject, hc_dual_block_inject_with_residual,
     moe_down_grouped_accum, moe_gate_up_swiglu_grouped, moe_router_512_topk,
     moe_router_512_topk_with_hot_pack, moe_w3a16_down_accum, moe_w4a16_gate_up_swiglu,
-    w4a16_linear_split_ext,
 };
 use crate::flash_next::model_types::{DevSlice, DynamicHcDeviceWeights, LoadedModel};
 use crate::flash_next::moe_packs::{
@@ -490,8 +489,7 @@ impl Qwen4MtpRunner {
         } else {
             (0, 0)
         };
-        w4a16_linear_split_ext(
-            &model.catalog,
+        xedeek_l0::W4a16Kernels::new(&model.catalog).w4a16_linear_split(
             list,
             model.ws.norm.addr,
             self.w.qkv_w.addr,
@@ -504,6 +502,8 @@ impl Qwen4MtpRunner {
             0,
             m_i32,
             hidden_i32,
+            None,
+            &[],
         )?;
         if has_gate && !self.w.qsa_gate_concat {
             xedeek_l0::W4a16Kernels::new(&model.catalog).w4a16_linear(

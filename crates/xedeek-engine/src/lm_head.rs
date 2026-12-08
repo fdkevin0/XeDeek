@@ -5,8 +5,8 @@ pub use xedeek_core::WeightQuant;
 use xedeek_core::TensorDType;
 use xedeek_hf::PackedLinear;
 use xedeek_l0::{
-    ComputeSink, DeviceArena, DeviceBuffer, GroupCount, GroupSize, HotKernel, ImmediateList,
-    KernelCatalog, KernelUnit, L0Context, L0Error, L0Result, LaunchArgs, PinnedHostBuffer,
+    ComputeSink, DeviceArena, DeviceBuffer, HotKernel, ImmediateList, KernelCatalog, KernelUnit,
+    L0Context, L0Error, L0Result, PinnedHostBuffer,
 };
 
 use crate::causal_target::{
@@ -537,29 +537,18 @@ fn gpu_topk64_logits_f32<S: ComputeSink + ?Sized>(
     m: i32,
     vocab: i32,
 ) -> L0Result<()> {
-    if !(1..=16).contains(&m) || vocab < 64 {
-        return Err(L0Error::InvalidArgument(format!(
-            "gpu_topk64_logits_f32 requires 1<=m<=16, vocab>=64 (got m={m}, vocab={vocab})"
-        )));
-    }
+    xedeek_l0::ensure_l0_arg!(
+        (1..=16).contains(&m) && vocab >= 64,
+        "gpu_topk64_logits_f32 requires 1<=m<=16, vocab>=64 (got m={m}, vocab={vocab})"
+    );
     let kernel = catalog.hot_or_find_esimd(
         Some(HotKernel::GpuTopk64LogitsF32),
         KernelUnit::Dflash2,
         || "launch_gpu_topk64_logits_implIfE".to_owned(),
     )?;
-    let args = LaunchArgs::new()
-        .device_addr(d_logits_f32)
-        .scalar_i32(vocab)
-        .device_addr(d_topk_vals)
-        .device_addr(d_topk_ids);
-    sink.launch_kernel(
-        kernel,
-        GroupSize::new(64, 1, 1),
-        GroupCount::new(1, m as u32, 1),
-        &args,
-        None,
-        &[],
-    )
+    let args =
+        xedeek_l0::launch_args![ptr: d_logits_f32, i32: vocab, ptr: d_topk_vals, ptr: d_topk_ids];
+    sink.exec_2d(kernel, (64, 1), (1, m as u32), &args)
 }
 
 /// `Q8_0` (`g128`) SLM Split-K LM head outputting FP32 logits `[m, vocab]`.
@@ -574,70 +563,49 @@ pub fn q8_lm_head<S: ComputeSink + ?Sized>(
     vocab: i32,
     hidden: i32,
 ) -> L0Result<()> {
-    if m <= 0 || vocab <= 0 || (vocab % 16) != 0 || hidden <= 0 || (hidden % 128) != 0 {
-        return Err(L0Error::InvalidArgument(format!(
-            "q8_lm_head invalid dims: m={m}, vocab={vocab}, hidden={hidden}"
-        )));
-    }
-    let split_k = if hidden >= 4096 { 4 } else { 2 };
-    let num_n_tiles = vocab / 16;
-    let num_k_groups = hidden / 128;
+    xedeek_l0::ensure_l0_arg!(
+        m > 0 && vocab > 0 && (vocab % 16) == 0 && hidden > 0 && (hidden % 128) == 0,
+        "q8_lm_head invalid dims: m={m}, vocab={vocab}, hidden={hidden}"
+    );
+    let (split_k, num_n_tiles, num_k_groups) =
+        (if hidden >= 4096 { 4 } else { 2 }, vocab / 16, hidden / 128);
     let kg_per_split = (num_k_groups + split_k - 1) / split_k;
-
     if (2..=8).contains(&m) {
-        let hot = Some(HotKernel::Q8LmHeadVerify {
-            m_idx: (m - 2) as usize,
-            sk4: split_k == 4,
-        });
-        let kernel = catalog.hot_or_find_esimd(hot, KernelUnit::EmbedSample, || {
-            format!("launch_q8_lm_head_verify_slmILi{m}ELi{split_k}EE")
-        })?;
+        let kernel = catalog.hot_or_find_esimd(
+            Some(HotKernel::Q8LmHeadVerify {
+                m_idx: (m - 2) as usize,
+                sk4: split_k == 4,
+            }),
+            KernelUnit::EmbedSample,
+            || format!("launch_q8_lm_head_verify_slmILi{m}ELi{split_k}EE"),
+        )?;
         let wg_tiles = 16 / split_k;
-        let num_wgs = ((num_n_tiles + wg_tiles - 1) / wg_tiles) as u32;
-        let args = LaunchArgs::new()
-            .scalar_i32(kg_per_split)
-            .scalar_i32(num_k_groups)
-            .scalar_i32(num_n_tiles)
-            .device_addr(qweight)
-            .device_addr(x)
-            .scalar_i32(hidden)
-            .device_addr(scales)
-            .device_addr(logits_out)
-            .scalar_i32(vocab);
-        return sink.launch_kernel(
+        let args = xedeek_l0::launch_args![
+            i32: kg_per_split, i32: num_k_groups, i32: num_n_tiles, ptr: qweight, ptr: x,
+            i32: hidden, ptr: scales, ptr: logits_out, i32: vocab,
+        ];
+        return sink.exec_1d(
             kernel,
-            GroupSize::d1(16),
-            GroupCount::d1(num_wgs),
+            16,
+            ((num_n_tiles + wg_tiles - 1) / wg_tiles) as u32,
             &args,
-            None,
-            &[],
         );
     }
-
     let kernel = catalog.hot_or_find_esimd(
         Some(HotKernel::Q8LmHeadSlm { sk4: split_k == 4 }),
         KernelUnit::EmbedSample,
         || format!("launch_q8_lm_head_slmILi{split_k}EE"),
     )?;
     let wg_tiles = 32 / split_k;
-    let num_wgs_n = ((num_n_tiles + wg_tiles - 1) / wg_tiles) as u32;
-    let args = LaunchArgs::new()
-        .scalar_i32(kg_per_split)
-        .scalar_i32(num_k_groups)
-        .scalar_i32(num_n_tiles)
-        .device_addr(x)
-        .scalar_i32(hidden)
-        .device_addr(qweight)
-        .device_addr(scales)
-        .device_addr(logits_out)
-        .scalar_i32(vocab);
-    sink.launch_kernel(
+    let args = xedeek_l0::launch_args![
+        i32: kg_per_split, i32: num_k_groups, i32: num_n_tiles, ptr: x, i32: hidden,
+        ptr: qweight, ptr: scales, ptr: logits_out, i32: vocab,
+    ];
+    sink.exec_2d(
         kernel,
-        GroupSize::new(32, 1, 1),
-        GroupCount::new(num_wgs_n, m as u32, 1),
+        (32, 1),
+        (((num_n_tiles + wg_tiles - 1) / wg_tiles) as u32, m as u32),
         &args,
-        None,
-        &[],
     )
 }
 
@@ -659,18 +627,11 @@ pub fn f16_to_f32<S: ComputeSink + ?Sized>(
             |k| k.name().contains("launch_f16_to_f32") && k.name().contains("nd_item"),
         )?;
         let n_vec = n_elems / 8;
-        let wgs = n_vec.div_ceil(256) as u32;
-        let args = LaunchArgs::new()
-            .scalar_u64(n_vec)
-            .device_addr(dst)
-            .device_addr(src);
-        return sink.launch_kernel(
+        return sink.exec_1d(
             kernel,
-            GroupSize::d1(256),
-            GroupCount::d1(wgs),
-            &args,
-            None,
-            &[],
+            256,
+            n_vec.div_ceil(256) as u32,
+            &xedeek_l0::launch_args![u64: n_vec, ptr: dst, ptr: src],
         );
     }
     let kernel = catalog.hot_or_find(
@@ -682,14 +643,11 @@ pub fn f16_to_f32<S: ComputeSink + ?Sized>(
                 && !k.name().contains("Rounded")
         },
     )?;
-    let args = LaunchArgs::new().device_addr(dst).device_addr(src);
-    sink.launch_kernel(
+    sink.exec_1d(
         kernel,
-        GroupSize::d1(1),
-        GroupCount::d1(n_elems as u32),
-        &args,
-        None,
-        &[],
+        1,
+        n_elems as u32,
+        &xedeek_l0::launch_args![ptr: dst, ptr: src],
     )
 }
 
