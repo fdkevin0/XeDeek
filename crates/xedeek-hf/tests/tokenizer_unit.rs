@@ -920,6 +920,58 @@ fn qwen3_instruct_strips_untrained_think_added_tokens_while_thinking_preserves_t
 }
 
 #[test]
+fn qwen3_instruct_history_think_branch_strips_untrained_tokens_while_always_thinking_keeps_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let tok_path = dir.path().join("tokenizer.json");
+    std::fs::write(
+        &tok_path,
+        serde_json::to_string(&make_synthetic_tokenizer_json()).unwrap(),
+    )
+    .unwrap();
+
+    // Non-thinking Instruct-2507 template: mentions `<think>`/`</think>` only in legacy
+    // historical assistant-turn stripping, while `add_generation_prompt` emits only
+    // `<|im_start|>assistant\n`. Must still strip untrained `<think>`/`</think>` added_tokens.
+    std::fs::write(
+        dir.path().join("chat_template.jinja"),
+        concat!(
+            "{%- if '</think>' in content %}",
+            "{%- set reasoning_content = content.split('</think>')[0].split('<think>')[-1] %}",
+            "{%- endif %}",
+            "{%- if add_generation_prompt %}",
+            "{{- '<|im_start|>assistant\\n' }}",
+            "{%- endif %}"
+        ),
+    )
+    .unwrap();
+    let tok_inst_2507 = BpeTokenizer::from_file(&tok_path).unwrap();
+    assert_eq!(
+        tok_inst_2507.chat_template_style(),
+        ChatTemplateStyle::Qwen3Instruct
+    );
+    assert_eq!(tok_inst_2507.vocab_size(), 305);
+    let inst_ids = tok_inst_2507.encode("<think>hi</think>").unwrap();
+    assert!(!inst_ids.contains(&303));
+    assert!(!inst_ids.contains(&304));
+    assert_eq!(
+        tok_inst_2507.decode(&inst_ids, true).unwrap(),
+        "<think>hi</think>"
+    );
+
+    // Always-thinking template (no `enable_thinking`, but `add_generation_prompt` opens `<think>`):
+    // must preserve atomic `<think>`/`</think>` token IDs.
+    std::fs::write(
+        dir.path().join("chat_template.jinja"),
+        "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n<think>\\n' }}{%- endif %}",
+    )
+    .unwrap();
+    let tok_always_think = BpeTokenizer::from_file(&tok_path).unwrap();
+    let always_ids = tok_always_think.encode("<think>hi</think>").unwrap();
+    assert!(always_ids.contains(&303));
+    assert!(always_ids.contains(&304));
+}
+
+#[test]
 fn harmony_tokenizer_detection_template_and_stream_parser() {
     let mut j = make_synthetic_tokenizer_json();
     j["added_tokens"] = json!([

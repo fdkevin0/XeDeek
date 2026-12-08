@@ -300,12 +300,12 @@ impl BpeTokenizer {
             source,
         })?;
         let val: Value = serde_json::from_slice(&bytes)?;
-        let (has_thinking, template_mentions_think, dir_dialect) = p
+        let (has_thinking, template_emits_think, dir_dialect) = p
             .parent()
             .map_or((true, true, ExplicitTemplateDialect::Auto), |dir| {
                 detect_dir_template_hints(dir)
             });
-        let strip_unused_think = !has_thinking && !template_mentions_think;
+        let strip_unused_think = !has_thinking && !template_emits_think;
         let mut tok = Self::from_json_value_inner(val, strip_unused_think)?;
         tok.has_thinking_template = has_thinking;
         if tok.explicit_dialect == ExplicitTemplateDialect::Auto {
@@ -679,21 +679,28 @@ fn detect_dir_eos_ids(dir: &Path) -> Vec<i32> {
     out
 }
 
+fn template_emits_think_in_generation_prompt(template: &str) -> bool {
+    match template.rfind("add_generation_prompt") {
+        Some(pos) => template[pos..].contains("<think>"),
+        None => template.contains("<think>"),
+    }
+}
+
 fn detect_dir_template_hints(dir: &Path) -> (bool, bool, ExplicitTemplateDialect) {
     let mut has_thinking = true;
-    let mut mentions_think = true;
+    let mut emits_think_in_gen_prompt = true;
     let mut dialect = ExplicitTemplateDialect::Auto;
 
     let jinja_path = dir.join("chat_template.jinja");
     if let Ok(template) = std::fs::read_to_string(&jinja_path) {
         has_thinking = template.contains("enable_thinking");
-        mentions_think = template.contains("<think>");
+        emits_think_in_gen_prompt = template_emits_think_in_generation_prompt(&template);
         dialect = classify_template_str(&template);
     } else if let Ok(raw) = std::fs::read_to_string(dir.join("tokenizer_config.json")) {
         if let Ok(val) = serde_json::from_str::<Value>(&raw) {
             if let Some(template) = val.get("chat_template").and_then(Value::as_str) {
                 has_thinking = template.contains("enable_thinking");
-                mentions_think = template.contains("<think>");
+                emits_think_in_gen_prompt = template_emits_think_in_generation_prompt(template);
                 dialect = classify_template_str(template);
             }
         }
@@ -720,5 +727,5 @@ fn detect_dir_template_hints(dir: &Path) -> (bool, bool, ExplicitTemplateDialect
         }
     }
 
-    (has_thinking, mentions_think, dialect)
+    (has_thinking, emits_think_in_gen_prompt, dialect)
 }
