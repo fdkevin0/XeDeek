@@ -55,7 +55,6 @@ jobs:
               - 'benchmarks/**'
               - 'schemas/benchmark-matrix.schema.json'
               - 'docs/BENCHMARKS.md'
-              - 'docs/MODELS.md'
               - 'scripts/lint_esimd_kernels.py'
               - 'scripts/check_kernel_abi.py'
               - 'scripts/check.sh'

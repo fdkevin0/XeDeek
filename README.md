@@ -20,6 +20,6 @@ xedeek use qwen4-35b-a3b && xedeek chat "Hello"   # or: xedeek tui
 
 ## Docs
 
-[Benchmarks](docs/BENCHMARKS.md) · [Models](docs/MODELS.md) · [Workflows](docs/WORKFLOWS.md) · [Architecture](docs/ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [models.schema.json](schemas/models.schema.json) · [daemon.schema.json](schemas/daemon.schema.json)
+[Models & Benchmarks](docs/BENCHMARKS.md) · [Workflows](docs/WORKFLOWS.md) · [Architecture](docs/ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [models.schema.json](schemas/models.schema.json) · [daemon.schema.json](schemas/daemon.schema.json)
 
 Dual-licensed: [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT).

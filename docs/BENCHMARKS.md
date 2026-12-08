@@ -1,4 +1,4 @@
-# XeDeek Benchmarks
+# Models & Benchmarks
 
 Live `v0.1.1`–`v0.2.0` measurements, direct HF Safetensors (`0 B` disk cache), `a770-16g-zen4`: Arc A770 16GB (`16.0 Gbps`, `safe_cap 15.38 GiB`, PCIe4 x16), Ryzen 5 7500F (AVX-512), `91.7 GiB` DDR5, NVMe L3, Ubuntu 26.04 `xe`, `compute-runtime 26.44.40734.8`, L0 `1.36.0`, `icpx 2026.2.1`, `128-GRF` `0 B`-spill `.zebin_pack`.
 
@@ -13,18 +13,18 @@ Cold salted prompts (`--pp 512,2048 --tg 128 --depth 0,4096 --warmup 1 --repetit
 
 | Model | Quant | Host | Cold Load | `pp512` | `pp2048` | `tg128@d0` | `tg128@d4096` | Peak VRAM |
 |---|---|---|---:|---:|---:|---:|---:|---:|
-| `Qwen4-35B-A3B` | `W3_GU_W4_DN` | `a770-16g-zen4` | `10.7 s` | `1,990.3 tok/s` | `2,036.2 tok/s` | `137.1 tok/s` | `95.7 tok/s` | `15.00 GiB` |
-| `Qwen3.8-Flash-Next (180B)` | `W4A16_G128` | `a770-16g-zen4` | `45.1 s` | `446.0 tok/s` | `697.0 tok/s` | `54.0 tok/s` | `42.8 tok/s` | `15.21 GiB` |
-| `Qwen3.8-Flash-Next (180B W3/W4)` | `W3_GU_W4_DN` | `a770-16g-zen4` | `40.0 s` | `468.3 tok/s` | `695.3 tok/s` | `51.0 tok/s` | `43.6 tok/s` | `15.26 GiB` |
-| `Qwen3.5-35B-A3B` | `W4A16_G128` | `a770-16g-zen4` | `12.5 s` | `1,199.8 tok/s` | `1,179.0 tok/s` | `143.2 tok/s` | `114.3 tok/s` | `15.32 GiB` |
-| `Qwen3-Coder-30B-A3B` | `W4A16_G128` | `a770-16g-zen4` | `8.3 s` | `1,493.4 tok/s` | `1,417.0 tok/s` | `142.5 tok/s` | `90.0 tok/s` | `15.28 GiB` |
-| `Llama-3.1-8B-Instruct` | `W4A16_G128` | `a770-16g-zen4` | `5.3 s` | `3,715.7 tok/s` | `3,362.1 tok/s` | `86.5 tok/s` | `71.2 tok/s` | `4.93 GiB` |
-| `Qwen3-30B-A3B` | `W4A16_G128` | `a770-16g-zen4` | `8.3 s` | `891.4 tok/s` | `869.8 tok/s` | `140.6 tok/s` | `89.8 tok/s` | `15.28 GiB` |
-| `Qwen3.5-27B` | `W4A16_G128` | `a770-16g-zen4` | `9.2 s` | `899.9 tok/s` | `931.9 tok/s` | `27.0 tok/s` | `25.7 tok/s` | `13.58 GiB` |
-| `Qwen3-8B` | `W4A16_G128` | `a770-16g-zen4` | `3.6 s` | `3,590.6 tok/s` | `3,226.7 tok/s` | `80.9 tok/s` | `65.8 tok/s` | `5.13 GiB` |
-| `Inkling-2-Mini` | `NVFP4_G16` | `a770-16g-zen4` | `16.5 s` | `659.9 tok/s` | `623.7 tok/s` | `89.1 tok/s` | `71.0 tok/s` | `13.66 GiB` |
-| `gpt-oss-20b` | `MXFP4_G32` | `a770-16g-zen4` | `12.8 s` | `622.4 tok/s` | `606.4 tok/s` | `108.7 tok/s` | `97.7 tok/s` | `11.08 GiB` |
-| `GLM-4.7-Flash` | `W4A16_G128` | `a770-16g-zen4` | `8.9 s` | `697.8 tok/s` | `514.6 tok/s` | `59.4 tok/s` | `49.2 tok/s` | `15.31 GiB` |
+| [`Qwen4-35B-A3B`](https://huggingface.co/fdkevin/Qwen4-35B-A3B-W3GuW4Dn-AutoRound) | `W3_GU_W4_DN` | `a770-16g-zen4` | `10.7 s` | `1,990.3 tok/s` | `2,036.2 tok/s` | `137.1 tok/s` | `95.7 tok/s` | `15.00 GiB` |
+| [`Qwen3.8-Flash-Next (180B)`](https://huggingface.co/Intel/Qwen3.8-Flash-Next-W4A16-AutoRound) | `W4A16_G128` | `a770-16g-zen4` | `45.1 s` | `446.0 tok/s` | `697.0 tok/s` | `54.0 tok/s` | `42.8 tok/s` | `15.21 GiB` |
+| [`Qwen3.8-Flash-Next (180B W3/W4)`](https://huggingface.co/fdkevin/Qwen3.8-Flash-Next-W3GuW4Dn-AutoRound) | `W3_GU_W4_DN` | `a770-16g-zen4` | `40.0 s` | `468.3 tok/s` | `695.3 tok/s` | `51.0 tok/s` | `43.6 tok/s` | `15.26 GiB` |
+| [`Qwen3.5-35B-A3B`](https://huggingface.co/Intel/Qwen3.5-35B-A3B-int4-AutoRound) | `W4A16_G128` | `a770-16g-zen4` | `12.5 s` | `1,199.8 tok/s` | `1,179.0 tok/s` | `143.2 tok/s` | `114.3 tok/s` | `15.32 GiB` |
+| [`Qwen3-Coder-30B-A3B`](https://huggingface.co/Intel/Qwen3-Coder-30B-A3B-Instruct-int4-AutoRound) | `W4A16_G128` | `a770-16g-zen4` | `8.3 s` | `1,493.4 tok/s` | `1,417.0 tok/s` | `142.5 tok/s` | `90.0 tok/s` | `15.28 GiB` |
+| [`Llama-3.1-8B-Instruct`](https://huggingface.co/OPEA/Meta-Llama-3.1-8B-Instruct-int4-sym-inc) | `W4A16_G128` | `a770-16g-zen4` | `5.3 s` | `3,715.7 tok/s` | `3,362.1 tok/s` | `86.5 tok/s` | `71.2 tok/s` | `4.93 GiB` |
+| [`Qwen3-30B-A3B`](https://huggingface.co/Intel/Qwen3-30B-A3B-Instruct-2507-int4-AutoRound) | `W4A16_G128` | `a770-16g-zen4` | `8.3 s` | `891.4 tok/s` | `869.8 tok/s` | `140.6 tok/s` | `89.8 tok/s` | `15.28 GiB` |
+| [`Qwen3.5-27B`](https://huggingface.co/Intel/Qwen3.5-27B-int4-AutoRound) | `W4A16_G128` | `a770-16g-zen4` | `9.2 s` | `899.9 tok/s` | `931.9 tok/s` | `27.0 tok/s` | `25.7 tok/s` | `13.58 GiB` |
+| [`Qwen3-8B`](https://huggingface.co/Intel/Qwen3-8B-int4-AutoRound) | `W4A16_G128` | `a770-16g-zen4` | `3.6 s` | `3,590.6 tok/s` | `3,226.7 tok/s` | `80.9 tok/s` | `65.8 tok/s` | `5.13 GiB` |
+| [`Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | `NVFP4_G16` | `a770-16g-zen4` | `16.5 s` | `659.9 tok/s` | `623.7 tok/s` | `89.1 tok/s` | `71.0 tok/s` | `13.66 GiB` |
+| [`gpt-oss-20b`](https://huggingface.co/openai/gpt-oss-20b) | `MXFP4_G32` | `a770-16g-zen4` | `12.8 s` | `622.4 tok/s` | `606.4 tok/s` | `108.7 tok/s` | `97.7 tok/s` | `11.08 GiB` |
+| [`GLM-4.7-Flash`](https://huggingface.co/Intel/GLM-4.7-Flash-int4-AutoRound) | `W4A16_G128` | `a770-16g-zen4` | `8.9 s` | `697.8 tok/s` | `514.6 tok/s` | `59.4 tok/s` | `49.2 tok/s` | `15.31 GiB` |
 
 ### Layer 2: Real-Workload Speculative Decoding (`aiperf spec_bench`, `B=1`)
 

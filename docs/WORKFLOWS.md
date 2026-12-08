@@ -2,7 +2,7 @@
 
 ## Pull & XDG Precedence
 
-`xedeek pull <hf-repo> [--name <alias> | --no-register]` honors `HF_ENDPOINT`, `HF_TOKEN`/`HUGGING_FACE_HUB_TOKEN`, `--modelscope`, and registers `$XDG_CONFIG_HOME/xedeek/models.json` (global `--json` on all subcommands).
+`xedeek pull <hf-repo> [--name <alias> | --no-register]` honors `HF_ENDPOINT`, `HF_TOKEN`/`HUGGING_FACE_HUB_TOKEN`, `--modelscope`, and registers `$XDG_CONFIG_HOME/xedeek/models.json` ([example](../examples/models.json.example), [schema](../schemas/models.schema.json); global `--json` on all subcommands; tokenizer, CPU ViT, and embedded MTP auto-detect, `--no-spec` disables).
 
 Relative path order: `XEDEEK_MODELS_DIR` → `daemon.json.models_dir` → `$XDG_DATA_HOME/xedeek/models` (`~/.local/share/xedeek/models`).
 
