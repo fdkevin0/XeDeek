@@ -105,6 +105,43 @@ pub struct MlaFlashPrefillArgs {
     pub softmax_scale: f32,
 }
 
+/// Arguments for [`MlaKernels::unabsorbed_flash_prefill_slab`].
+#[derive(Debug, Clone, Copy)]
+pub struct MlaUnabsorbedPrefillSlabArgs {
+    /// Device pointer to `q_b[m, n_heads, d_nope + 64]` FP16 (post-RoPE).
+    pub q_b: u64,
+    /// Device pointer to expanded `kv_b[slab_len, n_heads, d_nope + d_v]` FP16.
+    pub kv_b: u64,
+    /// Device pointer to planar rotated `k_pe_f16[max_ctx, 64]` FP16.
+    pub k_pe_f16: u64,
+    /// Device pointer to running FP32 accumulator `state_o[m, n_heads, d_v]`.
+    pub state_o: u64,
+    /// Device pointer to running FP32 max `state_m[m, n_heads]`.
+    pub state_m: u64,
+    /// Device pointer to running FP32 denom `state_l[m, n_heads]`.
+    pub state_l: u64,
+    /// Device pointer to final normalized FP16 output `o_h[m, n_heads, d_v]` (written when `is_last_slab`).
+    pub o_h: u64,
+    /// Query chunk token count (`m >= 1`).
+    pub m: i32,
+    /// Starting global token position of queries (`pos_start >= 0`).
+    pub pos_start: i32,
+    /// Starting global KV token position of this slab (`kv_slab_start >= 0`).
+    pub kv_slab_start: i32,
+    /// Number of valid KV tokens in this slab (`slab_len >= 1`).
+    pub slab_len: i32,
+    /// Query head count.
+    pub n_heads: i32,
+    /// Non-RoPE query head dimension (`192` for GLM-4.7-Flash or `128` for DeepSeek-V3).
+    pub d_nope: i32,
+    /// Value head dimension (`256` for GLM-4.7-Flash or `128` for DeepSeek-V3).
+    pub d_v: i32,
+    /// Attention softmax scale.
+    pub softmax_scale: f32,
+    /// Whether this is the final KV slab (triggers normalization + FP16 write to `o_h`).
+    pub is_last_slab: bool,
+}
+
 /// Arguments for [`MlaKernels::router_noaux_tc`].
 #[derive(Debug, Clone, Copy)]
 pub struct MlaRouterArgs {
@@ -575,6 +612,115 @@ impl<'a> MlaKernels<'a> {
             kernel,
             GroupSize::new(16, 1, 1),
             GroupCount::new(num_wgs as u32, m as u32, 1),
+            &args,
+            signal,
+            wait,
+        )
+    }
+
+    /// Launch Q8_0_G32 `c_kv[kv_start..kv_start+n_tokens, 512]` -> FP16 `[n_tokens, 512]` dequantization.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors Level Zero ESIMD kernel ABI arguments directly"
+    )]
+    pub fn dequant_c_kv<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        c_kv_i8: u64,
+        c_kv_sc: u64,
+        out_f16: u64,
+        kv_start: i32,
+        n_tokens: i32,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        if kv_start < 0 || n_tokens <= 0 {
+            return Err(L0Error::InvalidArgument(format!(
+                "mla_dequant_c_kv invalid dims: kv_start={kv_start}, n_tokens={n_tokens}"
+            )));
+        }
+        let kernel =
+            self.0
+                .hot_or_find_esimd(Some(HotKernel::MlaDequantCKv), KernelUnit::Mla, || {
+                    "launch_mla_dequant_c_kvE".to_owned()
+                })?;
+        // Capture order: [0] kv_start, [1] c_kv_i8, [2] c_kv_sc, [3] out_f16
+        let args = LaunchArgs::new()
+            .scalar_i32(kv_start)
+            .device_addr(c_kv_i8)
+            .device_addr(c_kv_sc)
+            .device_addr(out_f16);
+        sink.launch_kernel(
+            kernel,
+            GroupSize::new(16, 1, 1),
+            GroupCount::new(1, n_tokens as u32, 1),
+            &args,
+            signal,
+            wait,
+        )
+    }
+
+    /// Launch un-absorbed XMX DPAS causal FlashPrefill over one expanded `kv_b` slab
+    /// (`(d_nope=192, d_v=256)` for GLM-4.7-Flash or `(d_nope=128, d_v=128)` for DeepSeek-V3).
+    pub fn unabsorbed_flash_prefill_slab<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        p: &MlaUnabsorbedPrefillSlabArgs,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        let is_d128 = match (p.d_nope, p.d_v) {
+            (192, 256) => false,
+            (128, 128) => true,
+            _ => {
+                return Err(L0Error::InvalidArgument(format!(
+                    "mla_unabsorbed_flash_prefill_slab unsupported dims: d_nope={}, d_v={}",
+                    p.d_nope, p.d_v
+                )));
+            }
+        };
+        if p.m <= 0 || p.pos_start < 0 || p.kv_slab_start < 0 || p.slab_len <= 0 || p.n_heads <= 0 {
+            return Err(L0Error::InvalidArgument(format!(
+                "mla_unabsorbed_flash_prefill_slab invalid args: m={}, pos={}, kv_start={}, slab_len={}, heads={}",
+                p.m, p.pos_start, p.kv_slab_start, p.slab_len, p.n_heads
+            )));
+        }
+        let kernel = self.0.hot_or_find_esimd(
+            Some(HotKernel::MlaUnabsorbedFlashPrefillSlab { is_d128 }),
+            KernelUnit::Mla,
+            || {
+                if is_d128 {
+                    "launch_mla_unabsorbed_flash_prefill_slab_implILi128ELi128EE".to_owned()
+                } else {
+                    "launch_mla_unabsorbed_flash_prefill_slab_implILi192ELi256EE".to_owned()
+                }
+            },
+        )?;
+        let local_threads = if is_d128 { 16u32 } else { 32u32 };
+        let num_q_blocks = ((p.m + 63) / 64) as u32;
+        // Capture order: [0] m, [1] pos_start, [2] kv_slab_start, [3] is_last_slab,
+        // [4] n_heads, [5] state_l, [6] state_o, [7] o_h, [8] state_m, [9] slab_len,
+        // [10] kv_b, [11] k_pe_f16, [12] q_b, [13] softmax_scale
+        let args = LaunchArgs::new()
+            .scalar_i32(p.m)
+            .scalar_i32(p.pos_start)
+            .scalar_i32(p.kv_slab_start)
+            .scalar_i32(i32::from(p.is_last_slab))
+            .scalar_i32(p.n_heads)
+            .device_addr(p.state_l)
+            .device_addr(p.state_o)
+            .device_addr(p.o_h)
+            .device_addr(p.state_m)
+            .scalar_i32(p.slab_len)
+            .device_addr(p.kv_b)
+            .device_addr(p.k_pe_f16)
+            .device_addr(p.q_b)
+            .scalar_f32(p.softmax_scale);
+        // nd_range<3>(n_heads, num_q_blocks, local_threads) -> L0 (X=local_threads, Y=num_q_blocks, Z=n_heads)
+        sink.launch_kernel(
+            kernel,
+            GroupSize::new(local_threads, 1, 1),
+            GroupCount::new(1, num_q_blocks, p.n_heads as u32),
             &args,
             signal,
             wait,

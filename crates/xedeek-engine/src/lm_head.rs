@@ -760,51 +760,21 @@ pub(crate) fn dispatch_linear_residual<S: ComputeSink + ?Sized>(
             None,
             &[],
         ),
-        WeightQuant::Q8G128 => {
-            if let Some(res) = residual_add {
-                if res == y {
-                    return Err(L0Error::InvalidArgument(
-                        "Q8G128 dispatch_linear_residual does not support in-place residual_add == y"
-                            .into(),
-                    ));
-                }
-                xedeek_l0::W4a16Kernels::new(catalog).q8_g128_linear_f16(
-                    sink,
-                    x,
-                    w,
-                    s,
-                    y,
-                    m,
-                    n,
-                    k,
-                    None,
-                    &[],
-                )?;
-                xedeek_l0::MiscKernels::new(catalog).residual_add_f16(
-                    sink,
-                    res,
-                    y,
-                    y,
-                    m,
-                    n,
-                    None,
-                    &[],
-                )
-            } else {
-                xedeek_l0::W4a16Kernels::new(catalog).q8_g128_linear_f16(
-                    sink,
-                    x,
-                    w,
-                    s,
-                    y,
-                    m,
-                    n,
-                    k,
-                    None,
-                    &[],
-                )
-            }
-        }
+        WeightQuant::Q8G128 => xedeek_l0::W4a16Kernels::new(catalog)
+            .q8_g128_linear_f16_bias_residual(
+                sink,
+                x,
+                w,
+                s,
+                y,
+                m,
+                n,
+                k,
+                None,
+                residual_add,
+                None,
+                &[],
+            ),
         WeightQuant::Nvfp4G16 => xedeek_l0::Nvfp4Kernels::new(catalog).nvfp4_linear(
             sink,
             x,

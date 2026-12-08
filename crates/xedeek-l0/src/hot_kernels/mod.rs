@@ -266,6 +266,7 @@ pub enum HotKernel {
         m_idx: usize,
         split_k_idx: usize,
     },
+    Q8G128DpasPrefillSlm,
 
     GpuTopk64LogitsF16,
     GpuTopk64LogitsF32,
@@ -374,6 +375,10 @@ pub enum HotKernel {
     MlaFlashPrefill,
     MlaRouterNoAuxTc,
     MlaSiluMulF16,
+    MlaDequantCKv,
+    MlaUnabsorbedFlashPrefillSlab {
+        is_d128: bool,
+    },
 }
 
 // Flat offset layout for `HotKernel::index` (total = 426 slots).
@@ -482,8 +487,9 @@ const OFF_Q8_LM_VERIFY: usize = OFF_F16_TO_F32_SC + 1; // 14
 const OFF_Q8_LM_SLM: usize = OFF_Q8_LM_VERIFY + 14; // 2
 const OFF_Q8_G128_LINEAR: usize = OFF_Q8_LM_SLM + 2; // 4
 const OFF_Q8_G128_LINEAR_VERIFY: usize = OFF_Q8_G128_LINEAR + 4; // 28
+const OFF_Q8_G128_DPAS_PREFILL_SLM: usize = OFF_Q8_G128_LINEAR_VERIFY + 28; // 1
 
-const OFF_TOPK64_F16: usize = OFF_Q8_G128_LINEAR_VERIFY + 28; // 1
+const OFF_TOPK64_F16: usize = OFF_Q8_G128_DPAS_PREFILL_SLM + 1; // 1
 const OFF_TOPK64_F32: usize = OFF_TOPK64_F16 + 1; // 1
 const OFF_DF2_KV_APP: usize = OFF_TOPK64_F32 + 1; // 1
 const OFF_DF2_RMS: usize = OFF_DF2_KV_APP + 1; // 3
@@ -529,8 +535,10 @@ const OFF_MLA_EXPAND_V: usize = OFF_MLA_SPLIT_REDUCE + 1; // 2
 const OFF_MLA_FLASH_PREFILL: usize = OFF_MLA_EXPAND_V + 2; // 1
 const OFF_MLA_ROUTER_NOAUX: usize = OFF_MLA_FLASH_PREFILL + 1; // 1
 const OFF_MLA_SILU_MUL: usize = OFF_MLA_ROUTER_NOAUX + 1; // 1
+const OFF_MLA_DEQUANT_C_KV: usize = OFF_MLA_SILU_MUL + 1; // 1
+const OFF_MLA_UNABSORBED_PREFILL_SLAB: usize = OFF_MLA_DEQUANT_C_KV + 1; // 2
 
-pub(crate) const HOT_KERNEL_COUNT: usize = OFF_MLA_SILU_MUL + 1;
+pub(crate) const HOT_KERNEL_COUNT: usize = OFF_MLA_UNABSORBED_PREFILL_SLAB + 2;
 
 impl HotKernel {
     #[inline]
@@ -675,6 +683,7 @@ impl HotKernel {
             Self::Q8G128LinearF16Verify { m_idx, split_k_idx } => {
                 OFF_Q8_G128_LINEAR_VERIFY + m_idx * 4 + split_k_idx
             }
+            Self::Q8G128DpasPrefillSlm => OFF_Q8_G128_DPAS_PREFILL_SLM,
 
             Self::GpuTopk64LogitsF16 => OFF_TOPK64_F16,
             Self::GpuTopk64LogitsF32 => OFF_TOPK64_F32,
@@ -742,6 +751,10 @@ impl HotKernel {
             Self::MlaFlashPrefill => OFF_MLA_FLASH_PREFILL,
             Self::MlaRouterNoAuxTc => OFF_MLA_ROUTER_NOAUX,
             Self::MlaSiluMulF16 => OFF_MLA_SILU_MUL,
+            Self::MlaDequantCKv => OFF_MLA_DEQUANT_C_KV,
+            Self::MlaUnabsorbedFlashPrefillSlab { is_d128 } => {
+                OFF_MLA_UNABSORBED_PREFILL_SLAB + is_d128 as usize
+            }
         }
     }
 
@@ -1577,6 +1590,11 @@ fn resolve_hot_table_from_meta(
             );
         }
     }
+    set(
+        HotKernel::Q8G128DpasPrefillSlm,
+        KernelUnit::EmbedSample,
+        &mut |k| is_esimd_sub(k, "launch_q8_g128_dpas_prefill_slmE"),
+    );
 
     // 7. Dflash2
     set(
@@ -1882,6 +1900,29 @@ fn resolve_hot_table_from_meta(
     set(HotKernel::MlaSiluMulF16, KernelUnit::Mla, &mut |k| {
         is_esimd_sub(k, "launch_mla_silu_mul_f16E")
     });
+    set(HotKernel::MlaDequantCKv, KernelUnit::Mla, &mut |k| {
+        is_esimd_sub(k, "launch_mla_dequant_c_kvE")
+    });
+    set(
+        HotKernel::MlaUnabsorbedFlashPrefillSlab { is_d128: false },
+        KernelUnit::Mla,
+        &mut |k| {
+            is_esimd_sub(
+                k,
+                "launch_mla_unabsorbed_flash_prefill_slab_implILi192ELi256EE",
+            )
+        },
+    );
+    set(
+        HotKernel::MlaUnabsorbedFlashPrefillSlab { is_d128: true },
+        KernelUnit::Mla,
+        &mut |k| {
+            is_esimd_sub(
+                k,
+                "launch_mla_unabsorbed_flash_prefill_slab_implILi128ELi128EE",
+            )
+        },
+    );
 
     table
 }

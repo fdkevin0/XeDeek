@@ -19,6 +19,8 @@ use xedeek_l0::{
 use crate::causal_target::{
     upload_bytes_arena, upload_f32_arena, with_upload_ring, DevSlice, ZERO_ALLOC,
 };
+use crate::flash_next::moe_packs::{MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE};
+use crate::flash_next::prefill::moe::resident_prefill_max_groups;
 use crate::lm_head::{upload_packed_linear_arena, LmHeadDevice};
 use crate::qwen3_dense::upload_buf;
 use crate::EngineError;
@@ -429,54 +431,57 @@ impl GptOssTarget {
             })?;
         }
 
-        // 6. YaRN RoPE FP16 tables + identity page table + scratch workspace.
+        // 6. YaRN RoPE FP16 tables + identity page/slot tables + zero-tailed m=1 pad buffer.
         let (rope_cos, rope_sin) =
             build_rope_cos_sin_f16(max_ctx, GPT_OSS_HEAD_DIM, cfg.rope_theta, cfg.rope_yarn);
         let page_table: Vec<i32> = (0..full_pages as i32).collect();
-        let (d_rope_cos, d_rope_sin, d_page_table) = {
+        let slot_table_identity: Vec<i16> = (0..num_experts as i16).collect();
+        let zero_pad_m1 = vec![0u8; pad_k * 2];
+        let (d_rope_cos, d_rope_sin, d_page_table, d_slot_table_identity, d_norm_pad_m1) = {
             let list = runtime.compute()?;
             let c = upload_buf(&ctx, list, cast_slice(&rope_cos))?;
             let s = upload_buf(&ctx, list, cast_slice(&rope_sin))?;
             let pt = upload_buf(&ctx, list, cast_slice(&page_table))?;
-            (c, s, pt)
+            let st = upload_buf(&ctx, list, cast_slice(&slot_table_identity))?;
+            let zp = upload_buf(&ctx, list, &zero_pad_m1)?;
+            (c, s, pt, st, zp)
         };
 
         let mut ws_arena = DeviceArena::new();
         let max_pairs = prefill_chunk_m * top_k;
-        let max_grp_entries = num_experts * prefill_chunk_m;
+        let max_groups = resident_prefill_max_groups(prefill_chunk_m, top_k, num_experts).max(1);
+        let max_grp_entries = max_groups * PREFILL_META_GROUP_STRIDE;
         let a_residual = ws_arena.reserve(prefill_chunk_m * hidden * 2)?;
         let a_norm = ws_arena.reserve(prefill_chunk_m * hidden * 2)?;
         let a_norm_pad = ws_arena.reserve(prefill_chunk_m * pad_k * 2)?;
         let a_qkv = ws_arena.reserve(prefill_chunk_m * qkv_dim * 2)?;
         let a_q_rot = ws_arena.reserve(prefill_chunk_m * q_dim * 2)?;
         let a_attn_out = ws_arena.reserve(prefill_chunk_m * q_dim * 2)?;
-        let a_o_out = ws_arena.reserve(prefill_chunk_m * hidden * 2)?;
         let a_router_ids = ws_arena.reserve(max_pairs * 4)?;
         let a_router_wts = ws_arena.reserve(max_pairs * 4)?;
         let a_moe_mid = ws_arena.reserve(max_pairs * inter * 2)?;
         let a_pair_out = ws_arena.reserve(max_pairs * hidden * 2)?;
-        let a_grp_slots = ws_arena.reserve(num_experts * 4)?;
-        let a_grp_cnt = ws_arena.reserve(num_experts * 4)?;
+        let a_grp_slots = ws_arena.reserve(max_groups * 4)?;
+        let a_grp_cnt = ws_arena.reserve(max_groups * 4)?;
         let a_grp_tok_ids = ws_arena.reserve(max_grp_entries * 4)?;
         let a_grp_pair_ids = ws_arena.reserve(max_grp_entries * 4)?;
         let a_grp_wts = ws_arena.reserve(max_grp_entries * 4)?;
         let a_tok_cnt = ws_arena.reserve(prefill_chunk_m * 4)?;
-        let a_tok_pair_ids = ws_arena.reserve(max_pairs * 4)?;
+        let a_tok_pair_ids = ws_arena.reserve(prefill_chunk_m * MAX_ROUTED_EXPERTS_CAP * 4)?;
         ws_arena.materialize(&ctx)?;
 
-        let h_grp_i32_bytes =
-            (2 * num_experts + 2 * max_grp_entries + prefill_chunk_m + max_pairs) * 4;
         let ws = GptOssWorkspace {
             d_rope_cos,
             d_rope_sin,
             d_page_table,
+            d_slot_table_identity,
+            d_norm_pad_m1,
             d_residual: DevSlice::from_alloc(&ws_arena, a_residual)?,
             d_norm: DevSlice::from_alloc(&ws_arena, a_norm)?,
             d_norm_pad: DevSlice::from_alloc(&ws_arena, a_norm_pad)?,
             d_qkv: DevSlice::from_alloc(&ws_arena, a_qkv)?,
             d_q_rot: DevSlice::from_alloc(&ws_arena, a_q_rot)?,
             d_attn_out: DevSlice::from_alloc(&ws_arena, a_attn_out)?,
-            d_o_out: DevSlice::from_alloc(&ws_arena, a_o_out)?,
             d_router_ids: DevSlice::from_alloc(&ws_arena, a_router_ids)?,
             d_router_wts: DevSlice::from_alloc(&ws_arena, a_router_wts)?,
             d_moe_mid: DevSlice::from_alloc(&ws_arena, a_moe_mid)?,
@@ -489,10 +494,6 @@ impl GptOssTarget {
             d_tok_cnt: DevSlice::from_alloc(&ws_arena, a_tok_cnt)?,
             d_tok_pair_ids: DevSlice::from_alloc(&ws_arena, a_tok_pair_ids)?,
             h_embed_stage: PinnedHostBuffer::alloc_aligned(&ctx, prefill_chunk_m * hidden * 2)?,
-            h_router_ids: PinnedHostBuffer::alloc_aligned(&ctx, max_pairs * 4)?,
-            h_router_wts: PinnedHostBuffer::alloc_aligned(&ctx, max_pairs * 4)?,
-            h_grp_i32: PinnedHostBuffer::alloc_aligned(&ctx, h_grp_i32_bytes)?,
-            h_grp_f32: PinnedHostBuffer::alloc_aligned(&ctx, max_grp_entries * 4)?,
         };
 
         let vram_used_bytes = (weight_arena.total_allocated_bytes()
@@ -500,7 +501,9 @@ impl GptOssTarget {
             + ws_arena.total_allocated_bytes()
             + ws.d_rope_cos.len()
             + ws.d_rope_sin.len()
-            + ws.d_page_table.len()) as u64
+            + ws.d_page_table.len()
+            + ws.d_slot_table_identity.len()
+            + ws.d_norm_pad_m1.len()) as u64
             + lm_head.vram_bytes();
 
         Ok(Self {

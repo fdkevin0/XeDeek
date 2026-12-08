@@ -13,13 +13,13 @@ use crate::flash_next::moe_packs::{
 use crate::flash_next::prefill::moe::resident_prefill_max_groups;
 use crate::flash_next::prep::budget::PREFILL_CHUNK_M;
 use crate::kernels::{moe_w3a16_down_accum, moe_w4a16_gate_up_swiglu};
-use crate::lm_head::{dispatch_moe_dn_grouped, dispatch_moe_gu_grouped, LinearWeight, WeightQuant};
+use crate::lm_head::{dispatch_moe_dn_grouped, dispatch_moe_gu_grouped, LinearWeight};
 use crate::EngineError;
 
 use super::state::{MlaLayerWeights, MlaMlpWeights, MlaMoeState};
 
-/// Dispatches a `W4A16G128` or `Q8G128` linear projection for arbitrary `m`, using 8-row strips
-/// for `Q8G128` when `m > 8` to maximize SLM weight reuse.
+/// Dispatches a `W4A16G128` or `Q8G128` linear projection for arbitrary `m`, using XMX DPAS SLM
+/// GEMM for `m > 8` and fused in-place `residual_add` across both quantization formats.
 pub(crate) fn mla_linear(
     catalog: &KernelCatalog,
     list: &mut ImmediateList,
@@ -28,38 +28,8 @@ pub(crate) fn mla_linear(
     y: u64,
     m: usize,
     residual_add: Option<u64>,
-    tmp: u64,
+    _tmp: u64,
 ) -> Result<(), EngineError> {
-    if weight.quant == WeightQuant::Q8G128 {
-        let dst = if residual_add == Some(y) { tmp } else { y };
-        let x_row_bytes = (weight.in_features as u64) * 2;
-        let y_row_bytes = (weight.out_features as u64) * 2;
-        let mut off = 0usize;
-        while off < m {
-            let strip = (m - off).min(8);
-            weight.linear_f16(
-                catalog,
-                list,
-                x + (off as u64) * x_row_bytes,
-                dst + (off as u64) * y_row_bytes,
-                strip as i32,
-            )?;
-            off += strip;
-        }
-        if let Some(res) = residual_add {
-            MiscKernels::new(catalog).residual_add_f16(
-                list,
-                res,
-                dst,
-                y,
-                m as i32,
-                weight.out_features,
-                None,
-                &[],
-            )?;
-        }
-        return Ok(());
-    }
     weight.linear_f16_residual(catalog, list, x, y, m as i32, residual_add)?;
     Ok(())
 }
