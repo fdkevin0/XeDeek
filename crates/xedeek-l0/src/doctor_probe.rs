@@ -1,10 +1,7 @@
 //! Safe Cold-L2 GPU hardware probe for `xedeek doctor` (`xedeek-l0`).
 //!
-//! Measures:
-//! - 256 MiB device-to-device GDDR6/VRAM copy bandwidth (`d2d_copy_gb_s`)
-//! - 64 MiB PCIe host-to-device & device-to-host bandwidth (`pcie_h2d_gb_s`, `pcie_d2h_gb_s`)
-//! - Hardware compute-kernel launch floor (`empty_launch_us`)
-//! - 10 representative Cold-L2 (`>= 48 MiB`) LLM decode operators using `TimestampEventPool`
+//! Measures 256 MiB D2D copy bandwidth, 64 MiB PCIe H2D/D2H bandwidth, empty-launch latency floor,
+//! and 10 representative Cold-L2 (`>= 48 MiB`) LLM decode operators via `TimestampEventPool`.
 //!
 //! Enforces `#![forbid(unsafe_code)]`.
 
@@ -40,6 +37,8 @@ const ALIGN: usize = 4096;
 const DEFAULT_WARMUP: usize = 6;
 const DEFAULT_ITERS: usize = 24;
 
+/// IEEE-754 binary16 conversion helpers re-exported from [`xedeek_core::quant`].
+pub use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
 /// Physical bottleneck regime of a probed GPU operator (re-exported from [`xedeek_core::OpRegime`]).
 pub use xedeek_core::OpRegime as GpuOpRegime;
 
@@ -146,26 +145,29 @@ pub fn run_gpu_doctor_probe_with_catalog(
     let ordinals = ctx.queue_ordinals();
     let ts_pool = TimestampEventPool::new(ctx, (DEFAULT_ITERS * 2) as u32)?;
 
-    let d2d = measure_d2d_copy_bandwidth_gb_s(ctx, D2D_PROBE_BYTES, 12)?;
-    let d2d_copy_gb_s = d2d.gpu_ts_total_rw_gb_s;
+    let d2d_copy_gb_s =
+        measure_d2d_copy_bandwidth_gb_s(ctx, D2D_PROBE_BYTES, 12)?.gpu_ts_total_rw_gb_s;
     let (pcie_h2d_gb_s, pcie_d2h_gb_s) = measure_pcie_bw(rt, PCIE_PROBE_BYTES, 8)?;
-    let empty_launch_us =
-        measure_empty_launch_us(rt, cat, &ts_pool, DEFAULT_WARMUP, DEFAULT_ITERS)?;
-
+    let mut runner = ProbeRunner {
+        rt,
+        cat,
+        ts_pool: &ts_pool,
+        ref_bw: d2d_copy_gb_s,
+    };
+    let empty_launch_us = runner.measure_empty_launch_us()?;
     let ops = vec![
-        probe_dhc_down(rt, cat, &ts_pool, d2d_copy_gb_s)?,
-        probe_dhc_up(rt, cat, &ts_pool, d2d_copy_gb_s)?,
-        probe_qsa_gqa_decode_256_pos512(rt, cat, &ts_pool, d2d_copy_gb_s)?,
-        probe_gdn_qkv_z(rt, cat, &ts_pool, d2d_copy_gb_s)?,
-        probe_gdn_recurrent_m1(rt, cat, &ts_pool, d2d_copy_gb_s)?,
-        probe_moe_w3_gu(rt, cat, &ts_pool, d2d_copy_gb_s)?,
-        probe_moe_w4_dn(rt, cat, &ts_pool, d2d_copy_gb_s)?,
-        probe_moe_router(rt, cat, &ts_pool, d2d_copy_gb_s)?,
-        probe_shared_expert(rt, cat, &ts_pool, d2d_copy_gb_s)?,
-        probe_lm_head_argmax(rt, cat, &ts_pool, d2d_copy_gb_s)?,
+        runner.probe_dhc_down()?,
+        runner.probe_dhc_up()?,
+        runner.probe_qsa_gqa_decode_256_pos512()?,
+        runner.probe_gdn_qkv_z()?,
+        runner.probe_gdn_recurrent_m1()?,
+        runner.probe_moe_w3_gu()?,
+        runner.probe_moe_w4_dn()?,
+        runner.probe_moe_router()?,
+        runner.probe_shared_expert()?,
+        runner.probe_lm_head_argmax()?,
     ];
-
-    rt.enter_idle()?;
+    runner.rt.enter_idle()?;
 
     Ok(GpuDoctorReport {
         device_name: info.name,
@@ -198,10 +200,7 @@ fn cold_slots_for(slot_bytes: usize, max_slots: usize) -> usize {
 fn percentile_stats(samples: &mut [f64]) -> (f64, f64, f64) {
     samples.sort_unstable_by(f64::total_cmp);
     let n = samples.len();
-    let median = samples[n / 2];
-    let min = samples[0];
-    let p90 = samples[(n * 9 / 10).min(n - 1)];
-    (median, min, p90)
+    (samples[n / 2], samples[0], samples[(n * 9 / 10).min(n - 1)])
 }
 
 fn alloc_zeroed(rt: &mut L0Runtime, bytes: usize) -> L0Result<DeviceBuffer> {
@@ -212,13 +211,10 @@ fn alloc_zeroed(rt: &mut L0Runtime, bytes: usize) -> L0Result<DeviceBuffer> {
     Ok(buf)
 }
 
-fn upload_i32_slice(rt: &mut L0Runtime, vals: &[i32]) -> L0Result<DeviceBuffer> {
-    let byte_len = vals.len() * 4;
+fn upload_bytes(rt: &mut L0Runtime, bytes: &[u8]) -> L0Result<DeviceBuffer> {
+    let byte_len = bytes.len();
     let mut pinned = rt.alloc_pinned_aligned(byte_len.max(64))?;
-    let dst = pinned.as_bytes_mut();
-    for (i, &v) in vals.iter().enumerate() {
-        dst[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
-    }
+    pinned.as_bytes_mut()[..byte_len].copy_from_slice(bytes);
     let mut dev = rt.alloc_device_aligned(byte_len.max(64))?;
     let list = rt.compute()?;
     list.copy_h2d(&mut dev, &pinned, byte_len, None, &[])?;
@@ -226,322 +222,336 @@ fn upload_i32_slice(rt: &mut L0Runtime, vals: &[i32]) -> L0Result<DeviceBuffer> 
     Ok(dev)
 }
 
+trait LePod: Copy {
+    const SIZE: usize;
+    fn push_le(self, out: &mut Vec<u8>);
+    fn read_le(bytes: &[u8]) -> Self;
+}
+
+impl LePod for u16 {
+    const SIZE: usize = 2;
+    fn push_le(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+    fn read_le(b: &[u8]) -> Self {
+        Self::from_le_bytes([b[0], b[1]])
+    }
+}
+
+impl LePod for u32 {
+    const SIZE: usize = 4;
+    fn push_le(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+    fn read_le(b: &[u8]) -> Self {
+        Self::from_le_bytes([b[0], b[1], b[2], b[3]])
+    }
+}
+
+impl LePod for i32 {
+    const SIZE: usize = 4;
+    fn push_le(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+    fn read_le(b: &[u8]) -> Self {
+        Self::from_le_bytes([b[0], b[1], b[2], b[3]])
+    }
+}
+
+impl LePod for f32 {
+    const SIZE: usize = 4;
+    fn push_le(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+    fn read_le(b: &[u8]) -> Self {
+        Self::from_le_bytes([b[0], b[1], b[2], b[3]])
+    }
+}
+
+fn upload_slice<T: LePod>(rt: &mut L0Runtime, vals: &[T]) -> L0Result<DeviceBuffer> {
+    let mut bytes = Vec::with_capacity(vals.len() * T::SIZE);
+    for &v in vals {
+        v.push_le(&mut bytes);
+    }
+    upload_bytes(rt, &bytes)
+}
+
+fn download_slice<T: LePod>(
+    rt: &mut L0Runtime,
+    dev: &DeviceBuffer,
+    elems: usize,
+) -> L0Result<Vec<T>> {
+    let byte_len = elems * T::SIZE;
+    let mut pinned = rt.alloc_pinned_aligned(byte_len.max(64))?;
+    let list = rt.compute()?;
+    list.copy_d2h(&mut pinned, dev, byte_len, None, &[])?;
+    list.synchronize()?;
+    Ok(pinned.as_bytes()[..byte_len]
+        .chunks_exact(T::SIZE)
+        .map(T::read_le)
+        .collect())
+}
+
 fn measure_pcie_bw(rt: &mut L0Runtime, copy_bytes: usize, iters: usize) -> L0Result<(f64, f64)> {
     let iters = iters.max(1);
     let mut host = rt.alloc_pinned_aligned(copy_bytes)?;
     host.as_bytes_mut().fill(0);
     let mut dev = alloc_zeroed(rt, copy_bytes)?;
-
     let list = rt.copy()?;
-    for _ in 0..3 {
-        list.copy_h2d(&mut dev, &host, copy_bytes, None, &[])?;
-    }
-    list.synchronize()?;
 
-    let mut h2d_us = Vec::with_capacity(iters);
-    for _ in 0..iters {
-        let t0 = Instant::now();
-        list.copy_h2d(&mut dev, &host, copy_bytes, None, &[])?;
+    let mut run_dir = |h2d: bool| -> L0Result<f64> {
+        for _ in 0..3 {
+            if h2d {
+                list.copy_h2d(&mut dev, &host, copy_bytes, None, &[])?;
+            } else {
+                list.copy_d2h(&mut host, &dev, copy_bytes, None, &[])?;
+            }
+        }
         list.synchronize()?;
-        h2d_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
-    }
-    let (h2d_med, _, _) = percentile_stats(&mut h2d_us);
-
-    for _ in 0..3 {
-        list.copy_d2h(&mut host, &dev, copy_bytes, None, &[])?;
-    }
-    list.synchronize()?;
-
-    let mut d2h_us = Vec::with_capacity(iters);
-    for _ in 0..iters {
-        let t0 = Instant::now();
-        list.copy_d2h(&mut host, &dev, copy_bytes, None, &[])?;
-        list.synchronize()?;
-        d2h_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
-    }
-    let (d2h_med, _, _) = percentile_stats(&mut d2h_us);
-
-    let h2d_gb_s = if h2d_med > 0.0 {
-        (copy_bytes as f64) / (h2d_med * 1_000.0)
-    } else {
-        0.0
+        let mut samples = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            if h2d {
+                list.copy_h2d(&mut dev, &host, copy_bytes, None, &[])?;
+            } else {
+                list.copy_d2h(&mut host, &dev, copy_bytes, None, &[])?;
+            }
+            list.synchronize()?;
+            samples.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+        }
+        let (med, _, _) = percentile_stats(&mut samples);
+        Ok(if med > 0.0 {
+            (copy_bytes as f64) / (med * 1_000.0)
+        } else {
+            0.0
+        })
     };
-    let d2h_gb_s = if d2h_med > 0.0 {
-        (copy_bytes as f64) / (d2h_med * 1_000.0)
-    } else {
-        0.0
-    };
-    Ok((h2d_gb_s, d2h_gb_s))
+
+    Ok((run_dir(true)?, run_dir(false)?))
 }
 
-fn time_kernel<F>(
-    rt: &mut L0Runtime,
-    ts_pool: &TimestampEventPool,
+struct ColdPool {
+    buf: DeviceBuffer,
+    slot_stride: usize,
+    num_slots: usize,
+    pool_bytes: usize,
+}
+
+impl ColdPool {
+    fn alloc(rt: &mut L0Runtime, slot_bytes: usize, max_slots: usize) -> L0Result<Self> {
+        let slot_stride = align_up(slot_bytes, ALIGN);
+        let num_slots = cold_slots_for(slot_stride, max_slots);
+        let pool_bytes = num_slots * slot_stride;
+        let buf = alloc_zeroed(rt, pool_bytes)?;
+        Ok(Self {
+            buf,
+            slot_stride,
+            num_slots,
+            pool_bytes,
+        })
+    }
+
+    fn slot_addr(&self, slot: usize) -> u64 {
+        self.buf.device_addr() + (slot * self.slot_stride) as u64
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProbeMeta {
     category: &'static str,
     name: &'static str,
     regime: GpuOpRegime,
     bytes_per_launch: u64,
     num_slots: usize,
     pool_bytes: usize,
-    warmup: usize,
-    iters: usize,
-    ref_bw_gb_s: f64,
-    mut launch: F,
-) -> L0Result<GpuOpProbeSample>
-where
-    F: FnMut(&mut ImmediateList, usize, Option<&Event>) -> L0Result<()>,
-{
-    ts_pool.reset_prefix(iters)?;
-    let list = rt.compute()?;
-
-    for i in 0..warmup {
-        launch(list, i % num_slots, None)?;
-    }
-    list.synchronize()?;
-
-    for i in 0..iters {
-        let ev = ts_pool.event(i).expect("timestamp pool sized >= iters");
-        launch(list, (warmup + i) % num_slots, Some(ev))?;
-    }
-    list.synchronize()?;
-
-    let timer_res = ts_pool.timer_resolution();
-    let valid_bits = ts_pool.valid_bits();
-    let mut samples_us = Vec::with_capacity(iters);
-    for i in 0..iters {
-        let ev = ts_pool.event(i).expect("timestamp pool sized >= iters");
-        ev.wait()?;
-        let (s_tick, e_tick) = ev.query_kernel_timestamp_ticks()?;
-        let ns = ticks_to_ns(ticks_delta(s_tick, e_tick, valid_bits), timer_res);
-        samples_us.push(ns / 1_000.0);
-    }
-
-    let (median_us, min_us, p90_us) = percentile_stats(&mut samples_us);
-    let achieved_gb_s = if median_us > 0.0 {
-        (bytes_per_launch as f64) / (median_us * 1_000.0)
-    } else {
-        0.0
-    };
-    let pct_of_d2d_bw = if ref_bw_gb_s > 0.0 {
-        (achieved_gb_s / ref_bw_gb_s) * 100.0
-    } else {
-        0.0
-    };
-
-    Ok(GpuOpProbeSample {
-        category: category.to_owned(),
-        name: name.to_owned(),
-        regime,
-        bytes_per_launch,
-        num_slots,
-        pool_mib: (pool_bytes as f64) / (1024.0 * 1024.0),
-        median_us,
-        min_us,
-        p90_us,
-        achieved_gb_s,
-        pct_of_d2d_bw,
-        correctness: None,
-    })
 }
 
-fn time_kernel_2stage<F>(
-    rt: &mut L0Runtime,
-    ts_pool: &TimestampEventPool,
-    category: &'static str,
-    name: &'static str,
-    regime: GpuOpRegime,
-    bytes_per_launch: u64,
-    num_slots: usize,
-    pool_bytes: usize,
-    warmup: usize,
-    iters: usize,
-    ref_bw_gb_s: f64,
-    mut launch: F,
-) -> L0Result<GpuOpProbeSample>
-where
-    F: FnMut(&mut ImmediateList, usize, Option<&Event>, Option<&Event>) -> L0Result<()>,
-{
-    ts_pool.reset_prefix(iters * 2)?;
-    let list = rt.compute()?;
-
-    for i in 0..warmup {
-        launch(list, i % num_slots, None, None)?;
-    }
-    list.synchronize()?;
-
-    for i in 0..iters {
-        let ev1 = ts_pool
-            .event(i * 2)
-            .expect("timestamp pool sized >= 2*iters");
-        let ev2 = ts_pool
-            .event(i * 2 + 1)
-            .expect("timestamp pool sized >= 2*iters");
-        launch(list, (warmup + i) % num_slots, Some(ev1), Some(ev2))?;
-    }
-    list.synchronize()?;
-
-    let timer_res = ts_pool.timer_resolution();
-    let valid_bits = ts_pool.valid_bits();
-    let mut samples_us = Vec::with_capacity(iters);
-    for i in 0..iters {
-        let ev1 = ts_pool
-            .event(i * 2)
-            .expect("timestamp pool sized >= 2*iters");
-        let ev2 = ts_pool
-            .event(i * 2 + 1)
-            .expect("timestamp pool sized >= 2*iters");
-        ev2.wait()?;
-        let (s1_tick, _) = ev1.query_kernel_timestamp_ticks()?;
-        let (_, e2_tick) = ev2.query_kernel_timestamp_ticks()?;
-        let ns = ticks_to_ns(ticks_delta(s1_tick, e2_tick, valid_bits), timer_res);
-        samples_us.push(ns / 1_000.0);
-    }
-
-    let (median_us, min_us, p90_us) = percentile_stats(&mut samples_us);
-    let achieved_gb_s = if median_us > 0.0 {
-        (bytes_per_launch as f64) / (median_us * 1_000.0)
-    } else {
-        0.0
-    };
-    let pct_of_d2d_bw = if ref_bw_gb_s > 0.0 {
-        (achieved_gb_s / ref_bw_gb_s) * 100.0
-    } else {
-        0.0
-    };
-
-    Ok(GpuOpProbeSample {
-        category: category.to_owned(),
-        name: name.to_owned(),
-        regime,
-        bytes_per_launch,
-        num_slots,
-        pool_mib: (pool_bytes as f64) / (1024.0 * 1024.0),
-        median_us,
-        min_us,
-        p90_us,
-        achieved_gb_s,
-        pct_of_d2d_bw,
-        correctness: None,
-    })
+struct ProbeRunner<'a> {
+    rt: &'a mut L0Runtime,
+    cat: &'a KernelCatalog,
+    ts_pool: &'a TimestampEventPool,
+    ref_bw: f64,
 }
 
-/// Measures the GPU compute-kernel launch floor using an L2-hot minimal 1-workgroup dispatch.
-fn measure_empty_launch_us(
-    rt: &mut L0Runtime,
-    cat: &KernelCatalog,
-    ts_pool: &TimestampEventPool,
-    warmup: usize,
-    iters: usize,
-) -> L0Result<f64> {
-    let slot_table = alloc_zeroed(rt, 64)?;
-    let routed_ids = alloc_zeroed(rt, 64)?;
-    let routed_wts = alloc_zeroed(rt, 64)?;
-    let hot_slots = alloc_zeroed(rt, 64)?;
-    let hot_wts = alloc_zeroed(rt, 64)?;
-    let hot_cnt = alloc_zeroed(rt, 64)?;
+impl ProbeRunner<'_> {
+    fn time_op<F>(
+        &mut self,
+        meta: ProbeMeta,
+        ref_bw: f64,
+        mut launch: F,
+    ) -> L0Result<GpuOpProbeSample>
+    where
+        F: FnMut(&mut ImmediateList, usize, Option<&Event>) -> L0Result<()>,
+    {
+        self.time_op_core(meta, ref_bw, false, |list, slot, ev1, _| {
+            launch(list, slot, ev1)
+        })
+    }
 
-    let moe = MoeKernels::new(cat);
-    let st = slot_table.device_addr();
-    let rids = routed_ids.device_addr();
-    let rwts = routed_wts.device_addr();
-    let hslots = hot_slots.device_addr();
-    let hwts = hot_wts.device_addr();
-    let hcnt = hot_cnt.device_addr();
+    fn time_op_2stage<F>(
+        &mut self,
+        meta: ProbeMeta,
+        ref_bw: f64,
+        launch: F,
+    ) -> L0Result<GpuOpProbeSample>
+    where
+        F: FnMut(&mut ImmediateList, usize, Option<&Event>, Option<&Event>) -> L0Result<()>,
+    {
+        self.time_op_core(meta, ref_bw, true, launch)
+    }
 
-    let sample = time_kernel(
-        rt,
-        ts_pool,
-        "roofline",
-        "empty_launch",
-        GpuOpRegime::LatencyBound,
-        64,
-        1,
-        64,
-        warmup,
-        iters,
-        0.0,
-        |list, _slot, ev| {
+    fn time_op_core<F>(
+        &mut self,
+        meta: ProbeMeta,
+        ref_bw: f64,
+        two_stage: bool,
+        mut launch: F,
+    ) -> L0Result<GpuOpProbeSample>
+    where
+        F: FnMut(&mut ImmediateList, usize, Option<&Event>, Option<&Event>) -> L0Result<()>,
+    {
+        let iters = DEFAULT_ITERS;
+        let stride = if two_stage { 2 } else { 1 };
+        self.ts_pool.reset_prefix(iters * stride)?;
+        let list = self.rt.compute()?;
+
+        for i in 0..DEFAULT_WARMUP {
+            launch(list, i % meta.num_slots, None, None)?;
+        }
+        list.synchronize()?;
+
+        for i in 0..iters {
+            let ev1 = self.ts_pool.event(i * stride).expect("ts_pool sized");
+            let ev2 = two_stage.then(|| self.ts_pool.event(i * 2 + 1).expect("ts_pool sized"));
+            launch(list, (DEFAULT_WARMUP + i) % meta.num_slots, Some(ev1), ev2)?;
+        }
+        list.synchronize()?;
+
+        let (timer_res, valid_bits) = (self.ts_pool.timer_resolution(), self.ts_pool.valid_bits());
+        let mut samples_us = Vec::with_capacity(iters);
+        for i in 0..iters {
+            let ev1 = self.ts_pool.event(i * stride).expect("ts_pool sized");
+            let (s_tick, e_tick) = if two_stage {
+                let ev2 = self.ts_pool.event(i * 2 + 1).expect("ts_pool sized");
+                ev2.wait()?;
+                (
+                    ev1.query_kernel_timestamp_ticks()?.0,
+                    ev2.query_kernel_timestamp_ticks()?.1,
+                )
+            } else {
+                ev1.wait()?;
+                ev1.query_kernel_timestamp_ticks()?
+            };
+            samples_us.push(ticks_to_ns(ticks_delta(s_tick, e_tick, valid_bits), timer_res) / 1e3);
+        }
+
+        let (median_us, min_us, p90_us) = percentile_stats(&mut samples_us);
+        let achieved_gb_s = if median_us > 0.0 {
+            (meta.bytes_per_launch as f64) / (median_us * 1_000.0)
+        } else {
+            0.0
+        };
+        let pct_of_d2d_bw = if ref_bw > 0.0 {
+            (achieved_gb_s / ref_bw) * 100.0
+        } else {
+            0.0
+        };
+
+        Ok(GpuOpProbeSample {
+            category: meta.category.to_owned(),
+            name: meta.name.to_owned(),
+            regime: meta.regime,
+            bytes_per_launch: meta.bytes_per_launch,
+            num_slots: meta.num_slots,
+            pool_mib: (meta.pool_bytes as f64) / (1024.0 * 1024.0),
+            median_us,
+            min_us,
+            p90_us,
+            achieved_gb_s,
+            pct_of_d2d_bw,
+            correctness: None,
+        })
+    }
+
+    fn measure_empty_launch_us(&mut self) -> L0Result<f64> {
+        let [st, rids, rwts, hslots, hwts, hcnt] = [
+            alloc_zeroed(self.rt, 64)?,
+            alloc_zeroed(self.rt, 64)?,
+            alloc_zeroed(self.rt, 64)?,
+            alloc_zeroed(self.rt, 64)?,
+            alloc_zeroed(self.rt, 64)?,
+            alloc_zeroed(self.rt, 64)?,
+        ];
+        let moe = MoeKernels::new(self.cat);
+        let meta = ProbeMeta {
+            category: "roofline",
+            name: "empty_launch",
+            regime: GpuOpRegime::LatencyBound,
+            bytes_per_launch: 64,
+            num_slots: 1,
+            pool_bytes: 64,
+        };
+        let sample = self.time_op(meta, 0.0, |list, _, ev| {
             moe.moe_build_hot_pack_dev(
                 list,
-                rids,
-                rwts,
+                rids.device_addr(),
+                rwts.device_addr(),
                 None,
-                st,
-                hslots,
-                hwts,
-                Some(hcnt),
+                st.device_addr(),
+                hslots.device_addr(),
+                hwts.device_addr(),
+                Some(hcnt.device_addr()),
                 1,
                 ev,
                 &[],
             )
-        },
-    )?;
-    Ok(sample.median_us)
-}
+        })?;
+        Ok(sample.median_us)
+    }
 
-fn probe_dhc_down(
-    rt: &mut L0Runtime,
-    cat: &KernelCatalog,
-    ts_pool: &TimestampEventPool,
-    ref_bw: f64,
-) -> L0Result<GpuOpProbeSample> {
-    let hidden = 2048i32;
-    let lowrank = 256i32;
-    let up_k_pad = 256i32;
-    let hc_h = 4 * hidden as usize;
-
-    let norm_bytes = hc_h * 4;
-    let inj_bytes = 4 * hc_h * 2;
-    let down_w_bytes = (lowrank as usize) * hc_h / 2;
-    let down_s_bytes = (lowrank as usize) * (hc_h / 128) * 2;
-    let bytes_per_launch = (norm_bytes + inj_bytes + down_w_bytes + down_s_bytes) as u64;
-
-    let off_inj = align_up(norm_bytes, ALIGN);
-    let off_w = align_up(off_inj + inj_bytes, ALIGN);
-    let off_s = align_up(off_w + down_w_bytes, ALIGN);
-    let slot_stride = align_up(off_s + down_s_bytes, ALIGN);
-    let num_slots = cold_slots_for(slot_stride, 128);
-    let pool_bytes = num_slots * slot_stride;
-
-    let weights = alloc_zeroed(rt, pool_bytes)?;
-    let x_hc = alloc_zeroed(rt, hc_h * 2)?;
-    let out_normed = alloc_zeroed(rt, hc_h * 2)?;
-    let out_mid_pad = alloc_zeroed(rt, (up_k_pad as usize) * 2)?;
-    let out_post = alloc_zeroed(rt, 16)?;
-
-    let misc = MiscKernels::new(cat);
-    let base = weights.device_addr();
-    let x_addr = x_hc.device_addr();
-    let out_norm_addr = out_normed.device_addr();
-    let out_mid_addr = out_mid_pad.device_addr();
-    let out_post_addr = out_post.device_addr();
-
-    time_kernel(
-        rt,
-        ts_pool,
-        "residual_sampling",
-        "dhc_down",
-        GpuOpRegime::MemoryBandwidth,
-        bytes_per_launch,
-        num_slots,
-        pool_bytes,
-        DEFAULT_WARMUP,
-        DEFAULT_ITERS,
-        ref_bw,
-        |list, slot, ev| {
-            let sbase = base + (slot * slot_stride) as u64;
+    fn probe_dhc_down(&mut self) -> L0Result<GpuOpProbeSample> {
+        let (hidden, lowrank, up_k_pad) = (2048i32, 256i32, 256i32);
+        let hc_h = 4 * hidden as usize;
+        let (norm_b, inj_b, w_b, s_b) = (
+            hc_h * 4,
+            4 * hc_h * 2,
+            (lowrank as usize) * hc_h / 2,
+            (lowrank as usize) * (hc_h / 128) * 2,
+        );
+        let off_inj = align_up(norm_b, ALIGN);
+        let off_w = align_up(off_inj + inj_b, ALIGN);
+        let off_s = align_up(off_w + w_b, ALIGN);
+        let pool = ColdPool::alloc(self.rt, off_s + s_b, 128)?;
+        let (x_hc, out_normed, out_mid, out_post) = (
+            alloc_zeroed(self.rt, hc_h * 2)?,
+            alloc_zeroed(self.rt, hc_h * 2)?,
+            alloc_zeroed(self.rt, (up_k_pad as usize) * 2)?,
+            alloc_zeroed(self.rt, 16)?,
+        );
+        let misc = MiscKernels::new(self.cat);
+        let meta = ProbeMeta {
+            category: "residual_sampling",
+            name: "dhc_down",
+            regime: GpuOpRegime::MemoryBandwidth,
+            bytes_per_launch: (norm_b + inj_b + w_b + s_b) as u64,
+            num_slots: pool.num_slots,
+            pool_bytes: pool.pool_bytes,
+        };
+        let ref_bw = self.ref_bw;
+        self.time_op(meta, ref_bw, |list, slot, ev| {
+            let sbase = pool.slot_addr(slot);
             misc.dhc4_fused_norm_down_silu(
                 list,
                 &crate::DhcNormDownSiluArgs {
                     format: crate::DhcWeightFormat::W4A16,
-                    x_hc: x_addr,
+                    x_hc: x_hc.device_addr(),
                     hc_norm_w: sbase,
                     inject_w_f16: Some(sbase + off_inj as u64),
                     down_w: sbase + off_w as u64,
                     down_s: sbase + off_s as u64,
-                    out_normed: out_norm_addr,
-                    out_mid_pad: out_mid_addr,
-                    out_post: Some(out_post_addr),
+                    out_normed: out_normed.device_addr(),
+                    out_mid_pad: out_mid.device_addr(),
+                    out_post: Some(out_post.device_addr()),
                     hidden,
                     lowrank,
                     up_k_pad,
@@ -554,63 +564,44 @@ fn probe_dhc_down(
                 ev,
                 &[],
             )
-        },
-    )
-}
+        })
+    }
 
-fn probe_dhc_up(
-    rt: &mut L0Runtime,
-    cat: &KernelCatalog,
-    ts_pool: &TimestampEventPool,
-    ref_bw: f64,
-) -> L0Result<GpuOpProbeSample> {
-    let hidden = 2048i32;
-    let up_k_pad = 256i32;
-    let hc_h = 4 * hidden as usize;
-
-    let up_w_bytes = hc_h * (up_k_pad as usize) / 2;
-    let up_s_bytes = hc_h * ((up_k_pad as usize) / 128) * 2;
-    let bytes_per_launch = (up_w_bytes + up_s_bytes) as u64;
-
-    let off_s = align_up(up_w_bytes, ALIGN);
-    let slot_stride = align_up(off_s + up_s_bytes, ALIGN);
-    let num_slots = cold_slots_for(slot_stride, 128);
-    let pool_bytes = num_slots * slot_stride;
-
-    let weights = alloc_zeroed(rt, pool_bytes)?;
-    let mid_pad = alloc_zeroed(rt, (up_k_pad as usize) * 2)?;
-    let hc_normed = alloc_zeroed(rt, hc_h * 2)?;
-    let out_mixed = alloc_zeroed(rt, (hidden as usize) * 2)?;
-
-    let misc = MiscKernels::new(cat);
-    let base = weights.device_addr();
-    let mid_addr = mid_pad.device_addr();
-    let norm_addr = hc_normed.device_addr();
-    let out_addr = out_mixed.device_addr();
-
-    time_kernel(
-        rt,
-        ts_pool,
-        "residual_sampling",
-        "dhc_up",
-        GpuOpRegime::MemoryBandwidth,
-        bytes_per_launch,
-        num_slots,
-        pool_bytes,
-        DEFAULT_WARMUP,
-        DEFAULT_ITERS,
-        ref_bw,
-        |list, slot, ev| {
-            let sbase = base + (slot * slot_stride) as u64;
+    fn probe_dhc_up(&mut self) -> L0Result<GpuOpProbeSample> {
+        let (hidden, up_k_pad) = (2048i32, 256i32);
+        let hc_h = 4 * hidden as usize;
+        let (w_b, s_b) = (
+            hc_h * (up_k_pad as usize) / 2,
+            hc_h * ((up_k_pad as usize) / 128) * 2,
+        );
+        let off_s = align_up(w_b, ALIGN);
+        let pool = ColdPool::alloc(self.rt, off_s + s_b, 128)?;
+        let (mid, normed, out) = (
+            alloc_zeroed(self.rt, (up_k_pad as usize) * 2)?,
+            alloc_zeroed(self.rt, hc_h * 2)?,
+            alloc_zeroed(self.rt, (hidden as usize) * 2)?,
+        );
+        let misc = MiscKernels::new(self.cat);
+        let meta = ProbeMeta {
+            category: "residual_sampling",
+            name: "dhc_up",
+            regime: GpuOpRegime::MemoryBandwidth,
+            bytes_per_launch: (w_b + s_b) as u64,
+            num_slots: pool.num_slots,
+            pool_bytes: pool.pool_bytes,
+        };
+        let ref_bw = self.ref_bw;
+        self.time_op(meta, ref_bw, |list, slot, ev| {
+            let sbase = pool.slot_addr(slot);
             misc.dhc4_fused_up_gated_mix(
                 list,
                 &crate::DhcUpGatedMixArgs {
                     format: crate::DhcWeightFormat::W4A16,
-                    mid_pad: mid_addr,
-                    hc_normed: norm_addr,
+                    mid_pad: mid.device_addr(),
+                    hc_normed: normed.device_addr(),
                     up_w: sbase,
                     up_s: sbase + off_s as u64,
-                    out_mixed: out_addr,
+                    out_mixed: out.device_addr(),
                     hidden,
                     up_k_pad,
                     m: 1,
@@ -618,80 +609,54 @@ fn probe_dhc_up(
                 ev,
                 &[],
             )
-        },
-    )
-}
+        })
+    }
 
-fn probe_qsa_gqa_decode_256_pos512(
-    rt: &mut L0Runtime,
-    cat: &KernelCatalog,
-    ts_pool: &TimestampEventPool,
-    ref_bw: f64,
-) -> L0Result<GpuOpProbeSample> {
-    let n_heads = 16i32;
-    let n_kv = 2i32;
-    let head_dim = 256usize;
-    let page_tokens = 64usize;
-    let pos = 512i32;
-    let kv_len = (pos + 1) as usize;
-    let pages_per_slot = kv_len.div_ceil(page_tokens);
-
-    let k_pages_bytes = pages_per_slot * (n_kv as usize) * page_tokens * head_dim;
-    let k_scales_bytes = pages_per_slot * (n_kv as usize) * page_tokens * 2;
-    let bytes_per_launch =
-        (kv_len * (n_kv as usize) * (head_dim * 2 + 4) + (n_heads as usize) * head_dim * 6) as u64;
-
-    let off_ks = align_up(k_pages_bytes, ALIGN);
-    let off_vp = align_up(off_ks + k_scales_bytes, ALIGN);
-    let off_vs = align_up(off_vp + k_pages_bytes, ALIGN);
-    let slot_stride = align_up(off_vs + k_scales_bytes, ALIGN);
-    let num_slots = cold_slots_for(slot_stride, 128);
-    let pool_bytes = num_slots * slot_stride;
-
-    let kv_pool = alloc_zeroed(rt, pool_bytes)?;
-    let q_rot = alloc_zeroed(rt, (n_heads as usize) * head_dim * 2)?;
-    let attn_gate = alloc_zeroed(rt, (n_heads as usize) * head_dim * 2)?;
-    let attn_out = alloc_zeroed(rt, (n_heads as usize) * head_dim * 2)?;
-    let split_scratch = alloc_zeroed(
-        rt,
-        AttnKernels::gqa_decode_256_split_scratch_bytes(1, n_heads as usize),
-    )?;
-    let pt_vals: Vec<i32> = (0..pages_per_slot as i32).collect();
-    let page_table = upload_i32_slice(rt, &pt_vals)?;
-
-    let attn = AttnKernels::new(cat);
-    let base = kv_pool.device_addr();
-    let qr = q_rot.device_addr();
-    let ag = attn_gate.device_addr();
-    let ao = attn_out.device_addr();
-    let sc = split_scratch.device_addr();
-    let pt = page_table.device_addr();
-
-    let mut sample = time_kernel_2stage(
-        rt,
-        ts_pool,
-        "attention",
-        "qsa_gqa_decode_256_pos512",
-        GpuOpRegime::MemoryBandwidth,
-        bytes_per_launch,
-        num_slots,
-        pool_bytes,
-        DEFAULT_WARMUP,
-        DEFAULT_ITERS,
-        ref_bw,
-        |list, slot, ev1, ev2| {
-            let sbase = base + (slot * slot_stride) as u64;
+    fn probe_qsa_gqa_decode_256_pos512(&mut self) -> L0Result<GpuOpProbeSample> {
+        let (n_heads, n_kv, head_dim, page_tokens, pos) = (16i32, 2i32, 256usize, 64usize, 512i32);
+        let kv_len = (pos + 1) as usize;
+        let pages = kv_len.div_ceil(page_tokens);
+        let kp_b = pages * (n_kv as usize) * page_tokens * head_dim;
+        let ks_b = pages * (n_kv as usize) * page_tokens * 2;
+        let off_ks = align_up(kp_b, ALIGN);
+        let off_vp = align_up(off_ks + ks_b, ALIGN);
+        let off_vs = align_up(off_vp + kp_b, ALIGN);
+        let pool = ColdPool::alloc(self.rt, off_vs + ks_b, 128)?;
+        let q_b = (n_heads as usize) * head_dim * 2;
+        let (q_rot, gate, out, scratch, pt) = (
+            alloc_zeroed(self.rt, q_b)?,
+            alloc_zeroed(self.rt, q_b)?,
+            alloc_zeroed(self.rt, q_b)?,
+            alloc_zeroed(
+                self.rt,
+                AttnKernels::gqa_decode_256_split_scratch_bytes(1, n_heads as usize),
+            )?,
+            upload_slice(self.rt, &(0..pages as i32).collect::<Vec<_>>())?,
+        );
+        let attn = AttnKernels::new(self.cat);
+        let meta = ProbeMeta {
+            category: "attention",
+            name: "qsa_gqa_decode_256_pos512",
+            regime: GpuOpRegime::MemoryBandwidth,
+            bytes_per_launch: (kv_len * (n_kv as usize) * (head_dim * 2 + 4)
+                + (n_heads as usize) * head_dim * 6) as u64,
+            num_slots: pool.num_slots,
+            pool_bytes: pool.pool_bytes,
+        };
+        let ref_bw = self.ref_bw;
+        let mut sample = self.time_op_2stage(meta, ref_bw, |list, slot, ev1, ev2| {
+            let sbase = pool.slot_addr(slot);
             attn.gqa_decode_256_split(
                 list,
-                qr,
-                Some(ag),
+                q_rot.device_addr(),
+                Some(gate.device_addr()),
                 sbase,
                 sbase + off_ks as u64,
                 sbase + off_vp as u64,
                 sbase + off_vs as u64,
-                pt,
-                sc,
-                ao,
+                pt.device_addr(),
+                scratch.device_addr(),
+                out.device_addr(),
                 1,
                 pos,
                 None,
@@ -702,141 +667,91 @@ fn probe_qsa_gqa_decode_256_pos512(
                 ev2,
                 &[],
             )
-        },
-    )?;
-    sample.correctness = Some(verify_qsa_gqa_decode_256_split(rt, cat, pos)?);
-    Ok(sample)
-}
+        })?;
+        sample.correctness = Some(verify_qsa_gqa_decode_256_split(self.rt, self.cat, pos)?);
+        Ok(sample)
+    }
 
-fn probe_gdn_qkv_z(
-    rt: &mut L0Runtime,
-    cat: &KernelCatalog,
-    ts_pool: &TimestampEventPool,
-    ref_bw: f64,
-) -> L0Result<GpuOpProbeSample> {
-    let m = 1i32;
-    let n0 = 8192i32;
-    let n1 = 4096i32;
-    let k = 2048i32;
-    let n = (n0 + n1) as usize;
-    let ku = k as usize;
-    let qw_bytes = n * ku / 2;
-    let sc_bytes = n * (ku / 128) * 2;
-    let bytes_per_launch = (qw_bytes + sc_bytes) as u64;
-
-    let off_s = align_up(qw_bytes, ALIGN);
-    let slot_stride = align_up(off_s + sc_bytes, ALIGN);
-    let num_slots = cold_slots_for(slot_stride, 128);
-    let pool_bytes = num_slots * slot_stride;
-
-    let weights = alloc_zeroed(rt, pool_bytes)?;
-    let x = alloc_zeroed(rt, ku * 2)?;
-    let y0 = alloc_zeroed(rt, (n0 as usize) * 2)?;
-    let y1 = alloc_zeroed(rt, (n1 as usize) * 2)?;
-
-    let w4 = W4a16Kernels::new(cat);
-    let base = weights.device_addr();
-    let x_addr = x.device_addr();
-    let y0_addr = y0.device_addr();
-    let y1_addr = y1.device_addr();
-
-    let mut sample = time_kernel(
-        rt,
-        ts_pool,
-        "dense_gemv",
-        "gdn_qkv_z",
-        GpuOpRegime::MemoryBandwidth,
-        bytes_per_launch,
-        num_slots,
-        pool_bytes,
-        DEFAULT_WARMUP,
-        DEFAULT_ITERS,
-        ref_bw,
-        |list, slot, ev| {
-            let sbase = base + (slot * slot_stride) as u64;
+    fn probe_gdn_qkv_z(&mut self) -> L0Result<GpuOpProbeSample> {
+        let (n0, n1, k) = (8192i32, 4096i32, 2048i32);
+        let (n, ku) = ((n0 + n1) as usize, k as usize);
+        let (qw_b, sc_b) = (n * ku / 2, n * (ku / 128) * 2);
+        let off_s = align_up(qw_b, ALIGN);
+        let pool = ColdPool::alloc(self.rt, off_s + sc_b, 128)?;
+        let (x, y0, y1) = (
+            alloc_zeroed(self.rt, ku * 2)?,
+            alloc_zeroed(self.rt, (n0 as usize) * 2)?,
+            alloc_zeroed(self.rt, (n1 as usize) * 2)?,
+        );
+        let w4 = W4a16Kernels::new(self.cat);
+        let meta = ProbeMeta {
+            category: "dense_gemv",
+            name: "gdn_qkv_z",
+            regime: GpuOpRegime::MemoryBandwidth,
+            bytes_per_launch: (qw_b + sc_b) as u64,
+            num_slots: pool.num_slots,
+            pool_bytes: pool.pool_bytes,
+        };
+        let ref_bw = self.ref_bw;
+        let mut sample = self.time_op(meta, ref_bw, |list, slot, ev| {
+            let sbase = pool.slot_addr(slot);
             w4.w4a16_linear_split(
                 list,
-                x_addr,
+                x.device_addr(),
                 sbase,
                 sbase + off_s as u64,
-                y0_addr,
+                y0.device_addr(),
                 n0,
-                y1_addr,
+                y1.device_addr(),
                 n1,
                 0,
                 0,
-                m,
+                1,
                 k,
                 ev,
                 &[],
             )
-        },
-    )?;
-    sample.correctness = Some(verify_w4a16_linear_m2(rt, cat)?);
-    Ok(sample)
-}
+        })?;
+        sample.correctness = Some(verify_w4a16_linear_m2(self.rt, self.cat)?);
+        Ok(sample)
+    }
 
-fn probe_gdn_recurrent_m1(
-    rt: &mut L0Runtime,
-    cat: &KernelCatalog,
-    ts_pool: &TimestampEventPool,
-    ref_bw: f64,
-) -> L0Result<GpuOpProbeSample> {
-    let nk = 16i32;
-    let nv = 32i32;
-    let state_bytes = (nv as usize) * 128 * 128 * 4;
-    let bytes_per_launch = (2 * state_bytes) as u64;
-
-    let slot_stride = align_up(state_bytes, ALIGN);
-    let num_slots = cold_slots_for(slot_stride, 32);
-    let pool_bytes = num_slots * slot_stride;
-
-    let state_pool = alloc_zeroed(rt, pool_bytes)?;
-    let qkv_conv = alloc_zeroed(rt, ((2 * nk + nv) as usize) * 128 * 2)?;
-    let z = alloc_zeroed(rt, (nv as usize) * 128 * 2)?;
-    let a = alloc_zeroed(rt, (nv as usize) * 2)?;
-    let b = alloc_zeroed(rt, (nv as usize) * 2)?;
-    let a_log = alloc_zeroed(rt, (nv as usize) * 4)?;
-    let dt_bias = alloc_zeroed(rt, (nv as usize) * 4)?;
-    let norm_w = alloc_zeroed(rt, 128 * 4)?;
-    let out = alloc_zeroed(rt, (nv as usize) * 128 * 2)?;
-
-    let gdn = GdnKernels::new(cat);
-    let base = state_pool.device_addr();
-    let qc = qkv_conv.device_addr();
-    let za = z.device_addr();
-    let aa = a.device_addr();
-    let ba = b.device_addr();
-    let al = a_log.device_addr();
-    let db = dt_bias.device_addr();
-    let nw = norm_w.device_addr();
-    let oa = out.device_addr();
-
-    let mut sample = time_kernel(
-        rt,
-        ts_pool,
-        "ssm_gdn",
-        "gdn_recurrent_m1",
-        GpuOpRegime::ReadWriteSymmetric,
-        bytes_per_launch,
-        num_slots,
-        pool_bytes,
-        DEFAULT_WARMUP,
-        DEFAULT_ITERS,
-        ref_bw,
-        |list, slot, ev| {
-            let st_addr = base + (slot * slot_stride) as u64;
+    fn probe_gdn_recurrent_m1(&mut self) -> L0Result<GpuOpProbeSample> {
+        let (nk, nv) = (16i32, 32i32);
+        let state_b = (nv as usize) * 128 * 128 * 4;
+        let pool = ColdPool::alloc(self.rt, state_b, 32)?;
+        let (qc, z, a, b, al, db, nw, out) = (
+            alloc_zeroed(self.rt, ((2 * nk + nv) as usize) * 128 * 2)?,
+            alloc_zeroed(self.rt, (nv as usize) * 128 * 2)?,
+            alloc_zeroed(self.rt, (nv as usize) * 2)?,
+            alloc_zeroed(self.rt, (nv as usize) * 2)?,
+            alloc_zeroed(self.rt, (nv as usize) * 4)?,
+            alloc_zeroed(self.rt, (nv as usize) * 4)?,
+            alloc_zeroed(self.rt, 128 * 4)?,
+            alloc_zeroed(self.rt, (nv as usize) * 128 * 2)?,
+        );
+        let gdn = GdnKernels::new(self.cat);
+        let meta = ProbeMeta {
+            category: "ssm_gdn",
+            name: "gdn_recurrent_m1",
+            regime: GpuOpRegime::ReadWriteSymmetric,
+            bytes_per_launch: (2 * state_b) as u64,
+            num_slots: pool.num_slots,
+            pool_bytes: pool.pool_bytes,
+        };
+        let ref_bw = self.ref_bw;
+        let mut sample = self.time_op(meta, ref_bw, |list, slot, ev| {
             gdn.gdn_recurrent_step(
                 list,
-                qc,
-                Some(za),
-                aa,
-                ba,
-                al,
-                db,
-                nw,
-                st_addr,
-                oa,
+                qc.device_addr(),
+                Some(z.device_addr()),
+                a.device_addr(),
+                b.device_addr(),
+                al.device_addr(),
+                db.device_addr(),
+                nw.device_addr(),
+                pool.slot_addr(slot),
+                out.device_addr(),
                 1,
                 nk,
                 nv,
@@ -846,65 +761,45 @@ fn probe_gdn_recurrent_m1(
                 ev,
                 &[],
             )
-        },
-    )?;
-    sample.correctness = Some(verify_gdn_recurrent_m2_pingpong(rt, cat)?);
-    Ok(sample)
-}
+        })?;
+        sample.correctness = Some(verify_gdn_recurrent_m2_pingpong(self.rt, self.cat)?);
+        Ok(sample)
+    }
 
-fn probe_moe_w3_gu(
-    rt: &mut L0Runtime,
-    cat: &KernelCatalog,
-    ts_pool: &TimestampEventPool,
-    ref_bw: f64,
-) -> L0Result<GpuOpProbeSample> {
-    let num_active = 8i32;
-    let inter = 512i32;
-    let hidden = 2048i32;
-    let num_kg = hidden / 64;
-    let expert_qw_bytes = ((2 * inter as usize) / 16) * (num_kg as usize) * 96 * 4;
-    let expert_sc_bytes = (2 * inter as usize) * (num_kg as usize) * 2;
-    let bytes_per_launch = (num_active as usize * (expert_qw_bytes + expert_sc_bytes)) as u64;
-
-    let num_slots = cold_slots_for(bytes_per_launch as usize, 32);
-    let total_experts = num_slots * (num_active as usize);
-    let qw_pool = alloc_zeroed(rt, total_experts * expert_qw_bytes)?;
-    let sc_pool = alloc_zeroed(rt, total_experts * expert_sc_bytes)?;
-    let pool_bytes = total_experts * (expert_qw_bytes + expert_sc_bytes);
-
-    let x = alloc_zeroed(rt, (hidden as usize) * 2)?;
-    let out_mid = alloc_zeroed(rt, (num_active as usize) * (inter as usize) * 2)?;
-    let ids_vals: Vec<i32> = (0..total_experts as i32).collect();
-    let ids_dev = upload_i32_slice(rt, &ids_vals)?;
-
-    let moe = MoeKernels::new(cat);
-    let qw_addr = qw_pool.device_addr();
-    let sc_addr = sc_pool.device_addr();
-    let x_addr = x.device_addr();
-    let out_addr = out_mid.device_addr();
-    let ids_base = ids_dev.device_addr();
-
-    time_kernel(
-        rt,
-        ts_pool,
-        "moe",
-        "moe_w3_gu",
-        GpuOpRegime::MemoryBandwidth,
-        bytes_per_launch,
-        num_slots,
-        pool_bytes,
-        DEFAULT_WARMUP,
-        DEFAULT_ITERS,
-        ref_bw,
-        |list, slot, ev| {
-            let ids_addr = ids_base + (slot * (num_active as usize) * 4) as u64;
+    fn probe_moe_w3_gu(&mut self) -> L0Result<GpuOpProbeSample> {
+        let (num_active, inter, hidden) = (8i32, 512i32, 2048i32);
+        let num_kg = (hidden / 64) as usize;
+        let qw_b = ((2 * inter as usize) / 16) * num_kg * 96 * 4;
+        let sc_b = (2 * inter as usize) * num_kg * 2;
+        let bytes_per_launch = (num_active as usize * (qw_b + sc_b)) as u64;
+        let num_slots = cold_slots_for(bytes_per_launch as usize, 32);
+        let total_e = num_slots * (num_active as usize);
+        let (qw_pool, sc_pool, x, out_mid, ids_dev) = (
+            alloc_zeroed(self.rt, total_e * qw_b)?,
+            alloc_zeroed(self.rt, total_e * sc_b)?,
+            alloc_zeroed(self.rt, (hidden as usize) * 2)?,
+            alloc_zeroed(self.rt, (num_active as usize) * (inter as usize) * 2)?,
+            upload_slice(self.rt, &(0..total_e as i32).collect::<Vec<_>>())?,
+        );
+        let moe = MoeKernels::new(self.cat);
+        let meta = ProbeMeta {
+            category: "moe",
+            name: "moe_w3_gu",
+            regime: GpuOpRegime::MemoryBandwidth,
+            bytes_per_launch,
+            num_slots,
+            pool_bytes: total_e * (qw_b + sc_b),
+        };
+        let ref_bw = self.ref_bw;
+        self.time_op(meta, ref_bw, |list, slot, ev| {
+            let ids = ids_dev.device_addr() + (slot * (num_active as usize) * 4) as u64;
             moe.moe_w3a16_gate_up_swiglu(
                 list,
-                x_addr,
-                qw_addr,
-                sc_addr,
-                ids_addr,
-                out_addr,
+                x.device_addr(),
+                qw_pool.device_addr(),
+                sc_pool.device_addr(),
+                ids,
+                out_mid.device_addr(),
                 num_active,
                 inter,
                 hidden,
@@ -914,66 +809,44 @@ fn probe_moe_w3_gu(
                 ev,
                 &[],
             )
-        },
-    )
-}
+        })
+    }
 
-fn probe_moe_w4_dn(
-    rt: &mut L0Runtime,
-    cat: &KernelCatalog,
-    ts_pool: &TimestampEventPool,
-    ref_bw: f64,
-) -> L0Result<GpuOpProbeSample> {
-    let num_active = 8i32;
-    let hidden = 2048i32;
-    let inter = 512i32;
-    let num_kg = inter / 128;
-    let expert_qw_bytes = (hidden as usize) * (inter as usize) / 2;
-    let expert_sc_bytes = (hidden as usize) * (num_kg as usize) * 2;
-    let bytes_per_launch = (num_active as usize * (expert_qw_bytes + expert_sc_bytes)) as u64;
-
-    let num_slots = cold_slots_for(bytes_per_launch as usize, 32);
-    let total_experts = num_slots * (num_active as usize);
-    let qw_pool = alloc_zeroed(rt, total_experts * expert_qw_bytes)?;
-    let sc_pool = alloc_zeroed(rt, total_experts * expert_sc_bytes)?;
-    let pool_bytes = total_experts * (expert_qw_bytes + expert_sc_bytes);
-
-    let x_mid = alloc_zeroed(rt, (num_active as usize) * (inter as usize) * 2)?;
-    let y = alloc_zeroed(rt, (hidden as usize) * 2)?;
-    let wts = alloc_zeroed(rt, (num_active as usize) * 4)?;
-    let ids_vals: Vec<i32> = (0..total_experts as i32).collect();
-    let ids_dev = upload_i32_slice(rt, &ids_vals)?;
-
-    let moe = MoeKernels::new(cat);
-    let qw_addr = qw_pool.device_addr();
-    let sc_addr = sc_pool.device_addr();
-    let xm_addr = x_mid.device_addr();
-    let y_addr = y.device_addr();
-    let wts_addr = wts.device_addr();
-    let ids_base = ids_dev.device_addr();
-
-    time_kernel(
-        rt,
-        ts_pool,
-        "moe",
-        "moe_w4_dn",
-        GpuOpRegime::MemoryBandwidth,
-        bytes_per_launch,
-        num_slots,
-        pool_bytes,
-        DEFAULT_WARMUP,
-        DEFAULT_ITERS,
-        ref_bw,
-        |list, slot, ev| {
-            let ids_addr = ids_base + (slot * (num_active as usize) * 4) as u64;
+    fn probe_moe_w4_dn(&mut self) -> L0Result<GpuOpProbeSample> {
+        let (num_active, hidden, inter) = (8i32, 2048i32, 512i32);
+        let qw_b = (hidden as usize) * (inter as usize) / 2;
+        let sc_b = (hidden as usize) * ((inter / 128) as usize) * 2;
+        let bytes_per_launch = (num_active as usize * (qw_b + sc_b)) as u64;
+        let num_slots = cold_slots_for(bytes_per_launch as usize, 32);
+        let total_e = num_slots * (num_active as usize);
+        let (qw_pool, sc_pool, x_mid, y, wts, ids_dev) = (
+            alloc_zeroed(self.rt, total_e * qw_b)?,
+            alloc_zeroed(self.rt, total_e * sc_b)?,
+            alloc_zeroed(self.rt, (num_active as usize) * (inter as usize) * 2)?,
+            alloc_zeroed(self.rt, (hidden as usize) * 2)?,
+            alloc_zeroed(self.rt, (num_active as usize) * 4)?,
+            upload_slice(self.rt, &(0..total_e as i32).collect::<Vec<_>>())?,
+        );
+        let moe = MoeKernels::new(self.cat);
+        let meta = ProbeMeta {
+            category: "moe",
+            name: "moe_w4_dn",
+            regime: GpuOpRegime::MemoryBandwidth,
+            bytes_per_launch,
+            num_slots,
+            pool_bytes: total_e * (qw_b + sc_b),
+        };
+        let ref_bw = self.ref_bw;
+        self.time_op(meta, ref_bw, |list, slot, ev| {
+            let ids = ids_dev.device_addr() + (slot * (num_active as usize) * 4) as u64;
             moe.moe_w4a16_down_accum(
                 list,
-                xm_addr,
-                qw_addr,
-                sc_addr,
-                ids_addr,
-                wts_addr,
-                y_addr,
+                x_mid.device_addr(),
+                qw_pool.device_addr(),
+                sc_pool.device_addr(),
+                ids,
+                wts.device_addr(),
+                y.device_addr(),
                 num_active,
                 hidden,
                 inter,
@@ -982,196 +855,143 @@ fn probe_moe_w4_dn(
                 ev,
                 &[],
             )
-        },
-    )
-}
+        })
+    }
 
-fn probe_moe_router(
-    rt: &mut L0Runtime,
-    cat: &KernelCatalog,
-    ts_pool: &TimestampEventPool,
-    ref_bw: f64,
-) -> L0Result<GpuOpProbeSample> {
-    let hidden = 2048i32;
-    let num_experts = 256i32;
-    let stage1 = cat.hot_or_find(
-        Some(HotKernel::MoeRouter512TopkStage1 { m_idx: 0 }),
-        KernelUnit::HcQsaPle,
-        |k| {
-            k.execution_env().simd_size == 1
-                && k.name().contains("launch_moe_router_512_topk_implILi1EE")
-                && k.name().contains("EUlNS3_7nd_item")
-        },
-    )?;
-
-    let rw_bytes = (num_experts as usize) * (hidden as usize) * 2;
-    let rb_bytes = (num_experts as usize) * 4;
-    let bytes_per_launch = (rw_bytes + rb_bytes) as u64;
-
-    let off_b = align_up(rw_bytes, ALIGN);
-    let slot_stride = align_up(off_b + rb_bytes, ALIGN);
-    let num_slots = cold_slots_for(slot_stride, 128);
-    let pool_bytes = num_slots * slot_stride;
-
-    let weights = alloc_zeroed(rt, pool_bytes)?;
-    let x = alloc_zeroed(rt, (hidden as usize) * 2)?;
-    let logits = alloc_zeroed(rt, (num_experts as usize) * 4)?;
-
-    let base = weights.device_addr();
-    let x_addr = x.device_addr();
-    let logits_addr = logits.device_addr();
-    let num_c32 = hidden / 32;
-    let n_wgs = ((num_experts + 7) / 8) as u32;
-
-    time_kernel(
-        rt,
-        ts_pool,
-        "moe",
-        "moe_router",
-        GpuOpRegime::MemoryBandwidth,
-        bytes_per_launch,
-        num_slots,
-        pool_bytes,
-        DEFAULT_WARMUP,
-        DEFAULT_ITERS,
-        ref_bw,
-        |list, slot, ev| {
-            let sbase = base + (slot * slot_stride) as u64;
+    fn probe_moe_router(&mut self) -> L0Result<GpuOpProbeSample> {
+        let (hidden, num_experts) = (2048i32, 256i32);
+        let stage1 = self.cat.hot_or_find(
+            Some(HotKernel::MoeRouter512TopkStage1 { m_idx: 0 }),
+            KernelUnit::HcQsaPle,
+            |k| {
+                k.execution_env().simd_size == 1
+                    && k.name().contains("launch_moe_router_512_topk_implILi1EE")
+                    && k.name().contains("EUlNS3_7nd_item")
+            },
+        )?;
+        let (rw_b, rb_b) = (
+            (num_experts as usize) * (hidden as usize) * 2,
+            (num_experts as usize) * 4,
+        );
+        let off_b = align_up(rw_b, ALIGN);
+        let pool = ColdPool::alloc(self.rt, off_b + rb_b, 128)?;
+        let (x, logits) = (
+            alloc_zeroed(self.rt, (hidden as usize) * 2)?,
+            alloc_zeroed(self.rt, rb_b)?,
+        );
+        let meta = ProbeMeta {
+            category: "moe",
+            name: "moe_router",
+            regime: GpuOpRegime::MemoryBandwidth,
+            bytes_per_launch: (rw_b + rb_b) as u64,
+            num_slots: pool.num_slots,
+            pool_bytes: pool.pool_bytes,
+        };
+        let ref_bw = self.ref_bw;
+        self.time_op(meta, ref_bw, |list, slot, ev| {
+            let sbase = pool.slot_addr(slot);
             let args = LaunchArgs::new()
-                .scalar_i32(num_c32)
+                .scalar_i32(hidden / 32)
                 .scalar_i32(num_experts)
                 .scalar_i32(hidden)
                 .device_addr(sbase)
-                .device_addr(x_addr)
-                .device_addr(logits_addr)
+                .device_addr(x.device_addr())
+                .device_addr(logits.device_addr())
                 .device_addr(sbase + off_b as u64);
             list.launch_kernel(
                 stage1,
                 GroupSize::d1(32),
-                GroupCount::d1(n_wgs),
+                GroupCount::d1(((num_experts + 7) / 8) as u32),
                 &args,
                 ev,
                 &[],
             )
-        },
-    )
-}
-
-fn probe_shared_expert(
-    rt: &mut L0Runtime,
-    cat: &KernelCatalog,
-    ts_pool: &TimestampEventPool,
-    ref_bw: f64,
-) -> L0Result<GpuOpProbeSample> {
-    let inter = 512i32;
-    let hidden = 2048i32;
-    let num_kg = hidden / 128;
-    let num_tiles = inter / 16;
-    let mut sk = if inter <= 512 && num_kg >= 16 { 16 } else { 8 };
-    while sk > 1 && num_kg < sk {
-        sk /= 2;
+        })
     }
-    let hot = HotKernel::silu_m1_sk_idx(sk).map(|sk_idx| HotKernel::FusedGateUpSiluM1 { sk_idx });
-    let kernel = cat.hot_or_find_esimd(hot, KernelUnit::W4a16Gemv, || {
-        format!("launch_fused_gate_up_silu_m1ILi{sk}EE")
-    })?;
-    let wg_tiles = if sk <= 4 { 32 / sk } else { 16 / sk };
-    let local = (wg_tiles * sk) as u32;
-    let num_wgs = ((num_tiles + wg_tiles - 1) / wg_tiles) as u32;
 
-    let qw_bytes = 2 * (inter as usize) * (hidden as usize) / 2;
-    let sc_bytes = 2 * (inter as usize) * (num_kg as usize) * 2;
-    let bytes_per_launch = (qw_bytes + sc_bytes) as u64;
-
-    let off_s = align_up(qw_bytes, ALIGN);
-    let slot_stride = align_up(off_s + sc_bytes, ALIGN);
-    let num_slots = cold_slots_for(slot_stride, 128);
-    let pool_bytes = num_slots * slot_stride;
-
-    let weights = alloc_zeroed(rt, pool_bytes)?;
-    let x = alloc_zeroed(rt, (hidden as usize) * 2)?;
-    let out_mid = alloc_zeroed(rt, (inter as usize) * 2)?;
-
-    let base = weights.device_addr();
-    let x_addr = x.device_addr();
-    let out_addr = out_mid.device_addr();
-
-    time_kernel(
-        rt,
-        ts_pool,
-        "dense_gemv",
-        "shared_expert",
-        GpuOpRegime::MemoryBandwidth,
-        bytes_per_launch,
-        num_slots,
-        pool_bytes,
-        DEFAULT_WARMUP,
-        DEFAULT_ITERS,
-        ref_bw,
-        |list, slot, ev| {
-            let sbase = base + (slot * slot_stride) as u64;
+    fn probe_shared_expert(&mut self) -> L0Result<GpuOpProbeSample> {
+        let (inter, hidden) = (512i32, 2048i32);
+        let (num_kg, num_tiles, sk) = (hidden / 128, inter / 16, 16i32);
+        let hot =
+            HotKernel::silu_m1_sk_idx(sk).map(|sk_idx| HotKernel::FusedGateUpSiluM1 { sk_idx });
+        let kernel = self.cat.hot_or_find_esimd(hot, KernelUnit::W4a16Gemv, || {
+            format!("launch_fused_gate_up_silu_m1ILi{sk}EE")
+        })?;
+        let (qw_b, sc_b) = (
+            (inter as usize) * (hidden as usize),
+            2 * (inter as usize) * (num_kg as usize) * 2,
+        );
+        let off_s = align_up(qw_b, ALIGN);
+        let pool = ColdPool::alloc(self.rt, off_s + sc_b, 128)?;
+        let (x, out_mid) = (
+            alloc_zeroed(self.rt, (hidden as usize) * 2)?,
+            alloc_zeroed(self.rt, (inter as usize) * 2)?,
+        );
+        let meta = ProbeMeta {
+            category: "dense_gemv",
+            name: "shared_expert",
+            regime: GpuOpRegime::MemoryBandwidth,
+            bytes_per_launch: (qw_b + sc_b) as u64,
+            num_slots: pool.num_slots,
+            pool_bytes: pool.pool_bytes,
+        };
+        let ref_bw = self.ref_bw;
+        self.time_op(meta, ref_bw, |list, slot, ev| {
+            let sbase = pool.slot_addr(slot);
             let args = LaunchArgs::new()
                 .scalar_i32(num_kg)
                 .scalar_i32(num_tiles)
-                .device_addr(x_addr)
+                .device_addr(x.device_addr())
                 .device_addr(sbase)
                 .device_addr(sbase + off_s as u64)
-                .device_addr(out_addr);
+                .device_addr(out_mid.device_addr());
             list.launch_kernel(
                 kernel,
-                GroupSize::d1(local),
-                GroupCount::d1(num_wgs),
+                GroupSize::d1(16),
+                GroupCount::d1(num_tiles as u32),
                 &args,
                 ev,
                 &[],
             )
-        },
-    )
-}
+        })
+    }
 
-fn probe_lm_head_argmax(
-    rt: &mut L0Runtime,
-    cat: &KernelCatalog,
-    ts_pool: &TimestampEventPool,
-    ref_bw: f64,
-) -> L0Result<GpuOpProbeSample> {
-    let vocab = 248_320i32;
-    let logits_bytes = (vocab as usize) * 2;
-    let bytes_per_launch = logits_bytes as u64;
-    let slot_stride = align_up(logits_bytes, ALIGN);
-    let num_slots = cold_slots_for(slot_stride, 128);
-    let pool_bytes = num_slots * slot_stride;
-
-    let logits_pool = alloc_zeroed(rt, pool_bytes)?;
-    let out_tok = alloc_zeroed(rt, 64)?;
-    let scratch_vals = alloc_zeroed(rt, 32 * 4)?;
-    let scratch_idxs = alloc_zeroed(rt, 32 * 4)?;
-
-    let misc = MiscKernels::new(cat);
-    let base = logits_pool.device_addr();
-    let ot = out_tok.device_addr();
-    let sv = scratch_vals.device_addr();
-    let si = scratch_idxs.device_addr();
-
-    let mut sample = time_kernel(
-        rt,
-        ts_pool,
-        "residual_sampling",
-        "lm_head_argmax",
-        GpuOpRegime::MemoryBandwidth,
-        bytes_per_launch,
-        num_slots,
-        pool_bytes,
-        DEFAULT_WARMUP,
-        DEFAULT_ITERS,
-        ref_bw,
-        |list, slot, ev| {
-            let lg = base + (slot * slot_stride) as u64;
-            misc.gpu_argmax_f16_2stage(list, lg, ot, None, sv, si, 1, vocab, ev, &[])
-        },
-    )?;
-    sample.correctness = Some(verify_gpu_argmax_f16_2stage(rt, cat)?);
-    Ok(sample)
+    fn probe_lm_head_argmax(&mut self) -> L0Result<GpuOpProbeSample> {
+        let vocab = 248_320i32;
+        let logits_b = (vocab as usize) * 2;
+        let pool = ColdPool::alloc(self.rt, logits_b, 128)?;
+        let (out_tok, sv, si) = (
+            alloc_zeroed(self.rt, 64)?,
+            alloc_zeroed(self.rt, 32 * 4)?,
+            alloc_zeroed(self.rt, 32 * 4)?,
+        );
+        let misc = MiscKernels::new(self.cat);
+        let meta = ProbeMeta {
+            category: "residual_sampling",
+            name: "lm_head_argmax",
+            regime: GpuOpRegime::MemoryBandwidth,
+            bytes_per_launch: logits_b as u64,
+            num_slots: pool.num_slots,
+            pool_bytes: pool.pool_bytes,
+        };
+        let ref_bw = self.ref_bw;
+        let mut sample = self.time_op(meta, ref_bw, |list, slot, ev| {
+            misc.gpu_argmax_f16_2stage(
+                list,
+                pool.slot_addr(slot),
+                out_tok.device_addr(),
+                None,
+                sv.device_addr(),
+                si.device_addr(),
+                1,
+                vocab,
+                ev,
+                &[],
+            )
+        })?;
+        sample.correctness = Some(verify_gpu_argmax_f16_2stage(self.rt, self.cat)?);
+        Ok(sample)
+    }
 }
 
 // ============================================================================
@@ -1189,18 +1009,28 @@ pub fn splitmix64(state: &mut u64) -> u64 {
 }
 
 #[inline]
-fn next_unit_f32(state: &mut u64) -> f32 {
-    let bits = (splitmix64(state) >> 40) as u32;
-    (bits as f32) / ((1u32 << 24) as f32)
-}
-
-#[inline]
 fn next_range_f32(state: &mut u64, lo: f32, hi: f32) -> f32 {
-    lo + next_unit_f32(state) * (hi - lo)
+    lo + (((splitmix64(state) >> 40) as u32) as f32 / ((1u32 << 24) as f32)) * (hi - lo)
 }
 
-/// IEEE-754 binary16 conversion helpers re-exported from [`xedeek_core::quant`].
-pub use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
+fn rand_f16_vec(rng: &mut u64, len: usize, lo: f32, hi: f32) -> Vec<u16> {
+    (0..len)
+        .map(|_| f32_to_f16_bits(next_range_f32(rng, lo, hi)))
+        .collect()
+}
+
+fn rand_f32_vec(rng: &mut u64, len: usize, lo: f32, hi: f32) -> Vec<f32> {
+    (0..len).map(|_| next_range_f32(rng, lo, hi)).collect()
+}
+
+fn rand_bytes(rng: &mut u64, len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    for chunk in out.chunks_mut(8) {
+        let w = splitmix64(rng).to_le_bytes();
+        chunk.copy_from_slice(&w[..chunk.len()]);
+    }
+    out
+}
 
 /// Evaluates `actual` vs `reference` FP32 slices against NaN-canary, max-abs-diff, and cosine gates.
 #[must_use]
@@ -1225,23 +1055,15 @@ pub fn evaluate_f32_differential(
         };
     }
 
-    let mut nan_count = 0usize;
-    let mut max_abs_diff = 0.0_f32;
-    let mut dot = 0.0_f64;
-    let mut norm_a = 0.0_f64;
-    let mut norm_r = 0.0_f64;
-
+    let (mut nan_count, mut max_abs_diff, mut dot, mut norm_a, mut norm_r) =
+        (0usize, 0.0_f32, 0.0_f64, 0.0_f64, 0.0_f64);
     for (&a, &r) in actual.iter().zip(reference.iter()) {
         if !a.is_finite() || !r.is_finite() {
             nan_count += 1;
             continue;
         }
-        let diff = (a - r).abs();
-        if diff > max_abs_diff {
-            max_abs_diff = diff;
-        }
-        let af = f64::from(a);
-        let rf = f64::from(r);
+        max_abs_diff = max_abs_diff.max((a - r).abs());
+        let (af, rf) = (f64::from(a), f64::from(r));
         dot += af * rf;
         norm_a += af * af;
         norm_r += rf * rf;
@@ -1258,14 +1080,13 @@ pub fn evaluate_f32_differential(
     };
 
     let passed = nan_count == 0 && max_abs_diff <= max_abs_tol && cos_sim >= min_cos_sim;
-    let note = if passed {
-        Some(format!("{label}: ok"))
+    let note = Some(if passed {
+        format!("{label}: ok")
     } else {
-        Some(format!(
+        format!(
             "{label}: failed (nan={nan_count}, max_diff={max_abs_diff:.3e} > {max_abs_tol:.1e} or cos={cos_sim:.6} < {min_cos_sim:.4})"
-        ))
-    };
-
+        )
+    });
     OpCorrectnessResult {
         passed,
         nan_count,
@@ -1289,217 +1110,83 @@ pub fn evaluate_f16_differential(
     evaluate_f32_differential(&actual, &reference, max_abs_tol, min_cos_sim, label)
 }
 
-fn upload_bytes(rt: &mut L0Runtime, bytes: &[u8]) -> L0Result<DeviceBuffer> {
-    let byte_len = bytes.len();
-    let mut pinned = rt.alloc_pinned_aligned(byte_len.max(64))?;
-    pinned.as_bytes_mut()[..byte_len].copy_from_slice(bytes);
-    let mut dev = rt.alloc_device_aligned(byte_len.max(64))?;
-    let list = rt.compute()?;
-    list.copy_h2d(&mut dev, &pinned, byte_len, None, &[])?;
-    list.synchronize()?;
-    Ok(dev)
-}
-
-fn upload_u16_slice(rt: &mut L0Runtime, vals: &[u16]) -> L0Result<DeviceBuffer> {
-    let mut bytes = Vec::with_capacity(vals.len() * 2);
-    for &v in vals {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    upload_bytes(rt, &bytes)
-}
-
-fn upload_f32_slice(rt: &mut L0Runtime, vals: &[f32]) -> L0Result<DeviceBuffer> {
-    let mut bytes = Vec::with_capacity(vals.len() * 4);
-    for &v in vals {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    upload_bytes(rt, &bytes)
-}
-
-fn upload_u32_slice(rt: &mut L0Runtime, vals: &[u32]) -> L0Result<DeviceBuffer> {
-    let mut bytes = Vec::with_capacity(vals.len() * 4);
-    for &v in vals {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    upload_bytes(rt, &bytes)
-}
-
-fn alloc_poisoned_f16(rt: &mut L0Runtime, elems: usize) -> L0Result<DeviceBuffer> {
-    let poison = vec![F16_CANARY_NAN; elems];
-    upload_u16_slice(rt, &poison)
-}
-
-fn alloc_poisoned_f32(rt: &mut L0Runtime, elems: usize) -> L0Result<DeviceBuffer> {
-    let poison = vec![f32::NAN; elems];
-    upload_f32_slice(rt, &poison)
-}
-
-fn download_u16_slice(rt: &mut L0Runtime, dev: &DeviceBuffer, elems: usize) -> L0Result<Vec<u16>> {
-    let byte_len = elems * 2;
-    let mut pinned = rt.alloc_pinned_aligned(byte_len.max(64))?;
-    let list = rt.compute()?;
-    list.copy_d2h(&mut pinned, dev, byte_len, None, &[])?;
-    list.synchronize()?;
-    let raw = &pinned.as_bytes()[..byte_len];
-    let mut out = Vec::with_capacity(elems);
-    for &chunk in raw.as_chunks::<2>().0 {
-        out.push(u16::from_le_bytes(chunk));
-    }
-    Ok(out)
-}
-
-fn download_f32_slice(rt: &mut L0Runtime, dev: &DeviceBuffer, elems: usize) -> L0Result<Vec<f32>> {
-    let byte_len = elems * 4;
-    let mut pinned = rt.alloc_pinned_aligned(byte_len.max(64))?;
-    let list = rt.compute()?;
-    list.copy_d2h(&mut pinned, dev, byte_len, None, &[])?;
-    list.synchronize()?;
-    let raw = &pinned.as_bytes()[..byte_len];
-    let mut out = Vec::with_capacity(elems);
-    for &chunk in raw.as_chunks::<4>().0 {
-        out.push(f32::from_le_bytes(chunk));
-    }
-    Ok(out)
-}
-
-fn download_i32_slice(rt: &mut L0Runtime, dev: &DeviceBuffer, elems: usize) -> L0Result<Vec<i32>> {
-    let byte_len = elems * 4;
-    let mut pinned = rt.alloc_pinned_aligned(byte_len.max(64))?;
-    let list = rt.compute()?;
-    list.copy_d2h(&mut pinned, dev, byte_len, None, &[])?;
-    list.synchronize()?;
-    let raw = &pinned.as_bytes()[..byte_len];
-    let mut out = Vec::with_capacity(elems);
-    for &chunk in raw.as_chunks::<4>().0 {
-        out.push(i32::from_le_bytes(chunk));
-    }
-    Ok(out)
-}
-
 /// Verifies `gdn_recurrent_m2_pingpong` against 2x sequential `gdn_recurrent_step(m=1)`
 /// using deterministic SplitMix64 inputs and `NaN` canary output/state poisoning.
 pub fn verify_gdn_recurrent_m2_pingpong(
     rt: &mut L0Runtime,
     cat: &KernelCatalog,
 ) -> L0Result<OpCorrectnessResult> {
-    let nk = 16i32;
-    let nv = 32i32;
+    let (nk, nv) = (16i32, 32i32);
     let qkv_stride = ((2 * nk + nv) as usize) * 128;
     let v_dim = (nv as usize) * 128;
     let state_elems = (nv as usize) * 128 * 128;
 
     let mut rng = 0x6d2b_79f5_1a3c_4e79_u64;
-    let qkv_vals: Vec<u16> = (0..2 * qkv_stride)
-        .map(|_| f32_to_f16_bits(next_range_f32(&mut rng, -0.5, 0.5)))
-        .collect();
-    let z_vals: Vec<u16> = (0..2 * v_dim)
-        .map(|_| f32_to_f16_bits(next_range_f32(&mut rng, -0.5, 0.5)))
-        .collect();
-    let a_vals: Vec<u16> = (0..2 * (nv as usize))
-        .map(|_| f32_to_f16_bits(next_range_f32(&mut rng, -0.5, 0.5)))
-        .collect();
-    let b_vals: Vec<u16> = (0..2 * (nv as usize))
-        .map(|_| f32_to_f16_bits(next_range_f32(&mut rng, -0.5, 0.5)))
-        .collect();
-    let a_log_vals: Vec<f32> = (0..nv as usize)
-        .map(|_| next_range_f32(&mut rng, -2.0, -0.1))
-        .collect();
-    let dt_bias_vals: Vec<f32> = (0..nv as usize)
-        .map(|_| next_range_f32(&mut rng, -0.5, 0.5))
-        .collect();
-    let norm_w_vals: Vec<f32> = (0..128)
-        .map(|_| next_range_f32(&mut rng, 0.5, 1.5))
-        .collect();
-    let init_state: Vec<f32> = (0..state_elems)
-        .map(|_| next_range_f32(&mut rng, -0.25, 0.25))
-        .collect();
+    let qkv_dev = upload_slice(rt, &rand_f16_vec(&mut rng, 2 * qkv_stride, -0.5, 0.5))?;
+    let z_dev = upload_slice(rt, &rand_f16_vec(&mut rng, 2 * v_dim, -0.5, 0.5))?;
+    let a_dev = upload_slice(rt, &rand_f16_vec(&mut rng, 2 * nv as usize, -0.5, 0.5))?;
+    let b_dev = upload_slice(rt, &rand_f16_vec(&mut rng, 2 * nv as usize, -0.5, 0.5))?;
+    let a_log_dev = upload_slice(rt, &rand_f32_vec(&mut rng, nv as usize, -2.0, -0.1))?;
+    let dt_bias_dev = upload_slice(rt, &rand_f32_vec(&mut rng, nv as usize, -0.5, 0.5))?;
+    let norm_w_dev = upload_slice(rt, &rand_f32_vec(&mut rng, 128, 0.5, 1.5))?;
+    let init_state = rand_f32_vec(&mut rng, state_elems, -0.25, 0.25);
 
-    let qkv_dev = upload_u16_slice(rt, &qkv_vals)?;
-    let z_dev = upload_u16_slice(rt, &z_vals)?;
-    let a_dev = upload_u16_slice(rt, &a_vals)?;
-    let b_dev = upload_u16_slice(rt, &b_vals)?;
-    let a_log_dev = upload_f32_slice(rt, &a_log_vals)?;
-    let dt_bias_dev = upload_f32_slice(rt, &dt_bias_vals)?;
-    let norm_w_dev = upload_f32_slice(rt, &norm_w_vals)?;
-
-    let ref_state = upload_f32_slice(rt, &init_state)?;
-    let ref_out = alloc_poisoned_f16(rt, 2 * v_dim)?;
-
-    let ping_cur = upload_f32_slice(rt, &init_state)?;
-    let ping_spec = alloc_poisoned_f32(rt, state_elems)?;
-    let fast_out = alloc_poisoned_f16(rt, 2 * v_dim)?;
+    let ref_state = upload_slice(rt, &init_state)?;
+    let ref_out = upload_slice(rt, &vec![F16_CANARY_NAN; 2 * v_dim])?;
+    let ping_cur = upload_slice(rt, &init_state)?;
+    let ping_spec = upload_slice(rt, &vec![f32::NAN; state_elems])?;
+    let fast_out = upload_slice(rt, &vec![F16_CANARY_NAN; 2 * v_dim])?;
 
     let gdn = GdnKernels::new(cat);
-    let qkv_addr = qkv_dev.device_addr();
-    let z_addr = z_dev.device_addr();
-    let a_addr = a_dev.device_addr();
-    let b_addr = b_dev.device_addr();
-    let al_addr = a_log_dev.device_addr();
-    let db_addr = dt_bias_dev.device_addr();
-    let nw_addr = norm_w_dev.device_addr();
-    let q_scale = 0.088_388_35_f32;
-
+    let (qa, za, aa, ba, al, db, nw) = (
+        qkv_dev.device_addr(),
+        z_dev.device_addr(),
+        a_dev.device_addr(),
+        b_dev.device_addr(),
+        a_log_dev.device_addr(),
+        dt_bias_dev.device_addr(),
+        norm_w_dev.device_addr(),
+    );
     {
         let list = rt.compute()?;
-        // Reference: 2x sequential M=1 recurrent step.
-        gdn.gdn_recurrent_step(
-            list,
-            qkv_addr,
-            Some(z_addr),
-            a_addr,
-            b_addr,
-            al_addr,
-            db_addr,
-            nw_addr,
-            ref_state.device_addr(),
-            ref_out.device_addr(),
-            1,
-            nk,
-            nv,
-            1e-6,
-            q_scale,
-            AttnGateType::Swish,
-            None,
-            &[],
-        )?;
-        gdn.gdn_recurrent_step(
-            list,
-            qkv_addr + (qkv_stride * 2) as u64,
-            Some(z_addr + (v_dim * 2) as u64),
-            a_addr + ((nv as usize) * 2) as u64,
-            b_addr + ((nv as usize) * 2) as u64,
-            al_addr,
-            db_addr,
-            nw_addr,
-            ref_state.device_addr(),
-            ref_out.device_addr() + (v_dim * 2) as u64,
-            1,
-            nk,
-            nv,
-            1e-6,
-            q_scale,
-            AttnGateType::Swish,
-            None,
-            &[],
-        )?;
-
-        // Fast path: fused M=2 zero-copy ping-pong.
+        for step in 0..2u64 {
+            gdn.gdn_recurrent_step(
+                list,
+                qa + step * (qkv_stride * 2) as u64,
+                Some(za + step * (v_dim * 2) as u64),
+                aa + step * (nv as usize * 2) as u64,
+                ba + step * (nv as usize * 2) as u64,
+                al,
+                db,
+                nw,
+                ref_state.device_addr(),
+                ref_out.device_addr() + step * (v_dim * 2) as u64,
+                1,
+                nk,
+                nv,
+                1e-6,
+                0.088_388_35,
+                AttnGateType::Swish,
+                None,
+                &[],
+            )?;
+        }
         gdn.gdn_recurrent_m2_pingpong(
             list,
-            qkv_addr,
-            Some(z_addr),
-            a_addr,
-            b_addr,
-            al_addr,
-            db_addr,
-            nw_addr,
+            qa,
+            Some(za),
+            aa,
+            ba,
+            al,
+            db,
+            nw,
             ping_cur.device_addr(),
             ping_spec.device_addr(),
             fast_out.device_addr(),
             nk,
             nv,
             1e-6,
-            q_scale,
+            0.088_388_35,
             AttnGateType::Swish,
             None,
             &[],
@@ -1507,44 +1194,33 @@ pub fn verify_gdn_recurrent_m2_pingpong(
         list.synchronize()?;
     }
 
-    let ref_out_h = download_u16_slice(rt, &ref_out, 2 * v_dim)?;
-    let fast_out_h = download_u16_slice(rt, &fast_out, 2 * v_dim)?;
-    let ref_state_h = download_f32_slice(rt, &ref_state, state_elems)?;
-    let ping_spec_h = download_f32_slice(rt, &ping_spec, state_elems)?;
-
     let out_res = evaluate_f16_differential(
-        &fast_out_h,
-        &ref_out_h,
+        &download_slice::<u16>(rt, &fast_out, 2 * v_dim)?,
+        &download_slice::<u16>(rt, &ref_out, 2 * v_dim)?,
         GPU_DIFF_MAX_ABS_TOL,
         GPU_DIFF_MIN_COS_SIM,
         "gdn_m2_pingpong_out vs 2x_m1",
     );
     let st_res = evaluate_f32_differential(
-        &ping_spec_h,
-        &ref_state_h,
+        &download_slice::<f32>(rt, &ping_spec, state_elems)?,
+        &download_slice::<f32>(rt, &ref_state, state_elems)?,
         GPU_DIFF_MAX_ABS_TOL,
         GPU_DIFF_MIN_COS_SIM,
         "gdn_m2_pingpong_state vs 2x_m1",
     );
-
-    let nan_count = out_res.nan_count + st_res.nan_count;
-    let max_abs_diff = out_res.max_abs_diff.max(st_res.max_abs_diff);
-    let cos_sim = out_res.cos_sim.min(st_res.cos_sim);
     let passed = out_res.passed && st_res.passed;
-    let note = if passed {
-        Some("m2_pingpong vs 2x_m1 (out+state)".into())
-    } else if !out_res.passed {
-        out_res.note
-    } else {
-        st_res.note
-    };
-
     Ok(OpCorrectnessResult {
         passed,
-        nan_count,
-        max_abs_diff,
-        cos_sim,
-        note,
+        nan_count: out_res.nan_count + st_res.nan_count,
+        max_abs_diff: out_res.max_abs_diff.max(st_res.max_abs_diff),
+        cos_sim: out_res.cos_sim.min(st_res.cos_sim),
+        note: if passed {
+            Some("m2_pingpong vs 2x_m1 (out+state)".into())
+        } else if !out_res.passed {
+            out_res.note
+        } else {
+            st_res.note
+        },
     })
 }
 
@@ -1555,53 +1231,25 @@ pub fn verify_qsa_gqa_decode_256_split(
     cat: &KernelCatalog,
     pos: i32,
 ) -> L0Result<OpCorrectnessResult> {
-    let n_heads = 16i32;
-    let n_kv = 2i32;
-    let head_dim = 256usize;
-    let page_tokens = 64usize;
-    let kv_len = (pos + 1) as usize;
-    let pages = kv_len.div_ceil(page_tokens);
+    let (n_heads, n_kv, head_dim, page_tokens) = (16i32, 2i32, 256usize, 64usize);
+    let pages = ((pos + 1) as usize).div_ceil(page_tokens);
     let q_elems = (n_heads as usize) * head_dim;
     let kv_page_elems = pages * (n_kv as usize) * page_tokens * head_dim;
     let kv_scale_elems = pages * (n_kv as usize) * page_tokens;
 
     let mut rng = 0xa076_1d64_78bd_642f_u64;
-    let q_vals: Vec<u16> = (0..q_elems)
-        .map(|_| f32_to_f16_bits(next_range_f32(&mut rng, -0.5, 0.5)))
-        .collect();
-    let gate_vals: Vec<u16> = (0..q_elems)
-        .map(|_| f32_to_f16_bits(next_range_f32(&mut rng, -1.0, 1.0)))
-        .collect();
-    let mut k_pages_bytes = vec![0u8; kv_page_elems];
-    let mut v_pages_bytes = vec![0u8; kv_page_elems];
-    for chunk in k_pages_bytes.chunks_mut(8) {
-        let w = splitmix64(&mut rng).to_le_bytes();
-        chunk.copy_from_slice(&w[..chunk.len()]);
-    }
-    for chunk in v_pages_bytes.chunks_mut(8) {
-        let w = splitmix64(&mut rng).to_le_bytes();
-        chunk.copy_from_slice(&w[..chunk.len()]);
-    }
-    let k_scales_vals: Vec<u16> = (0..kv_scale_elems)
-        .map(|_| f32_to_f16_bits(next_range_f32(&mut rng, 0.005, 0.02)))
-        .collect();
-    let v_scales_vals: Vec<u16> = (0..kv_scale_elems)
-        .map(|_| f32_to_f16_bits(next_range_f32(&mut rng, 0.005, 0.02)))
-        .collect();
-    let pt_vals: Vec<i32> = (0..pages as i32).collect();
+    let q_dev = upload_slice(rt, &rand_f16_vec(&mut rng, q_elems, -0.5, 0.5))?;
+    let gate_dev = upload_slice(rt, &rand_f16_vec(&mut rng, q_elems, -1.0, 1.0))?;
+    let kp_dev = upload_bytes(rt, &rand_bytes(&mut rng, kv_page_elems))?;
+    let vp_dev = upload_bytes(rt, &rand_bytes(&mut rng, kv_page_elems))?;
+    let ks_dev = upload_slice(rt, &rand_f16_vec(&mut rng, kv_scale_elems, 0.005, 0.02))?;
+    let vs_dev = upload_slice(rt, &rand_f16_vec(&mut rng, kv_scale_elems, 0.005, 0.02))?;
+    let pt_dev = upload_slice(rt, &(0..pages as i32).collect::<Vec<_>>())?;
 
-    let q_dev = upload_u16_slice(rt, &q_vals)?;
-    let gate_dev = upload_u16_slice(rt, &gate_vals)?;
-    let kp_dev = upload_bytes(rt, &k_pages_bytes)?;
-    let ks_dev = upload_u16_slice(rt, &k_scales_vals)?;
-    let vp_dev = upload_bytes(rt, &v_pages_bytes)?;
-    let vs_dev = upload_u16_slice(rt, &v_scales_vals)?;
-    let pt_dev = upload_i32_slice(rt, &pt_vals)?;
-
-    let ref_out = alloc_poisoned_f16(rt, q_elems)?;
-    let fast_out = alloc_poisoned_f16(rt, q_elems)?;
+    let ref_out = upload_slice(rt, &vec![F16_CANARY_NAN; q_elems])?;
+    let fast_out = upload_slice(rt, &vec![F16_CANARY_NAN; q_elems])?;
     let scratch_elems = AttnKernels::gqa_decode_256_split_scratch_bytes(1, n_heads as usize) / 4;
-    let split_scratch = alloc_poisoned_f32(rt, scratch_elems)?;
+    let split_scratch = upload_slice(rt, &vec![f32::NAN; scratch_elems])?;
 
     let attn = AttnKernels::new(cat);
     {
@@ -1649,11 +1297,9 @@ pub fn verify_qsa_gqa_decode_256_split(
         list.synchronize()?;
     }
 
-    let ref_h = download_u16_slice(rt, &ref_out, q_elems)?;
-    let fast_h = download_u16_slice(rt, &fast_out, q_elems)?;
     Ok(evaluate_f16_differential(
-        &fast_h,
-        &ref_h,
+        &download_slice::<u16>(rt, &fast_out, q_elems)?,
+        &download_slice::<u16>(rt, &ref_out, q_elems)?,
         GPU_DIFF_MAX_ABS_TOL,
         GPU_DIFF_MIN_COS_SIM,
         "gqa_decode_256_split vs single_stage",
@@ -1666,57 +1312,36 @@ pub fn verify_w4a16_linear_m2(
     rt: &mut L0Runtime,
     cat: &KernelCatalog,
 ) -> L0Result<OpCorrectnessResult> {
-    let n = 2048i32;
-    let k = 2048i32;
-    let nu = n as usize;
-    let ku = k as usize;
-    let qw_u32s = (nu * ku) / 8;
-    let sc_elems = nu * (ku / 128);
-
+    let (n, k) = (2048i32, 2048i32);
+    let (nu, ku) = (n as usize, k as usize);
     let mut rng = 0xe703_7ed1_a0b4_28db_u64;
-    let x_vals: Vec<u16> = (0..2 * ku)
-        .map(|_| f32_to_f16_bits(next_range_f32(&mut rng, -0.5, 0.5)))
+    let x_dev = upload_slice(rt, &rand_f16_vec(&mut rng, 2 * ku, -0.5, 0.5))?;
+    let qw_vals: Vec<u32> = (0..(nu * ku) / 8)
+        .map(|_| splitmix64(&mut rng) as u32)
         .collect();
-    let qw_vals: Vec<u32> = (0..qw_u32s).map(|_| splitmix64(&mut rng) as u32).collect();
-    let sc_vals: Vec<u16> = (0..sc_elems)
-        .map(|_| f32_to_f16_bits(next_range_f32(&mut rng, 0.004, 0.016)))
-        .collect();
-
-    let x_dev = upload_u16_slice(rt, &x_vals)?;
-    let qw_dev = upload_u32_slice(rt, &qw_vals)?;
-    let sc_dev = upload_u16_slice(rt, &sc_vals)?;
-    let ref_y = alloc_poisoned_f16(rt, 2 * nu)?;
-    let fast_y = alloc_poisoned_f16(rt, 2 * nu)?;
+    let qw_dev = upload_slice(rt, &qw_vals)?;
+    let sc_dev = upload_slice(rt, &rand_f16_vec(&mut rng, nu * (ku / 128), 0.004, 0.016))?;
+    let ref_y = upload_slice(rt, &vec![F16_CANARY_NAN; 2 * nu])?;
+    let fast_y = upload_slice(rt, &vec![F16_CANARY_NAN; 2 * nu])?;
 
     let w4 = W4a16Kernels::new(cat);
     {
         let list = rt.compute()?;
-        w4.w4a16_linear(
-            list,
-            x_dev.device_addr(),
-            qw_dev.device_addr(),
-            sc_dev.device_addr(),
-            ref_y.device_addr(),
-            1,
-            n,
-            k,
-            None,
-            None,
-            &[],
-        )?;
-        w4.w4a16_linear(
-            list,
-            x_dev.device_addr() + (ku * 2) as u64,
-            qw_dev.device_addr(),
-            sc_dev.device_addr(),
-            ref_y.device_addr() + (nu * 2) as u64,
-            1,
-            n,
-            k,
-            None,
-            None,
-            &[],
-        )?;
+        for row in 0..2u64 {
+            w4.w4a16_linear(
+                list,
+                x_dev.device_addr() + row * (ku * 2) as u64,
+                qw_dev.device_addr(),
+                sc_dev.device_addr(),
+                ref_y.device_addr() + row * (nu * 2) as u64,
+                1,
+                n,
+                k,
+                None,
+                None,
+                &[],
+            )?;
+        }
         w4.w4a16_linear(
             list,
             x_dev.device_addr(),
@@ -1733,11 +1358,9 @@ pub fn verify_w4a16_linear_m2(
         list.synchronize()?;
     }
 
-    let ref_h = download_u16_slice(rt, &ref_y, 2 * nu)?;
-    let fast_h = download_u16_slice(rt, &fast_y, 2 * nu)?;
     Ok(evaluate_f16_differential(
-        &fast_h,
-        &ref_h,
+        &download_slice::<u16>(rt, &fast_y, 2 * nu)?,
+        &download_slice::<u16>(rt, &ref_y, 2 * nu)?,
         GPU_DIFF_MAX_ABS_TOL,
         GPU_DIFF_MIN_COS_SIM,
         "w4a16_linear_m2 vs 2x_m1",
@@ -1751,27 +1374,20 @@ pub fn verify_gpu_argmax_f16_2stage(
     cat: &KernelCatalog,
 ) -> L0Result<OpCorrectnessResult> {
     let vocab = 248_320usize;
-    let planted_idx = 173_421usize;
     let mut rng = 0x8ebc_6af0_9c88_c6e3_u64;
-    let mut logits_f16: Vec<u16> = (0..vocab)
-        .map(|_| f32_to_f16_bits(next_range_f32(&mut rng, -8.0, 8.0)))
-        .collect();
-    logits_f16[planted_idx] = f32_to_f16_bits(15.5);
+    let mut logits_f16 = rand_f16_vec(&mut rng, vocab, -8.0, 8.0);
+    logits_f16[173_421] = f32_to_f16_bits(15.5);
 
-    let mut cpu_best_idx = 0usize;
-    let mut cpu_best_val = f32::NEG_INFINITY;
-    for (idx, &bits) in logits_f16.iter().enumerate() {
-        let v = f16_bits_to_f32(bits);
-        if v > cpu_best_val {
-            cpu_best_val = v;
-            cpu_best_idx = idx;
-        }
-    }
+    let expected = logits_f16
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| f16_bits_to_f32(**a).total_cmp(&f16_bits_to_f32(**b)))
+        .map_or(0, |(idx, _)| idx as i32);
 
-    let logits_dev = upload_u16_slice(rt, &logits_f16)?;
-    let out_tok = upload_i32_slice(rt, &[-1i32; 16])?;
-    let scratch_vals = alloc_poisoned_f32(rt, 32)?;
-    let scratch_idxs = upload_i32_slice(rt, &[-1i32; 32])?;
+    let logits_dev = upload_slice(rt, &logits_f16)?;
+    let out_tok = upload_slice(rt, &[-1i32; 16])?;
+    let scratch_vals = upload_slice(rt, &[f32::NAN; 32])?;
+    let scratch_idxs = upload_slice(rt, &[-1i32; 32])?;
 
     let misc = MiscKernels::new(cat);
     {
@@ -1791,28 +1407,22 @@ pub fn verify_gpu_argmax_f16_2stage(
         list.synchronize()?;
     }
 
-    let gpu_idx = download_i32_slice(rt, &out_tok, 1)?[0];
-    let expected = cpu_best_idx as i32;
+    let gpu_idx = download_slice::<i32>(rt, &out_tok, 1)?[0];
     let passed = gpu_idx == expected;
-    let nan_count = usize::from(gpu_idx < 0);
-    let max_abs_diff = if passed {
-        0.0
-    } else {
-        (gpu_idx - expected).abs() as f32
-    };
-    let cos_sim = if passed { 1.0 } else { 0.0 };
-    let note = if passed {
-        Some(format!("argmax exact match (idx={gpu_idx})"))
-    } else {
-        Some(format!("argmax mismatch: gpu={gpu_idx}, cpu={expected}"))
-    };
-
     Ok(OpCorrectnessResult {
         passed,
-        nan_count,
-        max_abs_diff,
-        cos_sim,
-        note,
+        nan_count: usize::from(gpu_idx < 0),
+        max_abs_diff: if passed {
+            0.0
+        } else {
+            (gpu_idx - expected).abs() as f32
+        },
+        cos_sim: if passed { 1.0 } else { 0.0 },
+        note: Some(if passed {
+            format!("argmax exact match (idx={gpu_idx})")
+        } else {
+            format!("argmax mismatch: gpu={gpu_idx}, cpu={expected}")
+        }),
     })
 }
 
@@ -1826,13 +1436,10 @@ mod tests {
         assert_eq!(align_up(1, 4096), 4096);
         assert_eq!(align_up(4096, 4096), 4096);
         assert_eq!(align_up(4097, 4096), 8192);
-
         let slots = cold_slots_for(1_048_576, 128);
         assert_eq!(slots, 48);
         assert!(slots * 1_048_576 >= COLD_L2_TARGET_BYTES);
-
-        let large_slots = cold_slots_for(64 * 1024 * 1024, 32);
-        assert_eq!(large_slots, 2);
+        assert_eq!(cold_slots_for(64 * 1024 * 1024, 32), 2);
     }
 
     #[test]
@@ -1855,41 +1462,36 @@ mod tests {
 
     #[test]
     fn differential_evaluator_catches_nan_canary_and_drift() {
-        let reference = vec![0.25_f32, -0.5, 1.0, 0.75];
-        let good = vec![0.2505_f32, -0.4995, 1.0005, 0.7495];
+        let reference = [0.25_f32, -0.5, 1.0, 0.75];
         let ok = evaluate_f32_differential(
-            &good,
+            &[0.2505_f32, -0.4995, 1.0005, 0.7495],
             &reference,
             GPU_DIFF_MAX_ABS_TOL,
             GPU_DIFF_MIN_COS_SIM,
             "good",
         );
-        assert!(ok.passed);
-        assert_eq!(ok.nan_count, 0);
-        assert!(ok.max_abs_diff <= GPU_DIFF_MAX_ABS_TOL);
-        assert!(ok.cos_sim >= GPU_DIFF_MIN_COS_SIM);
+        assert!(ok.passed && ok.nan_count == 0 && ok.max_abs_diff <= GPU_DIFF_MAX_ABS_TOL);
 
-        let poisoned = vec![0.25_f32, f32::NAN, 1.0, 0.75];
         let bad_nan = evaluate_f32_differential(
-            &poisoned,
+            &[0.25_f32, f32::NAN, 1.0, 0.75],
             &reference,
             GPU_DIFF_MAX_ABS_TOL,
             GPU_DIFF_MIN_COS_SIM,
             "poisoned",
         );
-        assert!(!bad_nan.passed);
-        assert_eq!(bad_nan.nan_count, 1);
+        assert!(!bad_nan.passed && bad_nan.nan_count == 1);
 
-        let drifted = vec![0.25_f32, -0.5, 1.05, 0.75];
         let bad_diff = evaluate_f32_differential(
-            &drifted,
+            &[0.25_f32, -0.5, 1.05, 0.75],
             &reference,
             GPU_DIFF_MAX_ABS_TOL,
             GPU_DIFF_MIN_COS_SIM,
             "drifted",
         );
-        assert!(!bad_diff.passed);
-        assert_eq!(bad_diff.nan_count, 0);
-        assert!(bad_diff.max_abs_diff > GPU_DIFF_MAX_ABS_TOL);
+        assert!(
+            !bad_diff.passed
+                && bad_diff.nan_count == 0
+                && bad_diff.max_abs_diff > GPU_DIFF_MAX_ABS_TOL
+        );
     }
 }

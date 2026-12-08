@@ -1,10 +1,6 @@
-//! Tier 1 integration tests for `xedeek-cli`:
-//! - Clean-slate Ollama-like subcommand parsing & rejection of legacy flat flags
-//! - Isolated `HOME`/`XDG_*` systemd user unit generation & non-destructive config init
-//! - End-to-end Supervisor (`daemon run --mock-engine`) <-> real spawned `xedeek __runner`
-//!   child process lifecycle: `load A -> /ready 200 -> /v1/chat/completions -> load B (hot switch)
-//!   -> unload -> /ready 503` and `SIGKILL` runner crash recovery
-//! - `xedeek bench <model> --mock-engine` binary JSON execution
+//! Tier 1 integration tests for `xedeek-cli`.
+
+mod common;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -12,28 +8,34 @@ use std::fs;
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
-use std::process::{Command as StdCommand, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Command as StdCommand, Output, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use bytes::Bytes;
 use clap::Parser;
+use common::isolated_cmd;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper::{header, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use tempfile::tempdir;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use xedeek_cli::{
     install_daemon_with, send_chat_completion, start_daemon_supervisor, uninstall_daemon_with,
     ChatArgs, ChatOutcome, Cli, Command, DaemonAction, DaemonControlClient, DaemonInstallArgs,
-    DaemonUninstallArgs, SystemCommandRunner, UseArgs,
+    DaemonUninstallArgs, ProcessRunnerBackend, SystemCommandRunner, UseArgs,
 };
 use xedeek_core::{DaemonConfig, ModelRegistry, ModelSpec, XdgPaths};
 use xedeek_runtime::telemetry::DaemonStateKind;
-use xedeek_server::{xdg_config_loader, LoadRequest, UnloadRequest};
+use xedeek_server::{
+    xdg_config_loader, LoadRequest, RunnerBackend, RunnerSpawnRequest, UnloadRequest,
+};
 
 #[derive(Default)]
 struct RecordingRunner {
@@ -56,7 +58,7 @@ impl SystemCommandRunner for RecordingRunner {
     }
 }
 
-fn isolated_xdg(root: &std::path::Path) -> XdgPaths {
+fn isolated_xdg(root: &Path) -> XdgPaths {
     let vars = BTreeMap::from([
         ("HOME", root.join("home")),
         ("XDG_CONFIG_HOME", root.join("config")),
@@ -73,9 +75,10 @@ fn isolated_xdg(root: &std::path::Path) -> XdgPaths {
 
 async fn http_get_json(addr: SocketAddr, path: &str) -> (StatusCode, Value) {
     let stream = TcpStream::connect(addr).await.expect("TCP connect");
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = http1::handshake(io).await.expect("HTTP/1.1 handshake");
-    let _driver = tokio::spawn(async move {
+    let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("HTTP/1.1 handshake");
+    tokio::spawn(async move {
         let _ = conn.await;
     });
     let req = Request::builder()
@@ -92,8 +95,7 @@ async fn http_get_json(addr: SocketAddr, path: &str) -> (StatusCode, Value) {
         .await
         .expect("read body")
         .to_bytes();
-    let json = serde_json::from_slice(&body).expect("parse JSON");
-    (status, json)
+    (status, serde_json::from_slice(&body).expect("parse JSON"))
 }
 
 async fn wait_for_daemon_state(
@@ -112,6 +114,82 @@ async fn wait_for_daemon_state(
     })
     .await
     .expect("timed out waiting for daemon state transition")
+}
+
+async fn run_cli(root: &Path, args: &[&str], stdin_bytes: Option<&[u8]>) -> Output {
+    let root = root.to_path_buf();
+    let owned_args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    let stdin_owned = stdin_bytes.map(<[u8]>::to_vec);
+    tokio::task::spawn_blocking(move || {
+        let mut cmd = isolated_cmd(&root);
+        cmd.args(&owned_args);
+        if let Some(bytes) = stdin_owned {
+            let mut child = cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn xedeek CLI");
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(&bytes).expect("write stdin");
+            }
+            child.wait_with_output().expect("wait xedeek CLI")
+        } else {
+            cmd.output().expect("execute xedeek CLI")
+        }
+    })
+    .await
+    .expect("join cli")
+}
+
+async fn spawn_raw_sse(sse_body: &'static str) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let handle = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.expect("accept");
+        let mut buf = [0u8; 2048];
+        let _ = sock.read(&mut buf).await;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        );
+        sock.write_all(resp.as_bytes()).await.expect("write resp");
+    });
+    (addr, handle)
+}
+
+async fn start_mock_supervisor(xdg: &XdgPaths, reg: ModelRegistry) -> xedeek_cli::DaemonHandle {
+    let daemon_cfg = DaemonConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        ..DaemonConfig::default()
+    };
+    let handle = start_daemon_supervisor(
+        daemon_cfg,
+        reg,
+        xdg.clone(),
+        PathBuf::from(env!("CARGO_BIN_EXE_xedeek")),
+        true,
+        xdg_config_loader(xdg.clone()),
+    )
+    .await
+    .expect("start daemon supervisor");
+    DaemonConfig {
+        host: "127.0.0.1".into(),
+        port: handle.addr.port(),
+        ..DaemonConfig::default()
+    }
+    .save(xdg.daemon_config_path())
+    .expect("save isolated daemon.json");
+    handle
+}
+
+fn load_req(model_id: &str) -> LoadRequest {
+    LoadRequest {
+        model_id: model_id.into(),
+        ..LoadRequest::default()
+    }
 }
 
 #[test]
@@ -155,7 +233,6 @@ fn cli_parses_v2_subcommands_and_rejects_legacy_flat_flags() {
         }
     ));
 
-    // Global --json works before and after subcommands.
     let status_before =
         Cli::try_parse_from(["xedeek", "--json", "status"]).expect("parse --json status");
     assert!(status_before.json);
@@ -170,7 +247,6 @@ fn cli_parses_v2_subcommands_and_rejects_legacy_flat_flags() {
     assert!(ls_alias.json);
     assert!(matches!(ls_alias.command, Command::Ls));
 
-    // `use` (and aliases `load` / `switch`) with optional model and --save.
     let use_full = Cli::try_parse_from([
         "xedeek",
         "use",
@@ -222,27 +298,32 @@ fn cli_parses_v2_subcommands_and_rejects_legacy_flat_flags() {
         })
     ));
 
-    let switch_alias = Cli::try_parse_from(["xedeek", "switch", "qwen3.8-flash-next"])
-        .expect("parse switch alias");
-    assert!(matches!(switch_alias.command, Command::Use(_)));
-
+    assert!(matches!(
+        Cli::try_parse_from(["xedeek", "switch", "qwen3.8-flash-next"])
+            .expect("parse switch alias")
+            .command,
+        Command::Use(_)
+    ));
     assert!(
         Cli::try_parse_from(["xedeek", "use", "qwen3.8-flash-next", "--spec", "--no-spec"])
             .is_err()
     );
-
-    let stop_alias = Cli::try_parse_from(["xedeek", "stop", "--force"]).expect("parse stop alias");
-    assert!(matches!(stop_alias.command, Command::Unload(_)));
-
-    let chat = Cli::try_parse_from(["xedeek", "chat", "hello"]).expect("parse chat");
     assert!(matches!(
-        chat.command,
+        Cli::try_parse_from(["xedeek", "stop", "--force"])
+            .expect("parse stop alias")
+            .command,
+        Command::Unload(_)
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["xedeek", "chat", "hello"])
+            .expect("parse chat")
+            .command,
         Command::Chat(ChatArgs { prompt: Some(_) })
     ));
-
-    let run_alias = Cli::try_parse_from(["xedeek", "run"]).expect("parse run alias");
     assert!(matches!(
-        run_alias.command,
+        Cli::try_parse_from(["xedeek", "run"])
+            .expect("parse run alias")
+            .command,
         Command::Chat(ChatArgs { prompt: None })
     ));
 
@@ -257,25 +338,25 @@ fn cli_parses_v2_subcommands_and_rejects_legacy_flat_flags() {
         })
     ));
 
-    let bench = Cli::try_parse_from([
-        "xedeek",
-        "bench",
-        "qwen3.8-flash-next",
-        "--prefill",
-        "64,128",
-        "--gen",
-        "8,16",
-        "--mock-engine",
-    ])
-    .expect("parse bench");
-    assert!(matches!(bench.command, Command::Bench(_)));
+    assert!(matches!(
+        Cli::try_parse_from([
+            "xedeek",
+            "bench",
+            "qwen3.8-flash-next",
+            "--prefill",
+            "64,128",
+            "--gen",
+            "8,16",
+            "--mock-engine",
+        ])
+        .expect("parse bench")
+        .command,
+        Command::Bench(_)
+    ));
 
-    // Removed redundant commands are rejected.
     assert!(Cli::try_parse_from(["xedeek", "spec", "status"]).is_err());
     assert!(Cli::try_parse_from(["xedeek", "calibrate"]).is_err());
     assert!(Cli::try_parse_from(["xedeek", "daemon", "status"]).is_err());
-
-    // Legacy flat flags are rejected.
     assert!(Cli::try_parse_from(["xedeek", "--serve"]).is_err());
     assert!(Cli::try_parse_from(["xedeek", "--bench"]).is_err());
     assert!(Cli::try_parse_from(["xedeek", "--prompt", "hi"]).is_err());
@@ -309,8 +390,6 @@ fn systemd_install_generates_unit_and_preserves_existing_configs() {
     assert_eq!(report.exe_path, home.join(".local/bin/xedeek"));
     assert!(report.exe_path.is_file());
 
-    // Sibling kernel packs alongside `xedeek` must be atomically installed into
-    // `$XDG_DATA_HOME/xedeek/kernels/` when `--install-bin` runs.
     let sibling_pack = fake_exe
         .parent()
         .expect("exe parent")
@@ -346,7 +425,6 @@ fn systemd_install_generates_unit_and_preserves_existing_configs() {
     assert_eq!(saved_cfg.host, "0.0.0.0");
     assert_eq!(saved_cfg.port, 9090);
 
-    // Second install must NOT overwrite existing user configs.
     let second_args = DaemonInstallArgs {
         host: "127.0.0.1".into(),
         port: 8080,
@@ -357,8 +435,12 @@ fn systemd_install_generates_unit_and_preserves_existing_configs() {
         .expect("second install");
     assert!(!second.created_daemon_config);
     assert!(!second.created_models_registry);
-    let preserved_cfg = DaemonConfig::load(xdg.daemon_config_path()).expect("reload daemon.json");
-    assert_eq!(preserved_cfg.port, 9090);
+    assert_eq!(
+        DaemonConfig::load(xdg.daemon_config_path())
+            .expect("reload daemon.json")
+            .port,
+        9090
+    );
 
     let calls = runner.snapshot();
     assert!(calls
@@ -390,69 +472,34 @@ async fn supervisor_and_real_runner_subprocess_lifecycle_hot_switch_and_crash_re
     reg.save(xdg.models_registry_path())
         .expect("save models.json");
 
-    let daemon_cfg = DaemonConfig {
-        host: "127.0.0.1".into(),
-        port: 0,
-        ..DaemonConfig::default()
-    };
-
-    let exe_path = PathBuf::from(env!("CARGO_BIN_EXE_xedeek"));
-    let handle = start_daemon_supervisor(
-        daemon_cfg,
-        reg,
-        xdg.clone(),
-        exe_path,
-        true,
-        xdg_config_loader(xdg.clone()),
-    )
-    .await
-    .expect("start daemon supervisor");
-
-    // Persist the test daemon's ephemeral port to isolated daemon.json so reload-config keeps it.
-    DaemonConfig {
-        host: "127.0.0.1".into(),
-        port: handle.addr.port(),
-        ..DaemonConfig::default()
-    }
-    .save(xdg.daemon_config_path())
-    .expect("save isolated daemon.json");
-
+    let handle = start_mock_supervisor(&xdg, reg).await;
     let client = DaemonControlClient::new(handle.socket_path.clone());
 
-    // Control UDS socket is synchronously bound with owner-only 0600 permissions before return.
     let sock_mode = fs::metadata(&handle.socket_path)
         .expect("control socket metadata")
         .permissions()
         .mode()
         & 0o777;
     assert_eq!(sock_mode, 0o600);
+    assert_eq!(
+        client
+            .status()
+            .await
+            .expect("initial status")
+            .lifecycle
+            .state,
+        DaemonStateKind::Unloaded
+    );
 
-    let initial = client
-        .status()
-        .await
-        .expect("initial status over bound UDS");
-    assert_eq!(initial.lifecycle.state, DaemonStateKind::Unloaded);
-
-    // 1. Unloaded -> /ready returns 503.
     let (status, body) = http_get_json(handle.addr, "/ready").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["state"], "unloaded");
 
-    // 2. Load model-a -> real `xedeek __runner --mock-engine` spawns, /ready 200.
-    let load_a_events = client
-        .load_stream(
-            &LoadRequest {
-                model_id: "model-a".into(),
-                force: false,
-                drain_timeout_secs: None,
-                spec_enabled: None,
-                ..LoadRequest::default()
-            },
-            |_| {},
-        )
+    let load_a = client
+        .load_stream(&load_req("model-a"), |_| {})
         .await
         .expect("load model-a");
-    let ready_a = load_a_events.last().expect("at least one event");
+    let ready_a = load_a.last().expect("at least one event");
     assert_eq!(ready_a.stage, "ready");
     let pid_a = ready_a.runner_pid.expect("runner pid for model-a");
 
@@ -460,7 +507,6 @@ async fn supervisor_and_real_runner_subprocess_lifecycle_hot_switch_and_crash_re
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["model"], "model-a");
 
-    // 3. /v1/chat/completions streams real tokens from spawned runner over UDS.
     let chat = send_chat_completion(
         &handle.addr.ip().to_string(),
         handle.addr.port(),
@@ -470,35 +516,20 @@ async fn supervisor_and_real_runner_subprocess_lifecycle_hot_switch_and_crash_re
     )
     .await
     .expect("chat completion");
-    match chat {
-        ChatOutcome::Completed(text) => assert_eq!(text, "ok"),
-        ChatOutcome::NotReady { message, .. } => panic!("unexpected not_ready: {message}"),
-    }
+    assert!(matches!(chat, ChatOutcome::Completed(ref t) if t == "ok"));
 
-    // 4. Hot switch to model-b -> new runner PID, /ready 200 with model-b.
-    let load_b_events = client
-        .load_stream(
-            &LoadRequest {
-                model_id: "model-b".into(),
-                force: false,
-                drain_timeout_secs: None,
-                spec_enabled: None,
-                ..LoadRequest::default()
-            },
-            |_| {},
-        )
+    let load_b = client
+        .load_stream(&load_req("model-b"), |_| {})
         .await
         .expect("hot switch to model-b");
-    let ready_b = load_b_events.last().expect("ready event");
+    let ready_b = load_b.last().expect("ready event");
     assert_eq!(ready_b.stage, "ready");
-    let pid_b = ready_b.runner_pid.expect("runner pid for model-b");
-    assert_ne!(pid_a, pid_b);
+    assert_ne!(pid_a, ready_b.runner_pid.expect("runner pid for model-b"));
 
     let (status, body) = http_get_json(handle.addr, "/ready").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["model"], "model-b");
 
-    // 5. Unload -> /ready returns 503.
     let unload = client
         .unload(&UnloadRequest {
             force: false,
@@ -512,30 +543,19 @@ async fn supervisor_and_real_runner_subprocess_lifecycle_hot_switch_and_crash_re
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["state"], "unloaded");
 
-    // 6. Crash recovery: load model-a, SIGKILL its runner child, verify Failed -> reload model-b -> Ready.
     let reload_a = client
-        .load_stream(
-            &LoadRequest {
-                model_id: "model-a".into(),
-                force: false,
-                drain_timeout_secs: None,
-                spec_enabled: None,
-                ..LoadRequest::default()
-            },
-            |_| {},
-        )
+        .load_stream(&load_req("model-a"), |_| {})
         .await
         .expect("reload model-a");
     let crash_pid = reload_a
         .last()
         .and_then(|e| e.runner_pid)
         .expect("runner pid to kill");
-
-    let kill_status = StdCommand::new("kill")
+    assert!(StdCommand::new("kill")
         .args(["-9", &crash_pid.to_string()])
         .status()
-        .expect("invoke kill -9");
-    assert!(kill_status.success());
+        .expect("invoke kill -9")
+        .success());
 
     let failed = wait_for_daemon_state(&client, DaemonStateKind::Failed).await;
     assert_eq!(failed.lifecycle.state, DaemonStateKind::Failed);
@@ -544,16 +564,7 @@ async fn supervisor_and_real_runner_subprocess_lifecycle_hot_switch_and_crash_re
     assert_eq!(body["state"], "failed");
 
     let recovered = client
-        .load_stream(
-            &LoadRequest {
-                model_id: "model-b".into(),
-                force: false,
-                drain_timeout_secs: None,
-                spec_enabled: None,
-                ..LoadRequest::default()
-            },
-            |_| {},
-        )
+        .load_stream(&load_req("model-b"), |_| {})
         .await
         .expect("recover by loading model-b");
     assert_eq!(recovered.last().expect("ready event").stage, "ready");
@@ -567,8 +578,8 @@ async fn supervisor_and_real_runner_subprocess_lifecycle_hot_switch_and_crash_re
 
 #[test]
 fn binary_executes_bench_subcommand_json_end_to_end() {
-    let bin = env!("CARGO_BIN_EXE_xedeek");
-    let output = StdCommand::new(bin)
+    let dir = tempdir().expect("tempdir");
+    let output = isolated_cmd(dir.path())
         .args([
             "bench",
             "mock-model",
@@ -584,7 +595,6 @@ fn binary_executes_bench_subcommand_json_end_to_end() {
             "--mock-engine",
             "--json",
         ])
-        .env_clear()
         .output()
         .expect("execute xedeek bench");
     assert!(
@@ -602,29 +612,8 @@ fn binary_executes_bench_subcommand_json_end_to_end() {
 #[test]
 fn binary_executes_doctor_json_in_isolated_xdg_without_touching_gpu() {
     let dir = tempdir().expect("create tempdir");
-    let home = dir.path().join("home");
-    let config = dir.path().join("config");
-    let state = dir.path().join("state");
-    let cache = dir.path().join("cache");
-    let data = dir.path().join("data");
-    let runtime = dir.path().join("run");
-    fs::create_dir_all(&home).expect("mkdir home");
-    fs::create_dir_all(&config).expect("mkdir config");
-    fs::create_dir_all(&state).expect("mkdir state");
-    fs::create_dir_all(&cache).expect("mkdir cache");
-    fs::create_dir_all(&data).expect("mkdir data");
-    fs::create_dir_all(&runtime).expect("mkdir runtime");
-
-    let bin = env!("CARGO_BIN_EXE_xedeek");
-    let output = StdCommand::new(bin)
+    let output = isolated_cmd(dir.path())
         .args(["doctor", "--json"])
-        .env_clear()
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", &config)
-        .env("XDG_STATE_HOME", &state)
-        .env("XDG_CACHE_HOME", &cache)
-        .env("XDG_DATA_HOME", &data)
-        .env("XDG_RUNTIME_DIR", &runtime)
         .env("XEDEEK_KERNELS_DIR", dir.path().join("missing.zebin_pack"))
         .env("XEDEEK_ZE_LOADER_PATH", dir.path().join("missing_ze.so"))
         .output()
@@ -641,9 +630,8 @@ fn binary_executes_doctor_json_in_isolated_xdg_without_touching_gpu() {
     assert!(report["profile"].is_null());
     assert_eq!(
         report["hardware_profile_path"],
-        state
-            .join("xedeek")
-            .join("hardware_profile.json")
+        dir.path()
+            .join("state/xedeek/hardware_profile.json")
             .display()
             .to_string()
     );
@@ -656,47 +644,6 @@ fn binary_executes_doctor_json_in_isolated_xdg_without_touching_gpu() {
     assert_eq!(checks[2]["name"], "drm_render");
     assert_eq!(report["summary"]["env_warn"], 5);
     assert_eq!(report["summary"]["op_ok"], 0);
-}
-
-fn run_isolated_cli(root: &std::path::Path, args: &[&str]) -> std::process::Output {
-    let bin = env!("CARGO_BIN_EXE_xedeek");
-    StdCommand::new(bin)
-        .args(args)
-        .env_clear()
-        .env("HOME", root.join("home"))
-        .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("XDG_STATE_HOME", root.join("state"))
-        .env("XDG_CACHE_HOME", root.join("cache"))
-        .env("XDG_DATA_HOME", root.join("data"))
-        .env("XDG_RUNTIME_DIR", root.join("run"))
-        .output()
-        .expect("execute xedeek CLI")
-}
-
-fn run_isolated_cli_with_stdin(
-    root: &std::path::Path,
-    args: &[&str],
-    stdin_bytes: &[u8],
-) -> std::process::Output {
-    let bin = env!("CARGO_BIN_EXE_xedeek");
-    let mut child = StdCommand::new(bin)
-        .args(args)
-        .env_clear()
-        .env("HOME", root.join("home"))
-        .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("XDG_STATE_HOME", root.join("state"))
-        .env("XDG_CACHE_HOME", root.join("cache"))
-        .env("XDG_DATA_HOME", root.join("data"))
-        .env("XDG_RUNTIME_DIR", root.join("run"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn xedeek CLI");
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(stdin_bytes).expect("write stdin");
-    }
-    child.wait_with_output().expect("wait xedeek CLI")
 }
 
 #[tokio::test]
@@ -714,13 +661,7 @@ async fn unified_cli_use_save_status_and_chat_end_to_end_with_mock_engine() {
     reg.save(xdg.models_registry_path())
         .expect("save models.json");
 
-    let root = tmp.path().to_path_buf();
-
-    // 0. Before daemon starts: `xedeek --json status` falls back cleanly to offline status.
-    let root_c = root.clone();
-    let out = tokio::task::spawn_blocking(move || run_isolated_cli(&root_c, &["--json", "status"]))
-        .await
-        .expect("join cli");
+    let out = run_cli(tmp.path(), &["--json", "status"], None).await;
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -731,101 +672,52 @@ async fn unified_cli_use_save_status_and_chat_end_to_end_with_mock_engine() {
     assert_eq!(offline["state"], "stopped");
     assert_eq!(offline["models_count"], 2);
 
-    let daemon_cfg = DaemonConfig {
-        host: "127.0.0.1".into(),
-        port: 0,
-        ..DaemonConfig::default()
-    };
+    let handle = start_mock_supervisor(&xdg, reg).await;
 
-    let exe_path = PathBuf::from(env!("CARGO_BIN_EXE_xedeek"));
-    let handle = start_daemon_supervisor(
-        daemon_cfg,
-        reg,
-        xdg.clone(),
-        exe_path,
-        true,
-        xdg_config_loader(xdg.clone()),
-    )
-    .await
-    .expect("start daemon supervisor");
-
-    // Persist the test daemon's ephemeral port to isolated daemon.json so reload-config keeps it.
-    DaemonConfig {
-        host: "127.0.0.1".into(),
-        port: handle.addr.port(),
-        ..DaemonConfig::default()
-    }
-    .save(xdg.daemon_config_path())
-    .expect("save isolated daemon.json");
-
-    // 1. Unloaded: `xedeek use --no-spec` without model name errors cleanly.
-    let root_c = root.clone();
-    let out = tokio::task::spawn_blocking(move || run_isolated_cli(&root_c, &["use", "--no-spec"]))
-        .await
-        .expect("join cli");
+    let out = run_cli(tmp.path(), &["use", "--no-spec"], None).await;
     assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("no active model loaded"),
-        "stderr: {stderr}"
-    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no active model loaded"));
 
-    // 2. `xedeek use model-spec --no-spec --save` persists spec_enabled=false while preserving draft_model.
-    let root_c = root.clone();
-    let out = tokio::task::spawn_blocking(move || {
-        run_isolated_cli(&root_c, &["use", "model-spec", "--no-spec", "--save"])
-    })
-    .await
-    .expect("join cli");
+    let out = run_cli(
+        tmp.path(),
+        &["use", "model-spec", "--no-spec", "--save"],
+        None,
+    )
+    .await;
     assert!(
         out.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-
     let saved_reg = ModelRegistry::load(xdg.models_registry_path()).expect("reload models.json");
     let saved_spec = saved_reg.get("model-spec").expect("model-spec present");
     assert_eq!(saved_spec.spec_enabled, Some(false));
     assert_eq!(saved_spec.draft_model, Some(PathBuf::from("spec-draft")));
 
-    let root_c = root.clone();
-    let out = tokio::task::spawn_blocking(move || run_isolated_cli(&root_c, &["status"]))
-        .await
-        .expect("join cli");
+    let out = run_cli(tmp.path(), &["status"], None).await;
     assert!(out.status.success());
     let status_off = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        status_off.contains("SPEC=off"),
-        "status output: {status_off}"
-    );
-    assert!(
-        status_off.contains("model-spec"),
-        "status output: {status_off}"
-    );
+    assert!(status_off.contains("SPEC=off"), "status: {status_off}");
+    assert!(status_off.contains("model-spec"), "status: {status_off}");
 
-    // 3. In-place `xedeek use --spec --max-ctx 8192 --save` (omitting model name!) re-enables spec & updates max_ctx.
-    let root_c = root.clone();
-    let out = tokio::task::spawn_blocking(move || {
-        run_isolated_cli(&root_c, &["use", "--spec", "--max-ctx", "8192", "--save"])
-    })
-    .await
-    .expect("join cli");
+    let out = run_cli(
+        tmp.path(),
+        &["use", "--spec", "--max-ctx", "8192", "--save"],
+        None,
+    )
+    .await;
     assert!(
         out.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-
     let saved_reg = ModelRegistry::load(xdg.models_registry_path()).expect("reload models.json");
     let saved_spec = saved_reg.get("model-spec").expect("model-spec present");
     assert_eq!(saved_spec.spec_enabled, Some(true));
     assert_eq!(saved_spec.max_ctx, Some(8192));
     assert_eq!(saved_spec.draft_model, Some(PathBuf::from("spec-draft")));
 
-    let root_c = root.clone();
-    let out = tokio::task::spawn_blocking(move || run_isolated_cli(&root_c, &["status", "--json"]))
-        .await
-        .expect("join cli");
+    let out = run_cli(tmp.path(), &["status", "--json"], None).await;
     assert!(out.status.success());
     let json_status: Value = serde_json::from_slice(&out.stdout).expect("parse status JSON");
     assert_eq!(json_status["daemon_running"], true);
@@ -833,55 +725,22 @@ async fn unified_cli_use_save_status_and_chat_end_to_end_with_mock_engine() {
     assert_eq!(json_status["spec_enabled"], true);
     assert_eq!(json_status["max_ctx"], 8192);
 
-    // 4. `xedeek chat "ping"` and piped stdin `xedeek chat` default to active model without naming it.
-    let root_c = root.clone();
-    let out = tokio::task::spawn_blocking(move || run_isolated_cli(&root_c, &["chat", "ping"]))
-        .await
-        .expect("join cli");
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let out = run_cli(tmp.path(), &["chat", "ping"], None).await;
+    assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
 
-    let root_c = root.clone();
-    let out = tokio::task::spawn_blocking(move || {
-        run_isolated_cli_with_stdin(&root_c, &["chat"], b"ping from stdin\n")
-    })
-    .await
-    .expect("join cli");
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let out = run_cli(tmp.path(), &["chat"], Some(b"ping from stdin\n")).await;
+    assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
 
-    // 5. Loading a model without draft_model and running `xedeek use --spec` errors cleanly without disturbing active model.
-    let root_c = root.clone();
-    let out =
-        tokio::task::spawn_blocking(move || run_isolated_cli(&root_c, &["use", "model-plain"]))
-            .await
-            .expect("join cli");
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let out = run_cli(tmp.path(), &["use", "model-plain"], None).await;
+    assert!(out.status.success());
 
-    let root_c = root.clone();
-    let out = tokio::task::spawn_blocking(move || run_isolated_cli(&root_c, &["use", "--spec"]))
-        .await
-        .expect("join cli");
+    let out = run_cli(tmp.path(), &["use", "--spec"], None).await;
     assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("draft_model"), "stderr: {stderr}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("draft_model"));
 
-    let root_c = root.clone();
-    let out = tokio::task::spawn_blocking(move || run_isolated_cli(&root_c, &["--json", "status"]))
-        .await
-        .expect("join cli");
+    let out = run_cli(tmp.path(), &["--json", "status"], None).await;
     assert!(out.status.success());
     let json_status: Value = serde_json::from_slice(&out.stdout).expect("parse status JSON");
     assert_eq!(json_status["lifecycle"]["active_model"], "model-plain");
@@ -893,11 +752,6 @@ async fn unified_cli_use_save_status_and_chat_end_to_end_with_mock_engine() {
 
 #[tokio::test]
 async fn runner_startup_timeout_kills_hung_child_and_returns_error() {
-    use tokio::sync::mpsc;
-    use tokio_util::sync::CancellationToken;
-    use xedeek_cli::ProcessRunnerBackend;
-    use xedeek_server::{RunnerBackend, RunnerSpawnRequest};
-
     let tmp = tempdir().expect("tempdir");
     let xdg = isolated_xdg(tmp.path());
     let hung_runner = tmp.path().join("hung-runner.sh");
@@ -920,46 +774,25 @@ async fn runner_startup_timeout_kills_hung_child_and_returns_error() {
         )
         .await
         .expect_err("hung runner must fail on startup timeout");
-    assert!(
-        err.to_string().contains("timed out"),
-        "unexpected error: {err}"
-    );
+    assert!(err.to_string().contains("timed out"), "unexpected: {err}");
 }
 
 #[tokio::test]
 async fn send_chat_completion_surfaces_sse_error_chunks_and_corrupt_config_fails_loudly() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    // 1. SSE error chunk must fail instead of returning empty Ok(Completed("")).
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("local_addr");
-    let server = tokio::spawn(async move {
-        let (mut sock, _) = listener.accept().await.expect("accept");
-        let mut buf = [0u8; 2048];
-        let _ = sock.read(&mut buf).await;
-        let sse_body = concat!(
-            "data: {\"error\":{\"message\":\"Internal inference error\",\"type\":\"server_error\"}}\n\n",
-            "data: [DONE]\n\n"
-        );
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            sse_body.len(),
-            sse_body
-        );
-        sock.write_all(resp.as_bytes()).await.expect("write resp");
-    });
-
+    let (addr, server) = spawn_raw_sse(concat!(
+        "data: {\"error\":{\"message\":\"Internal inference error\",\"type\":\"server_error\"}}\n\n",
+        "data: [DONE]\n\n"
+    ))
+    .await;
     let err = send_chat_completion("127.0.0.1", addr.port(), "m", "hi", |_| {})
         .await
         .expect_err("SSE error chunk must return Err");
     assert!(
         err.to_string().contains("Internal inference error"),
-        "unexpected error: {err}"
+        "unexpected: {err}"
     );
     server.await.expect("server exits");
 
-    // 2. Corrupt daemon.json must fail loudly rather than silently falling back to defaults.
     let tmp = tempdir().expect("tempdir");
     let xdg = isolated_xdg(tmp.path());
     fs::create_dir_all(&xdg.config_dir).expect("mkdir config");
@@ -967,37 +800,17 @@ async fn send_chat_completion_surfaces_sse_error_chunks_and_corrupt_config_fails
     let err = xedeek_cli::commands::cmd_status(true, &xdg)
         .await
         .expect_err("corrupt daemon.json must error");
-    assert!(
-        err.to_string().contains("daemon.json"),
-        "unexpected error: {err}"
-    );
+    assert!(err.to_string().contains("daemon.json"), "unexpected: {err}");
 }
 
 #[tokio::test]
 async fn send_chat_completion_streams_reasoning_and_rejects_malformed_sse_json() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    // 1. Reasoning + content deltas stream cleanly via shared SSE reader.
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("local_addr");
-    let server = tokio::spawn(async move {
-        let (mut sock, _) = listener.accept().await.expect("accept");
-        let mut buf = [0u8; 2048];
-        let _ = sock.read(&mut buf).await;
-        let sse_body = concat!(
-            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"plan\"}}]}\n\n",
-            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n",
-            "data: [DONE]\n\n"
-        );
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            sse_body.len(),
-            sse_body
-        );
-        sock.write_all(resp.as_bytes()).await.expect("write resp");
-    });
-
+    let (addr, server) = spawn_raw_sse(concat!(
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"plan\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n",
+        "data: [DONE]\n\n"
+    ))
+    .await;
     let mut streamed = String::new();
     let outcome = send_chat_completion("127.0.0.1", addr.port(), "m", "hi", |chunk| {
         streamed.push_str(chunk);
@@ -1008,28 +821,13 @@ async fn send_chat_completion_streams_reasoning_and_rejects_malformed_sse_json()
     assert!(matches!(outcome, ChatOutcome::Completed(ref s) if s == "done"));
     server.await.expect("server exits");
 
-    // 2. Malformed SSE JSON frame must fail loudly rather than being silently ignored.
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("local_addr");
-    let server = tokio::spawn(async move {
-        let (mut sock, _) = listener.accept().await.expect("accept");
-        let mut buf = [0u8; 2048];
-        let _ = sock.read(&mut buf).await;
-        let sse_body = "data: {corrupt-json\n\n";
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            sse_body.len(),
-            sse_body
-        );
-        sock.write_all(resp.as_bytes()).await.expect("write resp");
-    });
-
+    let (addr, server) = spawn_raw_sse("data: {corrupt-json\n\n").await;
     let err = send_chat_completion("127.0.0.1", addr.port(), "m", "hi", |_| {})
         .await
         .expect_err("malformed SSE JSON frame must return Err");
     assert!(
         err.to_string().contains("malformed SSE JSON frame"),
-        "unexpected error: {err}"
+        "unexpected: {err}"
     );
     server.await.expect("server exits");
 }
