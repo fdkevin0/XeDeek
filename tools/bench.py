@@ -24,6 +24,7 @@ from _env import strip_socks_proxy_env
 MATRIX_REL_PATH = Path("benchmarks/matrix.json")
 RESULTS_REL_DIR = Path("benchmarks/results")
 BENCHMARKS_DOC_REL_PATH = Path("docs/BENCHMARKS.md")
+SCHEMA_REL_PATH = Path("schemas/benchmark-matrix.schema.json")
 MARKER_START = "<!-- BENCHMARK_MATRIX:START -->"
 MARKER_END = "<!-- BENCHMARK_MATRIX:END -->"
 PROTOCOL_KEYS = ("layer1_hardware", "layer2_serving", "layer3_qualify")
@@ -37,6 +38,7 @@ STRATEGY_LABELS = {
 }
 
 CommandRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
+build_subprocess_env = strip_socks_proxy_env
 
 
 def find_repo_root() -> Path:
@@ -75,6 +77,25 @@ def _is_num(v: Any) -> TypeGuard[int | float]:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
+def _nonempty_str(v: Any) -> bool:
+    return isinstance(v, str) and bool(v.strip())
+
+
+def _check_object_schema(
+    obj: Mapping[str, Any], subschema: Mapping[str, Any], label: str
+) -> list[str]:
+    errs = [
+        f"{label}: missing required key {k!r}"
+        for k in subschema.get("required", ())
+        if k not in obj
+    ]
+    if subschema.get("additionalProperties") is False:
+        extra = sorted(set(obj) - set(subschema.get("properties", ())))
+        if extra:
+            errs.append(f"{label}: unexpected keys {extra}")
+    return errs
+
+
 def validate_matrix(matrix: Mapping[str, Any]) -> list[str]:
     """Validate `benchmarks/matrix.json` schema and locked protocol invariants."""
     errors: list[str] = []
@@ -84,113 +105,131 @@ def validate_matrix(matrix: Mapping[str, Any]) -> list[str]:
     if not isinstance(proto, Mapping):
         return [*errors, "matrix missing `protocol` object"]
 
-    l1 = proto.get("layer1_hardware")
+    l1, l2, l3 = (proto.get(k) for k in PROTOCOL_KEYS)
     if not isinstance(l1, Mapping):
         errors.append("protocol missing `layer1_hardware`")
     else:
-        checks = [
-            (l1.get("tool") == "xedeek bench", "layer1_hardware.tool must be 'xedeek bench'"),
-            (
-                l1.get("spec_enabled") is False,
-                "layer1_hardware.spec_enabled must be false (Pure hardware roofline)",
-            ),
-            (
-                isinstance(l1.get("pp"), list)
-                and bool(l1["pp"])
-                and all(_is_int(x) and x > 0 for x in l1["pp"]),
-                "layer1_hardware.pp must be a non-empty list of positive integers",
-            ),
-            (_is_int(l1.get("tg")) and l1["tg"] > 0, "layer1_hardware.tg must be > 0"),
-            (
-                isinstance(l1.get("depth"), list)
-                and bool(l1["depth"])
-                and all(_is_int(x) and x >= 0 for x in l1["depth"]),
-                "layer1_hardware.depth must be a non-empty list of non-negative integers",
-            ),
-            (
-                _is_int(l1.get("warmup")) and l1["warmup"] >= 0,
-                "layer1_hardware.warmup must be >= 0",
-            ),
-            (
-                _is_int(l1.get("repetitions")) and l1["repetitions"] >= 1,
-                "layer1_hardware.repetitions must be >= 1",
-            ),
-            (l1.get("cache_mode") in ("cold", "warm"), "layer1_hardware.cache_mode invalid"),
-        ]
-        errors.extend(msg for ok, msg in checks if not ok)
+        errors.extend(
+            msg
+            for ok, msg in (
+                (l1.get("tool") == "xedeek bench", "layer1_hardware.tool must be 'xedeek bench'"),
+                (l1.get("spec_enabled") is False, "layer1_hardware.spec_enabled must be false"),
+                (
+                    isinstance(l1.get("pp"), list)
+                    and bool(l1["pp"])
+                    and all(_is_int(x) and x > 0 for x in l1["pp"]),
+                    "layer1_hardware.pp invalid",
+                ),
+                (_is_int(l1.get("tg")) and l1["tg"] > 0, "layer1_hardware.tg must be > 0"),
+                (
+                    isinstance(l1.get("depth"), list)
+                    and bool(l1["depth"])
+                    and all(_is_int(x) and x >= 0 for x in l1["depth"]),
+                    "layer1_hardware.depth invalid",
+                ),
+                (_is_int(l1.get("warmup")) and l1["warmup"] >= 0, "layer1_hardware.warmup >= 0"),
+                (
+                    _is_int(l1.get("repetitions")) and l1["repetitions"] >= 1,
+                    "layer1_hardware.repetitions >= 1",
+                ),
+                (l1.get("cache_mode") in ("cold", "warm"), "layer1_hardware.cache_mode invalid"),
+            )
+            if not ok
+        )
 
-    l2 = proto.get("layer2_serving")
     if not isinstance(l2, Mapping):
         errors.append("protocol missing `layer2_serving`")
     else:
-        checks = [
-            (l2.get("tool") == "aiperf", "layer2_serving.tool must be 'aiperf'"),
-            (
-                isinstance(l2.get("public_dataset"), str) and bool(l2["public_dataset"].strip()),
-                "layer2_serving.public_dataset must be non-empty",
-            ),
-            (
-                l2.get("endpoint_type") in ("chat", "completions"),
-                "layer2_serving.endpoint_type invalid",
-            ),
-            (isinstance(l2.get("streaming"), bool), "layer2_serving.streaming must be boolean"),
-            (
-                isinstance(l2.get("tokenizer"), str) and bool(l2["tokenizer"].strip()),
-                "layer2_serving.tokenizer must be non-empty",
-            ),
-            (
-                isinstance(l2.get("use_server_token_count"), bool),
-                "layer2_serving.use_server_token_count must be boolean",
-            ),
-            (_is_num(l2.get("temperature")) and l2["temperature"] >= 0.0, "temperature >= 0"),
-            (_is_int(l2.get("max_tokens")) and l2["max_tokens"] >= 1, "max_tokens >= 1"),
-            (
-                _is_int(l2.get("warmup_requests")) and l2["warmup_requests"] >= 0,
-                "warmup_requests >= 0",
-            ),
-            (_is_int(l2.get("requests")) and l2["requests"] >= 1, "requests >= 1"),
-            (_is_int(l2.get("concurrency")) and l2["concurrency"] >= 1, "concurrency >= 1"),
-            (_is_int(l2.get("seed")), "seed must be an integer"),
-        ]
-        errors.extend(msg for ok, msg in checks if not ok)
+        errors.extend(
+            msg
+            for ok, msg in (
+                (l2.get("tool") == "aiperf", "layer2_serving.tool must be 'aiperf'"),
+                (
+                    _nonempty_str(l2.get("public_dataset")),
+                    "layer2_serving.public_dataset non-empty",
+                ),
+                (
+                    l2.get("endpoint_type") in ("chat", "completions"),
+                    "layer2_serving.endpoint_type invalid",
+                ),
+                (isinstance(l2.get("streaming"), bool), "layer2_serving.streaming must be boolean"),
+                (_nonempty_str(l2.get("tokenizer")), "layer2_serving.tokenizer non-empty"),
+                (
+                    isinstance(l2.get("use_server_token_count"), bool),
+                    "layer2_serving.use_server_token_count boolean",
+                ),
+                (_is_num(l2.get("temperature")) and l2["temperature"] >= 0.0, "temperature >= 0"),
+                (_is_int(l2.get("max_tokens")) and l2["max_tokens"] >= 1, "max_tokens >= 1"),
+                (
+                    _is_int(l2.get("warmup_requests")) and l2["warmup_requests"] >= 0,
+                    "warmup_requests >= 0",
+                ),
+                (_is_int(l2.get("requests")) and l2["requests"] >= 1, "requests >= 1"),
+                (_is_int(l2.get("concurrency")) and l2["concurrency"] >= 1, "concurrency >= 1"),
+                (_is_int(l2.get("seed")), "seed must be an integer"),
+            )
+            if not ok
+        )
 
-    l3 = proto.get("layer3_qualify")
     if not isinstance(l3, Mapping):
         errors.append("protocol missing `layer3_qualify`")
     else:
-        if l3.get("tool") != "xedeek qualify":
-            errors.append("layer3_qualify.tool must be 'xedeek qualify'")
-        if not (_is_int(l3.get("needle_ctx")) and l3["needle_ctx"] > 0):
-            errors.append("layer3_qualify.needle_ctx must be > 0")
         gates = l3.get("gates")
-        if not (isinstance(gates, list) and gates and all(isinstance(g, str) and g for g in gates)):
-            errors.append("layer3_qualify.gates must be a non-empty list of strings")
+        errors.extend(
+            msg
+            for ok, msg in (
+                (
+                    l3.get("tool") == "xedeek qualify",
+                    "layer3_qualify.tool must be 'xedeek qualify'",
+                ),
+                (
+                    _is_int(l3.get("needle_ctx")) and l3["needle_ctx"] > 0,
+                    "layer3_qualify.needle_ctx > 0",
+                ),
+                (
+                    isinstance(gates, list)
+                    and bool(gates)
+                    and all(_nonempty_str(g) for g in gates),
+                    "layer3_qualify.gates invalid",
+                ),
+            )
+            if not ok
+        )
 
     models = matrix.get("models")
     if not isinstance(models, Mapping) or not models:
         return [*errors, "matrix missing non-empty `models` mapping"]
-    for model_id, spec in models.items():
+    for mid, spec in models.items():
         if not isinstance(spec, Mapping):
-            errors.append(f"models[{model_id!r}] must be an object")
+            errors.append(f"models[{mid!r}] must be an object")
             continue
-        for field in ("display_name", "quant", "hf_repo"):
-            if not (isinstance(spec.get(field), str) and spec[field].strip()):
-                errors.append(f"models[{model_id!r}].{field} must be non-empty")
-        if not (_is_int(spec.get("max_ctx")) and spec["max_ctx"] > 0):
-            errors.append(f"models[{model_id!r}].max_ctx must be > 0")
-        if not (_is_num(spec.get("vram_cap_gb")) and spec["vram_cap_gb"] > 0.0):
-            errors.append(f"models[{model_id!r}].vram_cap_gb must be > 0")
         strategies = spec.get("strategies")
-        if not (
-            isinstance(strategies, list)
-            and strategies
-            and strategies[0] == "pure"
-            and len(set(strategies)) == len(strategies)
-            and all(s in VALID_STRATEGIES for s in strategies)
-        ):
-            errors.append(
-                f"models[{model_id!r}].strategies must be unique values in {VALID_STRATEGIES} starting with 'pure'"
+        errors.extend(
+            msg
+            for ok, msg in (
+                *(
+                    (_nonempty_str(spec.get(f)), f"models[{mid!r}].{f} must be non-empty")
+                    for f in ("display_name", "quant", "hf_repo")
+                ),
+                (
+                    _is_int(spec.get("max_ctx")) and spec["max_ctx"] > 0,
+                    f"models[{mid!r}].max_ctx > 0",
+                ),
+                (
+                    _is_num(spec.get("vram_cap_gb")) and spec["vram_cap_gb"] > 0.0,
+                    f"models[{mid!r}].vram_cap_gb > 0",
+                ),
+                (
+                    isinstance(strategies, list)
+                    and bool(strategies)
+                    and strategies[0] == "pure"
+                    and len(set(strategies)) == len(strategies)
+                    and all(s in VALID_STRATEGIES for s in strategies),
+                    f"models[{mid!r}].strategies must be unique values in {VALID_STRATEGIES} starting with 'pure'",
+                ),
             )
+            if not ok
+        )
     return errors
 
 
@@ -204,44 +243,48 @@ def validate_ledger(
 ) -> list[str]:
     """Validate a single `benchmarks/results/<host>/<model>.json` ledger."""
     errors: list[str] = []
-    if ledger.get("schema_version") != 1:
-        errors.append(f"ledger schema_version must be 1, got {ledger.get('schema_version')!r}")
-    model_id = ledger.get("model")
-    models = matrix.get("models", {})
-    if not isinstance(model_id, str) or model_id not in models:
-        errors.append(f"unknown ledger model {model_id!r} (not declared in benchmarks/matrix.json)")
-    elif expected_model is not None and model_id != expected_model:
-        errors.append(f"ledger model {model_id!r} mismatches filename stem {expected_model!r}")
-
-    host = ledger.get("host")
-    if not isinstance(host, str) or not host.strip():
-        errors.append("ledger host must be non-empty")
-    elif expected_host is not None and host != expected_host:
-        errors.append(f"ledger host {host!r} mismatches directory {expected_host!r}")
-
-    for field in ("git_sha", "timestamp_utc"):
-        if not (isinstance(ledger.get(field), str) and ledger[field].strip()):
-            errors.append(f"ledger missing `{field}`")
-    if ledger.get("protocol_sha256") != expected_sha:
-        errors.append(
-            f"protocol_sha256 drift: ledger has {ledger.get('protocol_sha256')!r}, matrix expects {expected_sha!r}"
+    model_id, host, models = ledger.get("model"), ledger.get("host"), matrix.get("models", {})
+    errors.extend(
+        msg
+        for ok, msg in (
+            (
+                ledger.get("schema_version") == 1,
+                f"ledger schema_version must be 1, got {ledger.get('schema_version')!r}",
+            ),
+            (
+                isinstance(model_id, str) and model_id in models,
+                f"unknown ledger model {model_id!r}",
+            ),
+            (
+                expected_model is None or model_id == expected_model,
+                f"ledger model {model_id!r} mismatches stem {expected_model!r}",
+            ),
+            (_nonempty_str(host), "ledger host must be non-empty"),
+            (
+                expected_host is None or host == expected_host,
+                f"ledger host {host!r} mismatches dir {expected_host!r}",
+            ),
+            (_nonempty_str(ledger.get("git_sha")), "ledger missing `git_sha`"),
+            (_nonempty_str(ledger.get("timestamp_utc")), "ledger missing `timestamp_utc`"),
+            (
+                ledger.get("protocol_sha256") == expected_sha,
+                f"protocol_sha256 drift: got {ledger.get('protocol_sha256')!r}, expected {expected_sha!r}",
+            ),
+            (isinstance(ledger.get("hardware"), Mapping), "ledger missing `hardware` object"),
         )
-    if not isinstance(ledger.get("hardware"), Mapping):
-        errors.append("ledger missing `hardware` object")
-
+        if not ok
+    )
     if "layer2" in ledger:
         l2 = ledger["layer2"]
         if not isinstance(l2, Mapping):
             errors.append("ledger `layer2` must be an object")
         elif isinstance(model_id, str) and model_id in models:
             allowed = set(models[model_id]["strategies"])
-            for strategy_name, metrics in l2.items():
-                if strategy_name not in allowed:
-                    errors.append(
-                        f"ledger layer2 strategy {strategy_name!r} not declared for {model_id!r}"
-                    )
+            for sname, metrics in l2.items():
+                if sname not in allowed:
+                    errors.append(f"ledger layer2 strategy {sname!r} not declared for {model_id!r}")
                 if not isinstance(metrics, Mapping):
-                    errors.append(f"ledger layer2[{strategy_name!r}] must be an object")
+                    errors.append(f"ledger layer2[{sname!r}] must be an object")
     if "layer3" in ledger and not (
         isinstance(ledger["layer3"], Mapping) and isinstance(ledger["layer3"].get("ok"), bool)
     ):
@@ -249,7 +292,64 @@ def validate_ledger(
     return errors
 
 
-build_subprocess_env = strip_socks_proxy_env
+def validate_repo_schemas(repo_root: Path) -> list[str]:
+    """Validate `matrix.json` and all tracked ledgers against `schemas/benchmark-matrix.schema.json`."""
+    schema_path = repo_root / SCHEMA_REL_PATH
+    if not schema_path.is_file():
+        return []
+    schema = load_json(schema_path)
+    defs = schema["$defs"]
+    matrix = load_json(repo_root / MATRIX_REL_PATH)
+    errors = _check_object_schema(matrix, schema, "matrix")
+    errors.extend(
+        _check_object_schema(
+            matrix["protocol"], schema["properties"]["protocol"], "matrix.protocol"
+        )
+    )
+    for key in PROTOCOL_KEYS:
+        errors.extend(
+            _check_object_schema(
+                matrix["protocol"][key],
+                schema["properties"]["protocol"]["properties"][key],
+                f"matrix.protocol.{key}",
+            )
+        )
+    for hkey, hentry in matrix.get("hosts", {}).items():
+        errors.extend(
+            _check_object_schema(
+                hentry,
+                schema["properties"]["hosts"]["additionalProperties"],
+                f"matrix.hosts.{hkey}",
+            )
+        )
+    for mid, mentry in matrix["models"].items():
+        errors.extend(_check_object_schema(mentry, defs["ModelEntry"], f"matrix.models.{mid}"))
+    allowed = set(defs["Strategy"]["enum"])
+    if allowed != set(VALID_STRATEGIES):
+        errors.append(
+            f"Strategy enum drift: schema={sorted(allowed)} vs bench={sorted(VALID_STRATEGIES)}"
+        )
+    for host, stem, _, ledger in discover_ledgers(repo_root):
+        pfx = f"ledger[{host}/{stem}]"
+        errors.extend(_check_object_schema(ledger, defs["LedgerResult"], pfx))
+        if "layer1" in ledger:
+            errors.extend(
+                _check_object_schema(ledger["layer1"], defs["Layer1Result"], f"{pfx}.layer1")
+            )
+        if "layer2" in ledger:
+            for sname, entry in ledger["layer2"].items():
+                if sname not in allowed:
+                    errors.append(f"{pfx}.layer2: invalid strategy {sname!r}")
+                errors.extend(
+                    _check_object_schema(
+                        entry, defs["Layer2StrategyResult"], f"{pfx}.layer2.{sname}"
+                    )
+                )
+        if "layer3" in ledger:
+            errors.extend(
+                _check_object_schema(ledger["layer3"], defs["Layer3Result"], f"{pfx}.layer3")
+            )
+    return errors
 
 
 def _default_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -264,8 +364,7 @@ def resolve_xedeek_binary(repo_root: Path, explicit: str | None = None) -> Path:
         if candidate.is_file():
             return candidate
         raise FileNotFoundError(f"Specified --xedeek-bin does not exist: {candidate}")
-    on_path = shutil.which("xedeek")
-    if on_path:
+    if on_path := shutil.which("xedeek"):
         return Path(on_path)
     release_bin = repo_root / "target" / "release" / "xedeek"
     if release_bin.is_file():
@@ -406,8 +505,7 @@ def parse_layer1_report(raw: Mapping[str, Any]) -> dict[str, Any]:
             if isinstance(p, Mapping) and "label" in p and "decode_tok_s" in p
         },
     }
-    peak = raw.get("peak_memory")
-    if isinstance(peak, Mapping):
+    if isinstance(peak := raw.get("peak_memory"), Mapping):
         if peak.get("peak_drm_vram_gib") is not None:
             out["peak_vram_gib"] = round(float(peak["peak_drm_vram_gib"]), 2)
         if peak.get("peak_rss_gib") is not None:
@@ -429,15 +527,15 @@ def parse_layer2_export(
         "error_rate_pct": _stat(raw, "request_error_rate", "avg") or 0.0,
     }
     if isinstance(metrics, Mapping):
-        spec = metrics.get("speculative")
-        if isinstance(spec, Mapping):
-            proposed = int(spec.get("proposed_total") or 0)
-            if proposed > 0:
+        if isinstance(spec := metrics.get("speculative"), Mapping):
+            if (proposed := int(spec.get("proposed_total") or 0)) > 0:
                 out["accept_rate"] = round(int(spec.get("accepted_total") or 0) / proposed, 4)
             if _is_num(spec.get("tokens_per_step")) and float(spec["tokens_per_step"]) > 0.0:
                 out["tokens_per_step"] = round(float(spec["tokens_per_step"]), 2)
-        hw = metrics.get("hardware")
-        if isinstance(hw, Mapping) and hw.get("gpu_vram_resident_bytes") is not None:
+        if (
+            isinstance(hw := metrics.get("hardware"), Mapping)
+            and hw.get("gpu_vram_resident_bytes") is not None
+        ):
             out["vram_gib"] = round(float(hw["gpu_vram_resident_bytes"]) / (1024.0**3), 2)
     return out
 
@@ -464,12 +562,15 @@ def fetch_server_metrics(base_url: str, *, api_key: str | None = None) -> dict[s
     parsed = urllib.parse.urlparse(base_url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"Unsupported URL (expected http:// or https://): {base_url}")
-    headers = {"Accept": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+    headers = {
+        "Accept": "application/json",
+        **({"Authorization": f"Bearer {api_key}"} if api_key else {}),
+    }
     try:
-        req = urllib.request.Request(f"{base_url.rstrip('/')}/api/metrics", headers=headers)
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
+        with urllib.request.urlopen(
+            urllib.request.Request(f"{base_url.rstrip('/')}/api/metrics", headers=headers),
+            timeout=5.0,
+        ) as resp:
             body = json.loads(resp.read().decode("utf-8")) if resp.status == 200 else {}
             return body if isinstance(body, dict) else {}
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
@@ -494,8 +595,7 @@ def run_benchmark(
 ) -> Path:
     """Execute requested layers and write a protocol-stamped JSON ledger."""
     matrix = load_json(repo_root / MATRIX_REL_PATH)
-    errs = validate_matrix(matrix)
-    if errs:
+    if errs := validate_matrix(matrix):
         raise ValueError(f"Invalid benchmarks/matrix.json: {'; '.join(errs)}")
     if model_id not in matrix["models"]:
         raise ValueError(f"Unknown model {model_id!r}; declared: {sorted(matrix['models'])}")
@@ -507,13 +607,13 @@ def run_benchmark(
     ledger: dict[str, Any] = existing if existing.get("protocol_sha256") == proto_sha else {}
 
     git_proc = runner(["git", "-C", str(repo_root), "rev-parse", "--short=12", "HEAD"])
-    git_sha = (git_proc.stdout or "").strip() if git_proc.returncode == 0 else "unknown"
     ledger.update(
         {
             "schema_version": 1,
             "model": model_id,
             "host": host,
-            "git_sha": git_sha or "unknown",
+            "git_sha": ((git_proc.stdout or "").strip() if git_proc.returncode == 0 else "")
+            or "unknown",
             "protocol_sha256": proto_sha,
             "timestamp_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "hardware": {"host_label": matrix.get("hosts", {}).get(host, {}).get("label", host)},
@@ -549,8 +649,8 @@ def run_benchmark(
                     raise ValueError(f"Strategy {s!r} not declared for {model_id!r}")
             l2_results: dict[str, Any] = dict(ledger.get("layer2", {}))
             fetch_fn = metrics_fetcher or (lambda u: fetch_server_metrics(u, api_key=api_key))
-            for strategy_name in strategies:
-                art_dir = tmp_dir / f"layer2_{strategy_name}"
+            for sname in strategies:
+                art_dir = tmp_dir / f"layer2_{sname}"
                 proc = runner(
                     build_layer2_cmd(
                         resolved_aiperf,
@@ -565,11 +665,9 @@ def run_benchmark(
                 export_json = art_dir / "profile_export_aiperf.json"
                 if proc.returncode != 0 or not export_json.is_file():
                     raise RuntimeError(
-                        f"Layer 2 ({strategy_name}) failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[-800:]}"
+                        f"Layer 2 ({sname}) failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[-800:]}"
                     )
-                l2_results[strategy_name] = parse_layer2_export(
-                    load_json(export_json), fetch_fn(base_url)
-                )
+                l2_results[sname] = parse_layer2_export(load_json(export_json), fetch_fn(base_url))
             ledger["layer2"] = l2_results
 
         if layer in ("3", "all"):
@@ -632,7 +730,7 @@ def render_matrix_markdown(
         "| Model | Quant | Host | Cold Load | `pp512` | `pp2048` | `tg128@d0` | `tg128@d4096` | Peak VRAM |",
         "|---|---|---|---:|---:|---:|---:|---:|---:|",
     ]
-    l1_rows: list[str] = []
+    l1_rows = []
     for host, mid, _, ledger in ordered:
         l1 = ledger.get("layer1")
         if not isinstance(l1, Mapping) or mid not in models:
@@ -641,11 +739,9 @@ def render_matrix_markdown(
         pf = l1.get("prefill_tok_s") if isinstance(l1.get("prefill_tok_s"), Mapping) else {}
         dc = l1.get("decode_tok_s") if isinstance(l1.get("decode_tok_s"), Mapping) else {}
         l1_rows.append(
-            f"| [`{spec['display_name']}`](https://huggingface.co/{spec['hf_repo']}) | "
-            f"`{spec['quant']}` | `{host}` | {_fmt(l1.get('load_s'), ' s')} | "
-            f"{_fmt(pf.get('pp512'), ' tok/s')} | {_fmt(pf.get('pp2048'), ' tok/s')} | "
-            f"{_fmt(dc.get('tg128@d0'), ' tok/s')} | {_fmt(dc.get('tg128@d4096'), ' tok/s')} | "
-            f"{_fmt(l1.get('peak_vram_gib'), ' GiB', 2)} |"
+            f"| [`{spec['display_name']}`](https://huggingface.co/{spec['hf_repo']}) | `{spec['quant']}` | `{host}` | "
+            f"{_fmt(l1.get('load_s'), ' s')} | {_fmt(pf.get('pp512'), ' tok/s')} | {_fmt(pf.get('pp2048'), ' tok/s')} | "
+            f"{_fmt(dc.get('tg128@d0'), ' tok/s')} | {_fmt(dc.get('tg128@d4096'), ' tok/s')} | {_fmt(l1.get('peak_vram_gib'), ' GiB', 2)} |"
         )
     l1_lines.extend(
         l1_rows or ["| _Pending live matrix ledgers_ | — | — | — | — | — | — | — | — |"]
@@ -662,7 +758,7 @@ def render_matrix_markdown(
         "| Model | Strategy | Host | TTFT p50 | ITL p50 | User tok/s (p50 / mean) | Sys tok/s | Accept / T/STP | Speedup vs Pure |",
         "|---|---|---|---:|---:|---:|---:|---:|---:|",
     ]
-    l2_rows: list[str] = []
+    l2_rows = []
     for host, mid, _, ledger in ordered:
         l2 = ledger.get("layer2")
         if not isinstance(l2, Mapping) or mid not in models:
@@ -670,8 +766,8 @@ def render_matrix_markdown(
         spec = models[mid]
         pure_m = l2.get("pure") if isinstance(l2.get("pure"), Mapping) else {}
         pure_u = pure_m.get("tok_s_per_user_mean") or pure_m.get("tok_s_per_user_p50")
-        for strategy_name in spec["strategies"]:
-            m = l2.get(strategy_name)
+        for sname in spec["strategies"]:
+            m = l2.get(sname)
             if not isinstance(m, Mapping):
                 continue
             p50, mean = m.get("tok_s_per_user_p50"), m.get("tok_s_per_user_mean")
@@ -689,7 +785,7 @@ def render_matrix_markdown(
             cur_u = mean if _is_num(mean) else p50
             speedup = (
                 "`1.00x`"
-                if strategy_name == "pure"
+                if sname == "pure"
                 else (
                     f"`{float(cur_u) / float(pure_u):.2f}x`"
                     if _is_num(cur_u) and _is_num(pure_u) and float(pure_u) > 0.0
@@ -697,7 +793,7 @@ def render_matrix_markdown(
                 )
             )
             l2_rows.append(
-                f"| `{spec['display_name']}` | {STRATEGY_LABELS.get(strategy_name, strategy_name)} | `{host}` | "
+                f"| `{spec['display_name']}` | {STRATEGY_LABELS.get(sname, sname)} | `{host}` | "
                 f"{_fmt(m.get('ttft_p50_ms'), ' ms')} | {_fmt(m.get('itl_p50_ms'), ' ms', 2)} | "
                 f"{user_s} | {_fmt(m.get('tok_s_total'), ' tok/s')} | {spec_s} | {speedup} |"
             )
@@ -707,9 +803,9 @@ def render_matrix_markdown(
 
     l3_lines: list[str] = []
     l3_entries = [
-        (host, mid, ledger["layer3"])
-        for host, mid, _, ledger in ordered
-        if isinstance(ledger.get("layer3"), Mapping) and mid in models
+        (h, mid, ld["layer3"])
+        for h, mid, _, ld in ordered
+        if isinstance(ld.get("layer3"), Mapping) and mid in models
     ]
     if l3_entries:
         l3_lines = [
@@ -718,14 +814,13 @@ def render_matrix_markdown(
             "",
             "| Model | Host | Verdict | Gates | Peak VRAM |",
             "|---|---|---|---|---:|",
-        ]
-        for host, mid, l3 in l3_entries:
-            gates = l3.get("gates") if isinstance(l3.get("gates"), Mapping) else {}
-            passed = sum(1 for v in gates.values() if v)
-            l3_lines.append(
+            *(
                 f"| `{models[mid]['display_name']}` | `{host}` | `{'PASS' if l3.get('ok') else 'FAIL'}` | "
-                f"`{passed}/{len(gates)}` | {_fmt(l3.get('peak_vram_gib'), ' GiB', 2)} |"
-            )
+                f"`{sum(bool(v) for v in (l3.get('gates') or {}).values())}/{len(l3.get('gates') or {})}` | "
+                f"{_fmt(l3.get('peak_vram_gib'), ' GiB', 2)} |"
+                for host, mid, l3 in l3_entries
+            ),
+        ]
     return "\n".join([*l1_lines, *l2_lines, *l3_lines])
 
 
@@ -737,25 +832,25 @@ def update_benchmarks_doc(doc_text: str, rendered_block: str) -> str:
 
 
 def check_benchmark_repo(repo_root: Path) -> list[str]:
-    """Offline CI drift gate validating matrix, all ledgers, and rendered docs/BENCHMARKS.md."""
+    """Offline CI drift gate validating matrix, schemas, ledgers, and rendered docs/BENCHMARKS.md."""
     matrix_path = repo_root / MATRIX_REL_PATH
     if not matrix_path.is_file():
         return [f"Missing declarative benchmark spec: {MATRIX_REL_PATH}"]
     matrix = load_json(matrix_path)
-    errors = validate_matrix(matrix)
-    if errors:
+    if errors := validate_matrix(matrix):
         return errors
 
     expected_sha = compute_protocol_sha256(matrix)
     ledgers = discover_ledgers(repo_root)
-    for host, model_stem, path, ledger in ledgers:
+    for host, stem, path, ledger in ledgers:
         rel = path.relative_to(repo_root)
         errors.extend(
             f"{rel}: {err}"
             for err in validate_ledger(
-                ledger, matrix, expected_sha, expected_host=host, expected_model=model_stem
+                ledger, matrix, expected_sha, expected_host=host, expected_model=stem
             )
         )
+    errors.extend(validate_repo_schemas(repo_root))
 
     doc_path = repo_root / BENCHMARKS_DOC_REL_PATH
     if not doc_path.is_file():
@@ -768,8 +863,7 @@ def check_benchmark_repo(repo_root: Path) -> list[str]:
     else:
         if doc_text != expected_doc:
             errors.append(
-                f"{BENCHMARKS_DOC_REL_PATH} rendered matrix section is out of sync; "
-                "run `uv run python tools/bench.py render --write`"
+                f"{BENCHMARKS_DOC_REL_PATH} rendered matrix section is out of sync; run `just bench-render`"
             )
     return errors
 
@@ -777,10 +871,9 @@ def check_benchmark_repo(repo_root: Path) -> list[str]:
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Declarative 3-layer XeDeek benchmark tool")
     sub = ap.add_subparsers(dest="command", required=True)
-
     run_p = sub.add_parser("run", help="Run locked benchmark layers and write a JSON ledger")
-    run_p.add_argument("--model", required=True, help="Model ID declared in benchmarks/matrix.json")
-    run_p.add_argument("--host", default="a770-16g-zen4", help="Host key for ledger directory")
+    run_p.add_argument("--model", required=True)
+    run_p.add_argument("--host", default="a770-16g-zen4")
     run_p.add_argument("--layer", choices=("1", "2", "3", "all"), default="all")
     run_p.add_argument("--strategy", choices=VALID_STRATEGIES, default=None)
     run_p.add_argument("--base-url", default="http://127.0.0.1:8080")
@@ -789,9 +882,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--tokenizer", default=None)
     run_p.add_argument("--server-pid", type=int, default=None)
     run_p.add_argument("--api-key", default=None)
-
     ren_p = sub.add_parser("render", help="Render Layer 1/2/3 Markdown tables from ledgers")
-    ren_p.add_argument("--write", action="store_true", help="Update docs/BENCHMARKS.md in place")
+    ren_p.add_argument("--write", action="store_true")
     sub.add_parser("check", help="Offline CI gate: verify matrix, ledgers, and docs/BENCHMARKS.md")
     return ap
 
@@ -799,7 +891,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     repo_root = find_repo_root()
-
     if args.command == "run":
         out_path = run_benchmark(
             repo_root,
@@ -816,11 +907,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(f"Wrote benchmark ledger -> {out_path}")
         return 0
-
     if args.command == "render":
         matrix = load_json(repo_root / MATRIX_REL_PATH)
-        errs = validate_matrix(matrix)
-        if errs:
+        if errs := validate_matrix(matrix):
             print("\n".join(f"ERROR: {e}" for e in errs), file=sys.stderr)
             return 1
         rendered = render_matrix_markdown(matrix, discover_ledgers(repo_root))
@@ -834,19 +923,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             print(rendered)
         return 0
-
-    errors = check_benchmark_repo(repo_root)
-    if errors:
+    if errors := check_benchmark_repo(repo_root):
         print(
-            f"ERROR: benchmark matrix drift check failed ({len(errors)} issue(s)):", file=sys.stderr
+            f"ERROR: benchmark matrix drift check failed ({len(errors)} issue(s)):\n"
+            + "\n".join(f"  - {e}" for e in errors),
+            file=sys.stderr,
         )
-        print("\n".join(f"  - {e}" for e in errors), file=sys.stderr)
         return 1
     matrix = load_json(repo_root / MATRIX_REL_PATH)
     print(
-        f"OK [benchmark-matrix]: protocol={compute_protocol_sha256(matrix)[:12]}, "
-        f"models={len(matrix['models'])}, ledgers={len(discover_ledgers(repo_root))}, "
-        "docs/BENCHMARKS.md in sync."
+        f"OK [benchmark-matrix]: protocol={compute_protocol_sha256(matrix)[:12]}, models={len(matrix['models'])}, ledgers={len(discover_ledgers(repo_root))}, docs/BENCHMARKS.md in sync."
     )
     return 0
 
