@@ -1,21 +1,18 @@
-//! OpenAI-compatible HTTP/1.1 client for `xedeek qualify` supporting both
-//! non-streaming JSON responses and Server-Sent Events (SSE) streaming.
+//! OpenAI-compatible HTTP/1.1 client for `xedeek qualify` and `xedeek bench serve`,
+//! built on top of [`HttpDaemonClient`].
 
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use bytes::Bytes;
-use http_body_util::Full;
-use hyper::{header, Request, Uri};
+use hyper::header;
 use serde_json::{json, Map, Value};
 use tokio::time::timeout;
 
 pub use crate::client::extract_cached_tokens;
 use crate::client::{
-    collect_limited_body, format_connect_addr, read_sse_stream, send_tcp_http1, SseAccumulator,
-    SseStreamSummary, MAX_HTTP_RESPONSE_BYTES,
+    collect_limited_body, read_sse_stream, HttpDaemonClient, SseAccumulator, SseStreamSummary,
+    MAX_HTTP_RESPONSE_BYTES,
 };
-use crate::qualify::prompts::normalize_base_url;
 
 /// Wire transport mode for `/v1/chat/completions` qualification requests.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -72,78 +69,29 @@ pub struct ChatCompletionResponse {
 }
 
 impl ChatCompletionResponse {
-    fn from_sse(summary: SseStreamSummary) -> Self {
+    fn from_sse(s: SseStreamSummary) -> Self {
         Self {
-            content: summary.content,
-            reasoning_content: summary.reasoning_content,
-            tool_calls: summary.tool_calls,
-            finish_reason: summary.finish_reason,
-            prompt_tokens: summary.prompt_tokens,
-            completion_tokens: summary.completion_tokens,
-            cached_tokens: summary.cached_tokens,
+            content: s.content,
+            reasoning_content: s.reasoning_content,
+            tool_calls: s.tool_calls,
+            finish_reason: s.finish_reason,
+            prompt_tokens: s.prompt_tokens,
+            completion_tokens: s.completion_tokens,
+            cached_tokens: s.cached_tokens,
             wall_s: 0.0,
-            ttft_ms: summary.ttft_ms,
-            itl_ms: summary.itl_ms,
-            sse_token_chunks: summary.sse_token_chunks,
-            timings: summary.timings,
+            ttft_ms: s.ttft_ms,
+            itl_ms: s.itl_ms,
+            sse_token_chunks: s.sse_token_chunks,
+            timings: s.timings,
         }
     }
 }
 
-#[derive(Debug, Clone)]
-struct ParsedEndpoint {
-    normalized_base_url: String,
-    connect_addr: String,
-    host_header: String,
-    base_path: String,
-}
-
-impl ParsedEndpoint {
-    fn parse(base_url: &str) -> Result<Self> {
-        let normalized_base_url = normalize_base_url(base_url);
-        let uri: Uri = normalized_base_url
-            .parse()
-            .with_context(|| format!("invalid OpenAI base URL '{base_url}'"))?;
-        let scheme = uri.scheme_str().unwrap_or("http");
-        if scheme != "http" {
-            bail!(
-                "unsupported URL scheme '{scheme}' in '{base_url}': `xedeek qualify` supports plain `http://` endpoints"
-            );
-        }
-        let host = uri
-            .host()
-            .ok_or_else(|| anyhow::anyhow!("base URL '{base_url}' is missing a host"))?;
-        let port = uri.port_u16().unwrap_or(80);
-        let connect_addr = format_connect_addr(host, port);
-        let base_path = uri.path().trim_end_matches('/').to_owned();
-        Ok(Self {
-            normalized_base_url,
-            connect_addr: connect_addr.clone(),
-            host_header: connect_addr,
-            base_path,
-        })
-    }
-
-    fn path_for(&self, suffix: &str) -> String {
-        format!("{}{suffix}", self.base_path)
-    }
-
-    fn root_path_for(&self, suffix: &str) -> String {
-        let root = self
-            .base_path
-            .strip_suffix("/v1")
-            .unwrap_or(&self.base_path);
-        format!("{root}{suffix}")
-    }
-}
-
-/// Pure-Rust OpenAI-compatible HTTP/1.1 client for live server qualification.
+/// Pure-Rust OpenAI-compatible HTTP/1.1 client for live server qualification and serving benchmarks.
 #[derive(Debug, Clone)]
 pub struct OpenAiQualifyClient {
-    endpoint: ParsedEndpoint,
+    http: HttpDaemonClient,
     model: String,
-    timeout: Duration,
-    api_key: Option<String>,
     mode: ResponseMode,
 }
 
@@ -156,12 +104,9 @@ impl OpenAiQualifyClient {
         api_key: Option<String>,
         mode: ResponseMode,
     ) -> Result<Self> {
-        let endpoint = ParsedEndpoint::parse(base_url)?;
         Ok(Self {
-            endpoint,
+            http: HttpDaemonClient::new(base_url, timeout, api_key)?,
             model: model.into(),
-            timeout,
-            api_key,
             mode,
         })
     }
@@ -169,7 +114,7 @@ impl OpenAiQualifyClient {
     /// Returns the normalized `/v1` base URL.
     #[must_use]
     pub fn base_url(&self) -> &str {
-        &self.endpoint.normalized_base_url
+        self.http.base_url()
     }
 
     /// Returns the target model identifier.
@@ -184,153 +129,51 @@ impl OpenAiQualifyClient {
         self.mode
     }
 
-    fn build_request(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<Vec<u8>>,
-    ) -> Result<Request<Full<Bytes>>> {
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(path)
-            .header(header::HOST, &self.endpoint.host_header)
-            .header(header::CONTENT_TYPE, "application/json");
-        if let Some(ref key) = self.api_key {
-            builder = builder.header(header::AUTHORIZATION, format!("Bearer {key}"));
-        }
-        let payload = body.map_or_else(|| Full::new(Bytes::new()), |b| Full::new(Bytes::from(b)));
-        builder
-            .body(payload)
-            .with_context(|| format!("failed to build HTTP {method} {path} request"))
-    }
-
-    async fn send_http(
-        &self,
-        req: Request<Full<Bytes>>,
-    ) -> Result<(
-        hyper::Response<hyper::body::Incoming>,
-        tokio::task::JoinHandle<()>,
-    )> {
-        send_tcp_http1(&self.endpoint.connect_addr, req).await
-    }
-
     /// Executes `GET /v1/models` and returns the listed model IDs.
     pub async fn list_models(&self) -> Result<Vec<String>> {
-        let path = self.endpoint.path_for("/models");
-        let req = self.build_request("GET", &path, None)?;
-        let raw = timeout(self.timeout, async {
-            let (resp, _conn_task) = self.send_http(req).await?;
-            let status = resp.status();
-            let bytes = collect_limited_body(
-                resp.into_body(),
-                MAX_HTTP_RESPONSE_BYTES,
-                "/models response body",
-            )
-            .await?;
-            if !status.is_success() {
-                bail!(
-                    "GET {path} returned HTTP {}: {}",
-                    status.as_u16(),
-                    String::from_utf8_lossy(&bytes)
-                );
-            }
-            Ok::<Bytes, anyhow::Error>(bytes)
-        })
-        .await
-        .with_context(|| {
-            format!(
-                "GET {path} timed out after {:.1}s",
-                self.timeout.as_secs_f64()
-            )
-        })??;
-
-        let parsed: Value =
-            serde_json::from_slice(&raw).context("failed to parse /models JSON response")?;
-        let ids = parsed
-            .get("data")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(ids)
+        self.http.list_models().await
     }
 
     /// Executes `GET /api/metrics` against the server root and returns the parsed JSON snapshot.
-    ///
-    /// Strips any trailing `/v1` segment from the configured base URL so both
-    /// `http://127.0.0.1:8080` and `http://127.0.0.1:8080/v1` resolve to `/api/metrics`.
     pub async fn fetch_api_metrics(&self) -> Result<Value> {
-        let path = self.endpoint.root_path_for("/api/metrics");
-        let req = self.build_request("GET", &path, None)?;
-        let raw = timeout(self.timeout, async {
-            let (resp, _conn_task) = self.send_http(req).await?;
-            let status = resp.status();
-            let bytes = collect_limited_body(
-                resp.into_body(),
-                MAX_HTTP_RESPONSE_BYTES,
-                "/api/metrics response body",
-            )
-            .await?;
-            if !status.is_success() {
-                bail!(
-                    "GET {path} returned HTTP {}: {}",
-                    status.as_u16(),
-                    String::from_utf8_lossy(&bytes)
-                );
-            }
-            Ok::<Bytes, anyhow::Error>(bytes)
-        })
-        .await
-        .with_context(|| {
-            format!(
-                "GET {path} timed out after {:.1}s",
-                self.timeout.as_secs_f64()
-            )
-        })??;
-
-        serde_json::from_slice(&raw).context("failed to parse /api/metrics JSON response")
+        self.http.fetch_api_metrics().await
     }
 
     /// Executes `POST /v1/chat/completions` according to [`Self::mode`].
     pub async fn chat(&self, request: &ChatCompletionRequest) -> Result<ChatCompletionResponse> {
-        let mut payload = Map::new();
-        payload.insert("model".to_owned(), Value::String(self.model.clone()));
-        payload.insert(
-            "messages".to_owned(),
-            Value::Array(request.messages.clone()),
-        );
-        payload.insert("max_tokens".to_owned(), json!(request.max_tokens));
-        payload.insert("temperature".to_owned(), json!(request.temperature));
         let streaming = self.mode == ResponseMode::Stream;
-        payload.insert("stream".to_owned(), Value::Bool(streaming));
+        let mut payload = Map::from_iter([
+            ("model".to_owned(), Value::String(self.model.clone())),
+            (
+                "messages".to_owned(),
+                Value::Array(request.messages.clone()),
+            ),
+            ("max_tokens".to_owned(), json!(request.max_tokens)),
+            ("temperature".to_owned(), json!(request.temperature)),
+            ("stream".to_owned(), Value::Bool(streaming)),
+        ]);
         if streaming {
             payload.insert(
                 "stream_options".to_owned(),
                 json!({ "include_usage": true }),
             );
         }
-        if let Some(ref tools) = request.tools {
-            if !tools.is_empty() {
-                payload.insert("tools".to_owned(), Value::Array(tools.clone()));
-            }
+        if let Some(tools) = request.tools.as_ref().filter(|t| !t.is_empty()) {
+            payload.insert("tools".to_owned(), Value::Array(tools.clone()));
         }
         if let Some(ref extra) = request.extra_body {
-            for (k, v) in extra {
-                payload.insert(k.clone(), v.clone());
-            }
+            payload.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
 
         let body_bytes = serde_json::to_vec(&Value::Object(payload))
             .context("failed to serialize chat request")?;
-        let path = self.endpoint.path_for("/chat/completions");
-        let http_req = self.build_request("POST", &path, Some(body_bytes))?;
+        let path = self.http.v1_path("/chat/completions");
+        let http_req = self.http.build_request("POST", &path, Some(body_bytes))?;
+        let req_timeout = self.http.request_timeout();
         let started = Instant::now();
 
-        let outcome = timeout(self.timeout, async {
-            let (resp, _conn_task) = self.send_http(http_req).await?;
+        let outcome = timeout(req_timeout, async {
+            let (resp, _conn_task) = self.http.send_raw(http_req).await?;
             let status = resp.status();
             let is_sse = resp
                 .headers()
@@ -338,7 +181,6 @@ impl OpenAiQualifyClient {
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
             let mut body = resp.into_body();
-
             if !status.is_success() {
                 let err_bytes =
                     collect_limited_body(body, MAX_HTTP_RESPONSE_BYTES, "error response body")
@@ -349,9 +191,8 @@ impl OpenAiQualifyClient {
                     String::from_utf8_lossy(&err_bytes)
                 );
             }
-
             if streaming || is_sse {
-                read_sse_stream(&mut body, Some(started), |_| {})
+                read_sse_stream(&mut body, Some(started), None, |_| {})
                     .await
                     .map(ChatCompletionResponse::from_sse)
             } else {
@@ -368,7 +209,7 @@ impl OpenAiQualifyClient {
         .with_context(|| {
             format!(
                 "POST {path} timed out after {:.1}s",
-                self.timeout.as_secs_f64()
+                req_timeout.as_secs_f64()
             )
         })??;
 
@@ -390,55 +231,26 @@ pub fn parse_json_chat_response(raw: &[u8]) -> Result<ChatCompletionResponse> {
             .map_or_else(|| err_obj.to_string(), str::to_owned);
         bail!("server returned error payload: {msg}");
     }
-
-    let choice = body
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-        .cloned()
-        .unwrap_or(Value::Null);
-    let msg = choice.get("message").cloned().unwrap_or(Value::Null);
-    let usage = body.get("usage").cloned().unwrap_or(Value::Null);
-    let timings = body.get("timings").cloned().unwrap_or(Value::Null);
-
-    let content = msg
-        .get("content")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let reasoning_content = msg
-        .get("reasoning_content")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let tool_calls = msg
-        .get("tool_calls")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let finish_reason = choice
-        .get("finish_reason")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let prompt_tokens = usage.get("prompt_tokens").and_then(Value::as_u64);
-    let completion_tokens = usage.get("completion_tokens").and_then(Value::as_u64);
-    let cached_tokens = extract_cached_tokens(&usage, &timings);
-
-    let timings_opt = (!timings.is_null()).then_some(timings);
-
+    let choice = &body["choices"][0];
+    let msg = &choice["message"];
+    let usage = &body["usage"];
+    let timings = &body["timings"];
     Ok(ChatCompletionResponse {
-        content,
-        reasoning_content,
-        tool_calls,
-        finish_reason,
-        prompt_tokens,
-        completion_tokens,
-        cached_tokens,
+        content: msg["content"].as_str().unwrap_or_default().to_owned(),
+        reasoning_content: msg["reasoning_content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        tool_calls: msg["tool_calls"].as_array().cloned().unwrap_or_default(),
+        finish_reason: choice["finish_reason"].as_str().map(str::to_owned),
+        prompt_tokens: usage["prompt_tokens"].as_u64(),
+        completion_tokens: usage["completion_tokens"].as_u64(),
+        cached_tokens: extract_cached_tokens(usage, timings),
         wall_s: 0.0,
         ttft_ms: None,
         itl_ms: Vec::new(),
         sse_token_chunks: 0,
-        timings: timings_opt,
+        timings: (!timings.is_null()).then(|| timings.clone()),
     })
 }
 
@@ -476,10 +288,10 @@ mod tests {
         });
         let timings = json!({ "cached_tokens": 32 });
         assert_eq!(extract_cached_tokens(&details, &timings), 128);
-
-        let usage_direct = json!({ "cached_tokens": 64 });
-        assert_eq!(extract_cached_tokens(&usage_direct, &timings), 64);
-
+        assert_eq!(
+            extract_cached_tokens(&json!({ "cached_tokens": 64 }), &timings),
+            64
+        );
         assert_eq!(extract_cached_tokens(&Value::Null, &timings), 32);
         assert_eq!(extract_cached_tokens(&Value::Null, &Value::Null), 0);
     }
@@ -501,68 +313,40 @@ mod tests {
         assert_eq!(parsed.completion_tokens, Some(2));
         assert_eq!(parsed.cached_tokens, 8);
 
-        let err_stream = "data: {\"error\":{\"message\":\"kv cache exhausted\"}}\n\n";
-        let err = parse_sse_chat_payload(err_stream).expect_err("SSE error must fail");
+        let err =
+            parse_sse_chat_payload("data: {\"error\":{\"message\":\"kv cache exhausted\"}}\n\n")
+                .expect_err("SSE error must fail");
         assert!(err.to_string().contains("kv cache exhausted"));
-    }
-
-    #[test]
-    fn endpoint_parser_supports_ipv4_ipv6_and_rejects_https() {
-        let v4 = ParsedEndpoint::parse("http://127.0.0.1:8080/").expect("valid ipv4");
-        assert_eq!(v4.normalized_base_url, "http://127.0.0.1:8080/v1");
-        assert_eq!(v4.connect_addr, "127.0.0.1:8080");
-        assert_eq!(v4.path_for("/models"), "/v1/models");
-        assert_eq!(v4.root_path_for("/api/metrics"), "/api/metrics");
-
-        let v6 = ParsedEndpoint::parse("http://[::1]:9090/v1").expect("valid ipv6");
-        assert_eq!(v6.connect_addr, "[::1]:9090");
-        assert_eq!(v6.path_for("/chat/completions"), "/v1/chat/completions");
-        assert_eq!(v6.root_path_for("/api/metrics"), "/api/metrics");
-
-        let prefixed = ParsedEndpoint::parse("http://127.0.0.1:8080/proxy/v1").expect("prefixed");
-        assert_eq!(prefixed.root_path_for("/api/metrics"), "/proxy/api/metrics");
-
-        assert!(ParsedEndpoint::parse("https://example.com").is_err());
     }
 
     #[test]
     fn sse_accumulator_records_deterministic_ttft_itl_and_timings() {
         let t0 = Instant::now();
-        let t_first = t0 + Duration::from_millis(45);
-        let t_second = t_first + Duration::from_millis(12);
-        let t_third = t_second + Duration::from_millis(18);
-        let t_usage = t_third + Duration::from_millis(5);
-
+        let t1 = t0 + Duration::from_millis(45);
+        let t2 = t1 + Duration::from_millis(12);
+        let t3 = t2 + Duration::from_millis(18);
+        let t4 = t3 + Duration::from_millis(5);
         let lines = [
-            // Role-only frame without content must NOT trigger TTFT.
             (
                 "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}",
                 t0 + Duration::from_millis(10),
             ),
-            (
-                "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}",
-                t_first,
-            ),
-            (
-                "data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}",
-                t_second,
-            ),
+            ("data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}", t1),
+            ("data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}", t2),
             (
                 "data: {\"choices\":[{\"delta\":{\"content\":\"!\"},\"finish_reason\":\"stop\"}]}",
-                t_third,
+                t3,
             ),
             (
                 "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":32,\"completion_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":16}},\"timings\":{\"accept_rate\":0.75,\"tokens_per_step\":3.25}}",
-                t_usage,
+                t4,
             ),
-            ("data: [DONE]", t_usage),
+            ("data: [DONE]", t4),
         ];
-
         let parsed = parse_sse_chat_lines_at(t0, &lines).expect("valid timestamped SSE");
         assert_eq!(parsed.content, "Hello world!");
         assert_eq!(parsed.sse_token_chunks, 3);
-        let ttft = parsed.ttft_ms.expect("ttft recorded");
-        assert!((ttft - 45.0).abs() < 1e-3, "got ttft={ttft}");
+        assert!((parsed.ttft_ms.expect("ttft") - 45.0).abs() < 1e-3);
         assert_eq!(parsed.itl_ms.len(), 2);
         assert!((parsed.itl_ms[0] - 12.0).abs() < 1e-3);
         assert!((parsed.itl_ms[1] - 18.0).abs() < 1e-3);

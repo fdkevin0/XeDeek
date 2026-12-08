@@ -249,97 +249,65 @@ pub fn build_user_prompt(
     )
 }
 
+fn opt_str(obj: Option<&Value>, key: &str) -> Option<String> {
+    obj?.get(key)?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn opt_u64(obj: Option<&Value>, key: &str) -> Option<u64> {
+    obj?.get(key)?.as_u64()
+}
+
+fn opt_gib(obj: Option<&Value>, key: &str) -> Option<f64> {
+    opt_u64(obj, key)
+        .filter(|&b| b > 0)
+        .map(|b| round_metric(b as f64 / GIB_F64, 4))
+}
+
 /// Parses optional server provenance and fallback memory metrics from a `/api/metrics` JSON object.
 #[must_use]
 pub fn parse_api_metrics_provenance(
     val: &Value,
 ) -> (Option<ServeProvenance>, Option<PeakMemoryMetrics>) {
-    let runtime = val.get("runtime");
-    let hardware = val.get("hardware");
-    let host = val.get("host");
+    let (runtime, hardware, host) = (val.get("runtime"), val.get("hardware"), val.get("host"));
 
     let prov = ServeProvenance {
-        model_name: runtime
-            .and_then(|r| r.get("model_name"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
-        max_ctx: runtime
-            .and_then(|r| r.get("max_ctx"))
-            .and_then(Value::as_u64),
-        moe_quant: runtime
-            .and_then(|r| r.get("moe_quant"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
-        dflash2_enabled: runtime
-            .and_then(|r| r.get("dflash2_enabled"))
-            .and_then(Value::as_bool),
-        vram_used_gib: runtime
-            .and_then(|r| r.get("vram_used_bytes"))
-            .and_then(Value::as_u64)
-            .filter(|&b| b > 0)
-            .map(|b| round_metric(b as f64 / GIB_F64, 4)),
-        vram_cap_gib: runtime
-            .and_then(|r| r.get("vram_cap_bytes"))
-            .and_then(Value::as_u64)
-            .filter(|&b| b > 0)
-            .map(|b| round_metric(b as f64 / GIB_F64, 4)),
-        gpu_vram_total_gib: hardware
-            .and_then(|h| h.get("gpu_vram_total_bytes"))
-            .and_then(Value::as_u64)
-            .filter(|&b| b > 0)
-            .map(|b| round_metric(b as f64 / GIB_F64, 4)),
-        gpu_clock_mhz: hardware
-            .and_then(|h| h.get("gpu_clock_mhz"))
-            .and_then(Value::as_u64),
-        gpu_temp_pkg_c: hardware
-            .and_then(|h| h.get("gpu_temp_pkg_c"))
-            .and_then(Value::as_f64),
+        model_name: opt_str(runtime, "model_name"),
+        max_ctx: opt_u64(runtime, "max_ctx"),
+        moe_quant: opt_str(runtime, "moe_quant"),
+        dflash2_enabled: runtime.and_then(|r| r.get("dflash2_enabled")?.as_bool()),
+        vram_used_gib: opt_gib(runtime, "vram_used_bytes"),
+        vram_cap_gib: opt_gib(runtime, "vram_cap_bytes"),
+        gpu_vram_total_gib: opt_gib(hardware, "gpu_vram_total_bytes"),
+        gpu_clock_mhz: opt_u64(hardware, "gpu_clock_mhz"),
+        gpu_temp_pkg_c: hardware.and_then(|h| h.get("gpu_temp_pkg_c")?.as_f64()),
     };
     let has_prov = prov.model_name.is_some()
         || prov.max_ctx.is_some()
         || prov.vram_used_gib.is_some()
         || prov.gpu_vram_total_gib.is_some();
 
-    let vram_bytes = hardware
-        .and_then(|h| h.get("gpu_vram_resident_bytes"))
-        .and_then(Value::as_u64)
-        .or_else(|| {
-            runtime
-                .and_then(|r| r.get("vram_used_bytes"))
-                .and_then(Value::as_u64)
-        })
+    let vram_bytes = opt_u64(hardware, "gpu_vram_resident_bytes")
+        .or_else(|| opt_u64(runtime, "vram_used_bytes"))
         .unwrap_or(0);
-    let gtt_bytes = hardware
-        .and_then(|h| h.get("gpu_gtt_resident_bytes"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let sys_bytes = hardware
-        .and_then(|h| h.get("gpu_system_resident_bytes"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let gtt_bytes = opt_u64(hardware, "gpu_gtt_resident_bytes").unwrap_or(0);
+    let sys_bytes = opt_u64(hardware, "gpu_system_resident_bytes").unwrap_or(0);
     let drm_total = vram_bytes
         .saturating_add(gtt_bytes)
         .saturating_add(sys_bytes);
-    let rss_bytes = host
-        .and_then(|h| h.get("mem_used_bytes"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let rss_bytes = opt_u64(host, "mem_used_bytes").unwrap_or(0);
 
-    let mem = if drm_total > 0 || rss_bytes > 0 {
-        Some(PeakMemoryMetrics {
-            peak_drm_vram_gib: round_metric(vram_bytes as f64 / GIB_F64, 4),
-            peak_drm_gtt_gib: round_metric(gtt_bytes as f64 / GIB_F64, 4),
-            peak_drm_total_gib: round_metric(drm_total as f64 / GIB_F64, 4),
-            peak_rss_gib: round_metric(rss_bytes as f64 / GIB_F64, 4),
-            peak_total_gib: round_metric(drm_total.saturating_add(rss_bytes) as f64 / GIB_F64, 4),
-            samples: 1,
-            source: "api_metrics".to_owned(),
-        })
-    } else {
-        None
-    };
+    let mem = (drm_total > 0 || rss_bytes > 0).then(|| PeakMemoryMetrics {
+        peak_drm_vram_gib: round_metric(vram_bytes as f64 / GIB_F64, 4),
+        peak_drm_gtt_gib: round_metric(gtt_bytes as f64 / GIB_F64, 4),
+        peak_drm_total_gib: round_metric(drm_total as f64 / GIB_F64, 4),
+        peak_rss_gib: round_metric(rss_bytes as f64 / GIB_F64, 4),
+        peak_total_gib: round_metric(drm_total.saturating_add(rss_bytes) as f64 / GIB_F64, 4),
+        samples: 1,
+        source: "api_metrics".to_owned(),
+    });
 
     (has_prov.then_some(prov), mem)
 }
@@ -505,17 +473,15 @@ async fn run_bench_serve_inner(
     if config.concurrency == 0 || config.concurrency > 16 {
         bail!("--concurrency must be in 1..=16");
     }
-    if config.prompts == 0 {
-        bail!("--prompts must be >= 1");
-    }
-    if config.isl == 0 {
-        bail!("--isl must be >= 1");
-    }
-    if config.osl == 0 {
-        bail!("--osl must be >= 1");
-    }
-    if config.multi_turn == 0 {
-        bail!("--multi-turn must be >= 1");
+    for (flag, val) in [
+        ("--prompts", config.prompts),
+        ("--isl", config.isl),
+        ("--osl", config.osl),
+        ("--multi-turn", config.multi_turn),
+    ] {
+        if val == 0 {
+            bail!("{flag} must be >= 1");
+        }
     }
 
     let shared_system: Option<Arc<String>> = if config.multi_turn > 1 {

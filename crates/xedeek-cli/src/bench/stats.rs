@@ -6,12 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
 use xedeek_runtime::telemetry::round_metric;
 
 pub use crate::cli::{BenchOutputFormat, CacheMode};
-use crate::qualify::memory::{sample_proc_memory, MemoryProbeFn, ProcMemorySample};
+use crate::qualify::memory::{
+    sample_proc_memory, MemoryProbeFn, PeriodicMemoryPoller, ProcMemorySample,
+};
 
 const GIB_F64: f64 = 1024.0 * 1024.0 * 1024.0;
 
@@ -234,10 +234,7 @@ impl PeakMemoryTracker {
 }
 
 /// Background Tokio task polling DRM VRAM/GTT + `VmRSS` while a benchmark executes.
-pub struct PeakMemoryMonitor {
-    stop_tx: Option<oneshot::Sender<()>>,
-    task: JoinHandle<PeakMemoryMetrics>,
-}
+pub struct PeakMemoryMonitor(PeriodicMemoryPoller<PeakMemoryMetrics>);
 
 impl PeakMemoryMonitor {
     /// Starts periodic `/proc/<pid>` sampling using [`sample_proc_memory`].
@@ -259,41 +256,18 @@ impl PeakMemoryMonitor {
         source: impl Into<String>,
         probe: MemoryProbeFn,
     ) -> Self {
-        let effective_interval = interval.max(Duration::from_millis(50));
-        let (stop_tx, mut stop_rx) = oneshot::channel();
-        let mut tracker = PeakMemoryTracker::new(source);
-        tracker.record(probe());
-
-        let task = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(effective_interval);
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = &mut stop_rx => {
-                        tracker.record(probe());
-                        break;
-                    }
-                    _ = ticker.tick() => {
-                        tracker.record(probe());
-                    }
-                }
-            }
-            tracker.summary()
-        });
-
-        Self {
-            stop_tx: Some(stop_tx),
-            task,
-        }
+        Self(PeriodicMemoryPoller::spawn(
+            interval,
+            probe,
+            PeakMemoryTracker::new(source),
+            PeakMemoryTracker::record,
+            PeakMemoryTracker::summary,
+        ))
     }
 
     /// Stops sampling, collects one final reading, and returns the peak metrics.
-    pub async fn stop_and_summary(mut self) -> PeakMemoryMetrics {
-        if let Some(tx) = self.stop_tx.take() {
-            let _ = tx.send(());
-        }
-        self.task.await.unwrap_or_default()
+    pub async fn stop_and_summary(self) -> PeakMemoryMetrics {
+        self.0.stop_or_else(PeakMemoryMetrics::default).await
     }
 }
 

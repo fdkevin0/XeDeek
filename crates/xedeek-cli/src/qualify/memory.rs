@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde::Serialize;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use xedeek_runtime::telemetry::{parse_drm_fdinfo_size, probe_drm_fdinfo};
+use xedeek_runtime::telemetry::{parse_drm_fdinfo_size, probe_drm_fdinfo, round_metric};
 
 const GIB_F64: f64 = 1024.0 * 1024.0 * 1024.0;
 
@@ -94,17 +94,10 @@ pub fn sample_proc_memory(pid: u32, proc_root: &Path) -> ProcMemorySample {
 }
 
 fn read_proc_vm_rss(status_path: &Path) -> Option<u64> {
-    let text = fs::read_to_string(status_path).ok()?;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            return parse_drm_fdinfo_size(rest);
-        }
-    }
-    None
-}
-
-fn round_4(val: f64) -> f64 {
-    (val * 10_000.0).round() / 10_000.0
+    fs::read_to_string(status_path)
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:").and_then(parse_drm_fdinfo_size))
 }
 
 /// Pure, deterministic peak memory tracker without timers or threads.
@@ -154,9 +147,9 @@ impl MemoryTracker {
         MemorySummary {
             pid: self.pid,
             samples: self.samples_taken,
-            peak_drm_vram_gib: round_4(self.peak_drm_bytes as f64 / GIB_F64),
-            peak_rss_gib: round_4(self.peak_rss_bytes as f64 / GIB_F64),
-            peak_total_gib: round_4(self.peak_total_bytes as f64 / GIB_F64),
+            peak_drm_vram_gib: round_metric(self.peak_drm_bytes as f64 / GIB_F64, 4),
+            peak_rss_gib: round_metric(self.peak_rss_bytes as f64 / GIB_F64, 4),
+            peak_total_gib: round_metric(self.peak_total_bytes as f64 / GIB_F64, 4),
             cap_exceeded: self.cap_exceeded,
         }
     }
@@ -165,11 +158,62 @@ impl MemoryTracker {
 /// Pluggable sampling probe used by [`MemoryMonitor`] for deterministic tests.
 pub type MemoryProbeFn = Arc<dyn Fn() -> ProcMemorySample + Send + Sync>;
 
-/// Background Tokio task that samples process DRM/RSS memory while qualification gates execute.
-pub struct MemoryMonitor {
+/// Generic background Tokio poller shared by `qualify` and `bench` memory monitors.
+pub(crate) struct PeriodicMemoryPoller<T> {
     stop_tx: Option<oneshot::Sender<()>>,
-    task: JoinHandle<MemorySummary>,
+    task: JoinHandle<T>,
 }
+
+impl<T: Send + 'static> PeriodicMemoryPoller<T> {
+    pub(crate) fn spawn<S>(
+        interval: Duration,
+        probe: MemoryProbeFn,
+        mut state: S,
+        record: fn(&mut S, ProcMemorySample),
+        finish: fn(&S) -> T,
+    ) -> Self
+    where
+        S: Send + 'static,
+    {
+        let effective_interval = interval.max(Duration::from_millis(50));
+        let (stop_tx, mut stop_rx) = oneshot::channel();
+        // Take an immediate synchronous sample before work begins so even instant runs record >= 1.
+        record(&mut state, probe());
+
+        let task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(effective_interval);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => {
+                        record(&mut state, probe());
+                        break;
+                    }
+                    _ = ticker.tick() => {
+                        record(&mut state, probe());
+                    }
+                }
+            }
+            finish(&state)
+        });
+
+        Self {
+            stop_tx: Some(stop_tx),
+            task,
+        }
+    }
+
+    pub(crate) async fn stop_or_else(mut self, fallback: impl FnOnce() -> T) -> T {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        self.task.await.unwrap_or_else(|_| fallback())
+    }
+}
+
+/// Background Tokio task that samples process DRM/RSS memory while qualification gates execute.
+pub struct MemoryMonitor(PeriodicMemoryPoller<MemorySummary>);
 
 impl MemoryMonitor {
     /// Starts periodic memory sampling for `pid` under `proc_root`.
@@ -192,46 +236,20 @@ impl MemoryMonitor {
         interval: Duration,
         probe: MemoryProbeFn,
     ) -> Self {
-        let effective_interval = interval.max(Duration::from_millis(50));
-        let (stop_tx, mut stop_rx) = oneshot::channel();
-        let mut tracker = MemoryTracker::new(pid, cap_gib);
-        // Take an immediate synchronous sample before gates begin so even instant runs record >= 1.
-        tracker.record(probe());
-
-        let task = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(effective_interval);
-            // Skip the immediate first tick because we already recorded an initial sample.
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = &mut stop_rx => {
-                        tracker.record(probe());
-                        break;
-                    }
-                    _ = ticker.tick() => {
-                        tracker.record(probe());
-                    }
-                }
-            }
-            tracker.summary()
-        });
-
-        Self {
-            stop_tx: Some(stop_tx),
-            task,
-        }
+        Self(PeriodicMemoryPoller::spawn(
+            interval,
+            probe,
+            MemoryTracker::new(pid, cap_gib),
+            MemoryTracker::record,
+            MemoryTracker::summary,
+        ))
     }
 
     /// Signals the monitor to stop, takes one final sample, and returns the peak [`MemorySummary`].
-    pub async fn stop_and_summary(mut self) -> MemorySummary {
-        if let Some(tx) = self.stop_tx.take() {
-            let _ = tx.send(());
-        }
-        match self.task.await {
-            Ok(summary) => summary,
-            Err(_) => MemoryTracker::new(0, None).summary(),
-        }
+    pub async fn stop_and_summary(self) -> MemorySummary {
+        self.0
+            .stop_or_else(|| MemoryTracker::new(0, None).summary())
+            .await
     }
 }
 

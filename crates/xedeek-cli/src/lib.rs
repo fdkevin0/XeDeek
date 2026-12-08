@@ -39,7 +39,9 @@ pub use cli::{
     DaemonAction, DaemonInstallArgs, DaemonLogsArgs, DaemonRunArgs, DaemonUninstallArgs,
     DoctorArgs, PleQuantArg, PullArgs, QualifyArgs, RunnerArgs, TuiArgs, UnloadArgs, UseArgs,
 };
-pub use client::{format_connect_addr, send_chat_completion, ChatOutcome, DaemonControlClient};
+pub use client::{
+    format_connect_addr, send_chat_completion, ChatOutcome, DaemonControlClient, HttpDaemonClient,
+};
 pub use daemon::{run_daemon_foreground, start_daemon_supervisor, DaemonHandle};
 pub use doctor::{
     build_hardware_profile, format_doctor_report, format_utc_rfc3339, run_doctor, DoctorReport,

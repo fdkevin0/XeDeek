@@ -359,6 +359,17 @@ pub struct BenchArgs {
     pub mock_engine: bool,
 }
 
+const fn resolve_bench_format(
+    explicit: Option<BenchOutputFormat>,
+    global_json: bool,
+) -> BenchOutputFormat {
+    match (explicit, global_json) {
+        (Some(fmt), _) => fmt,
+        (None, true) => BenchOutputFormat::Json,
+        (None, false) => BenchOutputFormat::Table,
+    }
+}
+
 impl BenchArgs {
     /// Effective prefill lengths to sweep (defaults to `[512, 4096]`).
     #[must_use]
@@ -389,13 +400,7 @@ impl BenchArgs {
     /// Resolves effective output format (`--format` > global `--json` > `table`).
     #[must_use]
     pub const fn effective_format(&self, global_json: bool) -> BenchOutputFormat {
-        if let Some(fmt) = self.format {
-            fmt
-        } else if global_json {
-            BenchOutputFormat::Json
-        } else {
-            BenchOutputFormat::Table
-        }
+        resolve_bench_format(self.format, global_json)
     }
 }
 
@@ -453,13 +458,7 @@ impl BenchServeArgs {
     /// Resolves effective output format (`--format` > global `--json` > `table`).
     #[must_use]
     pub const fn effective_format(&self, global_json: bool) -> BenchOutputFormat {
-        if let Some(fmt) = self.format {
-            fmt
-        } else if global_json {
-            BenchOutputFormat::Json
-        } else {
-            BenchOutputFormat::Table
-        }
+        resolve_bench_format(self.format, global_json)
     }
 }
 
@@ -589,24 +588,20 @@ pub fn parse_duration_secs(raw: &str) -> Result<u64> {
             "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => {
                 Duration::from_millis(value)
             }
-            "s" | "sec" | "secs" | "second" | "seconds" => Duration::from_secs(value),
-            "m" | "min" | "mins" | "minute" | "minutes" => value
-                .checked_mul(60)
-                .map(Duration::from_secs)
-                .ok_or_else(|| anyhow::anyhow!("invalid duration '{trimmed}': overflow"))?,
-            "h" | "hr" | "hrs" | "hour" | "hours" => value
-                .checked_mul(3_600)
-                .map(Duration::from_secs)
-                .ok_or_else(|| anyhow::anyhow!("invalid duration '{trimmed}': overflow"))?,
-            "d" | "day" | "days" => value
-                .checked_mul(86_400)
-                .map(Duration::from_secs)
-                .ok_or_else(|| anyhow::anyhow!("invalid duration '{trimmed}': overflow"))?,
-            "w" | "wk" | "wks" | "week" | "weeks" => value
-                .checked_mul(604_800)
-                .map(Duration::from_secs)
-                .ok_or_else(|| anyhow::anyhow!("invalid duration '{trimmed}': overflow"))?,
-            other => bail!("invalid duration '{trimmed}': unknown unit '{other}'"),
+            _ => {
+                let scale = match unit {
+                    "s" | "sec" | "secs" | "second" | "seconds" => 1,
+                    "m" | "min" | "mins" | "minute" | "minutes" => 60,
+                    "h" | "hr" | "hrs" | "hour" | "hours" => 3_600,
+                    "d" | "day" | "days" => 86_400,
+                    "w" | "wk" | "wks" | "week" | "weeks" => 604_800,
+                    other => bail!("invalid duration '{trimmed}': unknown unit '{other}'"),
+                };
+                value
+                    .checked_mul(scale)
+                    .map(Duration::from_secs)
+                    .ok_or_else(|| anyhow::anyhow!("invalid duration '{trimmed}': overflow"))?
+            }
         };
 
         total = total

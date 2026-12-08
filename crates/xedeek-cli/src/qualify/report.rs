@@ -89,125 +89,115 @@ impl QualifyReport {
     }
 }
 
+fn write_gate_row(
+    out: &mut String,
+    name: &str,
+    passed: bool,
+    error: Option<&str>,
+    ok_detail: impl FnOnce() -> String,
+) {
+    let detail = error.map_or_else(ok_detail, |e| format!("error={e}"));
+    let _ = writeln!(out, "{name:<12} {:<6} {detail}", pass_fail(passed));
+}
+
 /// Formats a concise human-readable terminal summary table for [`QualifyReport`].
 #[must_use]
 pub fn format_qualify_summary(report: &QualifyReport) -> String {
     let mut out = String::with_capacity(512);
-    let verdict = if report.ok { "PASS" } else { "FAIL" };
     let _ = writeln!(
         out,
-        "XeDeek Qualification: {verdict} | model={} | endpoint={}",
-        report.model, report.base_url
+        "XeDeek Qualification: {} | model={} | endpoint={}",
+        pass_fail(report.ok),
+        report.model,
+        report.base_url
     );
     let _ = writeln!(out, "{:<12} {:<6} DETAILS", "GATE", "STATUS");
     let _ = writeln!(out, "{}", "-".repeat(72));
 
-    let load_detail = report.gates.load.error.as_deref().map_or_else(
+    let g = &report.gates;
+    write_gate_row(
+        &mut out,
+        "load",
+        g.load.passed,
+        g.load.error.as_deref(),
         || {
-            let listed = report
-                .gates
+            let listed = g
                 .load
                 .listed_models
                 .as_deref()
                 .map_or_else(String::new, |m| m.join(", "));
             format!("models=[{listed}]")
         },
-        |e| format!("error={e}"),
     );
-    let _ = writeln!(
-        out,
-        "{:<12} {:<6} {load_detail}",
-        "load",
-        pass_fail(report.gates.load.passed)
-    );
-
-    let chat_detail = report.gates.chat.error.as_deref().map_or_else(
+    write_gate_row(
+        &mut out,
+        "chat",
+        g.chat.passed,
+        g.chat.error.as_deref(),
         || {
             format!(
                 "finish={} fffd={} looping={} tokens={}",
-                report.gates.chat.finish_reason.as_deref().unwrap_or("-"),
-                report.gates.chat.fffd_count.unwrap_or(0),
-                report.gates.chat.looping.unwrap_or(false),
-                report
-                    .gates
-                    .chat
+                g.chat.finish_reason.as_deref().unwrap_or("-"),
+                g.chat.fffd_count.unwrap_or(0),
+                g.chat.looping.unwrap_or(false),
+                g.chat
                     .completion_tokens
                     .map_or_else(|| "-".to_owned(), |n| n.to_string()),
             )
         },
-        |e| format!("error={e}"),
     );
-    let _ = writeln!(
-        out,
-        "{:<12} {:<6} {chat_detail}",
-        "chat",
-        pass_fail(report.gates.chat.passed)
-    );
-
-    let reasoning_detail = report.gates.reasoning.error.as_deref().map_or_else(
+    write_gate_row(
+        &mut out,
+        "reasoning",
+        g.reasoning.passed,
+        g.reasoning.error.as_deref(),
         || {
             format!(
                 "think_sep={} exact_match={} fffd={} looping={}",
-                report.gates.reasoning.has_think_separation.unwrap_or(false),
-                report.gates.reasoning.exact_match.unwrap_or(false),
-                report.gates.reasoning.fffd_count.unwrap_or(0),
-                report.gates.reasoning.looping.unwrap_or(false),
+                g.reasoning.has_think_separation.unwrap_or(false),
+                g.reasoning.exact_match.unwrap_or(false),
+                g.reasoning.fffd_count.unwrap_or(0),
+                g.reasoning.looping.unwrap_or(false),
             )
         },
-        |e| format!("error={e}"),
     );
-    let _ = writeln!(
-        out,
-        "{:<12} {:<6} {reasoning_detail}",
-        "reasoning",
-        pass_fail(report.gates.reasoning.passed)
-    );
-
-    let tools_detail = report.gates.tools.error.as_deref().map_or_else(
+    write_gate_row(
+        &mut out,
+        "tools",
+        g.tools.passed,
+        g.tools.error.as_deref(),
         || {
             format!(
                 "invoked={} secret_found={} fffd={} looping={}",
-                report.gates.tools.tool_invoked.unwrap_or(false),
-                report.gates.tools.secret_found.unwrap_or(false),
-                report.gates.tools.fffd_count.unwrap_or(0),
-                report.gates.tools.looping.unwrap_or(false),
+                g.tools.tool_invoked.unwrap_or(false),
+                g.tools.secret_found.unwrap_or(false),
+                g.tools.fffd_count.unwrap_or(0),
+                g.tools.looping.unwrap_or(false),
             )
         },
-        |e| format!("error={e}"),
     );
-    let _ = writeln!(
-        out,
-        "{:<12} {:<6} {tools_detail}",
-        "tools",
-        pass_fail(report.gates.tools.passed)
-    );
-
-    let needle_detail = report.gates.needle.error.as_deref().map_or_else(
+    write_gate_row(
+        &mut out,
+        "needle",
+        g.needle.passed,
+        g.needle.error.as_deref(),
         || {
             format!(
                 "ctx={} t1_hit={} t2_hit={} t2_cached={}",
-                report.gates.needle.target_ctx,
-                report.gates.needle.turn1_passkey_found.unwrap_or(false),
-                report.gates.needle.turn2_passkey_found.unwrap_or(false),
-                report.gates.needle.turn2_cached_tokens.unwrap_or(0),
+                g.needle.target_ctx,
+                g.needle.turn1_passkey_found.unwrap_or(false),
+                g.needle.turn2_passkey_found.unwrap_or(false),
+                g.needle.turn2_cached_tokens.unwrap_or(0),
             )
         },
-        |e| format!("error={e}"),
-    );
-    let _ = writeln!(
-        out,
-        "{:<12} {:<6} {needle_detail}",
-        "needle",
-        pass_fail(report.gates.needle.passed)
     );
 
     if let Some(ref mem) = report.memory {
-        let mem_status = if mem.cap_exceeded { "FAIL" } else { "PASS" };
         let _ = writeln!(
             out,
             "{:<12} {:<6} pid={} samples={} drm={:.3} GiB rss={:.3} GiB total={:.3} GiB",
             "memory",
-            mem_status,
+            pass_fail(!mem.cap_exceeded),
             mem.pid,
             mem.samples,
             mem.peak_drm_vram_gib,

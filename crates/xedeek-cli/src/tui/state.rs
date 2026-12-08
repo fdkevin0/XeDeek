@@ -1,7 +1,4 @@
 //! Pure TEA state machine (`AppState::update(TuiEvent) -> Vec<TuiEffect>`) for `xedeek tui`.
-//!
-//! Keeps all UI transitions, sampling/engine parameter lifecycles, slash commands, multi-line
-//! editing, and modal interactions synchronous and offline-testable.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -19,27 +16,19 @@ pub(super) use super::params::{ParamField, SamplingConfig};
 /// Maximum number of in-memory log lines retained for the `L` log overlay.
 pub(super) const MAX_LOG_LINES: usize = 256;
 
-/// Active focus pane inside the TUI layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FocusPane {
-    /// Bottom multi-line chat prompt composer.
     ChatInput,
-    /// Scrollable chat transcript viewport.
     ChatHistory,
-    /// Right collapsible inspector (`[1] Params` / `[2] Models`).
     Inspector,
 }
 
-/// Active tab inside the right collapsible inspector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum InspectorTab {
-    /// `[1] Params`: instant sampling knobs + persisted engine knobs.
     Params,
-    /// `[2] Models`: registered models, switch, set default, pull, unregister.
     Models,
 }
 
-/// Role of a single turn in the chat transcript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ChatRole {
     User,
@@ -47,7 +36,6 @@ pub(super) enum ChatRole {
     System,
 }
 
-/// Performance counters attached to a completed assistant turn.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct TurnStats {
     pub(super) ttft_ms: Option<f64>,
@@ -57,7 +45,6 @@ pub(super) struct TurnStats {
     pub(super) cancelled: bool,
 }
 
-/// One message in the interactive conversation history.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ChatTurn {
     pub(super) role: ChatRole,
@@ -67,7 +54,6 @@ pub(super) struct ChatTurn {
     pub(super) streaming: bool,
 }
 
-/// Registry model entry displayed in `[2] Models`.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ModelRow {
     pub(super) id: String,
@@ -79,7 +65,6 @@ pub(super) struct ModelRow {
     pub(super) arch_label: String,
 }
 
-/// Snapshot refreshed every 1 Hz from daemon UDS / HTTP `/api/metrics`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct TelemetrySnapshot {
     pub(super) connected: bool,
@@ -97,7 +82,6 @@ pub(super) struct TelemetrySnapshot {
     pub(super) default_model: Option<String>,
 }
 
-/// Active modal dialog overlay, if any.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ModalState {
     None,
@@ -109,7 +93,6 @@ pub(super) enum ModalState {
     PullModel {
         repo_id: String,
         alias: String,
-        /// `0` = `repo_id`, `1` = `alias`.
         active_field: usize,
     },
     ConfirmRemove {
@@ -121,7 +104,6 @@ pub(super) enum ModalState {
     Help,
 }
 
-/// Multi-line UTF-8 text input buffer with prompt history.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct InputBuffer {
     text: String,
@@ -150,9 +132,9 @@ impl InputBuffer {
     }
 
     pub(super) fn backspace(&mut self) {
-        if let Some((prev_idx, _)) = self.text[..self.cursor].char_indices().next_back() {
-            self.text.drain(prev_idx..self.cursor);
-            self.cursor = prev_idx;
+        if let Some((prev, _)) = self.text[..self.cursor].char_indices().next_back() {
+            self.text.drain(prev..self.cursor);
+            self.cursor = prev;
             self.history_idx = None;
         }
     }
@@ -165,8 +147,8 @@ impl InputBuffer {
     }
 
     pub(super) fn move_left(&mut self) {
-        if let Some((prev_idx, _)) = self.text[..self.cursor].char_indices().next_back() {
-            self.cursor = prev_idx;
+        if let Some((prev, _)) = self.text[..self.cursor].char_indices().next_back() {
+            self.cursor = prev;
         }
     }
 
@@ -177,9 +159,7 @@ impl InputBuffer {
     }
 
     pub(super) fn move_home(&mut self) {
-        self.cursor = self.text[..self.cursor]
-            .rfind('\n')
-            .map_or(0, |idx| idx + 1);
+        self.cursor = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
     }
 
     pub(super) fn move_end(&mut self) {
@@ -197,8 +177,7 @@ impl InputBuffer {
                 self.draft_stash.clone_from(&self.text);
                 self.history.len() - 1
             }
-            Some(0) => 0,
-            Some(i) => i - 1,
+            Some(i) => i.saturating_sub(1),
         };
         self.history_idx = Some(next_idx);
         self.text.clone_from(&self.history[next_idx]);
@@ -210,15 +189,13 @@ impl InputBuffer {
             return;
         };
         if cur_idx + 1 < self.history.len() {
-            let next_idx = cur_idx + 1;
-            self.history_idx = Some(next_idx);
-            self.text.clone_from(&self.history[next_idx]);
-            self.cursor = self.text.len();
+            self.history_idx = Some(cur_idx + 1);
+            self.text.clone_from(&self.history[cur_idx + 1]);
         } else {
             self.history_idx = None;
             self.text.clone_from(&self.draft_stash);
-            self.cursor = self.text.len();
         }
+        self.cursor = self.text.len();
     }
 
     pub(super) fn submit(&mut self) -> Option<String> {
@@ -239,12 +216,11 @@ impl InputBuffer {
     pub(super) fn cursor_row_and_prefix(&self) -> (usize, &str) {
         let prefix = &self.text[..self.cursor];
         let row = prefix.bytes().filter(|&b| b == b'\n').count();
-        let line_start = prefix.rfind('\n').map_or(0, |idx| idx + 1);
+        let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
         (row, &self.text[line_start..self.cursor])
     }
 }
 
-/// Request payload passed to the async streaming chat effect.
 #[derive(Debug, Clone)]
 pub(super) struct ChatSubmitPayload {
     pub(super) model: String,
@@ -252,7 +228,6 @@ pub(super) struct ChatSubmitPayload {
     pub(super) sampling: SamplingConfig,
 }
 
-/// Outbound side-effects emitted by [`AppState::update`].
 #[derive(Debug, Clone)]
 pub(super) enum TuiEffect {
     SendChat(ChatSubmitPayload),
@@ -282,7 +257,6 @@ pub(super) enum TuiEffect {
     RefreshNow,
 }
 
-/// Inbound events handled by [`AppState::update`].
 #[derive(Debug, Clone)]
 pub(super) enum TuiEvent {
     Key(KeyEvent),
@@ -314,7 +288,6 @@ pub(super) enum TuiEvent {
     LogLine(String),
 }
 
-/// Pure read-only view snapshot projected from [`AppState`] for [`super::view::draw_ui`].
 pub(super) struct ViewSnapshot<'a> {
     pub(super) base_url: &'a str,
     pub(super) focus: FocusPane,
@@ -340,7 +313,6 @@ pub(super) struct ViewSnapshot<'a> {
     pub(super) params: Vec<(ParamField, String, bool)>,
 }
 
-/// Complete pure UI state for `xedeek tui` (all fields encapsulated).
 #[derive(Debug, Clone)]
 pub(super) struct AppState {
     base_url: String,
@@ -411,13 +383,7 @@ impl AppState {
         let model_family = self.current_model_family();
         let params = visible_param_fields(model_family)
             .into_iter()
-            .map(|field| {
-                (
-                    field,
-                    self.format_param_value(field),
-                    self.is_param_dirty(field),
-                )
-            })
+            .map(|f| (f, self.format_param_value(f), self.is_param_dirty(f)))
             .collect();
         ViewSnapshot {
             base_url: &self.base_url,
@@ -452,6 +418,32 @@ impl AppState {
         self.logs.push_back(line);
     }
 
+    fn record_result(
+        &mut self,
+        err_label: &str,
+        log_tag: &str,
+        res: Result<String, String>,
+    ) -> bool {
+        match res {
+            Ok(msg) => {
+                self.push_log(format!("INFO {msg}"));
+                self.status_message = Some(msg);
+                true
+            }
+            Err(err) => {
+                self.status_message = Some(format!("{err_label}: {err}"));
+                self.push_log(format!("ERROR {log_tag}: {err}"));
+                false
+            }
+        }
+    }
+
+    fn active_streaming_turn(&mut self) -> Option<&mut ChatTurn> {
+        self.turns
+            .last_mut()
+            .filter(|t| t.role == ChatRole::Assistant && t.streaming)
+    }
+
     pub(super) fn current_model_id(&self) -> Option<&str> {
         self.telemetry
             .active_model
@@ -474,20 +466,15 @@ impl AppState {
     }
 
     pub(super) fn is_engine_dirty(&self) -> bool {
-        match (&self.saved_spec, &self.editing_spec) {
-            (Some(a), Some(b)) => a != b,
-            _ => false,
-        }
+        matches!((&self.saved_spec, &self.editing_spec), (Some(a), Some(b)) if a != b)
     }
 
     pub(super) fn is_param_dirty(&self, field: ParamField) -> bool {
-        if !field.is_engine() {
-            return false;
-        }
-        match (&self.saved_spec, &self.editing_spec) {
-            (Some(saved), Some(edit)) => is_engine_field_dirty(field, saved, edit),
-            _ => false,
-        }
+        field.is_engine()
+            && matches!(
+                (&self.saved_spec, &self.editing_spec),
+                (Some(s), Some(e)) if is_engine_field_dirty(field, s, e)
+            )
     }
 
     pub(super) fn format_param_value(&self, field: ParamField) -> String {
@@ -497,27 +484,18 @@ impl AppState {
     /// Pure TEA state transition handler.
     pub(super) fn update(&mut self, event: TuiEvent) -> Vec<TuiEffect> {
         match event {
-            TuiEvent::Key(key) => self.handle_key(key),
+            TuiEvent::Key(key) => return self.handle_key(key),
             TuiEvent::Paste(text) => self.handle_paste(&text),
-            TuiEvent::Telemetry { snapshot, models } => {
-                self.apply_telemetry(snapshot, models);
-                Vec::new()
-            }
+            TuiEvent::Telemetry { snapshot, models } => self.apply_telemetry(snapshot, models),
             TuiEvent::StreamReasoning(delta) => {
-                if let Some(last) = self.turns.last_mut() {
-                    if last.role == ChatRole::Assistant && last.streaming {
-                        last.reasoning.push_str(&delta);
-                    }
+                if let Some(last) = self.active_streaming_turn() {
+                    last.reasoning.push_str(&delta);
                 }
-                Vec::new()
             }
             TuiEvent::StreamContent(delta) => {
-                if let Some(last) = self.turns.last_mut() {
-                    if last.role == ChatRole::Assistant && last.streaming {
-                        last.content.push_str(&delta);
-                    }
+                if let Some(last) = self.active_streaming_turn() {
+                    last.content.push_str(&delta);
                 }
-                Vec::new()
             }
             TuiEvent::StreamFinished { stats } => {
                 self.streaming = false;
@@ -528,129 +506,78 @@ impl AppState {
                     self.telemetry.last_ttft_ms = Some(ttft);
                 }
                 let cancelled = stats.cancelled;
-                if let Some(last) = self.turns.last_mut() {
-                    if last.role == ChatRole::Assistant && last.streaming {
-                        last.streaming = false;
-                        last.stats = Some(stats);
-                    }
+                if let Some(last) = self.active_streaming_turn() {
+                    last.streaming = false;
+                    last.stats = Some(stats);
                 }
-                self.status_message = Some(if cancelled {
-                    "Generation cancelled (Esc)".to_owned()
-                } else {
-                    "Turn complete".to_owned()
-                });
-                Vec::new()
+                self.status_message = Some(
+                    if cancelled {
+                        "Generation cancelled (Esc)"
+                    } else {
+                        "Turn complete"
+                    }
+                    .to_owned(),
+                );
             }
             TuiEvent::StreamFailed(err) => {
                 self.streaming = false;
-                if let Some(last) = self.turns.last_mut() {
-                    if last.role == ChatRole::Assistant && last.streaming {
-                        last.streaming = false;
-                        if last.content.is_empty() && last.reasoning.is_empty() {
-                            last.content = format!("[error: {err}]");
-                        }
+                if let Some(last) = self.active_streaming_turn() {
+                    last.streaming = false;
+                    if last.content.is_empty() && last.reasoning.is_empty() {
+                        last.content = format!("[error: {err}]");
                     }
                 }
                 self.status_message = Some(format!("Stream error: {err}"));
                 self.push_log(format!("ERROR stream: {err}"));
-                Vec::new()
             }
             TuiEvent::LoadProgress(msg) => {
                 self.telemetry.loading_message = Some(msg.clone());
                 self.busy_status = Some(msg.clone());
                 self.push_log(format!("LOAD {msg}"));
-                Vec::new()
             }
             TuiEvent::LoadFinished { model_id, result } => {
                 self.telemetry.loading_message = None;
                 self.busy_status = None;
-                match result {
-                    Ok(msg) => {
-                        self.telemetry.active_model = Some(model_id);
-                        self.status_message = Some(msg.clone());
-                        self.push_log(format!("INFO {msg}"));
-                    }
-                    Err(err) => {
-                        self.status_message = Some(format!("Load failed: {err}"));
-                        self.push_log(format!("ERROR load: {err}"));
-                    }
+                if self.record_result("Load failed", "load", result) {
+                    self.telemetry.active_model = Some(model_id);
                 }
-                vec![TuiEffect::RefreshNow]
+                return vec![TuiEffect::RefreshNow];
             }
             TuiEvent::SpecSaved {
                 model_id,
                 spec,
                 result,
             } => {
-                match result {
-                    Ok(msg) => {
-                        if self.saved_spec_model.as_deref() == Some(model_id.as_str()) {
-                            let spec_val = *spec;
-                            self.saved_spec = Some(spec_val.clone());
-                            self.editing_spec = Some(spec_val);
-                        }
-                        self.status_message = Some(msg.clone());
-                        self.push_log(format!("INFO {msg}"));
-                    }
-                    Err(err) => {
-                        self.status_message = Some(format!("Save failed: {err}"));
-                        self.push_log(format!("ERROR save: {err}"));
-                    }
+                if self.record_result("Save failed", "save", result)
+                    && self.saved_spec_model.as_deref() == Some(model_id.as_str())
+                {
+                    let spec_val = *spec;
+                    self.saved_spec = Some(spec_val.clone());
+                    self.editing_spec = Some(spec_val);
                 }
-                vec![TuiEffect::RefreshNow]
+                return vec![TuiEffect::RefreshNow];
             }
             TuiEvent::RegistryActionDone(res) => {
-                match res {
-                    Ok(msg) => {
-                        self.status_message = Some(msg.clone());
-                        self.push_log(format!("INFO {msg}"));
-                    }
-                    Err(err) => {
-                        self.status_message = Some(format!("Registry error: {err}"));
-                        self.push_log(format!("ERROR registry: {err}"));
-                    }
-                }
-                vec![TuiEffect::RefreshNow]
+                self.record_result("Registry error", "registry", res);
+                return vec![TuiEffect::RefreshNow];
             }
             TuiEvent::PullProgress(msg) => {
                 self.busy_status = Some(msg.clone());
                 self.status_message = Some(msg.clone());
                 self.push_log(format!("PULL {msg}"));
-                Vec::new()
             }
             TuiEvent::PullFinished(res) => {
                 self.busy_status = None;
-                match res {
-                    Ok(msg) => {
-                        self.status_message = Some(msg.clone());
-                        self.push_log(format!("INFO {msg}"));
-                    }
-                    Err(err) => {
-                        self.status_message = Some(format!("Pull failed: {err}"));
-                        self.push_log(format!("ERROR pull: {err}"));
-                    }
-                }
-                vec![TuiEffect::RefreshNow]
+                self.record_result("Pull failed", "pull", res);
+                return vec![TuiEffect::RefreshNow];
             }
             TuiEvent::TranscriptSaved(res) => {
-                match res {
-                    Ok(path) => {
-                        let msg = format!("Saved transcript -> {}", path.display());
-                        self.status_message = Some(msg.clone());
-                        self.push_log(format!("INFO {msg}"));
-                    }
-                    Err(err) => {
-                        self.status_message = Some(format!("Save transcript failed: {err}"));
-                        self.push_log(format!("ERROR save transcript: {err}"));
-                    }
-                }
-                Vec::new()
+                let mapped = res.map(|p| format!("Saved transcript -> {}", p.display()));
+                self.record_result("Save transcript failed", "save transcript", mapped);
             }
-            TuiEvent::LogLine(line) => {
-                self.push_log(line);
-                Vec::new()
-            }
+            TuiEvent::LogLine(line) => self.push_log(line),
         }
+        Vec::new()
     }
 
     fn apply_telemetry(&mut self, mut snapshot: TelemetrySnapshot, models: Vec<ModelRow>) {
@@ -659,36 +586,29 @@ impl AppState {
                 .loading_message
                 .clone_from(&self.telemetry.loading_message);
         }
-        if snapshot.live_tok_s.is_none() {
-            snapshot.live_tok_s = self.telemetry.live_tok_s;
-        }
-        if snapshot.last_ttft_ms.is_none() {
-            snapshot.last_ttft_ms = self.telemetry.last_ttft_ms;
-        }
+        snapshot.live_tok_s = snapshot.live_tok_s.or(self.telemetry.live_tok_s);
+        snapshot.last_ttft_ms = snapshot.last_ttft_ms.or(self.telemetry.last_ttft_ms);
         self.telemetry = snapshot;
         self.models = models;
-        if self.models.is_empty() {
-            self.model_selected = 0;
-        } else {
-            self.model_selected = self.model_selected.min(self.models.len() - 1);
-        }
+        self.model_selected = self.model_selected.min(self.models.len().saturating_sub(1));
 
-        let cur_id = self.current_model_id().map(str::to_owned);
-        if let Some(ref model_id) = cur_id {
-            if let Some(row) = self.models.iter().find(|m| m.id == *model_id) {
-                let model_changed = self.saved_spec_model.as_deref() != Some(model_id.as_str());
-                if model_changed || !self.is_engine_dirty() {
-                    self.saved_spec_model = Some(model_id.clone());
+        if let Some(model_id) = self.current_model_id().map(str::to_owned) {
+            if let Some(row) = self.models.iter().find(|m| m.id == model_id) {
+                if self.saved_spec_model.as_deref() != Some(model_id.as_str())
+                    || !self.is_engine_dirty()
+                {
+                    self.saved_spec_model = Some(model_id);
                     self.saved_spec = Some(row.spec.clone());
                     self.editing_spec = Some(row.spec.clone());
                 }
             }
         }
-        let max_param = self.visible_params().len().saturating_sub(1);
-        self.param_selected = self.param_selected.min(max_param);
+        self.param_selected = self
+            .param_selected
+            .min(self.visible_params().len().saturating_sub(1));
     }
 
-    fn handle_paste(&mut self, text: &str) -> Vec<TuiEffect> {
+    fn handle_paste(&mut self, text: &str) {
         match &mut self.modal {
             ModalState::EditParam { value, cursor, .. } => {
                 let cleaned = text.replace(['\r', '\n'], " ");
@@ -713,35 +633,29 @@ impl AppState {
             }
             ModalState::ConfirmRemove { .. } | ModalState::Logs { .. } | ModalState::Help => {}
         }
-        Vec::new()
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Vec<TuiEffect> {
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('c' | 'q'))
-        {
-            self.should_quit = true;
-            return Vec::new();
-        }
-        if self.modal != ModalState::None {
-            return self.handle_modal_key(key);
-        }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
-                KeyCode::Char('p') => {
+                KeyCode::Char('c' | 'q') => {
+                    self.should_quit = true;
+                    return Vec::new();
+                }
+                KeyCode::Char('p') if self.modal == ModalState::None => {
                     self.inspector_open = !self.inspector_open;
                     if !self.inspector_open && self.focus == FocusPane::Inspector {
                         self.focus = FocusPane::ChatInput;
                     }
                     return Vec::new();
                 }
-                KeyCode::Char('m') => {
+                KeyCode::Char('m') if self.modal == ModalState::None => {
                     self.inspector_open = true;
                     self.inspector_tab = InspectorTab::Models;
                     self.focus = FocusPane::Inspector;
                     return Vec::new();
                 }
-                KeyCode::Char('t') => {
+                KeyCode::Char('t') if self.modal == ModalState::None => {
                     self.show_thinking = !self.show_thinking;
                     self.status_message = Some(format!(
                         "Reasoning blocks: {}",
@@ -753,12 +667,15 @@ impl AppState {
                     ));
                     return Vec::new();
                 }
-                KeyCode::Char('l') => {
+                KeyCode::Char('l') if self.modal == ModalState::None => {
                     self.modal = ModalState::Logs { scroll: 0 };
                     return Vec::new();
                 }
                 _ => {}
             }
+        }
+        if self.modal != ModalState::None {
+            return self.handle_modal_key(key);
         }
 
         match key.code {
@@ -767,21 +684,13 @@ impl AppState {
                     self.status_message = Some("Cancelling stream...".to_owned());
                     return vec![TuiEffect::CancelStream];
                 }
-                if self.focus != FocusPane::ChatInput {
-                    self.focus = FocusPane::ChatInput;
-                }
+                self.focus = FocusPane::ChatInput;
                 return Vec::new();
             }
             KeyCode::Tab => {
                 self.focus = match self.focus {
-                    FocusPane::ChatInput => {
-                        if self.inspector_open {
-                            FocusPane::Inspector
-                        } else {
-                            FocusPane::ChatHistory
-                        }
-                    }
-                    FocusPane::Inspector => FocusPane::ChatHistory,
+                    FocusPane::ChatInput if self.inspector_open => FocusPane::Inspector,
+                    FocusPane::ChatInput | FocusPane::Inspector => FocusPane::ChatHistory,
                     FocusPane::ChatHistory => FocusPane::ChatInput,
                 };
                 return Vec::new();
@@ -789,14 +698,8 @@ impl AppState {
             KeyCode::BackTab => {
                 self.focus = match self.focus {
                     FocusPane::ChatInput => FocusPane::ChatHistory,
-                    FocusPane::ChatHistory => {
-                        if self.inspector_open {
-                            FocusPane::Inspector
-                        } else {
-                            FocusPane::ChatInput
-                        }
-                    }
-                    FocusPane::Inspector => FocusPane::ChatInput,
+                    FocusPane::ChatHistory if self.inspector_open => FocusPane::Inspector,
+                    FocusPane::ChatHistory | FocusPane::Inspector => FocusPane::ChatInput,
                 };
                 return Vec::new();
             }
@@ -813,7 +716,10 @@ impl AppState {
 
         match self.focus {
             FocusPane::ChatInput => self.handle_chat_input_key(key),
-            FocusPane::ChatHistory => self.handle_chat_history_key(key),
+            FocusPane::ChatHistory => {
+                self.handle_chat_history_key(key);
+                Vec::new()
+            }
             FocusPane::Inspector => self.handle_inspector_key(key),
         }
     }
@@ -826,50 +732,25 @@ impl AppState {
                     .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
             {
                 self.input.insert_char('\n');
-                Vec::new()
             }
-            KeyCode::Enter => self.submit_input(),
-            KeyCode::Backspace => {
-                self.input.backspace();
-                Vec::new()
-            }
-            KeyCode::Delete => {
-                self.input.delete();
-                Vec::new()
-            }
-            KeyCode::Left => {
-                self.input.move_left();
-                Vec::new()
-            }
-            KeyCode::Right => {
-                self.input.move_right();
-                Vec::new()
-            }
-            KeyCode::Home => {
-                self.input.move_home();
-                Vec::new()
-            }
-            KeyCode::End => {
-                self.input.move_end();
-                Vec::new()
-            }
-            KeyCode::Up => {
-                self.input.history_prev();
-                Vec::new()
-            }
-            KeyCode::Down => {
-                self.input.history_next();
-                Vec::new()
-            }
+            KeyCode::Enter => return self.submit_input(),
+            KeyCode::Backspace => self.input.backspace(),
+            KeyCode::Delete => self.input.delete(),
+            KeyCode::Left => self.input.move_left(),
+            KeyCode::Right => self.input.move_right(),
+            KeyCode::Home => self.input.move_home(),
+            KeyCode::End => self.input.move_end(),
+            KeyCode::Up => self.input.history_prev(),
+            KeyCode::Down => self.input.history_next(),
             KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.input.insert_char(ch);
-                Vec::new()
             }
-            _ => Vec::new(),
+            _ => {}
         }
+        Vec::new()
     }
 
-    fn handle_chat_history_key(&mut self, key: KeyEvent) -> Vec<TuiEffect> {
+    fn handle_chat_history_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => self.scroll_up(1),
             KeyCode::Down | KeyCode::Char('j') => self.scroll_down(1),
@@ -886,7 +767,6 @@ impl AppState {
             KeyCode::Char('?') => self.modal = ModalState::Help,
             _ => {}
         }
-        Vec::new()
     }
 
     fn handle_inspector_key(&mut self, key: KeyEvent) -> Vec<TuiEffect> {
@@ -913,7 +793,6 @@ impl AppState {
             }
             _ => {}
         }
-
         match self.inspector_tab {
             InspectorTab::Params => self.handle_params_tab_key(key),
             InspectorTab::Models => self.handle_models_tab_key(key),
@@ -926,18 +805,16 @@ impl AppState {
             return Vec::new();
         }
         let max_idx = fields.len() - 1;
+        let field = fields[self.param_selected.min(max_idx)];
         let family = self.current_model_family();
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.param_selected = self.param_selected.saturating_sub(1);
-                Vec::new()
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 self.param_selected = (self.param_selected + 1).min(max_idx);
-                Vec::new()
             }
             KeyCode::Left | KeyCode::Char('-') => {
-                let field = fields[self.param_selected.min(max_idx)];
                 step_param_value(
                     field,
                     -1,
@@ -945,10 +822,8 @@ impl AppState {
                     &mut self.sampling,
                     self.editing_spec.as_mut(),
                 );
-                Vec::new()
             }
             KeyCode::Right | KeyCode::Char('+' | '=') => {
-                let field = fields[self.param_selected.min(max_idx)];
                 step_param_value(
                     field,
                     1,
@@ -956,59 +831,52 @@ impl AppState {
                     &mut self.sampling,
                     self.editing_spec.as_mut(),
                 );
-                Vec::new()
             }
             KeyCode::Enter => {
-                let field = fields[self.param_selected.min(max_idx)];
                 if field.is_engine() && self.editing_spec.is_none() {
                     self.status_message = Some(
                         "No local registered model spec to edit (select a model in [2] Models)"
                             .to_owned(),
                     );
-                    return Vec::new();
+                } else {
+                    let value =
+                        raw_param_edit_value(field, &self.sampling, self.editing_spec.as_ref());
+                    let cursor = value.len();
+                    self.modal = ModalState::EditParam {
+                        field,
+                        value,
+                        cursor,
+                    };
                 }
-                let value = raw_param_edit_value(field, &self.sampling, self.editing_spec.as_ref());
-                let cursor = value.len();
-                self.modal = ModalState::EditParam {
-                    field,
-                    value,
-                    cursor,
-                };
-                Vec::new()
             }
-            KeyCode::Char('s') => self.emit_save_spec(false),
-            KeyCode::Char('r') => self.emit_save_spec(true),
-            _ => Vec::new(),
+            KeyCode::Char('s') => return self.emit_save_spec(false),
+            KeyCode::Char('r') => return self.emit_save_spec(true),
+            _ => {}
         }
+        Vec::new()
     }
 
     fn handle_models_tab_key(&mut self, key: KeyEvent) -> Vec<TuiEffect> {
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.model_selected = self.model_selected.saturating_sub(1);
-                Vec::new()
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if !self.models.is_empty() {
-                    self.model_selected = (self.model_selected + 1).min(self.models.len() - 1);
-                }
-                Vec::new()
+            KeyCode::Down | KeyCode::Char('j') if !self.models.is_empty() => {
+                self.model_selected = (self.model_selected + 1).min(self.models.len() - 1);
             }
             KeyCode::Enter => {
-                let Some(row) = self.models.get(self.model_selected) else {
-                    return Vec::new();
-                };
-                let model_id = row.id.clone();
-                self.status_message = Some(format!("Switching to '{model_id}'..."));
-                vec![TuiEffect::SwitchModel { model_id }]
+                if let Some(row) = self.models.get(self.model_selected) {
+                    let model_id = row.id.clone();
+                    self.status_message = Some(format!("Switching to '{model_id}'..."));
+                    return vec![TuiEffect::SwitchModel { model_id }];
+                }
             }
             KeyCode::Char('d') => {
-                let Some(row) = self.models.get(self.model_selected) else {
-                    return Vec::new();
-                };
-                vec![TuiEffect::SetDefaultModel {
-                    model_id: row.id.clone(),
-                }]
+                if let Some(row) = self.models.get(self.model_selected) {
+                    return vec![TuiEffect::SetDefaultModel {
+                        model_id: row.id.clone(),
+                    }];
+                }
             }
             KeyCode::Char('p') => {
                 self.modal = ModalState::PullModel {
@@ -1016,198 +884,138 @@ impl AppState {
                     alias: String::new(),
                     active_field: 0,
                 };
-                Vec::new()
             }
             KeyCode::Char('x') => {
-                let Some(row) = self.models.get(self.model_selected) else {
-                    return Vec::new();
-                };
-                self.modal = ModalState::ConfirmRemove {
-                    model_id: row.id.clone(),
-                };
-                Vec::new()
+                if let Some(row) = self.models.get(self.model_selected) {
+                    self.modal = ModalState::ConfirmRemove {
+                        model_id: row.id.clone(),
+                    };
+                }
             }
-            _ => Vec::new(),
+            _ => {}
         }
+        Vec::new()
     }
 
     fn handle_modal_key(&mut self, key: KeyEvent) -> Vec<TuiEffect> {
-        let modal = self.modal.clone();
-        match modal {
-            ModalState::None => Vec::new(),
+        let mut close_modal = false;
+        let mut effects = Vec::new();
+        match &mut self.modal {
+            ModalState::None => {}
             ModalState::Help => {
                 if matches!(
                     key.code,
                     KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | '?')
                 ) {
-                    self.modal = ModalState::None;
+                    close_modal = true;
                 }
-                Vec::new()
             }
-            ModalState::Logs { scroll } => {
-                match key.code {
-                    KeyCode::Esc | KeyCode::Char('q' | 'L') => self.modal = ModalState::None,
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        self.modal = ModalState::Logs {
-                            scroll: scroll.saturating_add(1),
-                        };
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        self.modal = ModalState::Logs {
-                            scroll: scroll.saturating_sub(1),
-                        };
-                    }
-                    _ => {}
-                }
-                Vec::new()
-            }
+            ModalState::Logs { scroll } => match key.code {
+                KeyCode::Esc | KeyCode::Char('q' | 'L') => close_modal = true,
+                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_add(1),
+                KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_sub(1),
+                _ => {}
+            },
             ModalState::ConfirmRemove { model_id } => match key.code {
                 KeyCode::Char('y' | 'Y') => {
-                    self.modal = ModalState::None;
-                    vec![TuiEffect::UnregisterModel { model_id }]
+                    effects.push(TuiEffect::UnregisterModel {
+                        model_id: model_id.clone(),
+                    });
+                    close_modal = true;
                 }
                 KeyCode::Char('n' | 'N') | KeyCode::Esc => {
-                    self.modal = ModalState::None;
                     self.status_message = Some("Cancelled unregister".to_owned());
-                    Vec::new()
+                    close_modal = true;
                 }
-                _ => Vec::new(),
+                _ => {}
             },
             ModalState::EditParam {
                 field,
-                mut value,
-                mut cursor,
+                value,
+                cursor,
             } => match key.code {
-                KeyCode::Esc => {
-                    self.modal = ModalState::None;
-                    Vec::new()
-                }
+                KeyCode::Esc => close_modal = true,
                 KeyCode::Enter => {
-                    match apply_param_text(
-                        field,
-                        &value,
-                        &mut self.sampling,
-                        self.editing_spec.as_mut(),
-                    ) {
+                    let f = *field;
+                    match apply_param_text(f, value, &mut self.sampling, self.editing_spec.as_mut())
+                    {
                         Ok(()) => {
-                            self.modal = ModalState::None;
+                            close_modal = true;
                             self.status_message = Some(format!(
                                 "Updated {} = {}",
-                                field.label(),
-                                self.format_param_value(field)
+                                f.label(),
+                                format_param_display(f, &self.sampling, self.editing_spec.as_ref())
                             ));
                         }
                         Err(msg) => self.status_message = Some(msg),
                     }
-                    Vec::new()
                 }
                 KeyCode::Backspace => {
-                    if let Some((prev, _)) = value[..cursor].char_indices().next_back() {
-                        value.drain(prev..cursor);
-                        cursor = prev;
+                    if let Some((prev, _)) = value[..*cursor].char_indices().next_back() {
+                        value.drain(prev..*cursor);
+                        *cursor = prev;
                     }
-                    self.modal = ModalState::EditParam {
-                        field,
-                        value,
-                        cursor,
-                    };
-                    Vec::new()
                 }
                 KeyCode::Left => {
-                    if let Some((prev, _)) = value[..cursor].char_indices().next_back() {
-                        cursor = prev;
+                    if let Some((prev, _)) = value[..*cursor].char_indices().next_back() {
+                        *cursor = prev;
                     }
-                    self.modal = ModalState::EditParam {
-                        field,
-                        value,
-                        cursor,
-                    };
-                    Vec::new()
                 }
                 KeyCode::Right => {
-                    if let Some(ch) = value[cursor..].chars().next() {
-                        cursor += ch.len_utf8();
+                    if let Some(ch) = value[*cursor..].chars().next() {
+                        *cursor += ch.len_utf8();
                     }
-                    self.modal = ModalState::EditParam {
-                        field,
-                        value,
-                        cursor,
-                    };
-                    Vec::new()
                 }
                 KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    value.insert(cursor, ch);
-                    cursor += ch.len_utf8();
-                    self.modal = ModalState::EditParam {
-                        field,
-                        value,
-                        cursor,
-                    };
-                    Vec::new()
+                    value.insert(*cursor, ch);
+                    *cursor += ch.len_utf8();
                 }
-                _ => Vec::new(),
+                _ => {}
             },
             ModalState::PullModel {
-                mut repo_id,
-                mut alias,
-                mut active_field,
+                repo_id,
+                alias,
+                active_field,
             } => match key.code {
-                KeyCode::Esc => {
-                    self.modal = ModalState::None;
-                    Vec::new()
-                }
+                KeyCode::Esc => close_modal = true,
                 KeyCode::Tab | KeyCode::Up | KeyCode::Down => {
-                    active_field = usize::from(active_field == 0);
-                    self.modal = ModalState::PullModel {
-                        repo_id,
-                        alias,
-                        active_field,
-                    };
-                    Vec::new()
+                    *active_field = usize::from(*active_field == 0);
                 }
                 KeyCode::Enter => {
                     let repo = repo_id.trim().to_owned();
                     if repo.is_empty() {
                         self.status_message = Some("Enter a HuggingFace repo_id first".to_owned());
-                        return Vec::new();
+                    } else {
+                        let opt_alias = (!alias.trim().is_empty()).then(|| alias.trim().to_owned());
+                        self.busy_status = Some(format!("Pulling {repo}..."));
+                        effects.push(TuiEffect::PullModel {
+                            repo_id: repo,
+                            alias: opt_alias,
+                        });
+                        close_modal = true;
                     }
-                    let opt_alias = (!alias.trim().is_empty()).then(|| alias.trim().to_owned());
-                    self.modal = ModalState::None;
-                    self.busy_status = Some(format!("Pulling {repo}..."));
-                    vec![TuiEffect::PullModel {
-                        repo_id: repo,
-                        alias: opt_alias,
-                    }]
                 }
                 KeyCode::Backspace => {
-                    if active_field == 0 {
+                    if *active_field == 0 {
                         repo_id.pop();
                     } else {
                         alias.pop();
                     }
-                    self.modal = ModalState::PullModel {
-                        repo_id,
-                        alias,
-                        active_field,
-                    };
-                    Vec::new()
                 }
                 KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    if active_field == 0 {
+                    if *active_field == 0 {
                         repo_id.push(ch);
                     } else {
                         alias.push(ch);
                     }
-                    self.modal = ModalState::PullModel {
-                        repo_id,
-                        alias,
-                        active_field,
-                    };
-                    Vec::new()
                 }
-                _ => Vec::new(),
+                _ => {}
             },
         }
+        if close_modal {
+            self.modal = ModalState::None;
+        }
+        effects
     }
 
     fn submit_input(&mut self) -> Vec<TuiEffect> {
@@ -1264,107 +1072,58 @@ impl AppState {
         let arg = parts.next().map_or("", str::trim);
 
         match cmd {
-            "/help" => {
-                self.modal = ModalState::Help;
-                Vec::new()
+            "/help" => self.modal = ModalState::Help,
+            "/logs" => self.modal = ModalState::Logs { scroll: 0 },
+            "/clear" if self.streaming => {
+                self.status_message = Some("Cancel active stream (Esc) before /clear".to_owned());
             }
             "/clear" => {
-                if self.streaming {
-                    self.status_message =
-                        Some("Cancel active stream (Esc) before /clear".to_owned());
-                } else {
-                    self.turns.clear();
-                    self.scroll_offset = 0;
-                    self.auto_scroll = true;
-                    self.status_message = Some("Cleared conversation".to_owned());
-                }
-                Vec::new()
+                self.turns.clear();
+                self.scroll_offset = 0;
+                self.auto_scroll = true;
+                self.status_message = Some("Cleared conversation".to_owned());
             }
-            "/logs" => {
-                self.modal = ModalState::Logs { scroll: 0 };
-                Vec::new()
+            "/model" if !arg.is_empty() => {
+                self.status_message = Some(format!("Switching to '{arg}'..."));
+                return vec![TuiEffect::SwitchModel {
+                    model_id: arg.to_owned(),
+                }];
             }
-            "/model" => {
-                if arg.is_empty() {
-                    self.status_message = Some("Usage: /model <name>".to_owned());
-                    Vec::new()
-                } else {
-                    self.status_message = Some(format!("Switching to '{arg}'..."));
-                    vec![TuiEffect::SwitchModel {
-                        model_id: arg.to_owned(),
-                    }]
-                }
+            "/model" => self.status_message = Some("Usage: /model <name>".to_owned()),
+            "/temp" | "/top_p" | "/max_tokens" | "/think" => {
+                let (field, usage) = match cmd {
+                    "/temp" => (ParamField::Temperature, "Usage: /temp <float >= 0.0>"),
+                    "/top_p" => (ParamField::TopP, "Usage: /top_p <(0.0, 1.0]>"),
+                    "/max_tokens" => (ParamField::MaxTokens, "Usage: /max_tokens <int >= 1>"),
+                    _ => (ParamField::EnableThinking, "Usage: /think on|off"),
+                };
+                self.status_message = Some(
+                    match apply_param_text(field, arg, &mut self.sampling, None) {
+                        Ok(()) => format!("{} = {}", field.label(), self.format_param_value(field)),
+                        Err(_) => usage.to_owned(),
+                    },
+                );
             }
-            "/temp" => match arg.parse::<f64>() {
-                Ok(v) if v.is_finite() && v >= 0.0 => {
-                    self.sampling.temperature = v;
-                    self.status_message = Some(format!("temperature = {v:.2}"));
-                    Vec::new()
-                }
-                _ => {
-                    self.status_message = Some("Usage: /temp <float >= 0.0>".to_owned());
-                    Vec::new()
-                }
-            },
-            "/top_p" => match arg.parse::<f64>() {
-                Ok(v) if v.is_finite() && v > 0.0 && v <= 1.0 => {
-                    self.sampling.top_p = v;
-                    self.status_message = Some(format!("top_p = {v:.2}"));
-                    Vec::new()
-                }
-                _ => {
-                    self.status_message = Some("Usage: /top_p <(0.0, 1.0]>".to_owned());
-                    Vec::new()
-                }
-            },
-            "/max_tokens" => match arg.parse::<usize>() {
-                Ok(n) if n >= 1 => {
-                    self.sampling.max_tokens = n;
-                    self.status_message = Some(format!("max_tokens = {n}"));
-                    Vec::new()
-                }
-                _ => {
-                    self.status_message = Some("Usage: /max_tokens <int >= 1>".to_owned());
-                    Vec::new()
-                }
-            },
-            "/think" => match arg.to_ascii_lowercase().as_str() {
-                "on" | "true" | "1" => {
-                    self.sampling.enable_thinking = true;
-                    self.status_message = Some("enable_thinking = on".to_owned());
-                    Vec::new()
-                }
-                "off" | "false" | "0" => {
-                    self.sampling.enable_thinking = false;
-                    self.status_message = Some("enable_thinking = off".to_owned());
-                    Vec::new()
-                }
-                _ => {
-                    self.status_message = Some("Usage: /think on|off".to_owned());
-                    Vec::new()
-                }
-            },
             "/save" => {
                 let path = (!arg.is_empty()).then(|| PathBuf::from(arg));
-                let markdown = self.export_transcript_markdown();
-                vec![TuiEffect::SaveTranscript { path, markdown }]
+                return vec![TuiEffect::SaveTranscript {
+                    path,
+                    markdown: self.export_transcript_markdown(),
+                }];
             }
             "/reload" => {
                 if self.is_engine_dirty() {
-                    self.emit_save_spec(true)
-                } else if let Some(model_id) = self.current_model_id().map(str::to_owned) {
-                    self.status_message = Some(format!("Reloading '{model_id}'..."));
-                    vec![TuiEffect::SwitchModel { model_id }]
-                } else {
-                    self.status_message = Some("No active model to reload".to_owned());
-                    Vec::new()
+                    return self.emit_save_spec(true);
                 }
+                if let Some(model_id) = self.current_model_id().map(str::to_owned) {
+                    self.status_message = Some(format!("Reloading '{model_id}'..."));
+                    return vec![TuiEffect::SwitchModel { model_id }];
+                }
+                self.status_message = Some("No active model to reload".to_owned());
             }
-            _ => {
-                self.status_message = Some(format!("Unknown command '{cmd}' — try /help"));
-                Vec::new()
-            }
+            _ => self.status_message = Some(format!("Unknown command '{cmd}' — try /help")),
         }
+        Vec::new()
     }
 
     fn emit_save_spec(&mut self, reload: bool) -> Vec<TuiEffect> {
@@ -1414,9 +1173,7 @@ impl AppState {
             self.scroll_offset = max_scroll;
         } else {
             self.scroll_offset = self.scroll_offset.min(max_scroll);
-            if self.scroll_offset == max_scroll {
-                self.auto_scroll = true;
-            }
+            self.auto_scroll = self.scroll_offset == max_scroll;
         }
     }
 
@@ -1432,12 +1189,9 @@ impl AppState {
             };
             let _ = write!(out, "## {role}\n\n");
             if !turn.reasoning.trim().is_empty() {
-                out.push_str("<think>\n");
-                out.push_str(turn.reasoning.trim());
-                out.push_str("\n</think>\n\n");
+                let _ = write!(out, "<think>\n{}\n</think>\n\n", turn.reasoning.trim());
             }
-            out.push_str(turn.content.trim());
-            out.push_str("\n\n");
+            let _ = write!(out, "{}\n\n", turn.content.trim());
         }
         out
     }
@@ -1475,30 +1229,27 @@ mod tests {
         let mut app = AppState::new("http://127.0.0.1:8080".to_owned(), None);
         let mut spec = ModelSpec::new("qwen4-35b-a3b");
         spec.max_ctx = Some(16_384);
-        let model_row = ModelRow {
-            id: "qwen4-35b-a3b".to_owned(),
-            spec,
-            active: true,
-            is_default: true,
-            local_ready: true,
-            family: Some(ModelFamily::FlashNextMoe),
-            arch_label: "flash-next-moe (40L)".to_owned(),
-        };
-        let snap = TelemetrySnapshot {
-            connected: true,
-            daemon_state: "ready".to_owned(),
-            active_model: Some("qwen4-35b-a3b".to_owned()),
-            ..TelemetrySnapshot::default()
-        };
         let _ = app.update(TuiEvent::Telemetry {
-            snapshot: snap,
-            models: vec![model_row],
+            snapshot: TelemetrySnapshot {
+                connected: true,
+                daemon_state: "ready".to_owned(),
+                active_model: Some("qwen4-35b-a3b".to_owned()),
+                ..TelemetrySnapshot::default()
+            },
+            models: vec![ModelRow {
+                id: "qwen4-35b-a3b".to_owned(),
+                spec,
+                active: true,
+                is_default: true,
+                local_ready: true,
+                family: Some(ModelFamily::FlashNextMoe),
+                arch_label: "flash-next-moe (40L)".to_owned(),
+            }],
         });
         assert!(!app.is_engine_dirty());
 
         let _ = app.update(TuiEvent::Paste("/temp 0.25".to_owned()));
-        let effects = app.update(key(KeyCode::Enter));
-        assert!(effects.is_empty());
+        assert!(app.update(key(KeyCode::Enter)).is_empty());
         assert!((app.sampling.temperature - 0.25).abs() < 1e-9);
 
         let _ = app.update(TuiEvent::Paste("/think off".to_owned()));
@@ -1512,15 +1263,12 @@ mod tests {
         assert!(app.is_param_dirty(ParamField::MaxCtx));
         assert!(app.is_engine_dirty());
 
-        let save_effects = app.update(key(KeyCode::Char('s')));
         assert!(matches!(
-            save_effects.as_slice(),
+            app.update(key(KeyCode::Char('s'))).as_slice(),
             [TuiEffect::SaveModelSpec { reload: false, .. }]
         ));
-
-        let reload_effects = app.update(key(KeyCode::Char('r')));
         assert!(matches!(
-            reload_effects.as_slice(),
+            app.update(key(KeyCode::Char('r'))).as_slice(),
             [TuiEffect::SaveModelSpec { reload: true, .. }]
         ));
     }
@@ -1528,26 +1276,24 @@ mod tests {
     #[test]
     fn tea_models_tab_switch_confirm_remove_scroll_lock_and_esc_cancel() {
         let mut app = AppState::new("http://127.0.0.1:8080".to_owned(), None);
-        let model_row = ModelRow {
-            id: "qwen3-8b".to_owned(),
-            spec: ModelSpec::new("qwen3-8b"),
-            active: false,
-            is_default: false,
-            local_ready: true,
-            family: Some(ModelFamily::Qwen3Dense),
-            arch_label: "qwen3-dense (36L)".to_owned(),
-        };
         let _ = app.update(TuiEvent::Telemetry {
             snapshot: TelemetrySnapshot::default(),
-            models: vec![model_row],
+            models: vec![ModelRow {
+                id: "qwen3-8b".to_owned(),
+                spec: ModelSpec::new("qwen3-8b"),
+                active: false,
+                is_default: false,
+                local_ready: true,
+                family: Some(ModelFamily::Qwen3Dense),
+                arch_label: "qwen3-dense (36L)".to_owned(),
+            }],
         });
 
         let _ = app.update(ctrl_key('m'));
         assert_eq!(app.focus, FocusPane::Inspector);
         assert_eq!(app.inspector_tab, InspectorTab::Models);
-        let switch_eff = app.update(key(KeyCode::Enter));
         assert!(matches!(
-            switch_eff.as_slice(),
+            app.update(key(KeyCode::Enter)).as_slice(),
             [TuiEffect::SwitchModel { model_id }] if model_id == "qwen3-8b"
         ));
 
@@ -1558,14 +1304,12 @@ mod tests {
                 model_id: "qwen3-8b".to_owned()
             }
         );
-        let cancel_eff = app.update(key(KeyCode::Char('n')));
-        assert!(cancel_eff.is_empty());
+        assert!(app.update(key(KeyCode::Char('n'))).is_empty());
         assert_eq!(app.modal, ModalState::None);
 
         let _ = app.update(key(KeyCode::Char('x')));
-        let confirm_eff = app.update(key(KeyCode::Char('y')));
         assert!(matches!(
-            confirm_eff.as_slice(),
+            app.update(key(KeyCode::Char('y'))).as_slice(),
             [TuiEffect::UnregisterModel { model_id }] if model_id == "qwen3-8b"
         ));
 
@@ -1581,10 +1325,14 @@ mod tests {
 
         app.focus = FocusPane::ChatInput;
         let _ = app.update(TuiEvent::Paste("你好 world".to_owned()));
-        let send_eff = app.update(key(KeyCode::Enter));
+        assert!(matches!(
+            app.update(key(KeyCode::Enter)).as_slice(),
+            [TuiEffect::SendChat(_)]
+        ));
         assert!(app.streaming);
-        assert!(matches!(send_eff.as_slice(), [TuiEffect::SendChat(_)]));
-        let esc_eff = app.update(key(KeyCode::Esc));
-        assert!(matches!(esc_eff.as_slice(), [TuiEffect::CancelStream]));
+        assert!(matches!(
+            app.update(key(KeyCode::Esc)).as_slice(),
+            [TuiEffect::CancelStream]
+        ));
     }
 }

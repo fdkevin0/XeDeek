@@ -1,7 +1,4 @@
-//! Async HTTP/UDS & atomic local registry bridge for `xedeek tui`.
-//!
-//! Executes [`TuiEffect`] side effects off the render loop and forwards [`TuiEvent`] updates
-//! back over an unbounded channel.
+//! Async HTTP/UDS & atomic local registry bridge for `xedeek tui`, built on [`HttpDaemonClient`].
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -9,9 +6,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
-use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
-use hyper::{header, Request, Uri};
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::timeout;
@@ -22,11 +16,10 @@ use xedeek_server::LoadRequest;
 
 use crate::cli::PullArgs;
 use crate::client::{
-    collect_limited_body, format_connect_addr, send_tcp_http1, DaemonControlClient, SseAccumulator,
-    SseDelta, MAX_HTTP_RESPONSE_BYTES,
+    collect_limited_body, read_sse_stream, DaemonControlClient, HttpDaemonClient, SseDelta,
+    MAX_HTTP_RESPONSE_BYTES,
 };
 use crate::pull::run_pull_with_progress;
-use crate::qualify::normalize_base_url;
 
 use super::state::{ChatRole, ChatSubmitPayload, ModelRow, TelemetrySnapshot, TuiEvent, TurnStats};
 
@@ -36,9 +29,7 @@ type FamilyCache = Arc<Mutex<HashMap<PathBuf, (Option<ModelFamily>, String)>>>;
 #[derive(Debug, Clone)]
 pub(super) struct TuiClient {
     pub(super) base_url: String,
-    connect_addr: String,
-    host_header: String,
-    base_path: String,
+    http: HttpDaemonClient,
     socket_path: PathBuf,
     xdg: XdgPaths,
     family_cache: FamilyCache,
@@ -52,58 +43,18 @@ impl TuiClient {
             .with_context(|| format!("failed to load {}", cfg_path.display()))?;
         let socket_path = daemon_cfg.effective_socket_path(xdg);
         let default_url = daemon_cfg.endpoint_url();
-        let raw_url = base_url_override.unwrap_or(&default_url);
-        let normalized = normalize_base_url(raw_url);
-        let uri: Uri = normalized
-            .parse()
-            .with_context(|| format!("invalid --base-url '{raw_url}'"))?;
-        let scheme = uri.scheme_str().unwrap_or("http");
-        if scheme != "http" {
-            bail!("unsupported URL scheme '{scheme}' in '{raw_url}' (only http:// is supported)");
-        }
-        let host = uri
-            .host()
-            .ok_or_else(|| anyhow::anyhow!("base URL '{raw_url}' is missing a host"))?;
-        let port = uri.port_u16().unwrap_or(80);
-        let connect_addr = format_connect_addr(host, port);
-        let base_path = uri.path().trim_end_matches('/').to_owned();
-        let host_header = if port == 80 {
-            host.to_owned()
-        } else {
-            format_connect_addr(host, port)
-        };
+        let http = HttpDaemonClient::new(
+            base_url_override.unwrap_or(&default_url),
+            Duration::from_millis(800),
+            None,
+        )?;
         Ok(Self {
-            base_url: normalized,
-            connect_addr,
-            host_header,
-            base_path,
+            base_url: http.base_url().to_owned(),
+            http,
             socket_path,
             xdg: xdg.clone(),
             family_cache: Arc::new(Mutex::new(HashMap::new())),
         })
-    }
-
-    fn root_path(&self, suffix: &str) -> String {
-        let root = self
-            .base_path
-            .strip_suffix("/v1")
-            .unwrap_or(&self.base_path)
-            .trim_end_matches('/');
-        if root.is_empty() {
-            suffix.to_owned()
-        } else {
-            format!("{root}{suffix}")
-        }
-    }
-
-    fn v1_path(&self, suffix: &str) -> String {
-        if self.base_path.ends_with("/v1") {
-            format!("{}{suffix}", self.base_path)
-        } else if self.base_path.is_empty() {
-            format!("/v1{suffix}")
-        } else {
-            format!("{}/v1{suffix}", self.base_path)
-        }
     }
 
     /// Queries daemon UDS status + HTTP `/api/metrics` + local `models.json` registry.
@@ -126,7 +77,7 @@ impl TuiClient {
             snap.max_batch_size = st.max_batch_size;
         }
 
-        if let Ok(metrics) = self.fetch_api_metrics().await {
+        if let Ok(metrics) = self.http.fetch_api_metrics().await {
             snap.connected = true;
             if snap.daemon_state.is_empty() {
                 if let Some(s) = metrics.pointer("/daemon/state").and_then(Value::as_str) {
@@ -136,12 +87,8 @@ impl TuiClient {
             if snap.active_model.is_none() {
                 snap.active_model = metrics
                     .pointer("/daemon/active_model")
+                    .or_else(|| metrics.pointer("/runtime/model_name"))
                     .and_then(Value::as_str)
-                    .or_else(|| {
-                        metrics
-                            .pointer("/runtime/model_name")
-                            .and_then(Value::as_str)
-                    })
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
             }
@@ -157,44 +104,32 @@ impl TuiClient {
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
             }
-            if let Some(live) = metrics
+            snap.live_tok_s = metrics
                 .pointer("/active/live_tok_s")
                 .and_then(Value::as_f64)
-                .filter(|&v| v.is_finite() && v > 0.0)
-            {
-                snap.live_tok_s = Some(live);
-            }
-            if let Some(ttft) = metrics
+                .filter(|&v| v.is_finite() && v > 0.0);
+            snap.last_ttft_ms = metrics
                 .pointer("/slo/ttft_ms/p50")
                 .and_then(Value::as_f64)
-                .filter(|&v| v.is_finite() && v > 0.0)
-            {
-                snap.last_ttft_ms = Some(ttft);
-            }
+                .filter(|&v| v.is_finite() && v > 0.0);
         }
 
         let daemon_path = self.xdg.daemon_config_path();
-        let daemon_cfg = match DaemonConfig::load_or_default(&daemon_path) {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                let msg = format!("warning: failed to load {}: {err}", daemon_path.display());
-                tracing::warn!("{msg}");
-                warnings.push(msg);
-                DaemonConfig::default()
-            }
-        };
+        let daemon_cfg = DaemonConfig::load_or_default(&daemon_path).unwrap_or_else(|err| {
+            let msg = format!("warning: failed to load {}: {err}", daemon_path.display());
+            tracing::warn!("{msg}");
+            warnings.push(msg);
+            DaemonConfig::default()
+        });
         snap.default_model.clone_from(&daemon_cfg.default_model);
         let models_dir = daemon_cfg.effective_models_dir(&self.xdg);
         let registry_path = self.xdg.models_registry_path();
-        let registry = match ModelRegistry::load_or_empty(&registry_path) {
-            Ok(reg) => reg,
-            Err(err) => {
-                let msg = format!("warning: failed to load {}: {err}", registry_path.display());
-                tracing::warn!("{msg}");
-                warnings.push(msg);
-                ModelRegistry::new()
-            }
-        };
+        let registry = ModelRegistry::load_or_empty(&registry_path).unwrap_or_else(|err| {
+            let msg = format!("warning: failed to load {}: {err}", registry_path.display());
+            tracing::warn!("{msg}");
+            warnings.push(msg);
+            ModelRegistry::new()
+        });
 
         let models: Vec<ModelRow> = registry
             .iter()
@@ -217,7 +152,6 @@ impl TuiClient {
                 }
             })
             .collect();
-
         (snap, models, warnings)
     }
 
@@ -242,32 +176,6 @@ impl TuiClient {
         inspected
     }
 
-    async fn fetch_api_metrics(&self) -> Result<Value> {
-        let path = self.root_path("/api/metrics");
-        let req = Request::builder()
-            .method("GET")
-            .uri(format!("http://{}{path}", self.host_header))
-            .header(header::HOST, &self.host_header)
-            .body(Full::new(Bytes::new()))
-            .context("failed to build /api/metrics request")?;
-        let (resp, _conn) = timeout(
-            Duration::from_millis(800),
-            send_tcp_http1(&self.connect_addr, req),
-        )
-        .await
-        .context("/api/metrics timed out")??;
-        if !resp.status().is_success() {
-            bail!("HTTP {}", resp.status().as_u16());
-        }
-        let raw = collect_limited_body(
-            resp.into_body(),
-            MAX_HTTP_RESPONSE_BYTES,
-            "/api/metrics response",
-        )
-        .await?;
-        serde_json::from_slice(&raw).context("failed to parse /api/metrics JSON")
-    }
-
     /// Streams `/v1/chat/completions` SSE tokens into `tx` with immediate `cancel` support.
     pub(super) async fn stream_chat(
         &self,
@@ -275,8 +183,7 @@ impl TuiClient {
         cancel: CancellationToken,
         tx: UnboundedSender<TuiEvent>,
     ) {
-        let res = self.stream_chat_inner(payload, cancel, &tx).await;
-        if let Err(err) = res {
+        if let Err(err) = self.stream_chat_inner(payload, cancel, &tx).await {
             let _ = tx.send(TuiEvent::StreamFailed(err.to_string()));
         }
     }
@@ -287,7 +194,7 @@ impl TuiClient {
         cancel: CancellationToken,
         tx: &UnboundedSender<TuiEvent>,
     ) -> Result<()> {
-        let messages_json: Vec<Value> = payload
+        let messages: Vec<Value> = payload
             .messages
             .iter()
             .map(|(role, content)| {
@@ -300,52 +207,46 @@ impl TuiClient {
             })
             .collect();
 
-        let mut body_map = Map::new();
-        body_map.insert("model".to_owned(), json!(payload.model));
-        body_map.insert("messages".to_owned(), Value::Array(messages_json));
-        body_map.insert("stream".to_owned(), json!(true));
-        body_map.insert(
-            "stream_options".to_owned(),
-            json!({ "include_usage": true }),
-        );
-        body_map.insert(
-            "temperature".to_owned(),
-            json!(payload.sampling.temperature),
-        );
-        body_map.insert("top_p".to_owned(), json!(payload.sampling.top_p));
-        body_map.insert("top_k".to_owned(), json!(payload.sampling.top_k));
+        let mut body_map = Map::from_iter([
+            ("model".to_owned(), json!(payload.model)),
+            ("messages".to_owned(), Value::Array(messages)),
+            ("stream".to_owned(), json!(true)),
+            (
+                "stream_options".to_owned(),
+                json!({ "include_usage": true }),
+            ),
+            (
+                "temperature".to_owned(),
+                json!(payload.sampling.temperature),
+            ),
+            ("top_p".to_owned(), json!(payload.sampling.top_p)),
+            ("top_k".to_owned(), json!(payload.sampling.top_k)),
+            ("max_tokens".to_owned(), json!(payload.sampling.max_tokens)),
+            (
+                "chat_template_kwargs".to_owned(),
+                json!({ "enable_thinking": payload.sampling.enable_thinking }),
+            ),
+        ]);
         if payload.sampling.min_p > 0.0 {
             body_map.insert("min_p".to_owned(), json!(payload.sampling.min_p));
         }
-        body_map.insert("max_tokens".to_owned(), json!(payload.sampling.max_tokens));
-        body_map.insert(
-            "chat_template_kwargs".to_owned(),
-            json!({ "enable_thinking": payload.sampling.enable_thinking }),
-        );
-
         let body_bytes = serde_json::to_vec(&Value::Object(body_map))
             .context("failed to serialize chat body")?;
-        let path = self.v1_path("/chat/completions");
-        let req = Request::builder()
-            .method("POST")
-            .uri(format!("http://{}{path}", self.host_header))
-            .header(header::HOST, &self.host_header)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(body_bytes)))
-            .context("failed to build chat completion request")?;
+        let req = self.http.build_request(
+            "POST",
+            &self.http.v1_path("/chat/completions"),
+            Some(body_bytes),
+        )?;
 
         let started = Instant::now();
         let (resp, conn_task) = tokio::select! {
             () = cancel.cancelled() => {
                 let _ = tx.send(TuiEvent::StreamFinished {
-                    stats: TurnStats {
-                        cancelled: true,
-                        ..TurnStats::default()
-                    },
+                    stats: TurnStats { cancelled: true, ..TurnStats::default() },
                 });
                 return Ok(());
             }
-            res = send_tcp_http1(&self.connect_addr, req) => res?,
+            res = self.http.send_raw(req) => res?,
         };
         let status = resp.status();
         let mut resp_body = resp.into_body();
@@ -360,73 +261,30 @@ impl TuiClient {
             bail!("HTTP {}: {msg}", status.as_u16());
         }
 
-        let mut line_buf: Vec<u8> = Vec::with_capacity(1024);
-        let mut acc = SseAccumulator::with_start(started);
-        let mut cancelled = false;
-
-        loop {
-            let frame_opt = tokio::select! {
-                () = cancel.cancelled() => {
-                    cancelled = true;
-                    break;
-                }
-                next = resp_body.frame() => next,
+        let summary = read_sse_stream(&mut resp_body, Some(started), Some(&cancel), |delta| {
+            let ev = match delta {
+                SseDelta::Reasoning(r) => TuiEvent::StreamReasoning(r.to_owned()),
+                SseDelta::Content(c) => TuiEvent::StreamContent(c.to_owned()),
             };
-            let Some(frame_res) = frame_opt else {
-                break;
-            };
-            let frame = frame_res.context("failed to read SSE stream frame")?;
-            let Ok(chunk) = frame.into_data() else {
-                continue;
-            };
-            let now = Some(Instant::now());
-            line_buf.extend_from_slice(&chunk);
-            while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
-                let line: Vec<u8> = line_buf.drain(..=nl).collect();
-                let text = String::from_utf8_lossy(&line);
-                acc.feed_line_with_delta(&text, now, |delta| match delta {
-                    SseDelta::Reasoning(r) => {
-                        let _ = tx.send(TuiEvent::StreamReasoning(r.to_owned()));
-                    }
-                    SseDelta::Content(c) => {
-                        let _ = tx.send(TuiEvent::StreamContent(c.to_owned()));
-                    }
-                })?;
-            }
-        }
-
-        if cancelled {
+            let _ = tx.send(ev);
+        })
+        .await?;
+        if summary.cancelled {
             conn_task.abort();
-        } else if !line_buf.is_empty() {
-            let text = String::from_utf8_lossy(&line_buf);
-            let now = Some(Instant::now());
-            acc.feed_line_with_delta(&text, now, |delta| match delta {
-                SseDelta::Reasoning(r) => {
-                    let _ = tx.send(TuiEvent::StreamReasoning(r.to_owned()));
-                }
-                SseDelta::Content(c) => {
-                    let _ = tx.send(TuiEvent::StreamContent(c.to_owned()));
-                }
-            })?;
         }
 
-        let summary = acc.finish();
         let completion_tokens = summary
             .completion_tokens
             .unwrap_or(summary.sse_token_chunks as u64);
         let server_tok_s = summary
             .timings
             .as_ref()
-            .and_then(|t| t.get("predicted_per_second"))
-            .and_then(Value::as_f64)
+            .and_then(|t| t["predicted_per_second"].as_f64())
             .filter(|&v| v.is_finite() && v > 0.0);
         let decode_tok_s = server_tok_s.or_else(|| {
             let decode_ms: f64 = summary.itl_ms.iter().sum();
-            if completion_tokens > 1 && decode_ms > 0.0 {
-                Some(((completion_tokens - 1) as f64) / (decode_ms / 1000.0))
-            } else {
-                None
-            }
+            (completion_tokens > 1 && decode_ms > 0.0)
+                .then(|| ((completion_tokens - 1) as f64) / (decode_ms / 1000.0))
         });
 
         let _ = tx.send(TuiEvent::StreamFinished {
@@ -435,7 +293,7 @@ impl TuiClient {
                 decode_tok_s,
                 completion_tokens,
                 cached_tokens: summary.cached_tokens,
-                cancelled,
+                cancelled: summary.cancelled,
             },
         });
         Ok(())
@@ -449,11 +307,11 @@ impl TuiClient {
         reload: bool,
         tx: UnboundedSender<TuiEvent>,
     ) {
-        let save_res = save_model_spec_atomic(&self.xdg, &model_id, &spec);
-        match save_res {
+        match save_model_spec_atomic(&self.xdg, &model_id, &spec) {
             Ok(()) => {
-                let control = DaemonControlClient::new(&self.socket_path);
-                let _ = control.reload_config().await;
+                let _ = DaemonControlClient::new(&self.socket_path)
+                    .reload_config()
+                    .await;
                 let _ = tx.send(TuiEvent::SpecSaved {
                     model_id: model_id.clone(),
                     spec,
@@ -475,37 +333,30 @@ impl TuiClient {
 
     /// Switches or reloads `model_id` via daemon UDS `POST /v1/daemon/load` NDJSON stream.
     pub(super) async fn switch_model(&self, model_id: String, tx: UnboundedSender<TuiEvent>) {
-        let control = DaemonControlClient::new(&self.socket_path);
         let req = LoadRequest {
             model_id: model_id.clone(),
-            spec_enabled: None,
-            max_ctx: None,
-            max_batch_size: None,
-            keep_alive_secs: None,
-            drain_timeout_secs: None,
-            force: false,
+            ..LoadRequest::default()
         };
         let tx_ev = tx.clone();
-        let res = control
+        let res = DaemonControlClient::new(&self.socket_path)
             .load_stream(&req, |ev| {
                 let msg = ev.message.as_deref().unwrap_or(ev.stage.as_str());
                 let _ = tx_ev.send(TuiEvent::LoadProgress(format!("{model_id}: {msg}")));
             })
             .await;
-        let result = match res {
-            Ok(_) => Ok(format!("Active model ready: {model_id}")),
-            Err(err) => Err(err.to_string()),
-        };
+        let result = res
+            .map(|_| format!("Active model ready: {model_id}"))
+            .map_err(|e| e.to_string());
         let _ = tx.send(TuiEvent::LoadFinished { model_id, result });
     }
 
     /// Sets `default_model` in `daemon.json` atomically and reloads daemon config.
     pub(super) async fn set_default_model(&self, model_id: String, tx: UnboundedSender<TuiEvent>) {
-        let res = set_default_model_atomic(&self.xdg, &model_id);
-        let msg = match res {
+        let msg = match set_default_model_atomic(&self.xdg, &model_id) {
             Ok(()) => {
-                let control = DaemonControlClient::new(&self.socket_path);
-                let _ = control.reload_config().await;
+                let _ = DaemonControlClient::new(&self.socket_path)
+                    .reload_config()
+                    .await;
                 Ok(format!("Default model set to '{model_id}' in daemon.json"))
             }
             Err(err) => Err(err.to_string()),
@@ -515,18 +366,16 @@ impl TuiClient {
 
     /// Unregisters `model_id` from `models.json` atomically (NEVER deletes disk weights).
     pub(super) async fn unregister_model(&self, model_id: String, tx: UnboundedSender<TuiEvent>) {
-        let res = unregister_model_atomic(&self.xdg, &model_id);
-        let msg = match res {
+        let msg = match unregister_model_atomic(&self.xdg, &model_id) {
             Ok(removed) => {
-                let control = DaemonControlClient::new(&self.socket_path);
-                let _ = control.reload_config().await;
-                if removed {
-                    Ok(format!(
-                        "Unregistered '{model_id}' from models.json (disk weights preserved)"
-                    ))
+                let _ = DaemonControlClient::new(&self.socket_path)
+                    .reload_config()
+                    .await;
+                Ok(if removed {
+                    format!("Unregistered '{model_id}' from models.json (disk weights preserved)")
                 } else {
-                    Ok(format!("Model '{model_id}' was not in models.json"))
-                }
+                    format!("Model '{model_id}' was not in models.json")
+                })
             }
             Err(err) => Err(err.to_string()),
         };
@@ -540,12 +389,11 @@ impl TuiClient {
         alias: Option<String>,
         tx: UnboundedSender<TuiEvent>,
     ) {
-        let xdg = self.xdg.clone();
-        let socket_path = self.socket_path.clone();
+        let (xdg, socket_path) = (self.xdg.clone(), self.socket_path.clone());
         tokio::spawn(async move {
             let tx_prog = tx.clone();
             let args = PullArgs {
-                repo_id: repo_id.clone(),
+                repo_id,
                 name: alias,
                 hf_endpoint: None,
                 modelscope: false,
@@ -566,26 +414,20 @@ impl TuiClient {
             })
             .await;
 
-            match pull_res {
+            let msg = match pull_res {
                 Ok(Ok(report)) => {
-                    let control = DaemonControlClient::new(&socket_path);
-                    let _ = control.reload_config().await;
-                    let _ = tx.send(TuiEvent::PullFinished(Ok(format!(
+                    let _ = DaemonControlClient::new(&socket_path).reload_config().await;
+                    Ok(format!(
                         "Pulled '{}' ({} files) and registered as '{}'",
                         report.repo_id,
                         report.files_downloaded.len() + report.files_skipped.len(),
                         report.model_name
-                    ))));
+                    ))
                 }
-                Ok(Err(err)) => {
-                    let _ = tx.send(TuiEvent::PullFinished(Err(err.to_string())));
-                }
-                Err(join_err) => {
-                    let _ = tx.send(TuiEvent::PullFinished(Err(format!(
-                        "pull worker panicked: {join_err}"
-                    ))));
-                }
-            }
+                Ok(Err(err)) => Err(err.to_string()),
+                Err(join_err) => Err(format!("pull worker panicked: {join_err}")),
+            };
+            let _ = tx.send(TuiEvent::PullFinished(msg));
         });
     }
 
@@ -628,37 +470,22 @@ pub(super) fn set_default_model_atomic(xdg: &XdgPaths, model_id: &str) -> Result
     let path = xdg.daemon_config_path();
     let cfg = DaemonConfig::load_or_default(&path)
         .with_context(|| format!("failed to load {}", path.display()))?;
-    let mut val = serde_json::to_value(&cfg).context("failed to serialize DaemonConfig")?;
-    if let Some(obj) = val.as_object_mut() {
-        obj.insert(
-            "default_model".to_owned(),
-            Value::String(model_id.to_owned()),
-        );
+    DaemonConfig {
+        default_model: Some(model_id.to_owned()),
+        ..cfg
     }
-    let updated: DaemonConfig =
-        serde_json::from_value(val).context("failed to rebuild DaemonConfig")?;
-    updated
-        .save(&path)
-        .with_context(|| format!("failed to save {}", path.display()))
+    .save(&path)
+    .with_context(|| format!("failed to save {}", path.display()))
 }
 
 /// Atomically removes `model_id` from `$XDG_CONFIG_HOME/xedeek/models.json` without touching disk weights.
 pub(super) fn unregister_model_atomic(xdg: &XdgPaths, model_id: &str) -> Result<bool> {
     let path = xdg.models_registry_path();
-    let reg = ModelRegistry::load_or_empty(&path)
+    let mut reg = ModelRegistry::load_or_empty(&path)
         .with_context(|| format!("failed to load {}", path.display()))?;
-    let mut next = ModelRegistry::new();
-    let mut removed = false;
-    for (id, spec) in reg.iter() {
-        if id == model_id {
-            removed = true;
-        } else {
-            next.insert(id.to_owned(), spec.clone())
-                .with_context(|| format!("failed to retain model '{id}'"))?;
-        }
-    }
+    let removed = reg.remove(model_id).is_some();
     if removed {
-        next.save(&path)
+        reg.save(&path)
             .with_context(|| format!("failed to save {}", path.display()))?;
     }
     Ok(removed)
@@ -683,20 +510,26 @@ mod tests {
         spec.ple_quant = Some("q8".to_owned());
         spec.spec_enabled = Some(true);
         save_model_spec_atomic(&xdg, "qwen4-35b-a3b", &spec).unwrap();
-
-        let loaded = ModelRegistry::load(xdg.models_registry_path()).unwrap();
-        assert_eq!(loaded.get("qwen4-35b-a3b"), Some(&spec));
+        assert_eq!(
+            ModelRegistry::load(xdg.models_registry_path())
+                .unwrap()
+                .get("qwen4-35b-a3b"),
+            Some(&spec)
+        );
 
         set_default_model_atomic(&xdg, "qwen4-35b-a3b").unwrap();
-        let dcfg = DaemonConfig::load(xdg.daemon_config_path()).unwrap();
-        assert_eq!(dcfg.default_model.as_deref(), Some("qwen4-35b-a3b"));
+        assert_eq!(
+            DaemonConfig::load(xdg.daemon_config_path())
+                .unwrap()
+                .default_model
+                .as_deref(),
+            Some("qwen4-35b-a3b")
+        );
 
-        let removed = unregister_model_atomic(&xdg, "qwen4-35b-a3b").unwrap();
-        assert!(removed);
+        assert!(unregister_model_atomic(&xdg, "qwen4-35b-a3b").unwrap());
         assert!(!ModelRegistry::load(xdg.models_registry_path())
             .unwrap()
             .contains("qwen4-35b-a3b"));
-        // Disk weights directory MUST NEVER be deleted by unregister!
         assert!(weights_dir.is_dir());
     }
 }
