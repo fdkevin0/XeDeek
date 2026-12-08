@@ -351,8 +351,8 @@ inline sycl::event launch_q8_g128_linear_f16_slm(sycl::queue& q, const sycl::hal
   constexpr int kTileN = Q8G128Spec::kTileN;        // 16
   constexpr int kGroup = Q8G128Spec::kGroupSize;    // 128
   constexpr int kSubs = Q8G128Spec::kSubsPerGroup;  // 32
-  constexpr int kWgTiles = 32 / SPLIT_K;
-  constexpr int kLocal = kWgTiles * SPLIT_K;  // 32 threads/WG
+  constexpr int kWgTiles = 16 / SPLIT_K;
+  constexpr int kLocal = kWgTiles * SPLIT_K;  // 16 threads/WG (2x WG occupancy across 32 Xe-cores)
   constexpr uint32_t kSlmBytes =
       (SPLIT_K > 1) ? static_cast<uint32_t>(kLocal * kTileN * sizeof(float)) : 0u;
 
@@ -953,6 +953,168 @@ sycl::event launch_q8_g128_linear_f16(sycl::queue& q, const sycl::half* x, const
   }
   return launch_q8_g128_linear_f16_slm<1>(q, x, qweight, scales, out, m, out_features, in_features,
                                           bias, residual_add);
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 8a-3: Fused Q8_0 (g128) Gate + Up + SiLU*Mul -> FP16
+//   out[m, inter] = silu(x[m, K] * W_gate^T) * (x[m, K] * W_up^T)
+//   Reads x once, eliminates up-projection & silu_mul launches and intermediate
+//   VRAM traffic. 16 threads/WG for full 32 Xe-core occupancy; 0 B GRF spill.
+// ---------------------------------------------------------------------------
+template <int SPLIT_K>
+inline sycl::event launch_q8_g128_gate_up_silu_f16_slm(sycl::queue& q, const sycl::half* x,
+                                                       const uint32_t* gate_qw,
+                                                       const sycl::half* gate_sc,
+                                                       const uint32_t* up_qw,
+                                                       const sycl::half* up_sc, sycl::half* out,
+                                                       int m, int inter_features, int in_features) {
+  static_assert(SPLIT_K == 1 || SPLIT_K == 2 || SPLIT_K == 4 || SPLIT_K == 8,
+                "SPLIT_K must be 1, 2, 4, or 8");
+  constexpr int kTileN = Q8G128Spec::kTileN;        // 16
+  constexpr int kGroup = Q8G128Spec::kGroupSize;    // 128
+  constexpr int kSubs = Q8G128Spec::kSubsPerGroup;  // 32
+  constexpr int kWgTiles = 16 / SPLIT_K;
+  constexpr int kLocal = kWgTiles * SPLIT_K;  // 16 threads/WG
+  constexpr uint32_t kHalfSlmBytes = static_cast<uint32_t>(kLocal * kTileN * sizeof(float));
+  constexpr uint32_t kSlmBytes = (SPLIT_K > 1) ? (2u * kHalfSlmBytes) : 0u;
+
+  const int num_n_tiles = inter_features / kTileN;
+  const int num_wgs_n = (num_n_tiles + kWgTiles - 1) / kWgTiles;
+  const int num_k_groups = in_features / kGroup;
+  const int kg_per_split = (num_k_groups + SPLIT_K - 1) / SPLIT_K;
+
+  return q.parallel_for(
+      sycl::nd_range<2>(
+          sycl::range<2>(static_cast<size_t>(m), static_cast<size_t>(num_wgs_n) * kLocal),
+          sycl::range<2>(1, kLocal)),
+      [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+        if constexpr (SPLIT_K > 1) {
+          esimd::slm_init<kSlmBytes>();
+        }
+
+        const int row_m = static_cast<int>(item.get_group(0));
+        const int wg_n = static_cast<int>(item.get_group(1));
+        const int lid = static_cast<int>(item.get_local_id(1));
+        const int local_nt = lid / SPLIT_K;
+        const int s = lid % SPLIT_K;
+        const int nt = wg_n * kWgTiles + local_nt;
+
+        const int kg_begin = s * kg_per_split;
+        int kg_end = kg_begin + kg_per_split;
+        if (kg_end > num_k_groups) kg_end = num_k_groups;
+
+        esimd::simd<float, kTileN> gate_acc = 0.0f;
+        esimd::simd<float, kTileN> up_acc = 0.0f;
+
+        if (nt < num_n_tiles && kg_begin < kg_end) {
+          const sycl::half* x_row = x + static_cast<size_t>(row_m) * in_features;
+          const size_t tile_w_base = static_cast<size_t>(nt) * num_k_groups * (kSubs * kTileN);
+          const size_t tile_s_base = static_cast<size_t>(nt) * num_k_groups * kTileN;
+
+          for (int kg = kg_begin; kg < kg_end; ++kg) {
+            const sycl::half* x_ptr = x_row + static_cast<size_t>(kg) * kGroup;
+            const size_t kg_w_off = tile_w_base + static_cast<size_t>(kg) * (kSubs * kTileN);
+            const uint32_t* gw_ptr = gate_qw + kg_w_off;
+            const uint32_t* uw_ptr = up_qw + kg_w_off;
+
+            esimd::simd<float, kTileN> g_grp = 0.0f;
+            esimd::simd<float, kTileN> u_grp = 0.0f;
+            for (int chunk = 0; chunk < 8; ++chunk) {
+              esimd::simd<float, 16> xf =
+                  esimd::block_load<sycl::half, 16>(x_ptr + chunk * 16, kActProps);
+              esimd::simd<uint32_t, 64> g64 =
+                  esimd::block_load<uint32_t, 64>(gw_ptr + chunk * 64, kWeightProps);
+              esimd::simd<uint32_t, 64> u64 =
+                  esimd::block_load<uint32_t, 64>(uw_ptr + chunk * 64, kWeightProps);
+
+#pragma unroll
+              for (int sub = 0; sub < 4; ++sub) {
+                const float x0 = static_cast<float>(xf[sub * 4 + 0]);
+                const float x1 = static_cast<float>(xf[sub * 4 + 1]);
+                const float x2 = static_cast<float>(xf[sub * 4 + 2]);
+                const float x3 = static_cast<float>(xf[sub * 4 + 3]);
+
+                esimd::simd<int32_t, kTileN> gp =
+                    g64.select<kTileN, 1>(sub * kTileN).bit_cast_view<int32_t>();
+                g_grp += esimd::simd<float, kTileN>((gp << 24) >> 24) * x0;
+                g_grp += esimd::simd<float, kTileN>((gp << 16) >> 24) * x1;
+                g_grp += esimd::simd<float, kTileN>((gp << 8) >> 24) * x2;
+                g_grp += esimd::simd<float, kTileN>(gp >> 24) * x3;
+
+                esimd::simd<int32_t, kTileN> up =
+                    u64.select<kTileN, 1>(sub * kTileN).bit_cast_view<int32_t>();
+                u_grp += esimd::simd<float, kTileN>((up << 24) >> 24) * x0;
+                u_grp += esimd::simd<float, kTileN>((up << 16) >> 24) * x1;
+                u_grp += esimd::simd<float, kTileN>((up << 8) >> 24) * x2;
+                u_grp += esimd::simd<float, kTileN>(up >> 24) * x3;
+              }
+            }
+
+            const size_t s_off = tile_s_base + static_cast<size_t>(kg) * kTileN;
+            const esimd::simd<float, kTileN> g_sf =
+                esimd::block_load<sycl::half, kTileN>(gate_sc + s_off, kScaleProps);
+            const esimd::simd<float, kTileN> u_sf =
+                esimd::block_load<sycl::half, kTileN>(up_sc + s_off, kScaleProps);
+            gate_acc += g_grp * g_sf;
+            up_acc += u_grp * u_sf;
+          }
+        }
+
+        constexpr auto kStoreProps = xedeek::esimd_lsc::kAlign32;
+        if constexpr (SPLIT_K == 1) {
+          if (nt < num_n_tiles) {
+            const esimd::simd<float, kTileN> y =
+                (gate_acc / (1.0f + esimd::exp(-gate_acc))) * up_acc;
+            const size_t out_off = static_cast<size_t>(row_m) * inter_features + nt * kTileN;
+            esimd::block_store<sycl::half, kTileN>(out + out_off,
+                                                   esimd::simd<sycl::half, kTileN>(y), kStoreProps);
+          }
+        } else {
+          const uint32_t my_off = static_cast<uint32_t>(lid) * kTileN * sizeof(float);
+          esimd::slm_block_store<float, kTileN>(my_off, gate_acc);
+          esimd::slm_block_store<float, kTileN>(kHalfSlmBytes + my_off, up_acc);
+          esimd::barrier();
+
+          if (s == 0 && nt < num_n_tiles) {
+            esimd::simd<float, kTileN> g_sum = gate_acc;
+            esimd::simd<float, kTileN> u_sum = up_acc;
+            const uint32_t base_off =
+                static_cast<uint32_t>(local_nt * SPLIT_K) * kTileN * sizeof(float);
+#pragma unroll
+            for (int ks = 1; ks < SPLIT_K; ++ks) {
+              const uint32_t off = base_off + static_cast<uint32_t>(ks) * kTileN * sizeof(float);
+              g_sum += esimd::slm_block_load<float, kTileN>(off);
+              u_sum += esimd::slm_block_load<float, kTileN>(kHalfSlmBytes + off);
+            }
+            const esimd::simd<float, kTileN> y = (g_sum / (1.0f + esimd::exp(-g_sum))) * u_sum;
+            const size_t out_off = static_cast<size_t>(row_m) * inter_features + nt * kTileN;
+            esimd::block_store<sycl::half, kTileN>(out + out_off,
+                                                   esimd::simd<sycl::half, kTileN>(y), kStoreProps);
+          }
+        }
+      });
+}
+
+sycl::event launch_q8_g128_gate_up_silu_f16(sycl::queue& q, const sycl::half* x,
+                                            const uint32_t* gate_qw, const sycl::half* gate_sc,
+                                            const uint32_t* up_qw, const sycl::half* up_sc,
+                                            sycl::half* out, int m, int inter_features,
+                                            int in_features) {
+  const int num_k_groups = in_features / Q8G128Spec::kGroupSize;
+  if (num_k_groups >= 16) {
+    return launch_q8_g128_gate_up_silu_f16_slm<8>(q, x, gate_qw, gate_sc, up_qw, up_sc, out, m,
+                                                  inter_features, in_features);
+  }
+  if (num_k_groups >= 8) {
+    return launch_q8_g128_gate_up_silu_f16_slm<4>(q, x, gate_qw, gate_sc, up_qw, up_sc, out, m,
+                                                  inter_features, in_features);
+  }
+  if (num_k_groups >= 2) {
+    return launch_q8_g128_gate_up_silu_f16_slm<2>(q, x, gate_qw, gate_sc, up_qw, up_sc, out, m,
+                                                  inter_features, in_features);
+  }
+  return launch_q8_g128_gate_up_silu_f16_slm<1>(q, x, gate_qw, gate_sc, up_qw, up_sc, out, m,
+                                                inter_features, in_features);
 }
 
 // ---------------------------------------------------------------------------

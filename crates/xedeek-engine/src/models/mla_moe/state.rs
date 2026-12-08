@@ -29,7 +29,7 @@ pub const MLA_KV_GROUPS: usize = MLA_KV_LORA_RANK / 32;
 /// Total compressed KV bytes per token per layer (`512 + 32 + 128 = 672 B`).
 pub const MLA_KV_BYTES_PER_TOK_LAYER: usize = 672;
 /// Maximum Split-KV split count allocated in workspace (`16`).
-pub(crate) const MLA_MAX_SPLITS: usize = 32;
+pub(crate) const MLA_MAX_SPLITS: usize = 64;
 /// Reusable pinned staging cap for L2 compressed KV D2H/H2D transfers (`16 MiB`).
 pub(crate) const MLA_L2_STAGE_CAP_BYTES: usize = 16 * 1024 * 1024;
 
@@ -88,6 +88,9 @@ pub(crate) struct MlaLayerWeights {
     pub(crate) q_a_norm: DevSlice,
     pub(crate) q_b_proj: LinearWeight,
     pub(crate) kv_a_proj: LinearWeight,
+    /// `true` when `q_a_proj` and `kv_a_proj` are both `W4a16G128` and packed contiguously in VRAM
+    /// so `m <= 8` can dispatch a single fused `w4a16_linear_split` launch.
+    pub(crate) qkv_a_fused: bool,
     pub(crate) kv_a_norm: DevSlice,
     pub(crate) kv_b_proj: LinearWeight,
     pub(crate) w_uk_t_q8: DevSlice,

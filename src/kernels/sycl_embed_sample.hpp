@@ -20,6 +20,12 @@ sycl::event launch_q8_g128_linear_f16(sycl::queue& q, const sycl::half* x, const
                                       const sycl::half* bias = nullptr,
                                       const sycl::half* residual_add = nullptr);
 
+sycl::event launch_q8_g128_gate_up_silu_f16(sycl::queue& q, const sycl::half* x,
+                                            const uint32_t* gate_qw, const sycl::half* gate_sc,
+                                            const uint32_t* up_qw, const sycl::half* up_sc,
+                                            sycl::half* out, int m, int inter_features,
+                                            int in_features);
+
 sycl::event launch_gpu_argmax_f16(sycl::queue& q, const sycl::half* logits, int32_t* out_token_ids,
                                   const uint32_t* draft_vocab_map, float* scratch_vals,
                                   int32_t* scratch_idxs, int m, int vocab);

@@ -68,6 +68,16 @@ sycl::event launch_mla_router_noaux_tc(sycl::queue& q, const sycl::half* x,
                                        int topk_group, int norm_topk_prob,
                                        float routed_scaling_factor);
 
+// 7b. Multi-WG M=1 MLA Router Stage 1 (all 32 Xe-cores compute expert logits[E] FP32)
+//     + Stage 2 (single-thread SIMD sigmoid/bias/top-k selection from L2-hot logits).
+sycl::event launch_mla_router_logits_m1(sycl::queue& q, const sycl::half* x,
+                                        const sycl::half* gate_w, float* out_logits, int hidden,
+                                        int num_experts);
+sycl::event launch_mla_router_select_m1(sycl::queue& q, const float* logits, const float* e_bias,
+                                        int32_t* out_ids, float* out_wts, int32_t* out_keff,
+                                        int num_experts, int top_k, int n_group, int topk_group,
+                                        int norm_topk_prob, float routed_scaling_factor);
+
 // 8. Elementwise FP16 SwiGLU activation: `out = silu(gate) * up` (for Q8 dense/shared MLPs).
 sycl::event launch_mla_silu_mul_f16(sycl::queue& q, const sycl::half* gate, const sycl::half* up,
                                     sycl::half* out, int m, int inter);
