@@ -14,12 +14,18 @@ use crate::CoreError;
 /// Layout constants and index math for `W4A16_G128`.
 pub struct W4A16G128Spec;
 
-impl_g128_spec!(W4A16G128Spec, 8);
-
 impl W4A16G128Spec {
+    /// Number of `K` elements sharing a single block scale (`128`).
+    pub const GROUP_SIZE: usize = 128;
+    /// Number of 4-bit weights packed into each `u32` (`8`).
+    pub const PACK_PER_U32: usize = 8;
+    /// Output-channel tile width (`16` rows).
+    pub const TILE_N: usize = 16;
     /// Unsigned nibble bias (`u = q + 8`).
     pub const ZERO_OFFSET: i32 = 8;
 }
+
+impl_g128_spec!(W4A16G128Spec);
 
 /// Validates that `n > 0`, `k > 0`, `n % 16 == 0`, and `k % 128 == 0`.
 ///

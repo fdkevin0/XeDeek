@@ -21,7 +21,18 @@ use crate::CoreError;
 /// Layout constants and index math for `MXFP4_G32`.
 pub struct Mxfp4G32Spec;
 
-impl_fp4_spec!(Mxfp4G32Spec, 32);
+impl Mxfp4G32Spec {
+    /// Number of `K` elements sharing a single UE8M0 scale (`32`).
+    pub const GROUP_SIZE: usize = 32;
+    /// Tiled `K` block width (`64`).
+    pub const K_BLOCK: usize = 64;
+    /// Number of 4-bit nibbles packed into each `u32` (`8`).
+    pub const PACK_PER_U32: usize = 8;
+    /// Output-channel tile width (`16` rows).
+    pub const TILE_N: usize = 16;
+}
+
+impl_fp4_spec!(Mxfp4G32Spec);
 
 /// Validates that `n > 0`, `k > 0`, `n % 16 == 0`, and `k % 64 == 0`.
 ///

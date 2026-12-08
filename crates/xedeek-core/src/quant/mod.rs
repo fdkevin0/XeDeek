@@ -286,16 +286,10 @@ pub(crate) fn ref_gemm_tiled_g128(
 }
 
 macro_rules! impl_tiled_spec_base {
-    ($spec:ident, $group_size:expr, $pack_per_u32:expr, $scale_count_fn:ident, $scale_elem:ty, $qw_subs:ident) => {
+    ($spec:ident, $scale_count_fn:ident, $scale_elem:ty, $qw_subs:ident) => {
         impl $spec {
-            /// Number of `K` elements sharing a single block scale.
-            pub const GROUP_SIZE: usize = $group_size;
-            /// Number of quantized weights packed into each `u32`.
-            pub const PACK_PER_U32: usize = $pack_per_u32;
             /// Number of `u32` sub-blocks per group.
             pub const SUBS_PER_GROUP: usize = Self::GROUP_SIZE / Self::PACK_PER_U32;
-            /// Output-channel tile width (`16` rows).
-            pub const TILE_N: usize = 16;
 
             /// Total `u32` elements in the packed `qweight` buffer for an `[n, k]` matrix.
             #[must_use]
@@ -331,15 +325,8 @@ macro_rules! impl_tiled_spec_base {
 }
 
 macro_rules! impl_g128_spec {
-    ($spec:ident, $pack_per_u32:expr) => {
-        crate::quant::impl_tiled_spec_base!(
-            $spec,
-            128,
-            $pack_per_u32,
-            scale_f16_count,
-            u16,
-            SUBS_PER_GROUP
-        );
+    ($spec:ident) => {
+        crate::quant::impl_tiled_spec_base!($spec, scale_f16_count, u16, SUBS_PER_GROUP);
         impl $spec {
             /// Linear `u16` index into `scales` for `(n, k_group)`.
             #[must_use]
@@ -351,18 +338,9 @@ macro_rules! impl_g128_spec {
 }
 
 macro_rules! impl_fp4_spec {
-    ($spec:ident, $group_size:expr) => {
-        crate::quant::impl_tiled_spec_base!(
-            $spec,
-            $group_size,
-            8,
-            scale_u8_count,
-            u8,
-            SUBS_PER_KBLOCK
-        );
+    ($spec:ident) => {
+        crate::quant::impl_tiled_spec_base!($spec, scale_u8_count, u8, SUBS_PER_KBLOCK);
         impl $spec {
-            /// Tiled `K` block width (`64`).
-            pub const K_BLOCK: usize = 64;
             /// Number of groups per `K_BLOCK`.
             pub const GROUPS_PER_KBLOCK: usize = Self::K_BLOCK / Self::GROUP_SIZE;
             /// Number of `u32` sub-blocks per `K_BLOCK` (`8`).

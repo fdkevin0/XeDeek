@@ -26,14 +26,22 @@ pub const NVFP4_E2M1_LUT: [f32; 16] = E2M1_LUT;
 /// Layout constants and index math for `NVFP4_G16`.
 pub struct Nvfp4G16Spec;
 
-impl_fp4_spec!(Nvfp4G16Spec, 16);
-
 impl Nvfp4G16Spec {
+    /// Number of `K` elements sharing a single FP8 scale (`16`).
+    pub const GROUP_SIZE: usize = 16;
+    /// Tiled `K` block width (`64`).
+    pub const K_BLOCK: usize = 64;
+    /// Number of 4-bit nibbles packed into each `u32` (`8`).
+    pub const PACK_PER_U32: usize = 8;
+    /// Output-channel tile width (`16` rows).
+    pub const TILE_N: usize = 16;
     /// Maximum finite magnitude representable in E2M1 (`6.0`).
     pub const MAX_E2M1: f32 = 6.0;
     /// Maximum finite magnitude representable in OCP FP8 E4M3FN (`448.0`).
     pub const MAX_FP8_E4M3: f32 = 448.0;
 }
+
+impl_fp4_spec!(Nvfp4G16Spec);
 
 /// Validates that `n > 0`, `k > 0`, `n % 16 == 0`, and `k % 64 == 0`.
 ///
