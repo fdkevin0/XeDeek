@@ -4,6 +4,15 @@ All notable changes to XeDeek are documented here following [Keep a Changelog](h
 
 ## [Unreleased]
 
+### Added
+
+- **100% Declarative Benchmark Matrix Coverage (`12/12` models)**: Backfilled locked 3-layer `v0.2.0` ledgers for `Qwen3-30B-A3B` (`6/6` `16K` qualify PASS), `Qwen3.5-27B` (`+97.6%` `DFlash` speedup on Spec-Bench), `Qwen3-8B`, and `Inkling-2-Mini`, plus `Qwen4-35B-A3B` `DFlash2` Spec-Bench, and retired the obsolete pre-matrix sweep tables from `docs/BENCHMARKS.md`.
+
+### Fixed
+
+- Stripped untrained `<think>`/`</think>` `added_tokens` on non-thinking Instruct checkpoints whose Jinja templates only reference `<think>` in assistant-history stripping branches (`Qwen3-30B-A3B-Instruct-2507`).
+- Switched `xedeek qualify` needle-haystack headroom to proportional `target_ctx / 7`, eliminating `16K` context overshoots on denser tokenizers (`Inkling-2-Mini`).
+
 ## [0.2.0] - 2026-12-08
 
 ### Added

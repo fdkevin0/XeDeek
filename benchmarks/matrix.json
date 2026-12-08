@@ -47,7 +47,7 @@
       "hf_repo": "fdkevin/Qwen4-35B-A3B-W3GuW4Dn-AutoRound",
       "max_ctx": 16384,
       "vram_cap_gb": 15.375,
-      "strategies": ["pure", "mtp"]
+      "strategies": ["pure", "mtp", "dflash2"]
     },
     "qwen3.8-flash-next": {
       "display_name": "Qwen3.8-Flash-Next (180B)",

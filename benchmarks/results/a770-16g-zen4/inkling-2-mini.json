@@ -1,0 +1,65 @@
+{
+  "git_sha": "746df39",
+  "hardware": {
+    "family": "InklingLoopedMoe",
+    "gtt_gib": 0.87,
+    "host_label": "Arc A770 16GB @ 16.0 Gbps + Ryzen 5 7500F (91.7 GiB DDR5)",
+    "hot_cap": 128
+  },
+  "host": "a770-16g-zen4",
+  "layer1": {
+    "decode_tok_s": {
+      "tg128@d0": 89.11,
+      "tg128@d4096": 71.03
+    },
+    "load_s": 16.49,
+    "peak_rss_gib": 1.21,
+    "peak_vram_gib": 13.66,
+    "prefill_tok_s": {
+      "pp2048": 623.7,
+      "pp512": 659.9
+    }
+  },
+  "layer2": {
+    "dspark": {
+      "completed_requests": 24,
+      "error_rate_pct": 0.0,
+      "itl_p50_ms": 22.08,
+      "tok_s_per_user_mean": 48.05,
+      "tok_s_per_user_p50": 45.29,
+      "tok_s_total": 43.82,
+      "ttft_p50_ms": 198.2,
+      "vram_gib": 13.66
+    },
+    "pure": {
+      "completed_requests": 24,
+      "error_rate_pct": 0.0,
+      "itl_p50_ms": 11.35,
+      "tok_s_per_user_mean": 88.66,
+      "tok_s_per_user_p50": 88.11,
+      "tok_s_total": 82.29,
+      "ttft_p50_ms": 175.4,
+      "vram_gib": 13.66
+    }
+  },
+  "layer3": {
+    "flags": [
+      "FAIL_NEEDLE"
+    ],
+    "gates": {
+      "chat": true,
+      "load": true,
+      "memory": true,
+      "needle": false,
+      "reasoning": true,
+      "tools": true
+    },
+    "ok": false,
+    "peak_rss_gib": 1.164,
+    "peak_vram_gib": 14.528
+  },
+  "model": "inkling-2-mini",
+  "protocol_sha256": "39368d7bdb78d7eccd0ee1961e4d0cb93f75aa419840a39a4cfea7e54d67b909",
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-08T04:22:31Z"
+}

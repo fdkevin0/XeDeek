@@ -16,11 +16,11 @@ Measured live on a single Intel Arc A770 16GB (`16.0 Gbps` GDDR6) + Ryzen 5 7500
 | `Qwen3.8-Flash-Next` (180B) | `W4A16_G128` | `446 tok/s` | `54.0 tok/s` | `47.2` MTP (Spec-Bench) · `72.3` DFlash2 (code) |
 | `Qwen3.5-35B-A3B` | `W4A16_G128` | `1,200 tok/s` | `143.2 tok/s` | `130.5` Pure (Spec-Bench) |
 | `Qwen3-Coder-30B-A3B` | `W4A16_G128` | `1,493 tok/s` | `142.5 tok/s` | `140.9` Pure (Spec-Bench) |
-| `Qwen3-30B-A3B` | `W4A16_G128` | `2,087 tok/s` | `161.4 tok/s` | `162.6` (`B=2`) |
-| `Qwen3.5-27B` | `W4A16_G128` | `991 tok/s` | `27.0 tok/s` | `82.3` DFlash · `38.1` (`B=2`) |
+| `Qwen3-30B-A3B` | `W4A16_G128` | `891 tok/s` | `140.6 tok/s` | `140.5` Pure (Spec-Bench) · `162.6` (`B=2`) |
+| `Qwen3.5-27B` | `W4A16_G128` | `900 tok/s` | `27.0 tok/s` | `53.6` DFlash (Spec-Bench, `+98%`) |
 | `Llama-3.1-8B-Instruct` | `W4A16_G128` | `3,716 tok/s` | `86.5 tok/s` | `87.5` Pure (Spec-Bench) |
-| `Qwen3-8B` | `W4A16_G128` | `4,222 tok/s` | `80.9 tok/s` | `196.9` DFlash · `268.7` (`B=8`) |
-| `Inkling-2-Mini` | `NVFP4_G16` | `739 tok/s` | `90.1 tok/s` | `131.3` DSpark |
+| `Qwen3-8B` | `W4A16_G128` | `3,591 tok/s` | `80.9 tok/s` | `155.5` DFlash (`d4096`) · `268.7` (`B=8`) |
+| `Inkling-2-Mini` | `NVFP4_G16` | `660 tok/s` | `89.1 tok/s` | `104.9` DSpark (`d4096`) |
 | `gpt-oss-20b` | `MXFP4_G32` | `622 tok/s` | `108.7 tok/s` | `110.6` Pure (Spec-Bench) · `128K` in `12.25 GiB` |
 | `GLM-4.7-Flash` | `W4A16_G128` | `698 tok/s` | `59.4 tok/s` | `56.9` Pure (Spec-Bench) · `128K` MLA in `15.30 GiB` |
 

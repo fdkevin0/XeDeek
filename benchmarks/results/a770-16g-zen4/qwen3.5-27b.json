@@ -1,0 +1,63 @@
+{
+  "git_sha": "a761cf8",
+  "hardware": {
+    "family": "Qwen38Dense",
+    "host_label": "Arc A770 16GB @ 16.0 Gbps + Ryzen 5 7500F (91.7 GiB DDR5)"
+  },
+  "host": "a770-16g-zen4",
+  "layer1": {
+    "decode_tok_s": {
+      "tg128@d0": 27.01,
+      "tg128@d4096": 25.7
+    },
+    "load_s": 9.21,
+    "peak_rss_gib": 3.89,
+    "peak_vram_gib": 13.58,
+    "prefill_tok_s": {
+      "pp2048": 931.9,
+      "pp512": 899.9
+    }
+  },
+  "layer2": {
+    "dflash": {
+      "completed_requests": 24,
+      "error_rate_pct": 0.0,
+      "itl_p50_ms": 20.03,
+      "tok_s_per_user_mean": 53.56,
+      "tok_s_per_user_p50": 49.93,
+      "tok_s_total": 44.98,
+      "ttft_p50_ms": 431.7,
+      "vram_gib": 14.82
+    },
+    "pure": {
+      "completed_requests": 24,
+      "error_rate_pct": 0.0,
+      "itl_p50_ms": 37.07,
+      "tok_s_per_user_mean": 27.1,
+      "tok_s_per_user_p50": 26.98,
+      "tok_s_total": 26.35,
+      "ttft_p50_ms": 201.8,
+      "vram_gib": 13.58
+    }
+  },
+  "layer3": {
+    "flags": [
+      "FAIL_REASONING"
+    ],
+    "gates": {
+      "chat": true,
+      "load": true,
+      "memory": true,
+      "needle": true,
+      "reasoning": false,
+      "tools": true
+    },
+    "ok": false,
+    "peak_rss_gib": 3.89,
+    "peak_vram_gib": 13.58
+  },
+  "model": "qwen3.5-27b",
+  "protocol_sha256": "39368d7bdb78d7eccd0ee1961e4d0cb93f75aa419840a39a4cfea7e54d67b909",
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-08T04:04:35Z"
+}
