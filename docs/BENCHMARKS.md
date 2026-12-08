@@ -26,6 +26,10 @@ Cold salted prompts (`--pp 512,2048 --tg 128 --depth 0,4096 --warmup 1 --repetit
 | `Qwen3.5-35B-A3B` | `W4A16_G128` | `a770-16g-zen4` | `12.5 s` | `1,199.8 tok/s` | `1,179.0 tok/s` | `143.2 tok/s` | `114.3 tok/s` | `15.32 GiB` |
 | `Qwen3-Coder-30B-A3B` | `W4A16_G128` | `a770-16g-zen4` | `8.3 s` | `1,493.4 tok/s` | `1,417.0 tok/s` | `142.5 tok/s` | `90.0 tok/s` | `15.28 GiB` |
 | `Llama-3.1-8B-Instruct` | `W4A16_G128` | `a770-16g-zen4` | `5.3 s` | `3,715.7 tok/s` | `3,362.1 tok/s` | `86.5 tok/s` | `71.2 tok/s` | `4.93 GiB` |
+| `Qwen3-30B-A3B` | `W4A16_G128` | `a770-16g-zen4` | `8.3 s` | `891.4 tok/s` | `869.8 tok/s` | `140.6 tok/s` | `89.8 tok/s` | `15.28 GiB` |
+| `Qwen3.5-27B` | `W4A16_G128` | `a770-16g-zen4` | `9.2 s` | `899.9 tok/s` | `931.9 tok/s` | `27.0 tok/s` | `25.7 tok/s` | `13.58 GiB` |
+| `Qwen3-8B` | `W4A16_G128` | `a770-16g-zen4` | `3.6 s` | `3,590.6 tok/s` | `3,226.7 tok/s` | `80.9 tok/s` | `65.8 tok/s` | `5.13 GiB` |
+| `Inkling-2-Mini` | `NVFP4_G16` | `a770-16g-zen4` | `16.5 s` | `659.9 tok/s` | `623.7 tok/s` | `89.1 tok/s` | `71.0 tok/s` | `13.66 GiB` |
 | `gpt-oss-20b` | `MXFP4_G32` | `a770-16g-zen4` | `12.8 s` | `622.4 tok/s` | `606.4 tok/s` | `108.7 tok/s` | `97.7 tok/s` | `11.08 GiB` |
 | `GLM-4.7-Flash` | `W4A16_G128` | `a770-16g-zen4` | `8.9 s` | `697.8 tok/s` | `514.6 tok/s` | `59.4 tok/s` | `49.2 tok/s` | `15.31 GiB` |
 
@@ -37,6 +41,7 @@ Locked dataset (`--public-dataset spec_bench --tokenizer builtin --warmup-reques
 |---|---|---|---:|---:|---:|---:|---:|---:|
 | `Qwen4-35B-A3B` | Pure | `a770-16g-zen4` | `98.0 ms` | `7.48 ms` | `133.7 / 133.1` | `126.1 tok/s` | — | `1.00x` |
 | `Qwen4-35B-A3B` | Embedded MTP | `a770-16g-zen4` | `167.6 ms` | `6.44 ms` | `155.3 / 155.8` | `134.1 tok/s` | `53.5% / 1.53` | `1.17x` |
+| `Qwen4-35B-A3B` | DFlash2 | `a770-16g-zen4` | `231.1 ms` | `9.19 ms` | `108.8 / 113.4` | `96.2 tok/s` | — | `0.85x` |
 | `Qwen3.8-Flash-Next (180B)` | Pure | `a770-16g-zen4` | `531.5 ms` | `23.65 ms` | `42.3 / 42.8` | `38.2 tok/s` | — | `1.00x` |
 | `Qwen3.8-Flash-Next (180B)` | Embedded MTP | `a770-16g-zen4` | `891.4 ms` | `21.15 ms` | `47.3 / 47.2` | `37.1 tok/s` | `69.5% / 1.69` | `1.10x` |
 | `Qwen3.8-Flash-Next (180B)` | DFlash2 | `a770-16g-zen4` | `881.1 ms` | `33.34 ms` | `30.0 / 30.1` | `24.8 tok/s` | `— / 1.91` | `0.70x` |
@@ -46,6 +51,13 @@ Locked dataset (`--public-dataset spec_bench --tokenizer builtin --warmup-reques
 | `Qwen3.5-35B-A3B` | Pure | `a770-16g-zen4` | `97.2 ms` | `7.50 ms` | `133.3 / 130.5` | `123.4 tok/s` | — | `1.00x` |
 | `Qwen3-Coder-30B-A3B` | Pure | `a770-16g-zen4` | `60.8 ms` | `7.11 ms` | `140.7 / 140.9` | `134.7 tok/s` | — | `1.00x` |
 | `Llama-3.1-8B-Instruct` | Pure | `a770-16g-zen4` | `42.2 ms` | `11.63 ms` | `86.0 / 87.5` | `84.3 tok/s` | — | `1.00x` |
+| `Qwen3-30B-A3B` | Pure | `a770-16g-zen4` | `63.8 ms` | `7.16 ms` | `139.7 / 140.5` | `133.7 tok/s` | — | `1.00x` |
+| `Qwen3.5-27B` | Pure | `a770-16g-zen4` | `201.8 ms` | `37.07 ms` | `27.0 / 27.1` | `26.4 tok/s` | — | `1.00x` |
+| `Qwen3.5-27B` | DFlash | `a770-16g-zen4` | `431.7 ms` | `20.03 ms` | `49.9 / 53.6` | `45.0 tok/s` | — | `1.98x` |
+| `Qwen3-8B` | Pure | `a770-16g-zen4` | `46.2 ms` | `12.43 ms` | `80.5 / 80.6` | `79.0 tok/s` | — | `1.00x` |
+| `Qwen3-8B` | DFlash | `a770-16g-zen4` | `123.1 ms` | `22.50 ms` | `44.5 / 51.0` | `46.5 tok/s` | — | `0.63x` |
+| `Inkling-2-Mini` | Pure | `a770-16g-zen4` | `175.4 ms` | `11.35 ms` | `88.1 / 88.7` | `82.3 tok/s` | — | `1.00x` |
+| `Inkling-2-Mini` | DSpark | `a770-16g-zen4` | `198.2 ms` | `22.08 ms` | `45.3 / 48.0` | `43.8 tok/s` | — | `0.54x` |
 | `gpt-oss-20b` | Pure | `a770-16g-zen4` | `139.6 ms` | `9.20 ms` | `108.7 / 110.6` | `101.0 tok/s` | — | `1.00x` |
 | `GLM-4.7-Flash` | Pure | `a770-16g-zen4` | `107.6 ms` | `19.03 ms` | `52.6 / 56.9` | `51.5 tok/s` | — | `1.00x` |
 
@@ -59,49 +71,24 @@ Locked dataset (`--public-dataset spec_bench --tokenizer builtin --warmup-reques
 | `Qwen3.5-35B-A3B` | `a770-16g-zen4` | `PASS` | `6/6` | `15.71 GiB` |
 | `Qwen3-Coder-30B-A3B` | `a770-16g-zen4` | `PASS` | `6/6` | `15.29 GiB` |
 | `Llama-3.1-8B-Instruct` | `a770-16g-zen4` | `PASS` | `6/6` | `4.93 GiB` |
+| `Qwen3-30B-A3B` | `a770-16g-zen4` | `PASS` | `6/6` | `15.29 GiB` |
+| `Qwen3.5-27B` | `a770-16g-zen4` | `FAIL` | `5/6` | `13.58 GiB` |
+| `Qwen3-8B` | `a770-16g-zen4` | `FAIL` | `5/6` | `5.13 GiB` |
+| `Inkling-2-Mini` | `a770-16g-zen4` | `FAIL` | `5/6` | `14.53 GiB` |
 | `gpt-oss-20b` | `a770-16g-zen4` | `PASS` | `6/6` | `11.09 GiB` |
 | `GLM-4.7-Flash` | `a770-16g-zen4` | `PASS` | `6/6` | `15.34 GiB` |
 <!-- BENCHMARK_MATRIX:END -->
 
-## Pre-Matrix Sweeps (Pending Ledger Backfill)
+## Notes
 
-The remaining four supported models below were measured on `v0.1.1` before `benchmarks/matrix.json` was locked (all models with locked ledgers are tracked exclusively in the declarative matrix above).
-
-### Offline Hardware (`xedeek bench`, Pre-Matrix)
-
-Cold salted prompts (`--cache-mode cold --warmup 1 --repetitions 2`, greedy `temp = 0.0`), measured on the Primary Host:
-
-| Model | Quant | Cold Load | `pp512` | `pp2048` | Pure `tg128` | Spec `tg128` | Peak VRAM |
-|---|---|---:|---:|---:|---:|---:|---:|
-| `Qwen3-30B-A3B` | `W4A16_G128` | `10.2 s` | `2,087 tok/s` | `1,964 tok/s` | `161.4 tok/s` | — | `15.2 GiB` |
-| `Qwen3.5-27B` | `W4A16_G128` | `16.0 s` | `991 tok/s` | `951 tok/s` | `27.0 tok/s` | `82.3 tok/s` (DFlash) | `12.8 / 14.1 GiB` |
-| `Qwen3-8B` | `W4A16_G128` | `4.1 s` | `4,222 tok/s` | `3,233 tok/s` | `80.9 tok/s` | `196.9 tok/s` (DFlash) | `4.3 / 5.2 GiB` |
-| `Inkling-2-Mini` | `NVFP4_G16` | `20.1 s` | `739 tok/s` | `692 tok/s` | `90.1 tok/s` | `131.3 tok/s` (DSpark) | `13.7 / 13.9 GiB` |
-
-Notes:
-
-- `Qwen3-30B-A3B` runs `128/128` experts resident in VRAM at calibrated `15.375 GiB` (`1.49 GiB` host RSS).
-- `Qwen3-8B` uses a synthesized `32K` `W4A16_G128` pruned draft LM head; `Qwen3.5-27B` shares Target's full-vocab 4-bit LM head (`83.7%` D2D ceiling on pure decode).
-- `Inkling-2-Mini` `pp512`/`pp2048` reflect Dynamic Top-K (`0.85/4`; exact top-8 prefill is `664` / `628 tok/s`) with per-head `Q8_0` KV (`16K` context in `13.66 GiB` VRAM).
-
-### Online Serving & Qualification (`xedeek bench serve` & `xedeek qualify`, Pre-Matrix)
-
-Continuous-batching sweeps at `ISL = 512, OSL = 128, ignore_eos = true` plus live qualification (`load`, `chat`, `reasoning`, `tools`, `needle`, DRM memory) on the Primary Host:
-
-| Model | `B=1` Decode | Peak Batch (Sys Out) | Warm Prefix Cache | Qualification | Peak VRAM |
-|---|---:|---:|---|---|---:|
-| `Qwen3-30B-A3B` | `136.8 tok/s` | `162.6 tok/s` (`B=2`) | `16.0×` (`8K` L2) | `8K` needle, chat, tools PASS | `15.2 GiB` |
-| `Qwen3.5-27B` | `39.3 tok/s` (DFlash) | `38.1 tok/s` (`B=2`) | `13.7×` pure / `6.2×` DFlash (`8K` L2) | `8K` needle, chat, tools PASS | `12.8 / 14.1 GiB` |
-| `Qwen3-8B` | `92.8 tok/s` (DFlash) | `268.7 tok/s` (`B=8`) | `7,680` cached (`0.34 s` @ `8K`) | `8K` needle, chat, tools PASS | `5.2 / 9.7 GiB` |
-| `Inkling-2-Mini` | `80.9 tok/s` (`1.07 s` TTFT) | `B=1` only | N/A | `8K` needle, chat, reasoning, tools PASS | `13.7 / 14.5 GiB` |
-
-Notes:
-
-- `Qwen4-35B-A3B` peak continuous batching reaches `162.5 tok/s` at `B=4` (`15.7×` `16K` L2/L3 warm cache speedup), and its 27L CPU Vision encoder (`xedeek-hf::vision`) verifies at `cos = 0.99999998` with `0 B` VRAM.
-- `Qwen3.8-Flash-Next` (`180B`) reaches `72.3 tok/s` on high-acceptance multi-turn code editing with `DFlash2` (`majflt = 0`), and `71.3 tok/s` MTP `d0` on the `192 GiB` Secondary Host (`ram_prewarm` + CCD-spread `16T` AVX2). Its `W3_GU_W4_DN` checkpoint (`fdkevin/Qwen3.8-Flash-Next-W3GuW4Dn-AutoRound`, 32 isolated pure-PLE shards) fits `+18` more hot experts in VRAM (`126/512`), cuts host RSS by `-8.20 GiB` (`55.13 GiB`, `Δmajflt = 0`, `Δswap = 0 B`), boosts Spec-Bench MTP by `+13.2%` (`53.43` mean / `54.71` p50 tok/s; L1 `tg128@d4096 = 56.96 tok/s`, `1.80 tok/stp`), and passes `6/6` `16K` qualify on both `mtp` (`16.0×` L1 speedup) and `pure` (`15.7×`).
-- `gpt-oss-20b` (`MXFP4_G32`, `32/32` experts resident in VRAM, `0.00 GiB` GTT) achieves `40.1×` L1 warm prefix-cache speedup on `needle@16384` (`0.700 s` Turn 2), `0.516 req/s` (`195.71` avg output tokens) on Spec-Bench, bit-exact cold/warm greedy parity, and boots native `128K` context in `12.25 GiB` VRAM / `0.00 GiB` GTT (`tg16@d512 = 105.50 tok/s`).
-- `GLM-4.7-Flash` (`MlaMoe`, compressed `672 B/tok/layer` `Q8_0_G32 + FP16 k_pe` MLA KV) achieves `68.0×` L1 warm prefix-cache speedup on `needle@16384` (`1.174 s` Turn 2), `0.304 req/s` (`169.25` avg output tokens) on Spec-Bench, bit-exact `541/541` cold/warm parity, fits `64/64` experts 100%-VRAM resident at `16K` (`15.25 GiB` VRAM / `1.85 GiB` RSS, `861.3 pp512` / `60.60 tg128`), and boots native `128K` in `15.30 GiB` VRAM / `0.03 GiB` GTT (`48/64` hot, `tg16@d512 = 51.00 tok/s`).
-- `Qwen3-8B` and `Qwen3.5-27B` `reasoning` gates exceed the default token budget inside `<think>` blocks; `Qwen3-30B-A3B-Instruct-2507` is a non-thinking checkpoint (`exact_match = true`, `think_sep = false`).
+- **`Qwen4-35B-A3B`**: Peak continuous batching reaches `162.5 tok/s` at `B=4` (`15.7×` `16K` L2/L3 warm cache speedup), and its 27L CPU Vision encoder (`xedeek-hf::vision`) verifies at `cos = 0.99999998` with `0 B` VRAM. Embedded MTP (`155.8 tok/s`) outperforms standalone `DFlash2` (`113.4 tok/s`, `0.43 req/s`) on `W3_GU_W4_DN`.
+- **`Qwen3.8-Flash-Next` (`180B`)**: Reaches `72.3 tok/s` on high-acceptance multi-turn code editing with `DFlash2` (`majflt = 0`), and `71.3 tok/s` MTP `d0` on the `192 GiB` Secondary Host (`ram_prewarm` + CCD-spread `16T` AVX2). Its `W3_GU_W4_DN` checkpoint (`fdkevin/Qwen3.8-Flash-Next-W3GuW4Dn-AutoRound`, 32 isolated pure-PLE shards) fits `+18` more hot experts in VRAM (`126/512`), cuts host RSS by `-8.20 GiB` (`55.13 GiB`, `Δmajflt = 0`, `Δswap = 0 B`), boosts Spec-Bench MTP by `+13.2%` (`53.43` mean / `54.71` p50 tok/s; L1 `tg128@d4096 = 56.96 tok/s`, `1.80 tok/stp`), and passes `6/6` `16K` qualify on both `mtp` (`16.0×` L1 speedup) and `pure` (`15.7×`).
+- **`Qwen3.5-27B`**: `z-lab/Qwen3.5-27B-DFlash` delivers **`+97.6%`** on real-workload Spec-Bench (`53.56` vs `27.10 tok/s`) and **`2.27×`** on L1 `d4096` (`58.43` vs `25.70 tok/s`, `3.46 tok/stp`) while sharing Target's 4-bit LM head (`14.82 GiB` VRAM); warm `needle@16384` speeds up `22.4×` (`21.50 s` → `0.96 s`), and `reasoning` emits coherent `<think>` separation hitting prose/token budget.
+- **`Qwen3-30B-A3B`**: Passes `6/6` `16K` qualify (`17.4×` warm needle speedup, `119/128` hot experts at `32K` `q8`; packs `128/128` resident at `16K` with `1.49 GiB` RSS), reaching `162.6 tok/s` at `B=2` continuous batching (`0.63 req/s` on Spec-Bench).
+- **`Qwen3-8B`**: Reaches `155.48 tok/s` (`4.17 tok/stp`) with `DFlash` at `d4096` and `268.7 tok/s` at `B=8` continuous batching (`11.4×` warm `needle@16384` speedup); its `reasoning` gate exhausts the `1,024`-token cap inside `<think>` before closing `</think>`.
+- **`Inkling-2-Mini`**: Lossless `NVFP4_G16` (`128/128` experts in `13.66 GiB` VRAM) reaches `104.93 tok/s` (`5.09 tok/stp`) with `DSpark` at `d4096`. On `qualify --needle-ctx 16384`, `load`/`chat`/`reasoning` (`955`)/`tools`/`memory` and BOTH needle retrieval turns (`t1_hit=true`, `t2_hit=true` at `15.4K` tokens) succeed; `needle` reports `FAIL` solely because `InklingTarget` does not yet implement L1 in-place prefix reuse (`t2_cached=0`).
+- **`gpt-oss-20b`**: Native `MXFP4_G32` (`32/32` experts resident, `0.00 GiB` GTT) achieves `40.1×` L1 warm prefix-cache speedup on `needle@16384` (`0.700 s` Turn 2), `0.516 req/s` (`195.71` avg output tokens) on Spec-Bench, bit-exact cold/warm greedy parity, and boots native `128K` context in `12.25 GiB` VRAM / `0.00 GiB` GTT (`tg16@d512 = 105.50 tok/s`).
+- **`GLM-4.7-Flash`**: Unified `MlaMoe` (compressed `672 B/tok/layer` `Q8_0_G32 + FP16 k_pe` MLA KV) achieves `68.0×` L1 warm prefix-cache speedup on `needle@16384` (`1.174 s` Turn 2), `0.304 req/s` (`169.25` avg output tokens) on Spec-Bench, bit-exact `541/541` cold/warm parity, fits `64/64` experts 100%-VRAM resident at `16K` (`15.25 GiB` VRAM / `1.85 GiB` RSS, `861.3 pp512` / `60.60 tg128`), and boots native `128K` in `15.30 GiB` VRAM / `0.03 GiB` GTT (`48/64` hot, `tg16@d512 = 51.00 tok/s`).
 
 ## Secondary Host (Arc A770 16GB @ `17.5 Gbps` + EPYC 7532)
 

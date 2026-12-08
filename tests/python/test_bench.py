@@ -294,13 +294,13 @@ def test_validate_ledger_catches_protocol_drift_and_undeclared_strategy() -> Non
 
     bad = copy.deepcopy(good)
     bad["protocol_sha256"] = "0" * 64
-    bad["layer2"]["dflash2"] = {"tok_s_total": 99.0}
+    bad["layer2"]["dspark"] = {"tok_s_total": 99.0}
     errors = bench.validate_ledger(
         bad, matrix, expected_sha, expected_host="a770-16g-zen4", expected_model="qwen4-35b-a3b"
     )
     joined = "\n".join(errors)
     assert "protocol_sha256 drift" in joined
-    assert "strategy 'dflash2' not declared" in joined
+    assert "strategy 'dspark' not declared" in joined
 
 
 def test_run_benchmark_executes_all_three_layers_and_writes_valid_ledger(tmp_path: Path) -> None:
@@ -342,11 +342,11 @@ def test_run_benchmark_executes_all_three_layers_and_writes_valid_ledger(tmp_pat
     assert written["layer1"]["load_s"] == 11.2
     assert written["layer1"]["prefill_tok_s"]["pp2048"] == 2010.25
     assert written["layer1"]["decode_tok_s"]["tg128@d4096"] == 121.8
-    assert sorted(written["layer2"].keys()) == ["mtp", "pure"]
+    assert sorted(written["layer2"].keys()) == ["dflash2", "mtp", "pure"]
     assert written["layer2"]["mtp"]["accept_rate"] == 0.55
     assert written["layer2"]["mtp"]["tokens_per_step"] == 1.55
     assert written["layer3"]["ok"] is True
-    assert len(captured) == 5  # git + L1 bench + L2 pure + L2 mtp + L3 qualify
+    assert len(captured) == 6  # git + L1 bench + L2 pure + L2 mtp + L2 dflash2 + L3 qualify
     l2_cmd = captured[2]
     assert "--public-dataset" in l2_cmd
     assert l2_cmd[l2_cmd.index("--public-dataset") + 1] == "spec_bench"
