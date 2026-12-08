@@ -1,12 +1,11 @@
 //! Single-token (`M=1`) and batched (`M=B`) heterogeneous decode pipelines for `FlashNextRunner`.
 
 mod batch;
-mod moe;
+pub(crate) mod moe;
 pub(crate) mod sparse_qsa;
 mod sparse_qsa_nvme;
 
 pub use batch::forward_batch_decode_slots;
-pub(crate) use moe::supports_fused_router_shared_gu;
 
 use xedeek_core::AttnGateType;
 
@@ -14,10 +13,10 @@ use crate::flash_next::kernels::{
     dispatch_gdn_qkv_z, dispatch_qsa_qkv_gate_idx, hc_block_inject, hc_input_mix,
 };
 use crate::flash_next::model_config_types::{
-    OP_TAG_GDN_AB_CONV, OP_TAG_GDN_OUT, OP_TAG_GDN_QKV_Z, OP_TAG_GDN_RECURRENT, OP_TAG_HC_INJECT,
-    OP_TAG_QSA_ALL,
+    DevSlice, DynamicHcDeviceWeights, LinearWeight, OP_TAG_GDN_AB_CONV, OP_TAG_GDN_OUT,
+    OP_TAG_GDN_QKV_Z, OP_TAG_GDN_RECURRENT, OP_TAG_HC_INJECT, OP_TAG_QSA_ALL,
 };
-use crate::flash_next::model_types::LoadedModel;
+use crate::flash_next::model_types::{LayerDeviceWeights, LoadedModel};
 use crate::flash_next::runtime_ops::{
     ensure_kv_backing_for_range_slot, run_dynamic_hc_input, stage_token_embeddings,
 };
@@ -110,6 +109,341 @@ pub fn forward_single_token_slot(
     out
 }
 
+/// Runs 4-stream Dynamic-HC or static `hc_input_mix` (+ optional `rmsnorm`) for `m` tokens.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared HC/DHC input mix + RMSNorm dispatch across M=1, M=B, and verify"
+)]
+pub(crate) fn run_hc_input_norm(
+    model: &mut LoadedModel,
+    dhc: &DynamicHcDeviceWeights,
+    hc_pre: DevSlice,
+    hc_res: Option<DevSlice>,
+    norm_w: DevSlice,
+    m: usize,
+    write_post: bool,
+    run_rmsnorm: bool,
+) -> Result<(), EngineError> {
+    let (hidden, eps) = (model.config.hidden_size as i32, model.config.rms_norm_eps);
+    if dhc.active {
+        return run_dynamic_hc_input(
+            model,
+            dhc,
+            model.ws.x_hc,
+            model.ws.norm,
+            write_post.then_some(model.ws.hc_post.addr),
+            m as i32,
+        );
+    }
+    let list = model.runtime.compute()?;
+    for ti in 0..m {
+        let xhc_t = model
+            .ws
+            .x_hc
+            .offset_bytes(ti * 4 * (hidden as usize) * 2)
+            .addr;
+        let xin_t = model.ws.x_in.offset_bytes(ti * (hidden as usize) * 2).addr;
+        hc_input_mix(
+            &model.catalog,
+            list,
+            xhc_t,
+            hc_pre.addr,
+            xin_t,
+            hidden,
+            1,
+            hc_res.map(|r| r.addr),
+            hc_res.map(|_| xhc_t),
+        )?;
+    }
+    if run_rmsnorm {
+        xedeek_l0::MiscKernels::new(&model.catalog).rmsnorm(
+            list,
+            model.ws.x_in.addr,
+            norm_w.addr,
+            model.ws.norm.addr,
+            m as i32,
+            hidden,
+            eps,
+            None,
+            &[],
+        )?;
+    }
+    Ok(())
+}
+
+/// Injects one `[m, hidden]` block output back into `ws.x_hc` using DHC or static `h_post`.
+pub(crate) fn inject_hc_block(
+    model: &mut LoadedModel,
+    dhc_active: bool,
+    block_out: DevSlice,
+    hc_post_static: DevSlice,
+    m: usize,
+) -> Result<(), EngineError> {
+    let hidden = model.config.hidden_size as i32;
+    let list = model.runtime.compute()?;
+    list.set_profile_tag(OP_TAG_HC_INJECT);
+    if dhc_active {
+        hc_block_inject(
+            &model.catalog,
+            list,
+            model.ws.x_hc.addr,
+            block_out.addr,
+            model.ws.hc_post.addr,
+            model.ws.x_hc.addr,
+            hidden,
+            m as i32,
+            None,
+        )?;
+        return Ok(());
+    }
+    for ti in 0..m {
+        let xhc_t = model
+            .ws
+            .x_hc
+            .offset_bytes(ti * 4 * (hidden as usize) * 2)
+            .addr;
+        let bo_t = block_out.offset_bytes(ti * (hidden as usize) * 2).addr;
+        hc_block_inject(
+            &model.catalog,
+            list,
+            xhc_t,
+            bo_t,
+            hc_post_static.addr,
+            xhc_t,
+            hidden,
+            1,
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+/// Launches either fused `w4a16_linear_hc_inject` directly into `ws.x_hc` or standard `linear_f16` into `ws.attn_proj`.
+pub(crate) fn launch_linear_or_hc_inject(
+    model: &mut LoadedModel,
+    x_addr: u64,
+    weight: &LinearWeight,
+    m: i32,
+    fuse_hc_inject: bool,
+    post_addr: u64,
+    post_stride: i32,
+) -> Result<(), EngineError> {
+    let list = model.runtime.compute()?;
+    if fuse_hc_inject {
+        xedeek_l0::W4a16Kernels::new(&model.catalog).w4a16_linear_hc_inject(
+            list,
+            x_addr,
+            weight.w.addr,
+            weight.s.addr,
+            model.ws.x_hc.addr,
+            post_addr,
+            post_stride,
+            m,
+            weight.out_features,
+            weight.in_features,
+            None,
+            &[],
+        )?;
+    } else {
+        weight.linear_f16(&model.catalog, list, x_addr, model.ws.attn_proj.addr, m)?;
+    }
+    Ok(())
+}
+
+/// Dispatches dense QSA `qknorm_prope_kvwrite[_with_idx]` into `kv_layers[dl.qsa_idx]`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors dense QSA QKNorm + RoPE + paged KV write kernel operands"
+)]
+pub(crate) fn run_dense_qsa_kvwrite(
+    model: &mut LoadedModel,
+    dl: &LayerDeviceWeights,
+    qkv_addr: u64,
+    q_rot_addr: u64,
+    idx_qk_addr: u64,
+    k_idx_cache: DevSlice,
+    page_tbl: u64,
+    m: i32,
+    pos_start: i32,
+    has_idx: bool,
+    sparse_budget: usize,
+) -> Result<(), EngineError> {
+    let (n_heads, n_kv, eps) = (
+        model.config.num_attention_heads as i32,
+        model.config.num_key_value_heads as i32,
+        model.config.rms_norm_eps,
+    );
+    let kv = &model.kv_layers[dl.qsa_idx as usize];
+    let (kp, ks, vp, vs) = (
+        kv.k_pages.device_addr(),
+        kv.k_scales.device_addr(),
+        kv.v_pages.device_addr(),
+        kv.v_scales.device_addr(),
+    );
+    let (rope_cos, rope_sin) = model.rope_addrs();
+    let need_idx_cache = has_idx
+        && k_idx_cache.addr != 0
+        && model.max_ctx > sparse_budget
+        && model.config.qsa_compress > 0;
+    let list = model.runtime.compute()?;
+    if need_idx_cache {
+        xedeek_l0::AttnKernels::new(&model.catalog).qknorm_prope_kvwrite_with_idx(
+            list,
+            qkv_addr,
+            dl.q_norm.opt_addr(),
+            dl.k_norm.opt_addr(),
+            rope_cos,
+            rope_sin,
+            q_rot_addr,
+            kp,
+            ks,
+            vp,
+            vs,
+            page_tbl,
+            idx_qk_addr,
+            dl.idx_q_norm.opt_addr(),
+            dl.idx_k_norm.opt_addr(),
+            None,
+            k_idx_cache.opt_addr(),
+            model.config.qsa_compress as i32,
+            m,
+            pos_start,
+            None,
+            n_heads,
+            n_kv,
+            eps,
+            None,
+            &[],
+        )?;
+    } else {
+        xedeek_l0::AttnKernels::new(&model.catalog).qknorm_prope_kvwrite(
+            list,
+            qkv_addr,
+            dl.q_norm.opt_addr(),
+            dl.k_norm.opt_addr(),
+            rope_cos,
+            rope_sin,
+            q_rot_addr,
+            kp,
+            ks,
+            vp,
+            vs,
+            page_tbl,
+            m,
+            pos_start,
+            None,
+            n_heads,
+            n_kv,
+            eps,
+            None,
+            &[],
+        )?;
+    }
+    Ok(())
+}
+
+/// Runs single-row (`m = 1`) QSA attention for `slot` (host-sparse, in-VRAM sparse, or dense split-GQA).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors per-slot single-row QSA decode addresses across M=1 and M=B"
+)]
+pub(super) fn run_qsa_row_slot(
+    model: &mut LoadedModel,
+    layer: usize,
+    slot: usize,
+    dl: &LayerDeviceWeights,
+    qkv_addr: u64,
+    q_rot_addr: u64,
+    gate_addr: Option<u64>,
+    attn_out_addr: u64,
+    idx_qk_addr: u64,
+    pos: usize,
+    has_idx: bool,
+    sparse_budget: usize,
+    gate_type: AttnGateType,
+) -> Result<(), EngineError> {
+    let k_idx_cache = model.layer_qsa_k_idx_slot(layer, slot);
+    let host_migrated = model.host_sparse_kv_slot(slot).is_some_and(|h| h.migrated);
+    if host_migrated {
+        run_host_sparse_qsa_row_slot(
+            model,
+            slot,
+            dl,
+            qkv_addr,
+            q_rot_addr,
+            gate_addr,
+            attn_out_addr,
+            idx_qk_addr,
+            k_idx_cache,
+            pos,
+            gate_type,
+        )
+    } else if has_idx && k_idx_cache.addr != 0 && pos >= sparse_budget {
+        run_in_vram_sparse_qsa_row_slot(
+            model,
+            slot,
+            dl,
+            qkv_addr,
+            q_rot_addr,
+            gate_addr,
+            attn_out_addr,
+            idx_qk_addr,
+            k_idx_cache,
+            pos,
+            gate_type,
+        )
+    } else {
+        let page_tbl = model.kv_page_table_addr(slot);
+        run_dense_qsa_kvwrite(
+            model,
+            dl,
+            qkv_addr,
+            q_rot_addr,
+            idx_qk_addr,
+            k_idx_cache,
+            page_tbl,
+            1,
+            pos as i32,
+            has_idx,
+            sparse_budget,
+        )?;
+        let kv = &model.kv_layers[dl.qsa_idx as usize];
+        let (kp, ks, vp, vs) = (
+            kv.k_pages.device_addr(),
+            kv.k_scales.device_addr(),
+            kv.v_pages.device_addr(),
+            kv.v_scales.device_addr(),
+        );
+        let (n_heads, n_kv) = (
+            model.config.num_attention_heads as i32,
+            model.config.num_key_value_heads as i32,
+        );
+        let list = model.runtime.compute()?;
+        xedeek_l0::AttnKernels::new(&model.catalog).gqa_decode_256_split(
+            list,
+            q_rot_addr,
+            gate_addr,
+            kp,
+            ks,
+            vp,
+            vs,
+            page_tbl,
+            model.ws.gqa_split_scratch.addr,
+            attn_out_addr,
+            1,
+            pos as i32,
+            None,
+            n_heads,
+            n_kv,
+            gate_type,
+            None,
+            None,
+            &[],
+        )?;
+        Ok(())
+    }
+}
+
 pub(super) fn run_layers_m1_slot(
     model: &mut LoadedModel,
     slot: usize,
@@ -124,8 +458,6 @@ pub(super) fn run_layers_m1_slot(
     let eps = model.config.rms_norm_eps;
     let q_dim = model.config.q_dim() as i32;
     let qkv_dim = model.config.qkv_dim() as i32;
-    let n_heads = model.config.num_attention_heads as i32;
-    let n_kv = model.config.num_key_value_heads as i32;
     let gdn_qkv_dim = model.config.gdn_qkv_dim() as i32;
     let gdn_v_dim = model.config.gdn_v_dim() as i32;
     let gdn_kh = model.config.gdn_num_k_heads as i32;
@@ -156,41 +488,16 @@ pub(super) fn run_layers_m1_slot(
             }
         }
 
-        if dl.attn_dhc.active {
-            run_dynamic_hc_input(
-                model,
-                &dl.attn_dhc,
-                model.ws.x_hc,
-                model.ws.norm,
-                Some(model.ws.hc_post.addr),
-                1,
-            )?;
-        } else {
-            let list = model.runtime.compute()?;
-            hc_input_mix(
-                &model.catalog,
-                list,
-                model.ws.x_hc.addr,
-                dl.attn_hc_pre.addr,
-                model.ws.x_in.addr,
-                hidden,
-                1,
-                Some(dl.attn_hc_res.addr),
-                Some(model.ws.x_hc.addr),
-            )?;
-            let list = model.runtime.compute()?;
-            xedeek_l0::MiscKernels::new(&model.catalog).rmsnorm(
-                list,
-                model.ws.x_in.addr,
-                dl.attn_norm.addr,
-                model.ws.norm.addr,
-                1,
-                hidden,
-                eps,
-                None,
-                &[],
-            )?;
-        }
+        run_hc_input_norm(
+            model,
+            &dl.attn_dhc,
+            dl.attn_hc_pre,
+            Some(dl.attn_hc_res),
+            dl.attn_norm,
+            1,
+            true,
+            true,
+        )?;
 
         let sparse_budget = sparse_budget_for(model);
         let a_post = if dl.attn_dhc.active {
@@ -267,37 +574,20 @@ pub(super) fn run_layers_m1_slot(
                 &[],
             )?;
             list.set_profile_tag(OP_TAG_GDN_OUT);
-            if fuse_attn_hc {
-                xedeek_l0::W4a16Kernels::new(&model.catalog).w4a16_linear_hc_inject(
-                    list,
-                    model.ws.gdn_out.addr,
-                    dl.gdn_out.w.addr,
-                    dl.gdn_out.s.addr,
-                    model.ws.x_hc.addr,
-                    a_post,
-                    0,
-                    1,
-                    hidden,
-                    gdn_v_dim,
-                    None,
-                    &[],
-                )?;
-            } else {
-                dl.gdn_out.linear_f16(
-                    &model.catalog,
-                    list,
-                    model.ws.gdn_out.addr,
-                    model.ws.attn_proj.addr,
-                    1,
-                )?;
-            }
+            launch_linear_or_hc_inject(
+                model,
+                model.ws.gdn_out.addr,
+                &dl.gdn_out,
+                1,
+                fuse_attn_hc,
+                a_post,
+                0,
+            )?;
         } else {
             let has_gate = dl.gate_w.addr != 0 && gate_type != AttnGateType::None;
             let has_idx = dl.idx_qk_w.addr != 0;
-            let k_idx_cache = model.layer_qsa_k_idx_slot(l, slot);
             let list = model.runtime.compute()?;
             list.set_profile_tag(OP_TAG_QSA_ALL);
-            let kv_dim = (qkv_dim - q_dim) / 2;
             dispatch_qsa_qkv_gate_idx(
                 &model.catalog,
                 list,
@@ -310,209 +600,56 @@ pub(super) fn run_layers_m1_slot(
                 has_idx,
                 1,
                 q_dim,
-                kv_dim,
+                (qkv_dim - q_dim) / 2,
                 idx_qk_dim,
                 hidden,
             )?;
-
-            let host_migrated = model.host_sparse_kv_slot(slot).is_some_and(|h| h.migrated);
-            let gate_addr = has_gate.then_some(model.ws.attn_gate.addr);
-            if host_migrated {
-                run_host_sparse_qsa_row_slot(
-                    model,
-                    slot,
-                    dl,
-                    model.ws.qkv.addr,
-                    model.ws.q_rot.addr,
-                    gate_addr,
-                    model.ws.attn_out.addr,
-                    model.ws.qsa_idx_qk_f16.addr,
-                    k_idx_cache,
-                    pos,
-                    gate_type,
-                )?;
-            } else if has_idx && k_idx_cache.addr != 0 && pos >= sparse_budget {
-                run_in_vram_sparse_qsa_row_slot(
-                    model,
-                    slot,
-                    dl,
-                    model.ws.qkv.addr,
-                    model.ws.q_rot.addr,
-                    gate_addr,
-                    model.ws.attn_out.addr,
-                    model.ws.qsa_idx_qk_f16.addr,
-                    k_idx_cache,
-                    pos,
-                    gate_type,
-                )?;
-            } else {
-                let q_idx = dl.qsa_idx as usize;
-                let page_tbl = model.kv_page_table_addr(slot);
-                let kv_buf = &model.kv_layers[q_idx];
-                let (kp, ks, vp, vs) = (
-                    kv_buf.k_pages.device_addr(),
-                    kv_buf.k_scales.device_addr(),
-                    kv_buf.v_pages.device_addr(),
-                    kv_buf.v_scales.device_addr(),
-                );
-                let (rope_cos, rope_sin) = model.rope_addrs();
-                let list = model.runtime.compute()?;
-                let need_idx_cache = has_idx
-                    && k_idx_cache.addr != 0
-                    && model.max_ctx > sparse_budget
-                    && model.config.qsa_compress > 0;
-                if need_idx_cache {
-                    xedeek_l0::AttnKernels::new(&model.catalog).qknorm_prope_kvwrite_with_idx(
-                        list,
-                        model.ws.qkv.addr,
-                        dl.q_norm.opt_addr(),
-                        dl.k_norm.opt_addr(),
-                        rope_cos,
-                        rope_sin,
-                        model.ws.q_rot.addr,
-                        kp,
-                        ks,
-                        vp,
-                        vs,
-                        page_tbl,
-                        model.ws.qsa_idx_qk_f16.addr,
-                        dl.idx_q_norm.opt_addr(),
-                        dl.idx_k_norm.opt_addr(),
-                        None,
-                        k_idx_cache.opt_addr(),
-                        model.config.qsa_compress as i32,
-                        1,
-                        pos as i32,
-                        None,
-                        n_heads,
-                        n_kv,
-                        eps,
-                        None,
-                        &[],
-                    )?;
-                } else {
-                    xedeek_l0::AttnKernels::new(&model.catalog).qknorm_prope_kvwrite(
-                        list,
-                        model.ws.qkv.addr,
-                        dl.q_norm.opt_addr(),
-                        dl.k_norm.opt_addr(),
-                        rope_cos,
-                        rope_sin,
-                        model.ws.q_rot.addr,
-                        kp,
-                        ks,
-                        vp,
-                        vs,
-                        page_tbl,
-                        1,
-                        pos as i32,
-                        None,
-                        n_heads,
-                        n_kv,
-                        eps,
-                        None,
-                        &[],
-                    )?;
-                }
-                xedeek_l0::AttnKernels::new(&model.catalog).gqa_decode_256_split(
-                    list,
-                    model.ws.q_rot.addr,
-                    gate_addr,
-                    kp,
-                    ks,
-                    vp,
-                    vs,
-                    page_tbl,
-                    model.ws.gqa_split_scratch.addr,
-                    model.ws.attn_out.addr,
-                    1,
-                    pos as i32,
-                    None,
-                    n_heads,
-                    n_kv,
-                    gate_type,
-                    None,
-                    None,
-                    &[],
-                )?;
-            }
-            let list = model.runtime.compute()?;
-            if fuse_attn_hc {
-                xedeek_l0::W4a16Kernels::new(&model.catalog).w4a16_linear_hc_inject(
-                    list,
-                    model.ws.attn_out.addr,
-                    dl.o_proj.w.addr,
-                    dl.o_proj.s.addr,
-                    model.ws.x_hc.addr,
-                    a_post,
-                    0,
-                    1,
-                    hidden,
-                    q_dim,
-                    None,
-                    &[],
-                )?;
-            } else {
-                dl.o_proj.linear_f16(
-                    &model.catalog,
-                    list,
-                    model.ws.attn_out.addr,
-                    model.ws.attn_proj.addr,
-                    1,
-                )?;
-            }
+            run_qsa_row_slot(
+                model,
+                l,
+                slot,
+                dl,
+                model.ws.qkv.addr,
+                model.ws.q_rot.addr,
+                has_gate.then_some(model.ws.attn_gate.addr),
+                model.ws.attn_out.addr,
+                model.ws.qsa_idx_qk_f16.addr,
+                pos,
+                has_idx,
+                sparse_budget,
+                gate_type,
+            )?;
+            launch_linear_or_hc_inject(
+                model,
+                model.ws.attn_out.addr,
+                &dl.o_proj,
+                1,
+                fuse_attn_hc,
+                a_post,
+                0,
+            )?;
         }
 
         if !fuse_attn_hc {
-            let list = model.runtime.compute()?;
-            list.set_profile_tag(OP_TAG_HC_INJECT);
-            hc_block_inject(
-                &model.catalog,
-                list,
-                model.ws.x_hc.addr,
-                model.ws.attn_proj.addr,
-                a_post,
-                model.ws.x_hc.addr,
-                hidden,
+            inject_hc_block(
+                model,
+                dl.attn_dhc.active,
+                model.ws.attn_proj,
+                dl.attn_hc_post,
                 1,
-                None,
             )?;
         }
 
-        if dl.mlp_dhc.active {
-            run_dynamic_hc_input(
-                model,
-                &dl.mlp_dhc,
-                model.ws.x_hc,
-                model.ws.norm,
-                Some(model.ws.hc_post.addr),
-                1,
-            )?;
-        } else {
-            let list = model.runtime.compute()?;
-            hc_input_mix(
-                &model.catalog,
-                list,
-                model.ws.x_hc.addr,
-                dl.mlp_hc_pre.addr,
-                model.ws.x_in.addr,
-                hidden,
-                1,
-                Some(dl.mlp_hc_res.addr),
-                Some(model.ws.x_hc.addr),
-            )?;
-            xedeek_l0::MiscKernels::new(&model.catalog).rmsnorm(
-                list,
-                model.ws.x_in.addr,
-                dl.mlp_norm.addr,
-                model.ws.norm.addr,
-                1,
-                hidden,
-                eps,
-                None,
-                &[],
-            )?;
-        }
+        run_hc_input_norm(
+            model,
+            &dl.mlp_dhc,
+            dl.mlp_hc_pre,
+            Some(dl.mlp_hc_res),
+            dl.mlp_norm,
+            1,
+            true,
+            true,
+        )?;
         run_moe_m1(model, l, allow_eplb, is_prefill, &mut promo_ev_pending)?;
         if l == 0 && ple_overlap {
             stage_ple_host_slot(model, slot, &[clamped_tok], pos)?;
