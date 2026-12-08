@@ -7,8 +7,7 @@ use crate::policy::ExpertResidencyTracker;
 use half::f16;
 
 pub(crate) use crate::flash_next::prep::hot_order::{
-    resolve_persisted_layer_order, save_persisted_hot_order, try_load_persisted_hot_order,
-    PersistedHotOrder,
+    resolve_persisted_layer_order, try_load_persisted_hot_order, PersistedHotOrder,
 };
 use crate::EngineError;
 
@@ -63,6 +62,7 @@ pub(crate) fn seed_layer_hot_order(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flash_next::prep::hot_order::save_persisted_hot_order;
     use crate::policy::ExpertResidencyConfig;
     use std::fs;
 

@@ -1,14 +1,12 @@
 //! Hybrid GPU-hot + Zen 4 CPU-cold Sparse MoE runner (`Qwen3-30B-A3B` `128E/top8`).
 //!
 //! Reuses [`crate::causal_actor`] (`ManagedCausalEngine`), [`CausalTarget`],
-//! `PagedKvDevice`, `LmHeadDevice`, `AuxCaptureBuf`, `DFlashTargetRef`, owned
-//! `OwnedExpertStore`, and dense attention / MoE kernel dispatch helpers.
+//! `PagedKvDevice`, `LmHeadDevice`, `AuxCaptureBuf`, `DFlashTargetRef`, and the shared
+//! `HybridMoeExec` engine.
 
 mod forward;
 mod hot_order;
 mod loader;
-mod moe_exec;
-mod moe_prefill_eplb;
 pub mod types;
 mod workspace;
 
@@ -18,16 +16,15 @@ use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::causal_actor::ManagedCausalEngine;
 use crate::causal_target::{CausalTarget, DFlashTargetRef, PrefixRestore, SpecDecodeConfig};
-use crate::dflash2::DFlash2Runner;
+use crate::models::causal::{load_dflash2_for_target, make_dflash_target_ref};
+use crate::models::l2_cache::restore_paged_kv_l2_slot;
 use crate::EngineError;
 
 use forward::{
     commit_verify_impl, decode_one_impl, forward_batch_decode_impl, prefill_chunk_slot_impl,
     prefill_impl, verify_batch_impl,
 };
-use hot_order::save_persisted_hot_order;
 use loader::{load_state, HybridMoeState};
-use moe_prefill_eplb::{commit_eplb_routes, flush_pending_promotions};
 
 pub use types::{HybridMoeOptions, HybridMoeRuntimeStats, MAX_HYBRID_MOE_BATCH_SIZE};
 
@@ -47,42 +44,21 @@ impl HybridMoeTarget {
     /// Returns cumulative MoE routing and EPLB statistics.
     #[must_use]
     pub fn runtime_stats(&self) -> HybridMoeRuntimeStats {
-        let mut agg = HybridMoeRuntimeStats {
+        let (total_routed, vram_hits, cpu_misses, eplb_promotions) =
+            self.state.moe_exec.aggregate_stats();
+        HybridMoeRuntimeStats {
             total_layer_tokens: self.state.total_layer_tokens,
-            ..Default::default()
-        };
-        for l in 0..self.state.cfg.num_hidden_layers {
-            if let Ok(st) = self.state.residency.stats(l) {
-                agg.total_routed += st.total_routed;
-                agg.vram_hits += st.vram_hits;
-                agg.cpu_misses += st.cpu_misses;
-                agg.eplb_promotions += st.decode_promotions + st.prefill_promotions;
-            }
+            total_routed,
+            vram_hits,
+            cpu_misses,
+            eplb_promotions,
         }
-        agg
     }
 
     /// Returns active hot experts pinned in VRAM per layer.
     #[must_use]
-    pub const fn hot_cap(&self) -> usize {
-        self.state.hot_cap
-    }
-
-    fn load_dflash2(
-        &mut self,
-        draft_dir: impl AsRef<Path>,
-        target_hf_dir: impl AsRef<Path>,
-    ) -> Result<DFlash2Runner, EngineError> {
-        let ctx = self.state.runtime.context().clone();
-        let lm_dtype = self.state.lm_head.dtype();
-        let list = self.state.runtime.compute()?;
-        DFlash2Runner::load_with_ctx_and_target(
-            &ctx,
-            list,
-            draft_dir,
-            Some((target_hf_dir.as_ref(), lm_dtype)),
-            self.state.max_ctx,
-        )
+    pub fn hot_cap(&self) -> usize {
+        self.state.moe_exec.runtime_meta().0
     }
 }
 
@@ -92,8 +68,7 @@ pub type HybridMoeRunner = ManagedCausalEngine<HybridMoeTarget>;
 impl HybridMoeRunner {
     /// Loads a Sparse MoE HuggingFace Safetensors directory (e.g. `Qwen3-30B-A3B`) onto Arc A770 + Zen 4 CPU.
     pub fn load(hf_dir: impl AsRef<Path>, opts: &HybridMoeOptions) -> Result<Self, EngineError> {
-        let target = HybridMoeTarget::load(hf_dir, opts)?;
-        Ok(Self::new(target))
+        Ok(Self::new(HybridMoeTarget::load(hf_dir, opts)?))
     }
 
     /// Loads a Sparse MoE HF target paired with a `DFlash2` speculative drafter HF directory.
@@ -104,7 +79,14 @@ impl HybridMoeRunner {
         spec_cfg: SpecDecodeConfig,
     ) -> Result<Self, EngineError> {
         let mut target = HybridMoeTarget::load(hf_dir.as_ref(), opts)?;
-        let dflash2 = target.load_dflash2(draft_dir, hf_dir.as_ref())?;
+        let dflash2 = load_dflash2_for_target(
+            &mut target.state.runtime,
+            &target.state.lm_head,
+            &target.state.cfg,
+            draft_dir.as_ref(),
+            hf_dir.as_ref(),
+            target.state.max_ctx,
+        )?;
         Self::with_dflash2(target, dflash2, spec_cfg)
     }
 }
@@ -112,22 +94,19 @@ impl HybridMoeRunner {
 impl CausalTarget for HybridMoeTarget {
     fn runtime_info(&self) -> ModelRuntimeInfo {
         let s = &self.state;
-        let moe_quant = if s.gu_quant == s.dn_quant {
-            s.gu_quant.label().to_string()
-        } else {
-            format!("{}+{}", s.gu_quant.label(), s.dn_quant.label())
-        };
+        let (hot_cap, moe_vram, moe_quant) = s.moe_exec.runtime_meta();
         ModelRuntimeInfo {
             model_name: s.model_name.clone(),
             max_ctx: s.max_ctx as i32,
-            hot_cap: s.hot_cap as i32,
+            hot_cap: hot_cap as i32,
             num_experts: s.cfg.num_experts as i32,
             moe_quant,
             vram_used_bytes: s.weight_vram_bytes
                 + s.kv.vram_bytes()
                 + s.lm_head.vram_bytes()
                 + s.aux.vram_bytes()
-                + s.ws.vram_bytes,
+                + s.ws.vram_bytes
+                + moe_vram,
             vram_cap_bytes: s.vram_cap_bytes,
             dflash2_enabled: false,
         }
@@ -138,20 +117,17 @@ impl CausalTarget for HybridMoeTarget {
     }
 
     fn enter_idle(&mut self) -> Result<(), EngineError> {
-        flush_pending_promotions(&mut self.state)?;
-        if let Some(ref path) = self.state.hot_order_path {
-            let _ = save_persisted_hot_order(path, &self.state.residency);
-        }
+        self.state
+            .moe_exec
+            .flush_and_save(self.state.hot_order_path.as_deref())?;
         self.state.runtime.enter_idle().map_err(EngineError::from)
     }
 
     fn reset_state(&mut self) -> Result<(), EngineError> {
-        flush_pending_promotions(&mut self.state)?;
+        self.state.moe_exec.reset(true)?;
         self.state.kv.reset();
-        self.state.residency.reset_prefill_window(0);
         self.state.last_verify_m = 0;
         self.state.last_verify_pos_start = 0;
-        self.state.last_verify_routes_pending = false;
         Ok(())
     }
 
@@ -184,31 +160,13 @@ impl CausalTarget for HybridMoeTarget {
         &mut self,
         prompt_ids: &[i32],
         max_restore_tokens: usize,
-        _need_logits: bool,
+        need_logits: bool,
     ) -> Result<PrefixRestore, EngineError> {
-        let cap = max_restore_tokens.min(prompt_ids.len().saturating_sub(1));
-        let l2_ids = self.state.kv.match_l2_prefix(prompt_ids, cap);
-        if l2_ids.is_empty() {
-            return Ok(PrefixRestore::default());
-        }
-        let t0 = std::time::Instant::now();
-        let list = self.state.runtime.compute()?;
-        let cached_tokens = self.state.kv.restore_l2_pages(list, &l2_ids)?;
-        Ok(PrefixRestore {
-            cache_tier: 2,
-            cached_tokens,
-            restore_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            exact_next_token: None,
-        })
+        self.try_restore_prefix_slot(0, prompt_ids, max_restore_tokens, need_logits)
     }
 
     fn save_prefix_checkpoint(&mut self, tokens: &[i32]) -> Result<(), EngineError> {
-        if !self.state.kv.l2_enabled() {
-            return Ok(());
-        }
-        let list = self.state.runtime.compute()?;
-        let _ = self.state.kv.save_l2_pages(list, tokens)?;
-        Ok(())
+        self.save_prefix_checkpoint_slot(0, tokens)
     }
 
     fn clear_prefix_cache(&mut self) {
@@ -216,18 +174,14 @@ impl CausalTarget for HybridMoeTarget {
     }
 
     fn dflash_target_ref(&mut self) -> Option<DFlashTargetRef<'_>> {
-        Some(DFlashTargetRef {
-            runtime: &mut self.state.runtime,
-            catalog: &self.state.catalog,
-            embed_mmap: &self.state.embed_tokens_f16,
-            lm_head_w: self.state.lm_head.weight_addr(),
-            lm_head_s: self.state.lm_head.scale_addr(),
-            lm_head_dtype: self.state.lm_head.dtype(),
-            lm_head_global_scale: self.state.lm_head.global_scale(),
-            vocab_size: self.state.cfg.vocab_size,
-            active_vocab: self.state.cfg.active_lm_head_vocab,
-            logits_f32_scratch: Some(self.state.lm_head.logits_f32_addr()),
-        })
+        let s = &mut self.state;
+        Some(make_dflash_target_ref(
+            &mut s.runtime,
+            &s.catalog,
+            &s.embed_tokens_f16,
+            &s.lm_head,
+            &s.cfg,
+        ))
     }
 
     fn verify_batch_topk64(
@@ -239,9 +193,15 @@ impl CausalTarget for HybridMoeTarget {
         out_topk_vals: &mut [f32],
         out_topk_ids: &mut [i32],
     ) -> Result<u64, EngineError> {
-        if self.state.last_verify_routes_pending && self.state.last_verify_m > 0 {
+        if self.state.last_verify_m > 0 {
             let prev_m = self.state.last_verify_m;
-            commit_eplb_routes(&mut self.state, prev_m)?;
+            let layers = &self.state.layers;
+            self.state.moe_exec.commit_verify_routes(
+                prev_m,
+                &mut self.state.weight_arena,
+                &mut self.state.runtime,
+                |l| layers[l].hot,
+            )?;
         }
         verify_batch_impl(
             &mut self.state,
@@ -267,13 +227,14 @@ impl CausalTarget for HybridMoeTarget {
     }
 
     fn reset_slot(&mut self, slot: usize) -> Result<(), EngineError> {
-        flush_pending_promotions(&mut self.state)?;
-        self.state.kv.reset_slot(slot);
         if slot == 0 {
+            self.state.moe_exec.reset(false)?;
             self.state.last_verify_m = 0;
             self.state.last_verify_pos_start = 0;
-            self.state.last_verify_routes_pending = false;
+        } else {
+            self.state.moe_exec.flush_and_save(None)?;
         }
+        self.state.kv.reset_slot(slot);
         Ok(())
     }
 
@@ -284,20 +245,14 @@ impl CausalTarget for HybridMoeTarget {
         max_restore_tokens: usize,
         _need_logits: bool,
     ) -> Result<PrefixRestore, EngineError> {
-        let cap = max_restore_tokens.min(prompt_ids.len().saturating_sub(1));
-        let l2_ids = self.state.kv.match_l2_prefix(prompt_ids, cap);
-        if l2_ids.is_empty() {
-            return Ok(PrefixRestore::default());
-        }
-        let t0 = std::time::Instant::now();
         let list = self.state.runtime.compute()?;
-        let cached_tokens = self.state.kv.restore_l2_pages_slot(slot, list, &l2_ids)?;
-        Ok(PrefixRestore {
-            cache_tier: 2,
-            cached_tokens,
-            restore_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            exact_next_token: None,
-        })
+        restore_paged_kv_l2_slot(
+            &mut self.state.kv,
+            list,
+            slot,
+            prompt_ids,
+            max_restore_tokens,
+        )
     }
 
     fn save_prefix_checkpoint_slot(
@@ -352,10 +307,10 @@ impl CausalTarget for HybridMoeTarget {
 
 impl Drop for HybridMoeTarget {
     fn drop(&mut self) {
-        let _ = flush_pending_promotions(&mut self.state);
-        if let Some(ref path) = self.state.hot_order_path {
-            let _ = save_persisted_hot_order(path, &self.state.residency);
-        }
+        let _ = self
+            .state
+            .moe_exec
+            .flush_and_save(self.state.hot_order_path.as_deref());
         let _ = self.state.runtime.enter_idle();
     }
 }
@@ -443,8 +398,6 @@ mod tests {
         cfg.validate().unwrap();
         let expert_bytes = 2_433_024;
         let device_vram = 16 * 1024 * 1024 * 1024u64;
-        // 15.38 GiB usable cap on Arc A770 at B=4, max_ctx=8192 (Q8_0 KV, W4 LM head):
-        // shared KV pool keeps all 128/128 experts resident while fitting >= 8192 shared tokens.
         let opts_b1 = HybridMoeOptions {
             max_ctx: 8192,
             max_batch_size: 1,

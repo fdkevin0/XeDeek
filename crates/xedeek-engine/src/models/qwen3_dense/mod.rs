@@ -21,7 +21,6 @@ use eagle3::Eagle3Drafter;
 use loader::DenseLoaded;
 
 pub use loader::Qwen3DenseOptions;
-pub(crate) use loader::{build_rope_tables, stage_embed_rows, upload_buf};
 
 /// [`CausalTarget`] implementation for dense Qwen3 (`head_dim == 128`) with optional EAGLE-3 drafter.
 pub struct Qwen3DenseTarget {
@@ -105,7 +104,7 @@ impl CausalTarget for Qwen3DenseTarget {
     }
 
     fn clear_prefix_cache(&mut self) {
-        self.target.clear_prefix_cache();
+        self.target.clear_l2();
         if let Some(e) = self.eagle3.as_mut() {
             e.clear_prefix_cache();
         }
@@ -166,7 +165,7 @@ impl CausalTarget for Qwen3DenseTarget {
     }
 
     fn reset_slot(&mut self, slot: usize) -> Result<(), EngineError> {
-        self.target.reset_kv_slot(slot);
+        self.target.reset_slot(slot);
         if slot == 0 {
             if let Some(e) = self.eagle3.as_mut() {
                 e.reset_kv();
@@ -225,9 +224,8 @@ pub type Qwen3DenseRunner = ManagedCausalEngine<Qwen3DenseTarget>;
 impl Qwen3DenseRunner {
     /// Loads a dense Qwen3 HuggingFace Safetensors directory without speculative decoding.
     pub fn load(hf_dir: impl AsRef<Path>, opts: &Qwen3DenseOptions) -> Result<Self, EngineError> {
-        let target = DenseLoaded::load(hf_dir.as_ref(), opts)?;
         Ok(Self::new(Qwen3DenseTarget {
-            target,
+            target: DenseLoaded::load(hf_dir.as_ref(), opts)?,
             eagle3: None,
             eagle3_cfg: SpecDecodeConfig::default(),
         }))

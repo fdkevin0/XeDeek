@@ -1,19 +1,16 @@
 //! GPU forward pass (decode `M=1` and chunked prefill `M<=256`) for [`MlaMoeState`].
 
 use xedeek_l0::{
-    MiscKernels, MlaAbsorbedDecodeArgs, MlaFlashPrefillArgs, MlaKernels, MlaRopeKvWriteArgs,
-    MlaUnabsorbedPrefillSlabArgs, W4a16Kernels,
+    ImmediateList, KernelCatalog, MiscKernels, MlaAbsorbedDecodeArgs, MlaFlashPrefillArgs,
+    MlaKernels, MlaRopeKvWriteArgs, MlaRouterArgs, MlaUnabsorbedPrefillSlabArgs, W4a16Kernels,
 };
 
 use crate::lm_head::WeightQuant;
-use crate::qwen3_dense::stage_embed_rows;
+use crate::models::causal::{finalize_last_token_lm_head, run_prefill_chunks};
+use crate::models::loader::stage_embed_to_dev;
 use crate::EngineError;
 
-use super::moe_exec::{
-    flush_pending_mla_promotions, mla_linear, run_mla_mlp_accum, run_mla_moe_m1,
-    run_mla_moe_prefill_chunk,
-};
-use super::state::{MlaMoeState, MLA_KV_LORA_RANK, MLA_MAX_SPLITS, MLA_ROPE_DIM};
+use super::state::{MlaMlpWeights, MlaMoeState, MLA_KV_LORA_RANK, MLA_MAX_SPLITS, MLA_ROPE_DIM};
 
 /// Runs chunked prefill across `tokens` starting at `pos_start`.
 pub(crate) fn prefill_tokens(
@@ -23,33 +20,58 @@ pub(crate) fn prefill_tokens(
     compute_last: bool,
     want_logits: bool,
 ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-    if tokens.is_empty() {
-        return Err(EngineError::Runtime(
-            "MlaMoeTarget::prefill_tokens requires non-empty tokens".into(),
-        ));
-    }
-    if pos_start + tokens.len() > st.max_ctx {
-        return Err(EngineError::Runtime(format!(
-            "sequence length {} exceeds max_ctx={}",
-            pos_start + tokens.len(),
-            st.max_ctx
-        )));
-    }
-    let mut out = (0i32, None);
-    let mut offset = 0usize;
-    while offset < tokens.len() {
-        let chunk_len = (tokens.len() - offset).min(st.prefill_chunk_m);
-        let is_last = offset + chunk_len == tokens.len();
-        out = forward_chunk(
-            st,
-            &tokens[offset..offset + chunk_len],
-            pos_start + offset,
-            compute_last && is_last,
-            want_logits && is_last,
+    let (max_ctx, chunk_m) = (st.max_ctx, st.prefill_chunk_m);
+    run_prefill_chunks(
+        "MlaMoeTarget",
+        tokens,
+        pos_start,
+        max_ctx,
+        chunk_m,
+        compute_last,
+        want_logits,
+        |chunk, pos, comp_last, logits| forward_chunk(st, chunk, pos, comp_last, logits),
+    )
+}
+
+/// Executes a dense prefix MLP or MoE shared expert (`gate`, `up`, `silu_mul`, `down + residual`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatches SwiGLU MLP across dense prefix and shared expert layers"
+)]
+fn run_mla_mlp_accum(
+    catalog: &KernelCatalog,
+    list: &mut ImmediateList,
+    mlp: &MlaMlpWeights,
+    d_x: u64,
+    d_gate: u64,
+    d_up: u64,
+    d_res: u64,
+    m: i32,
+) -> Result<(), EngineError> {
+    let inter = mlp.gate.out_features;
+    if m <= 8 && mlp.gate.quant == WeightQuant::Q8G128 && mlp.up.quant == WeightQuant::Q8G128 {
+        W4a16Kernels::new(catalog).q8_g128_gate_up_silu_f16(
+            list,
+            d_x,
+            mlp.gate.w.addr,
+            mlp.gate.s.addr,
+            mlp.up.w.addr,
+            mlp.up.s.addr,
+            d_gate,
+            m,
+            inter,
+            mlp.gate.in_features,
+            None,
+            &[],
         )?;
-        offset += chunk_len;
+    } else {
+        mlp.gate.linear_f16(catalog, list, d_x, d_gate, m)?;
+        mlp.up.linear_f16(catalog, list, d_x, d_up, m)?;
+        MlaKernels::new(catalog).silu_mul_f16(list, d_gate, d_up, d_gate, m, inter, None, &[])?;
     }
-    Ok(out)
+    mlp.down
+        .linear_f16_residual(catalog, list, d_gate, d_res, m, Some(d_res))?;
+    Ok(())
 }
 
 /// Executes one contiguous token chunk (`1 <= tokens.len() <= prefill_chunk_m`).
@@ -61,17 +83,9 @@ pub(crate) fn forward_chunk(
     want_logits: bool,
 ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
     let m = tokens.len();
-    if m == 0 || m > st.prefill_chunk_m {
+    if m == 0 || m > st.prefill_chunk_m || pos_start + m > st.max_ctx {
         return Err(EngineError::Runtime(format!(
-            "MlaMoeTarget::forward_chunk invalid m={m} (max={})",
-            st.prefill_chunk_m
-        )));
-    }
-    if pos_start + m > st.max_ctx {
-        return Err(EngineError::Runtime(format!(
-            "position {} exceeds max_ctx={}",
-            pos_start + m,
-            st.max_ctx
+            "MlaMoeTarget::forward_chunk invalid m={m} pos={pos_start}"
         )));
     }
 
@@ -86,31 +100,23 @@ pub(crate) fn forward_chunk(
     let first_dense = st.cfg.first_k_dense_replace as usize;
     let m_i32 = m as i32;
 
-    // 1. Stage embedding rows on host -> H2D into `d_residual`.
-    let emb_bytes = stage_embed_rows(
-        &st.embed_tokens_f16,
-        st.cfg.vocab_size,
-        hidden,
-        tokens,
-        &mut st.ws.h_embed_stage,
-    )?;
     {
         let list = st.runtime.compute()?;
-        st.ws.d_residual.copy_h2d(
+        stage_embed_to_dev(
+            &st.embed_tokens_f16,
+            st.cfg.vocab_size,
+            hidden,
+            tokens,
+            &mut st.ws.h_embed_stage,
             &mut st.ws_arena,
             list,
-            &st.ws.h_embed_stage,
-            0,
-            emb_bytes,
-            None,
-            &[],
+            st.ws.d_residual,
         )?;
     }
 
     let rope_cos_addr = st.ws.d_rope_cos.device_addr();
     let rope_sin_addr = st.ws.d_rope_sin.device_addr();
 
-    // 2. Transformer layers.
     for l in 0..st.layers.len() {
         let lw = st.layers[l];
         {
@@ -118,7 +124,6 @@ pub(crate) fn forward_chunk(
             let mla = MlaKernels::new(&st.catalog);
             let list = st.runtime.compute()?;
 
-            // 2a. Pre-attention RMSNorm
             misc.rmsnorm(
                 list,
                 st.ws.d_residual.addr,
@@ -131,7 +136,7 @@ pub(crate) fn forward_chunk(
                 &[],
             )?;
 
-            // 2b..2c. Q & KV LoRA compression: fuse q_a + kv_a via planar split on M <= 8
+            // Q & KV LoRA compression: fuse q_a + kv_a via planar split on M <= 8.
             if m <= 8 && lw.qkv_a_fused {
                 W4a16Kernels::new(&st.catalog).w4a16_linear_split(
                     list,
@@ -160,26 +165,20 @@ pub(crate) fn forward_chunk(
                     None,
                     &[],
                 )?;
-                mla_linear(
+                lw.q_b_proj.linear_f16(
                     &st.catalog,
                     list,
-                    &lw.q_b_proj,
                     st.ws.d_q_a_norm.addr,
                     st.ws.d_q_b.addr,
-                    m,
-                    None,
-                    st.ws.d_proj_tmp.addr,
+                    m_i32,
                 )?;
             } else {
-                mla_linear(
+                lw.q_a_proj.linear_f16(
                     &st.catalog,
                     list,
-                    &lw.q_a_proj,
                     st.ws.d_norm.addr,
                     st.ws.d_q_a.addr,
-                    m,
-                    None,
-                    st.ws.d_proj_tmp.addr,
+                    m_i32,
                 )?;
                 misc.rmsnorm(
                     list,
@@ -192,27 +191,22 @@ pub(crate) fn forward_chunk(
                     None,
                     &[],
                 )?;
-                mla_linear(
+                lw.q_b_proj.linear_f16(
                     &st.catalog,
                     list,
-                    &lw.q_b_proj,
                     st.ws.d_q_a_norm.addr,
                     st.ws.d_q_b.addr,
-                    m,
-                    None,
-                    st.ws.d_proj_tmp.addr,
+                    m_i32,
                 )?;
-                mla_linear(
+                lw.kv_a_proj.linear_f16(
                     &st.catalog,
                     list,
-                    &lw.kv_a_proj,
                     st.ws.d_norm.addr,
                     st.ws.d_kv_a.addr,
-                    m,
-                    None,
-                    st.ws.d_proj_tmp.addr,
+                    m_i32,
                 )?;
             }
+
             mla.rope_kv_write(
                 list,
                 &MlaRopeKvWriteArgs {
@@ -235,10 +229,6 @@ pub(crate) fn forward_chunk(
                 &[],
             )?;
 
-            // 2d..2f. Attention: un-absorbed XMX DPAS `kv_b_proj` + causal FlashPrefill slabs for
-            //         M > 8 (zero extra VRAM via idle `d_q_abs`/`d_o_latent`/`d_part_o` overlay),
-            //         or absorbed latent attention (`absorb_q` -> `absorbed_decode` -> `expand_v`)
-            //         for M <= 8 decode/verify.
             let supports_unabsorbed =
                 (d_nope == 192 && d_v == 256) || (d_nope == 128 && d_v == 128);
             if m > 8 && supports_unabsorbed {
@@ -249,8 +239,8 @@ pub(crate) fn forward_chunk(
                     (st.prefill_chunk_m * h_usize * MLA_KV_LORA_RANK) / kv_b_row_elems;
                 let ml_bytes = (m * h_usize * 4).next_multiple_of(256);
                 let part_o_bytes = h_usize * MLA_MAX_SPLITS * MLA_KV_LORA_RANK * 4;
-                let avail_c_kv_bytes = part_o_bytes.saturating_sub(2 * ml_bytes);
-                let max_slab_by_parto = avail_c_kv_bytes / (MLA_KV_LORA_RANK * 2);
+                let max_slab_by_parto =
+                    part_o_bytes.saturating_sub(2 * ml_bytes) / (MLA_KV_LORA_RANK * 2);
                 let slab_kv = max_slab_by_qabs
                     .min(max_slab_by_parto)
                     .min(st.prefill_chunk_m)
@@ -277,15 +267,12 @@ pub(crate) fn forward_chunk(
                         None,
                         &[],
                     )?;
-                    mla_linear(
+                    lw.kv_b_proj.linear_f16(
                         &st.catalog,
                         list,
-                        &lw.kv_b_proj,
                         d_c_kv_f16_addr,
                         d_kv_b_addr,
-                        slab_len,
-                        None,
-                        st.ws.d_proj_tmp.addr,
+                        slab_len as i32,
                     )?;
                     mla.unabsorbed_flash_prefill_slab(
                         list,
@@ -313,7 +300,6 @@ pub(crate) fn forward_chunk(
                     kv_slab_start += slab_len;
                 }
             } else {
-                // 2d. Q absorption: q_abs[M, H, 512] = W_uk_T @ q_nope
                 mla.absorb_q(
                     list,
                     st.ws.d_q_b.addr,
@@ -326,8 +312,6 @@ pub(crate) fn forward_chunk(
                     None,
                     &[],
                 )?;
-
-                // 2e. Latent attention over compressed 672 B/tok KV cache
                 if m <= 8 {
                     let num_splits = MlaKernels::choose_num_splits(pos_start + m, m);
                     mla.absorbed_decode(
@@ -372,8 +356,6 @@ pub(crate) fn forward_chunk(
                         &[],
                     )?;
                 }
-
-                // 2f. V expansion reading W_uv directly from tiled kv_b_proj -> o_h[M, H, d_v]
                 mla.expand_v(
                     list,
                     st.ws.d_o_latent.addr,
@@ -390,19 +372,14 @@ pub(crate) fn forward_chunk(
                 )?;
             }
 
-            // 2g. Output projection + residual add -> d_residual
-            mla_linear(
+            lw.o_proj.linear_f16_residual(
                 &st.catalog,
                 list,
-                &lw.o_proj,
                 st.ws.d_o_h.addr,
                 st.ws.d_residual.addr,
-                m,
+                m_i32,
                 Some(st.ws.d_residual.addr),
-                st.ws.d_proj_tmp.addr,
             )?;
-
-            // 2h. Post-attention RMSNorm
             misc.rmsnorm(
                 list,
                 st.ws.d_residual.addr,
@@ -416,7 +393,6 @@ pub(crate) fn forward_chunk(
             )?;
         }
 
-        // 2i. Dense prefix MLP or Sparse MoE + shared expert
         if let Some(ref dense) = lw.dense_mlp {
             let list = st.runtime.compute()?;
             run_mla_mlp_accum(
@@ -426,17 +402,51 @@ pub(crate) fn forward_chunk(
                 st.ws.d_norm.addr,
                 st.ws.d_mlp_gate.addr,
                 st.ws.d_mlp_up.addr,
-                st.ws.d_proj_tmp.addr,
                 st.ws.d_residual.addr,
-                m,
+                m_i32,
             )?;
         } else {
             let moe_idx = l - first_dense;
-            if m == 1 {
-                run_mla_moe_m1(st, l, moe_idx)?;
-            } else {
-                run_mla_moe_prefill_chunk(st, l, moe_idx, m)?;
+            let sc = st.ws.moe;
+            let router_args = MlaRouterArgs {
+                x: st.ws.d_norm.addr,
+                gate_w: lw.router_w.addr,
+                e_bias: lw.router_e_bias.opt_addr(),
+                out_ids: sc.d_router_ids.addr,
+                out_wts: sc.d_router_wts.addr,
+                out_keff: Some(sc.d_router_keff.addr),
+                m: m_i32,
+                hidden: hidden as i32,
+                num_experts: st.cfg.num_experts as i32,
+                top_k: st.cfg.num_experts_per_tok as i32,
+                n_group: st.cfg.n_group as i32,
+                topk_group: st.cfg.topk_group as i32,
+                norm_topk_prob: st.cfg.norm_topk_prob,
+                routed_scaling_factor: st.cfg.routed_scaling_factor,
+            };
+            {
+                let list = st.runtime.compute()?;
+                let mla = MlaKernels::new(&st.catalog);
+                if m == 1 {
+                    mla.router_noaux_tc_m1(list, &router_args, st.ws.d_proj_tmp.addr, None, &[])?;
+                } else {
+                    mla.router_noaux_tc(list, &router_args, None, &[])?;
+                }
             }
+            st.moe_exec.exec_routed(
+                moe_idx,
+                m,
+                lw.hot,
+                &sc,
+                &mut st.weight_arena,
+                &mut st.ws_arena,
+                &mut st.runtime,
+                &st.catalog,
+                st.ws.d_norm,
+                st.ws.d_residual.addr,
+                true,
+                false,
+            )?;
             if let Some(ref sh) = lw.shared_mlp {
                 let list = st.runtime.compute()?;
                 run_mla_mlp_accum(
@@ -446,17 +456,15 @@ pub(crate) fn forward_chunk(
                     st.ws.d_norm.addr,
                     st.ws.d_mlp_gate.addr,
                     st.ws.d_mlp_up.addr,
-                    st.ws.d_proj_tmp.addr,
                     st.ws.d_residual.addr,
-                    m,
+                    m_i32,
                 )?;
             }
         }
     }
 
-    flush_pending_mla_promotions(st)?;
+    st.moe_exec.flush_and_save(None)?;
 
-    // Update L1 prefix tracking for contiguous appends.
     if pos_start <= st.cached_tokens.len() {
         st.cached_tokens.truncate(pos_start);
         st.cached_tokens.extend_from_slice(tokens);
@@ -469,21 +477,17 @@ pub(crate) fn forward_chunk(
         return Ok((0, None));
     }
 
-    // 3. Final RMSNorm on the last token + LM head + argmax/logits.
-    let last_row_off = (m - 1) * hidden * 2;
-    let last_hidden_addr = st.ws.d_residual.addr + (last_row_off as u64);
     let list = st.runtime.compute()?;
-    MiscKernels::new(&st.catalog).rmsnorm(
+    finalize_last_token_lm_head(
+        &st.catalog,
         list,
-        last_hidden_addr,
-        st.final_norm.addr,
-        st.ws.d_norm.addr,
-        1,
-        hidden as i32,
+        st.ws.d_residual,
+        st.final_norm,
+        st.ws.d_norm,
+        &mut st.lm_head,
+        m,
+        hidden,
         eps,
-        None,
-        &[],
-    )?;
-    st.lm_head
-        .forward_last_token(&st.catalog, list, st.ws.d_norm.addr, want_logits)
+        want_logits,
+    )
 }

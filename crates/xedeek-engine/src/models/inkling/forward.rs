@@ -1,13 +1,18 @@
-//! Single-token (`M=1`) forward pass, prompt prefill, and sequence state reset
-//! for real `Inkling-2-Mini`.
+//! Unified `M=1` decode, chunked prefill (`M<=256`), 0-ULP speculative verification (`M<=8`),
+//! local SWA KV snapshot/restore, and dynamic MoE top-p telemetry for `Inkling-2-Mini`.
 
 use xedeek_core::TensorDType;
 use xedeek_l0::{DeviceArena, ImmediateList, SwaAttnParams};
 
-use crate::flash_next::model_types::DevSlice;
+use crate::causal_target::{DevSlice, ExpertQuant, MAX_VERIFY_M};
+use crate::dflash2::kernels::moe_build_batch_hot_meta_dev;
+use crate::flash_next::moe_packs::{
+    moe_meta_addrs, DEV_HOT_META_GROUP_CNT_OFF, DEV_HOT_META_GROUP_PAIRS_OFF,
+    DEV_HOT_META_GROUP_SLOTS_OFF, DEV_HOT_META_GROUP_TOKS_OFF, DEV_HOT_META_GROUP_WTS_OFF,
+    DEV_HOT_META_TOK_CNT_OFF, DEV_HOT_META_TOK_PAIRS_OFF, MAX_ROUTED_EXPERTS_CAP,
+};
 use crate::flash_next::runtime_ops::pinned_addr;
-use crate::lm_head::dispatch_linear_f16;
-use crate::lm_head::WeightQuant;
+use crate::lm_head::{dispatch_moe_dn_grouped, dispatch_moe_gu_grouped, WeightQuant};
 use crate::EngineError;
 
 use super::kernels::{
@@ -17,17 +22,34 @@ use super::kernels::{
     inkling_sconv_res_batched, AttnPrepStoreQ8Args, ControllerV2Args, DepthNormArgs,
     INKLING_CROSS_PASS_RANK, INKLING_SCONV_RING_SLOTS,
 };
-use super::state::DsparkState;
-use super::state::{InklingLayerWeights, InklingRunner, INKLING_BATCH_M, INKLING_UNPADDED_VOCAB};
+use super::state::{
+    DsparkState, InklingLayerWeights, InklingRunner, INKLING_BATCH_M, INKLING_MAX_MOE_GROUPS,
+    INKLING_UNPADDED_VOCAB,
+};
+
+const IO_OUT_OFF: usize = INKLING_BATCH_M * 4;
+const IO_KEFF_OFF: usize = (INKLING_BATCH_M + MAX_VERIFY_M) * 4;
+
+/// Output mode for [`InklingRunner::run_forward`].
+#[derive(Clone, Copy)]
+pub(crate) enum BatchLmMode {
+    /// Intermediate prefill chunk: skip LM head and argmax.
+    Skip,
+    /// Single-token decode or final prefill chunk: LM head + argmax on last token (`d_out_tokens[0]`).
+    LastOnly { write_logits_f32: bool },
+    /// Speculative verify (`M <= MAX_VERIFY_M`): LM head + argmax on all `M` tokens.
+    VerifyAll,
+}
 
 impl InklingRunner {
     /// Resets all 48-visit SConv rings, MoE tracking, and optional DSpark context ring.
     pub fn reset_state(&mut self) -> Result<(), EngineError> {
         let h = self.cfg.hidden_size as usize;
         let kv = self.cfg.kv_dim() as usize;
-        let ring_bytes = INKLING_SCONV_RING_SLOTS * h * 2;
-        let kv_ring_bytes = INKLING_SCONV_RING_SLOTS * kv * 2;
-
+        let (ring_bytes, kv_ring_bytes) = (
+            INKLING_SCONV_RING_SLOTS * h * 2,
+            INKLING_SCONV_RING_SLOTS * kv * 2,
+        );
         let list = self.runtime.compute()?;
         for v in &self.visits {
             for (sl, len) in [
@@ -54,6 +76,48 @@ impl InklingRunner {
         Ok(())
     }
 
+    /// Configures dynamic top-p MoE truncation (`top_p = 1.0, min_k = 8` is fixed top-8).
+    pub fn set_moe_top_p(&mut self, top_p: f32, min_k: usize) {
+        self.moe_top_p = top_p.clamp(0.01, 1.0);
+        self.moe_min_k = min_k.clamp(1, self.cfg.num_experts_per_tok as usize);
+    }
+
+    /// Resets the device dynamic-k accumulator and call counter.
+    pub fn reset_moe_k_eff_stats(&mut self) -> Result<(), EngineError> {
+        let list = self.runtime.compute()?;
+        let ke = self.ws.d_moe_k_eff_accum;
+        let buf = self.workspace_arena.slab_mut(ke.alloc.slab_idx)?;
+        list.fill_zero_at(buf, ke.alloc.offset + ke.inner_off, 4, None, &[])?;
+        list.synchronize()?;
+        self.moe_k_eff_calls = 0;
+        Ok(())
+    }
+
+    /// Returns the mean effective active experts per MoE call since last reset.
+    pub fn read_mean_moe_k_eff(&mut self) -> Result<f64, EngineError> {
+        let top_k = self.cfg.num_experts_per_tok as usize;
+        if self.moe_top_p >= 1.0 || self.moe_min_k >= top_k || self.moe_k_eff_calls == 0 {
+            return Ok(top_k as f64);
+        }
+        let list = self.runtime.compute()?;
+        self.ws.d_moe_k_eff_accum.copy_d2h(
+            &self.workspace_arena,
+            list,
+            &mut self.h_io_buf,
+            IO_KEFF_OFF,
+            4,
+            None,
+            &[],
+        )?;
+        list.synchronize()?;
+        let total = i32::from_le_bytes(
+            self.h_io_buf.as_bytes()[IO_KEFF_OFF..IO_KEFF_OFF + 4]
+                .try_into()
+                .map_err(|_| EngineError::Runtime("bad k_eff bytes".into()))?,
+        );
+        Ok(f64::from(total) / (self.moe_k_eff_calls as f64))
+    }
+
     /// Decodes a single token at `pos`, returning `(argmax_id, optional_logits)`.
     pub fn decode_one_token(
         &mut self,
@@ -61,72 +125,264 @@ impl InklingRunner {
         pos: usize,
         want_logits: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        self.step_token_async(token_id, pos, true, want_logits)?;
+        self.run_forward(
+            &[token_id],
+            pos,
+            BatchLmMode::LastOnly {
+                write_logits_f32: want_logits,
+            },
+        )?;
         self.read_step_output(want_logits)
     }
 
-    pub(crate) fn step_token_async(
+    /// Processes `prompt_ids` via chunked batched prefill (`M <= 256`) starting at `pos_start`,
+    /// skipping the LM head on all prompt tokens except the final token.
+    pub fn prefill_tokens(
         &mut self,
-        token_id: i32,
-        pos: usize,
-        run_lm_head: bool,
-        write_logits_f32: bool,
+        prompt_ids: &[i32],
+        pos_start: usize,
+        compute_last: bool,
+        want_logits: bool,
+    ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
+        if prompt_ids.is_empty() {
+            return Err(EngineError::Runtime(
+                "InklingRunner::prefill requires non-empty prompt".into(),
+            ));
+        }
+        if pos_start == 0 {
+            self.reset_state()?;
+        }
+        let n = prompt_ids.len();
+        let mut off = 0usize;
+        while off < n {
+            let chunk_len = (n - off).min(INKLING_BATCH_M);
+            let is_last = off + chunk_len == n;
+            let lm_mode = if is_last && compute_last {
+                BatchLmMode::LastOnly {
+                    write_logits_f32: want_logits,
+                }
+            } else {
+                BatchLmMode::Skip
+            };
+            self.run_forward(&prompt_ids[off..off + chunk_len], pos_start + off, lm_mode)?;
+            if !is_last {
+                self.runtime.compute()?.synchronize()?;
+            }
+            off += chunk_len;
+        }
+        if !compute_last {
+            self.runtime.compute()?.synchronize()?;
+            return Ok((0, None));
+        }
+        self.read_step_output(want_logits)
+    }
+
+    /// Runs 0-ULP batched verification of `1 <= tokens.len() <= 8` starting at `pos_start`.
+    pub fn verify_batch(
+        &mut self,
+        tokens: &[i32],
+        pos_start: usize,
+        out_tokens: &mut [i32],
     ) -> Result<(), EngineError> {
-        if pos >= self.max_ctx {
+        let m = tokens.len();
+        if m == 0 || m > MAX_VERIFY_M || out_tokens.len() < m || pos_start + m > self.max_ctx {
             return Err(EngineError::Runtime(format!(
-                "InklingRunner pos {pos} out of [0, {})",
-                self.max_ctx
+                "InklingRunner::verify_batch invalid m={m}, pos_start={pos_start}"
+            )));
+        }
+        if m == 1 {
+            let (tok, _) = self.decode_one_token(tokens[0], pos_start, false)?;
+            out_tokens[0] = tok;
+            return Ok(());
+        }
+        self.snapshot_swa_kv(pos_start, m)?;
+        self.run_forward(tokens, pos_start, BatchLmMode::VerifyAll)?;
+        let list = self.runtime.compute()?;
+        self.ws.d_out_tokens.copy_d2h(
+            &self.workspace_arena,
+            list,
+            &mut self.h_io_buf,
+            IO_OUT_OFF,
+            m * 4,
+            None,
+            &[],
+        )?;
+        list.synchronize()?;
+        for (i, c) in self.h_io_buf.as_bytes()[IO_OUT_OFF..IO_OUT_OFF + m * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            out_tokens[i] = i32::from_le_bytes(*c);
+        }
+        Ok(())
+    }
+
+    /// Restores `count` rejected local SWA KV slots starting at `reject_pos_start`.
+    pub fn restore_swa_kv(
+        &mut self,
+        reject_pos_start: usize,
+        count: usize,
+    ) -> Result<(), EngineError> {
+        let swa = self.cfg.swa_window_size as usize;
+        let offset = (reject_pos_start as i32) - self.swa_snapshot_pos_start;
+        let valid = count > 0
+            && self.swa_snapshot_pos_start >= 0
+            && self.swa_snapshot_m > 0
+            && swa > 0
+            && self.ws.d_swa_kv_backup.addr != 0
+            && offset >= 0
+            && ((offset as usize) + count) <= self.swa_snapshot_m;
+        if valid {
+            self.transfer_swa_kv(true, reject_pos_start, offset as usize, count)?;
+        }
+        self.swa_snapshot_pos_start = -1;
+        self.swa_snapshot_m = 0;
+        Ok(())
+    }
+
+    fn snapshot_swa_kv(&mut self, pos_start: usize, m: usize) -> Result<(), EngineError> {
+        let swa = self.cfg.swa_window_size as usize;
+        self.swa_snapshot_pos_start = -1;
+        self.swa_snapshot_m = 0;
+        if m <= 1
+            || swa == 0
+            || self.num_local_visits == 0
+            || self.ws.d_swa_kv_backup.addr == 0
+            || pos_start + m <= swa
+        {
+            return Ok(());
+        }
+        self.transfer_swa_kv(false, pos_start + 1, 0, m - 1)?;
+        self.swa_snapshot_pos_start = (pos_start + 1) as i32;
+        self.swa_snapshot_m = m - 1;
+        Ok(())
+    }
+
+    fn transfer_swa_kv(
+        &mut self,
+        restore: bool,
+        start_pos: usize,
+        start_j: usize,
+        count: usize,
+    ) -> Result<(), EngineError> {
+        let swa = self.cfg.swa_window_size as usize;
+        let data_b = self.cfg.kv_dim() as usize;
+        let scale_b = (self.cfg.num_key_value_heads as usize) * 4;
+        let slot_b = data_b + scale_b;
+        let visit_stride = (MAX_VERIFY_M - 1) * 2 * slot_b;
+        let bk = self.ws.d_swa_kv_backup;
+        let list = self.runtime.compute()?;
+
+        let mut loc_idx = 0usize;
+        for v in &self.visits {
+            if v.is_global {
+                continue;
+            }
+            for r in 0..count {
+                let slot = (start_pos + r) % swa;
+                let bk_off = bk.alloc.offset
+                    + bk.inner_off
+                    + loc_idx * visit_stride
+                    + (start_j + r) * 2 * slot_b;
+                let parts = [
+                    (v.k_cache, 0usize, data_b),
+                    (v.k_scales, data_b, scale_b),
+                    (v.v_cache, slot_b, data_b),
+                    (v.v_scales, slot_b + data_b, scale_b),
+                ];
+                for (kv_sl, bk_sub, bytes) in parts {
+                    let kv_off = kv_sl.alloc.offset + kv_sl.inner_off + slot * bytes;
+                    if restore {
+                        let dst = self.kv_arena.slab_mut(kv_sl.alloc.slab_idx)?;
+                        let src = self.workspace_arena.slab(bk.alloc.slab_idx)?;
+                        list.copy_d2d_at(dst, kv_off, src, bk_off + bk_sub, bytes, None, &[])?;
+                    } else {
+                        let dst = self.workspace_arena.slab_mut(bk.alloc.slab_idx)?;
+                        let src = self.kv_arena.slab(kv_sl.alloc.slab_idx)?;
+                        list.copy_d2d_at(dst, bk_off + bk_sub, src, kv_off, bytes, None, &[])?;
+                    }
+                }
+            }
+            loc_idx += 1;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn run_forward(
+        &mut self,
+        tokens: &[i32],
+        pos_start: usize,
+        lm_mode: BatchLmMode,
+    ) -> Result<(), EngineError> {
+        let m = tokens.len();
+        if !(1..=INKLING_BATCH_M).contains(&m) || pos_start + m > self.max_ctx {
+            return Err(EngineError::Runtime(format!(
+                "InklingRunner::run_forward invalid m={m}, pos_start={pos_start}"
             )));
         }
         let hidden = self.cfg.hidden_size as usize;
-        let h_i32 = hidden as i32;
-        let n_heads = self.cfg.num_attention_heads as i32;
-        let n_kv = self.cfg.num_key_value_heads as i32;
-        let head_dim = self.cfg.head_dim as i32;
-        let q_dim = self.cfg.q_dim() as i32;
-        let kv_dim = self.cfg.kv_dim() as i32;
-        let swa_window = self.cfg.swa_window_size as i32;
-        let num_experts = self.cfg.num_experts as i32;
-        let top_k = self.cfg.num_experts_per_tok as i32;
-        let moe_inter = self.cfg.moe_intermediate_size as i32;
+        let (h_i32, m_i32, m_hidden_bytes) = (hidden as i32, m as i32, m * hidden * 2);
+        let (n_heads, n_kv, head_dim) = (
+            self.cfg.num_attention_heads as i32,
+            self.cfg.num_key_value_heads as i32,
+            self.cfg.head_dim as i32,
+        );
+        let (q_dim, kv_dim, swa_window) = (
+            self.cfg.q_dim() as i32,
+            self.cfg.kv_dim() as i32,
+            self.cfg.swa_window_size as i32,
+        );
+        let (num_experts, top_k, moe_inter) = (
+            self.cfg.num_experts as i32,
+            self.cfg.num_experts_per_tok as i32,
+            self.cfg.moe_intermediate_size as i32,
+        );
         let active_vocab = self.cfg.active_lm_head_vocab as i32;
         let argmax_vocab = active_vocab.min(INKLING_UNPADDED_VOCAB as i32);
-        let loop_start = self.cfg.loop_start_layer as usize;
-        let loop_end = self.cfg.loop_end_layer as usize;
-        let block_layers = self.attnres_block_size.max(1);
-        let eps = self.cfg.rms_norm_eps;
-        let h_bytes = hidden * 2;
-        let rank = INKLING_CROSS_PASS_RANK as usize;
+        let (loop_start, loop_end) = (
+            self.cfg.loop_start_layer as usize,
+            self.cfg.loop_end_layer as usize,
+        );
+        let (block_layers, eps, rank) = (
+            self.attnres_block_size.max(1),
+            self.cfg.rms_norm_eps,
+            INKLING_CROSS_PASS_RANK as usize,
+        );
         let track_keff = self.moe_top_p < 1.0 && self.moe_min_k < (top_k as usize);
         let capture_taps = self.dspark.as_ref().is_some_and(|d| d.capture_taps);
 
-        self.h_io_buf.as_bytes_mut()[0..4].copy_from_slice(&token_id.to_le_bytes());
+        for (i, &tok) in tokens.iter().enumerate() {
+            self.h_io_buf.as_bytes_mut()[i * 4..(i + 1) * 4].copy_from_slice(&tok.to_le_bytes());
+        }
         let list = self.runtime.compute()?;
-        self.ws.d_token_id.copy_h2d(
+        self.ws.d_tokens.copy_h2d(
             &mut self.workspace_arena,
             list,
             &self.h_io_buf,
             0,
-            4,
+            m * 4,
             None,
             &[],
         )?;
-        xedeek_l0::MiscKernels::new(&self.catalog).embed_lookup(
+        let misc = xedeek_l0::MiscKernels::new(&self.catalog);
+        misc.embed_lookup(
             list,
             pinned_addr(&self.h_embed_tokens),
-            self.ws.d_token_id.addr,
+            self.ws.d_tokens.addr,
             self.ws.d_norm.addr,
-            1,
+            m_i32,
             h_i32,
             None,
             &[],
         )?;
-        xedeek_l0::MiscKernels::new(&self.catalog).rmsnorm(
+        misc.rmsnorm(
             list,
             self.ws.d_norm.addr,
             self.d_embed_norm.addr,
             self.ws.d_residual.addr,
-            1,
+            m_i32,
             h_i32,
             eps,
             None,
@@ -134,21 +390,19 @@ impl InklingRunner {
         )?;
 
         let (mut block_count, mut has_prior) = (0usize, false);
-        let pos_i32 = pos as i32;
 
         for visit_idx in 0..self.visits.len() {
-            let phys_l = self.visits[visit_idx].phys_layer;
-            let pass_idx = self.visits[visit_idx].pass_idx;
-            let is_global = self.visits[visit_idx].is_global;
-            let max_kv_slots = self.visits[visit_idx].max_kv_slots;
-            let k_cache = self.visits[visit_idx].k_cache;
-            let k_scales = self.visits[visit_idx].k_scales;
-            let v_cache = self.visits[visit_idx].v_cache;
-            let v_scales = self.visits[visit_idx].v_scales;
-            let sconv_ring = self.visits[visit_idx].sconv_ring;
-            let mlp_sconv_ring = self.visits[visit_idx].mlp_sconv_ring;
-            let k_sconv_ring = self.visits[visit_idx].k_sconv_ring;
-            let v_sconv_ring = self.visits[visit_idx].v_sconv_ring;
+            let v = &self.visits[visit_idx];
+            let (phys_l, pass_idx, is_global, max_kv_slots) =
+                (v.phys_layer, v.pass_idx, v.is_global, v.max_kv_slots);
+            let (k_cache, k_scales, v_cache, v_scales) =
+                (v.k_cache, v.k_scales, v.v_cache, v.v_scales);
+            let (sconv_ring, mlp_sconv_ring, k_sconv_ring, v_sconv_ring) = (
+                v.sconv_ring,
+                v.mlp_sconv_ring,
+                v.k_sconv_ring,
+                v.v_sconv_ring,
+            );
             let lw = &self.layers[phys_l];
             let is_loop = phys_l >= loop_start && phys_l < loop_end;
 
@@ -159,36 +413,28 @@ impl InklingRunner {
                         list,
                         self.ws.d_prelude,
                         self.ws.d_residual,
-                        h_bytes,
+                        m_hidden_bytes,
                     )?;
                 } else {
-                    let src_saved = self.ws.d_block_states.offset_bytes(2 * h_bytes);
+                    let src_saved = self.ws.d_block_states.offset_bytes(2 * m_hidden_bytes);
                     copy_ws_d2d(
                         &mut self.workspace_arena,
                         list,
                         self.ws.d_saved,
                         src_saved,
-                        h_bytes,
+                        m_hidden_bytes,
                     )?;
                     inkling_depth_norm(
                         &self.catalog,
                         list,
                         &DepthNormArgs {
                             x: self.ws.d_residual.addr,
-                            blocks: None,
-                            n_blocks: 0,
-                            queries: None,
-                            norm0: None,
-                            norm1: None,
-                            norm2: None,
                             out0: Some(self.ws.d_prior_last.addr),
-                            out1: None,
-                            out2: None,
-                            partial_out: None,
                             n_out: 1,
                             hidden: h_i32,
                             eps,
-                            batch_m: 1,
+                            batch_m: m_i32,
+                            ..Default::default()
                         },
                     )?;
                     copy_ws_d2d(
@@ -196,7 +442,7 @@ impl InklingRunner {
                         list,
                         self.ws.d_residual,
                         self.ws.d_prelude,
-                        h_bytes,
+                        m_hidden_bytes,
                     )?;
                     block_count = 1;
                     has_prior = true;
@@ -209,7 +455,7 @@ impl InklingRunner {
             let partial_out = is_boundary.then(|| {
                 self.ws
                     .d_block_states
-                    .offset_bytes(block_count * h_bytes)
+                    .offset_bytes(block_count * m_hidden_bytes)
                     .addr
             });
             let stream = pre_attn_stream_cfg(
@@ -221,7 +467,6 @@ impl InklingRunner {
                 self.ws.d_attn_in_2,
                 self.ws.d_conv_out,
             );
-
             inkling_depth_norm(
                 &self.catalog,
                 list,
@@ -240,7 +485,7 @@ impl InklingRunner {
                     n_out: stream.n_out,
                     hidden: h_i32,
                     eps,
-                    batch_m: 1,
+                    batch_m: m_i32,
                 },
             )?;
 
@@ -302,7 +547,7 @@ impl InklingRunner {
                         n_streams: 3,
                         hidden: h_i32,
                         eps,
-                        batch_m: 1,
+                        batch_m: m_i32,
                     },
                 )?;
             }
@@ -318,9 +563,11 @@ impl InklingRunner {
             } else {
                 in_q
             };
-            if lw.qkv_quant == WeightQuant::W4A16G128
-                && lw.wk_quant == WeightQuant::W4A16G128
-                && lw.wv_quant == WeightQuant::W4A16G128
+            let qrgs_rows = lw.qkv.out_features;
+            if m == 1
+                && lw.qkv.quant == WeightQuant::W4A16G128
+                && lw.wk.quant == WeightQuant::W4A16G128
+                && lw.wv.quant == WeightQuant::W4A16G128
             {
                 inkling_qrgs_kv_w4a16(
                     &self.catalog,
@@ -328,97 +575,78 @@ impl InklingRunner {
                     in_q,
                     in_k,
                     in_v,
-                    lw.qkv_w.addr,
-                    lw.qkv_s.addr,
-                    lw.wk_w.addr,
-                    lw.wk_s.addr,
-                    lw.wv_w.addr,
-                    lw.wv_s.addr,
+                    lw.qkv.w.addr,
+                    lw.qkv.s.addr,
+                    lw.wk.w.addr,
+                    lw.wk.s.addr,
+                    lw.wv.w.addr,
+                    lw.wv.s.addr,
                     self.ws.d_qrgs.addr,
                     self.ws.d_k_proj.addr,
                     self.ws.d_v_proj.addr,
-                    lw.qrgs_rows,
+                    qrgs_rows,
                     kv_dim,
                     h_i32,
                 )?;
             } else {
-                dispatch_linear_f16(
-                    &self.catalog,
-                    list,
-                    lw.qkv_quant,
-                    in_q,
-                    lw.qkv_w.addr,
-                    lw.qkv_s.addr,
-                    lw.qkv_gs,
-                    self.ws.d_qrgs.addr,
-                    1,
-                    lw.qrgs_rows,
-                    h_i32,
-                )?;
-                dispatch_linear_f16(
-                    &self.catalog,
-                    list,
-                    lw.wk_quant,
-                    in_k,
-                    lw.wk_w.addr,
-                    lw.wk_s.addr,
-                    lw.wk_gs,
-                    self.ws.d_k_proj.addr,
-                    1,
-                    kv_dim,
-                    h_i32,
-                )?;
-                dispatch_linear_f16(
-                    &self.catalog,
-                    list,
-                    lw.wv_quant,
-                    in_v,
-                    lw.wv_w.addr,
-                    lw.wv_s.addr,
-                    lw.wv_gs,
-                    self.ws.d_v_proj.addr,
-                    1,
-                    kv_dim,
-                    h_i32,
-                )?;
+                lw.qkv
+                    .linear_f16(&self.catalog, list, in_q, self.ws.d_qrgs.addr, m_i32)?;
+                lw.wk
+                    .linear_f16(&self.catalog, list, in_k, self.ws.d_k_proj.addr, m_i32)?;
+                lw.wv
+                    .linear_f16(&self.catalog, list, in_v, self.ws.d_v_proj.addr, m_i32)?;
             }
 
             let d_rel = if lw.d_rel_proj > 0 { lw.d_rel_proj } else { 16 };
-            inkling_attn_prep_store_q8(
-                &self.catalog,
-                list,
-                &AttnPrepStoreQ8Args {
-                    qrgs: self.ws.d_qrgs.addr,
-                    k_proj: self.ws.d_k_proj.addr,
-                    v_proj: self.ws.d_v_proj.addr,
-                    in_k: is_global.then_some(in_k),
-                    in_v: is_global.then_some(in_v),
-                    k_sconv_w: lw.k_sconv_w.addr,
-                    v_sconv_w: lw.v_sconv_w.addr,
-                    k_sconv_proj: is_global.then_some(lw.k_sconv_proj.addr),
-                    v_sconv_proj: is_global.then_some(lw.v_sconv_proj.addr),
-                    k_ring: k_sconv_ring.addr,
-                    v_ring: v_sconv_ring.addr,
-                    q_clip_scale: lw.q_clip_scale.addr,
-                    rel_clip_scale: lw.rel_clip_scale.addr,
-                    k_cache: k_cache.addr,
-                    k_scales: k_scales.addr,
-                    v_cache: v_cache.addr,
-                    v_scales: v_scales.addr,
-                    num_heads: n_heads,
-                    num_kv_heads: n_kv,
-                    head_dim,
-                    d_rel,
-                    hidden: h_i32,
-                    max_kv_slots: max_kv_slots as i32,
-                    is_global,
-                    qk_clip: self.cfg.qk_clip,
-                    rel_clip: self.cfg.rel_pos_clip,
-                    eps,
-                    pos_imm: pos_i32,
-                    pos_dev: None,
-                },
-            )?;
+            for i in 0..m {
+                inkling_attn_prep_store_q8(
+                    &self.catalog,
+                    list,
+                    &AttnPrepStoreQ8Args {
+                        qrgs: self
+                            .ws
+                            .d_qrgs
+                            .offset_bytes(i * (qrgs_rows as usize) * 2)
+                            .addr,
+                        k_proj: self
+                            .ws
+                            .d_k_proj
+                            .offset_bytes(i * (kv_dim as usize) * 2)
+                            .addr,
+                        v_proj: self
+                            .ws
+                            .d_v_proj
+                            .offset_bytes(i * (kv_dim as usize) * 2)
+                            .addr,
+                        in_k: is_global.then_some(in_k + (i * hidden * 2) as u64),
+                        in_v: is_global.then_some(in_v + (i * hidden * 2) as u64),
+                        k_sconv_w: lw.k_sconv_w.addr,
+                        v_sconv_w: lw.v_sconv_w.addr,
+                        k_sconv_proj: is_global.then_some(lw.k_sconv_proj.addr),
+                        v_sconv_proj: is_global.then_some(lw.v_sconv_proj.addr),
+                        k_ring: k_sconv_ring.addr,
+                        v_ring: v_sconv_ring.addr,
+                        q_clip_scale: lw.q_clip_scale.addr,
+                        rel_clip_scale: lw.rel_clip_scale.addr,
+                        k_cache: k_cache.addr,
+                        k_scales: k_scales.addr,
+                        v_cache: v_cache.addr,
+                        v_scales: v_scales.addr,
+                        num_heads: n_heads,
+                        num_kv_heads: n_kv,
+                        head_dim,
+                        d_rel,
+                        hidden: h_i32,
+                        max_kv_slots: max_kv_slots as i32,
+                        is_global,
+                        qk_clip: self.cfg.qk_clip,
+                        rel_clip: self.cfg.rel_pos_clip,
+                        eps,
+                        pos_imm: (pos_start + i) as i32,
+                        pos_dev: None,
+                    },
+                )?;
+            }
 
             let r_dim = n_heads * d_rel;
             let qrgs_a = self.ws.d_qrgs.addr;
@@ -429,8 +657,8 @@ impl InklingRunner {
                 d_rel,
                 swa_window: if is_global { 0 } else { swa_window },
                 max_kv_slots: max_kv_slots as i32,
-                kv_len: pos_i32 + 1,
-                pos: pos_i32,
+                kv_len: (pos_start + m) as i32,
+                pos: pos_start as i32,
                 qk_clip: 0.0,
                 rel_clip: 0.0,
                 log_scale_floor: 0.0,
@@ -438,45 +666,82 @@ impl InklingRunner {
                 is_global,
                 rel_extent: lw.rel_buckets,
             };
-            xedeek_l0::LoopKernels::new(&self.catalog).swa_attn_decode_q8(
-                list,
-                qrgs_a,
-                Some(qrgs_a + (q_dim * 2) as u64),
-                Some(qrgs_a + ((q_dim + r_dim) * 2) as u64),
-                k_cache.addr,
-                k_scales.addr,
-                v_cache.addr,
-                v_scales.addr,
-                None,
-                lw.rel_bias.opt_addr(),
-                None,
-                Some(qrgs_a + ((q_dim + r_dim + q_dim) * 2) as u64),
-                self.ws.d_attn_out.addr,
-                &ap,
-                None,
-                0,
-                None,
-                &[],
-            )?;
+            let loop_k = xedeek_l0::LoopKernels::new(&self.catalog);
+            if m == 1 {
+                loop_k.swa_attn_decode_q8(
+                    list,
+                    qrgs_a,
+                    Some(qrgs_a + (q_dim * 2) as u64),
+                    Some(qrgs_a + ((q_dim + r_dim) * 2) as u64),
+                    k_cache.addr,
+                    k_scales.addr,
+                    v_cache.addr,
+                    v_scales.addr,
+                    None,
+                    lw.rel_bias.opt_addr(),
+                    None,
+                    Some(qrgs_a + ((q_dim + r_dim + q_dim) * 2) as u64),
+                    self.ws.d_attn_out.addr,
+                    &ap,
+                    None,
+                    0,
+                    None,
+                    &[],
+                )?;
+            } else {
+                loop_k.swa_attn_verify_q8(
+                    list,
+                    qrgs_a,
+                    Some(qrgs_a + (q_dim * 2) as u64),
+                    Some(qrgs_a + ((q_dim + r_dim) * 2) as u64),
+                    k_cache.addr,
+                    k_scales.addr,
+                    v_cache.addr,
+                    v_scales.addr,
+                    None,
+                    lw.rel_bias.opt_addr(),
+                    None,
+                    Some(qrgs_a + ((q_dim + r_dim + q_dim) * 2) as u64),
+                    self.ws.d_attn_out.addr,
+                    &ap,
+                    m_i32,
+                    qrgs_rows,
+                    qrgs_rows,
+                    qrgs_rows,
+                    qrgs_rows,
+                    0,
+                    None,
+                    &[],
+                )?;
+            }
 
             if is_boundary {
                 block_count += 1;
             }
-            if lw.o_quant == WeightQuant::Nvfp4G16 {
-                let res_addr = (!is_boundary).then_some(self.ws.d_residual.addr);
-                xedeek_l0::Nvfp4Kernels::new(&self.catalog).nvfp4_linear(
+            let res_addr = (!is_boundary).then_some(self.ws.d_residual.addr);
+            if m == 1 && lw.o_proj.quant != WeightQuant::Nvfp4G16 {
+                inkling_o_proj_sconv_res(
+                    &self.catalog,
                     list,
                     self.ws.d_attn_out.addr,
-                    lw.o_w.addr,
-                    lw.o_s.addr,
-                    lw.o_gs,
-                    self.ws.d_conv_out.addr,
-                    1,
+                    lw.o_proj.w.addr,
+                    lw.o_proj.s.addr,
+                    lw.sconv_w_static.addr,
+                    sconv_ring.addr,
+                    res_addr,
+                    self.ws.d_res_post_attn.addr,
                     h_i32,
                     q_dim,
+                    pos_start as i32,
                     None,
-                    None,
-                    &[],
+                )?;
+            } else {
+                lw.o_proj.linear_f16(
+                    &self.catalog,
+                    list,
+                    self.ws.d_attn_out.addr,
+                    self.ws.d_conv_out.addr,
+                    m_i32,
                 )?;
                 inkling_sconv_res_batched(
                     &self.catalog,
@@ -487,66 +752,46 @@ impl InklingRunner {
                     res_addr,
                     self.ws.d_res_post_attn.addr,
                     h_i32,
-                    1,
-                    pos_i32,
-                    None,
-                )?;
-            } else {
-                inkling_o_proj_sconv_res(
-                    &self.catalog,
-                    list,
-                    self.ws.d_attn_out.addr,
-                    lw.o_w.addr,
-                    lw.o_s.addr,
-                    lw.sconv_w_static.addr,
-                    sconv_ring.addr,
-                    (!is_boundary).then_some(self.ws.d_residual.addr),
-                    self.ws.d_res_post_attn.addr,
-                    h_i32,
-                    q_dim,
-                    pos_i32,
+                    m_i32,
+                    pos_start as i32,
                     None,
                 )?;
             }
 
+            inkling_depth_norm(
+                &self.catalog,
+                list,
+                &DepthNormArgs {
+                    x: self.ws.d_res_post_attn.addr,
+                    blocks: Some(self.ws.d_block_states.addr),
+                    n_blocks: block_count as i32,
+                    queries: lw.mlp_query.opt_addr(),
+                    norm0: (!use_prior).then_some(lw.mlp_norm.addr),
+                    out0: Some(if use_prior {
+                        self.ws.d_conv_out.addr
+                    } else {
+                        self.ws.d_norm.addr
+                    }),
+                    n_out: 1,
+                    hidden: h_i32,
+                    eps,
+                    batch_m: m_i32,
+                    ..Default::default()
+                },
+            )?;
             if use_prior {
-                inkling_depth_norm(
-                    &self.catalog,
-                    list,
-                    &DepthNormArgs {
-                        x: self.ws.d_res_post_attn.addr,
-                        blocks: Some(self.ws.d_block_states.addr),
-                        n_blocks: block_count as i32,
-                        queries: lw.mlp_query.opt_addr(),
-                        norm0: None,
-                        norm1: None,
-                        norm2: None,
-                        out0: Some(self.ws.d_conv_out.addr),
-                        out1: None,
-                        out2: None,
-                        partial_out: None,
-                        n_out: 1,
-                        hidden: h_i32,
-                        eps,
-                        batch_m: 1,
-                    },
-                )?;
                 let loc = phys_l - loop_start;
                 inkling_controller_v2(
                     &self.catalog,
                     list,
                     &ControllerV2Args {
                         x0: self.ws.d_conv_out.addr,
-                        x1: None,
-                        x2: None,
                         saved: self.ws.d_saved.addr,
                         prior_last: self.ws.d_prior_last.addr,
                         cp_q0: self
                             .d_cross_pass_q
                             .offset_bytes((2 * loc + 1) * hidden * 4)
                             .addr,
-                        cp_q1: None,
-                        cp_q2: None,
                         w_down: lw
                             .ctrl_w_down
                             .offset_bytes(3 * rank * (2 * hidden) * 2)
@@ -554,40 +799,15 @@ impl InklingRunner {
                         w_up_forget: lw.ctrl_w_up_forget.offset_bytes(3 * rank * hidden * 2).addr,
                         w_up_gain: lw.ctrl_w_up_gain.offset_bytes(3 * rank * hidden * 2).addr,
                         norm0: lw.mlp_norm.addr,
-                        norm1: None,
-                        norm2: None,
                         out0: self.ws.d_norm.addr,
-                        out1: None,
-                        out2: None,
                         msg_scratch: self.ws.d_ctrl_msg.addr,
                         cat_scratch: self.ws.d_ctrl_cat.addr,
                         d_scratch: self.ws.d_ctrl_d.addr,
                         n_streams: 1,
                         hidden: h_i32,
                         eps,
-                        batch_m: 1,
-                    },
-                )?;
-            } else {
-                inkling_depth_norm(
-                    &self.catalog,
-                    list,
-                    &DepthNormArgs {
-                        x: self.ws.d_res_post_attn.addr,
-                        blocks: Some(self.ws.d_block_states.addr),
-                        n_blocks: block_count as i32,
-                        queries: lw.mlp_query.opt_addr(),
-                        norm0: Some(lw.mlp_norm.addr),
-                        norm1: None,
-                        norm2: None,
-                        out0: Some(self.ws.d_norm.addr),
-                        out1: None,
-                        out2: None,
-                        partial_out: None,
-                        n_out: 1,
-                        hidden: h_i32,
-                        eps,
-                        batch_m: 1,
+                        batch_m: m_i32,
+                        ..Default::default()
                     },
                 )?;
             }
@@ -605,84 +825,210 @@ impl InklingRunner {
                 top_k,
                 self.cfg.route_scale,
                 self.ws.d_router_logits.addr,
-                1,
+                m_i32,
                 self.moe_top_p,
                 self.moe_min_k as i32,
                 track_keff.then_some(self.ws.d_moe_k_eff_accum.addr),
             )?;
-            if lw.experts_gu_quant == TensorDType::Nvfp4G16 {
-                xedeek_l0::Nvfp4Kernels::new(&self.catalog).moe_nvfp4_gate_up_swiglu(
+            if m == 1 {
+                if lw.experts_gu_quant == TensorDType::Nvfp4G16 {
+                    xedeek_l0::Nvfp4Kernels::new(&self.catalog).moe_nvfp4_gate_up_swiglu(
+                        list,
+                        self.ws.d_norm.addr,
+                        lw.experts_gate_up_w.addr,
+                        lw.experts_gate_up_s.addr,
+                        lw.experts_gu_gs.addr,
+                        self.ws.d_expert_ids.addr,
+                        self.ws.d_moe_mid.addr,
+                        top_k,
+                        moe_inter,
+                        h_i32,
+                        self.cfg.swiglu_gate_cap,
+                        self.cfg.swiglu_up_cap,
+                        0,
+                        None,
+                        &[],
+                    )?;
+                } else {
+                    inkling_moe_gate_up_swiglu(
+                        &self.catalog,
+                        list,
+                        self.ws.d_norm.addr,
+                        lw.experts_gate_up_w.addr,
+                        lw.experts_gate_up_s.addr,
+                        self.ws.d_expert_ids.addr,
+                        self.ws.d_moe_mid.addr,
+                        top_k,
+                        moe_inter,
+                        h_i32,
+                        self.cfg.swiglu_gate_cap,
+                        self.cfg.swiglu_up_cap,
+                    )?;
+                }
+                if lw.experts_dn_quant == TensorDType::Nvfp4G16 {
+                    xedeek_l0::Nvfp4Kernels::new(&self.catalog).moe_nvfp4_down_sconv_res(
+                        list,
+                        self.ws.d_moe_mid.addr,
+                        lw.experts_down_w.addr,
+                        lw.experts_down_s.addr,
+                        lw.experts_dn_gs.addr,
+                        self.ws.d_expert_ids.addr,
+                        self.ws.d_expert_weights.addr,
+                        lw.mlp_sconv_w.addr,
+                        mlp_sconv_ring.addr,
+                        Some(self.ws.d_res_post_attn.addr),
+                        self.ws.d_residual.addr,
+                        top_k,
+                        h_i32,
+                        moe_inter,
+                        pos_start as i32,
+                        None,
+                        0,
+                        None,
+                        &[],
+                    )?;
+                } else {
+                    inkling_moe_down_sconv_res(
+                        &self.catalog,
+                        list,
+                        self.ws.d_moe_mid.addr,
+                        lw.experts_down_w.addr,
+                        lw.experts_down_s.addr,
+                        self.ws.d_expert_ids.addr,
+                        self.ws.d_expert_weights.addr,
+                        lw.mlp_sconv_w.addr,
+                        mlp_sconv_ring.addr,
+                        Some(self.ws.d_res_post_attn.addr),
+                        self.ws.d_residual.addr,
+                        top_k,
+                        h_i32,
+                        moe_inter,
+                        pos_start as i32,
+                        None,
+                    )?;
+                }
+            } else {
+                let gu_eq = ExpertQuant::from_tensor_dtype(lw.experts_gu_quant)?;
+                let dn_eq = ExpertQuant::from_tensor_dtype(lw.experts_dn_quant)?;
+                let (slots, cnt, tids, pids, wts, hcnt, hpids, num_groups, tok_pair_stride) =
+                    if m <= MAX_VERIFY_M {
+                        let dm = self.ws.d_dev_hot_batch_meta.addr;
+                        moe_build_batch_hot_meta_dev(
+                            &self.catalog,
+                            list,
+                            self.ws.d_expert_ids.addr,
+                            self.ws.d_expert_weights.addr,
+                            None,
+                            self.ws.d_slot_table_id.addr,
+                            dm,
+                            m_i32,
+                            top_k,
+                        )?;
+                        (
+                            dm + (DEV_HOT_META_GROUP_SLOTS_OFF as u64),
+                            dm + (DEV_HOT_META_GROUP_CNT_OFF as u64),
+                            dm + (DEV_HOT_META_GROUP_TOKS_OFF as u64),
+                            dm + (DEV_HOT_META_GROUP_PAIRS_OFF as u64),
+                            dm + (DEV_HOT_META_GROUP_WTS_OFF as u64),
+                            dm + (DEV_HOT_META_TOK_CNT_OFF as u64),
+                            dm + (DEV_HOT_META_TOK_PAIRS_OFF as u64),
+                            m_i32 * top_k,
+                            top_k,
+                        )
+                    } else {
+                        let max_groups = (m * (top_k as usize))
+                            .min((num_experts as usize) + (m * (top_k as usize)) / 8)
+                            .min(INKLING_MAX_MOE_GROUPS);
+                        let addrs = moe_meta_addrs(
+                            self.ws.d_prefill_moe_meta.addr,
+                            INKLING_MAX_MOE_GROUPS,
+                            INKLING_BATCH_M,
+                        );
+                        xedeek_l0::MoeKernels::new(&self.catalog).moe_build_prefill_hot_meta_dev(
+                            list,
+                            self.ws.d_expert_ids.addr,
+                            self.ws.d_expert_weights.addr,
+                            None,
+                            self.ws.d_slot_table_id.addr,
+                            addrs.slots,
+                            addrs.cnt,
+                            addrs.tids,
+                            addrs.pids,
+                            addrs.wts,
+                            addrs.hcnt,
+                            addrs.hpids,
+                            m_i32,
+                            num_experts,
+                            top_k,
+                            max_groups as i32,
+                            None,
+                            &[],
+                        )?;
+                        (
+                            addrs.slots,
+                            addrs.cnt,
+                            addrs.tids,
+                            addrs.pids,
+                            addrs.wts,
+                            addrs.hcnt,
+                            addrs.hpids,
+                            max_groups as i32,
+                            MAX_ROUTED_EXPERTS_CAP as i32,
+                        )
+                    };
+                dispatch_moe_gu_grouped(
+                    &self.catalog,
                     list,
+                    gu_eq,
                     self.ws.d_norm.addr,
                     lw.experts_gate_up_w.addr,
                     lw.experts_gate_up_s.addr,
                     lw.experts_gu_gs.addr,
-                    self.ws.d_expert_ids.addr,
+                    slots,
+                    cnt,
+                    tids,
+                    pids,
                     self.ws.d_moe_mid.addr,
-                    top_k,
+                    num_groups,
                     moe_inter,
                     h_i32,
                     self.cfg.swiglu_gate_cap,
                     self.cfg.swiglu_up_cap,
-                    0,
-                    None,
-                    &[],
                 )?;
-            } else {
-                inkling_moe_gate_up_swiglu(
+                dispatch_moe_dn_grouped(
                     &self.catalog,
                     list,
-                    self.ws.d_norm.addr,
-                    lw.experts_gate_up_w.addr,
-                    lw.experts_gate_up_s.addr,
-                    self.ws.d_expert_ids.addr,
-                    self.ws.d_moe_mid.addr,
-                    top_k,
-                    moe_inter,
-                    h_i32,
-                    self.cfg.swiglu_gate_cap,
-                    self.cfg.swiglu_up_cap,
-                )?;
-            }
-            if lw.experts_dn_quant == TensorDType::Nvfp4G16 {
-                xedeek_l0::Nvfp4Kernels::new(&self.catalog).moe_nvfp4_down_sconv_res(
-                    list,
+                    dn_eq,
                     self.ws.d_moe_mid.addr,
                     lw.experts_down_w.addr,
                     lw.experts_down_s.addr,
                     lw.experts_dn_gs.addr,
-                    self.ws.d_expert_ids.addr,
-                    self.ws.d_expert_weights.addr,
-                    lw.mlp_sconv_w.addr,
-                    mlp_sconv_ring.addr,
-                    Some(self.ws.d_res_post_attn.addr),
-                    self.ws.d_residual.addr,
-                    top_k,
+                    slots,
+                    cnt,
+                    pids,
+                    wts,
+                    hcnt,
+                    hpids,
+                    self.ws.d_moe_pair_out.addr,
+                    self.ws.d_conv_out.addr,
+                    m_i32,
+                    tok_pair_stride,
+                    num_groups,
                     h_i32,
                     moe_inter,
-                    pos_i32,
                     None,
-                    0,
-                    None,
-                    &[],
                 )?;
-            } else {
-                inkling_moe_down_sconv_res(
+                inkling_sconv_res_batched(
                     &self.catalog,
                     list,
-                    self.ws.d_moe_mid.addr,
-                    lw.experts_down_w.addr,
-                    lw.experts_down_s.addr,
-                    self.ws.d_expert_ids.addr,
-                    self.ws.d_expert_weights.addr,
+                    self.ws.d_conv_out.addr,
                     lw.mlp_sconv_w.addr,
                     mlp_sconv_ring.addr,
                     Some(self.ws.d_res_post_attn.addr),
                     self.ws.d_residual.addr,
-                    top_k,
                     h_i32,
-                    moe_inter,
-                    pos_i32,
+                    m_i32,
+                    pos_start as i32,
                     None,
                 )?;
             }
@@ -695,19 +1041,18 @@ impl InklingRunner {
                         list,
                         self.ws.d_residual,
                         slot,
-                        h_bytes,
+                        m_hidden_bytes,
                     )?;
                 }
             }
         }
 
         if track_keff {
-            self.moe_k_eff_calls += self.visits.len() as u64;
+            self.moe_k_eff_calls += (m * self.visits.len()) as u64;
         }
-        if !run_lm_head && !capture_taps {
+        if matches!(lm_mode, BatchLmMode::Skip) && !capture_taps {
             return Ok(());
         }
-
         inkling_depth_norm(
             &self.catalog,
             list,
@@ -717,16 +1062,12 @@ impl InklingRunner {
                 n_blocks: block_count as i32,
                 queries: Some(self.d_output_query.addr),
                 norm0: Some(self.d_final_norm.addr),
-                norm1: None,
-                norm2: None,
                 out0: Some(self.ws.d_norm.addr),
-                out1: None,
-                out2: None,
-                partial_out: None,
                 n_out: 1,
                 hidden: h_i32,
                 eps,
-                batch_m: 1,
+                batch_m: m_i32,
+                ..Default::default()
             },
         )?;
         if capture_taps {
@@ -736,40 +1077,47 @@ impl InklingRunner {
                 list,
                 self.ws.d_norm,
                 3,
-                h_bytes,
+                m_hidden_bytes,
             )?;
-            self.commit_dspark_ctx(1, INKLING_BATCH_M, pos)?;
-        }
-        if !run_lm_head {
-            return Ok(());
+            if !matches!(lm_mode, BatchLmMode::VerifyAll) {
+                self.commit_dspark_ctx(m, INKLING_BATCH_M, pos_start)?;
+            }
         }
         let list = self.runtime.compute()?;
-        dispatch_linear_f16(
+        let (lm_in, lm_m, write_f32) = match lm_mode {
+            BatchLmMode::Skip => return Ok(()),
+            BatchLmMode::LastOnly { write_logits_f32 } => (
+                self.ws.d_norm.offset_bytes((m - 1) * hidden * 2).addr,
+                1usize,
+                write_logits_f32,
+            ),
+            BatchLmMode::VerifyAll => (self.ws.d_norm.addr, m, false),
+        };
+        self.lm_head.linear_f16(
             &self.catalog,
             list,
-            self.lm_head_quant,
-            self.ws.d_norm.addr,
-            self.d_lm_head_w.addr,
-            self.d_lm_head_s.addr,
-            self.lm_head_gs,
+            lm_in,
             self.ws.d_logits_f16.addr,
-            1,
-            active_vocab,
-            h_i32,
+            lm_m as i32,
         )?;
-        inkling_f16_softcap_argmax(
-            &self.catalog,
-            list,
-            self.ws.d_logits_f16.addr,
-            write_logits_f32.then_some(self.ws.d_logits.addr),
-            self.ws.d_out_token.addr,
-            self.d_draft_vocab_map.opt_addr(),
-            self.ws.d_argmax_vals.addr,
-            self.ws.d_argmax_idxs.addr,
-            active_vocab,
-            argmax_vocab,
-            self.cfg.final_logit_softcap,
-        )?;
+        for i in 0..lm_m {
+            inkling_f16_softcap_argmax(
+                &self.catalog,
+                list,
+                self.ws
+                    .d_logits_f16
+                    .offset_bytes(i * (active_vocab as usize) * 2)
+                    .addr,
+                write_f32.then_some(self.ws.d_logits.addr),
+                self.ws.d_out_tokens.offset_bytes(i * 4).addr,
+                self.d_draft_vocab_map.opt_addr(),
+                self.ws.d_argmax_vals.addr,
+                self.ws.d_argmax_idxs.addr,
+                active_vocab,
+                argmax_vocab,
+                self.cfg.final_logit_softcap,
+            )?;
+        }
         Ok(())
     }
 
@@ -778,11 +1126,11 @@ impl InklingRunner {
         want_logits: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
         let list = self.runtime.compute()?;
-        self.ws.d_out_token.copy_d2h(
+        self.ws.d_out_tokens.copy_d2h(
             &self.workspace_arena,
             list,
             &mut self.h_io_buf,
-            16,
+            IO_OUT_OFF,
             4,
             None,
             &[],
@@ -801,7 +1149,7 @@ impl InklingRunner {
         }
         list.synchronize()?;
         let tok = i32::from_le_bytes(
-            self.h_io_buf.as_bytes()[16..20]
+            self.h_io_buf.as_bytes()[IO_OUT_OFF..IO_OUT_OFF + 4]
                 .try_into()
                 .map_err(|_| EngineError::Runtime("bad out_token".into()))?,
         );
@@ -817,7 +1165,7 @@ impl InklingRunner {
     }
 }
 
-pub(crate) fn copy_ws_d2d(
+fn copy_ws_d2d(
     arena: &mut DeviceArena,
     list: &mut ImmediateList,
     dst: DevSlice,
@@ -838,17 +1186,17 @@ pub(crate) fn copy_ws_d2d(
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct PreAttnStreamCfg {
-    pub(crate) norm0: Option<u64>,
-    pub(crate) norm1: Option<u64>,
-    pub(crate) norm2: Option<u64>,
-    pub(crate) out0: Option<u64>,
-    pub(crate) out1: Option<u64>,
-    pub(crate) out2: Option<u64>,
-    pub(crate) n_out: i32,
+struct PreAttnStreamCfg {
+    norm0: Option<u64>,
+    norm1: Option<u64>,
+    norm2: Option<u64>,
+    out0: Option<u64>,
+    out1: Option<u64>,
+    out2: Option<u64>,
+    n_out: i32,
 }
 
-pub(crate) fn pre_attn_stream_cfg(
+fn pre_attn_stream_cfg(
     lw: &InklingLayerWeights,
     is_global: bool,
     use_prior: bool,
@@ -857,50 +1205,27 @@ pub(crate) fn pre_attn_stream_cfg(
     in2: DevSlice,
     conv_out: DevSlice,
 ) -> PreAttnStreamCfg {
-    if !is_global && !use_prior {
-        PreAttnStreamCfg {
-            norm0: Some(lw.attn_norm.addr),
-            norm1: None,
-            norm2: None,
-            out0: Some(in0.addr),
-            out1: None,
-            out2: None,
-            n_out: 1,
-        }
-    } else if is_global && !use_prior {
-        PreAttnStreamCfg {
-            norm0: Some(lw.attn_norm.addr),
-            norm1: lw.k_in_norm.opt_addr(),
-            norm2: lw.v_in_norm.opt_addr(),
-            out0: Some(in0.addr),
-            out1: Some(in1.addr),
-            out2: Some(in2.addr),
-            n_out: 3,
-        }
-    } else if is_global {
-        PreAttnStreamCfg {
-            norm0: None,
-            norm1: None,
-            norm2: None,
-            out0: Some(in0.addr),
-            out1: Some(in1.addr),
-            out2: Some(in2.addr),
-            n_out: 3,
-        }
-    } else {
-        PreAttnStreamCfg {
-            norm0: None,
-            norm1: None,
-            norm2: None,
-            out0: Some(conv_out.addr),
-            out1: None,
-            out2: None,
-            n_out: 1,
-        }
+    let apply_norm = !use_prior;
+    PreAttnStreamCfg {
+        norm0: apply_norm.then_some(lw.attn_norm.addr),
+        norm1: (apply_norm && is_global)
+            .then(|| lw.k_in_norm.opt_addr())
+            .flatten(),
+        norm2: (apply_norm && is_global)
+            .then(|| lw.v_in_norm.opt_addr())
+            .flatten(),
+        out0: Some(if !is_global && use_prior {
+            conv_out.addr
+        } else {
+            in0.addr
+        }),
+        out1: is_global.then_some(in1.addr),
+        out2: is_global.then_some(in2.addr),
+        n_out: if is_global { 3 } else { 1 },
     }
 }
 
-pub(crate) const fn tap_slot_for_visit(visit_idx: usize) -> Option<usize> {
+const fn tap_slot_for_visit(visit_idx: usize) -> Option<usize> {
     match visit_idx {
         4 => Some(0),
         22 => Some(1),
@@ -909,7 +1234,7 @@ pub(crate) const fn tap_slot_for_visit(visit_idx: usize) -> Option<usize> {
     }
 }
 
-pub(crate) fn copy_tap_to_dspark(
+fn copy_tap_to_dspark(
     ws_arena: &DeviceArena,
     ds: Option<&mut DsparkState>,
     list: &mut ImmediateList,
@@ -920,7 +1245,7 @@ pub(crate) fn copy_tap_to_dspark(
     let Some(ds) = ds else {
         return Ok(());
     };
-    let hidden_bytes = (ds.d_delta_h.alloc.size).max(1);
+    let hidden_bytes = ds.d_delta_h.alloc.size.max(1);
     let dst = ds
         .d_taps
         .offset_bytes(tap_slot * INKLING_BATCH_M * hidden_bytes);

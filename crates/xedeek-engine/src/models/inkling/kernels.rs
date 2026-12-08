@@ -12,7 +12,7 @@ pub(crate) const INKLING_SCONV_RING_SLOTS: usize = 16;
 pub(crate) const INKLING_ATTNRES_MAX_BLOCKS: usize = 5;
 
 /// Arguments for [`inkling_depth_norm`].
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct DepthNormArgs {
     pub x: u64,
     pub blocks: Option<u64>,
@@ -65,7 +65,7 @@ pub fn inkling_depth_norm<S: ComputeSink + ?Sized>(
 }
 
 /// Arguments for [`inkling_controller_v2`].
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct ControllerV2Args {
     pub x0: u64,
     pub x1: Option<u64>,

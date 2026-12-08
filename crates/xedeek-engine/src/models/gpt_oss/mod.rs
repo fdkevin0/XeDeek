@@ -11,6 +11,7 @@ use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::causal_actor::ManagedCausalEngine;
 use crate::causal_target::{CausalTarget, PrefixRestore};
+use crate::models::l2_cache::l1_lcp_prefix_len;
 use crate::EngineError;
 
 pub use state::{GptOssLoadOptions, GptOssTarget};
@@ -64,17 +65,7 @@ impl CausalTarget for GptOssTarget {
         max_restore_tokens: usize,
         _need_logits: bool,
     ) -> Result<PrefixRestore, EngineError> {
-        let cap = max_restore_tokens.min(prompt_ids.len().saturating_sub(1));
-        if cap == 0 || self.cached_tokens.is_empty() {
-            return Ok(PrefixRestore::default());
-        }
-        let lcp = self
-            .cached_tokens
-            .iter()
-            .zip(prompt_ids.iter())
-            .take_while(|(a, b)| a == b)
-            .count()
-            .min(cap);
+        let lcp = l1_lcp_prefix_len(&self.cached_tokens, prompt_ids, max_restore_tokens);
         if lcp == 0 {
             return Ok(PrefixRestore::default());
         }

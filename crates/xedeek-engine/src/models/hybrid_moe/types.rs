@@ -1,21 +1,20 @@
-//! Configuration options, runtime statistics, owned host cold-expert storage (`OwnedExpertStore`),
-//! and VRAM hot-capacity sizing for [`super::HybridMoeTarget`].
+//! Configuration options, runtime statistics, layer weights, and VRAM hot-capacity sizing
+//! for [`super::HybridMoeTarget`].
 
 use std::path::PathBuf;
 
-use bytemuck::cast_slice;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::quant::nvfp4::Nvfp4G16Spec;
 use xedeek_core::quant::q8::Q8G128Spec;
 use xedeek_core::quant::w4a16::W4A16G128Spec;
 use xedeek_core::{ModelConfig, TensorDType};
-use xedeek_cpu_moe::CpuExpertView;
-use xedeek_hf::PackedExpertBank;
 
-use crate::causal_target::{DevSlice, Nvfp4ColdExpertView, MAX_VERIFY_M};
+use crate::causal_target::{DevSlice, MAX_VERIFY_M};
 use crate::flash_next::prep::budget::{compute_auto_vram_cap_bytes, DEFAULT_VRAM_HEADROOM_BYTES};
 use crate::kv::paged::PagedKvConfig;
-use crate::lm_head::WeightQuant;
+use crate::lm_head::LinearWeight;
+use crate::models::hybrid_moe_exec::HotExpertSlices;
+use crate::models::loader::QkvWeight;
 use crate::EngineError;
 
 const WORKSPACE_BUDGET_MARGIN_BYTES: usize = 64 * 1024 * 1024;
@@ -116,257 +115,17 @@ impl HybridMoeRuntimeStats {
     }
 }
 
-/// Owned per-layer cold expert buffers populated directly from HuggingFace Safetensors.
-#[derive(Default)]
-pub(crate) struct OwnedLayerExperts {
-    pub(crate) gu_qw: Vec<u32>,
-    pub(crate) gu_sc: Vec<u16>,
-    pub(crate) gu_nv_sc: Vec<u8>,
-    pub(crate) gu_nv_gs: Vec<f32>,
-    pub(crate) dn_qw: Vec<u32>,
-    pub(crate) dn_sc: Vec<u16>,
-    pub(crate) dn_nv_sc: Vec<u8>,
-    pub(crate) dn_nv_gs: Vec<f32>,
-}
-
-impl OwnedLayerExperts {
-    pub(crate) fn from_banks(gu: PackedExpertBank, dn: PackedExpertBank) -> Self {
-        let (gu_qw, gu_sc, gu_nv_sc, gu_nv_gs) = match gu {
-            PackedExpertBank::W4a16 { qw, sc, .. } | PackedExpertBank::W3a16 { qw, sc, .. } => {
-                (qw, sc, Vec::new(), Vec::new())
-            }
-            PackedExpertBank::Nvfp4 {
-                qw,
-                sc,
-                global_scales,
-                ..
-            } => (qw, Vec::new(), sc, global_scales),
-        };
-        let (dn_qw, dn_sc, dn_nv_sc, dn_nv_gs) = match dn {
-            PackedExpertBank::W4a16 { qw, sc, .. } | PackedExpertBank::W3a16 { qw, sc, .. } => {
-                (qw, sc, Vec::new(), Vec::new())
-            }
-            PackedExpertBank::Nvfp4 {
-                qw,
-                sc,
-                global_scales,
-                ..
-            } => (qw, Vec::new(), sc, global_scales),
-        };
-        Self {
-            gu_qw,
-            gu_sc,
-            gu_nv_sc,
-            gu_nv_gs,
-            dn_qw,
-            dn_sc,
-            dn_nv_sc,
-            dn_nv_gs,
-        }
-    }
-}
-
-/// Owned host-memory store for cold routed MoE experts (zero `ReadOnlyMmap`, zero `.q3a`).
-pub(crate) struct OwnedExpertStore {
-    pub(crate) layers: Vec<OwnedLayerExperts>,
-    pub(crate) gu_qw_u32: usize,
-    pub(crate) gu_sc_bytes: usize,
-    pub(crate) dn_qw_u32: usize,
-    pub(crate) dn_sc_bytes: usize,
-}
-
-impl OwnedExpertStore {
-    pub(crate) fn view(
-        &self,
-        layer: usize,
-        expert_id: usize,
-    ) -> Result<CpuExpertView<'_>, EngineError> {
-        let host = self.layers.get(layer).ok_or_else(|| {
-            EngineError::Runtime(format!("OwnedExpertStore layer {layer} out of bounds"))
-        })?;
-        let gu_sc_u16 = self.gu_sc_bytes / 2;
-        let dn_sc_u16 = self.dn_sc_bytes / 2;
-        let gq_off = expert_id * self.gu_qw_u32;
-        let gs_off = expert_id * gu_sc_u16;
-        let dq_off = expert_id * self.dn_qw_u32;
-        let ds_off = expert_id * dn_sc_u16;
-        Ok(CpuExpertView {
-            gate_up_qw: host
-                .gu_qw
-                .get(gq_off..gq_off + self.gu_qw_u32)
-                .ok_or_else(|| EngineError::Runtime("cold gu_qw slice out of bounds".into()))?,
-            gate_up_sc: host
-                .gu_sc
-                .get(gs_off..gs_off + gu_sc_u16)
-                .ok_or_else(|| EngineError::Runtime("cold gu_sc slice out of bounds".into()))?,
-            down_qw: host
-                .dn_qw
-                .get(dq_off..dq_off + self.dn_qw_u32)
-                .ok_or_else(|| EngineError::Runtime("cold dn_qw slice out of bounds".into()))?,
-            down_sc: host
-                .dn_sc
-                .get(ds_off..ds_off + dn_sc_u16)
-                .ok_or_else(|| EngineError::Runtime("cold dn_sc slice out of bounds".into()))?,
-        })
-    }
-
-    pub(crate) fn view_raw_bytes(
-        &self,
-        layer: usize,
-        expert_id: usize,
-    ) -> Result<[&[u8]; 4], EngineError> {
-        let host = self.layers.get(layer).ok_or_else(|| {
-            EngineError::Runtime(format!("OwnedExpertStore layer {layer} out of bounds"))
-        })?;
-        let gq_off = expert_id * self.gu_qw_u32;
-        let dq_off = expert_id * self.dn_qw_u32;
-        let gu_qw = cast_slice(
-            host.gu_qw
-                .get(gq_off..gq_off + self.gu_qw_u32)
-                .ok_or_else(|| EngineError::Runtime("cold gu_qw slice out of bounds".into()))?,
-        );
-        let gu_sc: &[u8] = if host.gu_nv_sc.is_empty() {
-            let n = self.gu_sc_bytes / 2;
-            let off = expert_id * n;
-            cast_slice(
-                host.gu_sc
-                    .get(off..off + n)
-                    .ok_or_else(|| EngineError::Runtime("cold gu_sc slice out of bounds".into()))?,
-            )
-        } else {
-            let off = expert_id * self.gu_sc_bytes;
-            host.gu_nv_sc
-                .get(off..off + self.gu_sc_bytes)
-                .ok_or_else(|| EngineError::Runtime("cold gu_nv_sc slice out of bounds".into()))?
-        };
-        let dn_qw = cast_slice(
-            host.dn_qw
-                .get(dq_off..dq_off + self.dn_qw_u32)
-                .ok_or_else(|| EngineError::Runtime("cold dn_qw slice out of bounds".into()))?,
-        );
-        let dn_sc: &[u8] = if host.dn_nv_sc.is_empty() {
-            let n = self.dn_sc_bytes / 2;
-            let off = expert_id * n;
-            cast_slice(
-                host.dn_sc
-                    .get(off..off + n)
-                    .ok_or_else(|| EngineError::Runtime("cold dn_sc slice out of bounds".into()))?,
-            )
-        } else {
-            let off = expert_id * self.dn_sc_bytes;
-            host.dn_nv_sc
-                .get(off..off + self.dn_sc_bytes)
-                .ok_or_else(|| EngineError::Runtime("cold dn_nv_sc slice out of bounds".into()))?
-        };
-        Ok([gu_qw, gu_sc, dn_qw, dn_sc])
-    }
-
-    pub(crate) fn view_nvfp4(
-        &self,
-        layer: usize,
-        expert_id: usize,
-    ) -> Result<Nvfp4ColdExpertView<'_>, EngineError> {
-        let host = self.layers.get(layer).ok_or_else(|| {
-            EngineError::Runtime(format!("OwnedExpertStore layer {layer} out of bounds"))
-        })?;
-        let gq_off = expert_id * self.gu_qw_u32;
-        let gs_off = expert_id * self.gu_sc_bytes;
-        let dq_off = expert_id * self.dn_qw_u32;
-        let ds_off = expert_id * self.dn_sc_bytes;
-        let [gate_s2, up_s2] = self.gu_global_scale_pair(layer, expert_id);
-        let down_s2 = self.dn_global_scale(layer, expert_id);
-        Ok(Nvfp4ColdExpertView {
-            gate_up_qw: host
-                .gu_qw
-                .get(gq_off..gq_off + self.gu_qw_u32)
-                .ok_or_else(|| EngineError::Runtime("cold nvfp4 gu_qw out of bounds".into()))?,
-            gate_up_sc: host
-                .gu_nv_sc
-                .get(gs_off..gs_off + self.gu_sc_bytes)
-                .ok_or_else(|| EngineError::Runtime("cold nvfp4 gu_sc out of bounds".into()))?,
-            gate_s2,
-            up_s2,
-            down_qw: host
-                .dn_qw
-                .get(dq_off..dq_off + self.dn_qw_u32)
-                .ok_or_else(|| EngineError::Runtime("cold nvfp4 dn_qw out of bounds".into()))?,
-            down_sc: host
-                .dn_nv_sc
-                .get(ds_off..ds_off + self.dn_sc_bytes)
-                .ok_or_else(|| EngineError::Runtime("cold nvfp4 dn_sc out of bounds".into()))?,
-            down_s2,
-        })
-    }
-
-    pub(crate) fn gu_global_scale_pair(&self, layer: usize, expert_id: usize) -> [f32; 2] {
-        self.layers
-            .get(layer)
-            .and_then(|h| {
-                let g = *h.gu_nv_gs.get(expert_id * 2)?;
-                let u = *h.gu_nv_gs.get(expert_id * 2 + 1)?;
-                Some([g, u])
-            })
-            .unwrap_or([1.0, 1.0])
-    }
-
-    pub(crate) fn dn_global_scale(&self, layer: usize, expert_id: usize) -> f32 {
-        self.layers
-            .get(layer)
-            .and_then(|h| h.dn_nv_gs.get(expert_id).copied())
-            .unwrap_or(1.0)
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct HybridMoeLayerWeights {
     pub(crate) attn_norm: DevSlice,
-    pub(crate) qkv_quant: WeightQuant,
-    pub(crate) qkv_w: DevSlice,
-    pub(crate) qkv_s: DevSlice,
-    pub(crate) qkv_gs: [f32; 3],
+    pub(crate) qkv: QkvWeight,
     pub(crate) q_norm: DevSlice,
     pub(crate) k_norm: DevSlice,
-    pub(crate) o_quant: WeightQuant,
-    pub(crate) o_w: DevSlice,
-    pub(crate) o_s: DevSlice,
-    pub(crate) o_gs: f32,
+    pub(crate) o_proj: LinearWeight,
     pub(crate) mlp_norm: DevSlice,
     pub(crate) router_w: DevSlice,
     pub(crate) router_bias: DevSlice,
-    pub(crate) hot_gu_qw: DevSlice,
-    pub(crate) hot_gu_sc: DevSlice,
-    pub(crate) hot_gu_gs: DevSlice,
-    pub(crate) hot_dn_qw: DevSlice,
-    pub(crate) hot_dn_sc: DevSlice,
-    pub(crate) hot_dn_gs: DevSlice,
-}
-
-impl Default for HybridMoeLayerWeights {
-    fn default() -> Self {
-        let null = DevSlice::null();
-        Self {
-            attn_norm: null,
-            qkv_quant: WeightQuant::W4A16G128,
-            qkv_w: null,
-            qkv_s: null,
-            qkv_gs: [1.0; 3],
-            q_norm: null,
-            k_norm: null,
-            o_quant: WeightQuant::W4A16G128,
-            o_w: null,
-            o_s: null,
-            o_gs: 1.0,
-            mlp_norm: null,
-            router_w: null,
-            router_bias: null,
-            hot_gu_qw: null,
-            hot_gu_sc: null,
-            hot_gu_gs: null,
-            hot_dn_qw: null,
-            hot_dn_sc: null,
-            hot_dn_gs: null,
-        }
-    }
+    pub(crate) hot: HotExpertSlices,
 }
 
 /// Resolved VRAM budget plan for [`super::HybridMoeTarget`].

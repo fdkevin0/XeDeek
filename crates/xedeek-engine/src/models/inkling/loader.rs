@@ -10,18 +10,15 @@ use xedeek_core::TensorDType;
 use xedeek_hf::quant_ext::quantize_pack_w4a16_g128_bf16;
 use xedeek_hf::{
     f32_slice_to_f16_bits, inspect_hf_dir, load_inkling_experts_layer, load_inkling_f32,
-    load_inkling_linear, load_tensor_f16_bytes, loader_has_nvfp4, pack_f32_linear,
-    probe_linear_dtype, PackedLinear, SafetensorsLoader,
+    load_inkling_linear, loader_has_nvfp4, pack_f32_linear, PackedLinear, SafetensorsLoader,
 };
 use xedeek_l0::{
     ArenaAlloc, DeviceArena, KernelCatalog, KernelUnit, L0Context, L0Runtime, PinnedHostBuffer,
 };
 
-use crate::causal_target::{
-    upload_bytes_arena, upload_f32_arena, with_upload_ring, DevSlice, ExpertQuant, MAX_VERIFY_M,
-    ZERO_ALLOC,
-};
+use crate::causal_target::{with_upload_ring, DevSlice, ExpertQuant, MAX_VERIFY_M, ZERO_ALLOC};
 use crate::lm_head::WeightQuant;
+use crate::models::loader::{reserve_if, ArenaUploader, LinearAlloc};
 use crate::EngineError;
 
 use super::state::{
@@ -41,23 +38,16 @@ struct InklingLayerAllocs {
     k_sconv_proj: ArenaAlloc,
     v_sconv_proj: ArenaAlloc,
     mlp_sconv_w: ArenaAlloc,
-    qkv_w: ArenaAlloc,
-    qkv_s: ArenaAlloc,
+    qkv: LinearAlloc,
     qrgs_rows: usize,
-    wk_quant: WeightQuant,
-    wk_w: ArenaAlloc,
-    wk_s: ArenaAlloc,
-    wv_quant: WeightQuant,
-    wv_w: ArenaAlloc,
-    wv_s: ArenaAlloc,
+    wk: LinearAlloc,
+    wv: LinearAlloc,
     q_clip_scale: ArenaAlloc,
     rel_clip_scale: ArenaAlloc,
     rel_bias: ArenaAlloc,
     rel_buckets: i32,
     d_rel_proj: i32,
-    o_quant: WeightQuant,
-    o_w: ArenaAlloc,
-    o_s: ArenaAlloc,
+    o_proj: LinearAlloc,
     mlp_norm: ArenaAlloc,
     router_w: ArenaAlloc,
     router_bias: ArenaAlloc,
@@ -97,8 +87,9 @@ impl InklingRunner {
             .layer_prefix
             .strip_suffix(".layers.")
             .unwrap_or("model");
-        let is_real_inkling2 = loader.has(&format!("{llm_prefix}.embed_norm.weight"));
-        if cfg.family != xedeek_core::ModelFamily::InklingLoopedMoe || !is_real_inkling2 {
+        if cfg.family != xedeek_core::ModelFamily::InklingLoopedMoe
+            || !loader.has(&format!("{llm_prefix}.embed_norm.weight"))
+        {
             return Err(EngineError::Runtime(
                 "InklingRunner requires a real Inkling-2-Mini looped MoE HF directory".into(),
             ));
@@ -148,7 +139,7 @@ impl InklingRunner {
         let lm_candidates = [
             format!("{llm_prefix}.unembed.weight"),
             "lm_head.weight".to_owned(),
-            embed_key.clone(),
+            embed_key,
         ];
         let lm_key = lm_candidates
             .iter()
@@ -175,19 +166,17 @@ impl InklingRunner {
             cfg.active_lm_head_vocab as usize,
         );
         let (loop_start, loop_end) = (cfg.loop_start_layer as usize, cfg.loop_end_layer as usize);
-        let w4 = WeightQuant::W4A16G128;
 
         // Pass 1: metadata-only header shape & dtype probing to reserve exact DeviceArena sizes.
         let mut weight_arena = DeviceArena::for_device(&ctx);
-        let a_embed_norm = weight_arena.reserve(hidden * 4)?;
-        let a_output_query = weight_arena.reserve(hidden * 4)?;
         let cp_q_key = format!("{llm_prefix}.middle_cycle_cross_pass_queries");
         let cp_kv_q_key = format!("{llm_prefix}.middle_cycle_cross_pass_kv_queries");
+        let a_embed_norm = weight_arena.reserve(hidden * 4)?;
+        let a_output_query = weight_arena.reserve(hidden * 4)?;
         let a_cross_q = weight_arena.reserve(tensor_numel(&loader, &cp_q_key)? * 4)?;
         let a_cross_kv_q = weight_arena.reserve(tensor_numel(&loader, &cp_kv_q_key)? * 4)?;
         let a_final_norm = weight_arena.reserve(hidden * 4)?;
-        let a_lm_w = weight_arena.reserve(lm_head_quant.qweight_bytes(active_vocab, hidden))?;
-        let a_lm_s = weight_arena.reserve(lm_head_quant.scale_bytes(active_vocab, hidden))?;
+        let a_lm = LinearAlloc::reserve(&mut weight_arena, lm_head_quant, active_vocab, hidden)?;
 
         let mut layer_allocs = Vec::with_capacity(n_layers);
         let mut max_qrgs_rows = 0usize;
@@ -195,45 +184,26 @@ impl InklingRunner {
             let p = format!("{llm_prefix}.layers.{l}");
             let is_global = attnres_block_size > 0 && (l + 1).is_multiple_of(attnres_block_size);
             let has_controllers = l >= loop_start && l < loop_end;
-
-            let wq_rows = tensor_rows(&loader, &format!("{p}.attn.wq_du.weight"))?;
-            let wr_rows = tensor_rows(&loader, &format!("{p}.attn.wr_du.weight"))?;
-            let wg_rows = tensor_rows(&loader, &format!("{p}.attn.gate_attn.weight"))?;
-            let ws_rows = tensor_rows(&loader, &format!("{p}.attn.attn_sink_proj.weight"))?;
-            let sink_padded = align_up(ws_rows, W4A16G128Spec::TILE_N);
-            let qrgs_rows = wq_rows + wr_rows + wg_rows + sink_padded;
+            let qrgs_rows = tensor_rows(&loader, &format!("{p}.attn.wq_du.weight"))?
+                + tensor_rows(&loader, &format!("{p}.attn.wr_du.weight"))?
+                + tensor_rows(&loader, &format!("{p}.attn.gate_attn.weight"))?
+                + align_up(
+                    tensor_rows(&loader, &format!("{p}.attn.attn_sink_proj.weight"))?,
+                    W4A16G128Spec::TILE_N,
+                );
             max_qrgs_rows = max_qrgs_rows.max(qrgs_rows);
-
-            let wk_quant = WeightQuant::from_tensor_dtype(probe_linear_dtype(
-                &loader,
-                &format!("{p}.attn.wk_dv"),
-                TensorDType::W4A16G128,
-            ))?;
-            let wv_quant = WeightQuant::from_tensor_dtype(probe_linear_dtype(
-                &loader,
-                &format!("{p}.attn.wv_dv"),
-                TensorDType::W4A16G128,
-            ))?;
-            let o_quant = WeightQuant::from_tensor_dtype(probe_linear_dtype(
-                &loader,
-                &format!("{p}.attn.wo_ud"),
-                TensorDType::W4A16G128,
-            ))?;
-            let o_cols = cfg.q_dim() as usize;
 
             let exp_base = format!("{p}.mlp.experts");
             let exp_is_nvfp4 = loader.has(&format!("{exp_base}.w13_weight_scale_2"))
                 || (loader.has(&format!("{exp_base}.w13_weight_amax"))
                     && loader.has(&format!("{exp_base}.w13_weight_outer_scale_denominator")))
                 || loader_has_nvfp4(&loader, &format!("{exp_base}.0.gate_proj"));
-            let experts_gu_quant = if exp_is_nvfp4 {
+            let exp_dtype = if exp_is_nvfp4 {
                 TensorDType::Nvfp4G16
             } else {
                 TensorDType::W4A16G128
             };
-            let experts_dn_quant = experts_gu_quant;
-            let gu_eq = ExpertQuant::from_tensor_dtype(experts_gu_quant)?;
-            let dn_eq = ExpertQuant::from_tensor_dtype(experts_dn_quant)?;
+            let eq = ExpertQuant::from_tensor_dtype(exp_dtype)?;
 
             let (_, _, rel_info) = loader.tensor_info(&format!("{p}.attn.rel_logits_proj.proj"))?;
             let (rel_r, rel_c) = (
@@ -246,104 +216,97 @@ impl InklingRunner {
                 (rel_c as i32, rel_r as i32)
             };
 
-            let q_clip_elems = tensor_numel(&loader, &format!("{p}.attn.q_l2_clip.scale"))?;
-            let rel_clip_elems = tensor_numel(&loader, &format!("{p}.attn.rel_l2_clip.scale"))?;
-
             let (ctrl_w_down, ctrl_w_up_forget, ctrl_w_up_gain) = if has_controllers {
-                let (mut wd_elems, mut wuf_elems, mut wug_elems) = (0usize, 0usize, 0usize);
+                let (mut wd, mut wuf, mut wug) = (0, 0, 0);
                 for s in ["attn", "k", "v", "mlp"] {
-                    wd_elems += tensor_numel(&loader, &format!("{p}.controllers.{s}.down_weight"))?;
-                    wuf_elems +=
-                        tensor_numel(&loader, &format!("{p}.controllers.{s}.forget_weight"))?;
-                    wug_elems +=
-                        tensor_numel(&loader, &format!("{p}.controllers.{s}.gain_weight"))?;
+                    wd += tensor_numel(&loader, &format!("{p}.controllers.{s}.down_weight"))?;
+                    wuf += tensor_numel(&loader, &format!("{p}.controllers.{s}.forget_weight"))?;
+                    wug += tensor_numel(&loader, &format!("{p}.controllers.{s}.gain_weight"))?;
                 }
                 (
-                    weight_arena.reserve(wd_elems * 2)?,
-                    weight_arena.reserve(wuf_elems * 2)?,
-                    weight_arena.reserve(wug_elems * 2)?,
+                    weight_arena.reserve(wd * 2)?,
+                    weight_arena.reserve(wuf * 2)?,
+                    weight_arena.reserve(wug * 2)?,
                 )
             } else {
                 (ZERO_ALLOC, ZERO_ALLOC, ZERO_ALLOC)
             };
 
             let attnres_q = if l > 0 {
-                let aq_key = format!("{llm_prefix}.attn_res.attn_queries.{}", l - 1);
-                weight_arena.reserve(tensor_numel(&loader, &aq_key)? * 4)?
+                let k = format!("{llm_prefix}.attn_res.attn_queries.{}", l - 1);
+                weight_arena.reserve(tensor_numel(&loader, &k)? * 4)?
             } else {
                 ZERO_ALLOC
             };
-            let mlp_q_key = format!("{llm_prefix}.attn_res.mlp_queries.{l}");
-            let mlp_query = weight_arena.reserve(tensor_numel(&loader, &mlp_q_key)? * 4)?;
+            let mlp_query = weight_arena.reserve(
+                tensor_numel(&loader, &format!("{llm_prefix}.attn_res.mlp_queries.{l}"))? * 4,
+            )?;
 
             layer_allocs.push(InklingLayerAllocs {
                 is_global,
                 has_controllers,
                 attn_norm: weight_arena.reserve(hidden * 4)?,
-                k_in_norm: if is_global {
-                    weight_arena.reserve(hidden * 4)?
-                } else {
-                    ZERO_ALLOC
-                },
-                v_in_norm: if is_global {
-                    weight_arena.reserve(hidden * 4)?
-                } else {
-                    ZERO_ALLOC
-                },
+                k_in_norm: reserve_if(&mut weight_arena, is_global, hidden * 4)?,
+                v_in_norm: reserve_if(&mut weight_arena, is_global, hidden * 4)?,
                 sconv_w_static: weight_arena.reserve(4 * hidden * 4)?,
                 k_sconv_w: weight_arena.reserve(4 * kv_dim * 4)?,
                 v_sconv_w: weight_arena.reserve(4 * kv_dim * 4)?,
-                k_sconv_proj: if is_global {
-                    weight_arena.reserve(32 * hidden * 2)?
-                } else {
-                    ZERO_ALLOC
-                },
-                v_sconv_proj: if is_global {
-                    weight_arena.reserve(32 * hidden * 2)?
-                } else {
-                    ZERO_ALLOC
-                },
+                k_sconv_proj: reserve_if(&mut weight_arena, is_global, 32 * hidden * 2)?,
+                v_sconv_proj: reserve_if(&mut weight_arena, is_global, 32 * hidden * 2)?,
                 mlp_sconv_w: weight_arena.reserve(4 * hidden * 4)?,
-                qkv_w: weight_arena.reserve(w4.qweight_bytes(qrgs_rows, hidden))?,
-                qkv_s: weight_arena.reserve(w4.scale_bytes(qrgs_rows, hidden))?,
+                qkv: LinearAlloc::reserve(
+                    &mut weight_arena,
+                    WeightQuant::W4A16G128,
+                    qrgs_rows,
+                    hidden,
+                )?,
                 qrgs_rows,
-                wk_quant,
-                wk_w: weight_arena.reserve(wk_quant.qweight_bytes(kv_dim, hidden))?,
-                wk_s: weight_arena.reserve(wk_quant.scale_bytes(kv_dim, hidden))?,
-                wv_quant,
-                wv_w: weight_arena.reserve(wv_quant.qweight_bytes(kv_dim, hidden))?,
-                wv_s: weight_arena.reserve(wv_quant.scale_bytes(kv_dim, hidden))?,
-                q_clip_scale: weight_arena.reserve(q_clip_elems * 4)?,
-                rel_clip_scale: weight_arena.reserve(rel_clip_elems * 4)?,
+                wk: LinearAlloc::reserve_probed(
+                    &mut weight_arena,
+                    &loader,
+                    &format!("{p}.attn.wk_dv"),
+                    TensorDType::W4A16G128,
+                    kv_dim,
+                    hidden,
+                )?,
+                wv: LinearAlloc::reserve_probed(
+                    &mut weight_arena,
+                    &loader,
+                    &format!("{p}.attn.wv_dv"),
+                    TensorDType::W4A16G128,
+                    kv_dim,
+                    hidden,
+                )?,
+                q_clip_scale: weight_arena
+                    .reserve(tensor_numel(&loader, &format!("{p}.attn.q_l2_clip.scale"))? * 4)?,
+                rel_clip_scale: weight_arena
+                    .reserve(tensor_numel(&loader, &format!("{p}.attn.rel_l2_clip.scale"))? * 4)?,
                 rel_bias: weight_arena.reserve(rel_r * rel_c * 2)?,
                 rel_buckets,
                 d_rel_proj,
-                o_quant,
-                o_w: weight_arena.reserve(o_quant.qweight_bytes(hidden, o_cols))?,
-                o_s: weight_arena.reserve(o_quant.scale_bytes(hidden, o_cols))?,
+                o_proj: LinearAlloc::reserve_probed(
+                    &mut weight_arena,
+                    &loader,
+                    &format!("{p}.attn.wo_ud"),
+                    TensorDType::W4A16G128,
+                    hidden,
+                    cfg.q_dim() as usize,
+                )?,
                 mlp_norm: weight_arena.reserve(hidden * 4)?,
                 router_w: weight_arena.reserve(num_experts * hidden * 2)?,
                 router_bias: weight_arena.reserve(num_experts * 4)?,
-                experts_gu_quant,
-                experts_dn_quant,
+                experts_gu_quant: exp_dtype,
+                experts_dn_quant: exp_dtype,
                 experts_gu_w: weight_arena
-                    .reserve(num_experts * gu_eq.qweight_u32_count(2 * moe_inter, hidden) * 4)?,
+                    .reserve(num_experts * eq.qweight_u32_count(2 * moe_inter, hidden) * 4)?,
                 experts_gu_s: weight_arena
-                    .reserve(num_experts * gu_eq.scale_bytes(2 * moe_inter, hidden))?,
-                experts_gu_gs: if experts_gu_quant == TensorDType::Nvfp4G16 {
-                    weight_arena.reserve(num_experts * 2 * 4)?
-                } else {
-                    ZERO_ALLOC
-                },
+                    .reserve(num_experts * eq.scale_bytes(2 * moe_inter, hidden))?,
+                experts_gu_gs: reserve_if(&mut weight_arena, exp_is_nvfp4, num_experts * 2 * 4)?,
                 experts_dn_w: weight_arena
-                    .reserve(num_experts * dn_eq.qweight_u32_count(hidden, moe_inter) * 4)?,
+                    .reserve(num_experts * eq.qweight_u32_count(hidden, moe_inter) * 4)?,
                 experts_dn_s: weight_arena
-                    .reserve(num_experts * dn_eq.scale_bytes(hidden, moe_inter))?,
-                experts_dn_gs: if experts_dn_quant == TensorDType::Nvfp4G16 {
-                    weight_arena.reserve(num_experts * 4)?
-                } else {
-                    ZERO_ALLOC
-                },
+                    .reserve(num_experts * eq.scale_bytes(hidden, moe_inter))?,
+                experts_dn_gs: reserve_if(&mut weight_arena, exp_is_nvfp4, num_experts * 4)?,
                 attnres_q,
                 mlp_query,
                 ctrl_w_down,
@@ -357,292 +320,77 @@ impl InklingRunner {
         let list = runtime.compute()?;
 
         // Pass 2: stream global weights and per-layer weights into VRAM via staging ring.
-        let d_embed_norm = DevSlice::from_alloc(&weight_arena, a_embed_norm)?;
-        let d_output_query = DevSlice::from_alloc(&weight_arena, a_output_query)?;
-        let d_cross_pass_q = DevSlice::from_alloc(&weight_arena, a_cross_q)?;
-        let d_cross_pass_kv_q = DevSlice::from_alloc(&weight_arena, a_cross_kv_q)?;
-        let d_final_norm = DevSlice::from_alloc(&weight_arena, a_final_norm)?;
-        let d_lm_head_w = DevSlice::from_alloc(&weight_arena, a_lm_w)?;
-        let d_lm_head_s = DevSlice::from_alloc(&weight_arena, a_lm_s)?;
         let mut layers = Vec::with_capacity(n_layers);
-
-        let lm_head_gs = with_upload_ring(&ctx, list, |ring, list| {
-            upload_f32_arena(
-                &mut weight_arena,
-                list,
-                ring,
-                d_embed_norm,
-                &loader
-                    .load_f32(&format!("{llm_prefix}.embed_norm.weight"))?
-                    .1,
+        let (
+            d_embed_norm,
+            d_output_query,
+            d_cross_pass_q,
+            d_cross_pass_kv_q,
+            d_final_norm,
+            lm_head,
+        ) = with_upload_ring(&ctx, list, |ring, list| {
+            let mut up = ArenaUploader::new(&mut weight_arena, list, ring, &loader, (0, 0));
+            let d_embed_norm = up.f32(&format!("{llm_prefix}.embed_norm.weight"), a_embed_norm)?;
+            let d_output_query = up.f32(
+                &format!("{llm_prefix}.attn_res.output_query"),
+                a_output_query,
             )?;
-            upload_f32_arena(
-                &mut weight_arena,
-                list,
-                ring,
-                d_output_query,
-                &loader
-                    .load_f32(&format!("{llm_prefix}.attn_res.output_query"))?
-                    .1,
-            )?;
-            upload_f32_arena(
-                &mut weight_arena,
-                list,
-                ring,
-                d_cross_pass_q,
-                &loader.load_f32(&cp_q_key)?.1,
-            )?;
-            upload_f32_arena(
-                &mut weight_arena,
-                list,
-                ring,
-                d_cross_pass_kv_q,
-                &loader.load_f32(&cp_kv_q_key)?.1,
-            )?;
-            upload_f32_arena(
-                &mut weight_arena,
-                list,
-                ring,
-                d_final_norm,
-                &loader.load_f32(&format!("{llm_prefix}.norm.weight"))?.1,
-            )?;
-
-            let lm_packed = if lm_is_nvfp4 {
-                load_inkling_linear(&loader, lm_prefix, TensorDType::W4A16G128)?
-            } else {
-                let (_, _, lm_info) = loader.tensor_info(&lm_key)?;
-                if lm_info.dtype == "BF16" && lm_info.shape.len() == 2 {
-                    let lm_rows_disk = lm_info.shape[0];
-                    let lm_cols = lm_info.shape[1];
-                    let (lm_rows, raw_bf16) = if active_vocab < lm_rows_disk {
-                        let keep = INKLING_UNPADDED_VOCAB.min(lm_rows_disk);
-                        let keep_bytes = keep * lm_cols * 2;
-                        let mut buf = vec![0u8; active_vocab * lm_cols * 2];
-                        loader.read_tensor_range(&lm_key, 0, &mut buf[..keep_bytes])?;
-                        (active_vocab, buf)
-                    } else {
-                        (lm_rows_disk, loader.load_raw_bytes(&lm_key)?.1)
-                    };
-                    let (qw, sc) = quantize_pack_w4a16_g128_bf16(&raw_bf16, lm_rows, lm_cols)?;
-                    PackedLinear::W4a16 {
-                        rows: lm_rows,
-                        cols: lm_cols,
-                        qw,
-                        sc,
-                    }
-                } else {
-                    let (lm_sh, mut lm_f32) = load_inkling_f32(&loader, &lm_key)?;
-                    let mut lm_rows = lm_sh[0];
-                    let lm_cols = lm_sh[1];
-                    if active_vocab < lm_rows {
-                        let keep = INKLING_UNPADDED_VOCAB.min(lm_rows);
-                        lm_f32.truncate(keep * lm_cols);
-                        lm_f32.resize(active_vocab * lm_cols, 0.0);
-                        lm_rows = active_vocab;
-                    }
-                    pack_f32_linear(&lm_f32, lm_rows, lm_cols, TensorDType::W4A16G128)?
-                }
-            };
-            upload_bytes_arena(
-                &mut weight_arena,
-                list,
-                ring,
-                d_lm_head_w,
-                lm_packed.qweight_bytes(),
-            )?;
-            upload_bytes_arena(
-                &mut weight_arena,
-                list,
-                ring,
-                d_lm_head_s,
-                lm_packed.scale_bytes(),
-            )?;
-            let lm_head_gs = lm_packed.global_scale();
+            let d_cross_pass_q = up.f32(&cp_q_key, a_cross_q)?;
+            let d_cross_pass_kv_q = up.f32(&cp_kv_q_key, a_cross_kv_q)?;
+            let d_final_norm = up.f32(&format!("{llm_prefix}.norm.weight"), a_final_norm)?;
+            let lm_packed =
+                load_inkling_lm_head(&loader, &lm_key, lm_prefix, lm_is_nvfp4, active_vocab)?;
+            let lm_head = up.packed(a_lm, &lm_packed)?;
             drop(lm_packed);
 
             for (l, a) in layer_allocs.iter().enumerate() {
                 let p = format!("{llm_prefix}.layers.{l}");
-
                 let (attn_norm, k_in_norm, v_in_norm) = if a.is_global {
-                    let qn = DevSlice::from_alloc(&weight_arena, a.attn_norm)?;
-                    let kn = DevSlice::from_alloc(&weight_arena, a.k_in_norm)?;
-                    let vn = DevSlice::from_alloc(&weight_arena, a.v_in_norm)?;
-                    upload_f32_arena(
-                        &mut weight_arena,
-                        list,
-                        ring,
-                        qn,
-                        &loader.load_f32(&format!("{p}.q_input_norm.weight"))?.1,
-                    )?;
-                    upload_f32_arena(
-                        &mut weight_arena,
-                        list,
-                        ring,
-                        kn,
-                        &loader.load_f32(&format!("{p}.k_input_norm.weight"))?.1,
-                    )?;
-                    upload_f32_arena(
-                        &mut weight_arena,
-                        list,
-                        ring,
-                        vn,
-                        &loader.load_f32(&format!("{p}.v_input_norm.weight"))?.1,
-                    )?;
-                    (qn, kn, vn)
+                    (
+                        up.f32(&format!("{p}.q_input_norm.weight"), a.attn_norm)?,
+                        up.f32(&format!("{p}.k_input_norm.weight"), a.k_in_norm)?,
+                        up.f32(&format!("{p}.v_input_norm.weight"), a.v_in_norm)?,
+                    )
                 } else {
-                    let an = DevSlice::from_alloc(&weight_arena, a.attn_norm)?;
-                    upload_f32_arena(
-                        &mut weight_arena,
-                        list,
-                        ring,
-                        an,
-                        &loader.load_f32(&format!("{p}.attn_norm.weight"))?.1,
-                    )?;
-                    (an, DevSlice::null(), DevSlice::null())
+                    (
+                        up.f32(&format!("{p}.attn_norm.weight"), a.attn_norm)?,
+                        DevSlice::null(),
+                        DevSlice::null(),
+                    )
                 };
 
-                // Fused QRGS: [wq_du, wr_du, gate_attn, attn_sink_proj(padded to TILE_N)]
-                let wq_key = format!("{p}.attn.wq_du.weight");
-                let wr_key = format!("{p}.attn.wr_du.weight");
-                let wg_key = format!("{p}.attn.gate_attn.weight");
-                let ws_key = format!("{p}.attn.attn_sink_proj.weight");
-                let qrgs_p = if loader.tensor_info(&wq_key)?.2.dtype == "BF16"
-                    && loader.tensor_info(&wr_key)?.2.dtype == "BF16"
-                    && loader.tensor_info(&wg_key)?.2.dtype == "BF16"
-                    && loader.tensor_info(&ws_key)?.2.dtype == "BF16"
-                {
-                    let (wq_info, wq_b) = loader.load_raw_bytes(&wq_key)?;
-                    let (_, wr_b) = loader.load_raw_bytes(&wr_key)?;
-                    let (_, wg_b) = loader.load_raw_bytes(&wg_key)?;
-                    let (ws_info, ws_b) = loader.load_raw_bytes(&ws_key)?;
-                    let cols = wq_info.shape[1];
-                    let sink_padded = align_up(ws_info.shape[0], W4A16G128Spec::TILE_N);
-                    let mut raw_qrgs = Vec::with_capacity(a.qrgs_rows * cols * 2);
-                    raw_qrgs.extend_from_slice(&wq_b);
-                    raw_qrgs.extend_from_slice(&wr_b);
-                    raw_qrgs.extend_from_slice(&wg_b);
-                    raw_qrgs.extend_from_slice(&ws_b);
-                    raw_qrgs.resize(
-                        raw_qrgs.len() + (sink_padded - ws_info.shape[0]) * cols * 2,
-                        0,
-                    );
-                    let (qw, sc) = quantize_pack_w4a16_g128_bf16(&raw_qrgs, a.qrgs_rows, cols)?;
-                    PackedLinear::W4a16 {
-                        rows: a.qrgs_rows,
-                        cols,
-                        qw,
-                        sc,
-                    }
-                } else {
-                    let (wq_sh, wq) = load_inkling_f32(&loader, &wq_key)?;
-                    let (_, wr) = load_inkling_f32(&loader, &wr_key)?;
-                    let (_, wg_a) = load_inkling_f32(&loader, &wg_key)?;
-                    let (ws_sh, mut wsink) = load_inkling_f32(&loader, &ws_key)?;
-                    let sink_padded = align_up(ws_sh[0], W4A16G128Spec::TILE_N);
-                    wsink.resize(sink_padded * ws_sh[1], 0.0);
-                    let mut wqrgs = Vec::with_capacity(a.qrgs_rows * wq_sh[1]);
-                    wqrgs.extend_from_slice(&wq);
-                    wqrgs.extend_from_slice(&wr);
-                    wqrgs.extend_from_slice(&wg_a);
-                    wqrgs.extend_from_slice(&wsink);
-                    drop((wq, wr, wg_a, wsink));
-                    pack_f32_linear(&wqrgs, a.qrgs_rows, wq_sh[1], TensorDType::W4A16G128)?
-                };
-                let qkv_w = DevSlice::from_alloc(&weight_arena, a.qkv_w)?;
-                let qkv_s = DevSlice::from_alloc(&weight_arena, a.qkv_s)?;
-                upload_bytes_arena(&mut weight_arena, list, ring, qkv_w, qrgs_p.qweight_bytes())?;
-                upload_bytes_arena(&mut weight_arena, list, ring, qkv_s, qrgs_p.scale_bytes())?;
+                let qrgs_p = load_fused_qrgs(&loader, &p, a.qrgs_rows)?;
+                let qkv = up.packed(a.qkv, &qrgs_p)?;
                 drop(qrgs_p);
+                let wk = up.packed(
+                    a.wk,
+                    &load_inkling_linear(
+                        &loader,
+                        &format!("{p}.attn.wk_dv"),
+                        TensorDType::W4A16G128,
+                    )?,
+                )?;
+                let wv = up.packed(
+                    a.wv,
+                    &load_inkling_linear(
+                        &loader,
+                        &format!("{p}.attn.wv_dv"),
+                        TensorDType::W4A16G128,
+                    )?,
+                )?;
+                let q_clip_scale = up.f32(&format!("{p}.attn.q_l2_clip.scale"), a.q_clip_scale)?;
+                let rel_clip_scale =
+                    up.f32(&format!("{p}.attn.rel_l2_clip.scale"), a.rel_clip_scale)?;
+                let rel_bias = up.f16(&format!("{p}.attn.rel_logits_proj.proj"), a.rel_bias)?;
 
-                let wk_p = load_inkling_linear(
-                    &loader,
-                    &format!("{p}.attn.wk_dv"),
-                    TensorDType::W4A16G128,
-                )?;
-                let wk_w = DevSlice::from_alloc(&weight_arena, a.wk_w)?;
-                let wk_s = DevSlice::from_alloc(&weight_arena, a.wk_s)?;
-                upload_bytes_arena(&mut weight_arena, list, ring, wk_w, wk_p.qweight_bytes())?;
-                upload_bytes_arena(&mut weight_arena, list, ring, wk_s, wk_p.scale_bytes())?;
-                let wk_gs = wk_p.global_scale();
-                drop(wk_p);
-
-                let wv_p = load_inkling_linear(
-                    &loader,
-                    &format!("{p}.attn.wv_dv"),
-                    TensorDType::W4A16G128,
-                )?;
-                let wv_w = DevSlice::from_alloc(&weight_arena, a.wv_w)?;
-                let wv_s = DevSlice::from_alloc(&weight_arena, a.wv_s)?;
-                upload_bytes_arena(&mut weight_arena, list, ring, wv_w, wv_p.qweight_bytes())?;
-                upload_bytes_arena(&mut weight_arena, list, ring, wv_s, wv_p.scale_bytes())?;
-                let wv_gs = wv_p.global_scale();
-                drop(wv_p);
-
-                let q_clip_scale = DevSlice::from_alloc(&weight_arena, a.q_clip_scale)?;
-                upload_f32_arena(
-                    &mut weight_arena,
-                    list,
-                    ring,
-                    q_clip_scale,
-                    &loader.load_f32(&format!("{p}.attn.q_l2_clip.scale"))?.1,
-                )?;
-                let rel_clip_scale = DevSlice::from_alloc(&weight_arena, a.rel_clip_scale)?;
-                upload_f32_arena(
-                    &mut weight_arena,
-                    list,
-                    ring,
-                    rel_clip_scale,
-                    &loader.load_f32(&format!("{p}.attn.rel_l2_clip.scale"))?.1,
-                )?;
-                let rel_bias = DevSlice::from_alloc(&weight_arena, a.rel_bias)?;
-                upload_bytes_arena(
-                    &mut weight_arena,
-                    list,
-                    ring,
-                    rel_bias,
-                    &load_tensor_f16_bytes(&loader, &format!("{p}.attn.rel_logits_proj.proj"))?.1,
-                )?;
-
-                // Short convolutions (newest-first [4, C])
                 let (k_sconv_w, v_sconv_w, k_sconv_proj, v_sconv_proj) = if a.is_global {
-                    let ksw = DevSlice::from_alloc(&weight_arena, a.k_sconv_w)?;
-                    let vsw = DevSlice::from_alloc(&weight_arena, a.v_sconv_w)?;
-                    let ksp = DevSlice::from_alloc(&weight_arena, a.k_sconv_proj)?;
-                    let vsp = DevSlice::from_alloc(&weight_arena, a.v_sconv_proj)?;
-                    upload_f32_arena(
-                        &mut weight_arena,
-                        list,
-                        ring,
-                        ksw,
-                        &loader.load_f32(&format!("{p}.attn.k_sconv.static_w"))?.1,
-                    )?;
-                    upload_f32_arena(
-                        &mut weight_arena,
-                        list,
-                        ring,
-                        vsw,
-                        &loader.load_f32(&format!("{p}.attn.v_sconv.static_w"))?.1,
-                    )?;
-                    upload_bytes_arena(
-                        &mut weight_arena,
-                        list,
-                        ring,
-                        ksp,
-                        &load_tensor_f16_bytes(&loader, &format!("{p}.attn.k_sconv.weight_proj"))?
-                            .1,
-                    )?;
-                    upload_bytes_arena(
-                        &mut weight_arena,
-                        list,
-                        ring,
-                        vsp,
-                        &load_tensor_f16_bytes(&loader, &format!("{p}.attn.v_sconv.weight_proj"))?
-                            .1,
-                    )?;
-                    (ksw, vsw, ksp, vsp)
+                    (
+                        up.f32(&format!("{p}.attn.k_sconv.static_w"), a.k_sconv_w)?,
+                        up.f32(&format!("{p}.attn.v_sconv.static_w"), a.v_sconv_w)?,
+                        up.f16(&format!("{p}.attn.k_sconv.weight_proj"), a.k_sconv_proj)?,
+                        up.f16(&format!("{p}.attn.v_sconv.weight_proj"), a.v_sconv_proj)?,
+                    )
                 } else {
-                    let ksw = DevSlice::from_alloc(&weight_arena, a.k_sconv_w)?;
-                    let vsw = DevSlice::from_alloc(&weight_arena, a.v_sconv_w)?;
                     let k_sw = flip_transpose_sconv4(
                         &loader.load_f32(&format!("{p}.attn.k_sconv.weight"))?.1,
                         kv_dim,
@@ -651,62 +399,34 @@ impl InklingRunner {
                         &loader.load_f32(&format!("{p}.attn.v_sconv.weight"))?.1,
                         kv_dim,
                     );
-                    upload_f32_arena(&mut weight_arena, list, ring, ksw, &k_sw)?;
-                    upload_f32_arena(&mut weight_arena, list, ring, vsw, &v_sw)?;
-                    (ksw, vsw, DevSlice::null(), DevSlice::null())
+                    (
+                        up.bytes(a.k_sconv_w, cast_slice(&k_sw))?,
+                        up.bytes(a.v_sconv_w, cast_slice(&v_sw))?,
+                        DevSlice::null(),
+                        DevSlice::null(),
+                    )
                 };
-
                 let a_sw = flip_transpose_sconv4(
                     &loader.load_f32(&format!("{p}.attn_sconv.weight"))?.1,
                     hidden,
                 );
-                let sconv_w_static = DevSlice::from_alloc(&weight_arena, a.sconv_w_static)?;
-                upload_f32_arena(&mut weight_arena, list, ring, sconv_w_static, &a_sw)?;
-
+                let sconv_w_static = up.bytes(a.sconv_w_static, cast_slice(&a_sw))?;
                 let m_sw = flip_transpose_sconv4(
                     &loader.load_f32(&format!("{p}.mlp_sconv.weight"))?.1,
                     hidden,
                 );
-                let mlp_sconv_w = DevSlice::from_alloc(&weight_arena, a.mlp_sconv_w)?;
-                upload_f32_arena(&mut weight_arena, list, ring, mlp_sconv_w, &m_sw)?;
-
-                let o_p = load_inkling_linear(
-                    &loader,
-                    &format!("{p}.attn.wo_ud"),
-                    TensorDType::W4A16G128,
+                let mlp_sconv_w = up.bytes(a.mlp_sconv_w, cast_slice(&m_sw))?;
+                let o_proj = up.packed(
+                    a.o_proj,
+                    &load_inkling_linear(
+                        &loader,
+                        &format!("{p}.attn.wo_ud"),
+                        TensorDType::W4A16G128,
+                    )?,
                 )?;
-                let o_w = DevSlice::from_alloc(&weight_arena, a.o_w)?;
-                let o_s = DevSlice::from_alloc(&weight_arena, a.o_s)?;
-                upload_bytes_arena(&mut weight_arena, list, ring, o_w, o_p.qweight_bytes())?;
-                upload_bytes_arena(&mut weight_arena, list, ring, o_s, o_p.scale_bytes())?;
-                let o_gs = o_p.global_scale();
-                drop(o_p);
-
-                let mlp_norm = DevSlice::from_alloc(&weight_arena, a.mlp_norm)?;
-                upload_f32_arena(
-                    &mut weight_arena,
-                    list,
-                    ring,
-                    mlp_norm,
-                    &loader.load_f32(&format!("{p}.mlp_norm.weight"))?.1,
-                )?;
-
-                let router_w = DevSlice::from_alloc(&weight_arena, a.router_w)?;
-                upload_bytes_arena(
-                    &mut weight_arena,
-                    list,
-                    ring,
-                    router_w,
-                    &load_tensor_f16_bytes(&loader, &format!("{p}.mlp.gate.weight"))?.1,
-                )?;
-                let router_bias = DevSlice::from_alloc(&weight_arena, a.router_bias)?;
-                upload_f32_arena(
-                    &mut weight_arena,
-                    list,
-                    ring,
-                    router_bias,
-                    &loader.load_f32(&format!("{p}.mlp.gate.bias"))?.1,
-                )?;
+                let mlp_norm = up.f32(&format!("{p}.mlp_norm.weight"), a.mlp_norm)?;
+                let router_w = up.f16(&format!("{p}.mlp.gate.weight"), a.router_w)?;
+                let router_bias = up.f32(&format!("{p}.mlp.gate.bias"), a.router_bias)?;
 
                 let (gu_bank, dn_bank) = load_inkling_experts_layer(
                     &loader,
@@ -716,106 +436,27 @@ impl InklingRunner {
                     moe_inter,
                     hidden,
                 )?;
-                let experts_gate_up_w = DevSlice::from_alloc(&weight_arena, a.experts_gu_w)?;
-                let experts_gate_up_s = DevSlice::from_alloc(&weight_arena, a.experts_gu_s)?;
-                upload_bytes_arena(
-                    &mut weight_arena,
-                    list,
-                    ring,
-                    experts_gate_up_w,
-                    gu_bank.qweight_bytes(),
-                )?;
-                upload_bytes_arena(
-                    &mut weight_arena,
-                    list,
-                    ring,
-                    experts_gate_up_s,
-                    gu_bank.scale_bytes(),
-                )?;
-                let experts_gu_gs = if a.experts_gu_gs == ZERO_ALLOC {
-                    DevSlice::null()
-                } else {
-                    let ds = DevSlice::from_alloc(&weight_arena, a.experts_gu_gs)?;
-                    upload_f32_arena(&mut weight_arena, list, ring, ds, gu_bank.global_scales())?;
-                    ds
-                };
-                let experts_down_w = DevSlice::from_alloc(&weight_arena, a.experts_dn_w)?;
-                let experts_down_s = DevSlice::from_alloc(&weight_arena, a.experts_dn_s)?;
-                upload_bytes_arena(
-                    &mut weight_arena,
-                    list,
-                    ring,
-                    experts_down_w,
-                    dn_bank.qweight_bytes(),
-                )?;
-                upload_bytes_arena(
-                    &mut weight_arena,
-                    list,
-                    ring,
-                    experts_down_s,
-                    dn_bank.scale_bytes(),
-                )?;
-                let experts_dn_gs = if a.experts_dn_gs == ZERO_ALLOC {
-                    DevSlice::null()
-                } else {
-                    let ds = DevSlice::from_alloc(&weight_arena, a.experts_dn_gs)?;
-                    upload_f32_arena(&mut weight_arena, list, ring, ds, dn_bank.global_scales())?;
-                    ds
-                };
+                let experts_gate_up_w = up.bytes(a.experts_gu_w, gu_bank.qweight_bytes())?;
+                let experts_gate_up_s = up.bytes(a.experts_gu_s, gu_bank.scale_bytes())?;
+                let experts_gu_gs =
+                    up.bytes(a.experts_gu_gs, cast_slice(gu_bank.global_scales()))?;
+                let experts_down_w = up.bytes(a.experts_dn_w, dn_bank.qweight_bytes())?;
+                let experts_down_s = up.bytes(a.experts_dn_s, dn_bank.scale_bytes())?;
+                let experts_dn_gs =
+                    up.bytes(a.experts_dn_gs, cast_slice(dn_bank.global_scales()))?;
                 drop((gu_bank, dn_bank));
 
-                let attnres_q = if a.attnres_q == ZERO_ALLOC {
-                    DevSlice::null()
-                } else {
-                    let ds = DevSlice::from_alloc(&weight_arena, a.attnres_q)?;
-                    upload_f32_arena(
-                        &mut weight_arena,
-                        list,
-                        ring,
-                        ds,
-                        &loader
-                            .load_f32(&format!("{llm_prefix}.attn_res.attn_queries.{}", l - 1))?
-                            .1,
-                    )?;
-                    ds
-                };
-                let mlp_query = DevSlice::from_alloc(&weight_arena, a.mlp_query)?;
-                upload_f32_arena(
-                    &mut weight_arena,
-                    list,
-                    ring,
-                    mlp_query,
-                    &loader
-                        .load_f32(&format!("{llm_prefix}.attn_res.mlp_queries.{l}"))?
-                        .1,
+                let attnres_q = up.f32(
+                    &format!("{llm_prefix}.attn_res.attn_queries.{}", l.saturating_sub(1)),
+                    a.attnres_q,
+                )?;
+                let mlp_query = up.f32(
+                    &format!("{llm_prefix}.attn_res.mlp_queries.{l}"),
+                    a.mlp_query,
                 )?;
 
                 let (ctrl_w_down, ctrl_w_up_forget, ctrl_w_up_gain) = if a.has_controllers {
-                    let mut c_wd = Vec::new();
-                    let mut c_wuf = Vec::new();
-                    let mut c_wug = Vec::new();
-                    for s in ["attn", "k", "v", "mlp"] {
-                        let (_, v) =
-                            loader.load_f32(&format!("{p}.controllers.{s}.down_weight"))?;
-                        c_wd.extend(v.into_iter().map(|x| f16::from_f32(x).to_bits()));
-
-                        let (fsh, fv) =
-                            loader.load_f32(&format!("{p}.controllers.{s}.forget_weight"))?;
-                        let ft = transpose_2d(&fv, fsh[0], fsh[1]);
-                        c_wuf.extend(ft.into_iter().map(|x| f16::from_f32(x).to_bits()));
-
-                        let (gsh, gv) =
-                            loader.load_f32(&format!("{p}.controllers.{s}.gain_weight"))?;
-                        let gt = transpose_2d(&gv, gsh[0], gsh[1]);
-                        c_wug.extend(gt.into_iter().map(|x| f16::from_f32(x).to_bits()));
-                    }
-                    let d_wd = DevSlice::from_alloc(&weight_arena, a.ctrl_w_down)?;
-                    let d_wuf = DevSlice::from_alloc(&weight_arena, a.ctrl_w_up_forget)?;
-                    let d_wug = DevSlice::from_alloc(&weight_arena, a.ctrl_w_up_gain)?;
-                    upload_bytes_arena(&mut weight_arena, list, ring, d_wd, cast_slice(&c_wd))?;
-                    upload_bytes_arena(&mut weight_arena, list, ring, d_wuf, cast_slice(&c_wuf))?;
-                    upload_bytes_arena(&mut weight_arena, list, ring, d_wug, cast_slice(&c_wug))?;
-                    (d_wd, d_wuf, d_wug)
+                    upload_controllers(&mut up, &loader, &p, a)?
                 } else {
                     (DevSlice::null(), DevSlice::null(), DevSlice::null())
                 };
@@ -830,28 +471,15 @@ impl InklingRunner {
                     k_sconv_proj,
                     v_sconv_proj,
                     mlp_sconv_w,
-                    qkv_quant: WeightQuant::W4A16G128,
-                    qkv_w,
-                    qkv_s,
-                    qkv_gs: 1.0,
-                    qrgs_rows: a.qrgs_rows as i32,
-                    wk_quant: a.wk_quant,
-                    wk_w,
-                    wk_s,
-                    wk_gs,
-                    wv_quant: a.wv_quant,
-                    wv_w,
-                    wv_s,
-                    wv_gs,
+                    qkv,
+                    wk,
+                    wv,
                     q_clip_scale,
                     rel_clip_scale,
                     rel_bias,
                     rel_buckets: a.rel_buckets,
                     d_rel_proj: a.d_rel_proj,
-                    o_quant: a.o_quant,
-                    o_w,
-                    o_s,
-                    o_gs,
+                    o_proj,
                     mlp_norm,
                     router_w,
                     router_bias,
@@ -870,7 +498,14 @@ impl InklingRunner {
                     ctrl_w_up_gain,
                 });
             }
-            Ok(lm_head_gs)
+            Ok((
+                d_embed_norm,
+                d_output_query,
+                d_cross_pass_q,
+                d_cross_pass_kv_q,
+                d_final_norm,
+                lm_head,
+            ))
         })?;
 
         let (kv_arena, visits, kv_vram_bytes, num_local_visits) =
@@ -898,10 +533,9 @@ impl InklingRunner {
         let mut runner = Self {
             model_name,
             hf_dir: hf_dir.to_path_buf(),
-            h_io_buf: PinnedHostBuffer::alloc_aligned(&ctx, 32)?,
-            h_verify_io: PinnedHostBuffer::alloc_aligned(
+            h_io_buf: PinnedHostBuffer::alloc_aligned(
                 &ctx,
-                (INKLING_BATCH_M + MAX_VERIFY_M) * 4,
+                (INKLING_BATCH_M + MAX_VERIFY_M + 1) * 4,
             )?,
             h_logits_f32: PinnedHostBuffer::alloc_aligned(&ctx, active_vocab * 4)?,
             ctx,
@@ -923,10 +557,7 @@ impl InklingRunner {
             d_cross_pass_q,
             d_cross_pass_kv_q,
             d_final_norm,
-            lm_head_quant,
-            lm_head_gs,
-            d_lm_head_w,
-            d_lm_head_s,
+            lm_head,
             d_draft_vocab_map: DevSlice::null(),
             layers,
             visits,
@@ -948,18 +579,153 @@ impl InklingRunner {
     }
 }
 
+fn upload_controllers(
+    up: &mut ArenaUploader<'_>,
+    loader: &SafetensorsLoader,
+    p: &str,
+    a: &InklingLayerAllocs,
+) -> Result<(DevSlice, DevSlice, DevSlice), EngineError> {
+    let (mut c_wd, mut c_wuf, mut c_wug) = (Vec::new(), Vec::new(), Vec::new());
+    for s in ["attn", "k", "v", "mlp"] {
+        let (_, v) = loader.load_f32(&format!("{p}.controllers.{s}.down_weight"))?;
+        c_wd.extend(v.into_iter().map(|x| f16::from_f32(x).to_bits()));
+        let (fsh, fv) = loader.load_f32(&format!("{p}.controllers.{s}.forget_weight"))?;
+        c_wuf.extend(
+            transpose_2d(&fv, fsh[0], fsh[1])
+                .into_iter()
+                .map(|x| f16::from_f32(x).to_bits()),
+        );
+        let (gsh, gv) = loader.load_f32(&format!("{p}.controllers.{s}.gain_weight"))?;
+        c_wug.extend(
+            transpose_2d(&gv, gsh[0], gsh[1])
+                .into_iter()
+                .map(|x| f16::from_f32(x).to_bits()),
+        );
+    }
+    Ok((
+        up.bytes(a.ctrl_w_down, cast_slice(&c_wd))?,
+        up.bytes(a.ctrl_w_up_forget, cast_slice(&c_wuf))?,
+        up.bytes(a.ctrl_w_up_gain, cast_slice(&c_wug))?,
+    ))
+}
+
+fn load_inkling_lm_head(
+    loader: &SafetensorsLoader,
+    lm_key: &str,
+    lm_prefix: &str,
+    lm_is_nvfp4: bool,
+    active_vocab: usize,
+) -> Result<PackedLinear, EngineError> {
+    if lm_is_nvfp4 {
+        return Ok(load_inkling_linear(
+            loader,
+            lm_prefix,
+            TensorDType::W4A16G128,
+        )?);
+    }
+    let (_, _, lm_info) = loader.tensor_info(lm_key)?;
+    if lm_info.dtype == "BF16" && lm_info.shape.len() == 2 {
+        let (lm_rows_disk, lm_cols) = (lm_info.shape[0], lm_info.shape[1]);
+        let (lm_rows, raw_bf16) = if active_vocab < lm_rows_disk {
+            let keep = INKLING_UNPADDED_VOCAB.min(lm_rows_disk);
+            let mut buf = vec![0u8; active_vocab * lm_cols * 2];
+            loader.read_tensor_range(lm_key, 0, &mut buf[..keep * lm_cols * 2])?;
+            (active_vocab, buf)
+        } else {
+            (lm_rows_disk, loader.load_raw_bytes(lm_key)?.1)
+        };
+        let (qw, sc) = quantize_pack_w4a16_g128_bf16(&raw_bf16, lm_rows, lm_cols)?;
+        Ok(PackedLinear::W4a16 {
+            rows: lm_rows,
+            cols: lm_cols,
+            qw,
+            sc,
+        })
+    } else {
+        let (lm_sh, mut lm_f32) = load_inkling_f32(loader, lm_key)?;
+        let (mut lm_rows, lm_cols) = (lm_sh[0], lm_sh[1]);
+        if active_vocab < lm_rows {
+            let keep = INKLING_UNPADDED_VOCAB.min(lm_rows);
+            lm_f32.truncate(keep * lm_cols);
+            lm_f32.resize(active_vocab * lm_cols, 0.0);
+            lm_rows = active_vocab;
+        }
+        Ok(pack_f32_linear(
+            &lm_f32,
+            lm_rows,
+            lm_cols,
+            TensorDType::W4A16G128,
+        )?)
+    }
+}
+
+fn load_fused_qrgs(
+    loader: &SafetensorsLoader,
+    p: &str,
+    qrgs_rows: usize,
+) -> Result<PackedLinear, EngineError> {
+    let keys = [
+        format!("{p}.attn.wq_du.weight"),
+        format!("{p}.attn.wr_du.weight"),
+        format!("{p}.attn.gate_attn.weight"),
+        format!("{p}.attn.attn_sink_proj.weight"),
+    ];
+    let all_bf16 = keys.iter().all(|k| {
+        loader
+            .tensor_info(k)
+            .is_ok_and(|(_, _, info)| info.dtype == "BF16")
+    });
+    if all_bf16 {
+        let (wq_info, wq_b) = loader.load_raw_bytes(&keys[0])?;
+        let (_, wr_b) = loader.load_raw_bytes(&keys[1])?;
+        let (_, wg_b) = loader.load_raw_bytes(&keys[2])?;
+        let (ws_info, ws_b) = loader.load_raw_bytes(&keys[3])?;
+        let cols = wq_info.shape[1];
+        let sink_padded = align_up(ws_info.shape[0], W4A16G128Spec::TILE_N);
+        let mut raw = Vec::with_capacity(qrgs_rows * cols * 2);
+        for slice in [&wq_b, &wr_b, &wg_b, &ws_b] {
+            raw.extend_from_slice(slice);
+        }
+        raw.resize(raw.len() + (sink_padded - ws_info.shape[0]) * cols * 2, 0);
+        let (qw, sc) = quantize_pack_w4a16_g128_bf16(&raw, qrgs_rows, cols)?;
+        Ok(PackedLinear::W4a16 {
+            rows: qrgs_rows,
+            cols,
+            qw,
+            sc,
+        })
+    } else {
+        let (wq_sh, wq) = load_inkling_f32(loader, &keys[0])?;
+        let (_, wr) = load_inkling_f32(loader, &keys[1])?;
+        let (_, wg) = load_inkling_f32(loader, &keys[2])?;
+        let (ws_sh, mut wsink) = load_inkling_f32(loader, &keys[3])?;
+        wsink.resize(align_up(ws_sh[0], W4A16G128Spec::TILE_N) * ws_sh[1], 0.0);
+        let mut wqrgs = Vec::with_capacity(qrgs_rows * wq_sh[1]);
+        for slice in [&wq, &wr, &wg, &wsink] {
+            wqrgs.extend_from_slice(slice);
+        }
+        Ok(pack_f32_linear(
+            &wqrgs,
+            qrgs_rows,
+            wq_sh[1],
+            TensorDType::W4A16G128,
+        )?)
+    }
+}
+
 const fn align_up(n: usize, align: usize) -> usize {
     n.div_ceil(align) * align
 }
 
 fn tensor_numel(loader: &SafetensorsLoader, key: &str) -> Result<usize, EngineError> {
-    let (_, _, info) = loader.tensor_info(key)?;
-    Ok(info.numel())
+    Ok(loader.tensor_info(key)?.2.numel())
 }
 
 fn tensor_rows(loader: &SafetensorsLoader, key: &str) -> Result<usize, EngineError> {
-    let (_, _, info) = loader.tensor_info(key)?;
-    info.shape
+    loader
+        .tensor_info(key)?
+        .2
+        .shape
         .first()
         .copied()
         .ok_or_else(|| EngineError::Runtime(format!("tensor {key} has empty shape")))

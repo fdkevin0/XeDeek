@@ -2,7 +2,6 @@
 //! 25% Partial-RoPE, Swish/Sigmoid gates) with lazy GDN snapshot/replay rollback and `DFlash2`.
 
 mod forward;
-mod l2_cache;
 mod loader;
 
 use std::path::Path;
@@ -11,32 +10,54 @@ use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::causal_actor::ManagedCausalEngine;
 use crate::causal_target::{CausalTarget, DFlashTargetRef, PrefixRestore, SpecDecodeConfig};
+use crate::lm_head::WeightQuant;
+use crate::models::causal::make_dflash_target_ref;
 use crate::EngineError;
 
-use loader::Qwen38DenseLoaded;
-
-pub use loader::{gdn_slot_state_bytes, Qwen38DenseOptions, MAX_QWEN38_DENSE_BATCH_SIZE};
-
-/// [`CausalTarget`] implementation for `Qwen3.8-27B` hybrid GDN + Full-Attn.
-pub struct Qwen38DenseTarget {
-    inner: Qwen38DenseLoaded,
-}
+use loader::GdnSpecRollback;
+pub use loader::{
+    gdn_slot_state_bytes, Qwen38DenseOptions, Qwen38DenseTarget, MAX_QWEN38_DENSE_BATCH_SIZE,
+};
 
 impl CausalTarget for Qwen38DenseTarget {
     fn runtime_info(&self) -> ModelRuntimeInfo {
-        self.inner.runtime_info()
+        let spec_vram = self
+            .spec_rollback
+            .as_ref()
+            .map_or(0, GdnSpecRollback::vram_bytes);
+        let has_nvfp4 = self.layers.iter().any(|lw| {
+            lw.mlp.is_nvfp4()
+                || lw.gdn_qkv.quant == WeightQuant::Nvfp4G16
+                || lw.gdn_out.quant == WeightQuant::Nvfp4G16
+                || lw.qkv.quant == WeightQuant::Nvfp4G16
+                || lw.o_proj.quant == WeightQuant::Nvfp4G16
+        });
+        ModelRuntimeInfo {
+            model_name: self.model_name.clone(),
+            max_ctx: self.max_ctx as i32,
+            hot_cap: 0,
+            num_experts: 0,
+            moe_quant: if has_nvfp4 {
+                "dense_nvfp4".into()
+            } else {
+                "dense_w4a16".into()
+            },
+            vram_used_bytes: self.vram_used_bytes + self.aux.vram_bytes() + spec_vram,
+            vram_cap_bytes: 0,
+            dflash2_enabled: false,
+        }
     }
 
     fn load_ms(&self) -> f64 {
-        self.inner.load_ms
+        self.load_ms
     }
 
     fn enter_idle(&mut self) -> Result<(), EngineError> {
-        self.inner.enter_idle()
+        self.runtime.enter_idle().map_err(EngineError::from)
     }
 
     fn reset_state(&mut self) -> Result<(), EngineError> {
-        self.inner.reset_state()
+        self.reset_all_state()
     }
 
     fn prefill(
@@ -46,8 +67,7 @@ impl CausalTarget for Qwen38DenseTarget {
         compute_last: bool,
         want_logits: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        self.inner
-            .prefill(prompt_ids, pos_start, compute_last, want_logits)
+        self.prefill_tokens(prompt_ids, pos_start, compute_last, want_logits)
     }
 
     fn decode_one(
@@ -56,12 +76,17 @@ impl CausalTarget for Qwen38DenseTarget {
         pos: usize,
         want_logits: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        self.inner
-            .forward_chunk(&[token_id], pos, true, want_logits)
+        self.forward_chunk_slot(0, &[token_id], pos, true, want_logits)
     }
 
     fn dflash_target_ref(&mut self) -> Option<DFlashTargetRef<'_>> {
-        Some(self.inner.dflash_target_ref())
+        Some(make_dflash_target_ref(
+            &mut self.runtime,
+            &self.catalog,
+            &self.embed_tokens_f16,
+            &self.lm_head,
+            &self.cfg,
+        ))
     }
 
     fn verify_batch_topk64(
@@ -73,7 +98,7 @@ impl CausalTarget for Qwen38DenseTarget {
         out_topk_vals: &mut [f32],
         out_topk_ids: &mut [i32],
     ) -> Result<u64, EngineError> {
-        self.inner.verify_batch_topk64(
+        self.verify_batch_impl(
             tokens,
             pos_start,
             aux_layer_ids,
@@ -84,19 +109,19 @@ impl CausalTarget for Qwen38DenseTarget {
     }
 
     fn commit_verify(&mut self, n_valid: usize) -> Result<(), EngineError> {
-        self.inner.commit_verify(n_valid)
+        self.commit_verify_impl(n_valid)
     }
 
     fn max_batch_size(&self) -> usize {
-        self.inner.max_batch_size()
+        self.kv.max_slots()
     }
 
     fn can_fit_slot(&self, slot: usize, total_tokens: usize) -> bool {
-        self.inner.can_fit_slot(slot, total_tokens)
+        slot < self.kv.max_slots() && self.kv.can_fit_tokens_slot(slot, total_tokens)
     }
 
     fn reset_slot(&mut self, slot: usize) -> Result<(), EngineError> {
-        self.inner.reset_slot(slot)
+        self.reset_single_slot(slot)
     }
 
     fn try_restore_prefix(
@@ -105,16 +130,15 @@ impl CausalTarget for Qwen38DenseTarget {
         max_restore_tokens: usize,
         need_logits: bool,
     ) -> Result<PrefixRestore, EngineError> {
-        self.inner
-            .try_restore_prefix_slot(0, prompt_ids, max_restore_tokens, need_logits)
+        self.try_restore_l2_slot(0, prompt_ids, max_restore_tokens, need_logits)
     }
 
     fn save_prefix_checkpoint(&mut self, tokens: &[i32]) -> Result<(), EngineError> {
-        self.inner.save_prefix_checkpoint_slot(0, tokens)
+        self.save_l2_slot(0, tokens)
     }
 
     fn clear_prefix_cache(&mut self) {
-        self.inner.clear_prefix_cache();
+        self.l2_cache.clear();
     }
 
     fn try_restore_prefix_slot(
@@ -124,8 +148,7 @@ impl CausalTarget for Qwen38DenseTarget {
         max_restore_tokens: usize,
         need_logits: bool,
     ) -> Result<PrefixRestore, EngineError> {
-        self.inner
-            .try_restore_prefix_slot(slot, prompt_ids, max_restore_tokens, need_logits)
+        self.try_restore_l2_slot(slot, prompt_ids, max_restore_tokens, need_logits)
     }
 
     fn save_prefix_checkpoint_slot(
@@ -133,7 +156,7 @@ impl CausalTarget for Qwen38DenseTarget {
         slot: usize,
         tokens: &[i32],
     ) -> Result<(), EngineError> {
-        self.inner.save_prefix_checkpoint_slot(slot, tokens)
+        self.save_l2_slot(slot, tokens)
     }
 
     fn prefill_chunk_slot(
@@ -144,8 +167,7 @@ impl CausalTarget for Qwen38DenseTarget {
         compute_last: bool,
         want_logits: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        self.inner
-            .forward_chunk_slot(slot, chunk_ids, pos_start, compute_last, want_logits)
+        self.forward_chunk_slot(slot, chunk_ids, pos_start, compute_last, want_logits)
     }
 
     fn decode_batch_topk64(
@@ -156,8 +178,7 @@ impl CausalTarget for Qwen38DenseTarget {
         out_topk_vals: &mut [f32],
         out_topk_ids: &mut [i32],
     ) -> Result<(), EngineError> {
-        self.inner
-            .forward_batch_decode(slots, tokens, positions, out_topk_vals, out_topk_ids)
+        self.forward_batch_decode(slots, tokens, positions, out_topk_vals, out_topk_ids)
     }
 }
 
@@ -167,8 +188,7 @@ pub type Qwen38DenseRunner = ManagedCausalEngine<Qwen38DenseTarget>;
 impl Qwen38DenseRunner {
     /// Loads a `Qwen3.8-27B` HuggingFace Safetensors directory without speculative decoding.
     pub fn load(hf_dir: impl AsRef<Path>, opts: &Qwen38DenseOptions) -> Result<Self, EngineError> {
-        let inner = Qwen38DenseLoaded::load(hf_dir.as_ref(), opts)?;
-        Ok(Self::new(Qwen38DenseTarget { inner }))
+        Ok(Self::new(Qwen38DenseTarget::load(hf_dir.as_ref(), opts)?))
     }
 
     /// Loads `Qwen3.8-27B` paired with a `DFlash2` drafter HF directory.
@@ -178,9 +198,9 @@ impl Qwen38DenseRunner {
         opts: &Qwen38DenseOptions,
         spec_cfg: SpecDecodeConfig,
     ) -> Result<Self, EngineError> {
-        let mut inner = Qwen38DenseLoaded::load(hf_dir.as_ref(), opts)?;
-        let dflash2 = inner.load_dflash2(draft_dir.as_ref(), hf_dir.as_ref())?;
-        Self::with_dflash2(Qwen38DenseTarget { inner }, dflash2, spec_cfg)
+        let mut target = Qwen38DenseTarget::load(hf_dir.as_ref(), opts)?;
+        let dflash2 = target.load_dflash2(draft_dir.as_ref(), hf_dir.as_ref())?;
+        Self::with_dflash2(target, dflash2, spec_cfg)
     }
 }
 
@@ -194,7 +214,6 @@ mod tests {
         assert_eq!(opts.max_batch_size, 1);
         assert_eq!(MAX_QWEN38_DENSE_BATCH_SIZE, 4);
 
-        // Qwen3.8-27B: 48 GDN layers, qkv=10240, nv=48, hd=128
         let (conv_b, rec_b) = gdn_slot_state_bytes(48, 10_240, 48, 128);
         assert_eq!(conv_b, 48 * 4 * 10_240 * 2);
         assert_eq!(rec_b, 48 * 48 * 128 * 128 * 4);

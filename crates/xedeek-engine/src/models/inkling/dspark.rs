@@ -7,12 +7,13 @@ use bytemuck::cast_slice;
 use xedeek_hf::{
     extract_inkling_pruned_lm_head, load_dspark_mtp_weights, load_split_bpe_pruned_vocab_map,
 };
-use xedeek_l0::{ArenaAlloc, DeviceArena, PinnedHostBuffer};
+use xedeek_l0::{DeviceArena, PinnedHostBuffer};
 
 use crate::causal_target::{
-    upload_bytes_arena, upload_f32_arena, with_upload_ring, DevSlice, MAX_VERIFY_M, ZERO_ALLOC,
+    upload_bytes_arena, with_upload_ring, DevSlice, MAX_VERIFY_M, ZERO_ALLOC,
 };
 use crate::flash_next::runtime_ops::pinned_addr;
+use crate::models::loader::upload_rope_tables_arena;
 use crate::EngineError;
 
 use super::kernels_dspark::{
@@ -58,16 +59,22 @@ impl InklingRunner {
         )?;
 
         let mut weight_arena = DeviceArena::for_device(&self.ctx);
-        let a_fa = weight_arena.reserve(packed.fuse_alpha.len() * 4)?;
-        let a_me = weight_arena.reserve(packed.mask_embed_f16.len())?;
-        let a_fn = weight_arena.reserve(packed.final_norm.len() * 4)?;
-        let a_mdn = weight_arena.reserve(packed.markov_dflare_norm.len() * 4)?;
-        let a_sp = weight_arena.reserve(packed.rnn_w_sp_f16.len())?;
-        let a_wh = weight_arena.reserve(packed.rnn_w_h_f16.len())?;
-        let a_wf = weight_arena.reserve(packed.rnn_w_f_f16.len())?;
-        let a_rb = weight_arena.reserve(packed.rnn_bias.len() * 4)?;
-        let a_ow = weight_arena.reserve(packed.hidden_out_w_f16.len())?;
-        let a_ob = weight_arena.reserve(packed.hidden_out_b.len() * 4)?;
+        let global_payloads: [&[u8]; 10] = [
+            cast_slice(&packed.fuse_alpha),
+            &packed.mask_embed_f16,
+            cast_slice(&packed.final_norm),
+            cast_slice(&packed.markov_dflare_norm),
+            &packed.rnn_w_sp_f16,
+            &packed.rnn_w_h_f16,
+            &packed.rnn_w_f_f16,
+            cast_slice(&packed.rnn_bias),
+            &packed.hidden_out_w_f16,
+            cast_slice(&packed.hidden_out_b),
+        ];
+        let mut g_allocs = [ZERO_ALLOC; 10];
+        for (slot, payload) in g_allocs.iter_mut().zip(global_payloads) {
+            *slot = weight_arena.reserve(payload.len())?;
+        }
         let (a_dlm_w, a_dlm_s, a_dmap) = if let Some((ref qw, ref sc, ref vmap)) = pruned_lm {
             (
                 weight_arena.reserve(qw.len() * 4)?,
@@ -80,46 +87,21 @@ impl InklingRunner {
 
         let mut lallocs = Vec::with_capacity(3);
         for dl in &packed.layers {
-            lallocs.push([
-                weight_arena.reserve(dl.attn_norm.len() * 4)?,
-                weight_arena.reserve(dl.dflare_norm.len() * 4)?,
-                weight_arena.reserve(dl.q_norm.len() * 4)?,
-                weight_arena.reserve(dl.k_norm.len() * 4)?,
-                weight_arena.reserve(dl.k_norm_ctx.len() * 4)?,
-                weight_arena.reserve(dl.mlp_norm.len() * 4)?,
-                weight_arena.reserve(dl.qkv.qweight_bytes().len())?,
-                weight_arena.reserve(dl.qkv.scale_bytes().len())?,
-                weight_arena.reserve(dl.kv_ctx.qweight_bytes().len())?,
-                weight_arena.reserve(dl.kv_ctx.scale_bytes().len())?,
-                weight_arena.reserve(dl.o_proj.qweight_bytes().len())?,
-                weight_arena.reserve(dl.o_proj.scale_bytes().len())?,
-                weight_arena.reserve(dl.gate_up.qweight_bytes().len())?,
-                weight_arena.reserve(dl.gate_up.scale_bytes().len())?,
-                weight_arena.reserve(dl.down.qweight_bytes().len())?,
-                weight_arena.reserve(dl.down.scale_bytes().len())?,
-            ]);
+            let mut arr = [ZERO_ALLOC; 16];
+            for (slot, bytes) in arr.iter_mut().zip(dspark_layer_payloads(dl)) {
+                *slot = weight_arena.reserve(bytes.len())?;
+            }
+            lallocs.push(arr);
         }
 
         weight_arena.materialize(&self.ctx)?;
         let weight_vram_bytes = weight_arena.total_allocated_bytes() as u64;
         let list = self.runtime.compute()?;
 
-        let (d_fuse_alpha, d_mask_embed, d_final_norm, d_markov_dflare_norm) = (
-            DevSlice::from_alloc(&weight_arena, a_fa)?,
-            DevSlice::from_alloc(&weight_arena, a_me)?,
-            DevSlice::from_alloc(&weight_arena, a_fn)?,
-            DevSlice::from_alloc(&weight_arena, a_mdn)?,
-        );
-        let (d_rnn_w_sp, d_rnn_w_h, d_rnn_w_f, d_rnn_bias) = (
-            DevSlice::from_alloc(&weight_arena, a_sp)?,
-            DevSlice::from_alloc(&weight_arena, a_wh)?,
-            DevSlice::from_alloc(&weight_arena, a_wf)?,
-            DevSlice::from_alloc(&weight_arena, a_rb)?,
-        );
-        let (d_hidden_out_w, d_hidden_out_b) = (
-            DevSlice::from_alloc(&weight_arena, a_ow)?,
-            DevSlice::from_alloc(&weight_arena, a_ob)?,
-        );
+        let mut g_slices = [DevSlice::null(); 10];
+        for (dst, alloc) in g_slices.iter_mut().zip(g_allocs) {
+            *dst = DevSlice::from_alloc(&weight_arena, alloc)?;
+        }
         let (draft_vocab, d_draft_lm_w, d_draft_lm_s, d_draft_vocab_map) =
             if let Some((_, _, ref vmap)) = pruned_lm {
                 (
@@ -139,21 +121,7 @@ impl InklingRunner {
         };
         let kv_dim = self.cfg.kv_dim() as usize;
         let mut kv_arena = DeviceArena::for_device(&self.ctx);
-        let mut kv_vram_bytes = 0u64;
-        let mut kv_allocs = [(
-            false,
-            0usize,
-            ArenaAlloc {
-                slab_idx: 0,
-                offset: 0,
-                size: 0,
-            },
-            ArenaAlloc {
-                slab_idx: 0,
-                offset: 0,
-                size: 0,
-            },
-        ); 3];
+        let mut kv_allocs = [(false, 0usize, ZERO_ALLOC, ZERO_ALLOC); 3];
         for (l, ka) in kv_allocs.iter_mut().enumerate() {
             let is_loc = l == 0 || l == 2;
             let cap = if is_loc {
@@ -163,76 +131,15 @@ impl InklingRunner {
             };
             let b = cap * kv_dim * 2;
             *ka = (is_loc, cap, kv_arena.reserve(b)?, kv_arena.reserve(b)?);
-            kv_vram_bytes += (2 * b) as u64;
         }
         kv_arena.materialize(&self.ctx)?;
+        let kv_vram_bytes = kv_arena.total_allocated_bytes() as u64;
 
         let mut layers: [DsparkLayerWeights; 3] = Default::default();
         with_upload_ring(&self.ctx, list, |ring, list| {
-            upload_f32_arena(
-                &mut weight_arena,
-                list,
-                ring,
-                d_fuse_alpha,
-                &packed.fuse_alpha,
-            )?;
-            upload_bytes_arena(
-                &mut weight_arena,
-                list,
-                ring,
-                d_mask_embed,
-                &packed.mask_embed_f16,
-            )?;
-            upload_f32_arena(
-                &mut weight_arena,
-                list,
-                ring,
-                d_final_norm,
-                &packed.final_norm,
-            )?;
-            upload_f32_arena(
-                &mut weight_arena,
-                list,
-                ring,
-                d_markov_dflare_norm,
-                &packed.markov_dflare_norm,
-            )?;
-            upload_bytes_arena(
-                &mut weight_arena,
-                list,
-                ring,
-                d_rnn_w_sp,
-                &packed.rnn_w_sp_f16,
-            )?;
-            upload_bytes_arena(
-                &mut weight_arena,
-                list,
-                ring,
-                d_rnn_w_h,
-                &packed.rnn_w_h_f16,
-            )?;
-            upload_bytes_arena(
-                &mut weight_arena,
-                list,
-                ring,
-                d_rnn_w_f,
-                &packed.rnn_w_f_f16,
-            )?;
-            upload_f32_arena(&mut weight_arena, list, ring, d_rnn_bias, &packed.rnn_bias)?;
-            upload_bytes_arena(
-                &mut weight_arena,
-                list,
-                ring,
-                d_hidden_out_w,
-                &packed.hidden_out_w_f16,
-            )?;
-            upload_f32_arena(
-                &mut weight_arena,
-                list,
-                ring,
-                d_hidden_out_b,
-                &packed.hidden_out_b,
-            )?;
+            for (&dst, payload) in g_slices.iter().zip(global_payloads) {
+                upload_bytes_arena(&mut weight_arena, list, ring, dst, payload)?;
+            }
             if let Some((ref qw, ref sc, ref vmap)) = pruned_lm {
                 upload_bytes_arena(&mut weight_arena, list, ring, d_draft_lm_w, cast_slice(qw))?;
                 upload_bytes_arena(&mut weight_arena, list, ring, d_draft_lm_s, cast_slice(sc))?;
@@ -244,30 +151,11 @@ impl InklingRunner {
                     cast_slice(vmap),
                 )?;
             }
-
             for (l, (dl, allocs)) in packed.layers.iter().zip(lallocs.iter()).enumerate() {
                 let mut s = [DevSlice::null(); 16];
-                let payloads: [&[u8]; 16] = [
-                    cast_slice(&dl.attn_norm),
-                    cast_slice(&dl.dflare_norm),
-                    cast_slice(&dl.q_norm),
-                    cast_slice(&dl.k_norm),
-                    cast_slice(&dl.k_norm_ctx),
-                    cast_slice(&dl.mlp_norm),
-                    dl.qkv.qweight_bytes(),
-                    dl.qkv.scale_bytes(),
-                    dl.kv_ctx.qweight_bytes(),
-                    dl.kv_ctx.scale_bytes(),
-                    dl.o_proj.qweight_bytes(),
-                    dl.o_proj.scale_bytes(),
-                    dl.gate_up.qweight_bytes(),
-                    dl.gate_up.scale_bytes(),
-                    dl.down.qweight_bytes(),
-                    dl.down.scale_bytes(),
-                ];
-                for i in 0..16 {
+                for (i, payload) in dspark_layer_payloads(dl).into_iter().enumerate() {
                     let ds = DevSlice::from_alloc(&weight_arena, allocs[i])?;
-                    upload_bytes_arena(&mut weight_arena, list, ring, ds, payloads[i])?;
+                    upload_bytes_arena(&mut weight_arena, list, ring, ds, payload)?;
                     s[i] = ds;
                 }
                 let (is_local, kv_cap, ka, va) = kv_allocs[l];
@@ -306,90 +194,59 @@ impl InklingRunner {
         let inter = dcfg.intermediate_size as usize;
         let (b_sz, k_max) = (DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFTS);
         let mut ws_arena = DeviceArena::for_device(&self.ctx);
-        let mut ws_vram_bytes = 0u64;
-        let mut rws = |bytes: usize| -> Result<ArenaAlloc, EngineError> {
-            ws_vram_bytes += bytes as u64;
-            Ok(ws_arena.reserve(bytes)?)
-        };
-        let (ac, as_, at, amx) = (
-            rws(self.max_ctx * half_d * 4)?,
-            rws(self.max_ctx * half_d * 4)?,
-            rws(4 * INKLING_BATCH_M * hidden * 2)?,
-            rws(3 * DSPARK_COMMIT_SUB_BATCH * hidden * 2)?,
-        );
-        let (akv, afr, abx, anr) = (
-            rws(DSPARK_COMMIT_SUB_BATCH * 2 * kv_dim * 2)?,
-            rws(16 * hidden * 2)?,
-            rws(b_sz * hidden * 2)?,
-            rws(b_sz * hidden * 2)?,
-        );
-        let (aqkv, aao, agu, asg) = (
-            rws(b_sz * (q_dim + 2 * kv_dim) * 2)?,
-            rws(b_sz * q_dim * 2)?,
-            rws(b_sz * 2 * inter * 2)?,
-            rws(b_sz * inter * 2)?,
-        );
-        let (acf, ach, ast, arnn, adh) = (
-            rws(3 * rank * 4)?,
-            rws(k_max * 3 * rank * 4)?,
-            rws(rank * 4)?,
-            rws(3 * rank * 4)?,
-            rws(hidden * 2)?,
-        );
-        let (acv, act_raw, act, acs, adt) = (
-            rws(k_max * DSPARK_CANDS * 4)?,
-            rws(k_max * DSPARK_CANDS * 4)?,
-            rws(k_max * DSPARK_CANDS * 4)?,
-            rws(DSPARK_CANDS * 4)?,
-            rws(b_sz * 4)?,
-        );
-        ws_arena.materialize(&self.ctx)?;
-        let (d_rope_cos, d_rope_sin, d_f_ring) = (
-            DevSlice::from_alloc(&ws_arena, ac)?,
-            DevSlice::from_alloc(&ws_arena, as_)?,
-            DevSlice::from_alloc(&ws_arena, afr)?,
-        );
-        let mut rope_bytes = vec![0u8; self.max_ctx * half_d * 4];
-        let theta = f64::from(dcfg.rope_theta);
-        let head_d = f64::from(self.cfg.head_dim);
-        for (fill_sin, dst_dev) in [(false, d_rope_cos), (true, d_rope_sin)] {
-            for pos in 0..self.max_ctx {
-                for i in 0..half_d {
-                    let ang = (pos as f64) / theta.powf(((2 * i) as f64) / head_d);
-                    let val = if fill_sin { ang.sin() } else { ang.cos() } as f32;
-                    let idx = (pos * half_d + i) * 4;
-                    rope_bytes[idx..idx + 4].copy_from_slice(&val.to_le_bytes());
-                }
-            }
-            let mut rstage = PinnedHostBuffer::alloc_aligned(&self.ctx, rope_bytes.len())?;
-            rstage.write_bytes(&rope_bytes)?;
-            dst_dev.copy_h2d(&mut ws_arena, list, &rstage, 0, rope_bytes.len(), None, &[])?;
-            list.synchronize()?;
+        let ws_sizes: [usize; 22] = [
+            self.max_ctx * half_d * 4,
+            self.max_ctx * half_d * 4,
+            4 * INKLING_BATCH_M * hidden * 2,
+            3 * DSPARK_COMMIT_SUB_BATCH * hidden * 2,
+            DSPARK_COMMIT_SUB_BATCH * 2 * kv_dim * 2,
+            16 * hidden * 2,
+            b_sz * hidden * 2,
+            b_sz * hidden * 2,
+            b_sz * (q_dim + 2 * kv_dim) * 2,
+            b_sz * q_dim * 2,
+            b_sz * 2 * inter * 2,
+            b_sz * inter * 2,
+            3 * rank * 4,
+            k_max * 3 * rank * 4,
+            rank * 4,
+            3 * rank * 4,
+            hidden * 2,
+            k_max * DSPARK_CANDS * 4,
+            k_max * DSPARK_CANDS * 4,
+            k_max * DSPARK_CANDS * 4,
+            DSPARK_CANDS * 4,
+            b_sz * 4,
+        ];
+        let mut ws_allocs = [ZERO_ALLOC; 22];
+        for (slot, bytes) in ws_allocs.iter_mut().zip(ws_sizes) {
+            *slot = ws_arena.reserve(bytes)?;
         }
-        let fr_slab = ws_arena.slab_mut(d_f_ring.alloc.slab_idx)?;
+        ws_arena.materialize(&self.ctx)?;
+        let ws_vram_bytes = ws_arena.total_allocated_bytes() as u64;
+        let mut w = [DevSlice::null(); 22];
+        for (dst, alloc) in w.iter_mut().zip(ws_allocs) {
+            *dst = DevSlice::from_alloc(&ws_arena, alloc)?;
+        }
+        upload_rope_tables_arena(
+            &self.ctx,
+            &mut ws_arena,
+            list,
+            w[0],
+            w[1],
+            self.max_ctx,
+            self.cfg.head_dim as usize,
+            dcfg.rope_theta,
+        )?;
+        let fr_slab = ws_arena.slab_mut(w[5].alloc.slab_idx)?;
         list.fill_zero_at(
             fr_slab,
-            d_f_ring.alloc.offset + d_f_ring.inner_off,
+            w[5].alloc.offset + w[5].inner_off,
             16 * hidden * 2,
             None,
             &[],
         )?;
         list.synchronize()?;
-
-        let ws = |a: ArenaAlloc| DevSlice::from_alloc(&ws_arena, a);
-        let (d_taps, d_mix, d_kv_tmp) = (ws(at)?, ws(amx)?, ws(akv)?);
-        let (d_block_x, d_normed, d_qkv, d_attn_out) = (ws(abx)?, ws(anr)?, ws(aqkv)?, ws(aao)?);
-        let (d_gu, d_swiglu, d_c_f, d_c_h, d_state, d_raw_rnn, d_delta_h) = (
-            ws(agu)?,
-            ws(asg)?,
-            ws(acf)?,
-            ws(ach)?,
-            ws(ast)?,
-            ws(arnn)?,
-            ws(adh)?,
-        );
-        let (d_cand_val, d_cand_tok_raw, d_cand_tok, d_cand_scores, d_draft_toks) =
-            (ws(acv)?, ws(act_raw)?, ws(act)?, ws(acs)?, ws(adt)?);
 
         self.dspark = Some(DsparkState {
             capture_taps: false,
@@ -404,38 +261,38 @@ impl InklingRunner {
             h_markov_w1,
             h_draft_toks: PinnedHostBuffer::alloc_aligned(&self.ctx, b_sz * 4)?,
             layers,
-            d_fuse_alpha,
-            d_mask_embed,
-            d_final_norm,
-            d_markov_dflare_norm,
-            d_rnn_w_sp,
-            d_rnn_w_h,
-            d_rnn_w_f,
-            d_rnn_bias,
-            d_hidden_out_w,
-            d_hidden_out_b,
-            d_rope_cos,
-            d_rope_sin,
-            d_taps,
-            d_mix,
-            d_kv_tmp,
-            d_f_ring,
-            d_block_x,
-            d_normed,
-            d_qkv,
-            d_attn_out,
-            d_gu,
-            d_swiglu,
-            d_c_f,
-            d_c_h,
-            d_state,
-            d_raw_rnn,
-            d_delta_h,
-            d_cand_val,
-            d_cand_tok_raw,
-            d_cand_tok,
-            d_cand_scores,
-            d_draft_toks,
+            d_fuse_alpha: g_slices[0],
+            d_mask_embed: g_slices[1],
+            d_final_norm: g_slices[2],
+            d_markov_dflare_norm: g_slices[3],
+            d_rnn_w_sp: g_slices[4],
+            d_rnn_w_h: g_slices[5],
+            d_rnn_w_f: g_slices[6],
+            d_rnn_bias: g_slices[7],
+            d_hidden_out_w: g_slices[8],
+            d_hidden_out_b: g_slices[9],
+            d_rope_cos: w[0],
+            d_rope_sin: w[1],
+            d_taps: w[2],
+            d_mix: w[3],
+            d_kv_tmp: w[4],
+            d_f_ring: w[5],
+            d_block_x: w[6],
+            d_normed: w[7],
+            d_qkv: w[8],
+            d_attn_out: w[9],
+            d_gu: w[10],
+            d_swiglu: w[11],
+            d_c_f: w[12],
+            d_c_h: w[13],
+            d_state: w[14],
+            d_raw_rnn: w[15],
+            d_delta_h: w[16],
+            d_cand_val: w[17],
+            d_cand_tok_raw: w[18],
+            d_cand_tok: w[19],
+            d_cand_scores: w[20],
+            d_draft_toks: w[21],
             draft_vocab,
             d_draft_lm_w,
             d_draft_lm_s,
@@ -575,8 +432,10 @@ impl InklingRunner {
             h,
             eps,
         )?;
+        let misc = xedeek_l0::MiscKernels::new(&self.catalog);
+        let w4 = xedeek_l0::W4a16Kernels::new(&self.catalog);
         for dl in &ds.layers {
-            xedeek_l0::MiscKernels::new(&self.catalog).rmsnorm(
+            misc.rmsnorm(
                 list,
                 ds.d_block_x.addr,
                 dl.attn_norm.addr,
@@ -587,7 +446,7 @@ impl InklingRunner {
                 None,
                 &[],
             )?;
-            xedeek_l0::W4a16Kernels::new(&self.catalog).w4a16_linear(
+            w4.w4a16_linear(
                 list,
                 ds.d_normed.addr,
                 dl.qkv_w.addr,
@@ -631,7 +490,7 @@ impl InklingRunner {
                 max_win,
                 pos_start as i32,
             )?;
-            xedeek_l0::W4a16Kernels::new(&self.catalog).w4a16_linear(
+            w4.w4a16_linear(
                 list,
                 ds.d_attn_out.addr,
                 dl.o_w.addr,
@@ -644,7 +503,7 @@ impl InklingRunner {
                 None,
                 &[],
             )?;
-            xedeek_l0::MiscKernels::new(&self.catalog).rmsnorm(
+            misc.rmsnorm(
                 list,
                 ds.d_block_x.addr,
                 dl.mlp_norm.addr,
@@ -655,7 +514,7 @@ impl InklingRunner {
                 None,
                 &[],
             )?;
-            xedeek_l0::W4a16Kernels::new(&self.catalog).w4a16_linear(
+            w4.w4a16_linear(
                 list,
                 ds.d_normed.addr,
                 dl.gate_up_w.addr,
@@ -676,7 +535,7 @@ impl InklingRunner {
                 b_sz,
                 ds_inter,
             )?;
-            xedeek_l0::W4a16Kernels::new(&self.catalog).w4a16_linear(
+            w4.w4a16_linear(
                 list,
                 ds.d_swiglu.addr,
                 dl.down_w.addr,
@@ -690,7 +549,7 @@ impl InklingRunner {
                 &[],
             )?;
         }
-        xedeek_l0::MiscKernels::new(&self.catalog).rmsnorm(
+        misc.rmsnorm(
             list,
             ds.d_block_x.offset_bytes((h as usize) * 2).addr,
             ds.d_final_norm.addr,
@@ -718,12 +577,12 @@ impl InklingRunner {
         )?;
         if ds.draft_vocab > 0 {
             let dv = ds.draft_vocab as i32;
-            xedeek_l0::W4a16Kernels::new(&self.catalog).w4a16_linear(
+            w4.w4a16_linear(
                 list,
                 ds.d_normed.addr,
                 ds.d_draft_lm_w.addr,
                 ds.d_draft_lm_s.addr,
-                self.ws.d_v_logits_f16.addr,
+                self.ws.d_logits_f16.addr,
                 n_d,
                 dv,
                 h,
@@ -734,16 +593,15 @@ impl InklingRunner {
             inkling_dspark_topk256_f16(
                 &self.catalog,
                 list,
-                self.ws.d_v_logits_f16.addr,
+                self.ws.d_logits_f16.addr,
                 ds.d_cand_val.addr,
                 ds.d_cand_tok_raw.addr,
                 n_d,
                 dv,
                 dv,
             )?;
-            // Remap pruned candidate IDs [0..draft_vocab) -> target token IDs in-place on GPU
-            // (each u32 entry = 2 x 16-bit lanes copied bitwise via embed_lookup, zero host sync).
-            xedeek_l0::MiscKernels::new(&self.catalog).embed_lookup(
+            // Remap pruned candidate IDs [0..draft_vocab) -> target token IDs in-place on GPU.
+            misc.embed_lookup(
                 list,
                 ds.d_draft_vocab_map.addr,
                 ds.d_cand_tok_raw.addr,
@@ -754,12 +612,12 @@ impl InklingRunner {
                 &[],
             )?;
         } else {
-            xedeek_l0::W4a16Kernels::new(&self.catalog).w4a16_linear(
+            w4.w4a16_linear(
                 list,
                 ds.d_normed.addr,
-                self.d_lm_head_w.addr,
-                self.d_lm_head_s.addr,
-                self.ws.d_v_logits_f16.addr,
+                self.lm_head.w.addr,
+                self.lm_head.s.addr,
+                self.ws.d_logits_f16.addr,
                 n_d,
                 active_vocab,
                 h,
@@ -770,7 +628,7 @@ impl InklingRunner {
             inkling_dspark_topk256_f16(
                 &self.catalog,
                 list,
-                self.ws.d_v_logits_f16.addr,
+                self.ws.d_logits_f16.addr,
                 ds.d_cand_val.addr,
                 ds.d_cand_tok.addr,
                 n_d,
@@ -801,8 +659,8 @@ impl InklingRunner {
             inkling_dspark_markov_rerank_argmax(
                 &self.catalog,
                 list,
-                self.d_lm_head_w.addr,
-                self.d_lm_head_s.addr,
+                self.lm_head.w.addr,
+                self.lm_head.s.addr,
                 ds.d_delta_h.addr,
                 ds.d_cand_val.offset_bytes(i * DSPARK_CANDS * 4).addr,
                 ds.d_cand_tok.offset_bytes(i * DSPARK_CANDS * 4).addr,
@@ -831,6 +689,27 @@ impl InklingRunner {
         }
         Ok(())
     }
+}
+
+fn dspark_layer_payloads(dl: &xedeek_hf::DsparkLayerPacked) -> [&[u8]; 16] {
+    [
+        cast_slice(&dl.attn_norm),
+        cast_slice(&dl.dflare_norm),
+        cast_slice(&dl.q_norm),
+        cast_slice(&dl.k_norm),
+        cast_slice(&dl.k_norm_ctx),
+        cast_slice(&dl.mlp_norm),
+        dl.qkv.qweight_bytes(),
+        dl.qkv.scale_bytes(),
+        dl.kv_ctx.qweight_bytes(),
+        dl.kv_ctx.scale_bytes(),
+        dl.o_proj.qweight_bytes(),
+        dl.o_proj.scale_bytes(),
+        dl.gate_up.qweight_bytes(),
+        dl.gate_up.scale_bytes(),
+        dl.down.qweight_bytes(),
+        dl.down.scale_bytes(),
+    ]
 }
 
 type PrunedDsparkLmHead = (Vec<u32>, Vec<u16>, Vec<u32>);
