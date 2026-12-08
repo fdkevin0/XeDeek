@@ -87,21 +87,17 @@ impl HfPleDtype {
 /// Optional PLE N-gram table backing mode (`bf16` default zero-copy mmap vs in-RAM `q8`/`w4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PleRamQuant {
-    /// Direct zero-copy mmap over HF `.safetensors` PLE shards (BF16/F16/FP8, 0 B extra disk, 0% extra loss).
+    /// Direct zero-copy mmap over HF `.safetensors` PLE shards (BF16/F16/FP8, 0 B extra disk).
     #[default]
     Bf16Direct,
-    /// Pack HF PLE shards into an in-RAM per-row symmetric `Q8_0` buffer (`ple_dim + 2` B/row, 0 B disk).
+    /// Pack HF PLE shards into an in-RAM per-row symmetric `Q8_0` buffer (`ple_dim + 2` B/row).
     Q8_0,
-    /// Pack HF PLE shards into an in-RAM per-row symmetric `W4A16` buffer (`ple_dim / 2 + 2` B/row, 0 B disk).
+    /// Pack HF PLE shards into an in-RAM per-row symmetric `W4A16` buffer (`ple_dim / 2 + 2` B/row).
     W4a16,
 }
 
 impl PleRamQuant {
     /// Parses a configuration string (`"bf16"`, `"q8"`, `"w4"`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HfError::InvalidInput`] on unknown modes.
     pub fn parse(s: &str) -> Result<Self, HfError> {
         match s {
             "bf16" => Ok(Self::Bf16Direct),
@@ -178,7 +174,7 @@ pub struct HfDirManifest {
     pub draft_family: Option<HfDraftFamily>,
     /// Parsed DFlash1/2 drafter config when `draft_family == Some(HfDraftFamily::DFlash2)`.
     pub dflash2: Option<DFlash2Config>,
-    /// Detected pre-quantization checkpoint format (`AutoRound`, `GptqSym`, `CompressedTensorsW4`, `None`).
+    /// Detected pre-quantization checkpoint format.
     pub prequant: PreQuantFormat,
     /// Effective routed MoE expert quantization mode.
     pub moe_quant: MoeQuantMode,
@@ -210,18 +206,47 @@ pub struct HfDirManifest {
     pub total_safetensors_bytes: u64,
     /// Conservative VRAM reserve estimate (bytes) if this directory is loaded as a speculative drafter.
     pub draft_reserve_bytes: u64,
-    /// Deterministic 64-hex-char directory fingerprint invalidating L3 prefix cache & hot-order caches on edit.
+    /// Deterministic 64-hex-char directory fingerprint invalidating L3 prefix & hot-order caches.
     pub fingerprint: String,
 }
 
-/// Computes a deterministic 64-hex-char SHA-256 fingerprint for a local HuggingFace directory
-/// (covering its canonical path, `config.json`, optional `model.safetensors.index.json`, and
-/// sorted `(rel_name, byte_size, mtime_ns)` of every `*.safetensors` shard).
-///
-/// # Errors
-///
-/// Returns [`HfError::MissingAsset`] or [`HfError::Io`] if `config.json` or `.safetensors` shards
-/// are missing or unreadable.
+impl HfDirManifest {
+    pub(crate) fn draft_base(
+        hf_dir: &Path,
+        config: &ModelConfig,
+        family: ModelFamily,
+        draft_family: HfDraftFamily,
+        layer_prefix: String,
+        draft_reserve_bytes: u64,
+    ) -> Result<Self, HfError> {
+        Ok(Self {
+            model_dir: hf_dir.to_path_buf(),
+            config: *config,
+            family,
+            draft_family: Some(draft_family),
+            dflash2: None,
+            prequant: PreQuantFormat::None,
+            moe_quant: MoeQuantMode::W4a16G128,
+            lm_head_dtype: TensorDType::W4A16G128,
+            gu_dtype: TensorDType::W4A16G128,
+            dn_dtype: TensorDType::W4A16G128,
+            fp8_block_size: (128, 128),
+            layer_prefix,
+            has_vision: false,
+            has_embedded_mtp: false,
+            has_dspark_mtp: false,
+            has_real_ple: false,
+            ple_meta: None,
+            layer_dhc: Vec::new(),
+            final_dhc: None,
+            total_safetensors_bytes: sum_safetensors_bytes(hf_dir),
+            draft_reserve_bytes,
+            fingerprint: compute_hf_dir_fingerprint(hf_dir)?,
+        })
+    }
+}
+
+/// Computes a deterministic 64-hex-char SHA-256 fingerprint for a local HuggingFace directory.
 pub fn compute_hf_dir_fingerprint(hf_dir: &Path) -> Result<String, HfError> {
     let cfg_path = hf_dir.join("config.json");
     if !cfg_path.is_file() {
@@ -232,7 +257,6 @@ pub fn compute_hf_dir_fingerprint(hf_dir: &Path) -> Result<String, HfError> {
     }
     let mut hasher = Sha256::new();
     hasher.update(b"xedeek-hf-dir-v1\0");
-
     let norm = fs::canonicalize(hf_dir).unwrap_or_else(|_| hf_dir.to_path_buf());
     hasher.update(norm.to_string_lossy().as_bytes());
     hasher.update([0u8]);
@@ -256,14 +280,17 @@ pub fn compute_hf_dir_fingerprint(hf_dir: &Path) -> Result<String, HfError> {
         let entry = entry?;
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) == Some("safetensors") && path.is_file() {
-            let name = entry.file_name().to_string_lossy().into_owned();
             let meta = entry.metadata()?;
             let mtime_ns = meta
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map_or(0u128, |d| d.as_nanos());
-            shards.push((name, meta.len(), mtime_ns));
+            shards.push((
+                entry.file_name().to_string_lossy().into_owned(),
+                meta.len(),
+                mtime_ns,
+            ));
         }
     }
     shards.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -284,19 +311,15 @@ pub fn compute_hf_dir_fingerprint(hf_dir: &Path) -> Result<String, HfError> {
 }
 
 pub(crate) fn sum_safetensors_bytes(hf_dir: &Path) -> u64 {
-    let Ok(rd) = fs::read_dir(hf_dir) else {
-        return 0;
-    };
-    let mut total = 0u64;
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|s| s.to_str()) == Some("safetensors") && p.is_file() {
-            if let Ok(m) = entry.metadata() {
-                total = total.saturating_add(m.len());
-            }
-        }
-    }
-    total
+    fs::read_dir(hf_dir).map_or(0, |rd| {
+        rd.flatten()
+            .filter(|e| {
+                let p = e.path();
+                p.extension().and_then(|s| s.to_str()) == Some("safetensors") && p.is_file()
+            })
+            .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+            .fold(0u64, u64::saturating_add)
+    })
 }
 
 /// Parses blockwise FP8 scale block shape `(block_rows, block_cols)` from `config.json`.
@@ -311,13 +334,24 @@ pub fn parse_fp8_block_size(cfg_raw: &Value) -> (usize, usize) {
         .and_then(|q| q.get("weight_block_size"))
         .and_then(Value::as_array)
     {
-        if arr.len() == 2 {
-            if let (Some(r), Some(c)) = (arr[0].as_u64(), arr[1].as_u64()) {
+        if let [r, c] = arr.as_slice() {
+            if let (Some(r), Some(c)) = (r.as_u64(), c.as_u64()) {
                 return (r as usize, c as usize);
             }
         }
     }
     (128, 128)
+}
+
+pub(crate) fn read_config_json(hf_dir: &Path) -> Result<Value, HfError> {
+    let cfg_path = hf_dir.join("config.json");
+    if !cfg_path.is_file() {
+        return Err(HfError::MissingAsset(format!(
+            "missing config.json in {}",
+            hf_dir.display()
+        )));
+    }
+    Ok(serde_json::from_str(&fs::read_to_string(&cfg_path)?)?)
 }
 
 pub(crate) fn req_u32(val: &Value, key: &str) -> Result<u32, HfError> {
@@ -331,14 +365,61 @@ pub(crate) fn opt_u32(val: &Value, key: &str) -> Option<u32> {
         .and_then(|v| u32::try_from(v).ok())
 }
 
+pub(crate) fn opt_u32_any(vals: &[&Value], keys: &[&str]) -> Option<u32> {
+    for &k in keys {
+        for &v in vals {
+            if let Some(n) = opt_u32(v, k) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn opt_f32(val: &Value, key: &str) -> Option<f32> {
     opt_f64(val, key).map(|v| v as f32)
+}
+
+pub(crate) fn opt_f32_any(vals: &[&Value], keys: &[&str]) -> Option<f32> {
+    opt_f64_any(vals, keys).map(|v| v as f32)
 }
 
 pub(crate) fn opt_f64(val: &Value, key: &str) -> Option<f64> {
     val.get(key).and_then(Value::as_f64)
 }
 
+pub(crate) fn opt_f64_any(vals: &[&Value], keys: &[&str]) -> Option<f64> {
+    for &k in keys {
+        for &v in vals {
+            if let Some(n) = opt_f64(v, k) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn opt_bool(val: &Value, key: &str) -> Option<bool> {
     val.get(key).and_then(Value::as_bool)
+}
+
+pub(crate) fn parse_partial_rotary_dim(tcfg: &Value, head_dim: u32) -> u32 {
+    let factor = opt_f64(tcfg, "partial_rotary_factor")
+        .or_else(|| {
+            tcfg.get("rope_parameters")
+                .and_then(|r| opt_f64(r, "partial_rotary_factor"))
+        })
+        .unwrap_or(0.25);
+    (f64::from(head_dim) * factor).round_ties_even() as u32
+}
+
+pub(crate) fn parse_rope_theta(tcfg: &Value, extra_first: Option<&Value>, default: f32) -> f32 {
+    extra_first
+        .and_then(|v| opt_f64(v, "rope_theta"))
+        .or_else(|| {
+            tcfg.get("rope_parameters")
+                .and_then(|r| opt_f64(r, "rope_theta"))
+        })
+        .or_else(|| opt_f64(tcfg, "rope_theta"))
+        .map_or(default, |v| v as f32)
 }

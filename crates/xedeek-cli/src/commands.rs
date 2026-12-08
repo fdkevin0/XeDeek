@@ -223,6 +223,19 @@ pub async fn cmd_status(json: bool, xdg: &XdgPaths) -> Result<()> {
     }
 }
 
+fn build_model_row(id: String, active: bool, spec: &ModelSpec, models_dir: &Path) -> ModelListRow {
+    let resolved = spec.resolve_paths(models_dir);
+    let (size_gib, arch) = inspect_hf_dir_meta(&resolved);
+    ModelListRow {
+        id,
+        active,
+        model_path: resolved.model.display().to_string(),
+        size_gib,
+        arch,
+        max_ctx: resolved.max_ctx,
+    }
+}
+
 /// Executes `xedeek ls` (alias `models`).
 #[expect(
     clippy::print_stdout,
@@ -238,35 +251,13 @@ pub async fn cmd_ls(json: bool, xdg: &XdgPaths) -> Result<()> {
     let rows: Vec<ModelListRow> = if let Ok(resp) = client.models().await {
         resp.models
             .into_iter()
-            .map(|entry| {
-                let resolved = entry.spec.resolve_paths(&models_dir);
-                let (size_gib, arch) = inspect_hf_dir_meta(&resolved);
-                ModelListRow {
-                    id: entry.id,
-                    active: entry.active,
-                    model_path: resolved.model.display().to_string(),
-                    size_gib,
-                    arch,
-                    max_ctx: resolved.max_ctx,
-                }
-            })
+            .map(|e| build_model_row(e.id, e.active, &e.spec, &models_dir))
             .collect()
     } else {
         let reg = ModelRegistry::load_or_empty(xdg.models_registry_path())
             .context("failed to read offline models.json")?;
         reg.iter()
-            .map(|(id, spec)| {
-                let resolved = spec.resolve_paths(&models_dir);
-                let (size_gib, arch) = inspect_hf_dir_meta(&resolved);
-                ModelListRow {
-                    id: id.to_owned(),
-                    active: false,
-                    model_path: resolved.model.display().to_string(),
-                    size_gib,
-                    arch,
-                    max_ctx: resolved.max_ctx,
-                }
-            })
+            .map(|(id, spec)| build_model_row(id.to_owned(), false, spec, &models_dir))
             .collect()
     };
 
@@ -632,17 +623,15 @@ pub async fn cmd_bench_serve(args: &BenchServeArgs, json: bool) -> Result<()> {
     if !args.timeout.is_finite() || args.timeout <= 0.0 {
         bail!("--timeout must be a finite positive number of seconds");
     }
-    if args.isl == 0 {
-        bail!("--isl must be >= 1");
-    }
-    if args.osl == 0 {
-        bail!("--osl must be >= 1");
-    }
-    if args.prompts == 0 {
-        bail!("--prompts must be >= 1");
-    }
-    if args.multi_turn == 0 {
-        bail!("--multi-turn must be >= 1");
+    for (flag, val) in [
+        ("--isl", args.isl),
+        ("--osl", args.osl),
+        ("--prompts", args.prompts),
+        ("--multi-turn", args.multi_turn),
+    ] {
+        if val == 0 {
+            bail!("{flag} must be >= 1");
+        }
     }
 
     let client = OpenAiQualifyClient::new(

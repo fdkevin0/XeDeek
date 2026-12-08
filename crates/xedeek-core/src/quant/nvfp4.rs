@@ -14,76 +14,34 @@
 //! - Each group `g` (`16` K-elements × `16` N-rows) maps 1-to-1 to a single Intel Xe XMX DPAS
 //!   `K=16` step, and every `E2M1 × FP8_E4M3FN` product is 0-ULP exact in IEEE-754 binary16.
 
-use crate::quant::f16_bits_to_f32;
+use crate::quant::{
+    check_len_eq, dequantize_unpack_fp4, impl_fp4_spec, inv_pos, ref_gemm_f16_x_f32_w, slice_amax,
+    tile_fp4_row, validate_tiled_shape, E2M1_LUT,
+};
 use crate::CoreError;
 
 /// Exact 16-entry `E2M1` floating-point nibble lookup table (`bit 3 = sign`, `2..1 = exp`, `0 = mant`).
-pub const NVFP4_E2M1_LUT: [f32; 16] = [
-    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
-];
+pub const NVFP4_E2M1_LUT: [f32; 16] = E2M1_LUT;
 
 /// Layout constants and index math for `NVFP4_G16`.
 pub struct Nvfp4G16Spec;
 
 impl Nvfp4G16Spec {
-    /// Number of `K` elements sharing a single `FP8_E4M3FN` block scale (`16`).
+    /// Number of `K` elements sharing a single FP8 scale (`16`).
     pub const GROUP_SIZE: usize = 16;
-    /// Tiled `K` block width (`64` = 4 groups of 16 -> `512 B` weights + `64 B` scales per tile).
+    /// Tiled `K` block width (`64`).
     pub const K_BLOCK: usize = 64;
-    /// Number of `FP8_E4M3FN` groups per `K_BLOCK` (`4`).
-    pub const GROUPS_PER_KBLOCK: usize = Self::K_BLOCK / Self::GROUP_SIZE;
-    /// Number of 4-bit E2M1 weights packed into each `u32` (`8`).
+    /// Number of 4-bit nibbles packed into each `u32` (`8`).
     pub const PACK_PER_U32: usize = 8;
-    /// Number of `u32` sub-blocks per NVFP4 group of 16 (`2`).
-    pub const SUBS_PER_GROUP: usize = Self::GROUP_SIZE / Self::PACK_PER_U32;
-    /// Number of `u32` sub-blocks per `K_BLOCK` (`8`).
-    pub const SUBS_PER_KBLOCK: usize = Self::K_BLOCK / Self::PACK_PER_U32;
     /// Output-channel tile width (`16` rows).
     pub const TILE_N: usize = 16;
     /// Maximum finite magnitude representable in E2M1 (`6.0`).
     pub const MAX_E2M1: f32 = 6.0;
     /// Maximum finite magnitude representable in OCP FP8 E4M3FN (`448.0`).
     pub const MAX_FP8_E4M3: f32 = 448.0;
-
-    /// Total `u32` elements in the packed `qweight` buffer for an `[n, k]` matrix.
-    #[must_use]
-    pub const fn qweight_u32_count(n: usize, k: usize) -> usize {
-        n * k / Self::PACK_PER_U32
-    }
-
-    /// Total `u8` (`FP8_E4M3FN`) scale bytes for an `[n, k]` matrix.
-    #[must_use]
-    pub const fn scale_u8_count(n: usize, k: usize) -> usize {
-        n * (k / Self::GROUP_SIZE)
-    }
-
-    /// Combined byte size of `qweight` (`4.0 bpp`) and `scales` (`0.5 bpp`) = `4.50 bpp`.
-    #[must_use]
-    pub const fn total_weight_bytes(n: usize, k: usize) -> usize {
-        Self::qweight_u32_count(n, k) * core::mem::size_of::<u32>() + Self::scale_u8_count(n, k)
-    }
-
-    /// Linear `u32` index into `qweight` for `(n, k_blk64, k_sub)` (`k_sub in 0..8`).
-    #[must_use]
-    pub const fn qweight_index(
-        n: usize,
-        k_blk64: usize,
-        k_sub: usize,
-        num_k_blocks: usize,
-    ) -> usize {
-        let n_tile = n / Self::TILE_N;
-        let n_in = n % Self::TILE_N;
-        ((n_tile * num_k_blocks + k_blk64) * Self::SUBS_PER_KBLOCK + k_sub) * Self::TILE_N + n_in
-    }
-
-    /// Linear `u8` index into `scales` for `(n, k_blk64, g)` (`g in 0..4`).
-    #[must_use]
-    pub const fn scale_index(n: usize, k_blk64: usize, g: usize, num_k_blocks: usize) -> usize {
-        let n_tile = n / Self::TILE_N;
-        let n_in = n % Self::TILE_N;
-        ((n_tile * num_k_blocks + k_blk64) * Self::GROUPS_PER_KBLOCK + g) * Self::TILE_N + n_in
-    }
 }
+
+impl_fp4_spec!(Nvfp4G16Spec);
 
 /// Validates that `n > 0`, `k > 0`, `n % 16 == 0`, and `k % 64 == 0`.
 ///
@@ -91,16 +49,13 @@ impl Nvfp4G16Spec {
 ///
 /// Returns [`CoreError::InvalidShape`] if any condition fails.
 pub fn validate_nvfp4_shape(n: usize, k: usize) -> Result<(), CoreError> {
-    if n == 0
-        || k == 0
-        || !n.is_multiple_of(Nvfp4G16Spec::TILE_N)
-        || !k.is_multiple_of(Nvfp4G16Spec::K_BLOCK)
-    {
-        return Err(CoreError::InvalidShape(
-            "NVFP4_G16 requires N % 16 == 0, K % 64 == 0, and N,K > 0",
-        ));
-    }
-    Ok(())
+    validate_tiled_shape(
+        n,
+        k,
+        Nvfp4G16Spec::TILE_N,
+        Nvfp4G16Spec::K_BLOCK,
+        "NVFP4_G16 requires N % 16 == 0, K % 64 == 0, and N,K > 0",
+    )
 }
 
 /// Decodes a single 4-bit `E2M1` nibble (low 4 bits of `nib`) to exact `f32`.
@@ -140,8 +95,7 @@ pub fn encode_f32_to_fp8_e4m3(val: f32) -> u8 {
     let mut best_code = 0u8;
     let mut best_err = mag;
     for code in 1u8..=0x7Eu8 {
-        let cand = decode_fp8_e4m3_to_f32(code);
-        let err = (mag - cand).abs();
+        let err = (mag - decode_fp8_e4m3_to_f32(code)).abs();
         if err < best_err {
             best_err = err;
             best_code = code;
@@ -156,29 +110,13 @@ pub fn encode_f32_to_e2m1_nibble(val: f32) -> u8 {
     if !val.is_finite() || val == 0.0 {
         return 0;
     }
-    let sign = u8::from(val.is_sign_negative()) << 3;
+    const THRESHOLDS: [f32; 7] = [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0];
     let mag = val.abs();
-    let code = if mag < 0.25 {
-        0u8
-    } else if mag < 0.75 {
-        1u8
-    } else if mag < 1.25 {
-        2u8
-    } else if mag < 1.75 {
-        3u8
-    } else if mag < 2.5 {
-        4u8
-    } else if mag < 3.5 {
-        5u8
-    } else if mag < 5.0 {
-        6u8
-    } else {
-        7u8
-    };
+    let code = THRESHOLDS.partition_point(|&t| mag >= t) as u8;
     if code == 0 {
         0
     } else {
-        sign | code
+        (u8::from(val.is_sign_negative()) << 3) | code
     }
 }
 
@@ -197,22 +135,9 @@ pub fn repack_row_major_nvfp4_g16(
     k: usize,
 ) -> Result<(Vec<u32>, Vec<u8>), CoreError> {
     validate_nvfp4_shape(n, k)?;
-    let exp_w = n * (k / 2);
-    if raw_weights_u8.len() != exp_w {
-        return Err(CoreError::BufferLengthMismatch {
-            what: "raw_weights_u8",
-            expected: exp_w,
-            actual: raw_weights_u8.len(),
-        });
-    }
     let exp_s = Nvfp4G16Spec::scale_u8_count(n, k);
-    if raw_scales_fp8.len() != exp_s {
-        return Err(CoreError::BufferLengthMismatch {
-            what: "raw_scales_fp8",
-            expected: exp_s,
-            actual: raw_scales_fp8.len(),
-        });
-    }
+    check_len_eq("raw_weights_u8", raw_weights_u8.len(), n * (k / 2))?;
+    check_len_eq("raw_scales_fp8", raw_scales_fp8.len(), exp_s)?;
 
     let num_k_blocks = k / Nvfp4G16Spec::K_BLOCK;
     let row_w_bytes = k / 2;
@@ -222,24 +147,14 @@ pub fn repack_row_major_nvfp4_g16(
     let mut scales = vec![0u8; exp_s];
 
     for row in 0..n {
-        let w_row = &raw_weights_u8[row * row_w_bytes..(row + 1) * row_w_bytes];
-        let s_row = &raw_scales_fp8[row * row_s_bytes..(row + 1) * row_s_bytes];
-        for kb in 0..num_k_blocks {
-            for sub in 0..Nvfp4G16Spec::SUBS_PER_KBLOCK {
-                let off = (kb * Nvfp4G16Spec::SUBS_PER_KBLOCK + sub) * 4;
-                let word = u32::from_le_bytes([
-                    w_row[off],
-                    w_row[off + 1],
-                    w_row[off + 2],
-                    w_row[off + 3],
-                ]);
-                qweight[Nvfp4G16Spec::qweight_index(row, kb, sub, num_k_blocks)] = word;
-            }
-            for g in 0..Nvfp4G16Spec::GROUPS_PER_KBLOCK {
-                scales[Nvfp4G16Spec::scale_index(row, kb, g, num_k_blocks)] =
-                    s_row[kb * Nvfp4G16Spec::GROUPS_PER_KBLOCK + g];
-            }
-        }
+        tile_fp4_row(
+            &raw_weights_u8[row * row_w_bytes..(row + 1) * row_w_bytes],
+            &raw_scales_fp8[row * row_s_bytes..(row + 1) * row_s_bytes],
+            row,
+            num_k_blocks,
+            Nvfp4G16Spec::GROUPS_PER_KBLOCK,
+            (&mut qweight, &mut scales),
+        );
     }
 
     Ok((qweight, scales))
@@ -262,20 +177,10 @@ pub fn interleave_nvfp4_gate_up(
     validate_nvfp4_shape(inter, hidden)?;
     let exp_qw = Nvfp4G16Spec::qweight_u32_count(inter, hidden);
     let exp_sc = Nvfp4G16Spec::scale_u8_count(inter, hidden);
-    for (what, actual, expected) in [
-        ("gate_qw", gate_qw.len(), exp_qw),
-        ("up_qw", up_qw.len(), exp_qw),
-        ("gate_sc", gate_sc.len(), exp_sc),
-        ("up_sc", up_sc.len(), exp_sc),
-    ] {
-        if actual != expected {
-            return Err(CoreError::BufferLengthMismatch {
-                what,
-                expected,
-                actual,
-            });
-        }
-    }
+    check_len_eq("gate_qw", gate_qw.len(), exp_qw)?;
+    check_len_eq("up_qw", up_qw.len(), exp_qw)?;
+    check_len_eq("gate_sc", gate_sc.len(), exp_sc)?;
+    check_len_eq("up_sc", up_sc.len(), exp_sc)?;
 
     let num_tiles = inter / Nvfp4G16Spec::TILE_N;
     let num_k_blocks = hidden / Nvfp4G16Spec::K_BLOCK;
@@ -307,18 +212,9 @@ pub fn quantize_pack_nvfp4_g16(
     k: usize,
 ) -> Result<(Vec<u32>, Vec<u8>, f32), CoreError> {
     validate_nvfp4_shape(n, k)?;
-    let expected = n * k;
-    if src_row_major.len() != expected {
-        return Err(CoreError::BufferLengthMismatch {
-            what: "src_row_major",
-            expected,
-            actual: src_row_major.len(),
-        });
-    }
+    check_len_eq("src_row_major", src_row_major.len(), n * k)?;
 
-    let tensor_amax = src_row_major
-        .iter()
-        .fold(0.0f32, |acc, &v| acc.max(v.abs()));
+    let tensor_amax = slice_amax(src_row_major);
     let global_scale = if tensor_amax > 0.0 {
         tensor_amax / (Nvfp4G16Spec::MAX_FP8_E4M3 * Nvfp4G16Spec::MAX_E2M1)
     } else {
@@ -335,30 +231,24 @@ pub fn quantize_pack_nvfp4_g16(
             for g in 0..Nvfp4G16Spec::GROUPS_PER_KBLOCK {
                 let g_base = kb * Nvfp4G16Spec::K_BLOCK + g * Nvfp4G16Spec::GROUP_SIZE;
                 let grp = &row_slice[g_base..g_base + Nvfp4G16Spec::GROUP_SIZE];
-                let grp_amax = grp.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+                let grp_amax = slice_amax(grp);
                 let raw_scale = if grp_amax > 0.0 {
                     grp_amax / (Nvfp4G16Spec::MAX_E2M1 * global_scale)
                 } else {
                     0.0
                 };
                 let scale_u8 = encode_f32_to_fp8_e4m3(raw_scale);
-                let eff_scale = decode_fp8_e4m3_to_f32(scale_u8) * global_scale;
-                let inv_scale = if eff_scale > 0.0 {
-                    1.0 / eff_scale
-                } else {
-                    0.0
-                };
+                let inv_scale = inv_pos(decode_fp8_e4m3_to_f32(scale_u8) * global_scale);
 
                 scales[Nvfp4G16Spec::scale_index(row, kb, g, num_k_blocks)] = scale_u8;
 
                 for sub_in_g in 0..Nvfp4G16Spec::SUBS_PER_GROUP {
-                    let mut word = 0u32;
-                    for j in 0..Nvfp4G16Spec::PACK_PER_U32 {
+                    let word = (0..Nvfp4G16Spec::PACK_PER_U32).fold(0u32, |w, j| {
                         let nib = encode_f32_to_e2m1_nibble(
                             grp[sub_in_g * Nvfp4G16Spec::PACK_PER_U32 + j] * inv_scale,
                         );
-                        word |= u32::from(nib) << (4 * j);
-                    }
+                        w | (u32::from(nib) << (4 * j))
+                    });
                     let k_sub = g * Nvfp4G16Spec::SUBS_PER_GROUP + sub_in_g;
                     qweight[Nvfp4G16Spec::qweight_index(row, kb, k_sub, num_k_blocks)] = word;
                 }
@@ -382,47 +272,14 @@ pub fn dequantize_unpack_nvfp4_g16(
     k: usize,
 ) -> Result<Vec<f32>, CoreError> {
     validate_nvfp4_shape(n, k)?;
-    let exp_qw = Nvfp4G16Spec::qweight_u32_count(n, k);
-    let exp_sc = Nvfp4G16Spec::scale_u8_count(n, k);
-    if qweight.len() != exp_qw {
-        return Err(CoreError::BufferLengthMismatch {
-            what: "qweight",
-            expected: exp_qw,
-            actual: qweight.len(),
-        });
-    }
-    if scales.len() != exp_sc {
-        return Err(CoreError::BufferLengthMismatch {
-            what: "scales",
-            expected: exp_sc,
-            actual: scales.len(),
-        });
-    }
-
-    let num_k_blocks = k / Nvfp4G16Spec::K_BLOCK;
-    let mut dst = vec![0.0f32; n * k];
-    for row in 0..n {
-        let out_row = &mut dst[row * k..(row + 1) * k];
-        for kb in 0..num_k_blocks {
-            for g in 0..Nvfp4G16Spec::GROUPS_PER_KBLOCK {
-                let fp8_s = decode_fp8_e4m3_to_f32(
-                    scales[Nvfp4G16Spec::scale_index(row, kb, g, num_k_blocks)],
-                );
-                for sub_in_g in 0..Nvfp4G16Spec::SUBS_PER_GROUP {
-                    let k_sub = g * Nvfp4G16Spec::SUBS_PER_GROUP + sub_in_g;
-                    let word = qweight[Nvfp4G16Spec::qweight_index(row, kb, k_sub, num_k_blocks)];
-                    let base = kb * Nvfp4G16Spec::K_BLOCK
-                        + g * Nvfp4G16Spec::GROUP_SIZE
-                        + sub_in_g * Nvfp4G16Spec::PACK_PER_U32;
-                    for j in 0..Nvfp4G16Spec::PACK_PER_U32 {
-                        let nib = ((word >> (4 * j)) & 0x0F) as u8;
-                        out_row[base + j] = (decode_e2m1_nibble(nib) * fp8_s) * global_scale;
-                    }
-                }
-            }
-        }
-    }
-    Ok(dst)
+    dequantize_unpack_fp4(
+        qweight,
+        scales,
+        (n, k, Nvfp4G16Spec::GROUP_SIZE),
+        ("qweight", "scales"),
+        decode_fp8_e4m3_to_f32,
+        |e2m1, s| (e2m1 * s) * global_scale,
+    )
 }
 
 /// Exact CPU FP32 reference GEMM `Y[m, n] = X_f16[m, k] * W_nvfp4^T`.
@@ -442,27 +299,9 @@ pub fn ref_gemm_nvfp4_g16(
     if m == 0 {
         return Err(CoreError::InvalidShape("ref_gemm_nvfp4_g16 requires M > 0"));
     }
-    if x_f16.len() != m * k {
-        return Err(CoreError::BufferLengthMismatch {
-            what: "x_f16",
-            expected: m * k,
-            actual: x_f16.len(),
-        });
-    }
+    check_len_eq("x_f16", x_f16.len(), m * k)?;
     let w_f32 = dequantize_unpack_nvfp4_g16(qweight, scales, global_scale, n, k)?;
-    let mut y = vec![0.0f32; m * n];
-    for row in 0..m {
-        let x_row = &x_f16[row * k..(row + 1) * k];
-        for col in 0..n {
-            let w_row = &w_f32[col * k..(col + 1) * k];
-            let mut acc = 0.0f64;
-            for idx in 0..k {
-                acc += f64::from(f16_bits_to_f32(x_row[idx])) * f64::from(w_row[idx]);
-            }
-            y[row * n + col] = acc as f32;
-        }
-    }
-    Ok(y)
+    Ok(ref_gemm_f16_x_f32_w(x_f16, &w_f32, m, n, k))
 }
 
 #[cfg(test)]
@@ -477,7 +316,6 @@ mod tests {
         assert_eq!(decode_e2m1_nibble(0x7), 6.0);
         assert_eq!(decode_e2m1_nibble(0xF), -6.0);
 
-        // Subnormal, normal, max, and NaN FP8 E4M3FN checks.
         assert_eq!(decode_fp8_e4m3_to_f32(0x00), 0.0);
         assert_eq!(decode_fp8_e4m3_to_f32(0x01), 1.0 / 512.0);
         assert_eq!(decode_fp8_e4m3_to_f32(0x07), 7.0 / 512.0);
@@ -495,16 +333,13 @@ mod tests {
 
     #[test]
     fn lossless_row_major_repack_unpack_and_ref_gemm_match() {
-        let n = 32usize;
-        let k = 128usize;
+        let (n, k, gs) = (32usize, 128usize, 0.000_104_631_7_f32);
         let raw_w: Vec<u8> = (0..(n * k / 2))
             .map(|i| (((i * 7 + 3) & 0xF) as u8) | ((((i * 11 + 5) & 0xF) as u8) << 4))
             .collect();
-        // Include subnormal (1..7) and normal FP8 E4M3 scales.
         let raw_s: Vec<u8> = (0..(n * k / 16))
             .map(|i| ((i * 13 + 1) % 126) as u8 + 1)
             .collect();
-        let gs = 0.000_104_631_7_f32;
 
         let (qw, sc) = repack_row_major_nvfp4_g16(&raw_w, &raw_s, n, k).expect("repack");
         assert_eq!(qw.len(), Nvfp4G16Spec::qweight_u32_count(n, k));
@@ -512,7 +347,6 @@ mod tests {
         assert_eq!(Nvfp4G16Spec::total_weight_bytes(n, k), n * k * 9 / 16);
 
         let unpacked = dequantize_unpack_nvfp4_g16(&qw, &sc, gs, n, k).expect("unpack");
-        // Spot-check row 0 col 0, row 0 col 1, row 17 col 65 against direct row-major formula.
         let w00 = decode_e2m1_nibble(raw_w[0] & 0xF) * decode_fp8_e4m3_to_f32(raw_s[0]) * gs;
         let w01 = decode_e2m1_nibble(raw_w[0] >> 4) * decode_fp8_e4m3_to_f32(raw_s[0]) * gs;
         let r17_b = raw_w[17 * (k / 2) + 32];
@@ -532,8 +366,7 @@ mod tests {
 
     #[test]
     fn interleave_gate_up_and_quantize_roundtrip() {
-        let inter = 32usize;
-        let hidden = 128usize;
+        let (inter, hidden) = (32usize, 128usize);
         let g_src: Vec<f32> = (0..(inter * hidden))
             .map(|i| ((i * 17 % 97) as f32 - 48.0) * 0.01)
             .collect();
@@ -541,7 +374,7 @@ mod tests {
             .map(|i| ((i * 23 % 89) as f32 - 44.0) * 0.01)
             .collect();
         let (g_qw, g_sc, g_gs) = quantize_pack_nvfp4_g16(&g_src, inter, hidden).expect("q gate");
-        let (u_qw, u_sc, _u_gs) = quantize_pack_nvfp4_g16(&u_src, inter, hidden).expect("q up");
+        let (u_qw, u_sc, _) = quantize_pack_nvfp4_g16(&u_src, inter, hidden).expect("q up");
         assert!(g_gs > 0.0 && g_gs.is_finite());
 
         let (gu_qw, gu_sc) = interleave_nvfp4_gate_up(&g_qw, &g_sc, &u_qw, &u_sc, inter, hidden)

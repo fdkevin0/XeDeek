@@ -1,13 +1,12 @@
 //! VRAM calibration record persistence and device/driver fingerprint matching.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::ErrorKind;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{write_atomic, CoreError};
+use crate::util::{ensure_valid, impl_btree_store, save_json_atomic};
+use crate::CoreError;
 
 /// Persisted VRAM headroom calibration record stored in [`CalibrationStore`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -87,18 +86,18 @@ pub fn lookup_vram_calibration(
     let Some(r) = rec.filter(|r| r.is_valid()) else {
         return VramCalibrationLookupResult::default();
     };
-    if r.matches(cur_device, cur_driver) {
-        VramCalibrationLookupResult {
-            status: VramCalibrationLookupStatus::Matched,
-            safe_cap_bytes: (r.safe_cap_mb as u64).saturating_mul(1024 * 1024),
-            record: r.clone(),
-        }
+    let (status, safe_cap_bytes) = if r.matches(cur_device, cur_driver) {
+        (
+            VramCalibrationLookupStatus::Matched,
+            (r.safe_cap_mb as u64).saturating_mul(1024 * 1024),
+        )
     } else {
-        VramCalibrationLookupResult {
-            status: VramCalibrationLookupStatus::Mismatched,
-            safe_cap_bytes: 0,
-            record: r.clone(),
-        }
+        (VramCalibrationLookupStatus::Mismatched, 0)
+    };
+    VramCalibrationLookupResult {
+        status,
+        safe_cap_bytes,
+        record: r.clone(),
     }
 }
 
@@ -117,62 +116,19 @@ pub struct CalibrationStore {
     records: BTreeMap<(String, String), VramCalibrationRecord>,
 }
 
+impl_btree_store!(CalibrationStore, records, "CalibrationStore");
+
 impl CalibrationStore {
-    /// Creates an empty [`CalibrationStore`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Loads and validates a [`CalibrationStore`] from `path`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::Io`], [`CoreError::Json`], or [`CoreError::Validation`] if any
-    /// persisted record is invalid.
-    pub fn load(path: impl AsRef<Path>) -> Result<Self, CoreError> {
-        let path = path.as_ref();
-        let text = fs::read_to_string(path).map_err(|source| CoreError::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
-        Self::from_json_str(&text)
-    }
-
-    /// Loads `path`, returning an empty store when the file does not exist.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::Io`] (for errors other than `NotFound`), [`CoreError::Json`], or
-    /// [`CoreError::Validation`].
-    pub fn load_or_empty(path: impl AsRef<Path>) -> Result<Self, CoreError> {
-        let path = path.as_ref();
-        match fs::read_to_string(path) {
-            Ok(text) => Self::from_json_str(&text),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(Self::new()),
-            Err(source) => Err(CoreError::Io {
-                path: path.display().to_string(),
-                source,
-            }),
-        }
-    }
-
     /// Atomically writes this store as pretty-printed JSON to `path`.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::Json`] or [`CoreError::Io`].
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), CoreError> {
-        let path = path.as_ref();
         let file = CalibrationStoreFile {
             records: self.records.values().cloned().collect(),
         };
-        let mut formatted = serde_json::to_string_pretty(&file)?;
-        formatted.push('\n');
-        write_atomic(path, formatted.as_bytes()).map_err(|source| CoreError::Io {
-            path: path.display().to_string(),
-            source,
-        })
+        save_json_atomic(path.as_ref(), &file)
     }
 
     /// Inserts or replaces a validated [`VramCalibrationRecord`] keyed by `(device, driver)`.
@@ -181,11 +137,10 @@ impl CalibrationStore {
     ///
     /// Returns [`CoreError::Validation`] if `record.is_valid()` is `false`.
     pub fn upsert(&mut self, record: VramCalibrationRecord) -> Result<(), CoreError> {
-        if !record.is_valid() {
-            return Err(CoreError::Validation(
-                "calibration record requires non-empty device, driver, and safe_cap_mb > 0".into(),
-            ));
-        }
+        ensure_valid(
+            record.is_valid(),
+            "calibration record requires non-empty device, driver, and safe_cap_mb > 0",
+        )?;
         let key = (record.device.clone(), record.driver.clone());
         self.records.insert(key, record);
         Ok(())
@@ -215,18 +170,6 @@ impl CalibrationStore {
     /// Removes the record for `(device, driver)`, returning it if present.
     pub fn remove(&mut self, device: &str, driver: &str) -> Option<VramCalibrationRecord> {
         self.records.remove(&(device.to_owned(), driver.to_owned()))
-    }
-
-    /// Number of stored calibration records.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.records.len()
-    }
-
-    /// Returns `true` when no calibration records are stored.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
     }
 
     /// Iterates over stored records ordered by `(device, driver)`.
@@ -297,7 +240,6 @@ mod tests {
     #[test]
     fn calibration_store_rejects_invalid_records_and_supports_overwrite_and_remove() {
         let mut store = CalibrationStore::new();
-
         assert!(store.upsert(sample_record("", "1.0", 1024)).is_err());
         assert!(store.upsert(sample_record("Arc A770", "", 1024)).is_err());
         assert!(store.upsert(sample_record("Arc A770", "1.0", 0)).is_err());
@@ -310,9 +252,7 @@ mod tests {
             .unwrap();
         assert_eq!(store.len(), 1);
         assert_eq!(store.get("Arc A770", "1.0").unwrap().safe_cap_mb, 15400);
-
-        let removed = store.remove("Arc A770", "1.0");
-        assert_eq!(removed.unwrap().safe_cap_mb, 15400);
+        assert_eq!(store.remove("Arc A770", "1.0").unwrap().safe_cap_mb, 15400);
         assert!(store.is_empty());
     }
 }

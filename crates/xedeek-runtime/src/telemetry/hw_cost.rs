@@ -121,6 +121,7 @@ impl HardwareCostMetrics {
         } else {
             0.0
         };
+        let pt = |v: f64, dp: i32| round_metric(v * inv_tok, dp);
         let opt = |v: f64, dp: i32| {
             if v.is_finite() && v >= 0.0 {
                 json!(round_metric(v, dp))
@@ -150,15 +151,15 @@ impl HardwareCostMetrics {
             "eplb_hits_before_eviction": opt(self.eplb_hits_before_eviction, 2),
             "spin_wait_fallback_rate": opt(self.spin_wait_fallback_rate, 4),
             "per_token": {
-                "nvme_read_bytes": round_metric((self.nvme_read_bytes as f64) * inv_tok, 1),
-                "nvme_write_bytes": round_metric((self.nvme_write_bytes as f64) * inv_tok, 1),
-                "ddr5_read_bytes": round_metric((self.ddr5_read_bytes as f64) * inv_tok, 1),
-                "pcie_h2d_bytes": round_metric((self.pcie_h2d_bytes as f64) * inv_tok, 1),
-                "pcie_d2h_bytes": round_metric((self.pcie_d2h_bytes as f64) * inv_tok, 1),
-                "vram_read_bytes": round_metric((self.vram_read_bytes as f64) * inv_tok, 1),
-                "gpu_joules": round_metric(self.gpu_joules * inv_tok, 5),
-                "cpu_utime_ms": round_metric(self.cpu_utime_ms * inv_tok, 3),
-                "cpu_stime_ms": round_metric(self.cpu_stime_ms * inv_tok, 3),
+                "nvme_read_bytes": pt(self.nvme_read_bytes as f64, 1),
+                "nvme_write_bytes": pt(self.nvme_write_bytes as f64, 1),
+                "ddr5_read_bytes": pt(self.ddr5_read_bytes as f64, 1),
+                "pcie_h2d_bytes": pt(self.pcie_h2d_bytes as f64, 1),
+                "pcie_d2h_bytes": pt(self.pcie_d2h_bytes as f64, 1),
+                "vram_read_bytes": pt(self.vram_read_bytes as f64, 1),
+                "gpu_joules": pt(self.gpu_joules, 5),
+                "cpu_utime_ms": pt(self.cpu_utime_ms, 3),
+                "cpu_stime_ms": pt(self.cpu_stime_ms, 3),
             }
         })
     }

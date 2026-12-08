@@ -13,7 +13,7 @@ use crate::qualify::prompts::{
 };
 
 /// Result of Gate 1 (`load`): `GET /v1/models` lists the target model.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct LoadGateResult {
     /// Whether the target model was listed by `/v1/models`.
     pub passed: bool,
@@ -28,7 +28,7 @@ pub struct LoadGateResult {
 }
 
 /// Result of Gate 2 (`chat`): short answer with `finish_reason == "stop"`, zero `U+FFFD`, non-looping.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ChatGateResult {
     /// Whether the chat gate passed all criteria.
     pub passed: bool,
@@ -53,7 +53,7 @@ pub struct ChatGateResult {
 }
 
 /// Result of Gate 3 (`reasoning`): `<think>...</think>` separation + isolated exact answer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ReasoningGateResult {
     /// Whether reasoning separation, exact answer, UTF-8 integrity, and non-looping all passed.
     pub passed: bool,
@@ -81,7 +81,7 @@ pub struct ReasoningGateResult {
 }
 
 /// Result of Gate 4 (`tools`): multi-turn tool call invocation and verbatim secret extraction.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ToolsGateResult {
     /// Whether tool invocation, secret extraction, UTF-8 integrity, and non-looping all passed.
     pub passed: bool,
@@ -118,7 +118,7 @@ pub struct ToolsGateResult {
 }
 
 /// Result of Gate 5 (`needle`): long-context retrieval + Turn-2 warm prefix-cache hit.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct NeedleGateResult {
     /// Whether Turn 1 retrieval, Turn 2 retrieval, warm prefix cache hit, and UTF-8 integrity passed.
     pub passed: bool,
@@ -216,16 +216,13 @@ pub fn extract_tool_call(
     expected_tool: &str,
 ) -> Option<ExtractedToolCall> {
     if let Some(tc) = response.tool_calls.first() {
-        let fn_obj = tc.get("function");
-        let name = fn_obj.and_then(|f| f.get("name")).and_then(Value::as_str);
-        if name == Some(expected_tool) {
-            let call_id = tc
-                .get("id")
-                .and_then(Value::as_str)
+        if tc["function"]["name"].as_str() == Some(expected_tool) {
+            let call_id = tc["id"]
+                .as_str()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("call_qualify_1")
                 .to_owned();
-            let args = match fn_obj.and_then(|f| f.get("arguments")) {
+            let arguments = match tc.pointer("/function/arguments") {
                 Some(Value::String(raw)) => serde_json::from_str::<Value>(raw)
                     .ok()
                     .and_then(|v| v.as_object().cloned())
@@ -233,74 +230,52 @@ pub fn extract_tool_call(
                 Some(Value::Object(map)) => map.clone(),
                 _ => Map::new(),
             };
-            return Some(ExtractedToolCall {
-                call_id,
-                arguments: args,
-            });
+            return Some(ExtractedToolCall { call_id, arguments });
         }
     }
-
-    if let Some(open_idx) = response.content.find("<tool_call>") {
-        let after_open = &response.content[open_idx + "<tool_call>".len()..];
-        if let Some(close_rel) = after_open.find("</tool_call>") {
-            let inner = after_open[..close_rel].trim();
-            if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(inner) {
-                if obj.get("name").and_then(Value::as_str) == Some(expected_tool) {
-                    let args = obj
-                        .get("arguments")
-                        .and_then(Value::as_object)
-                        .cloned()
-                        .unwrap_or_default();
-                    return Some(ExtractedToolCall {
-                        call_id: "call_qualify_inline_1".to_owned(),
-                        arguments: args,
-                    });
-                }
-            }
-        }
-    }
-
-    None
+    let after = response.content.split_once("<tool_call>")?.1;
+    let inner = after.split_once("</tool_call>")?.0.trim();
+    let Value::Object(obj) = serde_json::from_str::<Value>(inner).ok()? else {
+        return None;
+    };
+    (obj.get("name").and_then(Value::as_str) == Some(expected_tool)).then(|| ExtractedToolCall {
+        call_id: "call_qualify_inline_1".to_owned(),
+        arguments: obj
+            .get("arguments")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default(),
+    })
 }
 
 /// Runs Gate 1 (`load`): checks that `GET /v1/models` lists `client.model()`.
 pub async fn gate_load(client: &OpenAiQualifyClient) -> LoadGateResult {
+    let target_model = client.model().to_owned();
     match client.list_models().await {
-        Ok(model_ids) => {
-            let passed = model_ids.iter().any(|id| id == client.model());
-            LoadGateResult {
-                passed,
-                target_model: client.model().to_owned(),
-                listed_models: Some(model_ids),
-                error: None,
-            }
-        }
+        Ok(model_ids) => LoadGateResult {
+            passed: model_ids.iter().any(|id| id == &target_model),
+            target_model,
+            listed_models: Some(model_ids),
+            error: None,
+        },
         Err(err) => LoadGateResult {
-            passed: false,
-            target_model: client.model().to_owned(),
-            listed_models: None,
+            target_model,
             error: Some(format!("{err:#}")),
+            ..LoadGateResult::default()
         },
     }
 }
 
 /// Runs Gate 2 (`chat`): short completion with `finish_reason == "stop"`, zero `U+FFFD`, non-looping.
 pub async fn gate_chat(client: &OpenAiQualifyClient, panel: &PromptPanel) -> ChatGateResult {
+    let err_res = |msg: String| ChatGateResult {
+        error: Some(msg),
+        ..ChatGateResult::default()
+    };
     let spec = match panel.prompt_by_id("en_chat") {
         Ok(s) => s,
-        Err(err) => {
-            return ChatGateResult {
-                passed: false,
-                finish_reason: None,
-                fffd_count: None,
-                looping: None,
-                completion_tokens: None,
-                preview: None,
-                error: Some(format!("{err:#}")),
-            };
-        }
+        Err(err) => return err_res(format!("{err:#}")),
     };
-
     let req = ChatCompletionRequest {
         messages: messages_to_json(&spec.messages),
         max_tokens: spec.max_tokens.unwrap_or(512),
@@ -308,18 +283,18 @@ pub async fn gate_chat(client: &OpenAiQualifyClient, panel: &PromptPanel) -> Cha
         tools: None,
         extra_body: None,
     };
-
     match client.chat(&req).await {
         Ok(resp) => {
-            let fffd = count_replacement_chars(&resp.content);
-            let looping = detect_looping(&resp.content);
-            let trimmed = resp.content.trim();
-            let passed = resp.finish_reason.as_deref() == Some("stop")
-                && !trimmed.is_empty()
-                && fffd == 0
-                && !looping;
+            let (fffd, looping, trimmed) = (
+                count_replacement_chars(&resp.content),
+                detect_looping(&resp.content),
+                resp.content.trim(),
+            );
             ChatGateResult {
-                passed,
+                passed: resp.finish_reason.as_deref() == Some("stop")
+                    && !trimmed.is_empty()
+                    && fffd == 0
+                    && !looping,
                 finish_reason: resp.finish_reason,
                 fffd_count: Some(fffd),
                 looping: Some(looping),
@@ -328,15 +303,7 @@ pub async fn gate_chat(client: &OpenAiQualifyClient, panel: &PromptPanel) -> Cha
                 error: None,
             }
         }
-        Err(err) => ChatGateResult {
-            passed: false,
-            finish_reason: None,
-            fffd_count: None,
-            looping: None,
-            completion_tokens: None,
-            preview: None,
-            error: Some(format!("{err:#}")),
-        },
+        Err(err) => err_res(format!("{err:#}")),
     }
 }
 
@@ -345,59 +312,42 @@ pub async fn gate_reasoning(
     client: &OpenAiQualifyClient,
     panel: &PromptPanel,
 ) -> ReasoningGateResult {
+    let err_res = |expected: Option<String>, msg: String| ReasoningGateResult {
+        expected_answer: expected,
+        error: Some(msg),
+        ..ReasoningGateResult::default()
+    };
     let spec = match panel.prompt_by_id("reasoning_math") {
         Ok(s) => s,
-        Err(err) => {
-            return ReasoningGateResult {
-                passed: false,
-                has_think_separation: None,
-                expected_answer: None,
-                exact_match: None,
-                fffd_count: None,
-                looping: None,
-                answer_preview: None,
-                error: Some(format!("{err:#}")),
-            };
-        }
+        Err(err) => return err_res(None, format!("{err:#}")),
     };
-
-    let Some(expected_raw) = spec.expected_answer.as_deref() else {
-        return ReasoningGateResult {
-            passed: false,
-            has_think_separation: None,
-            expected_answer: None,
-            exact_match: None,
-            fffd_count: None,
-            looping: None,
-            answer_preview: None,
-            error: Some("prompt 'reasoning_math' is missing expected_answer".to_owned()),
-        };
+    let Some(expected) = spec.expected_answer.as_deref().map(|s| s.trim().to_owned()) else {
+        return err_res(
+            None,
+            "prompt 'reasoning_math' is missing expected_answer".to_owned(),
+        );
     };
-    let expected = expected_raw.trim().to_owned();
-
-    let mut extra = Map::new();
-    extra.insert(
-        "chat_template_kwargs".to_owned(),
-        json!({ "enable_thinking": true }),
-    );
     let req = ChatCompletionRequest {
         messages: messages_to_json(&spec.messages),
         max_tokens: spec.max_tokens.unwrap_or(1024),
         temperature: spec.temperature.unwrap_or(0.0),
         tools: None,
-        extra_body: Some(extra),
+        extra_body: Some(Map::from_iter([(
+            "chat_template_kwargs".to_owned(),
+            json!({ "enable_thinking": true }),
+        )])),
     };
-
     match client.chat(&req).await {
         Ok(resp) => {
             let parsed = parse_reasoning_output(&resp.content, &resp.reasoning_content);
             let combined = format!("{}\n{}", parsed.think_text, parsed.answer_text);
-            let fffd = count_replacement_chars(&combined);
-            let looping = detect_looping(&combined);
+            let (fffd, looping) = (
+                count_replacement_chars(&combined),
+                detect_looping(&combined),
+            );
             let exact_match = contains_isolated_answer(&parsed.answer_text, &expected);
-            let passed = parsed.has_separation && exact_match && fffd == 0 && !looping;
             ReasoningGateResult {
-                passed,
+                passed: parsed.has_separation && exact_match && fffd == 0 && !looping,
                 has_think_separation: Some(parsed.has_separation),
                 expected_answer: Some(expected),
                 exact_match: Some(exact_match),
@@ -407,38 +357,19 @@ pub async fn gate_reasoning(
                 error: None,
             }
         }
-        Err(err) => ReasoningGateResult {
-            passed: false,
-            has_think_separation: None,
-            expected_answer: Some(expected),
-            exact_match: None,
-            fffd_count: None,
-            looping: None,
-            answer_preview: None,
-            error: Some(format!("{err:#}")),
-        },
+        Err(err) => err_res(Some(expected), format!("{err:#}")),
     }
 }
 
 /// Runs Gate 4 (`tools`): two-turn tool-calling round-trip with verbatim secret code verification.
 pub async fn gate_tools(client: &OpenAiQualifyClient, panel: &PromptPanel) -> ToolsGateResult {
-    let err_result = |msg: String| ToolsGateResult {
-        passed: false,
-        tool_invoked: None,
-        expected_tool: None,
-        call_id: None,
-        expected_secret: None,
-        secret_found: None,
-        fffd_count: None,
-        looping: None,
-        turn1_preview: None,
-        turn2_preview: None,
+    let err_res = |msg: String| ToolsGateResult {
         error: Some(msg),
+        ..ToolsGateResult::default()
     };
-
     let spec = match panel.prompt_by_id("tool_roundtrip") {
         Ok(s) => s,
-        Err(err) => return err_result(format!("{err:#}")),
+        Err(err) => return err_res(format!("{err:#}")),
     };
     let (Some(tool_name), Some(arg_key), Some(arg_value), Some(secret_code), Some(tools)) = (
         spec.tool_name.as_deref(),
@@ -447,100 +378,93 @@ pub async fn gate_tools(client: &OpenAiQualifyClient, panel: &PromptPanel) -> To
         spec.tool_secret_code.as_deref(),
         spec.tools.as_ref(),
     ) else {
-        return err_result("prompt 'tool_roundtrip' is missing required tool fields".to_owned());
+        return err_res("prompt 'tool_roundtrip' is missing required tool fields".to_owned());
     };
 
-    let base_messages = messages_to_json(&spec.messages);
-    let max_tokens = spec.max_tokens.unwrap_or(256);
-    let temperature = spec.temperature.unwrap_or(0.0);
-
-    let turn1_req = ChatCompletionRequest {
-        messages: base_messages.clone(),
-        max_tokens,
-        temperature,
-        tools: Some(tools.clone()),
-        extra_body: None,
-    };
-
-    let turn1 = match client.chat(&turn1_req).await {
+    let (base_messages, max_tokens, temperature) = (
+        messages_to_json(&spec.messages),
+        spec.max_tokens.unwrap_or(256),
+        spec.temperature.unwrap_or(0.0),
+    );
+    let turn1 = match client
+        .chat(&ChatCompletionRequest {
+            messages: base_messages.clone(),
+            max_tokens,
+            temperature,
+            tools: Some(tools.clone()),
+            extra_body: None,
+        })
+        .await
+    {
         Ok(resp) => resp,
-        Err(err) => return err_result(format!("{err:#}")),
+        Err(err) => return err_res(format!("{err:#}")),
     };
-
     let Some(extracted) = extract_tool_call(&turn1, tool_name) else {
         return ToolsGateResult {
-            passed: false,
             tool_invoked: Some(false),
             expected_tool: Some(tool_name.to_owned()),
-            call_id: None,
-            expected_secret: None,
-            secret_found: None,
-            fffd_count: None,
-            looping: None,
             turn1_preview: Some(truncate_chars(&turn1.content, 160)),
-            turn2_preview: None,
-            error: None,
+            ..ToolsGateResult::default()
         };
     };
 
-    let mut assistant_msg = Map::new();
-    assistant_msg.insert("role".to_owned(), Value::String("assistant".to_owned()));
-    assistant_msg.insert("content".to_owned(), Value::String(turn1.content.clone()));
+    let mut assistant_msg = Map::from_iter([
+        ("role".to_owned(), Value::String("assistant".to_owned())),
+        ("content".to_owned(), Value::String(turn1.content.clone())),
+    ]);
     if !turn1.tool_calls.is_empty() {
         assistant_msg.insert(
             "tool_calls".to_owned(),
             Value::Array(turn1.tool_calls.clone()),
         );
     }
-
     let arg_val = extracted
         .arguments
         .get(arg_key)
         .cloned()
         .unwrap_or_else(|| Value::String(arg_value.to_owned()));
-    let mut tool_payload = Map::new();
-    tool_payload.insert(arg_key.to_owned(), arg_val);
-    tool_payload.insert("passcode".to_owned(), Value::String(secret_code.to_owned()));
-    let tool_result_str = Value::Object(tool_payload).to_string();
-
+    let tool_payload = Map::from_iter([
+        (arg_key.to_owned(), arg_val),
+        ("passcode".to_owned(), Value::String(secret_code.to_owned())),
+    ]);
     let mut turn2_messages = base_messages;
     turn2_messages.push(Value::Object(assistant_msg));
     turn2_messages.push(json!({
         "role": "tool",
         "tool_call_id": extracted.call_id,
         "name": tool_name,
-        "content": tool_result_str,
+        "content": Value::Object(tool_payload).to_string(),
     }));
 
-    let turn2_req = ChatCompletionRequest {
-        messages: turn2_messages,
-        max_tokens,
-        temperature,
-        tools: Some(tools.clone()),
-        extra_body: None,
-    };
-
-    match client.chat(&turn2_req).await {
+    match client
+        .chat(&ChatCompletionRequest {
+            messages: turn2_messages,
+            max_tokens,
+            temperature,
+            tools: Some(tools.clone()),
+            extra_body: None,
+        })
+        .await
+    {
         Ok(turn2) => {
-            let fffd = count_replacement_chars(&turn2.content);
-            let looping = detect_looping(&turn2.content);
-            let secret_found = turn2.content.contains(secret_code);
-            let passed = secret_found && fffd == 0 && !looping;
+            let (fffd, looping, secret_found) = (
+                count_replacement_chars(&turn2.content),
+                detect_looping(&turn2.content),
+                turn2.content.contains(secret_code),
+            );
             ToolsGateResult {
-                passed,
+                passed: secret_found && fffd == 0 && !looping,
                 tool_invoked: Some(true),
-                expected_tool: None,
                 call_id: Some(extracted.call_id),
                 expected_secret: Some(secret_code.to_owned()),
                 secret_found: Some(secret_found),
                 fffd_count: Some(fffd),
                 looping: Some(looping),
-                turn1_preview: None,
                 turn2_preview: Some(truncate_chars(turn2.content.trim(), 160)),
-                error: None,
+                ..ToolsGateResult::default()
             }
         }
-        Err(err) => err_result(format!("{err:#}")),
+        Err(err) => err_res(format!("{err:#}")),
     }
 }
 
@@ -550,37 +474,24 @@ pub async fn gate_needle(
     panel: &PromptPanel,
     needle_ctx: usize,
 ) -> NeedleGateResult {
-    let err_result = |msg: String| NeedleGateResult {
-        passed: false,
+    let err_res = |msg: String| NeedleGateResult {
         target_ctx: needle_ctx,
-        prompt_tokens_turn1: None,
-        prompt_tokens_turn2: None,
-        target_depth: None,
-        target_passkey: None,
-        turn1_passkey_found: None,
-        turn2_passkey_found: None,
-        turn1_cached_tokens: None,
-        turn2_cached_tokens: None,
-        turn1_wall_s: None,
-        turn2_wall_s: None,
         error: Some(msg),
+        ..NeedleGateResult::default()
     };
-
     let run_tag = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos())
         .to_string();
-
     let (doc, needles) = match panel.build_needle_haystack(needle_ctx, &run_tag) {
         Ok(res) => res,
-        Err(err) => return err_result(format!("{err:#}")),
+        Err(err) => return err_res(format!("{err:#}")),
     };
-
-    let Some(target_needle) = needles.iter().max_by(|a, b| a.depth.total_cmp(&b.depth)) else {
-        return err_result("needle haystack produced no target needles".to_owned());
-    };
-    let Some(shallow_needle) = needles.iter().min_by(|a, b| a.depth.total_cmp(&b.depth)) else {
-        return err_result("needle haystack produced no shallow needles".to_owned());
+    let (Some(target), Some(shallow)) = (
+        needles.iter().max_by(|a, b| a.depth.total_cmp(&b.depth)),
+        needles.iter().min_by(|a, b| a.depth.total_cmp(&b.depth)),
+    ) else {
+        return err_res("needle haystack produced no target needles".to_owned());
     };
 
     let sys_msg = json!({
@@ -592,27 +503,26 @@ pub async fn gate_needle(
         "role": "user",
         "content": format!(
             "{doc}\n\nQuestion: What is the exact passkey code for AUDIT RECORD #{}? Reply with ONLY the passkey code.",
-            target_needle.index
+            target.index
         )
     });
-
-    let turn1_req = ChatCompletionRequest {
-        messages: vec![sys_msg.clone(), turn1_user.clone()],
+    let mk_req = |messages| ChatCompletionRequest {
+        messages,
         max_tokens: 512,
         temperature: 0.0,
         tools: None,
         extra_body: None,
     };
 
-    let turn1 = match client.chat(&turn1_req).await {
+    let turn1 = match client
+        .chat(&mk_req(vec![sys_msg.clone(), turn1_user.clone()]))
+        .await
+    {
         Ok(r) => r,
-        Err(err) => return err_result(format!("{err:#}")),
+        Err(err) => return err_res(format!("{err:#}")),
     };
-    let t1_hit = turn1.content.contains(&target_needle.passkey);
-    let t1_fffd = count_replacement_chars(&turn1.content);
-
-    let turn2_req = ChatCompletionRequest {
-        messages: vec![
+    let turn2 = match client
+        .chat(&mk_req(vec![
             sys_msg,
             turn1_user,
             json!({ "role": "assistant", "content": turn1.content }),
@@ -620,35 +530,33 @@ pub async fn gate_needle(
                 "role": "user",
                 "content": format!(
                     "Question: What is the exact passkey code for AUDIT RECORD #{}? Reply with ONLY the passkey code.",
-                    shallow_needle.index
+                    shallow.index
                 )
             }),
-        ],
-        max_tokens: 512,
-        temperature: 0.0,
-        tools: None,
-        extra_body: None,
-    };
-
-    let turn2 = match client.chat(&turn2_req).await {
+        ]))
+        .await
+    {
         Ok(r) => r,
-        Err(err) => return err_result(format!("{err:#}")),
+        Err(err) => return err_res(format!("{err:#}")),
     };
-    let t2_hit = turn2.content.contains(&shallow_needle.passkey);
-    let t2_cached = turn2.cached_tokens;
-    let t2_fffd = count_replacement_chars(&turn2.content);
 
+    let (t1_hit, t2_hit) = (
+        turn1.content.contains(&target.passkey),
+        turn2.content.contains(&shallow.passkey),
+    );
+    let t1_fffd = count_replacement_chars(&turn1.content);
+    let t2_fffd = count_replacement_chars(&turn2.content);
     NeedleGateResult {
-        passed: t1_hit && t2_hit && t2_cached > 0 && t1_fffd == 0 && t2_fffd == 0,
+        passed: t1_hit && t2_hit && turn2.cached_tokens > 0 && t1_fffd == 0 && t2_fffd == 0,
         target_ctx: needle_ctx,
         prompt_tokens_turn1: turn1.prompt_tokens,
         prompt_tokens_turn2: turn2.prompt_tokens,
-        target_depth: Some(target_needle.depth),
-        target_passkey: Some(target_needle.passkey.clone()),
+        target_depth: Some(target.depth),
+        target_passkey: Some(target.passkey.clone()),
         turn1_passkey_found: Some(t1_hit),
         turn2_passkey_found: Some(t2_hit),
         turn1_cached_tokens: Some(turn1.cached_tokens),
-        turn2_cached_tokens: Some(t2_cached),
+        turn2_cached_tokens: Some(turn2.cached_tokens),
         turn1_wall_s: Some(round_3(turn1.wall_s)),
         turn2_wall_s: Some(round_3(turn2.wall_s)),
         error: None,
@@ -674,10 +582,7 @@ mod tests {
         };
         let ext = extract_tool_call(&structured, "get_vault_passcode").expect("structured call");
         assert_eq!(ext.call_id, "call_1");
-        assert_eq!(
-            ext.arguments.get("vault_id").and_then(Value::as_str),
-            Some("ARC-770-VAULT")
-        );
+        assert_eq!(ext.arguments["vault_id"], "ARC-770-VAULT");
 
         let inline = ChatCompletionResponse {
             content: "Sure:\n<tool_call>\n{\"name\":\"get_vault_passcode\",\"arguments\":{\"vault_id\":\"ARC-770-VAULT\"}}\n</tool_call>".to_owned(),
@@ -685,11 +590,7 @@ mod tests {
         };
         let ext_inline = extract_tool_call(&inline, "get_vault_passcode").expect("inline call");
         assert_eq!(ext_inline.call_id, "call_qualify_inline_1");
-        assert_eq!(
-            ext_inline.arguments.get("vault_id").and_then(Value::as_str),
-            Some("ARC-770-VAULT")
-        );
-
+        assert_eq!(ext_inline.arguments["vault_id"], "ARC-770-VAULT");
         assert!(extract_tool_call(&inline, "wrong_tool").is_none());
     }
 }

@@ -137,23 +137,15 @@ impl WaterfallMs {
             return Self::default();
         }
         let inv = 1.0 / (items.len() as f64);
+        let avg = |f: fn(&Self) -> f64| round_metric(items.iter().map(f).sum::<f64>() * inv, 4);
         Self {
-            route_wait_ms: round_metric(
-                items.iter().map(|w| w.route_wait_ms).sum::<f64>() * inv,
-                4,
-            ),
-            cpu_cold_ms: round_metric(items.iter().map(|w| w.cpu_cold_ms).sum::<f64>() * inv, 4),
-            host_ram_gb_s: round_metric(
-                items.iter().map(|w| w.host_ram_gb_s).sum::<f64>() * inv,
-                4,
-            ),
-            draft_ms: round_metric(items.iter().map(|w| w.draft_ms).sum::<f64>() * inv, 4),
-            lm_head_ms: round_metric(items.iter().map(|w| w.lm_head_ms).sum::<f64>() * inv, 4),
-            commit_ms: round_metric(items.iter().map(|w| w.commit_ms).sum::<f64>() * inv, 4),
-            submit_gap_ms: round_metric(
-                items.iter().map(|w| w.submit_gap_ms).sum::<f64>() * inv,
-                4,
-            ),
+            route_wait_ms: avg(|w| w.route_wait_ms),
+            cpu_cold_ms: avg(|w| w.cpu_cold_ms),
+            host_ram_gb_s: avg(|w| w.host_ram_gb_s),
+            draft_ms: avg(|w| w.draft_ms),
+            lm_head_ms: avg(|w| w.lm_head_ms),
+            commit_ms: avg(|w| w.commit_ms),
+            submit_gap_ms: avg(|w| w.submit_gap_ms),
         }
     }
 }
@@ -196,14 +188,15 @@ impl PerTokenBytes {
             return Self::default();
         }
         let inv = 1.0 / (items.len() as f64);
+        let avg = |f: fn(&Self) -> f64| items.iter().map(f).sum::<f64>() * inv;
         Self {
-            nvme_read_bytes: items.iter().map(|x| x.nvme_read_bytes).sum::<f64>() * inv,
-            nvme_write_bytes: items.iter().map(|x| x.nvme_write_bytes).sum::<f64>() * inv,
-            ddr5_read_bytes: items.iter().map(|x| x.ddr5_read_bytes).sum::<f64>() * inv,
-            pcie_h2d_bytes: items.iter().map(|x| x.pcie_h2d_bytes).sum::<f64>() * inv,
-            pcie_d2h_bytes: items.iter().map(|x| x.pcie_d2h_bytes).sum::<f64>() * inv,
-            vram_read_bytes: items.iter().map(|x| x.vram_read_bytes).sum::<f64>() * inv,
-            gpu_joules: items.iter().map(|x| x.gpu_joules).sum::<f64>() * inv,
+            nvme_read_bytes: avg(|x| x.nvme_read_bytes),
+            nvme_write_bytes: avg(|x| x.nvme_write_bytes),
+            ddr5_read_bytes: avg(|x| x.ddr5_read_bytes),
+            pcie_h2d_bytes: avg(|x| x.pcie_h2d_bytes),
+            pcie_d2h_bytes: avg(|x| x.pcie_d2h_bytes),
+            vram_read_bytes: avg(|x| x.vram_read_bytes),
+            gpu_joules: avg(|x| x.gpu_joules),
         }
     }
 }
@@ -465,6 +458,26 @@ pub async fn run_bench_with_memory_probe(
     run_bench_inner(engine, bench_cfg, cpu_threads, mock_engine, monitor).await
 }
 
+async fn run_warmup(
+    engine: &Arc<dyn ManagedEngine>,
+    bench_cfg: &BenchConfig,
+    prompt_len: usize,
+    point_salt: u64,
+    max_tokens: usize,
+) -> Result<()> {
+    for w in 0..bench_cfg.warmup {
+        let prompt_ids = salted_prompt_ids(
+            prompt_len,
+            bench_cfg.seed,
+            point_salt,
+            usize::MAX - w,
+            bench_cfg.cache_mode,
+        );
+        let _ = run_single_generate(Arc::clone(engine), prompt_ids, max_tokens, -1).await?;
+    }
+    Ok(())
+}
+
 async fn run_bench_inner(
     engine: Arc<dyn ManagedEngine>,
     bench_cfg: &BenchConfig,
@@ -479,17 +492,7 @@ async fn run_bench_inner(
     for &prompt_len in &bench_cfg.prefill_lengths {
         let point_salt = sweep_salt;
         sweep_salt += 1;
-
-        for w in 0..bench_cfg.warmup {
-            let prompt_ids = salted_prompt_ids(
-                prompt_len,
-                bench_cfg.seed,
-                point_salt,
-                usize::MAX - w,
-                bench_cfg.cache_mode,
-            );
-            let _ = run_single_generate(Arc::clone(&engine), prompt_ids, 1, -1).await?;
-        }
+        run_warmup(&engine, bench_cfg, prompt_len, point_salt, 1).await?;
 
         let mut prefill_ms_samples = Vec::with_capacity(reps);
         let mut prefill_tok_s_samples = Vec::with_capacity(reps);
@@ -559,17 +562,7 @@ async fn run_bench_inner(
         for &steps in &bench_cfg.decode_steps {
             let point_salt = sweep_salt;
             sweep_salt += 1;
-
-            for w in 0..bench_cfg.warmup {
-                let prompt_ids = salted_prompt_ids(
-                    prompt_len,
-                    bench_cfg.seed,
-                    point_salt,
-                    usize::MAX - w,
-                    bench_cfg.cache_mode,
-                );
-                let _ = run_single_generate(Arc::clone(&engine), prompt_ids, steps, -1).await?;
-            }
+            run_warmup(&engine, bench_cfg, prompt_len, point_salt, steps).await?;
 
             let mut ttft_samples = Vec::with_capacity(reps);
             let mut decode_ms_samples = Vec::with_capacity(reps);

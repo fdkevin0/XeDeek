@@ -61,28 +61,148 @@ pub(crate) fn trim_leading_rn(s: &str) -> &str {
     s.trim_start_matches(['\r', '\n'])
 }
 
+#[inline]
+fn eff_role(role: &str) -> &str {
+    if role.is_empty() {
+        "user"
+    } else {
+        role
+    }
+}
+
 /// Computes the 64-bit FNV-1a hash of `(eff_role, 0xff, trim_ws(content))`
 /// used to key `AssistantTokenCache` across multi-turn conversations.
 #[must_use]
 pub fn hash_chat_turn_fnv1a(role: &str, content: &str) -> u64 {
-    let eff_role = if role.is_empty() { "user" } else { role };
-    let h = xedeek_core::fnv1a_64(eff_role.as_bytes());
+    let h = xedeek_core::fnv1a_64(eff_role(role).as_bytes());
     let h = xedeek_core::fnv1a_64_update(h, &[0xff]);
     xedeek_core::fnv1a_64_update(h, trim_ws(content).as_bytes())
 }
 
-fn find_last_query_index(messages: &[ChatMessage], spec: &ChatTemplateSpec) -> usize {
+fn find_last_query_idx(messages: &[ChatMessage], spec: &ChatTemplateSpec) -> usize {
     if !spec.reasoning_only_after_last_user_query {
-        return messages.len();
+        return usize::MAX;
     }
-    for i in (0..messages.len()).rev() {
-        let m = &messages[i];
-        let role = if m.role.is_empty() { "user" } else { &m.role };
-        if role == "user" && !m.content.starts_with("<tool_response>") {
-            return i;
+    messages
+        .iter()
+        .rposition(|m| eff_role(&m.role) == "user" && !m.content.starts_with("<tool_response>"))
+        .unwrap_or(usize::MAX)
+}
+
+enum PromptSink<'t, 'l> {
+    Text(String),
+    Encoded {
+        tok: &'t BpeTokenizer,
+        out: Vec<i32>,
+        breakpoints: Vec<usize>,
+        pending: String,
+        eos_id: i32,
+        lookup: Option<AssistantTokenLookup<'l>>,
+    },
+}
+
+impl PromptSink<'_, '_> {
+    fn buf(&mut self) -> &mut String {
+        match self {
+            Self::Text(s) | Self::Encoded { pending: s, .. } => s,
         }
     }
-    messages.len()
+
+    fn push_str(&mut self, s: &str) {
+        self.buf().push_str(s);
+    }
+
+    fn push(&mut self, ch: char) {
+        self.buf().push(ch);
+    }
+
+    fn flush(&mut self) -> Result<(), TokenizerError> {
+        if let Self::Encoded {
+            tok, out, pending, ..
+        } = self
+        {
+            if !pending.is_empty() {
+                out.extend_from_slice(&tok.encode(pending)?);
+                pending.clear();
+            }
+        }
+        Ok(())
+    }
+
+    fn breakpoint(&mut self, enabled: bool) -> Result<(), TokenizerError> {
+        if enabled {
+            self.flush()?;
+            if let Self::Encoded {
+                out, breakpoints, ..
+            } = self
+            {
+                breakpoints.push(out.len());
+            }
+        }
+        Ok(())
+    }
+
+    fn try_splice(
+        &mut self,
+        messages: &[ChatMessage],
+        idx: usize,
+        include_reasoning: bool,
+        suffix: &str,
+        on_hit: impl FnOnce(&mut String, &AssistantTokenEntry, &str),
+    ) -> Result<bool, TokenizerError> {
+        let Self::Encoded {
+            tok,
+            out,
+            breakpoints,
+            pending,
+            eos_id,
+            lookup,
+        } = self
+        else {
+            return Ok(false);
+        };
+        let Some(lookup_fn) = lookup.as_deref_mut() else {
+            return Ok(false);
+        };
+        let m = &messages[idx];
+        let norm_c = trim_ws(&m.content);
+        let norm_r = if include_reasoning {
+            trim_ws(&m.reasoning_content)
+        } else {
+            ""
+        };
+        if norm_c.is_empty() && norm_r.is_empty() {
+            return Ok(false);
+        }
+        let prev_hash = if idx > 0 {
+            hash_chat_turn_fnv1a(&messages[idx - 1].role, &messages[idx - 1].content)
+        } else {
+            0
+        };
+        let Some(spliced) = lookup_fn(prev_hash, norm_c, norm_r) else {
+            return Ok(false);
+        };
+        let mut splice_len = spliced.tokens.len();
+        if *eos_id >= 0 && spliced.tokens.last() == Some(eos_id) {
+            splice_len = splice_len.saturating_sub(1);
+        }
+        if splice_len == 0 {
+            return Ok(false);
+        }
+        on_hit(pending, &spliced, norm_r);
+        if !pending.is_empty() {
+            out.extend_from_slice(&tok.encode(pending)?);
+            pending.clear();
+        }
+        out.extend_from_slice(&spliced.tokens[..splice_len]);
+        pending.push_str(suffix);
+        if m.cache_breakpoint {
+            out.extend_from_slice(&tok.encode(pending)?);
+            pending.clear();
+            breakpoints.push(out.len());
+        }
+        Ok(true)
+    }
 }
 
 fn append_message_body(
@@ -92,15 +212,10 @@ fn append_message_body(
     last_query_idx: usize,
     spec: &ChatTemplateSpec,
 ) {
-    let role = if msg.role.is_empty() {
-        "user"
-    } else {
-        &msg.role
-    };
+    let role = eff_role(&msg.role);
     out.push_str("<|im_start|>");
     out.push_str(role);
     out.push('\n');
-
     if role == "assistant" && !spec.history_think_open.is_empty() {
         let reasoning = trim_rn(&msg.reasoning_content);
         let should_wrap = spec.always_wrap_assistant_think
@@ -122,34 +237,20 @@ fn append_message_body(
     out.push_str("<|im_end|>");
 }
 
-fn append_generation_prompt(out: &mut String, spec: &ChatTemplateSpec, enable_thinking: bool) {
-    out.push_str("<|im_start|>assistant\n");
-    out.push_str(spec.generation_prefix(enable_thinking));
-}
-
 fn append_inkling_effort(out: &mut String, enable_thinking: bool) {
     out.push_str("<|message_system|><|content_text|>Thinking effort level: ");
-    if enable_thinking {
-        out.push_str("0.9");
-    } else {
-        out.push('0');
-    }
+    out.push_str(if enable_thinking { "0.9" } else { "0" });
     out.push_str("<|end_message|>");
 }
 
 fn append_inkling_message(out: &mut String, msg: &ChatMessage) {
-    let role = if msg.role.is_empty() {
-        "user"
-    } else {
-        &msg.role
-    };
+    let role = eff_role(&msg.role);
     if role == "tool_declare" {
         out.push_str("<|message_system|>tool_declare<|content_xml|>");
         out.push_str(&msg.content);
         out.push_str("<|end_message|>");
         return;
     }
-
     let role_tok = match role {
         "system" => "<|message_system|>",
         "assistant" => "<|message_model|>",
@@ -158,13 +259,10 @@ fn append_inkling_message(out: &mut String, msg: &ChatMessage) {
     };
     let mut header = String::from(role_tok);
     if matches!(role, "tool" | "assistant") {
-        if let Some(ref name) = msg.name {
-            if !name.is_empty() {
-                header.push_str(name);
-            }
+        if let Some(name) = msg.name.as_deref().filter(|n| !n.is_empty()) {
+            header.push_str(name);
         }
     }
-
     if role == "assistant" {
         if !msg.reasoning_content.is_empty() {
             out.push_str(&header);
@@ -172,17 +270,15 @@ fn append_inkling_message(out: &mut String, msg: &ChatMessage) {
             out.push_str(&msg.reasoning_content);
             out.push_str("<|end_message|>");
         }
-        let has_tools_or_reasoning =
-            !msg.tool_calls_markup.is_empty() || !msg.reasoning_content.is_empty();
-        if !msg.content.is_empty() || !has_tools_or_reasoning {
+        if !msg.content.is_empty()
+            || (msg.tool_calls_markup.is_empty() && msg.reasoning_content.is_empty())
+        {
             out.push_str(&header);
             out.push_str("<|content_text|>");
             out.push_str(&msg.content);
             out.push_str("<|end_message|>");
         }
-        if !msg.tool_calls_markup.is_empty() {
-            out.push_str(&msg.tool_calls_markup);
-        }
+        out.push_str(&msg.tool_calls_markup);
         out.push_str("<|content_model_end_sampling|>");
     } else {
         out.push_str(&header);
@@ -190,49 +286,6 @@ fn append_inkling_message(out: &mut String, msg: &ChatMessage) {
         out.push_str(&msg.content);
         out.push_str("<|end_message|>");
     }
-}
-
-fn apply_inkling_chat_template(messages: &[ChatMessage], enable_thinking: bool) -> String {
-    let mut out = String::new();
-    let mut effort_emitted = false;
-    for msg in messages {
-        let role = if msg.role.is_empty() {
-            "user"
-        } else {
-            &msg.role
-        };
-        if !effort_emitted && role != "system" && role != "tool_declare" {
-            append_inkling_effort(&mut out, enable_thinking);
-            effort_emitted = true;
-        }
-        append_inkling_message(&mut out, msg);
-    }
-    if !effort_emitted {
-        append_inkling_effort(&mut out, enable_thinking);
-    }
-    out
-}
-
-fn append_llama3_message(out: &mut String, msg: &ChatMessage) {
-    let role = if msg.role.is_empty() {
-        "user"
-    } else {
-        &msg.role
-    };
-    out.push_str("<|start_header_id|>");
-    out.push_str(role);
-    out.push_str("<|end_header_id|>\n\n");
-    out.push_str(&msg.content);
-    out.push_str("<|eot_id|>");
-}
-
-fn apply_llama3_chat_template(messages: &[ChatMessage]) -> String {
-    let mut out = String::from("<|begin_of_text|>");
-    for msg in messages {
-        append_llama3_message(&mut out, msg);
-    }
-    out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
-    out
 }
 
 fn append_mistral_inst(out: &mut String, system_prefix: &mut String, content: &str) {
@@ -248,33 +301,23 @@ fn append_mistral_inst(out: &mut String, system_prefix: &mut String, content: &s
     out.push_str(" [/INST]");
 }
 
-fn apply_mistral_chat_template(messages: &[ChatMessage]) -> String {
-    let mut out = String::from("<s>");
-    let mut pending_sys = String::new();
-    for msg in messages {
-        let role = if msg.role.is_empty() {
-            "user"
-        } else {
-            &msg.role
+fn collect_harmony_header(messages: &[ChatMessage]) -> (String, String, usize) {
+    let (mut dev, mut tools, mut start_idx) = (String::new(), String::new(), 0);
+    while let Some(msg) = messages.get(start_idx) {
+        let dst = match msg.role.as_str() {
+            "tool_declare" => &mut tools,
+            "system" | "developer" => &mut dev,
+            _ => break,
         };
-        if role == "system" {
-            if !msg.content.is_empty() {
-                if !pending_sys.is_empty() {
-                    pending_sys.push_str("\n\n");
-                }
-                pending_sys.push_str(&msg.content);
+        if msg.role == "tool_declare" || !msg.content.is_empty() {
+            if !dst.is_empty() {
+                dst.push_str("\n\n");
             }
-        } else if role == "assistant" {
-            out.push_str(&msg.content);
-            out.push_str("</s>");
-        } else {
-            append_mistral_inst(&mut out, &mut pending_sys, &msg.content);
+            dst.push_str(&msg.content);
         }
+        start_idx += 1;
     }
-    if !pending_sys.is_empty() {
-        append_mistral_inst(&mut out, &mut pending_sys, "");
-    }
-    out
+    (dev, tools, start_idx)
 }
 
 fn append_harmony_system_and_developer(
@@ -283,13 +326,12 @@ fn append_harmony_system_and_developer(
     tools_ts: &str,
     enable_thinking: bool,
 ) {
-    let effort = if enable_thinking { "medium" } else { "low" };
     out.push_str(
         "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\n\
          Knowledge cutoff: 2024-06\n\n\
          Reasoning: ",
     );
-    out.push_str(effort);
+    out.push_str(if enable_thinking { "medium" } else { "low" });
     out.push_str(
         "\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.",
     );
@@ -297,7 +339,6 @@ fn append_harmony_system_and_developer(
         out.push_str("\nCalls to these tools must go to the commentary channel: 'functions'.");
     }
     out.push_str("<|end|>");
-
     if !dev_instructions.is_empty() || !tools_ts.is_empty() {
         out.push_str("<|start|>developer<|message|>");
         if !dev_instructions.is_empty() {
@@ -319,30 +360,22 @@ fn append_harmony_message(
     has_future_final: bool,
     last_tool_name: &mut Option<String>,
 ) {
-    let role = if msg.role.is_empty() {
-        "user"
-    } else {
-        &msg.role
-    };
-    match role {
+    match eff_role(&msg.role) {
+        "assistant" if msg.tool_calls_markup.is_empty() => {
+            out.push_str("<|start|>assistant<|channel|>final<|message|>");
+            out.push_str(&msg.content);
+            out.push_str("<|end|>");
+            *last_tool_name = None;
+        }
         "assistant" => {
-            if msg.tool_calls_markup.is_empty() {
-                out.push_str("<|start|>assistant<|channel|>final<|message|>");
-                out.push_str(&msg.content);
+            if !has_future_final && !msg.reasoning_content.is_empty() {
+                out.push_str("<|start|>assistant<|channel|>analysis<|message|>");
+                out.push_str(&msg.reasoning_content);
                 out.push_str("<|end|>");
-                *last_tool_name = None;
-            } else {
-                if !has_future_final && !msg.reasoning_content.is_empty() {
-                    out.push_str("<|start|>assistant<|channel|>analysis<|message|>");
-                    out.push_str(&msg.reasoning_content);
-                    out.push_str("<|end|>");
-                }
-                out.push_str(&msg.tool_calls_markup);
-                if let Some(ref name) = msg.name {
-                    if !name.is_empty() {
-                        *last_tool_name = Some(name.clone());
-                    }
-                }
+            }
+            out.push_str(&msg.tool_calls_markup);
+            if let Some(name) = msg.name.as_deref().filter(|n| !n.is_empty()) {
+                *last_tool_name = Some(name.to_owned());
             }
         }
         "tool" => {
@@ -355,9 +388,9 @@ fn append_harmony_message(
             out.push_str("<|start|>functions.");
             out.push_str(fn_name);
             out.push_str(" to=assistant<|channel|>commentary<|message|>");
-            let json_content =
-                serde_json::to_string(&msg.content).unwrap_or_else(|_| "\"\"".to_owned());
-            out.push_str(&json_content);
+            out.push_str(
+                &serde_json::to_string(&msg.content).unwrap_or_else(|_| "\"\"".to_owned()),
+            );
             out.push_str("<|end|>");
         }
         _ => {
@@ -368,92 +401,6 @@ fn append_harmony_message(
     }
 }
 
-fn collect_harmony_header(messages: &[ChatMessage]) -> (String, String, usize) {
-    let mut dev = String::new();
-    let mut tools = String::new();
-    let mut start_idx = 0;
-    while start_idx < messages.len() {
-        let role = messages[start_idx].role.as_str();
-        if role == "tool_declare" {
-            if !tools.is_empty() {
-                tools.push_str("\n\n");
-            }
-            tools.push_str(&messages[start_idx].content);
-            start_idx += 1;
-        } else if matches!(role, "system" | "developer") {
-            if !messages[start_idx].content.is_empty() {
-                if !dev.is_empty() {
-                    dev.push_str("\n\n");
-                }
-                dev.push_str(&messages[start_idx].content);
-            }
-            start_idx += 1;
-        } else {
-            break;
-        }
-    }
-    (dev, tools, start_idx)
-}
-
-fn apply_harmony_chat_template(messages: &[ChatMessage], enable_thinking: bool) -> String {
-    let mut out = String::new();
-    let (dev, tools, start_idx) = collect_harmony_header(messages);
-    append_harmony_system_and_developer(&mut out, &dev, &tools, enable_thinking);
-    let body = &messages[start_idx..];
-    let mut last_tool_name = None;
-    for (i, msg) in body.iter().enumerate() {
-        let has_future_final = body[i + 1..]
-            .iter()
-            .any(|m| m.role == "assistant" && m.tool_calls_markup.is_empty());
-        append_harmony_message(&mut out, msg, has_future_final, &mut last_tool_name);
-    }
-    out.push_str("<|start|>assistant");
-    out
-}
-
-fn encode_harmony_messages(
-    tok: &BpeTokenizer,
-    messages: &[ChatMessage],
-    enable_thinking: bool,
-) -> Result<(Vec<i32>, Vec<usize>), TokenizerError> {
-    let mut out = Vec::new();
-    let mut breakpoint_lens = Vec::new();
-    let mut pending = String::new();
-    let flush_pending = |pending: &mut String, out: &mut Vec<i32>| -> Result<(), TokenizerError> {
-        if !pending.is_empty() {
-            let ids = tok.encode(pending)?;
-            out.extend_from_slice(&ids);
-            pending.clear();
-        }
-        Ok(())
-    };
-
-    let (dev, tools, start_idx) = collect_harmony_header(messages);
-    let header_bp = messages[..start_idx].iter().any(|m| m.cache_breakpoint);
-    append_harmony_system_and_developer(&mut pending, &dev, &tools, enable_thinking);
-    if header_bp {
-        flush_pending(&mut pending, &mut out)?;
-        breakpoint_lens.push(out.len());
-    }
-
-    let body = &messages[start_idx..];
-    let mut last_tool_name = None;
-    for (i, m) in body.iter().enumerate() {
-        let has_future_final = body[i + 1..]
-            .iter()
-            .any(|fm| fm.role == "assistant" && fm.tool_calls_markup.is_empty());
-        append_harmony_message(&mut pending, m, has_future_final, &mut last_tool_name);
-        if m.cache_breakpoint {
-            flush_pending(&mut pending, &mut out)?;
-            breakpoint_lens.push(out.len());
-        }
-    }
-
-    pending.push_str("<|start|>assistant");
-    flush_pending(&mut pending, &mut out)?;
-    Ok((out, breakpoint_lens))
-}
-
 fn append_glm4_message(
     out: &mut String,
     msg: &ChatMessage,
@@ -461,12 +408,7 @@ fn append_glm4_message(
     idx: usize,
     last_query_idx: usize,
 ) {
-    let role = if msg.role.is_empty() {
-        "user"
-    } else {
-        &msg.role
-    };
-    match role {
+    match eff_role(&msg.role) {
         "system" => {
             out.push_str("<|system|>");
             out.push_str(&msg.content);
@@ -477,14 +419,9 @@ fn append_glm4_message(
             if !reasoning.is_empty() && last_query_idx < usize::MAX && idx > last_query_idx {
                 out.push_str("<think>");
                 out.push_str(reasoning);
-                out.push_str("</think>");
-            } else {
-                out.push_str("</think>");
             }
-            let content = trim_ws(&msg.content);
-            if !content.is_empty() {
-                out.push_str(content);
-            }
+            out.push_str("</think>");
+            out.push_str(trim_ws(&msg.content));
         }
         "tool" => {
             if prev_role != Some("tool") {
@@ -501,128 +438,176 @@ fn append_glm4_message(
     }
 }
 
-fn apply_glm4_chat_template(messages: &[ChatMessage], enable_thinking: bool) -> String {
-    let spec = ChatTemplateStyle::Glm4.spec();
-    let raw_last = find_last_query_index(messages, spec);
-    let last_query_idx = if raw_last < messages.len() {
-        raw_last
-    } else {
-        usize::MAX
-    };
-    let mut out = String::from("[gMASK]<sop>");
-    let mut prev_role: Option<&str> = None;
-    for (i, msg) in messages.iter().enumerate() {
-        append_glm4_message(&mut out, msg, prev_role, i, last_query_idx);
-        prev_role = Some(if msg.role.is_empty() {
-            "user"
-        } else {
-            &msg.role
-        });
-    }
-    out.push_str("<|assistant|>");
-    out.push_str(spec.generation_prefix(enable_thinking));
-    out
-}
-
-fn encode_glm4_messages(
-    tok: &BpeTokenizer,
+fn render_chat_messages(
+    sink: &mut PromptSink<'_, '_>,
     messages: &[ChatMessage],
+    style: ChatTemplateStyle,
     enable_thinking: bool,
-) -> Result<(Vec<i32>, Vec<usize>), TokenizerError> {
-    let spec = ChatTemplateStyle::Glm4.spec();
-    let raw_last = find_last_query_index(messages, spec);
-    let last_query_idx = if raw_last < messages.len() {
-        raw_last
-    } else {
-        usize::MAX
-    };
-    let mut out = Vec::new();
-    let mut breakpoint_lens = Vec::new();
-    let mut pending = String::from("[gMASK]<sop>");
-    let flush_pending = |pending: &mut String, out: &mut Vec<i32>| -> Result<(), TokenizerError> {
-        if !pending.is_empty() {
-            let ids = tok.encode(pending)?;
-            out.extend_from_slice(&ids);
-            pending.clear();
+) -> Result<(), TokenizerError> {
+    let spec = style.spec();
+    match style {
+        ChatTemplateStyle::Inkling => {
+            let mut effort_emitted = false;
+            for (i, m) in messages.iter().enumerate() {
+                let role = eff_role(&m.role);
+                if !effort_emitted && !matches!(role, "system" | "tool_declare") {
+                    append_inkling_effort(sink.buf(), enable_thinking);
+                    effort_emitted = true;
+                }
+                let allow = role == "assistant" && m.tool_calls_markup.is_empty();
+                if !allow
+                    || !sink.try_splice(
+                        messages,
+                        i,
+                        true,
+                        "<|content_model_end_sampling|>",
+                        |_, _, _| {},
+                    )?
+                {
+                    append_inkling_message(sink.buf(), m);
+                    sink.breakpoint(m.cache_breakpoint)?;
+                }
+            }
+            if !effort_emitted {
+                append_inkling_effort(sink.buf(), enable_thinking);
+            }
         }
-        Ok(())
-    };
-    let mut prev_role: Option<&str> = None;
-    for (i, m) in messages.iter().enumerate() {
-        append_glm4_message(&mut pending, m, prev_role, i, last_query_idx);
-        prev_role = Some(if m.role.is_empty() { "user" } else { &m.role });
-        if m.cache_breakpoint {
-            flush_pending(&mut pending, &mut out)?;
-            breakpoint_lens.push(out.len());
+        ChatTemplateStyle::Llama3 => {
+            sink.push_str("<|begin_of_text|>");
+            for (i, m) in messages.iter().enumerate() {
+                let role = eff_role(&m.role);
+                if role != "assistant"
+                    || !sink.try_splice(messages, i, false, "<|eot_id|>", |p, _, _| {
+                        p.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+                    })?
+                {
+                    let b = sink.buf();
+                    b.push_str("<|start_header_id|>");
+                    b.push_str(role);
+                    b.push_str("<|end_header_id|>\n\n");
+                    b.push_str(&m.content);
+                    b.push_str("<|eot_id|>");
+                    sink.breakpoint(m.cache_breakpoint)?;
+                }
+            }
+            sink.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+        }
+        ChatTemplateStyle::Mistral => {
+            sink.push_str("<s>");
+            let mut pending_sys = String::new();
+            let mut pending_sys_bp = false;
+            for (i, m) in messages.iter().enumerate() {
+                match eff_role(&m.role) {
+                    "system" => {
+                        if !m.content.is_empty() {
+                            if !pending_sys.is_empty() {
+                                pending_sys.push_str("\n\n");
+                            }
+                            pending_sys.push_str(&m.content);
+                        }
+                        pending_sys_bp |= m.cache_breakpoint;
+                    }
+                    "assistant" => {
+                        if !sink.try_splice(messages, i, false, "</s>", |_, _, _| {})? {
+                            sink.push_str(&m.content);
+                            sink.push_str("</s>");
+                            sink.breakpoint(m.cache_breakpoint)?;
+                        }
+                    }
+                    _ => {
+                        append_mistral_inst(sink.buf(), &mut pending_sys, &m.content);
+                        if m.cache_breakpoint || pending_sys_bp {
+                            sink.breakpoint(true)?;
+                            pending_sys_bp = false;
+                        }
+                    }
+                }
+            }
+            if !pending_sys.is_empty() {
+                append_mistral_inst(sink.buf(), &mut pending_sys, "");
+                sink.breakpoint(pending_sys_bp)?;
+            }
+        }
+        ChatTemplateStyle::Harmony => {
+            let (dev, tools, start_idx) = collect_harmony_header(messages);
+            let header_bp = messages[..start_idx].iter().any(|m| m.cache_breakpoint);
+            append_harmony_system_and_developer(sink.buf(), &dev, &tools, enable_thinking);
+            sink.breakpoint(header_bp)?;
+            let body = &messages[start_idx..];
+            let mut last_tool_name = None;
+            for (i, m) in body.iter().enumerate() {
+                let has_future_final = body[i + 1..]
+                    .iter()
+                    .any(|fm| fm.role == "assistant" && fm.tool_calls_markup.is_empty());
+                append_harmony_message(sink.buf(), m, has_future_final, &mut last_tool_name);
+                sink.breakpoint(m.cache_breakpoint)?;
+            }
+            sink.push_str("<|start|>assistant");
+        }
+        ChatTemplateStyle::Glm4 => {
+            let last_query_idx = find_last_query_idx(messages, spec);
+            sink.push_str("[gMASK]<sop>");
+            let mut prev_role: Option<&str> = None;
+            for (i, m) in messages.iter().enumerate() {
+                append_glm4_message(sink.buf(), m, prev_role, i, last_query_idx);
+                prev_role = Some(eff_role(&m.role));
+                sink.breakpoint(m.cache_breakpoint)?;
+            }
+            sink.push_str("<|assistant|>");
+            sink.push_str(spec.generation_prefix(enable_thinking));
+        }
+        ChatTemplateStyle::DeepSeekV3 => {
+            sink.push_str("<｜begin▁of▁sentence｜>");
+            for m in messages {
+                let b = sink.buf();
+                match eff_role(&m.role) {
+                    "system" => b.push_str(&m.content),
+                    "assistant" => {
+                        b.push_str("<｜Assistant｜>");
+                        b.push_str(&m.content);
+                        b.push_str("<｜end▁of▁sentence｜>");
+                    }
+                    _ => {
+                        b.push_str("<｜User｜>");
+                        b.push_str(&m.content);
+                    }
+                }
+                sink.breakpoint(m.cache_breakpoint)?;
+            }
+            sink.push_str("<｜Assistant｜>");
+            sink.push_str(spec.generation_prefix(enable_thinking));
+        }
+        ChatTemplateStyle::Qwen3
+        | ChatTemplateStyle::Qwen3Instruct
+        | ChatTemplateStyle::Qwen38
+        | ChatTemplateStyle::Qwen4 => {
+            let last_query_idx = find_last_query_idx(messages, spec);
+            for (i, m) in messages.iter().enumerate() {
+                let role = eff_role(&m.role);
+                let allow = role == "assistant"
+                    && (!spec.reasoning_only_after_last_user_query
+                        || trim_ws(&m.reasoning_content).is_empty()
+                        || (last_query_idx < usize::MAX && i > last_query_idx));
+                if !allow
+                    || !sink.try_splice(messages, i, true, "<|im_end|>", |p, spliced, norm_r| {
+                        p.push_str("<|im_start|>assistant\n");
+                        p.push_str(spec.splice_prefix(
+                            spliced.had_open_think_prefix,
+                            enable_thinking,
+                            !norm_r.is_empty(),
+                        ));
+                    })?
+                {
+                    append_message_body(sink.buf(), m, i, last_query_idx, spec);
+                    sink.breakpoint(m.cache_breakpoint)?;
+                }
+                sink.push('\n');
+            }
+            sink.push_str("<|im_start|>assistant\n");
+            sink.push_str(spec.generation_prefix(enable_thinking));
         }
     }
-    pending.push_str("<|assistant|>");
-    pending.push_str(spec.generation_prefix(enable_thinking));
-    flush_pending(&mut pending, &mut out)?;
-    Ok((out, breakpoint_lens))
-}
-
-fn append_deepseek_v3_message(out: &mut String, msg: &ChatMessage) {
-    let role = if msg.role.is_empty() {
-        "user"
-    } else {
-        &msg.role
-    };
-    match role {
-        "system" => {
-            out.push_str(&msg.content);
-        }
-        "assistant" => {
-            out.push_str("<｜Assistant｜>");
-            out.push_str(&msg.content);
-            out.push_str("<｜end▁of▁sentence｜>");
-        }
-        _ => {
-            out.push_str("<｜User｜>");
-            out.push_str(&msg.content);
-        }
-    }
-}
-
-fn apply_deepseek_v3_chat_template(messages: &[ChatMessage], enable_thinking: bool) -> String {
-    let spec = ChatTemplateStyle::DeepSeekV3.spec();
-    let mut out = String::from("<｜begin▁of▁sentence｜>");
-    for msg in messages {
-        append_deepseek_v3_message(&mut out, msg);
-    }
-    out.push_str("<｜Assistant｜>");
-    out.push_str(spec.generation_prefix(enable_thinking));
-    out
-}
-
-fn encode_deepseek_v3_messages(
-    tok: &BpeTokenizer,
-    messages: &[ChatMessage],
-    enable_thinking: bool,
-) -> Result<(Vec<i32>, Vec<usize>), TokenizerError> {
-    let spec = ChatTemplateStyle::DeepSeekV3.spec();
-    let mut out = Vec::new();
-    let mut breakpoint_lens = Vec::new();
-    let mut pending = String::from("<｜begin▁of▁sentence｜>");
-    let flush_pending = |pending: &mut String, out: &mut Vec<i32>| -> Result<(), TokenizerError> {
-        if !pending.is_empty() {
-            let ids = tok.encode(pending)?;
-            out.extend_from_slice(&ids);
-            pending.clear();
-        }
-        Ok(())
-    };
-    for m in messages {
-        append_deepseek_v3_message(&mut pending, m);
-        if m.cache_breakpoint {
-            flush_pending(&mut pending, &mut out)?;
-            breakpoint_lens.push(out.len());
-        }
-    }
-    pending.push_str("<｜Assistant｜>");
-    pending.push_str(spec.generation_prefix(enable_thinking));
-    flush_pending(&mut pending, &mut out)?;
-    Ok((out, breakpoint_lens))
+    sink.flush()
 }
 
 /// Formats `messages` into a prompt string for the target `style`.
@@ -645,260 +630,12 @@ pub fn apply_chat_template(
     style: ChatTemplateStyle,
     enable_thinking: bool,
 ) -> String {
-    match style {
-        ChatTemplateStyle::Inkling => {
-            return apply_inkling_chat_template(messages, enable_thinking)
-        }
-        ChatTemplateStyle::Llama3 => return apply_llama3_chat_template(messages),
-        ChatTemplateStyle::Mistral => return apply_mistral_chat_template(messages),
-        ChatTemplateStyle::Harmony => {
-            return apply_harmony_chat_template(messages, enable_thinking)
-        }
-        ChatTemplateStyle::Glm4 => return apply_glm4_chat_template(messages, enable_thinking),
-        ChatTemplateStyle::DeepSeekV3 => {
-            return apply_deepseek_v3_chat_template(messages, enable_thinking)
-        }
-        ChatTemplateStyle::Qwen3
-        | ChatTemplateStyle::Qwen3Instruct
-        | ChatTemplateStyle::Qwen38
-        | ChatTemplateStyle::Qwen4 => {}
+    let mut sink = PromptSink::Text(String::new());
+    let _ = render_chat_messages(&mut sink, messages, style, enable_thinking);
+    match sink {
+        PromptSink::Text(s) => s,
+        PromptSink::Encoded { .. } => String::new(),
     }
-    let spec = style.spec();
-    let raw_last = find_last_query_index(messages, spec);
-    let last_query_idx = if raw_last < messages.len() {
-        raw_last
-    } else {
-        usize::MAX
-    };
-    let mut out = String::new();
-    for (i, msg) in messages.iter().enumerate() {
-        append_message_body(&mut out, msg, i, last_query_idx, spec);
-        out.push('\n');
-    }
-    append_generation_prompt(&mut out, spec, enable_thinking);
-    out
-}
-
-fn encode_inkling_messages(
-    tok: &BpeTokenizer,
-    messages: &[ChatMessage],
-    enable_thinking: bool,
-    mut assistant_token_lookup: Option<AssistantTokenLookup<'_>>,
-) -> Result<(Vec<i32>, Vec<usize>), TokenizerError> {
-    let mut out = Vec::new();
-    let mut breakpoint_lens = Vec::new();
-    let mut pending = String::new();
-    let eos_id = tok.eos_token_id();
-    let mut effort_emitted = false;
-
-    let flush_pending = |pending: &mut String, out: &mut Vec<i32>| -> Result<(), TokenizerError> {
-        if !pending.is_empty() {
-            let ids = tok.encode(pending)?;
-            out.extend_from_slice(&ids);
-            pending.clear();
-        }
-        Ok(())
-    };
-
-    for (i, m) in messages.iter().enumerate() {
-        let role = if m.role.is_empty() { "user" } else { &m.role };
-        if !effort_emitted && role != "system" && role != "tool_declare" {
-            append_inkling_effort(&mut pending, enable_thinking);
-            effort_emitted = true;
-        }
-
-        if let Some(lookup) = assistant_token_lookup.as_deref_mut() {
-            if role == "assistant" && m.tool_calls_markup.is_empty() {
-                let norm_c = trim_ws(&m.content);
-                let norm_r = trim_ws(&m.reasoning_content);
-                if !norm_c.is_empty() || !norm_r.is_empty() {
-                    let prev_hash = if i > 0 {
-                        hash_chat_turn_fnv1a(&messages[i - 1].role, &messages[i - 1].content)
-                    } else {
-                        0
-                    };
-                    if let Some(spliced) = lookup(prev_hash, norm_c, norm_r) {
-                        let mut splice_len = spliced.tokens.len();
-                        if eos_id >= 0 && spliced.tokens.last() == Some(&eos_id) {
-                            splice_len = splice_len.saturating_sub(1);
-                        }
-                        if splice_len > 0 {
-                            flush_pending(&mut pending, &mut out)?;
-                            out.extend_from_slice(&spliced.tokens[..splice_len]);
-                            pending.push_str("<|content_model_end_sampling|>");
-                            if m.cache_breakpoint {
-                                flush_pending(&mut pending, &mut out)?;
-                                breakpoint_lens.push(out.len());
-                            }
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-
-        append_inkling_message(&mut pending, m);
-        if m.cache_breakpoint {
-            flush_pending(&mut pending, &mut out)?;
-            breakpoint_lens.push(out.len());
-        }
-    }
-
-    if !effort_emitted {
-        append_inkling_effort(&mut pending, enable_thinking);
-    }
-    flush_pending(&mut pending, &mut out)?;
-    Ok((out, breakpoint_lens))
-}
-
-fn encode_llama3_messages(
-    tok: &BpeTokenizer,
-    messages: &[ChatMessage],
-    mut assistant_token_lookup: Option<AssistantTokenLookup<'_>>,
-) -> Result<(Vec<i32>, Vec<usize>), TokenizerError> {
-    let mut out = Vec::new();
-    let mut breakpoint_lens = Vec::new();
-    let mut pending = String::from("<|begin_of_text|>");
-    let eos_id = tok.eos_token_id();
-
-    let flush_pending = |pending: &mut String, out: &mut Vec<i32>| -> Result<(), TokenizerError> {
-        if !pending.is_empty() {
-            let ids = tok.encode(pending)?;
-            out.extend_from_slice(&ids);
-            pending.clear();
-        }
-        Ok(())
-    };
-
-    for (i, m) in messages.iter().enumerate() {
-        let role = if m.role.is_empty() { "user" } else { &m.role };
-        if let Some(lookup) = assistant_token_lookup.as_deref_mut() {
-            if role == "assistant" {
-                let norm_c = trim_ws(&m.content);
-                if !norm_c.is_empty() {
-                    let prev_hash = if i > 0 {
-                        hash_chat_turn_fnv1a(&messages[i - 1].role, &messages[i - 1].content)
-                    } else {
-                        0
-                    };
-                    if let Some(spliced) = lookup(prev_hash, norm_c, "") {
-                        let mut splice_len = spliced.tokens.len();
-                        if eos_id >= 0 && spliced.tokens.last() == Some(&eos_id) {
-                            splice_len = splice_len.saturating_sub(1);
-                        }
-                        if splice_len > 0 {
-                            pending.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
-                            flush_pending(&mut pending, &mut out)?;
-                            out.extend_from_slice(&spliced.tokens[..splice_len]);
-                            pending.push_str("<|eot_id|>");
-                            if m.cache_breakpoint {
-                                flush_pending(&mut pending, &mut out)?;
-                                breakpoint_lens.push(out.len());
-                            }
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-
-        append_llama3_message(&mut pending, m);
-        if m.cache_breakpoint {
-            flush_pending(&mut pending, &mut out)?;
-            breakpoint_lens.push(out.len());
-        }
-    }
-
-    pending.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
-    flush_pending(&mut pending, &mut out)?;
-    Ok((out, breakpoint_lens))
-}
-
-fn encode_mistral_messages(
-    tok: &BpeTokenizer,
-    messages: &[ChatMessage],
-    mut assistant_token_lookup: Option<AssistantTokenLookup<'_>>,
-) -> Result<(Vec<i32>, Vec<usize>), TokenizerError> {
-    let mut out = Vec::new();
-    let mut breakpoint_lens = Vec::new();
-    let mut pending = String::from("<s>");
-    let mut pending_sys = String::new();
-    let mut pending_sys_bp = false;
-    let eos_id = tok.eos_token_id();
-
-    let flush_pending = |pending: &mut String, out: &mut Vec<i32>| -> Result<(), TokenizerError> {
-        if !pending.is_empty() {
-            let ids = tok.encode(pending)?;
-            out.extend_from_slice(&ids);
-            pending.clear();
-        }
-        Ok(())
-    };
-
-    for (i, m) in messages.iter().enumerate() {
-        let role = if m.role.is_empty() { "user" } else { &m.role };
-        if role == "system" {
-            if !m.content.is_empty() {
-                if !pending_sys.is_empty() {
-                    pending_sys.push_str("\n\n");
-                }
-                pending_sys.push_str(&m.content);
-            }
-            pending_sys_bp |= m.cache_breakpoint;
-            continue;
-        }
-        if role == "assistant" {
-            if let Some(lookup) = assistant_token_lookup.as_deref_mut() {
-                let norm_c = trim_ws(&m.content);
-                if !norm_c.is_empty() {
-                    let prev_hash = if i > 0 {
-                        hash_chat_turn_fnv1a(&messages[i - 1].role, &messages[i - 1].content)
-                    } else {
-                        0
-                    };
-                    if let Some(spliced) = lookup(prev_hash, norm_c, "") {
-                        let mut splice_len = spliced.tokens.len();
-                        if eos_id >= 0 && spliced.tokens.last() == Some(&eos_id) {
-                            splice_len = splice_len.saturating_sub(1);
-                        }
-                        if splice_len > 0 {
-                            flush_pending(&mut pending, &mut out)?;
-                            out.extend_from_slice(&spliced.tokens[..splice_len]);
-                            pending.push_str("</s>");
-                            if m.cache_breakpoint {
-                                flush_pending(&mut pending, &mut out)?;
-                                breakpoint_lens.push(out.len());
-                            }
-                            continue;
-                        }
-                    }
-                }
-            }
-            pending.push_str(&m.content);
-            pending.push_str("</s>");
-            if m.cache_breakpoint {
-                flush_pending(&mut pending, &mut out)?;
-                breakpoint_lens.push(out.len());
-            }
-        } else {
-            append_mistral_inst(&mut pending, &mut pending_sys, &m.content);
-            if m.cache_breakpoint || pending_sys_bp {
-                flush_pending(&mut pending, &mut out)?;
-                breakpoint_lens.push(out.len());
-                pending_sys_bp = false;
-            }
-        }
-    }
-
-    if !pending_sys.is_empty() {
-        append_mistral_inst(&mut pending, &mut pending_sys, "");
-        if pending_sys_bp {
-            flush_pending(&mut pending, &mut out)?;
-            breakpoint_lens.push(out.len());
-        }
-    }
-    flush_pending(&mut pending, &mut out)?;
-    Ok((out, breakpoint_lens))
 }
 
 /// Encodes `messages` into token IDs, optionally splicing exact cached
@@ -908,108 +645,21 @@ pub fn encode_chat_messages(
     messages: &[ChatMessage],
     style: ChatTemplateStyle,
     enable_thinking: bool,
-    mut assistant_token_lookup: Option<AssistantTokenLookup<'_>>,
+    assistant_token_lookup: Option<AssistantTokenLookup<'_>>,
 ) -> Result<(Vec<i32>, Vec<usize>), TokenizerError> {
-    match style {
-        ChatTemplateStyle::Inkling => {
-            return encode_inkling_messages(tok, messages, enable_thinking, assistant_token_lookup);
-        }
-        ChatTemplateStyle::Llama3 => {
-            return encode_llama3_messages(tok, messages, assistant_token_lookup);
-        }
-        ChatTemplateStyle::Mistral => {
-            return encode_mistral_messages(tok, messages, assistant_token_lookup);
-        }
-        ChatTemplateStyle::Harmony => {
-            return encode_harmony_messages(tok, messages, enable_thinking);
-        }
-        ChatTemplateStyle::Glm4 => {
-            return encode_glm4_messages(tok, messages, enable_thinking);
-        }
-        ChatTemplateStyle::DeepSeekV3 => {
-            return encode_deepseek_v3_messages(tok, messages, enable_thinking);
-        }
-        ChatTemplateStyle::Qwen3
-        | ChatTemplateStyle::Qwen3Instruct
-        | ChatTemplateStyle::Qwen38
-        | ChatTemplateStyle::Qwen4 => {}
-    }
-
-    let spec = style.spec();
-    let raw_last = find_last_query_index(messages, spec);
-    let last_query_idx = if raw_last < messages.len() {
-        raw_last
-    } else {
-        usize::MAX
+    let mut sink = PromptSink::Encoded {
+        tok,
+        out: Vec::new(),
+        breakpoints: Vec::new(),
+        pending: String::new(),
+        eos_id: tok.eos_token_id(),
+        lookup: assistant_token_lookup,
     };
-
-    let mut out = Vec::new();
-    let mut breakpoint_lens = Vec::new();
-    let mut pending = String::new();
-
-    let flush_pending = |pending: &mut String, out: &mut Vec<i32>| -> Result<(), TokenizerError> {
-        if !pending.is_empty() {
-            let ids = tok.encode(pending)?;
-            out.extend_from_slice(&ids);
-            pending.clear();
-        }
-        Ok(())
-    };
-
-    let eos_id = tok.eos_token_id();
-
-    for (i, m) in messages.iter().enumerate() {
-        let role = if m.role.is_empty() { "user" } else { &m.role };
-
-        if let Some(lookup) = assistant_token_lookup.as_deref_mut() {
-            if role == "assistant" {
-                let norm_c = trim_ws(&m.content);
-                let norm_r = trim_ws(&m.reasoning_content);
-                let allow_splice = !spec.reasoning_only_after_last_user_query
-                    || norm_r.is_empty()
-                    || (last_query_idx < usize::MAX && i > last_query_idx);
-                if allow_splice && (!norm_c.is_empty() || !norm_r.is_empty()) {
-                    let prev_hash = if i > 0 {
-                        hash_chat_turn_fnv1a(&messages[i - 1].role, &messages[i - 1].content)
-                    } else {
-                        0
-                    };
-                    if let Some(spliced) = lookup(prev_hash, norm_c, norm_r) {
-                        let mut splice_len = spliced.tokens.len();
-                        if eos_id >= 0 && spliced.tokens.last() == Some(&eos_id) {
-                            splice_len = splice_len.saturating_sub(1);
-                        }
-                        if splice_len > 0 {
-                            pending.push_str("<|im_start|>assistant\n");
-                            pending.push_str(spec.splice_prefix(
-                                spliced.had_open_think_prefix,
-                                enable_thinking,
-                                !norm_r.is_empty(),
-                            ));
-                            flush_pending(&mut pending, &mut out)?;
-                            out.extend_from_slice(&spliced.tokens[..splice_len]);
-                            pending.push_str("<|im_end|>");
-                            if m.cache_breakpoint {
-                                flush_pending(&mut pending, &mut out)?;
-                                breakpoint_lens.push(out.len());
-                            }
-                            pending.push('\n');
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-
-        append_message_body(&mut pending, m, i, last_query_idx, spec);
-        if m.cache_breakpoint {
-            flush_pending(&mut pending, &mut out)?;
-            breakpoint_lens.push(out.len());
-        }
-        pending.push('\n');
+    render_chat_messages(&mut sink, messages, style, enable_thinking)?;
+    match sink {
+        PromptSink::Encoded {
+            out, breakpoints, ..
+        } => Ok((out, breakpoints)),
+        PromptSink::Text(_) => Ok((Vec::new(), Vec::new())),
     }
-
-    append_generation_prompt(&mut pending, spec, enable_thinking);
-    flush_pending(&mut pending, &mut out)?;
-    Ok((out, breakpoint_lens))
 }

@@ -26,7 +26,7 @@ use crate::engine_trait::{
     PromptCachePlan, TokenBatch, MIN_PREFIX_CHECKPOINT_TOKENS,
 };
 use crate::forensics::{
-    log_and_record_completion, CancelOnDrop, ChatCompletionParams, CompletionLog, CompletionOutcome,
+    log_and_record_completion, CancelOnDrop, ChatCompletionParams, CompletionOutcome,
 };
 use crate::lock_unpoison;
 use crate::openai::{
@@ -281,40 +281,75 @@ impl ModelSession {
         effective_force
     }
 
-    pub(crate) fn try_acquire_slot_owned(&self) -> Option<OwnedSemaphorePermit> {
-        Arc::clone(&self.gpu_semaphore).try_acquire_owned().ok()
+    fn resolve_vision_token_ids(&self) -> Result<VisionTokenIds, String> {
+        resolve_vision_token_ids(&self.tokenizer)
     }
 
-    pub(crate) const fn fail_fast_on_full(&self) -> bool {
-        self.session_cfg.fail_fast_on_full
+    fn chat_template_style(&self) -> ChatTemplateStyle {
+        self.tokenizer.chat_template_style()
     }
 
-    pub(crate) const fn max_queued_requests(&self) -> usize {
-        self.session_cfg.max_queued_requests
+    fn new_detokenizer(&self) -> IncrementalDetokenizer<'_> {
+        IncrementalDetokenizer::new(&self.tokenizer)
     }
 
-    pub(crate) fn resolve_limits(
+    fn decode_tokens(&self, tokens: &[i32]) -> String {
+        self.tokenizer.decode(tokens, true).unwrap_or_default()
+    }
+
+    fn decode_token(&self, token_id: u32) -> String {
+        i32::try_from(token_id)
+            .ok()
+            .and_then(|id| self.tokenizer.decode(&[id], false).ok())
+            .unwrap_or_default()
+    }
+
+    fn try_admit_slot(
+        &self,
+        metrics: &Arc<ServerMetrics>,
+    ) -> Result<AdmittedSlot, (&'static str, &'static str)> {
+        if self.session_cfg.fail_fast_on_full {
+            return Arc::clone(&self.gpu_semaphore)
+                .try_acquire_owned()
+                .ok()
+                .map(|permit| AdmittedSlot {
+                    pre_acquired_permit: Some(permit),
+                    queue_slot: None,
+                })
+                .ok_or(("Server busy; all batch slots active", "server_busy"));
+        }
+        let prev_queued = metrics.inc_queued_requests();
+        let max_queued = self.session_cfg.max_queued_requests;
+        if max_queued > 0 && prev_queued >= max_queued as i64 {
+            metrics.dec_queued_requests();
+            return Err(("Server busy; too many queued requests", "server_busy"));
+        }
+        Ok(AdmittedSlot {
+            pre_acquired_permit: None,
+            queue_slot: Some(QueueSlot::new(Arc::clone(metrics))),
+        })
+    }
+
+    fn resolve_limits(
         &self,
         prompt_len: usize,
         requested_max_tokens: Option<usize>,
         ignore_eos: bool,
     ) -> Result<(usize, i32, i32, Vec<i32>), usize> {
-        let max_ctx = self.session_cfg.max_ctx.max(1);
+        let cfg = &self.session_cfg;
+        let max_ctx = cfg.max_ctx.max(1);
         if prompt_len >= max_ctx {
             return Err(max_ctx);
         }
-        let remaining_ctx = max_ctx - prompt_len;
-        let effective_default = if self.session_cfg.default_max_tokens > 0 {
-            self.session_cfg.default_max_tokens
+        let remaining = max_ctx - prompt_len;
+        let default_max = if cfg.default_max_tokens > 0 {
+            cfg.default_max_tokens
         } else {
-            remaining_ctx
+            remaining
         };
-        let max_tokens = match requested_max_tokens {
-            Some(requested) => requested.min(remaining_ctx),
-            None => effective_default.min(remaining_ctx),
-        };
-        let base_eos_id = if self.session_cfg.eos_id >= 0 {
-            self.session_cfg.eos_id
+        let max_tokens = requested_max_tokens.unwrap_or(default_max).min(remaining);
+        let base_eos_id = if cfg.eos_id >= 0 {
+            cfg.eos_id
         } else {
             self.tokenizer.eos_token_id()
         };
@@ -337,20 +372,12 @@ impl ModelSession {
         ))
     }
 
-    pub(crate) fn resolve_vision_token_ids(&self) -> Result<VisionTokenIds, String> {
-        resolve_vision_token_ids(&self.tokenizer)
-    }
-
-    pub(crate) fn chat_template_style(&self) -> ChatTemplateStyle {
-        self.tokenizer.chat_template_style()
-    }
-
-    pub(crate) async fn encode_chat_messages_async(
+    async fn encode_chat_async(
         self: &Arc<Self>,
         messages: Vec<ChatMessage>,
         template_style: ChatTemplateStyle,
         enable_thinking: bool,
-        use_splice_cache: bool,
+        use_splice: bool,
     ) -> Result<
         (
             Vec<ChatMessage>,
@@ -362,7 +389,7 @@ impl ModelSession {
         let session = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             let mut splice_hits = 0usize;
-            let encoded = if use_splice_cache {
+            let encoded = if use_splice {
                 let mut lookup = |prev_hash: u64, norm_c: &str, norm_r: &str| {
                     let hit =
                         lock_unpoison(&session.assistant_cache).find(prev_hash, norm_c, norm_r);
@@ -392,7 +419,7 @@ impl ModelSession {
         .await
     }
 
-    pub(crate) async fn encode_raw_prompt_async(
+    async fn encode_raw_async(
         self: &Arc<Self>,
         prompt: String,
     ) -> Result<Result<Vec<i32>, TokenizerError>, tokio::task::JoinError> {
@@ -400,22 +427,7 @@ impl ModelSession {
         tokio::task::spawn_blocking(move || session.tokenizer.encode(&prompt)).await
     }
 
-    pub(crate) fn new_detokenizer(&self) -> IncrementalDetokenizer<'_> {
-        IncrementalDetokenizer::new(&self.tokenizer)
-    }
-
-    pub(crate) fn decode_tokens(&self, tokens: &[i32]) -> String {
-        self.tokenizer.decode(tokens, true).unwrap_or_default()
-    }
-
-    pub(crate) fn decode_token(&self, token_id: u32) -> String {
-        i32::try_from(token_id)
-            .ok()
-            .and_then(|id| self.tokenizer.decode(&[id], false).ok())
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn spawn_engine_generation(
+    fn spawn_engine_generation(
         &self,
         cmpl_id: String,
         prompt_len: usize,
@@ -430,10 +442,11 @@ impl ModelSession {
     ) {
         let child_cancel = self.cancel.child_token();
         let (token_tx, token_rx) = mpsc::channel::<TokenBatch>(64);
-        let engine = Arc::clone(&self.engine);
-        let sem = Arc::clone(&self.gpu_semaphore);
-        let task_cancel = child_cancel.clone();
-
+        let (engine, sem, task_cancel) = (
+            Arc::clone(&self.engine),
+            Arc::clone(&self.gpu_semaphore),
+            child_cancel.clone(),
+        );
         let engine_task = tokio::spawn(async move {
             let permit = match admitted.pre_acquired_permit.take() {
                 Some(p) => Ok(p),
@@ -444,25 +457,19 @@ impl ModelSession {
             }
             let t_run = Instant::now();
             let (res, active_guard) = match permit {
+                Ok(_permit) if task_cancel.is_cancelled() => (
+                    Err(InferenceError::Execution("request cancelled".into())),
+                    None,
+                ),
                 Ok(_permit) => {
-                    if task_cancel.is_cancelled() {
-                        (
-                            Err(InferenceError::Execution("request cancelled".into())),
-                            None,
-                        )
-                    } else {
-                        if let Some(ref tracker) = activity {
-                            tracker.mark_activity();
-                        }
-                        metrics.begin_request_with_id(&cmpl_id, prompt_len, 0);
-                        let guard = ActiveRequestGuard::new(
-                            Arc::clone(&metrics),
-                            cmpl_id,
-                            activity.clone(),
-                        );
-                        let res = engine.generate(gen_req, token_tx, task_cancel).await;
-                        (res, Some(guard))
+                    if let Some(ref tracker) = activity {
+                        tracker.mark_activity();
                     }
+                    metrics.begin_request_with_id(&cmpl_id, prompt_len, 0);
+                    let guard =
+                        ActiveRequestGuard::new(Arc::clone(&metrics), cmpl_id, activity.clone());
+                    let res = engine.generate(gen_req, token_tx, task_cancel).await;
+                    (res, Some(guard))
                 }
                 Err(_) => (
                     Err(InferenceError::Execution("server shutting down".into())),
@@ -471,7 +478,6 @@ impl ModelSession {
             };
             (t_run, res, active_guard)
         });
-
         (token_rx, engine_task, child_cancel)
     }
 }
@@ -505,9 +511,10 @@ impl ActivityTracker {
     }
 }
 
-/// Validated, tokenized raw text prompt and server-derived request metadata for `/v1/completions`.
-pub(crate) struct EncodedCompletionPrompt {
+/// Validated, tokenized prompt and server-derived request metadata shared by chat and raw completions.
+pub(crate) struct EncodedPrompt {
     pub(crate) prompt_ids: Vec<i32>,
+    pub(crate) multimodal_inputs: Vec<MultimodalEmbedding>,
     pub(crate) cache_plan: PromptCachePlan,
     pub(crate) max_tokens: usize,
     pub(crate) effective_eos_id: i32,
@@ -519,15 +526,10 @@ pub(crate) struct EncodedCompletionPrompt {
     pub(crate) session_log_enabled: bool,
 }
 
-/// Validated, tokenized chat prompt and server-derived request metadata.
+/// Chat-specific prompt metadata layered on top of [`EncodedPrompt`].
 pub(crate) struct EncodedChatPrompt {
+    pub(crate) base: EncodedPrompt,
     pub(crate) messages: Vec<ChatMessage>,
-    pub(crate) prompt_ids: Vec<i32>,
-    pub(crate) multimodal_inputs: Vec<MultimodalEmbedding>,
-    pub(crate) cache_plan: PromptCachePlan,
-    pub(crate) max_tokens: usize,
-    pub(crate) effective_eos_id: i32,
-    pub(crate) effective_stop_token_ids: Vec<i32>,
     pub(crate) sys_tokens: usize,
     pub(crate) splice_hits: usize,
     pub(crate) assistant_turns: usize,
@@ -535,11 +537,6 @@ pub(crate) struct EncodedChatPrompt {
     pub(crate) template_style: ChatTemplateStyle,
     pub(crate) enable_thinking: bool,
     pub(crate) initially_in_think: bool,
-    pub(crate) cache_key_hash: Option<u32>,
-    pub(crate) allow_l3_spill: bool,
-    pub(crate) lcp: LcpResult,
-    pub(crate) model_name: String,
-    pub(crate) session_log_enabled: bool,
 }
 
 /// Admission ticket granting either an immediate GPU slot or a queued slot.
@@ -623,6 +620,52 @@ pub(crate) struct ChatContext {
     activity: Option<Arc<ActivityTracker>>,
 }
 
+/// Awaits `engine_task` and returns `(queue_wait_ms, result, active_guard)`.
+pub(crate) async fn await_engine_task(
+    engine_task: EngineTaskHandle,
+    t_enqueue: Instant,
+) -> (
+    f64,
+    Result<GenMetrics, InferenceError>,
+    Option<ActiveRequestGuard>,
+) {
+    let (t_run, gen_res, active_guard) = match engine_task.await {
+        Ok(triple) => triple,
+        Err(e) => (
+            t_enqueue,
+            Err(InferenceError::Execution(format!(
+                "engine task panicked: {e}"
+            ))),
+            None,
+        ),
+    };
+    let queue_wait_ms = t_run.saturating_duration_since(t_enqueue).as_secs_f64() * 1000.0;
+    (queue_wait_ms, gen_res, active_guard)
+}
+
+fn hash_cache_key(key: Option<&str>) -> Option<u32> {
+    key.map(|s| fnv1a_32(&s.as_bytes()[..s.len().min(128)]))
+}
+
+fn server_error_resp(msg: &str, code: &'static str) -> Response {
+    openai_error_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        msg,
+        "server_error",
+        Some(code),
+    )
+}
+
+fn map_tok_join<T>(res: Result<T, tokio::task::JoinError>) -> Result<T, Box<Response>> {
+    res.map_err(|e| {
+        tracing::error!(error = %e, "tokenization blocking task failed");
+        Box::new(server_error_resp(
+            "Internal tokenization error",
+            "tokenization_error",
+        ))
+    })
+}
+
 impl ChatContext {
     pub(crate) fn new(
         session: Arc<ModelSession>,
@@ -670,22 +713,8 @@ impl ChatContext {
             &self.metrics,
             &self.session_logger,
             &self.session.model_id,
-            &CompletionLog {
-                cmpl_id: &params.cmpl_id,
-                client_ip: &params.client_ip,
-                stream: outcome.stream,
-                prompt_tokens: params.prompt_len,
-                temperature: params.temperature,
-                finish_reason: outcome.finish_reason,
-                queue_wait_ms: outcome.queue_wait_ms,
-                ttft_ms: outcome.ttft_ms,
-                wall_s: outcome.wall_s,
-                content: outcome.content,
-                reasoning: outcome.reasoning,
-                tool_calls: outcome.tool_calls,
-                gen: outcome.gen,
-                forensics: &params.forensics,
-            },
+            params,
+            outcome,
             rec,
         );
         if let Some(guard) = active_guard.as_mut() {
@@ -709,93 +738,100 @@ impl ChatContext {
         )
     }
 
+    fn reject_unavailable(&self, message: &str, code: &'static str) -> Response {
+        self.metrics.record_http_rejection(503);
+        let mut resp = openai_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            message,
+            "server_error",
+            Some(code),
+        );
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        resp
+    }
+
+    fn map_tok_err<T>(&self, res: Result<T, TokenizerError>) -> Result<T, Box<Response>> {
+        res.map_err(|e| {
+            Box::new(self.reject_bad_request(
+                format!("Tokenization error: {e}"),
+                Some("tokenization_error"),
+            ))
+        })
+    }
+
+    async fn encode_vision_images(
+        &self,
+        images: Vec<Vec<u8>>,
+    ) -> Result<(Vec<xedeek_hf::vision::VisionEmbedding>, VisionTokenIds), Box<Response>> {
+        let vision_ids = self
+            .session
+            .resolve_vision_token_ids()
+            .map_err(|msg| Box::new(self.reject_bad_request(msg, Some("vision_not_supported"))))?;
+        let encoder = match self.session.get_or_load_vision_encoder().await {
+            Ok(enc) => enc,
+            Err(VisionLoadError::NotConfigured) => {
+                return Err(Box::new(self.reject_bad_request(
+                    "Vision input is not enabled for this model: no vision encoder weights found in model directory",
+                    Some("vision_not_configured"),
+                )));
+            }
+            Err(VisionLoadError::Failed { path, detail }) => {
+                tracing::error!(path = %path.display(), error = %detail, "failed to load CPU vision encoder");
+                return Err(Box::new(server_error_resp(
+                    "Vision encoder failed to initialize",
+                    "vision_load_error",
+                )));
+            }
+        };
+        let enc_res = tokio::task::spawn_blocking(move || {
+            images
+                .iter()
+                .map(|img| encoder.encode_image_bytes(img))
+                .collect::<Result<Vec<_>, VisionError>>()
+        })
+        .await;
+        let embeddings = match enc_res {
+            Ok(Ok(embs)) => embs,
+            Ok(Err(e)) => {
+                return Err(Box::new(self.reject_bad_request(
+                    format!("Image encoding failed: {e}"),
+                    Some("invalid_image"),
+                )));
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "vision encode blocking task failed");
+                return Err(Box::new(server_error_resp(
+                    "Vision encoding failed unexpectedly",
+                    "vision_encode_error",
+                )));
+            }
+        };
+        for (idx, emb) in embeddings.iter().enumerate() {
+            tracing::info!(
+                image_index = idx,
+                grid_thw = ?emb.grid_thw,
+                num_tokens = emb.num_tokens,
+                encode_ms = format_args!("{:.1}", emb.encode_ms),
+                "CPU ViT encoded image (0 B VRAM)"
+            );
+        }
+        Ok((embeddings, vision_ids))
+    }
+
     /// Parses, tokenizes (with assistant-turn splice cache), validates context limits,
     /// constructs the prefix cache plan, and records prompt LCP forensics.
     pub(crate) async fn encode_chat_request(
         &self,
         req: &mut ValidatedChatRequest,
     ) -> Result<EncodedChatPrompt, Box<Response>> {
-        let images = match extract_multimodal_images_in_place(&mut req.body) {
-            Ok(v) => v,
-            Err(msg) => {
-                return Err(Box::new(
-                    self.reject_bad_request(msg, Some("invalid_image_url")),
-                ));
-            }
-        };
-
+        let images = extract_multimodal_images_in_place(&mut req.body)
+            .map_err(|msg| Box::new(self.reject_bad_request(msg, Some("invalid_image_url"))))?;
         let vision_data = if images.is_empty() {
             None
         } else {
-            let vision_ids = match self.session.resolve_vision_token_ids() {
-                Ok(ids) => ids,
-                Err(msg) => {
-                    return Err(Box::new(
-                        self.reject_bad_request(msg, Some("vision_not_supported")),
-                    ));
-                }
-            };
-            let encoder = match self.session.get_or_load_vision_encoder().await {
-                Ok(enc) => enc,
-                Err(VisionLoadError::NotConfigured) => {
-                    return Err(Box::new(self.reject_bad_request(
-                        "Vision input is not enabled for this model: no vision encoder weights found in model directory",
-                        Some("vision_not_configured"),
-                    )));
-                }
-                Err(VisionLoadError::Failed { path, detail }) => {
-                    tracing::error!(
-                        path = %path.display(),
-                        error = %detail,
-                        "failed to load CPU vision encoder"
-                    );
-                    return Err(Box::new(openai_error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Vision encoder failed to initialize",
-                        "server_error",
-                        Some("vision_load_error"),
-                    )));
-                }
-            };
-            let enc_res = tokio::task::spawn_blocking(move || {
-                let mut out = Vec::with_capacity(images.len());
-                for img_bytes in &images {
-                    out.push(encoder.encode_image_bytes(img_bytes)?);
-                }
-                Ok::<Vec<_>, VisionError>(out)
-            })
-            .await;
-            let embeddings = match enc_res {
-                Ok(Ok(embs)) => embs,
-                Ok(Err(e)) => {
-                    return Err(Box::new(self.reject_bad_request(
-                        format!("Image encoding failed: {e}"),
-                        Some("invalid_image"),
-                    )));
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "vision encode blocking task failed");
-                    return Err(Box::new(openai_error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Vision encoding failed unexpectedly",
-                        "server_error",
-                        Some("vision_encode_error"),
-                    )));
-                }
-            };
-            for (idx, emb) in embeddings.iter().enumerate() {
-                tracing::info!(
-                    image_index = idx,
-                    grid_thw = ?emb.grid_thw,
-                    num_tokens = emb.num_tokens,
-                    encode_ms = format_args!("{:.1}", emb.encode_ms),
-                    "CPU ViT encoded image (0 B VRAM)"
-                );
-            }
-            Some((embeddings, vision_ids))
+            Some(self.encode_vision_images(images).await?)
         };
-
-        let has_images = vision_data.is_some();
 
         let template_style = self.session.chat_template_style();
         let messages = parse_chat_messages(&req.body, template_style);
@@ -807,43 +843,24 @@ impl ChatContext {
             .last()
             .map_or(0, |m| hash_chat_turn_fnv1a(&m.role, &m.content));
 
-        let tok_res = self
-            .session
-            .encode_chat_messages_async(messages, template_style, enable_thinking, !has_images)
-            .await;
-
-        let (messages, encoded, splice_hits) = match tok_res {
-            Ok(triple) => triple,
-            Err(e) => {
-                tracing::error!(error = %e, "tokenization blocking task failed");
-                return Err(Box::new(openai_error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Internal tokenization error",
-                    "server_error",
-                    Some("tokenization_error"),
-                )));
+        let (messages, encoded, splice_hits) = map_tok_join(
+            self.session
+                .encode_chat_async(
+                    messages,
+                    template_style,
+                    enable_thinking,
+                    vision_data.is_none(),
+                )
+                .await,
+        )?;
+        let (raw_prompt_ids, explicit_bps) = self.map_tok_err(encoded)?;
+        let (prompt_ids, multimodal_inputs) = match vision_data {
+            Some((embs, vision_ids)) => {
+                expand_vision_placeholders_with_ids(&raw_prompt_ids, embs, vision_ids).map_err(
+                    |msg| Box::new(self.reject_bad_request(msg, Some("vision_tokenization_error"))),
+                )?
             }
-        };
-        let (raw_prompt_ids, explicit_bps) = match encoded {
-            Ok(pair) => pair,
-            Err(e) => {
-                return Err(Box::new(self.reject_bad_request(
-                    format!("Tokenization error: {e}"),
-                    Some("tokenization_error"),
-                )));
-            }
-        };
-        let (prompt_ids, multimodal_inputs) = if let Some((embs, vision_ids)) = vision_data {
-            match expand_vision_placeholders_with_ids(&raw_prompt_ids, embs, vision_ids) {
-                Ok(pair) => pair,
-                Err(msg) => {
-                    return Err(Box::new(
-                        self.reject_bad_request(msg, Some("vision_tokenization_error")),
-                    ));
-                }
-            }
-        } else {
-            (raw_prompt_ids, Vec::new())
+            None => (raw_prompt_ids, Vec::new()),
         };
         let (max_tokens, base_eos_id, effective_eos_id, effective_stop_token_ids) = self
             .resolve_generation_limits(
@@ -853,55 +870,59 @@ impl ChatContext {
                 "Empty prompt after chat formatting",
             )?;
 
-        let mut cache_plan = PromptCachePlan::default();
-        for bp in explicit_bps {
-            if bp >= MIN_PREFIX_CHECKPOINT_TOKENS {
-                cache_plan.explicit_breakpoints.push(bp);
-            }
-        }
-        cache_plan.explicit_breakpoints.sort_unstable();
-        cache_plan.explicit_breakpoints.dedup();
+        let mut explicit_breakpoints: Vec<usize> = explicit_bps
+            .into_iter()
+            .filter(|&bp| bp >= MIN_PREFIX_CHECKPOINT_TOKENS)
+            .collect();
+        explicit_breakpoints.sort_unstable();
+        explicit_breakpoints.dedup();
 
         let mut sys_tokens = 0usize;
+        let mut turn_prefix_len = 0usize;
         if base_eos_id >= 0 {
             if messages.first().is_some_and(|m| m.role == "system") {
                 if let Some(idx) = prompt_ids.iter().position(|&id| id == base_eos_id) {
-                    cache_plan.sys_prefix_len = idx + 1;
                     sys_tokens = idx + 1;
                 }
             }
             if messages.len() >= 4 {
-                let mut seen_last = false;
-                for i in (0..prompt_ids.len()).rev() {
-                    if prompt_ids[i] == base_eos_id {
-                        if seen_last {
-                            cache_plan.turn_prefix_len = i + 1;
-                            break;
-                        }
-                        seen_last = true;
-                    }
+                if let Some(idx) = prompt_ids
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter(|&(_, &id)| id == base_eos_id)
+                    .nth(1)
+                    .map(|(i, _)| i)
+                {
+                    turn_prefix_len = idx + 1;
                 }
             }
         }
 
-        let cache_key_hash = req
-            .prompt_cache_key
-            .as_deref()
-            .map(|s| fnv1a_32(&s.as_bytes()[..s.len().min(128)]));
-        let allow_l3_spill = req.allow_l3_spill;
-        cache_plan.has_cache_key = cache_key_hash.is_some();
-        cache_plan.allow_l3_spill = allow_l3_spill;
-
+        let cache_key_hash = hash_cache_key(req.prompt_cache_key.as_deref());
+        let cache_plan = PromptCachePlan {
+            sys_prefix_len: sys_tokens,
+            turn_prefix_len,
+            explicit_breakpoints,
+            has_cache_key: cache_key_hash.is_some(),
+            allow_l3_spill: req.allow_l3_spill,
+        };
         let lcp = self.session.record_prompt_lcp(&prompt_ids, sys_tokens);
-
         Ok(EncodedChatPrompt {
+            base: EncodedPrompt {
+                prompt_ids,
+                multimodal_inputs,
+                cache_plan,
+                max_tokens,
+                effective_eos_id,
+                effective_stop_token_ids,
+                cache_key_hash,
+                allow_l3_spill: req.allow_l3_spill,
+                lcp,
+                model_name: self.session.model_id.clone(),
+                session_log_enabled: self.session_logger.enabled(),
+            },
             messages,
-            prompt_ids,
-            multimodal_inputs,
-            cache_plan,
-            max_tokens,
-            effective_eos_id,
-            effective_stop_token_ids,
             sys_tokens,
             splice_hits,
             assistant_turns,
@@ -909,11 +930,6 @@ impl ChatContext {
             template_style,
             enable_thinking,
             initially_in_think,
-            cache_key_hash,
-            allow_l3_spill,
-            lcp,
-            model_name: self.session.model_id.clone(),
-            session_log_enabled: self.session_logger.enabled(),
         })
     }
 
@@ -922,34 +938,9 @@ impl ChatContext {
     pub(crate) async fn encode_completion_request(
         &self,
         req: &ValidatedCompletionRequest,
-    ) -> Result<EncodedCompletionPrompt, Box<Response>> {
-        let tok_res = self
-            .session
-            .encode_raw_prompt_async(req.prompt.clone())
-            .await;
-
-        let encoded = match tok_res {
-            Ok(res) => res,
-            Err(e) => {
-                tracing::error!(error = %e, "tokenization blocking task failed");
-                return Err(Box::new(openai_error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Internal tokenization error",
-                    "server_error",
-                    Some("tokenization_error"),
-                )));
-            }
-        };
-        let prompt_ids = match encoded {
-            Ok(ids) => ids,
-            Err(e) => {
-                return Err(Box::new(self.reject_bad_request(
-                    format!("Tokenization error: {e}"),
-                    Some("tokenization_error"),
-                )));
-            }
-        };
-
+    ) -> Result<EncodedPrompt, Box<Response>> {
+        let encoded = map_tok_join(self.session.encode_raw_async(req.prompt.clone()).await)?;
+        let prompt_ids = self.map_tok_err(encoded)?;
         let (max_tokens, _base_eos_id, effective_eos_id, effective_stop_token_ids) = self
             .resolve_generation_limits(
                 prompt_ids.len(),
@@ -957,28 +948,22 @@ impl ChatContext {
                 req.ignore_eos,
                 "Prompt tokenized to zero tokens",
             )?;
-
-        let cache_key_hash = req
-            .prompt_cache_key
-            .as_deref()
-            .map(|s| fnv1a_32(&s.as_bytes()[..s.len().min(128)]));
-        let allow_l3_spill = req.allow_l3_spill;
+        let cache_key_hash = hash_cache_key(req.prompt_cache_key.as_deref());
         let cache_plan = PromptCachePlan {
             has_cache_key: cache_key_hash.is_some(),
-            allow_l3_spill,
+            allow_l3_spill: req.allow_l3_spill,
             ..PromptCachePlan::default()
         };
-
         let lcp = self.session.record_prompt_lcp(&prompt_ids, 0);
-
-        Ok(EncodedCompletionPrompt {
+        Ok(EncodedPrompt {
             prompt_ids,
+            multimodal_inputs: Vec::new(),
             cache_plan,
             max_tokens,
             effective_eos_id,
             effective_stop_token_ids,
             cache_key_hash,
-            allow_l3_spill,
+            allow_l3_spill: req.allow_l3_spill,
             lcp,
             model_name: self.session.model_id.clone(),
             session_log_enabled: self.session_logger.enabled(),
@@ -997,7 +982,6 @@ impl ChatContext {
                 self.reject_bad_request(empty_prompt_msg, Some("empty_prompt")),
             ));
         }
-
         self.session
             .resolve_limits(prompt_len, requested_max_tokens, ignore_eos)
             .map_err(|max_ctx| {
@@ -1011,61 +995,16 @@ impl ChatContext {
     /// Checks admission limits for this session, returning an [`AdmittedSlot`] or a 503 response.
     pub(crate) fn admit_request(&self) -> Result<AdmittedSlot, Box<Response>> {
         if self.session.is_cancelled() {
-            self.metrics.record_http_rejection(503);
-            let mut resp = openai_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Server not ready",
-                "server_error",
-                Some("server_not_ready"),
-            );
-            resp.headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-            return Err(Box::new(resp));
+            return Err(Box::new(
+                self.reject_unavailable("Server not ready", "server_not_ready"),
+            ));
         }
-
         if let Some(ref tracker) = self.activity {
             tracker.mark_activity();
         }
-
-        if self.session.fail_fast_on_full() {
-            if let Some(permit) = self.session.try_acquire_slot_owned() {
-                return Ok(AdmittedSlot {
-                    pre_acquired_permit: Some(permit),
-                    queue_slot: None,
-                });
-            }
-            self.metrics.record_http_rejection(503);
-            let mut resp = openai_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Server busy; all batch slots active",
-                "server_error",
-                Some("server_busy"),
-            );
-            resp.headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-            return Err(Box::new(resp));
-        }
-
-        let prev_queued = self.metrics.inc_queued_requests();
-        let max_queued = self.session.max_queued_requests();
-        if max_queued > 0 && prev_queued >= max_queued as i64 {
-            self.metrics.dec_queued_requests();
-            self.metrics.record_http_rejection(503);
-            let mut resp = openai_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Server busy; too many queued requests",
-                "server_error",
-                Some("server_busy"),
-            );
-            resp.headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-            return Err(Box::new(resp));
-        }
-
-        Ok(AdmittedSlot {
-            pre_acquired_permit: None,
-            queue_slot: Some(QueueSlot::new(Arc::clone(&self.metrics))),
-        })
+        self.session
+            .try_admit_slot(&self.metrics)
+            .map_err(|(msg, code)| Box::new(self.reject_unavailable(msg, code)))
     }
 
     /// Spawns the background engine generation task under the session's GPU semaphore and

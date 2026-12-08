@@ -13,6 +13,7 @@ pub fn current_utc_date() -> String {
     format!("{:04}-{:02}-{:02}", d.year(), u8::from(d.month()), d.day())
 }
 
+#[derive(Default)]
 pub(crate) struct ActiveWriter {
     pub(crate) file: Option<File>,
     pub(crate) date: String,
@@ -20,14 +21,6 @@ pub(crate) struct ActiveWriter {
 }
 
 impl ActiveWriter {
-    pub(crate) fn new() -> Self {
-        Self {
-            file: None,
-            date: String::new(),
-            size: 0,
-        }
-    }
-
     pub(crate) fn close(&mut self) {
         if let Some(mut f) = self.file.take() {
             let _ = f.flush();
@@ -69,10 +62,9 @@ pub(crate) fn write_record_to_disk(
         prune_rotated_files(dir, &date, max_bytes);
     }
 
-    let mut rotated = false;
-    if writer.size > 0 && writer.size.saturating_add(line.len()) > max_bytes {
-        rotated = rotate_files(dir, max_bytes, writer, &date);
-    }
+    let rotated = writer.size > 0
+        && writer.size.saturating_add(line.len()) > max_bytes
+        && rotate_files(dir, max_bytes, writer, &date);
 
     let mut written = false;
     if let Some(f) = writer.file.as_mut() {
@@ -96,8 +88,9 @@ fn rotate_files(dir: &Path, max_bytes: usize, writer: &mut ActiveWriter, date: &
         .flatten()
         .flatten()
         .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            name.strip_prefix(&base_prefix)?
+            e.file_name()
+                .to_string_lossy()
+                .strip_prefix(&base_prefix)?
                 .parse::<u32>()
                 .ok()
                 .filter(|&n| n > 0)
@@ -105,105 +98,82 @@ fn rotate_files(dir: &Path, max_bytes: usize, writer: &mut ActiveWriter, date: &
         .collect();
     suffixes.sort_unstable_by(|a, b| b.cmp(a));
     for k in suffixes {
-        let src = dir.join(format!("{base_prefix}{k}"));
-        let dst = dir.join(format!("{base_prefix}{}", k.saturating_add(1)));
-        let _ = fs::rename(src, dst);
+        let _ = fs::rename(
+            dir.join(format!("{base_prefix}{k}")),
+            dir.join(format!("{base_prefix}{}", k.saturating_add(1))),
+        );
     }
-    let rotated = if base_path.exists() {
-        let dst1 = dir.join(format!("{base_prefix}1"));
-        fs::rename(&base_path, dst1).is_ok()
-    } else {
-        false
-    };
+    let rotated =
+        base_path.exists() && fs::rename(&base_path, dir.join(format!("{base_prefix}1"))).is_ok();
     prune_rotated_files(dir, date, max_bytes);
     let _ = writer.open(dir, date);
     rotated
 }
 
 pub(crate) fn prune_rotated_files(dir: &Path, active_date: &str, max_bytes: usize) {
-    struct Rotated {
-        path: PathBuf,
-        date: String,
-        size: usize,
-        suffix: u32,
-        name: String,
-    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut rotated = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(after_prefix) = name.strip_prefix("sessions-") else {
-            continue;
-        };
-        let Some((date, rest)) = after_prefix.split_once(".jsonl") else {
-            continue;
-        };
-        if date.is_empty() {
-            continue;
-        }
-        let suffix = if rest.is_empty() {
-            if date == active_date {
-                continue;
+    let mut rotated: Vec<(PathBuf, String, u32, String, usize)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_file() {
+                return None;
             }
-            0
-        } else if let Some(num_str) = rest.strip_prefix('.') {
-            let Ok(n) = num_str.parse::<u32>() else {
-                continue;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let (date, rest) = name.strip_prefix("sessions-")?.split_once(".jsonl")?;
+            if date.is_empty() {
+                return None;
+            }
+            let suffix = if rest.is_empty() {
+                if date == active_date {
+                    return None;
+                }
+                0
+            } else {
+                rest.strip_prefix('.')?
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&n| n > 0)?
             };
-            if n == 0 {
-                continue;
-            }
-            n
-        } else {
-            continue;
-        };
-        let size = entry.metadata().map_or(0, |m| m.len() as usize);
-        rotated.push(Rotated {
-            path,
-            date: date.to_owned(),
-            size,
-            suffix,
-            name,
-        });
-    }
+            let size = entry.metadata().map_or(0, |m| m.len() as usize);
+            Some((path, date.to_owned(), suffix, name, size))
+        })
+        .collect();
 
     rotated.sort_by(|a, b| {
-        b.date
-            .cmp(&a.date)
-            .then_with(|| a.suffix.cmp(&b.suffix))
-            .then_with(|| b.name.cmp(&a.name))
+        b.1.cmp(&a.1)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| b.3.cmp(&a.3))
     });
 
     let mut kept = 0usize;
-    for item in rotated {
-        if kept.saturating_add(item.size) <= max_bytes {
-            kept = kept.saturating_add(item.size);
+    for (path, _, _, _, size) in rotated {
+        if kept.saturating_add(size) <= max_bytes {
+            kept = kept.saturating_add(size);
         } else {
-            let _ = fs::remove_file(item.path);
+            let _ = fs::remove_file(path);
         }
     }
 }
 
-#[cfg(unix)]
 pub(crate) fn set_dir_permissions_0700(dir: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
-#[cfg(not(unix))]
-pub(crate) fn set_dir_permissions_0700(_dir: &Path) {}
-
-#[cfg(unix)]
 fn set_file_permissions_0600(file: &File) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = file;
 }
-
-#[cfg(not(unix))]
-fn set_file_permissions_0600(_file: &File) {}

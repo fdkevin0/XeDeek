@@ -12,68 +12,27 @@
 //! - Physical `scales` layout: `[n_tile][k_blk64][g (0..1)][n_in (0..15)]` of raw `UE8M0` `u8`
 //!   (`32 B` per `(n_tile, k_blk64)` = one 32-byte LSC block load).
 
-use crate::quant::f16_bits_to_f32;
-use crate::quant::nvfp4::decode_e2m1_nibble;
+use crate::quant::{
+    check_len_eq, dequantize_unpack_fp4, impl_fp4_spec, ref_gemm_f16_x_f32_w, tile_fp4_row,
+    validate_tiled_shape,
+};
 use crate::CoreError;
 
 /// Layout constants and index math for `MXFP4_G32`.
 pub struct Mxfp4G32Spec;
 
 impl Mxfp4G32Spec {
-    /// Number of `K` elements sharing a single `UE8M0` exponent scale (`32`).
+    /// Number of `K` elements sharing a single UE8M0 scale (`32`).
     pub const GROUP_SIZE: usize = 32;
-    /// Tiled `K` block width (`64` = 2 groups of 32 -> `512 B` weights + `32 B` scales per tile).
+    /// Tiled `K` block width (`64`).
     pub const K_BLOCK: usize = 64;
-    /// Number of `UE8M0` groups per `K_BLOCK` (`2`).
-    pub const GROUPS_PER_KBLOCK: usize = Self::K_BLOCK / Self::GROUP_SIZE;
-    /// Number of 4-bit E2M1 weights packed into each `u32` (`8`).
+    /// Number of 4-bit nibbles packed into each `u32` (`8`).
     pub const PACK_PER_U32: usize = 8;
-    /// Number of `u32` sub-blocks per MXFP4 group of 32 (`4`).
-    pub const SUBS_PER_GROUP: usize = Self::GROUP_SIZE / Self::PACK_PER_U32;
-    /// Number of `u32` sub-blocks per `K_BLOCK` (`8`).
-    pub const SUBS_PER_KBLOCK: usize = Self::K_BLOCK / Self::PACK_PER_U32;
     /// Output-channel tile width (`16` rows).
     pub const TILE_N: usize = 16;
-
-    /// Total `u32` elements in the packed `qweight` buffer for an `[n, k]` matrix.
-    #[must_use]
-    pub const fn qweight_u32_count(n: usize, k: usize) -> usize {
-        n * k / Self::PACK_PER_U32
-    }
-
-    /// Total `u8` (`UE8M0`) scale bytes for an `[n, k]` matrix.
-    #[must_use]
-    pub const fn scale_u8_count(n: usize, k: usize) -> usize {
-        n * (k / Self::GROUP_SIZE)
-    }
-
-    /// Combined byte size of `qweight` (`4.0 bpp`) and `scales` (`0.25 bpp`) = `4.25 bpp`.
-    #[must_use]
-    pub const fn total_weight_bytes(n: usize, k: usize) -> usize {
-        Self::qweight_u32_count(n, k) * core::mem::size_of::<u32>() + Self::scale_u8_count(n, k)
-    }
-
-    /// Linear `u32` index into `qweight` for `(n, k_blk64, k_sub)` (`k_sub in 0..8`).
-    #[must_use]
-    pub const fn qweight_index(
-        n: usize,
-        k_blk64: usize,
-        k_sub: usize,
-        num_k_blocks: usize,
-    ) -> usize {
-        let n_tile = n / Self::TILE_N;
-        let n_in = n % Self::TILE_N;
-        ((n_tile * num_k_blocks + k_blk64) * Self::SUBS_PER_KBLOCK + k_sub) * Self::TILE_N + n_in
-    }
-
-    /// Linear `u8` index into `scales` for `(n, k_blk64, g)` (`g in 0..2`).
-    #[must_use]
-    pub const fn scale_index(n: usize, k_blk64: usize, g: usize, num_k_blocks: usize) -> usize {
-        let n_tile = n / Self::TILE_N;
-        let n_in = n % Self::TILE_N;
-        ((n_tile * num_k_blocks + k_blk64) * Self::GROUPS_PER_KBLOCK + g) * Self::TILE_N + n_in
-    }
 }
+
+impl_fp4_spec!(Mxfp4G32Spec);
 
 /// Validates that `n > 0`, `k > 0`, `n % 16 == 0`, and `k % 64 == 0`.
 ///
@@ -81,16 +40,13 @@ impl Mxfp4G32Spec {
 ///
 /// Returns [`CoreError::InvalidShape`] if any condition fails.
 pub fn validate_mxfp4_shape(n: usize, k: usize) -> Result<(), CoreError> {
-    if n == 0
-        || k == 0
-        || !n.is_multiple_of(Mxfp4G32Spec::TILE_N)
-        || !k.is_multiple_of(Mxfp4G32Spec::K_BLOCK)
-    {
-        return Err(CoreError::InvalidShape(
-            "MXFP4_G32 requires N % 16 == 0, K % 64 == 0, and N,K > 0",
-        ));
-    }
-    Ok(())
+    validate_tiled_shape(
+        n,
+        k,
+        Mxfp4G32Spec::TILE_N,
+        Mxfp4G32Spec::K_BLOCK,
+        "MXFP4_G32 requires N % 16 == 0, K % 64 == 0, and N,K > 0",
+    )
 }
 
 /// Decodes a single OCP `UE8M0` scale byte to exact `f32` (`2^(e - 127)`).
@@ -106,6 +62,35 @@ pub const fn decode_ue8m0_to_f32(e: u8) -> f32 {
     }
 }
 
+fn pack_mxfp4_rows(
+    hf_blocks: &[u8],
+    hf_scales: &[u8],
+    (n, k): (usize, usize),
+    (blocks_what, scales_what): (&'static str, &'static str),
+    dst_row_for: impl Fn(usize) -> usize,
+) -> Result<(Vec<u32>, Vec<u8>), CoreError> {
+    let num_groups = k / Mxfp4G32Spec::GROUP_SIZE;
+    let row_bytes = num_groups * 16;
+    check_len_eq(blocks_what, hf_blocks.len(), n * row_bytes)?;
+    check_len_eq(scales_what, hf_scales.len(), n * num_groups)?;
+
+    let num_k_blocks = k / Mxfp4G32Spec::K_BLOCK;
+    let mut qw = vec![0u32; Mxfp4G32Spec::qweight_u32_count(n, k)];
+    let mut sc = vec![0u8; Mxfp4G32Spec::scale_u8_count(n, k)];
+
+    for src_row in 0..n {
+        tile_fp4_row(
+            &hf_blocks[src_row * row_bytes..(src_row + 1) * row_bytes],
+            &hf_scales[src_row * num_groups..(src_row + 1) * num_groups],
+            dst_row_for(src_row),
+            num_k_blocks,
+            Mxfp4G32Spec::GROUPS_PER_KBLOCK,
+            (&mut qw, &mut sc),
+        );
+    }
+    Ok((qw, sc))
+}
+
 /// Losslessly tiles a single HuggingFace `MXFP4_G32` matrix (`blocks [n, k/32, 16]` +
 /// `scales [n, k/32]`) into canonical [`Mxfp4G32Spec`] `(qweight, scales)` buffers.
 ///
@@ -119,52 +104,13 @@ pub fn pack_mxfp4_from_hf_blocks(
     k: usize,
 ) -> Result<(Vec<u32>, Vec<u8>), CoreError> {
     validate_mxfp4_shape(n, k)?;
-    let num_groups = k / Mxfp4G32Spec::GROUP_SIZE;
-    let exp_blocks = n * num_groups * 16;
-    let exp_scales = n * num_groups;
-    if hf_blocks.len() != exp_blocks {
-        return Err(CoreError::BufferLengthMismatch {
-            what: "hf_mxfp4_blocks",
-            expected: exp_blocks,
-            actual: hf_blocks.len(),
-        });
-    }
-    if hf_scales.len() != exp_scales {
-        return Err(CoreError::BufferLengthMismatch {
-            what: "hf_mxfp4_scales",
-            expected: exp_scales,
-            actual: hf_scales.len(),
-        });
-    }
-
-    let num_k_blocks = k / Mxfp4G32Spec::K_BLOCK;
-    let row_bytes = num_groups * 16;
-    let mut qw = vec![0u32; Mxfp4G32Spec::qweight_u32_count(n, k)];
-    let mut sc = vec![0u8; Mxfp4G32Spec::scale_u8_count(n, k)];
-
-    for row in 0..n {
-        let b_row = &hf_blocks[row * row_bytes..(row + 1) * row_bytes];
-        let s_row = &hf_scales[row * num_groups..(row + 1) * num_groups];
-        for kb in 0..num_k_blocks {
-            for g in 0..Mxfp4G32Spec::GROUPS_PER_KBLOCK {
-                let grp = kb * Mxfp4G32Spec::GROUPS_PER_KBLOCK + g;
-                sc[Mxfp4G32Spec::scale_index(row, kb, g, num_k_blocks)] = s_row[grp];
-                let grp_bytes = &b_row[grp * 16..(grp + 1) * 16];
-                for s in 0..Mxfp4G32Spec::SUBS_PER_GROUP {
-                    let word = u32::from_le_bytes([
-                        grp_bytes[s * 4],
-                        grp_bytes[s * 4 + 1],
-                        grp_bytes[s * 4 + 2],
-                        grp_bytes[s * 4 + 3],
-                    ]);
-                    let k_sub = g * Mxfp4G32Spec::SUBS_PER_GROUP + s;
-                    qw[Mxfp4G32Spec::qweight_index(row, kb, k_sub, num_k_blocks)] = word;
-                }
-            }
-        }
-    }
-
-    Ok((qw, sc))
+    pack_mxfp4_rows(
+        hf_blocks,
+        hf_scales,
+        (n, k),
+        ("hf_mxfp4_blocks", "hf_mxfp4_scales"),
+        |row| row,
+    )
 }
 
 /// Losslessly tiles a row-interleaved HuggingFace `GptOss` `gate_up_proj` matrix
@@ -182,60 +128,19 @@ pub fn pack_mxfp4_gate_up_from_hf_blocks(
     k: usize,
 ) -> Result<(Vec<u32>, Vec<u8>), CoreError> {
     validate_mxfp4_shape(inter, k)?;
-    let n = 2 * inter;
-    let num_groups = k / Mxfp4G32Spec::GROUP_SIZE;
-    let exp_blocks = n * num_groups * 16;
-    let exp_scales = n * num_groups;
-    if hf_blocks.len() != exp_blocks {
-        return Err(CoreError::BufferLengthMismatch {
-            what: "hf_mxfp4_gate_up_blocks",
-            expected: exp_blocks,
-            actual: hf_blocks.len(),
-        });
-    }
-    if hf_scales.len() != exp_scales {
-        return Err(CoreError::BufferLengthMismatch {
-            what: "hf_mxfp4_gate_up_scales",
-            expected: exp_scales,
-            actual: hf_scales.len(),
-        });
-    }
-
-    let num_k_blocks = k / Mxfp4G32Spec::K_BLOCK;
-    let row_bytes = num_groups * 16;
-    let mut qw = vec![0u32; Mxfp4G32Spec::qweight_u32_count(n, k)];
-    let mut sc = vec![0u8; Mxfp4G32Spec::scale_u8_count(n, k)];
-
-    for i in 0..inter {
-        let nt = i / Mxfp4G32Spec::TILE_N;
-        let n_in = i % Mxfp4G32Spec::TILE_N;
-        let gate_dst_row = (2 * nt) * Mxfp4G32Spec::TILE_N + n_in;
-        let up_dst_row = (2 * nt + 1) * Mxfp4G32Spec::TILE_N + n_in;
-
-        for (src_row, dst_row) in [(2 * i, gate_dst_row), (2 * i + 1, up_dst_row)] {
-            let b_row = &hf_blocks[src_row * row_bytes..(src_row + 1) * row_bytes];
-            let s_row = &hf_scales[src_row * num_groups..(src_row + 1) * num_groups];
-            for kb in 0..num_k_blocks {
-                for g in 0..Mxfp4G32Spec::GROUPS_PER_KBLOCK {
-                    let grp = kb * Mxfp4G32Spec::GROUPS_PER_KBLOCK + g;
-                    sc[Mxfp4G32Spec::scale_index(dst_row, kb, g, num_k_blocks)] = s_row[grp];
-                    let grp_bytes = &b_row[grp * 16..(grp + 1) * 16];
-                    for s in 0..Mxfp4G32Spec::SUBS_PER_GROUP {
-                        let word = u32::from_le_bytes([
-                            grp_bytes[s * 4],
-                            grp_bytes[s * 4 + 1],
-                            grp_bytes[s * 4 + 2],
-                            grp_bytes[s * 4 + 3],
-                        ]);
-                        let k_sub = g * Mxfp4G32Spec::SUBS_PER_GROUP + s;
-                        qw[Mxfp4G32Spec::qweight_index(dst_row, kb, k_sub, num_k_blocks)] = word;
-                    }
-                }
-            }
-        }
-    }
-
-    Ok((qw, sc))
+    pack_mxfp4_rows(
+        hf_blocks,
+        hf_scales,
+        (2 * inter, k),
+        ("hf_mxfp4_gate_up_blocks", "hf_mxfp4_gate_up_scales"),
+        |src_row| {
+            let i = src_row / 2;
+            let is_up = src_row & 1;
+            let nt = i / Mxfp4G32Spec::TILE_N;
+            let n_in = i % Mxfp4G32Spec::TILE_N;
+            (2 * nt + is_up) * Mxfp4G32Spec::TILE_N + n_in
+        },
+    )
 }
 
 /// Unpacks tiled `MXFP4_G32` buffers back into dense row-major FP32 `W[n, k]`.
@@ -250,48 +155,14 @@ pub fn dequantize_unpack_mxfp4_g32(
     k: usize,
 ) -> Result<Vec<f32>, CoreError> {
     validate_mxfp4_shape(n, k)?;
-    let qw_expected = Mxfp4G32Spec::qweight_u32_count(n, k);
-    let sc_expected = Mxfp4G32Spec::scale_u8_count(n, k);
-    if qweight.len() != qw_expected {
-        return Err(CoreError::BufferLengthMismatch {
-            what: "mxfp4_qweight",
-            expected: qw_expected,
-            actual: qweight.len(),
-        });
-    }
-    if scales.len() != sc_expected {
-        return Err(CoreError::BufferLengthMismatch {
-            what: "mxfp4_scales",
-            expected: sc_expected,
-            actual: scales.len(),
-        });
-    }
-
-    let num_k_blocks = k / Mxfp4G32Spec::K_BLOCK;
-    let mut dst = vec![0.0f32; n * k];
-
-    for row in 0..n {
-        let row_slice = &mut dst[row * k..(row + 1) * k];
-        for kb in 0..num_k_blocks {
-            for g in 0..Mxfp4G32Spec::GROUPS_PER_KBLOCK {
-                let s = decode_ue8m0_to_f32(
-                    scales[Mxfp4G32Spec::scale_index(row, kb, g, num_k_blocks)],
-                );
-                let grp_base = kb * Mxfp4G32Spec::K_BLOCK + g * Mxfp4G32Spec::GROUP_SIZE;
-                for sub in 0..Mxfp4G32Spec::SUBS_PER_GROUP {
-                    let k_sub = g * Mxfp4G32Spec::SUBS_PER_GROUP + sub;
-                    let word = qweight[Mxfp4G32Spec::qweight_index(row, kb, k_sub, num_k_blocks)];
-                    let sub_base = grp_base + sub * Mxfp4G32Spec::PACK_PER_U32;
-                    for j in 0..Mxfp4G32Spec::PACK_PER_U32 {
-                        let nib = ((word >> (4 * j)) & 0x0F) as u8;
-                        row_slice[sub_base + j] = decode_e2m1_nibble(nib) * s;
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(dst)
+    dequantize_unpack_fp4(
+        qweight,
+        scales,
+        (n, k, Mxfp4G32Spec::GROUP_SIZE),
+        ("mxfp4_qweight", "mxfp4_scales"),
+        decode_ue8m0_to_f32,
+        |e2m1, s| e2m1 * s,
+    )
 }
 
 /// Reference FP64-accumulated GEMM: `Y[m, n] = X_f16[m, k] * W_mxfp4[n, k]^T`.
@@ -308,27 +179,9 @@ pub fn ref_gemm_mxfp4_g32(
     k: usize,
 ) -> Result<Vec<f32>, CoreError> {
     validate_mxfp4_shape(n, k)?;
-    if x_f16.len() != m * k {
-        return Err(CoreError::BufferLengthMismatch {
-            what: "x_f16",
-            expected: m * k,
-            actual: x_f16.len(),
-        });
-    }
+    check_len_eq("x_f16", x_f16.len(), m * k)?;
     let w = dequantize_unpack_mxfp4_g32(qweight, scales, n, k)?;
-    let mut y = vec![0.0f32; m * n];
-    for row_m in 0..m {
-        let xr = &x_f16[row_m * k..(row_m + 1) * k];
-        for row_n in 0..n {
-            let wr = &w[row_n * k..(row_n + 1) * k];
-            let mut acc = 0.0f64;
-            for col in 0..k {
-                acc += f64::from(f16_bits_to_f32(xr[col])) * f64::from(wr[col]);
-            }
-            y[row_m * n + row_n] = acc as f32;
-        }
-    }
-    Ok(y)
+    Ok(ref_gemm_f16_x_f32_w(x_f16, &w, m, n, k))
 }
 
 #[cfg(test)]
@@ -356,9 +209,6 @@ mod tests {
 
     #[test]
     fn pack_and_unpack_mxfp4_hf_blocks_bit_exact() {
-        // 16 x 64 matrix: 2 groups per row, 16 bytes per group.
-        // Row 0, grp 0: byte 0 = 0xB3 -> lo nibble 3 (+1.5), hi nibble 11 (-1.5), scale e=128 (2.0) -> +3.0, -3.0.
-        // Row 15, grp 1: byte 15 = 0x76 -> lo nibble 6 (+4.0), hi nibble 7 (+6.0), scale e=126 (0.5) -> +2.0, +3.0.
         let mut blocks = vec![0u8; 16 * 2 * 16];
         let mut scales = vec![127u8; 16 * 2];
         blocks[0] = 0xB3;
@@ -378,23 +228,17 @@ mod tests {
 
     #[test]
     fn pack_gate_up_deinterleaves_even_gate_and_odd_up_tiles() {
-        // inter = 16, k = 64 -> HF [32, 2, 16], even rows = gate, odd rows = up.
         let mut blocks = vec![0u8; 32 * 2 * 16];
         let scales = vec![127u8; 32 * 2];
-        // HF row 0 (gate[0]): k=0 -> nibble 4 (+2.0).
         blocks[0] = 0x04;
-        // HF row 1 (up[0]): k=0 -> nibble 13 (-3.0).
         blocks[32] = 0x0D;
-        // HF row 30 (gate[15]): k=63 -> hi nibble 6 (+4.0).
         blocks[30 * 32 + 31] = 0x60;
-        // HF row 31 (up[15]): k=63 -> hi nibble 15 (-6.0).
         blocks[31 * 32 + 31] = 0xF0;
 
         let (qw, sc) =
             pack_mxfp4_gate_up_from_hf_blocks(&blocks, &scales, 16, 64).expect("pack gate_up");
         let w = dequantize_unpack_mxfp4_g32(&qw, &sc, 32, 64).expect("unpack gate_up");
 
-        // Tile 0 (rows 0..16) holds gate[0..16]; tile 1 (rows 16..32) holds up[0..16].
         assert_eq!(w[0], 2.0);
         assert_eq!(w[16 * 64], -3.0);
         assert_eq!(w[15 * 64 + 63], 4.0);

@@ -7,7 +7,10 @@
 //!   - `hi1[0..32]` at offset `64..96`: 2 sub-blocks (`q = 0..2`) × 16 rows, each packing 32 high 1-bit planes.
 //! - Scales: `scales[(n_tile * num_kg + kg) * 16 + r]` as IEEE-754 binary16 (`32 B` / block).
 
-use crate::quant::{f16_bits_to_f32, f32_to_f16_bits};
+use crate::quant::{
+    check_len_eq, check_len_min, f16_bits_to_f32, f32_to_f16_bits, inv_pos, tiled_index,
+    validate_tiled_shape,
+};
 use crate::CoreError;
 
 /// Layout constants and index math for `W3A16_G64`.
@@ -88,16 +91,13 @@ impl W3A16G64Spec {
     /// `u32` index for `hi1` sub-block `q` of row `n` and group `k_group`.
     #[must_use]
     pub const fn hi1_index(n: usize, k_group: usize, q: usize, num_k_groups: usize) -> usize {
-        Self::tile_group_u32_offset(n / Self::TILE_N, k_group, num_k_groups)
-            + Self::LO2_U32_PER_GROUP
-            + q * Self::TILE_N
-            + (n % Self::TILE_N)
+        Self::lo2_index(n, k_group, q, num_k_groups) + Self::LO2_U32_PER_GROUP
     }
 
     /// `u16` scale index for row `n` and group `k_group`.
     #[must_use]
     pub const fn scale_index(n: usize, k_group: usize, num_k_groups: usize) -> usize {
-        ((n / Self::TILE_N) * num_k_groups + k_group) * Self::TILE_N + (n % Self::TILE_N)
+        tiled_index(n, k_group, 0, num_k_groups, 1, Self::TILE_N)
     }
 }
 
@@ -107,16 +107,62 @@ impl W3A16G64Spec {
 ///
 /// Returns [`CoreError::InvalidShape`] if any condition fails.
 pub fn validate_w3a16_shape(n: usize, k: usize) -> Result<(), CoreError> {
-    if n == 0
-        || k == 0
-        || !n.is_multiple_of(W3A16G64Spec::TILE_N)
-        || !k.is_multiple_of(W3A16G64Spec::GROUP_SIZE)
-    {
-        return Err(CoreError::InvalidShape(
-            "W3A16_G64 requires N % 16 == 0, K % 64 == 0, and N,K > 0",
-        ));
+    validate_tiled_shape(
+        n,
+        k,
+        W3A16G64Spec::TILE_N,
+        W3A16G64Spec::GROUP_SIZE,
+        "W3A16_G64 requires N % 16 == 0, K % 64 == 0, and N,K > 0",
+    )
+}
+
+fn quantize_w3_code(v: f32, inv_scale: f32) -> i32 {
+    ((v * inv_scale).round_ties_even() as i32).clamp(W3A16G64Spec::Q_MIN, W3A16G64Spec::Q_MAX)
+}
+
+fn select_w3_scale(grp: &[f32]) -> u16 {
+    const CLIP_RATIOS: [f32; 7] = [1.0, 0.95, 0.90, 0.85, 0.80, 0.75, 0.70];
+    let (max_pos, max_neg) = grp
+        .iter()
+        .fold((0.0f32, 0.0f32), |(mp, mn), &v| (mp.max(v), mn.max(-v)));
+    let base = (max_pos / 3.0).max(max_neg / 4.0);
+    let mut best_h = f32_to_f16_bits(base);
+    if base <= 0.0 {
+        return best_h;
     }
-    Ok(())
+    let mut best_mse = f32::INFINITY;
+    for ratio in CLIP_RATIOS {
+        let cand_h = f32_to_f16_bits(base * ratio);
+        let cand_s = f16_bits_to_f32(cand_h);
+        if cand_s <= 0.0 {
+            continue;
+        }
+        let inv = 1.0 / cand_s;
+        let mse: f32 = grp
+            .iter()
+            .map(|&v| (v - (quantize_w3_code(v, inv) as f32) * cand_s).powi(2))
+            .sum();
+        if mse < best_mse {
+            best_mse = mse;
+            best_h = cand_h;
+            if mse == 0.0 {
+                break;
+            }
+        }
+    }
+    best_h
+}
+fn load_w3_group(qw: &[u32], row: usize, kg: usize, num_kg: usize) -> ([u32; 4], [u32; 2]) {
+    let lo2 = core::array::from_fn(|p| qw[W3A16G64Spec::lo2_index(row, kg, p, num_kg)]);
+    let hi1 = core::array::from_fn(|q| qw[W3A16G64Spec::hi1_index(row, kg, q, num_kg)]);
+    (lo2, hi1)
+}
+
+#[inline]
+fn extract_w3_code(lo2: &[u32; 4], hi1: [u32; 2], i: usize) -> u32 {
+    let lo = (lo2[i >> 4] >> (2 * (i & 15))) & 3;
+    let hi = (hi1[i >> 5] >> (i & 31)) & 1;
+    lo | (hi << 2)
 }
 
 /// Quantizes and packs row-major FP32 `W[n, k]` into `W3A16_G64` split-plane buffers.
@@ -149,31 +195,18 @@ pub fn quantize_pack_w3a16_g64(
     out_scales: &mut [u16],
 ) -> Result<(), CoreError> {
     validate_w3a16_shape(n, k)?;
-    if w_nk.len() != n * k {
-        return Err(CoreError::BufferLengthMismatch {
-            what: "w_nk",
-            expected: n * k,
-            actual: w_nk.len(),
-        });
-    }
-    let qw_need = W3A16G64Spec::qweights_u32_count(n, k);
-    let sc_need = W3A16G64Spec::scales_f16_count(n, k);
-    if out_qw.len() < qw_need {
-        return Err(CoreError::BufferLengthMismatch {
-            what: "out_qw",
-            expected: qw_need,
-            actual: out_qw.len(),
-        });
-    }
-    if out_scales.len() < sc_need {
-        return Err(CoreError::BufferLengthMismatch {
-            what: "out_scales",
-            expected: sc_need,
-            actual: out_scales.len(),
-        });
-    }
+    check_len_eq("w_nk", w_nk.len(), n * k)?;
+    check_len_min(
+        "out_qw",
+        out_qw.len(),
+        W3A16G64Spec::qweights_u32_count(n, k),
+    )?;
+    check_len_min(
+        "out_scales",
+        out_scales.len(),
+        W3A16G64Spec::scales_f16_count(n, k),
+    )?;
 
-    const CLIP_RATIOS: [f32; 7] = [1.0, 0.95, 0.90, 0.85, 0.80, 0.75, 0.70];
     let num_kg = k / W3A16G64Spec::GROUP_SIZE;
 
     for row in 0..n {
@@ -181,75 +214,21 @@ pub fn quantize_pack_w3a16_g64(
         for kg in 0..num_kg {
             let grp =
                 &row_slice[kg * W3A16G64Spec::GROUP_SIZE..(kg + 1) * W3A16G64Spec::GROUP_SIZE];
-            let mut max_pos = 0.0f32;
-            let mut max_neg = 0.0f32;
-            for &v in grp {
-                if v > max_pos {
-                    max_pos = v;
-                }
-                if -v > max_neg {
-                    max_neg = -v;
-                }
-            }
-            let base_scale = (max_pos / 3.0).max(max_neg / 4.0);
-            let mut best_scale_h = f32_to_f16_bits(base_scale);
-            if base_scale > 0.0 {
-                let mut best_mse = -1.0f32;
-                for &ratio in &CLIP_RATIOS {
-                    let cand_h = f32_to_f16_bits(base_scale * ratio);
-                    let cand_s = f16_bits_to_f32(cand_h);
-                    if cand_s <= 0.0 {
-                        continue;
-                    }
-                    let cand_inv = 1.0 / cand_s;
-                    let mut mse = 0.0f32;
-                    for &v in grp {
-                        let q = ((v * cand_inv).round_ties_even() as i32)
-                            .clamp(W3A16G64Spec::Q_MIN, W3A16G64Spec::Q_MAX);
-                        let diff = v - (q as f32) * cand_s;
-                        mse += diff * diff;
-                    }
-                    if best_mse < 0.0 || mse < best_mse {
-                        best_mse = mse;
-                        best_scale_h = cand_h;
-                        if best_mse == 0.0 {
-                            break;
-                        }
-                    }
-                }
-            }
-
-            let quant_scale = f16_bits_to_f32(best_scale_h);
-            let inv_scale = if quant_scale > 0.0 {
-                1.0 / quant_scale
-            } else {
-                0.0
-            };
+            let best_scale_h = select_w3_scale(grp);
+            let inv_scale = inv_pos(f16_bits_to_f32(best_scale_h));
             out_scales[W3A16G64Spec::scale_index(row, kg, num_kg)] = best_scale_h;
 
-            let mut u_vals = [0u32; W3A16G64Spec::GROUP_SIZE];
-            for (u_slot, &v) in u_vals.iter_mut().zip(grp.iter()) {
-                let q = ((v * inv_scale).round_ties_even() as i32)
-                    .clamp(W3A16G64Spec::Q_MIN, W3A16G64Spec::Q_MAX);
-                *u_slot = (q + W3A16G64Spec::ZERO_OFFSET) as u32;
-            }
+            let u_vals: [u32; W3A16G64Spec::GROUP_SIZE] = core::array::from_fn(|i| {
+                (quantize_w3_code(grp[i], inv_scale) + W3A16G64Spec::ZERO_OFFSET) as u32
+            });
 
             for p in 0..W3A16G64Spec::LO2_SUBS_PER_GROUP {
-                let mut lo2_word = 0u32;
-                let base = p * 16;
-                for j in 0..16 {
-                    lo2_word |= (u_vals[base + j] & 3) << (2 * j);
-                }
-                out_qw[W3A16G64Spec::lo2_index(row, kg, p, num_kg)] = lo2_word;
+                out_qw[W3A16G64Spec::lo2_index(row, kg, p, num_kg)] =
+                    (0..16).fold(0u32, |w, j| w | ((u_vals[p * 16 + j] & 3) << (2 * j)));
             }
-
             for q in 0..W3A16G64Spec::HI1_SUBS_PER_GROUP {
-                let mut hi1_word = 0u32;
-                let base = q * 32;
-                for j in 0..32 {
-                    hi1_word |= ((u_vals[base + j] >> 2) & 1) << j;
-                }
-                out_qw[W3A16G64Spec::hi1_index(row, kg, q, num_kg)] = hi1_word;
+                out_qw[W3A16G64Spec::hi1_index(row, kg, q, num_kg)] =
+                    (0..32).fold(0u32, |w, j| w | (((u_vals[q * 32 + j] >> 2) & 1) << j));
             }
         }
     }
@@ -270,52 +249,20 @@ pub fn unpack_w3a16_g64(
     out_w_nk: &mut [f32],
 ) -> Result<(), CoreError> {
     validate_w3a16_shape(n, k)?;
-    let qw_need = W3A16G64Spec::qweights_u32_count(n, k);
-    let sc_need = W3A16G64Spec::scales_f16_count(n, k);
-    if qw.len() < qw_need {
-        return Err(CoreError::BufferLengthMismatch {
-            what: "qw",
-            expected: qw_need,
-            actual: qw.len(),
-        });
-    }
-    if scales.len() < sc_need {
-        return Err(CoreError::BufferLengthMismatch {
-            what: "scales",
-            expected: sc_need,
-            actual: scales.len(),
-        });
-    }
-    if out_w_nk.len() < n * k {
-        return Err(CoreError::BufferLengthMismatch {
-            what: "out_w_nk",
-            expected: n * k,
-            actual: out_w_nk.len(),
-        });
-    }
+    check_len_min("qw", qw.len(), W3A16G64Spec::qweights_u32_count(n, k))?;
+    check_len_min("scales", scales.len(), W3A16G64Spec::scales_f16_count(n, k))?;
+    check_len_min("out_w_nk", out_w_nk.len(), n * k)?;
 
     let num_kg = k / W3A16G64Spec::GROUP_SIZE;
     for row in 0..n {
         let row_slice = &mut out_w_nk[row * k..(row + 1) * k];
         for kg in 0..num_kg {
             let s = f16_bits_to_f32(scales[W3A16G64Spec::scale_index(row, kg, num_kg)]);
+            let (lo2, hi1) = load_w3_group(qw, row, kg, num_kg);
             let grp =
                 &mut row_slice[kg * W3A16G64Spec::GROUP_SIZE..(kg + 1) * W3A16G64Spec::GROUP_SIZE];
-
-            let mut lo2_words = [0u32; W3A16G64Spec::LO2_SUBS_PER_GROUP];
-            for (p, w) in lo2_words.iter_mut().enumerate() {
-                *w = qw[W3A16G64Spec::lo2_index(row, kg, p, num_kg)];
-            }
-            let mut hi1_words = [0u32; W3A16G64Spec::HI1_SUBS_PER_GROUP];
-            for (q, w) in hi1_words.iter_mut().enumerate() {
-                *w = qw[W3A16G64Spec::hi1_index(row, kg, q, num_kg)];
-            }
-
             for (i, dst) in grp.iter_mut().enumerate() {
-                let lo = (lo2_words[i >> 4] >> (2 * (i & 15))) & 3;
-                let hi = (hi1_words[i >> 5] >> (i & 31)) & 1;
-                let u = lo | (hi << 2);
-                *dst = ((u as f32) - W3A16G64Spec::ZERO_POINT) * s;
+                *dst = ((extract_w3_code(&lo2, hi1, i) as f32) - W3A16G64Spec::ZERO_POINT) * s;
             }
         }
     }
@@ -335,29 +282,9 @@ where
     F: Fn(usize) -> f64,
 {
     validate_w3a16_shape(n, k)?;
-    let qw_need = W3A16G64Spec::qweights_u32_count(n, k);
-    let sc_need = W3A16G64Spec::scales_f16_count(n, k);
-    if qw.len() < qw_need {
-        return Err(CoreError::BufferLengthMismatch {
-            what: "qw",
-            expected: qw_need,
-            actual: qw.len(),
-        });
-    }
-    if scales.len() < sc_need {
-        return Err(CoreError::BufferLengthMismatch {
-            what: "scales",
-            expected: sc_need,
-            actual: scales.len(),
-        });
-    }
-    if out_y_n.len() < n {
-        return Err(CoreError::BufferLengthMismatch {
-            what: "out_y_n",
-            expected: n,
-            actual: out_y_n.len(),
-        });
-    }
+    check_len_min("qw", qw.len(), W3A16G64Spec::qweights_u32_count(n, k))?;
+    check_len_min("scales", scales.len(), W3A16G64Spec::scales_f16_count(n, k))?;
+    check_len_min("out_y_n", out_y_n.len(), n)?;
 
     let num_kg = k / W3A16G64Spec::GROUP_SIZE;
     for (row, out_slot) in out_y_n.iter_mut().enumerate().take(n) {
@@ -366,23 +293,14 @@ where
             let s = f64::from(f16_bits_to_f32(
                 scales[W3A16G64Spec::scale_index(row, kg, num_kg)],
             ));
-            let mut lo2_words = [0u32; W3A16G64Spec::LO2_SUBS_PER_GROUP];
-            for (p, w) in lo2_words.iter_mut().enumerate() {
-                *w = qw[W3A16G64Spec::lo2_index(row, kg, p, num_kg)];
-            }
-            let mut hi1_words = [0u32; W3A16G64Spec::HI1_SUBS_PER_GROUP];
-            for (q, w) in hi1_words.iter_mut().enumerate() {
-                *w = qw[W3A16G64Spec::hi1_index(row, kg, q, num_kg)];
-            }
-
+            let (lo2, hi1) = load_w3_group(qw, row, kg, num_kg);
             let k_base = kg * W3A16G64Spec::GROUP_SIZE;
-            let mut grp_sum = 0.0f64;
-            for i in 0..W3A16G64Spec::GROUP_SIZE {
-                let lo = (lo2_words[i >> 4] >> (2 * (i & 15))) & 3;
-                let hi = (hi1_words[i >> 5] >> (i & 31)) & 1;
-                let q_val = f64::from(((lo | (hi << 2)) as i32) - W3A16G64Spec::ZERO_OFFSET);
-                grp_sum += q_val * x_at(k_base + i);
-            }
+            let grp_sum: f64 = (0..W3A16G64Spec::GROUP_SIZE)
+                .map(|i| {
+                    let q = (extract_w3_code(&lo2, hi1, i) as i32) - W3A16G64Spec::ZERO_OFFSET;
+                    f64::from(q) * x_at(k_base + i)
+                })
+                .sum();
             total += grp_sum * s;
         }
         *out_slot = total as f32;
@@ -404,13 +322,7 @@ pub fn ref_gemv_w3a16_g64_f32(
     k: usize,
     out_y_n: &mut [f32],
 ) -> Result<(), CoreError> {
-    if x_k.len() < k {
-        return Err(CoreError::BufferLengthMismatch {
-            what: "x_k",
-            expected: k,
-            actual: x_k.len(),
-        });
-    }
+    check_len_min("x_k", x_k.len(), k)?;
     ref_gemv_w3a16_g64_impl(qw, scales, n, k, out_y_n, |i| f64::from(x_k[i]))
 }
 
@@ -427,13 +339,7 @@ pub fn ref_gemv_w3a16_g64_f16(
     k: usize,
     out_y_n: &mut [f32],
 ) -> Result<(), CoreError> {
-    if x_f16.len() < k {
-        return Err(CoreError::BufferLengthMismatch {
-            what: "x_f16",
-            expected: k,
-            actual: x_f16.len(),
-        });
-    }
+    check_len_min("x_f16", x_f16.len(), k)?;
     ref_gemv_w3a16_g64_impl(qw, scales, n, k, out_y_n, |i| {
         f64::from(f16_bits_to_f32(x_f16[i]))
     })

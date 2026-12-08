@@ -5,7 +5,10 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::telemetry::host_probe::{HostTelemetry, TelemetryProbePaths};
-use crate::telemetry::metrics_state::{MetricsState, MAX_RECENT_REQUESTS};
+use crate::telemetry::metrics_state::{
+    MetricsState, GEN_TOKEN_BUCKETS, ITL_BUCKETS, MAX_RECENT_REQUESTS, PHASE_BUCKETS,
+    PROMPT_TOKEN_BUCKETS, TPOT_BUCKETS, TTFT_BUCKETS,
+};
 use crate::telemetry::metrics_types::{
     CompletedRequestRecord, DaemonLifecycleSnapshot, ModelRuntimeInfo, RuntimeStatus,
 };
@@ -21,18 +24,17 @@ impl ServerMetrics {
     /// Maximum recent completed requests kept for the dashboard table.
     pub const MAX_RECENT_REQUESTS: usize = MAX_RECENT_REQUESTS;
     /// TTFT Prometheus histogram buckets (seconds).
-    pub const TTFT_BUCKETS: [f64; 12] = crate::telemetry::metrics_state::TTFT_BUCKETS;
+    pub const TTFT_BUCKETS: [f64; 12] = TTFT_BUCKETS;
     /// TPOT Prometheus histogram buckets (seconds).
-    pub const TPOT_BUCKETS: [f64; 15] = crate::telemetry::metrics_state::TPOT_BUCKETS;
+    pub const TPOT_BUCKETS: [f64; 15] = TPOT_BUCKETS;
     /// Inter-batch token emission latency Prometheus histogram buckets (seconds).
-    pub const ITL_BUCKETS: [f64; 12] = crate::telemetry::metrics_state::ITL_BUCKETS;
+    pub const ITL_BUCKETS: [f64; 12] = ITL_BUCKETS;
     /// Phase duration Prometheus histogram buckets (seconds).
-    pub const PHASE_BUCKETS: [f64; 13] = crate::telemetry::metrics_state::PHASE_BUCKETS;
+    pub const PHASE_BUCKETS: [f64; 13] = PHASE_BUCKETS;
     /// Prompt length Prometheus histogram buckets (tokens).
-    pub const PROMPT_TOKEN_BUCKETS: [f64; 13] =
-        crate::telemetry::metrics_state::PROMPT_TOKEN_BUCKETS;
+    pub const PROMPT_TOKEN_BUCKETS: [f64; 13] = PROMPT_TOKEN_BUCKETS;
     /// Generation length Prometheus histogram buckets (tokens).
-    pub const GEN_TOKEN_BUCKETS: [f64; 12] = crate::telemetry::metrics_state::GEN_TOKEN_BUCKETS;
+    pub const GEN_TOKEN_BUCKETS: [f64; 12] = GEN_TOKEN_BUCKETS;
 
     /// Creates a new [`ServerMetrics`] with initial runtime metadata and host probe paths.
     #[must_use]
@@ -89,15 +91,8 @@ impl ServerMetrics {
         self.state.daemon_lifecycle()
     }
 
-    /// Binds telemetry to a newly started model session and optional isolated runner PID.
-    ///
-    /// Resets session-scoped histograms, request/token/spec/hardware counters, recent request
-    /// history, and `last_*` gauges to prevent cross-model contamination across hot-swaps while
-    /// preserving process-level daemon uptime and HTTP rejection totals. Updates
-    /// [`ModelRuntimeInfo`], switches `/proc` probes to [`TelemetryProbePaths::for_pid`] when
-    /// `runner_pid` is `Some(pid)` (or [`TelemetryProbePaths::default`] when `None`), and installs
-    /// an optional per-session prewarm completion probe while preserving the base
-    /// [`RuntimeStatus`] provider.
+    /// Binds telemetry to a newly started model session, resetting session-scoped metrics and
+    /// switching `/proc` probes to `runner_pid` (or `/proc/self` when `None`).
     pub fn on_session_started(
         &self,
         info: ModelRuntimeInfo,
@@ -108,17 +103,12 @@ impl ServerMetrics {
             .on_session_started(info, runner_pid, prewarm_probe);
     }
 
-    /// Sets the active session's total KV cache token capacity (e.g. `max_ctx * max_batch_size`)
-    /// used to derive `xedeek_kv_cache_usage_ratio`. When `0`, falls back to `info.max_ctx`.
+    /// Sets total KV cache token capacity for `xedeek_kv_cache_usage_ratio` (`0` falls back to `max_ctx`).
     pub fn set_kv_cache_capacity_tokens(&self, capacity_tokens: u64) {
         self.state.set_kv_cache_capacity_tokens(capacity_tokens);
     }
 
-    /// Detaches telemetry from a stopped model session.
-    ///
-    /// Resets [`ModelRuntimeInfo`] to unloaded/zeroed defaults, resets per-request `last_*`
-    /// gauges, clears any stale active request entries, clears per-session prewarm probes,
-    /// and switches probes to [`TelemetryProbePaths::host_only`].
+    /// Detaches telemetry from a stopped model session, resetting gauges and switching to host-only probes.
     pub fn on_session_stopped(&self) {
         self.state.on_session_stopped();
     }

@@ -226,6 +226,14 @@ fn spawn_telemetry_poll(client: TuiClient, tx: UnboundedSender<TuiEvent>) {
     });
 }
 
+fn spawn_client<F, Fut>(client: &TuiClient, tx: &UnboundedSender<TuiEvent>, f: F)
+where
+    F: FnOnce(TuiClient, UnboundedSender<TuiEvent>) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(f(client.clone(), tx.clone()));
+}
+
 fn dispatch_effects(
     effects: Vec<TuiEffect>,
     client: &TuiClient,
@@ -240,10 +248,8 @@ fn dispatch_effects(
                 }
                 let token = CancellationToken::new();
                 *active_stream_cancel = Some(token.clone());
-                let c = client.clone();
-                let tx_c = tx.clone();
-                tokio::spawn(async move {
-                    c.stream_chat(payload, token, tx_c).await;
+                spawn_client(client, tx, move |c, t| async move {
+                    c.stream_chat(payload, token, t).await;
                 });
             }
             TuiEffect::CancelStream => {
@@ -255,32 +261,22 @@ fn dispatch_effects(
                 model_id,
                 spec,
                 reload,
-            } => {
-                let c = client.clone();
-                let tx_c = tx.clone();
-                tokio::spawn(async move {
-                    c.save_model_spec(model_id, spec, reload, tx_c).await;
-                });
-            }
+            } => spawn_client(client, tx, move |c, t| async move {
+                c.save_model_spec(model_id, spec, reload, t).await;
+            }),
             TuiEffect::SwitchModel { model_id } => {
-                let c = client.clone();
-                let tx_c = tx.clone();
-                tokio::spawn(async move {
-                    c.switch_model(model_id, tx_c).await;
+                spawn_client(client, tx, move |c, t| async move {
+                    c.switch_model(model_id, t).await;
                 });
             }
             TuiEffect::SetDefaultModel { model_id } => {
-                let c = client.clone();
-                let tx_c = tx.clone();
-                tokio::spawn(async move {
-                    c.set_default_model(model_id, tx_c).await;
+                spawn_client(client, tx, move |c, t| async move {
+                    c.set_default_model(model_id, t).await;
                 });
             }
             TuiEffect::UnregisterModel { model_id } => {
-                let c = client.clone();
-                let tx_c = tx.clone();
-                tokio::spawn(async move {
-                    c.unregister_model(model_id, tx_c).await;
+                spawn_client(client, tx, move |c, t| async move {
+                    c.unregister_model(model_id, t).await;
                 });
             }
             TuiEffect::PullModel { repo_id, alias } => {

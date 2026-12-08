@@ -40,30 +40,21 @@ impl<const N: usize> AtomicHistogram<N> {
     /// Creates a new lock-free histogram with sorted finite upper bounds `bounds`.
     #[must_use]
     pub fn new(bounds: [f64; N]) -> Self {
-        let buckets = (0..=N).map(|_| AtomicU64::new(0)).collect();
         Self {
             bounds,
-            buckets,
+            buckets: (0..=N).map(|_| AtomicU64::new(0)).collect(),
             sum_scaled: AtomicU64::new(0),
             count: AtomicU64::new(0),
         }
     }
 
     /// Records a single observation (non-finite values are ignored; negative values clamp to `0`).
-    pub fn observe(&self, mut value: f64) {
+    pub fn observe(&self, value: f64) {
         if !value.is_finite() {
             return;
         }
-        if value < 0.0 {
-            value = 0.0;
-        }
-        let mut idx = N;
-        for (i, &bound) in self.bounds.iter().enumerate() {
-            if value <= bound {
-                idx = i;
-                break;
-            }
-        }
+        let value = value.max(0.0);
+        let idx = self.bounds.iter().position(|&b| value <= b).unwrap_or(N);
         self.buckets[idx].fetch_add(1, Ordering::Relaxed);
         let scaled = (value * SUM_SCALE).min(1e15).round() as u64;
         self.sum_scaled.fetch_add(scaled, Ordering::Relaxed);
@@ -100,13 +91,14 @@ impl<const N: usize> AtomicHistogram<N> {
     /// Computes cumulative bucket counts (`N + 1` entries, ending with `+Inf`).
     #[must_use]
     pub fn cumulative_buckets(&self) -> Vec<u64> {
-        let mut cum = Vec::with_capacity(N + 1);
         let mut running = 0u64;
-        for slot in &self.buckets {
-            running += slot.load(Ordering::Relaxed);
-            cum.push(running);
-        }
-        cum
+        self.buckets
+            .iter()
+            .map(|slot| {
+                running += slot.load(Ordering::Relaxed);
+                running
+            })
+            .collect()
     }
 
     /// Estimates Prometheus `histogram_quantile(q)` using linear interpolation.
@@ -121,23 +113,21 @@ impl<const N: usize> AtomicHistogram<N> {
         if total == 0 || clamped_q <= 0.0 {
             return 0.0;
         }
-
         let rank = clamped_q * (total as f64);
-        let mut b = 0usize;
-        while b < N && (cum[b] as f64) < rank {
-            b += 1;
-        }
+        let b = cum[..N].partition_point(|&c| (c as f64) < rank);
         if b >= N {
             return self.bounds[N - 1];
         }
-        let bucket_start = if b == 0 { 0.0 } else { self.bounds[b - 1] };
-        let bucket_end = self.bounds[b];
-        let prev_count = if b == 0 { 0.0 } else { cum[b - 1] as f64 };
+        let (bucket_start, prev_count) = if b == 0 {
+            (0.0, 0.0)
+        } else {
+            (self.bounds[b - 1], cum[b - 1] as f64)
+        };
         let bucket_count = (cum[b] as f64) - prev_count;
         if bucket_count <= 0.0 {
             return bucket_start;
         }
-        bucket_start + (bucket_end - bucket_start) * ((rank - prev_count) / bucket_count)
+        bucket_start + (self.bounds[b] - bucket_start) * ((rank - prev_count) / bucket_count)
     }
 
     /// Estimates quantile `q` converted from seconds to milliseconds.
@@ -153,16 +143,19 @@ impl<const N: usize> TypedMetric for AtomicHistogram<N> {
 
 impl<const N: usize> EncodeMetric for AtomicHistogram<N> {
     fn encode(&self, mut encoder: MetricEncoder) -> Result<(), std::fmt::Error> {
-        let mut pairs = Vec::with_capacity(N + 1);
         let mut total = 0u64;
-        for i in 0..N {
-            let c = self.buckets[i].load(Ordering::Relaxed);
-            total += c;
-            pairs.push((self.bounds[i], c));
-        }
-        let inf = self.buckets[N].load(Ordering::Relaxed);
-        total += inf;
-        pairs.push((f64::INFINITY, inf));
+        let pairs: Vec<(f64, u64)> = self
+            .bounds
+            .iter()
+            .copied()
+            .chain(std::iter::once(f64::INFINITY))
+            .zip(&self.buckets)
+            .map(|(bound, slot)| {
+                let c = slot.load(Ordering::Relaxed);
+                total += c;
+                (bound, c)
+            })
+            .collect();
         encoder.encode_histogram(
             self.sum(),
             total,

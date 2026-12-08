@@ -131,42 +131,29 @@ pub struct RepoDownloadReport {
 }
 
 /// Validates that `url` uses `http://` or `https://` with a non-empty host.
-///
-/// # Errors
-///
-/// Returns [`HfError::InvalidInput`] for any non-HTTP(S) scheme or missing host.
 pub fn validate_http_url(url: &str) -> Result<&str, HfError> {
-    let uri: Uri = url.parse().map_err(|_| {
+    let invalid = || {
         HfError::InvalidInput(format!(
             "unsupported or invalid URL (expected http/https): {url:?}"
         ))
-    })?;
+    };
+    let uri: Uri = url.parse().map_err(|_| invalid())?;
     let scheme = uri.scheme_str().unwrap_or("");
     let has_host = uri.host().is_some_and(|h| !h.is_empty());
-    if (scheme != "http" && scheme != "https") || !has_host {
-        return Err(HfError::InvalidInput(format!(
-            "unsupported or invalid URL (expected http/https): {url:?}"
-        )));
+    if !matches!(scheme, "http" | "https") || !has_host {
+        return Err(invalid());
     }
     Ok(url)
 }
 
 /// Resolves the HuggingFace Hub endpoint using an explicit override or `HF_ENDPOINT`,
 /// defaulting to [`DEFAULT_HF_ENDPOINT`].
-///
-/// # Errors
-///
-/// Returns [`HfError::InvalidInput`] if the resolved endpoint is not a valid HTTP(S) URL.
 pub fn resolve_hf_endpoint(explicit: Option<&str>) -> Result<String, HfError> {
     let env_val = std::env::var("HF_ENDPOINT").ok();
     resolve_hf_endpoint_with(explicit, env_val.as_deref())
 }
 
 /// Testable seam for [`resolve_hf_endpoint`] with explicit `env_endpoint`.
-///
-/// # Errors
-///
-/// Returns [`HfError::InvalidInput`] if the resolved endpoint is not a valid HTTP(S) URL.
 pub fn resolve_hf_endpoint_with(
     explicit: Option<&str>,
     env_endpoint: Option<&str>,
@@ -178,10 +165,6 @@ pub fn resolve_hf_endpoint_with(
 }
 
 /// Builds the file-resolution base URL for a HuggingFace (or opt-in ModelScope) repository.
-///
-/// # Errors
-///
-/// Returns [`HfError::InvalidInput`] if the resulting URL is invalid.
 pub fn resolve_repo_base_url(
     repo_id: &str,
     hf_endpoint: Option<&str>,
@@ -209,29 +192,19 @@ pub fn is_modelscope_url(url: &str) -> bool {
 }
 
 /// Resolves a local model directory or HuggingFace Hub cache snapshot directory (`"auto"`).
-///
-/// # Errors
-///
-/// Returns [`HfError::InvalidInput`] or [`HfError::MissingAsset`].
 pub fn resolve_local_model_dir(local_dir: &str, repo_id: Option<&str>) -> Result<PathBuf, HfError> {
+    let home = || std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
     let base = if local_dir == "auto" {
         let repo = repo_id
             .ok_or_else(|| HfError::InvalidInput("--local-dir auto requires --hf-repo".into()))?;
         validate_repo_id(repo)?;
-        let hf_home = std::env::var_os("HF_HOME").map_or_else(
-            || {
-                let home =
-                    std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
-                home.join(".cache").join("huggingface")
-            },
-            PathBuf::from,
-        );
+        let hf_home = std::env::var_os("HF_HOME")
+            .map_or_else(|| home().join(".cache").join("huggingface"), PathBuf::from);
         let hub_dir = std::env::var_os("HUGGINGFACE_HUB_CACHE")
             .map_or_else(|| hf_home.join("hub"), PathBuf::from);
         hub_dir.join(format!("models--{}", repo.replace('/', "--")))
     } else if let Some(rest) = local_dir.strip_prefix("~/") {
-        let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
-        home.join(rest)
+        home().join(rest)
     } else {
         PathBuf::from(local_dir)
     };
@@ -248,29 +221,25 @@ pub fn resolve_local_model_dir(local_dir: &str, repo_id: Option<&str>) -> Result
 
     let snapshots_dir = base.join("snapshots");
     if snapshots_dir.is_dir() {
-        let ref_main = base.join("refs").join("main");
-        if ref_main.is_file() {
-            if let Ok(rev) = fs::read_to_string(&ref_main) {
-                let rev_trimmed = rev.trim();
-                validate_safe_rel_path(rev_trimmed)?;
-                let cand = snapshots_dir.join(rev_trimmed);
-                if cand.join("config.json").is_file() {
-                    return Ok(cand);
-                }
+        if let Ok(rev) = fs::read_to_string(base.join("refs").join("main")) {
+            let rev_trimmed = rev.trim();
+            validate_safe_rel_path(rev_trimmed)?;
+            let cand = snapshots_dir.join(rev_trimmed);
+            if cand.join("config.json").is_file() {
+                return Ok(cand);
             }
         }
-        let mut snaps: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-        for entry in fs::read_dir(&snapshots_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.join("config.json").is_file() {
-                let mtime = entry
+        let mut snaps: Vec<_> = fs::read_dir(&snapshots_dir)?
+            .filter_map(Result::ok)
+            .filter(|e| e.path().join("config.json").is_file())
+            .map(|e| {
+                let mtime = e
                     .metadata()
                     .and_then(|m| m.modified())
                     .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                snaps.push((mtime, path));
-            }
-        }
+                (mtime, e.path())
+            })
+            .collect();
         snaps.sort_by_key(|a| std::cmp::Reverse(a.0));
         if let Some((_, newest)) = snaps.into_iter().next() {
             return Ok(newest);
@@ -296,15 +265,27 @@ impl HfClient {
     /// Creates a client honoring `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` and system TLS roots.
     #[must_use]
     pub fn new(user_agent: impl Into<String>, timeout: Duration) -> Self {
-        let token = std::env::var("HF_TOKEN")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                std::env::var("HUGGING_FACE_HUB_TOKEN")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-            });
+        let token = ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"]
+            .into_iter()
+            .find_map(|k| std::env::var(k).ok().filter(|s| !s.is_empty()));
         Self::with_config(user_agent, timeout, token, 5)
+    }
+
+    fn build_get(
+        &self,
+        url: &str,
+        range: Option<String>,
+    ) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+        let mut req = self.agent.get(url).header("User-Agent", &self.user_agent);
+        if let Some(ref token) = self.auth_token {
+            if !is_modelscope_url(url) {
+                req = req.header("Authorization", &format!("Bearer {token}"));
+            }
+        }
+        if let Some(range) = range {
+            req = req.header("Range", &range);
+        }
+        req
     }
 
     /// Creates a client with explicit auth token and retry count (suitable for isolated tests).
@@ -338,12 +319,7 @@ impl HfClient {
     }
 
     /// Fetches a URL (or inclusive `[start, end]` byte range) with retry/backoff and optional HF auth.
-    ///
-    /// Un-ranged fetches are capped at `64 MiB` to bound memory against untrusted endpoints.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HfError::InvalidInput`] for non-HTTP(S) URLs or [`HfError::Http`] on failure.
+    /// Un-ranged fetches are capped at `64 MiB`.
     pub fn http_get(&self, url: &str, byte_range: Option<(u64, u64)>) -> Result<Vec<u8>, HfError> {
         const MAX_HTTP_GET_BYTES: u64 = 64 * 1024 * 1024;
         validate_http_url(url)?;
@@ -351,18 +327,9 @@ impl HfClient {
         let read_limit = expected_len.unwrap_or(MAX_HTTP_GET_BYTES);
         let mut last_err = String::new();
 
+        let range_hdr = byte_range.map(|(lo, hi)| format!("bytes={lo}-{hi}"));
         for attempt in 1..=self.retries {
-            let mut req = self.agent.get(url).header("User-Agent", &self.user_agent);
-            if let Some(ref token) = self.auth_token {
-                if !is_modelscope_url(url) {
-                    req = req.header("Authorization", &format!("Bearer {token}"));
-                }
-            }
-            if let Some((lo, hi)) = byte_range {
-                req = req.header("Range", &format!("bytes={lo}-{hi}"));
-            }
-
-            match req.call() {
+            match self.build_get(url, range_hdr.clone()).call() {
                 Ok(mut resp) => {
                     let mut buf = Vec::new();
                     match resp
@@ -371,37 +338,29 @@ impl HfClient {
                         .take(read_limit.saturating_add(1))
                         .read_to_end(&mut buf)
                     {
-                        Ok(_) => {
-                            if let Some(exp) = expected_len {
-                                if (buf.len() as u64) == exp {
-                                    return Ok(buf);
-                                }
+                        Ok(_) => match expected_len {
+                            Some(exp) if buf.len() as u64 == exp => return Ok(buf),
+                            Some(exp) => {
                                 last_err = format!(
                                     "Range read length mismatch from {url}: got {}B, expected {exp}B",
                                     buf.len()
                                 );
-                            } else if (buf.len() as u64) > MAX_HTTP_GET_BYTES {
+                            }
+                            None if buf.len() as u64 > MAX_HTTP_GET_BYTES => {
                                 return Err(HfError::Http(format!(
                                     "HTTP response from {url} exceeded {} MiB limit",
                                     MAX_HTTP_GET_BYTES / (1024 * 1024)
                                 )));
-                            } else {
-                                return Ok(buf);
                             }
-                        }
-                        Err(e) => {
-                            last_err = format!("body read failed for {url}: {e}");
-                        }
+                            None => return Ok(buf),
+                        },
+                        Err(e) => last_err = format!("body read failed for {url}: {e}"),
                     }
                 }
-                Err(e) => {
-                    last_err = format!("HTTP request failed for {url}: {e}");
-                }
+                Err(e) => last_err = format!("HTTP request failed for {url}: {e}"),
             }
-
             if attempt < self.retries {
-                let backoff = Duration::from_secs((2 * attempt as u64).min(10));
-                std::thread::sleep(backoff);
+                std::thread::sleep(Duration::from_secs((2 * attempt as u64).min(10)));
             }
         }
 
@@ -412,13 +371,6 @@ impl HfClient {
     }
 
     /// Streams a remote file directly to `dst` (resuming via HTTP `Range` when `resume` is true).
-    ///
-    /// Note: writes directly to `dst` rather than staging a `.part` file; use [`Self::download_repo`]
-    /// for atomic `.part` -> rename staging.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HfError::InvalidInput`], [`HfError::Http`], or [`HfError::Io`].
     pub fn download_file(
         &self,
         url: &str,
@@ -438,21 +390,10 @@ impl HfClient {
             } else {
                 0
             };
-
-            let mut req = self.agent.get(url).header("User-Agent", &self.user_agent);
-            if let Some(ref token) = self.auth_token {
-                if !is_modelscope_url(url) {
-                    req = req.header("Authorization", &format!("Bearer {token}"));
-                }
-            }
-            if resume && existing > 0 {
-                req = req.header("Range", &format!("bytes={existing}-"));
-            }
-
-            match req.call() {
+            let range = (resume && existing > 0).then(|| format!("bytes={existing}-"));
+            match self.build_get(url, range).call() {
                 Ok(mut resp) => {
-                    let status = resp.status().as_u16();
-                    let mut out = if resume && existing > 0 && status == 206 {
+                    let mut out = if resume && existing > 0 && resp.status().as_u16() == 206 {
                         OpenOptions::new().append(true).open(dst)?
                     } else {
                         File::create(dst)?
@@ -463,9 +404,7 @@ impl HfClient {
                     loop {
                         match reader.read(&mut chunk) {
                             Ok(0) => break,
-                            Ok(n) => {
-                                out.write_all(&chunk[..n])?;
-                            }
+                            Ok(n) => out.write_all(&chunk[..n])?,
                             Err(e) => {
                                 last_err = format!("stream read error for {url}: {e}");
                                 ok = false;
@@ -478,14 +417,10 @@ impl HfClient {
                         return Ok(fs::metadata(dst)?.len());
                     }
                 }
-                Err(e) => {
-                    last_err = format!("download failed for {url}: {e}");
-                }
+                Err(e) => last_err = format!("download failed for {url}: {e}"),
             }
-
             if attempt < self.retries {
-                let backoff = Duration::from_secs((2 * attempt as u64).min(15));
-                std::thread::sleep(backoff);
+                std::thread::sleep(Duration::from_secs((2 * attempt as u64).min(15)));
             }
         }
 
@@ -495,12 +430,7 @@ impl HfClient {
         )))
     }
 
-    /// Lists all files in a HuggingFace (or opt-in ModelScope) model repository, rejecting any
-    /// unsafe path traversal entries returned by the server.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HfError::InvalidInput`], [`HfError::Http`], or [`HfError::Json`].
+    /// Lists all files in a HuggingFace (or opt-in ModelScope) model repository, rejecting path traversal.
     pub fn list_repo_files(
         &self,
         repo_id: &str,
@@ -525,13 +455,7 @@ impl HfClient {
         Ok(entries)
     }
 
-    /// Downloads matching model artifacts from a HuggingFace (or opt-in ModelScope) repository
-    /// into `dest_dir` using atomic `.tmp` writes and optional skip-if-existing checks.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HfError::InvalidInput`], [`HfError::Http`], [`HfError::Json`],
-    /// [`HfError::MissingAsset`], or [`HfError::Io`].
+    /// Downloads matching model artifacts into `dest_dir` using atomic `.tmp` writes and optional skip checks.
     pub fn download_repo(
         &self,
         repo_id: &str,
@@ -565,39 +489,29 @@ impl HfClient {
         for (idx, entry) in matched.into_iter().enumerate() {
             validate_safe_rel_path(&entry.rfilename)?;
             let dst = dest_dir.join(&entry.rfilename);
-
-            if opts.skip_existing && dst.is_file() {
-                let local_len = fs::metadata(&dst)?.len();
-                let size_matches = match entry.size {
-                    Some(expected) => local_len == expected,
-                    None => local_len > 0,
-                };
-                if size_matches {
-                    total_bytes = total_bytes.saturating_add(local_len);
-                    files_skipped.push(entry.rfilename.clone());
-                    if let Some(ref cb) = opts.progress_cb {
-                        cb(&RepoDownloadProgress {
-                            file_index: idx + 1,
-                            total_files,
-                            filename: entry.rfilename,
-                            skipped: true,
-                            bytes: local_len,
-                        });
-                    }
-                    continue;
-                }
-            }
-
-            let file_url = format!("{base_url}/{}", entry.rfilename);
-            let bytes = self.download_file_atomic(&file_url, &dst)?;
+            let skipped_bytes = if opts.skip_existing && dst.is_file() {
+                let len = fs::metadata(&dst)?.len();
+                let ok = entry.size.map_or(len > 0, |exp| len == exp);
+                ok.then_some(len)
+            } else {
+                None
+            };
+            let (skipped, bytes) = if let Some(len) = skipped_bytes {
+                files_skipped.push(entry.rfilename.clone());
+                (true, len)
+            } else {
+                let bytes =
+                    self.download_file_atomic(&format!("{base_url}/{}", entry.rfilename), &dst)?;
+                files_downloaded.push(entry.rfilename.clone());
+                (false, bytes)
+            };
             total_bytes = total_bytes.saturating_add(bytes);
-            files_downloaded.push(entry.rfilename.clone());
             if let Some(ref cb) = opts.progress_cb {
                 cb(&RepoDownloadProgress {
                     file_index: idx + 1,
                     total_files,
                     filename: entry.rfilename,
-                    skipped: false,
+                    skipped,
                     bytes,
                 });
             }
@@ -643,10 +557,7 @@ fn validate_repo_id(repo_id: &str) -> Result<(), HfError> {
         || trimmed.starts_with('/')
         || trimmed.ends_with('/')
         || trimmed.contains("..")
-        || trimmed.contains('\\')
-        || trimmed.contains('?')
-        || trimmed.contains('#')
-        || trimmed.contains('\0')
+        || trimmed.contains(['\\', '?', '#', '\0'])
     {
         return Err(HfError::InvalidInput(format!(
             "invalid repository identifier: {repo_id:?}"
@@ -657,6 +568,24 @@ fn validate_repo_id(repo_id: &str) -> Result<(), HfError> {
 
 pub use crate::safetensors::validate_safe_rel_path;
 
+fn parse_repo_entries(
+    items: &[Value],
+    mut extract: impl FnMut(&Value) -> Option<(&str, Option<u64>)>,
+) -> Result<Vec<RepoFileEntry>, HfError> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some((rfilename, size)) = extract(item) else {
+            continue;
+        };
+        validate_safe_rel_path(rfilename)?;
+        out.push(RepoFileEntry {
+            rfilename: rfilename.to_owned(),
+            size,
+        });
+    }
+    Ok(out)
+}
+
 fn parse_hf_repo_files(json: &Value) -> Result<Vec<RepoFileEntry>, HfError> {
     let siblings = json
         .get("siblings")
@@ -664,23 +593,15 @@ fn parse_hf_repo_files(json: &Value) -> Result<Vec<RepoFileEntry>, HfError> {
         .ok_or_else(|| {
             HfError::InvalidInput("HuggingFace model API response missing siblings array".into())
         })?;
-    let mut out = Vec::with_capacity(siblings.len());
-    for item in siblings {
-        let Some(rfilename) = item.get("rfilename").and_then(Value::as_str) else {
-            continue;
-        };
-        validate_safe_rel_path(rfilename)?;
+    parse_repo_entries(siblings, |item| {
+        let rfilename = item.get("rfilename").and_then(Value::as_str)?;
         let size = item
             .get("lfs")
             .and_then(|l| l.get("size"))
             .and_then(Value::as_u64)
             .or_else(|| item.get("size").and_then(Value::as_u64));
-        out.push(RepoFileEntry {
-            rfilename: rfilename.to_owned(),
-            size,
-        });
-    }
-    Ok(out)
+        Some((rfilename, size))
+    })
 }
 
 fn parse_modelscope_repo_files(json: &Value) -> Result<Vec<RepoFileEntry>, HfError> {
@@ -691,27 +612,16 @@ fn parse_modelscope_repo_files(json: &Value) -> Result<Vec<RepoFileEntry>, HfErr
         .ok_or_else(|| {
             HfError::InvalidInput("ModelScope API response missing Data.Files array".into())
         })?;
-    let mut out = Vec::with_capacity(files.len());
-    for item in files {
-        let kind = item.get("Type").and_then(Value::as_str).unwrap_or("blob");
-        if kind != "blob" {
-            continue;
+    parse_repo_entries(files, |item| {
+        if item.get("Type").and_then(Value::as_str).unwrap_or("blob") != "blob" {
+            return None;
         }
-        let Some(rfilename) = item
+        let rfilename = item
             .get("Path")
             .or_else(|| item.get("Name"))
-            .and_then(Value::as_str)
-        else {
-            continue;
-        };
-        validate_safe_rel_path(rfilename)?;
-        let size = item.get("Size").and_then(Value::as_u64);
-        out.push(RepoFileEntry {
-            rfilename: rfilename.to_owned(),
-            size,
-        });
-    }
-    Ok(out)
+            .and_then(Value::as_str)?;
+        Some((rfilename, item.get("Size").and_then(Value::as_u64)))
+    })
 }
 
 fn matches_include_patterns(rfilename: &str, patterns: &[String]) -> bool {

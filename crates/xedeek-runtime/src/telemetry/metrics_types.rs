@@ -291,7 +291,7 @@ impl Default for CompletedRequestRecord {
 pub use crate::telemetry::hw_cost::round_metric;
 
 #[inline]
-fn clamp_pos_finite(v: f64) -> f64 {
+pub(crate) fn clamp_pos_finite(v: f64) -> f64 {
     if v.is_finite() && v > 0.0 {
         v
     } else {
@@ -313,11 +313,10 @@ pub fn compute_submit_gap_ms(
     if dec <= 0.0 {
         return 0.0;
     }
-    let accounted = clamp_pos_finite(route_wait_ms)
-        + clamp_pos_finite(cpu_cold_ms)
-        + clamp_pos_finite(draft_ms)
-        + clamp_pos_finite(lm_head_ms)
-        + clamp_pos_finite(commit_ms);
+    let accounted: f64 = [route_wait_ms, cpu_cold_ms, draft_ms, lm_head_ms, commit_ms]
+        .into_iter()
+        .map(clamp_pos_finite)
+        .sum();
     (dec - accounted).max(0.0)
 }
 
@@ -339,26 +338,22 @@ pub fn format_telemetry_diag(rec: &CompletedRequestRecord) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::new();
-    let total_promos = rec.prefill_promotions + rec.decode_promotions;
-    if total_promos > 0 {
+    if rec.prefill_promotions + rec.decode_promotions > 0 {
+        let _ = write!(
+            out,
+            " swaps={}+{}",
+            rec.prefill_promotions, rec.decode_promotions
+        );
         if rec.spec_verify_rounds > 0 {
             let spr = (rec.decode_promotions as f64) / (rec.spec_verify_rounds as f64);
-            let _ = write!(
-                out,
-                " swaps={}+{}({spr:.2}/r)",
-                rec.prefill_promotions, rec.decode_promotions
-            );
-        } else {
-            let _ = write!(
-                out,
-                " swaps={}+{}",
-                rec.prefill_promotions, rec.decode_promotions
-            );
+            let _ = write!(out, "({spr:.2}/r)");
         }
     }
-    let draft = clamp_pos_finite(rec.draft_ms);
-    let lm = clamp_pos_finite(rec.lm_head_ms);
-    let commit = clamp_pos_finite(rec.commit_ms);
+    let (draft, lm, commit) = (
+        clamp_pos_finite(rec.draft_ms),
+        clamp_pos_finite(rec.lm_head_ms),
+        clamp_pos_finite(rec.commit_ms),
+    );
     let gap = if rec.submit_gap_ms.is_finite() && rec.submit_gap_ms > 0.0 {
         rec.submit_gap_ms
     } else {

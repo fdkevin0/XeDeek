@@ -24,8 +24,6 @@
 #![cfg_attr(not(test), warn(clippy::unwrap_used))]
 
 pub mod assistant_cache;
-mod chat_handler;
-mod completions_handler;
 mod daemon;
 mod dispatch;
 pub mod engine_trait;
@@ -34,7 +32,6 @@ mod non_streaming;
 pub mod openai;
 pub mod routes;
 pub mod sse;
-mod sse_emitter;
 pub mod timings;
 
 pub use daemon::{control_routes, daemon_state, lifecycle, runner_proto, session};

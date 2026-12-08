@@ -193,16 +193,7 @@ pub struct NeedleRecord {
     pub passkey: String,
 }
 
-/// Normalizes an OpenAI-compatible server base URL so it ends with `/v1` and no trailing slash.
-#[must_use]
-pub fn normalize_base_url(base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.ends_with("/v1") {
-        trimmed.to_owned()
-    } else {
-        format!("{trimmed}/v1")
-    }
-}
+pub use crate::client::normalize_base_url;
 
 /// Counts Unicode replacement characters (`U+FFFD`) indicative of broken UTF-8 detokenization.
 #[must_use]

@@ -9,7 +9,7 @@
 
 use std::str::FromStr;
 
-use crate::quant::{f16_bits_to_f32, f32_to_f16_bits};
+use crate::quant::{f16_bits_to_f32, f32_to_f16_bits, inv_pos};
 use crate::CoreError;
 
 /// KV cache quantization mode.
@@ -118,22 +118,14 @@ pub fn quantize_pack_kv_q4_g32(
     for g in 0..KvQ4G32Spec::NUM_GROUPS {
         let base = g * KvQ4G32Spec::GROUP_SIZE;
         let grp = &src[base..base + KvQ4G32Spec::GROUP_SIZE];
-        let mut mn = grp[0];
-        let mut mx = grp[0];
-        for &v in &grp[1..] {
-            if v < mn {
-                mn = v;
-            }
-            if v > mx {
-                mx = v;
-            }
-        }
+        let (mn, mx) = grp[1..]
+            .iter()
+            .fold((grp[0], grp[0]), |(lo, hi), &v| (lo.min(v), hi.max(v)));
         let z_h = f32_to_f16_bits(mn);
         let z_f = f16_bits_to_f32(z_h);
         let range = mx - z_f;
         let s_h = f32_to_f16_bits(if range > 0.0 { range / 15.0 } else { 0.0 });
-        let s_f = f16_bits_to_f32(s_h);
-        let inv_s = if s_f > 0.0 { 1.0 / s_f } else { 0.0 };
+        let inv_s = inv_pos(f16_bits_to_f32(s_h));
 
         dst_scales_zeros_f16[g] = s_h;
         dst_scales_zeros_f16[4 + g] = z_h;

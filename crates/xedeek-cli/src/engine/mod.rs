@@ -163,9 +163,13 @@ fn resolve_vram_cap_bytes_for(
     }
 }
 
+fn env_usize(name: &str) -> Option<usize> {
+    std::env::var(name).ok()?.trim().parse().ok()
+}
+
 fn resolve_vram_cap_bytes(spec: &ModelSpec, xdg: &XdgPaths) -> Option<u64> {
-    if let Some(gb) = spec.vram_cap_gb.filter(|&v| v > 0.0) {
-        return Some((gb * 1024.0 * 1024.0 * 1024.0) as u64);
+    if spec.vram_cap_gb.is_some_and(|v| v > 0.0) {
+        return resolve_vram_cap_bytes_for(spec, &CalibrationStore::new(), None);
     }
     let store = match CalibrationStore::load_or_empty(xdg.calibration_path()) {
         Ok(store) => store,
@@ -453,12 +457,8 @@ impl DefaultEngineBuilder {
                     cold_expert_backing: ColdExpertBackingOverride::parse_env(
                         std::env::var("XEDEEK_COLD_EXPERT_MMAP").ok().as_deref(),
                     ),
-                    qsa_nvme_threshold_tokens: std::env::var("XEDEEK_QSA_NVME_THRESHOLD_TOKENS")
-                        .ok()
-                        .and_then(|s| s.trim().parse::<usize>().ok()),
-                    qsa_cold_window_pages: std::env::var("XEDEEK_QSA_COLD_WINDOW_PAGES")
-                        .ok()
-                        .and_then(|s| s.trim().parse::<usize>().ok()),
+                    qsa_nvme_threshold_tokens: env_usize("XEDEEK_QSA_NVME_THRESHOLD_TOKENS"),
+                    qsa_cold_window_pages: env_usize("XEDEEK_QSA_COLD_WINDOW_PAGES"),
                     ..FlashNextLoadOptions::default()
                 };
                 Arc::new(
@@ -631,17 +631,11 @@ impl DefaultEngineBuilder {
 }
 
 fn byte_level_char(b: u8) -> String {
-    let cp = match b {
-        33..=126 | 161..=172 | 174..=255 => u32::from(b),
-        _ => {
-            let mut extra = 0u32;
-            for v in 0..b {
-                if !matches!(v, 33..=126 | 161..=172 | 174..=255) {
-                    extra += 1;
-                }
-            }
-            256 + extra
-        }
+    let is_direct = |v: u8| matches!(v, 33..=126 | 161..=172 | 174..=255);
+    let cp = if is_direct(b) {
+        u32::from(b)
+    } else {
+        256 + (0..b).filter(|&v| !is_direct(v)).count() as u32
     };
     char::from_u32(cp).unwrap_or('?').to_string()
 }

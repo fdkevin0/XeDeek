@@ -104,70 +104,33 @@ pub(crate) fn detect_qwen4_special_think(val: &Value) -> bool {
 }
 
 pub(crate) fn detect_explicit_dialect(val: &Value) -> ExplicitTemplateDialect {
-    let mut has_llama3_header = false;
-    let mut has_llama3_eot = false;
-    let mut has_mistral_inst = false;
-    let mut has_mistral_end_inst = false;
-    let mut has_inkling = false;
-    let mut has_harmony_channel = false;
-    let mut has_harmony_message = false;
-    let mut has_harmony_return = false;
-    let mut has_glm_user = false;
-    let mut has_glm_assistant = false;
-    let mut has_glm_marker = false;
-    let mut has_ds_user = false;
-    let mut has_ds_assistant = false;
+    let added = val.get("added_tokens").and_then(Value::as_array);
+    let vocab = val
+        .get("model")
+        .and_then(|m| m.get("vocab"))
+        .and_then(Value::as_object);
+    let in_added = |tok: &str| {
+        added.is_some_and(|a| {
+            a.iter()
+                .any(|item| item.get("content").and_then(Value::as_str) == Some(tok))
+        })
+    };
+    let has = |tok: &str| in_added(tok) || vocab.is_some_and(|v| v.contains_key(tok));
 
-    if let Some(added) = val.get("added_tokens").and_then(Value::as_array) {
-        for item in added {
-            match item.get("content").and_then(Value::as_str) {
-                Some("<|start_header_id|>") => has_llama3_header = true,
-                Some("<|eot_id|>") => has_llama3_eot = true,
-                Some("[INST]") => has_mistral_inst = true,
-                Some("[/INST]") => has_mistral_end_inst = true,
-                Some("<|message_model|>" | "<|content_model_end_sampling|>") => {
-                    has_inkling = true;
-                }
-                Some("<|channel|>") => has_harmony_channel = true,
-                Some("<|message|>") => has_harmony_message = true,
-                Some("<|return|>") => has_harmony_return = true,
-                Some("<|user|>") => has_glm_user = true,
-                Some("<|assistant|>") => has_glm_assistant = true,
-                Some("[gMASK]" | "<|observation|>" | "<sop>") => has_glm_marker = true,
-                Some("<｜User｜>") => has_ds_user = true,
-                Some("<｜Assistant｜>") => has_ds_assistant = true,
-                _ => {}
-            }
-        }
-    }
-    if !(has_mistral_inst && has_mistral_end_inst) {
-        if let Some(vocab) = val
-            .get("model")
-            .and_then(|m| m.get("vocab"))
-            .and_then(Value::as_object)
-        {
-            has_mistral_inst |= vocab.contains_key("[INST]");
-            has_mistral_end_inst |= vocab.contains_key("[/INST]");
-            has_glm_user |= vocab.contains_key("<|user|>");
-            has_glm_assistant |= vocab.contains_key("<|assistant|>");
-            has_glm_marker |=
-                vocab.contains_key("[gMASK]") || vocab.contains_key("<|observation|>");
-            has_ds_user |= vocab.contains_key("<｜User｜>");
-            has_ds_assistant |= vocab.contains_key("<｜Assistant｜>");
-        }
-    }
-
-    if has_llama3_header && has_llama3_eot {
+    if in_added("<|start_header_id|>") && in_added("<|eot_id|>") {
         ExplicitTemplateDialect::Llama3
-    } else if has_mistral_inst && has_mistral_end_inst {
+    } else if has("[INST]") && has("[/INST]") {
         ExplicitTemplateDialect::Mistral
-    } else if has_inkling {
+    } else if in_added("<|message_model|>") || in_added("<|content_model_end_sampling|>") {
         ExplicitTemplateDialect::Inkling
-    } else if has_harmony_channel && has_harmony_message && has_harmony_return {
+    } else if in_added("<|channel|>") && in_added("<|message|>") && in_added("<|return|>") {
         ExplicitTemplateDialect::Harmony
-    } else if has_glm_user && has_glm_assistant && has_glm_marker {
+    } else if has("<|user|>")
+        && has("<|assistant|>")
+        && (has("[gMASK]") || has("<|observation|>") || in_added("<sop>"))
+    {
         ExplicitTemplateDialect::Glm4
-    } else if has_ds_user && has_ds_assistant {
+    } else if has("<｜User｜>") && has("<｜Assistant｜>") {
         ExplicitTemplateDialect::DeepSeekV3
     } else {
         ExplicitTemplateDialect::Auto
@@ -250,6 +213,10 @@ pub(crate) fn detect_eos_ids(
     ids
 }
 
+fn byte_level_json() -> Value {
+    json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false})
+}
+
 pub(crate) fn normalize_minimal_tokenizer_json(
     val: &mut Value,
     mode: PreTokenizerMode,
@@ -262,8 +229,7 @@ pub(crate) fn normalize_minimal_tokenizer_json(
     // sequence length enforcement belongs strictly to the engine's `max_ctx` check.
     root.insert("truncation".into(), Value::Null);
     root.insert("padding".into(), Value::Null);
-    let has_pre = root.get("pre_tokenizer").is_some_and(|v| !v.is_null());
-    if !has_pre {
+    if root.get("pre_tokenizer").is_none_or(Value::is_null) {
         let regex = match mode {
             PreTokenizerMode::Qwen3 => QWEN3_PRETOK_REGEX,
             PreTokenizerMode::O200kBase => O200K_PRETOK_REGEX,
@@ -273,18 +239,8 @@ pub(crate) fn normalize_minimal_tokenizer_json(
             json!({
                 "type": "Sequence",
                 "pretokenizers": [
-                    {
-                        "type": "Split",
-                        "pattern": { "Regex": regex },
-                        "behavior": "Isolated",
-                        "invert": false
-                    },
-                    {
-                        "type": "ByteLevel",
-                        "add_prefix_space": false,
-                        "trim_offsets": false,
-                        "use_regex": false
-                    }
+                    {"type": "Split", "pattern": {"Regex": regex}, "behavior": "Isolated", "invert": false},
+                    byte_level_json()
                 ]
             }),
         );
@@ -378,17 +334,8 @@ pub(crate) fn normalize_minimal_tokenizer_json(
         }
     }
 
-    let has_decoder = root.get("decoder").is_some_and(|v| !v.is_null());
-    if !has_decoder {
-        root.insert(
-            "decoder".into(),
-            json!({
-                "type": "ByteLevel",
-                "add_prefix_space": false,
-                "trim_offsets": false,
-                "use_regex": false
-            }),
-        );
+    if root.get("decoder").is_none_or(Value::is_null) {
+        root.insert("decoder".into(), byte_level_json());
     }
 }
 
@@ -396,32 +343,26 @@ fn ensure_byte_level_after_split(pre: &mut Value) {
     let Some(obj) = pre.as_object_mut() else {
         return;
     };
-    if obj.get("type").and_then(Value::as_str) == Some("Sequence") {
-        if let Some(arr) = obj.get_mut("pretokenizers").and_then(Value::as_array_mut) {
-            for item in arr.iter_mut() {
-                if let Some(item_obj) = item.as_object_mut() {
-                    if item_obj.get("type").and_then(Value::as_str) == Some("Split") {
-                        item_obj
-                            .entry("behavior")
-                            .or_insert_with(|| Value::String("Isolated".into()));
-                        item_obj.entry("invert").or_insert(Value::Bool(false));
-                    }
-                }
-            }
-            let has_byte_level_or_metaspace = arr.iter().any(|p| {
-                matches!(
-                    p.get("type").and_then(Value::as_str),
-                    Some("ByteLevel" | "Metaspace")
-                )
-            });
-            if !has_byte_level_or_metaspace {
-                arr.push(json!({
-                    "type": "ByteLevel",
-                    "add_prefix_space": false,
-                    "trim_offsets": false,
-                    "use_regex": false
-                }));
-            }
+    if obj.get("type").and_then(Value::as_str) != Some("Sequence") {
+        return;
+    }
+    let Some(arr) = obj.get_mut("pretokenizers").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for item_obj in arr.iter_mut().filter_map(Value::as_object_mut) {
+        if item_obj.get("type").and_then(Value::as_str) == Some("Split") {
+            item_obj
+                .entry("behavior")
+                .or_insert_with(|| Value::String("Isolated".into()));
+            item_obj.entry("invert").or_insert(Value::Bool(false));
         }
+    }
+    if !arr.iter().any(|p| {
+        matches!(
+            p.get("type").and_then(Value::as_str),
+            Some("ByteLevel" | "Metaspace")
+        )
+    }) {
+        arr.push(byte_level_json());
     }
 }

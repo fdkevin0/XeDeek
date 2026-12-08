@@ -13,7 +13,7 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
-use tokio::process::{ChildStdin, Command};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_util::sync::CancellationToken;
 use xedeek_core::{DaemonConfig, ModelSpec, XdgPaths};
@@ -105,6 +105,12 @@ impl RunnerControl for ProcessRunnerControl {
     }
 }
 
+async fn kill_child_err(child: &mut Child, msg: impl Into<String>) -> InferenceError {
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    InferenceError::Execution(msg.into())
+}
+
 #[async_trait]
 impl RunnerBackend for ProcessRunnerBackend {
     async fn spawn_runner(
@@ -171,18 +177,18 @@ impl RunnerBackend for ProcessRunnerBackend {
         let mut child_stdin = child.stdin.take();
         if let Some(ref mut stdin) = child_stdin {
             if let Err(e) = stdin.write_all(launch_line.as_bytes()).await {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(InferenceError::Execution(format!(
-                    "failed to write runner launch payload to stdin: {e}"
-                )));
+                return Err(kill_child_err(
+                    &mut child,
+                    format!("failed to write runner launch payload to stdin: {e}"),
+                )
+                .await);
             }
             if let Err(e) = stdin.flush().await {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(InferenceError::Execution(format!(
-                    "failed to flush runner launch payload to stdin: {e}"
-                )));
+                return Err(kill_child_err(
+                    &mut child,
+                    format!("failed to flush runner launch payload to stdin: {e}"),
+                )
+                .await);
             }
         }
 
@@ -199,19 +205,18 @@ impl RunnerBackend for ProcessRunnerBackend {
 
         let uds_client = Arc::new(UdsRunnerClient::new(&socket_path));
         let startup_deadline = tokio::time::Instant::now() + self.startup_timeout;
+        let timeout_msg = || {
+            format!(
+                "runner startup timed out after {}s",
+                self.startup_timeout.as_secs()
+            )
+        };
         let ready_info = loop {
             if req.cancel.is_cancelled() {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(InferenceError::Execution("runner spawn cancelled".into()));
+                return Err(kill_child_err(&mut child, "runner spawn cancelled").await);
             }
             if tokio::time::Instant::now() >= startup_deadline {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(InferenceError::Execution(format!(
-                    "runner startup timed out after {}s",
-                    self.startup_timeout.as_secs()
-                )));
+                return Err(kill_child_err(&mut child, timeout_msg()).await);
             }
             if let Ok(Some(status)) = child.try_wait() {
                 return Err(InferenceError::Execution(format!(
@@ -224,17 +229,10 @@ impl RunnerBackend for ProcessRunnerBackend {
                     tokio::select! {
                         biased;
                         () = req.cancel.cancelled() => {
-                            let _ = child.kill().await;
-                            let _ = child.wait().await;
-                            return Err(InferenceError::Execution("runner spawn cancelled".into()));
+                            return Err(kill_child_err(&mut child, "runner spawn cancelled").await);
                         }
                         () = tokio::time::sleep_until(startup_deadline) => {
-                            let _ = child.kill().await;
-                            let _ = child.wait().await;
-                            return Err(InferenceError::Execution(format!(
-                                "runner startup timed out after {}s",
-                                self.startup_timeout.as_secs()
-                            )));
+                            return Err(kill_child_err(&mut child, timeout_msg()).await);
                         }
                         () = tokio::time::sleep(Duration::from_millis(25)) => {}
                     }

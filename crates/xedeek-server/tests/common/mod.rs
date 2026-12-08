@@ -1,4 +1,4 @@
-//! Shared byte-level tokenizer and loopback HTTP helpers for `xedeek-server` integration tests.
+//! Shared byte-level tokenizer and loopback TCP/UDS HTTP helpers for `xedeek-server` integration tests.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use hyper::client::conn::http1;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Map, Value};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use xedeek_hf::tokenizer::BpeTokenizer;
 
@@ -91,11 +92,13 @@ impl HttpReply {
     }
 }
 
-pub async fn http_tcp(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> HttpReply {
-    let stream = TcpStream::connect(addr).await.expect("connect tcp");
+pub async fn http_io<S>(stream: S, method: &str, path: &str, body: Option<&str>) -> HttpReply
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
         .await
-        .expect("tcp handshake");
+        .expect("http handshake");
     tokio::spawn(async move {
         let _ = conn.await;
     });
@@ -107,8 +110,10 @@ pub async fn http_tcp(addr: SocketAddr, method: &str, path: &str, body: Option<&
     if body.is_some() {
         builder = builder.header("content-type", "application/json");
     }
-    let req = builder.body(Full::new(payload)).expect("build tcp req");
-    let resp = sender.send_request(req).await.expect("send tcp req");
+    let resp = sender
+        .send_request(builder.body(Full::new(payload)).expect("build req"))
+        .await
+        .expect("send req");
     let status = resp.status().as_u16();
     let headers = resp
         .headers()
@@ -119,11 +124,16 @@ pub async fn http_tcp(addr: SocketAddr, method: &str, path: &str, body: Option<&
         .into_body()
         .collect()
         .await
-        .expect("read tcp body")
+        .expect("read body")
         .to_bytes();
     HttpReply {
         status,
         headers,
         body: String::from_utf8_lossy(&bytes).into_owned(),
     }
+}
+
+pub async fn http_tcp(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> HttpReply {
+    let stream = TcpStream::connect(addr).await.expect("connect tcp");
+    http_io(stream, method, path, body).await
 }

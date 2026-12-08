@@ -300,6 +300,10 @@ impl Drop for CancelOnDropStream {
     }
 }
 
+fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": msg.into() }))).into_response()
+}
+
 fn encode_ndjson_frame(frame: &GenerateStreamFrame) -> Bytes {
     let mut line = serde_json::to_string(frame).unwrap_or_else(|_| {
         r#"{"type":"error","data":"failed to serialize stream frame"}"#.to_owned()
@@ -313,21 +317,18 @@ async fn handle_internal_generate(
     raw_body: Bytes,
 ) -> Response {
     let Some(active_guard) = state.begin_generation() else {
-        return (
+        return json_err(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "runner is draining or shutting down" })),
-        )
-            .into_response();
+            "runner is draining or shutting down",
+        );
     };
-
     let gen_req: GenerateRequest = match serde_json::from_slice(&raw_body) {
         Ok(req) => req,
         Err(err) => {
-            return (
+            return json_err(
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("invalid generate request: {err}") })),
+                format!("invalid generate request: {err}"),
             )
-                .into_response();
         }
     };
 
@@ -341,16 +342,9 @@ async fn handle_internal_generate(
         loop {
             tokio::select! {
                 biased;
-
-                () = frame_tx.closed() => {
-                    pump_cancel.cancel();
-                    break;
-                }
-
+                () = frame_tx.closed() => { pump_cancel.cancel(); break; }
                 maybe_batch = token_rx.recv() => {
-                    let Some(batch) = maybe_batch else {
-                        break;
-                    };
+                    let Some(batch) = maybe_batch else { break; };
                     let bytes = encode_ndjson_frame(&GenerateStreamFrame::Tokens(batch));
                     if frame_tx.send(Ok(bytes)).await.is_err() {
                         pump_cancel.cancel();
@@ -359,19 +353,15 @@ async fn handle_internal_generate(
                 }
             }
         }
-
         if frame_tx.is_closed() {
             pump_cancel.cancel();
             let _ = engine_task.await;
             return;
         }
-
         let terminal = match engine_task.await {
             Ok(Ok(metrics)) => GenerateStreamFrame::Done(Box::new(metrics)),
             Ok(Err(err)) => GenerateStreamFrame::Error(err.to_string()),
-            Err(join_err) => {
-                GenerateStreamFrame::Error(format!("runner engine task panicked: {join_err}"))
-            }
+            Err(e) => GenerateStreamFrame::Error(format!("runner engine task panicked: {e}")),
         };
         let _ = frame_tx.send(Ok(encode_ndjson_frame(&terminal))).await;
     });
@@ -381,7 +371,6 @@ async fn handle_internal_generate(
         cancel: child_cancel,
         finished: false,
     };
-
     (
         StatusCode::OK,
         [(
@@ -399,16 +388,11 @@ async fn handle_internal_enter_idle(State(state): State<Arc<InternalRunnerState>
             status: "idle".into(),
         })
         .into_response(),
-        Ok(Err(err)) => (
+        Ok(Err(err)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        Err(e) => json_err(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
-        Err(join_err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("enter_idle task failed: {join_err}") })),
-        )
-            .into_response(),
+            format!("enter_idle task failed: {e}"),
+        ),
     }
 }
 
@@ -422,11 +406,10 @@ async fn handle_internal_shutdown(
         match serde_json::from_slice::<InternalShutdownRequest>(&raw_body) {
             Ok(req) => req,
             Err(err) => {
-                return (
+                return json_err(
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("invalid shutdown request: {err}") })),
-                )
-                    .into_response();
+                    format!("invalid shutdown request: {err}"),
+                );
             }
         }
     };
@@ -484,9 +467,11 @@ impl UdsRunnerClient {
         &self.socket_path
     }
 
-    async fn send_request(
+    async fn send_http(
         &self,
-        req: Request<Full<Bytes>>,
+        method: &str,
+        path: &str,
+        json_body: Option<Vec<u8>>,
     ) -> Result<
         (
             hyper::Response<hyper::body::Incoming>,
@@ -494,11 +479,25 @@ impl UdsRunnerClient {
         ),
         InferenceError,
     > {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(format!("http://localhost{path}"))
+            .header(header::HOST, "localhost");
+        let payload = match json_body {
+            Some(bytes) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Bytes::from(bytes)
+            }
+            None => Bytes::new(),
+        };
+        let req = builder
+            .body(Full::new(payload))
+            .map_err(|e| InferenceError::Execution(format!("build {path} request failed: {e}")))?;
+
         let stream = UnixStream::connect(&self.socket_path)
             .await
             .map_err(|e| InferenceError::Execution(format!("runner UDS connect failed: {e}")))?;
-        let io = TokioIo::new(stream);
-        let (mut sender, conn) = http1::handshake(io)
+        let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|e| InferenceError::Execution(format!("runner UDS handshake failed: {e}")))?;
         let conn_task = tokio::spawn(async move {
@@ -511,29 +510,33 @@ impl UdsRunnerClient {
         Ok((resp, conn_task))
     }
 
-    /// Queries `GET /internal/ready` and caches the runner's runtime metadata locally.
-    pub async fn ready(&self) -> Result<RunnerReadyInfo, InferenceError> {
-        let req = Request::builder()
-            .method("GET")
-            .uri("http://localhost/internal/ready")
-            .header(header::HOST, "localhost")
-            .body(Full::new(Bytes::new()))
-            .map_err(|e| InferenceError::Execution(format!("build ready request failed: {e}")))?;
-        let (resp, _conn_task) = self.send_request(req).await?;
+    async fn send_unary(
+        &self,
+        method: &str,
+        path: &str,
+        json_body: Option<Vec<u8>>,
+    ) -> Result<Bytes, InferenceError> {
+        let (resp, _conn_task) = self.send_http(method, path, json_body).await?;
         let status = resp.status();
         let body = resp
             .into_body()
             .collect()
             .await
-            .map_err(|e| InferenceError::Execution(format!("read ready response failed: {e}")))?
+            .map_err(|e| InferenceError::Execution(format!("read {path} response failed: {e}")))?
             .to_bytes();
         if !status.is_success() {
             return Err(InferenceError::Execution(format!(
-                "runner /internal/ready returned HTTP {}: {}",
+                "runner {path} returned HTTP {}: {}",
                 status.as_u16(),
                 String::from_utf8_lossy(&body)
             )));
         }
+        Ok(body)
+    }
+
+    /// Queries `GET /internal/ready` and caches the runner's runtime metadata locally.
+    pub async fn ready(&self) -> Result<RunnerReadyInfo, InferenceError> {
+        let body = self.send_unary("GET", "/internal/ready", None).await?;
         let info: RunnerReadyInfo = serde_json::from_slice(&body).map_err(|e| {
             InferenceError::Execution(format!("decode RunnerReadyInfo failed: {e}"))
         })?;
@@ -545,31 +548,8 @@ impl UdsRunnerClient {
 
     /// Invokes `POST /internal/enter-idle` on the runner.
     pub async fn enter_idle(&self) -> Result<(), InferenceError> {
-        let req = Request::builder()
-            .method("POST")
-            .uri("http://localhost/internal/enter-idle")
-            .header(header::HOST, "localhost")
-            .body(Full::new(Bytes::new()))
-            .map_err(|e| {
-                InferenceError::Execution(format!("build enter-idle request failed: {e}"))
-            })?;
-        let (resp, _conn_task) = self.send_request(req).await?;
-        let status = resp.status();
-        let body = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| {
-                InferenceError::Execution(format!("read enter-idle response failed: {e}"))
-            })?
-            .to_bytes();
-        if !status.is_success() {
-            return Err(InferenceError::Execution(format!(
-                "runner /internal/enter-idle returned HTTP {}: {}",
-                status.as_u16(),
-                String::from_utf8_lossy(&body)
-            )));
-        }
+        self.send_unary("POST", "/internal/enter-idle", None)
+            .await?;
         Ok(())
     }
 
@@ -578,30 +558,8 @@ impl UdsRunnerClient {
         let payload = serde_json::to_vec(&InternalShutdownRequest { force }).map_err(|e| {
             InferenceError::Execution(format!("encode shutdown request failed: {e}"))
         })?;
-        let req = Request::builder()
-            .method("POST")
-            .uri("http://localhost/internal/shutdown")
-            .header(header::HOST, "localhost")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(payload)))
-            .map_err(|e| {
-                InferenceError::Execution(format!("build shutdown request failed: {e}"))
-            })?;
-        let (resp, _conn_task) = self.send_request(req).await?;
-        let status = resp.status();
-        let body = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| InferenceError::Execution(format!("read shutdown response failed: {e}")))?
-            .to_bytes();
-        if !status.is_success() {
-            return Err(InferenceError::Execution(format!(
-                "runner /internal/shutdown returned HTTP {}: {}",
-                status.as_u16(),
-                String::from_utf8_lossy(&body)
-            )));
-        }
+        self.send_unary("POST", "/internal/shutdown", Some(payload))
+            .await?;
         Ok(())
     }
 }
@@ -643,17 +601,9 @@ impl InferenceEngine for UdsRunnerClient {
         let payload = serde_json::to_vec(&req).map_err(|e| {
             InferenceError::Execution(format!("encode generate request failed: {e}"))
         })?;
-        let http_req = Request::builder()
-            .method("POST")
-            .uri("http://localhost/internal/generate")
-            .header(header::HOST, "localhost")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(payload)))
-            .map_err(|e| {
-                InferenceError::Execution(format!("build generate request failed: {e}"))
-            })?;
-
-        let (resp, conn_task) = self.send_request(http_req).await?;
+        let (resp, conn_task) = self
+            .send_http("POST", "/internal/generate", Some(payload))
+            .await?;
         let status = resp.status();
         let mut body = resp.into_body();
         if !status.is_success() {
@@ -671,26 +621,25 @@ impl InferenceEngine for UdsRunnerClient {
 
         let mut line_buf: Vec<u8> = Vec::with_capacity(1024);
         let mut generated_so_far: Vec<i32> = Vec::new();
+        let abort_cancelled = |body: hyper::body::Incoming,
+                               conn_task: tokio::task::JoinHandle<()>,
+                               generated: Vec<i32>| {
+            // Drop body & abort connection driver so the UDS closes immediately and runner cancels.
+            drop(body);
+            conn_task.abort();
+            Ok(GenMetrics {
+                generated,
+                cancelled: true,
+                ..Default::default()
+            })
+        };
 
         loop {
             let maybe_frame = tokio::select! {
                 biased;
-
-                () = cancel.cancelled() => {
-                    // Drop the HTTP body and abort the connection driver so the UDS socket
-                    // closes immediately and the runner cancels its engine token.
-                    drop(body);
-                    conn_task.abort();
-                    return Ok(GenMetrics {
-                        generated: generated_so_far,
-                        cancelled: true,
-                        ..Default::default()
-                    });
-                }
-
+                () = cancel.cancelled() => return abort_cancelled(body, conn_task, generated_so_far),
                 next = body.frame() => next,
             };
-
             let Some(frame_res) = maybe_frame else {
                 break;
             };
@@ -716,25 +665,14 @@ impl InferenceEngine for UdsRunnerClient {
                     GenerateStreamFrame::Tokens(batch) => {
                         generated_so_far.extend_from_slice(&batch.tokens);
                         if tx.send(batch).await.is_err() {
-                            drop(body);
-                            conn_task.abort();
-                            return Ok(GenMetrics {
-                                generated: generated_so_far,
-                                cancelled: true,
-                                ..Default::default()
-                            });
+                            return abort_cancelled(body, conn_task, generated_so_far);
                         }
                     }
-                    GenerateStreamFrame::Done(metrics) => {
-                        return Ok(*metrics);
-                    }
-                    GenerateStreamFrame::Error(msg) => {
-                        return Err(InferenceError::Execution(msg));
-                    }
+                    GenerateStreamFrame::Done(metrics) => return Ok(*metrics),
+                    GenerateStreamFrame::Error(msg) => return Err(InferenceError::Execution(msg)),
                 }
             }
         }
-
         Err(InferenceError::Execution(
             "runner UDS stream ended before Done frame".into(),
         ))

@@ -1,20 +1,22 @@
 //! Pure-Rust HTTP/1.1 clients over Unix Domain Sockets (daemon control plane)
-//! and TCP (OpenAI data plane) built on `hyper` + `tokio`.
+//! and TCP (OpenAI data plane + `/api/metrics`) built on `hyper` + `tokio`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http1;
-use hyper::header;
-use hyper::Request;
+use hyper::{header, Request, Response, Uri};
 use hyper_util::rt::TokioIo;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, UnixStream};
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 use xedeek_server::{
     DaemonModelsResponse, DaemonStatusResponse, LifecycleProgressEvent, LoadRequest,
     ReloadConfigResponse, UnloadRequest, UnloadResponse,
@@ -22,6 +24,33 @@ use xedeek_server::{
 
 /// Maximum HTTP response body size buffered in memory by CLI clients (`32 MiB`).
 pub(crate) const MAX_HTTP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Normalizes an OpenAI-compatible server base URL so it ends with `/v1` and no trailing slash.
+#[must_use]
+pub fn normalize_base_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.ends_with("/v1") {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}/v1")
+    }
+}
+
+/// Formats a `(host, port)` pair into a valid TCP socket address and HTTP `Host` header,
+/// mapping wildcard bind hosts to loopback and bracketing bare IPv6 literals.
+#[must_use]
+pub fn format_connect_addr(host: &str, port: u16) -> String {
+    let connect_host = match host.trim() {
+        "0.0.0.0" => "127.0.0.1",
+        "::" | "[::]" => "::1",
+        other => other,
+    };
+    if connect_host.contains(':') && !connect_host.starts_with('[') {
+        format!("[{connect_host}]:{port}")
+    } else {
+        format!("{connect_host}:{port}")
+    }
+}
 
 /// Buffers an HTTP body up to `limit` bytes, returning an error instead of allocating unboundedly.
 pub(crate) async fn collect_limited_body<B>(body: B, limit: usize, label: &str) -> Result<Bytes>
@@ -34,6 +63,27 @@ where
         .await
         .map_err(|e| anyhow::anyhow!("failed to read {label} (limit {limit} bytes): {e}"))?;
     Ok(collected.to_bytes())
+}
+
+async fn http1_send<S>(
+    stream: S,
+    req: Request<Full<Bytes>>,
+    label: &str,
+) -> Result<(Response<hyper::body::Incoming>, tokio::task::JoinHandle<()>)>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
+        .await
+        .with_context(|| format!("{label} HTTP/1.1 handshake failed"))?;
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let resp = sender
+        .send_request(req)
+        .await
+        .with_context(|| format!("{label} HTTP/1.1 request failed"))?;
+    Ok((resp, conn_task))
 }
 
 /// UDS HTTP/1.1 client talking to the `xedeek daemon run` control plane (`daemon.sock`).
@@ -60,10 +110,7 @@ impl DaemonControlClient {
     async fn send_raw(
         &self,
         req: Request<Full<Bytes>>,
-    ) -> Result<(
-        hyper::Response<hyper::body::Incoming>,
-        tokio::task::JoinHandle<()>,
-    )> {
+    ) -> Result<(Response<hyper::body::Incoming>, tokio::task::JoinHandle<()>)> {
         let stream = UnixStream::connect(&self.socket_path)
             .await
             .with_context(|| {
@@ -72,18 +119,26 @@ impl DaemonControlClient {
                     self.socket_path.display()
                 )
             })?;
-        let io = TokioIo::new(stream);
-        let (mut sender, conn) = http1::handshake(io)
-            .await
-            .context("daemon UDS HTTP/1.1 handshake failed")?;
-        let conn_task = tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let resp = sender
-            .send_request(req)
-            .await
-            .context("daemon UDS HTTP/1.1 request failed")?;
-        Ok((resp, conn_task))
+        http1_send(stream, req, "daemon UDS").await
+    }
+
+    fn build_uds_request(
+        method: &str,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<Request<Full<Bytes>>> {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(format!("http://localhost{path}"))
+            .header(header::HOST, "localhost");
+        let payload = match body {
+            Some(bytes) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Full::new(Bytes::from(bytes))
+            }
+            None => Full::new(Bytes::new()),
+        };
+        builder.body(payload).context("failed to build UDS request")
     }
 
     async fn request_json<T: DeserializeOwned>(
@@ -92,19 +147,7 @@ impl DaemonControlClient {
         path: &str,
         body: Option<Vec<u8>>,
     ) -> Result<T> {
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(format!("http://localhost{path}"))
-            .header(header::HOST, "localhost");
-        let payload = if let Some(bytes) = body {
-            builder = builder.header(header::CONTENT_TYPE, "application/json");
-            Full::new(Bytes::from(bytes))
-        } else {
-            Full::new(Bytes::new())
-        };
-        let req = builder
-            .body(payload)
-            .context("failed to build UDS request")?;
+        let req = Self::build_uds_request(method, path, body)?;
         let (resp, _conn_task) = self.send_raw(req).await?;
         let status = resp.status();
         let raw = collect_limited_body(
@@ -148,9 +191,6 @@ impl DaemonControlClient {
     }
 
     /// Invokes `POST /v1/daemon/load`, streaming NDJSON [`LifecycleProgressEvent`]s to `on_event`.
-    ///
-    /// Returns the collected events once the stream completes, or an error if the daemon
-    /// emits an `"error"` event or non-2xx HTTP status.
     pub async fn load_stream<F>(
         &self,
         req: &LoadRequest,
@@ -160,14 +200,7 @@ impl DaemonControlClient {
         F: FnMut(&LifecycleProgressEvent),
     {
         let payload = serde_json::to_vec(req).context("failed to serialize LoadRequest")?;
-        let http_req = Request::builder()
-            .method("POST")
-            .uri("http://localhost/v1/daemon/load")
-            .header(header::HOST, "localhost")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(payload)))
-            .context("failed to build load request")?;
-
+        let http_req = Self::build_uds_request("POST", "/v1/daemon/load", Some(payload))?;
         let (resp, _conn_task) = self.send_raw(http_req).await?;
         let status = resp.status();
         let mut body = resp.into_body();
@@ -218,6 +251,169 @@ impl DaemonControlClient {
     }
 }
 
+/// Unified pure-Rust HTTP/1.1 + SSE client shared across `xedeek chat`, `xedeek tui`,
+/// `xedeek qualify`, and `xedeek bench serve`.
+#[derive(Debug, Clone)]
+pub struct HttpDaemonClient {
+    base_url: String,
+    connect_addr: String,
+    host_header: String,
+    base_path: String,
+    timeout: Duration,
+    api_key: Option<String>,
+}
+
+impl HttpDaemonClient {
+    /// Parses `base_url` (plain `http://` only) and creates a configured HTTP client.
+    pub fn new(base_url: &str, timeout: Duration, api_key: Option<String>) -> Result<Self> {
+        let normalized = normalize_base_url(base_url);
+        let uri: Uri = normalized
+            .parse()
+            .with_context(|| format!("invalid OpenAI base URL '{base_url}'"))?;
+        let scheme = uri.scheme_str().unwrap_or("http");
+        if scheme != "http" {
+            bail!(
+                "unsupported URL scheme '{scheme}' in '{base_url}': XeDeek supports plain `http://` endpoints"
+            );
+        }
+        let host = uri
+            .host()
+            .ok_or_else(|| anyhow::anyhow!("base URL '{base_url}' is missing a host"))?;
+        let port = uri.port_u16().unwrap_or(80);
+        let connect_addr = format_connect_addr(host, port);
+        let host_header = if port == 80 {
+            host.to_owned()
+        } else {
+            connect_addr.clone()
+        };
+        let base_path = uri.path().trim_end_matches('/').to_owned();
+        Ok(Self {
+            base_url: normalized,
+            connect_addr,
+            host_header,
+            base_path,
+            timeout,
+            api_key,
+        })
+    }
+
+    /// Returns the normalized `/v1` base URL.
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Returns the resolved TCP connect address (`host:port`).
+    #[must_use]
+    pub fn connect_addr(&self) -> &str {
+        &self.connect_addr
+    }
+
+    /// Returns the configured per-request timeout.
+    #[must_use]
+    pub const fn request_timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Resolves a `/v1`-relative path (e.g. `"/chat/completions"` -> `"/v1/chat/completions"`).
+    #[must_use]
+    pub fn v1_path(&self, suffix: &str) -> String {
+        format!("{}{suffix}", self.base_path)
+    }
+
+    /// Resolves a server-root path by stripping any trailing `/v1` segment.
+    #[must_use]
+    pub fn root_path(&self, suffix: &str) -> String {
+        let root = self
+            .base_path
+            .strip_suffix("/v1")
+            .unwrap_or(&self.base_path)
+            .trim_end_matches('/');
+        format!("{root}{suffix}")
+    }
+
+    pub(crate) fn build_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<Request<Full<Bytes>>> {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, &self.host_header)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(ref key) = self.api_key {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {key}"));
+        }
+        let payload = body.map_or_else(|| Full::new(Bytes::new()), |b| Full::new(Bytes::from(b)));
+        builder
+            .body(payload)
+            .with_context(|| format!("failed to build HTTP {method} {path} request"))
+    }
+
+    pub(crate) async fn send_raw(
+        &self,
+        req: Request<Full<Bytes>>,
+    ) -> Result<(Response<hyper::body::Incoming>, tokio::task::JoinHandle<()>)> {
+        let stream = TcpStream::connect(&self.connect_addr)
+            .await
+            .with_context(|| format!("cannot connect to HTTP server at {}", self.connect_addr))?;
+        http1_send(stream, req, "TCP").await
+    }
+
+    /// Executes `GET <path>` under `self.timeout` and parses the JSON response body.
+    pub async fn get_json(&self, path: &str) -> Result<Value> {
+        let req = self.build_request("GET", path, None)?;
+        let raw = timeout(self.timeout, async {
+            let (resp, _conn_task) = self.send_raw(req).await?;
+            let status = resp.status();
+            let bytes = collect_limited_body(
+                resp.into_body(),
+                MAX_HTTP_RESPONSE_BYTES,
+                &format!("{path} response body"),
+            )
+            .await?;
+            if !status.is_success() {
+                bail!(
+                    "GET {path} returned HTTP {}: {}",
+                    status.as_u16(),
+                    String::from_utf8_lossy(&bytes)
+                );
+            }
+            Ok::<Bytes, anyhow::Error>(bytes)
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "GET {path} timed out after {:.1}s",
+                self.timeout.as_secs_f64()
+            )
+        })??;
+        serde_json::from_slice(&raw)
+            .with_context(|| format!("failed to parse {path} JSON response"))
+    }
+
+    /// Queries `GET /v1/models` and returns listed model identifiers.
+    pub async fn list_models(&self) -> Result<Vec<String>> {
+        let parsed = self.get_json(&self.v1_path("/models")).await?;
+        Ok(parsed
+            .get("data")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// Queries `GET /api/metrics` at the server root and returns the JSON snapshot.
+    pub async fn fetch_api_metrics(&self) -> Result<Value> {
+        self.get_json(&self.root_path("/api/metrics")).await
+    }
+}
+
 /// Outcome of a chat completion request against the daemon TCP HTTP API.
 #[derive(Debug, Clone)]
 pub enum ChatOutcome {
@@ -232,23 +428,6 @@ pub enum ChatOutcome {
     },
 }
 
-/// Formats a `(host, port)` pair into a valid TCP socket address and HTTP `Host` header,
-/// mapping wildcard bind hosts to loopback and bracketing bare IPv6 literals.
-#[must_use]
-pub fn format_connect_addr(host: &str, port: u16) -> String {
-    let trimmed = host.trim();
-    let connect_host = match trimmed {
-        "0.0.0.0" => "127.0.0.1",
-        "::" | "[::]" => "::1",
-        other => other,
-    };
-    if connect_host.contains(':') && !connect_host.starts_with('[') {
-        format!("[{connect_host}]:{port}")
-    } else {
-        format!("{connect_host}:{port}")
-    }
-}
-
 /// Incremental delta emitted by a streaming OpenAI `/v1/chat/completions` SSE frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SseDelta<'a> {
@@ -261,45 +440,12 @@ pub enum SseDelta<'a> {
 /// Extracts cached prompt tokens from OpenAI `usage` and llama/XeDeek `timings` objects.
 #[must_use]
 pub fn extract_cached_tokens(usage: &Value, timings: &Value) -> u64 {
-    if let Some(n) = usage
-        .get("prompt_tokens_details")
-        .and_then(|d| d.get("cached_tokens"))
+    usage
+        .pointer("/prompt_tokens_details/cached_tokens")
         .and_then(Value::as_u64)
-    {
-        return n;
-    }
-    if let Some(n) = usage.get("cached_tokens").and_then(Value::as_u64) {
-        return n;
-    }
-    if let Some(n) = timings.get("cached_tokens").and_then(Value::as_u64) {
-        return n;
-    }
-    0
-}
-
-/// Sends a single HTTP/1.1 request over a fresh TCP connection to `addr`.
-pub(crate) async fn send_tcp_http1(
-    addr: &str,
-    req: Request<Full<Bytes>>,
-) -> Result<(
-    hyper::Response<hyper::body::Incoming>,
-    tokio::task::JoinHandle<()>,
-)> {
-    let stream = TcpStream::connect(addr)
-        .await
-        .with_context(|| format!("cannot connect to HTTP server at {addr}"))?;
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = http1::handshake(io)
-        .await
-        .context("HTTP/1.1 handshake failed")?;
-    let conn_task = tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let resp = sender
-        .send_request(req)
-        .await
-        .context("HTTP/1.1 request failed")?;
-    Ok((resp, conn_task))
+        .or_else(|| usage.get("cached_tokens").and_then(Value::as_u64))
+        .or_else(|| timings.get("cached_tokens").and_then(Value::as_u64))
+        .unwrap_or(0)
 }
 
 /// Accumulated result of a streaming OpenAI `/v1/chat/completions` SSE response.
@@ -316,6 +462,7 @@ pub(crate) struct SseStreamSummary {
     pub(crate) itl_ms: Vec<f64>,
     pub(crate) sse_token_chunks: usize,
     pub(crate) timings: Option<Value>,
+    pub(crate) cancelled: bool,
 }
 
 #[derive(Default)]
@@ -327,7 +474,7 @@ struct SseToolCallAccum {
 }
 
 /// Incremental OpenAI `/v1/chat/completions` SSE frame parser and accumulator shared by
-/// `xedeek chat`, `xedeek qualify`, and `xedeek bench serve`.
+/// `xedeek chat`, `xedeek tui`, `xedeek qualify`, and `xedeek bench serve`.
 #[derive(Default)]
 pub(crate) struct SseAccumulator {
     content: String,
@@ -365,11 +512,9 @@ impl SseAccumulator {
         now: Option<Instant>,
         mut on_delta: impl FnMut(SseDelta<'_>),
     ) -> Result<()> {
-        let trimmed = raw_line.trim();
-        let Some(data) = trimmed.strip_prefix("data:") else {
+        let Some(data) = raw_line.trim().strip_prefix("data:").map(str::trim) else {
             return Ok(());
         };
-        let data = data.trim();
         if data.is_empty() || data == "[DONE]" {
             return Ok(());
         }
@@ -383,60 +528,49 @@ impl SseAccumulator {
                 .map_or_else(|| err_obj.to_string(), str::to_owned);
             bail!("server SSE stream error: {msg}");
         }
-
-        if let Some(usage) = val.get("usage") {
-            if !usage.is_null() {
-                self.usage = usage.clone();
-            }
+        if let Some(usage) = val.get("usage").filter(|v| !v.is_null()) {
+            self.usage = usage.clone();
         }
-        if let Some(timings) = val.get("timings") {
-            if !timings.is_null() {
-                self.timings = timings.clone();
-            }
+        if let Some(timings) = val.get("timings").filter(|v| !v.is_null()) {
+            self.timings = timings.clone();
         }
 
-        let mut emitted_token_delta = false;
-        if let Some(choice) = val
-            .get("choices")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-        {
-            if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+        let mut emitted = false;
+        if let Some(choice) = val["choices"].as_array().and_then(|arr| arr.first()) {
+            if let Some(fr) = choice["finish_reason"].as_str() {
                 self.finish_reason = Some(fr.to_owned());
             }
             if let Some(delta) = choice.get("delta") {
-                if let Some(r) = delta.get("reasoning_content").and_then(Value::as_str) {
+                if let Some(r) = delta["reasoning_content"].as_str() {
                     if !r.is_empty() {
-                        emitted_token_delta = true;
+                        emitted = true;
                         on_delta(SseDelta::Reasoning(r));
                     }
                     self.reasoning_content.push_str(r);
                 }
-                if let Some(c) = delta.get("content").and_then(Value::as_str) {
+                if let Some(c) = delta["content"].as_str() {
                     if !c.is_empty() {
-                        emitted_token_delta = true;
+                        emitted = true;
                         on_delta(SseDelta::Content(c));
                     }
                     self.content.push_str(c);
                 }
-                if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
-                    if !tcs.is_empty() {
-                        emitted_token_delta = true;
-                    }
+                if let Some(tcs) = delta["tool_calls"].as_array() {
+                    emitted |= !tcs.is_empty();
                     for tc in tcs {
-                        let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let idx = tc["index"].as_u64().unwrap_or(0) as usize;
                         let entry = self.tool_calls.entry(idx).or_default();
-                        if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                        if let Some(id) = tc["id"].as_str() {
                             id.clone_into(&mut entry.id);
                         }
-                        if let Some(kind) = tc.get("type").and_then(Value::as_str) {
+                        if let Some(kind) = tc["type"].as_str() {
                             kind.clone_into(&mut entry.kind);
                         }
                         if let Some(fn_obj) = tc.get("function") {
-                            if let Some(name) = fn_obj.get("name").and_then(Value::as_str) {
+                            if let Some(name) = fn_obj["name"].as_str() {
                                 entry.name.push_str(name);
                             }
-                            if let Some(args) = fn_obj.get("arguments").and_then(Value::as_str) {
+                            if let Some(args) = fn_obj["arguments"].as_str() {
                                 entry.arguments.push_str(args);
                             }
                         }
@@ -445,17 +579,16 @@ impl SseAccumulator {
             }
         }
 
-        if emitted_token_delta {
+        if emitted {
             self.sse_token_chunks += 1;
             if let Some(arrival) = now {
-                if self.first_token_at.is_none() {
+                if let Some(prev) = self.last_token_at {
+                    self.itl_ms
+                        .push(arrival.saturating_duration_since(prev).as_secs_f64() * 1000.0);
+                } else {
                     self.first_token_at = Some(arrival);
-                    self.last_token_at = Some(arrival);
-                } else if let Some(prev) = self.last_token_at {
-                    let delta_ms = arrival.saturating_duration_since(prev).as_secs_f64() * 1000.0;
-                    self.itl_ms.push(delta_ms);
-                    self.last_token_at = Some(arrival);
                 }
+                self.last_token_at = Some(arrival);
             }
         }
         Ok(())
@@ -469,50 +602,54 @@ impl SseAccumulator {
                 json!({
                     "id": tc.id,
                     "type": if tc.kind.is_empty() { "function" } else { tc.kind.as_str() },
-                    "function": {
-                        "name": tc.name,
-                        "arguments": tc.arguments,
-                    }
+                    "function": { "name": tc.name, "arguments": tc.arguments }
                 })
             })
             .collect();
-        let prompt_tokens = self.usage.get("prompt_tokens").and_then(Value::as_u64);
-        let completion_tokens = self.usage.get("completion_tokens").and_then(Value::as_u64);
-        let cached_tokens = extract_cached_tokens(&self.usage, &self.timings);
         let ttft_ms = match (self.started, self.first_token_at) {
             (Some(s), Some(first)) => {
                 Some(first.saturating_duration_since(s).as_secs_f64() * 1000.0)
             }
             _ => None,
         };
-        let timings = (!self.timings.is_null()).then_some(self.timings);
         SseStreamSummary {
             content: self.content,
             reasoning_content: self.reasoning_content,
             tool_calls,
             finish_reason: self.finish_reason,
-            prompt_tokens,
-            completion_tokens,
-            cached_tokens,
+            prompt_tokens: self.usage["prompt_tokens"].as_u64(),
+            completion_tokens: self.usage["completion_tokens"].as_u64(),
+            cached_tokens: extract_cached_tokens(&self.usage, &self.timings),
             ttft_ms,
             itl_ms: self.itl_ms,
             sse_token_chunks: self.sse_token_chunks,
-            timings,
+            timings: (!self.timings.is_null()).then_some(self.timings),
+            cancelled: false,
         }
     }
 }
 
-/// Reads an HTTP/1.1 SSE response body to completion, invoking `on_delta` for each
-/// incremental reasoning/content delta as frames arrive.
+/// Reads an HTTP/1.1 SSE response body to completion (or until `cancel` triggers), invoking
+/// `on_delta` for each incremental reasoning/content delta as frames arrive.
 pub(crate) async fn read_sse_stream(
     body: &mut hyper::body::Incoming,
     started: Option<Instant>,
+    cancel: Option<&CancellationToken>,
     mut on_delta: impl FnMut(SseDelta<'_>),
 ) -> Result<SseStreamSummary> {
     let mut line_buf: Vec<u8> = Vec::with_capacity(1024);
     let mut acc = started.map_or_else(SseAccumulator::default, SseAccumulator::with_start);
+    let mut cancelled = false;
 
-    while let Some(frame_res) = body.frame().await {
+    loop {
+        let frame_opt = match cancel {
+            Some(tok) => tokio::select! {
+                () = tok.cancelled() => { cancelled = true; break; }
+                next = body.frame() => next,
+            },
+            None => body.frame().await,
+        };
+        let Some(frame_res) = frame_opt else { break };
         let frame = frame_res.context("failed to read SSE stream frame")?;
         let Ok(chunk) = frame.into_data() else {
             continue;
@@ -521,18 +658,26 @@ pub(crate) async fn read_sse_stream(
         line_buf.extend_from_slice(&chunk);
         while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = line_buf.drain(..=nl).collect();
-            let text = String::from_utf8_lossy(&line);
-            acc.feed_line_with_delta(&text, frame_arrived, &mut on_delta)?;
+            acc.feed_line_with_delta(
+                &String::from_utf8_lossy(&line),
+                frame_arrived,
+                &mut on_delta,
+            )?;
         }
     }
 
-    if !line_buf.is_empty() {
+    if !cancelled && !line_buf.is_empty() {
         let frame_arrived = started.map(|_| Instant::now());
-        let text = String::from_utf8_lossy(&line_buf);
-        acc.feed_line_with_delta(&text, frame_arrived, &mut on_delta)?;
+        acc.feed_line_with_delta(
+            &String::from_utf8_lossy(&line_buf),
+            frame_arrived,
+            &mut on_delta,
+        )?;
     }
 
-    Ok(acc.finish())
+    let mut summary = acc.finish();
+    summary.cancelled = cancelled;
+    Ok(summary)
 }
 
 /// Sends a streaming `/v1/chat/completions` request over TCP to `host:port`, invoking
@@ -548,6 +693,7 @@ where
     F: FnMut(&str),
 {
     let addr = format_connect_addr(host, port);
+    let http = HttpDaemonClient::new(&format!("http://{addr}"), Duration::from_secs(3600), None)?;
     let body = serde_json::to_vec(&json!({
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -555,15 +701,8 @@ where
     }))
     .context("failed to serialize chat completion request")?;
 
-    let req = Request::builder()
-        .method("POST")
-        .uri("http://localhost/v1/chat/completions")
-        .header(header::HOST, &addr)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from(body)))
-        .context("failed to build chat completion request")?;
-
-    let (resp, _conn_task) = send_tcp_http1(&addr, req).await?;
+    let req = http.build_request("POST", &http.v1_path("/chat/completions"), Some(body))?;
+    let (resp, _conn_task) = http.send_raw(req).await?;
     let status = resp.status();
     let mut resp_body = resp.into_body();
 
@@ -577,7 +716,6 @@ where
             .map_or_else(|| String::from_utf8_lossy(&raw).into_owned(), str::to_owned);
         return Ok(ChatOutcome::NotReady { code, message });
     }
-
     if !status.is_success() {
         let raw =
             collect_limited_body(resp_body, MAX_HTTP_RESPONSE_BYTES, "error response body").await?;
@@ -589,7 +727,7 @@ where
     }
 
     let mut in_think = false;
-    let emit = |delta: SseDelta<'_>| match delta {
+    let summary = read_sse_stream(&mut resp_body, None, None, |delta| match delta {
         SseDelta::Reasoning(r) => {
             if !in_think {
                 on_chunk("<think>\n");
@@ -604,8 +742,8 @@ where
             }
             on_chunk(c);
         }
-    };
-    let summary = read_sse_stream(&mut resp_body, None, emit).await?;
+    })
+    .await?;
     if in_think {
         on_chunk("\n</think>");
     }
@@ -635,6 +773,34 @@ mod tests {
             "[2001:db8::1]:9000"
         );
         assert_eq!(format_connect_addr("localhost", 8080), "localhost:8080");
+    }
+
+    #[test]
+    fn http_daemon_client_parses_ipv4_ipv6_and_rejects_https() {
+        let v4 = HttpDaemonClient::new("http://127.0.0.1:8080/", Duration::from_secs(5), None)
+            .expect("valid ipv4");
+        assert_eq!(v4.base_url(), "http://127.0.0.1:8080/v1");
+        assert_eq!(v4.connect_addr(), "127.0.0.1:8080");
+        assert_eq!(v4.v1_path("/models"), "/v1/models");
+        assert_eq!(v4.root_path("/api/metrics"), "/api/metrics");
+
+        let v6 = HttpDaemonClient::new("http://[::1]:9090/v1", Duration::from_secs(5), None)
+            .expect("valid ipv6");
+        assert_eq!(v6.connect_addr(), "[::1]:9090");
+        assert_eq!(v6.v1_path("/chat/completions"), "/v1/chat/completions");
+        assert_eq!(v6.root_path("/api/metrics"), "/api/metrics");
+
+        let prefixed = HttpDaemonClient::new(
+            "http://127.0.0.1:8080/proxy/v1",
+            Duration::from_secs(5),
+            None,
+        )
+        .expect("prefixed");
+        assert_eq!(prefixed.root_path("/api/metrics"), "/proxy/api/metrics");
+
+        assert!(
+            HttpDaemonClient::new("https://example.com", Duration::from_secs(5), None).is_err()
+        );
     }
 
     #[test]

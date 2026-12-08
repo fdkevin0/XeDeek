@@ -311,14 +311,7 @@ pub fn uninstall_daemon_with(
 
 /// Runs `systemctl --user <verb> xedeek.service`.
 pub fn systemctl_action(verb: &str, runner: &dyn SystemCommandRunner) -> Result<()> {
-    let code = runner.run(
-        "systemctl",
-        &to_strings(&["--user", verb, SYSTEMD_UNIT_NAME]),
-    )?;
-    if code != 0 {
-        bail!("`systemctl --user {verb} {SYSTEMD_UNIT_NAME}` exited with status {code}");
-    }
-    Ok(())
+    run_checked(runner, "systemctl", &["--user", verb, SYSTEMD_UNIT_NAME])
 }
 
 /// Best-effort query of `systemctl --user is-active xedeek.service` without failing if
@@ -338,21 +331,12 @@ pub fn query_systemd_active_state() -> Option<String> {
 
 /// Runs `journalctl --user -u xedeek.service -n <lines> [-f]`.
 pub fn journalctl_logs(args: &DaemonLogsArgs, runner: &dyn SystemCommandRunner) -> Result<()> {
-    let mut cmd_args = vec![
-        "--user".to_owned(),
-        "-u".to_owned(),
-        SYSTEMD_UNIT_NAME.to_owned(),
-        "-n".to_owned(),
-        args.lines.to_string(),
-    ];
+    let lines = args.lines.to_string();
+    let mut cmd_args = vec!["--user", "-u", SYSTEMD_UNIT_NAME, "-n", &lines];
     if args.follow {
-        cmd_args.push("-f".to_owned());
+        cmd_args.push("-f");
     }
-    let code = runner.run("journalctl", &cmd_args)?;
-    if code != 0 {
-        bail!("`journalctl` exited with status {code}");
-    }
-    Ok(())
+    run_checked(runner, "journalctl", &cmd_args)
 }
 
 fn to_strings(slice: &[&str]) -> Vec<String> {

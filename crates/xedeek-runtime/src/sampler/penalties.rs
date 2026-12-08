@@ -4,13 +4,36 @@ use crate::sampler::top_kp::Candidate;
 use crate::sampler::SamplingParams;
 
 #[inline]
-fn penalty_flags(params: &SamplingParams) -> (bool, bool, bool) {
+fn prepare_window(
+    params: &SamplingParams,
+    recent_tokens: &[i32],
+    max_vocab: Option<usize>,
+    scratch: &mut Vec<i32>,
+) -> Option<(bool, bool, bool)> {
+    if recent_tokens.is_empty() || params.penalty_window == 0 {
+        return None;
+    }
     let has_rep = params.repetition_penalty.is_finite()
         && params.repetition_penalty > 0.0
         && (params.repetition_penalty - 1.0).abs() > 1e-6;
     let has_pres = params.presence_penalty.is_finite() && params.presence_penalty.abs() > 1e-6;
     let has_freq = params.frequency_penalty.is_finite() && params.frequency_penalty.abs() > 1e-6;
-    (has_rep, has_pres, has_freq)
+    if !has_rep && !has_pres && !has_freq {
+        return None;
+    }
+    let window = &recent_tokens[recent_tokens.len().saturating_sub(params.penalty_window)..];
+    scratch.clear();
+    scratch.extend(
+        window
+            .iter()
+            .copied()
+            .filter(|&tok| tok >= 0 && max_vocab.is_none_or(|v| (tok as usize) < v)),
+    );
+    if scratch.is_empty() {
+        return None;
+    }
+    scratch.sort_unstable();
+    Some((has_rep, has_pres, has_freq))
 }
 
 #[inline]
@@ -18,9 +41,7 @@ fn penalize_logit(
     logit: &mut f32,
     count: usize,
     params: &SamplingParams,
-    has_rep: bool,
-    has_pres: bool,
-    has_freq: bool,
+    (has_rep, has_pres, has_freq): (bool, bool, bool),
 ) {
     if has_rep {
         if *logit > 0.0 {
@@ -47,46 +68,17 @@ pub fn apply_penalties_slice(
     recent_tokens: &[i32],
     scratch: &mut Vec<i32>,
 ) {
-    if logits.is_empty() || recent_tokens.is_empty() || params.penalty_window == 0 {
+    if logits.is_empty() {
         return;
     }
-    let (has_rep, has_pres, has_freq) = penalty_flags(params);
-    if !has_rep && !has_pres && !has_freq {
+    let Some(flags) = prepare_window(params, recent_tokens, Some(logits.len()), scratch) else {
         return;
-    }
-
-    let window_len = recent_tokens.len().min(params.penalty_window);
-    let window = &recent_tokens[recent_tokens.len() - window_len..];
-    let vocab = logits.len();
-
-    scratch.clear();
-    scratch.extend(
-        window
-            .iter()
-            .copied()
-            .filter(|&tok| tok >= 0 && (tok as usize) < vocab),
-    );
-    if scratch.is_empty() {
-        return;
-    }
-    scratch.sort_unstable();
-
+    };
     let mut i = 0;
     while i < scratch.len() {
         let tok = scratch[i];
-        let mut j = i + 1;
-        while j < scratch.len() && scratch[j] == tok {
-            j += 1;
-        }
-        let count = j - i;
-        penalize_logit(
-            &mut logits[tok as usize],
-            count,
-            params,
-            has_rep,
-            has_pres,
-            has_freq,
-        );
+        let j = i + scratch[i..].partition_point(|&t| t == tok);
+        penalize_logit(&mut logits[tok as usize], j - i, params, flags);
         i = j;
     }
 }
@@ -98,31 +90,17 @@ pub fn apply_penalties_candidates(
     recent_tokens: &[i32],
     scratch: &mut Vec<i32>,
 ) {
-    if candidates.is_empty() || recent_tokens.is_empty() || params.penalty_window == 0 {
+    if candidates.is_empty() {
         return;
     }
-    let (has_rep, has_pres, has_freq) = penalty_flags(params);
-    if !has_rep && !has_pres && !has_freq {
+    let Some(flags) = prepare_window(params, recent_tokens, None, scratch) else {
         return;
-    }
-
-    let window_len = recent_tokens.len().min(params.penalty_window);
-    let window = &recent_tokens[recent_tokens.len() - window_len..];
-
-    scratch.clear();
-    scratch.extend(window.iter().copied().filter(|&tok| tok >= 0));
-    if scratch.is_empty() {
-        return;
-    }
-    scratch.sort_unstable();
-
+    };
     for cand in candidates.iter_mut() {
-        let lo = scratch.partition_point(|&t| t < cand.id);
-        let hi = scratch.partition_point(|&t| t <= cand.id);
-        let count = hi - lo;
-        if count == 0 {
-            continue;
+        let count =
+            scratch.partition_point(|&t| t <= cand.id) - scratch.partition_point(|&t| t < cand.id);
+        if count > 0 {
+            penalize_logit(&mut cand.val, count, params, flags);
         }
-        penalize_logit(&mut cand.val, count, params, has_rep, has_pres, has_freq);
     }
 }

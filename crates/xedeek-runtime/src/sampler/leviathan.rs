@@ -28,65 +28,59 @@ where
         };
     }
 
-    let mut p_x = 0.0f64;
-    for i in 0..keep {
-        if candidates[i].id == draft_token {
-            p_x = probs[i];
-            break;
-        }
-    }
+    let cands = &candidates[..keep];
+    let ps = &probs[..keep];
+    let p_x = cands
+        .iter()
+        .position(|c| c.id == draft_token)
+        .map_or(0.0, |i| ps[i]);
     let q_x = draft_dist.prob_of(draft_token);
-    let accept_prob = if q_x > 0.0 { (p_x / q_x).min(1.0) } else { 0.0 };
-    if uniform01() < accept_prob {
+    if q_x > 0.0 && uniform01() < (p_x / q_x).min(1.0) {
         return SpecVerifyResult {
             accepted: true,
             token: draft_token,
         };
     }
 
-    let mut z = 0.0f64;
-    for i in 0..keep {
-        z += (probs[i] - draft_dist.prob_of(candidates[i].id)).max(0.0);
-    }
+    let residual = |i: usize| (ps[i] - draft_dist.prob_of(cands[i].id)).max(0.0);
+    let z: f64 = (0..keep).map(residual).sum();
     if z > 1e-12 {
         let u2 = uniform01() * z;
-        let mut acc = 0.0f64;
-        let mut last_pos = -1i32;
-        for i in 0..keep {
-            let r = (probs[i] - draft_dist.prob_of(candidates[i].id)).max(0.0);
+        let (mut acc, mut last_pos) = (0.0f64, None);
+        for (i, c) in cands.iter().enumerate() {
+            let r = residual(i);
             if r <= 0.0 {
                 continue;
             }
-            last_pos = candidates[i].id;
+            last_pos = Some(c.id);
             acc += r;
             if u2 < acc {
                 return SpecVerifyResult {
                     accepted: false,
-                    token: candidates[i].id,
+                    token: c.id,
                 };
             }
         }
-        if last_pos >= 0 {
+        if let Some(token) = last_pos {
             return SpecVerifyResult {
                 accepted: false,
-                token: last_pos,
+                token,
             };
         }
     }
 
     let u_fb = uniform01();
     let mut acc = 0.0f64;
-    for i in 0..keep {
-        acc += probs[i];
-        if u_fb < acc {
-            return SpecVerifyResult {
-                accepted: false,
-                token: candidates[i].id,
-            };
-        }
-    }
+    let token = cands
+        .iter()
+        .zip(ps)
+        .find_map(|(c, &p)| {
+            acc += p;
+            (u_fb < acc).then_some(c.id)
+        })
+        .unwrap_or(cands[keep - 1].id);
     SpecVerifyResult {
         accepted: false,
-        token: candidates[keep - 1].id,
+        token,
     }
 }

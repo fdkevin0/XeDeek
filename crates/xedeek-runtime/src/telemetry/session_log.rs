@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,10 @@ pub use crate::telemetry::log_rotation::current_utc_date;
 use crate::telemetry::log_rotation::{
     set_dir_permissions_0700, write_record_to_disk, ActiveWriter,
 };
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Formats a Unix epoch timestamp (seconds) in UTC RFC-3339 / ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
 #[must_use]
@@ -59,7 +63,7 @@ pub struct SessionRecord {
     pub metrics: Value,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct WriterQueue {
     lines: VecDeque<String>,
     writing: bool,
@@ -120,11 +124,7 @@ impl SessionLogger {
         let shared = Arc::new(SharedLogger {
             dir: dir.clone(),
             max_bytes,
-            queue: Mutex::new(WriterQueue {
-                lines: VecDeque::new(),
-                writing: false,
-                stop: false,
-            }),
+            queue: Mutex::new(WriterQueue::default()),
             cv_work: Condvar::new(),
             cv_flushed: Condvar::new(),
             dropped: AtomicU64::new(0),
@@ -136,7 +136,6 @@ impl SessionLogger {
             .name("xedeek-session-log".into())
             .spawn(move || writer_loop(&bg))
             .ok();
-
         let enabled = worker.is_some();
         Self {
             enabled,
@@ -177,28 +176,28 @@ impl SessionLogger {
         self.max_bytes
     }
 
+    fn load_stat(&self, pick: fn(&SharedLogger) -> &AtomicU64) -> u64 {
+        self.shared
+            .as_ref()
+            .map_or(0, |s| pick(s).load(Ordering::Relaxed))
+    }
+
     /// Number of JSONL records dropped due to queue overflow.
     #[must_use]
     pub fn dropped_count(&self) -> u64 {
-        self.shared
-            .as_ref()
-            .map_or(0, |s| s.dropped.load(Ordering::Relaxed))
+        self.load_stat(|s| &s.dropped)
     }
 
     /// Number of JSONL records persisted to disk.
     #[must_use]
     pub fn written_count(&self) -> u64 {
-        self.shared
-            .as_ref()
-            .map_or(0, |s| s.written.load(Ordering::Relaxed))
+        self.load_stat(|s| &s.written)
     }
 
     /// Number of size-cap file rotations performed.
     #[must_use]
     pub fn rotation_count(&self) -> u64 {
-        self.shared
-            .as_ref()
-            .map_or(0, |s| s.rotations.load(Ordering::Relaxed))
+        self.load_stat(|s| &s.rotations)
     }
 
     /// Enqueues a raw JSONL line (appending `'\n'` if missing).
@@ -209,10 +208,7 @@ impl SessionLogger {
         if !line.ends_with('\n') {
             line.push('\n');
         }
-        let mut q = shared
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut q = lock(&shared.queue);
         if q.stop || q.lines.len() >= Self::MAX_QUEUE_SIZE {
             shared.dropped.fetch_add(1, Ordering::Relaxed);
             return false;
@@ -241,10 +237,7 @@ impl SessionLogger {
         let Some(shared) = &self.shared else {
             return;
         };
-        let mut q = shared
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut q = lock(&shared.queue);
         while !q.lines.is_empty() || q.writing {
             q = shared
                 .cv_flushed
@@ -257,14 +250,8 @@ impl SessionLogger {
 impl Drop for SessionLogger {
     fn drop(&mut self) {
         if let Some(shared) = &self.shared {
-            {
-                let mut q = shared
-                    .queue
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                q.stop = true;
-                shared.cv_work.notify_one();
-            }
+            lock(&shared.queue).stop = true;
+            shared.cv_work.notify_one();
             if let Some(handle) = self.worker.take() {
                 let _ = handle.join();
             }
@@ -273,13 +260,10 @@ impl Drop for SessionLogger {
 }
 
 fn writer_loop(shared: &SharedLogger) {
-    let mut writer = ActiveWriter::new();
+    let mut writer = ActiveWriter::default();
     loop {
         let line = {
-            let mut q = shared
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut q = lock(&shared.queue);
             while q.lines.is_empty() && !q.stop {
                 q.writing = false;
                 shared.cv_flushed.notify_all();

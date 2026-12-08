@@ -129,20 +129,18 @@ pub(super) fn render_markdown(text: &str) -> Vec<Line<'static>> {
             if cur_spans.is_empty() {
                 return;
             }
-            if quote_depth > 0 {
-                let mut prefixed = Vec::with_capacity(cur_spans.len() + 1);
-                prefixed.push(Span::styled(
+            let prefix = if quote_depth > 0 {
+                Span::styled(
                     format!("  {} ", "▎".repeat(quote_depth)),
                     Style::default().fg(Color::DarkGray),
-                ));
-                prefixed.append(cur_spans);
-                lines.push(Line::from(prefixed));
+                )
             } else {
-                let mut prefixed = Vec::with_capacity(cur_spans.len() + 1);
-                prefixed.push(Span::raw("  "));
-                prefixed.append(cur_spans);
-                lines.push(Line::from(prefixed));
-            }
+                Span::raw("  ")
+            };
+            let mut prefixed = Vec::with_capacity(cur_spans.len() + 1);
+            prefixed.push(prefix);
+            prefixed.append(cur_spans);
+            lines.push(Line::from(prefixed));
         };
 
     for event in parser {

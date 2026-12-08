@@ -1,9 +1,4 @@
 //! Parameter definitions, capability-aware filtering, stepping, and validation for `xedeek tui`.
-//!
-//! Splits parameters cleanly into two lifecycles:
-//! - **Sampling (instant, 0 ms reload)**: sent per-request to `/v1/chat/completions`.
-//! - **Engine (persisted to `models.json`, reload on save)**: dynamically filtered via
-//!   [`ModelFamily::capabilities`].
 
 use std::path::PathBuf;
 
@@ -38,7 +33,6 @@ impl Default for SamplingConfig {
 /// Individual editable parameter inside `[1] Params`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ParamField {
-    // --- Sampling (Instant, 0 ms reload) ---
     Temperature,
     TopP,
     TopK,
@@ -46,7 +40,6 @@ pub(super) enum ParamField {
     MaxTokens,
     EnableThinking,
     SystemPrompt,
-    // --- Engine (Persisted to models.json, reload on save) ---
     MaxCtx,
     SpecEnabled,
     DraftModel,
@@ -75,52 +68,39 @@ impl ParamField {
         )
     }
 
-    pub(super) const fn label(self) -> &'static str {
+    const fn meta(self) -> (&'static str, &'static str) {
         match self {
-            Self::Temperature => "temperature",
-            Self::TopP => "top_p",
-            Self::TopK => "top_k",
-            Self::MinP => "min_p",
-            Self::MaxTokens => "max_tokens",
-            Self::EnableThinking => "enable_thinking",
-            Self::SystemPrompt => "system_prompt",
-            Self::MaxCtx => "max_ctx",
-            Self::SpecEnabled => "spec_enabled",
-            Self::DraftModel => "draft_model",
-            Self::DraftK => "draft_k",
-            Self::KvQuant => "kv_quant",
-            Self::PleQuant => "ple_quant",
-            Self::VramCapGb => "vram_cap_gb",
-            Self::L2CacheMb => "l2_cache_mb",
-            Self::MaxBatchSize => "max_batch_size",
-            Self::MoeTopP => "moe_top_p",
-            Self::MoeMinK => "moe_min_k",
-            Self::DefaultMaxTokens => "default_max_tokens",
+            Self::Temperature => ("temperature", "float >= 0.0 (0 = greedy)"),
+            Self::TopP => ("top_p", "float in (0.0, 1.0]"),
+            Self::TopK => ("top_k", "integer >= 0 (0 = disabled)"),
+            Self::MinP => ("min_p", "float in [0.0, 1.0] (0 = off)"),
+            Self::MaxTokens => ("max_tokens", "positive integer (e.g. 2048)"),
+            Self::EnableThinking => ("enable_thinking", "true | false"),
+            Self::SystemPrompt => ("system_prompt", "system instruction text (empty = none)"),
+            Self::MaxCtx => ("max_ctx", "positive integer or empty (default)"),
+            Self::SpecEnabled => ("spec_enabled", "auto | true | false"),
+            Self::DraftModel => ("draft_model", "relative/absolute path or empty (none)"),
+            Self::DraftK => ("draft_k", "1..=7 or empty (default)"),
+            Self::KvQuant => ("kv_quant", "auto | q8 | q4"),
+            Self::PleQuant => ("ple_quant", "auto | bf16 | q8 | w4"),
+            Self::VramCapGb => ("vram_cap_gb", "float >= 0.0 (0 = auto) or empty"),
+            Self::L2CacheMb => ("l2_cache_mb", "integer >= 0 or empty (default)"),
+            Self::MaxBatchSize => ("max_batch_size", "1..=8 or empty (default)"),
+            Self::MoeTopP => ("moe_top_p", "float in (0.0, 1.0] or empty"),
+            Self::MoeMinK => ("moe_min_k", "integer >= 1 or empty"),
+            Self::DefaultMaxTokens => (
+                "default_max_tokens",
+                "integer >= 0 (0 = unlimited) or empty",
+            ),
         }
     }
 
+    pub(super) const fn label(self) -> &'static str {
+        self.meta().0
+    }
+
     pub(super) const fn hint(self) -> &'static str {
-        match self {
-            Self::Temperature => "float >= 0.0 (0 = greedy)",
-            Self::TopP => "float in (0.0, 1.0]",
-            Self::TopK => "integer >= 0 (0 = disabled)",
-            Self::MinP => "float in [0.0, 1.0] (0 = off)",
-            Self::MaxTokens => "positive integer (e.g. 2048)",
-            Self::EnableThinking => "true | false",
-            Self::SystemPrompt => "system instruction text (empty = none)",
-            Self::MaxCtx => "positive integer or empty (default)",
-            Self::SpecEnabled => "auto | true | false",
-            Self::DraftModel => "relative/absolute path or empty (none)",
-            Self::DraftK => "1..=7 or empty (default)",
-            Self::KvQuant => "auto | q8 | q4",
-            Self::PleQuant => "auto | bf16 | q8 | w4",
-            Self::VramCapGb => "float >= 0.0 (0 = auto) or empty",
-            Self::L2CacheMb => "integer >= 0 or empty (default)",
-            Self::MaxBatchSize => "1..=8 or empty (default)",
-            Self::MoeTopP => "float in (0.0, 1.0] or empty",
-            Self::MoeMinK => "integer >= 1 or empty",
-            Self::DefaultMaxTokens => "integer >= 0 (0 = unlimited) or empty",
-        }
+        self.meta().1
     }
 }
 
@@ -140,36 +120,30 @@ pub(super) fn visible_param_fields(family: Option<ModelFamily>) -> Vec<ParamFiel
         ParamField::DraftModel,
         ParamField::DraftK,
     ];
-    if let Some(fam) = family {
-        let caps = fam.capabilities();
-        if caps.supports_kv_quant {
-            fields.push(ParamField::KvQuant);
+    let optional: &[(ParamField, bool)] = match family {
+        Some(fam) => {
+            let c = fam.capabilities();
+            &[
+                (ParamField::KvQuant, c.supports_kv_quant),
+                (ParamField::PleQuant, c.supports_ple_quant),
+                (ParamField::VramCapGb, true),
+                (ParamField::L2CacheMb, c.supports_l2_cache),
+                (ParamField::MaxBatchSize, c.max_batch_size > 1),
+                (ParamField::MoeTopP, c.supports_moe_pruning),
+                (ParamField::MoeMinK, c.supports_moe_pruning),
+            ]
         }
-        if caps.supports_ple_quant {
-            fields.push(ParamField::PleQuant);
-        }
-        fields.push(ParamField::VramCapGb);
-        if caps.supports_l2_cache {
-            fields.push(ParamField::L2CacheMb);
-        }
-        if caps.max_batch_size > 1 {
-            fields.push(ParamField::MaxBatchSize);
-        }
-        if caps.supports_moe_pruning {
-            fields.push(ParamField::MoeTopP);
-            fields.push(ParamField::MoeMinK);
-        }
-    } else {
-        fields.extend([
-            ParamField::KvQuant,
-            ParamField::PleQuant,
-            ParamField::VramCapGb,
-            ParamField::L2CacheMb,
-            ParamField::MaxBatchSize,
-            ParamField::MoeTopP,
-            ParamField::MoeMinK,
-        ]);
-    }
+        None => &[
+            (ParamField::KvQuant, true),
+            (ParamField::PleQuant, true),
+            (ParamField::VramCapGb, true),
+            (ParamField::L2CacheMb, true),
+            (ParamField::MaxBatchSize, true),
+            (ParamField::MoeTopP, true),
+            (ParamField::MoeMinK, true),
+        ],
+    };
+    fields.extend(optional.iter().filter_map(|&(f, ok)| ok.then_some(f)));
     fields.push(ParamField::DefaultMaxTokens);
     fields
 }
@@ -221,10 +195,7 @@ pub(super) fn format_param_display(
             };
             match field {
                 ParamField::MaxCtx => opt_display(spec.max_ctx, "auto"),
-                ParamField::SpecEnabled => match spec.spec_enabled {
-                    None => "auto".to_owned(),
-                    Some(v) => bool_label(v).to_owned(),
-                },
+                ParamField::SpecEnabled => spec.spec_enabled.map_or("auto", bool_label).to_owned(),
                 ParamField::DraftModel => spec.draft_model.as_ref().map_or_else(
                     || "none".to_owned(),
                     |p| truncate_inline(&p.display().to_string(), 18),
@@ -270,6 +241,10 @@ pub(super) fn raw_param_edit_value(
     }
 }
 
+fn step_f64(cur: f64, delta: f64, lo: f64, hi: f64) -> f64 {
+    (((cur + delta) * 100.0).round() / 100.0).clamp(lo, hi)
+}
+
 pub(super) fn step_param_value(
     field: ParamField,
     dir: i32,
@@ -280,39 +255,28 @@ pub(super) fn step_param_value(
     let sign = f64::from(dir);
     match field {
         ParamField::Temperature => {
-            let next = ((sampling.temperature + 0.05 * sign) * 100.0).round() / 100.0;
-            sampling.temperature = next.clamp(0.0, 2.0);
+            sampling.temperature = step_f64(sampling.temperature, 0.05 * sign, 0.0, 2.0);
         }
-        ParamField::TopP => {
-            let next = ((sampling.top_p + 0.05 * sign) * 100.0).round() / 100.0;
-            sampling.top_p = next.clamp(0.05, 1.0);
-        }
-        ParamField::TopK => {
-            sampling.top_k = (sampling.top_k + i64::from(dir) * 5).clamp(0, 200);
-        }
-        ParamField::MinP => {
-            let next = ((sampling.min_p + 0.01 * sign) * 100.0).round() / 100.0;
-            sampling.min_p = next.clamp(0.0, 1.0);
-        }
+        ParamField::TopP => sampling.top_p = step_f64(sampling.top_p, 0.05 * sign, 0.05, 1.0),
+        ParamField::TopK => sampling.top_k = (sampling.top_k + i64::from(dir) * 5).clamp(0, 200),
+        ParamField::MinP => sampling.min_p = step_f64(sampling.min_p, 0.01 * sign, 0.0, 1.0),
         ParamField::MaxTokens => {
             let cur = sampling.max_tokens as isize;
             let step = if cur >= 2048 { 512 } else { 256 };
             sampling.max_tokens = (cur + (dir as isize) * step).clamp(64, 32_768) as usize;
         }
-        ParamField::EnableThinking => {
-            sampling.enable_thinking = !sampling.enable_thinking;
-        }
+        ParamField::EnableThinking => sampling.enable_thinking = !sampling.enable_thinking,
         ParamField::SystemPrompt => {}
         _ => {
-            let Some(spec) = spec else {
-                return;
-            };
+            let Some(spec) = spec else { return };
             let max_batch = family.map_or(8, |f| f.capabilities().max_batch_size);
             match field {
                 ParamField::MaxCtx => {
-                    const STEPS: [usize; 7] =
-                        [4096, 8192, 16_384, 32_768, 65_536, 131_072, 262_144];
-                    spec.max_ctx = step_discrete_opt(spec.max_ctx, &STEPS, dir);
+                    spec.max_ctx = step_discrete_opt(
+                        spec.max_ctx,
+                        &[4096, 8192, 16_384, 32_768, 65_536, 131_072, 262_144],
+                        dir,
+                    );
                 }
                 ParamField::SpecEnabled => {
                     spec.spec_enabled = match (spec.spec_enabled, dir > 0) {
@@ -322,8 +286,7 @@ pub(super) fn step_param_value(
                     };
                 }
                 ParamField::DraftK => {
-                    const STEPS: [usize; 7] = [1, 2, 3, 4, 5, 6, 7];
-                    spec.draft_k = step_discrete_opt(spec.draft_k, &STEPS, dir);
+                    spec.draft_k = step_discrete_opt(spec.draft_k, &[1, 2, 3, 4, 5, 6, 7], dir);
                 }
                 ParamField::KvQuant => {
                     spec.kv_quant = cycle_opt_str(spec.kv_quant.as_deref(), &["q8", "q4"], dir);
@@ -333,13 +296,12 @@ pub(super) fn step_param_value(
                         cycle_opt_str(spec.ple_quant.as_deref(), &["bf16", "q8", "w4"], dir);
                 }
                 ParamField::VramCapGb => {
-                    let cur = spec.vram_cap_gb.unwrap_or(0.0);
-                    let next = ((cur + 0.25 * sign) * 100.0).round() / 100.0;
-                    spec.vram_cap_gb = (next > 0.0).then_some(next.min(64.0));
+                    let next = step_f64(spec.vram_cap_gb.unwrap_or(0.0), 0.25 * sign, 0.0, 64.0);
+                    spec.vram_cap_gb = (next > 0.0).then_some(next);
                 }
                 ParamField::L2CacheMb => {
-                    const STEPS: [usize; 6] = [0, 512, 1024, 2048, 4096, 8192];
-                    spec.l2_cache_mb = step_discrete_opt(spec.l2_cache_mb, &STEPS, dir);
+                    spec.l2_cache_mb =
+                        step_discrete_opt(spec.l2_cache_mb, &[0, 512, 1024, 2048, 4096, 8192], dir);
                 }
                 ParamField::MaxBatchSize => {
                     let cur = spec.max_batch_size.unwrap_or(1) as isize;
@@ -348,22 +310,60 @@ pub(super) fn step_param_value(
                 }
                 ParamField::MoeTopP => {
                     let cur = f64::from(spec.moe_top_p.unwrap_or(1.0));
-                    let next = ((cur + 0.02 * sign) * 100.0).round() / 100.0;
-                    spec.moe_top_p = (next < 1.0).then_some(next.clamp(0.5, 1.0) as f32);
+                    let next = step_f64(cur, 0.02 * sign, 0.5, 1.0);
+                    spec.moe_top_p = (next < 1.0).then_some(next as f32);
                 }
                 ParamField::MoeMinK => {
-                    const STEPS: [usize; 6] = [1, 2, 4, 6, 8, 12];
-                    spec.moe_min_k = step_discrete_opt(spec.moe_min_k, &STEPS, dir);
+                    spec.moe_min_k = step_discrete_opt(spec.moe_min_k, &[1, 2, 4, 6, 8, 12], dir);
                 }
                 ParamField::DefaultMaxTokens => {
-                    const STEPS: [usize; 5] = [0, 512, 1024, 2048, 4096];
-                    spec.default_max_tokens =
-                        step_discrete_opt(spec.default_max_tokens, &STEPS, dir);
+                    spec.default_max_tokens = step_discrete_opt(
+                        spec.default_max_tokens,
+                        &[0, 512, 1024, 2048, 4096],
+                        dir,
+                    );
                 }
                 _ => {}
             }
         }
     }
+}
+
+fn parse_float(s: &str, pred: impl Fn(f64) -> bool, err: &str) -> Result<f64, String> {
+    let v: f64 = s.parse().map_err(|_| "Invalid float".to_owned())?;
+    if !v.is_finite() || !pred(v) {
+        return Err(err.to_owned());
+    }
+    Ok(v)
+}
+
+fn parse_opt_usize_bounded(
+    s: &str,
+    min: usize,
+    max: usize,
+    err: &str,
+) -> Result<Option<usize>, String> {
+    if s.is_empty() || s.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    let v: usize = s
+        .parse()
+        .map_err(|_| "Invalid positive integer".to_owned())?;
+    if !(min..=max).contains(&v) {
+        return Err(err.to_owned());
+    }
+    Ok(Some(v))
+}
+
+fn parse_opt_choice(s: &str, choices: &[&str], err: &str) -> Result<Option<String>, String> {
+    if s.is_empty() || s.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    let lower = s.to_ascii_lowercase();
+    if !choices.contains(&lower.as_str()) {
+        return Err(err.to_owned());
+    }
+    Ok(Some(lower))
 }
 
 pub(super) fn apply_param_text(
@@ -372,169 +372,112 @@ pub(super) fn apply_param_text(
     sampling: &mut SamplingConfig,
     spec: Option<&mut ModelSpec>,
 ) -> Result<(), String> {
-    let trimmed = raw.trim();
+    let t = raw.trim();
     match field {
         ParamField::Temperature => {
-            let v: f64 = trimmed.parse().map_err(|_| "Invalid float".to_owned())?;
-            if !v.is_finite() || v < 0.0 {
-                return Err("temperature must be >= 0.0".to_owned());
-            }
-            sampling.temperature = v;
-            Ok(())
+            sampling.temperature = parse_float(t, |v| v >= 0.0, "temperature must be >= 0.0")?;
         }
         ParamField::TopP => {
-            let v: f64 = trimmed.parse().map_err(|_| "Invalid float".to_owned())?;
-            if !v.is_finite() || v <= 0.0 || v > 1.0 {
-                return Err("top_p must be in (0.0, 1.0]".to_owned());
-            }
-            sampling.top_p = v;
-            Ok(())
+            sampling.top_p =
+                parse_float(t, |v| v > 0.0 && v <= 1.0, "top_p must be in (0.0, 1.0]")?;
         }
         ParamField::TopK => {
-            let v: i64 = trimmed.parse().map_err(|_| "Invalid integer".to_owned())?;
+            let v: i64 = t.parse().map_err(|_| "Invalid integer".to_owned())?;
             if v < 0 {
                 return Err("top_k must be >= 0".to_owned());
             }
             sampling.top_k = v;
-            Ok(())
         }
         ParamField::MinP => {
-            let v: f64 = trimmed.parse().map_err(|_| "Invalid float".to_owned())?;
-            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
-                return Err("min_p must be in [0.0, 1.0]".to_owned());
-            }
-            sampling.min_p = v;
-            Ok(())
+            sampling.min_p = parse_float(
+                t,
+                |v| (0.0..=1.0).contains(&v),
+                "min_p must be in [0.0, 1.0]",
+            )?;
         }
         ParamField::MaxTokens => {
-            let v: usize = trimmed.parse().map_err(|_| "Invalid integer".to_owned())?;
+            let v: usize = t.parse().map_err(|_| "Invalid integer".to_owned())?;
             if v == 0 {
                 return Err("max_tokens must be >= 1".to_owned());
             }
             sampling.max_tokens = v;
-            Ok(())
         }
-        ParamField::EnableThinking => {
-            sampling.enable_thinking = parse_bool_str(trimmed)?;
-            Ok(())
-        }
-        ParamField::SystemPrompt => {
-            trimmed.clone_into(&mut sampling.system_prompt);
-            Ok(())
-        }
+        ParamField::EnableThinking => sampling.enable_thinking = parse_bool_str(t)?,
+        ParamField::SystemPrompt => t.clone_into(&mut sampling.system_prompt),
         _ => {
             let Some(spec) = spec else {
                 return Err("No model spec loaded".to_owned());
             };
-            apply_engine_param_text(field, trimmed, spec)
-        }
-    }
-}
-
-fn apply_engine_param_text(
-    field: ParamField,
-    trimmed: &str,
-    spec: &mut ModelSpec,
-) -> Result<(), String> {
-    let is_auto = trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto");
-    match field {
-        ParamField::MaxCtx => {
-            let v = parse_opt_usize(trimmed)?;
-            if v == Some(0) {
-                return Err("max_ctx must be >= 1".to_owned());
-            }
-            spec.max_ctx = v;
-        }
-        ParamField::SpecEnabled => {
-            spec.spec_enabled = if is_auto {
-                None
-            } else {
-                Some(parse_bool_str(trimmed)?)
-            };
-        }
-        ParamField::DraftModel => {
-            spec.draft_model = if is_auto || trimmed.eq_ignore_ascii_case("none") {
-                None
-            } else {
-                Some(PathBuf::from(trimmed))
-            };
-        }
-        ParamField::DraftK => {
-            let v = parse_opt_usize(trimmed)?;
-            if let Some(k) = v {
-                if !(1..=7).contains(&k) {
-                    return Err("draft_k must be in 1..=7".to_owned());
+            let is_auto = t.is_empty() || t.eq_ignore_ascii_case("auto");
+            match field {
+                ParamField::MaxCtx => {
+                    spec.max_ctx =
+                        parse_opt_usize_bounded(t, 1, usize::MAX, "max_ctx must be >= 1")?;
                 }
-            }
-            spec.draft_k = v;
-        }
-        ParamField::KvQuant => {
-            if is_auto {
-                spec.kv_quant = None;
-            } else {
-                let lower = trimmed.to_ascii_lowercase();
-                if !matches!(lower.as_str(), "q8" | "q4") {
-                    return Err("kv_quant must be auto, q8, or q4".to_owned());
+                ParamField::SpecEnabled => {
+                    spec.spec_enabled = if is_auto {
+                        None
+                    } else {
+                        Some(parse_bool_str(t)?)
+                    };
                 }
-                spec.kv_quant = Some(lower);
-            }
-        }
-        ParamField::PleQuant => {
-            if is_auto {
-                spec.ple_quant = None;
-            } else {
-                let lower = trimmed.to_ascii_lowercase();
-                if !matches!(lower.as_str(), "bf16" | "q8" | "w4") {
-                    return Err("ple_quant must be auto, bf16, q8, or w4".to_owned());
+                ParamField::DraftModel => {
+                    spec.draft_model =
+                        (!(is_auto || t.eq_ignore_ascii_case("none"))).then(|| PathBuf::from(t));
                 }
-                spec.ple_quant = Some(lower);
-            }
-        }
-        ParamField::VramCapGb => {
-            if is_auto {
-                spec.vram_cap_gb = None;
-            } else {
-                let v: f64 = trimmed.parse().map_err(|_| "Invalid float".to_owned())?;
-                if !v.is_finite() || v < 0.0 {
-                    return Err("vram_cap_gb must be finite and >= 0".to_owned());
+                ParamField::DraftK => {
+                    spec.draft_k = parse_opt_usize_bounded(t, 1, 7, "draft_k must be in 1..=7")?;
                 }
-                spec.vram_cap_gb = Some(v);
-            }
-        }
-        ParamField::L2CacheMb => {
-            spec.l2_cache_mb = parse_opt_usize(trimmed)?;
-        }
-        ParamField::MaxBatchSize => {
-            let v = parse_opt_usize(trimmed)?;
-            if let Some(b) = v {
-                if !(1..=8).contains(&b) {
-                    return Err("max_batch_size must be in 1..=8".to_owned());
+                ParamField::KvQuant => {
+                    spec.kv_quant =
+                        parse_opt_choice(t, &["q8", "q4"], "kv_quant must be auto, q8, or q4")?;
                 }
-            }
-            spec.max_batch_size = v;
-        }
-        ParamField::MoeTopP => {
-            if is_auto {
-                spec.moe_top_p = None;
-            } else {
-                let v: f32 = trimmed.parse().map_err(|_| "Invalid float".to_owned())?;
-                if !v.is_finite() || v <= 0.0 || v > 1.0 {
-                    return Err("moe_top_p must be finite and in (0.0, 1.0]".to_owned());
+                ParamField::PleQuant => {
+                    spec.ple_quant = parse_opt_choice(
+                        t,
+                        &["bf16", "q8", "w4"],
+                        "ple_quant must be auto, bf16, q8, or w4",
+                    )?;
                 }
-                spec.moe_top_p = Some(v);
+                ParamField::VramCapGb => {
+                    spec.vram_cap_gb = if is_auto {
+                        None
+                    } else {
+                        Some(parse_float(
+                            t,
+                            |v| v >= 0.0,
+                            "vram_cap_gb must be finite and >= 0",
+                        )?)
+                    };
+                }
+                ParamField::L2CacheMb => {
+                    spec.l2_cache_mb = parse_opt_usize_bounded(t, 0, usize::MAX, "")?;
+                }
+                ParamField::MaxBatchSize => {
+                    spec.max_batch_size =
+                        parse_opt_usize_bounded(t, 1, 8, "max_batch_size must be in 1..=8")?;
+                }
+                ParamField::MoeTopP => {
+                    spec.moe_top_p = if is_auto {
+                        None
+                    } else {
+                        Some(parse_float(
+                            t,
+                            |v| v > 0.0 && v <= 1.0,
+                            "moe_top_p must be finite and in (0.0, 1.0]",
+                        )? as f32)
+                    };
+                }
+                ParamField::MoeMinK => {
+                    spec.moe_min_k =
+                        parse_opt_usize_bounded(t, 1, usize::MAX, "moe_min_k must be >= 1")?;
+                }
+                ParamField::DefaultMaxTokens => {
+                    spec.default_max_tokens = parse_opt_usize_bounded(t, 0, usize::MAX, "")?;
+                }
+                _ => {}
             }
         }
-        ParamField::MoeMinK => {
-            let v = parse_opt_usize(trimmed)?;
-            if v == Some(0) {
-                return Err("moe_min_k must be >= 1".to_owned());
-            }
-            spec.moe_min_k = v;
-        }
-        ParamField::DefaultMaxTokens => {
-            spec.default_max_tokens = parse_opt_usize(trimmed)?;
-        }
-        _ => {}
     }
     Ok(())
 }
@@ -569,36 +512,18 @@ fn parse_bool_str(raw: &str) -> Result<bool, String> {
     }
 }
 
-fn parse_opt_usize(raw: &str) -> Result<Option<usize>, String> {
-    if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
-        Ok(None)
-    } else {
-        raw.parse::<usize>()
-            .map(Some)
-            .map_err(|_| "Invalid positive integer".to_owned())
-    }
-}
-
 fn step_discrete_opt(cur: Option<usize>, steps: &[usize], dir: i32) -> Option<usize> {
     match cur {
-        None => {
-            if dir > 0 {
-                steps.first().copied()
-            } else {
-                steps.last().copied()
-            }
-        }
+        None => (if dir > 0 { steps.first() } else { steps.last() }).copied(),
         Some(val) => {
             let idx = steps
                 .iter()
                 .position(|&s| s >= val)
                 .unwrap_or(steps.len() - 1);
             if dir > 0 {
-                (idx + 1 < steps.len()).then(|| steps[idx + 1])
-            } else if idx > 0 {
-                Some(steps[idx - 1])
+                steps.get(idx + 1).copied()
             } else {
-                None
+                idx.checked_sub(1).map(|i| steps[i])
             }
         }
     }
