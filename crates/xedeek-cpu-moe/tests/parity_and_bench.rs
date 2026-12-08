@@ -24,14 +24,17 @@ impl Rng {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
-        let u = ((self.0 >> 40) as f32) / ((1u32 << 24) as f32);
-        lo + u * (hi - lo)
+        lo + (((self.0 >> 40) as f32) / ((1u32 << 24) as f32)) * (hi - lo)
     }
 
     fn f16_vec(&mut self, len: usize) -> Vec<u16> {
         (0..len)
             .map(|_| f32_to_f16_bits(self.next_f32(-0.2, 0.2)))
             .collect()
+    }
+
+    fn f32_vec(&mut self, len: usize) -> Vec<f32> {
+        (0..len).map(|_| self.next_f32(-0.2, 0.2)).collect()
     }
 }
 
@@ -69,8 +72,10 @@ fn interleave_gate_up(gate: &[f32], up: &[f32], inter: usize, hidden: usize) -> 
 fn quantize_matrix(fmt: MoeWeightFormat, w: &[f32], n: usize, k: usize) -> (Vec<u32>, Vec<u16>) {
     match fmt {
         MoeWeightFormat::W3A16G64 => {
-            let mut qw = vec![0u32; W3A16G64Spec::qweights_u32_count(n, k)];
-            let mut sc = vec![0u16; W3A16G64Spec::scales_f16_count(n, k)];
+            let (mut qw, mut sc) = (
+                vec![0u32; W3A16G64Spec::qweights_u32_count(n, k)],
+                vec![0u16; W3A16G64Spec::scales_f16_count(n, k)],
+            );
             quantize_pack_w3a16_g64(w, n, k, &mut qw, &mut sc).unwrap();
             (qw, sc)
         }
@@ -85,15 +90,11 @@ fn make_expert(
     hidden: usize,
     inter: usize,
 ) -> OwnedExpert {
-    let w_gate: Vec<f32> = (0..inter * hidden)
-        .map(|_| rng.next_f32(-0.2, 0.2))
-        .collect();
-    let w_up: Vec<f32> = (0..inter * hidden)
-        .map(|_| rng.next_f32(-0.2, 0.2))
-        .collect();
-    let w_dn: Vec<f32> = (0..hidden * inter)
-        .map(|_| rng.next_f32(-0.2, 0.2))
-        .collect();
+    let (w_gate, w_up, w_dn) = (
+        rng.f32_vec(inter * hidden),
+        rng.f32_vec(inter * hidden),
+        rng.f32_vec(hidden * inter),
+    );
     let w_gu = interleave_gate_up(&w_gate, &w_up, inter, hidden);
     let (gu_qw, gu_sc) = quantize_matrix(gu_fmt, &w_gu, 2 * inter, hidden);
     let (dn_qw, dn_sc) = quantize_matrix(dn_fmt, &w_dn, hidden, inter);
@@ -128,7 +129,7 @@ fn ref_expert_accum(
     dn_fmt: MoeWeightFormat,
     x_f16: &[u16],
     ex: &OwnedExpert,
-    route_weight: f32,
+    rw: f32,
     hidden: usize,
     inter: usize,
     y_accum: &mut [f64],
@@ -146,7 +147,7 @@ fn ref_expert_accum(
     }
     let dn_out = ref_linear_m1(dn_fmt, &mid_f16, &ex.dn_qw, &ex.dn_sc, hidden, inter);
     for (slot, &dv) in y_accum.iter_mut().zip(dn_out.iter()) {
-        *slot += f64::from(route_weight) * f64::from(dv);
+        *slot += f64::from(rw) * f64::from(dv);
     }
 }
 
@@ -179,6 +180,23 @@ fn ref_batch_groups(
     ref_y
 }
 
+fn make_batch_groups<'a>(
+    views: &[CpuExpertView<'a>],
+    cnts: &[usize],
+    token_indices: [usize; 8],
+    route_weights: [f32; 8],
+) -> Vec<CpuExpertBatchGroup<'a>> {
+    cnts.iter()
+        .enumerate()
+        .map(|(i, &num_tokens)| CpuExpertBatchGroup {
+            expert: views[i],
+            num_tokens,
+            token_indices,
+            route_weights,
+        })
+        .collect()
+}
+
 fn eval_direct_m1(
     isa: CpuMoeIsa,
     gu_fmt: MoeWeightFormat,
@@ -193,66 +211,146 @@ fn eval_direct_m1(
 ) {
     let (mut mid, mut mb) = (vec![0.0f32; i], vec![0.0f32; i / dn_fmt.group_size()]);
     match gu_fmt {
-        MoeWeightFormat::W3A16G64 => {
-            xedeek_cpu_moe::w3a16_avx512::moe_gate_up_swiglu_w3a16(
-                isa,
-                x_f32,
-                x_b,
-                &ex.gu_qw,
-                &ex.gu_sc,
-                &mut mid,
-                0,
-                i / 16,
-                h,
-            );
-        }
-        MoeWeightFormat::W4A16G128 => {
-            xedeek_cpu_moe::w4a16_avx512::moe_gate_up_swiglu_w4a16(
-                isa,
-                x_f32,
-                x_b,
-                &ex.gu_qw,
-                &ex.gu_sc,
-                &mut mid,
-                0,
-                i / 16,
-                h,
-            );
-        }
+        MoeWeightFormat::W3A16G64 => xedeek_cpu_moe::w3a16_avx512::moe_gate_up_swiglu_w3a16(
+            isa,
+            x_f32,
+            x_b,
+            &ex.gu_qw,
+            &ex.gu_sc,
+            &mut mid,
+            0,
+            i / 16,
+            h,
+        ),
+        MoeWeightFormat::W4A16G128 => xedeek_cpu_moe::w4a16_avx512::moe_gate_up_swiglu_w4a16(
+            isa,
+            x_f32,
+            x_b,
+            &ex.gu_qw,
+            &ex.gu_sc,
+            &mut mid,
+            0,
+            i / 16,
+            h,
+        ),
     }
     xedeek_cpu_moe::prepare_x_bias_from_f32(isa, dn_fmt, &mid, &mut mb, i);
     match dn_fmt {
-        MoeWeightFormat::W3A16G64 => {
-            xedeek_cpu_moe::w3a16_avx512::moe_down_w3a16(
-                isa,
-                &mid,
-                &mb,
-                &ex.dn_qw,
-                &ex.dn_sc,
-                y,
-                rw,
-                false,
-                0,
-                h / 16,
-                i,
-            );
-        }
-        MoeWeightFormat::W4A16G128 => {
-            xedeek_cpu_moe::w4a16_avx512::moe_down_w4a16(
-                isa,
-                &mid,
-                &mb,
-                &ex.dn_qw,
-                &ex.dn_sc,
-                y,
-                rw,
-                false,
-                0,
-                h / 16,
-                i,
-            );
-        }
+        MoeWeightFormat::W3A16G64 => xedeek_cpu_moe::w3a16_avx512::moe_down_w3a16(
+            isa,
+            &mid,
+            &mb,
+            &ex.dn_qw,
+            &ex.dn_sc,
+            y,
+            rw,
+            false,
+            0,
+            h / 16,
+            i,
+        ),
+        MoeWeightFormat::W4A16G128 => xedeek_cpu_moe::w4a16_avx512::moe_down_w4a16(
+            isa,
+            &mid,
+            &mb,
+            &ex.dn_qw,
+            &ex.dn_sc,
+            y,
+            rw,
+            false,
+            0,
+            h / 16,
+            i,
+        ),
     }
+}
+
+fn eval_direct_batch(
+    isa: CpuMoeIsa,
+    gu_fmt: MoeWeightFormat,
+    dn_fmt: MoeWeightFormat,
+    xp: &[&[f32]],
+    xbp: &[&[f32]],
+    ex: &OwnedExpert,
+    rw: f32,
+    h: usize,
+    i: usize,
+) -> Vec<f32> {
+    let (m, mg) = (xp.len(), i / dn_fmt.group_size());
+    let (mut mid, mut mb, mut y) = (
+        vec![0.0f32; m * i],
+        vec![0.0f32; m * mg],
+        vec![0.0f32; m * h],
+    );
+    match gu_fmt {
+        MoeWeightFormat::W3A16G64 => xedeek_cpu_moe::w3a16_avx512::moe_gate_up_swiglu_batch_w3a16(
+            isa,
+            xp,
+            xbp,
+            &ex.gu_qw,
+            &ex.gu_sc,
+            &mut mid,
+            i,
+            0,
+            i / 16,
+            h,
+        ),
+        MoeWeightFormat::W4A16G128 => xedeek_cpu_moe::w4a16_avx512::moe_gate_up_swiglu_batch_w4a16(
+            isa,
+            xp,
+            xbp,
+            &ex.gu_qw,
+            &ex.gu_sc,
+            &mut mid,
+            i,
+            0,
+            i / 16,
+            h,
+        ),
+    }
+    for t in 0..m {
+        xedeek_cpu_moe::prepare_x_bias_from_f32(
+            isa,
+            dn_fmt,
+            &mid[t * i..(t + 1) * i],
+            &mut mb[t * mg..(t + 1) * mg],
+            i,
+        );
+    }
+    let mp: Vec<&[f32]> = (0..m).map(|t| &mid[t * i..(t + 1) * i]).collect();
+    let mbp: Vec<&[f32]> = (0..m).map(|t| &mb[t * mg..(t + 1) * mg]).collect();
+    let (toks, wts): (Vec<usize>, Vec<f32>) = ((0..m).collect(), vec![rw; m]);
+    match dn_fmt {
+        MoeWeightFormat::W3A16G64 => xedeek_cpu_moe::w3a16_avx512::moe_down_batch_w3a16(
+            isa,
+            &mp,
+            &mbp,
+            &toks,
+            &wts,
+            &ex.dn_qw,
+            &ex.dn_sc,
+            &mut y,
+            h,
+            0,
+            h / 16,
+            i,
+        ),
+        MoeWeightFormat::W4A16G128 => xedeek_cpu_moe::w4a16_avx512::moe_down_batch_w4a16(
+            isa,
+            &mp,
+            &mbp,
+            &toks,
+            &wts,
+            &ex.dn_qw,
+            &ex.dn_sc,
+            &mut y,
+            h,
+            0,
+            h / 16,
+            i,
+        ),
+    }
+    y
 }
 
 fn cosine_sim_f64(a: &[f32], b: &[f64]) -> f64 {
@@ -349,8 +447,7 @@ fn run_parity_suite(gu_fmt: MoeWeightFormat, dn_fmt: MoeWeightFormat, seed: u64)
     // M=12 prefill (>8 tokens per group) parity
     let m12 = 12usize;
     let x_m12 = rng.f16_vec(m12 * H);
-    let toks0: Vec<usize> = (0..m12).collect();
-    let wts0 = vec![0.4f32; m12];
+    let (toks0, wts0): (Vec<usize>, Vec<f32>) = ((0..m12).collect(), vec![0.4f32; m12]);
     let p_groups = [
         CpuExpertPrefillGroup {
             expert: views[0],
@@ -413,21 +510,14 @@ fn scalar_vs_avx512_direct_kernels_parity() {
     let _gate = BENCH_GATE.read().unwrap();
     const H: usize = 2560;
     const I: usize = 640;
+    let (gu_fmt, dn_fmt) = (MoeWeightFormat::W3A16G64, MoeWeightFormat::W4A16G128);
     let mut rng = Rng(991122);
-    let x_f16 = rng.f16_vec(H);
-    let ex = make_expert(
-        &mut rng,
-        MoeWeightFormat::W3A16G64,
-        MoeWeightFormat::W4A16G128,
-        H,
-        I,
-    );
-
+    let (x_f16, ex) = (rng.f16_vec(H), make_expert(&mut rng, gu_fmt, dn_fmt, H, I));
     let (mut y_avx, mut y_sca) = (vec![0.0f32; H], vec![0.0f32; H]);
     CpuMoeEngine::new(2)
         .eval_cold_experts_f32(
-            MoeWeightFormat::W3A16G64,
-            MoeWeightFormat::W4A16G128,
+            gu_fmt,
+            dn_fmt,
             &x_f16,
             &[ex.view()],
             &[0.75],
@@ -437,18 +527,11 @@ fn scalar_vs_avx512_direct_kernels_parity() {
         )
         .unwrap();
     let (mut x_f32, mut x_b) = (vec![0.0f32; H], vec![0.0f32; H / 64]);
-    xedeek_cpu_moe::prepare_x_f32(
-        CpuMoeIsa::Scalar,
-        MoeWeightFormat::W3A16G64,
-        &x_f16,
-        &mut x_f32,
-        &mut x_b,
-        H,
-    );
+    xedeek_cpu_moe::prepare_x_f32(CpuMoeIsa::Scalar, gu_fmt, &x_f16, &mut x_f32, &mut x_b, H);
     eval_direct_m1(
         CpuMoeIsa::Scalar,
-        MoeWeightFormat::W3A16G64,
-        MoeWeightFormat::W4A16G128,
+        gu_fmt,
+        dn_fmt,
         &x_f32,
         &x_b,
         &ex,
@@ -473,10 +556,11 @@ fn avx2_m1_and_batch_kernels_parity() {
         (MoeWeightFormat::W3A16G64, MoeWeightFormat::W4A16G128),
         (MoeWeightFormat::W4A16G128, MoeWeightFormat::W3A16G64),
     ] {
-        let ex = make_expert(&mut rng, gu_fmt, dn_fmt, H, I);
-        let x_f16 = rng.f16_vec(7 * H);
-        let xg = H / gu_fmt.group_size();
-        let mg = I / dn_fmt.group_size();
+        let (ex, x_f16, xg) = (
+            make_expert(&mut rng, gu_fmt, dn_fmt, H, I),
+            rng.f16_vec(7 * H),
+            H / gu_fmt.group_size(),
+        );
         let (mut x_f32, mut x_b) = (vec![0.0f32; 7 * H], vec![0.0f32; 7 * xg]);
         for t in 0..7 {
             xedeek_cpu_moe::prepare_x_f32(
@@ -489,7 +573,6 @@ fn avx2_m1_and_batch_kernels_parity() {
             );
         }
 
-        // M=1 check
         let (mut y1, mut ref1) = (vec![0.0f32; H], vec![0.0f64; H]);
         eval_direct_m1(
             CpuMoeIsa::Avx2,
@@ -504,10 +587,8 @@ fn avx2_m1_and_batch_kernels_parity() {
             &mut y1,
         );
         ref_expert_accum(gu_fmt, dn_fmt, &x_f16[..H], &ex, 0.75, H, I, &mut ref1);
-        assert!(cosine_sim_f64(&y1, &ref1) >= 0.9999999);
-        assert!(max_abs_err_f64(&y1, &ref1) <= 1e-5);
+        assert!(cosine_sim_f64(&y1, &ref1) >= 0.9999999 && max_abs_err_f64(&y1, &ref1) <= 1e-5);
 
-        // M=2, 3, 4, 6 (4+2), 7 (4+3) batched checks vs per-token M=1 AVX2 reference
         let xp: Vec<&[f32]> = (0..7).map(|t| &x_f32[t * H..(t + 1) * H]).collect();
         let xbp: Vec<&[f32]> = (0..7).map(|t| &x_b[t * xg..(t + 1) * xg]).collect();
         let mut y_m1_all = vec![0.0f32; 7 * H];
@@ -526,84 +607,18 @@ fn avx2_m1_and_batch_kernels_parity() {
             );
         }
         for m in [2usize, 3, 4, 6, 7] {
-            let (mut mid_m, mut mb_m, mut y_m, mut ref_m) = (
-                vec![0.0f32; m * I],
-                vec![0.0f32; m * mg],
-                vec![0.0f32; m * H],
-                vec![0.0f64; m * H],
+            let y_m = eval_direct_batch(
+                CpuMoeIsa::Avx2,
+                gu_fmt,
+                dn_fmt,
+                &xp[..m],
+                &xbp[..m],
+                &ex,
+                0.4,
+                H,
+                I,
             );
-            match gu_fmt {
-                MoeWeightFormat::W3A16G64 => {
-                    xedeek_cpu_moe::w3a16_avx512::moe_gate_up_swiglu_batch_w3a16(
-                        CpuMoeIsa::Avx2,
-                        &xp[..m],
-                        &xbp[..m],
-                        &ex.gu_qw,
-                        &ex.gu_sc,
-                        &mut mid_m,
-                        I,
-                        0,
-                        I / 16,
-                        H,
-                    );
-                }
-                MoeWeightFormat::W4A16G128 => {
-                    xedeek_cpu_moe::w4a16_avx512::moe_gate_up_swiglu_batch_w4a16(
-                        CpuMoeIsa::Avx2,
-                        &xp[..m],
-                        &xbp[..m],
-                        &ex.gu_qw,
-                        &ex.gu_sc,
-                        &mut mid_m,
-                        I,
-                        0,
-                        I / 16,
-                        H,
-                    );
-                }
-            }
-            for t in 0..m {
-                xedeek_cpu_moe::prepare_x_bias_from_f32(
-                    CpuMoeIsa::Avx2,
-                    dn_fmt,
-                    &mid_m[t * I..(t + 1) * I],
-                    &mut mb_m[t * mg..(t + 1) * mg],
-                    I,
-                );
-            }
-            let mp: Vec<&[f32]> = (0..m).map(|t| &mid_m[t * I..(t + 1) * I]).collect();
-            let mbp: Vec<&[f32]> = (0..m).map(|t| &mb_m[t * mg..(t + 1) * mg]).collect();
-            let (toks, wts): (Vec<usize>, Vec<f32>) = ((0..m).collect(), vec![0.4f32; m]);
-            match dn_fmt {
-                MoeWeightFormat::W3A16G64 => xedeek_cpu_moe::w3a16_avx512::moe_down_batch_w3a16(
-                    CpuMoeIsa::Avx2,
-                    &mp,
-                    &mbp,
-                    &toks,
-                    &wts,
-                    &ex.dn_qw,
-                    &ex.dn_sc,
-                    &mut y_m,
-                    H,
-                    0,
-                    H / 16,
-                    I,
-                ),
-                MoeWeightFormat::W4A16G128 => xedeek_cpu_moe::w4a16_avx512::moe_down_batch_w4a16(
-                    CpuMoeIsa::Avx2,
-                    &mp,
-                    &mbp,
-                    &toks,
-                    &wts,
-                    &ex.dn_qw,
-                    &ex.dn_sc,
-                    &mut y_m,
-                    H,
-                    0,
-                    H / 16,
-                    I,
-                ),
-            }
+            let mut ref_m = vec![0.0f64; m * H];
             for t in 0..m {
                 ref_expert_accum(
                     gu_fmt,
@@ -625,8 +640,10 @@ fn avx2_m1_and_batch_kernels_parity() {
                 assert_eq!(err_vs_m1, 0.0, "AVX2 M={m} must be bit-identical to M=1");
             }
             assert!(err_vs_m1 <= 1e-5);
-            assert!(cosine_sim_f64(&y_m, &ref_m) >= 0.9999999);
-            assert!(max_abs_err_f64(&y_m, &ref_m) <= 2.5e-5);
+            assert!(
+                cosine_sim_f64(&y_m, &ref_m) >= 0.9999999
+                    && max_abs_err_f64(&y_m, &ref_m) <= 2.5e-5
+            );
         }
     }
 }
@@ -692,18 +709,13 @@ fn prewarm_readiness_and_inference_guard_yielding() {
     drop(map);
     assert!(is_prewarm_complete());
 
-    let ex = make_expert(
-        &mut Rng(12345),
-        MoeWeightFormat::W3A16G64,
-        MoeWeightFormat::W4A16G128,
-        256,
-        128,
-    );
+    let (gu_fmt, dn_fmt) = (MoeWeightFormat::W3A16G64, MoeWeightFormat::W4A16G128);
+    let ex = make_expert(&mut Rng(12345), gu_fmt, dn_fmt, 256, 128);
     let mut y_f32 = vec![0.0f32; 256];
     CpuMoeEngine::new(2)
         .eval_cold_experts_f32(
-            MoeWeightFormat::W3A16G64,
-            MoeWeightFormat::W4A16G128,
+            gu_fmt,
+            dn_fmt,
             &vec![0x3C00u16; 256],
             &[ex.view()],
             &[1.0],
@@ -730,7 +742,6 @@ fn check_fused_parity_for_isa(isa: CpuMoeIsa) {
         CpuMoeEngine::with_isa(1, isa),
     );
 
-    // M=1
     let x_m1 = rng.f16_vec(H);
     let wts_m1 = [0.22f32, 0.18, 0.14, 0.12, 0.10, 0.09, 0.08, 0.07];
     let mut ref_m1 = vec![0.0f64; H];
@@ -759,7 +770,6 @@ fn check_fused_parity_for_isa(isa: CpuMoeIsa) {
     );
     assert!(cosine_sim_f64(&y_m1, &ref_m1) >= 0.9999999 && max_abs_err_f64(&y_m1, &ref_m1) <= 1e-5);
 
-    // M=6 and M=7 batched fused parity
     for (m, cnts, toks, wts) in [
         (
             6usize,
@@ -775,14 +785,7 @@ fn check_fused_parity_for_isa(isa: CpuMoeIsa) {
         ),
     ] {
         let x_m = rng.f16_vec(m * H);
-        let groups: Vec<CpuExpertBatchGroup<'_>> = (0..9)
-            .map(|i| CpuExpertBatchGroup {
-                expert: views[i],
-                num_tokens: cnts[i],
-                token_indices: toks,
-                route_weights: wts,
-            })
-            .collect();
+        let groups = make_batch_groups(&views, &cnts, toks, wts);
         let ref_m = ref_batch_groups(gu_fmt, dn_fmt, &x_m, m, &experts, &groups, H, I);
         let (mut y_6t, mut y_1t) = (vec![0.0f32; m * H], vec![0.0f32; m * H]);
         eng_6t
@@ -835,11 +838,12 @@ fn spin_pool_topology_and_epochs() {
 #[test]
 fn engine_edge_cases_and_l3_prefetch() {
     let _gate = BENCH_GATE.read().unwrap();
+    let (gu_fmt, dn_fmt) = (MoeWeightFormat::W3A16G64, MoeWeightFormat::W4A16G128);
     let eng = CpuMoeEngine::new(2);
     let mut y_f16 = vec![0xFFFFu16; 128];
     eng.eval_cold_experts_f16(
-        MoeWeightFormat::W3A16G64,
-        MoeWeightFormat::W4A16G128,
+        gu_fmt,
+        dn_fmt,
         &vec![0x3C00u16; 128],
         &[],
         &[],
@@ -850,23 +854,12 @@ fn engine_edge_cases_and_l3_prefetch() {
     .unwrap();
     assert_eq!(y_f16[0], 0);
 
-    let ex = make_expert(
-        &mut Rng(42),
-        MoeWeightFormat::W3A16G64,
-        MoeWeightFormat::W4A16G128,
-        256,
-        128,
-    );
-    let dummy_grp = [CpuExpertBatchGroup {
-        expert: ex.view(),
-        num_tokens: 1,
-        token_indices: [0; 8],
-        route_weights: [1.0; 8],
-    }];
+    let ex = make_expert(&mut Rng(42), gu_fmt, dn_fmt, 256, 128);
+    let dummy_grp = make_batch_groups(&[ex.view()], &[1], [0; 8], [1.0; 8]);
     let mut y_bad = vec![0.0f32; 9 * 256];
     let err = eng.eval_cold_experts_batch_f32(
-        MoeWeightFormat::W3A16G64,
-        MoeWeightFormat::W4A16G128,
+        gu_fmt,
+        dn_fmt,
         &vec![0u16; 9 * 256],
         9,
         &dummy_grp,
@@ -892,15 +885,12 @@ fn w3gu_w4dn_grouped_9exp_m6_parity_h2560_i640() {
         .map(|_| make_expert(&mut rng, gu_fmt, dn_fmt, H, I))
         .collect();
     let views: Vec<CpuExpertView<'_>> = experts.iter().map(OwnedExpert::view).collect();
-    let cnts = [6usize, 5, 4, 3, 2, 2, 1, 1, 1];
-    let groups: Vec<CpuExpertBatchGroup<'_>> = (0..9)
-        .map(|i| CpuExpertBatchGroup {
-            expert: views[i],
-            num_tokens: cnts[i],
-            token_indices: [0, 1, 2, 3, 4, 5, 0, 0],
-            route_weights: [0.35, 0.25, 0.2, 0.15, 0.3, 0.4, 0.0, 0.0],
-        })
-        .collect();
+    let groups = make_batch_groups(
+        &views,
+        &[6, 5, 4, 3, 2, 2, 1, 1, 1],
+        [0, 1, 2, 3, 4, 5, 0, 0],
+        [0.35, 0.25, 0.2, 0.15, 0.3, 0.4, 0.0, 0.0],
+    );
     let ref_m6 = ref_batch_groups(gu_fmt, dn_fmt, &x_m6, 6, &experts, &groups, H, I);
     let eng_6t = CpuMoeEngine::new(6);
     let (mut y_f32, mut y_f16) = (vec![0.0f32; 6 * H], vec![0u16; 6 * H]);
@@ -929,10 +919,14 @@ struct ColdBenchPool {
 
 impl ColdBenchPool {
     fn new(count: usize, h: usize, i: usize) -> Self {
-        let gu_qw_cnt = W3A16G64Spec::qweights_u32_count(2 * i, h);
-        let gu_sc_cnt = W3A16G64Spec::scales_f16_count(2 * i, h);
-        let dn_qw_cnt = W4A16G128Spec::qweight_u32_count(h, i);
-        let dn_sc_cnt = W4A16G128Spec::scale_f16_count(h, i);
+        let (gu_qw_cnt, gu_sc_cnt) = (
+            W3A16G64Spec::qweights_u32_count(2 * i, h),
+            W3A16G64Spec::scales_f16_count(2 * i, h),
+        );
+        let (dn_qw_cnt, dn_sc_cnt) = (
+            W4A16G128Spec::qweight_u32_count(h, i),
+            W4A16G128Spec::scale_f16_count(h, i),
+        );
         Self {
             gu_qw: vec![0x55AA_33CCu32; count * gu_qw_cnt],
             gu_sc: vec![f32_to_f16_bits(0.02); count * gu_sc_cnt],
@@ -969,19 +963,18 @@ fn bench_mixed_w3_gu_w4_dn_ddr5_7500f() {
     const NUM_COLD: usize = 8;
     const POOL_EXPERTS: usize = 64;
     const ITERS: usize = 64;
-
+    let (gu_fmt, dn_fmt) = (MoeWeightFormat::W3A16G64, MoeWeightFormat::W4A16G128);
     let pool = ColdBenchPool::new(POOL_EXPERTS, H, I);
     let all_views = pool.views();
-    let x_f16 = vec![f32_to_f16_bits(0.125); H];
-    let mut y_f16 = vec![0u16; H];
+    let (x_f16, mut y_f16) = (vec![f32_to_f16_bits(0.125); H], vec![0u16; H]);
     let weights = vec![1.0f32 / (NUM_COLD as f32); NUM_COLD];
     let eng = CpuMoeEngine::new(0);
 
-    for w in 0..4 {
-        let base = (w * NUM_COLD) % POOL_EXPERTS;
+    let mut step = |idx: usize| {
+        let base = (idx * NUM_COLD) % POOL_EXPERTS;
         eng.eval_cold_experts_f16(
-            MoeWeightFormat::W3A16G64,
-            MoeWeightFormat::W4A16G128,
+            gu_fmt,
+            dn_fmt,
             &x_f16,
             &all_views[base..base + NUM_COLD],
             &weights,
@@ -990,24 +983,16 @@ fn bench_mixed_w3_gu_w4_dn_ddr5_7500f() {
             &mut y_f16,
         )
         .unwrap();
+    };
+    for w in 0..4 {
+        step(w);
     }
     let t0 = Instant::now();
     for it in 0..ITERS {
-        let base = (it * NUM_COLD) % POOL_EXPERTS;
-        eng.eval_cold_experts_f16(
-            MoeWeightFormat::W3A16G64,
-            MoeWeightFormat::W4A16G128,
-            &x_f16,
-            &all_views[base..base + NUM_COLD],
-            &weights,
-            H,
-            I,
-            &mut y_f16,
-        )
-        .unwrap();
+        step(it);
     }
-    let sec = t0.elapsed().as_secs_f64();
-    let gbps = ((ITERS * NUM_COLD * pool.bytes_per_expert) as f64 / 1e9) / sec;
+    let gbps =
+        ((ITERS * NUM_COLD * pool.bytes_per_expert) as f64 / 1e9) / t0.elapsed().as_secs_f64();
     eprintln!(
         "[BENCH] Mixed W3_GU/W4_DN M=1 ({}T, {}): {gbps:.2} GB/s",
         eng.num_threads(),
@@ -1028,7 +1013,7 @@ fn bench_grouped_m2_to_6_9exp_ddr5_7500f() {
     const NUM_COLD: usize = 9;
     const POOL_EXPERTS: usize = 64;
     const ITERS: usize = 65;
-
+    let (gu_fmt, dn_fmt) = (MoeWeightFormat::W3A16G64, MoeWeightFormat::W4A16G128);
     let pool = ColdBenchPool::new(POOL_EXPERTS, H, I);
     let all_views = pool.views();
     let schedules: [(usize, [usize; NUM_COLD]); 5] = [
@@ -1042,25 +1027,21 @@ fn bench_grouped_m2_to_6_9exp_ddr5_7500f() {
         .map(|it| {
             let (m, cnts) = schedules[it % schedules.len()];
             let base = (it * NUM_COLD) % (POOL_EXPERTS - NUM_COLD);
-            let grps = (0..NUM_COLD)
-                .map(|k| CpuExpertBatchGroup {
-                    expert: all_views[base + k],
-                    num_tokens: cnts[k],
-                    token_indices: [0, 1 % m, 2 % m, 3 % m, 4 % m, 5 % m, 0, 0],
-                    route_weights: [0.2; 8],
-                })
-                .collect();
+            let grps = make_batch_groups(
+                &all_views[base..base + NUM_COLD],
+                &cnts,
+                [0, 1 % m, 2 % m, 3 % m, 4 % m, 5 % m, 0, 0],
+                [0.2; 8],
+            );
             (m, grps)
         })
         .collect();
-
-    let x_f16 = vec![f32_to_f16_bits(0.125); 6 * H];
-    let mut y_f16 = vec![0u16; 6 * H];
+    let (x_f16, mut y_f16) = (vec![f32_to_f16_bits(0.125); 6 * H], vec![0u16; 6 * H]);
     let eng = CpuMoeEngine::new(6);
     for (m, grps) in prebuilt.iter().take(16) {
         eng.eval_cold_experts_batch_f16(
-            MoeWeightFormat::W3A16G64,
-            MoeWeightFormat::W4A16G128,
+            gu_fmt,
+            dn_fmt,
             &x_f16[..m * H],
             *m,
             grps,
@@ -1073,8 +1054,8 @@ fn bench_grouped_m2_to_6_9exp_ddr5_7500f() {
     let t0 = Instant::now();
     for (m, grps) in &prebuilt {
         eng.eval_cold_experts_batch_f16(
-            MoeWeightFormat::W3A16G64,
-            MoeWeightFormat::W4A16G128,
+            gu_fmt,
+            dn_fmt,
             &x_f16[..m * H],
             *m,
             grps,
@@ -1084,8 +1065,8 @@ fn bench_grouped_m2_to_6_9exp_ddr5_7500f() {
         )
         .unwrap();
     }
-    let sec = t0.elapsed().as_secs_f64();
-    let gbps = ((ITERS * NUM_COLD * pool.bytes_per_expert) as f64 / 1e9) / sec;
+    let gbps =
+        ((ITERS * NUM_COLD * pool.bytes_per_expert) as f64 / 1e9) / t0.elapsed().as_secs_f64();
     eprintln!(
         "[BENCH] Mixed W3_GU/W4_DN Grouped M=2..6 ({}T, {}): {gbps:.2} GB/s",
         eng.num_threads(),

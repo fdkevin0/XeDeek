@@ -30,7 +30,7 @@ unsafe impl<T> Send for SyncMutPtr<T> {}
 // SAFETY: Callers uphold strictly disjoint per-task / per-thread index ranges.
 unsafe impl<T> Sync for SyncMutPtr<T> {}
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct GuTask {
     pub(crate) ag: usize,
     pub(crate) base: usize,
@@ -56,6 +56,36 @@ pub(crate) struct ScratchBuffers {
     pub(crate) gu_lpt_loads: Vec<usize>,
     pub(crate) gu_lpt_owners: Vec<usize>,
     pub(crate) expert_rem: Vec<PaddedAtomicUsize>,
+}
+
+/// Typed output buffer for CPU MoE evaluation (`FP32` or `FP16`).
+pub(crate) enum OutBuf<'a> {
+    F32(&'a mut [f32]),
+    F16(&'a mut [u16]),
+}
+
+impl OutBuf<'_> {
+    pub(crate) fn check_len(&self, expected: usize) -> Result<(), CpuMoeError> {
+        let (what, actual) = match self {
+            Self::F32(s) => ("y_out_f32", s.len()),
+            Self::F16(s) => ("y_out_f16", s.len()),
+        };
+        if actual < expected {
+            return Err(CpuMoeError::BufferLengthMismatch {
+                what,
+                expected,
+                actual,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fill_zero(&mut self, len: usize) {
+        match self {
+            Self::F32(s) => s[..len].fill(0.0),
+            Self::F16(s) => s[..len].fill(0),
+        }
+    }
 }
 
 pub(crate) fn ensure_zeroed(buf: &mut Vec<f32>, len: usize) {

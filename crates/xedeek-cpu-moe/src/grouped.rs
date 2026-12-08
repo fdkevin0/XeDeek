@@ -7,7 +7,7 @@ use crate::dispatch::{run_dn, run_dn_batch, run_gu, run_gu_batch_slices};
 use crate::error::CpuMoeError;
 use crate::mmap::InferenceActiveGuard;
 use crate::scratch::{
-    ensure_expert_rem, ensure_zeroed, validate_common, GuTask, ScratchBuffers, SyncMutPtr,
+    ensure_expert_rem, ensure_zeroed, validate_common, GuTask, OutBuf, ScratchBuffers, SyncMutPtr,
 };
 use crate::simd_util::{convert_f32_to_f16, prepare_x_bias_from_f32, prepare_x_f32};
 use crate::spin_pool::SpinPool;
@@ -87,19 +87,13 @@ pub(crate) fn eval_grouped_core(
     groups: GroupList<'_>,
     hidden: usize,
     inter: usize,
-    mut y_out_f32: Option<&mut [f32]>,
-    mut y_out_f16: Option<&mut [u16]>,
+    mut out: OutBuf<'_>,
 ) -> Result<(), CpuMoeError> {
     let total_elems = num_tokens
         .checked_mul(hidden)
         .ok_or(CpuMoeError::InvalidArgument("num_tokens * hidden overflow"))?;
     if groups.len() == 0 {
-        if let Some(out) = y_out_f32.as_deref_mut() {
-            out[..total_elems].fill(0.0);
-        }
-        if let Some(out) = y_out_f16.as_deref_mut() {
-            out[..total_elems].fill(0);
-        }
+        out.fill_zero(total_elems);
         return Ok(());
     }
     validate_common(gu_fmt, dn_fmt, x_f16, num_tokens, hidden, inter)?;
@@ -126,12 +120,7 @@ pub(crate) fn eval_grouped_core(
         total_slots += tok_ids.len();
     }
     if sc.active_groups.is_empty() {
-        if let Some(out) = y_out_f32.as_deref_mut() {
-            out[..total_elems].fill(0.0);
-        }
-        if let Some(out) = y_out_f16.as_deref_mut() {
-            out[..total_elems].fill(0);
-        }
+        out.fill_zero(total_elems);
         return Ok(());
     }
     sc.active_groups.sort_unstable_by(|&a, &b| {
@@ -271,17 +260,7 @@ pub(crate) fn eval_grouped_core(
         gu_lpt_offsets[t + 1] += gu_lpt_offsets[t];
     }
     gu_lpt_tasks.clear();
-    gu_lpt_tasks.resize(
-        gu_tasks.len(),
-        GuTask {
-            ag: 0,
-            base: 0,
-            bn: 0,
-            tile_b: 0,
-            tile_n: 0,
-            mg: 0,
-        },
-    );
+    gu_lpt_tasks.resize(gu_tasks.len(), GuTask::default());
     gu_lpt_loads.copy_from_slice(&gu_lpt_offsets[..nt]);
     for (&task, &owner) in gu_tasks.iter().zip(gu_lpt_owners.iter()) {
         let dst = gu_lpt_loads[owner];
@@ -310,8 +289,10 @@ pub(crate) fn eval_grouped_core(
     let mid_p = SyncMutPtr::new(mid_f32.as_mut_ptr());
     let midb_p = SyncMutPtr::new(mid_bias.as_mut_ptr());
     let tls_p = SyncMutPtr::new(tls_y_tile.as_mut_ptr());
-    let y32_p = y_out_f32.map(|s| SyncMutPtr::new(s.as_mut_ptr()));
-    let y16_p = y_out_f16.map(|s| SyncMutPtr::new(s.as_mut_ptr()));
+    let (y32_p, y16_p) = match out {
+        OutBuf::F32(s) => (Some(SyncMutPtr::new(s.as_mut_ptr())), None),
+        OutBuf::F16(s) => (None, Some(SyncMutPtr::new(s.as_mut_ptr()))),
+    };
     pool.run(|tid, _| {
         let (mut x_ptrs, mut xb_ptrs) = ([&[][..]; 8], [&[][..]; 8]);
         let (start, end) = (gu_lpt_offsets[tid], gu_lpt_offsets[tid + 1]);
@@ -322,75 +303,60 @@ pub(crate) fn eval_grouped_core(
             let elem_off = tb * 16;
             let elem_len = tn * 16;
             let slot_off = group_slot_off[task.ag] + task.base;
-            if task.bn == 1 {
-                let tok = tok_ids[task.base];
-                // SAFETY: `(slot_off, tb..tb+tn)` owns a disjoint `elem_len`-float slice in `mid_f32`.
-                let m_dst = unsafe {
+            let mut mid_ptrs: [&mut [f32]; 8] = Default::default();
+            for j in 0..task.bn {
+                let tok = tok_ids[task.base + j];
+                x_ptrs[j] = &x_f32[tok * hidden..(tok + 1) * hidden];
+                xb_ptrs[j] = &x_bias[tok * x_grps..(tok + 1) * x_grps];
+                // SAFETY: `(slot_off + j, tb..tb+tn)` owns a strictly disjoint `elem_len`-float slice in `mid_f32`.
+                mid_ptrs[j] = unsafe {
                     std::slice::from_raw_parts_mut(
-                        mid_p.ptr().add(slot_off * inter + elem_off),
+                        mid_p.ptr().add((slot_off + j) * inter + elem_off),
                         elem_len,
                     )
                 };
+            }
+            let (qw_slice, sc_slice) = (
+                &expert.gate_up_qw[2 * tb * gu_qw_s..],
+                &expert.gate_up_sc[2 * tb * gu_sc_s..],
+            );
+            if task.bn == 1 {
                 run_gu(
                     gu_isa,
                     gu_fmt,
-                    &x_f32[tok * hidden..(tok + 1) * hidden],
-                    &x_bias[tok * x_grps..(tok + 1) * x_grps],
-                    &expert.gate_up_qw[2 * tb * gu_qw_s..],
-                    &expert.gate_up_sc[2 * tb * gu_sc_s..],
-                    m_dst,
+                    x_ptrs[0],
+                    xb_ptrs[0],
+                    qw_slice,
+                    sc_slice,
+                    mid_ptrs[0],
                     0,
                     tn,
                     hidden,
                 );
-                if !deferred_mid_bias {
-                    let mut mb_val = [0.0f32; 1];
-                    prepare_x_bias_from_f32(dn_isa, dn_fmt, m_dst, &mut mb_val, dn_grp);
-                    // SAFETY: `(slot_off, task.mg)` owns a unique element in `mid_bias`.
-                    unsafe {
-                        midb_p
-                            .ptr()
-                            .add(slot_off * mid_grps + task.mg)
-                            .write(mb_val[0]);
-                    };
-                }
             } else {
-                let mut mid_ptrs: [&mut [f32]; 8] = Default::default();
-                for j in 0..task.bn {
-                    let tok = tok_ids[task.base + j];
-                    x_ptrs[j] = &x_f32[tok * hidden..(tok + 1) * hidden];
-                    xb_ptrs[j] = &x_bias[tok * x_grps..(tok + 1) * x_grps];
-                    // SAFETY: `(slot_off + j, tb..tb+tn)` owns a strictly disjoint `elem_len`-float slice in `mid_f32`.
-                    mid_ptrs[j] = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            mid_p.ptr().add((slot_off + j) * inter + elem_off),
-                            elem_len,
-                        )
-                    };
-                }
                 run_gu_batch_slices(
                     gu_isa,
                     gu_fmt,
                     &x_ptrs[..task.bn],
                     &xb_ptrs[..task.bn],
-                    &expert.gate_up_qw[2 * tb * gu_qw_s..],
-                    &expert.gate_up_sc[2 * tb * gu_sc_s..],
+                    qw_slice,
+                    sc_slice,
                     &mut mid_ptrs[..task.bn],
                     0,
                     tn,
                     hidden,
                 );
-                if !deferred_mid_bias {
-                    for (j, m_dst) in mid_ptrs[..task.bn].iter().enumerate() {
-                        let mut mb_val = [0.0f32; 1];
-                        prepare_x_bias_from_f32(dn_isa, dn_fmt, m_dst, &mut mb_val, dn_grp);
-                        // SAFETY: `(slot_off + j, task.mg)` owns a unique element in `mid_bias`.
-                        unsafe {
-                            midb_p
-                                .ptr()
-                                .add((slot_off + j) * mid_grps + task.mg)
-                                .write(mb_val[0]);
-                        };
+            }
+            if !deferred_mid_bias {
+                for (j, m_dst) in mid_ptrs[..task.bn].iter().enumerate() {
+                    let mut mb_val = [0.0f32; 1];
+                    prepare_x_bias_from_f32(dn_isa, dn_fmt, m_dst, &mut mb_val, dn_grp);
+                    // SAFETY: `(slot_off + j, task.mg)` owns a unique element in `mid_bias`.
+                    unsafe {
+                        midb_p
+                            .ptr()
+                            .add((slot_off + j) * mid_grps + task.mg)
+                            .write(mb_val[0]);
                     }
                 }
             }

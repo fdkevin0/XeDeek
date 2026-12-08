@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use crate::dispatch::{run_dn, run_gu};
 use crate::mmap::ReadOnlyMmap;
 use crate::simd_util::{prepare_x_bias_from_f32, prepare_x_f32, sum_u64_stream};
 use crate::spin_pool::{detect_cpu_topology, CpuTopology, SpinPool};
@@ -19,8 +20,6 @@ use crate::types::{
     cpu_supports_avx2_moe, cpu_supports_avx512_moe, resolve_cpu_moe_isa, CpuIsaChoice, CpuMoeIsa,
     MoeWeightFormat,
 };
-use crate::w3a16_avx512::moe_gate_up_swiglu_w3a16;
-use crate::w4a16_avx512::{moe_down_w4a16, moe_gate_up_swiglu_w4a16};
 
 /// Cold-L3 rotation pool target (`256 MiB`, `>= 8x` Zen 4 32 MiB L3) to force true host DRAM reads.
 pub const COLD_L3_TARGET_BYTES: usize = 256 * 1024 * 1024;
@@ -214,58 +213,68 @@ impl MoeOpSpec {
     }
 }
 
+const fn spec(
+    name: &'static str,
+    fmt: MoeWeightFormat,
+    kind: MoeOpKind,
+    hidden: usize,
+    inter: usize,
+) -> MoeOpSpec {
+    MoeOpSpec::new(name, fmt, kind, hidden, inter)
+}
+
 /// Full operator suite exercised by `cpu_op_bench`.
 pub const CPU_OP_BENCH_SPECS: &[MoeOpSpec] = &[
-    MoeOpSpec::new(
+    spec(
         "moe_w4a16_g128_gate_up_swiglu_H2048_I512",
         MoeWeightFormat::W4A16G128,
         MoeOpKind::GateUpSwiglu,
         2048,
         512,
     ),
-    MoeOpSpec::new(
+    spec(
         "moe_w4a16_g128_down_H2048_I512",
         MoeWeightFormat::W4A16G128,
         MoeOpKind::Down,
         2048,
         512,
     ),
-    MoeOpSpec::new(
+    spec(
         "moe_w4a16_g128_gate_up_swiglu_H2560_I768",
         MoeWeightFormat::W4A16G128,
         MoeOpKind::GateUpSwiglu,
         2560,
         768,
     ),
-    MoeOpSpec::new(
+    spec(
         "moe_w4a16_g128_down_H2560_I768",
         MoeWeightFormat::W4A16G128,
         MoeOpKind::Down,
         2560,
         768,
     ),
-    MoeOpSpec::new(
+    spec(
         "moe_w4a16_g128_gate_up_swiglu_H2048_I768",
         MoeWeightFormat::W4A16G128,
         MoeOpKind::GateUpSwiglu,
         2048,
         768,
     ),
-    MoeOpSpec::new(
+    spec(
         "moe_w4a16_g128_down_H2048_I768",
         MoeWeightFormat::W4A16G128,
         MoeOpKind::Down,
         2048,
         768,
     ),
-    MoeOpSpec::new(
+    spec(
         "moe_w3a16_g64_gate_up_swiglu_H2048_I512",
         MoeWeightFormat::W3A16G64,
         MoeOpKind::GateUpSwiglu,
         2048,
         512,
     ),
-    MoeOpSpec::new(
+    spec(
         "moe_w3a16_g64_gate_up_swiglu_H2560_I768",
         MoeWeightFormat::W3A16G64,
         MoeOpKind::GateUpSwiglu,
@@ -670,9 +679,10 @@ impl ColdL3MoeFixture {
         let (spec, qw_s, sc_s) = (self.spec, self.qw_tile_stride, self.sc_tile_stride);
         pool.run_chunks_mut(out, 16, |_tid, _nt, elem_off, chunk| {
             let (tb, ntiles) = (elem_off / 16, chunk.len() / 16);
-            match (spec.kind, spec.fmt) {
-                (MoeOpKind::GateUpSwiglu, MoeWeightFormat::W4A16G128) => moe_gate_up_swiglu_w4a16(
+            match spec.kind {
+                MoeOpKind::GateUpSwiglu => run_gu(
                     isa,
+                    spec.fmt,
                     &self.x_f32,
                     &self.x_bias,
                     &slot_qw[2 * tb * qw_s..],
@@ -682,19 +692,9 @@ impl ColdL3MoeFixture {
                     ntiles,
                     spec.hidden,
                 ),
-                (MoeOpKind::GateUpSwiglu, MoeWeightFormat::W3A16G64) => moe_gate_up_swiglu_w3a16(
+                MoeOpKind::Down => run_dn(
                     isa,
-                    &self.x_f32,
-                    &self.x_bias,
-                    &slot_qw[2 * tb * qw_s..],
-                    &slot_sc[2 * tb * sc_s..],
-                    chunk,
-                    0,
-                    ntiles,
-                    spec.hidden,
-                ),
-                (MoeOpKind::Down, MoeWeightFormat::W4A16G128) => moe_down_w4a16(
-                    isa,
+                    spec.fmt,
                     &self.x_f32,
                     &self.x_bias,
                     &slot_qw[tb * qw_s..],
@@ -706,7 +706,6 @@ impl ColdL3MoeFixture {
                     ntiles,
                     spec.inter,
                 ),
-                (MoeOpKind::Down, MoeWeightFormat::W3A16G64) => unreachable!("no W3A16 down spec"),
             }
         });
     }
@@ -720,18 +719,10 @@ impl ColdL3MoeFixture {
         iters: usize,
         out: &mut [f32],
     ) -> (f64, f64, f64, f64) {
-        for w in 0..warmup {
-            self.run_slot(pool, isa, (slot_base + w) % self.num_slots, out);
+        let (med, min, p90) = measure_us_stats(warmup, iters, |step| {
+            self.run_slot(pool, isa, (slot_base + step) % self.num_slots, out);
             black_box(out.as_ptr());
-        }
-        let mut samples = Vec::with_capacity(iters);
-        for i in 0..iters {
-            let t0 = Instant::now();
-            self.run_slot(pool, isa, (slot_base + warmup + i) % self.num_slots, out);
-            black_box(out.as_ptr());
-            samples.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
-        }
-        let (med, min, p90) = percentile_stats(&mut samples);
+        });
         let gb_s = if med > 0.0 {
             (self.slot_bytes as f64) / (med * 1_000.0)
         } else {
@@ -779,6 +770,19 @@ impl ColdL3MoeFixture {
             }),
         }
     }
+}
+
+fn measure_us_stats(warmup: usize, iters: usize, mut f: impl FnMut(usize)) -> (f64, f64, f64) {
+    for w in 0..warmup {
+        f(w);
+    }
+    let mut samples = Vec::with_capacity(iters);
+    for i in 0..iters {
+        let t0 = Instant::now();
+        f(warmup + i);
+        samples.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    percentile_stats(&mut samples)
 }
 
 fn fill_pct_of_peak(rows: &mut [ThreadScaleSample]) -> f64 {
@@ -850,16 +854,9 @@ fn bench_host_ram_read_for_threads(
         black_box(accum.load(Ordering::Relaxed))
     };
 
-    for _ in 0..2 {
+    let (median_us, min_us, p90_us) = measure_us_stats(2, iters, |_| {
         let _ = run_pass(&mut pool);
-    }
-    let mut samples_us = Vec::with_capacity(iters);
-    for _ in 0..iters {
-        let t0 = Instant::now();
-        let _ = run_pass(&mut pool);
-        samples_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
-    }
-    let (median_us, min_us, p90_us) = percentile_stats(&mut samples_us);
+    });
     ThreadScaleSample {
         threads: pool.num_threads(),
         pool_mib: (bytes as f64) / (1024.0 * 1024.0),
@@ -911,21 +908,12 @@ pub fn run_host_ram_sweep(
 /// Measures the median empty `SpinPool::run` dispatch barrier latency in microseconds.
 #[must_use]
 pub fn measure_spin_pool_empty_launch_us(pool: &mut SpinPool, warmup: usize, iters: usize) -> f64 {
-    let iters = iters.max(1);
-    for _ in 0..warmup {
+    measure_us_stats(warmup, iters.max(1), |_| {
         pool.run(|tid, _| {
             black_box(tid);
         });
-    }
-    let mut samples_us = Vec::with_capacity(iters);
-    for _ in 0..iters {
-        let t0 = Instant::now();
-        pool.run(|tid, _| {
-            black_box(tid);
-        });
-        samples_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
-    }
-    percentile_stats(&mut samples_us).0
+    })
+    .0
 }
 
 fn compare_f32_outputs(actual: &[f32], reference: &[f32]) -> (usize, f32, f32) {
