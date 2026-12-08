@@ -1,5 +1,6 @@
 //! Per-layer TinyLFU state, prefill 4-token block ring, and hysteresis swap planner.
 
+use crate::policy::error::PolicyError;
 use crate::policy::residency::config::{
     ExpertResidencyConfig, LayerResidencyStats, SwapDecision, MAX_EXPERTS, MAX_SKETCH_EXPERTS,
     PREFILL_BLOCK_TOKENS, PREFILL_WINDOW_BLOCKS,
@@ -43,17 +44,15 @@ impl LayerState {
     pub fn new(num_experts: usize, hot_capacity: u32, ring_words: usize) -> Self {
         let cap = hot_capacity as usize;
         let mut slot_table = vec![-1i16; num_experts];
-        let mut slot_owner = vec![0u32; cap];
-        for s in 0..cap {
-            slot_table[s] = s as i16;
-            slot_owner[s] = s as u32;
+        for (s, dst) in slot_table.iter_mut().enumerate().take(cap) {
+            *dst = s as i16;
         }
         Self {
             hot_capacity,
             freq: vec![0; num_experts],
             cooldown_until: vec![0; num_experts],
             slot_table,
-            slot_owner,
+            slot_owner: (0..cap as u32).collect(),
             slot_in_flight: vec![0; cap],
             slot_hits_since_promo: vec![0; cap],
             slot_was_promoted: vec![0; cap],
@@ -83,6 +82,68 @@ impl LayerState {
         }
         self.prefill_cur_block_toks = 0;
         self.prefill_prior_tokens = 0;
+    }
+
+    /// Records one routed visit for expert `e`, returning `true` on VRAM hit.
+    pub fn record_hit(&mut self, e: usize, is_prefill: bool) -> bool {
+        self.total_expert_hits[e] += 1;
+        self.lifetime_expert_hits[e] += 1;
+        self.stats.total_routed += 1;
+        if is_prefill {
+            self.stats.prefill_routed += 1;
+        } else {
+            self.stats.decode_routed += 1;
+        }
+        let slot = self.slot_table[e];
+        if slot >= 0 {
+            self.stats.vram_hits += 1;
+            if is_prefill {
+                self.stats.prefill_vram_hits += 1;
+            } else {
+                self.stats.decode_vram_hits += 1;
+            }
+            let su = slot as usize;
+            if self.slot_was_promoted[su] != 0 {
+                self.slot_hits_since_promo[su] = self.slot_hits_since_promo[su].saturating_add(1);
+            }
+            true
+        } else {
+            self.stats.cpu_misses += 1;
+            false
+        }
+    }
+
+    pub fn validate_swap_start(
+        &self,
+        swap: &SwapDecision,
+        num_experts: u32,
+        stale_msg: &'static str,
+    ) -> Result<usize, PolicyError> {
+        if swap.promote_expert >= num_experts
+            || swap.evict_expert >= num_experts
+            || swap.vram_slot < 0
+            || (swap.vram_slot as u32) >= self.hot_capacity
+        {
+            return Err(PolicyError::InvalidArgument("invalid SwapDecision"));
+        }
+        let slot = swap.vram_slot as usize;
+        if self.slot_table[swap.evict_expert as usize] != swap.vram_slot
+            || self.slot_table[swap.promote_expert as usize] != -1
+            || self.slot_in_flight[slot] != 0
+            || self.expert_in_flight[swap.promote_expert as usize] != 0
+        {
+            return Err(PolicyError::InvalidState(stale_msg));
+        }
+        Ok(slot)
+    }
+
+    pub fn account_evicted_slot(&mut self, slot: usize, mark_promoted: u8) {
+        if self.slot_was_promoted[slot] != 0 {
+            self.stats.evicted_promoted_count += 1;
+            self.stats.evicted_promoted_hits_sum += u64::from(self.slot_hits_since_promo[slot]);
+        }
+        self.slot_was_promoted[slot] = mark_promoted;
+        self.slot_hits_since_promo[slot] = 0;
     }
 
     #[must_use]
@@ -153,14 +214,6 @@ impl SwapMode {
 
 #[inline]
 #[must_use]
-fn passes_hysteresis(cfg: &ExpertResidencyConfig, cold_freq: u16, hot_freq: u16) -> bool {
-    let min_required =
-        ((cfg.hysteresis_ratio * f32::from(hot_freq)) as u32).saturating_add(cfg.min_freq_margin);
-    cold_freq > hot_freq && u32::from(cold_freq) >= min_required
-}
-
-#[inline]
-#[must_use]
 fn passes_hysteresis_for_layer(
     cfg: &ExpertResidencyConfig,
     st: &LayerState,
@@ -168,14 +221,14 @@ fn passes_hysteresis_for_layer(
     cold_freq: u16,
     hot_freq: u16,
 ) -> bool {
-    // On unpersisted heuristic-seeded layers, hot slots with `hot_freq == 0` have zero observed
-    // prefill or decode hits; allow prompt-active cold experts (>= 2 blocks, or >= 1 on very
-    // short <= 2-block prompts) to replace them without waiting for `min_freq_margin`.
+    // On unpersisted heuristic-seeded layers, allow prompt-active cold experts (>= 2 blocks, or >= 1
+    // on very short <= 2-block prompts) to replace unobserved `hot_freq == 0` slots immediately.
     if mode == SwapMode::PrefillWindow && st.is_cold_seeded && hot_freq == 0 {
-        let min_blocks = if st.prefill_window_blocks <= 2 { 1 } else { 2 };
-        return cold_freq >= min_blocks;
+        return cold_freq >= if st.prefill_window_blocks <= 2 { 1 } else { 2 };
     }
-    passes_hysteresis(cfg, cold_freq, hot_freq)
+    let min_req =
+        ((cfg.hysteresis_ratio * f32::from(hot_freq)) as u32).saturating_add(cfg.min_freq_margin);
+    cold_freq > hot_freq && u32::from(cold_freq) >= min_req
 }
 
 fn for_each_candidate(
@@ -185,8 +238,7 @@ fn for_each_candidate(
     mut on_cold: impl FnMut(Candidate),
     mut on_hot: impl FnMut(Candidate),
 ) {
-    let mut sketch_vf = [0u16; MAX_EXPERTS];
-    let mut sketch_tie = [0u32; MAX_EXPERTS];
+    let (mut sketch_vf, mut sketch_tie) = ([0u16; MAX_EXPERTS], [0u32; MAX_EXPERTS]);
     if mode == SwapMode::Sketch {
         if st.sketch_count == 0 {
             return;
@@ -199,112 +251,48 @@ fn for_each_candidate(
         }
     }
 
+    let check_cd = matches!(
+        mode,
+        SwapMode::TinyLfu {
+            respect_cooldown: true
+        }
+    );
     for e in 0..(cfg.num_experts as usize) {
-        if matches!(
-            mode,
-            SwapMode::TinyLfu {
-                respect_cooldown: true
-            }
-        ) && st.step_count < st.cooldown_until[e]
-        {
+        if (check_cd && st.step_count < st.cooldown_until[e]) || st.expert_in_flight[e] != 0 {
             continue;
         }
-        if st.expert_in_flight[e] != 0 {
-            continue;
-        }
-
         let slot = st.slot_table[e];
-        if slot < 0 {
-            let candidate = match mode {
-                SwapMode::TinyLfu { .. } => (st.freq[e] > 0).then_some(Candidate {
-                    expert_id: e as u32,
-                    freq: st.freq[e],
-                    tie_hits: 0,
-                }),
-                SwapMode::PrefillWindow => {
-                    let vf = st.prefill_virtual_freq(e, cfg.halve_interval);
-                    (vf > 0).then_some(Candidate {
-                        expert_id: e as u32,
-                        freq: vf,
-                        tie_hits: u32::from(st.prefill_window_hits[e]),
-                    })
-                }
-                SwapMode::Sketch => (sketch_vf[e] > 0).then_some(Candidate {
-                    expert_id: e as u32,
-                    freq: st.freq[e].max(sketch_vf[e]),
-                    tie_hits: sketch_tie[e],
-                }),
-            };
-            if let Some(c) = candidate {
-                on_cold(c);
+        if slot >= 0 && st.slot_in_flight[slot as usize] != 0 {
+            continue;
+        }
+        let (cold_gate, hot_f, tie) = match mode {
+            SwapMode::TinyLfu { .. } => (st.freq[e], st.freq[e], 0),
+            SwapMode::PrefillWindow => {
+                let vf = st.prefill_virtual_freq(e, cfg.halve_interval);
+                (vf, st.freq[e].max(vf), u32::from(st.prefill_window_hits[e]))
             }
-        } else if st.slot_in_flight[slot as usize] == 0 {
-            let candidate = match mode {
-                SwapMode::TinyLfu { .. } => Candidate {
+            SwapMode::Sketch => (sketch_vf[e], st.freq[e].max(sketch_vf[e]), sketch_tie[e]),
+        };
+        if slot < 0 {
+            if cold_gate > 0 {
+                let freq = if mode == SwapMode::Sketch {
+                    hot_f
+                } else {
+                    cold_gate
+                };
+                on_cold(Candidate {
                     expert_id: e as u32,
-                    freq: st.freq[e],
-                    tie_hits: 0,
-                },
-                SwapMode::PrefillWindow => {
-                    let vf = st.prefill_virtual_freq(e, cfg.halve_interval);
-                    Candidate {
-                        expert_id: e as u32,
-                        freq: st.freq[e].max(vf),
-                        tie_hits: u32::from(st.prefill_window_hits[e]),
-                    }
-                }
-                SwapMode::Sketch => Candidate {
-                    expert_id: e as u32,
-                    freq: st.freq[e].max(sketch_vf[e]),
-                    tie_hits: sketch_tie[e],
-                },
-            };
-            on_hot(candidate);
+                    freq,
+                    tie_hits: tie,
+                });
+            }
+        } else {
+            on_hot(Candidate {
+                expert_id: e as u32,
+                freq: hot_f,
+                tie_hits: tie,
+            });
         }
-    }
-}
-
-pub(crate) fn select_swaps_from_scratch(
-    cfg: &ExpertResidencyConfig,
-    layer_idx: u32,
-    st: &LayerState,
-    mode: SwapMode,
-    max_swaps: usize,
-    scratch: &mut SwapScratch,
-    out_swaps: &mut Vec<SwapDecision>,
-) {
-    let cold_scratch = &mut scratch.cold;
-    let hot_scratch = &mut scratch.hot;
-    if cold_scratch.is_empty() || hot_scratch.is_empty() {
-        return;
-    }
-    let limit = max_swaps.min(cold_scratch.len().min(hot_scratch.len()));
-
-    cold_scratch.sort_unstable_by(|a, b| {
-        b.freq
-            .cmp(&a.freq)
-            .then_with(|| b.tie_hits.cmp(&a.tie_hits))
-            .then_with(|| a.expert_id.cmp(&b.expert_id))
-    });
-    hot_scratch.sort_unstable_by(|a, b| {
-        a.freq
-            .cmp(&b.freq)
-            .then_with(|| a.tie_hits.cmp(&b.tie_hits))
-            .then_with(|| b.expert_id.cmp(&a.expert_id))
-    });
-
-    for (cold, hot) in cold_scratch[..limit].iter().zip(&hot_scratch[..limit]) {
-        if !passes_hysteresis_for_layer(cfg, st, mode, cold.freq, hot.freq) {
-            break;
-        }
-        out_swaps.push(SwapDecision {
-            layer_idx,
-            promote_expert: cold.expert_id,
-            evict_expert: hot.expert_id,
-            vram_slot: st.slot_table[hot.expert_id as usize],
-            promote_freq: cold.freq,
-            evict_freq: hot.freq,
-        });
     }
 }
 
@@ -326,7 +314,35 @@ pub(crate) fn emit_swaps(
         |c| scratch.cold.push(c),
         |h| scratch.hot.push(h),
     );
-    select_swaps_from_scratch(cfg, layer_idx, st, mode, max_swaps, scratch, out_swaps);
+    let limit = max_swaps.min(scratch.cold.len().min(scratch.hot.len()));
+    if limit == 0 {
+        return;
+    }
+    scratch.cold.sort_unstable_by(|a, b| {
+        b.freq
+            .cmp(&a.freq)
+            .then_with(|| b.tie_hits.cmp(&a.tie_hits))
+            .then_with(|| a.expert_id.cmp(&b.expert_id))
+    });
+    scratch.hot.sort_unstable_by(|a, b| {
+        a.freq
+            .cmp(&b.freq)
+            .then_with(|| a.tie_hits.cmp(&b.tie_hits))
+            .then_with(|| b.expert_id.cmp(&a.expert_id))
+    });
+    for (cold, hot) in scratch.cold[..limit].iter().zip(&scratch.hot[..limit]) {
+        if !passes_hysteresis_for_layer(cfg, st, mode, cold.freq, hot.freq) {
+            break;
+        }
+        out_swaps.push(SwapDecision {
+            layer_idx,
+            promote_expert: cold.expert_id,
+            evict_expert: hot.expert_id,
+            vram_slot: st.slot_table[hot.expert_id as usize],
+            promote_freq: cold.freq,
+            evict_freq: hot.freq,
+        });
+    }
 }
 
 #[must_use]
@@ -335,9 +351,7 @@ pub(crate) fn layer_has_swap_candidate(
     st: &LayerState,
     mode: SwapMode,
 ) -> bool {
-    let mut max_cold = 0u16;
-    let mut min_hot = u16::MAX;
-    let mut any_hot = false;
+    let (mut max_cold, mut min_hot, mut any_hot) = (0u16, u16::MAX, false);
     for_each_candidate(
         cfg,
         st,

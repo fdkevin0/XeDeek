@@ -48,17 +48,11 @@ pub fn build_checkpoints(
     prior_lcp: usize,
     plan: &xedeek_runtime::api::PromptCachePlan,
 ) -> Vec<usize> {
-    let mut cps = Vec::new();
-    for &cp in &[plan.sys_prefix_len, plan.turn_prefix_len, prior_lcp] {
-        if cp >= MIN_EXACT_PREFIX_LEN && cp > restored_len && cp < prompt_len {
-            cps.push(cp);
-        }
-    }
-    for &cp in &plan.explicit_breakpoints {
-        if cp >= MIN_EXACT_PREFIX_LEN && cp > restored_len && cp < prompt_len {
-            cps.push(cp);
-        }
-    }
+    let mut cps: Vec<usize> = [plan.sys_prefix_len, plan.turn_prefix_len, prior_lcp]
+        .into_iter()
+        .chain(plan.explicit_breakpoints.iter().copied())
+        .filter(|&cp| cp >= MIN_EXACT_PREFIX_LEN && cp > restored_len && cp < prompt_len)
+        .collect();
     cps.sort_unstable();
     cps.dedup();
     cps

@@ -76,7 +76,6 @@ impl AdaptiveKController {
         cfg.hysteresis = cfg.hysteresis.max(0.0);
         cfg.prior_accept_p = cfg.prior_accept_p.clamp(0.0, 1.0);
         cfg.prior_weight = cfg.prior_weight.max(0.0);
-
         let high_k = if cfg.base_k >= 3 && cfg.base_k < cfg.max_k {
             cfg.max_k
         } else {
@@ -115,16 +114,18 @@ impl AdaptiveKController {
     /// Resets per-request state while preserving the cross-request centered RLS slope `beta1`.
     pub fn reset_for_request(&mut self) {
         self.cur_k = self.cfg.base_k;
-        self.high_streak = 0;
-        self.cooldown = 0;
-        self.acc_head = 0;
-        self.acc_count = 0;
-        self.last_k = 0;
+        (
+            self.high_streak,
+            self.cooldown,
+            self.acc_head,
+            self.acc_count,
+            self.last_k,
+        ) = (0, 0, 0, 0, 0);
         self.rls.reset_request();
         self.k_choice_counts.fill(0);
-        for k in 0..=Self::MAX_K {
-            self.round_ms[k].reset();
-            self.verify_ms[k].reset();
+        for (r, v) in self.round_ms.iter_mut().zip(&mut self.verify_ms) {
+            r.reset();
+            v.reset();
         }
     }
 
@@ -138,61 +139,51 @@ impl AdaptiveKController {
     pub const fn verify_rls_samples(&self) -> u64 {
         self.rls.samples()
     }
-
     /// Returns `true` when RLS has enough samples and distinct `M` values to override the prior.
     #[must_use]
     pub fn verify_rls_ready(&self) -> bool {
         self.rls.ready()
     }
-
     /// Marginal verify latency slope in ms/tok.
     #[must_use]
     pub fn rls_slope_ms(&self) -> f64 {
         self.rls.slope_ms()
     }
-
     /// Histogram of proposed `k` values (`0..=8`) for the current request.
     #[must_use]
     pub const fn k_choice_counts(&self) -> &[u64; 9] {
         &self.k_choice_counts
     }
-
     /// Active mode.
     #[must_use]
     pub const fn mode(&self) -> AdaptiveKMode {
         self.cfg.mode
     }
-
     /// Configured base `k`.
     #[must_use]
     pub const fn base_k(&self) -> usize {
         self.cfg.base_k
     }
-
     /// Configured high `k` for `Streak` mode.
     #[must_use]
     pub const fn high_k(&self) -> usize {
         self.high_k
     }
-
     /// Currently active draft bucket `k`.
     #[must_use]
     pub const fn current_k(&self) -> usize {
         self.cur_k
     }
-
     /// Remaining cooldown rounds before the next calibrated switch.
     #[must_use]
     pub const fn cooldown_remaining(&self) -> usize {
         self.cooldown
     }
-
     /// Number of active candidate buckets.
     #[must_use]
     pub const fn num_buckets(&self) -> usize {
         self.num_buckets
     }
-
     /// Returns candidate bucket at index `idx`, or `0` if `idx >= self.num_buckets`.
     #[must_use]
     pub const fn bucket(&self, idx: usize) -> usize {
@@ -202,7 +193,6 @@ impl AdaptiveKController {
             0
         }
     }
-
     /// Returns `true` if `k` is in the active bucket set.
     #[must_use]
     pub fn is_cached_bucket(&self, k: usize) -> bool {
@@ -228,9 +218,10 @@ impl AdaptiveKController {
         }
         let pc = p.clamp(0.0, 1.0);
         if pc >= 0.999_999 {
-            return (k + 1) as f64;
+            (k + 1) as f64
+        } else {
+            (1.0 - pc.powi((k + 1) as i32)) / (1.0 - pc)
         }
-        (1.0 - pc.powi((k + 1) as i32)) / (1.0 - pc)
     }
 
     /// Jensen-unbiased empirical `E[emitted(k)]` averaged over recent rounds.
@@ -241,12 +232,14 @@ impl AdaptiveKController {
         if self.acc_count == 0 {
             return prior_e;
         }
-        let mut sum_e = 0.0;
-        for i in 0..self.acc_count {
-            let p_i = ((self.acc_ring[i] as f64 + p_pool) / (self.trial_ring[i] as f64 + 1.0))
-                .clamp(0.0, 1.0);
-            sum_e += Self::expected_emitted_for_p(k, p_i);
-        }
+        let sum_e: f64 = self.acc_ring[..self.acc_count]
+            .iter()
+            .zip(&self.trial_ring[..self.acc_count])
+            .map(|(&a, &tr)| {
+                let p_i = ((a as f64 + p_pool) / (tr as f64 + 1.0)).clamp(0.0, 1.0);
+                Self::expected_emitted_for_p(k, p_i)
+            })
+            .sum();
         let emp_e = sum_e / (self.acc_count as f64);
         if self.acc_count < 4 {
             let w = (self.acc_count as f64) / 4.0;
@@ -259,14 +252,17 @@ impl AdaptiveKController {
     /// Bayesian-smoothed geometric MLE for per-token acceptance probability `p`.
     #[must_use]
     pub fn estimated_accept_prob(&self) -> f64 {
-        let mut acc_sum = self.cfg.prior_accept_p * self.cfg.prior_weight;
-        let mut trial_sum = self.cfg.prior_weight;
-        for i in 0..self.acc_count {
-            acc_sum += self.acc_ring[i] as f64;
-            trial_sum += self.trial_ring[i] as f64;
-        }
+        let acc: f64 = self.acc_ring[..self.acc_count]
+            .iter()
+            .map(|&v| v as f64)
+            .sum();
+        let trials: f64 = self.trial_ring[..self.acc_count]
+            .iter()
+            .map(|&v| v as f64)
+            .sum();
+        let trial_sum = self.cfg.prior_weight + trials;
         if trial_sum > 0.0 {
-            (acc_sum / trial_sum).clamp(0.0, 1.0)
+            ((self.cfg.prior_accept_p * self.cfg.prior_weight + acc) / trial_sum).clamp(0.0, 1.0)
         } else {
             self.cfg.prior_accept_p
         }
@@ -278,30 +274,22 @@ impl AdaptiveKController {
         let kc = k.clamp(1, Self::MAX_K);
         let anchor_k = self.find_anchor_bucket();
         if anchor_k == 0 {
-            return (self.rls_slope_ms() * ((kc + 1) as f64)).max(0.05);
+            return (self.rls_slope_ms() * (kc + 1) as f64).max(0.05);
         }
-        let t_anchor = self.round_ms[anchor_k].median();
-        (t_anchor + self.rls_slope_ms() * ((kc as f64) - (anchor_k as f64))).max(0.05)
+        (self.round_ms[anchor_k].median() + self.rls_slope_ms() * (kc as f64 - anchor_k as f64))
+            .max(0.05)
     }
 
     /// Median total round time (ms) observed for bucket `k`.
     #[must_use]
     pub fn bucket_median_round_ms(&self, k: usize) -> f64 {
-        if (1..=Self::MAX_K).contains(&k) {
-            self.round_ms[k].median()
-        } else {
-            0.0
-        }
+        bucket_median(&self.round_ms, k)
     }
 
     /// Median verify latency (ms) observed for bucket `k`.
     #[must_use]
     pub fn bucket_median_verify_ms(&self, k: usize) -> f64 {
-        if (1..=Self::MAX_K).contains(&k) {
-            self.verify_ms[k].median()
-        } else {
-            0.0
-        }
+        bucket_median(&self.verify_ms, k)
     }
 
     /// Predicted throughput utility (emitted tokens / ms) for candidate bucket `k`.
@@ -400,13 +388,10 @@ impl AdaptiveKController {
         let pk = planned_k.clamp(1, Self::MAX_K as i32) as usize;
         let vk = verified_k.clamp(1, Self::MAX_K as i32) as usize;
         let acc = accepted.clamp(0, vk as i32) as usize;
-        let trials = (acc + 1).min(vk);
         self.acc_ring[self.acc_head] = acc;
-        self.trial_ring[self.acc_head] = trials;
+        self.trial_ring[self.acc_head] = (acc + 1).min(vk);
         self.acc_head = (self.acc_head + 1) % Self::ACCEPT_WINDOW;
-        if self.acc_count < Self::ACCEPT_WINDOW {
-            self.acc_count += 1;
-        }
+        self.acc_count = (self.acc_count + 1).min(Self::ACCEPT_WINDOW);
 
         if verify_ms > 0.0 && verify_ms.is_finite() && verified_k > 0 {
             self.rls.record((verified_k as usize) + 1, verify_ms);
@@ -419,7 +404,6 @@ impl AdaptiveKController {
             }
             self.last_k = pk;
         }
-
         if self.cooldown > 0 {
             self.cooldown -= 1;
             return;
@@ -427,21 +411,16 @@ impl AdaptiveKController {
         if self.num_buckets <= 1 {
             return;
         }
-
-        let mut best_k = self.cur_k;
-        let mut cur_util = 0.0;
-        let mut best_util = -1.0;
+        let (mut best_k, mut cur_util, mut best_util) = (self.cur_k, 0.0, -1.0);
         for &bk in &self.buckets[..self.num_buckets] {
             let u = self.utility(bk);
             if bk == self.cur_k {
                 cur_util = u;
             }
             if u > best_util {
-                best_util = u;
-                best_k = bk;
+                (best_util, best_k) = (u, bk);
             }
         }
-
         if best_k != self.cur_k && best_util > cur_util * (1.0 + self.cfg.hysteresis) {
             self.cur_k = best_k;
             self.cooldown = self.cfg.cooldown_rounds;
@@ -450,30 +429,30 @@ impl AdaptiveKController {
 
     fn init_buckets(&mut self) {
         self.num_buckets = 0;
-        let mut add_unique = |k: usize| {
+        let mut add = |k: usize| {
             if !self.buckets[..self.num_buckets].contains(&k) && self.num_buckets < Self::MAX_K {
                 self.buckets[self.num_buckets] = k;
                 self.num_buckets += 1;
             }
         };
-
         match self.cfg.mode {
-            AdaptiveKMode::Off => add_unique(self.cfg.base_k),
+            AdaptiveKMode::Off => add(self.cfg.base_k),
             AdaptiveKMode::Streak => {
-                add_unique(self.cfg.base_k);
-                add_unique(self.high_k);
+                add(self.cfg.base_k);
+                add(self.high_k);
             }
             AdaptiveKMode::Calibrated if self.cfg.num_candidate_buckets > 0 => {
-                let n = self.cfg.num_candidate_buckets.min(Self::MAX_K);
-                for i in 0..n {
-                    add_unique(self.cfg.candidate_buckets[i].clamp(self.cfg.min_k, self.cfg.max_k));
+                for &bk in
+                    &self.cfg.candidate_buckets[..self.cfg.num_candidate_buckets.min(Self::MAX_K)]
+                {
+                    add(bk.clamp(self.cfg.min_k, self.cfg.max_k));
                 }
-                add_unique(self.cfg.base_k);
+                add(self.cfg.base_k);
             }
             AdaptiveKMode::Calibrated => {
-                add_unique(self.cfg.min_k);
-                add_unique(self.cfg.base_k);
-                add_unique(self.cfg.max_k);
+                add(self.cfg.min_k);
+                add(self.cfg.base_k);
+                add(self.cfg.max_k);
             }
         }
         self.buckets[..self.num_buckets].sort_unstable();
@@ -483,15 +462,26 @@ impl AdaptiveKController {
         if (1..=Self::MAX_K).contains(&self.last_k) && !self.round_ms[self.last_k].is_empty() {
             return self.last_k;
         }
-        let mut best = 0;
-        let mut best_cnt = 0;
-        for (k, ring) in self.round_ms.iter().enumerate().skip(1).take(Self::MAX_K) {
-            let cnt = ring.count();
-            if cnt > best_cnt {
-                best_cnt = cnt;
-                best = k;
-            }
-        }
-        best
+        (1..=Self::MAX_K)
+            .filter(|&k| !self.round_ms[k].is_empty())
+            .max_by(|&a, &b| {
+                self.round_ms[a]
+                    .count()
+                    .cmp(&self.round_ms[b].count())
+                    .then_with(|| b.cmp(&a))
+            })
+            .unwrap_or(0)
+    }
+}
+
+#[inline]
+fn bucket_median(
+    rings: &[MedianRing<{ AdaptiveKController::TIMING_WINDOW }>; AdaptiveKController::MAX_K + 1],
+    k: usize,
+) -> f64 {
+    if (1..=AdaptiveKController::MAX_K).contains(&k) {
+        rings[k].median()
+    } else {
+        0.0
     }
 }

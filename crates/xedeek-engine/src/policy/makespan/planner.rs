@@ -20,7 +20,7 @@ struct Group {
     gpu_from: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Load {
     cpu_count: usize,
     gpu_count: usize,
@@ -40,6 +40,79 @@ struct PlanContext<'a> {
     bank_bytes: usize,
 }
 
+#[derive(Default)]
+struct WaveState {
+    stage_end: f64,
+    dma_end: f64,
+    gpu_end: f64,
+    stage: f64,
+    dma: f64,
+    gpu: f64,
+    bytes: usize,
+    count: usize,
+    bank: usize,
+}
+
+impl WaveState {
+    fn new(gpu_end: f64, dma_end: f64) -> Self {
+        Self {
+            dma_end,
+            gpu_end,
+            ..Self::default()
+        }
+    }
+
+    fn flush(&mut self, ctx: &PlanContext<'_>, cpu_end: f64, bank_free: &mut [f64]) {
+        self.stage_end = self.stage_end.max(bank_free[self.bank]) + self.stage;
+        let mut start = self.dma_end.max(self.stage_end);
+        if !ctx.p.copy_compute_overlap {
+            start = start.max(self.gpu_end);
+        }
+        let end = start + self.dma;
+        let overlap = |from: f64, until: f64| (end.min(until) - start.max(from)).max(0.0);
+        self.dma_end = end
+            + ctx
+                .p
+                .costs
+                .cpu_dma_overlap
+                .eval(overlap(ctx.ready.cpu, cpu_end))
+            + ctx
+                .p
+                .costs
+                .gpu_dma_overlap
+                .eval(overlap(ctx.ready.gpu, self.gpu_end));
+        self.gpu_end = self.gpu_end.max(self.dma_end) + self.gpu;
+        bank_free[self.bank] = self.gpu_end;
+        self.bank = (self.bank + 1) % bank_free.len();
+        (self.stage, self.dma, self.gpu, self.bytes, self.count) = (0.0, 0.0, 0.0, 0, 0);
+    }
+
+    fn push(
+        &mut self,
+        ctx: &PlanContext<'_>,
+        e: &ExpertWork,
+        g: &Group,
+        cpu_end: f64,
+        bank_free: &mut [f64],
+    ) {
+        if self.count == ctx.p.experts_per_bank || e.packed_bytes > ctx.bank_bytes - self.bytes {
+            self.flush(ctx, cpu_end, bank_free);
+        }
+        self.count += 1;
+        self.bytes += e.packed_bytes;
+        self.stage += g.stage;
+        self.dma += g.dma;
+        self.gpu += g.gpu;
+    }
+
+    fn finish(mut self, ctx: &PlanContext<'_>, cpu_end: f64, bank_free: &mut [f64]) -> f64 {
+        if self.count > 0 {
+            self.flush(ctx, cpu_end, bank_free);
+        }
+        self.gpu_end
+    }
+}
+
 impl HeterogeneousMakespanPlanner {
     /// Computes optimal CPU/GPU [`Placement`] assignments and predicted makespan (us).
     pub fn plan(
@@ -48,13 +121,11 @@ impl HeterogeneousMakespanPlanner {
         ready: BranchReadyUs,
         output: &mut [Placement],
     ) -> Result<f64, PolicyError> {
+        let valid_ready = [ready.cpu, ready.gpu, ready.copy]
+            .into_iter()
+            .all(|v| v.is_finite() && v >= 0.0);
         if output.len() != work.len()
-            || ready.cpu < 0.0
-            || ready.gpu < 0.0
-            || ready.copy < 0.0
-            || !ready.cpu.is_finite()
-            || !ready.gpu.is_finite()
-            || !ready.copy.is_finite()
+            || !valid_ready
             || (p.memory == TopologyMemory::Shared
                 && (!p.costs.shared_bytes_per_us.is_finite() || p.costs.shared_bytes_per_us <= 0.0))
         {
@@ -70,18 +141,13 @@ impl HeterogeneousMakespanPlanner {
             .map_or(0, |cap| p.staging_banks.min(cap));
 
         let mut baseline = Load {
-            cpu_count: 0,
-            gpu_count: 0,
-            stream_count: 0,
-            cpu: 0.0,
-            gpu: 0.0,
-            direct_gpu: 0.0,
-            dma: 0.0,
-            traffic: 0.0,
             first_gpu_access: f64::INFINITY,
+            ..Load::default()
         };
-        let mut groups = Vec::with_capacity(work.len());
-        let mut order = Vec::with_capacity(work.len());
+        let (mut groups, mut order) = (
+            Vec::with_capacity(work.len()),
+            Vec::with_capacity(work.len()),
+        );
 
         for (idx, e) in work.iter().enumerate() {
             if e.routed_tokens < 0 || (e.routed_tokens > 0 && e.packed_bytes == 0) {
@@ -92,9 +158,10 @@ impl HeterogeneousMakespanPlanner {
             let mapped = e.storage == ExpertStorage::MappedHost;
             let streamed = mapped || e.storage == ExpertStorage::PinnedHost;
             let size = (e.packed_bytes as f64) / (StageCalibration::REFERENCE_BYTES as f64);
+            let toks = f64::from(e.routed_tokens);
             let mut g = Group {
-                cpu: p.costs.cpu_kernel.eval(f64::from(e.routed_tokens)) * size,
-                gpu: p.costs.gpu_kernel.eval(f64::from(e.routed_tokens)) * size,
+                cpu: p.costs.cpu_kernel.eval(toks) * size,
+                gpu: p.costs.gpu_kernel.eval(toks) * size,
                 stage: if mapped {
                     p.costs.mmap_stage.eval(size)
                 } else {
@@ -105,11 +172,7 @@ impl HeterogeneousMakespanPlanner {
                 } else {
                     0.0
                 },
-                density: if size > 0.0 {
-                    f64::from(e.routed_tokens) / size
-                } else {
-                    0.0
-                },
+                density: if size > 0.0 { toks / size } else { 0.0 },
                 streamed,
                 gpu_from: usize::MAX,
             };
@@ -136,7 +199,6 @@ impl HeterogeneousMakespanPlanner {
 
         let mut bank_free = vec![0.0f64; banks.min(work.len())];
         let mut best = f64::INFINITY;
-
         let ctx = PlanContext {
             p,
             work,
@@ -159,7 +221,10 @@ impl HeterogeneousMakespanPlanner {
             output,
         );
 
-        if !is_partitioned_direct(&order, &groups) {
+        if order
+            .windows(2)
+            .any(|w| groups[w[0]].streamed && !groups[w[1]].streamed)
+        {
             let mut partitioned: Vec<usize> = order
                 .iter()
                 .copied()
@@ -176,21 +241,8 @@ impl HeterogeneousMakespanPlanner {
                 output,
             );
         }
-
         Ok(best)
     }
-}
-
-fn is_partitioned_direct(order: &[usize], groups: &[Group]) -> bool {
-    let mut seen_streamed = false;
-    for &i in order {
-        if groups[i].streamed {
-            seen_streamed = true;
-        } else if seen_streamed {
-            return false;
-        }
-    }
-    true
 }
 
 fn scan_cuts(
@@ -203,16 +255,14 @@ fn scan_cuts(
     output: &mut [Placement],
 ) {
     let previous_best = *best;
-    let mut best_cut = 0usize;
-    let mut load = baseline;
+    let (mut best_cut, mut load) = (0usize, baseline);
     for (i, &idx) in order.iter().enumerate() {
         groups[idx].gpu_from = i + 1;
     }
     *best = best.min(finish_cut(ctx, 0, &load, groups, bank_free, *best));
 
     for (i, &idx) in order.iter().enumerate() {
-        let e = &ctx.work[idx];
-        let g = &groups[idx];
+        let (e, g) = (&ctx.work[idx], &groups[idx]);
         load.cpu_count -= 1;
         load.gpu_count += 1;
         load.cpu -= g.cpu;
@@ -234,14 +284,13 @@ fn scan_cuts(
         load.first_gpu_access = load.first_gpu_access.min(first);
         let t = finish_cut(ctx, i + 1, &load, groups, bank_free, *best);
         if t < *best {
-            *best = t;
-            best_cut = i + 1;
+            (*best, best_cut) = (t, i + 1);
         }
     }
 
     if *best < previous_best {
-        for (i, g) in groups.iter().enumerate() {
-            output[i] = if g.gpu_from <= best_cut {
+        for (dst, g) in output.iter_mut().zip(groups.iter()) {
+            *dst = if g.gpu_from <= best_cut {
                 Placement::Gpu
             } else {
                 Placement::Cpu
@@ -258,20 +307,18 @@ fn finish_cut(
     bank_free: &mut [f64],
     best: f64,
 ) -> f64 {
-    let p = ctx.p;
-    let work = ctx.work;
-    let ready = ctx.ready;
-    let bank_bytes = ctx.bank_bytes;
+    let (p, ready) = (ctx.p, ctx.ready);
     let cpu_end = if load.cpu_count > 0 {
         ready.cpu + load.cpu
     } else {
         0.0
     };
-    let mut lower = cpu_end.max(if load.gpu_count > 0 {
+    let gpu_lb = if load.gpu_count > 0 {
         ready.gpu + load.gpu
     } else {
         0.0
-    });
+    };
+    let mut lower = cpu_end.max(gpu_lb);
     if p.memory == TopologyMemory::Shared && load.traffic > 0.0 {
         let first = if load.cpu_count > 0 {
             ready.cpu.min(load.first_gpu_access)
@@ -288,80 +335,15 @@ fn finish_cut(
         return lower;
     }
 
-    let mut gpu_end = ready.gpu + load.direct_gpu;
-    let mut dma_end = ready.copy;
-    let mut stage_end = 0.0f64;
-    let (mut wave_stage, mut wave_dma, mut wave_gpu) = (0.0f64, 0.0f64, 0.0f64);
-    let (mut bytes, mut count, mut bank) = (0usize, 0usize, 0usize);
     bank_free.fill(0.0);
-
-    let flush = |stage_end: &mut f64,
-                 dma_end: &mut f64,
-                 gpu_end: &mut f64,
-                 wave_stage: &mut f64,
-                 wave_dma: &mut f64,
-                 wave_gpu: &mut f64,
-                 bytes: &mut usize,
-                 count: &mut usize,
-                 bank: &mut usize,
-                 bank_free: &mut [f64]| {
-        *stage_end = (*stage_end).max(bank_free[*bank]) + *wave_stage;
-        let mut start = (*dma_end).max(*stage_end);
-        if !p.copy_compute_overlap {
-            start = start.max(*gpu_end);
-        }
-        let end = start + *wave_dma;
-        let overlap = |from: f64, until: f64| (end.min(until) - start.max(from)).max(0.0);
-        *dma_end = end
-            + p.costs.cpu_dma_overlap.eval(overlap(ready.cpu, cpu_end))
-            + p.costs.gpu_dma_overlap.eval(overlap(ready.gpu, *gpu_end));
-        *gpu_end = (*gpu_end).max(*dma_end) + *wave_gpu;
-        bank_free[*bank] = *gpu_end;
-        *bank = (*bank + 1) % bank_free.len();
-        *wave_stage = 0.0;
-        *wave_dma = 0.0;
-        *wave_gpu = 0.0;
-        *bytes = 0;
-        *count = 0;
-    };
-
-    for (i, g) in groups.iter().enumerate() {
-        if !g.streamed || g.gpu_from > cut {
-            continue;
-        }
-        if count == p.experts_per_bank || work[i].packed_bytes > bank_bytes - bytes {
-            flush(
-                &mut stage_end,
-                &mut dma_end,
-                &mut gpu_end,
-                &mut wave_stage,
-                &mut wave_dma,
-                &mut wave_gpu,
-                &mut bytes,
-                &mut count,
-                &mut bank,
-                bank_free,
-            );
-        }
-        count += 1;
-        bytes += work[i].packed_bytes;
-        wave_stage += g.stage;
-        wave_dma += g.dma;
-        wave_gpu += g.gpu;
+    let mut wave = WaveState::new(ready.gpu + load.direct_gpu, ready.copy);
+    for (e, g) in ctx
+        .work
+        .iter()
+        .zip(groups)
+        .filter(|(_, g)| g.streamed && g.gpu_from <= cut)
+    {
+        wave.push(ctx, e, g, cpu_end, bank_free);
     }
-    if count > 0 {
-        flush(
-            &mut stage_end,
-            &mut dma_end,
-            &mut gpu_end,
-            &mut wave_stage,
-            &mut wave_dma,
-            &mut wave_gpu,
-            &mut bytes,
-            &mut count,
-            &mut bank,
-            bank_free,
-        );
-    }
-    lower.max(gpu_end)
+    lower.max(wave.finish(ctx, cpu_end, bank_free))
 }

@@ -84,9 +84,7 @@ impl<const N: usize> MedianRing<N> {
         }
         self.buf[self.head] = val;
         self.head = (self.head + 1) % N;
-        if self.count < N {
-            self.count += 1;
-        }
+        self.count = (self.count + 1).min(N);
     }
 
     /// Number of valid samples currently retained (`<= N`).
@@ -152,11 +150,9 @@ impl AdaptiveKConfig {
         let max_k = draft_k.min(block_size.saturating_sub(1)).max(1);
         let mut candidate_buckets = [0usize; 7];
         let mut num_candidate_buckets = 0usize;
-        for bk in [4usize, 5, 7] {
-            if bk <= max_k {
-                candidate_buckets[num_candidate_buckets] = bk;
-                num_candidate_buckets += 1;
-            }
+        for bk in [4usize, 5, 7].into_iter().filter(|&bk| bk <= max_k) {
+            candidate_buckets[num_candidate_buckets] = bk;
+            num_candidate_buckets += 1;
         }
         Self {
             mode,

@@ -70,8 +70,7 @@ impl PleNgramConfig {
     /// Total expected table byte size across all heads and rows.
     #[must_use]
     pub const fn total_table_bytes(&self) -> Option<usize> {
-        let heads = self.total_heads() as usize;
-        let rows = self.num_rows_per_head as usize;
+        let (heads, rows) = (self.total_heads() as usize, self.num_rows_per_head as usize);
         match heads.checked_mul(rows) {
             Some(total_rows) => total_rows.checked_mul(self.row_bytes()),
             None => None,
@@ -80,14 +79,9 @@ impl PleNgramConfig {
 
     /// Validates invariants required by [`PleNgramReader`](super::PleNgramReader).
     pub fn validate(&self) -> Result<usize, PolicyError> {
-        if self.ngram_size < 2
-            || self.ngram_size > 3
+        if !(2..=3).contains(&self.ngram_size)
             || self.heads_per_ngram == 0
-            || self.row_dim == 0
-            || !self.row_dim.is_multiple_of(2)
-            || self.group_size == 0
-            || !self.group_size.is_multiple_of(2)
-            || !self.row_dim.is_multiple_of(self.group_size)
+            || !valid_row_dims(self.row_dim, self.group_size)
             || self.num_rows_per_head == 0
             || self.cache_sets == 0
             || !self.cache_sets.is_power_of_two()
@@ -123,6 +117,33 @@ impl PleCacheStats {
     }
 }
 
+const fn valid_row_dims(row_dim: u32, group_size: u32) -> bool {
+    row_dim > 0
+        && row_dim.is_multiple_of(2)
+        && group_size > 0
+        && group_size.is_multiple_of(2)
+        && row_dim.is_multiple_of(group_size)
+}
+
+fn check_row_slices(
+    row_dim: u32,
+    group_size: u32,
+    float_len: usize,
+    packed_len: usize,
+    dim_err: &'static str,
+    len_err: &'static str,
+) -> Result<(usize, usize, usize), PolicyError> {
+    if !valid_row_dims(row_dim, group_size) {
+        return Err(PolicyError::InvalidArgument(dim_err));
+    }
+    let (dim, gs) = (row_dim as usize, group_size as usize);
+    let num_groups = dim / gs;
+    if float_len < dim || packed_len < dim / 2 + num_groups * 2 {
+        return Err(PolicyError::InvalidArgument(len_err));
+    }
+    Ok((dim, gs, num_groups))
+}
+
 /// Packs one FP32 row into symmetric W4A16 nibbles + FP16 group scales.
 pub fn pack_ple_w4a16_row(
     src: &[f32],
@@ -130,47 +151,26 @@ pub fn pack_ple_w4a16_row(
     row_dim: u32,
     group_size: u32,
 ) -> Result<(), PolicyError> {
-    if row_dim == 0
-        || !row_dim.is_multiple_of(2)
-        || group_size == 0
-        || !group_size.is_multiple_of(2)
-        || !row_dim.is_multiple_of(group_size)
-    {
-        return Err(PolicyError::InvalidArgument(
-            "pack_ple_w4a16_row: invalid row_dim or group_size",
-        ));
-    }
-    let dim = row_dim as usize;
-    let gs = group_size as usize;
-    let num_groups = dim / gs;
-    let needed_dst = dim / 2 + num_groups * 2;
-    if src.len() < dim || dst.len() < needed_dst {
-        return Err(PolicyError::InvalidArgument(
-            "pack_ple_w4a16_row: slice shorter than expected",
-        ));
-    }
+    let (dim, gs, num_groups) = check_row_slices(
+        row_dim,
+        group_size,
+        src.len(),
+        dst.len(),
+        "pack_ple_w4a16_row: invalid row_dim or group_size",
+        "pack_ple_w4a16_row: slice shorter than expected",
+    )?;
     let (nibble_dst, scale_dst) = dst.split_at_mut(dim / 2);
-
     for g in 0..num_groups {
         let grp = &src[g * gs..(g + 1) * gs];
         let max_abs = grp.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-        let scale_f32 = if max_abs > 0.0 { max_abs / 7.0 } else { 0.0 };
-        let scale_h = f16::from_f32(scale_f32);
-        let quant_scale = scale_h.to_f32();
-        let inv_scale = if quant_scale > 0.0 {
-            1.0 / quant_scale
-        } else {
-            0.0
-        };
+        let scale_h = f16::from_f32(if max_abs > 0.0 { max_abs / 7.0 } else { 0.0 });
+        let qs = scale_h.to_f32();
+        let inv = if qs > 0.0 { 1.0 / qs } else { 0.0 };
         scale_dst[g * 2..(g + 1) * 2].copy_from_slice(&scale_h.to_bits().to_le_bytes());
-
         for i in (0..gs).step_by(2) {
-            let q0 = ((grp[i] * inv_scale).round_ties_even() as i32).clamp(-8, 7);
-            let q1 = ((grp[i + 1] * inv_scale).round_ties_even() as i32).clamp(-8, 7);
-            let u0 = (q0 + 8) as u8;
-            let u1 = (q1 + 8) as u8;
-            let byte_idx = usize::midpoint(g * gs, i);
-            nibble_dst[byte_idx] = (u0 & 0x0f) | ((u1 & 0x0f) << 4);
+            let u0 = (((grp[i] * inv).round_ties_even() as i32).clamp(-8, 7) + 8) as u8;
+            let u1 = (((grp[i + 1] * inv).round_ties_even() as i32).clamp(-8, 7) + 8) as u8;
+            nibble_dst[usize::midpoint(g * gs, i)] = (u0 & 0x0f) | ((u1 & 0x0f) << 4);
         }
     }
     Ok(())
@@ -183,37 +183,24 @@ pub fn dequantize_ple_w4a16_row(
     row_dim: u32,
     group_size: u32,
 ) -> Result<(), PolicyError> {
-    if row_dim == 0
-        || !row_dim.is_multiple_of(2)
-        || group_size == 0
-        || !group_size.is_multiple_of(2)
-        || !row_dim.is_multiple_of(group_size)
-    {
-        return Err(PolicyError::InvalidArgument(
-            "dequantize_ple_w4a16_row: invalid row_dim or group_size",
-        ));
-    }
-    let dim = row_dim as usize;
-    let gs = group_size as usize;
-    let num_groups = dim / gs;
-    let needed_src = dim / 2 + num_groups * 2;
-    if src.len() < needed_src || dst.len() < dim {
-        return Err(PolicyError::InvalidArgument(
-            "dequantize_ple_w4a16_row: slice shorter than expected",
-        ));
-    }
+    let (dim, gs, num_groups) = check_row_slices(
+        row_dim,
+        group_size,
+        dst.len(),
+        src.len(),
+        "dequantize_ple_w4a16_row: invalid row_dim or group_size",
+        "dequantize_ple_w4a16_row: slice shorter than expected",
+    )?;
     let (nibble_src, scale_src) = src.split_at(dim / 2);
     for g in 0..num_groups {
-        let scale_bits = u16::from_le_bytes([scale_src[g * 2], scale_src[g * 2 + 1]]);
-        let s = f16::from_bits(scale_bits).to_f32();
+        let s =
+            f16::from_bits(u16::from_le_bytes([scale_src[g * 2], scale_src[g * 2 + 1]])).to_f32();
         let out = &mut dst[g * gs..(g + 1) * gs];
         let byte_base = (g * gs) >> 1;
         for i in (0..gs).step_by(2) {
             let packed = nibble_src[byte_base + (i >> 1)];
-            let q0 = i32::from(packed & 0x0f) - 8;
-            let q1 = i32::from((packed >> 4) & 0x0f) - 8;
-            out[i] = (q0 as f32) * s;
-            out[i + 1] = (q1 as f32) * s;
+            out[i] = (i32::from(packed & 0x0f) - 8) as f32 * s;
+            out[i + 1] = (i32::from((packed >> 4) & 0x0f) - 8) as f32 * s;
         }
     }
     Ok(())
@@ -231,8 +218,7 @@ pub fn ple_grouped_rms_norm(
     if group_dim == 0 {
         return Err(PolicyError::InvalidArgument("group_dim must be > 0"));
     }
-    let ng = num_groups as usize;
-    let gd = group_dim as usize;
+    let (ng, gd) = (num_groups as usize, group_dim as usize);
     let total = ng * gd;
     if gated.len() < total || out.len() < total || norm_weight.is_some_and(|w| w.len() < total) {
         return Err(PolicyError::InvalidArgument(
@@ -241,19 +227,13 @@ pub fn ple_grouped_rms_norm(
     }
     let inv_dim = 1.0 / (gd as f32);
     for g in 0..ng {
-        let x = &gated[g * gd..(g + 1) * gd];
-        let y = &mut out[g * gd..(g + 1) * gd];
+        let range = g * gd..(g + 1) * gd;
+        let x = &gated[range.clone()];
         let sq: f32 = x.iter().map(|&v| v * v).sum();
         let inv_rms = 1.0 / (sq * inv_dim + eps).sqrt();
-        if let Some(w_all) = norm_weight {
-            let w = &w_all[g * gd..(g + 1) * gd];
-            for i in 0..gd {
-                y[i] = x[i] * inv_rms * w[i];
-            }
-        } else {
-            for i in 0..gd {
-                y[i] = x[i] * inv_rms;
-            }
+        let w = norm_weight.map(|all| &all[range.clone()]);
+        for (i, dst) in out[range].iter_mut().enumerate() {
+            *dst = x[i] * inv_rms * w.map_or(1.0, |ws| ws[i]);
         }
     }
     Ok(())

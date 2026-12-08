@@ -3,8 +3,8 @@
 //! `gdn_restore_and_replay_36l`).
 
 use xedeek_l0::{
-    ensure_l0_arg, launch_args, ComputeSink, GdnKernels, HotKernel, KernelCatalog, KernelUnit,
-    L0Result,
+    ensure_l0_arg, launch_args, ComputeSink, GdnKernels, HotKernel, Kernel, KernelCatalog,
+    KernelUnit, L0Result,
 };
 
 const DFLASH2_HEAD_DIM: i32 = 128;
@@ -30,6 +30,25 @@ fn power_of_two_mask(cap: i32) -> i32 {
     }
 }
 
+#[inline]
+fn find_dflash2(
+    catalog: &KernelCatalog,
+    hot: HotKernel,
+    sym: impl FnOnce() -> String,
+) -> L0Result<&Kernel> {
+    catalog.hot_or_find_esimd(Some(hot), KernelUnit::Dflash2, sym)
+}
+
+#[inline]
+fn conv_grid(block_size: i32, hidden: i32, name: &str) -> L0Result<(i32, i32)> {
+    ensure_l0_arg!(
+        (1..=8).contains(&block_size) && hidden >= 256 && (hidden % 256) == 0,
+        "{name} invalid: B={block_size}, hidden={hidden}"
+    );
+    let num_groups = hidden / DFLASH2_CONV_GROUP;
+    Ok((num_groups, num_groups / 16))
+}
+
 /// Appends `m` projected context K/V rows into per-layer circular `k_ctx`/`v_ctx` buffers.
 pub fn dflash2_kv_append<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
@@ -50,11 +69,9 @@ pub fn dflash2_kv_append<S: ComputeSink + ?Sized>(
         m > 0 && n_kv_heads > 0 && kv_ring_cap >= 0,
         "dflash2_kv_append invalid: m={m}, n_kv={n_kv_heads}"
     );
-    let kernel = catalog.hot_or_find_esimd(
-        Some(HotKernel::Dflash2KvAppend),
-        KernelUnit::Dflash2,
-        || "launch_dflash2_kv_appendERN".to_owned(),
-    )?;
+    let kernel = find_dflash2(catalog, HotKernel::Dflash2KvAppend, || {
+        "launch_dflash2_kv_appendERN".to_owned()
+    })?;
     let args = launch_args![
         i32: pos_start, i32: power_of_two_mask(kv_ring_cap), i32: kv_ring_cap,
         i32: n_kv_heads * DFLASH2_HEAD_DIM, i32: n_kv_heads, ptr: kv_in, opt: k_norm,
@@ -79,11 +96,9 @@ pub fn dflash2_rmsnorm_f32_to_f16<S: ComputeSink + ?Sized>(
         "dflash2_rmsnorm_f32_to_f16 invalid: m={m}, hidden={hidden}"
     );
     let (idx, threads, max_chunks) = dflash2_rms_tier(hidden);
-    let kernel = catalog.hot_or_find_esimd(
-        Some(HotKernel::Dflash2RmsnormF32ToF16 { idx }),
-        KernelUnit::Dflash2,
-        || format!("launch_dflash2_rmsnorm_f32_to_f16_fastILi{threads}ELi{max_chunks}EE"),
-    )?;
+    let kernel = find_dflash2(catalog, HotKernel::Dflash2RmsnormF32ToF16 { idx }, || {
+        format!("launch_dflash2_rmsnorm_f32_to_f16_fastILi{threads}ELi{max_chunks}EE")
+    })?;
     let args = launch_args![
         ptr: x_f32, i32: hidden, ptr: out_f16, i32: hidden / 64, ptr: weight,
         f32: 1.0 / (hidden as f32), f32: eps,
@@ -104,19 +119,13 @@ pub fn dflash2_fused_conv_proj_prep<S: ComputeSink + ?Sized>(
     block_size: i32,
     hidden: i32,
 ) -> L0Result<()> {
-    ensure_l0_arg!(
-        (1..=8).contains(&block_size) && hidden >= 256 && (hidden % 256) == 0,
-        "dflash2_fused_conv_proj_prep invalid: B={block_size}, hidden={hidden}"
-    );
-    let kernel = catalog.hot_or_find_esimd(
-        Some(HotKernel::Dflash2FusedConvProjPrep {
-            b_idx: (block_size - 1) as usize,
-        }),
-        KernelUnit::Dflash2,
-        || format!("launch_dflash2_fused_conv_proj_prep_implILi{block_size}EE"),
-    )?;
-    let num_groups = hidden / DFLASH2_CONV_GROUP;
-    let ng_tiles = num_groups / 16;
+    let (num_groups, ng_tiles) = conv_grid(block_size, hidden, "dflash2_fused_conv_proj_prep")?;
+    let hot = HotKernel::Dflash2FusedConvProjPrep {
+        b_idx: (block_size - 1) as usize,
+    };
+    let kernel = find_dflash2(catalog, hot, || {
+        format!("launch_dflash2_fused_conv_proj_prep_implILi{block_size}EE")
+    })?;
     let args = launch_args![
         i32: ng_tiles, i32: hidden, i32: hidden / 128, ptr: conv_proj_w, ptr: norm_x,
         ptr: conv_proj_s, i32: num_groups, ptr: out_delta_kernels, ptr: conv_base, ptr: out_conv_f16,
@@ -176,19 +185,13 @@ pub fn dflash2_fused_rmsnorm_conv_prep<S: ComputeSink + ?Sized>(
             hidden,
         );
     }
-    ensure_l0_arg!(
-        (1..=8).contains(&block_size) && hidden >= 256 && (hidden % 256) == 0,
-        "dflash2_fused_rmsnorm_conv_prep invalid: B={block_size}, hidden={hidden}"
-    );
-    let kernel = catalog.hot_or_find_esimd(
-        Some(HotKernel::Dflash2FusedRmsnormConvPrep {
-            b_idx: (block_size - 1) as usize,
-        }),
-        KernelUnit::Dflash2,
-        || format!("launch_dflash2_fused_rmsnorm_conv_prep_implILi{block_size}EE"),
-    )?;
-    let num_groups = hidden / DFLASH2_CONV_GROUP;
-    let ng_tiles = num_groups / 16;
+    let (num_groups, ng_tiles) = conv_grid(block_size, hidden, "dflash2_fused_rmsnorm_conv_prep")?;
+    let hot = HotKernel::Dflash2FusedRmsnormConvPrep {
+        b_idx: (block_size - 1) as usize,
+    };
+    let kernel = find_dflash2(catalog, hot, || {
+        format!("launch_dflash2_fused_rmsnorm_conv_prep_implILi{block_size}EE")
+    })?;
     let args = launch_args![
         i32: ng_tiles, i32: hidden, i32: hidden / 64, ptr: residual_f32, f32: 1.0 / (hidden as f32),
         f32: eps, i32: hidden / 128, ptr: cpw, ptr: norm_w, ptr: cps, i32: num_groups,
@@ -225,11 +228,9 @@ pub fn dflash2_fused_qkv_bidir_attn_dev<S: ComputeSink + ?Sized>(
             && (n_heads % n_kv_heads) == 0,
         "dflash2_fused_qkv_bidir_attn_dev invalid: B={block_size}"
     );
-    let kernel = catalog.hot_or_find_esimd(
-        Some(HotKernel::Dflash2FusedQkvBidirAttnDev),
-        KernelUnit::Dflash2,
-        || "launch_dflash2_fused_qkv_bidir_attn_devERN".to_owned(),
-    )?;
+    let kernel = find_dflash2(catalog, HotKernel::Dflash2FusedQkvBidirAttnDev, || {
+        "launch_dflash2_fused_qkv_bidir_attn_devERN".to_owned()
+    })?;
     let (q_dim, kv_dim) = (n_heads * DFLASH2_HEAD_DIM, n_kv_heads * DFLASH2_HEAD_DIM);
     let eff_window = if kv_ring_cap > 0 && (sliding_window <= 0 || sliding_window >= kv_ring_cap) {
         kv_ring_cap
@@ -273,16 +274,13 @@ pub fn dflash2_fused_conv_finish_rmsnorm<S: ComputeSink + ?Sized>(
     };
     let (idx, threads, max_chunks) = dflash2_rms_tier(hidden);
     let has_conv = base_kernel_finish.is_some() && delta_kernels.is_some();
-    let kernel = catalog.hot_or_find_esimd(
-        Some(HotKernel::Dflash2FusedConvFinishRmsnorm { idx, has_conv }),
-        KernelUnit::Dflash2,
-        || {
-            format!(
-                "launch_dflash2_fused_conv_finish_rmsnorm_fastILi{threads}ELi{max_chunks}ELb{}EE",
-                usize::from(has_conv)
-            )
-        },
-    )?;
+    let hot = HotKernel::Dflash2FusedConvFinishRmsnorm { idx, has_conv };
+    let kernel = find_dflash2(catalog, hot, || {
+        format!(
+            "launch_dflash2_fused_conv_finish_rmsnorm_fastILi{threads}ELi{max_chunks}ELb{}EE",
+            usize::from(has_conv)
+        )
+    })?;
     let args = launch_args![
         i32: hidden,
         if has_conv => { i32: hidden / DFLASH2_CONV_GROUP },
@@ -316,24 +314,15 @@ pub fn dflash2_topk_candidates<S: ComputeSink + ?Sized>(
     } else {
         "launch_dflash2_topk_candidatesERN"
     };
-    let stage1 = catalog.hot_or_find(
-        Some(HotKernel::Dflash2TopkCandidatesStage1 { is_f16 }),
-        KernelUnit::Dflash2,
-        |k| {
+    let find_stage = |hot, is_stage2| {
+        catalog.hot_or_find(Some(hot), KernelUnit::Dflash2, |k| {
             k.execution_env().simd_size == 1
                 && k.name().contains(fn_pat)
-                && !k.name().ends_with("0_")
-        },
-    )?;
-    let stage2 = catalog.hot_or_find(
-        Some(HotKernel::Dflash2TopkCandidatesStage2 { is_f16 }),
-        KernelUnit::Dflash2,
-        |k| {
-            k.execution_env().simd_size == 1
-                && k.name().contains(fn_pat)
-                && k.name().ends_with("0_")
-        },
-    )?;
+                && (k.name().ends_with("0_") == is_stage2)
+        })
+    };
+    let stage1 = find_stage(HotKernel::Dflash2TopkCandidatesStage1 { is_f16 }, false)?;
+    let stage2 = find_stage(HotKernel::Dflash2TopkCandidatesStage2 { is_f16 }, true)?;
     let args1 = launch_args![ptr: logits, i32: vocab, ptr: scratch_vals, ptr: scratch_ids];
     sink.exec_2d(
         stage1,
@@ -360,11 +349,9 @@ pub fn dflash2_selector_gates<S: ComputeSink + ?Sized>(
         (1..=16).contains(&steps) && rank > 0 && hidden >= 64 && (hidden % 64) == 0,
         "dflash2_selector_gates invalid: steps={steps}, rank={rank}"
     );
-    let kernel = catalog.hot_or_find_esimd(
-        Some(HotKernel::Dflash2SelectorGates),
-        KernelUnit::Dflash2,
-        || "launch_dflash2_selector_gatesERN".to_owned(),
-    )?;
+    let kernel = find_dflash2(catalog, HotKernel::Dflash2SelectorGates, || {
+        "launch_dflash2_selector_gatesERN".to_owned()
+    })?;
     let args = launch_args![i32: rank, ptr: h_proj, i32: hidden, i32: steps, ptr: final_hidden, ptr: out_gates];
     sink.exec_1d(kernel, 16, ((rank + 15) / 16) as u32, &args)
 }

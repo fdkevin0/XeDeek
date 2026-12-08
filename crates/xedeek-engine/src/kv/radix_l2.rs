@@ -1,8 +1,7 @@
 //! Pure-Rust Radix Prefix Tree and index-based LRU slab allocator for Host L2 KV pages.
 //!
-//! Eliminates legacy `std::list` node allocations and duplicate 264-byte keys by
-//! storing each [`PrefixBlockKey`] once in a fixed slab and chaining LRU links and
-//! an open-addressed hash table via `usize`/`u32` slot indices.
+//! Stores each [`PrefixBlockKey`] once in a fixed slab (`slot_idx == l2_page_id`) and chains
+//! LRU links and an open-addressed hash table via `usize`/`u32` slot indices.
 
 use crate::kv::error::KvError;
 
@@ -23,7 +22,6 @@ pub struct PrefixBlockKey {
 
 impl PrefixBlockKey {
     /// Creates a new block key from `parent_hash` and an exact 64-token array.
-    #[must_use]
     pub const fn new(parent_hash: u64, tokens: [i32; KV_PAGE_TOKENS]) -> Self {
         Self {
             parent_hash,
@@ -32,8 +30,6 @@ impl PrefixBlockKey {
     }
 
     /// SplitMix64 mixing function matching the legacy C++ `PrefixBlockKeyHash::mix64`.
-    #[inline]
-    #[must_use]
     pub const fn mix64(mut x: u64) -> u64 {
         x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
         x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -42,13 +38,11 @@ impl PrefixBlockKey {
     }
 
     /// Computes the deterministic 64-bit chained block hash for this key.
-    #[must_use]
     pub fn hash64(&self) -> u64 {
-        let mut h = Self::mix64(self.parent_hash ^ 0x243f_6a88_85a3_08d3);
-        for &tok in &self.tokens {
-            h = Self::mix64(h ^ u64::from(tok as u32));
-        }
-        h
+        let init = Self::mix64(self.parent_hash ^ 0x243f_6a88_85a3_08d3);
+        self.tokens
+            .iter()
+            .fold(init, |h, &t| Self::mix64(h ^ u64::from(t as u32)))
     }
 }
 
@@ -77,18 +71,23 @@ pub struct InsertResult {
 #[derive(Clone, Copy, Debug)]
 struct Slot {
     key: PrefixBlockKey,
-    l2_page_id: usize,
     self_hash: u64,
     pin_count: u32,
     prev: usize,
     next: usize,
-    occupied: bool,
+}
+
+impl Slot {
+    const EMPTY: Self = Self {
+        key: PrefixBlockKey::new(0, [0; KV_PAGE_TOKENS]),
+        self_hash: 0,
+        pin_count: 0,
+        prev: NONE,
+        next: NONE,
+    };
 }
 
 /// Pure in-memory Radix Prefix Tree + index-based LRU slab allocator for Host L2 KV.
-///
-/// Each [`PrefixBlockKey`] is stored exactly once in the pre-allocated slab; the hash
-/// bucket array and intrusive doubly-linked LRU list store only slot indices.
 ///
 /// # Example
 ///
@@ -107,218 +106,154 @@ struct Slot {
 /// ```
 #[derive(Debug)]
 pub struct RadixPrefixIndex {
-    max_pages: usize,
-    free_pages: Vec<usize>,
-    free_slots: Vec<usize>,
     slots: Vec<Slot>,
-    /// Open-addressed hash table storing `slot_idx as u32` (`BUCKET_EMPTY` if vacant).
     buckets: Vec<u32>,
+    next_free: usize,
     head: usize,
     tail: usize,
-    cached_count: usize,
 }
 
 impl RadixPrefixIndex {
     /// Creates an index managing `max_l2_pages` host L2 KV pages.
     pub fn new(max_l2_pages: usize) -> Result<Self, KvError> {
-        if max_l2_pages == 0 || max_l2_pages > (u32::MAX as usize) {
-            return Err(KvError::RadixInvalidCapacity(max_l2_pages));
-        }
-        let Some(bucket_cap) = max_l2_pages
-            .checked_mul(2)
-            .and_then(usize::checked_next_power_of_two)
+        let bucket_cap = (max_l2_pages > 0 && u32::try_from(max_l2_pages).is_ok())
+            .then(|| max_l2_pages.checked_mul(2)?.checked_next_power_of_two())
+            .flatten()
             .map(|c| c.max(8))
-        else {
-            return Err(KvError::RadixInvalidCapacity(max_l2_pages));
-        };
-        let empty_key = PrefixBlockKey::new(0, [0; KV_PAGE_TOKENS]);
-        let slots = vec![
-            Slot {
-                key: empty_key,
-                l2_page_id: 0,
-                self_hash: 0,
-                pin_count: 0,
-                prev: NONE,
-                next: NONE,
-                occupied: false,
-            };
-            max_l2_pages
-        ];
-        // Reverse order matches C++ stack pop order (page 0 allocated first).
-        let free_pages: Vec<usize> = (0..max_l2_pages).rev().collect();
-        let free_slots: Vec<usize> = (0..max_l2_pages).rev().collect();
-
+            .ok_or(KvError::RadixInvalidCapacity(max_l2_pages))?;
         Ok(Self {
-            max_pages: max_l2_pages,
-            free_pages,
-            free_slots,
-            slots,
+            slots: vec![Slot::EMPTY; max_l2_pages],
             buckets: vec![BUCKET_EMPTY; bucket_cap],
+            next_free: 0,
             head: NONE,
             tail: NONE,
-            cached_count: 0,
         })
     }
 
     /// Total L2 page capacity.
-    #[must_use]
-    pub const fn capacity(&self) -> usize {
-        self.max_pages
+    pub fn capacity(&self) -> usize {
+        self.slots.len()
     }
-
     /// Number of currently cached 64-token blocks.
-    #[must_use]
     pub const fn cached_blocks(&self) -> usize {
-        self.cached_count
+        self.next_free
     }
-
     /// Number of unallocated L2 pages remaining.
-    #[must_use]
     pub fn free_blocks(&self) -> usize {
-        self.free_pages.len()
+        self.slots.len() - self.next_free
     }
 
-    /// Finds the longest contiguous prefix of 64-token blocks present in L2.
-    ///
-    /// Any trailing `< 64` tokens are ignored. Matched blocks are promoted to MRU.
+    /// Finds the longest contiguous prefix of 64-token blocks present in L2, promoting hits to MRU.
     pub fn match_prefix(&mut self, token_ids: &[i32]) -> RadixMatchResult {
         let mut res = RadixMatchResult::default();
-        let mut parent_h = 0u64;
-
         for &tokens in token_ids.as_chunks::<KV_PAGE_TOKENS>().0 {
-            let key = PrefixBlockKey::new(parent_h, tokens);
-            let Some(slot_idx) = self.find_slot(&key) else {
+            let Some(i) = self.find_slot(&PrefixBlockKey::new(res.last_hash, tokens)) else {
                 break;
             };
-            self.touch_lru(slot_idx);
-            let slot = &self.slots[slot_idx];
-            res.l2_page_ids.push(slot.l2_page_id);
+            self.touch_lru(i);
+            res.l2_page_ids.push(i);
             res.matched_blocks += 1;
-            parent_h = slot.self_hash;
-            res.last_hash = parent_h;
+            res.last_hash = self.slots[i].self_hash;
         }
         res
     }
 
-    /// Inserts or looks up a full 64-token block under `parent_hash`.
-    ///
-    /// Promotes existing hits to MRU. If the pool is full, evicts the least-recently-used
-    /// unpinned block; returns [`KvError::RadixAllPagesPinned`] if every page is pinned.
+    /// Inserts or looks up a 64-token block under `parent_hash`, evicting LRU unpinned pages when full.
     pub fn insert_block(
         &mut self,
         parent_hash: u64,
         block_tokens: &[i32; KV_PAGE_TOKENS],
     ) -> Result<InsertResult, KvError> {
         let key = PrefixBlockKey::new(parent_hash, *block_tokens);
-        if let Some(slot_idx) = self.find_slot(&key) {
-            self.touch_lru(slot_idx);
-            let slot = &self.slots[slot_idx];
+        if let Some(i) = self.find_slot(&key) {
+            self.touch_lru(i);
+            let self_hash = self.slots[i].self_hash;
             return Ok(InsertResult {
-                l2_page_id: slot.l2_page_id,
-                self_hash: slot.self_hash,
+                l2_page_id: i,
+                self_hash,
                 inserted_new: false,
             });
         }
-
-        let (slot_idx, page_id) = if let Some(page_id) = self.free_pages.pop() {
-            let slot_idx = self
-                .free_slots
-                .pop()
-                .expect("free_slots matches free_pages invariant");
-            (slot_idx, page_id)
+        let i = if self.next_free < self.slots.len() {
+            self.next_free += 1;
+            self.next_free - 1
         } else {
             self.evict_one_lru()?
         };
-
         let self_hash = key.hash64();
-        self.slots[slot_idx] = Slot {
+        self.slots[i] = Slot {
             key,
-            l2_page_id: page_id,
             self_hash,
-            pin_count: 0,
-            prev: NONE,
-            next: NONE,
-            occupied: true,
+            ..Slot::EMPTY
         };
-        self.link_front(slot_idx);
-        self.bucket_insert(slot_idx, self_hash);
-        self.cached_count += 1;
-
+        self.link_front(i);
+        self.bucket_insert(i, self_hash);
         Ok(InsertResult {
-            l2_page_id: page_id,
+            l2_page_id: i,
             self_hash,
             inserted_new: true,
         })
     }
 
-    /// Increments the pin count for `key`, preventing LRU eviction. Returns `true` if found.
-    pub fn pin(&mut self, key: &PrefixBlockKey) -> bool {
-        if let Some(slot_idx) = self.find_slot(key) {
-            self.slots[slot_idx].pin_count = self.slots[slot_idx].pin_count.saturating_add(1);
-            true
+    fn adjust_pin(&mut self, key: &PrefixBlockKey, up: bool) -> bool {
+        let Some(i) = self.find_slot(key) else {
+            return false;
+        };
+        let p = &mut self.slots[i].pin_count;
+        *p = if up {
+            p.saturating_add(1)
         } else {
-            false
-        }
+            p.saturating_sub(1)
+        };
+        true
     }
 
+    /// Increments the pin count for `key`, preventing LRU eviction. Returns `true` if found.
+    pub fn pin(&mut self, key: &PrefixBlockKey) -> bool {
+        self.adjust_pin(key, true)
+    }
     /// Decrements the pin count for `key`. Returns `true` if found.
     pub fn unpin(&mut self, key: &PrefixBlockKey) -> bool {
-        if let Some(slot_idx) = self.find_slot(key) {
-            self.slots[slot_idx].pin_count = self.slots[slot_idx].pin_count.saturating_sub(1);
-            true
-        } else {
-            false
-        }
+        self.adjust_pin(key, false)
     }
 
     fn find_slot(&self, key: &PrefixBlockKey) -> Option<usize> {
-        let mask = self.buckets.len() - 1;
-        let h = key.hash64();
+        let (mask, h) = (self.buckets.len() - 1, key.hash64());
         let mut pos = (h as usize) & mask;
-        loop {
-            let entry = self.buckets[pos];
-            if entry == BUCKET_EMPTY {
-                return None;
-            }
-            let slot_idx = entry as usize;
-            let slot = &self.slots[slot_idx];
-            if slot.occupied && slot.self_hash == h && slot.key == *key {
-                return Some(slot_idx);
+        while self.buckets[pos] != BUCKET_EMPTY {
+            let i = self.buckets[pos] as usize;
+            if self.slots[i].self_hash == h && self.slots[i].key == *key {
+                return Some(i);
             }
             pos = (pos + 1) & mask;
         }
+        None
     }
 
-    fn bucket_insert(&mut self, slot_idx: usize, self_hash: u64) {
-        let slot_u32 = u32::try_from(slot_idx).expect("slot_idx fits in u32");
+    fn bucket_insert(&mut self, i: usize, h: u64) {
         let mask = self.buckets.len() - 1;
-        let mut pos = (self_hash as usize) & mask;
+        let mut pos = (h as usize) & mask;
         while self.buckets[pos] != BUCKET_EMPTY {
             pos = (pos + 1) & mask;
         }
-        self.buckets[pos] = slot_u32;
+        self.buckets[pos] = i as u32;
     }
 
-    fn bucket_remove(&mut self, slot_idx: usize, self_hash: u64) {
-        let slot_u32 = u32::try_from(slot_idx).expect("slot_idx fits in u32");
-        let mask = self.buckets.len() - 1;
-        let mut pos = (self_hash as usize) & mask;
-        while self.buckets[pos] != slot_u32 {
+    fn bucket_remove(&mut self, i: usize, h: u64) {
+        let (target, mask) = (i as u32, self.buckets.len() - 1);
+        let mut pos = (h as usize) & mask;
+        while self.buckets[pos] != target {
             debug_assert_ne!(self.buckets[pos], BUCKET_EMPTY);
             pos = (pos + 1) & mask;
         }
-
         // Backward-shift deletion avoids tombstones across arbitrary insert/evict churn.
         self.buckets[pos] = BUCKET_EMPTY;
         let mut probe = (pos + 1) & mask;
         while self.buckets[probe] != BUCKET_EMPTY {
-            let candidate_entry = self.buckets[probe];
-            let candidate_slot = candidate_entry as usize;
-            let ideal = (self.slots[candidate_slot].self_hash as usize) & mask;
-            let dist_to_probe = probe.wrapping_sub(ideal) & mask;
-            let dist_to_gap = probe.wrapping_sub(pos) & mask;
-            if dist_to_probe >= dist_to_gap {
-                self.buckets[pos] = candidate_entry;
+            let entry = self.buckets[probe];
+            let ideal = (self.slots[entry as usize].self_hash as usize) & mask;
+            if (probe.wrapping_sub(ideal) & mask) >= (probe.wrapping_sub(pos) & mask) {
+                self.buckets[pos] = entry;
                 self.buckets[probe] = BUCKET_EMPTY;
                 pos = probe;
             }
@@ -326,9 +261,8 @@ impl RadixPrefixIndex {
         }
     }
 
-    fn unlink(&mut self, slot_idx: usize) {
-        let prev = self.slots[slot_idx].prev;
-        let next = self.slots[slot_idx].next;
+    fn unlink(&mut self, i: usize) {
+        let (prev, next) = (self.slots[i].prev, self.slots[i].next);
         if prev == NONE {
             self.head = next;
         } else {
@@ -339,40 +273,36 @@ impl RadixPrefixIndex {
         } else {
             self.slots[next].prev = prev;
         }
-        self.slots[slot_idx].prev = NONE;
-        self.slots[slot_idx].next = NONE;
+        self.slots[i].prev = NONE;
+        self.slots[i].next = NONE;
     }
 
-    fn link_front(&mut self, slot_idx: usize) {
-        self.slots[slot_idx].prev = NONE;
-        self.slots[slot_idx].next = self.head;
+    fn link_front(&mut self, i: usize) {
+        self.slots[i].prev = NONE;
+        self.slots[i].next = self.head;
         if self.head == NONE {
-            self.tail = slot_idx;
+            self.tail = i;
         } else {
-            self.slots[self.head].prev = slot_idx;
+            self.slots[self.head].prev = i;
         }
-        self.head = slot_idx;
+        self.head = i;
     }
 
-    fn touch_lru(&mut self, slot_idx: usize) {
-        if self.head == slot_idx {
-            return;
+    fn touch_lru(&mut self, i: usize) {
+        if self.head != i {
+            self.unlink(i);
+            self.link_front(i);
         }
-        self.unlink(slot_idx);
-        self.link_front(slot_idx);
     }
 
-    fn evict_one_lru(&mut self) -> Result<(usize, usize), KvError> {
+    fn evict_one_lru(&mut self) -> Result<usize, KvError> {
         let mut cur = self.tail;
         while cur != NONE {
             if self.slots[cur].pin_count == 0 {
-                let page_id = self.slots[cur].l2_page_id;
                 let hash = self.slots[cur].self_hash;
                 self.unlink(cur);
                 self.bucket_remove(cur, hash);
-                self.slots[cur].occupied = false;
-                self.cached_count -= 1;
-                return Ok((cur, page_id));
+                return Ok(cur);
             }
             cur = self.slots[cur].prev;
         }

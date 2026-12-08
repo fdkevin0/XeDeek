@@ -27,22 +27,27 @@ pub const COLD_START_DEEP_ROUND_SWAPS: u32 = 8;
 /// Global per-round EPLB swap burst cap when recent decode hit rate is in `[55%, 65%)`.
 pub const COLD_START_WARM_ROUND_SWAPS: u32 = 4;
 
+const fn cmin(a: usize, b: usize) -> usize {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+const fn cmax(a: usize, b: usize) -> usize {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
 /// Computes the adaptive per-layer prompt hot-fill swap cap
 /// `min(lcap / 2, (prompt_tokens / 128).max(8))`, bounded by `lcap`.
 #[must_use]
 pub const fn adaptive_prompt_fill_swaps(lcap: usize, prompt_tokens: usize) -> usize {
-    let by_prompt = prompt_tokens / 128;
-    let desired = if by_prompt > MIN_PROMPT_FILL_SWAPS {
-        by_prompt
-    } else {
-        MIN_PROMPT_FILL_SWAPS
-    };
-    let half_cap = lcap / 2;
-    if desired < half_cap {
-        desired
-    } else {
-        half_cap
-    }
+    cmin(lcap / 2, cmax(prompt_tokens / 128, MIN_PROMPT_FILL_SWAPS))
 }
 
 /// Computes the per-layer prompt hot-fill swap budget, expanding up to `min(lcap / 2, 24)`
@@ -57,17 +62,7 @@ pub const fn prompt_fill_swap_budget(
     if !is_cold_start {
         return base;
     }
-    let half_cap = lcap / 2;
-    let cold_target = if COLD_START_PROMPT_FILL_MIN_SWAPS < half_cap {
-        COLD_START_PROMPT_FILL_MIN_SWAPS
-    } else {
-        half_cap
-    };
-    if base > cold_target {
-        base
-    } else {
-        cold_target
-    }
+    cmax(base, cmin(lcap / 2, COLD_START_PROMPT_FILL_MIN_SWAPS))
 }
 
 /// Configuration for [`ExpertResidencyTracker`](crate::policy::residency::ExpertResidencyTracker).
@@ -130,12 +125,14 @@ impl ExpertResidencyConfig {
                 "invalid ExpertResidencyConfig",
             ));
         }
-        for &cap in &self.per_layer_hot_capacity {
-            if cap > self.num_experts {
-                return Err(PolicyError::InvalidArgument(
-                    "per_layer_hot_capacity > num_experts",
-                ));
-            }
+        if self
+            .per_layer_hot_capacity
+            .iter()
+            .any(|&cap| cap > self.num_experts)
+        {
+            return Err(PolicyError::InvalidArgument(
+                "per_layer_hot_capacity > num_experts",
+            ));
         }
         Ok(())
     }
@@ -189,14 +186,10 @@ impl LayerResidencyStats {
     /// Overall VRAM hit rate in `[0.0, 1.0]`.
     #[must_use]
     pub fn hit_rate(&self) -> f64 {
-        ratio(self.vram_hits, self.total_routed)
-    }
-}
-
-fn ratio(num: u64, den: u64) -> f64 {
-    if den > 0 {
-        (num as f64) / (den as f64)
-    } else {
-        0.0
+        if self.total_routed > 0 {
+            (self.vram_hits as f64) / (self.total_routed as f64)
+        } else {
+            0.0
+        }
     }
 }

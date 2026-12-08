@@ -47,21 +47,15 @@ impl<const N: usize> NgramRingIndex<N> {
     }
 
     pub(crate) fn push(&mut self, tok: i32) {
-        let idx = (self.count as usize) & NGRAM_RING_MASK;
-        self.hist[idx] = tok;
+        self.hist[(self.count as usize) & NGRAM_RING_MASK] = tok;
         self.count = self.count.wrapping_add(1);
-
         if self.count >= N as u32 {
-            let mut key = [0i32; N];
-            for (offset, dst) in key.iter_mut().enumerate() {
-                *dst = self.at(self.count - (N as u32) + (offset as u32));
-            }
+            let key: [i32; N] = core::array::from_fn(|i| self.at(self.count - N as u32 + i as u32));
             let h = hash_ngram(key);
             let slot = (h as usize) & NGRAM_RING_MASK;
             if self.table_gen[slot] == self.gen_id && self.table_hash[slot] == h {
-                let pos = &mut self.table_pos[slot];
-                pos.rotate_right(1);
-                pos[0] = self.count;
+                self.table_pos[slot].rotate_right(1);
+                self.table_pos[slot][0] = self.count;
             } else {
                 self.table_hash[slot] = h;
                 self.table_pos[slot] = [self.count, 0, 0, 0];
@@ -87,11 +81,52 @@ impl<const N: usize> NgramRingIndex<N> {
     pub(crate) fn lookup_candidates(&self, key: [i32; N]) -> Option<&[u32; NGRAM_WAYS]> {
         let h = hash_ngram(key);
         let slot = (h as usize) & NGRAM_RING_MASK;
-        if self.table_gen[slot] == self.gen_id && self.table_hash[slot] == h {
-            Some(&self.table_pos[slot])
-        } else {
-            None
+        (self.table_gen[slot] == self.gen_id && self.table_hash[slot] == h)
+            .then_some(&self.table_pos[slot])
+    }
+
+    #[must_use]
+    pub(crate) fn best_suffix_match(
+        &self,
+        key: [i32; N],
+        min_ml: u32,
+        max_check: u32,
+        cand_end: u32,
+        min_avail: usize,
+        total_len: u32,
+        seq_at: impl Fn(u32) -> i32,
+    ) -> Option<u32> {
+        let win_lo = self.count.saturating_sub(NGRAM_RING_CAP as u32);
+        let (mut best_cand, mut best_ml) = (0u32, 0u32);
+        for &cand in self.lookup_candidates(key)? {
+            if cand == 0
+                || cand >= cand_end
+                || cand < min_ml
+                || cand - min_ml < win_lo
+                || ((cand_end - cand) as usize) < min_avail
+            {
+                continue;
+            }
+            let cap = max_check.min(cand - win_lo);
+            let mut ml = 0u32;
+            while ml < cap && self.at(cand - 1 - ml) == seq_at(total_len - 1 - ml) {
+                ml += 1;
+            }
+            if ml >= min_ml && ml > best_ml {
+                (best_ml, best_cand) = (ml, cand);
+                if ml >= max_check {
+                    break;
+                }
+            }
         }
+        (best_cand != 0).then_some(best_cand)
+    }
+
+    pub(crate) fn copy_from(&self, start: u32, out: &mut [i32]) -> usize {
+        for (j, dst) in out.iter_mut().enumerate() {
+            *dst = self.at(start + j as u32);
+        }
+        out.len()
     }
 }
 

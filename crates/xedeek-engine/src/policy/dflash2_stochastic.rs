@@ -32,22 +32,22 @@ impl DraftDistribution {
     /// Constructs a degenerate point-mass distribution placing probability `1.0` on `token_id`.
     #[must_use]
     pub fn point_mass(token_id: i32) -> Self {
-        let mut d = Self::default();
+        let mut d = Self {
+            count: 1,
+            ..Self::default()
+        };
         d.ids[0] = token_id;
         d.probs[0] = 1.0;
-        d.count = 1;
         d
     }
 
     /// Returns the stored probability for `token_id`, or `0.0` if absent.
     #[must_use]
     pub fn prob_of(&self, token_id: i32) -> f64 {
-        for i in 0..self.count.min(Self::MAX_ENTRIES) {
-            if self.ids[i] == token_id {
-                return self.probs[i];
-            }
-        }
-        0.0
+        self.ids[..self.count.min(Self::MAX_ENTRIES)]
+            .iter()
+            .position(|&id| id == token_id)
+            .map_or(0.0, |i| self.probs[i])
     }
 }
 
@@ -85,13 +85,12 @@ pub fn dflash2_survival_cutoff(
     }
     let slope = raw_slope.min(MAX_SURVIVAL_SLOPE_MS);
     let intercept =
-        controller.bucket_median_verify_ms(observed_k) - slope * ((observed_k + 1) as f64);
+        controller.bucket_median_verify_ms(observed_k) - slope * (observed_k + 1) as f64;
     if !intercept.is_finite() || intercept <= 0.0 {
         return draft_conf;
     }
-    let rate =
-        controller.expected_emitted(observed_k) / controller.bucket_median_round_ms(observed_k);
-    let cutoff = slope * rate;
+    let cutoff = slope * controller.expected_emitted(observed_k)
+        / controller.bucket_median_round_ms(observed_k);
     if !cutoff.is_finite() {
         return draft_conf;
     }
@@ -107,12 +106,10 @@ pub fn dflash2_survival_cutoff(
 #[must_use]
 pub fn topk_token_unary_prob(unary_scores: &[f32], cand_ids: &[i32], token_id: i32) -> f32 {
     let n = unary_scores.len().min(cand_ids.len());
-    for (j, &id) in cand_ids.iter().enumerate().take(n) {
-        if id == token_id {
-            return topk_softmax_prob(&unary_scores[..n], j);
-        }
-    }
-    0.0
+    cand_ids[..n]
+        .iter()
+        .position(|&id| id == token_id)
+        .map_or(0.0, |j| topk_softmax_prob(&unary_scores[..n], j))
 }
 
 /// Pre-sampling step-`t` distribution concentration `E_{X_t ~ q_t}[u_prob(X_t)]`.
@@ -129,34 +126,31 @@ pub fn dflash2_step_concentration(
     if n == 0 || step_dist.count == 0 {
         return 0.0;
     }
-    let mut max_u = unary_scores[0];
-    for &u in &unary_scores[1..n] {
-        if u > max_u {
-            max_u = u;
-        }
-    }
+    let max_u = unary_scores[..n]
+        .iter()
+        .copied()
+        .fold(unary_scores[0], f32::max);
     let mut u_probs = [0.0f32; DFLASH2_SELECTOR_MAX_TOP_K];
     let mut denom = 0.0f32;
-    for j in 0..n {
-        let w = (unary_scores[j] - max_u).exp();
-        u_probs[j] = w;
-        denom += w;
+    for (dst, &u) in u_probs[..n].iter_mut().zip(&unary_scores[..n]) {
+        *dst = (u - max_u).exp();
+        denom += *dst;
     }
     if !denom.is_finite() || denom <= 0.0 {
         return 0.0;
     }
     let inv_denom = 1.0 / denom;
-    let mut expected_u = 0.0f64;
-    for m in 0..step_dist.count.min(64) {
-        let id = step_dist.ids[m];
-        let q_m = step_dist.probs[m];
-        for j in 0..n {
-            if cand_ids[j] == id {
-                expected_u += q_m * f64::from(u_probs[j] * inv_denom);
-                break;
-            }
-        }
-    }
+    let m_cnt = step_dist.count.min(DraftDistribution::MAX_ENTRIES);
+    let expected_u: f64 = step_dist.ids[..m_cnt]
+        .iter()
+        .zip(&step_dist.probs[..m_cnt])
+        .filter_map(|(&id, &q)| {
+            cand_ids[..n]
+                .iter()
+                .position(|&c| c == id)
+                .map(|j| q * f64::from(u_probs[j] * inv_denom))
+        })
+        .sum();
     expected_u.clamp(0.0, 1.0) as f32
 }
 
@@ -193,47 +187,41 @@ pub fn sample_dflash2_stochastic_draft<S: DraftStepSampler>(
     }
     let keep_min = min_k.clamp(1, max_steps);
     let mut cond_scores = [0.0f32; DFLASH2_SELECTOR_MAX_TOP_K];
-    let mut prev_tok = anchor_token;
-    let mut prefix_survival = 1.0f32;
+    let (mut prev_tok, mut prefix_survival) = (anchor_token, 1.0f32);
 
     for t in 0..max_steps {
-        let row_off = t * top_k;
-        let u_row = &topk_unary_vals[row_off..row_off + top_k];
-        let id_row = &topk_ids[row_off..row_off + top_k];
-        let mut use_cond = false;
-
-        if let (Some(sel), Some(gates)) = (selector.as_deref_mut(), selector_gates) {
-            let rank = sel.rank();
-            if top_k <= DFLASH2_SELECTOR_MAX_TOP_K
-                && gates.len() >= (t + 1) * rank
-                && sel
-                    .score_conditioned_step(
-                        prev_tok,
-                        id_row,
-                        u_row,
-                        &gates[t * rank..(t + 1) * rank],
-                        &mut cond_scores[..top_k],
-                    )
-                    .is_ok()
-            {
-                use_cond = true;
+        let u_row = &topk_unary_vals[t * top_k..(t + 1) * top_k];
+        let id_row = &topk_ids[t * top_k..(t + 1) * top_k];
+        let use_cond = match (selector.as_deref_mut(), selector_gates) {
+            (Some(sel), Some(gates)) if top_k <= DFLASH2_SELECTOR_MAX_TOP_K => {
+                let rank = sel.rank();
+                gates.len() >= (t + 1) * rank
+                    && sel
+                        .score_conditioned_step(
+                            prev_tok,
+                            id_row,
+                            u_row,
+                            &gates[t * rank..(t + 1) * rank],
+                            &mut cond_scores[..top_k],
+                        )
+                        .is_ok()
             }
-        }
+            _ => false,
+        };
         let score_row = if use_cond {
             &cond_scores[..top_k]
         } else {
             u_row
         };
-
         let dist_t = sampler.build_draft_dist_from_topk(score_row, id_row, draft_recent_tokens);
-        if t >= keep_min && survival_cutoff > 0.0 {
-            let step_conc = dflash2_step_concentration(score_row, id_row, &dist_t);
-            if prefix_survival * step_conc < survival_cutoff {
-                out_draft_dists[t] = dist_t;
-                return t;
-            }
+        if t >= keep_min
+            && survival_cutoff > 0.0
+            && prefix_survival * dflash2_step_concentration(score_row, id_row, &dist_t)
+                < survival_cutoff
+        {
+            out_draft_dists[t] = dist_t;
+            return t;
         }
-
         let d_tok = sampler.sample_from_draft_dist(&dist_t);
         out_draft_dists[t] = dist_t;
         out_draft_tokens[t] = d_tok;

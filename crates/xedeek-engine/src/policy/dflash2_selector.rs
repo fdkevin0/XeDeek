@@ -41,8 +41,7 @@ impl<'a> DFlash2PathSelector<'a> {
         vocab_size: usize,
         rank: usize,
     ) -> Result<Self, PolicyError> {
-        let a = codebook_a.into();
-        let b = codebook_b.into();
+        let (a, b) = (codebook_a.into(), codebook_b.into());
         let needed = vocab_size
             .checked_mul(rank)
             .ok_or(PolicyError::InvalidArgument("vocab_size * rank overflow"))?;
@@ -74,6 +73,21 @@ impl<'a> DFlash2PathSelector<'a> {
         self.rank
     }
 
+    fn check_token(&self, id: i32, msg: &'static str) -> Result<usize, PolicyError> {
+        if id < 0 || (id as usize) >= self.vocab_size {
+            Err(PolicyError::OutOfRange(msg))
+        } else {
+            Ok(id as usize)
+        }
+    }
+
+    fn check_tokens(&self, ids: &[i32]) -> Result<(), PolicyError> {
+        for &id in ids {
+            self.check_token(id, "candidate token ID out of range")?;
+        }
+        Ok(())
+    }
+
     /// Computes conditioned candidate scores `U_t(b) + <A(prev_token_id) * hidden_gate, B(b)>`.
     pub fn score_conditioned_step(
         &mut self,
@@ -94,17 +108,11 @@ impl<'a> DFlash2PathSelector<'a> {
                 "score_conditioned_step: invalid slice lengths",
             ));
         }
-        if prev_token_id < 0 || (prev_token_id as usize) >= self.vocab_size {
-            return Err(PolicyError::OutOfRange("prev_token_id out of range"));
-        }
-        for &id in cand_ids {
-            if id < 0 || (id as usize) >= self.vocab_size {
-                return Err(PolicyError::OutOfRange("candidate token ID out of range"));
-            }
-        }
+        let prev = self.check_token(prev_token_id, "prev_token_id out of range")?;
+        self.check_tokens(cand_ids)?;
 
         decode_fp16_row(
-            &self.codebook_a[row_range(prev_token_id as usize, self.rank)],
+            &self.codebook_a[row_range(prev, self.rank)],
             &mut self.a_tmp,
         );
         for (q, (&a, &h)) in self.q_buf[..self.rank]
@@ -140,74 +148,6 @@ impl<'a> DFlash2PathSelector<'a> {
         candidate_limit: usize,
         mut out_step_probs: Option<&mut [f32]>,
     ) -> Result<DFlash2SelectionResult, PolicyError> {
-        self.validate_inputs(
-            anchor_token_id,
-            cand_ids,
-            unary_scores,
-            hidden_gates,
-            num_steps,
-            top_k,
-        )?;
-        if candidate_limit == 0 {
-            return Err(PolicyError::InvalidArgument(
-                "DFlash2PathSelector: candidate_limit must be positive",
-            ));
-        }
-        let num_candidates = top_k.min(candidate_limit);
-        let mut token_ids = Vec::with_capacity(num_steps);
-        let mut cand_indices = Vec::with_capacity(num_steps);
-        let mut total_score = 0.0f32;
-        let mut step_scores = [0.0f32; DFLASH2_SELECTOR_MAX_TOP_K];
-
-        let mut prev_tok = anchor_token_id;
-        for t in 0..num_steps {
-            let curr_ids = &cand_ids[t * top_k..(t + 1) * top_k];
-            let u_t = &unary_scores[t * top_k..(t + 1) * top_k];
-            let h_t = &hidden_gates[t * self.rank..(t + 1) * self.rank];
-
-            self.score_conditioned_step(
-                prev_tok,
-                &curr_ids[..num_candidates],
-                &u_t[..num_candidates],
-                h_t,
-                &mut step_scores[..num_candidates],
-            )?;
-
-            let mut best_score = f32::NEG_INFINITY;
-            let mut best_j = 0usize;
-            for (j, &s) in step_scores[..num_candidates].iter().enumerate() {
-                if s > best_score {
-                    best_score = s;
-                    best_j = j;
-                }
-            }
-            cand_indices.push(best_j);
-            token_ids.push(curr_ids[best_j]);
-            if let Some(probs) = out_step_probs.as_deref_mut() {
-                if t < probs.len() {
-                    probs[t] = topk_softmax_prob(&step_scores[..num_candidates], best_j);
-                }
-            }
-            total_score += best_score;
-            prev_tok = curr_ids[best_j];
-        }
-
-        Ok(DFlash2SelectionResult {
-            token_ids,
-            cand_indices,
-            total_score,
-        })
-    }
-
-    fn validate_inputs(
-        &self,
-        anchor_token_id: i32,
-        cand_ids: &[i32],
-        unary_scores: &[f32],
-        hidden_gates: &[f32],
-        num_steps: usize,
-        top_k: usize,
-    ) -> Result<(), PolicyError> {
         if num_steps == 0
             || num_steps > DFLASH2_SELECTOR_MAX_STEPS
             || top_k == 0
@@ -226,15 +166,48 @@ impl<'a> DFlash2PathSelector<'a> {
                 "DFlash2PathSelector: input slice shorter than num_steps * top_k/rank",
             ));
         }
-        if anchor_token_id < 0 || (anchor_token_id as usize) >= self.vocab_size {
-            return Err(PolicyError::OutOfRange("anchor_token_id out of range"));
+        self.check_token(anchor_token_id, "anchor_token_id out of range")?;
+        self.check_tokens(&cand_ids[..total_cands])?;
+        if candidate_limit == 0 {
+            return Err(PolicyError::InvalidArgument(
+                "DFlash2PathSelector: candidate_limit must be positive",
+            ));
         }
-        for &id in &cand_ids[..total_cands] {
-            if id < 0 || (id as usize) >= self.vocab_size {
-                return Err(PolicyError::OutOfRange("candidate token ID out of range"));
+
+        let n_cands = top_k.min(candidate_limit);
+        let (mut token_ids, mut cand_indices) =
+            (Vec::with_capacity(num_steps), Vec::with_capacity(num_steps));
+        let (mut total_score, mut prev_tok) = (0.0f32, anchor_token_id);
+        let mut step_scores = [0.0f32; DFLASH2_SELECTOR_MAX_TOP_K];
+
+        for t in 0..num_steps {
+            let (curr_ids, u_t) = (&cand_ids[t * top_k..], &unary_scores[t * top_k..]);
+            self.score_conditioned_step(
+                prev_tok,
+                &curr_ids[..n_cands],
+                &u_t[..n_cands],
+                &hidden_gates[t * self.rank..(t + 1) * self.rank],
+                &mut step_scores[..n_cands],
+            )?;
+            let (mut best_j, mut best_score) = (0usize, f32::NEG_INFINITY);
+            for (j, &s) in step_scores[..n_cands].iter().enumerate() {
+                if s > best_score {
+                    (best_j, best_score) = (j, s);
+                }
             }
+            cand_indices.push(best_j);
+            token_ids.push(curr_ids[best_j]);
+            if let Some(probs) = out_step_probs.as_deref_mut().filter(|p| t < p.len()) {
+                probs[t] = topk_softmax_prob(&step_scores[..n_cands], best_j);
+            }
+            total_score += best_score;
+            prev_tok = curr_ids[best_j];
         }
-        Ok(())
+        Ok(DFlash2SelectionResult {
+            token_ids,
+            cand_indices,
+            total_score,
+        })
     }
 }
 
@@ -253,21 +226,12 @@ fn decode_fp16_row(src: &[u16], dst: &mut [f32]) {
 
 #[inline]
 fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-    let mut s0 = 0.0f32;
-    let mut s1 = 0.0f32;
-    let mut s2 = 0.0f32;
-    let mut s3 = 0.0f32;
-    let (a_chunks, a_rem) = a.as_chunks::<4>();
-    let (b_chunks, b_rem) = b.as_chunks::<4>();
-    for (ac, bc) in a_chunks.iter().zip(b_chunks) {
-        s0 += ac[0] * bc[0];
-        s1 += ac[1] * bc[1];
-        s2 += ac[2] * bc[2];
-        s3 += ac[3] * bc[3];
+    let (mut s, (ac, ar), (bc, br)) = ([0.0f32; 4], a.as_chunks::<4>(), b.as_chunks::<4>());
+    for (x, y) in ac.iter().zip(bc) {
+        for i in 0..4 {
+            s[i] += x[i] * y[i];
+        }
     }
-    let mut sum = (s0 + s1) + (s2 + s3);
-    for (&x, &y) in a_rem.iter().zip(b_rem) {
-        sum += x * y;
-    }
-    sum
+    let rem: f32 = ar.iter().zip(br).map(|(&x, &y)| x * y).sum();
+    ((s[0] + s[1]) + (s[2] + s[3])) + rem
 }

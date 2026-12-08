@@ -10,6 +10,13 @@ use crate::policy::residency::layer::{
     emit_swaps, layer_has_swap_candidate, LayerState, SwapMode, SwapScratch,
 };
 
+fn expert_at<T: Copy>(slice: &[T], eid: u32) -> Result<T, PolicyError> {
+    slice
+        .get(eid as usize)
+        .copied()
+        .ok_or(PolicyError::OutOfRange("expert_id out of range"))
+}
+
 /// Single-pool age-halved TinyLFU tracker for hybrid VRAM <-> DDR5 MoE execution.
 #[derive(Clone, Debug)]
 pub struct ExpertResidencyTracker {
@@ -30,15 +37,16 @@ impl ExpertResidencyTracker {
         cfg.validate()?;
         let num_experts = cfg.num_experts as usize;
         let ring_words = num_experts.div_ceil(64);
-        let mut layers = Vec::with_capacity(cfg.num_layers as usize);
-        for l in 0..(cfg.num_layers as usize) {
-            let cap = if cfg.per_layer_hot_capacity.is_empty() {
-                cfg.hot_capacity
-            } else {
-                cfg.per_layer_hot_capacity[l]
-            };
-            layers.push(LayerState::new(num_experts, cap, ring_words));
-        }
+        let layers = (0..cfg.num_layers as usize)
+            .map(|l| {
+                let cap = cfg
+                    .per_layer_hot_capacity
+                    .get(l)
+                    .copied()
+                    .unwrap_or(cfg.hot_capacity);
+                LayerState::new(num_experts, cap, ring_words)
+            })
+            .collect();
         Ok(Self {
             cfg,
             ring_words,
@@ -104,7 +112,6 @@ impl ExpertResidencyTracker {
             }
             seen[e as usize] = true;
         }
-
         st.slot_table.fill(-1);
         st.freq.fill(0);
         st.cooldown_until.fill(0);
@@ -142,12 +149,10 @@ impl ExpertResidencyTracker {
                 "load_layer_profile: length mismatch",
             ));
         }
-        for &f in expert_freq {
-            if !f.is_finite() || f < 0.0 {
-                return Err(PolicyError::InvalidArgument(
-                    "negative or non-finite frequency in expert profile",
-                ));
-            }
+        if expert_freq.iter().any(|&f| !f.is_finite() || f < 0.0) {
+            return Err(PolicyError::InvalidArgument(
+                "negative or non-finite frequency in expert profile",
+            ));
         }
         let mut order: Vec<u32> = (0..num_experts as u32).collect();
         order.sort_by(|&a, &b| {
@@ -177,44 +182,26 @@ impl ExpertResidencyTracker {
         if num_tokens == 0 || top_k == 0 || accepted_routes.is_empty() {
             return Ok(());
         }
-        let num_experts = self.cfg.num_experts;
-        let halve_interval = u64::from(self.cfg.halve_interval);
+        let (num_experts, halve_interval) =
+            (self.cfg.num_experts, u64::from(self.cfg.halve_interval));
         let st = self.layer_state_mut(layer_idx)?;
-
         let max_routes = accepted_routes.len().min(num_tokens.saturating_mul(top_k));
         let mut seen = [false; MAX_EXPERTS];
-        let mut routed_this_round = 0u64;
-        let mut hits_this_round = 0u64;
+        let (mut routed, mut hits) = (0u64, 0u64);
 
         for &eid in &accepted_routes[..max_routes] {
             if eid < 0 || (eid as u32) >= num_experts {
                 continue;
             }
             let e = eid as usize;
-            st.total_expert_hits[e] += 1;
-            st.lifetime_expert_hits[e] += 1;
-            st.stats.total_routed += 1;
-            st.stats.decode_routed += 1;
-            routed_this_round += 1;
+            routed += 1;
             if !seen[e] {
                 seen[e] = true;
                 st.freq[e] = st.freq[e].saturating_add(1);
             }
-            let slot = st.slot_table[e];
-            if slot >= 0 {
-                st.stats.vram_hits += 1;
-                st.stats.decode_vram_hits += 1;
-                hits_this_round += 1;
-                let su = slot as usize;
-                if st.slot_was_promoted[su] != 0 {
-                    st.slot_hits_since_promo[su] = st.slot_hits_since_promo[su].saturating_add(1);
-                }
-            } else {
-                st.stats.cpu_misses += 1;
-            }
+            hits += u64::from(st.record_hit(e, false));
         }
-
-        if routed_this_round == 0 {
+        if routed == 0 {
             return Ok(());
         }
         st.step_count += 1;
@@ -227,19 +214,16 @@ impl ExpertResidencyTracker {
             st.is_cold_seeded = false;
         }
         if st.step_count.is_multiple_of(halve_interval) {
-            for f in &mut st.freq {
-                *f >>= 1;
-            }
+            st.freq.iter_mut().for_each(|f| *f >>= 1);
         }
-        self.recent_decode_routed += routed_this_round;
-        self.recent_decode_hits += hits_this_round;
-        let recent_window_cap =
-            64u64 * u64::from(self.cfg.num_layers.max(1)) * (top_k.max(1) as u64);
-        if self.recent_decode_routed >= recent_window_cap {
+        self.recent_decode_routed += routed;
+        self.recent_decode_hits += hits;
+        let recent_cap = 64u64 * u64::from(self.cfg.num_layers.max(1)) * (top_k.max(1) as u64);
+        if self.recent_decode_routed >= recent_cap {
             self.recent_decode_routed >>= 1;
             self.recent_decode_hits >>= 1;
         }
-        self.lifetime_total_routed += routed_this_round;
+        self.lifetime_total_routed += routed;
         self.maybe_halve_lifetime_hits(top_k as u32);
         Ok(())
     }
@@ -251,25 +235,23 @@ impl ExpertResidencyTracker {
         expert_ids: &[i32],
         nominal_top_k: u32,
     ) -> Result<(), PolicyError> {
-        let num_experts = self.cfg.num_experts;
-        let ring_words = self.ring_words;
+        let (num_experts, ring_words) = (self.cfg.num_experts, self.ring_words);
         let st = self.layer_state_mut(layer_idx)?;
-        let mut routed_this_tok = 0u64;
-        let mut slot_base = 0usize;
+        let (mut routed, mut slot_base) = (0u64, 0usize);
 
         for &eid in expert_ids {
             if eid < 0 || (eid as u32) >= num_experts {
                 continue;
             }
-            if routed_this_tok == 0 {
+            if routed == 0 {
                 slot_base = (st.prefill_ring_head as usize) * ring_words;
                 if st.prefill_cur_block_toks == 0 {
                     if st.prefill_window_blocks == PREFILL_WINDOW_BLOCKS {
                         for w in 0..ring_words {
                             let mut bits = st.prefill_ring_bits[slot_base + w];
                             while bits != 0 {
-                                let b = bits.trailing_zeros() as usize;
-                                st.prefill_window_hits[w * 64 + b] -= 1;
+                                st.prefill_window_hits[w * 64 + bits.trailing_zeros() as usize] -=
+                                    1;
                                 bits &= bits - 1;
                             }
                             st.prefill_ring_bits[slot_base + w] = 0;
@@ -281,22 +263,8 @@ impl ExpertResidencyTracker {
                 }
             }
             let e = eid as usize;
-            st.total_expert_hits[e] += 1;
-            st.lifetime_expert_hits[e] += 1;
-            st.stats.total_routed += 1;
-            st.stats.prefill_routed += 1;
-            routed_this_tok += 1;
-            let slot = st.slot_table[e];
-            if slot >= 0 {
-                st.stats.vram_hits += 1;
-                st.stats.prefill_vram_hits += 1;
-                let su = slot as usize;
-                if st.slot_was_promoted[su] != 0 {
-                    st.slot_hits_since_promo[su] = st.slot_hits_since_promo[su].saturating_add(1);
-                }
-            } else {
-                st.stats.cpu_misses += 1;
-            }
+            routed += 1;
+            let _ = st.record_hit(e, true);
             let mask = 1u64 << (e & 63);
             let word = &mut st.prefill_ring_bits[slot_base + (e >> 6)];
             if (*word & mask) == 0 {
@@ -304,8 +272,7 @@ impl ExpertResidencyTracker {
                 st.prefill_window_hits[e] += 1;
             }
         }
-
-        if routed_this_tok == 0 {
+        if routed == 0 {
             return Ok(());
         }
         st.prefill_cur_block_toks += 1;
@@ -313,8 +280,7 @@ impl ExpertResidencyTracker {
             st.prefill_cur_block_toks = 0;
             st.prefill_ring_head = (st.prefill_ring_head + 1) & (PREFILL_WINDOW_BLOCKS - 1);
         }
-
-        self.lifetime_total_routed += routed_this_tok;
+        self.lifetime_total_routed += routed;
         let eff_top_k = if nominal_top_k > 0 {
             nominal_top_k
         } else {
@@ -331,18 +297,15 @@ impl ExpertResidencyTracker {
         out_swaps: &mut Vec<SwapDecision>,
     ) -> Result<(), PolicyError> {
         out_swaps.clear();
-        let idx = layer_idx as usize;
-        if idx >= self.layers.len() {
-            return Err(PolicyError::OutOfRange("layer index out of range"));
-        }
-        let st = &mut self.layers[idx];
+        let st = self
+            .layers
+            .get_mut(layer_idx as usize)
+            .ok_or(PolicyError::OutOfRange("layer index out of range"))?;
         if st.hot_capacity == 0
             || st.hot_capacity >= self.cfg.num_experts
             || self.cfg.max_swaps_per_rebalance == 0
+            || st.step_count - st.last_rebalance_step < u64::from(self.cfg.rebalance_interval)
         {
-            return Ok(());
-        }
-        if st.step_count - st.last_rebalance_step < u64::from(self.cfg.rebalance_interval) {
             return Ok(());
         }
         st.last_rebalance_step = st.step_count;
@@ -369,22 +332,20 @@ impl ExpertResidencyTracker {
         from_sketch: bool,
     ) -> Result<(), PolicyError> {
         out_swaps.clear();
-        let idx = layer_idx as usize;
-        if idx >= self.layers.len() {
-            return Err(PolicyError::OutOfRange("layer index out of range"));
-        }
-        let st = &mut self.layers[idx];
+        let st = self
+            .layers
+            .get_mut(layer_idx as usize)
+            .ok_or(PolicyError::OutOfRange("layer index out of range"))?;
         if st.hot_capacity == 0 || st.hot_capacity >= self.cfg.num_experts || max_swaps == 0 {
             return Ok(());
         }
-        let capped = max_swaps.min(st.hot_capacity as usize);
         let mode = SwapMode::for_prompt_hot_fill(st, from_sketch);
         emit_swaps(
             &self.cfg,
             layer_idx,
             st,
             mode,
-            capped,
+            max_swaps.min(st.hot_capacity as usize),
             &mut self.scratch,
             out_swaps,
         );
@@ -410,11 +371,7 @@ impl ExpertResidencyTracker {
 
     /// Physical VRAM slot index for `(layer_idx, expert_id)`, or `-1` if cold in DDR5.
     pub fn slot_of(&self, layer_idx: u32, expert_id: u32) -> Result<i16, PolicyError> {
-        self.layer_state(layer_idx)?
-            .slot_table
-            .get(expert_id as usize)
-            .copied()
-            .ok_or(PolicyError::OutOfRange("expert_id out of range"))
+        expert_at(&self.layer_state(layer_idx)?.slot_table, expert_id)
     }
 
     /// Returns the slot owner array `[hot_capacity]` for `layer_idx`.
@@ -424,11 +381,7 @@ impl ExpertResidencyTracker {
 
     /// Returns the TinyLFU frequency counter for `(layer_idx, expert_id)`.
     pub fn freq(&self, layer_idx: u32, expert_id: u32) -> Result<u16, PolicyError> {
-        self.layer_state(layer_idx)?
-            .freq
-            .get(expert_id as usize)
-            .copied()
-            .ok_or(PolicyError::OutOfRange("expert_id out of range"))
+        expert_at(&self.layer_state(layer_idx)?.freq, expert_id)
     }
 
     /// Number of decode rounds observed on `layer_idx`.
@@ -443,12 +396,7 @@ impl ExpertResidencyTracker {
 
     /// Block-deduplicated prefill hit count for `(layer_idx, expert_id)`.
     pub fn prefill_window_hits(&self, layer_idx: u32, expert_id: u32) -> Result<u32, PolicyError> {
-        self.layer_state(layer_idx)?
-            .prefill_window_hits
-            .get(expert_id as usize)
-            .copied()
-            .map(u32::from)
-            .ok_or(PolicyError::OutOfRange("expert_id out of range"))
+        expert_at(&self.layer_state(layer_idx)?.prefill_window_hits, expert_id).map(u32::from)
     }
 
     /// Per-expert total hits for `layer_idx`.
@@ -543,8 +491,7 @@ impl ExpertResidencyTracker {
         if step_id == self.step_budget_step {
             self.step_budget_swaps += count;
         } else {
-            self.step_budget_step = step_id;
-            self.step_budget_swaps = count;
+            (self.step_budget_step, self.step_budget_swaps) = (step_id, count);
         }
     }
 
@@ -552,13 +499,10 @@ impl ExpertResidencyTracker {
         if top_k == 0 {
             return;
         }
-        let disk_halve_routes =
-            DISK_HALVE_TOKENS * u64::from(self.cfg.num_layers) * u64::from(top_k);
-        if self.lifetime_total_routed >= disk_halve_routes {
+        let threshold = DISK_HALVE_TOKENS * u64::from(self.cfg.num_layers) * u64::from(top_k);
+        if self.lifetime_total_routed >= threshold {
             for st in &mut self.layers {
-                for c in &mut st.lifetime_expert_hits {
-                    *c >>= 1;
-                }
+                st.lifetime_expert_hits.iter_mut().for_each(|c| *c >>= 1);
             }
             self.lifetime_total_routed >>= 1;
         }
