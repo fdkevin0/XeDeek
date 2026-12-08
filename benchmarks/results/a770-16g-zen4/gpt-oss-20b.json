@@ -1,5 +1,5 @@
 {
-  "git_sha": "85e8158",
+  "git_sha": "4380751",
   "hardware": {
     "family": "GptOssMoe",
     "host_label": "Arc A770 16GB @ 16.0 Gbps + Ryzen 5 7500F (91.7 GiB DDR5)",
@@ -11,27 +11,27 @@
   "host": "a770-16g-zen4",
   "layer1": {
     "decode_tok_s": {
-      "tg128@d0": 108.66,
-      "tg128@d4096": 97.73
+      "tg128@d0": 109.33,
+      "tg128@d4096": 98.56
     },
     "load_s": 12.84,
     "peak_rss_gib": 2.15,
     "peak_vram_gib": 11.08,
     "prefill_tok_s": {
-      "pp2048": 606.4,
-      "pp512": 622.4
+      "pp2048": 1391.6,
+      "pp512": 1412.7
     }
   },
   "layer2": {
     "pure": {
       "completed_requests": 24,
       "error_rate_pct": 0.0,
-      "itl_p50_ms": 9.2,
-      "tok_s_per_user_mean": 110.57,
-      "tok_s_per_user_p50": 108.74,
-      "tok_s_total": 101.03,
-      "ttft_mean_ms": 152.66,
-      "ttft_p50_ms": 139.61,
+      "itl_p50_ms": 9.1,
+      "tok_s_per_user_mean": 111.43,
+      "tok_s_per_user_p50": 109.88,
+      "tok_s_total": 103.57,
+      "ttft_mean_ms": 118.66,
+      "ttft_p50_ms": 112.39,
       "vram_gib": 11.08
     }
   },
@@ -47,10 +47,10 @@
     },
     "ok": true,
     "peak_rss_gib": 2.16,
-    "peak_vram_gib": 11.085
+    "peak_vram_gib": 11.08
   },
   "model": "gpt-oss-20b",
   "protocol_sha256": "39368d7bdb78d7eccd0ee1961e4d0cb93f75aa419840a39a4cfea7e54d67b909",
   "schema_version": 1,
-  "timestamp_utc": "2026-12-07T17:37:10Z"
+  "timestamp_utc": "2026-12-08T22:46:20Z"
 }
