@@ -1,13 +1,9 @@
 # XeDeek Benchmarks
 
-Single source of truth for measured Intel Arc A770 and host CPU MoE performance. Every figure below is measured live using Pure-Rust direct HuggingFace Safetensors loading with **`0 B` compiled disk cache**.
+Live `v0.1.1`–`v0.2.0` measurements, direct HF Safetensors (`0 B` disk cache), Ubuntu 26.04 `xe`, `compute-runtime 26.44.40734.8`, L0 `1.36.0`, `icpx 2026.2.1`, `128-GRF` `0 B`-spill `.zebin_pack`.
 
-## Testbed
-
-- **Primary Host (Arc A770 16GB @ `16.0 Gbps` + Ryzen 5 7500F)**: Intel Arc A770 16GB (`acm-g10`, `16.0 Gbps` = `512 GB/s` raw pin, `429–438 GB/s` D2D, calibrated `safe_cap = 15.38 GiB`), PCIe Gen4 x16 (`22.95 H2D / 22.44 D2H GB/s`), AMD Ryzen 5 7500F (6C/12T Zen 4 AVX-512 VNNI, `63.7 GB/s` live @ `6T`), `91.7 GiB` DDR5-6400, NVMe L3 prefix cache.
-- **Secondary Host (Arc A770 16GB @ `17.5 Gbps` + EPYC 7532)**: Intel Arc A770 16GB (`17.5 Gbps` = `560 GB/s` raw pin, `450.8 GB/s` D2D), AMD EPYC 7532 (32C Zen 2, container `cpuset` across `15` L3 CCX domains), `192 GiB` DDR4.
-- **Runtime**: Ubuntu 26.04 Linux `xe`, Intel `compute-runtime 26.44.40734.8`, Level Zero `1.36.0`, `icpx 2026.2.1`, standalone `acm-g10` `.zebin_pack` (`128-GRF`, `0 B` spill, zero `libsycl`).
-- **Release Line**: Measured on `v0.1.1`–`v0.2.0` (direct HF Safetensors engine, `0 B` compiled disk cache).
+- **`a770-16g-zen4`**: A770 16GB (`16.0 Gbps`, `429–438 GB/s` D2D, `safe_cap 15.38 GiB`, PCIe4 x16 `22.95/22.44 GB/s`), Ryzen 5 7500F (6C AVX-512, `63.7 GB/s`), `91.7 GiB` DDR5, NVMe L3.
+- **`a770-16g-epyc`**: A770 16GB (`17.5 Gbps`, `450.8 GB/s` D2D, VFIO D2H `1.96 GB/s`), EPYC 7532 (32C Zen 2, `192 GiB` DDR4; CCX `20T` AVX2 `24.5/24.7 GB/s`, `+34–64%`).
 
 ## Declarative Benchmark Matrix
 
@@ -81,30 +77,17 @@ Locked dataset (`--public-dataset spec_bench --tokenizer builtin --warmup-reques
 
 ## Notes
 
-- **`Qwen4-35B-A3B`**: Peak continuous batching reaches `162.5 tok/s` at `B=4` (`15.7×` `16K` L2/L3 warm cache speedup), and its 27L CPU Vision encoder (`xedeek-hf::vision`) verifies at `cos = 0.99999998` with `0 B` VRAM. Embedded MTP (`155.8 tok/s`) outperforms standalone `DFlash2` (`113.4 tok/s`, `0.43 req/s`) on `W3_GU_W4_DN`.
-- **`Qwen3.8-Flash-Next` (`180B`)**: Reaches `72.3 tok/s` on high-acceptance multi-turn code editing with `DFlash2` (`majflt = 0`), and `71.3 tok/s` MTP `d0` on the `192 GiB` Secondary Host (`ram_prewarm` + CCD-spread `16T` AVX2). Its `W3_GU_W4_DN` checkpoint (`fdkevin/Qwen3.8-Flash-Next-W3GuW4Dn-AutoRound`, 32 isolated pure-PLE shards) fits `+18` more hot experts in VRAM (`126/512`), cuts host RSS by `-8.20 GiB` (`55.13 GiB`, `Δmajflt = 0`, `Δswap = 0 B`), boosts Spec-Bench MTP by `+13.2%` (`53.43` mean / `54.71` p50 tok/s; L1 `tg128@d4096 = 56.96 tok/s`, `1.80 tok/stp`), and passes `6/6` `16K` qualify on both `mtp` (`16.0×` L1 speedup) and `pure` (`15.7×`).
-- **`Qwen3.5-27B`**: `z-lab/Qwen3.5-27B-DFlash` delivers **`+97.6%`** on real-workload Spec-Bench (`53.56` vs `27.10 tok/s`) and **`2.27×`** on L1 `d4096` (`58.43` vs `25.70 tok/s`, `3.46 tok/stp`) while sharing Target's 4-bit LM head (`14.82 GiB` VRAM); warm `needle@16384` speeds up `22.4×` (`21.50 s` → `0.96 s`), and `reasoning` emits coherent `<think>` separation hitting prose/token budget.
-- **`Qwen3-30B-A3B`**: Passes `6/6` `16K` qualify (`17.4×` warm needle speedup, `119/128` hot experts at `32K` `q8`; packs `128/128` resident at `16K` with `1.49 GiB` RSS), reaching `162.6 tok/s` at `B=2` continuous batching (`0.63 req/s` on Spec-Bench).
-- **`Qwen3-8B`**: Reaches `155.48 tok/s` (`4.17 tok/stp`) with `DFlash` at `d4096` and `268.7 tok/s` at `B=8` continuous batching (`11.4×` warm `needle@16384` speedup); its `reasoning` gate exhausts the `1,024`-token cap inside `<think>` before closing `</think>`.
-- **`Inkling-2-Mini`**: Lossless `NVFP4_G16` (`128/128` experts in `13.66 GiB` VRAM) reaches `104.93 tok/s` (`5.09 tok/stp`) with `DSpark` at `d4096`. On `qualify --needle-ctx 16384`, `load`/`chat`/`reasoning` (`955`)/`tools`/`memory` and BOTH needle retrieval turns (`t1_hit=true`, `t2_hit=true` at `15.4K` tokens) succeed; `needle` reports `FAIL` solely because `InklingTarget` does not yet implement L1 in-place prefix reuse (`t2_cached=0`).
-- **`gpt-oss-20b`**: Native `MXFP4_G32` (`32/32` experts resident, `0.00 GiB` GTT) achieves `40.1×` L1 warm prefix-cache speedup on `needle@16384` (`0.700 s` Turn 2), `0.516 req/s` (`195.71` avg output tokens) on Spec-Bench, bit-exact cold/warm greedy parity, and boots native `128K` context in `12.25 GiB` VRAM / `0.00 GiB` GTT (`tg16@d512 = 105.50 tok/s`).
-- **`GLM-4.7-Flash`**: Unified `MlaMoe` (compressed `672 B/tok/layer` `Q8_0_G32 + FP16 k_pe` MLA KV) achieves `68.0×` L1 warm prefix-cache speedup on `needle@16384` (`1.174 s` Turn 2), `0.304 req/s` (`169.25` avg output tokens) on Spec-Bench, bit-exact `541/541` cold/warm parity, fits `64/64` experts 100%-VRAM resident at `16K` (`15.25 GiB` VRAM / `1.85 GiB` RSS, `861.3 pp512` / `60.60 tg128`), and boots native `128K` in `15.30 GiB` VRAM / `0.03 GiB` GTT (`48/64` hot, `tg16@d512 = 51.00 tok/s`).
-
-## Secondary Host (Arc A770 16GB @ `17.5 Gbps` + EPYC 7532)
-
-- **GPU Bandwidth**: `17.5 Gbps` GDDR6 (`450.8 GB/s` D2D copy).
-- **CCX-Aware CPU MoE**: Contiguous L3-CCX pinning (`20T` AVX2) achieves `24.5 GB/s` (`W4A16`) and `24.7 GB/s` (`W3A16`)—`+33.8%` and `+63.7%` over naive `26T` scatter (`1.24 µs` empty launch).
-- **Virtualization Caveat**: VFIO GPU passthrough on this host caps PCIe D2H at `1.96 GB/s` (vs `22.44 GB/s` bare metal), which bounds hybrid CPU-cold MoE workloads that rely on D2H routing reads.
+- **Batch / ViT**: `Qwen3-8B` `268.7` (`B=8`), `Qwen3-30B-A3B` `162.6` (`B=2`), `Qwen4-35B-A3B` `162.5` (`B=4`; 27L CPU ViT `cos=0.99999998`, `0 B` VRAM).
+- **180B**: `W3/W4` `+18` hot VRAM (`126/512`), `-8.2 GiB` RSS (`55.1 GiB`, `Δmajflt=0`, `Δswap=0`), `57.0` L1 MTP `d4096`; `DFlash2` code `72.3`; EPYC `192 GiB` MTP `d0` `71.3`.
+- **`128K` / `16K`**: `gpt-oss-20b` `128K` `12.25G` VRAM / `0 GTT` (`105.5 tok/s`, `40.1×` needle); `GLM-4.7-Flash` `16K` `64/64` VRAM (`15.25G`/`1.85G` RSS, `861 pp512`, `60.6 tg128`) & `128K` `15.30G` (`48/64`, `51.0 tg16`, `68.0×` needle).
+- **L1 Spec (`d4096`)**: `Qwen3-8B` DFlash `155.5` (`4.17 t/s`), `Inkling-2-Mini` DSpark `104.9` (`5.09 t/s`), `Qwen3.5-27B` DFlash `58.4` (`3.46 t/s`).
+- **`5/6` Causes**: `Qwen3-8B`/`Qwen3.5-27B` hit `1,024`-tok `<think>` cap on `reasoning`; `Inkling-2-Mini` passes both `16K` needles (`t1_hit`/`t2_hit=true`) without L1 prefix reuse (`t2_cached=0`).
 
 ## Reproduce
 
-Every benchmark protocol knob is locked in [benchmarks/matrix.json](../benchmarks/matrix.json) (schema: [schemas/benchmark-matrix.schema.json](../schemas/benchmark-matrix.schema.json)), using standardized vLLM / `llama-bench` definitions (`decode_tok_s = (gen - 1) / decode_s`, arrival-to-first-token `TTFT`). See [docs/WORKFLOWS.md](WORKFLOWS.md) for standalone `xedeek bench` / `qualify` flags and [docs/MODELS.md](MODELS.md) for model setup.
+[benchmarks/matrix.json](../benchmarks/matrix.json) ([schema](../schemas/benchmark-matrix.schema.json)); [WORKFLOWS.md](WORKFLOWS.md), [MODELS.md](MODELS.md).
 
 ```bash
-# 1. Run locked Layer 1 (xedeek bench Pure), Layer 2 (aiperf spec_bench), and Layer 3 (xedeek qualify)
 uv run --frozen python tools/bench.py run --model qwen4-35b-a3b --host a770-16g-zen4 --layer all
-
-# 2. Deterministically render tracked ledgers into docs/BENCHMARKS.md and verify zero protocol drift
-just bench-render
-just bench-check
+just bench-render && just bench-check
 ```
