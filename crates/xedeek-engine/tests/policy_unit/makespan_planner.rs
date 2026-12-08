@@ -4,11 +4,34 @@ use proptest::prelude::*;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use xedeek_engine::policy::{
-    BranchReadyUs, DeviceTopologyProfile, ExpertStorage, ExpertWork, HeterogeneousMakespanPlanner,
-    Placement, StageCalibration,
+    BranchReadyUs, CostCurve, DeviceTopologyProfile, ExpertStorage, ExpertWork,
+    HeterogeneousMakespanPlanner, Placement, StageCalibration, TopologyMemory,
 };
 
 const BYTES: usize = StageCalibration::REFERENCE_BYTES;
+
+fn work_item(expert_id: u32, routed_tokens: i32, storage: ExpertStorage) -> ExpertWork {
+    ExpertWork {
+        expert_id,
+        routed_tokens,
+        packed_bytes: BYTES,
+        storage,
+    }
+}
+
+fn plan_ok(
+    p: &DeviceTopologyProfile,
+    work: &[ExpertWork],
+    ready: BranchReadyUs,
+) -> (f64, Vec<Placement>) {
+    let mut out = vec![Placement::Cpu; work.len()];
+    let us = HeterogeneousMakespanPlanner::plan(p, work, ready, &mut out).unwrap();
+    (us, out)
+}
+
+fn assert_near(got: f64, want: f64) {
+    assert!((got - want).abs() < 1e-6, "got {got}, want {want}");
+}
 
 fn zipf_layer(tokens: usize, layer: u64) -> Vec<ExpertWork> {
     let mut cdf = [0.0f64; 512];
@@ -21,26 +44,21 @@ fn zipf_layer(tokens: usize, layer: u64) -> Vec<ExpertWork> {
     let mut work: Vec<ExpertWork> = (0..512)
         .map(|rank| {
             let cache_rank = rank / 128 * 128 + (rank * 37 + (layer as usize) * 17) % 128;
-            let storage = if cache_rank < 121 {
+            let st = if cache_rank < 121 {
                 ExpertStorage::GpuResident
             } else {
                 ExpertStorage::MappedHost
             };
-            ExpertWork {
-                expert_id: rank as u32,
-                routed_tokens: 0,
-                packed_bytes: BYTES,
-                storage,
-            }
+            work_item(rank as u32, 0, st)
         })
         .collect();
-
     let mut rng = ChaCha20Rng::seed_from_u64(56_000 + layer);
     for _ in 0..tokens {
         let phase = rng.random::<f64>();
         for k in 0..10 {
-            let target = (f64::from(k) + phase) * stratum;
-            let idx = cdf.partition_point(|&v| v < target).min(511);
+            let idx = cdf
+                .partition_point(|&v| v < (f64::from(k) + phase) * stratum)
+                .min(511);
             work[idx].routed_tokens += 1;
         }
     }
@@ -51,23 +69,17 @@ fn zipf_layer(tokens: usize, layer: u64) -> Vec<ExpertWork> {
 fn slice_eight(layer: &[ExpertWork], seed: u64) -> [ExpertWork; 8] {
     let mut rng = ChaCha20Rng::seed_from_u64(6_256 + seed);
     let edge = |i: usize| i + i * i * (layer.len() - 8) / 64;
-    core::array::from_fn(|i| {
-        let lo = edge(i);
-        let hi = edge(i + 1);
-        layer[lo + rng.random_range(0..(hi - lo))]
-    })
+    core::array::from_fn(|i| layer[edge(i) + rng.random_range(0..(edge(i + 1) - edge(i)))])
 }
 
 fn single_wave_us(work: &[ExpertWork; 8], gpu_mask: u32, ready: BranchReadyUs) -> f64 {
-    let (mut cpu, mut hot, mut cold) = (0.0, 0.0, 0.0);
-    let mut uploads = 0u32;
+    let (mut cpu, mut hot, mut cold, mut uploads) = (0.0, 0.0, 0.0, 0u32);
     for (i, item) in work.iter().enumerate() {
         let gpu = (gpu_mask >> i) & 1;
         let upload = gpu * u32::from(item.storage == ExpertStorage::MappedHost);
         let visits = f64::from(item.routed_tokens - 1);
         let warmup = -32.0 * (-visits / 32.0).exp_m1();
-        let read_cpu = (BYTES as f64) / 58_130.0;
-        let cpu_visit = 9.83 / 2.4;
+        let (read_cpu, cpu_visit) = ((BYTES as f64) / 58_130.0, 9.83 / 2.4);
         cpu += f64::from(1 - gpu)
             * (read_cpu + cpu_visit * visits + (read_cpu / 8.0 - cpu_visit) * warmup);
         let kernel = (BYTES as f64) / 368_300.0 + (9.83 / 28.0) * (visits + warmup);
@@ -81,94 +93,89 @@ fn single_wave_us(work: &[ExpertWork; 8], gpu_mask: u32, ready: BranchReadyUs) -
     } else {
         0.0
     };
-    let gpu_end = (ready.gpu + hot).max(dma_end) + cold;
     let cpu_part = if cpu > 0.0 { ready.cpu + cpu } else { 0.0 };
-    let gpu_part = if gpu_mask != 0 { gpu_end } else { 0.0 };
+    let gpu_part = if gpu_mask != 0 {
+        (ready.gpu + hot).max(dma_end) + cold
+    } else {
+        0.0
+    };
     cpu_part.max(gpu_part)
+}
+
+fn check_a770_replay(profile: &DeviceTopologyProfile, tokens: usize) {
+    let (mut regrets, mut errors) = (Vec::with_capacity(32), Vec::with_capacity(32));
+    for seed in 0u64..32 {
+        let layer = zipf_layer(tokens, seed);
+        let ready = BranchReadyUs {
+            cpu: ((seed * 17) % 44) as f64,
+            gpu: ((seed * 13) % 31) as f64,
+            copy: ((seed * 7) % 18) as f64,
+        };
+        let (full_us, _) = plan_ok(profile, &layer, ready);
+        let cpu_us = layer
+            .iter()
+            .map(|e| profile.costs.cpu_kernel.eval(f64::from(e.routed_tokens)))
+            .sum::<f64>()
+            + ready.cpu;
+        assert!(full_us <= cpu_us + 1e-6);
+
+        let work = slice_eight(&layer, seed);
+        let (predicted, placements) = plan_ok(profile, &work, ready);
+        let selected = placements
+            .iter()
+            .enumerate()
+            .fold(0u32, |m, (i, &p)| m | (u32::from(p == Placement::Gpu) << i));
+        let selected_us = single_wave_us(&work, selected, ready);
+        let optimal = (0u32..256)
+            .map(|mask| single_wave_us(&work, mask, ready))
+            .fold(f64::INFINITY, f64::min);
+        regrets.push(selected_us / optimal - 1.0);
+        errors.push((predicted - selected_us).abs() / selected_us);
+    }
+    regrets.sort_by(f64::total_cmp);
+    errors.sort_by(f64::total_cmp);
+    assert!(
+        regrets[30] <= 0.05,
+        "tokens={tokens} p95 regret={}",
+        regrets[30]
+    );
+    assert!(
+        errors[30] <= 0.10,
+        "tokens={tokens} p95 error={}",
+        errors[30]
+    );
 }
 
 #[test]
 fn a770_replay_against_every_placement_of_eight_zipf_groups() {
     let profile = DeviceTopologyProfile::a770_7500f();
-    for tokens in [1usize, 6, 512, 4096] {
-        let mut regrets = Vec::with_capacity(32);
-        let mut errors = Vec::with_capacity(32);
-        for seed in 0u64..32 {
-            let layer = zipf_layer(tokens, seed);
-            let ready = BranchReadyUs {
-                cpu: ((seed * 17) % 44) as f64,
-                gpu: ((seed * 13) % 31) as f64,
-                copy: ((seed * 7) % 18) as f64,
-            };
-            let mut full = vec![Placement::Cpu; layer.len()];
-            let full_us =
-                HeterogeneousMakespanPlanner::plan(&profile, &layer, ready, &mut full).unwrap();
-            let cpu_us: f64 = layer
-                .iter()
-                .map(|e| profile.costs.cpu_kernel.eval(f64::from(e.routed_tokens)))
-                .sum::<f64>()
-                + ready.cpu;
-            assert!(full_us <= cpu_us + 1e-6);
-
-            let work = slice_eight(&layer, seed);
-            let mut placements = [Placement::Cpu; 8];
-            let predicted =
-                HeterogeneousMakespanPlanner::plan(&profile, &work, ready, &mut placements)
-                    .unwrap();
-            let mut selected = 0u32;
-            for (i, &p) in placements.iter().enumerate() {
-                if p == Placement::Gpu {
-                    selected |= 1 << i;
-                }
-            }
-            let selected_us = single_wave_us(&work, selected, ready);
-            let optimal = (0u32..256)
-                .map(|mask| single_wave_us(&work, mask, ready))
-                .fold(f64::INFINITY, f64::min);
-            regrets.push(selected_us / optimal - 1.0);
-            errors.push((predicted - selected_us).abs() / selected_us);
-        }
-        regrets.sort_by(f64::total_cmp);
-        errors.sort_by(f64::total_cmp);
-        assert!(
-            regrets[30] <= 0.05,
-            "tokens={tokens} p95 regret={}",
-            regrets[30]
-        );
-        assert!(
-            errors[30] <= 0.10,
-            "tokens={tokens} p95 error={}",
-            errors[30]
-        );
-    }
+    check_a770_replay(&profile, 1);
+    check_a770_replay(&profile, 6);
+    check_a770_replay(&profile, 512);
+    check_a770_replay(&profile, 4096);
 }
 
 #[test]
 fn streaming_banks_pinned_strix_halo_h100_and_prefill_profiles() {
     let mut profile = DeviceTopologyProfile::a770_7500f();
-    profile.costs.gpu_kernel = xedeek_engine::policy::CostCurve {
+    profile.costs.gpu_kernel = CostCurve {
         intercept: 1.0,
         slope: 0.0,
         knee: 1.0,
         tail_slope: 0.0,
     };
-    profile.costs.h2d = xedeek_engine::policy::CostCurve {
+    profile.costs.h2d = CostCurve {
         intercept: 0.0,
         slope: 1.0,
         knee: 1.0,
         tail_slope: 1.0,
     };
     profile.costs.mmap_stage = profile.costs.h2d;
-    profile.costs.cpu_dma_overlap = xedeek_engine::policy::CostCurve::default();
-    profile.costs.gpu_dma_overlap = xedeek_engine::policy::CostCurve::default();
-    let work: [ExpertWork; 24] = core::array::from_fn(|i| ExpertWork {
-        expert_id: i as u32,
-        routed_tokens: 1,
-        packed_bytes: BYTES,
-        storage: ExpertStorage::MappedHost,
-    });
-    let mut out = [Placement::Cpu; 24];
-    let us = HeterogeneousMakespanPlanner::plan(
+    (profile.costs.cpu_dma_overlap, profile.costs.gpu_dma_overlap) =
+        (CostCurve::default(), CostCurve::default());
+    let work: [ExpertWork; 24] =
+        core::array::from_fn(|i| work_item(i as u32, 1, ExpertStorage::MappedHost));
+    let (us, out) = plan_ok(
         &profile,
         &work,
         BranchReadyUs {
@@ -176,145 +183,73 @@ fn streaming_banks_pinned_strix_halo_h100_and_prefill_profiles() {
             gpu: 0.0,
             copy: 0.0,
         },
-        &mut out,
-    )
-    .unwrap();
-    assert!((us - 48.0).abs() < 1e-6);
+    );
+    assert_near(us, 48.0);
     assert_eq!(out.iter().filter(|&&p| p == Placement::Gpu).count(), 24);
 
-    // Pinned host bypasses mmap staging and respects usable_device_bytes.
     let mut a770 = DeviceTopologyProfile::a770_7500f();
-    let mut one = [ExpertWork {
-        expert_id: 0,
-        routed_tokens: 1,
-        packed_bytes: BYTES,
-        storage: ExpertStorage::PinnedHost,
-    }];
-    let mut one_out = [Placement::Cpu];
+    let mut one = [work_item(0, 1, ExpertStorage::PinnedHost)];
     let ready = BranchReadyUs {
         cpu: 1000.0,
         gpu: 20.0,
         copy: 7.0,
     };
-    assert!(
-        (HeterogeneousMakespanPlanner::plan(&a770, &one, ready, &mut one_out).unwrap() - 107.9)
-            .abs()
-            < 1e-6
-    );
-    assert_eq!(one_out[0], Placement::Gpu);
+    let (pin_us, pin_out) = plan_ok(&a770, &one, ready);
+    assert_near(pin_us, 107.9);
+    assert_eq!(pin_out[0], Placement::Gpu);
     one[0].storage = ExpertStorage::MappedHost;
-    assert!(
-        (HeterogeneousMakespanPlanner::plan(&a770, &one, ready, &mut one_out).unwrap() - 170.9)
-            .abs()
-            < 1e-6
-    );
+    assert_near(plan_ok(&a770, &one, ready).0, 170.9);
     a770.usable_device_bytes = BYTES - 1;
-    assert!(
-        (HeterogeneousMakespanPlanner::plan(&a770, &one, ready, &mut one_out).unwrap() - 1037.0)
-            .abs()
-            < 1e-6
-    );
-    assert_eq!(one_out[0], Placement::Cpu);
+    let (cpu_us, cpu_out) = plan_ok(&a770, &one, ready);
+    assert_near(cpu_us, 1037.0);
+    assert_eq!(cpu_out[0], Placement::Cpu);
 
-    // Unified/shared memory topology (constructs directly without preset).
     let mut shared = DeviceTopologyProfile::a770_7500f();
-    shared.memory = xedeek_engine::policy::TopologyMemory::Shared;
-    shared.costs = xedeek_engine::policy::StageCalibration {
-        cpu_kernel: xedeek_engine::policy::CostCurve {
+    shared.memory = TopologyMemory::Shared;
+    shared.costs = StageCalibration {
+        cpu_kernel: CostCurve {
             intercept: 15.0,
             slope: 0.0,
             knee: 1.0,
             tail_slope: 0.0,
         },
-        gpu_kernel: xedeek_engine::policy::CostCurve {
+        gpu_kernel: CostCurve {
             intercept: 10.0,
             slope: 0.0,
             knee: 1.0,
             tail_slope: 0.0,
         },
-        h2d: xedeek_engine::policy::CostCurve::linear(20.0),
-        mmap_stage: xedeek_engine::policy::CostCurve::linear(25.0),
-        cpu_dma_overlap: xedeek_engine::policy::CostCurve::linear(0.0),
-        gpu_dma_overlap: xedeek_engine::policy::CostCurve::linear(0.0),
+        h2d: CostCurve::linear(20.0),
+        mmap_stage: CostCurve::linear(25.0),
+        cpu_dma_overlap: CostCurve::linear(0.0),
+        gpu_dma_overlap: CostCurve::linear(0.0),
         shared_bytes_per_us: 256_000.0,
     };
-    let shared_work = [
-        ExpertWork {
-            expert_id: 0,
-            routed_tokens: 1,
-            packed_bytes: BYTES,
-            storage: ExpertStorage::Shared,
-        },
-        ExpertWork {
-            expert_id: 1,
-            routed_tokens: 1,
-            packed_bytes: BYTES,
-            storage: ExpertStorage::Shared,
-        },
-        ExpertWork {
-            expert_id: 2,
-            routed_tokens: 1,
-            packed_bytes: BYTES,
-            storage: ExpertStorage::Shared,
-        },
-        ExpertWork {
-            expert_id: 3,
-            routed_tokens: 1,
-            packed_bytes: BYTES,
-            storage: ExpertStorage::Shared,
-        },
-    ];
-    let mut shared_out = [Placement::Cpu; 4];
-    let shared_us = HeterogeneousMakespanPlanner::plan(
-        &shared,
-        &shared_work,
-        BranchReadyUs::default(),
-        &mut shared_out,
-    )
-    .unwrap();
-    assert!((shared_us - 34.0).abs() < 1e-6);
+    let shared_work: [ExpertWork; 4] =
+        core::array::from_fn(|i| work_item(i as u32, 1, ExpertStorage::Shared));
+    let (shared_us, shared_out) = plan_ok(&shared, &shared_work, BranchReadyUs::default());
+    assert_near(shared_us, 34.0);
     assert!(shared_out.contains(&Placement::Gpu) && shared_out.contains(&Placement::Cpu));
 
-    // All-VRAM GPU-resident topology.
     let mut all_vram = DeviceTopologyProfile::a770_7500f();
-    all_vram.usable_device_bytes = 0;
-    all_vram.staging_banks = 0;
-    all_vram.resident_host_mirror = false;
-    all_vram.costs.gpu_kernel = xedeek_engine::policy::CostCurve {
+    (
+        all_vram.usable_device_bytes,
+        all_vram.staging_banks,
+        all_vram.resident_host_mirror,
+    ) = (0, 0, false);
+    all_vram.costs.gpu_kernel = CostCurve {
         intercept: 0.95,
         slope: 0.05,
         knee: 32.0,
         tail_slope: 0.025,
     };
     let vram_work = [
-        ExpertWork {
-            expert_id: 1,
-            routed_tokens: 1,
-            packed_bytes: BYTES,
-            storage: ExpertStorage::GpuResident,
-        },
-        ExpertWork {
-            expert_id: 2,
-            routed_tokens: 32,
-            packed_bytes: BYTES,
-            storage: ExpertStorage::GpuResident,
-        },
-        ExpertWork {
-            expert_id: 3,
-            routed_tokens: 512,
-            packed_bytes: BYTES,
-            storage: ExpertStorage::GpuResident,
-        },
+        work_item(1, 1, ExpertStorage::GpuResident),
+        work_item(2, 32, ExpertStorage::GpuResident),
+        work_item(3, 512, ExpertStorage::GpuResident),
     ];
-    let mut vram_out = [Placement::Cpu; 3];
-    let vram_base = HeterogeneousMakespanPlanner::plan(
-        &all_vram,
-        &vram_work,
-        BranchReadyUs::default(),
-        &mut vram_out,
-    )
-    .unwrap();
-    let vram_delayed = HeterogeneousMakespanPlanner::plan(
+    let (vram_base, _) = plan_ok(&all_vram, &vram_work, BranchReadyUs::default());
+    let (vram_delayed, vram_out) = plan_ok(
         &all_vram,
         &vram_work,
         BranchReadyUs {
@@ -322,10 +257,8 @@ fn streaming_banks_pinned_strix_halo_h100_and_prefill_profiles() {
             gpu: 17.0,
             copy: 1e6,
         },
-        &mut vram_out,
-    )
-    .unwrap();
-    assert!((vram_delayed - (vram_base + 17.0)).abs() < 1e-6);
+    );
+    assert_near(vram_delayed, vram_base + 17.0);
     assert!(vram_out.iter().all(|&p| p == Placement::Gpu));
 }
 
@@ -341,24 +274,11 @@ proptest! {
         let work: Vec<ExpertWork> = routed
             .iter()
             .enumerate()
-            .map(|(i, &toks)| ExpertWork {
-                expert_id: i as u32,
-                routed_tokens: toks,
-                packed_bytes: BYTES,
-                storage: if i % 2 == 0 { ExpertStorage::GpuResident } else { ExpertStorage::MappedHost },
-            })
+            .map(|(i, &t)| work_item(i as u32, t, if i % 2 == 0 { ExpertStorage::GpuResident } else { ExpertStorage::MappedHost }))
             .collect();
-        let mut out = vec![Placement::Cpu; work.len()];
-        let ready = BranchReadyUs { cpu: ready_cpu, gpu: ready_gpu, copy: ready_copy };
-        let makespan = HeterogeneousMakespanPlanner::plan(&profile, &work, ready, &mut out).unwrap();
+        let (makespan, _) = plan_ok(&profile, &work, BranchReadyUs { cpu: ready_cpu, gpu: ready_gpu, copy: ready_copy });
         prop_assert!(makespan.is_finite() && makespan >= 0.0);
-        let active_cpu: f64 = work
-            .iter()
-            .filter(|e| e.routed_tokens > 0)
-            .map(|e| profile.costs.cpu_kernel.eval(f64::from(e.routed_tokens)))
-            .sum();
-        if active_cpu > 0.0 {
-            prop_assert!(makespan <= ready_cpu + active_cpu + 1e-6);
-        }
+        let active_cpu: f64 = work.iter().filter(|e| e.routed_tokens > 0).map(|e| profile.costs.cpu_kernel.eval(f64::from(e.routed_tokens))).sum();
+        prop_assert!(active_cpu == 0.0 || makespan <= ready_cpu + active_cpu + 1e-6);
     }
 }

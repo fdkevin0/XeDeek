@@ -72,11 +72,15 @@ impl CostCurve {
     /// Creates a pure proportional curve `{ intercept: 0, slope, knee: 0, tail_slope: slope }`.
     #[must_use]
     pub const fn linear(slope: f64) -> Self {
+        Self::piecewise(0.0, slope, 0.0, slope)
+    }
+
+    const fn piecewise(intercept: f64, slope: f64, knee: f64, tail_slope: f64) -> Self {
         Self {
-            intercept: 0.0,
+            intercept,
             slope,
-            knee: 0.0,
-            tail_slope: slope,
+            knee,
+            tail_slope,
         }
     }
 
@@ -139,71 +143,59 @@ pub struct DeviceTopologyProfile {
 }
 
 impl DeviceTopologyProfile {
+    const fn dedicated(
+        bank_bytes: usize,
+        experts_per_bank: usize,
+        resident_host_mirror: bool,
+        costs: StageCalibration,
+    ) -> Self {
+        Self {
+            memory: TopologyMemory::Dedicated,
+            usable_device_bytes: 2 * bank_bytes,
+            staging_bank_bytes: bank_bytes,
+            staging_banks: 2,
+            experts_per_bank,
+            copy_compute_overlap: true,
+            resident_host_mirror,
+            costs,
+        }
+    }
+
     /// Intel Arc A770 16GB + AMD Ryzen 5 7500F decode topology profile.
     #[must_use]
     pub const fn a770_7500f() -> Self {
-        let bank = 8 * StageCalibration::REFERENCE_BYTES;
-        Self {
-            memory: TopologyMemory::Dedicated,
-            usable_device_bytes: 2 * bank,
-            staging_bank_bytes: bank,
-            staging_banks: 2,
-            experts_per_bank: 8,
-            copy_compute_overlap: true,
-            resident_host_mirror: true,
-            costs: StageCalibration {
-                cpu_kernel: CostCurve {
-                    intercept: 32.4,
-                    slope: 4.6,
-                    knee: 32.0,
-                    tail_slope: 4.0,
-                },
-                gpu_kernel: CostCurve {
-                    intercept: 5.2,
-                    slope: 0.7,
-                    knee: 32.0,
-                    tail_slope: 0.35,
-                },
+        Self::dedicated(
+            8 * StageCalibration::REFERENCE_BYTES,
+            8,
+            true,
+            StageCalibration {
+                cpu_kernel: CostCurve::piecewise(32.4, 4.6, 32.0, 4.0),
+                gpu_kernel: CostCurve::piecewise(5.2, 0.7, 32.0, 0.35),
                 h2d: CostCurve::linear(95.0),
                 mmap_stage: CostCurve::linear(70.0),
                 cpu_dma_overlap: CostCurve::linear(0.03),
                 gpu_dma_overlap: CostCurve::linear(0.02),
                 shared_bytes_per_us: 0.0,
             },
-        }
+        )
     }
 
     /// Calibrated A770 + 7500F cold prefill profile scaled to `expert_bytes`.
     #[must_use]
     pub const fn a770_7500f_prefill(expert_bytes: usize, bank_experts: usize) -> Self {
-        let bank = bank_experts * expert_bytes;
-        Self {
-            memory: TopologyMemory::Dedicated,
-            usable_device_bytes: 2 * bank,
-            staging_bank_bytes: bank,
-            staging_banks: 2,
-            experts_per_bank: bank_experts,
-            copy_compute_overlap: true,
-            resident_host_mirror: false,
-            costs: StageCalibration {
-                cpu_kernel: CostCurve {
-                    intercept: 20.0,
-                    slope: 5.2,
-                    knee: 16.0,
-                    tail_slope: 6.4,
-                },
-                gpu_kernel: CostCurve {
-                    intercept: 12.0,
-                    slope: 0.7,
-                    knee: 32.0,
-                    tail_slope: 0.35,
-                },
+        Self::dedicated(
+            bank_experts * expert_bytes,
+            bank_experts,
+            false,
+            StageCalibration {
+                cpu_kernel: CostCurve::piecewise(20.0, 5.2, 16.0, 6.4),
+                gpu_kernel: CostCurve::piecewise(12.0, 0.7, 32.0, 0.35),
                 h2d: CostCurve::linear(225.0),
                 mmap_stage: CostCurve::linear(145.0),
                 cpu_dma_overlap: CostCurve::linear(0.75),
                 gpu_dma_overlap: CostCurve::linear(0.02),
                 shared_bytes_per_us: 0.0,
             },
-        }
+        )
     }
 }

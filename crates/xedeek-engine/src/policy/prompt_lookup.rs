@@ -42,53 +42,24 @@ impl PromptLookupIndex {
         if remaining < 2 || n < PROMPT_MIN_MATCH_LEN + 2 || out_drafts.is_empty() {
             return 0;
         }
-
-        let Some(candidates) = self.ring.lookup_candidates([
+        let min_need = bucket_k.min(remaining);
+        let key = [
             self.ring.at(n - 4),
             self.ring.at(n - 3),
             self.ring.at(n - 2),
             self.ring.at(n - 1),
-        ]) else {
+        ];
+        let Some(best_cand) = self.ring.best_suffix_match(
+            key,
+            PROMPT_MIN_MATCH_LEN,
+            PROMPT_MAX_CHECK_LEN,
+            n - 1,
+            min_need,
+            n,
+            |i| self.ring.at(i),
+        ) else {
             return 0;
         };
-
-        let win_lo = n.saturating_sub(PROMPT_LOOKUP_HIST_CAP as u32);
-        let min_need = bucket_k.min(remaining);
-        let mut best_cand = 0u32;
-        let mut best_ml = 0u32;
-
-        for &cand in candidates {
-            if cand == 0 || cand >= n {
-                continue;
-            }
-            if cand < PROMPT_MIN_MATCH_LEN || (cand - PROMPT_MIN_MATCH_LEN) < win_lo {
-                continue;
-            }
-            if n - 1 <= cand {
-                continue;
-            }
-            let avail = (n - 1 - cand) as usize;
-            if avail < min_need {
-                continue;
-            }
-
-            let max_check = PROMPT_MAX_CHECK_LEN.min(cand - win_lo);
-            let mut ml = 0u32;
-            while ml < max_check && self.ring.at(cand - 1 - ml) == self.ring.at(n - 1 - ml) {
-                ml += 1;
-            }
-            if ml >= PROMPT_MIN_MATCH_LEN && ml > best_ml {
-                best_ml = ml;
-                best_cand = cand;
-                if ml >= PROMPT_MAX_CHECK_LEN {
-                    break;
-                }
-            }
-        }
-
-        if best_cand == 0 {
-            return 0;
-        }
         let avail = (n - 1 - best_cand) as usize;
         let out_k = if avail >= 7 && remaining >= 7 {
             7
@@ -98,9 +69,6 @@ impl PromptLookupIndex {
             return 0;
         };
         let write_n = out_k.min(out_drafts.len());
-        for (j, dst) in out_drafts[..write_n].iter_mut().enumerate() {
-            *dst = self.ring.at(best_cand + j as u32);
-        }
-        write_n
+        self.ring.copy_from(best_cand, &mut out_drafts[..write_n])
     }
 }

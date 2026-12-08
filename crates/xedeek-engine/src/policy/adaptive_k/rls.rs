@@ -17,7 +17,7 @@ pub const VERIFY_STALL_GATE: f64 = 1.75;
 /// Minimum centered updates before trusting live RLS slope.
 pub const VERIFY_RLS_MIN_SAMPLES: u64 = 6;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct VerifySlopeRls {
     req_m_mean: f64,
     req_v_mean: f64,
@@ -26,43 +26,28 @@ pub(crate) struct VerifySlopeRls {
     rls_sxy: f64,
     rls_samples: u64,
     rls_m_mask: u32,
-    has_override: bool,
-    override_val: f64,
+    override_val: Option<f64>,
 }
 
 impl VerifySlopeRls {
     pub fn new(config_override: f64) -> Self {
-        let mut has_override = false;
-        let mut override_val = DEFAULT_RLS_SLOPE_MS;
-        if config_override.is_finite() && config_override >= 0.0 {
-            has_override = true;
-            override_val = config_override.clamp(0.0, MAX_OVERRIDE_SLOPE_MS);
-        }
+        let override_val = (config_override.is_finite() && config_override >= 0.0)
+            .then(|| config_override.clamp(0.0, MAX_OVERRIDE_SLOPE_MS));
         Self {
-            req_m_mean: 0.0,
-            req_v_mean: 0.0,
-            req_v_count: 0,
-            rls_sxx: 0.0,
-            rls_sxy: 0.0,
-            rls_samples: 0,
-            rls_m_mask: 0,
-            has_override,
             override_val,
+            ..Self::default()
         }
     }
 
     pub fn reset_all(&mut self) {
-        self.reset_request();
-        self.rls_sxx = 0.0;
-        self.rls_sxy = 0.0;
-        self.rls_samples = 0;
-        self.rls_m_mask = 0;
+        *self = Self {
+            override_val: self.override_val,
+            ..Self::default()
+        };
     }
 
     pub fn reset_request(&mut self) {
-        self.req_m_mean = 0.0;
-        self.req_v_mean = 0.0;
-        self.req_v_count = 0;
+        (self.req_m_mean, self.req_v_mean, self.req_v_count) = (0.0, 0.0, 0);
     }
 
     pub fn record(&mut self, verify_m: usize, verify_ms: f64) {
@@ -70,22 +55,12 @@ impl VerifySlopeRls {
             return;
         }
         let x = verify_m as f64;
-        if self.req_v_count == 0 {
+        // Sample 0 initializes the request mean; also replace sample 0 if a cold/paging spike drops >50%.
+        if self.req_v_count == 0 || (self.req_v_count == 1 && verify_ms < 0.5 * self.req_v_mean) {
             if verify_m < 32 {
                 self.rls_m_mask |= 1u32 << (verify_m as u32);
             }
-            self.req_m_mean = x;
-            self.req_v_mean = verify_ms;
-            self.req_v_count = 1;
-            return;
-        }
-        // Guard against a cold/paging spike on sample 0 poisoning the request mean.
-        if self.req_v_count == 1 && verify_ms < 0.5 * self.req_v_mean {
-            if verify_m < 32 {
-                self.rls_m_mask |= 1u32 << (verify_m as u32);
-            }
-            self.req_m_mean = x;
-            self.req_v_mean = verify_ms;
+            (self.req_m_mean, self.req_v_mean, self.req_v_count) = (x, verify_ms, 1);
             return;
         }
         let beta_cur = self.slope_ms();
@@ -101,8 +76,7 @@ impl VerifySlopeRls {
         let inv_n = 1.0 / (self.req_v_count as f64);
         self.req_m_mean += dm_prev * inv_n;
         self.req_v_mean += dv_prev * inv_n;
-        let dm = x - self.req_m_mean;
-        let dv = verify_ms - self.req_v_mean;
+        let (dm, dv) = (x - self.req_m_mean, verify_ms - self.req_v_mean);
         if dm_prev.abs() > 1e-9 {
             let resid = dv - beta_cur * dm;
             let dv_huber = if resid.abs() <= HUBER_DELTA_MS {
@@ -122,27 +96,25 @@ impl VerifySlopeRls {
     }
 
     #[must_use]
-    pub const fn distinct_m(&self) -> usize {
-        self.rls_m_mask.count_ones() as usize
-    }
-
-    #[must_use]
     pub fn ready(&self) -> bool {
-        self.rls_samples >= VERIFY_RLS_MIN_SAMPLES && self.distinct_m() >= 2 && self.rls_sxx > 1e-6
+        self.rls_samples >= VERIFY_RLS_MIN_SAMPLES
+            && self.rls_m_mask.count_ones() >= 2
+            && self.rls_sxx > 1e-6
     }
 
     #[must_use]
     pub fn slope_ms(&self) -> f64 {
-        if self.has_override {
-            return self.override_val;
+        if let Some(ov) = self.override_val {
+            return ov;
         }
         if !self.ready() {
             return DEFAULT_RLS_SLOPE_MS;
         }
         let beta1 = self.rls_sxy / self.rls_sxx;
-        if !beta1.is_finite() {
-            return DEFAULT_RLS_SLOPE_MS;
+        if beta1.is_finite() {
+            beta1.clamp(MIN_RLS_SLOPE_MS, MAX_RLS_SLOPE_MS)
+        } else {
+            DEFAULT_RLS_SLOPE_MS
         }
-        beta1.clamp(MIN_RLS_SLOPE_MS, MAX_RLS_SLOPE_MS)
     }
 }

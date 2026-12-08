@@ -7,28 +7,21 @@ pub const CHAIN_HIST_CAP: usize = NGRAM_RING_CAP;
 const CHAIN_MIN_GRAM: usize = 3;
 /// Default minimum suffix match length for [`ChainLookupIndex::extend_after_draft`].
 pub const CHAIN_DEFAULT_MIN_MATCH_LEN: usize = 5;
-const CHAIN_MAX_CHECK_LEN: usize = 16;
+const CHAIN_MAX_CHECK_LEN: u32 = 16;
 
 /// Numerically stable softmax probability of `chosen_idx` over a top-K score slice.
 #[must_use]
 pub fn topk_softmax_prob(scores: &[f32], chosen_idx: usize) -> f32 {
-    if scores.is_empty() || chosen_idx >= scores.len() {
+    let Some(&chosen) = scores.get(chosen_idx) else {
         return 0.0;
+    };
+    let max_v = scores.iter().copied().fold(scores[0], f32::max);
+    let denom: f32 = scores.iter().map(|&s| (s - max_v).exp()).sum();
+    if denom.is_finite() && denom > 0.0 {
+        (chosen - max_v).exp() / denom
+    } else {
+        0.0
     }
-    let mut max_v = scores[0];
-    for &s in &scores[1..] {
-        if s > max_v {
-            max_v = s;
-        }
-    }
-    let mut denom = 0.0f32;
-    for &s in scores {
-        denom += (s - max_v).exp();
-    }
-    if !denom.is_finite() || denom <= 0.0 {
-        return 0.0;
-    }
-    (scores[chosen_idx] - max_v).exp() / denom
 }
 
 /// Truncates a draft burst at the first position `t >= min_k` where cumulative
@@ -48,10 +41,7 @@ pub fn topk_softmax_prob(scores: &[f32], chosen_idx: usize) -> f32 {
 /// ```
 #[must_use]
 pub fn truncate_draft_by_confidence(step_probs: &[f32], draft_conf: f32, min_k: usize) -> usize {
-    if step_probs.is_empty() {
-        return 0;
-    }
-    if draft_conf <= 0.0 {
+    if step_probs.is_empty() || draft_conf <= 0.0 {
         return step_probs.len();
     }
     let keep_min = min_k.clamp(1, step_probs.len());
@@ -110,58 +100,30 @@ impl ChainLookupIndex {
         if total_len < min_ml || count < min_ml.saturating_add(1) {
             return 0;
         }
-
-        let seq_at = |idx: u32| -> i32 {
+        let seq_at = |idx: u32| {
             if idx < count {
                 self.ring.at(idx)
             } else {
                 draft_tokens[(idx - count) as usize]
             }
         };
-
-        let Some(candidates) = self.ring.lookup_candidates([
+        let key = [
             seq_at(total_len - 3),
             seq_at(total_len - 2),
             seq_at(total_len - 1),
-        ]) else {
+        ];
+        let Some(best_cand) = self.ring.best_suffix_match(
+            key,
+            min_ml,
+            CHAIN_MAX_CHECK_LEN,
+            count,
+            0,
+            total_len,
+            seq_at,
+        ) else {
             return 0;
         };
-
-        let win_lo = count.saturating_sub(CHAIN_HIST_CAP as u32);
-        let mut best_cand = 0u32;
-        let mut best_ml = 0u32;
-
-        for &cand in candidates {
-            if cand == 0 || cand >= count {
-                continue;
-            }
-            if cand < min_ml || (cand - min_ml) < win_lo {
-                continue;
-            }
-            let max_check = (CHAIN_MAX_CHECK_LEN as u32)
-                .min(cand - win_lo)
-                .min(total_len - win_lo);
-            let mut ml = 0u32;
-            while ml < max_check && self.ring.at(cand - 1 - ml) == seq_at(total_len - 1 - ml) {
-                ml += 1;
-            }
-            if ml >= min_ml && ml > best_ml {
-                best_ml = ml;
-                best_cand = cand;
-                if ml >= CHAIN_MAX_CHECK_LEN as u32 {
-                    break;
-                }
-            }
-        }
-
-        if best_cand == 0 {
-            return 0;
-        }
-        let avail = (count - best_cand) as usize;
-        let out_n = out_append.len().min(avail);
-        for (j, dst) in out_append[..out_n].iter_mut().enumerate() {
-            *dst = self.ring.at(best_cand + j as u32);
-        }
-        out_n
+        let out_n = out_append.len().min((count - best_cand) as usize);
+        self.ring.copy_from(best_cand, &mut out_append[..out_n])
     }
 }

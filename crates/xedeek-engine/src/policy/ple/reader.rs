@@ -66,33 +66,28 @@ impl PleNgramReader {
     /// Opens a PLE table file safely into an owned buffer after checking file length.
     pub fn open_file(&mut self, path: impl AsRef<Path>) -> Result<(), PolicyError> {
         self.close();
-        let meta = fs::metadata(path.as_ref())?;
-        if (meta.len() as usize) < self.total_table_bytes {
+        if (fs::metadata(path.as_ref())?.len() as usize) < self.total_table_bytes {
             return Err(PolicyError::PleTable(
                 "file smaller than expected PLE table",
             ));
         }
-        let bytes = fs::read(path.as_ref())?;
-        self.attach_bytes(bytes)
+        self.attach_bytes(fs::read(path.as_ref())?)
     }
 
     /// Releases the attached backing table.
     pub fn close(&mut self) {
         self.data = None;
     }
-
     /// Returns the reader configuration.
     #[must_use]
     pub const fn config(&self) -> &PleNgramConfig {
         &self.cfg
     }
-
     /// Returns current cache lookup statistics.
     #[must_use]
     pub const fn stats(&self) -> &PleCacheStats {
         &self.stats
     }
-
     /// Resets hit/miss statistics.
     pub fn reset_stats(&mut self) {
         self.stats = PleCacheStats::default();
@@ -100,9 +95,7 @@ impl PleNgramReader {
 
     /// Invalidates all cached dequantized rows.
     pub fn clear_cache(&mut self) {
-        for e in &mut self.cache_tags {
-            *e = CacheEntry::default();
-        }
+        self.cache_tags.fill(CacheEntry::default());
         self.lru_clock = 0;
     }
 
@@ -114,8 +107,7 @@ impl PleNgramReader {
             h = mix64(h ^ u64::from(tok_prev2 as u32));
         }
         h = mix64(h ^ u64::from(tok_prev1 as u32));
-        h = mix64(h ^ u64::from(tok_cur as u32));
-        h % self.cfg.num_rows_per_head
+        mix64(h ^ u64::from(tok_cur as u32)) % self.cfg.num_rows_per_head
     }
 
     /// Bounds-checked $O(1)$ lookup of `(head_idx, row_idx)` through the 8-way cache.
@@ -129,18 +121,16 @@ impl PleNgramReader {
             .data
             .as_ref()
             .ok_or(PolicyError::PleTable("table not opened"))?;
-
         let global_row = u64::from(head_idx) * self.cfg.num_rows_per_head + row_idx;
-        let set_idx = (global_row & u64::from(self.cfg.cache_sets - 1)) as usize;
-        let set_base = set_idx * PLE_CACHE_WAYS;
+        let set_base =
+            ((global_row & u64::from(self.cfg.cache_sets - 1)) as usize) * PLE_CACHE_WAYS;
         let row_dim = self.cfg.row_dim as usize;
 
         self.stats.lookups += 1;
         self.lru_clock += 1;
         let tick = self.lru_clock;
 
-        let mut victim_way = 0usize;
-        let mut oldest_tick = u64::MAX;
+        let (mut victim_way, mut oldest_tick) = (0usize, u64::MAX);
         for w in 0..PLE_CACHE_WAYS {
             let entry = &mut self.cache_tags[set_base + w];
             if entry.valid && entry.tag == global_row {
@@ -150,23 +140,21 @@ impl PleNgramReader {
                 return Ok(&self.cache_values[off..off + row_dim]);
             }
             if !entry.valid {
-                victim_way = w;
-                oldest_tick = 0;
+                (victim_way, oldest_tick) = (w, 0);
             } else if entry.lru_tick < oldest_tick {
-                oldest_tick = entry.lru_tick;
-                victim_way = w;
+                (oldest_tick, victim_way) = (entry.lru_tick, w);
             }
         }
 
         self.stats.cache_misses += 1;
         let line_idx = set_base + victim_way;
         let src_start = (global_row as usize) * self.row_bytes;
-        let src_end = src_start + self.row_bytes;
-        let src_bytes = table
-            .get(src_start..src_end)
-            .ok_or(PolicyError::OutOfRange(
-                "PLE table byte slice out of bounds",
-            ))?;
+        let src_bytes =
+            table
+                .get(src_start..src_start + self.row_bytes)
+                .ok_or(PolicyError::OutOfRange(
+                    "PLE table byte slice out of bounds",
+                ))?;
         let dst_off = line_idx * row_dim;
         self.cache_tags[line_idx].valid = false;
         dequantize_ple_w4a16_row(
@@ -191,8 +179,7 @@ impl PleNgramReader {
         tok_cur: i32,
         out_fp32: &mut [f32],
     ) -> Result<(), PolicyError> {
-        let heads = self.cfg.total_heads();
-        let row_dim = self.cfg.row_dim as usize;
+        let (heads, row_dim) = (self.cfg.total_heads(), self.cfg.row_dim as usize);
         if out_fp32.len() < (heads as usize) * row_dim {
             return Err(PolicyError::InvalidArgument(
                 "lookup_token: out_fp32 too short",
@@ -201,8 +188,7 @@ impl PleNgramReader {
         for h in 0..heads {
             let row_idx = self.hash_ngram(h, tok_prev2, tok_prev1, tok_cur);
             let row = self.fetch_row(h, row_idx)?;
-            let start = (h as usize) * row_dim;
-            out_fp32[start..start + row_dim].copy_from_slice(row);
+            out_fp32[(h as usize) * row_dim..(h as usize + 1) * row_dim].copy_from_slice(row);
         }
         Ok(())
     }

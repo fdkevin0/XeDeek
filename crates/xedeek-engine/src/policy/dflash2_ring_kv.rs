@@ -50,11 +50,10 @@ impl DFlash2RingKvLayout {
         } else {
             DFLASH2_DEFAULT_RING_CAP
         };
-        let kv_ring_cap = max_ctx.min(win_cap);
         Ok(Self {
             max_ctx,
             sliding_window: sliding_window as usize,
-            kv_ring_cap,
+            kv_ring_cap: max_ctx.min(win_cap),
         })
     }
 
@@ -76,9 +75,10 @@ impl DFlash2RingKvLayout {
     #[must_use]
     pub const fn physical_slot(&self, logical_pos: usize) -> usize {
         if self.kv_ring_cap == 0 {
-            return 0;
+            0
+        } else {
+            logical_pos % self.kv_ring_cap
         }
-        logical_pos % self.kv_ring_cap
     }
 
     /// Lowest logical token position still resident in the ring at `ctx_len`.
@@ -113,6 +113,21 @@ pub struct DFlash2FactoredRope {
     pub lo: Vec<f32>,
     /// Contiguous `[hi_rows, 2, half_dim]` table.
     pub hi: Vec<f32>,
+}
+
+fn fill_rope_table(rows: usize, head_dim: usize, step: f64, inv_freq: &[f64]) -> Vec<f32> {
+    let half = inv_freq.len();
+    let mut tbl = vec![0.0f32; rows * head_dim];
+    for r in 0..rows {
+        let pos = (r as f64) * step;
+        let base = r * head_dim;
+        for (i, &freq) in inv_freq.iter().enumerate() {
+            let ang = pos * freq;
+            tbl[base + i] = ang.cos() as f32;
+            tbl[base + half + i] = ang.sin() as f32;
+        }
+    }
+    tbl
 }
 
 impl DFlash2FactoredRope {
@@ -157,36 +172,16 @@ impl DFlash2FactoredRope {
                 "DFlash2FactoredRope::build requires max_ctx > 0 and positive even head_dim",
             ));
         }
-        let lo_rows = Self::calc_lo_rows(max_ctx);
-        let hi_rows = Self::calc_hi_rows(max_ctx);
-        let half_dim = head_dim / 2;
-        let mut lo = vec![0.0f32; Self::lo_elems(max_ctx, head_dim)];
-        let mut hi = vec![0.0f32; Self::hi_elems(max_ctx, head_dim)];
-
-        let theta = f64::from(rope_theta);
-        let d = head_dim as f64;
+        let (lo_rows, hi_rows, half_dim) = (
+            Self::calc_lo_rows(max_ctx),
+            Self::calc_hi_rows(max_ctx),
+            head_dim / 2,
+        );
         let inv_freq: Vec<f64> = (0..half_dim)
-            .map(|i| 1.0 / theta.powf((2.0 * i as f64) / d))
+            .map(|i| 1.0 / f64::from(rope_theta).powf((2.0 * i as f64) / head_dim as f64))
             .collect();
-
-        for r in 0..lo_rows {
-            let base = r * head_dim;
-            for (i, &freq) in inv_freq.iter().enumerate() {
-                let ang = (r as f64) * freq;
-                lo[base + i] = ang.cos() as f32;
-                lo[base + half_dim + i] = ang.sin() as f32;
-            }
-        }
-        for q in 0..hi_rows {
-            let base = q * head_dim;
-            let pos_hi = (q as f64) * (DFLASH2_ROPE_BLOCK_SIZE as f64);
-            for (i, &freq) in inv_freq.iter().enumerate() {
-                let ang = pos_hi * freq;
-                hi[base + i] = ang.cos() as f32;
-                hi[base + half_dim + i] = ang.sin() as f32;
-            }
-        }
-
+        let lo = fill_rope_table(lo_rows, head_dim, 1.0, &inv_freq);
+        let hi = fill_rope_table(hi_rows, head_dim, DFLASH2_ROPE_BLOCK_SIZE as f64, &inv_freq);
         Ok(Self {
             lo_rows,
             hi_rows,
@@ -201,18 +196,17 @@ impl DFlash2FactoredRope {
         if i >= self.half_dim {
             return Err(PolicyError::OutOfRange("RoPE dim index >= half_dim"));
         }
-        let row_stride = 2 * self.half_dim;
-        let lo_idx = pos & DFLASH2_ROPE_BLOCK_MASK;
-        let hi_idx = pos >> DFLASH2_ROPE_BLOCK_SHIFT;
+        let (lo_idx, hi_idx) = (
+            pos & DFLASH2_ROPE_BLOCK_MASK,
+            pos >> DFLASH2_ROPE_BLOCK_SHIFT,
+        );
         if lo_idx >= self.lo_rows || hi_idx >= self.hi_rows {
             return Err(PolicyError::OutOfRange("RoPE position out of range"));
         }
-        let lo_base = lo_idx * row_stride;
-        let hi_base = hi_idx * row_stride;
-        let c_lo = self.lo[lo_base + i];
-        let s_lo = self.lo[lo_base + self.half_dim + i];
-        let c_hi = self.hi[hi_base + i];
-        let s_hi = self.hi[hi_base + self.half_dim + i];
+        let stride = 2 * self.half_dim;
+        let (lb, hb) = (lo_idx * stride + i, hi_idx * stride + i);
+        let (c_lo, s_lo) = (self.lo[lb], self.lo[lb + self.half_dim]);
+        let (c_hi, s_hi) = (self.hi[hb], self.hi[hb + self.half_dim]);
         Ok((c_hi * c_lo - s_hi * s_lo, s_hi * c_lo + c_hi * s_lo))
     }
 }
