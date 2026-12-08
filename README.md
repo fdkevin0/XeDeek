@@ -2,19 +2,7 @@
 
 Pure Safe Rust (`6/8` `#![forbid(unsafe_code)]`) + zero-SYCL Intel Level Zero ESIMD LLM engine for **Intel Arc A770 16GB** (`acm-g10`) and **AVX-512/AVX2 CPU MoE**.
 
-- **Direct HF Safetensors (`0 B` cache)**: AutoRound (`W3_GU_W4_DN`, `W4A16_G128`), `MXFP4_G32`, `NVFP4_G16`, GPTQ/`compressed-tensors`, FP8/BF16, `DFlash`/`DFlash2`/`EAGLE-3`, zero `libsycl`/Python runtime deps.
-
-## Benchmarks (Arc A770 16GB)
-
-5 highlights on A770 16GB + Ryzen 5 7500F; full 12-model matrix & qualification in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
-
-| Model | `pp512` | `tg128` | Spec-Bench / Fit |
-|---|---:|---:|---|
-| `Qwen4-35B-A3B` (`W3/W4`) | `1,990` | `137.1` | `155.8` MTP · `162.5` (`B=4`) |
-| `Qwen3.8-Flash-Next` (`180B W3/W4`) | `468` | `51.1` | `53.4` MTP · `55.1 GiB` RAM |
-| `GLM-4.7-Flash` (`30B MLA`) | `698` | `59.4` | `16K` 64/64 · `128K` in `15.3G` |
-| `gpt-oss-20b` (`MXFP4`) | `622` | `108.7` | `110.6` · `128K` in `12.25G` |
-| `Llama-3.1-8B-Instruct` | `3,716` | `86.5` | `87.5` · `4.93G` VRAM |
+Direct HF Safetensors loading (`0 B` cache): AutoRound (`W3_GU_W4_DN`, `W4A16_G128`), `MXFP4_G32`, `NVFP4_G16`, GPTQ/`compressed-tensors`, FP8/BF16, `DFlash`/`DFlash2`/`EAGLE-3`, zero `libsycl`/Python runtime deps.
 
 ## Quick Start
 
