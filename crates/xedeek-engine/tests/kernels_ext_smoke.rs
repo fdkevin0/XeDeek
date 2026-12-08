@@ -159,26 +159,28 @@ fn kernels_ext_a770_smoke() {
         },
     )
     .unwrap();
-    gqa_sparse_decode_256(
-        &catalog,
-        sink,
-        pa,
-        Some(pb),
-        pb,
-        pc,
-        pb,
-        pc,
-        pc,
-        pc,
-        pc,
-        2048,
-        pa,
-        1,
-        24,
-        2,
-        AttnGateType::Sigmoid,
-    )
-    .unwrap();
+    xedeek_l0::AttnKernels::new(&catalog)
+        .gqa_sparse_decode_256(
+            sink,
+            pa,
+            Some(pb),
+            pb,
+            pc,
+            pb,
+            pc,
+            pc,
+            pc,
+            pc,
+            2048,
+            pa,
+            1,
+            24,
+            2,
+            AttnGateType::Sigmoid,
+            None,
+            &[],
+        )
+        .unwrap();
     xedeek_l0::AttnKernels::new(&catalog)
         .gqa_usm_sparse_decode_256(
             sink,
@@ -209,8 +211,12 @@ fn kernels_ext_a770_smoke() {
         .unwrap();
 
     // GEMV / GDN / QSA prefill / F16->F32
-    w4a16_linear_split_ext(&catalog, sink, pa, pb, pc, pc, 256, pb, 128, 0, 0, 16, 256).unwrap();
-    w4a16_linear_split_ext(&catalog, sink, pa, pb, pc, pc, 256, pb, 128, 0, 0, 32, 256).unwrap();
+    xedeek_l0::W4a16Kernels::new(&catalog)
+        .w4a16_linear_split(sink, pa, pb, pc, pc, 256, pb, 128, 0, 0, 16, 256, None, &[])
+        .unwrap();
+    xedeek_l0::W4a16Kernels::new(&catalog)
+        .w4a16_linear_split(sink, pa, pb, pc, pc, 256, pb, 128, 0, 0, 32, 256, None, &[])
+        .unwrap();
     fused_w4a16_gate_up_silu(&catalog, sink, pa, pb, pc, pc, 1, 640, 2560).unwrap();
     fused_w4a16_gate_up_silu(&catalog, sink, pa, pb, pc, pc, 4, 640, 2560).unwrap();
     fused_w4a16_gate_up_silu(&catalog, sink, pa, pb, pc, pc, 32, 640, 2560).unwrap();
@@ -446,26 +452,28 @@ fn check_sparse_decode_zero_ulp(
         .unwrap();
 
     let gate_opt = (gate_type != AttnGateType::None).then_some(d_gate.device_addr());
-    gqa_sparse_decode_256(
-        catalog,
-        sink,
-        d_q.device_addr(),
-        gate_opt,
-        k_pages.device_addr(),
-        k_scales.device_addr(),
-        v_pages.device_addr(),
-        v_scales.device_addr(),
-        pt.device_addr(),
-        d_row_slots.device_addr(),
-        d_row_counts.device_addr(),
-        row_slot_stride as i32,
-        d_out_sparse.device_addr(),
-        m as i32,
-        n_heads as i32,
-        n_kv_heads as i32,
-        gate_type,
-    )
-    .unwrap();
+    xedeek_l0::AttnKernels::new(catalog)
+        .gqa_sparse_decode_256(
+            sink,
+            d_q.device_addr(),
+            gate_opt,
+            k_pages.device_addr(),
+            k_scales.device_addr(),
+            v_pages.device_addr(),
+            v_scales.device_addr(),
+            pt.device_addr(),
+            d_row_slots.device_addr(),
+            d_row_counts.device_addr(),
+            row_slot_stride as i32,
+            d_out_sparse.device_addr(),
+            m as i32,
+            n_heads as i32,
+            n_kv_heads as i32,
+            gate_type,
+            None,
+            &[],
+        )
+        .unwrap();
 
     let dense_pages = 32usize;
     let mut h_k_dense = PinnedHostBuffer::alloc_aligned(ctx, dense_pages * page_data_b).unwrap();

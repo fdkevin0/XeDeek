@@ -13,9 +13,8 @@ pub(crate) use xedeek_core::ExpertQuant;
 use xedeek_core::TensorDType;
 use xedeek_cpu_moe::MoeWeightFormat;
 use xedeek_l0::{
-    ArenaAlloc, ComputeSink, DeviceArena, DeviceBuffer, Event, EventPool, GroupCount, GroupSize,
-    HotKernel, ImmediateList, KernelCatalog, KernelUnit, L0Context, L0Error, L0Result, L0Runtime,
-    LaunchArgs, PinnedHostBuffer,
+    ArenaAlloc, ComputeSink, DeviceArena, DeviceBuffer, Event, EventPool, HotKernel, ImmediateList,
+    KernelCatalog, KernelUnit, L0Context, L0Error, L0Result, L0Runtime, PinnedHostBuffer,
 };
 use xedeek_runtime::api::{GenMetrics, GenerateRequest, ResponseFormatMode, TokenBatch};
 use xedeek_runtime::sampler::{
@@ -999,17 +998,10 @@ pub fn capture_aux_slice<S: ComputeSink + ?Sized>(
     num_aux: i32,
     aux_slot: i32,
 ) -> L0Result<()> {
-    if m <= 0
-        || hidden <= 0
-        || (hidden % 128) != 0
-        || num_aux <= 0
-        || aux_slot < 0
-        || aux_slot >= num_aux
-    {
-        return Err(L0Error::InvalidArgument(format!(
-            "capture_aux_slice invalid dims: m={m}, hidden={hidden}, num_aux={num_aux}, aux_slot={aux_slot}"
-        )));
-    }
+    xedeek_l0::ensure_l0_arg!(
+        m > 0 && hidden > 0 && (hidden % 128) == 0 && num_aux > 0 && (0..num_aux).contains(&aux_slot),
+        "capture_aux_slice invalid dims: m={m}, hidden={hidden}, num_aux={num_aux}, aux_slot={aux_slot}"
+    );
     let kernel = catalog.hot_or_find(
         Some(HotKernel::CaptureAuxSlice),
         KernelUnit::NormsRope,
@@ -1020,22 +1012,10 @@ pub fn capture_aux_slice<S: ComputeSink + ?Sized>(
         },
     )?;
     let chunks = hidden / 128;
-    let wg_x = ((chunks + 7) / 8) as u32;
-    let args = LaunchArgs::new()
-        .scalar_i32(chunks)
-        .scalar_i32(hidden)
-        .scalar_i32(num_aux)
-        .scalar_i32(aux_slot)
-        .device_addr(residual)
-        .device_addr(aux_hidden);
-    sink.launch_kernel(
-        kernel,
-        GroupSize::new(8, 1, 1),
-        GroupCount::new(wg_x, m as u32, 1),
-        &args,
-        None,
-        &[],
-    )
+    let args = xedeek_l0::launch_args![
+        i32: chunks, i32: hidden, i32: num_aux, i32: aux_slot, ptr: residual, ptr: aux_hidden,
+    ];
+    sink.exec_2d(kernel, (8, 1), (((chunks + 7) / 8) as u32, m as u32), &args)
 }
 
 /// Returns the matching `xedeek-cpu-moe` [`MoeWeightFormat`] for `W3A16G64`/`W4A16G128`

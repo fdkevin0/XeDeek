@@ -1,12 +1,12 @@
 //! Dynamic Hyper-Connections (DHC4), RMSNorm, residual add, embedding, argmax, and TopK64 launchers.
 
+use crate::catalog::{ComputeSink, KernelCatalog};
+use crate::ensure_l0_arg;
 use crate::error::{L0Error, L0Result};
 use crate::event::Event;
 use crate::hot_kernels::HotKernel;
-use crate::module::{GroupCount, GroupSize, LaunchArgs};
+use crate::launch_args;
 use crate::unit::KernelUnit;
-
-use crate::catalog::{ComputeSink, KernelCatalog};
 
 /// Weight quantization format for Dynamic Hyper-Connections (`dhc4_fused_*`) projections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,101 +134,60 @@ impl<'a> MiscKernels<'a> {
     pub const fn new(catalog: &'a KernelCatalog) -> Self {
         Self(catalog)
     }
-    // -----------------------------------------------------------------------
-    // 3. Dynamic Hyper-Connections (`dhc4_fused_2k`, `hc_*`) & GDN AB/Q8
-    // -----------------------------------------------------------------------
 
     /// Launch Kernel 1 of `dhc4_fused_2k`: 4-stream RMSNorm + optional inject_post +
     /// W4A16_G128 or Q8_0_G128 down + SiLU(0.25*x) + zero-pad (`m in 1..=8`).
     pub fn dhc4_fused_norm_down_silu<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        params: &DhcNormDownSiluArgs,
+        p: &DhcNormDownSiluArgs,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        let m = params.m;
-        let hidden = params.hidden;
-        let lowrank = params.lowrank;
-        let up_k_pad = params.up_k_pad;
-        if m <= 0
-            || m > 8
-            || hidden <= 0
-            || (hidden % 32) != 0
-            || lowrank <= 0
-            || (lowrank % 16) != 0
-            || up_k_pad < lowrank
-            || (up_k_pad % 16) != 0
-        {
-            return Err(L0Error::InvalidArgument(format!(
-                "dhc4_fused_norm_down_silu invalid args: m={m}, hidden={hidden}, lowrank={lowrank}, up_k_pad={up_k_pad}"
-            )));
-        }
-        let is_q8 = params.format == DhcWeightFormat::Q8_0;
-        let stream_threads = if (hidden % 1280) == 0 { 10 } else { 8 };
+        let (m, hidden, lowrank, up_k_pad) = (p.m, p.hidden, p.lowrank, p.up_k_pad);
+        ensure_l0_arg!(
+            (1..=8).contains(&m)
+                && hidden > 0
+                && (hidden % 32) == 0
+                && lowrank > 0
+                && (lowrank % 16) == 0
+                && up_k_pad >= lowrank
+                && (up_k_pad % 16) == 0,
+            "dhc4_fused_norm_down_silu invalid args: m={m}, hidden={hidden}, lowrank={lowrank}, up_k_pad={up_k_pad}"
+        );
+        let is_q8 = p.format == DhcWeightFormat::Q8_0;
+        let st = if (hidden % 1280) == 0 { 10 } else { 8 };
+        let (m_idx, st10) = ((m - 1) as usize, st == 10);
         let hot = Some(if is_q8 {
-            HotKernel::Dhc4Q8FusedNormDownSilu {
-                m_idx: (m - 1) as usize,
-                st10: stream_threads == 10,
-            }
+            HotKernel::Dhc4Q8FusedNormDownSilu { m_idx, st10 }
         } else {
-            HotKernel::Dhc4FusedNormDownSilu {
-                m_idx: (m - 1) as usize,
-                st10: stream_threads == 10,
-            }
+            HotKernel::Dhc4FusedNormDownSilu { m_idx, st10 }
         });
+        let q8 = if is_q8 { "_q8" } else { "" };
         let kernel = self.0.hot_or_find_esimd(hot, KernelUnit::HcQsaPle, || {
-            if is_q8 {
-                format!("launch_dhc4_q8_fused_norm_down_silu_implILi{m}ELi{stream_threads}EE")
-            } else {
-                format!("launch_dhc4_fused_norm_down_silu_implILi{m}ELi{stream_threads}EE")
-            }
+            format!("launch_dhc4{q8}_fused_norm_down_silu_implILi{m}ELi{st}EE")
         })?;
-
-        let local = (4 * stream_threads) as u32;
-        let hc_h = 4 * hidden;
-        let num_down_tiles = lowrank / 16;
-        let num_k_groups = hc_h / 128;
-        let do_inject = params.inject_w_f16.is_some() && params.out_post.is_some();
-        let has_prev = params.prev_block_out.is_some() && params.prev_h_post.is_some();
-        let write_prev = has_prev && params.x_hc_injected_out.is_some();
-        let fast_m2_role2 = m == 2 && do_inject && !has_prev && hidden == stream_threads * 256;
+        let (hc_h, num_down_tiles) = (4 * hidden, lowrank / 16);
+        let do_inject = p.inject_w_f16.is_some() && p.out_post.is_some();
+        let has_prev = p.prev_block_out.is_some() && p.prev_h_post.is_some();
+        let write_prev = has_prev && p.x_hc_injected_out.is_some();
+        let fast_m2_role2 = m == 2 && do_inject && !has_prev && hidden == st * 256;
         let role2_wgs = if (m == 1 && do_inject) || fast_m2_role2 {
             4
         } else {
             m
         };
-        let total_wgs = (num_down_tiles + role2_wgs) as u32;
-        let inv_h = 1.0f32 / (hidden as f32);
-
-        let args = LaunchArgs::new()
-            .scalar_i32(hidden)
-            .scalar_i32(num_down_tiles)
-            .scalar_i32(up_k_pad)
-            .scalar_i32(lowrank)
-            .device_addr(params.out_mid_pad)
-            .device_addr(params.x_hc)
-            .device_addr(params.hc_norm_w)
-            .device_addr(params.out_normed)
-            .scalar_bool(has_prev)
-            .device_addr(params.prev_h_post.unwrap_or(0))
-            .device_addr(params.prev_block_out.unwrap_or(0))
-            .scalar_bool(write_prev)
-            .scalar_bool(do_inject)
-            .device_addr(params.x_hc_injected_out.unwrap_or(0))
-            .scalar_f32(inv_h)
-            .scalar_f32(params.eps)
-            .scalar_i32(hc_h)
-            .device_addr(params.inject_w_f16.unwrap_or(0))
-            .device_addr(params.out_post.unwrap_or(0))
-            .scalar_i32(num_k_groups)
-            .device_addr(params.down_w)
-            .device_addr(params.down_s);
-
-        sink.launch_kernel(
+        let args = launch_args![
+            i32: hidden, i32: num_down_tiles, i32: up_k_pad, i32: lowrank, ptr: p.out_mid_pad,
+            ptr: p.x_hc, ptr: p.hc_norm_w, ptr: p.out_normed, bool: has_prev, opt: p.prev_h_post,
+            opt: p.prev_block_out, bool: write_prev, bool: do_inject, opt: p.x_hc_injected_out,
+            f32: 1.0f32 / (hidden as f32), f32: p.eps, i32: hc_h, opt: p.inject_w_f16,
+            opt: p.out_post, i32: hc_h / 128, ptr: p.down_w, ptr: p.down_s,
+        ];
+        sink.launch_1d(
             kernel,
-            GroupSize::d1(local),
-            GroupCount::d1(total_wgs),
+            (4 * st) as u32,
+            (num_down_tiles + role2_wgs) as u32,
             &args,
             signal,
             wait,
@@ -239,88 +198,54 @@ impl<'a> MiscKernels<'a> {
     pub fn dhc4_fused_up_gated_mix<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        params: &DhcUpGatedMixArgs,
+        p: &DhcUpGatedMixArgs,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        let m = params.m;
-        let hidden = params.hidden;
-        let up_k_pad = params.up_k_pad;
-        if m <= 0
-            || m > 8
-            || hidden <= 0
-            || (hidden % 32) != 0
-            || up_k_pad <= 0
-            || (up_k_pad % 128) != 0
-        {
-            return Err(L0Error::InvalidArgument(format!(
-                "dhc4_fused_up_gated_mix invalid args: m={m}, hidden={hidden}, up_k_pad={up_k_pad}"
-            )));
-        }
-        let is_q8 = params.format == DhcWeightFormat::Q8_0;
-        let (split_k, sk_idx) = if ((up_k_pad / 128) % 3) == 0 {
+        let (m, hidden, up_k_pad) = (p.m, p.hidden, p.up_k_pad);
+        ensure_l0_arg!(
+            (1..=8).contains(&m)
+                && hidden > 0
+                && (hidden % 32) == 0
+                && up_k_pad > 0
+                && (up_k_pad % 128) == 0,
+            "dhc4_fused_up_gated_mix invalid args: m={m}, hidden={hidden}, up_k_pad={up_k_pad}"
+        );
+        let is_q8 = p.format == DhcWeightFormat::Q8_0;
+        let num_k_groups = up_k_pad / 128;
+        let (split_k, sk_idx) = if (num_k_groups % 3) == 0 {
             (3, 2)
-        } else if m <= 2 && ((up_k_pad / 128) % 2) == 0 {
+        } else if m <= 2 && (num_k_groups % 2) == 0 {
             (2, 1)
         } else {
             (1, 0)
         };
+        let m_idx = (m - 1) as usize;
         let hot = Some(if is_q8 {
-            HotKernel::Dhc4Q8FusedUpGatedMix {
-                m_idx: (m - 1) as usize,
-                sk_idx,
-            }
+            HotKernel::Dhc4Q8FusedUpGatedMix { m_idx, sk_idx }
         } else {
-            HotKernel::Dhc4FusedUpGatedMix {
-                m_idx: (m - 1) as usize,
-                sk_idx,
-            }
+            HotKernel::Dhc4FusedUpGatedMix { m_idx, sk_idx }
         });
+        let q8 = if is_q8 { "_q8" } else { "" };
         let kernel = self.0.hot_or_find_esimd(hot, KernelUnit::HcQsaPle, || {
-            if is_q8 {
-                format!("launch_dhc4_q8_fused_up_gated_mix_implILi{m}ELi{split_k}EE")
-            } else {
-                format!("launch_dhc4_fused_up_gated_mix_implILi{m}ELi{split_k}EE")
-            }
+            format!("launch_dhc4{q8}_fused_up_gated_mix_implILi{m}ELi{split_k}EE")
         })?;
-
         let wg_h_tiles = if split_k == 1 || (m == 1 && split_k == 2) {
             2
         } else {
             1
         };
-        let local = (wg_h_tiles * 4 * split_k) as u32;
         let num_h_tiles = hidden / 16;
-        let num_wgs = (num_h_tiles / wg_h_tiles) as u32;
-        let num_k_groups = up_k_pad / 128;
-
-        let args = if m == 1 {
-            LaunchArgs::new()
-                .scalar_i32(num_h_tiles)
-                .scalar_i32(num_k_groups)
-                .scalar_i32(hidden)
-                .device_addr(params.mid_pad)
-                .device_addr(params.up_w)
-                .device_addr(params.up_s)
-                .device_addr(params.hc_normed)
-                .device_addr(params.out_mixed)
-        } else {
-            LaunchArgs::new()
-                .scalar_i32(num_h_tiles)
-                .scalar_i32(num_k_groups)
-                .scalar_i32(hidden)
-                .device_addr(params.up_w)
-                .device_addr(params.mid_pad)
-                .scalar_i32(up_k_pad)
-                .device_addr(params.up_s)
-                .device_addr(params.hc_normed)
-                .device_addr(params.out_mixed)
-        };
-
-        sink.launch_kernel(
+        let args = launch_args![
+            i32: num_h_tiles, i32: num_k_groups, i32: hidden,
+            if m == 1 => { ptr: p.mid_pad, ptr: p.up_w },
+            if m != 1 => { ptr: p.up_w, ptr: p.mid_pad, i32: up_k_pad },
+            ptr: p.up_s, ptr: p.hc_normed, ptr: p.out_mixed,
+        ];
+        sink.launch_1d(
             kernel,
-            GroupSize::d1(local),
-            GroupCount::d1(num_wgs),
+            (wg_h_tiles * 4 * split_k) as u32,
+            (num_h_tiles / wg_h_tiles) as u32,
             &args,
             signal,
             wait,
@@ -331,30 +256,30 @@ impl<'a> MiscKernels<'a> {
     pub fn dhc4_fused_2k<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        params: &DhcFused2kArgs,
+        p: &DhcFused2kArgs,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
         self.dhc4_fused_norm_down_silu(
             sink,
             &DhcNormDownSiluArgs {
-                format: params.format,
-                x_hc: params.x_hc,
-                hc_norm_w: params.hc_norm_w,
-                inject_w_f16: params.inject_w_f16,
-                down_w: params.down_w,
-                down_s: params.down_s,
-                out_normed: params.hc_normed_scratch,
-                out_mid_pad: params.hc_mid_pad_scratch,
-                out_post: params.out_post,
-                hidden: params.hidden,
-                lowrank: params.lowrank,
-                up_k_pad: params.up_k_pad,
-                eps: params.eps,
-                m: params.m,
-                prev_block_out: params.prev_block_out,
-                prev_h_post: params.prev_h_post,
-                x_hc_injected_out: params.x_hc_injected_out,
+                format: p.format,
+                x_hc: p.x_hc,
+                hc_norm_w: p.hc_norm_w,
+                inject_w_f16: p.inject_w_f16,
+                down_w: p.down_w,
+                down_s: p.down_s,
+                out_normed: p.hc_normed_scratch,
+                out_mid_pad: p.hc_mid_pad_scratch,
+                out_post: p.out_post,
+                hidden: p.hidden,
+                lowrank: p.lowrank,
+                up_k_pad: p.up_k_pad,
+                eps: p.eps,
+                m: p.m,
+                prev_block_out: p.prev_block_out,
+                prev_h_post: p.prev_h_post,
+                x_hc_injected_out: p.x_hc_injected_out,
             },
             None,
             wait,
@@ -362,24 +287,20 @@ impl<'a> MiscKernels<'a> {
         self.dhc4_fused_up_gated_mix(
             sink,
             &DhcUpGatedMixArgs {
-                format: params.format,
-                mid_pad: params.hc_mid_pad_scratch,
-                hc_normed: params.hc_normed_scratch,
-                up_w: params.up_w,
-                up_s: params.up_s,
-                out_mixed: params.out_mixed,
-                hidden: params.hidden,
-                up_k_pad: params.up_k_pad,
-                m: params.m,
+                format: p.format,
+                mid_pad: p.hc_mid_pad_scratch,
+                hc_normed: p.hc_normed_scratch,
+                up_w: p.up_w,
+                up_s: p.up_s,
+                out_mixed: p.out_mixed,
+                hidden: p.hidden,
+                up_k_pad: p.up_k_pad,
+                m: p.m,
             },
             signal,
             &[],
         )
     }
-
-    // -----------------------------------------------------------------------
-    // 6. Norms, Residual, Embed, Argmax, TopK64
-    // -----------------------------------------------------------------------
 
     /// Launch ESIMD RMSNorm (`out[m, hidden] = (x / rms(x)) * weight`).
     pub fn rmsnorm<S: ComputeSink + ?Sized>(
@@ -394,67 +315,36 @@ impl<'a> MiscKernels<'a> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        if m <= 0 || hidden <= 0 {
-            return Err(L0Error::InvalidArgument(format!(
-                "rmsnorm requires m>0, hidden>0 (got m={m}, hidden={hidden})"
-            )));
-        }
+        ensure_l0_arg!(
+            m > 0 && hidden > 0,
+            "rmsnorm requires m>0, hidden>0 (got m={m}, hidden={hidden})"
+        );
         if (hidden % 64) == 0 && hidden <= 8192 {
-            let (idx, threads_per_row, max_chunks) = if hidden <= 1024 {
-                (0, 16, 1)
-            } else if hidden <= 2048 {
-                (1, 32, 1)
-            } else if hidden <= 4096 {
-                (2, 64, 1)
-            } else {
-                (3, 64, 2)
+            let (idx, tpr, mc) = match hidden {
+                ..=1024 => (0, 16, 1),
+                1025..=2048 => (1, 32, 1),
+                2049..=4096 => (2, 64, 1),
+                _ => (3, 64, 2),
             };
             let kernel = self.0.hot_or_find_esimd(
                 Some(HotKernel::RmsnormFast { idx }),
                 KernelUnit::NormsRope,
-                || format!("launch_rmsnorm_fastILi{threads_per_row}ELi{max_chunks}EE"),
+                || format!("launch_rmsnorm_fastILi{tpr}ELi{mc}EE"),
             )?;
-            let chunks = hidden / 64;
-            let inv_hidden = 1.0f32 / (hidden as f32);
-            let args = LaunchArgs::new()
-                .device_addr(x)
-                .scalar_i32(hidden)
-                .device_addr(out)
-                .scalar_i32(chunks)
-                .device_addr(weight)
-                .scalar_f32(inv_hidden)
-                .scalar_f32(eps);
-            return sink.launch_kernel(
-                kernel,
-                GroupSize::new(threads_per_row as u32, 1, 1),
-                GroupCount::new(1, m as u32, 1),
-                &args,
-                signal,
-                wait,
-            );
+            let args = launch_args![
+                ptr: x, i32: hidden, ptr: out, i32: hidden / 64, ptr: weight,
+                f32: 1.0f32 / (hidden as f32), f32: eps,
+            ];
+            return sink.launch_2d(kernel, (tpr, 1), (1, m as u32), &args, signal, wait);
         }
-
         let kernel = self.0.hot_or_find_esimd(
             Some(HotKernel::RmsnormGeneric),
             KernelUnit::NormsRope,
             || "launch_rmsnormERN".to_owned(),
         )?;
-        let chunks = hidden / 32;
-        let args = LaunchArgs::new()
-            .device_addr(x)
-            .scalar_i32(hidden)
-            .device_addr(out)
-            .scalar_i32(chunks)
-            .scalar_f32(eps)
-            .device_addr(weight);
-        sink.launch_kernel(
-            kernel,
-            GroupSize::new(32, 1, 1),
-            GroupCount::new(1, m as u32, 1),
-            &args,
-            signal,
-            wait,
-        )
+        let args =
+            launch_args![ptr: x, i32: hidden, ptr: out, i32: hidden / 32, f32: eps, ptr: weight];
+        sink.launch_2d(kernel, (32, 1), (1, m as u32), &args, signal, wait)
     }
 
     /// Launch ESIMD FP16 residual add (`out = a + b`) when `(m * hidden) % 128 == 0`.
@@ -470,11 +360,10 @@ impl<'a> MiscKernels<'a> {
         wait: &[&Event],
     ) -> L0Result<()> {
         let total = (m as usize) * (hidden as usize);
-        if total == 0 || !total.is_multiple_of(128) {
-            return Err(L0Error::InvalidArgument(format!(
-                "residual_add_f16 ESIMD fast path requires (m*hidden)%128==0, got {total}"
-            )));
-        }
+        ensure_l0_arg!(
+            total > 0 && total.is_multiple_of(128),
+            "residual_add_f16 ESIMD fast path requires (m*hidden)%128==0, got {total}"
+        );
         let kernel = self.0.hot_or_find(
             Some(HotKernel::ResidualAddF16),
             KernelUnit::NormsRope,
@@ -485,22 +374,10 @@ impl<'a> MiscKernels<'a> {
             },
         )?;
         let chunks = (total / 128) as u64;
-        const LOCAL: u32 = 8;
-        let num_wgs = u32::try_from(chunks.div_ceil(u64::from(LOCAL)))
+        let num_wgs = u32::try_from(chunks.div_ceil(8))
             .map_err(|_| L0Error::InvalidArgument("residual_add_f16 grid overflow".into()))?;
-        let args = LaunchArgs::new()
-            .scalar_u64(chunks)
-            .device_addr(a)
-            .device_addr(b)
-            .device_addr(out);
-        sink.launch_kernel(
-            kernel,
-            GroupSize::d1(LOCAL),
-            GroupCount::d1(num_wgs),
-            &args,
-            signal,
-            wait,
-        )
+        let args = launch_args![u64: chunks, ptr: a, ptr: b, ptr: out];
+        sink.launch_1d(kernel, 8, num_wgs, &args, signal, wait)
     }
 
     /// Launch FP16 embedding table lookup (`out_dev[m, hidden] = embed_table[token_ids[tok], :]`).
@@ -515,33 +392,21 @@ impl<'a> MiscKernels<'a> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        if m <= 0 || hidden <= 0 {
-            return Err(L0Error::InvalidArgument(format!(
-                "embed_lookup requires m>0, hidden>0 (got m={m}, hidden={hidden})"
-            )));
-        }
+        ensure_l0_arg!(
+            m > 0 && hidden > 0,
+            "embed_lookup requires m>0, hidden>0 (got m={m}, hidden={hidden})"
+        );
         let kernel = self.0.hot_or_find(Some(HotKernel::EmbedLookup), KernelUnit::EmbedSample, |k| {
             k.name()
                 == "_ZTSZN6xedeek7kernels19launch_embed_lookupERN4sycl3_V15queueEPKNS2_6detail9half_impl4halfEPKiPS7_iiEUlNS2_7nd_itemILi1EEEE_"
         })?;
         let total = (m as u64) * (hidden as u64);
-        const LOCAL: u32 = 256;
-        let num_wgs = u32::try_from(total.div_ceil(u64::from(LOCAL)))
+        let num_wgs = u32::try_from(total.div_ceil(256))
             .map_err(|_| L0Error::InvalidArgument("embed_lookup grid overflow".into()))?;
-        let args = LaunchArgs::new()
-            .scalar_u64(total)
-            .scalar_i32(hidden)
-            .device_addr(token_ids_dev)
-            .device_addr(out_dev)
-            .device_addr(embed_table_host_or_dev);
-        sink.launch_kernel(
-            kernel,
-            GroupSize::d1(LOCAL),
-            GroupCount::d1(num_wgs),
-            &args,
-            signal,
-            wait,
-        )
+        let args = launch_args![
+            u64: total, i32: hidden, ptr: token_ids_dev, ptr: out_dev, ptr: embed_table_host_or_dev,
+        ];
+        sink.launch_1d(kernel, 256, num_wgs, &args, signal, wait)
     }
 
     /// Launch single-stage ESIMD FP16 argmax (`vocab >= 64 && vocab % 64 == 0`, 64B-aligned `logits`).
@@ -556,11 +421,10 @@ impl<'a> MiscKernels<'a> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        if m <= 0 || vocab < 64 || (vocab % 64) != 0 || !logits.is_multiple_of(64) {
-            return Err(L0Error::InvalidArgument(format!(
-                "gpu_argmax_f16_single requires m>0, vocab>=64 && %64==0, 64B logits (got m={m}, vocab={vocab})"
-            )));
-        }
+        ensure_l0_arg!(
+            m > 0 && vocab >= 64 && (vocab % 64) == 0 && logits.is_multiple_of(64),
+            "gpu_argmax_f16_single requires m>0, vocab>=64 && %64==0, 64B logits (got m={m}, vocab={vocab})"
+        );
         let kernel = self.0.hot_or_find(
             Some(HotKernel::GpuArgmaxF16Single),
             KernelUnit::EmbedSample,
@@ -570,19 +434,8 @@ impl<'a> MiscKernels<'a> {
                     && k.name().contains("nd_itemILi2EEEE0_")
             },
         )?;
-        let args = LaunchArgs::new()
-            .device_addr(logits)
-            .scalar_i32(vocab)
-            .device_addr(out_token_ids)
-            .device_addr(draft_vocab_map.unwrap_or(0));
-        sink.launch_kernel(
-            kernel,
-            GroupSize::new(64, 1, 1),
-            GroupCount::new(1, m as u32, 1),
-            &args,
-            signal,
-            wait,
-        )
+        let args = launch_args![ptr: logits, i32: vocab, ptr: out_token_ids, opt: draft_vocab_map];
+        sink.launch_2d(kernel, (64, 1), (1, m as u32), &args, signal, wait)
     }
 
     /// Launch 2-stage 32-WG ESIMD FP16 argmax (`1 <= m <= 16`, `vocab >= 32768 && vocab % 64 == 0`,
@@ -600,11 +453,10 @@ impl<'a> MiscKernels<'a> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        if m <= 0 || m > 16 || vocab < 32_768 || (vocab % 64) != 0 || !logits.is_multiple_of(64) {
-            return Err(L0Error::InvalidArgument(format!(
-                "gpu_argmax_f16_2stage requires 1<=m<=16, vocab>=32768 && %64==0, 64B logits (got m={m}, vocab={vocab})"
-            )));
-        }
+        ensure_l0_arg!(
+            (1..=16).contains(&m) && vocab >= 32_768 && (vocab % 64) == 0 && logits.is_multiple_of(64),
+            "gpu_argmax_f16_2stage requires 1<=m<=16, vocab>=32768 && %64==0, 64B logits (got m={m}, vocab={vocab})"
+        );
         let k1 = self.0.hot_or_find(
             Some(HotKernel::GpuArgmaxF16Stage1),
             KernelUnit::EmbedSample,
@@ -623,34 +475,12 @@ impl<'a> MiscKernels<'a> {
                     && k.name().ends_with("nd_itemILi1EEEE_")
             },
         )?;
-        let args1 = LaunchArgs::new()
-            .device_addr(logits)
-            .scalar_i32(vocab)
-            .device_addr(scratch_vals)
-            .device_addr(scratch_idxs);
-        sink.launch_kernel(
-            k1,
-            GroupSize::new(16, 1, 1),
-            GroupCount::new(32, m as u32, 1),
-            &args1,
-            None,
-            wait,
-        )?;
-        let args2 = LaunchArgs::new()
-            .scalar_i32(m)
-            .device_addr(scratch_vals)
-            .device_addr(scratch_idxs)
-            .scalar_i32(vocab)
-            .device_addr(out_token_ids)
-            .device_addr(draft_vocab_map.unwrap_or(0));
-        sink.launch_kernel(
-            k2,
-            GroupSize::d1(16),
-            GroupCount::d1(1),
-            &args2,
-            signal,
-            &[],
-        )
+        let args1 = launch_args![ptr: logits, i32: vocab, ptr: scratch_vals, ptr: scratch_idxs];
+        sink.launch_2d(k1, (16, 1), (32, m as u32), &args1, None, wait)?;
+        let args2 = launch_args![
+            i32: m, ptr: scratch_vals, ptr: scratch_idxs, i32: vocab, ptr: out_token_ids, opt: draft_vocab_map,
+        ];
+        sink.launch_1d(k2, 16, 1, &args2, signal, &[])
     }
 
     /// Launch ESIMD Top-64 FP16 logit extraction (`d_topk_vals[m, 64]`, `d_topk_ids[m, 64]`).
@@ -665,11 +495,10 @@ impl<'a> MiscKernels<'a> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        if m <= 0 || m > 16 || vocab < 64 || (vocab % 64) != 0 {
-            return Err(L0Error::InvalidArgument(format!(
-                "gpu_topk64_logits_f16 requires 1<=m<=16, vocab>=64 && %64==0 (got m={m}, vocab={vocab})"
-            )));
-        }
+        ensure_l0_arg!(
+            (1..=16).contains(&m) && vocab >= 64 && (vocab % 64) == 0,
+            "gpu_topk64_logits_f16 requires 1<=m<=16, vocab>=64 && %64==0 (got m={m}, vocab={vocab})"
+        );
         let kernel = self.0.hot_or_find(
             Some(HotKernel::GpuTopk64LogitsF16),
             KernelUnit::Dflash2,
@@ -679,18 +508,7 @@ impl<'a> MiscKernels<'a> {
                     && k.name().contains("half")
             },
         )?;
-        let args = LaunchArgs::new()
-            .device_addr(d_logits_f16)
-            .scalar_i32(vocab)
-            .device_addr(d_topk_vals)
-            .device_addr(d_topk_ids);
-        sink.launch_kernel(
-            kernel,
-            GroupSize::new(64, 1, 1),
-            GroupCount::new(1, m as u32, 1),
-            &args,
-            signal,
-            wait,
-        )
+        let args = launch_args![ptr: d_logits_f16, i32: vocab, ptr: d_topk_vals, ptr: d_topk_ids];
+        sink.launch_2d(kernel, (64, 1), (1, m as u32), &args, signal, wait)
     }
 }

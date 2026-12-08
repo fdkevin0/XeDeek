@@ -17,7 +17,7 @@ use crate::EngineError;
 
 use super::forward::{copy_tap_to_dspark, copy_ws_d2d, pre_attn_stream_cfg, tap_slot_for_visit};
 use super::kernels::{
-    inkling_attn_prep_store_q8, inkling_attn_verify_q8, inkling_controller_v2, inkling_depth_norm,
+    inkling_attn_prep_store_q8, inkling_controller_v2, inkling_depth_norm,
     inkling_f16_softcap_argmax, inkling_moe_router_topk, inkling_sconv_res_batched,
     AttnPrepStoreQ8Args, ControllerV2Args, DepthNormArgs, INKLING_CROSS_PASS_RANK,
 };
@@ -714,8 +714,7 @@ impl InklingRunner {
                 is_global,
                 rel_extent: lw.rel_buckets,
             };
-            inkling_attn_verify_q8(
-                &self.catalog,
+            xedeek_l0::LoopKernels::new(&self.catalog).swa_attn_verify_q8(
                 list,
                 vq,
                 Some(vq + (q_dim * 2) as u64),
@@ -724,12 +723,20 @@ impl InklingRunner {
                 k_scales.addr,
                 v_cache.addr,
                 v_scales.addr,
+                None,
                 lw.rel_bias.opt_addr(),
+                None,
                 Some(vq + ((q_dim + r_dim + q_dim) * 2) as u64),
                 self.ws.d_v_attn_out.addr,
                 &ap,
                 m_i32,
                 lw.qrgs_rows,
+                lw.qrgs_rows,
+                lw.qrgs_rows,
+                lw.qrgs_rows,
+                0,
+                None,
+                &[],
             )?;
 
             if is_boundary {

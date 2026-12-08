@@ -1,13 +1,24 @@
 //! Gated DeltaNet (GDN) Conv1d+SiLU, recurrent step, and state-copy launchers.
 
+use crate::attn_ops::AttnGateType;
+use crate::catalog::{ComputeSink, KernelCatalog};
+use crate::ensure_l0_arg;
 use crate::error::{L0Error, L0Result};
 use crate::event::Event;
 use crate::hot_kernels::HotKernel;
-use crate::module::{GroupCount, GroupSize, LaunchArgs};
+use crate::launch_args;
 use crate::unit::KernelUnit;
 
-use crate::attn_ops::AttnGateType;
-use crate::catalog::{ComputeSink, KernelCatalog};
+#[inline]
+fn resolve_gdn_gate(z: Option<u64>, gate_type: AttnGateType) -> (bool, u32, usize) {
+    let has_gate = z.is_some() && gate_type != AttnGateType::None;
+    let eff = if has_gate {
+        gate_type
+    } else {
+        AttnGateType::None
+    } as u32;
+    (has_gate, eff, eff as usize)
+}
 
 /// Zero-cost borrowed facade for Gated DeltaNet (GDN) kernels.
 #[derive(Clone, Copy)]
@@ -19,6 +30,7 @@ impl<'a> GdnKernels<'a> {
     pub const fn new(catalog: &'a KernelCatalog) -> Self {
         Self(catalog)
     }
+
     /// Launch causal depthwise conv1d (`k=4`) + SiLU + 4-slot ring state update.
     pub fn gdn_conv1d_silu<S: ComputeSink + ?Sized>(
         &self,
@@ -35,41 +47,26 @@ impl<'a> GdnKernels<'a> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        if m <= 0 || channels < 64 || (channels % 64) != 0 {
-            return Err(L0Error::InvalidArgument(format!(
-                "gdn_conv1d_silu requires m>0, channels>=64 && %64==0 (got m={m}, channels={channels})"
-            )));
-        }
+        ensure_l0_arg!(
+            m > 0 && channels >= 64 && (channels % 64) == 0,
+            "gdn_conv1d_silu requires m>0, channels>=64 && %64==0 (got m={m}, channels={channels})"
+        );
         let has_bias = conv_bias.is_some();
         let kernel = self.0.hot_or_find_esimd(
             Some(HotKernel::GdnConv1dSilu { has_bias }),
             KernelUnit::GatedDeltanet,
             || format!("launch_gdn_conv1d_silu_implILb{}EE", usize::from(has_bias)),
         )?;
-
         let num_chunks = channels / 64;
-        const LOCAL: u32 = 16;
-        let num_wgs = ((num_chunks + LOCAL as i32 - 1) / LOCAL as i32) as u32;
-
-        let mut args = LaunchArgs::new()
-            .scalar_i32(num_chunks)
-            .scalar_i32(channels)
-            .device_addr(ring_pos_dev.unwrap_or(0))
-            .scalar_i32(ring_pos_imm)
-            .device_addr(conv_w);
-        if let Some(bias) = conv_bias {
-            args = args.device_addr(bias);
-        }
-        args = args
-            .device_addr(conv_state)
-            .scalar_i32(m)
-            .device_addr(qkv_in)
-            .device_addr(qkv_out);
-
-        sink.launch_kernel(
+        let args = launch_args![
+            i32: num_chunks, i32: channels, opt: ring_pos_dev, i32: ring_pos_imm, ptr: conv_w,
+            if has_bias => { opt: conv_bias },
+            ptr: conv_state, i32: m, ptr: qkv_in, ptr: qkv_out,
+        ];
+        sink.launch_1d(
             kernel,
-            GroupSize::d1(LOCAL),
-            GroupCount::d1(num_wgs),
+            16,
+            ((num_chunks + 15) / 16) as u32,
             &args,
             signal,
             wait,
@@ -100,21 +97,21 @@ impl<'a> GdnKernels<'a> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        if !(1..=4).contains(&m)
-            || num_v_heads <= 0
-            || hidden <= 0
-            || (hidden % 32) != 0
-            || channels < 64
-            || (channels % 64) != 0
-        {
-            return Err(L0Error::InvalidArgument(format!(
-                "gdn_ab_conv1d_silu_fused invalid dims: m={m}, nv={num_v_heads}, hidden={hidden}, channels={channels}"
-            )));
-        }
-        let m_idx = (m - 1) as usize;
+        ensure_l0_arg!(
+            (1..=4).contains(&m)
+                && num_v_heads > 0
+                && hidden > 0
+                && (hidden % 32) == 0
+                && channels >= 64
+                && (channels % 64) == 0,
+            "gdn_ab_conv1d_silu_fused invalid dims: m={m}, nv={num_v_heads}, hidden={hidden}, channels={channels}"
+        );
         let has_bias = conv_bias.is_some();
         let kernel = self.0.hot_or_find_esimd(
-            Some(HotKernel::GdnAbConv1dSiluFused { m_idx, has_bias }),
+            Some(HotKernel::GdnAbConv1dSiluFused {
+                m_idx: (m - 1) as usize,
+                has_bias,
+            }),
             KernelUnit::GatedDeltanet,
             || {
                 format!(
@@ -123,37 +120,18 @@ impl<'a> GdnKernels<'a> {
                 )
             },
         )?;
-
-        const LOCAL: u32 = 16;
         let num_chunks = channels / 64;
-        let conv_wgs = (num_chunks + LOCAL as i32 - 1) / LOCAL as i32;
-        let total_wgs = (num_v_heads + conv_wgs) as u32;
-
-        let mut args = LaunchArgs::new()
-            .scalar_i32(num_v_heads)
-            .scalar_i32(hidden)
-            .device_addr(wa)
-            .device_addr(wb)
-            .device_addr(x)
-            .device_addr(out_a)
-            .device_addr(out_b)
-            .scalar_i32(num_chunks)
-            .scalar_i32(channels)
-            .device_addr(ring_pos_dev.unwrap_or(0))
-            .scalar_i32(ring_pos_imm)
-            .device_addr(conv_w);
-        if let Some(bias) = conv_bias {
-            args = args.device_addr(bias);
-        }
-        args = args
-            .device_addr(conv_state)
-            .device_addr(qkv_in)
-            .device_addr(qkv_out);
-
-        sink.launch_kernel(
+        let conv_wgs = (num_chunks + 15) / 16;
+        let args = launch_args![
+            i32: num_v_heads, i32: hidden, ptr: wa, ptr: wb, ptr: x, ptr: out_a, ptr: out_b,
+            i32: num_chunks, i32: channels, opt: ring_pos_dev, i32: ring_pos_imm, ptr: conv_w,
+            if has_bias => { opt: conv_bias },
+            ptr: conv_state, ptr: qkv_in, ptr: qkv_out,
+        ];
+        sink.launch_1d(
             kernel,
-            GroupSize::d1(LOCAL),
-            GroupCount::d1(total_wgs),
+            16,
+            (num_v_heads + conv_wgs) as u32,
             &args,
             signal,
             wait,
@@ -182,24 +160,14 @@ impl<'a> GdnKernels<'a> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        if m <= 0
-            || m > 8
-            || num_k_heads <= 0
-            || num_v_heads <= 0
-            || (num_v_heads % num_k_heads) != 0
-        {
-            return Err(L0Error::InvalidArgument(format!(
-                "gdn_recurrent_step invalid dims: m={m}, nk={num_k_heads}, nv={num_v_heads}"
-            )));
-        }
-        let has_gate = z.is_some() && gate_type != AttnGateType::None;
-        let eff_gate = if has_gate {
-            gate_type as u32
-        } else {
-            AttnGateType::None as u32
-        };
-        let gate_flag = usize::from(has_gate);
-        let gate_idx = eff_gate as usize;
+        ensure_l0_arg!(
+            (1..=8).contains(&m)
+                && num_k_heads > 0
+                && num_v_heads > 0
+                && (num_v_heads % num_k_heads) == 0,
+            "gdn_recurrent_step invalid dims: m={m}, nk={num_k_heads}, nv={num_v_heads}"
+        );
+        let (has_gate, eff_gate, gate_idx) = resolve_gdn_gate(z, gate_type);
         let hot = (gate_idx < 3).then_some(if m == 1 {
             HotKernel::GdnRecurrentM1 { gate_idx }
         } else {
@@ -213,64 +181,34 @@ impl<'a> GdnKernels<'a> {
                 } else {
                     "launch_gdn_recurrent_batched"
                 };
-                format!("{fn_name}ILNS_12AttnGateTypeE{eff_gate}ELb{gate_flag}EE")
+                format!(
+                    "{fn_name}ILNS_12AttnGateTypeE{eff_gate}ELb{}EE",
+                    usize::from(has_gate)
+                )
             })?;
-
-        const HEAD_DIM: usize = 128;
-        const THREADS: u32 = 16;
-        let kv_ratio = num_v_heads / num_k_heads;
-        let q_dim = (num_k_heads as u64) * (HEAD_DIM as u64);
-
-        // SYCL nd_range<2>((num_v_heads, 16), (1, 16)) -> L0 (X=16, Y=num_v_heads)
-        let mut args = LaunchArgs::new();
-        if m == 1 {
-            let k_off_base = q_dim;
-            let v_off_base = 2 * q_dim;
-            args = args
-                .scalar_i32(kv_ratio)
-                .device_addr(qkv_conv)
-                .scalar_u64(k_off_base)
-                .scalar_f32(eps)
-                .scalar_f32(q_scale)
-                .device_addr(a)
-                .device_addr(b)
-                .device_addr(a_log)
-                .device_addr(dt_bias)
-                .scalar_u64(v_off_base)
-                .device_addr(rec_state)
-                .device_addr(norm_w);
-            if has_gate {
-                args = args.device_addr(z.unwrap_or(0));
-            }
-            args = args.device_addr(out);
+        let (kv_ratio, q_dim, v_dim) = (
+            num_v_heads / num_k_heads,
+            (num_k_heads as u64) * 128,
+            (num_v_heads as u64) * 128,
+        );
+        let args = if m == 1 {
+            launch_args![
+                i32: kv_ratio, ptr: qkv_conv, u64: q_dim, f32: eps, f32: q_scale,
+                ptr: a, ptr: b, ptr: a_log, ptr: dt_bias, u64: 2 * q_dim,
+                ptr: rec_state, ptr: norm_w, if has_gate => { opt: z }, ptr: out,
+            ]
         } else {
-            let v_dim = (num_v_heads as u64) * (HEAD_DIM as u64);
-            let qkv_stride = 2 * q_dim + v_dim;
-            args = args
-                .scalar_i32(m)
-                .scalar_i32(kv_ratio)
-                .device_addr(qkv_conv)
-                .scalar_u64(qkv_stride)
-                .scalar_u64(q_dim)
-                .scalar_f32(eps)
-                .scalar_f32(q_scale)
-                .device_addr(a)
-                .scalar_i32(num_v_heads)
-                .device_addr(b)
-                .device_addr(a_log)
-                .device_addr(dt_bias)
-                .device_addr(rec_state)
-                .device_addr(norm_w);
-            if has_gate {
-                args = args.device_addr(z.unwrap_or(0)).scalar_u64(v_dim);
-            }
-            args = args.device_addr(out);
-        }
-
-        sink.launch_kernel(
+            launch_args![
+                i32: m, i32: kv_ratio, ptr: qkv_conv, u64: 2 * q_dim + v_dim, u64: q_dim,
+                f32: eps, f32: q_scale, ptr: a, i32: num_v_heads, ptr: b, ptr: a_log,
+                ptr: dt_bias, ptr: rec_state, ptr: norm_w,
+                if has_gate => { opt: z, u64: v_dim }, ptr: out,
+            ]
+        };
+        sink.launch_2d(
             kernel,
-            GroupSize::new(THREADS, 1, 1),
-            GroupCount::new(1, num_v_heads as u32, 1),
+            (16, 1),
+            (1, num_v_heads as u32),
             &args,
             signal,
             wait,
@@ -299,59 +237,36 @@ impl<'a> GdnKernels<'a> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        if num_k_heads <= 0 || num_v_heads <= 0 || (num_v_heads % num_k_heads) != 0 {
-            return Err(L0Error::InvalidArgument(format!(
-                "gdn_recurrent_m2_pingpong invalid dims: nk={num_k_heads}, nv={num_v_heads}"
-            )));
-        }
-        let has_gate = z.is_some() && gate_type != AttnGateType::None;
-        let eff_gate = if has_gate {
-            gate_type as u32
-        } else {
-            AttnGateType::None as u32
-        };
-        let gate_flag = usize::from(has_gate);
-        let gate_idx = eff_gate as usize;
-        let hot = (gate_idx < 3).then_some(HotKernel::GdnRecurrentM2PingPong { gate_idx });
-        let kernel = self.0.hot_or_find_esimd(hot, KernelUnit::GatedDeltanet, || {
-            format!("launch_gdn_recurrent_m2_pingpongILNS_12AttnGateTypeE{eff_gate}ELb{gate_flag}EE")
-        })?;
-
-        const HEAD_DIM: usize = 128;
-        const THREADS: u32 = 32;
-        let kv_ratio = num_v_heads / num_k_heads;
-        let q_dim = (num_k_heads as u64) * (HEAD_DIM as u64);
-        let v_dim = (num_v_heads as u64) * (HEAD_DIM as u64);
-        let qkv_stride = 2 * q_dim + v_dim;
-        let k_off_base = q_dim;
-        let v_off_base = 2 * q_dim;
-
-        let mut args = LaunchArgs::new()
-            .scalar_i32(kv_ratio)
-            .device_addr(qkv_conv)
-            .scalar_u64(qkv_stride)
-            .scalar_u64(k_off_base)
-            .scalar_f32(eps)
-            .scalar_f32(q_scale)
-            .device_addr(a_log)
-            .device_addr(dt_bias)
-            .device_addr(a)
-            .device_addr(b)
-            .scalar_i32(num_v_heads)
-            .scalar_u64(v_off_base)
-            .device_addr(rec_cur)
-            .device_addr(rec_spec)
-            .device_addr(norm_w)
-            .scalar_u64(v_dim);
-        if has_gate {
-            args = args.device_addr(z.unwrap_or(0));
-        }
-        args = args.device_addr(out);
-
-        sink.launch_kernel(
+        ensure_l0_arg!(
+            num_k_heads > 0 && num_v_heads > 0 && (num_v_heads % num_k_heads) == 0,
+            "gdn_recurrent_m2_pingpong invalid dims: nk={num_k_heads}, nv={num_v_heads}"
+        );
+        let (has_gate, eff_gate, gate_idx) = resolve_gdn_gate(z, gate_type);
+        let kernel = self.0.hot_or_find_esimd(
+            (gate_idx < 3).then_some(HotKernel::GdnRecurrentM2PingPong { gate_idx }),
+            KernelUnit::GatedDeltanet,
+            || {
+                format!(
+                    "launch_gdn_recurrent_m2_pingpongILNS_12AttnGateTypeE{eff_gate}ELb{}EE",
+                    usize::from(has_gate)
+                )
+            },
+        )?;
+        let (kv_ratio, q_dim, v_dim) = (
+            num_v_heads / num_k_heads,
+            (num_k_heads as u64) * 128,
+            (num_v_heads as u64) * 128,
+        );
+        let args = launch_args![
+            i32: kv_ratio, ptr: qkv_conv, u64: 2 * q_dim + v_dim, u64: q_dim, f32: eps, f32: q_scale,
+            ptr: a_log, ptr: dt_bias, ptr: a, ptr: b, i32: num_v_heads, u64: 2 * q_dim,
+            ptr: rec_cur, ptr: rec_spec, ptr: norm_w, u64: v_dim,
+            if has_gate => { opt: z }, ptr: out,
+        ];
+        sink.launch_2d(
             kernel,
-            GroupSize::new(THREADS, 1, 1),
-            GroupCount::new(1, num_v_heads as u32, 1),
+            (32, 1),
+            (1, num_v_heads as u32),
             &args,
             signal,
             wait,
@@ -382,66 +297,37 @@ impl<'a> GdnKernels<'a> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        if !(2..=8).contains(&m)
-            || num_k_heads <= 0
-            || num_v_heads <= 0
-            || (num_v_heads % num_k_heads) != 0
-        {
-            return Err(L0Error::InvalidArgument(format!(
-                "gdn_recurrent_batched_pingpong invalid dims: m={m}, nk={num_k_heads}, nv={num_v_heads}"
-            )));
-        }
-        let has_gate = z.is_some() && gate_type != AttnGateType::None;
-        let eff_gate = if has_gate {
-            gate_type as u32
-        } else {
-            AttnGateType::None as u32
-        };
-        let gate_flag = usize::from(has_gate);
-        let gate_idx = eff_gate as usize;
-        let hot = (gate_idx < 3).then_some(HotKernel::GdnRecurrentBatchedPingPong { gate_idx });
-        let kernel = self.0.hot_or_find_esimd(hot, KernelUnit::GatedDeltanet, || {
-            format!(
-                "launch_gdn_recurrent_batched_pingpongILNS_12AttnGateTypeE{eff_gate}ELb{gate_flag}EE"
-            )
-        })?;
-
-        const HEAD_DIM: usize = 128;
-        const THREADS: u32 = 16;
-        let kv_ratio = num_v_heads / num_k_heads;
-        let q_dim = (num_k_heads as u64) * (HEAD_DIM as u64);
-        let v_dim = (num_v_heads as u64) * (HEAD_DIM as u64);
-        let qkv_stride = 2 * q_dim + v_dim;
-
-        let mut args = LaunchArgs::new()
-            .scalar_i32(kv_ratio)
-            .scalar_i32(m)
-            .device_addr(qkv_conv)
-            .scalar_u64(qkv_stride)
-            .scalar_u64(q_dim)
-            .scalar_f32(eps)
-            .scalar_f32(q_scale)
-            .device_addr(a)
-            .scalar_i32(num_v_heads)
-            .device_addr(b)
-            .device_addr(a_log)
-            .device_addr(dt_bias)
-            .device_addr(rec_cur)
-            .device_addr(rec_spec)
-            .device_addr(norm_w);
-        if has_gate {
-            args = args
-                .device_addr(z.unwrap_or(0))
-                .scalar_u64(v_dim)
-                .device_addr(out);
-        } else {
-            args = args.device_addr(out).scalar_u64(v_dim);
-        }
-
-        sink.launch_kernel(
+        ensure_l0_arg!(
+            (2..=8).contains(&m) && num_k_heads > 0 && num_v_heads > 0 && (num_v_heads % num_k_heads) == 0,
+            "gdn_recurrent_batched_pingpong invalid dims: m={m}, nk={num_k_heads}, nv={num_v_heads}"
+        );
+        let (has_gate, eff_gate, gate_idx) = resolve_gdn_gate(z, gate_type);
+        let kernel = self.0.hot_or_find_esimd(
+            (gate_idx < 3).then_some(HotKernel::GdnRecurrentBatchedPingPong { gate_idx }),
+            KernelUnit::GatedDeltanet,
+            || {
+                format!(
+                    "launch_gdn_recurrent_batched_pingpongILNS_12AttnGateTypeE{eff_gate}ELb{}EE",
+                    usize::from(has_gate)
+                )
+            },
+        )?;
+        let (kv_ratio, q_dim, v_dim) = (
+            num_v_heads / num_k_heads,
+            (num_k_heads as u64) * 128,
+            (num_v_heads as u64) * 128,
+        );
+        let args = launch_args![
+            i32: kv_ratio, i32: m, ptr: qkv_conv, u64: 2 * q_dim + v_dim, u64: q_dim,
+            f32: eps, f32: q_scale, ptr: a, i32: num_v_heads, ptr: b, ptr: a_log,
+            ptr: dt_bias, ptr: rec_cur, ptr: rec_spec, ptr: norm_w,
+            if has_gate => { opt: z, u64: v_dim, ptr: out },
+            if !has_gate => { ptr: out, u64: v_dim },
+        ];
+        sink.launch_2d(
             kernel,
-            GroupSize::new(THREADS, 1, 1),
-            GroupCount::new(1, num_v_heads as u32, 1),
+            (16, 1),
+            (1, num_v_heads as u32),
             &args,
             signal,
             wait,
@@ -462,16 +348,16 @@ impl<'a> GdnKernels<'a> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        let conv_bytes = match (src_conv, dst_conv) {
-            (Some(_), Some(_)) => 4u64 * (channels as u64) * 2,
+        let conv_chunks = match (src_conv, dst_conv) {
+            (Some(_), Some(_)) => (4u64 * (channels as u64) * 2) / 256,
             _ => 0,
         };
-        let rec_bytes = match (src_rec, dst_rec) {
-            (Some(_), Some(_)) => (num_v_heads as u64) * (head_dim as u64) * (head_dim as u64) * 4,
+        let rec_chunks = match (src_rec, dst_rec) {
+            (Some(_), Some(_)) => {
+                ((num_v_heads as u64) * (head_dim as u64) * (head_dim as u64) * 4) / 256
+            }
             _ => 0,
         };
-        let conv_chunks = conv_bytes / 256;
-        let rec_chunks = rec_bytes / 256;
         let total_chunks = conv_chunks + rec_chunks;
         if total_chunks == 0 {
             return Ok(());
@@ -481,23 +367,11 @@ impl<'a> GdnKernels<'a> {
             KernelUnit::GatedDeltanet,
             || "launch_gdn_state_copy".to_owned(),
         )?;
-        const LOCAL: u32 = 32;
-        let num_wgs = u32::try_from(total_chunks.div_ceil(u64::from(LOCAL)))
+        let num_wgs = u32::try_from(total_chunks.div_ceil(32))
             .map_err(|_| L0Error::InvalidArgument("gdn_state_copy grid overflow".into()))?;
-        let args = LaunchArgs::new()
-            .scalar_u64(total_chunks)
-            .scalar_u64(conv_chunks)
-            .device_addr(src_conv.unwrap_or(0))
-            .device_addr(dst_conv.unwrap_or(0))
-            .device_addr(src_rec.unwrap_or(0))
-            .device_addr(dst_rec.unwrap_or(0));
-        sink.launch_kernel(
-            kernel,
-            GroupSize::d1(LOCAL),
-            GroupCount::d1(num_wgs),
-            &args,
-            signal,
-            wait,
-        )
+        let args = launch_args![
+            u64: total_chunks, u64: conv_chunks, opt: src_conv, opt: dst_conv, opt: src_rec, opt: dst_rec,
+        ];
+        sink.launch_1d(kernel, 32, num_wgs, &args, signal, wait)
     }
 }

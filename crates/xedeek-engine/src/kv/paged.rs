@@ -5,8 +5,8 @@ use crate::kv::{RadixPrefixIndex, KV_PAGE_TOKENS};
 use xedeek_core::quant::kv_q4::{KvQ4G32Spec, KvQuantMode};
 use xedeek_core::ModelConfig;
 use xedeek_l0::{
-    ComputeSink, DeviceArena, DeviceBuffer, GroupCount, GroupSize, HotKernel, ImmediateList,
-    KernelCatalog, KernelUnit, L0Context, L0Error, L0Result, LaunchArgs, PinnedHostBuffer,
+    ComputeSink, DeviceArena, DeviceBuffer, HotKernel, ImmediateList, KernelCatalog, KernelUnit,
+    L0Context, L0Result, PinnedHostBuffer,
 };
 
 use crate::causal_target::DevSlice;
@@ -872,11 +872,10 @@ pub fn fused_qknorm_rope_kvwrite<S: ComputeSink + ?Sized>(
     eps: f32,
     is_q4: bool,
 ) -> L0Result<()> {
-    if m <= 0 || n_heads <= 0 || n_kv_heads <= 0 || (n_heads % n_kv_heads) != 0 {
-        return Err(L0Error::InvalidArgument(format!(
-            "fused_qknorm_rope_kvwrite invalid dims: m={m}, n_heads={n_heads}, n_kv_heads={n_kv_heads}"
-        )));
-    }
+    xedeek_l0::ensure_l0_arg!(
+        m > 0 && n_heads > 0 && n_kv_heads > 0 && (n_heads % n_kv_heads) == 0,
+        "fused_qknorm_rope_kvwrite invalid dims: m={m}, n_heads={n_heads}, n_kv_heads={n_kv_heads}"
+    );
     let has_qk_norm = q_norm.is_some() && k_norm.is_some();
     let kernel = catalog.hot_or_find_esimd(
         Some(HotKernel::FusedQknormRopeKvwrite { has_qk_norm, is_q4 }),
@@ -889,35 +888,11 @@ pub fn fused_qknorm_rope_kvwrite<S: ComputeSink + ?Sized>(
             )
         },
     )?;
-
-    const LOCAL: i32 = 8;
-    let total_heads = n_heads + 2 * n_kv_heads;
-    let q_dim = n_heads * DENSE_HEAD_DIM;
-    let kv_dim = n_kv_heads * DENSE_HEAD_DIM;
-    let qkv_dim = q_dim + 2 * kv_dim;
-    let head_wgs = (total_heads + LOCAL - 1) / LOCAL;
-
-    let mut args = LaunchArgs::new()
-        .scalar_i32(total_heads)
-        .device_addr(pos_start_dev.unwrap_or(0))
-        .scalar_i32(pos_start_imm)
-        .device_addr(qkv)
-        .scalar_i32(qkv_dim)
-        .scalar_i32(n_heads);
-    if has_qk_norm {
-        args = args.device_addr(q_norm.unwrap_or(0));
-    }
-    args = args.device_addr(rope_cos).device_addr(rope_sin);
-    if has_qk_norm {
-        args = args.scalar_f32(eps);
-    }
-    args = args
-        .device_addr(q_out)
-        .scalar_i32(q_dim)
-        .scalar_i32(n_kv_heads);
-    if has_qk_norm {
-        args = args.device_addr(k_norm.unwrap_or(0));
-    }
+    let (total_heads, q_dim, kv_dim) = (
+        n_heads + 2 * n_kv_heads,
+        n_heads * DENSE_HEAD_DIM,
+        n_kv_heads * DENSE_HEAD_DIM,
+    );
     // `Q8_0` (`!is_q4`) ODR-captures `k_scales`/`v_scales` before `k_pages`/`v_pages`,
     // whereas `Q4_0` passes `(k_pages, k_scales, v_pages, v_scales)` to `quantize_store_kv_q4_head128`.
     let (k0, k1, v0, v1) = if is_q4 {
@@ -925,21 +900,17 @@ pub fn fused_qknorm_rope_kvwrite<S: ComputeSink + ?Sized>(
     } else {
         (k_scales, k_pages, v_scales, v_pages)
     };
-    args = args
-        .device_addr(page_table)
-        .device_addr(k0)
-        .device_addr(k1)
-        .scalar_i32(kv_dim)
-        .device_addr(v0)
-        .device_addr(v1);
-
-    sink.launch_kernel(
+    let args = xedeek_l0::launch_args![
+        i32: total_heads, opt: pos_start_dev, i32: pos_start_imm, ptr: qkv, i32: q_dim + 2 * kv_dim,
+        i32: n_heads, if has_qk_norm => { opt: q_norm }, ptr: rope_cos, ptr: rope_sin,
+        if has_qk_norm => { f32: eps }, ptr: q_out, i32: q_dim, i32: n_kv_heads,
+        if has_qk_norm => { opt: k_norm }, ptr: page_table, ptr: k0, ptr: k1, i32: kv_dim, ptr: v0, ptr: v1,
+    ];
+    sink.exec_2d(
         kernel,
-        GroupSize::new(LOCAL as u32, 1, 1),
-        GroupCount::new(head_wgs as u32, m as u32, 1),
+        (8, 1),
+        (((total_heads + 7) / 8) as u32, m as u32),
         &args,
-        None,
-        &[],
     )
 }
 

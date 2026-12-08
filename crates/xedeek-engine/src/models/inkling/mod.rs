@@ -4,7 +4,6 @@ pub(crate) mod dspark;
 pub(crate) mod forward;
 pub(crate) mod kernels;
 pub(crate) mod kernels_dspark;
-pub(crate) mod kernels_moe;
 pub(crate) mod loader;
 pub(crate) mod state;
 pub(crate) mod verify;

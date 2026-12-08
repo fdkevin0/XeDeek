@@ -5,6 +5,16 @@ use thiserror::Error;
 /// Result alias for all `xedeek-l0` operations.
 pub type L0Result<T> = Result<T, L0Error>;
 
+/// Returns `Err(L0Error::InvalidArgument(...))` if `$cond` is false.
+#[macro_export]
+macro_rules! ensure_l0_arg {
+    ($cond:expr, $($arg:tt)+) => {
+        if !($cond) {
+            return Err($crate::L0Error::InvalidArgument(format!($($arg)+)));
+        }
+    };
+}
+
 /// Errors returned by `xedeek-l0`.
 #[non_exhaustive]
 #[derive(Debug, Error)]

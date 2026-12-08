@@ -178,6 +178,15 @@ impl LaunchArgs {
         self
     }
 
+    /// Append a `u64` argument matching `schemas[self.len()]` (`DevicePtr` or scalar `u64`).
+    #[inline]
+    pub fn u64_for_schema(self, schemas: &[ZeArgSchema], v: u64) -> Self {
+        match schemas.get(self.args.len()).map(|s| s.kind) {
+            Some(ZeArgKind::DevicePtr { .. }) => self.device_addr(v),
+            _ => self.scalar_u64(v),
+        }
+    }
+
     /// Number of bound kernel arguments.
     #[inline]
     pub fn len(&self) -> usize {
@@ -194,6 +203,71 @@ impl LaunchArgs {
     pub(crate) fn as_slice(&self) -> &[KernelArg] {
         &self.args
     }
+}
+
+/// Builds a [`LaunchArgs`] list from typed kernel ABI arguments in exact Clang capture order.
+///
+/// Supported tags: `i32`, `u64`, `f32`, `bool`, `ptr` (`u64`), `opt` (`Option<u64>` -> `0`),
+/// `pod` (`&[u8]` -> `pod_bytes`), `slm` (`usize` -> `local_mem`), `if cond => { ... }`.
+#[macro_export]
+macro_rules! launch_args {
+    (@push $args:ident $(,)?) => {};
+    (@push $args:ident, i32: $v:expr $(, $($rest:tt)*)?) => {
+        $args = $args.scalar_i32($v);
+        $crate::launch_args!(@push $args $(, $($rest)*)?);
+    };
+    (@push $args:ident, u64: $v:expr $(, $($rest:tt)*)?) => {
+        $args = $args.scalar_u64($v);
+        $crate::launch_args!(@push $args $(, $($rest)*)?);
+    };
+    (@push $args:ident, f32: $v:expr $(, $($rest:tt)*)?) => {
+        $args = $args.scalar_f32($v);
+        $crate::launch_args!(@push $args $(, $($rest)*)?);
+    };
+    (@push $args:ident, bool: $v:expr $(, $($rest:tt)*)?) => {
+        $args = $args.scalar_bool($v);
+        $crate::launch_args!(@push $args $(, $($rest)*)?);
+    };
+    (@push $args:ident, ptr: $v:expr $(, $($rest:tt)*)?) => {
+        $args = $args.device_addr($v);
+        $crate::launch_args!(@push $args $(, $($rest)*)?);
+    };
+    (@push $args:ident, opt: $v:expr $(, $($rest:tt)*)?) => {
+        $args = $args.device_addr($v.unwrap_or(0));
+        $crate::launch_args!(@push $args $(, $($rest)*)?);
+    };
+    (@push $args:ident, pod: $v:expr $(, $($rest:tt)*)?) => {
+        $args = $args.pod_bytes($v);
+        $crate::launch_args!(@push $args $(, $($rest)*)?);
+    };
+    (@push $args:ident, slm: $v:expr $(, $($rest:tt)*)?) => {
+        $args = $args.local_mem($v);
+        $crate::launch_args!(@push $args $(, $($rest)*)?);
+    };
+    (@push $args:ident, u64s($schemas:expr): $v:expr $(, $($rest:tt)*)?) => {
+        $args = $args.u64_for_schema($schemas, $v);
+        $crate::launch_args!(@push $args $(, $($rest)*)?);
+    };
+    (@push $args:ident, if $cond:expr => { $($inner:tt)* } $(, $($rest:tt)*)?) => {
+        if $cond {
+            $crate::launch_args!(@push $args, $($inner)*);
+        }
+        $crate::launch_args!(@push $args $(, $($rest)*)?);
+    };
+    (@push $args:ident, if let Some($p:ident) = $opt:expr => { $($inner:tt)* } else { $($els:tt)* } $(, $($rest:tt)*)?) => {
+        if let Some($p) = $opt {
+            $crate::launch_args!(@push $args, $($inner)*);
+        } else {
+            $crate::launch_args!(@push $args, $($els)*);
+        }
+        $crate::launch_args!(@push $args $(, $($rest)*)?);
+    };
+    ($($tt:tt)*) => {{
+        #[allow(unused_mut, reason = "empty launch_args![] does not mutate __args")]
+        let mut __args = $crate::LaunchArgs::new();
+        $crate::launch_args!(@push __args, $($tt)*);
+        __args
+    }};
 }
 
 struct ModuleInner {

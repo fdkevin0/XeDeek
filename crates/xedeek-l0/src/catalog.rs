@@ -50,6 +50,72 @@ pub trait ComputeSink {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()>;
+
+    /// Enqueue a 1D kernel launch (`GroupSize::d1(local)`, `GroupCount::d1(groups)`).
+    #[inline]
+    fn launch_1d(
+        &mut self,
+        kernel: &Kernel,
+        local: u32,
+        groups: u32,
+        args: &LaunchArgs,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        self.launch_kernel(
+            kernel,
+            GroupSize::d1(local),
+            GroupCount::d1(groups),
+            args,
+            signal,
+            wait,
+        )
+    }
+
+    /// Enqueue a 2D kernel launch (`GroupSize::new(lx, ly, 1)`, `GroupCount::new(gx, gy, 1)`).
+    #[inline]
+    fn launch_2d(
+        &mut self,
+        kernel: &Kernel,
+        local: (u32, u32),
+        groups: (u32, u32),
+        args: &LaunchArgs,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        self.launch_kernel(
+            kernel,
+            GroupSize::new(local.0, local.1, 1),
+            GroupCount::new(groups.0, groups.1, 1),
+            args,
+            signal,
+            wait,
+        )
+    }
+
+    /// Enqueue an unsignaled 1D kernel launch with no wait events.
+    #[inline]
+    fn exec_1d(
+        &mut self,
+        kernel: &Kernel,
+        local: u32,
+        groups: u32,
+        args: &LaunchArgs,
+    ) -> L0Result<()> {
+        self.launch_1d(kernel, local, groups, args, None, &[])
+    }
+
+    /// Enqueue an unsignaled 2D kernel launch with no wait events.
+    #[inline]
+    fn exec_2d(
+        &mut self,
+        kernel: &Kernel,
+        local: (u32, u32),
+        groups: (u32, u32),
+        args: &LaunchArgs,
+    ) -> L0Result<()> {
+        self.launch_2d(kernel, local, groups, args, None, &[])
+    }
 }
 
 impl ComputeSink for ImmediateList {

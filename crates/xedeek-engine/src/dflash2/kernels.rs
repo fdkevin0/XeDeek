@@ -3,14 +3,32 @@
 //! `gdn_restore_and_replay_36l`).
 
 use xedeek_l0::{
-    ComputeSink, GroupCount, GroupSize, HotKernel, KernelCatalog, KernelUnit, L0Error, L0Result,
-    LaunchArgs,
+    ensure_l0_arg, launch_args, ComputeSink, GdnKernels, HotKernel, KernelCatalog, KernelUnit,
+    L0Result,
 };
 
 const DFLASH2_HEAD_DIM: i32 = 128;
 const DFLASH2_CONV_GROUP: i32 = 16;
 const DFLASH2_TOPK: i32 = 16;
 const DFLASH2_TOPK_BLOCKS: u32 = 32;
+
+#[inline]
+fn dflash2_rms_tier(hidden: i32) -> (usize, i32, i32) {
+    match hidden {
+        ..=2048 => (0, 32, 1),
+        2049..=4096 => (1, 64, 1),
+        _ => (2, 64, 2),
+    }
+}
+
+#[inline]
+fn power_of_two_mask(cap: i32) -> i32 {
+    if cap > 0 && (cap & (cap - 1)) == 0 {
+        cap - 1
+    } else {
+        0
+    }
+}
 
 /// Appends `m` projected context K/V rows into per-layer circular `k_ctx`/`v_ctx` buffers.
 pub fn dflash2_kv_append<S: ComputeSink + ?Sized>(
@@ -28,43 +46,21 @@ pub fn dflash2_kv_append<S: ComputeSink + ?Sized>(
     kv_ring_cap: i32,
     rms_eps: f32,
 ) -> L0Result<()> {
-    if m <= 0 || n_kv_heads <= 0 || kv_ring_cap < 0 {
-        return Err(L0Error::InvalidArgument(format!(
-            "dflash2_kv_append invalid: m={m}, n_kv={n_kv_heads}"
-        )));
-    }
+    ensure_l0_arg!(
+        m > 0 && n_kv_heads > 0 && kv_ring_cap >= 0,
+        "dflash2_kv_append invalid: m={m}, n_kv={n_kv_heads}"
+    );
     let kernel = catalog.hot_or_find_esimd(
         Some(HotKernel::Dflash2KvAppend),
         KernelUnit::Dflash2,
         || "launch_dflash2_kv_appendERN".to_owned(),
     )?;
-    let kv_dim = n_kv_heads * DFLASH2_HEAD_DIM;
-    let ring_mask = if kv_ring_cap > 0 && (kv_ring_cap & (kv_ring_cap - 1)) == 0 {
-        kv_ring_cap - 1
-    } else {
-        0
-    };
-    let args = LaunchArgs::new()
-        .scalar_i32(pos_start)
-        .scalar_i32(ring_mask)
-        .scalar_i32(kv_ring_cap)
-        .scalar_i32(kv_dim)
-        .scalar_i32(n_kv_heads)
-        .device_addr(kv_in)
-        .device_addr(k_norm.unwrap_or(0))
-        .device_addr(rope_lo.unwrap_or(0))
-        .device_addr(rope_hi.unwrap_or(0))
-        .scalar_f32(rms_eps)
-        .device_addr(k_ctx)
-        .device_addr(v_ctx);
-    sink.launch_kernel(
-        kernel,
-        GroupSize::new(1, 1, 1),
-        GroupCount::new(n_kv_heads as u32, m as u32, 1),
-        &args,
-        None,
-        &[],
-    )
+    let args = launch_args![
+        i32: pos_start, i32: power_of_two_mask(kv_ring_cap), i32: kv_ring_cap,
+        i32: n_kv_heads * DFLASH2_HEAD_DIM, i32: n_kv_heads, ptr: kv_in, opt: k_norm,
+        opt: rope_lo, opt: rope_hi, f32: rms_eps, ptr: k_ctx, ptr: v_ctx,
+    ];
+    sink.exec_2d(kernel, (1, 1), (n_kv_heads as u32, m as u32), &args)
 }
 
 /// FP32 residual -> FP16 RMSNorm (`launch_dflash2_rmsnorm_f32_to_f16_fast`).
@@ -78,39 +74,21 @@ pub fn dflash2_rmsnorm_f32_to_f16<S: ComputeSink + ?Sized>(
     hidden: i32,
     eps: f32,
 ) -> L0Result<()> {
-    if m <= 0 || hidden < 64 || (hidden % 64) != 0 || hidden > 8192 {
-        return Err(L0Error::InvalidArgument(format!(
-            "dflash2_rmsnorm_f32_to_f16 invalid: m={m}, hidden={hidden}"
-        )));
-    }
-    let (idx, threads, max_chunks) = if hidden <= 2048 {
-        (0, 32, 1)
-    } else if hidden <= 4096 {
-        (1, 64, 1)
-    } else {
-        (2, 64, 2)
-    };
+    ensure_l0_arg!(
+        m > 0 && (64..=8192).contains(&hidden) && (hidden % 64) == 0,
+        "dflash2_rmsnorm_f32_to_f16 invalid: m={m}, hidden={hidden}"
+    );
+    let (idx, threads, max_chunks) = dflash2_rms_tier(hidden);
     let kernel = catalog.hot_or_find_esimd(
         Some(HotKernel::Dflash2RmsnormF32ToF16 { idx }),
         KernelUnit::Dflash2,
         || format!("launch_dflash2_rmsnorm_f32_to_f16_fastILi{threads}ELi{max_chunks}EE"),
     )?;
-    let args = LaunchArgs::new()
-        .device_addr(x_f32)
-        .scalar_i32(hidden)
-        .device_addr(out_f16)
-        .scalar_i32(hidden / 64)
-        .device_addr(weight)
-        .scalar_f32(1.0 / (hidden as f32))
-        .scalar_f32(eps);
-    sink.launch_kernel(
-        kernel,
-        GroupSize::new(threads as u32, 1, 1),
-        GroupCount::new(1, m as u32, 1),
-        &args,
-        None,
-        &[],
-    )
+    let args = launch_args![
+        ptr: x_f32, i32: hidden, ptr: out_f16, i32: hidden / 64, ptr: weight,
+        f32: 1.0 / (hidden as f32), f32: eps,
+    ];
+    sink.exec_2d(kernel, (threads as u32, 1), (1, m as u32), &args)
 }
 
 /// Fused dynamic conv kernel projection + causal 2-tap conv prepare (`side=0`, `block_size <= 8`).
@@ -126,11 +104,10 @@ pub fn dflash2_fused_conv_proj_prep<S: ComputeSink + ?Sized>(
     block_size: i32,
     hidden: i32,
 ) -> L0Result<()> {
-    if !(1..=8).contains(&block_size) || hidden < 256 || (hidden % 256) != 0 {
-        return Err(L0Error::InvalidArgument(format!(
-            "dflash2_fused_conv_proj_prep invalid: B={block_size}, hidden={hidden}"
-        )));
-    }
+    ensure_l0_arg!(
+        (1..=8).contains(&block_size) && hidden >= 256 && (hidden % 256) == 0,
+        "dflash2_fused_conv_proj_prep invalid: B={block_size}, hidden={hidden}"
+    );
     let kernel = catalog.hot_or_find_esimd(
         Some(HotKernel::Dflash2FusedConvProjPrep {
             b_idx: (block_size - 1) as usize,
@@ -140,25 +117,11 @@ pub fn dflash2_fused_conv_proj_prep<S: ComputeSink + ?Sized>(
     )?;
     let num_groups = hidden / DFLASH2_CONV_GROUP;
     let ng_tiles = num_groups / 16;
-    let args = LaunchArgs::new()
-        .scalar_i32(ng_tiles)
-        .scalar_i32(hidden)
-        .scalar_i32(hidden / 128)
-        .device_addr(conv_proj_w)
-        .device_addr(norm_x)
-        .device_addr(conv_proj_s)
-        .scalar_i32(num_groups)
-        .device_addr(out_delta_kernels)
-        .device_addr(conv_base)
-        .device_addr(out_conv_f16);
-    sink.launch_kernel(
-        kernel,
-        GroupSize::d1(32),
-        GroupCount::d1((3 * ng_tiles) as u32),
-        &args,
-        None,
-        &[],
-    )
+    let args = launch_args![
+        i32: ng_tiles, i32: hidden, i32: hidden / 128, ptr: conv_proj_w, ptr: norm_x,
+        ptr: conv_proj_s, i32: num_groups, ptr: out_delta_kernels, ptr: conv_base, ptr: out_conv_f16,
+    ];
+    sink.exec_1d(kernel, 32, (3 * ng_tiles) as u32, &args)
 }
 
 /// Fused FP32->FP16 RMSNorm + dynamic conv kernel projection + causal 2-tap conv prepare (`side=0`).
@@ -213,11 +176,10 @@ pub fn dflash2_fused_rmsnorm_conv_prep<S: ComputeSink + ?Sized>(
             hidden,
         );
     }
-    if !(1..=8).contains(&block_size) || hidden < 256 || (hidden % 256) != 0 {
-        return Err(L0Error::InvalidArgument(format!(
-            "dflash2_fused_rmsnorm_conv_prep invalid: B={block_size}, hidden={hidden}"
-        )));
-    }
+    ensure_l0_arg!(
+        (1..=8).contains(&block_size) && hidden >= 256 && (hidden % 256) == 0,
+        "dflash2_fused_rmsnorm_conv_prep invalid: B={block_size}, hidden={hidden}"
+    );
     let kernel = catalog.hot_or_find_esimd(
         Some(HotKernel::Dflash2FusedRmsnormConvPrep {
             b_idx: (block_size - 1) as usize,
@@ -227,31 +189,12 @@ pub fn dflash2_fused_rmsnorm_conv_prep<S: ComputeSink + ?Sized>(
     )?;
     let num_groups = hidden / DFLASH2_CONV_GROUP;
     let ng_tiles = num_groups / 16;
-    let args = LaunchArgs::new()
-        .scalar_i32(ng_tiles)
-        .scalar_i32(hidden)
-        .scalar_i32(hidden / 64)
-        .device_addr(residual_f32)
-        .scalar_f32(1.0 / (hidden as f32))
-        .scalar_f32(eps)
-        .scalar_i32(hidden / 128)
-        .device_addr(cpw)
-        .device_addr(norm_w)
-        .device_addr(cps)
-        .scalar_i32(num_groups)
-        .device_addr(out_delta_kernels)
-        .device_addr(cb)
-        .scalar_bool(out_norm_f16.is_some())
-        .device_addr(out_norm_f16.unwrap_or(0))
-        .device_addr(out_conv_f16);
-    sink.launch_kernel(
-        kernel,
-        GroupSize::d1(32),
-        GroupCount::d1((3 * ng_tiles) as u32),
-        &args,
-        None,
-        &[],
-    )
+    let args = launch_args![
+        i32: ng_tiles, i32: hidden, i32: hidden / 64, ptr: residual_f32, f32: 1.0 / (hidden as f32),
+        f32: eps, i32: hidden / 128, ptr: cpw, ptr: norm_w, ptr: cps, i32: num_groups,
+        ptr: out_delta_kernels, ptr: cb, bool: out_norm_f16.is_some(), opt: out_norm_f16, ptr: out_conv_f16,
+    ];
+    sink.exec_1d(kernel, 32, (3 * ng_tiles) as u32, &args)
 }
 
 /// Fused interleaved-QKV prep (QK-norm + 2D factored RoPE) + bidirectional/causal block attention.
@@ -275,67 +218,32 @@ pub fn dflash2_fused_qkv_bidir_attn_dev<S: ComputeSink + ?Sized>(
     kv_ring_cap: i32,
     rms_eps: f32,
 ) -> L0Result<()> {
-    if !(1..=16).contains(&block_size)
-        || n_heads <= 0
-        || n_kv_heads <= 0
-        || (n_heads % n_kv_heads) != 0
-    {
-        return Err(L0Error::InvalidArgument(format!(
-            "dflash2_fused_qkv_bidir_attn_dev invalid: B={block_size}"
-        )));
-    }
+    ensure_l0_arg!(
+        (1..=16).contains(&block_size)
+            && n_heads > 0
+            && n_kv_heads > 0
+            && (n_heads % n_kv_heads) == 0,
+        "dflash2_fused_qkv_bidir_attn_dev invalid: B={block_size}"
+    );
     let kernel = catalog.hot_or_find_esimd(
         Some(HotKernel::Dflash2FusedQkvBidirAttnDev),
         KernelUnit::Dflash2,
         || "launch_dflash2_fused_qkv_bidir_attn_devERN".to_owned(),
     )?;
-    let q_dim = n_heads * DFLASH2_HEAD_DIM;
-    let kv_dim = n_kv_heads * DFLASH2_HEAD_DIM;
-    let eff_window = if kv_ring_cap > 0 {
-        if sliding_window > 0 && sliding_window < kv_ring_cap {
-            sliding_window
-        } else {
-            kv_ring_cap
-        }
+    let (q_dim, kv_dim) = (n_heads * DFLASH2_HEAD_DIM, n_kv_heads * DFLASH2_HEAD_DIM);
+    let eff_window = if kv_ring_cap > 0 && (sliding_window <= 0 || sliding_window >= kv_ring_cap) {
+        kv_ring_cap
     } else {
         sliding_window
     };
-    let ring_mask = if kv_ring_cap > 0 && (kv_ring_cap & (kv_ring_cap - 1)) == 0 {
-        kv_ring_cap - 1
-    } else {
-        0
-    };
-    let args = LaunchArgs::new()
-        .scalar_i32(n_heads / n_kv_heads)
-        .device_addr(pos_ctx_dev)
-        .scalar_i32(eff_window)
-        .scalar_bool(causal_block)
-        .scalar_i32(block_size)
-        .device_addr(qkv)
-        .scalar_i32(q_dim + 2 * kv_dim)
-        .device_addr(q_norm.unwrap_or(0))
-        .device_addr(rope_lo.unwrap_or(0))
-        .device_addr(rope_hi.unwrap_or(0))
-        .scalar_f32(rms_eps)
-        .scalar_f32(1.0f32 / (DFLASH2_HEAD_DIM as f32).sqrt())
-        .scalar_i32(ring_mask)
-        .scalar_i32(kv_ring_cap)
-        .scalar_i32(n_kv_heads)
-        .device_addr(k_ctx.unwrap_or(0))
-        .device_addr(v_ctx.unwrap_or(0))
-        .scalar_i32(q_dim)
-        .scalar_i32(kv_dim)
-        .device_addr(k_norm.unwrap_or(0))
-        .scalar_i32(n_heads)
-        .device_addr(attn_out);
-    sink.launch_kernel(
-        kernel,
-        GroupSize::new(16, 1, 1),
-        GroupCount::new(block_size as u32, n_heads as u32, 1),
-        &args,
-        None,
-        &[],
-    )
+    let args = launch_args![
+        i32: n_heads / n_kv_heads, ptr: pos_ctx_dev, i32: eff_window, bool: causal_block,
+        i32: block_size, ptr: qkv, i32: q_dim + 2 * kv_dim, opt: q_norm, opt: rope_lo, opt: rope_hi,
+        f32: rms_eps, f32: 1.0f32 / (DFLASH2_HEAD_DIM as f32).sqrt(), i32: power_of_two_mask(kv_ring_cap),
+        i32: kv_ring_cap, i32: n_kv_heads, opt: k_ctx, opt: v_ctx, i32: q_dim, i32: kv_dim,
+        opt: k_norm, i32: n_heads, ptr: attn_out,
+    ];
+    sink.exec_2d(kernel, (16, 1), (block_size as u32, n_heads as u32), &args)
 }
 
 /// Fused causal conv finish (`side=1`) + FP32 residual add + next RMSNorm.
@@ -354,23 +262,16 @@ pub fn dflash2_fused_conv_finish_rmsnorm<S: ComputeSink + ?Sized>(
     norm_row_offset: i32,
     norm_rows: i32,
 ) -> L0Result<()> {
+    ensure_l0_arg!(
+        (1..=16).contains(&block_size) && (64..=8192).contains(&hidden) && (hidden % 64) == 0,
+        "dflash2_fused_conv_finish_rmsnorm invalid: B={block_size}, hidden={hidden}"
+    );
     let eff_norm_rows = if norm_rows < 0 {
         block_size - norm_row_offset
     } else {
         norm_rows
     };
-    if !(1..=16).contains(&block_size) || hidden < 64 || (hidden % 64) != 0 || hidden > 8192 {
-        return Err(L0Error::InvalidArgument(format!(
-            "dflash2_fused_conv_finish_rmsnorm invalid: B={block_size}, hidden={hidden}"
-        )));
-    }
-    let (idx, threads, max_chunks) = if hidden <= 2048 {
-        (0, 32, 1)
-    } else if hidden <= 4096 {
-        (1, 64, 1)
-    } else {
-        (2, 64, 2)
-    };
+    let (idx, threads, max_chunks) = dflash2_rms_tier(hidden);
     let has_conv = base_kernel_finish.is_some() && delta_kernels.is_some();
     let kernel = catalog.hot_or_find_esimd(
         Some(HotKernel::Dflash2FusedConvFinishRmsnorm { idx, has_conv }),
@@ -382,32 +283,14 @@ pub fn dflash2_fused_conv_finish_rmsnorm<S: ComputeSink + ?Sized>(
             )
         },
     )?;
-    let mut args = LaunchArgs::new().scalar_i32(hidden);
-    if has_conv {
-        args = args.scalar_i32(hidden / DFLASH2_CONV_GROUP);
-    }
-    args = args
-        .scalar_i32(norm_row_offset)
-        .scalar_i32(eff_norm_rows)
-        .scalar_i32(hidden / 64)
-        .device_addr(x_in);
-    if let (Some(bk), Some(dk)) = (base_kernel_finish, delta_kernels) {
-        args = args.device_addr(bk).device_addr(dk);
-    }
-    args = args
-        .device_addr(residual_f32)
-        .device_addr(norm_w)
-        .scalar_f32(1.0 / (hidden as f32))
-        .scalar_f32(eps)
-        .device_addr(out_norm_f16);
-    sink.launch_kernel(
-        kernel,
-        GroupSize::new(threads as u32, 1, 1),
-        GroupCount::new(1, block_size as u32, 1),
-        &args,
-        None,
-        &[],
-    )
+    let args = launch_args![
+        i32: hidden,
+        if has_conv => { i32: hidden / DFLASH2_CONV_GROUP },
+        i32: norm_row_offset, i32: eff_norm_rows, i32: hidden / 64, ptr: x_in,
+        if has_conv => { opt: base_kernel_finish, opt: delta_kernels },
+        ptr: residual_f32, ptr: norm_w, f32: 1.0 / (hidden as f32), f32: eps, ptr: out_norm_f16,
+    ];
+    sink.exec_2d(kernel, (threads as u32, 1), (1, block_size as u32), &args)
 }
 
 /// Per-position Top-16 candidate extractor for FP16 (`is_f16=true`) or FP32 (`is_f16=false`) logits.
@@ -424,11 +307,10 @@ pub fn dflash2_topk_candidates<S: ComputeSink + ?Sized>(
     block_size: i32,
     vocab: i32,
 ) -> L0Result<()> {
-    if !(1..=16).contains(&block_size) || vocab < DFLASH2_TOPK {
-        return Err(L0Error::InvalidArgument(format!(
-            "dflash2_topk_candidates invalid: B={block_size}, vocab={vocab}"
-        )));
-    }
+    ensure_l0_arg!(
+        (1..=16).contains(&block_size) && vocab >= DFLASH2_TOPK,
+        "dflash2_topk_candidates invalid: B={block_size}, vocab={vocab}"
+    );
     let fn_pat = if is_f16 {
         "launch_dflash2_topk_candidates_f16ERN"
     } else {
@@ -452,33 +334,15 @@ pub fn dflash2_topk_candidates<S: ComputeSink + ?Sized>(
                 && k.name().ends_with("0_")
         },
     )?;
-    let args1 = LaunchArgs::new()
-        .device_addr(logits)
-        .scalar_i32(vocab)
-        .device_addr(scratch_vals)
-        .device_addr(scratch_ids);
-    sink.launch_kernel(
+    let args1 = launch_args![ptr: logits, i32: vocab, ptr: scratch_vals, ptr: scratch_ids];
+    sink.exec_2d(
         stage1,
-        GroupSize::new(16, 1, 1),
-        GroupCount::new(DFLASH2_TOPK_BLOCKS, block_size as u32, 1),
+        (16, 1),
+        (DFLASH2_TOPK_BLOCKS, block_size as u32),
         &args1,
-        None,
-        &[],
     )?;
-    let args2 = LaunchArgs::new()
-        .device_addr(scratch_vals)
-        .device_addr(scratch_ids)
-        .device_addr(draft_vocab_map.unwrap_or(0))
-        .device_addr(out_vals)
-        .device_addr(out_ids);
-    sink.launch_kernel(
-        stage2,
-        GroupSize::new(16, 1, 1),
-        GroupCount::new(1, block_size as u32, 1),
-        &args2,
-        None,
-        &[],
-    )
+    let args2 = launch_args![ptr: scratch_vals, ptr: scratch_ids, opt: draft_vocab_map, ptr: out_vals, ptr: out_ids];
+    sink.exec_2d(stage2, (16, 1), (1, block_size as u32), &args2)
 }
 
 /// GPU selector gate projection: `gates[t, r] = dot(final_hidden[t, :], h_proj[r, :])`.
@@ -492,31 +356,17 @@ pub fn dflash2_selector_gates<S: ComputeSink + ?Sized>(
     rank: i32,
     hidden: i32,
 ) -> L0Result<()> {
-    if !(1..=16).contains(&steps) || rank <= 0 || hidden < 64 || (hidden % 64) != 0 {
-        return Err(L0Error::InvalidArgument(format!(
-            "dflash2_selector_gates invalid: steps={steps}, rank={rank}"
-        )));
-    }
+    ensure_l0_arg!(
+        (1..=16).contains(&steps) && rank > 0 && hidden >= 64 && (hidden % 64) == 0,
+        "dflash2_selector_gates invalid: steps={steps}, rank={rank}"
+    );
     let kernel = catalog.hot_or_find_esimd(
         Some(HotKernel::Dflash2SelectorGates),
         KernelUnit::Dflash2,
         || "launch_dflash2_selector_gatesERN".to_owned(),
     )?;
-    let args = LaunchArgs::new()
-        .scalar_i32(rank)
-        .device_addr(h_proj)
-        .scalar_i32(hidden)
-        .scalar_i32(steps)
-        .device_addr(final_hidden)
-        .device_addr(out_gates);
-    sink.launch_kernel(
-        kernel,
-        GroupSize::d1(16),
-        GroupCount::d1(((rank + 15) / 16) as u32),
-        &args,
-        None,
-        &[],
-    )
+    let args = launch_args![i32: rank, ptr: h_proj, i32: hidden, i32: steps, ptr: final_hidden, ptr: out_gates];
+    sink.exec_1d(kernel, 16, ((rank + 15) / 16) as u32, &args)
 }
 
 /// Device-side `M=1..8` hot-expert batch grouping into `DeviceHotBatchMeta`.
@@ -531,32 +381,20 @@ pub fn moe_build_batch_hot_meta_dev<S: ComputeSink + ?Sized>(
     m: i32,
     top_k: i32,
 ) -> L0Result<()> {
-    if !(1..=8).contains(&m) || !(1..=16).contains(&top_k) {
-        return Err(L0Error::InvalidArgument(format!(
-            "moe_build_batch_hot_meta_dev invalid: m={m}, top_k={top_k}"
-        )));
-    }
+    ensure_l0_arg!(
+        (1..=8).contains(&m) && (1..=16).contains(&top_k),
+        "moe_build_batch_hot_meta_dev invalid: m={m}, top_k={top_k}"
+    );
     let kernel = catalog.hot_or_find_esimd(
         Some(HotKernel::MoeBuildBatchHotMetaDev),
         KernelUnit::MoeW4a16,
         || "launch_moe_build_batch_hot_meta_devERN".to_owned(),
     )?;
-    let args = LaunchArgs::new()
-        .scalar_i32(m)
-        .scalar_i32(top_k)
-        .device_addr(d_k_eff.unwrap_or(0))
-        .device_addr(d_routed_ids)
-        .device_addr(d_routed_wts)
-        .device_addr(d_slot_table_layer)
-        .device_addr(d_out_meta);
-    sink.launch_kernel(
-        kernel,
-        GroupSize::d1(32),
-        GroupCount::d1(1),
-        &args,
-        None,
-        &[],
-    )
+    let args = launch_args![
+        i32: m, i32: top_k, opt: d_k_eff, ptr: d_routed_ids, ptr: d_routed_wts,
+        ptr: d_slot_table_layer, ptr: d_out_meta,
+    ];
+    sink.exec_1d(kernel, 32, 1, &args)
 }
 
 /// Single-launch 36-layer GDN snapshot restore + `n_valid` replay (`n_valid in 0..=8`).
@@ -579,16 +417,14 @@ pub fn gdn_restore_and_replay_36l<S: ComputeSink + ?Sized>(
     num_v_heads: i32,
     eps: f32,
 ) -> L0Result<()> {
-    if num_layers <= 0 || !(0..=8).contains(&n_valid) || (n_valid > 0 && replay_max_m < n_valid) {
-        return Err(L0Error::InvalidArgument(format!(
-            "gdn_restore_and_replay_36l invalid: n_valid={n_valid}"
-        )));
-    }
+    ensure_l0_arg!(
+        num_layers > 0 && (0..=8).contains(&n_valid) && (n_valid == 0 || replay_max_m >= n_valid),
+        "gdn_restore_and_replay_36l invalid: n_valid={n_valid}"
+    );
     let q_dim = (num_k_heads as u64) * 128;
-    let v_dim = (num_v_heads as u64) * 128;
-    let channels = 2 * q_dim + v_dim;
+    let channels = 2 * q_dim + (num_v_heads as u64) * 128;
     if n_valid == 0 {
-        return xedeek_l0::GdnKernels::new(catalog).gdn_state_copy(
+        return GdnKernels::new(catalog).gdn_state_copy(
             sink,
             Some(conv_snap),
             Some(rec_snap),
@@ -610,34 +446,17 @@ pub fn gdn_restore_and_replay_36l<S: ComputeSink + ?Sized>(
     for tok in (n_valid - 4).max(0)..n_valid {
         slot_src[((pos_start + tok) & 3) as usize] = tok;
     }
-    let args = LaunchArgs::new()
-        .scalar_i32(num_v_heads)
-        .scalar_i32(num_v_heads / num_k_heads)
-        .scalar_u64(channels)
-        .scalar_i32(replay_max_m)
-        .scalar_i32(n_valid)
-        .device_addr(d_layer_weights)
-        .device_addr(conv_snap)
-        .device_addr(conv_base)
-        .device_addr(replay_qkv)
-        .scalar_i32(slot_src[0])
-        .scalar_i32(slot_src[1])
-        .scalar_i32(slot_src[2])
-        .scalar_i32(slot_src[3])
-        .scalar_i32((channels / 64) as i32)
-        .scalar_u64(q_dim)
-        .scalar_i32(pos_start)
-        .scalar_f32(eps)
-        .device_addr(replay_a)
-        .device_addr(replay_b)
-        .device_addr(rec_snap)
-        .device_addr(rec_base);
-    sink.launch_kernel(
+    let args = launch_args![
+        i32: num_v_heads, i32: num_v_heads / num_k_heads, u64: channels, i32: replay_max_m,
+        i32: n_valid, ptr: d_layer_weights, ptr: conv_snap, ptr: conv_base, ptr: replay_qkv,
+        i32: slot_src[0], i32: slot_src[1], i32: slot_src[2], i32: slot_src[3],
+        i32: (channels / 64) as i32, u64: q_dim, i32: pos_start, f32: eps,
+        ptr: replay_a, ptr: replay_b, ptr: rec_snap, ptr: rec_base,
+    ];
+    sink.exec_2d(
         kernel,
-        GroupSize::new(16, 1, 1),
-        GroupCount::new(1, (num_layers * num_v_heads) as u32, 1),
+        (16, 1),
+        (1, (num_layers * num_v_heads) as u32),
         &args,
-        None,
-        &[],
     )
 }

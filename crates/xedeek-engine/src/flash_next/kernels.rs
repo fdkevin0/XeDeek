@@ -1,8 +1,8 @@
 //! Flash-Next model-specific kernel dispatch wrappers and shared kernel re-exports.
 
 use xedeek_l0::{
-    AttnGateType, ComputeSink, GroupCount, GroupSize, HotKernel, KernelCatalog, KernelUnit,
-    L0Error, L0Result, LaunchArgs, PlanarSplit3,
+    ensure_l0_arg, launch_args, ComputeSink, HotKernel, KernelCatalog, KernelUnit, L0Result,
+    W4a16Kernels,
 };
 
 pub use crate::kernels::{
@@ -26,36 +26,24 @@ pub fn hc_input_mix<S: ComputeSink + ?Sized>(
     h_res: Option<u64>,
     x_hc_out: Option<u64>,
 ) -> L0Result<()> {
-    if hidden <= 0 || (hidden % 32) != 0 || m <= 0 {
-        return Err(L0Error::InvalidArgument(format!(
-            "hc_input_mix invalid dims: hidden={hidden}, m={m}"
-        )));
-    }
+    ensure_l0_arg!(
+        hidden > 0 && (hidden % 32) == 0 && m > 0,
+        "hc_input_mix invalid dims: hidden={hidden}, m={m}"
+    );
     let kernel =
         catalog.hot_or_find_esimd(Some(HotKernel::HcInputMix), KernelUnit::HcQsaPle, || {
             "launch_hc_input_mix_implILi32ELi16EE".to_owned()
         })?;
     let num_chunks = hidden / 32;
-    let num_wgs_x = ((num_chunks + 15) / 16) as u32;
-    let do_res = h_res.is_some() && x_hc_out.is_some();
-
-    let args = LaunchArgs::new()
-        .scalar_i32(num_chunks)
-        .scalar_i32(hidden)
-        .device_addr(x_hc)
-        .device_addr(h_pre)
-        .device_addr(x_in)
-        .scalar_bool(do_res)
-        .device_addr(h_res.unwrap_or(0))
-        .device_addr(x_hc_out.unwrap_or(0));
-
-    sink.launch_kernel(
+    let args = launch_args![
+        i32: num_chunks, i32: hidden, ptr: x_hc, ptr: h_pre, ptr: x_in,
+        bool: h_res.is_some() && x_hc_out.is_some(), opt: h_res, opt: x_hc_out,
+    ];
+    sink.exec_2d(
         kernel,
-        GroupSize::new(16, 1, 1),
-        GroupCount::new(num_wgs_x, m as u32, 1),
+        (16, 1),
+        (((num_chunks + 15) / 16) as u32, m as u32),
         &args,
-        None,
-        &[],
     )
 }
 
@@ -71,35 +59,24 @@ pub fn hc_block_inject<S: ComputeSink + ?Sized>(
     m: i32,
     h_res: Option<u64>,
 ) -> L0Result<()> {
-    if hidden <= 0 || (hidden % 32) != 0 || m <= 0 {
-        return Err(L0Error::InvalidArgument(format!(
-            "hc_block_inject invalid dims: hidden={hidden}, m={m}"
-        )));
-    }
+    ensure_l0_arg!(
+        hidden > 0 && (hidden % 32) == 0 && m > 0,
+        "hc_block_inject invalid dims: hidden={hidden}, m={m}"
+    );
     let kernel =
         catalog.hot_or_find_esimd(Some(HotKernel::HcBlockInject), KernelUnit::HcQsaPle, || {
             "launch_hc_block_inject_implILi32ELi16EE".to_owned()
         })?;
     let num_chunks = hidden / 32;
-    let num_wgs_x = ((num_chunks + 15) / 16) as u32;
-
-    let args = LaunchArgs::new()
-        .scalar_i32(num_chunks)
-        .scalar_i32(hidden)
-        .device_addr(block_out)
-        .device_addr(h_post)
-        .device_addr(x_hc)
-        .device_addr(x_hc_out)
-        .scalar_bool(h_res.is_some())
-        .device_addr(h_res.unwrap_or(0));
-
-    sink.launch_kernel(
+    let args = launch_args![
+        i32: num_chunks, i32: hidden, ptr: block_out, ptr: h_post, ptr: x_hc, ptr: x_hc_out,
+        bool: h_res.is_some(), opt: h_res,
+    ];
+    sink.exec_2d(
         kernel,
-        GroupSize::new(16, 1, 1),
-        GroupCount::new(num_wgs_x, m as u32, 1),
+        (16, 1),
+        (((num_chunks + 15) / 16) as u32, m as u32),
         &args,
-        None,
-        &[],
     )
 }
 
@@ -117,14 +94,11 @@ pub fn hc_dual_block_inject_with_residual<S: ComputeSink + ?Sized>(
     m: i32,
     y_cpu: Option<u64>,
 ) -> L0Result<()> {
-    if hidden <= 0 || (hidden % 32) != 0 || m <= 0 || (out_b.is_some() != h_post_b.is_some()) {
-        return Err(L0Error::InvalidArgument(format!(
-            "hc_dual_block_inject_with_residual invalid dims: hidden={hidden}, m={m}"
-        )));
-    }
-    let has_res = y_cpu.is_some();
-    let has_b = out_b.is_some();
-    let chunk64 = (hidden % 64) == 0;
+    ensure_l0_arg!(
+        hidden > 0 && (hidden % 32) == 0 && m > 0 && (out_b.is_some() == h_post_b.is_some()),
+        "hc_dual_block_inject_with_residual invalid dims: hidden={hidden}, m={m}"
+    );
+    let (has_res, has_b, chunk64) = (y_cpu.is_some(), out_b.is_some(), (hidden % 64) == 0);
     let (chunk, local) = if chunk64 { (64, 8) } else { (32, 16) };
     let kernel = catalog.hot_or_find_esimd(
         Some(HotKernel::HcDualBlockInject {
@@ -142,30 +116,17 @@ pub fn hc_dual_block_inject_with_residual<S: ComputeSink + ?Sized>(
         },
     )?;
     let num_chunks = hidden / chunk;
-    let num_wgs_x = ((num_chunks + local - 1) / local) as u32;
-
-    let mut args = LaunchArgs::new()
-        .scalar_i32(num_chunks)
-        .scalar_i32(hidden)
-        .device_addr(out_a);
-    if let Some(res) = y_cpu {
-        args = args.device_addr(res);
-    }
-    args = args
-        .device_addr(h_post_a)
-        .device_addr(x_hc)
-        .device_addr(x_hc_out);
-    if let (Some(ob), Some(pb)) = (out_b, h_post_b) {
-        args = args.device_addr(ob).device_addr(pb);
-    }
-
-    sink.launch_kernel(
+    let args = launch_args![
+        i32: num_chunks, i32: hidden, ptr: out_a,
+        if has_res => { opt: y_cpu },
+        ptr: h_post_a, ptr: x_hc, ptr: x_hc_out,
+        if has_b => { opt: out_b, opt: h_post_b },
+    ];
+    sink.exec_2d(
         kernel,
-        GroupSize::new(local as u32, 1, 1),
-        GroupCount::new(num_wgs_x, m as u32, 1),
+        (local as u32, 1),
+        (((num_chunks + local - 1) / local) as u32, m as u32),
         &args,
-        None,
-        &[],
     )
 }
 
@@ -182,37 +143,21 @@ pub fn dhc_4stream_rmsnorm_inject_post<S: ComputeSink + ?Sized>(
     eps: f32,
     m: i32,
 ) -> L0Result<()> {
-    if hidden <= 0 || (hidden % 32) != 0 || m <= 0 {
-        return Err(L0Error::InvalidArgument(format!(
-            "dhc_4stream_rmsnorm_inject_post invalid dims: hidden={hidden}, m={m}"
-        )));
-    }
+    ensure_l0_arg!(
+        hidden > 0 && (hidden % 32) == 0 && m > 0,
+        "dhc_4stream_rmsnorm_inject_post invalid dims: hidden={hidden}, m={m}"
+    );
     let kernel = catalog.hot_or_find_esimd(
         Some(HotKernel::Dhc4StreamRmsnormInjectPost),
         KernelUnit::HcQsaPle,
         || "launch_dhc_4stream_rmsnorm_inject_postERN".to_owned(),
     )?;
-    let do_inject = inject_w_f16.is_some() && out_post.is_some();
-    let args = LaunchArgs::new()
-        .scalar_i32(hidden)
-        .device_addr(x_hc)
-        .device_addr(hc_norm_w)
-        .device_addr(out_normed)
-        .scalar_f32(1.0 / (hidden as f32))
-        .scalar_f32(eps)
-        .scalar_i32(4 * hidden)
-        .scalar_bool(do_inject)
-        .device_addr(inject_w_f16.unwrap_or(0))
-        .device_addr(out_post.unwrap_or(0));
-
-    sink.launch_kernel(
-        kernel,
-        GroupSize::new(32, 1, 1),
-        GroupCount::new(1, m as u32, 1),
-        &args,
-        None,
-        &[],
-    )
+    let args = launch_args![
+        i32: hidden, ptr: x_hc, ptr: hc_norm_w, ptr: out_normed, f32: 1.0 / (hidden as f32),
+        f32: eps, i32: 4 * hidden, bool: inject_w_f16.is_some() && out_post.is_some(),
+        opt: inject_w_f16, opt: out_post,
+    ];
+    sink.exec_2d(kernel, (32, 1), (1, m as u32), &args)
 }
 
 /// Applies `SiLU(0.25 * x)` and pads `[M, lowrank]` to `[M, up_k_pad]`.
@@ -225,32 +170,23 @@ pub fn dhc_silu_pad<S: ComputeSink + ?Sized>(
     up_k_pad: i32,
     m: i32,
 ) -> L0Result<()> {
-    if lowrank < 0 || up_k_pad <= 0 || lowrank > up_k_pad || (up_k_pad % 16) != 0 || m <= 0 {
-        return Err(L0Error::InvalidArgument(format!(
-            "dhc_silu_pad invalid dims: lowrank={lowrank}, up_k_pad={up_k_pad}, m={m}"
-        )));
-    }
+    ensure_l0_arg!(
+        lowrank >= 0 && up_k_pad > 0 && lowrank <= up_k_pad && (up_k_pad % 16) == 0 && m > 0,
+        "dhc_silu_pad invalid dims: lowrank={lowrank}, up_k_pad={up_k_pad}, m={m}"
+    );
     let kernel =
         catalog.hot_or_find_esimd(Some(HotKernel::DhcSiluPad), KernelUnit::HcQsaPle, || {
             "launch_dhc_silu_padERN".to_owned()
         })?;
     let n_chunks = up_k_pad / 16;
     let local = n_chunks.min(16);
-    let n_wgs = ((n_chunks + local - 1) / local) as u32;
-    let args = LaunchArgs::new()
-        .scalar_i32(n_chunks)
-        .device_addr(hc_mid)
-        .scalar_i32(lowrank)
-        .device_addr(hc_mid_pad)
-        .scalar_i32(up_k_pad);
-
-    sink.launch_kernel(
+    let args =
+        launch_args![i32: n_chunks, ptr: hc_mid, i32: lowrank, ptr: hc_mid_pad, i32: up_k_pad];
+    sink.exec_2d(
         kernel,
-        GroupSize::new(local as u32, 1, 1),
-        GroupCount::new(n_wgs, m as u32, 1),
+        (local as u32, 1),
+        (((n_chunks + local - 1) / local) as u32, m as u32),
         &args,
-        None,
-        &[],
     )
 }
 
@@ -264,31 +200,22 @@ pub fn dhc_gated_mix<S: ComputeSink + ?Sized>(
     hidden: i32,
     m: i32,
 ) -> L0Result<()> {
-    if hidden <= 0 || (hidden % 32) != 0 || m <= 0 {
-        return Err(L0Error::InvalidArgument(format!(
-            "dhc_gated_mix invalid dims: hidden={hidden}, m={m}"
-        )));
-    }
+    ensure_l0_arg!(
+        hidden > 0 && (hidden % 32) == 0 && m > 0,
+        "dhc_gated_mix invalid dims: hidden={hidden}, m={m}"
+    );
     let kernel =
         catalog.hot_or_find_esimd(Some(HotKernel::DhcGatedMix), KernelUnit::HcQsaPle, || {
             "launch_dhc_gated_mixERN".to_owned()
         })?;
     let n_chunks = hidden / 32;
-    let n_wgs = ((n_chunks + 15) / 16) as u32;
-    let args = LaunchArgs::new()
-        .scalar_i32(n_chunks)
-        .scalar_i32(hidden)
-        .device_addr(hc_gate)
-        .device_addr(hc_normed)
-        .device_addr(out_mixed);
-
-    sink.launch_kernel(
+    let args =
+        launch_args![i32: n_chunks, i32: hidden, ptr: hc_gate, ptr: hc_normed, ptr: out_mixed];
+    sink.exec_2d(
         kernel,
-        GroupSize::new(16, 1, 1),
-        GroupCount::new(n_wgs, m as u32, 1),
+        (16, 1),
+        (((n_chunks + 15) / 16) as u32, m as u32),
         &args,
-        None,
-        &[],
     )
 }
 
@@ -344,48 +271,23 @@ pub fn real_ple_gate_conv_add<S: ComputeSink + ?Sized>(
     pos: i32,
     eps: f32,
 ) -> L0Result<()> {
-    if hidden <= 0 || (hidden % 32) != 0 || pos < 0 {
-        return Err(L0Error::InvalidArgument(format!(
-            "real_ple_gate_conv_add invalid dims: hidden={hidden}, pos={pos}"
-        )));
-    }
+    ensure_l0_arg!(
+        hidden > 0 && (hidden % 32) == 0 && pos >= 0,
+        "real_ple_gate_conv_add invalid dims: hidden={hidden}, pos={pos}"
+    );
     let kernel = catalog.hot_or_find_esimd(
         Some(HotKernel::RealPleGateConvAdd),
         KernelUnit::HcQsaPle,
         || "launch_real_ple_gate_conv_addERN".to_owned(),
     )?;
-    let slot_cur = pos % 10;
-    let slot_m3 = if pos >= 3 { (pos - 3) % 10 } else { -1 };
-    let slot_m6 = if pos >= 6 { (pos - 6) % 10 } else { -1 };
-    let slot_m9 = if pos >= 9 { (pos - 9) % 10 } else { -1 };
-    let hc_h = 4u64 * (hidden as u64);
-
-    let args = LaunchArgs::new()
-        .scalar_i32(hidden)
-        .device_addr(ple_key)
-        .device_addr(x_hc_inout)
-        .device_addr(norm_key_w)
-        .device_addr(norm_query_w)
-        .device_addr(norm_conv_w)
-        .scalar_f32(1.0 / (hidden as f32))
-        .scalar_f32(eps)
-        .device_addr(ple_val)
-        .device_addr(conv_hist)
-        .scalar_i32(slot_cur)
-        .scalar_u64(hc_h)
-        .scalar_i32(slot_m3)
-        .scalar_i32(slot_m6)
-        .scalar_i32(slot_m9)
-        .device_addr(conv_w);
-
-    sink.launch_kernel(
-        kernel,
-        GroupSize::new(16, 1, 1),
-        GroupCount::new(1, 4, 1),
-        &args,
-        None,
-        &[],
-    )
+    let slot = |d: i32| if pos >= d { (pos - d) % 10 } else { -1 };
+    let args = launch_args![
+        i32: hidden, ptr: ple_key, ptr: x_hc_inout, ptr: norm_key_w, ptr: norm_query_w,
+        ptr: norm_conv_w, f32: 1.0 / (hidden as f32), f32: eps, ptr: ple_val, ptr: conv_hist,
+        i32: pos % 10, u64: 4u64 * (hidden as u64), i32: slot(3), i32: slot(6), i32: slot(9),
+        ptr: conv_w,
+    ];
+    sink.exec_2d(kernel, (16, 1), (1, 4), &args)
 }
 
 /// Normalizes QSA indexer Q/K and updates compressed key cache (`4Q x 128`).
@@ -403,40 +305,21 @@ pub fn qsa_indexer_prep_qk<S: ComputeSink + ?Sized>(
     compress: i32,
     eps: f32,
 ) -> L0Result<()> {
-    if m <= 0 || compress <= 0 {
-        return Err(L0Error::InvalidArgument(format!(
-            "qsa_indexer_prep_qk invalid dims: m={m}, compress={compress}"
-        )));
-    }
+    ensure_l0_arg!(
+        m > 0 && compress > 0,
+        "qsa_indexer_prep_qk invalid dims: m={m}, compress={compress}"
+    );
     let kernel = catalog.hot_or_find_esimd(
         Some(HotKernel::QsaIndexerPrepQk),
         KernelUnit::HcQsaPle,
         || "launch_qsa_indexer_prep_qkERN".to_owned(),
     )?;
-    let row_stride = 5 * 128;
-    let args = LaunchArgs::new()
-        .device_addr(q_idx_out.unwrap_or(0))
-        .device_addr(qk_f16)
-        .scalar_i32(m)
-        .scalar_i32(row_stride)
-        .device_addr(q_norm.unwrap_or(0))
-        .scalar_f32(1.0 / 128.0)
-        .scalar_f32(eps)
-        .device_addr(k_idx_cache.unwrap_or(0))
-        .device_addr(pos_start_dev.unwrap_or(0))
-        .scalar_i32(pos_start_imm)
-        .scalar_i32(compress)
-        .device_addr(k_norm.unwrap_or(0))
-        .scalar_f32(1.0 / (compress as f32));
-
-    sink.launch_kernel(
-        kernel,
-        GroupSize::d1(5),
-        GroupCount::d1(1),
-        &args,
-        None,
-        &[],
-    )
+    let args = launch_args![
+        opt: q_idx_out, ptr: qk_f16, i32: m, i32: 5 * 128, opt: q_norm, f32: 1.0 / 128.0,
+        f32: eps, opt: k_idx_cache, opt: pos_start_dev, i32: pos_start_imm, i32: compress,
+        opt: k_norm, f32: 1.0 / (compress as f32),
+    ];
+    sink.exec_1d(kernel, 5, 1, &args)
 }
 
 /// Batched `m`-row QSA indexer Q/K normalization + compressed K-cache update (`4Q x 128`).
@@ -455,41 +338,21 @@ pub fn qsa_indexer_prep_qk_batched<S: ComputeSink + ?Sized>(
     compress: i32,
     eps: f32,
 ) -> L0Result<()> {
-    if m <= 0 || compress <= 0 {
-        return Err(L0Error::InvalidArgument(format!(
-            "qsa_indexer_prep_qk_batched invalid dims: m={m}, compress={compress}"
-        )));
-    }
+    ensure_l0_arg!(
+        m > 0 && compress > 0,
+        "qsa_indexer_prep_qk_batched invalid dims: m={m}, compress={compress}"
+    );
     let kernel = catalog.hot_or_find_esimd(
         Some(HotKernel::QsaIndexerPrepQkBatched),
         KernelUnit::HcQsaPle,
         || "launch_qsa_indexer_prep_qk_batchedERN".to_owned(),
     )?;
-    let row_stride = 5 * 128;
-    let args = LaunchArgs::new()
-        .device_addr(q_idx_out.unwrap_or(0))
-        .device_addr(q_norm.unwrap_or(0))
-        .scalar_i32(m)
-        .device_addr(qk_f16)
-        .scalar_i32(row_stride)
-        .scalar_f32(1.0 / 128.0)
-        .scalar_f32(eps)
-        .device_addr(k_idx_cache.unwrap_or(0))
-        .device_addr(k_norm.unwrap_or(0))
-        .device_addr(pos_start_dev.unwrap_or(0))
-        .scalar_i32(pos_start_imm)
-        .scalar_i32(compress)
-        .scalar_f32(1.0 / (compress as f32))
-        .device_addr(k_idx_causal_out.unwrap_or(0));
-
-    sink.launch_kernel(
-        kernel,
-        GroupSize::d1(5),
-        GroupCount::d1(1),
-        &args,
-        None,
-        &[],
-    )
+    let args = launch_args![
+        opt: q_idx_out, opt: q_norm, i32: m, ptr: qk_f16, i32: 5 * 128, f32: 1.0 / 128.0,
+        f32: eps, opt: k_idx_cache, opt: k_norm, opt: pos_start_dev, i32: pos_start_imm,
+        i32: compress, f32: 1.0 / (compress as f32), opt: k_idx_causal_out,
+    ];
+    sink.exec_1d(kernel, 5, 1, &args)
 }
 
 /// Scores compressed indexer blocks and runs 4-pass radix Top-K block selection.
@@ -505,28 +368,23 @@ pub fn qsa_indexer_score_topk<S: ComputeSink + ?Sized>(
     params: QsaIndexerLaunchParams,
     step_buf: Option<u64>,
 ) -> L0Result<()> {
-    if params.num_q_heads != 4
-        || params.head_dim != 128
-        || params.compress <= 0
-        || params.budget <= 0
-    {
-        return Err(L0Error::InvalidArgument(
-            "qsa_indexer_score_topk invalid params".into(),
-        ));
-    }
-    let n_kv_imm = params.kv_len;
-    let n_bid_imm = (n_kv_imm + params.compress - 1) / params.compress;
+    ensure_l0_arg!(
+        params.num_q_heads == 4
+            && params.head_dim == 128
+            && params.compress > 0
+            && params.budget > 0,
+        "qsa_indexer_score_topk invalid params"
+    );
+    let n_bid_imm = (params.kv_len + params.compress - 1) / params.compress;
     let launch_blocks = if params.max_blocks > 0 {
         params.max_blocks
     } else {
         n_bid_imm
     };
-    if launch_blocks <= 0 && step_buf.is_none() {
-        return Err(L0Error::InvalidArgument(
-            "qsa_indexer_score_topk: kv_len <= 0".into(),
-        ));
-    }
-
+    ensure_l0_arg!(
+        launch_blocks > 0 || step_buf.is_some(),
+        "qsa_indexer_score_topk: kv_len <= 0"
+    );
     let score_k = catalog.hot_or_find(
         Some(HotKernel::QsaIndexerScoreTopkStage1),
         KernelUnit::HcQsaPle,
@@ -545,43 +403,16 @@ pub fn qsa_indexer_score_topk<S: ComputeSink + ?Sized>(
                 && k.name().contains("launch_qsa_indexer_score_topkER")
         },
     )?;
-
-    let score_wgs = ((launch_blocks + 15) / 16) as u32;
-    let args1 = LaunchArgs::new()
-        .device_addr(step_buf.unwrap_or(0))
-        .scalar_i32(n_bid_imm)
-        .device_addr(k_idx)
-        .device_addr(q_idx)
-        .scalar_f32(params.scale)
-        .scalar_bool(params.use_relu)
-        .device_addr(head_weights.unwrap_or(0))
-        .device_addr(scores_scratch);
-    sink.launch_kernel(
-        score_k,
-        GroupSize::d1(16),
-        GroupCount::d1(score_wgs),
-        &args1,
-        None,
-        &[],
-    )?;
-
-    let args2 = LaunchArgs::new()
-        .device_addr(step_buf.unwrap_or(0))
-        .scalar_i32(n_kv_imm)
-        .scalar_i32(n_bid_imm)
-        .scalar_i32(params.budget)
-        .device_addr(out_indices)
-        .device_addr(out_count.unwrap_or(0))
-        .scalar_i32(params.compress)
-        .device_addr(scores_scratch);
-    sink.launch_kernel(
-        radix_k,
-        GroupSize::d1(32),
-        GroupCount::d1(1),
-        &args2,
-        None,
-        &[],
-    )
+    let args1 = launch_args![
+        opt: step_buf, i32: n_bid_imm, ptr: k_idx, ptr: q_idx, f32: params.scale,
+        bool: params.use_relu, opt: head_weights, ptr: scores_scratch,
+    ];
+    sink.exec_1d(score_k, 16, ((launch_blocks + 15) / 16) as u32, &args1)?;
+    let args2 = launch_args![
+        opt: step_buf, i32: params.kv_len, i32: n_bid_imm, i32: params.budget,
+        ptr: out_indices, opt: out_count, i32: params.compress, ptr: scores_scratch,
+    ];
+    sink.exec_1d(radix_k, 32, 1, &args2)
 }
 
 /// Batched `m`-row causal QSA indexer scoring + 4-pass radix Top-K selection.
@@ -602,30 +433,25 @@ pub fn qsa_indexer_score_topk_batched<S: ComputeSink + ?Sized>(
     pos_start_dev: Option<u64>,
     params: QsaIndexerLaunchParams,
 ) -> L0Result<()> {
-    if m <= 0
-        || params.num_q_heads != 4
-        || params.head_dim != 128
-        || params.compress <= 0
-        || params.budget <= 0
-        || out_stride < params.budget
-    {
-        return Err(L0Error::InvalidArgument(
-            "qsa_indexer_score_topk_batched invalid params".into(),
-        ));
-    }
-    let max_kv_imm = pos_start_imm + m;
-    let max_bid_imm = (max_kv_imm + params.compress - 1) / params.compress;
+    ensure_l0_arg!(
+        m > 0
+            && params.num_q_heads == 4
+            && params.head_dim == 128
+            && params.compress > 0
+            && params.budget > 0
+            && out_stride >= params.budget,
+        "qsa_indexer_score_topk_batched invalid params"
+    );
+    let max_bid_imm = (pos_start_imm + m + params.compress - 1) / params.compress;
     let launch_blocks = if params.max_blocks > 0 {
         params.max_blocks
     } else {
         max_bid_imm
     };
-    if launch_blocks <= 0 || score_stride < launch_blocks {
-        return Err(L0Error::InvalidArgument(format!(
-            "qsa_indexer_score_topk_batched invalid launch_blocks={launch_blocks}/score_stride={score_stride}"
-        )));
-    }
-
+    ensure_l0_arg!(
+        launch_blocks > 0 && score_stride >= launch_blocks,
+        "qsa_indexer_score_topk_batched invalid launch_blocks={launch_blocks}/score_stride={score_stride}"
+    );
     let score_k = catalog.hot_or_find(
         Some(HotKernel::QsaIndexerScoreTopkBatchedStage1),
         KernelUnit::HcQsaPle,
@@ -644,276 +470,22 @@ pub fn qsa_indexer_score_topk_batched<S: ComputeSink + ?Sized>(
                 && k.name().contains("launch_qsa_indexer_score_topk_batchedER")
         },
     )?;
-
-    let score_wgs = ((launch_blocks + 15) / 16) as u32;
-    // Clang AST capture order for `scores_scratch[row * score_stride + b] = qsa_score_block(..., head_weights, scale, use_relu)`:
-    // arg 6 = scores_scratch, arg 7 = score_stride, arg 8 = head_weights, arg 9 = scale, arg 10 = use_relu.
-    let args1 = LaunchArgs::new()
-        .device_addr(pos_start_dev.unwrap_or(0))
-        .scalar_i32(pos_start_imm)
-        .scalar_i32(params.compress)
-        .device_addr(q_idx)
-        .device_addr(k_idx_causal.unwrap_or(0))
-        .device_addr(k_idx)
-        .device_addr(scores_scratch)
-        .scalar_i32(score_stride)
-        .device_addr(head_weights.unwrap_or(0))
-        .scalar_f32(params.scale)
-        .scalar_bool(params.use_relu);
-    sink.launch_kernel(
+    let args1 = launch_args![
+        opt: pos_start_dev, i32: pos_start_imm, i32: params.compress, ptr: q_idx,
+        opt: k_idx_causal, ptr: k_idx, ptr: scores_scratch, i32: score_stride,
+        opt: head_weights, f32: params.scale, bool: params.use_relu,
+    ];
+    sink.exec_2d(
         score_k,
-        GroupSize::new(16, 1, 1),
-        GroupCount::new(score_wgs, m as u32, 1),
+        (16, 1),
+        (((launch_blocks + 15) / 16) as u32, m as u32),
         &args1,
-        None,
-        &[],
     )?;
-
-    let args2 = LaunchArgs::new()
-        .device_addr(pos_start_dev.unwrap_or(0))
-        .scalar_i32(pos_start_imm)
-        .scalar_i32(params.compress)
-        .device_addr(scores_scratch)
-        .scalar_i32(score_stride)
-        .device_addr(out_indices)
-        .scalar_i32(out_stride)
-        .scalar_i32(params.budget)
-        .device_addr(out_count);
-    sink.launch_kernel(
-        radix_k,
-        GroupSize::d1(32),
-        GroupCount::d1(m as u32),
-        &args2,
-        None,
-        &[],
-    )
-}
-
-/// Dispatches gather-free indirect Sparse head_dim=256 GQA FlashDecoding.
-pub fn gqa_sparse_decode_256<S: ComputeSink + ?Sized>(
-    catalog: &KernelCatalog,
-    sink: &mut S,
-    q_rot: u64,
-    attn_gate: Option<u64>,
-    k_pages: u64,
-    k_scales: u64,
-    v_pages: u64,
-    v_scales: u64,
-    page_table: u64,
-    row_slots: u64,
-    row_counts: u64,
-    row_slot_stride: i32,
-    attn_out: u64,
-    m: i32,
-    n_heads: i32,
-    n_kv_heads: i32,
-    gate_type: AttnGateType,
-) -> L0Result<()> {
-    xedeek_l0::AttnKernels::new(catalog).gqa_sparse_decode_256(
-        sink,
-        q_rot,
-        attn_gate,
-        k_pages,
-        k_scales,
-        v_pages,
-        v_scales,
-        page_table,
-        row_slots,
-        row_counts,
-        row_slot_stride,
-        attn_out,
-        m,
-        n_heads,
-        n_kv_heads,
-        gate_type,
-        None,
-        &[],
-    )
-}
-
-/// Dispatches gather-free dual-source (VRAM + Host USM) indirect Sparse head_dim=256 GQA FlashDecoding.
-pub fn gqa_usm_sparse_decode_256<S: ComputeSink + ?Sized>(
-    catalog: &KernelCatalog,
-    sink: &mut S,
-    q_rot: u64,
-    attn_gate: Option<u64>,
-    k_pages_v: u64,
-    k_scales_v: u64,
-    v_pages_v: u64,
-    v_scales_v: u64,
-    page_table_v: u64,
-    vram_cap_tokens: i32,
-    k_pages_h: u64,
-    k_scales_h: u64,
-    v_pages_h: u64,
-    v_scales_h: u64,
-    page_table_h: u64,
-    row_slots: u64,
-    row_counts: u64,
-    row_slot_stride: i32,
-    attn_out: u64,
-    m: i32,
-    n_heads: i32,
-    n_kv_heads: i32,
-    gate_type: AttnGateType,
-) -> L0Result<()> {
-    xedeek_l0::AttnKernels::new(catalog).gqa_usm_sparse_decode_256(
-        sink,
-        q_rot,
-        attn_gate,
-        k_pages_v,
-        k_scales_v,
-        v_pages_v,
-        v_scales_v,
-        page_table_v,
-        vram_cap_tokens,
-        k_pages_h,
-        k_scales_h,
-        v_pages_h,
-        v_scales_h,
-        page_table_h,
-        row_slots,
-        row_counts,
-        row_slot_stride,
-        attn_out,
-        m,
-        n_heads,
-        n_kv_heads,
-        gate_type,
-        None,
-        &[],
-    )
-}
-
-/// Fused planar-split `W4A16_G128` projection for arbitrary `m >= 1` (extending `w4a16_linear_split`).
-pub fn w4a16_linear_split_ext<S: ComputeSink + ?Sized>(
-    catalog: &KernelCatalog,
-    sink: &mut S,
-    x: u64,
-    qweight: u64,
-    scales: u64,
-    mut y0: u64,
-    mut n0: i32,
-    mut y1: u64,
-    mut n1: i32,
-    mut y2: u64,
-    mut n2: i32,
-    m: i32,
-    k: i32,
-) -> L0Result<()> {
-    if m <= 8 {
-        return xedeek_l0::W4a16Kernels::new(catalog).w4a16_linear_split(
-            sink,
-            x,
-            qweight,
-            scales,
-            y0,
-            n0,
-            y1,
-            n1,
-            y2,
-            n2,
-            m,
-            k,
-            None,
-            &[],
-        );
-    }
-    if n0 <= 0
-        || n1 < 0
-        || n2 < 0
-        || (n0 % 16) != 0
-        || (n1 % 16) != 0
-        || (n2 % 16) != 0
-        || (k % 128) != 0
-    {
-        return Err(L0Error::InvalidArgument(format!(
-            "w4a16_linear_split_ext invalid dims: m={m}, n0={n0}, n1={n1}, n2={n2}, k={k}"
-        )));
-    }
-    if n1 == 0 && n2 == 0 {
-        return xedeek_l0::W4a16Kernels::new(catalog).w4a16_linear(
-            sink,
-            x,
-            qweight,
-            scales,
-            y0,
-            m,
-            n0,
-            k,
-            None,
-            None,
-            &[],
-        );
-    }
-    if n1 == 0 {
-        y1 = y2;
-        n1 = n2;
-        y2 = 0;
-        n2 = 0;
-    }
-    let _ = &mut n0;
-    let n = n0 + n1 + n2;
-    let split = PlanarSplit3::new(y0, n0, y1, n1, y2, n2);
-    let _ = &mut y0;
-    let num_n_tiles = n / 16;
-    let num_k_groups = k / 128;
-
-    if m >= 32 {
-        let kernel = catalog.hot_or_find_esimd(
-            Some(HotKernel::W4a16DpasPrefillSlm { split: true }),
-            KernelUnit::W4a16Gemv,
-            || "launch_w4a16_dpas_prefill_slmILb1EE".to_owned(),
-        )?;
-        let num_m_wgs = (m + 127) / 128;
-        let num_n_wgs = (num_n_tiles + 7) / 8;
-        let total_wgs = (num_m_wgs * num_n_wgs) as u32;
-        let args = LaunchArgs::new()
-            .scalar_i32(num_n_wgs)
-            .scalar_i32(num_m_wgs)
-            .scalar_i32(num_n_tiles)
-            .scalar_i32(m)
-            .scalar_i32(k)
-            .scalar_i32(num_k_groups)
-            .device_addr(scales)
-            .device_addr(qweight)
-            .device_addr(x)
-            .scalar_i32(num_k_groups * 4)
-            .pod_bytes(&split.to_le_bytes());
-        return sink.launch_kernel(
-            kernel,
-            GroupSize::d1(32),
-            GroupCount::d1(total_wgs),
-            &args,
-            None,
-            &[],
-        );
-    }
-
-    let kernel = catalog.hot_or_find_esimd(
-        Some(HotKernel::W4a16DpasPrefill { split: true }),
-        KernelUnit::W4a16Gemv,
-        || "launch_w4a16_dpas_prefillILb1EE".to_owned(),
-    )?;
-    let m_blocks = ((m + 7) / 8) as u32;
-    let global_n_wgs = ((num_n_tiles + 15) / 16) as u32;
-    let args = LaunchArgs::new()
-        .scalar_i32(num_n_tiles)
-        .scalar_i32(m)
-        .scalar_i32(num_k_groups)
-        .device_addr(qweight)
-        .device_addr(x)
-        .scalar_i32(k)
-        .device_addr(scales)
-        .pod_bytes(&split.to_le_bytes());
-    sink.launch_kernel(
-        kernel,
-        GroupSize::new(16, 1, 1),
-        GroupCount::new(global_n_wgs, m_blocks, 1),
-        &args,
-        None,
-        &[],
-    )
+    let args2 = launch_args![
+        opt: pos_start_dev, i32: pos_start_imm, i32: params.compress, ptr: scores_scratch,
+        i32: score_stride, ptr: out_indices, i32: out_stride, i32: params.budget, ptr: out_count,
+    ];
+    sink.exec_1d(radix_k, 32, m as u32, &args2)
 }
 
 /// Dispatches Flash-Next GDN input projection (`gdn_qkv` + optional `gdn_z`), preserving the
@@ -940,8 +512,7 @@ pub(crate) fn dispatch_gdn_qkv_z<S: ComputeSink + ?Sized>(
     if dl.gdn_qkv_quant == WeightQuant::W4A16G128
         && (!has_z || dl.gdn_z_quant == WeightQuant::W4A16G128)
     {
-        return w4a16_linear_split_ext(
-            catalog,
+        return W4a16Kernels::new(catalog).w4a16_linear_split(
             sink,
             x,
             dl.gdn_qkv_w.addr,
@@ -954,6 +525,8 @@ pub(crate) fn dispatch_gdn_qkv_z<S: ComputeSink + ?Sized>(
             0,
             m,
             hidden,
+            None,
+            &[],
         );
     }
     dispatch_linear_f16(
@@ -987,86 +560,25 @@ pub(crate) fn dispatch_gdn_qkv_z<S: ComputeSink + ?Sized>(
     Ok(())
 }
 
-/// Dispatches Flash-Next QSA input projections (`qkv`, optional `attn_gate`, optional `idx_qk`)
-/// on any [`ComputeSink`], preserving the fused W4A16 3-way split when `dl.qkv_quant == W4A16G128`.
-#[expect(
+#[allow(
     clippy::too_many_arguments,
-    reason = "mirrors flat Flash-Next QSA input projection operands"
+    reason = "shared QSA gate/idx tail dispatch"
 )]
-pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
+fn dispatch_qsa_gate_idx_tail<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
     dl: &crate::flash_next::model_types::LayerDeviceWeights,
     x: u64,
-    y_qkv: u64,
     y_gate: u64,
     y_idx: u64,
     has_gate: bool,
     has_idx: bool,
     m: i32,
     q_dim: i32,
-    kv_dim: i32,
     idx_qk_dim: i32,
     hidden: i32,
 ) -> L0Result<()> {
-    use crate::lm_head::{dispatch_linear_f16, dispatch_qkv_nvfp4, WeightQuant};
-
-    let qkv_dim = q_dim + 2 * kv_dim;
-    if dl.qkv_quant == WeightQuant::W4A16G128 {
-        let (n1, p1) = if dl.qsa_gate_concat && has_gate {
-            (q_dim, y_gate)
-        } else {
-            (0, 0)
-        };
-        let (n2, p2) = if dl.qsa_idx_concat && has_idx {
-            (idx_qk_dim, y_idx)
-        } else {
-            (0, 0)
-        };
-        w4a16_linear_split_ext(
-            catalog,
-            sink,
-            x,
-            dl.qkv_w.addr,
-            dl.qkv_s.addr,
-            y_qkv,
-            qkv_dim,
-            p1,
-            n1,
-            p2,
-            n2,
-            m,
-            hidden,
-        )?;
-    } else if dl.qkv_quant == WeightQuant::Nvfp4G16 {
-        dispatch_qkv_nvfp4(
-            catalog,
-            sink,
-            x,
-            dl.qkv_w.addr,
-            dl.qkv_s.addr,
-            dl.qkv_gs,
-            y_qkv,
-            m,
-            q_dim,
-            kv_dim,
-            hidden,
-        )?;
-    } else {
-        dispatch_linear_f16(
-            catalog,
-            sink,
-            dl.qkv_quant,
-            x,
-            dl.qkv_w.addr,
-            dl.qkv_s.addr,
-            dl.qkv_gs[0],
-            y_qkv,
-            m,
-            qkv_dim,
-            hidden,
-        )?;
-    }
+    use crate::lm_head::dispatch_linear_f16;
     if has_gate && !dl.qsa_gate_concat {
         dispatch_linear_f16(
             catalog,
@@ -1100,6 +612,95 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
     Ok(())
 }
 
+/// Dispatches Flash-Next QSA input projections (`qkv`, optional `attn_gate`, optional `idx_qk`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors flat Flash-Next QSA input projection operands"
+)]
+pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
+    catalog: &KernelCatalog,
+    sink: &mut S,
+    dl: &crate::flash_next::model_types::LayerDeviceWeights,
+    x: u64,
+    y_qkv: u64,
+    y_gate: u64,
+    y_idx: u64,
+    has_gate: bool,
+    has_idx: bool,
+    m: i32,
+    q_dim: i32,
+    kv_dim: i32,
+    idx_qk_dim: i32,
+    hidden: i32,
+) -> L0Result<()> {
+    use crate::lm_head::{dispatch_linear_f16, dispatch_qkv_nvfp4, WeightQuant};
+
+    let qkv_dim = q_dim + 2 * kv_dim;
+    match dl.qkv_quant {
+        WeightQuant::W4A16G128 => {
+            let (n1, p1) = if dl.qsa_gate_concat && has_gate {
+                (q_dim, y_gate)
+            } else {
+                (0, 0)
+            };
+            let (n2, p2) = if dl.qsa_idx_concat && has_idx {
+                (idx_qk_dim, y_idx)
+            } else {
+                (0, 0)
+            };
+            W4a16Kernels::new(catalog).w4a16_linear_split(
+                sink,
+                x,
+                dl.qkv_w.addr,
+                dl.qkv_s.addr,
+                y_qkv,
+                qkv_dim,
+                p1,
+                n1,
+                p2,
+                n2,
+                m,
+                hidden,
+                None,
+                &[],
+            )?;
+        }
+        WeightQuant::Nvfp4G16 => {
+            dispatch_qkv_nvfp4(
+                catalog,
+                sink,
+                x,
+                dl.qkv_w.addr,
+                dl.qkv_s.addr,
+                dl.qkv_gs,
+                y_qkv,
+                m,
+                q_dim,
+                kv_dim,
+                hidden,
+            )?;
+        }
+        WeightQuant::Q8G128 => {
+            dispatch_linear_f16(
+                catalog,
+                sink,
+                WeightQuant::Q8G128,
+                x,
+                dl.qkv_w.addr,
+                dl.qkv_s.addr,
+                dl.qkv_gs[0],
+                y_qkv,
+                m,
+                qkv_dim,
+                hidden,
+            )?;
+        }
+    }
+    dispatch_qsa_gate_idx_tail(
+        catalog, sink, dl, x, y_gate, y_idx, has_gate, has_idx, m, q_dim, idx_qk_dim, hidden,
+    )
+}
+
 /// Arena-aware prefill variant of [`dispatch_qsa_qkv_gate_idx`] that uses planar XMX DPAS GEMMs
 /// for `NVFP4_G16` QKV when `m > 8` and Q/K/V global scales differ.
 #[expect(
@@ -1124,7 +725,7 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx_arena(
     idx_qk_dim: i32,
     hidden: i32,
 ) -> L0Result<()> {
-    use crate::lm_head::{dispatch_linear_f16, dispatch_qkv_nvfp4_arena, WeightQuant};
+    use crate::lm_head::{dispatch_qkv_nvfp4_arena, WeightQuant};
 
     if dl.qkv_quant == WeightQuant::Nvfp4G16 {
         dispatch_qkv_nvfp4_arena(
@@ -1142,37 +743,9 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx_arena(
             kv_dim,
             hidden,
         )?;
-        if has_gate && !dl.qsa_gate_concat {
-            dispatch_linear_f16(
-                catalog,
-                list,
-                dl.gate_quant,
-                x,
-                dl.gate_w.addr,
-                dl.gate_s.addr,
-                dl.gate_gs,
-                y_gate,
-                m,
-                q_dim,
-                hidden,
-            )?;
-        }
-        if has_idx && !dl.qsa_idx_concat {
-            dispatch_linear_f16(
-                catalog,
-                list,
-                dl.idx_qk_quant,
-                x,
-                dl.idx_qk_w.addr,
-                dl.idx_qk_s.addr,
-                dl.idx_qk_gs,
-                y_idx,
-                m,
-                idx_qk_dim,
-                hidden,
-            )?;
-        }
-        return Ok(());
+        return dispatch_qsa_gate_idx_tail(
+            catalog, list, dl, x, y_gate, y_idx, has_gate, has_idx, m, q_dim, idx_qk_dim, hidden,
+        );
     }
     dispatch_qsa_qkv_gate_idx(
         catalog, list, dl, x, d_qkv.addr, y_gate, y_idx, has_gate, has_idx, m, q_dim, kv_dim,

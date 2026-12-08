@@ -11,7 +11,7 @@ use xedeek_hf::{
 };
 use xedeek_l0::{
     ComputeSink, DeviceArena, DeviceBuffer, GroupCount, GroupSize, HotKernel, ImmediateList,
-    KernelCatalog, KernelUnit, L0Context, L0Error, L0Result, LaunchArgs, PinnedHostBuffer,
+    KernelCatalog, KernelUnit, L0Context, L0Result, PinnedHostBuffer,
 };
 
 use crate::causal_target::{
@@ -1039,20 +1039,16 @@ fn eagle3_dual_rmsnorm_concat<S: ComputeSink + ?Sized>(
     eps: f32,
     norm_before_residual: bool,
 ) -> L0Result<()> {
-    if m <= 0 || hidden <= 0 || (hidden % 32) != 0 {
-        return Err(L0Error::InvalidArgument(format!(
-            "eagle3_dual_rmsnorm_concat invalid dims: m={m}, hidden={hidden}"
-        )));
-    }
+    xedeek_l0::ensure_l0_arg!(
+        m > 0 && hidden > 0 && (hidden % 32) == 0,
+        "eagle3_dual_rmsnorm_concat invalid dims: m={m}, hidden={hidden}"
+    );
     let (threads, chunks, hot) = if (hidden % 64) == 0 && hidden <= 8192 {
-        let (t, _mc, idx) = if hidden <= 1024 {
-            (16, 1, 0)
-        } else if hidden <= 2048 {
-            (32, 1, 1)
-        } else if hidden <= 4096 {
-            (64, 1, 2)
-        } else {
-            (64, 2, 3)
+        let (t, idx) = match hidden {
+            ..=1024 => (16, 0),
+            1025..=2048 => (32, 1),
+            2049..=4096 => (64, 2),
+            _ => (64, 3),
         };
         (
             t,
@@ -1064,27 +1060,20 @@ fn eagle3_dual_rmsnorm_concat<S: ComputeSink + ?Sized>(
     };
     let kernel = catalog.hot_or_find_esimd(Some(hot), KernelUnit::NormsRope, || match hot {
         HotKernel::Eagle3DualRmsnormConcatFast { .. } => {
-            let mc = if hidden <= 4096 { 1 } else { 2 };
-            format!("launch_eagle3_dual_rmsnorm_concat_fastILi{threads}ELi{mc}EE")
+            format!(
+                "launch_eagle3_dual_rmsnorm_concat_fastILi{threads}ELi{}EE",
+                if hidden <= 4096 { 1 } else { 2 }
+            )
         }
         _ => "launch_eagle3_dual_rmsnorm_concatERN".to_owned(),
     })?;
-    let args = LaunchArgs::new()
-        .device_addr(h_state)
-        .device_addr(embed)
-        .scalar_i32(hidden)
-        .device_addr(hidden_ln_w)
-        .device_addr(input_ln_w)
-        .device_addr(qkv_in_2h)
-        .device_addr(residual_out.unwrap_or(0))
-        .scalar_i32(chunks)
-        .scalar_f32(1.0f32 / (hidden as f32))
-        .scalar_f32(eps)
-        .scalar_bool(norm_before_residual);
-
+    let args = xedeek_l0::launch_args![
+        ptr: h_state, ptr: embed, i32: hidden, ptr: hidden_ln_w, ptr: input_ln_w, ptr: qkv_in_2h,
+        opt: residual_out, i32: chunks, f32: 1.0f32 / (hidden as f32), f32: eps, bool: norm_before_residual,
+    ];
     sink.launch_kernel(
         kernel,
-        GroupSize::new(threads as u32, 1, 1),
+        GroupSize::d1(threads),
         GroupCount::new(1, 2, m as u32),
         &args,
         None,
