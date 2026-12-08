@@ -34,6 +34,7 @@ pub use config_parse::{
     HfDraftFamily, HfDynamicHcMeta, HfPleDtype, HfPleMeta, HfPleShardSpan, PleRamQuant,
     Qwen4MtpManifest, EXPECTED_MTP_TENSORS, VISUAL_PREFIX,
 };
+pub use draft_parse::should_offload_qwen4_mtp_experts;
 pub use error::HfError;
 #[cfg(feature = "hub")]
 pub use hf::{

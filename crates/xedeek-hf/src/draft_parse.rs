@@ -323,6 +323,30 @@ fn detect_dflash_layer_prefix(loader: &SafetensorsLoader) -> String {
 
 const DEFAULT_QWEN4_MTP_PRUNED_VOCAB: u32 = 32_768;
 
+/// Returns `true` when Qwen4-style MTP's 1-layer routed expert bank should remain in host DDR5 RAM
+/// (`xedeek_cpu_moe`) rather than GPU VRAM.
+///
+/// Reclaims `~1.06 GiB` of GPU VRAM on single-GPU `180B+` (`E=512`) spills for extra Target
+/// hot-expert slots across every Target layer, while keeping `<= 35B` models 100% GPU-resident.
+pub fn should_offload_qwen4_mtp_experts(cfg: &ModelConfig) -> bool {
+    const SINGLE_LAYER_THRESHOLD_BYTES: u64 = 768 * 1024 * 1024;
+    const TARGET_TOTAL_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+    let e = cfg.num_experts as usize;
+    let h = cfg.hidden_size as usize;
+    let inter = cfg.moe_intermediate_size as usize;
+    if e == 0 || h == 0 || inter == 0 {
+        return false;
+    }
+    let single_layer = (e
+        * (W3A16G64Spec::qweights_bytes(2 * inter, h)
+            + W3A16G64Spec::scales_bytes(2 * inter, h)
+            + W4A16G128Spec::total_weight_bytes(h, inter))) as u64;
+    single_layer > SINGLE_LAYER_THRESHOLD_BYTES
+        || u64::from(cfg.num_hidden_layers).saturating_mul(single_layer)
+            > TARGET_TOTAL_THRESHOLD_BYTES
+}
+
 pub(crate) fn estimate_qwen4_mtp_vram(cfg: &ModelConfig) -> u64 {
     let e = cfg.num_experts as usize;
     let h = cfg.hidden_size as usize;
@@ -332,9 +356,15 @@ pub(crate) fn estimate_qwen4_mtp_vram(cfg: &ModelConfig) -> u64 {
     let v = (cfg.vocab_size.max(cfg.active_lm_head_vocab) as usize)
         .min(DEFAULT_QWEN4_MTP_PRUNED_VOCAB as usize)
         .max(64);
-    let gu =
-        e * (W3A16G64Spec::qweights_bytes(2 * inter, h) + W3A16G64Spec::scales_bytes(2 * inter, h));
-    let dn = e * W4A16G128Spec::total_weight_bytes(h, inter);
+    let (gu, dn) = if should_offload_qwen4_mtp_experts(cfg) {
+        (0, 0)
+    } else {
+        (
+            e * (W3A16G64Spec::qweights_bytes(2 * inter, h)
+                + W3A16G64Spec::scales_bytes(2 * inter, h)),
+            e * W4A16G128Spec::total_weight_bytes(h, inter),
+        )
+    };
     let lm = W4A16G128Spec::total_weight_bytes(v, h);
     let fc = 2 * W4A16G128Spec::total_weight_bytes(h, h);
     let q_dim = cfg.q_dim() as usize;
@@ -577,7 +607,7 @@ pub fn load_qwen4_mtp_manifest_and_vocab(
 
 #[cfg(test)]
 mod tests {
-    use super::estimate_qwen4_mtp_vram;
+    use super::{estimate_qwen4_mtp_vram, should_offload_qwen4_mtp_experts};
     use xedeek_core::ModelConfig;
 
     #[test]
@@ -586,12 +616,33 @@ mod tests {
         let mut cfg = ModelConfig::qwen4_35b_a3b();
         cfg.normalize_active_vocab();
         assert_eq!(cfg.active_lm_head_vocab, 248_320);
+        assert!(!should_offload_qwen4_mtp_experts(&cfg));
 
         let reserve = estimate_qwen4_mtp_vram(&cfg);
         // Actual Qwen4-35B-A3B MTP footprint is ~410 MiB (8K KV) to ~419 MiB (16K KV).
         assert!(
             (415 * MIB..=440 * MIB).contains(&reserve),
             "expected tight MTP reserve in 415..=440 MiB, got {} MiB",
+            reserve / MIB
+        );
+    }
+
+    #[test]
+    fn mtp_180b_offloads_512e_experts_to_reclaim_target_vram() {
+        const MIB: u64 = 1024 * 1024;
+        let mut cfg = ModelConfig::qwen4_35b_a3b();
+        cfg.num_hidden_layers = 48;
+        cfg.hidden_size = 2560;
+        cfg.num_attention_heads = 24;
+        cfg.num_key_value_heads = 2;
+        cfg.num_experts = 512;
+        cfg.moe_intermediate_size = 640;
+        cfg.shared_inter = 640;
+        assert!(should_offload_qwen4_mtp_experts(&cfg));
+        let reserve = estimate_qwen4_mtp_vram(&cfg);
+        assert!(
+            (95 * MIB..=140 * MIB).contains(&reserve),
+            "expected CPU-offloaded 180B MTP reserve in 95..=140 MiB, got {} MiB",
             reserve / MIB
         );
     }

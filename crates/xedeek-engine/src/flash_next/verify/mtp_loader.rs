@@ -5,12 +5,13 @@ use std::path::Path;
 use bytemuck::cast_slice;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{ModelConfig, TensorDType};
-use xedeek_cpu_moe::MoeWeightFormat;
+use xedeek_cpu_moe::{CpuExpertView, MoeWeightFormat};
 use xedeek_hf::{
     concat_packed_linears, dir_has_embedded_mtp, extract_pruned_lm_head_from_hf,
     load_deinterleaved_q_gate, load_dynamic_hc, load_fused_gate_up, load_linear,
     load_moe_experts_layer, load_norm_f32, load_qwen4_mtp_manifest_and_vocab,
-    load_tensor_f16_bytes, HfDynamicHcMeta, MoeQuantMode, SafetensorsLoader,
+    load_tensor_f16_bytes, should_offload_qwen4_mtp_experts, HfDynamicHcMeta, MoeQuantMode,
+    PackedExpertBank, SafetensorsLoader,
 };
 use xedeek_l0::{DeviceArena, DeviceBuffer, ImmediateList, L0Context, PinnedHostBuffer};
 
@@ -46,6 +47,86 @@ pub(crate) const fn effective_mtp_kv_ctx(model_max_ctx: usize) -> usize {
     }
 }
 
+/// Backing storage for MTP's 1-layer routed experts (`GpuResident` on `<=35B`, `HostCpu` on `180B+`).
+pub(crate) enum MtpRoutedExperts {
+    GpuResident {
+        hot_gu_qw: DevSlice,
+        hot_gu_sc: DevSlice,
+        hot_dn_qw: DevSlice,
+        hot_dn_sc: DevSlice,
+        d_slot_table: DevSlice,
+    },
+    HostCpu {
+        gu_qw: Vec<u32>,
+        gu_sc: Vec<u16>,
+        dn_qw: Vec<u32>,
+        dn_sc: Vec<u16>,
+        gu_qw_per_e: usize,
+        gu_sc_per_e: usize,
+        dn_qw_per_e: usize,
+        dn_sc_per_e: usize,
+    },
+}
+
+impl MtpRoutedExperts {
+    pub(crate) fn cpu_view(&self, eid: usize) -> Result<CpuExpertView<'_>, EngineError> {
+        let Self::HostCpu {
+            gu_qw,
+            gu_sc,
+            dn_qw,
+            dn_sc,
+            gu_qw_per_e,
+            gu_sc_per_e,
+            dn_qw_per_e,
+            dn_sc_per_e,
+        } = self
+        else {
+            return Err(EngineError::Runtime(
+                "cpu_view called on GPU-resident MTP experts".into(),
+            ));
+        };
+        let gu_q0 = eid * *gu_qw_per_e;
+        let gu_s0 = eid * *gu_sc_per_e;
+        let dn_q0 = eid * *dn_qw_per_e;
+        let dn_s0 = eid * *dn_sc_per_e;
+        Ok(CpuExpertView {
+            gate_up_qw: &gu_qw[gu_q0..gu_q0 + *gu_qw_per_e],
+            gate_up_sc: &gu_sc[gu_s0..gu_s0 + *gu_sc_per_e],
+            down_qw: &dn_qw[dn_q0..dn_q0 + *dn_qw_per_e],
+            down_sc: &dn_sc[dn_s0..dn_s0 + *dn_sc_per_e],
+        })
+    }
+}
+
+fn take_bank_u32_u16(
+    bank: PackedExpertBank,
+) -> Result<(Vec<u32>, Vec<u16>, usize, usize), EngineError> {
+    match bank {
+        PackedExpertBank::W4a16 {
+            num_experts,
+            qw,
+            sc,
+            ..
+        }
+        | PackedExpertBank::W3a16 {
+            num_experts,
+            qw,
+            sc,
+            ..
+        } => {
+            if num_experts == 0 {
+                return Err(EngineError::Runtime("MTP expert bank has 0 experts".into()));
+            }
+            let qw_per = qw.len() / num_experts;
+            let sc_per = sc.len() / num_experts;
+            Ok((qw, sc, qw_per, sc_per))
+        }
+        PackedExpertBank::Nvfp4 { .. } => Err(EngineError::Runtime(
+            "MTP CPU expert offload does not support NVFP4 banks".into(),
+        )),
+    }
+}
+
 /// All GPU weights and host vocab map loaded directly from Qwen4 Native MTP HF weights.
 pub(crate) struct MtpDeviceWeights {
     pub(crate) _weight_arena: DeviceArena,
@@ -74,17 +155,13 @@ pub(crate) struct MtpDeviceWeights {
     pub(crate) shared_gate_w: DevSlice,
     pub(crate) router_w: DevSlice,
     pub(crate) router_bias: DevSlice,
-    pub(crate) hot_gu_qw: DevSlice,
-    pub(crate) hot_gu_sc: DevSlice,
-    pub(crate) hot_dn_qw: DevSlice,
-    pub(crate) hot_dn_sc: DevSlice,
+    pub(crate) experts: MtpRoutedExperts,
     pub(crate) gu_fmt: MoeWeightFormat,
     pub(crate) dn_fmt: MoeWeightFormat,
     pub(crate) lm_head_w: DevSlice,
     pub(crate) lm_head_s: DevSlice,
     pub(crate) d_vocab_map: DevSlice,
     pub(crate) vocab_map: Vec<i32>,
-    pub(crate) d_slot_table: DevSlice,
     pub(crate) d_ones_post: DevSlice,
 }
 
@@ -100,6 +177,7 @@ pub(crate) struct MtpScratch {
     pub(crate) d_last_target_hc: DeviceBuffer,
     pub(crate) d_batch_meta: DeviceBuffer,
     pub(crate) d_batch_routed_pack: DeviceBuffer,
+    pub(crate) h_batch_routed_pack: PinnedHostBuffer,
     pub(crate) d_logits_f16: DeviceBuffer,
     pub(crate) d_argmax_vals: DeviceBuffer,
     pub(crate) d_argmax_idxs: DeviceBuffer,
@@ -381,16 +459,23 @@ pub(crate) fn load_mtp_hf_dir(
         .as_ref()
         .map(|v| arena.reserve(v.len() * 4))
         .transpose()?;
-    let a_hot_gu_qw = arena.reserve(gu_bank.qweight_bytes().len())?;
-    let a_hot_gu_sc = arena.reserve(gu_bank.scale_bytes().len())?;
-    let a_hot_dn_qw = arena.reserve(dn_bank.qweight_bytes().len())?;
-    let a_hot_dn_sc = arena.reserve(dn_bank.scale_bytes().len())?;
+    let offload_experts = should_offload_qwen4_mtp_experts(target_cfg);
+    let a_hot_experts = if offload_experts {
+        None
+    } else {
+        Some((
+            arena.reserve(gu_bank.qweight_bytes().len())?,
+            arena.reserve(gu_bank.scale_bytes().len())?,
+            arena.reserve(dn_bank.qweight_bytes().len())?,
+            arena.reserve(dn_bank.scale_bytes().len())?,
+            arena.reserve(num_experts * 2)?,
+        ))
+    };
     let a_lm_w = arena.reserve(lm_qw.len() * 4)?;
     let a_lm_s = arena.reserve(lm_sc.len() * 2)?;
     let a_vmap = (!vocab_map_u32.is_empty())
         .then(|| arena.reserve(vocab_map_u32.len() * 4))
         .transpose()?;
-    let a_slot_table = arena.reserve(num_experts * 2)?;
     let a_ones_post = arena.reserve(MTP_MAX_M * 4 * 4)?;
 
     arena.materialize(ctx)?;
@@ -421,15 +506,11 @@ pub(crate) fn load_mtp_hf_dir(
         shared_gate_w,
         router_w,
         router_bias,
-        hot_gu_qw,
-        hot_gu_sc,
-        hot_dn_qw,
-        hot_dn_sc,
+        gpu_experts,
         lm_head_w,
         lm_head_s,
         d_vocab_map,
         vocab_map,
-        d_slot_table,
         d_ones_post,
     ) = with_upload_ring(ctx, list, |ring, list| {
         let pre_fc_norm_embed = DevSlice::from_alloc(&arena, a_pre_emb)?;
@@ -571,14 +652,24 @@ pub(crate) fn load_mtp_hf_dir(
             _ => DevSlice::null(),
         };
 
-        let hot_gu_qw = DevSlice::from_alloc(&arena, a_hot_gu_qw)?;
-        let hot_gu_sc = DevSlice::from_alloc(&arena, a_hot_gu_sc)?;
-        let hot_dn_qw = DevSlice::from_alloc(&arena, a_hot_dn_qw)?;
-        let hot_dn_sc = DevSlice::from_alloc(&arena, a_hot_dn_sc)?;
-        upload_bytes_arena(&mut arena, list, ring, hot_gu_qw, gu_bank.qweight_bytes())?;
-        upload_bytes_arena(&mut arena, list, ring, hot_gu_sc, gu_bank.scale_bytes())?;
-        upload_bytes_arena(&mut arena, list, ring, hot_dn_qw, dn_bank.qweight_bytes())?;
-        upload_bytes_arena(&mut arena, list, ring, hot_dn_sc, dn_bank.scale_bytes())?;
+        let gpu_experts = if let Some((a_gu_qw, a_gu_sc, a_dn_qw, a_dn_sc, a_slot_tbl)) =
+            a_hot_experts
+        {
+            let hot_gu_qw = DevSlice::from_alloc(&arena, a_gu_qw)?;
+            let hot_gu_sc = DevSlice::from_alloc(&arena, a_gu_sc)?;
+            let hot_dn_qw = DevSlice::from_alloc(&arena, a_dn_qw)?;
+            let hot_dn_sc = DevSlice::from_alloc(&arena, a_dn_sc)?;
+            let d_slot_table = DevSlice::from_alloc(&arena, a_slot_tbl)?;
+            upload_bytes_arena(&mut arena, list, ring, hot_gu_qw, gu_bank.qweight_bytes())?;
+            upload_bytes_arena(&mut arena, list, ring, hot_gu_sc, gu_bank.scale_bytes())?;
+            upload_bytes_arena(&mut arena, list, ring, hot_dn_qw, dn_bank.qweight_bytes())?;
+            upload_bytes_arena(&mut arena, list, ring, hot_dn_sc, dn_bank.scale_bytes())?;
+            let slot_bytes: Vec<u8> = (0..num_experts as i16).flat_map(i16::to_le_bytes).collect();
+            upload_bytes_arena(&mut arena, list, ring, d_slot_table, &slot_bytes)?;
+            Some((hot_gu_qw, hot_gu_sc, hot_dn_qw, hot_dn_sc, d_slot_table))
+        } else {
+            None
+        };
 
         let lm_head_w = DevSlice::from_alloc(&arena, a_lm_w)?;
         let lm_head_s = DevSlice::from_alloc(&arena, a_lm_s)?;
@@ -593,10 +684,6 @@ pub(crate) fn load_mtp_hf_dir(
         } else {
             (DevSlice::null(), Vec::new())
         };
-
-        let d_slot_table = DevSlice::from_alloc(&arena, a_slot_table)?;
-        let slot_bytes: Vec<u8> = (0..num_experts as i16).flat_map(i16::to_le_bytes).collect();
-        upload_bytes_arena(&mut arena, list, ring, d_slot_table, &slot_bytes)?;
 
         let d_ones_post = DevSlice::from_alloc(&arena, a_ones_post)?;
         let ones_v = vec![1.0f32; MTP_MAX_M * 4];
@@ -627,18 +714,38 @@ pub(crate) fn load_mtp_hf_dir(
             shared_gate_w,
             router_w,
             router_bias,
-            hot_gu_qw,
-            hot_gu_sc,
-            hot_dn_qw,
-            hot_dn_sc,
+            gpu_experts,
             lm_head_w,
             lm_head_s,
             d_vocab_map,
             vocab_map,
-            d_slot_table,
             d_ones_post,
         ))
     })?;
+
+    let experts =
+        if let Some((hot_gu_qw, hot_gu_sc, hot_dn_qw, hot_dn_sc, d_slot_table)) = gpu_experts {
+            MtpRoutedExperts::GpuResident {
+                hot_gu_qw,
+                hot_gu_sc,
+                hot_dn_qw,
+                hot_dn_sc,
+                d_slot_table,
+            }
+        } else {
+            let (gu_qw, gu_sc, gu_qw_per_e, gu_sc_per_e) = take_bank_u32_u16(gu_bank)?;
+            let (dn_qw, dn_sc, dn_qw_per_e, dn_sc_per_e) = take_bank_u32_u16(dn_bank)?;
+            MtpRoutedExperts::HostCpu {
+                gu_qw,
+                gu_sc,
+                dn_qw,
+                dn_sc,
+                gu_qw_per_e,
+                gu_sc_per_e,
+                dn_qw_per_e,
+                dn_sc_per_e,
+            }
+        };
 
     let weight_vram_bytes = arena.total_reserved_bytes() as u64;
 
@@ -664,6 +771,7 @@ pub(crate) fn load_mtp_hf_dir(
     let d_last_target_hc = DeviceBuffer::alloc_aligned(ctx, 4 * hidden * 2)?;
     let d_batch_meta = DeviceBuffer::alloc_aligned(ctx, DEV_HOT_META_SIZE_BYTES)?;
     let d_batch_routed_pack = DeviceBuffer::alloc_aligned(ctx, SIZEOF_BATCH_ROUTED_PACK)?;
+    let h_batch_routed_pack = PinnedHostBuffer::alloc_aligned(ctx, SIZEOF_BATCH_ROUTED_PACK)?;
     let d_logits_f16 = DeviceBuffer::alloc_aligned(ctx, active_vocab * 2)?;
     let d_argmax_vals = DeviceBuffer::alloc_aligned(ctx, 32 * 4)?;
     let d_argmax_idxs = DeviceBuffer::alloc_aligned(ctx, 32 * 4)?;
@@ -721,17 +829,13 @@ pub(crate) fn load_mtp_hf_dir(
             shared_gate_w,
             router_w,
             router_bias,
-            hot_gu_qw,
-            hot_gu_sc,
-            hot_dn_qw,
-            hot_dn_sc,
+            experts,
             gu_fmt,
             dn_fmt,
             lm_head_w,
             lm_head_s,
             d_vocab_map,
             vocab_map,
-            d_slot_table,
             d_ones_post,
         },
         MtpScratch {
@@ -745,6 +849,7 @@ pub(crate) fn load_mtp_hf_dir(
             d_last_target_hc,
             d_batch_meta,
             d_batch_routed_pack,
+            h_batch_routed_pack,
             d_logits_f16,
             d_argmax_vals,
             d_argmax_idxs,

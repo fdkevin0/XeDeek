@@ -95,6 +95,26 @@ sycl::event launch_qwen38_gqa_usm_sparse_decode_256(
     int row_slot_stride, sycl::half* attn_out, int m, int n_heads, int n_kv_heads,
     AttnGateType gate_type = AttnGateType::kSwish);
 
+// 2-Stage GQA-Grouped Split-KV Sparse FlashDecoding (head_dim=256, P=16 WGs/KV-head).
+// Groups all `gqa_ratio` Q-heads sharing 1 KV-head inside one WG (L1-shared KV,
+// contiguous-4 fast path for compress=4 blocks) and reuses Split-KV Stage 2.
+sycl::event launch_qwen38_gqa_sparse_decode_256_split(
+    sycl::queue& q, const sycl::half* q_rot, const sycl::half* attn_gate, const int8_t* k_pages,
+    const sycl::half* k_scales, const int8_t* v_pages, const sycl::half* v_scales,
+    const int32_t* page_table, const int32_t* row_slots, const int32_t* row_counts,
+    int row_slot_stride, float* split_scratch, sycl::half* attn_out, int m, int n_heads,
+    int n_kv_heads, AttnGateType gate_type = AttnGateType::kSwish);
+
+// 2-Stage GQA-Grouped Split-KV Dual-Source (VRAM + Host USM) Sparse FlashDecoding (head_dim=256).
+sycl::event launch_qwen38_gqa_usm_sparse_decode_256_split(
+    sycl::queue& q, const sycl::half* q_rot, const sycl::half* attn_gate, const int8_t* k_pages_v,
+    const sycl::half* k_scales_v, const int8_t* v_pages_v, const sycl::half* v_scales_v,
+    const int32_t* page_table_v, int vram_cap_tokens, const int8_t* k_pages_h,
+    const sycl::half* k_scales_h, const int8_t* v_pages_h, const sycl::half* v_scales_h,
+    const int32_t* page_table_h, const int32_t* row_slots, const int32_t* row_counts,
+    int row_slot_stride, float* split_scratch, sycl::half* attn_out, int m, int n_heads,
+    int n_kv_heads, AttnGateType gate_type = AttnGateType::kSwish);
+
 // Qwen3.8 head_dim=256 Causal XMX DPAS Prefill Attention over INT8 Paged KV
 // with fused output gate (swish for 27B, sigmoid for Flash-Next).
 //   BM=32 queries/WG (16 threads x 2 queries/thread), BN=16 KV tokens/tile,

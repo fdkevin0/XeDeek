@@ -390,7 +390,7 @@ pub(crate) fn alloc_workspace(
     let h_iidx = arena.reserve(MAX_VERIFY_M * qsa_budget * 4)?;
     let h_icnt = arena.reserve(MAX_VERIFY_M * 4)?;
     let h_gqa_split = arena.reserve(xedeek_l0::AttnKernels::gqa_decode_256_split_scratch_bytes(
-        1,
+        MAX_VERIFY_M,
         cfg.num_attention_heads as usize,
     ))?;
     let h_smid = arena.reserve(prefill_m * shared_inter * 2)?;

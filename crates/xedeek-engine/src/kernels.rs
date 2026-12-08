@@ -1232,7 +1232,7 @@ pub fn moe_router_512_topk_with_hot_pack<S: ComputeSink + ?Sized>(
         )));
     }
     let do_shared = out_shared_hc_post.is_some() && mlp_hc_post.is_some();
-    if m == 1 && num_experts <= 256 {
+    if m == 1 && num_experts <= 512 {
         let num_c32 = hidden / 32;
         if let Some(sh) =
             shared_gu.filter(|sh| (hidden % 128) == 0 && sh.sh_inter > 0 && (sh.sh_inter % 16) == 0)
@@ -1310,11 +1310,19 @@ pub fn moe_router_512_topk_with_hot_pack<S: ComputeSink + ?Sized>(
             )?;
         }
 
-        let k_s2 = catalog.hot_or_find_esimd(
-            Some(HotKernel::MoeRouterStage2Fast256M1),
-            KernelUnit::HcQsaPle,
-            || "launch_moe_router_stage2_fast_256_m1ERN".to_owned(),
-        )?;
+        let k_s2 = if num_experts <= 256 {
+            catalog.hot_or_find_esimd(
+                Some(HotKernel::MoeRouterStage2Fast256M1),
+                KernelUnit::HcQsaPle,
+                || "launch_moe_router_stage2_fast_256_m1ERN".to_owned(),
+            )?
+        } else {
+            catalog.hot_or_find_esimd(
+                Some(HotKernel::MoeRouterStage2Fast512M1),
+                KernelUnit::HcQsaPle,
+                || "launch_moe_router_stage2_fast_512_m1ERN".to_owned(),
+            )?
+        };
         let n_s2_wgs = 1 + u32::from(do_shared);
         let args2 = LaunchArgs::new()
             .device_addr(shared_gate_w.unwrap_or(0))
