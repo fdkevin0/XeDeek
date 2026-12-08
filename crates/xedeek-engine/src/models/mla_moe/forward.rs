@@ -2,7 +2,7 @@
 
 use xedeek_l0::{
     MiscKernels, MlaAbsorbedDecodeArgs, MlaFlashPrefillArgs, MlaKernels, MlaRopeKvWriteArgs,
-    MlaUnabsorbedPrefillSlabArgs,
+    MlaUnabsorbedPrefillSlabArgs, W4a16Kernels,
 };
 
 use crate::lm_head::WeightQuant;
@@ -13,7 +13,7 @@ use super::moe_exec::{
     flush_pending_mla_promotions, mla_linear, run_mla_mlp_accum, run_mla_moe_m1,
     run_mla_moe_prefill_chunk,
 };
-use super::state::{MlaMoeState, MLA_KV_LORA_RANK, MLA_MAX_SPLITS};
+use super::state::{MlaMoeState, MLA_KV_LORA_RANK, MLA_MAX_SPLITS, MLA_ROPE_DIM};
 
 /// Runs chunked prefill across `tokens` starting at `pos_start`.
 pub(crate) fn prefill_tokens(
@@ -131,50 +131,88 @@ pub(crate) fn forward_chunk(
                 &[],
             )?;
 
-            // 2b. Q LoRA compression + RMSNorm + expansion -> q_b[M, H * (d_nope + 64)]
-            mla_linear(
-                &st.catalog,
-                list,
-                &lw.q_a_proj,
-                st.ws.d_norm.addr,
-                st.ws.d_q_a.addr,
-                m,
-                None,
-                st.ws.d_proj_tmp.addr,
-            )?;
-            misc.rmsnorm(
-                list,
-                st.ws.d_q_a.addr,
-                lw.q_a_norm.addr,
-                st.ws.d_q_a_norm.addr,
-                m_i32,
-                q_lora,
-                eps,
-                None,
-                &[],
-            )?;
-            mla_linear(
-                &st.catalog,
-                list,
-                &lw.q_b_proj,
-                st.ws.d_q_a_norm.addr,
-                st.ws.d_q_b.addr,
-                m,
-                None,
-                st.ws.d_proj_tmp.addr,
-            )?;
-
-            // 2c. KV compression -> kv_a[M, 576] + fused RMSNorm/Q8_0_G32 KV write + RoPE
-            mla_linear(
-                &st.catalog,
-                list,
-                &lw.kv_a_proj,
-                st.ws.d_norm.addr,
-                st.ws.d_kv_a.addr,
-                m,
-                None,
-                st.ws.d_proj_tmp.addr,
-            )?;
+            // 2b..2c. Q & KV LoRA compression: fuse q_a + kv_a via planar split on M <= 8
+            if m <= 8 && lw.qkv_a_fused {
+                W4a16Kernels::new(&st.catalog).w4a16_linear_split(
+                    list,
+                    st.ws.d_norm.addr,
+                    lw.q_a_proj.w.addr,
+                    lw.q_a_proj.s.addr,
+                    st.ws.d_q_a.addr,
+                    q_lora,
+                    st.ws.d_kv_a.addr,
+                    (MLA_KV_LORA_RANK + MLA_ROPE_DIM) as i32,
+                    0,
+                    0,
+                    m_i32,
+                    hidden as i32,
+                    None,
+                    &[],
+                )?;
+                misc.rmsnorm(
+                    list,
+                    st.ws.d_q_a.addr,
+                    lw.q_a_norm.addr,
+                    st.ws.d_q_a_norm.addr,
+                    m_i32,
+                    q_lora,
+                    eps,
+                    None,
+                    &[],
+                )?;
+                mla_linear(
+                    &st.catalog,
+                    list,
+                    &lw.q_b_proj,
+                    st.ws.d_q_a_norm.addr,
+                    st.ws.d_q_b.addr,
+                    m,
+                    None,
+                    st.ws.d_proj_tmp.addr,
+                )?;
+            } else {
+                mla_linear(
+                    &st.catalog,
+                    list,
+                    &lw.q_a_proj,
+                    st.ws.d_norm.addr,
+                    st.ws.d_q_a.addr,
+                    m,
+                    None,
+                    st.ws.d_proj_tmp.addr,
+                )?;
+                misc.rmsnorm(
+                    list,
+                    st.ws.d_q_a.addr,
+                    lw.q_a_norm.addr,
+                    st.ws.d_q_a_norm.addr,
+                    m_i32,
+                    q_lora,
+                    eps,
+                    None,
+                    &[],
+                )?;
+                mla_linear(
+                    &st.catalog,
+                    list,
+                    &lw.q_b_proj,
+                    st.ws.d_q_a_norm.addr,
+                    st.ws.d_q_b.addr,
+                    m,
+                    None,
+                    st.ws.d_proj_tmp.addr,
+                )?;
+                mla_linear(
+                    &st.catalog,
+                    list,
+                    &lw.kv_a_proj,
+                    st.ws.d_norm.addr,
+                    st.ws.d_kv_a.addr,
+                    m,
+                    None,
+                    st.ws.d_proj_tmp.addr,
+                )?;
+            }
             mla.rope_kv_write(
                 list,
                 &MlaRopeKvWriteArgs {

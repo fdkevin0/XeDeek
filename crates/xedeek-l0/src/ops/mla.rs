@@ -317,34 +317,60 @@ impl<'a> MlaKernels<'a> {
                 )
             },
         )?;
-        let num_h_blocks = (p.n_heads + 31) / 32;
         let d_qk = p.d_nope + MLA_ROPE_DIM;
-        let base_args = LaunchArgs::new()
-            .scalar_i32(num_h_blocks)
-            .scalar_i32(p.n_heads)
-            .scalar_i32(p.pos_start)
-            .scalar_i32(p.num_splits)
-            .device_addr(p.c_kv_sc)
-            .device_addr(p.c_kv_i8)
-            .device_addr(p.k_pe_f16)
-            .device_addr(p.q_abs)
-            .scalar_i32(d_qk)
-            .scalar_i32(p.d_nope)
-            .device_addr(p.q_b)
-            .scalar_f32(p.softmax_scale);
-        let args = if single_split {
-            base_args.device_addr(p.o_latent)
+        let (local_sz, num_h_wgs, args) = if single_split {
+            let wg_h = p.n_heads.min(32);
+            let local_sz = wg_h * 2;
+            let num_h_wgs = (p.n_heads + wg_h - 1) / wg_h;
+            // SINGLE_SPLIT capture order: [0] num_h_wgs, [1] wg_h, [2] n_heads, [3] pos_start,
+            // [4] q_abs, [5] q_b, [6] d_qk, [7] d_nope, [8] c_kv_i8, [9] c_kv_sc,
+            // [10] k_pe_f16, [11] softmax_scale, [12] o_latent.
+            let args = LaunchArgs::new()
+                .scalar_i32(num_h_wgs)
+                .scalar_i32(wg_h)
+                .scalar_i32(p.n_heads)
+                .scalar_i32(p.pos_start)
+                .device_addr(p.q_abs)
+                .device_addr(p.q_b)
+                .scalar_i32(d_qk)
+                .scalar_i32(p.d_nope)
+                .device_addr(p.c_kv_i8)
+                .device_addr(p.c_kv_sc)
+                .device_addr(p.k_pe_f16)
+                .scalar_f32(p.softmax_scale)
+                .device_addr(p.o_latent);
+            (local_sz, num_h_wgs, args)
         } else {
-            base_args
+            let wg_h = p.n_heads.clamp(16, 32);
+            let local_sz = wg_h * 2;
+            let num_h_wgs = (p.n_heads + wg_h - 1) / wg_h;
+            // MULTI_SPLIT capture order: [0] num_h_wgs, [1] wg_h, [2] n_heads, [3] pos_start,
+            // [4] num_splits, [5] q_abs, [6] q_b, [7] d_qk, [8] d_nope, [9] c_kv_i8, [10] c_kv_sc,
+            // [11] k_pe_f16, [12] softmax_scale, [13] part_o, [14] part_m, [15] part_l.
+            let args = LaunchArgs::new()
+                .scalar_i32(num_h_wgs)
+                .scalar_i32(wg_h)
+                .scalar_i32(p.n_heads)
+                .scalar_i32(p.pos_start)
+                .scalar_i32(p.num_splits)
+                .device_addr(p.q_abs)
+                .device_addr(p.q_b)
+                .scalar_i32(d_qk)
+                .scalar_i32(p.d_nope)
+                .device_addr(p.c_kv_i8)
+                .device_addr(p.c_kv_sc)
+                .device_addr(p.k_pe_f16)
+                .scalar_f32(p.softmax_scale)
                 .device_addr(p.part_o)
                 .device_addr(p.part_m)
-                .device_addr(p.part_l)
+                .device_addr(p.part_l);
+            (local_sz, num_h_wgs, args)
         };
-        // nd_range<3>(m * num_h_blocks, num_splits, 32)
+        // nd_range<3>(m * num_h_wgs, num_splits, local_sz)
         sink.launch_kernel(
             kernel,
-            GroupSize::new(32, 1, 1),
-            GroupCount::new(1, p.num_splits as u32, (p.m * num_h_blocks) as u32),
+            GroupSize::new(local_sz as u32, 1, 1),
+            GroupCount::new(1, p.num_splits as u32, (p.m * num_h_wgs) as u32),
             &args,
             if single_split { signal } else { None },
             wait,
@@ -400,10 +426,10 @@ impl<'a> MlaKernels<'a> {
             .device_addr(part_m)
             .device_addr(part_o)
             .device_addr(o_latent);
-        // nd_range<3>(m * n_heads, 4, 4) -> L0 (x=4, y=4, z=m * n_heads)
+        // nd_range<3>(m * n_heads, 4, 8) -> L0 (x=8, y=4, z=m * n_heads)
         sink.launch_kernel(
             kernel,
-            GroupSize::new(4, 1, 1),
+            GroupSize::new(8, 1, 1),
             GroupCount::new(1, 4, (m * n_heads) as u32),
             &args,
             signal,
@@ -550,19 +576,22 @@ impl<'a> MlaKernels<'a> {
                 .hot_or_find_esimd(Some(HotKernel::MlaRouterNoAuxTc), KernelUnit::Mla, || {
                     "launch_mla_router_noaux_tcE".to_owned()
                 })?;
+        // Capture order: [0] x, [1] hidden, [2] num_experts, [3] gate_w, [4] e_bias,
+        // [5] top_k, [6] n_group, [7] topk_group, [8] norm_topk_prob,
+        // [9] routed_scaling_factor, [10] out_ids, [11] out_wts, [12] out_keff
         let args = LaunchArgs::new()
             .device_addr(p.x)
             .scalar_i32(p.hidden)
             .scalar_i32(p.num_experts)
             .device_addr(p.gate_w)
             .device_addr(p.e_bias.unwrap_or(0))
+            .scalar_i32(p.top_k)
             .scalar_i32(p.n_group)
             .scalar_i32(p.topk_group)
-            .scalar_i32(p.top_k)
-            .device_addr(p.out_ids)
-            .device_addr(p.out_wts)
             .scalar_i32(i32::from(p.norm_topk_prob))
             .scalar_f32(p.routed_scaling_factor)
+            .device_addr(p.out_ids)
+            .device_addr(p.out_wts)
             .device_addr(p.out_keff.unwrap_or(0));
         sink.launch_kernel(
             kernel,
@@ -571,6 +600,92 @@ impl<'a> MlaKernels<'a> {
             &args,
             signal,
             wait,
+        )
+    }
+
+    /// Launch 2-stage multi-WG `M = 1` MLA `noaux_tc` MoE router across all Xe-cores.
+    ///
+    /// Stage 1 dispatches `num_experts` WGs × 16 threads (16-way K-split across `hidden`) into
+    /// `logits_scratch[num_experts]` FP32; Stage 2 runs 1 thread over L2-hot logits for exact
+    /// sigmoid + bias + group top-2 + top-k + normalization.
+    pub fn router_noaux_tc_m1<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        p: &MlaRouterArgs,
+        logits_scratch: u64,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        if p.m != 1
+            || p.hidden <= 0
+            || (p.hidden % 64) != 0
+            || p.num_experts <= 0
+            || p.num_experts > 256
+            || p.top_k <= 0
+            || p.top_k > 16
+            || p.top_k > p.num_experts
+            || p.n_group <= 0
+            || p.n_group > 16
+            || (p.num_experts % p.n_group) != 0
+            || p.topk_group <= 0
+            || p.topk_group > p.n_group
+        {
+            return Err(L0Error::InvalidArgument(format!(
+                "mla_router_noaux_tc_m1 invalid args: m={}, hidden={}, E={}, k={}, g={}/{}",
+                p.m, p.hidden, p.num_experts, p.top_k, p.topk_group, p.n_group
+            )));
+        }
+        let k_logits = self.0.hot_or_find_esimd(
+            Some(HotKernel::MlaRouterLogitsM1),
+            KernelUnit::Mla,
+            || "launch_mla_router_logits_m1E".to_owned(),
+        )?;
+        let k_select = self.0.hot_or_find_esimd(
+            Some(HotKernel::MlaRouterSelectM1),
+            KernelUnit::Mla,
+            || "launch_mla_router_select_m1E".to_owned(),
+        )?;
+        let k_chunks = p.hidden / 64;
+        let chunks_per_thr = (k_chunks + 15) / 16;
+        // Stage 1 capture order: [0] chunks_per_thr, [1] k_chunks, [2] gate_w, [3] hidden,
+        // [4] x, [5] out_logits
+        let logits_args = LaunchArgs::new()
+            .scalar_i32(chunks_per_thr)
+            .scalar_i32(k_chunks)
+            .device_addr(p.gate_w)
+            .scalar_i32(p.hidden)
+            .device_addr(p.x)
+            .device_addr(logits_scratch);
+        sink.launch_kernel(
+            k_logits,
+            GroupSize::new(16, 1, 1),
+            GroupCount::new(1, p.num_experts as u32, 1),
+            &logits_args,
+            None,
+            wait,
+        )?;
+        // Stage 2 capture order: [0] num_experts, [1] n_group, [2] topk_group, [3] logits,
+        // [4] e_bias, [5] top_k, [6] norm_topk_prob, [7] routed_scaling_factor,
+        // [8] out_ids, [9] out_wts, [10] out_keff
+        let select_args = LaunchArgs::new()
+            .scalar_i32(p.num_experts)
+            .scalar_i32(p.n_group)
+            .scalar_i32(p.topk_group)
+            .device_addr(logits_scratch)
+            .device_addr(p.e_bias.unwrap_or(0))
+            .scalar_i32(p.top_k)
+            .scalar_i32(i32::from(p.norm_topk_prob))
+            .scalar_f32(p.routed_scaling_factor)
+            .device_addr(p.out_ids)
+            .device_addr(p.out_wts)
+            .device_addr(p.out_keff.unwrap_or(0));
+        sink.launch_kernel(
+            k_select,
+            GroupSize::d1(1),
+            GroupCount::d1(1),
+            &select_args,
+            signal,
+            &[],
         )
     }
 
@@ -732,14 +847,16 @@ impl<'a> MlaKernels<'a> {
     #[must_use]
     pub const fn choose_num_splits(kv_len: usize, m: usize) -> i32 {
         let _ = MLA_KV_LORA_RANK;
-        if m > 1 || kv_len < 256 {
+        if m > 1 || kv_len < 128 {
             1
-        } else if kv_len < 1024 {
+        } else if kv_len < 256 {
             8
-        } else if kv_len < 4096 {
+        } else if kv_len < 512 {
             16
-        } else {
+        } else if kv_len < 2048 {
             32
+        } else {
+            64
         }
     }
 }

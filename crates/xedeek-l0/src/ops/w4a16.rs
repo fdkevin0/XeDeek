@@ -702,7 +702,7 @@ impl<'a> W4a16Kernels<'a> {
             KernelUnit::EmbedSample,
             || format!("launch_q8_g128_linear_f16_slmILi{split_k}EE"),
         )?;
-        let wg_tiles = 32 / split_k;
+        let wg_tiles = 16 / split_k;
         let num_wgs_n = ((num_n_tiles + wg_tiles - 1) / wg_tiles) as u32;
         // Capture order: [0] kg_per_split, [1] num_k_groups, [2] num_n_tiles,
         // [3] x, [4] in_features, [5] qweight, [6] scales, [7] out_features,
@@ -721,7 +721,84 @@ impl<'a> W4a16Kernels<'a> {
             .device_addr(out);
         sink.launch_kernel(
             kernel,
-            GroupSize::new(32, 1, 1),
+            GroupSize::new(16, 1, 1),
+            GroupCount::new(num_wgs_n, m as u32, 1),
+            &args,
+            signal,
+            wait,
+        )
+    }
+
+    /// Launch fused `Q8_0_G128` SwiGLU gate+up projection:
+    /// `out[m, inter] = silu(x[m, K] * W_gate^T) * (x[m, K] * W_up^T)`.
+    /// Reads `x` once and eliminates separate `up` and `silu_mul` launches.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors flat Level-Zero ESIMD kernel ABI arguments"
+    )]
+    pub fn q8_g128_gate_up_silu_f16<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        x: u64,
+        gate_qw: u64,
+        gate_sc: u64,
+        up_qw: u64,
+        up_sc: u64,
+        out: u64,
+        m: i32,
+        inter_features: i32,
+        in_features: i32,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        if m <= 0
+            || inter_features <= 0
+            || (inter_features % 16) != 0
+            || in_features <= 0
+            || (in_features % 128) != 0
+        {
+            return Err(L0Error::InvalidArgument(format!(
+                "q8_g128_gate_up_silu_f16 invalid dims: m={m}, inter={inter_features}, in={in_features}"
+            )));
+        }
+        let num_n_tiles = inter_features / 16;
+        let num_k_groups = in_features / 128;
+        let split_k = if num_k_groups >= 16 {
+            8
+        } else if num_k_groups >= 8 {
+            4
+        } else if num_k_groups >= 2 {
+            2
+        } else {
+            1
+        };
+        let split_k_idx = HotKernel::q8_linear_sk_idx(split_k);
+        let kg_per_split = (num_k_groups + split_k - 1) / split_k;
+        let kernel = self.0.hot_or_find_esimd(
+            split_k_idx.map(|split_k_idx| HotKernel::Q8G128GateUpSiluF16 { split_k_idx }),
+            KernelUnit::EmbedSample,
+            || format!("launch_q8_g128_gate_up_silu_f16_slmILi{split_k}EE"),
+        )?;
+        let wg_tiles = 16 / split_k;
+        let num_wgs_n = ((num_n_tiles + wg_tiles - 1) / wg_tiles) as u32;
+        // Capture order: [0] kg_per_split, [1] num_k_groups, [2] num_n_tiles,
+        // [3] x, [4] in_features, [5] gate_qw, [6] up_qw, [7] gate_sc,
+        // [8] up_sc, [9] inter_features, [10] out
+        let args = LaunchArgs::new()
+            .scalar_i32(kg_per_split)
+            .scalar_i32(num_k_groups)
+            .scalar_i32(num_n_tiles)
+            .device_addr(x)
+            .scalar_i32(in_features)
+            .device_addr(gate_qw)
+            .device_addr(up_qw)
+            .device_addr(gate_sc)
+            .device_addr(up_sc)
+            .scalar_i32(inter_features)
+            .device_addr(out);
+        sink.launch_kernel(
+            kernel,
+            GroupSize::new(16, 1, 1),
             GroupCount::new(num_wgs_n, m as u32, 1),
             &args,
             signal,

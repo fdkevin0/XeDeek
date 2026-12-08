@@ -6670,3 +6670,483 @@ fn live_a770_mla_unabsorbed_prefill_slab_parity() {
     );
     rt.enter_idle().expect("idle");
 }
+
+fn pack_q8_g128_matrix(w_f32: &[f32], n: usize, k: usize) -> (Vec<u32>, Vec<f16>) {
+    let num_nt = n / 16;
+    let num_kg = k / 128;
+    let mut qw = vec![0u32; num_nt * num_kg * 32 * 16];
+    let mut sc = vec![f16::ZERO; num_nt * num_kg * 16];
+    for row_n in 0..n {
+        let nt = row_n / 16;
+        let tn = row_n % 16;
+        for kg in 0..num_kg {
+            let mut max_a = 0.0f32;
+            for i in 0..128 {
+                max_a = max_a.max(w_f32[row_n * k + kg * 128 + i].abs());
+            }
+            let sf16 = f16::from_f32(max_a / 127.0);
+            let sf32 = sf16.to_f32();
+            let inv = if sf32 > 0.0 { 1.0 / sf32 } else { 0.0 };
+            sc[(nt * num_kg + kg) * 16 + tn] = sf16;
+            for sub in 0..32 {
+                let mut p = 0u32;
+                for b in 0..4 {
+                    let q = (w_f32[row_n * k + kg * 128 + sub * 4 + b] * inv)
+                        .round()
+                        .clamp(-127.0, 127.0) as i8;
+                    p |= u32::from(q as u8) << (b * 8);
+                }
+                qw[((nt * num_kg + kg) * 32 + sub) * 16 + tn] = p;
+            }
+        }
+    }
+    (qw, sc)
+}
+
+fn ref_q8_g128_gate_up_silu(
+    x: &[f16],
+    g_qw: &[u32],
+    g_sc: &[f16],
+    u_qw: &[u32],
+    u_sc: &[f16],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Vec<f32> {
+    let num_kg = k / 128;
+    let mut exp = vec![0.0f32; m * n];
+    for row_m in 0..m {
+        for row_n in 0..n {
+            let nt = row_n / 16;
+            let tn = row_n % 16;
+            let mut g_acc = 0.0f32;
+            let mut u_acc = 0.0f32;
+            for kg in 0..num_kg {
+                let sg = g_sc[(nt * num_kg + kg) * 16 + tn].to_f32();
+                let su = u_sc[(nt * num_kg + kg) * 16 + tn].to_f32();
+                let mut gg = 0.0f32;
+                let mut ug = 0.0f32;
+                for sub in 0..32 {
+                    let gp = g_qw[((nt * num_kg + kg) * 32 + sub) * 16 + tn];
+                    let up = u_qw[((nt * num_kg + kg) * 32 + sub) * 16 + tn];
+                    for b in 0..4 {
+                        let xv = x[row_m * k + kg * 128 + sub * 4 + b].to_f32();
+                        gg += f32::from((gp >> (b * 8)) as u8 as i8) * xv;
+                        ug += f32::from((up >> (b * 8)) as u8 as i8) * xv;
+                    }
+                }
+                g_acc += gg * sg;
+                u_acc += ug * su;
+            }
+            let silu_g = g_acc / (1.0f32 + (-g_acc).exp());
+            exp[row_m * n + row_n] = f16::from_f32(silu_g * u_acc).to_f32();
+        }
+    }
+    exp
+}
+
+fn check_q8_gate_up_silu_case(
+    rt: &mut L0Runtime,
+    catalog: &KernelCatalog,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> (f64, f32) {
+    let x: Vec<f16> = (0..m * k).map(|i| det_f16(i + 17, 0.7)).collect();
+    let gw_f32: Vec<f32> = (0..n * k).map(|i| det_f32(i + 31, 0.04)).collect();
+    let uw_f32: Vec<f32> = (0..n * k).map(|i| det_f32(i + 73, 0.04)).collect();
+    let (g_qw, g_sc) = pack_q8_g128_matrix(&gw_f32, n, k);
+    let (u_qw, u_sc) = pack_q8_g128_matrix(&uw_f32, n, k);
+
+    let mut arena = DeviceArena::for_device(rt.context());
+    let d_x = arena.reserve(x.len() * 2).unwrap();
+    let d_gqw = arena.reserve(g_qw.len() * 4).unwrap();
+    let d_gsc = arena.reserve(g_sc.len() * 2).unwrap();
+    let d_uqw = arena.reserve(u_qw.len() * 4).unwrap();
+    let d_usc = arena.reserve(u_sc.len() * 2).unwrap();
+    let d_out = arena.reserve(m * n * 2).unwrap();
+    arena.materialize(rt.context()).unwrap();
+
+    let max_b = (g_qw.len() * 4).max(x.len() * 2).max(m * n * 2);
+    let mut stage = PinnedHostBuffer::alloc_aligned(rt.context(), max_b).unwrap();
+    upload_h2d_arena(rt, &mut arena, d_x, &mut stage, &f16_slice_to_bytes(&x));
+    upload_h2d_arena(
+        rt,
+        &mut arena,
+        d_gqw,
+        &mut stage,
+        &u32_slice_to_bytes(&g_qw),
+    );
+    upload_h2d_arena(
+        rt,
+        &mut arena,
+        d_gsc,
+        &mut stage,
+        &f16_slice_to_bytes(&g_sc),
+    );
+    upload_h2d_arena(
+        rt,
+        &mut arena,
+        d_uqw,
+        &mut stage,
+        &u32_slice_to_bytes(&u_qw),
+    );
+    upload_h2d_arena(
+        rt,
+        &mut arena,
+        d_usc,
+        &mut stage,
+        &f16_slice_to_bytes(&u_sc),
+    );
+
+    xedeek_l0::W4a16Kernels::new(catalog)
+        .q8_g128_gate_up_silu_f16(
+            rt.compute().unwrap(),
+            arena.device_addr(d_x).unwrap(),
+            arena.device_addr(d_gqw).unwrap(),
+            arena.device_addr(d_gsc).unwrap(),
+            arena.device_addr(d_uqw).unwrap(),
+            arena.device_addr(d_usc).unwrap(),
+            arena.device_addr(d_out).unwrap(),
+            m as i32,
+            n as i32,
+            k as i32,
+            None,
+            &[],
+        )
+        .unwrap();
+    rt.compute().unwrap().synchronize().unwrap();
+
+    let got = f16_bytes_to_f32_vec(&download_d2h_arena(
+        rt,
+        &arena,
+        d_out,
+        &mut stage,
+        m * n * 2,
+    ));
+    let exp = ref_q8_g128_gate_up_silu(&x, &g_qw, &g_sc, &u_qw, &u_sc, m, n, k);
+    (cosine_sim_f32(&got, &exp), max_abs_err_f32(&got, &exp))
+}
+
+#[test]
+#[ignore = "requires live Intel Arc A770 GPU"]
+fn live_a770_q8_g128_gate_up_silu_parity() {
+    let ctx = L0Context::new().expect("L0Context::new");
+    let catalog = KernelCatalog::load_from_dir(&ctx, kernels_dir()).expect("KernelCatalog");
+    let mut rt = L0Runtime::new(ctx);
+
+    let (c1, e1) = check_q8_gate_up_silu_case(&mut rt, &catalog, 1, 1536, 2048);
+    assert!(c1 >= 0.9999 && e1 <= 1e-2, "M=1 failed: cos={c1}, err={e1}");
+    let (c4, e4) = check_q8_gate_up_silu_case(&mut rt, &catalog, 4, 256, 2048);
+    assert!(c4 >= 0.9999 && e4 <= 1e-2, "M=4 failed: cos={c4}, err={e4}");
+
+    eprintln!(
+        "Q8G128 fused gate+up+SiLU parity PASS: M1=({c1:.7}, {e1:.2e}), M4=({c4:.7}, {e4:.2e})"
+    );
+    rt.enter_idle().expect("idle");
+}
+
+fn check_mla_absorbed_decode_case(
+    rt: &mut L0Runtime,
+    catalog: &KernelCatalog,
+    n_heads: usize,
+    d_nope: usize,
+    kv_len: usize,
+    num_splits: i32,
+) -> (f64, f32) {
+    const LORA: usize = 512;
+    const ROPE: usize = 64;
+    const GRPS: usize = 16;
+    let d_qk = d_nope + ROPE;
+    let scale = 1.0f32 / (d_qk as f32).sqrt();
+
+    let q_abs: Vec<f16> = (0..n_heads * LORA).map(|i| det_f16(i + 5, 0.25)).collect();
+    let q_b: Vec<f16> = (0..n_heads * d_qk).map(|i| det_f16(i + 19, 0.25)).collect();
+    let c_kv_i8: Vec<u8> = (0..kv_len * LORA)
+        .map(|i| (((i * 37 + 13) % 251) as i32 - 125) as i8 as u8)
+        .collect();
+    let c_kv_sc: Vec<f16> = (0..kv_len * GRPS)
+        .map(|i| f16::from_f32(0.002 + ((i * 11 + 3) % 17) as f32 * 0.0005))
+        .collect();
+    let k_pe: Vec<f16> = (0..kv_len * ROPE).map(|i| det_f16(i + 41, 0.3)).collect();
+
+    let mut arena = DeviceArena::for_device(rt.context());
+    let d_qa = arena.reserve(q_abs.len() * 2).unwrap();
+    let d_qb = arena.reserve(q_b.len() * 2).unwrap();
+    let d_ci = arena.reserve(c_kv_i8.len()).unwrap();
+    let d_cs = arena.reserve(c_kv_sc.len() * 2).unwrap();
+    let d_kp = arena.reserve(k_pe.len() * 2).unwrap();
+    let d_out = arena.reserve(n_heads * LORA * 2).unwrap();
+    let d_po = arena
+        .reserve(n_heads * (num_splits as usize) * LORA * 4)
+        .unwrap();
+    let d_pm = arena.reserve(n_heads * (num_splits as usize) * 4).unwrap();
+    let d_pl = arena.reserve(n_heads * (num_splits as usize) * 4).unwrap();
+    arena.materialize(rt.context()).unwrap();
+
+    let max_b = c_kv_i8
+        .len()
+        .max(q_abs.len() * 2)
+        .max(q_b.len() * 2)
+        .max(k_pe.len() * 2)
+        .max(n_heads * LORA * 2);
+    let mut stage = PinnedHostBuffer::alloc_aligned(rt.context(), max_b).unwrap();
+    upload_h2d_arena(
+        rt,
+        &mut arena,
+        d_qa,
+        &mut stage,
+        &f16_slice_to_bytes(&q_abs),
+    );
+    upload_h2d_arena(rt, &mut arena, d_qb, &mut stage, &f16_slice_to_bytes(&q_b));
+    upload_h2d_arena(rt, &mut arena, d_ci, &mut stage, &c_kv_i8);
+    upload_h2d_arena(
+        rt,
+        &mut arena,
+        d_cs,
+        &mut stage,
+        &f16_slice_to_bytes(&c_kv_sc),
+    );
+    upload_h2d_arena(rt, &mut arena, d_kp, &mut stage, &f16_slice_to_bytes(&k_pe));
+
+    xedeek_l0::MlaKernels::new(catalog)
+        .absorbed_decode(
+            rt.compute().unwrap(),
+            &xedeek_l0::MlaAbsorbedDecodeArgs {
+                q_abs: arena.device_addr(d_qa).unwrap(),
+                q_b: arena.device_addr(d_qb).unwrap(),
+                c_kv_i8: arena.device_addr(d_ci).unwrap(),
+                c_kv_sc: arena.device_addr(d_cs).unwrap(),
+                k_pe_f16: arena.device_addr(d_kp).unwrap(),
+                o_latent: arena.device_addr(d_out).unwrap(),
+                part_o: arena.device_addr(d_po).unwrap(),
+                part_m: arena.device_addr(d_pm).unwrap(),
+                part_l: arena.device_addr(d_pl).unwrap(),
+                m: 1,
+                pos_start: (kv_len - 1) as i32,
+                n_heads: n_heads as i32,
+                d_nope: d_nope as i32,
+                softmax_scale: scale,
+                num_splits,
+            },
+            None,
+            &[],
+        )
+        .unwrap();
+    rt.compute().unwrap().synchronize().unwrap();
+
+    let got = f16_bytes_to_f32_vec(&download_d2h_arena(
+        rt,
+        &arena,
+        d_out,
+        &mut stage,
+        n_heads * LORA * 2,
+    ));
+
+    let mut exp = vec![0.0f32; n_heads * LORA];
+    for h in 0..n_heads {
+        let mut scores = Vec::with_capacity(kv_len);
+        let mut max_s = -1e30f32;
+        for t in 0..kv_len {
+            let mut dot = 0.0f32;
+            for d in 0..ROPE {
+                dot += q_b[h * d_qk + d_nope + d].to_f32() * k_pe[t * ROPE + d].to_f32();
+            }
+            for g in 0..GRPS {
+                let sc = c_kv_sc[t * GRPS + g].to_f32();
+                for j in 0..32 {
+                    let dim = g * 32 + j;
+                    let kv = f32::from(c_kv_i8[t * LORA + dim] as i8) * sc;
+                    dot += q_abs[h * LORA + dim].to_f32() * kv;
+                }
+            }
+            let s = dot * scale;
+            max_s = max_s.max(s);
+            scores.push(s);
+        }
+        let mut sum_p = 0.0f32;
+        let mut acc = vec![0.0f32; LORA];
+        for (t, &s) in scores.iter().enumerate() {
+            let p = (s - max_s).exp();
+            sum_p += p;
+            for g in 0..GRPS {
+                let sc = c_kv_sc[t * GRPS + g].to_f32();
+                for j in 0..32 {
+                    let dim = g * 32 + j;
+                    acc[dim] += p * f32::from(c_kv_i8[t * LORA + dim] as i8) * sc;
+                }
+            }
+        }
+        for d in 0..LORA {
+            exp[h * LORA + d] = f16::from_f32(acc[d] / sum_p).to_f32();
+        }
+    }
+    (cosine_sim_f32(&got, &exp), max_abs_err_f32(&got, &exp))
+}
+
+#[test]
+#[ignore = "requires live Intel Arc A770 GPU"]
+fn live_a770_mla_absorbed_decode_split64_parity() {
+    let ctx = L0Context::new().expect("L0Context::new");
+    let catalog = KernelCatalog::load_from_dir(&ctx, kernels_dir()).expect("KernelCatalog");
+    let mut rt = L0Runtime::new(ctx);
+
+    let (c_s1, e_s1) = check_mla_absorbed_decode_case(&mut rt, &catalog, 20, 192, 5, 1);
+    assert!(
+        c_s1 >= 0.9999 && e_s1 <= 3e-3,
+        "SINGLE_SPLIT H=20 failed: cos={c_s1}, err={e_s1}"
+    );
+    let (c_s16, e_s16) = check_mla_absorbed_decode_case(&mut rt, &catalog, 20, 192, 137, 16);
+    assert!(
+        c_s16 >= 0.9999 && e_s16 <= 3e-3,
+        "S16 H=20 failed: cos={c_s16}, err={e_s16}"
+    );
+    let (c_s64, e_s64) = check_mla_absorbed_decode_case(&mut rt, &catalog, 20, 192, 1024, 64);
+    assert!(
+        c_s64 >= 0.9999 && e_s64 <= 3e-3,
+        "S64 H=20 failed: cos={c_s64}, err={e_s64}"
+    );
+    let (c_ds, e_ds) = check_mla_absorbed_decode_case(&mut rt, &catalog, 128, 128, 259, 32);
+    assert!(
+        c_ds >= 0.9999 && e_ds <= 3e-3,
+        "S32 H=128 failed: cos={c_ds}, err={e_ds}"
+    );
+
+    eprintln!(
+        "MLA absorbed_decode parity PASS: S1=({c_s1:.7},{e_s1:.2e}), S16=({c_s16:.7},{e_s16:.2e}), S64=({c_s64:.7},{e_s64:.2e}), DSV3_H128=({c_ds:.7},{e_ds:.2e})"
+    );
+    rt.enter_idle().expect("idle");
+}
+
+fn check_mla_router_m1_case(
+    rt: &mut L0Runtime,
+    catalog: &KernelCatalog,
+    hidden: usize,
+    num_experts: usize,
+    top_k: usize,
+    n_group: usize,
+    topk_group: usize,
+) -> (bool, f64) {
+    let x: Vec<f16> = (0..hidden).map(|i| det_f16(i + 7, 0.9)).collect();
+    let gate_w: Vec<f16> = (0..num_experts * hidden)
+        .map(|i| det_f16(i + 29, 0.15))
+        .collect();
+    let e_bias: Vec<f32> = (0..num_experts).map(|i| det_f32(i + 53, 0.25)).collect();
+
+    let mut arena = DeviceArena::for_device(rt.context());
+    let d_x = arena.reserve(x.len() * 2).unwrap();
+    let d_w = arena.reserve(gate_w.len() * 2).unwrap();
+    let d_b = arena.reserve(e_bias.len() * 4).unwrap();
+    let d_logits = arena.reserve(num_experts * 4).unwrap();
+    let d_ids_ref = arena.reserve(top_k * 4).unwrap();
+    let d_wts_ref = arena.reserve(top_k * 4).unwrap();
+    let d_ids_m1 = arena.reserve(top_k * 4).unwrap();
+    let d_wts_m1 = arena.reserve(top_k * 4).unwrap();
+    arena.materialize(rt.context()).unwrap();
+
+    let max_b = (gate_w.len() * 2).max(x.len() * 2).max(num_experts * 4);
+    let mut stage = PinnedHostBuffer::alloc_aligned(rt.context(), max_b).unwrap();
+    upload_h2d_arena(rt, &mut arena, d_x, &mut stage, &f16_slice_to_bytes(&x));
+    upload_h2d_arena(
+        rt,
+        &mut arena,
+        d_w,
+        &mut stage,
+        &f16_slice_to_bytes(&gate_w),
+    );
+    upload_h2d_arena(
+        rt,
+        &mut arena,
+        d_b,
+        &mut stage,
+        &f32_slice_to_bytes(&e_bias),
+    );
+
+    let mla = xedeek_l0::MlaKernels::new(catalog);
+    let base_args = xedeek_l0::MlaRouterArgs {
+        x: arena.device_addr(d_x).unwrap(),
+        gate_w: arena.device_addr(d_w).unwrap(),
+        e_bias: Some(arena.device_addr(d_b).unwrap()),
+        out_ids: arena.device_addr(d_ids_ref).unwrap(),
+        out_wts: arena.device_addr(d_wts_ref).unwrap(),
+        out_keff: None,
+        m: 1,
+        hidden: hidden as i32,
+        num_experts: num_experts as i32,
+        top_k: top_k as i32,
+        n_group: n_group as i32,
+        topk_group: topk_group as i32,
+        norm_topk_prob: true,
+        routed_scaling_factor: 1.8,
+    };
+    mla.router_noaux_tc(rt.compute().unwrap(), &base_args, None, &[])
+        .unwrap();
+    let m1_args = xedeek_l0::MlaRouterArgs {
+        out_ids: arena.device_addr(d_ids_m1).unwrap(),
+        out_wts: arena.device_addr(d_wts_m1).unwrap(),
+        ..base_args
+    };
+    mla.router_noaux_tc_m1(
+        rt.compute().unwrap(),
+        &m1_args,
+        arena.device_addr(d_logits).unwrap(),
+        None,
+        &[],
+    )
+    .unwrap();
+    rt.compute().unwrap().synchronize().unwrap();
+
+    let ids_ref = bytes_to_i32_vec(&download_d2h_arena(
+        rt,
+        &arena,
+        d_ids_ref,
+        &mut stage,
+        top_k * 4,
+    ));
+    let wts_ref = bytes_to_f32_vec(&download_d2h_arena(
+        rt,
+        &arena,
+        d_wts_ref,
+        &mut stage,
+        top_k * 4,
+    ));
+    let ids_m1 = bytes_to_i32_vec(&download_d2h_arena(
+        rt,
+        &arena,
+        d_ids_m1,
+        &mut stage,
+        top_k * 4,
+    ));
+    let wts_m1 = bytes_to_f32_vec(&download_d2h_arena(
+        rt,
+        &arena,
+        d_wts_m1,
+        &mut stage,
+        top_k * 4,
+    ));
+    (ids_ref == ids_m1, cosine_sim_f32(&wts_ref, &wts_m1))
+}
+
+#[test]
+#[ignore = "requires live Intel Arc A770 GPU"]
+fn live_a770_mla_router_m1_parity() {
+    let ctx = L0Context::new().expect("L0Context::new");
+    let catalog = KernelCatalog::load_from_dir(&ctx, kernels_dir()).expect("KernelCatalog");
+    let mut rt = L0Runtime::new(ctx);
+
+    let (id_glm, cos_glm) = check_mla_router_m1_case(&mut rt, &catalog, 2048, 64, 4, 1, 1);
+    assert!(
+        id_glm && cos_glm >= 0.999999,
+        "GLM router M1 mismatch: id={id_glm}, cos={cos_glm}"
+    );
+    let (id_ds, cos_ds) = check_mla_router_m1_case(&mut rt, &catalog, 2048, 256, 8, 8, 4);
+    assert!(
+        id_ds && cos_ds >= 0.999999,
+        "DS-V3 router M1 mismatch: id={id_ds}, cos={cos_ds}"
+    );
+
+    eprintln!(
+        "MLA 2-stage M1 router parity PASS: GLM64=(exact_ids, cos={cos_glm:.8}), DSV3_256=(exact_ids, cos={cos_ds:.8})"
+    );
+    rt.enter_idle().expect("idle");
+}

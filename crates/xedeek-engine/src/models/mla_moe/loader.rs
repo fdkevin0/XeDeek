@@ -392,10 +392,29 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
     let mut layer_allocs = Vec::with_capacity(num_layers);
     for (l, dt) in layer_dtypes.iter().enumerate() {
         let in_norm = weight_arena.reserve(hidden * 4)?;
-        let q_a = reserve_linear(&mut weight_arena, dt.0, q_lora, hidden)?;
+        let (qa_wb, qa_sb) = linear_sizes(dt.0, q_lora, hidden);
+        let (kva_wb, kva_sb) = linear_sizes(dt.2, kv_lora + MLA_ROPE_DIM, hidden);
+        let can_fuse_qkv_a = dt.0 != TensorDType::Q8_0
+            && dt.2 != TensorDType::Q8_0
+            && (qa_wb % VRAM_ARENA_ALIGN) == 0
+            && (qa_sb % VRAM_ARENA_ALIGN) == 0;
+        let (q_a, kv_a) = if can_fuse_qkv_a {
+            let qa_w = weight_arena.reserve(qa_wb)?;
+            let kva_w = weight_arena.reserve(kva_wb)?;
+            let qa_s = weight_arena.reserve(qa_sb)?;
+            let kva_s = weight_arena.reserve(kva_sb)?;
+            (
+                ReservedLinear { w: qa_w, s: qa_s },
+                ReservedLinear { w: kva_w, s: kva_s },
+            )
+        } else {
+            (
+                reserve_linear(&mut weight_arena, dt.0, q_lora, hidden)?,
+                reserve_linear(&mut weight_arena, dt.2, kv_lora + MLA_ROPE_DIM, hidden)?,
+            )
+        };
         let q_a_norm = weight_arena.reserve(q_lora * 4)?;
         let q_b = reserve_linear(&mut weight_arena, dt.1, n_heads * d_qk, q_lora)?;
-        let kv_a = reserve_linear(&mut weight_arena, dt.2, kv_lora + MLA_ROPE_DIM, hidden)?;
         let kv_a_norm = weight_arena.reserve(kv_lora * 2)?;
         let kv_b = reserve_linear(&mut weight_arena, dt.3, n_heads * (d_nope + d_v), kv_lora)?;
         let w_uk_t_q8 = weight_arena.reserve(n_heads * kv_lora * d_nope)?;
@@ -846,12 +865,19 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
                     }
                 }
 
+                let (qa_wb, qa_sb) = linear_sizes(dt.0, q_lora, hidden);
+                let qkv_a_fused = q_a_proj.quant == crate::lm_head::WeightQuant::W4A16G128
+                    && kv_a_proj.quant == crate::lm_head::WeightQuant::W4A16G128
+                    && q_a_proj.w.addr + (qa_wb as u64) == kv_a_proj.w.addr
+                    && q_a_proj.s.addr + (qa_sb as u64) == kv_a_proj.s.addr;
+
                 layers.push(MlaLayerWeights {
                     in_norm,
                     q_a_proj,
                     q_a_norm,
                     q_b_proj,
                     kv_a_proj,
+                    qkv_a_fused,
                     kv_a_norm,
                     kv_b_proj,
                     w_uk_t_q8,

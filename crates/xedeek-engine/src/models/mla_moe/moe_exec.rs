@@ -3,7 +3,9 @@
 use bytemuck::cast_slice;
 use xedeek_cpu_moe::CpuExpertPrefillGroup;
 use xedeek_l0::event::ROUTE_SPIN_BUDGET_US;
-use xedeek_l0::{ImmediateList, KernelCatalog, MiscKernels, MlaKernels, MlaRouterArgs, MoeKernels};
+use xedeek_l0::{
+    ImmediateList, KernelCatalog, MiscKernels, MlaKernels, MlaRouterArgs, MoeKernels, W4a16Kernels,
+};
 
 use crate::causal_target::expert_quant_cpu_moe_fmt;
 use crate::flash_next::moe_packs::{
@@ -13,7 +15,7 @@ use crate::flash_next::moe_packs::{
 use crate::flash_next::prefill::moe::resident_prefill_max_groups;
 use crate::flash_next::prep::budget::PREFILL_CHUNK_M;
 use crate::kernels::{moe_w3a16_down_accum, moe_w4a16_gate_up_swiglu};
-use crate::lm_head::{dispatch_moe_dn_grouped, dispatch_moe_gu_grouped, LinearWeight};
+use crate::lm_head::{dispatch_moe_dn_grouped, dispatch_moe_gu_grouped, LinearWeight, WeightQuant};
 use crate::EngineError;
 
 use super::state::{MlaLayerWeights, MlaMlpWeights, MlaMoeState};
@@ -47,18 +49,35 @@ pub(crate) fn run_mla_mlp_accum(
     m: usize,
 ) -> Result<(), EngineError> {
     let inter = mlp.gate.out_features;
-    mla_linear(catalog, list, &mlp.gate, d_x, d_gate, m, None, d_tmp)?;
-    mla_linear(catalog, list, &mlp.up, d_x, d_up, m, None, d_tmp)?;
-    MlaKernels::new(catalog).silu_mul_f16(
-        list,
-        d_gate,
-        d_up,
-        d_gate,
-        m as i32,
-        inter,
-        None,
-        &[],
-    )?;
+    if m <= 8 && mlp.gate.quant == WeightQuant::Q8G128 && mlp.up.quant == WeightQuant::Q8G128 {
+        W4a16Kernels::new(catalog).q8_g128_gate_up_silu_f16(
+            list,
+            d_x,
+            mlp.gate.w.addr,
+            mlp.gate.s.addr,
+            mlp.up.w.addr,
+            mlp.up.s.addr,
+            d_gate,
+            m as i32,
+            inter,
+            mlp.gate.in_features,
+            None,
+            &[],
+        )?;
+    } else {
+        mla_linear(catalog, list, &mlp.gate, d_x, d_gate, m, None, d_tmp)?;
+        mla_linear(catalog, list, &mlp.up, d_x, d_up, m, None, d_tmp)?;
+        MlaKernels::new(catalog).silu_mul_f16(
+            list,
+            d_gate,
+            d_up,
+            d_gate,
+            m as i32,
+            inter,
+            None,
+            &[],
+        )?;
+    }
     mla_linear(
         catalog,
         list,
@@ -288,7 +307,7 @@ pub(crate) fn run_mla_moe_m1(
 
     {
         let list = target.runtime.compute()?;
-        MlaKernels::new(&target.catalog).router_noaux_tc(
+        MlaKernels::new(&target.catalog).router_noaux_tc_m1(
             list,
             &MlaRouterArgs {
                 x: d_x,
@@ -306,6 +325,7 @@ pub(crate) fn run_mla_moe_m1(
                 norm_topk_prob: target.cfg.norm_topk_prob,
                 routed_scaling_factor: target.cfg.routed_scaling_factor,
             },
+            target.ws.d_proj_tmp.addr,
             None,
             &[],
         )?;

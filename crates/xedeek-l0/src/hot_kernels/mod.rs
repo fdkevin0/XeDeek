@@ -267,6 +267,9 @@ pub enum HotKernel {
         split_k_idx: usize,
     },
     Q8G128DpasPrefillSlm,
+    Q8G128GateUpSiluF16 {
+        split_k_idx: usize,
+    },
 
     GpuTopk64LogitsF16,
     GpuTopk64LogitsF32,
@@ -374,6 +377,8 @@ pub enum HotKernel {
     },
     MlaFlashPrefill,
     MlaRouterNoAuxTc,
+    MlaRouterLogitsM1,
+    MlaRouterSelectM1,
     MlaSiluMulF16,
     MlaDequantCKv,
     MlaUnabsorbedFlashPrefillSlab {
@@ -488,8 +493,9 @@ const OFF_Q8_LM_SLM: usize = OFF_Q8_LM_VERIFY + 14; // 2
 const OFF_Q8_G128_LINEAR: usize = OFF_Q8_LM_SLM + 2; // 4
 const OFF_Q8_G128_LINEAR_VERIFY: usize = OFF_Q8_G128_LINEAR + 4; // 28
 const OFF_Q8_G128_DPAS_PREFILL_SLM: usize = OFF_Q8_G128_LINEAR_VERIFY + 28; // 1
+const OFF_Q8_G128_GATE_UP_SILU: usize = OFF_Q8_G128_DPAS_PREFILL_SLM + 1; // 4
 
-const OFF_TOPK64_F16: usize = OFF_Q8_G128_DPAS_PREFILL_SLM + 1; // 1
+const OFF_TOPK64_F16: usize = OFF_Q8_G128_GATE_UP_SILU + 4; // 1
 const OFF_TOPK64_F32: usize = OFF_TOPK64_F16 + 1; // 1
 const OFF_DF2_KV_APP: usize = OFF_TOPK64_F32 + 1; // 1
 const OFF_DF2_RMS: usize = OFF_DF2_KV_APP + 1; // 3
@@ -534,7 +540,9 @@ const OFF_MLA_SPLIT_REDUCE: usize = OFF_MLA_ABSORBED_DEC + 2; // 1
 const OFF_MLA_EXPAND_V: usize = OFF_MLA_SPLIT_REDUCE + 1; // 2
 const OFF_MLA_FLASH_PREFILL: usize = OFF_MLA_EXPAND_V + 2; // 1
 const OFF_MLA_ROUTER_NOAUX: usize = OFF_MLA_FLASH_PREFILL + 1; // 1
-const OFF_MLA_SILU_MUL: usize = OFF_MLA_ROUTER_NOAUX + 1; // 1
+const OFF_MLA_ROUTER_LOGITS_M1: usize = OFF_MLA_ROUTER_NOAUX + 1; // 1
+const OFF_MLA_ROUTER_SELECT_M1: usize = OFF_MLA_ROUTER_LOGITS_M1 + 1; // 1
+const OFF_MLA_SILU_MUL: usize = OFF_MLA_ROUTER_SELECT_M1 + 1; // 1
 const OFF_MLA_DEQUANT_C_KV: usize = OFF_MLA_SILU_MUL + 1; // 1
 const OFF_MLA_UNABSORBED_PREFILL_SLAB: usize = OFF_MLA_DEQUANT_C_KV + 1; // 2
 
@@ -684,6 +692,7 @@ impl HotKernel {
                 OFF_Q8_G128_LINEAR_VERIFY + m_idx * 4 + split_k_idx
             }
             Self::Q8G128DpasPrefillSlm => OFF_Q8_G128_DPAS_PREFILL_SLM,
+            Self::Q8G128GateUpSiluF16 { split_k_idx } => OFF_Q8_G128_GATE_UP_SILU + split_k_idx,
 
             Self::GpuTopk64LogitsF16 => OFF_TOPK64_F16,
             Self::GpuTopk64LogitsF32 => OFF_TOPK64_F32,
@@ -750,6 +759,8 @@ impl HotKernel {
             Self::MlaExpandV { is_q8 } => OFF_MLA_EXPAND_V + is_q8 as usize,
             Self::MlaFlashPrefill => OFF_MLA_FLASH_PREFILL,
             Self::MlaRouterNoAuxTc => OFF_MLA_ROUTER_NOAUX,
+            Self::MlaRouterLogitsM1 => OFF_MLA_ROUTER_LOGITS_M1,
+            Self::MlaRouterSelectM1 => OFF_MLA_ROUTER_SELECT_M1,
             Self::MlaSiluMulF16 => OFF_MLA_SILU_MUL,
             Self::MlaDequantCKv => OFF_MLA_DEQUANT_C_KV,
             Self::MlaUnabsorbedFlashPrefillSlab { is_d128 } => {
@@ -1595,6 +1606,14 @@ fn resolve_hot_table_from_meta(
         KernelUnit::EmbedSample,
         &mut |k| is_esimd_sub(k, "launch_q8_g128_dpas_prefill_slmE"),
     );
+    for (split_k_idx, sk) in SK_Q8_LINEAR.into_iter().enumerate() {
+        let pg = format!("launch_q8_g128_gate_up_silu_f16_slmILi{sk}EE");
+        set(
+            HotKernel::Q8G128GateUpSiluF16 { split_k_idx },
+            KernelUnit::EmbedSample,
+            &mut |k| is_esimd_sub(k, &pg),
+        );
+    }
 
     // 7. Dflash2
     set(
@@ -1896,6 +1915,12 @@ fn resolve_hot_table_from_meta(
     });
     set(HotKernel::MlaRouterNoAuxTc, KernelUnit::Mla, &mut |k| {
         is_esimd_sub(k, "launch_mla_router_noaux_tcE")
+    });
+    set(HotKernel::MlaRouterLogitsM1, KernelUnit::Mla, &mut |k| {
+        is_esimd_sub(k, "launch_mla_router_logits_m1E")
+    });
+    set(HotKernel::MlaRouterSelectM1, KernelUnit::Mla, &mut |k| {
+        is_esimd_sub(k, "launch_mla_router_select_m1E")
     });
     set(HotKernel::MlaSiluMulF16, KernelUnit::Mla, &mut |k| {
         is_esimd_sub(k, "launch_mla_silu_mul_f16E")

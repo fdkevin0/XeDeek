@@ -180,6 +180,7 @@ fn hot_kernel_indices_are_bijective_and_resolve_parity() {
     }
     for split_k_idx in 0..SK_Q8_LINEAR.len() {
         mark(HotKernel::Q8G128LinearF16 { split_k_idx });
+        mark(HotKernel::Q8G128GateUpSiluF16 { split_k_idx });
         for m_idx in 0..7 {
             mark(HotKernel::Q8G128LinearF16Verify { m_idx, split_k_idx });
         }
@@ -268,6 +269,8 @@ fn hot_kernel_indices_are_bijective_and_resolve_parity() {
     mark(HotKernel::MlaExpandV { is_q8: true });
     mark(HotKernel::MlaFlashPrefill);
     mark(HotKernel::MlaRouterNoAuxTc);
+    mark(HotKernel::MlaRouterLogitsM1);
+    mark(HotKernel::MlaRouterSelectM1);
     mark(HotKernel::MlaSiluMulF16);
     mark(HotKernel::MlaDequantCKv);
     mark(HotKernel::MlaUnabsorbedFlashPrefillSlab { is_d128: false });
