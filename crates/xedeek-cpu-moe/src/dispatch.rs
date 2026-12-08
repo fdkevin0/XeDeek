@@ -1,10 +1,20 @@
 //! Weight-format dispatchers for gate/up and down CPU MoE kernels.
-//!
-//! ISA selection (`Avx512` / `Avx2` / `Scalar`) lives once inside the format
-//! modules (`w3a16_avx512` and `w4a16_avx512`) so both `dispatch` and
-//! `doctor_probe` share a single authoritative dispatch path.
 
+use crate::kernel_skeleton::{
+    eval_dn_batch, eval_dn_m1, eval_gu_batch_slices, eval_gu_m1, TileRange, TileWeights,
+};
 use crate::types::{CpuMoeIsa, MoeWeightFormat};
+use crate::w3a16_avx512::W3A16Kernel;
+use crate::w4a16_avx512::W4A16Kernel;
+
+macro_rules! by_fmt {
+    ($fmt:expr, $f:ident, $($arg:expr),+) => {
+        match $fmt {
+            MoeWeightFormat::W3A16G64 => $f::<W3A16Kernel>($($arg),+),
+            MoeWeightFormat::W4A16G128 => $f::<W4A16Kernel>($($arg),+),
+        }
+    };
+}
 
 pub(crate) fn run_gu(
     isa: CpuMoeIsa,
@@ -18,14 +28,15 @@ pub(crate) fn run_gu(
     te: usize,
     hidden: usize,
 ) {
-    match fmt {
-        MoeWeightFormat::W3A16G64 => {
-            crate::w3a16_avx512::moe_gate_up_swiglu_w3a16(isa, x, xb, qw, sc, mid, tb, te, hidden);
-        }
-        MoeWeightFormat::W4A16G128 => {
-            crate::w4a16_avx512::moe_gate_up_swiglu_w4a16(isa, x, xb, qw, sc, mid, tb, te, hidden);
-        }
-    }
+    let (w, r) = (
+        TileWeights { qw, sc },
+        TileRange {
+            begin: tb,
+            end: te,
+            k: hidden,
+        },
+    );
+    by_fmt!(fmt, eval_gu_m1, isa, x, xb, w, mid, r);
 }
 
 pub(crate) fn run_gu_batch_slices(
@@ -40,18 +51,15 @@ pub(crate) fn run_gu_batch_slices(
     te: usize,
     hidden: usize,
 ) {
-    match fmt {
-        MoeWeightFormat::W3A16G64 => {
-            crate::w3a16_avx512::moe_gate_up_swiglu_batch_w3a16_slices(
-                isa, x, xb, qw, sc, mid_slices, tb, te, hidden,
-            );
-        }
-        MoeWeightFormat::W4A16G128 => {
-            crate::w4a16_avx512::moe_gate_up_swiglu_batch_w4a16_slices(
-                isa, x, xb, qw, sc, mid_slices, tb, te, hidden,
-            );
-        }
-    }
+    let (w, r) = (
+        TileWeights { qw, sc },
+        TileRange {
+            begin: tb,
+            end: te,
+            k: hidden,
+        },
+    );
+    by_fmt!(fmt, eval_gu_batch_slices, isa, x, xb, w, mid_slices, r);
 }
 
 pub(crate) fn run_dn(
@@ -68,14 +76,15 @@ pub(crate) fn run_dn(
     te: usize,
     inter: usize,
 ) {
-    match fmt {
-        MoeWeightFormat::W3A16G64 => {
-            crate::w3a16_avx512::moe_down_w3a16(isa, m, mb, qw, sc, y, rw, acc, tb, te, inter);
-        }
-        MoeWeightFormat::W4A16G128 => {
-            crate::w4a16_avx512::moe_down_w4a16(isa, m, mb, qw, sc, y, rw, acc, tb, te, inter);
-        }
-    }
+    let (w, r) = (
+        TileWeights { qw, sc },
+        TileRange {
+            begin: tb,
+            end: te,
+            k: inter,
+        },
+    );
+    by_fmt!(fmt, eval_dn_m1, isa, m, mb, w, y, rw, acc, r);
 }
 
 pub(crate) fn run_dn_batch(
@@ -93,16 +102,13 @@ pub(crate) fn run_dn_batch(
     te: usize,
     inter: usize,
 ) {
-    match fmt {
-        MoeWeightFormat::W3A16G64 => {
-            crate::w3a16_avx512::moe_down_batch_w3a16(
-                isa, m, mb, toks, rws, qw, sc, y, h, tb, te, inter,
-            );
-        }
-        MoeWeightFormat::W4A16G128 => {
-            crate::w4a16_avx512::moe_down_batch_w4a16(
-                isa, m, mb, toks, rws, qw, sc, y, h, tb, te, inter,
-            );
-        }
-    }
+    let (w, r) = (
+        TileWeights { qw, sc },
+        TileRange {
+            begin: tb,
+            end: te,
+            k: inter,
+        },
+    );
+    by_fmt!(fmt, eval_dn_batch, isa, m, mb, toks, rws, w, y, h, r);
 }

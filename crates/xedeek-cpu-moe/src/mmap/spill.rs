@@ -79,12 +79,7 @@ impl TempFileMmapWriter {
             return Ok(TempFileMmap { mmap: None });
         };
         let ro_map = mut_map.make_read_only()?;
-        if let Err(err) = ro_map.advise(Advice::Random) {
-            let code = err.raw_os_error();
-            if code != Some(libc::EINVAL) && code != Some(libc::ENOSYS) {
-                return Err(err.into());
-            }
-        }
+        super::direct_io::advise_ignore_unsupported(&ro_map, Advice::Random)?;
         // Dropping `self._file` closes the fd while the live `Mmap` VMA keeps the unlinked inode
         // alive until `TempFileMmap` is dropped (`munmap`).
         Ok(TempFileMmap { mmap: Some(ro_map) })

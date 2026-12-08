@@ -271,24 +271,20 @@ pub fn resolve_cpu_moe_isa_for(fmt: MoeWeightFormat) -> CpuMoeIsa {
 fn parse_env_isa_override() -> Option<CpuMoeIsa> {
     let env_val = std::env::var("XEDEEK_CPU_ISA").ok()?;
     let trimmed = env_val.trim();
-    if trimmed.eq_ignore_ascii_case("scalar") {
-        return Some(CpuMoeIsa::Scalar);
-    }
-    if trimmed.eq_ignore_ascii_case("avx2") {
-        return Some(resolve_isa_choice(
-            CpuIsaChoice::Avx2,
-            cpu_supports_avx512_moe(),
-            cpu_supports_avx2_moe(),
-        ));
-    }
-    if trimmed.eq_ignore_ascii_case("avx512") {
-        return Some(resolve_isa_choice(
-            CpuIsaChoice::Avx512,
-            cpu_supports_avx512_moe(),
-            cpu_supports_avx2_moe(),
-        ));
-    }
-    None
+    let choice = if trimmed.eq_ignore_ascii_case("scalar") {
+        CpuIsaChoice::Scalar
+    } else if trimmed.eq_ignore_ascii_case("avx2") {
+        CpuIsaChoice::Avx2
+    } else if trimmed.eq_ignore_ascii_case("avx512") {
+        CpuIsaChoice::Avx512
+    } else {
+        return None;
+    };
+    Some(resolve_isa_choice(
+        choice,
+        cpu_supports_avx512_moe(),
+        cpu_supports_avx2_moe(),
+    ))
 }
 
 /// Non-owning borrowed view of one MoE expert's quantized weights in DDR5 RAM.

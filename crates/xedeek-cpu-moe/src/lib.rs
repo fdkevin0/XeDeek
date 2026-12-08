@@ -16,14 +16,13 @@ pub mod doctor_probe;
 pub mod engine;
 pub mod error;
 mod grouped;
+mod kernel_skeleton;
 pub mod mmap;
 mod scratch;
 pub mod simd_util;
 pub mod spin_pool;
 pub mod types;
-mod w3a16_avx2;
 pub mod w3a16_avx512;
-mod w4a16_avx2;
 pub mod w4a16_avx512;
 
 pub use doctor_probe::{

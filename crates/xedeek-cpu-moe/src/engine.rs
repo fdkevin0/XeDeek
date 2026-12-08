@@ -11,7 +11,7 @@ use crate::grouped::{
 };
 use crate::mmap::InferenceActiveGuard;
 use crate::scratch::{
-    ensure_expert_rem, ensure_zeroed, validate_common, ScratchBuffers, SyncMutPtr,
+    ensure_expert_rem, ensure_zeroed, validate_common, OutBuf, ScratchBuffers, SyncMutPtr,
 };
 use crate::simd_util::{convert_f32_to_f16, prepare_x_bias_from_f32, prepare_x_f32};
 use crate::spin_pool::SpinPool;
@@ -57,18 +57,7 @@ impl CpuMoeEngine {
 
     /// Fallible constructor creating an engine with `num_threads` threads (`0` = detected physical cores).
     pub fn try_new(num_threads: usize) -> Result<Self, CpuMoeError> {
-        let pool = SpinPool::try_new(num_threads)?;
-        let actual_threads = pool.num_threads();
-        let cpu0 = pool.primary_cpu();
-        Ok(Self {
-            state: Mutex::new(EngineState {
-                pool,
-                scratch: ScratchBuffers::default(),
-            }),
-            num_threads: actual_threads,
-            cpu0,
-            isa_override: None,
-        })
+        Self::try_new_inner(num_threads, None)
     }
 
     /// Creates an engine pinned to an explicit SIMD ISA backend (useful for deterministic parity tests).
@@ -87,6 +76,13 @@ impl CpuMoeEngine {
     ///
     /// Unsupported ISAs are safely clamped to the highest ISA supported by the host CPU.
     pub fn try_with_isa(num_threads: usize, isa: CpuMoeIsa) -> Result<Self, CpuMoeError> {
+        Self::try_new_inner(num_threads, Some(isa.clamp_to_supported()))
+    }
+
+    fn try_new_inner(
+        num_threads: usize,
+        isa_override: Option<CpuMoeIsa>,
+    ) -> Result<Self, CpuMoeError> {
         let pool = SpinPool::try_new(num_threads)?;
         let actual_threads = pool.num_threads();
         let cpu0 = pool.primary_cpu();
@@ -97,7 +93,7 @@ impl CpuMoeEngine {
             }),
             num_threads: actual_threads,
             cpu0,
-            isa_override: Some(isa.clamp_to_supported()),
+            isa_override,
         })
     }
 
@@ -139,27 +135,7 @@ impl CpuMoeEngine {
         inter: usize,
         y_out_f32: &mut [f32],
     ) -> Result<(), CpuMoeError> {
-        if y_out_f32.len() < hidden {
-            return Err(CpuMoeError::BufferLengthMismatch {
-                what: "y_out_f32",
-                expected: hidden,
-                actual: y_out_f32.len(),
-            });
-        }
-        if experts.is_empty() {
-            y_out_f32[..hidden].fill(0.0);
-            return Ok(());
-        }
-        validate_m1(gu_fmt, dn_fmt, x_f16, experts, route_weights, hidden, inter)?;
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let EngineState { pool, scratch } = &mut *st;
-        let gu_isa = self.active_isa_for(gu_fmt);
-        let dn_isa = self.active_isa_for(dn_fmt);
-        Self::eval_m1_inner(
-            pool,
-            scratch,
-            gu_isa,
-            dn_isa,
+        self.eval_m1_checked(
             gu_fmt,
             dn_fmt,
             x_f16,
@@ -167,9 +143,8 @@ impl CpuMoeEngine {
             route_weights,
             hidden,
             inter,
-            y_out_f32,
-        );
-        Ok(())
+            OutBuf::F32(y_out_f32),
+        )
     }
 
     /// Evaluates `M=1` cold experts and converts output to IEEE-754 FP16 bits.
@@ -184,29 +159,7 @@ impl CpuMoeEngine {
         inter: usize,
         y_out_f16: &mut [u16],
     ) -> Result<(), CpuMoeError> {
-        if y_out_f16.len() < hidden {
-            return Err(CpuMoeError::BufferLengthMismatch {
-                what: "y_out_f16",
-                expected: hidden,
-                actual: y_out_f16.len(),
-            });
-        }
-        if experts.is_empty() {
-            y_out_f16[..hidden].fill(0);
-            return Ok(());
-        }
-        validate_m1(gu_fmt, dn_fmt, x_f16, experts, route_weights, hidden, inter)?;
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let EngineState { pool, scratch: sc } = &mut *st;
-        ensure_zeroed(&mut sc.y_f32, hidden);
-        let mut y_tmp = std::mem::take(&mut sc.y_f32);
-        let gu_isa = self.active_isa_for(gu_fmt);
-        let dn_isa = self.active_isa_for(dn_fmt);
-        Self::eval_m1_inner(
-            pool,
-            sc,
-            gu_isa,
-            dn_isa,
+        self.eval_m1_checked(
             gu_fmt,
             dn_fmt,
             x_f16,
@@ -214,10 +167,66 @@ impl CpuMoeEngine {
             route_weights,
             hidden,
             inter,
-            &mut y_tmp[..hidden],
-        );
-        convert_f32_to_f16(&y_tmp[..hidden], &mut y_out_f16[..hidden]);
-        sc.y_f32 = y_tmp;
+            OutBuf::F16(y_out_f16),
+        )
+    }
+
+    fn eval_m1_checked(
+        &self,
+        gu_fmt: MoeWeightFormat,
+        dn_fmt: MoeWeightFormat,
+        x_f16: &[u16],
+        experts: &[CpuExpertView<'_>],
+        route_weights: &[f32],
+        hidden: usize,
+        inter: usize,
+        mut out: OutBuf<'_>,
+    ) -> Result<(), CpuMoeError> {
+        out.check_len(hidden)?;
+        if experts.is_empty() {
+            out.fill_zero(hidden);
+            return Ok(());
+        }
+        validate_m1(gu_fmt, dn_fmt, x_f16, experts, route_weights, hidden, inter)?;
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let EngineState { pool, scratch: sc } = &mut *st;
+        let (gu_isa, dn_isa) = (self.active_isa_for(gu_fmt), self.active_isa_for(dn_fmt));
+        match out {
+            OutBuf::F32(y32) => Self::eval_m1_inner(
+                pool,
+                sc,
+                gu_isa,
+                dn_isa,
+                gu_fmt,
+                dn_fmt,
+                x_f16,
+                experts,
+                route_weights,
+                hidden,
+                inter,
+                y32,
+            ),
+            OutBuf::F16(y16) => {
+                ensure_zeroed(&mut sc.y_f32, hidden);
+                let mut y_tmp = std::mem::take(&mut sc.y_f32);
+                Self::eval_m1_inner(
+                    pool,
+                    sc,
+                    gu_isa,
+                    dn_isa,
+                    gu_fmt,
+                    dn_fmt,
+                    x_f16,
+                    experts,
+                    route_weights,
+                    hidden,
+                    inter,
+                    &mut y_tmp[..hidden],
+                );
+                convert_f32_to_f16(&y_tmp[..hidden], &mut y16[..hidden]);
+                sc.y_f32 = y_tmp;
+            }
+        }
         Ok(())
     }
 
@@ -369,33 +378,7 @@ impl CpuMoeEngine {
         inter: usize,
         y_out_f32: &mut [f32],
     ) -> Result<(), CpuMoeError> {
-        if num_tokens == 0 {
-            return Ok(());
-        }
-        if num_tokens > 8 {
-            return Err(CpuMoeError::InvalidArgument(
-                "eval_cold_experts_batch supports num_tokens <= 8",
-            ));
-        }
-        let total = num_tokens
-            .checked_mul(hidden)
-            .ok_or(CpuMoeError::InvalidArgument("num_tokens * hidden overflow"))?;
-        if y_out_f32.len() < total {
-            return Err(CpuMoeError::BufferLengthMismatch {
-                what: "y_out_f32",
-                expected: total,
-                actual: y_out_f32.len(),
-            });
-        }
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let EngineState { pool, scratch } = &mut *st;
-        let gu_isa = self.active_isa_for(gu_fmt);
-        let dn_isa = self.active_isa_for(dn_fmt);
-        eval_grouped_core(
-            pool,
-            scratch,
-            gu_isa,
-            dn_isa,
+        self.eval_grouped_checked(
             gu_fmt,
             dn_fmt,
             x_f16,
@@ -403,8 +386,7 @@ impl CpuMoeEngine {
             GroupList::Batch(groups),
             hidden,
             inter,
-            Some(y_out_f32),
-            None,
+            OutBuf::F32(y_out_f32),
         )
     }
 
@@ -420,33 +402,7 @@ impl CpuMoeEngine {
         inter: usize,
         y_out_f16: &mut [u16],
     ) -> Result<(), CpuMoeError> {
-        if num_tokens == 0 {
-            return Ok(());
-        }
-        if num_tokens > 8 {
-            return Err(CpuMoeError::InvalidArgument(
-                "eval_cold_experts_batch supports num_tokens <= 8",
-            ));
-        }
-        let total = num_tokens
-            .checked_mul(hidden)
-            .ok_or(CpuMoeError::InvalidArgument("num_tokens * hidden overflow"))?;
-        if y_out_f16.len() < total {
-            return Err(CpuMoeError::BufferLengthMismatch {
-                what: "y_out_f16",
-                expected: total,
-                actual: y_out_f16.len(),
-            });
-        }
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let EngineState { pool, scratch } = &mut *st;
-        let gu_isa = self.active_isa_for(gu_fmt);
-        let dn_isa = self.active_isa_for(dn_fmt);
-        eval_grouped_core(
-            pool,
-            scratch,
-            gu_isa,
-            dn_isa,
+        self.eval_grouped_checked(
             gu_fmt,
             dn_fmt,
             x_f16,
@@ -454,8 +410,7 @@ impl CpuMoeEngine {
             GroupList::Batch(groups),
             hidden,
             inter,
-            None,
-            Some(y_out_f16),
+            OutBuf::F16(y_out_f16),
         )
     }
 
@@ -471,28 +426,7 @@ impl CpuMoeEngine {
         inter: usize,
         y_out_f32: &mut [f32],
     ) -> Result<(), CpuMoeError> {
-        if num_tokens == 0 {
-            return Ok(());
-        }
-        let total = num_tokens
-            .checked_mul(hidden)
-            .ok_or(CpuMoeError::InvalidArgument("num_tokens * hidden overflow"))?;
-        if y_out_f32.len() < total {
-            return Err(CpuMoeError::BufferLengthMismatch {
-                what: "y_out_f32",
-                expected: total,
-                actual: y_out_f32.len(),
-            });
-        }
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let EngineState { pool, scratch } = &mut *st;
-        let gu_isa = self.active_isa_for(gu_fmt);
-        let dn_isa = self.active_isa_for(dn_fmt);
-        eval_grouped_core(
-            pool,
-            scratch,
-            gu_isa,
-            dn_isa,
+        self.eval_grouped_checked(
             gu_fmt,
             dn_fmt,
             x_f16,
@@ -500,8 +434,7 @@ impl CpuMoeEngine {
             GroupList::Prefill(groups),
             hidden,
             inter,
-            Some(y_out_f32),
-            None,
+            OutBuf::F32(y_out_f32),
         )
     }
 
@@ -517,28 +450,7 @@ impl CpuMoeEngine {
         inter: usize,
         y_out_f16: &mut [u16],
     ) -> Result<(), CpuMoeError> {
-        if num_tokens == 0 {
-            return Ok(());
-        }
-        let total = num_tokens
-            .checked_mul(hidden)
-            .ok_or(CpuMoeError::InvalidArgument("num_tokens * hidden overflow"))?;
-        if y_out_f16.len() < total {
-            return Err(CpuMoeError::BufferLengthMismatch {
-                what: "y_out_f16",
-                expected: total,
-                actual: y_out_f16.len(),
-            });
-        }
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let EngineState { pool, scratch } = &mut *st;
-        let gu_isa = self.active_isa_for(gu_fmt);
-        let dn_isa = self.active_isa_for(dn_fmt);
-        eval_grouped_core(
-            pool,
-            scratch,
-            gu_isa,
-            dn_isa,
+        self.eval_grouped_checked(
             gu_fmt,
             dn_fmt,
             x_f16,
@@ -546,8 +458,48 @@ impl CpuMoeEngine {
             GroupList::Prefill(groups),
             hidden,
             inter,
-            None,
-            Some(y_out_f16),
+            OutBuf::F16(y_out_f16),
+        )
+    }
+
+    fn eval_grouped_checked(
+        &self,
+        gu_fmt: MoeWeightFormat,
+        dn_fmt: MoeWeightFormat,
+        x_f16: &[u16],
+        num_tokens: usize,
+        groups: GroupList<'_>,
+        hidden: usize,
+        inter: usize,
+        out: OutBuf<'_>,
+    ) -> Result<(), CpuMoeError> {
+        if num_tokens == 0 {
+            return Ok(());
+        }
+        if matches!(groups, GroupList::Batch(_)) && num_tokens > 8 {
+            return Err(CpuMoeError::InvalidArgument(
+                "eval_cold_experts_batch supports num_tokens <= 8",
+            ));
+        }
+        let total = num_tokens
+            .checked_mul(hidden)
+            .ok_or(CpuMoeError::InvalidArgument("num_tokens * hidden overflow"))?;
+        out.check_len(total)?;
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let EngineState { pool, scratch } = &mut *st;
+        eval_grouped_core(
+            pool,
+            scratch,
+            self.active_isa_for(gu_fmt),
+            self.active_isa_for(dn_fmt),
+            gu_fmt,
+            dn_fmt,
+            x_f16,
+            num_tokens,
+            groups,
+            hidden,
+            inter,
+            out,
         )
     }
 

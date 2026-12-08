@@ -1,11 +1,5 @@
 //! Permanent CPU & Instruction-Set (AVX-512 / AVX2 / SpinPool) LLM Operator Benchmark Suite.
 //!
-//! Measures:
-//! 1. Host CPU & topology fingerprint (model, SIMD ISA flags, visible cores, L3/CCD count).
-//! 2. Host memory read roofline & CCD thread scaling across `SpinPool` (`>= 256 MiB` cold-L3).
-//! 3. Cold-MoE dequant-GEMV operators (`M=1`, `>= 256 MiB` weight rotation) across AVX-512 & AVX2.
-//! 4. PLE `ReadOnlyMmap` random small-row lookup latency under `MADV_NOHUGEPAGE + MADV_RANDOM`.
-//!
 //! Usage:
 //! ```bash
 //! CARGO_TARGET_DIR=/tmp/xedeek-cpu-bench-target RUSTFLAGS="-Ctarget-cpu=x86-64-v3" \
@@ -37,58 +31,41 @@ struct CliArgs {
     verify: bool,
 }
 
-fn parse_args() -> Result<CliArgs, String> {
-    let mut json = false;
-    let mut filter = None;
-    let mut threads = None;
-    let mut iters = 40usize;
-    let mut warmup = 6usize;
-    let mut verify = true;
+fn parse_pos_usize(flag: &str, val: Option<String>) -> Result<usize, String> {
+    let raw = val.ok_or_else(|| format!("{flag} requires a value"))?;
+    let n = raw
+        .parse::<usize>()
+        .map_err(|e| format!("invalid {flag} '{raw}': {e}"))?;
+    if n == 0 {
+        return Err(format!("{flag} must be > 0"));
+    }
+    Ok(n)
+}
 
+fn parse_args() -> Result<CliArgs, String> {
+    let (mut json, mut filter, mut threads, mut iters, mut warmup, mut verify) =
+        (false, None, None, 40usize, 6usize, true);
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--json" => json = true,
             "--no-verify" => verify = false,
-            "--filter" => {
-                let val = args.next().ok_or("--filter requires a value")?;
-                filter = Some(val);
-            }
-            "--threads" => {
-                let val = args.next().ok_or("--threads requires a value")?;
-                let parsed = val
-                    .parse::<usize>()
-                    .map_err(|e| format!("invalid --threads '{val}': {e}"))?;
-                if parsed == 0 {
-                    return Err("--threads must be > 0".into());
-                }
-                threads = Some(parsed);
-            }
-            "--iters" => {
-                let val = args.next().ok_or("--iters requires a value")?;
-                iters = val
-                    .parse::<usize>()
-                    .map_err(|e| format!("invalid --iters '{val}': {e}"))?;
-                if iters == 0 {
-                    return Err("--iters must be > 0".into());
-                }
-            }
+            "--filter" => filter = Some(args.next().ok_or("--filter requires a value")?),
+            "--threads" => threads = Some(parse_pos_usize("--threads", args.next())?),
+            "--iters" => iters = parse_pos_usize("--iters", args.next())?,
             "--warmup" => {
-                let val = args.next().ok_or("--warmup requires a value")?;
-                warmup = val
+                let raw = args.next().ok_or("--warmup requires a value")?;
+                warmup = raw
                     .parse::<usize>()
-                    .map_err(|e| format!("invalid --warmup '{val}': {e}"))?;
+                    .map_err(|e| format!("invalid --warmup '{raw}': {e}"))?;
             }
             "--help" | "-h" => {
-                eprintln!(
-                    "Usage: cpu_op_bench [--json] [--no-verify] [--filter <substr>] [--threads <N>] [--iters <N>] [--warmup <N>]"
-                );
+                eprintln!("Usage: cpu_op_bench [--json] [--no-verify] [--filter <substr>] [--threads <N>] [--iters <N>] [--warmup <N>]");
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-
     Ok(CliArgs {
         json,
         filter,
@@ -111,36 +88,31 @@ fn format_correctness_cell(c: Option<&CpuOpCorrectnessResult>) -> String {
 }
 
 fn format_correctness_json(c: Option<&CpuOpCorrectnessResult>) -> String {
-    match c {
-        None => "null".into(),
-        Some(r) => {
-            let max_diff = if r.max_abs_diff.is_finite() {
-                format!("{:.6e}", r.max_abs_diff)
-            } else {
-                "null".into()
-            };
-            let cos_sim = if r.cos_sim.is_finite() {
-                format!("{:.6}", r.cos_sim)
-            } else {
-                "null".into()
-            };
-            let note = match r.note.as_deref() {
-                Some(n) => format!("{n:?}"),
-                None => "null".into(),
-            };
-            format!(
-                "{{\"passed\": {}, \"nan_count\": {}, \"max_abs_diff\": {max_diff}, \"cos_sim\": {cos_sim}, \"note\": {note}}}",
-                r.passed, r.nan_count
-            )
-        }
-    }
+    let Some(r) = c else {
+        return "null".into();
+    };
+    let max_diff = if r.max_abs_diff.is_finite() {
+        format!("{:.6e}", r.max_abs_diff)
+    } else {
+        "null".into()
+    };
+    let cos_sim = if r.cos_sim.is_finite() {
+        format!("{:.6}", r.cos_sim)
+    } else {
+        "null".into()
+    };
+    let note = r
+        .note
+        .as_deref()
+        .map_or_else(|| "null".into(), |n| format!("{n:?}"));
+    format!(
+        "{{\"passed\": {}, \"nan_count\": {}, \"max_abs_diff\": {max_diff}, \"cos_sim\": {cos_sim}, \"note\": {note}}}",
+        r.passed, r.nan_count
+    )
 }
 
 fn should_run(filter: Option<&str>, name: &str) -> bool {
-    match filter {
-        None => true,
-        Some(f) => name.contains(f),
-    }
+    filter.is_none_or(|f| name.contains(f))
 }
 
 fn print_json(
@@ -151,19 +123,14 @@ fn print_json(
     ple_result: Option<&PleMmapBenchSample>,
     cli: &CliArgs,
 ) {
+    let f = &fp.isa_flags;
     println!("{{");
     println!("  \"cpu\": {{");
     println!("    \"model\": {:?},", fp.model);
     println!("    \"isa_active\": {:?},", fp.active_isa.name());
     println!(
         "    \"isa_flags\": {{\"avx512f\": {}, \"avx512bw\": {}, \"avx512vl\": {}, \"avx512vnni\": {}, \"avx2\": {}, \"fma\": {}, \"f16c\": {}}},",
-        fp.isa_flags.avx512f,
-        fp.isa_flags.avx512bw,
-        fp.isa_flags.avx512vl,
-        fp.isa_flags.avx512vnni,
-        fp.isa_flags.avx2,
-        fp.isa_flags.fma,
-        fp.isa_flags.f16c,
+        f.avx512f, f.avx512bw, f.avx512vl, f.avx512vnni, f.avx2, f.fma, f.f16c,
     );
     println!(
         "    \"visible_logical_cores\": {},",
@@ -175,9 +142,10 @@ fn print_json(
     println!("    \"spin_pool_threads\": {}", fp.spin_pool_threads);
     println!("  }},");
     println!("  \"host_ram_ceiling_gb_s\": {host_ram_ceiling_gb_s:.2},");
-    println!("  \"iters\": {},", cli.iters);
-    println!("  \"warmup\": {},", cli.warmup);
-    println!("  \"verify\": {},", cli.verify);
+    println!(
+        "  \"iters\": {},\n  \"warmup\": {},\n  \"verify\": {},",
+        cli.iters, cli.warmup, cli.verify
+    );
     println!("  \"thread_scaling\": [");
     for (idx, r) in thread_scaling.iter().enumerate() {
         let comma = if idx + 1 < thread_scaling.len() {
@@ -187,50 +155,27 @@ fn print_json(
         };
         println!(
             "    {{\"threads\": {}, \"pool_mib\": {:.1}, \"median_us\": {:.3}, \"min_us\": {:.3}, \"p90_us\": {:.3}, \"achieved_gb_s\": {:.2}, \"pct_of_peak\": {:.1}}}{comma}",
-            r.threads,
-            r.pool_mib,
-            r.median_us,
-            r.min_us,
-            r.p90_us,
-            r.achieved_gb_s,
-            r.pct_of_peak,
+            r.threads, r.pool_mib, r.median_us, r.min_us, r.p90_us, r.achieved_gb_s, r.pct_of_peak,
         );
     }
-    println!("  ],");
-    println!("  \"results\": [");
+    println!("  ],\n  \"results\": [");
     for (idx, r) in op_results.iter().enumerate() {
         let comma = if idx + 1 < op_results.len() { "," } else { "" };
         let corr_json = format_correctness_json(r.correctness.as_ref());
         println!(
             "    {{\"op\": {:?}, \"isa\": {:?}, \"threads\": {}, \"num_slots\": {}, \"pool_mib\": {:.1}, \"median_us\": {:.3}, \"min_us\": {:.3}, \"p90_us\": {:.3}, \"bytes_per_op\": {}, \"achieved_gb_s\": {:.2}, \"pct_of_host_ram_ceiling\": {:.1}, \"correctness\": {corr_json}}}{comma}",
-            r.op,
-            r.isa.name(),
-            r.threads,
-            r.num_slots,
-            r.pool_mib,
-            r.median_us,
-            r.min_us,
-            r.p90_us,
-            r.bytes_per_op,
-            r.achieved_gb_s,
-            r.pct_of_host_ram_ceiling,
+            r.op, r.isa.name(), r.threads, r.num_slots, r.pool_mib, r.median_us, r.min_us,
+            r.p90_us, r.bytes_per_op, r.achieved_gb_s, r.pct_of_host_ram_ceiling,
         );
     }
     println!("  ],");
-    if let Some(ple) = ple_result {
-        println!(
+    match ple_result {
+        Some(ple) => println!(
             "  \"ple_mmap_lookup\": {{\"op\": {:?}, \"file_mib\": {:.1}, \"row_bytes\": {}, \"lookups_per_batch\": {}, \"ns_per_lookup\": {:.2}, \"min_ns_per_lookup\": {:.2}, \"p90_ns_per_lookup\": {:.2}, \"achieved_gb_s\": {:.2}}}",
-            ple.op,
-            ple.file_mib,
-            ple.row_bytes,
-            ple.lookups_per_batch,
-            ple.ns_per_lookup,
-            ple.min_ns_per_lookup,
-            ple.p90_ns_per_lookup,
-            ple.achieved_gb_s,
-        );
-    } else {
-        println!("  \"ple_mmap_lookup\": null");
+            ple.op, ple.file_mib, ple.row_bytes, ple.lookups_per_batch, ple.ns_per_lookup,
+            ple.min_ns_per_lookup, ple.p90_ns_per_lookup, ple.achieved_gb_s,
+        ),
+        None => println!("  \"ple_mmap_lookup\": null"),
     }
     println!("}}");
 }
@@ -253,11 +198,7 @@ fn print_table(
     );
     println!(
         "  Topology       : {} physical cores / {} visible logical cores, {} L3/CCD domain(s) (L3: {}), SpinPool={}T",
-        fp.physical_cores,
-        fp.visible_logical_cores,
-        fp.l3_domains,
-        fp.l3_size,
-        fp.spin_pool_threads
+        fp.physical_cores, fp.visible_logical_cores, fp.l3_domains, fp.l3_size, fp.spin_pool_threads
     );
     println!(
         "  Host RAM Roof  : {:.2} GB/s (cold-L3 >= {:.0} MiB, iters={}, warmup={})",
@@ -266,15 +207,18 @@ fn print_table(
         cli.iters,
         cli.warmup
     );
-
     if show_scaling && !thread_scaling.is_empty() {
-        println!();
-        println!("Host Memory Read Roofline & CCD Thread Scaling (SpinPool sequential read):");
+        println!("\nHost Memory Read Roofline & CCD Thread Scaling (SpinPool sequential read):");
         println!(
-            "{:<10} {:>9} {:>10} {:>10} {:>10} {:>8}",
-            "threads", "pool_mib", "med_us", "min_us", "GB/s", "%peak"
+            "{:<10} {:>9} {:>10} {:>10} {:>10} {:>8}\n{}",
+            "threads",
+            "pool_mib",
+            "med_us",
+            "min_us",
+            "GB/s",
+            "%peak",
+            "-".repeat(62)
         );
-        println!("{}", "-".repeat(62));
         for r in thread_scaling {
             println!(
                 "{:<10} {:>9.1} {:>10.1} {:>10.1} {:>10.2} {:>7.1}%",
@@ -282,17 +226,20 @@ fn print_table(
             );
         }
     }
-
     if !op_results.is_empty() {
-        println!();
-        println!("Cold-MoE Dequant-GEMV Operators (M=1, Cold-L3 >= 256 MiB rotation):");
+        println!("\nCold-MoE Dequant-GEMV Operators (M=1, Cold-L3 >= 256 MiB rotation):");
         println!(
-            "{:<42} {:<8} {:>7} {:>9} {:>10} {:>13} {:>8}  verify",
-            "op", "isa", "threads", "us/op", "bytes/op", "achieved_gb_s", "%RAM"
+            "{:<42} {:<8} {:>7} {:>9} {:>10} {:>13} {:>8}  verify\n{}",
+            "op",
+            "isa",
+            "threads",
+            "us/op",
+            "bytes/op",
+            "achieved_gb_s",
+            "%RAM",
+            "-".repeat(117)
         );
-        println!("{}", "-".repeat(117));
         for r in op_results {
-            let verify_col = format_correctness_cell(r.correctness.as_ref());
             println!(
                 "{:<42} {:<8} {:>7} {:>9.2} {:>10} {:>13.2} {:>7.1}%  {}",
                 r.op,
@@ -302,22 +249,22 @@ fn print_table(
                 r.bytes_per_op,
                 r.achieved_gb_s,
                 r.pct_of_host_ram_ceiling,
-                verify_col,
+                format_correctness_cell(r.correctness.as_ref()),
             );
         }
     }
-
     if let Some(ple) = ple_result {
-        println!();
+        println!("\nPLE ReadOnlyMmap Random-Row Lookup (MADV_NOHUGEPAGE + MADV_RANDOM, {:.0} MiB file, {} B row):", ple.file_mib, ple.row_bytes);
         println!(
-            "PLE ReadOnlyMmap Random-Row Lookup (MADV_NOHUGEPAGE + MADV_RANDOM, {:.0} MiB file, {} B row):",
-            ple.file_mib, ple.row_bytes
+            "{:<26} {:>10} {:>10} {:>10} {:>10} {:>10}\n{}",
+            "op",
+            "row_bytes",
+            "ns/lookup",
+            "min_ns",
+            "p90_ns",
+            "GB/s",
+            "-".repeat(82)
         );
-        println!(
-            "{:<26} {:>10} {:>10} {:>10} {:>10} {:>10}",
-            "op", "row_bytes", "ns/lookup", "min_ns", "p90_ns", "GB/s"
-        );
-        println!("{}", "-".repeat(82));
         println!(
             "{:<26} {:>10} {:>10.2} {:>10.2} {:>10.2} {:>10.2}",
             ple.op,
@@ -335,7 +282,6 @@ fn run(cli: &CliArgs) -> Result<bool, String> {
     let selected_threads = cli.threads.unwrap_or_else(|| topo.physical_cores.max(1));
     let active_isa = resolve_cpu_moe_isa();
     let fp = detect_cpu_host_info(&topo, selected_threads);
-
     let filter = cli.filter.as_deref();
     let show_scaling = should_run(filter, "host_ram_read");
     let (thread_scaling, host_ram_ceiling_gb_s) =
@@ -362,13 +308,9 @@ fn run(cli: &CliArgs) -> Result<bool, String> {
             ));
         }
     }
-
-    let ple_result = if should_run(filter, "ple_mmap_random_lookup") {
-        Some(bench_ple_mmap_random_lookup(cli.warmup, cli.iters)?)
-    } else {
-        None
-    };
-
+    let ple_result = should_run(filter, "ple_mmap_random_lookup")
+        .then(|| bench_ple_mmap_random_lookup(cli.warmup, cli.iters))
+        .transpose()?;
     if cli.json {
         print_json(
             &fp,
@@ -389,11 +331,9 @@ fn run(cli: &CliArgs) -> Result<bool, String> {
             cli,
         );
     }
-
-    let all_passed = op_results
+    Ok(op_results
         .iter()
-        .all(|r| r.correctness.as_ref().is_none_or(|c| c.passed));
-    Ok(all_passed)
+        .all(|r| r.correctness.as_ref().is_none_or(|c| c.passed)))
 }
 
 fn main() -> ExitCode {

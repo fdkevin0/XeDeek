@@ -149,25 +149,13 @@ impl ReadOnlyMmap {
     /// Advises the kernel to back this mapping with Transparent Huge Pages (`MADV_HUGEPAGE`),
     /// ignoring `EINVAL`/`ENOSYS` when the backing filesystem disallows read-only file THP.
     pub fn advise_hugepage(&self) -> Result<(), CpuMoeError> {
-        if let Err(err) = self.mmap.advise(Advice::HugePage) {
-            let code = err.raw_os_error();
-            if code != Some(libc::EINVAL) && code != Some(libc::ENOSYS) {
-                return Err(err.into());
-            }
-        }
-        Ok(())
+        direct_io::advise_ignore_unsupported(&self.mmap, Advice::HugePage)
     }
 
     /// Advises the kernel not to back this mapping with Transparent Huge Pages (`MADV_NOHUGEPAGE`),
     /// ignoring `EINVAL`/`ENOSYS` when unsupported.
     pub fn advise_nohugepage(&self) -> Result<(), CpuMoeError> {
-        if let Err(err) = self.mmap.advise(Advice::NoHugePage) {
-            let code = err.raw_os_error();
-            if code != Some(libc::EINVAL) && code != Some(libc::ENOSYS) {
-                return Err(err.into());
-            }
-        }
-        Ok(())
+        direct_io::advise_ignore_unsupported(&self.mmap, Advice::NoHugePage)
     }
 
     /// Merges `[start, end)` byte ranges into sorted, non-overlapping 4 KiB page-aligned spans
@@ -251,20 +239,7 @@ impl ReadOnlyMmap {
     /// Advises the kernel that `[offset, offset + len)` will be needed soon
     /// (`MADV_WILLNEED`) to warm page cache ahead of cold-expert access.
     pub fn advise_willneed(&self, offset: usize, len: usize) -> Result<(), CpuMoeError> {
-        let end = offset
-            .checked_add(len)
-            .ok_or(CpuMoeError::MmapOutOfBounds {
-                offset,
-                len,
-                file_len: self.mmap.len(),
-            })?;
-        if end > self.mmap.len() {
-            return Err(CpuMoeError::MmapOutOfBounds {
-                offset,
-                len,
-                file_len: self.mmap.len(),
-            });
-        }
+        self.check_bounds(offset, len)?;
         if len > 0 {
             self.mmap.advise_range(Advice::WillNeed, offset, len)?;
         }
@@ -305,6 +280,19 @@ impl ReadOnlyMmap {
         self.slice_typed::<u16>(byte_offset, count)
     }
 
+    fn check_bounds(&self, offset: usize, len: usize) -> Result<(), CpuMoeError> {
+        let oob = || CpuMoeError::MmapOutOfBounds {
+            offset,
+            len,
+            file_len: self.mmap.len(),
+        };
+        let end = offset.checked_add(len).ok_or_else(oob)?;
+        if end > self.mmap.len() {
+            return Err(oob());
+        }
+        Ok(())
+    }
+
     fn slice_typed<T>(&self, byte_offset: usize, count: usize) -> Result<&[T], CpuMoeError> {
         let byte_len =
             count
@@ -314,20 +302,7 @@ impl ReadOnlyMmap {
                     len: usize::MAX,
                     file_len: self.mmap.len(),
                 })?;
-        let end = byte_offset
-            .checked_add(byte_len)
-            .ok_or(CpuMoeError::MmapOutOfBounds {
-                offset: byte_offset,
-                len: byte_len,
-                file_len: self.mmap.len(),
-            })?;
-        if end > self.mmap.len() {
-            return Err(CpuMoeError::MmapOutOfBounds {
-                offset: byte_offset,
-                len: byte_len,
-                file_len: self.mmap.len(),
-            });
-        }
+        self.check_bounds(byte_offset, byte_len)?;
         let align = std::mem::align_of::<T>();
         if count == 0 {
             return Ok(&[]);

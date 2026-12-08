@@ -301,15 +301,7 @@ impl SpinPool {
                     workers.push(handle);
                 }
                 Err(err) => {
-                    shared.stop.0.store(true, Ordering::Release);
-                    shared.epoch.0.fetch_add(1, Ordering::Release);
-                    fence(Ordering::SeqCst);
-                    for thr in &worker_threads {
-                        thr.unpark();
-                    }
-                    for handle in workers.drain(..) {
-                        let _ = handle.join();
-                    }
+                    shutdown_workers(&shared, &worker_threads, &mut workers);
                     return Err(err.into());
                 }
             }
@@ -456,15 +448,23 @@ impl SpinPool {
 
 impl Drop for SpinPool {
     fn drop(&mut self) {
-        self.shared.stop.0.store(true, Ordering::Release);
-        self.shared.epoch.0.fetch_add(1, Ordering::Release);
-        fence(Ordering::SeqCst);
-        for thr in &self.worker_threads {
-            thr.unpark();
-        }
-        for handle in self.workers.drain(..) {
-            let _ = handle.join();
-        }
+        shutdown_workers(&self.shared, &self.worker_threads, &mut self.workers);
+    }
+}
+
+fn shutdown_workers(
+    shared: &PoolShared,
+    worker_threads: &[Thread],
+    workers: &mut Vec<JoinHandle<()>>,
+) {
+    shared.stop.0.store(true, Ordering::Release);
+    shared.epoch.0.fetch_add(1, Ordering::Release);
+    fence(Ordering::SeqCst);
+    for thr in worker_threads {
+        thr.unpark();
+    }
+    for handle in workers.drain(..) {
+        let _ = handle.join();
     }
 }
 

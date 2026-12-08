@@ -1,4 +1,4 @@
-//! Shared AVX-512 and scalar activation prep, SwiGLU rounding, and FP16 conversion helpers.
+//! Shared AVX-512, AVX2, and scalar activation prep, SwiGLU rounding, and FP16 conversion helpers.
 
 use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
 
@@ -13,8 +13,7 @@ pub fn prepare_x_f32(
     x_bias: &mut [f32],
     k: usize,
 ) {
-    let grp = fmt.group_size();
-    let mul = fmt.bias_scale();
+    let (grp, mul) = (fmt.group_size(), fmt.bias_scale());
     assert!(
         k.is_multiple_of(grp),
         "k ({k}) must be a multiple of group_size ({grp})"
@@ -63,8 +62,7 @@ pub fn prepare_x_bias_from_f32(
     x_bias: &mut [f32],
     k: usize,
 ) {
-    let grp = fmt.group_size();
-    let mul = fmt.bias_scale();
+    let (grp, mul) = (fmt.group_size(), fmt.bias_scale());
     assert!(
         k.is_multiple_of(grp),
         "k ({k}) must be a multiple of group_size ({grp})"
@@ -98,7 +96,7 @@ pub fn prepare_x_bias_from_f32(
     }
 }
 
-/// Converts an FP32 slice into IEEE-754 binary16 bits using AVX-512 when available.
+/// Converts an FP32 slice into IEEE-754 binary16 bits using AVX-512 or AVX2 when available.
 pub fn convert_f32_to_f16(src: &[f32], dst: &mut [u16]) {
     let n = src.len().min(dst.len());
     #[cfg(target_arch = "x86_64")]
@@ -139,14 +137,7 @@ pub fn sum_u64_stream(isa: CpuMoeIsa, data: &[u64]) -> u64 {
         CpuMoeIsa::Scalar => {}
     }
     let _ = isa;
-    sum_u64_stream_scalar(data)
-}
-
-fn sum_u64_stream_scalar(data: &[u64]) -> u64 {
-    let mut s0 = 0u64;
-    let mut s1 = 0u64;
-    let mut s2 = 0u64;
-    let mut s3 = 0u64;
+    let (mut s0, mut s1, mut s2, mut s3) = (0u64, 0u64, 0u64, 0u64);
     let (chunks, rem) = data.as_chunks::<4>();
     for c in chunks {
         s0 = s0.wrapping_add(c[0]);
@@ -154,250 +145,16 @@ fn sum_u64_stream_scalar(data: &[u64]) -> u64 {
         s2 = s2.wrapping_add(c[2]);
         s3 = s3.wrapping_add(c[3]);
     }
-    let mut total = s0.wrapping_add(s1).wrapping_add(s2).wrapping_add(s3);
-    for &v in rem {
-        total = total.wrapping_add(v);
-    }
-    total
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-unsafe fn sum_u64_stream_avx512(data: &[u64]) -> u64 {
-    use core::arch::x86_64::{
-        _mm512_add_epi64, _mm512_loadu_si512, _mm512_setzero_si512, _mm512_storeu_si512,
-    };
-    let mut a0 = _mm512_setzero_si512();
-    let mut a1 = _mm512_setzero_si512();
-    let mut a2 = _mm512_setzero_si512();
-    let mut a3 = _mm512_setzero_si512();
-    let mut i = 0usize;
-    let n = data.len();
-    let ptr = data.as_ptr();
-    while i + 32 <= n {
-        a0 = _mm512_add_epi64(a0, _mm512_loadu_si512(ptr.add(i).cast()));
-        a1 = _mm512_add_epi64(a1, _mm512_loadu_si512(ptr.add(i + 8).cast()));
-        a2 = _mm512_add_epi64(a2, _mm512_loadu_si512(ptr.add(i + 16).cast()));
-        a3 = _mm512_add_epi64(a3, _mm512_loadu_si512(ptr.add(i + 24).cast()));
-        i += 32;
-    }
-    let combined = _mm512_add_epi64(_mm512_add_epi64(a0, a1), _mm512_add_epi64(a2, a3));
-    let mut lanes = [0u64; 8];
-    _mm512_storeu_si512(lanes.as_mut_ptr().cast(), combined);
-    let mut total = lanes.into_iter().fold(0u64, u64::wrapping_add);
-    while i < n {
-        total = total.wrapping_add(*ptr.add(i));
-        i += 1;
-    }
-    total
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn sum_u64_stream_avx2(data: &[u64]) -> u64 {
-    use core::arch::x86_64::{
-        _mm256_add_epi64, _mm256_loadu_si256, _mm256_setzero_si256, _mm256_storeu_si256,
-    };
-    let mut a0 = _mm256_setzero_si256();
-    let mut a1 = _mm256_setzero_si256();
-    let mut a2 = _mm256_setzero_si256();
-    let mut a3 = _mm256_setzero_si256();
-    let mut i = 0usize;
-    let n = data.len();
-    let ptr = data.as_ptr();
-    while i + 16 <= n {
-        a0 = _mm256_add_epi64(a0, _mm256_loadu_si256(ptr.add(i).cast()));
-        a1 = _mm256_add_epi64(a1, _mm256_loadu_si256(ptr.add(i + 4).cast()));
-        a2 = _mm256_add_epi64(a2, _mm256_loadu_si256(ptr.add(i + 8).cast()));
-        a3 = _mm256_add_epi64(a3, _mm256_loadu_si256(ptr.add(i + 12).cast()));
-        i += 16;
-    }
-    let combined = _mm256_add_epi64(_mm256_add_epi64(a0, a1), _mm256_add_epi64(a2, a3));
-    let mut lanes = [0u64; 4];
-    _mm256_storeu_si256(lanes.as_mut_ptr().cast(), combined);
-    let mut total = lanes.into_iter().fold(0u64, u64::wrapping_add);
-    while i < n {
-        total = total.wrapping_add(*ptr.add(i));
-        i += 1;
-    }
-    total
+    rem.iter().fold(
+        s0.wrapping_add(s1).wrapping_add(s2).wrapping_add(s3),
+        |acc, &v| acc.wrapping_add(v),
+    )
 }
 
 #[inline]
 pub(crate) fn swiglu_f16_round_scalar(g: f32, u: f32) -> f32 {
     let silu = g / (1.0f32 + (-g).exp());
     f16_bits_to_f32(f32_to_f16_bits(silu * u))
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,f16c")]
-unsafe fn prepare_x_f32_avx512(
-    x_f16: &[u16],
-    x_f32: &mut [f32],
-    x_bias: &mut [f32],
-    k: usize,
-    grp: usize,
-    mul: f32,
-) {
-    use core::arch::x86_64::{
-        __m256i, _mm256_loadu_si256, _mm512_add_ps, _mm512_cvtph_ps, _mm512_reduce_add_ps,
-        _mm512_setzero_ps, _mm512_storeu_ps,
-    };
-    for (kg, bias_slot) in x_bias.iter_mut().enumerate().take(k / grp) {
-        let src = x_f16.as_ptr().add(kg * grp);
-        let dst = x_f32.as_mut_ptr().add(kg * grp);
-        let mut sum_v = _mm512_setzero_ps();
-        for i in (0..grp).step_by(16) {
-            let h = _mm256_loadu_si256(src.add(i).cast::<__m256i>());
-            let f = _mm512_cvtph_ps(h);
-            _mm512_storeu_ps(dst.add(i), f);
-            sum_v = _mm512_add_ps(sum_v, f);
-        }
-        *bias_slot = mul * _mm512_reduce_add_ps(sum_v);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-unsafe fn prepare_x_bias_from_f32_avx512(
-    x_f32: &[f32],
-    x_bias: &mut [f32],
-    k: usize,
-    grp: usize,
-    mul: f32,
-) {
-    use core::arch::x86_64::{
-        _mm512_add_ps, _mm512_loadu_ps, _mm512_reduce_add_ps, _mm512_setzero_ps,
-    };
-    for (kg, bias_slot) in x_bias.iter_mut().enumerate().take(k / grp) {
-        let src = x_f32.as_ptr().add(kg * grp);
-        let mut sum_v = _mm512_setzero_ps();
-        for i in (0..grp).step_by(16) {
-            sum_v = _mm512_add_ps(sum_v, _mm512_loadu_ps(src.add(i)));
-        }
-        *bias_slot = mul * _mm512_reduce_add_ps(sum_v);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,f16c")]
-pub(crate) unsafe fn convert_f32_to_f16_avx512(src: &[f32], dst: &mut [u16]) {
-    use core::arch::x86_64::{
-        __m256i, _mm256_storeu_si256, _mm512_cvtps_ph, _mm512_loadu_ps, _MM_FROUND_TO_NEAREST_INT,
-    };
-    let n = src.len().min(dst.len());
-    let mut i = 0usize;
-    while i + 16 <= n {
-        let f = _mm512_loadu_ps(src.as_ptr().add(i));
-        let h = _mm512_cvtps_ph(f, _MM_FROUND_TO_NEAREST_INT);
-        _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast::<__m256i>(), h);
-        i += 16;
-    }
-    while i < n {
-        dst[i] = f32_to_f16_bits(src[i]);
-        i += 1;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,fma")]
-#[inline]
-pub(crate) unsafe fn fast_expf_avx512(x: core::arch::x86_64::__m512) -> core::arch::x86_64::__m512 {
-    use core::arch::x86_64::{
-        _mm512_add_epi32, _mm512_castsi512_ps, _mm512_cvtps_epi32, _mm512_fmadd_ps,
-        _mm512_fnmadd_ps, _mm512_max_ps, _mm512_min_ps, _mm512_mul_ps, _mm512_roundscale_ps,
-        _mm512_set1_epi32, _mm512_set1_ps, _mm512_slli_epi32, _MM_FROUND_NO_EXC,
-        _MM_FROUND_TO_NEAREST_INT,
-    };
-    let x = _mm512_min_ps(
-        _mm512_max_ps(x, _mm512_set1_ps(-87.0)),
-        _mm512_set1_ps(88.0),
-    );
-    let k_f = _mm512_roundscale_ps(
-        _mm512_mul_ps(x, _mm512_set1_ps(core::f32::consts::LOG2_E)),
-        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC,
-    );
-    let mut r = _mm512_fnmadd_ps(k_f, _mm512_set1_ps(0.693_359_4_f32), x);
-    r = _mm512_fnmadd_ps(k_f, _mm512_set1_ps(-2.121_944_4e-4_f32), r);
-
-    let mut p = _mm512_set1_ps(1.388_888_9e-3_f32);
-    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(8.333_334e-3_f32));
-    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(4.166_666_8e-2_f32));
-    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.666_666_7e-1_f32));
-    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5));
-    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0));
-    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0));
-
-    let ki = _mm512_cvtps_epi32(k_f);
-    let exp_bits = _mm512_slli_epi32(_mm512_add_epi32(ki, _mm512_set1_epi32(127)), 23);
-    _mm512_mul_ps(p, _mm512_castsi512_ps(exp_bits))
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
-#[inline]
-pub(crate) unsafe fn swiglu_f16round_avx512(
-    g: core::arch::x86_64::__m512,
-    u: core::arch::x86_64::__m512,
-) -> core::arch::x86_64::__m512 {
-    use core::arch::x86_64::{
-        _mm512_add_ps, _mm512_cvtph_ps, _mm512_cvtps_ph, _mm512_div_ps, _mm512_mul_ps,
-        _mm512_set1_ps, _mm512_setzero_ps, _mm512_sub_ps, _MM_FROUND_TO_NEAREST_INT,
-    };
-    let neg_g = _mm512_sub_ps(_mm512_setzero_ps(), g);
-    let denom = _mm512_add_ps(_mm512_set1_ps(1.0), fast_expf_avx512(neg_g));
-    let res = _mm512_div_ps(_mm512_mul_ps(g, u), denom);
-    let mh = _mm512_cvtps_ph(res, _MM_FROUND_TO_NEAREST_INT);
-    _mm512_cvtph_ps(mh)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,f16c")]
-unsafe fn prepare_x_f32_avx2(
-    x_f16: &[u16],
-    x_f32: &mut [f32],
-    x_bias: &mut [f32],
-    k: usize,
-    grp: usize,
-    mul: f32,
-) {
-    use core::arch::x86_64::{
-        __m128i, _mm256_add_ps, _mm256_cvtph_ps, _mm256_setzero_ps, _mm256_storeu_ps,
-        _mm_loadu_si128,
-    };
-    for (kg, bias_slot) in x_bias.iter_mut().enumerate().take(k / grp) {
-        let (src, dst) = (
-            x_f16.as_ptr().add(kg * grp),
-            x_f32.as_mut_ptr().add(kg * grp),
-        );
-        let mut sum_v = _mm256_setzero_ps();
-        for i in (0..grp).step_by(8) {
-            let f = _mm256_cvtph_ps(_mm_loadu_si128(src.add(i).cast::<__m128i>()));
-            _mm256_storeu_ps(dst.add(i), f);
-            sum_v = _mm256_add_ps(sum_v, f);
-        }
-        *bias_slot = mul * hsum_m256(sum_v);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn prepare_x_bias_from_f32_avx2(
-    x_f32: &[f32],
-    x_bias: &mut [f32],
-    k: usize,
-    grp: usize,
-    mul: f32,
-) {
-    use core::arch::x86_64::{_mm256_add_ps, _mm256_loadu_ps, _mm256_setzero_ps};
-    for (kg, bias_slot) in x_bias.iter_mut().enumerate().take(k / grp) {
-        let src = x_f32.as_ptr().add(kg * grp);
-        let mut sum_v = _mm256_setzero_ps();
-        for i in (0..grp).step_by(8) {
-            sum_v = _mm256_add_ps(sum_v, _mm256_loadu_ps(src.add(i)));
-        }
-        *bias_slot = mul * hsum_m256(sum_v);
-    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -409,86 +166,259 @@ unsafe fn hsum_m256(v: core::arch::x86_64::__m256) -> f32 {
         _mm_movehdup_ps, _mm_movehl_ps,
     };
     let sum128 = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
-    let shuf = _mm_movehdup_ps(sum128);
-    let sums = _mm_add_ps(sum128, shuf);
-    let hi = _mm_movehl_ps(sums, sums);
-    _mm_cvtss_f32(_mm_add_ss(sums, hi))
+    let sums = _mm_add_ps(sum128, _mm_movehdup_ps(sum128));
+    _mm_cvtss_f32(_mm_add_ss(sums, _mm_movehl_ps(sums, sums)))
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,f16c")]
-pub(crate) unsafe fn convert_f32_to_f16_avx2(src: &[f32], dst: &mut [u16]) {
-    use core::arch::x86_64::{
-        __m128i, _mm256_cvtps_ph, _mm256_loadu_ps, _mm_storeu_si128, _MM_FROUND_TO_NEAREST_INT,
-    };
-    let n = src.len().min(dst.len());
-    let mut i = 0usize;
-    while i + 8 <= n {
-        let h = _mm256_cvtps_ph(
-            _mm256_loadu_ps(src.as_ptr().add(i)),
-            _MM_FROUND_TO_NEAREST_INT,
-        );
-        _mm_storeu_si128(dst.as_mut_ptr().add(i).cast::<__m128i>(), h);
-        i += 8;
-    }
-    while i < n {
-        dst[i] = f32_to_f16_bits(src[i]);
-        i += 1;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx512f")]
 #[inline]
-pub(crate) unsafe fn fast_expf_avx2(x: core::arch::x86_64::__m256) -> core::arch::x86_64::__m256 {
-    use core::arch::x86_64::{
-        _mm256_add_epi32, _mm256_castsi256_ps, _mm256_cvtps_epi32, _mm256_fmadd_ps,
-        _mm256_fnmadd_ps, _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps, _mm256_round_ps,
-        _mm256_set1_epi32, _mm256_set1_ps, _mm256_slli_epi32, _MM_FROUND_NO_EXC,
-        _MM_FROUND_TO_NEAREST_INT,
-    };
-    let x = _mm256_min_ps(
-        _mm256_max_ps(x, _mm256_set1_ps(-87.0)),
-        _mm256_set1_ps(88.0),
-    );
-    let k_f = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(
-        x,
-        _mm256_set1_ps(core::f32::consts::LOG2_E),
-    ));
-    let mut r = _mm256_fnmadd_ps(k_f, _mm256_set1_ps(0.693_359_4_f32), x);
-    r = _mm256_fnmadd_ps(k_f, _mm256_set1_ps(-2.121_944_4e-4_f32), r);
-    let mut p = _mm256_set1_ps(1.388_888_9e-3_f32);
-    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.333_334e-3_f32));
-    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.166_666_8e-2_f32));
-    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.666_666_7e-1_f32));
-    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5));
-    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0));
-    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0));
-    let exp_bits = _mm256_slli_epi32(
-        _mm256_add_epi32(_mm256_cvtps_epi32(k_f), _mm256_set1_epi32(127)),
-        23,
-    );
-    _mm256_mul_ps(p, _mm256_castsi256_ps(exp_bits))
+unsafe fn round_nearest_512(v: core::arch::x86_64::__m512) -> core::arch::x86_64::__m512 {
+    use core::arch::x86_64::{_mm512_roundscale_ps, _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT};
+    _mm512_roundscale_ps(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,f16c,fma")]
+#[target_feature(enable = "avx2")]
 #[inline]
-pub(crate) unsafe fn swiglu_f16round_avx2(
-    g: core::arch::x86_64::__m256,
-    u: core::arch::x86_64::__m256,
-) -> core::arch::x86_64::__m256 {
-    use core::arch::x86_64::{
-        _mm256_add_ps, _mm256_cvtph_ps, _mm256_cvtps_ph, _mm256_div_ps, _mm256_mul_ps,
-        _mm256_set1_ps, _mm256_setzero_ps, _mm256_sub_ps, _MM_FROUND_TO_NEAREST_INT,
-    };
-    let denom = _mm256_add_ps(
-        _mm256_set1_ps(1.0),
-        fast_expf_avx2(_mm256_sub_ps(_mm256_setzero_ps(), g)),
-    );
-    let res = _mm256_div_ps(_mm256_mul_ps(g, u), denom);
-    _mm256_cvtph_ps(_mm256_cvtps_ph(res, _MM_FROUND_TO_NEAREST_INT))
+unsafe fn round_nearest_256(v: core::arch::x86_64::__m256) -> core::arch::x86_64::__m256 {
+    use core::arch::x86_64::{_mm256_round_ps, _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT};
+    _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(v)
 }
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! define_simd_util_width {
+    (
+        [$base:literal, $f16:literal, $fma:literal, $sw_feat:literal],
+        [$lf32:literal, $lu64:literal, $vps:ident, $hvi:ident],
+        [$sum_fn:ident, $prep_f32:ident, $prep_bias:ident, $cvt_f16:ident, $exp_fn:ident, $swiglu_fn:ident],
+        [$reduce:ident, $round:ident, $ld_hvi:ident, $st_hvi:ident],
+        [$z_vi:ident, $ld_vi:ident, $st_vi:ident, $add64:ident, $z_ps:ident, $set1_ps:ident, $ld_ps:ident, $st_ps:ident],
+        [$add_ps:ident, $sub_ps:ident, $mul_ps:ident, $div_ps:ident, $min_ps:ident, $max_ps:ident, $fma_ps:ident, $fnma_ps:ident],
+        [$ph_ps:ident, $ps_ph:ident, $ps_i32:ident, $add32:ident, $set1_i32:ident, $slli32:ident, $cast_ps:ident]
+    ) => {
+        #[target_feature(enable = $base)]
+        unsafe fn $sum_fn(data: &[u64]) -> u64 {
+            use core::arch::x86_64::{$add64, $ld_vi, $st_vi, $z_vi};
+            let (mut a0, mut a1, mut a2, mut a3) = ($z_vi(), $z_vi(), $z_vi(), $z_vi());
+            let (mut i, n, ptr) = (0usize, data.len(), data.as_ptr());
+            while i + 4 * $lu64 <= n {
+                a0 = $add64(a0, $ld_vi(ptr.add(i).cast()));
+                a1 = $add64(a1, $ld_vi(ptr.add(i + $lu64).cast()));
+                a2 = $add64(a2, $ld_vi(ptr.add(i + 2 * $lu64).cast()));
+                a3 = $add64(a3, $ld_vi(ptr.add(i + 3 * $lu64).cast()));
+                i += 4 * $lu64;
+            }
+            let combined = $add64($add64(a0, a1), $add64(a2, a3));
+            let mut lanes = [0u64; $lu64];
+            $st_vi(lanes.as_mut_ptr().cast(), combined);
+            let mut total = lanes.into_iter().fold(0u64, u64::wrapping_add);
+            while i < n {
+                total = total.wrapping_add(*ptr.add(i));
+                i += 1;
+            }
+            total
+        }
+
+        #[target_feature(enable = $f16)]
+        unsafe fn $prep_f32(
+            x_f16: &[u16],
+            x_f32: &mut [f32],
+            x_bias: &mut [f32],
+            k: usize,
+            grp: usize,
+            mul: f32,
+        ) {
+            use core::arch::x86_64::{$add_ps, $hvi, $ld_hvi, $ph_ps, $st_ps, $z_ps};
+            for (kg, bias_slot) in x_bias.iter_mut().enumerate().take(k / grp) {
+                let (src, dst) = (
+                    x_f16.as_ptr().add(kg * grp),
+                    x_f32.as_mut_ptr().add(kg * grp),
+                );
+                let mut sum_v = $z_ps();
+                for i in (0..grp).step_by($lf32) {
+                    let f = $ph_ps($ld_hvi(src.add(i).cast::<$hvi>()));
+                    $st_ps(dst.add(i), f);
+                    sum_v = $add_ps(sum_v, f);
+                }
+                *bias_slot = mul * $reduce(sum_v);
+            }
+        }
+
+        #[target_feature(enable = $base)]
+        unsafe fn $prep_bias(x_f32: &[f32], x_bias: &mut [f32], k: usize, grp: usize, mul: f32) {
+            use core::arch::x86_64::{$add_ps, $ld_ps, $z_ps};
+            for (kg, bias_slot) in x_bias.iter_mut().enumerate().take(k / grp) {
+                let src = x_f32.as_ptr().add(kg * grp);
+                let mut sum_v = $z_ps();
+                for i in (0..grp).step_by($lf32) {
+                    sum_v = $add_ps(sum_v, $ld_ps(src.add(i)));
+                }
+                *bias_slot = mul * $reduce(sum_v);
+            }
+        }
+
+        #[target_feature(enable = $f16)]
+        pub(crate) unsafe fn $cvt_f16(src: &[f32], dst: &mut [u16]) {
+            use core::arch::x86_64::{$hvi, $ld_ps, $ps_ph, $st_hvi, _MM_FROUND_TO_NEAREST_INT};
+            let (n, mut i) = (src.len().min(dst.len()), 0usize);
+            while i + $lf32 <= n {
+                let h = $ps_ph($ld_ps(src.as_ptr().add(i)), _MM_FROUND_TO_NEAREST_INT);
+                $st_hvi(dst.as_mut_ptr().add(i).cast::<$hvi>(), h);
+                i += $lf32;
+            }
+            while i < n {
+                dst[i] = f32_to_f16_bits(src[i]);
+                i += 1;
+            }
+        }
+
+        #[target_feature(enable = $fma)]
+        #[inline]
+        pub(crate) unsafe fn $exp_fn(x: core::arch::x86_64::$vps) -> core::arch::x86_64::$vps {
+            use core::arch::x86_64::{
+                $add32, $cast_ps, $fma_ps, $fnma_ps, $max_ps, $min_ps, $mul_ps, $ps_i32, $set1_i32,
+                $set1_ps, $slli32,
+            };
+            let x = $min_ps($max_ps(x, $set1_ps(-87.0)), $set1_ps(88.0));
+            let k_f = $round($mul_ps(x, $set1_ps(core::f32::consts::LOG2_E)));
+            let mut r = $fnma_ps(k_f, $set1_ps(0.693_359_4_f32), x);
+            r = $fnma_ps(k_f, $set1_ps(-2.121_944_4e-4_f32), r);
+            let mut p = $set1_ps(1.388_888_9e-3_f32);
+            p = $fma_ps(p, r, $set1_ps(8.333_334e-3_f32));
+            p = $fma_ps(p, r, $set1_ps(4.166_666_8e-2_f32));
+            p = $fma_ps(p, r, $set1_ps(1.666_666_7e-1_f32));
+            p = $fma_ps(p, r, $set1_ps(0.5));
+            p = $fma_ps(p, r, $set1_ps(1.0));
+            p = $fma_ps(p, r, $set1_ps(1.0));
+            let exp_bits = $slli32($add32($ps_i32(k_f), $set1_i32(127)), 23);
+            $mul_ps(p, $cast_ps(exp_bits))
+        }
+
+        #[target_feature(enable = $sw_feat)]
+        #[inline]
+        pub(crate) unsafe fn $swiglu_fn(
+            g: core::arch::x86_64::$vps,
+            u: core::arch::x86_64::$vps,
+        ) -> core::arch::x86_64::$vps {
+            use core::arch::x86_64::{
+                $add_ps, $div_ps, $mul_ps, $ph_ps, $ps_ph, $set1_ps, $sub_ps, $z_ps,
+                _MM_FROUND_TO_NEAREST_INT,
+            };
+            let denom = $add_ps($set1_ps(1.0), $exp_fn($sub_ps($z_ps(), g)));
+            $ph_ps($ps_ph(
+                $div_ps($mul_ps(g, u), denom),
+                _MM_FROUND_TO_NEAREST_INT,
+            ))
+        }
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64::_mm512_reduce_add_ps;
+
+#[cfg(target_arch = "x86_64")]
+define_simd_util_width!(
+    [
+        "avx512f",
+        "avx512f,f16c",
+        "avx512f,fma",
+        "avx512f,avx512bw,avx512vl,f16c,fma"
+    ],
+    [16, 8, __m512, __m256i],
+    [
+        sum_u64_stream_avx512,
+        prepare_x_f32_avx512,
+        prepare_x_bias_from_f32_avx512,
+        convert_f32_to_f16_avx512,
+        fast_expf_avx512,
+        swiglu_f16round_avx512
+    ],
+    [
+        _mm512_reduce_add_ps,
+        round_nearest_512,
+        _mm256_loadu_si256,
+        _mm256_storeu_si256
+    ],
+    [
+        _mm512_setzero_si512,
+        _mm512_loadu_si512,
+        _mm512_storeu_si512,
+        _mm512_add_epi64,
+        _mm512_setzero_ps,
+        _mm512_set1_ps,
+        _mm512_loadu_ps,
+        _mm512_storeu_ps
+    ],
+    [
+        _mm512_add_ps,
+        _mm512_sub_ps,
+        _mm512_mul_ps,
+        _mm512_div_ps,
+        _mm512_min_ps,
+        _mm512_max_ps,
+        _mm512_fmadd_ps,
+        _mm512_fnmadd_ps
+    ],
+    [
+        _mm512_cvtph_ps,
+        _mm512_cvtps_ph,
+        _mm512_cvtps_epi32,
+        _mm512_add_epi32,
+        _mm512_set1_epi32,
+        _mm512_slli_epi32,
+        _mm512_castsi512_ps
+    ]
+);
+
+#[cfg(target_arch = "x86_64")]
+define_simd_util_width!(
+    ["avx2", "avx2,f16c", "avx2,fma", "avx2,f16c,fma"],
+    [8, 4, __m256, __m128i],
+    [
+        sum_u64_stream_avx2,
+        prepare_x_f32_avx2,
+        prepare_x_bias_from_f32_avx2,
+        convert_f32_to_f16_avx2,
+        fast_expf_avx2,
+        swiglu_f16round_avx2
+    ],
+    [
+        hsum_m256,
+        round_nearest_256,
+        _mm_loadu_si128,
+        _mm_storeu_si128
+    ],
+    [
+        _mm256_setzero_si256,
+        _mm256_loadu_si256,
+        _mm256_storeu_si256,
+        _mm256_add_epi64,
+        _mm256_setzero_ps,
+        _mm256_set1_ps,
+        _mm256_loadu_ps,
+        _mm256_storeu_ps
+    ],
+    [
+        _mm256_add_ps,
+        _mm256_sub_ps,
+        _mm256_mul_ps,
+        _mm256_div_ps,
+        _mm256_min_ps,
+        _mm256_max_ps,
+        _mm256_fmadd_ps,
+        _mm256_fnmadd_ps
+    ],
+    [
+        _mm256_cvtph_ps,
+        _mm256_cvtps_ph,
+        _mm256_cvtps_epi32,
+        _mm256_add_epi32,
+        _mm256_set1_epi32,
+        _mm256_slli_epi32,
+        _mm256_castsi256_ps
+    ]
+);
 
 #[cfg(test)]
 mod tests {

@@ -6,17 +6,11 @@
 //! restricted sandboxes and unit tests).
 
 use std::fs::File;
-use std::io;
 use std::path::Path;
 
-#[cfg(target_os = "linux")]
-use std::os::fd::AsRawFd;
-
 use super::direct_io::{
-    init_io_uring, open_direct_read, AlignedDmaPool, DirectIoBackend, DIRECT_IO_ALIGN,
+    open_direct_read, pread_at_least, AlignedDmaPool, DirectIoBackend, DIRECT_IO_ALIGN,
 };
-#[cfg(target_os = "linux")]
-use super::direct_io::{submit_and_wait_all, submit_nonblocking};
 use crate::error::CpuMoeError;
 
 /// Alignment and sector block size in bytes for `O_DIRECT` I/O (`4 KiB`).
@@ -72,8 +66,11 @@ pub const fn align_direct_range(byte_offset: u64, byte_len: usize) -> (u64, usiz
     let in_buf_off = (byte_offset - aligned_off) as usize;
     let end_off = byte_offset + (byte_len as u64);
     let aligned_end = end_off.next_multiple_of(DIRECT_PLE_BLOCK_BYTES as u64);
-    let aligned_len = (aligned_end - aligned_off) as usize;
-    (aligned_off, aligned_len, in_buf_off)
+    (
+        aligned_off,
+        (aligned_end - aligned_off) as usize,
+        in_buf_off,
+    )
 }
 
 /// Batched `O_DIRECT` + `io_uring` shard reader with reusable 4 KiB-aligned DMA bounce buffers.
@@ -121,18 +118,21 @@ impl DirectPleReader {
 
         let mut files = Vec::with_capacity(paths.len());
         for p in paths {
-            files.push(open_shard_direct(p.as_ref())?);
+            let (file, direct_io) = open_direct_read(p.as_ref())?;
+            let file_len = file.metadata()?.len();
+            files.push(OpenedShard {
+                file,
+                file_len,
+                direct_io,
+            });
         }
-        let bounce = AlignedDmaPool::new(total_bounce)?;
-        let backend = init_io_uring(cap);
-
         Ok(Self {
             files,
-            bounce,
+            bounce: AlignedDmaPool::new(total_bounce)?,
             slot_bytes,
             max_row_bytes,
             batch_cap: cap,
-            backend,
+            backend: DirectIoBackend::new(cap),
             pending_meta: vec![PendingSlotMeta::default(); cap],
             pending_count: 0,
             pending_submitted: false,
@@ -177,13 +177,6 @@ impl DirectPleReader {
 
     /// Submits up to `batch_cap` reads asynchronously (non-blocking under `io_uring`) so NVMe DMA
     /// overlaps with Layer-0 compute. Reap results with [`Self::collect_prefetch`].
-    ///
-    /// Returns the number of requests queued (`reqs.len().min(batch_cap)`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CpuMoeError::InvalidArgument`] or [`CpuMoeError::MmapOutOfBounds`] on invalid
-    /// requests, or [`CpuMoeError::Io`] if `io_uring` submission fails.
     pub fn submit_prefetch(&mut self, reqs: &[DirectReadReq]) -> Result<usize, CpuMoeError> {
         if self.pending_count > 0 {
             self.drain_pending_discard();
@@ -198,52 +191,29 @@ impl DirectPleReader {
         self.pending_count = count;
         self.pending_submitted = false;
 
-        #[cfg(target_os = "linux")]
-        if let DirectIoBackend::IoUring(ref mut ring) = self.backend {
-            let mut pushed = 0usize;
-            for slot in 0..count {
-                let meta = self.pending_meta[slot];
-                let fd = self.files[meta.file_idx].file.as_raw_fd();
-                let ptr = self.bounce.slot_ptr_mut(slot, self.slot_bytes);
-                let sqe = io_uring::opcode::Read::new(
-                    io_uring::types::Fd(fd),
-                    ptr,
-                    meta.aligned_len as u32,
-                )
-                .offset(meta.aligned_off)
-                .build()
-                .user_data(slot as u64);
-                // SAFETY: `ptr` points into `self.bounce` (valid until `collect_prefetch` or `Drop`
-                // reaps all CQEs) with length `meta.aligned_len <= self.slot_bytes`, and `fd`
-                // stays open inside `self.files` for the lifetime of `self`.
-                let push_res = unsafe { ring.submission().push(&sqe) };
-                if push_res.is_err() {
-                    break;
-                }
-                pushed += 1;
+        let files = &self.files;
+        let meta_iter = self.pending_meta[..count]
+            .iter()
+            .map(|m| (&files[m.file_idx].file, m.aligned_off, m.aligned_len));
+        match self
+            .backend
+            .submit_async_reads(&mut self.bounce, self.slot_bytes, meta_iter)
+        {
+            Ok(Some(pushed)) => {
+                self.pending_count = pushed;
+                self.pending_submitted = true;
+                Ok(pushed)
             }
-            if pushed == 0 {
+            Ok(None) => Ok(count),
+            Err(err) => {
                 self.pending_count = 0;
-                return Err(CpuMoeError::Io(io::Error::other(
-                    "io_uring submission queue unexpectedly full",
-                )));
+                Err(err)
             }
-            self.pending_count = pushed;
-            submit_nonblocking(ring)?;
-            self.pending_submitted = true;
-            return Ok(pushed);
         }
-
-        Ok(count)
     }
 
     /// Waits for all in-flight reads from [`Self::submit_prefetch`] and copies each exact unaligned
     /// row slice into `dst[i * dst_stride .. i * dst_stride + byte_len]`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CpuMoeError::BufferLengthMismatch`] if `dst` is too small, or [`CpuMoeError::Io`]
-    /// if any underlying read failed or returned fewer bytes than requested.
     pub fn collect_prefetch(
         &mut self,
         dst_stride: usize,
@@ -253,16 +223,9 @@ impl DirectPleReader {
         if count == 0 {
             return Ok(0);
         }
-        let needed = count
-            .checked_mul(dst_stride)
-            .ok_or(CpuMoeError::InvalidArgument("dst length overflow"))?;
-        if dst.len() < needed {
+        if let Err(err) = check_dst_capacity(count, dst_stride, dst.len()) {
             self.drain_pending_discard();
-            return Err(CpuMoeError::BufferLengthMismatch {
-                what: "direct_ple_dst",
-                expected: needed,
-                actual: dst.len(),
-            });
+            return Err(err);
         }
         let res = self.finish_pending_into_bounce(count);
         self.pending_count = 0;
@@ -286,11 +249,6 @@ impl DirectPleReader {
 
     /// Reads all requests in `reqs` in batched `io_uring` chunks of up to `batch_cap`, writing
     /// request `i`'s exact unaligned bytes into `dst[i * dst_stride .. i * dst_stride + byte_len]`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CpuMoeError::BufferLengthMismatch`], [`CpuMoeError::InvalidArgument`],
-    /// [`CpuMoeError::MmapOutOfBounds`], or [`CpuMoeError::Io`] on validation or I/O failure.
     pub fn read_batch(
         &mut self,
         reqs: &[DirectReadReq],
@@ -300,17 +258,7 @@ impl DirectPleReader {
         if reqs.is_empty() {
             return Ok(());
         }
-        let needed = reqs
-            .len()
-            .checked_mul(dst_stride)
-            .ok_or(CpuMoeError::InvalidArgument("dst length overflow"))?;
-        if dst.len() < needed {
-            return Err(CpuMoeError::BufferLengthMismatch {
-                what: "direct_ple_dst",
-                expected: needed,
-                actual: dst.len(),
-            });
-        }
+        check_dst_capacity(reqs.len(), dst_stride, dst.len())?;
         let mut off = 0usize;
         while off < reqs.len() {
             let queued = self.submit_prefetch(&reqs[off..])?;
@@ -334,19 +282,17 @@ impl DirectPleReader {
                 "DirectReadReq byte_len exceeds max_row_bytes",
             ));
         }
-        let end = req.byte_offset.checked_add(req.byte_len as u64).ok_or(
-            CpuMoeError::MmapOutOfBounds {
-                offset: req.byte_offset as usize,
-                len: req.byte_len,
-                file_len: shard.file_len as usize,
-            },
-        )?;
+        let oob = || CpuMoeError::MmapOutOfBounds {
+            offset: req.byte_offset as usize,
+            len: req.byte_len,
+            file_len: shard.file_len as usize,
+        };
+        let end = req
+            .byte_offset
+            .checked_add(req.byte_len as u64)
+            .ok_or_else(oob)?;
         if end > shard.file_len {
-            return Err(CpuMoeError::MmapOutOfBounds {
-                offset: req.byte_offset as usize,
-                len: req.byte_len,
-                file_len: shard.file_len as usize,
-            });
+            return Err(oob());
         }
         let (aligned_off, aligned_len, in_buf_off) =
             align_direct_range(req.byte_offset, req.byte_len);
@@ -365,51 +311,19 @@ impl DirectPleReader {
     }
 
     fn finish_pending_into_bounce(&mut self, count: usize) -> Result<(), CpuMoeError> {
-        #[cfg(target_os = "linux")]
-        if let DirectIoBackend::IoUring(ref mut ring) = self.backend {
-            if self.pending_submitted {
-                let mut completed = 0usize;
-                let mut first_err: Option<io::Error> = None;
-                while completed < count {
-                    let want = count - completed;
-                    submit_and_wait_all(ring, want)?;
-                    let mut cq = ring.completion();
-                    for cqe in &mut cq {
-                        completed += 1;
-                        let slot = cqe.user_data() as usize;
-                        let res = cqe.result();
-                        if res < 0 {
-                            if first_err.is_none() {
-                                first_err = Some(io::Error::from_raw_os_error(-res));
-                            }
-                        } else if let Some(meta) = self.pending_meta.get(slot) {
-                            let min_bytes = meta.in_buf_off + meta.byte_len;
-                            if (res as usize) < min_bytes && first_err.is_none() {
-                                first_err = Some(io::Error::new(
-                                    io::ErrorKind::UnexpectedEof,
-                                    format!(
-                                        "short O_DIRECT read: got {res} bytes, need at least {min_bytes}"
-                                    ),
-                                ));
-                            }
-                        }
-                    }
-                }
-                if let Some(err) = first_err {
-                    return Err(err.into());
-                }
-                return Ok(());
-            }
+        if self.pending_submitted {
+            let pending = &self.pending_meta;
+            return self.backend.reap_async_reads(count, |slot| {
+                pending.get(slot).map(|m| m.in_buf_off + m.byte_len)
+            });
         }
-
         for slot in 0..count {
             let meta = self.pending_meta[slot];
-            let dst_ptr = self.bounce.slot_ptr_mut(slot, self.slot_bytes);
-            pread_into_aligned(
+            let buf = &mut self.bounce.slot_mut(slot, self.slot_bytes)[..meta.aligned_len];
+            pread_at_least(
                 &self.files[meta.file_idx].file,
-                dst_ptr,
-                meta.aligned_len,
                 meta.aligned_off,
+                buf,
                 meta.in_buf_off + meta.byte_len,
             )?;
         }
@@ -433,85 +347,18 @@ impl Drop for DirectPleReader {
     }
 }
 
-fn open_shard_direct(path: &Path) -> Result<OpenedShard, CpuMoeError> {
-    let (file, direct_io) = open_direct_read(path)?;
-    let file_len = file.metadata()?.len();
-    Ok(OpenedShard {
-        file,
-        file_len,
-        direct_io,
-    })
-}
-
-fn pread_into_aligned(
-    file: &File,
-    dst_ptr: *mut u8,
-    aligned_len: usize,
-    aligned_off: u64,
-    min_required: usize,
-) -> Result<(), CpuMoeError> {
-    #[cfg(target_os = "linux")]
-    {
-        let fd = file.as_raw_fd();
-        let mut total = 0usize;
-        while total < min_required {
-            let rem = aligned_len.saturating_sub(total);
-            if rem == 0 {
-                break;
-            }
-            // SAFETY: `dst_ptr.add(total)` is inside the live 4 KiB-aligned bounce slot with at
-            // least `rem` writable bytes, and `fd` is an open read-only file descriptor.
-            let n = unsafe {
-                libc::pread(
-                    fd,
-                    dst_ptr.add(total).cast::<libc::c_void>(),
-                    rem,
-                    (aligned_off + total as u64) as libc::off_t,
-                )
-            };
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err.into());
-            }
-            if n == 0 {
-                break;
-            }
-            total += n as usize;
-        }
-        if total < min_required {
-            return Err(CpuMoeError::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!("short pread: got {total} bytes, need at least {min_required}"),
-            )));
-        }
-        Ok(())
+fn check_dst_capacity(count: usize, dst_stride: usize, dst_len: usize) -> Result<(), CpuMoeError> {
+    let needed = count
+        .checked_mul(dst_stride)
+        .ok_or(CpuMoeError::InvalidArgument("dst length overflow"))?;
+    if dst_len < needed {
+        return Err(CpuMoeError::BufferLengthMismatch {
+            what: "direct_ple_dst",
+            expected: needed,
+            actual: dst_len,
+        });
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut clone = file.try_clone()?;
-        clone.seek(SeekFrom::Start(aligned_off))?;
-        // SAFETY: `dst_ptr` points to a valid `aligned_len`-byte buffer.
-        let buf = unsafe { std::slice::from_raw_parts_mut(dst_ptr, aligned_len) };
-        let mut total = 0usize;
-        while total < min_required {
-            let n = clone.read(&mut buf[total..])?;
-            if n == 0 {
-                break;
-            }
-            total += n;
-        }
-        if total < min_required {
-            return Err(CpuMoeError::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "short read",
-            )));
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -536,7 +383,6 @@ mod tests {
 
         assert_eq!(align_direct_range(0, 320), (0, 4096, 0));
         assert_eq!(align_direct_range(4096, 320), (4096, 4096, 0));
-        // Straddles the 4 KiB sector boundary (3968..4288 -> 2 sectors = 8192 B).
         assert_eq!(align_direct_range(3968, 320), (0, 8192, 3968));
         assert_eq!(align_direct_range(4095, 2), (0, 8192, 4095));
     }
@@ -560,7 +406,6 @@ mod tests {
         assert_eq!(reader.file_count(), 1);
         assert_eq!(reader.file_len(0), Some(file_size as u64));
 
-        // Cover: 4 KiB-aligned start, unaligned interior, 4 KiB-boundary straddle, and EOF tail.
         let reqs = [
             DirectReadReq {
                 file_idx: 0,
@@ -591,7 +436,6 @@ mod tests {
         assert_eq!(&dst[640..960], &payload[3968..3968 + 320]);
         assert_eq!(&dst[960..1280], &payload[file_size - 320..file_size]);
 
-        // Async 2-phase Layer-0 prefetch + collect matches synchronous batch identically.
         let queued = reader.submit_prefetch(&reqs).unwrap();
         assert_eq!(queued, 4);
         assert_eq!(reader.pending_prefetch_count(), 4);
@@ -601,7 +445,6 @@ mod tests {
         assert_eq!(reader.pending_prefetch_count(), 0);
         assert_eq!(async_dst, dst);
 
-        // Out-of-bounds read is rejected cleanly before submitting any SQE.
         let oob = [DirectReadReq {
             file_idx: 0,
             byte_offset: (file_size - 100) as u64,

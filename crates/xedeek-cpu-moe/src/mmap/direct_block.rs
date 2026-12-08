@@ -1,23 +1,12 @@
 //! Quarantined 4 KiB-aligned `O_DIRECT` + `io_uring` batched block reader & writer for L3 NVMe
 //! KV block pools.
-//!
-//! Bypasses the Linux Page Cache (`O_DIRECT`) so multi-gigabyte L3 KV checkpoints never evict
-//! resident cold-expert RAM or weight mmaps, submitting up to `queue_depth` concurrent block
-//! reads or writes per `io_uring` batch (with automatic `tmpfs` non-`O_DIRECT` and `pread`/`pwrite`
-//! fallbacks in restricted sandboxes).
 
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
-#[cfg(target_os = "linux")]
-use std::os::fd::AsRawFd;
-
-#[cfg(target_os = "linux")]
-use super::direct_io::submit_and_wait_all;
 use super::direct_io::{
-    init_io_uring, open_direct_read, open_direct_write, AlignedDmaPool, DirectIoBackend,
-    DIRECT_IO_ALIGN,
+    open_direct_read, open_direct_write, AlignedDmaPool, DirectIoBackend, IoDir, DIRECT_IO_ALIGN,
 };
 use crate::error::CpuMoeError;
 
@@ -29,7 +18,7 @@ pub const DIRECT_BLOCK_DEFAULT_QD: usize = 16;
 /// One 4 KiB-aligned atomic block write request.
 #[derive(Debug, Clone, Copy)]
 pub struct DirectBlockWrite<'a> {
-    /// Final destination path (written via sibling `.tmp` + `sync_data` + atomic rename).
+    /// Final destination path (written via sibling `.tmp` + atomic rename).
     pub path: &'a Path,
     /// Exact 4 KiB-aligned block bytes to persist.
     pub data: &'a [u8],
@@ -64,12 +53,10 @@ impl DirectBlockIo {
             .ok_or(CpuMoeError::InvalidArgument(
                 "DirectBlockIo bounce overflow",
             ))?;
-        let bounce = AlignedDmaPool::new(total)?;
-        let backend = init_io_uring(qd);
         Ok(Self {
             queue_depth: qd,
-            bounce,
-            backend,
+            bounce: AlignedDmaPool::new(total)?,
+            backend: DirectIoBackend::new(qd),
         })
     }
 
@@ -94,7 +81,6 @@ impl DirectBlockIo {
                 ));
             }
         }
-
         for chunk in writes.chunks(self.queue_depth) {
             self.write_chunk(chunk)?;
         }
@@ -122,7 +108,6 @@ impl DirectBlockIo {
                 ));
             }
         }
-
         let mut offset = 0usize;
         while offset < reads.len() {
             let end = (offset + self.queue_depth).min(reads.len());
@@ -132,27 +117,27 @@ impl DirectBlockIo {
         Ok(())
     }
 
-    fn write_chunk(&mut self, chunk: &[DirectBlockWrite<'_>]) -> Result<(), CpuMoeError> {
-        let max_len = chunk
-            .iter()
-            .map(|w| w.data.len())
-            .max()
-            .unwrap_or(DIRECT_BLOCK_ALIGN);
-        let slot_bytes = max_len.next_multiple_of(DIRECT_BLOCK_ALIGN);
-        let needed = chunk
-            .len()
+    fn ensure_chunk_slots(&mut self, count: usize, max_len: usize) -> Result<usize, CpuMoeError> {
+        let slot_bytes = max_len
+            .max(DIRECT_BLOCK_ALIGN)
+            .next_multiple_of(DIRECT_BLOCK_ALIGN);
+        let needed = count
             .checked_mul(slot_bytes)
             .ok_or(CpuMoeError::InvalidArgument(
-                "DirectBlockIo write buffer overflow",
+                "DirectBlockIo buffer overflow",
             ))?;
         self.bounce.ensure_size(needed)?;
+        Ok(slot_bytes)
+    }
+
+    fn write_chunk(&mut self, chunk: &[DirectBlockWrite<'_>]) -> Result<(), CpuMoeError> {
+        let max_len = chunk.iter().map(|w| w.data.len()).max().unwrap_or(0);
+        let slot_bytes = self.ensure_chunk_slots(chunk.len(), max_len)?;
 
         let mut opened: Vec<(File, PathBuf, &Path, usize)> = Vec::with_capacity(chunk.len());
         for (i, w) in chunk.iter().enumerate() {
-            if let Some(parent) = w.path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)?;
-                }
+            if let Some(parent) = w.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent)?;
             }
             let tmp_path = tmp_path_for(w.path);
             let file = match open_direct_write(&tmp_path) {
@@ -166,20 +151,24 @@ impl DirectBlockIo {
             opened.push((file, tmp_path, w.path, w.data.len()));
         }
 
-        let write_res = self.execute_writes(&opened, slot_bytes);
-        if let Err(err) = write_res {
+        let refs: Vec<(&File, usize)> = opened.iter().map(|(f, _, _, len)| (f, *len)).collect();
+        if let Err(err) =
+            self.backend
+                .run_rw_batch(IoDir::Write, &mut self.bounce, slot_bytes, &refs)
+        {
             cleanup_opened_tmps(opened);
             return Err(err);
         }
 
-        // L3 `.blk` files are rebuildable cache entries written with `O_DIRECT` + atomic `.tmp`
-        // rename and verified by `XDKBLK01` checksum + SHA-256 on load; skip per-file `fdatasync`
-        // so multi-hundred-block checkpoints commit at NVMe bandwidth instead of journal-flush rate.
-        let mut rename_pairs: Vec<(PathBuf, &Path)> = Vec::with_capacity(opened.len());
-        for (file, tmp, dst, _) in opened {
-            drop(file);
-            rename_pairs.push((tmp, dst));
-        }
+        // L3 `.blk` files are rebuildable cache entries verified by `XDKBLK01` checksum + SHA-256
+        // on load; skip per-file `fdatasync` so checkpoints commit at NVMe bandwidth.
+        let rename_pairs: Vec<(PathBuf, &Path)> = opened
+            .into_iter()
+            .map(|(file, tmp, dst, _)| {
+                drop(file);
+                (tmp, dst)
+            })
+            .collect();
         for (idx, (tmp, dst)) in rename_pairs.iter().enumerate() {
             if let Err(err) = fs::rename(tmp, dst) {
                 for (rem_tmp, _) in &rename_pairs[idx..] {
@@ -191,116 +180,24 @@ impl DirectBlockIo {
         Ok(())
     }
 
-    fn execute_writes(
-        &mut self,
-        opened: &[(File, PathBuf, &Path, usize)],
-        slot_bytes: usize,
-    ) -> Result<(), CpuMoeError> {
-        #[cfg(target_os = "linux")]
-        if let DirectIoBackend::IoUring(ref mut ring) = self.backend {
-            let mut offsets = vec![0usize; opened.len()];
-            loop {
-                let mut submitted = 0usize;
-                for (idx, (file, _, _, total_len)) in opened.iter().enumerate() {
-                    let off = offsets[idx];
-                    if off >= *total_len {
-                        continue;
-                    }
-                    let rem = *total_len - off;
-                    // SAFETY: `self.bounce` stays live & unmoved until all submitted CQEs complete,
-                    // and `off + rem == *total_len <= slot_bytes`.
-                    let ptr = unsafe { self.bounce.slot_ptr(idx, slot_bytes).add(off) };
-                    let entry = io_uring::opcode::Write::new(
-                        io_uring::types::Fd(file.as_raw_fd()),
-                        ptr,
-                        rem as u32,
-                    )
-                    .offset(off as u64)
-                    .build()
-                    .user_data(idx as u64);
-                    // SAFETY: SQE pointers reference `self.bounce` which outlives the submit_and_wait call.
-                    unsafe {
-                        ring.submission().push(&entry).map_err(|_| {
-                            CpuMoeError::InvalidArgument("io_uring write submission queue full")
-                        })?;
-                    }
-                    submitted += 1;
-                }
-                if submitted == 0 {
-                    return Ok(());
-                }
-                submit_and_wait_all(ring, submitted)?;
-                let mut cq = ring.completion();
-                let mut first_err: Option<io::Error> = None;
-                for _ in 0..submitted {
-                    let cqe = cq.next().ok_or_else(|| {
-                        io::Error::other("io_uring write completion queue missing entry")
-                    })?;
-                    let idx = cqe.user_data() as usize;
-                    let res = cqe.result();
-                    match res.cmp(&0) {
-                        std::cmp::Ordering::Less => {
-                            if first_err.is_none() {
-                                first_err = Some(io::Error::from_raw_os_error(-res));
-                            }
-                        }
-                        std::cmp::Ordering::Equal => {
-                            if first_err.is_none() {
-                                first_err = Some(io::Error::new(
-                                    io::ErrorKind::WriteZero,
-                                    "io_uring write returned 0 bytes",
-                                ));
-                            }
-                        }
-                        std::cmp::Ordering::Greater => {
-                            offsets[idx] = offsets[idx].saturating_add(res as usize);
-                        }
-                    }
-                }
-                drop(cq);
-                if let Some(err) = first_err {
-                    return Err(err.into());
-                }
-            }
-        }
-
-        for (idx, (file, _, _, total_len)) in opened.iter().enumerate() {
-            let buf = &self.bounce.slot_slice(idx, slot_bytes)[..*total_len];
-            pwrite_all(file, 0, buf)?;
-        }
-        Ok(())
-    }
-
     fn read_chunk(
         &mut self,
         chunk: &[DirectBlockRead<'_>],
         out: &mut [Vec<u8>],
     ) -> Result<(), CpuMoeError> {
-        let max_len = chunk
-            .iter()
-            .map(|r| r.expected_len)
-            .max()
-            .unwrap_or(DIRECT_BLOCK_ALIGN);
-        let slot_bytes = max_len.next_multiple_of(DIRECT_BLOCK_ALIGN);
-        let needed = chunk
-            .len()
-            .checked_mul(slot_bytes)
-            .ok_or(CpuMoeError::InvalidArgument(
-                "DirectBlockIo read buffer overflow",
-            ))?;
-        self.bounce.ensure_size(needed)?;
+        let max_len = chunk.iter().map(|r| r.expected_len).max().unwrap_or(0);
+        let slot_bytes = self.ensure_chunk_slots(chunk.len(), max_len)?;
 
         let mut files: Vec<(File, usize)> = Vec::with_capacity(chunk.len());
         for r in chunk {
             let (file, _) = open_direct_read(r.path)?;
-            let meta = file.metadata()?;
-            if meta.len() < r.expected_len as u64 {
+            let len = file.metadata()?.len();
+            if len < r.expected_len as u64 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     format!(
-                        "block {} shorter than expected ({} < {})",
+                        "block {} shorter than expected ({len} < {})",
                         r.path.display(),
-                        meta.len(),
                         r.expected_len
                     ),
                 )
@@ -309,92 +206,13 @@ impl DirectBlockIo {
             files.push((file, r.expected_len));
         }
 
-        self.execute_reads(&files, slot_bytes)?;
-
+        let refs: Vec<(&File, usize)> = files.iter().map(|(f, len)| (f, *len)).collect();
+        self.backend
+            .run_rw_batch(IoDir::Read, &mut self.bounce, slot_bytes, &refs)?;
         for (idx, (_, expected_len)) in files.iter().enumerate() {
             let src = &self.bounce.slot_slice(idx, slot_bytes)[..*expected_len];
             out[idx].resize(*expected_len, 0);
             out[idx].copy_from_slice(src);
-        }
-        Ok(())
-    }
-
-    fn execute_reads(
-        &mut self,
-        files: &[(File, usize)],
-        slot_bytes: usize,
-    ) -> Result<(), CpuMoeError> {
-        #[cfg(target_os = "linux")]
-        if let DirectIoBackend::IoUring(ref mut ring) = self.backend {
-            let mut offsets = vec![0usize; files.len()];
-            loop {
-                let mut submitted = 0usize;
-                for (idx, (file, total_len)) in files.iter().enumerate() {
-                    let off = offsets[idx];
-                    if off >= *total_len {
-                        continue;
-                    }
-                    let rem = *total_len - off;
-                    // SAFETY: `self.bounce` stays live & unmoved until all submitted CQEs complete,
-                    // and `off + rem == *total_len <= slot_bytes`.
-                    let ptr = unsafe { self.bounce.slot_ptr_mut(idx, slot_bytes).add(off) };
-                    let entry = io_uring::opcode::Read::new(
-                        io_uring::types::Fd(file.as_raw_fd()),
-                        ptr,
-                        rem as u32,
-                    )
-                    .offset(off as u64)
-                    .build()
-                    .user_data(idx as u64);
-                    // SAFETY: SQE pointers reference `self.bounce` which outlives submit_and_wait.
-                    unsafe {
-                        ring.submission().push(&entry).map_err(|_| {
-                            CpuMoeError::InvalidArgument("io_uring read submission queue full")
-                        })?;
-                    }
-                    submitted += 1;
-                }
-                if submitted == 0 {
-                    return Ok(());
-                }
-                submit_and_wait_all(ring, submitted)?;
-                let mut cq = ring.completion();
-                let mut first_err: Option<io::Error> = None;
-                for _ in 0..submitted {
-                    let cqe = cq.next().ok_or_else(|| {
-                        io::Error::other("io_uring read completion queue missing entry")
-                    })?;
-                    let idx = cqe.user_data() as usize;
-                    let res = cqe.result();
-                    match res.cmp(&0) {
-                        std::cmp::Ordering::Less => {
-                            if first_err.is_none() {
-                                first_err = Some(io::Error::from_raw_os_error(-res));
-                            }
-                        }
-                        std::cmp::Ordering::Equal => {
-                            if first_err.is_none() {
-                                first_err = Some(io::Error::new(
-                                    io::ErrorKind::UnexpectedEof,
-                                    "unexpected EOF on io_uring block read",
-                                ));
-                            }
-                        }
-                        std::cmp::Ordering::Greater => {
-                            offsets[idx] = offsets[idx].saturating_add(res as usize);
-                        }
-                    }
-                }
-                drop(cq);
-                if let Some(err) = first_err {
-                    return Err(err.into());
-                }
-            }
-        }
-
-        for (idx, (file, total_len)) in files.iter().enumerate() {
-            let dst = &mut self.bounce.slot_mut(idx, slot_bytes)[..*total_len];
-            pread_exact(file, 0, dst)?;
         }
         Ok(())
     }
@@ -413,68 +231,6 @@ fn cleanup_opened_tmps(opened: Vec<(File, PathBuf, &Path, usize)>) {
     }
 }
 
-fn pwrite_all(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        while !buf.is_empty() {
-            match file.write_at(buf, offset) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "pwrite returned 0 bytes",
-                    ));
-                }
-                Ok(n) => {
-                    buf = &buf[n..];
-                    offset += n as u64;
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        use std::io::{Seek, SeekFrom, Write};
-        let mut f = file.try_clone()?;
-        f.seek(SeekFrom::Start(offset))?;
-        f.write_all(buf)
-    }
-}
-
-fn pread_exact(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        while !buf.is_empty() {
-            match file.read_at(buf, offset) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "unexpected EOF on pread",
-                    ));
-                }
-                Ok(n) => {
-                    buf = &mut buf[n..];
-                    offset += n as u64;
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut f = file.try_clone()?;
-        f.seek(SeekFrom::Start(offset))?;
-        f.read_exact(buf)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,7 +238,6 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TempDirGuard(PathBuf);
-
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
@@ -501,10 +256,11 @@ mod tests {
         let _guard = TempDirGuard(dir.clone());
 
         let mut io_engine = DirectBlockIo::new(4, DIRECT_BLOCK_ALIGN).unwrap();
-        let p0 = dir.join("sub0").join("b0.blk");
-        let p1 = dir.join("sub1").join("b1.blk");
-        let p2 = dir.join("sub2").join("b2.blk");
-
+        let (p0, p1, p2) = (
+            dir.join("sub0").join("b0.blk"),
+            dir.join("sub1").join("b1.blk"),
+            dir.join("sub2").join("b2.blk"),
+        );
         let b0: Vec<u8> = (0..8192usize).map(|i| ((i * 7 + 1) & 0xff) as u8).collect();
         let b1: Vec<u8> = (0..12_288usize)
             .map(|i| ((i * 13 + 3) & 0xff) as u8)
@@ -513,15 +269,13 @@ mod tests {
             .map(|i| ((i * 29 + 5) & 0xff) as u8)
             .collect();
 
-        // Unaligned write rejected cleanly.
         assert!(io_engine
             .write_blocks_batch(&[DirectBlockWrite {
                 path: &p0,
-                data: &[1u8; 100],
+                data: &[1u8; 100]
             }])
             .is_err());
 
-        // Batched atomic write grows bounce buffer automatically and leaves zero `.tmp` residue.
         io_engine
             .write_blocks_batch(&[
                 DirectBlockWrite {
@@ -542,8 +296,7 @@ mod tests {
         assert!(!tmp_path_for(&p1).exists());
         assert!(!tmp_path_for(&p2).exists());
 
-        // Batched concurrent read matches written payloads bit-for-bit.
-        let mut outs = vec![Vec::new(), Vec::new(), Vec::new()];
+        let mut outs = vec![Vec::new(); 3];
         io_engine
             .read_blocks_batch(
                 &[
@@ -567,7 +320,6 @@ mod tests {
         assert_eq!(outs[1], b1);
         assert_eq!(outs[2], b2);
 
-        // Truncated block rejected cleanly.
         let f = OpenOptions::new().write(true).open(&p0).unwrap();
         f.set_len(4096).unwrap();
         drop(f);
@@ -576,7 +328,7 @@ mod tests {
             .read_blocks_batch(
                 &[DirectBlockRead {
                     path: &p0,
-                    expected_len: b0.len(),
+                    expected_len: b0.len()
                 }],
                 &mut trunc_out,
             )
