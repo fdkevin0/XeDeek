@@ -105,63 +105,28 @@ impl ModelFamily {
     /// Declarative runtime capability profile for this model family.
     #[must_use]
     pub const fn capabilities(self) -> ModelFamilyCapabilities {
+        const fn caps(
+            [ple, kv, headroom, l2, prune]: [bool; 5],
+            max_batch_size: usize,
+        ) -> ModelFamilyCapabilities {
+            ModelFamilyCapabilities {
+                supports_ple_quant: ple,
+                supports_kv_quant: kv,
+                supports_vram_headroom: headroom,
+                supports_l2_cache: l2,
+                supports_moe_pruning: prune,
+                max_batch_size,
+            }
+        }
+        // Columns: [ple_quant, kv_quant, vram_headroom, l2_cache, moe_pruning]
         match self {
-            Self::FlashNextMoe => ModelFamilyCapabilities {
-                supports_ple_quant: true,
-                supports_kv_quant: false,
-                supports_vram_headroom: false,
-                supports_l2_cache: true,
-                supports_moe_pruning: false,
-                max_batch_size: 8,
-            },
-            Self::Qwen38Dense => ModelFamilyCapabilities {
-                supports_ple_quant: false,
-                supports_kv_quant: false,
-                supports_vram_headroom: false,
-                supports_l2_cache: true,
-                supports_moe_pruning: false,
-                max_batch_size: 4,
-            },
-            Self::InklingLoopedMoe => ModelFamilyCapabilities {
-                supports_ple_quant: false,
-                supports_kv_quant: false,
-                supports_vram_headroom: false,
-                supports_l2_cache: false,
-                supports_moe_pruning: true,
-                max_batch_size: 1,
-            },
-            Self::Qwen3Dense => ModelFamilyCapabilities {
-                supports_ple_quant: false,
-                supports_kv_quant: true,
-                supports_vram_headroom: false,
-                supports_l2_cache: true,
-                supports_moe_pruning: false,
-                max_batch_size: 8,
-            },
-            Self::HybridMoe => ModelFamilyCapabilities {
-                supports_ple_quant: false,
-                supports_kv_quant: true,
-                supports_vram_headroom: true,
-                supports_l2_cache: true,
-                supports_moe_pruning: true,
-                max_batch_size: 8,
-            },
-            Self::MlaMoe => ModelFamilyCapabilities {
-                supports_ple_quant: false,
-                supports_kv_quant: false,
-                supports_vram_headroom: true,
-                supports_l2_cache: true,
-                supports_moe_pruning: false,
-                max_batch_size: 1,
-            },
-            Self::Eagle3Draft | Self::GptOssMoe => ModelFamilyCapabilities {
-                supports_ple_quant: false,
-                supports_kv_quant: false,
-                supports_vram_headroom: false,
-                supports_l2_cache: false,
-                supports_moe_pruning: false,
-                max_batch_size: 1,
-            },
+            Self::FlashNextMoe => caps([true, false, false, true, false], 8),
+            Self::Qwen38Dense => caps([false, false, false, true, false], 4),
+            Self::InklingLoopedMoe => caps([false, false, false, false, true], 1),
+            Self::Qwen3Dense => caps([false, true, false, true, false], 8),
+            Self::HybridMoe => caps([false, true, true, true, true], 8),
+            Self::MlaMoe => caps([false, false, true, true, false], 1),
+            Self::Eagle3Draft | Self::GptOssMoe => caps([false; 5], 1),
         }
     }
 
@@ -209,258 +174,201 @@ impl core::fmt::Display for ModelFamily {
     }
 }
 
-/// Unified runtime configuration for Qwen3, EAGLE-3, Sparse MoE, Inkling-2-Mini, and Qwen3.8 models.
-///
-/// Decouples `hidden_size` from `q_dim = num_attention_heads * head_dim` because models such as
-/// Qwen3-0.6B have `hidden_size = 1024` while `q_dim = 2048`.
-///
-/// # Example
-///
-/// ```
-/// use xedeek_core::ModelConfig;
-///
-/// let cfg = ModelConfig::qwen38_flash_next();
-/// cfg.validate().expect("built-in preset is valid");
-/// assert_eq!(cfg.num_full_attn_layers(), 12);
-/// assert!(cfg.is_gdn_layer(0));
-/// assert!(!cfg.is_gdn_layer(3));
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ModelConfig {
-    /// Model architecture family (makes mutually incompatible extensions unrepresentable).
-    pub family: ModelFamily,
-    /// Number of physical transformer layers.
-    pub num_hidden_layers: u32,
-    /// Residual stream width.
-    pub hidden_size: u32,
-    /// Dense MLP intermediate width.
-    pub intermediate_size: u32,
-    /// Number of query attention heads.
-    pub num_attention_heads: u32,
-    /// Number of key/value attention heads.
-    pub num_key_value_heads: u32,
-    /// Per-head dimension.
-    pub head_dim: u32,
-    /// Full vocabulary size.
-    pub vocab_size: u32,
-    /// Active LM head vocabulary size (may be pruned for draft models).
-    pub active_lm_head_vocab: u32,
-    /// Maximum positional embedding length.
-    pub max_position_embeddings: u32,
-    /// RMSNorm epsilon.
-    pub rms_norm_eps: f32,
-    /// RoPE base frequency theta.
-    pub rope_theta: f32,
-    /// `true` if embeddings are tied to LM head.
-    pub tie_word_embeddings: bool,
+macro_rules! define_model_config {
+    (
+        $(#[$struct_meta:meta])*
+        pub struct ModelConfig {
+            $($(#[$field_meta:meta])* pub $field:ident : $ty:ty = $default:expr,)*
+        }
+    ) => {
+        $(#[$struct_meta])*
+        pub struct ModelConfig {
+            $($(#[$field_meta])* pub $field: $ty,)*
+        }
 
-    // EAGLE-3 metadata
-    /// `true` if hidden norm is applied before the residual add.
-    pub norm_before_residual: bool,
-    /// `true` for QK-norm, `false` otherwise.
-    pub has_qk_norm: bool,
-    /// Explicit QKV input dimension (`0` defaults to `hidden_size`).
-    pub qkv_input_dim: u32,
-    /// Number of auxiliary target layers fused by EAGLE-3.
-    pub num_aux_layers: u32,
-    /// Auxiliary target layer indices.
-    pub aux_layer_ids: [u32; EAGLE3_MAX_AUX_LAYERS],
-
-    // Sparse MoE metadata
-    /// Total routed experts per MoE layer.
-    pub num_experts: u32,
-    /// Active experts per token (`top_k`).
-    pub num_experts_per_tok: u32,
-    /// Per-expert MLP intermediate size.
-    pub moe_intermediate_size: u32,
-    /// `true` to renormalize top-k routing probabilities.
-    pub norm_topk_prob: bool,
-    /// Sparse MoE layer stride.
-    pub decoder_sparse_step: u32,
-    /// Number of shared experts.
-    pub num_shared_experts: u32,
-
-    // Looped / Inkling-2-Mini metadata
-    /// First physical layer in the looped core.
-    pub loop_start_layer: u32,
-    /// Exclusive end physical layer in the looped core.
-    pub loop_end_layer: u32,
-    /// Loop pass count.
-    pub loop_count: u32,
-    /// Sliding-window attention size (`0` = full).
-    pub swa_window_size: u32,
-    /// Global attention stride.
-    pub global_attn_stride: u32,
-    /// Short conv tap count.
-    pub sconv_taps: u32,
-    /// Cross-pass controller rank.
-    pub controller_rank: u32,
-    /// Softcap for SwiGLU gate (`0.0` = uncapped).
-    pub swiglu_gate_cap: f32,
-    /// Softcap for SwiGLU up (`0.0` = uncapped).
-    pub swiglu_up_cap: f32,
-    /// Final logit softcap (`0.0` = disabled).
-    pub final_logit_softcap: f32,
-    /// QK clip threshold (`0.0` = disabled).
-    pub qk_clip: f32,
-    /// Relative position bias clip (`0.0` = disabled).
-    pub rel_pos_clip: f32,
-    /// MoE routing scale factor (must be `> 0.0`).
-    pub route_scale: f32,
-    /// `true` for sigmoid router, `false` for softmax router.
-    pub router_use_sigmoid: bool,
-    /// AttnRes block boundary stride.
-    pub attnres_block_size: u32,
-
-    // Qwen3.8 / Qwen4 hybrid GDN metadata
-    /// Stride of full-attention layers (`4` -> 3 GDN : 1 Full).
-    pub full_attn_stride: u32,
-    /// GDN key head count.
-    pub gdn_num_k_heads: u32,
-    /// GDN value head count.
-    pub gdn_num_v_heads: u32,
-    /// GDN head dimension.
-    pub gdn_head_dim: u32,
-    /// GDN conv1d kernel size.
-    pub gdn_conv_k: u32,
-    /// Partial RoPE dimension (`0` = full `head_dim`).
-    pub partial_rotary_dim: u32,
-    /// Full-attention output gate activation.
-    pub attn_gate_type: AttnGateType,
-    /// GDN (`linear_attn`) output gate activation (`None` falls back to `attn_gate_type`).
-    pub gdn_gate_type: AttnGateType,
-    /// QSA indexer head count.
-    pub qsa_indexer_heads: u32,
-    /// QSA indexer head dimension.
-    pub qsa_indexer_head_dim: u32,
-    /// QSA compression factor.
-    pub qsa_compress: u32,
-    /// QSA sparse budget.
-    pub qsa_budget: u32,
-    /// Hyper-Connections stream count.
-    pub hc_count: u32,
-    /// Hyper-Connections low-rank dimension.
-    pub hc_lowrank: u32,
-    /// Shared expert intermediate width.
-    pub shared_inter: u32,
-    /// PLE layer index.
-    pub ple_layer: u32,
-    /// PLE n-gram length.
-    pub ple_ngram: u32,
-    /// PLE head count.
-    pub ple_heads: u32,
-    /// PLE per-head dimension.
-    pub ple_dim: u32,
-
-    // GptOss extensions
-    /// Whether `self_attn.{q,k,v,o}_proj` carry additive FP16 biases (`gpt-oss`).
-    pub has_attention_bias: bool,
-    /// Clamped SwiGLU limit (`7.0` for `gpt-oss`; `0.0` disables clamping).
-    pub swiglu_limit: f32,
-    /// Optional YaRN long-context RoPE parameters (`None` = standard RoPE).
-    pub rope_yarn: Option<RopeYarnParams>,
-
-    // Unified MLA (`GLM-4.7-Flash` / `DeepSeek-V3`) extensions
-    /// Query LoRA compression rank (`768` GLM-4.7-Flash, `1536` DeepSeek-V3).
-    pub q_lora_rank: u32,
-    /// KV latent compression rank (`512`).
-    pub kv_lora_rank: u32,
-    /// Non-RoPE query/key head dimension (`192` GLM-4.7-Flash, `128` DeepSeek-V3).
-    pub qk_nope_head_dim: u32,
-    /// RoPE query/key head dimension (`64`).
-    pub qk_rope_head_dim: u32,
-    /// Value head dimension (`256` GLM-4.7-Flash, `128` DeepSeek-V3).
-    pub v_head_dim: u32,
-    /// Number of leading dense MLP layers before Sparse MoE begins (`1` GLM, `3` DeepSeek).
-    pub first_k_dense_replace: u32,
-    /// `noaux_tc` MoE router expert group count (`1` GLM, `8` DeepSeek).
-    pub n_group: u32,
-    /// `noaux_tc` MoE router retained group count (`1` GLM, `4` DeepSeek).
-    pub topk_group: u32,
-    /// `noaux_tc` MoE routed weight scaling factor (`1.8` GLM, `2.5` DeepSeek).
-    pub routed_scaling_factor: f32,
-    /// Whether MLA RoPE pairs even/odd interleaved channels (`true` for GLM-4.7-Flash & DeepSeek-V3).
-    pub rope_interleave: bool,
-    /// DeepSeek-V3 YaRN `mscale_all_dim` exponent (`1.0` DeepSeek-V3, `0.0` GLM-4.7-Flash).
-    pub mscale_all_dim: f32,
+        impl Default for ModelConfig {
+            fn default() -> Self {
+                Self { $($field: $default,)* }
+            }
+        }
+    };
 }
 
-impl Default for ModelConfig {
-    fn default() -> Self {
-        Self {
-            family: ModelFamily::Qwen3Dense,
-            num_hidden_layers: 0,
-            hidden_size: 0,
-            intermediate_size: 0,
-            num_attention_heads: 0,
-            num_key_value_heads: 0,
-            head_dim: 128,
-            vocab_size: 151_936,
-            active_lm_head_vocab: 151_936,
-            max_position_embeddings: 40_960,
-            rms_norm_eps: 1e-6,
-            rope_theta: 1_000_000.0,
-            tie_word_embeddings: false,
-            norm_before_residual: false,
-            has_qk_norm: true,
-            qkv_input_dim: 0,
-            num_aux_layers: 0,
-            aux_layer_ids: [0; EAGLE3_MAX_AUX_LAYERS],
-            num_experts: 0,
-            num_experts_per_tok: 0,
-            moe_intermediate_size: 0,
-            norm_topk_prob: true,
-            decoder_sparse_step: 1,
-            num_shared_experts: 0,
-            loop_start_layer: 0,
-            loop_end_layer: 0,
-            loop_count: 1,
-            swa_window_size: 0,
-            global_attn_stride: 0,
-            sconv_taps: 0,
-            controller_rank: 0,
-            swiglu_gate_cap: 0.0,
-            swiglu_up_cap: 0.0,
-            final_logit_softcap: 0.0,
-            qk_clip: 0.0,
-            rel_pos_clip: 0.0,
-            route_scale: 1.0,
-            router_use_sigmoid: false,
-            attnres_block_size: 0,
-            full_attn_stride: 0,
-            gdn_num_k_heads: 0,
-            gdn_num_v_heads: 0,
-            gdn_head_dim: 0,
-            gdn_conv_k: 0,
-            partial_rotary_dim: 0,
-            attn_gate_type: AttnGateType::None,
-            gdn_gate_type: AttnGateType::None,
-            qsa_indexer_heads: 0,
-            qsa_indexer_head_dim: 0,
-            qsa_compress: 0,
-            qsa_budget: 0,
-            hc_count: 0,
-            hc_lowrank: 0,
-            shared_inter: 0,
-            ple_layer: 0,
-            ple_ngram: 0,
-            ple_heads: 0,
-            ple_dim: 0,
-            has_attention_bias: false,
-            swiglu_limit: 0.0,
-            rope_yarn: None,
-            q_lora_rank: 0,
-            kv_lora_rank: 0,
-            qk_nope_head_dim: 0,
-            qk_rope_head_dim: 0,
-            v_head_dim: 0,
-            first_k_dense_replace: 0,
-            n_group: 1,
-            topk_group: 1,
-            routed_scaling_factor: 1.0,
-            rope_interleave: false,
-            mscale_all_dim: 0.0,
-        }
+define_model_config! {
+    /// Unified runtime configuration for Qwen3, EAGLE-3, Sparse MoE, Inkling-2-Mini, and Qwen3.8 models.
+    ///
+    /// Decouples `hidden_size` from `q_dim = num_attention_heads * head_dim` because models such as
+    /// Qwen3-0.6B have `hidden_size = 1024` while `q_dim = 2048`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use xedeek_core::ModelConfig;
+    ///
+    /// let cfg = ModelConfig::qwen38_flash_next();
+    /// cfg.validate().expect("built-in preset is valid");
+    /// assert_eq!(cfg.num_full_attn_layers(), 12);
+    /// assert!(cfg.is_gdn_layer(0));
+    /// assert!(!cfg.is_gdn_layer(3));
+    /// ```
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct ModelConfig {
+        /// Model architecture family (makes mutually incompatible extensions unrepresentable).
+        pub family: ModelFamily = ModelFamily::Qwen3Dense,
+        /// Number of physical transformer layers.
+        pub num_hidden_layers: u32 = 0,
+        /// Residual stream width.
+        pub hidden_size: u32 = 0,
+        /// Dense MLP intermediate width.
+        pub intermediate_size: u32 = 0,
+        /// Number of query attention heads.
+        pub num_attention_heads: u32 = 0,
+        /// Number of key/value attention heads.
+        pub num_key_value_heads: u32 = 0,
+        /// Per-head dimension.
+        pub head_dim: u32 = 128,
+        /// Full vocabulary size.
+        pub vocab_size: u32 = 151_936,
+        /// Active LM head vocabulary size (may be pruned for draft models).
+        pub active_lm_head_vocab: u32 = 151_936,
+        /// Maximum positional embedding length.
+        pub max_position_embeddings: u32 = 40_960,
+        /// RMSNorm epsilon.
+        pub rms_norm_eps: f32 = 1e-6,
+        /// RoPE base frequency theta.
+        pub rope_theta: f32 = 1_000_000.0,
+        /// `true` if embeddings are tied to LM head.
+        pub tie_word_embeddings: bool = false,
+
+        // EAGLE-3 metadata
+        /// `true` if hidden norm is applied before the residual add.
+        pub norm_before_residual: bool = false,
+        /// `true` for QK-norm, `false` otherwise.
+        pub has_qk_norm: bool = true,
+        /// Explicit QKV input dimension (`0` defaults to `hidden_size`).
+        pub qkv_input_dim: u32 = 0,
+        /// Number of auxiliary target layers fused by EAGLE-3.
+        pub num_aux_layers: u32 = 0,
+        /// Auxiliary target layer indices.
+        pub aux_layer_ids: [u32; EAGLE3_MAX_AUX_LAYERS] = [0; EAGLE3_MAX_AUX_LAYERS],
+
+        // Sparse MoE metadata
+        /// Total routed experts per MoE layer.
+        pub num_experts: u32 = 0,
+        /// Active experts per token (`top_k`).
+        pub num_experts_per_tok: u32 = 0,
+        /// Per-expert MLP intermediate size.
+        pub moe_intermediate_size: u32 = 0,
+        /// `true` to renormalize top-k routing probabilities.
+        pub norm_topk_prob: bool = true,
+        /// Sparse MoE layer stride.
+        pub decoder_sparse_step: u32 = 1,
+        /// Number of shared experts.
+        pub num_shared_experts: u32 = 0,
+
+        // Looped / Inkling-2-Mini metadata
+        /// First physical layer in the looped core.
+        pub loop_start_layer: u32 = 0,
+        /// Exclusive end physical layer in the looped core.
+        pub loop_end_layer: u32 = 0,
+        /// Loop pass count.
+        pub loop_count: u32 = 1,
+        /// Sliding-window attention size (`0` = full).
+        pub swa_window_size: u32 = 0,
+        /// Global attention stride.
+        pub global_attn_stride: u32 = 0,
+        /// Short conv tap count.
+        pub sconv_taps: u32 = 0,
+        /// Cross-pass controller rank.
+        pub controller_rank: u32 = 0,
+        /// Softcap for SwiGLU gate (`0.0` = uncapped).
+        pub swiglu_gate_cap: f32 = 0.0,
+        /// Softcap for SwiGLU up (`0.0` = uncapped).
+        pub swiglu_up_cap: f32 = 0.0,
+        /// Final logit softcap (`0.0` = disabled).
+        pub final_logit_softcap: f32 = 0.0,
+        /// QK clip threshold (`0.0` = disabled).
+        pub qk_clip: f32 = 0.0,
+        /// Relative position bias clip (`0.0` = disabled).
+        pub rel_pos_clip: f32 = 0.0,
+        /// MoE routing scale factor (must be `> 0.0`).
+        pub route_scale: f32 = 1.0,
+        /// `true` for sigmoid router, `false` for softmax router.
+        pub router_use_sigmoid: bool = false,
+        /// AttnRes block boundary stride.
+        pub attnres_block_size: u32 = 0,
+
+        // Qwen3.8 / Qwen4 hybrid GDN metadata
+        /// Stride of full-attention layers (`4` -> 3 GDN : 1 Full).
+        pub full_attn_stride: u32 = 0,
+        /// GDN key head count.
+        pub gdn_num_k_heads: u32 = 0,
+        /// GDN value head count.
+        pub gdn_num_v_heads: u32 = 0,
+        /// GDN head dimension.
+        pub gdn_head_dim: u32 = 0,
+        /// GDN conv1d kernel size.
+        pub gdn_conv_k: u32 = 0,
+        /// Partial RoPE dimension (`0` = full `head_dim`).
+        pub partial_rotary_dim: u32 = 0,
+        /// Full-attention output gate activation.
+        pub attn_gate_type: AttnGateType = AttnGateType::None,
+        /// GDN (`linear_attn`) output gate activation (`None` falls back to `attn_gate_type`).
+        pub gdn_gate_type: AttnGateType = AttnGateType::None,
+        /// QSA indexer head count.
+        pub qsa_indexer_heads: u32 = 0,
+        /// QSA indexer head dimension.
+        pub qsa_indexer_head_dim: u32 = 0,
+        /// QSA compression factor.
+        pub qsa_compress: u32 = 0,
+        /// QSA sparse budget.
+        pub qsa_budget: u32 = 0,
+        /// Hyper-Connections stream count.
+        pub hc_count: u32 = 0,
+        /// Hyper-Connections low-rank dimension.
+        pub hc_lowrank: u32 = 0,
+        /// Shared expert intermediate width.
+        pub shared_inter: u32 = 0,
+        /// PLE layer index.
+        pub ple_layer: u32 = 0,
+        /// PLE n-gram length.
+        pub ple_ngram: u32 = 0,
+        /// PLE head count.
+        pub ple_heads: u32 = 0,
+        /// PLE per-head dimension.
+        pub ple_dim: u32 = 0,
+
+        // GptOss extensions
+        /// Whether `self_attn.{q,k,v,o}_proj` carry additive FP16 biases (`gpt-oss`).
+        pub has_attention_bias: bool = false,
+        /// Clamped SwiGLU limit (`7.0` for `gpt-oss`; `0.0` disables clamping).
+        pub swiglu_limit: f32 = 0.0,
+        /// Optional YaRN long-context RoPE parameters (`None` = standard RoPE).
+        pub rope_yarn: Option<RopeYarnParams> = None,
+
+        // Unified MLA (`GLM-4.7-Flash` / `DeepSeek-V3`) extensions
+        /// Query LoRA compression rank (`768` GLM-4.7-Flash, `1536` DeepSeek-V3).
+        pub q_lora_rank: u32 = 0,
+        /// KV latent compression rank (`512`).
+        pub kv_lora_rank: u32 = 0,
+        /// Non-RoPE query/key head dimension (`192` GLM-4.7-Flash, `128` DeepSeek-V3).
+        pub qk_nope_head_dim: u32 = 0,
+        /// RoPE query/key head dimension (`64`).
+        pub qk_rope_head_dim: u32 = 0,
+        /// Value head dimension (`256` GLM-4.7-Flash, `128` DeepSeek-V3).
+        pub v_head_dim: u32 = 0,
+        /// Number of leading dense MLP layers before Sparse MoE begins (`1` GLM, `3` DeepSeek).
+        pub first_k_dense_replace: u32 = 0,
+        /// `noaux_tc` MoE router expert group count (`1` GLM, `8` DeepSeek).
+        pub n_group: u32 = 1,
+        /// `noaux_tc` MoE router retained group count (`1` GLM, `4` DeepSeek).
+        pub topk_group: u32 = 1,
+        /// `noaux_tc` MoE routed weight scaling factor (`1.8` GLM, `2.5` DeepSeek).
+        pub routed_scaling_factor: f32 = 1.0,
+        /// Whether MLA RoPE pairs even/odd interleaved channels (`true` for GLM-4.7-Flash & DeepSeek-V3).
+        pub rope_interleave: bool = false,
+        /// DeepSeek-V3 YaRN `mscale_all_dim` exponent (`1.0` DeepSeek-V3, `0.0` GLM-4.7-Flash).
+        pub mscale_all_dim: f32 = 0.0,
     }
 }
 
@@ -645,183 +553,172 @@ impl ModelConfig {
         self.validate_family_extensions()
     }
 
-    fn validate_dimensions(&self) -> Result<(), CoreError> {
-        let Some(q_dim) = self.num_attention_heads.checked_mul(self.head_dim) else {
-            return Err(CoreError::InvalidConfig("ModelConfig q_dim overflow"));
-        };
-        let Some(kv_dim) = self.num_key_value_heads.checked_mul(self.head_dim) else {
-            return Err(CoreError::InvalidConfig("ModelConfig kv_dim overflow"));
-        };
-        let dim_align = if self.family == ModelFamily::GptOssMoe {
+    const fn dim_align(&self) -> u32 {
+        if matches!(self.family, ModelFamily::GptOssMoe) {
             64
         } else {
             128
-        };
-        if self.num_hidden_layers == 0
-            || self.hidden_size == 0
-            || self.num_attention_heads == 0
-            || self.num_key_value_heads == 0
-            || self.head_dim == 0
-            || !self
-                .num_attention_heads
-                .is_multiple_of(self.num_key_value_heads)
-            || !self.hidden_size.is_multiple_of(dim_align)
-            || !q_dim.is_multiple_of(128)
-            || !kv_dim.is_multiple_of(128)
-            || !self.effective_qkv_in_dim().is_multiple_of(dim_align)
-            || self.active_lm_head_vocab == 0
-            || self.active_lm_head_vocab > self.vocab_size
-        {
-            return Err(CoreError::InvalidConfig("Invalid ModelConfig dimensions"));
         }
-        Ok(())
+    }
+
+    fn validate_dimensions(&self) -> Result<(), CoreError> {
+        let q_dim = self
+            .num_attention_heads
+            .checked_mul(self.head_dim)
+            .ok_or(CoreError::InvalidConfig("ModelConfig q_dim overflow"))?;
+        let kv_dim = self
+            .num_key_value_heads
+            .checked_mul(self.head_dim)
+            .ok_or(CoreError::InvalidConfig("ModelConfig kv_dim overflow"))?;
+        let align = self.dim_align();
+        ensure_cfg(
+            self.num_hidden_layers > 0
+                && self.hidden_size > 0
+                && self.num_attention_heads > 0
+                && self.num_key_value_heads > 0
+                && self.head_dim > 0
+                && self
+                    .num_attention_heads
+                    .is_multiple_of(self.num_key_value_heads)
+                && self.hidden_size.is_multiple_of(align)
+                && q_dim.is_multiple_of(128)
+                && kv_dim.is_multiple_of(128)
+                && self.effective_qkv_in_dim().is_multiple_of(align)
+                && self.active_lm_head_vocab > 0
+                && self.active_lm_head_vocab <= self.vocab_size,
+            "Invalid ModelConfig dimensions",
+        )
     }
 
     fn validate_mlp_and_moe(&self) -> Result<(), CoreError> {
-        let dim_align = if self.family == ModelFamily::GptOssMoe {
-            64
-        } else {
-            128
-        };
+        let align = self.dim_align();
         if self.family.is_moe() {
-            if self.num_experts == 0
-                || self.num_experts_per_tok == 0
-                || self.num_experts_per_tok > self.num_experts
-                || self.moe_intermediate_size == 0
-                || !self.moe_intermediate_size.is_multiple_of(dim_align)
-                || self.decoder_sparse_step == 0
-            {
-                return Err(CoreError::InvalidConfig("Invalid MoE ModelConfig fields"));
-            }
-            if self.intermediate_size != 0 && !self.intermediate_size.is_multiple_of(dim_align) {
-                return Err(CoreError::InvalidConfig(
-                    "Invalid intermediate_size in MoE ModelConfig",
-                ));
-            }
-        } else if self.intermediate_size == 0 || !self.intermediate_size.is_multiple_of(128) {
-            return Err(CoreError::InvalidConfig(
+            ensure_cfg(
+                self.num_experts > 0
+                    && self.num_experts_per_tok > 0
+                    && self.num_experts_per_tok <= self.num_experts
+                    && self.moe_intermediate_size > 0
+                    && self.moe_intermediate_size.is_multiple_of(align)
+                    && self.decoder_sparse_step > 0,
+                "Invalid MoE ModelConfig fields",
+            )?;
+            ensure_cfg(
+                self.intermediate_size == 0 || self.intermediate_size.is_multiple_of(align),
+                "Invalid intermediate_size in MoE ModelConfig",
+            )
+        } else {
+            ensure_cfg(
+                self.intermediate_size > 0 && self.intermediate_size.is_multiple_of(128),
                 "Invalid dense intermediate_size in ModelConfig",
-            ));
+            )
         }
-        Ok(())
     }
 
     fn validate_float_params(&self) -> Result<(), CoreError> {
-        if !self.rms_norm_eps.is_finite()
-            || self.rms_norm_eps < 0.0
-            || !self.rope_theta.is_finite()
-            || self.rope_theta < 0.0
-            || !self.swiglu_gate_cap.is_finite()
-            || self.swiglu_gate_cap < 0.0
-            || !self.swiglu_up_cap.is_finite()
-            || self.swiglu_up_cap < 0.0
-            || !self.swiglu_limit.is_finite()
-            || self.swiglu_limit < 0.0
-            || !self.final_logit_softcap.is_finite()
-            || self.final_logit_softcap < 0.0
-            || !self.qk_clip.is_finite()
-            || self.qk_clip < 0.0
-            || !self.rel_pos_clip.is_finite()
-            || self.rel_pos_clip < 0.0
-            || !self.route_scale.is_finite()
-            || self.route_scale <= 0.0
-            || !self.routed_scaling_factor.is_finite()
-            || self.routed_scaling_factor <= 0.0
-            || !self.mscale_all_dim.is_finite()
-            || self.mscale_all_dim < 0.0
-        {
-            return Err(CoreError::InvalidConfig(
-                "Invalid softcap, norm/rope parameter, or routing scale in ModelConfig",
-            ));
-        }
-        Ok(())
+        let non_neg = [
+            self.rms_norm_eps,
+            self.rope_theta,
+            self.swiglu_gate_cap,
+            self.swiglu_up_cap,
+            self.swiglu_limit,
+            self.final_logit_softcap,
+            self.qk_clip,
+            self.rel_pos_clip,
+            self.mscale_all_dim,
+        ];
+        let pos = [self.route_scale, self.routed_scaling_factor];
+        ensure_cfg(
+            non_neg.into_iter().all(|v| v.is_finite() && v >= 0.0)
+                && pos.into_iter().all(|v| v.is_finite() && v > 0.0),
+            "Invalid softcap, norm/rope parameter, or routing scale in ModelConfig",
+        )
     }
 
     fn validate_family_extensions(&self) -> Result<(), CoreError> {
-        if self.family.is_looped()
-            && (self.loop_start_layer >= self.loop_end_layer
-                || self.loop_end_layer > self.num_hidden_layers
-                || self.loop_count == 0)
-        {
-            return Err(CoreError::InvalidConfig(
+        if self.family.is_looped() {
+            ensure_cfg(
+                self.loop_start_layer < self.loop_end_layer
+                    && self.loop_end_layer <= self.num_hidden_layers
+                    && self.loop_count > 0,
                 "Invalid looped transformer ModelConfig fields",
-            ));
+            )?;
         }
 
         let max_aux = EAGLE3_MAX_AUX_LAYERS as u32;
         if self.family.is_eagle3() {
-            let Some(two_hidden) = self.hidden_size.checked_mul(2) else {
-                return Err(CoreError::InvalidConfig(
+            let two_hidden = self
+                .hidden_size
+                .checked_mul(2)
+                .ok_or(CoreError::InvalidConfig(
                     "ModelConfig EAGLE-3 hidden_size overflow",
-                ));
-            };
-            if self.num_aux_layers == 0
-                || self.num_aux_layers > max_aux
-                || self.effective_qkv_in_dim() != two_hidden
-            {
-                return Err(CoreError::InvalidConfig(
-                    "Invalid EAGLE-3 ModelConfig fields",
-                ));
-            }
-        } else if self.num_aux_layers > max_aux {
-            return Err(CoreError::InvalidConfig("Invalid aux_layer_ids count"));
+                ))?;
+            ensure_cfg(
+                self.num_aux_layers > 0
+                    && self.num_aux_layers <= max_aux
+                    && self.effective_qkv_in_dim() == two_hidden,
+                "Invalid EAGLE-3 ModelConfig fields",
+            )?;
+        } else {
+            ensure_cfg(
+                self.num_aux_layers <= max_aux,
+                "Invalid aux_layer_ids count",
+            )?;
         }
 
         if self.family.is_qwen38() {
-            if self.gdn_num_k_heads == 0
-                || self.gdn_num_v_heads == 0
-                || !self.gdn_num_v_heads.is_multiple_of(self.gdn_num_k_heads)
-                || self.gdn_head_dim == 0
-                || self.gdn_conv_k == 0
-                || self.partial_rotary_dim > self.head_dim
-                || !self.partial_rotary_dim.is_multiple_of(2)
-            {
-                return Err(CoreError::InvalidConfig(
-                    "Invalid Qwen3.8 GDN/RoPE fields in ModelConfig",
-                ));
-            }
-            if self.shared_inter != 0 && !self.shared_inter.is_multiple_of(128) {
-                return Err(CoreError::InvalidConfig(
-                    "Invalid Qwen3.8 shared_inter in ModelConfig",
-                ));
-            }
-            if self.qsa_indexer_heads != 0 && self.qsa_indexer_head_dim == 0 {
-                return Err(CoreError::InvalidConfig(
-                    "Invalid Qwen3.8 QSA indexer dimensions in ModelConfig",
-                ));
-            }
-            if self.ple_heads != 0
-                && (self.ple_dim == 0
-                    || self.ple_ngram == 0
-                    || self.ple_layer >= self.num_hidden_layers)
-            {
-                return Err(CoreError::InvalidConfig(
-                    "Invalid Qwen3.8 PLE parameters in ModelConfig",
-                ));
-            }
+            ensure_cfg(
+                self.gdn_num_k_heads > 0
+                    && self.gdn_num_v_heads > 0
+                    && self.gdn_num_v_heads.is_multiple_of(self.gdn_num_k_heads)
+                    && self.gdn_head_dim > 0
+                    && self.gdn_conv_k > 0
+                    && self.partial_rotary_dim <= self.head_dim
+                    && self.partial_rotary_dim.is_multiple_of(2),
+                "Invalid Qwen3.8 GDN/RoPE fields in ModelConfig",
+            )?;
+            ensure_cfg(
+                self.shared_inter == 0 || self.shared_inter.is_multiple_of(128),
+                "Invalid Qwen3.8 shared_inter in ModelConfig",
+            )?;
+            ensure_cfg(
+                self.qsa_indexer_heads == 0 || self.qsa_indexer_head_dim > 0,
+                "Invalid Qwen3.8 QSA indexer dimensions in ModelConfig",
+            )?;
+            ensure_cfg(
+                self.ple_heads == 0
+                    || (self.ple_dim > 0
+                        && self.ple_ngram > 0
+                        && self.ple_layer < self.num_hidden_layers),
+                "Invalid Qwen3.8 PLE parameters in ModelConfig",
+            )?;
         }
 
-        if self.family.is_mla()
-            && (self.kv_lora_rank != 512
-                || self.qk_rope_head_dim != 64
-                || self.qk_nope_head_dim == 0
-                || !self.qk_nope_head_dim.is_multiple_of(64)
-                || self.v_head_dim == 0
-                || !self.v_head_dim.is_multiple_of(16)
-                || self.q_lora_rank == 0
-                || !self.q_lora_rank.is_multiple_of(128)
-                || !self.num_attention_heads.is_multiple_of(4)
-                || self.first_k_dense_replace > self.num_hidden_layers
-                || self.n_group == 0
-                || self.n_group > 16
-                || !self.num_experts.is_multiple_of(self.n_group)
-                || self.topk_group == 0
-                || self.topk_group > self.n_group)
-        {
-            return Err(CoreError::InvalidConfig(
+        if self.family.is_mla() {
+            ensure_cfg(
+                self.kv_lora_rank == 512
+                    && self.qk_rope_head_dim == 64
+                    && self.qk_nope_head_dim > 0
+                    && self.qk_nope_head_dim.is_multiple_of(64)
+                    && self.v_head_dim > 0
+                    && self.v_head_dim.is_multiple_of(16)
+                    && self.q_lora_rank > 0
+                    && self.q_lora_rank.is_multiple_of(128)
+                    && self.num_attention_heads.is_multiple_of(4)
+                    && self.first_k_dense_replace <= self.num_hidden_layers
+                    && (1..=16).contains(&self.n_group)
+                    && self.num_experts.is_multiple_of(self.n_group)
+                    && (1..=self.n_group).contains(&self.topk_group),
                 "Invalid MLA ModelConfig parameters",
-            ));
+            )?;
         }
         Ok(())
+    }
+}
+
+fn ensure_cfg(ok: bool, msg: &'static str) -> Result<(), CoreError> {
+    if ok {
+        Ok(())
+    } else {
+        Err(CoreError::InvalidConfig(msg))
     }
 }

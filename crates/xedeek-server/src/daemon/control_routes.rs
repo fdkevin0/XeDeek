@@ -245,28 +245,27 @@ async fn handle_models(State(state): State<Arc<DaemonState>>) -> Json<DaemonMode
     })
 }
 
+fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": msg.into() }))).into_response()
+}
+
 async fn handle_load(State(state): State<Arc<DaemonState>>, raw_body: Bytes) -> Response {
     let req: LoadRequest = match serde_json::from_slice(&raw_body) {
         Ok(req) => req,
         Err(err) => {
-            return (
+            return json_err(
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("invalid load request: {err}") })),
+                format!("invalid load request: {err}"),
             )
-                .into_response();
         }
     };
-
-    let progress_rx = state.spawn_load_model(req);
-
-    let stream = ReceiverStream::new(progress_rx).map(|ev| {
+    let stream = ReceiverStream::new(state.spawn_load_model(req)).map(|ev| {
         let mut line = serde_json::to_string(&ev).unwrap_or_else(|_| {
             r#"{"stage":"error","message":"failed to serialize progress event"}"#.to_owned()
         });
         line.push('\n');
         Ok::<Bytes, Infallible>(Bytes::from(line))
     });
-
     (
         StatusCode::OK,
         [(
@@ -285,26 +284,20 @@ async fn handle_unload(State(state): State<Arc<DaemonState>>, raw_body: Bytes) -
         match serde_json::from_slice(&raw_body) {
             Ok(req) => req,
             Err(err) => {
-                return (
+                return json_err(
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("invalid unload request: {err}") })),
+                    format!("invalid unload request: {err}"),
                 )
-                    .into_response();
             }
         }
     };
-
     match state.unload_model(req).await {
         Ok(lifecycle) => Json(UnloadResponse {
             status: "unloaded".into(),
             lifecycle,
         })
         .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+        Err(err) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }
 
@@ -316,15 +309,9 @@ async fn handle_reload_config(State(state): State<Arc<DaemonState>>) -> Response
             daemon: res.daemon,
         })
         .into_response(),
-        Err(LifecycleError::ConfigReload(err)) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+        Err(LifecycleError::ConfigReload(err)) => {
+            json_err(StatusCode::BAD_REQUEST, err.to_string())
+        }
+        Err(err) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }

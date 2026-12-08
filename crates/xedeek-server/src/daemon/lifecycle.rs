@@ -114,40 +114,44 @@ pub struct LifecycleProgressEvent {
 }
 
 impl LifecycleProgressEvent {
+    fn new(
+        stage: &str,
+        model_id: Option<String>,
+        message: impl Into<String>,
+        load_ms: Option<f64>,
+        runner_pid: Option<u32>,
+    ) -> Self {
+        Self {
+            stage: stage.into(),
+            model_id,
+            message: Some(message.into()),
+            load_ms,
+            runner_pid,
+        }
+    }
+
     /// Creates a `"draining"` progress event.
     #[must_use]
     pub fn draining(model_id: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            stage: "draining".into(),
-            model_id: Some(model_id.into()),
-            message: Some(message.into()),
-            load_ms: None,
-            runner_pid: None,
-        }
+        Self::new("draining", Some(model_id.into()), message, None, None)
     }
 
     /// Creates an `"unloading"` progress event.
     #[must_use]
     pub fn unloading(model_id: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            stage: "unloading".into(),
-            model_id: Some(model_id.into()),
-            message: Some(message.into()),
-            load_ms: None,
-            runner_pid: None,
-        }
+        Self::new("unloading", Some(model_id.into()), message, None, None)
     }
 
     /// Creates a `"spawning"` progress event.
     #[must_use]
     pub fn spawning(model_id: impl Into<String>, runner_pid: Option<u32>) -> Self {
-        Self {
-            stage: "spawning".into(),
-            model_id: Some(model_id.into()),
-            message: Some("spawning runner".into()),
-            load_ms: None,
+        Self::new(
+            "spawning",
+            Some(model_id.into()),
+            "spawning runner",
+            None,
             runner_pid,
-        }
+        )
     }
 
     /// Creates a `"loading"` progress event.
@@ -157,37 +161,25 @@ impl LifecycleProgressEvent {
         message: impl Into<String>,
         runner_pid: Option<u32>,
     ) -> Self {
-        Self {
-            stage: "loading".into(),
-            model_id: Some(model_id.into()),
-            message: Some(message.into()),
-            load_ms: None,
-            runner_pid,
-        }
+        Self::new("loading", Some(model_id.into()), message, None, runner_pid)
     }
 
     /// Creates a `"ready"` progress event.
     #[must_use]
     pub fn ready(model_id: impl Into<String>, load_ms: f64, runner_pid: Option<u32>) -> Self {
-        Self {
-            stage: "ready".into(),
-            model_id: Some(model_id.into()),
-            message: Some("model ready".into()),
-            load_ms: Some(load_ms),
+        Self::new(
+            "ready",
+            Some(model_id.into()),
+            "model ready",
+            Some(load_ms),
             runner_pid,
-        }
+        )
     }
 
     /// Creates an `"error"` progress event.
     #[must_use]
     pub fn error(model_id: Option<String>, message: impl Into<String>) -> Self {
-        Self {
-            stage: "error".into(),
-            model_id,
-            message: Some(message.into()),
-            load_ms: None,
-            runner_pid: None,
-        }
+        Self::new("error", model_id, message, None, None)
     }
 }
 
@@ -315,22 +307,30 @@ pub struct LifecycleHandle {
 }
 
 impl LifecycleHandle {
+    async fn call<T>(
+        &self,
+        build: impl FnOnce(oneshot::Sender<T>) -> LifecycleCommand,
+    ) -> Result<T, LifecycleError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(build(reply_tx))
+            .await
+            .map_err(|_| LifecycleError::ActorStopped)?;
+        reply_rx.await.map_err(|_| LifecycleError::ActorStopped)
+    }
+
     /// Loads (or switches to) the model specified by `req`, streaming progress events to `progress_tx`.
     pub async fn load(
         &self,
         req: LoadRequest,
         progress_tx: mpsc::Sender<LifecycleProgressEvent>,
     ) -> Result<DaemonLifecycleSnapshot, LifecycleError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(LifecycleCommand::Load {
-                req,
-                progress_tx,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| LifecycleError::ActorStopped)?;
-        reply_rx.await.map_err(|_| LifecycleError::ActorStopped)?
+        self.call(|reply| LifecycleCommand::Load {
+            req,
+            progress_tx,
+            reply,
+        })
+        .await?
     }
 
     /// Unloads the currently active model (with immediate cancellation when `force` is `true`).
@@ -347,36 +347,21 @@ impl LifecycleHandle {
         &self,
         req: UnloadRequest,
     ) -> Result<DaemonLifecycleSnapshot, LifecycleError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(LifecycleCommand::Unload {
-                req,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| LifecycleError::ActorStopped)?;
-        reply_rx.await.map_err(|_| LifecycleError::ActorStopped)?
+        self.call(|reply| LifecycleCommand::Unload { req, reply })
+            .await?
     }
 
     /// Reloads `daemon.json` and `models.json` via the configured [`ConfigLoader`].
     pub async fn reload_config(&self) -> Result<ReloadConfigResult, LifecycleError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(LifecycleCommand::ReloadConfig { reply: reply_tx })
-            .await
-            .map_err(|_| LifecycleError::ActorStopped)?;
-        reply_rx.await.map_err(|_| LifecycleError::ActorStopped)?
+        self.call(|reply| LifecycleCommand::ReloadConfig { reply })
+            .await?
     }
 
     /// Returns the authoritative current [`DaemonLifecycleSnapshot`] (including live
     /// `keep_alive_remaining_s` when armed).
     pub async fn snapshot(&self) -> Result<DaemonLifecycleSnapshot, LifecycleError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(LifecycleCommand::Snapshot { reply: reply_tx })
+        self.call(|reply| LifecycleCommand::Snapshot { reply })
             .await
-            .map_err(|_| LifecycleError::ActorStopped)?;
-        reply_rx.await.map_err(|_| LifecycleError::ActorStopped)
     }
 }
 
@@ -567,6 +552,46 @@ impl LifecycleActor {
         }
     }
 
+    fn ready_snapshot(
+        model_id: String,
+        runner_pid: Option<u32>,
+        gpu_idle: bool,
+        keep_alive_remaining_s: Option<u64>,
+    ) -> DaemonLifecycleSnapshot {
+        DaemonLifecycleSnapshot {
+            state: DaemonStateKind::Ready,
+            active_model: Some(model_id),
+            runner_pid,
+            gpu_idle,
+            keep_alive_remaining_s,
+            ..DaemonLifecycleSnapshot::default()
+        }
+    }
+
+    fn failed_snapshot(model_id: String, reason: String) -> DaemonLifecycleSnapshot {
+        DaemonLifecycleSnapshot {
+            state: DaemonStateKind::Failed,
+            target_model: Some(model_id),
+            gpu_idle: true,
+            last_error: Some(reason),
+            ..DaemonLifecycleSnapshot::default()
+        }
+    }
+
+    async fn fail_load(
+        progress_tx: &mpsc::Sender<LifecycleProgressEvent>,
+        model_id: String,
+        reason: String,
+    ) -> Result<DaemonLifecycleSnapshot, LifecycleError> {
+        let _ = progress_tx
+            .send(LifecycleProgressEvent::error(
+                Some(model_id.clone()),
+                reason.clone(),
+            ))
+            .await;
+        Err(LifecycleError::LoadFailed { model_id, reason })
+    }
+
     fn handle_activity_wakeup(&mut self) {
         let Some(ref mut live) = self.live else {
             return;
@@ -574,16 +599,7 @@ impl LifecycleActor {
         if live.gpu_idle || live.idle_entered_at.is_some() {
             live.gpu_idle = false;
             live.idle_entered_at = None;
-            let snap = DaemonLifecycleSnapshot {
-                state: DaemonStateKind::Ready,
-                active_model: Some(live.model_id.clone()),
-                target_model: None,
-                loading_stage: None,
-                runner_pid: live.runner_pid,
-                gpu_idle: false,
-                keep_alive_remaining_s: None,
-                last_error: None,
-            };
+            let snap = Self::ready_snapshot(live.model_id.clone(), live.runner_pid, false, None);
             self.sync_metrics(snap);
         }
     }
@@ -605,17 +621,15 @@ impl LifecycleActor {
         match action {
             IdleAction::None => {}
             IdleAction::EnterIdle => {
-                let (control, model_id, runner_pid, session) = {
-                    let Some(ref live) = self.live else {
-                        return;
-                    };
-                    (
-                        Arc::clone(&live.control),
-                        live.model_id.clone(),
-                        live.runner_pid,
-                        Arc::clone(&live.session),
-                    )
+                let Some(ref live) = self.live else {
+                    return;
                 };
+                let (control, model_id, runner_pid, session) = (
+                    Arc::clone(&live.control),
+                    live.model_id.clone(),
+                    live.runner_pid,
+                    Arc::clone(&live.session),
+                );
                 // Hold all batch slots while entering GPU idle residency so no request
                 // starts concurrently with `enter_idle()`.
                 let Some(permit) = session.try_acquire_all_slots() else {
@@ -637,29 +651,17 @@ impl LifecycleActor {
                         cfg.effective_keep_alive_secs(None)
                     }
                 };
-                let snap = DaemonLifecycleSnapshot {
-                    state: DaemonStateKind::Ready,
-                    active_model: Some(model_id),
-                    target_model: None,
-                    loading_stage: None,
+                let snap = Self::ready_snapshot(
+                    model_id,
                     runner_pid,
-                    gpu_idle: true,
-                    keep_alive_remaining_s: (keep_alive_secs > 0).then_some(keep_alive_secs),
-                    last_error: None,
-                };
+                    true,
+                    (keep_alive_secs > 0).then_some(keep_alive_secs),
+                );
                 self.sync_metrics(snap);
             }
             IdleAction::AutoUnload => {
                 tracing::info!("Tier-2 keep_alive_secs expired; auto-unloading active model");
-                let _ = self
-                    .handle_unload(
-                        UnloadRequest {
-                            force: false,
-                            drain_timeout_secs: None,
-                        },
-                        None,
-                    )
-                    .await;
+                let _ = self.handle_unload(UnloadRequest::default(), None).await;
             }
         }
     }
@@ -669,16 +671,22 @@ impl LifecycleActor {
             return;
         };
         let reason = match exit_res {
-            Ok(exit) => match exit.exit_code {
-                Some(code) => format!(
-                    "runner for '{}' exited unexpectedly (code {}): {}",
-                    live.model_id, code, exit.message
-                ),
-                None => format!(
-                    "runner for '{}' exited unexpectedly: {}",
-                    live.model_id, exit.message
-                ),
-            },
+            Ok(RunnerExit {
+                exit_code: Some(code),
+                message,
+            }) => format!(
+                "runner for '{}' exited unexpectedly (code {code}): {message}",
+                live.model_id
+            ),
+            Ok(RunnerExit {
+                exit_code: None,
+                message,
+            }) => {
+                format!(
+                    "runner for '{}' exited unexpectedly: {message}",
+                    live.model_id
+                )
+            }
             Err(_) => format!(
                 "runner for '{}' exited unexpectedly (exit channel dropped)",
                 live.model_id
@@ -689,18 +697,7 @@ impl LifecycleActor {
         live.session.cancel();
         *write_unpoison(&self.shared.active_session) = None;
         self.shared.metrics.on_session_stopped();
-
-        let snap = DaemonLifecycleSnapshot {
-            state: DaemonStateKind::Failed,
-            active_model: None,
-            target_model: Some(live.model_id),
-            loading_stage: None,
-            runner_pid: None,
-            gpu_idle: true,
-            keep_alive_remaining_s: None,
-            last_error: Some(reason),
-        };
-        self.sync_metrics(snap);
+        self.sync_metrics(Self::failed_snapshot(live.model_id, reason));
     }
 
     async fn shutdown_active_runner(&mut self) {
@@ -715,17 +712,7 @@ impl LifecycleActor {
                 let _ = live.control.shutdown(true).await;
             }
             self.shared.metrics.on_session_stopped();
-            let snap = DaemonLifecycleSnapshot {
-                state: DaemonStateKind::Unloaded,
-                active_model: None,
-                target_model: None,
-                loading_stage: None,
-                runner_pid: None,
-                gpu_idle: true,
-                keep_alive_remaining_s: None,
-                last_error: None,
-            };
-            self.sync_metrics(snap);
+            self.sync_metrics(DaemonLifecycleSnapshot::default());
         }
     }
 
@@ -739,7 +726,6 @@ impl LifecycleActor {
         let Some(live) = self.live.take() else {
             return;
         };
-
         let drain_secs = drain_timeout_override
             .unwrap_or_else(|| read_unpoison(&self.shared.daemon_cfg).drain_timeout_secs);
 
@@ -751,8 +737,7 @@ impl LifecycleActor {
             loading_stage: Some("draining".into()),
             runner_pid: live.runner_pid,
             gpu_idle: false,
-            keep_alive_remaining_s: None,
-            last_error: None,
+            ..DaemonLifecycleSnapshot::default()
         });
         if let Some(tx) = progress_tx {
             let msg = if force {
@@ -768,7 +753,6 @@ impl LifecycleActor {
                 .await;
         }
 
-        // Wait for all GPU batch permits to return (or timeout -> escalate to force cancel).
         let effective_force = live.session.drain_active_slots(force, drain_secs).await;
 
         // Transition: Draining -> Unloading
@@ -779,8 +763,7 @@ impl LifecycleActor {
             loading_stage: Some("unloading".into()),
             runner_pid: live.runner_pid,
             gpu_idle: false,
-            keep_alive_remaining_s: None,
-            last_error: None,
+            ..DaemonLifecycleSnapshot::default()
         });
         if let Some(tx) = progress_tx {
             let _ = tx
@@ -793,13 +776,8 @@ impl LifecycleActor {
 
         // Drop active session reference so AssistantTokenCache & RecentPromptTracker are purged.
         *write_unpoison(&self.shared.active_session) = None;
-
         if let Err(err) = live.control.shutdown(effective_force).await {
-            tracing::warn!(
-                model = %live.model_id,
-                error = %err,
-                "runner shutdown returned error"
-            );
+            tracing::warn!(model = %live.model_id, error = %err, "runner shutdown returned error");
         }
         self.shared.metrics.on_session_stopped();
     }
@@ -816,17 +794,7 @@ impl LifecycleActor {
             *write_unpoison(&self.shared.active_session) = None;
             self.shared.metrics.on_session_stopped();
         }
-
-        let snap = DaemonLifecycleSnapshot {
-            state: DaemonStateKind::Unloaded,
-            active_model: None,
-            target_model: None,
-            loading_stage: None,
-            runner_pid: None,
-            gpu_idle: true,
-            keep_alive_remaining_s: None,
-            last_error: None,
-        };
+        let snap = DaemonLifecycleSnapshot::default();
         self.sync_metrics(snap.clone());
         Ok(snap)
     }
@@ -857,33 +825,19 @@ impl LifecycleActor {
 
         if let Some(ctx) = req.max_ctx {
             if ctx == 0 {
-                let reason = "max_ctx must be >= 1".to_owned();
-                let _ = progress_tx
-                    .send(LifecycleProgressEvent::error(
-                        Some(req.model_id.clone()),
-                        reason.clone(),
-                    ))
+                return Self::fail_load(progress_tx, req.model_id, "max_ctx must be >= 1".into())
                     .await;
-                return Err(LifecycleError::LoadFailed {
-                    model_id: req.model_id,
-                    reason,
-                });
             }
             resolved_spec.max_ctx = Some(ctx);
         }
         if let Some(bs) = req.max_batch_size {
             if bs == 0 || bs > 8 {
-                let reason = "max_batch_size must be in 1..=8".to_owned();
-                let _ = progress_tx
-                    .send(LifecycleProgressEvent::error(
-                        Some(req.model_id.clone()),
-                        reason.clone(),
-                    ))
-                    .await;
-                return Err(LifecycleError::LoadFailed {
-                    model_id: req.model_id,
-                    reason,
-                });
+                return Self::fail_load(
+                    progress_tx,
+                    req.model_id,
+                    "max_batch_size must be in 1..=8".into(),
+                )
+                .await;
             }
             resolved_spec.max_batch_size = Some(bs);
         }
@@ -892,25 +846,13 @@ impl LifecycleActor {
             &resolved_spec.model,
             resolved_spec.draft_model.as_deref(),
         );
-
         let effective_spec_override = req.spec_enabled.or(resolved_spec.spec_enabled);
-
-        // Validate speculative decoding requirement BEFORE disturbing any currently loaded model.
         if effective_spec_override == Some(true) && !has_available_draft {
             let reason = format!(
                 "speculative decoding requested for '{}', but no `draft_model` or embedded MTP weights are present",
                 req.model_id
             );
-            let _ = progress_tx
-                .send(LifecycleProgressEvent::error(
-                    Some(req.model_id.clone()),
-                    reason.clone(),
-                ))
-                .await;
-            return Err(LifecycleError::LoadFailed {
-                model_id: req.model_id,
-                reason,
-            });
+            return Self::fail_load(progress_tx, req.model_id, reason).await;
         }
 
         let desired_spec = effective_spec_override.unwrap_or(has_available_draft);
@@ -928,7 +870,6 @@ impl LifecycleActor {
         canonical_spec.max_ctx = Some(desired_ctx);
         canonical_spec.max_batch_size = Some(desired_batch);
 
-        // Idempotent no-op when the requested model is already Ready with identical effective config and !force.
         if !req.force {
             if let Some(ref live) = self.live {
                 if live.model_id == req.model_id
@@ -950,7 +891,6 @@ impl LifecycleActor {
             }
         }
 
-        // If another model (or same model with force=true or changed spec mode) is active, drain & unload first.
         if self.live.is_some() {
             self.drain_and_unload_live(
                 req.force,
@@ -966,13 +906,10 @@ impl LifecycleActor {
         let generation = self.generation;
         self.sync_metrics(DaemonLifecycleSnapshot {
             state: DaemonStateKind::Loading,
-            active_model: None,
             target_model: Some(req.model_id.clone()),
             loading_stage: Some("spawning".into()),
-            runner_pid: None,
             gpu_idle: false,
-            keep_alive_remaining_s: None,
-            last_error: None,
+            ..DaemonLifecycleSnapshot::default()
         });
         let _ = progress_tx
             .send(LifecycleProgressEvent::spawning(req.model_id.clone(), None))
@@ -982,32 +919,29 @@ impl LifecycleActor {
         let vision_model_path =
             xedeek_hf::vision::CpuVisionEncoder::dir_has_vision_weights(&resolved_spec.model)
                 .then(|| resolved_spec.model.clone());
-        let stored_spec = canonical_spec;
-        let load_cancel = self.shared.shutdown.child_token();
         let spawn_req = RunnerSpawnRequest {
             model_id: req.model_id.clone(),
             spec: resolved_spec,
             daemon_cfg,
             generation,
-            cancel: load_cancel.clone(),
+            cancel: self.shared.shutdown.child_token(),
         };
 
-        // Forward intermediate progress events from backend while updating telemetry stage.
         let (backend_tx, mut backend_rx) = mpsc::channel::<LifecycleProgressEvent>(16);
-        let fwd_metrics = Arc::clone(&self.shared.metrics);
-        let fwd_model_id = req.model_id.clone();
-        let fwd_caller = progress_tx.clone();
+        let (fwd_metrics, fwd_model_id, fwd_caller) = (
+            Arc::clone(&self.shared.metrics),
+            req.model_id.clone(),
+            progress_tx.clone(),
+        );
         let forwarder = tokio::spawn(async move {
             while let Some(ev) = backend_rx.recv().await {
                 fwd_metrics.set_daemon_lifecycle(DaemonLifecycleSnapshot {
                     state: DaemonStateKind::Loading,
-                    active_model: None,
                     target_model: Some(fwd_model_id.clone()),
                     loading_stage: Some(ev.stage.clone()),
                     runner_pid: ev.runner_pid,
                     gpu_idle: false,
-                    keep_alive_remaining_s: None,
-                    last_error: None,
+                    ..DaemonLifecycleSnapshot::default()
                 });
                 let _ = fwd_caller.send(ev).await;
             }
@@ -1030,7 +964,6 @@ impl LifecycleActor {
                     )
                     .with_vision_model_path(vision_model_path),
                 );
-
                 let prewarm_engine = Arc::clone(&spawned.engine);
                 let prewarm_probe: Arc<dyn Fn() -> bool + Send + Sync> =
                     Arc::new(move || prewarm_engine.is_prewarm_complete());
@@ -1049,7 +982,7 @@ impl LifecycleActor {
 
                 self.live = Some(LiveRunner {
                     model_id: req.model_id.clone(),
-                    resolved_spec: stored_spec,
+                    resolved_spec: canonical_spec,
                     runner_pid: spawned.runner_pid,
                     session,
                     control: spawned.control,
@@ -1060,16 +993,8 @@ impl LifecycleActor {
                     effective_keep_alive_secs: desired_keep_alive,
                 });
 
-                let snap = DaemonLifecycleSnapshot {
-                    state: DaemonStateKind::Ready,
-                    active_model: Some(req.model_id.clone()),
-                    target_model: None,
-                    loading_stage: None,
-                    runner_pid: spawned.runner_pid,
-                    gpu_idle: false,
-                    keep_alive_remaining_s: None,
-                    last_error: None,
-                };
+                let snap =
+                    Self::ready_snapshot(req.model_id.clone(), spawned.runner_pid, false, None);
                 self.sync_metrics(snap.clone());
                 let _ = progress_tx
                     .send(LifecycleProgressEvent::ready(
@@ -1084,28 +1009,8 @@ impl LifecycleActor {
                 let reason = err.to_string();
                 *write_unpoison(&self.shared.active_session) = None;
                 self.shared.metrics.on_session_stopped();
-
-                let snap = DaemonLifecycleSnapshot {
-                    state: DaemonStateKind::Failed,
-                    active_model: None,
-                    target_model: Some(req.model_id.clone()),
-                    loading_stage: None,
-                    runner_pid: None,
-                    gpu_idle: true,
-                    keep_alive_remaining_s: None,
-                    last_error: Some(reason.clone()),
-                };
-                self.sync_metrics(snap);
-                let _ = progress_tx
-                    .send(LifecycleProgressEvent::error(
-                        Some(req.model_id.clone()),
-                        reason.clone(),
-                    ))
-                    .await;
-                Err(LifecycleError::LoadFailed {
-                    model_id: req.model_id,
-                    reason,
-                })
+                self.sync_metrics(Self::failed_snapshot(req.model_id.clone(), reason.clone()));
+                Self::fail_load(progress_tx, req.model_id, reason).await
             }
         }
     }

@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 pub use crate::telemetry::proc_probe::TelemetryProbePaths;
@@ -14,6 +14,7 @@ pub use crate::telemetry::sysfs_probe::HostTelemetry;
 use crate::telemetry::sysfs_probe::{probe_drm_card_sysfs, probe_drm_fdinfo, probe_hwmon_sysfs};
 
 static GLOBAL_HOST_PROBER: OnceLock<HostProber> = OnceLock::new();
+const PROBE_CACHE_TTL_NS: i64 = 1_000_000_000;
 
 /// Returns a process-wide [`HostProber`] configured with default Linux `/proc` and `/sys` paths.
 #[must_use]
@@ -21,7 +22,9 @@ pub fn global_host_prober() -> &'static HostProber {
     GLOBAL_HOST_PROBER.get_or_init(|| HostProber::new(TelemetryProbePaths::default()))
 }
 
-const PROBE_CACHE_TTL_NS: i64 = 1_000_000_000;
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 #[derive(Debug, Default)]
 struct EngineBusyTracker {
@@ -32,13 +35,6 @@ struct EngineBusyTracker {
 }
 
 impl EngineBusyTracker {
-    fn reset(&mut self) {
-        self.has_sample = false;
-        self.last_cycles = 0;
-        self.last_total = 0;
-        self.last_ratio = 0.0;
-    }
-
     fn update(&mut self, cycles: Option<u64>, total: Option<u64>) -> Option<f64> {
         let (c, t) = (cycles?, total?);
         if self.has_sample && c >= self.last_cycles && t > self.last_total {
@@ -47,10 +43,12 @@ impl EngineBusyTracker {
             self.last_cycles = c;
             self.last_total = t;
         } else if !self.has_sample || c < self.last_cycles || t < self.last_total {
-            self.has_sample = true;
-            self.last_cycles = c;
-            self.last_total = t;
-            self.last_ratio = 0.0;
+            *self = Self {
+                has_sample: true,
+                last_cycles: c,
+                last_total: t,
+                last_ratio: 0.0,
+            };
         }
         Some(self.last_ratio)
     }
@@ -103,16 +101,13 @@ impl HostProber {
 
     /// Replaces the probed filesystem paths and resets rate-delta state.
     pub fn set_paths(&self, paths: TelemetryProbePaths) {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut st = lock(&self.state);
         st.paths = paths;
         st.has_io_sample = false;
         st.last_io_bytes = 0;
         st.last_disk_mb_s = 0.0;
-        st.ccs.reset();
-        st.bcs.reset();
+        st.ccs = EngineBusyTracker::default();
+        st.bcs = EngineBusyTracker::default();
         self.last_probe_ns.store(0, Ordering::Release);
         self.last_req_snap_ns.store(0, Ordering::Release);
     }
@@ -120,23 +115,13 @@ impl HostProber {
     /// Returns a clone of the currently configured [`TelemetryProbePaths`].
     #[must_use]
     pub fn paths(&self) -> TelemetryProbePaths {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .paths
-            .clone()
+        lock(&self.state).paths.clone()
     }
 
     /// Takes a direct, uncached per-request resource snapshot without advancing TTL-cache deltas.
     #[must_use]
     pub fn snapshot_request(&self) -> RequestResourceSnapshot {
-        let paths = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .paths
-            .clone();
-        snapshot_request_from_paths(&paths)
+        snapshot_request_from_paths(&self.paths())
     }
 
     /// Takes a TTL-cached per-request resource snapshot, reusing the cached value while younger
@@ -147,24 +132,10 @@ impl HostProber {
         let now_ns = self.epoch.elapsed().as_nanos() as i64;
         let cached_ns = self.last_req_snap_ns.load(Ordering::Acquire);
         if ttl_ns > 0 && cached_ns > 0 && (now_ns - cached_ns) < ttl_ns {
-            return self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .cached_req_snap;
+            return lock(&self.state).cached_req_snap;
         }
-        let paths = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .paths
-            .clone();
-        let snap = snapshot_request_from_paths(&paths);
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.cached_req_snap = snap;
+        let snap = snapshot_request_from_paths(&self.paths());
+        lock(&self.state).cached_req_snap = snap;
         self.last_req_snap_ns
             .store(now_ns.max(1), Ordering::Release);
         snap
@@ -176,23 +147,13 @@ impl HostProber {
         let now_ns = self.epoch.elapsed().as_nanos() as i64;
         let cached_ns = self.last_probe_ns.load(Ordering::Acquire);
         if !force_refresh && cached_ns > 0 && (now_ns - cached_ns) < PROBE_CACHE_TTL_NS {
-            return self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .cached
-                .clone();
+            return lock(&self.state).cached.clone();
         }
-
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut st = lock(&self.state);
         let recheck = self.last_probe_ns.load(Ordering::Relaxed);
         if !force_refresh && recheck > 0 && (now_ns - recheck) < PROBE_CACHE_TTL_NS {
             return st.cached.clone();
         }
-
         let ht = collect_linux_telemetry(&mut st);
         st.cached = ht.clone();
         self.last_probe_ns.store(now_ns.max(1), Ordering::Release);
@@ -221,8 +182,8 @@ fn collect_linux_telemetry(st: &mut ProbeState) -> HostTelemetry {
             if st.has_io_sample {
                 let dt = now.duration_since(st.last_io_time).as_secs_f64();
                 if dt > 1e-3 && read_bytes >= st.last_io_bytes {
-                    let delta_mb = ((read_bytes - st.last_io_bytes) as f64) / (1024.0 * 1024.0);
-                    st.last_disk_mb_s = delta_mb / dt;
+                    st.last_disk_mb_s =
+                        ((read_bytes - st.last_io_bytes) as f64) / (1_048_576.0 * dt);
                     st.last_io_bytes = read_bytes;
                     st.last_io_time = now;
                 }
@@ -262,41 +223,36 @@ fn compute_drm_gtt_spill_mb(
     if vram_total.is_none() && vram_resident.is_none() && system_resident.is_none() {
         return None;
     }
-    let evicted = match (vram_total, vram_resident) {
-        (Some(tot), Some(res)) => tot.saturating_sub(res),
-        _ => 0,
-    };
-    let spill_bytes = evicted.saturating_add(system_resident.unwrap_or(0));
-    Some((spill_bytes as f64) / 1_048_576.0)
+    let evicted = vram_total
+        .zip(vram_resident)
+        .map_or(0, |(tot, res)| tot.saturating_sub(res));
+    Some((evicted.saturating_add(system_resident.unwrap_or(0)) as f64) / 1_048_576.0)
 }
 
 fn parse_meminfo(text: &str, ht: &mut HostTelemetry) {
     let mut found = 0u8;
     for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            if let Some(kb) = parse_first_u64(rest) {
-                ht.mem_total_bytes = kb.saturating_mul(1024);
-                found += 1;
-            }
-        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            if let Some(kb) = parse_first_u64(rest) {
-                ht.mem_available_bytes = kb.saturating_mul(1024);
-                found += 1;
-            }
-        } else if let Some(rest) = line.strip_prefix("Cached:") {
-            if let Some(kb) = parse_first_u64(rest) {
-                ht.page_cache_bytes = kb.saturating_mul(1024);
-                found += 1;
-            }
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Some(kb) = rest
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        match key {
+            "MemTotal" => ht.mem_total_bytes = kb.saturating_mul(1024),
+            "MemAvailable" => ht.mem_available_bytes = kb.saturating_mul(1024),
+            "Cached" => ht.page_cache_bytes = kb.saturating_mul(1024),
+            _ => continue,
         }
+        found += 1;
         if found >= 3 {
             break;
         }
     }
-}
-
-fn parse_first_u64(s: &str) -> Option<u64> {
-    s.split_whitespace().next()?.parse::<u64>().ok()
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -311,35 +267,35 @@ mod tests {
         fs::write(&io_path, "read_bytes: 1024\nwrite_bytes: 512\n").unwrap();
 
         let paths = TelemetryProbePaths {
-            meminfo_path: PathBuf::new(),
             proc_io_path: io_path.clone(),
-            proc_stat_path: PathBuf::new(),
-            proc_task_dir: PathBuf::new(),
-            proc_status_path: PathBuf::new(),
-            fdinfo_dir: PathBuf::new(),
+            meminfo_path: PathBuf::new(),
             drm_class_dir: PathBuf::new(),
             hwmon_class_dir: PathBuf::new(),
+            ..TelemetryProbePaths::host_only()
         };
         let prober = HostProber::new(paths.clone());
 
         let s1 = prober.snapshot_request_cached(Duration::from_secs(60));
-        assert_eq!(s1.io_read_bytes, 1024);
-        assert_eq!(s1.io_write_bytes, 512);
+        assert_eq!((s1.io_read_bytes, s1.io_write_bytes), (1024, 512));
 
-        // Mutate underlying fixture: long-TTL cached call must NOT re-read filesystem.
         fs::write(&io_path, "read_bytes: 4096\nwrite_bytes: 2048\n").unwrap();
-        let s2 = prober.snapshot_request_cached(Duration::from_secs(60));
-        assert_eq!(s2.io_read_bytes, 1024);
+        assert_eq!(
+            prober
+                .snapshot_request_cached(Duration::from_secs(60))
+                .io_read_bytes,
+            1024
+        );
 
-        // Zero TTL forces a direct refresh and updates the cache.
         let s3 = prober.snapshot_request_cached(Duration::ZERO);
-        assert_eq!(s3.io_read_bytes, 4096);
-        assert_eq!(s3.io_write_bytes, 2048);
+        assert_eq!((s3.io_read_bytes, s3.io_write_bytes), (4096, 2048));
 
-        // set_paths invalidates the cached request snapshot.
         fs::write(&io_path, "read_bytes: 8192\nwrite_bytes: 0\n").unwrap();
         prober.set_paths(paths);
-        let s4 = prober.snapshot_request_cached(Duration::from_secs(60));
-        assert_eq!(s4.io_read_bytes, 8192);
+        assert_eq!(
+            prober
+                .snapshot_request_cached(Duration::from_secs(60))
+                .io_read_bytes,
+            8192
+        );
     }
 }

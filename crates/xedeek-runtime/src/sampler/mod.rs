@@ -56,6 +56,29 @@ impl std::fmt::Debug for TokenSampler {
     }
 }
 
+enum TopKPrep {
+    Empty,
+    Greedy(i32),
+    Dist(usize),
+}
+
+fn draw_categorical(len: usize, u: f64, id_at: impl Fn(usize) -> i32, probs: &[f64]) -> i32 {
+    if len == 0 {
+        return 0;
+    }
+    if len == 1 {
+        return id_at(0);
+    }
+    let mut acc = 0.0f64;
+    for (i, &p) in probs[..len].iter().enumerate() {
+        acc += p;
+        if u < acc {
+            return id_at(i);
+        }
+    }
+    id_at(len - 1)
+}
+
 impl TokenSampler {
     /// Creates a new [`TokenSampler`] seeded deterministically from `params.seed` (or from OS
     /// entropy when `params.seed == 0`).
@@ -81,27 +104,13 @@ impl TokenSampler {
         &self.params
     }
 
-    #[inline]
-    fn uniform01(&mut self) -> f64 {
-        self.rng.random::<f64>()
-    }
-
     fn sample_categorical(&mut self, keep: usize) -> i32 {
-        if keep == 0 {
-            return 0;
-        }
-        if keep == 1 {
-            return self.candidates[0].id;
-        }
-        let u = self.uniform01();
-        let mut acc = 0.0f64;
-        for i in 0..keep {
-            acc += self.probs[i];
-            if u < acc {
-                return self.candidates[i].id;
-            }
-        }
-        self.candidates[keep - 1].id
+        let u = if keep > 1 {
+            self.rng.random::<f64>()
+        } else {
+            0.0
+        };
+        draw_categorical(keep, u, |i| self.candidates[i].id, &self.probs)
     }
 
     /// Applies repetition, presence, and frequency penalties in place to `logits`.
@@ -123,31 +132,28 @@ impl TokenSampler {
         if self.params.is_greedy_temperature() {
             return argmax(logits);
         }
-
         let keep =
             build_target_distribution(&self.params, logits, &mut self.candidates, &mut self.probs);
         self.sample_categorical(keep)
     }
 
-    fn populate_topk_candidates(
+    fn prepare_topk(
         &mut self,
         topk_vals: &[f32],
         topk_ids: &[i32],
         recent_tokens: &[i32],
-    ) -> bool {
-        let n = topk_vals.len().min(topk_ids.len());
+    ) -> TopKPrep {
         self.candidates.clear();
-        self.candidates.reserve(n);
-        for i in 0..n {
-            if topk_ids[i] >= 0 {
-                self.candidates.push(Candidate {
-                    id: topk_ids[i],
-                    val: topk_vals[i],
-                });
-            }
-        }
+        self.candidates.extend(
+            topk_vals
+                .iter()
+                .copied()
+                .zip(topk_ids.iter().copied())
+                .filter(|&(_, id)| id >= 0)
+                .map(|(val, id)| Candidate { id, val }),
+        );
         if self.candidates.is_empty() {
-            return false;
+            return TopKPrep::Empty;
         }
         apply_penalties_candidates(
             &self.params,
@@ -156,7 +162,17 @@ impl TokenSampler {
             &mut self.penalty_scratch,
         );
         self.candidates.sort_unstable_by(desc_cmp);
-        true
+        if self.params.is_greedy_temperature() {
+            return TopKPrep::Greedy(self.candidates[0].id);
+        }
+        if self.params.top_k > 0 && self.params.top_k < self.candidates.len() {
+            self.candidates.truncate(self.params.top_k);
+        }
+        TopKPrep::Dist(finalize_candidates_distribution(
+            &self.params,
+            &self.candidates,
+            &mut self.probs,
+        ))
     }
 
     /// Samples a token from pre-extracted GPU top-K logits/IDs.
@@ -166,18 +182,11 @@ impl TokenSampler {
         topk_ids: &[i32],
         recent_tokens: &[i32],
     ) -> i32 {
-        if !self.populate_topk_candidates(topk_vals, topk_ids, recent_tokens) {
-            return 0;
+        match self.prepare_topk(topk_vals, topk_ids, recent_tokens) {
+            TopKPrep::Empty => 0,
+            TopKPrep::Greedy(id) => id,
+            TopKPrep::Dist(keep) => self.sample_categorical(keep),
         }
-        if self.params.is_greedy_temperature() {
-            return self.candidates[0].id;
-        }
-        if self.params.top_k > 0 && self.params.top_k < self.candidates.len() {
-            self.candidates.truncate(self.params.top_k);
-        }
-        let keep =
-            finalize_candidates_distribution(&self.params, &self.candidates, &mut self.probs);
-        self.sample_categorical(keep)
     }
 
     /// Builds a normalized [`DraftDist`] from top-K drafter logits/IDs without advancing the RNG.
@@ -187,21 +196,11 @@ impl TokenSampler {
         topk_ids: &[i32],
         recent_tokens: &[i32],
     ) -> DraftDist {
-        if !self.populate_topk_candidates(topk_vals, topk_ids, recent_tokens) {
-            return DraftDist::point_mass(0);
-        }
-        if self.params.is_greedy_temperature() {
-            return DraftDist::point_mass(self.candidates[0].id);
-        }
-        if self.params.top_k > 0 && self.params.top_k < self.candidates.len() {
-            self.candidates.truncate(self.params.top_k);
-        }
-        let keep =
-            finalize_candidates_distribution(&self.params, &self.candidates, &mut self.probs);
-        if keep == 0 {
-            return DraftDist::point_mass(0);
-        }
-
+        let keep = match self.prepare_topk(topk_vals, topk_ids, recent_tokens) {
+            TopKPrep::Empty | TopKPrep::Dist(0) => return DraftDist::point_mass(0),
+            TopKPrep::Greedy(id) => return DraftDist::point_mass(id),
+            TopKPrep::Dist(keep) => keep,
+        };
         let mut out = DraftDist {
             count: keep.min(DraftDist::MAX_ENTRIES),
             ..DraftDist::default()
@@ -214,8 +213,8 @@ impl TokenSampler {
         }
         if out.count < keep && sum > 0.0 {
             let inv_sum = 1.0 / sum;
-            for i in 0..out.count {
-                out.probs[i] *= inv_sum;
+            for p in &mut out.probs[..out.count] {
+                *p *= inv_sum;
             }
         }
         out
@@ -223,22 +222,13 @@ impl TokenSampler {
 
     /// Draws one token from a pre-built normalized [`DraftDist`].
     pub fn sample_from_draft_dist(&mut self, dist: &DraftDist) -> i32 {
-        if dist.count == 0 {
-            return 0;
-        }
-        if dist.count == 1 {
-            return dist.ids[0];
-        }
-        let u = self.uniform01();
-        let mut acc = 0.0f64;
         let len = dist.count.min(DraftDist::MAX_ENTRIES);
-        for i in 0..len {
-            acc += dist.probs[i];
-            if u < acc {
-                return dist.ids[i];
-            }
-        }
-        dist.ids[len - 1]
+        let u = if len > 1 {
+            self.rng.random::<f64>()
+        } else {
+            0.0
+        };
+        draw_categorical(len, u, |i| dist.ids[i], &dist.probs)
     }
 
     /// Exact Leviathan rejection sampling on GPU-extracted top-K candidates.
@@ -253,32 +243,26 @@ impl TokenSampler {
         draft_dist: &DraftDist,
         recent_tokens: &[i32],
     ) -> SpecVerifyResult {
-        if !self.populate_topk_candidates(topk_vals, topk_ids, recent_tokens) {
-            return SpecVerifyResult {
+        match self.prepare_topk(topk_vals, topk_ids, recent_tokens) {
+            TopKPrep::Empty => SpecVerifyResult {
                 accepted: false,
                 token: 0,
-            };
-        }
-        if self.params.is_greedy_temperature() {
-            let best = self.candidates[0].id;
-            return SpecVerifyResult {
+            },
+            TopKPrep::Greedy(best) => SpecVerifyResult {
                 accepted: best == draft_token,
                 token: best,
-            };
+            },
+            TopKPrep::Dist(keep) => {
+                let rng = &mut self.rng;
+                verify_from_distribution(
+                    &self.candidates,
+                    &self.probs,
+                    keep,
+                    draft_token,
+                    draft_dist,
+                    || rng.random::<f64>(),
+                )
+            }
         }
-        if self.params.top_k > 0 && self.params.top_k < self.candidates.len() {
-            self.candidates.truncate(self.params.top_k);
-        }
-        let keep =
-            finalize_candidates_distribution(&self.params, &self.candidates, &mut self.probs);
-        let rng = &mut self.rng;
-        verify_from_distribution(
-            &self.candidates,
-            &self.probs,
-            keep,
-            draft_token,
-            draft_dist,
-            || rng.random::<f64>(),
-        )
     }
 }

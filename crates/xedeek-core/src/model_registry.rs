@@ -4,14 +4,13 @@
 //! against [`DaemonConfig::models_dir`](crate::DaemonConfig::models_dir), and persists atomically.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{lexically_normalize, write_atomic, CoreError};
+use crate::util::{ensure_valid, impl_btree_store, save_json_atomic};
+use crate::{lexically_normalize, CoreError};
 
 /// Per-model configuration entry stored in `models.json`.
 ///
@@ -121,11 +120,10 @@ impl ModelSpec {
     /// Returns [`CoreError::Validation`] or [`CoreError::InvalidKvQuantMode`] if any field is
     /// invalid.
     pub fn validate(&self) -> Result<(), CoreError> {
-        if self.model.as_os_str().is_empty() {
-            return Err(CoreError::Validation(
-                "model spec 'model' path must not be empty".into(),
-            ));
-        }
+        ensure_valid(
+            !self.model.as_os_str().is_empty(),
+            "model spec 'model' path must not be empty",
+        )?;
         if let Some(ref kv) = self.kv_quant {
             if !matches!(kv.as_str(), "q8" | "q4") {
                 return Err(CoreError::InvalidKvQuantMode(kv.clone()));
@@ -145,43 +143,26 @@ impl ModelSpec {
                 )));
             }
         }
-        if let Some(max_ctx) = self.max_ctx {
-            if max_ctx == 0 {
-                return Err(CoreError::Validation("max_ctx must be >= 1".into()));
-            }
-        }
-        if let Some(draft_conf) = self.draft_conf {
-            if !draft_conf.is_finite() || !(0.0..=1.0).contains(&draft_conf) {
-                return Err(CoreError::Validation(
-                    "draft_conf must be finite and in 0.0..=1.0".into(),
-                ));
-            }
-        }
-        if let Some(max_batch) = self.max_batch_size {
-            if max_batch == 0 {
-                return Err(CoreError::Validation("max_batch_size must be >= 1".into()));
-            }
-        }
-        if let Some(vram_cap_gb) = self.vram_cap_gb {
-            if !vram_cap_gb.is_finite() || vram_cap_gb < 0.0 {
-                return Err(CoreError::Validation(
-                    "vram_cap_gb must be finite and >= 0".into(),
-                ));
-            }
-        }
-        if let Some(moe_top_p) = self.moe_top_p {
-            if !moe_top_p.is_finite() || moe_top_p <= 0.0 || moe_top_p > 1.0 {
-                return Err(CoreError::Validation(
-                    "moe_top_p must be finite and in (0.0, 1.0]".into(),
-                ));
-            }
-        }
-        if let Some(moe_min_k) = self.moe_min_k {
-            if moe_min_k == 0 {
-                return Err(CoreError::Validation("moe_min_k must be >= 1".into()));
-            }
-        }
-        Ok(())
+        ensure_valid(self.max_ctx != Some(0), "max_ctx must be >= 1")?;
+        ensure_valid(
+            self.draft_conf
+                .is_none_or(|v| v.is_finite() && (0.0..=1.0).contains(&v)),
+            "draft_conf must be finite and in 0.0..=1.0",
+        )?;
+        ensure_valid(
+            self.max_batch_size != Some(0),
+            "max_batch_size must be >= 1",
+        )?;
+        ensure_valid(
+            self.vram_cap_gb.is_none_or(|v| v.is_finite() && v >= 0.0),
+            "vram_cap_gb must be finite and >= 0",
+        )?;
+        ensure_valid(
+            self.moe_top_p
+                .is_none_or(|v| v.is_finite() && v > 0.0 && v <= 1.0),
+            "moe_top_p must be finite and in (0.0, 1.0]",
+        )?;
+        ensure_valid(self.moe_min_k != Some(0), "moe_min_k must be >= 1")
     }
 }
 
@@ -195,49 +176,13 @@ pub struct ModelRegistry {
     models: BTreeMap<String, ModelSpec>,
 }
 
-impl ModelRegistry {
-    /// Creates an empty [`ModelRegistry`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
+impl_btree_store!(ModelRegistry, models, "ModelRegistry");
 
-    /// Loads and validates a [`ModelRegistry`] from `path`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::Io`], [`CoreError::Json`], or [`CoreError::Validation`].
-    pub fn load(path: impl AsRef<Path>) -> Result<Self, CoreError> {
-        let path = path.as_ref();
-        let text = fs::read_to_string(path).map_err(|source| CoreError::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
-        let registry: Self = serde_json::from_str(&text)?;
+impl ModelRegistry {
+    fn from_json_str(text: &str) -> Result<Self, CoreError> {
+        let registry: Self = serde_json::from_str(text)?;
         registry.validate()?;
         Ok(registry)
-    }
-
-    /// Loads and validates `path`, returning an empty registry if the file does not exist.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::Io`] (for errors other than `NotFound`), [`CoreError::Json`], or
-    /// [`CoreError::Validation`].
-    pub fn load_or_empty(path: impl AsRef<Path>) -> Result<Self, CoreError> {
-        let path = path.as_ref();
-        match fs::read_to_string(path) {
-            Ok(text) => {
-                let registry: Self = serde_json::from_str(&text)?;
-                registry.validate()?;
-                Ok(registry)
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(Self::new()),
-            Err(source) => Err(CoreError::Io {
-                path: path.display().to_string(),
-                source,
-            }),
-        }
     }
 
     /// Validates and atomically persists this registry as pretty-printed JSON to `path`.
@@ -247,13 +192,7 @@ impl ModelRegistry {
     /// Returns [`CoreError::Validation`], [`CoreError::Json`], or [`CoreError::Io`].
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), CoreError> {
         self.validate()?;
-        let path = path.as_ref();
-        let mut formatted = serde_json::to_string_pretty(self)?;
-        formatted.push('\n');
-        write_atomic(path, formatted.as_bytes()).map_err(|source| CoreError::Io {
-            path: path.display().to_string(),
-            source,
-        })
+        save_json_atomic(path.as_ref(), self)
     }
 
     /// Validates every model ID and [`ModelSpec`] in the registry.
@@ -264,11 +203,10 @@ impl ModelRegistry {
     /// invalid entry.
     pub fn validate(&self) -> Result<(), CoreError> {
         for (model_id, spec) in &self.models {
-            if model_id.trim().is_empty() {
-                return Err(CoreError::Validation(
-                    "model registry key must not be empty".into(),
-                ));
-            }
+            ensure_valid(
+                !model_id.trim().is_empty(),
+                "model registry key must not be empty",
+            )?;
             spec.validate()?;
         }
         Ok(())
@@ -298,11 +236,10 @@ impl ModelRegistry {
         spec: ModelSpec,
     ) -> Result<Option<ModelSpec>, CoreError> {
         let model_id = model_id.into();
-        if model_id.trim().is_empty() {
-            return Err(CoreError::Validation(
-                "model registry key must not be empty".into(),
-            ));
-        }
+        ensure_valid(
+            !model_id.trim().is_empty(),
+            "model registry key must not be empty",
+        )?;
         spec.validate()?;
         Ok(self.models.insert(model_id, spec))
     }
@@ -310,18 +247,6 @@ impl ModelRegistry {
     /// Removes `model_id` from the registry, returning its [`ModelSpec`] if present.
     pub fn remove(&mut self, model_id: &str) -> Option<ModelSpec> {
         self.models.remove(model_id)
-    }
-
-    /// Number of registered models.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.models.len()
-    }
-
-    /// Returns `true` when no models are registered.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.models.is_empty()
     }
 
     /// Iterates over `(model_id, spec)` pairs in sorted key order.
@@ -353,6 +278,13 @@ pub fn resolve_against_models_dir(path: &Path, models_dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::eq_path;
+
+    fn assert_invalid_spec(mutate: impl FnOnce(&mut ModelSpec)) {
+        let mut spec = ModelSpec::new("a-model");
+        mutate(&mut spec);
+        assert!(spec.validate().is_err());
+    }
 
     #[test]
     fn resolves_relative_and_preserves_absolute_asset_paths() {
@@ -362,21 +294,15 @@ mod tests {
             tokenizer: Some(PathBuf::from("qwen3.8-flash-next/tokenizer.json")),
             ..ModelSpec::default()
         };
-
         let resolved = spec.resolve_paths(Path::new("/srv/models"));
-        assert_eq!(
-            resolved.model,
-            PathBuf::from("/srv/models/qwen3.8-flash-next")
+        eq_path(&resolved.model, "/srv/models/qwen3.8-flash-next");
+        eq_path(
+            resolved.draft_model.as_deref().unwrap(),
+            "/srv/models/draft/dflash",
         );
-        assert_eq!(
-            resolved.draft_model,
-            Some(PathBuf::from("/srv/models/draft/dflash"))
-        );
-        assert_eq!(
-            resolved.tokenizer,
-            Some(PathBuf::from(
-                "/srv/models/qwen3.8-flash-next/tokenizer.json"
-            ))
+        eq_path(
+            resolved.tokenizer.as_deref().unwrap(),
+            "/srv/models/qwen3.8-flash-next/tokenizer.json",
         );
 
         let all_abs = ModelSpec {
@@ -386,14 +312,14 @@ mod tests {
             ..ModelSpec::default()
         };
         let resolved_abs = all_abs.resolve_paths(Path::new("/srv/models"));
-        assert_eq!(resolved_abs.model, PathBuf::from("/abs/model-dir"));
-        assert_eq!(
-            resolved_abs.draft_model,
-            Some(PathBuf::from("/abs/draft-dir"))
+        eq_path(&resolved_abs.model, "/abs/model-dir");
+        eq_path(
+            resolved_abs.draft_model.as_deref().unwrap(),
+            "/abs/draft-dir",
         );
-        assert_eq!(
-            resolved_abs.tokenizer,
-            Some(PathBuf::from("/abs/tokenizer.json"))
+        eq_path(
+            resolved_abs.tokenizer.as_deref().unwrap(),
+            "/abs/tokenizer.json",
         );
     }
 
@@ -401,38 +327,37 @@ mod tests {
     fn registry_round_trips_atomically_with_sorted_keys() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("models.json");
-
         assert!(ModelRegistry::load_or_empty(&path).unwrap().is_empty());
 
         let mut reg = ModelRegistry::new();
-        let mut qwen = ModelSpec::new("qwen3.8-flash-next");
-        qwen.draft_model = Some(PathBuf::from("qwen3.8-dflash"));
-        qwen.spec_enabled = Some(false);
-        qwen.ple_quant = Some("bf16".into());
-        qwen.max_ctx = Some(65536);
-        qwen.kv_quant = Some("q8".into());
-        qwen.draft_k = Some(4);
-        qwen.adaptive_k = Some("streak".into());
-        qwen.draft_conf = Some(0.65);
-        qwen.lookup_chain = Some(true);
-        qwen.no_prompt_lookup = Some(false);
-        qwen.l2_cache_mb = Some(2048);
-        qwen.max_batch_size = Some(4);
-        qwen.vram_cap_gb = Some(15.2);
-        qwen.vram_headroom_mb = Some(512);
-        qwen.moe_top_p = Some(0.95);
-        qwen.moe_min_k = Some(2);
-        qwen.default_max_tokens = Some(4096);
-        qwen.eos_id = Some(151_645);
-
-        let inkling = ModelSpec::new("inkling-2-mini");
-
+        let qwen = ModelSpec {
+            model: PathBuf::from("qwen3.8-flash-next"),
+            draft_model: Some(PathBuf::from("qwen3.8-dflash")),
+            spec_enabled: Some(false),
+            ple_quant: Some("bf16".into()),
+            tokenizer: None,
+            max_ctx: Some(65536),
+            kv_quant: Some("q8".into()),
+            draft_k: Some(4),
+            adaptive_k: Some("streak".into()),
+            draft_conf: Some(0.65),
+            lookup_chain: Some(true),
+            no_prompt_lookup: Some(false),
+            l2_cache_mb: Some(2048),
+            max_batch_size: Some(4),
+            vram_cap_gb: Some(15.2),
+            vram_headroom_mb: Some(512),
+            moe_top_p: Some(0.95),
+            moe_min_k: Some(2),
+            default_max_tokens: Some(4096),
+            eos_id: Some(151_645),
+        };
         assert!(reg
             .insert("qwen3.8-flash-next", qwen.clone())
             .unwrap()
             .is_none());
         assert!(reg
-            .insert("inkling-2-mini", inkling.clone())
+            .insert("inkling-2-mini", ModelSpec::new("inkling-2-mini"))
             .unwrap()
             .is_none());
         assert_eq!(reg.len(), 2);
@@ -440,7 +365,6 @@ mod tests {
         assert!(reg.contains("qwen3.8-flash-next"));
 
         reg.save(&path).unwrap();
-
         let loaded = ModelRegistry::load(&path).unwrap();
         assert_eq!(loaded, reg);
         assert_eq!(loaded.get("qwen3.8-flash-next"), Some(&qwen));
@@ -451,45 +375,17 @@ mod tests {
     #[test]
     fn validates_model_spec_and_registry_invariants() {
         let mut reg = ModelRegistry::new();
-
         assert!(reg.insert("   ", ModelSpec::new("a-model")).is_err());
         assert!(ModelSpec::new("").validate().is_err());
-
-        let mut bad_kv = ModelSpec::new("a-model");
-        bad_kv.kv_quant = Some("fp16".into());
-        assert!(bad_kv.validate().is_err());
-
-        let mut bad_ple = ModelSpec::new("a-model");
-        bad_ple.ple_quant = Some("fp8".into());
-        assert!(bad_ple.validate().is_err());
-
-        let mut bad_adaptive = ModelSpec::new("a-model");
-        bad_adaptive.adaptive_k = Some("magic".into());
-        assert!(bad_adaptive.validate().is_err());
-
-        let mut bad_conf = ModelSpec::new("a-model");
-        bad_conf.draft_conf = Some(1.5);
-        assert!(bad_conf.validate().is_err());
-
-        let mut bad_top_p = ModelSpec::new("a-model");
-        bad_top_p.moe_top_p = Some(0.0);
-        assert!(bad_top_p.validate().is_err());
-
-        let mut bad_batch = ModelSpec::new("a-model");
-        bad_batch.max_batch_size = Some(0);
-        assert!(bad_batch.validate().is_err());
-
-        let mut bad_ctx = ModelSpec::new("a-model");
-        bad_ctx.max_ctx = Some(0);
-        assert!(bad_ctx.validate().is_err());
-
-        let mut bad_vram = ModelSpec::new("a-model");
-        bad_vram.vram_cap_gb = Some(-2.0);
-        assert!(bad_vram.validate().is_err());
-
-        let mut bad_min_k = ModelSpec::new("a-model");
-        bad_min_k.moe_min_k = Some(0);
-        assert!(bad_min_k.validate().is_err());
+        assert_invalid_spec(|s| s.kv_quant = Some("fp16".into()));
+        assert_invalid_spec(|s| s.ple_quant = Some("fp8".into()));
+        assert_invalid_spec(|s| s.adaptive_k = Some("magic".into()));
+        assert_invalid_spec(|s| s.draft_conf = Some(1.5));
+        assert_invalid_spec(|s| s.moe_top_p = Some(0.0));
+        assert_invalid_spec(|s| s.max_batch_size = Some(0));
+        assert_invalid_spec(|s| s.max_ctx = Some(0));
+        assert_invalid_spec(|s| s.vram_cap_gb = Some(-2.0));
+        assert_invalid_spec(|s| s.moe_min_k = Some(0));
     }
 
     #[test]

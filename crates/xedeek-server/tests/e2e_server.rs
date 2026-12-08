@@ -5,6 +5,7 @@ mod common;
 #[path = "common/loaded.rs"]
 mod loaded;
 
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -18,11 +19,51 @@ use xedeek_server::{
     TokenBatch,
 };
 
-use common::{http_tcp, make_test_tokenizer as build_tok};
-use loaded::{LoadedTestServer, ParsedSse};
+use common::{http_tcp, make_test_tokenizer as build_tok, HttpReply};
+use loaded::{LoadedTestServer, ParsedSse, StaticReplyEngine};
 
 fn make_test_tokenizer() -> Arc<BpeTokenizer> {
     build_tok("qwen")
+}
+
+async fn get(addr: SocketAddr, path: &str) -> HttpReply {
+    http_tcp(addr, "GET", path, None).await
+}
+
+async fn post_chat(addr: SocketAddr, body: &str) -> HttpReply {
+    http_tcp(addr, "POST", "/v1/chat/completions", Some(body)).await
+}
+
+async fn post_cmpl(addr: SocketAddr, body: &str) -> HttpReply {
+    http_tcp(addr, "POST", "/v1/completions", Some(body)).await
+}
+
+fn assert_contains_all(haystack: &str, needles: &[&str]) {
+    for &n in needles {
+        assert!(haystack.contains(n), "missing `{n}` in:\n{haystack}");
+    }
+}
+
+async fn assert_chat_400(addr: SocketAddr, extra: &str) {
+    let body = format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],{extra}}}"#);
+    assert_eq!(post_chat(addr, &body).await.status, 400, "{body}");
+}
+
+async fn assert_chat_400_code(addr: SocketAddr, extra: &str, code: &str) {
+    let body = format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],{extra}}}"#);
+    let r = post_chat(addr, &body).await;
+    assert_eq!(r.status, 400, "{body}");
+    assert_eq!(r.json()["error"]["code"], code, "{body}");
+}
+
+async fn assert_cmpl_400(addr: SocketAddr, body: &str) {
+    assert_eq!(post_cmpl(addr, body).await.status, 400, "{body}");
+}
+
+async fn assert_cmpl_400_code(addr: SocketAddr, body: &str, code: &str) {
+    let r = post_cmpl(addr, body).await;
+    assert_eq!(r.status, 400, "{body}");
+    assert_eq!(r.json()["error"]["code"], code, "{body}");
 }
 
 struct MockEngine {
@@ -122,30 +163,19 @@ async fn end_to_end_http_and_sse_with_mock_engine() {
         reply_text: "<think>\nplan\n</think>\n\nHello 世界!".into(),
         append_eos: true,
     });
-    let srv = LoadedTestServer::start(
-        "mock-qwen3.8",
-        engine,
-        tok,
-        SessionConfig {
-            max_ctx: 4096,
-            ..Default::default()
-        },
-    )
-    .await;
+    let srv = LoadedTestServer::start("mock-qwen3.8", engine, tok, SessionConfig::default()).await;
 
-    let r = http_tcp(srv.addr, "GET", "/health", None).await;
-    assert_eq!((r.status, r.json()["status"].as_str()), (200, Some("ok")));
-    let r = http_tcp(srv.addr, "GET", "/", None).await;
+    let r = get(srv.addr, "/health").await;
     assert_eq!(r.status, 200);
-    assert!(r.body.contains("XeDeek Observability"));
-    let r = http_tcp(srv.addr, "GET", "/v1/models", None).await;
-    assert_eq!(
-        (r.status, r.json()["data"][0]["id"].as_str()),
-        (200, Some("mock-qwen3.8"))
-    );
+    assert_eq!(r.json()["status"], "ok");
+    let r = get(srv.addr, "/").await;
+    assert!(r.status == 200 && r.body.contains("XeDeek Observability"));
+    let r = get(srv.addr, "/v1/models").await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["data"][0]["id"], "mock-qwen3.8");
 
     let ns_req = json!({"model": "mock-qwen3.8", "messages": [{"role": "user", "content": "hi"}], "temperature": 0.0, "stream": false}).to_string();
-    let r = http_tcp(srv.addr, "POST", "/v1/chat/completions", Some(&ns_req)).await;
+    let r = post_chat(srv.addr, &ns_req).await;
     assert_eq!(r.status, 200);
     let ns = r.json();
     assert_eq!(ns["object"], "chat.completion");
@@ -157,75 +187,53 @@ async fn end_to_end_http_and_sse_with_mock_engine() {
     assert_eq!(ns["timings"]["hw"]["vram_read_bytes"], 8_000_000);
     assert_eq!(ns["timings"]["hw"]["cpu_dominated_layers_pct"], 25.0);
 
-    let r = http_tcp(srv.addr, "GET", "/dashboard", None).await;
-    assert_eq!(r.status, 200);
-    assert!(r.body.contains("XeDeek Observability"));
-
-    let r = http_tcp(srv.addr, "POST", "/v1/chat/completions", Some("{not-json")).await;
-    assert_eq!(
-        (r.status, r.json()["error"]["code"].as_str()),
-        (400, Some("invalid_json"))
-    );
+    let r = get(srv.addr, "/dashboard").await;
+    assert!(r.status == 200 && r.body.contains("XeDeek Observability"));
+    let bad = post_chat(srv.addr, "{not-json").await;
+    assert_eq!(bad.status, 400);
+    assert_eq!(bad.json()["error"]["code"], "invalid_json");
 
     let stop_req = json!({"model": "mock-qwen3.8", "messages": [{"role": "user", "content": "hi"}], "stop": ["世界"], "stream": false}).to_string();
-    let r = http_tcp(srv.addr, "POST", "/v1/chat/completions", Some(&stop_req)).await;
+    let r = post_chat(srv.addr, &stop_req).await;
     assert_eq!(r.status, 200);
     let sj = r.json();
     assert_eq!(sj["choices"][0]["finish_reason"], "stop");
     assert_eq!(sj["choices"][0]["message"]["content"], "Hello ");
 
     let sse_req = json!({"model": "mock-qwen3.8", "messages": [{"role": "user", "content": "hi"}], "stream": true, "stream_options": {"include_usage": true}}).to_string();
-    let r = http_tcp(srv.addr, "POST", "/v1/chat/completions", Some(&sse_req)).await;
+    let r = post_chat(srv.addr, &sse_req).await;
     assert_eq!(r.status, 200);
-    assert!(r
-        .header("content-type")
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .contains("text/event-stream"));
+    let ct = r.header("content-type").unwrap_or("").to_ascii_lowercase();
+    assert!(ct.contains("text/event-stream"));
     let sse = ParsedSse::parse(&r.body);
-    assert!(sse.saw_done);
-    assert!(sse.chunks.iter().any(|c| c.get("usage").is_some()));
+    assert!(sse.saw_done && sse.chunks.iter().any(|c| c.get("usage").is_some()));
     let (reasoning, content, _, _) = sse.collect_chat_deltas();
     assert_eq!(
         (reasoning.as_str(), content.as_str()),
         ("plan\n", "Hello 世界!")
     );
 
-    let r = http_tcp(srv.addr, "GET", "/metrics", None).await;
+    let r = get(srv.addr, "/metrics").await;
     assert_eq!(r.status, 200);
-    assert!(r
-        .header("content-type")
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .contains("application/openmetrics-text; version=1.0.0; charset=utf-8"));
-    assert!(r
-        .body
-        .contains("xedeek_requests_total{model=\"mock-qwen3.8\",finish_reason=\"stop\"} 3"));
-    assert!(r
-        .body
-        .contains("xedeek_http_rejections_total{code=\"400\"} 1"));
-    assert!(r
-        .body
-        .contains("xedeek_time_to_first_token_seconds_count{model=\"mock-qwen3.8\"} 3"));
-    assert!(r
-        .body
-        .contains("xedeek_inter_token_latency_seconds_count{model=\"mock-qwen3.8\"}"));
-    assert!(r
-        .body
-        .contains("xedeek_request_prompt_tokens_count{model=\"mock-qwen3.8\"} 3"));
-    assert!(r
-        .body
-        .contains("xedeek_request_generation_tokens_count{model=\"mock-qwen3.8\"} 3"));
-    assert!(r
-        .body
-        .contains("xedeek_spec_accept_length_total{model=\"mock-qwen3.8\",len=\"0\"}"));
-    assert!(r
-        .body
-        .contains("xedeek_kv_cache_usage_ratio{model=\"mock-qwen3.8\"} 0"));
-    assert!(r.body.contains("xedeek_vram_read_bytes_total 16000000"));
-    assert!(r.body.contains("xedeek_cpu_dominated_layers_pct 25"));
+    let ct = r.header("content-type").unwrap_or("").to_ascii_lowercase();
+    assert!(ct.contains("application/openmetrics-text; version=1.0.0; charset=utf-8"));
+    assert_contains_all(
+        &r.body,
+        &[
+            r#"xedeek_requests_total{model="mock-qwen3.8",finish_reason="stop"} 3"#,
+            r#"xedeek_http_rejections_total{code="400"} 1"#,
+            r#"xedeek_time_to_first_token_seconds_count{model="mock-qwen3.8"} 3"#,
+            r#"xedeek_inter_token_latency_seconds_count{model="mock-qwen3.8"}"#,
+            r#"xedeek_request_prompt_tokens_count{model="mock-qwen3.8"} 3"#,
+            r#"xedeek_request_generation_tokens_count{model="mock-qwen3.8"} 3"#,
+            r#"xedeek_spec_accept_length_total{model="mock-qwen3.8",len="0"}"#,
+            r#"xedeek_kv_cache_usage_ratio{model="mock-qwen3.8"} 0"#,
+            "xedeek_vram_read_bytes_total 16000000",
+            "xedeek_cpu_dominated_layers_pct 25",
+        ],
+    );
 
-    let r = http_tcp(srv.addr, "GET", "/api/metrics", None).await;
+    let r = get(srv.addr, "/api/metrics").await;
     assert_eq!(r.status, 200);
     let api = r.json();
     assert_eq!(api["prewarm_complete"], true);
@@ -234,42 +242,40 @@ async fn end_to_end_http_and_sse_with_mock_engine() {
     assert_eq!(api["physics"]["cpu_dominated_layers_pct"], 25.0);
     assert_eq!(api["physics"]["max_stall_ms"], 15.0);
     assert_eq!(api["recent_requests"][0]["hw"]["pcie_h2d_bytes"], 4096);
-
     srv.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tool_calls_sse_and_non_streaming() {
     let tok = make_test_tokenizer();
-    let engine = Arc::new(MockEngine {
+    let engine = Arc::new(StaticReplyEngine {
+        model_name: "mock-tools".into(),
+        max_ctx: 4096,
         tok: Arc::clone(&tok),
         reply_text: "Checking.\n<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Tokyo\"}}\n</tool_call>".into(),
-        append_eos: true,
     });
-    let srv = LoadedTestServer::start(
-        "mock-tools",
-        engine,
-        tok,
-        SessionConfig {
-            max_ctx: 4096,
-            ..Default::default()
-        },
-    )
-    .await;
+    let srv = LoadedTestServer::start("mock-tools", engine, tok, SessionConfig::default()).await;
 
     let req = json!({"model": "mock-tools", "messages": [{"role": "user", "content": "Weather?"}], "tools": [{"type": "function", "function": {"name": "get_weather"}}], "stream": false}).to_string();
-    let r = http_tcp(srv.addr, "POST", "/v1/chat/completions", Some(&req)).await;
-    assert_eq!(r.status, 200);
+    let r = post_chat(srv.addr, &req).await;
     let j = r.json();
-    assert_eq!(j["choices"][0]["finish_reason"], "tool_calls");
-    assert_eq!(j["choices"][0]["message"]["content"], "Checking.");
     assert_eq!(
-        j["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
-        "get_weather"
+        (
+            r.status,
+            j["choices"][0]["finish_reason"].as_str(),
+            j["choices"][0]["message"]["content"].as_str(),
+            j["choices"][0]["message"]["tool_calls"][0]["function"]["name"].as_str(),
+        ),
+        (
+            200,
+            Some("tool_calls"),
+            Some("Checking."),
+            Some("get_weather")
+        )
     );
 
     let sse_req = json!({"model": "mock-tools", "messages": [{"role": "user", "content": "Weather?"}], "tools": [{"type": "function", "function": {"name": "get_weather"}}], "stream": true}).to_string();
-    let rs = http_tcp(srv.addr, "POST", "/v1/chat/completions", Some(&sse_req)).await;
+    let rs = post_chat(srv.addr, &sse_req).await;
     assert_eq!(rs.status, 200);
     let (_, _, tcs, fr) = ParsedSse::parse(&rs.body).collect_chat_deltas();
     assert_ne!(tcs, [] as [Value; 0]);
@@ -322,7 +328,6 @@ async fn ready_endpoint_and_503_fail_fast_overflow() {
         engine,
         tok,
         SessionConfig {
-            max_ctx: 4096,
             max_batch_size: 2,
             fail_fast_on_full: true,
             ..Default::default()
@@ -330,23 +335,23 @@ async fn ready_endpoint_and_503_fail_fast_overflow() {
     )
     .await;
 
-    let r = http_tcp(srv.addr, "GET", "/ready", None).await;
-    assert_eq!(r.status, 200);
+    let r = get(srv.addr, "/ready").await;
     let j = r.json();
     assert_eq!(
         (
+            r.status,
             j["status"].as_str(),
             j["max_batch_size"].as_u64(),
             j["available_slots"].as_u64()
         ),
-        (Some("ready"), Some(2), Some(2))
+        (200, Some("ready"), Some(2), Some(2))
     );
 
     srv.state.lifecycle().unload(false).await.unwrap();
-    assert_eq!(http_tcp(srv.addr, "GET", "/ready", None).await.status, 503);
-    assert_eq!(http_tcp(srv.addr, "GET", "/health", None).await.status, 200);
+    assert_eq!(get(srv.addr, "/ready").await.status, 503);
+    assert_eq!(get(srv.addr, "/health").await.status, 200);
     let body = json!({"model": "mock-cb", "messages": [{"role": "user", "content": "hi"}], "stream": false}).to_string();
-    let r = http_tcp(srv.addr, "POST", "/v1/chat/completions", Some(&body)).await;
+    let r = post_chat(srv.addr, &body).await;
     assert_eq!(
         (r.status, r.json()["error"]["code"].as_str()),
         (503, Some("no_model_loaded"))
@@ -365,24 +370,18 @@ async fn ready_endpoint_and_503_fail_fast_overflow() {
         .await
         .unwrap();
     let (addr, b1, b2) = (srv.addr, body.clone(), body.clone());
-    let req1 =
-        tokio::spawn(
-            async move { http_tcp(addr, "POST", "/v1/chat/completions", Some(&b1)).await },
-        );
-    let req2 =
-        tokio::spawn(
-            async move { http_tcp(addr, "POST", "/v1/chat/completions", Some(&b2)).await },
-        );
+    let req1 = tokio::spawn(async move { post_chat(addr, &b1).await });
+    let req2 = tokio::spawn(async move { post_chat(addr, &b2).await });
     entered_rx.recv().await.unwrap();
     entered_rx.recv().await.unwrap();
 
-    let r = http_tcp(srv.addr, "GET", "/ready", None).await;
+    let r = get(srv.addr, "/ready").await;
     assert_eq!(
         (r.status, r.json()["available_slots"].as_u64()),
         (200, Some(0))
     );
 
-    let ovf = http_tcp(srv.addr, "POST", "/v1/chat/completions", Some(&body)).await;
+    let ovf = post_chat(srv.addr, &body).await;
     assert_eq!(
         (
             ovf.status,
@@ -393,13 +392,13 @@ async fn ready_endpoint_and_503_fail_fast_overflow() {
     );
 
     let mm_body = json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/disallowed.png"}}]}]}).to_string();
-    let mm = http_tcp(srv.addr, "POST", "/v1/chat/completions", Some(&mm_body)).await;
+    let mm = post_chat(srv.addr, &mm_body).await;
     assert_eq!(
         (mm.status, mm.json()["error"]["code"].as_str()),
         (503, Some("server_busy"))
     );
 
-    let prom = http_tcp(srv.addr, "GET", "/metrics", None).await;
+    let prom = get(srv.addr, "/metrics").await;
     assert_eq!(prom.status, 200);
     assert!(prom
         .body
@@ -409,8 +408,10 @@ async fn ready_endpoint_and_503_fail_fast_overflow() {
         .contains(r#"xedeek_http_rejections_total{code="429"} 0"#));
 
     release.notify_waiters();
-    assert_eq!(req1.await.unwrap().status, 200);
-    assert_eq!(req2.await.unwrap().status, 200);
+    assert_eq!(
+        (req1.await.unwrap().status, req2.await.unwrap().status),
+        (200, 200)
+    );
     srv.shutdown().await;
 }
 
@@ -448,100 +449,69 @@ async fn strict_openai_validation_sanitized_500_and_cors_policy() {
     )
     .await;
 
-    assert_eq!(
-        http_tcp(
-            srv.addr,
-            "POST",
-            "/v1/chat/completions",
-            Some(r#"{"messages":[{"role":"user","content":"hi"}],"temperature":"hot"}"#)
-        )
-        .await
-        .status,
-        400
-    );
-    assert_eq!(
-        http_tcp(
-            srv.addr,
-            "POST",
-            "/v1/chat/completions",
-            Some(r#"{"messages":[{"role":"user","content":"hi"}],"temperature":-0.5}"#)
-        )
-        .await
-        .status,
-        400
-    );
-    assert_eq!(
-        http_tcp(
-            srv.addr,
-            "POST",
-            "/v1/chat/completions",
-            Some(r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":-5}"#)
-        )
-        .await
-        .status,
-        400
-    );
-    assert_eq!(
-        http_tcp(
-            srv.addr,
-            "POST",
-            "/v1/chat/completions",
-            Some(r#"{"messages":[{"role":"user","content":"hi"}],"top_p":2.0}"#)
-        )
-        .await
-        .status,
-        400
-    );
+    assert_chat_400(srv.addr, r#""temperature":"hot""#).await;
+    assert_chat_400(srv.addr, r#""temperature":-0.5"#).await;
+    assert_chat_400(srv.addr, r#""max_tokens":-5"#).await;
+    assert_chat_400(srv.addr, r#""top_p":2.0"#).await;
 
-    let r = http_tcp(
-        srv.addr,
-        "POST",
-        "/v1/chat/completions",
-        Some(r#"{"messages":[{"role":"user","content":"hi"}]}"#),
-    )
-    .await;
+    let r = post_chat(srv.addr, r#"{"messages":[{"role":"user","content":"hi"}]}"#).await;
     assert_eq!(r.status, 500);
     assert!(!r.body.contains("/private/host/weights/secret-model"));
     assert_eq!(r.json()["error"]["message"], "Internal inference error");
 
+    use xedeek_server::CorsPolicy;
     assert_eq!(
-        xedeek_server::CorsPolicy::from_host_and_origins("127.0.0.1", None),
-        xedeek_server::CorsPolicy::AllowAll
+        CorsPolicy::from_host_and_origins("127.0.0.1", None),
+        CorsPolicy::AllowAll
     );
     assert_eq!(
-        xedeek_server::CorsPolicy::from_host_and_origins("::1", None),
-        xedeek_server::CorsPolicy::AllowAll
+        CorsPolicy::from_host_and_origins("::1", None),
+        CorsPolicy::AllowAll
     );
     assert_eq!(
-        xedeek_server::CorsPolicy::from_host_and_origins("0.0.0.0", None),
-        xedeek_server::CorsPolicy::SameOrigin
+        CorsPolicy::from_host_and_origins("0.0.0.0", None),
+        CorsPolicy::SameOrigin
     );
     assert_eq!(
-        xedeek_server::CorsPolicy::from_host_and_origins("0.0.0.0", Some("*")),
-        xedeek_server::CorsPolicy::AllowAll
+        CorsPolicy::from_host_and_origins("0.0.0.0", Some("*")),
+        CorsPolicy::AllowAll
     );
     assert_eq!(
-        xedeek_server::CorsPolicy::from_host_and_origins(
-            "0.0.0.0",
-            Some("https://app.example.com")
-        ),
-        xedeek_server::CorsPolicy::RestrictOrigins(vec![axum::http::HeaderValue::from_static(
+        CorsPolicy::from_host_and_origins("0.0.0.0", Some("https://app.example.com")),
+        CorsPolicy::RestrictOrigins(vec![axum::http::HeaderValue::from_static(
             "https://app.example.com"
         )])
     );
     srv.shutdown().await;
 }
 
-struct RecordingEosEngine {
+struct RecordingEngine {
+    model_name: &'static str,
+    tok: Arc<BpeTokenizer>,
+    reply_text: String,
+    seen_prompt_ids: Mutex<Vec<Vec<i32>>>,
     seen_eos_ids: Mutex<Vec<i32>>,
     seen_sys_prefixes: Mutex<Vec<usize>>,
 }
 
+impl RecordingEngine {
+    fn new(model_name: &'static str, tok: Arc<BpeTokenizer>, reply_text: &str) -> Arc<Self> {
+        Arc::new(Self {
+            model_name,
+            tok,
+            reply_text: reply_text.to_owned(),
+            seen_prompt_ids: Mutex::new(Vec::new()),
+            seen_eos_ids: Mutex::new(Vec::new()),
+            seen_sys_prefixes: Mutex::new(Vec::new()),
+        })
+    }
+}
+
 #[async_trait]
-impl InferenceEngine for RecordingEosEngine {
+impl InferenceEngine for RecordingEngine {
     fn runtime_info(&self) -> ModelRuntimeInfo {
         ModelRuntimeInfo {
-            model_name: "mock-eos".into(),
+            model_name: self.model_name.into(),
             max_ctx: 4096,
             ..Default::default()
         }
@@ -551,19 +521,39 @@ impl InferenceEngine for RecordingEosEngine {
         &self,
         req: GenerateRequest,
         tx: mpsc::Sender<TokenBatch>,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> Result<GenMetrics, InferenceError> {
+        self.seen_prompt_ids
+            .lock()
+            .unwrap()
+            .push(req.prompt_ids.clone());
         self.seen_eos_ids.lock().unwrap().push(req.eos_id);
         self.seen_sys_prefixes
             .lock()
             .unwrap()
             .push(req.cache_plan.sys_prefix_len);
-        let tokens = vec![65, 66, 302];
-        let _ = tx.send(TokenBatch::from_tokens(tokens.clone())).await;
+        let mut ids = self.tok.encode(&self.reply_text).unwrap();
+        ids.push(302);
+        ids.truncate(ids.len().min(req.max_tokens));
+        let mut emitted = Vec::new();
+        for chunk in ids.chunks(2) {
+            if cancel.is_cancelled() {
+                return Ok(GenMetrics {
+                    generated: emitted,
+                    cancelled: true,
+                    ..Default::default()
+                });
+            }
+            emitted.extend_from_slice(chunk);
+            let _ = tx.send(TokenBatch::from_tokens(chunk.to_vec())).await;
+            tokio::task::yield_now().await;
+        }
         Ok(GenMetrics {
-            generated: tokens,
-            prefill_ms: 5.0,
-            decode_ms: 10.0,
+            generated: emitted,
+            cached_tokens: 4,
+            prefill_ms: 8.5,
+            decode_ms: 16.0,
+            tok_s: 140.0,
             ..Default::default()
         })
     }
@@ -571,30 +561,21 @@ impl InferenceEngine for RecordingEosEngine {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ignore_eos_sets_negative_one_and_preserves_prefix_checkpoints() {
-    let engine = Arc::new(RecordingEosEngine {
-        seen_eos_ids: Mutex::new(Vec::new()),
-        seen_sys_prefixes: Mutex::new(Vec::new()),
-    });
+    let tok = make_test_tokenizer();
+    let engine = RecordingEngine::new("mock-eos", Arc::clone(&tok), "AB");
     let srv = LoadedTestServer::start(
         "mock-eos",
         Arc::clone(&engine) as Arc<dyn InferenceEngine>,
-        make_test_tokenizer(),
-        SessionConfig {
-            max_ctx: 4096,
-            ..Default::default()
-        },
+        tok,
+        SessionConfig::default(),
     )
     .await;
 
     let msgs = json!([{"role": "system", "content": "You are a concise assistant."}, {"role": "user", "content": "hi"}]);
-    let r1 = http_tcp(
+    let r1 = post_chat(
         srv.addr,
-        "POST",
-        "/v1/chat/completions",
-        Some(
-            &json!({"model": "mock-eos", "messages": msgs, "max_tokens": 8, "stream": false})
-                .to_string(),
-        ),
+        &json!({"model": "mock-eos", "messages": msgs, "max_tokens": 8, "stream": false})
+            .to_string(),
     )
     .await;
     assert_eq!(
@@ -602,23 +583,13 @@ async fn ignore_eos_sets_negative_one_and_preserves_prefix_checkpoints() {
         (200, Some("stop"))
     );
 
-    let r2 = http_tcp(srv.addr, "POST", "/v1/chat/completions", Some(&json!({"model": "mock-eos", "messages": msgs, "max_tokens": 8, "ignore_eos": true, "stream": false}).to_string())).await;
+    let r2 = post_chat(srv.addr, &json!({"model": "mock-eos", "messages": msgs, "max_tokens": 8, "ignore_eos": true, "stream": false}).to_string()).await;
     assert_eq!(
         (r2.status, r2.json()["choices"][0]["finish_reason"].as_str()),
         (200, Some("length"))
     );
 
-    assert_eq!(
-        http_tcp(
-            srv.addr,
-            "POST",
-            "/v1/chat/completions",
-            Some(r#"{"messages":[{"role":"user","content":"hi"}],"ignore_eos":"yes"}"#)
-        )
-        .await
-        .status,
-        400
-    );
+    assert_chat_400(srv.addr, r#""ignore_eos":"yes""#).await;
     assert_eq!(*engine.seen_eos_ids.lock().unwrap(), vec![302, -1]);
     let sys_prefixes = engine.seen_sys_prefixes.lock().unwrap().clone();
     assert!(sys_prefixes[0] > 0 && sys_prefixes[0] == sys_prefixes[1]);
@@ -681,13 +652,7 @@ async fn verify_ttft_and_queue_wait(
         "mock-ttft",
         engine,
         make_test_tokenizer(),
-        SessionConfig {
-            max_ctx: 4096,
-            max_batch_size: 1,
-            max_queued_requests: 4,
-            fail_fast_on_full: false,
-            ..Default::default()
-        },
+        SessionConfig::default(),
     )
     .await;
 
@@ -699,10 +664,13 @@ async fn verify_ttft_and_queue_wait(
     let ns_r = ns_task.await.unwrap();
     assert_eq!(ns_r.status, 200);
     let ns_json = ns_r.json();
-    let ns_prefill_ms = ns_json["timings"]["prefill_ms"].as_f64().unwrap();
-    let ns_ttft_ms = ns_json["timings"]["ttft_ms"].as_f64().unwrap();
-    assert!((ns_prefill_ms - 42.5).abs() < 1e-6);
-    assert!(ns_ttft_ms > 0.0 && (ns_ttft_ms - 42.5).abs() > 1.0);
+    let (ns_prefill_ms, ns_ttft_ms) = (
+        ns_json["timings"]["prefill_ms"].as_f64().unwrap(),
+        ns_json["timings"]["ttft_ms"].as_f64().unwrap(),
+    );
+    assert!(
+        (ns_prefill_ms - 42.5).abs() < 1e-6 && ns_ttft_ms > 0.0 && (ns_ttft_ms - 42.5).abs() > 1.0
+    );
 
     let blocker_task =
         tokio::spawn(async move { http_tcp(addr, "POST", endpoint, Some(&blocker_body)).await });
@@ -724,22 +692,23 @@ async fn verify_ttft_and_queue_wait(
         .into_iter()
         .find(|v| v.get("timings").is_some())
         .expect("SSE timings chunk");
-    let q_wait_ms = usage_chunk["timings"]["queue_wait_ms"].as_f64().unwrap();
-    let q_ttft_ms = usage_chunk["timings"]["ttft_ms"].as_f64().unwrap();
-    let q_prefill_ms = usage_chunk["timings"]["prefill_ms"].as_f64().unwrap();
+    let (q_wait_ms, q_ttft_ms, q_prefill_ms) = (
+        usage_chunk["timings"]["queue_wait_ms"].as_f64().unwrap(),
+        usage_chunk["timings"]["ttft_ms"].as_f64().unwrap(),
+        usage_chunk["timings"]["prefill_ms"].as_f64().unwrap(),
+    );
     assert!(q_wait_ms > 0.0 && q_ttft_ms >= q_wait_ms && (q_prefill_ms - 42.5).abs() < 1e-6);
 
-    let prom = http_tcp(srv.addr, "GET", "/metrics", None).await;
+    let prom = get(srv.addr, "/metrics").await;
     assert_eq!(prom.status, 200);
-    assert!(prom
-        .body
-        .contains("xedeek_time_to_first_token_seconds_count{model=\"mock-ttft\"} 3"));
-    assert!(prom
-        .body
-        .contains("xedeek_request_prefill_time_seconds_count{model=\"mock-ttft\"} 3"));
-    assert!(prom
-        .body
-        .contains("xedeek_request_prefill_time_seconds_sum{model=\"mock-ttft\"} 0.1275"));
+    assert_contains_all(
+        &prom.body,
+        &[
+            r#"xedeek_time_to_first_token_seconds_count{model="mock-ttft"} 3"#,
+            r#"xedeek_request_prefill_time_seconds_count{model="mock-ttft"} 3"#,
+            r#"xedeek_request_prefill_time_seconds_sum{model="mock-ttft"} 0.1275"#,
+        ],
+    );
     srv.shutdown().await;
 }
 
@@ -754,85 +723,26 @@ async fn ttft_ms_tracks_arrival_to_first_token_distinct_from_compute_prefill() {
     .await;
 }
 
-struct RecordingCompletionEngine {
-    tok: Arc<BpeTokenizer>,
-    reply_text: String,
-    seen_prompt_ids: Mutex<Vec<Vec<i32>>>,
-    seen_eos_ids: Mutex<Vec<i32>>,
-}
-
-#[async_trait]
-impl InferenceEngine for RecordingCompletionEngine {
-    fn runtime_info(&self) -> ModelRuntimeInfo {
-        ModelRuntimeInfo {
-            model_name: "mock-raw".into(),
-            max_ctx: 4096,
-            ..Default::default()
-        }
-    }
-
-    async fn generate(
-        &self,
-        req: GenerateRequest,
-        tx: mpsc::Sender<TokenBatch>,
-        cancel: CancellationToken,
-    ) -> Result<GenMetrics, InferenceError> {
-        self.seen_prompt_ids
-            .lock()
-            .unwrap()
-            .push(req.prompt_ids.clone());
-        self.seen_eos_ids.lock().unwrap().push(req.eos_id);
-        let mut ids = self.tok.encode(&self.reply_text).unwrap();
-        ids.push(302);
-        ids.truncate(ids.len().min(req.max_tokens));
-        let mut emitted = Vec::new();
-        for chunk in ids.chunks(2) {
-            if cancel.is_cancelled() {
-                return Ok(GenMetrics {
-                    generated: emitted,
-                    cancelled: true,
-                    ..Default::default()
-                });
-            }
-            emitted.extend_from_slice(chunk);
-            let _ = tx.send(TokenBatch::from_tokens(chunk.to_vec())).await;
-            tokio::task::yield_now().await;
-        }
-        Ok(GenMetrics {
-            generated: emitted,
-            cached_tokens: 4,
-            prefill_ms: 8.5,
-            decode_ms: 16.0,
-            tok_s: 140.0,
-            ..Default::default()
-        })
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn completions_non_streaming_and_streaming_raw_prompt_without_chat_template() {
     let tok = make_test_tokenizer();
-    let engine = Arc::new(RecordingCompletionEngine {
-        tok: Arc::clone(&tok),
-        reply_text: "<think>raw</think> Hello 世界!".into(),
-        seen_prompt_ids: Mutex::new(Vec::new()),
-        seen_eos_ids: Mutex::new(Vec::new()),
-    });
+    let engine = RecordingEngine::new(
+        "mock-raw",
+        Arc::clone(&tok),
+        "<think>raw</think> Hello 世界!",
+    );
     let srv = LoadedTestServer::start(
         "mock-raw",
         Arc::clone(&engine) as Arc<dyn InferenceEngine>,
         Arc::clone(&tok),
-        SessionConfig {
-            max_ctx: 4096,
-            ..Default::default()
-        },
+        SessionConfig::default(),
     )
     .await;
 
     let raw_prompt = "Question: 2 + 2 =\nAnswer:";
     let expected_prompt_ids = tok.encode(raw_prompt).unwrap();
 
-    let r = http_tcp(srv.addr, "POST", "/v1/completions", Some(&json!({"model": "mock-raw", "prompt": raw_prompt, "temperature": 0.0, "max_tokens": 64, "stream": false}).to_string())).await;
+    let r = post_cmpl(srv.addr, &json!({"model": "mock-raw", "prompt": raw_prompt, "temperature": 0.0, "max_tokens": 64, "stream": false}).to_string()).await;
     assert_eq!(r.status, 200);
     let ns = r.json();
     assert!(ns["id"].as_str().unwrap().starts_with("cmpl-"));
@@ -846,14 +756,9 @@ async fn completions_non_streaming_and_streaming_raw_prompt_without_chat_templat
     assert_eq!(ns["usage"]["prompt_tokens_details"]["cached_tokens"], 4);
     assert!(ns["timings"]["ttft_ms"].as_f64().unwrap() > 0.0);
 
-    let r = http_tcp(
+    let r = post_cmpl(
         srv.addr,
-        "POST",
-        "/v1/completions",
-        Some(
-            &json!({"model": "mock-raw", "prompt": ["Hello"], "stop": "世界", "stream": false})
-                .to_string(),
-        ),
+        r#"{"model":"mock-raw","prompt":["Hello"],"stop":"世界","stream":false}"#,
     )
     .await;
     assert_eq!(r.status, 200);
@@ -862,13 +767,10 @@ async fn completions_non_streaming_and_streaming_raw_prompt_without_chat_templat
     assert_eq!(sj["choices"][0]["text"], "<think>raw</think> Hello ");
     assert_eq!(sj["choices"][0]["finish_reason"], "stop");
 
-    let rs = http_tcp(srv.addr, "POST", "/v1/completions", Some(&json!({"model": "mock-raw", "prompt": raw_prompt, "stream": true, "stream_options": {"include_usage": true}}).to_string())).await;
+    let rs = post_cmpl(srv.addr, &json!({"model": "mock-raw", "prompt": raw_prompt, "stream": true, "stream_options": {"include_usage": true}}).to_string()).await;
     assert_eq!(rs.status, 200);
-    assert!(rs
-        .header("content-type")
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .contains("text/event-stream"));
+    let ct = rs.header("content-type").unwrap_or("").to_ascii_lowercase();
+    assert!(ct.contains("text/event-stream"));
     let sse = ParsedSse::parse(&rs.body);
     assert!(sse.saw_done && sse.chunks.len() >= 3);
     assert!(sse.chunks.iter().all(
@@ -901,56 +803,39 @@ async fn completions_non_streaming_and_streaming_raw_prompt_without_chat_templat
     assert_eq!(seen_prompts[2], expected_prompt_ids);
     assert!(!seen_prompts[0].contains(&301));
 
-    let prom = http_tcp(srv.addr, "GET", "/metrics", None).await;
+    let prom = get(srv.addr, "/metrics").await;
     assert_eq!(prom.status, 200);
-    assert!(prom
-        .body
-        .contains("xedeek_requests_total{model=\"mock-raw\",finish_reason=\"stop\"} 3"));
-    assert!(prom
-        .body
-        .contains("xedeek_time_to_first_token_seconds_count{model=\"mock-raw\"} 3"));
-    assert!(prom
-        .body
-        .contains("xedeek_request_prompt_tokens_count{model=\"mock-raw\"} 3"));
+    assert_contains_all(
+        &prom.body,
+        &[
+            r#"xedeek_requests_total{model="mock-raw",finish_reason="stop"} 3"#,
+            r#"xedeek_time_to_first_token_seconds_count{model="mock-raw"} 3"#,
+            r#"xedeek_request_prompt_tokens_count{model="mock-raw"} 3"#,
+        ],
+    );
     srv.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn completions_ignore_eos_validation_errors_and_sanitized_500() {
     let tok = make_test_tokenizer();
-    let engine = Arc::new(RecordingCompletionEngine {
-        tok: Arc::clone(&tok),
-        reply_text: "AB".into(),
-        seen_prompt_ids: Mutex::new(Vec::new()),
-        seen_eos_ids: Mutex::new(Vec::new()),
-    });
+    let engine = RecordingEngine::new("mock-raw", Arc::clone(&tok), "AB");
     let srv = LoadedTestServer::start(
         "mock-raw",
         Arc::clone(&engine) as Arc<dyn InferenceEngine>,
         Arc::clone(&tok),
-        SessionConfig {
-            max_ctx: 4096,
-            ..Default::default()
-        },
+        SessionConfig::default(),
     )
     .await;
 
-    let r1 = http_tcp(
-        srv.addr,
-        "POST",
-        "/v1/completions",
-        Some(r#"{"prompt":"hi","max_tokens":8}"#),
-    )
-    .await;
+    let r1 = post_cmpl(srv.addr, r#"{"prompt":"hi","max_tokens":8}"#).await;
     assert_eq!(
         (r1.status, r1.json()["choices"][0]["finish_reason"].as_str()),
         (200, Some("stop"))
     );
-    let r2 = http_tcp(
+    let r2 = post_cmpl(
         srv.addr,
-        "POST",
-        "/v1/completions",
-        Some(r#"{"prompt":"hi","max_tokens":8,"ignore_eos":true}"#),
+        r#"{"prompt":"hi","max_tokens":8,"ignore_eos":true}"#,
     )
     .await;
     assert_eq!(
@@ -959,89 +844,14 @@ async fn completions_ignore_eos_validation_errors_and_sanitized_500() {
     );
     assert_eq!(*engine.seen_eos_ids.lock().unwrap(), vec![302, -1]);
 
-    assert_eq!(
-        http_tcp(srv.addr, "POST", "/v1/completions", Some("{bad"))
-            .await
-            .status,
-        400
-    );
-    assert_eq!(
-        http_tcp(
-            srv.addr,
-            "POST",
-            "/v1/completions",
-            Some(r#"{"prompt":""}"#)
-        )
-        .await
-        .status,
-        400
-    );
-    assert_eq!(
-        http_tcp(
-            srv.addr,
-            "POST",
-            "/v1/completions",
-            Some(r#"{"prompt":["a","b"]}"#)
-        )
-        .await
-        .status,
-        400
-    );
-    assert_eq!(
-        http_tcp(
-            srv.addr,
-            "POST",
-            "/v1/completions",
-            Some(r#"{"prompt":"hi","echo":true}"#)
-        )
-        .await
-        .status,
-        400
-    );
-    assert_eq!(
-        http_tcp(
-            srv.addr,
-            "POST",
-            "/v1/completions",
-            Some(r#"{"prompt":"hi","temperature":-0.5}"#)
-        )
-        .await
-        .status,
-        400
-    );
-    assert_eq!(
-        http_tcp(
-            srv.addr,
-            "POST",
-            "/v1/completions",
-            Some(r#"{"prompt":"hi","top_p":1.5}"#)
-        )
-        .await
-        .status,
-        400
-    );
-    assert_eq!(
-        http_tcp(
-            srv.addr,
-            "POST",
-            "/v1/completions",
-            Some(r#"{"prompt":"hi","min_p":1.2}"#)
-        )
-        .await
-        .status,
-        400
-    );
-    assert_eq!(
-        http_tcp(
-            srv.addr,
-            "POST",
-            "/v1/completions",
-            Some(r#"{"prompt":"hi","max_tokens":0}"#)
-        )
-        .await
-        .status,
-        400
-    );
+    assert_cmpl_400(srv.addr, "{bad").await;
+    assert_cmpl_400(srv.addr, r#"{"prompt":""}"#).await;
+    assert_cmpl_400(srv.addr, r#"{"prompt":["a","b"]}"#).await;
+    assert_cmpl_400(srv.addr, r#"{"prompt":"hi","echo":true}"#).await;
+    assert_cmpl_400(srv.addr, r#"{"prompt":"hi","temperature":-0.5}"#).await;
+    assert_cmpl_400(srv.addr, r#"{"prompt":"hi","top_p":1.5}"#).await;
+    assert_cmpl_400(srv.addr, r#"{"prompt":"hi","min_p":1.2}"#).await;
+    assert_cmpl_400(srv.addr, r#"{"prompt":"hi","max_tokens":0}"#).await;
     srv.shutdown().await;
 
     let fail_srv = LoadedTestServer::start(
@@ -1051,24 +861,12 @@ async fn completions_ignore_eos_validation_errors_and_sanitized_500() {
         SessionConfig::default(),
     )
     .await;
-    let r500 = http_tcp(
-        fail_srv.addr,
-        "POST",
-        "/v1/completions",
-        Some(r#"{"prompt":"hi"}"#),
-    )
-    .await;
+    let r500 = post_cmpl(fail_srv.addr, r#"{"prompt":"hi"}"#).await;
     assert_eq!(r500.status, 500);
     assert!(!r500.body.contains("/private/host/weights/secret-model"));
     assert_eq!(r500.json()["error"]["message"], "Internal inference error");
 
-    let rsse = http_tcp(
-        fail_srv.addr,
-        "POST",
-        "/v1/completions",
-        Some(r#"{"prompt":"hi","stream":true}"#),
-    )
-    .await;
+    let rsse = post_cmpl(fail_srv.addr, r#"{"prompt":"hi","stream":true}"#).await;
     assert_eq!(rsse.status, 200);
     assert!(!rsse.body.contains("/private/host/weights/secret-model"));
     assert!(rsse.body.contains("Internal inference error"));
@@ -1170,62 +968,31 @@ async fn logprobs_and_response_format_end_to_end_http_and_sse() {
     let srv = LoadedTestServer::start("mock-logprob", engine, tok, SessionConfig::default()).await;
 
     // 1. Validation errors (HTTP 400).
-    let r = http_tcp(
+    assert_chat_400_code(srv.addr, r#""top_logprobs":2"#, "invalid_logprobs").await;
+    assert_chat_400_code(
         srv.addr,
-        "POST",
-        "/v1/chat/completions",
-        Some(r#"{"messages":[{"role":"user","content":"hi"}],"top_logprobs":2}"#),
+        r#""logprobs":true,"top_logprobs":21"#,
+        "invalid_logprobs",
     )
     .await;
-    assert_eq!(
-        (r.status, r.json()["error"]["code"].as_str()),
-        (400, Some("invalid_logprobs"))
-    );
-    let r = http_tcp(
+    assert_chat_400_code(
         srv.addr,
-        "POST",
-        "/v1/chat/completions",
-        Some(r#"{"messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":21}"#),
+        r#""response_format":{"type":"json_schema"}"#,
+        "invalid_response_format",
     )
     .await;
-    assert_eq!(
-        (r.status, r.json()["error"]["code"].as_str()),
-        (400, Some("invalid_logprobs"))
-    );
-    let r = http_tcp(srv.addr, "POST", "/v1/chat/completions", Some(r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema"}}"#)).await;
-    assert_eq!(
-        (r.status, r.json()["error"]["code"].as_str()),
-        (400, Some("invalid_response_format"))
-    );
-    let r = http_tcp(srv.addr, "POST", "/v1/chat/completions", Some(r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"   ","schema":{"type":"object"}}}}"#)).await;
-    assert_eq!(
-        (r.status, r.json()["error"]["code"].as_str()),
-        (400, Some("invalid_response_format"))
-    );
-    let r = http_tcp(srv.addr, "POST", "/v1/chat/completions", Some(r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"bad_schema","schema":[1,2,3]}}}"#)).await;
-    assert_eq!(
-        (r.status, r.json()["error"]["code"].as_str()),
-        (400, Some("invalid_response_format"))
-    );
-    let r = http_tcp(srv.addr, "POST", "/v1/chat/completions", Some(r##"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"bad_ref","schema":{"$ref":"#/$defs/DoesNotExist"}}}}"##)).await;
-    assert_eq!(
-        (r.status, r.json()["error"]["code"].as_str()),
-        (400, Some("invalid_response_format"))
-    );
-    let r = http_tcp(
+    assert_chat_400_code(srv.addr, r#""response_format":{"type":"json_schema","json_schema":{"name":"   ","schema":{"type":"object"}}}"#, "invalid_response_format").await;
+    assert_chat_400_code(srv.addr, r#""response_format":{"type":"json_schema","json_schema":{"name":"bad_schema","schema":[1,2,3]}}"#, "invalid_response_format").await;
+    assert_chat_400_code(srv.addr, r##""response_format":{"type":"json_schema","json_schema":{"name":"bad_ref","schema":{"$ref":"#/$defs/DoesNotExist"}}}"##, "invalid_response_format").await;
+    assert_cmpl_400_code(
         srv.addr,
-        "POST",
-        "/v1/completions",
-        Some(r#"{"prompt":"hi","logprobs":25}"#),
+        r#"{"prompt":"hi","logprobs":25}"#,
+        "invalid_logprobs",
     )
     .await;
-    assert_eq!(
-        (r.status, r.json()["error"]["code"].as_str()),
-        (400, Some("invalid_logprobs"))
-    );
 
     // 2. Chat completions non-streaming with logprobs + top_logprobs=2.
-    let r = http_tcp(srv.addr, "POST", "/v1/chat/completions", Some(r#"{"model":"mock-logprob","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":2,"stream":false}"#)).await;
+    let r = post_chat(srv.addr, r#"{"model":"mock-logprob","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":2,"stream":false}"#).await;
     assert_eq!(r.status, 200);
     let v = r.json();
     assert_eq!(v["choices"][0]["message"]["content"], "Hi");
@@ -1238,22 +1005,21 @@ async fn logprobs_and_response_format_end_to_end_http_and_sse() {
         ),
         (2, Some("H"), Some("i"))
     );
-    assert_eq!(
-        (&lps[0]["bytes"], &lps[1]["bytes"]),
-        (&json!([72]), &json!([105]))
-    );
+    assert_eq!(lps[0]["bytes"], json!([72]));
+    assert_eq!(lps[1]["bytes"], json!([105]));
     assert!(lps[0]["logprob"].as_f64().unwrap() <= 0.0);
-    assert_eq!(lps[0]["top_logprobs"].as_array().unwrap().len(), 2);
+    let top0 = lps[0]["top_logprobs"].as_array().unwrap();
     assert_eq!(
         (
-            lps[0]["top_logprobs"][0]["token"].as_str(),
-            lps[0]["top_logprobs"][1]["token"].as_str()
+            top0.len(),
+            top0[0]["token"].as_str(),
+            top0[1]["token"].as_str()
         ),
-        (Some("H"), Some("?"))
+        (2, Some("H"), Some("?"))
     );
 
     // 3. Chat SSE with logprobs + json_object forwarding.
-    let r = http_tcp(srv.addr, "POST", "/v1/chat/completions", Some(r#"{"model":"mock-logprob","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":2,"response_format":{"type":"json_object"},"stream":true}"#)).await;
+    let r = post_chat(srv.addr, r#"{"model":"mock-logprob","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":2,"response_format":{"type":"json_object"},"stream":true}"#).await;
     assert_eq!(r.status, 200);
     let chat_sse_lps: Vec<Value> = ParsedSse::parse(&r.body)
         .chunks
@@ -1268,48 +1034,32 @@ async fn logprobs_and_response_format_end_to_end_http_and_sse() {
     // 3b. Chat non-streaming with valid json_schema forwarding.
     let expected_schema = json!({"type": "object", "properties": {"answer": {"type": "integer"}, "ok": {"type": "boolean"}}, "required": ["answer", "ok"], "additionalProperties": false});
     let schema_req = json!({"model": "mock-logprob", "messages": [{"role": "user", "content": "hi"}], "response_format": {"type": "json_schema", "json_schema": {"name": "answer_payload", "description": "Structured answer", "strict": true, "schema": expected_schema}}, "stream": false}).to_string();
-    let r = http_tcp(srv.addr, "POST", "/v1/chat/completions", Some(&schema_req)).await;
+    let r = post_chat(srv.addr, &schema_req).await;
+    assert_eq!(r.status, 200);
     assert_eq!(
-        (
-            r.status,
-            r.json()["choices"][0]["message"]["content"].as_str()
-        ),
-        (200, Some(r#"{"answer":42,"ok":true}"#))
+        r.json()["choices"][0]["message"]["content"],
+        r#"{"answer":42,"ok":true}"#
     );
 
     // 4. Legacy /v1/completions non-streaming & SSE with logprobs=2.
-    let r = http_tcp(
+    let r = post_cmpl(
         srv.addr,
-        "POST",
-        "/v1/completions",
-        Some(r#"{"model":"mock-logprob","prompt":"hello","logprobs":2,"stream":false}"#),
+        r#"{"model":"mock-logprob","prompt":"hello","logprobs":2,"stream":false}"#,
     )
     .await;
     assert_eq!(r.status, 200);
     let v = r.json();
     let lp = &v["choices"][0]["logprobs"];
-    assert_eq!(
-        (
-            v["choices"][0]["text"].as_str(),
-            &lp["tokens"],
-            &lp["text_offset"]
-        ),
-        (Some("Hi"), &json!(["H", "i"]), &json!([0, 1]))
-    );
-    assert_eq!(
-        (
-            lp["token_logprobs"].as_array().unwrap().len(),
-            lp["top_logprobs"].as_array().unwrap().len()
-        ),
-        (2, 2)
-    );
+    assert_eq!(v["choices"][0]["text"], "Hi");
+    assert_eq!(lp["tokens"], json!(["H", "i"]));
+    assert_eq!(lp["text_offset"], json!([0, 1]));
+    assert_eq!(lp["token_logprobs"].as_array().unwrap().len(), 2);
+    assert_eq!(lp["top_logprobs"].as_array().unwrap().len(), 2);
     assert!(lp["top_logprobs"][0].get("H").is_some() && lp["top_logprobs"][0].get("?").is_some());
 
-    let r = http_tcp(
+    let r = post_cmpl(
         srv.addr,
-        "POST",
-        "/v1/completions",
-        Some(r#"{"model":"mock-logprob","prompt":"hello","logprobs":2,"stream":true}"#),
+        r#"{"model":"mock-logprob","prompt":"hello","logprobs":2,"stream":true}"#,
     )
     .await;
     assert_eq!(r.status, 200);
@@ -1320,14 +1070,10 @@ async fn logprobs_and_response_format_end_to_end_http_and_sse() {
         .map(|v| v["choices"][0]["logprobs"].clone())
         .collect();
     assert_eq!(text_lp.len(), 2);
-    assert_eq!(
-        (&text_lp[0]["tokens"], &text_lp[0]["text_offset"]),
-        (&json!(["H"]), &json!([0]))
-    );
-    assert_eq!(
-        (&text_lp[1]["tokens"], &text_lp[1]["text_offset"]),
-        (&json!(["i"]), &json!([1]))
-    );
+    assert_eq!(text_lp[0]["tokens"], json!(["H"]));
+    assert_eq!(text_lp[0]["text_offset"], json!([0]));
+    assert_eq!(text_lp[1]["tokens"], json!(["i"]));
+    assert_eq!(text_lp[1]["text_offset"], json!([1]));
 
     assert_eq!(
         *seen_formats.lock().unwrap(),

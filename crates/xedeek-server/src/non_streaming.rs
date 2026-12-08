@@ -19,7 +19,7 @@ use crate::openai::{
     format_chat_logprob_entries, format_text_logprobs, openai_error_response, tool_calls_to_json,
     unix_epoch_sec,
 };
-use crate::session::{ChatContext, EngineTaskHandle};
+use crate::session::{await_engine_task, ChatContext, EngineTaskHandle};
 use crate::timings::{
     compute_finish_reason_with_stops, compute_tpot_ms, compute_ttft_ms, is_eos_token_id,
     make_timings_json, make_usage_json,
@@ -42,21 +42,16 @@ pub(crate) async fn finish_non_streaming_chat(
         if batch.tokens.is_empty() {
             continue;
         }
-        if t_first.is_none() {
-            t_first = Some(Instant::now());
-        }
+        t_first.get_or_insert_with(Instant::now);
         state.record_active_tokens(&params.cmpl_id, batch.tokens.len());
         if params.logprobs_enabled && !stop_holdback.hit_stop() {
-            for lp in batch.logprobs {
-                if is_eos_token_id(
+            collected_logprobs.extend(batch.logprobs.into_iter().filter(|lp| {
+                !is_eos_token_id(
                     lp.token_id as i32,
                     params.effective_eos_id,
                     &params.effective_stop_token_ids,
-                ) {
-                    continue;
-                }
-                collected_logprobs.push(lp);
-            }
+                )
+            }));
         }
         if !params.stop_sequences.is_empty() && !stop_holdback.hit_stop() {
             if let Ok(piece) = stop_detok.push(&batch.tokens) {
@@ -68,28 +63,14 @@ pub(crate) async fn finish_non_streaming_chat(
         }
     }
     let hit_stop_seq = stop_holdback.hit_stop();
-
-    let (t_run, gen_res, mut active_guard) = match engine_task.await {
-        Ok(triple) => triple,
-        Err(e) => (
-            params.t_enqueue,
-            Err(InferenceError::Execution(format!(
-                "engine task panicked: {e}"
-            ))),
-            None,
-        ),
-    };
-    let queue_wait_ms = t_run
-        .saturating_duration_since(params.t_enqueue)
-        .as_secs_f64()
-        * 1000.0;
+    let (queue_wait_ms, gen_res, mut active_guard) =
+        await_engine_task(engine_task, params.t_enqueue).await;
     let wall_s = params.t_arrival.elapsed().as_secs_f64();
 
     let m = match gen_res {
         Ok(m) => m,
         Err(err) => {
-            let empty = GenMetrics::default();
-            let empty_tc = json!([]);
+            let (empty, empty_tc) = (GenMetrics::default(), json!([]));
             state.finalize_completion(
                 &params,
                 &CompletionOutcome {
@@ -116,11 +97,7 @@ pub(crate) async fn finish_non_streaming_chat(
                     Some("invalid_request"),
                 ),
                 InferenceError::Execution(msg) => {
-                    tracing::error!(
-                        cmpl_id = %params.cmpl_id,
-                        error = %msg,
-                        "inference execution failed"
-                    );
+                    tracing::error!(cmpl_id = %params.cmpl_id, error = %msg, "inference execution failed");
                     openai_error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "Internal inference error",
@@ -137,17 +114,16 @@ pub(crate) async fn finish_non_streaming_chat(
 
     if m.cancelled && !hit_stop_seq {
         let shutting_down = state.is_shutting_down();
-        let finish_reason = if shutting_down {
-            "shutdown"
-        } else {
-            "disconnect"
-        };
         let empty_tc = json!([]);
         state.finalize_completion(
             &params,
             &CompletionOutcome {
                 stream: false,
-                finish_reason,
+                finish_reason: if shutting_down {
+                    "shutdown"
+                } else {
+                    "disconnect"
+                },
                 queue_wait_ms,
                 ttft_ms,
                 decode_ms: m.decode_ms,
@@ -161,17 +137,18 @@ pub(crate) async fn finish_non_streaming_chat(
             &mut active_guard,
             &mut drop_guard,
         );
-        if shutting_down {
-            return openai_error_response(
+        return if shutting_down {
+            openai_error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Server shutting down or model unloading",
                 "server_error",
                 Some("server_shutting_down"),
-            );
-        }
-        return StatusCode::from_u16(499)
-            .unwrap_or(StatusCode::BAD_REQUEST)
-            .into_response();
+            )
+        } else {
+            StatusCode::from_u16(499)
+                .unwrap_or(StatusCode::BAD_REQUEST)
+                .into_response()
+        };
     }
 
     let mut raw_content = state.decode_tokens(&m.generated);
@@ -184,32 +161,52 @@ pub(crate) async fn finish_non_streaming_chat(
     }
     if params.logprobs_enabled && truncated_by_stop {
         let mut kept_bytes = 0usize;
-        let mut keep_n = 0usize;
-        for lp in &collected_logprobs {
-            let tok_len = state.decode_token(lp.token_id).len();
-            if kept_bytes + tok_len > raw_content.len() {
-                break;
-            }
-            kept_bytes += tok_len;
-            keep_n += 1;
-        }
+        let keep_n = collected_logprobs
+            .iter()
+            .take_while(|lp| {
+                kept_bytes += state.decode_token(lp.token_id).len();
+                kept_bytes <= raw_content.len()
+            })
+            .count();
         collected_logprobs.truncate(keep_n);
     }
 
     let usage = make_usage_json(params.prompt_len, m.generated.len(), m.cached_tokens);
     let timings = make_timings_json(wall_s, queue_wait_ms, ttft_ms, tpot_ms, &m);
+    let base_finish = if hit_stop_seq || truncated_by_stop {
+        "stop"
+    } else {
+        compute_finish_reason_with_stops(
+            &m.generated,
+            params.effective_eos_id,
+            &params.effective_stop_token_ids,
+        )
+    };
 
-    let (payload, finish_reason, logged_content, logged_reasoning, logged_tc) = match params.format
+    let (object, choice, finish_reason, logged_content, logged_reasoning, logged_tc) = match params
+        .format
     {
         ResponseFormat::Chat(style) => {
+            let cache_turn = |content: &str, reasoning: &str| {
+                if !hit_stop_seq && !truncated_by_stop {
+                    state.cache_assistant_turn(
+                        params.prev_turn_fnv1a,
+                        content,
+                        reasoning,
+                        &m.generated,
+                        params.effective_eos_id,
+                        &params.effective_stop_token_ids,
+                        params.initially_in_think,
+                    );
+                }
+            };
             let (reasoning, content, tool_calls) = if matches!(
                 style,
                 ChatTemplateStyle::Inkling | ChatTemplateStyle::Harmony
             ) {
                 let mut parser =
                     ChatStreamParser::new(style, params.initially_in_think, params.has_tools);
-                let a = parser.push(&raw_content);
-                let b = parser.flush();
+                let (a, b) = (parser.push(&raw_content), parser.flush());
                 let reasoning = format!("{}{}", a.reasoning, b.reasoning);
                 let mut content = format!("{}{}", a.content, b.content);
                 let mut tool_calls = a.tool_calls;
@@ -217,37 +214,14 @@ pub(crate) async fn finish_non_streaming_chat(
                 if !tool_calls.is_empty() {
                     content = trim_ws(&content).to_owned();
                 }
-                if !hit_stop_seq && !truncated_by_stop {
-                    state.cache_assistant_turn(
-                        params.prev_turn_fnv1a,
-                        &content,
-                        &reasoning,
-                        &m.generated,
-                        params.effective_eos_id,
-                        &params.effective_stop_token_ids,
-                        params.initially_in_think,
-                    );
-                }
+                cache_turn(&content, &reasoning);
                 (reasoning, content, tool_calls)
             } else {
-                let mut think_parser = ThinkStreamParser::new(params.initially_in_think);
-                let parsed_a = think_parser.push(&raw_content);
-                let parsed_b = think_parser.flush();
-                let reasoning = format!("{}{}", parsed_a.reasoning, parsed_b.reasoning);
-                let mut content = format!("{}{}", parsed_a.content, parsed_b.content);
-
-                if !hit_stop_seq && !truncated_by_stop {
-                    state.cache_assistant_turn(
-                        params.prev_turn_fnv1a,
-                        &content,
-                        &reasoning,
-                        &m.generated,
-                        params.effective_eos_id,
-                        &params.effective_stop_token_ids,
-                        params.initially_in_think,
-                    );
-                }
-
+                let mut parser = ThinkStreamParser::new(params.initially_in_think);
+                let (a, b) = (parser.push(&raw_content), parser.flush());
+                let reasoning = format!("{}{}", a.reasoning, b.reasoning);
+                let mut content = format!("{}{}", a.content, b.content);
+                cache_turn(&content, &reasoning);
                 let tool_calls = if params.has_tools {
                     extract_tool_calls(&mut content)
                 } else {
@@ -256,18 +230,11 @@ pub(crate) async fn finish_non_streaming_chat(
                 (reasoning, content, tool_calls)
             };
 
-            let finish_reason = if !tool_calls.is_empty() {
-                "tool_calls"
-            } else if hit_stop_seq || truncated_by_stop {
-                "stop"
+            let finish_reason = if tool_calls.is_empty() {
+                base_finish
             } else {
-                compute_finish_reason_with_stops(
-                    &m.generated,
-                    params.effective_eos_id,
-                    &params.effective_stop_token_ids,
-                )
+                "tool_calls"
             };
-
             let mut msg_obj = Map::new();
             msg_obj.insert("role".into(), json!("assistant"));
             if !reasoning.is_empty() {
@@ -289,44 +256,26 @@ pub(crate) async fn finish_non_streaming_chat(
                 msg_obj.insert("tool_calls".into(), tc_arr.clone());
                 tc_arr
             };
-
-            let logprobs_val = if params.logprobs_enabled {
-                json!({
-                    "content": format_chat_logprob_entries(&collected_logprobs, |id| {
-                        state.decode_token(id)
-                    }),
-                })
+            let logprobs = if params.logprobs_enabled {
+                json!({"content": format_chat_logprob_entries(&collected_logprobs, |id| state.decode_token(id))})
             } else {
                 Value::Null
             };
-
-            let payload = json!({
-                "id": params.cmpl_id,
-                "object": "chat.completion",
-                "created": unix_epoch_sec(),
-                "model": params.model_name,
-                "choices": [{
-                    "index": 0,
-                    "message": Value::Object(msg_obj),
-                    "logprobs": logprobs_val,
-                    "finish_reason": finish_reason,
-                }],
-                "usage": usage,
-                "timings": timings,
+            let choice = json!({
+                "index": 0, "message": Value::Object(msg_obj),
+                "logprobs": logprobs, "finish_reason": finish_reason,
             });
-            (payload, finish_reason, content, reasoning, logged_tc)
+            (
+                "chat.completion",
+                choice,
+                finish_reason,
+                content,
+                reasoning,
+                logged_tc,
+            )
         }
         ResponseFormat::TextCompletion => {
-            let finish_reason = if hit_stop_seq || truncated_by_stop {
-                "stop"
-            } else {
-                compute_finish_reason_with_stops(
-                    &m.generated,
-                    params.effective_eos_id,
-                    &params.effective_stop_token_ids,
-                )
-            };
-            let logprobs_val = if params.logprobs_enabled {
+            let logprobs = if params.logprobs_enabled {
                 let mut offset = 0usize;
                 format_text_logprobs(&collected_logprobs, &mut offset, |id| {
                     state.decode_token(id)
@@ -334,23 +283,14 @@ pub(crate) async fn finish_non_streaming_chat(
             } else {
                 Value::Null
             };
-            let payload = json!({
-                "id": params.cmpl_id,
-                "object": "text_completion",
-                "created": unix_epoch_sec(),
-                "model": params.model_name,
-                "choices": [{
-                    "text": raw_content,
-                    "index": 0,
-                    "logprobs": logprobs_val,
-                    "finish_reason": finish_reason,
-                }],
-                "usage": usage,
-                "timings": timings,
+            let choice = json!({
+                "text": raw_content, "index": 0,
+                "logprobs": logprobs, "finish_reason": base_finish,
             });
             (
-                payload,
-                finish_reason,
+                "text_completion",
+                choice,
+                base_finish,
                 raw_content,
                 String::new(),
                 json!([]),
@@ -358,6 +298,15 @@ pub(crate) async fn finish_non_streaming_chat(
         }
     };
 
+    let payload = json!({
+        "id": params.cmpl_id,
+        "object": object,
+        "created": unix_epoch_sec(),
+        "model": params.model_name,
+        "choices": [choice],
+        "usage": usage,
+        "timings": timings,
+    });
     state.finalize_completion(
         &params,
         &CompletionOutcome {

@@ -1,4 +1,4 @@
-//! Loaded mock-daemon test harness and SSE decoder shared by HTTP e2e tests.
+//! Loaded mock-daemon test harness, shared static-reply engine, and SSE decoder for HTTP e2e tests.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -7,13 +7,57 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 use xedeek_core::{DaemonConfig, ModelRegistry, ModelSpec};
 use xedeek_hf::tokenizer::BpeTokenizer;
+use xedeek_runtime::telemetry::ModelRuntimeInfo;
 use xedeek_server::{
-    serve_daemon_tcp, ConfigLoader, DaemonState, InferenceEngine, InferenceError,
-    LifecycleProgressEvent, LoadRequest, RunnerBackend, RunnerControl, RunnerExit,
-    RunnerSpawnRequest, SessionConfig, SpawnedRunner,
+    serve_daemon_tcp, ConfigLoader, DaemonState, GenMetrics, GenerateRequest, InferenceEngine,
+    InferenceError, LifecycleProgressEvent, LoadRequest, RunnerBackend, RunnerControl, RunnerExit,
+    RunnerSpawnRequest, SessionConfig, SpawnedRunner, TokenBatch,
 };
+
+pub struct StaticReplyEngine {
+    pub model_name: String,
+    pub max_ctx: i32,
+    pub tok: Arc<BpeTokenizer>,
+    pub reply_text: String,
+}
+
+#[async_trait]
+impl InferenceEngine for StaticReplyEngine {
+    fn runtime_info(&self) -> ModelRuntimeInfo {
+        ModelRuntimeInfo {
+            model_name: self.model_name.clone(),
+            max_ctx: self.max_ctx,
+            ..Default::default()
+        }
+    }
+
+    async fn generate(
+        &self,
+        req: GenerateRequest,
+        tx: mpsc::Sender<TokenBatch>,
+        _cancel: CancellationToken,
+    ) -> Result<GenMetrics, InferenceError> {
+        let mut ids = self
+            .tok
+            .encode(&self.reply_text)
+            .map_err(|e| InferenceError::Execution(e.to_string()))?;
+        if req.eos_id >= 0 {
+            ids.push(req.eos_id);
+        }
+        for &id in &ids {
+            let _ = tx.send(TokenBatch::from_tokens(vec![id])).await;
+        }
+        Ok(GenMetrics {
+            generated: ids,
+            prefill_ms: 1.0,
+            decode_ms: 5.0,
+            ..Default::default()
+        })
+    }
+}
 
 struct HoldExitControl {
     exit_tx: Mutex<Option<oneshot::Sender<RunnerExit>>>,

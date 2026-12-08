@@ -8,6 +8,7 @@ use llguidance::api::{GrammarInit, ParserLimits, TopLevelGrammar};
 use llguidance::{JsonCompileOptions, Logger, Matcher, ParserFactory};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use thiserror::Error;
 use toktrie::{ApproximateTokEnv, SimpleVob, TokEnv, TokRxInfo, TokTrie};
 
 /// Output format constraint enforced during token sampling.
@@ -25,31 +26,20 @@ pub enum ResponseFormatMode {
 
 /// Maximum token byte length accepted by [`TokTrie`] (`PARENT_BITS = 10` => `<= 1024`).
 const MAX_TRIE_TOKEN_LEN: usize = 1024;
-
-/// Synthetic special-token bytes used when marking EOS inside [`TokTrie`] so EOS never matches
-/// normal JSON string content.
+/// Synthetic special-token bytes marking EOS inside [`TokTrie`] so EOS never matches JSON content.
 const EOS_SPECIAL_BYTES: &[u8] = b"\xFF<|eos|>";
 
 /// Errors returned while validating a JSON Schema or initializing constrained-decoding state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum StructuredOutputError {
     /// The supplied JSON Schema is malformed, non-object, unsatisfiable, or exceeds parser limits.
+    #[error("invalid JSON schema: {0}")]
     InvalidSchema(String),
     /// Vocabulary or `llguidance` parser initialization failed.
+    #[error("structured output initialization failed: {0}")]
     InitFailed(String),
 }
-
-impl fmt::Display for StructuredOutputError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidSchema(msg) => write!(f, "invalid JSON schema: {msg}"),
-            Self::InitFailed(msg) => write!(f, "structured output initialization failed: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for StructuredOutputError {}
 
 fn build_json_schema_init(schema: &Value) -> Result<GrammarInit, StructuredOutputError> {
     if !schema.is_object() {
@@ -59,19 +49,15 @@ fn build_json_schema_init(schema: &Value) -> Result<GrammarInit, StructuredOutpu
     }
     let mut normalized = schema.clone();
     if normalized.get("x-guidance").is_none() {
-        let opts = JsonCompileOptions {
+        JsonCompileOptions {
             coerce_one_of: true,
             ..JsonCompileOptions::default()
-        };
-        opts.apply_to(&mut normalized);
+        }
+        .apply_to(&mut normalized);
     }
     Ok(GrammarInit::Serialized(TopLevelGrammar::from_json_schema(
         normalized,
     )))
-}
-
-fn json_object_schema() -> Value {
-    json!({ "type": "object" })
 }
 
 /// Validates a JSON Schema upfront without requiring a loaded tokenizer.
@@ -127,39 +113,39 @@ impl StructuredOutputFactory {
     ) -> Result<Self, StructuredOutputError> {
         let vocab_len = vocab_pieces.len();
         let real_eos = eos_id.filter(|&id| (id as usize) < vocab_len);
-        let extra_eos = usize::from(real_eos.is_none());
         let total_tokens = vocab_len
-            .checked_add(extra_eos)
+            .checked_add(usize::from(real_eos.is_none()))
             .and_then(|n| u32::try_from(n).ok())
             .ok_or_else(|| {
                 StructuredOutputError::InitFailed(format!("vocabulary too large: {vocab_len}"))
             })?;
 
-        let mut words: Vec<Vec<u8>> = Vec::with_capacity(total_tokens as usize);
-        for (idx, piece) in vocab_pieces.iter().enumerate() {
-            if real_eos == Some(idx as u32) {
-                words.push(EOS_SPECIAL_BYTES.to_vec());
-            } else if piece.len() > MAX_TRIE_TOKEN_LEN {
-                // TokTrie enforces a 1024-byte maximum token depth; mask out oversized pieces.
-                words.push(Vec::new());
-            } else {
-                words.push(piece.clone());
-            }
-        }
-        let tok_eos = if let Some(eos) = real_eos {
-            eos
-        } else {
+        let mut words: Vec<Vec<u8>> = vocab_pieces
+            .iter()
+            .enumerate()
+            .map(|(idx, piece)| {
+                if real_eos == Some(idx as u32) {
+                    EOS_SPECIAL_BYTES.to_vec()
+                } else if piece.len() > MAX_TRIE_TOKEN_LEN {
+                    // TokTrie enforces a 1024-byte maximum token depth; mask out oversized pieces.
+                    Vec::new()
+                } else {
+                    piece.clone()
+                }
+            })
+            .collect();
+        let tok_eos = real_eos.unwrap_or_else(|| {
             words.push(EOS_SPECIAL_BYTES.to_vec());
             vocab_len as u32
-        };
+        });
 
-        let info = TokRxInfo::new(total_tokens, tok_eos);
-        let trie = TokTrie::from(&info, &words);
-        let tok_env: TokEnv = Arc::new(ApproximateTokEnv::new(trie));
+        let tok_env: TokEnv = Arc::new(ApproximateTokEnv::new(TokTrie::from(
+            &TokRxInfo::new(total_tokens, tok_eos),
+            &words,
+        )));
         let mut factory = ParserFactory::new_simple(&tok_env)
             .map_err(|err| StructuredOutputError::InitFailed(err.to_string()))?;
         factory.quiet();
-
         Ok(Self {
             factory,
             vocab_len,
@@ -192,7 +178,7 @@ impl StructuredOutputFactory {
     ///
     /// Returns [`StructuredOutputError`] if parser initialization fails.
     pub fn json_object_mask(&self) -> Result<StructuredOutputMask, StructuredOutputError> {
-        self.json_schema_mask(&json_object_schema())
+        self.json_schema_mask(&json!({ "type": "object" }))
     }
 
     /// Creates a [`StructuredOutputMask`] constraining output to JSON conforming to `schema`.
@@ -210,8 +196,12 @@ impl StructuredOutputFactory {
             .factory
             .create_parser_from_init_default(init)
             .map_err(|err| StructuredOutputError::InvalidSchema(err.to_string()))?;
-        let matcher = Matcher::new(Ok(parser));
-        StructuredOutputMask::from_matcher(matcher, self.vocab_len, self.real_eos, self.tok_eos)
+        StructuredOutputMask::from_matcher(
+            Matcher::new(Ok(parser)),
+            self.vocab_len,
+            self.real_eos,
+            self.tok_eos,
+        )
     }
 }
 
@@ -261,10 +251,7 @@ impl StructuredOutputMask {
     }
 
     fn compute_complete(matcher: &Matcher, mask: &SimpleVob, tok_eos: u32) -> bool {
-        if matcher.is_stopped() {
-            return true;
-        }
-        mask.is_allowed(tok_eos) && mask.num_set() == 1
+        matcher.is_stopped() || (mask.is_allowed(tok_eos) && mask.num_set() == 1)
     }
 
     /// Creates a [`StructuredOutputMask`] for `mode`, returning `Ok(None)` for
@@ -281,8 +268,7 @@ impl StructuredOutputMask {
         if matches!(mode, ResponseFormatMode::Text) {
             return Ok(None);
         }
-        let factory = StructuredOutputFactory::new(vocab_pieces, eos_id)?;
-        factory.create_mask(mode)
+        StructuredOutputFactory::new(vocab_pieces, eos_id)?.create_mask(mode)
     }
 
     /// Creates a [`StructuredOutputMask`] constraining output to a valid RFC 8259 JSON object.
@@ -294,8 +280,7 @@ impl StructuredOutputMask {
         vocab_pieces: &[Vec<u8>],
         eos_id: Option<u32>,
     ) -> Result<Self, StructuredOutputError> {
-        let factory = StructuredOutputFactory::new(vocab_pieces, eos_id)?;
-        factory.json_object_mask()
+        StructuredOutputFactory::new(vocab_pieces, eos_id)?.json_object_mask()
     }
 
     /// Creates a [`StructuredOutputMask`] constraining output to JSON conforming to `schema`.
@@ -308,8 +293,7 @@ impl StructuredOutputMask {
         vocab_pieces: &[Vec<u8>],
         eos_id: Option<u32>,
     ) -> Result<Self, StructuredOutputError> {
-        let factory = StructuredOutputFactory::new(vocab_pieces, eos_id)?;
-        factory.json_schema_mask(schema)
+        StructuredOutputFactory::new(vocab_pieces, eos_id)?.json_schema_mask(schema)
     }
 
     /// Returns `true` once the constrained output has reached a terminal state where only EOS is
@@ -336,26 +320,24 @@ impl StructuredOutputMask {
         if (token_id as usize) >= self.vocab_len || !self.next_mask.is_allowed(token_id) {
             return false;
         }
-        if self.real_eos == Some(token_id) {
-            // EOS was allowed by `next_mask` (either accepting or already stopped).
-            if !self.matcher.is_stopped() && self.matcher.consume_token(token_id).is_err() {
-                return false;
-            }
-            self.complete = true;
-            if let Ok(mask) = self.matcher.compute_mask_or_eos() {
+        let is_eos = self.real_eos == Some(token_id);
+        if (!is_eos || !self.matcher.is_stopped()) && self.matcher.consume_token(token_id).is_err()
+        {
+            return false;
+        }
+        match self.matcher.compute_mask_or_eos() {
+            Ok(mask) => {
+                self.complete =
+                    is_eos || Self::compute_complete(&self.matcher, &mask, self.tok_eos);
                 self.next_mask = mask;
+                true
             }
-            return true;
+            Err(_) if is_eos => {
+                self.complete = true;
+                true
+            }
+            Err(_) => false,
         }
-        if self.matcher.consume_token(token_id).is_err() {
-            return false;
-        }
-        let Ok(mask) = self.matcher.compute_mask_or_eos() else {
-            return false;
-        };
-        self.complete = Self::compute_complete(&self.matcher, &mask, self.tok_eos);
-        self.next_mask = mask;
-        true
     }
 }
 

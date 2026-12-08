@@ -31,51 +31,37 @@ pub struct TelemetryProbePaths {
 
 impl Default for TelemetryProbePaths {
     fn default() -> Self {
-        Self {
-            meminfo_path: PathBuf::from("/proc/meminfo"),
-            proc_io_path: PathBuf::from("/proc/self/io"),
-            proc_stat_path: PathBuf::from("/proc/self/stat"),
-            proc_task_dir: PathBuf::from("/proc/self/task"),
-            proc_status_path: PathBuf::from("/proc/self/status"),
-            fdinfo_dir: PathBuf::from("/proc/self/fdinfo"),
-            drm_class_dir: PathBuf::from("/sys/class/drm"),
-            hwmon_class_dir: PathBuf::from("/sys/class/hwmon"),
-        }
+        Self::from_proc_dir(Some(Path::new("/proc/self")))
     }
 }
 
 impl TelemetryProbePaths {
+    fn from_proc_dir(proc_dir: Option<&Path>) -> Self {
+        let join = |leaf: &str| proc_dir.map_or_else(PathBuf::new, |p| p.join(leaf));
+        Self {
+            meminfo_path: PathBuf::from("/proc/meminfo"),
+            proc_io_path: join("io"),
+            proc_stat_path: join("stat"),
+            proc_task_dir: join("task"),
+            proc_status_path: join("status"),
+            fdinfo_dir: join("fdinfo"),
+            drm_class_dir: PathBuf::from("/sys/class/drm"),
+            hwmon_class_dir: PathBuf::from("/sys/class/hwmon"),
+        }
+    }
+
     /// Returns probe paths targeting a specific Linux process ID (`/proc/<pid>/*`)
     /// while keeping host-wide `/proc/meminfo`, `/sys/class/drm`, and `/sys/class/hwmon`.
     #[must_use]
     pub fn for_pid(pid: u32) -> Self {
-        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
-        Self {
-            meminfo_path: PathBuf::from("/proc/meminfo"),
-            proc_io_path: proc_dir.join("io"),
-            proc_stat_path: proc_dir.join("stat"),
-            proc_task_dir: proc_dir.join("task"),
-            proc_status_path: proc_dir.join("status"),
-            fdinfo_dir: proc_dir.join("fdinfo"),
-            drm_class_dir: PathBuf::from("/sys/class/drm"),
-            hwmon_class_dir: PathBuf::from("/sys/class/hwmon"),
-        }
+        Self::from_proc_dir(Some(&PathBuf::from(format!("/proc/{pid}"))))
     }
 
     /// Returns probe paths that sample only host-wide RAM and GPU sysfs sensors,
     /// leaving per-process `/proc/<pid>/*` paths empty when no runner is active.
     #[must_use]
     pub fn host_only() -> Self {
-        Self {
-            meminfo_path: PathBuf::from("/proc/meminfo"),
-            proc_io_path: PathBuf::new(),
-            proc_stat_path: PathBuf::new(),
-            proc_task_dir: PathBuf::new(),
-            proc_status_path: PathBuf::new(),
-            fdinfo_dir: PathBuf::new(),
-            drm_class_dir: PathBuf::from("/sys/class/drm"),
-            hwmon_class_dir: PathBuf::from("/sys/class/hwmon"),
-        }
+        Self::from_proc_dir(None)
     }
 }
 
@@ -154,24 +140,14 @@ pub fn snapshot_request_from_paths(paths: &TelemetryProbePaths) -> RequestResour
         return snap;
     }
 
-    if !paths.proc_io_path.as_os_str().is_empty() {
-        if let Ok(text) = fs::read_to_string(&paths.proc_io_path) {
-            let (r, w) = parse_proc_io_bytes(&text);
-            snap.io_read_bytes = r;
-            snap.io_write_bytes = w;
-        }
+    if let Some(text) = read_nonempty_path(&paths.proc_io_path) {
+        (snap.io_read_bytes, snap.io_write_bytes) = parse_proc_io_bytes(&text);
     }
-
-    if !paths.proc_stat_path.as_os_str().is_empty() {
-        if let Ok(text) = fs::read_to_string(&paths.proc_stat_path) {
-            if let Some((majflt, utime, stime)) = parse_proc_stat(&text) {
-                snap.majflt = majflt;
-                snap.utime_ticks = utime;
-                snap.stime_ticks = stime;
-            }
-        }
+    if let Some((majflt, utime, stime)) =
+        read_nonempty_path(&paths.proc_stat_path).and_then(|t| parse_proc_stat(&t))
+    {
+        (snap.majflt, snap.utime_ticks, snap.stime_ticks) = (majflt, utime, stime);
     }
-
     snap.nivcsw = read_task_group_nivcsw(&paths.proc_task_dir, &paths.proc_status_path);
 
     let fdinfo = probe_drm_fdinfo(&paths.fdinfo_dir);
@@ -183,21 +159,31 @@ pub fn snapshot_request_from_paths(paths: &TelemetryProbePaths) -> RequestResour
     snap
 }
 
+fn read_nonempty_path(path: &Path) -> Option<String> {
+    (!path.as_os_str().is_empty())
+        .then(|| fs::read_to_string(path).ok())
+        .flatten()
+}
+
 pub(crate) fn parse_proc_io_bytes(text: &str) -> (u64, u64) {
-    let mut read_bytes = 0u64;
-    let mut write_bytes = 0u64;
-    let mut found = 0u8;
+    let (mut read_bytes, mut write_bytes, mut found) = (0u64, 0u64, 0u8);
     for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("read_bytes:") {
-            if let Some(v) = rest.split_whitespace().next().and_then(|s| s.parse().ok()) {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Some(v) = rest.split_whitespace().next().and_then(|s| s.parse().ok()) else {
+            continue;
+        };
+        match key {
+            "read_bytes" => {
                 read_bytes = v;
                 found |= 1;
             }
-        } else if let Some(rest) = line.strip_prefix("write_bytes:") {
-            if let Some(v) = rest.split_whitespace().next().and_then(|s| s.parse().ok()) {
+            "write_bytes" => {
                 write_bytes = v;
                 found |= 2;
             }
+            _ => continue,
         }
         if found == 3 {
             break;
@@ -208,24 +194,12 @@ pub(crate) fn parse_proc_io_bytes(text: &str) -> (u64, u64) {
 
 /// Parses `/proc/self/stat` strictly after `rfind(')') + 2`, returning `(majflt, utime, stime)`.
 pub(crate) fn parse_proc_stat(text: &str) -> Option<(u64, u64, u64)> {
-    let rparen = text.rfind(')')?;
-    let after = text.get(rparen + 1..)?.trim_start();
+    let after = text.get(text.rfind(')')? + 1..)?.trim_start();
     let mut fields = after.split_whitespace();
-    let mut majflt = None;
-    let mut utime = None;
-    let mut stime = None;
-    for (idx, tok) in fields.by_ref().enumerate() {
-        match idx {
-            9 => majflt = tok.parse::<u64>().ok(),
-            11 => utime = tok.parse::<u64>().ok(),
-            12 => {
-                stime = tok.parse::<u64>().ok();
-                break;
-            }
-            _ => {}
-        }
-    }
-    Some((majflt?, utime?, stime?))
+    let majflt = fields.nth(9)?.parse().ok()?;
+    let utime = fields.nth(1)?.parse().ok()?;
+    let stime = fields.next()?.parse().ok()?;
+    Some((majflt, utime, stime))
 }
 
 fn read_task_group_nivcsw(task_dir: &Path, status_fallback: &Path) -> u64 {
@@ -234,11 +208,12 @@ fn read_task_group_nivcsw(task_dir: &Path, status_fallback: &Path) -> u64 {
             let mut sum = 0u64;
             let mut saw_status = false;
             for entry in entries.flatten() {
-                if let Ok(text) = fs::read_to_string(entry.path().join("status")) {
-                    if let Some(n) = parse_status_nivcsw(&text) {
-                        sum = sum.saturating_add(n);
-                        saw_status = true;
-                    }
+                if let Some(n) = fs::read_to_string(entry.path().join("status"))
+                    .ok()
+                    .and_then(|t| parse_status_nivcsw(&t))
+                {
+                    sum = sum.saturating_add(n);
+                    saw_status = true;
                 }
             }
             if saw_status {
@@ -246,28 +221,19 @@ fn read_task_group_nivcsw(task_dir: &Path, status_fallback: &Path) -> u64 {
             }
         }
     }
-    if !status_fallback.as_os_str().is_empty() {
-        if let Ok(text) = fs::read_to_string(status_fallback) {
-            if let Some(n) = parse_status_nivcsw(&text) {
-                return n;
-            }
-        }
-    }
-    0
+    read_nonempty_path(status_fallback)
+        .and_then(|t| parse_status_nivcsw(&t))
+        .unwrap_or(0)
 }
 
 fn parse_status_nivcsw(text: &str) -> Option<u64> {
-    for line in text.lines().rev().take(8) {
-        if let Some(rest) = line.strip_prefix("nonvoluntary_ctxt_switches:") {
-            return rest.split_whitespace().next()?.parse::<u64>().ok();
-        }
-    }
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("nonvoluntary_ctxt_switches:") {
-            return rest.split_whitespace().next()?.parse::<u64>().ok();
-        }
-    }
-    None
+    text.lines().rev().find_map(|line| {
+        line.strip_prefix("nonvoluntary_ctxt_switches:")?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    })
 }
 
 fn ratio_delta(

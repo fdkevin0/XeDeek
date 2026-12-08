@@ -1,10 +1,13 @@
 //! Shared FNV-1a hashing and crash-safe atomic file persistence helpers.
 
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 
+use serde::Serialize;
 use tempfile::NamedTempFile;
+
+use crate::CoreError;
 
 /// 32-bit FNV-1a offset basis.
 pub const FNV1A_32_OFFSET_BASIS: u32 = 2_166_136_261;
@@ -68,6 +71,107 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+pub(crate) fn io_err(path: &Path, source: std::io::Error) -> CoreError {
+    CoreError::Io {
+        path: path.display().to_string(),
+        source,
+    }
+}
+
+pub(crate) fn load_json<T>(
+    path: &Path,
+    parse: impl FnOnce(&str) -> Result<T, CoreError>,
+) -> Result<T, CoreError> {
+    let text = fs::read_to_string(path).map_err(|source| io_err(path, source))?;
+    parse(&text)
+}
+
+pub(crate) fn load_json_or<T>(
+    path: &Path,
+    default: impl FnOnce() -> T,
+    parse: impl FnOnce(&str) -> Result<T, CoreError>,
+) -> Result<T, CoreError> {
+    match fs::read_to_string(path) {
+        Ok(text) => parse(&text),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(default()),
+        Err(source) => Err(io_err(path, source)),
+    }
+}
+
+pub(crate) fn save_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), CoreError> {
+    let mut formatted = serde_json::to_string_pretty(value)?;
+    formatted.push('\n');
+    write_atomic(path, formatted.as_bytes()).map_err(|source| io_err(path, source))
+}
+
+pub(crate) fn ensure_valid(cond: bool, msg: &str) -> Result<(), CoreError> {
+    if cond {
+        Ok(())
+    } else {
+        Err(CoreError::Validation(msg.into()))
+    }
+}
+
+macro_rules! impl_btree_store {
+    ($store:ident, $field:ident, $doc_name:literal) => {
+        impl $store {
+            #[doc = concat!("Creates an empty [`", $doc_name, "`].")]
+            #[must_use]
+            pub fn new() -> Self {
+                Self::default()
+            }
+
+            #[doc = concat!("Loads and validates a [`", $doc_name, "`] from `path`.")]
+            ///
+            /// # Errors
+            ///
+            /// Returns [`CoreError::Io`], [`CoreError::Json`], or [`CoreError::Validation`].
+            pub fn load(path: impl AsRef<Path>) -> Result<Self, CoreError> {
+                $crate::util::load_json(path.as_ref(), Self::from_json_str)
+            }
+
+            #[doc = concat!("Loads `path`, returning an empty [`", $doc_name, "`] when the file does not exist.")]
+            ///
+            /// # Errors
+            ///
+            /// Returns [`CoreError::Io`] (for errors other than `NotFound`), [`CoreError::Json`],
+            /// or [`CoreError::Validation`].
+            pub fn load_or_empty(path: impl AsRef<Path>) -> Result<Self, CoreError> {
+                $crate::util::load_json_or(path.as_ref(), Self::new, Self::from_json_str)
+            }
+
+            /// Number of stored entries.
+            #[must_use]
+            pub fn len(&self) -> usize {
+                self.$field.len()
+            }
+
+            /// Returns `true` when no entries are stored.
+            #[must_use]
+            pub fn is_empty(&self) -> bool {
+                self.$field.is_empty()
+            }
+        }
+    };
+}
+
+pub(crate) use impl_btree_store;
+
+#[cfg(test)]
+pub(crate) fn eq_path(got: impl AsRef<Path>, want: &str) {
+    assert_eq!(got.as_ref(), Path::new(want));
+}
+
+#[cfg(test)]
+pub(crate) fn env_from<'a>(
+    vars: &'a [(&'a str, &'a str)],
+) -> impl FnMut(&str) -> Option<std::ffi::OsString> + 'a {
+    move |key| {
+        vars.iter()
+            .find_map(|&(k, v)| (k == key).then(|| std::ffi::OsString::from(v)))
+    }
 }
 
 #[cfg(test)]

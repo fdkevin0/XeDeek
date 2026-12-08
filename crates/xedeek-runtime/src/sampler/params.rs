@@ -1,65 +1,38 @@
 //! Sampling hyperparameters, speculative verification results, and draft proposal distributions.
 
-use std::fmt;
-
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::sampler::logprobs::MAX_TOP_LOGPROBS;
 use crate::sampler::structured_output::validate_json_schema;
 pub use crate::sampler::structured_output::ResponseFormatMode;
 
 /// Validation error returned by [`SamplingParams::validate`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Error)]
 #[non_exhaustive]
 pub enum SamplingParamsError {
     /// `temperature` must be finite and `>= 0.0`.
+    #[error("invalid temperature {0}: must be finite and >= 0.0")]
     InvalidTemperature(f32),
     /// `top_p` must be finite and in `(0.0, 1.0]`.
+    #[error("invalid top_p {0}: must be finite and in (0.0, 1.0]")]
     InvalidTopP(f32),
     /// `repetition_penalty` must be finite and `> 0.0`.
+    #[error("invalid repetition_penalty {0}: must be finite and > 0.0")]
     InvalidRepetitionPenalty(f32),
     /// `presence_penalty` must be finite.
+    #[error("invalid presence_penalty {0}: must be finite")]
     InvalidPresencePenalty(f32),
     /// `frequency_penalty` must be finite.
+    #[error("invalid frequency_penalty {0}: must be finite")]
     InvalidFrequencyPenalty(f32),
     /// `logprobs` top-K count must be in `0..=20`.
+    #[error("invalid logprobs {0}: must be in 0..={MAX_TOP_LOGPROBS}")]
     InvalidLogprobs(u8),
     /// `response_format` JSON Schema is invalid or unsupported.
+    #[error("invalid response_format json_schema: {0}")]
     InvalidJsonSchema(String),
 }
-
-impl fmt::Display for SamplingParamsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidTemperature(v) => {
-                write!(f, "invalid temperature {v}: must be finite and >= 0.0")
-            }
-            Self::InvalidTopP(v) => {
-                write!(f, "invalid top_p {v}: must be finite and in (0.0, 1.0]")
-            }
-            Self::InvalidRepetitionPenalty(v) => {
-                write!(
-                    f,
-                    "invalid repetition_penalty {v}: must be finite and > 0.0"
-                )
-            }
-            Self::InvalidPresencePenalty(v) => {
-                write!(f, "invalid presence_penalty {v}: must be finite")
-            }
-            Self::InvalidFrequencyPenalty(v) => {
-                write!(f, "invalid frequency_penalty {v}: must be finite")
-            }
-            Self::InvalidLogprobs(k) => {
-                write!(f, "invalid logprobs {k}: must be in 0..={MAX_TOP_LOGPROBS}")
-            }
-            Self::InvalidJsonSchema(msg) => {
-                write!(f, "invalid response_format json_schema: {msg}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for SamplingParamsError {}
 
 /// Hyperparameters governing penalty application, temperature scaling, and truncation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -159,10 +132,8 @@ impl SamplingParams {
                 self.frequency_penalty,
             ));
         }
-        if let Some(k) = self.logprobs {
-            if k > MAX_TOP_LOGPROBS {
-                return Err(SamplingParamsError::InvalidLogprobs(k));
-            }
+        if let Some(k) = self.logprobs.filter(|&k| k > MAX_TOP_LOGPROBS) {
+            return Err(SamplingParamsError::InvalidLogprobs(k));
         }
         if let ResponseFormatMode::JsonSchema(ref schema) = self.response_format {
             validate_json_schema(schema)
@@ -230,12 +201,10 @@ impl DraftDist {
     #[must_use]
     pub fn prob_of(&self, tok: i32) -> f64 {
         let len = self.count.min(Self::MAX_ENTRIES);
-        for i in 0..len {
-            if self.ids[i] == tok {
-                return self.probs[i];
-            }
-        }
-        0.0
+        self.ids[..len]
+            .iter()
+            .position(|&id| id == tok)
+            .map_or(0.0, |i| self.probs[i])
     }
 
     /// Constructs a degenerate point-mass proposal placing probability `1.0` on `tok`.

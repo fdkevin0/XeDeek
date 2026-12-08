@@ -4,15 +4,14 @@
 //! resolution helpers.
 
 use std::ffi::OsString;
-use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::util::{ensure_valid, load_json, load_json_or, save_json_atomic};
 use crate::xdg::{sanitize_model_id, XdgPaths};
-use crate::{write_atomic, CoreError};
+use crate::CoreError;
 
 /// Default HTTP bind host.
 pub const DEFAULT_DAEMON_HOST: &str = "127.0.0.1";
@@ -39,40 +38,22 @@ fn default_host() -> String {
     DEFAULT_DAEMON_HOST.to_owned()
 }
 
-const fn default_port() -> u16 {
-    DEFAULT_DAEMON_PORT
+macro_rules! const_defaults {
+    ($($fn_name:ident: $ty:ty = $val:expr),* $(,)?) => {
+        $(const fn $fn_name() -> $ty { $val })*
+    };
 }
 
-const fn default_idle_timeout_secs() -> u64 {
-    DEFAULT_IDLE_TIMEOUT_SECS
-}
-
-const fn default_keep_alive_secs() -> u64 {
-    DEFAULT_KEEP_ALIVE_SECS
-}
-
-const fn default_drain_timeout_secs() -> u64 {
-    DEFAULT_DRAIN_TIMEOUT_SECS
-}
-
-const fn default_kv_cache_disk_gb() -> f64 {
-    DEFAULT_KV_CACHE_DISK_GB
-}
-
-const fn default_kv_cache_ttl_hours() -> f64 {
-    DEFAULT_KV_CACHE_TTL_HOURS
-}
-
-const fn default_session_log_max_mb() -> u64 {
-    DEFAULT_SESSION_LOG_MAX_MB
-}
-
-const fn default_max_batch_size() -> usize {
-    DEFAULT_MAX_BATCH_SIZE
-}
-
-const fn default_max_queued_requests() -> usize {
-    DEFAULT_MAX_QUEUED_REQUESTS
+const_defaults! {
+    default_port: u16 = DEFAULT_DAEMON_PORT,
+    default_idle_timeout_secs: u64 = DEFAULT_IDLE_TIMEOUT_SECS,
+    default_keep_alive_secs: u64 = DEFAULT_KEEP_ALIVE_SECS,
+    default_drain_timeout_secs: u64 = DEFAULT_DRAIN_TIMEOUT_SECS,
+    default_kv_cache_disk_gb: f64 = DEFAULT_KV_CACHE_DISK_GB,
+    default_kv_cache_ttl_hours: f64 = DEFAULT_KV_CACHE_TTL_HOURS,
+    default_session_log_max_mb: u64 = DEFAULT_SESSION_LOG_MAX_MB,
+    default_max_batch_size: usize = DEFAULT_MAX_BATCH_SIZE,
+    default_max_queued_requests: usize = DEFAULT_MAX_QUEUED_REQUESTS,
 }
 
 /// Top-level daemon configuration persisted in `$XDG_CONFIG_HOME/xedeek/daemon.json`.
@@ -178,49 +159,43 @@ impl DaemonConfig {
     ///
     /// Returns [`CoreError::Validation`] if any field violates range or non-emptiness constraints.
     pub fn validate(&self) -> Result<(), CoreError> {
-        if self.host.trim().is_empty() {
-            return Err(CoreError::Validation(
-                "daemon.host must not be empty".into(),
-            ));
-        }
-        if self.port == 0 {
-            return Err(CoreError::Validation(
-                "daemon.port must be in 1..=65535".into(),
-            ));
-        }
-        if !self.models_dir.as_os_str().is_empty()
-            && self
-                .models_dir
-                .to_str()
-                .is_some_and(|s| s.trim().is_empty())
-        {
-            return Err(CoreError::Validation(
-                "daemon.models_dir must not be whitespace-only when set".into(),
-            ));
-        }
-        if let Some(ref model_id) = self.default_model {
-            if model_id.trim().is_empty() {
-                return Err(CoreError::Validation(
-                    "daemon.default_model must not be empty when set".into(),
-                ));
-            }
-        }
-        if !self.kv_cache_disk_gb.is_finite() || self.kv_cache_disk_gb < 0.0 {
-            return Err(CoreError::Validation(
-                "daemon.kv_cache_disk_gb must be finite and >= 0".into(),
-            ));
-        }
-        if !self.kv_cache_ttl_hours.is_finite() || self.kv_cache_ttl_hours < 0.0 {
-            return Err(CoreError::Validation(
-                "daemon.kv_cache_ttl_hours must be finite and >= 0".into(),
-            ));
-        }
-        if self.max_batch_size == 0 {
-            return Err(CoreError::Validation(
-                "daemon.max_batch_size must be >= 1".into(),
-            ));
-        }
-        Ok(())
+        ensure_valid(
+            !self.host.trim().is_empty(),
+            "daemon.host must not be empty",
+        )?;
+        ensure_valid(self.port != 0, "daemon.port must be in 1..=65535")?;
+        ensure_valid(
+            self.models_dir.as_os_str().is_empty()
+                || !self
+                    .models_dir
+                    .to_str()
+                    .is_some_and(|s| s.trim().is_empty()),
+            "daemon.models_dir must not be whitespace-only when set",
+        )?;
+        ensure_valid(
+            self.default_model
+                .as_deref()
+                .is_none_or(|m| !m.trim().is_empty()),
+            "daemon.default_model must not be empty when set",
+        )?;
+        ensure_valid(
+            self.kv_cache_disk_gb.is_finite() && self.kv_cache_disk_gb >= 0.0,
+            "daemon.kv_cache_disk_gb must be finite and >= 0",
+        )?;
+        ensure_valid(
+            self.kv_cache_ttl_hours.is_finite() && self.kv_cache_ttl_hours >= 0.0,
+            "daemon.kv_cache_ttl_hours must be finite and >= 0",
+        )?;
+        ensure_valid(
+            self.max_batch_size != 0,
+            "daemon.max_batch_size must be >= 1",
+        )
+    }
+
+    fn from_json_str(text: &str) -> Result<Self, CoreError> {
+        let cfg: Self = serde_json::from_str(text)?;
+        cfg.validate()?;
+        Ok(cfg)
     }
 
     /// Loads and validates a [`DaemonConfig`] from `path`.
@@ -229,14 +204,7 @@ impl DaemonConfig {
     ///
     /// Returns [`CoreError::Io`], [`CoreError::Json`], or [`CoreError::Validation`].
     pub fn load(path: impl AsRef<Path>) -> Result<Self, CoreError> {
-        let path = path.as_ref();
-        let text = fs::read_to_string(path).map_err(|source| CoreError::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
-        let cfg: Self = serde_json::from_str(&text)?;
-        cfg.validate()?;
-        Ok(cfg)
+        load_json(path.as_ref(), Self::from_json_str)
     }
 
     /// Loads and validates `path`, returning [`DaemonConfig::default`] if the file does not exist.
@@ -246,19 +214,7 @@ impl DaemonConfig {
     /// Returns [`CoreError::Io`] (for errors other than `NotFound`), [`CoreError::Json`], or
     /// [`CoreError::Validation`].
     pub fn load_or_default(path: impl AsRef<Path>) -> Result<Self, CoreError> {
-        let path = path.as_ref();
-        match fs::read_to_string(path) {
-            Ok(text) => {
-                let cfg: Self = serde_json::from_str(&text)?;
-                cfg.validate()?;
-                Ok(cfg)
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(Self::default()),
-            Err(source) => Err(CoreError::Io {
-                path: path.display().to_string(),
-                source,
-            }),
-        }
+        load_json_or(path.as_ref(), Self::default, Self::from_json_str)
     }
 
     /// Validates and atomically writes this configuration as pretty-printed JSON to `path`.
@@ -268,13 +224,7 @@ impl DaemonConfig {
     /// Returns [`CoreError::Validation`], [`CoreError::Json`], or [`CoreError::Io`].
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), CoreError> {
         self.validate()?;
-        let path = path.as_ref();
-        let mut formatted = serde_json::to_string_pretty(self)?;
-        formatted.push('\n');
-        write_atomic(path, formatted.as_bytes()).map_err(|source| CoreError::Io {
-            path: path.display().to_string(),
-            source,
-        })
+        save_json_atomic(path.as_ref(), self)
     }
 
     /// Returns the effective daemon socket path, falling back to `xdg.daemon_socket_path()`.
@@ -297,6 +247,10 @@ impl DaemonConfig {
         }
     }
 
+    fn daemon_models_dir(&self) -> Option<&Path> {
+        (!self.models_dir.as_os_str().is_empty()).then_some(self.models_dir.as_path())
+    }
+
     /// Returns the effective models base directory using an explicit environment lookup seam.
     ///
     /// Precedence: `XEDEEK_MODELS_DIR` > non-empty `self.models_dir` > `xdg.models_dir()`.
@@ -305,18 +259,14 @@ impl DaemonConfig {
     where
         F: FnMut(&str) -> Option<OsString>,
     {
-        let daemon_dir =
-            (!self.models_dir.as_os_str().is_empty()).then_some(self.models_dir.as_path());
-        xdg.resolve_models_dir_with(env, daemon_dir)
+        xdg.resolve_models_dir_with(env, self.daemon_models_dir())
     }
 
     /// Returns the effective models base directory from the current process environment,
     /// `self.models_dir`, or `xdg.models_dir()`.
     #[must_use]
     pub fn effective_models_dir(&self, xdg: &XdgPaths) -> PathBuf {
-        let daemon_dir =
-            (!self.models_dir.as_os_str().is_empty()).then_some(self.models_dir.as_path());
-        xdg.resolve_models_dir(daemon_dir)
+        xdg.resolve_models_dir(self.daemon_models_dir())
     }
 
     /// Returns the effective session log directory, falling back to `xdg.sessions_dir()`.
@@ -380,11 +330,7 @@ impl DaemonConfig {
     ///
     /// Returns [`CoreError::Validation`] if `addr.port() == 0` or config invariants fail.
     pub fn record_bound_addr(&mut self, addr: std::net::SocketAddr) -> Result<(), CoreError> {
-        if addr.port() == 0 {
-            return Err(CoreError::Validation(
-                "bound listener port must be non-zero".into(),
-            ));
-        }
+        ensure_valid(addr.port() != 0, "bound listener port must be non-zero")?;
         self.port = addr.port();
         self.validate()
     }
@@ -409,10 +355,16 @@ fn format_host_port(host: &str, port: u16) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use std::ffi::OsString;
+    use std::fs;
 
     use super::*;
+    use crate::util::{env_from, eq_path};
+
+    fn assert_invalid(mutate: impl FnOnce(&mut DaemonConfig)) {
+        let mut cfg = DaemonConfig::default();
+        mutate(&mut cfg);
+        assert!(cfg.validate().is_err());
+    }
 
     #[test]
     fn default_config_is_valid_and_matches_expected_defaults() {
@@ -462,8 +414,7 @@ mod tests {
         };
 
         original.save(&path).unwrap();
-        let loaded = DaemonConfig::load(&path).unwrap();
-        assert_eq!(loaded, original);
+        assert_eq!(DaemonConfig::load(&path).unwrap(), original);
     }
 
     #[test]
@@ -487,112 +438,66 @@ mod tests {
     #[test]
     fn rejects_invalid_fields_and_unknown_keys() {
         let dir = tempfile::tempdir().unwrap();
-
         let unknown_path = dir.path().join("unknown.json");
         fs::write(&unknown_path, r#"{"bogus_key": 123}"#).unwrap();
         assert!(DaemonConfig::load(&unknown_path).is_err());
 
-        let bad_host = DaemonConfig {
-            host: "   ".into(),
-            ..DaemonConfig::default()
-        };
-        assert!(bad_host.validate().is_err());
-
-        let bad_port = DaemonConfig {
-            port: 0,
-            ..DaemonConfig::default()
-        };
-        assert!(bad_port.validate().is_err());
-
-        let bad_batch = DaemonConfig {
-            max_batch_size: 0,
-            ..DaemonConfig::default()
-        };
-        assert!(bad_batch.validate().is_err());
-
-        let bad_disk = DaemonConfig {
-            kv_cache_disk_gb: -1.0,
-            ..DaemonConfig::default()
-        };
-        assert!(bad_disk.validate().is_err());
-
-        let bad_ttl = DaemonConfig {
-            kv_cache_ttl_hours: f64::NAN,
-            ..DaemonConfig::default()
-        };
-        assert!(bad_ttl.validate().is_err());
-
-        let bad_default_model = DaemonConfig {
-            default_model: Some(" ".into()),
-            ..DaemonConfig::default()
-        };
-        assert!(bad_default_model.validate().is_err());
-
-        let bad_models_dir = DaemonConfig {
-            models_dir: PathBuf::from("   "),
-            ..DaemonConfig::default()
-        };
-        assert!(bad_models_dir.validate().is_err());
+        assert_invalid(|c| c.host = "   ".into());
+        assert_invalid(|c| c.port = 0);
+        assert_invalid(|c| c.max_batch_size = 0);
+        assert_invalid(|c| c.kv_cache_disk_gb = -1.0);
+        assert_invalid(|c| c.kv_cache_ttl_hours = f64::NAN);
+        assert_invalid(|c| c.default_model = Some(" ".into()));
+        assert_invalid(|c| c.models_dir = PathBuf::from("   "));
     }
 
     #[test]
     fn effective_paths_use_overrides_or_xdg_defaults() {
-        let vars = BTreeMap::from([
+        let vars = [
             ("HOME", "/home/test"),
             ("XDG_STATE_HOME", "/state"),
             ("XDG_CACHE_HOME", "/cache"),
             ("XDG_DATA_HOME", "/data"),
             ("XDG_RUNTIME_DIR", "/run/user/1000"),
-        ]);
-        let xdg = XdgPaths::resolve_with(|k| vars.get(k).map(OsString::from), Some(1000));
-        let no_env: BTreeMap<&str, &str> = BTreeMap::new();
+        ];
+        let xdg = XdgPaths::resolve_with(env_from(&vars), Some(1000));
 
-        let defaults = DaemonConfig::default();
-        assert_eq!(
-            defaults.effective_socket_path(&xdg),
-            PathBuf::from("/run/user/1000/xedeek/daemon.sock")
+        let d = DaemonConfig::default();
+        eq_path(
+            d.effective_socket_path(&xdg),
+            "/run/user/1000/xedeek/daemon.sock",
         );
-        assert_eq!(
-            defaults.effective_models_dir_with(&xdg, |k| no_env.get(k).map(OsString::from)),
-            PathBuf::from("/data/xedeek/models")
+        eq_path(
+            d.effective_models_dir_with(&xdg, env_from(&[])),
+            "/data/xedeek/models",
         );
-        assert_eq!(
-            defaults.effective_kv_cache_dir(&xdg, "qwen3-14b"),
-            PathBuf::from("/cache/xedeek/kv_cache/qwen3-14b")
+        eq_path(
+            d.effective_kv_cache_dir(&xdg, "qwen3-14b"),
+            "/cache/xedeek/kv_cache/qwen3-14b",
         );
-        assert_eq!(
-            defaults.effective_session_log_dir(&xdg),
-            PathBuf::from("/state/xedeek/sessions")
-        );
+        eq_path(d.effective_session_log_dir(&xdg), "/state/xedeek/sessions");
 
-        let overridden = DaemonConfig {
+        let o = DaemonConfig {
             socket_path: Some(PathBuf::from("/tmp/alt.sock")),
             models_dir: PathBuf::from("/srv/models"),
             kv_cache_dir: Some(PathBuf::from("/nvme/kv")),
             session_log_dir: Some(PathBuf::from("/tmp/sessions")),
             ..DaemonConfig::default()
         };
-        assert_eq!(
-            overridden.effective_socket_path(&xdg),
-            PathBuf::from("/tmp/alt.sock")
+        eq_path(o.effective_socket_path(&xdg), "/tmp/alt.sock");
+        eq_path(
+            o.effective_models_dir_with(&xdg, env_from(&[])),
+            "/srv/models",
         );
-        assert_eq!(
-            overridden.effective_models_dir_with(&xdg, |k| no_env.get(k).map(OsString::from)),
-            PathBuf::from("/srv/models")
+        eq_path(
+            o.effective_models_dir_with(&xdg, env_from(&[(crate::ENV_MODELS_DIR, "/env/models")])),
+            "/env/models",
         );
-        let env_models = BTreeMap::from([(crate::ENV_MODELS_DIR, "/env/models")]);
-        assert_eq!(
-            overridden.effective_models_dir_with(&xdg, |k| env_models.get(k).map(OsString::from)),
-            PathBuf::from("/env/models")
+        eq_path(
+            o.effective_kv_cache_dir(&xdg, "qwen3-14b"),
+            "/nvme/kv/qwen3-14b",
         );
-        assert_eq!(
-            overridden.effective_kv_cache_dir(&xdg, "qwen3-14b"),
-            PathBuf::from("/nvme/kv/qwen3-14b")
-        );
-        assert_eq!(
-            overridden.effective_session_log_dir(&xdg),
-            PathBuf::from("/tmp/sessions")
-        );
+        eq_path(o.effective_session_log_dir(&xdg), "/tmp/sessions");
     }
 
     #[test]
@@ -610,29 +515,37 @@ mod tests {
 
     #[test]
     fn bind_addr_endpoint_url_and_effective_keep_alive_handle_wildcards_and_ipv6() {
-        let loopback = DaemonConfig::default();
-        assert_eq!(loopback.bind_addr(), "127.0.0.1:8080");
-        assert_eq!(loopback.endpoint_url(), "http://127.0.0.1:8080");
-        assert_eq!(loopback.effective_keep_alive_secs(None), 0);
-        assert_eq!(loopback.effective_keep_alive_secs(Some(300)), 300);
-
-        let wildcard_v4 = DaemonConfig {
-            host: "0.0.0.0".into(),
-            port: 9090,
-            keep_alive_secs: 600,
-            ..DaemonConfig::default()
+        let check = |cfg: DaemonConfig, bind: &str, url: &str, def_ka: u64, ovr_ka: u64| {
+            assert_eq!(cfg.bind_addr(), bind);
+            assert_eq!(cfg.endpoint_url(), url);
+            assert_eq!(cfg.effective_keep_alive_secs(None), def_ka);
+            assert_eq!(cfg.effective_keep_alive_secs(Some(ovr_ka)), ovr_ka);
         };
-        assert_eq!(wildcard_v4.bind_addr(), "0.0.0.0:9090");
-        assert_eq!(wildcard_v4.endpoint_url(), "http://127.0.0.1:9090");
-        assert_eq!(wildcard_v4.effective_keep_alive_secs(None), 600);
-        assert_eq!(wildcard_v4.effective_keep_alive_secs(Some(120)), 120);
-
-        let bare_v6 = DaemonConfig {
+        check(
+            DaemonConfig::default(),
+            "127.0.0.1:8080",
+            "http://127.0.0.1:8080",
+            0,
+            300,
+        );
+        check(
+            DaemonConfig {
+                host: "0.0.0.0".into(),
+                port: 9090,
+                keep_alive_secs: 600,
+                ..Default::default()
+            },
+            "0.0.0.0:9090",
+            "http://127.0.0.1:9090",
+            600,
+            120,
+        );
+        let v6 = DaemonConfig {
             host: "::".into(),
             port: 8081,
-            ..DaemonConfig::default()
+            ..Default::default()
         };
-        assert_eq!(bare_v6.bind_addr(), "[::]:8081");
-        assert_eq!(bare_v6.endpoint_url(), "http://[::1]:8081");
+        assert_eq!(v6.bind_addr(), "[::]:8081");
+        assert_eq!(v6.endpoint_url(), "http://[::1]:8081");
     }
 }

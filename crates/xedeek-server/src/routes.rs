@@ -14,9 +14,8 @@ use tokio::net::TcpListener;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use xedeek_runtime::telemetry::{DaemonStateKind, DASHBOARD_HTML, REDACTED_DAEMON_ERROR};
 
-use crate::chat_handler::handle_chat_with_context;
-use crate::completions_handler::handle_completion_with_context;
 use crate::daemon_state::DaemonState;
+use crate::dispatch::{handle_chat_with_context, handle_completion_with_context};
 use crate::openai::openai_error_response;
 use crate::session::ChatContext;
 
@@ -231,6 +230,24 @@ async fn handle_daemon_models(State(state): State<Arc<DaemonState>>) -> Json<Val
     }))
 }
 
+fn unavailable_resp(
+    msg: impl Into<String>,
+    code: &str,
+    retry_after: Option<&'static str>,
+) -> Response {
+    let mut resp = openai_error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        msg,
+        "server_error",
+        Some(code),
+    );
+    if let Some(secs) = retry_after {
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static(secs));
+    }
+    resp
+}
+
 fn active_chat_context_or_unavailable(state: &DaemonState) -> Result<ChatContext, Box<Response>> {
     let snap = state.lifecycle_snapshot();
     if !state.is_shutting_down() && snap.state == DaemonStateKind::Ready {
@@ -238,45 +255,29 @@ fn active_chat_context_or_unavailable(state: &DaemonState) -> Result<ChatContext
             return Ok(state.chat_context_for(session));
         }
     }
-
-    let resp = match snap.state {
-        DaemonStateKind::Unloaded => openai_error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
+    Err(Box::new(match snap.state {
+        DaemonStateKind::Unloaded => unavailable_resp(
             "No model is currently loaded. Load a model via the daemon control plane.",
-            "server_error",
-            Some("no_model_loaded"),
+            "no_model_loaded",
+            None,
         ),
         DaemonStateKind::Loading | DaemonStateKind::Draining | DaemonStateKind::Unloading => {
-            let mut resp = openai_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
+            unavailable_resp(
                 format!("Model is currently {}", snap.state.as_str()),
-                "server_error",
-                Some("model_transitioning"),
-            );
-            resp.headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
-            resp
+                "model_transitioning",
+                Some("2"),
+            )
         }
-        DaemonStateKind::Failed => openai_error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            REDACTED_DAEMON_ERROR,
-            "server_error",
-            Some("model_load_failed"),
+        DaemonStateKind::Failed => {
+            unavailable_resp(REDACTED_DAEMON_ERROR, "model_load_failed", None)
+        }
+        // Shutting down or active_session cleared concurrently.
+        DaemonStateKind::Ready => unavailable_resp(
+            "Daemon is shutting down or transitioning",
+            "model_transitioning",
+            Some("2"),
         ),
-        DaemonStateKind::Ready => {
-            // Shutting down or active_session cleared concurrently.
-            let mut resp = openai_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Daemon is shutting down or transitioning",
-                "server_error",
-                Some("model_transitioning"),
-            );
-            resp.headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
-            resp
-        }
-    };
-    Err(Box::new(resp))
+    }))
 }
 
 async fn handle_daemon_chat_completions(

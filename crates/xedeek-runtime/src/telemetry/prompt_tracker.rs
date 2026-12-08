@@ -59,29 +59,17 @@ impl RecentPromptTracker {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut res = LcpResult::default();
 
-        if !guard.is_empty() {
+        if let Some((best_lcp, best_exact)) = guard
+            .iter()
+            .map(|prev| {
+                let lcp = prompt.iter().zip(prev).take_while(|(a, b)| a == b).count();
+                (lcp, lcp == prompt.len() && lcp == prev.len())
+            })
+            .max()
+        {
             res.had_history = true;
-            let mut best_lcp = 0usize;
-            let mut best_exact = false;
-            let mut initialized = false;
-
-            for prev in guard.iter() {
-                let lcp = prompt
-                    .iter()
-                    .zip(prev.iter())
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                let exact = lcp == prompt.len() && lcp == prev.len();
-                if !initialized || lcp > best_lcp || (lcp == best_lcp && exact && !best_exact) {
-                    initialized = true;
-                    best_lcp = lcp;
-                    best_exact = exact;
-                }
-            }
             res.best_lcp = best_lcp;
-            if !best_exact {
-                res.first_diff_pos = Some(best_lcp);
-            }
+            res.first_diff_pos = (!best_exact).then_some(best_lcp);
 
             let check_sliding = best_lcp < 64 || (sys_len > 0 && best_lcp <= sys_len + 3);
             let q_start = if sys_len > 0 && sys_len <= best_lcp {
@@ -91,16 +79,12 @@ impl RecentPromptTracker {
             };
             if check_sliding && prompt.len() >= q_start + Self::SLIDING_WINDOW_MIN_MATCH {
                 let needle = &prompt[q_start..q_start + Self::SLIDING_WINDOW_MIN_MATCH];
-                for prev in guard.iter().rev() {
-                    if prev.len() <= q_start + Self::SLIDING_WINDOW_MIN_MATCH {
-                        continue;
-                    }
-                    let hay = &prev[q_start + 1..];
-                    if let Some(pos) = hay.windows(needle.len()).position(|w| w == needle) {
-                        res.sliding_window_dropped_toks = Some((q_start + 1 + pos) - q_start);
-                        break;
-                    }
-                }
+                res.sliding_window_dropped_toks = guard.iter().rev().find_map(|prev| {
+                    let hay = prev.get(q_start + 1..)?;
+                    hay.windows(needle.len())
+                        .position(|w| w == needle)
+                        .map(|pos| pos + 1)
+                });
             }
         }
 

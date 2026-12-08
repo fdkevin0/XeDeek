@@ -32,27 +32,84 @@ pub enum TensorDType {
     Mxfp4G32 = 8,
 }
 
-impl TryFrom<u32> for TensorDType {
-    type Error = CoreError;
-
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
-        match value {
-            0 => Ok(Self::F16),
-            1 => Ok(Self::F32),
-            2 => Ok(Self::W4A16G128),
-            3 => Ok(Self::Q8_0),
-            4 => Ok(Self::U32),
-            5 => Ok(Self::W3A16G64),
-            6 => Ok(Self::Nvfp4G16),
-            7 => Ok(Self::Fp8E4M3),
-            8 => Ok(Self::Mxfp4G32),
-            _ => Err(CoreError::UnknownDiscriminant {
-                kind: "TensorDType",
-                value,
-            }),
+macro_rules! impl_try_from_u32 {
+    ($ty:ty, $kind:literal, { $($val:literal => $var:ident),+ $(,)? }) => {
+        impl TryFrom<u32> for $ty {
+            type Error = CoreError;
+            fn try_from(value: u32) -> Result<Self, Self::Error> {
+                match value {
+                    $($val => Ok(Self::$var),)+
+                    _ => Err(CoreError::UnknownDiscriminant { kind: $kind, value }),
+                }
+            }
         }
-    }
+    };
 }
+
+macro_rules! impl_quant_conversions {
+    ($ty:ty, $role:literal, $expected:literal, { $($var:ident => ($dtype:ident, $label:literal)),+ $(,)? }) => {
+        impl $ty {
+            /// Converts a [`TensorDType`] into this quantization format.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`CoreError::Validation`] if `dtype` is unsupported.
+            pub fn from_tensor_dtype(dtype: TensorDType) -> Result<Self, CoreError> {
+                match dtype {
+                    $(TensorDType::$dtype => Ok(Self::$var),)+
+                    other => Err(CoreError::Validation(format!(
+                        "unsupported {} dtype {other:?} (expected {})",
+                        $role, $expected
+                    ))),
+                }
+            }
+
+            /// Converts this quantization format back to its [`TensorDType`] discriminant.
+            #[inline]
+            #[must_use]
+            pub const fn to_tensor_dtype(self) -> TensorDType {
+                match self {
+                    $(Self::$var => TensorDType::$dtype,)+
+                }
+            }
+
+            /// Combined packed weight + group scale size in bytes for `[out_features, in_features]`.
+            #[inline]
+            #[must_use]
+            pub const fn total_weight_bytes(self, out_features: usize, in_features: usize) -> usize {
+                self.qweight_bytes(out_features, in_features)
+                    + self.scale_bytes(out_features, in_features)
+            }
+
+            /// Short telemetry label for this quantization format.
+            #[inline]
+            #[must_use]
+            pub const fn label(self) -> &'static str {
+                match self {
+                    $(Self::$var => $label,)+
+                }
+            }
+        }
+
+        impl TryFrom<TensorDType> for $ty {
+            type Error = CoreError;
+            fn try_from(dtype: TensorDType) -> Result<Self, Self::Error> {
+                Self::from_tensor_dtype(dtype)
+            }
+        }
+
+        impl From<$ty> for TensorDType {
+            fn from(quant: $ty) -> Self {
+                quant.to_tensor_dtype()
+            }
+        }
+    };
+}
+
+impl_try_from_u32!(TensorDType, "TensorDType", {
+    0 => F16, 1 => F32, 2 => W4A16G128, 3 => Q8_0, 4 => U32,
+    5 => W3A16G64, 6 => Nvfp4G16, 7 => Fp8E4M3, 8 => Mxfp4G32,
+});
 
 /// Attention output gating activation used by Qwen3.8 models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -67,21 +124,7 @@ pub enum AttnGateType {
     Sigmoid = 2,
 }
 
-impl TryFrom<u32> for AttnGateType {
-    type Error = CoreError;
-
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
-        match value {
-            0 => Ok(Self::None),
-            1 => Ok(Self::Swish),
-            2 => Ok(Self::Sigmoid),
-            _ => Err(CoreError::UnknownDiscriminant {
-                kind: "AttnGateType",
-                value,
-            }),
-        }
-    }
-}
+impl_try_from_u32!(AttnGateType, "AttnGateType", { 0 => None, 1 => Swish, 2 => Sigmoid });
 
 /// Weight quantization format for dense/linear projections (`W4A16_G128`, `Q8_0_G128`, or `NVFP4_G16`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -117,70 +160,13 @@ impl WeightQuant {
             Self::Nvfp4G16 => Nvfp4G16Spec::scale_u8_count(out_features, in_features),
         }
     }
-
-    /// Combined packed weight + group scale size in bytes for `[out_features, in_features]`.
-    #[inline]
-    #[must_use]
-    pub const fn total_weight_bytes(self, out_features: usize, in_features: usize) -> usize {
-        match self {
-            Self::W4A16G128 => W4A16G128Spec::total_weight_bytes(out_features, in_features),
-            Self::Q8G128 => Q8G128Spec::total_weight_bytes(out_features, in_features),
-            Self::Nvfp4G16 => Nvfp4G16Spec::total_weight_bytes(out_features, in_features),
-        }
-    }
-
-    /// Converts a [`TensorDType`] into [`WeightQuant`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::Validation`] if `dtype` is not a supported dense linear weight format.
-    pub fn from_tensor_dtype(dtype: TensorDType) -> Result<Self, CoreError> {
-        match dtype {
-            TensorDType::W4A16G128 => Ok(Self::W4A16G128),
-            TensorDType::Q8_0 => Ok(Self::Q8G128),
-            TensorDType::Nvfp4G16 => Ok(Self::Nvfp4G16),
-            other => Err(CoreError::Validation(format!(
-                "unsupported linear weight dtype {other:?} (expected W4A16G128, Q8_0, or Nvfp4G16)"
-            ))),
-        }
-    }
-
-    /// Converts this [`WeightQuant`] back to its [`TensorDType`] discriminant.
-    #[inline]
-    #[must_use]
-    pub const fn to_tensor_dtype(self) -> TensorDType {
-        match self {
-            Self::W4A16G128 => TensorDType::W4A16G128,
-            Self::Q8G128 => TensorDType::Q8_0,
-            Self::Nvfp4G16 => TensorDType::Nvfp4G16,
-        }
-    }
-
-    /// Short telemetry label for this linear weight format.
-    #[inline]
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::W4A16G128 => "w4a16_g128",
-            Self::Q8G128 => "q8_g128",
-            Self::Nvfp4G16 => "nvfp4_g16",
-        }
-    }
 }
 
-impl TryFrom<TensorDType> for WeightQuant {
-    type Error = CoreError;
-
-    fn try_from(dtype: TensorDType) -> Result<Self, Self::Error> {
-        Self::from_tensor_dtype(dtype)
-    }
-}
-
-impl From<WeightQuant> for TensorDType {
-    fn from(quant: WeightQuant) -> Self {
-        quant.to_tensor_dtype()
-    }
-}
+impl_quant_conversions!(WeightQuant, "linear weight", "W4A16G128, Q8_0, or Nvfp4G16", {
+    W4A16G128 => (W4A16G128, "w4a16_g128"),
+    Q8G128 => (Q8_0, "q8_g128"),
+    Nvfp4G16 => (Nvfp4G16, "nvfp4_g16"),
+});
 
 /// Routed MoE expert quantization format across all engines (`W3A16G64`, `W4A16G128`, `Nvfp4G16`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -195,33 +181,6 @@ pub enum ExpertQuant {
 }
 
 impl ExpertQuant {
-    /// Converts a [`TensorDType`] into [`ExpertQuant`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::Validation`] if `dtype` is not a supported MoE expert format.
-    pub fn from_tensor_dtype(dtype: TensorDType) -> Result<Self, CoreError> {
-        match dtype {
-            TensorDType::W3A16G64 => Ok(Self::W3A16G64),
-            TensorDType::W4A16G128 => Ok(Self::W4A16G128),
-            TensorDType::Nvfp4G16 => Ok(Self::Nvfp4G16),
-            other => Err(CoreError::Validation(format!(
-                "unsupported MoE expert dtype {other:?} (expected W3A16G64, W4A16G128, or Nvfp4G16)"
-            ))),
-        }
-    }
-
-    /// Converts this [`ExpertQuant`] back to its [`TensorDType`] discriminant.
-    #[inline]
-    #[must_use]
-    pub const fn to_tensor_dtype(self) -> TensorDType {
-        match self {
-            Self::W3A16G64 => TensorDType::W3A16G64,
-            Self::W4A16G128 => TensorDType::W4A16G128,
-            Self::Nvfp4G16 => TensorDType::Nvfp4G16,
-        }
-    }
-
     /// Packed qweight size in `u32` words for `[out_features, in_features]`.
     #[inline]
     #[must_use]
@@ -250,36 +209,10 @@ impl ExpertQuant {
             Self::Nvfp4G16 => Nvfp4G16Spec::scale_u8_count(out_features, in_features),
         }
     }
-
-    /// Combined packed weight + group scale size in bytes for `[out_features, in_features]`.
-    #[inline]
-    #[must_use]
-    pub const fn total_weight_bytes(self, out_features: usize, in_features: usize) -> usize {
-        self.qweight_bytes(out_features, in_features) + self.scale_bytes(out_features, in_features)
-    }
-
-    /// Short telemetry label for this expert format.
-    #[inline]
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::W3A16G64 => "w3a16_g64",
-            Self::W4A16G128 => "w4a16_g128",
-            Self::Nvfp4G16 => "nvfp4_g16",
-        }
-    }
 }
 
-impl TryFrom<TensorDType> for ExpertQuant {
-    type Error = CoreError;
-
-    fn try_from(dtype: TensorDType) -> Result<Self, Self::Error> {
-        Self::from_tensor_dtype(dtype)
-    }
-}
-
-impl From<ExpertQuant> for TensorDType {
-    fn from(quant: ExpertQuant) -> Self {
-        quant.to_tensor_dtype()
-    }
-}
+impl_quant_conversions!(ExpertQuant, "MoE expert", "W3A16G64, W4A16G128, or Nvfp4G16", {
+    W3A16G64 => (W3A16G64, "w3a16_g64"),
+    W4A16G128 => (W4A16G128, "w4a16_g128"),
+    Nvfp4G16 => (Nvfp4G16, "nvfp4_g16"),
+});
