@@ -11,6 +11,7 @@
 namespace xedeek::kernels {
 
 namespace esimd = sycl::ext::intel::esimd;
+namespace xmx = sycl::ext::intel::esimd::xmx;
 using namespace xedeek::esimd_quant;
 
 // ---------------------------------------------------------------------------
@@ -343,7 +344,8 @@ template <int SPLIT_K>
 inline sycl::event launch_q8_g128_linear_f16_slm(sycl::queue& q, const sycl::half* x,
                                                  const uint32_t* qweight, const sycl::half* scales,
                                                  sycl::half* out, int m, int out_features,
-                                                 int in_features) {
+                                                 int in_features, const sycl::half* bias = nullptr,
+                                                 const sycl::half* residual_add = nullptr) {
   static_assert(SPLIT_K == 1 || SPLIT_K == 2 || SPLIT_K == 4 || SPLIT_K == 8,
                 "SPLIT_K must be 1, 2, 4, or 8");
   constexpr int kTileN = Q8G128Spec::kTileN;        // 16
@@ -422,9 +424,17 @@ inline sycl::event launch_q8_g128_linear_f16_slm(sycl::queue& q, const sycl::hal
         constexpr auto kStoreProps = xedeek::esimd_lsc::kAlign32;
         if constexpr (SPLIT_K == 1) {
           if (nt < num_n_tiles) {
+            const size_t out_off = static_cast<size_t>(row_m) * out_features + nt * kTileN;
+            if (bias != nullptr) {
+              total_acc += esimd::simd<float, kTileN>(
+                  esimd::block_load<sycl::half, kTileN>(bias + nt * kTileN, kActProps));
+            }
+            if (residual_add != nullptr) {
+              total_acc += esimd::simd<float, kTileN>(
+                  esimd::block_load<sycl::half, kTileN>(residual_add + out_off, kActProps));
+            }
             esimd::block_store<sycl::half, kTileN>(
-                out + static_cast<size_t>(row_m) * out_features + nt * kTileN,
-                esimd::simd<sycl::half, kTileN>(total_acc), kStoreProps);
+                out + out_off, esimd::simd<sycl::half, kTileN>(total_acc), kStoreProps);
           }
         } else {
           const uint32_t my_off = static_cast<uint32_t>(lid) * kTileN * sizeof(float);
@@ -440,9 +450,17 @@ inline sycl::event launch_q8_g128_linear_f16_slm(sycl::queue& q, const sycl::hal
               sum += esimd::slm_block_load<float, kTileN>(base_off + static_cast<uint32_t>(ks) *
                                                                          kTileN * sizeof(float));
             }
+            const size_t out_off = static_cast<size_t>(row_m) * out_features + nt * kTileN;
+            if (bias != nullptr) {
+              sum += esimd::simd<float, kTileN>(
+                  esimd::block_load<sycl::half, kTileN>(bias + nt * kTileN, kActProps));
+            }
+            if (residual_add != nullptr) {
+              sum += esimd::simd<float, kTileN>(
+                  esimd::block_load<sycl::half, kTileN>(residual_add + out_off, kActProps));
+            }
             esimd::block_store<sycl::half, kTileN>(
-                out + static_cast<size_t>(row_m) * out_features + nt * kTileN,
-                esimd::simd<sycl::half, kTileN>(sum), kStoreProps);
+                out + out_off, esimd::simd<sycl::half, kTileN>(sum), kStoreProps);
           }
         }
       });
@@ -452,7 +470,9 @@ template <int M_TILE, int SPLIT_K>
 inline sycl::event launch_q8_g128_linear_f16_verify_slm(sycl::queue& q, const sycl::half* x,
                                                         const uint32_t* qweight,
                                                         const sycl::half* scales, sycl::half* out,
-                                                        int out_features, int in_features) {
+                                                        int out_features, int in_features,
+                                                        const sycl::half* bias = nullptr,
+                                                        const sycl::half* residual_add = nullptr) {
   static_assert(M_TILE >= 2 && M_TILE <= 8, "Q8 verify M_TILE must be 2..8");
   static_assert(SPLIT_K == 1 || SPLIT_K == 2 || SPLIT_K == 4 || SPLIT_K == 8,
                 "SPLIT_K must be 1, 2, 4, or 8");
@@ -547,11 +567,20 @@ inline sycl::event launch_q8_g128_linear_f16_verify_slm(sycl::queue& q, const sy
         constexpr auto kStoreProps = xedeek::esimd_lsc::kAlign32;
         if constexpr (SPLIT_K == 1) {
           if (nt < num_n_tiles) {
+            esimd::simd<float, kTileN> b_vec = 0.0f;
+            if (bias != nullptr) {
+              b_vec = esimd::block_load<sycl::half, kTileN>(bias + nt * kTileN, kActProps);
+            }
 #pragma unroll
             for (int r = 0; r < M_TILE; ++r) {
+              const size_t out_off = static_cast<size_t>(r) * out_features + nt * kTileN;
+              esimd::simd<float, kTileN> sum = total_acc[r] + b_vec;
+              if (residual_add != nullptr) {
+                sum += esimd::simd<float, kTileN>(
+                    esimd::block_load<sycl::half, kTileN>(residual_add + out_off, kActProps));
+              }
               esimd::block_store<sycl::half, kTileN>(
-                  out + static_cast<size_t>(r) * out_features + nt * kTileN,
-                  esimd::simd<sycl::half, kTileN>(total_acc[r]), kStoreProps);
+                  out + out_off, esimd::simd<sycl::half, kTileN>(sum), kStoreProps);
             }
           }
         } else {
@@ -563,141 +592,367 @@ inline sycl::event launch_q8_g128_linear_f16_verify_slm(sycl::queue& q, const sy
           esimd::barrier();
 
           if (s == 0 && nt < num_n_tiles) {
+            esimd::simd<float, kTileN> b_vec = 0.0f;
+            if (bias != nullptr) {
+              b_vec = esimd::block_load<sycl::half, kTileN>(bias + nt * kTileN, kActProps);
+            }
             const uint32_t nt_base = static_cast<uint32_t>(local_nt * SPLIT_K) * kThreadSlmBytes;
 #pragma unroll
             for (int r = 0; r < M_TILE; ++r) {
-              esimd::simd<float, kTileN> sum = total_acc[r];
+              esimd::simd<float, kTileN> sum = total_acc[r] + b_vec;
 #pragma unroll
               for (int ks = 1; ks < SPLIT_K; ++ks) {
                 sum += esimd::slm_block_load<float, kTileN>(
                     nt_base + static_cast<uint32_t>(ks) * kThreadSlmBytes + r * kRowBytes);
               }
+              const size_t out_off = static_cast<size_t>(r) * out_features + nt * kTileN;
+              if (residual_add != nullptr) {
+                sum += esimd::simd<float, kTileN>(
+                    esimd::block_load<sycl::half, kTileN>(residual_add + out_off, kActProps));
+              }
               esimd::block_store<sycl::half, kTileN>(
-                  out + static_cast<size_t>(r) * out_features + nt * kTileN,
-                  esimd::simd<sycl::half, kTileN>(sum), kStoreProps);
+                  out + out_off, esimd::simd<sycl::half, kTileN>(sum), kStoreProps);
             }
           }
         }
       });
 }
 
+// ---------------------------------------------------------------------------
+// Kernel 8a-DPAS: XMX DPAS Double-Buffered SLM Q8_0_G128 Prefill GEMM (M > 8)
+//   32 threads/WG (4 tm x 8 tn) compute BM=128 x BN=128 output tile with BK=32
+//   double-buffered 32 KiB SLM (1 barrier/chunk, 8x B dequant reuse, optional
+//   fused bias + in-place residual_add, 0 B GRF spill on acm-g10 & bmg-g21).
+// ---------------------------------------------------------------------------
+inline sycl::event launch_q8_g128_dpas_prefill_slm(sycl::queue& q, const sycl::half* x,
+                                                   const uint32_t* qweight,
+                                                   const sycl::half* scales, sycl::half* out, int m,
+                                                   int out_features, int in_features,
+                                                   const sycl::half* bias = nullptr,
+                                                   const sycl::half* residual_add = nullptr) {
+  constexpr int kTileN = Q8G128Spec::kTileN;      // 16
+  constexpr int kGroup = Q8G128Spec::kGroupSize;  // 128
+  constexpr int kBM = 128;
+  constexpr int kBNTiles = 8;                                                 // BN = 128
+  constexpr int kGM = 8;                                                      // L2 swizzle strip
+  constexpr uint32_t kASlmBytes = kBM * 32u * sizeof(sycl::half);             // 8192
+  constexpr uint32_t kBSlmBytes = kBNTiles * 16u * 32u * sizeof(sycl::half);  // 8192
+  constexpr uint32_t kStageBytes = kASlmBytes + kBSlmBytes;                   // 16384
+  constexpr uint32_t kSlmBytes = 2u * kStageBytes;                            // 32768
+
+  const int num_n_tiles = out_features / kTileN;
+  const int num_k_groups = in_features / kGroup;
+  const int total_chunks = num_k_groups * 4;
+  const int num_m_wgs = (m + kBM - 1) / kBM;
+  const int num_n_wgs = (num_n_tiles + kBNTiles - 1) / kBNTiles;
+  const int total_wgs = num_m_wgs * num_n_wgs;
+
+  return q.parallel_for(
+      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(total_wgs) * 32u), sycl::range<1>(32)),
+      [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        esimd::slm_init<kSlmBytes>();
+        const int group_id = static_cast<int>(item.get_group(0));
+        const int lid = static_cast<int>(item.get_local_id(0));
+
+        const int strip_wgs = kGM * num_n_wgs;
+        const int strip_idx = group_id / strip_wgs;
+        const int m_strip_base = strip_idx * kGM;
+        const int rem_m = num_m_wgs - m_strip_base;
+        const int gm_eff = (rem_m < kGM) ? rem_m : kGM;
+        const int in_strip = group_id - strip_idx * strip_wgs;
+        const int wg_n = in_strip / gm_eff;
+        const int wg_m = m_strip_base + (in_strip - wg_n * gm_eff);
+
+        const int tm = lid >> 3;      // 0..3 (32 rows/thread)
+        const int tn = lid & 7;       // 0..7 (16 cols/thread)
+        const int u_nt = lid >> 2;    // 0..7
+        const int u_sub = lid & 3;    // 0..3 (each loads 2 subs = 8 K x 16 N = 32 u32)
+        const int u_ks = u_sub >> 1;  // 0..1
+        const int u_hd = u_sub & 1;   // 0..1
+
+        const int m_wg_base = wg_m * kBM;
+        const int nt_wg_base = wg_n * kBNTiles;
+        const int my_nt = nt_wg_base + tn;
+        const int unpack_nt = nt_wg_base + u_nt;
+        const int safe_u_nt = (unpack_nt < num_n_tiles) ? unpack_nt : (num_n_tiles - 1);
+        const int a_row0 = m_wg_base + lid * 4;
+        const uint32_t r0_off =
+            static_cast<uint32_t>(((a_row0 + 0 < m) ? (a_row0 + 0) : (m - 1)) * in_features);
+        const uint32_t r1_off =
+            static_cast<uint32_t>(((a_row0 + 1 < m) ? (a_row0 + 1) : (m - 1)) * in_features);
+        const uint32_t r2_off =
+            static_cast<uint32_t>(((a_row0 + 2 < m) ? (a_row0 + 2) : (m - 1)) * in_features);
+        const uint32_t r3_off =
+            static_cast<uint32_t>(((a_row0 + 3 < m) ? (a_row0 + 3) : (m - 1)) * in_features);
+
+        esimd::simd<float, 64> c0_0 = 0.0f, c0_1 = 0.0f;
+        esimd::simd<float, 64> c1_0 = 0.0f, c1_1 = 0.0f;
+        esimd::simd<float, 64> c2_0 = 0.0f, c2_1 = 0.0f;
+        esimd::simd<float, 64> c3_0 = 0.0f, c3_1 = 0.0f;
+
+        const size_t u_w_base = static_cast<size_t>(safe_u_nt) * num_k_groups * 512u + u_sub * 32u;
+        const size_t u_s_base = static_cast<size_t>(safe_u_nt) * num_k_groups * kTileN;
+        const uint32_t u_b0_rel =
+            kASlmBytes + static_cast<uint32_t>(((u_nt * 2 + u_ks) * 2 + 0) * 256 + u_hd * 128);
+        const uint32_t u_b1_rel =
+            kASlmBytes + static_cast<uint32_t>(((u_nt * 2 + u_ks) * 2 + 1) * 256 + u_hd * 128);
+        const uint32_t a_slm_rel = static_cast<uint32_t>(lid) * 128u;
+
+        auto store_stage_slm = [&](uint32_t stage_off, esimd::simd<sycl::half, 32>& xr0,
+                                   esimd::simd<sycl::half, 32>& xr1,
+                                   esimd::simd<sycl::half, 32>& xr2,
+                                   esimd::simd<sycl::half, 32>& xr3, esimd::simd<uint32_t, 32> p32,
+                                   const esimd::simd<sycl::half, 16>& sc_h) SYCL_ESIMD_FUNCTION {
+          esimd::simd<uint32_t, 32> b0_h, b1_h;
+          unpack_q8_ksub_scaled_vnni(p32, sc_h, b0_h, b1_h);
+          esimd::slm_block_store<uint32_t, 32>(stage_off + u_b0_rel, b0_h);
+          esimd::slm_block_store<uint32_t, 32>(stage_off + u_b1_rel, b1_h);
+
+          esimd::simd<sycl::half, 64> a_ks0;
+          esimd::simd<sycl::half, 64> a_ks1;
+          a_ks0.select<16, 1>(0) = xr0.select<16, 1>(0);
+          a_ks0.select<16, 1>(16) = xr1.select<16, 1>(0);
+          a_ks0.select<16, 1>(32) = xr2.select<16, 1>(0);
+          a_ks0.select<16, 1>(48) = xr3.select<16, 1>(0);
+          a_ks1.select<16, 1>(0) = xr0.select<16, 1>(16);
+          a_ks1.select<16, 1>(16) = xr1.select<16, 1>(16);
+          a_ks1.select<16, 1>(32) = xr2.select<16, 1>(16);
+          a_ks1.select<16, 1>(48) = xr3.select<16, 1>(16);
+          esimd::slm_block_store<sycl::half, 64>(stage_off + a_slm_rel, a_ks0);
+          esimd::slm_block_store<sycl::half, 64>(stage_off + 4096u + a_slm_rel, a_ks1);
+        };
+
+        auto compute_stage_dpas = [&](uint32_t stage_off) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+          for (int ks = 0; ks < 2; ++ks) {
+            const uint32_t b_base =
+                stage_off + kASlmBytes + static_cast<uint32_t>((tn * 2 + ks) * 512);
+            esimd::simd<sycl::half, 128> B0 = esimd::slm_block_load<sycl::half, 128>(b_base);
+            esimd::simd<sycl::half, 128> B1 = esimd::slm_block_load<sycl::half, 128>(b_base + 256u);
+
+            const uint32_t a_base = stage_off + static_cast<uint32_t>(ks * 128 + tm * 32) * 32u;
+            esimd::simd<sycl::half, 128> A0 = esimd::slm_block_load<sycl::half, 128>(a_base + 0u);
+            esimd::simd<sycl::half, 128> A1 = esimd::slm_block_load<sycl::half, 128>(a_base + 256u);
+
+            c0_0 = xmx::dpas<8, 8, float>(c0_0, B0, A0);
+            c0_1 = xmx::dpas<8, 8, float>(c0_1, B1, A0);
+
+            A0 = esimd::slm_block_load<sycl::half, 128>(a_base + 512u);
+            c1_0 = xmx::dpas<8, 8, float>(c1_0, B0, A1);
+            c1_1 = xmx::dpas<8, 8, float>(c1_1, B1, A1);
+
+            A1 = esimd::slm_block_load<sycl::half, 128>(a_base + 768u);
+            c2_0 = xmx::dpas<8, 8, float>(c2_0, B0, A0);
+            c2_1 = xmx::dpas<8, 8, float>(c2_1, B1, A0);
+
+            c3_0 = xmx::dpas<8, 8, float>(c3_0, B0, A1);
+            c3_1 = xmx::dpas<8, 8, float>(c3_1, B1, A1);
+          }
+        };
+
+        // Prologue: load chunk 0 into SLM stage 0
+        {
+          esimd::simd<sycl::half, 16> s0 =
+              esimd::block_load<sycl::half, 16>(scales + u_s_base, kActProps);
+          esimd::simd<uint32_t, 32> p0 =
+              esimd::block_load<uint32_t, 32>(qweight + u_w_base, kWeightProps);
+          esimd::simd<sycl::half, 32> xr0 =
+              esimd::block_load<sycl::half, 32>(x + r0_off, kActProps);
+          esimd::simd<sycl::half, 32> xr1 =
+              esimd::block_load<sycl::half, 32>(x + r1_off, kActProps);
+          esimd::simd<sycl::half, 32> xr2 =
+              esimd::block_load<sycl::half, 32>(x + r2_off, kActProps);
+          esimd::simd<sycl::half, 32> xr3 =
+              esimd::block_load<sycl::half, 32>(x + r3_off, kActProps);
+          store_stage_slm(0u, xr0, xr1, xr2, xr3, p0, s0);
+        }
+        esimd::barrier();
+
+#pragma nounroll
+        for (int step = 0; step < total_chunks - 1; ++step) {
+          const uint32_t nxt_step = static_cast<uint32_t>(step + 1);
+          const uint32_t k_off = nxt_step * 32u;
+
+          esimd::simd<uint32_t, 32> nxt_p32 = esimd::block_load<uint32_t, 32>(
+              qweight + u_w_base + static_cast<size_t>(nxt_step) * 128u, kWeightProps);
+          esimd::simd<sycl::half, 16> nxt_scale = esimd::block_load<sycl::half, 16>(
+              scales + u_s_base + static_cast<size_t>(nxt_step >> 2) * kTileN, kActProps);
+          esimd::simd<sycl::half, 32> xr0 =
+              esimd::block_load<sycl::half, 32>(x + (r0_off + k_off), kActProps);
+          esimd::simd<sycl::half, 32> xr1 =
+              esimd::block_load<sycl::half, 32>(x + (r1_off + k_off), kActProps);
+          esimd::simd<sycl::half, 32> xr2 =
+              esimd::block_load<sycl::half, 32>(x + (r2_off + k_off), kActProps);
+          esimd::simd<sycl::half, 32> xr3 =
+              esimd::block_load<sycl::half, 32>(x + (r3_off + k_off), kActProps);
+
+          const uint32_t cur_stage_off = static_cast<uint32_t>(step & 1) * kStageBytes;
+          const uint32_t nxt_stage_off = (nxt_step & 1u) * kStageBytes;
+
+          compute_stage_dpas(cur_stage_off);
+          store_stage_slm(nxt_stage_off, xr0, xr1, xr2, xr3, nxt_p32, nxt_scale);
+          esimd::barrier();
+        }
+
+        // Epilogue: final chunk DPAS
+        compute_stage_dpas(static_cast<uint32_t>((total_chunks - 1) & 1) * kStageBytes);
+
+        if (my_nt < num_n_tiles) {
+          esimd::simd<float, 16> b_vec = 0.0f;
+          if (bias != nullptr) {
+            b_vec = esimd::block_load<sycl::half, 16>(bias + my_nt * kTileN, kActProps);
+          }
+          const int row_base = m_wg_base + tm * 32;
+          auto store_block = [&](int off_r, esimd::simd<float, 64>& a0,
+                                 esimd::simd<float, 64>& a1) SYCL_ESIMD_FUNCTION {
+            const int r0 = row_base + off_r;
+            if (r0 >= m) return;
+            const int valid = ((m - r0) < 8) ? (m - r0) : 8;
+            for (int r = 0; r < valid; ++r) {
+              esimd::simd<float, 16> sum;
+              sum.select<8, 1>(0) = a0.select<8, 1>(r * 8);
+              sum.select<8, 1>(8) = a1.select<8, 1>(r * 8);
+              sum += b_vec;
+              const size_t out_off = static_cast<size_t>(r0 + r) * out_features + my_nt * kTileN;
+              if (residual_add != nullptr) {
+                sum += esimd::simd<float, 16>(
+                    esimd::block_load<sycl::half, 16>(residual_add + out_off, kActProps));
+              }
+              esimd::block_store<sycl::half, 16>(out + out_off, esimd::simd<sycl::half, 16>(sum),
+                                                 kStoreStreamingProps);
+            }
+          };
+          store_block(0, c0_0, c0_1);
+          store_block(8, c1_0, c1_1);
+          store_block(16, c2_0, c2_1);
+          store_block(24, c3_0, c3_1);
+        }
+      });
+}
+
 sycl::event launch_q8_g128_linear_f16(sycl::queue& q, const sycl::half* x, const uint32_t* qweight,
                                       const sycl::half* scales, sycl::half* out, int m,
-                                      int out_features, int in_features) {
+                                      int out_features, int in_features, const sycl::half* bias,
+                                      const sycl::half* residual_add) {
+  if (m > 8) {
+    return launch_q8_g128_dpas_prefill_slm(q, x, qweight, scales, out, m, out_features, in_features,
+                                           bias, residual_add);
+  }
   const int num_k_groups = in_features / Q8G128Spec::kGroupSize;
   if (m >= 2 && m <= 8) {
     if (num_k_groups >= 16) {
       switch (m) {
         case 2:
-          return launch_q8_g128_linear_f16_verify_slm<2, 8>(q, x, qweight, scales, out,
-                                                            out_features, in_features);
+          return launch_q8_g128_linear_f16_verify_slm<2, 8>(
+              q, x, qweight, scales, out, out_features, in_features, bias, residual_add);
         case 3:
-          return launch_q8_g128_linear_f16_verify_slm<3, 8>(q, x, qweight, scales, out,
-                                                            out_features, in_features);
+          return launch_q8_g128_linear_f16_verify_slm<3, 8>(
+              q, x, qweight, scales, out, out_features, in_features, bias, residual_add);
         case 4:
-          return launch_q8_g128_linear_f16_verify_slm<4, 8>(q, x, qweight, scales, out,
-                                                            out_features, in_features);
+          return launch_q8_g128_linear_f16_verify_slm<4, 8>(
+              q, x, qweight, scales, out, out_features, in_features, bias, residual_add);
         case 5:
-          return launch_q8_g128_linear_f16_verify_slm<5, 8>(q, x, qweight, scales, out,
-                                                            out_features, in_features);
+          return launch_q8_g128_linear_f16_verify_slm<5, 8>(
+              q, x, qweight, scales, out, out_features, in_features, bias, residual_add);
         case 6:
-          return launch_q8_g128_linear_f16_verify_slm<6, 8>(q, x, qweight, scales, out,
-                                                            out_features, in_features);
+          return launch_q8_g128_linear_f16_verify_slm<6, 8>(
+              q, x, qweight, scales, out, out_features, in_features, bias, residual_add);
         case 7:
-          return launch_q8_g128_linear_f16_verify_slm<7, 8>(q, x, qweight, scales, out,
-                                                            out_features, in_features);
+          return launch_q8_g128_linear_f16_verify_slm<7, 8>(
+              q, x, qweight, scales, out, out_features, in_features, bias, residual_add);
         default:
-          return launch_q8_g128_linear_f16_verify_slm<8, 8>(q, x, qweight, scales, out,
-                                                            out_features, in_features);
+          return launch_q8_g128_linear_f16_verify_slm<8, 8>(
+              q, x, qweight, scales, out, out_features, in_features, bias, residual_add);
       }
     }
     if (num_k_groups >= 8) {
       switch (m) {
         case 2:
-          return launch_q8_g128_linear_f16_verify_slm<2, 4>(q, x, qweight, scales, out,
-                                                            out_features, in_features);
+          return launch_q8_g128_linear_f16_verify_slm<2, 4>(
+              q, x, qweight, scales, out, out_features, in_features, bias, residual_add);
         case 3:
-          return launch_q8_g128_linear_f16_verify_slm<3, 4>(q, x, qweight, scales, out,
-                                                            out_features, in_features);
+          return launch_q8_g128_linear_f16_verify_slm<3, 4>(
+              q, x, qweight, scales, out, out_features, in_features, bias, residual_add);
         case 4:
-          return launch_q8_g128_linear_f16_verify_slm<4, 4>(q, x, qweight, scales, out,
-                                                            out_features, in_features);
+          return launch_q8_g128_linear_f16_verify_slm<4, 4>(
+              q, x, qweight, scales, out, out_features, in_features, bias, residual_add);
         case 5:
-          return launch_q8_g128_linear_f16_verify_slm<5, 4>(q, x, qweight, scales, out,
-                                                            out_features, in_features);
+          return launch_q8_g128_linear_f16_verify_slm<5, 4>(
+              q, x, qweight, scales, out, out_features, in_features, bias, residual_add);
         case 6:
-          return launch_q8_g128_linear_f16_verify_slm<6, 4>(q, x, qweight, scales, out,
-                                                            out_features, in_features);
+          return launch_q8_g128_linear_f16_verify_slm<6, 4>(
+              q, x, qweight, scales, out, out_features, in_features, bias, residual_add);
         case 7:
-          return launch_q8_g128_linear_f16_verify_slm<7, 4>(q, x, qweight, scales, out,
-                                                            out_features, in_features);
+          return launch_q8_g128_linear_f16_verify_slm<7, 4>(
+              q, x, qweight, scales, out, out_features, in_features, bias, residual_add);
         default:
-          return launch_q8_g128_linear_f16_verify_slm<8, 4>(q, x, qweight, scales, out,
-                                                            out_features, in_features);
+          return launch_q8_g128_linear_f16_verify_slm<8, 4>(
+              q, x, qweight, scales, out, out_features, in_features, bias, residual_add);
       }
     }
     if (num_k_groups >= 2) {
       switch (m) {
         case 2:
-          return launch_q8_g128_linear_f16_verify_slm<2, 2>(q, x, qweight, scales, out,
-                                                            out_features, in_features);
+          return launch_q8_g128_linear_f16_verify_slm<2, 2>(
+              q, x, qweight, scales, out, out_features, in_features, bias, residual_add);
         case 3:
-          return launch_q8_g128_linear_f16_verify_slm<3, 2>(q, x, qweight, scales, out,
-                                                            out_features, in_features);
+          return launch_q8_g128_linear_f16_verify_slm<3, 2>(
+              q, x, qweight, scales, out, out_features, in_features, bias, residual_add);
         case 4:
-          return launch_q8_g128_linear_f16_verify_slm<4, 2>(q, x, qweight, scales, out,
-                                                            out_features, in_features);
+          return launch_q8_g128_linear_f16_verify_slm<4, 2>(
+              q, x, qweight, scales, out, out_features, in_features, bias, residual_add);
         case 5:
-          return launch_q8_g128_linear_f16_verify_slm<5, 2>(q, x, qweight, scales, out,
-                                                            out_features, in_features);
+          return launch_q8_g128_linear_f16_verify_slm<5, 2>(
+              q, x, qweight, scales, out, out_features, in_features, bias, residual_add);
         case 6:
-          return launch_q8_g128_linear_f16_verify_slm<6, 2>(q, x, qweight, scales, out,
-                                                            out_features, in_features);
+          return launch_q8_g128_linear_f16_verify_slm<6, 2>(
+              q, x, qweight, scales, out, out_features, in_features, bias, residual_add);
         case 7:
-          return launch_q8_g128_linear_f16_verify_slm<7, 2>(q, x, qweight, scales, out,
-                                                            out_features, in_features);
+          return launch_q8_g128_linear_f16_verify_slm<7, 2>(
+              q, x, qweight, scales, out, out_features, in_features, bias, residual_add);
         default:
-          return launch_q8_g128_linear_f16_verify_slm<8, 2>(q, x, qweight, scales, out,
-                                                            out_features, in_features);
+          return launch_q8_g128_linear_f16_verify_slm<8, 2>(
+              q, x, qweight, scales, out, out_features, in_features, bias, residual_add);
       }
     }
     switch (m) {
       case 2:
         return launch_q8_g128_linear_f16_verify_slm<2, 1>(q, x, qweight, scales, out, out_features,
-                                                          in_features);
+                                                          in_features, bias, residual_add);
       case 3:
         return launch_q8_g128_linear_f16_verify_slm<3, 1>(q, x, qweight, scales, out, out_features,
-                                                          in_features);
+                                                          in_features, bias, residual_add);
       case 4:
         return launch_q8_g128_linear_f16_verify_slm<4, 1>(q, x, qweight, scales, out, out_features,
-                                                          in_features);
+                                                          in_features, bias, residual_add);
       case 5:
         return launch_q8_g128_linear_f16_verify_slm<5, 1>(q, x, qweight, scales, out, out_features,
-                                                          in_features);
+                                                          in_features, bias, residual_add);
       case 6:
         return launch_q8_g128_linear_f16_verify_slm<6, 1>(q, x, qweight, scales, out, out_features,
-                                                          in_features);
+                                                          in_features, bias, residual_add);
       case 7:
         return launch_q8_g128_linear_f16_verify_slm<7, 1>(q, x, qweight, scales, out, out_features,
-                                                          in_features);
+                                                          in_features, bias, residual_add);
       default:
         return launch_q8_g128_linear_f16_verify_slm<8, 1>(q, x, qweight, scales, out, out_features,
-                                                          in_features);
+                                                          in_features, bias, residual_add);
     }
   }
   if (num_k_groups >= 16) {
     return launch_q8_g128_linear_f16_slm<8>(q, x, qweight, scales, out, m, out_features,
-                                            in_features);
+                                            in_features, bias, residual_add);
   }
   if (num_k_groups >= 8) {
     return launch_q8_g128_linear_f16_slm<4>(q, x, qweight, scales, out, m, out_features,
-                                            in_features);
+                                            in_features, bias, residual_add);
   }
   if (num_k_groups >= 2) {
     return launch_q8_g128_linear_f16_slm<2>(q, x, qweight, scales, out, m, out_features,
-                                            in_features);
+                                            in_features, bias, residual_add);
   }
-  return launch_q8_g128_linear_f16_slm<1>(q, x, qweight, scales, out, m, out_features, in_features);
+  return launch_q8_g128_linear_f16_slm<1>(q, x, qweight, scales, out, m, out_features, in_features,
+                                          bias, residual_add);
 }
 
 // ---------------------------------------------------------------------------

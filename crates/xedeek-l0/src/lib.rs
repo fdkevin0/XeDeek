@@ -89,6 +89,7 @@ pub use misc_ops::{
 };
 pub use mla_ops::{
     MlaAbsorbedDecodeArgs, MlaFlashPrefillArgs, MlaKernels, MlaRopeKvWriteArgs, MlaRouterArgs,
+    MlaUnabsorbedPrefillSlabArgs,
 };
 pub use module::{GroupCount, GroupSize, Kernel, LaunchArgs, Module};
 pub use moe_ops::MoeKernels;

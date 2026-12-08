@@ -165,6 +165,41 @@ SYCL_ESIMD_FUNCTION inline void unpack_w4_ksub_scaled_vnni(
   }
 }
 
+// Unpack 2 Q8_0_G128 k_subs (32 uint32_t = 8 K x 16 N) scaled by FP16 scale_h into
+// 4 VNNI-2 depths for B0 (N 0..7, 32 u32 = 128B) and B1 (N 8..15, 32 u32 = 128B)
+// for SLM XMX DPAS prefill. Uses unit-stride sign-extending shifts matching Q8 GEMV.
+SYCL_ESIMD_FUNCTION inline void unpack_q8_ksub_scaled_vnni(
+    esimd::simd<uint32_t, 32> p32, const esimd::simd<sycl::half, 16>& scale_h,
+    esimd::simd<uint32_t, 32>& B0_half, esimd::simd<uint32_t, 32>& B1_half) {
+#pragma unroll
+  for (int sub = 0; sub < 2; ++sub) {
+    esimd::simd<int32_t, 16> p = p32.select<16, 1>(sub * 16).bit_cast_view<int32_t>();
+    const int d0 = sub * 2;
+    const int d1 = d0 + 1;
+
+    {
+      esimd::simd<sycl::half, 16> h0 = esimd::simd<sycl::half, 16>((p << 24) >> 24) * scale_h;
+      esimd::simd<sycl::half, 16> h1 = esimd::simd<sycl::half, 16>((p << 16) >> 24) * scale_h;
+      esimd::simd<sycl::half, 32> pair0;
+      pair0.select<16, 2>(0) = h0;
+      pair0.select<16, 2>(1) = h1;
+      auto p0_u32 = pair0.bit_cast_view<uint32_t>();
+      B0_half.select<8, 1>(d0 * 8) = p0_u32.select<8, 1>(0);
+      B1_half.select<8, 1>(d0 * 8) = p0_u32.select<8, 1>(8);
+    }
+    {
+      esimd::simd<sycl::half, 16> h2 = esimd::simd<sycl::half, 16>((p << 8) >> 24) * scale_h;
+      esimd::simd<sycl::half, 16> h3 = esimd::simd<sycl::half, 16>(p >> 24) * scale_h;
+      esimd::simd<sycl::half, 32> pair1;
+      pair1.select<16, 2>(0) = h2;
+      pair1.select<16, 2>(1) = h3;
+      auto p1_u32 = pair1.bit_cast_view<uint32_t>();
+      B0_half.select<8, 1>(d1 * 8) = p1_u32.select<8, 1>(0);
+      B1_half.select<8, 1>(d1 * 8) = p1_u32.select<8, 1>(8);
+    }
+  }
+}
+
 // Unpack 16 K-elements x 16 N-columns (64 uint32_t = 256 int8_t) of Q8_0
 // into VNNI-2 FP16 B0 (N 0..7) and B1 (N 8..15) for DPAS.
 SYCL_ESIMD_FUNCTION inline void unpack_q8_k16_to_vnni(esimd::simd<uint32_t, 64> w64,

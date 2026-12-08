@@ -2,6 +2,7 @@
 
 use xedeek_l0::{
     MiscKernels, MlaAbsorbedDecodeArgs, MlaFlashPrefillArgs, MlaKernels, MlaRopeKvWriteArgs,
+    MlaUnabsorbedPrefillSlabArgs,
 };
 
 use crate::lm_head::WeightQuant;
@@ -12,7 +13,7 @@ use super::moe_exec::{
     flush_pending_mla_promotions, mla_linear, run_mla_mlp_accum, run_mla_moe_m1,
     run_mla_moe_prefill_chunk,
 };
-use super::state::MlaMoeState;
+use super::state::{MlaMoeState, MLA_KV_LORA_RANK, MLA_MAX_SPLITS};
 
 /// Runs chunked prefill across `tokens` starting at `pos_start`.
 pub(crate) fn prefill_tokens(
@@ -196,81 +197,160 @@ pub(crate) fn forward_chunk(
                 &[],
             )?;
 
-            // 2d. Q absorption: q_abs[M, H, 512] = W_uk_T @ q_nope
-            mla.absorb_q(
-                list,
-                st.ws.d_q_b.addr,
-                lw.w_uk_t_q8.addr,
-                lw.w_uk_t_sc.addr,
-                st.ws.d_q_abs.addr,
-                m_i32,
-                n_heads,
-                d_nope,
-                None,
-                &[],
-            )?;
+            // 2d..2f. Attention: un-absorbed XMX DPAS `kv_b_proj` + causal FlashPrefill slabs for
+            //         M > 8 (zero extra VRAM via idle `d_q_abs`/`d_o_latent`/`d_part_o` overlay),
+            //         or absorbed latent attention (`absorb_q` -> `absorbed_decode` -> `expand_v`)
+            //         for M <= 8 decode/verify.
+            let supports_unabsorbed =
+                (d_nope == 192 && d_v == 256) || (d_nope == 128 && d_v == 128);
+            if m > 8 && supports_unabsorbed {
+                let kv_total = pos_start + m;
+                let h_usize = n_heads as usize;
+                let kv_b_row_elems = h_usize * ((d_nope + d_v) as usize);
+                let max_slab_by_qabs =
+                    (st.prefill_chunk_m * h_usize * MLA_KV_LORA_RANK) / kv_b_row_elems;
+                let ml_bytes = (m * h_usize * 4).next_multiple_of(256);
+                let part_o_bytes = h_usize * MLA_MAX_SPLITS * MLA_KV_LORA_RANK * 4;
+                let avail_c_kv_bytes = part_o_bytes.saturating_sub(2 * ml_bytes);
+                let max_slab_by_parto = avail_c_kv_bytes / (MLA_KV_LORA_RANK * 2);
+                let slab_kv = max_slab_by_qabs
+                    .min(max_slab_by_parto)
+                    .min(st.prefill_chunk_m)
+                    .max(1);
 
-            // 2e. Latent attention over compressed 672 B/tok KV cache
-            if m <= 8 {
-                let num_splits = MlaKernels::choose_num_splits(pos_start + m, m);
-                mla.absorbed_decode(
+                let d_kv_b_addr = st.ws.d_q_abs.addr;
+                let d_state_o_addr = st.ws.d_o_latent.addr;
+                let d_c_kv_f16_addr = st.ws.d_part_o.addr;
+                let c_kv_bytes = (slab_kv * MLA_KV_LORA_RANK * 2).next_multiple_of(256) as u64;
+                let d_state_m_addr = d_c_kv_f16_addr + c_kv_bytes;
+                let d_state_l_addr = d_state_m_addr + (ml_bytes as u64);
+
+                let mut kv_slab_start = 0usize;
+                while kv_slab_start < kv_total {
+                    let slab_len = (kv_total - kv_slab_start).min(slab_kv);
+                    let is_last_slab = kv_slab_start + slab_len >= kv_total;
+                    mla.dequant_c_kv(
+                        list,
+                        lw.kv_c_i8.addr,
+                        lw.kv_c_sc.addr,
+                        d_c_kv_f16_addr,
+                        kv_slab_start as i32,
+                        slab_len as i32,
+                        None,
+                        &[],
+                    )?;
+                    mla_linear(
+                        &st.catalog,
+                        list,
+                        &lw.kv_b_proj,
+                        d_c_kv_f16_addr,
+                        d_kv_b_addr,
+                        slab_len,
+                        None,
+                        st.ws.d_proj_tmp.addr,
+                    )?;
+                    mla.unabsorbed_flash_prefill_slab(
+                        list,
+                        &MlaUnabsorbedPrefillSlabArgs {
+                            q_b: st.ws.d_q_b.addr,
+                            kv_b: d_kv_b_addr,
+                            k_pe_f16: lw.kv_k_pe.addr,
+                            state_o: d_state_o_addr,
+                            state_m: d_state_m_addr,
+                            state_l: d_state_l_addr,
+                            o_h: st.ws.d_o_h.addr,
+                            m: m_i32,
+                            pos_start: pos_start as i32,
+                            kv_slab_start: kv_slab_start as i32,
+                            slab_len: slab_len as i32,
+                            n_heads,
+                            d_nope,
+                            d_v,
+                            softmax_scale,
+                            is_last_slab,
+                        },
+                        None,
+                        &[],
+                    )?;
+                    kv_slab_start += slab_len;
+                }
+            } else {
+                // 2d. Q absorption: q_abs[M, H, 512] = W_uk_T @ q_nope
+                mla.absorb_q(
                     list,
-                    &MlaAbsorbedDecodeArgs {
-                        q_abs: st.ws.d_q_abs.addr,
-                        q_b: st.ws.d_q_b.addr,
-                        c_kv_i8: lw.kv_c_i8.addr,
-                        c_kv_sc: lw.kv_c_sc.addr,
-                        k_pe_f16: lw.kv_k_pe.addr,
-                        o_latent: st.ws.d_o_latent.addr,
-                        part_o: st.ws.d_part_o.addr,
-                        part_m: st.ws.d_part_m.addr,
-                        part_l: st.ws.d_part_l.addr,
-                        m: m_i32,
-                        pos_start: pos_start as i32,
-                        n_heads,
-                        d_nope,
-                        softmax_scale,
-                        num_splits,
-                    },
+                    st.ws.d_q_b.addr,
+                    lw.w_uk_t_q8.addr,
+                    lw.w_uk_t_sc.addr,
+                    st.ws.d_q_abs.addr,
+                    m_i32,
+                    n_heads,
+                    d_nope,
                     None,
                     &[],
                 )?;
-            } else {
-                mla.flash_prefill(
+
+                // 2e. Latent attention over compressed 672 B/tok KV cache
+                if m <= 8 {
+                    let num_splits = MlaKernels::choose_num_splits(pos_start + m, m);
+                    mla.absorbed_decode(
+                        list,
+                        &MlaAbsorbedDecodeArgs {
+                            q_abs: st.ws.d_q_abs.addr,
+                            q_b: st.ws.d_q_b.addr,
+                            c_kv_i8: lw.kv_c_i8.addr,
+                            c_kv_sc: lw.kv_c_sc.addr,
+                            k_pe_f16: lw.kv_k_pe.addr,
+                            o_latent: st.ws.d_o_latent.addr,
+                            part_o: st.ws.d_part_o.addr,
+                            part_m: st.ws.d_part_m.addr,
+                            part_l: st.ws.d_part_l.addr,
+                            m: m_i32,
+                            pos_start: pos_start as i32,
+                            n_heads,
+                            d_nope,
+                            softmax_scale,
+                            num_splits,
+                        },
+                        None,
+                        &[],
+                    )?;
+                } else {
+                    mla.flash_prefill(
+                        list,
+                        &MlaFlashPrefillArgs {
+                            q_abs: st.ws.d_q_abs.addr,
+                            q_b: st.ws.d_q_b.addr,
+                            c_kv_i8: lw.kv_c_i8.addr,
+                            c_kv_sc: lw.kv_c_sc.addr,
+                            k_pe_f16: lw.kv_k_pe.addr,
+                            o_latent: st.ws.d_o_latent.addr,
+                            m: m_i32,
+                            pos_start: pos_start as i32,
+                            n_heads,
+                            d_nope,
+                            softmax_scale,
+                        },
+                        None,
+                        &[],
+                    )?;
+                }
+
+                // 2f. V expansion reading W_uv directly from tiled kv_b_proj -> o_h[M, H, d_v]
+                mla.expand_v(
                     list,
-                    &MlaFlashPrefillArgs {
-                        q_abs: st.ws.d_q_abs.addr,
-                        q_b: st.ws.d_q_b.addr,
-                        c_kv_i8: lw.kv_c_i8.addr,
-                        c_kv_sc: lw.kv_c_sc.addr,
-                        k_pe_f16: lw.kv_k_pe.addr,
-                        o_latent: st.ws.d_o_latent.addr,
-                        m: m_i32,
-                        pos_start: pos_start as i32,
-                        n_heads,
-                        d_nope,
-                        softmax_scale,
-                    },
+                    st.ws.d_o_latent.addr,
+                    lw.kv_b_proj.w.addr,
+                    lw.kv_b_proj.s.addr,
+                    st.ws.d_o_h.addr,
+                    m_i32,
+                    n_heads,
+                    d_nope,
+                    d_v,
+                    lw.kv_b_proj.quant == WeightQuant::Q8G128,
                     None,
                     &[],
                 )?;
             }
-
-            // 2f. V expansion reading W_uv directly from tiled kv_b_proj -> o_h[M, H, d_v]
-            mla.expand_v(
-                list,
-                st.ws.d_o_latent.addr,
-                lw.kv_b_proj.w.addr,
-                lw.kv_b_proj.s.addr,
-                st.ws.d_o_h.addr,
-                m_i32,
-                n_heads,
-                d_nope,
-                d_v,
-                lw.kv_b_proj.quant == WeightQuant::Q8G128,
-                None,
-                &[],
-            )?;
 
             // 2g. Output projection + residual add -> d_residual
             mla_linear(

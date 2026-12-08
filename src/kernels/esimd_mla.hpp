@@ -72,4 +72,20 @@ sycl::event launch_mla_router_noaux_tc(sycl::queue& q, const sycl::half* x,
 sycl::event launch_mla_silu_mul_f16(sycl::queue& q, const sycl::half* gate, const sycl::half* up,
                                     sycl::half* out, int m, int inter);
 
+// 9. Dequantize compressed MLA Q8_0_G32 `c_kv[kv_start..kv_start+n, 512]` -> FP16 `[n, 512]`
+//    for un-absorbed `kv_b_proj` XMX prefill slabs.
+sycl::event launch_mla_dequant_c_kv(sycl::queue& q, const int8_t* c_kv_i8,
+                                    const sycl::half* c_kv_sc, sycl::half* out_f16, int kv_start,
+                                    int n_tokens);
+
+// 10. Un-absorbed XMX DPAS Causal FlashPrefill over one expanded `kv_b[slab_len, H*(d_nope+d_v)]`
+//     slab (BM=64, BN=16, supports GLM-4.7-Flash `<192,256>` and DeepSeek-V3 `<128,128>`).
+//     Streams multi-slab running FP32 state `(state_o, state_m, state_l)` and writes final
+//     normalized FP16 `o_h[m, H, d_v]` on `is_last_slab != 0`.
+sycl::event launch_mla_unabsorbed_flash_prefill_slab(
+    sycl::queue& q, const sycl::half* q_b, const sycl::half* kv_b, const sycl::half* k_pe_f16,
+    float* state_o, float* state_m, float* state_l, sycl::half* o_h, int m, int pos_start,
+    int kv_slab_start, int slab_len, int n_heads, int d_nope, int d_v, float softmax_scale,
+    int is_last_slab);
+
 }  // namespace xedeek::kernels

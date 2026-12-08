@@ -16,7 +16,9 @@ sycl::event launch_q8_lm_head(sycl::queue& q, const sycl::half* x, const uint32_
 
 sycl::event launch_q8_g128_linear_f16(sycl::queue& q, const sycl::half* x, const uint32_t* qweight,
                                       const sycl::half* scales, sycl::half* out, int m,
-                                      int out_features, int in_features);
+                                      int out_features, int in_features,
+                                      const sycl::half* bias = nullptr,
+                                      const sycl::half* residual_add = nullptr);
 
 sycl::event launch_gpu_argmax_f16(sycl::queue& q, const sycl::half* logits, int32_t* out_token_ids,
                                   const uint32_t* draft_vocab_map, float* scratch_vals,

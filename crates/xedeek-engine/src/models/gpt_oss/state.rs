@@ -69,13 +69,14 @@ pub(crate) struct GptOssWorkspace {
     pub(crate) d_rope_cos: DeviceBuffer,
     pub(crate) d_rope_sin: DeviceBuffer,
     pub(crate) d_page_table: DeviceBuffer,
+    pub(crate) d_slot_table_identity: DeviceBuffer,
+    pub(crate) d_norm_pad_m1: DeviceBuffer,
     pub(crate) d_residual: DevSlice,
     pub(crate) d_norm: DevSlice,
     pub(crate) d_norm_pad: DevSlice,
     pub(crate) d_qkv: DevSlice,
     pub(crate) d_q_rot: DevSlice,
     pub(crate) d_attn_out: DevSlice,
-    pub(crate) d_o_out: DevSlice,
     pub(crate) d_router_ids: DevSlice,
     pub(crate) d_router_wts: DevSlice,
     pub(crate) d_moe_mid: DevSlice,
@@ -88,10 +89,6 @@ pub(crate) struct GptOssWorkspace {
     pub(crate) d_tok_cnt: DevSlice,
     pub(crate) d_tok_pair_ids: DevSlice,
     pub(crate) h_embed_stage: PinnedHostBuffer,
-    pub(crate) h_router_ids: PinnedHostBuffer,
-    pub(crate) h_router_wts: PinnedHostBuffer,
-    pub(crate) h_grp_i32: PinnedHostBuffer,
-    pub(crate) h_grp_f32: PinnedHostBuffer,
 }
 
 /// 100%-VRAM-resident `openai/gpt-oss-20b` (`MXFP4_G32`) target implementing [`crate::CausalTarget`].

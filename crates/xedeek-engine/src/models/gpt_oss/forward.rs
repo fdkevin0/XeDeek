@@ -1,40 +1,13 @@
 //! GPU forward pass (decode `M=1` and chunked prefill `M<=256`) for `GptOssTarget` (`MXFP4_G32`).
 
-use bytemuck::cast_slice;
-use xedeek_l0::{Gqa64SinkKernels, ImmediateList, KernelCatalog, MiscKernels, Mxfp4Kernels};
+use xedeek_l0::{Gqa64SinkKernels, MiscKernels, MoeKernels, Mxfp4Kernels, W4a16Kernels};
 
-use crate::lm_head::LinearWeight;
+use crate::flash_next::moe_packs::{MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE};
+use crate::flash_next::prefill::moe::resident_prefill_max_groups;
 use crate::qwen3_dense::stage_embed_rows;
 use crate::EngineError;
 
 use super::state::{GptOssTarget, GPT_OSS_SWIGLU_ALPHA};
-
-/// Dispatches `Q8_0` linear projection in `M <= 8` strips so multi-token prefill uses the
-/// SLM-cooperative `verify_slm` kernels (8x weight reuse per workgroup).
-fn q8_linear_striped(
-    catalog: &KernelCatalog,
-    list: &mut ImmediateList,
-    weight: &LinearWeight,
-    x_base: u64,
-    y_base: u64,
-    m: usize,
-) -> Result<(), EngineError> {
-    let x_row_bytes = (weight.in_features as u64) * 2;
-    let y_row_bytes = (weight.out_features as u64) * 2;
-    let mut off = 0usize;
-    while off < m {
-        let strip = (m - off).min(8);
-        weight.linear_f16(
-            catalog,
-            list,
-            x_base + (off as u64) * x_row_bytes,
-            y_base + (off as u64) * y_row_bytes,
-            strip as i32,
-        )?;
-        off += strip;
-    }
-    Ok(())
-}
 
 impl GptOssTarget {
     /// Runs chunked prefill across `tokens` starting at `pos_start`.
@@ -141,41 +114,53 @@ impl GptOssTarget {
                 let mxfp4 = Mxfp4Kernels::new(&self.catalog);
                 let list = self.runtime.compute()?;
 
-                // Attention pre-norm + optional K zero-padding -> QKV Q8_0 linear.
-                misc.rmsnorm(
-                    list,
-                    self.ws.d_residual.addr,
-                    lw.input_ln.addr,
-                    self.ws.d_norm.addr,
-                    m_i32,
-                    hidden as i32,
-                    eps,
-                    None,
-                    &[],
-                )?;
-                let qkv_in_addr = if needs_pad {
-                    gqa.zero_pad_rows_f16(
+                // Attention pre-norm + optional K zero-padding -> QKV Q8_0 linear (XMX DPAS for M>8).
+                // On M=1 decode, write directly into `d_norm_pad_m1` whose `[hidden..pad_k]` tail
+                // is permanently zero-initialized at load time (eliminates 24 zero_pad launches/tok).
+                let qkv_in_addr = if needs_pad && m == 1 {
+                    let dst = self.ws.d_norm_pad_m1.device_addr();
+                    misc.rmsnorm(
                         list,
-                        self.ws.d_norm.addr,
-                        self.ws.d_norm_pad.addr,
-                        m_i32,
+                        self.ws.d_residual.addr,
+                        lw.input_ln.addr,
+                        dst,
+                        1,
                         hidden as i32,
-                        self.pad_k as i32,
+                        eps,
                         None,
                         &[],
                     )?;
-                    self.ws.d_norm_pad.addr
+                    dst
                 } else {
-                    self.ws.d_norm.addr
+                    misc.rmsnorm(
+                        list,
+                        self.ws.d_residual.addr,
+                        lw.input_ln.addr,
+                        self.ws.d_norm.addr,
+                        m_i32,
+                        hidden as i32,
+                        eps,
+                        None,
+                        &[],
+                    )?;
+                    if needs_pad {
+                        gqa.zero_pad_rows_f16(
+                            list,
+                            self.ws.d_norm.addr,
+                            self.ws.d_norm_pad.addr,
+                            m_i32,
+                            hidden as i32,
+                            self.pad_k as i32,
+                            None,
+                            &[],
+                        )?;
+                        self.ws.d_norm_pad.addr
+                    } else {
+                        self.ws.d_norm.addr
+                    }
                 };
-                q8_linear_striped(
-                    &self.catalog,
-                    list,
-                    &lw.qkv,
-                    qkv_in_addr,
-                    self.ws.d_qkv.addr,
-                    m,
-                )?;
+                lw.qkv
+                    .linear_f16(&self.catalog, list, qkv_in_addr, self.ws.d_qkv.addr, m_i32)?;
 
                 // QKV bias + YaRN RoPE + Q8_0 KV cache write (SWA ring or full-attn paged).
                 gqa.qkv_bias_rope_kvwrite_64(
@@ -241,23 +226,18 @@ impl GptOssTarget {
                     )?;
                 }
 
-                // O-proj Q8_0 + bias + residual add.
-                q8_linear_striped(
-                    &self.catalog,
+                // O-proj Q8_0 with fused bias + in-place residual add (1 launch on decode & prefill).
+                W4a16Kernels::new(&self.catalog).q8_g128_linear_f16_bias_residual(
                     list,
-                    &lw.o_proj,
                     self.ws.d_attn_out.addr,
-                    self.ws.d_o_out.addr,
-                    m,
-                )?;
-                gqa.add_bias_residual_f16(
-                    list,
-                    self.ws.d_o_out.addr,
-                    lw.o_bias.opt_addr(),
-                    Some(self.ws.d_residual.addr),
+                    lw.o_proj.w.addr,
+                    lw.o_proj.s.addr,
                     self.ws.d_residual.addr,
                     m_i32,
-                    hidden as i32,
+                    lw.o_proj.out_features,
+                    lw.o_proj.in_features,
+                    lw.o_bias.opt_addr(),
+                    Some(self.ws.d_residual.addr),
                     None,
                     &[],
                 )?;
@@ -346,37 +326,41 @@ impl GptOssTarget {
         self.kv_high_water = self.kv_high_water.max(pos_start + m);
 
         // 4. Final RMSNorm + LM head on the last token of the chunk.
+        //    Non-final chunks must synchronize before returning so the next chunk's
+        //    `stage_embed_rows` does not overwrite `h_embed_stage` while `copy_h2d` is queued.
         if !compute_last {
+            self.runtime.compute()?.synchronize()?;
             return Ok((0, None));
         }
         let last_res_addr = self.ws.d_residual.addr + (((m - 1) * hidden * 2) as u64);
         let misc = MiscKernels::new(&self.catalog);
-        let gqa = Gqa64SinkKernels::new(&self.catalog);
         let list = self.runtime.compute()?;
-        misc.rmsnorm(
-            list,
-            last_res_addr,
-            self.final_norm.addr,
-            self.ws.d_norm.addr,
-            1,
-            hidden as i32,
-            eps,
-            None,
-            &[],
-        )?;
         let lm_in_addr = if needs_pad {
-            gqa.zero_pad_rows_f16(
+            let dst = self.ws.d_norm_pad_m1.device_addr();
+            misc.rmsnorm(
                 list,
-                self.ws.d_norm.addr,
-                self.ws.d_norm_pad.addr,
+                last_res_addr,
+                self.final_norm.addr,
+                dst,
                 1,
                 hidden as i32,
-                self.pad_k as i32,
+                eps,
                 None,
                 &[],
             )?;
-            self.ws.d_norm_pad.addr
+            dst
         } else {
+            misc.rmsnorm(
+                list,
+                last_res_addr,
+                self.final_norm.addr,
+                self.ws.d_norm.addr,
+                1,
+                hidden as i32,
+                eps,
+                None,
+                &[],
+            )?;
             self.ws.d_norm.addr
         };
         self.lm_head
@@ -392,176 +376,33 @@ impl GptOssTarget {
         hidden: usize,
         inter: usize,
     ) -> Result<(), EngineError> {
-        let total_pairs = m * top_k;
-        let pair_bytes = total_pairs * 4;
-        {
-            let list = self.runtime.compute()?;
-            self.ws.d_router_ids.copy_d2h(
-                &self.ws_arena,
-                list,
-                &mut self.ws.h_router_ids,
-                0,
-                pair_bytes,
-                None,
-                &[],
-            )?;
-            self.ws.d_router_wts.copy_d2h(
-                &self.ws_arena,
-                list,
-                &mut self.ws.h_router_wts,
-                0,
-                pair_bytes,
-                None,
-                &[],
-            )?;
-            list.synchronize()?;
-        }
-
-        let ids_raw = &self.ws.h_router_ids.as_bytes()[..pair_bytes];
-        let wts_raw = &self.ws.h_router_wts.as_bytes()[..pair_bytes];
-        let mut buckets: Vec<Vec<(i32, i32, f32)>> = vec![Vec::new(); num_experts];
-        for tok in 0..m {
-            for k in 0..top_k {
-                let pid = tok * top_k + k;
-                let off = pid * 4;
-                let eid = i32::from_le_bytes(
-                    ids_raw[off..off + 4]
-                        .try_into()
-                        .map_err(|_| EngineError::Runtime("invalid router id slice".into()))?,
-                );
-                let wt = f32::from_le_bytes(
-                    wts_raw[off..off + 4]
-                        .try_into()
-                        .map_err(|_| EngineError::Runtime("invalid router weight slice".into()))?,
-                );
-                if eid >= 0 && (eid as usize) < num_experts {
-                    buckets[eid as usize].push((tok as i32, pid as i32, wt));
-                }
-            }
-        }
-
-        let active_experts: Vec<usize> = buckets
-            .iter()
-            .enumerate()
-            .filter_map(|(e, b)| (!b.is_empty()).then_some(e))
-            .collect();
-        if active_experts.is_empty() {
+        let max_groups = resident_prefill_max_groups(m, top_k, num_experts);
+        if max_groups == 0 {
             return Ok(());
         }
-        let num_groups = active_experts.len();
-        let group_stride = active_experts
-            .iter()
-            .map(|&e| buckets[e].len())
-            .max()
-            .unwrap_or(1);
-
-        let mut grp_slots = Vec::with_capacity(num_groups);
-        let mut grp_cnt = Vec::with_capacity(num_groups);
-        let mut grp_tok_ids = vec![0i32; num_groups * group_stride];
-        let mut grp_pair_ids = vec![0i32; num_groups * group_stride];
-        let mut grp_wts = vec![0.0f32; num_groups * group_stride];
-
-        for (g, &e) in active_experts.iter().enumerate() {
-            let b = &buckets[e];
-            grp_slots.push(e as i32);
-            grp_cnt.push(b.len() as i32);
-            let base = g * group_stride;
-            for (j, &(tok, pid, wt)) in b.iter().enumerate() {
-                grp_tok_ids[base + j] = tok;
-                grp_pair_ids[base + j] = pid;
-                grp_wts[base + j] = wt;
-            }
-        }
-        let tok_cnt: Vec<i32> = vec![top_k as i32; m];
-        let tok_pair_ids: Vec<i32> = (0..total_pairs as i32).collect();
-
-        // Pack all i32 metadata arrays contiguously in `h_grp_i32` for zero extra allocations.
-        let s_slots = grp_slots.len() * 4;
-        let s_cnt = grp_cnt.len() * 4;
-        let s_tok = grp_tok_ids.len() * 4;
-        let s_pair = grp_pair_ids.len() * 4;
-        let s_tcnt = tok_cnt.len() * 4;
-        let s_tpid = tok_pair_ids.len() * 4;
-        let off_cnt = s_slots;
-        let off_tok = off_cnt + s_cnt;
-        let off_pair = off_tok + s_tok;
-        let off_tcnt = off_pair + s_pair;
-        let off_tpid = off_tcnt + s_tcnt;
-        {
-            let dst = self.ws.h_grp_i32.as_bytes_mut();
-            dst[..s_slots].copy_from_slice(cast_slice(&grp_slots));
-            dst[off_cnt..off_cnt + s_cnt].copy_from_slice(cast_slice(&grp_cnt));
-            dst[off_tok..off_tok + s_tok].copy_from_slice(cast_slice(&grp_tok_ids));
-            dst[off_pair..off_pair + s_pair].copy_from_slice(cast_slice(&grp_pair_ids));
-            dst[off_tcnt..off_tcnt + s_tcnt].copy_from_slice(cast_slice(&tok_cnt));
-            dst[off_tpid..off_tpid + s_tpid].copy_from_slice(cast_slice(&tok_pair_ids));
-        }
-        let s_wts = grp_wts.len() * 4;
-        self.ws.h_grp_f32.as_bytes_mut()[..s_wts].copy_from_slice(cast_slice(&grp_wts));
-
         let lw = self.layers[layer_idx];
+        let moe = MoeKernels::new(&self.catalog);
         let mxfp4 = Mxfp4Kernels::new(&self.catalog);
         let list = self.runtime.compute()?;
-        self.ws.d_grp_slots.copy_h2d(
-            &mut self.ws_arena,
+
+        // Zero-sync device-side MoE token bucketing (eliminates per-layer D2H + sync + H2D).
+        moe.moe_build_prefill_hot_meta_dev(
             list,
-            &self.ws.h_grp_i32,
-            0,
-            s_slots,
+            self.ws.d_router_ids.addr,
+            self.ws.d_router_wts.addr,
             None,
-            &[],
-        )?;
-        self.ws.d_grp_cnt.copy_h2d(
-            &mut self.ws_arena,
-            list,
-            &self.ws.h_grp_i32,
-            off_cnt,
-            s_cnt,
-            None,
-            &[],
-        )?;
-        self.ws.d_grp_tok_ids.copy_h2d(
-            &mut self.ws_arena,
-            list,
-            &self.ws.h_grp_i32,
-            off_tok,
-            s_tok,
-            None,
-            &[],
-        )?;
-        self.ws.d_grp_pair_ids.copy_h2d(
-            &mut self.ws_arena,
-            list,
-            &self.ws.h_grp_i32,
-            off_pair,
-            s_pair,
-            None,
-            &[],
-        )?;
-        self.ws.d_tok_cnt.copy_h2d(
-            &mut self.ws_arena,
-            list,
-            &self.ws.h_grp_i32,
-            off_tcnt,
-            s_tcnt,
-            None,
-            &[],
-        )?;
-        self.ws.d_tok_pair_ids.copy_h2d(
-            &mut self.ws_arena,
-            list,
-            &self.ws.h_grp_i32,
-            off_tpid,
-            s_tpid,
-            None,
-            &[],
-        )?;
-        self.ws.d_grp_wts.copy_h2d(
-            &mut self.ws_arena,
-            list,
-            &self.ws.h_grp_f32,
-            0,
-            s_wts,
+            self.ws.d_slot_table_identity.device_addr(),
+            self.ws.d_grp_slots.addr,
+            self.ws.d_grp_cnt.addr,
+            self.ws.d_grp_tok_ids.addr,
+            self.ws.d_grp_pair_ids.addr,
+            self.ws.d_grp_wts.addr,
+            self.ws.d_tok_cnt.addr,
+            self.ws.d_tok_pair_ids.addr,
+            m as i32,
+            num_experts as i32,
+            top_k as i32,
+            max_groups as i32,
             None,
             &[],
         )?;
@@ -577,8 +418,8 @@ impl GptOssTarget {
             self.ws.d_grp_tok_ids.addr,
             self.ws.d_grp_pair_ids.addr,
             self.ws.d_moe_mid.addr,
-            num_groups as i32,
-            group_stride as i32,
+            max_groups as i32,
+            PREFILL_META_GROUP_STRIDE as i32,
             inter as i32,
             hidden as i32,
             GPT_OSS_SWIGLU_ALPHA,
@@ -601,9 +442,9 @@ impl GptOssTarget {
             self.ws.d_pair_out.addr,
             self.ws.d_residual.addr,
             m as i32,
-            top_k as i32,
-            num_groups as i32,
-            group_stride as i32,
+            MAX_ROUTED_EXPERTS_CAP as i32,
+            max_groups as i32,
+            PREFILL_META_GROUP_STRIDE as i32,
             hidden as i32,
             inter as i32,
             Some(self.ws.d_residual.addr),

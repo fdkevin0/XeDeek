@@ -184,6 +184,7 @@ fn hot_kernel_indices_are_bijective_and_resolve_parity() {
             mark(HotKernel::Q8G128LinearF16Verify { m_idx, split_k_idx });
         }
     }
+    mark(HotKernel::Q8G128DpasPrefillSlm);
     mark(HotKernel::GpuTopk64LogitsF16);
     mark(HotKernel::GpuTopk64LogitsF32);
     mark(HotKernel::Dflash2KvAppend);
@@ -268,6 +269,9 @@ fn hot_kernel_indices_are_bijective_and_resolve_parity() {
     mark(HotKernel::MlaFlashPrefill);
     mark(HotKernel::MlaRouterNoAuxTc);
     mark(HotKernel::MlaSiluMulF16);
+    mark(HotKernel::MlaDequantCKv);
+    mark(HotKernel::MlaUnabsorbedFlashPrefillSlab { is_d128: false });
+    mark(HotKernel::MlaUnabsorbedFlashPrefillSlab { is_d128: true });
     assert!(seen.into_iter().all(|v| v), "unmapped HotKernel slot");
 
     // Verify metadata resolution parity (preferring ESIMD simd_size==1, slm_size, and suffix flags).

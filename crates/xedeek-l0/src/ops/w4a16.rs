@@ -559,6 +559,44 @@ impl<'a> W4a16Kernels<'a> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
+        self.q8_g128_linear_f16_bias_residual(
+            sink,
+            x,
+            qweight,
+            scales,
+            out,
+            m,
+            out_features,
+            in_features,
+            None,
+            None,
+            signal,
+            wait,
+        )
+    }
+
+    /// Launch `Q8_0_G128` linear projection with optional fused `bias[out_features]` and in-place
+    /// `residual_add[m, out_features]`. Dispatches XMX DPAS SLM GEMM (`BM=128, BN=128`) for `m > 8`,
+    /// cooperative SLM verify for `2..=8`, and split-K SLM GEMV for `m == 1`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors flat Level-Zero ESIMD kernel ABI arguments"
+    )]
+    pub fn q8_g128_linear_f16_bias_residual<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        x: u64,
+        qweight: u64,
+        scales: u64,
+        out: u64,
+        m: i32,
+        out_features: i32,
+        in_features: i32,
+        bias: Option<u64>,
+        residual_add: Option<u64>,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
         if m <= 0
             || out_features <= 0
             || (out_features % 16) != 0
@@ -571,6 +609,48 @@ impl<'a> W4a16Kernels<'a> {
         }
         let num_n_tiles = out_features / 16;
         let num_k_groups = in_features / 128;
+        let bias_addr = bias.unwrap_or(0);
+        let res_addr = residual_add.unwrap_or(0);
+
+        if m > 8 {
+            let kernel = self.0.hot_or_find_esimd(
+                Some(HotKernel::Q8G128DpasPrefillSlm),
+                KernelUnit::EmbedSample,
+                || "launch_q8_g128_dpas_prefill_slmE".to_owned(),
+            )?;
+            let total_chunks = num_k_groups * 4;
+            let num_m_wgs = (m + 127) / 128;
+            let num_n_wgs = (num_n_tiles + 7) / 8;
+            let total_wgs = (num_m_wgs * num_n_wgs) as u32;
+            // Capture order from launch_q8_g128_dpas_prefill_slm:
+            // [0] num_n_wgs, [1] num_m_wgs, [2] num_n_tiles, [3] m, [4] in_features,
+            // [5] num_k_groups, [6] scales, [7] qweight, [8] x, [9] total_chunks,
+            // [10] bias, [11] out_features, [12] residual_add, [13] out
+            let args = LaunchArgs::new()
+                .scalar_i32(num_n_wgs)
+                .scalar_i32(num_m_wgs)
+                .scalar_i32(num_n_tiles)
+                .scalar_i32(m)
+                .scalar_i32(in_features)
+                .scalar_i32(num_k_groups)
+                .device_addr(scales)
+                .device_addr(qweight)
+                .device_addr(x)
+                .scalar_i32(total_chunks)
+                .device_addr(bias_addr)
+                .scalar_i32(out_features)
+                .device_addr(res_addr)
+                .device_addr(out);
+            return sink.launch_kernel(
+                kernel,
+                GroupSize::d1(32),
+                GroupCount::d1(total_wgs),
+                &args,
+                signal,
+                wait,
+            );
+        }
+
         let split_k = if num_k_groups >= 16 {
             8
         } else if num_k_groups >= 8 {
@@ -593,6 +673,9 @@ impl<'a> W4a16Kernels<'a> {
             )?;
             let wg_tiles = 16 / split_k;
             let num_wgs = ((num_n_tiles + wg_tiles - 1) / wg_tiles) as u32;
+            // Capture order: [0] kg_per_split, [1] num_k_groups, [2] num_n_tiles,
+            // [3] qweight, [4] x, [5] in_features, [6] scales, [7] bias,
+            // [8] out_features, [9] residual_add, [10] out
             let args = LaunchArgs::new()
                 .scalar_i32(kg_per_split)
                 .scalar_i32(num_k_groups)
@@ -601,8 +684,10 @@ impl<'a> W4a16Kernels<'a> {
                 .device_addr(x)
                 .scalar_i32(in_features)
                 .device_addr(scales)
-                .device_addr(out)
-                .scalar_i32(out_features);
+                .device_addr(bias_addr)
+                .scalar_i32(out_features)
+                .device_addr(res_addr)
+                .device_addr(out);
             return sink.launch_kernel(
                 kernel,
                 GroupSize::d1(16),
@@ -619,6 +704,9 @@ impl<'a> W4a16Kernels<'a> {
         )?;
         let wg_tiles = 32 / split_k;
         let num_wgs_n = ((num_n_tiles + wg_tiles - 1) / wg_tiles) as u32;
+        // Capture order: [0] kg_per_split, [1] num_k_groups, [2] num_n_tiles,
+        // [3] x, [4] in_features, [5] qweight, [6] scales, [7] out_features,
+        // [8] bias, [9] residual_add, [10] out
         let args = LaunchArgs::new()
             .scalar_i32(kg_per_split)
             .scalar_i32(num_k_groups)
@@ -627,8 +715,10 @@ impl<'a> W4a16Kernels<'a> {
             .scalar_i32(in_features)
             .device_addr(qweight)
             .device_addr(scales)
-            .device_addr(out)
-            .scalar_i32(out_features);
+            .scalar_i32(out_features)
+            .device_addr(bias_addr)
+            .device_addr(res_addr)
+            .device_addr(out);
         sink.launch_kernel(
             kernel,
             GroupSize::new(32, 1, 1),

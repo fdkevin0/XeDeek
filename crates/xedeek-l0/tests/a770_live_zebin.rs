@@ -6148,3 +6148,525 @@ fn live_a770_rank6_dhc_and_moe_router_v2_parity_and_timing() {
 
     rt.enter_idle().expect("idle");
 }
+
+fn check_q8_dpas_case(
+    rt: &mut L0Runtime,
+    catalog: &KernelCatalog,
+    m: usize,
+    n: usize,
+    k: usize,
+    with_bias_res: bool,
+) -> (f64, f32) {
+    let x: Vec<f16> = (0..m * k).map(|i| det_f16(i + 17, 0.7)).collect();
+    let w_f32: Vec<f32> = (0..n * k).map(|i| det_f32(i + 31, 0.05)).collect();
+    let bias: Vec<f16> = (0..n).map(|i| det_f16(i + 101, 0.5)).collect();
+    let res_init: Vec<f16> = (0..m * n).map(|i| det_f16(i + 211, 0.5)).collect();
+
+    let num_nt = n / 16;
+    let num_kg = k / 128;
+    let mut qw = vec![0u32; num_nt * num_kg * 32 * 16];
+    let mut sc = vec![f16::ZERO; num_nt * num_kg * 16];
+    let mut w_deq = vec![0.0f32; n * k];
+    for row_n in 0..n {
+        let nt = row_n / 16;
+        let tn = row_n % 16;
+        for kg in 0..num_kg {
+            let mut max_a = 0.0f32;
+            for i in 0..128 {
+                max_a = max_a.max(w_f32[row_n * k + kg * 128 + i].abs());
+            }
+            let sf16 = f16::from_f32(max_a / 127.0);
+            let sf32 = sf16.to_f32();
+            let inv = if sf32 > 0.0 { 1.0 / sf32 } else { 0.0 };
+            sc[(nt * num_kg + kg) * 16 + tn] = sf16;
+            for sub in 0..32 {
+                let mut p = 0u32;
+                for b in 0..4 {
+                    let q = (w_f32[row_n * k + kg * 128 + sub * 4 + b] * inv)
+                        .round()
+                        .clamp(-127.0, 127.0) as i8;
+                    p |= u32::from(q as u8) << (b * 8);
+                    w_deq[row_n * k + kg * 128 + sub * 4 + b] = f32::from(q) * sf32;
+                }
+                qw[((nt * num_kg + kg) * 32 + sub) * 16 + tn] = p;
+            }
+        }
+    }
+
+    let mut arena = DeviceArena::for_device(rt.context());
+    let d_x = arena.reserve(x.len() * 2).unwrap();
+    let d_qw = arena.reserve(qw.len() * 4).unwrap();
+    let d_sc = arena.reserve(sc.len() * 2).unwrap();
+    let d_bias = arena.reserve(bias.len() * 2).unwrap();
+    let d_out = arena.reserve(m * n * 2).unwrap();
+    arena.materialize(rt.context()).unwrap();
+
+    let max_b = (qw.len() * 4).max(x.len() * 2).max(m * n * 2);
+    let mut stage = PinnedHostBuffer::alloc_aligned(rt.context(), max_b).unwrap();
+    upload_h2d_arena(rt, &mut arena, d_x, &mut stage, &f16_slice_to_bytes(&x));
+    upload_h2d_arena(rt, &mut arena, d_qw, &mut stage, &u32_slice_to_bytes(&qw));
+    upload_h2d_arena(rt, &mut arena, d_sc, &mut stage, &f16_slice_to_bytes(&sc));
+    upload_h2d_arena(
+        rt,
+        &mut arena,
+        d_bias,
+        &mut stage,
+        &f16_slice_to_bytes(&bias),
+    );
+    upload_h2d_arena(
+        rt,
+        &mut arena,
+        d_out,
+        &mut stage,
+        &f16_slice_to_bytes(&res_init),
+    );
+
+    let out_addr = arena.device_addr(d_out).unwrap();
+    xedeek_l0::W4a16Kernels::new(catalog)
+        .q8_g128_linear_f16_bias_residual(
+            rt.compute().unwrap(),
+            arena.device_addr(d_x).unwrap(),
+            arena.device_addr(d_qw).unwrap(),
+            arena.device_addr(d_sc).unwrap(),
+            out_addr,
+            m as i32,
+            n as i32,
+            k as i32,
+            with_bias_res.then(|| arena.device_addr(d_bias).unwrap()),
+            with_bias_res.then_some(out_addr),
+            None,
+            &[],
+        )
+        .unwrap();
+    rt.compute().unwrap().synchronize().unwrap();
+
+    let got = f16_bytes_to_f32_vec(&download_d2h_arena(
+        rt,
+        &arena,
+        d_out,
+        &mut stage,
+        m * n * 2,
+    ));
+    let mut expected = vec![0.0f32; m * n];
+    for r in 0..m {
+        for c in 0..n {
+            let mut acc = 0.0f32;
+            for j in 0..k {
+                acc += x[r * k + j].to_f32() * w_deq[c * k + j];
+            }
+            if with_bias_res {
+                acc += bias[c].to_f32() + res_init[r * n + c].to_f32();
+            }
+            expected[r * n + c] = f16::from_f32(acc).to_f32();
+        }
+    }
+    (
+        cosine_sim_f32(&got, &expected),
+        max_abs_err_f32(&got, &expected),
+    )
+}
+
+#[test]
+#[ignore = "requires live Intel Arc A770 GPU"]
+fn live_a770_q8_g128_dpas_prefill_parity() {
+    let ctx = L0Context::new().expect("L0Context::new");
+    let catalog = KernelCatalog::load_from_dir(&ctx, kernels_dir()).expect("KernelCatalog");
+    let mut rt = L0Runtime::new(ctx);
+
+    let (c16, e16) = check_q8_dpas_case(&mut rt, &catalog, 16, 272, 256, false);
+    assert!(
+        c16 >= 0.99999 && e16 <= 5e-3,
+        "M=16 failed: cos={c16}, err={e16}"
+    );
+
+    let (c32, e32) = check_q8_dpas_case(&mut rt, &catalog, 32, 272, 512, true);
+    assert!(
+        c32 >= 0.99999 && e32 <= 1e-2,
+        "M=32 bias+res failed: cos={c32}, err={e32}"
+    );
+
+    let (c64, e64) = check_q8_dpas_case(&mut rt, &catalog, 64, 512, 384, false);
+    assert!(
+        c64 >= 0.99999 && e64 <= 1e-2,
+        "M=64 failed: cos={c64}, err={e64}"
+    );
+
+    let (c133, e133) = check_q8_dpas_case(&mut rt, &catalog, 133, 272, 256, true);
+    assert!(
+        c133 >= 0.99999 && e133 <= 1e-2,
+        "M=133 tail failed: cos={c133}, err={e133}"
+    );
+
+    let (c256, e256) = check_q8_dpas_case(&mut rt, &catalog, 256, 512, 256, true);
+    assert!(
+        c256 >= 0.99999 && e256 <= 1e-2,
+        "M=256 failed: cos={c256}, err={e256}"
+    );
+
+    let (c1, e1) = check_q8_dpas_case(&mut rt, &catalog, 1, 256, 512, true);
+    assert!(
+        c1 >= 0.99999 && e1 <= 5e-3,
+        "M=1 bias+res failed: cos={c1}, err={e1}"
+    );
+
+    let (c4, e4) = check_q8_dpas_case(&mut rt, &catalog, 4, 256, 512, true);
+    assert!(
+        c4 >= 0.99999 && e4 <= 5e-3,
+        "M=4 bias+res failed: cos={c4}, err={e4}"
+    );
+
+    eprintln!(
+        "Q8G128 XMX DPAS parity PASS: M=16({c16:.7}) M=32({c32:.7}) M=64({c64:.7}) M=133({c133:.7}) M=256({c256:.7}) M=1({c1:.7}) M=4({c4:.7})"
+    );
+    rt.enter_idle().expect("idle");
+}
+
+fn check_gqa64_prefill_case(
+    rt: &mut L0Runtime,
+    catalog: &KernelCatalog,
+    m: usize,
+    pos_start: usize,
+    swa_window: usize,
+    swa_ring_cap: usize,
+) -> (f64, f32) {
+    const N_HEADS: usize = 8;
+    const N_KV: usize = 2;
+    const HD: usize = 64;
+    const PAGE_TOK: usize = 64;
+
+    let total_kv = pos_start + m;
+    let num_pages = if swa_ring_cap > 0 {
+        swa_ring_cap / PAGE_TOK
+    } else {
+        total_kv.div_ceil(PAGE_TOK)
+    };
+    let q_rot: Vec<f16> = (0..m * N_HEADS * HD).map(|i| det_f16(i + 5, 0.8)).collect();
+    let k_pages: Vec<i8> = (0..num_pages * N_KV * PAGE_TOK * HD)
+        .map(|i| (((i.wrapping_mul(37).wrapping_add(11)) % 201) as i32 - 100) as i8)
+        .collect();
+    let v_pages: Vec<i8> = (0..num_pages * N_KV * PAGE_TOK * HD)
+        .map(|i| (((i.wrapping_mul(53).wrapping_add(7)) % 201) as i32 - 100) as i8)
+        .collect();
+    let k_scales: Vec<f16> = (0..num_pages * N_KV * PAGE_TOK)
+        .map(|i| f16::from_f32(0.01 + (i % 13) as f32 * 0.002))
+        .collect();
+    let v_scales: Vec<f16> = (0..num_pages * N_KV * PAGE_TOK)
+        .map(|i| f16::from_f32(0.01 + (i % 11) as f32 * 0.002))
+        .collect();
+    let page_table: Vec<i32> = (0..num_pages as i32).collect();
+    let sinks: Vec<f32> = (0..N_HEADS).map(|h| -0.5 + h as f32 * 0.25).collect();
+
+    let mut arena = DeviceArena::for_device(rt.context());
+    let d_q = arena.reserve(q_rot.len() * 2).unwrap();
+    let d_kp = arena.reserve(k_pages.len()).unwrap();
+    let d_ks = arena.reserve(k_scales.len() * 2).unwrap();
+    let d_vp = arena.reserve(v_pages.len()).unwrap();
+    let d_vs = arena.reserve(v_scales.len() * 2).unwrap();
+    let d_pt = arena.reserve(page_table.len() * 4).unwrap();
+    let d_sinks = arena.reserve(sinks.len() * 4).unwrap();
+    let d_out = arena.reserve(q_rot.len() * 2).unwrap();
+    arena.materialize(rt.context()).unwrap();
+
+    let max_b = k_pages.len().max(q_rot.len() * 2);
+    let mut stage = PinnedHostBuffer::alloc_aligned(rt.context(), max_b).unwrap();
+    upload_h2d_arena(rt, &mut arena, d_q, &mut stage, &f16_slice_to_bytes(&q_rot));
+    let k_bytes: Vec<u8> = k_pages.iter().map(|&v| v as u8).collect();
+    let v_bytes: Vec<u8> = v_pages.iter().map(|&v| v as u8).collect();
+    let pt_bytes: Vec<u8> = page_table.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let sinks_bytes: Vec<u8> = sinks.iter().flat_map(|v| v.to_le_bytes()).collect();
+    upload_h2d_arena(rt, &mut arena, d_kp, &mut stage, &k_bytes);
+    upload_h2d_arena(
+        rt,
+        &mut arena,
+        d_ks,
+        &mut stage,
+        &f16_slice_to_bytes(&k_scales),
+    );
+    upload_h2d_arena(rt, &mut arena, d_vp, &mut stage, &v_bytes);
+    upload_h2d_arena(
+        rt,
+        &mut arena,
+        d_vs,
+        &mut stage,
+        &f16_slice_to_bytes(&v_scales),
+    );
+    upload_h2d_arena(rt, &mut arena, d_pt, &mut stage, &pt_bytes);
+    upload_h2d_arena(rt, &mut arena, d_sinks, &mut stage, &sinks_bytes);
+
+    xedeek_l0::Gqa64SinkKernels::new(catalog)
+        .gqa64_sink_prefill(
+            rt.compute().unwrap(),
+            arena.device_addr(d_q).unwrap(),
+            arena.device_addr(d_kp).unwrap(),
+            arena.device_addr(d_ks).unwrap(),
+            arena.device_addr(d_vp).unwrap(),
+            arena.device_addr(d_vs).unwrap(),
+            arena.device_addr(d_pt).unwrap(),
+            Some(arena.device_addr(d_sinks).unwrap()),
+            arena.device_addr(d_out).unwrap(),
+            m as i32,
+            pos_start as i32,
+            N_HEADS as i32,
+            N_KV as i32,
+            swa_window as i32,
+            swa_ring_cap as i32,
+            None,
+            &[],
+        )
+        .unwrap();
+    rt.compute().unwrap().synchronize().unwrap();
+
+    let got = f16_bytes_to_f32_vec(&download_d2h_arena(
+        rt,
+        &arena,
+        d_out,
+        &mut stage,
+        q_rot.len() * 2,
+    ));
+    let mut expected = vec![0.0f32; q_rot.len()];
+    let gqa = N_HEADS / N_KV;
+    for qi in 0..m {
+        let q_pos = pos_start + qi;
+        let kv_end = q_pos + 1;
+        let kv_begin = if swa_window > 0 && kv_end > swa_window {
+            kv_end - swa_window
+        } else {
+            0
+        };
+        for (h, &sink_h) in sinks.iter().enumerate().take(N_HEADS) {
+            let kvh = h / gqa;
+            let q_base = (qi * N_HEADS + h) * HD;
+            let mut scores = Vec::with_capacity(kv_end - kv_begin);
+            let mut max_s = sink_h;
+            for t in kv_begin..kv_end {
+                let eff_t = if swa_ring_cap > 0 {
+                    t % swa_ring_cap
+                } else {
+                    t
+                };
+                let pid = eff_t / PAGE_TOK;
+                let slot = eff_t % PAGE_TOK;
+                let sc_off = (pid * N_KV + kvh) * PAGE_TOK + slot;
+                let d_off = sc_off * HD;
+                let mut dot = 0.0f32;
+                for d in 0..HD {
+                    dot += q_rot[q_base + d].to_f32() * f32::from(k_pages[d_off + d]);
+                }
+                let s = dot * k_scales[sc_off].to_f32() * 0.125;
+                max_s = max_s.max(s);
+                scores.push((s, sc_off));
+            }
+            let mut denom = (sink_h - max_s).exp();
+            let mut acc = [0.0f32; HD];
+            for &(s, sc_off) in &scores {
+                let p = (s - max_s).exp();
+                denom += p;
+                let vs = v_scales[sc_off].to_f32() * p;
+                let d_off = sc_off * HD;
+                for d in 0..HD {
+                    acc[d] += f32::from(v_pages[d_off + d]) * vs;
+                }
+            }
+            let inv = 1.0 / denom;
+            for d in 0..HD {
+                expected[q_base + d] = f16::from_f32(acc[d] * inv).to_f32();
+            }
+        }
+    }
+    (
+        cosine_sim_f32(&got, &expected),
+        max_abs_err_f32(&got, &expected),
+    )
+}
+
+#[test]
+#[ignore = "requires live Intel Arc A770 GPU"]
+fn live_a770_gqa64_sink_xmx_prefill_parity() {
+    let ctx = L0Context::new().expect("L0Context::new");
+    let catalog = KernelCatalog::load_from_dir(&ctx, kernels_dir()).expect("KernelCatalog");
+    let mut rt = L0Runtime::new(ctx);
+
+    let (cf, ef) = check_gqa64_prefill_case(&mut rt, &catalog, 75, 13, 0, 0);
+    assert!(
+        cf >= 0.9999 && ef <= 5e-3,
+        "full causal GQA64 failed: cos={cf}, err={ef}"
+    );
+
+    let (cs, es) = check_gqa64_prefill_case(&mut rt, &catalog, 90, 200, 128, 256);
+    assert!(
+        cs >= 0.9999 && es <= 5e-3,
+        "SWA ring GQA64 failed: cos={cs}, err={es}"
+    );
+
+    eprintln!("GQA64 XMX FlashPrefill parity PASS: full=({cf:.7}, {ef:.2e}), swa_ring=({cs:.7}, {es:.2e})");
+    rt.enter_idle().expect("idle");
+}
+
+fn check_mla_unabsorbed_case(
+    rt: &mut L0Runtime,
+    catalog: &KernelCatalog,
+    n_heads: usize,
+    d_nope: usize,
+    d_v: usize,
+    m: usize,
+    pos_start: usize,
+    slab_kv: usize,
+) -> (f64, f32) {
+    const ROPE: usize = 64;
+    let d_qk = d_nope + ROPE;
+    let d_kvb = d_nope + d_v;
+    let kv_total = pos_start + m;
+    let scale = (d_qk as f32).powf(-0.5);
+
+    let q_b: Vec<f16> = (0..m * n_heads * d_qk)
+        .map(|i| det_f16(i + 13, 0.5))
+        .collect();
+    let kv_b_all: Vec<f16> = (0..kv_total * n_heads * d_kvb)
+        .map(|i| det_f16(i + 29, 0.5))
+        .collect();
+    let k_pe: Vec<f16> = (0..kv_total * ROPE).map(|i| det_f16(i + 47, 0.5)).collect();
+
+    let mut arena = DeviceArena::for_device(rt.context());
+    let d_qb = arena.reserve(q_b.len() * 2).unwrap();
+    let a_kvb = arena.reserve(slab_kv * n_heads * d_kvb * 2).unwrap();
+    let d_kpe = arena.reserve(k_pe.len() * 2).unwrap();
+    let d_so = arena.reserve(m * n_heads * d_v * 4).unwrap();
+    let d_sm = arena.reserve(m * n_heads * 4).unwrap();
+    let d_sl = arena.reserve(m * n_heads * 4).unwrap();
+    let d_oh = arena.reserve(m * n_heads * d_v * 2).unwrap();
+    arena.materialize(rt.context()).unwrap();
+
+    let max_b = (slab_kv * n_heads * d_kvb * 2)
+        .max(q_b.len() * 2)
+        .max(m * n_heads * d_v * 2);
+    let mut stage = PinnedHostBuffer::alloc_aligned(rt.context(), max_b).unwrap();
+    upload_h2d_arena(rt, &mut arena, d_qb, &mut stage, &f16_slice_to_bytes(&q_b));
+    upload_h2d_arena(
+        rt,
+        &mut arena,
+        d_kpe,
+        &mut stage,
+        &f16_slice_to_bytes(&k_pe),
+    );
+
+    let mla = xedeek_l0::MlaKernels::new(catalog);
+    let mut kv_start = 0usize;
+    while kv_start < kv_total {
+        let slab_len = (kv_total - kv_start).min(slab_kv);
+        let is_last = kv_start + slab_len >= kv_total;
+        let slab_slice =
+            &kv_b_all[kv_start * n_heads * d_kvb..(kv_start + slab_len) * n_heads * d_kvb];
+        upload_h2d_arena(
+            rt,
+            &mut arena,
+            a_kvb,
+            &mut stage,
+            &f16_slice_to_bytes(slab_slice),
+        );
+        mla.unabsorbed_flash_prefill_slab(
+            rt.compute().unwrap(),
+            &xedeek_l0::MlaUnabsorbedPrefillSlabArgs {
+                q_b: arena.device_addr(d_qb).unwrap(),
+                kv_b: arena.device_addr(a_kvb).unwrap(),
+                k_pe_f16: arena.device_addr(d_kpe).unwrap(),
+                state_o: arena.device_addr(d_so).unwrap(),
+                state_m: arena.device_addr(d_sm).unwrap(),
+                state_l: arena.device_addr(d_sl).unwrap(),
+                o_h: arena.device_addr(d_oh).unwrap(),
+                m: m as i32,
+                pos_start: pos_start as i32,
+                kv_slab_start: kv_start as i32,
+                slab_len: slab_len as i32,
+                n_heads: n_heads as i32,
+                d_nope: d_nope as i32,
+                d_v: d_v as i32,
+                softmax_scale: scale,
+                is_last_slab: is_last,
+            },
+            None,
+            &[],
+        )
+        .unwrap();
+        rt.compute().unwrap().synchronize().unwrap();
+        kv_start += slab_len;
+    }
+
+    let got = f16_bytes_to_f32_vec(&download_d2h_arena(
+        rt,
+        &arena,
+        d_oh,
+        &mut stage,
+        m * n_heads * d_v * 2,
+    ));
+    let mut expected = vec![0.0f32; m * n_heads * d_v];
+    for qi in 0..m {
+        let q_pos = pos_start + qi;
+        for h in 0..n_heads {
+            let q_off = (qi * n_heads + h) * d_qk;
+            let mut scores = Vec::with_capacity(q_pos + 1);
+            let mut max_s = -1e30f32;
+            for t in 0..=q_pos {
+                let kv_off = (t * n_heads + h) * d_kvb;
+                let mut dot = 0.0f32;
+                for d in 0..d_nope {
+                    dot += q_b[q_off + d].to_f32() * kv_b_all[kv_off + d].to_f32();
+                }
+                for d in 0..ROPE {
+                    dot += q_b[q_off + d_nope + d].to_f32() * k_pe[t * ROPE + d].to_f32();
+                }
+                let s = dot * scale;
+                max_s = max_s.max(s);
+                scores.push(s);
+            }
+            let mut sum_p = 0.0f32;
+            let mut acc = vec![0.0f32; d_v];
+            for (t, &s) in scores.iter().enumerate() {
+                let p = (s - max_s).exp();
+                sum_p += p;
+                let v_off = (t * n_heads + h) * d_kvb + d_nope;
+                for d in 0..d_v {
+                    acc[d] += p * kv_b_all[v_off + d].to_f32();
+                }
+            }
+            let o_off = (qi * n_heads + h) * d_v;
+            for d in 0..d_v {
+                expected[o_off + d] = f16::from_f32(acc[d] / sum_p).to_f32();
+            }
+        }
+    }
+    (
+        cosine_sim_f32(&got, &expected),
+        max_abs_err_f32(&got, &expected),
+    )
+}
+
+#[test]
+#[ignore = "requires live Intel Arc A770 GPU"]
+fn live_a770_mla_unabsorbed_prefill_slab_parity() {
+    let ctx = L0Context::new().expect("L0Context::new");
+    let catalog = KernelCatalog::load_from_dir(&ctx, kernels_dir()).expect("KernelCatalog");
+    let mut rt = L0Runtime::new(ctx);
+
+    let (cg1, eg1) = check_mla_unabsorbed_case(&mut rt, &catalog, 4, 192, 256, 70, 0, 70);
+    assert!(
+        cg1 >= 0.9999 && eg1 <= 5e-3,
+        "GLM single-slab failed: cos={cg1}, err={eg1}"
+    );
+
+    let (cg2, eg2) = check_mla_unabsorbed_case(&mut rt, &catalog, 4, 192, 256, 70, 40, 48);
+    assert!(
+        cg2 >= 0.9999 && eg2 <= 5e-3,
+        "GLM multi-slab failed: cos={cg2}, err={eg2}"
+    );
+
+    let (cd2, ed2) = check_mla_unabsorbed_case(&mut rt, &catalog, 4, 128, 128, 70, 40, 48);
+    assert!(
+        cd2 >= 0.9999 && ed2 <= 5e-3,
+        "DS-V3 multi-slab failed: cos={cd2}, err={ed2}"
+    );
+
+    eprintln!(
+        "MLA unabsorbed XMX FlashPrefill parity PASS: GLM1=({cg1:.7}, {eg1:.2e}), GLM_multi=({cg2:.7}, {eg2:.2e}), DSV3_multi=({cd2:.7}, {ed2:.2e})"
+    );
+    rt.enter_idle().expect("idle");
+}

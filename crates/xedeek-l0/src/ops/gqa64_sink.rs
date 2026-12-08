@@ -216,36 +216,39 @@ impl<'a> Gqa64SinkKernels<'a> {
         )?;
 
         const LOCAL: i32 = 16;
-        let num_q_tiles = ((m + LOCAL - 1) / LOCAL) as u32;
+        const BM: i32 = 64;
+        let q_wg_tiles = (m + BM - 1) / BM;
+        let num_wgs = (n_heads * q_wg_tiles) as u32;
         let gqa_ratio = n_heads / n_kv;
         let q_dim = n_heads * 64;
 
-        // Capture order from launch_gqa64_sink_prefill:
-        // [0] m, [1] gqa_ratio, [2] pos_start, [3] swa_window, [4] q_dim,
-        // [5] q_rot, [6] k_pages, [7] k_scales, [8] v_pages, [9] v_scales,
-        // [10] page_table, [11] n_kv, [12] swa_ring_cap, [13] sinks, [14] out
+        // Capture order from launch_gqa64_sink_prefill (XMX DPAS FlashPrefill):
+        // [0] q_wg_tiles, [1] gqa_ratio, [2] m, [3] pos_start, [4] swa_window,
+        // [5] q_rot, [6] q_dim, [7] swa_ring_cap, [8] page_table, [9] n_kv,
+        // [10] k_pages, [11] k_scales, [12] v_pages, [13] v_scales, [14] sinks, [15] out
         let args = LaunchArgs::new()
-            .scalar_i32(m)
+            .scalar_i32(q_wg_tiles)
             .scalar_i32(gqa_ratio)
+            .scalar_i32(m)
             .scalar_i32(pos_start)
             .scalar_i32(swa_window)
-            .scalar_i32(q_dim)
             .device_addr(q_rot)
+            .scalar_i32(q_dim)
+            .scalar_i32(swa_ring_cap)
+            .device_addr(page_table)
+            .scalar_i32(n_kv)
             .device_addr(k_pages)
             .device_addr(k_scales)
             .device_addr(v_pages)
             .device_addr(v_scales)
-            .device_addr(page_table)
-            .scalar_i32(n_kv)
-            .scalar_i32(swa_ring_cap)
             .device_addr(sinks.unwrap_or(0))
             .device_addr(out);
 
-        // SYCL nd_range<2>(range<2>(n_heads, num_q_tiles * 16), range<2>(1, 16)) -> L0 (X=q_tiles, Y=n_heads).
+        // SYCL nd_range<1>(num_wgs * 16, 16) -> L0 (X=num_wgs, local=16).
         sink.launch_kernel(
             kernel,
-            GroupSize::new(LOCAL as u32, 1, 1),
-            GroupCount::new(num_q_tiles, n_heads as u32, 1),
+            GroupSize::d1(LOCAL as u32),
+            GroupCount::d1(num_wgs),
             &args,
             signal,
             wait,
