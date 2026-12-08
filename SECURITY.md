@@ -1,19 +1,5 @@
 # Security Policy
 
-Security fixes target the latest published release and `main`. Upgrade before
-checking whether an issue still reproduces.
+Fixes target the latest release and `main`. Report vulnerabilities via [GitHub private advisories](https://github.com/fdkevin0/XeDeek/security/advisories/new) (never public issues/PRs) with version/SHA, repro, and impact.
 
-## Reporting a Vulnerability
-
-Use [GitHub private vulnerability reporting](https://github.com/fdkevin0/XeDeek/security/advisories/new).
-Do not disclose vulnerabilities in public issues or pull requests.
-
-Include the affected version or commit SHA, reproduction steps, expected and
-actual behavior, and potential impact. Before attaching logs or configs, scrub
-secrets and private state:
-
-- `HF_TOKEN`, API keys, bearer tokens, and `.env` values
-- Local `xedeek.json`, `~/.config/xedeek/{daemon.json,models.json}`, and personal filesystem paths
-- Private prompts, model outputs, and session JSONL logs (`~/.local/state/xedeek/`)
-
-This project is maintained by one person; response times are best effort.
+Scrub before attaching: `HF_TOKEN`/API/bearer tokens/`.env`, `xedeek.json`/`~/.config/xedeek/{daemon,models}.json`/paths, prompts/outputs/`~/.local/state/xedeek/` logs. Best-effort solo maintenance.
