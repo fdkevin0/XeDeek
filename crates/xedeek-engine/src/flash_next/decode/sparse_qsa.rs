@@ -4,8 +4,7 @@ use xedeek_l0::event::ROUTE_SPIN_BUDGET_US;
 use xedeek_l0::PinnedHostBuffer;
 
 use crate::flash_next::kernels::{
-    gqa_usm_sparse_decode_256, qsa_indexer_prep_qk_batched, qsa_indexer_score_topk_batched,
-    QsaIndexerLaunchParams,
+    qsa_indexer_prep_qk_batched, qsa_indexer_score_topk_batched, QsaIndexerLaunchParams,
 };
 use crate::flash_next::model_types::{LayerDeviceWeights, LoadedModel, QsaHostSparseKv};
 use crate::flash_next::prep::budget::MAX_VERIFY_M;
@@ -466,7 +465,7 @@ pub(crate) fn run_in_vram_sparse_qsa(
             ..Default::default()
         },
     )?;
-    xedeek_l0::AttnKernels::new(&model.catalog).gqa_sparse_decode_256(
+    xedeek_l0::AttnKernels::new(&model.catalog).gqa_sparse_decode_256_split(
         list,
         model.ws.q_rot.addr,
         has_gate.then_some(model.ws.attn_gate.addr),
@@ -478,6 +477,7 @@ pub(crate) fn run_in_vram_sparse_qsa(
         model.ws.qsa_indices.addr,
         model.ws.qsa_count.addr,
         sparse_budget as i32,
+        model.ws.gqa_split_scratch.addr,
         model.ws.attn_out.addr,
         m as i32,
         n_heads,
@@ -718,8 +718,7 @@ pub(crate) fn run_host_sparse_qsa_rows(
                 gate_type,
             );
         }
-        gqa_usm_sparse_decode_256(
-            &model.catalog,
+        xedeek_l0::AttnKernels::new(&model.catalog).gqa_usm_sparse_decode_256_split(
             list,
             model.ws.q_rot.offset_bytes(m_dense * q_dim * 2).addr,
             has_gate.then_some(model.ws.attn_gate.offset_bytes(m_dense * q_dim * 2).addr),
@@ -737,11 +736,14 @@ pub(crate) fn run_host_sparse_qsa_rows(
             model.ws.qsa_indices.addr,
             model.ws.qsa_count.addr,
             sparse_budget as i32,
+            model.ws.gqa_split_scratch.addr,
             model.ws.attn_out.offset_bytes(m_dense * q_dim * 2).addr,
             m_sparse as i32,
             n_heads,
             n_kv,
             gate_type,
+            None,
+            &[],
         )?;
         return Ok(());
     }
@@ -828,8 +830,7 @@ pub(crate) fn run_host_sparse_qsa_rows(
         &[],
     )?;
     let d_row_counts = d_scratch.addr + row_slots_bytes as u64;
-    gqa_usm_sparse_decode_256(
-        &model.catalog,
+    xedeek_l0::AttnKernels::new(&model.catalog).gqa_usm_sparse_decode_256_split(
         list,
         model.ws.q_rot.offset_bytes(m_dense * q_dim * 2).addr,
         has_gate.then_some(model.ws.attn_gate.offset_bytes(m_dense * q_dim * 2).addr),
@@ -847,11 +848,14 @@ pub(crate) fn run_host_sparse_qsa_rows(
         d_scratch.addr,
         d_row_counts,
         row_slot_stride as i32,
+        model.ws.gqa_split_scratch.addr,
         model.ws.attn_out.offset_bytes(m_dense * q_dim * 2).addr,
         m_sparse as i32,
         n_heads,
         n_kv,
         gate_type,
+        None,
+        &[],
     )?;
     Ok(())
 }
@@ -945,7 +949,7 @@ pub(crate) fn run_in_vram_sparse_qsa_row_slot(
             ..Default::default()
         },
     )?;
-    xedeek_l0::AttnKernels::new(&model.catalog).gqa_sparse_decode_256(
+    xedeek_l0::AttnKernels::new(&model.catalog).gqa_sparse_decode_256_split(
         list,
         q_rot_addr,
         gate_addr,
@@ -957,6 +961,7 @@ pub(crate) fn run_in_vram_sparse_qsa_row_slot(
         model.ws.qsa_indices.addr,
         model.ws.qsa_count.addr,
         sparse_budget as i32,
+        model.ws.gqa_split_scratch.addr,
         attn_out_addr,
         1,
         n_heads,
@@ -1134,8 +1139,7 @@ pub(crate) fn run_host_sparse_qsa_row_slot(
     // Read directly from slot's host-pinned USM KV (`effective_vram_cap = 0`) so other active slots'
     // VRAM KV pages are never touched or clobbered.
     let list = model.runtime.compute()?;
-    gqa_usm_sparse_decode_256(
-        &model.catalog,
+    xedeek_l0::AttnKernels::new(&model.catalog).gqa_usm_sparse_decode_256_split(
         list,
         q_rot_addr,
         gate_addr,
@@ -1153,11 +1157,14 @@ pub(crate) fn run_host_sparse_qsa_row_slot(
         model.ws.qsa_indices.addr,
         model.ws.qsa_count.addr,
         sparse_budget as i32,
+        model.ws.gqa_split_scratch.addr,
         attn_out_addr,
         1,
         n_heads,
         n_kv,
         gate_type,
+        None,
+        &[],
     )?;
     Ok(())
 }

@@ -120,6 +120,7 @@ fn hot_kernel_indices_are_bijective_and_resolve_parity() {
     }
     mark(HotKernel::MoeRouterStage1SharedGuGateM1);
     mark(HotKernel::MoeRouterStage2Fast256M1);
+    mark(HotKernel::MoeRouterStage2Fast512M1);
     mark(HotKernel::RealPleGateConvAdd);
     mark(HotKernel::QsaIndexerPrepQk);
     mark(HotKernel::QsaIndexerPrepQkBatched);
@@ -147,6 +148,11 @@ fn hot_kernel_indices_are_bijective_and_resolve_parity() {
         mark(HotKernel::Gqa256Prefill { gate_idx });
     }
     mark(HotKernel::Gqa256DecodeSplitS1);
+    mark(HotKernel::Gqa256DecodeSplitS1Sub4);
+    mark(HotKernel::Gqa256SparseDecodeSplitS1);
+    mark(HotKernel::Gqa256SparseDecodeSplitS1Sub4);
+    mark(HotKernel::Gqa256UsmSparseDecodeSplitS1);
+    mark(HotKernel::Gqa256UsmSparseDecodeSplitS1Sub4);
     mark(HotKernel::GdnStateCopy);
     mark(HotKernel::GdnRestoreAndReplay36l);
     for has_qk_norm in [false, true] {

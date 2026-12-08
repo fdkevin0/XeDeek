@@ -349,6 +349,16 @@ sycl::event launch_moe_router_stage2_fast_256_m1(
     float* out_shared_hc_post = nullptr, const int16_t* slot_table_layer = nullptr,
     int32_t* out_hot_slots = nullptr, float* out_hot_wts = nullptr);
 
+// 2-Barrier 16-thread parallel SIMD32 M=1 Top-K + Hot-Pack (WG 0) with concurrent optional
+// shared_gate_w @ x -> out_shared_hc_post (WG 1, 16 threads) for E <= 512 (0 spill).
+sycl::event launch_moe_router_stage2_fast_512_m1(
+    sycl::queue& q, const sycl::half* x, const float* logits_scratch, int32_t* out_ids,
+    float* out_wts, int32_t* out_k_eff, int num_experts, int hidden, int top_k, bool use_sigmoid,
+    bool norm_topk_prob, float route_scale, float moe_top_p = 1.0f, int moe_min_k = 0,
+    const sycl::half* shared_gate_w = nullptr, const float* mlp_hc_post = nullptr,
+    float* out_shared_hc_post = nullptr, const int16_t* slot_table_layer = nullptr,
+    int32_t* out_hot_slots = nullptr, float* out_hot_wts = nullptr);
+
 // ---------------------------------------------------------------------------
 // 11. Real Layer-1 PLE Gate + Norm + Dilated-3 Conv1D + Residual Add on GPU
 //     Eliminates all GPU->CPU copies and scalar CPU loops in run_real_ple_block.

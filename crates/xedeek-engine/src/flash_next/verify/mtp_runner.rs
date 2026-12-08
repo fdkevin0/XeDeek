@@ -11,7 +11,7 @@
 use std::path::Path;
 
 use xedeek_core::ModelConfig;
-use xedeek_cpu_moe::MoeWeightFormat;
+use xedeek_cpu_moe::{CpuExpertBatchGroup, CpuExpertView, MoeWeightFormat};
 use xedeek_l0::AttnGateType;
 
 use crate::dflash2::kernels::moe_build_batch_hot_meta_dev;
@@ -23,14 +23,16 @@ use crate::flash_next::kernels::{
 };
 use crate::flash_next::model_types::{DevSlice, DynamicHcDeviceWeights, LoadedModel};
 use crate::flash_next::moe_packs::{
-    BATCH_ROUTED_KEFF_OFF, BATCH_ROUTED_WTS_OFF, DEV_HOT_META_GROUP_CNT_OFF,
+    RoutedPack, BATCH_ROUTED_KEFF_OFF, BATCH_ROUTED_WTS_OFF, DEV_HOT_META_GROUP_CNT_OFF,
     DEV_HOT_META_GROUP_PAIRS_OFF, DEV_HOT_META_GROUP_SLOTS_OFF, DEV_HOT_META_GROUP_TOKS_OFF,
     DEV_HOT_META_GROUP_WTS_OFF, DEV_HOT_META_TOK_CNT_OFF, DEV_HOT_META_TOK_PAIRS_OFF,
-    GPU_VERIFY_TOPK, MAX_ROUTED_EXPERTS_CAP,
+    GPU_VERIFY_TOPK, MAX_ROUTED_EXPERTS_CAP, SIZEOF_BATCH_ROUTED_PACK,
 };
 use crate::EngineError;
 
-use super::mtp_loader::{load_mtp_hf_dir, MtpDeviceWeights, MtpScratch, MTP_MAX_M};
+use super::mtp_loader::{
+    load_mtp_hf_dir, MtpDeviceWeights, MtpRoutedExperts, MtpScratch, MTP_MAX_M,
+};
 
 /// Maximum autoregressive speculative draft steps per round for native Qwen4 MTP (`M = k + 1 <= 4`).
 pub(crate) const MTP_MAX_DRAFT_K: usize = 3;
@@ -541,7 +543,7 @@ impl Qwen4MtpRunner {
             None,
             &[],
         )?;
-        attn.gqa_decode_256(
+        attn.gqa_decode_256_split(
             list,
             model.ws.q_rot.addr,
             has_gate.then_some(model.ws.attn_gate.addr),
@@ -550,6 +552,7 @@ impl Qwen4MtpRunner {
             self.s.kv.v_pages.device_addr(),
             self.s.kv.v_scales.device_addr(),
             self.s.d_page_table.device_addr(),
+            model.ws.gqa_split_scratch.addr,
             model.ws.attn_out.addr,
             m_i32,
             pos_local as i32,
@@ -557,6 +560,7 @@ impl Qwen4MtpRunner {
             n_heads,
             n_kv,
             gate_type,
+            None,
             None,
             &[],
         )?;
@@ -766,6 +770,272 @@ impl Qwen4MtpRunner {
         }
     }
 
+    fn launch_mtp_shared_expert(
+        &self,
+        model: &mut LoadedModel,
+        m: i32,
+        hidden: i32,
+    ) -> Result<(), EngineError> {
+        if self.w.shared_gu_w.addr == 0 {
+            return Ok(());
+        }
+        let sh_inter = self.cfg.shared_inter.max(128) as i32;
+        let list = model.runtime.compute()?;
+        fused_w4a16_gate_up_silu(
+            &model.catalog,
+            list,
+            model.ws.norm.addr,
+            self.w.shared_gu_w.addr,
+            self.w.shared_gu_s.addr,
+            model.ws.shared_mid.addr,
+            m,
+            sh_inter,
+            hidden,
+        )?;
+        xedeek_l0::W4a16Kernels::new(&model.catalog).w4a16_linear(
+            list,
+            model.ws.shared_mid.addr,
+            self.w.shared_dn_w.addr,
+            self.w.shared_dn_s.addr,
+            model.ws.shared_out.addr,
+            m,
+            hidden,
+            sh_inter,
+            None,
+            None,
+            &[],
+        )?;
+        Ok(())
+    }
+
+    fn run_mtp_moe_cpu_offload(
+        &mut self,
+        model: &mut LoadedModel,
+        m: usize,
+        hidden: i32,
+        inter: i32,
+        top_k: i32,
+        num_e: i32,
+        has_shared: bool,
+        mlp_post: u64,
+    ) -> Result<(), EngineError> {
+        let hidden_u = hidden as usize;
+        let inter_u = inter as usize;
+        let top_k_u = top_k as usize;
+        let act_bytes = m * hidden_u * 2;
+        {
+            let list = model.runtime.compute()?;
+            let ev_route = &model.ev_route;
+            ev_route.reset()?;
+            if m == 1 {
+                moe_router_512_topk(
+                    &model.catalog,
+                    list,
+                    model.ws.norm.addr,
+                    self.w.router_w.addr,
+                    self.w.router_bias.opt_addr(),
+                    model.ws.router_logits.addr,
+                    model.ws.routed_pack.addr,
+                    model
+                        .ws
+                        .routed_pack
+                        .offset_bytes(MAX_ROUTED_EXPERTS_CAP * 4)
+                        .addr,
+                    Some(
+                        model
+                            .ws
+                            .routed_pack
+                            .offset_bytes(MAX_ROUTED_EXPERTS_CAP * 8)
+                            .addr,
+                    ),
+                    num_e,
+                    hidden,
+                    top_k,
+                    self.cfg.router_use_sigmoid,
+                    self.cfg.norm_topk_prob,
+                    self.cfg.route_scale,
+                    1.0,
+                    top_k,
+                    self.w.shared_gate_w.opt_addr(),
+                    Some(mlp_post),
+                    has_shared.then_some(model.ws.shared_hc_post.addr),
+                    1,
+                    false,
+                )?;
+                model.ws.norm.copy_d2h(
+                    &model.workspace_arena,
+                    list,
+                    &mut model.h_x_norm,
+                    0,
+                    act_bytes,
+                    None,
+                    &[],
+                )?;
+                model.ws.routed_pack.copy_d2h(
+                    &model.workspace_arena,
+                    list,
+                    &mut model.h_routed_pack,
+                    0,
+                    std::mem::size_of::<RoutedPack>(),
+                    Some(ev_route),
+                    &[],
+                )?;
+            } else {
+                let pack_addr = self.s.d_batch_routed_pack.device_addr();
+                let wts_addr = pack_addr + BATCH_ROUTED_WTS_OFF as u64;
+                let keff_addr = pack_addr + BATCH_ROUTED_KEFF_OFF as u64;
+                moe_router_512_topk(
+                    &model.catalog,
+                    list,
+                    model.ws.norm.addr,
+                    self.w.router_w.addr,
+                    self.w.router_bias.opt_addr(),
+                    model.ws.router_logits.addr,
+                    pack_addr,
+                    wts_addr,
+                    Some(keff_addr),
+                    num_e,
+                    hidden,
+                    top_k,
+                    self.cfg.router_use_sigmoid,
+                    self.cfg.norm_topk_prob,
+                    self.cfg.route_scale,
+                    1.0,
+                    top_k,
+                    self.w.shared_gate_w.opt_addr(),
+                    Some(mlp_post),
+                    has_shared.then_some(model.ws.shared_hc_post.addr),
+                    m as i32,
+                    false,
+                )?;
+                model.ws.norm.copy_d2h(
+                    &model.workspace_arena,
+                    list,
+                    &mut model.h_x_norm,
+                    0,
+                    act_bytes,
+                    None,
+                    &[],
+                )?;
+                list.copy_d2h(
+                    &mut self.s.h_batch_routed_pack,
+                    &self.s.d_batch_routed_pack,
+                    SIZEOF_BATCH_ROUTED_PACK,
+                    Some(ev_route),
+                    &[],
+                )?;
+            }
+        }
+        // Overlap GPU shared_expert with the host route wait + CPU routed expert evaluation.
+        self.launch_mtp_shared_expert(model, m as i32, hidden)?;
+        model
+            .ev_route
+            .wait_bounded_spin_us(xedeek_l0::event::ROUTE_SPIN_BUDGET_US)?;
+
+        let x_u16: &[u16] = bytemuck::cast_slice(&model.h_x_norm.as_bytes()[..act_bytes]);
+        let y_u16: &mut [u16] =
+            bytemuck::cast_slice_mut(&mut model.h_y_cpu.as_bytes_mut()[..act_bytes]);
+        if m == 1 {
+            let rp: RoutedPack = *bytemuck::from_bytes(
+                &model.h_routed_pack.as_bytes()[..std::mem::size_of::<RoutedPack>()],
+            );
+            let k_eff = (rp.k_eff.max(0) as usize)
+                .min(top_k_u)
+                .min(MAX_ROUTED_EXPERTS_CAP);
+            let mut views: Vec<CpuExpertView<'_>> = Vec::with_capacity(k_eff);
+            let mut wts = Vec::with_capacity(k_eff);
+            for (&eid, &wt) in rp.ids[..k_eff].iter().zip(rp.wts[..k_eff].iter()) {
+                if eid >= 0 && eid < num_e {
+                    views.push(self.w.experts.cpu_view(eid as usize)?);
+                    wts.push(wt);
+                }
+            }
+            if views.is_empty() {
+                y_u16.fill(0);
+            } else {
+                model.cpu_engine.eval_cold_experts_f16(
+                    self.w.gu_fmt,
+                    self.w.dn_fmt,
+                    x_u16,
+                    &views,
+                    &wts,
+                    hidden_u,
+                    inter_u,
+                    y_u16,
+                )?;
+            }
+        } else {
+            let rp = self.s.h_batch_routed_pack.as_bytes();
+            let ids_all: &[i32] = bytemuck::cast_slice(&rp[..BATCH_ROUTED_WTS_OFF]);
+            let wts_all: &[f32] =
+                bytemuck::cast_slice(&rp[BATCH_ROUTED_WTS_OFF..BATCH_ROUTED_KEFF_OFF]);
+            let keff_all: &[i32] =
+                bytemuck::cast_slice(&rp[BATCH_ROUTED_KEFF_OFF..SIZEOF_BATCH_ROUTED_PACK]);
+            let mut group_eids: Vec<usize> = Vec::with_capacity(m * top_k_u);
+            let mut groups: Vec<CpuExpertBatchGroup<'_>> = Vec::with_capacity(m * top_k_u);
+            for (tok, &keff_raw) in keff_all.iter().enumerate().take(m) {
+                let k_eff = (keff_raw.max(0) as usize)
+                    .min(top_k_u)
+                    .min(MAX_ROUTED_EXPERTS_CAP);
+                let base = tok * top_k_u;
+                for k in 0..k_eff {
+                    let eid = ids_all[base + k];
+                    if eid < 0 || eid >= num_e {
+                        continue;
+                    }
+                    let eu = eid as usize;
+                    let wt = wts_all[base + k];
+                    if let Some(pos) = group_eids.iter().position(|&e| e == eu) {
+                        let g = &mut groups[pos];
+                        if g.num_tokens < 8 {
+                            g.token_indices[g.num_tokens] = tok;
+                            g.route_weights[g.num_tokens] = wt;
+                            g.num_tokens += 1;
+                        }
+                    } else {
+                        let mut token_indices = [0usize; 8];
+                        let mut route_weights = [0.0f32; 8];
+                        token_indices[0] = tok;
+                        route_weights[0] = wt;
+                        group_eids.push(eu);
+                        groups.push(CpuExpertBatchGroup {
+                            expert: self.w.experts.cpu_view(eu)?,
+                            num_tokens: 1,
+                            token_indices,
+                            route_weights,
+                        });
+                    }
+                }
+            }
+            if groups.is_empty() {
+                y_u16.fill(0);
+            } else {
+                model.cpu_engine.eval_cold_experts_batch_f16(
+                    self.w.gu_fmt,
+                    self.w.dn_fmt,
+                    x_u16,
+                    m,
+                    &groups,
+                    hidden_u,
+                    inter_u,
+                    y_u16,
+                )?;
+            }
+        }
+
+        let list = model.runtime.compute()?;
+        model.ws.moe_out.copy_h2d(
+            &mut model.workspace_arena,
+            list,
+            &model.h_y_cpu,
+            0,
+            act_bytes,
+            None,
+            &[],
+        )?;
+        Ok(())
+    }
+
     fn run_mtp_moe(&mut self, model: &mut LoadedModel, m: usize) -> Result<(), EngineError> {
         let hidden = self.cfg.hidden_size as i32;
         let inter = self.cfg.moe_intermediate_size as i32;
@@ -774,87 +1044,89 @@ impl Qwen4MtpRunner {
         let has_shared = self.w.shared_gu_w.addr != 0;
         let has_sh_gate = self.w.shared_gate_w.addr != 0;
         let mlp_post = model.ws.hc_post.addr;
-        let list = model.runtime.compute()?;
 
-        if m == 1 {
-            let hot_slots = model.ws.hot_pack.addr;
-            let hot_wts = model
-                .ws
-                .hot_pack
-                .offset_bytes(MAX_ROUTED_EXPERTS_CAP * 4)
-                .addr;
-            moe_router_512_topk_with_hot_pack(
-                &model.catalog,
-                list,
-                model.ws.norm.addr,
-                self.w.router_w.addr,
-                self.w.router_bias.opt_addr(),
-                model.ws.router_logits.addr,
-                model.ws.routed_pack.addr,
-                model
+        if let MtpRoutedExperts::GpuResident {
+            hot_gu_qw,
+            hot_gu_sc,
+            hot_dn_qw,
+            hot_dn_sc,
+            d_slot_table,
+        } = self.w.experts
+        {
+            if m == 1 {
+                let hot_slots = model.ws.hot_pack.addr;
+                let hot_wts = model
                     .ws
-                    .routed_pack
+                    .hot_pack
                     .offset_bytes(MAX_ROUTED_EXPERTS_CAP * 4)
-                    .addr,
-                Some(
-                    model
-                        .ws
-                        .routed_pack
-                        .offset_bytes(MAX_ROUTED_EXPERTS_CAP * 8)
-                        .addr,
-                ),
-                num_e,
-                hidden,
-                top_k,
-                self.cfg.router_use_sigmoid,
-                self.cfg.norm_topk_prob,
-                self.cfg.route_scale,
-                1.0,
-                top_k,
-                self.w.shared_gate_w.opt_addr(),
-                Some(mlp_post),
-                has_shared.then_some(model.ws.shared_hc_post.addr),
-                1,
-                false,
-                Some(self.w.d_slot_table.addr),
-                Some(hot_slots),
-                Some(hot_wts),
-                None,
-            )?;
-            if has_shared {
-                let sh_inter = self.cfg.shared_inter.max(128) as i32;
-                fused_w4a16_gate_up_silu(
-                    &model.catalog,
-                    list,
-                    model.ws.norm.addr,
-                    self.w.shared_gu_w.addr,
-                    self.w.shared_gu_s.addr,
-                    model.ws.shared_mid.addr,
-                    1,
-                    sh_inter,
-                    hidden,
-                )?;
-                xedeek_l0::W4a16Kernels::new(&model.catalog).w4a16_linear(
-                    list,
-                    model.ws.shared_mid.addr,
-                    self.w.shared_dn_w.addr,
-                    self.w.shared_dn_s.addr,
-                    model.ws.shared_out.addr,
-                    1,
-                    hidden,
-                    sh_inter,
-                    None,
-                    None,
-                    &[],
-                )?;
-            }
-            match self.w.gu_fmt {
-                MoeWeightFormat::W3A16G64 => xedeek_l0::MoeKernels::new(&model.catalog)
-                    .moe_w3a16_gate_up_swiglu(
+                    .addr;
+                {
+                    let list = model.runtime.compute()?;
+                    moe_router_512_topk_with_hot_pack(
+                        &model.catalog,
                         list,
                         model.ws.norm.addr,
-                        self.w.hot_gu_qw.addr,
-                        self.w.hot_gu_sc.addr,
+                        self.w.router_w.addr,
+                        self.w.router_bias.opt_addr(),
+                        model.ws.router_logits.addr,
+                        model.ws.routed_pack.addr,
+                        model
+                            .ws
+                            .routed_pack
+                            .offset_bytes(MAX_ROUTED_EXPERTS_CAP * 4)
+                            .addr,
+                        Some(
+                            model
+                                .ws
+                                .routed_pack
+                                .offset_bytes(MAX_ROUTED_EXPERTS_CAP * 8)
+                                .addr,
+                        ),
+                        num_e,
+                        hidden,
+                        top_k,
+                        self.cfg.router_use_sigmoid,
+                        self.cfg.norm_topk_prob,
+                        self.cfg.route_scale,
+                        1.0,
+                        top_k,
+                        self.w.shared_gate_w.opt_addr(),
+                        Some(mlp_post),
+                        has_shared.then_some(model.ws.shared_hc_post.addr),
+                        1,
+                        false,
+                        Some(d_slot_table.addr),
+                        Some(hot_slots),
+                        Some(hot_wts),
+                        None,
+                    )?;
+                }
+                self.launch_mtp_shared_expert(model, 1, hidden)?;
+                let list = model.runtime.compute()?;
+                match self.w.gu_fmt {
+                    MoeWeightFormat::W3A16G64 => xedeek_l0::MoeKernels::new(&model.catalog)
+                        .moe_w3a16_gate_up_swiglu(
+                            list,
+                            model.ws.norm.addr,
+                            hot_gu_qw.addr,
+                            hot_gu_sc.addr,
+                            hot_slots,
+                            model.ws.moe_mid.addr,
+                            top_k,
+                            inter,
+                            hidden,
+                            self.cfg.swiglu_gate_cap,
+                            self.cfg.swiglu_up_cap,
+                            0,
+                            None,
+                            &[],
+                        )?,
+                    MoeWeightFormat::W4A16G128 => moe_w4a16_gate_up_swiglu(
+                        &model.catalog,
+                        list,
+                        model.ws.norm.addr,
+                        hot_gu_qw.addr,
+                        hot_gu_sc.addr,
                         hot_slots,
                         model.ws.moe_mid.addr,
                         top_k,
@@ -863,47 +1135,15 @@ impl Qwen4MtpRunner {
                         self.cfg.swiglu_gate_cap,
                         self.cfg.swiglu_up_cap,
                         0,
-                        None,
-                        &[],
                     )?,
-                MoeWeightFormat::W4A16G128 => moe_w4a16_gate_up_swiglu(
-                    &model.catalog,
-                    list,
-                    model.ws.norm.addr,
-                    self.w.hot_gu_qw.addr,
-                    self.w.hot_gu_sc.addr,
-                    hot_slots,
-                    model.ws.moe_mid.addr,
-                    top_k,
-                    inter,
-                    hidden,
-                    self.cfg.swiglu_gate_cap,
-                    self.cfg.swiglu_up_cap,
-                    0,
-                )?,
-            }
-            match self.w.dn_fmt {
-                MoeWeightFormat::W3A16G64 => moe_w3a16_down_accum(
-                    &model.catalog,
-                    list,
-                    model.ws.moe_mid.addr,
-                    self.w.hot_dn_qw.addr,
-                    self.w.hot_dn_sc.addr,
-                    hot_slots,
-                    hot_wts,
-                    model.ws.moe_out.addr,
-                    top_k,
-                    hidden,
-                    inter,
-                    None,
-                    0,
-                )?,
-                MoeWeightFormat::W4A16G128 => xedeek_l0::MoeKernels::new(&model.catalog)
-                    .moe_w4a16_down_accum(
+                }
+                match self.w.dn_fmt {
+                    MoeWeightFormat::W3A16G64 => moe_w3a16_down_accum(
+                        &model.catalog,
                         list,
                         model.ws.moe_mid.addr,
-                        self.w.hot_dn_qw.addr,
-                        self.w.hot_dn_sc.addr,
+                        hot_dn_qw.addr,
+                        hot_dn_sc.addr,
                         hot_slots,
                         hot_wts,
                         model.ws.moe_out.addr,
@@ -912,120 +1152,119 @@ impl Qwen4MtpRunner {
                         inter,
                         None,
                         0,
-                        None,
-                        &[],
                     )?,
-            }
-        } else {
-            let pack_addr = self.s.d_batch_routed_pack.device_addr();
-            let wts_addr = pack_addr + BATCH_ROUTED_WTS_OFF as u64;
-            let keff_addr = pack_addr + BATCH_ROUTED_KEFF_OFF as u64;
-            moe_router_512_topk(
-                &model.catalog,
-                list,
-                model.ws.norm.addr,
-                self.w.router_w.addr,
-                self.w.router_bias.opt_addr(),
-                model.ws.router_logits.addr,
-                pack_addr,
-                wts_addr,
-                Some(keff_addr),
-                num_e,
-                hidden,
-                top_k,
-                self.cfg.router_use_sigmoid,
-                self.cfg.norm_topk_prob,
-                self.cfg.route_scale,
-                1.0,
-                top_k,
-                self.w.shared_gate_w.opt_addr(),
-                Some(mlp_post),
-                has_shared.then_some(model.ws.shared_hc_post.addr),
-                m as i32,
-                false,
-            )?;
-            if has_shared {
-                let sh_inter = self.cfg.shared_inter.max(128) as i32;
-                fused_w4a16_gate_up_silu(
+                    MoeWeightFormat::W4A16G128 => xedeek_l0::MoeKernels::new(&model.catalog)
+                        .moe_w4a16_down_accum(
+                            list,
+                            model.ws.moe_mid.addr,
+                            hot_dn_qw.addr,
+                            hot_dn_sc.addr,
+                            hot_slots,
+                            hot_wts,
+                            model.ws.moe_out.addr,
+                            top_k,
+                            hidden,
+                            inter,
+                            None,
+                            0,
+                            None,
+                            &[],
+                        )?,
+                }
+            } else {
+                let pack_addr = self.s.d_batch_routed_pack.device_addr();
+                let wts_addr = pack_addr + BATCH_ROUTED_WTS_OFF as u64;
+                let keff_addr = pack_addr + BATCH_ROUTED_KEFF_OFF as u64;
+                {
+                    let list = model.runtime.compute()?;
+                    moe_router_512_topk(
+                        &model.catalog,
+                        list,
+                        model.ws.norm.addr,
+                        self.w.router_w.addr,
+                        self.w.router_bias.opt_addr(),
+                        model.ws.router_logits.addr,
+                        pack_addr,
+                        wts_addr,
+                        Some(keff_addr),
+                        num_e,
+                        hidden,
+                        top_k,
+                        self.cfg.router_use_sigmoid,
+                        self.cfg.norm_topk_prob,
+                        self.cfg.route_scale,
+                        1.0,
+                        top_k,
+                        self.w.shared_gate_w.opt_addr(),
+                        Some(mlp_post),
+                        has_shared.then_some(model.ws.shared_hc_post.addr),
+                        m as i32,
+                        false,
+                    )?;
+                }
+                self.launch_mtp_shared_expert(model, m as i32, hidden)?;
+                let dm = self.s.d_batch_meta.device_addr();
+                let n_grp = (m as i32) * top_k;
+                let list = model.runtime.compute()?;
+                moe_build_batch_hot_meta_dev(
                     &model.catalog,
                     list,
-                    model.ws.norm.addr,
-                    self.w.shared_gu_w.addr,
-                    self.w.shared_gu_s.addr,
-                    model.ws.shared_mid.addr,
+                    pack_addr,
+                    wts_addr,
+                    Some(keff_addr),
+                    d_slot_table.addr,
+                    dm,
                     m as i32,
-                    sh_inter,
-                    hidden,
+                    top_k,
                 )?;
-                xedeek_l0::W4a16Kernels::new(&model.catalog).w4a16_linear(
+                moe_gate_up_swiglu_grouped(
+                    &model.catalog,
                     list,
-                    model.ws.shared_mid.addr,
-                    self.w.shared_dn_w.addr,
-                    self.w.shared_dn_s.addr,
-                    model.ws.shared_out.addr,
-                    m as i32,
+                    self.w.gu_fmt == MoeWeightFormat::W3A16G64,
+                    model.ws.norm.addr,
+                    hot_gu_qw.addr,
+                    hot_gu_sc.addr,
+                    dm + DEV_HOT_META_GROUP_SLOTS_OFF as u64,
+                    dm + DEV_HOT_META_GROUP_CNT_OFF as u64,
+                    dm + DEV_HOT_META_GROUP_TOKS_OFF as u64,
+                    dm + DEV_HOT_META_GROUP_PAIRS_OFF as u64,
+                    model.ws.moe_mid.addr,
+                    n_grp,
+                    inter,
                     hidden,
-                    sh_inter,
+                    self.cfg.swiglu_gate_cap,
+                    self.cfg.swiglu_up_cap,
+                )?;
+                moe_down_grouped_accum(
+                    &model.catalog,
+                    list,
+                    self.w.dn_fmt == MoeWeightFormat::W3A16G64,
+                    model.ws.moe_mid.addr,
+                    hot_dn_qw.addr,
+                    hot_dn_sc.addr,
+                    dm + DEV_HOT_META_GROUP_SLOTS_OFF as u64,
+                    dm + DEV_HOT_META_GROUP_CNT_OFF as u64,
+                    dm + DEV_HOT_META_GROUP_PAIRS_OFF as u64,
+                    dm + DEV_HOT_META_GROUP_WTS_OFF as u64,
+                    dm + DEV_HOT_META_TOK_CNT_OFF as u64,
+                    dm + DEV_HOT_META_TOK_PAIRS_OFF as u64,
+                    model.ws.moe_pair_out.addr,
+                    model.ws.moe_out.addr,
+                    m as i32,
+                    top_k,
+                    n_grp,
+                    hidden,
+                    inter,
                     None,
-                    None,
-                    &[],
                 )?;
             }
-            let dm = self.s.d_batch_meta.device_addr();
-            let n_grp = (m as i32) * top_k;
-            moe_build_batch_hot_meta_dev(
-                &model.catalog,
-                list,
-                pack_addr,
-                wts_addr,
-                Some(keff_addr),
-                self.w.d_slot_table.addr,
-                dm,
-                m as i32,
-                top_k,
-            )?;
-            moe_gate_up_swiglu_grouped(
-                &model.catalog,
-                list,
-                self.w.gu_fmt == MoeWeightFormat::W3A16G64,
-                model.ws.norm.addr,
-                self.w.hot_gu_qw.addr,
-                self.w.hot_gu_sc.addr,
-                dm + DEV_HOT_META_GROUP_SLOTS_OFF as u64,
-                dm + DEV_HOT_META_GROUP_CNT_OFF as u64,
-                dm + DEV_HOT_META_GROUP_TOKS_OFF as u64,
-                dm + DEV_HOT_META_GROUP_PAIRS_OFF as u64,
-                model.ws.moe_mid.addr,
-                n_grp,
-                inter,
-                hidden,
-                self.cfg.swiglu_gate_cap,
-                self.cfg.swiglu_up_cap,
-            )?;
-            moe_down_grouped_accum(
-                &model.catalog,
-                list,
-                self.w.dn_fmt == MoeWeightFormat::W3A16G64,
-                model.ws.moe_mid.addr,
-                self.w.hot_dn_qw.addr,
-                self.w.hot_dn_sc.addr,
-                dm + DEV_HOT_META_GROUP_SLOTS_OFF as u64,
-                dm + DEV_HOT_META_GROUP_CNT_OFF as u64,
-                dm + DEV_HOT_META_GROUP_PAIRS_OFF as u64,
-                dm + DEV_HOT_META_GROUP_WTS_OFF as u64,
-                dm + DEV_HOT_META_TOK_CNT_OFF as u64,
-                dm + DEV_HOT_META_TOK_PAIRS_OFF as u64,
-                model.ws.moe_pair_out.addr,
-                model.ws.moe_out.addr,
-                m as i32,
-                top_k,
-                n_grp,
-                hidden,
-                inter,
-                None,
+        } else {
+            self.run_mtp_moe_cpu_offload(
+                model, m, hidden, inter, top_k, num_e, has_shared, mlp_post,
             )?;
         }
 
+        let list = model.runtime.compute()?;
         let sh_post = has_shared.then_some(if has_sh_gate {
             model.ws.shared_hc_post.addr
         } else {

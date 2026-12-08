@@ -7150,3 +7150,628 @@ fn live_a770_mla_router_m1_parity() {
     );
     rt.enter_idle().expect("idle");
 }
+
+fn check_gqa_sparse_split_case(
+    rt: &mut L0Runtime,
+    catalog: &KernelCatalog,
+    m: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    counts: &[i32],
+    contig4: bool,
+    gate_type: xedeek_l0::AttnGateType,
+) -> (f64, f32, f64, f32) {
+    let ctx = rt.context().clone();
+    let q_dim = n_heads * 256;
+    let max_pages = 64usize;
+    let row_slot_stride = 2048usize;
+    let page_data_b = n_kv_heads * 64 * 256;
+    let page_scale_b = n_kv_heads * 64 * 2;
+    let vram_cap_tokens = 2048i32;
+
+    let mut arena = DeviceArena::for_device(&ctx);
+    let d_k = arena.reserve(max_pages * page_data_b).unwrap();
+    let d_v = arena.reserve(max_pages * page_data_b).unwrap();
+    let d_ks = arena.reserve(max_pages * page_scale_b).unwrap();
+    let d_vs = arena.reserve(max_pages * page_scale_b).unwrap();
+    let d_pt = arena.reserve(max_pages * 4).unwrap();
+    let d_q = arena.reserve(m * q_dim * 2).unwrap();
+    let d_gate = arena.reserve(m * q_dim * 2).unwrap();
+    let d_slots = arena.reserve(m * row_slot_stride * 4).unwrap();
+    let d_counts = arena.reserve(64).unwrap();
+    let scratch_b = xedeek_l0::AttnKernels::gqa_decode_256_split_scratch_bytes(m, n_heads);
+    let d_scratch = arena.reserve(scratch_b).unwrap();
+    let d_out_ref = arena.reserve(m * q_dim * 2).unwrap();
+    let d_out_split = arena.reserve(m * q_dim * 2).unwrap();
+    let d_out_usm_ref = arena.reserve(m * q_dim * 2).unwrap();
+    let d_out_usm_split = arena.reserve(m * q_dim * 2).unwrap();
+    arena.materialize(&ctx).unwrap();
+
+    let mut stage = PinnedHostBuffer::alloc_aligned(&ctx, max_pages * page_data_b + 65536).unwrap();
+
+    let pt: Vec<i32> = (0..max_pages)
+        .map(|i| ((i * 17 + 3) % max_pages) as i32)
+        .collect();
+    let k_bytes: Vec<u8> = (0..max_pages * page_data_b)
+        .map(|i| (((i * 37 + 11) % 241) as i32 - 120) as i8 as u8)
+        .collect();
+    let v_bytes: Vec<u8> = (0..max_pages * page_data_b)
+        .map(|i| (((i * 29 + 7) % 241) as i32 - 120) as i8 as u8)
+        .collect();
+    let ks_f16: Vec<f16> = (0..max_pages * n_kv_heads * 64)
+        .map(|i| f16::from_f32(0.02 + ((i % 19) as f32) * 0.005))
+        .collect();
+    let vs_f16: Vec<f16> = (0..max_pages * n_kv_heads * 64)
+        .map(|i| f16::from_f32(0.015 + ((i % 23) as f32) * 0.004))
+        .collect();
+    let q_f16: Vec<f16> = (0..m * q_dim)
+        .map(|i| f16::from_f32((((i * 17) % 41) as f32 - 20.0) * 0.05))
+        .collect();
+    let g_f16: Vec<f16> = (0..m * q_dim)
+        .map(|i| f16::from_f32((((i * 13) % 31) as f32 - 15.0) * 0.1))
+        .collect();
+
+    let mut slots = vec![0i32; m * row_slot_stride];
+    for (r, &cnt) in counts.iter().enumerate() {
+        for j in 0..(cnt as usize) {
+            slots[r * row_slot_stride + j] = if contig4 {
+                let blk = (j / 4) * 2 + (r & 1);
+                ((blk * 4 + (j % 4)) % (max_pages * 64)) as i32
+            } else {
+                ((100 + r * 73 + j * 7) % (max_pages * 64)) as i32
+            };
+        }
+    }
+    let mut cnt_buf = vec![0i32; 16];
+    cnt_buf[..m].copy_from_slice(counts);
+
+    upload_h2d_arena(rt, &mut arena, d_k, &mut stage, &k_bytes);
+    upload_h2d_arena(rt, &mut arena, d_v, &mut stage, &v_bytes);
+    upload_h2d_arena(
+        rt,
+        &mut arena,
+        d_ks,
+        &mut stage,
+        &f16_slice_to_bytes(&ks_f16),
+    );
+    upload_h2d_arena(
+        rt,
+        &mut arena,
+        d_vs,
+        &mut stage,
+        &f16_slice_to_bytes(&vs_f16),
+    );
+    upload_h2d_arena(rt, &mut arena, d_pt, &mut stage, &i32_slice_to_bytes(&pt));
+    upload_h2d_arena(rt, &mut arena, d_q, &mut stage, &f16_slice_to_bytes(&q_f16));
+    upload_h2d_arena(
+        rt,
+        &mut arena,
+        d_gate,
+        &mut stage,
+        &f16_slice_to_bytes(&g_f16),
+    );
+    upload_h2d_arena(
+        rt,
+        &mut arena,
+        d_slots,
+        &mut stage,
+        &i32_slice_to_bytes(&slots),
+    );
+    upload_h2d_arena(
+        rt,
+        &mut arena,
+        d_counts,
+        &mut stage,
+        &i32_slice_to_bytes(&cnt_buf),
+    );
+
+    // Host USM buffers for dual-source sparse decode test
+    let mut h_k = PinnedHostBuffer::alloc_aligned(&ctx, max_pages * page_data_b).unwrap();
+    let mut h_v = PinnedHostBuffer::alloc_aligned(&ctx, max_pages * page_data_b).unwrap();
+    let mut h_ks = PinnedHostBuffer::alloc_aligned(&ctx, max_pages * page_scale_b).unwrap();
+    let mut h_vs = PinnedHostBuffer::alloc_aligned(&ctx, max_pages * page_scale_b).unwrap();
+    let mut h_pt = PinnedHostBuffer::alloc_aligned(&ctx, max_pages * 4).unwrap();
+    h_k.write_bytes(&k_bytes).unwrap();
+    h_v.write_bytes(&v_bytes).unwrap();
+    h_ks.write_bytes(&f16_slice_to_bytes(&ks_f16)).unwrap();
+    h_vs.write_bytes(&f16_slice_to_bytes(&vs_f16)).unwrap();
+    h_pt.write_bytes(&i32_slice_to_bytes(&pt)).unwrap();
+
+    let attn = xedeek_l0::AttnKernels::new(catalog);
+    let gate_opt =
+        (gate_type != xedeek_l0::AttnGateType::None).then_some(arena.device_addr(d_gate).unwrap());
+    let sink = rt.compute().unwrap();
+    attn.gqa_sparse_decode_256(
+        sink,
+        arena.device_addr(d_q).unwrap(),
+        gate_opt,
+        arena.device_addr(d_k).unwrap(),
+        arena.device_addr(d_ks).unwrap(),
+        arena.device_addr(d_v).unwrap(),
+        arena.device_addr(d_vs).unwrap(),
+        arena.device_addr(d_pt).unwrap(),
+        arena.device_addr(d_slots).unwrap(),
+        arena.device_addr(d_counts).unwrap(),
+        row_slot_stride as i32,
+        arena.device_addr(d_out_ref).unwrap(),
+        m as i32,
+        n_heads as i32,
+        n_kv_heads as i32,
+        gate_type,
+        None,
+        &[],
+    )
+    .unwrap();
+    attn.gqa_sparse_decode_256_split(
+        sink,
+        arena.device_addr(d_q).unwrap(),
+        gate_opt,
+        arena.device_addr(d_k).unwrap(),
+        arena.device_addr(d_ks).unwrap(),
+        arena.device_addr(d_v).unwrap(),
+        arena.device_addr(d_vs).unwrap(),
+        arena.device_addr(d_pt).unwrap(),
+        arena.device_addr(d_slots).unwrap(),
+        arena.device_addr(d_counts).unwrap(),
+        row_slot_stride as i32,
+        arena.device_addr(d_scratch).unwrap(),
+        arena.device_addr(d_out_split).unwrap(),
+        m as i32,
+        n_heads as i32,
+        n_kv_heads as i32,
+        gate_type,
+        None,
+        &[],
+    )
+    .unwrap();
+    attn.gqa_usm_sparse_decode_256(
+        sink,
+        arena.device_addr(d_q).unwrap(),
+        gate_opt,
+        arena.device_addr(d_k).unwrap(),
+        arena.device_addr(d_ks).unwrap(),
+        arena.device_addr(d_v).unwrap(),
+        arena.device_addr(d_vs).unwrap(),
+        arena.device_addr(d_pt).unwrap(),
+        vram_cap_tokens,
+        h_k.as_bytes().as_ptr() as u64,
+        h_ks.as_bytes().as_ptr() as u64,
+        h_v.as_bytes().as_ptr() as u64,
+        h_vs.as_bytes().as_ptr() as u64,
+        h_pt.as_bytes().as_ptr() as u64,
+        arena.device_addr(d_slots).unwrap(),
+        arena.device_addr(d_counts).unwrap(),
+        row_slot_stride as i32,
+        arena.device_addr(d_out_usm_ref).unwrap(),
+        m as i32,
+        n_heads as i32,
+        n_kv_heads as i32,
+        gate_type,
+        None,
+        &[],
+    )
+    .unwrap();
+    attn.gqa_usm_sparse_decode_256_split(
+        sink,
+        arena.device_addr(d_q).unwrap(),
+        gate_opt,
+        arena.device_addr(d_k).unwrap(),
+        arena.device_addr(d_ks).unwrap(),
+        arena.device_addr(d_v).unwrap(),
+        arena.device_addr(d_vs).unwrap(),
+        arena.device_addr(d_pt).unwrap(),
+        vram_cap_tokens,
+        h_k.as_bytes().as_ptr() as u64,
+        h_ks.as_bytes().as_ptr() as u64,
+        h_v.as_bytes().as_ptr() as u64,
+        h_vs.as_bytes().as_ptr() as u64,
+        h_pt.as_bytes().as_ptr() as u64,
+        arena.device_addr(d_slots).unwrap(),
+        arena.device_addr(d_counts).unwrap(),
+        row_slot_stride as i32,
+        arena.device_addr(d_scratch).unwrap(),
+        arena.device_addr(d_out_usm_split).unwrap(),
+        m as i32,
+        n_heads as i32,
+        n_kv_heads as i32,
+        gate_type,
+        None,
+        &[],
+    )
+    .unwrap();
+    sink.synchronize().unwrap();
+
+    let ref_v = f16_bytes_to_f32_vec(&download_d2h_arena(
+        rt,
+        &arena,
+        d_out_ref,
+        &mut stage,
+        m * q_dim * 2,
+    ));
+    let spl_v = f16_bytes_to_f32_vec(&download_d2h_arena(
+        rt,
+        &arena,
+        d_out_split,
+        &mut stage,
+        m * q_dim * 2,
+    ));
+    let uref_v = f16_bytes_to_f32_vec(&download_d2h_arena(
+        rt,
+        &arena,
+        d_out_usm_ref,
+        &mut stage,
+        m * q_dim * 2,
+    ));
+    let uspl_v = f16_bytes_to_f32_vec(&download_d2h_arena(
+        rt,
+        &arena,
+        d_out_usm_split,
+        &mut stage,
+        m * q_dim * 2,
+    ));
+    (
+        cosine_sim_f32(&ref_v, &spl_v),
+        max_abs_err_f32(&ref_v, &spl_v),
+        cosine_sim_f32(&uref_v, &uspl_v),
+        max_abs_err_f32(&uref_v, &uspl_v),
+    )
+}
+
+#[test]
+#[ignore = "requires live Intel Arc A770 GPU"]
+fn live_a770_gqa_sparse_split_parity() {
+    let ctx = L0Context::new().expect("L0Context::new");
+    let catalog = KernelCatalog::load_from_dir(&ctx, kernels_dir()).expect("KernelCatalog");
+    let mut rt = L0Runtime::new(ctx);
+
+    let (c1, e1, uc1, ue1) = check_gqa_sparse_split_case(
+        &mut rt,
+        &catalog,
+        2,
+        16,
+        2,
+        &[2045, 2048],
+        true,
+        xedeek_l0::AttnGateType::Sigmoid,
+    );
+    eprintln!("sparse_split 16Q/2KV M=2 contig4: vram=(cos={c1:.8}, err={e1:.4e}) usm=(cos={uc1:.8}, err={ue1:.4e})");
+    assert!(c1 >= 0.999999 && e1 <= 1e-3 && uc1 >= 0.999999 && ue1 <= 1e-3);
+
+    let (c2, e2, uc2, ue2) = check_gqa_sparse_split_case(
+        &mut rt,
+        &catalog,
+        2,
+        24,
+        2,
+        &[2043, 2048],
+        true,
+        xedeek_l0::AttnGateType::Swish,
+    );
+    eprintln!("sparse_split 24Q/2KV M=2 contig4: vram=(cos={c2:.8}, err={e2:.4e}) usm=(cos={uc2:.8}, err={ue2:.4e})");
+    assert!(c2 >= 0.999999 && e2 <= 1e-3 && uc2 >= 0.999999 && ue2 <= 1e-3);
+
+    let (c3, e3, uc3, ue3) = check_gqa_sparse_split_case(
+        &mut rt,
+        &catalog,
+        2,
+        24,
+        2,
+        &[2041, 2047],
+        false,
+        xedeek_l0::AttnGateType::None,
+    );
+    eprintln!("sparse_split 24Q/2KV M=2 scattered: vram=(cos={c3:.8}, err={e3:.4e}) usm=(cos={uc3:.8}, err={ue3:.4e})");
+    assert!(c3 >= 0.999999 && e3 <= 1e-3 && uc3 >= 0.999999 && ue3 <= 1e-3);
+
+    rt.enter_idle().expect("idle");
+}
+
+#[test]
+#[ignore = "requires live Intel Arc A770 GPU"]
+fn live_a770_router_m1_512_and_m2_meta_parity() {
+    use xedeek_l0::{ComputeSink, GroupCount, GroupSize, HotKernel, KernelUnit, LaunchArgs};
+
+    let ctx = L0Context::new().expect("L0Context::new");
+    let catalog = KernelCatalog::load_from_dir(&ctx, kernels_dir()).expect("KernelCatalog");
+    let mut rt = L0Runtime::new(ctx.clone());
+
+    let k_s2_base = catalog
+        .hot_or_find(
+            Some(HotKernel::MoeRouter512TopkStage2 { m_idx: 0 }),
+            KernelUnit::HcQsaPle,
+            |k| {
+                k.execution_env().simd_size == 1
+                    && k.name().contains("launch_moe_router_512_topk_implILi1EE")
+                    && k.name().ends_with("nd_itemILi1EEEE0_")
+            },
+        )
+        .expect("base s2");
+    let k_s2_512 = catalog
+        .hot_or_find_esimd(
+            Some(HotKernel::MoeRouterStage2Fast512M1),
+            KernelUnit::HcQsaPle,
+            || "launch_moe_router_stage2_fast_512_m1ERN".to_owned(),
+        )
+        .expect("fast 512 s2");
+    let k_s2_m2 = catalog
+        .hot_or_find_esimd(None, KernelUnit::HcQsaPle, || {
+            "launch_moe_router_512_topk_m2_stage2_metaERN".to_owned()
+        })
+        .expect("m2 stage2 meta");
+
+    let num_experts = 512usize;
+    let hidden = 2560usize;
+    let top_k = 10usize;
+    let mut arena = DeviceArena::for_device(&ctx);
+    let d_x = arena.reserve(2 * hidden * 2).unwrap();
+    let d_logits = arena.reserve(2 * num_experts * 4).unwrap();
+    let d_sh_w = arena.reserve(hidden * 2).unwrap();
+    let d_mlp_post = arena.reserve(2 * 4 * 4).unwrap();
+    let d_slot_tbl = arena.reserve(num_experts * 2).unwrap();
+    let d_ids_ref = arena.reserve(2 * top_k * 4).unwrap();
+    let d_wts_ref = arena.reserve(2 * top_k * 4).unwrap();
+    let d_keff_ref = arena.reserve(8).unwrap();
+    let d_sh_ref = arena.reserve(2 * 4 * 4).unwrap();
+    let d_hs_ref = arena.reserve(top_k * 4).unwrap();
+    let d_hw_ref = arena.reserve(top_k * 4).unwrap();
+    let d_ids_new = arena.reserve(2 * top_k * 4).unwrap();
+    let d_wts_new = arena.reserve(2 * top_k * 4).unwrap();
+    let d_keff_new = arena.reserve(8).unwrap();
+    let d_sh_new = arena.reserve(2 * 4 * 4).unwrap();
+    let d_hs_new = arena.reserve(top_k * 4).unwrap();
+    let d_hw_new = arena.reserve(top_k * 4).unwrap();
+    let d_meta = arena.reserve(4096).unwrap();
+    arena.materialize(&ctx).unwrap();
+    let mut stage = PinnedHostBuffer::alloc_aligned(&ctx, 65536).unwrap();
+
+    let h_x: Vec<f16> = (0..2 * hidden).map(|i| det_f16(100 + i, 0.25)).collect();
+    let h_logits: Vec<f32> = (0..2 * num_experts)
+        .map(|i| det_f32(500 + i, 2.5))
+        .collect();
+    let h_sh_w: Vec<f16> = (0..hidden).map(|i| det_f16(900 + i, 0.1)).collect();
+    let h_mlp_post: Vec<f32> = vec![0.4, 0.6, 0.8, 1.1, 0.3, 0.7, 0.9, 1.2];
+    let h_slot_tbl: Vec<i16> = (0..num_experts)
+        .map(|i| if i % 4 == 0 { (i / 4) as i16 } else { -1 })
+        .collect();
+    let h_slot_bytes: Vec<u8> = h_slot_tbl.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+    upload_h2d_arena(
+        &mut rt,
+        &mut arena,
+        d_x,
+        &mut stage,
+        &f16_slice_to_bytes(&h_x),
+    );
+    upload_h2d_arena(
+        &mut rt,
+        &mut arena,
+        d_logits,
+        &mut stage,
+        &f32_slice_to_bytes(&h_logits),
+    );
+    upload_h2d_arena(
+        &mut rt,
+        &mut arena,
+        d_sh_w,
+        &mut stage,
+        &f16_slice_to_bytes(&h_sh_w),
+    );
+    upload_h2d_arena(
+        &mut rt,
+        &mut arena,
+        d_mlp_post,
+        &mut stage,
+        &f32_slice_to_bytes(&h_mlp_post),
+    );
+    upload_h2d_arena(&mut rt, &mut arena, d_slot_tbl, &mut stage, &h_slot_bytes);
+
+    for use_sigmoid in [false, true] {
+        let sink = rt.compute().unwrap();
+        // 1. M=1 E=512 fast stage2 vs base stage2 (for both row 0 and row 1!)
+        for tok in 0..2usize {
+            let logits_addr = arena.device_addr(d_logits).unwrap() + (tok * num_experts * 4) as u64;
+            let x_addr = arena.device_addr(d_x).unwrap() + (tok * hidden * 2) as u64;
+            let mlp_addr = arena.device_addr(d_mlp_post).unwrap() + (tok * 4 * 4) as u64;
+            let ids_ref_addr = arena.device_addr(d_ids_ref).unwrap() + (tok * top_k * 4) as u64;
+            let wts_ref_addr = arena.device_addr(d_wts_ref).unwrap() + (tok * top_k * 4) as u64;
+            let ids_new_addr = arena.device_addr(d_ids_new).unwrap() + (tok * top_k * 4) as u64;
+            let wts_new_addr = arena.device_addr(d_wts_new).unwrap() + (tok * top_k * 4) as u64;
+            let sh_ref_addr = arena.device_addr(d_sh_ref).unwrap() + (tok * 4 * 4) as u64;
+            let sh_new_addr = arena.device_addr(d_sh_new).unwrap() + (tok * 4 * 4) as u64;
+
+            let args_base = LaunchArgs::new()
+                .device_addr(arena.device_addr(d_sh_w).unwrap())
+                .scalar_bool(false)
+                .device_addr(mlp_addr)
+                .device_addr(sh_ref_addr)
+                .scalar_i32((hidden / 32) as i32)
+                .scalar_i32(hidden as i32)
+                .device_addr(x_addr)
+                .device_addr(logits_addr)
+                .scalar_i32(num_experts as i32)
+                .device_addr(ids_ref_addr)
+                .scalar_i32(top_k as i32)
+                .device_addr(wts_ref_addr)
+                .scalar_bool(use_sigmoid)
+                .scalar_f32(1.0f32)
+                .scalar_i32(top_k as i32)
+                .scalar_bool(true)
+                .scalar_f32(1.0f32)
+                .device_addr(arena.device_addr(d_keff_ref).unwrap())
+                .device_addr(arena.device_addr(d_slot_tbl).unwrap())
+                .device_addr(arena.device_addr(d_hs_ref).unwrap())
+                .device_addr(arena.device_addr(d_hw_ref).unwrap());
+            sink.launch_kernel(
+                k_s2_base,
+                GroupSize::d1(16),
+                GroupCount::d1(2),
+                &args_base,
+                None,
+                &[],
+            )
+            .unwrap();
+
+            let args_512 = LaunchArgs::new()
+                .device_addr(arena.device_addr(d_sh_w).unwrap())
+                .device_addr(sh_new_addr)
+                .device_addr(mlp_addr)
+                .scalar_i32((hidden / 32) as i32)
+                .device_addr(x_addr)
+                .scalar_i32(num_experts as i32)
+                .device_addr(logits_addr)
+                .scalar_bool(use_sigmoid)
+                .scalar_i32(top_k as i32)
+                .scalar_f32(1.0f32)
+                .scalar_i32(top_k as i32)
+                .scalar_bool(true)
+                .scalar_f32(1.0f32)
+                .device_addr(ids_new_addr)
+                .device_addr(wts_new_addr)
+                .device_addr(arena.device_addr(d_keff_new).unwrap())
+                .device_addr(arena.device_addr(d_slot_tbl).unwrap())
+                .device_addr(arena.device_addr(d_hs_new).unwrap())
+                .device_addr(arena.device_addr(d_hw_new).unwrap());
+            sink.launch_kernel(
+                k_s2_512,
+                GroupSize::d1(16),
+                GroupCount::d1(2),
+                &args_512,
+                None,
+                &[],
+            )
+            .unwrap();
+        }
+        sink.synchronize().unwrap();
+
+        let ids_ref = bytes_to_i32_vec(&download_d2h_arena(
+            &mut rt,
+            &arena,
+            d_ids_ref,
+            &mut stage,
+            2 * top_k * 4,
+        ));
+        let wts_ref = bytes_to_f32_vec(&download_d2h_arena(
+            &mut rt,
+            &arena,
+            d_wts_ref,
+            &mut stage,
+            2 * top_k * 4,
+        ));
+        let ids_512 = bytes_to_i32_vec(&download_d2h_arena(
+            &mut rt,
+            &arena,
+            d_ids_new,
+            &mut stage,
+            2 * top_k * 4,
+        ));
+        let wts_512 = bytes_to_f32_vec(&download_d2h_arena(
+            &mut rt,
+            &arena,
+            d_wts_new,
+            &mut stage,
+            2 * top_k * 4,
+        ));
+        let sh_ref = bytes_to_f32_vec(&download_d2h_arena(
+            &mut rt,
+            &arena,
+            d_sh_ref,
+            &mut stage,
+            2 * 4 * 4,
+        ));
+        let sh_512 = bytes_to_f32_vec(&download_d2h_arena(
+            &mut rt,
+            &arena,
+            d_sh_new,
+            &mut stage,
+            2 * 4 * 4,
+        ));
+
+        assert_eq!(
+            ids_ref, ids_512,
+            "stage2_fast_512_m1 ids mismatch (sigmoid={use_sigmoid})"
+        );
+        assert!(
+            max_abs_err_f32(&wts_ref, &wts_512) <= 1e-6,
+            "stage2_fast_512_m1 wts mismatch"
+        );
+        assert!(
+            max_abs_err_f32(&sh_ref, &sh_512) <= 1e-6,
+            "stage2_fast_512_m1 sh_post mismatch"
+        );
+
+        // 2. M=2 stage2_meta vs the 2 M=1 base results!
+        let sink = rt.compute().unwrap();
+        let args_m2 = LaunchArgs::new()
+            .device_addr(arena.device_addr(d_sh_w).unwrap())
+            .scalar_bool(false)
+            .device_addr(arena.device_addr(d_mlp_post).unwrap())
+            .device_addr(arena.device_addr(d_sh_new).unwrap())
+            .scalar_i32(hidden as i32)
+            .device_addr(arena.device_addr(d_x).unwrap())
+            .device_addr(arena.device_addr(d_logits).unwrap())
+            .scalar_i32(num_experts as i32)
+            .device_addr(arena.device_addr(d_ids_new).unwrap())
+            .scalar_i32(top_k as i32)
+            .device_addr(arena.device_addr(d_wts_new).unwrap())
+            .scalar_bool(use_sigmoid)
+            .scalar_f32(1.0f32)
+            .scalar_i32(top_k as i32)
+            .scalar_bool(true)
+            .scalar_f32(1.0f32)
+            .device_addr(arena.device_addr(d_keff_new).unwrap())
+            .device_addr(arena.device_addr(d_slot_tbl).unwrap())
+            .device_addr(arena.device_addr(d_meta).unwrap());
+        sink.launch_kernel(
+            k_s2_m2,
+            GroupSize::d1(32),
+            GroupCount::d1(2),
+            &args_m2,
+            None,
+            &[],
+        )
+        .unwrap();
+        sink.synchronize().unwrap();
+
+        let ids_m2 = bytes_to_i32_vec(&download_d2h_arena(
+            &mut rt,
+            &arena,
+            d_ids_new,
+            &mut stage,
+            2 * top_k * 4,
+        ));
+        let wts_m2 = bytes_to_f32_vec(&download_d2h_arena(
+            &mut rt,
+            &arena,
+            d_wts_new,
+            &mut stage,
+            2 * top_k * 4,
+        ));
+        let sh_m2 = bytes_to_f32_vec(&download_d2h_arena(
+            &mut rt,
+            &arena,
+            d_sh_new,
+            &mut stage,
+            2 * 4 * 4,
+        ));
+        eprintln!(
+            "router parity sigmoid={use_sigmoid}: 512_m1_err={:.2e} m2_meta_err={:.2e} sh_err={:.2e}",
+            max_abs_err_f32(&wts_ref, &wts_512),
+            max_abs_err_f32(&wts_ref, &wts_m2),
+            max_abs_err_f32(&sh_ref, &sh_m2),
+        );
+        assert_eq!(
+            ids_ref, ids_m2,
+            "m2_stage2_meta ids mismatch (sigmoid={use_sigmoid})"
+        );
+        assert!(
+            max_abs_err_f32(&wts_ref, &wts_m2) <= 1e-6,
+            "m2_stage2_meta wts mismatch"
+        );
+        assert!(
+            max_abs_err_f32(&sh_ref, &sh_m2) <= 1e-6,
+            "m2_stage2_meta sh_post mismatch"
+        );
+    }
+
+    rt.enter_idle().expect("idle");
+}

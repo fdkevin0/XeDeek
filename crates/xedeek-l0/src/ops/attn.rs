@@ -335,7 +335,7 @@ impl<'a> AttnKernels<'a> {
             )));
         }
         let gqa_ratio = n_heads / n_kv_heads;
-        if gqa_ratio > 8 {
+        if gqa_ratio > 16 {
             return self.gqa_decode_256(
                 sink,
                 q_rot,
@@ -358,14 +358,24 @@ impl<'a> AttnKernels<'a> {
         }
 
         const SPLIT_KV: u32 = 16;
-        const SUB_SPLITS: u32 = 8;
+        let (sub_splits, hot_s1, name_s1) = if gqa_ratio <= 8 {
+            (
+                8u32,
+                HotKernel::Gqa256DecodeSplitS1,
+                "launch_qwen38_gqa_decode_256_split_s1_implILi16ELi8EE",
+            )
+        } else {
+            (
+                4u32,
+                HotKernel::Gqa256DecodeSplitS1Sub4,
+                "launch_qwen38_gqa_decode_256_split_s1_implILi16ELi4EE",
+            )
+        };
         let q_dim = n_heads * 256;
 
-        let k_s1 = self.0.hot_or_find_esimd(
-            Some(HotKernel::Gqa256DecodeSplitS1),
-            KernelUnit::GqaRope,
-            || "launch_qwen38_gqa_decode_256_split_s1_implILi16ELi8EE".to_owned(),
-        )?;
+        let k_s1 = self
+            .0
+            .hot_or_find_esimd(Some(hot_s1), KernelUnit::GqaRope, || name_s1.to_owned())?;
         let args_s1 = LaunchArgs::new()
             .scalar_i32(gqa_ratio)
             .scalar_i32(n_kv_heads)
@@ -384,13 +394,37 @@ impl<'a> AttnKernels<'a> {
         let num_wgs_s1 = (m * n_kv_heads) as u32 * SPLIT_KV;
         sink.launch_kernel(
             k_s1,
-            GroupSize::d1(gqa_ratio as u32 * SUB_SPLITS),
+            GroupSize::d1(gqa_ratio as u32 * sub_splits),
             GroupCount::d1(num_wgs_s1),
             &args_s1,
             s1_signal,
             wait,
         )?;
 
+        self.launch_gqa_decode_256_split_s2(
+            sink,
+            split_scratch,
+            attn_gate,
+            attn_out,
+            m,
+            n_heads,
+            gate_type,
+            signal,
+        )
+    }
+
+    fn launch_gqa_decode_256_split_s2<S: ComputeSink + ?Sized>(
+        self,
+        sink: &mut S,
+        split_scratch: u64,
+        attn_gate: Option<u64>,
+        attn_out: u64,
+        m: i32,
+        n_heads: i32,
+        gate_type: AttnGateType,
+        signal: Option<&Event>,
+    ) -> L0Result<()> {
+        let q_dim = n_heads * 256;
         let has_gate = attn_gate.is_some() && gate_type != AttnGateType::None;
         let eff_gate = if has_gate {
             gate_type as u32
@@ -420,6 +454,251 @@ impl<'a> AttnKernels<'a> {
             &args_s2,
             signal,
             &[],
+        )
+    }
+
+    /// Launch 2-Stage GQA-Grouped Split-KV Sparse `head_dim=256` FlashDecoding.
+    pub fn gqa_sparse_decode_256_split<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        q_rot: u64,
+        attn_gate: Option<u64>,
+        k_pages: u64,
+        k_scales: u64,
+        v_pages: u64,
+        v_scales: u64,
+        page_table: u64,
+        row_slots: u64,
+        row_counts: u64,
+        row_slot_stride: i32,
+        split_scratch: u64,
+        attn_out: u64,
+        m: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        gate_type: AttnGateType,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        if m <= 0
+            || n_heads <= 0
+            || n_kv_heads <= 0
+            || (n_heads % n_kv_heads) != 0
+            || row_slot_stride <= 0
+        {
+            return Err(L0Error::InvalidArgument(format!(
+                "gqa_sparse_decode_256_split invalid dims: m={m}, n_heads={n_heads}, n_kv_heads={n_kv_heads}, row_slot_stride={row_slot_stride}"
+            )));
+        }
+        let gqa_ratio = n_heads / n_kv_heads;
+        if gqa_ratio > 16 {
+            return self.gqa_sparse_decode_256(
+                sink,
+                q_rot,
+                attn_gate,
+                k_pages,
+                k_scales,
+                v_pages,
+                v_scales,
+                page_table,
+                row_slots,
+                row_counts,
+                row_slot_stride,
+                attn_out,
+                m,
+                n_heads,
+                n_kv_heads,
+                gate_type,
+                signal,
+                wait,
+            );
+        }
+
+        const SPLIT_KV: u32 = 16;
+        let (sub_splits, hot_s1, name_s1) = if gqa_ratio <= 8 {
+            (
+                8u32,
+                HotKernel::Gqa256SparseDecodeSplitS1,
+                "launch_qwen38_gqa_sparse_decode_256_split_s1_implILi16ELi8EE",
+            )
+        } else {
+            (
+                4u32,
+                HotKernel::Gqa256SparseDecodeSplitS1Sub4,
+                "launch_qwen38_gqa_sparse_decode_256_split_s1_implILi16ELi4EE",
+            )
+        };
+        let q_dim = n_heads * 256;
+        let k_s1 = self
+            .0
+            .hot_or_find_esimd(Some(hot_s1), KernelUnit::GqaRope, || name_s1.to_owned())?;
+        let args_s1 = LaunchArgs::new()
+            .scalar_i32(gqa_ratio)
+            .scalar_i32(n_kv_heads)
+            .device_addr(row_counts)
+            .device_addr(q_rot)
+            .scalar_i32(q_dim)
+            .device_addr(row_slots)
+            .scalar_i32(row_slot_stride)
+            .device_addr(page_table)
+            .device_addr(k_scales)
+            .device_addr(v_scales)
+            .device_addr(k_pages)
+            .device_addr(v_pages)
+            .scalar_i32(m)
+            .scalar_i32(n_heads)
+            .device_addr(split_scratch);
+        let num_wgs_s1 = (m * n_kv_heads) as u32 * SPLIT_KV;
+        sink.launch_kernel(
+            k_s1,
+            GroupSize::d1(gqa_ratio as u32 * sub_splits),
+            GroupCount::d1(num_wgs_s1),
+            &args_s1,
+            None,
+            wait,
+        )?;
+
+        self.launch_gqa_decode_256_split_s2(
+            sink,
+            split_scratch,
+            attn_gate,
+            attn_out,
+            m,
+            n_heads,
+            gate_type,
+            signal,
+        )
+    }
+
+    /// Launch 2-Stage GQA-Grouped Split-KV Dual-Source (VRAM + Host USM) Sparse `head_dim=256` FlashDecoding.
+    pub fn gqa_usm_sparse_decode_256_split<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        q_rot: u64,
+        attn_gate: Option<u64>,
+        k_pages_v: u64,
+        k_scales_v: u64,
+        v_pages_v: u64,
+        v_scales_v: u64,
+        page_table_v: u64,
+        vram_cap_tokens: i32,
+        k_pages_h: u64,
+        k_scales_h: u64,
+        v_pages_h: u64,
+        v_scales_h: u64,
+        page_table_h: u64,
+        row_slots: u64,
+        row_counts: u64,
+        row_slot_stride: i32,
+        split_scratch: u64,
+        attn_out: u64,
+        m: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        gate_type: AttnGateType,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        if m <= 0
+            || n_heads <= 0
+            || n_kv_heads <= 0
+            || (n_heads % n_kv_heads) != 0
+            || row_slot_stride <= 0
+            || vram_cap_tokens < 0
+        {
+            return Err(L0Error::InvalidArgument(format!(
+                "gqa_usm_sparse_decode_256_split invalid dims: m={m}, n_heads={n_heads}, n_kv_heads={n_kv_heads}, row_slot_stride={row_slot_stride}, vram_cap_tokens={vram_cap_tokens}"
+            )));
+        }
+        let gqa_ratio = n_heads / n_kv_heads;
+        if gqa_ratio > 16 {
+            return self.gqa_usm_sparse_decode_256(
+                sink,
+                q_rot,
+                attn_gate,
+                k_pages_v,
+                k_scales_v,
+                v_pages_v,
+                v_scales_v,
+                page_table_v,
+                vram_cap_tokens,
+                k_pages_h,
+                k_scales_h,
+                v_pages_h,
+                v_scales_h,
+                page_table_h,
+                row_slots,
+                row_counts,
+                row_slot_stride,
+                attn_out,
+                m,
+                n_heads,
+                n_kv_heads,
+                gate_type,
+                signal,
+                wait,
+            );
+        }
+
+        const SPLIT_KV: u32 = 16;
+        let (sub_splits, hot_s1, name_s1) = if gqa_ratio <= 8 {
+            (
+                8u32,
+                HotKernel::Gqa256UsmSparseDecodeSplitS1,
+                "launch_qwen38_gqa_usm_sparse_decode_256_split_s1_implILi16ELi8EE",
+            )
+        } else {
+            (
+                4u32,
+                HotKernel::Gqa256UsmSparseDecodeSplitS1Sub4,
+                "launch_qwen38_gqa_usm_sparse_decode_256_split_s1_implILi16ELi4EE",
+            )
+        };
+        let q_dim = n_heads * 256;
+        let k_s1 = self
+            .0
+            .hot_or_find_esimd(Some(hot_s1), KernelUnit::GqaRope, || name_s1.to_owned())?;
+        let args_s1 = LaunchArgs::new()
+            .scalar_i32(gqa_ratio)
+            .scalar_i32(n_kv_heads)
+            .device_addr(row_counts)
+            .device_addr(q_rot)
+            .scalar_i32(q_dim)
+            .device_addr(row_slots)
+            .scalar_i32(row_slot_stride)
+            .scalar_i32(vram_cap_tokens)
+            .device_addr(page_table_v)
+            .device_addr(page_table_h)
+            .device_addr(k_pages_v)
+            .device_addr(k_pages_h)
+            .device_addr(k_scales_v)
+            .device_addr(k_scales_h)
+            .device_addr(v_pages_v)
+            .device_addr(v_pages_h)
+            .device_addr(v_scales_v)
+            .device_addr(v_scales_h)
+            .scalar_i32(m)
+            .scalar_i32(n_heads)
+            .device_addr(split_scratch);
+        let num_wgs_s1 = (m * n_kv_heads) as u32 * SPLIT_KV;
+        sink.launch_kernel(
+            k_s1,
+            GroupSize::d1(gqa_ratio as u32 * sub_splits),
+            GroupCount::d1(num_wgs_s1),
+            &args_s1,
+            None,
+            wait,
+        )?;
+
+        self.launch_gqa_decode_256_split_s2(
+            sink,
+            split_scratch,
+            attn_gate,
+            attn_out,
+            m,
+            n_heads,
+            gate_type,
+            signal,
         )
     }
 
