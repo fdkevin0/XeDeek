@@ -1,0 +1,10 @@
+//! Live Intel Arc A770 integration tests proving zero-SYCL `.zebin` ESIMD execution.
+//!
+//! Run on an A770 host with:
+//! `XEDEEK_KERNELS_DIR=$PWD/kernels cargo test -p xedeek-l0 --test a770_live_zebin -- --ignored`
+
+mod core_ops;
+mod dhc_gdn_gqa;
+mod harness;
+mod moe_hc_router;
+mod nvfp4_swa_mla;
