@@ -956,35 +956,36 @@ inline sycl::event launch_fused_gate_up_silu_verify_slm(sycl::queue& q, const sy
             const uint32_t* uw_ptr = qw_interleaved + up_w_base + static_cast<size_t>(kg) * 256u;
 
             if constexpr (M_TILE == 2) {
-              esimd::simd<float, kTileN> gg[2] = {0.0f, 0.0f};
-              esimd::simd<float, kTileN> gu[2] = {0.0f, 0.0f};
+              esimd::simd<float, kTileN> gg_t0 = 0.0f, gg_t1 = 0.0f, gu_t0 = 0.0f, gu_t1 = 0.0f;
               for (int chunk = 0; chunk < 4; ++chunk) {
                 esimd::simd<uint32_t, 64> gw64 =
                     esimd::block_load<uint32_t, 64>(gw_ptr + chunk * 64, kWeightProps);
                 esimd::simd<uint32_t, 64> uw64 =
                     esimd::block_load<uint32_t, 64>(uw_ptr + chunk * 64, kWeightProps);
                 const size_t k_off = static_cast<size_t>(kg) * kGroup + chunk * 32;
-                esimd::simd<float, 32> x_f[2] = {
-                    esimd::block_load<sycl::half, 32>(x + k_off, kActProps),
-                    esimd::block_load<sycl::half, 32>(x + static_cast<size_t>(hidden) + k_off,
-                                                      kActProps),
-                };
-                w4a16_accum_w64_mrows_f32<2>(gw64, x_f, gg);
-                w4a16_accum_w64_mrows_f32<2>(uw64, x_f, gu);
+                const esimd::simd<float, 32> x0_f =
+                    esimd::block_load<sycl::half, 32>(x + k_off, kActProps);
+                const esimd::simd<float, 32> x1_f = esimd::block_load<sycl::half, 32>(
+                    x + static_cast<size_t>(hidden) + k_off, kActProps);
+                w4a16_accum_m2_fused(gw64, x0_f, x1_f, gg_t0, gg_t1);
+                w4a16_accum_m2_fused(uw64, x0_f, x1_f, gu_t0, gu_t1);
               }
               const esimd::simd<float, kTileN> gs = esimd::block_load<sycl::half, kTileN>(
                   sc_interleaved + gate_s_base + static_cast<size_t>(kg) * kTileN, kWeightProps);
               const esimd::simd<float, kTileN> us = esimd::block_load<sycl::half, kTileN>(
                   sc_interleaved + up_s_base + static_cast<size_t>(kg) * kTileN, kWeightProps);
-#pragma unroll
-              for (int r = 0; r < 2; ++r) {
-                esimd::simd<float, kTileN> gr = gg[r] * gs;
-                esimd::simd<float, kTileN> ur = gu[r] * us;
-                g0.template select<8, 1>(r * 8) += gr.select<8, 1>(0);
-                g1.template select<8, 1>(r * 8) += gr.select<8, 1>(8);
-                u0.template select<8, 1>(r * 8) += ur.select<8, 1>(0);
-                u1.template select<8, 1>(r * 8) += ur.select<8, 1>(8);
-              }
+              esimd::simd<float, kTileN> gr0 = gg_t0 * gs;
+              esimd::simd<float, kTileN> gr1 = gg_t1 * gs;
+              esimd::simd<float, kTileN> ur0 = gu_t0 * us;
+              esimd::simd<float, kTileN> ur1 = gu_t1 * us;
+              g0.template select<8, 1>(0) += gr0.select<8, 1>(0);
+              g1.template select<8, 1>(0) += gr0.select<8, 1>(8);
+              g0.template select<8, 1>(8) += gr1.select<8, 1>(0);
+              g1.template select<8, 1>(8) += gr1.select<8, 1>(8);
+              u0.template select<8, 1>(0) += ur0.select<8, 1>(0);
+              u1.template select<8, 1>(0) += ur0.select<8, 1>(8);
+              u0.template select<8, 1>(8) += ur1.select<8, 1>(0);
+              u1.template select<8, 1>(8) += ur1.select<8, 1>(8);
               continue;
             }
 
