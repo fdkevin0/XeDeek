@@ -1,12 +1,12 @@
 //! POD MoE routing/dispatch packs and host-device layout encoders matching C++ kernels.
 
-use crate::policy::{ExpertWork, Placement};
-use bytemuck::{Pod, Zeroable};
-use xedeek_l0::{Event, L0Runtime, PinnedHostBuffer};
-
 use crate::causal_target::MAX_VERIFY_M;
 use crate::flash_next::prep::budget::PREFILL_CHUNK_M;
+use crate::policy::{ExpertWork, Placement};
 use crate::EngineError;
+use bytemuck::{Pod, Zeroable};
+use core::mem::{align_of, offset_of, size_of};
+use xedeek_l0::{Event, L0Runtime, PinnedHostBuffer};
 
 /// Maximum experts routed per token across C++ kernel ABI structs.
 pub const MAX_ROUTED_EXPERTS_CAP: usize = 16;
@@ -17,8 +17,7 @@ pub(crate) const SIZEOF_BATCH_ROUTED_PACK: usize = MAX_VERIFY_M * (MAX_ROUTED_EX
 /// Byte offset of `wts` inside C++ `BatchRoutedPack`.
 pub(crate) const BATCH_ROUTED_WTS_OFF: usize = MAX_VERIFY_M * MAX_ROUTED_EXPERTS_CAP * 4;
 /// Byte offset of `k_eff` inside C++ `BatchRoutedPack`.
-pub(crate) const BATCH_ROUTED_KEFF_OFF: usize =
-    BATCH_ROUTED_WTS_OFF + MAX_VERIFY_M * MAX_ROUTED_EXPERTS_CAP * 4;
+pub(crate) const BATCH_ROUTED_KEFF_OFF: usize = BATCH_ROUTED_WTS_OFF * 2;
 
 /// Device-constructed batched hot-expert dispatch metadata matching C++
 /// `xedeek::kernels::DeviceHotBatchMeta` (`src/kernels/esimd_abi_types.hpp`, `13,860 B`).
@@ -71,56 +70,53 @@ pub struct QsaStepBuffer {
 
 // Compile-time ABI layout assertions matching `src/kernels/esimd_abi_types.hpp`.
 const _: () = {
-    assert!(core::mem::size_of::<DeviceHotBatchMeta>() == 13_860);
-    assert!(core::mem::align_of::<DeviceHotBatchMeta>() == 4);
-    assert!(core::mem::offset_of!(DeviceHotBatchMeta, group_slots) == 0);
-    assert!(core::mem::offset_of!(DeviceHotBatchMeta, group_tok_cnt) == 512);
-    assert!(core::mem::offset_of!(DeviceHotBatchMeta, group_tok_ids) == 1_024);
-    assert!(core::mem::offset_of!(DeviceHotBatchMeta, group_pair_ids) == 5_120);
-    assert!(core::mem::offset_of!(DeviceHotBatchMeta, group_tok_wts) == 9_216);
-    assert!(core::mem::offset_of!(DeviceHotBatchMeta, tok_hot_cnt) == 13_312);
-    assert!(core::mem::offset_of!(DeviceHotBatchMeta, tok_hot_pair_ids) == 13_344);
-    assert!(core::mem::offset_of!(DeviceHotBatchMeta, num_groups) == 13_856);
-
-    assert!(core::mem::size_of::<GdnReplayLayerPtrs>() == 24);
-    assert!(core::mem::align_of::<GdnReplayLayerPtrs>() == 8);
-    assert!(core::mem::offset_of!(GdnReplayLayerPtrs, conv_w) == 0);
-    assert!(core::mem::offset_of!(GdnReplayLayerPtrs, a_log) == 8);
-    assert!(core::mem::offset_of!(GdnReplayLayerPtrs, dt_bias) == 16);
-
-    assert!(core::mem::size_of::<QsaStepBuffer>() == 16);
-    assert!(core::mem::align_of::<QsaStepBuffer>() == 4);
-    assert!(core::mem::offset_of!(QsaStepBuffer, pos) == 0);
-    assert!(core::mem::offset_of!(QsaStepBuffer, n_kv) == 4);
-    assert!(core::mem::offset_of!(QsaStepBuffer, n_bid) == 8);
-    assert!(core::mem::offset_of!(QsaStepBuffer, width) == 12);
+    assert!(size_of::<DeviceHotBatchMeta>() == 13_860 && align_of::<DeviceHotBatchMeta>() == 4);
+    assert!(
+        offset_of!(DeviceHotBatchMeta, group_slots) == 0
+            && offset_of!(DeviceHotBatchMeta, group_tok_cnt) == 512
+    );
+    assert!(
+        offset_of!(DeviceHotBatchMeta, group_tok_ids) == 1_024
+            && offset_of!(DeviceHotBatchMeta, group_pair_ids) == 5_120
+    );
+    assert!(
+        offset_of!(DeviceHotBatchMeta, group_tok_wts) == 9_216
+            && offset_of!(DeviceHotBatchMeta, tok_hot_cnt) == 13_312
+    );
+    assert!(
+        offset_of!(DeviceHotBatchMeta, tok_hot_pair_ids) == 13_344
+            && offset_of!(DeviceHotBatchMeta, num_groups) == 13_856
+    );
+    assert!(size_of::<GdnReplayLayerPtrs>() == 24 && align_of::<GdnReplayLayerPtrs>() == 8);
+    assert!(
+        offset_of!(GdnReplayLayerPtrs, conv_w) == 0
+            && offset_of!(GdnReplayLayerPtrs, a_log) == 8
+            && offset_of!(GdnReplayLayerPtrs, dt_bias) == 16
+    );
+    assert!(size_of::<QsaStepBuffer>() == 16 && align_of::<QsaStepBuffer>() == 4);
+    assert!(
+        offset_of!(QsaStepBuffer, pos) == 0
+            && offset_of!(QsaStepBuffer, n_kv) == 4
+            && offset_of!(QsaStepBuffer, n_bid) == 8
+            && offset_of!(QsaStepBuffer, width) == 12
+    );
 };
 
 /// Byte offsets derived directly from [`DeviceHotBatchMeta`] (`esimd_abi_types.hpp`).
-pub(crate) const DEV_HOT_META_GROUP_SLOTS_OFF: usize =
-    core::mem::offset_of!(DeviceHotBatchMeta, group_slots);
-pub(crate) const DEV_HOT_META_GROUP_CNT_OFF: usize =
-    core::mem::offset_of!(DeviceHotBatchMeta, group_tok_cnt);
-pub(crate) const DEV_HOT_META_GROUP_TOKS_OFF: usize =
-    core::mem::offset_of!(DeviceHotBatchMeta, group_tok_ids);
+pub(crate) const DEV_HOT_META_GROUP_SLOTS_OFF: usize = offset_of!(DeviceHotBatchMeta, group_slots);
+pub(crate) const DEV_HOT_META_GROUP_CNT_OFF: usize = offset_of!(DeviceHotBatchMeta, group_tok_cnt);
+pub(crate) const DEV_HOT_META_GROUP_TOKS_OFF: usize = offset_of!(DeviceHotBatchMeta, group_tok_ids);
 pub(crate) const DEV_HOT_META_GROUP_PAIRS_OFF: usize =
-    core::mem::offset_of!(DeviceHotBatchMeta, group_pair_ids);
-pub(crate) const DEV_HOT_META_GROUP_WTS_OFF: usize =
-    core::mem::offset_of!(DeviceHotBatchMeta, group_tok_wts);
-pub(crate) const DEV_HOT_META_TOK_CNT_OFF: usize =
-    core::mem::offset_of!(DeviceHotBatchMeta, tok_hot_cnt);
+    offset_of!(DeviceHotBatchMeta, group_pair_ids);
+pub(crate) const DEV_HOT_META_GROUP_WTS_OFF: usize = offset_of!(DeviceHotBatchMeta, group_tok_wts);
+pub(crate) const DEV_HOT_META_TOK_CNT_OFF: usize = offset_of!(DeviceHotBatchMeta, tok_hot_cnt);
 pub(crate) const DEV_HOT_META_TOK_PAIRS_OFF: usize =
-    core::mem::offset_of!(DeviceHotBatchMeta, tok_hot_pair_ids);
-pub(crate) const DEV_HOT_META_SIZE_BYTES: usize = core::mem::size_of::<DeviceHotBatchMeta>();
-/// Byte size of the non-`num_groups` prefix of [`DeviceHotBatchMeta`] (`13,856 B`).
-pub(crate) const SIZEOF_MOE_BATCH_META: usize =
-    core::mem::offset_of!(DeviceHotBatchMeta, num_groups);
-/// Byte size of [`QsaStepBuffer`] (`16 B`).
-pub(crate) const SIZEOF_QSA_STEP_BUFFER: usize = core::mem::size_of::<QsaStepBuffer>();
-/// Byte size of [`RoutedPack`] (`132 B`).
-pub(crate) const SIZEOF_ROUTED_PACK: usize = core::mem::size_of::<RoutedPack>();
-/// Byte size of [`DispatchPack`] (`128 B`).
-pub(crate) const SIZEOF_DISPATCH_PACK: usize = core::mem::size_of::<DispatchPack>();
+    offset_of!(DeviceHotBatchMeta, tok_hot_pair_ids);
+pub(crate) const DEV_HOT_META_SIZE_BYTES: usize = size_of::<DeviceHotBatchMeta>();
+pub(crate) const SIZEOF_MOE_BATCH_META: usize = offset_of!(DeviceHotBatchMeta, num_groups);
+pub(crate) const SIZEOF_QSA_STEP_BUFFER: usize = size_of::<QsaStepBuffer>();
+pub(crate) const SIZEOF_ROUTED_PACK: usize = size_of::<RoutedPack>();
+pub(crate) const SIZEOF_DISPATCH_PACK: usize = size_of::<DispatchPack>();
 
 /// Per-token routed expert list captured during speculative verification.
 #[derive(Debug, Clone, Copy, Default)]
@@ -137,16 +133,16 @@ pub const LBL_WINDOW_TOKENS: usize = 4096;
 /// Maximum groups inside `LblMoeWaveMeta` (`4096`).
 pub const LBL_META_MAX_GROUPS: usize = 4096;
 
+const fn moe_meta_bytes(max_groups: usize, max_m: usize) -> usize {
+    max_groups * (8 + PREFILL_META_GROUP_STRIDE * 12) + max_m * (4 + MAX_ROUTED_EXPERTS_CAP * 4)
+}
+
 /// Byte size of the flat device `PrefillRoutedPack` buffer.
 pub const SIZEOF_PREFILL_ROUTED_PACK: usize = PREFILL_CHUNK_M * (MAX_ROUTED_EXPERTS_CAP * 8 + 4);
 /// Byte size of the flat device `PrefillMoeMeta` buffer.
-pub const SIZEOF_PREFILL_MOE_META: usize = PREFILL_META_MAX_GROUPS
-    * (4 + 4 + PREFILL_META_GROUP_STRIDE * 12)
-    + PREFILL_CHUNK_M * (4 + MAX_ROUTED_EXPERTS_CAP * 4);
+pub const SIZEOF_PREFILL_MOE_META: usize = moe_meta_bytes(PREFILL_META_MAX_GROUPS, PREFILL_CHUNK_M);
 /// Byte size of the flat device `LblMoeWaveMeta` buffer (`704,512 B`).
-pub const SIZEOF_LBL_MOE_WAVE_META: usize = LBL_META_MAX_GROUPS
-    * (4 + 4 + PREFILL_META_GROUP_STRIDE * 12)
-    + LBL_WINDOW_TOKENS * (4 + MAX_ROUTED_EXPERTS_CAP * 4);
+pub const SIZEOF_LBL_MOE_WAVE_META: usize = moe_meta_bytes(LBL_META_MAX_GROUPS, LBL_WINDOW_TOKENS);
 
 /// GPU-routed single-token Top-K experts matching C++ `RoutedPack` (`132 B`).
 #[repr(C)]
@@ -172,13 +168,14 @@ pub struct DispatchPack {
 
 /// Zero-copy slice views of `h_prefill_routed_pack` (`ids`, `wts`, `k_eff`).
 pub(crate) fn routed_pack_slices(bytes: &[u8]) -> (&[i32], &[f32], &[i32]) {
-    let ids_b = PREFILL_CHUNK_M * MAX_ROUTED_EXPERTS_CAP * 4;
-    let wts_b = PREFILL_CHUNK_M * MAX_ROUTED_EXPERTS_CAP * 4;
-    let keff_b = PREFILL_CHUNK_M * 4;
+    let (part, keff_b) = (
+        PREFILL_CHUNK_M * MAX_ROUTED_EXPERTS_CAP * 4,
+        PREFILL_CHUNK_M * 4,
+    );
     (
-        bytemuck::cast_slice(&bytes[..ids_b]),
-        bytemuck::cast_slice(&bytes[ids_b..ids_b + wts_b]),
-        bytemuck::cast_slice(&bytes[ids_b + wts_b..ids_b + wts_b + keff_b]),
+        bytemuck::cast_slice(&bytes[..part]),
+        bytemuck::cast_slice(&bytes[part..part * 2]),
+        bytemuck::cast_slice(&bytes[part * 2..part * 2 + keff_b]),
     )
 }
 
@@ -196,24 +193,23 @@ pub(crate) struct MoeMetaAddrs {
 
 #[inline]
 pub(crate) fn moe_meta_addrs(base: u64, max_groups: usize, max_m: usize) -> MoeMetaAddrs {
-    let g4 = (max_groups * 4) as u64;
-    let g8_4 = (max_groups * PREFILL_META_GROUP_STRIDE * 4) as u64;
-    let m4 = (max_m * 4) as u64;
-    let cnt = base + g4;
-    let tids = cnt + g4;
-    let pids = tids + g8_4;
-    let wts = pids + g8_4;
-    let hcnt = wts + g8_4;
-    let hpids = hcnt + m4;
+    let g = (max_groups * 4) as u64;
+    let gs = g * (PREFILL_META_GROUP_STRIDE as u64);
+    let hcnt = base + 2 * g + 3 * gs;
     MoeMetaAddrs {
         slots: base,
-        cnt,
-        tids,
-        pids,
-        wts,
+        cnt: base + g,
+        tids: base + 2 * g,
+        pids: base + 2 * g + gs,
+        wts: base + 2 * g + 2 * gs,
         hcnt,
-        hpids,
+        hpids: hcnt + (max_m * 4) as u64,
     }
+}
+
+fn split_cast<T: Pod>(buf: &mut [u8], bytes: usize) -> (&mut [T], &mut [u8]) {
+    let (head, tail) = buf.split_at_mut(bytes);
+    (bytemuck::cast_slice_mut(head), tail)
 }
 
 /// In-place mutable formatter over a pinned `PrefillMoeMeta` or `LblMoeWaveMeta` buffer.
@@ -234,27 +230,23 @@ impl<'a> MoeMetaMut<'a> {
         max_m: usize,
         active_m: usize,
     ) -> Self {
-        let g4 = max_groups * 4;
-        let g8_4 = max_groups * PREFILL_META_GROUP_STRIDE * 4;
-        let m4 = max_m * 4;
-        let hp4 = max_m * MAX_ROUTED_EXPERTS_CAP * 4;
-        let (s_slots, rest) = bytes.split_at_mut(g4);
-        let (s_cnt, rest) = rest.split_at_mut(g4);
-        let (s_tids, rest) = rest.split_at_mut(g8_4);
-        let (s_pids, rest) = rest.split_at_mut(g8_4);
-        let (s_wts, rest) = rest.split_at_mut(g8_4);
-        let (s_hcnt, rest) = rest.split_at_mut(m4);
-        let (s_hpids, _) = rest.split_at_mut(hp4);
-        let tok_hot_cnt: &mut [i32] = bytemuck::cast_slice_mut(s_hcnt);
+        let (g4, g8_4) = (max_groups * 4, max_groups * PREFILL_META_GROUP_STRIDE * 4);
+        let (group_slots, r) = split_cast(bytes, g4);
+        let (group_tok_cnt, r) = split_cast(r, g4);
+        let (group_tok_ids, r) = split_cast(r, g8_4);
+        let (group_pair_ids, r) = split_cast(r, g8_4);
+        let (group_tok_wts, r) = split_cast(r, g8_4);
+        let (tok_hot_cnt, r): (&mut [i32], _) = split_cast(r, max_m * 4);
         tok_hot_cnt[..active_m].fill(0);
+        let (tok_hot_pair_ids, _) = split_cast(r, max_m * MAX_ROUTED_EXPERTS_CAP * 4);
         Self {
-            group_slots: bytemuck::cast_slice_mut(s_slots),
-            group_tok_cnt: bytemuck::cast_slice_mut(s_cnt),
-            group_tok_ids: bytemuck::cast_slice_mut(s_tids),
-            group_pair_ids: bytemuck::cast_slice_mut(s_pids),
-            group_tok_wts: bytemuck::cast_slice_mut(s_wts),
+            group_slots,
+            group_tok_cnt,
+            group_tok_ids,
+            group_pair_ids,
+            group_tok_wts,
             tok_hot_cnt,
-            tok_hot_pair_ids: bytemuck::cast_slice_mut(s_hpids),
+            tok_hot_pair_ids,
         }
     }
 }
@@ -318,29 +310,22 @@ impl PrefillMoeScratch {
 
     /// Builds flat CSR cold-expert token/weight arrays from `cold_cnt` and `cold_pairs`.
     pub(crate) fn build_csr_cold(&mut self, num_e: usize) {
-        let mut total_cold_pairs = 0i32;
+        let mut total = 0i32;
         for e in 0..num_e {
             let c = self.cold_cnt[e];
             if c > 0 {
-                self.cold_off[e] = total_cold_pairs;
-                total_cold_pairs += c;
+                (self.cold_off[e], total) = (total, total + c);
             }
         }
-        let tot = total_cold_pairs as usize;
-        self.cold_tok_ids.resize(tot, 0);
-        self.cold_wts.resize(tot, 0.0);
+        self.cold_tok_ids.resize(total as usize, 0);
+        self.cold_wts.resize(total as usize, 0.0);
         for &(tok, eid, wt) in &self.cold_pairs {
-            let eu = eid as usize;
-            let idx = self.cold_off[eu] as usize;
-            self.cold_off[eu] += 1;
-            self.cold_tok_ids[idx] = tok;
-            self.cold_wts[idx] = wt;
+            let idx = self.cold_off[eid as usize] as usize;
+            self.cold_off[eid as usize] += 1;
+            (self.cold_tok_ids[idx], self.cold_wts[idx]) = (tok, wt);
         }
         for e in 0..num_e {
-            let c = self.cold_cnt[e];
-            if c > 0 {
-                self.cold_off[e] -= c;
-            }
+            self.cold_off[e] -= self.cold_cnt[e];
         }
     }
 }
@@ -374,26 +359,21 @@ impl LblHostWorkspace {
         top_k: usize,
     ) -> Result<Self, EngineError> {
         let ev_pool = rt.create_event_pool(2)?;
+        let (h_bytes, a) = (want_w * hidden * 2, |n| rt.alloc_pinned_aligned(n));
         Ok(Self {
             cap_w: want_w,
-            x_hc: rt.alloc_pinned_aligned(want_w * 4 * hidden * 2)?,
-            x_norm: rt.alloc_pinned_aligned(want_w * hidden * 2)?,
-            shared_out: rt.alloc_pinned_aligned(want_w * hidden * 2)?,
-            hot_out: rt.alloc_pinned_aligned(want_w * hidden * 2)?,
-            y_cpu: rt.alloc_pinned_aligned(want_w * hidden * 2)?,
-            mlp_post: rt.alloc_pinned_aligned(want_w * 4 * 4)?,
-            shared_hc_post: rt.alloc_pinned_aligned(want_w * 4 * 4)?,
-            routed_ids: rt.alloc_pinned_aligned(want_w * top_k * 4)?,
-            routed_wts: rt.alloc_pinned_aligned(want_w * top_k * 4)?,
-            routed_keff: rt.alloc_pinned_aligned(want_w * 4)?,
-            h_hot_meta: [
-                rt.alloc_pinned_aligned(SIZEOF_PREFILL_MOE_META)?,
-                rt.alloc_pinned_aligned(SIZEOF_PREFILL_MOE_META)?,
-            ],
-            h_wave_meta: [
-                rt.alloc_pinned_aligned(SIZEOF_LBL_MOE_WAVE_META)?,
-                rt.alloc_pinned_aligned(SIZEOF_LBL_MOE_WAVE_META)?,
-            ],
+            x_hc: a(h_bytes * 4)?,
+            x_norm: a(h_bytes)?,
+            shared_out: a(h_bytes)?,
+            hot_out: a(h_bytes)?,
+            y_cpu: a(h_bytes)?,
+            mlp_post: a(want_w * 16)?,
+            shared_hc_post: a(want_w * 16)?,
+            routed_ids: a(want_w * top_k * 4)?,
+            routed_wts: a(want_w * top_k * 4)?,
+            routed_keff: a(want_w * 4)?,
+            h_hot_meta: [a(SIZEOF_PREFILL_MOE_META)?, a(SIZEOF_PREFILL_MOE_META)?],
+            h_wave_meta: [a(SIZEOF_LBL_MOE_WAVE_META)?, a(SIZEOF_LBL_MOE_WAVE_META)?],
             hot_meta_ev: [ev_pool.create_event()?, ev_pool.create_event()?],
             clamped_toks: vec![0; want_w],
             chunk_has_hot: vec![false; want_w.div_ceil(chunk_cap)],
