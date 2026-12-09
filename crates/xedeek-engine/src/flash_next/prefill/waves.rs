@@ -1,763 +1,597 @@
 //! Heterogeneous 2-bank ping-pong PCIe cold-expert streaming (`HeterogeneousMakespanPlanner`)
 //! overlapped concurrently with Zen 4 AVX-512 sparse tail execution for both `M <= 512` and `LBL`.
 
+use xedeek_core::ModelConfig;
+use xedeek_cpu_moe::{CpuExpertPrefillGroup, CpuMoeEngine, MoeWeightFormat};
+use xedeek_l0::{DeviceBuffer, Event, ImmediateList, KernelCatalog};
+
+use super::{d2h_slice, h2d_slice, record_meta_pair, NO_WAIT};
+use crate::causal_target::{
+    eval_cold_nvfp4_experts_f16, expert_quant_cpu_moe_fmt, ExpertQuant, Nvfp4ColdExpertGroup,
+};
+use crate::flash_next::model_types::{DevSlice, HostLayerColdExperts, LoadedModel};
+use crate::flash_next::moe_packs::{
+    moe_meta_addrs, GpuColdEntry, LblHostWorkspace, MoeMetaMut, PrefillMoeScratch,
+    LBL_META_MAX_GROUPS, LBL_WINDOW_TOKENS, MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE,
+    PREFILL_META_MAX_GROUPS, SIZEOF_LBL_MOE_WAVE_META, SIZEOF_PREFILL_MOE_META,
+};
+use crate::flash_next::prep::budget::{PREFILL_CHUNK_M, VRAM_ARENA_ALIGN};
+use crate::lm_head::{dispatch_moe_dn_grouped, dispatch_moe_gu_grouped};
 use crate::policy::{
     BranchReadyUs, CostCurve, DeviceTopologyProfile, ExpertStorage, ExpertWork,
     HeterogeneousMakespanPlanner, Placement,
 };
-use xedeek_cpu_moe::{CpuExpertPrefillGroup, CpuMoeEngine};
-use xedeek_l0::{
-    DeviceArena, DeviceBuffer, Event, ImmediateList, KernelCatalog, L0Runtime, PinnedHostBuffer,
-};
-
-use crate::causal_target::{eval_cold_nvfp4_experts_f16, ExpertQuant, Nvfp4ColdExpertGroup};
-use crate::flash_next::model_types::{DevSlice, HostLayerColdExperts, LoadedModel};
-use crate::flash_next::moe_packs::{
-    moe_meta_addrs, GpuColdEntry, MoeMetaMut, PrefillMoeScratch, MAX_ROUTED_EXPERTS_CAP,
-    PREFILL_META_GROUP_STRIDE,
-};
-use crate::lm_head::{dispatch_moe_dn_grouped, dispatch_moe_gu_grouped};
 use crate::EngineError;
 
-pub(super) enum MetaDst<'a> {
-    DeviceBuf(&'a mut DeviceBuffer),
-    ArenaSlice(DevSlice),
+#[inline]
+pub(super) const fn align256(n: usize) -> usize {
+    (n + VRAM_ARENA_ALIGN - 1) & !(VRAM_ARENA_ALIGN - 1)
 }
 
-impl MetaDst<'_> {
-    pub(super) fn addr(&self) -> u64 {
-        match self {
-            Self::DeviceBuf(b) => b.device_addr(),
-            Self::ArenaSlice(s) => s.addr,
+pub(super) struct MoeLaunchCtx<'a> {
+    cat: &'a KernelCatalog,
+    gu_q: ExpertQuant,
+    dn_q: ExpertQuant,
+    h: i32,
+    inter: i32,
+    caps: (f32, f32),
+    d_mid: u64,
+}
+
+impl<'a> MoeLaunchCtx<'a> {
+    pub(super) fn new(
+        cat: &'a KernelCatalog,
+        cfg: &ModelConfig,
+        q: (ExpertQuant, ExpertQuant),
+        d_mid: u64,
+    ) -> Self {
+        Self {
+            cat,
+            gu_q: q.0,
+            dn_q: q.1,
+            h: cfg.hidden_size as i32,
+            inter: cfg.moe_intermediate_size as i32,
+            caps: (cfg.swiglu_gate_cap, cfg.swiglu_up_cap),
+            d_mid,
         }
     }
+}
 
-    pub(super) fn copy_h2d(
-        &mut self,
-        arena: &mut DeviceArena,
-        list: &mut ImmediateList,
-        src: &PinnedHostBuffer,
-        len: usize,
-        sig: Option<&Event>,
-        wait: &[&Event],
+/// Dispatches grouped Gate+Up SwiGLU and Down GEMM + scatter-reduce for hot or PCIe cold experts.
+pub(super) fn dispatch_grouped_moe(
+    c: &MoeLaunchCtx<'_>,
+    l: &mut ImmediateList,
+    w: [u64; 6],
+    io: [u64; 3],
+    meta: (u64, usize, usize),
+    counts: (i32, i32, bool),
+) -> Result<(), EngineError> {
+    let a = moe_meta_addrs(meta.0, meta.1, meta.2);
+    let (m, ng, accum) = counts;
+    let ([w0, w1, w2, w3, w4, w5], [x, po, y]) = (w, io);
+    let (cat, gq, dq, h, inter, (gc, uc), mid) =
+        (c.cat, c.gu_q, c.dn_q, c.h, c.inter, c.caps, c.d_mid);
+    let (sl, cn, ti, pi, wt, hc, hp) = (a.slots, a.cnt, a.tids, a.pids, a.wts, a.hcnt, a.hpids);
+    let (mk, acc) = (MAX_ROUTED_EXPERTS_CAP as i32, accum.then_some(y));
+    dispatch_moe_gu_grouped(
+        cat, l, gq, x, w0, w1, w2, sl, cn, ti, pi, mid, ng, inter, h, gc, uc,
+    )?;
+    Ok(dispatch_moe_dn_grouped(
+        cat, l, dq, mid, w3, w4, w5, sl, cn, pi, wt, hc, hp, po, y, m, mk, ng, h, inter, acc,
+    )?)
+}
+
+pub(super) enum ColdWaveMode<'a> {
+    Chunk(usize, bool, f64),
+    Lbl(&'a mut LblHostWorkspace, usize, usize, usize, bool),
+}
+
+enum MetaDst<'a> {
+    Buf(&'a mut DeviceBuffer),
+    Slice(DevSlice),
+}
+
+enum ColdCpuGroups<'a> {
+    None,
+    Nvfp4(Vec<Nvfp4ColdExpertGroup<'a>>),
+    Cpu(
+        MoeWeightFormat,
+        MoeWeightFormat,
+        Vec<CpuExpertPrefillGroup<'a>>,
+    ),
+}
+
+impl<'a> ColdCpuGroups<'a> {
+    fn build(
+        sc: &'a PrefillMoeScratch,
+        host: &'a HostLayerColdExperts,
+        num_e: usize,
+        q: (ExpertQuant, ExpertQuant),
+        pb: [usize; 4],
+        gs: (&[f32], &[f32]),
+    ) -> Result<Self, EngineError> {
+        let active: Vec<usize> = (0..num_e)
+            .filter(|&e| sc.cold_cnt[e] > 0 && sc.gpu_cold_mask[e] == 0)
+            .collect();
+        if active.is_empty() {
+            return Ok(Self::None);
+        }
+        let (q0, s0, q1, s1) = (pb[0] / 4, pb[1], pb[2] / 4, pb[3]);
+        let tw = |e: usize| {
+            let (o, c) = (sc.cold_off[e] as usize, sc.cold_cnt[e] as usize);
+            (&sc.cold_tok_ids[o..o + c], &sc.cold_wts[o..o + c])
+        };
+        if q == (ExpertQuant::Nvfp4G16, ExpertQuant::Nvfp4G16) {
+            let g = active
+                .into_iter()
+                .map(|e| {
+                    let (token_indices, route_weights) = tw(e);
+                    let (g0, g1, g2) = (gs.0[2 * e], gs.0[2 * e + 1], gs.1[e]);
+                    let expert = host.view_nvfp4(e, q0, s0, q1, s1, g0, g1, g2)?;
+                    Ok(Nvfp4ColdExpertGroup {
+                        expert,
+                        token_indices,
+                        route_weights,
+                    })
+                })
+                .collect::<Result<Vec<_>, EngineError>>()?;
+            return Ok(Self::Nvfp4(g));
+        }
+        let (Some(gf), Some(df)) = (expert_quant_cpu_moe_fmt(q.0), expert_quant_cpu_moe_fmt(q.1))
+        else {
+            return Err(EngineError::Runtime(format!(
+                "unsupported mixed NVFP4/non-NVFP4 CPU cold expert formats ({:?}, {:?})",
+                q.0, q.1
+            )));
+        };
+        let g = active
+            .into_iter()
+            .map(|e| {
+                let (token_indices, route_weights) = tw(e);
+                let expert = host.view(e, q0, s0 / 2, q1, s1 / 2)?;
+                Ok(CpuExpertPrefillGroup {
+                    expert,
+                    token_indices,
+                    route_weights,
+                })
+            })
+            .collect::<Result<Vec<_>, EngineError>>()?;
+        Ok(Self::Cpu(gf, df, g))
+    }
+
+    fn eval(
+        &self,
+        cpu: &CpuMoeEngine,
+        x: &[u16],
+        y: &mut [u16],
+        d: (usize, usize, usize),
+        caps: (f32, f32),
     ) -> Result<(), EngineError> {
+        let ((m, h, i), (gc, uc)) = (d, caps);
         match self {
-            Self::DeviceBuf(b) => list
-                .copy_h2d(b, src, len, sig, wait)
-                .map_err(EngineError::from),
-            Self::ArenaSlice(s) => s
-                .copy_h2d(arena, list, src, 0, len, sig, wait)
-                .map_err(EngineError::from),
+            Self::None => Ok(()),
+            Self::Nvfp4(g) => eval_cold_nvfp4_experts_f16(x, m, g, h, i, gc, uc, y),
+            Self::Cpu(gf, df, g) => {
+                Ok(cpu.eval_cold_experts_prefill_f16(*gf, *df, x, m, g, h, i, y)?)
+            }
         }
     }
 }
 
-pub(super) struct ColdWaveTargets<'a> {
-    pub(super) total_m: usize,
-    pub(super) chunk_cap: usize,
-    pub(super) top_k: usize,
-    pub(super) prior_wrote_initial: bool,
-    pub(super) upload_x_norm: bool,
-    pub(super) upload_hot_out: bool,
-    pub(super) download_moe_out: bool,
-    pub(super) d_x_norm: DevSlice,
-    pub(super) d_moe_out: DevSlice,
-    pub(super) d_pair_out: DevSlice,
-    pub(super) d_meta: MetaDst<'a>,
-    pub(super) max_groups: usize,
-    pub(super) max_m: usize,
-    pub(super) meta_bytes: usize,
-    pub(super) max_wave_pairs: usize,
-    pub(super) x_norm_buf: &'a PinnedHostBuffer,
-    pub(super) y_cpu_buf: &'a mut PinnedHostBuffer,
-    pub(super) hot_out_buf: Option<&'a mut PinnedHostBuffer>,
-    pub(super) h_wave_meta: &'a mut [PinnedHostBuffer; 2],
-}
-
-fn env_gpu_min_toks() -> i32 {
-    std::env::var("XEDEEK_PREFILL_GPU_MIN_TOKS")
-        .ok()
-        .and_then(|s| s.trim().parse::<i32>().ok())
-        .unwrap_or(-1)
-}
-
-/// Partitions active cold experts between GPU PCIe streaming (`1`) and CPU (`0`).
-pub(super) fn partition_cold_experts(
+fn partition_and_list_cold(
     model: &mut LoadedModel,
-    layer: usize,
     ready_gpu_us: f64,
-    min_gpu_experts: usize,
+    min_gpu: usize,
 ) -> Result<(), EngineError> {
     let num_e = model.config.num_experts as usize;
-    let expert_bytes =
-        model.gu_qw_u32 * 4 + model.gu_sc_bytes + model.dn_qw_u32 * 4 + model.dn_sc_bytes;
-    let stage_stride = expert_bytes
+    let exp_b = model.gu_qw_u32 * 4 + model.gu_sc_bytes + model.dn_qw_u32 * 4 + model.dn_sc_bytes;
+    let stride = exp_b
         + usize::from(model.ws.pcie_gu_gs.addr != 0) * 8
         + usize::from(model.ws.pcie_dn_gs.addr != 0) * 4;
     let sc = &mut model.moe_scratch;
     sc.gpu_cold_mask[..num_e].fill(0);
+    sc.gpu_cold_list.clear();
 
     let can_stream = model.ws.pcie_gu_qw.addr != 0
         && model.pcie_miss_cap >= 2
-        && expert_bytes > 0
-        && model.h_pcie_stage.len() >= model.pcie_miss_cap * stage_stride;
-    let override_toks = env_gpu_min_toks();
-    if !can_stream || override_toks == 0 || num_e == 0 {
-        return Ok(());
-    }
-    if override_toks > 0 {
-        for e in 0..num_e {
-            if sc.cold_cnt[e] >= override_toks {
-                sc.gpu_cold_mask[e] = 1;
+        && exp_b > 0
+        && model.h_pcie_stage.len() >= model.pcie_miss_cap * stride;
+    let ov = std::env::var("XEDEEK_PREFILL_GPU_MIN_TOKS")
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .unwrap_or(-1);
+    if can_stream && ov != 0 && num_e > 0 {
+        if ov > 0 {
+            for e in 0..num_e {
+                sc.gpu_cold_mask[e] = u8::from(sc.cold_cnt[e] >= ov);
+            }
+        } else {
+            sc.works.clear();
+            sc.works.extend(
+                (0..num_e)
+                    .filter(|&e| sc.cold_cnt[e] > 0)
+                    .map(|e| ExpertWork {
+                        expert_id: e as u32,
+                        routed_tokens: sc.cold_cnt[e],
+                        packed_bytes: exp_b,
+                        storage: ExpertStorage::PinnedHost,
+                    }),
+            );
+            if !sc.works.is_empty() {
+                sc.placements.resize(sc.works.len(), Placement::Cpu);
+                let mut prof = DeviceTopologyProfile::a770_7500f_prefill(
+                    exp_b,
+                    (model.pcie_miss_cap / 2).max(1),
+                );
+                prof.costs.cpu_kernel = CostCurve {
+                    intercept: 35.0,
+                    slope: 9.0,
+                    knee: 16.0,
+                    tail_slope: 11.0,
+                };
+                prof.costs.mmap_stage = CostCurve::linear(110.0);
+                prof.costs.h2d = CostCurve::linear(125.0);
+                prof.costs.cpu_dma_overlap = CostCurve::linear(0.15);
+                let ready = BranchReadyUs {
+                    cpu: 0.0,
+                    gpu: ready_gpu_us.max(0.0),
+                    copy: 0.0,
+                };
+                HeterogeneousMakespanPlanner::plan(&prof, &sc.works, ready, &mut sc.placements)?;
+                let n_gpu = sc
+                    .placements
+                    .iter()
+                    .filter(|&&p| p == Placement::Gpu)
+                    .count();
+                if n_gpu >= min_gpu.max(1) {
+                    for (w, &p) in sc.works.iter().zip(&sc.placements) {
+                        sc.gpu_cold_mask[w.expert_id as usize] = u8::from(p == Placement::Gpu);
+                    }
+                }
             }
         }
-        return Ok(());
     }
-
-    let _ = layer;
-    let cold_storage = ExpertStorage::PinnedHost;
-    sc.works.clear();
-    for e in 0..num_e {
-        let c = sc.cold_cnt[e];
-        if c > 0 {
-            sc.works.push(ExpertWork {
-                expert_id: e as u32,
-                routed_tokens: c,
-                packed_bytes: expert_bytes,
-                storage: cold_storage,
-            });
-        }
-    }
-    if sc.works.is_empty() {
-        return Ok(());
-    }
-
-    sc.placements.resize(sc.works.len(), Placement::Cpu);
-    let bank_experts = (model.pcie_miss_cap / 2).max(1);
-    let mut profile = DeviceTopologyProfile::a770_7500f_prefill(expert_bytes, bank_experts);
-    profile.costs.cpu_kernel = CostCurve {
-        intercept: 35.0,
-        slope: 9.0,
-        knee: 16.0,
-        tail_slope: 11.0,
-    };
-    profile.costs.mmap_stage = CostCurve::linear(110.0);
-    profile.costs.h2d = CostCurve::linear(125.0);
-    profile.costs.cpu_dma_overlap = CostCurve::linear(0.15);
-    HeterogeneousMakespanPlanner::plan(
-        &profile,
-        &sc.works,
-        BranchReadyUs {
-            cpu: 0.0,
-            gpu: ready_gpu_us.max(0.0),
-            copy: 0.0,
-        },
-        &mut sc.placements,
-    )?;
-
-    if sc
-        .placements
-        .iter()
-        .filter(|&&p| p == Placement::Gpu)
-        .count()
-        < min_gpu_experts.max(1)
-    {
-        return Ok(());
-    }
-    for (w, &p) in sc.works.iter().zip(&sc.placements) {
-        if p == Placement::Gpu {
-            sc.gpu_cold_mask[w.expert_id as usize] = 1;
-        }
-    }
+    sc.gpu_cold_list.extend(
+        (0..num_e)
+            .filter(|&e| sc.cold_cnt[e] > 0 && sc.gpu_cold_mask[e] != 0)
+            .map(|e| GpuColdEntry {
+                eid: e,
+                off: sc.cold_off[e] as usize,
+                cnt: sc.cold_cnt[e] as usize,
+            }),
+    );
     Ok(())
 }
 
-fn build_cpu_cold_groups<'a>(
-    sc: &'a PrefillMoeScratch,
-    host_layer: &'a HostLayerColdExperts,
-    num_e: usize,
-    lens_elems: [usize; 4],
-) -> Result<Vec<CpuExpertPrefillGroup<'a>>, EngineError> {
-    let [gu_qw_u32, gu_sc_f16, dn_qw_u32, dn_sc_f16] = lens_elems;
-    let mut groups = Vec::with_capacity(num_e);
-    for e in 0..num_e {
-        let c = sc.cold_cnt[e];
-        if c <= 0 || sc.gpu_cold_mask[e] != 0 {
-            continue;
-        }
-        let off = sc.cold_off[e] as usize;
-        let expert = host_layer.view(e, gu_qw_u32, gu_sc_f16, dn_qw_u32, dn_sc_f16)?;
-        groups.push(CpuExpertPrefillGroup {
-            expert,
-            token_indices: &sc.cold_tok_ids[off..off + c as usize],
-            route_weights: &sc.cold_wts[off..off + c as usize],
-        });
-    }
-    Ok(groups)
-}
-
-fn build_nvfp4_cpu_cold_groups<'a>(
-    sc: &'a PrefillMoeScratch,
-    host_layer: &'a HostLayerColdExperts,
-    num_e: usize,
-    part_bytes: [usize; 4],
-    layer_gs: (&[f32], &[f32]),
-) -> Result<Vec<Nvfp4ColdExpertGroup<'a>>, EngineError> {
-    let [gu_qw_b, gu_sc_b, dn_qw_b, dn_sc_b] = part_bytes;
-    let mut groups = Vec::with_capacity(num_e);
-    for e in 0..num_e {
-        let c = sc.cold_cnt[e];
-        if c <= 0 || sc.gpu_cold_mask[e] != 0 {
-            continue;
-        }
-        let off = sc.cold_off[e] as usize;
-        let expert = host_layer.view_nvfp4(
-            e,
-            gu_qw_b / 4,
-            gu_sc_b,
-            dn_qw_b / 4,
-            dn_sc_b,
-            layer_gs.0[2 * e],
-            layer_gs.0[2 * e + 1],
-            layer_gs.1[e],
-        )?;
-        groups.push(Nvfp4ColdExpertGroup {
-            expert,
-            token_indices: &sc.cold_tok_ids[off..off + c as usize],
-            route_weights: &sc.cold_wts[off..off + c as usize],
-        });
-    }
-    Ok(groups)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "stages one 2-bank PCIe cold-expert wave plus optional NVFP4 global scales"
-)]
-fn stage_and_copy_wave(
-    runtime: &mut L0Runtime,
-    arena: &mut DeviceArena,
-    h_pcie_stage: &mut PinnedHostBuffer,
-    host_layer: &HostLayerColdExperts,
-    pcie_slices: [DevSlice; 4],
-    pcie_gs: [DevSlice; 2],
-    layer_gs: (&[f32], &[f32]),
-    part_bytes: [usize; 4],
-    wave: &[GpuColdEntry],
-    bank: usize,
-    bank_experts: usize,
-    ev_dma: &Event,
-    ev_compute_prev: &Event,
-    bank_pending: &mut bool,
-) -> Result<(), EngineError> {
-    if *bank_pending {
-        ev_compute_prev.wait()?;
-        *bank_pending = false;
-    }
-    let [gu_qw_b, gu_sc_b, dn_qw_b, dn_sc_b] = part_bytes;
-    let has_gu_gs = pcie_gs[0].addr != 0;
-    let has_dn_gs = pcie_gs[1].addr != 0;
-    let expert_bytes = gu_qw_b + gu_sc_b + dn_qw_b + dn_sc_b;
-    let stage_stride = expert_bytes + usize::from(has_gu_gs) * 8 + usize::from(has_dn_gs) * 4;
-    let slot_base = bank * bank_experts;
-    let bank_off = slot_base * stage_stride;
-    let off_gu_qw = bank_off;
-    let off_gu_sc = off_gu_qw + bank_experts * gu_qw_b;
-    let off_dn_qw = off_gu_sc + bank_experts * gu_sc_b;
-    let off_dn_sc = off_dn_qw + bank_experts * dn_qw_b;
-    let off_gu_gs = off_dn_sc + bank_experts * dn_sc_b;
-    let off_dn_gs = off_gu_gs + usize::from(has_gu_gs) * bank_experts * 8;
-
-    let stage = h_pcie_stage.as_bytes_mut();
-    for (i, ge) in wave.iter().enumerate() {
-        let [gu_qw_raw, gu_sc_raw, dn_qw_raw, dn_sc_raw] =
-            host_layer.view_raw_bytes(ge.eid, gu_qw_b, gu_sc_b, dn_qw_b, dn_sc_b)?;
-        stage[off_gu_qw + i * gu_qw_b..off_gu_qw + (i + 1) * gu_qw_b].copy_from_slice(gu_qw_raw);
-        stage[off_gu_sc + i * gu_sc_b..off_gu_sc + (i + 1) * gu_sc_b].copy_from_slice(gu_sc_raw);
-        stage[off_dn_qw + i * dn_qw_b..off_dn_qw + (i + 1) * dn_qw_b].copy_from_slice(dn_qw_raw);
-        stage[off_dn_sc + i * dn_sc_b..off_dn_sc + (i + 1) * dn_sc_b].copy_from_slice(dn_sc_raw);
-        if has_gu_gs {
-            let g0 = layer_gs.0[2 * ge.eid].to_le_bytes();
-            let g1 = layer_gs.0[2 * ge.eid + 1].to_le_bytes();
-            stage[off_gu_gs + i * 8..off_gu_gs + i * 8 + 4].copy_from_slice(&g0);
-            stage[off_gu_gs + i * 8 + 4..off_gu_gs + (i + 1) * 8].copy_from_slice(&g1);
-        }
-        if has_dn_gs {
-            let d0 = layer_gs.1[ge.eid].to_le_bytes();
-            stage[off_dn_gs + i * 4..off_dn_gs + (i + 1) * 4].copy_from_slice(&d0);
-        }
-    }
-
-    ev_dma.reset()?;
-    let copy_list = runtime.copy()?;
-    let [p_gu_qw, p_gu_sc, p_dn_qw, p_dn_sc] = pcie_slices;
-    let wn = wave.len();
-    p_gu_qw.offset_bytes(slot_base * gu_qw_b).copy_h2d(
-        arena,
-        copy_list,
-        h_pcie_stage,
-        off_gu_qw,
-        wn * gu_qw_b,
-        None,
-        &[],
-    )?;
-    p_gu_sc.offset_bytes(slot_base * gu_sc_b).copy_h2d(
-        arena,
-        copy_list,
-        h_pcie_stage,
-        off_gu_sc,
-        wn * gu_sc_b,
-        None,
-        &[],
-    )?;
-    if has_gu_gs {
-        pcie_gs[0].offset_bytes(slot_base * 8).copy_h2d(
-            arena,
-            copy_list,
-            h_pcie_stage,
-            off_gu_gs,
-            wn * 8,
-            None,
-            &[],
-        )?;
-    }
-    p_dn_qw.offset_bytes(slot_base * dn_qw_b).copy_h2d(
-        arena,
-        copy_list,
-        h_pcie_stage,
-        off_dn_qw,
-        wn * dn_qw_b,
-        None,
-        &[],
-    )?;
-    if has_dn_gs {
-        pcie_gs[1].offset_bytes(slot_base * 4).copy_h2d(
-            arena,
-            copy_list,
-            h_pcie_stage,
-            off_dn_gs,
-            wn * 4,
-            None,
-            &[],
-        )?;
-    }
-    p_dn_sc.offset_bytes(slot_base * dn_sc_b).copy_h2d(
-        arena,
-        copy_list,
-        h_pcie_stage,
-        off_dn_sc,
-        wn * dn_sc_b,
-        Some(ev_dma),
-        &[],
-    )?;
-    Ok(())
-}
-
-fn measure_wave_subrange(
-    wave: &[GpuColdEntry],
-    cold_tok_ids: &[usize],
-    cur: &[usize],
-    tok_hi: usize,
-    max_pairs: usize,
-    max_groups: usize,
-    ends: &mut [usize],
-) -> bool {
-    let (mut pairs, mut groups) = (0usize, 0usize);
-    for (i, ge) in wave.iter().enumerate() {
-        let slice = &cold_tok_ids[ge.off + cur[i]..ge.off + ge.cnt];
-        let take = slice.partition_point(|&t| t < tok_hi);
-        ends[i] = cur[i] + take;
-        pairs += take;
-        groups += take.div_ceil(PREFILL_META_GROUP_STRIDE);
-    }
-    pairs <= max_pairs && groups <= max_groups
-}
-
-/// Executes concurrent CPU sparse-tail evaluation + 2-bank PCIe wave streaming (`std::thread::scope`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "orchestrates concurrent CPU sparse-tail and 2-bank PCIe GPU wave execution"
-)]
-pub(super) fn run_cold_waves_core(
-    cpu_engine: &CpuMoeEngine,
-    catalog: &KernelCatalog,
-    runtime: &mut L0Runtime,
-    arena: &mut DeviceArena,
-    host_layer: &HostLayerColdExperts,
-    sc: &PrefillMoeScratch,
-    pcie_slices: [DevSlice; 4],
-    pcie_gs: [DevSlice; 2],
-    layer_gs: (&[f32], &[f32]),
-    d_moe_mid: DevSlice,
-    h_pcie_stage: &mut PinnedHostBuffer,
-    ev_dma: &[Event; 2],
-    ev_wave_compute: &[Event; 2],
-    ev_wave_meta: &[Event; 2],
-    gu_quant: ExpertQuant,
-    dn_quant: ExpertQuant,
-    part_bytes: [usize; 4],
-    caps: (f32, f32),
-    dims: (usize, usize, usize, usize),
-    mut t: ColdWaveTargets<'_>,
+/// Partitions cold experts and executes concurrent CPU sparse-tail + 2-bank PCIe wave streaming.
+pub(super) fn run_cold_waves(
+    model: &mut LoadedModel,
+    layer: usize,
+    mode: ColdWaveMode<'_>,
 ) -> Result<(bool, bool), EngineError> {
-    let (hidden, inter, num_e, bank_experts) = dims;
-    let total_m = t.total_m;
-    let is_nvfp4_cpu = gu_quant == ExpertQuant::Nvfp4G16 && dn_quant == ExpertQuant::Nvfp4G16;
-    let (cpu_groups, nvfp4_groups) = if is_nvfp4_cpu {
-        (
-            Vec::new(),
-            build_nvfp4_cpu_cold_groups(sc, host_layer, num_e, part_bytes, layer_gs)?,
-        )
-    } else if crate::causal_target::expert_quant_cpu_moe_fmt(gu_quant).is_some()
-        && crate::causal_target::expert_quant_cpu_moe_fmt(dn_quant).is_some()
-    {
-        let lens_elems = [
-            part_bytes[0] / 4,
-            part_bytes[1] / 2,
-            part_bytes[2] / 4,
-            part_bytes[3] / 2,
-        ];
-        (
-            build_cpu_cold_groups(sc, host_layer, num_e, lens_elems)?,
-            Vec::new(),
-        )
-    } else {
-        let has_any_cpu = (0..num_e).any(|e| sc.cold_cnt[e] > 0 && sc.gpu_cold_mask[e] == 0);
-        if has_any_cpu {
-            return Err(EngineError::Runtime(format!(
-                "unsupported mixed NVFP4/non-NVFP4 CPU cold expert formats ({gu_quant:?}, {dn_quant:?})"
-            )));
-        }
-        (Vec::new(), Vec::new())
-    };
-    let has_cpu = !cpu_groups.is_empty() || !nvfp4_groups.is_empty();
+    let (h, inter, top_k, num_e) = (
+        model.config.hidden_size as usize,
+        model.config.moe_intermediate_size as usize,
+        model.config.num_experts_per_tok as usize,
+        model.config.num_experts as usize,
+    );
+    let bank_exp = (model.pcie_miss_cap / 2).max(1);
+    let pb = [
+        model.gu_qw_u32 * 4,
+        model.gu_sc_bytes,
+        model.dn_qw_u32 * 4,
+        model.dn_sc_bytes,
+    ];
 
-    if sc.gpu_cold_list.is_empty() {
-        if has_cpu {
-            let x_u16: &[u16] =
-                bytemuck::cast_slice(&t.x_norm_buf.as_bytes()[..total_m * hidden * 2]);
-            let y_u16: &mut [u16] =
-                bytemuck::cast_slice_mut(&mut t.y_cpu_buf.as_bytes_mut()[..total_m * hidden * 2]);
-            if is_nvfp4_cpu {
-                eval_cold_nvfp4_experts_f16(
-                    x_u16,
-                    total_m,
-                    &nvfp4_groups,
-                    hidden,
-                    inter,
-                    caps.0,
-                    caps.1,
-                    y_u16,
-                )?;
-            } else if let (Some(gf), Some(df)) = (
-                crate::causal_target::expert_quant_cpu_moe_fmt(gu_quant),
-                crate::causal_target::expert_quant_cpu_moe_fmt(dn_quant),
-            ) {
-                cpu_engine.eval_cold_experts_prefill_f16(
-                    gf,
-                    df,
-                    x_u16,
-                    total_m,
-                    &cpu_groups,
-                    hidden,
-                    inter,
-                    y_u16,
-                )?;
-            }
+    let (
+        (total_m, tok_step, prior_init, max_pairs, mcfg),
+        (io, mut d_meta),
+        (x_buf, y_buf, mut hot_buf, h_meta),
+    ) = match mode {
+        ColdWaveMode::Chunk(m, prior, ready_us) => {
+            partition_and_list_cold(model, ready_us, 1)?;
+            let mc = (
+                PREFILL_META_MAX_GROUPS,
+                PREFILL_CHUNK_M,
+                SIZEOF_PREFILL_MOE_META,
+            );
+            let io = [model.ws.norm, model.ws.moe_pair_out, model.ws.moe_out];
+            (
+                (m, PREFILL_CHUNK_M, prior, usize::MAX, mc),
+                (io, MetaDst::Buf(&mut model.d_prefill_moe_meta)),
+                (
+                    &model.h_x_norm,
+                    &mut model.h_y_cpu,
+                    None,
+                    &mut model.h_wave_meta,
+                ),
+            )
         }
+        ColdWaveMode::Lbl(lbl_ws, win_m, cap, chunks, any_hot) => {
+            let io_us = (2.0 + f64::from(u8::from(any_hot))) * ((win_m * h * 2) as f64) / 22950.0;
+            partition_and_list_cold(model, io_us, bank_exp)?;
+            if any_hot && !model.moe_scratch.gpu_cold_list.is_empty() {
+                let hb = lbl_ws.hot_out.as_bytes_mut();
+                for (c, &has) in lbl_ws.chunk_has_hot[..chunks].iter().enumerate() {
+                    if !has {
+                        let (co, cm) = (c * cap, (win_m - c * cap).min(cap));
+                        hb[co * 2 * h..(co + cm) * 2 * h].fill(0);
+                    }
+                }
+            }
+            let (io_b, base) = (align256(win_m * h * 2), model.ws.moe_pair_out);
+            let in_xhc = model.ws.x_hc.alloc.size >= SIZEOF_LBL_MOE_WAVE_META;
+            let meta_pad = usize::from(!in_xhc) * align256(SIZEOF_LBL_MOE_WAVE_META);
+            let off_p = 2 * io_b + meta_pad;
+            let mut mwp = (cap * top_k)
+                .min((base.alloc.size - off_p) / (h * 2))
+                .min(LBL_META_MAX_GROUPS * PREFILL_META_GROUP_STRIDE);
+            if mwp >= 16 {
+                mwp &= !7;
+            }
+            let dm = if in_xhc {
+                model.ws.x_hc
+            } else {
+                base.offset_bytes(2 * io_b)
+            };
+            let io = [base, base.offset_bytes(off_p), base.offset_bytes(io_b)];
+            let mc = (
+                LBL_META_MAX_GROUPS,
+                LBL_WINDOW_TOKENS,
+                SIZEOF_LBL_MOE_WAVE_META,
+            );
+            let bufs = (
+                &lbl_ws.x_norm,
+                &mut lbl_ws.y_cpu,
+                Some(&mut lbl_ws.hot_out),
+                &mut lbl_ws.h_wave_meta,
+            );
+            (
+                (win_m, (mwp / top_k.max(1)).clamp(1, cap), any_hot, mwp, mc),
+                (io, MetaDst::Slice(dm)),
+                bufs,
+            )
+        }
+    };
+
+    let (cpu, rt, arena, ws) = (
+        &model.cpu_engine,
+        &mut model.runtime,
+        &mut model.workspace_arena,
+        model.ws,
+    );
+    let (host, sc, stg) = (
+        &model.host_layers[layer],
+        &model.moe_scratch,
+        &mut model.h_pcie_stage,
+    );
+    let (ev_dma, ev_wc, ev_wm) = (&model.ev_dma, &model.ev_wave_compute, &model.ev_wave_meta);
+    let lgs = (
+        &model.layer_experts_gu_gs[layer][..],
+        &model.layer_experts_dn_gs[layer][..],
+    );
+    let (q, caps) = (
+        (model.gu_quant, model.dn_quant),
+        (model.config.swiglu_gate_cap, model.config.swiglu_up_cap),
+    );
+    let mctx = MoeLaunchCtx::new(&model.catalog, &model.config, q, ws.moe_mid.addr);
+
+    let cpu_g = ColdCpuGroups::build(sc, host, num_e, q, pb, lgs)?;
+    let (has_cpu, row_b) = (!matches!(cpu_g, ColdCpuGroups::None), total_m * h * 2);
+    let x_u16: &[u16] = bytemuck::cast_slice(&x_buf.as_bytes()[..row_b]);
+    let y_u16: &mut [u16] = bytemuck::cast_slice_mut(&mut y_buf.as_bytes_mut()[..row_b]);
+    if sc.gpu_cold_list.is_empty() {
+        cpu_g.eval(cpu, x_u16, y_u16, (total_m, h, inter), caps)?;
         return Ok((false, has_cpu));
     }
 
-    let tok_step = (t.max_wave_pairs / t.top_k.max(1)).clamp(1, t.chunk_cap);
-    let x_u16: &[u16] = bytemuck::cast_slice(&t.x_norm_buf.as_bytes()[..total_m * hidden * 2]);
-    let y_u16: &mut [u16] =
-        bytemuck::cast_slice_mut(&mut t.y_cpu_buf.as_bytes_mut()[..total_m * hidden * 2]);
+    let (gu_gs_b, dn_gs_b) = (
+        usize::from(ws.pcie_gu_gs.addr != 0) * 8,
+        usize::from(ws.pcie_dn_gs.addr != 0) * 4,
+    );
+    let eb = [pb[0], pb[1], gu_gs_b, pb[2], dn_gs_b, pb[3]];
+    let dsts = [
+        ws.pcie_gu_qw,
+        ws.pcie_gu_sc,
+        ws.pcie_gu_gs,
+        ws.pcie_dn_qw,
+        ws.pcie_dn_gs,
+        ws.pcie_dn_sc,
+    ];
+    let (stage_stride, pw) = (
+        eb.iter().sum::<usize>(),
+        [
+            dsts[0].addr,
+            dsts[1].addr,
+            dsts[2].addr,
+            dsts[3].addr,
+            dsts[5].addr,
+            dsts[4].addr,
+        ],
+    );
     let (mut cpu_res, mut gpu_res) = (Ok(()), Ok(()));
 
     std::thread::scope(|s| {
-        let cpu_handle = has_cpu.then(|| {
-            s.spawn(move || -> Result<(), EngineError> {
-                if is_nvfp4_cpu {
-                    eval_cold_nvfp4_experts_f16(
-                        x_u16,
-                        total_m,
-                        &nvfp4_groups,
-                        hidden,
-                        inter,
-                        caps.0,
-                        caps.1,
-                        y_u16,
-                    )
-                } else if let (Some(gf), Some(df)) = (
-                    crate::causal_target::expert_quant_cpu_moe_fmt(gu_quant),
-                    crate::causal_target::expert_quant_cpu_moe_fmt(dn_quant),
-                ) {
-                    cpu_engine
-                        .eval_cold_experts_prefill_f16(
-                            gf,
-                            df,
-                            x_u16,
-                            total_m,
-                            &cpu_groups,
-                            hidden,
-                            inter,
-                            y_u16,
-                        )
-                        .map_err(EngineError::from)
-                } else {
-                    Ok(())
-                }
-            })
-        });
-
+        let cpu_h =
+            has_cpu.then(|| s.spawn(|| cpu_g.eval(cpu, x_u16, y_u16, (total_m, h, inter), caps)));
         gpu_res = (|| -> Result<(), EngineError> {
-            if t.upload_x_norm || t.upload_hot_out {
-                let cl = runtime.compute()?;
-                if t.upload_x_norm {
-                    t.d_x_norm.copy_h2d(
-                        arena,
-                        cl,
-                        t.x_norm_buf,
-                        0,
-                        total_m * hidden * 2,
-                        None,
-                        &[],
-                    )?;
-                }
-                if t.upload_hot_out {
-                    if let Some(ref hb) = t.hot_out_buf {
-                        t.d_moe_out
-                            .copy_h2d(arena, cl, hb, 0, total_m * hidden * 2, None, &[])?;
-                    }
+            if let Some(ref hb) = hot_buf {
+                let cl = rt.compute()?;
+                h2d_slice(arena, cl, io[0], x_buf, 0, row_b)?;
+                if prior_init {
+                    h2d_slice(arena, cl, io[2], hb, 0, row_b)?;
                 }
             }
-            let (mut pcie_used, mut meta_used, mut meta_cursor) =
+            let (mut pcie_used, mut meta_used, mut meta_cur) =
                 ([false, false], [false, false], 0usize);
 
-            for (w, wave) in sc.gpu_cold_list.chunks(bank_experts).enumerate() {
-                let pbank = w & 1;
-                let mut p_pend = pcie_used[pbank];
-                stage_and_copy_wave(
-                    runtime,
-                    arena,
-                    h_pcie_stage,
-                    host_layer,
-                    pcie_slices,
-                    pcie_gs,
-                    layer_gs,
-                    part_bytes,
-                    wave,
-                    pbank,
-                    bank_experts,
-                    &ev_dma[pbank],
-                    &ev_wave_compute[pbank],
-                    &mut p_pend,
-                )?;
+            for (wi, wave) in sc.gpu_cold_list.chunks(bank_exp).enumerate() {
+                let pbk = wi & 1;
+                if pcie_used[pbk] {
+                    ev_wc[pbk].wait()?;
+                }
+                let (sbase, mut offs) = (pbk * bank_exp, [0usize; 6]);
+                offs[0] = sbase * stage_stride;
+                for i in 1..6 {
+                    offs[i] = offs[i - 1] + bank_exp * eb[i - 1];
+                }
+                let st = stg.as_bytes_mut();
+                for (i, ge) in wave.iter().enumerate() {
+                    let raws = host.view_raw_bytes(ge.eid, pb[0], pb[1], pb[2], pb[3])?;
+                    let gg: &[u8] = if gu_gs_b > 0 {
+                        bytemuck::cast_slice(&lgs.0[2 * ge.eid..2 * ge.eid + 2])
+                    } else {
+                        &[]
+                    };
+                    let dg_b = lgs.1.get(ge.eid).copied().unwrap_or(0.0).to_le_bytes();
+                    let dg = if dn_gs_b > 0 { &dg_b[..] } else { &[] };
+                    for (p, src) in [raws[0], raws[1], gg, raws[2], dg, raws[3]]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        if !src.is_empty() {
+                            let b = offs[p] + i * eb[p];
+                            st[b..b + eb[p]].copy_from_slice(src);
+                        }
+                    }
+                }
+                ev_dma[pbk].reset()?;
+                let (copy_l, wn) = (rt.copy()?, wave.len());
+                for p in 0..6 {
+                    if eb[p] > 0 {
+                        let (d, sig) = (
+                            dsts[p].offset_bytes(sbase * eb[p]),
+                            (p == 5).then_some(&ev_dma[pbk]),
+                        );
+                        d.copy_h2d(arena, copy_l, stg, offs[p], wn * eb[p], sig, NO_WAIT)?;
+                    }
+                }
 
-                let (mut cur, mut next_cur) = (vec![0usize; wave.len()], vec![0usize; wave.len()]);
-                let (prior_wrote, mut need_dma_dep, mut tok_lo) =
-                    (w > 0 || t.prior_wrote_initial, true, 0usize);
-
+                let (mut cur, mut next_cur, mut cand) =
+                    (vec![0usize; wn], vec![0usize; wn], vec![0usize; wn]);
+                let (prior_w, mut need_dep, mut tok_lo) = (wi > 0 || prior_init, true, 0usize);
                 while tok_lo < total_m {
-                    let mut tok_hi = total_m;
-                    if !measure_wave_subrange(
-                        wave,
-                        &sc.cold_tok_ids,
-                        &cur,
-                        tok_hi,
-                        t.max_wave_pairs,
-                        t.max_groups,
-                        &mut next_cur,
-                    ) {
-                        let mut lo_hi = (tok_lo + tok_step).min(total_m);
-                        let mut cand = vec![0usize; wave.len()];
-                        if !measure_wave_subrange(
-                            wave,
-                            &sc.cold_tok_ids,
-                            &cur,
-                            lo_hi,
-                            t.max_wave_pairs,
-                            t.max_groups,
-                            &mut cand,
-                        ) {
-                            lo_hi = tok_lo + 1;
-                            let _ = measure_wave_subrange(
-                                wave,
-                                &sc.cold_tok_ids,
-                                &cur,
-                                lo_hi,
-                                t.max_wave_pairs,
-                                t.max_groups,
-                                &mut cand,
+                    let measure = |hi: usize, ends: &mut [usize]| {
+                        let (mut p, mut g) = (0, 0);
+                        for (i, ge) in wave.iter().enumerate() {
+                            let tk = sc.cold_tok_ids[ge.off + cur[i]..ge.off + ge.cnt]
+                                .partition_point(|&t| t < hi);
+                            (ends[i], p, g) = (
+                                cur[i] + tk,
+                                p + tk,
+                                g + tk.div_ceil(PREFILL_META_GROUP_STRIDE),
                             );
                         }
-                        tok_hi = lo_hi;
-                        next_cur.copy_from_slice(&cand);
-                        while tok_hi < total_m {
+                        p <= max_pairs && g <= mcfg.0
+                    };
+                    let mut tok_hi = total_m;
+                    if !measure(total_m, &mut next_cur) {
+                        tok_hi = (tok_lo + tok_step).min(total_m);
+                        if !measure(tok_hi, &mut cand) {
+                            tok_hi = tok_lo + 1;
+                            let _ = measure(tok_hi, &mut cand);
+                        }
+                        loop {
+                            next_cur.copy_from_slice(&cand);
                             let try_hi = (tok_hi + tok_step).min(total_m);
-                            if !measure_wave_subrange(
-                                wave,
-                                &sc.cold_tok_ids,
-                                &cur,
-                                try_hi,
-                                t.max_wave_pairs,
-                                t.max_groups,
-                                &mut cand,
-                            ) {
+                            if tok_hi >= total_m || !measure(try_hi, &mut cand) {
                                 break;
                             }
                             tok_hi = try_hi;
-                            next_cur.copy_from_slice(&cand);
                         }
                     }
 
-                    let (sub_m, mbank) = (tok_hi - tok_lo, meta_cursor & 1);
-                    meta_cursor += 1;
-                    if meta_used[mbank] {
-                        ev_wave_meta[mbank].wait()?;
+                    let (sub_m, mbk) = (tok_hi - tok_lo, meta_cur & 1);
+                    meta_cur += 1;
+                    if meta_used[mbk] {
+                        ev_wm[mbk].wait()?;
                     }
-
-                    let (mut w_groups, mut w_pairs) = (0usize, 0i32);
+                    let (mut wg, mut wp) = (0usize, 0i32);
                     {
-                        let meta = MoeMetaMut::from_bytes_mut(
-                            &mut t.h_wave_meta[mbank].as_bytes_mut()[..t.meta_bytes],
-                            t.max_groups,
-                            t.max_m,
-                            sub_m,
-                        );
+                        let mb = &mut h_meta[mbk].as_bytes_mut()[..mcfg.2];
+                        let mut meta = MoeMetaMut::from_bytes_mut(mb, mcfg.0, mcfg.1, sub_m);
                         for (i, ge) in wave.iter().enumerate() {
-                            let (slot, p_beg, p_end) =
-                                ((pbank * bank_experts + i) as i32, cur[i], next_cur[i]);
-                            for p in (p_beg..p_end).step_by(PREFILL_META_GROUP_STRIDE) {
-                                let g_cnt = (p_end - p).min(PREFILL_META_GROUP_STRIDE);
-                                meta.group_slots[w_groups] = slot;
-                                meta.group_tok_cnt[w_groups] = g_cnt as i32;
-                                let g_base = w_groups * PREFILL_META_GROUP_STRIDE;
-                                for r in 0..g_cnt {
+                            let (slot, pbeg, pend) = ((sbase + i) as i32, cur[i], next_cur[i]);
+                            for p in (pbeg..pend).step_by(PREFILL_META_GROUP_STRIDE) {
+                                let gc = (pend - p).min(PREFILL_META_GROUP_STRIDE);
+                                (meta.group_slots[wg], meta.group_tok_cnt[wg]) = (slot, gc as i32);
+                                let gb = wg * PREFILL_META_GROUP_STRIDE;
+                                for r in 0..gc {
                                     let idx = ge.off + p + r;
-                                    let rel_tok = sc.cold_tok_ids[idx] - tok_lo;
-                                    let pid = w_pairs;
-                                    w_pairs += 1;
-                                    meta.group_tok_ids[g_base + r] = rel_tok as i32;
-                                    meta.group_pair_ids[g_base + r] = pid;
-                                    meta.group_tok_wts[g_base + r] = sc.cold_wts[idx];
-                                    let th = meta.tok_hot_cnt[rel_tok] as usize;
-                                    meta.tok_hot_pair_ids[rel_tok * MAX_ROUTED_EXPERTS_CAP + th] =
-                                        pid;
-                                    meta.tok_hot_cnt[rel_tok] = (th + 1) as i32;
+                                    let (tok, wt) =
+                                        (sc.cold_tok_ids[idx] - tok_lo, sc.cold_wts[idx]);
+                                    record_meta_pair(&mut meta, gb + r, tok, wp, wt);
+                                    wp += 1;
                                 }
-                                w_groups += 1;
+                                wg += 1;
                             }
-                            cur[i] = p_end;
+                            cur[i] = pend;
                         }
                     }
 
-                    let cl = runtime.compute()?;
-                    let (y_dst, x_src) = (
-                        t.d_moe_out.offset_bytes(tok_lo * hidden * 2),
-                        t.d_x_norm.offset_bytes(tok_lo * hidden * 2),
+                    let cl = rt.compute()?;
+                    let (x_src, y_dst) = (
+                        io[0].offset_bytes(tok_lo * h * 2),
+                        io[2].offset_bytes(tok_lo * h * 2),
                     );
-                    let dep: &[&Event] = if need_dma_dep { &[&ev_dma[pbank]] } else { &[] };
-                    need_dma_dep = false;
-
-                    if w_groups == 0 {
-                        if !prior_wrote {
-                            cl.fill_zero_at(
+                    let dep: &[&Event] = if need_dep { &[&ev_dma[pbk]] } else { NO_WAIT };
+                    need_dep = false;
+                    if wg == 0 {
+                        if !prior_w {
+                            let (sl, off, nb) = (
                                 arena.slab_mut(y_dst.alloc.slab_idx)?,
                                 y_dst.alloc.offset + y_dst.inner_off,
-                                sub_m * hidden * 2,
-                                None,
-                                dep,
-                            )?;
+                                sub_m * h * 2,
+                            );
+                            cl.fill_zero_at(sl, off, nb, None, dep)?;
                         } else if !dep.is_empty() {
                             cl.barrier(None, dep)?;
                         }
                     } else {
-                        ev_wave_meta[mbank].reset()?;
-                        t.d_meta.copy_h2d(
-                            arena,
-                            cl,
-                            &t.h_wave_meta[mbank],
-                            t.meta_bytes,
-                            Some(&ev_wave_meta[mbank]),
-                            dep,
-                        )?;
-                        meta_used[mbank] = true;
-                        let addrs = moe_meta_addrs(t.d_meta.addr(), t.max_groups, t.max_m);
-                        dispatch_moe_gu_grouped(
-                            catalog,
-                            cl,
-                            gu_quant,
-                            x_src.addr,
-                            pcie_slices[0].addr,
-                            pcie_slices[1].addr,
-                            pcie_gs[0].addr,
-                            addrs.slots,
-                            addrs.cnt,
-                            addrs.tids,
-                            addrs.pids,
-                            d_moe_mid.addr,
-                            w_groups as i32,
-                            inter as i32,
-                            hidden as i32,
-                            caps.0,
-                            caps.1,
-                        )?;
-                        dispatch_moe_dn_grouped(
-                            catalog,
-                            cl,
-                            dn_quant,
-                            d_moe_mid.addr,
-                            pcie_slices[2].addr,
-                            pcie_slices[3].addr,
-                            pcie_gs[1].addr,
-                            addrs.slots,
-                            addrs.cnt,
-                            addrs.pids,
-                            addrs.wts,
-                            addrs.hcnt,
-                            addrs.hpids,
-                            t.d_pair_out.addr,
-                            y_dst.addr,
-                            sub_m as i32,
-                            MAX_ROUTED_EXPERTS_CAP as i32,
-                            w_groups as i32,
-                            hidden as i32,
-                            inter as i32,
-                            prior_wrote.then_some(y_dst.addr),
-                        )?;
+                        ev_wm[mbk].reset()?;
+                        let (hm, len, sig) = (&h_meta[mbk], mcfg.2, Some(&ev_wm[mbk]));
+                        let m_addr = match &mut d_meta {
+                            MetaDst::Buf(b) => {
+                                cl.copy_h2d(b, hm, len, sig, dep)?;
+                                b.device_addr()
+                            }
+                            MetaDst::Slice(s) => {
+                                s.copy_h2d(arena, cl, hm, 0, len, sig, dep)?;
+                                s.addr
+                            }
+                        };
+                        meta_used[mbk] = true;
+                        let (mio, meta, cnt) = (
+                            [x_src.addr, io[1].addr, y_dst.addr],
+                            (m_addr, mcfg.0, mcfg.1),
+                            (sub_m as i32, wg as i32, prior_w),
+                        );
+                        dispatch_grouped_moe(&mctx, cl, pw, mio, meta, cnt)?;
                     }
                     tok_lo = tok_hi;
                 }
-                ev_wave_compute[pbank].reset()?;
-                runtime
-                    .compute()?
-                    .barrier(Some(&ev_wave_compute[pbank]), &[])?;
-                pcie_used[pbank] = true;
+                ev_wc[pbk].reset()?;
+                rt.compute()?.barrier(Some(&ev_wc[pbk]), NO_WAIT)?;
+                pcie_used[pbk] = true;
             }
-            if t.download_moe_out {
-                if let Some(hb) = t.hot_out_buf {
-                    let cl = runtime.compute()?;
-                    t.d_moe_out
-                        .copy_d2h(arena, cl, hb, 0, total_m * hidden * 2, None, &[])?;
-                    cl.synchronize()?;
-                }
+            if let Some(hb) = hot_buf.as_deref_mut() {
+                let cl = rt.compute()?;
+                d2h_slice(arena, cl, io[2], hb, 0, row_b)?;
+                cl.synchronize()?;
             }
-            for b in 0..2 {
-                if meta_used[b] {
-                    ev_wave_meta[b].wait()?;
+            for (u, ev) in meta_used.into_iter().zip(ev_wm) {
+                if u {
+                    ev.wait()?;
                 }
             }
             Ok(())
         })();
-
-        if let Some(ch) = cpu_handle {
+        if let Some(ch) = cpu_h {
             cpu_res = ch
                 .join()
                 .unwrap_or_else(|_| Err(EngineError::Runtime("cpu cold worker panicked".into())));
         }
     });
-
     gpu_res?;
     cpu_res?;
     Ok((true, has_cpu))

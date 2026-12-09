@@ -2,20 +2,22 @@
 
 use std::path::Path;
 
-use crate::policy::residency::{prompt_fill_swap_budget, SwapDecision};
-use crate::policy::ExpertResidencyTracker;
 use half::f16;
 use xedeek_core::TensorDType;
 use xedeek_cpu_moe::MoeWeightFormat;
 use xedeek_hf::PackedExpertBank;
-use xedeek_l0::{DeviceArena, Event, ImmediateList, PinnedHostBuffer};
+use xedeek_l0::{DeviceArena, Event, EventPool, ImmediateList, L0Context, PinnedHostBuffer};
 
 use crate::causal_target::ExpertByteLens;
 use crate::flash_next::model_types::{DevSlice, HostLayerColdExperts, LoadedModel};
 pub(crate) use crate::flash_next::prep::hot_order::{
-    parse_persisted_hot_order, resolve_persisted_layer_order, PersistedHotOrder,
+    resolve_persisted_layer_order, try_load_persisted_hot_order, PersistedHotOrder,
 };
+use crate::policy::residency::{prompt_fill_swap_budget, SwapDecision};
+use crate::policy::ExpertResidencyTracker;
 use crate::EngineError;
+
+const NO_WAIT: &[&Event] = &[];
 
 /// Converts [`TensorDType`] into [`MoeWeightFormat`].
 pub(crate) fn dtype_to_moe_fmt(dt: TensorDType) -> Result<MoeWeightFormat, EngineError> {
@@ -29,178 +31,126 @@ pub(crate) fn dtype_to_moe_fmt(dt: TensorDType) -> Result<MoeWeightFormat, Engin
 }
 
 /// Seeds initial hot expert ordering from persisted `hot_order_*.bin`, router bias, or router norm.
-pub(crate) fn seed_layer_hot_order(
+pub(super) fn seed_layer_hot_order(
     residency: &mut ExpertResidencyTracker,
     layer: usize,
-    num_experts: usize,
+    num_e: usize,
     hidden: usize,
     rw_bytes: &[u8],
     rb_bytes: Option<&[u8]>,
     persisted: Option<&PersistedHotOrder>,
 ) -> Result<(), EngineError> {
-    if let Some(order) = resolve_persisted_layer_order(layer, num_experts, persisted) {
-        residency.init_hot_order(layer as u32, &order)?;
-        return Ok(());
+    if let Some(order) = resolve_persisted_layer_order(layer, num_e, persisted) {
+        return Ok(residency.init_hot_order(layer as u32, &order)?);
     }
-    let scores: Vec<f32> = if let Some(rb) = rb_bytes.filter(|b| b.len() >= num_experts * 4) {
+    let scores: Vec<f32> = if let Some(rb) = rb_bytes.filter(|b| b.len() >= num_e * 4) {
         rb.as_chunks::<4>()
             .0
             .iter()
-            .take(num_experts)
+            .take(num_e)
             .map(|c| f32::from_le_bytes(*c))
             .collect()
     } else {
-        (0..num_experts)
+        (0..num_e)
             .map(|e| {
-                let row = &rw_bytes[e * hidden * 2..(e + 1) * hidden * 2];
-                row.as_chunks::<2>()
+                let r = &rw_bytes[e * hidden * 2..(e + 1) * hidden * 2];
+                r.as_chunks::<2>()
                     .0
                     .iter()
-                    .map(|c| {
-                        let v = f16::from_bits(u16::from_le_bytes(*c)).to_f32();
-                        v * v
-                    })
-                    .sum::<f32>()
+                    .map(|c| f16::from_bits(u16::from_le_bytes(*c)).to_f32().powi(2))
+                    .sum()
             })
             .collect()
     };
-    let mut order: Vec<u32> = (0..num_experts as u32).collect();
+    let mut order: Vec<u32> = (0..num_e as u32).collect();
     order.sort_by(|&a, &b| {
         scores[b as usize]
             .total_cmp(&scores[a as usize])
             .then(a.cmp(&b))
     });
-    residency.init_heuristic_hot_order(layer as u32, &order)?;
-    Ok(())
+    Ok(residency.init_heuristic_hot_order(layer as u32, &order)?)
 }
 
-/// Moves packed per-layer MoE expert banks into [`HostLayerColdExperts`] (either owned heap
-/// vectors or an unlinked `O_TMPFILE` mmap inside `spill_dir`) and returns optional NVFP4
-/// per-expert global scale vectors.
-pub(crate) fn cold_experts_from_banks(
+fn unpack_bank(bank: PackedExpertBank) -> (Vec<u32>, Vec<u16>, Vec<u8>, Vec<f32>) {
+    match bank {
+        PackedExpertBank::W4a16 { qw, sc, .. } | PackedExpertBank::W3a16 { qw, sc, .. } => {
+            (qw, sc, Vec::new(), Vec::new())
+        }
+        PackedExpertBank::Nvfp4 {
+            qw,
+            sc,
+            global_scales,
+            ..
+        } => (qw, Vec::new(), sc, global_scales),
+    }
+}
+
+/// Moves packed per-layer MoE expert banks into [`HostLayerColdExperts`] and returns optional NVFP4 scales.
+pub(super) fn cold_experts_from_banks(
     gu_bank: PackedExpertBank,
     dn_bank: PackedExpertBank,
     spill_dir: Option<&Path>,
 ) -> Result<(HostLayerColdExperts, Vec<f32>, Vec<f32>), EngineError> {
-    let (gu_qw, gu_sc, gu_nv_sc, gu_gs) = match gu_bank {
-        PackedExpertBank::W4a16 { qw, sc, .. } | PackedExpertBank::W3a16 { qw, sc, .. } => {
-            (qw, sc, Vec::new(), Vec::new())
-        }
-        PackedExpertBank::Nvfp4 {
-            qw,
-            sc,
-            global_scales,
-            ..
-        } => (qw, Vec::new(), sc, global_scales),
+    let ((gq, gs, gn, ggs), (dq, ds, dn, dgs)) = (unpack_bank(gu_bank), unpack_bank(dn_bank));
+    let cold = match spill_dir {
+        Some(d) => HostLayerColdExperts::from_tmpfile_mmap(d, &gq, &gs, &gn, &dq, &ds, &dn)?,
+        None => HostLayerColdExperts::from_heap(gq, gs, gn, dq, ds, dn),
     };
-    let (dn_qw, dn_sc, dn_nv_sc, dn_gs) = match dn_bank {
-        PackedExpertBank::W4a16 { qw, sc, .. } | PackedExpertBank::W3a16 { qw, sc, .. } => {
-            (qw, sc, Vec::new(), Vec::new())
-        }
-        PackedExpertBank::Nvfp4 {
-            qw,
-            sc,
-            global_scales,
-            ..
-        } => (qw, Vec::new(), sc, global_scales),
-    };
-    let cold = if let Some(dir) = spill_dir {
-        // Stream this layer directly into an unlinked `O_TMPFILE` mapping so transient heap
-        // vectors drop immediately before the next layer loads.
-        HostLayerColdExperts::from_tmpfile_mmap(
-            dir, &gu_qw, &gu_sc, &gu_nv_sc, &dn_qw, &dn_sc, &dn_nv_sc,
-        )?
-    } else {
-        HostLayerColdExperts::from_heap(gu_qw, gu_sc, gu_nv_sc, dn_qw, dn_sc, dn_nv_sc)
-    };
-    Ok((cold, gu_gs, dn_gs))
+    Ok((cold, ggs, dgs))
 }
 
-/// Packs one layer's hot expert slots into double-buffered pinned host memory and issues async H2D.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors double-buffered async H2D hot-slot staging state"
-)]
-pub(crate) fn upload_layer_hot_experts(
-    layer: usize,
-    lcap: usize,
-    owners: &[u32],
-    cold: &HostLayerColdExperts,
-    lens: ExpertByteLens,
-    hot_slices: [DevSlice; 4],
-    weight_arena: &mut DeviceArena,
-    list: &mut ImmediateList,
-    stages: &mut [PinnedHostBuffer; 2],
-    promo_events: &[Event; 2],
-    promo_pending: &mut [bool; 2],
-) -> Result<(), EngineError> {
-    let b_idx = layer & 1;
-    if promo_pending[b_idx] {
-        promo_events[b_idx].wait()?;
-        promo_events[b_idx].reset()?;
-        promo_pending[b_idx] = false;
-    }
-    let off_gu_qw = 0usize;
-    let off_gu_sc = lcap * lens.gu_qw;
-    let off_dn_qw = off_gu_sc + lcap * lens.gu_sc;
-    let off_dn_sc = off_dn_qw + lcap * lens.dn_qw;
+/// Double-buffered pinned staging + sync events for async per-layer hot expert H2D upload.
+pub(super) struct HotUploadBufs([PinnedHostBuffer; 2], [Event; 2], [bool; 2]);
 
-    let dst = stages[b_idx].as_bytes_mut();
-    for (s, &owner) in owners.iter().take(lcap).enumerate() {
-        let [gu_qw_raw, gu_sc_raw, dn_qw_raw, dn_sc_raw] = cold.view_raw_bytes(
-            owner as usize,
-            lens.gu_qw,
-            lens.gu_sc,
-            lens.dn_qw,
-            lens.dn_sc,
-        )?;
-        dst[off_gu_qw + s * lens.gu_qw..off_gu_qw + (s + 1) * lens.gu_qw]
-            .copy_from_slice(gu_qw_raw);
-        dst[off_gu_sc + s * lens.gu_sc..off_gu_sc + (s + 1) * lens.gu_sc]
-            .copy_from_slice(gu_sc_raw);
-        dst[off_dn_qw + s * lens.dn_qw..off_dn_qw + (s + 1) * lens.dn_qw]
-            .copy_from_slice(dn_qw_raw);
-        dst[off_dn_sc + s * lens.dn_sc..off_dn_sc + (s + 1) * lens.dn_sc]
-            .copy_from_slice(dn_sc_raw);
+impl HotUploadBufs {
+    pub(super) fn new(ctx: &L0Context, max_hot_b: usize) -> Result<Option<Self>, EngineError> {
+        if max_hot_b == 0 {
+            return Ok(None);
+        }
+        let p = || PinnedHostBuffer::alloc_aligned(ctx, max_hot_b);
+        let pool = EventPool::new(ctx, 2)?;
+        let ev = [pool.create_event()?, pool.create_event()?];
+        Ok(Some(Self([p()?, p()?], ev, [false, false])))
     }
-    hot_slices[0].copy_h2d(
-        weight_arena,
-        list,
-        &stages[b_idx],
-        off_gu_qw,
-        lcap * lens.gu_qw,
-        None,
-        &[],
-    )?;
-    hot_slices[1].copy_h2d(
-        weight_arena,
-        list,
-        &stages[b_idx],
-        off_gu_sc,
-        lcap * lens.gu_sc,
-        None,
-        &[],
-    )?;
-    hot_slices[2].copy_h2d(
-        weight_arena,
-        list,
-        &stages[b_idx],
-        off_dn_qw,
-        lcap * lens.dn_qw,
-        None,
-        &[],
-    )?;
-    hot_slices[3].copy_h2d(
-        weight_arena,
-        list,
-        &stages[b_idx],
-        off_dn_sc,
-        lcap * lens.dn_sc,
-        Some(&promo_events[b_idx]),
-        &[],
-    )?;
-    promo_pending[b_idx] = true;
-    Ok(())
+
+    pub(super) fn upload_layer(
+        &mut self,
+        layer: usize,
+        owners: &[u32],
+        cold: &HostLayerColdExperts,
+        lens: ExpertByteLens,
+        hot: [DevSlice; 4],
+        arena: &mut DeviceArena,
+        list: &mut ImmediateList,
+    ) -> Result<(), EngineError> {
+        let (b, lcap) = (layer & 1, owners.len());
+        if self.2[b] {
+            self.1[b].wait()?;
+            self.1[b].reset()?;
+            self.2[b] = false;
+        }
+        let pl = [lens.gu_qw, lens.gu_sc, lens.dn_qw, lens.dn_sc];
+        let po = [
+            0,
+            lcap * pl[0],
+            lcap * (pl[0] + pl[1]),
+            lcap * (pl[0] + pl[1] + pl[2]),
+        ];
+        let dst = self.0[b].as_bytes_mut();
+        for (s, &owner) in owners.iter().enumerate() {
+            let raws = cold.view_raw_bytes(owner as usize, pl[0], pl[1], pl[2], pl[3])?;
+            for i in 0..4 {
+                let off = po[i] + s * pl[i];
+                dst[off..off + pl[i]].copy_from_slice(raws[i]);
+            }
+        }
+        for i in 0..4 {
+            let (sig, off, len) = ((i == 3).then_some(&self.1[b]), po[i], lcap * pl[i]);
+            hot[i].copy_h2d(arena, list, &self.0[b], off, len, sig, NO_WAIT)?;
+        }
+        self.2[b] = true;
+        Ok(())
+    }
 }
 
 /// Uploads one promoted expert to VRAM, updates `residency` and `h_slot_table`, and stages `d_slot_table` H2D.
@@ -214,109 +164,61 @@ pub(crate) fn execute_expert_swap(
         model.ev_promo.wait()?;
         *promo_ev_pending = false;
     }
-    let layer = dec.layer_idx as usize;
-    let num_e = model.config.num_experts as usize;
-    let (gu_qw_b, gu_sc_b, dn_qw_b, dn_sc_b) = (
+    let (l, num_e, eid) = (
+        dec.layer_idx as usize,
+        model.config.num_experts as usize,
+        dec.promote_expert as usize,
+    );
+    let pl = [
         model.gu_qw_u32 * 4,
         model.gu_sc_bytes,
         model.dn_qw_u32 * 4,
         model.dn_sc_bytes,
-    );
-    let (expert_bytes, row_bytes_len) = (gu_qw_b + gu_sc_b + dn_qw_b + dn_sc_b, num_e * 2);
-    let promote_eid = dec.promote_expert as usize;
-    let [gu_qw_raw, gu_sc_raw, dn_qw_raw, dn_sc_raw] =
-        model.host_layers[layer].view_raw_bytes(promote_eid, gu_qw_b, gu_sc_b, dn_qw_b, dn_sc_b)?;
+    ];
+    let raws = model.host_layers[l].view_raw_bytes(eid, pl[0], pl[1], pl[2], pl[3])?;
+    let dl = &model.layers[l];
+    let gg: &[u8] = if dl.hot_gu_gs.addr != 0 {
+        bytemuck::cast_slice(&model.layer_experts_gu_gs[l][2 * eid..2 * eid + 2])
+    } else {
+        &[]
+    };
+    let dg_b = model.layer_experts_dn_gs[l]
+        .get(eid)
+        .copied()
+        .unwrap_or(0.0)
+        .to_le_bytes();
+    let dg: &[u8] = if dl.hot_dn_gs.addr != 0 { &dg_b } else { &[] };
+    let dsts = [
+        dl.hot_gu_qw,
+        dl.hot_gu_sc,
+        dl.hot_dn_qw,
+        dl.hot_dn_sc,
+        dl.hot_gu_gs,
+        dl.hot_dn_gs,
+    ];
+    let srcs = [raws[0], raws[1], raws[2], raws[3], gg, dg];
+    let (mut offs, mut lens, mut used) = ([0usize; 6], [0usize; 6], 0usize);
     let st = model.h_promo_stage.as_bytes_mut();
-    st[..gu_qw_b].copy_from_slice(gu_qw_raw);
-    st[gu_qw_b..gu_qw_b + gu_sc_b].copy_from_slice(gu_sc_raw);
-    st[gu_qw_b + gu_sc_b..gu_qw_b + gu_sc_b + dn_qw_b].copy_from_slice(dn_qw_raw);
-    st[gu_qw_b + gu_sc_b + dn_qw_b..expert_bytes].copy_from_slice(dn_sc_raw);
-    let mut stage_used = expert_bytes;
-    let gu_gs_off = if model.layers[layer].hot_gu_gs.addr != 0 {
-        let off = stage_used;
-        let g = &model.layer_experts_gu_gs[layer];
-        st[off..off + 4].copy_from_slice(&g[2 * promote_eid].to_le_bytes());
-        st[off + 4..off + 8].copy_from_slice(&g[2 * promote_eid + 1].to_le_bytes());
-        stage_used += 8;
-        Some(off)
-    } else {
-        None
-    };
-    let dn_gs_off = if model.layers[layer].hot_dn_gs.addr != 0 {
-        let off = stage_used;
-        let d = &model.layer_experts_dn_gs[layer];
-        st[off..off + 4].copy_from_slice(&d[promote_eid].to_le_bytes());
-        stage_used += 4;
-        Some(off)
-    } else {
-        None
-    };
+    for i in 0..6 {
+        (offs[i], lens[i]) = (used, srcs[i].len());
+        st[used..used + lens[i]].copy_from_slice(srcs[i]);
+        used += lens[i];
+    }
 
-    let (slot, dl) = (dec.vram_slot as usize, &model.layers[layer]);
+    let slot = dec.vram_slot as usize;
     let list = if is_prompt_fill {
         model.runtime.compute()?
     } else {
         model.runtime.copy()?
     };
-    dl.hot_gu_qw.offset_bytes(slot * gu_qw_b).copy_h2d(
-        &mut model.weight_arena,
-        list,
-        &model.h_promo_stage,
-        0,
-        gu_qw_b,
-        None,
-        &[],
-    )?;
-    dl.hot_gu_sc.offset_bytes(slot * gu_sc_b).copy_h2d(
-        &mut model.weight_arena,
-        list,
-        &model.h_promo_stage,
-        gu_qw_b,
-        gu_sc_b,
-        None,
-        &[],
-    )?;
-    dl.hot_dn_qw.offset_bytes(slot * dn_qw_b).copy_h2d(
-        &mut model.weight_arena,
-        list,
-        &model.h_promo_stage,
-        gu_qw_b + gu_sc_b,
-        dn_qw_b,
-        None,
-        &[],
-    )?;
-    dl.hot_dn_sc.offset_bytes(slot * dn_sc_b).copy_h2d(
-        &mut model.weight_arena,
-        list,
-        &model.h_promo_stage,
-        gu_qw_b + gu_sc_b + dn_qw_b,
-        dn_sc_b,
-        None,
-        &[],
-    )?;
-    if let Some(off) = gu_gs_off {
-        dl.hot_gu_gs.offset_bytes(slot * 8).copy_h2d(
-            &mut model.weight_arena,
-            list,
-            &model.h_promo_stage,
-            off,
-            8,
-            None,
-            &[],
-        )?;
+    let (arena, stg) = (&mut model.weight_arena, &model.h_promo_stage);
+    for i in 0..6 {
+        let (o, n) = (offs[i], lens[i]);
+        if n > 0 {
+            let d = dsts[i].offset_bytes(slot * n);
+            d.copy_h2d(arena, list, stg, o, n, None, NO_WAIT)?;
+        }
     }
-    if let Some(off) = dn_gs_off {
-        dl.hot_dn_gs.offset_bytes(slot * 4).copy_h2d(
-            &mut model.weight_arena,
-            list,
-            &model.h_promo_stage,
-            off,
-            4,
-            None,
-            &[],
-        )?;
-    }
-
     if is_prompt_fill {
         model.residency.commit_swap(dec, true)?;
     } else {
@@ -324,33 +226,31 @@ pub(crate) fn execute_expert_swap(
         model.residency.finish_swap(dec)?;
     }
 
-    let row_base = layer * num_e;
-    model.h_slot_table[row_base + (dec.evict_expert as usize)] = -1;
-    model.h_slot_table[row_base + (dec.promote_expert as usize)] = dec.vram_slot;
-    let row_off = if model.h_promo_stage.len() >= stage_used + row_bytes_len {
-        stage_used
+    let (rb, rlen) = (l * num_e, num_e * 2);
+    (
+        model.h_slot_table[rb + dec.evict_expert as usize],
+        model.h_slot_table[rb + eid],
+    ) = (-1, dec.vram_slot);
+    let roff = if model.h_promo_stage.len() >= used + rlen {
+        used
     } else {
         list.synchronize()?;
         0
     };
-    let row_bytes: &[u8] = bytemuck::cast_slice(&model.h_slot_table[row_base..row_base + num_e]);
-    model.h_promo_stage.as_bytes_mut()[row_off..row_off + row_bytes_len].copy_from_slice(row_bytes);
+    let row_b: &[u8] = bytemuck::cast_slice(&model.h_slot_table[rb..rb + num_e]);
+    model.h_promo_stage.as_bytes_mut()[roff..roff + rlen].copy_from_slice(row_b);
     model.ev_promo.reset()?;
-    list.copy_h2d_at(
+    let (dst, stg, ev) = (
         &mut model.d_slot_table,
-        row_base * 2,
         &model.h_promo_stage,
-        row_off,
-        row_bytes_len,
         Some(&model.ev_promo),
-        &[],
-    )?;
+    );
+    list.copy_h2d_at(dst, rb * 2, stg, roff, rlen, ev, NO_WAIT)?;
     *promo_ev_pending = true;
     Ok(())
 }
 
-/// Promotes hot experts identified during prefill (`from_sketch = false`) or prefix restore
-/// (`from_sketch = true`) before decode begins.
+/// Promotes hot experts identified during prefill (`from_sketch = false`) or prefix restore (`from_sketch = true`).
 pub(crate) fn apply_prompt_hot_fill(
     model: &mut LoadedModel,
     from_sketch: bool,
@@ -359,27 +259,26 @@ pub(crate) fn apply_prompt_hot_fill(
     if !model.enable_eplb || !model.residency.has_prompt_hot_fill_candidates(from_sketch) {
         return Ok(());
     }
-    let num_e = model.config.num_experts as usize;
-    let mut decisions: Vec<SwapDecision> = Vec::new();
-    let mut promo_pending = false;
-    let is_cold_start = !from_sketch && model.residency.is_cold_warmup();
+    let (num_e, mut decisions, mut pend) = (model.config.num_experts as usize, Vec::new(), false);
+    let is_cold = !from_sketch && model.residency.is_cold_warmup();
     for l in 0..model.layers.len() {
         let lcap = model.layer_hot_caps[l] as usize;
-        if lcap == 0 || lcap >= num_e {
-            continue;
-        }
-        let max_swaps = prompt_fill_swap_budget(lcap, prompt_tokens, is_cold_start);
-        if max_swaps == 0 {
+        let max_sw = if lcap == 0 || lcap >= num_e {
+            0
+        } else {
+            prompt_fill_swap_budget(lcap, prompt_tokens, is_cold)
+        };
+        if max_sw == 0 {
             continue;
         }
         model
             .residency
-            .plan_prompt_hot_fill(l as u32, max_swaps, &mut decisions, from_sketch)?;
+            .plan_prompt_hot_fill(l as u32, max_sw, &mut decisions, from_sketch)?;
         for dec in &decisions {
-            execute_expert_swap(model, dec, true, &mut promo_pending)?;
+            execute_expert_swap(model, dec, true, &mut pend)?;
         }
     }
-    if promo_pending {
+    if pend {
         model.ev_promo.wait()?;
     }
     Ok(())

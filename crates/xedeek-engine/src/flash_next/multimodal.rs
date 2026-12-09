@@ -11,41 +11,59 @@ use xedeek_runtime::api::MultimodalEmbedding;
 use crate::causal_target::upload_buf;
 use crate::EngineError;
 
-/// Spatial merge factor for Qwen4-VL (`2x2` patches merged per LLM visual token).
 const SPATIAL_MERGE_SIZE: u32 = 2;
 
 /// Active per-request multimodal state attached to [`LoadedModel`](super::model_types::LoadedModel).
-///
-/// Allocated only while a multimodal request is executing and dropped immediately on completion,
-/// keeping steady-state and text-only VRAM overhead at `0 B`.
 pub(crate) struct ActiveMultimodalState {
-    /// Visual embeddings sorted by `token_offset`.
     pub(crate) inputs: Vec<MultimodalEmbedding>,
-    /// Precomputed interleaved M-RoPE `cos` table on device (`[cap_tokens, half_rot]` f32).
     d_rope_cos: DeviceBuffer,
-    /// Precomputed interleaved M-RoPE `sin` table on device (`[cap_tokens, half_rot]` f32).
     d_rope_sin: DeviceBuffer,
-    /// Host mirror of `cos` bytes (`[cap_tokens, half_rot]` f32) for seamless growth on long decodes.
     cos_bytes: Vec<u8>,
-    /// Host mirror of `sin` bytes (`[cap_tokens, half_rot]` f32) for seamless growth on long decodes.
     sin_bytes: Vec<u8>,
-    /// Number of positions currently populated in `d_rope_cos` / `d_rope_sin`.
     pub(crate) cap_tokens: usize,
-    /// Post-prefill M-RoPE offset (`cur_pos - prompt_len`) for decode positions `>= prompt_len`.
     pub(crate) rope_delta: i32,
-    /// Rotary half-dimension (`32` for Qwen4-35B-A3B 25% partial RoPE).
     half_rot: usize,
-    /// Base RoPE frequency (`rope_theta`).
     rope_theta: f32,
 }
 
-impl ActiveMultimodalState {
-    /// Returns device virtual addresses `(cos_addr, sin_addr)` for interleaved M-RoPE tables.
-    #[inline]
-    #[must_use]
-    pub(crate) fn rope_addrs(&self) -> (u64, u64) {
-        (self.d_rope_cos.device_addr(), self.d_rope_sin.device_addr())
+fn rope_inv_freqs(half_rot: usize, theta: f32) -> Vec<f64> {
+    let rot_d = (2 * half_rot) as f64;
+    (0..half_rot)
+        .map(|i| 1.0_f64 / f64::from(theta).powf(((2 * i) as f64) / rot_d))
+        .collect()
+}
+
+#[inline]
+fn push_cos_sin(cos: &mut Vec<u8>, sin: &mut Vec<u8>, ang: f64) {
+    cos.extend_from_slice(&(ang.cos() as f32).to_le_bytes());
+    sin.extend_from_slice(&(ang.sin() as f32).to_le_bytes());
+}
+
+fn append_1d_rows(
+    cos: &mut Vec<u8>,
+    sin: &mut Vec<u8>,
+    range: std::ops::Range<usize>,
+    delta: i32,
+    freqs: &[f64],
+) {
+    for pos in range {
+        let p = f64::from((pos as i32) + delta);
+        for &f in freqs {
+            push_cos_sin(cos, sin, p * f);
+        }
     }
+}
+
+/// Builds 1D partial-RoPE `(cos_bytes, sin_bytes)` tables for `0..max_ctx`.
+pub(crate) fn build_1d_rope_cos_sin(
+    max_ctx: usize,
+    half_rot: usize,
+    theta: f32,
+) -> (Vec<u8>, Vec<u8>) {
+    let (freqs, cap) = (rope_inv_freqs(half_rot, theta), max_ctx * half_rot * 4);
+    let (mut cos, mut sin) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
+    append_1d_rows(&mut cos, &mut sin, 0..max_ctx, 0, &freqs);
+    (cos, sin)
 }
 
 /// Validates multimodal inputs, builds `(cos_bytes, sin_bytes)` for `0..cap_tokens`,
@@ -59,146 +77,93 @@ pub(crate) fn build_mrope_cos_sin_tables(
     inputs: &[MultimodalEmbedding],
 ) -> Result<(Vec<u8>, Vec<u8>, i32), EngineError> {
     let axis_map = interleaved_mrope_axis_map(QWEN4_MROPE_SECTION);
+    let err = |m: String| Err(EngineError::Runtime(m));
     if half_rot != axis_map.len() {
-        return Err(EngineError::Runtime(format!(
+        return err(format!(
             "interleaved M-RoPE requires half_rot={} (got {half_rot})",
             axis_map.len()
-        )));
+        ));
     }
     if cap_tokens < prompt_len {
-        return Err(EngineError::Runtime(format!(
+        return err(format!(
             "M-RoPE cap_tokens ({cap_tokens}) < prompt_len ({prompt_len})"
-        )));
+        ));
     }
 
-    let mut segments = Vec::with_capacity(inputs.len() * 2 + 1);
-    let mut cursor = 0usize;
+    let (mut segs, mut cursor) = (Vec::with_capacity(inputs.len() * 2 + 1), 0usize);
     for mm in inputs {
-        let [gt, gh, gw] = mm.grid_thw;
+        let ([gt, gh, gw], off) = (mm.grid_thw, mm.token_offset);
         if gt == 0
             || gh == 0
             || gw == 0
             || !gh.is_multiple_of(SPATIAL_MERGE_SIZE)
             || !gw.is_multiple_of(SPATIAL_MERGE_SIZE)
         {
-            return Err(EngineError::Runtime(format!(
-                "invalid multimodal grid_thw {:?}",
-                mm.grid_thw
-            )));
+            return err(format!("invalid multimodal grid_thw {:?}", mm.grid_thw));
         }
-        let num_tokens = (gt as usize)
-            * ((gh / SPATIAL_MERGE_SIZE) as usize)
-            * ((gw / SPATIAL_MERGE_SIZE) as usize);
-        let expected_f16 = num_tokens * hidden_size;
-        if mm.embeddings_f16.len() != expected_f16 {
-            return Err(EngineError::Runtime(format!(
-                "multimodal embeddings_f16 len {} != expected {} ({num_tokens} tokens * hidden {hidden_size})",
-                mm.embeddings_f16.len(),
-                expected_f16
-            )));
+        let n_tok = (gt * (gh / SPATIAL_MERGE_SIZE) * (gw / SPATIAL_MERGE_SIZE)) as usize;
+        let exp = n_tok * hidden_size;
+        if mm.embeddings_f16.len() != exp {
+            return err(format!(
+                "multimodal embeddings_f16 len {} != expected {exp}",
+                mm.embeddings_f16.len()
+            ));
         }
-        if mm.token_offset < cursor {
-            return Err(EngineError::Runtime(format!(
-                "multimodal token_offset {} overlaps or is unsorted (cursor={cursor})",
-                mm.token_offset
-            )));
+        if off < cursor || off + n_tok > prompt_len {
+            return err(format!(
+                "multimodal span [{off}..{}] out of bounds (cursor={cursor}, prompt={prompt_len})",
+                off + n_tok
+            ));
         }
-        if mm.token_offset + num_tokens > prompt_len {
-            return Err(EngineError::Runtime(format!(
-                "multimodal span [{}..{}] exceeds prompt_len {prompt_len}",
-                mm.token_offset,
-                mm.token_offset + num_tokens
-            )));
-        }
-        if mm.token_offset > cursor {
-            segments.push(MropeSegment::Text {
-                count: mm.token_offset - cursor,
+        if off > cursor {
+            segs.push(MropeSegment::Text {
+                count: off - cursor,
             });
         }
-        segments.push(MropeSegment::Vision {
+        segs.push(MropeSegment::Vision {
             grid_thw: mm.grid_thw,
         });
-        cursor = mm.token_offset + num_tokens;
+        cursor = off + n_tok;
     }
     if cursor < prompt_len {
-        segments.push(MropeSegment::Text {
+        segs.push(MropeSegment::Text {
             count: prompt_len - cursor,
         });
     }
 
-    let pos_ids = build_mrope_position_ids(&segments, SPATIAL_MERGE_SIZE)
+    let pos_ids = build_mrope_position_ids(&segs, SPATIAL_MERGE_SIZE)
         .map_err(|e| EngineError::Runtime(format!("M-RoPE position ID build failed: {e}")))?;
     if pos_ids.len() != prompt_len {
-        return Err(EngineError::Runtime(format!(
+        return err(format!(
             "M-RoPE position IDs len {} != prompt_len {prompt_len}",
             pos_ids.len()
-        )));
+        ));
     }
 
-    let rot_dim = (2 * half_rot) as f64;
-    let freqs: Vec<f64> = (0..half_rot)
-        .map(|i| 1.0_f64 / f64::from(rope_theta).powf(((2 * i) as f64) / rot_dim))
-        .collect();
-
-    let mut cos_bytes = Vec::with_capacity(cap_tokens * half_rot * 4);
-    let mut sin_bytes = Vec::with_capacity(cap_tokens * half_rot * 4);
-
-    // Prefill rows: exact interleaved [T, H, W] M-RoPE per rotary frequency pair.
+    let (freqs, cap) = (
+        rope_inv_freqs(half_rot, rope_theta),
+        cap_tokens * half_rot * 4,
+    );
+    let (mut cos, mut sin) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
     for pos in 0..prompt_len {
-        let pt = pos_ids.t[pos];
-        let ph = pos_ids.h[pos];
-        let pw = pos_ids.w[pos];
-        for (i, (&axis, &freq)) in axis_map.iter().zip(freqs.iter()).enumerate() {
-            let _ = i;
+        let (pt, ph, pw) = (pos_ids.t[pos], pos_ids.h[pos], pos_ids.w[pos]);
+        for (&axis, &f) in axis_map.iter().zip(&freqs) {
             let p = match axis {
                 MropeAxis::Temporal => pt,
                 MropeAxis::Height => ph,
                 MropeAxis::Width => pw,
             };
-            let angle = f64::from(p) * freq;
-            cos_bytes.extend_from_slice(&(angle.cos() as f32).to_le_bytes());
-            sin_bytes.extend_from_slice(&(angle.sin() as f32).to_le_bytes());
+            push_cos_sin(&mut cos, &mut sin, f64::from(p) * f);
         }
     }
-
-    // Decode rows: 1D text positions shifted by `rope_delta` (`pos + rope_delta`).
-    append_decode_mrope_rows(
-        &mut cos_bytes,
-        &mut sin_bytes,
-        prompt_len,
-        cap_tokens,
+    append_1d_rows(
+        &mut cos,
+        &mut sin,
+        prompt_len..cap_tokens,
         pos_ids.rope_delta,
-        half_rot,
-        rope_theta,
+        &freqs,
     );
-
-    Ok((cos_bytes, sin_bytes, pos_ids.rope_delta))
-}
-
-fn append_decode_mrope_rows(
-    cos_bytes: &mut Vec<u8>,
-    sin_bytes: &mut Vec<u8>,
-    start_pos: usize,
-    end_pos: usize,
-    rope_delta: i32,
-    half_rot: usize,
-    rope_theta: f32,
-) {
-    if end_pos <= start_pos {
-        return;
-    }
-    let rot_dim = (2 * half_rot) as f64;
-    let freqs: Vec<f64> = (0..half_rot)
-        .map(|i| 1.0_f64 / f64::from(rope_theta).powf(((2 * i) as f64) / rot_dim))
-        .collect();
-    for pos in start_pos..end_pos {
-        let p = (pos as i32) + rope_delta;
-        for &freq in &freqs {
-            let angle = f64::from(p) * freq;
-            cos_bytes.extend_from_slice(&(angle.cos() as f32).to_le_bytes());
-            sin_bytes.extend_from_slice(&(angle.sin() as f32).to_le_bytes());
-        }
-    }
+    Ok((cos, sin, pos_ids.rope_delta))
 }
 
 /// Overwrites the 4 replicated Hyper-Connection streams in `dst_hc_bytes` for any token
@@ -210,32 +175,32 @@ pub(crate) fn overlay_multimodal_embeddings(
     hidden: usize,
     dst_hc_bytes: &mut [u8],
 ) {
-    let emb_bytes = hidden * 2;
-    let chunk_end = pos_start.saturating_add(m);
+    let (emb_b, chunk_end) = (hidden * 2, pos_start.saturating_add(m));
     for mm in inputs {
-        let num_tokens = mm.embeddings_f16.len() / hidden;
-        let mm_start = mm.token_offset;
-        let mm_end = mm_start + num_tokens;
-        let ov_start = pos_start.max(mm_start);
-        let ov_end = chunk_end.min(mm_end);
-        if ov_start >= ov_end {
+        let ov_s = pos_start.max(mm.token_offset);
+        let ov_e = chunk_end.min(mm.token_offset + mm.embeddings_f16.len() / hidden);
+        if ov_s >= ov_e {
             continue;
         }
-        let raw_vis: &[u8] = bytemuck::cast_slice(&mm.embeddings_f16);
-        for global_pos in ov_start..ov_end {
-            let ti = global_pos - pos_start;
-            let vis_idx = global_pos - mm_start;
-            let src = &raw_vis[vis_idx * emb_bytes..(vis_idx + 1) * emb_bytes];
-            let base = ti * 4 * emb_bytes;
+        let raw: &[u8] = bytemuck::cast_slice(&mm.embeddings_f16);
+        for gpos in ov_s..ov_e {
+            let (ti, vi) = (gpos - pos_start, gpos - mm.token_offset);
+            let src = &raw[vi * emb_b..(vi + 1) * emb_b];
             for s in 0..4 {
-                dst_hc_bytes[base + s * emb_bytes..base + (s + 1) * emb_bytes].copy_from_slice(src);
+                let b = (ti * 4 + s) * emb_b;
+                dst_hc_bytes[b..b + emb_b].copy_from_slice(src);
             }
         }
     }
 }
 
 impl ActiveMultimodalState {
-    /// Builds and uploads the per-request interleaved M-RoPE tables for `inputs`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn rope_addrs(&self) -> (u64, u64) {
+        (self.d_rope_cos.device_addr(), self.d_rope_sin.device_addr())
+    }
+
     pub(crate) fn build(
         ctx: &L0Context,
         list: &mut ImmediateList,
@@ -255,8 +220,10 @@ impl ActiveMultimodalState {
             hidden_size,
             &inputs,
         )?;
-        let d_rope_cos = upload_buf(ctx, list, &cos_bytes)?;
-        let d_rope_sin = upload_buf(ctx, list, &sin_bytes)?;
+        let (d_rope_cos, d_rope_sin) = (
+            upload_buf(ctx, list, &cos_bytes)?,
+            upload_buf(ctx, list, &sin_bytes)?,
+        );
         Ok(Self {
             inputs,
             d_rope_cos,
@@ -270,25 +237,23 @@ impl ActiveMultimodalState {
         })
     }
 
-    /// Ensures the device M-RoPE tables cover at least `needed_tokens` positions.
     pub(crate) fn ensure_capacity(
         &mut self,
         ctx: &L0Context,
         list: &mut ImmediateList,
-        needed_tokens: usize,
+        needed: usize,
     ) -> Result<(), EngineError> {
-        if needed_tokens <= self.cap_tokens {
+        if needed <= self.cap_tokens {
             return Ok(());
         }
-        let new_cap = needed_tokens.max(self.cap_tokens + 1024);
-        append_decode_mrope_rows(
+        let new_cap = needed.max(self.cap_tokens + 1024);
+        let freqs = rope_inv_freqs(self.half_rot, self.rope_theta);
+        append_1d_rows(
             &mut self.cos_bytes,
             &mut self.sin_bytes,
-            self.cap_tokens,
-            new_cap,
+            self.cap_tokens..new_cap,
             self.rope_delta,
-            self.half_rot,
-            self.rope_theta,
+            &freqs,
         );
         self.d_rope_cos = upload_buf(ctx, list, &self.cos_bytes)?;
         self.d_rope_sin = upload_buf(ctx, list, &self.sin_bytes)?;
@@ -296,15 +261,14 @@ impl ActiveMultimodalState {
         Ok(())
     }
 
-    /// Overwrites visual token rows in a staged `[m, 4, hidden]` FP16 host buffer.
     pub(crate) fn overlay_embeddings(
         &self,
         pos_start: usize,
         m: usize,
         hidden: usize,
-        dst_hc_bytes: &mut [u8],
+        dst: &mut [u8],
     ) {
-        overlay_multimodal_embeddings(&self.inputs, pos_start, m, hidden, dst_hc_bytes);
+        overlay_multimodal_embeddings(&self.inputs, pos_start, m, hidden, dst);
     }
 }
 
@@ -314,74 +278,49 @@ mod tests {
 
     #[test]
     fn mrope_tables_match_interleaved_axes_and_decode_delta() {
-        // 2 prefix text tokens, 1 image (grid_thw=[1, 4, 6] -> 2x3 = 6 tokens), 2 suffix tokens.
-        let hidden = 4;
         let mm = MultimodalEmbedding {
             token_offset: 2,
             grid_thw: [1, 4, 6],
-            embeddings_f16: vec![0u16; 6 * hidden],
+            embeddings_f16: vec![0u16; 24],
         };
-        let prompt_len = 2 + 6 + 2;
-        let cap_tokens = prompt_len + 3;
         let theta = 10_000_000.0_f32;
         let (cos_b, sin_b, delta) =
-            build_mrope_cos_sin_tables(prompt_len, cap_tokens, 32, theta, hidden, &[mm])
-                .expect("build tables");
-
-        // cur_pos after image = 2 + max(1, 2, 3) = 5; suffix = 5, 6; next = 7 -> delta = 7 - 10 = -3.
+            build_mrope_cos_sin_tables(10, 13, 32, theta, 4, &[mm]).expect("build");
         assert_eq!(delta, -3);
-        let cos: &[f32] = bytemuck::cast_slice(&cos_b);
-        let sin: &[f32] = bytemuck::cast_slice(&sin_b);
-        assert_eq!(cos.len(), cap_tokens * 32);
-        assert_eq!(sin.len(), cap_tokens * 32);
-
-        // Image token at index 2 + 4 = 6 corresponds to (t=0, h=1, w=1) -> (t=2, h=3, w=3).
-        // Pair 0 is T (pos=2), pair 1 is H (pos=3), pair 2 is W (pos=3).
-        let freq0 = 1.0_f64;
-        let freq1 = 1.0_f64 / f64::from(theta).powf(2.0 / 64.0);
-        let freq2 = 1.0_f64 / f64::from(theta).powf(4.0 / 64.0);
-        assert!((cos[6 * 32] - (2.0 * freq0).cos() as f32).abs() < 1e-6);
-        assert!((cos[6 * 32 + 1] - (3.0 * freq1).cos() as f32).abs() < 1e-6);
-        assert!((cos[6 * 32 + 2] - (3.0 * freq2).cos() as f32).abs() < 1e-6);
-
-        // First decode token at seq_pos=10 uses pos = 10 + (-3) = 7 across all 32 pairs.
-        assert!((cos[10 * 32] - (7.0 * freq0).cos() as f32).abs() < 1e-6);
-        assert!((sin[10 * 32 + 1] - (7.0 * freq1).sin() as f32).abs() < 1e-6);
+        let (cos, sin): (&[f32], &[f32]) =
+            (bytemuck::cast_slice(&cos_b), bytemuck::cast_slice(&sin_b));
+        assert_eq!((cos.len(), sin.len()), (13 * 32, 13 * 32));
+        let f1 = 1.0_f64 / f64::from(theta).powf(2.0 / 64.0);
+        let f2 = 1.0_f64 / f64::from(theta).powf(4.0 / 64.0);
+        assert!((cos[6 * 32] - 2.0_f64.cos() as f32).abs() < 1e-6);
+        assert!((cos[6 * 32 + 1] - (3.0 * f1).cos() as f32).abs() < 1e-6);
+        assert!((cos[6 * 32 + 2] - (3.0 * f2).cos() as f32).abs() < 1e-6);
+        assert!((cos[10 * 32] - 7.0_f64.cos() as f32).abs() < 1e-6);
+        assert!((sin[10 * 32 + 1] - (7.0 * f1).sin() as f32).abs() < 1e-6);
     }
 
     #[test]
     fn overlay_embeddings_overwrites_exact_hc_streams_across_chunk_boundary() {
-        let hidden = 2;
         let mm = MultimodalEmbedding {
             token_offset: 1,
-            grid_thw: [1, 2, 4], // 1x2 = 2 visual tokens
+            grid_thw: [1, 2, 4],
             embeddings_f16: vec![11, 12, 21, 22],
         };
-        // Chunk covers global positions [2..4), overlapping only the 2nd visual token (global pos 2).
-        let mut buf = vec![0u16; 2 * 4 * hidden];
-        overlay_multimodal_embeddings(&[mm], 2, 2, hidden, bytemuck::cast_slice_mut(&mut buf));
-        // ti=0 (global pos 2 -> vis_idx=1 -> [21, 22]) replicated across 4 HC streams.
+        let mut buf = vec![0u16; 16];
+        overlay_multimodal_embeddings(&[mm], 2, 2, 2, bytemuck::cast_slice_mut(&mut buf));
         assert_eq!(&buf[0..8], &[21, 22, 21, 22, 21, 22, 21, 22]);
-        // ti=1 (global pos 3 -> text token) untouched.
         assert_eq!(&buf[8..16], &[0; 8]);
     }
 
     #[test]
     fn overlay_embeddings_handles_usize_max_pos_without_overflow() {
-        let hidden = 2;
         let mm = MultimodalEmbedding {
             token_offset: 0,
             grid_thw: [1, 2, 2],
             embeddings_f16: vec![7, 8],
         };
-        let mut buf = vec![0u16; 2 * 4 * hidden];
-        overlay_multimodal_embeddings(
-            &[mm],
-            usize::MAX,
-            2,
-            hidden,
-            bytemuck::cast_slice_mut(&mut buf),
-        );
-        assert_eq!(buf, vec![0u16; 2 * 4 * hidden]);
+        let mut buf = vec![0u16; 16];
+        overlay_multimodal_embeddings(&[mm], usize::MAX, 2, 2, bytemuck::cast_slice_mut(&mut buf));
+        assert_eq!(buf, vec![0u16; 16]);
     }
 }
