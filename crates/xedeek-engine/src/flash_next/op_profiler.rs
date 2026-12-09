@@ -1,8 +1,5 @@
 //! Per-op GPU hardware timestamp waterfall profiler for `Qwen3.8-Flash-Next` / `Qwen4-35B-A3B`
 //! `M=1` decode steps (`--profile-ops`).
-//!
-//! Zero runtime overhead when disabled: `ImmediateList::set_profile_tag` writes a single `u8`
-//! field, and `ImmediateList::launch` skips timestamp attachment whenever `profiler` is `None`.
 
 use std::time::Instant;
 
@@ -10,11 +7,12 @@ use serde::{Deserialize, Serialize};
 use xedeek_l0::StepGpuTimestamps;
 
 use crate::flash_next::decode::forward_single_token;
-use crate::flash_next::model_types::{DevSlice, LoadedModel};
+use crate::flash_next::model_types::{DevSlice, DynamicHcDeviceWeights, LoadedModel};
 use crate::flash_next::prefill::prefill_tokens;
 use crate::flash_next::runtime_ops::reset_states;
 use crate::flash_next::verify::target_verify::{commit_verify, verify_batch_argmax};
 use crate::flash_next::verify::VerifyWorkspace;
+use crate::lm_head::LinearWeight;
 use crate::EngineError;
 
 pub use crate::flash_next::model_config_types::{
@@ -23,42 +21,40 @@ pub use crate::flash_next::model_config_types::{
     OP_TAG_MOE_W4_DN, OP_TAG_PLE_EMBED, OP_TAG_QSA_ALL, OP_TAG_SHARED_EXPERT, OP_TAG_UNCLASSIFIED,
 };
 
-/// Number of tracked op classes (including `Other`).
 const NUM_OP_CLASSES: usize = 15;
-/// Preallocated timestamp event pool size per decode step (Qwen4-35B-A3B launches ~690 kernels/tok).
 const TIMESTAMP_POOL_CAPACITY: u32 = 2048;
 
 /// Disjoint op class buckets for `M=1` decode waterfall attribution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
 pub enum OpClass {
-    /// Dynamic Hyper-Connections norm + down projection + SiLU (`81×`).
+    /// Dynamic Hyper-Connections norm + down projection + SiLU.
     DhcDown = 0,
-    /// Dynamic Hyper-Connections up projection + gated 4-stream mix (`81×`).
+    /// Dynamic Hyper-Connections up projection + gated 4-stream mix.
     DhcUp = 1,
-    /// Hyper-Connections residual block injection (`80×`).
+    /// Hyper-Connections residual block injection.
     HcInject = 2,
-    /// GDN QKV + Z projection (`30×`).
+    /// GDN QKV + Z projection.
     GdnQkvZ = 3,
-    /// GDN A/B projection + Conv1D-SiLU (`30×`).
+    /// GDN A/B projection + Conv1D-SiLU.
     GdnAbConv = 4,
-    /// GDN recurrent state step (`30×`).
+    /// GDN recurrent state step.
     GdnRecurrent = 5,
-    /// GDN output projection (`30×`).
+    /// GDN output projection.
     GdnOut = 6,
-    /// QSA attention layers (`10×`: proj + norm/RoPE/KV + idx + GQA + out).
+    /// QSA attention layers (proj + norm/RoPE/KV + idx + GQA + out).
     QsaAll = 7,
-    /// MoE router top-k + `moe_build_hot_pack_dev` (`40×`).
+    /// MoE router top-k + hot-pack build.
     MoeRouterPack = 8,
-    /// MoE routed experts W3A16/W4A16 gate+up+SwiGLU (`40×`).
+    /// MoE routed experts gate+up+SwiGLU.
     MoeW3Gu = 9,
-    /// MoE routed experts W4A16/W3A16 down+accum (`40×`).
+    /// MoE routed experts down+accum.
     MoeW4Dn = 10,
-    /// Shared expert gate+up+SiLU + down (`40×`).
+    /// Shared expert gate+up+SiLU + down.
     SharedExpert = 11,
-    /// Layer-1 PLE projection + gate/conv/add (`1×`).
+    /// Layer-1 PLE projection + gate/conv/add.
     PleEmbed = 12,
-    /// LM head projection + GPU argmax (`1×`).
+    /// LM head projection + GPU argmax.
     LmHeadArgmax = 13,
     /// Any other unclassified kernel launch.
     Other = 14,
@@ -111,13 +107,10 @@ impl OpClass {
 #[must_use]
 pub fn classify_kernel_record(tag: u8, kernel_name: &str) -> OpClass {
     match tag {
-        OP_TAG_DHC => {
-            if kernel_name.contains("up_gated") || kernel_name.contains("gated_mix") {
-                OpClass::DhcUp
-            } else {
-                OpClass::DhcDown
-            }
+        OP_TAG_DHC if kernel_name.contains("up_gated") || kernel_name.contains("gated_mix") => {
+            OpClass::DhcUp
         }
+        OP_TAG_DHC => OpClass::DhcDown,
         OP_TAG_HC_INJECT => OpClass::HcInject,
         OP_TAG_GDN_QKV_Z => OpClass::GdnQkvZ,
         OP_TAG_GDN_AB_CONV => OpClass::GdnAbConv,
@@ -143,13 +136,13 @@ pub struct OpProfileEntry {
     pub launches_per_tok: f64,
     /// Mean GPU execution time in milliseconds per decode token.
     pub ms_per_tok: f64,
-    /// Percentage of total step wall time (`ms_per_tok / mean_step_wall_ms * 100`).
+    /// Percentage of total step wall time.
     pub pct_of_step: f64,
     /// Exact VRAM bytes read/written per decode token for this op class.
     pub bytes_per_tok: u64,
-    /// Achieved effective VRAM bandwidth (`bytes_per_tok / (ms_per_tok * 1e6)`) in GB/s.
+    /// Achieved effective VRAM bandwidth in GB/s.
     pub achieved_gb_s: f64,
-    /// Achieved bandwidth as a percentage of measured Arc A770 D2D bandwidth.
+    /// Achieved bandwidth as a percentage of measured D2D bandwidth.
     pub pct_of_measured_bw: f64,
 }
 
@@ -168,21 +161,21 @@ pub struct OpProfileReport {
     pub mean_gpu_span_ms: f64,
     /// Mean sum of individual GPU kernel durations in milliseconds.
     pub mean_kernel_sum_ms: f64,
-    /// Mean GPU inter-kernel dispatch / `PIPE_CONTROL` bubble time (`gpu_span - kernel_sum`) in ms.
+    /// Mean GPU inter-kernel dispatch / `PIPE_CONTROL` bubble time in ms.
     pub gpu_inter_kernel_bubbles_ms: f64,
     /// GPU inter-kernel bubbles as a percentage of `mean_step_wall_ms`.
     pub gpu_inter_kernel_bubbles_pct: f64,
-    /// Mean host submission + synchronization overhead (`step_wall - gpu_span`) in ms.
+    /// Mean host submission + synchronization overhead in ms.
     pub host_and_sync_overhead_ms: f64,
     /// Host + sync overhead as a percentage of `mean_step_wall_ms`.
     pub host_and_sync_overhead_pct: f64,
     /// Mean total kernel launches per decode token.
     pub total_launches_per_tok: f64,
-    /// Total launches dropped due to timestamp pool exhaustion (should always be `0`).
+    /// Total launches dropped due to timestamp pool exhaustion.
     pub dropped_launches: usize,
     /// Sum of exact VRAM bytes per token across all op classes.
     pub total_bytes_per_tok: u64,
-    /// Whole-step effective bandwidth (`total_bytes_per_tok / (mean_step_wall_ms * 1e6)`) in GB/s.
+    /// Whole-step effective bandwidth in GB/s.
     pub effective_step_gb_s: f64,
     /// Measured D2D bandwidth reference used to compute `pct_of_measured_bw`.
     pub measured_d2d_bw_gb_s: f64,
@@ -195,119 +188,89 @@ pub struct OpProfileReport {
 }
 
 #[inline]
-fn slice_bytes(s: DevSlice) -> u64 {
-    if s.addr != 0 {
-        s.alloc.size as u64
-    } else {
-        0
+fn sbytes(slices: &[DevSlice]) -> u64 {
+    slices
+        .iter()
+        .map(|s| if s.addr != 0 { s.alloc.size as u64 } else { 0 })
+        .sum()
+}
+
+#[inline]
+fn lw_bytes(lw: &LinearWeight) -> u64 {
+    sbytes(&[lw.w, lw.s])
+}
+
+#[inline]
+fn add_dhc(dhc: &DynamicHcDeviceWeights, b: &mut [u64; NUM_OP_CLASSES]) {
+    if dhc.active {
+        b[OpClass::DhcDown as usize] += sbytes(&[dhc.hc_norm, dhc.inject_w]) + lw_bytes(&dhc.down);
+        b[OpClass::DhcUp as usize] += lw_bytes(&dhc.up);
     }
 }
 
 /// Computes exact per-token VRAM bytes read/written for each [`OpClass`] from loaded model geometry.
 #[must_use]
 pub fn compute_op_bytes_per_tok(model: &LoadedModel, pos: usize) -> [u64; NUM_OP_CLASSES] {
-    let mut bytes = [0u64; NUM_OP_CLASSES];
-    let hidden = u64::from(model.config.hidden_size);
-    let top_k = u64::from(model.config.num_experts_per_tok);
-    let gu_expert_bytes = (model.gu_qw_u32 * 4 + model.gu_sc_bytes) as u64;
-    let dn_expert_bytes = (model.dn_qw_u32 * 4 + model.dn_sc_bytes) as u64;
-
-    let add_dhc_bytes = |dhc: &crate::flash_next::model_types::DynamicHcDeviceWeights,
-                         b: &mut [u64; NUM_OP_CLASSES]| {
-        if dhc.active {
-            b[OpClass::DhcDown as usize] += slice_bytes(dhc.hc_norm)
-                + slice_bytes(dhc.inject_w)
-                + slice_bytes(dhc.down.w)
-                + slice_bytes(dhc.down.s);
-            b[OpClass::DhcUp as usize] += slice_bytes(dhc.up.w) + slice_bytes(dhc.up.s);
-        }
+    use OpClass::{
+        GdnAbConv, GdnOut, GdnQkvZ, GdnRecurrent, HcInject, LmHeadArgmax, MoeRouterPack, MoeW3Gu,
+        MoeW4Dn, PleEmbed, QsaAll, SharedExpert,
     };
+    let mut b = [0u64; NUM_OP_CLASSES];
+    let h = u64::from(model.config.hidden_size);
+    let tk = u64::from(model.config.num_experts_per_tok);
+    let gu_b = (model.gu_qw_u32 * 4 + model.gu_sc_bytes) as u64;
+    let dn_b = (model.dn_qw_u32 * 4 + model.dn_sc_bytes) as u64;
 
     for dl in model.layers.iter() {
-        add_dhc_bytes(&dl.attn_dhc, &mut bytes);
-        add_dhc_bytes(&dl.mlp_dhc, &mut bytes);
-
-        // Attention/GDN hc_block_inject: read x_hc (4H f16) + block_out (H f16) + write x_hc (4H f16).
-        bytes[OpClass::HcInject as usize] += (4 * hidden * 2) * 2 + hidden * 2;
-        // MLP hc_dual_block_inject: read x_hc (4H f16) + moe_out (H f16) + shared_out (H f16) + write x_hc (4H f16).
-        let has_shared = dl.shared_gu_w.addr != 0;
-        bytes[OpClass::HcInject as usize] +=
-            (4 * hidden * 2) * 2 + hidden * 2 + if has_shared { hidden * 2 } else { 0 };
-
+        add_dhc(&dl.attn_dhc, &mut b);
+        add_dhc(&dl.mlp_dhc, &mut b);
+        let sh = dl.shared_gu_w.addr != 0;
+        b[HcInject as usize] += (18 + 2 * u64::from(sh)) * h;
         if dl.is_gdn {
-            bytes[OpClass::GdnQkvZ as usize] +=
-                slice_bytes(dl.gdn_qkv_w) + slice_bytes(dl.gdn_qkv_s);
-            bytes[OpClass::GdnAbConv as usize] +=
-                slice_bytes(dl.gdn_a_w) + slice_bytes(dl.gdn_b_w) + slice_bytes(dl.gdn_conv_w);
-            bytes[OpClass::GdnRecurrent as usize] += slice_bytes(dl.gdn_a_log)
-                + slice_bytes(dl.gdn_dt_bias)
-                + slice_bytes(dl.gdn_norm_w);
-            bytes[OpClass::GdnOut as usize] +=
-                slice_bytes(dl.gdn_out.w) + slice_bytes(dl.gdn_out.s);
+            b[GdnQkvZ as usize] += sbytes(&[dl.gdn_qkv_w, dl.gdn_qkv_s]);
+            b[GdnAbConv as usize] += sbytes(&[dl.gdn_a_w, dl.gdn_b_w, dl.gdn_conv_w]);
+            b[GdnRecurrent as usize] += sbytes(&[dl.gdn_a_log, dl.gdn_dt_bias, dl.gdn_norm_w]);
+            b[GdnOut as usize] += lw_bytes(&dl.gdn_out);
         } else {
-            bytes[OpClass::QsaAll as usize] += slice_bytes(dl.qkv_w)
-                + slice_bytes(dl.qkv_s)
-                + if dl.qsa_gate_concat {
-                    0
-                } else {
-                    slice_bytes(dl.gate_w) + slice_bytes(dl.gate_s)
-                }
-                + if dl.qsa_idx_concat {
-                    0
-                } else {
-                    slice_bytes(dl.idx_qk_w) + slice_bytes(dl.idx_qk_s)
-                }
-                + slice_bytes(dl.q_norm)
-                + slice_bytes(dl.k_norm)
-                + slice_bytes(dl.o_proj.w)
-                + slice_bytes(dl.o_proj.s);
+            let mut q = sbytes(&[dl.qkv_w, dl.qkv_s, dl.q_norm, dl.k_norm]) + lw_bytes(&dl.o_proj);
+            if !dl.qsa_gate_concat {
+                q += sbytes(&[dl.gate_w, dl.gate_s]);
+            }
+            if !dl.qsa_idx_concat {
+                q += sbytes(&[dl.idx_qk_w, dl.idx_qk_s]);
+            }
+            b[QsaAll as usize] += q;
         }
-
-        bytes[OpClass::MoeRouterPack as usize] +=
-            slice_bytes(dl.router_w) + slice_bytes(dl.router_bias) + slice_bytes(dl.shared_gate_w);
-        bytes[OpClass::MoeW3Gu as usize] += top_k * gu_expert_bytes;
-        bytes[OpClass::MoeW4Dn as usize] += top_k * dn_expert_bytes;
-        if has_shared {
-            bytes[OpClass::SharedExpert as usize] += slice_bytes(dl.shared_gu_w)
-                + slice_bytes(dl.shared_gu_s)
-                + slice_bytes(dl.shared_dn.w)
-                + slice_bytes(dl.shared_dn.s);
+        b[MoeRouterPack as usize] += sbytes(&[dl.router_w, dl.router_bias, dl.shared_gate_w]);
+        b[MoeW3Gu as usize] += tk * gu_b;
+        b[MoeW4Dn as usize] += tk * dn_b;
+        if sh {
+            b[SharedExpert as usize] +=
+                sbytes(&[dl.shared_gu_w, dl.shared_gu_s]) + lw_bytes(&dl.shared_dn);
         }
     }
 
-    // Persistent GDN conv & recurrent state (R+W across all GDN layers for 1 active slot).
-    bytes[OpClass::GdnAbConv as usize] += 2 * slice_bytes(model.gdn_conv_all);
-    bytes[OpClass::GdnRecurrent as usize] += 2 * slice_bytes(model.gdn_rec_all);
-
-    // Final DHC collapse (81st DHC)
-    add_dhc_bytes(&model.final_dhc, &mut bytes);
-
-    // QSA KV cache reads at current sequence position `pos`
-    let attended = if pos >= model.step_bytes.qsa_budget {
-        model.step_bytes.qsa_budget.min(pos + 1)
-    } else {
-        pos + 1
-    };
-    bytes[OpClass::QsaAll as usize] += (attended as u64) * model.step_bytes.kv_bytes_per_tok;
-
-    // Layer-1 Real PLE weights
+    b[GdnAbConv as usize] += 2 * sbytes(&[model.gdn_conv_all]);
+    b[GdnRecurrent as usize] += 2 * sbytes(&[model.gdn_rec_all]);
+    add_dhc(&model.final_dhc, &mut b);
+    let kv_t = (pos + 1).min(model.step_bytes.qsa_budget) as u64;
+    b[QsaAll as usize] += kv_t * model.step_bytes.kv_bytes_per_tok;
     if let Some(rp) = model.ple.real_state() {
-        bytes[OpClass::PleEmbed as usize] += slice_bytes(rp.key_proj.w)
-            + slice_bytes(rp.key_proj.s)
-            + slice_bytes(rp.val_proj.w)
-            + slice_bytes(rp.val_proj.s)
-            + slice_bytes(rp.norm_key_w)
-            + slice_bytes(rp.norm_query_w)
-            + slice_bytes(rp.norm_conv_w)
-            + slice_bytes(rp.conv_w);
+        let ns = sbytes(&[rp.norm_key_w, rp.norm_query_w, rp.norm_conv_w, rp.conv_w]);
+        b[PleEmbed as usize] += lw_bytes(&rp.key_proj) + lw_bytes(&rp.val_proj) + ns;
     }
+    b[LmHeadArgmax as usize] +=
+        lw_bytes(&model.lm_head) + 4 * u64::from(model.config.active_lm_head_vocab);
+    b
+}
 
-    // LM head weights + logits FP16 write/read for argmax
-    let vocab = u64::from(model.config.active_lm_head_vocab);
-    bytes[OpClass::LmHeadArgmax as usize] +=
-        slice_bytes(model.lm_head.w) + slice_bytes(model.lm_head.s) + 2 * vocab * 2;
-
-    bytes
+#[inline]
+fn gb_per_s(bytes: u64, ms: f64) -> f64 {
+    if ms > 0.0 && bytes > 0 {
+        (bytes as f64) / (ms * 1_000_000.0)
+    } else {
+        0.0
+    }
 }
 
 /// Aggregates a batch of per-step [`StepGpuTimestamps`] + wall times into an [`OpProfileReport`].
@@ -322,44 +285,38 @@ pub fn aggregate_op_profile(
     let n = steps.len().max(1) as f64;
     let mut op_launches = [0u64; NUM_OP_CLASSES];
     let mut op_ns = [0.0f64; NUM_OP_CLASSES];
-    let mut sum_wall_ns = 0.0f64;
-    let mut sum_gpu_span_ns = 0.0f64;
-    let mut sum_kernel_ns = 0.0f64;
-    let mut sum_bubbles_ns = 0.0f64;
-    let mut sum_host_ns = 0.0f64;
+    let mut sums = [0.0f64; 5];
     let mut total_launches = 0u64;
     let mut dropped_launches = 0usize;
     let mut timer_resolution = 0u64;
     let mut valid_bits = 0u32;
 
     for (wall_ns, ts) in steps {
-        sum_wall_ns += *wall_ns;
-        sum_gpu_span_ns += ts.gpu_span_ns;
-        sum_kernel_ns += ts.kernel_sum_ns;
-        sum_bubbles_ns += ts.gpu_bubbles_ns;
-        sum_host_ns += (*wall_ns - ts.gpu_span_ns).max(0.0);
+        let host_ns = (*wall_ns - ts.gpu_span_ns).max(0.0);
+        let row = [
+            *wall_ns,
+            ts.gpu_span_ns,
+            ts.kernel_sum_ns,
+            ts.gpu_bubbles_ns,
+            host_ns,
+        ];
+        for (dst, v) in sums.iter_mut().zip(row) {
+            *dst += v;
+        }
         dropped_launches += ts.dropped_launches;
         timer_resolution = ts.timer_resolution;
         valid_bits = ts.valid_bits;
         for rec in &ts.records {
-            let cls = classify_kernel_record(rec.tag, &rec.kernel_name);
-            op_launches[cls as usize] += 1;
-            op_ns[cls as usize] += rec.duration_ns;
+            let idx = classify_kernel_record(rec.tag, &rec.kernel_name) as usize;
+            op_launches[idx] += 1;
+            op_ns[idx] += rec.duration_ns;
             total_launches += 1;
         }
     }
 
-    let mean_step_wall_ms = (sum_wall_ns / n) / 1_000_000.0;
-    let mean_gpu_span_ms = (sum_gpu_span_ns / n) / 1_000_000.0;
-    let mean_kernel_sum_ms = (sum_kernel_ns / n) / 1_000_000.0;
-    let gpu_inter_kernel_bubbles_ms = (sum_bubbles_ns / n) / 1_000_000.0;
-    let host_and_sync_overhead_ms = (sum_host_ns / n) / 1_000_000.0;
-    let pct_div = if mean_step_wall_ms > 0.0 {
-        100.0 / mean_step_wall_ms
-    } else {
-        0.0
-    };
-
+    let mean_ms = |ns: f64| (ns / n) * 1e-6;
+    let [wall_ms, gpu_span_ms, kernel_sum_ms, bubbles_ms, host_ms] = sums.map(mean_ms);
+    let pct_div = if wall_ms > 0.0 { 100.0 / wall_ms } else { 0.0 };
     let mut ops = Vec::with_capacity(NUM_OP_CLASSES);
     let mut total_bytes_per_tok = 0u64;
     for cls in OpClass::ALL {
@@ -367,16 +324,10 @@ pub fn aggregate_op_profile(
         if cls == OpClass::Other && op_launches[idx] == 0 {
             continue;
         }
-        let launches_per_tok = (op_launches[idx] as f64) / n;
-        let ms_per_tok = (op_ns[idx] / n) / 1_000_000.0;
-        let pct_of_step = ms_per_tok * pct_div;
+        let ms_per_tok = mean_ms(op_ns[idx]);
         let b = bytes_per_op[idx];
         total_bytes_per_tok += b;
-        let achieved_gb_s = if ms_per_tok > 0.0 && b > 0 {
-            (b as f64) / (ms_per_tok * 1_000_000.0)
-        } else {
-            0.0
-        };
+        let achieved_gb_s = gb_per_s(b, ms_per_tok);
         let pct_of_measured_bw = if measured_d2d_bw_gb_s > 0.0 && achieved_gb_s > 0.0 {
             (achieved_gb_s / measured_d2d_bw_gb_s) * 100.0
         } else {
@@ -384,41 +335,101 @@ pub fn aggregate_op_profile(
         };
         ops.push(OpProfileEntry {
             op_class: cls.as_str().to_owned(),
-            launches_per_tok,
+            launches_per_tok: (op_launches[idx] as f64) / n,
             ms_per_tok,
-            pct_of_step,
+            pct_of_step: ms_per_tok * pct_div,
             bytes_per_tok: b,
             achieved_gb_s,
             pct_of_measured_bw,
         });
     }
 
-    let effective_step_gb_s = if mean_step_wall_ms > 0.0 && total_bytes_per_tok > 0 {
-        (total_bytes_per_tok as f64) / (mean_step_wall_ms * 1_000_000.0)
-    } else {
-        0.0
-    };
-
     OpProfileReport {
         warmup_steps,
         measured_steps: steps.len(),
         prompt_tokens,
-        mean_step_wall_ms,
-        mean_gpu_span_ms,
-        mean_kernel_sum_ms,
-        gpu_inter_kernel_bubbles_ms,
-        gpu_inter_kernel_bubbles_pct: gpu_inter_kernel_bubbles_ms * pct_div,
-        host_and_sync_overhead_ms,
-        host_and_sync_overhead_pct: host_and_sync_overhead_ms * pct_div,
+        mean_step_wall_ms: wall_ms,
+        mean_gpu_span_ms: gpu_span_ms,
+        mean_kernel_sum_ms: kernel_sum_ms,
+        gpu_inter_kernel_bubbles_ms: bubbles_ms,
+        gpu_inter_kernel_bubbles_pct: bubbles_ms * pct_div,
+        host_and_sync_overhead_ms: host_ms,
+        host_and_sync_overhead_pct: host_ms * pct_div,
         total_launches_per_tok: (total_launches as f64) / n,
         dropped_launches,
         total_bytes_per_tok,
-        effective_step_gb_s,
+        effective_step_gb_s: gb_per_s(total_bytes_per_tok, wall_ms),
         measured_d2d_bw_gb_s,
         timer_resolution,
         kernel_timestamp_valid_bits: valid_bits,
         ops,
     }
+}
+
+type SampleOut<'a> = Option<&'a mut Vec<(f64, StepGpuTimestamps)>>;
+
+fn run_profile_harness<F>(
+    model: &mut LoadedModel,
+    prompt_ids: &[i32],
+    [warmup, measure, mid_off]: [usize; 3],
+    bw: f64,
+    caller: &str,
+    mut run_step: F,
+) -> Result<OpProfileReport, EngineError>
+where
+    F: FnMut(&mut LoadedModel, &mut i32, &mut usize, SampleOut<'_>) -> Result<(), EngineError>,
+{
+    if prompt_ids.is_empty() {
+        return Err(EngineError::Runtime(format!(
+            "{caller} requires non-empty prompt_ids"
+        )));
+    }
+    let steps = measure.max(1);
+    reset_states(model)?;
+    let (mut cur, _) = prefill_tokens(model, prompt_ids, 0, true, false)?;
+    let mut pos = prompt_ids.len();
+    for _ in 0..warmup {
+        run_step(model, &mut cur, &mut pos, None)?;
+    }
+
+    let bytes = compute_op_bytes_per_tok(model, pos + mid_off);
+    model
+        .runtime
+        .compute()?
+        .enable_kernel_profiling(TIMESTAMP_POOL_CAPACITY)?;
+    let mut samples = Vec::with_capacity(steps);
+    let res: Result<(), EngineError> = (|| {
+        for _ in 0..steps {
+            model.runtime.compute()?.clear_kernel_timestamps()?;
+            run_step(model, &mut cur, &mut pos, Some(&mut samples))?;
+        }
+        Ok(())
+    })();
+    if let Ok(list) = model.runtime.compute() {
+        list.disable_kernel_profiling();
+    }
+    res?;
+    Ok(aggregate_op_profile(
+        &samples,
+        &bytes,
+        warmup,
+        prompt_ids.len(),
+        bw,
+    ))
+}
+
+fn record_sample(
+    model: &mut LoadedModel,
+    t0: Instant,
+    out: SampleOut<'_>,
+) -> Result<(), EngineError> {
+    if let Some(samples) = out {
+        let wall_ns = t0.elapsed().as_secs_f64() * 1e9;
+        if let Some(ts) = model.runtime.compute()?.drain_kernel_timestamps()? {
+            samples.push((wall_ns, ts));
+        }
+    }
+    Ok(())
 }
 
 /// Executes a calibrated per-op GPU hardware timestamp profile over `measure_steps` warm `M=1`
@@ -430,60 +441,24 @@ pub fn profile_decode_ops(
     measure_steps: usize,
     measured_d2d_bw_gb_s: f64,
 ) -> Result<OpProfileReport, EngineError> {
-    if prompt_ids.is_empty() {
-        return Err(EngineError::Runtime(
-            "profile_decode_ops requires non-empty prompt_ids".into(),
-        ));
-    }
-    let measure_steps = measure_steps.max(1);
-    reset_states(model)?;
-
-    let (mut cur_tok, _) = prefill_tokens(model, prompt_ids, 0, true, false)?;
-    let mut pos = prompt_ids.len();
-
-    for _ in 0..warmup_steps {
-        let (next_tok, _) = forward_single_token(model, cur_tok, pos, true, false, false, false)?;
-        cur_tok = next_tok;
-        pos += 1;
-    }
-
-    let mid_pos = pos + measure_steps / 2;
-    let bytes_per_op = compute_op_bytes_per_tok(model, mid_pos);
-
-    model
-        .runtime
-        .compute()?
-        .enable_kernel_profiling(TIMESTAMP_POOL_CAPACITY)?;
-
-    let mut samples: Vec<(f64, StepGpuTimestamps)> = Vec::with_capacity(measure_steps);
-    let profile_res: Result<(), EngineError> = (|| {
-        for _ in 0..measure_steps {
-            model.runtime.compute()?.clear_kernel_timestamps()?;
-            let t0 = Instant::now();
-            let (next_tok, _) =
-                forward_single_token(model, cur_tok, pos, true, false, false, false)?;
-            let wall_ns = t0.elapsed().as_secs_f64() * 1_000_000_000.0;
-            if let Some(ts) = model.runtime.compute()?.drain_kernel_timestamps()? {
-                samples.push((wall_ns, ts));
-            }
-            cur_tok = next_tok;
-            pos += 1;
-        }
+    let s = measure_steps.max(1);
+    let cfg = [warmup_steps, s, s / 2];
+    let step = |m: &mut LoadedModel, tok: &mut i32, pos: &mut usize, out: SampleOut<'_>| {
+        let t0 = Instant::now();
+        let (next, _) = forward_single_token(m, *tok, *pos, true, false, false, false)?;
+        record_sample(m, t0, out)?;
+        *tok = next;
+        *pos += 1;
         Ok(())
-    })();
-
-    if let Ok(list) = model.runtime.compute() {
-        list.disable_kernel_profiling();
-    }
-    profile_res?;
-
-    Ok(aggregate_op_profile(
-        &samples,
-        &bytes_per_op,
-        warmup_steps,
-        prompt_ids.len(),
+    };
+    run_profile_harness(
+        model,
+        prompt_ids,
+        cfg,
         measured_d2d_bw_gb_s,
-    ))
+        "profile_decode_ops",
+        step,
+    )
 }
 
 /// Executes a calibrated per-op GPU hardware timestamp profile over `measure_steps` warm `M=2`
@@ -497,67 +472,35 @@ pub fn profile_verify_m2_ops(
     measure_steps: usize,
     measured_d2d_bw_gb_s: f64,
 ) -> Result<OpProfileReport, EngineError> {
-    if prompt_ids.is_empty() {
-        return Err(EngineError::Runtime(
-            "profile_verify_m2_ops requires non-empty prompt_ids".into(),
-        ));
+    let s = measure_steps.max(1);
+    if !prompt_ids.is_empty() {
+        vws.ensure_allocated(model, &[])?;
     }
-    let measure_steps = measure_steps.max(1);
-    vws.ensure_allocated(model, &[])?;
-    reset_states(model)?;
-
-    let (mut cur_tok, _) = prefill_tokens(model, prompt_ids, 0, true, false)?;
-    let mut pos = prompt_ids.len();
-    let mut draft_tok = cur_tok;
-    let mut argmax_ids = [0i32; 2];
-
-    for _ in 0..warmup_steps {
-        verify_batch_argmax(model, vws, &[cur_tok, draft_tok], pos, &mut argmax_ids)?;
-        commit_verify(model, vws, 2)?;
-        cur_tok = argmax_ids[1];
-        draft_tok = argmax_ids[0];
-        pos += 2;
-    }
-
-    let mid_pos = pos + measure_steps;
-    let bytes_per_op = compute_op_bytes_per_tok(model, mid_pos);
-
-    model
-        .runtime
-        .compute()?
-        .enable_kernel_profiling(TIMESTAMP_POOL_CAPACITY)?;
-
-    let mut samples: Vec<(f64, StepGpuTimestamps)> = Vec::with_capacity(measure_steps);
-    let profile_res: Result<(), EngineError> = (|| {
-        for _ in 0..measure_steps {
-            model.runtime.compute()?.clear_kernel_timestamps()?;
-            let t0 = Instant::now();
-            verify_batch_argmax(model, vws, &[cur_tok, draft_tok], pos, &mut argmax_ids)?;
-            let wall_ns = t0.elapsed().as_secs_f64() * 1_000_000_000.0;
-            if let Some(ts) = model.runtime.compute()?.drain_kernel_timestamps()? {
-                samples.push((wall_ns, ts));
-            }
-            commit_verify(model, vws, 2)?;
-            model.runtime.compute()?.synchronize()?;
-            cur_tok = argmax_ids[1];
-            draft_tok = argmax_ids[0];
-            pos += 2;
+    let mut draft = None;
+    let mut ids = [0i32; 2];
+    let cfg = [warmup_steps, s, s];
+    let step = |m: &mut LoadedModel, tok: &mut i32, pos: &mut usize, out: SampleOut<'_>| {
+        let measured = out.is_some();
+        let t0 = Instant::now();
+        verify_batch_argmax(m, vws, &[*tok, draft.unwrap_or(*tok)], *pos, &mut ids)?;
+        record_sample(m, t0, out)?;
+        commit_verify(m, vws, 2)?;
+        if measured {
+            m.runtime.compute()?.synchronize()?;
         }
+        *tok = ids[1];
+        draft = Some(ids[0]);
+        *pos += 2;
         Ok(())
-    })();
-
-    if let Ok(list) = model.runtime.compute() {
-        list.disable_kernel_profiling();
-    }
-    profile_res?;
-
-    Ok(aggregate_op_profile(
-        &samples,
-        &bytes_per_op,
-        warmup_steps,
-        prompt_ids.len(),
+    };
+    run_profile_harness(
+        model,
+        prompt_ids,
+        cfg,
         measured_d2d_bw_gb_s,
-    ))
+        "profile_verify_m2_ops",
+        step,
+    )
 }
 
 #[cfg(test)]
@@ -567,61 +510,43 @@ mod tests {
 
     #[test]
     fn classifies_dhc_down_and_up_and_aggregates_waterfall_conservation() {
-        assert_eq!(
-            classify_kernel_record(
-                OP_TAG_DHC,
-                "launch_dhc4_fused_norm_down_silu_implILi1ELi10EE"
-            ),
-            OpClass::DhcDown
-        );
-        assert_eq!(
-            classify_kernel_record(OP_TAG_DHC, "launch_dhc4_fused_up_gated_mix_implILi1ELi2EE"),
-            OpClass::DhcUp
-        );
-        assert_eq!(
-            classify_kernel_record(OP_TAG_MOE_W3_GU, "moe_w3a16_gate_up_swiglu"),
-            OpClass::MoeW3Gu
-        );
+        use OpClass::{DhcDown, DhcUp, LmHeadArgmax, MoeW3Gu};
+        let cls = classify_kernel_record;
+        let d_k = "launch_dhc4_fused_norm_down_silu_implILi1ELi10EE";
+        let u_k = "launch_dhc4_fused_up_gated_mix_implILi1ELi2EE";
+        assert_eq!(cls(OP_TAG_DHC, d_k), DhcDown);
+        assert_eq!(cls(OP_TAG_DHC, u_k), DhcUp);
+        assert_eq!(cls(OP_TAG_MOE_W3_GU, "moe_w3a16_gate_up_swiglu"), MoeW3Gu);
 
+        let rec = |tag, n: &str, s, e, ns| KernelTimestampRecord {
+            tag,
+            kernel_name: n.into(),
+            start_tick: s,
+            end_tick: e,
+            duration_ns: ns,
+        };
         let ts = StepGpuTimestamps {
             records: vec![
-                KernelTimestampRecord {
-                    tag: OP_TAG_MOE_W3_GU,
-                    kernel_name: "moe_w3a16_gate_up_swiglu".into(),
-                    start_tick: 100,
-                    end_tick: 200,
-                    duration_ns: 2_000_000.0,
-                },
-                KernelTimestampRecord {
-                    tag: OP_TAG_LM_HEAD_ARGMAX,
-                    kernel_name: "w4a16_linear".into(),
-                    start_tick: 250,
-                    end_tick: 350,
-                    duration_ns: 1_000_000.0,
-                },
+                rec(OP_TAG_MOE_W3_GU, "moe_w3a16_gate_up_swiglu", 100, 200, 2e6),
+                rec(OP_TAG_LM_HEAD_ARGMAX, "w4a16_linear", 250, 350, 1e6),
             ],
-            gpu_span_ns: 3_500_000.0,
-            kernel_sum_ns: 3_000_000.0,
-            gpu_bubbles_ns: 500_000.0,
+            gpu_span_ns: 3.5e6,
+            kernel_sum_ns: 3e6,
+            gpu_bubbles_ns: 0.5e6,
             dropped_launches: 0,
             timer_resolution: 19_200_000,
             valid_bits: 32,
         };
-
         let mut bytes = [0u64; NUM_OP_CLASSES];
-        bytes[OpClass::MoeW3Gu as usize] = 400_000_000;
-        bytes[OpClass::LmHeadArgmax as usize] = 200_000_000;
+        bytes[MoeW3Gu as usize] = 400_000_000;
+        bytes[LmHeadArgmax as usize] = 200_000_000;
 
-        let report = aggregate_op_profile(&[(4_000_000.0, ts)], &bytes, 4, 128, 400.0);
-        assert!((report.mean_step_wall_ms - 4.0).abs() < 1e-6);
-        assert!((report.mean_kernel_sum_ms - 3.0).abs() < 1e-6);
-        assert!((report.gpu_inter_kernel_bubbles_ms - 0.5).abs() < 1e-6);
-        assert!((report.host_and_sync_overhead_ms - 0.5).abs() < 1e-6);
-        let moe = report
-            .ops
-            .iter()
-            .find(|e| e.op_class == "moe_w3_gu")
-            .unwrap();
+        let r = aggregate_op_profile(&[(4e6, ts)], &bytes, 4, 128, 400.0);
+        assert!((r.mean_step_wall_ms - 4.0).abs() < 1e-6);
+        assert!((r.mean_kernel_sum_ms - 3.0).abs() < 1e-6);
+        assert!((r.gpu_inter_kernel_bubbles_ms - 0.5).abs() < 1e-6);
+        assert!((r.host_and_sync_overhead_ms - 0.5).abs() < 1e-6);
+        let moe = r.ops.iter().find(|e| e.op_class == "moe_w3_gu").unwrap();
         assert!((moe.achieved_gb_s - 200.0).abs() < 1e-6);
         assert!((moe.pct_of_measured_bw - 50.0).abs() < 1e-6);
     }
@@ -640,9 +565,8 @@ mod tests {
             220, 17, 24, 8, 471, 220, 16, 16, 23, 13, 6712, 678, 944, 303, 220, 248068, 1076,
             248069, 321, 2468, 279, 1534, 7308, 13, 248046, 198, 248045, 74455, 198,
         ];
-        let model_dir = std::env::var_os("XEDEEK_TEST_MODEL_DIR")
+        let dir = std::env::var_os("XEDEEK_TEST_MODEL_DIR")
             .map_or_else(|| PathBuf::from("models"), PathBuf::from);
-        let model_path = model_dir.join("qwen4-35b-a3b");
         let opts = FlashNextLoadOptions {
             kernels_dir: xedeek_l0::resolve_kernels_path(),
             max_ctx: 16384,
@@ -650,118 +574,29 @@ mod tests {
             max_batch_size: 1,
             ..FlashNextLoadOptions::default()
         };
-        let mut model = load_flash_next_model(&model_path, &opts).expect("load model");
-        let min_cap = model.layer_hot_caps.iter().copied().min().unwrap_or(0);
-        let max_cap = model.layer_hot_caps.iter().copied().max().unwrap_or(0);
+        let mut model = load_flash_next_model(dir.join("qwen4-35b-a3b"), &opts).expect("load");
         let m1 = profile_decode_ops(&mut model, &PROMPT, 8, 16, 434.0).expect("profile m1");
         let mut vws = VerifyWorkspace::new();
-        let m2 =
-            profile_verify_m2_ops(&mut model, &mut vws, &PROMPT, 8, 16, 434.0).expect("profile m2");
+        let m2 = profile_verify_m2_ops(&mut model, &mut vws, &PROMPT, 8, 16, 434.0).expect("m2");
 
-        // Unprofiled wall-time measurement (zero timestamp event overhead)
-        reset_states(&mut model).expect("reset unprof");
-        let (mut cur, _) =
-            prefill_tokens(&mut model, &PROMPT, 0, true, false).expect("prefill unprof");
-        let mut pos = PROMPT.len();
-        let mut draft = cur;
-        let mut argmax_ids = [0i32; 2];
-        for _ in 0..8 {
-            verify_batch_argmax(&mut model, &mut vws, &[cur, draft], pos, &mut argmax_ids)
-                .expect("wu");
-            commit_verify(&mut model, &mut vws, 2).expect("wu commit");
-            cur = argmax_ids[1];
-            draft = argmax_ids[0];
-            pos += 2;
-        }
-        let t_m2 = Instant::now();
-        for _ in 0..16 {
-            verify_batch_argmax(&mut model, &mut vws, &[cur, draft], pos, &mut argmax_ids)
-                .expect("m2");
-            commit_verify(&mut model, &mut vws, 2).expect("m2 commit");
-            cur = argmax_ids[1];
-            draft = argmax_ids[0];
-            pos += 2;
-        }
-        let unprof_m2_ms = (t_m2.elapsed().as_secs_f64() * 1000.0) / 16.0;
-        eprintln!("\n>>> Unprofiled T_verify(M=2) + commit = {unprof_m2_ms:.3} ms <<<");
-
-        eprintln!(
-            "\n=== M=1 vs M=2 OpClass Waterfall (hot_cap={min_cap}..{max_cap}, 16 steps) ==="
-        );
-        eprintln!(
-            "{:<18} | {:>7} {:>5} {:>6} | {:>7} {:>5} {:>6} | {:>8}",
-            "op_class", "M1_ms", "M1_L", "M1_GBs", "M2_ms", "M2_L", "M2_GBs", "Delta_ms"
-        );
-        eprintln!("{}", "-".repeat(80));
-        for cls in OpClass::ALL {
-            let name = cls.as_str();
-            let e1 = m1.ops.iter().find(|e| e.op_class == name);
-            let e2 = m2.ops.iter().find(|e| e.op_class == name);
-            let (ms1, l1, g1) = e1.map_or((0.0, 0.0, 0.0), |e| {
-                (e.ms_per_tok, e.launches_per_tok, e.achieved_gb_s)
-            });
-            let (ms2, l2, g2) = e2.map_or((0.0, 0.0, 0.0), |e| {
-                (e.ms_per_tok, e.launches_per_tok, e.achieved_gb_s)
-            });
-            if ms1 == 0.0 && ms2 == 0.0 && l1 == 0.0 && l2 == 0.0 {
-                continue;
+        reset_states(&mut model).expect("reset");
+        let (mut cur, _) = prefill_tokens(&mut model, &PROMPT, 0, true, false).expect("prefill");
+        let (mut pos, mut draft, mut ids) = (PROMPT.len(), cur, [0i32; 2]);
+        let mut step_m2 = |n: usize| {
+            for _ in 0..n {
+                verify_batch_argmax(&mut model, &mut vws, &[cur, draft], pos, &mut ids)
+                    .expect("m2");
+                commit_verify(&mut model, &mut vws, 2).expect("commit");
+                (cur, draft, pos) = (ids[1], ids[0], pos + 2);
             }
-            eprintln!(
-                "{:<18} | {:>7.3} {:>5.1} {:>6.1} | {:>7.3} {:>5.1} {:>6.1} | {:>+8.3}",
-                name,
-                ms1,
-                l1,
-                g1,
-                ms2,
-                l2,
-                g2,
-                ms2 - ms1
-            );
-        }
-        eprintln!("{}", "-".repeat(80));
+        };
+        step_m2(8);
+        let t0 = Instant::now();
+        step_m2(16);
+        let unprof_ms = (t0.elapsed().as_secs_f64() * 1000.0) / 16.0;
         eprintln!(
-            "{:<18} | {:>7.3} {:>5.1} {:>6.1} | {:>7.3} {:>5.1} {:>6.1} | {:>+8.3}",
-            "kernel_sum",
-            m1.mean_kernel_sum_ms,
-            m1.total_launches_per_tok,
-            0.0,
-            m2.mean_kernel_sum_ms,
-            m2.total_launches_per_tok,
-            0.0,
-            m2.mean_kernel_sum_ms - m1.mean_kernel_sum_ms
-        );
-        eprintln!(
-            "{:<18} | {:>7.3} {:>5} {:>6} | {:>7.3} {:>5} {:>6} | {:>+8.3}",
-            "gpu_bubbles",
-            m1.gpu_inter_kernel_bubbles_ms,
-            "",
-            "",
-            m2.gpu_inter_kernel_bubbles_ms,
-            "",
-            "",
-            m2.gpu_inter_kernel_bubbles_ms - m1.gpu_inter_kernel_bubbles_ms
-        );
-        eprintln!(
-            "{:<18} | {:>7.3} {:>5} {:>6} | {:>7.3} {:>5} {:>6} | {:>+8.3}",
-            "host_sync",
-            m1.host_and_sync_overhead_ms,
-            "",
-            "",
-            m2.host_and_sync_overhead_ms,
-            "",
-            "",
-            m2.host_and_sync_overhead_ms - m1.host_and_sync_overhead_ms
-        );
-        eprintln!(
-            "{:<18} | {:>7.3} {:>5} {:>6.1} | {:>7.3} {:>5} {:>6.1} | {:>+8.3}",
-            "STEP_WALL",
-            m1.mean_step_wall_ms,
-            "",
-            m1.effective_step_gb_s,
-            m2.mean_step_wall_ms,
-            "",
-            m2.effective_step_gb_s,
-            m2.mean_step_wall_ms - m1.mean_step_wall_ms
+            "\nUnprofiled T_verify(M=2)+commit={unprof_ms:.3}ms | M1={:.3}ms vs M2={:.3}ms",
+            m1.mean_step_wall_ms, m2.mean_step_wall_ms
         );
     }
 }
