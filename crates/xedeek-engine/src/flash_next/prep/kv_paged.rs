@@ -1,19 +1,15 @@
 //! Safe paged KV cache, GDN recurrent state offset planner, and slot allocator metadata.
 
-use crate::flash_next::prep::budget::{host_sparse_kv_vram_cap_for_layers, VRAM_ARENA_ALIGN};
+use crate::flash_next::prep::budget::{align_arena, host_sparse_kv_vram_cap_for_layers};
 use crate::EngineError;
 use xedeek_core::quant::kv_q4::{KvQ4G32Spec, KvQuantMode};
 use xedeek_core::ModelConfig;
+use EngineError::InvalidKvPlan as KvErr;
 
 /// Number of tokens stored per KV cache page (`64`, matching `crate::kv::KV_PAGE_TOKENS`).
 pub const KV_PAGE_TOKENS: usize = crate::kv::KV_PAGE_TOKENS;
 /// Causal conv1d state tap depth per GDN layer (`4`).
 pub const GDN_CONV_HISTORY_TAPS: usize = 4;
-
-#[inline]
-const fn align_arena(n: usize) -> usize {
-    n.div_ceil(VRAM_ARENA_ALIGN) * VRAM_ARENA_ALIGN
-}
 
 /// Paged L1/host KV cache geometry and exact byte/element offset helpers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,9 +47,12 @@ impl KvPageLayout {
         max_tokens: usize,
         kv_quant: KvQuantMode,
     ) -> Result<Self, EngineError> {
-        cfg.validate()?;
-        let num_kv_layers = (cfg.num_full_attn_layers() as usize).max(1);
-        Self::plan_with_layers(cfg, num_kv_layers, max_tokens, kv_quant)
+        Self::plan_with_layers(
+            cfg,
+            (cfg.num_full_attn_layers() as usize).max(1),
+            max_tokens,
+            kv_quant,
+        )
     }
 
     /// Computes exact [`KvPageLayout`] for an explicit `num_kv_layers` slice (may be `0`).
@@ -65,25 +64,27 @@ impl KvPageLayout {
     ) -> Result<Self, EngineError> {
         cfg.validate()?;
         if max_tokens == 0 {
-            return Err(EngineError::InvalidKvPlan("max_tokens must be > 0"));
+            return Err(KvErr("max_tokens must be > 0"));
         }
         let head_dim = cfg.head_dim as usize;
         if kv_quant == KvQuantMode::Q4_0 && head_dim != KvQ4G32Spec::HEAD_DIM {
-            return Err(EngineError::InvalidKvPlan(
-                "KV Q4_0 requires head_dim == 128",
-            ));
+            return Err(KvErr("KV Q4_0 requires head_dim == 128"));
         }
-        let num_kv_heads = cfg.num_key_value_heads as usize;
-        let max_pages = max_tokens.div_ceil(KV_PAGE_TOKENS);
+        let (num_kv_heads, max_pages) = (
+            cfg.num_key_value_heads as usize,
+            max_tokens.div_ceil(KV_PAGE_TOKENS),
+        );
         let data_bytes_per_ht = KvQ4G32Spec::data_bytes_per_head_token(kv_quant, head_dim);
         let scale_halves_per_ht = KvQ4G32Spec::scale_halves_per_head_token(kv_quant, head_dim);
-        let data_bytes_per_layer = max_pages * num_kv_heads * KV_PAGE_TOKENS * data_bytes_per_ht;
-        let scale_elems_per_layer = max_pages * num_kv_heads * KV_PAGE_TOKENS * scale_halves_per_ht;
+        let head_tok_slots = max_pages * num_kv_heads * KV_PAGE_TOKENS;
+        let (data_bytes_per_layer, scale_elems_per_layer) = (
+            head_tok_slots * data_bytes_per_ht,
+            head_tok_slots * scale_halves_per_ht,
+        );
         let page_table_bytes = max_pages * 4;
         let total_vram_bytes =
             num_kv_layers * 2 * (data_bytes_per_layer + scale_elems_per_layer * 2)
                 + page_table_bytes;
-
         Ok(Self {
             kv_quant,
             num_kv_layers,
@@ -145,9 +146,12 @@ impl HostSparseKvPlan {
         max_ctx: usize,
         host_sparse_kv: bool,
     ) -> Result<Self, EngineError> {
-        cfg.validate()?;
-        let num_kv_layers = (cfg.num_full_attn_layers() as usize).max(1);
-        Self::plan_with_layers(cfg, num_kv_layers, max_ctx, host_sparse_kv)
+        Self::plan_with_layers(
+            cfg,
+            (cfg.num_full_attn_layers() as usize).max(1),
+            max_ctx,
+            host_sparse_kv,
+        )
     }
 
     /// Computes the VRAM, host, staging, and sparse-slot window plan for an explicit `num_kv_layers` slice.
@@ -164,40 +168,30 @@ impl HostSparseKvPlan {
         } else {
             2048
         };
+        let plan_q8 =
+            |tokens| KvPageLayout::plan_with_layers(cfg, num_kv_layers, tokens, KvQuantMode::Q8_0);
         if !host_sparse_kv {
-            let vram_layout =
-                KvPageLayout::plan_with_layers(cfg, num_kv_layers, max_ctx, KvQuantMode::Q8_0)?;
             return Ok(Self {
                 host_sparse_kv: false,
                 vram_cap_tokens: max_ctx,
-                vram_layout,
+                vram_layout: plan_q8(max_ctx)?,
                 host_layout: None,
                 stage_layout: None,
                 slot_cache_begin: 0,
                 slot_cache_cap: 0,
             });
         }
-
-        let vram_cap_target = qsa_budget.max(host_sparse_kv_vram_cap_for_layers(num_kv_layers));
-        let vram_cap_tokens = max_ctx.min(vram_cap_target);
-        let vram_layout =
-            KvPageLayout::plan_with_layers(cfg, num_kv_layers, vram_cap_tokens, KvQuantMode::Q8_0)?;
-        let host_layout =
-            KvPageLayout::plan_with_layers(cfg, num_kv_layers, max_ctx, KvQuantMode::Q8_0)?;
-        let stage_tokens = vram_cap_tokens.min(qsa_budget);
-        let stage_layout =
-            KvPageLayout::plan_with_layers(cfg, num_kv_layers, stage_tokens, KvQuantMode::Q8_0)?;
+        let vram_cap_tokens =
+            max_ctx.min(qsa_budget.max(host_sparse_kv_vram_cap_for_layers(num_kv_layers)));
         let slot_cache_begin = qsa_budget.min(vram_cap_tokens);
-        let slot_cache_cap = vram_cap_tokens.saturating_sub(slot_cache_begin);
-
         Ok(Self {
             host_sparse_kv: true,
             vram_cap_tokens,
-            vram_layout,
-            host_layout: Some(host_layout),
-            stage_layout: Some(stage_layout),
+            vram_layout: plan_q8(vram_cap_tokens)?,
+            host_layout: Some(plan_q8(max_ctx)?),
+            stage_layout: Some(plan_q8(vram_cap_tokens.min(qsa_budget))?),
             slot_cache_begin,
-            slot_cache_cap,
+            slot_cache_cap: vram_cap_tokens.saturating_sub(slot_cache_begin),
         })
     }
 }
@@ -221,37 +215,34 @@ impl GdnStateLayout {
     /// Computes GDN state dimensions and byte offsets from `cfg`.
     pub fn from_config(cfg: &ModelConfig) -> Result<Self, EngineError> {
         cfg.validate()?;
-        let n_layers = cfg.num_hidden_layers as usize;
-        let n_qsa = cfg.num_full_attn_layers() as usize;
-        let num_gdn_layers = n_layers.saturating_sub(n_qsa);
+        let num_gdn_layers =
+            (cfg.num_hidden_layers as usize).saturating_sub(cfg.num_full_attn_layers() as usize);
         let conv_layer_elems = GDN_CONV_HISTORY_TAPS * (cfg.gdn_qkv_dim() as usize);
         let gdn_hd = cfg.gdn_head_dim as usize;
         let rec_layer_elems = (cfg.gdn_num_v_heads as usize) * gdn_hd * gdn_hd;
-        let conv_total_bytes = num_gdn_layers * conv_layer_elems * 2;
-        let rec_total_bytes = num_gdn_layers * rec_layer_elems * 4;
         Ok(Self {
             num_gdn_layers,
             conv_layer_elems,
             rec_layer_elems,
-            conv_total_bytes,
-            rec_total_bytes,
+            conv_total_bytes: num_gdn_layers * conv_layer_elems * 2,
+            rec_total_bytes: num_gdn_layers * rec_layer_elems * 4,
         })
+    }
+
+    fn checked_layer_off(&self, gdn_idx: usize, stride_bytes: usize) -> Result<usize, EngineError> {
+        (gdn_idx < self.num_gdn_layers)
+            .then_some(gdn_idx * stride_bytes)
+            .ok_or(KvErr("gdn_idx out of bounds"))
     }
 
     /// Byte offset of GDN layer `gdn_idx` inside the contiguous `conv_state` buffer.
     pub fn conv_layer_byte_offset(&self, gdn_idx: usize) -> Result<usize, EngineError> {
-        if gdn_idx >= self.num_gdn_layers {
-            return Err(EngineError::InvalidKvPlan("gdn_idx out of bounds"));
-        }
-        Ok(gdn_idx * self.conv_layer_elems * 2)
+        self.checked_layer_off(gdn_idx, self.conv_layer_elems * 2)
     }
 
     /// Byte offset of GDN layer `gdn_idx` inside the contiguous `rec_state` buffer.
     pub fn rec_layer_byte_offset(&self, gdn_idx: usize) -> Result<usize, EngineError> {
-        if gdn_idx >= self.num_gdn_layers {
-            return Err(EngineError::InvalidKvPlan("gdn_idx out of bounds"));
-        }
-        Ok(gdn_idx * self.rec_layer_elems * 4)
+        self.checked_layer_off(gdn_idx, self.rec_layer_elems * 4)
     }
 }
 
@@ -278,20 +269,17 @@ impl StateArenaPlan {
     /// Plans exact 256B-aligned offsets inside `state_arena_` for `cfg`, `max_ctx`, and `ple_mode`.
     pub fn plan(cfg: &ModelConfig, max_ctx: usize, ple_mode: bool) -> Result<Self, EngineError> {
         let gdn = GdnStateLayout::from_config(cfg)?;
-        let max_ctx = max_ctx.max(1);
         let qsa_max_blocks = if cfg.qsa_compress > 0 {
-            max_ctx.div_ceil(cfg.qsa_compress as usize)
+            max_ctx.max(1).div_ceil(cfg.qsa_compress as usize)
         } else {
             1
         };
-
         let mut cursor = 0usize;
         let mut alloc = |bytes: usize| -> usize {
             let off = cursor;
             cursor += align_arena(bytes);
             off
         };
-
         let (gdn_conv_offset, gdn_rec_offset) = if gdn.num_gdn_layers > 0 {
             (
                 Some(alloc(gdn.conv_total_bytes)),
@@ -300,24 +288,11 @@ impl StateArenaPlan {
         } else {
             (None, None)
         };
-
-        let n_layers = cfg.num_hidden_layers as usize;
-        let mut qsa_k_idx_offsets = Vec::with_capacity(n_layers);
         let kidx_bytes = qsa_max_blocks * (cfg.qsa_indexer_head_dim as usize) * 4;
-        for l in 0..cfg.num_hidden_layers {
-            if !cfg.is_gdn_layer(l) && cfg.qsa_indexer_heads > 0 {
-                qsa_k_idx_offsets.push(Some(alloc(kidx_bytes)));
-            } else {
-                qsa_k_idx_offsets.push(None);
-            }
-        }
-
-        let ple_conv_hist_offset = if ple_mode {
-            Some(alloc(10 * 4 * (cfg.hidden_size as usize) * 4))
-        } else {
-            None
-        };
-
+        let qsa_k_idx_offsets = (0..cfg.num_hidden_layers)
+            .map(|l| (!cfg.is_gdn_layer(l) && cfg.qsa_indexer_heads > 0).then(|| alloc(kidx_bytes)))
+            .collect();
+        let ple_conv_hist_offset = ple_mode.then(|| alloc(10 * 4 * (cfg.hidden_size as usize) * 4));
         Ok(Self {
             gdn,
             gdn_conv_offset,
@@ -343,12 +318,11 @@ impl KvSlotAllocator {
     /// Creates an allocator managing `max_pages` 64-token physical pages.
     pub fn new(max_pages: usize) -> Result<Self, EngineError> {
         if max_pages == 0 || max_pages > i32::MAX as usize {
-            return Err(EngineError::InvalidKvPlan("max_pages out of valid range"));
+            return Err(KvErr("max_pages out of valid range"));
         }
-        let free_pages: Vec<i32> = (0..max_pages as i32).rev().collect();
         Ok(Self {
             max_pages,
-            free_pages,
+            free_pages: (0..max_pages as i32).rev().collect(),
             logical_pages: Vec::with_capacity(max_pages),
             allocated_tokens: 0,
         })
@@ -359,19 +333,16 @@ impl KvSlotAllocator {
     pub const fn max_pages(&self) -> usize {
         self.max_pages
     }
-
     /// Number of currently free physical pages.
     #[must_use]
     pub fn free_page_count(&self) -> usize {
         self.free_pages.len()
     }
-
     /// Current logical sequence length in tokens.
     #[must_use]
     pub const fn allocated_tokens(&self) -> usize {
         self.allocated_tokens
     }
-
     /// Active logical-to-physical page mapping slice.
     #[must_use]
     pub fn page_table(&self) -> &[i32] {
@@ -382,23 +353,21 @@ impl KvSlotAllocator {
     pub fn ensure_tokens(&mut self, new_total_tokens: usize) -> Result<usize, EngineError> {
         let needed_pages = new_total_tokens.div_ceil(KV_PAGE_TOKENS);
         if needed_pages > self.max_pages {
-            return Err(EngineError::InvalidKvPlan("KV page capacity exhausted"));
+            return Err(KvErr("KV page capacity exhausted"));
         }
         while self.logical_pages.len() < needed_pages {
             let pid = self
                 .free_pages
                 .pop()
-                .ok_or(EngineError::InvalidKvPlan("free page stack exhausted"))?;
+                .ok_or(KvErr("free page stack exhausted"))?;
             self.logical_pages.push(pid);
         }
         self.allocated_tokens = self.allocated_tokens.max(new_total_tokens);
         if new_total_tokens == 0 {
             return Ok(0);
         }
-        let pos = new_total_tokens - 1;
-        let (lpage, slot) = KvPageLayout::token_page_slot(pos);
-        let phys_page = self.logical_pages[lpage] as usize;
-        Ok(phys_page * KV_PAGE_TOKENS + slot)
+        let (lpage, slot) = KvPageLayout::token_page_slot(new_total_tokens - 1);
+        Ok(self.logical_pages[lpage] as usize * KV_PAGE_TOKENS + slot)
     }
 
     /// Rolls back logical sequence length to `valid_tokens`, returning newly freed pages to the pool.

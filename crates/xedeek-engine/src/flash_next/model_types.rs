@@ -213,6 +213,15 @@ pub struct HostLayerColdExperts {
     storage: ColdExpertStorage,
 }
 
+type ColdExpertSlices<'a> = (
+    &'a [u32],
+    &'a [u16],
+    &'a [u8],
+    &'a [u32],
+    &'a [u16],
+    &'a [u8],
+);
+
 impl HostLayerColdExperts {
     /// Moves owned heap vectors into [`HostLayerColdExperts`] with zero copies.
     #[must_use]
@@ -247,37 +256,32 @@ impl HostLayerColdExperts {
         dn_sc: &[u16],
         dn_nv_sc: &[u8],
     ) -> Result<Self, EngineError> {
-        let gu_qw_b: &[u8] = bytemuck::cast_slice(gu_qw);
-        let gu_sc_b: &[u8] = bytemuck::cast_slice(gu_sc);
-        let dn_qw_b: &[u8] = bytemuck::cast_slice(dn_qw);
-        let dn_sc_b: &[u8] = bytemuck::cast_slice(dn_sc);
-
-        let r_gu_qw = 0..gu_qw_b.len();
-        let off = align64(r_gu_qw.end);
-        let r_gu_sc = off..off + gu_sc_b.len();
-        let off = align64(r_gu_sc.end);
-        let r_gu_nv_sc = off..off + gu_nv_sc.len();
-        let off = align64(r_gu_nv_sc.end);
-        let r_dn_qw = off..off + dn_qw_b.len();
-        let off = align64(r_dn_qw.end);
-        let r_dn_sc = off..off + dn_sc_b.len();
-        let off = align64(r_dn_sc.end);
-        let r_dn_nv_sc = off..off + dn_nv_sc.len();
-        let total = r_dn_nv_sc.end;
-
-        let mut writer = TempFileMmapWriter::create(spill_dir, total)?;
+        let chunks: [&[u8]; 6] = [
+            bytemuck::cast_slice(gu_qw),
+            bytemuck::cast_slice(gu_sc),
+            gu_nv_sc,
+            bytemuck::cast_slice(dn_qw),
+            bytemuck::cast_slice(dn_sc),
+            dn_nv_sc,
+        ];
+        let mut ranges = std::array::from_fn(|_| 0..0usize);
+        let mut off = 0usize;
+        for (i, bytes) in chunks.iter().enumerate() {
+            if i > 0 {
+                off = align64(off);
+            }
+            ranges[i] = off..off + bytes.len();
+            off = ranges[i].end;
+        }
+        let mut writer = TempFileMmapWriter::create(spill_dir, off)?;
         let dst = writer.as_mut_slice();
-        dst[r_gu_qw.clone()].copy_from_slice(gu_qw_b);
-        dst[r_gu_sc.clone()].copy_from_slice(gu_sc_b);
-        dst[r_gu_nv_sc.clone()].copy_from_slice(gu_nv_sc);
-        dst[r_dn_qw.clone()].copy_from_slice(dn_qw_b);
-        dst[r_dn_sc.clone()].copy_from_slice(dn_sc_b);
-        dst[r_dn_nv_sc.clone()].copy_from_slice(dn_nv_sc);
-        let mmap = writer.seal()?;
-
+        for (range, bytes) in ranges.iter().zip(chunks) {
+            dst[range.clone()].copy_from_slice(bytes);
+        }
+        let [r_gu_qw, r_gu_sc, r_gu_nv_sc, r_dn_qw, r_dn_sc, r_dn_nv_sc] = ranges;
         Ok(Self {
             storage: ColdExpertStorage::TmpFileMmap {
-                mmap,
+                mmap: writer.seal()?,
                 gu_qw: r_gu_qw,
                 gu_sc: r_gu_sc,
                 gu_nv_sc: r_gu_nv_sc,
@@ -294,53 +298,32 @@ impl HostLayerColdExperts {
         matches!(self.storage, ColdExpertStorage::TmpFileMmap { .. })
     }
 
-    fn as_gu_qw(&self) -> &[u32] {
+    fn slices(&self) -> ColdExpertSlices<'_> {
         match &self.storage {
-            ColdExpertStorage::Heap { gu_qw, .. } => gu_qw,
-            ColdExpertStorage::TmpFileMmap { mmap, gu_qw, .. } => {
-                bytemuck::cast_slice(&mmap[gu_qw.clone()])
-            }
-        }
-    }
-
-    fn as_gu_sc(&self) -> &[u16] {
-        match &self.storage {
-            ColdExpertStorage::Heap { gu_sc, .. } => gu_sc,
-            ColdExpertStorage::TmpFileMmap { mmap, gu_sc, .. } => {
-                bytemuck::cast_slice(&mmap[gu_sc.clone()])
-            }
-        }
-    }
-
-    fn as_gu_nv_sc(&self) -> &[u8] {
-        match &self.storage {
-            ColdExpertStorage::Heap { gu_nv_sc, .. } => gu_nv_sc,
-            ColdExpertStorage::TmpFileMmap { mmap, gu_nv_sc, .. } => &mmap[gu_nv_sc.clone()],
-        }
-    }
-
-    fn as_dn_qw(&self) -> &[u32] {
-        match &self.storage {
-            ColdExpertStorage::Heap { dn_qw, .. } => dn_qw,
-            ColdExpertStorage::TmpFileMmap { mmap, dn_qw, .. } => {
-                bytemuck::cast_slice(&mmap[dn_qw.clone()])
-            }
-        }
-    }
-
-    fn as_dn_sc(&self) -> &[u16] {
-        match &self.storage {
-            ColdExpertStorage::Heap { dn_sc, .. } => dn_sc,
-            ColdExpertStorage::TmpFileMmap { mmap, dn_sc, .. } => {
-                bytemuck::cast_slice(&mmap[dn_sc.clone()])
-            }
-        }
-    }
-
-    fn as_dn_nv_sc(&self) -> &[u8] {
-        match &self.storage {
-            ColdExpertStorage::Heap { dn_nv_sc, .. } => dn_nv_sc,
-            ColdExpertStorage::TmpFileMmap { mmap, dn_nv_sc, .. } => &mmap[dn_nv_sc.clone()],
+            ColdExpertStorage::Heap {
+                gu_qw,
+                gu_sc,
+                gu_nv_sc,
+                dn_qw,
+                dn_sc,
+                dn_nv_sc,
+            } => (gu_qw, gu_sc, gu_nv_sc, dn_qw, dn_sc, dn_nv_sc),
+            ColdExpertStorage::TmpFileMmap {
+                mmap,
+                gu_qw,
+                gu_sc,
+                gu_nv_sc,
+                dn_qw,
+                dn_sc,
+                dn_nv_sc,
+            } => (
+                bytemuck::cast_slice(&mmap[gu_qw.clone()]),
+                bytemuck::cast_slice(&mmap[gu_sc.clone()]),
+                &mmap[gu_nv_sc.clone()],
+                bytemuck::cast_slice(&mmap[dn_qw.clone()]),
+                bytemuck::cast_slice(&mmap[dn_sc.clone()]),
+                &mmap[dn_nv_sc.clone()],
+            ),
         }
     }
 
@@ -353,11 +336,12 @@ impl HostLayerColdExperts {
         dn_qw_u32: usize,
         dn_sc_f16: usize,
     ) -> Result<CpuExpertView<'_>, EngineError> {
+        let (gu_qw, gu_sc, _, dn_qw, dn_sc, _) = self.slices();
         Ok(CpuExpertView {
-            gate_up_qw: slice_owned_expert(self.as_gu_qw(), expert_id, gu_qw_u32, "gu_qw")?,
-            gate_up_sc: slice_owned_expert(self.as_gu_sc(), expert_id, gu_sc_f16, "gu_sc")?,
-            down_qw: slice_owned_expert(self.as_dn_qw(), expert_id, dn_qw_u32, "dn_qw")?,
-            down_sc: slice_owned_expert(self.as_dn_sc(), expert_id, dn_sc_f16, "dn_sc")?,
+            gate_up_qw: slice_owned_expert(gu_qw, expert_id, gu_qw_u32, "gu_qw")?,
+            gate_up_sc: slice_owned_expert(gu_sc, expert_id, gu_sc_f16, "gu_sc")?,
+            down_qw: slice_owned_expert(dn_qw, expert_id, dn_qw_u32, "dn_qw")?,
+            down_sc: slice_owned_expert(dn_sc, expert_id, dn_sc_f16, "dn_sc")?,
         })
     }
 
@@ -370,24 +354,21 @@ impl HostLayerColdExperts {
         dn_qw_b: usize,
         dn_sc_b: usize,
     ) -> Result<[&[u8]; 4], EngineError> {
-        let gu_qw_all: &[u8] = bytemuck::cast_slice(self.as_gu_qw());
-        let gu_nv_sc = self.as_gu_nv_sc();
-        let gu_sc_all: &[u8] = if gu_nv_sc.is_empty() {
-            bytemuck::cast_slice(self.as_gu_sc())
+        let (gu_qw, gu_sc, gu_nv_sc, dn_qw, dn_sc, dn_nv_sc) = self.slices();
+        let gu_sc_all = if gu_nv_sc.is_empty() {
+            bytemuck::cast_slice(gu_sc)
         } else {
             gu_nv_sc
         };
-        let dn_qw_all: &[u8] = bytemuck::cast_slice(self.as_dn_qw());
-        let dn_nv_sc = self.as_dn_nv_sc();
-        let dn_sc_all: &[u8] = if dn_nv_sc.is_empty() {
-            bytemuck::cast_slice(self.as_dn_sc())
+        let dn_sc_all = if dn_nv_sc.is_empty() {
+            bytemuck::cast_slice(dn_sc)
         } else {
             dn_nv_sc
         };
         Ok([
-            slice_owned_expert(gu_qw_all, expert_id, gu_qw_b, "gu_qw")?,
+            slice_owned_expert(bytemuck::cast_slice(gu_qw), expert_id, gu_qw_b, "gu_qw")?,
             slice_owned_expert(gu_sc_all, expert_id, gu_sc_b, "gu_sc")?,
-            slice_owned_expert(dn_qw_all, expert_id, dn_qw_b, "dn_qw")?,
+            slice_owned_expert(bytemuck::cast_slice(dn_qw), expert_id, dn_qw_b, "dn_qw")?,
             slice_owned_expert(dn_sc_all, expert_id, dn_sc_b, "dn_sc")?,
         ])
     }
@@ -408,13 +389,14 @@ impl HostLayerColdExperts {
         up_s2: f32,
         down_s2: f32,
     ) -> Result<crate::causal_target::Nvfp4ColdExpertView<'_>, EngineError> {
+        let (gu_qw, _, gu_nv_sc, dn_qw, _, dn_nv_sc) = self.slices();
         Ok(crate::causal_target::Nvfp4ColdExpertView {
-            gate_up_qw: slice_owned_expert(self.as_gu_qw(), expert_id, gu_qw_u32, "gu_qw")?,
-            gate_up_sc: slice_owned_expert(self.as_gu_nv_sc(), expert_id, gu_sc_u8, "gu_sc")?,
+            gate_up_qw: slice_owned_expert(gu_qw, expert_id, gu_qw_u32, "gu_qw")?,
+            gate_up_sc: slice_owned_expert(gu_nv_sc, expert_id, gu_sc_u8, "gu_sc")?,
             gate_s2,
             up_s2,
-            down_qw: slice_owned_expert(self.as_dn_qw(), expert_id, dn_qw_u32, "dn_qw")?,
-            down_sc: slice_owned_expert(self.as_dn_nv_sc(), expert_id, dn_sc_u8, "dn_sc")?,
+            down_qw: slice_owned_expert(dn_qw, expert_id, dn_qw_u32, "dn_qw")?,
+            down_sc: slice_owned_expert(dn_nv_sc, expert_id, dn_sc_u8, "dn_sc")?,
             down_s2,
         })
     }
@@ -512,64 +494,39 @@ impl QsaHostSparseKv {
         if n_kv == 0 {
             return Ok(());
         }
-        if let Some(ref pool) = self.cold_pool {
+        let page_tokens = crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
+        let (target_pages, new_cap_tokens) = if let Some(ref pool) = self.cold_pool {
             if self.host_k_pages.len() == n_kv {
                 return Ok(());
             }
-            let win_pages = pool.window_pages();
-            let page_stride = win_pages
-                * self.host_layout.num_kv_heads
-                * crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
-            let data_bytes = page_stride * self.host_layout.data_bytes_per_ht;
-            let scale_bytes = page_stride * self.host_layout.scale_halves_per_ht * 2;
-            let mut host_k_pages = Vec::with_capacity(n_kv);
-            let mut host_v_pages = Vec::with_capacity(n_kv);
-            let mut host_k_scales = Vec::with_capacity(n_kv);
-            let mut host_v_scales = Vec::with_capacity(n_kv);
-            for _ in 0..n_kv {
-                host_k_pages.push(PinnedHostBuffer::alloc_aligned(ctx, data_bytes)?);
-                host_v_pages.push(PinnedHostBuffer::alloc_aligned(ctx, data_bytes)?);
-                host_k_scales.push(PinnedHostBuffer::alloc_aligned(ctx, scale_bytes)?);
-                host_v_scales.push(PinnedHostBuffer::alloc_aligned(ctx, scale_bytes)?);
+            (pool.window_pages(), self.host_layout.max_tokens)
+        } else {
+            if self.host_k_pages.len() == n_kv && needed_tokens <= self.host_cap_tokens {
+                return Ok(());
             }
-            self.host_k_pages = host_k_pages;
-            self.host_v_pages = host_v_pages;
-            self.host_k_scales = host_k_scales;
-            self.host_v_scales = host_v_scales;
-            self.host_cap_tokens = self.host_layout.max_tokens;
-            return Ok(());
-        }
-        if self.host_k_pages.len() == n_kv && needed_tokens <= self.host_cap_tokens {
-            return Ok(());
-        }
-        let target_tokens =
-            Self::target_host_backing_tokens(needed_tokens, self.host_layout.max_tokens);
-        let target_pages = target_tokens
-            .div_ceil(crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS)
-            .min(self.host_layout.max_pages)
-            .max(1);
-        let page_stride = target_pages
-            * self.host_layout.num_kv_heads
-            * crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
+            let target_tokens =
+                Self::target_host_backing_tokens(needed_tokens, self.host_layout.max_tokens);
+            let pages = target_tokens
+                .div_ceil(page_tokens)
+                .min(self.host_layout.max_pages)
+                .max(1);
+            (pages, pages * page_tokens)
+        };
+        let page_stride = target_pages * self.host_layout.num_kv_heads * page_tokens;
         let data_bytes = page_stride * self.host_layout.data_bytes_per_ht;
         let scale_bytes = page_stride * self.host_layout.scale_halves_per_ht * 2;
 
         if self.host_k_pages.is_empty() {
-            let mut host_k_pages = Vec::with_capacity(n_kv);
-            let mut host_v_pages = Vec::with_capacity(n_kv);
-            let mut host_k_scales = Vec::with_capacity(n_kv);
-            let mut host_v_scales = Vec::with_capacity(n_kv);
-            for _ in 0..n_kv {
-                host_k_pages.push(PinnedHostBuffer::alloc_aligned(ctx, data_bytes)?);
-                host_v_pages.push(PinnedHostBuffer::alloc_aligned(ctx, data_bytes)?);
-                host_k_scales.push(PinnedHostBuffer::alloc_aligned(ctx, scale_bytes)?);
-                host_v_scales.push(PinnedHostBuffer::alloc_aligned(ctx, scale_bytes)?);
-            }
-            self.host_k_pages = host_k_pages;
-            self.host_v_pages = host_v_pages;
-            self.host_k_scales = host_k_scales;
-            self.host_v_scales = host_v_scales;
-            self.host_cap_tokens = target_pages * crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
+            let alloc_vec = |bytes: usize| -> Result<Vec<PinnedHostBuffer>, EngineError> {
+                (0..n_kv)
+                    .map(|_| Ok(PinnedHostBuffer::alloc_aligned(ctx, bytes)?))
+                    .collect()
+            };
+            self.host_k_pages = alloc_vec(data_bytes)?;
+            self.host_v_pages = alloc_vec(data_bytes)?;
+            self.host_k_scales = alloc_vec(scale_bytes)?;
+            self.host_v_scales = alloc_vec(scale_bytes)?;
+            self.host_cap_tokens = new_cap_tokens;
             return Ok(());
         }
 
@@ -590,7 +547,7 @@ impl QsaHostSparseKv {
             grow_buf(&mut self.host_k_scales[i], scale_bytes)?;
             grow_buf(&mut self.host_v_scales[i], scale_bytes)?;
         }
-        self.host_cap_tokens = target_pages * crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
+        self.host_cap_tokens = new_cap_tokens;
         Ok(())
     }
 
@@ -603,26 +560,15 @@ impl QsaHostSparseKv {
         let Some(ref mut pool) = self.cold_pool else {
             return Ok(0);
         };
-        let mut hk: Vec<&mut [u8]> = self
-            .host_k_pages
-            .iter_mut()
-            .map(PinnedHostBuffer::as_bytes_mut)
-            .collect();
-        let mut hv: Vec<&mut [u8]> = self
-            .host_v_pages
-            .iter_mut()
-            .map(PinnedHostBuffer::as_bytes_mut)
-            .collect();
-        let mut hks: Vec<&mut [u8]> = self
-            .host_k_scales
-            .iter_mut()
-            .map(PinnedHostBuffer::as_bytes_mut)
-            .collect();
-        let mut hvs: Vec<&mut [u8]> = self
-            .host_v_scales
-            .iter_mut()
-            .map(PinnedHostBuffer::as_bytes_mut)
-            .collect();
+        fn as_slices(v: &mut [PinnedHostBuffer]) -> Vec<&mut [u8]> {
+            v.iter_mut().map(PinnedHostBuffer::as_bytes_mut).collect()
+        }
+        let (mut hk, mut hv, mut hks, mut hvs) = (
+            as_slices(&mut self.host_k_pages),
+            as_slices(&mut self.host_v_pages),
+            as_slices(&mut self.host_k_scales),
+            as_slices(&mut self.host_v_scales),
+        );
         pool.prepare_write_range(pos_start, m, &mut hk, &mut hv, &mut hks, &mut hvs)
     }
 
@@ -676,6 +622,16 @@ impl QsaHostSparseKv {
         dst_ks[..s_len].copy_from_slice(&self.host_k_scales[qi].as_bytes()[s0..s0 + s_len]);
         dst_vs[..s_len].copy_from_slice(&self.host_v_scales[qi].as_bytes()[s0..s0 + s_len]);
         Ok(())
+    }
+
+    /// Invalidates cached sparse slots and cold NVMe pages at or beyond `valid_end`.
+    pub(crate) fn invalidate_from(&mut self, valid_end: usize) {
+        for sc in &mut self.slot_caches {
+            sc.invalidate_from(valid_end as i32);
+        }
+        if let Some(ref mut pool) = self.cold_pool {
+            pool.invalidate_from_pos(valid_end);
+        }
     }
 }
 

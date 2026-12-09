@@ -1,32 +1,26 @@
 //! Runtime execution for native Qwen4 MTP (`NEXTN`) speculative drafting (`k=1..=3`).
-//!
-//! Implements the exact Qwen4 MTP forward pass:
-//! 1. `e = fc_embedding(RMSNorm_2048(embed_tokens[tok]))`
-//! 2. `h_n = RMSNorm_8192(target_hc_hidden).view(M, 4, 2048)`
-//! 3. `x_hc = (e[:, None, :] + fc_hidden(h_n)).view(M, 8192)`
-//! 4. `hc_out = mtp.layers.0(x_hc)` (DHC4 + QSA + 256E resident MoE + shared_expert)
-//! 5. `h_out = mtp.hyper_connection_mixer.mix(hc_out)`
-//! 6. `logits_32k = pruned_lm_head(h_out)` -> `vocab_map[argmax / topk64]`
 
 use std::path::Path;
 
+use bytemuck::{cast_slice, cast_slice_mut};
 use xedeek_core::ModelConfig;
 use xedeek_cpu_moe::{CpuExpertBatchGroup, CpuExpertView, MoeWeightFormat};
-use xedeek_l0::AttnGateType;
+use xedeek_l0::{AttnGateType, ImmediateList, KernelCatalog};
 
 use crate::dflash2::kernels::moe_build_batch_hot_meta_dev;
 use crate::flash_next::kernels::{
     fused_w4a16_gate_up_silu, hc_block_inject, hc_dual_block_inject_with_residual,
-    moe_down_grouped_accum, moe_gate_up_swiglu_grouped, moe_router_512_topk,
-    moe_router_512_topk_with_hot_pack, moe_w3a16_down_accum, moe_w4a16_gate_up_swiglu,
+    moe_down_grouped_accum, moe_gate_up_swiglu_grouped, moe_router_512_topk_with_hot_pack,
+    moe_w3a16_down_accum, moe_w4a16_gate_up_swiglu,
 };
 use crate::flash_next::model_types::{DevSlice, DynamicHcDeviceWeights, LoadedModel};
 use crate::flash_next::moe_packs::{
-    RoutedPack, BATCH_ROUTED_KEFF_OFF, BATCH_ROUTED_WTS_OFF, DEV_HOT_META_GROUP_CNT_OFF,
+    BATCH_ROUTED_KEFF_OFF, BATCH_ROUTED_WTS_OFF, DEV_HOT_META_GROUP_CNT_OFF,
     DEV_HOT_META_GROUP_PAIRS_OFF, DEV_HOT_META_GROUP_SLOTS_OFF, DEV_HOT_META_GROUP_TOKS_OFF,
     DEV_HOT_META_GROUP_WTS_OFF, DEV_HOT_META_TOK_CNT_OFF, DEV_HOT_META_TOK_PAIRS_OFF,
     GPU_VERIFY_TOPK, MAX_ROUTED_EXPERTS_CAP, SIZEOF_BATCH_ROUTED_PACK,
 };
+use crate::flash_next::runtime_ops::run_dynamic_hc_input;
 use crate::EngineError;
 
 use super::mtp_loader::{
@@ -35,20 +29,15 @@ use super::mtp_loader::{
 
 /// Maximum autoregressive speculative draft steps per round for native Qwen4 MTP (`M = k + 1 <= 4`).
 pub(crate) const MTP_MAX_DRAFT_K: usize = 3;
-/// Number of rounds to keep using Target's resident full-vocab LM head after observing an OOV token
-/// before returning to MTP's faster pruned LM head.
+/// Number of rounds to keep using Target's resident full-vocab LM head after observing an OOV token.
 pub(crate) const MTP_OOV_FALLBACK_ROUNDS: u8 = 4;
 
-/// Draft LM-head selection mode for one MTP proposal step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MtpLmHeadMode {
-    /// Fast pruned-vocabulary MTP LM head (`vocab_map` 32K/48K -> target IDs).
     Pruned,
-    /// Zero-extra-VRAM fallback to Target's resident full-vocabulary LM head.
     TargetFullVocab,
 }
 
-/// Pure OOV-triggered full-vocab fallback policy for pruned-vocabulary MTP drafting.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct MtpVocabFallback {
     oov_rounds_remaining: u8,
@@ -63,58 +52,39 @@ impl MtpVocabFallback {
             full_vocab_steps: 0,
         }
     }
-
     pub(crate) fn reset(&mut self) {
         self.oov_rounds_remaining = 0;
     }
-
-    /// Returns `true` if `tok` is covered by `vocab_map` (or `vocab_map` is empty / unpruned).
     #[must_use]
-    pub(crate) fn is_in_pruned_vocab(vocab_map: &[i32], tok: i32) -> bool {
-        vocab_map.is_empty() || vocab_map.binary_search(&tok).is_ok()
+    pub(crate) fn is_in_pruned_vocab(vmap: &[i32], tok: i32) -> bool {
+        vmap.is_empty() || vmap.binary_search(&tok).is_ok()
     }
-
-    /// Observes Target-committed tokens from the latest step/round and arms (or decays)
-    /// full-vocab LM-head fallback when any committed token is OOV wrt `vocab_map`.
-    pub(crate) fn observe_target_tokens(&mut self, vocab_map: &[i32], committed: &[i32]) {
-        if vocab_map.is_empty() || committed.is_empty() {
+    pub(crate) fn observe_target_tokens(&mut self, vmap: &[i32], committed: &[i32]) {
+        if vmap.is_empty() || committed.is_empty() {
             return;
         }
-        if committed
+        let any_oov = committed
             .iter()
-            .any(|&tok| !Self::is_in_pruned_vocab(vocab_map, tok))
-        {
-            self.oov_rounds_remaining = MTP_OOV_FALLBACK_ROUNDS;
+            .any(|&t| !Self::is_in_pruned_vocab(vmap, t));
+        self.oov_rounds_remaining = if any_oov {
+            MTP_OOV_FALLBACK_ROUNDS
         } else {
-            self.oov_rounds_remaining = self.oov_rounds_remaining.saturating_sub(1);
-        }
+            self.oov_rounds_remaining.saturating_sub(1)
+        };
     }
-
-    /// Selects whether the next draft proposal seeded by `seed_tok` should use MTP's fast
-    /// pruned LM head or fall back to Target's resident full-vocab LM head.
     #[must_use]
-    pub(crate) fn select_lm_head(
-        &self,
-        vocab_map: &[i32],
-        seed_tok: i32,
-        target_lm_head_compatible: bool,
-    ) -> MtpLmHeadMode {
-        if vocab_map.is_empty() || !target_lm_head_compatible {
-            return MtpLmHeadMode::Pruned;
-        }
-        if !Self::is_in_pruned_vocab(vocab_map, seed_tok) || self.oov_rounds_remaining > 0 {
+    pub(crate) fn select_lm_head(&self, vmap: &[i32], tok: i32, compat: bool) -> MtpLmHeadMode {
+        let oov = !Self::is_in_pruned_vocab(vmap, tok) || self.oov_rounds_remaining > 0;
+        if !vmap.is_empty() && compat && oov {
             MtpLmHeadMode::TargetFullVocab
         } else {
             MtpLmHeadMode::Pruned
         }
     }
-
     pub(crate) fn record_mode(&mut self, mode: MtpLmHeadMode) {
-        if mode == MtpLmHeadMode::TargetFullVocab {
-            self.full_vocab_steps = self.full_vocab_steps.saturating_add(1);
-        }
+        let inc = u64::from(mode == MtpLmHeadMode::TargetFullVocab);
+        self.full_vocab_steps = self.full_vocab_steps.saturating_add(inc);
     }
-
     #[cfg(test)]
     #[must_use]
     pub(crate) const fn full_vocab_steps(&self) -> u64 {
@@ -122,11 +92,8 @@ impl MtpVocabFallback {
     }
 }
 
-/// Outcome of a single MTP draft proposal step.
 pub(crate) enum MtpDraftOutput {
-    /// Greedy argmax target token ID.
     Greedy(i32),
-    /// Stochastic Top-64 logits + target-vocab-mapped token IDs.
     TopK64(Box<([f32; GPU_VERIFY_TOPK], [i32; GPU_VERIFY_TOPK])>),
 }
 
@@ -137,22 +104,15 @@ pub struct Qwen4MtpRunner {
     s: MtpScratch,
     max_ctx: usize,
     vram_bytes: u64,
-    /// Global position offset corresponding to MTP KV slot 0 (usually `0`; non-zero after
-    /// non-L1 prefix restore or `B>=2 -> 1` resume so MTP attends only over valid KV).
     kv_base_pos: usize,
-    /// Number of valid tokens currently written into MTP's 1-layer QSA KV cache.
     kv_len: usize,
-    /// Row index inside `s.d_x_hc` holding the most recent `forward_chunk` output hidden state.
     last_out_row: usize,
-    /// Whether `s.d_last_target_hc` holds a valid `[1, 8192]` FP16 hidden state for the next draft.
     has_pending_hc: bool,
-    /// OOV-triggered full-vocab LM-head fallback controller.
     vocab_fallback: MtpVocabFallback,
 }
 
 impl Qwen4MtpRunner {
-    /// Loads Qwen4 Native MTP weights directly from `mtp_dir` (which may be the Target HF directory
-    /// itself when embedded in `model_extra_tensors.safetensors`) into `model`'s `L0Context`.
+    /// Loads Qwen4 Native MTP weights directly from `mtp_dir` into `model`'s `L0Context`.
     pub fn load_for_model(
         model: &mut LoadedModel,
         mtp_dir: impl AsRef<Path>,
@@ -162,19 +122,14 @@ impl Qwen4MtpRunner {
         let target_cfg = model.config;
         let target_dir = model.model_dir.clone();
         let list = model.runtime.compute()?;
-        let (cfg, w, s, kv_max_ctx, vram_bytes) = load_mtp_hf_dir(
-            &ctx,
-            list,
-            mtp_dir.as_ref(),
-            &target_dir,
-            &target_cfg,
-            max_ctx,
-        )?;
+        let p = mtp_dir.as_ref();
+        let (cfg, w, s, max_ctx, vram_bytes) =
+            load_mtp_hf_dir(&ctx, list, p, &target_dir, &target_cfg, max_ctx)?;
         Ok(Self {
             cfg,
             w,
             s,
-            max_ctx: kv_max_ctx,
+            max_ctx,
             vram_bytes,
             kv_base_pos: 0,
             kv_len: 0,
@@ -190,13 +145,12 @@ impl Qwen4MtpRunner {
         self.kv_len
     }
 
-    /// Rolls back MTP's local QSA KV cache length to `new_len` (discarding speculative tail slots).
+    /// Rolls back MTP's local QSA KV cache length to `new_len`.
     pub fn truncate_kv(&mut self, new_len: usize) {
         self.kv_len = self.kv_len.min(new_len);
     }
 
-    /// Returns `true` if `tok` is within Target vocabulary bounds (MTP embeds from Target's full
-    /// `embed_tokens` table and falls back to Target's resident full-vocab `lm_head` on OOV).
+    /// Returns `true` if `tok` is within Target vocabulary bounds.
     #[must_use]
     pub fn is_valid_draft_token(&self, tok: i32) -> bool {
         tok >= 0 && (tok as usize) < (self.cfg.vocab_size as usize)
@@ -220,6 +174,12 @@ impl Qwen4MtpRunner {
         self.vram_bytes
     }
 
+    /// Returns `true` if `s.d_last_target_hc` holds a pending target hidden state.
+    #[must_use]
+    pub const fn has_pending_hc(&self) -> bool {
+        self.has_pending_hc
+    }
+
     /// Resets MTP KV state for a fresh sequence starting at global position `kv_base_pos`.
     pub fn reset_context(&mut self, kv_base_pos: usize) {
         self.kv_base_pos = kv_base_pos;
@@ -229,54 +189,33 @@ impl Qwen4MtpRunner {
         self.vocab_fallback.reset();
     }
 
-    /// Returns `true` if `s.d_last_target_hc` holds a pending target hidden state.
-    #[must_use]
-    pub const fn has_pending_hc(&self) -> bool {
-        self.has_pending_hc
-    }
-
     /// Saves a single `[1, 8192]` FP16 `target_hc_hidden` slice from `model.ws.x_hc` at `row_idx`.
     pub fn save_last_target_hc(
         &mut self,
         model: &mut LoadedModel,
         row_idx: usize,
     ) -> Result<(), EngineError> {
-        let row_bytes = 4 * (self.cfg.hidden_size as usize) * 2;
-        let src = model.ws.x_hc.offset_bytes(row_idx * row_bytes);
-        let src_slab = model.workspace_arena.slab(src.alloc.slab_idx)?;
-        let src_off = src.alloc.offset + src.inner_off;
+        let row_b = 4 * (self.cfg.hidden_size as usize) * 2;
+        let src = model.ws.x_hc.offset_bytes(row_idx * row_b);
+        let slab = model.workspace_arena.slab(src.alloc.slab_idx)?;
         let list = model.runtime.compute()?;
-        list.copy_d2d_at(
-            &mut self.s.d_last_target_hc,
-            0,
-            src_slab,
-            src_off,
-            row_bytes,
-            None,
-            &[],
-        )?;
+        let off = src.alloc.offset + src.inner_off;
+        list.copy_d2d_at(&mut self.s.d_last_target_hc, 0, slab, off, row_b, None, &[])?;
         self.has_pending_hc = true;
         Ok(())
     }
 
-    /// Feeds `toks` (`1..=M`) paired with `target_hc_addr` (`[M, 8192]` FP16) into MTP's 1-layer
-    /// QSA KV cache without computing LM head logits.
+    /// Feeds `toks` paired with `target_hc_addr` into MTP's 1-layer QSA KV cache (no LM head).
     pub fn prefill_context(
         &mut self,
         model: &mut LoadedModel,
         toks: &[i32],
-        target_hc_addr: u64,
+        hc: u64,
     ) -> Result<(), EngineError> {
-        if toks.is_empty() {
-            return Ok(());
-        }
-        let row_bytes = (4 * (self.cfg.hidden_size as usize) * 2) as u64;
-        let mut off = 0usize;
-        while off < toks.len() {
-            let take = (toks.len() - off).min(MTP_MAX_M);
-            let hc_addr = target_hc_addr + (off as u64) * row_bytes;
-            let _ = self.forward_chunk(model, &toks[off..off + take], hc_addr, false, false)?;
-            off += take;
+        let row_b = (4 * (self.cfg.hidden_size as usize) * 2) as u64;
+        for (i, chunk) in toks.chunks(MTP_MAX_M).enumerate() {
+            let addr = hc + (i * MTP_MAX_M) as u64 * row_b;
+            let _ = self.forward_chunk(model, chunk, addr, false, false)?;
         }
         Ok(())
     }
@@ -287,77 +226,70 @@ impl Qwen4MtpRunner {
         model: &mut LoadedModel,
         next_tok: i32,
     ) -> Result<(), EngineError> {
-        if !self.has_pending_hc {
-            return Ok(());
+        if self.has_pending_hc {
+            let hc = self.s.d_last_target_hc.device_addr();
+            let _ = self.forward_chunk(model, &[next_tok], hc, false, false)?;
+            self.has_pending_hc = false;
         }
-        let hc_addr = self.s.d_last_target_hc.device_addr();
-        let _ = self.forward_chunk(model, &[next_tok], hc_addr, false, false)?;
-        self.has_pending_hc = false;
         Ok(())
     }
 
-    /// Drafts 1 token from the saved `d_last_target_hc` paired with `cur_tok`.
+    fn forward_draft(
+        &mut self,
+        m: &mut LoadedModel,
+        toks: &[i32],
+        hc: u64,
+        greedy: bool,
+    ) -> Result<MtpDraftOutput, EngineError> {
+        self.forward_chunk(m, toks, hc, true, !greedy)?
+            .ok_or_else(|| EngineError::Runtime("MTP draft produced no output".into()))
+    }
+
     pub(crate) fn draft_from_pending_hc(
         &mut self,
-        model: &mut LoadedModel,
-        cur_tok: i32,
-        pure_greedy: bool,
+        m: &mut LoadedModel,
+        tok: i32,
+        greedy: bool,
     ) -> Result<MtpDraftOutput, EngineError> {
         if !self.has_pending_hc {
             return Err(EngineError::Runtime(
-                "MTP draft_from_pending_hc called without pending hc".into(),
+                "MTP draft_from_pending_hc without pending hc".into(),
             ));
         }
-        let hc_addr = self.s.d_last_target_hc.device_addr();
+        let hc = self.s.d_last_target_hc.device_addr();
         self.has_pending_hc = false;
-        self.forward_chunk(model, &[cur_tok], hc_addr, true, !pure_greedy)?
-            .ok_or_else(|| {
-                EngineError::Runtime("MTP draft_from_pending_hc produced no output".into())
-            })
+        self.forward_draft(m, &[tok], hc, greedy)
     }
 
-    /// Feeds `toks` (`1..=MTP_MAX_M` committed tokens) paired with `target_hc_addr`
-    /// (`[toks.len(), 8192]` FP16, e.g. `model.ws.x_hc.addr` right after `verify_batch_*`) and
-    /// drafts 1 token from the last position.
     pub(crate) fn draft_from_verify_hc(
         &mut self,
-        model: &mut LoadedModel,
+        m: &mut LoadedModel,
         toks: &[i32],
-        target_hc_addr: u64,
-        pure_greedy: bool,
+        hc: u64,
+        greedy: bool,
     ) -> Result<MtpDraftOutput, EngineError> {
         if toks.is_empty() || toks.len() > MTP_MAX_M {
+            let n = toks.len();
             return Err(EngineError::Runtime(format!(
-                "MTP draft_from_verify_hc invalid len {}",
-                toks.len()
+                "MTP verify_hc invalid len {n}"
             )));
         }
         self.has_pending_hc = false;
-        self.forward_chunk(model, toks, target_hc_addr, true, !pure_greedy)?
-            .ok_or_else(|| {
-                EngineError::Runtime("MTP draft_from_verify_hc produced no output".into())
-            })
+        self.forward_draft(m, toks, hc, greedy)
     }
 
-    /// Runs an autoregressive MTP continuation step (`j >= 1`), feeding the previous draft token
-    /// paired with MTP's own last output hidden state (`s.d_x_hc[last_out_row]`).
     pub(crate) fn draft_step_from_self_hc(
         &mut self,
-        model: &mut LoadedModel,
-        prev_draft_tok: i32,
-        pure_greedy: bool,
+        m: &mut LoadedModel,
+        prev_tok: i32,
+        greedy: bool,
     ) -> Result<MtpDraftOutput, EngineError> {
-        let row_bytes = (4 * (self.cfg.hidden_size as usize) * 2) as u64;
-        // Safe to alias `d_x_hc`: `forward_chunk` reads `target_hc_addr` into `d_hc_norm8k`
-        // completely on the in-order compute list before `fc_hidden` overwrites `d_x_hc`.
-        let self_hc_addr = self.s.d_x_hc.device_addr() + (self.last_out_row as u64) * row_bytes;
-        self.forward_chunk(model, &[prev_draft_tok], self_hc_addr, true, !pure_greedy)?
-            .ok_or_else(|| {
-                EngineError::Runtime("MTP draft_step_from_self_hc produced no output".into())
-            })
+        let row_b = (4 * (self.cfg.hidden_size as usize) * 2) as u64;
+        // Safe to alias `d_x_hc`: `forward_chunk` writes into `d_hc_norm8k` before overwriting `d_x_hc`.
+        let hc = self.s.d_x_hc.device_addr() + (self.last_out_row as u64) * row_b;
+        self.forward_draft(m, &[prev_tok], hc, greedy)
     }
 
-    /// Executes 1 chunk (`1 <= m <= MTP_MAX_M`) of Qwen4 MTP forward math on `model.runtime`.
     fn forward_chunk(
         &mut self,
         model: &mut LoadedModel,
@@ -374,437 +306,246 @@ impl Qwen4MtpRunner {
                 "MTP KV cache capacity exhausted",
             ));
         }
-        let m_i32 = m as i32;
-        let hidden = self.cfg.hidden_size as usize;
-        let hidden_i32 = hidden as i32;
+        let mi = m as i32;
+        let h = self.cfg.hidden_size as usize;
+        let hi = h as i32;
         let eps = self.cfg.rms_norm_eps;
-        let vocab_max = self.cfg.vocab_size.saturating_sub(1) as i32;
+        let vmax = self.cfg.vocab_size.saturating_sub(1) as i32;
+        let emb_b = h * 2;
 
-        // 1. Stage `[m, hidden]` FP16 embeddings from Target's host embed table.
         let raw = model.embed_tokens_f16.as_slice();
-        let emb_bytes = hidden * 2;
         let stage = self.s.h_embed_stage.as_bytes_mut();
         for (ti, &tok) in toks.iter().enumerate() {
-            let clamped = tok.clamp(0, vocab_max) as usize;
-            let src_off = clamped * emb_bytes;
-            stage[ti * emb_bytes..(ti + 1) * emb_bytes]
-                .copy_from_slice(&raw[src_off..src_off + emb_bytes]);
+            let src = (tok.clamp(0, vmax) as usize) * emb_b;
+            stage[ti * emb_b..(ti + 1) * emb_b].copy_from_slice(&raw[src..src + emb_b]);
         }
 
-        let list = model.runtime.compute()?;
-        list.copy_h2d(
-            &mut self.s.d_embed,
-            &self.s.h_embed_stage,
-            m * emb_bytes,
-            None,
-            &[],
-        )?;
+        let x_hc = self.s.d_x_hc.device_addr();
+        let d_emb = self.s.d_embed.device_addr();
+        let d_emb_n = self.s.d_embed_norm.device_addr();
+        let d_fc_e = self.s.d_fc_embed_out.device_addr();
+        let d_hc_n = self.s.d_hc_norm8k.device_addr();
+        {
+            let cat = &model.catalog;
+            let list = model.runtime.compute()?;
+            let w = &self.w;
+            let ev = &[];
+            let (de, he) = (&mut self.s.d_embed, &self.s.h_embed_stage);
+            list.copy_h2d(de, he, m * emb_b, None, ev)?;
+            let misc = xedeek_l0::MiscKernels::new(cat);
+            let rms = |l: &mut ImmediateList, x, nw, y, d| {
+                misc.rmsnorm(l, x, nw, y, mi, d, eps, None, ev)
+            };
+            rms(list, d_emb, w.pre_fc_norm_embed.addr, d_emb_n, hi)?;
+            w.fc_embed.linear_f16(cat, list, d_emb_n, d_fc_e, mi)?;
+            let nw = w.pre_fc_norm_hidden.addr;
+            rms(list, target_hc_addr, nw, d_hc_n, 4 * hi)?;
+            w.fc_hidden.linear_f16(cat, list, d_hc_n, x_hc, mi * 4)?;
+            hc_inj(cat, list, x_hc, d_fc_e, w.d_ones_post.addr, hi, mi)?;
+        }
 
-        // 2. Input fusion `_fuse_residual_linear_shared`:
-        //    e = fc_embed(RMSNorm_2048(embed))
-        //    h_n = RMSNorm_8192(target_hc_hidden).view(m * 4, 2048)
-        //    x_hc = fc_hidden(h_n).view(m, 4, 2048) + e[:, None, :]
-        let misc = xedeek_l0::MiscKernels::new(&model.catalog);
-        let w4 = xedeek_l0::W4a16Kernels::new(&model.catalog);
-        misc.rmsnorm(
-            list,
-            self.s.d_embed.device_addr(),
-            self.w.pre_fc_norm_embed.addr,
-            self.s.d_embed_norm.device_addr(),
-            m_i32,
-            hidden_i32,
-            eps,
-            None,
-            &[],
-        )?;
-        w4.w4a16_linear(
-            list,
-            self.s.d_embed_norm.device_addr(),
-            self.w.fc_embed_w.addr,
-            self.w.fc_embed_s.addr,
-            self.s.d_fc_embed_out.device_addr(),
-            m_i32,
-            hidden_i32,
-            hidden_i32,
-            None,
-            None,
-            &[],
-        )?;
-        misc.rmsnorm(
-            list,
-            target_hc_addr,
-            self.w.pre_fc_norm_hidden.addr,
-            self.s.d_hc_norm8k.device_addr(),
-            m_i32,
-            4 * hidden_i32,
-            eps,
-            None,
-            &[],
-        )?;
-        w4.w4a16_linear(
-            list,
-            self.s.d_hc_norm8k.device_addr(),
-            self.w.fc_hidden_w.addr,
-            self.w.fc_hidden_s.addr,
-            self.s.d_x_hc.device_addr(),
-            m_i32 * 4,
-            hidden_i32,
-            hidden_i32,
-            None,
-            None,
-            &[],
-        )?;
-        hc_block_inject(
-            &model.catalog,
-            list,
-            self.s.d_x_hc.device_addr(),
-            self.s.d_fc_embed_out.device_addr(),
-            self.w.d_ones_post.addr,
-            self.s.d_x_hc.device_addr(),
-            hidden_i32,
-            m_i32,
-            None,
-        )?;
-
-        // 3. Layer 0 Attention: DHC4 input mix -> QKV+Gate -> QK-Norm/pRoPE/KVWrite -> GQA -> O -> DHC4 inject.
-        run_mtp_dhc_input(
-            model,
-            &self.w.attn_dhc,
-            self.s.d_x_hc.device_addr(),
-            model.ws.norm.addr,
-            Some(model.ws.hc_post.addr),
-            m_i32,
-            hidden_i32,
-            eps,
-        )?;
-        let gate_type = self.cfg.attn_gate_type;
-        let has_gate = self.w.gate_w.addr != 0 && gate_type != AttnGateType::None;
+        let norm = model.ws.norm.addr;
+        let post = Some(model.ws.hc_post.addr);
+        dhc_input(model, &self.w.attn_dhc, x_hc, norm, post, mi)?;
+        let gt = self.cfg.attn_gate_type;
+        let has_gate = self.w.gate.w.addr != 0 && gt != AttnGateType::None;
         let q_dim = self.cfg.q_dim() as i32;
         let qkv_dim = self.cfg.qkv_dim() as i32;
-        let n_heads = self.cfg.num_attention_heads as i32;
-        let n_kv = self.cfg.num_key_value_heads as i32;
-        let list = model.runtime.compute()?;
-        let (y1, n1) = if self.w.qsa_gate_concat && has_gate {
-            (model.ws.attn_gate.addr, q_dim)
-        } else {
-            (0, 0)
-        };
-        xedeek_l0::W4a16Kernels::new(&model.catalog).w4a16_linear_split(
-            list,
-            model.ws.norm.addr,
-            self.w.qkv_w.addr,
-            self.w.qkv_s.addr,
-            model.ws.qkv.addr,
-            qkv_dim,
-            y1,
-            n1,
-            0,
-            0,
-            m_i32,
-            hidden_i32,
-            None,
-            &[],
-        )?;
-        if has_gate && !self.w.qsa_gate_concat {
-            xedeek_l0::W4a16Kernels::new(&model.catalog).w4a16_linear(
-                list,
-                model.ws.norm.addr,
-                self.w.gate_w.addr,
-                self.w.gate_s.addr,
-                model.ws.attn_gate.addr,
-                m_i32,
-                q_dim,
-                hidden_i32,
-                None,
-                None,
-                &[],
+        let nh = self.cfg.num_attention_heads as i32;
+        let nkv = self.cfg.num_key_value_heads as i32;
+        {
+            let (cat, ws, list, w) = (&model.catalog, &model.ws, model.runtime.compute()?, &self.w);
+            let (y1, n1) = if w.qsa_gate_concat && has_gate {
+                (ws.attn_gate.addr, q_dim)
+            } else {
+                (0, 0)
+            };
+            let ev = &[];
+            let (qw, qs, qkv, qr) = (w.qkv_w.addr, w.qkv_s.addr, ws.qkv.addr, ws.q_rot.addr);
+            let w4 = xedeek_l0::W4a16Kernels::new(cat);
+            w4.w4a16_linear_split(
+                list, norm, qw, qs, qkv, qkv_dim, y1, n1, 0, 0, mi, hi, None, ev,
             )?;
+            if has_gate && !w.qsa_gate_concat {
+                w.gate.linear_f16(cat, list, norm, ws.attn_gate.addr, mi)?;
+            }
+            let attn = xedeek_l0::AttnKernels::new(cat);
+            let kp = self.s.kv.k_pages.device_addr();
+            let ks = self.s.kv.k_scales.device_addr();
+            let vp = self.s.kv.v_pages.device_addr();
+            let vs = self.s.kv.v_scales.device_addr();
+            let pt = self.s.d_page_table.device_addr();
+            let pl = pos_local as i32;
+            let (qn, kn, rc, rs) = (
+                w.q_norm.opt_addr(),
+                w.k_norm.opt_addr(),
+                ws.rope_cos.addr,
+                ws.rope_sin.addr,
+            );
+            attn.qknorm_prope_kvwrite(
+                list, qkv, qn, kn, rc, rs, qr, kp, ks, vp, vs, pt, mi, pl, None, nh, nkv, eps,
+                None, ev,
+            )?;
+            let g = has_gate.then_some(ws.attn_gate.addr);
+            let (sc, ao) = (ws.gqa_split_scratch.addr, ws.attn_out.addr);
+            attn.gqa_decode_256_split(
+                list, qr, g, kp, ks, vp, vs, pt, sc, ao, mi, pl, None, nh, nkv, gt, None, None, ev,
+            )?;
+            w.o_proj.linear_f16(cat, list, ao, ws.attn_proj.addr, mi)?;
+            hc_inj(cat, list, x_hc, ws.attn_proj.addr, ws.hc_post.addr, hi, mi)?;
         }
-        let attn = xedeek_l0::AttnKernels::new(&model.catalog);
-        attn.qknorm_prope_kvwrite(
-            list,
-            model.ws.qkv.addr,
-            self.w.q_norm.opt_addr(),
-            self.w.k_norm.opt_addr(),
-            model.ws.rope_cos.addr,
-            model.ws.rope_sin.addr,
-            model.ws.q_rot.addr,
-            self.s.kv.k_pages.device_addr(),
-            self.s.kv.k_scales.device_addr(),
-            self.s.kv.v_pages.device_addr(),
-            self.s.kv.v_scales.device_addr(),
-            self.s.d_page_table.device_addr(),
-            m_i32,
-            pos_local as i32,
-            None,
-            n_heads,
-            n_kv,
-            eps,
-            None,
-            &[],
-        )?;
-        attn.gqa_decode_256_split(
-            list,
-            model.ws.q_rot.addr,
-            has_gate.then_some(model.ws.attn_gate.addr),
-            self.s.kv.k_pages.device_addr(),
-            self.s.kv.k_scales.device_addr(),
-            self.s.kv.v_pages.device_addr(),
-            self.s.kv.v_scales.device_addr(),
-            self.s.d_page_table.device_addr(),
-            model.ws.gqa_split_scratch.addr,
-            model.ws.attn_out.addr,
-            m_i32,
-            pos_local as i32,
-            None,
-            n_heads,
-            n_kv,
-            gate_type,
-            None,
-            None,
-            &[],
-        )?;
-        xedeek_l0::W4a16Kernels::new(&model.catalog).w4a16_linear(
-            list,
-            model.ws.attn_out.addr,
-            self.w.o_w.addr,
-            self.w.o_s.addr,
-            model.ws.attn_proj.addr,
-            m_i32,
-            hidden_i32,
-            q_dim,
-            None,
-            None,
-            &[],
-        )?;
-        hc_block_inject(
-            &model.catalog,
-            list,
-            self.s.d_x_hc.device_addr(),
-            model.ws.attn_proj.addr,
-            model.ws.hc_post.addr,
-            self.s.d_x_hc.device_addr(),
-            hidden_i32,
-            m_i32,
-            None,
-        )?;
         self.kv_len += m;
 
-        // 4. Layer 0 MLP: DHC4 input mix -> 256E resident MoE + shared_expert -> DHC4 dual inject.
-        run_mtp_dhc_input(
-            model,
-            &self.w.mlp_dhc,
-            self.s.d_x_hc.device_addr(),
-            model.ws.norm.addr,
-            Some(model.ws.hc_post.addr),
-            m_i32,
-            hidden_i32,
-            eps,
-        )?;
+        dhc_input(model, &self.w.mlp_dhc, x_hc, norm, post, mi)?;
         self.run_mtp_moe(model, m)?;
         self.last_out_row = m - 1;
-
         if !compute_logits {
             return Ok(None);
         }
 
-        // 5. Final `mtp.hyper_connection_mixer` + LM head (only on the LAST token `m - 1`).
-        //    Uses MTP's fast pruned LM head on the hot in-vocab path, and falls back with 0 B
-        //    extra VRAM to Target's resident full-vocab `lm_head` whenever OOV tokens are active.
-        let last_hc_addr = self.s.d_x_hc.device_addr() + ((m - 1) * 4 * hidden * 2) as u64;
-        run_mtp_dhc_input(
-            model,
-            &self.w.final_dhc,
-            last_hc_addr,
-            model.ws.norm.addr,
-            None,
-            1,
-            hidden_i32,
-            eps,
-        )?;
-        let last_tok = toks[m - 1];
-        let target_lm_compat =
-            model.lm_head.in_features == hidden_i32 && model.lm_head.out_features > 0;
-        let lm_mode =
-            self.vocab_fallback
-                .select_lm_head(&self.w.vocab_map, last_tok, target_lm_compat);
-        self.vocab_fallback.record_mode(lm_mode);
-        let use_target_full = lm_mode == MtpLmHeadMode::TargetFullVocab;
+        let last_hc = x_hc + ((m - 1) * 4 * emb_b) as u64;
+        dhc_input(model, &self.w.final_dhc, last_hc, norm, None, 1)?;
+        self.run_mtp_lm_head(model, toks[m - 1], want_topk64)
+            .map(Some)
+    }
 
+    fn run_mtp_lm_head(
+        &mut self,
+        model: &mut LoadedModel,
+        tok: i32,
+        topk64: bool,
+    ) -> Result<MtpDraftOutput, EngineError> {
+        let compat = model.lm_head.in_features == self.cfg.hidden_size as i32
+            && model.lm_head.out_features > 0;
+        let mode = self
+            .vocab_fallback
+            .select_lm_head(&self.w.vocab_map, tok, compat);
+        self.vocab_fallback.record_mode(mode);
+        let full = mode == MtpLmHeadMode::TargetFullVocab;
+
+        let cat = &model.catalog;
+        let ws = &model.ws;
         let list = model.runtime.compute()?;
-        let (logits_addr, active_vocab, map_via_pruned) = if use_target_full {
-            model.lm_head.linear_f16(
-                &model.catalog,
-                list,
-                model.ws.norm.addr,
-                model.ws.logits_f16.addr,
-                1,
-            )?;
-            (model.ws.logits_f16.addr, model.lm_head.out_features, false)
+        let (lm, logits, map_p) = if full {
+            (model.lm_head, ws.logits_f16.addr, false)
         } else {
-            let pruned_vocab = self.cfg.active_lm_head_vocab as i32;
-            xedeek_l0::W4a16Kernels::new(&model.catalog).w4a16_linear(
-                list,
-                model.ws.norm.addr,
-                self.w.lm_head_w.addr,
-                self.w.lm_head_s.addr,
-                self.s.d_logits_f16.device_addr(),
-                1,
-                pruned_vocab,
-                hidden_i32,
-                None,
-                None,
-                &[],
-            )?;
             (
+                self.w.lm_head,
                 self.s.d_logits_f16.device_addr(),
-                pruned_vocab,
                 !self.w.vocab_map.is_empty(),
             )
         };
+        let vocab = lm.out_features;
+        lm.linear_f16(cat, list, ws.norm.addr, logits, 1)?;
 
-        if want_topk64 {
-            xedeek_l0::MiscKernels::new(&model.catalog).gpu_topk64_logits_f16(
-                list,
-                logits_addr,
-                self.s.d_topk_vals.device_addr(),
-                self.s.d_topk_ids.device_addr(),
-                1,
-                active_vocab,
-                None,
-                &[],
-            )?;
-            let n_bytes = GPU_VERIFY_TOPK * 4;
-            list.copy_d2h(
-                &mut self.s.h_topk_vals,
-                &self.s.d_topk_vals,
-                n_bytes,
-                None,
-                &[],
-            )?;
-            list.copy_d2h(
-                &mut self.s.h_topk_ids,
-                &self.s.d_topk_ids,
-                n_bytes,
-                None,
-                &[],
-            )?;
+        let misc = xedeek_l0::MiscKernels::new(cat);
+        if topk64 {
+            let nb = GPU_VERIFY_TOPK * 4;
+            let tv = self.s.d_topk_vals.device_addr();
+            let ti = self.s.d_topk_ids.device_addr();
+            misc.gpu_topk64_logits_f16(list, logits, tv, ti, 1, vocab, None, &[])?;
+            list.copy_d2h(&mut self.s.h_topk_vals, &self.s.d_topk_vals, nb, None, &[])?;
+            list.copy_d2h(&mut self.s.h_topk_ids, &self.s.d_topk_ids, nb, None, &[])?;
             list.synchronize()?;
             let mut vals = [0.0f32; GPU_VERIFY_TOPK];
+            vals.copy_from_slice(cast_slice(&self.s.h_topk_vals.as_bytes()[..nb]));
             let mut ids = [0i32; GPU_VERIFY_TOPK];
-            for (i, c) in self.s.h_topk_vals.as_bytes()[..n_bytes]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .enumerate()
-            {
-                vals[i] = f32::from_le_bytes(*c);
-            }
-            for (i, c) in self.s.h_topk_ids.as_bytes()[..n_bytes]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .enumerate()
-            {
-                let raw_id = i32::from_le_bytes(*c);
-                ids[i] = if map_via_pruned && raw_id >= 0 {
-                    self.w
-                        .vocab_map
-                        .get(raw_id as usize)
-                        .copied()
-                        .unwrap_or(raw_id)
+            let raw: &[i32] = cast_slice(&self.s.h_topk_ids.as_bytes()[..nb]);
+            for (dst, &r) in ids.iter_mut().zip(raw) {
+                *dst = if map_p && r >= 0 {
+                    self.w.vocab_map.get(r as usize).copied().unwrap_or(r)
                 } else {
-                    raw_id
+                    r
                 };
             }
-            Ok(Some(MtpDraftOutput::TopK64(Box::new((vals, ids)))))
-        } else {
-            if use_target_full {
-                if active_vocab >= 32_768
-                    && (active_vocab % 64) == 0
-                    && logits_addr.is_multiple_of(64)
-                {
-                    xedeek_l0::MiscKernels::new(&model.catalog).gpu_argmax_f16_2stage(
-                        list,
-                        logits_addr,
-                        self.s.d_argmax_out.device_addr(),
-                        None,
-                        model.ws.argmax_vals.addr,
-                        model.ws.argmax_idxs.addr,
-                        1,
-                        active_vocab,
-                        None,
-                        &[],
-                    )?;
-                } else {
-                    xedeek_l0::MiscKernels::new(&model.catalog).gpu_argmax_f16_single(
-                        list,
-                        logits_addr,
-                        self.s.d_argmax_out.device_addr(),
-                        None,
-                        1,
-                        active_vocab,
-                        None,
-                        &[],
-                    )?;
-                }
-            } else {
-                xedeek_l0::MiscKernels::new(&model.catalog).gpu_argmax_f16_2stage(
-                    list,
-                    logits_addr,
-                    self.s.d_argmax_out.device_addr(),
-                    self.w.d_vocab_map.opt_addr(),
-                    self.s.d_argmax_vals.device_addr(),
-                    self.s.d_argmax_idxs.device_addr(),
-                    1,
-                    active_vocab,
-                    None,
-                    &[],
-                )?;
-            }
-            list.copy_d2h(&mut self.s.h_argmax_out, &self.s.d_argmax_out, 4, None, &[])?;
-            list.synchronize()?;
-            let raw = self.s.h_argmax_out.as_bytes();
-            let tok = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-            Ok(Some(MtpDraftOutput::Greedy(tok)))
+            return Ok(MtpDraftOutput::TopK64(Box::new((vals, ids))));
         }
+
+        let out = self.s.d_argmax_out.device_addr();
+        let two_stage =
+            !full || (vocab >= 32_768 && (vocab % 64) == 0 && logits.is_multiple_of(64));
+        if two_stage {
+            let vm = (!full).then(|| self.w.d_vocab_map.opt_addr()).flatten();
+            let (av, ai) = (ws.argmax_vals.addr, ws.argmax_idxs.addr);
+            misc.gpu_argmax_f16_2stage(list, logits, out, vm, av, ai, 1, vocab, None, &[])?;
+        } else {
+            misc.gpu_argmax_f16_single(list, logits, out, None, 1, vocab, None, &[])?;
+        }
+        list.copy_d2h(&mut self.s.h_argmax_out, &self.s.d_argmax_out, 4, None, &[])?;
+        list.synchronize()?;
+        let id = cast_slice::<u8, i32>(&self.s.h_argmax_out.as_bytes()[..4])[0];
+        Ok(MtpDraftOutput::Greedy(id))
+    }
+
+    fn launch_mtp_router(
+        &self,
+        model: &mut LoadedModel,
+        m: usize,
+        mlp_post: u64,
+        has_sh: bool,
+        hot: Option<(u64, u64, u64)>,
+    ) -> Result<(u64, u64, u64), EngineError> {
+        let base = self.s.d_batch_routed_pack.device_addr();
+        let wts = base + BATCH_ROUTED_WTS_OFF as u64;
+        let keff = base + BATCH_ROUTED_KEFF_OFF as u64;
+        let (st, hs, hw) = match hot {
+            Some((a, b, c)) => (Some(a), Some(b), Some(c)),
+            None => (None, None, None),
+        };
+        let (cat, ws, list, w, c) = (
+            &model.catalog,
+            &model.ws,
+            model.runtime.compute()?,
+            &self.w,
+            &self.cfg,
+        );
+        let (x, rw, rb, rl) = (
+            ws.norm.addr,
+            w.router_w.addr,
+            w.router_bias.opt_addr(),
+            ws.router_logits.addr,
+        );
+        let (ne, h, tk, mi) = (
+            c.num_experts as i32,
+            c.hidden_size as i32,
+            c.num_experts_per_tok as i32,
+            m as i32,
+        );
+        let (sig, norm_p, rsc) = (c.router_use_sigmoid, c.norm_topk_prob, c.route_scale);
+        let (shg, mp, shp, kf) = (
+            w.shared_gate_w.opt_addr(),
+            Some(mlp_post),
+            has_sh.then_some(ws.shared_hc_post.addr),
+            Some(keff),
+        );
+        moe_router_512_topk_with_hot_pack(
+            cat, list, x, rw, rb, rl, base, wts, kf, ne, h, tk, sig, norm_p, rsc, 1.0, tk, shg, mp,
+            shp, mi, false, st, hs, hw, None,
+        )?;
+        Ok((base, wts, keff))
     }
 
     fn launch_mtp_shared_expert(
         &self,
         model: &mut LoadedModel,
         m: i32,
-        hidden: i32,
+        h: i32,
     ) -> Result<(), EngineError> {
-        if self.w.shared_gu_w.addr == 0 {
+        if self.w.shared_gu.w.addr == 0 {
             return Ok(());
         }
-        let sh_inter = self.cfg.shared_inter.max(128) as i32;
-        let list = model.runtime.compute()?;
-        fused_w4a16_gate_up_silu(
-            &model.catalog,
-            list,
-            model.ws.norm.addr,
-            self.w.shared_gu_w.addr,
-            self.w.shared_gu_s.addr,
-            model.ws.shared_mid.addr,
-            m,
-            sh_inter,
-            hidden,
-        )?;
-        xedeek_l0::W4a16Kernels::new(&model.catalog).w4a16_linear(
-            list,
-            model.ws.shared_mid.addr,
-            self.w.shared_dn_w.addr,
-            self.w.shared_dn_s.addr,
-            model.ws.shared_out.addr,
-            m,
-            hidden,
-            sh_inter,
-            None,
-            None,
-            &[],
-        )?;
+        let (cat, ws, list) = (&model.catalog, &model.ws, model.runtime.compute()?);
+        let si = self.cfg.shared_inter.max(128) as i32;
+        let (x, guw, gus, mid) = (
+            ws.norm.addr,
+            self.w.shared_gu.w.addr,
+            self.w.shared_gu.s.addr,
+            ws.shared_mid.addr,
+        );
+        fused_w4a16_gate_up_silu(cat, list, x, guw, gus, mid, m, si, h)?;
+        self.w
+            .shared_dn
+            .linear_f16(cat, list, mid, ws.shared_out.addr, m)?;
         Ok(())
     }
 
@@ -812,584 +553,280 @@ impl Qwen4MtpRunner {
         &mut self,
         model: &mut LoadedModel,
         m: usize,
-        hidden: i32,
-        inter: i32,
-        top_k: i32,
-        num_e: i32,
-        has_shared: bool,
+        has_sh: bool,
         mlp_post: u64,
     ) -> Result<(), EngineError> {
-        let hidden_u = hidden as usize;
-        let inter_u = inter as usize;
-        let top_k_u = top_k as usize;
-        let act_bytes = m * hidden_u * 2;
+        let h = self.cfg.hidden_size as usize;
+        let inter = self.cfg.moe_intermediate_size as usize;
+        let tk = self.cfg.num_experts_per_tok as usize;
+        let num_e = self.cfg.num_experts as i32;
+        let act_b = m * h * 2;
+        model.ev_route.reset()?;
+        self.launch_mtp_router(model, m, mlp_post, has_sh, None)?;
         {
             let list = model.runtime.compute()?;
-            let ev_route = &model.ev_route;
-            ev_route.reset()?;
-            if m == 1 {
-                moe_router_512_topk(
-                    &model.catalog,
-                    list,
-                    model.ws.norm.addr,
-                    self.w.router_w.addr,
-                    self.w.router_bias.opt_addr(),
-                    model.ws.router_logits.addr,
-                    model.ws.routed_pack.addr,
-                    model
-                        .ws
-                        .routed_pack
-                        .offset_bytes(MAX_ROUTED_EXPERTS_CAP * 4)
-                        .addr,
-                    Some(
-                        model
-                            .ws
-                            .routed_pack
-                            .offset_bytes(MAX_ROUTED_EXPERTS_CAP * 8)
-                            .addr,
-                    ),
-                    num_e,
-                    hidden,
-                    top_k,
-                    self.cfg.router_use_sigmoid,
-                    self.cfg.norm_topk_prob,
-                    self.cfg.route_scale,
-                    1.0,
-                    top_k,
-                    self.w.shared_gate_w.opt_addr(),
-                    Some(mlp_post),
-                    has_shared.then_some(model.ws.shared_hc_post.addr),
-                    1,
-                    false,
-                )?;
-                model.ws.norm.copy_d2h(
-                    &model.workspace_arena,
-                    list,
-                    &mut model.h_x_norm,
-                    0,
-                    act_bytes,
-                    None,
-                    &[],
-                )?;
-                model.ws.routed_pack.copy_d2h(
-                    &model.workspace_arena,
-                    list,
-                    &mut model.h_routed_pack,
-                    0,
-                    std::mem::size_of::<RoutedPack>(),
-                    Some(ev_route),
-                    &[],
-                )?;
-            } else {
-                let pack_addr = self.s.d_batch_routed_pack.device_addr();
-                let wts_addr = pack_addr + BATCH_ROUTED_WTS_OFF as u64;
-                let keff_addr = pack_addr + BATCH_ROUTED_KEFF_OFF as u64;
-                moe_router_512_topk(
-                    &model.catalog,
-                    list,
-                    model.ws.norm.addr,
-                    self.w.router_w.addr,
-                    self.w.router_bias.opt_addr(),
-                    model.ws.router_logits.addr,
-                    pack_addr,
-                    wts_addr,
-                    Some(keff_addr),
-                    num_e,
-                    hidden,
-                    top_k,
-                    self.cfg.router_use_sigmoid,
-                    self.cfg.norm_topk_prob,
-                    self.cfg.route_scale,
-                    1.0,
-                    top_k,
-                    self.w.shared_gate_w.opt_addr(),
-                    Some(mlp_post),
-                    has_shared.then_some(model.ws.shared_hc_post.addr),
-                    m as i32,
-                    false,
-                )?;
-                model.ws.norm.copy_d2h(
-                    &model.workspace_arena,
-                    list,
-                    &mut model.h_x_norm,
-                    0,
-                    act_bytes,
-                    None,
-                    &[],
-                )?;
-                list.copy_d2h(
-                    &mut self.s.h_batch_routed_pack,
-                    &self.s.d_batch_routed_pack,
-                    SIZEOF_BATCH_ROUTED_PACK,
-                    Some(ev_route),
-                    &[],
-                )?;
-            }
+            let arena = &model.workspace_arena;
+            model
+                .ws
+                .norm
+                .copy_d2h(arena, list, &mut model.h_x_norm, 0, act_b, None, &[])?;
+            let (dst, src) = (&mut self.s.h_batch_routed_pack, &self.s.d_batch_routed_pack);
+            list.copy_d2h(
+                dst,
+                src,
+                SIZEOF_BATCH_ROUTED_PACK,
+                Some(&model.ev_route),
+                &[],
+            )?;
         }
-        // Overlap GPU shared_expert with the host route wait + CPU routed expert evaluation.
-        self.launch_mtp_shared_expert(model, m as i32, hidden)?;
+        // Overlap GPU shared_expert with host route wait + CPU routed expert evaluation.
+        self.launch_mtp_shared_expert(model, m as i32, h as i32)?;
         model
             .ev_route
             .wait_bounded_spin_us(xedeek_l0::event::ROUTE_SPIN_BUDGET_US)?;
 
-        let x_u16: &[u16] = bytemuck::cast_slice(&model.h_x_norm.as_bytes()[..act_bytes]);
-        let y_u16: &mut [u16] =
-            bytemuck::cast_slice_mut(&mut model.h_y_cpu.as_bytes_mut()[..act_bytes]);
+        let x: &[u16] = cast_slice(&model.h_x_norm.as_bytes()[..act_b]);
+        let y: &mut [u16] = cast_slice_mut(&mut model.h_y_cpu.as_bytes_mut()[..act_b]);
+        let rp = self.s.h_batch_routed_pack.as_bytes();
+        let ids_all: &[i32] = cast_slice(&rp[..BATCH_ROUTED_WTS_OFF]);
+        let wts_all: &[f32] = cast_slice(&rp[BATCH_ROUTED_WTS_OFF..BATCH_ROUTED_KEFF_OFF]);
+        let keff_all: &[i32] = cast_slice(&rp[BATCH_ROUTED_KEFF_OFF..SIZEOF_BATCH_ROUTED_PACK]);
+        let cap = tk.min(MAX_ROUTED_EXPERTS_CAP);
+        let (gf, df) = (self.w.gu_fmt, self.w.dn_fmt);
+
         if m == 1 {
-            let rp: RoutedPack = *bytemuck::from_bytes(
-                &model.h_routed_pack.as_bytes()[..std::mem::size_of::<RoutedPack>()],
-            );
-            let k_eff = (rp.k_eff.max(0) as usize)
-                .min(top_k_u)
-                .min(MAX_ROUTED_EXPERTS_CAP);
-            let mut views: Vec<CpuExpertView<'_>> = Vec::with_capacity(k_eff);
+            let k_eff = (keff_all[0].max(0) as usize).min(cap);
+            let mut views = Vec::<CpuExpertView<'_>>::with_capacity(k_eff);
             let mut wts = Vec::with_capacity(k_eff);
-            for (&eid, &wt) in rp.ids[..k_eff].iter().zip(rp.wts[..k_eff].iter()) {
-                if eid >= 0 && eid < num_e {
+            for (&eid, &wt) in ids_all[..k_eff].iter().zip(&wts_all[..k_eff]) {
+                if (0..num_e).contains(&eid) {
                     views.push(self.w.experts.cpu_view(eid as usize)?);
                     wts.push(wt);
                 }
             }
             if views.is_empty() {
-                y_u16.fill(0);
+                y.fill(0);
             } else {
-                model.cpu_engine.eval_cold_experts_f16(
-                    self.w.gu_fmt,
-                    self.w.dn_fmt,
-                    x_u16,
-                    &views,
-                    &wts,
-                    hidden_u,
-                    inter_u,
-                    y_u16,
-                )?;
+                model
+                    .cpu_engine
+                    .eval_cold_experts_f16(gf, df, x, &views, &wts, h, inter, y)?;
             }
         } else {
-            let rp = self.s.h_batch_routed_pack.as_bytes();
-            let ids_all: &[i32] = bytemuck::cast_slice(&rp[..BATCH_ROUTED_WTS_OFF]);
-            let wts_all: &[f32] =
-                bytemuck::cast_slice(&rp[BATCH_ROUTED_WTS_OFF..BATCH_ROUTED_KEFF_OFF]);
-            let keff_all: &[i32] =
-                bytemuck::cast_slice(&rp[BATCH_ROUTED_KEFF_OFF..SIZEOF_BATCH_ROUTED_PACK]);
-            let mut group_eids: Vec<usize> = Vec::with_capacity(m * top_k_u);
-            let mut groups: Vec<CpuExpertBatchGroup<'_>> = Vec::with_capacity(m * top_k_u);
-            for (tok, &keff_raw) in keff_all.iter().enumerate().take(m) {
-                let k_eff = (keff_raw.max(0) as usize)
-                    .min(top_k_u)
-                    .min(MAX_ROUTED_EXPERTS_CAP);
-                let base = tok * top_k_u;
-                for k in 0..k_eff {
-                    let eid = ids_all[base + k];
-                    if eid < 0 || eid >= num_e {
+            let mut eids = Vec::with_capacity(m * tk);
+            let mut groups = Vec::<CpuExpertBatchGroup<'_>>::with_capacity(m * tk);
+            for (tok, &k_raw) in keff_all.iter().enumerate().take(m) {
+                let k_eff = (k_raw.max(0) as usize).min(cap);
+                let base = tok * tk;
+                for (&eid, &wt) in ids_all[base..base + k_eff]
+                    .iter()
+                    .zip(&wts_all[base..base + k_eff])
+                {
+                    if !(0..num_e).contains(&eid) {
                         continue;
                     }
                     let eu = eid as usize;
-                    let wt = wts_all[base + k];
-                    if let Some(pos) = group_eids.iter().position(|&e| e == eu) {
-                        let g = &mut groups[pos];
-                        if g.num_tokens < 8 {
-                            g.token_indices[g.num_tokens] = tok;
-                            g.route_weights[g.num_tokens] = wt;
-                            g.num_tokens += 1;
-                        }
+                    let idx = if let Some(p) = eids.iter().position(|&e| e == eu) {
+                        p
                     } else {
-                        let mut token_indices = [0usize; 8];
-                        let mut route_weights = [0.0f32; 8];
-                        token_indices[0] = tok;
-                        route_weights[0] = wt;
-                        group_eids.push(eu);
+                        eids.push(eu);
                         groups.push(CpuExpertBatchGroup {
                             expert: self.w.experts.cpu_view(eu)?,
-                            num_tokens: 1,
-                            token_indices,
-                            route_weights,
+                            num_tokens: 0,
+                            token_indices: [0; 8],
+                            route_weights: [0.0; 8],
                         });
+                        groups.len() - 1
+                    };
+                    let g = &mut groups[idx];
+                    if g.num_tokens < 8 {
+                        g.token_indices[g.num_tokens] = tok;
+                        g.route_weights[g.num_tokens] = wt;
+                        g.num_tokens += 1;
                     }
                 }
             }
             if groups.is_empty() {
-                y_u16.fill(0);
+                y.fill(0);
             } else {
-                model.cpu_engine.eval_cold_experts_batch_f16(
-                    self.w.gu_fmt,
-                    self.w.dn_fmt,
-                    x_u16,
-                    m,
-                    &groups,
-                    hidden_u,
-                    inter_u,
-                    y_u16,
-                )?;
+                model
+                    .cpu_engine
+                    .eval_cold_experts_batch_f16(gf, df, x, m, &groups, h, inter, y)?;
             }
         }
-
         let list = model.runtime.compute()?;
-        model.ws.moe_out.copy_h2d(
-            &mut model.workspace_arena,
-            list,
-            &model.h_y_cpu,
-            0,
-            act_bytes,
-            None,
-            &[],
-        )?;
+        let arena = &mut model.workspace_arena;
+        model
+            .ws
+            .moe_out
+            .copy_h2d(arena, list, &model.h_y_cpu, 0, act_b, None, &[])?;
         Ok(())
     }
 
     fn run_mtp_moe(&mut self, model: &mut LoadedModel, m: usize) -> Result<(), EngineError> {
-        let hidden = self.cfg.hidden_size as i32;
+        let h = self.cfg.hidden_size as i32;
         let inter = self.cfg.moe_intermediate_size as i32;
-        let top_k = self.cfg.num_experts_per_tok as i32;
-        let num_e = self.cfg.num_experts as i32;
-        let has_shared = self.w.shared_gu_w.addr != 0;
-        let has_sh_gate = self.w.shared_gate_w.addr != 0;
+        let tk = self.cfg.num_experts_per_tok as i32;
+        let has_sh = self.w.shared_gu.w.addr != 0;
+        let has_shg = self.w.shared_gate_w.addr != 0;
         let mlp_post = model.ws.hc_post.addr;
 
-        if let MtpRoutedExperts::GpuResident {
-            hot_gu_qw,
-            hot_gu_sc,
-            hot_dn_qw,
-            hot_dn_sc,
-            d_slot_table,
-        } = self.w.experts
-        {
+        if let MtpRoutedExperts::GpuResident([gu_qw, gu_sc, dn_qw, dn_sc, st]) = self.w.experts {
+            let (gc, uc) = (self.cfg.swiglu_gate_cap, self.cfg.swiglu_up_cap);
+            let (gq, gs, dq, ds) = (gu_qw.addr, gu_sc.addr, dn_qw.addr, dn_sc.addr);
+            let w3_gu = self.w.gu_fmt == MoeWeightFormat::W3A16G64;
+            let w3_dn = self.w.dn_fmt == MoeWeightFormat::W3A16G64;
             if m == 1 {
-                let hot_slots = model.ws.hot_pack.addr;
-                let hot_wts = model
+                let hs = model.ws.hot_pack.addr;
+                let hw = model
                     .ws
                     .hot_pack
                     .offset_bytes(MAX_ROUTED_EXPERTS_CAP * 4)
                     .addr;
-                {
-                    let list = model.runtime.compute()?;
-                    moe_router_512_topk_with_hot_pack(
-                        &model.catalog,
-                        list,
-                        model.ws.norm.addr,
-                        self.w.router_w.addr,
-                        self.w.router_bias.opt_addr(),
-                        model.ws.router_logits.addr,
-                        model.ws.routed_pack.addr,
-                        model
-                            .ws
-                            .routed_pack
-                            .offset_bytes(MAX_ROUTED_EXPERTS_CAP * 4)
-                            .addr,
-                        Some(
-                            model
-                                .ws
-                                .routed_pack
-                                .offset_bytes(MAX_ROUTED_EXPERTS_CAP * 8)
-                                .addr,
-                        ),
-                        num_e,
-                        hidden,
-                        top_k,
-                        self.cfg.router_use_sigmoid,
-                        self.cfg.norm_topk_prob,
-                        self.cfg.route_scale,
-                        1.0,
-                        top_k,
-                        self.w.shared_gate_w.opt_addr(),
-                        Some(mlp_post),
-                        has_shared.then_some(model.ws.shared_hc_post.addr),
-                        1,
-                        false,
-                        Some(d_slot_table.addr),
-                        Some(hot_slots),
-                        Some(hot_wts),
-                        None,
+                self.launch_mtp_router(model, 1, mlp_post, has_sh, Some((st.addr, hs, hw)))?;
+                self.launch_mtp_shared_expert(model, 1, h)?;
+                let (cat, ws, list) = (&model.catalog, &model.ws, model.runtime.compute()?);
+                let moe = xedeek_l0::MoeKernels::new(cat);
+                let (n, mid, out, ev) = (ws.norm.addr, ws.moe_mid.addr, ws.moe_out.addr, &[]);
+                if w3_gu {
+                    moe.moe_w3a16_gate_up_swiglu(
+                        list, n, gq, gs, hs, mid, tk, inter, h, gc, uc, 0, None, ev,
+                    )?;
+                } else {
+                    moe_w4a16_gate_up_swiglu(
+                        cat, list, n, gq, gs, hs, mid, tk, inter, h, gc, uc, 0,
                     )?;
                 }
-                self.launch_mtp_shared_expert(model, 1, hidden)?;
-                let list = model.runtime.compute()?;
-                match self.w.gu_fmt {
-                    MoeWeightFormat::W3A16G64 => xedeek_l0::MoeKernels::new(&model.catalog)
-                        .moe_w3a16_gate_up_swiglu(
-                            list,
-                            model.ws.norm.addr,
-                            hot_gu_qw.addr,
-                            hot_gu_sc.addr,
-                            hot_slots,
-                            model.ws.moe_mid.addr,
-                            top_k,
-                            inter,
-                            hidden,
-                            self.cfg.swiglu_gate_cap,
-                            self.cfg.swiglu_up_cap,
-                            0,
-                            None,
-                            &[],
-                        )?,
-                    MoeWeightFormat::W4A16G128 => moe_w4a16_gate_up_swiglu(
-                        &model.catalog,
-                        list,
-                        model.ws.norm.addr,
-                        hot_gu_qw.addr,
-                        hot_gu_sc.addr,
-                        hot_slots,
-                        model.ws.moe_mid.addr,
-                        top_k,
-                        inter,
-                        hidden,
-                        self.cfg.swiglu_gate_cap,
-                        self.cfg.swiglu_up_cap,
-                        0,
-                    )?,
-                }
-                match self.w.dn_fmt {
-                    MoeWeightFormat::W3A16G64 => moe_w3a16_down_accum(
-                        &model.catalog,
-                        list,
-                        model.ws.moe_mid.addr,
-                        hot_dn_qw.addr,
-                        hot_dn_sc.addr,
-                        hot_slots,
-                        hot_wts,
-                        model.ws.moe_out.addr,
-                        top_k,
-                        hidden,
-                        inter,
-                        None,
-                        0,
-                    )?,
-                    MoeWeightFormat::W4A16G128 => xedeek_l0::MoeKernels::new(&model.catalog)
-                        .moe_w4a16_down_accum(
-                            list,
-                            model.ws.moe_mid.addr,
-                            hot_dn_qw.addr,
-                            hot_dn_sc.addr,
-                            hot_slots,
-                            hot_wts,
-                            model.ws.moe_out.addr,
-                            top_k,
-                            hidden,
-                            inter,
-                            None,
-                            0,
-                            None,
-                            &[],
-                        )?,
+                if w3_dn {
+                    moe_w3a16_down_accum(
+                        cat, list, mid, dq, ds, hs, hw, out, tk, h, inter, None, 0,
+                    )?;
+                } else {
+                    moe.moe_w4a16_down_accum(
+                        list, mid, dq, ds, hs, hw, out, tk, h, inter, None, 0, None, ev,
+                    )?;
                 }
             } else {
-                let pack_addr = self.s.d_batch_routed_pack.device_addr();
-                let wts_addr = pack_addr + BATCH_ROUTED_WTS_OFF as u64;
-                let keff_addr = pack_addr + BATCH_ROUTED_KEFF_OFF as u64;
-                {
-                    let list = model.runtime.compute()?;
-                    moe_router_512_topk(
-                        &model.catalog,
-                        list,
-                        model.ws.norm.addr,
-                        self.w.router_w.addr,
-                        self.w.router_bias.opt_addr(),
-                        model.ws.router_logits.addr,
-                        pack_addr,
-                        wts_addr,
-                        Some(keff_addr),
-                        num_e,
-                        hidden,
-                        top_k,
-                        self.cfg.router_use_sigmoid,
-                        self.cfg.norm_topk_prob,
-                        self.cfg.route_scale,
-                        1.0,
-                        top_k,
-                        self.w.shared_gate_w.opt_addr(),
-                        Some(mlp_post),
-                        has_shared.then_some(model.ws.shared_hc_post.addr),
-                        m as i32,
-                        false,
-                    )?;
-                }
-                self.launch_mtp_shared_expert(model, m as i32, hidden)?;
+                let (pack, wts, keff) = self.launch_mtp_router(model, m, mlp_post, has_sh, None)?;
+                self.launch_mtp_shared_expert(model, m as i32, h)?;
+                let (cat, ws, list) = (&model.catalog, &model.ws, model.runtime.compute()?);
                 let dm = self.s.d_batch_meta.device_addr();
-                let n_grp = (m as i32) * top_k;
-                let list = model.runtime.compute()?;
+                let [gs_, gc_, gt_, gp_, gw_, tc_, tp_] = [
+                    DEV_HOT_META_GROUP_SLOTS_OFF,
+                    DEV_HOT_META_GROUP_CNT_OFF,
+                    DEV_HOT_META_GROUP_TOKS_OFF,
+                    DEV_HOT_META_GROUP_PAIRS_OFF,
+                    DEV_HOT_META_GROUP_WTS_OFF,
+                    DEV_HOT_META_TOK_CNT_OFF,
+                    DEV_HOT_META_TOK_PAIRS_OFF,
+                ]
+                .map(|o| dm + o as u64);
+                let (mi, ng) = (m as i32, (m as i32) * tk);
+                let (n, mid, pair, out) = (
+                    ws.norm.addr,
+                    ws.moe_mid.addr,
+                    ws.moe_pair_out.addr,
+                    ws.moe_out.addr,
+                );
                 moe_build_batch_hot_meta_dev(
-                    &model.catalog,
+                    cat,
                     list,
-                    pack_addr,
-                    wts_addr,
-                    Some(keff_addr),
-                    d_slot_table.addr,
+                    pack,
+                    wts,
+                    Some(keff),
+                    st.addr,
                     dm,
-                    m as i32,
-                    top_k,
+                    mi,
+                    tk,
                 )?;
                 moe_gate_up_swiglu_grouped(
-                    &model.catalog,
-                    list,
-                    self.w.gu_fmt == MoeWeightFormat::W3A16G64,
-                    model.ws.norm.addr,
-                    hot_gu_qw.addr,
-                    hot_gu_sc.addr,
-                    dm + DEV_HOT_META_GROUP_SLOTS_OFF as u64,
-                    dm + DEV_HOT_META_GROUP_CNT_OFF as u64,
-                    dm + DEV_HOT_META_GROUP_TOKS_OFF as u64,
-                    dm + DEV_HOT_META_GROUP_PAIRS_OFF as u64,
-                    model.ws.moe_mid.addr,
-                    n_grp,
-                    inter,
-                    hidden,
-                    self.cfg.swiglu_gate_cap,
-                    self.cfg.swiglu_up_cap,
+                    cat, list, w3_gu, n, gq, gs, gs_, gc_, gt_, gp_, mid, ng, inter, h, gc, uc,
                 )?;
                 moe_down_grouped_accum(
-                    &model.catalog,
-                    list,
-                    self.w.dn_fmt == MoeWeightFormat::W3A16G64,
-                    model.ws.moe_mid.addr,
-                    hot_dn_qw.addr,
-                    hot_dn_sc.addr,
-                    dm + DEV_HOT_META_GROUP_SLOTS_OFF as u64,
-                    dm + DEV_HOT_META_GROUP_CNT_OFF as u64,
-                    dm + DEV_HOT_META_GROUP_PAIRS_OFF as u64,
-                    dm + DEV_HOT_META_GROUP_WTS_OFF as u64,
-                    dm + DEV_HOT_META_TOK_CNT_OFF as u64,
-                    dm + DEV_HOT_META_TOK_PAIRS_OFF as u64,
-                    model.ws.moe_pair_out.addr,
-                    model.ws.moe_out.addr,
-                    m as i32,
-                    top_k,
-                    n_grp,
-                    hidden,
-                    inter,
-                    None,
+                    cat, list, w3_dn, mid, dq, ds, gs_, gc_, gp_, gw_, tc_, tp_, pair, out, mi, tk,
+                    ng, h, inter, None,
                 )?;
             }
         } else {
-            self.run_mtp_moe_cpu_offload(
-                model, m, hidden, inter, top_k, num_e, has_shared, mlp_post,
-            )?;
+            self.run_mtp_moe_cpu_offload(model, m, has_sh, mlp_post)?;
         }
 
-        let list = model.runtime.compute()?;
-        let sh_post = has_shared.then_some(if has_sh_gate {
-            model.ws.shared_hc_post.addr
+        let (cat, ws, list) = (&model.catalog, &model.ws, model.runtime.compute()?);
+        let x_hc = self.s.d_x_hc.device_addr();
+        let sh_out = has_sh.then_some(ws.shared_out.addr);
+        let sh_p = has_sh.then_some(if has_shg {
+            ws.shared_hc_post.addr
         } else {
             mlp_post
         });
-        if has_shared {
-            hc_dual_block_inject_with_residual(
-                &model.catalog,
-                list,
-                self.s.d_x_hc.device_addr(),
-                model.ws.moe_out.addr,
-                mlp_post,
-                Some(model.ws.shared_out.addr),
-                sh_post,
-                self.s.d_x_hc.device_addr(),
-                hidden,
-                m as i32,
-                None,
-            )?;
-        } else {
-            hc_block_inject(
-                &model.catalog,
-                list,
-                self.s.d_x_hc.device_addr(),
-                model.ws.moe_out.addr,
-                mlp_post,
-                self.s.d_x_hc.device_addr(),
-                hidden,
-                m as i32,
-                None,
-            )?;
-        }
+        hc_dual_block_inject_with_residual(
+            cat,
+            list,
+            x_hc,
+            ws.moe_out.addr,
+            mlp_post,
+            sh_out,
+            sh_p,
+            x_hc,
+            h,
+            m as i32,
+            None,
+        )?;
         Ok(())
     }
 }
 
-fn run_mtp_dhc_input(
-    model: &mut LoadedModel,
-    dhc: &DynamicHcDeviceWeights,
-    x_hc_addr: u64,
-    out_mixed_addr: u64,
-    out_post: Option<u64>,
+fn hc_inj(
+    cat: &KernelCatalog,
+    list: &mut ImmediateList,
+    x_hc: u64,
+    out: u64,
+    post: u64,
+    h: i32,
     m: i32,
-    hidden: i32,
-    eps: f32,
 ) -> Result<(), EngineError> {
-    let list = model.runtime.compute()?;
-    let ws = &model.ws;
-    if dhc.supports_fused_2k(hidden, m) {
-        return dhc
-            .fused_2k(
-                &model.catalog,
-                list,
-                x_hc_addr,
-                ws.hc_normed.addr,
-                ws.hc_mid_pad.addr,
-                out_mixed_addr,
-                out_post,
-                hidden,
-                eps,
-                m,
-            )
-            .map_err(EngineError::from);
-    }
-    let x_hc_slice = DevSlice {
-        addr: x_hc_addr,
+    hc_block_inject(cat, list, x_hc, out, post, x_hc, h, m, None)?;
+    Ok(())
+}
+
+fn dhc_input(
+    m: &mut LoadedModel,
+    dhc: &DynamicHcDeviceWeights,
+    x: u64,
+    out: u64,
+    post: Option<u64>,
+    n: i32,
+) -> Result<(), EngineError> {
+    let s = |addr| DevSlice {
+        addr,
         ..DevSlice::null()
     };
-    let out_slice = DevSlice {
-        addr: out_mixed_addr,
-        ..DevSlice::null()
-    };
-    crate::flash_next::runtime_ops::run_dynamic_hc_input(
-        model, dhc, x_hc_slice, out_slice, out_post, m,
-    )
+    run_dynamic_hc_input(m, dhc, s(x), s(out), post, n)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::MtpLmHeadMode::{Pruned, TargetFullVocab};
     use super::*;
 
     #[test]
     fn oov_vocab_fallback_uses_pruned_in_vocab_and_switches_to_target_on_oov() {
-        let vocab_map = vec![10, 20, 30, 40];
+        let vm = vec![10, 20, 30, 40];
         let mut fb = MtpVocabFallback::new();
 
-        // Hot in-vocab path uses MTP's fast pruned LM head.
-        assert_eq!(
-            fb.select_lm_head(&vocab_map, 20, true),
-            MtpLmHeadMode::Pruned
-        );
-
-        // Direct OOV seed token immediately switches to Target's resident full-vocab LM head.
-        assert_eq!(
-            fb.select_lm_head(&vocab_map, 999, true),
-            MtpLmHeadMode::TargetFullVocab
-        );
-        fb.record_mode(MtpLmHeadMode::TargetFullVocab);
+        assert_eq!(fb.select_lm_head(&vm, 20, true), Pruned);
+        assert_eq!(fb.select_lm_head(&vm, 999, true), TargetFullVocab);
+        fb.record_mode(TargetFullVocab);
         assert_eq!(fb.full_vocab_steps(), 1);
 
-        // Observing a Target-committed OOV token arms fallback for MTP_OOV_FALLBACK_ROUNDS rounds
-        // even when the next seed token happens to be in-vocab, then decays cleanly back to Pruned.
-        fb.observe_target_tokens(&vocab_map, &[20, 12345]);
-        assert_eq!(
-            fb.select_lm_head(&vocab_map, 20, true),
-            MtpLmHeadMode::TargetFullVocab
-        );
-        fb.observe_target_tokens(&vocab_map, &[10]);
-        fb.observe_target_tokens(&vocab_map, &[20]);
-        fb.observe_target_tokens(&vocab_map, &[30]);
-        assert_eq!(
-            fb.select_lm_head(&vocab_map, 30, true),
-            MtpLmHeadMode::TargetFullVocab
-        );
-        fb.observe_target_tokens(&vocab_map, &[40]);
-        assert_eq!(
-            fb.select_lm_head(&vocab_map, 40, true),
-            MtpLmHeadMode::Pruned
-        );
-
-        // Unpruned MTP (empty vocab_map) or incompatible Target LM head stays on Pruned path.
-        assert_eq!(fb.select_lm_head(&[], 999, true), MtpLmHeadMode::Pruned);
-        assert_eq!(
-            fb.select_lm_head(&vocab_map, 999, false),
-            MtpLmHeadMode::Pruned
-        );
+        fb.observe_target_tokens(&vm, &[20, 12345]);
+        assert_eq!(fb.select_lm_head(&vm, 20, true), TargetFullVocab);
+        fb.observe_target_tokens(&vm, &[10]);
+        fb.observe_target_tokens(&vm, &[20]);
+        fb.observe_target_tokens(&vm, &[30]);
+        assert_eq!(fb.select_lm_head(&vm, 30, true), TargetFullVocab);
+        fb.observe_target_tokens(&vm, &[40]);
+        assert_eq!(fb.select_lm_head(&vm, 40, true), Pruned);
+        assert_eq!(fb.select_lm_head(&[], 999, true), Pruned);
+        assert_eq!(fb.select_lm_head(&vm, 999, false), Pruned);
     }
 }
