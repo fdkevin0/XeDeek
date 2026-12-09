@@ -93,8 +93,7 @@ inline sycl::event launch_w4a16_gemv_slm(sycl::queue& q, const sycl::half* x,
                         [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
                           w4a16_gemv_m1_kernel<SPLIT_K>(
                               item, num_k_groups, num_n_tiles, x, qweight, scales,
-                              [&](int nt, esimd::simd<float, kTileN> sum) SYCL_ESIMD_FUNCTION
-                              __attribute__((always_inline)) {
+                              [&](int nt, esimd::simd<float, kTileN> sum) XEDEEK_ESIMD_LAMBDA {
                                 if constexpr (SPLIT_OUT) {
                                   emit_linear_tile16<true>(out_arg, EmptyPlanarSplit{}, 0, 0, nt,
                                                            sum);
@@ -194,22 +193,19 @@ inline sycl::event launch_w4a16_dpas_verify_slm(sycl::queue& q, const sycl::half
           }
         }
 
-        auto emit_row = [&](int r, esimd::simd<float, 16> sum) SYCL_ESIMD_FUNCTION
-            __attribute__((always_inline)) {
-              if constexpr (SPLIT_OUT) {
-                emit_linear_tile16<true>(out_arg, EmptyPlanarSplit{}, r, 0, nt, sum);
-              } else {
-                const int stride_n = n;
-                const auto* ra = res_arg;
-                emit_linear_tile16<false>(out_arg, ra, r, stride_n, nt, sum);
-              }
-            };
+        auto emit_row = [&](int r, esimd::simd<float, 16> sum) XEDEEK_ESIMD_LAMBDA {
+          if constexpr (SPLIT_OUT) {
+            emit_linear_tile16<true>(out_arg, EmptyPlanarSplit{}, r, 0, nt, sum);
+          } else {
+            const int stride_n = n;
+            const auto* ra = res_arg;
+            emit_linear_tile16<false>(out_arg, ra, r, stride_n, nt, sum);
+          }
+        };
 
         slm_reduce_rows_splitk<M_TILE, SPLIT_K>(
             lid, local_nt, s, nt < num_n_tiles, M_TILE, false,
-            [&](int r) SYCL_ESIMD_FUNCTION
-            __attribute__((always_inline)) { return join_dpas_row16(acc0, acc1, r); },
-            emit_row);
+            [&](int r) XEDEEK_ESIMD_LAMBDA { return join_dpas_row16(acc0, acc1, r); }, emit_row);
       });
 }
 
@@ -500,15 +496,15 @@ inline sycl::event launch_w4a16_gemv_hc_inject_slm(sycl::queue& q, const sycl::h
   const int num_wgs = (num_n_tiles + kWgTiles - 1) / kWgTiles;
   const int num_k_groups = k / kGroup;
 
-  return q.parallel_for(
-      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
-                        sycl::range<1>(kLocal)),
-      [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-        w4a16_gemv_m1_kernel<SPLIT_K>(
-            item, num_k_groups, num_n_tiles, x, qweight, scales,
-            [&](int nt, esimd::simd<float, kTileN> sum) SYCL_ESIMD_FUNCTION
-            __attribute__((always_inline)) { hc4_inject_tile16(x_hc, hc_post, 0, 0, n, nt, sum); });
-      });
+  return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
+                                          sycl::range<1>(kLocal)),
+                        [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+                          w4a16_gemv_m1_kernel<SPLIT_K>(
+                              item, num_k_groups, num_n_tiles, x, qweight, scales,
+                              [&](int nt, esimd::simd<float, kTileN> sum) XEDEEK_ESIMD_LAMBDA {
+                                hc4_inject_tile16(x_hc, hc_post, 0, 0, n, nt, sum);
+                              });
+                        });
 }
 
 template <int SPLIT_K>
@@ -1041,13 +1037,11 @@ inline sycl::event launch_fused_gate_up_silu_verify_slm(sycl::queue& q, const sy
 
         slm_reduce_pair_rows_splitk<M_TILE, SPLIT_K>(
             lid, local_nt, s, nt < num_tiles, M_TILE, false,
-            [&](int r, esimd::simd<float, 16>& gv, esimd::simd<float, 16>& uv) SYCL_ESIMD_FUNCTION
-            __attribute__((always_inline)) {
+            [&](int r, esimd::simd<float, 16>& gv, esimd::simd<float, 16>& uv) XEDEEK_ESIMD_LAMBDA {
               gv = join_dpas_row16(g0, g1, r);
               uv = join_dpas_row16(u0, u1, r);
             },
-            [&](int r, esimd::simd<float, 16> gv, esimd::simd<float, 16> uv) SYCL_ESIMD_FUNCTION
-            __attribute__((always_inline)) {
+            [&](int r, esimd::simd<float, 16> gv, esimd::simd<float, 16> uv) XEDEEK_ESIMD_LAMBDA {
               esimd::block_store<sycl::half, 16>(
                   out_mid + static_cast<size_t>(r) * inter + nt * kTileN,
                   eval_swiglu16<false>(gv, uv, 0.0f, 0.0f));

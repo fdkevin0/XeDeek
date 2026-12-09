@@ -559,8 +559,7 @@ inline sycl::event launch_moe_w4a16_down_reduce_stage2_hc_inject_shared_dn_impl(
 
         slm_reduce_rows_splitk<4, SPLIT_K>(
             lid, local_nt, s, valid_tile, m, false,
-            [&](int r) SYCL_ESIMD_FUNCTION
-            __attribute__((always_inline)) { return sp.select<kTileN, 1>(r * kTileN); },
+            [&](int r) XEDEEK_ESIMD_LAMBDA { return sp.select<kTileN, 1>(r * kTileN); },
             reduce_and_inject_tok);
       });
 }
