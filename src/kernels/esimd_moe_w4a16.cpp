@@ -232,7 +232,7 @@ inline sycl::event launch_moe_gate_up_swiglu_grouped_impl(
           const sycl::half* esc = experts_sc;
           const size_t ess = expert_sc_stride;
           const int nkg = num_k_groups;
-          const int32_t* gti = group_tok_ids;
+          const int32_t* gt_ids = group_tok_ids;
           const int32_t* gpi = group_pair_ids;
           if constexpr (SOFTCAP) {
             const float gc = gate_cap;
@@ -240,13 +240,13 @@ inline sycl::event launch_moe_gate_up_swiglu_grouped_impl(
             sycl::half* om = out_mid;
             const int it = inter;
             moe_gate_up_swiglu_grouped_kernel<W4A16MoeTrait, SPLIT_K, true>(
-                item, wpg, gs, gtc, 0, x, eqw, eqs, esc, ess, gti, gpi, om, nt, nkg, it, hidden, gc,
-                uc);
+                item, wpg, gs, gtc, 0, x, eqw, eqs, esc, ess, gt_ids, gpi, om, nt, nkg, it, hidden,
+                gc, uc);
           } else {
             sycl::half* om = out_mid;
             const int it = inter;
             moe_gate_up_swiglu_grouped_kernel<W4A16MoeTrait, SPLIT_K, false>(
-                item, wpg, gs, gtc, 0, x, eqw, eqs, esc, ess, gti, gpi, om, nt, nkg, it, hidden,
+                item, wpg, gs, gtc, 0, x, eqw, eqs, esc, ess, gt_ids, gpi, om, nt, nkg, it, hidden,
                 0.0f, 0.0f);
           }
         }

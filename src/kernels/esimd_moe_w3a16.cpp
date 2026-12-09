@@ -114,7 +114,7 @@ inline sycl::event launch_moe_w3a16_gate_up_swiglu_grouped_impl(
                           const sycl::half* esc = experts_sc;
                           const size_t ess = expert_sc_stride;
                           const int nkg = num_k_groups;
-                          const int32_t* gti = group_tok_ids;
+                          const int32_t* gt_ids = group_tok_ids;
                           const int32_t* gpi = group_pair_ids;
                           const sycl::half* xp = x;
                           const int hid = hidden;
@@ -122,11 +122,11 @@ inline sycl::event launch_moe_w3a16_gate_up_swiglu_grouped_impl(
                             const float gc = gate_cap;
                             const float uc = up_cap;
                             moe_gate_up_swiglu_grouped_kernel<W3A16MoeTrait, SPLIT_K, true>(
-                                item, wpg, gs, gtc, 0, xp, eqw, eqs, esc, ess, gti, gpi, out_mid,
+                                item, wpg, gs, gtc, 0, xp, eqw, eqs, esc, ess, gt_ids, gpi, out_mid,
                                 nt, nkg, inter, hid, gc, uc);
                           } else {
                             moe_gate_up_swiglu_grouped_kernel<W3A16MoeTrait, SPLIT_K, false>(
-                                item, wpg, gs, gtc, 0, xp, eqw, eqs, esc, ess, gti, gpi, out_mid,
+                                item, wpg, gs, gtc, 0, xp, eqw, eqs, esc, ess, gt_ids, gpi, out_mid,
                                 nt, nkg, inter, hid, 0.0f, 0.0f);
                           }
                         });
