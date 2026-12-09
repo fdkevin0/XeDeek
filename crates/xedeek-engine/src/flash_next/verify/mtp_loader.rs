@@ -163,7 +163,7 @@ pub(crate) struct MtpScratch {
 struct ArenaBatch<'a> {
     arena: DeviceArena,
     raw: Vec<(ArenaAlloc, &'a [u8])>,
-    lins: Vec<(ArenaAlloc, ArenaAlloc, usize, usize, &'a PackedLinear)>,
+    linears: Vec<(ArenaAlloc, ArenaAlloc, usize, usize, &'a PackedLinear)>,
     dhcs: Vec<(ArenaAlloc, DhcAllocs, &'a DynamicHcPacked)>,
 }
 
@@ -172,7 +172,7 @@ impl<'a> ArenaBatch<'a> {
         Self {
             arena: DeviceArena::new(),
             raw: Vec::new(),
-            lins: Vec::new(),
+            linears: Vec::new(),
             dhcs: Vec::new(),
         }
     }
@@ -191,8 +191,8 @@ impl<'a> ArenaBatch<'a> {
     fn lin(&mut self, p: &'a PackedLinear) -> Result<usize, EngineError> {
         let aw = self.arena.reserve(p.qweight_bytes().len())?;
         let as_ = self.arena.reserve(p.scale_bytes().len())?;
-        let idx = self.lins.len();
-        self.lins.push((aw, as_, 0, 0, p));
+        let idx = self.linears.len();
+        self.linears.push((aw, as_, 0, 0, p));
         Ok(idx)
     }
     fn lin_concat(
@@ -212,8 +212,8 @@ impl<'a> ArenaBatch<'a> {
         let as_ = self.arena.reserve(qs_b + gate.scale_bytes().len())?;
         self.raw.push((aw, qkv.qweight_bytes()));
         self.raw.push((as_, qkv.scale_bytes()));
-        let idx = self.lins.len();
-        self.lins.push((aw, as_, qw_b, qs_b, gate));
+        let idx = self.linears.len();
+        self.linears.push((aw, as_, qw_b, qs_b, gate));
         Ok((aw, as_, idx))
     }
     fn dhc(&mut self, na: ArenaAlloc, p: &'a DynamicHcPacked, h: usize) -> Result<(), EngineError> {
@@ -234,17 +234,17 @@ impl<'a> ArenaBatch<'a> {
         h: usize,
     ) -> Result<(DeviceArena, Vec<LinearWeight>, Vec<DynamicHcDeviceWeights>), EngineError> {
         self.arena.materialize(ctx)?;
-        let mut lins = Vec::with_capacity(self.lins.len());
+        let mut linears = Vec::with_capacity(self.linears.len());
         let mut dhcs = Vec::with_capacity(self.dhcs.len());
         with_upload_ring(ctx, list, |ring, list| {
             for (a, data) in self.raw {
                 let dst = DevSlice::from_alloc(&self.arena, a)?;
                 upload_bytes_arena(&mut self.arena, list, ring, dst, data)?;
             }
-            for (aw, as_, ow, os, p) in self.lins {
+            for (aw, as_, ow, os, p) in self.linears {
                 let w = DevSlice::from_alloc(&self.arena, aw)?.offset_bytes(ow);
                 let s = DevSlice::from_alloc(&self.arena, as_)?.offset_bytes(os);
-                lins.push(upload_packed_linear_arena(
+                linears.push(upload_packed_linear_arena(
                     &mut self.arena,
                     list,
                     ring,
@@ -259,7 +259,7 @@ impl<'a> ArenaBatch<'a> {
             }
             Ok(())
         })?;
-        Ok((self.arena, lins, dhcs))
+        Ok((self.arena, linears, dhcs))
     }
 }
 
@@ -481,7 +481,7 @@ pub(crate) fn load_mtp_hf_dir(
         .then(|| b.slice(&vmap_u32))
         .transpose()?;
 
-    let (arena, lins, dhcs) = b.finish(ctx, list, h)?;
+    let (arena, linears, dhcs) = b.finish(ctx, list, h)?;
     let w_vram = arena.total_reserved_bytes() as u64;
     let sl = |a| DevSlice::from_alloc(&arena, a);
     let so = |a: Option<ArenaAlloc>| a.map_or(Ok(DevSlice::null()), sl);
@@ -509,20 +509,20 @@ pub(crate) fn load_mtp_hf_dir(
     let weights = MtpDeviceWeights {
         pre_fc_norm_embed: sl(a_norms[0])?,
         pre_fc_norm_hidden: sl(a_norms[1])?,
-        fc_embed: lins[i_fce],
-        fc_hidden: lins[i_fch],
+        fc_embed: linears[i_fce],
+        fc_hidden: linears[i_fch],
         attn_dhc: dhcs[0],
         mlp_dhc: dhcs[1],
         final_dhc: dhcs[2],
         qkv_w: sl(a_qkv_w)?,
         qkv_s: sl(a_qkv_s)?,
-        gate: lins[i_gate],
+        gate: linears[i_gate],
         qsa_gate_concat,
         q_norm: so(a_qn)?,
         k_norm: so(a_kn)?,
-        o_proj: lins[i_o],
-        shared_gu: i_sgu.map_or_else(LinearWeight::default, |i| lins[i]),
-        shared_dn: i_sdn.map_or_else(LinearWeight::default, |i| lins[i]),
+        o_proj: linears[i_o],
+        shared_gu: i_sgu.map_or_else(LinearWeight::default, |i| linears[i]),
+        shared_dn: i_sdn.map_or_else(LinearWeight::default, |i| linears[i]),
         shared_gate_w: so(a_shg)?,
         router_w: sl(a_rw)?,
         router_bias: so(a_rb)?,
