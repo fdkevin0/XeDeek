@@ -709,10 +709,8 @@ ESIMD_INLINE void gqa_dense_kv_loop_256(int kv_begin, int kv_end, int tok, int h
     const int page_id = page_table[p_idx];
     const int page_tok0 = p_idx * kPageTokens;
     const int slot_begin = (kv_begin > page_tok0) ? (kv_begin - page_tok0) : 0;
-    const int slot_end =
-        (kv_end < page_tok0 + kPageTokens) ? (kv_end - page_tok0) : kPageTokens;
-    const size_t page_scale_base =
-        (static_cast<size_t>(page_id) * n_kv_heads + kvh) * kPageTokens;
+    const int slot_end = (kv_end < page_tok0 + kPageTokens) ? (kv_end - page_tok0) : kPageTokens;
+    const size_t page_scale_base = (static_cast<size_t>(page_id) * n_kv_heads + kvh) * kPageTokens;
     const size_t page_data_base = page_scale_base * kHeadDim;
     for (int slot = slot_begin; slot < slot_end; slot += 4) {
       const int rem = slot_end - slot;
