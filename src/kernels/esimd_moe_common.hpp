@@ -860,18 +860,17 @@ struct W3A16MoeTrait {
                                  gb);
       }
     }
-    esimd::simd<sycl::half, 16> sf_h;
     {
       esimd::simd<uint32_t, 32> hi1 =
           esimd::block_load<uint32_t, 32>(w_ptr + W3A16G64Spec::kLo2U32PerGroup, w_props);
-      sf_h = esimd::block_load<sycl::half, 16>(s_ptr, s_props);
 #pragma nounroll
       for (int q = 0; q < 2; ++q) {
         w3a16_accum_hi1_ntok<BN>(hi1.select<16, 1>(q * 16), gather_xf16_ntok<BN>(x_h, q * 32),
                                  gather_xf16_ntok<BN>(x_h, q * 32 + 16), ga, gb);
       }
     }
-    scale_accum_ntok<BN>(out, ga, gb, esimd::simd<float, 16>(sf_h));
+    const esimd::simd<float, 16> sf = esimd::block_load<sycl::half, 16>(s_ptr, s_props);
+    scale_accum_ntok<BN>(out, ga, gb, sf);
   }
 
   template <int BN, typename WProps = decltype(kWeightUncachedProps),
@@ -892,14 +891,11 @@ struct W3A16MoeTrait {
         w3a16_accum_lo2_ntok<BN>(u_lo2.select<16, 1>(p * 16), xf, ua, ub);
       }
     }
-    esimd::simd<sycl::half, 16> gs_h, us_h;
     {
       esimd::simd<uint32_t, 32> g_hi =
           esimd::block_load<uint32_t, 32>(gw_ptr + W3A16G64Spec::kLo2U32PerGroup, w_props);
       esimd::simd<uint32_t, 32> u_hi =
           esimd::block_load<uint32_t, 32>(uw_ptr + W3A16G64Spec::kLo2U32PerGroup, w_props);
-      gs_h = esimd::block_load<sycl::half, 16>(gs_ptr, s_props);
-      us_h = esimd::block_load<sycl::half, 16>(us_ptr, s_props);
 #pragma nounroll
       for (int q = 0; q < 2; ++q) {
         const auto xf_lo = gather_xf16_ntok<BN>(x_h, q * 32);
@@ -908,8 +904,10 @@ struct W3A16MoeTrait {
         w3a16_accum_hi1_ntok<BN>(u_hi.select<16, 1>(q * 16), xf_lo, xf_hi, ua, ub);
       }
     }
-    scale_accum_ntok<BN>(out_g, ga, gb, esimd::simd<float, 16>(gs_h));
-    scale_accum_ntok<BN>(out_u, ua, ub, esimd::simd<float, 16>(us_h));
+    const esimd::simd<float, 16> gs = esimd::block_load<sycl::half, 16>(gs_ptr, s_props);
+    const esimd::simd<float, 16> us = esimd::block_load<sycl::half, 16>(us_ptr, s_props);
+    scale_accum_ntok<BN>(out_g, ga, gb, gs);
+    scale_accum_ntok<BN>(out_u, ua, ub, us);
   }
 
   static XEDEEK_ESIMD_INLINE esimd::simd<float, 16> kgroup_dot16(const sycl::half* x_ptr,

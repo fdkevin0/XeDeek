@@ -323,12 +323,11 @@ ESIMD_INLINE void accum_v_from_raw_256(esimd::simd<float, 64>& o0, esimd::simd<f
   o3 += esimd::simd<float, 64>(vb.select<64, 1>(192)) * w;
 }
 
-ESIMD_INLINE float dot_k_tok_256(esimd::simd<sycl::half, 64> qh0, esimd::simd<sycl::half, 64> qh1,
-                                 esimd::simd<sycl::half, 64> qh2, esimd::simd<sycl::half, 64> qh3,
-                                 const int8_t* k_tok_ptr) {
-  constexpr auto kKvProps = xedeek::esimd_lsc::kLoadCached64;
-  esimd::simd<uint32_t, 64> raw =
-      esimd::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(k_tok_ptr), kKvProps);
+ESIMD_INLINE float dot_k_from_raw_halfq_256(esimd::simd<sycl::half, 64> qh0,
+                                            esimd::simd<sycl::half, 64> qh1,
+                                            esimd::simd<sycl::half, 64> qh2,
+                                            esimd::simd<sycl::half, 64> qh3,
+                                            esimd::simd<uint32_t, 64> raw) {
   auto kb = raw.bit_cast_view<int8_t>();
   esimd::simd<float, 32> acc =
       esimd::simd<float, 32>(qh0.select<32, 1>(0)) * esimd::simd<float, 32>(kb.select<32, 1>(0));
@@ -347,6 +346,15 @@ ESIMD_INLINE float dot_k_tok_256(esimd::simd<sycl::half, 64> qh0, esimd::simd<sy
   acc +=
       esimd::simd<float, 32>(qh3.select<32, 1>(32)) * esimd::simd<float, 32>(kb.select<32, 1>(224));
   return esimd::reduce<float>(acc, std::plus<>{});
+}
+
+ESIMD_INLINE float dot_k_tok_256(esimd::simd<sycl::half, 64> qh0, esimd::simd<sycl::half, 64> qh1,
+                                 esimd::simd<sycl::half, 64> qh2, esimd::simd<sycl::half, 64> qh3,
+                                 const int8_t* k_tok_ptr) {
+  constexpr auto kKvProps = xedeek::esimd_lsc::kLoadCached64;
+  esimd::simd<uint32_t, 64> raw =
+      esimd::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(k_tok_ptr), kKvProps);
+  return dot_k_from_raw_halfq_256(qh0, qh1, qh2, qh3, raw);
 }
 
 ESIMD_INLINE void accum_v_tok_256(esimd::simd<float, 64>& o0, esimd::simd<float, 64>& o1,
@@ -478,17 +486,34 @@ ESIMD_INLINE void sparse_online_softmax_step_256(
   ks4 *= kInvSqrt256;
   if constexpr (kIsFull4) {
     (void)rem;
+    constexpr auto kKvProps = xedeek::esimd_lsc::kLoadCached64;
+    esimd::simd<uint32_t, 64> kr0 =
+        esimd::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(kp0), kKvProps);
+    esimd::simd<uint32_t, 64> kr1 =
+        esimd::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(kp1), kKvProps);
     esimd::simd<float, 4> dots;
-    dots[0] = dot_k_tok_256(qh0, qh1, qh2, qh3, kp0);
-    dots[1] = dot_k_tok_256(qh0, qh1, qh2, qh3, kp1);
-    dots[2] = dot_k_tok_256(qh0, qh1, qh2, qh3, kp2);
-    dots[3] = dot_k_tok_256(qh0, qh1, qh2, qh3, kp3);
+    dots[0] = dot_k_from_raw_halfq_256(qh0, qh1, qh2, qh3, kr0);
+    esimd::simd<uint32_t, 64> kr2 =
+        esimd::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(kp2), kKvProps);
+    dots[1] = dot_k_from_raw_halfq_256(qh0, qh1, qh2, qh3, kr1);
+    esimd::simd<uint32_t, 64> kr3 =
+        esimd::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(kp3), kKvProps);
+    dots[2] = dot_k_from_raw_halfq_256(qh0, qh1, qh2, qh3, kr2);
+    dots[3] = dot_k_from_raw_halfq_256(qh0, qh1, qh2, qh3, kr3);
     const esimd::simd<float, 4> w = online_softmax_update_4<true>(
         dots, ks4, vs4, esimd::simd_mask<4>(0), m_max, l_sum, o0, o1, o2, o3);
-    accum_v_tok_256(o0, o1, o2, o3, vp0, static_cast<float>(w[0]));
-    accum_v_tok_256(o0, o1, o2, o3, vp1, static_cast<float>(w[1]));
-    accum_v_tok_256(o0, o1, o2, o3, vp2, static_cast<float>(w[2]));
-    accum_v_tok_256(o0, o1, o2, o3, vp3, static_cast<float>(w[3]));
+    esimd::simd<uint32_t, 64> vr0 =
+        esimd::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(vp0), kKvProps);
+    esimd::simd<uint32_t, 64> vr1 =
+        esimd::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(vp1), kKvProps);
+    accum_v_from_raw_256(o0, o1, o2, o3, vr0, static_cast<float>(w[0]));
+    esimd::simd<uint32_t, 64> vr2 =
+        esimd::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(vp2), kKvProps);
+    accum_v_from_raw_256(o0, o1, o2, o3, vr1, static_cast<float>(w[1]));
+    esimd::simd<uint32_t, 64> vr3 =
+        esimd::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(vp3), kKvProps);
+    accum_v_from_raw_256(o0, o1, o2, o3, vr2, static_cast<float>(w[2]));
+    accum_v_from_raw_256(o0, o1, o2, o3, vr3, static_cast<float>(w[3]));
   } else {
     esimd::simd<int32_t, 4> lanes(0, 1);
     const esimd::simd_mask<4> invalid = (lanes >= rem);
@@ -679,42 +704,48 @@ ESIMD_INLINE void gqa_dense_kv_loop_256(int kv_begin, int kv_end, int tok, int h
   const esimd::simd<QElem, kChunk> q3 =
       esimd::block_load<sycl::half, kChunk>(q_ptr + 192, kKvProps);
 
-  const size_t kv_head_base = static_cast<size_t>(kvh) * kPageTokens;
-  const size_t kv_page_stride = static_cast<size_t>(n_kv_heads) * kPageTokens;
-  for (int pos = kv_begin; pos < kv_end; pos += 4) {
-    const int rem = kv_end - pos;
-    const int page_id = page_table[pos >> 6];
-    const int slot = pos & 63;
-    const size_t scale_off =
-        static_cast<size_t>(page_id) * kv_page_stride + kv_head_base + static_cast<size_t>(slot);
-    const size_t blk_off = scale_off * kHeadDim;
-    esimd::simd<uint32_t, 2> ks_raw = esimd::block_load<uint32_t, 2>(
-        reinterpret_cast<const uint32_t*>(k_scales + scale_off), kScaleProps);
-    esimd::simd<uint32_t, 2> vs_raw = esimd::block_load<uint32_t, 2>(
-        reinterpret_cast<const uint32_t*>(v_scales + scale_off), kScaleProps);
-    const esimd::simd<float, 4> ks4 = ks_raw.bit_cast_view<sycl::half>();
-    const esimd::simd<float, 4> vs4 = vs_raw.bit_cast_view<sycl::half>();
-    const int8_t* kp0 = k_pages + blk_off;
-    const int8_t* vp0 = v_pages + blk_off;
-    if (rem >= 4) {
-      if constexpr (kHalfQ) {
-        sparse_online_softmax_step_256<true>(q0, q1, q2, q3, kp0, kp0 + 256u, kp0 + 512u,
-                                             kp0 + 768u, vp0, vp0 + 256u, vp0 + 512u, vp0 + 768u,
-                                             ks4, vs4, rem, m_max, l_sum, o0, o1, o2, o3);
+  const int p_end = (kv_end - 1) / kPageTokens;
+  for (int p_idx = kv_begin / kPageTokens; p_idx <= p_end; ++p_idx) {
+    const int page_id = page_table[p_idx];
+    const int page_tok0 = p_idx * kPageTokens;
+    const int slot_begin = (kv_begin > page_tok0) ? (kv_begin - page_tok0) : 0;
+    const int slot_end =
+        (kv_end < page_tok0 + kPageTokens) ? (kv_end - page_tok0) : kPageTokens;
+    const size_t page_scale_base =
+        (static_cast<size_t>(page_id) * n_kv_heads + kvh) * kPageTokens;
+    const size_t page_data_base = page_scale_base * kHeadDim;
+    for (int slot = slot_begin; slot < slot_end; slot += 4) {
+      const int rem = slot_end - slot;
+      const size_t scale_off = page_scale_base + static_cast<size_t>(slot);
+      const size_t blk_off = page_data_base + static_cast<size_t>(slot) * kHeadDim;
+      esimd::simd<uint32_t, 2> ks_raw = esimd::block_load<uint32_t, 2>(
+          reinterpret_cast<const uint32_t*>(k_scales + scale_off), kScaleProps);
+      esimd::simd<uint32_t, 2> vs_raw = esimd::block_load<uint32_t, 2>(
+          reinterpret_cast<const uint32_t*>(v_scales + scale_off), kScaleProps);
+      const esimd::simd<float, 4> ks4 = ks_raw.bit_cast_view<sycl::half>();
+      const esimd::simd<float, 4> vs4 = vs_raw.bit_cast_view<sycl::half>();
+      const int8_t* kp0 = k_pages + blk_off;
+      const int8_t* vp0 = v_pages + blk_off;
+      if (rem >= 4) {
+        if constexpr (kHalfQ) {
+          sparse_online_softmax_step_256<true>(q0, q1, q2, q3, kp0, kp0 + 256u, kp0 + 512u,
+                                               kp0 + 768u, vp0, vp0 + 256u, vp0 + 512u, vp0 + 768u,
+                                               ks4, vs4, rem, m_max, l_sum, o0, o1, o2, o3);
+        } else {
+          gqa_online_softmax_4_raw<true>(q0, q1, q2, q3, kp0, kp0 + 256u, kp0 + 512u, kp0 + 768u,
+                                         vp0, vp0 + 256u, vp0 + 512u, vp0 + 768u, ks4, vs4, rem,
+                                         m_max, l_sum, o0, o1, o2, o3);
+        }
       } else {
-        gqa_online_softmax_4_raw<true>(q0, q1, q2, q3, kp0, kp0 + 256u, kp0 + 512u, kp0 + 768u, vp0,
-                                       vp0 + 256u, vp0 + 512u, vp0 + 768u, ks4, vs4, rem, m_max,
-                                       l_sum, o0, o1, o2, o3);
-      }
-    } else {
-      if constexpr (kHalfQ) {
-        sparse_online_softmax_step_256<false>(q0, q1, q2, q3, kp0, kp0 + 256u, kp0 + 512u, nullptr,
-                                              vp0, vp0 + 256u, vp0 + 512u, nullptr, ks4, vs4, rem,
-                                              m_max, l_sum, o0, o1, o2, o3);
-      } else {
-        gqa_online_softmax_4_raw<false>(q0, q1, q2, q3, kp0, kp0 + 256u, kp0 + 512u, nullptr, vp0,
-                                        vp0 + 256u, vp0 + 512u, nullptr, ks4, vs4, rem, m_max,
-                                        l_sum, o0, o1, o2, o3);
+        if constexpr (kHalfQ) {
+          sparse_online_softmax_step_256<false>(q0, q1, q2, q3, kp0, kp0 + 256u, kp0 + 512u,
+                                                nullptr, vp0, vp0 + 256u, vp0 + 512u, nullptr, ks4,
+                                                vs4, rem, m_max, l_sum, o0, o1, o2, o3);
+        } else {
+          gqa_online_softmax_4_raw<false>(q0, q1, q2, q3, kp0, kp0 + 256u, kp0 + 512u, nullptr, vp0,
+                                          vp0 + 256u, vp0 + 512u, nullptr, ks4, vs4, rem, m_max,
+                                          l_sum, o0, o1, o2, o3);
+        }
       }
     }
   }

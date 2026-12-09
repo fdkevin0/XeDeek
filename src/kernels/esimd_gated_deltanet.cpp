@@ -103,7 +103,8 @@ ESIMD_INLINE void gdn_conv1d_silu_chunk(int cid, int m, int channels, int pos0,
   esimd::simd<sycl::half, 64> s2 = esimd::block_load<sycl::half, 64>(
       conv_state + static_cast<size_t>((pos0 - 1) & 3) * c_stride + c_off, kLoadProps);
 
-  auto step_tok = [&](int tok) __attribute__((always_inline)) {
+  const int n_tok = (kFixedM > 0) ? kFixedM : m;
+  for (int tok = 0; tok < n_tok; ++tok) {
     const esimd::simd<sycl::half, 64> xh = esimd::block_load<sycl::half, 64>(
         qkv_in + static_cast<size_t>(tok) * c_stride + c_off, kLoadProps);
     if (kFixedM > 0 || tok >= m - 4) {
@@ -120,14 +121,6 @@ ESIMD_INLINE void gdn_conv1d_silu_chunk(int cid, int m, int channels, int pos0,
     s0 = s1;
     s1 = s2;
     s2 = xh;
-  };
-
-  if constexpr (kFixedM > 0) {
-    (void)m;
-#pragma unroll
-    for (int tok = 0; tok < kFixedM; ++tok) step_tok(tok);
-  } else {
-    for (int tok = 0; tok < m; ++tok) step_tok(tok);
   }
 }
 
