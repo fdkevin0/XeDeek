@@ -9,6 +9,7 @@
 #include <sycl/sycl.hpp>
 
 #include "kernels/esimd_abi_types.hpp"
+#include "kernels/esimd_moe_common.hpp"
 #include "kernels/esimd_quant_primitives.hpp"
 
 namespace xedeek {
@@ -2863,29 +2864,30 @@ sycl::event launch_moe_router_stage1_with_shared_gu_impl(
             for (int kg = kg_begin; kg < kg_end; ++kg) {
               const uint32_t* gw_ptr = shared_gu_qw + gate_w_base + static_cast<size_t>(kg) * 256u;
               const uint32_t* uw_ptr = shared_gu_qw + up_w_base + static_cast<size_t>(kg) * 256u;
-              esimd::simd<float, kTileN> gg0_t0 = 0.0f, gg1_t0 = 0.0f, gg0_t1 = 0.0f, gg1_t1 = 0.0f;
-              esimd::simd<float, kTileN> gu0_t0 = 0.0f, gu1_t0 = 0.0f, gu0_t1 = 0.0f, gu1_t1 = 0.0f;
+              esimd::simd<float, kTileN> gg[2] = {0.0f, 0.0f};
+              esimd::simd<float, kTileN> gu[2] = {0.0f, 0.0f};
               for (int chunk = 0; chunk < 4; ++chunk) {
                 esimd::simd<uint32_t, 64> gw64 =
                     esimd::block_load<uint32_t, 64>(gw_ptr + chunk * 64, kWeightProps);
                 esimd::simd<uint32_t, 64> uw64 =
                     esimd::block_load<uint32_t, 64>(uw_ptr + chunk * 64, kWeightProps);
                 const size_t k_off = static_cast<size_t>(kg) * kGroup + chunk * 32;
-                const esimd::simd<float, 32> x0_f =
-                    esimd::block_load<sycl::half, 32>(x + k_off, kActProps);
-                const esimd::simd<float, 32> x1_f = esimd::block_load<sycl::half, 32>(
-                    x + static_cast<size_t>(hidden) + k_off, kActProps);
-                w4_accum_m2(gw64, x0_f, x1_f, gg0_t0, gg1_t0, gg0_t1, gg1_t1);
-                w4_accum_m2(uw64, x0_f, x1_f, gu0_t0, gu1_t0, gu0_t1, gu1_t1);
+                esimd::simd<float, 32> x_f[2] = {
+                    esimd::block_load<sycl::half, 32>(x + k_off, kActProps),
+                    esimd::block_load<sycl::half, 32>(x + static_cast<size_t>(hidden) + k_off,
+                                                      kActProps),
+                };
+                xedeek::kernels::moe_detail::w4a16_accum_w64_mrows_f32<2>(gw64, x_f, gg);
+                xedeek::kernels::moe_detail::w4a16_accum_w64_mrows_f32<2>(uw64, x_f, gu);
               }
               const esimd::simd<float, kTileN> gs = esimd::block_load<sycl::half, kTileN>(
                   shared_gu_sc + gate_s_base + static_cast<size_t>(kg) * kTileN, kScaleProps);
               const esimd::simd<float, kTileN> us = esimd::block_load<sycl::half, kTileN>(
                   shared_gu_sc + up_s_base + static_cast<size_t>(kg) * kTileN, kScaleProps);
-              g_acc0 += (gg0_t0 + gg1_t0) * gs;
-              g_acc1 += (gg0_t1 + gg1_t1) * gs;
-              u_acc0 += (gu0_t0 + gu1_t0) * us;
-              u_acc1 += (gu0_t1 + gu1_t1) * us;
+              g_acc0 += gg[0] * gs;
+              g_acc1 += gg[1] * gs;
+              u_acc0 += gu[0] * us;
+              u_acc1 += gu[1] * us;
             }
           }
           const uint32_t my_base = static_cast<uint32_t>(s) * kThreadSlmBytes;
