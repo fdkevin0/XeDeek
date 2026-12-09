@@ -235,4 +235,46 @@ SYCL_ESIMD_FUNCTION inline void unpack_q8_k16_to_vnni(esimd::simd<uint32_t, 64> 
   B1 = B1_u32.bit_cast_view<sycl::half>();
 }
 
+// Single-accumulator dual-row W4A16_G128 FP32 magic unpack shared across
+// fused router+shared_gu M=2 and standalone fused gate+up+SiLU M=2 (0-ULP parity).
+SYCL_ESIMD_FUNCTION inline void w4a16_accum_m2_fused(esimd::simd<uint32_t, 64>& w64,
+                                                     const esimd::simd<float, 32>& x0_f,
+                                                     const esimd::simd<float, 32>& x1_f,
+                                                     esimd::simd<float, 16>& a0,
+                                                     esimd::simd<float, 16>& a1) {
+#pragma unroll
+  for (int sub = 0; sub < 4; ++sub) {
+    esimd::simd<uint32_t, 16> p = w64.select<16, 1>(sub * 16);
+    esimd::simd<uint32_t, 16> p_hi = p >> 16;
+
+    esimd::simd<uint32_t, 16> b0 = (p & 0x0000000Fu) | 0x4B000000u;
+    esimd::simd<uint32_t, 16> b4 = (p_hi & 0x0000000Fu) | 0x4B000000u;
+    const esimd::simd<float, 16> f0 = b0.bit_cast_view<float>() - 8388616.0f;
+    const esimd::simd<float, 16> f4 = b4.bit_cast_view<float>() - 8388616.0f;
+    a0 += f0 * static_cast<float>(x0_f[sub * 8 + 0]) + f4 * static_cast<float>(x0_f[sub * 8 + 4]);
+    a1 += f0 * static_cast<float>(x1_f[sub * 8 + 0]) + f4 * static_cast<float>(x1_f[sub * 8 + 4]);
+
+    esimd::simd<uint32_t, 16> b1 = (p & 0x000000F0u) | 0x49000000u;
+    esimd::simd<uint32_t, 16> b5 = (p_hi & 0x000000F0u) | 0x49000000u;
+    const esimd::simd<float, 16> f1 = b1.bit_cast_view<float>() - 524296.0f;
+    const esimd::simd<float, 16> f5 = b5.bit_cast_view<float>() - 524296.0f;
+    a0 += f1 * static_cast<float>(x0_f[sub * 8 + 1]) + f5 * static_cast<float>(x0_f[sub * 8 + 5]);
+    a1 += f1 * static_cast<float>(x1_f[sub * 8 + 1]) + f5 * static_cast<float>(x1_f[sub * 8 + 5]);
+
+    esimd::simd<uint32_t, 16> b2 = (p & 0x00000F00u) | 0x47000000u;
+    esimd::simd<uint32_t, 16> b6 = (p_hi & 0x00000F00u) | 0x47000000u;
+    const esimd::simd<float, 16> f2 = b2.bit_cast_view<float>() - 32776.0f;
+    const esimd::simd<float, 16> f6 = b6.bit_cast_view<float>() - 32776.0f;
+    a0 += f2 * static_cast<float>(x0_f[sub * 8 + 2]) + f6 * static_cast<float>(x0_f[sub * 8 + 6]);
+    a1 += f2 * static_cast<float>(x1_f[sub * 8 + 2]) + f6 * static_cast<float>(x1_f[sub * 8 + 6]);
+
+    esimd::simd<uint32_t, 16> b3 = (p & 0x0000F000u) | 0x45000000u;
+    esimd::simd<uint32_t, 16> b7 = (p_hi & 0x0000F000u) | 0x45000000u;
+    const esimd::simd<float, 16> f3 = b3.bit_cast_view<float>() - 2056.0f;
+    const esimd::simd<float, 16> f7 = b7.bit_cast_view<float>() - 2056.0f;
+    a0 += f3 * static_cast<float>(x0_f[sub * 8 + 3]) + f7 * static_cast<float>(x0_f[sub * 8 + 7]);
+    a1 += f3 * static_cast<float>(x1_f[sub * 8 + 3]) + f7 * static_cast<float>(x1_f[sub * 8 + 7]);
+  }
+}
+
 }  // namespace xedeek::esimd_quant
