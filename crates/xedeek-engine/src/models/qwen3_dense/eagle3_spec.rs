@@ -11,7 +11,6 @@ use crate::policy::{
     AdaptiveKController, ChainLookupIndex, DraftDistribution, PromptLookupIndex,
     CHAIN_DEFAULT_MIN_MATCH_LEN,
 };
-use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_runtime::api::GenerateRequest;
 use xedeek_runtime::sampler::{DraftDist, TokenSampler};
 
@@ -26,8 +25,7 @@ impl DenseLoaded {
     pub(crate) fn load_eagle3(
         &mut self,
         draft_path: &Path,
-        kv_quant: KvQuantMode,
-        l2_cache_mb: usize,
+        opts: &super::Qwen3DenseOptions,
     ) -> Result<Eagle3Drafter, EngineError> {
         let ctx = self.runtime.context().clone();
         let list = self.runtime.compute()?;
@@ -36,9 +34,12 @@ impl DenseLoaded {
             list,
             draft_path,
             &self.cfg,
+            &self.hf_fingerprint,
             self.max_ctx,
-            kv_quant,
-            l2_cache_mb,
+            opts.kv_quant,
+            opts.kv_cache_dir.as_deref(),
+            opts.kv_cache_disk_gb,
+            opts.kv_cache_ttl_hours,
         )
     }
 
@@ -58,7 +59,7 @@ impl DenseLoaded {
 
         let tp0 = Instant::now();
         let (cached_tokens, cached_blocks, restore_ms) =
-            self.restore_eagle_l2(eagle, prompt_ids)?;
+            self.restore_eagle_nvme(eagle, prompt_ids)?;
         let ctx = self.runtime.context().clone();
         let prefill_cap = self.prefill_chunk_m.min(EAGLE_CHUNK_M);
         self.aux.ensure_allocated(
@@ -70,7 +71,11 @@ impl DenseLoaded {
         )?;
 
         let full_blocks = prompt_ids.len().saturating_sub(1) / KV_PAGE_TOKENS;
-        let mut new_b_aux = vec![Vec::new(); full_blocks.saturating_sub(cached_blocks)];
+        let final_b_end = full_blocks
+            .checked_sub(1)
+            .filter(|_| full_blocks > cached_blocks)
+            .map(|b| b * KV_PAGE_TOKENS + (KV_PAGE_TOKENS - 1));
+        let mut final_b_aux = Vec::new();
         let (mut off, mut cur_tok, mut logits_opt) = (cached_tokens, 0i32, None);
         while off < prompt_ids.len() {
             let m = (prompt_ids.len() - off).min(prefill_cap);
@@ -83,14 +88,10 @@ impl DenseLoaded {
                 true,
             )?;
             let aux_addr = self.aux.addr();
-            for b in cached_blocks..full_blocks {
-                let b_end = b * KV_PAGE_TOKENS + (KV_PAGE_TOKENS - 1);
-                if b_end >= off && b_end < off + m {
-                    let list = self.runtime.compute()?;
-                    let src_row = aux_addr + ((b_end - off) * aux_row_bytes) as u64;
-                    new_b_aux[b - cached_blocks] =
-                        eagle.capture_boundary_aux(&self.catalog, list, src_row)?;
-                }
+            if let Some(b_end) = final_b_end.filter(|&e| e >= off && e < off + m) {
+                let list = self.runtime.compute()?;
+                let src_row = aux_addr + ((b_end - off) * aux_row_bytes) as u64;
+                final_b_aux = eagle.capture_boundary_aux(&self.catalog, list, src_row)?;
             }
             let embed_mmap = &self.embed_tokens_f16;
             let list = self.runtime.compute()?;
@@ -121,7 +122,7 @@ impl DenseLoaded {
             }
             off += m;
         }
-        self.save_eagle_l2(eagle, prompt_ids, cached_blocks, full_blocks, &new_b_aux)?;
+        self.save_eagle_nvme(eagle, prompt_ids, cached_blocks, full_blocks, &final_b_aux)?;
         let prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0;
 
         let mut sampler = (!greedy).then(|| TokenSampler::new(req.sampling.clone()));
@@ -494,31 +495,40 @@ impl DenseLoaded {
         })
     }
 
-    fn restore_eagle_l2(
+    fn restore_eagle_nvme(
         &mut self,
         eagle: &mut Eagle3Drafter,
         prompt_ids: &[i32],
     ) -> Result<(usize, usize, f64), EngineError> {
+        let reset = |t: &mut Self, e: &mut Eagle3Drafter| {
+            t.kv.reset();
+            e.reset_kv();
+            Ok((0, 0, 0.0))
+        };
         let t0 = Instant::now();
-        let max_toks = prompt_ids.len().saturating_sub(1);
-        let t_pages = self.kv.match_l2_prefix(prompt_ids, max_toks);
-        let e_pages = eagle.match_l2_prefix(prompt_ids, max_toks);
-        let blocks = t_pages.len().min(e_pages.len());
-        if blocks == 0 {
-            self.kv.reset();
-            eagle.reset_kv();
-            return Ok((0, 0, 0.0));
-        }
+        let Some((cached_tokens, blocks, blob)) =
+            eagle.load_nvme_checkpoint(prompt_ids, self.kv.bytes_per_page())
+        else {
+            return reset(self, eagle);
+        };
+        let t_bytes = blocks * self.kv.bytes_per_page();
+        let e_bytes = blocks * eagle.kv_bytes_per_page();
+        let Some(stage) = self.nvme_stage.as_mut() else {
+            return reset(self, eagle);
+        };
         let list = self.runtime.compute()?;
-        let cached_tokens = self.kv.restore_l2_pages(list, &t_pages[..blocks])?;
+        self.kv
+            .restore_slot_pages_h2d(0, list, stage, cached_tokens, &blob[..t_bytes])?;
         let embed_mmap = &self.embed_tokens_f16;
-        if !eagle.restore_l2_with_boundary(
+        if !eagle.restore_nvme_with_boundary(
             embed_mmap,
             &self.catalog,
             list,
-            &e_pages[..blocks],
-            prompt_ids[cached_tokens],
+            stage,
             cached_tokens,
+            &blob[t_bytes..t_bytes + e_bytes],
+            &blob[t_bytes + e_bytes..],
+            prompt_ids[cached_tokens],
         )? {
             self.kv.reset();
             return Ok((0, 0, 0.0));
@@ -526,23 +536,29 @@ impl DenseLoaded {
         Ok((cached_tokens, blocks, t0.elapsed().as_secs_f64() * 1000.0))
     }
 
-    fn save_eagle_l2(
+    fn save_eagle_nvme(
         &mut self,
         eagle: &mut Eagle3Drafter,
         prompt_ids: &[i32],
         cached_blocks: usize,
         full_blocks: usize,
-        new_b_aux: &[Vec<u8>],
+        final_b_aux: &[u8],
     ) -> Result<(), EngineError> {
-        if full_blocks <= cached_blocks || !self.kv.l2_enabled() {
+        if full_blocks <= cached_blocks {
             return Ok(());
         }
         let prefix = &prompt_ids[..full_blocks * KV_PAGE_TOKENS];
-        let list = self.runtime.compute()?;
-        if eagle.save_l2_with_boundary(list, prefix, cached_blocks, full_blocks, new_b_aux)? {
-            self.kv.save_l2_pages(list, prefix)?;
+        if !eagle.needs_nvme_checkpoint(prefix, final_b_aux) {
+            return Ok(());
         }
-        Ok(())
+        let Some(stage) = self.nvme_stage.as_mut() else {
+            return Ok(());
+        };
+        let list = self.runtime.compute()?;
+        let t_blob = self
+            .kv
+            .capture_slot_pages_d2h(0, list, stage, prefix.len())?;
+        eagle.store_nvme_checkpoint(list, stage, prefix, t_blob, final_b_aux)
     }
 }
 

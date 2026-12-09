@@ -2,7 +2,7 @@
 
 use thiserror::Error;
 
-/// Errors returned by KV window validation, L2 radix indexing, and L3 NVMe persistence.
+/// Errors returned by KV window validation, paged KV planning, and L2 NVMe persistence.
 #[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum KvError {
@@ -17,12 +17,6 @@ pub enum KvError {
         /// Configured sliding window token count.
         window_tokens: usize,
     },
-    /// `RadixPrefixIndex` requires at least one L2 page.
-    #[error("RadixPrefixIndex requires max_l2_pages > 0 (got {0})")]
-    RadixInvalidCapacity(usize),
-    /// Every L2 page in `RadixPrefixIndex` is pinned so no victim can be evicted.
-    #[error("RadixPrefixIndex exhausted: all L2 pages are pinned")]
-    RadixAllPagesPinned,
     /// `NvmePrefixStore` requires a non-empty cache directory path.
     #[error("NvmePrefixStore requires non-empty cache_dir")]
     NvmeEmptyCacheDir,

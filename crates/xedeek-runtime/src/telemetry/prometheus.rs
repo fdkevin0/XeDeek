@@ -226,7 +226,6 @@ impl Collector for XedeekCollector {
             &[
                 ("l1", c.prefix_tier_l1),
                 ("l2", c.prefix_tier_l2),
-                ("l3", c.prefix_tier_l3),
                 ("miss", c.prefix_tier_miss),
             ],
         )?;
@@ -260,9 +259,9 @@ impl Collector for XedeekCollector {
             mgf("ttft_milliseconds", "Most recent TTFT in milliseconds.", g.ttft_ms);
             mgf("spec_accept_ratio", "Most recent speculative acceptance ratio.", g.accept_rate);
             mgf("prefix_cache_hit_ratio", "Cumulative prefix cache hit ratio.", prefix_hit_ratio);
-            c("l3_hits", "Total L3 NVMe prefix cache hits.", c.l3_hits);
-            gi("l3_entries", "Entries in L3 NVMe prefix cache.", c.l3_entries);
-            gi("l3_disk_bytes", "Bytes stored in L3 NVMe prefix cache.", c.l3_disk_bytes);
+            c("l2_hits", "Total L2 NVMe prefix cache hits.", c.l2_hits);
+            gi("l2_entries", "Entries in L2 NVMe prefix cache.", c.l2_entries);
+            gi("l2_disk_bytes", "Bytes stored in L2 NVMe prefix cache.", c.l2_disk_bytes);
             ngf("vram_hit_ratio", "Most recent MoE VRAM hit ratio.", g.vram_hit_rate);
             gf("adaptive_k_rls_slope_ms", "Live AdaptiveK RLS slope in ms/tok.", g.adaptive_k_rls_slope_ms);
             ngf("l3_prefetch_recall_ratio", "Most recent L3 prefetch recall ratio.", g.l3_prefetch_recall);

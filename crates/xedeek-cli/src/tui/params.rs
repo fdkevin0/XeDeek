@@ -47,7 +47,6 @@ pub(super) enum ParamField {
     KvQuant,
     PleQuant,
     VramCapGb,
-    L2CacheMb,
     MaxBatchSize,
     MoeTopP,
     MoeMinK,
@@ -84,7 +83,6 @@ impl ParamField {
             Self::KvQuant => ("kv_quant", "auto | q8 | q4"),
             Self::PleQuant => ("ple_quant", "auto | bf16 | q8 | w4"),
             Self::VramCapGb => ("vram_cap_gb", "float >= 0.0 (0 = auto) or empty"),
-            Self::L2CacheMb => ("l2_cache_mb", "integer >= 0 or empty (default)"),
             Self::MaxBatchSize => ("max_batch_size", "1..=8 or empty (default)"),
             Self::MoeTopP => ("moe_top_p", "float in (0.0, 1.0] or empty"),
             Self::MoeMinK => ("moe_min_k", "integer >= 1 or empty"),
@@ -127,7 +125,6 @@ pub(super) fn visible_param_fields(family: Option<ModelFamily>) -> Vec<ParamFiel
                 (ParamField::KvQuant, c.supports_kv_quant),
                 (ParamField::PleQuant, c.supports_ple_quant),
                 (ParamField::VramCapGb, true),
-                (ParamField::L2CacheMb, c.supports_l2_cache),
                 (ParamField::MaxBatchSize, c.max_batch_size > 1),
                 (ParamField::MoeTopP, c.supports_moe_pruning),
                 (ParamField::MoeMinK, c.supports_moe_pruning),
@@ -137,7 +134,6 @@ pub(super) fn visible_param_fields(family: Option<ModelFamily>) -> Vec<ParamFiel
             (ParamField::KvQuant, true),
             (ParamField::PleQuant, true),
             (ParamField::VramCapGb, true),
-            (ParamField::L2CacheMb, true),
             (ParamField::MaxBatchSize, true),
             (ParamField::MoeTopP, true),
             (ParamField::MoeMinK, true),
@@ -161,7 +157,6 @@ pub(super) fn is_engine_field_dirty(
         ParamField::KvQuant => saved.kv_quant != edit.kv_quant,
         ParamField::PleQuant => saved.ple_quant != edit.ple_quant,
         ParamField::VramCapGb => saved.vram_cap_gb != edit.vram_cap_gb,
-        ParamField::L2CacheMb => saved.l2_cache_mb != edit.l2_cache_mb,
         ParamField::MaxBatchSize => saved.max_batch_size != edit.max_batch_size,
         ParamField::MoeTopP => saved.moe_top_p != edit.moe_top_p,
         ParamField::MoeMinK => saved.moe_min_k != edit.moe_min_k,
@@ -206,7 +201,6 @@ pub(super) fn format_param_display(
                 ParamField::VramCapGb => spec
                     .vram_cap_gb
                     .map_or_else(|| "auto".to_owned(), |v| format!("{v:.2}")),
-                ParamField::L2CacheMb => opt_display(spec.l2_cache_mb, "auto"),
                 ParamField::MaxBatchSize => opt_display(spec.max_batch_size, "auto"),
                 ParamField::MoeTopP => spec
                     .moe_top_p
@@ -298,10 +292,6 @@ pub(super) fn step_param_value(
                 ParamField::VramCapGb => {
                     let next = step_f64(spec.vram_cap_gb.unwrap_or(0.0), 0.25 * sign, 0.0, 64.0);
                     spec.vram_cap_gb = (next > 0.0).then_some(next);
-                }
-                ParamField::L2CacheMb => {
-                    spec.l2_cache_mb =
-                        step_discrete_opt(spec.l2_cache_mb, &[0, 512, 1024, 2048, 4096, 8192], dir);
                 }
                 ParamField::MaxBatchSize => {
                     let cur = spec.max_batch_size.unwrap_or(1) as isize;
@@ -450,9 +440,6 @@ pub(super) fn apply_param_text(
                         )?)
                     };
                 }
-                ParamField::L2CacheMb => {
-                    spec.l2_cache_mb = parse_opt_usize_bounded(t, 0, usize::MAX, "")?;
-                }
                 ParamField::MaxBatchSize => {
                     spec.max_batch_size =
                         parse_opt_usize_bounded(t, 1, 8, "max_batch_size must be in 1..=8")?;
@@ -559,7 +546,6 @@ mod tests {
         assert!(hybrid.contains(&ParamField::MoeMinK));
 
         let inkling = visible_param_fields(Some(ModelFamily::InklingLoopedMoe));
-        assert!(!inkling.contains(&ParamField::L2CacheMb));
         assert!(!inkling.contains(&ParamField::MaxBatchSize));
         assert!(inkling.contains(&ParamField::MoeTopP));
     }

@@ -15,6 +15,7 @@ use crate::kv::paged::PagedKvConfig;
 use crate::lm_head::LinearWeight;
 use crate::models::hybrid_moe_exec::HotExpertSlices;
 use crate::models::loader::QkvWeight;
+use crate::models::nvme_cache::{DEFAULT_NVME_CACHE_DISK_GB, DEFAULT_NVME_CACHE_TTL_HOURS};
 use crate::EngineError;
 
 const WORKSPACE_BUDGET_MARGIN_BYTES: usize = 64 * 1024 * 1024;
@@ -48,10 +49,12 @@ pub struct HybridMoeOptions {
     pub moe_top_p: f32,
     /// Minimum active experts retained when dynamic `moe_top_p < 1.0`.
     pub moe_min_k: usize,
-    /// Host RAM L2 radix prefix cache budget in MiB (`0` disables L2).
-    pub l2_cache_mb: usize,
-    /// Optional cache directory for persisting learned `hot_order_*.bin` rankings.
+    /// Optional cache directory for L2 NVMe prefix cache & learned `hot_order_*.bin` rankings.
     pub kv_cache_dir: Option<PathBuf>,
+    /// Maximum L2 NVMe SSD prefix cache disk usage in GiB.
+    pub kv_cache_disk_gb: f64,
+    /// Sliding TTL in hours for L2 NVMe prefix cache entries (`<= 0.0` disables expiry).
+    pub kv_cache_ttl_hours: f64,
     /// Maximum concurrent active sequence slots (`1` = single-stream; `2..=8` = continuous batching).
     pub max_batch_size: usize,
 }
@@ -71,8 +74,9 @@ impl Default for HybridMoeOptions {
             enable_eplb: true,
             moe_top_p: 1.0,
             moe_min_k: 0,
-            l2_cache_mb: 512,
             kv_cache_dir: None,
+            kv_cache_disk_gb: DEFAULT_NVME_CACHE_DISK_GB,
+            kv_cache_ttl_hours: DEFAULT_NVME_CACHE_TTL_HOURS,
             max_batch_size: 1,
         }
     }
@@ -174,7 +178,7 @@ pub(crate) fn resolve_vram_budget(
         + (2 * hidden + 2 * (cfg.head_dim as usize)) * 4;
     let max_slots = opts.max_batch_size.clamp(1, MAX_HYBRID_MOE_BATCH_SIZE);
     let (per_slot_pages, pd, ps) =
-        PagedKvConfig::from_qwen3_config(cfg, max_ctx, opts.kv_quant, 0)?.validate()?;
+        PagedKvConfig::from_qwen3_config(cfg, max_ctx, opts.kv_quant)?.validate()?;
     let min_shared_pages = per_slot_pages;
     let max_shared_pages = per_slot_pages.saturating_mul(max_slots);
     let page_bytes = n_layers * 2 * (pd + ps);

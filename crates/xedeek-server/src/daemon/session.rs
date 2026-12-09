@@ -520,7 +520,7 @@ pub(crate) struct EncodedPrompt {
     pub(crate) effective_eos_id: i32,
     pub(crate) effective_stop_token_ids: Vec<i32>,
     pub(crate) cache_key_hash: Option<u32>,
-    pub(crate) allow_l3_spill: bool,
+    pub(crate) allow_nvme_spill: bool,
     pub(crate) lcp: LcpResult,
     pub(crate) model_name: String,
     pub(crate) session_log_enabled: bool,
@@ -905,7 +905,7 @@ impl ChatContext {
             turn_prefix_len,
             explicit_breakpoints,
             has_cache_key: cache_key_hash.is_some(),
-            allow_l3_spill: req.allow_l3_spill,
+            allow_nvme_spill: req.allow_nvme_spill,
         };
         let lcp = self.session.record_prompt_lcp(&prompt_ids, sys_tokens);
         Ok(EncodedChatPrompt {
@@ -917,7 +917,7 @@ impl ChatContext {
                 effective_eos_id,
                 effective_stop_token_ids,
                 cache_key_hash,
-                allow_l3_spill: req.allow_l3_spill,
+                allow_nvme_spill: req.allow_nvme_spill,
                 lcp,
                 model_name: self.session.model_id.clone(),
                 session_log_enabled: self.session_logger.enabled(),
@@ -951,7 +951,7 @@ impl ChatContext {
         let cache_key_hash = hash_cache_key(req.prompt_cache_key.as_deref());
         let cache_plan = PromptCachePlan {
             has_cache_key: cache_key_hash.is_some(),
-            allow_l3_spill: req.allow_l3_spill,
+            allow_nvme_spill: req.allow_nvme_spill,
             ..PromptCachePlan::default()
         };
         let lcp = self.session.record_prompt_lcp(&prompt_ids, 0);
@@ -963,7 +963,7 @@ impl ChatContext {
             effective_eos_id,
             effective_stop_token_ids,
             cache_key_hash,
-            allow_l3_spill: req.allow_l3_spill,
+            allow_nvme_spill: req.allow_nvme_spill,
             lcp,
             model_name: self.session.model_id.clone(),
             session_log_enabled: self.session_logger.enabled(),

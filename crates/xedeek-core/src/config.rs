@@ -56,8 +56,6 @@ pub struct ModelFamilyCapabilities {
     pub supports_kv_quant: bool,
     /// Whether the engine supports configurable VRAM headroom (`vram_headroom_mb`).
     pub supports_vram_headroom: bool,
-    /// Whether the engine supports host L2 KV prefix caching (`l2_cache_mb`).
-    pub supports_l2_cache: bool,
     /// Whether the engine supports dynamic MoE router pruning (`moe_top_p`, `moe_min_k`).
     pub supports_moe_pruning: bool,
     /// Maximum continuous-batching concurrency supported by this family.
@@ -106,27 +104,26 @@ impl ModelFamily {
     #[must_use]
     pub const fn capabilities(self) -> ModelFamilyCapabilities {
         const fn caps(
-            [ple, kv, headroom, l2, prune]: [bool; 5],
+            [ple, kv, headroom, prune]: [bool; 4],
             max_batch_size: usize,
         ) -> ModelFamilyCapabilities {
             ModelFamilyCapabilities {
                 supports_ple_quant: ple,
                 supports_kv_quant: kv,
                 supports_vram_headroom: headroom,
-                supports_l2_cache: l2,
                 supports_moe_pruning: prune,
                 max_batch_size,
             }
         }
-        // Columns: [ple_quant, kv_quant, vram_headroom, l2_cache, moe_pruning]
+        // Columns: [ple_quant, kv_quant, vram_headroom, moe_pruning]
         match self {
-            Self::FlashNextMoe => caps([true, false, false, true, false], 8),
-            Self::Qwen38Dense => caps([false, false, false, true, false], 4),
-            Self::InklingLoopedMoe => caps([false, false, false, false, true], 1),
-            Self::Qwen3Dense => caps([false, true, false, true, false], 8),
-            Self::HybridMoe => caps([false, true, true, true, true], 8),
-            Self::MlaMoe => caps([false, false, true, true, false], 1),
-            Self::Eagle3Draft | Self::GptOssMoe => caps([false; 5], 1),
+            Self::FlashNextMoe => caps([true, false, false, false], 8),
+            Self::Qwen38Dense => caps([false, false, false, false], 4),
+            Self::InklingLoopedMoe => caps([false, false, false, true], 1),
+            Self::Qwen3Dense => caps([false, true, false, false], 8),
+            Self::HybridMoe => caps([false, true, true, true], 8),
+            Self::MlaMoe => caps([false, false, true, false], 1),
+            Self::Eagle3Draft | Self::GptOssMoe => caps([false; 4], 1),
         }
     }
 

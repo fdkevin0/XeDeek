@@ -1,4 +1,4 @@
-//! Quarantined 4 KiB-aligned `O_DIRECT` + `io_uring` batched block reader & writer for L3 NVMe
+//! Quarantined 4 KiB-aligned `O_DIRECT` + `io_uring` batched block reader & writer for L2 NVMe
 //! KV block pools.
 
 use std::fs::{self, File};

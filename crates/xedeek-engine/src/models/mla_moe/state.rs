@@ -1,4 +1,4 @@
-//! Device weights, workspace buffers, compressed KV L2 snapshot, and state for [`super::MlaMoeTarget`].
+//! Device weights, workspace buffers, and state for [`super::MlaMoeTarget`].
 
 use std::path::PathBuf;
 
@@ -9,7 +9,9 @@ use crate::causal_target::DevSlice;
 use crate::flash_next::prep::budget::DEFAULT_VRAM_HEADROOM_BYTES;
 use crate::lm_head::{LinearWeight, LmHeadDevice};
 use crate::models::hybrid_moe_exec::{HotExpertSlices, HybridMoeExec, MoeDeviceScratch};
-use crate::models::l2_cache::{L2Snapshot, RadixSnapshotCache};
+use crate::models::nvme_cache::{
+    NvmeStateCache, DEFAULT_NVME_CACHE_DISK_GB, DEFAULT_NVME_CACHE_TTL_HOURS,
+};
 
 /// Compressed MLA KV latent rank (`512`).
 pub const MLA_KV_LORA_RANK: usize = 512;
@@ -41,8 +43,12 @@ pub struct MlaLoadOptions {
     pub vram_headroom_bytes: usize,
     /// Enable async BCS TinyLFU hot/cold expert promotion during decode.
     pub enable_eplb: bool,
-    /// Host RAM L2 compressed-KV prefix cache budget in MiB (`0` disables L2).
-    pub l2_cache_mb: usize,
+    /// Optional L2 NVMe SSD persistent prefix cache directory (`None` disables L2 NVMe).
+    pub kv_cache_dir: Option<PathBuf>,
+    /// Maximum L2 NVMe SSD prefix cache disk usage in GiB.
+    pub kv_cache_disk_gb: f64,
+    /// Sliding TTL in hours for L2 NVMe prefix cache entries (`<= 0.0` disables expiry).
+    pub kv_cache_ttl_hours: f64,
 }
 
 impl Default for MlaLoadOptions {
@@ -56,7 +62,9 @@ impl Default for MlaLoadOptions {
             vram_cap_bytes: None,
             vram_headroom_bytes: DEFAULT_VRAM_HEADROOM_BYTES,
             enable_eplb: true,
-            l2_cache_mb: 1024,
+            kv_cache_dir: None,
+            kv_cache_disk_gb: DEFAULT_NVME_CACHE_DISK_GB,
+            kv_cache_ttl_hours: DEFAULT_NVME_CACHE_TTL_HOURS,
         }
     }
 }
@@ -117,42 +125,8 @@ pub(crate) struct MlaWorkspace {
     pub(crate) d_rope_cos: DeviceBuffer,
     pub(crate) d_rope_sin: DeviceBuffer,
     pub(crate) h_embed_stage: PinnedHostBuffer,
-    pub(crate) h_l2_stage: PinnedHostBuffer,
+    pub(crate) h_nvme_stage: PinnedHostBuffer,
 }
-
-/// Host-RAM snapshot of compressed MLA KV (`672 B/tok/layer`) at an exact prefix boundary.
-#[derive(Debug, Clone)]
-pub(crate) struct MlaL2Snapshot {
-    pub(crate) tokens: Vec<i32>,
-    pub(crate) c_kv_i8: Vec<u8>,
-    pub(crate) c_kv_sc: Vec<u8>,
-    pub(crate) k_pe_f16: Vec<u8>,
-    pub(crate) exact_next_token: Option<i32>,
-    pub(crate) lru_tick: u64,
-}
-
-impl L2Snapshot for MlaL2Snapshot {
-    fn tokens(&self) -> &[i32] {
-        &self.tokens
-    }
-    fn byte_size(&self) -> usize {
-        self.c_kv_i8.len() + self.c_kv_sc.len() + self.k_pe_f16.len() + self.tokens.len() * 4
-    }
-    fn exact_next_token(&self) -> Option<i32> {
-        self.exact_next_token
-    }
-    fn set_exact_next_token(&mut self, tok: Option<i32>) {
-        self.exact_next_token = tok;
-    }
-    fn lru_tick(&self) -> u64 {
-        self.lru_tick
-    }
-    fn set_lru_tick(&mut self, tick: u64) {
-        self.lru_tick = tick;
-    }
-}
-
-pub(crate) type MlaL2Cache = RadixSnapshotCache<MlaL2Snapshot>;
 
 /// End-to-end Safe Rust execution state for Unified MLA Sparse MoE models
 /// (`GLM-4.7-Flash` `glm4_moe_lite`, `DeepSeek-V3 / R1` `deepseek_v3`).
@@ -176,5 +150,5 @@ pub(crate) struct MlaMoeState {
     pub(crate) moe_exec: HybridMoeExec,
     pub(crate) ws: MlaWorkspace,
     pub(crate) cached_tokens: Vec<i32>,
-    pub(crate) l2_cache: MlaL2Cache,
+    pub(crate) nvme_cache: NvmeStateCache,
 }

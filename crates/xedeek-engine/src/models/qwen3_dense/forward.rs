@@ -10,8 +10,8 @@ use crate::models::causal::{
     commit_paged_verify, dispatch_paged_gqa_128, finalize_last_token_lm_head,
     finalize_verify_topk64, run_prefill_chunks, validate_batch_decode, PagedAttnSlots,
 };
-use crate::models::l2_cache::restore_paged_kv_l2_slot;
 use crate::models::loader::stage_embed_to_dev;
+use crate::models::nvme_cache::{restore_paged_kv_nvme_slot, save_paged_kv_nvme_slot};
 use crate::qwen3_dense::loader::DenseLoaded;
 use crate::EngineError;
 
@@ -371,7 +371,15 @@ impl DenseLoaded {
         max_restore_tokens: usize,
     ) -> Result<PrefixRestore, EngineError> {
         let list = self.runtime.compute()?;
-        restore_paged_kv_l2_slot(&mut self.kv, list, slot, prompt_ids, max_restore_tokens)
+        restore_paged_kv_nvme_slot(
+            &self.nvme_cache,
+            &mut self.kv,
+            &mut self.nvme_stage,
+            list,
+            slot,
+            prompt_ids,
+            max_restore_tokens,
+        )
     }
 
     pub(crate) fn save_prefix_checkpoint_slot(
@@ -380,8 +388,14 @@ impl DenseLoaded {
         tokens: &[i32],
     ) -> Result<(), EngineError> {
         let list = self.runtime.compute()?;
-        self.kv.save_l2_pages_slot(slot, list, tokens)?;
-        Ok(())
+        save_paged_kv_nvme_slot(
+            &self.nvme_cache,
+            &self.kv,
+            &mut self.nvme_stage,
+            list,
+            slot,
+            tokens,
+        )
     }
 
     pub(crate) fn commit_verify(&mut self, n_valid: usize) -> Result<(), EngineError> {

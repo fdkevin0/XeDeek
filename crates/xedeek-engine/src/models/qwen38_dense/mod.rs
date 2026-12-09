@@ -130,15 +130,15 @@ impl CausalTarget for Qwen38DenseTarget {
         max_restore_tokens: usize,
         need_logits: bool,
     ) -> Result<PrefixRestore, EngineError> {
-        self.try_restore_l2_slot(0, prompt_ids, max_restore_tokens, need_logits)
+        self.try_restore_nvme_slot(0, prompt_ids, max_restore_tokens, need_logits)
     }
 
     fn save_prefix_checkpoint(&mut self, tokens: &[i32]) -> Result<(), EngineError> {
-        self.save_l2_slot(0, tokens)
+        self.save_nvme_slot(0, tokens)
     }
 
     fn clear_prefix_cache(&mut self) {
-        self.l2_cache.clear();
+        self.nvme_cache.flush();
     }
 
     fn try_restore_prefix_slot(
@@ -148,7 +148,7 @@ impl CausalTarget for Qwen38DenseTarget {
         max_restore_tokens: usize,
         need_logits: bool,
     ) -> Result<PrefixRestore, EngineError> {
-        self.try_restore_l2_slot(slot, prompt_ids, max_restore_tokens, need_logits)
+        self.try_restore_nvme_slot(slot, prompt_ids, max_restore_tokens, need_logits)
     }
 
     fn save_prefix_checkpoint_slot(
@@ -156,7 +156,7 @@ impl CausalTarget for Qwen38DenseTarget {
         slot: usize,
         tokens: &[i32],
     ) -> Result<(), EngineError> {
-        self.save_l2_slot(slot, tokens)
+        self.save_nvme_slot(slot, tokens)
     }
 
     fn prefill_chunk_slot(

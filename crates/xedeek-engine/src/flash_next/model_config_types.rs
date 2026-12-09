@@ -93,13 +93,11 @@ pub struct FlashNextLoadOptions {
     pub pcie_miss_cap: usize,
     /// Extra VRAM headroom subtracted from the effective budget cap (e.g. for DFlash2 drafter).
     pub vram_extra_reserve_bytes: u64,
-    /// Host RAM L2 radix prefix cache budget in MiB (`0` disables L2).
-    pub l2_cache_mb: usize,
-    /// Optional L3 NVMe SSD persistent prefix cache directory (`None` disables L3).
+    /// Optional L2 NVMe SSD persistent prefix cache directory (`None` disables L2 NVMe).
     pub kv_cache_dir: Option<PathBuf>,
-    /// Maximum L3 NVMe SSD prefix cache disk usage in GiB.
+    /// Maximum L2 NVMe SSD prefix cache disk usage in GiB.
     pub kv_cache_disk_gb: f64,
-    /// Sliding TTL in hours for L3 NVMe prefix cache entries (`<= 0.0` disables expiry).
+    /// Sliding TTL in hours for L2 NVMe prefix cache entries (`<= 0.0` disables expiry).
     pub kv_cache_ttl_hours: f64,
     /// Maximum concurrent continuous-batching slots (`1..=8`, default `1` = zero extra VRAM).
     pub max_batch_size: usize,
@@ -129,7 +127,6 @@ impl Default for FlashNextLoadOptions {
             prefill_chunk_m: PREFILL_CHUNK_M,
             pcie_miss_cap: MAX_PCIE_MISSES,
             vram_extra_reserve_bytes: 0,
-            l2_cache_mb: 512,
             kv_cache_dir: None,
             kv_cache_disk_gb: 32.0,
             kv_cache_ttl_hours: 72.0,

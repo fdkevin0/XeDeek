@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "lowercase")]
 pub enum CacheMode {
     /// Generate uniquely salted prompts per sweep point and repetition to prevent
-    /// accidental L1/L2/L3 prefix-cache contamination (default, `llama-bench` parity).
+    /// accidental L1/L2 prefix-cache contamination (default, `llama-bench` parity).
     #[default]
     Cold,
     /// Reuse the identical prompt across warmup and measured repetitions within each

@@ -15,6 +15,6 @@ pub use config::{
 };
 pub use tinylfu::ExpertResidencyTracker;
 pub use waterfill::{
-    compute_auto_l2_prefix_cache_bytes, compute_greedy_waterfill_caps, compute_l3_prefetch_experts,
-    compute_mem_derived_floors, compute_nonuniform_layer_caps, parse_sysfs_cache_size_bytes,
+    compute_greedy_waterfill_caps, compute_l3_prefetch_experts, compute_mem_derived_floors,
+    compute_nonuniform_layer_caps, parse_sysfs_cache_size_bytes,
 };

@@ -14,11 +14,11 @@ use crate::models::causal::{
     commit_paged_verify, finalize_last_token_lm_head, finalize_verify_topk64, run_prefill_chunks,
     validate_batch_decode,
 };
-use crate::models::l2_cache::{copy_dev_to_host_chunked, copy_host_to_dev_chunked};
 use crate::models::loader::stage_embed_to_dev;
+use crate::models::nvme_cache::{copy_dev_to_host_chunked, copy_host_to_dev_chunked};
 use crate::EngineError;
 
-use super::loader::{GdnSpecRollback, Q38LayerWeights, Qwen38DenseTarget, Qwen38L2Snapshot};
+use super::loader::{GdnSpecRollback, Q38LayerWeights, Qwen38DenseTarget};
 
 #[derive(Clone, Copy)]
 enum Q38ExecMode<'a> {
@@ -109,53 +109,71 @@ impl Qwen38DenseTarget {
         list.synchronize().map_err(EngineError::from)
     }
 
-    pub(crate) fn try_restore_l2_slot(
+    pub(crate) fn try_restore_nvme_slot(
         &mut self,
         slot: usize,
         prompt_ids: &[i32],
         max_restore_tokens: usize,
         need_logits: bool,
     ) -> Result<PrefixRestore, EngineError> {
-        if !self.l2_cache.enabled() || slot >= self.d_gdn_conv_states.len() {
+        if !self.nvme_cache.enabled() || slot >= self.d_gdn_conv_states.len() {
             return Ok(PrefixRestore::default());
         }
-        let t0 = Instant::now();
-        let Some(snap) = self
-            .l2_cache
-            .match_longest(prompt_ids, max_restore_tokens, need_logits)
+        let Some(meta) = self
+            .nvme_cache
+            .find_longest(prompt_ids, max_restore_tokens, need_logits)
         else {
             return Ok(PrefixRestore::default());
         };
-        if !self.kv.can_fit_tokens_slot(slot, snap.tokens.len()) {
+        let n_tok = meta.token_count as usize;
+        if !self.kv.can_fit_tokens_slot(slot, n_tok) {
             return Ok(PrefixRestore::default());
         }
-        let Some(stage) = self.l2_stage.as_mut() else {
+        let kv_len = n_tok.div_ceil(KV_PAGE_TOKENS) * self.kv.bytes_per_page();
+        let conv_len = self.d_gdn_conv_states[slot].len();
+        let rec_len = self.d_gdn_rec_states[slot].len();
+        let t0 = Instant::now();
+        let Some(blob) = self
+            .nvme_cache
+            .load_bytes(&meta, kv_len + conv_len + rec_len)
+        else {
+            return Ok(PrefixRestore::default());
+        };
+        let Some(stage) = self.nvme_stage.as_mut() else {
             return Ok(PrefixRestore::default());
         };
         let list = self.runtime.compute()?;
         self.kv
-            .restore_slot_pages_h2d(slot, list, stage, snap.tokens.len(), &snap.kv_pages)?;
+            .restore_slot_pages_h2d(slot, list, stage, n_tok, &blob[..kv_len])?;
         copy_host_to_dev_chunked(
             list,
             &mut self.d_gdn_conv_states[slot],
             stage,
-            &snap.gdn_conv,
+            &blob[kv_len..kv_len + conv_len],
         )?;
-        copy_host_to_dev_chunked(list, &mut self.d_gdn_rec_states[slot], stage, &snap.gdn_rec)?;
-        self.last_slot_argmax[slot] = snap.exact_next_token.map(|tok| (snap.tokens.len(), tok));
-        let exact_next_token = (snap.tokens.len() == prompt_ids.len())
-            .then_some(snap.exact_next_token)
-            .flatten();
+        copy_host_to_dev_chunked(
+            list,
+            &mut self.d_gdn_rec_states[slot],
+            stage,
+            &blob[kv_len + conv_len..],
+        )?;
+        let exact_tok = meta.has_next_token.then_some(meta.next_token);
+        self.last_slot_argmax[slot] = exact_tok.map(|tok| (n_tok, tok));
+        let exact_next_token = (n_tok == prompt_ids.len()).then_some(exact_tok).flatten();
         Ok(PrefixRestore {
             cache_tier: 2,
-            cached_tokens: snap.tokens.len(),
+            cached_tokens: n_tok,
             restore_ms: t0.elapsed().as_secs_f64() * 1000.0,
             exact_next_token,
         })
     }
 
-    pub(crate) fn save_l2_slot(&mut self, slot: usize, tokens: &[i32]) -> Result<(), EngineError> {
-        if !self.l2_cache.enabled()
+    pub(crate) fn save_nvme_slot(
+        &mut self,
+        slot: usize,
+        tokens: &[i32],
+    ) -> Result<(), EngineError> {
+        if !self.nvme_cache.enabled()
             || slot >= self.d_gdn_conv_states.len()
             || tokens.len() < MIN_EXACT_PREFIX_LEN
             || tokens.len() > self.max_ctx
@@ -165,37 +183,25 @@ impl Qwen38DenseTarget {
         let exact_next_token = self.last_slot_argmax[slot]
             .filter(|&(len, _)| len == tokens.len())
             .map(|(_, tok)| tok);
-        if self.l2_cache.touch_if_exact(tokens, exact_next_token) {
-            return Ok(());
-        }
-        let est_bytes = tokens.len().div_ceil(KV_PAGE_TOKENS) * self.kv.bytes_per_page()
-            + self.d_gdn_conv_states[slot].len()
-            + self.d_gdn_rec_states[slot].len()
-            + tokens.len() * 4;
-        if est_bytes > self.l2_cache.max_bytes()
-            || self
-                .l2_cache
-                .should_skip_for_nearby_prefix(tokens, est_bytes)
+        if self
+            .nvme_cache
+            .has_exact(tokens, exact_next_token.is_some())
         {
             return Ok(());
         }
-        let Some(stage) = self.l2_stage.as_mut() else {
+        let Some(stage) = self.nvme_stage.as_mut() else {
             return Ok(());
         };
         let list = self.runtime.compute()?;
-        let kv_pages = self
+        let mut blob = self
             .kv
             .capture_slot_pages_d2h(slot, list, stage, tokens.len())?;
         let gdn_conv = copy_dev_to_host_chunked(list, &self.d_gdn_conv_states[slot], stage)?;
         let gdn_rec = copy_dev_to_host_chunked(list, &self.d_gdn_rec_states[slot], stage)?;
-        let _ = self.l2_cache.insert(Qwen38L2Snapshot {
-            tokens: tokens.to_vec(),
-            kv_pages,
-            gdn_conv,
-            gdn_rec,
-            exact_next_token,
-            lru_tick: 0,
-        });
+        blob.reserve(gdn_conv.len() + gdn_rec.len());
+        blob.extend_from_slice(&gdn_conv);
+        blob.extend_from_slice(&gdn_rec);
+        self.nvme_cache.store_bytes(tokens, blob, exact_next_token);
         Ok(())
     }
 

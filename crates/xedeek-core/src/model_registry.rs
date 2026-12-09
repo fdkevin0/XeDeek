@@ -56,8 +56,9 @@ pub struct ModelSpec {
     /// Optional toggle disabling prompt-lookup speculation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_prompt_lookup: Option<bool>,
-    /// Optional L2 host KV cache budget in MiB.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Deprecated no-op legacy field (ignored in 2-tier L1 VRAM + L2 NVMe mode; stripped on save).
+    #[serde(default, skip_serializing)]
+    #[schemars(extend("deprecated" = true))]
     pub l2_cache_mb: Option<usize>,
     /// Optional per-model maximum continuous-batching concurrency.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -343,7 +344,7 @@ mod tests {
             draft_conf: Some(0.65),
             lookup_chain: Some(true),
             no_prompt_lookup: Some(false),
-            l2_cache_mb: Some(2048),
+            l2_cache_mb: None,
             max_batch_size: Some(4),
             vram_cap_gb: Some(15.2),
             vram_headroom_mb: Some(512),
@@ -370,6 +371,19 @@ mod tests {
         assert_eq!(loaded.get("qwen3.8-flash-next"), Some(&qwen));
         let ids: Vec<&str> = loaded.model_ids().collect();
         assert_eq!(ids, vec!["inkling-2-mini", "qwen3.8-flash-next"]);
+
+        // Legacy models.json files containing `l2_cache_mb` load cleanly and strip the field on save.
+        let legacy_path = dir.path().join("legacy_models.json");
+        std::fs::write(
+            &legacy_path,
+            r#"{"m":{"model":"m-dir","l2_cache_mb":4096}}"#,
+        )
+        .unwrap();
+        let legacy = ModelRegistry::load(&legacy_path).unwrap();
+        assert_eq!(legacy.get("m").and_then(|s| s.l2_cache_mb), Some(4096));
+        legacy.save(&legacy_path).unwrap();
+        let saved = std::fs::read_to_string(&legacy_path).unwrap();
+        assert!(!saved.contains("l2_cache_mb"));
     }
 
     #[test]

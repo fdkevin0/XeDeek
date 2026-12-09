@@ -212,7 +212,7 @@ pub struct CompletedRequestRecord {
     pub decode_vram_hit_rate: f64,
     /// Prefill-phase MoE VRAM hit rate (`< 0.0` means N/A).
     pub prefill_vram_hit_rate: f64,
-    /// Prefix cache hit tier (`-1`=unset, `0`=miss, `1`=l1, `2`=l2, `3`=l3).
+    /// Prefix cache hit tier (`-1`=unset, `0`=miss, `1`=l1 VRAM, `2`=l2 NVMe).
     pub cache_tier: i32,
     /// Prefix KV restore latency in milliseconds.
     pub prefix_restore_ms: f64,
@@ -320,14 +320,13 @@ pub fn compute_submit_gap_ms(
     (dec - accounted).max(0.0)
 }
 
-/// Maps a numeric prefix-cache tier code (`0..=3`) to its label (`"miss"`, `"l1"`, `"l2"`, `"l3"`).
+/// Maps a numeric prefix-cache tier code (`0..=2`) to its label (`"miss"`, `"l1"`, `"l2"`).
 #[must_use]
 pub const fn cache_tier_name(tier: i32) -> &'static str {
     match tier {
         0 => "miss",
         1 => "l1",
         2 => "l2",
-        3 => "l3",
         _ => "",
     }
 }

@@ -3,27 +3,23 @@
     "model": "qwen4-35b-a3b-w3guw4dn-autoround",
     "max_ctx": 32768,
     "draft_k": 1,
-    "l2_cache_mb": 4096,
     "max_batch_size": 4
   },
   "qwen3.8-flash-next": {
     "model": "qwen3.8-flash-next-w4a16-autoround",
     "max_ctx": 16384,
-    "draft_k": 1,
-    "l2_cache_mb": 2048
+    "draft_k": 1
   },
   "qwen3-30b-a3b": {
     "model": "qwen3-30b-a3b-instruct-2507-int4-autoround",
     "max_ctx": 16384,
     "kv_quant": "q8",
-    "l2_cache_mb": 2048,
     "max_batch_size": 4
   },
   "qwen3.5-27b": {
     "model": "qwen3.5-27b-int4-autoround",
     "draft_model": "qwen3.5-27b-dflash",
     "max_ctx": 16384,
-    "l2_cache_mb": 2048,
     "max_batch_size": 2
   },
   "qwen3-8b": {
@@ -31,7 +27,6 @@
     "draft_model": "qwen3-8b-dflash-b16",
     "max_ctx": 16384,
     "kv_quant": "q8",
-    "l2_cache_mb": 2048,
     "max_batch_size": 8
   },
   "inkling-2-mini": {

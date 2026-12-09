@@ -21,6 +21,9 @@ use crate::models::loader::{
     load_embed_and_lm_head, opt_slice, reserve_if, upload_rope_tables_buf, ArenaUploader,
     DenseMlpAlloc, DenseMlpWeights, LinearAlloc, QkvWeight,
 };
+use crate::models::nvme_cache::{
+    NvmeStateCache, DEFAULT_NVME_CACHE_DISK_GB, DEFAULT_NVME_CACHE_TTL_HOURS, NVME_STAGE_CAP_BYTES,
+};
 use crate::EngineError;
 
 const DENSE_HD: usize = 128;
@@ -36,8 +39,12 @@ pub struct Qwen3DenseOptions {
     pub prefill_chunk_m: usize,
     /// KV cache quantization format (`Q8_0` or `Q4_0`).
     pub kv_quant: KvQuantMode,
-    /// Host RAM L2 radix prefix cache budget in MiB (`0` disables L2).
-    pub l2_cache_mb: usize,
+    /// Optional L2 NVMe SSD persistent prefix cache directory (`None` disables L2 NVMe).
+    pub kv_cache_dir: Option<PathBuf>,
+    /// Maximum L2 NVMe SSD prefix cache disk usage in GiB.
+    pub kv_cache_disk_gb: f64,
+    /// Sliding TTL in hours for L2 NVMe prefix cache entries (`<= 0.0` disables expiry).
+    pub kv_cache_ttl_hours: f64,
     /// Maximum concurrent active sequence slots (`1` = single-stream; `2..=8` = continuous batching).
     pub max_batch_size: usize,
 }
@@ -49,7 +56,9 @@ impl Default for Qwen3DenseOptions {
             max_ctx: 4096,
             prefill_chunk_m: 512,
             kv_quant: KvQuantMode::Q8_0,
-            l2_cache_mb: 512,
+            kv_cache_dir: None,
+            kv_cache_disk_gb: DEFAULT_NVME_CACHE_DISK_GB,
+            kv_cache_ttl_hours: DEFAULT_NVME_CACHE_TTL_HOURS,
             max_batch_size: 1,
         }
     }
@@ -82,6 +91,7 @@ pub(crate) struct DenseWorkspace {
 
 pub(crate) struct DenseLoaded {
     pub(crate) model_name: String,
+    pub(crate) hf_fingerprint: String,
     pub(crate) cfg: ModelConfig,
     pub(crate) runtime: L0Runtime,
     pub(crate) catalog: KernelCatalog,
@@ -97,6 +107,8 @@ pub(crate) struct DenseLoaded {
     pub(crate) final_norm: DevSlice,
     pub(crate) lm_head: LmHeadDevice,
     pub(crate) kv: PagedKvDevice,
+    pub(crate) nvme_cache: NvmeStateCache,
+    pub(crate) nvme_stage: Option<PinnedHostBuffer>,
     pub(crate) aux: AuxCaptureBuf,
     pub(crate) layers: Vec<DenseLayerWeights>,
     pub(crate) ws: DenseWorkspace,
@@ -162,7 +174,6 @@ impl DenseLoaded {
             &ctx,
             max_ctx,
             opts.kv_quant,
-            opts.l2_cache_mb,
             max_slots,
         )?;
 
@@ -295,8 +306,26 @@ impl DenseLoaded {
             |s| s.to_string_lossy().into_owned(),
         );
 
+        let fp = format!(
+            "qwen3-dense|fp={}|kv={:?}|ctx={max_ctx}|l={}|h={}",
+            manifest.fingerprint, opts.kv_quant, cfg.num_hidden_layers, cfg.hidden_size
+        );
+        let nvme_cache = NvmeStateCache::open(
+            opts.kv_cache_dir.as_deref(),
+            opts.kv_cache_disk_gb,
+            opts.kv_cache_ttl_hours,
+            fp,
+        )?;
+        let nvme_stage = if nvme_cache.enabled() {
+            let stage_bytes = kv.bytes_per_page().max(NVME_STAGE_CAP_BYTES);
+            Some(PinnedHostBuffer::alloc_aligned(&ctx, stage_bytes)?)
+        } else {
+            None
+        };
+
         Ok(Self {
             model_name,
+            hf_fingerprint: manifest.fingerprint,
             cfg,
             runtime,
             catalog,
@@ -308,6 +337,8 @@ impl DenseLoaded {
             final_norm,
             lm_head,
             kv,
+            nvme_cache,
+            nvme_stage,
             aux: AuxCaptureBuf::new(),
             layers,
             ws,
@@ -318,8 +349,8 @@ impl DenseLoaded {
         })
     }
 
-    pub(crate) fn kv_l2_stats(&self) -> (usize, usize, u64) {
-        self.kv.l2_stats()
+    pub(crate) fn kv_nvme_hits(&self) -> u64 {
+        self.nvme_cache.hits()
     }
 
     pub(crate) fn enter_idle(&mut self) -> Result<(), EngineError> {
@@ -330,8 +361,8 @@ impl DenseLoaded {
         self.kv.reset();
     }
 
-    pub(crate) fn clear_l2(&mut self) {
-        self.kv.clear_l2();
+    pub(crate) fn flush_nvme(&mut self) {
+        self.nvme_cache.flush();
     }
 
     pub(crate) fn max_batch_size(&self) -> usize {

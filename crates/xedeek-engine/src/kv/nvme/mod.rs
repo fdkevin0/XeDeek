@@ -1,4 +1,4 @@
-//! L3 NVMe SSD persistent content-addressed 4 KiB-aligned KV block pool.
+//! L2 NVMe SSD persistent content-addressed 4 KiB-aligned KV block pool.
 //!
 //! Splits on-disk binary codecs ([`mod@format`]), value-weighted eviction policy
 //! ([`hgdsf`]), refcounted in-memory block index ([`index`]), and batched `O_DIRECT` + `io_uring`
