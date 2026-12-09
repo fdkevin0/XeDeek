@@ -892,7 +892,9 @@ inline sycl::event launch_qwen38_gqa_decode_256_split_s2_impl(sycl::queue& q,
 
         const size_t head_off =
             static_cast<size_t>(tok) * q_dim + static_cast<size_t>(head) * kHeadDim;
-        apply_attn_gate<kGateType, kHasGate, kChunkD>(acc, attn_gate + head_off + d_off);
+        if constexpr (kHasGate) {
+          apply_attn_gate<kGateType, true, kChunkD>(acc, attn_gate + head_off + d_off);
+        }
         esimd::block_store<sycl::half, kChunkD>(
             attn_out + head_off + d_off, esimd::simd<sycl::half, kChunkD>(acc), kOutStoreProps);
       });

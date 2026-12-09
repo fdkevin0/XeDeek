@@ -830,10 +830,22 @@ sycl::event launch_dflash2_fused_conv_proj_prep_impl(sycl::queue& q, const sycl:
   return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(total_wgs) * kLocal),
                                           sycl::range<1>(kLocal)),
                         [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+                          const int ngt = ng_tiles;
+                          const int hid = hidden;
+                          const int nkg = num_k_groups;
+                          const sycl::half* nx = nullptr;
+                          const uint32_t* cw = nullptr;
+                          if constexpr (M_TILE == 1) {
+                            nx = norm_x;
+                            cw = conv_proj_w;
+                          } else {
+                            cw = conv_proj_w;
+                            nx = norm_x;
+                          }
                           dflash2_conv_prep_body<M_TILE, false>(
-                              item, ng_tiles, hidden, 0, nullptr, 0.0f, 0.0f, num_k_groups, norm_x,
-                              conv_proj_w, nullptr, conv_proj_s, num_groups, out_delta_kernels,
-                              conv_base, false, nullptr, out_conv_f16);
+                              item, ngt, hid, 0, nullptr, 0.0f, 0.0f, nkg, nx, cw, nullptr,
+                              conv_proj_s, num_groups, out_delta_kernels, conv_base, false, nullptr,
+                              out_conv_f16);
                         });
 }
 

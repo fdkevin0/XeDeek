@@ -317,9 +317,11 @@ inline sycl::event launch_gdn_recurrent_m1(sycl::queue& q, const sycl::half* qkv
         load_l2_norm_128_f32(q_ptr, eps, q_scale, q0, q1);
         load_l2_norm_128_f32(k_ptr, eps, 1.0f, k0, k1);
 
-        const float g = esimd::exp(-esimd::exp(a_log[vh]) *
-                                   stable_softplus_f32(static_cast<float>(a[vh]) + dt_bias[vh]));
-        const float beta = sigmoid_f32(static_cast<float>(b[vh]));
+        const float a_val = static_cast<float>(a[vh]);
+        const float b_val = static_cast<float>(b[vh]);
+        const float g =
+            esimd::exp(-esimd::exp(a_log[vh]) * stable_softplus_f32(a_val + dt_bias[vh]));
+        const float beta = sigmoid_f32(b_val);
 
         const int row0 = lid * kRowsPerThr;
         const esimd::simd<float, kRowsPerThr> v_loc = esimd::block_load<sycl::half, kRowsPerThr>(

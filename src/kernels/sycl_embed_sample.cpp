@@ -264,14 +264,15 @@ sycl::event launch_embed_lookup(sycl::queue& q, const sycl::half* embed_table_ho
   const size_t global = ((total + kLocal - 1) / kLocal) * kLocal;
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kLocal)),
-      [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-        const size_t idx = item.get_global_linear_id();
-        if (idx >= total) return;
-        const int tok = static_cast<int>(idx / static_cast<size_t>(hidden));
-        const int col = static_cast<int>(idx % static_cast<size_t>(hidden));
-        out_dev[idx] =
-            embed_table_host_or_dev[static_cast<size_t>(token_ids_dev[tok]) * hidden + col];
-      });
+      [total, hidden, token_ids_dev, out_dev, embed_table_host_or_dev](sycl::nd_item<1> item)
+          [[sycl::reqd_sub_group_size(16)]] {
+            const size_t idx = item.get_global_linear_id();
+            if (idx >= total) return;
+            const int tok = static_cast<int>(idx / static_cast<size_t>(hidden));
+            const int col = static_cast<int>(idx % static_cast<size_t>(hidden));
+            out_dev[idx] =
+                embed_table_host_or_dev[static_cast<size_t>(token_ids_dev[tok]) * hidden + col];
+          });
 }
 
 template <int SPLIT_K>
@@ -455,7 +456,9 @@ inline sycl::event launch_q8_g128_dpas_prefill_slm(sycl::queue& q, const sycl::h
 
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(total_wgs) * 32u), sycl::range<1>(32)),
-      [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+      [num_n_wgs, num_m_wgs, num_n_tiles, m, in_features, num_k_groups, scales, qweight, x,
+       total_chunks, bias, out_features, residual_add,
+       out](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<2u * kStageBytes>();
         const int group_id = static_cast<int>(item.get_group(0));
         const int lid = static_cast<int>(item.get_local_id(0));

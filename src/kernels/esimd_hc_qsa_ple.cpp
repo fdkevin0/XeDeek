@@ -1495,7 +1495,7 @@ ESIMD_INLINE void moe_router_pingpong_topk_16t(int tid, bool active, uint32_t to
 }
 
 // Shared W4A16_G128 Gate+Up+SiLU shared-expert WG for M=1 (16 Split-K threads/WG).
-ESIMD_INLINE void moe_shared_gu_m1_wg(int nt, int s, int num_sh_tiles, int num_k_groups,
+ESIMD_INLINE void moe_shared_gu_m1_wg(int nt, int s, int num_k_groups, int num_sh_tiles,
                                       const sycl::half* x, const uint32_t* shared_gu_qw,
                                       const sycl::half* shared_gu_sc, sycl::half* shared_mid) {
   constexpr int kTileN = 16;
@@ -2848,7 +2848,7 @@ sycl::event launch_moe_router_stage1_with_shared_gu_impl(
         const int nt = wg - router_wgs;
         const int s = lid;
         if constexpr (M_TILE == 1) {
-          moe_shared_gu_m1_wg(nt, s, num_sh_tiles, num_k_groups, x, shared_gu_qw, shared_gu_sc,
+          moe_shared_gu_m1_wg(nt, s, num_k_groups, num_sh_tiles, x, shared_gu_qw, shared_gu_sc,
                               shared_mid);
         } else if constexpr (M_TILE == 2) {
           const int kg_begin = (s * num_k_groups) / kSharedSplitK;
@@ -4670,7 +4670,7 @@ sycl::event launch_moe_router_stage1_shared_gu_gate_m1(
         }
 
         // Shared-Expert W4A16_G128 Gate+Up+SiLU (1 tile/WG x 16 Split-K = 16 threads/WG)
-        moe_shared_gu_m1_wg(wg - router_wgs, lid, num_sh_tiles, num_k_groups, x, shared_gu_qw,
+        moe_shared_gu_m1_wg(wg - router_wgs, lid, num_k_groups, num_sh_tiles, x, shared_gu_qw,
                             shared_gu_sc, shared_mid);
       });
 }

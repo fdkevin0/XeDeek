@@ -2108,7 +2108,8 @@ sycl::event launch_inkling_dspark_mix(sycl::queue& q, const sycl::half* taps, in
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(b_count * 4) * kLocal),
                         sycl::range<1>(kLocal)),
-      [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+      [fuse_alpha, n0, n1, n2, n3, taps, tap_stride, hidden, eps, f_ring, pos_start, out_mix,
+       b_count](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmBytes>();
         const int wg = static_cast<int>(item.get_group(0));
         const int lid = static_cast<int>(item.get_local_id(0));
@@ -2387,7 +2388,8 @@ sycl::event launch_inkling_dspark_markov_step(
   const int out_dim = 3 * rank;
   q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(out_dim)), sycl::range<1>(1)),
-      [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+      [prev_tok_dev, h_markov_w1, rank, rnn_w_sp, state, raw_rnn, rnn_bias, c_h_i,
+       c_f](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
         const int r = static_cast<int>(item.get_group(0));
         const sycl::half* w1_row = h_markov_w1 + static_cast<size_t>(prev_tok_dev[0]) * rank;
         const sycl::half* wr = rnn_w_sp + static_cast<size_t>(r) * (2 * rank);

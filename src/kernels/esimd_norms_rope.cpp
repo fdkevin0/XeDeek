@@ -137,27 +137,22 @@ ESIMD_INLINE void apply_rope_head128(const esimd::simd<float, 64>& v0,
   r1 = v1 * c + v0 * s;
 }
 
-template <bool kIsQ4>
-ESIMD_INLINE void quantize_store_kv_head128(const esimd::simd<float, 64>& r0,
-                                            const esimd::simd<float, 64>& r1, int8_t* pages,
-                                            sycl::half* scales, size_t scale_off) {
-  if constexpr (kIsQ4) {
-    quantize_store_kv_q4_head128(r0, r1, pages, scales, scale_off);
-  } else {
-    const float max_abs = esimd::hmax<float>(esimd::max(esimd::abs(r0), esimd::abs(r1)));
-    const sycl::half scale_h = sycl::half((max_abs > 0.0f) ? (max_abs / 127.0f) : 0.0f);
-    const float scale_f = static_cast<float>(scale_h);
-    const float inv_s = (scale_f > 0.0f) ? (1.0f / scale_f) : 0.0f;
-    esimd::simd<int8_t, 128> q_out_i8;
-    q_out_i8.select<64, 1>(0) = esimd::simd<int8_t, 64>(
-        esimd::max(esimd::min(esimd::rnde<int32_t>(r0 * inv_s), 127), -127));
-    q_out_i8.select<64, 1>(64) = esimd::simd<int8_t, 64>(
-        esimd::max(esimd::min(esimd::rnde<int32_t>(r1 * inv_s), 127), -127));
-    scales[scale_off] = scale_h;
-    esimd::block_store<uint32_t, 32>(reinterpret_cast<uint32_t*>(pages + scale_off * 128u),
-                                     q_out_i8.bit_cast_view<uint32_t>(),
-                                     xedeek::esimd_lsc::kStoreStream64);
-  }
+ESIMD_INLINE void quantize_store_kv_i8_head128(const esimd::simd<float, 64>& r0,
+                                               const esimd::simd<float, 64>& r1, sycl::half* scales,
+                                               int8_t* pages, size_t scale_off) {
+  const float max_abs = esimd::hmax<float>(esimd::max(esimd::abs(r0), esimd::abs(r1)));
+  const sycl::half scale_h = sycl::half((max_abs > 0.0f) ? (max_abs / 127.0f) : 0.0f);
+  const float scale_f = static_cast<float>(scale_h);
+  const float inv_s = (scale_f > 0.0f) ? (1.0f / scale_f) : 0.0f;
+  esimd::simd<int8_t, 128> q_out_i8;
+  q_out_i8.select<64, 1>(0) =
+      esimd::simd<int8_t, 64>(esimd::max(esimd::min(esimd::rnde<int32_t>(r0 * inv_s), 127), -127));
+  q_out_i8.select<64, 1>(64) =
+      esimd::simd<int8_t, 64>(esimd::max(esimd::min(esimd::rnde<int32_t>(r1 * inv_s), 127), -127));
+  scales[scale_off] = scale_h;
+  esimd::block_store<uint32_t, 32>(reinterpret_cast<uint32_t*>(pages + scale_off * 128u),
+                                   q_out_i8.bit_cast_view<uint32_t>(),
+                                   xedeek::esimd_lsc::kStoreStream64);
 }
 
 template <int kThreadsPerRow, int kMaxChunks>
@@ -252,7 +247,11 @@ inline sycl::event launch_fused_qknorm_rope_kvwrite_impl(
           apply_rope_head128(v0, v1, c, s, r0, r1);
           const size_t scale_off = (static_cast<size_t>(page_id) * n_kv_heads + kvh) * kPageTokens +
                                    (phys_pos % kPageTokens);
-          quantize_store_kv_head128<kIsQ4>(r0, r1, k_pages, k_scales, scale_off);
+          if constexpr (kIsQ4) {
+            quantize_store_kv_q4_head128(r0, r1, k_pages, k_scales, scale_off);
+          } else {
+            quantize_store_kv_i8_head128(r0, r1, k_scales, k_pages, scale_off);
+          }
         } else {
           const int kvh = h - n_heads - n_kv_heads;
           int phys_pos = pos;
@@ -264,9 +263,15 @@ inline sycl::event launch_fused_qknorm_rope_kvwrite_impl(
           const int page_id = page_table[phys_pos / kPageTokens];
           const size_t scale_off = (static_cast<size_t>(page_id) * n_kv_heads + kvh) * kPageTokens +
                                    (phys_pos % kPageTokens);
-          quantize_store_kv_head128<kIsQ4>(vh.select<kHalfDim, 1>(0),
-                                           vh.select<kHalfDim, 1>(kHalfDim), v_pages, v_scales,
-                                           scale_off);
+          if constexpr (kIsQ4) {
+            quantize_store_kv_q4_head128(vh.select<kHalfDim, 1>(0),
+                                         vh.select<kHalfDim, 1>(kHalfDim), v_pages, v_scales,
+                                         scale_off);
+          } else {
+            quantize_store_kv_i8_head128(vh.select<kHalfDim, 1>(0),
+                                         vh.select<kHalfDim, 1>(kHalfDim), v_scales, v_pages,
+                                         scale_off);
+          }
         }
       });
 }
@@ -391,37 +396,39 @@ sycl::event launch_capture_aux_slice(sycl::queue& q, const sycl::half* residual,
     return q.parallel_for(
         sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(m), global_c),
                           sycl::range<2>(1u, kLocal)),
-        [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-          const int c = static_cast<int>(item.get_global_id(1));
-          if (c >= chunks) return;
-          const int tok = static_cast<int>(item.get_group(0));
-          const size_t src_off = static_cast<size_t>(tok) * static_cast<size_t>(hidden) +
-                                 static_cast<size_t>(c) * 128u;
-          const size_t dst_off = (static_cast<size_t>(tok) * static_cast<size_t>(num_aux) +
-                                  static_cast<size_t>(aux_slot)) *
-                                     static_cast<size_t>(hidden) +
-                                 static_cast<size_t>(c) * 128u;
-          esimd::block_store<sycl::half, 128>(
-              aux_hidden + dst_off,
-              esimd::block_load<sycl::half, 128>(residual + src_off,
-                                                 xedeek::esimd_lsc::kLoadCached64),
-              xedeek::esimd_lsc::kStoreStream64);
-        });
+        [chunks, hidden, num_aux, aux_slot, residual, aux_hidden](sycl::nd_item<2> item)
+            SYCL_ESIMD_KERNEL {
+              const int c = static_cast<int>(item.get_global_id(1));
+              if (c >= chunks) return;
+              const int tok = static_cast<int>(item.get_group(0));
+              const size_t src_off = static_cast<size_t>(tok) * static_cast<size_t>(hidden) +
+                                     static_cast<size_t>(c) * 128u;
+              const size_t dst_off = (static_cast<size_t>(tok) * static_cast<size_t>(num_aux) +
+                                      static_cast<size_t>(aux_slot)) *
+                                         static_cast<size_t>(hidden) +
+                                     static_cast<size_t>(c) * 128u;
+              esimd::block_store<sycl::half, 128>(
+                  aux_hidden + dst_off,
+                  esimd::block_load<sycl::half, 128>(residual + src_off,
+                                                     xedeek::esimd_lsc::kLoadCached64),
+                  xedeek::esimd_lsc::kStoreStream64);
+            });
   }
   constexpr size_t kLocal = 256u;
   const size_t total = static_cast<size_t>(m) * static_cast<size_t>(hidden);
   const size_t global = ((total + kLocal - 1u) / kLocal) * kLocal;
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kLocal)),
-      [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-        const size_t idx = item.get_global_linear_id();
-        if (idx >= total) return;
-        const size_t tok = idx / static_cast<size_t>(hidden);
-        const size_t col = idx % static_cast<size_t>(hidden);
-        aux_hidden[(tok * static_cast<size_t>(num_aux) + static_cast<size_t>(aux_slot)) *
-                       static_cast<size_t>(hidden) +
-                   col] = residual[idx];
-      });
+      [total, hidden, num_aux, aux_slot, aux_hidden, residual](sycl::nd_item<1> item)
+          [[sycl::reqd_sub_group_size(16)]] {
+            const size_t idx = item.get_global_linear_id();
+            if (idx >= total) return;
+            const size_t tok = idx / static_cast<size_t>(hidden);
+            const size_t col = idx % static_cast<size_t>(hidden);
+            aux_hidden[(tok * static_cast<size_t>(num_aux) + static_cast<size_t>(aux_slot)) *
+                           static_cast<size_t>(hidden) +
+                       col] = residual[idx];
+          });
 }
 
 sycl::event launch_eagle3_dual_rmsnorm_concat(sycl::queue& q, const sycl::half* embed,

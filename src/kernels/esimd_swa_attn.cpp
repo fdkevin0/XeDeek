@@ -64,7 +64,7 @@ SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline float eval_rel_bias(
 }
 
 SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline float compute_log_attn_scale(
-    bool is_global, int win_len, float inv_sqrt_d, float inv_log_floor) {
+    bool is_global, int win_len, float inv_log_floor, float inv_sqrt_d) {
   float log_mult = 1.0f;
   if (is_global && win_len > 1 && inv_log_floor > 0.0f) {
     const float ratio = esimd::log(static_cast<float>(win_len)) * inv_log_floor;
@@ -78,11 +78,14 @@ SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline void inkling_attn_core
     int head, int s, int kvh, int pos, int win_len, int start_t, float attn_scale, bool is_local,
     const sycl::half* q_tok, const sycl::half* q_clip_scale, float qk_clip,
     const sycl::half* rel_clip_scale, const sycl::half* rel_logits_proj, int d_rel,
-    const sycl::half* r_tok_p, int max_kv_slots, int rel_ext, int num_buckets, float rel_clip,
-    const sycl::half* r_tok_np, size_t slot_stride, size_t scale_slot_stride, const KvT* k_cache,
-    const KvT* v_cache, const float* k_scales, const float* v_scales, sycl::half* dst,
-    const sycl::half* sinks_tok, const sycl::half* gate_tok) {
+    const sycl::half* r_tok_p, int max_kv_slots, int rel_ext, float rel_clip_p, int num_buckets_p,
+    int num_buckets_np, float rel_clip_np, const sycl::half* r_tok_np, size_t slot_stride,
+    size_t scale_slot_stride, const KvT* k_cache, const KvT* v_cache, const float* k_scales,
+    const float* v_scales, sycl::half* dst, const sycl::half* sinks_tok,
+    const sycl::half* gate_tok) {
   const sycl::half* r_tok = kProjectedRel ? r_tok_p : r_tok_np;
+  const float rel_clip = kProjectedRel ? rel_clip_p : rel_clip_np;
+  const int num_buckets = kProjectedRel ? num_buckets_p : num_buckets_np;
   constexpr auto kLoadProps = xedeek::esimd_lsc::kLoadCached64;
   constexpr auto kStoreProps = xedeek::esimd_lsc::kStoreStream32;
 
@@ -413,19 +416,19 @@ sycl::event launch_inkling_attn_decode_impl(
           const int cur_kv_len = pos + 1;
           win_len = (is_local && cur_kv_len > swa_window) ? swa_window : cur_kv_len;
           start_t = cur_kv_len - win_len;
-          attn_scale = compute_log_attn_scale(is_global, win_len, inv_sqrt_d, inv_log_floor);
+          attn_scale = compute_log_attn_scale(is_global, win_len, inv_log_floor, inv_sqrt_d);
         }
         if constexpr (kProjectedRel) {
           inkling_attn_core<SPLIT_KV, true, false>(
               head, s, kvh, pos, win_len, start_t, attn_scale, is_local, q_in, q_clip_scale,
               qk_clip, rel_clip_scale, rel_logits_proj, d_rel, r_in, max_kv_slots, rel_ext,
-              num_buckets, rel_clip, nullptr, slot_stride, 0u, k_cache, v_cache, nullptr, nullptr,
-              out + static_cast<size_t>(head) * kHeadDim, sinks, gate_in);
+              rel_clip, num_buckets, 0, 0.0f, nullptr, slot_stride, 0u, k_cache, v_cache, nullptr,
+              nullptr, out + static_cast<size_t>(head) * kHeadDim, sinks, gate_in);
         } else {
           inkling_attn_core<SPLIT_KV, false, false>(
               head, s, kvh, pos, win_len, start_t, attn_scale, is_local, q_in, q_clip_scale,
-              qk_clip, rel_clip_scale, rel_logits_proj, d_rel, nullptr, max_kv_slots, rel_ext,
-              num_buckets, rel_clip, r_in, slot_stride, 0u, k_cache, v_cache, nullptr, nullptr,
+              qk_clip, rel_clip_scale, rel_logits_proj, d_rel, nullptr, max_kv_slots, rel_ext, 0.0f,
+              0, num_buckets, rel_clip, r_in, slot_stride, 0u, k_cache, v_cache, nullptr, nullptr,
               out + static_cast<size_t>(head) * kHeadDim, sinks, gate_in);
         }
       });
@@ -463,7 +466,7 @@ sycl::event launch_inkling_attn_verify_impl(
         const int win_len = (is_local && cur_kv_len > swa_window) ? swa_window : cur_kv_len;
         const int start_t = cur_kv_len - win_len;
         const float attn_scale =
-            compute_log_attn_scale(is_global, win_len, inv_sqrt_d, inv_log_floor);
+            compute_log_attn_scale(is_global, win_len, inv_log_floor, inv_sqrt_d);
         const auto* q_tok = q_in + static_cast<size_t>(tok_idx) * static_cast<size_t>(q_stride);
         const auto* r_tok =
             r_in ? (r_in + static_cast<size_t>(tok_idx) * static_cast<size_t>(r_stride)) : nullptr;
@@ -473,13 +476,24 @@ sycl::event launch_inkling_attn_verify_impl(
         const auto* sinks_tok =
             sinks ? (sinks + static_cast<size_t>(tok_idx) * static_cast<size_t>(sinks_stride))
                   : nullptr;
-        inkling_attn_core<SPLIT_KV, kProjectedRel, false>(
-            head, s, kvh, pos, win_len, start_t, attn_scale, is_local, q_tok, q_clip_scale, qk_clip,
-            rel_clip_scale, rel_logits_proj, d_rel, r_tok, max_kv_slots, rel_ext, num_buckets,
-            rel_clip, r_tok, slot_stride, 0u, k_cache, v_cache, nullptr, nullptr,
-            out + static_cast<size_t>(tok_idx) * out_tok_stride +
-                static_cast<size_t>(head) * kHeadDim,
-            sinks_tok, gate_tok);
+        if constexpr (kProjectedRel) {
+          inkling_attn_core<SPLIT_KV, true, false>(
+              head, s, kvh, pos, win_len, start_t, attn_scale, is_local, q_tok, q_clip_scale,
+              qk_clip, rel_clip_scale, rel_logits_proj, d_rel, r_tok, max_kv_slots, rel_ext,
+              rel_clip, num_buckets, 0, 0.0f, nullptr, slot_stride, 0u, k_cache, v_cache, nullptr,
+              nullptr,
+              out + static_cast<size_t>(tok_idx) * out_tok_stride +
+                  static_cast<size_t>(head) * kHeadDim,
+              sinks_tok, gate_tok);
+        } else {
+          inkling_attn_core<SPLIT_KV, false, false>(
+              head, s, kvh, pos, win_len, start_t, attn_scale, is_local, q_tok, q_clip_scale,
+              qk_clip, rel_clip_scale, rel_logits_proj, d_rel, nullptr, max_kv_slots, rel_ext, 0.0f,
+              0, num_buckets, rel_clip, r_tok, slot_stride, 0u, k_cache, v_cache, nullptr, nullptr,
+              out + static_cast<size_t>(tok_idx) * out_tok_stride +
+                  static_cast<size_t>(head) * kHeadDim,
+              sinks_tok, gate_tok);
+        }
       });
 }
 
@@ -519,19 +533,20 @@ sycl::event launch_inkling_attn_decode_q8_impl(
           const int cur_kv_len = pos + 1;
           win_len = (is_local && cur_kv_len > swa_window) ? swa_window : cur_kv_len;
           start_t = cur_kv_len - win_len;
-          attn_scale = compute_log_attn_scale(is_global, win_len, inv_sqrt_d, inv_log_floor);
+          attn_scale = compute_log_attn_scale(is_global, win_len, inv_log_floor, inv_sqrt_d);
         }
         if constexpr (kProjectedRel) {
           inkling_attn_core<SPLIT_KV, true, true>(
               head, s, kvh, pos, win_len, start_t, attn_scale, is_local, q_in, q_clip_scale,
               qk_clip, rel_clip_scale, rel_logits_proj, d_rel, r_in, max_kv_slots, rel_ext,
-              num_buckets, rel_clip, nullptr, slot_stride, scale_slot_stride, k_cache, v_cache,
-              k_scales, v_scales, out + static_cast<size_t>(head) * kHeadDim, sinks, gate_in);
+              rel_clip, num_buckets, 0, 0.0f, nullptr, slot_stride, scale_slot_stride, k_cache,
+              v_cache, k_scales, v_scales, out + static_cast<size_t>(head) * kHeadDim, sinks,
+              gate_in);
         } else {
           inkling_attn_core<SPLIT_KV, false, true>(
               head, s, kvh, pos, win_len, start_t, attn_scale, is_local, q_in, q_clip_scale,
-              qk_clip, rel_clip_scale, rel_logits_proj, d_rel, nullptr, max_kv_slots, rel_ext,
-              num_buckets, rel_clip, r_in, slot_stride, scale_slot_stride, k_cache, v_cache,
+              qk_clip, rel_clip_scale, rel_logits_proj, d_rel, nullptr, max_kv_slots, rel_ext, 0.0f,
+              0, num_buckets, rel_clip, r_in, slot_stride, scale_slot_stride, k_cache, v_cache,
               k_scales, v_scales, out + static_cast<size_t>(head) * kHeadDim, sinks, gate_in);
         }
       });
@@ -571,7 +586,7 @@ sycl::event launch_inkling_attn_verify_q8_impl(
         const int win_len = (is_local && cur_kv_len > swa_window) ? swa_window : cur_kv_len;
         const int start_t = cur_kv_len - win_len;
         const float attn_scale =
-            compute_log_attn_scale(is_global, win_len, inv_sqrt_d, inv_log_floor);
+            compute_log_attn_scale(is_global, win_len, inv_log_floor, inv_sqrt_d);
         const auto* q_tok = q_in + static_cast<size_t>(tok_idx) * static_cast<size_t>(q_stride);
         const auto* r_tok =
             r_in ? (r_in + static_cast<size_t>(tok_idx) * static_cast<size_t>(r_stride)) : nullptr;
@@ -581,13 +596,25 @@ sycl::event launch_inkling_attn_verify_q8_impl(
         const auto* sinks_tok =
             sinks ? (sinks + static_cast<size_t>(tok_idx) * static_cast<size_t>(sinks_stride))
                   : nullptr;
-        inkling_attn_core<SPLIT_KV, kProjectedRel, true>(
-            head, s, kvh, pos, win_len, start_t, attn_scale, is_local, q_tok, q_clip_scale, qk_clip,
-            rel_clip_scale, rel_logits_proj, d_rel, r_tok, max_kv_slots, rel_ext, num_buckets,
-            rel_clip, r_tok, slot_stride, scale_slot_stride, k_cache, v_cache, k_scales, v_scales,
-            out + static_cast<size_t>(tok_idx) * out_tok_stride +
-                static_cast<size_t>(head) * kHeadDim,
-            sinks_tok, gate_tok);
+        if constexpr (kProjectedRel) {
+          inkling_attn_core<SPLIT_KV, true, true>(
+              head, s, kvh, pos, win_len, start_t, attn_scale, is_local, q_tok, q_clip_scale,
+              qk_clip, rel_clip_scale, rel_logits_proj, d_rel, r_tok, max_kv_slots, rel_ext,
+              rel_clip, num_buckets, 0, 0.0f, nullptr, slot_stride, scale_slot_stride, k_cache,
+              v_cache, k_scales, v_scales,
+              out + static_cast<size_t>(tok_idx) * out_tok_stride +
+                  static_cast<size_t>(head) * kHeadDim,
+              sinks_tok, gate_tok);
+        } else {
+          inkling_attn_core<SPLIT_KV, false, true>(
+              head, s, kvh, pos, win_len, start_t, attn_scale, is_local, q_tok, q_clip_scale,
+              qk_clip, rel_clip_scale, rel_logits_proj, d_rel, nullptr, max_kv_slots, rel_ext, 0.0f,
+              0, num_buckets, rel_clip, r_tok, slot_stride, scale_slot_stride, k_cache, v_cache,
+              k_scales, v_scales,
+              out + static_cast<size_t>(tok_idx) * out_tok_stride +
+                  static_cast<size_t>(head) * kHeadDim,
+              sinks_tok, gate_tok);
+        }
       });
 }
 
