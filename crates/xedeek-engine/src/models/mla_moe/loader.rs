@@ -25,15 +25,15 @@ use crate::models::hybrid_moe_exec::{
     compute_expert_byte_lens, upload_initial_hot_experts, HotExpertSlices, HybridMoeExec,
     HybridMoeExecConfig, MoeDeviceScratch, OwnedExpertStore, OwnedLayerExperts,
 };
-use crate::models::l2_cache::L2_STAGE_CAP_BYTES;
 use crate::models::loader::{
     load_embed_and_lm_head, opt_slice, reserve_if, ArenaUploader, LinearAlloc,
 };
+use crate::models::nvme_cache::{NvmeStateCache, NVME_STAGE_CAP_BYTES};
 use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
 use crate::EngineError;
 
 use super::state::{
-    MlaL2Cache, MlaLayerWeights, MlaLoadOptions, MlaMlpWeights, MlaMoeState, MlaWorkspace,
+    MlaLayerWeights, MlaLoadOptions, MlaMlpWeights, MlaMoeState, MlaWorkspace,
     MLA_KV_BYTES_PER_TOK_LAYER, MLA_KV_GROUPS, MLA_KV_LORA_RANK, MLA_MAX_SPLITS, MLA_ROPE_DIM,
 };
 
@@ -699,7 +699,7 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
         d_rope_cos,
         d_rope_sin,
         h_embed_stage: PinnedHostBuffer::alloc_aligned(&ctx, prefill_chunk_m * hidden * 2)?,
-        h_l2_stage: PinnedHostBuffer::alloc_aligned(&ctx, L2_STAGE_CAP_BYTES)?,
+        h_nvme_stage: PinnedHostBuffer::alloc_aligned(&ctx, NVME_STAGE_CAP_BYTES)?,
     };
 
     let vram_used_bytes = (weight_arena.total_allocated_bytes()
@@ -714,6 +714,17 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
         .and_then(|s| s.to_str())
         .unwrap_or("mla-moe")
         .to_owned();
+
+    let fp = format!(
+        "mla-moe|fp={}|ctx={max_ctx}|l={}|h={}",
+        manifest.fingerprint, cfg.num_hidden_layers, cfg.hidden_size
+    );
+    let nvme_cache = NvmeStateCache::open(
+        opts.kv_cache_dir.as_deref(),
+        opts.kv_cache_disk_gb,
+        opts.kv_cache_ttl_hours,
+        fp,
+    )?;
 
     Ok(MlaMoeState {
         cfg,
@@ -735,6 +746,6 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
         moe_exec,
         ws,
         cached_tokens: Vec::new(),
-        l2_cache: MlaL2Cache::new(opts.l2_cache_mb)?,
+        nvme_cache,
     })
 }

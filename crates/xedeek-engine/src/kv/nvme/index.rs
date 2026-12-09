@@ -1,4 +1,4 @@
-//! In-memory L3 prefix index state, content-addressed block refcounting, longest-prefix
+//! In-memory L2 NVMe prefix index state, content-addressed block refcounting, longest-prefix
 //! matching, and GC planning.
 
 use crate::kv::nvme::format::{encode_index, DiskCheckpointMeta, PrefixHash};
@@ -12,7 +12,7 @@ struct BlockRef {
     disk_bytes: u64,
 }
 
-/// Pure in-memory L3 index tracking cached checkpoints and refcounted unique `.blk` pool files.
+/// Pure in-memory L2 NVMe index tracking cached checkpoints and refcounted unique `.blk` pool files.
 #[derive(Debug, Default)]
 pub struct NvmeIndex {
     entries: HashMap<PrefixHash, DiskCheckpointMeta>,
@@ -49,6 +49,10 @@ impl NvmeIndex {
     /// Returns `true` if `block_hash` is already persisted and live in the content-addressed pool.
     pub fn has_block(&self, block_hash: PrefixHash) -> bool {
         self.block_refs.contains_key(&block_hash)
+    }
+    /// Looks up a checkpoint by its exact [`PrefixHash`].
+    pub fn get(&self, hash: PrefixHash) -> Option<&DiskCheckpointMeta> {
+        self.entries.get(&hash)
     }
     /// Clears the dirty flag after `index.bin` has been durably persisted.
     pub fn mark_clean(&mut self) {
@@ -147,34 +151,24 @@ impl NvmeIndex {
         now_s: i64,
         ttl_seconds: i64,
     ) -> Option<DiskCheckpointMeta> {
-        let total = tokens.len();
-        if total == 0 {
+        if tokens.is_empty() {
             return None;
         }
+        let q = PrefixQuery {
+            fp: model_fingerprint,
+            tokens,
+            need_logits,
+            need_aux,
+            min_auxless_len,
+            auxless_penalty_tokens,
+            now_s,
+            ttl_seconds,
+        };
         let mut best: Option<((usize, usize), &DiskCheckpointMeta)> = None;
         for e in self.entries.values() {
-            let elen = e.tokens.len();
-            if e.model_fingerprint != model_fingerprint
-                || is_expired(e, now_s, ttl_seconds)
-                || elen == 0
-                || elen > total
-            {
+            let Some(key) = score_prefix_candidate(e, &q) else {
                 continue;
-            }
-            let aux_end = (e.aux_start_pos as u64).saturating_add(u64::from(e.aux_rows));
-            let aux_ok = e.has_aux
-                && e.aux_start_pos >= 0
-                && aux_end == u64::from(e.token_count)
-                && e.aux_rows >= e.token_count.min(2048);
-            if elen == total && (need_logits || !e.has_next_token || (need_aux && !aux_ok)) {
-                continue;
-            }
-            if need_aux && !aux_ok && (min_auxless_len == 0 || elen < min_auxless_len) {
-                continue;
-            }
-            let pen = auxless_penalty_tokens;
-            let penalized = need_aux && !aux_ok && pen > 0 && total > elen && (total - elen) < pen;
-            let key = (elen.saturating_sub(usize::from(penalized) * pen), elen);
+            };
             if best.is_none_or(|(bk, _)| key > bk) && tokens.starts_with(&e.tokens) {
                 best = Some((key, e));
             }
@@ -219,4 +213,47 @@ impl NvmeIndex {
         ordered.sort_unstable_by_key(|&(h, _)| h);
         encode_index(ordered.into_iter().map(|(_, m)| m))
     }
+}
+
+/// Query parameters shared by [`NvmeIndex`] and pending write-queue lookup.
+pub(crate) struct PrefixQuery<'a> {
+    pub(crate) fp: &'a str,
+    pub(crate) tokens: &'a [i32],
+    pub(crate) need_logits: bool,
+    pub(crate) need_aux: bool,
+    pub(crate) min_auxless_len: usize,
+    pub(crate) auxless_penalty_tokens: usize,
+    pub(crate) now_s: i64,
+    pub(crate) ttl_seconds: i64,
+}
+
+/// Evaluates whether `e` is a valid non-expired prefix candidate for `q`, returning its
+/// ranking key `(effective_len, exact_len)` before checking `q.tokens.starts_with(&e.tokens)`.
+pub(crate) fn score_prefix_candidate(
+    e: &DiskCheckpointMeta,
+    q: &PrefixQuery<'_>,
+) -> Option<(usize, usize)> {
+    let total = q.tokens.len();
+    let elen = e.tokens.len();
+    if e.model_fingerprint != q.fp
+        || is_expired(e, q.now_s, q.ttl_seconds)
+        || elen == 0
+        || elen > total
+    {
+        return None;
+    }
+    let aux_end = (e.aux_start_pos as u64).saturating_add(u64::from(e.aux_rows));
+    let aux_ok = e.has_aux
+        && e.aux_start_pos >= 0
+        && aux_end == u64::from(e.token_count)
+        && e.aux_rows >= e.token_count.min(2048);
+    if elen == total && (q.need_logits || !e.has_next_token || (q.need_aux && !aux_ok)) {
+        return None;
+    }
+    if q.need_aux && !aux_ok && (q.min_auxless_len == 0 || elen < q.min_auxless_len) {
+        return None;
+    }
+    let pen = q.auxless_penalty_tokens;
+    let penalized = q.need_aux && !aux_ok && pen > 0 && total > elen && (total - elen) < pen;
+    Some((elen.saturating_sub(usize::from(penalized) * pen), elen))
 }

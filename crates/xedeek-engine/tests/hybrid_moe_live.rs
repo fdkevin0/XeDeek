@@ -82,7 +82,7 @@ fn hybrid_moe_qwen3_30b_a3b_hot128_and_hot96_dflash2_parity_live() {
         hot_experts_per_layer: Some(128),
         enable_eplb: false,
         cpu_threads: 6,
-        l2_cache_mb: 0,
+        kv_cache_dir: None,
         ..Default::default()
     };
     let runner_128 =
@@ -142,7 +142,6 @@ fn hybrid_moe_qwen3_30b_a3b_hot128_and_hot96_dflash2_parity_live() {
         vram_extra_reserve_bytes: DFLASH_RESERVE_BYTES,
         enable_eplb: false,
         cpu_threads: 6,
-        l2_cache_mb: 256,
         kv_cache_dir: Some(cache_dir.clone()),
         ..Default::default()
     };

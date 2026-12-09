@@ -191,8 +191,14 @@ fn resolve_vram_cap_bytes(spec: &ModelSpec, xdg: &XdgPaths) -> Option<u64> {
 }
 
 fn warn_ignored_spec_options(model_id: &str, family: ModelFamily, spec: &ModelSpec) {
+    if spec.l2_cache_mb.is_some() {
+        tracing::warn!(
+            model = %model_id,
+            "l2_cache_mb is deprecated and ignored in 2-tier (L1 VRAM + L2 NVMe) mode; configure kv_cache_disk_gb in daemon.json"
+        );
+    }
     let caps = family.capabilities();
-    let checks: [(&str, bool); 6] = [
+    let checks: [(&str, bool); 5] = [
         (
             "ple_quant",
             !caps.supports_ple_quant && spec.ple_quant.is_some(),
@@ -204,10 +210,6 @@ fn warn_ignored_spec_options(model_id: &str, family: ModelFamily, spec: &ModelSp
         (
             "vram_headroom_mb",
             !caps.supports_vram_headroom && spec.vram_headroom_mb.is_some(),
-        ),
-        (
-            "l2_cache_mb",
-            !caps.supports_l2_cache && spec.l2_cache_mb.is_some(),
         ),
         (
             "moe_top_p",
@@ -418,7 +420,6 @@ impl DefaultEngineBuilder {
         let kv_quant = KvQuantMode::from_str(kv_quant_str)
             .map_err(|e| anyhow::anyhow!("invalid kv_quant `{kv_quant_str}`: {e}"))?;
         let spec_cfg = spec_decode_config(spec, effective_draft.is_some());
-        let l2_cache_mb = spec.l2_cache_mb.unwrap_or(0);
         let family = manifest.family;
         let caps = family.capabilities();
         let max_batch_size = spec
@@ -428,6 +429,8 @@ impl DefaultEngineBuilder {
         let cpu_threads = effective_moe_cpu_threads(daemon_cfg.moe_cpu_threads, dispatch_policy);
         let kv_cache_dir = (daemon_cfg.kv_cache_disk_gb > 0.0)
             .then(|| daemon_cfg.effective_kv_cache_dir(xdg, model_id));
+        let kv_cache_disk_gb = daemon_cfg.kv_cache_disk_gb;
+        let kv_cache_ttl_hours = daemon_cfg.kv_cache_ttl_hours;
         let draft_reserve = if spec.spec_enabled == Some(false) {
             0
         } else {
@@ -448,10 +451,9 @@ impl DefaultEngineBuilder {
                     vram_cap_bytes: resolve_vram_cap_bytes(spec, xdg),
                     cpu_threads,
                     vram_extra_reserve_bytes: draft_reserve,
-                    l2_cache_mb,
                     kv_cache_dir,
-                    kv_cache_disk_gb: daemon_cfg.kv_cache_disk_gb,
-                    kv_cache_ttl_hours: daemon_cfg.kv_cache_ttl_hours,
+                    kv_cache_disk_gb,
+                    kv_cache_ttl_hours,
                     max_batch_size,
                     cold_expert_spill_dir: Some(xdg.cache_dir.clone()),
                     cold_expert_backing: ColdExpertBackingOverride::parse_env(
@@ -482,7 +484,9 @@ impl DefaultEngineBuilder {
                     kernels_dir,
                     max_ctx,
                     prefill_chunk_m: 256,
-                    l2_cache_mb,
+                    kv_cache_dir,
+                    kv_cache_disk_gb,
+                    kv_cache_ttl_hours,
                     max_batch_size,
                 };
                 match effective_draft {
@@ -521,8 +525,9 @@ impl DefaultEngineBuilder {
                     enable_eplb: true,
                     moe_top_p: spec.moe_top_p.unwrap_or(1.0),
                     moe_min_k: spec.moe_min_k.unwrap_or(2),
-                    l2_cache_mb,
                     kv_cache_dir,
+                    kv_cache_disk_gb,
+                    kv_cache_ttl_hours,
                     max_batch_size,
                 };
                 match effective_draft {
@@ -538,7 +543,9 @@ impl DefaultEngineBuilder {
                     max_ctx,
                     prefill_chunk_m: 512,
                     kv_quant,
-                    l2_cache_mb,
+                    kv_cache_dir,
+                    kv_cache_disk_gb,
+                    kv_cache_ttl_hours,
                     max_batch_size,
                 };
                 match effective_draft {
@@ -580,7 +587,9 @@ impl DefaultEngineBuilder {
                     vram_cap_bytes: resolve_vram_cap_bytes(spec, xdg),
                     vram_headroom_bytes: spec.vram_headroom_mb.unwrap_or(512) * 1024 * 1024,
                     enable_eplb: true,
-                    l2_cache_mb,
+                    kv_cache_dir,
+                    kv_cache_disk_gb,
+                    kv_cache_ttl_hours,
                 };
                 Arc::new(MlaMoeRunner::load(model_path, &mla_opts)?)
             }

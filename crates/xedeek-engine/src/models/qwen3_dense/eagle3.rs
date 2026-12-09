@@ -18,6 +18,7 @@ use crate::models::loader::{
     reserve_if, stage_embed_to_dev, upload_rope_tables_buf, ArenaUploader, DenseMlpWeights,
     LinearAlloc, QkvWeight,
 };
+use crate::models::nvme_cache::NvmeStateCache;
 use crate::EngineError;
 
 pub(crate) const EAGLE_CHUNK_M: usize = 256;
@@ -46,7 +47,7 @@ pub(crate) struct Eagle3Drafter {
     lm_head: LmHeadDevice,
     draft_vocab_map: Vec<i32>,
     kv: PagedKvDevice,
-    l2_boundary_aux: Vec<Vec<u8>>,
+    nvme_cache: NvmeStateCache,
     d_rope_cos: DeviceBuffer,
     d_rope_sin: DeviceBuffer,
     d_eagle_emb: DevSlice,
@@ -71,9 +72,12 @@ impl Eagle3Drafter {
         list: &mut ImmediateList,
         draft_dir: &Path,
         target_cfg: &ModelConfig,
+        target_fp: &str,
         max_ctx: usize,
         kv_quant: KvQuantMode,
-        target_l2_mb: usize,
+        kv_cache_dir: Option<&Path>,
+        kv_cache_disk_gb: f64,
+        kv_cache_ttl_hours: f64,
     ) -> Result<Self, EngineError> {
         let manifest = inspect_hf_draft_dir(draft_dir)?;
         if manifest.draft_family != Some(HfDraftFamily::Eagle3) {
@@ -173,12 +177,16 @@ impl Eagle3Drafter {
             Vec::new()
         };
 
-        let l2_mb = if target_l2_mb > 0 { 32 } else { 0 };
         let kv = PagedKvDevice::new(
             ctx,
-            PagedKvConfig::from_qwen3_config(&cfg, max_ctx, kv_quant, l2_mb)?,
+            PagedKvConfig::from_qwen3_config(&cfg, max_ctx, kv_quant)?,
         )?;
-        let l2_cap = kv.l2_stats().0;
+        let eagle_fp = format!(
+            "qwen3-eagle3|target={target_fp}|draft={}|kv={kv_quant:?}|ctx={max_ctx}",
+            manifest.fingerprint
+        );
+        let nvme_cache =
+            NvmeStateCache::open(kv_cache_dir, kv_cache_disk_gb, kv_cache_ttl_hours, eagle_fp)?;
 
         let (h, inter, q_dim, qkv_dim, qkv_in, fc_in) = (
             cfg.hidden_size as usize,
@@ -283,7 +291,7 @@ impl Eagle3Drafter {
             lm_head,
             draft_vocab_map,
             kv,
-            l2_boundary_aux: vec![Vec::new(); l2_cap],
+            nvme_cache,
             d_rope_cos,
             d_rope_sin,
             d_aux_queue,
@@ -579,8 +587,12 @@ impl Eagle3Drafter {
         (self.cfg.eagle_fc_in_dim() as usize) * 2
     }
 
-    pub(crate) fn kv_l2_stats(&self) -> (usize, usize, u64) {
-        self.kv.l2_stats()
+    pub(crate) fn kv_bytes_per_page(&self) -> usize {
+        self.kv.bytes_per_page()
+    }
+
+    pub(crate) fn nvme_hits(&self) -> u64 {
+        self.nvme_cache.hits()
     }
 
     pub(crate) fn reset_kv(&mut self) {
@@ -588,18 +600,11 @@ impl Eagle3Drafter {
     }
 
     pub(crate) fn clear_prefix_cache(&mut self) {
-        self.kv.clear_l2();
-        for b in &mut self.l2_boundary_aux {
-            b.clear();
-        }
+        self.nvme_cache.flush();
     }
 
     pub(crate) fn truncate_kv(&mut self, pos: usize) {
         self.kv.truncate_to_tokens(pos);
-    }
-
-    pub(crate) fn match_l2_prefix(&mut self, prompt_ids: &[i32], max_toks: usize) -> Vec<usize> {
-        self.kv.match_l2_prefix(prompt_ids, max_toks)
     }
 
     pub(crate) fn capture_boundary_aux(
@@ -713,21 +718,68 @@ impl Eagle3Drafter {
         self.draft_topk64_mapped(catalog, list, vals, ids)
     }
 
-    pub(crate) fn restore_l2_with_boundary(
+    pub(crate) fn load_nvme_checkpoint(
+        &self,
+        prompt_ids: &[i32],
+        target_bytes_per_page: usize,
+    ) -> Option<(usize, usize, Vec<u8>)> {
+        if !self.nvme_cache.enabled() {
+            return None;
+        }
+        let max_toks = prompt_ids.len().saturating_sub(1);
+        let meta = self.nvme_cache.find_longest(prompt_ids, max_toks, true)?;
+        let cached_tokens = meta.token_count as usize;
+        if cached_tokens == 0 || !cached_tokens.is_multiple_of(crate::kv::KV_PAGE_TOKENS) {
+            return None;
+        }
+        let blocks = cached_tokens / crate::kv::KV_PAGE_TOKENS;
+        let expected =
+            blocks * (target_bytes_per_page + self.kv.bytes_per_page()) + self.h_boundary_aux.len();
+        let blob = self.nvme_cache.load_bytes(&meta, expected)?;
+        Some((cached_tokens, blocks, blob))
+    }
+
+    pub(crate) fn needs_nvme_checkpoint(&self, prefix: &[i32], final_b_aux: &[u8]) -> bool {
+        self.nvme_cache.enabled()
+            && final_b_aux.len() == self.h_boundary_aux.len()
+            && !self.nvme_cache.has_exact(prefix, false)
+    }
+
+    pub(crate) fn store_nvme_checkpoint(
+        &self,
+        list: &mut ImmediateList,
+        stage: &mut PinnedHostBuffer,
+        prefix: &[i32],
+        mut target_blob: Vec<u8>,
+        final_b_aux: &[u8],
+    ) -> Result<(), EngineError> {
+        let e_blob = self
+            .kv
+            .capture_slot_pages_d2h(0, list, stage, prefix.len())?;
+        target_blob.reserve(e_blob.len() + final_b_aux.len());
+        target_blob.extend_from_slice(&e_blob);
+        target_blob.extend_from_slice(final_b_aux);
+        self.nvme_cache.store_bytes(prefix, target_blob, None);
+        Ok(())
+    }
+
+    pub(crate) fn restore_nvme_with_boundary(
         &mut self,
         embed_mmap: &[u8],
         catalog: &KernelCatalog,
         list: &mut ImmediateList,
-        e_pages: &[usize],
-        next_tok: i32,
+        stage: &mut PinnedHostBuffer,
         cached_tokens: usize,
+        kv_bytes: &[u8],
+        b_aux: &[u8],
+        next_tok: i32,
     ) -> Result<bool, EngineError> {
-        self.kv.restore_l2_pages(list, e_pages)?;
-        let b_aux = &self.l2_boundary_aux[e_pages[e_pages.len() - 1]];
         if b_aux.len() != self.h_boundary_aux.len() {
             self.kv.reset();
             return Ok(false);
         }
+        self.kv
+            .restore_slot_pages_h2d(0, list, stage, cached_tokens, kv_bytes)?;
         self.h_boundary_aux.write_bytes(b_aux)?;
         list.copy_h2d(
             &mut self.d_boundary_aux,
@@ -746,29 +798,6 @@ impl Eagle3Drafter {
             cached_tokens - 1,
         )?;
         list.synchronize()?;
-        Ok(true)
-    }
-
-    pub(crate) fn save_l2_with_boundary(
-        &mut self,
-        list: &mut ImmediateList,
-        prefix: &[i32],
-        cached_blocks: usize,
-        full_blocks: usize,
-        new_b_aux: &[Vec<u8>],
-    ) -> Result<bool, EngineError> {
-        if !self.kv.l2_enabled() {
-            return Ok(false);
-        }
-        self.kv.save_l2_pages(list, prefix)?;
-        let e_pages = self.kv.match_l2_prefix(prefix, prefix.len());
-        for (b, &pid) in
-            (cached_blocks..full_blocks).zip(e_pages.get(cached_blocks..full_blocks).unwrap_or(&[]))
-        {
-            if let Some(slot) = self.l2_boundary_aux.get_mut(pid) {
-                slot.clone_from(&new_b_aux[b - cached_blocks]);
-            }
-        }
         Ok(true)
     }
 }

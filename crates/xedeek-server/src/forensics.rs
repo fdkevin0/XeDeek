@@ -138,13 +138,13 @@ pub(crate) fn log_and_record_completion(
         "sliding_window_dropped_toks": f.lcp.sliding_window_dropped_toks,
         "splice_hits": f.splice_hits,
         "checkpoints": f.checkpoints,
-        "allow_l3_spill": f.allow_l3_spill,
+        "allow_nvme_spill": f.allow_nvme_spill,
     });
     if let Some(obj) = cache_debug.as_object_mut() {
         if let Some(key_hash) = f.cache_key_hash {
             obj.insert("cache_key".into(), json!(format!("{key_hash:08x}")));
         }
-        if !f.allow_l3_spill {
+        if !f.allow_nvme_spill {
             obj.insert("retention".into(), json!("mem"));
         }
     }

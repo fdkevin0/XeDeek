@@ -8,6 +8,7 @@
 
 ### Changed
 
+- **2-Tier KV prefix cache (`L1 VRAM + L2 NVMe DirectBlockIo`)**: Removed all 3 redundant host-RAM L2 radix KV pools (`RadixPrefixIndex`, `L2SnapshotStore`, `RadixSnapshotCache`, `L2KvPool`), unifying `FlashNextMoe`, `Qwen38Dense`, `MlaMoe`, `HybridMoe`, and `Qwen3Dense` (+ atomic `EAGLE-3`) onto ONE content-addressed `NvmePrefixStore` (`1 MiB` `O_DIRECT` + `io_uring`) with linearizable async write-behind read-through and zero persistent host-RAM KV pool. Deprecated `l2_cache_mb` in `models.json` is accepted with a warning and stripped on save.
 - **Lossless prefill & decode kernels (`#35`, `#36`, `#37`, `691/691` `0 B`-spill)**:
   - Shared XMX DPAS `Q8G128` GEMM with fused bias/residual, zero-sync device MoE prefill + XMX `gqa64_sink_prefill` (`gpt-oss-20b` `2.3x` prefill, `-37%` p99 TTFT), and un-absorbed `kv_b_proj` XMX prefill (`GLM-4.7-Flash` `2.3x–2.75x` prefill).
   - Zero-XMX cooperative-SLM `MlaAbsorbedDecode` (single `c_kv` dequant, no `SYSTOLIC_MODE` clock throttle), 2-stage multi-WG `MlaRouterM1`, fused `Q8G128GateUpSiluF16`, fused `q_a+kv_a`, and widened `MlaExpandV` (`GLM-4.7-Flash` `+55–71%` Spec-Bench decode, `1.72x–1.74x` at `d14K`, `5/5` bit-exact).

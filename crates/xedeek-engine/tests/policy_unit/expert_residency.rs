@@ -8,9 +8,9 @@ use xedeek_engine::policy::residency::{
     COLD_START_WARM_ROUND_SWAPS, INVALID_SKETCH_EXPERT,
 };
 use xedeek_engine::policy::{
-    compute_auto_l2_prefix_cache_bytes, compute_greedy_waterfill_caps, compute_l3_prefetch_experts,
-    compute_mem_derived_floors, compute_nonuniform_layer_caps, parse_sysfs_cache_size_bytes,
-    ExpertResidencyConfig, ExpertResidencyTracker,
+    compute_greedy_waterfill_caps, compute_l3_prefetch_experts, compute_mem_derived_floors,
+    compute_nonuniform_layer_caps, parse_sysfs_cache_size_bytes, ExpertResidencyConfig,
+    ExpertResidencyTracker,
 };
 
 fn mk(num_layers: u32, num_experts: u32, hot_capacity: u32) -> ExpertResidencyTracker {
@@ -336,14 +336,6 @@ fn hardware_formulas_waterfill_and_nonuniform_caps() {
     assert_eq!(compute_l3_prefetch_experts(8 * MIB, 2_652_897), 2);
 
     assert_eq!(compute_mem_derived_floors(16 * GIB), (4 * GIB, 6 * GIB));
-    assert_eq!(
-        compute_auto_l2_prefix_cache_bytes(64 * GIB, 62 * GIB, 8 * GIB),
-        512 * MIB as usize
-    );
-    assert_eq!(
-        compute_auto_l2_prefix_cache_bytes(512 * GIB, 60 * GIB, 60 * GIB),
-        8 * GIB as usize
-    );
 
     let counts = [
         10u64, 500, 1, 90, 5, 100, 15, 5, 400, 1, 300, 20, 60, 70, 5, 350, 80, 1,

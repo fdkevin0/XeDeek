@@ -11,7 +11,7 @@ use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::causal_actor::ManagedCausalEngine;
 use crate::causal_target::{CausalTarget, PrefixRestore};
-use crate::models::l2_cache::l1_lcp_prefix_len;
+use crate::models::nvme_cache::l1_lcp_prefix_len;
 use crate::EngineError;
 
 pub use state::{GptOssLoadOptions, GptOssTarget};

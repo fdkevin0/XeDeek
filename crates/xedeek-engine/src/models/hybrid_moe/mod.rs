@@ -17,7 +17,7 @@ use xedeek_runtime::telemetry::ModelRuntimeInfo;
 use crate::causal_actor::ManagedCausalEngine;
 use crate::causal_target::{CausalTarget, DFlashTargetRef, PrefixRestore, SpecDecodeConfig};
 use crate::models::causal::{load_dflash2_for_target, make_dflash_target_ref};
-use crate::models::l2_cache::restore_paged_kv_l2_slot;
+use crate::models::nvme_cache::{restore_paged_kv_nvme_slot, save_paged_kv_nvme_slot};
 use crate::EngineError;
 
 use forward::{
@@ -170,7 +170,7 @@ impl CausalTarget for HybridMoeTarget {
     }
 
     fn clear_prefix_cache(&mut self) {
-        self.state.kv.clear_l2();
+        self.state.nvme_cache.flush();
     }
 
     fn dflash_target_ref(&mut self) -> Option<DFlashTargetRef<'_>> {
@@ -246,8 +246,10 @@ impl CausalTarget for HybridMoeTarget {
         _need_logits: bool,
     ) -> Result<PrefixRestore, EngineError> {
         let list = self.state.runtime.compute()?;
-        restore_paged_kv_l2_slot(
+        restore_paged_kv_nvme_slot(
+            &self.state.nvme_cache,
             &mut self.state.kv,
+            &mut self.state.nvme_stage,
             list,
             slot,
             prompt_ids,
@@ -260,12 +262,15 @@ impl CausalTarget for HybridMoeTarget {
         slot: usize,
         tokens: &[i32],
     ) -> Result<(), EngineError> {
-        if !self.state.kv.l2_enabled() {
-            return Ok(());
-        }
         let list = self.state.runtime.compute()?;
-        let _ = self.state.kv.save_l2_pages_slot(slot, list, tokens)?;
-        Ok(())
+        save_paged_kv_nvme_slot(
+            &self.state.nvme_cache,
+            &self.state.kv,
+            &mut self.state.nvme_stage,
+            list,
+            slot,
+            tokens,
+        )
     }
 
     fn prefill_chunk_slot(

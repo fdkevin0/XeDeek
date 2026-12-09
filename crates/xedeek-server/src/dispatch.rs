@@ -60,7 +60,7 @@ async fn finish_dispatch(
     meta.forensics.checkpoints =
         build_prefill_checkpoints(prompt_len, 0, base.lcp.best_lcp, &base.cache_plan);
     meta.forensics.cache_key_hash = base.cache_key_hash;
-    meta.forensics.allow_l3_spill = base.allow_l3_spill;
+    meta.forensics.allow_nvme_spill = base.allow_nvme_spill;
     meta.forensics.lcp = base.lcp;
     meta.forensics.raw_request = if base.session_log_enabled {
         meta.raw_body

@@ -42,22 +42,6 @@ pub fn compute_mem_derived_floors(total_ram_bytes: u64) -> (u64, u64) {
     (ple_floor, ple_floor + 2 * GIB)
 }
 
-/// Auto-derives default L2 RAM prefix cache cap:
-/// `clamp(0.15 * (total_ram - cold_pool - evict_floor), 512 MiB, 8 GiB)`.
-#[must_use]
-pub fn compute_auto_l2_prefix_cache_bytes(
-    total_ram_bytes: u64,
-    cold_pool_bytes: u64,
-    evict_floor_bytes: u64,
-) -> usize {
-    if total_ram_bytes == 0 {
-        return GIB as usize;
-    }
-    let headroom =
-        total_ram_bytes.saturating_sub(cold_pool_bytes.saturating_add(evict_floor_bytes));
-    ((0.15 * (headroom as f64)) as u64).clamp(512 * MIB, 8 * GIB) as usize
-}
-
 /// Exact greedy marginal-hit water-filling across layers from `[num_layers, num_experts]`
 /// empirical hit counts.
 ///

@@ -317,8 +317,6 @@ pub(crate) fn stage_snapshot_d2h_slot(
     tokens: &[i32],
     next_token: Option<i32>,
     aux_tail: Option<AuxTailSnapshot>,
-    lru_tick: u64,
-    allow_l3: bool,
 ) -> Result<StagedSnapshot, EngineError> {
     let layout = compute_state_layout(model, tokens.len());
     let migrated = model.host_sparse_kv_slot(slot).is_some_and(|h| h.migrated);
@@ -489,8 +487,6 @@ pub(crate) fn stage_snapshot_d2h_slot(
         payload,
         aux_tail,
         hot_expert_sketch,
-        lru_tick,
-        allow_l3,
     })
 }
 

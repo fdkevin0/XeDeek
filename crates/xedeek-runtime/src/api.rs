@@ -26,8 +26,8 @@ pub struct PromptCachePlan {
     pub explicit_breakpoints: Vec<usize>,
     /// Whether `prompt_cache_key` was supplied by the caller.
     pub has_cache_key: bool,
-    /// Whether L3 NVMe spill is permitted (`false` when `prompt_cache_retention == "in_memory"`).
-    pub allow_l3_spill: bool,
+    /// Whether L2 NVMe spill is permitted (`false` when `prompt_cache_retention == "in_memory"`).
+    pub allow_nvme_spill: bool,
 }
 
 /// Visual token embeddings and M-RoPE geometry injected at `token_offset` during prefill.
@@ -135,7 +135,7 @@ pub struct GenMetrics {
     pub prefill_promotions: u64,
     /// MoE EPLB promotions during decode.
     pub decode_promotions: u64,
-    /// Prefix cache hit tier (`-1`=unset, `0`=miss, `1`=l1, `2`=l2, `3`=l3).
+    /// Prefix cache hit tier (`-1`=unset, `0`=miss, `1`=l1 VRAM, `2`=l2 NVMe).
     pub cache_tier: i32,
     /// Prefix KV restore time in milliseconds.
     pub prefix_restore_ms: f64,

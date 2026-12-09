@@ -1,8 +1,10 @@
-//! Asynchronous L3 NVMe content-addressed 4 KiB-aligned KV block pool store.
+//! Asynchronous L2 NVMe content-addressed 4 KiB-aligned KV block pool store.
 //!
 //! All disk I/O (batched `O_DIRECT` + `io_uring` `.blk` writes/reads, directory `sync_all`,
 //! and unreferenced `.blk` unlinks) runs **outside** the in-memory index mutex so hot-path
-//! `find_longest_prefix` lookups never stall behind NVMe I/O.
+//! `find_longest_prefix` lookups never stall behind NVMe I/O. Pending write-behind jobs are
+//! read-through visible until committed to `NvmeIndex`, guaranteeing linearizable
+//! read-your-writes consistency with zero persistent host-RAM KV pool.
 
 use crate::kv::error::KvError;
 pub use crate::kv::nvme::format::NvmePrefixStoreConfig;
@@ -10,7 +12,8 @@ use crate::kv::nvme::format::{
     block_disk_bytes, decode_index, fnv1a_64, BlockHeader, DiskCheckpointMeta, PrefixHash,
     BLOCK_HEADER_BYTES, DIRECT_IO_ALIGN, KV_BLOCK_DATA_BYTES,
 };
-use crate::kv::nvme::index::NvmeIndex;
+use crate::kv::nvme::hgdsf::is_expired;
+use crate::kv::nvme::index::{score_prefix_candidate, NvmeIndex, PrefixQuery};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -200,6 +203,7 @@ type PrefetchJob = (String, Vec<(PrefixHash, usize)>);
 #[derive(Default)]
 struct WriteQueueState {
     queue: VecDeque<WriteJob>,
+    in_flight: Option<WriteJob>,
     prefetch_queue: VecDeque<PrefetchJob>,
     pending_bytes: usize,
     stop: bool,
@@ -211,6 +215,10 @@ struct WriteQueueState {
 impl WriteQueueState {
     fn is_idle(&self) -> bool {
         self.queue.is_empty() && self.prefetch_queue.is_empty() && !self.flush_requested
+    }
+
+    fn iter_pending_newest_first(&self) -> impl Iterator<Item = &WriteJob> {
+        self.queue.iter().rev().chain(self.in_flight.iter())
     }
 }
 
@@ -380,8 +388,9 @@ impl SharedState {
     }
 }
 
-/// Persistent L3 NVMe SSD content-addressed KV block pool with batched `O_DIRECT` + `io_uring`
-/// I/O, cross-session prefix deduplication, refcounted H-GDSF eviction, and background prefetch.
+/// Persistent L2 NVMe SSD content-addressed KV block pool with batched `O_DIRECT` + `io_uring`
+/// I/O, cross-session prefix deduplication, refcounted H-GDSF eviction, linearizable async
+/// write-behind read-through, and background prefetch.
 pub struct NvmePrefixStore {
     shared: Arc<SharedState>,
     writer_thread: Option<JoinHandle<()>>,
@@ -394,6 +403,24 @@ impl NvmePrefixStore {
     /// Computes the deterministic 128-bit prefix hash for `(model_fingerprint, tokens)`.
     pub fn compute_prefix_hash(model_fingerprint: &str, tokens: &[i32]) -> PrefixHash {
         PrefixHash::compute(model_fingerprint, tokens)
+    }
+
+    /// Opens an [`NvmePrefixStore`] when `cache_dir` is non-empty and `disk_gb > 0.0`.
+    pub fn open_optional(
+        cache_dir: Option<&Path>,
+        disk_gb: f64,
+        ttl_hours: f64,
+    ) -> Result<Option<Self>, KvError> {
+        let Some(dir) = cache_dir.filter(|p| !p.as_os_str().is_empty() && disk_gb > 0.0) else {
+            return Ok(None);
+        };
+        let cfg = NvmePrefixStoreConfig {
+            cache_dir: dir.to_path_buf(),
+            max_disk_bytes: (disk_gb.max(0.0) * 1024.0 * 1024.0 * 1024.0) as u64,
+            ttl_seconds: (ttl_hours.max(0.0) * 3600.0) as i64,
+            ..NvmePrefixStoreConfig::default()
+        };
+        Self::new(cfg).map(Some)
     }
 
     /// Opens or initializes an [`NvmePrefixStore`] in `config.cache_dir`.
@@ -514,7 +541,38 @@ impl NvmePrefixStore {
         }
     }
 
-    /// Finds the longest non-expired exact prefix match in the in-memory index.
+    /// Returns `true` if an exact non-expired checkpoint for `(model_fingerprint, tokens)` is
+    /// already indexed or queued for write, satisfying `need_next_token` and `need_aux`.
+    pub fn has_exact(
+        &self,
+        model_fingerprint: &str,
+        tokens: &[i32],
+        need_next_token: bool,
+        need_aux: bool,
+    ) -> bool {
+        if tokens.is_empty() {
+            return false;
+        }
+        let hash = PrefixHash::compute(model_fingerprint, tokens);
+        let (now_s, ttl) = (self.shared.now_s(), self.shared.config.ttl_seconds);
+        let satisfies = |m: &DiskCheckpointMeta| -> bool {
+            m.model_fingerprint == model_fingerprint
+                && !is_expired(m, now_s, ttl)
+                && (!need_next_token || m.has_next_token)
+                && (!need_aux || m.has_aux)
+        };
+        if lock(&self.shared.queue_mutex)
+            .iter_pending_newest_first()
+            .any(|j| j.meta.hash == Some(hash) && satisfies(&j.meta))
+        {
+            return true;
+        }
+        lock(&self.shared.index_mutex)
+            .get(hash)
+            .is_some_and(satisfies)
+    }
+
+    /// Finds the longest non-expired exact prefix match across pending writes and the index.
     pub fn find_longest_prefix(
         &self,
         model_fingerprint: &str,
@@ -524,19 +582,52 @@ impl NvmePrefixStore {
         min_auxless_len: usize,
         auxless_penalty_tokens: usize,
     ) -> Option<DiskCheckpointMeta> {
-        lock(&self.shared.index_mutex).find_longest_prefix(
+        let (now_s, ttl_seconds) = (self.shared.now_s(), self.shared.config.ttl_seconds);
+        let q = PrefixQuery {
+            fp: model_fingerprint,
+            tokens,
+            need_logits,
+            need_aux,
+            min_auxless_len,
+            auxless_penalty_tokens,
+            now_s,
+            ttl_seconds,
+        };
+        // Check pending write-behind jobs first (never nested with `index_mutex`).
+        let mut best: Option<((usize, usize), DiskCheckpointMeta)> = None;
+        {
+            let wq = lock(&self.shared.queue_mutex);
+            for job in wq.iter_pending_newest_first() {
+                if let Some(key) = score_prefix_candidate(&job.meta, &q) {
+                    if best.as_ref().is_none_or(|(bk, _)| key > *bk)
+                        && tokens.starts_with(&job.meta.tokens)
+                    {
+                        best = Some((key, job.meta.clone()));
+                    }
+                }
+            }
+        }
+        if let Some(indexed) = lock(&self.shared.index_mutex).find_longest_prefix(
             model_fingerprint,
             tokens,
             need_logits,
             need_aux,
             min_auxless_len,
             auxless_penalty_tokens,
-            self.shared.now_s(),
-            self.shared.config.ttl_seconds,
-        )
+            now_s,
+            ttl_seconds,
+        ) {
+            if let Some(key) = score_prefix_candidate(&indexed, &q) {
+                if best.as_ref().is_none_or(|(bk, _)| key > *bk) {
+                    best = Some((key, indexed));
+                }
+            }
+        }
+        best.map(|(_, m)| m)
     }
 
-    /// Concurrently reads and verifies all `.blk` blocks of `meta` into `dst_state` and `dst_aux`.
+    /// Concurrently reads and verifies all `.blk` blocks of `meta` into `dst_state` and `dst_aux`,
+    /// serving pending in-flight writes directly for linearizable read-your-writes consistency.
     pub fn load_blob(
         &self,
         meta: &DiskCheckpointMeta,
@@ -547,6 +638,57 @@ impl NvmePrefixStore {
         let hash = meta
             .hash
             .ok_or_else(|| KvError::NvmeInvalidHash(String::new()))?;
+        let pending = {
+            let wq = lock(&self.shared.queue_mutex);
+            let found = wq
+                .iter_pending_newest_first()
+                .find(|j| j.meta.hash == Some(hash))
+                .map(|j| {
+                    (
+                        j.meta.state_bytes as usize,
+                        j.state_slab.clone(),
+                        j.aux_hidden.clone(),
+                    )
+                });
+            found
+        };
+        if let Some((p_state_len, slab_opt, aux_opt)) = pending {
+            let sz_err = KvError::NvmeSizeMismatch;
+            if p_state_len > state_bytes || p_state_len > dst_state.len() {
+                return Err(sz_err("state destination slice smaller than checkpoint"));
+            }
+            if let Some(slab) = slab_opt {
+                let copy_len = p_state_len.min(slab.len());
+                dst_state[..copy_len].copy_from_slice(&slab[..copy_len]);
+                if copy_len < p_state_len {
+                    dst_state[copy_len..p_state_len].fill(0);
+                }
+            } else {
+                dst_state[..p_state_len].fill(0);
+            }
+            if let Some(dst_a) = dst_aux {
+                let Some(src_a) = aux_opt.as_deref() else {
+                    return Err(sz_err("aux destination slice length mismatch"));
+                };
+                if src_a.len() != dst_a.len() {
+                    return Err(sz_err("aux destination slice length mismatch"));
+                }
+                dst_a.copy_from_slice(src_a);
+            }
+            self.shared.stats.hits.add(1);
+            lock(&self.shared.index_mutex).record_hit(hash, self.shared.now_s());
+            return Ok(());
+        }
+
+        // If `meta` came from the pending write queue before the writer committed its
+        // content-addressed `block_hashes`, refresh from the index now that the write finished.
+        let refreshed = meta
+            .block_hashes
+            .is_empty()
+            .then(|| lock(&self.shared.index_mutex).get(hash).cloned())
+            .flatten();
+        let meta = refreshed.as_ref().unwrap_or(meta);
+
         let (file_state, aux_b, lens) = meta.validated_block_lens()?;
         let sz_err = KvError::NvmeSizeMismatch;
         if file_state > state_bytes || file_state > dst_state.len() {
@@ -625,7 +767,7 @@ impl NvmePrefixStore {
             blocks_read = fetched.len(),
             prefetch_hits = pf_hits,
             elapsed_ms = format_args!("{ms:.1}"),
-            "L3 NVMe block pool restore complete"
+            "L2 NVMe block pool restore complete"
         );
         Ok(())
     }
@@ -634,36 +776,36 @@ impl NvmePrefixStore {
     pub fn gc(&self) -> usize {
         self.shared.run_gc(None, true)
     }
-    /// Number of cached checkpoints currently in the L3 index.
-    pub fn l3_entries(&self) -> usize {
+    /// Number of cached checkpoints currently in the L2 NVMe index.
+    pub fn entries(&self) -> usize {
         lock(&self.shared.index_mutex).len()
     }
-    /// Total unique `.blk` disk usage in bytes tracked by the L3 index.
-    pub fn l3_disk_bytes(&self) -> u64 {
+    /// Total unique `.blk` disk usage in bytes tracked by the L2 NVMe index.
+    pub fn disk_bytes(&self) -> u64 {
         lock(&self.shared.index_mutex).total_disk_bytes()
     }
     /// Number of unique `.blk` files currently live in the content-addressed block pool.
-    pub fn l3_unique_blocks(&self) -> usize {
+    pub fn unique_blocks(&self) -> usize {
         lock(&self.shared.index_mutex).unique_blocks()
     }
     /// Total successful `load_blob` hits.
-    pub fn l3_hits(&self) -> u64 {
+    pub fn hits(&self) -> u64 {
         self.shared.stats.hits.get()
     }
     /// Total completed background checkpoint stores.
-    pub fn l3_stores(&self) -> u64 {
+    pub fn stores(&self) -> u64 {
         self.shared.stats.stores.get()
     }
     /// Total new `.blk` blocks physically written to SSD.
-    pub fn l3_blocks_written(&self) -> u64 {
+    pub fn blocks_written(&self) -> u64 {
         self.shared.stats.blocks_written.get()
     }
     /// Total block writes skipped via cross-session / incremental content deduplication.
-    pub fn l3_blocks_deduped(&self) -> u64 {
+    pub fn blocks_deduped(&self) -> u64 {
         self.shared.stats.blocks_deduped.get()
     }
     /// Total block reads satisfied directly from the background prefetch cache.
-    pub fn l3_prefetch_hits(&self) -> u64 {
+    pub fn prefetch_hits(&self) -> u64 {
         self.shared.stats.prefetch_hits.get()
     }
     /// Configured cache root directory.
@@ -711,6 +853,12 @@ fn writer_loop(shared: &SharedState, mut worker_io: DirectBlockIo) {
             let mut q = lock(&shared.queue_mutex);
             if let Some(job) = q.queue.pop_front() {
                 q.pending_bytes = q.pending_bytes.saturating_sub(job.queued_bytes);
+                q.in_flight = Some(WriteJob {
+                    meta: job.meta.clone(),
+                    state_slab: job.state_slab.clone(),
+                    aux_hidden: job.aux_hidden.clone(),
+                    queued_bytes: 0,
+                });
                 q.busy = true;
                 WorkerTask::Write(Box::new(job))
             } else if let Some(pjob) = q.prefetch_queue.pop_front() {
@@ -769,6 +917,7 @@ fn writer_loop(shared: &SharedState, mut worker_io: DirectBlockIo) {
         };
 
         let mut q = lock(&shared.queue_mutex);
+        q.in_flight = None;
         q.busy = false;
         if let Some(ok) = wrote {
             q.unpersisted_writes += usize::from(ok);
@@ -859,7 +1008,7 @@ fn process_write_job(
         }
         if let Err(err) = write_blocks(worker_io, &shared.config.cache_dir, &to_write) {
             shared.stats.write_errors.add(1);
-            tracing::warn!(%hash, error = %err, "L3 NVMe block batch write failed");
+            tracing::warn!(%hash, error = %err, "L2 NVMe block batch write failed");
             return false;
         }
         written_set.extend(to_write.iter().map(|&(bh, _)| bh));
@@ -889,7 +1038,7 @@ fn process_write_job(
         unique_blocks,
         disk_mb = format_args!("{disk_mb:.1}"),
         elapsed_ms = format_args!("{ms:.1}"),
-        "L3 NVMe block pool store complete"
+        "L2 NVMe block pool store complete"
     );
     true
 }

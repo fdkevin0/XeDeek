@@ -18,14 +18,13 @@ fn assert_near(got: f64, want: f64, tol: f64) {
     assert!((got - want).abs() < tol, "got={got}, want={want}");
 }
 
-fn assert_caps(f: ModelFamily, [ple, kv, hd, l2, pr]: [bool; 5], max_batch_size: usize) {
+fn assert_caps(f: ModelFamily, [ple, kv, hd, pr]: [bool; 4], max_batch_size: usize) {
     assert_eq!(
         f.capabilities(),
         ModelFamilyCapabilities {
             supports_ple_quant: ple,
             supports_kv_quant: kv,
             supports_vram_headroom: hd,
-            supports_l2_cache: l2,
             supports_moe_pruning: pr,
             max_batch_size,
         }
@@ -154,22 +153,14 @@ fn model_family_strings_capabilities_quant_and_xdg_serde() {
     assert_eq!(ModelFamily::InklingLoopedMoe.as_str(), "inkling-moe");
     assert_eq!(ModelFamily::Eagle3Draft.as_str(), "eagle3-draft");
 
-    assert_caps(
-        ModelFamily::FlashNextMoe,
-        [true, false, false, true, false],
-        8,
-    );
-    assert_caps(
-        ModelFamily::Qwen38Dense,
-        [false, false, false, true, false],
-        4,
-    );
+    assert_caps(ModelFamily::FlashNextMoe, [true, false, false, false], 8);
+    assert_caps(ModelFamily::Qwen38Dense, [false, false, false, false], 4);
     assert_caps(
         ModelFamily::InklingLoopedMoe,
-        [false, false, false, false, true],
+        [false, false, false, true],
         1,
     );
-    assert_caps(ModelFamily::HybridMoe, [false, true, true, true, true], 8);
+    assert_caps(ModelFamily::HybridMoe, [false, true, true, true], 8);
 
     assert_eq!(
         WeightQuant::try_from(TensorDType::W4A16G128).unwrap(),

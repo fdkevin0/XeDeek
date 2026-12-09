@@ -222,7 +222,7 @@ async fn uds_runner_round_trip_ready_generate_idle_and_shutdown() {
         turn_prefix_len: 2,
         explicit_breakpoints: vec![64],
         has_cache_key: true,
-        allow_l3_spill: false,
+        allow_nvme_spill: false,
     };
     let metrics = client
         .generate(req, tx, CancellationToken::new())

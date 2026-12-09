@@ -101,13 +101,15 @@
           ]
         },
         "l2_cache_mb": {
-          "description": "Optional L2 host KV cache budget in MiB.",
+          "description": "Deprecated no-op legacy field (ignored in 2-tier L1 VRAM + L2 NVMe mode; stripped on save).",
           "type": [
             "integer",
             "null"
           ],
           "format": "uint",
-          "minimum": 0
+          "minimum": 0,
+          "deprecated": true,
+          "writeOnly": true
         },
         "max_batch_size": {
           "description": "Optional per-model maximum continuous-batching concurrency.",

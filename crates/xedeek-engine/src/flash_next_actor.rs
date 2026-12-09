@@ -1,5 +1,5 @@
 //! High-level [`FlashNextRunner`] GPU actor built directly on the unified
-//! [`ServingActor`] / [`SlotPool`] serving loop with cross-request L1/L2/L3 prefix
+//! [`ServingActor`] / [`SlotPool`] serving loop with cross-request 2-tier (L1 VRAM + L2 NVMe) prefix
 //! caching, per-slot `EngineStepTracker` accounting, and synchronous parity/op-profiling helpers.
 
 use std::path::Path;
@@ -55,7 +55,7 @@ use crate::EngineError;
 pub struct CachedParityOutput {
     /// Logits, generated token IDs, and prefill/decode timings.
     pub parity: ParityOutput,
-    /// Prefix cache hit tier (`0`=miss, `1`=L1, `2`=L2, `3`=L3).
+    /// Prefix cache hit tier (`0`=miss, `1`=L1 VRAM, `2`=L2 NVMe).
     pub cache_tier: i32,
     /// Prompt tokens restored from prefix cache.
     pub cached_tokens: usize,
@@ -67,10 +67,7 @@ enum FlashCustomCmd {
     Reset {
         reply: std_mpsc::SyncSender<Result<(), EngineError>>,
     },
-    ClearL2Cache {
-        reply: std_mpsc::SyncSender<Result<(), EngineError>>,
-    },
-    FlushL3Cache {
+    FlushNvmeCache {
         reply: std_mpsc::SyncSender<Result<(), EngineError>>,
     },
     PrefixCacheStats {
@@ -297,9 +294,15 @@ impl BatchSlotBackend for RunnerState {
         next_tok: Option<i32>,
         cache_plan: &PromptCachePlan,
     ) -> Result<(), EngineError> {
-        let allow_l3 = self.cache.effective_allow_l3(cache_plan);
-        self.cache
-            .save_checkpoint_slot(&mut self.model, slot, prompt_ids, next_tok, None, allow_l3)
+        let allow_nvme = self.cache.effective_allow_nvme(cache_plan);
+        self.cache.save_checkpoint_slot(
+            &mut self.model,
+            slot,
+            prompt_ids,
+            next_tok,
+            None,
+            allow_nvme,
+        )
     }
     fn prefill_chunk_slot(
         &mut self,
@@ -490,8 +493,7 @@ impl ServingActorBackend for RunnerState {
     }
     fn handle_clear_prefix_cache(&mut self) {
         self.cache.invalidate_l1();
-        self.cache.clear_l2();
-        self.cache.flush_l3();
+        self.cache.flush_nvme();
     }
     fn handle_set_vocab_pieces(&mut self, vocab: Arc<Vec<Vec<u8>>>) {
         self.structured_cache.set_vocab_pieces(vocab);
@@ -524,13 +526,8 @@ impl ServingActorBackend for RunnerState {
                 self.cache.invalidate_l1();
                 let _ = reply.send(reset_states(&mut self.model));
             }
-            FlashCustomCmd::ClearL2Cache { reply } => {
-                self.cache.invalidate_l1();
-                self.cache.clear_l2();
-                let _ = reply.send(Ok(()));
-            }
-            FlashCustomCmd::FlushL3Cache { reply } => {
-                self.cache.flush_l3();
+            FlashCustomCmd::FlushNvmeCache { reply } => {
+                self.cache.flush_nvme();
                 let _ = reply.send(Ok(()));
             }
             FlashCustomCmd::PrefixCacheStats { reply } => {
@@ -621,7 +618,7 @@ impl ServingActorBackend for RunnerState {
                     .map_err(EngineError::into_server_error)
                 }
             } else {
-                let allow_l3 = !is_multimodal && cache.effective_allow_l3(&req.cache_plan);
+                let allow_nvme = !is_multimodal && cache.effective_allow_nvme(&req.cache_plan);
                 let prior_lcp = if is_multimodal {
                     0
                 } else {
@@ -631,7 +628,7 @@ impl ServingActorBackend for RunnerState {
                     model,
                     cache,
                     is_multimodal,
-                    allow_l3,
+                    allow_nvme,
                     prior_lcp,
                 };
                 run_standard_decode(
@@ -807,7 +804,7 @@ struct FlashStandardOps<'a> {
     model: &'a mut LoadedModel,
     cache: &'a mut PrefixCacheManager,
     is_multimodal: bool,
-    allow_l3: bool,
+    allow_nvme: bool,
     prior_lcp: usize,
 }
 
@@ -849,7 +846,7 @@ impl StandardDecodeOps for FlashStandardOps<'_> {
         if !self.is_multimodal {
             let _ = self
                 .cache
-                .save_checkpoint(self.model, prefix, next_tok, None, self.allow_l3);
+                .save_checkpoint(self.model, prefix, next_tok, None, self.allow_nvme);
         }
     }
     fn decode_one(
@@ -892,8 +889,8 @@ fn execute_forward_greedy_parity_cached(
         ref mut cache,
         ..
     } = *st;
-    let (allow_l3, prior_lcp) = (
-        cache.effective_allow_l3(cache_plan),
+    let (allow_nvme, prior_lcp) = (
+        cache.effective_allow_nvme(cache_plan),
         cache.best_recent_lcp(prompt_ids),
     );
     let t_pre = Instant::now();
@@ -901,12 +898,12 @@ fn execute_forward_greedy_parity_cached(
     let mut off = outcome.cached_tokens;
     for cp in build_checkpoints(prompt_ids.len(), off, prior_lcp, cache_plan) {
         prefill_tokens(model, &prompt_ids[off..cp], off, false, false)?;
-        cache.save_checkpoint(model, &prompt_ids[..cp], None, None, allow_l3)?;
+        cache.save_checkpoint(model, &prompt_ids[..cp], None, None, allow_nvme)?;
         off = cp;
     }
     let (first_tok, logits_opt) = prefill_tokens(model, &prompt_ids[off..], off, true, true)?;
     let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
-    cache.save_checkpoint(model, prompt_ids, Some(first_tok), None, allow_l3)?;
+    cache.save_checkpoint(model, prompt_ids, Some(first_tok), None, allow_nvme)?;
 
     let (generated_ids, decode_ms) =
         run_greedy_decode_steps(prompt_ids.len(), first_tok, gen_steps, |tok, pos| {
@@ -1009,24 +1006,18 @@ impl FlashNextRunner {
             .custom_rpc(|reply| FlashCustomCmd::Reset { reply })
     }
 
-    /// Clears L1 resident tracking and L2 host RAM checkpoints (preserving L3 NVMe).
-    pub fn clear_l2_cache(&self) -> Result<(), EngineError> {
-        self.actor
-            .custom_rpc(|reply| FlashCustomCmd::ClearL2Cache { reply })
-    }
-
-    /// Invalidates L1/L2 in-memory caches and flushes pending L3 writes.
+    /// Invalidates L1 resident tracking and flushes pending L2 NVMe writes.
     pub fn clear_prefix_cache(&self) -> Result<(), EngineError> {
         self.actor.clear_prefix_cache()
     }
 
-    /// Blocks until all queued async L3 NVMe writes finish hitting disk.
-    pub fn flush_l3_cache(&self) -> Result<(), EngineError> {
+    /// Blocks until all queued async L2 NVMe writes finish hitting disk.
+    pub fn flush_nvme_cache(&self) -> Result<(), EngineError> {
         self.actor
-            .custom_rpc(|reply| FlashCustomCmd::FlushL3Cache { reply })
+            .custom_rpc(|reply| FlashCustomCmd::FlushNvmeCache { reply })
     }
 
-    /// Returns current L1/L2/L3 prefix cache counters.
+    /// Returns current 2-tier (L1 VRAM / L2 NVMe) prefix cache counters.
     pub fn prefix_cache_stats(&self) -> Result<PrefixCacheStats, EngineError> {
         self.actor
             .custom_rpc(|reply| FlashCustomCmd::PrefixCacheStats { reply })
@@ -1046,7 +1037,7 @@ impl FlashNextRunner {
         self.actor.forward_greedy_parity(prompt_ids, gen_steps)
     }
 
-    /// Runs L1/L2/L3 prefix-cached prefill + greedy decode, returning full FP32 logits for parity gates.
+    /// Runs 2-tier (L1/L2 NVMe) prefix-cached prefill + greedy decode, returning full FP32 logits for parity gates.
     pub fn forward_greedy_parity_cached(
         &self,
         prompt_ids: &[i32],

@@ -2,4 +2,3 @@
 
 mod nvme_format;
 mod nvme_prefix_store;
-mod radix_l2;

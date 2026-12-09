@@ -1,5 +1,5 @@
 //! Binary types, content-addressed hashes, 4 KiB-aligned `.blk` headers, and bounds-checked
-//! `index.bin` (v5) codec for the L3 NVMe KV block pool.
+//! `index.bin` (v5) codec for the L2 NVMe KV block pool.
 
 use crate::kv::error::KvError;
 use sha2::{Digest, Sha256};
@@ -13,7 +13,7 @@ pub use xedeek_core::fnv1a_64;
 pub const DIRECT_IO_ALIGN: usize = 4096;
 /// Maximum logical payload bytes stored in one content-addressed KV pool block (`1 MiB`).
 pub const KV_BLOCK_DATA_BYTES: usize = 1024 * 1024;
-/// Default bounded in-memory prefetch cache budget for multi-session L3 warm-up (`64 MiB`).
+/// Default bounded in-memory prefetch cache budget for multi-session L2 NVMe warm-up (`64 MiB`).
 pub const DEFAULT_PREFETCH_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// Magic header for `index.bin`.
 pub const INDEX_MAGIC: [u8; 8] = *b"XDKIDX01";

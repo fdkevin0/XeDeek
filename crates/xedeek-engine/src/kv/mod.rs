@@ -1,41 +1,35 @@
 //! Safe Rust KV cache management for XeDeek:
 //! - [`DraftKvWindow`]: deterministic sink + sliding-window physical slot mapper.
-//! - [`RadixPrefixIndex`]: index-based L2 radix prefix tree with zero key duplication.
-//! - [`NvmePrefixStore`]: crash-safe L3 NVMe SSD prefix store with H-GDSF eviction and
-//!   lock-free `fsync`/unlink.
+//! - [`NvmePrefixStore`]: crash-safe L2 NVMe SSD prefix store with content-addressed `1 MiB`
+//!   `O_DIRECT` + `io_uring` blocks, H-GDSF eviction, linearizable async writes, and lock-free
+//!   `fsync`/unlink.
 //!
 //! Enforces `#![forbid(unsafe_code)]`.
 //!
 //! # Example
 //!
 //! ```
-//! use xedeek_engine::kv::{DraftKvWindow, RadixPrefixIndex, KV_PAGE_TOKENS};
+//! use xedeek_engine::kv::{DraftKvWindow, KV_PAGE_TOKENS};
 //!
 //! let win = DraftKvWindow::default();
 //! win.validate().unwrap();
 //! assert_eq!(win.physical_slot(4352), 256);
-//!
-//! let mut l2 = RadixPrefixIndex::new(4).unwrap();
-//! let block: [i32; KV_PAGE_TOKENS] = [42; KV_PAGE_TOKENS];
-//! let inserted = l2.insert_block(0, &block).unwrap();
-//! assert!(inserted.inserted_new);
-//! assert_eq!(l2.match_prefix(&block).matched_blocks, 1);
+//! assert_eq!(KV_PAGE_TOKENS, 64);
 //! ```
 
 pub mod draft_window;
 pub mod error;
 pub mod nvme;
 pub(crate) mod paged;
-pub mod radix_l2;
 
 pub use draft_window::{DraftKvWindow, DRAFT_KV_ALIGN_TOKENS};
 pub use error::KvError;
 pub use nvme::{
     DiskCheckpointMeta, NvmePrefixStore, NvmePrefixStoreConfig, PrefixHash, DIRECT_IO_ALIGN,
 };
-pub use radix_l2::{
-    InsertResult, PrefixBlockKey, RadixMatchResult, RadixPrefixIndex, KV_PAGE_TOKENS,
-};
+
+/// Tokens per paged KV cache page (`64` tokens, aligned with ESIMD attention tiles).
+pub const KV_PAGE_TOKENS: usize = 64;
 
 /// Minimum prefix length eligible for checkpointing (`16` tokens for exact/short prefixes).
 pub const MIN_EXACT_PREFIX_LEN: usize = 16;

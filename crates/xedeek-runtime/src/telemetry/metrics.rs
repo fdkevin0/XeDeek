@@ -162,14 +162,14 @@ impl ServerMetrics {
         self.state.record_http_rejection(status_code);
     }
 
-    /// Records a prefix-cache lookup tier outcome (`0`=miss, `1`=l1, `2`=l2, `3`=l3).
+    /// Records a prefix-cache lookup tier outcome (`0`=miss, `1`=l1 VRAM, `2`=l2 NVMe).
     pub fn record_prefix_cache_tier(&self, tier: i32) {
         self.state.record_prefix_cache_tier(tier);
     }
 
-    /// Updates L3 NVMe persistent prefix-cache statistics.
-    pub fn update_l3_cache_stats(&self, hits: u64, entries: u64, disk_bytes: u64) {
-        self.state.update_l3_cache_stats(hits, entries, disk_bytes);
+    /// Updates L2 NVMe persistent prefix-cache statistics.
+    pub fn update_l2_cache_stats(&self, hits: u64, entries: u64, disk_bytes: u64) {
+        self.state.update_l2_cache_stats(hits, entries, disk_bytes);
     }
 
     /// Records live token progress for the in-flight request tracked under `request_id`.

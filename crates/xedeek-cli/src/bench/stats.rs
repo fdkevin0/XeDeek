@@ -115,7 +115,7 @@ const fn splitmix64(state: &mut u64) -> u64 {
 ///
 /// - In [`CacheMode::Cold`], mixes `(seed, sweep_salt, rep)` into both the PRNG seed and
 ///   a leading unique salt pair so consecutive sweep points (`pp512`, `pp4096`, `tg32`, ...)
-///   and repetitions never collide in L1/L2/L3 prefix caches.
+///   and repetitions never collide in L1/L2 prefix caches.
 /// - In [`CacheMode::Warm`], ignores `rep` so warmup and all measured repetitions of a
 ///   sweep point share the identical prompt sequence.
 #[must_use]

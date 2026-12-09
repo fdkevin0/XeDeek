@@ -731,6 +731,7 @@ fn http_503_rejection_and_session_stop_last_gauge_reset() {
     assert!(js["host"].get("gpu_vram_total_bytes").is_none());
     assert!(js["counters"].get("requests_by_finish").is_none());
     assert!(js["counters"].get("http_rejections").is_none());
+    assert!(js["counters"].get("l2_hits_total").is_none());
     assert!(js["counters"].get("l3_hits_total").is_none());
     assert!(js.get("queued_requests").is_none());
 

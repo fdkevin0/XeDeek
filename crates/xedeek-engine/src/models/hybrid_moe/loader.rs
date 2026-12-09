@@ -8,7 +8,9 @@ use xedeek_hf::{
     inspect_hf_dir, load_moe_experts_layer, load_tensor_f16_bytes, probe_expert_dtypes,
     SafetensorsLoader,
 };
-use xedeek_l0::{ArenaAlloc, DeviceArena, KernelCatalog, KernelUnit, L0Context, L0Runtime};
+use xedeek_l0::{
+    ArenaAlloc, DeviceArena, KernelCatalog, KernelUnit, L0Context, L0Runtime, PinnedHostBuffer,
+};
 
 use crate::causal_target::{with_upload_ring, AuxCaptureBuf, DevSlice, ExpertQuant, MAX_VERIFY_M};
 use crate::flash_next::prep::budget::PREFILL_CHUNK_M;
@@ -28,6 +30,7 @@ use crate::models::hybrid_moe_exec::{
 use crate::models::loader::{
     load_embed_and_lm_head, opt_slice, reserve_if, ArenaUploader, LinearAlloc, QkvWeight,
 };
+use crate::models::nvme_cache::{NvmeStateCache, NVME_STAGE_CAP_BYTES};
 use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
 use crate::EngineError;
 
@@ -46,6 +49,8 @@ pub(crate) struct HybridMoeState {
     pub(crate) d_final_norm: DevSlice,
     pub(crate) layers: Vec<HybridMoeLayerWeights>,
     pub(crate) kv: PagedKvDevice,
+    pub(crate) nvme_cache: NvmeStateCache,
+    pub(crate) nvme_stage: Option<PinnedHostBuffer>,
     pub(crate) lm_head: LmHeadDevice,
     pub(crate) aux: AuxCaptureBuf,
     pub(crate) ws: HybridMoeWorkspace,
@@ -376,10 +381,26 @@ pub(crate) fn load_state(
     let max_slots = opts.max_batch_size.clamp(1, MAX_HYBRID_MOE_BATCH_SIZE);
     let kv = PagedKvDevice::new_with_shared_pool(
         &ctx,
-        PagedKvConfig::from_qwen3_config(&cfg, max_ctx, opts.kv_quant, opts.l2_cache_mb)?,
+        PagedKvConfig::from_qwen3_config(&cfg, max_ctx, opts.kv_quant)?,
         max_slots,
         shared_kv_pages,
     )?;
+    let fp = format!(
+        "hybrid-moe|fp={}|kv={:?}|ctx={max_ctx}|l={}|h={}",
+        manifest.fingerprint, opts.kv_quant, cfg.num_hidden_layers, cfg.hidden_size
+    );
+    let nvme_cache = NvmeStateCache::open(
+        opts.kv_cache_dir.as_deref(),
+        opts.kv_cache_disk_gb,
+        opts.kv_cache_ttl_hours,
+        fp,
+    )?;
+    let nvme_stage = if nvme_cache.enabled() {
+        let stage_bytes = kv.bytes_per_page().max(NVME_STAGE_CAP_BYTES);
+        Some(PinnedHostBuffer::alloc_aligned(&ctx, stage_bytes)?)
+    } else {
+        None
+    };
     let (embed_tokens_f16, lm_head) =
         load_embed_and_lm_head(&loader, &ctx, list, &manifest, &cfg, MAX_VERIFY_M)?;
     let ws = HybridMoeWorkspace::allocate(&ctx, list, &cfg, max_ctx, max_chunk_m, need_qkv_planar)?;
@@ -428,6 +449,8 @@ pub(crate) fn load_state(
         d_final_norm,
         layers,
         kv,
+        nvme_cache,
+        nvme_stage,
         lm_head,
         aux: AuxCaptureBuf::new(),
         ws,

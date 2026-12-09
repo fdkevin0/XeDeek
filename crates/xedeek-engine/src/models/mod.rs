@@ -1,9 +1,9 @@
-//! Model-family inference runners and shared causal/MoE/L2/loader primitives.
+//! Model-family inference runners and shared causal/MoE/NVMe/loader primitives.
 
 pub(crate) mod causal;
 pub(crate) mod hybrid_moe_exec;
-pub(crate) mod l2_cache;
 pub(crate) mod loader;
+pub(crate) mod nvme_cache;
 
 pub mod gpt_oss;
 pub mod hybrid_moe;

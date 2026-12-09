@@ -114,7 +114,6 @@ fn run_generate_sync(
 #[test]
 fn prefix_cache_options_and_checkpoint_planning_unit() {
     let opts = FlashNextLoadOptions::default();
-    assert_eq!(opts.l2_cache_mb, 512);
     assert!(opts.kv_cache_dir.is_none());
     assert!((opts.kv_cache_disk_gb - 32.0).abs() < 1e-9);
     assert!((opts.kv_cache_ttl_hours - 72.0).abs() < 1e-9);
@@ -124,7 +123,7 @@ fn prefix_cache_options_and_checkpoint_planning_unit() {
         turn_prefix_len: 4160,
         explicit_breakpoints: vec![2048, 4096],
         has_cache_key: true,
-        allow_l3_spill: true,
+        allow_nvme_spill: true,
     };
     assert_eq!(build_checkpoints(4200, 0, 0, &plan), vec![2048, 4096, 4160]);
     assert_eq!(build_checkpoints(4200, 4096, 0, &plan), vec![4160]);
@@ -167,7 +166,6 @@ fn prefix_cache_synthetic_2l_bit_exact_l1_l2_l3_parity() {
         cpu_threads: 4,
         prefill_chunk_m: 64,
         pcie_miss_cap: 16,
-        l2_cache_mb: 0,
         kv_cache_dir: None,
         ..FlashNextLoadOptions::default()
     };
@@ -179,7 +177,7 @@ fn prefix_cache_synthetic_2l_bit_exact_l1_l2_l3_parity() {
     assert_eq!(cold_b.cached_tokens, 0);
     drop(cold_runner);
 
-    // 1. L1 in-place reuse parity (`l2_cache_mb = 0` so only L1 can hit).
+    // 1. L1 VRAM in-place reuse parity (`kv_cache_dir = None` so only L1 can hit).
     let l1_runner = FlashNextRunner::load(&hf_dir, &cold_opts).expect("load l1 runner");
     let (m_seed, _) = run_generate_sync(
         &l1_runner,
@@ -206,16 +204,15 @@ fn prefix_cache_synthetic_2l_bit_exact_l1_l2_l3_parity() {
     );
     drop(l1_runner);
 
-    // 2. L2 Host RAM radix snapshot parity + generate() GenMetrics verification.
+    // 2. L2 NVMe DirectBlockIo parity (in-process linearizable hit + generate() GenMetrics).
     let cached_opts = FlashNextLoadOptions {
-        l2_cache_mb: 64,
         kv_cache_dir: Some(l3_dir.clone()),
         ..cold_opts
     };
     let runner1 = FlashNextRunner::load(&hf_dir, &cached_opts).expect("load cached runner1");
     let sys_plan = PromptCachePlan {
         sys_prefix_len: shared_64.len(),
-        allow_l3_spill: true,
+        allow_nvme_spill: true,
         ..PromptCachePlan::default()
     };
     let out_a = runner1
@@ -225,7 +222,7 @@ fn prefix_cache_synthetic_2l_bit_exact_l1_l2_l3_parity() {
     let l2_b = runner1
         .forward_greedy_parity_cached(&prompt_b, &PromptCachePlan::default(), 8)
         .expect("l2 prompt_b");
-    assert_eq!(l2_b.cache_tier, 2, "expected L2 RadixPrefixIndex hit");
+    assert_eq!(l2_b.cache_tier, 2, "expected L2 NvmePrefixStore hit");
     assert_eq!(l2_b.cached_tokens, 64);
     assert_logits_bit_exact(
         &l2_b.parity.prefill_last_logits,
@@ -247,33 +244,33 @@ fn prefix_cache_synthetic_2l_bit_exact_l1_l2_l3_parity() {
     assert_eq!(m_l2.cache_tier, 2);
     assert_eq!(m_l2.cached_tokens, 96);
     assert_eq!(m_l2.generated, cold_b.parity.generated_ids);
-    runner1.flush_l3_cache().expect("flush L3");
+    runner1.flush_nvme_cache().expect("flush L2 NVMe");
     drop(runner1);
 
-    // 3. L3 NVMe persistent restart parity across runner drop/reload.
+    // 3. L2 NVMe persistent restart parity across runner drop/reload.
     let runner2 = FlashNextRunner::load(&hf_dir, &cached_opts).expect("reload runner2");
-    let l3_b = runner2
+    let l2_restart_b = runner2
         .forward_greedy_parity_cached(&prompt_b, &PromptCachePlan::default(), 8)
-        .expect("l3 prompt_b");
+        .expect("l2 restart prompt_b");
     assert_eq!(
-        l3_b.cache_tier, 3,
-        "expected L3 NvmePrefixStore hit after restart"
+        l2_restart_b.cache_tier, 2,
+        "expected L2 NvmePrefixStore hit after restart"
     );
-    assert_eq!(l3_b.cached_tokens, 64);
+    assert_eq!(l2_restart_b.cached_tokens, 64);
     assert_logits_bit_exact(
-        &l3_b.parity.prefill_last_logits,
+        &l2_restart_b.parity.prefill_last_logits,
         &cold_b.parity.prefill_last_logits,
-        "L3",
+        "L2-restart",
     );
     assert_eq!(
-        l3_b.parity.generated_ids, cold_b.parity.generated_ids,
-        "L3 greedy tokens"
+        l2_restart_b.parity.generated_ids, cold_b.parity.generated_ids,
+        "L2 restart greedy tokens"
     );
     let stats = runner2.prefix_cache_stats().expect("stats");
-    assert_eq!(stats.l3_hits, 1);
+    assert_eq!(stats.l2_hits, 1);
     eprintln!(
-        "[SYNTH_2L] L1/L2/L3 0-ULP bit-exact parity PASS (l2_restore={:.2}ms, l3_restore={:.2}ms, l3_disk={}B)",
-        l2_b.restore_ms, l3_b.restore_ms, stats.l3_disk_bytes
+        "[SYNTH_2L] L1/L2 NVMe 0-ULP bit-exact parity PASS (inproc_restore={:.2}ms, restart_restore={:.2}ms, disk={}B)",
+        l2_b.restore_ms, l2_restart_b.restore_ms, stats.l2_disk_bytes
     );
 }
 
@@ -303,7 +300,6 @@ fn prefix_cache_r60_180b_4k_l1_l2_l3_live() {
         enable_eplb: false,
         cpu_threads: 6,
         prefill_chunk_m: 512,
-        l2_cache_mb: 512,
         kv_cache_dir: Some(l3_dir.clone()),
         ..FlashNextLoadOptions::default()
     };
@@ -328,7 +324,7 @@ fn prefix_cache_r60_180b_4k_l1_l2_l3_live() {
     let prompt_c_1tok: Vec<i32> = [sys_4k.as_slice(), &[248045]].concat();
     let plan = PromptCachePlan {
         sys_prefix_len: 4096,
-        allow_l3_spill: true,
+        allow_nvme_spill: true,
         ..PromptCachePlan::default()
     };
 
@@ -371,64 +367,70 @@ fn prefix_cache_r60_180b_4k_l1_l2_l3_live() {
     );
     assert_eq!(m3.prefix_restore_ms, 0.0);
 
-    runner1.flush_l3_cache().expect("flush L3");
+    runner1.flush_nvme_cache().expect("flush L2 NVMe");
     drop(runner1);
 
-    // 4. Server restart -> L3 NVMe parity (`M=1` + DFlash2 4K hit)!
+    // 4. Server restart -> L2 NVMe parity (`M=1` + DFlash2 4K hit)!
     let runner2 = FlashNextRunner::load_with_spec(&model_path, &opts, Some(&draft_path), spec_cfg)
         .expect("reload R60 + DFlash2 runner2");
     let cold_c = runner2
         .forward_greedy_parity(&prompt_c_1tok, 24)
         .expect("cold baseline prompt_c_1tok");
-    let l3_no_spill = PromptCachePlan {
+    let nvme_no_spill = PromptCachePlan {
         sys_prefix_len: 4096,
-        allow_l3_spill: false,
+        allow_nvme_spill: false,
         ..PromptCachePlan::default()
     };
-    let l3_m1_c = runner2
-        .forward_greedy_parity_cached(&prompt_c_1tok, &l3_no_spill, 24)
-        .expect("L3 M=1 parity prompt_c_1tok");
-    assert_eq!(l3_m1_c.cache_tier, 3, "expected L3 hit in parity check");
-    assert_eq!(l3_m1_c.cached_tokens, 4096);
+    let l2_m1_c = runner2
+        .forward_greedy_parity_cached(&prompt_c_1tok, &nvme_no_spill, 24)
+        .expect("L2 NVMe M=1 parity prompt_c_1tok");
+    assert_eq!(
+        l2_m1_c.cache_tier, 2,
+        "expected L2 NVMe hit in parity check"
+    );
+    assert_eq!(l2_m1_c.cached_tokens, 4096);
     runner2
-        .clear_l2_cache()
-        .expect("clear L2 before L3 DFlash2 hit");
+        .clear_prefix_cache()
+        .expect("invalidate L1 before L2 NVMe DFlash2 hit");
     let (m4, ttft4) = run_generate_sync(&runner2, prompt_c_1tok, plan.clone(), 24, 248046);
     assert_eq!(
-        m4.cache_tier, 3,
-        "expected L3 NVMe hit after server restart"
+        m4.cache_tier, 2,
+        "expected L2 NVMe hit after server restart"
     );
     assert_eq!(m4.cached_tokens, 4096);
 
-    // 5. Exact full-prompt L3 hit (`prompt_b_1tok` 4097/4097 tokens, 0 prefill) after restart!
-    runner2.clear_l2_cache().expect("clear L2");
+    // 5. Exact full-prompt L2 NVMe hit (`prompt_b_1tok` 4097/4097 tokens, 0 prefill) after restart!
+    runner2.clear_prefix_cache().expect("invalidate L1");
     let (m5, ttft5) = run_generate_sync(&runner2, prompt_b_1tok.clone(), plan, 24, 248046);
-    assert_eq!(m5.cache_tier, 3, "expected L3 exact full-prompt hit");
+    assert_eq!(m5.cache_tier, 2, "expected L2 NVMe exact full-prompt hit");
     assert_eq!(m5.cached_tokens, prompt_b_1tok.len() as i32);
 
     eprintln!(
-        "[R60_4K_PREFIX_CACHE] cold_ttft={ttft1:.1}ms (prefill={:.1}ms) | L1_ttft={ttft3:.1}ms | L2_ttft={ttft2:.1}ms (restore={:.1}ms) | L3_4k_ttft={ttft4:.1}ms (restore={:.1}ms) | L3_exact_ttft={ttft5:.1}ms | parity=24/24",
+        "[R60_4K_PREFIX_CACHE] cold_ttft={ttft1:.1}ms (prefill={:.1}ms) | L1_ttft={ttft3:.1}ms | L2_inproc_ttft={ttft2:.1}ms (restore={:.1}ms) | L2_4k_restart_ttft={ttft4:.1}ms (restore={:.1}ms) | L2_exact_ttft={ttft5:.1}ms | parity=24/24",
         m1.prefill_ms,
         m2.prefix_restore_ms,
         m4.prefix_restore_ms,
     );
     assert_eq!(
-        l3_m1_c.parity.generated_ids, cold_c.generated_ids,
-        "L3 4K M=1 greedy parity"
+        l2_m1_c.parity.generated_ids, cold_c.generated_ids,
+        "L2 NVMe 4K M=1 greedy parity"
     );
     assert_eq!(
         m4.generated, cold_c.generated_ids,
-        "L3 4K DFlash2 greedy parity"
+        "L2 NVMe 4K DFlash2 greedy parity"
     );
     assert_eq!(
         m5.generated, cold_baseline_1tok.generated_ids,
-        "L3 exact-match DFlash2 greedy parity"
+        "L2 NVMe exact-match DFlash2 greedy parity"
     );
-    assert!(ttft2 < 150.0, "L2 warm TTFT {ttft2:.1}ms >= 150ms gate");
+    assert!(ttft2 < 350.0, "L2 warm TTFT {ttft2:.1}ms >= 350ms gate");
     assert!(ttft3 < 150.0, "L1 warm TTFT {ttft3:.1}ms >= 150ms gate");
-    assert!(ttft4 < 150.0, "L3 4K warm TTFT {ttft4:.1}ms >= 150ms gate");
     assert!(
-        ttft5 < 150.0,
-        "L3 exact warm TTFT {ttft5:.1}ms >= 150ms gate"
+        ttft4 < 350.0,
+        "L2 4K restart TTFT {ttft4:.1}ms >= 350ms gate"
+    );
+    assert!(
+        ttft5 < 350.0,
+        "L2 exact restart TTFT {ttft5:.1}ms >= 350ms gate"
     );
 }

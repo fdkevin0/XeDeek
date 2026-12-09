@@ -103,9 +103,9 @@ atomic_u64_group! { SessionCounters, SessionCountersSnap {
     spec_proposed_tokens_total, spec_accepted_tokens_total, spec_verify_rounds_total,
     verify_route_wait_us_total, verify_cpu_cold_us_total, draft_us_total,
     lm_head_us_total, commit_us_total, submit_gap_us_total,
-    prefix_tier_l1, prefix_tier_l2, prefix_tier_l3, prefix_tier_miss,
+    prefix_tier_l1, prefix_tier_l2, prefix_tier_miss,
     eplb_promotions_total, prefill_promotions_total, decode_promotions_total,
-    l3_hits, l3_entries, l3_disk_bytes,
+    l2_hits, l2_entries, l2_disk_bytes,
     nvme_read_bytes_total, nvme_write_bytes_total, majflt_total, ddr5_read_bytes_total,
     pcie_h2d_bytes_total, pcie_d2h_bytes_total, vram_read_bytes_total, gpu_joules_uj_total,
     cpu_utime_us_total, cpu_stime_us_total, cpu_nivcsw_total,
@@ -470,17 +470,16 @@ impl MetricsState {
             0 => &self.counters.prefix_tier_miss,
             1 => &self.counters.prefix_tier_l1,
             2 => &self.counters.prefix_tier_l2,
-            3 => &self.counters.prefix_tier_l3,
             _ => return,
         };
         slot.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn update_l3_cache_stats(&self, hits: u64, entries: u64, disk_bytes: u64) {
-        self.counters.l3_hits.store(hits, Ordering::Relaxed);
-        self.counters.l3_entries.store(entries, Ordering::Relaxed);
+    pub(crate) fn update_l2_cache_stats(&self, hits: u64, entries: u64, disk_bytes: u64) {
+        self.counters.l2_hits.store(hits, Ordering::Relaxed);
+        self.counters.l2_entries.store(entries, Ordering::Relaxed);
         self.counters
-            .l3_disk_bytes
+            .l2_disk_bytes
             .store(disk_bytes, Ordering::Relaxed);
     }
 

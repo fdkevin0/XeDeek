@@ -88,7 +88,7 @@ impl TestStore {
         self.now.store(BASE_EPOCH + dt, Ordering::SeqCst);
     }
     fn stats(&self) -> (usize, u64) {
-        (self.s().l3_entries(), self.s().l3_disk_bytes())
+        (self.s().entries(), self.s().disk_bytes())
     }
     fn blk_path(&self, bh: PrefixHash) -> PathBuf {
         self.tmp
@@ -154,21 +154,16 @@ impl TestStore {
     }
     fn gc_snap(&self) -> (usize, usize, usize, u64) {
         let s = self.s();
-        (
-            s.gc(),
-            s.l3_entries(),
-            s.l3_unique_blocks(),
-            s.l3_disk_bytes(),
-        )
+        (s.gc(), s.entries(), s.unique_blocks(), s.disk_bytes())
     }
     fn pool_snap(&self) -> (usize, usize, u64, u64, u64) {
         let s = self.s();
         (
-            s.l3_entries(),
-            s.l3_unique_blocks(),
-            s.l3_blocks_written(),
-            s.l3_blocks_deduped(),
-            s.l3_disk_bytes(),
+            s.entries(),
+            s.unique_blocks(),
+            s.blocks_written(),
+            s.blocks_deduped(),
+            s.disk_bytes(),
         )
     }
 }
@@ -191,13 +186,13 @@ fn async_store_flush_and_full_reload_across_restart() {
     let (exp_s, exp_a) = (slab(slen, 0x3a), aux(alen, 0x1100));
     t.put_aux("q3a-autoround-fp", &toks, &exp_s, Some(999), (0, 6), &exp_a);
     t.s().flush();
-    let d = t.s().l3_disk_bytes();
-    assert_eq!((t.s().l3_entries(), t.s().l3_stores()), (1, 1));
+    let d = t.s().disk_bytes();
+    assert_eq!((t.s().entries(), t.s().stores()), (1, 1));
     assert!(d > 0 && d.is_multiple_of(DIRECT_IO_ALIGN as u64));
 
     t.tick(60);
     t.reopen();
-    assert!(t.s().l3_entries() == 1 && t.s().l3_disk_bytes() > 0);
+    assert!(t.s().entries() == 1 && t.s().disk_bytes() > 0);
 
     let query = [10, 20, 30, 40, 50, 60, 70, 80];
     let m = t
@@ -214,7 +209,7 @@ fn async_store_flush_and_full_reload_across_restart() {
     assert_eq!((m.gdn_conv_bytes, m.gdn_rec_bytes), (1024, 2048));
 
     let (dst_s, dst_a) = t.load_aux(&m, 12288, slen, alen).unwrap();
-    assert_eq!(t.s().l3_hits(), 1);
+    assert_eq!(t.s().hits(), 1);
     assert_eq!((&dst_s[..slen], &dst_a[..]), (&exp_s[..], &exp_a[..]));
     assert!(t.find_ex("q3a-w3a16-fp", &query, true, true).is_none());
 }
@@ -277,7 +272,7 @@ fn startup_cleans_torn_tmp_and_orphan_blk_files() {
     };
     let store = NvmePrefixStore::new(cfg).unwrap();
     assert!(!torn_idx.exists() && !torn_blk.exists() && !orphan_blk.exists());
-    assert_eq!((store.l3_entries(), store.l3_disk_bytes()), (0, 0));
+    assert_eq!((store.entries(), store.disk_bytes()), (0, 0));
 }
 
 #[test]
@@ -293,7 +288,7 @@ fn hgdsf_eviction_protects_longer_higher_hit_and_freshly_written_entries() {
     t.put_4k("fp-hgdsf", &short_newer, Some(1), 2);
     t.tick(50);
     t.put_4k("fp-hgdsf", &mid, Some(1), 3);
-    assert_eq!(t.s().l3_entries(), 2);
+    assert_eq!(t.s().entries(), 2);
     assert!(
         t.has("fp-hgdsf", &long_old) && !t.has("fp-hgdsf", &short_newer) && t.has("fp-hgdsf", &mid)
     );
@@ -301,7 +296,7 @@ fn hgdsf_eviction_protects_longer_higher_hit_and_freshly_written_entries() {
     let short_fresh = [9, 8, 7, 6];
     t.tick(50);
     t.put_4k("fp-hgdsf", &short_fresh, Some(1), 4);
-    assert!(t.s().l3_entries() == 2 && t.has("fp-hgdsf", &short_fresh));
+    assert!(t.s().entries() == 2 && t.has("fp-hgdsf", &short_fresh));
 }
 
 #[test]
@@ -353,7 +348,7 @@ fn stale_non_v5_index_is_discarded_and_recreated_cleanly() {
     fs::write(t.tmp.path().join("index.bin"), &stale).unwrap();
 
     t.reopen();
-    assert_eq!(t.s().l3_entries(), 0);
+    assert_eq!(t.s().entries(), 0);
 
     let toks = [200, 201, 202, 203, 204, 205];
     let mut m = meta("fp-v4-fresh", &toks, 4096, Some(613), None);
@@ -361,7 +356,7 @@ fn stale_non_v5_index_is_discarded_and_recreated_cleanly() {
     t.s().store_async(m, Some(slab(4096, 0x55)), 4096, None);
     t.s().flush();
     t.reopen();
-    assert_eq!(t.s().l3_entries(), 1);
+    assert_eq!(t.s().entries(), 1);
     assert_eq!(
         t.find("fp-v4-fresh", &toks).unwrap().hot_expert_sketch,
         [11u16, 22, 33, 0xffff]
@@ -409,11 +404,7 @@ fn r58_exact_match_aux_completeness_and_backpressure() {
     let buf = slab(64 * 1024, 0x42);
     bp.put("fp-bp", &[1, 2, 3, 4], &buf, Some(1));
     assert_eq!(
-        (
-            Arc::strong_count(&buf),
-            bp.s().l3_stores(),
-            bp.s().l3_entries()
-        ),
+        (Arc::strong_count(&buf), bp.s().stores(), bp.s().entries()),
         (1, 1, 1)
     );
     assert_eq!(
@@ -503,11 +494,42 @@ fn prefetch_session_blocks_warms_cache_for_bit_exact_hit() {
     t.reopen();
 
     let hit = t.find_ex("fp-prefetch", &toks, false, true).unwrap();
-    assert_eq!((hit.block_hashes.len(), t.s().l3_prefetch_hits()), (3, 0));
+    assert_eq!((hit.block_hashes.len(), t.s().prefetch_hits()), (3, 0));
     t.s().prefetch_session_blocks(&hit);
     t.s().flush();
 
     let (dst_s, dst_a) = t.load_aux(&hit, buf.len(), buf.len(), a.len()).unwrap();
-    assert_eq!((t.s().l3_prefetch_hits(), t.s().l3_hits()), (3, 1));
+    assert_eq!((t.s().prefetch_hits(), t.s().hits()), (3, 1));
     assert_eq!((dst_s, dst_a), (buf.to_vec(), a.to_vec()));
+}
+
+#[test]
+fn linearizable_read_through_and_has_exact_before_flush() {
+    let t = TestStore::new();
+    let toks = [101, 102, 103, 104, 105, 106, 107, 108];
+    let buf = slab(64 * 1024, 0x3d);
+    let mut meta = DiskCheckpointMeta::new("fp-lin", toks.to_vec(), buf.len() as u64);
+    meta.has_next_token = true;
+    meta.next_token = 999;
+
+    assert!(!t.s().has_exact("fp-lin", &toks, false, false));
+    t.s()
+        .store_async(meta, Some(Arc::clone(&buf)), buf.len(), None);
+
+    // Immediately visible via pending write queue even before flush() completes.
+    assert!(t.s().has_exact("fp-lin", &toks, true, false));
+    assert!(!t.s().has_exact("fp-lin", &toks, true, true));
+    let hit = t
+        .s()
+        .find_longest_prefix("fp-lin", &toks, false, false, 0, 0)
+        .expect("pending write must be visible immediately");
+    assert_eq!(hit.next_token, 999);
+    let mut dst = vec![0u8; buf.len()];
+    t.s()
+        .load_blob(&hit, &mut dst, buf.len(), None)
+        .expect("linearizable load_blob");
+    assert_eq!(dst, *buf);
+
+    t.s().flush();
+    assert!(t.s().has_exact("fp-lin", &toks, true, false));
 }

@@ -196,7 +196,7 @@ pub struct CompletionRequest {
     /// Optional client prefix-cache affinity key.
     #[serde(default)]
     pub prompt_cache_key: Option<String>,
-    /// Optional retention hint (`"in_memory"` disables L3 NVMe spill).
+    /// Optional retention hint (`"in_memory"` disables L2 NVMe spill).
     #[serde(default)]
     pub prompt_cache_retention: Option<String>,
     /// When `true`, suppresses EOS stopping so generation runs to `max_tokens` (benchmark parity).
@@ -264,7 +264,7 @@ pub struct ChatCompletionRequest {
     /// Optional client prefix-cache affinity key.
     #[serde(default)]
     pub prompt_cache_key: Option<String>,
-    /// Optional retention hint (`"in_memory"` disables L3 NVMe spill).
+    /// Optional retention hint (`"in_memory"` disables L2 NVMe spill).
     #[serde(default)]
     pub prompt_cache_retention: Option<String>,
     /// When `true`, suppresses EOS stopping so generation runs to `max_tokens` (benchmark parity).
@@ -314,8 +314,8 @@ pub struct ValidatedChatRequest {
     pub requested_max_tokens: Option<usize>,
     /// Optional trimmed `prompt_cache_key`.
     pub prompt_cache_key: Option<String>,
-    /// Whether L3 NVMe spill is allowed.
-    pub allow_l3_spill: bool,
+    /// Whether L2 NVMe spill is allowed.
+    pub allow_nvme_spill: bool,
     /// Whether EOS stopping is disabled (`ignore_eos: true`).
     pub ignore_eos: bool,
 }
@@ -339,8 +339,8 @@ pub struct ValidatedCompletionRequest {
     pub requested_max_tokens: Option<usize>,
     /// Optional trimmed `prompt_cache_key`.
     pub prompt_cache_key: Option<String>,
-    /// Whether L3 NVMe spill is allowed.
-    pub allow_l3_spill: bool,
+    /// Whether L2 NVMe spill is allowed.
+    pub allow_nvme_spill: bool,
     /// Whether EOS stopping is disabled (`ignore_eos: true`).
     pub ignore_eos: bool,
 }
@@ -418,7 +418,7 @@ impl ValidatedCompletionRequest {
             .transpose()?;
         let requested_max_tokens = validate_max_tokens(dto.max_tokens, None)?;
         let stop_sequences = validate_stop_sequences(dto.stop)?;
-        let (prompt_cache_key, allow_l3_spill) = parse_cache_options(
+        let (prompt_cache_key, allow_nvme_spill) = parse_cache_options(
             dto.prompt_cache_key.as_deref(),
             dto.prompt_cache_retention.as_deref(),
         );
@@ -431,7 +431,7 @@ impl ValidatedCompletionRequest {
             include_usage: dto.stream_options.is_some_and(|o| o.include_usage),
             requested_max_tokens,
             prompt_cache_key,
-            allow_l3_spill,
+            allow_nvme_spill,
             ignore_eos: dto.ignore_eos,
         })
     }
@@ -469,7 +469,7 @@ impl ValidatedChatRequest {
         let requested_max_tokens = validate_max_tokens(dto.max_tokens, dto.max_completion_tokens)?;
         let stop_sequences = validate_stop_sequences(dto.stop)?;
         let tool_count = dto.tools.as_ref().map_or(0, Vec::len);
-        let (prompt_cache_key, allow_l3_spill) = parse_cache_options(
+        let (prompt_cache_key, allow_nvme_spill) = parse_cache_options(
             dto.prompt_cache_key.as_deref(),
             dto.prompt_cache_retention.as_deref(),
         );
@@ -484,7 +484,7 @@ impl ValidatedChatRequest {
             enable_thinking: dto.chat_template_kwargs.is_some_and(|k| k.enable_thinking),
             requested_max_tokens,
             prompt_cache_key,
-            allow_l3_spill,
+            allow_nvme_spill,
             ignore_eos: dto.ignore_eos,
         })
     }
@@ -878,8 +878,8 @@ pub struct RequestForensics {
     pub checkpoints: Vec<usize>,
     /// Optional 32-bit FNV-1a hash of `prompt_cache_key`.
     pub cache_key_hash: Option<u32>,
-    /// Whether L3 NVMe spill is allowed.
-    pub allow_l3_spill: bool,
+    /// Whether L2 NVMe spill is allowed.
+    pub allow_nvme_spill: bool,
     /// Prompt LCP comparison result.
     pub lcp: LcpResult,
     /// Optional raw request JSON when session logging is active.

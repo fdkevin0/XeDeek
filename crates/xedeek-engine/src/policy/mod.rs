@@ -78,7 +78,7 @@ pub use ple::{
 };
 pub use prompt_lookup::{PromptLookupIndex, PROMPT_LOOKUP_HIST_CAP};
 pub use residency::{
-    compute_auto_l2_prefix_cache_bytes, compute_greedy_waterfill_caps, compute_l3_prefetch_experts,
-    compute_mem_derived_floors, compute_nonuniform_layer_caps, parse_sysfs_cache_size_bytes,
-    ExpertResidencyConfig, ExpertResidencyTracker, LayerResidencyStats, SwapDecision,
+    compute_greedy_waterfill_caps, compute_l3_prefetch_experts, compute_mem_derived_floors,
+    compute_nonuniform_layer_caps, parse_sysfs_cache_size_bytes, ExpertResidencyConfig,
+    ExpertResidencyTracker, LayerResidencyStats, SwapDecision,
 };

@@ -1,5 +1,5 @@
 //! Direct HuggingFace Safetensors 2-pass weight loading, GDN state allocation, Partial-RoPE table
-//! generation, L2 snapshot definition, and lazy speculative rollback buffers for `Qwen3.8-27B`.
+//! generation, L2 NVMe prefix cache setup, and lazy speculative rollback buffers for `Qwen3.8-27B`.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -21,10 +21,12 @@ use crate::causal_target::{
 };
 use crate::kv::paged::PagedKvDevice;
 use crate::lm_head::{LinearWeight, LmHeadDevice, WeightQuant};
-use crate::models::l2_cache::{L2Snapshot, RadixSnapshotCache, L2_STAGE_CAP_BYTES};
 use crate::models::loader::{
     load_embed_and_lm_head, opt_slice, reserve_if, upload_rope_tables_buf, ArenaUploader,
     DenseMlpAlloc, DenseMlpWeights, LinearAlloc, QkvWeight,
+};
+use crate::models::nvme_cache::{
+    NvmeStateCache, DEFAULT_NVME_CACHE_DISK_GB, DEFAULT_NVME_CACHE_TTL_HOURS, NVME_STAGE_CAP_BYTES,
 };
 use crate::EngineError;
 
@@ -40,8 +42,12 @@ pub struct Qwen38DenseOptions {
     pub max_ctx: usize,
     /// Maximum prompt tokens processed per prefill chunk (`1..=512`).
     pub prefill_chunk_m: usize,
-    /// Host RAM L2 radix prefix cache budget in MiB (`0` disables L2 caching).
-    pub l2_cache_mb: usize,
+    /// Optional L2 NVMe SSD persistent prefix cache directory (`None` disables L2 NVMe).
+    pub kv_cache_dir: Option<PathBuf>,
+    /// Maximum L2 NVMe SSD prefix cache disk usage in GiB.
+    pub kv_cache_disk_gb: f64,
+    /// Sliding TTL in hours for L2 NVMe prefix cache entries (`<= 0.0` disables expiry).
+    pub kv_cache_ttl_hours: f64,
     /// Maximum concurrent active sequence slots (`1` = single-stream; `2..=4` = continuous batching).
     pub max_batch_size: usize,
 }
@@ -52,7 +58,9 @@ impl Default for Qwen38DenseOptions {
             kernels_dir: xedeek_l0::resolve_kernels_path(),
             max_ctx: 4096,
             prefill_chunk_m: 256,
-            l2_cache_mb: 512,
+            kv_cache_dir: None,
+            kv_cache_disk_gb: DEFAULT_NVME_CACHE_DISK_GB,
+            kv_cache_ttl_hours: DEFAULT_NVME_CACHE_TTL_HOURS,
             max_batch_size: 1,
         }
     }
@@ -75,38 +83,6 @@ pub const fn gdn_slot_state_bytes(
         layers * 4 * gdn_qkv_dim * 2,
         layers * gdn_num_v_heads * gdn_head_dim * gdn_head_dim * 4,
     )
-}
-
-/// Host-RAM snapshot of `Qwen3.8-27B` Full-Attn KV pages and GDN conv/recurrent state.
-#[derive(Debug, Clone)]
-pub(crate) struct Qwen38L2Snapshot {
-    pub(crate) tokens: Vec<i32>,
-    pub(crate) kv_pages: Vec<u8>,
-    pub(crate) gdn_conv: Vec<u8>,
-    pub(crate) gdn_rec: Vec<u8>,
-    pub(crate) exact_next_token: Option<i32>,
-    pub(crate) lru_tick: u64,
-}
-
-impl L2Snapshot for Qwen38L2Snapshot {
-    fn tokens(&self) -> &[i32] {
-        &self.tokens
-    }
-    fn byte_size(&self) -> usize {
-        self.kv_pages.len() + self.gdn_conv.len() + self.gdn_rec.len() + self.tokens.len() * 4
-    }
-    fn exact_next_token(&self) -> Option<i32> {
-        self.exact_next_token
-    }
-    fn set_exact_next_token(&mut self, tok: Option<i32>) {
-        self.exact_next_token = tok;
-    }
-    fn lru_tick(&self) -> u64 {
-        self.lru_tick
-    }
-    fn set_lru_tick(&mut self, tick: u64) {
-        self.lru_tick = tick;
-    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -224,8 +200,8 @@ pub struct Qwen38DenseTarget {
     pub(crate) final_norm: DevSlice,
     pub(crate) lm_head: LmHeadDevice,
     pub(crate) kv: PagedKvDevice,
-    pub(crate) l2_cache: RadixSnapshotCache<Qwen38L2Snapshot>,
-    pub(crate) l2_stage: Option<PinnedHostBuffer>,
+    pub(crate) nvme_cache: NvmeStateCache,
+    pub(crate) nvme_stage: Option<PinnedHostBuffer>,
     pub(crate) last_slot_argmax: Vec<Option<(usize, i32)>>,
     pub(crate) d_gdn_conv_states: Vec<DeviceBuffer>,
     pub(crate) d_gdn_rec_states: Vec<DeviceBuffer>,
@@ -319,7 +295,6 @@ impl Qwen38DenseTarget {
             &ctx,
             max_ctx,
             KvQuantMode::Q8_0,
-            0,
             max_slots,
         )?;
 
@@ -708,12 +683,21 @@ impl Qwen38DenseTarget {
             |s| s.to_string_lossy().into_owned(),
         );
 
-        let l2_cache = RadixSnapshotCache::new(opts.l2_cache_mb)?;
-        let l2_stage = if l2_cache.enabled() {
+        let fp = format!(
+            "qwen38-dense|fp={}|ctx={max_ctx}|l={}|h={}",
+            manifest.fingerprint, cfg.num_hidden_layers, cfg.hidden_size
+        );
+        let nvme_cache = NvmeStateCache::open(
+            opts.kv_cache_dir.as_deref(),
+            opts.kv_cache_disk_gb,
+            opts.kv_cache_ttl_hours,
+            fp,
+        )?;
+        let nvme_stage = if nvme_cache.enabled() {
             let stage_bytes = kv
                 .bytes_per_page()
-                .max(conv_slot_bytes.min(L2_STAGE_CAP_BYTES))
-                .max(rec_slot_bytes.min(L2_STAGE_CAP_BYTES))
+                .max(conv_slot_bytes.min(NVME_STAGE_CAP_BYTES))
+                .max(rec_slot_bytes.min(NVME_STAGE_CAP_BYTES))
                 .max(64 * 1024);
             Some(PinnedHostBuffer::alloc_aligned(&ctx, stage_bytes)?)
         } else {
@@ -735,8 +719,8 @@ impl Qwen38DenseTarget {
             final_norm,
             lm_head,
             kv,
-            l2_cache,
-            l2_stage,
+            nvme_cache,
+            nvme_stage,
             last_slot_argmax: vec![None; max_slots],
             d_gdn_conv_states,
             d_gdn_rec_states,

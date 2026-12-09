@@ -45,13 +45,13 @@ fn prefill_checkpoints(
     restored_len: usize,
     prior_lcp: usize,
     cache_plan: &PromptCachePlan,
-    allow_l3: bool,
+    allow_nvme: bool,
 ) -> Result<usize, EngineError> {
     let mut off = restored_len;
     if model.active_multimodal.is_none() {
         for cp in build_checkpoints(prompt_ids.len(), restored_len, prior_lcp, cache_plan) {
             prefill_tokens(model, &prompt_ids[off..cp], off, false, false)?;
-            cache.save_checkpoint(model, &prompt_ids[..cp], None, None, allow_l3)?;
+            cache.save_checkpoint(model, &prompt_ids[..cp], None, None, allow_nvme)?;
             off = cp;
         }
     }
@@ -136,7 +136,7 @@ where
     }
     let is_multimodal = model.active_multimodal.is_some();
     let pure_greedy = sampling.is_pure_greedy();
-    let allow_l3 = !is_multimodal && cache.effective_allow_l3(cache_plan);
+    let allow_nvme = !is_multimodal && cache.effective_allow_nvme(cache_plan);
     let prior_lcp = if is_multimodal {
         0
     } else {
@@ -199,7 +199,7 @@ where
                 restored_len,
                 prior_lcp,
                 cache_plan,
-                allow_l3,
+                allow_nvme,
             )?;
             let (argmax_tok, logits_opt) =
                 prefill_tokens(model, &prompt_ids[off..], off, true, !pure_greedy)?;
@@ -209,7 +209,8 @@ where
                 _ => argmax_tok,
             };
             if !is_multimodal {
-                let _ = cache.save_checkpoint(model, prompt_ids, Some(argmax_tok), None, allow_l3);
+                let _ =
+                    cache.save_checkpoint(model, prompt_ids, Some(argmax_tok), None, allow_nvme);
             }
             (tok, outcome.cache_tier == 1 && cache.l1_dflash2_synced())
         };
@@ -242,7 +243,7 @@ where
             restored_len,
             prior_lcp,
             cache_plan,
-            allow_l3,
+            allow_nvme,
         )?;
         let suffix_len = prompt_ids.len() - off;
         let tail_len = if suffix_len > 128 { 64 } else { suffix_len };
@@ -310,8 +311,13 @@ where
     if !batch_ok || (eos_id >= 0 && cur_tok == eos_id) {
         if !is_multimodal {
             if let Some((argmax_tok, aux_tail)) = tail_save {
-                let _ =
-                    cache.save_checkpoint(model, prompt_ids, Some(argmax_tok), aux_tail, allow_l3);
+                let _ = cache.save_checkpoint(
+                    model,
+                    prompt_ids,
+                    Some(argmax_tok),
+                    aux_tail,
+                    allow_nvme,
+                );
             }
         }
         stats.cancelled = !batch_ok;
@@ -328,7 +334,7 @@ where
         ));
     }
 
-    // Stage only the BCS D2H transfer before decode mutates GPU state; assemble Vec<u8> + L2/L3 after decode finishes.
+    // Stage only the BCS D2H transfer before decode mutates GPU state; assemble Vec<u8> + L2 NVMe write after decode finishes.
     let staged_tail = if is_multimodal {
         None
     } else {
@@ -339,7 +345,7 @@ where
                     prompt_ids,
                     Some(*argmax_tok),
                     aux_tail.clone(),
-                    allow_l3,
+                    allow_nvme,
                 )
                 .ok()
                 .flatten()

@@ -229,7 +229,6 @@ pub(crate) fn render_dashboard_json(state: &MetricsState) -> Value {
         "cache_tiers": {
             "l1": c.prefix_tier_l1,
             "l2": c.prefix_tier_l2,
-            "l3": c.prefix_tier_l3,
             "miss": c.prefix_tier_miss,
         },
         "counters": {
@@ -244,9 +243,9 @@ pub(crate) fn render_dashboard_json(state: &MetricsState) -> Value {
             "submit_gap_seconds_total": us_s(c.submit_gap_us_total),
             "session_log_dropped_total": core.session_log_dropped,
             "prefix_cache_hit_ratio": round_metric(prefix_hit_ratio, 4),
-            "l3_hits": c.l3_hits,
-            "l3_entries": c.l3_entries,
-            "l3_disk_bytes": c.l3_disk_bytes,
+            "l2_hits": c.l2_hits,
+            "l2_entries": c.l2_entries,
+            "l2_disk_bytes": c.l2_disk_bytes,
         },
         "last": {
             "ttft_ms": round_metric(g.ttft_ms, 2),

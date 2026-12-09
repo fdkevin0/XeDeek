@@ -1,8 +1,8 @@
 //! Shared device paged KV cache (`head_dim=128` `Q8_0`/`Q4_0` and `head_dim=256` `Q8_0`)
-//! with multi-slot physical page pooling and optional host RAM [`RadixPrefixIndex`] L2 prefix pool.
+//! with multi-slot physical page pooling and batched pinned-host D2H/H2D snapshot transfer.
 
 use crate::causal_target::DevSlice;
-use crate::kv::{KvError, RadixPrefixIndex, KV_PAGE_TOKENS};
+use crate::kv::{KvError, KV_PAGE_TOKENS};
 use xedeek_core::quant::kv_q4::{KvQ4G32Spec, KvQuantMode};
 use xedeek_core::ModelConfig;
 use xedeek_l0::{
@@ -25,7 +25,6 @@ pub struct PagedKvConfig {
     pub head_dim: usize,
     pub max_ctx: usize,
     pub kv_quant: KvQuantMode,
-    pub l2_cache_mb: usize,
 }
 
 impl PagedKvConfig {
@@ -52,7 +51,6 @@ impl PagedKvConfig {
         cfg: &ModelConfig,
         max_ctx: usize,
         kv_quant: KvQuantMode,
-        l2_cache_mb: usize,
     ) -> Result<Self, KvError> {
         cfg.validate()?;
         let out = Self {
@@ -61,7 +59,6 @@ impl PagedKvConfig {
             head_dim: cfg.head_dim as usize,
             max_ctx,
             kv_quant,
-            l2_cache_mb,
         };
         out.validate()?;
         Ok(out)
@@ -224,13 +221,6 @@ fn batch_pages_for_stage(stage: &PinnedHostBuffer, page_bytes: usize) -> Result<
     Ok((stage.len() / page_bytes).max(1))
 }
 
-struct L2KvPool {
-    radix: RadixPrefixIndex,
-    pages: Vec<Vec<u8>>,
-    stage: PinnedHostBuffer,
-    hits: u64,
-}
-
 pub struct PagedKvDevice {
     cfg: PagedKvConfig,
     pd: usize,
@@ -240,7 +230,6 @@ pub struct PagedKvDevice {
     page_tables: Vec<(DeviceBuffer, PinnedHostBuffer)>,
     pool: MultiSlotPagePool,
     vram_bytes: u64,
-    l2: Option<L2KvPool>,
 }
 
 impl PagedKvDevice {
@@ -294,18 +283,6 @@ impl PagedKvDevice {
             ));
         }
         let vram_bytes = (kv_arena.total_allocated_bytes() + pt_bytes * slots) as u64;
-        let max_l2 = cfg.l2_cache_mb.saturating_mul(1024 * 1024)
-            / (cfg.num_kv_layers * 2 * (pd + ps)).max(1);
-        let l2 = if max_l2 > 0 {
-            Some(L2KvPool {
-                radix: RadixPrefixIndex::new(max_l2)?,
-                pages: vec![Vec::new(); max_l2],
-                stage: PinnedHostBuffer::alloc_aligned(ctx, pd.max(ps))?,
-                hits: 0,
-            })
-        } else {
-            None
-        };
         let pool = MultiSlotPagePool::new(total_pages, per_slot, slots)?;
         Ok(Self {
             cfg,
@@ -316,7 +293,6 @@ impl PagedKvDevice {
             page_tables,
             pool,
             vram_bytes,
-            l2,
         })
     }
 
@@ -325,10 +301,9 @@ impl PagedKvDevice {
         ctx: &L0Context,
         max_ctx: usize,
         kv_quant: KvQuantMode,
-        l2_cache_mb: usize,
         max_slots: usize,
     ) -> Result<Self, KvError> {
-        let kv_cfg = PagedKvConfig::from_qwen3_config(cfg, max_ctx, kv_quant, l2_cache_mb)?;
+        let kv_cfg = PagedKvConfig::from_qwen3_config(cfg, max_ctx, kv_quant)?;
         let slots = max_slots.max(1);
         let total = max_ctx
             .div_ceil(KV_PAGE_TOKENS)
@@ -354,14 +329,6 @@ impl PagedKvDevice {
     }
     pub fn page_table_addr_slot(&self, slot: usize) -> u64 {
         self.page_tables[slot].0.device_addr()
-    }
-    pub const fn l2_enabled(&self) -> bool {
-        self.l2.is_some()
-    }
-    pub fn l2_stats(&self) -> (usize, usize, u64) {
-        self.l2.as_ref().map_or((0, 0, 0), |p| {
-            (p.radix.capacity(), p.radix.cached_blocks(), p.hits)
-        })
     }
     pub fn layer(&self, idx: usize) -> Result<&PagedKvLayer, KvError> {
         self.layers
@@ -400,116 +367,6 @@ impl PagedKvDevice {
             Ok(())
         })?;
         Ok(pages)
-    }
-
-    pub fn clear_l2(&mut self) {
-        if let Some(pool) = self.l2.as_mut() {
-            if let Ok(fresh) = RadixPrefixIndex::new(pool.radix.capacity()) {
-                pool.radix = fresh;
-            }
-            for p in &mut pool.pages {
-                p.clear();
-            }
-            pool.hits = 0;
-        }
-    }
-
-    pub fn match_l2_prefix(&mut self, prompt_ids: &[i32], max_tokens: usize) -> Vec<usize> {
-        let cap = max_tokens.min(prompt_ids.len());
-        self.l2
-            .as_mut()
-            .filter(|_| cap >= KV_PAGE_TOKENS)
-            .map_or_else(Vec::new, |p| {
-                p.radix.match_prefix(&prompt_ids[..cap]).l2_page_ids
-            })
-    }
-
-    pub fn restore_l2_pages(
-        &mut self,
-        list: &mut ImmediateList,
-        ids: &[usize],
-    ) -> Result<usize, KvError> {
-        self.restore_l2_pages_slot(0, list, ids)
-    }
-
-    pub fn restore_l2_pages_slot(
-        &mut self,
-        slot: usize,
-        list: &mut ImmediateList,
-        ids: &[usize],
-    ) -> Result<usize, KvError> {
-        if ids.is_empty() {
-            return Ok(0);
-        }
-        let (tokens, page_bytes) = (ids.len() * KV_PAGE_TOKENS, self.bytes_per_page());
-        self.reset_slot(slot);
-        self.ensure_tokens_slot(slot, list, tokens)?;
-        let Some(pool) = self.l2.as_mut() else {
-            return Ok(0);
-        };
-        for (lp, &l2_pid) in ids.iter().enumerate() {
-            let blob = &pool.pages[l2_pid];
-            ensure_plan!(blob.len() == page_bytes, "corrupted L2 page blob size");
-            let phys = self.pool.page_table(slot)[lp] as usize;
-            let mut cur = 0;
-            for (dst, len) in iter_page_slices(&self.layers, phys, self.pd, self.ps) {
-                pool.stage.as_bytes_mut()[..len].copy_from_slice(&blob[cur..cur + len]);
-                dst.copy_h2d(&mut self.kv_arena, list, &pool.stage, 0, len, None, &[])?;
-                list.synchronize()?;
-                cur += len;
-            }
-        }
-        pool.hits += 1;
-        Ok(tokens)
-    }
-
-    pub fn save_l2_pages(
-        &mut self,
-        list: &mut ImmediateList,
-        token_ids: &[i32],
-    ) -> Result<usize, KvError> {
-        self.save_l2_pages_slot(0, list, token_ids)
-    }
-
-    pub fn save_l2_pages_slot(
-        &mut self,
-        slot: usize,
-        list: &mut ImmediateList,
-        token_ids: &[i32],
-    ) -> Result<usize, KvError> {
-        let page_bytes = self.bytes_per_page();
-        let Some(pool) = self.l2.as_mut() else {
-            return Ok(0);
-        };
-        let max_blocks = token_ids.len().min(self.pool.allocated_tokens(slot)) / KV_PAGE_TOKENS;
-        let (mut parent_h, mut saved) = (0u64, 0usize);
-        for (lp, block) in token_ids
-            .as_chunks::<KV_PAGE_TOKENS>()
-            .0
-            .iter()
-            .take(max_blocks)
-            .enumerate()
-        {
-            let Ok(ins) = pool.radix.insert_block(parent_h, block) else {
-                break;
-            };
-            parent_h = ins.self_hash;
-            if !ins.inserted_new {
-                continue;
-            }
-            let phys = self.pool.page_table(slot)[lp] as usize;
-            let blob = &mut pool.pages[ins.l2_page_id];
-            blob.resize(page_bytes, 0);
-            let mut cur = 0;
-            for (src, len) in iter_page_slices(&self.layers, phys, self.pd, self.ps) {
-                src.copy_d2h(&self.kv_arena, list, &mut pool.stage, 0, len, None, &[])?;
-                list.synchronize()?;
-                blob[cur..cur + len].copy_from_slice(&pool.stage.as_bytes()[..len]);
-                cur += len;
-            }
-            saved += 1;
-        }
-        Ok(saved)
     }
 
     pub fn capture_slot_pages_d2h(
@@ -657,7 +514,6 @@ mod tests {
             head_dim,
             max_ctx: 2048,
             kv_quant,
-            l2_cache_mb: 256,
         };
         assert_eq!(
             mk(128, KvQuantMode::Q8_0).validate().unwrap(),

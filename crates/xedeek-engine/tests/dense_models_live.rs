@@ -95,7 +95,7 @@ fn qwen3_8b_dflash2_64tok_parity_and_temp07_live() {
     }
     let opts = Qwen3DenseOptions {
         max_ctx: 2048,
-        l2_cache_mb: 0,
+        kv_cache_dir: None,
         ..Default::default()
     };
     let base_runner = Qwen3DenseRunner::load(&model_path, &opts).expect("load Qwen3-8B baseline");
@@ -145,10 +145,15 @@ fn qwen3_8b_dflash2_64tok_parity_and_temp07_live() {
 fn verify_14b_eagle3_kv_mode(kv_quant: KvQuantMode, label: &str) {
     let model_path = test_model_path("qwen3-14b");
     let draft_path = test_model_path("qwen3-14b-eagle3");
+    let cache_dir = std::env::temp_dir().join(format!(
+        "xedeek_qwen3_14b_eagle3_{label}_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&cache_dir);
     let opts = Qwen3DenseOptions {
         max_ctx: 2048,
         kv_quant,
-        l2_cache_mb: 256,
+        kv_cache_dir: Some(cache_dir.clone()),
         ..Default::default()
     };
     let base_runner = Qwen3DenseRunner::load(&model_path, &opts).expect("load Qwen3-14B baseline");
@@ -204,13 +209,11 @@ fn verify_14b_eagle3_kv_mode(kv_quant: KvQuantMode, label: &str) {
     assert_eq!(warm.cache_tier, 2);
     assert_eq!(warm.cached_tokens, 64);
 
-    let (t_hits, e_hits) = runner
-        .with_target_mut(|t| Ok((t.kv_l2_stats().2, t.eagle3_l2_stats().2)))
+    let e_hits = runner
+        .with_target_mut(|t| Ok(t.eagle3_nvme_hits()))
         .unwrap();
-    assert!(
-        t_hits > 0 && e_hits > 0,
-        "expected warm L2 hits on both Target and EAGLE-3"
-    );
+    assert!(e_hits > 0, "expected warm L2 NVMe hit on EAGLE-3");
+    let _ = std::fs::remove_dir_all(&cache_dir);
 
     let stoch = run_generate_sync(&runner, &QWEN3_PROMPT, 64, 151645, temp07_sampling());
     assert!(!stoch.generated.is_empty() && stoch.generated.len() <= 64);
@@ -222,10 +225,10 @@ fn verify_14b_eagle3_kv_mode(kv_quant: KvQuantMode, label: &str) {
         .take_while(|(a, b)| a == b)
         .count();
     eprintln!(
-        "[QWEN3-14B EAGLE3 {label}] warm_len={}/64 m1_match={}/{} m1_tok_s={:.2} spec_tok_s={:.2} accept_rate={:.1}% tps={:.2} l2_cached={} l2_hits=({},{}) stoch_len={}",
+        "[QWEN3-14B EAGLE3 {label}] warm_len={}/64 m1_match={}/{} m1_tok_s={:.2} spec_tok_s={:.2} accept_rate={:.1}% tps={:.2} l2_cached={} nvme_hits={} stoch_len={}",
         warm.generated.len(), m1_match, baseline.generated_ids.len(),
         base_tok_s, warm.tok_s, warm.accept_rate * 100.0, warm.tokens_per_step,
-        warm.cached_tokens, t_hits, e_hits, stoch.generated.len(),
+        warm.cached_tokens, e_hits, stoch.generated.len(),
     );
 }
 

@@ -1,5 +1,5 @@
-//! Qwen3 dense target runner (`0.6B` / `8B` / `14B`) supporting `Q8_0`/`Q4_0` paged KV + L2 radix cache,
-//! `DFlash2` block-diffusion drafting, and 1L linear-chain `EAGLE-3` (`greedy` + `stochastic`).
+//! Qwen3 dense target runner (`0.6B` / `8B` / `14B`) supporting `Q8_0`/`Q4_0` paged KV + L2 NVMe
+//! `DirectBlockIo` prefix cache, `DFlash2` block-diffusion drafting, and 1L linear-chain `EAGLE-3`.
 
 mod eagle3;
 mod eagle3_spec;
@@ -30,16 +30,16 @@ pub struct Qwen3DenseTarget {
 }
 
 impl Qwen3DenseTarget {
-    /// Returns `(capacity_pages, cached_blocks, l2_hits)` from Target's `PagedKvDevice` L2 pool.
+    /// Returns cumulative L2 NVMe prefix cache hits for Target.
     #[must_use]
-    pub fn kv_l2_stats(&self) -> (usize, usize, u64) {
-        self.target.kv_l2_stats()
+    pub fn kv_nvme_hits(&self) -> u64 {
+        self.target.kv_nvme_hits()
     }
 
-    /// Returns `(capacity_pages, cached_blocks, l2_hits)` from EAGLE-3's L2 pool if active.
+    /// Returns cumulative atomic L2 NVMe prefix cache hits for EAGLE-3 if active.
     #[must_use]
-    pub fn eagle3_l2_stats(&self) -> (usize, usize, u64) {
-        self.eagle3.as_ref().map_or((0, 0, 0), |e| e.kv_l2_stats())
+    pub fn eagle3_nvme_hits(&self) -> u64 {
+        self.eagle3.as_deref().map_or(0, Eagle3Drafter::nvme_hits)
     }
 }
 
@@ -104,7 +104,7 @@ impl CausalTarget for Qwen3DenseTarget {
     }
 
     fn clear_prefix_cache(&mut self) {
-        self.target.clear_l2();
+        self.target.flush_nvme();
         if let Some(e) = self.eagle3.as_mut() {
             e.clear_prefix_cache();
         }
@@ -265,7 +265,7 @@ impl Qwen3DenseRunner {
             )));
         }
         let mut target = DenseLoaded::load(hf_dir.as_ref(), opts)?;
-        let eagle3 = target.load_eagle3(draft_dir.as_ref(), opts.kv_quant, opts.l2_cache_mb)?;
+        let eagle3 = target.load_eagle3(draft_dir.as_ref(), opts)?;
         Ok(Self::new(Qwen3DenseTarget {
             target,
             eagle3: Some(Box::new(eagle3)),
