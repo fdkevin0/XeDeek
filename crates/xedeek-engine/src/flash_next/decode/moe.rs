@@ -12,6 +12,7 @@ use crate::flash_next::kernels::{
     moe_router_512_topk_with_hot_pack, moe_w4a16_down_grouped_accum_hc_inject,
     moe_w4a16_gate_up_swiglu, SharedGuFusedArgs,
 };
+use crate::flash_next::loader::experts::{execute_expert_swap, ExpertSwapMode};
 use crate::flash_next::model_config_types::{
     MAX_FLASH_NEXT_BATCH_SIZE, OP_TAG_HC_INJECT, OP_TAG_MOE_ROUTER_PACK, OP_TAG_MOE_W3_GU,
     OP_TAG_MOE_W4_DN, OP_TAG_SHARED_EXPERT,
@@ -703,142 +704,8 @@ pub(super) fn maybe_apply_eplb_swap(
     model
         .residency
         .plan_rebalance(layer as u32, &mut decisions)?;
-    if decisions.is_empty() {
-        return Ok(());
-    }
-    let (gu_qw_b, gu_sc_b, dn_qw_b, dn_sc_b) = (
-        model.gu_qw_u32 * 4,
-        model.gu_sc_bytes,
-        model.dn_qw_u32 * 4,
-        model.dn_sc_bytes,
-    );
-    let (expert_bytes, num_e) = (
-        gu_qw_b + gu_sc_b + dn_qw_b + dn_sc_b,
-        model.config.num_experts as usize,
-    );
-    let row_bytes_len = num_e * 2;
-    for dec in decisions {
-        if *promo_ev_pending {
-            model.ev_promo.wait()?;
-            *promo_ev_pending = false;
-        }
-        let promote_eid = dec.promote_expert as usize;
-        let [gu_qw_raw, gu_sc_raw, dn_qw_raw, dn_sc_raw] = model.host_layers[layer]
-            .view_raw_bytes(promote_eid, gu_qw_b, gu_sc_b, dn_qw_b, dn_sc_b)?;
-        let stage = model.h_promo_stage.as_bytes_mut();
-        stage[..gu_qw_b].copy_from_slice(gu_qw_raw);
-        stage[gu_qw_b..gu_qw_b + gu_sc_b].copy_from_slice(gu_sc_raw);
-        stage[gu_qw_b + gu_sc_b..gu_qw_b + gu_sc_b + dn_qw_b].copy_from_slice(dn_qw_raw);
-        stage[gu_qw_b + gu_sc_b + dn_qw_b..expert_bytes].copy_from_slice(dn_sc_raw);
-        let mut stage_used = expert_bytes;
-        let gu_gs_off = if model.layers[layer].hot_gu_gs.addr != 0 {
-            let off = stage_used;
-            let g = &model.layer_experts_gu_gs[layer];
-            stage[off..off + 4].copy_from_slice(&g[2 * promote_eid].to_le_bytes());
-            stage[off + 4..off + 8].copy_from_slice(&g[2 * promote_eid + 1].to_le_bytes());
-            stage_used += 8;
-            Some(off)
-        } else {
-            None
-        };
-        let dn_gs_off = if model.layers[layer].hot_dn_gs.addr != 0 {
-            let off = stage_used;
-            let d = &model.layer_experts_dn_gs[layer];
-            stage[off..off + 4].copy_from_slice(&d[promote_eid].to_le_bytes());
-            stage_used += 4;
-            Some(off)
-        } else {
-            None
-        };
-
-        let slot = dec.vram_slot as usize;
-        let dl = &model.layers[layer];
-        let list = model.runtime.compute()?;
-        dl.hot_gu_qw.offset_bytes(slot * gu_qw_b).copy_h2d(
-            &mut model.weight_arena,
-            list,
-            &model.h_promo_stage,
-            0,
-            gu_qw_b,
-            None,
-            &[],
-        )?;
-        dl.hot_gu_sc.offset_bytes(slot * gu_sc_b).copy_h2d(
-            &mut model.weight_arena,
-            list,
-            &model.h_promo_stage,
-            gu_qw_b,
-            gu_sc_b,
-            None,
-            &[],
-        )?;
-        dl.hot_dn_qw.offset_bytes(slot * dn_qw_b).copy_h2d(
-            &mut model.weight_arena,
-            list,
-            &model.h_promo_stage,
-            gu_qw_b + gu_sc_b,
-            dn_qw_b,
-            None,
-            &[],
-        )?;
-        dl.hot_dn_sc.offset_bytes(slot * dn_sc_b).copy_h2d(
-            &mut model.weight_arena,
-            list,
-            &model.h_promo_stage,
-            gu_qw_b + gu_sc_b + dn_qw_b,
-            dn_sc_b,
-            None,
-            &[],
-        )?;
-        if let Some(off) = gu_gs_off {
-            dl.hot_gu_gs.offset_bytes(slot * 8).copy_h2d(
-                &mut model.weight_arena,
-                list,
-                &model.h_promo_stage,
-                off,
-                8,
-                None,
-                &[],
-            )?;
-        }
-        if let Some(off) = dn_gs_off {
-            dl.hot_dn_gs.offset_bytes(slot * 4).copy_h2d(
-                &mut model.weight_arena,
-                list,
-                &model.h_promo_stage,
-                off,
-                4,
-                None,
-                &[],
-            )?;
-        }
-
-        model.residency.begin_swap(&dec)?;
-        model.residency.finish_swap(&dec)?;
-        let row_base = layer * num_e;
-        model.h_slot_table[row_base + (dec.evict_expert as usize)] = -1;
-        model.h_slot_table[row_base + (dec.promote_expert as usize)] = dec.vram_slot;
-        let row_off = if model.h_promo_stage.len() >= stage_used + row_bytes_len {
-            stage_used
-        } else {
-            list.synchronize()?;
-            0
-        };
-        let row_bytes: &[u8] =
-            bytemuck::cast_slice(&model.h_slot_table[row_base..row_base + num_e]);
-        model.h_promo_stage.as_bytes_mut()[row_off..row_off + row_bytes_len]
-            .copy_from_slice(row_bytes);
-        model.ev_promo.reset()?;
-        list.copy_h2d_at(
-            &mut model.d_slot_table,
-            row_base * 2,
-            &model.h_promo_stage,
-            row_off,
-            row_bytes_len,
-            Some(&model.ev_promo),
-            &[],
-        )?;
-        *promo_ev_pending = true;
+    for dec in &decisions {
+        execute_expert_swap(model, dec, ExpertSwapMode::DecodeCompute, promo_ev_pending)?;
     }
     Ok(())
 }

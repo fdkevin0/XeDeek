@@ -153,11 +153,22 @@ impl HotUploadBufs {
     }
 }
 
+/// Queue & residency-accounting mode for [`execute_expert_swap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExpertSwapMode {
+    /// Prompt hot-fill on the compute queue (`commit_swap(..., true)`).
+    PromptFill,
+    /// Online decode promotion on the compute queue (`begin_swap` + `finish_swap`).
+    DecodeCompute,
+    /// Speculative verify promotion on the async copy queue (`begin_swap` + `finish_swap`).
+    VerifyCopy,
+}
+
 /// Uploads one promoted expert to VRAM, updates `residency` and `h_slot_table`, and stages `d_slot_table` H2D.
 pub(crate) fn execute_expert_swap(
     model: &mut LoadedModel,
     dec: &SwapDecision,
-    is_prompt_fill: bool,
+    mode: ExpertSwapMode,
     promo_ev_pending: &mut bool,
 ) -> Result<(), EngineError> {
     if *promo_ev_pending {
@@ -206,10 +217,10 @@ pub(crate) fn execute_expert_swap(
     }
 
     let slot = dec.vram_slot as usize;
-    let list = if is_prompt_fill {
-        model.runtime.compute()?
-    } else {
+    let list = if mode == ExpertSwapMode::VerifyCopy {
         model.runtime.copy()?
+    } else {
+        model.runtime.compute()?
     };
     let (arena, stg) = (&mut model.weight_arena, &model.h_promo_stage);
     for i in 0..6 {
@@ -219,7 +230,7 @@ pub(crate) fn execute_expert_swap(
             d.copy_h2d(arena, list, stg, o, n, None, NO_WAIT)?;
         }
     }
-    if is_prompt_fill {
+    if mode == ExpertSwapMode::PromptFill {
         model.residency.commit_swap(dec, true)?;
     } else {
         model.residency.begin_swap(dec)?;
@@ -275,7 +286,7 @@ pub(crate) fn apply_prompt_hot_fill(
             .residency
             .plan_prompt_hot_fill(l as u32, max_sw, &mut decisions, from_sketch)?;
         for dec in &decisions {
-            execute_expert_swap(model, dec, true, &mut pend)?;
+            execute_expert_swap(model, dec, ExpertSwapMode::PromptFill, &mut pend)?;
         }
     }
     if pend {

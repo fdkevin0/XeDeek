@@ -12,7 +12,7 @@ use crate::flash_next::decode::moe::{
     launch_shared_expert,
 };
 use crate::flash_next::kernels::qsa_indexer_prep_qk;
-use crate::flash_next::loader::experts::execute_expert_swap;
+use crate::flash_next::loader::experts::{execute_expert_swap, ExpertSwapMode};
 use crate::flash_next::model_config_types::OP_TAG_LM_HEAD_ARGMAX;
 use crate::flash_next::model_types::LoadedModel;
 pub use crate::flash_next::moe_packs::GPU_VERIFY_TOPK;
@@ -1146,7 +1146,12 @@ impl VerifyWorkspace {
                 round_swap_budget,
             )?;
             for dec in &swaps {
-                execute_expert_swap(model, dec, false, &mut self.promo_ev_pending)?;
+                execute_expert_swap(
+                    model,
+                    dec,
+                    ExpertSwapMode::VerifyCopy,
+                    &mut self.promo_ev_pending,
+                )?;
             }
         }
         Ok(())
