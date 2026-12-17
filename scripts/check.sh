@@ -30,7 +30,7 @@ done
 
 step() { printf '\n==> [%s]\n' "$1"; }
 have_tool() { command -v "$1" >/dev/null 2>&1; }
-have_cargo_subcmd() { cargo --list 2>/dev/null | awk '{print $1}' | grep -Fxq "$1"; }
+have_cargo_subcmd() { cargo --list 2>/dev/null | awk '{print $1}' | grep -Fx "$1" >/dev/null; }
 
 warn_or_fail() {
   if [ "$STRICT" -eq 1 ]; then echo "FAIL [--strict]: $1" >&2; return 1; fi
