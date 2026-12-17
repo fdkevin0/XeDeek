@@ -2252,6 +2252,5 @@ XEDEEK_ESIMD_INLINE void w4a16_dpas8_tile_kloop(const sycl::half* x, const uint3
 }
 
 #undef XEDEEK_ESIMD_INLINE
-#undef XEDEEK_ESIMD_LAMBDA
 
 }  // namespace xedeek::kernels::moe_detail
