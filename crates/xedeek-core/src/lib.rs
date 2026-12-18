@@ -35,8 +35,9 @@ pub use xdg::{XdgPaths, ENV_MODELS_DIR, KERNEL_PACK_FILENAME};
 
 // Core re-exports
 pub use config::{
-    DFlash2Config, ModelConfig, ModelFamily, ModelFamilyCapabilities, EAGLE3_MAX_AUX_LAYERS,
-    IMAGE_PAD_TOKEN_ID,
+    DFlash2Config, ModelConfig, ModelFamily, ModelFamilyCapabilities, NemoChonkBlock,
+    NemoChonkConfig, NemoChonkFfnKind, NemoChonkMixerKind, EAGLE3_MAX_AUX_LAYERS,
+    IMAGE_PAD_TOKEN_ID, NEMOCHONK_MAX_BLOCKS,
 };
 pub use error::CoreError;
 pub use probe::{

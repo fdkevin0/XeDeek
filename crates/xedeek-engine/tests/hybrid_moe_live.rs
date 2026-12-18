@@ -139,3 +139,206 @@ fn hybrid_moe_qwen3_30b_a3b_hot128_and_hot96_dflash2_parity_live() {
     runner_eplb.enter_idle().expect("eplb enter_idle");
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+#[ignore = "requires live Intel Arc A770 GPU and local NemoChonk checkpoint via XEDEEK_NEMOCHONK_DIR"]
+fn nemochonk_nano_live_a770_golden_parity_and_mtp() {
+    use std::path::PathBuf;
+    use xedeek_engine::nemochonk::{NemoChonkLoadOptions, NemoChonkTarget};
+    use xedeek_engine::CausalTarget;
+
+    let model_dir = PathBuf::from(
+        std::env::var("XEDEEK_NEMOCHONK_DIR")
+            .expect("set XEDEEK_NEMOCHONK_DIR to local NemoChonk checkpoint directory"),
+    );
+    let kernels_dir = std::env::var("XEDEEK_KERNELS_DIR")
+        .map_or_else(|_| xedeek_l0::resolve_kernels_path(), PathBuf::from);
+
+    let opts = NemoChonkLoadOptions {
+        kernels_dir,
+        max_ctx: 4096,
+        prefill_chunk_m: 64,
+        hot_experts_per_layer: None,
+        cpu_threads: 0,
+        vram_cap_bytes: None,
+        vram_headroom_bytes: 512 * 1024 * 1024,
+        enable_eplb: false,
+        load_mtp: true,
+        ..NemoChonkLoadOptions::default()
+    };
+
+    let mut target = NemoChonkTarget::load(&model_dir, &opts).expect("load NemoChonkTarget");
+    let info = target.runtime_info();
+    eprintln!(
+        "[load] model={} hot_cap={}/{} vram={:.2}/{:.2} GiB load_ms={:.0} has_mtp={}",
+        info.model_name,
+        info.hot_cap,
+        info.num_experts,
+        (info.vram_used_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+        (info.vram_cap_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+        target.load_ms(),
+        target.has_mtp(),
+    );
+
+    let prompt_ids: [i32; 29] = [
+        1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 2358, 23665, 37, 3, 14603, 1460,
+        1032, 2098, 1549, 1032, 2362, 1063, 110870, 1724, 3756, 1327, 3824, 1046, 4,
+    ];
+
+    let t_pre = Instant::now();
+    let pre = target
+        .forward_with_probes(&prompt_ids, 0, true, &[0, 2, 3, 4, 39])
+        .expect("prefill_with_probes");
+    let pre_s = t_pre.elapsed().as_secs_f64();
+    let logits = pre.logits.as_ref().expect("prefill logits");
+    eprintln!(
+        "[prefill] {:.3}s ({:.1} tok/s) | top1={} (logit={:.4}, golden=34 logit=31.1324) | logit[32536]={:.4} (golden=19.3964)",
+        pre_s,
+        (prompt_ids.len() as f64) / pre_s,
+        pre.next_token,
+        logits[pre.next_token as usize],
+        logits[32536],
+    );
+    for p in &pre.probes {
+        eprintln!(
+            "[probe block_{}] streams_l2=[{:.3}, {:.3}, {:.3}] moe_top10={:?}",
+            p.block_idx, p.streams_l2[0], p.streams_l2[1], p.streams_l2[2], p.moe_top_ids
+        );
+    }
+
+    assert_eq!(pre.next_token, 34, "prefill top-1 must be [THINK] (id=34)");
+    assert!(
+        (logits[34] - 31.13238).abs() < 1.5,
+        "prefill logit[34]={} drifted from golden 31.13238",
+        logits[34]
+    );
+    assert!(
+        (logits[32536] - 19.39635).abs() < 1.5,
+        "prefill logit[32536]={} drifted from golden 19.39635",
+        logits[32536]
+    );
+
+    let b39 = pre
+        .probes
+        .iter()
+        .find(|p| p.block_idx == 39)
+        .expect("block 39 probe");
+    assert!(
+        (b39.streams_l2[1] - 1244.5465).abs() < 40.0,
+        "block 39 stream1 L2={} drifted from golden 1244.55",
+        b39.streams_l2[1]
+    );
+
+    assert!(target.has_mtp(), "embedded MTP layer must be loaded");
+    let mut mtp_in_ids = prompt_ids[1..].to_vec();
+    mtp_in_ids.push(pre.next_token);
+    let m1 = target
+        .forward_mtp_step(&mtp_in_ids, &pre.hidden_f16, 0, true)
+        .expect("mtp depth 1");
+    let dim = target.config().hidden_size as usize;
+    let last_h_slice = &m1.hidden_f16[(mtp_in_ids.len() - 1) * dim * 2..];
+    let m2 = target
+        .forward_mtp_step(&[m1.pred_token], last_h_slice, mtp_in_ids.len(), false)
+        .expect("mtp depth 2");
+    let m3 = target
+        .forward_mtp_step(
+            &[m2.pred_token],
+            &m2.hidden_f16,
+            mtp_in_ids.len() + 1,
+            false,
+        )
+        .expect("mtp depth 3");
+    eprintln!(
+        "[mtp depth-3] got=[{}, {}, {}] | golden=[1073 ('I'), 9420 (\"'ll\"), 14852 (' respond')]",
+        m1.pred_token, m2.pred_token, m3.pred_token,
+    );
+    assert_eq!(m1.pred_token, 1073, "MTP depth-1 must predict 'I' (1073)");
+
+    let mut gen_ids = vec![pre.next_token];
+    let t_dec = Instant::now();
+    for step in 0..24usize {
+        let cur = *gen_ids.last().expect("non-empty gen");
+        let (next, _) = target
+            .decode_one(cur, prompt_ids.len() + step, false)
+            .expect("decode_one");
+        gen_ids.push(next);
+    }
+    let dec_s = t_dec.elapsed().as_secs_f64();
+    eprintln!(
+        "[decode] 24 tokens in {:.3}s ({:.2} tok/s) | ids={:?}",
+        dec_s,
+        24.0 / dec_s,
+        gen_ids
+    );
+
+    assert_eq!(
+        gen_ids[1], 1073,
+        "decode step 0 must match golden 'I' (1073)"
+    );
+    assert!(
+        gen_ids.contains(&32536),
+        "expected greedy token sequence to contain '391' (id=32536), got: {gen_ids:?}"
+    );
+
+    // 4. End-to-end Depth-3 MoE MTP speculative decode parity + GDP rollback verification.
+    let spec_req = xedeek_runtime::api::GenerateRequest {
+        prompt_ids: prompt_ids.to_vec(),
+        cache_plan: xedeek_runtime::api::PromptCachePlan::default(),
+        max_tokens: gen_ids.len(),
+        eos_id: 2,
+        stop_token_ids: Vec::new(),
+        sampling: xedeek_runtime::sampler::SamplingParams::default(),
+        multimodal_inputs: Vec::new(),
+    };
+    let mut streamed = Vec::new();
+    let mut cb = |b: &[i32]| {
+        streamed.extend_from_slice(b);
+        true
+    };
+    let spec_out = target
+        .generate_custom_speculative(&spec_req, gen_ids.len(), &mut cb)
+        .expect("generate_custom_speculative")
+        .expect("MTP speculative output");
+    let st = &spec_out.stats;
+    let accept_pct = if st.total_draft_proposed > 0 {
+        100.0 * (st.total_draft_accepted as f64) / (st.total_draft_proposed as f64)
+    } else {
+        0.0
+    };
+    let spec_tok_s = if st.decode_ms > 0.0 {
+        (spec_out.generated.len().saturating_sub(1) as f64) * 1000.0 / st.decode_ms
+    } else {
+        0.0
+    };
+    eprintln!(
+        "[spec-mtp] {} tokens | {:.2} tok/s | rounds={} proposed={} accepted={} ({:.1}%) | draft={:.1}ms verify={:.1}ms k_hist={:?}",
+        spec_out.generated.len(),
+        spec_tok_s,
+        st.verify_rounds,
+        st.total_draft_proposed,
+        st.total_draft_accepted,
+        accept_pct,
+        st.draft_ms,
+        st.verify_ms,
+        st.k_choice_counts,
+    );
+    assert_eq!(streamed, spec_out.generated);
+    // First 5 tokens span Round 1 partial-accept GDP rollback (`accepted=1 < k=3`); later tokens
+    // may tie-break differently between M=1 GEMV and M=2..4 XMX DPAS FP16 accumulation.
+    assert_eq!(
+        &spec_out.generated[..5],
+        &gen_ids[..5],
+        "Depth-3 MTP speculative decode must match M=1 greedy across post-rollback prefix"
+    );
+    assert!(
+        spec_out.generated.contains(&32536),
+        "expected Depth-3 MTP output to contain '391' (id=32536), got: {:?}",
+        spec_out.generated
+    );
+    assert!(
+        st.total_draft_accepted > 0,
+        "expected positive MTP draft acceptance"
+    );
+
+    target.enter_idle().expect("enter_idle");
+}
