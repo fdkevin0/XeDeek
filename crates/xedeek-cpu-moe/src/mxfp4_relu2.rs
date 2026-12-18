@@ -33,7 +33,10 @@ const fn decode_ue8m0(e: u8) -> f32 {
 
 #[inline]
 fn clamped_relu2_scalar(x: f32, clamp_scale: f32) -> f32 {
-    let y = (clamp_scale * (x / clamp_scale).tanh()).max(0.0);
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let y = clamp_scale * (x / clamp_scale).tanh();
     y * y
 }
 
@@ -164,12 +167,11 @@ unsafe fn gemv_mxfp4_tile_avx512<const CNT: usize>(
     out
 }
 
-/// AVX2 sign-magnitude `vpermps` E2M1 + UE8M0 `MXFP4_G32` GEMV for one 16-row tile
-/// across `CNT` tokens simultaneously.
+/// Decodes 8 consecutive `UE8M0` scale bytes into 8 FP32 scale factors using AVX2.
 ///
 /// # Safety
 ///
-/// Caller must ensure host supports `avx2,fma` and pointers cover the tile bounds.
+/// Caller must ensure host supports `avx2` and `ptr` is valid for an 8-byte read.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
@@ -191,6 +193,12 @@ unsafe fn decode_ue8m0_8_avx2(
     _mm256_castsi256_ps(sb)
 }
 
+/// AVX2 sign-magnitude `vpermps` E2M1 + UE8M0 `MXFP4_G32` GEMV for one 16-row tile
+/// across `CNT` tokens simultaneously.
+///
+/// # Safety
+///
+/// Caller must ensure host supports `avx2,fma` and pointers cover the tile bounds.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline]

@@ -22,6 +22,7 @@ use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::causal_actor::ManagedCausalEngine;
 use crate::causal_target::{CausalTarget, CustomSpecOutput, PrefixRestore};
+use crate::policy::hot_order::save_persisted_hot_order;
 use crate::EngineError;
 
 pub use state::{
@@ -53,6 +54,16 @@ impl NemoChonkTarget {
     pub const fn has_mtp(&self) -> bool {
         self.mtp.is_some()
     }
+
+    fn flush_and_save_hot_order(&mut self) -> Result<(), EngineError> {
+        self.drain_pending_promo()?;
+        if let Some(ref path) = self.hot_order_path {
+            if self.residency.stats(0).is_ok_and(|s| s.total_routed > 0) {
+                let _ = save_persisted_hot_order(path, &self.residency);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl CausalTarget for NemoChonkTarget {
@@ -76,7 +87,7 @@ impl CausalTarget for NemoChonkTarget {
     }
 
     fn enter_idle(&mut self) -> Result<(), EngineError> {
-        self.drain_pending_promo()?;
+        self.flush_and_save_hot_order()?;
         Ok(self.runtime.enter_idle()?)
     }
 
@@ -117,6 +128,13 @@ impl CausalTarget for NemoChonkTarget {
             return Ok(None);
         }
         self.generate_spec_mtp(req, max_gen, on_batch).map(Some)
+    }
+}
+
+impl Drop for NemoChonkTarget {
+    fn drop(&mut self) {
+        let _ = self.flush_and_save_hot_order();
+        let _ = self.runtime.enter_idle();
     }
 }
 

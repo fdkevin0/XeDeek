@@ -1,7 +1,7 @@
 //! Persistent expert hotness rankings and lifetime counts (`XDHOT01`/`XDHOT02`).
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use half::f16;
 
@@ -10,6 +10,12 @@ use crate::EngineError;
 
 const HOT_ORDER_MAGIC_V1: [u8; 8] = *b"XDHOT01\0";
 const HOT_ORDER_MAGIC_V2: [u8; 8] = *b"XDHOT02\0";
+
+/// Computes the deterministic `<cache_dir>/hot_order_<hex>.bin` path keyed on `manifest.fingerprint`.
+#[must_use]
+pub(crate) fn hot_order_cache_path(cache_dir: &Path, fingerprint: &str) -> PathBuf {
+    cache_dir.join(format!("hot_order_{fingerprint}.bin"))
+}
 
 /// Loaded persisted expert hotness order (`[num_layers, num_experts]`) and optional lifetime counts.
 pub(crate) struct PersistedHotOrder {

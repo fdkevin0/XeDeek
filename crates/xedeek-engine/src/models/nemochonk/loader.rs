@@ -23,6 +23,9 @@ use crate::flash_next::prep::budget::compute_auto_vram_cap_bytes;
 use crate::flash_next::verify::mtp_k::MtpAdaptiveKController;
 use crate::linear_dispatch::WeightQuant;
 use crate::lm_head::LmHeadDevice;
+use crate::policy::hot_order::{
+    hot_order_cache_path, seed_layer_hot_order, try_load_persisted_hot_order, PersistedHotOrder,
+};
 use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
 use crate::EngineError;
 
@@ -253,6 +256,8 @@ fn load_moe_weights(
     inter: usize,
     num_experts: usize,
     hot_cap: usize,
+    residency: Option<&mut ExpertResidencyTracker>,
+    persisted: Option<&PersistedHotOrder>,
     cold_dst: &mut Option<ColdMxfp4Layer>,
 ) -> Result<MoeWeights, EngineError> {
     let shortcut_read_w = if has_wide_shortcut_reader {
@@ -269,12 +274,23 @@ fn load_moe_weights(
         false,
         dim,
     )?;
-    let router_w = p.f16(&format!("{prefix}.gate.weight"), num_experts * dim)?;
-    let router_bias = p.f32_if(
-        loader.has(&format!("{prefix}.router_biases")),
-        &format!("{prefix}.router_biases"),
-        num_experts,
-    )?;
+    let (router_w, rw_f16) = if hot_cap > 0 {
+        p.f16_and_keep(&format!("{prefix}.gate.weight"), num_experts * dim)?
+    } else {
+        (
+            p.f16(&format!("{prefix}.gate.weight"), num_experts * dim)?,
+            Vec::new(),
+        )
+    };
+    let has_bias = loader.has(&format!("{prefix}.router_biases"));
+    let (router_bias, rb_vals) = if hot_cap > 0 {
+        p.f32_and_keep_if(has_bias, &format!("{prefix}.router_biases"), num_experts)?
+    } else {
+        (
+            p.f32_if(has_bias, &format!("{prefix}.router_biases"), num_experts)?,
+            None,
+        )
+    };
     let down_proj = p.linear_fixed(
         &format!("{prefix}.routed_expert_down_proj"),
         WeightQuant::Q8G128,
@@ -322,11 +338,41 @@ fn load_moe_weights(
     let (hot_w1_qw, hot_w1_sc, hot_w2_qw, hot_w2_sc) = if p.is_upload() {
         let ex = load_nemochonk_mxfp4_experts_layer(loader, prefix, num_experts, inter, latent)?;
         let slices = if hot_cap > 0 {
+            let res = residency.ok_or_else(|| {
+                EngineError::Runtime("missing residency tracker for hot MoE layer".into())
+            })?;
+            if hot_cap == num_experts {
+                let id_order: Vec<u32> = (0..num_experts as u32).collect();
+                res.init_hot_order(moe_layer_idx as u32, &id_order)?;
+            } else {
+                seed_layer_hot_order(
+                    res,
+                    moe_layer_idx,
+                    num_experts,
+                    dim,
+                    &rw_f16,
+                    rb_vals.as_deref(),
+                    persisted,
+                )?;
+            }
+            drop((rw_f16, rb_vals));
+            let owners = res.slot_owner(moe_layer_idx as u32)?;
+            let mut h_w1_qw = Vec::with_capacity(hot_cap * w1_qw_u32);
+            let mut h_w1_sc = Vec::with_capacity(hot_cap * w1_sc_u8);
+            let mut h_w2_qw = Vec::with_capacity(hot_cap * w2_qw_u32);
+            let mut h_w2_sc = Vec::with_capacity(hot_cap * w2_sc_u8);
+            for &eid_u32 in owners {
+                let eid = eid_u32 as usize;
+                h_w1_qw.extend_from_slice(&ex.w1_qw[eid * w1_qw_u32..(eid + 1) * w1_qw_u32]);
+                h_w1_sc.extend_from_slice(&ex.w1_sc[eid * w1_sc_u8..(eid + 1) * w1_sc_u8]);
+                h_w2_qw.extend_from_slice(&ex.w2_qw[eid * w2_qw_u32..(eid + 1) * w2_qw_u32]);
+                h_w2_sc.extend_from_slice(&ex.w2_sc[eid * w2_sc_u8..(eid + 1) * w2_sc_u8]);
+            }
             (
-                p.upload_alloc(a_w1_qw, cast_slice(&ex.w1_qw[..hot_cap * w1_qw_u32]))?,
-                p.upload_alloc(a_w1_sc, &ex.w1_sc[..hot_cap * w1_sc_u8])?,
-                p.upload_alloc(a_w2_qw, cast_slice(&ex.w2_qw[..hot_cap * w2_qw_u32]))?,
-                p.upload_alloc(a_w2_sc, &ex.w2_sc[..hot_cap * w2_sc_u8])?,
+                p.upload_alloc(a_w1_qw, cast_slice(&h_w1_qw))?,
+                p.upload_alloc(a_w1_sc, &h_w1_sc)?,
+                p.upload_alloc(a_w2_qw, cast_slice(&h_w2_qw))?,
+                p.upload_alloc(a_w2_sc, &h_w2_sc)?,
             )
         } else {
             (
@@ -642,6 +688,25 @@ impl NemoChonkTarget {
             .hot_experts_per_layer
             .map_or(auto_hot_cap, |req| req.min(num_experts));
 
+        let hot_order_path = opts
+            .kv_cache_dir
+            .as_deref()
+            .filter(|_| num_moe > 0 && hot_cap > 0 && hot_cap < num_experts)
+            .map(|d| hot_order_cache_path(d, &manifest.fingerprint));
+        let persisted = hot_order_path
+            .as_deref()
+            .and_then(|p| try_load_persisted_hot_order(p, num_moe, num_experts));
+        let mut residency = ExpertResidencyTracker::new(ExpertResidencyConfig {
+            num_layers: num_moe.max(1) as u32,
+            num_experts: num_experts as u32,
+            hot_capacity: hot_cap as u32,
+            ..ExpertResidencyConfig::default()
+        })
+        .map_err(|e| EngineError::Runtime(format!("ExpertResidencyTracker::new failed: {e}")))?;
+        if let Some(counts) = persisted.as_ref().and_then(|p| p.counts_by_eid.as_deref()) {
+            residency.seed_lifetime_counts(counts, 10_000_000);
+        }
+
         tracing::info!(
             model = %model_name,
             num_blocks,
@@ -651,6 +716,7 @@ impl NemoChonkTarget {
             has_mtp,
             hot_cap,
             num_experts,
+            persisted_hot_order = persisted.is_some(),
             vram_cap_gib = format_args!("{:.2}", vram_cap_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
             "loading NemoChonk-Nano hybrid MXFP4_G32 weights"
         );
@@ -808,6 +874,8 @@ impl NemoChonkTarget {
                                 moe_inter,
                                 num_experts,
                                 hot_cap,
+                                Some(&mut residency),
+                                persisted.as_ref(),
                                 &mut cold_layers[cur_moe],
                             )?;
                             (Some(fc), fn_w, None, Some(mw))
@@ -892,6 +960,8 @@ impl NemoChonkTarget {
                         moe_inter,
                         num_experts,
                         0,
+                        None,
+                        None,
                         &mut mtp_cold,
                     )?;
                     Some((
@@ -939,22 +1009,7 @@ impl NemoChonkTarget {
             None => None,
         };
 
-        // 7. Residency tracker + CPU MoE engine + pinned host staging buffers.
-        let mut residency = ExpertResidencyTracker::new(ExpertResidencyConfig {
-            num_layers: num_moe.max(1) as u32,
-            num_experts: num_experts as u32,
-            hot_capacity: hot_cap as u32,
-            ..ExpertResidencyConfig::default()
-        })
-        .map_err(|e| EngineError::Runtime(format!("ExpertResidencyTracker::new failed: {e}")))?;
-        let init_order: Vec<u32> = (0..hot_cap as u32).collect();
-        for l in 0..num_moe {
-            residency
-                .init_heuristic_hot_order(l as u32, &init_order)
-                .map_err(|e| {
-                    EngineError::Runtime(format!("init_heuristic_hot_order({l}) failed: {e}"))
-                })?;
-        }
+        // 7. CPU MoE engine + pinned host staging buffers.
         let cpu_engine = CpuMoeEngine::new(opts.cpu_threads);
 
         let grp_meta_bytes = (max_groups * 2
@@ -1070,6 +1125,7 @@ impl NemoChonkTarget {
             blocks,
             cold_layers,
             residency,
+            hot_order_path,
             pending_promo: None,
             cpu_engine,
             mtp,

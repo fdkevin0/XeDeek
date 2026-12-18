@@ -47,6 +47,8 @@ pub struct NemoChonkLoadOptions {
     pub mtp_draft_k: usize,
     /// Dynamic draft-length policy for embedded MTP (`Calibrated` by default, `Off` for fixed `mtp_draft_k`).
     pub mtp_adaptive_k: AdaptiveKMode,
+    /// Optional cache directory for persisting `hot_order_<fingerprint>.bin` (`XDHOT02`).
+    pub kv_cache_dir: Option<PathBuf>,
 }
 
 impl Default for NemoChonkLoadOptions {
@@ -63,6 +65,7 @@ impl Default for NemoChonkLoadOptions {
             load_mtp: true,
             mtp_draft_k: NEMOCHONK_MTP_MAX_K,
             mtp_adaptive_k: AdaptiveKMode::Calibrated,
+            kv_cache_dir: None,
         }
     }
 }
@@ -294,6 +297,7 @@ pub struct NemoChonkTarget {
     pub(crate) blocks: Vec<NemoChonkBlockWeights>,
     pub(crate) cold_layers: Vec<ColdMxfp4Layer>,
     pub(crate) residency: ExpertResidencyTracker,
+    pub(crate) hot_order_path: Option<PathBuf>,
     pub(crate) pending_promo: Option<SwapDecision>,
     pub(crate) cpu_engine: CpuMoeEngine,
     pub(crate) mtp: Option<MtpLayerDevice>,

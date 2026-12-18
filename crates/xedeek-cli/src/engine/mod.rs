@@ -484,14 +484,27 @@ impl DefaultEngineBuilder {
                 Arc::new(MlaMoeRunner::load(model_path, &opts)?)
             }
             ModelFamily::NemoChonk => {
+                // MXFP4_G32 + clamped_relu2 prefill benefits from all physical cores on single-CCD
+                // hosts where `hardware_profile.json` picks a smaller DDR5 bandwidth-knee count.
+                let nemochonk_threads = if daemon_cfg.moe_cpu_threads > 0 {
+                    daemon_cfg.moe_cpu_threads
+                } else {
+                    let topo = xedeek_cpu_moe::detect_cpu_topology();
+                    if topo.l3_domain_sizes.len() <= 1 {
+                        topo.physical_cores.max(cpu_threads)
+                    } else {
+                        cpu_threads
+                    }
+                };
                 let opts = NemoChonkLoadOptions {
                     kernels_dir, max_ctx, prefill_chunk_m: 128, hot_experts_per_layer: None,
-                    cpu_threads, vram_cap_bytes: resolve_vram_cap_bytes(spec, xdg),
+                    cpu_threads: nemochonk_threads, vram_cap_bytes: resolve_vram_cap_bytes(spec, xdg),
                     vram_headroom_bytes: spec.vram_headroom_mb.unwrap_or(512) * 1024 * 1024,
                     enable_eplb: true,
                     load_mtp: spec.spec_enabled != Some(false),
                     mtp_draft_k: spec.draft_k.map_or(3, |k| k.clamp(1, 3)),
                     mtp_adaptive_k: spec_cfg.adaptive_k,
+                    kv_cache_dir,
                 };
                 Arc::new(NemoChonkRunner::load(model_path, &opts)?)
             }
