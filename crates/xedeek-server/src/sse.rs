@@ -16,13 +16,24 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use xedeek_hf::tokenizer::{trim_ws, ChatStreamOutput, ChatStreamParser};
 
-struct ReceiverStream<T>(mpsc::Receiver<T>);
+struct EventStream {
+    batches: mpsc::Receiver<Vec<Event>>,
+    current: std::vec::IntoIter<Event>,
+}
 
-impl<T> Stream for ReceiverStream<T> {
-    type Item = T;
+impl Stream for EventStream {
+    type Item = Result<Event, Infallible>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.0.poll_recv(cx)
+        loop {
+            if let Some(event) = self.current.next() {
+                return Poll::Ready(Some(Ok(event)));
+            }
+            let Some(batch) = std::task::ready!(self.batches.poll_recv(cx)) else {
+                return Poll::Ready(None);
+            };
+            self.current = batch.into_iter();
+        }
     }
 }
 
@@ -338,7 +349,7 @@ impl<'a> SseEmitter<'a> {
 
 enum DrainSink<'a, 'b> {
     Sse {
-        tx: &'a mpsc::Sender<Result<Event, Infallible>>,
+        tx: &'a SseQueue,
         emitter: &'a mut SseEmitter<'b>,
     },
     Buffered {
@@ -346,30 +357,69 @@ enum DrainSink<'a, 'b> {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainEnd {
+    Finished,
+    MatchedStop,
+    Closed,
+    Overflow,
+}
+
 struct DrainOutcome {
     t_first: Option<Instant>,
-    hit_stop: bool,
+    end: DrainEnd,
     tail: String,
     logprobs: Vec<TokenLogprob>,
 }
 
-async fn send_events(
-    session: &ModelSession,
-    tx: &mpsc::Sender<Result<Event, Infallible>>,
-    events: impl IntoIterator<Item = Event>,
-) -> bool {
-    // A matched stop sequence cancels generation but must still flush its final SSE events.
-    tokio::select! {
-        biased;
-        () = session.cancelled() => false,
-        sent = async {
-            for ev in events {
-                if tx.send(Ok(ev)).await.is_err() {
-                    return false;
-                }
+struct SseQueue {
+    batches: mpsc::Sender<Vec<Event>>,
+    terminal: mpsc::OwnedPermit<Vec<Event>>,
+}
+
+impl SseQueue {
+    fn channel(capacity: usize) -> (Self, EventStream) {
+        // One token batch can emit several chat deltas. Keep them together and reserve
+        // a separate slot for the entire finish/usage or error sequence and [DONE].
+        let (batches, rx) = mpsc::channel(capacity + 1);
+        let terminal = batches
+            .clone()
+            .try_reserve_owned()
+            .expect("new SSE channel");
+        let stream = EventStream {
+            batches: rx,
+            current: Vec::new().into_iter(),
+        };
+        (Self { batches, terminal }, stream)
+    }
+
+    async fn closed(&self) {
+        self.batches.closed().await;
+    }
+
+    fn try_batch(&self, events: Vec<Event>, cancel: &CancellationToken) -> Result<(), DrainEnd> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        self.batches.try_send(events).map_err(|err| {
+            cancel.cancel();
+            match err {
+                mpsc::error::TrySendError::Closed(_) => DrainEnd::Closed,
+                mpsc::error::TrySendError::Full(_) => DrainEnd::Overflow,
             }
-            true
-        } => sent,
+        })
+    }
+
+    fn finish(self, events: Vec<Event>) {
+        self.terminal.send(events);
+    }
+
+    fn finish_error(self, message: &str, kind: &str, code: Option<&str>) {
+        let error = json!({"error": {"message": message, "type": kind, "code": code}});
+        self.finish(vec![
+            Event::default().data(error.to_string()),
+            Event::default().data("[DONE]"),
+        ]);
     }
 }
 
@@ -385,20 +435,22 @@ async fn drain_token_stream(
     let mut holdback = StopHoldback::new(req.stop_sequences.clone());
     let mut t_first: Option<Instant> = None;
 
-    'stream: loop {
+    let end = 'stream: loop {
         let batch = match &sink {
             DrainSink::Sse { tx, .. } => tokio::select! {
                 biased;
-                () = tx.closed() => { cancel.cancel(); break 'stream; }
-                maybe = token_rx.recv() => match maybe {
-                    Some(b) => b,
-                    None => break 'stream,
-                }
+                () = session.cancelled() => break 'stream DrainEnd::Closed,
+                () = tx.closed() => { cancel.cancel(); break 'stream DrainEnd::Closed; }
+                maybe = token_rx.recv() => maybe,
             },
-            DrainSink::Buffered { .. } => match token_rx.recv().await {
-                Some(b) => b,
-                None => break 'stream,
-            },
+            DrainSink::Buffered { .. } => token_rx.recv().await,
+        };
+        let Some(batch) = batch else {
+            break if holdback.hit_stop() {
+                DrainEnd::MatchedStop
+            } else {
+                DrainEnd::Finished
+            };
         };
         if batch.tokens.is_empty() {
             continue;
@@ -434,9 +486,8 @@ async fn drain_token_stream(
                     if holdback.hit_stop() {
                         cancel.cancel();
                     }
-                    if !send_events(session, tx, events).await {
-                        cancel.cancel();
-                        break 'stream;
+                    if let Err(end) = tx.try_batch(events, cancel) {
+                        break 'stream end;
                     }
                 }
             }
@@ -452,10 +503,9 @@ async fn drain_token_stream(
                 }
             }
         }
-    }
+    };
 
-    let hit_stop = holdback.hit_stop();
-    let tail = if !hit_stop && matches!(sink, DrainSink::Sse { .. }) {
+    let tail = if end == DrainEnd::Finished && matches!(sink, DrainSink::Sse { .. }) {
         holdback.finish(&detok.flush().unwrap_or_default())
     } else {
         String::new()
@@ -466,7 +516,7 @@ async fn drain_token_stream(
     };
     DrainOutcome {
         t_first,
-        hit_stop,
+        end,
         tail,
         logprobs,
     }
@@ -480,7 +530,7 @@ pub(crate) fn spawn_sse_response(
     engine_task: EngineTaskHandle,
     cancel: CancellationToken,
 ) -> Response {
-    let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+    let (sse_tx, sse_rx) = SseQueue::channel(token_rx.max_capacity());
 
     tokio::spawn(async move {
         let drop_guard = cancel.clone().drop_guard();
@@ -500,26 +550,35 @@ pub(crate) fn spawn_sse_response(
 
         let (queue_wait_ms, gen_res, mut active_guard) =
             await_engine_task(engine_task, req.t_enqueue).await;
-        let (mut finish_reason, mut final_metrics, mut effective_decode_ms, mut ttft_ms) =
-            ("error", GenMetrics::default(), 0.0, 0.0);
+        let (mut finish_reason, mut final_metrics, mut effective_decode_ms) =
+            ("error", GenMetrics::default(), 0.0);
+        let ttft_ms = gen_res.as_ref().map_or(0.0, |m| {
+            compute_ttft_ms(req.t_arrival, drain.t_first, queue_wait_ms, m.prefill_ms)
+        });
 
-        match gen_res {
-            Ok(m) => {
+        let hit_stop = drain.end == DrainEnd::MatchedStop;
+        match (drain.end, gen_res) {
+            (DrainEnd::Overflow, Ok(m)) => {
                 final_metrics = m;
-                ttft_ms = compute_ttft_ms(
-                    req.t_arrival,
-                    drain.t_first,
-                    queue_wait_ms,
-                    final_metrics.prefill_ms,
+                sse_tx.finish_error(
+                    "Client did not consume the event stream fast enough",
+                    "server_error",
+                    Some("stream_capacity_exceeded"),
                 );
+            }
+            (_, Ok(m)) => {
+                final_metrics = m;
                 let shutdown_hit = session.is_cancelled();
-                if !shutdown_hit && (!final_metrics.cancelled || drain.hit_stop) {
+                if !shutdown_hit
+                    && drain.end != DrainEnd::Closed
+                    && (!final_metrics.cancelled || hit_stop)
+                {
                     let mut events = Vec::new();
-                    if !drain.hit_stop {
+                    if !hit_stop {
                         emitter.emit_batch(&drain.tail, &[], |_| String::new(), &mut events);
                     }
                     emitter.flush_and_finish(|id| session.decode_token(id), &mut events);
-                    if !drain.hit_stop {
+                    if !hit_stop {
                         if let Some((cached_content, cached_reasoning)) =
                             emitter.cached_chat_texts()
                         {
@@ -548,7 +607,7 @@ pub(crate) fn spawn_sse_response(
                         compute_tpot_ms(final_metrics.generated.len(), effective_decode_ms);
                     finish_reason = if emitter.emitted_tool_calls() {
                         "tool_calls"
-                    } else if drain.hit_stop {
+                    } else if hit_stop {
                         "stop"
                     } else {
                         compute_finish_reason_with_stops(
@@ -567,7 +626,7 @@ pub(crate) fn spawn_sse_response(
                     let timings =
                         make_timings_json(wall_s, queue_wait_ms, ttft_ms, tpot_ms, &final_metrics);
                     emitter.push_final_chunks(finish_reason, usage, timings, &mut events);
-                    send_events(&session, &sse_tx, events).await;
+                    sse_tx.finish(events);
                 } else {
                     finish_reason = if shutdown_hit {
                         "shutdown"
@@ -576,7 +635,7 @@ pub(crate) fn spawn_sse_response(
                     };
                 }
             }
-            Err(err) => {
+            (_, Err(err)) => {
                 let (err_msg, err_type) = match &err {
                     InferenceError::InvalidRequest(msg) => (msg.as_str(), "invalid_request_error"),
                     InferenceError::Execution(msg) => {
@@ -584,17 +643,7 @@ pub(crate) fn spawn_sse_response(
                         ("Internal inference error", "server_error")
                     }
                 };
-                let err_chunk =
-                    json!({"error": {"message": err_msg, "type": err_type, "code": null}});
-                send_events(
-                    &session,
-                    &sse_tx,
-                    [
-                        Event::default().data(err_chunk.to_string()),
-                        Event::default().data("[DONE]"),
-                    ],
-                )
-                .await;
+                sse_tx.finish_error(err_msg, err_type, None);
             }
         }
 
@@ -626,7 +675,7 @@ pub(crate) fn spawn_sse_response(
         );
     });
 
-    Sse::new(ReceiverStream(sse_rx))
+    Sse::new(sse_rx)
         .keep_alive(KeepAlive::default())
         .into_response()
 }
@@ -697,7 +746,8 @@ pub(crate) async fn finish_non_streaming(
     let ttft_ms = compute_ttft_ms(req.t_arrival, drain.t_first, queue_wait_ms, m.prefill_ms);
     let tpot_ms = compute_tpot_ms(m.generated.len(), m.decode_ms);
 
-    if m.cancelled && !drain.hit_stop {
+    let hit_stop = drain.end == DrainEnd::MatchedStop;
+    if m.cancelled && !hit_stop {
         let shutting_down = session.is_cancelled();
         let empty_tc = json!([]);
         let reason = if shutting_down {
@@ -758,7 +808,7 @@ pub(crate) async fn finish_non_streaming(
 
     let usage = make_usage_json(req.prompt_len, m.generated.len(), m.cached_tokens);
     let timings = make_timings_json(wall_s, queue_wait_ms, ttft_ms, tpot_ms, &m);
-    let base_finish = if drain.hit_stop || truncated_by_stop {
+    let base_finish = if hit_stop || truncated_by_stop {
         "stop"
     } else {
         compute_finish_reason_with_stops(
@@ -782,7 +832,7 @@ pub(crate) async fn finish_non_streaming(
             if !tool_calls.is_empty() {
                 content = trim_ws(&content).to_string();
             }
-            if !drain.hit_stop && !truncated_by_stop {
+            if !hit_stop && !truncated_by_stop {
                 session.cache_assistant_turn(
                     req.prev_turn_fnv1a,
                     &raw_cached,
@@ -883,4 +933,60 @@ pub(crate) async fn finish_non_streaming(
         drop_guard,
     );
     Json(payload).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use http_body_util::BodyExt;
+
+    use super::*;
+
+    async fn read_events(stream: EventStream) -> String {
+        let body = Sse::new(stream).into_response().into_body();
+        let bytes = body.collect().await.unwrap().to_bytes();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn full_sse_queue_cancels_and_preserves_an_error_after_the_last_complete_batch() {
+        let (queue, stream) = SseQueue::channel(1);
+        let cancel = CancellationToken::new();
+        let first = vec![
+            Event::default().data("reasoning"),
+            Event::default().data("content"),
+        ];
+        queue.try_batch(first, &cancel).unwrap();
+        assert!(!cancel.is_cancelled());
+        assert_eq!(
+            queue.try_batch(vec![Event::default().data("lost")], &cancel),
+            Err(DrainEnd::Overflow)
+        );
+        assert!(cancel.is_cancelled());
+        queue.finish_error("full", "server_error", Some("stream_capacity_exceeded"));
+        let body = read_events(stream).await;
+        assert!(body.starts_with("data: reasoning\n\ndata: content\n\ndata: {"));
+        assert!(body.contains("\"code\":\"stream_capacity_exceeded\""));
+        assert!(!body.contains("lost"));
+        assert!(body.ends_with("data: [DONE]\n\n"));
+    }
+
+    #[tokio::test]
+    async fn matched_stop_flushes_safe_text_and_terminal_batch_even_when_generation_is_cancelled() {
+        let (queue, stream) = SseQueue::channel(1);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        queue
+            .try_batch(vec![Event::default().data("safe")], &cancel)
+            .unwrap();
+        queue.try_batch(Vec::new(), &cancel).unwrap();
+        queue.finish(vec![
+            Event::default().data("stop"),
+            Event::default().data("usage"),
+            Event::default().data("[DONE]"),
+        ]);
+        assert_eq!(
+            read_events(stream).await,
+            "data: safe\n\ndata: stop\n\ndata: usage\n\ndata: [DONE]\n\n"
+        );
+    }
 }
