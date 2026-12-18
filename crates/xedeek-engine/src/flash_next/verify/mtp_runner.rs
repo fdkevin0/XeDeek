@@ -7,7 +7,8 @@ use xedeek_core::ModelConfig;
 use xedeek_cpu_moe::{CpuExpertBatchGroup, CpuExpertView, MoeWeightFormat};
 use xedeek_l0::{AttnGateType, ImmediateList, KernelCatalog};
 
-use crate::dflash2::kernels::moe_build_batch_hot_meta_dev;
+use crate::dflash2::kernels::{dflash2_topk_candidates, moe_build_batch_hot_meta_dev};
+use crate::dflash2::loader::DFLASH2_TOPK;
 use crate::flash_next::kernels::{
     fused_w4a16_gate_up_silu, hc_block_inject, hc_dual_block_inject_with_residual,
     moe_down_grouped_accum, moe_gate_up_swiglu_grouped, moe_router_512_topk_with_hot_pack,
@@ -91,8 +92,19 @@ impl MtpVocabFallback {
     }
 }
 
+/// LM-head readout mode for a single MTP draft step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MtpReadoutMode {
+    /// Fast GPU argmax only (no top-1 probability needed; fixed-`k` greedy).
+    GreedyArgmax,
+    /// Greedy argmax plus top-1 softmax probability via 32-WG 2-stage GPU Top-16 (dynamic MTP K).
+    GreedyWithProb,
+    /// Full Top-64 logits + token IDs for stochastic Leviathan sampling.
+    TopK64,
+}
+
 pub(crate) enum MtpDraftOutput {
-    Greedy(i32),
+    Greedy { tok: i32, prob: f32 },
     TopK64(Box<([f32; GPU_VERIFY_TOPK], [i32; GPU_VERIFY_TOPK])>),
 }
 
@@ -181,11 +193,17 @@ impl Qwen4MtpRunner {
 
     /// Resets MTP KV state for a fresh sequence starting at global position `kv_base_pos`.
     pub fn reset_context(&mut self, kv_base_pos: usize) {
+        self.reset_kv_for_bypass(kv_base_pos);
+        self.vocab_fallback.reset();
+    }
+
+    /// Resets MTP's local QSA KV cache after a `k = 0` bypass step so the next recovery probe
+    /// starts cleanly from `kv_base_pos` without a RoPE/KV gap while preserving OOV fallback state.
+    pub(crate) fn reset_kv_for_bypass(&mut self, kv_base_pos: usize) {
         self.kv_base_pos = kv_base_pos;
         self.kv_len = 0;
         self.last_out_row = 0;
         self.has_pending_hc = false;
-        self.vocab_fallback.reset();
     }
 
     /// Saves a single `[1, 8192]` FP16 `target_hc_hidden` slice from `model.ws.x_hc` at `row_idx`.
@@ -214,7 +232,7 @@ impl Qwen4MtpRunner {
         let row_b = (4 * (self.cfg.hidden_size as usize) * 2) as u64;
         for (i, chunk) in toks.chunks(MTP_MAX_M).enumerate() {
             let addr = hc + (i * MTP_MAX_M) as u64 * row_b;
-            let _ = self.forward_chunk(model, chunk, addr, false, false)?;
+            let _ = self.forward_chunk(model, chunk, addr, None)?;
         }
         Ok(())
     }
@@ -227,7 +245,7 @@ impl Qwen4MtpRunner {
     ) -> Result<(), EngineError> {
         if self.has_pending_hc {
             let hc = self.s.d_last_target_hc.device_addr();
-            let _ = self.forward_chunk(model, &[next_tok], hc, false, false)?;
+            let _ = self.forward_chunk(model, &[next_tok], hc, None)?;
             self.has_pending_hc = false;
         }
         Ok(())
@@ -238,9 +256,9 @@ impl Qwen4MtpRunner {
         m: &mut LoadedModel,
         toks: &[i32],
         hc: u64,
-        greedy: bool,
+        readout: MtpReadoutMode,
     ) -> Result<MtpDraftOutput, EngineError> {
-        self.forward_chunk(m, toks, hc, true, !greedy)?
+        self.forward_chunk(m, toks, hc, Some(readout))?
             .ok_or_else(|| EngineError::Runtime("MTP draft produced no output".into()))
     }
 
@@ -248,7 +266,7 @@ impl Qwen4MtpRunner {
         &mut self,
         m: &mut LoadedModel,
         tok: i32,
-        greedy: bool,
+        readout: MtpReadoutMode,
     ) -> Result<MtpDraftOutput, EngineError> {
         if !self.has_pending_hc {
             return Err(EngineError::Runtime(
@@ -257,7 +275,7 @@ impl Qwen4MtpRunner {
         }
         let hc = self.s.d_last_target_hc.device_addr();
         self.has_pending_hc = false;
-        self.forward_draft(m, &[tok], hc, greedy)
+        self.forward_draft(m, &[tok], hc, readout)
     }
 
     pub(crate) fn draft_from_verify_hc(
@@ -265,7 +283,7 @@ impl Qwen4MtpRunner {
         m: &mut LoadedModel,
         toks: &[i32],
         hc: u64,
-        greedy: bool,
+        readout: MtpReadoutMode,
     ) -> Result<MtpDraftOutput, EngineError> {
         if toks.is_empty() || toks.len() > MTP_MAX_M {
             let n = toks.len();
@@ -274,19 +292,19 @@ impl Qwen4MtpRunner {
             )));
         }
         self.has_pending_hc = false;
-        self.forward_draft(m, toks, hc, greedy)
+        self.forward_draft(m, toks, hc, readout)
     }
 
     pub(crate) fn draft_step_from_self_hc(
         &mut self,
         m: &mut LoadedModel,
         prev_tok: i32,
-        greedy: bool,
+        readout: MtpReadoutMode,
     ) -> Result<MtpDraftOutput, EngineError> {
         let row_b = (4 * (self.cfg.hidden_size as usize) * 2) as u64;
         // Safe to alias `d_x_hc`: `forward_chunk` writes into `d_hc_norm8k` before overwriting `d_x_hc`.
         let hc = self.s.d_x_hc.device_addr() + (self.last_out_row as u64) * row_b;
-        self.forward_draft(m, &[prev_tok], hc, greedy)
+        self.forward_draft(m, &[prev_tok], hc, readout)
     }
 
     fn forward_chunk(
@@ -294,8 +312,7 @@ impl Qwen4MtpRunner {
         model: &mut LoadedModel,
         toks: &[i32],
         target_hc_addr: u64,
-        compute_logits: bool,
-        want_topk64: bool,
+        readout: Option<MtpReadoutMode>,
     ) -> Result<Option<MtpDraftOutput>, EngineError> {
         let m = toks.len();
         debug_assert!((1..=MTP_MAX_M).contains(&m));
@@ -441,23 +458,22 @@ impl Qwen4MtpRunner {
         dhc_input(model, &self.w.mlp_dhc, x_hc, norm, post, mi)?;
         self.run_mtp_moe(model, m)?;
         self.last_out_row = m - 1;
-        if !compute_logits {
+        let Some(readout) = readout else {
             // Ensure async H2D from `h_embed_stage` / `h_y_cpu` completes before the next prefill subchunk rewrites them.
             model.runtime.compute()?.synchronize()?;
             return Ok(None);
-        }
+        };
 
         let last_hc = x_hc + ((m - 1) * 4 * emb_b) as u64;
         dhc_input(model, &self.w.final_dhc, last_hc, norm, None, 1)?;
-        self.run_mtp_lm_head(model, toks[m - 1], want_topk64)
-            .map(Some)
+        self.run_mtp_lm_head(model, toks[m - 1], readout).map(Some)
     }
 
     fn run_mtp_lm_head(
         &mut self,
         model: &mut LoadedModel,
         tok: i32,
-        topk64: bool,
+        readout: MtpReadoutMode,
     ) -> Result<MtpDraftOutput, EngineError> {
         let compat = model.lm_head.in_features == self.cfg.hidden_size as i32
             && model.lm_head.out_features > 0;
@@ -480,54 +496,88 @@ impl Qwen4MtpRunner {
             )
         };
         let vocab = lm.out_features;
-        if topk64 {
-            let nb = GPU_VERIFY_TOPK * 4;
-            crate::lm_head::dispatch_lm_head_topk64_f16(
-                cat,
-                list,
-                &lm,
-                ws.norm.addr,
-                logits,
-                self.s.d_topk_vals.device_addr(),
-                self.s.d_topk_ids.device_addr(),
-                1,
-                vocab,
-            )?;
-            list.copy_d2h(&mut self.s.h_topk_vals, &self.s.d_topk_vals, nb, None, &[])?;
-            list.copy_d2h(&mut self.s.h_topk_ids, &self.s.d_topk_ids, nb, None, &[])?;
-            list.synchronize()?;
-            let mut vals = [0.0f32; GPU_VERIFY_TOPK];
-            vals.copy_from_slice(cast_slice(&self.s.h_topk_vals.as_bytes()[..nb]));
-            let mut ids = [0i32; GPU_VERIFY_TOPK];
-            let raw: &[i32] = cast_slice(&self.s.h_topk_ids.as_bytes()[..nb]);
-            for (dst, &r) in ids.iter_mut().zip(raw) {
-                *dst = if map_p && r >= 0 {
-                    self.w.vocab_map.get(r as usize).copied().unwrap_or(r)
-                } else {
-                    r
-                };
+        match readout {
+            MtpReadoutMode::GreedyWithProb => {
+                // Use the 32-WG 2-stage Top-16 kernel (with on-GPU vocab mapping) instead of the
+                // 1-WG Top-64 kernel to eliminate single-Xe-core tail latency on `m = 1` drafts.
+                lm.linear_f16(cat, list, ws.norm.addr, logits, 1)?;
+                let vm = (!full).then(|| self.w.d_vocab_map.opt_addr()).flatten();
+                dflash2_topk_candidates(
+                    cat,
+                    list,
+                    true,
+                    logits,
+                    self.s.d_topk_vals.device_addr(),
+                    self.s.d_topk_ids.device_addr(),
+                    vm,
+                    self.s.d_topk16_scratch_vals.device_addr(),
+                    self.s.d_topk16_scratch_ids.device_addr(),
+                    1,
+                    vocab,
+                )?;
+                let nb = DFLASH2_TOPK * 4;
+                list.copy_d2h(&mut self.s.h_topk_vals, &self.s.d_topk_vals, nb, None, &[])?;
+                list.copy_d2h(&mut self.s.h_topk_ids, &self.s.d_topk_ids, 4, None, &[])?;
+                list.synchronize()?;
+                let vals_s: &[f32] = cast_slice(&self.s.h_topk_vals.as_bytes()[..nb]);
+                let tok = cast_slice::<u8, i32>(&self.s.h_topk_ids.as_bytes()[..4])[0];
+                let prob = crate::policy::topk_softmax_prob(vals_s, 0);
+                Ok(MtpDraftOutput::Greedy { tok, prob })
             }
-            return Ok(MtpDraftOutput::TopK64(Box::new((vals, ids))));
+            MtpReadoutMode::TopK64 => {
+                let nb = GPU_VERIFY_TOPK * 4;
+                crate::lm_head::dispatch_lm_head_topk64_f16(
+                    cat,
+                    list,
+                    &lm,
+                    ws.norm.addr,
+                    logits,
+                    self.s.d_topk_vals.device_addr(),
+                    self.s.d_topk_ids.device_addr(),
+                    1,
+                    vocab,
+                )?;
+                list.copy_d2h(&mut self.s.h_topk_vals, &self.s.d_topk_vals, nb, None, &[])?;
+                list.copy_d2h(&mut self.s.h_topk_ids, &self.s.d_topk_ids, nb, None, &[])?;
+                list.synchronize()?;
+                let vals_s: &[f32] = cast_slice(&self.s.h_topk_vals.as_bytes()[..nb]);
+                let raw_ids: &[i32] = cast_slice(&self.s.h_topk_ids.as_bytes()[..nb]);
+                let map_id = |r: i32| {
+                    if map_p && r >= 0 {
+                        self.w.vocab_map.get(r as usize).copied().unwrap_or(r)
+                    } else {
+                        r
+                    }
+                };
+                let mut vals = [0.0f32; GPU_VERIFY_TOPK];
+                vals.copy_from_slice(vals_s);
+                let mut ids = [0i32; GPU_VERIFY_TOPK];
+                for (dst, &r) in ids.iter_mut().zip(raw_ids) {
+                    *dst = map_id(r);
+                }
+                Ok(MtpDraftOutput::TopK64(Box::new((vals, ids))))
+            }
+            MtpReadoutMode::GreedyArgmax => {
+                lm.linear_f16(cat, list, ws.norm.addr, logits, 1)?;
+                let vm = (!full).then(|| self.w.d_vocab_map.opt_addr()).flatten();
+                crate::lm_head::dispatch_f16_argmax(
+                    cat,
+                    list,
+                    logits,
+                    self.s.d_argmax_out.device_addr(),
+                    vm,
+                    ws.argmax_vals.addr,
+                    ws.argmax_idxs.addr,
+                    1,
+                    vocab,
+                    !full,
+                )?;
+                list.copy_d2h(&mut self.s.h_argmax_out, &self.s.d_argmax_out, 4, None, &[])?;
+                list.synchronize()?;
+                let tok = cast_slice::<u8, i32>(&self.s.h_argmax_out.as_bytes()[..4])[0];
+                Ok(MtpDraftOutput::Greedy { tok, prob: 1.0 })
+            }
         }
-
-        lm.linear_f16(cat, list, ws.norm.addr, logits, 1)?;
-        let vm = (!full).then(|| self.w.d_vocab_map.opt_addr()).flatten();
-        crate::lm_head::dispatch_f16_argmax(
-            cat,
-            list,
-            logits,
-            self.s.d_argmax_out.device_addr(),
-            vm,
-            ws.argmax_vals.addr,
-            ws.argmax_idxs.addr,
-            1,
-            vocab,
-            !full,
-        )?;
-        list.copy_d2h(&mut self.s.h_argmax_out, &self.s.d_argmax_out, 4, None, &[])?;
-        list.synchronize()?;
-        let id = cast_slice::<u8, i32>(&self.s.h_argmax_out.as_bytes()[..4])[0];
-        Ok(MtpDraftOutput::Greedy(id))
     }
 
     fn launch_mtp_router(

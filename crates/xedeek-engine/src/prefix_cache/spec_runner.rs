@@ -163,7 +163,7 @@ where
                 }
                 o
             }
-            SpeculativeBackend::Qwen4Mtp(mtp) => {
+            SpeculativeBackend::Qwen4Mtp(mtp, _) => {
                 // `need_logits = true` ensures at least the final prompt token runs so Target
                 // produces fresh `target_hc_hidden` for the first MTP draft step.
                 let o = cache.lookup_and_restore(model, prompt_ids, true, None)?;
@@ -256,7 +256,7 @@ where
                 )?;
                 (argmax, aux)
             }
-            SpeculativeBackend::Qwen4Mtp(mtp) => {
+            SpeculativeBackend::Qwen4Mtp(mtp, _) => {
                 mtp.reset_context(off);
                 let argmax =
                     prefill_prompt_with_mtp(model, &mut spec.vws, mtp, &prompt_ids[off..], off)?;

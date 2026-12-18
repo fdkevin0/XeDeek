@@ -701,9 +701,7 @@ impl ServingActorBackend for RunnerState {
                 return Ok(None);
             };
             spec_state.reset_draft_context(r.cur_pos);
-            spec_state.adaptive_ctrl.reset_for_request();
-            spec_state.lookup.reset();
-            spec_state.chain_lookup.reset();
+            spec_state.reset_round_state();
             let use_chain = spec_state.cfg.use_prompt_lookup && spec_state.cfg.lookup_chain > 0;
             for &t in r.req.prompt_ids.iter().chain(r.generated.iter()) {
                 if spec_state.cfg.use_prompt_lookup {

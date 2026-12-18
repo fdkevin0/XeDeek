@@ -17,6 +17,7 @@ use xedeek_l0::{DeviceArena, DeviceBuffer, ImmediateList, L0Context, PinnedHostB
 
 use crate::arena_upload::run_two_pass;
 use crate::causal_target::{tensor_dtype_cpu_moe_fmt, with_upload_ring};
+use crate::dflash2::loader::{DFLASH2_TOPK, DFLASH2_TOPK_BLOCKS};
 use crate::flash_next::loader::ple::upload_dhc_packed_pass;
 use crate::flash_next::model_types::{DevSlice, DynamicHcDeviceWeights, QsaLayerKvBuffers};
 use crate::flash_next::moe_packs::{
@@ -153,6 +154,8 @@ pub(crate) struct MtpScratch {
     pub(crate) h_argmax_out: PinnedHostBuffer,
     pub(crate) d_topk_vals: DeviceBuffer,
     pub(crate) d_topk_ids: DeviceBuffer,
+    pub(crate) d_topk16_scratch_vals: DeviceBuffer,
+    pub(crate) d_topk16_scratch_ids: DeviceBuffer,
     pub(crate) h_topk_vals: PinnedHostBuffer,
     pub(crate) h_topk_ids: PinnedHostBuffer,
     pub(crate) h_embed_stage: PinnedHostBuffer,
@@ -209,6 +212,8 @@ fn alloc_mtp_scratch(
         h_argmax_out: pin(64)?,
         d_topk_vals: dev(GPU_VERIFY_TOPK * 4)?,
         d_topk_ids: dev(GPU_VERIFY_TOPK * 4)?,
+        d_topk16_scratch_vals: dev(DFLASH2_TOPK_BLOCKS * DFLASH2_TOPK * 4)?,
+        d_topk16_scratch_ids: dev(DFLASH2_TOPK_BLOCKS * DFLASH2_TOPK * 4)?,
         h_topk_vals: pin(GPU_VERIFY_TOPK * 4)?,
         h_topk_ids: pin(GPU_VERIFY_TOPK * 4)?,
         h_embed_stage: pin(m_h2)?,

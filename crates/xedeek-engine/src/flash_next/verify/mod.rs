@@ -1,5 +1,6 @@
 //! Flash-Next target speculative verify/rollback runtime and DFlash2 bridge helpers.
 
+pub(crate) mod mtp_k;
 pub(crate) mod mtp_loader;
 pub(crate) mod mtp_runner;
 pub mod spec_decode;

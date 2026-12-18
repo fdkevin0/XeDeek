@@ -7,7 +7,7 @@ use std::time::Instant;
 use common::{
     kernels_dir, test_model_path, tok_s, QWEN38_REASONING_PROMPT as REASONING_MATH_PROMPT,
 };
-use xedeek_engine::spec_decode::{SpecDecodeConfig, SpeculativeDecoder};
+use xedeek_engine::spec_decode::{AdaptiveKMode, SpecDecodeConfig, SpeculativeDecoder};
 use xedeek_engine::{
     forward_single_token, load_flash_next_model, prefill_tokens, reset_states, FlashNextLoadOptions,
 };
@@ -77,10 +77,11 @@ macro_rules! log_mtp_row {
         let emit = $stats.total_emitted as f64 / $stats.verify_rounds.max(1) as f64;
         let mtp_tps = tok_s($mtp_out.len().saturating_sub(1).max(1), $stats.decode_ms);
         eprintln!(
-            "[{}] [{:14}] {mtp_tps:6.2} tok/s ({:.2}x) | alpha={alpha:.3} ({:3}/{:3}) emit={emit:.3} | T_draft={:.2}ms T_verify={:.2}ms | parity={} diff={first_diff:?}",
+            "[{}] [{:14}] {mtp_tps:6.2} tok/s ({:.2}x) | alpha={alpha:.3} ({:3}/{:3}) emit={emit:.3} | T_draft={:.2}ms T_verify={:.2}ms | k={:?} | parity={} diff={first_diff:?}",
             $tag, $name, mtp_tps / $base_tps, $stats.total_draft_accepted, $stats.total_draft_proposed,
             $stats.draft_ms / $stats.verify_rounds.max(1) as f64,
             $stats.verify_ms / $stats.verify_rounds.max(1) as f64,
+            &$stats.k_choice_counts[..4],
             $base_out == $mtp_out,
         );
     }};
@@ -135,7 +136,10 @@ fn qwen4_mtp_live_parity_and_acceptance() {
 #[test]
 #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model + MTP drafts"]
 fn qwen4_mtp_ab_k1_k2_k3_bilingual() {
-    let model_path = test_model_path("qwen4-35b-a3b");
+    let model_path = std::env::var_os("XEDEEK_QWEN4_MODEL_PATH").map_or_else(
+        || test_model_path("qwen4-35b-a3b"),
+        std::path::PathBuf::from,
+    );
     let opts = FlashNextLoadOptions {
         kernels_dir: kernels_dir(),
         max_ctx: 16384,
@@ -165,21 +169,45 @@ fn qwen4_mtp_ab_k1_k2_k3_bilingual() {
         })
         .collect();
 
-    for k in [1usize, 2, 3] {
-        let mut dec = SpeculativeDecoder::new(
-            &mut model,
-            &model_path,
+    for (tag, cfg) in [
+        (
+            "embedded-mtp k=1 M=2",
             SpecDecodeConfig {
-                draft_k: k,
+                draft_k: 1,
+                adaptive_k: AdaptiveKMode::Off,
                 ..Default::default()
             },
-        )
-        .expect("load MTP");
+        ),
+        (
+            "embedded-mtp k=2 M=3",
+            SpecDecodeConfig {
+                draft_k: 2,
+                adaptive_k: AdaptiveKMode::Off,
+                ..Default::default()
+            },
+        ),
+        (
+            "embedded-mtp k=3 M=4",
+            SpecDecodeConfig {
+                draft_k: 3,
+                adaptive_k: AdaptiveKMode::Off,
+                ..Default::default()
+            },
+        ),
+        (
+            "embedded-mtp dyn 0..3",
+            SpecDecodeConfig {
+                draft_k: 3,
+                adaptive_k: AdaptiveKMode::Calibrated,
+                ..Default::default()
+            },
+        ),
+    ] {
+        let mut dec = SpeculativeDecoder::new(&mut model, &model_path, cfg).expect("load MTP");
         assert!(dec.is_mtp());
         let _ = dec
             .generate(&mut model, &CODE_PROMPT, 16, -1, &SamplingParams::greedy())
             .expect("warmup mtp");
-        let tag = format!("embedded-mtp k={k} M={}", k + 1);
         for (&(name, prompt_ids, max_new), (_, base_out, base_tps)) in cases.iter().zip(&baselines)
         {
             let (mtp_out, stats) = dec
@@ -191,7 +219,7 @@ fn qwen4_mtp_ab_k1_k2_k3_bilingual() {
                     &SamplingParams::greedy(),
                 )
                 .expect("mtp generate");
-            log_mtp_row!(&tag, name, base_out, *base_tps, &mtp_out, &stats);
+            log_mtp_row!(tag, name, base_out, *base_tps, &mtp_out, &stats);
         }
     }
 }

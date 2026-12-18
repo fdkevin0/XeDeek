@@ -9,7 +9,8 @@ use crate::policy::{AdaptiveKConfig, AdaptiveKController, ChainLookupIndex, Prom
 use xedeek_hf::dir_has_embedded_mtp;
 use xedeek_runtime::sampler::{DraftDist, SamplingParams, TokenSampler};
 
-use super::mtp_runner::{MtpDraftOutput, Qwen4MtpRunner, MTP_MAX_DRAFT_K};
+use super::mtp_k::{DraftStepDecision, MtpAdaptiveKController, MtpDraftSession};
+use super::mtp_runner::{MtpDraftOutput, MtpReadoutMode, Qwen4MtpRunner, MTP_MAX_DRAFT_K};
 pub use crate::causal_target::{
     parse_adaptive_k_mode, AdaptiveKMode, SpecDecodeConfig, SpeculativeStats,
 };
@@ -49,8 +50,8 @@ pub(crate) fn sample_tail_from_vws(
 pub(crate) enum SpeculativeBackend {
     /// Block-diffusion DFlash2 drafter (`k=1..7`).
     DFlash2(Box<DFlash2Runner>),
-    /// Native Qwen4 MTP (`NEXTN`) drafter (`k=1..=3`, `M=2..=4` verify).
-    Qwen4Mtp(Box<Qwen4MtpRunner>),
+    /// Native Qwen4 MTP (`NEXTN`) drafter (`k=0..=3`, `M=1..=4` verify) with dynamic-K controller.
+    Qwen4Mtp(Box<Qwen4MtpRunner>, Box<MtpAdaptiveKController>),
 }
 
 /// Lossless speculative decoder pairing Target `LoadedModel` with either `DFlash2Runner`
@@ -74,11 +75,16 @@ impl SpeculativeDecoder {
         let path = draft_dir.as_ref();
         let (backend, norm_cfg, ak_cfg) = if dir_has_embedded_mtp(path) {
             let mtp = Qwen4MtpRunner::load_for_model(model, path, model.max_ctx)?;
-            // Map DFlash2's default `draft_k == 5` to MTP's zero-copy M=2 fast path (`k = 1`).
+            // Map DFlash2's default `draft_k == 5` to `k = 1` when adaptive-k is off, or full
+            // dynamic range `k in 0..=MTP_MAX_DRAFT_K` when adaptive-k is enabled.
             let dk = if (1..=MTP_MAX_DRAFT_K).contains(&cfg.draft_k) {
                 cfg.draft_k
             } else if cfg.draft_k == SpecDecodeConfig::default().draft_k {
-                1
+                if cfg.adaptive_k == AdaptiveKMode::Off {
+                    1
+                } else {
+                    MTP_MAX_DRAFT_K
+                }
             } else {
                 let k = cfg.draft_k;
                 return Err(EngineError::InvalidInput(format!(
@@ -87,13 +93,18 @@ impl SpeculativeDecoder {
             };
             let mc = SpecDecodeConfig {
                 draft_k: dk,
-                adaptive_k: AdaptiveKMode::Off,
+                adaptive_k: cfg.adaptive_k,
                 draft_conf: 0.0,
                 lookup_chain: 0,
                 use_prompt_lookup: false,
             };
             let ak = AdaptiveKConfig::for_draft_k(AdaptiveKMode::Off, dk, dk + 1);
-            (SpeculativeBackend::Qwen4Mtp(Box::new(mtp)), mc, ak)
+            let mtp_ctrl = MtpAdaptiveKController::new(cfg.adaptive_k, dk);
+            (
+                SpeculativeBackend::Qwen4Mtp(Box::new(mtp), Box::new(mtp_ctrl)),
+                mc,
+                ak,
+            )
         } else {
             if !(1..=7).contains(&cfg.draft_k) {
                 let k = cfg.draft_k;
@@ -130,7 +141,7 @@ impl SpeculativeDecoder {
     /// Returns `true` when backed by a native Qwen4 MTP drafter.
     #[must_use]
     pub const fn is_mtp(&self) -> bool {
-        matches!(self.backend, SpeculativeBackend::Qwen4Mtp(_))
+        matches!(self.backend, SpeculativeBackend::Qwen4Mtp(_, _))
     }
 
     /// Total GPU VRAM bytes allocated by the active draft backend.
@@ -138,7 +149,7 @@ impl SpeculativeDecoder {
     pub const fn vram_bytes(&self) -> u64 {
         match &self.backend {
             SpeculativeBackend::DFlash2(d) => d.vram_bytes(),
-            SpeculativeBackend::Qwen4Mtp(m) => m.vram_bytes(),
+            SpeculativeBackend::Qwen4Mtp(m, _) => m.vram_bytes(),
         }
     }
 
@@ -146,13 +157,16 @@ impl SpeculativeDecoder {
     pub fn reset_draft_context(&mut self, kv_base_pos: usize) {
         match &mut self.backend {
             SpeculativeBackend::DFlash2(d) => d.reset_context(),
-            SpeculativeBackend::Qwen4Mtp(m) => m.reset_context(kv_base_pos),
+            SpeculativeBackend::Qwen4Mtp(m, _) => m.reset_context(kv_base_pos),
         }
     }
 
     /// Resets per-request adaptive-k and prompt/chain lookup indexes.
     pub(crate) fn reset_round_state(&mut self) {
         self.adaptive_ctrl.reset_for_request();
+        if let SpeculativeBackend::Qwen4Mtp(_, ctrl) = &mut self.backend {
+            ctrl.reset_for_request();
+        }
         self.lookup.reset();
         self.chain_lookup.reset();
     }
@@ -162,7 +176,7 @@ impl SpeculativeDecoder {
     pub fn dflash2(&self) -> Option<&DFlash2Runner> {
         match &self.backend {
             SpeculativeBackend::DFlash2(d) => Some(d),
-            SpeculativeBackend::Qwen4Mtp(_) => None,
+            SpeculativeBackend::Qwen4Mtp(_, _) => None,
         }
     }
 
@@ -219,7 +233,7 @@ impl SpeculativeDecoder {
             SpeculativeBackend::DFlash2(d) => {
                 prefill_prompt_with_aux(model, &mut self.vws, d, prompt_ids, 0)?
             }
-            SpeculativeBackend::Qwen4Mtp(m) => {
+            SpeculativeBackend::Qwen4Mtp(m, _) => {
                 prefill_prompt_with_mtp(model, &mut self.vws, m, prompt_ids, 0)?
             }
         };
@@ -319,7 +333,17 @@ impl SpeculativeDecoder {
     {
         let greedy = sampler.is_none();
         let is_mtp = self.is_mtp();
-        let mtp_k = self.cfg.draft_k.clamp(1, MTP_MAX_DRAFT_K);
+        let mtp_dynamic = matches!(
+            &self.backend,
+            SpeculativeBackend::Qwen4Mtp(_, ctrl) if ctrl.is_enabled()
+        );
+        let mtp_readout = if !greedy {
+            MtpReadoutMode::TopK64
+        } else if mtp_dynamic {
+            MtpReadoutMode::GreedyWithProb
+        } else {
+            MtpReadoutMode::GreedyArgmax
+        };
 
         let mut pos = start_pos;
         let mut yielded = None;
@@ -346,72 +370,110 @@ impl SpeculativeDecoder {
 
             let mut idx = SpecIndexes::new(&mut self.lookup, &mut self.chain_lookup, &self.cfg);
             let rem = max_new_tokens - generated.len();
+            let mut mtp_ctrl_bypass = false;
+            let mut mtp_round_probs = [0.0f32; MTP_MAX_DRAFT_K];
+            let mut mtp_d1_ms = 0.0f64;
+            let mut mtp_d_self_ms = 0.0f64;
+            let mut mtp_d_self_steps = 0usize;
+            let mut mtp_is_probe = false;
             let draft_round = match &mut self.backend {
-                SpeculativeBackend::Qwen4Mtp(mtp) => {
+                SpeculativeBackend::Qwen4Mtp(mtp, mtp_ctrl) => {
                     let s0 = pend_len.max(1);
                     let ctx_k = model.max_ctx.saturating_sub(pos + 1);
                     let m_rem = mtp.remaining_ctx();
-                    let tk = if m_rem >= s0 && rem >= 2 && ctx_k >= 1 {
-                        mtp_k
-                            .min(rem - 1)
-                            .min(ctx_k)
-                            .min(m_rem.saturating_sub(s0) + 1)
+                    let avail_k = if m_rem >= s0 && rem >= 2 && ctx_k >= 1 {
+                        MTP_MAX_DRAFT_K.min(rem - 1).min(ctx_k).min(m_rem - s0 + 1)
                     } else {
                         0
                     };
-                    if tk == 0 || (pend_len == 0 && !mtp.has_pending_hc()) {
+                    if avail_k == 0 || (pend_len == 0 && !mtp.has_pending_hc()) {
                         None
                     } else {
-                        let td0 = Instant::now();
-                        if !greedy {
-                            copy_recent_window(&mut draft_rec, recent, sampling.penalty_window);
-                        }
-                        let mut first = Some(if pend_len > 0 {
-                            let hc = model.ws.x_hc.addr;
-                            mtp.draft_from_verify_hc(model, &pend_toks[..pend_len], hc, greedy)?
+                        let (budget_k, is_probe) = mtp_ctrl.plan_max_k(avail_k);
+                        mtp_is_probe = is_probe;
+                        if budget_k == 0 {
+                            mtp_ctrl_bypass = true;
+                            None
                         } else {
-                            mtp.draft_from_pending_hc(model, cur_tok, greedy)?
-                        });
-                        pend_len = 0;
-                        let committed_kv = mtp.kv_len();
-                        batch[0] = cur_tok;
-                        let mut ak = 0usize;
-                        for step in 0..tk {
-                            let out = if let Some(o0) = first.take() {
-                                o0
+                            let td0 = Instant::now();
+                            if !greedy {
+                                copy_recent_window(&mut draft_rec, recent, sampling.penalty_window);
+                            }
+                            let mut first = Some(if pend_len > 0 {
+                                let hc = model.ws.x_hc.addr;
+                                mtp.draft_from_verify_hc(
+                                    model,
+                                    &pend_toks[..pend_len],
+                                    hc,
+                                    mtp_readout,
+                                )?
                             } else {
-                                let prev = batch[step];
-                                if !mtp.is_valid_draft_token(prev) || is_eos_tok(eos_id, prev) {
+                                mtp.draft_from_pending_hc(model, cur_tok, mtp_readout)?
+                            });
+                            mtp_d1_ms = ms_since(td0);
+                            pend_len = 0;
+                            let committed_kv = mtp.kv_len();
+                            batch[0] = cur_tok;
+                            let mut ak = 0usize;
+                            let mut session = MtpDraftSession::new();
+                            for step in 0..budget_k {
+                                let out = if let Some(o0) = first.take() {
+                                    o0
+                                } else {
+                                    let prev = batch[step];
+                                    if !mtp.is_valid_draft_token(prev) || is_eos_tok(eos_id, prev) {
+                                        break;
+                                    }
+                                    let ts0 = Instant::now();
+                                    let o =
+                                        mtp.draft_step_from_self_hc(model, prev, mtp_readout)?;
+                                    mtp_d_self_ms += ms_since(ts0);
+                                    mtp_d_self_steps += 1;
+                                    o
+                                };
+                                let (tok, prob) = match out {
+                                    MtpDraftOutput::Greedy { tok, prob } => (tok, prob),
+                                    MtpDraftOutput::TopK64(topk) => {
+                                        let (vals, ids) = *topk;
+                                        let s = sampler.as_deref_mut().ok_or_else(|| {
+                                            EngineError::Runtime(
+                                                "TopK64 draft without sampler".into(),
+                                            )
+                                        })?;
+                                        let dist =
+                                            s.build_draft_dist_from_topk(&vals, &ids, &draft_rec);
+                                        let tok = s.sample_from_draft_dist(&dist);
+                                        let prob = dist.prob_of(tok) as f32;
+                                        ddists[step] = dist;
+                                        if sampling.penalty_window > 0 {
+                                            draft_rec.push(tok);
+                                        }
+                                        (tok, prob)
+                                    }
+                                };
+                                let decision = if mtp_dynamic {
+                                    mtp_ctrl.evaluate_step(&mut session, prob, budget_k)
+                                } else {
+                                    DraftStepDecision::Continue
+                                };
+                                if decision == DraftStepDecision::StopDrop {
                                     break;
                                 }
-                                mtp.draft_step_from_self_hc(model, prev, greedy)?
-                            };
-                            batch[step + 1] = match out {
-                                MtpDraftOutput::Greedy(tok) => tok,
-                                MtpDraftOutput::TopK64(topk) => {
-                                    let (vals, ids) = *topk;
-                                    let s = sampler.as_deref_mut().ok_or_else(|| {
-                                        EngineError::Runtime("TopK64 draft without sampler".into())
-                                    })?;
-                                    let dist =
-                                        s.build_draft_dist_from_topk(&vals, &ids, &draft_rec);
-                                    let tok = s.sample_from_draft_dist(&dist);
-                                    ddists[step] = dist;
-                                    if sampling.penalty_window > 0 {
-                                        draft_rec.push(tok);
-                                    }
-                                    tok
+                                batch[step + 1] = tok;
+                                mtp_round_probs[step] = prob;
+                                ak = step + 1;
+                                if decision == DraftStepDecision::StopKeep {
+                                    break;
                                 }
-                            };
-                            ak = step + 1;
+                            }
+                            mtp.truncate_kv(committed_kv);
+                            let dt = ms_since(td0);
+                            stats.draft_ms += dt;
+                            if track_metrics {
+                                model.step_tracker.record_draft_pass();
+                            }
+                            Some((ak, 0usize, false, dt))
                         }
-                        mtp.truncate_kv(committed_kv);
-                        let dt = ms_since(td0);
-                        stats.draft_ms += dt;
-                        if track_metrics {
-                            model.step_tracker.record_draft_pass();
-                        }
-                        Some((ak, 0usize, false, dt))
                     }
                 }
                 SpeculativeBackend::DFlash2(df2) => {
@@ -527,13 +589,22 @@ impl SpeculativeDecoder {
                     stats.verify_ms += cms;
                 }
                 match &mut self.backend {
-                    SpeculativeBackend::Qwen4Mtp(mtp) => {
+                    SpeculativeBackend::Qwen4Mtp(mtp, mtp_ctrl) => {
                         mtp.observe_target_tokens(&generated[gen0..]);
                         if emitted > 0 {
                             pend_len = emitted.min(pend_toks.len());
                             pend_toks[..pend_len]
                                 .copy_from_slice(&generated[gen0..gen0 + pend_len]);
                         }
+                        mtp_ctrl.observe_spec_round(
+                            &mtp_round_probs[..k.min(MTP_MAX_DRAFT_K)],
+                            acc,
+                            mtp_d1_ms,
+                            mtp_d_self_ms,
+                            mtp_d_self_steps,
+                            v_ms,
+                            mtp_is_probe,
+                        );
                         stats.k_choice_counts[k.min(stats.k_choice_counts.len() - 1)] += 1;
                         stats.total_draft_proposed += k;
                         stats.total_draft_accepted += acc;
@@ -570,16 +641,24 @@ impl SpeculativeDecoder {
                 self.vws.wait_pending_promo(model)?;
                 let wl = is_mtp && !greedy;
                 let (am, l_opt) = forward_single_token(model, cur_tok, pos, true, wl, true, false)?;
-                stats.verify_ms += ms_since(tv0);
                 let next = if wl {
                     sample_or_argmax(sampler.as_deref_mut(), am, l_opt, recent)
                 } else {
                     am
                 };
-                if let SpeculativeBackend::Qwen4Mtp(mtp) = &mut self.backend {
+                if let SpeculativeBackend::Qwen4Mtp(mtp, mtp_ctrl) = &mut self.backend {
+                    if mtp_ctrl_bypass {
+                        mtp.reset_kv_for_bypass(pos);
+                    }
                     mtp.save_last_target_hc(model, 0)?;
                     pend_len = 0;
                     mtp.observe_target_tokens(&[next]);
+                    let step_ms = ms_since(tv0);
+                    stats.verify_ms += step_ms;
+                    mtp_ctrl.observe_bypass_round(step_ms, mtp_ctrl_bypass);
+                    stats.k_choice_counts[0] += 1;
+                } else {
+                    stats.verify_ms += ms_since(tv0);
                 }
                 idx.emit(generated, recent, !greedy, next);
                 cur_tok = next;
