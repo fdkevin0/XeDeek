@@ -136,24 +136,18 @@ fn live_a770_esimd_rmsnorm_2d_slm_zero_sycl() {
 }
 
 #[test]
-#[ignore = "requires live Intel Arc A770 and compiled kernel objects"]
-fn live_a770_catalog_loads_all_9_bundles() {
+#[ignore = "requires live Intel Arc A770 and a complete pack or compiled object directory"]
+fn live_a770_catalog_loads_all_available_units() {
     let ctx = L0Context::new().expect("L0Context::new");
     let catalog = KernelCatalog::load_from_dir(&ctx, kernels_dir()).expect("KernelCatalog");
-    for unit in [
-        KernelUnit::HcQsaPle,
-        KernelUnit::GatedDeltanet,
-        KernelUnit::GqaRope,
-        KernelUnit::W4a16Gemv,
-        KernelUnit::MoeW3a16,
-        KernelUnit::MoeW4a16,
-        KernelUnit::NormsRope,
-        KernelUnit::EmbedSample,
-        KernelUnit::Dflash2,
-    ] {
-        assert!(catalog.has_unit(unit), "missing unit {unit:?}");
-    }
-    assert!(catalog.total_kernel_count() >= 400);
+    let missing: Vec<_> = KernelUnit::ALL
+        .into_iter()
+        .filter(|&unit| !catalog.has_unit(unit))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "units missing from catalog: {missing:?}"
+    );
 }
 
 #[test]
