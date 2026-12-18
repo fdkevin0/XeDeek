@@ -27,9 +27,9 @@ use crate::flash_next::verify::target_verify::{
 use crate::flash_next::verify::verify_ws::{VerifyWorkspace, GPU_VERIFY_TOPK};
 use crate::flash_next::verify::{draft_step_for_model, load_dflash2_for_model};
 use crate::spec_driver::{
-    clamp_spec_max_k, copy_recent_window, finish_dflash2_draft, initial_recent, ms_since,
-    new_sampler_from_params, prefill_tail_len, sample_or_argmax, verify_round, RoundPolicy,
-    RoundReport, SpecIndexes,
+    clamp_spec_max_k, copy_recent_window, decode_target_only, finish_dflash2_draft, initial_recent,
+    ms_since, new_sampler_from_params, prefill_tail_len, sample_or_argmax, verify_round,
+    RoundPolicy, RoundReport, SpecIndexes,
 };
 use crate::EngineError;
 
@@ -331,6 +331,13 @@ impl SpeculativeDecoder {
         F: FnMut(&[i32]) -> bool,
         Y: FnMut() -> bool,
     {
+        // A lone slot may come straight from batched prefill, without ever
+        // having run speculative prefill or restored an auxiliary checkpoint.
+        let aux_ids = match &self.backend {
+            SpeculativeBackend::DFlash2(draft) => draft.config().aux_layers(),
+            SpeculativeBackend::Qwen4Mtp(_, _) => &[],
+        };
+        self.vws.ensure_allocated(model, aux_ids)?;
         let greedy = sampler.is_none();
         let is_mtp = self.is_mtp();
         let mtp_dynamic = matches!(
@@ -639,13 +646,9 @@ impl SpeculativeDecoder {
                 let tv0 = Instant::now();
                 // Drain any in-flight VerifyCopy EPLB promotion before M=1 decode touches slot tables or staging.
                 self.vws.wait_pending_promo(model)?;
-                let wl = is_mtp && !greedy;
-                let (am, l_opt) = forward_single_token(model, cur_tok, pos, true, wl, true, false)?;
-                let next = if wl {
-                    sample_or_argmax(sampler.as_deref_mut(), am, l_opt, recent)
-                } else {
-                    am
-                };
+                let next = decode_target_only(sampler.as_deref_mut(), recent, |want_logits| {
+                    forward_single_token(model, cur_tok, pos, true, want_logits, true, false)
+                })?;
                 if let SpeculativeBackend::Qwen4Mtp(mtp, mtp_ctrl) = &mut self.backend {
                     if mtp_ctrl_bypass {
                         mtp.reset_kv_for_bypass(pos);

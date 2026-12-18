@@ -19,7 +19,7 @@ use crate::causal_actor::causal_engine::{
     ServingActor, ServingActorBackend, StandardDecodeOps,
 };
 use crate::causal_actor::slot_pool::{
-    BatchSlotBackend, DecodeBatchItem, LoneSlot0SpecResume, PendingRequest, SpecContinuation,
+    BatchSlotBackend, DecodeBatchItem, LoneSlot0SpecResume, PendingRequest,
 };
 pub use crate::causal_target::ParityOutput;
 use crate::causal_target::{
@@ -45,9 +45,10 @@ use crate::flash_next::step_metrics::{
 };
 use crate::prefix_cache::spec_runner::{
     run_speculative_with_cache, run_speculative_with_cache_interruptible, SpecRunOutcome,
-    SpecRunOutput, YieldedSpecState,
+    SpecRunOutput,
 };
 use crate::prefix_cache::{build_checkpoints, PrefixCacheManager, PrefixCacheStats};
+use crate::spec_driver::SpecContinuation;
 use crate::EngineError;
 
 /// Prefix-cached greedy parity output returned by [`FlashNextRunner::forward_greedy_parity_cached`].
@@ -451,21 +452,6 @@ impl BatchSlotBackend for RunnerState {
     }
 }
 
-fn yielded_to_continuation(cont: YieldedSpecState) -> SpecContinuation {
-    SpecContinuation {
-        cur_tok: cont.cur_tok,
-        cur_pos: cont.cur_pos,
-        generated: cont.generated,
-        recent: cont.recent_tokens,
-        t_dec: Instant::now(),
-        prefill_ms: cont.stats.prefill_ms,
-        stats: cont.stats,
-        cache_tier: cont.cache_tier,
-        cached_tokens: cont.cached_tokens,
-        restore_ms: cont.restore_ms,
-    }
-}
-
 impl ServingActorBackend for RunnerState {
     type Ctrl = FlashCustomCmd;
 
@@ -680,9 +666,7 @@ impl ServingActorBackend for RunnerState {
                 self.finish_request_metrics(&mut metrics, item.req.prompt_ids.len());
                 Ok(B1SpecOutcome::Finished(Box::new(metrics)))
             }
-            SpecRunOutcome::Yielded(cont) => Ok(B1SpecOutcome::Yielded(Box::new(
-                yielded_to_continuation(cont),
-            ))),
+            SpecRunOutcome::Yielded(cont) => Ok(B1SpecOutcome::Yielded(cont)),
         }
     }
     fn resume_lone_slot0_spec(
@@ -744,16 +728,18 @@ impl ServingActorBackend for RunnerState {
                     guard: r.guard,
                 },
                 r.max_gen,
-                yielded_to_continuation(YieldedSpecState {
+                SpecContinuation {
                     cur_tok: y_tok,
                     cur_pos: y_pos,
                     generated: r.generated,
-                    recent_tokens: r.recent,
+                    recent: r.recent,
+                    sampler: r.sampler,
+                    t_dec: Instant::now(),
                     stats: r.stats,
                     cache_tier: r.cache_tier,
                     cached_tokens: r.cached_tokens,
                     restore_ms: r.restore_ms,
-                }),
+                },
             ))),
             Ok(None) => {
                 self.cache.record_recent_prompt(&r.req.prompt_ids);

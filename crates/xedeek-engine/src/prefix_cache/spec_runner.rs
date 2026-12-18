@@ -18,29 +18,17 @@ use crate::flash_next::spec_decode::{
 use crate::flash_next::verify::{prefill_prompt_with_aux, prefill_prompt_with_mtp};
 use crate::spec_driver::{
     initial_recent, ms_since, new_sampler_from_params, prefill_tail_len, sample_or_argmax,
-    SpecIndexes,
+    SpecContinuation, SpecIndexes,
 };
 use crate::EngineError;
 
 /// Output telemetry returned by [`run_speculative_with_cache`].
 pub(crate) type SpecRunOutput = crate::causal_target::CustomSpecOutput;
 
-/// Live Slot-0 speculative state yielded when a 2nd concurrent request arrives (`B: 1 -> >= 2`).
-pub(crate) struct YieldedSpecState {
-    pub cur_tok: i32,
-    pub cur_pos: usize,
-    pub generated: Vec<i32>,
-    pub recent_tokens: Vec<i32>,
-    pub stats: SpeculativeStats,
-    pub cache_tier: i32,
-    pub cached_tokens: usize,
-    pub restore_ms: f64,
-}
-
 /// Outcome of an interruptible `B == 1` speculative run.
 pub(crate) enum SpecRunOutcome {
     Finished(SpecRunOutput),
-    Yielded(YieldedSpecState),
+    Yielded(Box<SpecContinuation>),
 }
 
 fn prefill_checkpoints(
@@ -349,16 +337,18 @@ where
         cache.finalize_staged_checkpoint(staged);
     }
     if let Some((y_tok, y_pos)) = yielded {
-        return Ok(SpecRunOutcome::Yielded(YieldedSpecState {
+        return Ok(SpecRunOutcome::Yielded(Box::new(SpecContinuation {
             cur_tok: y_tok,
             cur_pos: y_pos,
             generated,
-            recent_tokens,
+            recent: recent_tokens,
+            sampler,
+            t_dec: Instant::now(),
             stats,
             cache_tier: outcome.cache_tier,
             cached_tokens: restored_len,
             restore_ms: outcome.restore_ms,
-        }));
+        })));
     }
     let next_argmax = generated.last().copied().filter(|_| pure_greedy);
     Ok(finish_outcome(

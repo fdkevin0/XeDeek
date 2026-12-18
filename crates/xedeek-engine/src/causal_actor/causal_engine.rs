@@ -17,7 +17,7 @@ use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use super::slot_pool::{
     finish_pending, BatchSlotBackend, DecodeBatchItem, LoneSlot0SpecResume, PendingRequest,
-    SlotPool, SpecContinuation, CB_PREFILL_CHUNK_M,
+    SlotPool, CB_PREFILL_CHUNK_M,
 };
 use super::{run_dflash2_spec, run_dflash2_spec_interruptible, DFlashSpecState};
 use crate::causal_target::{
@@ -26,6 +26,7 @@ use crate::causal_target::{
 };
 use crate::dflash2::DFlash2Runner;
 use crate::lm_head::LM_VERIFY_TOPK;
+use crate::spec_driver::SpecContinuation;
 use crate::EngineError;
 
 /// RAII counter guard tracking in-flight GPU requests so `enter_idle()` skips active work.

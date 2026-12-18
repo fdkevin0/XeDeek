@@ -13,8 +13,24 @@ use crate::policy::{
     AdaptiveKController, ChainLookupIndex, DraftStepSampler, PromptLookupIndex,
     CHAIN_DEFAULT_MIN_MATCH_LEN,
 };
+use crate::EngineError;
 use xedeek_runtime::api::{GenerateRequest, StopTokens};
 use xedeek_runtime::sampler::{DraftDist, SamplingParams, TokenSampler};
+
+/// State at a committed speculative boundary. The sampler owns the RNG cursor, which
+/// cannot be reconstructed from token counts after draft and rejection sampling.
+pub(crate) struct SpecContinuation {
+    pub(crate) cur_tok: i32,
+    pub(crate) cur_pos: usize,
+    pub(crate) generated: Vec<i32>,
+    pub(crate) recent: Vec<i32>,
+    pub(crate) sampler: Option<TokenSampler>,
+    pub(crate) t_dec: Instant,
+    pub(crate) stats: SpeculativeStats,
+    pub(crate) cache_tier: i32,
+    pub(crate) cached_tokens: usize,
+    pub(crate) restore_ms: f64,
+}
 
 struct SamplerBridge<'a>(&'a mut TokenSampler);
 impl DraftStepSampler for SamplerBridge<'_> {
@@ -93,6 +109,16 @@ pub(crate) fn sample_or_argmax(
         (Some(smp), Some(mut l)) => smp.sample(&mut l, recent),
         _ => argmax,
     }
+}
+
+/// A target-only step must keep sampling with the same history even when the draft no longer fits.
+pub(crate) fn decode_target_only(
+    sampler: Option<&mut TokenSampler>,
+    recent: &[i32],
+    decode: impl FnOnce(bool) -> Result<(i32, Option<Vec<f32>>), EngineError>,
+) -> Result<i32, EngineError> {
+    let (argmax, logits) = decode(sampler.is_some())?;
+    Ok(sample_or_argmax(sampler, argmax, logits, recent))
 }
 
 /// Prompt-lookup and optional chain-lookup indexes of one request, borrowed from the runner's state.
@@ -525,6 +551,28 @@ mod tests {
         assert_eq!(stats.lookup_accepted, 3);
         assert_eq!(stats.total_draft_proposed, 9);
         assert_eq!(stats.total_draft_accepted, 5);
+    }
+
+    #[test]
+    fn target_only_step_requests_logits_for_penalties_and_preserves_greedy_fast_path() {
+        let mut sampler = TokenSampler::new(SamplingParams {
+            repetition_penalty: 2.0,
+            seed: 42,
+            ..SamplingParams::greedy()
+        });
+        let penalized = decode_target_only(Some(&mut sampler), &[0], |want_logits| {
+            assert!(want_logits);
+            Ok((0, Some(vec![3.0, 2.0])))
+        })
+        .unwrap();
+        assert_eq!(penalized, 1);
+
+        let greedy = decode_target_only(None, &[0], |want_logits| {
+            assert!(!want_logits);
+            Ok((0, None))
+        })
+        .unwrap();
+        assert_eq!(greedy, 0);
     }
 
     #[test]
