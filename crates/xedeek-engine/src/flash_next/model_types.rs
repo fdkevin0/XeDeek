@@ -901,6 +901,8 @@ pub struct LoadedModel {
     pub(crate) prefill_chunk_m: usize,
     pub(crate) pcie_miss_cap: usize,
     pub(crate) enable_eplb: bool,
+    pub(crate) moe_top_p: f32,
+    pub(crate) moe_min_k: i32,
     pub(crate) moe_scratch: PrefillMoeScratch,
     pub(crate) lbl_ws: Option<LblHostWorkspace>,
     pub(crate) step_bytes: PrecomputedStepBytes,
@@ -927,6 +929,19 @@ pub struct LoadedModel {
 const HOT_ORDER_CHECKPOINT_ROUTES: u64 = 4096;
 
 impl LoadedModel {
+    /// Configures dynamic MoE top-p expert pruning (`top_p >= 1.0` disables pruning).
+    pub fn set_moe_top_p(&mut self, top_p: f32, min_k: usize) {
+        let top_k = self.config.num_experts_per_tok.max(1) as usize;
+        if !top_p.is_finite() || top_p >= 1.0 {
+            self.moe_top_p = 1.0;
+            self.moe_min_k = top_k as i32;
+        } else {
+            self.moe_top_p = top_p.clamp(0.01, 1.0);
+            let floor = if min_k == 0 { 2 } else { min_k };
+            self.moe_min_k = floor.clamp(1, top_k) as i32;
+        }
+    }
+
     /// Persists updated `XDHOT02` rankings and lifetime counts if configured.
     pub fn save_hot_order(&mut self) {
         if !self.enable_eplb {

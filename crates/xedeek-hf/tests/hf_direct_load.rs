@@ -399,6 +399,47 @@ fn inspect_hf_dir_detects_inkling_dspark_and_dflash2_draft() {
     let dcfg = draft_info.dflash2.expect("dflash2 config");
     assert_eq!(draft_info.draft_family, Some(HfDraftFamily::DFlash2));
     assert_eq!((dcfg.block_size, dcfg.mask_token_id), (16, 151669));
+    assert!(!dcfg.causal_block_enabled());
+
+    // Regression guard: `RadixArk/Qwen4-35B-A3B-Dflash2` uses top-level `"is_causal": true`
+    // alongside `"draft_vocab_size"` + `"dflash_config"`.
+    let q4_df2_cfg = r#"{
+        "architectures": ["DFlash2DraftModel"], "model_type": "qwen3",
+        "hidden_size": 2048, "num_hidden_layers": 5, "num_attention_heads": 16,
+        "num_key_value_heads": 2, "head_dim": 128, "intermediate_size": 6144,
+        "vocab_size": 248320, "draft_vocab_size": 248320, "is_causal": true,
+        "sliding_window": 2048, "rope_theta": 10000000, "block_size": 8,
+        "dflash_config": {
+            "block_size": 8, "target_layer_ids": [19, 23, 27, 31, 35],
+            "mask_token_id": 248077, "conv_group_size": 16,
+            "selector_rank": 256, "selector_top_k": 16
+        }
+    }"#;
+    let q4_df2_dir = write_hf_dir(
+        Some(q4_df2_cfg),
+        &[
+            bf16_fill("norm.weight", &[2048], 1.0),
+            bf16_fill("layers.0.attention_conv.base_kernel", &[128, 2], 1.0),
+            bf16_fill("candidate_selector.predecessor_codebook", &[16, 256], 1.0),
+            bf16_fill("candidate_selector.successor_codebook", &[16, 256], 1.0),
+        ],
+    );
+    let q4_df2 = inspect_hf_draft_dir(q4_df2_dir.path()).unwrap();
+    let q4_ext = q4_df2.dflash2.expect("qwen4 dflash2 config");
+    assert_eq!(q4_df2.draft_family, Some(HfDraftFamily::DFlash2));
+    assert!(q4_ext.causal_block_enabled());
+    assert!(q4_ext.gated_conv_enabled() && q4_ext.has_selector);
+    assert_eq!(
+        (
+            q4_ext.block_size,
+            q4_ext.mask_token_id,
+            q4_ext.selector_rank,
+            q4_ext.selector_top_k
+        ),
+        (8, 248_077, 256, 16)
+    );
+    assert_eq!(&q4_df2.config.aux_layer_ids[..5], &[19, 23, 27, 31, 35]);
+    assert!((q4_df2.config.rope_theta - 10_000_000.0).abs() < 1.0);
 }
 
 #[test]

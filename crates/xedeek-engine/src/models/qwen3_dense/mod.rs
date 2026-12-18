@@ -8,6 +8,7 @@ mod loader;
 
 use std::path::Path;
 
+use xedeek_core::arch::ModelPlan;
 use xedeek_runtime::api::GenerateRequest;
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
@@ -123,6 +124,20 @@ impl Qwen3DenseRunner {
     pub fn load(hf_dir: impl AsRef<Path>, opts: &Qwen3DenseOptions) -> Result<Self, EngineError> {
         Ok(Self::new(Qwen3DenseTarget {
             target: DenseLoaded::load(hf_dir.as_ref(), opts)?,
+            eagle3: None,
+            eagle3_cfg: SpecDecodeConfig::default(),
+        }))
+    }
+
+    /// Loads any GQA-128 + DenseMlp HuggingFace model from a sniffed [`ModelPlan`].
+    pub fn load_from_plan(
+        hf_dir: impl AsRef<Path>,
+        plan: &ModelPlan,
+        fingerprint: Option<&str>,
+        opts: &Qwen3DenseOptions,
+    ) -> Result<Self, EngineError> {
+        Ok(Self::new(Qwen3DenseTarget {
+            target: DenseLoaded::load_from_plan(hf_dir.as_ref(), plan, fingerprint, opts)?,
             eagle3: None,
             eagle3_cfg: SpecDecodeConfig::default(),
         }))

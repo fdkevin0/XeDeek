@@ -118,7 +118,7 @@ impl ModelFamily {
         }
         // Columns: [ple_quant, kv_quant, vram_headroom, moe_pruning]
         match self {
-            Self::FlashNextMoe => caps([true, false, false, false], 8),
+            Self::FlashNextMoe => caps([true, false, false, true], 8),
             Self::Qwen38Dense => caps([false, false, false, false], 4),
             Self::InklingLoopedMoe => caps([false, false, false, true], 1),
             Self::Qwen3Dense => caps([false, true, false, false], 8),

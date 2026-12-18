@@ -24,6 +24,7 @@
 pub(crate) mod arena_upload;
 pub(crate) mod causal_actor;
 pub(crate) mod causal_target;
+pub mod composable;
 pub(crate) mod dflash2;
 pub(crate) mod flash_next;
 pub(crate) mod flash_next_actor;

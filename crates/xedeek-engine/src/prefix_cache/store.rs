@@ -368,6 +368,22 @@ pub(crate) fn compute_precision_digest(
     h
 }
 
+/// Formats the optional MoE top-p/min-k router pruning suffix for [`compute_model_fingerprint`].
+///
+/// Returns an empty string when pruning is disabled (`!top_p.is_finite() || top_p >= 1.0`) so
+/// default unpruned L2 NVMe prefix caches remain compatible.
+#[must_use]
+pub(crate) fn format_moe_pruning_fingerprint(moe_top_p: f32, moe_min_k: i32) -> String {
+    if !moe_top_p.is_finite() || moe_top_p >= 1.0 {
+        String::new()
+    } else {
+        format!(
+            "|moe_p={:08x},mink={moe_min_k}",
+            moe_top_p.clamp(0.01, 1.0).to_bits()
+        )
+    }
+}
+
 /// Computes a deterministic model fingerprint invalidating stale L2 NVMe `.blk` pools across
 /// model/quant/ctx edits.
 #[must_use]
@@ -396,8 +412,9 @@ pub fn compute_model_fingerprint(hf_dir: &Path, model: &LoadedModel) -> String {
             )
         }),
     );
+    let moe_pruning = format_moe_pruning_fingerprint(model.moe_top_p, model.moe_min_k);
     format!(
-        "xedeek-hf-fp32|dir={dir_fp}|gu={:?}|dn={:?}|kv={:?}|ple={ple_tag}|prec={prec_hash:016x}|ctx={}|vcap={}|l={}|h={}|layers=0..{}",
+        "xedeek-hf-fp32|dir={dir_fp}|gu={:?}|dn={:?}|kv={:?}|ple={ple_tag}|prec={prec_hash:016x}{moe_pruning}|ctx={}|vcap={}|l={}|h={}|layers=0..{}",
         model.gu_quant,
         model.dn_quant,
         model.kv_quant,
@@ -463,5 +480,23 @@ mod tests {
         assert_ne!(d_final_off, d_base);
         assert_ne!(d_ple_val_q8, d_base);
         assert_ne!(d_lm_w4, d_base);
+    }
+
+    #[test]
+    fn moe_pruning_fingerprint_distinguishes_active_configs_and_keeps_default_empty() {
+        let off = format_moe_pruning_fingerprint(1.0, 8);
+        assert_eq!(off, "");
+        assert_eq!(format_moe_pruning_fingerprint(1.5, 8), "");
+        assert_eq!(format_moe_pruning_fingerprint(f32::NAN, 8), "");
+
+        let p90_k2 = format_moe_pruning_fingerprint(0.9, 2);
+        let p90_k2_dup = format_moe_pruning_fingerprint(0.9, 2);
+        let p90_k4 = format_moe_pruning_fingerprint(0.9, 4);
+        let p85_k2 = format_moe_pruning_fingerprint(0.85, 2);
+        assert_eq!(p90_k2, p90_k2_dup);
+        assert_ne!(p90_k2, off);
+        assert_ne!(p90_k2, p90_k4);
+        assert_ne!(p90_k2, p85_k2);
+        assert_ne!(p90_k4, p85_k2);
     }
 }

@@ -2,19 +2,15 @@
 //!
 //! Performs **Pass 1** inspection in `< 5 ms` without reading weight payload bytes.
 
+pub(crate) mod draft_parse;
+pub mod sniffer;
+
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use xedeek_core::quant::w4a16::W4A16G128Spec;
 use xedeek_core::{AttnGateType, ModelConfig, ModelFamily, TensorDType};
 
-use crate::draft_parse::{
-    estimate_qwen4_mtp_vram, has_dflash2_config_markers, has_eagle3_config_markers,
-    inspect_dflash2_dir, inspect_eagle3_dir,
-};
-pub use crate::draft_parse::{
-    load_qwen4_mtp_manifest_and_vocab, parse_qwen4_mtp_config, Qwen4MtpManifest,
-};
 pub use crate::manifest::{
     compute_hf_dir_fingerprint, parse_fp8_block_size, HfDirManifest, HfDraftFamily,
     HfDynamicHcMeta, HfPleDtype, HfPleMeta, HfPleShardSpan, PleRamQuant, EXPECTED_MTP_TENSORS,
@@ -32,6 +28,13 @@ use crate::prequant::{
 use crate::quant_ext::align_up_u64;
 use crate::safetensors::{SafetensorsLoader, MTP_TENSORS_FILENAME};
 use crate::HfError;
+use draft_parse::{
+    estimate_qwen4_mtp_vram, has_dflash2_config_markers, has_eagle3_config_markers,
+    inspect_dflash2_dir, inspect_eagle3_dir,
+};
+pub use draft_parse::{
+    load_qwen4_mtp_manifest_and_vocab, parse_qwen4_mtp_config, Qwen4MtpManifest,
+};
 
 /// Auto-detects the XeDeek [`ModelFamily`] from a HuggingFace `config.json` value.
 pub fn detect_model_family(hf_cfg: &Value) -> Result<ModelFamily, HfError> {

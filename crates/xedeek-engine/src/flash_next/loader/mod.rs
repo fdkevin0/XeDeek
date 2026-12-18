@@ -518,6 +518,24 @@ pub fn load_flash_next_model(
         prefill_chunk_m,
         pcie_miss_cap,
         enable_eplb: opts.enable_eplb,
+        moe_top_p: if !opts.moe_top_p.is_finite() || opts.moe_top_p >= 1.0 {
+            1.0
+        } else {
+            opts.moe_top_p.clamp(0.01, 1.0)
+        },
+        moe_min_k: {
+            let tk = cfg.num_experts_per_tok.max(1) as usize;
+            if !opts.moe_top_p.is_finite() || opts.moe_top_p >= 1.0 {
+                tk as i32
+            } else {
+                let floor = if opts.moe_min_k == 0 {
+                    2
+                } else {
+                    opts.moe_min_k
+                };
+                floor.clamp(1, tk) as i32
+            }
+        },
         moe_scratch: PrefillMoeScratch::new(num_e),
         lbl_ws: None,
         step_bytes,

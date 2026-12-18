@@ -103,6 +103,10 @@ pub struct FlashNextLoadOptions {
     pub cold_expert_spill_dir: Option<PathBuf>,
     /// Optional explicit override for cold-expert host backing (`Auto` by default).
     pub cold_expert_backing: ColdExpertBackingOverride,
+    /// Dynamic MoE router top-p cumulative weight pruning threshold (`1.0` = disabled).
+    pub moe_top_p: f32,
+    /// Minimum routed experts retained per token when `moe_top_p < 1.0` (`0` = default `2`).
+    pub moe_min_k: usize,
     /// Optional `max_ctx` threshold above which QSA cold KV pages spill/stream via NVMe
     /// (`None` = `131_072` tokens so `<= 128K` stays on the zero-overhead contiguous Host-USM path).
     pub qsa_nvme_threshold_tokens: Option<usize>,
@@ -131,6 +135,8 @@ impl Default for FlashNextLoadOptions {
             max_batch_size: 1,
             cold_expert_spill_dir: None,
             cold_expert_backing: ColdExpertBackingOverride::Auto,
+            moe_top_p: 1.0,
+            moe_min_k: 0,
             qsa_nvme_threshold_tokens: None,
             qsa_cold_window_pages: None,
         }

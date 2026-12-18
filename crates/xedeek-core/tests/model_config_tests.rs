@@ -149,7 +149,7 @@ fn model_family_strings_capabilities_quant_and_xdg_serde() {
     assert_eq!(ModelFamily::InklingLoopedMoe.as_str(), "inkling-moe");
     assert_eq!(ModelFamily::Eagle3Draft.as_str(), "eagle3-draft");
 
-    assert_caps(ModelFamily::FlashNextMoe, [true, false, false, false], 8);
+    assert_caps(ModelFamily::FlashNextMoe, [true, false, false, true], 8);
     assert_caps(ModelFamily::Qwen38Dense, [false, false, false, false], 4);
     assert_caps(
         ModelFamily::InklingLoopedMoe,

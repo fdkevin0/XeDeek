@@ -198,12 +198,7 @@ impl DenseLoaded {
     }
 
     fn run_layers_mode(&mut self, m: usize, mode: DenseExecMode<'_>) -> Result<(), EngineError> {
-        let (m_i32, hidden, inter, eps) = (
-            m as i32,
-            self.cfg.hidden_size as i32,
-            self.cfg.intermediate_size as i32,
-            self.cfg.rms_norm_eps,
-        );
+        let (m_i32, hidden, eps) = (m as i32, self.cfg.hidden_size as i32, self.cfg.rms_norm_eps);
         let gqa_ws = Gqa128Scratch {
             d_residual: self.ws.d_residual,
             d_norm: self.ws.d_norm,
@@ -259,7 +254,7 @@ impl DenseLoaded {
                 self.ws.nvfp4_seq.as_ref(),
                 m_i32,
                 hidden,
-                inter,
+                lw.inter,
                 eps,
             )?;
         }

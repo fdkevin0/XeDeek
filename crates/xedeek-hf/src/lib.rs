@@ -9,7 +9,6 @@
 #![warn(missing_docs)]
 
 pub mod config_parse;
-mod draft_parse;
 pub mod error;
 #[cfg(feature = "hub")]
 pub mod hf;
@@ -26,6 +25,8 @@ pub mod tokenizer;
 pub mod vision;
 pub mod vocab;
 
+pub use config_parse::draft_parse::should_offload_qwen4_mtp_experts;
+pub use config_parse::sniffer;
 pub use config_parse::{
     compute_hf_dir_fingerprint, detect_draft_family, detect_model_family, dir_has_dspark_mtp,
     dir_has_embedded_mtp, dir_has_vision_weights, estimate_draft_vram_reserve_bytes,
@@ -33,7 +34,6 @@ pub use config_parse::{
     resolve_tokenizer_path, HfDirManifest, HfDraftFamily, HfDynamicHcMeta, HfPleDtype, HfPleMeta,
     HfPleShardSpan, PleRamQuant, EXPECTED_MTP_TENSORS,
 };
-pub use draft_parse::should_offload_qwen4_mtp_experts;
 pub use error::HfError;
 #[cfg(feature = "hub")]
 pub use hf::{HfClient, RepoDownloadOptions, RepoDownloadProgress, RepoProgressCallback};

@@ -12,6 +12,7 @@ pub mod model_registry;
 pub mod xdg;
 
 // --- Core Model, Quantization & Utility Modules ---
+pub mod arch;
 pub mod config;
 pub mod error;
 pub mod presets_model;

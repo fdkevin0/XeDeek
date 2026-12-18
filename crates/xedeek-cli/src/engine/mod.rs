@@ -15,6 +15,7 @@ use xedeek_core::{
     CalibrationStore, DaemonConfig, DispatchPolicy, HardwareProfileStore, ModelFamily, ModelSpec,
     VramCalibrationLookupStatus, XdgPaths,
 };
+use xedeek_engine::composable::EngineRoute;
 use xedeek_engine::gpt_oss::{GptOssLoadOptions, GptOssRunner};
 use xedeek_engine::hybrid_moe::{HybridMoeOptions, HybridMoeRunner};
 use xedeek_engine::inkling::{InklingLoadOptions, InklingRunner};
@@ -26,6 +27,7 @@ use xedeek_engine::{
     CausalTarget, ColdExpertBackingOverride, FlashNextLoadOptions, FlashNextRunner,
     ManagedCausalEngine,
 };
+use xedeek_hf::sniffer::ModelSniffer;
 use xedeek_hf::tokenizer::BpeTokenizer;
 use xedeek_hf::{
     detect_draft_family, estimate_draft_vram_reserve_bytes, has_available_draft, inspect_hf_dir,
@@ -352,12 +354,40 @@ impl DefaultEngineBuilder {
         if model_path.as_os_str().is_empty() {
             bail!("model '{model_id}' has an empty `model` path in models.json");
         }
-        let manifest = inspect_hf_dir(model_path).with_context(|| {
-            format!(
-                "failed to inspect HuggingFace model directory at {}",
-                model_path.display()
-            )
-        })?;
+        let kernels_dir = xedeek_l0::resolve_kernels_path();
+        let max_ctx = spec.max_ctx.unwrap_or(4096);
+        let kv_quant_str = spec.kv_quant.as_deref().unwrap_or("q8");
+        let kv_quant = KvQuantMode::from_str(kv_quant_str)
+            .map_err(|e| anyhow::anyhow!("invalid kv_quant `{kv_quant_str}`: {e}"))?;
+        let kv_cache_dir = (daemon_cfg.kv_cache_disk_gb > 0.0)
+            .then(|| daemon_cfg.effective_kv_cache_dir(xdg, model_id));
+        let (kv_cache_disk_gb, kv_cache_ttl_hours) =
+            (daemon_cfg.kv_cache_disk_gb, daemon_cfg.kv_cache_ttl_hours);
+
+        let manifest = match inspect_hf_dir(model_path) {
+            Ok(m) => m,
+            Err(legacy_err) => {
+                let opts = Qwen3DenseOptions {
+                    kernels_dir,
+                    max_ctx,
+                    prefill_chunk_m: 512,
+                    kv_quant,
+                    kv_cache_dir,
+                    kv_cache_disk_gb,
+                    kv_cache_ttl_hours,
+                    max_batch_size: 1,
+                };
+                let engine = load_sniffed_fallback(
+                    model_id,
+                    model_path,
+                    spec,
+                    daemon_cfg,
+                    opts,
+                    &legacy_err,
+                )?;
+                return Ok(finalize_loaded_engine(model_id, model_path, spec, engine));
+            }
+        };
         manifest.config.validate().with_context(|| {
             format!(
                 "invalid HuggingFace model config in {}",
@@ -365,11 +395,6 @@ impl DefaultEngineBuilder {
             )
         })?;
 
-        let kernels_dir = xedeek_l0::resolve_kernels_path();
-        let max_ctx = spec.max_ctx.unwrap_or(4096);
-        let kv_quant_str = spec.kv_quant.as_deref().unwrap_or("q8");
-        let kv_quant = KvQuantMode::from_str(kv_quant_str)
-            .map_err(|e| anyhow::anyhow!("invalid kv_quant `{kv_quant_str}`: {e}"))?;
         let spec_cfg = spec_decode_config(spec, effective_draft.is_some());
         let family = manifest.family;
         let max_batch_size = spec
@@ -377,10 +402,6 @@ impl DefaultEngineBuilder {
             .unwrap_or(daemon_cfg.max_batch_size)
             .clamp(1, family.capabilities().max_batch_size);
         let cpu_threads = effective_moe_cpu_threads(daemon_cfg.moe_cpu_threads, dispatch_policy);
-        let kv_cache_dir = (daemon_cfg.kv_cache_disk_gb > 0.0)
-            .then(|| daemon_cfg.effective_kv_cache_dir(xdg, model_id));
-        let (kv_cache_disk_gb, kv_cache_ttl_hours) =
-            (daemon_cfg.kv_cache_disk_gb, daemon_cfg.kv_cache_ttl_hours);
         let draft_reserve = if spec.spec_enabled == Some(false) {
             0
         } else {
@@ -401,6 +422,8 @@ impl DefaultEngineBuilder {
                     kv_cache_dir, kv_cache_disk_gb, kv_cache_ttl_hours, max_batch_size,
                     cold_expert_spill_dir: Some(xdg.cache_dir.clone()),
                     cold_expert_backing: ColdExpertBackingOverride::parse_env(std::env::var("XEDEEK_COLD_EXPERT_MMAP").ok().as_deref()),
+                    moe_top_p: spec.moe_top_p.unwrap_or(1.0),
+                    moe_min_k: spec.moe_min_k.unwrap_or(0),
                     qsa_nvme_threshold_tokens: env_usize("XEDEEK_QSA_NVME_THRESHOLD_TOKENS"),
                     qsa_cold_window_pages: env_usize("XEDEEK_QSA_COLD_WINDOW_PAGES"),
                     ..FlashNextLoadOptions::default()
@@ -462,33 +485,80 @@ impl DefaultEngineBuilder {
             ModelFamily::Eagle3Draft => bail!("model '{model_id}' at {} is an EAGLE-3 draft model and cannot be loaded as a target model", model_path.display()),
         };
 
-        if let Some(tok_path) = resolve_tokenizer_path(&spec.model, spec.tokenizer.as_deref()) {
-            match BpeTokenizer::from_file(&tok_path).map(|tok| tok.vocab_pieces()) {
-                Ok(pieces) if !pieces.is_empty() => {
-                    if let Err(err) = engine.set_vocab_pieces(Arc::new(pieces)) {
-                        tracing::warn!(model = %model_id, error = %err, "failed to attach tokenizer vocab pieces for json_object grammar masking");
-                    }
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        model = %model_id,
-                        path = %tok_path.display(),
-                        error = %err,
-                        "failed to extract vocab pieces from tokenizer.json"
-                    );
+        Ok(finalize_loaded_engine(model_id, model_path, spec, engine))
+    }
+}
+
+fn load_sniffed_fallback(
+    model_id: &str,
+    model_path: &Path,
+    spec: &ModelSpec,
+    daemon_cfg: &DaemonConfig,
+    mut opts: Qwen3DenseOptions,
+    legacy_err: &xedeek_hf::HfError,
+) -> Result<Arc<dyn ManagedEngine>> {
+    let sniffed = ModelSniffer::sniff_dir(model_path).with_context(|| {
+        format!(
+            "failed to inspect HuggingFace model directory at {} (legacy error: {legacy_err})",
+            model_path.display()
+        )
+    })?;
+    match sniffed.plan.route() {
+        EngineRoute::ComposableTier1 => {
+            opts.max_batch_size = spec
+                .max_batch_size
+                .unwrap_or(daemon_cfg.max_batch_size)
+                .clamp(1, sniffed.plan.capabilities().max_batch_size);
+            tracing::info!(
+                model = %model_id,
+                layers = sniffed.plan.layers.len(),
+                "routing auto-sniffed model to Tier-1 Qwen3DenseRunner::load_from_plan"
+            );
+            Ok(Arc::new(Qwen3DenseRunner::load_from_plan(
+                model_path,
+                &sniffed.plan,
+                sniffed.fingerprint.as_deref(),
+                &opts,
+            )?))
+        }
+        other => bail!(
+            "auto-sniffed model '{model_id}' at {} resolved to specialized route {other:?}, but legacy inspection failed: {legacy_err}",
+            model_path.display()
+        ),
+    }
+}
+
+fn finalize_loaded_engine(
+    model_id: &str,
+    model_path: &Path,
+    spec: &ModelSpec,
+    engine: Arc<dyn ManagedEngine>,
+) -> Arc<dyn ManagedEngine> {
+    if let Some(tok_path) = resolve_tokenizer_path(&spec.model, spec.tokenizer.as_deref()) {
+        match BpeTokenizer::from_file(&tok_path).map(|tok| tok.vocab_pieces()) {
+            Ok(pieces) if !pieces.is_empty() => {
+                if let Err(err) = engine.set_vocab_pieces(Arc::new(pieces)) {
+                    tracing::warn!(model = %model_id, error = %err, "failed to attach tokenizer vocab pieces for json_object grammar masking");
                 }
             }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    model = %model_id,
+                    path = %tok_path.display(),
+                    error = %err,
+                    "failed to extract vocab pieces from tokenizer.json"
+                );
+            }
         }
-
-        let info = engine.runtime_info();
-        tracing::info!(
-            model = %model_path.display(), model_name = %info.model_name, spec = info.dflash2_enabled,
-            load_ms = engine.load_ms(), max_ctx = info.max_ctx, hot_cap = info.hot_cap,
-            vram_used_mib = info.vram_used_bytes / (1024 * 1024), "loaded engine"
-        );
-        Ok(engine)
     }
+    let info = engine.runtime_info();
+    tracing::info!(
+        model = %model_path.display(), model_name = %info.model_name, spec = info.dflash2_enabled,
+        load_ms = engine.load_ms(), max_ctx = info.max_ctx, hot_cap = info.hot_cap,
+        vram_used_mib = info.vram_used_bytes / (1024 * 1024), "loaded engine"
+    );
+    engine
 }
 
 fn byte_level_char(b: u8) -> String {

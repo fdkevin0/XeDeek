@@ -223,3 +223,77 @@ fn qwen4_mtp_ab_k1_k2_k3_bilingual() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model + MTP draft"]
+fn qwen4_moe_top_p_ab() {
+    let model_path = std::env::var_os("XEDEEK_QWEN4_MODEL_PATH").map_or_else(
+        || test_model_path("qwen4-35b-a3b"),
+        std::path::PathBuf::from,
+    );
+    let opts = FlashNextLoadOptions {
+        kernels_dir: kernels_dir(),
+        max_ctx: 16384,
+        vram_extra_reserve_bytes: 520 * 1024 * 1024,
+        max_batch_size: 1,
+        ..FlashNextLoadOptions::default()
+    };
+    let mut model = load_flash_next_model(&model_path, &opts).expect("load target");
+    let mut dec = SpeculativeDecoder::new(
+        &mut model,
+        &model_path,
+        SpecDecodeConfig {
+            draft_k: 3,
+            adaptive_k: AdaptiveKMode::Calibrated,
+            ..Default::default()
+        },
+    )
+    .expect("load MTP");
+    let _ = dec
+        .generate(&mut model, &CODE_PROMPT, 16, -1, &SamplingParams::greedy())
+        .expect("warmup");
+
+    let cases: [(&str, &[i32], usize); 4] = [
+        ("code_rs", &CODE_PROMPT, 192),
+        ("prose_en", &PROSE_PROMPT, 192),
+        ("zh_code", &ZH_CODE_PROMPT, 192),
+        ("reasoning_math", &REASONING_MATH_PROMPT, 192),
+    ];
+
+    let mut stock_m1 = Vec::new();
+    for (top_p, min_k) in [(1.00f32, 8usize), (0.95, 6), (0.90, 5), (0.85, 4)] {
+        model.set_moe_top_p(top_p, min_k);
+        let tag = format!("p={top_p:.2} mk={min_k}");
+        for (ci, &(name, prompt_ids, max_new)) in cases.iter().enumerate() {
+            let (m1_out, m1_ms, m1_tps) = run_m1_greedy!(model, prompt_ids, max_new);
+            if top_p >= 1.0 {
+                stock_m1.push((m1_out.clone(), m1_tps));
+            }
+            let (ref ref_out, ref_tps) = stock_m1[ci];
+            let m1_diff = ref_out.iter().zip(&m1_out).position(|(a, b)| a != b);
+            eprintln!(
+                "[M1  {tag}] [{name:14}] {m1_tps:6.2} tok/s ({:.2}x) | ms/stp={:5.2} | match_prefix={:?}",
+                m1_tps / ref_tps,
+                m1_ms / (max_new - 1) as f64,
+                m1_diff,
+            );
+            let (mtp_out, stats) = dec
+                .generate(
+                    &mut model,
+                    prompt_ids,
+                    max_new,
+                    -1,
+                    &SamplingParams::greedy(),
+                )
+                .expect("mtp generate");
+            log_mtp_row!(
+                &format!("DYN {tag}"),
+                name,
+                ref_out,
+                ref_tps,
+                &mtp_out,
+                &stats
+            );
+        }
+    }
+}

@@ -538,6 +538,7 @@ pub(crate) struct RawHfConfig {
     pub(crate) conv_group_size: Option<u32>,
     pub(crate) selector_top_k: Option<u32>,
     pub(crate) mask_token_id: Option<u32>,
+    #[serde(alias = "is_causal")]
     pub(crate) causal_block: Option<bool>,
 }
 
