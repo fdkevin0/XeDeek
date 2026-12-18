@@ -266,7 +266,8 @@ pub trait InferenceEngine: Send + Sync + 'static {
     }
 
     /// Generates completion tokens for `req`, streaming batches non-blockingly over `tx`
-    /// and aborting promptly when `cancel` is triggered.
+    /// and aborting promptly when `cancel` is triggered. Drain the stream concurrently.
+    /// A saturated GPU output channel ends the affected request with an execution error.
     async fn generate(
         &self,
         req: GenerateRequest,

@@ -39,9 +39,7 @@ impl DenseLoaded {
             &self.hf_fingerprint,
             self.max_ctx,
             opts.kv_quant,
-            opts.kv_cache_dir.as_deref(),
-            opts.kv_cache_disk_gb,
-            opts.kv_cache_ttl_hours,
+            &self.nvme_cache,
         )
     }
 

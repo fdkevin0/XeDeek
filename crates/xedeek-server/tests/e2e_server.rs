@@ -269,6 +269,33 @@ async fn ready_endpoint_and_503_fail_fast_overflow() {
 }
 
 #[tokio::test]
+async fn session_shutdown_sends_an_error_and_done_to_an_open_sse_client() {
+    let started = Arc::new(Notify::new());
+    let engine = StubEngine::empty("shutdown")
+        .split_gate(Vec::new(), Arc::clone(&started), None, None)
+        .build();
+    let srv = LoadedTestServer::start(
+        "shutdown",
+        engine,
+        qwen_tokenizer(),
+        SessionConfig::default(),
+    )
+    .await;
+    let session = srv.state.active_session().unwrap();
+    let (response, ()) = tokio::join!(srv.post_cmpl(r#"{"prompt":"hi","stream":true}"#), async {
+        started.notified().await;
+        session.cancel();
+    });
+    assert_eq!(response.status, 200);
+    let sse = ParsedSse::parse(&response.body);
+    assert_eq!(sse.chunks.len(), 1);
+    assert_eq!(sse.chunks[0]["error"]["code"], "server_shutting_down");
+    assert_eq!(response.body.matches("data: [DONE]").count(), 1);
+    assert!(response.body.ends_with("data: [DONE]\n\n"));
+    srv.shutdown().await;
+}
+
+#[tokio::test]
 async fn strict_openai_validation_sanitized_500_and_cors_policy() {
     let err = "/private/host/weights/secret-model: device lost";
     let engine = StubEngine::failing("failing-mock", err)

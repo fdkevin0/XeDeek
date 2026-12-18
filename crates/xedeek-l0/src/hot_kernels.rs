@@ -10,6 +10,7 @@ const SK_MOE_DN: [i32; 3] = [1, 2, 4];
 const SK_MOE_DN_GRP: [i32; 4] = [1, 2, 4, 5];
 const SK_SILU_M1: [i32; 5] = [1, 2, 4, 8, 16];
 const SK_FLASH: [i32; 3] = [1, 8, 16];
+pub(crate) const GQA256_SPLITS: u32 = 32;
 const GQA_FLASH: [i32; 3] = [2, 4, 5];
 const SK_INKLING: [i32; 4] = [1, 4, 8, 16];
 const SK_Q8_LINEAR: [i32; 4] = [1, 2, 4, 8];
@@ -290,11 +291,11 @@ hot_kernels! {
     Gqa256DecodeSplitS2 { gate_idx: usize } @ GqaRope [3] => gate_idx ;
         |t, u| t.for_gate(u, |gate_idx| H::Gqa256DecodeSplitS2 { gate_idx }, |g| format!("launch_qwen38_gqa_decode_256_split_s2_impl{g}Li16EE")),
     Gqa256SparseDecode { gate_idx: usize } @ GqaRope [3] => gate_idx ;
-        |t, u| t.for_gate(u, |gate_idx| H::Gqa256SparseDecode { gate_idx }, |g| format!("launch_qwen38_gqa_sparse_decode_256_impl{g}E")),
+        |t, u| t.for_gate(u, |gate_idx| H::Gqa256SparseDecode { gate_idx }, |g| format!("launch_qwen38_gqa_sparse_decode_256_impl{g}Li{GQA256_SPLITS}EE")),
     Gqa256SparseDecodeSplitS1 @ GqaRope ; sub1!(H::Gqa256SparseDecodeSplitS1, "launch_qwen38_gqa_sparse_decode_256_split_s1_implILi16ELi8EE"),
     Gqa256SparseDecodeSplitS1Sub4 @ GqaRope ; sub1!(H::Gqa256SparseDecodeSplitS1Sub4, "launch_qwen38_gqa_sparse_decode_256_split_s1_implILi16ELi4EE"),
     Gqa256UsmSparseDecode { gate_idx: usize } @ GqaRope [3] => gate_idx ;
-        |t, u| t.for_gate(u, |gate_idx| H::Gqa256UsmSparseDecode { gate_idx }, |g| format!("launch_qwen38_gqa_usm_sparse_decode_256_impl{g}E")),
+        |t, u| t.for_gate(u, |gate_idx| H::Gqa256UsmSparseDecode { gate_idx }, |g| format!("launch_qwen38_gqa_usm_sparse_decode_256_impl{g}Li{GQA256_SPLITS}EE")),
     Gqa256UsmSparseDecodeSplitS1 @ GqaRope ; sub1!(H::Gqa256UsmSparseDecodeSplitS1, "launch_qwen38_gqa_usm_sparse_decode_256_split_s1_implILi16ELi8EE"),
     Gqa256UsmSparseDecodeSplitS1Sub4 @ GqaRope ; sub1!(H::Gqa256UsmSparseDecodeSplitS1Sub4, "launch_qwen38_gqa_usm_sparse_decode_256_split_s1_implILi16ELi4EE"),
     Gqa256Prefill { gate_idx: usize } @ GqaRope [3] => gate_idx ;

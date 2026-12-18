@@ -280,10 +280,18 @@ struct StoreCounters {
     prefetch_hits: Counter,
 }
 
+#[derive(Default)]
+struct IndexPublication {
+    // A zero-ref block may still belong to the last published index.
+    retired: HashSet<PrefixHash>,
+    failed: bool,
+}
+
 struct SharedState {
     config: NvmePrefixStoreConfig,
     index_mutex: Mutex<NvmeIndex>,
-    persist_mutex: Mutex<()>,
+    // The writer and synchronous gc() serialize block changes and publication here.
+    publication: Mutex<IndexPublication>,
     read_io: Mutex<DirectBlockIo>,
     prefetch_cache: Mutex<PrefetchCache>,
     queue_mutex: Mutex<WriteQueueState>,
@@ -304,75 +312,86 @@ impl SharedState {
         )
     }
 
-    fn persist_index(&self, force: bool) {
-        let _g = lock(&self.persist_mutex);
-        let snap = {
-            let idx = lock(&self.index_mutex);
-            (force || idx.is_dirty()).then(|| idx.encode_snapshot())
-        };
-        if let Some(bytes) = snap {
-            if xedeek_core::write_atomic(&self.config.cache_dir.join("index.bin"), &bytes).is_ok() {
-                lock(&self.index_mutex).mark_clean();
-            }
-        }
+    fn persist_index(&self) {
+        self.publish(&mut lock(&self.publication));
     }
 
-    fn load_and_clean_disk(&self) {
+    fn publish(&self, publication: &mut IndexPublication) -> bool {
+        let Some((generation, bytes)) = lock(&self.index_mutex).dirty_snapshot() else {
+            return true;
+        };
+        if let Err(err) =
+            xedeek_core::write_atomic(&self.config.cache_dir.join("index.bin"), &bytes)
+        {
+            publication.failed = true;
+            self.stats.write_errors.add(1);
+            tracing::warn!(error = %err, "L2 NVMe index publication failed");
+            return false;
+        }
+        lock(&self.index_mutex).mark_persisted(generation);
+        publication.failed = false;
+        self.unlink_blocks(&mut publication.retired);
+        true
+    }
+
+    fn load_and_clean_disk(&self) -> Result<(), KvError> {
         let dir = &self.config.cache_dir;
         let _ = fs::remove_file(dir.join("index.bin.tmp"));
-        let mut pruned = false;
-        if let Some(decoded) = fs::read(dir.join("index.bin"))
-            .ok()
-            .and_then(|r| decode_index(&r).ok())
-        {
-            let mut idx = lock(&self.index_mutex);
-            for mut m in decoded {
-                if let Some((hash, sizes)) = disk_block_sizes(dir, &m) {
-                    m.payload_bytes = sizes.iter().copied().sum();
-                    idx.insert_loaded(hash, m, &sizes);
-                } else {
-                    pruned = true;
-                }
+        let decoded = match fs::read(dir.join("index.bin")) {
+            Ok(bytes) => decode_index(&bytes).unwrap_or_default(),
+            Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
+            Err(err) => return Err(err.into()),
+        };
+        let mut idx = NvmeIndex::new();
+        for mut m in decoded {
+            if let Some((hash, sizes)) = disk_block_sizes(dir, &m) {
+                m.payload_bytes = sizes.iter().copied().sum();
+                idx.insert_loaded(hash, m, &sizes);
+            } else {
+                idx.mark_changed();
             }
         }
         let mut stale = Vec::new();
-        {
-            let idx = lock(&self.index_mutex);
-            walk_files(&dir.join("blocks"), &mut |p| {
-                let ext = p.extension().and_then(|e| e.to_str());
-                let stem = p.file_stem().and_then(|s| s.to_str());
-                let live = stem
-                    .and_then(|s| PrefixHash::from_hex(s).ok())
-                    .is_some_and(|h| idx.has_block(h));
-                if ext == Some("tmp") || (ext == Some("blk") && !live) {
-                    stale.push(p.to_path_buf());
-                }
-            });
+        walk_files(&dir.join("blocks"), &mut |p| {
+            let ext = p.extension().and_then(|e| e.to_str());
+            let stem = p.file_stem().and_then(|s| s.to_str());
+            let live = stem
+                .and_then(|s| PrefixHash::from_hex(s).ok())
+                .is_some_and(|h| idx.has_block(h));
+            if ext == Some("tmp") || (ext == Some("blk") && !live) {
+                stale.push(p.to_path_buf());
+            }
+        });
+        *lock(&self.index_mutex) = idx;
+        let mut publication = lock(&self.publication);
+        self.plan_gc(&mut publication.retired, None);
+        if self.publish(&mut publication) {
+            for p in stale {
+                let _ = fs::remove_file(p);
+            }
         }
-        for p in stale {
-            let _ = fs::remove_file(p);
-        }
-        if pruned {
-            self.persist_index(true);
-        }
+        Ok(())
     }
 
-    fn unlink_blocks(&self, blocks: &[PrefixHash]) {
+    fn unlink_blocks(&self, blocks: &mut HashSet<PrefixHash>) {
         if blocks.is_empty() {
             return;
         }
+        // A restore opens blocks in batches. Wait for a reader admitted before
+        // eviction to finish. Later readers validate against the updated index.
+        drop(lock(&self.read_io));
         {
             let mut pc = lock(&self.prefetch_cache);
-            for &bh in blocks {
+            for &bh in blocks.iter() {
                 pc.remove_one(bh);
             }
         }
-        for &bh in blocks {
+        for bh in blocks.drain() {
             let _ = fs::remove_file(block_path(&self.config.cache_dir, bh));
         }
     }
 
-    fn run_gc(&self, protected: Option<PrefixHash>, persist: bool) -> usize {
+    fn plan_gc(&self, retired: &mut HashSet<PrefixHash>, protected: Option<PrefixHash>) -> usize {
         let now_s = self.now_s();
         let (evicted, unlink) = lock(&self.index_mutex).plan_gc(
             now_s,
@@ -380,10 +399,7 @@ impl SharedState {
             self.config.max_disk_bytes,
             protected,
         );
-        self.unlink_blocks(&unlink);
-        if persist {
-            self.persist_index(false);
-        }
+        retired.extend(unlink);
         evicted
     }
 }
@@ -424,6 +440,7 @@ impl NvmePrefixStore {
     }
 
     /// Opens or initializes an [`NvmePrefixStore`] in `config.cache_dir`.
+    /// Share one store per directory so all fingerprints use the same index and writer.
     pub fn new(config: NvmePrefixStoreConfig) -> Result<Self, KvError> {
         if config.cache_dir.as_os_str().is_empty() {
             return Err(KvError::NvmeEmptyCacheDir);
@@ -435,7 +452,7 @@ impl NvmePrefixStore {
         let shared = Arc::new(SharedState {
             config,
             index_mutex: Mutex::new(NvmeIndex::new()),
-            persist_mutex: Mutex::new(()),
+            publication: Mutex::new(IndexPublication::default()),
             read_io: Mutex::new(read_io),
             prefetch_cache: Mutex::new(PrefetchCache {
                 max_bytes,
@@ -446,8 +463,7 @@ impl NvmePrefixStore {
             flush_cv: Condvar::new(),
             stats: StoreCounters::default(),
         });
-        shared.load_and_clean_disk();
-        let _ = shared.run_gc(None, true);
+        shared.load_and_clean_disk()?;
 
         let ws = Arc::clone(&shared);
         let wt = thread::Builder::new()
@@ -479,6 +495,7 @@ impl NvmePrefixStore {
         );
         meta.token_count = u32::try_from(meta.tokens.len()).unwrap_or(u32::MAX);
         meta.hash = Some(hash);
+        meta.block_hashes.clear();
         meta.state_bytes = state_bytes as u64;
         meta.aux_elems = aux_n as u64;
         meta.has_aux = meta.has_aux && aux_n > 0;
@@ -503,6 +520,10 @@ impl NvmePrefixStore {
             self.shared.stats.dropped_writes.add(1);
             return;
         }
+        // Two writes can have identical metadata but different payloads. Keep the
+        // identity unique across store reopenings while a caller still holds a lookup.
+        static NEXT_WRITE_ID: AtomicU64 = AtomicU64::new(1);
+        meta.write_id = NEXT_WRITE_ID.fetch_add(1, Ordering::Relaxed);
         q.pending_bytes = q.pending_bytes.saturating_add(queued_bytes);
         q.queue.push_back(WriteJob {
             meta,
@@ -531,7 +552,8 @@ impl NvmePrefixStore {
         self.shared.queue_cv.notify_one();
     }
 
-    /// Blocks until all queued async writes, prefetches, and dirty `index.bin` updates finish.
+    /// Waits for queued writes and prefetches and attempts to publish the dirty index.
+    /// A failed publication retains the previous blocks and leaves edits pending for retry.
     pub fn flush(&self) {
         let mut q = lock(&self.shared.queue_mutex);
         q.flush_requested = true;
@@ -628,6 +650,7 @@ impl NvmePrefixStore {
 
     /// Concurrently reads and verifies all `.blk` blocks of `meta` into `dst_state` and `dst_aux`,
     /// serving pending in-flight writes directly for linearizable read-your-writes consistency.
+    /// Eviction or loss of a pending write before admission is a cache miss (`NotFound`).
     pub fn load_blob(
         &self,
         meta: &DiskCheckpointMeta,
@@ -638,11 +661,13 @@ impl NvmePrefixStore {
         let hash = meta
             .hash
             .ok_or_else(|| KvError::NvmeInvalidHash(String::new()))?;
-        let pending = {
+        // A disk match names exact blocks. A newer queued checkpoint with the
+        // same prefix may carry different state and auxiliary metadata.
+        let pending = if meta.block_hashes.is_empty() {
             let wq = lock(&self.shared.queue_mutex);
             let found = wq
                 .iter_pending_newest_first()
-                .find(|j| j.meta.hash == Some(hash))
+                .find(|j| j.meta == *meta)
                 .map(|j| {
                     (
                         j.meta.state_bytes as usize,
@@ -651,6 +676,8 @@ impl NvmePrefixStore {
                     )
                 });
             found
+        } else {
+            None
         };
         if let Some((p_state_len, slab_opt, aux_opt)) = pending {
             let sz_err = KvError::NvmeSizeMismatch;
@@ -680,14 +707,21 @@ impl NvmePrefixStore {
             return Ok(());
         }
 
-        // If `meta` came from the pending write queue before the writer committed its
-        // content-addressed `block_hashes`, refresh from the index now that the write finished.
-        let refreshed = meta
-            .block_hashes
-            .is_empty()
-            .then(|| lock(&self.shared.index_mutex).get(hash).cloned())
-            .flatten();
-        let meta = refreshed.as_ref().unwrap_or(meta);
+        // A queued write can commit, fail or be superseded between lookup and load.
+        // Only its own committed blocks can be paired with the caller's next token.
+        let committed;
+        let meta = if meta.block_hashes.is_empty() {
+            committed = lock(&self.shared.index_mutex)
+                .get(hash)
+                .filter(|entry| entry.write_id == meta.write_id)
+                .cloned()
+                .ok_or_else(|| {
+                    std::io::Error::new(ErrorKind::NotFound, "NVMe write no longer available")
+                })?;
+            &committed
+        } else {
+            meta
+        };
 
         let (file_state, aux_b, lens) = meta.validated_block_lens()?;
         let sz_err = KvError::NvmeSizeMismatch;
@@ -725,6 +759,16 @@ impl NvmePrefixStore {
             HashMap::new()
         } else {
             let mut io = lock(&self.shared.read_io);
+            // Pair admission with the reader barrier in unlink_blocks(). Cached
+            // payloads already have their own Arc and need no disk protection.
+            let live = lock(&self.shared.index_mutex)
+                .get(hash)
+                .is_some_and(|current| current.block_hashes == meta.block_hashes);
+            if !live {
+                return Err(
+                    std::io::Error::new(ErrorKind::NotFound, "NVMe checkpoint evicted").into(),
+                );
+            }
             let dir = &self.shared.config.cache_dir;
             read_verify_blocks(&mut io, dir, &meta.model_fingerprint, &missing)?
         };
@@ -774,7 +818,10 @@ impl NvmePrefixStore {
 
     /// Evicts expired and lowest-utility H-GDSF entries until within `max_disk_bytes`.
     pub fn gc(&self) -> usize {
-        self.shared.run_gc(None, true)
+        let mut publication = lock(&self.shared.publication);
+        let evicted = self.shared.plan_gc(&mut publication.retired, None);
+        self.shared.publish(&mut publication);
+        evicted
     }
     /// Number of cached checkpoints currently in the L2 NVMe index.
     pub fn entries(&self) -> usize {
@@ -837,7 +884,7 @@ impl Drop for NvmePrefixStore {
         if let Some(handle) = self.writer_thread.take() {
             let _ = handle.join();
         }
-        self.shared.persist_index(false);
+        self.shared.persist_index();
     }
 }
 
@@ -876,7 +923,7 @@ fn writer_loop(shared: &SharedState, mut worker_io: DirectBlockIo) {
                 if res.timed_out() && q.is_idle() && !q.stop {
                     q.unpersisted_writes = 0;
                     drop(q);
-                    shared.persist_index(false);
+                    shared.persist_index();
                 }
                 continue;
             } else {
@@ -888,6 +935,7 @@ fn writer_loop(shared: &SharedState, mut worker_io: DirectBlockIo) {
         let wrote = match task {
             WorkerTask::Write(job) => Some(process_write_job(shared, &mut worker_io, *job)),
             WorkerTask::Prefetch((fp, blocks)) => {
+                let _guard = lock(&shared.publication);
                 let to_read: Vec<_> = {
                     let pc = lock(&shared.prefetch_cache);
                     blocks
@@ -907,7 +955,7 @@ fn writer_loop(shared: &SharedState, mut worker_io: DirectBlockIo) {
                 None
             }
             WorkerTask::Flush => {
-                shared.persist_index(false);
+                shared.persist_index();
                 let mut q = lock(&shared.queue_mutex);
                 q.unpersisted_writes = 0;
                 q.flush_requested = false;
@@ -921,13 +969,13 @@ fn writer_loop(shared: &SharedState, mut worker_io: DirectBlockIo) {
         q.busy = false;
         if let Some(ok) = wrote {
             q.unpersisted_writes += usize::from(ok);
-            // Persist `index.bin` when queue drains or batch fills so restarts never lose blocks.
+            // Batch index publication and reclamation until the queue drains or a batch fills.
             let flush_idx = q.unpersisted_writes >= INDEX_PERSIST_BATCH
                 || (q.unpersisted_writes > 0 && q.queue.is_empty());
             if flush_idx {
                 q.unpersisted_writes = 0;
                 drop(q);
-                shared.persist_index(false);
+                shared.persist_index();
                 q = lock(&shared.queue_mutex);
             }
         }
@@ -989,40 +1037,54 @@ fn process_write_job(
         })
         .unzip();
 
-    // Write missing blocks outside the index lock; retry if concurrent `gc()` evicted a deduped block.
-    let (mut written_set, mut written) = (HashSet::new(), 0u64);
-    let orphaned = loop {
-        let mut to_write: Vec<(PrefixHash, &[u8])> = Vec::new();
-        {
-            let (mut idx, mut seen) = (lock(&shared.index_mutex), HashSet::new());
-            for (&bh, c) in hashes.iter().zip(&chunks) {
-                if !written_set.contains(&bh) && !idx.has_block(bh) && seen.insert(bh) {
-                    to_write.push((bh, c.as_ref()));
-                }
-            }
-            if to_write.is_empty() {
-                job.meta.block_hashes = hashes;
-                job.meta.payload_bytes = sizes.iter().copied().sum();
-                break idx.upsert_written(hash, job.meta, &sizes);
-            }
-        }
-        if let Err(err) = write_blocks(worker_io, &shared.config.cache_dir, &to_write) {
-            shared.stats.write_errors.add(1);
-            tracing::warn!(%hash, error = %err, "L2 NVMe block batch write failed");
+    // A later write in this batch can reference a retired block again. Reuse the
+    // existing file and cancel retirement only after all missing writes succeed.
+    let mut publication = lock(&shared.publication);
+    let missing_blocks = |retired: &HashSet<PrefixHash>| {
+        let idx = lock(&shared.index_mutex);
+        let mut seen = HashSet::new();
+        hashes
+            .iter()
+            .copied()
+            .zip(&chunks)
+            .filter(|(bh, _)| !idx.has_block(*bh) && !retired.contains(bh) && seen.insert(*bh))
+            .map(|(bh, c)| (bh, c.as_ref()))
+            .collect::<Vec<_>>()
+    };
+    let mut to_write = missing_blocks(&publication.retired);
+    // Retired files no longer count against the live quota. Until publication
+    // recovers, only accept checkpoints that reuse existing files.
+    if publication.failed && !to_write.is_empty() {
+        if !shared.publish(&mut publication) {
+            shared.stats.dropped_writes.add(1);
             return false;
         }
-        written_set.extend(to_write.iter().map(|&(bh, _)| bh));
-        written = written.saturating_add(to_write.len() as u64);
-    };
+        // Publishing may have reclaimed a block this checkpoint also needs.
+        to_write = missing_blocks(&publication.retired);
+    }
+    if let Err(err) = write_blocks(worker_io, &shared.config.cache_dir, &to_write) {
+        shared.stats.write_errors.add(1);
+        tracing::warn!(%hash, error = %err, "L2 NVMe block batch write failed");
+        return false;
+    }
+    let written = to_write.len() as u64;
     let deduped = (chunks.len() as u64).saturating_sub(written);
     drop(chunks);
     drop((job.state_slab, job.aux_hidden));
 
-    shared.unlink_blocks(&orphaned);
+    for bh in &hashes {
+        publication.retired.remove(bh);
+    }
+    job.meta.block_hashes = hashes;
+    job.meta.payload_bytes = sizes.iter().copied().sum();
+    publication
+        .retired
+        .extend(lock(&shared.index_mutex).upsert_written(hash, job.meta, &sizes));
+    shared.plan_gc(&mut publication.retired, Some(hash));
+    drop(publication);
     shared.stats.blocks_written.add(written);
     shared.stats.blocks_deduped.add(deduped);
     shared.stats.stores.add(1);
-    let _ = shared.run_gc(Some(hash), false);
     let (unique_blocks, disk_bytes) = {
         let idx = lock(&shared.index_mutex);
         (idx.unique_blocks(), idx.total_disk_bytes())
@@ -1041,4 +1103,211 @@ fn process_write_job(
         "L2 NVMe block pool store complete"
     );
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open(dir: &Path, max_disk_bytes: u64) -> NvmePrefixStore {
+        NvmePrefixStore::new(NvmePrefixStoreConfig {
+            cache_dir: dir.to_path_buf(),
+            max_disk_bytes,
+            clock_epoch_s: Some(Arc::new(|| 100)),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    // The state and aux sections deliberately reference the same physical block.
+    fn enqueue(store: &NvmePrefixStore, value: u16) {
+        enqueue_pair(store, value, value);
+    }
+
+    fn enqueue_pair(store: &NvmePrefixStore, state: u16, aux: u16) {
+        let mut meta = DiskCheckpointMeta::new("fp", vec![1], 2);
+        meta.has_aux = true;
+        store.store_async(
+            meta,
+            Some(Arc::new(state.to_le_bytes().to_vec())),
+            2,
+            Some(Arc::from([aux])),
+        );
+    }
+
+    fn lookup(store: &NvmePrefixStore) -> DiskCheckpointMeta {
+        store
+            .find_longest_prefix("fp", &[1, 2], false, false, 0, 0)
+            .unwrap()
+    }
+
+    fn read(store: &NvmePrefixStore, meta: &DiskCheckpointMeta) -> (u16, u16) {
+        let (mut state, mut aux) = ([0; 2], [0]);
+        store
+            .load_blob(meta, &mut state, 2, Some(&mut aux))
+            .unwrap();
+        (u16::from_le_bytes(state), aux[0])
+    }
+
+    // Rename of a regular file over a directory fails even when tests run as root.
+    fn block_publication(dir: &Path) {
+        let index = dir.join("index.bin");
+        fs::rename(&index, dir.join("previous.bin")).unwrap();
+        fs::create_dir(index).unwrap();
+    }
+
+    fn restore_index(dir: &Path) {
+        let index = dir.join("index.bin");
+        fs::remove_dir(&index).unwrap();
+        fs::rename(dir.join("previous.bin"), index).unwrap();
+    }
+
+    #[test]
+    fn pending_lookup_never_reads_another_write_for_the_same_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = open(tmp.path(), u64::MAX);
+        let writer = lock(&store.shared.publication);
+        enqueue(&store, 10);
+        let first = lookup(&store);
+        enqueue(&store, 20);
+        let second = lookup(&store);
+        assert_eq!(read(&store, &first), (10, 10));
+        assert_eq!(read(&store, &second), (20, 20));
+        drop(writer);
+        store.flush();
+        assert_eq!(read(&store, &second), (20, 20));
+        assert!(matches!(
+            store.load_blob(&first, &mut [0; 2], 2, None),
+            Err(KvError::Io(err)) if err.kind() == ErrorKind::NotFound
+        ));
+    }
+
+    #[test]
+    fn dropped_overwrite_cannot_pair_new_token_with_previous_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = open(tmp.path(), u64::MAX);
+        enqueue(&store, 10);
+        store.flush();
+        block_publication(tmp.path());
+        enqueue(&store, 20);
+        store.flush();
+
+        let writer = lock(&store.shared.publication);
+        let mut meta = DiskCheckpointMeta::new("fp", vec![1], 2);
+        meta.has_next_token = true;
+        meta.next_token = 123;
+        store.store_async(meta, Some(Arc::new(30u16.to_le_bytes().to_vec())), 2, None);
+        let pending = lookup(&store);
+        assert_eq!(pending.next_token, 123);
+        drop(writer);
+        store.flush();
+
+        assert!(matches!(
+            store.load_blob(&pending, &mut [0; 2], 2, None),
+            Err(KvError::Io(err)) if err.kind() == ErrorKind::NotFound
+        ));
+        assert_eq!(read(&store, &lookup(&store)), (20, 20));
+    }
+
+    #[test]
+    fn failed_overwrite_leaves_previous_checkpoint_recoverable_on_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let store = open(dir, u64::MAX);
+        enqueue(&store, 10);
+        store.flush();
+        let old = lookup(&store);
+
+        block_publication(dir);
+        let writer = lock(&store.shared.publication);
+        enqueue(&store, 20);
+        assert_eq!(read(&store, &old), (10, 10));
+        assert_eq!(read(&store, &lookup(&store)), (20, 20));
+        drop(writer);
+        store.flush();
+        let orphan = block_path(dir, lookup(&store).block_hashes[0]);
+        assert!(orphan.is_file());
+        drop(store);
+
+        restore_index(dir);
+        let reopened = open(dir, u64::MAX);
+        assert_eq!(read(&reopened, &lookup(&reopened)), (10, 10));
+        assert!(!orphan.exists());
+    }
+
+    #[test]
+    fn failed_publication_bounds_new_blocks_until_writes_can_resume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let quota = 2 * block_disk_bytes(2) as u64;
+        let store = open(dir, quota);
+        enqueue(&store, 10);
+        store.flush();
+        let published = block_path(dir, lookup(&store).block_hashes[0]);
+
+        block_publication(dir);
+        enqueue(&store, 20);
+        store.flush();
+        let pending = block_path(dir, lookup(&store).block_hashes[0]);
+        enqueue(&store, 30);
+        store.flush();
+        enqueue(&store, 40);
+        store.flush();
+        assert_eq!(store.blocks_written(), 2);
+        assert!(published.is_file() && pending.is_file());
+        assert!(!block_path(dir, PrefixHash::compute_block("fp", &30u16.to_le_bytes())).exists());
+        assert_eq!(read(&store, &lookup(&store)), (20, 20));
+
+        // The first write after recovery also needs the block retired by the retry.
+        restore_index(dir);
+        enqueue_pair(&store, 30, 10);
+        store.flush();
+        assert!(published.is_file() && !pending.exists());
+        drop(store);
+        let reopened = open(dir, quota);
+        assert_eq!(read(&reopened, &lookup(&reopened)), (30, 10));
+    }
+
+    #[test]
+    fn reusing_retired_block_before_retry_cancels_its_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let store = open(dir, u64::MAX);
+        enqueue(&store, 10);
+        store.flush();
+        block_publication(dir);
+        enqueue(&store, 20);
+        store.flush();
+        let obsolete = block_path(dir, lookup(&store).block_hashes[0]);
+        enqueue(&store, 10);
+        store.flush();
+        restore_index(dir);
+        store.flush();
+
+        assert_eq!(store.blocks_written(), 2);
+        assert_eq!(read(&store, &lookup(&store)), (10, 10));
+        assert!(!obsolete.exists());
+    }
+
+    #[test]
+    fn gc_defers_unlink_until_index_retry_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        // The writer protects its newest checkpoint until an explicit GC.
+        let store = open(dir, 0);
+        enqueue(&store, 10);
+        store.flush();
+        let old = lookup(&store);
+        let block = block_path(dir, old.block_hashes[0]);
+        block_publication(dir);
+        assert_eq!(store.gc(), 1);
+        assert!(block.is_file());
+        assert!(store.load_blob(&old, &mut [0; 2], 2, None).is_err());
+
+        restore_index(dir);
+        store.flush();
+        let bytes = fs::read(dir.join("index.bin")).unwrap();
+        assert_eq!(decode_index(&bytes).unwrap(), []);
+        assert!(!block.exists());
+    }
 }

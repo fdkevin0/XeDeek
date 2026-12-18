@@ -2,6 +2,7 @@
 //! helpers, and L1 resident longest-common-prefix helper for `CausalTarget` model runners.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -26,8 +27,9 @@ pub(crate) const DEFAULT_NVME_CACHE_TTL_HOURS: f64 = 72.0;
 /// content-addressed `1 MiB` `O_DIRECT` + `io_uring` `.blk` pool via a small reusable pinned
 /// staging buffer.
 pub(crate) struct NvmeStateCache {
-    store: Option<NvmePrefixStore>,
+    store: Option<Arc<NvmePrefixStore>>,
     fingerprint: String,
+    hits: AtomicU64,
 }
 
 impl NvmeStateCache {
@@ -54,7 +56,21 @@ impl NvmeStateCache {
     ) -> Result<Self, EngineError> {
         let store = NvmePrefixStore::open_optional(cache_dir, disk_gb, ttl_hours)
             .map_err(|e| EngineError::Runtime(format!("L2 NVMe init failed: {e}")))?;
-        Ok(Self { store, fingerprint })
+        Ok(Self {
+            store: store.map(Arc::new),
+            fingerprint,
+            hits: AtomicU64::new(0),
+        })
+    }
+
+    /// A draft uses its own checkpoint layout and hit counter but shares the
+    /// directory's single index, quota and background writer with the target.
+    pub(crate) fn with_fingerprint(&self, fingerprint: String) -> Self {
+        Self {
+            store: self.store.clone(),
+            fingerprint,
+            hits: AtomicU64::new(0),
+        }
     }
 
     #[must_use]
@@ -64,7 +80,7 @@ impl NvmeStateCache {
 
     #[must_use]
     pub(crate) fn store(&self) -> Option<&NvmePrefixStore> {
-        self.store.as_ref()
+        self.store.as_deref()
     }
 
     #[must_use]
@@ -74,7 +90,7 @@ impl NvmeStateCache {
 
     #[must_use]
     pub(crate) fn hits(&self) -> u64 {
-        self.store.as_ref().map_or(0, NvmePrefixStore::hits)
+        self.hits.load(Ordering::Relaxed)
     }
 
     pub(crate) fn flush(&self) {
@@ -148,20 +164,15 @@ impl NvmeStateCache {
     }
 
     /// Loads and verifies `meta`'s raw state payload, ensuring its byte length equals `expected_len`.
-    pub(crate) fn load_bytes(
-        &self,
-        meta: &DiskCheckpointMeta,
-        expected_len: usize,
-    ) -> Option<Vec<u8>> {
+    fn load_bytes(&self, meta: &DiskCheckpointMeta, expected_len: usize) -> Option<Vec<u8>> {
         let store = self.store.as_ref()?;
         if meta.state_bytes as usize != expected_len {
             return None;
         }
         let mut buf = vec![0u8; expected_len];
-        store
-            .load_blob(meta, &mut buf, expected_len, None)
-            .ok()
-            .map(|()| buf)
+        store.load_blob(meta, &mut buf, expected_len, None).ok()?;
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        Some(buf)
     }
 
     /// Queues an asynchronous content-addressed write of `bytes` keyed by `(fingerprint, tokens)`.
@@ -601,6 +612,29 @@ pub(crate) fn copy_dev_slice_h2d_chunked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_and_draft_share_one_manifest_but_restore_separate_layouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = [1; MIN_EXACT_PREFIX_LEN];
+        let target = NvmeStateCache::open(Some(dir.path()), 1.0, 0.0, "target".into()).unwrap();
+        let draft = target.with_fingerprint("draft".into());
+        target.store_bytes(&tokens, vec![11], Some(2));
+        draft.store_bytes(&tokens, vec![22, 33], Some(3));
+        target.flush();
+        assert_eq!(target.store().unwrap().entries(), 2);
+        drop(draft);
+        drop(target);
+
+        let target = NvmeStateCache::open(Some(dir.path()), 1.0, 0.0, "target".into()).unwrap();
+        let draft = target.with_fingerprint("draft".into());
+        let t = target.find_longest(&tokens, tokens.len(), false).unwrap();
+        assert_eq!(target.load_bytes(&t, 1).unwrap(), [11]);
+        assert_eq!((target.hits(), draft.hits()), (1, 0));
+        let d = draft.find_longest(&tokens, tokens.len(), false).unwrap();
+        assert_eq!(draft.load_bytes(&d, 2).unwrap(), [22, 33]);
+        assert_eq!((target.hits(), draft.hits()), (1, 1));
+    }
 
     #[test]
     fn nvme_state_cache_prefix_boundaries_and_caps() {
