@@ -9,6 +9,7 @@ use crate::linear_dispatch::WeightQuant;
 use crate::models::causal::{
     finalize_last_token_lm_head, rmsnorm_f16, run_prefill_chunks, update_l1_cached_tokens,
 };
+use crate::models::hybrid_moe_exec::MoePass;
 use crate::models::loader::stage_embed_to_dev;
 use crate::EngineError;
 
@@ -31,7 +32,9 @@ pub(crate) fn prefill_tokens(
         chunk_m,
         compute_last,
         want_logits,
-        |chunk, pos, comp_last, logits| forward_chunk(st, chunk, pos, comp_last, logits),
+        |chunk, pos, comp_last, logits| {
+            forward_chunk(st, chunk, pos, comp_last, logits, MoePass::Prefill)
+        },
     )
 }
 
@@ -85,6 +88,7 @@ pub(crate) fn forward_chunk(
     pos_start: usize,
     compute_last: bool,
     want_logits: bool,
+    pass: MoePass,
 ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
     let m = tokens.len();
     if m == 0 || m > st.prefill_chunk_m || pos_start + m > st.max_ctx {
@@ -428,8 +432,7 @@ pub(crate) fn forward_chunk(
                 &st.catalog,
                 st.ws.d_norm,
                 st.ws.d_residual.addr,
-                true,
-                false,
+                pass,
             )?;
             if let Some(ref sh) = lw.shared_mlp {
                 let list = st.runtime.compute()?;

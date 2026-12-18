@@ -680,9 +680,7 @@ impl VerifyWorkspace {
             &mut self.promo_ev_pending,
             |t, row_ids, residency| {
                 if record_replay {
-                    let entry = &mut routes[layer * MAX_VERIFY_M + t];
-                    entry.k_eff = row_ids.len() as u8;
-                    entry.ids[..row_ids.len()].copy_from_slice(row_ids);
+                    routes[layer * MAX_VERIFY_M + t].capture(row_ids);
                 } else {
                     residency.record_prefill_token(layer as u32, row_ids, top_k)?;
                 }

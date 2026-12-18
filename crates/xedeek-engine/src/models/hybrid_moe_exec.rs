@@ -42,7 +42,7 @@ use crate::linear_dispatch::{
 };
 use crate::policy::eplb::EplbRounds;
 use crate::policy::hot_order::save_persisted_hot_order;
-use crate::policy::{ExpertResidencyTracker, SwapDecision};
+use crate::policy::{ExpertResidencyTracker, PolicyError, SwapDecision};
 use crate::EngineError;
 
 /// Owned per-layer host cold-expert buffers populated directly from HuggingFace Safetensors.
@@ -247,6 +247,57 @@ struct GroupedHotMeta {
     tok_pair_stride: i32,
 }
 
+/// A one-row prompt and a multi-slot decode share kernels with other passes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MoePass {
+    Prefill,
+    Decode,
+    Verify,
+}
+
+impl MoePass {
+    fn record_rows<'a>(
+        self,
+        residency: &mut ExpertResidencyTracker,
+        deferred: &mut [VerifyRouteEntry],
+        layer: usize,
+        top_k: usize,
+        rows: impl ExactSizeIterator<Item = &'a [i32]>,
+    ) -> Result<(), PolicyError> {
+        match self {
+            Self::Prefill => {
+                for ids in rows {
+                    residency.record_prefill_token(layer as u32, ids, top_k as u32)?;
+                }
+            }
+            Self::Decode => record_decode_rows(residency, layer, top_k, rows)?,
+            Self::Verify => {
+                for (t, ids) in rows.enumerate() {
+                    deferred[layer * MAX_VERIFY_M + t].capture(ids);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// TinyLFU counts each distinct expert once per round, including across independent slots.
+fn record_decode_rows<'a>(
+    residency: &mut ExpertResidencyTracker,
+    layer: usize,
+    top_k: usize,
+    rows: impl ExactSizeIterator<Item = &'a [i32]>,
+) -> Result<(), PolicyError> {
+    let m = rows.len();
+    let mut ids = [0; MAX_VERIFY_M * MAX_ROUTED_EXPERTS_CAP];
+    let mut n = 0;
+    for row in rows {
+        ids[n..n + row.len()].copy_from_slice(row);
+        n += row.len();
+    }
+    residency.record_decode_round(layer as u32, &ids[..n], m, top_k)
+}
+
 /// Unified hybrid GPU-hot + CPU-cold Sparse MoE residency & execution engine.
 pub(crate) struct HybridMoeExec {
     cfg: HybridMoeExecConfig,
@@ -428,14 +479,13 @@ impl HybridMoeExec {
         catalog: &KernelCatalog,
         d_norm: DevSlice,
         d_res: u64,
-        allow_eplb: bool,
-        defer_residency: bool,
+        pass: MoePass,
     ) -> Result<(), EngineError> {
         self.finish_pending_promotion(Some(moe_idx))?;
+        if pass == MoePass::Verify && self.cfg.hot_cap < self.cfg.num_experts {
+            self.last_verify_routes_pending = true;
+        }
         if m == 1 {
-            if defer_residency && self.cfg.hot_cap < self.cfg.num_experts {
-                self.last_verify_routes_pending = true;
-            }
             self.exec_routed_m1(
                 moe_idx,
                 hot,
@@ -446,24 +496,11 @@ impl HybridMoeExec {
                 catalog,
                 d_norm,
                 d_res,
-                allow_eplb,
-                defer_residency,
+                pass,
             )
         } else if m <= MAX_VERIFY_M && self.cfg.enable_verify_batch {
-            if defer_residency && self.cfg.hot_cap < self.cfg.num_experts {
-                self.last_verify_routes_pending = true;
-            }
             self.exec_routed_verify_batch(
-                moe_idx,
-                m,
-                hot,
-                sc,
-                ws_arena,
-                runtime,
-                catalog,
-                d_norm,
-                d_res,
-                defer_residency,
+                moe_idx, m, hot, sc, ws_arena, runtime, catalog, d_norm, d_res, pass,
             )
         } else {
             self.exec_routed_prefill_chunk(
@@ -504,8 +541,7 @@ impl HybridMoeExec {
         catalog: &KernelCatalog,
         d_norm: DevSlice,
         d_res: u64,
-        allow_eplb: bool,
-        defer_residency: bool,
+        pass: MoePass,
     ) -> Result<(), EngineError> {
         let (num_e, top_k) = (self.cfg.num_experts, self.cfg.top_k);
         if self.cfg.hot_cap == num_e {
@@ -560,14 +596,13 @@ impl HybridMoeExec {
         let wts: &[f32] = cast_slice(&self.h_router_wts.as_bytes()[..top_k * 4]);
         let k_eff = self.read_keff(0);
 
-        if defer_residency && !self.last_verify_routes.is_empty() {
-            let entry = &mut self.last_verify_routes[moe_idx * MAX_VERIFY_M];
-            entry.k_eff = k_eff as u8;
-            entry.ids[..k_eff].copy_from_slice(&ids[..k_eff]);
-        } else {
-            self.residency
-                .record_decode_round(moe_idx as u32, &ids[..k_eff], 1, top_k)?;
-        }
+        pass.record_rows(
+            &mut self.residency,
+            &mut self.last_verify_routes,
+            moe_idx,
+            top_k,
+            std::iter::once(&ids[..k_eff]),
+        )?;
 
         let mut cold_eids = [0usize; MAX_ROUTED_EXPERTS_CAP];
         let mut cold_wts = [0.0f32; MAX_ROUTED_EXPERTS_CAP];
@@ -599,7 +634,7 @@ impl HybridMoeExec {
             self.upload_and_accum_cpu_out(ws_arena, runtime, catalog, sc.d_y_cpu, d_res, 1)?;
         }
 
-        if allow_eplb && !defer_residency && self.cfg.enable_eplb && self.cfg.hot_cap > 0 {
+        if pass == MoePass::Decode && self.cfg.enable_eplb && self.cfg.hot_cap > 0 {
             self.residency
                 .plan_rebalance(moe_idx as u32, &mut self.planned_swaps)?;
             // The first completion also proves the compute dependency for every
@@ -627,7 +662,7 @@ impl HybridMoeExec {
         catalog: &KernelCatalog,
         d_norm: DevSlice,
         d_res: u64,
-        defer_residency: bool,
+        pass: MoePass,
     ) -> Result<(), EngineError> {
         let (num_e, top_k) = (self.cfg.num_experts, self.cfg.top_k);
         if self.cfg.hot_cap == num_e {
@@ -670,22 +705,12 @@ impl HybridMoeExec {
             [0usize; MAX_COLD_GROUPS],
             0usize,
         );
-        for t in 0..m {
+        let mut rows = [&[][..]; MAX_VERIFY_M];
+        for (t, ids) in rows[..m].iter_mut().enumerate() {
             let k_eff = self.read_keff(t);
             let row = t * top_k;
-            if defer_residency && !self.last_verify_routes.is_empty() {
-                let entry = &mut self.last_verify_routes[moe_idx * MAX_VERIFY_M + t];
-                entry.k_eff = k_eff as u8;
-                entry.ids[..k_eff].copy_from_slice(&ids_all[row..row + k_eff]);
-            } else {
-                self.residency.record_prefill_token(
-                    moe_idx as u32,
-                    &ids_all[row..row + k_eff],
-                    top_k as u32,
-                )?;
-            }
-            for j in 0..k_eff {
-                let eid = ids_all[row + j];
+            *ids = &ids_all[row..row + k_eff];
+            for (j, &eid) in ids.iter().enumerate() {
                 if eid < 0 || (eid as usize) >= num_e {
                     continue;
                 }
@@ -710,6 +735,13 @@ impl HybridMoeExec {
                 }
             }
         }
+        pass.record_rows(
+            &mut self.residency,
+            &mut self.last_verify_routes,
+            moe_idx,
+            top_k,
+            rows[..m].iter().copied(),
+        )?;
         if n_cold > 0 {
             let act_b = m * self.cfg.hidden * 2;
             let source = self.expert_store.layer_source(moe_idx)?;
@@ -845,22 +877,14 @@ impl HybridMoeExec {
         if n_valid == 0 || self.cfg.hot_cap >= num_e {
             return Ok(());
         }
-        let mut rr = Vec::with_capacity(n_valid * top_k);
-        for l in 0..self.cfg.num_moe_layers {
-            rr.clear();
-            for t in 0..n_valid {
-                let e = &self.last_verify_routes[l * MAX_VERIFY_M + t];
-                rr.extend(
-                    e.ids[..e.k_eff as usize]
-                        .iter()
-                        .copied()
-                        .filter(|&id| id >= 0 && (id as usize) < num_e),
-                );
-            }
-            if !rr.is_empty() {
-                self.residency
-                    .record_decode_round(l as u32, &rr, n_valid, top_k)?;
-            }
+        let (layers, _) = self.last_verify_routes.as_chunks::<MAX_VERIFY_M>();
+        for (layer, routes) in layers.iter().enumerate() {
+            record_decode_rows(
+                &mut self.residency,
+                layer,
+                top_k,
+                routes[..n_valid].iter().map(|e| &e.ids[..e.k_eff as usize]),
+            )?;
         }
         if self.cfg.enable_eplb && self.cfg.hot_cap > 0 {
             self.eplb_rounds
@@ -1229,6 +1253,54 @@ impl HybridMoeExec {
             self.cfg.inter as i32,
             Some(d_res),
         )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::ExpertResidencyConfig;
+
+    fn tracker() -> Result<ExpertResidencyTracker, PolicyError> {
+        ExpertResidencyTracker::new(ExpertResidencyConfig {
+            num_layers: 1,
+            num_experts: 4,
+            hot_capacity: 2,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn one_token_prefill_leaves_decode_frequency_unchanged() -> Result<(), PolicyError> {
+        let mut tracker = tracker()?;
+        MoePass::Prefill.record_rows(&mut tracker, &mut [], 0, 2, std::iter::once(&[2][..]))?;
+        let stats = tracker.stats(0)?;
+        assert_eq!((stats.prefill_routed, stats.decode_routed), (1, 0));
+        assert_eq!(tracker.freq(0, 2)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn batch_decode_deduplicates_frequency_across_slots() -> Result<(), PolicyError> {
+        let mut tracker = tracker()?;
+        let rows = [&[2, 3][..], &[2][..]];
+        MoePass::Decode.record_rows(&mut tracker, &mut [], 0, 2, rows.into_iter())?;
+        let stats = tracker.stats(0)?;
+        assert_eq!((stats.prefill_routed, stats.decode_routed), (0, 3));
+        assert_eq!((tracker.freq(0, 2)?, tracker.freq(0, 3)?), (1, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn verification_defers_all_rows_until_commit() -> Result<(), PolicyError> {
+        let mut tracker = tracker()?;
+        let mut pending = [VerifyRouteEntry::default(); MAX_VERIFY_M];
+        let rows = [&[2, 3][..], &[1][..]];
+        MoePass::Verify.record_rows(&mut tracker, &mut pending, 0, 2, rows.into_iter())?;
+        assert_eq!(tracker.stats(0)?.total_routed, 0);
+        assert_eq!(&pending[0].ids[..pending[0].k_eff as usize], &[2, 3]);
+        assert_eq!(&pending[1].ids[..pending[1].k_eff as usize], &[1]);
         Ok(())
     }
 }

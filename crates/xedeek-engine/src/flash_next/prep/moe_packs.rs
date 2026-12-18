@@ -124,6 +124,14 @@ pub(crate) struct VerifyRouteEntry {
     pub(crate) k_eff: u8,
     pub(crate) ids: [i32; MAX_ROUTED_EXPERTS_CAP],
 }
+
+impl VerifyRouteEntry {
+    pub(crate) fn capture(&mut self, ids: &[i32]) {
+        self.k_eff = ids.len() as u8;
+        self.ids[..ids.len()].copy_from_slice(ids);
+    }
+}
+
 /// Maximum groups inside device `PrefillMoeMeta` (`PREFILL_CHUNK_M * 16`).
 pub const PREFILL_META_MAX_GROUPS: usize = PREFILL_CHUNK_M * MAX_ROUTED_EXPERTS_CAP;
 /// Group token capacity inside device `PrefillMoeMeta`.
