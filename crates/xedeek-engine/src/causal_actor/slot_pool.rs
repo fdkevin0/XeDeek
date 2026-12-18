@@ -17,8 +17,8 @@ use xedeek_runtime::api::{
 use xedeek_runtime::sampler::TokenSampler;
 
 use crate::causal_target::{
-    fill_custom_spec, send_stream_event, CustomSpecOutput, PrefixRestore, SpeculativeStats,
-    MAX_VERIFY_M,
+    fill_custom_spec, requires_full_logits, send_stream_event, CustomSpecOutput, PrefixRestore,
+    SpeculativeStats, MAX_VERIFY_M,
 };
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::EngineError;
@@ -74,6 +74,12 @@ pub(crate) struct PendingRequest<G> {
     pub(crate) cancel: CancellationToken,
     pub(crate) reply: oneshot::Sender<Result<GenMetrics, InferenceError>>,
     pub(crate) guard: G,
+}
+
+impl<G> PendingRequest<G> {
+    pub(crate) fn requires_exclusive_slot(&self) -> bool {
+        !self.req.multimodal_inputs.is_empty() || requires_full_logits(&self.req.sampling)
+    }
 }
 
 /// Drops `guard` strictly before sending `res` so post-`generate` `enter_idle` never sees a stale count.
@@ -424,10 +430,6 @@ impl<G> SlotPool<G> {
             let Some(front) = pending.front() else {
                 break;
             };
-            // Multimodal requests wait for active text slots to drain and run exclusively on Slot 0.
-            if !front.req.multimodal_inputs.is_empty() {
-                break;
-            }
             let prompt_len = front.req.prompt_ids.len();
             let max_gen = front.req.max_tokens.min(max_ctx.saturating_sub(prompt_len));
             if max_gen == 0 || front.cancel.is_cancelled() || front.tx.is_closed() {
@@ -442,7 +444,7 @@ impl<G> SlotPool<G> {
                 );
                 continue;
             }
-            if !backend.can_fit_slot(slot_id, prompt_len) {
+            if front.requires_exclusive_slot() || !backend.can_fit_slot(slot_id, prompt_len) {
                 break;
             }
             let item = pending.pop_front().expect("front exists");
@@ -1037,6 +1039,19 @@ mod tests {
                 vec![(0, 102, 514), (1, 101, 512)],
             ]
         );
+    }
+
+    #[test]
+    fn grammar_waits_even_when_a_slot_is_free() {
+        let mut backend = FakeBatchBackend::new(16, 8, 2);
+        let mut pool = SlotPool::new(2);
+        let (text, _rx0, _, _rep0) = make_pending_req(vec![1], 3);
+        let (mut grammar, _rx1, _, _rep1) = make_pending_req(vec![2], 4);
+        grammar.req.sampling.response_format = xedeek_runtime::api::ResponseFormatMode::JsonObject;
+        let mut pending = VecDeque::from([text, grammar]);
+        pool.admit_from_pending(&mut backend, &mut pending);
+        assert_eq!(pool.active_count(), 1);
+        assert_eq!(pending.front().unwrap().req.prompt_ids, [2]);
     }
 
     #[test]

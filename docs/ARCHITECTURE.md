@@ -8,6 +8,7 @@
 
 ## Invariants
 
+- **Scheduling**: Multi-slot runners interleave chunked prefill and batched decode. Multimodal, grammar and logprob requests wait for exclusive use of slot 0. A declined speculative request enters ordinary admission in the same iteration.
 - **Compute**: Bandwidth-bound decode (`(BW / Bytes) × Accepted`); `128-GRF`, `0 B` spill, `256 B` LSC (`L1::streaming, L2::cached`). `M=1` SLM Split-K GEMV (`W4`/`W3`/`NVFP4`/`MXFP4`), `M=2..8` XMX `dpas`, `M>8` XMX GEMM + FlashAttention-2 + WY-GDN.
 - **Precision (Flash-Next)**: Each DHC block (`attn_hyper_connection`, `mlp_hyper_connection`, `hyper_connection_mixer`) probes both `down` and `up` tensors and packs as `Q8_0` unless the whole block is pre-quantized `W4A16_G128`; AutoRound PLE projections remain `W4A16_G128`.
 - **MoE / PLE**: `TinyLFU`+`XDHOT02` hot VRAM; CCX `SpinPool` cold CPU; PLE uses mmap or `DirectIoUring`+FP16 LRU; CPU ViT uses `0 B` VRAM.
