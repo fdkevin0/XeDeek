@@ -105,13 +105,7 @@ struct Nvfp4Trait : fp4::Fp4MoeTraitBase<Nvfp4Trait, 64u, false, true> {
   ESIMD_INLINE static esimd::simd<float, 16> swiglu(esimd::simd<float, 16> g_raw,
                                                     esimd::simd<float, 16> u_sum, float gate_cap,
                                                     float up_cap) {
-    esimd::simd<float, 16> g_sum = g_raw;
-    if constexpr (SOFTCAP) {
-      if (gate_cap > 0.0f) g_sum = moe_detail::esimd_softcap16(g_raw, gate_cap);
-      if (up_cap > 0.0f) u_sum = moe_detail::esimd_softcap16(u_sum, up_cap);
-    }
-    const auto g_clamped = esimd::min(esimd::max(g_raw, -60.0f), 60.0f);
-    return (g_sum / (1.0f + esimd::exp(-g_clamped))) * u_sum;
+    return moe_detail::inkling_swiglu16<SOFTCAP>(g_raw, u_sum, gate_cap, up_cap);
   }
 };
 

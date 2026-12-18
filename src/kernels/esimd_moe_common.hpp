@@ -35,6 +35,20 @@ XEDEEK_ESIMD_INLINE esimd::simd<float, 16> esimd_softcap16(esimd::simd<float, 16
   return t * cap;
 }
 
+// Inkling bounds the two linear factors only. The sigmoid always sees the original gate.
+template <bool SOFTCAP>
+XEDEEK_ESIMD_INLINE esimd::simd<float, 16> inkling_swiglu16(esimd::simd<float, 16> g_raw,
+                                                            esimd::simd<float, 16> u,
+                                                            float gate_cap, float up_cap) {
+  esimd::simd<float, 16> g = g_raw;
+  if constexpr (SOFTCAP) {
+    if (gate_cap > 0.0f) g = esimd_softcap16(g_raw, gate_cap);
+    if (up_cap > 0.0f) u = esimd_softcap16(u, up_cap);
+  }
+  const auto g_clamped = esimd::min(esimd::max(g_raw, -60.0f), 60.0f);
+  return (g / (1.0f + esimd::exp(-g_clamped))) * u;
+}
+
 template <bool SOFTCAP>
 XEDEEK_ESIMD_INLINE esimd::simd<sycl::half, 16> eval_swiglu16(esimd::simd<float, 16> g_sum,
                                                               esimd::simd<float, 16> u_sum,
@@ -595,7 +609,10 @@ struct W4A16MoeTrait {
   static XEDEEK_ESIMD_INLINE esimd::simd<sycl::half, 16> eval_act(esimd::simd<float, 16> g,
                                                                   esimd::simd<float, 16> u,
                                                                   float p0, float p1) {
-    return eval_swiglu16<SOFTCAP>(g, u, p0, p1);
+    if constexpr (SOFTCAP) {
+      return esimd::simd<sycl::half, 16>(inkling_swiglu16<true>(g, u, p0, p1));
+    }
+    return eval_swiglu16<false>(g, u, p0, p1);
   }
 
   [[nodiscard]] static constexpr size_t qweight_u32_count(int n, int k) noexcept {
@@ -1384,8 +1401,9 @@ XEDEEK_ESIMD_INLINE void run_moe_gate_up_xmx_bundle(
     const int32_t pair_id =
         group_pair_ids[static_cast<size_t>(bundle_g[gk]) * static_cast<size_t>(group_stride) +
                        static_cast<size_t>(base_in_g + (pos - bundle_pref[gk]))];
-    esimd::block_store<sycl::half, 16>(out_mid + static_cast<size_t>(pair_id) * inter + my_nt * 16,
-                                       eval_swiglu16<SOFTCAP>(g_sum, u_sum, gate_cap, up_cap));
+    esimd::block_store<sycl::half, 16>(
+        out_mid + static_cast<size_t>(pair_id) * inter + my_nt * 16,
+        Trait::template eval_act<SOFTCAP>(g_sum, u_sum, gate_cap, up_cap));
   };
 
   esimd::simd<float, 64> g0_0 = 0.0f, g0_1 = 0.0f, g1_0 = 0.0f, g1_1 = 0.0f;
@@ -1625,7 +1643,7 @@ XEDEEK_ESIMD_INLINE void moe_gate_up_swiglu_grouped_kernel(
                           int base) XEDEEK_ESIMD_LAMBDA {
     esimd::block_store<sycl::half, 16>(
         out_mid + static_cast<size_t>(g_pairs[base + r]) * inter + nt * 16,
-        eval_swiglu16<SOFTCAP>(g_sum, u_sum, gate_cap, up_cap));
+        Trait::template eval_act<SOFTCAP>(g_sum, u_sum, gate_cap, up_cap));
   };
 
   for (int base = 0; base < cnt; base += 4) {

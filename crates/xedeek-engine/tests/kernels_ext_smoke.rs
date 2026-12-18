@@ -994,6 +994,66 @@ fn eval_w4_gu_grouped_splitk1_bn4_errors(
     })
 }
 
+#[test]
+#[ignore = "requires live Intel Arc A770 and a rebuilt kernel pack"]
+fn inkling_w4_grouped_and_xmx_use_raw_gate_for_sigmoid() {
+    let (ctx, catalog, mut rt) = try_open_l0().expect("live Level Zero device and kernels");
+    const HIDDEN: usize = 256;
+    const INTER: usize = 64;
+    // Signed W4 -1 and +1 with scale 1/32 and all-ones input give gate=-8 and up=8.
+    let scales = [f16::from_f32(1.0 / 32.0).to_bits(); INTER * HIDDEN / 128];
+    let (weights, scales) = interleave_w4_gate_up_tiles(
+        &[0x7777_7777; INTER * HIDDEN / 8],
+        &scales,
+        &[0x9999_9999; INTER * HIDDEN / 8],
+        &scales,
+        INTER,
+        HIDDEN,
+    );
+    let x = upload_slice(&ctx, &mut rt, &[f16::ONE.to_bits(); 2 * HIDDEN]);
+    let qw = upload_slice(&ctx, &mut rt, &weights);
+    let sc = upload_slice(&ctx, &mut rt, &scales);
+    let mut counts = [0i32; 129];
+    counts[0] = 2;
+    let slots = upload_slice(&ctx, &mut rt, &[0i32; 129]);
+    let counts = upload_slice(&ctx, &mut rt, &counts);
+    let ids = upload_slice(&ctx, &mut rt, &[0i32, 1, 0, 0, 0, 0, 0, 0]);
+    let mut check = |groups| {
+        let out = upload_slice(&ctx, &mut rt, &[f16::NAN.to_bits(); 2 * INTER]);
+        moe_gate_up_swiglu_grouped(
+            &catalog,
+            rt.compute().unwrap(),
+            false,
+            x.device_addr(),
+            qw.device_addr(),
+            sc.device_addr(),
+            slots.device_addr(),
+            counts.device_addr(),
+            ids.device_addr(),
+            ids.device_addr(),
+            out.device_addr(),
+            groups,
+            INTER as i32,
+            HIDDEN as i32,
+            4.0,
+            25.0,
+        )
+        .unwrap();
+        let raw = download_bytes(&ctx, &mut rt, &out, 4 * INTER);
+        let values: &[u16] = bytemuck::cast_slice(&raw);
+        // Inkling's cap(g) * sigmoid(g) * cap(u) rounds to -0.01001 in FP16.
+        assert!(
+            values
+                .iter()
+                .all(|&v| (f16::from_bits(v).to_f32() + 0.010_006).abs() < 0.000_02),
+            "groups={groups}, first={}",
+            f16::from_bits(values[0])
+        );
+    };
+    check(1);
+    check(129);
+}
+
 /// Regression test for the oneAPI 2026.2.1 IGC PHI-copy WAR clobber in
 /// `launch_moe_gate_up_swiglu_grouped_impl<1, false>` (`SPLIT_K=1, BN=4`), where `r=0`
 /// previously computed `silu(up) * up` instead of `silu(gate) * up`.
