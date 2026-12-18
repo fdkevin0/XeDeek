@@ -258,6 +258,9 @@ impl BatchSlotBackend for RunnerState {
         self.model.can_fit_kv_slot(slot, total_tokens)
     }
     fn reset_slot(&mut self, slot: usize) -> Result<(), EngineError> {
+        if slot == 0 {
+            self.cache.invalidate_l1();
+        }
         reset_slot_state(&mut self.model, slot)
     }
     fn try_restore_prefix_slot(
@@ -766,13 +769,13 @@ impl ServingActorBackend for RunnerState {
                     },
                 );
                 self.finish_request_metrics(&mut metrics, r.req.prompt_ids.len());
-                let _ = reset_slot_state(&mut self.model, 0);
+                let _ = self.reset_slot(0);
                 drop(r.guard);
                 let _ = r.reply.send(Ok(metrics));
                 Ok(None)
             }
             Err(err) => {
-                let _ = reset_slot_state(&mut self.model, 0);
+                let _ = self.reset_slot(0);
                 drop(r.guard);
                 let _ = r.reply.send(Err(err.into_server_error()));
                 Ok(None)
@@ -854,9 +857,10 @@ impl StandardDecodeOps for FlashStandardOps<'_> {
     fn on_step_emitted(&mut self) {
         self.model.step_tracker.mark_step_emitted();
     }
-    fn on_finish(&mut self, prompt_ids: &[i32], generated: &[i32]) {
+    fn on_finish(&mut self, prompt_ids: &[i32], generated: &[i32], next_argmax: Option<i32>) {
         if !self.is_multimodal {
-            self.cache.record_l1_resident(prompt_ids, generated, false);
+            self.cache
+                .record_l1_resident(prompt_ids, generated, next_argmax, None);
             self.cache.record_recent_prompt(prompt_ids);
         }
     }
@@ -893,7 +897,12 @@ fn execute_forward_greedy_parity_cached(
         run_greedy_decode_steps(prompt_ids.len(), first_tok, gen_steps, |tok, pos| {
             Ok(forward_single_token(model, tok, pos, true, false, true, false)?.0)
         })?;
-    cache.record_l1_resident(prompt_ids, &generated_ids, false);
+    cache.record_l1_resident(
+        prompt_ids,
+        &generated_ids,
+        generated_ids.last().copied(),
+        None,
+    );
     cache.record_recent_prompt(prompt_ids);
     Ok(CachedParityOutput {
         parity: ParityOutput {
@@ -935,7 +944,8 @@ impl FlashNextRunner {
                 .as_deref()
                 .map(|dp| SpeculativeDecoder::new(&mut m, dp, spec_cfg))
                 .transpose()?;
-            let cache = PrefixCacheManager::new(&hf_buf, &mut m, &opts_owned)?;
+            let draft = spec.as_ref().and_then(SpeculativeDecoder::dflash2);
+            let cache = PrefixCacheManager::new(&hf_buf, &mut m, &opts_owned, draft)?;
             let moe_quant = if m.gu_quant == m.dn_quant {
                 m.gu_quant.label().to_string()
             } else {

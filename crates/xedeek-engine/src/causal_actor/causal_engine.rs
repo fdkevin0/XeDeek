@@ -687,7 +687,7 @@ pub(crate) trait StandardDecodeOps {
     fn on_prefill_done(&mut self, _cached_tokens: usize, _new_tokens: usize) {}
     fn on_first_token(&mut self) {}
     fn on_step_emitted(&mut self) {}
-    fn on_finish(&mut self, _prompt_ids: &[i32], _generated: &[i32]) {}
+    fn on_finish(&mut self, _prompt_ids: &[i32], _generated: &[i32], _next_argmax: Option<i32>) {}
 }
 
 /// Shared single-sequence prefix-cached prefill + constrained/greedy autoregressive decode loop.
@@ -741,7 +741,9 @@ pub(crate) fn run_standard_decode(
     );
 
     let t_dec = Instant::now();
+    let mut next_argmax = None;
     if max_gen > 0 && !cancel.is_cancelled() {
+        next_argmax = Some(argmax_tok);
         let (mut cur_tok, first_lp) = match (!greedy, logits_opt) {
             (true, Some(mut logits)) => sampler.sample_with_logprob(&mut logits, &recent),
             _ => (argmax_tok, None),
@@ -768,10 +770,11 @@ pub(crate) fn run_standard_decode(
                 metrics.cancelled = true;
                 break;
             }
-            let (next_argmax, next_logits) = ops.decode_one(cur_tok, pos, !greedy)?;
+            let (raw_argmax, next_logits) = ops.decode_one(cur_tok, pos, !greedy)?;
+            next_argmax = Some(raw_argmax);
             let (next_tok, next_lp) = match (!greedy, next_logits) {
                 (true, Some(mut logits)) => sampler.sample_with_logprob(&mut logits, &recent),
-                _ => (next_argmax, None),
+                _ => (raw_argmax, None),
             };
             metrics.generated.push(next_tok);
             recent.push(next_tok);
@@ -794,7 +797,7 @@ pub(crate) fn run_standard_decode(
     }
     metrics.decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
     metrics.tok_s = crate::compute_decode_tok_s(metrics.generated.len(), metrics.decode_ms);
-    ops.on_finish(&req.prompt_ids, &metrics.generated);
+    ops.on_finish(&req.prompt_ids, &metrics.generated, next_argmax);
     Ok(())
 }
 
