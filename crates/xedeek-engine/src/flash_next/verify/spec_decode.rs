@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use crate::policy::{AdaptiveKConfig, AdaptiveKController, ChainLookupIndex, PromptLookupIndex};
 use xedeek_hf::dir_has_embedded_mtp;
+use xedeek_runtime::api::StopTokens;
 use xedeek_runtime::sampler::{DraftDist, SamplingParams, TokenSampler};
 
 use super::mtp_k::{DraftStepDecision, MtpAdaptiveKController, MtpDraftSession};
@@ -26,9 +27,9 @@ use crate::flash_next::verify::target_verify::{
 use crate::flash_next::verify::verify_ws::{VerifyWorkspace, GPU_VERIFY_TOPK};
 use crate::flash_next::verify::{draft_step_for_model, load_dflash2_for_model};
 use crate::spec_driver::{
-    clamp_spec_max_k, copy_recent_window, finish_dflash2_draft, initial_recent, is_eos_tok,
-    ms_since, new_sampler_from_params, prefill_tail_len, sample_or_argmax, verify_round,
-    RoundPolicy, RoundReport, SpecIndexes,
+    clamp_spec_max_k, copy_recent_window, finish_dflash2_draft, initial_recent, ms_since,
+    new_sampler_from_params, prefill_tail_len, sample_or_argmax, verify_round, RoundPolicy,
+    RoundReport, SpecIndexes,
 };
 use crate::EngineError;
 
@@ -181,32 +182,31 @@ impl SpeculativeDecoder {
     }
 
     /// Generates up to `max_new_tokens` tokens using lossless speculative decoding.
-    pub fn generate(
+    pub fn generate<'a>(
         &mut self,
         model: &mut LoadedModel,
         prompt_ids: &[i32],
         max_new_tokens: usize,
-        eos_id: i32,
+        stops: impl Into<StopTokens<'a>>,
         sampling: &SamplingParams,
     ) -> Result<(Vec<i32>, SpeculativeStats), EngineError> {
-        self.generate_stream(model, prompt_ids, max_new_tokens, eos_id, sampling, |_| {
-            true
-        })
+        self.generate_stream(model, prompt_ids, max_new_tokens, stops, sampling, |_| true)
     }
 
     /// Generates up to `max_new_tokens` tokens, invoking `on_batch` per emitted token batch (`false` cancels).
-    pub fn generate_stream<F>(
+    pub fn generate_stream<'a, F>(
         &mut self,
         model: &mut LoadedModel,
         prompt_ids: &[i32],
         max_new_tokens: usize,
-        eos_id: i32,
+        stops: impl Into<StopTokens<'a>>,
         sampling: &SamplingParams,
         mut on_batch: F,
     ) -> Result<(Vec<i32>, SpeculativeStats), EngineError>
     where
         F: FnMut(&[i32]) -> bool,
     {
+        let stops = stops.into();
         let mut stats = SpeculativeStats::default();
         if prompt_ids.is_empty() || max_new_tokens == 0 {
             return Ok((Vec::new(), stats));
@@ -251,7 +251,7 @@ impl SpeculativeDecoder {
         SpecIndexes::new(&mut self.lookup, &mut self.chain_lookup, &self.cfg)
             .begin(prompt_ids, &mut gen, cur);
         let ok = on_batch(&[cur]);
-        if !ok || is_eos_tok(eos_id, cur) {
+        if !ok || stops.contains(cur) {
             stats.cancelled = !ok;
             stats.total_emitted = 1;
             stats.k_choice_counts = *self.adaptive_ctrl.k_choice_counts();
@@ -262,7 +262,7 @@ impl SpeculativeDecoder {
             cur,
             prompt_ids.len(),
             max_new_tokens,
-            eos_id,
+            stops,
             sampling,
             smp.as_mut(),
             &mut gen,
@@ -280,7 +280,7 @@ impl SpeculativeDecoder {
         cur_tok: i32,
         prompt_len: usize,
         max_new_tokens: usize,
-        eos_id: i32,
+        stops: StopTokens<'_>,
         sampling: &SamplingParams,
         sampler: Option<&mut TokenSampler>,
         generated: &mut Vec<i32>,
@@ -297,7 +297,7 @@ impl SpeculativeDecoder {
             cur_tok,
             prompt_len,
             max_new_tokens,
-            eos_id,
+            stops,
             sampling,
             sampler,
             generated,
@@ -317,7 +317,7 @@ impl SpeculativeDecoder {
         mut cur_tok: i32,
         start_pos: usize,
         max_new_tokens: usize,
-        eos_id: i32,
+        stops: StopTokens<'_>,
         sampling: &SamplingParams,
         mut sampler: Option<&mut TokenSampler>,
         generated: &mut Vec<i32>,
@@ -421,7 +421,7 @@ impl SpeculativeDecoder {
                                     o0
                                 } else {
                                     let prev = batch[step];
-                                    if !mtp.is_valid_draft_token(prev) || is_eos_tok(eos_id, prev) {
+                                    if !mtp.is_valid_draft_token(prev) || stops.contains(prev) {
                                         break;
                                     }
                                     let ts0 = Instant::now();
@@ -570,7 +570,7 @@ impl SpeculativeDecoder {
                     recent,
                     generated,
                     max_new_tokens,
-                    eos_id,
+                    stops,
                     cur_tok,
                 );
                 let (acc, hit_eos) = (v.accepted, v.hit_eos);
@@ -663,7 +663,7 @@ impl SpeculativeDecoder {
                 idx.emit(generated, recent, !greedy, next);
                 cur_tok = next;
                 pos += 1;
-                (0, is_eos_tok(eos_id, next))
+                (0, stops.contains(next))
             };
 
             let emitted = generated.len() - gen0;

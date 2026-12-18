@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use serde_json::{json, Map, Value};
+use xedeek_runtime::api::StopTokens;
 use xedeek_runtime::telemetry::{cache_tier_name, compute_submit_gap_ms, round_metric};
 
 use crate::engine_trait::{GenMetrics, TokenLogprob};
@@ -10,7 +11,7 @@ use crate::engine_trait::{GenMetrics, TokenLogprob};
 /// Returns `true` if `token_id` matches either `eos_id` or any entry in `stop_token_ids`.
 #[must_use]
 pub fn is_eos_token_id(token_id: i32, eos_id: i32, stop_token_ids: &[i32]) -> bool {
-    (eos_id >= 0 && token_id == eos_id) || stop_token_ids.contains(&token_id)
+    StopTokens::new(eos_id, stop_token_ids).contains(token_id)
 }
 
 /// Filters out EOS/stop token entries from a batch of [`TokenLogprob`]s.

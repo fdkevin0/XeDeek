@@ -145,7 +145,7 @@ impl DenseLoaded {
             ..Default::default()
         };
         let batch_ok = on_batch(&[cur_tok]);
-        if !batch_ok || (req.eos_id >= 0 && cur_tok == req.eos_id) {
+        if !batch_ok || req.is_eos_token(cur_tok) {
             stats.cancelled = !batch_ok;
             return Ok(CustomSpecOutput {
                 generated,
@@ -193,7 +193,7 @@ impl DenseLoaded {
                     stats.cancelled = true;
                     break;
                 }
-                if req.eos_id >= 0 && tok == req.eos_id {
+                if req.is_eos_token(tok) {
                     break;
                 }
                 continue;
@@ -320,7 +320,7 @@ impl DenseLoaded {
                 &mut recent,
                 &mut generated,
                 max_gen,
-                req.eos_id,
+                req.stop_tokens(),
                 cur_tok,
             );
             cur_tok = v.cur_tok;

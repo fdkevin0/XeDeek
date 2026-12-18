@@ -62,11 +62,47 @@ pub struct GenerateRequest {
     pub multimodal_inputs: Vec<MultimodalEmbedding>,
 }
 
+/// Borrowed stop policy shared by ordinary decoding, speculative verification and serving.
+#[derive(Debug, Clone, Copy)]
+pub struct StopTokens<'a> {
+    primary: i32,
+    additional: &'a [i32],
+}
+
+impl<'a> StopTokens<'a> {
+    /// A negative primary ID disables only the primary stop.
+    #[must_use]
+    pub const fn new(primary: i32, additional: &'a [i32]) -> Self {
+        Self {
+            primary,
+            additional,
+        }
+    }
+
+    /// Whether generation must stop immediately after emitting this token.
+    #[must_use]
+    pub fn contains(self, token: i32) -> bool {
+        (self.primary >= 0 && token == self.primary) || self.additional.contains(&token)
+    }
+}
+
+impl From<i32> for StopTokens<'_> {
+    fn from(primary: i32) -> Self {
+        Self::new(primary, &[])
+    }
+}
+
 impl GenerateRequest {
+    /// All token IDs that terminate this generation.
+    #[must_use]
+    pub fn stop_tokens(&self) -> StopTokens<'_> {
+        StopTokens::new(self.eos_id, &self.stop_token_ids)
+    }
+
     /// Returns `true` if `token_id` matches either `eos_id` or any entry in `stop_token_ids`.
     #[must_use]
     pub fn is_eos_token(&self, token_id: i32) -> bool {
-        (self.eos_id >= 0 && token_id == self.eos_id) || self.stop_token_ids.contains(&token_id)
+        self.stop_tokens().contains(token_id)
     }
 
     /// Returns `true` if at least one EOS / stop token ID is active for this request.

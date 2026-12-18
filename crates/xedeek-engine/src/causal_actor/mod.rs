@@ -282,7 +282,7 @@ pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
             &mut recent,
             &mut generated,
             max_gen,
-            req.eos_id,
+            req.stop_tokens(),
             cur_tok,
         );
         cur_tok = v.cur_tok;

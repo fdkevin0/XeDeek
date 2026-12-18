@@ -597,7 +597,7 @@ impl ServingActorBackend for RunnerState {
                         &req.prompt_ids,
                         &req.cache_plan,
                         max_gen,
-                        req.eos_id,
+                        req.stop_tokens(),
                         &req.sampling,
                         |batch| {
                             send_stream_event(tx, TokenBatch::from_tokens(batch.to_vec()), cancel)
@@ -662,7 +662,7 @@ impl ServingActorBackend for RunnerState {
             &item.req.prompt_ids,
             &item.req.cache_plan,
             max_gen,
-            item.req.eos_id,
+            item.req.stop_tokens(),
             &item.req.sampling,
             |batch| {
                 send_stream_event(
@@ -723,7 +723,7 @@ impl ServingActorBackend for RunnerState {
                 r.cur_tok,
                 r.cur_pos,
                 r.max_gen,
-                r.req.eos_id,
+                r.req.stop_tokens(),
                 &r.req.sampling,
                 r.sampler.as_mut(),
                 &mut r.generated,

@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 
-use xedeek_runtime::api::PromptCachePlan;
+use xedeek_runtime::api::{PromptCachePlan, StopTokens};
 use xedeek_runtime::sampler::SamplingParams;
 
 use super::{build_checkpoints, CacheLookupOutcome, PrefixCacheManager};
@@ -17,8 +17,8 @@ use crate::flash_next::spec_decode::{
 };
 use crate::flash_next::verify::{prefill_prompt_with_aux, prefill_prompt_with_mtp};
 use crate::spec_driver::{
-    initial_recent, is_eos_tok, ms_since, new_sampler_from_params, prefill_tail_len,
-    sample_or_argmax, SpecIndexes,
+    initial_recent, ms_since, new_sampler_from_params, prefill_tail_len, sample_or_argmax,
+    SpecIndexes,
 };
 use crate::EngineError;
 
@@ -99,7 +99,7 @@ pub(crate) fn run_speculative_with_cache<F>(
     prompt_ids: &[i32],
     cache_plan: &PromptCachePlan,
     max_new_tokens: usize,
-    eos_id: i32,
+    stops: StopTokens<'_>,
     sampling: &SamplingParams,
     on_batch: F,
 ) -> Result<SpecRunOutput, EngineError>
@@ -113,7 +113,7 @@ where
         prompt_ids,
         cache_plan,
         max_new_tokens,
-        eos_id,
+        stops,
         sampling,
         on_batch,
         || false,
@@ -132,7 +132,7 @@ pub(crate) fn run_speculative_with_cache_interruptible<F, Y>(
     prompt_ids: &[i32],
     cache_plan: &PromptCachePlan,
     max_new_tokens: usize,
-    eos_id: i32,
+    stops: StopTokens<'_>,
     sampling: &SamplingParams,
     mut on_batch: F,
     mut should_yield: Y,
@@ -284,7 +284,7 @@ where
     );
     let batch_ok = on_batch(&[cur_tok]);
     model.step_tracker.mark_first_token();
-    if !batch_ok || is_eos_tok(eos_id, cur_tok) {
+    if !batch_ok || stops.contains(cur_tok) {
         let next_argmax = tail_save.as_ref().map_or(cur_tok, |(argmax, _)| *argmax);
         if !is_multimodal {
             if let Some((argmax_tok, aux_tail)) = tail_save {
@@ -335,7 +335,7 @@ where
         cur_tok,
         prompt_ids.len(),
         max_new_tokens,
-        eos_id,
+        stops,
         sampling,
         sampler.as_mut(),
         &mut generated,
