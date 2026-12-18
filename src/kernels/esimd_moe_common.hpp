@@ -2159,6 +2159,13 @@ XEDEEK_ESIMD_INLINE void w4a16_dpas8_tile_kloop(const sycl::half* x, const uint3
   }
 }
 
+[[nodiscard]] constexpr int moe_xmx_k_merge(int group_stride) noexcept {
+  if (group_stride > 32) return 1;
+  if (group_stride > 16) return 2;
+  if (group_stride > 8) return 4;
+  return 8;
+}
+
 #undef XEDEEK_ESIMD_INLINE
 
 }  // namespace xedeek::kernels::moe_detail
@@ -2228,10 +2235,7 @@ XEDEEK_ESIMD_INLINE void w4a16_dpas8_tile_kloop(const sycl::half* x, const uint3
     const int num_tiles = inter / kTileN;                                                          \
     const int wgs_per_bundle = (num_tiles + kWgTiles - 1) / kWgTiles;                              \
     const int m_chunks = (group_stride > 64) ? ((group_stride + 63) / 64) : 1;                     \
-    const int k_merge = (group_stride > 32)   ? 1                                                  \
-                        : (group_stride > 16) ? 2                                                  \
-                        : (group_stride > 8)  ? 4                                                  \
-                                              : 8;                                                 \
+    const int k_merge = moe_xmx_k_merge(group_stride);                                             \
     const int num_wgs = num_groups * m_chunks * wgs_per_bundle;                                    \
     const int num_k_groups = hidden / kGroup;                                                      \
     const size_t expert_qw_stride = TRAIT::qweight_u32_count(2 * inter, hidden);                   \
