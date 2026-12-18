@@ -298,17 +298,25 @@ impl<Ctrl: Send + 'static> ServingActor<Ctrl> {
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         let guard = self.acquire_in_flight();
+        // Only the producer can cancel this child independently of the caller.
+        let stream = cancel.child_token();
         self.send_cmd(ActorCmd::Generate {
             req: Box::new(req),
             tx,
-            cancel,
+            cancel: stream.clone(),
             reply: reply_tx,
             guard,
         })
         .map_err(|e| InferenceError::Execution(e.to_string()))?;
-        reply_rx
+        let metrics = reply_rx
             .await
-            .map_err(|_| InferenceError::Execution("xedeek-gpu worker exited".into()))?
+            .map_err(|_| InferenceError::Execution("xedeek-gpu worker exited".into()))??;
+        if stream.is_cancelled() && !cancel.is_cancelled() {
+            return Err(InferenceError::Execution(
+                "token stream capacity exceeded".into(),
+            ));
+        }
+        Ok(metrics)
     }
 }
 
@@ -1434,6 +1442,40 @@ mod tests {
             ops,
             vec!["reset_state", "prefill", "decode_one", "enter_idle", "drop"]
         );
+    }
+
+    #[test]
+    fn saturated_stream_does_not_block_or_cancel_a_sibling_request() {
+        let max_batch = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std_mpsc::sync_channel(1);
+        let mut target = MockTarget::simple();
+        target.max_batch = 2;
+        target.gate = Some((entered_tx, release_rx));
+        target.max_batch_observed = Some(Arc::clone(&max_batch));
+        let engine = ManagedCausalEngine::new(target);
+        let parent = CancellationToken::new();
+        let (slow_tx, mut slow_rx) = mpsc::channel(2);
+        let (fast_tx, _fast_rx) = mpsc::channel(3);
+        let (slow, fast, ()) = test_rt().block_on(async {
+            let first = engine.generate(test_req(vec![2], 4, -1), slow_tx, parent.clone());
+            let second = async {
+                entered_rx.recv().unwrap();
+                engine
+                    .generate(test_req(vec![6], 3, -1), fast_tx, parent.clone())
+                    .await
+            };
+            tokio::join!(biased; first, second, async { release_tx.send(()).unwrap() })
+        });
+        assert_eq!(max_batch.load(Ordering::Acquire), 2);
+        assert!(slow
+            .unwrap_err()
+            .to_string()
+            .contains("token stream capacity exceeded"));
+        assert_eq!(slow_rx.try_recv().unwrap().tokens, [3]);
+        assert_eq!(slow_rx.try_recv().unwrap().tokens, [4]);
+        assert_eq!(fast.unwrap().generated, [7, 8, 9]);
+        assert!(!parent.is_cancelled());
     }
 
     #[test]

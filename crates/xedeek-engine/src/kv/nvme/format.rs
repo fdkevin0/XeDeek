@@ -131,6 +131,9 @@ impl std::str::FromStr for PrefixHash {
 /// Metadata record persisted in `index.bin` (v5) for a content-addressed prefix checkpoint.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiskCheckpointMeta {
+    /// Process-local write identity for pending lookups. Assigned by `store_async` and
+    /// omitted from `index.bin`, where the block hashes already identify the payload.
+    pub write_id: u64,
     /// Content-addressed 128-bit prefix hash (`None` before `store_async` computes it).
     pub hash: Option<PrefixHash>,
     /// Model fingerprint invalidating stale caches when model weights change.

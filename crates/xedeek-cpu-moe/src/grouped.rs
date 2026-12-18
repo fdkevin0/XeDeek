@@ -1,7 +1,7 @@
 //! Grouped (`M=1..8` batch and arbitrary-`M` prefill) execution helpers.
 
 use std::hint::spin_loop;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::error::CpuMoeError;
 use crate::kernel_skeleton::{run_dn_batch, run_gu_batch_slices};
@@ -14,6 +14,37 @@ use crate::spin_pool::SpinPool;
 use crate::types::{
     CpuExpertBatchGroup, CpuExpertPrefillGroup, CpuExpertView, CpuMoeIsa, MoeWeightFormat,
 };
+
+/// A failed producer must release the other workers without publishing unfinished tiles.
+struct ExpertBarrier<'a> {
+    aborted: &'a AtomicBool,
+}
+
+impl ExpertBarrier<'_> {
+    fn run(pool: &mut SpinPool, worker: impl Fn(usize, &ExpertBarrier<'_>) + Sync) {
+        let aborted = AtomicBool::new(false);
+        pool.run(|tid, _| worker(tid, &ExpertBarrier { aborted: &aborted }));
+    }
+
+    fn wait(&self, remaining: &AtomicUsize) -> bool {
+        while remaining.load(Ordering::Acquire) != 0 {
+            if self.aborted.load(Ordering::Relaxed) {
+                return false;
+            }
+            spin_loop();
+        }
+        true
+    }
+}
+
+impl Drop for ExpertBarrier<'_> {
+    fn drop(&mut self) {
+        // SpinPool only rethrows the panic once all workers have returned.
+        if std::thread::panicking() {
+            self.aborted.store(true, Ordering::Relaxed);
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum GroupList<'a> {
@@ -284,13 +315,12 @@ pub(crate) fn eval_grouped_core(
     //   of `mid_f32`/`mid_bias`, decrementing `expert_rem[ag]` with `Release` on each task.
     // - Pass 2 immediately begins column-tile-disjoint `down_proj` + FP32/FP16 store as each
     //   expert's `expert_rem[ag]` reaches 0, overlapping Pass 1 tail with Pass 2 head without a
-    //   second `SpinPool::run` barrier. Deadlock-free because every thread completes all its
-    //   Pass 1 tasks unconditionally before polling `expert_rem`.
+    //   second `SpinPool::run` barrier.
     let mid_p = SyncMutPtr::new(mid_f32.as_mut_ptr());
     let midb_p = SyncMutPtr::new(mid_bias.as_mut_ptr());
     let tls_p = SyncMutPtr::new(tls_y_tile.as_mut_ptr());
     let y16_p = SyncMutPtr::new(y_out_f16.as_mut_ptr());
-    pool.run(|tid, _| {
+    ExpertBarrier::run(pool, |tid, barrier| {
         let (mut x_ptrs, mut xb_ptrs) = ([&[][..]; 8], [&[][..]; 8]);
         let (start, end) = (gu_lpt_offsets[tid], gu_lpt_offsets[tid + 1]);
         for &task in &gu_lpt_tasks[start..end] {
@@ -432,8 +462,8 @@ pub(crate) fn eval_grouped_core(
 
         // Deterministic Pass 2 in `active_groups` order (bit-identical between `1T` and `NT`).
         for (ag, rem) in expert_rem.iter().enumerate() {
-            while rem.0.load(Ordering::Acquire) != 0 {
-                spin_loop();
+            if !barrier.wait(&rem.0) {
+                return;
             }
             run_down_for_ag(ag);
         }
@@ -464,9 +494,32 @@ pub(crate) fn tile_range_for_tid(dn_tiles: usize, nt: usize, tid: usize) -> (usi
 
 #[cfg(test)]
 mod tests {
+    use super::{AtomicUsize, ExpertBarrier, Ordering, SpinPool};
     use crate::engine::CpuMoeEngine;
     use crate::types::{CpuExpertBatchGroup, CpuExpertView, CpuMoeIsa, MoeWeightFormat};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     use xedeek_core::quant::f32_to_f16_bits;
+
+    #[test]
+    fn producer_panic_aborts_waiter_without_publishing_partial_tiles() {
+        let topology = crate::CpuTopology {
+            physical_cores: 2,
+            l3_domain_sizes: vec![2],
+            cpu_order: Vec::new(),
+        };
+        let mut pool = SpinPool::with_topology(2, &topology);
+        let remaining = AtomicUsize::new(1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let failure = catch_unwind(AssertUnwindSafe(|| {
+            ExpertBarrier::run(&mut pool, |tid, barrier| {
+                assert_eq!(tid, 0, "worker failed during gate/up");
+                tx.send(barrier.wait(&remaining)).unwrap();
+            });
+        }));
+        assert!(failure.is_err());
+        assert!(!rx.try_recv().unwrap());
+        assert_eq!(remaining.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn grouped_sub_split_deferred_mid_bias_is_bit_identical_between_1t_and_6t_avx2() {

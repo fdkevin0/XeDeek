@@ -138,10 +138,11 @@ async fn lifecycle_state_machine_switch_unload_and_cache_reset() {
     let session_b = daemon.active_session().expect("session B active");
     assert_eq!(session_b.generation, 2);
     assert_eq!(session_b.record_prompt_lcp(&[10, 20, 30], 0).best_lcp, 0);
-    drop(session_b);
 
     let snap3 = daemon.lifecycle().unload(false).await.unwrap();
     assert_eq!(snap3.state, DaemonStateKind::Unloaded);
+    assert!(session_b.is_cancelled());
+    assert!(session_b.try_acquire_all_slots().is_none());
     assert!(snap3.active_model.is_none() && daemon.active_session().is_none());
     assert_eq!(ctrl_b.shutdown_calls.load(Ordering::Relaxed), 1);
 
