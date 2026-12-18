@@ -520,6 +520,10 @@ impl NvmePrefixStore {
             self.shared.stats.dropped_writes.add(1);
             return;
         }
+        // Two writes can have identical metadata but different payloads. Keep the
+        // identity unique across store reopenings while a caller still holds a lookup.
+        static NEXT_WRITE_ID: AtomicU64 = AtomicU64::new(1);
+        meta.write_id = NEXT_WRITE_ID.fetch_add(1, Ordering::Relaxed);
         q.pending_bytes = q.pending_bytes.saturating_add(queued_bytes);
         q.queue.push_back(WriteJob {
             meta,
@@ -646,7 +650,7 @@ impl NvmePrefixStore {
 
     /// Concurrently reads and verifies all `.blk` blocks of `meta` into `dst_state` and `dst_aux`,
     /// serving pending in-flight writes directly for linearizable read-your-writes consistency.
-    /// Eviction between lookup and disk admission is a cache miss (`NotFound`).
+    /// Eviction or loss of a pending write before admission is a cache miss (`NotFound`).
     pub fn load_blob(
         &self,
         meta: &DiskCheckpointMeta,
@@ -703,14 +707,21 @@ impl NvmePrefixStore {
             return Ok(());
         }
 
-        // If `meta` came from the pending write queue before the writer committed its
-        // content-addressed `block_hashes`, refresh from the index now that the write finished.
-        let refreshed = meta
-            .block_hashes
-            .is_empty()
-            .then(|| lock(&self.shared.index_mutex).get(hash).cloned())
-            .flatten();
-        let meta = refreshed.as_ref().unwrap_or(meta);
+        // A queued write can commit, fail or be superseded between lookup and load.
+        // Only its own committed blocks can be paired with the caller's next token.
+        let committed;
+        let meta = if meta.block_hashes.is_empty() {
+            committed = lock(&self.shared.index_mutex)
+                .get(hash)
+                .filter(|entry| entry.write_id == meta.write_id)
+                .cloned()
+                .ok_or_else(|| {
+                    std::io::Error::new(ErrorKind::NotFound, "NVMe write no longer available")
+                })?;
+            &committed
+        } else {
+            meta
+        };
 
         let (file_state, aux_b, lens) = meta.validated_block_lens()?;
         let sz_err = KvError::NvmeSizeMismatch;
@@ -1149,6 +1160,53 @@ mod tests {
         let index = dir.join("index.bin");
         fs::remove_dir(&index).unwrap();
         fs::rename(dir.join("previous.bin"), index).unwrap();
+    }
+
+    #[test]
+    fn pending_lookup_never_reads_another_write_for_the_same_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = open(tmp.path(), u64::MAX);
+        let writer = lock(&store.shared.publication);
+        enqueue(&store, 10);
+        let first = lookup(&store);
+        enqueue(&store, 20);
+        let second = lookup(&store);
+        assert_eq!(read(&store, &first), (10, 10));
+        assert_eq!(read(&store, &second), (20, 20));
+        drop(writer);
+        store.flush();
+        assert_eq!(read(&store, &second), (20, 20));
+        assert!(matches!(
+            store.load_blob(&first, &mut [0; 2], 2, None),
+            Err(KvError::Io(err)) if err.kind() == ErrorKind::NotFound
+        ));
+    }
+
+    #[test]
+    fn dropped_overwrite_cannot_pair_new_token_with_previous_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = open(tmp.path(), u64::MAX);
+        enqueue(&store, 10);
+        store.flush();
+        block_publication(tmp.path());
+        enqueue(&store, 20);
+        store.flush();
+
+        let writer = lock(&store.shared.publication);
+        let mut meta = DiskCheckpointMeta::new("fp", vec![1], 2);
+        meta.has_next_token = true;
+        meta.next_token = 123;
+        store.store_async(meta, Some(Arc::new(30u16.to_le_bytes().to_vec())), 2, None);
+        let pending = lookup(&store);
+        assert_eq!(pending.next_token, 123);
+        drop(writer);
+        store.flush();
+
+        assert!(matches!(
+            store.load_blob(&pending, &mut [0; 2], 2, None),
+            Err(KvError::Io(err)) if err.kind() == ErrorKind::NotFound
+        ));
+        assert_eq!(read(&store, &lookup(&store)), (20, 20));
     }
 
     #[test]
