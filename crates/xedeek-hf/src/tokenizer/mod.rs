@@ -29,6 +29,7 @@ pub mod chat_stream_parser;
 pub mod chat_template;
 pub mod openai_messages;
 mod stream_parsers;
+mod tekken;
 mod tool_call_parser;
 
 pub use bpe::{

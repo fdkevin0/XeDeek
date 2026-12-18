@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use xedeek_core::quant::w4a16::W4A16G128Spec;
-use xedeek_core::{AttnGateType, ModelConfig, ModelFamily, TensorDType};
+use xedeek_core::{
+    AttnGateType, ModelConfig, ModelFamily, NemoChonkBlock, NemoChonkConfig, NemoChonkFfnKind,
+    NemoChonkMixerKind, TensorDType, NEMOCHONK_MAX_BLOCKS,
+};
 
 pub use crate::manifest::{
     compute_hf_dir_fingerprint, parse_fp8_block_size, HfDirManifest, HfDraftFamily,
@@ -36,9 +39,21 @@ pub use draft_parse::{
     load_qwen4_mtp_manifest_and_vocab, parse_qwen4_mtp_config, Qwen4MtpManifest,
 };
 
-/// Auto-detects the XeDeek [`ModelFamily`] from a HuggingFace `config.json` value.
+/// Auto-detects the XeDeek [`ModelFamily`] from a HuggingFace `config.json` or Mistral `params.json` value.
 pub fn detect_model_family(hf_cfg: &Value) -> Result<ModelFamily, HfError> {
+    if is_nemochonk_params(hf_cfg) {
+        return Ok(ModelFamily::NemoChonk);
+    }
     detect_model_family_raw(&parse_raw_hf_config(hf_cfg)?)
+}
+
+fn is_nemochonk_params(cfg: &Value) -> bool {
+    cfg.get("hybrid_layer_pattern")
+        .and_then(Value::as_str)
+        .is_some()
+        && cfg.get("gdp").is_some()
+        && cfg.get("dsa").is_some()
+        && cfg.get("moe").is_some()
 }
 
 fn detect_model_family_raw(raw: &RawHfConfig) -> Result<ModelFamily, HfError> {
@@ -182,6 +197,9 @@ fn has_proj_tensor(loader: &SafetensorsLoader, prefix: &str) -> bool {
 }
 
 fn loader_has_embedded_mtp(loader: &SafetensorsLoader) -> bool {
+    if loader.has("mtp_layers.0.gate.weight") {
+        return true;
+    }
     let core_ok = EXPECTED_MTP_TENSORS
         .iter()
         .filter(|&&n| {
@@ -234,6 +252,7 @@ pub fn resolve_tokenizer_path(model_dir: &Path, override_path: Option<&Path>) ->
     }
     [
         model_dir.join("tokenizer.json"),
+        model_dir.join("tekken.json"),
         model_dir.join("tokenizer-compat").join("tokenizer.json"),
     ]
     .into_iter()
@@ -254,19 +273,28 @@ pub fn estimate_draft_vram_reserve_bytes(target_dir: &Path, draft_dir: Option<&P
 /// Inspects a local HuggingFace target model directory (`< 5 ms`, zero weight payload reads).
 pub fn inspect_hf_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
     let hf_cfg = read_config_json(hf_dir)?;
-    let raw = parse_raw_hf_config(&hf_cfg)?;
-    let family = detect_model_family_raw(&raw)?;
+    let is_nc = is_nemochonk_params(&hf_cfg);
+    let raw = if is_nc {
+        RawHfConfig::default()
+    } else {
+        parse_raw_hf_config(&hf_cfg)?
+    };
+    let family = if is_nc {
+        ModelFamily::NemoChonk
+    } else {
+        detect_model_family_raw(&raw)?
+    };
     let prequant = detect_prequant_format(&hf_cfg)?;
     let loader = SafetensorsLoader::open(hf_dir)?;
     let fingerprint = compute_hf_dir_fingerprint(hf_dir)?;
     let total_safetensors_bytes = sum_safetensors_bytes(hf_dir);
     let fp8_block_size = raw_fp8_block_size(&raw);
 
-    let has_vision = loader
-        .tensor_names()
-        .iter()
-        .any(|k| k.starts_with(VISUAL_PREFIX) || k.starts_with("visual."));
-    let has_embedded_mtp = loader_has_embedded_mtp(&loader);
+    let has_vision = loader.tensor_names().iter().any(|k| {
+        k.starts_with(VISUAL_PREFIX) || k.starts_with("visual.") || k.starts_with("vision_encoder.")
+    });
+    let has_nemochonk_mtp = is_nc && loader.has("mtp_layers.0.gate.weight");
+    let has_embedded_mtp = loader_has_embedded_mtp(&loader) || has_nemochonk_mtp;
     let has_dspark_mtp = dir_has_dspark_mtp(hf_dir);
 
     let parsed = match family {
@@ -276,6 +304,7 @@ pub fn inspect_hf_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
         ModelFamily::InklingLoopedMoe => parse_inkling_manifest(&raw, &loader)?,
         ModelFamily::GptOssMoe => parse_gpt_oss_manifest(&raw, &loader)?,
         ModelFamily::MlaMoe => parse_mla_moe_manifest(&raw, &hf_cfg, &loader)?,
+        ModelFamily::NemoChonk => parse_nemochonk_manifest(&hf_cfg, &loader)?,
         ModelFamily::Qwen3Dense | ModelFamily::Eagle3Draft => {
             parse_qwen3_dense_manifest(&raw, &loader)?
         }
@@ -283,6 +312,8 @@ pub fn inspect_hf_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
 
     let draft_family = if has_dspark_mtp {
         Some(HfDraftFamily::DsparkMtp)
+    } else if has_nemochonk_mtp {
+        Some(HfDraftFamily::NemoChonkMtp)
     } else if has_embedded_mtp {
         Some(HfDraftFamily::Qwen4Mtp)
     } else {
@@ -291,6 +322,7 @@ pub fn inspect_hf_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
     let draft_reserve_bytes = match draft_family {
         Some(HfDraftFamily::Qwen4Mtp) => estimate_qwen4_mtp_vram(&parsed.config),
         Some(HfDraftFamily::DsparkMtp) => 384 * 1024 * 1024,
+        Some(HfDraftFamily::NemoChonkMtp) => 128 * 1024 * 1024,
         _ => 0,
     };
 
@@ -349,6 +381,17 @@ pub fn inspect_hf_draft_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
         }
         HfDraftFamily::DFlash2 => inspect_dflash2_dir(hf_dir),
         HfDraftFamily::Eagle3 => inspect_eagle3_dir(hf_dir),
+        HfDraftFamily::NemoChonkMtp => {
+            let m = inspect_hf_dir(hf_dir)?;
+            HfDirManifest::draft_base(
+                hf_dir,
+                &m.config,
+                ModelFamily::NemoChonk,
+                HfDraftFamily::NemoChonkMtp,
+                "mtp_layers.".to_owned(),
+                128 * 1024 * 1024,
+            )
+        }
     }
 }
 
@@ -390,6 +433,7 @@ fn parse_core_config(tcfg: &RawHfConfig, family: ModelFamily) -> Result<ModelCon
         ModelFamily::InklingLoopedMoe => (1_048_576, 1e-6, 1_000_000.0, false, false),
         ModelFamily::GptOssMoe => (131_072, 1e-5, 150_000.0, false, false),
         ModelFamily::MlaMoe => (131_072, 1e-5, 1_000_000.0, false, true),
+        ModelFamily::NemoChonk => (1_048_576, 1e-5, 10_000.0, false, false),
         ModelFamily::HybridMoe | ModelFamily::Qwen3Dense | ModelFamily::Eagle3Draft => {
             (40_960, 1e-6, 1_000_000.0, false, false)
         }
@@ -1035,5 +1079,197 @@ fn parse_mla_moe_manifest(
     out.moe_quant = moe_quant;
     out.gu_dtype = moe_quant.gate_up_dtype();
     out.dn_dtype = moe_quant.down_dtype();
+    Ok(out)
+}
+
+fn json_u32(obj: &Value, key: &str) -> Result<u32, HfError> {
+    obj.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| HfError::InvalidInput(format!("params.json missing u32 field '{key}'")))
+}
+
+fn json_f32(obj: &Value, key: &str, default: f32) -> f32 {
+    obj.get(key)
+        .and_then(Value::as_f64)
+        .map_or(default, |v| v as f32)
+}
+
+/// Parses a Mistral 5 Megatron `hybrid_layer_pattern` (e.g. `"M-M-M*EM..."`) into fused blocks.
+///
+/// # Errors
+///
+/// Returns [`HfError::InvalidInput`] on empty/unknown symbols, consecutive FFNs, or overflow.
+pub fn parse_nemochonk_hybrid_pattern(
+    pattern: &str,
+    shortcut_moe_fused: bool,
+) -> Result<(u32, u32, [NemoChonkBlock; NEMOCHONK_MAX_BLOCKS]), HfError> {
+    let bytes = pattern.as_bytes();
+    if bytes.is_empty() || u8::try_from(bytes.len()).is_err() {
+        return Err(HfError::InvalidInput(
+            "Invalid NemoChonk hybrid_layer_pattern length".into(),
+        ));
+    }
+    let mut blocks = NemoChonkConfig::DEFAULT.blocks;
+    let mut num_blocks = 0usize;
+    for (sub_idx, &ch) in bytes.iter().enumerate() {
+        let sub = sub_idx as u8;
+        match ch {
+            b'M' | b'*' => {
+                if num_blocks >= NEMOCHONK_MAX_BLOCKS {
+                    return Err(HfError::InvalidInput(
+                        "NemoChonk block count exceeds NEMOCHONK_MAX_BLOCKS".into(),
+                    ));
+                }
+                blocks[num_blocks] = NemoChonkBlock {
+                    mixer: if ch == b'M' {
+                        NemoChonkMixerKind::Gdp
+                    } else {
+                        NemoChonkMixerKind::Dsa
+                    },
+                    ffn: NemoChonkFfnKind::None,
+                    mixer_sublayer: sub,
+                    ffn_sublayer: sub,
+                };
+                num_blocks += 1;
+            }
+            b'-' | b'E' => {
+                if num_blocks == 0 || !matches!(blocks[num_blocks - 1].ffn, NemoChonkFfnKind::None)
+                {
+                    return Err(HfError::InvalidInput(
+                        "NemoChonk FFN symbol must immediately follow a mixer".into(),
+                    ));
+                }
+                let blk = &mut blocks[num_blocks - 1];
+                blk.ffn = if ch == b'-' {
+                    NemoChonkFfnKind::Dense
+                } else {
+                    NemoChonkFfnKind::Moe
+                };
+                blk.ffn_sublayer = if ch == b'E' && shortcut_moe_fused {
+                    blk.mixer_sublayer
+                } else {
+                    sub
+                };
+            }
+            _ => {
+                return Err(HfError::InvalidInput(
+                    "Unknown symbol in NemoChonk hybrid_layer_pattern".into(),
+                ));
+            }
+        }
+    }
+    Ok((num_blocks as u32, bytes.len() as u32, blocks))
+}
+
+fn parse_nemochonk_manifest(
+    params: &Value,
+    loader: &SafetensorsLoader,
+) -> Result<ParsedFamily, HfError> {
+    let pattern = params
+        .get("hybrid_layer_pattern")
+        .and_then(Value::as_str)
+        .ok_or_else(|| HfError::InvalidInput("params.json missing hybrid_layer_pattern".into()))?;
+    let moe = params
+        .get("moe")
+        .ok_or_else(|| HfError::InvalidInput("params.json missing moe".into()))?;
+    let gdp = params
+        .get("gdp")
+        .ok_or_else(|| HfError::InvalidInput("params.json missing gdp".into()))?;
+    let dsa = params
+        .get("dsa")
+        .ok_or_else(|| HfError::InvalidInput("params.json missing dsa".into()))?;
+    let wr = params
+        .get("residual")
+        .and_then(|r| r.get("wide_residual"))
+        .ok_or_else(|| {
+            HfError::InvalidInput("params.json missing residual.wide_residual".into())
+        })?;
+
+    let shortcut_fused = moe
+        .get("shortcut_moe_pos1")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let (num_blocks, num_sublayers, blocks) =
+        parse_nemochonk_hybrid_pattern(pattern, shortcut_fused)?;
+
+    let dim = json_u32(params, "dim")?;
+    let vocab_size = json_u32(params, "vocab_size")?;
+    let expert_inter = json_u32(moe, "expert_hidden_dim")?;
+    let n_shared = moe
+        .get("num_shared_experts")
+        .and_then(Value::as_u64)
+        .unwrap_or(1) as u32;
+    let router_bias_space = moe
+        .get("router_bias_space")
+        .and_then(Value::as_str)
+        .unwrap_or("score");
+    let mtp_depth = params
+        .get("mtp")
+        .and_then(|m| m.get("depth"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+
+    let nc = NemoChonkConfig {
+        num_blocks,
+        num_sublayers,
+        blocks,
+        num_residual_streams: json_u32(wr, "num_residuals")?,
+        wide_residual_max_forget: wr
+            .get("retention")
+            .map_or(0.1, |r| json_f32(r, "max_forget", 0.1)),
+        gdp_num_heads: json_u32(gdp, "n_qk_heads")?,
+        gdp_qk_head_dim: json_u32(gdp, "qk_head_dim")?,
+        gdp_v_head_dim: json_u32(gdp, "v_head_dim")?,
+        gdp_num_householder: json_u32(gdp, "num_householder")?,
+        gdp_conv_k: json_u32(gdp, "conv_kernel_size")?,
+        dsa_topk: json_u32(dsa, "topk")?,
+        dsa_idx_heads: json_u32(dsa, "n_heads")?,
+        dsa_idx_head_dim: json_u32(dsa, "head_dim")?,
+        dsa_idx_norm_eps: json_f32(dsa, "norm_eps", 1e-6),
+        moe_latent_dim: json_u32(moe, "expert_latent_dim")?,
+        relu2_clamp_scale: json_f32(params, "squared_relu_tanh_clamp_scale", 16.0),
+        router_bias_on_logits: router_bias_space == "logit",
+        mtp_depth,
+    };
+
+    let cfg = ModelConfig {
+        family: ModelFamily::NemoChonk,
+        num_hidden_layers: num_blocks,
+        hidden_size: dim,
+        intermediate_size: json_u32(params, "hidden_dim")?,
+        num_attention_heads: json_u32(params, "n_heads")?,
+        num_key_value_heads: json_u32(params, "n_kv_heads")?,
+        head_dim: json_u32(params, "head_dim")?,
+        vocab_size,
+        active_lm_head_vocab: vocab_size,
+        max_position_embeddings: params
+            .get("max_position_embeddings")
+            .and_then(Value::as_u64)
+            .unwrap_or(1_048_576) as u32,
+        rms_norm_eps: json_f32(params, "norm_eps", 1e-5),
+        rope_theta: json_f32(params, "rope_theta", 10_000.0),
+        tie_word_embeddings: params
+            .get("tied_embeddings")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        has_qk_norm: false,
+        num_experts: json_u32(moe, "num_experts")?,
+        num_experts_per_tok: json_u32(moe, "num_experts_per_tok")?,
+        moe_intermediate_size: expert_inter,
+        norm_topk_prob: true,
+        decoder_sparse_step: 1,
+        num_shared_experts: n_shared,
+        shared_inter: expert_inter.saturating_mul(n_shared.max(1)),
+        route_scale: json_f32(moe, "routed_scale", 1.0),
+        router_use_sigmoid: true,
+        nemochonk: nc,
+        ..ModelConfig::default()
+    };
+    cfg.validate()?;
+
+    let mut out = ParsedFamily::basic(&cfg, "layers.".to_owned(), TensorDType::Q8_0);
+    (out.gu_dtype, out.dn_dtype) = (TensorDType::Mxfp4G32, TensorDType::Mxfp4G32);
+    let _ = loader;
     Ok(out)
 }
