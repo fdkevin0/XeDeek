@@ -11,9 +11,10 @@ description = "Pure safe-Rust streaming HuggingFace Safetensors loader, lossless
 default = []
 hub = ["dep:rustls", "dep:rustls-native-certs", "dep:ureq"]
 vision = ["dep:image"]
-tokenizer = ["dep:tokenizers", "serde_json/preserve_order"]
+tokenizer = ["dep:base64", "dep:tokenizers", "serde_json/preserve_order"]
 
 [dependencies]
+base64 = { workspace = true, optional = true }
 bytemuck.workspace = true
 half.workspace = true
 image = { version = "0.25", default-features = false, features = [

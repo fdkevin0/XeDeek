@@ -46,6 +46,56 @@ fn load_u8_checked(
     Ok(raw)
 }
 
+/// Packed `MXFP4_G32` non-gated MoE expert weights (`w1` up + `w2` down) for one Mistral 5 (`NemoChonk`) layer.
+#[derive(Debug, Clone)]
+pub struct PackedNemoChonkMxfp4Experts {
+    /// Concatenated tiled `w1` (`[inter, latent]`) `u32` weights across all `num_experts`.
+    pub w1_qw: Vec<u32>,
+    /// Concatenated tiled `w1` (`[inter, latent / 32]`) `UE8M0` `u8` scales across all `num_experts`.
+    pub w1_sc: Vec<u8>,
+    /// Concatenated tiled `w2` (`[latent, inter]`) `u32` weights across all `num_experts`.
+    pub w2_qw: Vec<u32>,
+    /// Concatenated tiled `w2` (`[latent, inter / 32]`) `UE8M0` `u8` scales across all `num_experts`.
+    pub w2_sc: Vec<u8>,
+}
+
+/// Loads and losslessly tiles all `num_experts` native `MXFP4_G32` experts for one Mistral 5
+/// (`NemoChonk`) layer (`{layer_prefix}.experts.{e}.{w1,w2}.{weight,weight_scale}`).
+pub fn load_nemochonk_mxfp4_experts_layer(
+    loader: &SafetensorsLoader,
+    layer_prefix: &str,
+    num_experts: usize,
+    inter: usize,
+    latent: usize,
+) -> Result<PackedNemoChonkMxfp4Experts, HfError> {
+    let w1_groups = latent / Mxfp4G32Spec::GROUP_SIZE;
+    let w2_groups = inter / Mxfp4G32Spec::GROUP_SIZE;
+    let w1_parts = par_collect_experts(num_experts, |e| {
+        let base = format!("{layer_prefix}.experts.{e}.w1");
+        let raw_w = load_u8_checked(loader, &format!("{base}.weight"), &[inter, latent / 2])?;
+        let raw_s = load_u8_checked(loader, &format!("{base}.weight_scale"), &[inter, w1_groups])?;
+        Ok(pack_mxfp4_from_hf_blocks(&raw_w, &raw_s, inter, latent)?)
+    })?;
+    let w2_parts = par_collect_experts(num_experts, |e| {
+        let base = format!("{layer_prefix}.experts.{e}.w2");
+        let raw_w = load_u8_checked(loader, &format!("{base}.weight"), &[latent, inter / 2])?;
+        let raw_s = load_u8_checked(
+            loader,
+            &format!("{base}.weight_scale"),
+            &[latent, w2_groups],
+        )?;
+        Ok(pack_mxfp4_from_hf_blocks(&raw_w, &raw_s, latent, inter)?)
+    })?;
+    let (w1_qw, w1_sc) = concat_u32_and(w1_parts);
+    let (w2_qw, w2_sc) = concat_u32_and(w2_parts);
+    Ok(PackedNemoChonkMxfp4Experts {
+        w1_qw,
+        w1_sc,
+        w2_qw,
+        w2_sc,
+    })
+}
+
 /// Loads and losslessly tiles all `num_experts` `MXFP4_G32` experts for one `gpt-oss` layer.
 pub fn load_mxfp4_experts_layer(
     loader: &SafetensorsLoader,

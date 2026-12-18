@@ -453,12 +453,18 @@ pub struct SafetensorsLoader {
 }
 
 impl SafetensorsLoader {
-    /// Opens a model directory containing either `model.safetensors.index.json` or `model.safetensors`.
+    /// Opens a model directory containing `model.safetensors.index.json`,
+    /// `consolidated.safetensors.index.json`, `model.safetensors`, or `consolidated.safetensors`.
     pub fn open(model_dir: impl AsRef<Path>) -> Result<Self, HfError> {
         let model_dir = model_dir.as_ref().to_path_buf();
-        let index_path = model_dir.join("model.safetensors.index.json");
+        let index_path = [
+            model_dir.join("model.safetensors.index.json"),
+            model_dir.join("consolidated.safetensors.index.json"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file());
         let (mut shards, mut shard_ids) = (Vec::new(), HashMap::new());
-        let mut weight_map: HashMap<String, usize> = if index_path.is_file() {
+        let mut weight_map: HashMap<String, usize> = if let Some(index_path) = index_path {
             let canonical_dir = fs::canonicalize(&model_dir)?;
             let hf_blobs = hf_snapshot_blobs_dir(&canonical_dir);
             let idx: SafetensorsIndex = serde_json::from_str(&fs::read_to_string(&index_path)?)?;
@@ -486,13 +492,18 @@ impl SafetensorsLoader {
             }
             map
         } else {
-            let single = model_dir.join("model.safetensors");
-            if !single.is_file() {
-                return Err(HfError::MissingAsset(format!(
-                    "no model.safetensors or model.safetensors.index.json found in {}",
+            let single = [
+                model_dir.join("model.safetensors"),
+                model_dir.join("consolidated.safetensors"),
+            ]
+            .into_iter()
+            .find(|p| p.is_file())
+            .ok_or_else(|| {
+                HfError::MissingAsset(format!(
+                    "no model.safetensors, consolidated.safetensors, or safetensors index found in {}",
                     model_dir.display()
-                )));
-            }
+                ))
+            })?;
             let slot = ShardSlot::open_preloaded(single.clone())?;
             let map = slot
                 .get_or_load()?

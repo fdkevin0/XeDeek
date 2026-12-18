@@ -191,6 +191,37 @@ impl DevSlice {
         )
     }
 
+    /// Enqueues a device-to-device copy from `self` (`src_arena`) into `dst` (`dst_arena`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors Level Zero arena-to-arena D2D copy operands and event sync"
+    )]
+    pub fn copy_d2d_to_slice(
+        self,
+        src_arena: &DeviceArena,
+        dst_arena: &mut DeviceArena,
+        dst: Self,
+        list: &mut ImmediateList,
+        len: usize,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let src_slab = src_arena.slab(self.alloc.slab_idx)?;
+        let dst_slab = dst_arena.slab_mut(dst.alloc.slab_idx)?;
+        list.copy_d2d_at(
+            dst_slab,
+            dst.alloc.offset + dst.inner_off,
+            src_slab,
+            self.alloc.offset + self.inner_off,
+            len,
+            signal,
+            wait,
+        )
+    }
+
     /// Zero-fills `len` bytes starting at `self` inside `arena`.
     pub fn fill_zero(
         self,

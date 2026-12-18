@@ -11,6 +11,162 @@ pub const EAGLE3_MAX_AUX_LAYERS: usize = 8;
 /// and OpenAI vision prompt expansion.
 pub const IMAGE_PAD_TOKEN_ID: i32 = 248_056;
 
+/// Maximum number of fused decoder blocks supported in [`NemoChonkConfig`] (`64`).
+pub const NEMOCHONK_MAX_BLOCKS: usize = 64;
+
+/// Token-mixing operator for a fused Mistral 5 (`NemoChonk`) decoder block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum NemoChonkMixerKind {
+    /// Gated DeltaProduct (`GDP`) linear attention (`M` in `hybrid_layer_pattern`).
+    #[default]
+    Gdp,
+    /// Dynamic Sparse Multi-Query Attention (`DSA` NoPE MQA-1, `*` in `hybrid_layer_pattern`).
+    Dsa,
+}
+
+/// Channel-mixing operator for a fused Mistral 5 (`NemoChonk`) decoder block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum NemoChonkFfnKind {
+    /// Mixer-only block with no trailing FFN.
+    #[default]
+    None,
+    /// Dense non-gated clamped squared-ReLU FFN (`-` in `hybrid_layer_pattern`).
+    Dense,
+    /// Latent Shortcut MoE + shared expert (`E` in `hybrid_layer_pattern`).
+    Moe,
+}
+
+/// Single fused decoder block descriptor parsed from `hybrid_layer_pattern`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct NemoChonkBlock {
+    /// Token-mixing operator (`Gdp` or `Dsa`).
+    pub mixer: NemoChonkMixerKind,
+    /// Trailing channel-mixing operator (`None`, `Dense`, or `Moe`).
+    pub ffn: NemoChonkFfnKind,
+    /// Megatron sublayer index carrying this block's mixer weights.
+    pub mixer_sublayer: u8,
+    /// Megatron sublayer index carrying this block's FFN/MoE weights (unused when `ffn == None`).
+    pub ffn_sublayer: u8,
+}
+
+/// Typed architecture parameters for Mistral 5 (`NemoChonk`) hybrid GDP/DSA + Latent MXFP4 MoE models.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NemoChonkConfig {
+    /// Number of fused decoder blocks (`40` for Nano).
+    pub num_blocks: u32,
+    /// Number of raw Megatron sublayers in `hybrid_layer_pattern` (`72` for Nano).
+    pub num_sublayers: u32,
+    /// Fixed-capacity fused block schedule (`blocks[..num_blocks as usize]`).
+    pub blocks: [NemoChonkBlock; NEMOCHONK_MAX_BLOCKS],
+    /// Number of parallel Wide Residual streams (`3`).
+    pub num_residual_streams: u32,
+    /// Wide Residual retention `max_forget` parameter (`0.1`).
+    pub wide_residual_max_forget: f32,
+    /// GDP query/key/value head count (`24`).
+    pub gdp_num_heads: u32,
+    /// GDP query/key per-head dimension (`128`).
+    pub gdp_qk_head_dim: u32,
+    /// GDP value per-head dimension (`64`).
+    pub gdp_v_head_dim: u32,
+    /// GDP Householder update steps per token (`3`).
+    pub gdp_num_householder: u32,
+    /// GDP causal depthwise conv1d kernel size (`4`).
+    pub gdp_conv_k: u32,
+    /// DSA Lightning Indexer top-k sparse budget (`2048`).
+    pub dsa_topk: u32,
+    /// DSA Lightning Indexer head count (`4`).
+    pub dsa_idx_heads: u32,
+    /// DSA Lightning Indexer head dimension (`128`).
+    pub dsa_idx_head_dim: u32,
+    /// DSA Lightning Indexer LayerNorm epsilon (`1e-6`).
+    pub dsa_idx_norm_eps: f32,
+    /// Latent MoE bottleneck projection width (`768`).
+    pub moe_latent_dim: u32,
+    /// Clamped squared-ReLU tanh clamp scale (`16.0`).
+    pub relu2_clamp_scale: f32,
+    /// Whether `router_biases` are added to raw logits (`true`) or sigmoid scores (`false`).
+    pub router_bias_on_logits: bool,
+    /// Built-in sequential MTP speculation depth (`3`; `0` when absent).
+    pub mtp_depth: u32,
+}
+
+impl NemoChonkConfig {
+    /// Zeroed/default sentinel used on non-NemoChonk [`ModelConfig`] instances.
+    pub const DEFAULT: Self = Self {
+        num_blocks: 0,
+        num_sublayers: 0,
+        blocks: [NemoChonkBlock {
+            mixer: NemoChonkMixerKind::Gdp,
+            ffn: NemoChonkFfnKind::None,
+            mixer_sublayer: 0,
+            ffn_sublayer: 0,
+        }; NEMOCHONK_MAX_BLOCKS],
+        num_residual_streams: 3,
+        wide_residual_max_forget: 0.1,
+        gdp_num_heads: 0,
+        gdp_qk_head_dim: 0,
+        gdp_v_head_dim: 0,
+        gdp_num_householder: 3,
+        gdp_conv_k: 4,
+        dsa_topk: 0,
+        dsa_idx_heads: 0,
+        dsa_idx_head_dim: 0,
+        dsa_idx_norm_eps: 1e-6,
+        moe_latent_dim: 0,
+        relu2_clamp_scale: 16.0,
+        router_bias_on_logits: false,
+        mtp_depth: 0,
+    };
+}
+
+const fn nemochonk_dsa_blocks(nc: &NemoChonkConfig) -> u32 {
+    let mut count = 0u32;
+    let mut i = 0usize;
+    let len = nc.num_blocks as usize;
+    while i < len && i < NEMOCHONK_MAX_BLOCKS {
+        if matches!(nc.blocks[i].mixer, NemoChonkMixerKind::Dsa) {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+fn validate_nemochonk(cfg: &ModelConfig) -> Result<(), CoreError> {
+    let nc = &cfg.nemochonk;
+    ensure_cfg(
+        nc.num_blocks > 0
+            && nc.num_blocks == cfg.num_hidden_layers
+            && (nc.num_blocks as usize) <= NEMOCHONK_MAX_BLOCKS
+            && nc.num_residual_streams == 3
+            && nc.wide_residual_max_forget.is_finite()
+            && (0.0..=1.0).contains(&nc.wide_residual_max_forget)
+            && nc.gdp_num_heads > 0
+            && nc.gdp_qk_head_dim == 128
+            && nc.gdp_v_head_dim == 64
+            && nc.gdp_num_householder == 3
+            && nc.gdp_conv_k == 4
+            && nc.dsa_topk > 0
+            && nc.dsa_idx_heads > 0
+            && nc.dsa_idx_head_dim == 128
+            && nc.dsa_idx_norm_eps.is_finite()
+            && nc.dsa_idx_norm_eps > 0.0
+            && nc.moe_latent_dim > 0
+            && nc.moe_latent_dim.is_multiple_of(64)
+            && nc.relu2_clamp_scale.is_finite()
+            && nc.relu2_clamp_scale > 0.0
+            && cfg.num_key_value_heads == 1
+            && cfg.head_dim == 256
+            && (1..=16).contains(&cfg.num_attention_heads)
+            && cfg.hidden_size > 0
+            && cfg.hidden_size <= 4096
+            && cfg.hidden_size.is_multiple_of(64)
+            && (1..=512).contains(&cfg.num_experts)
+            && (1..=16).contains(&cfg.num_experts_per_tok),
+        "Invalid NemoChonk ModelConfig parameters",
+    )
+}
+
 /// Typed configuration for a DFlash1/DFlash2 block-diffusion speculative drafter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DFlash2Config {
@@ -83,6 +239,8 @@ pub enum ModelFamily {
     GptOssMoe,
     /// Multi-Head Latent Attention (MLA) Sparse MoE (`GLM-4.7-Flash` `glm4_moe_lite`, `DeepSeek-V3 / R1`).
     MlaMoe,
+    /// Mistral 5 (`NemoChonk`) hybrid GDP/DSA + 3-stream Wide Residual + Latent MXFP4 MoE.
+    NemoChonk,
 }
 
 impl ModelFamily {
@@ -98,6 +256,7 @@ impl ModelFamily {
             Self::FlashNextMoe => "flash-next-moe",
             Self::GptOssMoe => "gpt-oss-moe",
             Self::MlaMoe => "mla-moe",
+            Self::NemoChonk => "nemochonk-moe",
         }
     }
 
@@ -123,7 +282,7 @@ impl ModelFamily {
             Self::InklingLoopedMoe => caps([false, false, false, true], 1),
             Self::Qwen3Dense => caps([false, true, false, false], 8),
             Self::HybridMoe => caps([false, true, true, true], 8),
-            Self::MlaMoe => caps([false, false, true, false], 1),
+            Self::MlaMoe | Self::NemoChonk => caps([false, false, true, false], 1),
             Self::Eagle3Draft | Self::GptOssMoe => caps([false; 4], 1),
         }
     }
@@ -138,6 +297,7 @@ impl ModelFamily {
                 | Self::FlashNextMoe
                 | Self::GptOssMoe
                 | Self::MlaMoe
+                | Self::NemoChonk
         )
     }
 
@@ -332,6 +492,10 @@ define_config_with_defaults! {
         pub rope_interleave: bool = false,
         /// DeepSeek-V3 YaRN `mscale_all_dim` exponent (`1.0` DeepSeek-V3, `0.0` GLM-4.7-Flash).
         pub mscale_all_dim: f32 = 0.0,
+
+        // Mistral 5 (NemoChonk) extensions
+        /// Mistral 5 (`NemoChonk`) hybrid GDP/DSA + Wide Residual + Latent MXFP4 MoE configuration.
+        pub nemochonk: NemoChonkConfig = NemoChonkConfig::DEFAULT,
     }
 }
 
@@ -401,6 +565,9 @@ impl ModelConfig {
     /// Number of layers that maintain a full-attention KV cache.
     #[must_use]
     pub const fn num_full_attn_layers(&self) -> u32 {
+        if matches!(self.family, ModelFamily::NemoChonk) {
+            return nemochonk_dsa_blocks(&self.nemochonk);
+        }
         if matches!(self.family, ModelFamily::GptOssMoe)
             && self.swa_window_size > 0
             && self.global_attn_stride > 1
@@ -652,6 +819,7 @@ impl ModelConfig {
                     && (1..=self.n_group).contains(&self.topk_group),
                 "Invalid MLA ModelConfig parameters",
             ),
+            ModelFamily::NemoChonk => validate_nemochonk(self),
             ModelFamily::Qwen3Dense
             | ModelFamily::Eagle3Draft
             | ModelFamily::HybridMoe

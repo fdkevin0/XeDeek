@@ -101,6 +101,17 @@ struct Mxfp4Trait : fp4::Fp4MoeTraitBase<Mxfp4Trait, 32u, true, false> {
   }
 };
 
+// Exact clamped squared-ReLU: relu(clamp_scale * tanh(x / clamp_scale))^2.
+// Uses exp(-2u) for u > 0 so exp argument is always <= 0 (overflow-free).
+ESIMD_INLINE esimd::simd<float, 16> clamped_relu2_16(esimd::simd<float, 16> x, float clamp_scale) {
+  esimd::simd<float, 16> y = esimd::max(x, 0.0f);
+  if (clamp_scale > 0.0f) {
+    const esimd::simd<float, 16> e = esimd::exp((-2.0f / clamp_scale) * y);
+    y = clamp_scale * ((1.0f - e) / (1.0f + e));
+  }
+  return y * y;
+}
+
 template <int SPLIT_K>
 inline sycl::event launch_moe_mxfp4_gate_up_swiglu_impl(
     sycl::queue& q, const sycl::half* x, const uint32_t* experts_qw, const uint8_t* experts_sc,
@@ -215,6 +226,151 @@ inline sycl::event launch_moe_mxfp4_down_grouped_xmx_stage1(
       });
 }
 
+template <int SPLIT_K>
+inline sycl::event launch_moe_mxfp4_up_relu2_impl(sycl::queue& q, const sycl::half* x,
+                                                  const uint32_t* experts_qw,
+                                                  const uint8_t* experts_sc,
+                                                  const int32_t* active_expert_ids,
+                                                  sycl::half* out_mid, int num_active, int inter,
+                                                  int hidden, float clamp_scale) {
+  static_assert(SPLIT_K == 1 || SPLIT_K == 2 || SPLIT_K == 4);
+  constexpr int kWgTiles = (SPLIT_K == 1) ? 16 : (SPLIT_K == 2 ? 8 : 4);
+  constexpr int kLocal = kWgTiles * SPLIT_K;
+  const int num_tiles = inter / Mxfp4G32Spec::kTileN;
+  const int total_tiles = num_active * num_tiles;
+  const int num_wgs = (total_tiles + kWgTiles - 1) / kWgTiles;
+  const int num_k_blocks = hidden / Mxfp4G32Spec::kKBlock;
+  const size_t expert_qw_stride = Mxfp4G32Spec::qweight_u32_count(inter, hidden);
+  const size_t expert_sc_stride = Mxfp4G32Spec::scale_u8_count(inter, hidden);
+
+  return q.parallel_for(
+      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
+                        sycl::range<1>(kLocal)),
+      [total_tiles, num_tiles, active_expert_ids, num_k_blocks, experts_qw, expert_qw_stride,
+       experts_sc, expert_sc_stride, x, clamp_scale, out_mid, inter](sycl::nd_item<1> item)
+          SYCL_ESIMD_KERNEL {
+            if constexpr (SPLIT_K > 1) {
+              esimd::slm_init<static_cast<uint32_t>(kWgTiles * SPLIT_K) * 64u>();
+            }
+            const int wg_id = static_cast<int>(item.get_group(0));
+            const int lid = static_cast<int>(item.get_local_id(0));
+            const int tile_in_wg = lid / SPLIT_K;
+            const int sk_lane = lid - tile_in_wg * SPLIT_K;
+            const int g_tile = wg_id * kWgTiles + tile_in_wg;
+            const bool valid = (g_tile < total_tiles);
+
+            esimd::simd<float, 16> acc = 0.0f;
+            if (valid) {
+              const int a = g_tile / num_tiles;
+              const int nt = g_tile - a * num_tiles;
+              const int32_t slot = active_expert_ids[a];
+              if (slot >= 0) {
+                const int kb_per = (num_k_blocks + SPLIT_K - 1) / SPLIT_K;
+                const int kb_start = sk_lane * kb_per;
+                const int kb_end =
+                    (kb_start + kb_per < num_k_blocks) ? (kb_start + kb_per) : num_k_blocks;
+                const uint32_t* w_base =
+                    experts_qw + static_cast<size_t>(slot) * expert_qw_stride +
+                    static_cast<size_t>(nt) * static_cast<size_t>(num_k_blocks) * 128u;
+                const uint8_t* s_base =
+                    experts_sc + static_cast<size_t>(slot) * expert_sc_stride +
+                    static_cast<size_t>(nt) * static_cast<size_t>(num_k_blocks) * 32u;
+                for (int kb = kb_start; kb < kb_end; ++kb) {
+                  acc += Mxfp4Trait::kgroup_dot16(x + static_cast<size_t>(kb) * 64u,
+                                                  w_base + static_cast<size_t>(kb) * 128u,
+                                                  s_base + static_cast<size_t>(kb) * 32u);
+                }
+              }
+            }
+            if constexpr (SPLIT_K > 1) {
+              if (!fp4::slm_reduce_tile16<SPLIT_K>(lid, tile_in_wg * SPLIT_K, sk_lane, acc)) return;
+            }
+            if (!valid) return;
+            const int a = g_tile / num_tiles;
+            const int nt = g_tile - a * num_tiles;
+            esimd::block_store<sycl::half, 16>(
+                out_mid + static_cast<size_t>(a) * inter + nt * 16,
+                esimd::simd<sycl::half, 16>(clamped_relu2_16(acc, clamp_scale)), fp4::kStoreProps);
+          });
+}
+
+inline sycl::event launch_moe_mxfp4_up_relu2_grouped_xmx(
+    sycl::queue& q, const sycl::half* x, const uint32_t* experts_qw, const uint8_t* experts_sc,
+    const int32_t* group_slots, const int32_t* group_tok_cnt, const int32_t* group_tok_ids,
+    const int32_t* group_pair_ids, sycl::half* out_mid, int num_groups, int group_stride, int inter,
+    int hidden, float clamp_scale) {
+  constexpr int kLocal = 16;
+  const int num_tiles = inter / Mxfp4G32Spec::kTileN;
+  const int wgs_per_group = (num_tiles + kLocal - 1) / kLocal;
+  const int num_wgs = num_groups * wgs_per_group;
+  const int num_k_blocks = hidden / Mxfp4G32Spec::kKBlock;
+  const size_t expert_qw_stride = Mxfp4G32Spec::qweight_u32_count(inter, hidden);
+  const size_t expert_sc_stride = Mxfp4G32Spec::scale_u8_count(inter, hidden);
+
+  return q.parallel_for(
+      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
+                        sycl::range<1>(kLocal)),
+      [wgs_per_group, group_slots, group_tok_cnt, num_tiles, experts_qw, expert_qw_stride,
+       experts_sc, expert_sc_stride, num_k_blocks, group_tok_ids, group_stride, group_pair_ids,
+       hidden, x, clamp_scale, out_mid, inter](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        constexpr int kTileN = 16;
+        esimd::slm_init<1024u>();
+
+        const int wg_id = static_cast<int>(item.get_group(0));
+        const int g = wg_id / wgs_per_group;
+        const int wg_in_g = wg_id - g * wgs_per_group;
+        const int32_t slot = group_slots[g];
+        const int cnt = group_tok_cnt[g];
+        if (slot < 0 || cnt <= 0) return;
+
+        const int lid = static_cast<int>(item.get_local_id(0));
+        const int nt = wg_in_g * kLocal + lid;
+        const bool valid_nt = (nt < num_tiles);
+        const int safe_nt = valid_nt ? nt : 0;
+
+        const uint32_t* slot_qw = experts_qw + static_cast<size_t>(slot) * expert_qw_stride;
+        const uint8_t* slot_sc = experts_sc + static_cast<size_t>(slot) * expert_sc_stride;
+        const size_t w0_base =
+            static_cast<size_t>(safe_nt) * static_cast<size_t>(num_k_blocks) * 128u;
+        const size_t s0_base =
+            static_cast<size_t>(safe_nt) * static_cast<size_t>(num_k_blocks) * 32u;
+
+        const int32_t* g_in = group_tok_ids + static_cast<size_t>(g) * group_stride;
+        const int32_t* g_pairs = group_pair_ids + static_cast<size_t>(g) * group_stride;
+        const int a_row_rel = lid / 2, a_col_off = (lid & 1) * 32, g_base = (lid & 1) * 2;
+
+        for (int tok_base = 0; tok_base < cnt; tok_base += 8) {
+          const int valid_m = ((cnt - tok_base) < 8) ? (cnt - tok_base) : 8;
+          const int32_t a_row = g_in[(a_row_rel < valid_m) ? (tok_base + a_row_rel) : tok_base];
+          esimd::simd<float, 64> c0_0 = 0.0f, c0_1 = 0.0f, unused0 = 0.0f, unused1 = 0.0f;
+
+#pragma nounroll
+          for (int kb = 0; kb < num_k_blocks; ++kb) {
+            fp4::slm_stage_a_8x64(x, a_row, hidden, kb, a_col_off, g_base, a_row_rel);
+            esimd::barrier();
+            if (valid_nt) {
+              const size_t kb_w = static_cast<size_t>(kb) * 128u;
+              const size_t kb_s = static_cast<size_t>(kb) * 32u;
+              Mxfp4Trait::template dpas_kblk64<false>(slot_qw + w0_base + kb_w,
+                                                      slot_sc + s0_base + kb_s, nullptr, nullptr,
+                                                      c0_0, c0_1, unused0, unused1);
+            }
+            esimd::barrier();
+          }
+          if (valid_nt) {
+            for (int r = 0; r < valid_m; ++r) {
+              const esimd::simd<float, kTileN> v0 = moe_detail::join_dpas_row16(c0_0, c0_1, r);
+              const int32_t pid = g_pairs[tok_base + r];
+              esimd::block_store<sycl::half, kTileN>(
+                  out_mid + static_cast<size_t>(pid) * inter + nt * kTileN,
+                  esimd::simd<sycl::half, kTileN>(clamped_relu2_16(v0, clamp_scale)),
+                  fp4::kStoreProps);
+            }
+          }
+        }
+      });
+}
+
 }  // namespace
 
 void anchor_mxfp4_kernels(void (**out)()) {
@@ -226,6 +382,10 @@ void anchor_mxfp4_kernels(void (**out)()) {
   *out++ = reinterpret_cast<void (*)()>(&launch_moe_mxfp4_down_accum_impl<4>);
   *out++ = reinterpret_cast<void (*)()>(&launch_moe_mxfp4_gate_up_swiglu_grouped_xmx);
   *out++ = reinterpret_cast<void (*)()>(&launch_moe_mxfp4_down_grouped_xmx_stage1);
+  *out++ = reinterpret_cast<void (*)()>(&launch_moe_mxfp4_up_relu2_impl<1>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_moe_mxfp4_up_relu2_impl<2>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_moe_mxfp4_up_relu2_impl<4>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_moe_mxfp4_up_relu2_grouped_xmx);
 }
 
 sycl::event launch_gpt_oss_router_topk(sycl::queue& q, const sycl::half* x,

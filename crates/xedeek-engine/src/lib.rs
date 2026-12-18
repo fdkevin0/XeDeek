@@ -36,7 +36,9 @@ pub mod policy;
 pub(crate) mod prefix_cache;
 pub(crate) mod spec_driver;
 
-pub use models::{composable, gpt_oss, hybrid_moe, inkling, mla_moe, qwen38_dense, qwen3_dense};
+pub use models::{
+    composable, gpt_oss, hybrid_moe, inkling, mla_moe, nemochonk, qwen38_dense, qwen3_dense,
+};
 
 pub use causal_actor::ManagedCausalEngine;
 pub use causal_target::{CausalTarget, ParityOutput};

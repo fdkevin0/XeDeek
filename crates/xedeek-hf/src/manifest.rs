@@ -61,6 +61,8 @@ pub enum HfDraftFamily {
     Qwen4Mtp,
     /// Inkling-2-Mini 3-layer DSpark MTP (`mtp.safetensors`).
     DsparkMtp,
+    /// Mistral 5 (`NemoChonk`) embedded depth-3 MoE MTP (`mtp_layers.0.*`).
+    NemoChonkMtp,
 }
 
 /// Raw storage dtype of HuggingFace PLE N-gram table shard tensors.
@@ -278,15 +280,17 @@ fn hash_len_bytes(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-/// Computes a deterministic 64-hex-char SHA-256 fingerprint for a local HuggingFace directory.
+/// Computes a deterministic 64-hex-char SHA-256 fingerprint for a local HuggingFace/Mistral directory.
 pub fn compute_hf_dir_fingerprint(hf_dir: &Path) -> Result<String, HfError> {
-    let cfg_path = hf_dir.join("config.json");
-    if !cfg_path.is_file() {
-        return Err(HfError::MissingAsset(format!(
-            "missing config.json in {}",
-            hf_dir.display()
-        )));
-    }
+    let cfg_path = [hf_dir.join("config.json"), hf_dir.join("params.json")]
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| {
+            HfError::MissingAsset(format!(
+                "missing config.json or params.json in {}",
+                hf_dir.display()
+            ))
+        })?;
     let mut hasher = Sha256::new();
     hasher.update(b"xedeek-hf-dir-v1\0");
     let norm = fs::canonicalize(hf_dir).unwrap_or_else(|_| hf_dir.to_path_buf());
@@ -294,8 +298,13 @@ pub fn compute_hf_dir_fingerprint(hf_dir: &Path) -> Result<String, HfError> {
     hasher.update([0u8]);
     hash_len_bytes(&mut hasher, &fs::read(&cfg_path)?);
 
-    let idx_path = hf_dir.join("model.safetensors.index.json");
-    if idx_path.is_file() {
+    let idx_path = [
+        hf_dir.join("model.safetensors.index.json"),
+        hf_dir.join("consolidated.safetensors.index.json"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file());
+    if let Some(idx_path) = idx_path {
         hasher.update([1u8]);
         hash_len_bytes(&mut hasher, &fs::read(&idx_path)?);
     } else {
@@ -335,13 +344,15 @@ pub fn parse_fp8_block_size(cfg_raw: &Value) -> (usize, usize) {
 }
 
 pub(crate) fn read_config_json(hf_dir: &Path) -> Result<Value, HfError> {
-    let cfg_path = hf_dir.join("config.json");
-    if !cfg_path.is_file() {
-        return Err(HfError::MissingAsset(format!(
-            "missing config.json in {}",
-            hf_dir.display()
-        )));
-    }
+    let cfg_path = [hf_dir.join("config.json"), hf_dir.join("params.json")]
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| {
+            HfError::MissingAsset(format!(
+                "missing config.json or params.json in {}",
+                hf_dir.display()
+            ))
+        })?;
     Ok(serde_json::from_str(&fs::read_to_string(&cfg_path)?)?)
 }
 
