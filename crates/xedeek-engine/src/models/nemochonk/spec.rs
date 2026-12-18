@@ -113,7 +113,10 @@ impl NemoChonkTarget {
         prompt_ids: &[i32],
     ) -> Result<(PrefixRestore, Option<Vec<u8>>), EngineError> {
         let dim_bytes = (self.cfg.hidden_size as usize) * 2;
-        let max_restore = prompt_ids.len().saturating_sub(1);
+        let max_restore = prompt_ids
+            .len()
+            .saturating_sub(1)
+            .min(self.mtp_checkpoint_len);
         let restore = if max_restore > 0
             && self.mtp_checkpoint_len > 0
             && self.mtp_checkpoint_len == self.gdp_checkpoint_len

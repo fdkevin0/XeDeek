@@ -269,6 +269,7 @@ pub(crate) struct NemoChonkWorkspace {
     pub(crate) h_gdp_ckpt_stage: PinnedHostBuffer,
     pub(crate) _ev_pool: EventPool,
     pub(crate) ev_route: Event,
+    pub(crate) ev_hot_moe: Event,
     pub(crate) ev_promo: Event,
 }
 

@@ -206,6 +206,13 @@ fn load_dsa_weights(
     let idx_weights_proj = p.custom_packed(WeightQuant::Q8G128, padded_iw_rows, dim, || {
         let (_, raw) = loader.load_f32(&format!("{ip}.weights_proj.weight"))?;
         let mut padded = vec![0.0f32; padded_iw_rows * dim];
+        if raw.len() > padded.len() {
+            return Err(EngineError::Runtime(format!(
+                "{ip}.weights_proj.weight length {} exceeds padded capacity {}",
+                raw.len(),
+                padded.len()
+            )));
+        }
         padded[..raw.len()].copy_from_slice(&raw);
         Ok(pack_f32_linear(
             &padded,
@@ -587,7 +594,7 @@ impl NemoChonkTarget {
         }
         if has_mtp {
             let q_dim = n_heads * head_dim;
-            dense_bytes += 5 * align_up(dim * 4)
+            dense_bytes += 6 * align_up(dim * 4)
                 + 2 * q8_linear_bytes(dim, dim)
                 + q8_linear_bytes(q_dim + 2 * head_dim, dim)
                 + q8_linear_bytes(dim, q_dim)
@@ -827,6 +834,13 @@ impl NemoChonkTarget {
                     let norm_h = p.norm("mtp_norm_h.weight", false, dim)?;
                     let linear_e = p.custom_packed(WeightQuant::Q8G128, dim, dim, || {
                         let (_, full) = loader.load_f32("mtp_linear.weight")?;
+                        if full.len() != 2 * dim * dim {
+                            return Err(EngineError::Runtime(format!(
+                                "mtp_linear.weight expected {} elements, got {}",
+                                2 * dim * dim,
+                                full.len()
+                            )));
+                        }
                         let mut we = vec![0.0f32; dim * dim];
                         for r in 0..dim {
                             we[r * dim..(r + 1) * dim]
@@ -836,6 +850,13 @@ impl NemoChonkTarget {
                     })?;
                     let linear_h = p.custom_packed(WeightQuant::Q8G128, dim, dim, || {
                         let (_, full) = loader.load_f32("mtp_linear.weight")?;
+                        if full.len() != 2 * dim * dim {
+                            return Err(EngineError::Runtime(format!(
+                                "mtp_linear.weight expected {} elements, got {}",
+                                2 * dim * dim,
+                                full.len()
+                            )));
+                        }
                         let mut wh = vec![0.0f32; dim * dim];
                         for r in 0..dim {
                             wh[r * dim..(r + 1) * dim]
@@ -943,6 +964,7 @@ impl NemoChonkTarget {
             * 4;
         let ev_pool = EventPool::new(&ctx, 4)?;
         let ev_route = ev_pool.create_event()?;
+        let ev_hot_moe = ev_pool.create_event()?;
         let ev_promo = ev_pool.create_event()?;
 
         let ws = NemoChonkWorkspace {
@@ -992,7 +1014,7 @@ impl NemoChonkTarget {
             d_last_h,
             d_gdp_conv_snaps,
             d_gdp_rec_snaps,
-            h_embed_stage: PinnedHostBuffer::alloc_aligned(&ctx, prefill_chunk_m * dim * 2)?,
+            h_embed_stage: PinnedHostBuffer::alloc_aligned(&ctx, prefill_chunk_m.max(6) * dim * 2)?,
             h_router_ids: PinnedHostBuffer::alloc_aligned(&ctx, prefill_chunk_m * top_k * 4)?,
             h_router_wts: PinnedHostBuffer::alloc_aligned(&ctx, prefill_chunk_m * top_k * 4)?,
             h_latent_in: PinnedHostBuffer::alloc_aligned(&ctx, prefill_chunk_m * latent * 2)?,
@@ -1007,6 +1029,7 @@ impl NemoChonkTarget {
             )?,
             _ev_pool: ev_pool,
             ev_route,
+            ev_hot_moe,
             ev_promo,
         };
 

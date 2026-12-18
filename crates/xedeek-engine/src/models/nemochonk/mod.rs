@@ -76,6 +76,7 @@ impl CausalTarget for NemoChonkTarget {
     }
 
     fn enter_idle(&mut self) -> Result<(), EngineError> {
+        self.drain_pending_promo()?;
         Ok(self.runtime.enter_idle()?)
     }
 

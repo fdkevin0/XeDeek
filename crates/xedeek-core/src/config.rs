@@ -156,7 +156,13 @@ fn validate_nemochonk(cfg: &ModelConfig) -> Result<(), CoreError> {
             && nc.relu2_clamp_scale.is_finite()
             && nc.relu2_clamp_scale > 0.0
             && cfg.num_key_value_heads == 1
-            && cfg.head_dim == 256,
+            && cfg.head_dim == 256
+            && (1..=16).contains(&cfg.num_attention_heads)
+            && cfg.hidden_size > 0
+            && cfg.hidden_size <= 4096
+            && cfg.hidden_size.is_multiple_of(64)
+            && (1..=512).contains(&cfg.num_experts)
+            && (1..=16).contains(&cfg.num_experts_per_tok),
         "Invalid NemoChonk ModelConfig parameters",
     )
 }

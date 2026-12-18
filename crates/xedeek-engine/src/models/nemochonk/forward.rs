@@ -543,7 +543,7 @@ impl NemoChonkTarget {
         self.forward_chunk_with_probes(tokens, pos_start, true, want_logits, probe_blocks)
     }
 
-    fn drain_pending_promo(&mut self) -> Result<(), EngineError> {
+    pub(crate) fn drain_pending_promo(&mut self) -> Result<(), EngineError> {
         if let Some(swap) = self.pending_promo.take() {
             self.ws
                 .ev_promo
@@ -556,7 +556,11 @@ impl NemoChonkTarget {
         Ok(())
     }
 
-    fn maybe_schedule_eplb_swap(&mut self, moe_idx: usize) -> Result<(), EngineError> {
+    fn maybe_schedule_eplb_swap(
+        &mut self,
+        moe_idx: usize,
+        wait_hot_moe: bool,
+    ) -> Result<(), EngineError> {
         if !self.enable_eplb || self.pending_promo.is_some() {
             return Ok(());
         }
@@ -605,6 +609,8 @@ impl NemoChonkTarget {
             .map_err(|e| EngineError::Runtime(format!("begin_swap failed: {e}")))?;
 
         let copy = self.runtime.copy()?;
+        let hot_wait_arr = [&self.ws.ev_hot_moe];
+        let first_wait: &[&xedeek_l0::Event] = if wait_hot_moe { &hot_wait_arr } else { &[] };
         blk_moe.hot_w1_qw.offset_bytes(slot * b0.len()).copy_h2d(
             &mut self.weight_arena,
             copy,
@@ -612,7 +618,7 @@ impl NemoChonkTarget {
             o0,
             b0.len(),
             None,
-            &[],
+            first_wait,
         )?;
         blk_moe.hot_w1_sc.offset_bytes(slot * b1.len()).copy_h2d(
             &mut self.weight_arena,
@@ -673,6 +679,16 @@ impl NemoChonkTarget {
             .wait_bounded_spin_us(ROUTE_SPIN_BUDGET_US)?;
         self.ws.ev_route.reset()?;
 
+        let is_mtp = cold_override.is_some();
+        let has_hot_pool = !is_mtp && self.hot_cap > 0;
+        if has_hot_pool
+            && self
+                .pending_promo
+                .is_some_and(|s| s.layer_idx as usize == moe.moe_layer_idx)
+        {
+            self.drain_pending_promo()?;
+        }
+
         let ids_all: &[i32] = cast_slice(&self.ws.h_router_ids.as_bytes()[..m * top_k * 4]);
         let wts_all: &[f32] = cast_slice(&self.ws.h_router_wts.as_bytes()[..m * top_k * 4]);
         let probe_out = want_probe.then(|| {
@@ -683,13 +699,13 @@ impl NemoChonkTarget {
             )
         });
 
-        let is_mtp = cold_override.is_some();
-        let has_hot_pool = !is_mtp && self.hot_cap > 0;
         if has_hot_pool && m <= 4 {
             let _ = self
                 .residency
                 .record_decode_round(moe.moe_layer_idx as u32, ids_all, m, top_k);
         }
+        let signal_hot_for_eplb =
+            has_hot_pool && m <= 4 && self.enable_eplb && self.pending_promo.is_none();
 
         let latent_src_addr: u64;
 
@@ -767,12 +783,8 @@ impl NemoChonkTarget {
             }
 
             if hot_cnt > 0 {
-                // Ensure any pending async promotion to this layer has finished before reading hot slots.
-                if self
-                    .pending_promo
-                    .is_some_and(|s| s.layer_idx as usize == moe.moe_layer_idx)
-                {
-                    self.drain_pending_promo()?;
+                if signal_hot_for_eplb {
+                    self.ws.ev_hot_moe.reset()?;
                 }
                 self.ws.h_hot_ids.as_bytes_mut()[..hot_cnt * 4]
                     .copy_from_slice(cast_slice(&hot_slots[..hot_cnt]));
@@ -829,7 +841,7 @@ impl NemoChonkTarget {
                         inter: inter as i32,
                         residual_add: (cold_cnt > 0).then_some(self.ws.d_y_cpu.addr),
                     },
-                    None,
+                    signal_hot_for_eplb.then_some(&self.ws.ev_hot_moe),
                     &[],
                 )?;
                 latent_src_addr = self.ws.d_latent_out.addr;
@@ -838,7 +850,10 @@ impl NemoChonkTarget {
             }
 
             if has_hot_pool {
-                self.maybe_schedule_eplb_swap(moe.moe_layer_idx)?;
+                self.maybe_schedule_eplb_swap(
+                    moe.moe_layer_idx,
+                    signal_hot_for_eplb && hot_cnt > 0,
+                )?;
             }
         } else {
             // Multi-token prefill (M >= 2): group hot & cold experts separately.
@@ -913,14 +928,12 @@ impl NemoChonkTarget {
                 )?;
             }
 
+            let has_hot_groups = !hot_by_slot.is_empty();
             if hot_by_slot.is_empty() {
                 latent_src_addr = self.ws.d_y_cpu.addr;
             } else {
-                if self
-                    .pending_promo
-                    .is_some_and(|s| s.layer_idx as usize == moe.moe_layer_idx)
-                {
-                    self.drain_pending_promo()?;
+                if signal_hot_for_eplb {
+                    self.ws.ev_hot_moe.reset()?;
                 }
                 let num_groups = hot_by_slot.len();
                 let stride = m;
@@ -1025,7 +1038,7 @@ impl NemoChonkTarget {
                         hidden: latent as i32,
                         inter: inter as i32,
                     },
-                    None,
+                    signal_hot_for_eplb.then_some(&self.ws.ev_hot_moe),
                     &[],
                 )?;
                 MoeKernels::new(&self.catalog).moe_w4a16_down_reduce_stage2(
@@ -1046,7 +1059,10 @@ impl NemoChonkTarget {
                 latent_src_addr = self.ws.d_latent_out.addr;
             }
             if has_hot_pool && m <= 4 {
-                self.maybe_schedule_eplb_swap(moe.moe_layer_idx)?;
+                self.maybe_schedule_eplb_swap(
+                    moe.moe_layer_idx,
+                    signal_hot_for_eplb && has_hot_groups,
+                )?;
             }
         }
 

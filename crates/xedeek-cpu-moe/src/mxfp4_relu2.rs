@@ -171,6 +171,27 @@ unsafe fn gemv_mxfp4_tile_avx512<const CNT: usize>(
 ///
 /// Caller must ensure host supports `avx2,fma` and pointers cover the tile bounds.
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn decode_ue8m0_8_avx2(
+    ptr: *const u8,
+    zero_i: core::arch::x86_64::__m256i,
+    ff_i: core::arch::x86_64::__m256i,
+    subnorm_bits: core::arch::x86_64::__m256i,
+) -> core::arch::x86_64::__m256 {
+    use core::arch::x86_64::{
+        __m128i, _mm256_blendv_epi8, _mm256_castsi256_ps, _mm256_cmpeq_epi32, _mm256_cvtepu8_epi32,
+        _mm256_slli_epi32, _mm_loadl_epi64,
+    };
+    let raw = _mm_loadl_epi64(ptr.cast::<__m128i>());
+    let e = _mm256_cvtepu8_epi32(raw);
+    let mut sb = _mm256_slli_epi32(e, 23);
+    sb = _mm256_blendv_epi8(sb, subnorm_bits, _mm256_cmpeq_epi32(e, zero_i));
+    sb = _mm256_blendv_epi8(sb, zero_i, _mm256_cmpeq_epi32(e, ff_i));
+    _mm256_castsi256_ps(sb)
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline]
 unsafe fn gemv_mxfp4_tile_avx2<const CNT: usize>(
@@ -180,11 +201,10 @@ unsafe fn gemv_mxfp4_tile_avx2<const CNT: usize>(
     num_kblk: usize,
 ) -> [[f32; 16]; CNT] {
     use core::arch::x86_64::{
-        __m128i, __m256i, _mm256_and_si256, _mm256_blendv_epi8, _mm256_castps_si256,
-        _mm256_castsi256_ps, _mm256_cmpeq_epi32, _mm256_cvtepu8_epi32, _mm256_fmadd_ps,
-        _mm256_loadu_ps, _mm256_loadu_si256, _mm256_permutevar8x32_ps, _mm256_set1_epi32,
-        _mm256_set1_ps, _mm256_setzero_ps, _mm256_slli_epi32, _mm256_srli_epi32, _mm256_storeu_ps,
-        _mm256_xor_ps, _mm_loadl_epi64, _mm_prefetch, _MM_HINT_T0,
+        __m256i, _mm256_and_si256, _mm256_castsi256_ps, _mm256_fmadd_ps, _mm256_loadu_ps,
+        _mm256_loadu_si256, _mm256_permutevar8x32_ps, _mm256_set1_epi32, _mm256_set1_ps,
+        _mm256_setzero_ps, _mm256_slli_epi32, _mm256_srli_epi32, _mm256_storeu_ps, _mm256_xor_ps,
+        _mm_prefetch, _MM_HINT_T0,
     };
 
     let lut_mag = _mm256_loadu_ps(E2M1_LUT.as_ptr()); // [0, 0.5, 1, 1.5, 2, 3, 4, 6]
@@ -232,17 +252,8 @@ unsafe fn gemv_mxfp4_tile_avx2<const CNT: usize>(
                     }
                 }
             }
-            let decode_8 = |ptr: *const u8| {
-                let raw = _mm_loadl_epi64(ptr.cast::<__m128i>());
-                let e = _mm256_cvtepu8_epi32(raw);
-                let mut sb = _mm256_slli_epi32(e, 23);
-                sb = _mm256_blendv_epi8(sb, subnorm_bits, _mm256_cmpeq_epi32(e, zero_i));
-                sb = _mm256_blendv_epi8(sb, zero_i, _mm256_cmpeq_epi32(e, ff_i));
-                let _ = _mm256_castps_si256;
-                _mm256_castsi256_ps(sb)
-            };
-            let sc_lo = decode_8(sc_blk.add(g * 16));
-            let sc_hi = decode_8(sc_blk.add(g * 16 + 8));
+            let sc_lo = decode_ue8m0_8_avx2(sc_blk.add(g * 16), zero_i, ff_i, subnorm_bits);
+            let sc_hi = decode_ue8m0_8_avx2(sc_blk.add(g * 16 + 8), zero_i, ff_i, subnorm_bits);
             for j in 0..CNT {
                 totals_lo[j] = _mm256_fmadd_ps(acc_lo[j], sc_lo, totals_lo[j]);
                 totals_hi[j] = _mm256_fmadd_ps(acc_hi[j], sc_hi, totals_hi[j]);
@@ -374,7 +385,9 @@ pub(crate) fn eval_mxfp4_relu2_core(
         g.expert.validate(latent, inter)?;
         sc.active_groups.push(idx);
         sc.group_slot_off.push(total_slots);
-        total_slots += g.token_indices.len();
+        total_slots = total_slots
+            .checked_add(g.token_indices.len())
+            .ok_or(CpuMoeError::InvalidArgument("total_slots overflow"))?;
     }
     if sc.active_groups.is_empty() {
         y_out_f16[..total_elems].fill(0);
@@ -383,10 +396,16 @@ pub(crate) fn eval_mxfp4_relu2_core(
 
     let _guard = InferenceActiveGuard::acquire();
     let nt = pool.num_threads();
+    let mid_elems = total_slots
+        .checked_mul(inter)
+        .ok_or(CpuMoeError::InvalidArgument("mid_f32 size overflow"))?;
+    let tls_elems = nt
+        .checked_mul(total_elems)
+        .ok_or(CpuMoeError::InvalidArgument("tls_y_tile size overflow"))?;
     ensure_zeroed(&mut sc.x_f32, total_elems);
-    ensure_zeroed(&mut sc.mid_f32, total_slots * inter);
-    ensure_zeroed(&mut sc.tls_y_tile, nt * total_elems);
-    sc.tls_y_tile[..nt * total_elems].fill(0.0);
+    ensure_zeroed(&mut sc.mid_f32, mid_elems);
+    ensure_zeroed(&mut sc.tls_y_tile, tls_elems);
+    sc.tls_y_tile[..tls_elems].fill(0.0);
 
     for (dst, &src) in sc.x_f32[..total_elems]
         .iter_mut()
