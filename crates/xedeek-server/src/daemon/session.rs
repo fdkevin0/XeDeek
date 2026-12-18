@@ -8,9 +8,7 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::Response;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::{
-    mpsc, AcquireError, Notify, OnceCell, OwnedSemaphorePermit, Semaphore, SemaphorePermit,
-};
+use tokio::sync::{mpsc, Notify, OnceCell, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use xedeek_hf::tokenizer::{
@@ -160,26 +158,25 @@ impl Drop for QueueSlot {
 }
 
 impl AdmittedSlot {
-    async fn acquire(
-        self,
-        cancel: &CancellationToken,
-    ) -> Option<Result<OwnedSemaphorePermit, AcquireError>> {
+    async fn acquire(self, cancel: &CancellationToken) -> Option<OwnedSemaphorePermit> {
         let wait = async move {
             match self {
-                Self::Acquired(permit) => Ok(permit),
-                Self::Queued(sem, _ticket) => sem.acquire_owned().await,
+                Self::Acquired(permit) => Some(permit),
+                Self::Queued(sem, _ticket) => sem.acquire_owned().await.ok(),
             }
         };
         tokio::select! {
             biased;
             () = cancel.cancelled() => None,
-            permit = wait => Some(permit),
+            permit = wait => permit,
         }
     }
 }
 
 /// Cancels an active request in [`ServerMetrics`] on drop unless explicitly disarmed.
 pub(crate) struct ActiveRequestGuard {
+    // Drain must also wait for terminal frames and metrics to be finalized.
+    _permit: OwnedSemaphorePermit,
     metrics: Arc<ServerMetrics>,
     cmpl_id: String,
     activity: Arc<ActivityTracker>,
@@ -246,7 +243,11 @@ pub(crate) fn reject_bad_request(
     )
 }
 
-fn reject_unavailable(metrics: &ServerMetrics, message: &str, code: &'static str) -> Response {
+pub(crate) fn reject_unavailable(
+    metrics: &ServerMetrics,
+    message: &str,
+    code: &'static str,
+) -> Response {
     metrics.record_http_rejection(503);
     let mut resp = openai_error_response(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -401,29 +402,29 @@ impl ModelSession {
     }
 
     pub(crate) async fn drain_active_slots(&self, force: bool, drain_secs: u64) -> bool {
-        let mut effective_force = force;
         if force {
-            self.cancel.cancel();
+            self.cancel();
         }
-        let total = self.max_batch_size() as u32;
-        if drain_secs == 0 && !force {
-            if self.gpu_semaphore.try_acquire_many(total).is_err() {
-                self.cancel.cancel();
-                effective_force = true;
-            }
-        } else if !matches!(
+        let permits = if drain_secs == 0 && !force {
+            self.try_acquire_all_slots()
+        } else {
             tokio::time::timeout(
                 Duration::from_secs(drain_secs.max(1)),
-                self.gpu_semaphore.acquire_many(total),
+                self.gpu_semaphore
+                    .acquire_many(self.max_batch_size() as u32),
             )
-            .await,
-            Ok(Ok(_))
-        ) {
+            .await
+            .ok()
+            .and_then(Result::ok)
+        };
+        // A request admitted before drain can still be tokenizing. Seal the old
+        // session before releasing the permits so it cannot reach a retired runner.
+        self.gpu_semaphore.close();
+        self.cancel();
+        if permits.is_none() {
             tracing::warn!(model = %self.model_id, timeout_secs = drain_secs, "drain timed out; escalating to force cancel");
-            self.cancel.cancel();
-            effective_force = true;
         }
-        effective_force
+        force || permits.is_none()
     }
 
     pub(crate) fn new_detokenizer(&self) -> IncrementalDetokenizer<'_> {
@@ -913,29 +914,20 @@ impl ModelSession {
         let engine_task = tokio::spawn(async move {
             let permit = admitted.acquire(&task_cancel).await;
             let t_run = Instant::now();
-            let _permit = match permit {
-                Some(Ok(permit)) => permit,
-                Some(Err(_)) => {
-                    return (
-                        t_run,
-                        Err(InferenceError::Execution("server shutting down".into())),
-                        None,
-                    )
-                }
-                None => {
-                    return (
-                        t_run,
-                        Ok(GenMetrics {
-                            cancelled: true,
-                            ..GenMetrics::default()
-                        }),
-                        None,
-                    )
-                }
+            let Some(permit) = permit else {
+                return (
+                    t_run,
+                    Ok(GenMetrics {
+                        cancelled: true,
+                        ..GenMetrics::default()
+                    }),
+                    None,
+                );
             };
             activity.mark_activity();
             metrics.begin_request_with_id(&cmpl_id, prompt_len, 0);
             let guard = ActiveRequestGuard {
+                _permit: permit,
                 metrics,
                 cmpl_id,
                 activity,

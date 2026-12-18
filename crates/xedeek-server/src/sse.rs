@@ -568,11 +568,16 @@ pub(crate) fn spawn_sse_response(
             }
             (_, Ok(m)) => {
                 final_metrics = m;
-                let shutdown_hit = session.is_cancelled();
-                if !shutdown_hit
-                    && drain.end != DrainEnd::Closed
-                    && (!final_metrics.cancelled || hit_stop)
-                {
+                if session.is_cancelled() {
+                    finish_reason = "shutdown";
+                    sse_tx.finish_error(
+                        "Server shutting down or model unloading",
+                        "server_error",
+                        Some("server_shutting_down"),
+                    );
+                } else if drain.end == DrainEnd::Closed || (final_metrics.cancelled && !hit_stop) {
+                    finish_reason = "disconnect";
+                } else {
                     let mut events = Vec::new();
                     if !hit_stop {
                         emitter.emit_batch(&drain.tail, &[], |_| String::new(), &mut events);
@@ -627,12 +632,6 @@ pub(crate) fn spawn_sse_response(
                         make_timings_json(wall_s, queue_wait_ms, ttft_ms, tpot_ms, &final_metrics);
                     emitter.push_final_chunks(finish_reason, usage, timings, &mut events);
                     sse_tx.finish(events);
-                } else {
-                    finish_reason = if shutdown_hit {
-                        "shutdown"
-                    } else {
-                        "disconnect"
-                    };
                 }
             }
             (_, Err(err)) => {
