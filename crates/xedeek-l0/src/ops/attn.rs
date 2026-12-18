@@ -3,7 +3,7 @@
 use crate::catalog::ComputeSink;
 use crate::error::L0Result;
 use crate::event::Event;
-use crate::hot_kernels::HotKernel;
+use crate::hot_kernels::{HotKernel, GQA256_SPLITS};
 use crate::launch_args;
 use crate::module::LaunchArgs;
 use crate::ops_common::{ceil_div, check_gqa_dims, check_grid_u32, resolve_gate};
@@ -217,7 +217,7 @@ impl AttnKernels<'_> {
         let (has_gate, gate_idx) = resolve_gate(p.attn_gate, p.gate_type);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Gqa256Decode { gate_idx },
-            1d(32, (p.m * p.n_heads) as u32),
+            1d(GQA256_SPLITS, (p.m * p.n_heads) as u32),
             [
                 i32: p.n_heads, i32: p.n_heads / p.n_kv_heads, opt: p.pos_start_dev, i32: p.pos_start_imm,
                 ptr: p.q_rot, i32: p.n_heads * 256, ptr: p.kv.page_table, i32: p.n_kv_heads,
@@ -437,7 +437,7 @@ impl AttnKernels<'_> {
         let (has_gate, gate_idx) = resolve_gate(p.attn_gate, p.gate_type);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Gqa256SparseDecode { gate_idx },
-            1d(16, (p.m * p.n_heads) as u32),
+            1d(GQA256_SPLITS, (p.m * p.n_heads) as u32),
             [
                 i32: p.n_heads, i32: p.n_heads / p.n_kv_heads, ptr: p.row_counts, ptr: p.q_rot,
                 i32: p.n_heads * 256, ptr: p.row_slots, i32: p.row_slot_stride, i32: p.n_kv_heads,
@@ -466,7 +466,7 @@ impl AttnKernels<'_> {
         let (has_gate, gate_idx) = resolve_gate(p.attn_gate, p.gate_type);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Gqa256UsmSparseDecode { gate_idx },
-            1d(16, (p.m * p.n_heads) as u32),
+            1d(GQA256_SPLITS, (p.m * p.n_heads) as u32),
             [
                 i32: p.n_heads, i32: p.n_heads / p.n_kv_heads, ptr: p.row_counts, ptr: p.q_rot,
                 i32: p.n_heads * 256, ptr: p.row_slots, i32: p.row_slot_stride, i32: p.n_kv_heads,
