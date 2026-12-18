@@ -105,7 +105,6 @@ fn run_chunk_for_last(
     want_logits: bool,
     allow_eplb: bool,
 ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-    target.moe_exec.flush_and_save(None)?;
     let (max_ctx, max_chunk_m) = (target.max_ctx, target.max_chunk_m);
     run_paged_chunk_slot(
         target,
@@ -142,7 +141,6 @@ pub(crate) fn forward_batch_decode_impl(
     out_vals: &mut [f32],
     out_ids: &mut [i32],
 ) -> Result<(), EngineError> {
-    target.moe_exec.flush_and_save(None)?;
     let (max_slots, max_ctx) = (target.kv.max_slots().min(MAX_VERIFY_M), target.max_ctx);
     run_paged_batch_decode(
         target,
@@ -180,7 +178,6 @@ pub(crate) fn verify_batch_impl(
         out_topk_vals,
         out_topk_ids,
         |st| {
-            st.moe_exec.flush_and_save(None)?;
             st.last_verify_pos_start = pos_start;
             st.last_verify_m = tokens.len();
             Ok(())

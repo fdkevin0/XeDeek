@@ -389,7 +389,7 @@ impl HybridMoeExec {
         &mut self,
         hot_order_path: Option<&Path>,
     ) -> Result<(), EngineError> {
-        self.flush_pending_promotions()?;
+        self.finish_pending_promotion(None)?;
         if let Some(path) = hot_order_path {
             let _ = save_persisted_hot_order(path, &self.residency);
         }
@@ -398,7 +398,7 @@ impl HybridMoeExec {
 
     /// Flushes pending promotions, clears deferred verify routes, and optionally resets the prefill window.
     pub(crate) fn reset(&mut self, clear_prefill_window: bool) -> Result<(), EngineError> {
-        self.flush_pending_promotions()?;
+        self.finish_pending_promotion(None)?;
         if clear_prefill_window {
             self.residency.reset_prefill_window(0);
         }
@@ -426,6 +426,7 @@ impl HybridMoeExec {
         allow_eplb: bool,
         defer_residency: bool,
     ) -> Result<(), EngineError> {
+        self.finish_pending_promotion(Some(moe_idx))?;
         if m == 1 {
             if defer_residency && self.cfg.hot_cap < self.cfg.num_experts {
                 self.last_verify_routes_pending = true;
@@ -466,12 +467,19 @@ impl HybridMoeExec {
         }
     }
 
-    fn flush_pending_promotions(&mut self) -> Result<(), EngineError> {
-        if let Some(sw) = self.pending_promo.take() {
+    /// Only the destination layer reads the replaced weights and slot row. A staging
+    /// buffer reuse or lifecycle drain passes no layer and always requires completion.
+    fn finish_pending_promotion(&mut self, next_layer: Option<usize>) -> Result<(), EngineError> {
+        let Some(sw) = self.pending_promo else {
+            return Ok(());
+        };
+        if next_layer.is_none_or(|layer| layer == sw.layer_idx as usize) {
             self.ev_promo.wait()?;
-            self.ev_promo.reset()?;
-            self.residency.finish_swap(&sw)?;
+        } else if !self.ev_promo.is_complete()? {
+            return Ok(());
         }
+        self.residency.finish_swap(&sw)?;
+        self.pending_promo = None;
         Ok(())
     }
 
@@ -510,12 +518,10 @@ impl HybridMoeExec {
             );
         }
 
-        self.flush_pending_promotions()?;
         {
             let list = runtime.compute()?;
             self.enqueue_route_d2h(ws_arena, list, d_norm, sc, 1, true)?;
             if self.cfg.hot_cap > 0 {
-                self.ev_hot_moe.reset()?;
                 let d_slot_row = self.d_slot_table.device_addr() + ((moe_idx * num_e * 2) as u64);
                 MoeKernels::new(catalog).moe_build_hot_pack_dev(
                     list,
@@ -541,7 +547,6 @@ impl HybridMoeExec {
                     sc.d_hot_wts.addr,
                     top_k as i32,
                 )?;
-                list.barrier(Some(&self.ev_hot_moe), &[])?;
             }
         }
 
@@ -763,7 +768,6 @@ impl HybridMoeExec {
             return self.launch_grouped_hot(catalog, list, hot, sc, meta, d_norm.addr, d_res, m);
         }
 
-        self.flush_pending_promotions()?;
         {
             let list = runtime.compute()?;
             self.enqueue_route_d2h(ws_arena, list, d_norm, sc, m, is_hybrid)?;
@@ -969,7 +973,7 @@ impl HybridMoeExec {
         let Some(dec) = decisions.into_iter().next() else {
             return Ok(());
         };
-        self.flush_pending_promotions()?;
+        self.finish_pending_promotion(None)?;
 
         let swap = self.residency.prepare_swap(&dec)?;
         let eid = dec.promote_expert as usize;
@@ -979,6 +983,12 @@ impl HybridMoeExec {
         let dn_gs = (self.cfg.dn_quant == ExpertQuant::Nvfp4G16)
             .then(|| self.expert_store.dn_global_scale(moe_idx, eid));
 
+        // BCS may still be waiting on the previous compute event while unrelated
+        // layers run. Re-arm it only after the previous promotion has completed.
+        if wait_hot_moe {
+            self.ev_hot_moe.reset()?;
+            runtime.compute()?.barrier(Some(&self.ev_hot_moe), &[])?;
+        }
         let copy = runtime.copy()?;
         let wait_ev = [&self.ev_hot_moe];
         let first_copy_wait = if wait_hot_moe { &wait_ev[..] } else { &[] };
