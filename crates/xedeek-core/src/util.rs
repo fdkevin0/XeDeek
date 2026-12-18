@@ -248,7 +248,8 @@ impl Drop for AtomicTempFile {
     }
 }
 
-/// Atomically writes `bytes` to `path` via temp file, `sync_data()`, rename, and dir sync.
+/// Atomically replaces `path` and syncs the parent directory on Unix.
+/// A directory sync error can leave the rename visible but not durable.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -259,9 +260,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     tmp.write_all(bytes)?;
     tmp.sync_data()?;
     tmp.persist(path)?;
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
     Ok(())
 }
 

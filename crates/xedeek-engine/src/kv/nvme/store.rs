@@ -549,7 +549,7 @@ impl NvmePrefixStore {
     }
 
     /// Waits for queued writes and prefetches and attempts to publish the dirty index.
-    /// A failed publication keeps the previous snapshot and leaves edits pending for retry.
+    /// A failed publication retains the previous blocks and leaves edits pending for retry.
     pub fn flush(&self) {
         let mut q = lock(&self.shared.queue_mutex);
         q.flush_requested = true;
