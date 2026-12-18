@@ -119,17 +119,7 @@ pub fn load_flash_next_model(
         ExpertQuant::from_tensor_dtype(dn_dt)?,
     );
     let nvfp4 = (gu_q == ExpertQuant::Nvfp4G16, dn_q == ExpertQuant::Nvfp4G16);
-    let (gu_qw_u32, gu_sc_bytes) = (
-        gu_q.qweight_u32_count(2 * inter, h),
-        gu_q.scale_bytes(2 * inter, h),
-    );
-    let (dn_qw_u32, dn_sc_bytes) = (dn_q.qweight_u32_count(h, inter), dn_q.scale_bytes(h, inter));
-    let lens = ExpertByteLens {
-        gu_qw: gu_qw_u32 * 4,
-        gu_sc: gu_sc_bytes,
-        dn_qw: dn_qw_u32 * 4,
-        dn_sc: dn_sc_bytes,
-    };
+    let lens = ExpertByteLens::compute(gu_q, dn_q, h, inter);
     let dhc_summary = summarize_manifest_dhc(&manifest)?;
     let (dhc_lr, dhc_upk) = (dhc_summary.max_lowrank, dhc_summary.max_up_k_pad);
     let (ple_mode, ple_q) = match manifest.ple_meta.as_ref() {
@@ -244,7 +234,7 @@ pub fn load_flash_next_model(
     } else {
         format!("{root}embed_tokens")
     };
-    let exp_b = lens.gu_qw + lens.gu_sc + lens.dn_qw + lens.dn_sc;
+    let exp_b = lens.total_bytes();
     let tot_cold = (nl as u64)
         .saturating_mul(num_e as u64)
         .saturating_mul(exp_b as u64);
@@ -388,7 +378,7 @@ pub fn load_flash_next_model(
         opts.pcie_miss_cap
     };
     let dims = (max_ctx, max_batch_size, dhc_lr, dhc_upk, pcie_miss_cap);
-    let ep = [lens.gu_qw, lens.gu_sc, lens.dn_qw, lens.dn_sc];
+    let ep = lens.as_bytes_array();
     let fl = (tp.need_qkv_planar, nvfp4.0, nvfp4.1);
     let (workspace_arena, ws) = alloc_workspace(&cfg, &ctx, list, dims, ep, fl)?;
     let workspace_vram_bytes = workspace_arena.total_allocated_bytes() as u64;
@@ -454,10 +444,7 @@ pub fn load_flash_next_model(
         hf_fingerprint: manifest.fingerprint,
         gu_quant: gu_q,
         dn_quant: dn_q,
-        gu_qw_u32,
-        gu_sc_bytes,
-        dn_qw_u32,
-        dn_sc_bytes,
+        expert_lens: lens,
         layer_experts_gu_gs: uploaded.gu_gs,
         layer_experts_dn_gs: uploaded.dn_gs,
         nvfp4_seq,

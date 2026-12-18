@@ -6,7 +6,7 @@ use crate::error::L0Result;
 use crate::event::Event;
 use crate::hot_kernels::HotKernel;
 use crate::ops_common::{ceil_div, check_gqa_dims, check_grid_u32, resolve_gate};
-use crate::{define_args, define_kernel_facade, ensure_l0_arg, launch_hot};
+use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
 define_args! {
     /// Typed arguments for [`GdnKernels::gdn_conv1d_silu`].
@@ -59,12 +59,13 @@ define_kernel_facade!(
 );
 
 #[inline]
-const fn gdn_dims(p: &GdnRecurrentArgs) -> (i32, u64, u64) {
-    (
-        p.num_v_heads / p.num_k_heads,
-        (p.num_k_heads as u64) * 128,
-        (p.num_v_heads as u64) * 128,
-    )
+fn gdn_dims(name: &str, m: i32, v_heads: i32, k_heads: i32) -> L0Result<(i32, u64, u64)> {
+    check_gqa_dims(name, m, v_heads, k_heads)?;
+    Ok((
+        v_heads / k_heads,
+        (k_heads as u64) * 128,
+        (v_heads as u64) * 128,
+    ))
 }
 
 impl GdnKernels<'_> {
@@ -83,8 +84,8 @@ impl GdnKernels<'_> {
             p.channels
         );
         let (has_bias, num_chunks) = (p.conv_bias.is_some(), p.channels / 64);
-        launch_hot!(
-            self.0, sink, HotKernel::GdnConv1dSilu { has_bias },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::GdnConv1dSilu { has_bias },
             1d(16, ceil_div(num_chunks, 16) as u32),
             [
                 i32: num_chunks, i32: p.channels, opt: p.ring_pos_dev, i32: p.ring_pos_imm,
@@ -119,8 +120,8 @@ impl GdnKernels<'_> {
         );
         let (has_bias, num_chunks) = (c.conv_bias.is_some(), c.channels / 64);
         let conv_wgs = ceil_div(num_chunks, 16);
-        launch_hot!(
-            self.0, sink, HotKernel::GdnAbConv1dSiluFused { m_idx: (c.m - 1) as usize, has_bias },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::GdnAbConv1dSiluFused { m_idx: (c.m - 1) as usize, has_bias },
             1d(16, (ab.num_v_heads + conv_wgs) as u32),
             [
                 i32: ab.num_v_heads, i32: ab.hidden, ptr: ab.wa, ptr: ab.wb, ptr: ab.x,
@@ -145,12 +146,12 @@ impl GdnKernels<'_> {
             "gdn_recurrent_step invalid m={}",
             p.m
         );
-        check_gqa_dims("gdn_recurrent_step", p.m, p.num_v_heads, p.num_k_heads)?;
+        let (kv_ratio, q_dim, v_dim) =
+            gdn_dims("gdn_recurrent_step", p.m, p.num_v_heads, p.num_k_heads)?;
         let (has_gate, gate_idx) = resolve_gate(p.z, p.gate_type);
-        let (kv_ratio, q_dim, v_dim) = gdn_dims(p);
         if p.m == 1 {
-            launch_hot!(
-                self.0, sink, HotKernel::GdnRecurrentM1 { gate_idx },
+            dispatch_kernel!(
+                self.0, sink, hot: HotKernel::GdnRecurrentM1 { gate_idx },
                 2d((16, 1), (1, p.num_v_heads as u32)),
                 [
                     i32: kv_ratio, ptr: p.qkv_conv, u64: q_dim, f32: p.eps, f32: p.q_scale,
@@ -160,8 +161,8 @@ impl GdnKernels<'_> {
                 signal, wait
             )
         } else {
-            launch_hot!(
-                self.0, sink, HotKernel::GdnRecurrentBatched { gate_idx },
+            dispatch_kernel!(
+                self.0, sink, hot: HotKernel::GdnRecurrentBatched { gate_idx },
                 2d((32, 1), (1, p.num_v_heads as u32)),
                 [
                     i32: p.m, i32: kv_ratio, ptr: p.qkv_conv, u64: 2 * q_dim + v_dim, u64: q_dim,
@@ -183,11 +184,11 @@ impl GdnKernels<'_> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        check_gqa_dims("gdn_recurrent_m2_pingpong", 1, p.num_v_heads, p.num_k_heads)?;
+        let (kv_ratio, q_dim, v_dim) =
+            gdn_dims("gdn_recurrent_m2_pingpong", 1, p.num_v_heads, p.num_k_heads)?;
         let (has_gate, gate_idx) = resolve_gate(p.z, p.gate_type);
-        let (kv_ratio, q_dim, v_dim) = gdn_dims(p);
-        launch_hot!(
-            self.0, sink, HotKernel::GdnRecurrentM2PingPong { gate_idx },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::GdnRecurrentM2PingPong { gate_idx },
             2d((32, 1), (1, p.num_v_heads as u32)),
             [
                 i32: kv_ratio, ptr: p.qkv_conv, u64: 2 * q_dim + v_dim, u64: q_dim, f32: p.eps,
@@ -213,16 +214,15 @@ impl GdnKernels<'_> {
             "gdn_recurrent_batched_pingpong invalid m={}",
             p.m
         );
-        check_gqa_dims(
+        let (kv_ratio, q_dim, v_dim) = gdn_dims(
             "gdn_recurrent_batched_pingpong",
             p.m,
             p.num_v_heads,
             p.num_k_heads,
         )?;
         let (has_gate, gate_idx) = resolve_gate(p.z, p.gate_type);
-        let (kv_ratio, q_dim, v_dim) = gdn_dims(p);
-        launch_hot!(
-            self.0, sink, HotKernel::GdnRecurrentBatchedPingPong { gate_idx },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::GdnRecurrentBatchedPingPong { gate_idx },
             2d((32, 1), (1, p.num_v_heads as u32)),
             [
                 i32: kv_ratio, i32: p.m, ptr: p.qkv_conv, u64: 2 * q_dim + v_dim, u64: q_dim,
@@ -268,10 +268,88 @@ impl GdnKernels<'_> {
             return Ok(());
         }
         let num_wgs = check_grid_u32("gdn_state_copy", total_chunks.div_ceil(32))?;
-        launch_hot!(
-            self.0, sink, HotKernel::GdnStateCopy, 1d(32, num_wgs),
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::GdnStateCopy, 1d(32, num_wgs),
             [u64: total_chunks, u64: conv_chunks, opt: src_conv, opt: dst_conv, opt: src_rec, opt: dst_rec],
             signal, wait
         )
+    }
+
+    /// Single-launch 36-layer GDN snapshot restore + `n_valid` replay (`n_valid in 0..=8`).
+    pub fn gdn_restore_and_replay_36l<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        conv_snap: u64,
+        rec_snap: u64,
+        conv_base: u64,
+        rec_base: u64,
+        replay_qkv: u64,
+        replay_a: u64,
+        replay_b: u64,
+        d_layer_weights: u64,
+        num_layers: i32,
+        n_valid: i32,
+        replay_max_m: i32,
+        pos_start: i32,
+        num_k_heads: i32,
+        num_v_heads: i32,
+        eps: f32,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        let (kv_ratio, q_dim, v_dim) = gdn_dims(
+            "gdn_restore_and_replay_36l",
+            num_layers,
+            num_v_heads,
+            num_k_heads,
+        )?;
+        let channels = 2 * q_dim + v_dim;
+        ensure_l0_arg!(
+            (0..=8).contains(&n_valid)
+                && (n_valid == 0 || (replay_max_m >= n_valid && pos_start >= 0
+                    && pos_start.checked_add(n_valid - 1).is_some()))
+                && channels <= i32::MAX as u64 / num_layers as u64,
+            "gdn_restore_and_replay_36l invalid: n_valid={n_valid}, replay_max_m={replay_max_m}, pos={pos_start}, layers={num_layers}, channels={channels}"
+        );
+        if n_valid == 0 {
+            return self.gdn_state_copy(
+                sink,
+                Some(conv_snap),
+                Some(rec_snap),
+                Some(conv_base),
+                Some(rec_base),
+                num_layers * (channels as i32),
+                num_layers * num_v_heads,
+                128,
+                signal,
+                wait,
+            );
+        }
+        let mut slot_src = [-1i32; 4];
+        for tok in (n_valid - 4).max(0)..n_valid {
+            slot_src[((pos_start + tok) & 3) as usize] = tok;
+        }
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::GdnRestoreAndReplay36l,
+            2d((16, 1), (1, (num_layers * num_v_heads) as u32)),
+            [i32: num_v_heads, i32: kv_ratio, u64: channels, i32: replay_max_m,
+             i32: n_valid, ptr: d_layer_weights, ptr: conv_snap, ptr: conv_base, ptr: replay_qkv,
+             i32: slot_src[0], i32: slot_src[1], i32: slot_src[2], i32: slot_src[3],
+             i32: (channels / 64) as i32, u64: q_dim, i32: pos_start, f32: eps,
+             ptr: replay_a, ptr: replay_b, ptr: rec_snap, ptr: rec_base],
+            signal, wait
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gdn_requires_a_whole_number_of_value_heads_per_key() {
+        assert_eq!(gdn_dims("replay", 36, 8, 2).unwrap(), (4, 256, 1024));
+        assert!(gdn_dims("replay", 36, 8, 0).is_err());
+        assert!(gdn_dims("replay", 36, 8, 3).is_err());
     }
 }

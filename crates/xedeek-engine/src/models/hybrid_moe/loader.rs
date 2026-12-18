@@ -8,7 +8,7 @@ use xedeek_hf::{inspect_hf_dir, load_moe_experts_layer, probe_expert_dtypes, Saf
 use xedeek_l0::{DeviceArena, KernelCatalog, KernelUnit, L0Context, L0Runtime, PinnedHostBuffer};
 
 use crate::arena_upload::run_two_pass;
-use crate::causal_target::{AuxCaptureBuf, DevSlice, ExpertQuant, MAX_VERIFY_M};
+use crate::causal_target::{AuxCaptureBuf, DevSlice, ExpertByteLens, ExpertQuant, MAX_VERIFY_M};
 use crate::flash_next::prep::budget::PREFILL_CHUNK_M;
 use crate::hybrid_moe::hot_order::{
     hot_order_cache_path, seed_layer_hot_order, try_load_persisted_hot_order,
@@ -20,8 +20,8 @@ use crate::hybrid_moe::workspace::HybridMoeWorkspace;
 use crate::kv::paged::{PagedKvConfig, PagedKvDevice};
 use crate::lm_head::LmHeadDevice;
 use crate::models::hybrid_moe_exec::{
-    compute_expert_byte_lens, upload_initial_hot_experts, HotExpertSlices, HybridMoeExec,
-    HybridMoeExecConfig, OwnedExpertStore, OwnedLayerExperts,
+    upload_initial_hot_experts, HotExpertSlices, HybridMoeExec, HybridMoeExecConfig,
+    OwnedExpertStore, OwnedLayerExperts,
 };
 use crate::models::loader::{load_embed_and_lm_head, QkvWeight};
 use crate::models::nvme_cache::{NvmeStateCache, NVME_STAGE_CAP_BYTES};
@@ -104,10 +104,10 @@ pub(crate) fn load_state(
     let (gu_dt, dn_dt) = probe_expert_dtypes(&loader, layer_prefix, 0, manifest.moe_quant);
     let gu_quant = ExpertQuant::from_tensor_dtype(gu_dt)?;
     let dn_quant = ExpertQuant::from_tensor_dtype(dn_dt)?;
-    let lens = compute_expert_byte_lens(gu_quant, dn_quant, hidden, inter);
+    let lens = ExpertByteLens::compute(gu_quant, dn_quant, hidden, inter);
     let expert_gs_bytes = usize::from(gu_quant == ExpertQuant::Nvfp4G16) * 8
         + usize::from(dn_quant == ExpertQuant::Nvfp4G16) * 4;
-    let expert_bytes = lens.gu_qw + lens.gu_sc + lens.dn_qw + lens.dn_sc;
+    let expert_bytes = lens.total_bytes();
 
     let ctx = L0Context::new()?;
     let budget = resolve_vram_budget(

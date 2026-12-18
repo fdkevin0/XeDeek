@@ -13,11 +13,12 @@ use xedeek_l0::{
     DeviceArena, DeviceBuffer, Event, KernelCatalog, L0Context, L0Runtime, PinnedHostBuffer,
 };
 
-use crate::causal_target::{DenseNvfp4SeqBuf, ExpertQuant};
+use crate::causal_target::{DenseNvfp4SeqBuf, ExpertByteLens, ExpertQuant, Nvfp4ColdExpertView};
 pub use crate::flash_next::model_config_types::{
     ColdExpertBackingOverride, DevSlice, DynamicHcDeviceWeights, FlashNextLoadOptions,
     LinearWeight, PleRamQuant, WeightQuant, MAX_FLASH_NEXT_BATCH_SIZE,
 };
+use crate::flash_next::moe_exec::{ColdExpertSource, ColdMoeSpec, HotExpertSlices};
 use crate::flash_next::moe_packs::{LblHostWorkspace, PrefillMoeScratch};
 use crate::flash_next::prep::hot_order::save_persisted_hot_order;
 use crate::flash_next::prep::kv_paged::{KvPageLayout, KvSlotAllocator};
@@ -106,6 +107,21 @@ pub struct LayerDeviceWeights {
     pub(crate) hot_dn_qw: DevSlice,
     pub(crate) hot_dn_sc: DevSlice,
     pub(crate) hot_dn_gs: DevSlice,
+}
+
+impl LayerDeviceWeights {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn hot_slices(&self) -> HotExpertSlices {
+        HotExpertSlices {
+            gu_qw: self.hot_gu_qw,
+            gu_sc: self.hot_gu_sc,
+            gu_gs: self.hot_gu_gs,
+            dn_qw: self.hot_dn_qw,
+            dn_sc: self.hot_dn_sc,
+            dn_gs: self.hot_dn_gs,
+        }
+    }
 }
 
 enum ColdExpertStorage {
@@ -284,14 +300,26 @@ impl HostLayerColdExperts {
         })
     }
 
+    /// Returns a zero-copy [`CpuExpertView`] for `expert_id` using [`ExpertByteLens`].
+    pub(crate) fn view_with_lens(
+        &self,
+        expert_id: usize,
+        lens: ExpertByteLens,
+    ) -> Result<CpuExpertView<'_>, EngineError> {
+        self.view(
+            expert_id,
+            lens.gu_qw_u32(),
+            lens.gu_sc_f16(),
+            lens.dn_qw_u32(),
+            lens.dn_sc_f16(),
+        )
+    }
+
     /// Returns raw byte slices `[gu_qw, gu_sc, dn_qw, dn_sc]` for `expert_id` across all expert formats.
     pub(crate) fn view_raw_bytes(
         &self,
         expert_id: usize,
-        gu_qw_b: usize,
-        gu_sc_b: usize,
-        dn_qw_b: usize,
-        dn_sc_b: usize,
+        lens: ExpertByteLens,
     ) -> Result<[&[u8]; 4], EngineError> {
         let (gu_qw, gu_sc, gu_nv_sc, dn_qw, dn_sc, dn_nv_sc) = self.slices();
         let gu_sc_all = if gu_nv_sc.is_empty() {
@@ -305,39 +333,76 @@ impl HostLayerColdExperts {
             dn_nv_sc
         };
         Ok([
-            slice_owned_expert(bytemuck::cast_slice(gu_qw), expert_id, gu_qw_b, "gu_qw")?,
-            slice_owned_expert(gu_sc_all, expert_id, gu_sc_b, "gu_sc")?,
-            slice_owned_expert(bytemuck::cast_slice(dn_qw), expert_id, dn_qw_b, "dn_qw")?,
-            slice_owned_expert(dn_sc_all, expert_id, dn_sc_b, "dn_sc")?,
+            slice_owned_expert(bytemuck::cast_slice(gu_qw), expert_id, lens.gu_qw, "gu_qw")?,
+            slice_owned_expert(gu_sc_all, expert_id, lens.gu_sc, "gu_sc")?,
+            slice_owned_expert(bytemuck::cast_slice(dn_qw), expert_id, lens.dn_qw, "dn_qw")?,
+            slice_owned_expert(dn_sc_all, expert_id, lens.dn_sc, "dn_sc")?,
         ])
     }
 
-    /// Returns a zero-copy [`crate::causal_target::Nvfp4ColdExpertView`] for `expert_id`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors NVFP4 cold-expert dimensions and per-expert FP32 global scales"
-    )]
+    /// Returns a zero-copy [`Nvfp4ColdExpertView`] for `expert_id`.
     pub(crate) fn view_nvfp4(
         &self,
         expert_id: usize,
-        gu_qw_u32: usize,
-        gu_sc_u8: usize,
-        dn_qw_u32: usize,
-        dn_sc_u8: usize,
+        lens: ExpertByteLens,
         gate_s2: f32,
         up_s2: f32,
         down_s2: f32,
-    ) -> Result<crate::causal_target::Nvfp4ColdExpertView<'_>, EngineError> {
+    ) -> Result<Nvfp4ColdExpertView<'_>, EngineError> {
         let (gu_qw, _, gu_nv_sc, dn_qw, _, dn_nv_sc) = self.slices();
-        Ok(crate::causal_target::Nvfp4ColdExpertView {
-            gate_up_qw: slice_owned_expert(gu_qw, expert_id, gu_qw_u32, "gu_qw")?,
-            gate_up_sc: slice_owned_expert(gu_nv_sc, expert_id, gu_sc_u8, "gu_sc")?,
+        Ok(Nvfp4ColdExpertView {
+            gate_up_qw: slice_owned_expert(gu_qw, expert_id, lens.gu_qw_u32(), "gu_qw")?,
+            gate_up_sc: slice_owned_expert(gu_nv_sc, expert_id, lens.gu_sc, "gu_sc")?,
             gate_s2,
             up_s2,
-            down_qw: slice_owned_expert(dn_qw, expert_id, dn_qw_u32, "dn_qw")?,
-            down_sc: slice_owned_expert(dn_nv_sc, expert_id, dn_sc_u8, "dn_sc")?,
+            down_qw: slice_owned_expert(dn_qw, expert_id, lens.dn_qw_u32(), "dn_qw")?,
+            down_sc: slice_owned_expert(dn_nv_sc, expert_id, lens.dn_sc, "dn_sc")?,
             down_s2,
         })
+    }
+}
+
+/// Borrowed cold-expert view source combining one layer's [`HostLayerColdExperts`],
+/// [`ExpertByteLens`], and optional per-expert NVFP4 global scales.
+#[derive(Clone, Copy)]
+pub(crate) struct HostColdLayerSource<'a> {
+    host: &'a HostLayerColdExperts,
+    lens: ExpertByteLens,
+    gu_gs: &'a [f32],
+    dn_gs: &'a [f32],
+}
+
+impl<'a> HostColdLayerSource<'a> {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new(
+        host: &'a HostLayerColdExperts,
+        lens: ExpertByteLens,
+        gu_gs: &'a [f32],
+        dn_gs: &'a [f32],
+    ) -> Self {
+        Self {
+            host,
+            lens,
+            gu_gs,
+            dn_gs,
+        }
+    }
+}
+
+impl<'a> ColdExpertSource<'a> for HostColdLayerSource<'a> {
+    fn cpu_view(&self, eid: usize) -> Result<CpuExpertView<'a>, EngineError> {
+        self.host.view_with_lens(eid, self.lens)
+    }
+
+    fn nvfp4_view(&self, eid: usize) -> Result<Nvfp4ColdExpertView<'a>, EngineError> {
+        let [gate_s2, up_s2] = self
+            .gu_gs
+            .get(eid * 2..eid * 2 + 2)
+            .map_or([1.0, 1.0], |s| [s[0], s[1]]);
+        let down_s2 = self.dn_gs.get(eid).copied().unwrap_or(1.0);
+        self.host
+            .view_nvfp4(eid, self.lens, gate_s2, up_s2, down_s2)
     }
 }
 
@@ -829,10 +894,7 @@ pub struct LoadedModel {
     pub(crate) hf_fingerprint: String,
     pub(crate) gu_quant: ExpertQuant,
     pub(crate) dn_quant: ExpertQuant,
-    pub(crate) gu_qw_u32: usize,
-    pub(crate) gu_sc_bytes: usize,
-    pub(crate) dn_qw_u32: usize,
-    pub(crate) dn_sc_bytes: usize,
+    pub(crate) expert_lens: ExpertByteLens,
     pub(crate) layer_experts_gu_gs: Vec<Vec<f32>>,
     pub(crate) layer_experts_dn_gs: Vec<Vec<f32>>,
     pub(crate) nvfp4_seq: Option<DenseNvfp4SeqBuf>,
@@ -929,6 +991,19 @@ pub struct LoadedModel {
 const HOT_ORDER_CHECKPOINT_ROUTES: u64 = 4096;
 
 impl LoadedModel {
+    #[inline]
+    #[must_use]
+    pub(crate) fn cold_moe_spec(&self) -> ColdMoeSpec {
+        ColdMoeSpec {
+            gu_quant: self.gu_quant,
+            dn_quant: self.dn_quant,
+            hidden: self.config.hidden_size as usize,
+            inter: self.config.moe_intermediate_size as usize,
+            swiglu_gate_cap: self.config.swiglu_gate_cap,
+            swiglu_up_cap: self.config.swiglu_up_cap,
+        }
+    }
+
     /// Configures dynamic MoE top-p expert pruning (`top_p >= 1.0` disables pruning).
     pub fn set_moe_top_p(&mut self, top_p: f32, min_k: usize) {
         let top_k = self.config.num_experts_per_tok.max(1) as usize;
@@ -1283,13 +1358,19 @@ mod tests {
         assert_eq!(v1.down_qw, &[8]);
         assert_eq!(v1.down_sc, &[10]);
 
-        let nv1 = cold.view_nvfp4(1, 2, 1, 1, 1, 0.5, 0.25, 0.75).unwrap();
+        let nv_lens = ExpertByteLens {
+            gu_qw: 8,
+            gu_sc: 1,
+            dn_qw: 4,
+            dn_sc: 1,
+        };
+        let nv1 = cold.view_nvfp4(1, nv_lens, 0.5, 0.25, 0.75).unwrap();
         assert_eq!(nv1.gate_up_qw, &[3, 4]);
         assert_eq!(nv1.gate_up_sc, &[12]);
         assert_eq!(nv1.down_qw, &[8]);
         assert_eq!(nv1.down_sc, &[14]);
 
-        let raw = cold.view_raw_bytes(1, 8, 1, 4, 1).unwrap();
+        let raw = cold.view_raw_bytes(1, nv_lens).unwrap();
         assert_eq!(raw[1], &[12]);
         assert_eq!(raw[3], &[14]);
 

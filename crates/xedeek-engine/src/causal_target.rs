@@ -958,12 +958,70 @@ impl ConstrainedSampler {
 }
 
 /// Per-expert byte lengths for packed gate+up and down projections shared across MoE loaders.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ExpertByteLens {
     pub(crate) gu_qw: usize,
     pub(crate) gu_sc: usize,
     pub(crate) dn_qw: usize,
     pub(crate) dn_sc: usize,
+}
+
+impl ExpertByteLens {
+    /// Computes per-expert packed byte lengths `(gu_qw, gu_sc, dn_qw, dn_sc)` for `(hidden, inter)`.
+    #[must_use]
+    pub(crate) fn compute(
+        gu_quant: ExpertQuant,
+        dn_quant: ExpertQuant,
+        hidden: usize,
+        inter: usize,
+    ) -> Self {
+        Self {
+            gu_qw: gu_quant.qweight_u32_count(2 * inter, hidden) * 4,
+            gu_sc: gu_quant.scale_bytes(2 * inter, hidden),
+            dn_qw: dn_quant.qweight_u32_count(hidden, inter) * 4,
+            dn_sc: dn_quant.scale_bytes(hidden, inter),
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn total_bytes(self) -> usize {
+        self.gu_qw + self.gu_sc + self.dn_qw + self.dn_sc
+    }
+
+    #[must_use]
+    pub(crate) const fn gu_bytes(self) -> usize {
+        self.gu_qw + self.gu_sc
+    }
+
+    #[must_use]
+    pub(crate) const fn dn_bytes(self) -> usize {
+        self.dn_qw + self.dn_sc
+    }
+
+    #[must_use]
+    pub(crate) const fn as_bytes_array(self) -> [usize; 4] {
+        [self.gu_qw, self.gu_sc, self.dn_qw, self.dn_sc]
+    }
+
+    #[must_use]
+    pub(crate) const fn gu_qw_u32(self) -> usize {
+        self.gu_qw / 4
+    }
+
+    #[must_use]
+    pub(crate) const fn dn_qw_u32(self) -> usize {
+        self.dn_qw / 4
+    }
+
+    #[must_use]
+    pub(crate) const fn gu_sc_f16(self) -> usize {
+        self.gu_sc / 2
+    }
+
+    #[must_use]
+    pub(crate) const fn dn_sc_f16(self) -> usize {
+        self.dn_sc / 2
+    }
 }
 
 /// Sends a `TokenBatch` on a bounded `tokio::sync::mpsc::Sender` from the synchronous

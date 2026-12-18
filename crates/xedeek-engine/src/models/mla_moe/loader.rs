@@ -13,15 +13,15 @@ use xedeek_hf::{
 use xedeek_l0::{DeviceArena, KernelCatalog, KernelUnit, L0Context, L0Runtime, PinnedHostBuffer};
 
 use crate::arena_upload::{alloc_arena_slices, alloc_arena_vec, run_two_pass, WeightPass};
-use crate::causal_target::{upload_buf, DevSlice, ExpertQuant};
+use crate::causal_target::{upload_buf, DevSlice, ExpertByteLens, ExpertQuant};
 use crate::flash_next::moe_packs::SIZEOF_PREFILL_MOE_META;
 use crate::flash_next::prep::budget::{
     compute_auto_vram_cap_bytes, PREFILL_CHUNK_M, VRAM_ARENA_ALIGN,
 };
-use crate::lm_head::WeightQuant;
+use crate::linear_dispatch::{upload_packed_linear_arena, LinearWeight, WeightQuant};
 use crate::models::hybrid_moe_exec::{
-    compute_expert_byte_lens, upload_initial_hot_experts, HotExpertSlices, HybridMoeExec,
-    HybridMoeExecConfig, MoeDeviceScratch, OwnedExpertStore, OwnedLayerExperts,
+    upload_initial_hot_experts, HotExpertSlices, HybridMoeExec, HybridMoeExecConfig,
+    MoeDeviceScratch, OwnedExpertStore, OwnedLayerExperts,
 };
 use crate::models::loader::load_embed_and_lm_head;
 use crate::models::nvme_cache::{NvmeStateCache, NVME_STAGE_CAP_BYTES};
@@ -141,7 +141,7 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
 
     let gu_quant = ExpertQuant::from_tensor_dtype(manifest.gu_dtype)?;
     let dn_quant = ExpertQuant::from_tensor_dtype(manifest.dn_dtype)?;
-    let lens = compute_expert_byte_lens(gu_quant, dn_quant, hidden, moe_inter);
+    let lens = ExpertByteLens::compute(gu_quant, dn_quant, hidden, moe_inter);
 
     let ctx = L0Context::new()?;
     let mut runtime = L0Runtime::new(ctx.clone());
@@ -423,12 +423,8 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
                                     DevSlice::from_alloc(arena, a_kvaw)?,
                                     DevSlice::from_alloc(arena, a_kvas)?,
                                 );
-                                qa_w = crate::lm_head::upload_packed_linear_arena(
-                                    arena, list, ring, &qp, qw, qs,
-                                )?;
-                                kva_w = crate::lm_head::upload_packed_linear_arena(
-                                    arena, list, ring, &kp, kw, ks,
-                                )?;
+                                qa_w = upload_packed_linear_arena(arena, list, ring, &qp, qw, qs)?;
+                                kva_w = upload_packed_linear_arena(arena, list, ring, &kp, kw, ks)?;
                                 Ok(())
                             })?;
                             (qa_w, kva_w)
@@ -491,20 +487,14 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
                             d_v,
                             kv_lora,
                         )?;
-                        let mut kvb = crate::lm_head::LinearWeight::default();
+                        let mut kvb = LinearWeight::default();
                         p.upload_with(|arena, list, ring| {
                             let (w, s) = (
                                 DevSlice::from_alloc(arena, a_kvb_w)?,
                                 DevSlice::from_alloc(arena, a_kvb_s)?,
                             );
-                            kvb = crate::lm_head::upload_packed_linear_arena(
-                                arena,
-                                list,
-                                ring,
-                                &packed.kv_b,
-                                w,
-                                s,
-                            )?;
+                            kvb =
+                                upload_packed_linear_arena(arena, list, ring, &packed.kv_b, w, s)?;
                             Ok(())
                         })?;
                         (

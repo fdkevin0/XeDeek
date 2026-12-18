@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use xedeek_core::ModelConfig;
+use xedeek_core::{build_rope_cos_sin_f32, ModelConfig};
 use xedeek_l0::{DeviceArena, DeviceBuffer, ImmediateList, L0Context, PinnedHostBuffer};
 
 use crate::arena_upload::alloc_arena_slices;
@@ -13,7 +13,6 @@ use crate::flash_next::model_types::{
     WorkspaceSlices,
 };
 use crate::flash_next::moe_packs::{DispatchPack, RoutedPack, GPU_VERIFY_TOPK};
-use crate::flash_next::multimodal::build_1d_rope_cos_sin;
 use crate::flash_next::prep::budget::{
     host_sparse_kv_vram_cap_for_layers, MAX_VERIFY_M, PREFILL_CHUNK_M,
 };
@@ -326,7 +325,7 @@ pub(crate) fn alloc_workspace(
             opt_sz(need_planar, qkv_b),
         ],
     )?;
-    let (cos_b, sin_b) = build_1d_rope_cos_sin(max_ctx, half_rot, cfg.rope_theta);
+    let (cos_b, sin_b) = build_rope_cos_sin_f32(max_ctx, half_rot * 2, cfg.rope_theta, None);
     with_upload_ring(ctx, list, |ring, list| {
         upload_bytes_arena(&mut a, list, ring, rope_cos, &cos_b)?;
         upload_bytes_arena(&mut a, list, ring, rope_sin, &sin_b)

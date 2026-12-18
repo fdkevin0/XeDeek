@@ -5,7 +5,7 @@ use crate::error::L0Result;
 use crate::event::Event;
 use crate::hot_kernels::HotKernel;
 use crate::ops_common::check_grid_u32;
-use crate::{define_args, define_kernel_facade, ensure_l0_arg, launch_hot};
+use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
 /// Weight quantization format for Dynamic Hyper-Connections (`dhc4_fused_*`) projections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,8 +114,8 @@ impl MiscKernels<'_> {
         } else {
             m
         };
-        launch_hot!(
-            self.0, sink, key, 1d((4 * st) as u32, (num_down_tiles + role2_wgs) as u32),
+        dispatch_kernel!(
+            self.0, sink, hot: key, 1d((4 * st) as u32, (num_down_tiles + role2_wgs) as u32),
             [
                 i32: hidden, i32: num_down_tiles, i32: up_k_pad, i32: lowrank, ptr: p.out_mid_pad,
                 ptr: p.x_hc, ptr: p.hc_norm_w, ptr: p.out_normed, bool: has_prev, opt: p.prev_h_post,
@@ -164,8 +164,8 @@ impl MiscKernels<'_> {
             1
         };
         let num_h_tiles = hidden / 16;
-        launch_hot!(
-            self.0, sink, key, 1d((wg_h_tiles * 4 * split_k) as u32, (num_h_tiles / wg_h_tiles) as u32),
+        dispatch_kernel!(
+            self.0, sink, hot: key, 1d((wg_h_tiles * 4 * split_k) as u32, (num_h_tiles / wg_h_tiles) as u32),
             [
                 i32: num_h_tiles, i32: num_k_groups, i32: hidden,
                 if m == 1 => { ptr: p.mid_pad, ptr: p.up_w },
@@ -242,14 +242,14 @@ impl MiscKernels<'_> {
                 2049..=4096 => (2, 64),
                 _ => (3, 64),
             };
-            return launch_hot!(
-                self.0, sink, HotKernel::RmsnormFast { idx }, 2d((tpr, 1), (1, m as u32)),
+            return dispatch_kernel!(
+                self.0, sink, hot: HotKernel::RmsnormFast { idx }, 2d((tpr, 1), (1, m as u32)),
                 [ptr: x, i32: hidden, ptr: out, i32: hidden / 64, ptr: weight, f32: 1.0f32 / (hidden as f32), f32: eps],
                 signal, wait
             );
         }
-        launch_hot!(
-            self.0, sink, HotKernel::RmsnormGeneric, 2d((32, 1), (1, m as u32)),
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::RmsnormGeneric, 2d((32, 1), (1, m as u32)),
             [ptr: x, i32: hidden, ptr: out, i32: hidden / 32, f32: eps, ptr: weight],
             signal, wait
         )
@@ -274,8 +274,8 @@ impl MiscKernels<'_> {
         );
         let chunks = (total / 128) as u64;
         let num_wgs = check_grid_u32("residual_add_f16", chunks.div_ceil(8))?;
-        launch_hot!(
-            self.0, sink, HotKernel::ResidualAddF16, 1d(8, num_wgs),
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::ResidualAddF16, 1d(8, num_wgs),
             [u64: chunks, ptr: a, ptr: b, ptr: out],
             signal, wait
         )
@@ -299,8 +299,8 @@ impl MiscKernels<'_> {
         );
         let total = (m as u64) * (hidden as u64);
         let num_wgs = check_grid_u32("embed_lookup", total.div_ceil(256))?;
-        launch_hot!(
-            self.0, sink, HotKernel::EmbedLookup, 1d(256, num_wgs),
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::EmbedLookup, 1d(256, num_wgs),
             [u64: total, i32: hidden, ptr: token_ids_dev, ptr: out_dev, ptr: embed_table_host_or_dev],
             signal, wait
         )
@@ -322,8 +322,8 @@ impl MiscKernels<'_> {
             m > 0 && vocab >= 64 && (vocab % 64) == 0 && logits.is_multiple_of(64),
             "gpu_argmax_f16_single requires m>0, vocab>=64 && %64==0, 64B logits (got m={m}, vocab={vocab})"
         );
-        launch_hot!(
-            self.0, sink, HotKernel::GpuArgmaxF16Single, 2d((64, 1), (1, m as u32)),
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::GpuArgmaxF16Single, 2d((64, 1), (1, m as u32)),
             [ptr: logits, i32: vocab, ptr: out_token_ids, opt: draft_vocab_map],
             signal, wait
         )
@@ -348,13 +348,13 @@ impl MiscKernels<'_> {
             (1..=16).contains(&m) && vocab >= 32_768 && (vocab % 64) == 0 && logits.is_multiple_of(64),
             "gpu_argmax_f16_2stage requires 1<=m<=16, vocab>=32768 && %64==0, 64B logits (got m={m}, vocab={vocab})"
         );
-        launch_hot!(
-            self.0, sink, HotKernel::GpuArgmaxF16Stage1, 2d((16, 1), (32, m as u32)),
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::GpuArgmaxF16Stage1, 2d((16, 1), (32, m as u32)),
             [ptr: logits, i32: vocab, ptr: scratch_vals, ptr: scratch_idxs],
             None, wait
         )?;
-        launch_hot!(
-            self.0, sink, HotKernel::GpuArgmaxF16Stage2, 1d(16, 1),
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::GpuArgmaxF16Stage2, 1d(16, 1),
             [i32: m, ptr: scratch_vals, ptr: scratch_idxs, i32: vocab, ptr: out_token_ids, opt: draft_vocab_map],
             signal, &[]
         )
@@ -376,8 +376,8 @@ impl MiscKernels<'_> {
             m > 0 && vocab > 0 && logits.is_multiple_of(64) && (m == 1 || (vocab % 16) == 0),
             "gpu_argmax_f32_single requires m>0, vocab>0, 64B logits (and vocab%16==0 for m>1) (got m={m}, vocab={vocab})"
         );
-        launch_hot!(
-            self.0, sink, HotKernel::GpuArgmaxF32Single, 2d((64, 1), (1, m as u32)),
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::GpuArgmaxF32Single, 2d((64, 1), (1, m as u32)),
             [ptr: logits, i32: vocab, ptr: out_token_ids, opt: draft_vocab_map],
             signal, wait
         )
@@ -405,13 +405,13 @@ impl MiscKernels<'_> {
                 && (m == 1 || (vocab % 16) == 0),
             "gpu_argmax_f32_2stage requires 1<=m<=16, vocab>=32768, 64B logits (and vocab%16==0 for m>1) (got m={m}, vocab={vocab})"
         );
-        launch_hot!(
-            self.0, sink, HotKernel::GpuArgmaxF32Stage1, 2d((16, 1), (32, m as u32)),
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::GpuArgmaxF32Stage1, 2d((16, 1), (32, m as u32)),
             [ptr: logits, i32: vocab, ptr: scratch_vals, ptr: scratch_idxs],
             None, wait
         )?;
-        launch_hot!(
-            self.0, sink, HotKernel::GpuArgmaxF32Stage2, 1d(16, 1),
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::GpuArgmaxF32Stage2, 1d(16, 1),
             [i32: m, ptr: scratch_vals, ptr: scratch_idxs, i32: vocab, ptr: out_token_ids, opt: draft_vocab_map],
             signal, &[]
         )
@@ -433,8 +433,8 @@ impl MiscKernels<'_> {
             (1..=16).contains(&m) && vocab >= 64 && (vocab % 64) == 0,
             "gpu_topk64_logits_f16 requires 1<=m<=16, vocab>=64 && %64==0 (got m={m}, vocab={vocab})"
         );
-        launch_hot!(
-            self.0, sink, HotKernel::GpuTopk64LogitsF16, 2d((64, 1), (1, m as u32)),
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::GpuTopk64LogitsF16, 2d((64, 1), (1, m as u32)),
             [ptr: d_logits_f16, i32: vocab, ptr: d_topk_vals, ptr: d_topk_ids],
             signal, wait
         )

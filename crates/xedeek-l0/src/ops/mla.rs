@@ -6,7 +6,7 @@ use crate::event::Event;
 use crate::hot_kernels::HotKernel;
 use crate::module::{GroupCount, GroupSize};
 use crate::ops_common::ceil_div;
-use crate::{define_args, define_kernel_facade, ensure_l0_arg, launch_hot};
+use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
 const MLA_KV_LORA_RANK: i32 = 512;
 const MLA_ROPE_DIM: i32 = 64;
@@ -147,8 +147,8 @@ impl MlaKernels<'_> {
             p.n_heads,
             p.d_nope
         );
-        launch_hot!(
-            self.0, sink, HotKernel::MlaRopeKvWrite, 2d((16, 1), (1, p.m as u32)),
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MlaRopeKvWrite, 2d((16, 1), (1, p.m as u32)),
             [
                 i32: p.pos_start, ptr: p.kv_a, f32: p.eps, ptr: p.kv_a_norm_w,
                 ptr: p.c_kv_i8, ptr: p.c_kv_sc, ptr: p.rope_cos, ptr: p.rope_sin,
@@ -181,8 +181,8 @@ impl MlaKernels<'_> {
             m > 0 && n_heads > 0 && d_nope > 0 && (d_nope % 64) == 0,
             "mla_absorb_q invalid dims: m={m}, heads={n_heads}, d_nope={d_nope}"
         );
-        launch_hot!(
-            self.0, sink, HotKernel::MlaAbsorbQ,
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MlaAbsorbQ,
             3d(GroupSize::d1(16), GroupCount::new(8, n_heads as u32, ceil_div(m, 4) as u32)),
             [
                 i32: m, i32: d_nope / 64, i32: n_heads, i32: d_nope + MLA_ROPE_DIM,
@@ -224,8 +224,8 @@ impl MlaKernels<'_> {
             p.n_heads.clamp(16, 32)
         };
         let num_h_wgs = ceil_div(p.n_heads, wg_h);
-        launch_hot!(
-            self.0, sink, HotKernel::MlaAbsorbedDecode { single_split },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MlaAbsorbedDecode { single_split },
             3d(GroupSize::d1((wg_h * 2) as u32), GroupCount::new(1, p.num_splits as u32, (p.m * num_h_wgs) as u32)),
             [
                 i32: num_h_wgs, i32: wg_h, i32: p.n_heads, i32: p.pos_start,
@@ -276,8 +276,8 @@ impl MlaKernels<'_> {
             m > 0 && n_heads > 0 && num_splits > 0,
             "mla_split_reduce invalid args: m={m}, heads={n_heads}, splits={num_splits}"
         );
-        launch_hot!(
-            self.0, sink, HotKernel::MlaSplitReduce,
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MlaSplitReduce,
             3d(GroupSize::d1(8), GroupCount::new(1, 4, (m * n_heads) as u32)),
             [i32: num_splits, ptr: part_l, ptr: part_m, ptr: part_o, ptr: o_latent],
             signal, wait
@@ -309,8 +309,8 @@ impl MlaKernels<'_> {
             "mla_expand_v invalid dims: m={m}, heads={n_heads}, d_nope={d_nope}, d_v={d_v}"
         );
         let num_v_tiles = d_v / 16;
-        launch_hot!(
-            self.0, sink, HotKernel::MlaExpandV { is_q8 },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MlaExpandV { is_q8 },
             3d(GroupSize::d1(16), GroupCount::new(ceil_div(num_v_tiles, 4) as u32, n_heads as u32, ceil_div(m, 4) as u32)),
             [
                 i32: m, i32: num_v_tiles, i32: (d_nope + d_v) / 16, i32: d_nope / 16,
@@ -336,8 +336,8 @@ impl MlaKernels<'_> {
             p.n_heads,
             p.d_nope
         );
-        launch_hot!(
-            self.0, sink, HotKernel::MlaFlashPrefill,
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MlaFlashPrefill,
             3d(GroupSize::d1(16), GroupCount::new(1, ceil_div(p.m, 16) as u32, p.n_heads as u32)),
             [
                 i32: p.m, i32: p.pos_start, ptr: p.c_kv_i8, ptr: p.c_kv_sc, ptr: p.k_pe_f16,
@@ -357,8 +357,8 @@ impl MlaKernels<'_> {
         wait: &[&Event],
     ) -> L0Result<()> {
         validate_router_args(p, "mla_router_noaux_tc", false)?;
-        launch_hot!(
-            self.0, sink, HotKernel::MlaRouterNoAuxTc, 2d((64, 1), (1, p.m as u32)),
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MlaRouterNoAuxTc, 2d((64, 1), (1, p.m as u32)),
             [
                 ptr: p.x, i32: p.hidden, i32: p.num_experts, ptr: p.gate_w, opt: p.e_bias,
                 i32: p.top_k, i32: p.n_group, i32: p.topk_group, i32: i32::from(p.norm_topk_prob),
@@ -379,13 +379,13 @@ impl MlaKernels<'_> {
     ) -> L0Result<()> {
         validate_router_args(p, "mla_router_noaux_tc_m1", true)?;
         let k_chunks = p.hidden / 64;
-        launch_hot!(
-            self.0, sink, HotKernel::MlaRouterLogitsM1, 2d((16, 1), (1, p.num_experts as u32)),
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MlaRouterLogitsM1, 2d((16, 1), (1, p.num_experts as u32)),
             [i32: ceil_div(k_chunks, 16), i32: k_chunks, ptr: p.gate_w, i32: p.hidden, ptr: p.x, ptr: logits_scratch],
             None, wait
         )?;
-        launch_hot!(
-            self.0, sink, HotKernel::MlaRouterSelectM1, 1d(1, 1),
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MlaRouterSelectM1, 1d(1, 1),
             [
                 i32: p.num_experts, i32: p.n_group, i32: p.topk_group, ptr: logits_scratch, opt: p.e_bias,
                 i32: p.top_k, i32: i32::from(p.norm_topk_prob), f32: p.routed_scaling_factor,
@@ -416,8 +416,8 @@ impl MlaKernels<'_> {
             "mla_silu_mul_f16 invalid dims: m={m}, inter={inter}"
         );
         let num_chunks = inter / 32;
-        launch_hot!(
-            self.0, sink, HotKernel::MlaSiluMulF16,
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MlaSiluMulF16,
             2d((16, 1), (ceil_div(num_chunks, 16) as u32, m as u32)),
             [i32: num_chunks, i32: inter, ptr: gate, ptr: up, ptr: out],
             signal, wait
@@ -444,8 +444,8 @@ impl MlaKernels<'_> {
             kv_start >= 0 && n_tokens > 0,
             "mla_dequant_c_kv invalid dims: kv_start={kv_start}, n_tokens={n_tokens}"
         );
-        launch_hot!(
-            self.0, sink, HotKernel::MlaDequantCKv, 2d((16, 1), (1, n_tokens as u32)),
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MlaDequantCKv, 2d((16, 1), (1, n_tokens as u32)),
             [i32: kv_start, ptr: c_kv_i8, ptr: c_kv_sc, ptr: out_f16],
             signal, wait
         )
@@ -475,8 +475,8 @@ impl MlaKernels<'_> {
             "mla_unabsorbed_flash_prefill_slab invalid args: m={}, pos={}, kv_start={}, slab_len={}, heads={}",
             p.m, p.pos_start, p.kv_slab_start, p.slab_len, p.n_heads
         );
-        launch_hot!(
-            self.0, sink, HotKernel::MlaUnabsorbedFlashPrefillSlab { is_d128 },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MlaUnabsorbedFlashPrefillSlab { is_d128 },
             3d(GroupSize::d1(if is_d128 { 16 } else { 32 }), GroupCount::new(1, ceil_div(p.m, 64) as u32, p.n_heads as u32)),
             [
                 i32: p.m, i32: p.pos_start, i32: p.kv_slab_start, i32: i32::from(p.is_last_slab),

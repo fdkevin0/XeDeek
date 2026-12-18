@@ -5,22 +5,36 @@ mod loader;
 mod state;
 
 use std::path::Path;
-use std::time::Instant;
 
 use xedeek_core::ModelConfig;
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::causal_actor::ManagedCausalEngine;
-use crate::causal_target::{CausalTarget, PrefixRestore};
+use crate::causal_target::{CausalTarget, DevSlice, PrefixRestore};
 use crate::models::nvme_cache::{
-    copy_dev_slice_d2h_chunked, copy_dev_slice_h2d_chunked, l1_lcp_prefix_len,
+    l1_lcp_prefix_len, restore_arena_segments, save_device_segments, SegmentSrc,
 };
 use crate::EngineError;
 
-use state::MlaMoeState;
+use state::{MlaLayerWeights, MlaMoeState};
 pub use state::{
     MlaLoadOptions, MLA_KV_BYTES_PER_TOK_LAYER, MLA_KV_GROUPS, MLA_KV_LORA_RANK, MLA_ROPE_DIM,
 };
+
+fn mla_kv_segments(layers: &[MlaLayerWeights], n_tok: usize) -> Vec<(DevSlice, usize)> {
+    let (c_i8_l, c_sc_l, k_pe_l) = (
+        n_tok * MLA_KV_LORA_RANK,
+        n_tok * MLA_KV_GROUPS * 2,
+        n_tok * MLA_ROPE_DIM * 2,
+    );
+    let mut segs = Vec::with_capacity(layers.len() * 3);
+    for lw in layers {
+        segs.push((lw.kv_c_i8, c_i8_l));
+        segs.push((lw.kv_c_sc, c_sc_l));
+        segs.push((lw.kv_k_pe, k_pe_l));
+    }
+    segs
+}
 
 /// Public [`CausalTarget`] facade for Unified MLA Sparse MoE models (`GLM-4.7-Flash`, `DeepSeek-V3`).
 pub struct MlaMoeTarget {
@@ -106,53 +120,19 @@ impl CausalTarget for MlaMoeTarget {
             });
         }
 
-        if let Some(meta) = st
-            .nvme_cache
-            .find_longest(prompt_ids, max_restore_tokens, need_logits)
-        {
-            let t0 = Instant::now();
-            let (n_tok, n_layers) = (meta.token_count as usize, st.layers.len());
-            let (c_i8_l, c_sc_l, k_pe_l) = (
-                n_tok * MLA_KV_LORA_RANK,
-                n_tok * MLA_KV_GROUPS * 2,
-                n_tok * MLA_ROPE_DIM * 2,
-            );
-            let layer_stride = c_i8_l + c_sc_l + k_pe_l;
-            if let Some(blob) = st.nvme_cache.load_bytes(&meta, n_layers * layer_stride) {
-                let list = st.runtime.compute()?;
-                for (l, lw) in st.layers.iter().enumerate() {
-                    let base = l * layer_stride;
-                    copy_dev_slice_h2d_chunked(
-                        &mut st.kv_arena,
-                        list,
-                        lw.kv_c_i8,
-                        &blob[base..base + c_i8_l],
-                        &mut st.ws.h_nvme_stage,
-                    )?;
-                    copy_dev_slice_h2d_chunked(
-                        &mut st.kv_arena,
-                        list,
-                        lw.kv_c_sc,
-                        &blob[base + c_i8_l..base + c_i8_l + c_sc_l],
-                        &mut st.ws.h_nvme_stage,
-                    )?;
-                    copy_dev_slice_h2d_chunked(
-                        &mut st.kv_arena,
-                        list,
-                        lw.kv_k_pe,
-                        &blob[base + c_i8_l + c_sc_l..base + layer_stride],
-                        &mut st.ws.h_nvme_stage,
-                    )?;
-                }
-                st.cached_tokens.clear();
-                st.cached_tokens.extend_from_slice(&meta.tokens);
-                return Ok(PrefixRestore {
-                    cache_tier: 2,
-                    cached_tokens: n_tok,
-                    restore_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                    exact_next_token: meta.has_next_token.then_some(meta.next_token),
-                });
-            }
+        if let Some((restore, tokens)) = restore_arena_segments(
+            &st.nvme_cache,
+            &mut st.kv_arena,
+            &mut st.ws.h_nvme_stage,
+            &mut st.runtime,
+            prompt_ids,
+            max_restore_tokens,
+            need_logits,
+            |n_tok| Some(mla_kv_segments(&st.layers, n_tok)),
+        )? {
+            st.cached_tokens.clear();
+            st.cached_tokens.extend_from_slice(&tokens);
+            return Ok(restore);
         }
 
         Ok(PrefixRestore::default())
@@ -160,46 +140,29 @@ impl CausalTarget for MlaMoeTarget {
 
     fn save_prefix_checkpoint(&mut self, prefix_tokens: &[i32]) -> Result<(), EngineError> {
         let st = &mut self.state;
-        if !st.nvme_cache.enabled()
-            || prefix_tokens.is_empty()
+        if prefix_tokens.is_empty()
             || st.cached_tokens.len() < prefix_tokens.len()
             || &st.cached_tokens[..prefix_tokens.len()] != prefix_tokens
-            || st.nvme_cache.has_exact(prefix_tokens, false)
+            || !st.nvme_cache.can_store_exact(prefix_tokens, false)
         {
             return Ok(());
         }
-        let (n_tok, n_layers) = (prefix_tokens.len(), st.layers.len());
-        let layer_stride = n_tok * (MLA_KV_LORA_RANK + MLA_KV_GROUPS * 2 + MLA_ROPE_DIM * 2);
-        let mut blob = Vec::with_capacity(n_layers * layer_stride);
-        let list = st.runtime.compute()?;
-        for lw in &st.layers {
-            copy_dev_slice_d2h_chunked(
-                &st.kv_arena,
-                list,
-                lw.kv_c_i8,
-                n_tok * MLA_KV_LORA_RANK,
-                &mut st.ws.h_nvme_stage,
-                &mut blob,
-            )?;
-            copy_dev_slice_d2h_chunked(
-                &st.kv_arena,
-                list,
-                lw.kv_c_sc,
-                n_tok * MLA_KV_GROUPS * 2,
-                &mut st.ws.h_nvme_stage,
-                &mut blob,
-            )?;
-            copy_dev_slice_d2h_chunked(
-                &st.kv_arena,
-                list,
-                lw.kv_k_pe,
-                n_tok * MLA_ROPE_DIM * 2,
-                &mut st.ws.h_nvme_stage,
-                &mut blob,
-            )?;
-        }
-        st.nvme_cache.store_bytes(prefix_tokens, blob, None);
-        Ok(())
+        let srcs: Vec<_> = mla_kv_segments(&st.layers, prefix_tokens.len())
+            .into_iter()
+            .map(|(slice, len)| SegmentSrc::ArenaSlice {
+                arena: &st.kv_arena,
+                slice,
+                len,
+            })
+            .collect();
+        save_device_segments(
+            &st.nvme_cache,
+            &mut st.runtime,
+            &mut st.ws.h_nvme_stage,
+            prefix_tokens,
+            None,
+            &srcs,
+        )
     }
 
     fn clear_prefix_cache(&mut self) {

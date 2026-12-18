@@ -59,4 +59,4 @@ pub use quant_ext::{dequantize_ple_q8_row, fp8_e4m3fn_lut};
 pub use safetensors::{
     write_safetensors, SafetensorsLoader, SafetensorsOutputTensor, MTP_TENSORS_FILENAME,
 };
-pub use vocab::load_split_bpe_pruned_vocab_map;
+pub use vocab::{build_byte_level_vocab, byte_level_char, load_split_bpe_pruned_vocab_map};

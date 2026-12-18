@@ -1,7 +1,7 @@
 //! Shared HuggingFace Safetensors -> Level Zero arena loading, RoPE table synthesis,
 //! embedding staging, and QKV/MLP projection dispatch helpers across all model runners.
 
-use xedeek_core::{ModelConfig, TensorDType};
+use xedeek_core::{build_rope_cos_sin_f32, ModelConfig, TensorDType};
 use xedeek_hf::{
     load_fused_gate_up, load_fused_qkv, load_linear, load_tensor_f16_bytes, loader_has_nvfp4,
     loader_has_prequant, probe_gate_up_dtype, probe_qkv_dtype, HfDirManifest, SafetensorsLoader,
@@ -16,32 +16,12 @@ use crate::causal_target::{
     qkv_scales_equal, upload_buf, upload_bytes_arena, with_upload_ring, DenseNvfp4SeqBuf, DevSlice,
 };
 use crate::kernels::fused_w4a16_gate_up_silu;
-use crate::lm_head::{
+use crate::linear_dispatch::{
     dispatch_dense_gate_up_swiglu_nvfp4, dispatch_linear_f16, dispatch_qkv_nvfp4_arena,
-    LinearWeight, LmHeadDevice, WeightQuant,
+    LinearWeight, WeightQuant,
 };
+use crate::lm_head::LmHeadDevice;
 use crate::EngineError;
-
-fn build_rope_tables(max_ctx: usize, rot_dim: usize, theta: f32) -> (Vec<u8>, Vec<u8>) {
-    let half = rot_dim / 2;
-    let (theta_d, dim_d) = (f64::from(theta), rot_dim as f64);
-    let inv_freq: Vec<f64> = (0..half)
-        .map(|i| 1.0 / theta_d.powf((2.0 * (i as f64)) / dim_d))
-        .collect();
-    let (mut cos_b, mut sin_b) = (
-        Vec::with_capacity(max_ctx * half * 4),
-        Vec::with_capacity(max_ctx * half * 4),
-    );
-    for pos in 0..max_ctx {
-        let p = pos as f64;
-        for &f in &inv_freq {
-            let ang = p * f;
-            cos_b.extend_from_slice(&(ang.cos() as f32).to_le_bytes());
-            sin_b.extend_from_slice(&(ang.sin() as f32).to_le_bytes());
-        }
-    }
-    (cos_b, sin_b)
-}
 
 /// Builds and uploads FP32 Neox RoPE `(d_rope_cos, d_rope_sin)` standalone device buffers.
 pub(crate) fn upload_rope_tables_buf(
@@ -51,7 +31,7 @@ pub(crate) fn upload_rope_tables_buf(
     rot_dim: usize,
     theta: f32,
 ) -> Result<(DeviceBuffer, DeviceBuffer), EngineError> {
-    let (cos_b, sin_b) = build_rope_tables(max_ctx, rot_dim, theta);
+    let (cos_b, sin_b) = build_rope_cos_sin_f32(max_ctx, rot_dim, theta, None);
     Ok((
         upload_buf(ctx, list, &cos_b)?,
         upload_buf(ctx, list, &sin_b)?,
@@ -73,7 +53,7 @@ pub(crate) fn upload_rope_tables_arena(
     rot_dim: usize,
     theta: f32,
 ) -> Result<(), EngineError> {
-    let (cos_b, sin_b) = build_rope_tables(max_ctx, rot_dim, theta);
+    let (cos_b, sin_b) = build_rope_cos_sin_f32(max_ctx, rot_dim, theta, None);
     with_upload_ring(ctx, list, |ring, list| {
         upload_bytes_arena(arena, list, ring, d_cos, &cos_b)?;
         upload_bytes_arena(arena, list, ring, d_sin, &sin_b)?;

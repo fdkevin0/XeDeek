@@ -6,7 +6,8 @@ use xedeek_core::ModelConfig;
 use xedeek_l0::{DeviceArena, DeviceBuffer, KernelCatalog, L0Runtime, PinnedHostBuffer};
 
 use crate::causal_target::DevSlice;
-use crate::lm_head::{LinearWeight, LmHeadDevice};
+use crate::linear_dispatch::LinearWeight;
+use crate::lm_head::LmHeadDevice;
 
 /// Maximum tokens per prefill chunk (`M <= 256`, `~42 MiB` workspace, `0 B` GTT spill).
 pub(crate) const GPT_OSS_PREFILL_CHUNK_M: usize = 256;

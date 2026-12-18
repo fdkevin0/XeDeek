@@ -14,7 +14,7 @@ use crate::flash_next::runtime_ops::reset_states;
 use crate::flash_next::verify::target_verify::{commit_verify, verify_batch_argmax};
 #[cfg(test)]
 use crate::flash_next::verify::VerifyWorkspace;
-use crate::lm_head::LinearWeight;
+use crate::linear_dispatch::LinearWeight;
 use crate::EngineError;
 
 pub use crate::flash_next::model_config_types::{
@@ -229,8 +229,8 @@ pub fn compute_op_bytes_per_tok(model: &LoadedModel, pos: usize) -> [u64; NUM_OP
     let mut b = [0u64; NUM_OP_CLASSES];
     let h = u64::from(model.config.hidden_size);
     let tk = u64::from(model.config.num_experts_per_tok);
-    let gu_b = (model.gu_qw_u32 * 4 + model.gu_sc_bytes) as u64;
-    let dn_b = (model.dn_qw_u32 * 4 + model.dn_sc_bytes) as u64;
+    let gu_b = model.expert_lens.gu_bytes() as u64;
+    let dn_b = model.expert_lens.dn_bytes() as u64;
 
     for dl in model.layers.iter() {
         add_dhc(&dl.attn_dhc, &mut b);

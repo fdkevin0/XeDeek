@@ -1,20 +1,16 @@
 //! Unified forward execution (`M=1` decode, `M>8` WY-GDN + XMX-256 prefill, `M<=8` verify,
 //! `B`-slot continuous batching) and single-launch GDN snapshot/replay rollback for `Qwen3.8-27B`.
 
-use std::time::Instant;
-
 use xedeek_l0::{AttnGateType, AttnKernels, GdnKernels};
 
 use crate::causal_target::{PrefixRestore, MAX_VERIFY_M};
-use crate::dflash2::kernels::gdn_restore_and_replay_36l;
 use crate::kernels::{gdn_ab_proj_f16, gdn_chunked_prefill, gqa_prefill_256};
-use crate::kv::{KV_PAGE_TOKENS, MIN_EXACT_PREFIX_LEN};
-use crate::lm_head::dispatch_gdn_qkv_z;
+use crate::linear_dispatch::dispatch_gdn_qkv_z;
 use crate::models::causal::{
     commit_paged_verify, rmsnorm_f16, run_paged_batch_decode, run_paged_chunk_slot,
     run_paged_verify_batch, run_prefill_chunks, PagedForwardTarget, PagedIo,
 };
-use crate::models::nvme_cache::{copy_dev_to_host_chunked, copy_host_to_dev_chunked};
+use crate::models::nvme_cache::{restore_paged_kv_with_buffers, save_device_segments, SegmentSrc};
 use crate::EngineError;
 
 use super::loader::{GdnSpecRollback, Qwen38DenseTarget};
@@ -94,56 +90,28 @@ impl Qwen38DenseTarget {
         max_restore_tokens: usize,
         need_logits: bool,
     ) -> Result<PrefixRestore, EngineError> {
-        if !self.nvme_cache.enabled() || slot >= self.d_gdn_conv_states.len() {
+        if slot >= self.d_gdn_conv_states.len() {
             return Ok(PrefixRestore::default());
         }
-        let Some(meta) = self
-            .nvme_cache
-            .find_longest(prompt_ids, max_restore_tokens, need_logits)
-        else {
-            return Ok(PrefixRestore::default());
-        };
-        let n_tok = meta.token_count as usize;
-        if !self.kv.can_fit_tokens_slot(slot, n_tok) {
-            return Ok(PrefixRestore::default());
-        }
-        let kv_len = n_tok.div_ceil(KV_PAGE_TOKENS) * self.kv.bytes_per_page();
-        let conv_len = self.d_gdn_conv_states[slot].len();
-        let rec_len = self.d_gdn_rec_states[slot].len();
-        let t0 = Instant::now();
-        let Some(blob) = self
-            .nvme_cache
-            .load_bytes(&meta, kv_len + conv_len + rec_len)
-        else {
-            return Ok(PrefixRestore::default());
-        };
-        let Some(stage) = self.nvme_stage.as_mut() else {
-            return Ok(PrefixRestore::default());
-        };
-        let list = self.runtime.compute()?;
-        self.kv
-            .restore_slot_pages_h2d(slot, list, stage, n_tok, &blob[..kv_len])?;
-        copy_host_to_dev_chunked(
-            list,
+        let mut extra = [
             &mut self.d_gdn_conv_states[slot],
-            stage,
-            &blob[kv_len..kv_len + conv_len],
-        )?;
-        copy_host_to_dev_chunked(
-            list,
             &mut self.d_gdn_rec_states[slot],
-            stage,
-            &blob[kv_len + conv_len..],
+        ];
+        let (restore, meta_next_tok) = restore_paged_kv_with_buffers(
+            &self.nvme_cache,
+            &mut self.kv,
+            &mut extra,
+            &mut self.nvme_stage,
+            &mut self.runtime,
+            slot,
+            prompt_ids,
+            max_restore_tokens,
+            need_logits,
         )?;
-        let exact_tok = meta.has_next_token.then_some(meta.next_token);
-        self.last_slot_argmax[slot] = exact_tok.map(|tok| (n_tok, tok));
-        let exact_next_token = (n_tok == prompt_ids.len()).then_some(exact_tok).flatten();
-        Ok(PrefixRestore {
-            cache_tier: 2,
-            cached_tokens: n_tok,
-            restore_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            exact_next_token,
-        })
+        if restore.cached_tokens > 0 {
+            self.last_slot_argmax[slot] = meta_next_tok.map(|tok| (restore.cached_tokens, tok));
+        }
+        Ok(restore)
     }
 
     pub(crate) fn save_nvme_slot(
@@ -151,36 +119,31 @@ impl Qwen38DenseTarget {
         slot: usize,
         tokens: &[i32],
     ) -> Result<(), EngineError> {
-        if !self.nvme_cache.enabled()
-            || slot >= self.d_gdn_conv_states.len()
-            || tokens.len() < MIN_EXACT_PREFIX_LEN
-            || tokens.len() > self.max_ctx
-        {
+        if slot >= self.d_gdn_conv_states.len() || tokens.len() > self.max_ctx {
             return Ok(());
         }
         let exact_next_token = self.last_slot_argmax[slot]
             .filter(|&(len, _)| len == tokens.len())
             .map(|(_, tok)| tok);
-        if self
-            .nvme_cache
-            .has_exact(tokens, exact_next_token.is_some())
-        {
-            return Ok(());
-        }
         let Some(stage) = self.nvme_stage.as_mut() else {
             return Ok(());
         };
-        let list = self.runtime.compute()?;
-        let mut blob = self
-            .kv
-            .capture_slot_pages_d2h(slot, list, stage, tokens.len())?;
-        let gdn_conv = copy_dev_to_host_chunked(list, &self.d_gdn_conv_states[slot], stage)?;
-        let gdn_rec = copy_dev_to_host_chunked(list, &self.d_gdn_rec_states[slot], stage)?;
-        blob.reserve(gdn_conv.len() + gdn_rec.len());
-        blob.extend_from_slice(&gdn_conv);
-        blob.extend_from_slice(&gdn_rec);
-        self.nvme_cache.store_bytes(tokens, blob, exact_next_token);
-        Ok(())
+        save_device_segments(
+            &self.nvme_cache,
+            &mut self.runtime,
+            stage,
+            tokens,
+            exact_next_token,
+            &[
+                SegmentSrc::PagedKv {
+                    kv: &self.kv,
+                    slot,
+                    n_tokens: tokens.len(),
+                },
+                SegmentSrc::DeviceBuf(&self.d_gdn_conv_states[slot]),
+                SegmentSrc::DeviceBuf(&self.d_gdn_rec_states[slot]),
+            ],
+        )
     }
 
     pub(crate) fn prefill_tokens(
@@ -332,8 +295,7 @@ impl Qwen38DenseTarget {
                 .as_ref()
                 .ok_or_else(|| EngineError::Runtime("missing GdnSpecRollback".into()))?;
             let list = self.runtime.compute()?;
-            gdn_restore_and_replay_36l(
-                &self.catalog,
+            GdnKernels::new(&self.catalog).gdn_restore_and_replay_36l(
                 list,
                 rb.d_conv_snap.device_addr(),
                 rb.d_rec_snap.device_addr(),
@@ -350,6 +312,8 @@ impl Qwen38DenseTarget {
                 self.cfg.gdn_num_k_heads as i32,
                 self.cfg.gdn_num_v_heads as i32,
                 self.cfg.rms_norm_eps,
+                None,
+                &[],
             )?;
         }
         Ok(())

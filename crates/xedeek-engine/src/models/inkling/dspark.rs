@@ -7,7 +7,10 @@ use bytemuck::cast_slice;
 use xedeek_hf::{
     extract_inkling_pruned_lm_head, load_dspark_mtp_weights, load_split_bpe_pruned_vocab_map,
 };
-use xedeek_l0::{DeviceArena, PinnedHostBuffer};
+use xedeek_l0::{
+    DeviceArena, LoopKernels, PinnedHostBuffer, DSPARK_BLOCK_SIZE, DSPARK_CANDS,
+    DSPARK_MARKOV_RANK, DSPARK_MAX_DRAFTS, DSPARK_RING_SLOTS,
+};
 
 use crate::causal_target::{
     upload_bytes_arena, with_upload_ring, DevSlice, MAX_VERIFY_M, ZERO_ALLOC,
@@ -16,18 +19,10 @@ use crate::flash_next::runtime_ops::pinned_addr;
 use crate::models::loader::upload_rope_tables_arena;
 use crate::EngineError;
 
-use super::kernels_dspark::{
-    inkling_dspark_attn, inkling_dspark_block_qk_rope, inkling_dspark_init_block,
-    inkling_dspark_markov_pre, inkling_dspark_markov_rerank_argmax, inkling_dspark_markov_step,
-    inkling_dspark_mix, inkling_dspark_store_ctx_kv, inkling_dspark_swiglu,
-    inkling_dspark_topk256_f16, DSPARK_BLOCK_SIZE, DSPARK_CANDS, DSPARK_MAX_DRAFTS,
-};
 use super::state::{
     DsparkLayerWeights, DsparkState, InklingRunner, INKLING_BATCH_M, INKLING_DSPARK_DRAFT_VOCAB,
     INKLING_UNPADDED_VOCAB,
 };
-
-const DSPARK_COMMIT_SUB_BATCH: usize = 16;
 
 impl InklingRunner {
     /// Loads the built-in 3-layer DSpark MTP drafter directly from `mtp.safetensors`
@@ -37,6 +32,7 @@ impl InklingRunner {
         let dcfg = packed.config;
         if dcfg.num_hidden_layers != 3
             || packed.layers.len() != 3
+            || packed.rank != DSPARK_MARKOV_RANK
             || dcfg.hidden_size != self.cfg.hidden_size
             || dcfg.num_attention_heads != self.cfg.num_attention_heads
             || dcfg.num_key_value_heads != self.cfg.num_key_value_heads
@@ -176,16 +172,19 @@ impl InklingRunner {
         );
         let inter = dcfg.intermediate_size as usize;
         let (b_sz, k_max) = (DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFTS);
+        // DSpark rotates the entire block even when only a short draft fits after the anchor.
+        let rope_rows = self.max_ctx + b_sz - 1;
+        let rope_bytes = rope_rows * half_d * 4;
         let mut ws_arena = DeviceArena::for_device(&self.ctx);
         let ws_allocs = reserve_array(
             &mut ws_arena,
             [
-                self.max_ctx * half_d * 4,
-                self.max_ctx * half_d * 4,
+                rope_bytes,
+                rope_bytes,
                 4 * INKLING_BATCH_M * hidden * 2,
-                3 * DSPARK_COMMIT_SUB_BATCH * hidden * 2,
-                DSPARK_COMMIT_SUB_BATCH * 2 * kv_dim * 2,
-                16 * hidden * 2,
+                3 * DSPARK_RING_SLOTS * hidden * 2,
+                DSPARK_RING_SLOTS * 2 * kv_dim * 2,
+                DSPARK_RING_SLOTS * hidden * 2,
                 b_sz * hidden * 2,
                 b_sz * hidden * 2,
                 b_sz * (q_dim + 2 * kv_dim) * 2,
@@ -213,7 +212,7 @@ impl InklingRunner {
             list,
             w[0],
             w[1],
-            self.max_ctx,
+            rope_rows,
             self.cfg.head_dim as usize,
             dcfg.rope_theta,
         )?;
@@ -221,7 +220,7 @@ impl InklingRunner {
         list.fill_zero_at(
             fr_slab,
             w[5].alloc.offset + w[5].inner_off,
-            16 * hidden * 2,
+            DSPARK_RING_SLOTS * hidden * 2,
             None,
             &[],
         )?;
@@ -230,7 +229,6 @@ impl InklingRunner {
         self.dspark = Some(DsparkState {
             capture_taps: false,
             inter,
-            rank,
             weight_vram_bytes,
             kv_vram_bytes,
             ws_vram_bytes,
@@ -302,11 +300,10 @@ impl InklingRunner {
         // Commit in <= 16-token waves so `f_ring[(pos_start + b) & 15]` has no concurrent slot writes.
         let mut off = 0usize;
         while off < b_count {
-            let sub = (b_count - off).min(DSPARK_COMMIT_SUB_BATCH);
+            let sub = (b_count - off).min(DSPARK_RING_SLOTS);
             let taps_sub = ds.d_taps.offset_bytes(off * h_bytes).addr;
             let pos_sub = (pos_start + off) as i32;
-            inkling_dspark_mix(
-                &self.catalog,
+            LoopKernels::new(&self.catalog).inkling_dspark_mix(
                 list,
                 taps_sub,
                 sub as i32,
@@ -338,8 +335,7 @@ impl InklingRunner {
                     None,
                     &[],
                 )?;
-                inkling_dspark_store_ctx_kv(
-                    &self.catalog,
+                LoopKernels::new(&self.catalog).inkling_dspark_store_ctx_kv(
                     list,
                     ds.d_kv_tmp.addr,
                     dl.k_norm_ctx.addr,
@@ -378,11 +374,14 @@ impl InklingRunner {
             self.cfg.num_key_value_heads as i32,
             self.cfg.head_dim as i32,
         );
-        let (q_dim, kv_dim, ds_inter, rank) = (
+        let (q_dim, kv_dim, ds_inter) = (
             self.cfg.q_dim() as i32,
             self.cfg.kv_dim() as i32,
             ds.inter as i32,
-            ds.rank as i32,
+        );
+        debug_assert!(
+            (pos_start + DSPARK_BLOCK_SIZE) * (head_d as usize / 2) * 4
+                <= ds.d_rope_cos.alloc.size.min(ds.d_rope_sin.alloc.size)
         );
         let qkv_dim = q_dim + 2 * kv_dim;
         let swa = if self.cfg.swa_window_size > 0 {
@@ -399,8 +398,7 @@ impl InklingRunner {
         let list = self.runtime.compute()?;
         ds.d_draft_toks
             .copy_h2d(&mut ds.ws_arena, list, &ds.h_draft_toks, 0, 4, None, &[])?;
-        inkling_dspark_init_block(
-            &self.catalog,
+        LoopKernels::new(&self.catalog).inkling_dspark_init_block(
             list,
             pinned_addr(&self.h_embed_tokens),
             self.d_embed_norm.addr,
@@ -438,8 +436,7 @@ impl InklingRunner {
                 h,
                 None,
             )?;
-            inkling_dspark_block_qk_rope(
-                &self.catalog,
+            LoopKernels::new(&self.catalog).inkling_dspark_block_qk_rope(
                 list,
                 ds.d_qkv.addr,
                 dl.q_norm.addr,
@@ -454,8 +451,7 @@ impl InklingRunner {
                 pos_start as i32,
             )?;
             let max_win = if dl.is_local { swa } else { dl.kv_cap as i32 };
-            inkling_dspark_attn(
-                &self.catalog,
+            LoopKernels::new(&self.catalog).inkling_dspark_attn(
                 list,
                 ds.d_qkv.addr,
                 dl.k_cache.addr,
@@ -498,8 +494,7 @@ impl InklingRunner {
                 h,
                 None,
             )?;
-            inkling_dspark_swiglu(
-                &self.catalog,
+            LoopKernels::new(&self.catalog).inkling_dspark_swiglu(
                 list,
                 ds.d_gu.addr,
                 ds.d_swiglu.addr,
@@ -525,8 +520,7 @@ impl InklingRunner {
             ds.d_normed.addr,
             n_d,
         )?;
-        inkling_dspark_markov_pre(
-            &self.catalog,
+        LoopKernels::new(&self.catalog).inkling_dspark_markov_pre(
             list,
             ds.d_f_ring.addr,
             ds.d_normed.addr,
@@ -537,7 +531,7 @@ impl InklingRunner {
             ds.d_state.addr,
             n_d,
             h,
-            rank,
+            DSPARK_MARKOV_RANK as i32,
             pos_start as i32,
         )?;
         let (lm_w, lm_s, lm_v, lm_av, cand_dst) = if ds.draft_vocab > 0 {
@@ -569,8 +563,7 @@ impl InklingRunner {
             h,
             None,
         )?;
-        inkling_dspark_topk256_f16(
-            &self.catalog,
+        LoopKernels::new(&self.catalog).inkling_dspark_topk256_f16(
             list,
             self.ws.d_logits_f16.addr,
             ds.d_cand_val.addr,
@@ -595,13 +588,12 @@ impl InklingRunner {
 
         let w1_addr = pinned_addr(&ds.h_markov_w1);
         for i in 0..num_drafts {
-            inkling_dspark_markov_step(
-                &self.catalog,
+            LoopKernels::new(&self.catalog).inkling_dspark_markov_step(
                 list,
                 w1_addr,
                 ds.d_rnn_w_sp.addr,
                 ds.d_rnn_bias.addr,
-                ds.d_c_h.offset_bytes(i * 3 * (rank as usize) * 4).addr,
+                ds.d_c_h.offset_bytes(i * 3 * DSPARK_MARKOV_RANK * 4).addr,
                 ds.d_c_f.addr,
                 ds.d_hidden_out_w.addr,
                 ds.d_hidden_out_b.addr,
@@ -610,10 +602,9 @@ impl InklingRunner {
                 ds.d_raw_rnn.addr,
                 ds.d_delta_h.addr,
                 h,
-                rank,
+                DSPARK_MARKOV_RANK as i32,
             )?;
-            inkling_dspark_markov_rerank_argmax(
-                &self.catalog,
+            LoopKernels::new(&self.catalog).inkling_dspark_markov_rerank_argmax(
                 list,
                 self.lm_head.w.addr,
                 self.lm_head.s.addr,

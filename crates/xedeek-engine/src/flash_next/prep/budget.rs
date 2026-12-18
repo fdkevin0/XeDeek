@@ -12,7 +12,7 @@ use crate::flash_next::prep::qsa_cold_pool::{
     DEFAULT_QSA_COLD_WINDOW_PAGES, DEFAULT_QSA_NVME_THRESHOLD_TOKENS,
 };
 use crate::kv::KV_PAGE_TOKENS;
-use crate::lm_head::WeightQuant;
+use crate::linear_dispatch::WeightQuant;
 use crate::policy::{compute_greedy_waterfill_caps, compute_nonuniform_layer_caps};
 use crate::EngineError;
 use xedeek_core::quant::kv_q4::{KvQ4G32Spec, KvQuantMode};

@@ -83,14 +83,7 @@ impl Drop for PrewarmThreadGuard {
 /// Parses `MemAvailable` in bytes from Linux `/proc/meminfo` text.
 #[must_use]
 pub fn parse_meminfo_available_bytes(meminfo: &str) -> Option<u64> {
-    meminfo.lines().find_map(|line| {
-        line.strip_prefix("MemAvailable:")?
-            .split_whitespace()
-            .next()?
-            .parse::<u64>()
-            .ok()?
-            .checked_mul(1024)
-    })
+    xedeek_core::parse_meminfo_kb_field(meminfo, "MemAvailable:")?.checked_mul(1024)
 }
 
 /// Returns Linux `MemAvailable` in bytes from `/proc/meminfo`, or `None` if unavailable.

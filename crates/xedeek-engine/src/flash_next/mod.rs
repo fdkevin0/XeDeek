@@ -15,5 +15,6 @@ pub(crate) mod step_metrics;
 pub mod verify;
 
 pub(crate) use decode::sparse_qsa;
+pub(crate) use prep::moe_exec;
 pub(crate) use prep::moe_packs;
 pub use verify::spec_decode;

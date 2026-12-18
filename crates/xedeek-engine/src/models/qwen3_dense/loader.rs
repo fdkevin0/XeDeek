@@ -17,7 +17,8 @@ use crate::arena_upload::{alloc_arena_slices, run_two_pass};
 use crate::causal_target::{AuxCaptureBuf, DenseNvfp4SeqBuf, DevSlice, MAX_VERIFY_M};
 use crate::composable::plan_to_dense_config;
 use crate::kv::paged::PagedKvDevice;
-use crate::lm_head::{LinearWeight, LmHeadDevice};
+use crate::linear_dispatch::LinearWeight;
+use crate::lm_head::LmHeadDevice;
 use crate::models::loader::{
     load_embed_and_lm_head, upload_rope_tables_buf, DenseMlpWeights, QkvWeight,
 };

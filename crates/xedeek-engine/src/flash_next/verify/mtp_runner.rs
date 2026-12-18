@@ -4,16 +4,18 @@ use std::path::Path;
 
 use bytemuck::{cast_slice, cast_slice_mut};
 use xedeek_core::ModelConfig;
-use xedeek_cpu_moe::{CpuExpertBatchGroup, CpuExpertView, MoeWeightFormat};
-use xedeek_l0::{AttnGateType, ImmediateList, KernelCatalog};
+use xedeek_cpu_moe::MoeWeightFormat;
+use xedeek_l0::{AttnGateType, Dflash2Kernels, ImmediateList, KernelCatalog, MoeKernels};
 
-use crate::dflash2::kernels::{dflash2_topk_candidates, moe_build_batch_hot_meta_dev};
 use crate::dflash2::loader::DFLASH2_TOPK;
 use crate::flash_next::kernels::{
     fused_w4a16_gate_up_silu, hc_block_inject, hc_dual_block_inject_with_residual,
     moe_down_grouped_accum, moe_gate_up_swiglu_grouped, moe_router_512_topk_with_hot_pack,
 };
 use crate::flash_next::model_types::{DevSlice, DynamicHcDeviceWeights, LoadedModel};
+use crate::flash_next::moe_exec::{
+    eval_cold_experts_batch, eval_cold_experts_m1, ColdMoeSpec, MAX_COLD_GROUPS,
+};
 use crate::flash_next::moe_packs::{
     BATCH_ROUTED_KEFF_OFF, BATCH_ROUTED_WTS_OFF, DEV_HOT_META_GROUP_CNT_OFF,
     DEV_HOT_META_GROUP_PAIRS_OFF, DEV_HOT_META_GROUP_SLOTS_OFF, DEV_HOT_META_GROUP_TOKS_OFF,
@@ -502,8 +504,7 @@ impl Qwen4MtpRunner {
                 // 1-WG Top-64 kernel to eliminate single-Xe-core tail latency on `m = 1` drafts.
                 lm.linear_f16(cat, list, ws.norm.addr, logits, 1)?;
                 let vm = (!full).then(|| self.w.d_vocab_map.opt_addr()).flatten();
-                dflash2_topk_candidates(
-                    cat,
+                Dflash2Kernels::new(cat).dflash2_topk_candidates(
                     list,
                     true,
                     logits,
@@ -695,28 +696,40 @@ impl Qwen4MtpRunner {
         let wts_all: &[f32] = cast_slice(&rp[BATCH_ROUTED_WTS_OFF..BATCH_ROUTED_KEFF_OFF]);
         let keff_all: &[i32] = cast_slice(&rp[BATCH_ROUTED_KEFF_OFF..SIZEOF_BATCH_ROUTED_PACK]);
         let cap = tk.min(MAX_ROUTED_EXPERTS_CAP);
-        let (gf, df) = (self.w.gu_fmt, self.w.dn_fmt);
+        let spec = ColdMoeSpec::from_cpu_fmts(self.w.gu_fmt, self.w.dn_fmt, h, inter);
+        let source = &self.w.experts;
 
         if m == 1 {
             let k_eff = (keff_all[0].max(0) as usize).min(cap);
-            let mut views = Vec::<CpuExpertView<'_>>::with_capacity(k_eff);
-            let mut wts = Vec::with_capacity(k_eff);
+            let mut eids = [0usize; MAX_ROUTED_EXPERTS_CAP];
+            let mut wts = [0.0f32; MAX_ROUTED_EXPERTS_CAP];
+            let mut n = 0usize;
             for (&eid, &wt) in ids_all[..k_eff].iter().zip(&wts_all[..k_eff]) {
                 if (0..num_e).contains(&eid) {
-                    views.push(self.w.experts.cpu_view(eid as usize)?);
-                    wts.push(wt);
+                    eids[n] = eid as usize;
+                    wts[n] = wt;
+                    n += 1;
                 }
             }
-            if views.is_empty() {
+            if n == 0 {
                 y.fill(0);
             } else {
-                model
-                    .cpu_engine
-                    .eval_cold_experts_f16(gf, df, x, &views, &wts, h, inter, y)?;
+                eval_cold_experts_m1(
+                    &model.cpu_engine,
+                    &source,
+                    spec,
+                    &eids[..n],
+                    &wts[..n],
+                    x,
+                    y,
+                )?;
             }
         } else {
-            let mut eids = Vec::with_capacity(m * tk);
-            let mut groups = Vec::<CpuExpertBatchGroup<'_>>::with_capacity(m * tk);
+            let mut eids = [0usize; MAX_COLD_GROUPS];
+            let mut toks = [[0usize; 8]; MAX_COLD_GROUPS];
+            let mut wts = [[0.0f32; 8]; MAX_COLD_GROUPS];
+            let mut cnts = [0usize; MAX_COLD_GROUPS];
+            let mut n_groups = 0usize;
             for (tok, &k_raw) in keff_all.iter().enumerate().take(m) {
                 let k_eff = (k_raw.max(0) as usize).min(cap);
                 let base = tok * tk;
@@ -728,32 +741,41 @@ impl Qwen4MtpRunner {
                         continue;
                     }
                     let eu = eid as usize;
-                    let idx = if let Some(p) = eids.iter().position(|&e| e == eu) {
+                    let idx = if let Some(p) = eids[..n_groups].iter().position(|&e| e == eu) {
+                        p
+                    } else if n_groups < MAX_COLD_GROUPS {
+                        let p = n_groups;
+                        eids[p] = eu;
+                        cnts[p] = 0;
+                        n_groups += 1;
                         p
                     } else {
-                        eids.push(eu);
-                        groups.push(CpuExpertBatchGroup {
-                            expert: self.w.experts.cpu_view(eu)?,
-                            num_tokens: 0,
-                            token_indices: [0; 8],
-                            route_weights: [0.0; 8],
-                        });
-                        groups.len() - 1
+                        continue;
                     };
-                    let g = &mut groups[idx];
-                    if g.num_tokens < 8 {
-                        g.token_indices[g.num_tokens] = tok;
-                        g.route_weights[g.num_tokens] = wt;
-                        g.num_tokens += 1;
+                    let c = cnts[idx];
+                    if c < 8 {
+                        toks[idx][c] = tok;
+                        wts[idx][c] = wt;
+                        cnts[idx] = c + 1;
                     }
                 }
             }
-            if groups.is_empty() {
+            if n_groups == 0 {
                 y.fill(0);
             } else {
-                model
-                    .cpu_engine
-                    .eval_cold_experts_batch_f16(gf, df, x, m, &groups, h, inter, y)?;
+                eval_cold_experts_batch(
+                    &model.cpu_engine,
+                    &source,
+                    spec,
+                    m,
+                    n_groups,
+                    |i| {
+                        let c = cnts[i];
+                        (eids[i], &toks[i][..c], &wts[i][..c])
+                    },
+                    x,
+                    y,
+                )?;
             }
         }
         let list = model.runtime.compute()?;
@@ -796,7 +818,7 @@ impl Qwen4MtpRunner {
                         crate::causal_target::ExpertQuant::W4A16G128
                     }
                 };
-                crate::lm_head::dispatch_moe_gu_m1(
+                crate::linear_dispatch::dispatch_moe_gu_m1(
                     cat,
                     list,
                     q_of(w3_gu),
@@ -812,7 +834,7 @@ impl Qwen4MtpRunner {
                     gc,
                     uc,
                 )?;
-                crate::lm_head::dispatch_moe_dn_m1(
+                crate::linear_dispatch::dispatch_moe_dn_m1(
                     cat,
                     list,
                     q_of(w3_dn),
@@ -851,8 +873,7 @@ impl Qwen4MtpRunner {
                     ws.moe_pair_out.addr,
                     ws.moe_out.addr,
                 );
-                moe_build_batch_hot_meta_dev(
-                    cat,
+                MoeKernels::new(cat).moe_build_batch_hot_meta_dev(
                     list,
                     pack,
                     wts,
@@ -861,6 +882,8 @@ impl Qwen4MtpRunner {
                     dm,
                     mi,
                     tk,
+                    None,
+                    &[],
                 )?;
                 moe_gate_up_swiglu_grouped(
                     cat, list, w3_gu, n, gq, gs, gs_, gc_, gt_, gp_, mid, ng, inter, h, gc, uc,

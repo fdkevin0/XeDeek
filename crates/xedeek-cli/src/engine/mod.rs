@@ -9,7 +9,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{
     CalibrationStore, DaemonConfig, DispatchPolicy, HardwareProfileStore, ModelFamily, ModelSpec,
@@ -30,8 +30,8 @@ use xedeek_engine::{
 use xedeek_hf::sniffer::ModelSniffer;
 use xedeek_hf::tokenizer::BpeTokenizer;
 use xedeek_hf::{
-    detect_draft_family, estimate_draft_vram_reserve_bytes, has_available_draft, inspect_hf_dir,
-    resolve_tokenizer_path, HfDraftFamily, PleRamQuant,
+    build_byte_level_vocab, detect_draft_family, estimate_draft_vram_reserve_bytes,
+    has_available_draft, inspect_hf_dir, resolve_tokenizer_path, HfDraftFamily, PleRamQuant,
 };
 use xedeek_server::{InferenceEngine, InferenceError, SessionConfig};
 
@@ -561,24 +561,11 @@ fn finalize_loaded_engine(
     engine
 }
 
-fn byte_level_char(b: u8) -> String {
-    let is_direct = |v: u8| matches!(v, 33..=126 | 161..=172 | 174..=255);
-    let cp = if is_direct(b) {
-        u32::from(b)
-    } else {
-        256 + (0..b).filter(|&v| !is_direct(v)).count() as u32
-    };
-    char::from_u32(cp).unwrap_or('?').to_string()
-}
-
 /// Builds an in-memory byte-level BPE tokenizer used when `--mock-engine` runs
 /// without an external tokenizer file.
 pub fn build_mock_tokenizer() -> Result<Arc<BpeTokenizer>> {
-    let vocab: Map<String, Value> = (0..=255u8)
-        .map(|b| (byte_level_char(b), json!(b)))
-        .collect();
     let spec: Value = json!({
-        "model": { "type": "BPE", "vocab": vocab, "merges": [] },
+        "model": { "type": "BPE", "vocab": build_byte_level_vocab(), "merges": [] },
         "added_tokens": [
             {"id": 300, "content": "<|endoftext|>", "special": true},
             {"id": 301, "content": "<|im_start|>", "special": true},

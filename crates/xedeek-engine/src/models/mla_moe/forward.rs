@@ -5,7 +5,7 @@ use xedeek_l0::{
     MlaRopeKvWriteArgs, MlaRouterArgs, MlaUnabsorbedPrefillSlabArgs, W4a16Kernels,
 };
 
-use crate::lm_head::WeightQuant;
+use crate::linear_dispatch::WeightQuant;
 use crate::models::causal::{
     finalize_last_token_lm_head, rmsnorm_f16, run_prefill_chunks, update_l1_cached_tokens,
 };

@@ -19,7 +19,7 @@ use crate::types::{
     MoeWeightFormat,
 };
 pub use xedeek_core::{
-    evaluate_f32_differential, percentile_stats, splitmix64, OpCorrectnessResult,
+    evaluate_f32_differential, next_range_f32, percentile_stats, splitmix64, OpCorrectnessResult,
 };
 
 /// Cold-L3 rotation pool target (`256 MiB`) to force true host DRAM reads.
@@ -44,11 +44,6 @@ pub const MOE_THREAD_SWEEP_SPEC: MoeOpSpec = MoeOpSpec::new(
 pub const CPU_DIFF_MAX_ABS_TOL: f32 = 1e-3;
 /// Default minimum cosine similarity threshold for CPU differential correctness checks.
 pub const CPU_DIFF_MIN_COS_SIM: f32 = 0.9999;
-
-#[inline]
-fn next_range_f32(state: &mut u64, lo: f32, hi: f32) -> f32 {
-    lo + (((splitmix64(state) >> 40) as u32) as f32 / ((1u32 << 24) as f32)) * (hi - lo)
-}
 
 #[inline]
 fn gb_per_sec(bytes: usize, us: f64) -> f64 {

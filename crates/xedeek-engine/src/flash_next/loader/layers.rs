@@ -22,7 +22,7 @@ use crate::flash_next::model_types::{
     DevSlice, DynamicHcDeviceWeights, GlobalScale, HostLayerColdExperts, LayerDeviceWeights,
 };
 use crate::flash_next::prep::dhc::DEFAULT_HC_PARAMS;
-use crate::lm_head::WeightQuant;
+use crate::linear_dispatch::WeightQuant;
 use crate::policy::ExpertResidencyTracker;
 use crate::EngineError;
 
@@ -69,8 +69,7 @@ pub(crate) fn load_all_layers_pass(
         cfg.num_experts as usize,
         cfg.moe_intermediate_size as usize,
     );
-    let max_hot_b = (u.caps.iter().copied().max().unwrap_or(0) as usize)
-        * (u.lens.gu_qw + u.lens.gu_sc + u.lens.dn_qw + u.lens.dn_sc);
+    let max_hot_b = (u.caps.iter().copied().max().unwrap_or(0) as usize) * u.lens.total_bytes();
     let mut hot_bufs = if p.is_upload() {
         HotUploadBufs::new(u.ctx, max_hot_b)?
     } else {

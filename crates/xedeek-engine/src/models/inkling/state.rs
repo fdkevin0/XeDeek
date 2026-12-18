@@ -3,19 +3,18 @@
 use std::path::PathBuf;
 
 use xedeek_core::{ModelConfig, TensorDType};
-use xedeek_l0::{ArenaAlloc, DeviceArena, KernelCatalog, L0Context, L0Runtime, PinnedHostBuffer};
+use xedeek_l0::{
+    ArenaAlloc, DeviceArena, KernelCatalog, L0Context, L0Runtime, PinnedHostBuffer,
+    INKLING_ATTNRES_MAX_BLOCKS, INKLING_CROSS_PASS_RANK, INKLING_SCONV_RING_SLOTS,
+};
 
 use crate::arena_upload::{opt_slice, reserve_if};
 use crate::causal_target::{DevSlice, MAX_VERIFY_M};
 use crate::flash_next::moe_packs::{
     DEV_HOT_META_SIZE_BYTES, MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE,
 };
-use crate::lm_head::LinearWeight;
+use crate::linear_dispatch::LinearWeight;
 use crate::EngineError;
-
-use super::kernels::{
-    INKLING_ATTNRES_MAX_BLOCKS, INKLING_CROSS_PASS_RANK, INKLING_SCONV_RING_SLOTS,
-};
 
 pub(crate) const INKLING_UNPADDED_VOCAB: usize = 200_058;
 /// Maximum batch size for chunked batched prefill (`M <= 256`, `~49 MiB` workspace, `0 MB` GTT spill).
@@ -178,7 +177,6 @@ pub(crate) struct DsparkLayerWeights {
 pub(crate) struct DsparkState {
     pub(crate) capture_taps: bool,
     pub(crate) inter: usize,
-    pub(crate) rank: usize,
     pub(crate) weight_vram_bytes: u64,
     pub(crate) kv_vram_bytes: u64,
     pub(crate) ws_vram_bytes: u64,

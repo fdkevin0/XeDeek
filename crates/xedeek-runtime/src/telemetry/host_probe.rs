@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use xedeek_core::parse_meminfo_kb_field;
+
 use crate::telemetry::hw_cost::HardwareCostMetrics;
 
 static GLOBAL_HOST_PROBER: OnceLock<HostProber> = OnceLock::new();
@@ -546,17 +548,15 @@ fn collect_linux_telemetry(st: &mut ProbeState) -> HostTelemetry {
 }
 
 fn parse_meminfo(text: &str, ht: &mut HostTelemetry) {
-    let mut found = 0u8;
-    parse_proc_kv_u64(text, |key, kb| {
-        match key {
-            "MemTotal" => ht.mem_total_bytes = kb.saturating_mul(1024),
-            "MemAvailable" => ht.mem_available_bytes = kb.saturating_mul(1024),
-            "Cached" => ht.page_cache_bytes = kb.saturating_mul(1024),
-            _ => return false,
-        }
-        found += 1;
-        found >= 3
-    });
+    if let Some(kb) = parse_meminfo_kb_field(text, "MemTotal:") {
+        ht.mem_total_bytes = kb.saturating_mul(1024);
+    }
+    if let Some(kb) = parse_meminfo_kb_field(text, "MemAvailable:") {
+        ht.mem_available_bytes = kb.saturating_mul(1024);
+    }
+    if let Some(kb) = parse_meminfo_kb_field(text, "Cached:") {
+        ht.page_cache_bytes = kb.saturating_mul(1024);
+    }
 }
 
 fn parse_proc_io_bytes(text: &str) -> (u64, u64) {

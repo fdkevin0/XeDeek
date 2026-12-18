@@ -5,14 +5,9 @@ use std::path::Path;
 
 use xedeek_core::quant::w4a16::W4A16G128Spec;
 use xedeek_core::{DFlash2Config, ModelConfig, TensorDType};
-use xedeek_l0::{ImmediateList, KernelCatalog, L0Context, PinnedHostBuffer};
+use xedeek_l0::{Dflash2Kernels, ImmediateList, KernelCatalog, L0Context, PinnedHostBuffer};
 
 pub use crate::causal_target::DFlashTargetRef;
-use crate::dflash2::kernels::{
-    dflash2_fused_conv_finish_rmsnorm, dflash2_fused_conv_proj_prep,
-    dflash2_fused_qkv_bidir_attn_dev, dflash2_fused_rmsnorm_conv_prep, dflash2_kv_append,
-    dflash2_rmsnorm_f32_to_f16, dflash2_selector_gates, dflash2_topk_candidates,
-};
 use crate::dflash2::loader::{
     load_dflash2_state, ConvSlices, DFlash2LoadedState, DFLASH2_MAX_CTX_CHUNK, DFLASH2_TOPK,
     WS_ATTN_OUT, WS_CONV_DELTA, WS_CONV_TMP, WS_CTRL, WS_CTX_FC_OUT, WS_CTX_FC_TMP, WS_CTX_KV_TMP,
@@ -20,7 +15,8 @@ use crate::dflash2::loader::{
     WS_TOPK_IDS, WS_TOPK_SIDS, WS_TOPK_SVALS, WS_TOPK_VALS,
 };
 use crate::kernels::fused_w4a16_gate_up_silu;
-use crate::lm_head::{dispatch_linear_f16, f16_to_f32, q8_lm_head, WeightQuant};
+use crate::linear_dispatch::{dispatch_linear_f16, WeightQuant};
+use crate::lm_head::{f16_to_f32, q8_lm_head};
 use crate::policy::{topk_softmax_prob, DFlash2PathSelector};
 use crate::EngineError;
 
@@ -289,8 +285,7 @@ impl DFlash2Runner {
                 (2 * kv_dim) as i32,
                 h as i32,
             )?;
-            dflash2_kv_append(
-                cat,
+            Dflash2Kernels::new(cat).dflash2_kv_append(
                 list,
                 st.ws[WS_CTX_KV_TMP].addr,
                 lw.k_norm.opt_addr(),
@@ -460,8 +455,7 @@ impl DFlash2Runner {
                 )))
             }
         };
-        dflash2_topk_candidates(
-            cat,
+        Dflash2Kernels::new(cat).dflash2_topk_candidates(
             list,
             is_f16,
             logits_addr,
@@ -483,8 +477,7 @@ impl DFlash2Runner {
         d2h(list, WS_TOPK_IDS, &mut st.h_topk_ids, topk_n * 4)?;
         let rank = st.selector.as_ref().map_or(0, DFlash2PathSelector::rank);
         if rank > 0 {
-            dflash2_selector_gates(
-                cat,
+            Dflash2Kernels::new(cat).dflash2_selector_gates(
                 list,
                 ws[WS_NORM].addr,
                 st.d_selector_h_proj.addr,
@@ -562,8 +555,7 @@ impl DFlash2Runner {
             return Ok(ws[WS_NORM].addr);
         };
         if run {
-            dflash2_fused_conv_proj_prep(
-                cat,
+            Dflash2Kernels::new(cat).dflash2_fused_conv_proj_prep(
                 list,
                 ws[WS_NORM].addr,
                 c.base.addr,
@@ -588,8 +580,7 @@ impl DFlash2Runner {
     ) -> Result<(), EngineError> {
         let (st, ws) = (&self.st, self.st.ws);
         let h = st.cfg.hidden_size as i32;
-        dflash2_fused_conv_finish_rmsnorm(
-            cat,
+        Dflash2Kernels::new(cat).dflash2_fused_conv_finish_rmsnorm(
             list,
             ws[WS_CONV_TMP].addr,
             conv.map(|c| c.base.offset_bytes((h as usize) * 4).addr),
@@ -632,23 +623,22 @@ impl DFlash2Runner {
         );
         if n_layers == 0 {
             let res_off = ws[WS_RESIDUAL].offset_bytes((h as usize) * 4).addr;
-            return dflash2_rmsnorm_f32_to_f16(
-                cat,
-                list,
-                res_off,
-                st.d_final_norm.addr,
-                ws[WS_NORM].addr,
-                steps as i32,
-                h,
-                eps,
-            )
-            .map_err(EngineError::from);
+            return Dflash2Kernels::new(cat)
+                .dflash2_rmsnorm_f32_to_f16(
+                    list,
+                    res_off,
+                    st.d_final_norm.addr,
+                    ws[WS_NORM].addr,
+                    steps as i32,
+                    h,
+                    eps,
+                )
+                .map_err(EngineError::from);
         }
 
         let lw0 = &st.layers[0];
         let ac0 = (gated_conv && lw0.attn_conv.is_active()).then_some(lw0.attn_conv);
-        dflash2_fused_rmsnorm_conv_prep(
-            cat,
+        Dflash2Kernels::new(cat).dflash2_fused_rmsnorm_conv_prep(
             list,
             ws[WS_RESIDUAL].addr,
             lw0.attn_norm.addr,
@@ -668,8 +658,7 @@ impl DFlash2Runner {
             let attn_in = self.conv_prep(cat, list, ac, l > 0)?;
             lw.qkv
                 .linear_f16(cat, list, attn_in, ws[WS_QKV].addr, b_i32)?;
-            dflash2_fused_qkv_bidir_attn_dev(
-                cat,
+            Dflash2Kernels::new(cat).dflash2_fused_qkv_bidir_attn_dev(
                 list,
                 ws[WS_QKV].addr,
                 lw.q_norm.opt_addr(),

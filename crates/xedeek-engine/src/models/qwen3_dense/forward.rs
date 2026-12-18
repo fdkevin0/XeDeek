@@ -4,7 +4,7 @@
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::causal_target::{PrefixRestore, MAX_VERIFY_M};
-use crate::lm_head::WeightQuant;
+use crate::linear_dispatch::WeightQuant;
 use crate::models::causal::{
     commit_paged_verify, dispatch_paged_gqa_128_block, run_paged_batch_decode,
     run_paged_chunk_slot, run_paged_verify_batch, run_prefill_chunks, Gqa128Layer, Gqa128Scratch,

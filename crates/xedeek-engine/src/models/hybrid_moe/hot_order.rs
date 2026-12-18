@@ -3,9 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-pub(crate) use crate::flash_next::prep::hot_order::{
-    seed_layer_hot_order, try_load_persisted_hot_order,
-};
+pub(crate) use crate::policy::hot_order::{seed_layer_hot_order, try_load_persisted_hot_order};
 
 /// Computes the deterministic `<cache_dir>/hot_order_<hex>.bin` path keyed on `manifest.fingerprint`.
 #[must_use]
@@ -16,7 +14,7 @@ pub(crate) fn hot_order_cache_path(cache_dir: &Path, fingerprint: &str) -> PathB
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flash_next::prep::hot_order::save_persisted_hot_order;
+    use crate::policy::hot_order::save_persisted_hot_order;
     use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
     use std::fs;
 

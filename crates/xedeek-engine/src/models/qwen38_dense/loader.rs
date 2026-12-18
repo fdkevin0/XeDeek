@@ -20,7 +20,8 @@ use crate::causal_target::{
     qkv_scales_equal, upload_buf, AuxCaptureBuf, DenseNvfp4SeqBuf, DevSlice, MAX_VERIFY_M,
 };
 use crate::kv::paged::PagedKvDevice;
-use crate::lm_head::{upload_packed_linear_arena, LinearWeight, LmHeadDevice, WeightQuant};
+use crate::linear_dispatch::{upload_packed_linear_arena, LinearWeight, WeightQuant};
+use crate::lm_head::LmHeadDevice;
 use crate::models::loader::{
     load_embed_and_lm_head, upload_rope_tables_buf, DenseMlpWeights, QkvWeight,
 };

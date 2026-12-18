@@ -16,16 +16,17 @@ use xedeek_hf::{
 use xedeek_l0::{DeviceArena, DeviceBuffer, ImmediateList, L0Context, PinnedHostBuffer};
 
 use crate::arena_upload::run_two_pass;
-use crate::causal_target::{tensor_dtype_cpu_moe_fmt, with_upload_ring};
+use crate::causal_target::{tensor_dtype_cpu_moe_fmt, with_upload_ring, Nvfp4ColdExpertView};
 use crate::dflash2::loader::{DFLASH2_TOPK, DFLASH2_TOPK_BLOCKS};
 use crate::flash_next::loader::ple::upload_dhc_packed_pass;
 use crate::flash_next::model_types::{DevSlice, DynamicHcDeviceWeights, QsaLayerKvBuffers};
+use crate::flash_next::moe_exec::ColdExpertSource;
 use crate::flash_next::moe_packs::{
     DEV_HOT_META_SIZE_BYTES, GPU_VERIFY_TOPK, SIZEOF_BATCH_ROUTED_PACK,
 };
 use crate::flash_next::prep::budget::MAX_VERIFY_M;
 use crate::flash_next::prep::kv_paged::KvPageLayout;
-use crate::lm_head::{LinearWeight, WeightQuant};
+use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::EngineError;
 
 /// Maximum tokens processed per single MTP chunk (`== MAX_VERIFY_M = 8`).
@@ -77,6 +78,16 @@ impl MtpRoutedExperts {
             down_qw: &dn_qw[eid * dq..(eid + 1) * dq],
             down_sc: &dn_sc[eid * ds..(eid + 1) * ds],
         })
+    }
+}
+
+impl<'a> ColdExpertSource<'a> for &'a MtpRoutedExperts {
+    fn cpu_view(&self, eid: usize) -> Result<CpuExpertView<'a>, EngineError> {
+        MtpRoutedExperts::cpu_view(self, eid)
+    }
+
+    fn nvfp4_view(&self, _eid: usize) -> Result<Nvfp4ColdExpertView<'a>, EngineError> {
+        Err(EngineError::Runtime("MTP CPU offload lacks NVFP4".into()))
     }
 }
 

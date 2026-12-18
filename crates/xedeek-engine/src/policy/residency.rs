@@ -286,30 +286,6 @@ impl LayerState {
         }
     }
 
-    fn validate_swap_start(
-        &self,
-        swap: &SwapDecision,
-        num_experts: u32,
-        stale_msg: &'static str,
-    ) -> Result<usize, PolicyError> {
-        if swap.promote_expert >= num_experts
-            || swap.evict_expert >= num_experts
-            || swap.vram_slot < 0
-            || (swap.vram_slot as u32) >= self.hot_capacity
-        {
-            return Err(PolicyError::InvalidArgument("invalid SwapDecision"));
-        }
-        let slot = swap.vram_slot as usize;
-        if self.slot_table[swap.evict_expert as usize] != swap.vram_slot
-            || self.slot_table[swap.promote_expert as usize] != -1
-            || self.slot_in_flight[slot] != 0
-            || self.expert_in_flight[swap.promote_expert as usize] != 0
-        {
-            return Err(PolicyError::InvalidState(stale_msg));
-        }
-        Ok(slot)
-    }
-
     fn account_evicted_slot(&mut self, slot: usize, mark_promoted: u8) {
         if self.slot_was_promoted[slot] != 0 {
             self.stats.evicted_promoted_count += 1;
@@ -473,6 +449,61 @@ fn expert_at<T: Copy>(slice: &[T], eid: u32) -> Result<T, PolicyError> {
         .get(eid as usize)
         .copied()
         .ok_or(PolicyError::OutOfRange("expert_id out of range"))
+}
+
+/// An exclusive, validated promotion. Preparing it leaves the live mapping untouched.
+#[must_use]
+pub(crate) struct PreparedSwap<'a> {
+    decision: SwapDecision,
+    layer: &'a mut LayerState,
+    cooldown_until: u64,
+    min_margin: u32,
+}
+
+impl PreparedSwap<'_> {
+    pub(crate) const fn decision(&self) -> SwapDecision {
+        self.decision
+    }
+
+    /// Project the post-transfer mapping without changing the active routing table.
+    pub(crate) fn slot_row<'a>(&self, scratch: &'a mut [i16; MAX_EXPERTS]) -> &'a [i16] {
+        let row = &mut scratch[..self.layer.slot_table.len()];
+        row.copy_from_slice(&self.layer.slot_table);
+        row[self.decision.evict_expert as usize] = -1;
+        row[self.decision.promote_expert as usize] = self.decision.vram_slot;
+        row
+    }
+
+    pub(crate) fn begin(self) {
+        let (st, swap) = (self.layer, self.decision);
+        let (slot, ee) = (swap.vram_slot as usize, swap.evict_expert as usize);
+        st.account_evicted_slot(slot, 0);
+        st.slot_table[ee] = -1;
+        st.slot_in_flight[slot] = 1;
+        st.expert_in_flight[swap.promote_expert as usize] = 1;
+        st.cooldown_until[ee] = self.cooldown_until;
+    }
+
+    pub(crate) fn commit(self, is_prefill: bool) {
+        let (st, swap) = (self.layer, self.decision);
+        let slot = swap.vram_slot as usize;
+        st.account_evicted_slot(slot, 1);
+        let (pe, ee) = (swap.promote_expert as usize, swap.evict_expert as usize);
+        let gentle_seed = u32::from(st.freq[ee])
+            .saturating_add(self.min_margin)
+            .min(u32::from(u16::MAX)) as u16;
+        st.freq[pe] = st.freq[pe].max(gentle_seed);
+        st.slot_table[ee] = -1;
+        st.slot_table[pe] = swap.vram_slot;
+        st.slot_owner[slot] = swap.promote_expert;
+        st.cooldown_until[pe] = self.cooldown_until;
+        st.cooldown_until[ee] = self.cooldown_until;
+        if is_prefill {
+            st.stats.prefill_promotions += 1;
+        } else {
+            st.stats.decode_promotions += 1;
+        }
+    }
 }
 
 /// Single-pool age-halved TinyLFU tracker for hybrid VRAM <-> DDR5 MoE execution.
@@ -828,20 +859,42 @@ impl ExpertResidencyTracker {
         })
     }
 
+    /// Checks ownership before any DMA. The exclusive layer borrow keeps the decision
+    /// valid until the caller publishes it, or drops it on a submission error.
+    pub(crate) fn prepare_swap(
+        &mut self,
+        swap: &SwapDecision,
+    ) -> Result<PreparedSwap<'_>, PolicyError> {
+        let (cooldown, min_margin) = (self.cfg.cooldown_steps, self.cfg.min_freq_margin);
+        let st = self.layer_mut(swap.layer_idx)?;
+        let (pe, ee, slot) = (
+            swap.promote_expert as usize,
+            swap.evict_expert as usize,
+            swap.vram_slot as usize,
+        );
+        if pe >= st.slot_table.len() || ee >= st.slot_table.len() || slot >= st.slot_owner.len() {
+            return Err(PolicyError::InvalidArgument("invalid SwapDecision"));
+        }
+        if st.slot_table[ee] != swap.vram_slot
+            || st.slot_table[pe] != -1
+            || st.slot_in_flight[slot] != 0
+            || st.expert_in_flight[pe] != 0
+        {
+            return Err(PolicyError::InvalidState(
+                "stale or conflicting SwapDecision",
+            ));
+        }
+        Ok(PreparedSwap {
+            decision: *swap,
+            cooldown_until: st.step_count + cooldown,
+            min_margin,
+            layer: st,
+        })
+    }
+
     /// Phase 1 of async swap: detaches `evict_expert` from `vram_slot` while DMA runs.
     pub fn begin_swap(&mut self, swap: &SwapDecision) -> Result<(), PolicyError> {
-        let (num_experts, cooldown) = (self.cfg.num_experts, self.cfg.cooldown_steps);
-        let st = self.layer_mut(swap.layer_idx)?;
-        let slot = st.validate_swap_start(
-            swap,
-            num_experts,
-            "stale or conflicting SwapDecision in begin_swap",
-        )?;
-        st.account_evicted_slot(slot, 0);
-        st.slot_table[swap.evict_expert as usize] = -1;
-        st.slot_in_flight[slot] = 1;
-        st.expert_in_flight[swap.promote_expert as usize] = 1;
-        st.cooldown_until[swap.evict_expert as usize] = st.step_count + cooldown;
+        self.prepare_swap(swap)?.begin();
         Ok(())
     }
 
@@ -880,33 +933,7 @@ impl ExpertResidencyTracker {
         swap: &SwapDecision,
         is_prefill: bool,
     ) -> Result<(), PolicyError> {
-        let (num_experts, cooldown, min_margin) = (
-            self.cfg.num_experts,
-            self.cfg.cooldown_steps,
-            self.cfg.min_freq_margin,
-        );
-        let st = self.layer_mut(swap.layer_idx)?;
-        let slot = st.validate_swap_start(
-            swap,
-            num_experts,
-            "stale SwapDecision does not match current residency",
-        )?;
-        st.account_evicted_slot(slot, 1);
-        let (pe, ee) = (swap.promote_expert as usize, swap.evict_expert as usize);
-        let gentle_seed = u32::from(st.freq[ee])
-            .saturating_add(min_margin)
-            .min(u32::from(u16::MAX)) as u16;
-        st.freq[pe] = st.freq[pe].max(gentle_seed);
-        st.slot_table[ee] = -1;
-        st.slot_table[pe] = swap.vram_slot;
-        st.slot_owner[slot] = swap.promote_expert;
-        st.cooldown_until[pe] = st.step_count + cooldown;
-        st.cooldown_until[ee] = st.step_count + cooldown;
-        if is_prefill {
-            st.stats.prefill_promotions += 1;
-        } else {
-            st.stats.decode_promotions += 1;
-        }
+        self.prepare_swap(swap)?.commit(is_prefill);
         Ok(())
     }
 

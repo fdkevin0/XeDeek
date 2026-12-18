@@ -1,20 +1,19 @@
 //! Flash-Next model-specific kernel dispatch wrappers and shared kernel re-exports.
 
 use xedeek_l0::{
-    ensure_l0_arg, ComputeSink, DeviceArena, HotKernel, ImmediateList, KernelCatalog, L0Result,
-    W4a16Kernels,
+    dispatch_kernel, ensure_l0_arg, ComputeSink, DeviceArena, HotKernel, ImmediateList,
+    KernelCatalog, L0Result, W4a16Kernels,
 };
 
 use crate::causal_target::DevSlice;
 use crate::flash_next::model_types::LayerDeviceWeights;
-use crate::kernels::dispatch_kernel;
 pub use crate::kernels::{
     fused_w4a16_gate_up_silu, gdn_ab_proj_f16, gdn_chunked_prefill, gqa_prefill_256,
     moe_down_grouped_accum, moe_gate_up_swiglu_grouped, moe_router_512_topk_mb_with_batch_meta,
     moe_router_512_topk_prefill, moe_router_512_topk_with_hot_pack, moe_w3a16_down_accum,
     moe_w4a16_down_grouped_accum_hc_inject, moe_w4a16_gate_up_swiglu, SharedGuFusedArgs,
 };
-use crate::lm_head::{
+use crate::linear_dispatch::{
     dispatch_linear_f16, dispatch_qkv_nvfp4, dispatch_qkv_nvfp4_arena, LinearWeight, WeightQuant,
 };
 pub use crate::lm_head::{f16_to_f32, q8_lm_head};
@@ -418,7 +417,7 @@ pub(crate) fn dispatch_gdn_qkv_z<S: ComputeSink + ?Sized>(
             gdn_v_dim,
         )
     });
-    crate::lm_head::dispatch_gdn_qkv_z(cat, sink, &qkv, z.as_ref(), x, y_qkv, y_z, m)
+    crate::linear_dispatch::dispatch_gdn_qkv_z(cat, sink, &qkv, z.as_ref(), x, y_qkv, y_z, m)
 }
 
 fn dispatch_qsa_tail<S: ComputeSink + ?Sized>(
@@ -619,7 +618,7 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx_arena(
 mod tests {
     use crate::causal_target::qkv_scales_equal;
     use crate::flash_next::model_types::{GlobalScale, LayerDeviceWeights};
-    use crate::lm_head::WeightQuant;
+    use crate::linear_dispatch::WeightQuant;
 
     #[test]
     fn mixed_layer_quant_defaults_and_selection() {

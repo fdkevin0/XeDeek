@@ -8,17 +8,20 @@ use xedeek_core::{ModelConfig, TensorDType};
 use xedeek_hf::{inspect_hf_draft_dir, load_linear, HfDraftFamily, SafetensorsLoader};
 use xedeek_l0::{
     AttnKernels, ComputeSink, DeviceArena, DeviceBuffer, GroupCount, GroupSize, HotKernel,
-    ImmediateList, KernelCatalog, L0Context, L0Result, MiscKernels, PinnedHostBuffer,
+    ImmediateList, KernelCatalog, L0Context, L0Result, L0Runtime, MiscKernels, PinnedHostBuffer,
 };
 
 use crate::arena_upload::{reserve_if, ArenaUploader, LinearAlloc};
 use crate::causal_target::{capture_aux_slice, with_upload_ring, DevSlice};
 use crate::kv::paged::{fused_qknorm_rope_kvwrite, PagedKvConfig, PagedKvDevice};
-use crate::lm_head::{LinearWeight, LmHeadDevice, WeightQuant, LM_VERIFY_TOPK};
+use crate::linear_dispatch::{LinearWeight, WeightQuant};
+use crate::lm_head::{LmHeadDevice, LM_VERIFY_TOPK};
 use crate::models::loader::{
     stage_embed_to_dev, upload_rope_tables_buf, DenseMlpWeights, QkvWeight,
 };
-use crate::models::nvme_cache::NvmeStateCache;
+use crate::models::nvme_cache::{
+    save_device_segments, LoadedSegmentBlob, NvmeStateCache, SegmentSrc,
+};
 use crate::EngineError;
 
 pub(crate) const EAGLE_CHUNK_M: usize = 256;
@@ -590,10 +593,6 @@ impl Eagle3Drafter {
         (self.cfg.eagle_fc_in_dim() as usize) * 2
     }
 
-    pub(crate) fn kv_bytes_per_page(&self) -> usize {
-        self.kv.bytes_per_page()
-    }
-
     pub(crate) fn nvme_hits(&self) -> u64 {
         self.nvme_cache.hits()
     }
@@ -725,45 +724,53 @@ impl Eagle3Drafter {
         &self,
         prompt_ids: &[i32],
         target_bytes_per_page: usize,
-    ) -> Option<(usize, usize, Vec<u8>)> {
-        if !self.nvme_cache.enabled() {
-            return None;
-        }
+    ) -> Option<LoadedSegmentBlob> {
         let max_toks = prompt_ids.len().saturating_sub(1);
-        let meta = self.nvme_cache.find_longest(prompt_ids, max_toks, true)?;
-        let cached_tokens = meta.token_count as usize;
-        if cached_tokens == 0 || !cached_tokens.is_multiple_of(crate::kv::KV_PAGE_TOKENS) {
-            return None;
-        }
-        let blocks = cached_tokens / crate::kv::KV_PAGE_TOKENS;
-        let expected =
-            blocks * (target_bytes_per_page + self.kv.bytes_per_page()) + self.h_boundary_aux.len();
-        let blob = self.nvme_cache.load_bytes(&meta, expected)?;
-        Some((cached_tokens, blocks, blob))
+        self.nvme_cache
+            .find_and_load_segments(prompt_ids, max_toks, true, |cached_tokens| {
+                if cached_tokens == 0 || !cached_tokens.is_multiple_of(crate::kv::KV_PAGE_TOKENS) {
+                    return None;
+                }
+                let blocks = cached_tokens / crate::kv::KV_PAGE_TOKENS;
+                Some(vec![
+                    blocks * target_bytes_per_page,
+                    blocks * self.kv.bytes_per_page(),
+                    self.h_boundary_aux.len(),
+                ])
+            })
     }
 
-    pub(crate) fn needs_nvme_checkpoint(&self, prefix: &[i32], final_b_aux: &[u8]) -> bool {
-        self.nvme_cache.enabled()
-            && final_b_aux.len() == self.h_boundary_aux.len()
-            && !self.nvme_cache.has_exact(prefix, false)
-    }
-
-    pub(crate) fn store_nvme_checkpoint(
+    pub(crate) fn save_nvme_checkpoint(
         &self,
-        list: &mut ImmediateList,
+        target_kv: &PagedKvDevice,
+        runtime: &mut L0Runtime,
         stage: &mut PinnedHostBuffer,
         prefix: &[i32],
-        mut target_blob: Vec<u8>,
         final_b_aux: &[u8],
     ) -> Result<(), EngineError> {
-        let e_blob = self
-            .kv
-            .capture_slot_pages_d2h(0, list, stage, prefix.len())?;
-        target_blob.reserve(e_blob.len() + final_b_aux.len());
-        target_blob.extend_from_slice(&e_blob);
-        target_blob.extend_from_slice(final_b_aux);
-        self.nvme_cache.store_bytes(prefix, target_blob, None);
-        Ok(())
+        if final_b_aux.len() != self.h_boundary_aux.len() {
+            return Ok(());
+        }
+        save_device_segments(
+            &self.nvme_cache,
+            runtime,
+            stage,
+            prefix,
+            None,
+            &[
+                SegmentSrc::PagedKv {
+                    kv: target_kv,
+                    slot: 0,
+                    n_tokens: prefix.len(),
+                },
+                SegmentSrc::PagedKv {
+                    kv: &self.kv,
+                    slot: 0,
+                    n_tokens: prefix.len(),
+                },
+                SegmentSrc::HostBytes(final_b_aux),
+            ],
+        )
     }
 
     pub(crate) fn restore_nvme_with_boundary(

@@ -1,6 +1,7 @@
 //! Per-request multimodal embedding injection and exact interleaved M-RoPE tables
 //! for `qwen4_moe_vision` (`mrope_section = [11, 11, 10]`, `mrope_interleaved = true`).
 
+use xedeek_core::rope::compute_rope_inv_freq;
 use xedeek_hf::vision::{
     build_mrope_position_ids, interleaved_mrope_axis_map, MropeAxis, MropeSegment,
     QWEN4_MROPE_SECTION,
@@ -26,13 +27,6 @@ pub(crate) struct ActiveMultimodalState {
     rope_theta: f32,
 }
 
-fn rope_inv_freqs(half_rot: usize, theta: f32) -> Vec<f64> {
-    let rot_d = (2 * half_rot) as f64;
-    (0..half_rot)
-        .map(|i| 1.0_f64 / f64::from(theta).powf(((2 * i) as f64) / rot_d))
-        .collect()
-}
-
 #[inline]
 fn push_cos_sin(cos: &mut Vec<u8>, sin: &mut Vec<u8>, ang: f64) {
     cos.extend_from_slice(&(ang.cos() as f32).to_le_bytes());
@@ -52,18 +46,6 @@ fn append_1d_rows(
             push_cos_sin(cos, sin, p * f);
         }
     }
-}
-
-/// Builds 1D partial-RoPE `(cos_bytes, sin_bytes)` tables for `0..max_ctx`.
-pub(crate) fn build_1d_rope_cos_sin(
-    max_ctx: usize,
-    half_rot: usize,
-    theta: f32,
-) -> (Vec<u8>, Vec<u8>) {
-    let (freqs, cap) = (rope_inv_freqs(half_rot, theta), max_ctx * half_rot * 4);
-    let (mut cos, mut sin) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
-    append_1d_rows(&mut cos, &mut sin, 0..max_ctx, 0, &freqs);
-    (cos, sin)
 }
 
 /// Validates multimodal inputs, builds `(cos_bytes, sin_bytes)` for `0..cap_tokens`,
@@ -140,8 +122,8 @@ pub(crate) fn build_mrope_cos_sin_tables(
         ));
     }
 
-    let (freqs, cap) = (
-        rope_inv_freqs(half_rot, rope_theta),
+    let ((freqs, _), cap) = (
+        compute_rope_inv_freq(half_rot * 2, rope_theta, None),
         cap_tokens * half_rot * 4,
     );
     let (mut cos, mut sin) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
@@ -247,7 +229,7 @@ impl ActiveMultimodalState {
             return Ok(());
         }
         let new_cap = needed.max(self.cap_tokens + 1024);
-        let freqs = rope_inv_freqs(self.half_rot, self.rope_theta);
+        let (freqs, _) = compute_rope_inv_freq(self.half_rot * 2, self.rope_theta, None);
         append_1d_rows(
             &mut self.cos_bytes,
             &mut self.sin_bytes,

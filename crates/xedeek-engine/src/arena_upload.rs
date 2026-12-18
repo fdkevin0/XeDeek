@@ -14,7 +14,7 @@ use xedeek_l0::{ArenaAlloc, DeviceArena, ImmediateList, L0Context};
 use crate::causal_target::{
     upload_bytes_arena, upload_f32_arena, with_upload_ring, DevSlice, UploadStagingRing, ZERO_ALLOC,
 };
-use crate::lm_head::{upload_packed_linear_arena, LinearWeight, WeightQuant};
+use crate::linear_dispatch::{upload_packed_linear_arena, LinearWeight, WeightQuant};
 use crate::EngineError;
 
 /// Reserves `bytes` in `arena` when `cond` is `true`, otherwise returns [`ZERO_ALLOC`].

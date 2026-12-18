@@ -12,7 +12,7 @@ use xedeek_core::{ModelConfig, TensorDType};
 use crate::causal_target::{DevSlice, MAX_VERIFY_M};
 use crate::flash_next::prep::budget::{compute_auto_vram_cap_bytes, DEFAULT_VRAM_HEADROOM_BYTES};
 use crate::kv::paged::PagedKvConfig;
-use crate::lm_head::LinearWeight;
+use crate::linear_dispatch::LinearWeight;
 use crate::models::hybrid_moe_exec::HotExpertSlices;
 use crate::models::loader::QkvWeight;
 use crate::models::nvme_cache::{DEFAULT_NVME_CACHE_DISK_GB, DEFAULT_NVME_CACHE_TTL_HOURS};

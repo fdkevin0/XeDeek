@@ -512,7 +512,9 @@ impl KernelCatalog {
         self.find_kernel(unit, predicate)
     }
 
-    fn esimd_kernel(&self, unit: KernelUnit, substrings: &[&str]) -> L0Result<&Kernel> {
+    /// Find the first ESIMD (`simd_size == 1`) [`Kernel`] in `unit` whose mangled name contains
+    /// all `substrings`.
+    pub fn esimd_kernel(&self, unit: KernelUnit, substrings: &[&str]) -> L0Result<&Kernel> {
         self.find_kernel(unit, |k| {
             k.execution_env().simd_size == 1 && substrings.iter().all(|sub| k.name().contains(sub))
         })

@@ -2,21 +2,19 @@
 //! overlapped concurrently with Zen 4 AVX-512 sparse tail execution for both `M <= 512` and `LBL`.
 
 use xedeek_core::ModelConfig;
-use xedeek_cpu_moe::{CpuExpertPrefillGroup, CpuMoeEngine, MoeWeightFormat};
 use xedeek_l0::{DeviceBuffer, Event, ImmediateList, KernelCatalog};
 
 use super::{d2h_slice, h2d_slice, record_meta_pair, NO_WAIT};
-use crate::causal_target::{
-    eval_cold_nvfp4_experts_f16, expert_quant_cpu_moe_fmt, ExpertQuant, Nvfp4ColdExpertGroup,
-};
-use crate::flash_next::model_types::{DevSlice, HostLayerColdExperts, LoadedModel};
+use crate::causal_target::ExpertQuant;
+use crate::flash_next::model_types::{DevSlice, HostColdLayerSource, LoadedModel};
+use crate::flash_next::moe_exec::PreparedColdPrefill;
 use crate::flash_next::moe_packs::{
-    moe_meta_addrs, GpuColdEntry, LblHostWorkspace, MoeMetaMut, PrefillMoeScratch,
-    LBL_META_MAX_GROUPS, LBL_WINDOW_TOKENS, MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE,
-    PREFILL_META_MAX_GROUPS, SIZEOF_LBL_MOE_WAVE_META, SIZEOF_PREFILL_MOE_META,
+    moe_meta_addrs, GpuColdEntry, LblHostWorkspace, MoeMetaMut, LBL_META_MAX_GROUPS,
+    LBL_WINDOW_TOKENS, MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE, PREFILL_META_MAX_GROUPS,
+    SIZEOF_LBL_MOE_WAVE_META, SIZEOF_PREFILL_MOE_META,
 };
 use crate::flash_next::prep::budget::{PREFILL_CHUNK_M, VRAM_ARENA_ALIGN};
-use crate::lm_head::{dispatch_moe_dn_grouped, dispatch_moe_gu_grouped};
+use crate::linear_dispatch::{dispatch_moe_dn_grouped, dispatch_moe_gu_grouped};
 use crate::policy::{
     BranchReadyUs, CostCurve, DeviceTopologyProfile, ExpertStorage, ExpertWork,
     HeterogeneousMakespanPlanner, Placement,
@@ -91,100 +89,13 @@ enum MetaDst<'a> {
     Slice(DevSlice),
 }
 
-enum ColdCpuGroups<'a> {
-    None,
-    Nvfp4(Vec<Nvfp4ColdExpertGroup<'a>>),
-    Cpu(
-        MoeWeightFormat,
-        MoeWeightFormat,
-        Vec<CpuExpertPrefillGroup<'a>>,
-    ),
-}
-
-impl<'a> ColdCpuGroups<'a> {
-    fn build(
-        sc: &'a PrefillMoeScratch,
-        host: &'a HostLayerColdExperts,
-        num_e: usize,
-        q: (ExpertQuant, ExpertQuant),
-        pb: [usize; 4],
-        gs: (&[f32], &[f32]),
-    ) -> Result<Self, EngineError> {
-        let active: Vec<usize> = (0..num_e)
-            .filter(|&e| sc.cold_cnt[e] > 0 && sc.gpu_cold_mask[e] == 0)
-            .collect();
-        if active.is_empty() {
-            return Ok(Self::None);
-        }
-        let (q0, s0, q1, s1) = (pb[0] / 4, pb[1], pb[2] / 4, pb[3]);
-        let tw = |e: usize| {
-            let (o, c) = (sc.cold_off[e] as usize, sc.cold_cnt[e] as usize);
-            (&sc.cold_tok_ids[o..o + c], &sc.cold_wts[o..o + c])
-        };
-        if q == (ExpertQuant::Nvfp4G16, ExpertQuant::Nvfp4G16) {
-            let g = active
-                .into_iter()
-                .map(|e| {
-                    let (token_indices, route_weights) = tw(e);
-                    let (g0, g1, g2) = (gs.0[2 * e], gs.0[2 * e + 1], gs.1[e]);
-                    let expert = host.view_nvfp4(e, q0, s0, q1, s1, g0, g1, g2)?;
-                    Ok(Nvfp4ColdExpertGroup {
-                        expert,
-                        token_indices,
-                        route_weights,
-                    })
-                })
-                .collect::<Result<Vec<_>, EngineError>>()?;
-            return Ok(Self::Nvfp4(g));
-        }
-        let (Some(gf), Some(df)) = (expert_quant_cpu_moe_fmt(q.0), expert_quant_cpu_moe_fmt(q.1))
-        else {
-            return Err(EngineError::Runtime(format!(
-                "unsupported mixed NVFP4/non-NVFP4 CPU cold expert formats ({:?}, {:?})",
-                q.0, q.1
-            )));
-        };
-        let g = active
-            .into_iter()
-            .map(|e| {
-                let (token_indices, route_weights) = tw(e);
-                let expert = host.view(e, q0, s0 / 2, q1, s1 / 2)?;
-                Ok(CpuExpertPrefillGroup {
-                    expert,
-                    token_indices,
-                    route_weights,
-                })
-            })
-            .collect::<Result<Vec<_>, EngineError>>()?;
-        Ok(Self::Cpu(gf, df, g))
-    }
-
-    fn eval(
-        &self,
-        cpu: &CpuMoeEngine,
-        x: &[u16],
-        y: &mut [u16],
-        d: (usize, usize, usize),
-        caps: (f32, f32),
-    ) -> Result<(), EngineError> {
-        let ((m, h, i), (gc, uc)) = (d, caps);
-        match self {
-            Self::None => Ok(()),
-            Self::Nvfp4(g) => eval_cold_nvfp4_experts_f16(x, m, g, h, i, gc, uc, y),
-            Self::Cpu(gf, df, g) => {
-                Ok(cpu.eval_cold_experts_prefill_f16(*gf, *df, x, m, g, h, i, y)?)
-            }
-        }
-    }
-}
-
 fn partition_and_list_cold(
     model: &mut LoadedModel,
     ready_gpu_us: f64,
     min_gpu: usize,
 ) -> Result<(), EngineError> {
     let num_e = model.config.num_experts as usize;
-    let exp_b = model.gu_qw_u32 * 4 + model.gu_sc_bytes + model.dn_qw_u32 * 4 + model.dn_sc_bytes;
+    let exp_b = model.expert_lens.total_bytes();
     let stride = exp_b
         + usize::from(model.ws.pcie_gu_gs.addr != 0) * 8
         + usize::from(model.ws.pcie_dn_gs.addr != 0) * 4;
@@ -269,19 +180,15 @@ pub(super) fn run_cold_waves(
     layer: usize,
     mode: ColdWaveMode<'_>,
 ) -> Result<(bool, bool), EngineError> {
-    let (h, inter, top_k, num_e) = (
+    let (h, top_k, num_e) = (
         model.config.hidden_size as usize,
-        model.config.moe_intermediate_size as usize,
         model.config.num_experts_per_tok as usize,
         model.config.num_experts as usize,
     );
     let bank_exp = (model.pcie_miss_cap / 2).max(1);
-    let pb = [
-        model.gu_qw_u32 * 4,
-        model.gu_sc_bytes,
-        model.dn_qw_u32 * 4,
-        model.dn_sc_bytes,
-    ];
+    let lens = model.expert_lens;
+    let pb = lens.as_bytes_array();
+    let spec = model.cold_moe_spec();
 
     let (
         (total_m, tok_step, prior_init, max_pairs, mcfg),
@@ -370,18 +277,25 @@ pub(super) fn run_cold_waves(
         &model.layer_experts_gu_gs[layer][..],
         &model.layer_experts_dn_gs[layer][..],
     );
-    let (q, caps) = (
-        (model.gu_quant, model.dn_quant),
-        (model.config.swiglu_gate_cap, model.config.swiglu_up_cap),
-    );
+    let q = (model.gu_quant, model.dn_quant);
     let mctx = MoeLaunchCtx::new(&model.catalog, &model.config, q, ws.moe_mid.addr);
 
-    let cpu_g = ColdCpuGroups::build(sc, host, num_e, q, pb, lgs)?;
-    let (has_cpu, row_b) = (!matches!(cpu_g, ColdCpuGroups::None), total_m * h * 2);
+    let source = HostColdLayerSource::new(host, lens, lgs.0, lgs.1);
+    let cpu_g = PreparedColdPrefill::build(
+        &source,
+        spec,
+        (0..num_e)
+            .filter(|&e| sc.cold_cnt[e] > 0 && sc.gpu_cold_mask[e] == 0)
+            .map(|e| {
+                let (o, c) = (sc.cold_off[e] as usize, sc.cold_cnt[e] as usize);
+                (e, &sc.cold_tok_ids[o..o + c], &sc.cold_wts[o..o + c])
+            }),
+    )?;
+    let (has_cpu, row_b) = (!cpu_g.is_empty(), total_m * h * 2);
     let x_u16: &[u16] = bytemuck::cast_slice(&x_buf.as_bytes()[..row_b]);
     let y_u16: &mut [u16] = bytemuck::cast_slice_mut(&mut y_buf.as_bytes_mut()[..row_b]);
     if sc.gpu_cold_list.is_empty() {
-        cpu_g.eval(cpu, x_u16, y_u16, (total_m, h, inter), caps)?;
+        cpu_g.eval(cpu, spec, total_m, x_u16, y_u16)?;
         return Ok((false, has_cpu));
     }
 
@@ -412,8 +326,7 @@ pub(super) fn run_cold_waves(
     let (mut cpu_res, mut gpu_res) = (Ok(()), Ok(()));
 
     std::thread::scope(|s| {
-        let cpu_h =
-            has_cpu.then(|| s.spawn(|| cpu_g.eval(cpu, x_u16, y_u16, (total_m, h, inter), caps)));
+        let cpu_h = has_cpu.then(|| s.spawn(|| cpu_g.eval(cpu, spec, total_m, x_u16, y_u16)));
         gpu_res = (|| -> Result<(), EngineError> {
             if let Some(ref hb) = hot_buf {
                 let cl = rt.compute()?;
@@ -437,7 +350,7 @@ pub(super) fn run_cold_waves(
                 }
                 let st = stg.as_bytes_mut();
                 for (i, ge) in wave.iter().enumerate() {
-                    let raws = host.view_raw_bytes(ge.eid, pb[0], pb[1], pb[2], pb[3])?;
+                    let raws = host.view_raw_bytes(ge.eid, lens)?;
                     let gg: &[u8] = if gu_gs_b > 0 {
                         bytemuck::cast_slice(&lgs.0[2 * ge.eid..2 * ge.eid + 2])
                     } else {

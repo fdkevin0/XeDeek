@@ -2,10 +2,9 @@
 //! speculative verification, device-side hot MoE batch grouping, and GDN/QSA/PLE rollback.
 
 use crate::policy::{ExpertResidencyTracker, SwapDecision};
-use xedeek_l0::{DeviceBuffer, Event, EventPool, PinnedHostBuffer};
+use xedeek_l0::{DeviceBuffer, Event, EventPool, GdnKernels, PinnedHostBuffer};
 
 use crate::causal_target::{capture_aux_slice, ExpertQuant};
-use crate::dflash2::kernels::gdn_restore_and_replay_36l;
 use crate::dflash2::runner::DFlash2Runner;
 use crate::flash_next::decode::{run_batched_moe_step, BatchMoeStepOpts};
 use crate::flash_next::kernels::qsa_indexer_prep_qk;
@@ -334,8 +333,7 @@ impl VerifyWorkspace {
             return Ok(());
         };
         let list = model.runtime.compute()?;
-        gdn_restore_and_replay_36l(
-            &model.catalog,
+        GdnKernels::new(&model.catalog).gdn_restore_and_replay_36l(
             list,
             gdn.conv_snap.device_addr(),
             rec_src,
@@ -352,6 +350,8 @@ impl VerifyWorkspace {
             model.config.gdn_num_k_heads as i32,
             model.config.gdn_num_v_heads as i32,
             model.config.rms_norm_eps,
+            None,
+            &[],
         )?;
         Ok(())
     }

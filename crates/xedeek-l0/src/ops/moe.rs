@@ -5,7 +5,7 @@ use crate::error::L0Result;
 use crate::event::Event;
 use crate::hot_kernels::HotKernel;
 use crate::ops_common::{ceil_div, check_moe_dims, wg_tiles_slm, SplitKPolicy};
-use crate::{define_args, define_kernel_facade, ensure_l0_arg, launch_hot};
+use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
 define_args! {
     /// Shared grouped-batch MoE metadata device pointers.
@@ -187,8 +187,8 @@ impl MoeKernels<'_> {
         wait: &[&Event],
     ) -> L0Result<()> {
         let (vec64, num_vec_tiles, local_w) = reduce_stage2_geom(p.hidden);
-        launch_hot!(
-            self.0, sink, HotKernel::MoeW4a16DownReduceStage2 { vec64 },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeW4a16DownReduceStage2 { vec64 },
             2d((local_w as u32, 1), (ceil_div(num_vec_tiles, local_w) as u32, p.m as u32)),
             [
                 i32: num_vec_tiles, ptr: p.tok_hot_cnt, ptr: p.tok_hot_pair_ids, i32: p.top_k,
@@ -219,8 +219,8 @@ impl MoeKernels<'_> {
         let sk_idx = HotKernel::moe_gu_sk_idx(sk).unwrap_or(0);
         let wg_tiles = wg_tiles_slm(sk);
         let (num_tiles, total_tiles) = (p.inter / 16, p.num_active * (p.inter / 16));
-        launch_hot!(
-            self.0, sink, HotKernel::MoeW3a16GateUpSwiglu { sk_idx, softcap },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeW3a16GateUpSwiglu { sk_idx, softcap },
             1d((wg_tiles * sk) as u32, ceil_div(total_tiles, wg_tiles) as u32),
             [
                 i32: num_tiles, i32: total_tiles, ptr: p.active_expert_ids, i32: num_kg,
@@ -244,8 +244,8 @@ impl MoeKernels<'_> {
         check_moe_dims("moe_w4a16_down_accum", p.num_active, p.hidden, p.inter, 128)?;
         let (num_kg, sk, sk_idx, wg_tiles, num_n_tiles) =
             w4_down_geom(p.hidden, p.inter, p.split_k, 2);
-        launch_hot!(
-            self.0, sink, HotKernel::MoeW4a16DownAccum { sk_idx },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeW4a16DownAccum { sk_idx },
             1d((wg_tiles * 8 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
             [
                 i32: num_kg, i32: num_n_tiles, i32: p.num_active, ptr: p.active_expert_ids,
@@ -279,8 +279,8 @@ impl MoeKernels<'_> {
         let (num_kg, sk, sk_idx, wg_tiles, num_n_tiles) =
             w4_down_geom(p.hidden, p.inter, p.split_k, 2);
         let (sh_mid, sh_qw, sh_sc) = p.shared_dn.unwrap_or((0, 0, 0));
-        launch_hot!(
-            self.0, sink, HotKernel::MoeW4a16DownAccumHcInject { sk_idx },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeW4a16DownAccumHcInject { sk_idx },
             1d((wg_tiles * 8 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
             [
                 i32: num_kg, i32: num_n_tiles, i32: p.num_active, ptr: p.active_expert_ids,
@@ -313,8 +313,8 @@ impl MoeKernels<'_> {
             p.hidden
         );
         let (vec64, num_vec_tiles, local_w) = reduce_stage2_geom(p.hidden);
-        launch_hot!(
-            self.0, sink, HotKernel::MoeW4a16DownReduceStage2HcInject { vec64 },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeW4a16DownReduceStage2HcInject { vec64 },
             2d((local_w as u32, 1), (ceil_div(num_vec_tiles, local_w) as u32, p.m as u32)),
             [
                 i32: num_vec_tiles, ptr: p.tok_hot_cnt, ptr: p.tok_hot_pair_ids, i32: p.top_k,
@@ -340,8 +340,8 @@ impl MoeKernels<'_> {
         );
         let (num_kg, sk, sk_idx, _, num_n_tiles) = w4_down_geom(p.hidden, p.inter, p.split_k, 4);
         let wg_tiles = 16 / sk;
-        launch_hot!(
-            self.0, sink, HotKernel::MoeW4a16DownReduceStage2HcInjectSharedDn { sk_idx },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeW4a16DownReduceStage2HcInjectSharedDn { sk_idx },
             1d((wg_tiles * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
             [
                 i32: num_n_tiles, i32: num_kg, i32: p.m, ptr: p.shared_mid, i32: p.inter,
@@ -369,8 +369,8 @@ impl MoeKernels<'_> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        launch_hot!(
-            self.0, sink, HotKernel::MoeBuildHotPackDev, 1d(1, 1),
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeBuildHotPackDev, 1d(1, 1),
             [
                 i32: top_k, opt: d_hot_cnt, opt: d_k_eff, ptr: d_routed_ids,
                 ptr: d_slot_table_layer, ptr: d_hot_slots, ptr: d_hot_wts, ptr: d_routed_wts,
@@ -412,8 +412,8 @@ impl MoeKernels<'_> {
             }
         };
         let (sh_mid, sh_qw, sh_sc) = p.shared_dn.unwrap_or((0, 0, 0));
-        launch_hot!(
-            self.0, sink, key,
+        dispatch_kernel!(
+            self.0, sink, hot: key,
             1d((wg_tiles * 8 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
             [
                 i32: num_kg, i32: num_n_tiles, i32: p.num_groups, ptr: p.groups.slots,
@@ -447,8 +447,8 @@ impl MoeKernels<'_> {
             p.top_k,
             p.max_groups_bound
         );
-        launch_hot!(
-            self.0, sink, HotKernel::MoeBuildPrefillHotMetaDev, 1d(32, 1),
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeBuildPrefillHotMetaDev, 1d(32, 1),
             [
                 i32: p.m, i32: p.num_experts, i32: p.top_k, i32: p.max_groups_bound,
                 ptr: p.groups.slots, ptr: p.groups.tok_cnt, opt: p.d_k_eff, ptr: p.d_routed_ids,
@@ -456,6 +456,32 @@ impl MoeKernels<'_> {
                 ptr: p.groups.tok_ids, ptr: p.groups.pair_ids, ptr: p.groups.tok_wts,
                 ptr: p.tok_hot_pair_ids,
             ],
+            signal, wait
+        )
+    }
+
+    /// Device-side `M=1..8` hot-expert batch grouping into `DeviceHotBatchMeta`.
+    pub fn moe_build_batch_hot_meta_dev<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        d_routed_ids: u64,
+        d_routed_wts: u64,
+        d_k_eff: Option<u64>,
+        d_slot_table_layer: u64,
+        d_out_meta: u64,
+        m: i32,
+        top_k: i32,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        ensure_l0_arg!(
+            (1..=8).contains(&m) && (1..=16).contains(&top_k),
+            "moe_build_batch_hot_meta_dev invalid: m={m}, top_k={top_k}"
+        );
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeBuildBatchHotMetaDev, 1d(32, 1),
+            [i32: m, i32: top_k, opt: d_k_eff, ptr: d_routed_ids, ptr: d_routed_wts,
+             ptr: d_slot_table_layer, ptr: d_out_meta],
             signal, wait
         )
     }

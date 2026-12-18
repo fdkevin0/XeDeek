@@ -16,7 +16,7 @@ use xedeek_l0::{DeviceArena, KernelCatalog, KernelUnit, L0Context, L0Runtime, Pi
 
 use crate::arena_upload::{run_two_pass, WeightPass};
 use crate::causal_target::{DevSlice, ExpertQuant, MAX_VERIFY_M};
-use crate::lm_head::WeightQuant;
+use crate::linear_dispatch::WeightQuant;
 use crate::EngineError;
 
 use super::state::{

@@ -29,7 +29,7 @@ use crate::flash_next::runtime_ple_lm::{
     stage_ple_host_slot,
 };
 use crate::flash_next::sparse_qsa::{run_sparse_qsa_row_slot, sparse_budget_for};
-use crate::lm_head::WeightQuant;
+use crate::linear_dispatch::WeightQuant;
 use crate::EngineError;
 
 use self::moe::run_moe_m1;

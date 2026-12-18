@@ -7,10 +7,12 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 #[cfg(feature = "tokenizer")]
 use xedeek_hf::tokenizer::BpeTokenizer;
-use xedeek_hf::{write_safetensors, SafetensorsOutputTensor};
+use xedeek_hf::{
+    build_byte_level_vocab, byte_level_char, write_safetensors, SafetensorsOutputTensor,
+};
 
 pub type StEntry = (String, &'static str, Vec<usize>, Vec<u8>);
 
@@ -50,19 +52,6 @@ pub fn write_st<S: AsRef<str>>(path: &Path, entries: &[(S, &'static str, Vec<usi
     write_safetensors(path, &map, None).expect("write_safetensors");
 }
 
-pub fn byte_level_char(b: u8) -> String {
-    let cp = match b {
-        33..=126 | 161..=172 | 174..=255 => u32::from(b),
-        _ => {
-            let extra = (0..b)
-                .filter(|v| !matches!(v, 33..=126 | 161..=172 | 174..=255))
-                .count() as u32;
-            256 + extra
-        }
-    };
-    char::from_u32(cp).unwrap().to_string()
-}
-
 pub fn added_tok(id: i64, content: &str, special: bool) -> Value {
     json!({"id": id, "content": content, "special": special})
 }
@@ -77,10 +66,7 @@ pub fn added_toks(specs: &[(i64, &str, bool)]) -> Value {
 }
 
 pub fn make_synthetic_tokenizer_json() -> Value {
-    let mut vocab = Map::new();
-    for b in 0..=255u8 {
-        vocab.insert(byte_level_char(b), json!(b));
-    }
+    let mut vocab = build_byte_level_vocab();
     let g = byte_level_char(0x20);
     for (k, id) in [
         ("he".to_owned(), 256),

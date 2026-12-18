@@ -100,12 +100,11 @@ pub(crate) fn sample_or_argmax(
     }
 }
 
-/// Prompt-lookup and chain-lookup indexes of one request, borrowed from the runner's state.
+/// Prompt-lookup and optional chain-lookup indexes of one request, borrowed from the runner's state.
 pub(crate) struct SpecIndexes<'a> {
     lookup: &'a mut PromptLookupIndex,
-    chain: &'a mut ChainLookupIndex,
+    chain: Option<&'a mut ChainLookupIndex>,
     use_lookup: bool,
-    use_chain: bool,
     lookup_chain: usize,
 }
 
@@ -117,10 +116,18 @@ impl<'a> SpecIndexes<'a> {
     ) -> Self {
         Self {
             lookup,
-            chain,
+            chain: (cfg.use_prompt_lookup && cfg.lookup_chain > 0).then_some(chain),
             use_lookup: cfg.use_prompt_lookup,
-            use_chain: cfg.use_prompt_lookup && cfg.lookup_chain > 0,
             lookup_chain: cfg.lookup_chain,
+        }
+    }
+
+    pub(crate) fn prompt_lookup_only(lookup: &'a mut PromptLookupIndex, use_lookup: bool) -> Self {
+        Self {
+            lookup,
+            chain: None,
+            use_lookup,
+            lookup_chain: 0,
         }
     }
 
@@ -128,8 +135,8 @@ impl<'a> SpecIndexes<'a> {
         if self.use_lookup {
             self.lookup.push(tok);
         }
-        if self.use_chain {
-            self.chain.push(tok);
+        if let Some(chain) = self.chain.as_deref_mut() {
+            chain.push(tok);
         }
     }
 
@@ -157,6 +164,24 @@ impl<'a> SpecIndexes<'a> {
         self.push(first_tok);
     }
 
+    /// Fills the anchor and matching continuation, including single-token hits for Inkling.
+    pub(crate) fn lookup_draft_greedy(
+        &mut self,
+        max_dk: usize,
+        max_rem: usize,
+        cur_tok: i32,
+        batch: &mut [i32; 8],
+    ) -> usize {
+        if !self.use_lookup {
+            return 0;
+        }
+        let k = self.lookup.match_draft(max_dk, max_rem, &mut batch[1..]);
+        if k > 0 {
+            batch[0] = cur_tok;
+        }
+        k
+    }
+
     /// Fills `batch[1..]` from the prompt-lookup index; returns `k >= 2` on a hit, else `0`.
     pub(crate) fn lookup_draft(
         &mut self,
@@ -167,14 +192,10 @@ impl<'a> SpecIndexes<'a> {
         ddists: &mut [DraftDist; 8],
         greedy: bool,
     ) -> usize {
-        if !self.use_lookup {
-            return 0;
-        }
-        let k = self.lookup.match_draft(max_dk, max_rem, &mut batch[1..]);
+        let k = self.lookup_draft_greedy(max_dk, max_rem, cur_tok, batch);
         if k < 2 {
             return 0;
         }
-        batch[0] = cur_tok;
         if !greedy {
             for (d, &t) in ddists.iter_mut().zip(&batch[1..=k]) {
                 *d = DraftDist::point_mass(t);
@@ -193,11 +214,14 @@ impl<'a> SpecIndexes<'a> {
         ddists: &mut [DraftDist; 8],
         greedy: bool,
     ) -> usize {
-        if !self.use_chain || k >= max_rem {
+        let Some(chain) = self.chain.as_deref_mut() else {
+            return k;
+        };
+        if k >= max_rem {
             return k;
         }
         let mut app = [0i32; 7];
-        let n = self.chain.extend_after_draft(
+        let n = chain.extend_after_draft(
             &batch[1..=k],
             &mut app[..self.lookup_chain.min(max_rem - k)],
             CHAIN_DEFAULT_MIN_MATCH_LEN,
@@ -270,6 +294,68 @@ pub(crate) struct Verified {
     pub all_accepted: bool,
     pub hit_eos: bool,
     pub cur_tok: i32,
+}
+
+/// Counts the leading greedy-accepted draft tokens (`verify_argmax[i] == draft_tokens[i]`).
+#[inline]
+pub(crate) fn count_greedy_accepted(draft_tokens: &[i32], verify_argmax: &[i32]) -> usize {
+    draft_tokens
+        .iter()
+        .zip(verify_argmax.iter())
+        .take_while(|(d, v)| d == v)
+        .count()
+}
+
+/// Records draft and prompt-lookup round counters on `stats`.
+#[inline]
+pub(crate) fn record_draft_round_stats(
+    stats: &mut SpeculativeStats,
+    used_lookup: bool,
+    k: usize,
+    accepted: usize,
+) {
+    if used_lookup {
+        stats.lookup_rounds += 1;
+        stats.lookup_accepted += accepted;
+    }
+    stats.total_draft_proposed += k;
+    stats.total_draft_accepted += accepted;
+}
+
+/// Emits greedy-verified argmax tokens `verify_argmax[..=accepted]` into `generated` and `idx`,
+/// advancing `cur_pos` and stopping at `eos_id`, `max_new_tokens`, or `max_ctx`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors greedy verify_round state transitions"
+)]
+pub(crate) fn emit_greedy_verified(
+    idx: &mut SpecIndexes<'_>,
+    verify_argmax: &[i32],
+    accepted: usize,
+    generated: &mut Vec<i32>,
+    cur_pos: &mut usize,
+    max_new_tokens: usize,
+    max_ctx: usize,
+    eos_id: i32,
+    mut cur_tok: i32,
+) -> Verified {
+    let mut hit_eos = false;
+    for &tok in &verify_argmax[..=accepted] {
+        generated.push(tok);
+        idx.push(tok);
+        cur_tok = tok;
+        *cur_pos += 1;
+        if is_eos_tok(eos_id, tok) || generated.len() >= max_new_tokens || *cur_pos >= max_ctx {
+            hit_eos = is_eos_tok(eos_id, tok);
+            break;
+        }
+    }
+    Verified {
+        accepted,
+        all_accepted: accepted + 1 == verify_argmax.len(),
+        hit_eos,
+        cur_tok,
+    }
 }
 
 /// Greedy or Leviathan verification of `batch[1..=k]` against Target top-k rows
@@ -383,9 +469,8 @@ impl RoundPolicy {
         stats: &mut SpeculativeStats,
         r: &RoundReport,
     ) {
+        record_draft_round_stats(stats, r.used_lookup, r.k, r.accepted);
         if r.used_lookup {
-            stats.lookup_rounds += 1;
-            stats.lookup_accepted += r.accepted;
             if r.accepted == 0 {
                 self.cooldown = 2;
             }
@@ -402,7 +487,75 @@ impl RoundPolicy {
             );
             self.cutoff = dflash2_survival_cutoff(adaptive, r.planned_k, self.draft_conf);
         }
-        stats.total_draft_proposed += r.k;
-        stats.total_draft_accepted += r.accepted;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn greedy_verify_and_round_stats_match_expected_semantics() {
+        assert_eq!(count_greedy_accepted(&[10, 20, 30], &[10, 20, 99]), 2);
+        assert_eq!(count_greedy_accepted(&[10, 20], &[10, 20]), 2);
+        assert_eq!(count_greedy_accepted(&[10, 20], &[5, 20]), 0);
+
+        let mut lookup = PromptLookupIndex::new();
+        let mut idx = SpecIndexes::prompt_lookup_only(&mut lookup, true);
+        let mut generated = Vec::new();
+        idx.begin(&[1, 2, 3, 4], &mut generated, 5);
+        assert_eq!(generated, vec![5]);
+
+        let mut cur_pos = 4;
+        let v = emit_greedy_verified(
+            &mut idx,
+            &[10, 20, 99, 100],
+            2,
+            &mut generated,
+            &mut cur_pos,
+            10,
+            64,
+            99,
+            5,
+        );
+        assert_eq!(v.accepted, 2);
+        assert!(!v.all_accepted);
+        assert!(v.hit_eos);
+        assert_eq!(v.cur_tok, 99);
+        assert_eq!(generated, vec![5, 10, 20, 99]);
+        assert_eq!(cur_pos, 7);
+
+        let mut stats = SpeculativeStats::default();
+        record_draft_round_stats(&mut stats, true, 4, 3);
+        record_draft_round_stats(&mut stats, false, 5, 2);
+        assert_eq!(stats.lookup_rounds, 1);
+        assert_eq!(stats.lookup_accepted, 3);
+        assert_eq!(stats.total_draft_proposed, 9);
+        assert_eq!(stats.total_draft_accepted, 5);
+    }
+
+    #[test]
+    fn prompt_lookup_only_indexes_and_matches_repeated_suffix() {
+        let mut lookup = PromptLookupIndex::new();
+        let mut idx = SpecIndexes::prompt_lookup_only(&mut lookup, true);
+        let prompt = [
+            10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 99, 10, 11, 12, 13, 14, 15, 16,
+        ];
+        let mut generated = Vec::new();
+        idx.begin(&prompt, &mut generated, 17);
+
+        let mut batch = [0i32; 8];
+        assert_eq!(idx.lookup_draft_greedy(1, 4, 17, &mut batch), 1);
+        assert_eq!(&batch[..2], &[17, 18]);
+        let mut ddists = [DraftDist::default(); 8];
+        assert_eq!(
+            idx.lookup_draft(1, 4, 17, &mut batch, &mut ddists, false),
+            0
+        );
+        assert_eq!(ddists[0].count, 0);
+
+        let k = idx.lookup_draft_greedy(4, 4, 17, &mut batch);
+        assert_eq!(k, 4);
+        assert_eq!(&batch[..=4], &[17, 18, 19, 20, 21]);
     }
 }

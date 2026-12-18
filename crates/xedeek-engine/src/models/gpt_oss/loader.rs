@@ -17,7 +17,8 @@ use crate::arena_upload::{alloc_arena_slices, alloc_arena_vec, run_two_pass};
 use crate::causal_target::{upload_buf, DevSlice};
 use crate::flash_next::moe_packs::{MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE};
 use crate::flash_next::prefill::moe::resident_prefill_max_groups;
-use crate::lm_head::{LmHeadDevice, WeightQuant};
+use crate::linear_dispatch::WeightQuant;
+use crate::lm_head::LmHeadDevice;
 use crate::EngineError;
 
 use super::state::{

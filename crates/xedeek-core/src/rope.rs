@@ -78,25 +78,8 @@ impl RopeYarnParams {
     }
 }
 
-/// Computes `(inv_freq, attention_factor)` for standard or `YaRN`-scaled RoPE.
-#[must_use]
-pub fn compute_rope_inv_freq(
-    rot_dim: usize,
-    rope_theta: f32,
-    yarn: Option<RopeYarnParams>,
-) -> (Vec<f64>, f64) {
-    let half = rot_dim / 2;
-    let base = f64::from(rope_theta);
+fn yarn_correction_range(rot_dim: usize, base: f64, y: RopeYarnParams) -> (f64, f64) {
     let dim_f = rot_dim as f64;
-    let base_inv: Vec<f64> = (0..half)
-        .map(|i| 1.0 / base.powf((2 * i) as f64 / dim_f))
-        .collect();
-
-    let Some(y) = yarn.filter(RopeYarnParams::is_active) else {
-        return (base_inv, 1.0);
-    };
-
-    let factor = f64::from(y.factor);
     let orig_max = f64::from(y.original_max_pos.max(1));
     let two_pi = 2.0 * core::f64::consts::PI;
     let find_dim = |num_rot: f64| -> f64 {
@@ -113,8 +96,19 @@ pub fn compute_rope_inv_freq(
     if (low - high).abs() < f64::EPSILON {
         high += 0.001;
     }
+    (low, high)
+}
 
-    let inv_freq = base_inv
+fn base_rope_inv_freq(rot_dim: usize, base: f64) -> Vec<f64> {
+    let half = rot_dim / 2;
+    let dim_f = rot_dim as f64;
+    (0..half)
+        .map(|i| 1.0 / base.powf((2 * i) as f64 / dim_f))
+        .collect()
+}
+
+fn yarn_blend_inv_freq(base_inv: Vec<f64>, factor: f64, low: f64, high: f64) -> Vec<f64> {
+    base_inv
         .into_iter()
         .enumerate()
         .map(|(i, extrap)| {
@@ -123,9 +117,60 @@ pub fn compute_rope_inv_freq(
             let extrap_factor = 1.0 - ramp;
             interp * (1.0 - extrap_factor) + extrap * extrap_factor
         })
-        .collect();
+        .collect()
+}
 
+/// Computes `(inv_freq, attention_factor)` for standard or `YaRN`-scaled RoPE.
+#[must_use]
+pub fn compute_rope_inv_freq(
+    rot_dim: usize,
+    rope_theta: f32,
+    yarn: Option<RopeYarnParams>,
+) -> (Vec<f64>, f64) {
+    let base = f64::from(rope_theta);
+    let base_inv = base_rope_inv_freq(rot_dim, base);
+    let Some(y) = yarn.filter(RopeYarnParams::is_active) else {
+        return (base_inv, 1.0);
+    };
+    let (low, high) = yarn_correction_range(rot_dim, base, y);
+    let inv_freq = yarn_blend_inv_freq(base_inv, f64::from(y.factor), low, high);
     (inv_freq, y.attention_factor())
+}
+
+fn build_rope_cos_sin_bytes(
+    max_ctx: usize,
+    rot_dim: usize,
+    rope_theta: f32,
+    yarn: Option<RopeYarnParams>,
+    elem_bytes: usize,
+    mut push_elem: impl FnMut(&mut Vec<u8>, f32),
+) -> (Vec<u8>, Vec<u8>) {
+    let half = rot_dim / 2;
+    let (inv_freq, mscale) = compute_rope_inv_freq(rot_dim, rope_theta, yarn);
+    let mut cos_b = Vec::with_capacity(max_ctx * half * elem_bytes);
+    let mut sin_b = Vec::with_capacity(max_ctx * half * elem_bytes);
+    for pos in 0..max_ctx {
+        let p = pos as f64;
+        for &freq in &inv_freq {
+            let ang = p * freq;
+            push_elem(&mut cos_b, (ang.cos() * mscale) as f32);
+            push_elem(&mut sin_b, (ang.sin() * mscale) as f32);
+        }
+    }
+    (cos_b, sin_b)
+}
+
+/// Builds precomputed FP32 `(cos_bytes, sin_bytes)` tables `[max_ctx, rot_dim / 2]`.
+#[must_use]
+pub fn build_rope_cos_sin_f32(
+    max_ctx: usize,
+    rot_dim: usize,
+    rope_theta: f32,
+    yarn: Option<RopeYarnParams>,
+) -> (Vec<u8>, Vec<u8>) {
+    build_rope_cos_sin_bytes(max_ctx, rot_dim, rope_theta, yarn, 4, |buf, v| {
+        buf.extend_from_slice(&v.to_le_bytes());
+    })
 }
 
 /// Builds precomputed FP16 `(cos_bytes, sin_bytes)` tables `[max_ctx, rot_dim / 2]`.
@@ -136,21 +181,9 @@ pub fn build_rope_cos_sin_f16(
     rope_theta: f32,
     yarn: Option<RopeYarnParams>,
 ) -> (Vec<u8>, Vec<u8>) {
-    let half = rot_dim / 2;
-    let (inv_freq, mscale) = compute_rope_inv_freq(rot_dim, rope_theta, yarn);
-    let mut cos_b = Vec::with_capacity(max_ctx * half * 2);
-    let mut sin_b = Vec::with_capacity(max_ctx * half * 2);
-    for pos in 0..max_ctx {
-        let p = pos as f64;
-        for &freq in &inv_freq {
-            let ang = p * freq;
-            let c = f32_to_f16_bits((ang.cos() * mscale) as f32);
-            let s = f32_to_f16_bits((ang.sin() * mscale) as f32);
-            cos_b.extend_from_slice(&c.to_le_bytes());
-            sin_b.extend_from_slice(&s.to_le_bytes());
-        }
-    }
-    (cos_b, sin_b)
+    build_rope_cos_sin_bytes(max_ctx, rot_dim, rope_theta, yarn, 2, |buf, v| {
+        buf.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+    })
 }
 
 #[cfg(test)]
@@ -186,5 +219,44 @@ mod tests {
         let s0 = f16_bits_to_f32(u16::from_le_bytes([sin_b[0], sin_b[1]]));
         assert!((c0 - mscale as f32).abs() < 2e-3);
         assert_eq!(s0, 0.0);
+    }
+
+    #[test]
+    fn build_rope_cos_sin_f32_matches_standard_and_yarn_tables() {
+        let read_f32 = |bytes: &[u8], idx: usize| -> f32 {
+            let off = idx * 4;
+            f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+        };
+
+        // Standard RoPE (yarn = None).
+        let theta = 10_000.0_f32;
+        let (cos_b, sin_b) = build_rope_cos_sin_f32(4, 8, theta, None);
+        assert_eq!(cos_b.len(), 4 * 4 * 4);
+        assert_eq!(sin_b.len(), 4 * 4 * 4);
+        assert_eq!(read_f32(&cos_b, 0), 1.0);
+        assert_eq!(read_f32(&sin_b, 0), 0.0);
+        // pos = 3, dim_idx = 2 => inv_freq = 1 / 10000^(4/8) = 0.01
+        let ang = 3.0_f64 * (1.0 / 10_000.0_f64.powf(4.0 / 8.0));
+        assert!((read_f32(&cos_b, 3 * 4 + 2) - (ang.cos() as f32)).abs() < 1e-6);
+        assert!((read_f32(&sin_b, 3 * 4 + 2) - (ang.sin() as f32)).abs() < 1e-6);
+
+        // YaRN-scaled RoPE (yarn = Some(...)).
+        let yarn = RopeYarnParams {
+            factor: 32.0,
+            original_max_pos: 4096,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+            truncate: false,
+            ..RopeYarnParams::default()
+        };
+        let (inv_freq, mscale) = compute_rope_inv_freq(64, 150_000.0, Some(yarn));
+        let (y_cos, y_sin) = build_rope_cos_sin_f32(3, 64, 150_000.0, Some(yarn));
+        assert_eq!(y_cos.len(), 3 * 32 * 4);
+        assert_eq!(y_sin.len(), 3 * 32 * 4);
+        assert!((read_f32(&y_cos, 0) - (mscale as f32)).abs() < 1e-6);
+        assert_eq!(read_f32(&y_sin, 0), 0.0);
+        let pos2_d5 = 2.0_f64 * inv_freq[5];
+        assert!((read_f32(&y_cos, 2 * 32 + 5) - ((pos2_d5.cos() * mscale) as f32)).abs() < 1e-6);
+        assert!((read_f32(&y_sin, 2 * 32 + 5) - ((pos2_d5.sin() * mscale) as f32)).abs() < 1e-6);
     }
 }

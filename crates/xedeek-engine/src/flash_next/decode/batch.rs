@@ -390,9 +390,10 @@ where
     let has_shared = model.layers[layer].shared_gu_w.addr != 0;
     let fuse_hc_inject = lcap > 0 && opts.fuse_hc_inject;
     let fuse_meta = opts.allow_fused_verify && supports_fused_verify_mb(m) && lcap > 0;
-    if fuse_meta && *promo_ev_pending {
-        *promo_ev_pending = false;
+    // Consume the previous promotion before ev_route lets the host reuse ev_promo.
+    if lcap > 0 && *promo_ev_pending {
         model.runtime.compute()?.barrier(None, &[&model.ev_promo])?;
+        *promo_ev_pending = false;
     }
     let fused_sh_gu = launch_moe_batch_router(
         model,
@@ -425,10 +426,6 @@ where
     let fuse_shared_dn = fuse_hc_inject && can_fuse_shared_dn(model, layer, m);
     launch_shared_expert(model, layer, m as i32, fused_sh_gu, fuse_shared_dn)?;
     if lcap > 0 {
-        if *promo_ev_pending {
-            *promo_ev_pending = false;
-            model.runtime.compute()?.barrier(None, &[&model.ev_promo])?;
-        }
         model.ev_hot_moe.reset()?;
         launch_moe_grouped_hot(
             model,

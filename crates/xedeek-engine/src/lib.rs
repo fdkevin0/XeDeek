@@ -24,19 +24,19 @@
 pub(crate) mod arena_upload;
 pub(crate) mod causal_actor;
 pub(crate) mod causal_target;
-pub mod composable;
 pub(crate) mod dflash2;
 pub(crate) mod flash_next;
 pub(crate) mod flash_next_actor;
 pub(crate) mod kernels;
 pub mod kv;
+pub(crate) mod linear_dispatch;
 pub(crate) mod lm_head;
 pub(crate) mod models;
 pub mod policy;
 pub(crate) mod prefix_cache;
 pub(crate) mod spec_driver;
 
-pub use models::{gpt_oss, hybrid_moe, inkling, mla_moe, qwen38_dense, qwen3_dense};
+pub use models::{composable, gpt_oss, hybrid_moe, inkling, mla_moe, qwen38_dense, qwen3_dense};
 
 pub use causal_actor::ManagedCausalEngine;
 pub use causal_target::{CausalTarget, ParityOutput};
@@ -61,7 +61,7 @@ pub use flash_next::prep::{
 pub use flash_next::runtime_ops::reset_states;
 pub use flash_next::spec_decode;
 pub use flash_next_actor::FlashNextRunner;
-pub use lm_head::{LinearWeight, WeightQuant};
+pub use linear_dispatch::{LinearWeight, WeightQuant};
 pub use prefix_cache::build_checkpoints;
 
 use crate::kv::KvError;

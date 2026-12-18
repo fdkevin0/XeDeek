@@ -12,7 +12,8 @@ use xedeek_l0::{
 use crate::causal_target::{AuxCaptureBuf, DFlashTargetRef, DevSlice, MAX_VERIFY_M};
 use crate::dflash2::DFlash2Runner;
 use crate::kv::paged::{fused_qknorm_rope_kvwrite, PagedKvDevice};
-use crate::lm_head::{LinearWeight, LmHeadDevice};
+use crate::linear_dispatch::LinearWeight;
+use crate::lm_head::LmHeadDevice;
 use crate::models::loader::{stage_embed_to_dev, QkvWeight};
 use crate::EngineError;
 

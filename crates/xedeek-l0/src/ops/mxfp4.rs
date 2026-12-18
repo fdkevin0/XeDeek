@@ -6,7 +6,7 @@ use crate::event::Event;
 use crate::hot_kernels::HotKernel;
 use crate::moe_ops::{MoeDownReduceArgs, MoeGroupBufs, MoeKernels};
 use crate::ops_common::{ceil_div, check_moe_dims, check_moe_grouped_dims};
-use crate::{define_args, define_kernel_facade, ensure_l0_arg, launch_hot};
+use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
 define_args! {
     /// Typed arguments for [`Mxfp4Kernels::moe_mxfp4_gate_up_swiglu`].
@@ -115,8 +115,8 @@ impl Mxfp4Kernels<'_> {
         let sk_idx = HotKernel::moe_dn_sk_idx(sk).unwrap_or(0);
         let (wg_tiles, num_tiles) = (16 / sk, p.inter / 16);
         let total_tiles = p.num_active * num_tiles;
-        launch_hot!(
-            self.0, sink, HotKernel::MoeMxfp4GateUpSwiglu { sk_idx },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeMxfp4GateUpSwiglu { sk_idx },
             1d((wg_tiles * sk) as u32, ceil_div(total_tiles, wg_tiles) as u32),
             [
                 i32: total_tiles, i32: num_tiles, ptr: p.active_expert_ids, i32: num_k_blocks,
@@ -148,8 +148,8 @@ impl Mxfp4Kernels<'_> {
         };
         let sk_idx = HotKernel::moe_dn_sk_idx(sk).unwrap_or(0);
         let (wg_tiles, num_n_tiles) = (if sk <= 2 { 2 } else { 1 }, p.hidden / 16);
-        launch_hot!(
-            self.0, sink, HotKernel::MoeMxfp4DownAccum { sk_idx },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeMxfp4DownAccum { sk_idx },
             1d((wg_tiles * 4 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
             [
                 i32: num_k_blocks, i32: num_n_tiles, i32: p.num_active, ptr: p.active_expert_ids,
@@ -180,8 +180,8 @@ impl Mxfp4Kernels<'_> {
         )?;
         let num_tiles = p.inter / 16;
         let wgs_per_group = ceil_div(num_tiles, 16);
-        launch_hot!(
-            self.0, sink, HotKernel::MoeMxfp4GateUpSwigluGrouped,
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeMxfp4GateUpSwigluGrouped,
             1d(16, (p.num_groups * wgs_per_group) as u32),
             [
                 i32: wgs_per_group, ptr: p.groups.slots, ptr: p.groups.tok_cnt, i32: num_tiles,
@@ -213,8 +213,8 @@ impl Mxfp4Kernels<'_> {
         )?;
         let num_n_tiles = p.hidden / 16;
         let wgs_per_group = ceil_div(num_n_tiles, 16);
-        launch_hot!(
-            self.0, sink, HotKernel::MoeMxfp4DownGroupedStage1,
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeMxfp4DownGroupedStage1,
             1d(16, (p.num_groups * wgs_per_group) as u32),
             [
                 i32: wgs_per_group, ptr: p.groups.slots, ptr: p.groups.tok_cnt, i32: num_n_tiles,
@@ -267,8 +267,8 @@ impl Mxfp4Kernels<'_> {
             p.top_k,
             p.hidden
         );
-        launch_hot!(
-            self.0, sink, HotKernel::GptOssRouterTopk, 1d(32, p.m as u32),
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::GptOssRouterTopk, 1d(32, p.m as u32),
             [
                 ptr: p.x, i32: p.hidden, i32: p.num_experts, ptr: p.router_w, i32: p.hidden / 32,
                 opt: p.router_bias, i32: p.top_k, ptr: p.out_ids, ptr: p.out_wts,

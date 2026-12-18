@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use xedeek_core::quant::w4a16::W4A16G128Spec;
 
 use crate::HfError;
@@ -27,22 +27,33 @@ pub struct VocabPruneStats {
     pub cjk: usize,
 }
 
+/// Maps a raw byte (`0..=255`) to its GPT-2 / Qwen byte-level BPE Unicode character.
+#[must_use]
+pub const fn byte_level_char(b: u8) -> char {
+    let cp = match b {
+        0..=32 => 256 + (b as u32),
+        33..=126 | 161..=172 | 174..=255 => b as u32,
+        127..=160 => 289 + ((b - 127) as u32),
+        173 => 323,
+    };
+    match char::from_u32(cp) {
+        Some(ch) => ch,
+        None => '\u{FFFD}',
+    }
+}
+
+/// Builds the 256-entry GPT-2 / Qwen byte-level BPE base vocabulary JSON map (`char -> byte_id`).
+#[must_use]
+pub fn build_byte_level_vocab() -> Map<String, Value> {
+    (0..=255u8)
+        .map(|b| (byte_level_char(b).to_string(), Value::from(b)))
+        .collect()
+}
+
 /// Builds the GPT-2 / Qwen byte-level BPE Unicode character -> raw byte lookup table.
 #[must_use]
 pub fn build_bpe_char_to_byte() -> HashMap<char, u8> {
-    let mut extra = 256u32;
-    (0u8..=255)
-        .filter_map(|b| {
-            let cp = if matches!(b, 33..=126 | 161..=172 | 174..=255) {
-                u32::from(b)
-            } else {
-                let c = extra;
-                extra += 1;
-                c
-            };
-            char::from_u32(cp).map(|ch| (ch, b))
-        })
-        .collect()
+    (0u8..=255).map(|b| (byte_level_char(b), b)).collect()
 }
 
 /// Decodes a byte-level BPE token string to UTF-8 text (`errors="ignore"` semantics).
@@ -407,5 +418,27 @@ mod tests {
         assert!(map.binary_search(&12_000).is_ok());
         assert!(map.binary_search(&12_500).is_ok());
         assert!(stats.pinned >= 257);
+    }
+
+    #[test]
+    fn byte_level_char_is_bijective_and_matches_gpt2_table() {
+        assert_eq!(byte_level_char(0x00), '\u{0100}');
+        assert_eq!(byte_level_char(0x20), 'Ġ');
+        assert_eq!(byte_level_char(0x21), '!');
+        assert_eq!(byte_level_char(0x7E), '~');
+        assert_eq!(byte_level_char(0x7F), '\u{0121}');
+        assert_eq!(byte_level_char(0xAD), '\u{0143}');
+        assert_eq!(byte_level_char(0xFF), 'ÿ');
+
+        let c2b = build_bpe_char_to_byte();
+        assert_eq!(c2b.len(), 256);
+        assert_eq!(c2b.get(&'\u{0142}'), Some(&0xA0));
+        assert_eq!(c2b.get(&'¡'), Some(&0xA1));
+
+        let vocab = build_byte_level_vocab();
+        assert_eq!(vocab.len(), 256);
+        assert_eq!(vocab["¬"], 0xAC);
+        assert_eq!(vocab["Ń"], 0xAD);
+        assert_eq!(vocab["®"], 0xAE);
     }
 }

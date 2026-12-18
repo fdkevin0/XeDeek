@@ -26,7 +26,11 @@ pub mod attn_ops;
 pub mod catalog;
 pub mod cmdlist;
 pub mod context;
+#[path = "ops/dflash2.rs"]
+pub mod dflash2_ops;
 pub mod doctor_probe;
+#[path = "ops/dspark.rs"]
+mod dspark_ops;
 pub mod error;
 pub mod event;
 mod ffi;
@@ -69,6 +73,7 @@ pub use cmdlist::{
     L0Counters, L0Runtime, QueueKind, StepGpuTimestamps,
 };
 pub use context::{DeviceInfo, L0Context, QueueOrdinals};
+pub use dflash2_ops::Dflash2Kernels;
 pub use doctor_probe::{
     evaluate_f16_differential, evaluate_f32_differential, f16_bits_to_f32, f32_to_f16_bits,
     run_gpu_doctor_probe, run_gpu_doctor_probe_with_catalog, splitmix64,
@@ -76,6 +81,9 @@ pub use doctor_probe::{
     verify_qsa_gqa_decode_256_split, verify_w4a16_linear_m2, GpuDoctorReport, GpuOpProbeSample,
     GpuOpRegime, OpCorrectnessResult, COLD_L2_TARGET_BYTES, D2D_PROBE_BYTES, F16_CANARY_NAN,
     GPU_DIFF_MAX_ABS_TOL, GPU_DIFF_MIN_COS_SIM, PCIE_PROBE_BYTES,
+};
+pub use dspark_ops::{
+    DSPARK_BLOCK_SIZE, DSPARK_CANDS, DSPARK_MARKOV_RANK, DSPARK_MAX_DRAFTS, DSPARK_RING_SLOTS,
 };
 pub use error::{L0Error, L0Result};
 pub use event::{
@@ -85,7 +93,11 @@ pub use event::{
 pub use gdn_ops::{GdnAbProjArgs, GdnConv1dArgs, GdnKernels, GdnRecurrentArgs};
 pub use gqa64_sink_ops::{Gqa64SinkArgs, Gqa64SinkKernels, QkvBiasRopeKvwrite64Args};
 pub use hot_kernels::HotKernel;
-pub use loop_ops::{LoopKernels, SwaAttnBufs, SwaAttnParams, SwaAttnVerifyArgs};
+pub use loop_ops::{
+    AttnPrepStoreQ8Args, ControllerV2Args, DepthNormArgs, LoopKernels, SwaAttnBufs, SwaAttnParams,
+    SwaAttnVerifyArgs, INKLING_ATTNRES_MAX_BLOCKS, INKLING_CROSS_PASS_RANK, INKLING_HIDDEN,
+    INKLING_SCONV_RING_SLOTS,
+};
 pub use memory::{
     ArenaAlloc, DeviceArena, DeviceBuffer, PinnedHostBuffer, PinnedHostPool,
     DEFAULT_ARENA_ALIGNMENT, DEFAULT_MAX_SLAB_BYTES, DEFAULT_USM_ALIGNMENT,
@@ -111,6 +123,7 @@ pub use nvfp4_ops::{
     MoeNvfp4DownAccumArgs, MoeNvfp4DownGroupedStage1Args, MoeNvfp4DownSconvResArgs,
     MoeNvfp4GateUpArgs, MoeNvfp4GateUpGroupedArgs, Nvfp4Kernels,
 };
+pub use ops_common::clamp_split_k_pow2;
 pub use unit::{
     pack_filename_for_arch, resolve_kernels_path, resolve_kernels_path_for_arch, KernelUnit,
     BMG_G21_PACK_FILENAME, DEFAULT_PACK_FILENAME,

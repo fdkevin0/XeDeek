@@ -8,7 +8,7 @@ use crate::moe_ops::{MoeDownReduceArgs, MoeGroupBufs, MoeKernels};
 use crate::ops_common::{
     ceil_div, check_moe_dims, check_moe_grouped_dims, wg_tiles_slm, SplitKPolicy,
 };
-use crate::{define_args, define_kernel_facade, ensure_l0_arg, launch_hot};
+use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
 define_args! {
     /// Typed arguments for [`Nvfp4Kernels::moe_nvfp4_gate_up_swiglu`].
@@ -116,8 +116,8 @@ impl Nvfp4Kernels<'_> {
             let sk = SplitKPolicy::linear_nvfp4(n, k, 16);
             let sk_idx = HotKernel::w4a16_sk_idx(sk).unwrap_or(0);
             let wg_tiles = wg_tiles_slm(sk);
-            return launch_hot!(
-                self.0, sink, HotKernel::Nvfp4GemvSlm { sk_idx },
+            return dispatch_kernel!(
+                self.0, sink, hot: HotKernel::Nvfp4GemvSlm { sk_idx },
                 1d((wg_tiles * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
                 [
                     i32: num_k_blocks, i32: num_n_tiles, ptr: x, ptr: qweight, ptr: scales,
@@ -130,8 +130,8 @@ impl Nvfp4Kernels<'_> {
             let sk = SplitKPolicy::linear_nvfp4(n, k, 8);
             let sk_idx = HotKernel::q8_linear_sk_idx(sk).unwrap_or(0);
             let wg_tiles = 16 / sk;
-            return launch_hot!(
-                self.0, sink, HotKernel::Nvfp4DpasVerify { m_idx: (m - 2) as usize, sk_idx },
+            return dispatch_kernel!(
+                self.0, sink, hot: HotKernel::Nvfp4DpasVerify { m_idx: (m - 2) as usize, sk_idx },
                 1d((wg_tiles * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
                 [
                     i32: num_k_blocks, i32: num_n_tiles, ptr: scales, ptr: qweight, ptr: x,
@@ -140,8 +140,8 @@ impl Nvfp4Kernels<'_> {
                 signal, wait
             );
         }
-        launch_hot!(
-            self.0, sink, HotKernel::Nvfp4DpasPrefill,
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::Nvfp4DpasPrefill,
             2d((16, 1), (ceil_div(num_n_tiles, 16) as u32, ceil_div(m, 8) as u32)),
             [
                 i32: num_n_tiles, i32: m, i32: num_k_blocks, i32: k, ptr: x, ptr: scales,
@@ -172,8 +172,8 @@ impl Nvfp4Kernels<'_> {
         let sk_idx = HotKernel::moe_gu_sk_idx(sk).unwrap_or(0);
         let wg_tiles = if sk == 1 { 32 } else { 16 / sk };
         let (num_tiles, total_tiles) = (p.inter / 16, p.num_active * (p.inter / 16));
-        launch_hot!(
-            self.0, sink, HotKernel::MoeNvfp4GateUpSwiglu { sk_idx, softcap },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeNvfp4GateUpSwiglu { sk_idx, softcap },
             1d((wg_tiles * sk) as u32, ceil_div(total_tiles, wg_tiles) as u32),
             [
                 i32: num_tiles, i32: total_tiles, ptr: p.active_expert_ids, i32: num_kb,
@@ -198,8 +198,8 @@ impl Nvfp4Kernels<'_> {
         check_moe_dims("moe_nvfp4_down_accum", p.num_active, p.hidden, p.inter, 64)?;
         let (num_kb, sk, sk_idx, wg_tiles, num_n_tiles) =
             nvfp4_down_geometry(p.hidden, p.inter, p.split_k);
-        launch_hot!(
-            self.0, sink, HotKernel::MoeNvfp4DownAccum { sk_idx },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeNvfp4DownAccum { sk_idx },
             1d((wg_tiles * 8 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
             [
                 i32: num_kb, i32: num_n_tiles, i32: p.num_active, ptr: p.active_expert_ids,
@@ -230,8 +230,8 @@ impl Nvfp4Kernels<'_> {
         )?;
         let (num_kb, sk, sk_idx, wg_tiles, num_n_tiles) =
             nvfp4_down_geometry(p.hidden, p.inter, p.split_k);
-        launch_hot!(
-            self.0, sink, HotKernel::MoeNvfp4DownSconvRes { sk_idx },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeNvfp4DownSconvRes { sk_idx },
             1d((wg_tiles * 8 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
             [
                 i32: num_kb, i32: num_n_tiles, i32: p.num_active, ptr: p.active_expert_ids,
@@ -264,8 +264,8 @@ impl Nvfp4Kernels<'_> {
         let softcap = p.gate_cap > 0.0 || p.up_cap > 0.0;
         let num_tiles = p.inter / 16;
         let wgs_per_group = ceil_div(num_tiles, 16);
-        launch_hot!(
-            self.0, sink, HotKernel::MoeNvfp4GateUpSwigluGrouped { softcap },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeNvfp4GateUpSwigluGrouped { softcap },
             1d(16, (p.num_groups * wgs_per_group) as u32),
             [
                 i32: wgs_per_group, ptr: p.groups.slots, ptr: p.groups.tok_cnt, i32: num_tiles,
@@ -298,8 +298,8 @@ impl Nvfp4Kernels<'_> {
         )?;
         let num_n_tiles = p.hidden / 16;
         let wgs_per_group = ceil_div(num_n_tiles, 16);
-        launch_hot!(
-            self.0, sink, HotKernel::MoeNvfp4DownGroupedStage1,
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeNvfp4DownGroupedStage1,
             1d(16, (p.num_groups * wgs_per_group) as u32),
             [
                 i32: wgs_per_group, ptr: p.groups.slots, ptr: p.groups.tok_cnt, i32: num_n_tiles,

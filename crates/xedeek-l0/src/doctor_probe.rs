@@ -43,7 +43,7 @@ pub use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
 pub use xedeek_core::OpRegime as GpuOpRegime;
 /// Shared probe statistics, PRNG, and differential correctness oracle primitives from [`xedeek_core`].
 pub use xedeek_core::{
-    evaluate_f32_differential, percentile_stats, splitmix64, OpCorrectnessResult,
+    evaluate_f32_differential, next_range_f32, percentile_stats, splitmix64, OpCorrectnessResult,
 };
 
 /// Default maximum absolute difference threshold for GPU FP16 differential correctness checks.
@@ -918,11 +918,6 @@ impl ProbeRunner<'_> {
 // ============================================================================
 // Layer 2A: GPU Canary NaN Output Poisoning + Differential Correctness Oracles
 // ============================================================================
-
-#[inline]
-fn next_range_f32(state: &mut u64, lo: f32, hi: f32) -> f32 {
-    lo + (((splitmix64(state) >> 40) as u32) as f32 / ((1u32 << 24) as f32)) * (hi - lo)
-}
 
 fn rand_f16_vec(rng: &mut u64, len: usize, lo: f32, hi: f32) -> Vec<u16> {
     (0..len)

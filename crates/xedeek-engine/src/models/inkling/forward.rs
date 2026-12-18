@@ -2,27 +2,22 @@
 //! local SWA KV snapshot/restore, and dynamic MoE top-p telemetry for `Inkling-2-Mini`.
 
 use xedeek_core::TensorDType;
-use xedeek_l0::{DeviceArena, ImmediateList, SwaAttnParams};
+use xedeek_l0::{
+    AttnPrepStoreQ8Args, ControllerV2Args, DepthNormArgs, DeviceArena, ImmediateList, LoopKernels,
+    MoeKernels, SwaAttnParams, INKLING_CROSS_PASS_RANK, INKLING_SCONV_RING_SLOTS,
+};
 
 use crate::causal_target::{DevSlice, ExpertQuant, MAX_VERIFY_M};
-use crate::dflash2::kernels::moe_build_batch_hot_meta_dev;
 use crate::flash_next::moe_packs::{
     moe_meta_addrs, DEV_HOT_META_GROUP_CNT_OFF, DEV_HOT_META_GROUP_PAIRS_OFF,
     DEV_HOT_META_GROUP_SLOTS_OFF, DEV_HOT_META_GROUP_TOKS_OFF, DEV_HOT_META_GROUP_WTS_OFF,
     DEV_HOT_META_TOK_CNT_OFF, DEV_HOT_META_TOK_PAIRS_OFF, MAX_ROUTED_EXPERTS_CAP,
 };
 use crate::flash_next::runtime_ops::pinned_addr;
-use crate::lm_head::{dispatch_moe_dn_grouped, dispatch_moe_gu_grouped, WeightQuant};
+use crate::linear_dispatch::{dispatch_moe_dn_grouped, dispatch_moe_gu_grouped, WeightQuant};
 use crate::models::causal::rmsnorm_f16;
 use crate::EngineError;
 
-use super::kernels::{
-    inkling_attn_prep_store_q8, inkling_controller_v2, inkling_depth_norm,
-    inkling_f16_softcap_argmax, inkling_moe_down_sconv_res, inkling_moe_gate_up_swiglu,
-    inkling_moe_router_topk, inkling_o_proj_sconv_res, inkling_qrgs_kv_w4a16,
-    inkling_sconv_res_batched, AttnPrepStoreQ8Args, ControllerV2Args, DepthNormArgs,
-    INKLING_CROSS_PASS_RANK, INKLING_SCONV_RING_SLOTS,
-};
 use super::state::{
     DsparkState, InklingLayerWeights, InklingRunner, INKLING_BATCH_M, INKLING_MAX_MOE_GROUPS,
     INKLING_UNPADDED_VOCAB,
@@ -450,8 +445,7 @@ impl InklingRunner {
                     src_saved,
                     m_hidden_bytes,
                 )?;
-                inkling_depth_norm(
-                    &self.catalog,
+                LoopKernels::new(&self.catalog).inkling_depth_norm(
                     list,
                     &DepthNormArgs {
                         x: self.ws.d_residual.addr,
@@ -493,8 +487,7 @@ impl InklingRunner {
             self.ws.d_attn_in_2,
             self.ws.d_conv_out,
         );
-        inkling_depth_norm(
-            &self.catalog,
+        LoopKernels::new(&self.catalog).inkling_depth_norm(
             list,
             &DepthNormArgs {
                 x: self.ws.d_residual.addr,
@@ -530,8 +523,7 @@ impl InklingRunner {
                     self.ws.d_conv_out.addr,
                 )
             };
-            inkling_controller_v2(
-                &self.catalog,
+            LoopKernels::new(&self.catalog).inkling_controller_v2(
                 list,
                 &ControllerV2Args {
                     x0,
@@ -595,8 +587,7 @@ impl InklingRunner {
             && lw.wk.quant == WeightQuant::W4A16G128
             && lw.wv.quant == WeightQuant::W4A16G128
         {
-            inkling_qrgs_kv_w4a16(
-                &self.catalog,
+            LoopKernels::new(&self.catalog).inkling_qrgs_kv_w4a16(
                 list,
                 in_q,
                 in_k,
@@ -625,8 +616,7 @@ impl InklingRunner {
 
         let d_rel = if lw.d_rel_proj > 0 { lw.d_rel_proj } else { 16 };
         for i in 0..m {
-            inkling_attn_prep_store_q8(
-                &self.catalog,
+            LoopKernels::new(&self.catalog).inkling_attn_prep_store_q8(
                 list,
                 &AttnPrepStoreQ8Args {
                     qrgs: self
@@ -731,8 +721,7 @@ impl InklingRunner {
         }
         let res_addr = (!is_boundary).then_some(self.ws.d_residual.addr);
         if m == 1 && lw.o_proj.quant != WeightQuant::Nvfp4G16 {
-            inkling_o_proj_sconv_res(
-                &self.catalog,
+            LoopKernels::new(&self.catalog).inkling_o_proj_sconv_res(
                 list,
                 self.ws.d_attn_out.addr,
                 lw.o_proj.w.addr,
@@ -754,8 +743,7 @@ impl InklingRunner {
                 self.ws.d_conv_out.addr,
                 m_i32,
             )?;
-            inkling_sconv_res_batched(
-                &self.catalog,
+            LoopKernels::new(&self.catalog).inkling_sconv_res_batched(
                 list,
                 self.ws.d_conv_out.addr,
                 lw.sconv_w_static.addr,
@@ -797,8 +785,7 @@ impl InklingRunner {
         let lw = &self.layers[phys_l];
         let list = self.runtime.compute()?;
 
-        inkling_depth_norm(
-            &self.catalog,
+        LoopKernels::new(&self.catalog).inkling_depth_norm(
             list,
             &DepthNormArgs {
                 x: self.ws.d_res_post_attn.addr,
@@ -820,8 +807,7 @@ impl InklingRunner {
         )?;
         if use_prior {
             let loc = phys_l - loop_start;
-            inkling_controller_v2(
-                &self.catalog,
+            LoopKernels::new(&self.catalog).inkling_controller_v2(
                 list,
                 &ControllerV2Args {
                     x0: self.ws.d_conv_out.addr,
@@ -851,8 +837,7 @@ impl InklingRunner {
             )?;
         }
 
-        inkling_moe_router_topk(
-            &self.catalog,
+        LoopKernels::new(&self.catalog).inkling_moe_router_topk(
             list,
             self.ws.d_norm.addr,
             lw.router_w.addr,
@@ -891,8 +876,7 @@ impl InklingRunner {
                     &[],
                 )?;
             } else {
-                inkling_moe_gate_up_swiglu(
-                    &self.catalog,
+                LoopKernels::new(&self.catalog).inkling_moe_gate_up_swiglu(
                     list,
                     self.ws.d_norm.addr,
                     lw.experts_gate_up_w.addr,
@@ -933,8 +917,7 @@ impl InklingRunner {
                     &[],
                 )?;
             } else {
-                inkling_moe_down_sconv_res(
-                    &self.catalog,
+                LoopKernels::new(&self.catalog).inkling_moe_down_sconv_res(
                     list,
                     self.ws.d_moe_mid.addr,
                     lw.experts_down_w.addr,
@@ -960,8 +943,7 @@ impl InklingRunner {
         let (slots, cnt, tids, pids, wts, hcnt, hpids, num_groups, tok_pair_stride) =
             if m <= MAX_VERIFY_M {
                 let dm = self.ws.d_dev_hot_batch_meta.addr;
-                moe_build_batch_hot_meta_dev(
-                    &self.catalog,
+                MoeKernels::new(&self.catalog).moe_build_batch_hot_meta_dev(
                     list,
                     self.ws.d_expert_ids.addr,
                     self.ws.d_expert_weights.addr,
@@ -970,6 +952,8 @@ impl InklingRunner {
                     dm,
                     m_i32,
                     top_k,
+                    None,
+                    &[],
                 )?;
                 (
                     dm + (DEV_HOT_META_GROUP_SLOTS_OFF as u64),
@@ -1069,8 +1053,7 @@ impl InklingRunner {
             moe_inter,
             None,
         )?;
-        inkling_sconv_res_batched(
-            &self.catalog,
+        LoopKernels::new(&self.catalog).inkling_sconv_res_batched(
             list,
             self.ws.d_conv_out.addr,
             lw.mlp_sconv_w.addr,
@@ -1099,8 +1082,7 @@ impl InklingRunner {
         let argmax_vocab = active_vocab.min(INKLING_UNPADDED_VOCAB as i32);
         {
             let list = self.runtime.compute()?;
-            inkling_depth_norm(
-                &self.catalog,
+            LoopKernels::new(&self.catalog).inkling_depth_norm(
                 list,
                 &DepthNormArgs {
                     x: self.ws.d_residual.addr,
@@ -1148,8 +1130,7 @@ impl InklingRunner {
             lm_m as i32,
         )?;
         for i in 0..lm_m {
-            inkling_f16_softcap_argmax(
-                &self.catalog,
+            LoopKernels::new(&self.catalog).inkling_f16_softcap_argmax(
                 list,
                 self.ws
                     .d_logits_f16

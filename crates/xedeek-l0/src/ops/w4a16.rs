@@ -6,7 +6,7 @@ use crate::event::Event;
 use crate::hot_kernels::HotKernel;
 use crate::launch_args;
 use crate::ops_common::{ceil_div, wg_tiles_slm, SplitKPolicy};
-use crate::{define_args, define_kernel_facade, ensure_l0_arg, launch_hot};
+use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
 define_args! {
     /// 40-byte by-value split output descriptor matching C++ `PlanarSplit3` (`esimd_w4a16_gemv.cpp`).
@@ -231,8 +231,8 @@ impl W4a16Kernels<'_> {
         if m == 1 {
             let sk_idx = HotKernel::w4a16_sk_idx(sk).unwrap_or(0);
             let wg_tiles = wg_tiles_slm(sk);
-            return launch_hot!(
-                self.0, sink, HotKernel::W4a16GemvSlm { sk_idx, split: is_split },
+            return dispatch_kernel!(
+                self.0, sink, hot: HotKernel::W4a16GemvSlm { sk_idx, split: is_split },
                 1d((wg_tiles * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
                 [
                     i32: num_k_groups, i32: num_n_tiles, ptr: x, ptr: qweight, ptr: scales,
@@ -244,8 +244,8 @@ impl W4a16Kernels<'_> {
         if m <= 8 {
             let sk_idx = HotKernel::w4a16_sk_idx(sk).unwrap_or(0);
             let wg_tiles = if sk <= 16 { 16 / sk } else { 1 };
-            return launch_hot!(
-                self.0, sink, HotKernel::W4a16DpasVerify { m_idx: (m - 1) as usize, sk_idx, split: is_split },
+            return dispatch_kernel!(
+                self.0, sink, hot: HotKernel::W4a16DpasVerify { m_idx: (m - 1) as usize, sk_idx, split: is_split },
                 1d((wg_tiles * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
                 [
                     i32: num_k_groups, i32: num_n_tiles, ptr: qweight, ptr: x, i32: k, ptr: scales,
@@ -256,8 +256,8 @@ impl W4a16Kernels<'_> {
         }
         if m >= 32 {
             let (num_m_wgs, num_n_wgs) = (ceil_div(m, 128), ceil_div(num_n_tiles, 8));
-            return launch_hot!(
-                self.0, sink, HotKernel::W4a16DpasPrefillSlm { split: is_split },
+            return dispatch_kernel!(
+                self.0, sink, hot: HotKernel::W4a16DpasPrefillSlm { split: is_split },
                 1d(32, (num_m_wgs * num_n_wgs) as u32),
                 [
                     i32: num_n_wgs, i32: num_m_wgs, i32: num_n_tiles, i32: m, i32: k, i32: num_k_groups,
@@ -267,8 +267,8 @@ impl W4a16Kernels<'_> {
                 signal, wait
             );
         }
-        launch_hot!(
-            self.0, sink, HotKernel::W4a16DpasPrefill { split: is_split },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::W4a16DpasPrefill { split: is_split },
             2d((16, 1), (ceil_div(num_n_tiles, 16) as u32, ceil_div(m, 8) as u32)),
             [
                 i32: num_n_tiles, i32: m, i32: num_k_groups, ptr: qweight, ptr: x, i32: k, ptr: scales,
@@ -369,8 +369,8 @@ impl W4a16Kernels<'_> {
         let (num_n_tiles, num_k_groups) = (p.out_features / 16, p.in_features / 128);
         if p.m > 8 {
             let (num_m_wgs, num_n_wgs) = (ceil_div(p.m, 128), ceil_div(num_n_tiles, 8));
-            return launch_hot!(
-                self.0, sink, HotKernel::Q8G128DpasPrefillSlm,
+            return dispatch_kernel!(
+                self.0, sink, hot: HotKernel::Q8G128DpasPrefillSlm,
                 1d(32, (num_m_wgs * num_n_wgs) as u32),
                 [
                     i32: num_n_wgs, i32: num_m_wgs, i32: num_n_tiles, i32: p.m, i32: p.in_features,
@@ -385,8 +385,8 @@ impl W4a16Kernels<'_> {
         let (kg_per_split, wg_tiles) = (ceil_div(num_k_groups, split_k), 16 / split_k);
         let num_wgs = ceil_div(num_n_tiles, wg_tiles) as u32;
         if (2..=8).contains(&p.m) {
-            return launch_hot!(
-                self.0, sink, HotKernel::Q8G128LinearF16Verify { m_idx: (p.m - 2) as usize, split_k_idx },
+            return dispatch_kernel!(
+                self.0, sink, hot: HotKernel::Q8G128LinearF16Verify { m_idx: (p.m - 2) as usize, split_k_idx },
                 1d(16, num_wgs),
                 [
                     i32: kg_per_split, i32: num_k_groups, i32: num_n_tiles, ptr: p.qweight, ptr: p.x,
@@ -396,8 +396,8 @@ impl W4a16Kernels<'_> {
                 signal, wait
             );
         }
-        launch_hot!(
-            self.0, sink, HotKernel::Q8G128LinearF16 { split_k_idx },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::Q8G128LinearF16 { split_k_idx },
             2d((16, 1), (num_wgs, p.m as u32)),
             [
                 i32: kg_per_split, i32: num_k_groups, i32: num_n_tiles, ptr: p.x, i32: p.in_features,
@@ -421,8 +421,8 @@ impl W4a16Kernels<'_> {
         let split_k = SplitKPolicy::q8(num_k_groups);
         let split_k_idx = HotKernel::q8_linear_sk_idx(split_k).unwrap_or(0);
         let wg_tiles = 16 / split_k;
-        launch_hot!(
-            self.0, sink, HotKernel::Q8G128GateUpSiluF16 { split_k_idx },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::Q8G128GateUpSiluF16 { split_k_idx },
             2d((16, 1), (ceil_div(num_n_tiles, wg_tiles) as u32, p.m as u32)),
             [
                 i32: ceil_div(num_k_groups, split_k), i32: num_k_groups, i32: num_n_tiles,

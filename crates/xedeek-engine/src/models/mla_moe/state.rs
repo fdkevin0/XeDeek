@@ -7,7 +7,8 @@ use xedeek_l0::{DeviceArena, DeviceBuffer, KernelCatalog, L0Runtime, PinnedHostB
 
 use crate::causal_target::DevSlice;
 use crate::flash_next::prep::budget::DEFAULT_VRAM_HEADROOM_BYTES;
-use crate::lm_head::{LinearWeight, LmHeadDevice};
+use crate::linear_dispatch::LinearWeight;
+use crate::lm_head::LmHeadDevice;
 use crate::models::hybrid_moe_exec::{HotExpertSlices, HybridMoeExec, MoeDeviceScratch};
 use crate::models::nvme_cache::{
     NvmeStateCache, DEFAULT_NVME_CACHE_DISK_GB, DEFAULT_NVME_CACHE_TTL_HOURS,

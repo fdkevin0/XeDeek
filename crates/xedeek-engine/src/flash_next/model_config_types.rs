@@ -6,7 +6,7 @@ pub use xedeek_hf::PleRamQuant;
 use xedeek_l0::{ComputeSink, KernelCatalog, L0Result};
 
 pub use crate::causal_target::DevSlice;
-pub use crate::lm_head::{LinearWeight, WeightQuant};
+pub use crate::linear_dispatch::{LinearWeight, WeightQuant};
 
 /// Optional explicit override for cold-expert host backing (e.g. parsed from `XEDEEK_COLD_EXPERT_MMAP`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

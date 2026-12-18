@@ -7,7 +7,7 @@ use crate::hot_kernels::HotKernel;
 use crate::launch_args;
 use crate::module::LaunchArgs;
 use crate::ops_common::{ceil_div, check_gqa_dims, check_grid_u32, resolve_gate};
-use crate::{define_args, define_kernel_facade, ensure_l0_arg, launch_hot};
+use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
 /// Attention/GDN output gate activation re-exported from [`xedeek_core::AttnGateType`].
 pub use xedeek_core::AttnGateType;
@@ -149,8 +149,8 @@ impl AttnKernels<'_> {
             p.n_heads * 256,
             p.n_kv_heads * 256,
         );
-        launch_hot!(
-            self.0, sink, HotKernel::PropeKvwrite { has_qk_norm },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::PropeKvwrite { has_qk_norm },
             2d((8, 1), (ceil_div(total_heads, 8) as u32, p.m as u32)),
             [
                 i32: total_heads, opt: p.pos_start_dev, i32: p.pos_start_imm, ptr: p.qkv,
@@ -187,8 +187,8 @@ impl AttnKernels<'_> {
         );
         let head_wgs = ceil_div(total_heads, 8);
         let qkv_wgs = p.m * head_wgs;
-        launch_hot!(
-            self.0, sink, HotKernel::PropeKvwriteWithIdx { has_qk_norm },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::PropeKvwriteWithIdx { has_qk_norm },
             1d(8, (qkv_wgs + 1) as u32),
             [
                 opt: p.pos_start_dev, i32: p.pos_start_imm, i32: qkv_wgs, opt: idx.q_idx_out,
@@ -215,8 +215,8 @@ impl AttnKernels<'_> {
     ) -> L0Result<()> {
         check_gqa_dims("gqa_decode_256", p.m, p.n_heads, p.n_kv_heads)?;
         let (has_gate, gate_idx) = resolve_gate(p.attn_gate, p.gate_type);
-        launch_hot!(
-            self.0, sink, HotKernel::Gqa256Decode { gate_idx },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::Gqa256Decode { gate_idx },
             1d(32, (p.m * p.n_heads) as u32),
             [
                 i32: p.n_heads, i32: p.n_heads / p.n_kv_heads, opt: p.pos_start_dev, i32: p.pos_start_imm,
@@ -270,8 +270,8 @@ impl AttnKernels<'_> {
             wait,
         )?;
         let (has_gate, gate_idx) = resolve_gate(attn_gate, gate_type);
-        launch_hot!(
-            self.0, sink, HotKernel::Gqa256DecodeSplitS2 { gate_idx },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::Gqa256DecodeSplitS2 { gate_idx },
             1d(8, (m * n_heads * 4) as u32),
             [
                 i32: n_heads, i32: m, ptr: split_scratch, i32: n_heads * 256,
@@ -435,8 +435,8 @@ impl AttnKernels<'_> {
             p.row_slot_stride
         );
         let (has_gate, gate_idx) = resolve_gate(p.attn_gate, p.gate_type);
-        launch_hot!(
-            self.0, sink, HotKernel::Gqa256SparseDecode { gate_idx },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::Gqa256SparseDecode { gate_idx },
             1d(16, (p.m * p.n_heads) as u32),
             [
                 i32: p.n_heads, i32: p.n_heads / p.n_kv_heads, ptr: p.row_counts, ptr: p.q_rot,
@@ -464,8 +464,8 @@ impl AttnKernels<'_> {
             p.vram_cap_tokens
         );
         let (has_gate, gate_idx) = resolve_gate(p.attn_gate, p.gate_type);
-        launch_hot!(
-            self.0, sink, HotKernel::Gqa256UsmSparseDecode { gate_idx },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::Gqa256UsmSparseDecode { gate_idx },
             1d(16, (p.m * p.n_heads) as u32),
             [
                 i32: p.n_heads, i32: p.n_heads / p.n_kv_heads, ptr: p.row_counts, ptr: p.q_rot,
@@ -536,8 +536,8 @@ impl AttnKernels<'_> {
                 (p.m * p.n_heads) as u32,
             )
         };
-        launch_hot!(
-            self.0, sink, key, 1d(local, groups),
+        dispatch_kernel!(
+            self.0, sink, hot: key, 1d(local, groups),
             [
                 if use_split1 => { u64: total_items, i32: p.m, i32: gqa_ratio },
                 if use_group => { i32: p.m },
@@ -560,8 +560,8 @@ impl AttnKernels<'_> {
     ) -> L0Result<()> {
         check_gqa_dims("gqa_xmx_prefill_128", p.m, p.n_heads, p.n_kv_heads)?;
         let q_wg_tiles = ceil_div(p.m, 64);
-        launch_hot!(
-            self.0, sink, HotKernel::GqaXmxPrefill128 { is_q4: p.is_q4 },
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::GqaXmxPrefill128 { is_q4: p.is_q4 },
             1d(16, (p.n_heads * q_wg_tiles) as u32),
             [
                 i32: q_wg_tiles, i32: p.n_heads / p.n_kv_heads, i32: p.m, i32: p.pos_start,

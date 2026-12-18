@@ -398,20 +398,20 @@ impl DenseLoaded {
             e.reset_kv();
             Ok((0, 0, 0.0))
         };
-        let t0 = Instant::now();
-        let Some((cached_tokens, blocks, blob)) =
-            eagle.load_nvme_checkpoint(prompt_ids, self.kv.bytes_per_page())
-        else {
-            return reset(self, eagle);
-        };
-        let t_bytes = blocks * self.kv.bytes_per_page();
-        let e_bytes = blocks * eagle.kv_bytes_per_page();
         let Some(stage) = self.nvme_stage.as_mut() else {
             return reset(self, eagle);
         };
+        let Some(loaded) = eagle.load_nvme_checkpoint(prompt_ids, self.kv.bytes_per_page()) else {
+            return reset(self, eagle);
+        };
+        let Some(segs) = loaded.segments() else {
+            return reset(self, eagle);
+        };
+        let cached_tokens = loaded.token_count();
+        let blocks = cached_tokens / KV_PAGE_TOKENS;
         let list = self.runtime.compute()?;
         self.kv
-            .restore_slot_pages_h2d(0, list, stage, cached_tokens, &blob[..t_bytes])?;
+            .restore_slot_pages_h2d(0, list, stage, cached_tokens, segs[0])?;
         let embed_mmap = &self.embed_tokens_f16;
         if !eagle.restore_nvme_with_boundary(
             embed_mmap,
@@ -419,14 +419,14 @@ impl DenseLoaded {
             list,
             stage,
             cached_tokens,
-            &blob[t_bytes..t_bytes + e_bytes],
-            &blob[t_bytes + e_bytes..],
+            segs[1],
+            segs[2],
             prompt_ids[cached_tokens],
         )? {
             self.kv.reset();
             return Ok((0, 0, 0.0));
         }
-        Ok((cached_tokens, blocks, t0.elapsed().as_secs_f64() * 1000.0))
+        Ok((cached_tokens, blocks, loaded.elapsed_ms()))
     }
 
     fn save_eagle_nvme(
@@ -441,16 +441,9 @@ impl DenseLoaded {
             return Ok(());
         }
         let prefix = &prompt_ids[..full_blocks * KV_PAGE_TOKENS];
-        if !eagle.needs_nvme_checkpoint(prefix, final_b_aux) {
-            return Ok(());
-        }
         let Some(stage) = self.nvme_stage.as_mut() else {
             return Ok(());
         };
-        let list = self.runtime.compute()?;
-        let t_blob = self
-            .kv
-            .capture_slot_pages_d2h(0, list, stage, prefix.len())?;
-        eagle.store_nvme_checkpoint(list, stage, prefix, t_blob, final_b_aux)
+        eagle.save_nvme_checkpoint(&self.kv, &mut self.runtime, stage, prefix, final_b_aux)
     }
 }

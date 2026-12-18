@@ -29,6 +29,34 @@ pub const fn splitmix64(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// Draws a deterministic `f32` in `[lo, hi)` using [`splitmix64`] for finite bounds `lo < hi`.
+#[inline]
+#[must_use]
+pub fn next_range_f32(state: &mut u64, lo: f32, hi: f32) -> f32 {
+    let t = (splitmix64(state) >> 40) as f32 / (1u32 << 24) as f32;
+    let width = hi - lo;
+    let value = if width.is_finite() {
+        lo + t * width
+    } else {
+        // Only opposite-sign finite endpoints can overflow the subtraction.
+        (1.0 - t) * lo + t * hi
+    };
+    value.min(hi.next_down())
+}
+
+/// Parses a `kB` integer field (e.g. `"MemAvailable:"`, `"MemTotal:"`, `"Cached:"`) from
+/// Linux `/proc/meminfo` text and returns its raw value in KiB.
+#[must_use]
+pub fn parse_meminfo_kb_field(meminfo: &str, field_prefix: &str) -> Option<u64> {
+    meminfo.lines().find_map(|line| {
+        line.strip_prefix(field_prefix)?
+            .split_whitespace()
+            .next()?
+            .parse::<u64>()
+            .ok()
+    })
+}
+
 /// Computes `(median, min, p90)` from a non-empty sample slice (returns zeros if empty).
 #[must_use]
 pub fn percentile_stats(samples: &mut [f64]) -> (f64, f64, f64) {
@@ -38,6 +66,16 @@ pub fn percentile_stats(samples: &mut [f64]) -> (f64, f64, f64) {
     samples.sort_unstable_by(f64::total_cmp);
     let n = samples.len();
     (samples[n / 2], samples[0], samples[(n * 9 / 10).min(n - 1)])
+}
+
+fn cosine_similarity(dot: f64, norm_a: f64, norm_r: f64) -> f32 {
+    if norm_a == 0.0 && norm_r == 0.0 {
+        1.0_f32
+    } else if norm_a == 0.0 || norm_r == 0.0 {
+        0.0_f32
+    } else {
+        (dot / (norm_a.sqrt() * norm_r.sqrt())).clamp(-1.0, 1.0) as f32
+    }
 }
 
 /// Evaluates `actual` vs `reference` FP32 slices against NaN-canary, max-abs-diff, and cosine gates.
@@ -79,12 +117,8 @@ pub fn evaluate_f32_differential(
 
     let cos_sim = if nan_count > 0 {
         0.0_f32
-    } else if norm_a == 0.0 && norm_r == 0.0 {
-        1.0_f32
-    } else if norm_a == 0.0 || norm_r == 0.0 {
-        0.0_f32
     } else {
-        (dot / (norm_a.sqrt() * norm_r.sqrt())).clamp(-1.0, 1.0) as f32
+        cosine_similarity(dot, norm_a, norm_r)
     };
 
     let passed = nan_count == 0 && max_abs_diff <= max_abs_tol && cos_sim >= min_cos_sim;
@@ -148,5 +182,51 @@ mod tests {
 
         let bad_len = evaluate_f32_differential(&[1.0], &[1.0, 2.0], 2e-3, 0.9999, "len");
         assert!(!bad_len.passed && bad_len.max_abs_diff.is_infinite());
+    }
+
+    #[test]
+    fn next_range_f32_preserves_probe_sequence() {
+        let mut state = 42;
+        assert_eq!(next_range_f32(&mut state, -0.5, 0.5).to_bits(), 0x3e77_5cc8);
+        assert_eq!(
+            next_range_f32(&mut state, 0.01, 0.08).to_bits(),
+            0x3cad_9e78
+        );
+    }
+
+    #[test]
+    fn next_range_f32_excludes_adjacent_upper_bound() {
+        let value = next_range_f32(&mut 42, 1.0, 1.0 + f32::EPSILON);
+        assert_eq!(value.to_bits(), 1.0_f32.to_bits());
+    }
+
+    #[test]
+    fn next_range_f32_handles_width_above_f32_max() {
+        let value = next_range_f32(&mut 42, f32::MIN, f32::MAX);
+        assert_eq!(value.to_bits(), 0x7ef7_5cc7);
+    }
+
+    #[test]
+    fn parse_meminfo_kb_field_extracts_matching_fields_and_rejects_malformed() {
+        let sample = "\
+MemTotal:       131072000 kB
+MemAvailable:    65536000 kB
+SwapCached:         12345 kB
+Cached:           4096000 kB
+";
+        assert_eq!(
+            parse_meminfo_kb_field(sample, "MemTotal:"),
+            Some(131_072_000)
+        );
+        assert_eq!(
+            parse_meminfo_kb_field(sample, "MemAvailable:"),
+            Some(65_536_000)
+        );
+        assert_eq!(parse_meminfo_kb_field(sample, "Cached:"), Some(4_096_000));
+        assert_eq!(parse_meminfo_kb_field(sample, "Missing:"), None);
+        assert_eq!(
+            parse_meminfo_kb_field("MemAvailable: not_a_number kB\n", "MemAvailable:"),
+            None
+        );
     }
 }

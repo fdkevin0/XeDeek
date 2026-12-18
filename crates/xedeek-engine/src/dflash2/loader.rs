@@ -13,7 +13,7 @@ use xedeek_l0::{DeviceArena, ImmediateList, L0Context, PinnedHostBuffer};
 
 use crate::arena_upload::{alloc_arena_slices, alloc_arena_vec, run_two_pass, WeightPass};
 use crate::causal_target::{upload_bytes_arena, with_upload_ring, DevSlice};
-use crate::lm_head::{LinearWeight, WeightQuant};
+use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::policy::{DFlash2FactoredRope, DFlash2PathSelector, DFlash2RingKvLayout};
 use crate::EngineError;
 

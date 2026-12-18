@@ -16,32 +16,17 @@ use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::mpsc;
 use xedeek_core::{DaemonConfig, ModelRegistry};
+use xedeek_hf::build_byte_level_vocab;
 use xedeek_hf::tokenizer::BpeTokenizer;
 use xedeek_runtime::telemetry::{DaemonLifecycleSnapshot, DaemonStateKind};
 use xedeek_server::{
     ConfigLoader, DaemonState, LifecycleProgressEvent, LoadRequest, RunnerBackend,
 };
-
-fn byte_level_vocab() -> Map<String, Value> {
-    (0..=255u8)
-        .map(|b| {
-            let cp = match b {
-                33..=126 | 161..=172 | 174..=255 => u32::from(b),
-                _ => {
-                    256 + (0..b)
-                        .filter(|v| !matches!(v, 33..=126 | 161..=172 | 174..=255))
-                        .count() as u32
-                }
-            };
-            (char::from_u32(cp).unwrap().to_string(), json!(b))
-        })
-        .collect()
-}
 
 pub fn make_test_tokenizer(style: &str) -> Arc<BpeTokenizer> {
     let specs: &[(&str, u32, bool)] = match style {
@@ -83,7 +68,7 @@ pub fn make_test_tokenizer(style: &str) -> Arc<BpeTokenizer> {
         .collect();
     Arc::new(
         BpeTokenizer::from_json_value(json!({
-            "model": { "type": "BPE", "vocab": byte_level_vocab(), "merges": [] },
+            "model": { "type": "BPE", "vocab": build_byte_level_vocab(), "merges": [] },
             "added_tokens": added
         }))
         .expect("build test tokenizer"),

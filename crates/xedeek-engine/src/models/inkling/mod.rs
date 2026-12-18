@@ -2,8 +2,6 @@
 
 pub(crate) mod dspark;
 pub(crate) mod forward;
-pub(crate) mod kernels;
-pub(crate) mod kernels_dspark;
 pub(crate) mod loader;
 pub(crate) mod state;
 
@@ -15,6 +13,10 @@ use xedeek_runtime::api::GenerateRequest;
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::causal_target::{CausalTarget, CustomSpecOutput, SpeculativeStats, MAX_VERIFY_M};
+use crate::spec_driver::{
+    count_greedy_accepted, emit_greedy_verified, is_eos_tok, ms_since, record_draft_round_stats,
+    SpecIndexes,
+};
 use crate::EngineError;
 
 use state::INKLING_BATCH_M;
@@ -107,18 +109,12 @@ impl InklingRunner {
     ) -> Result<Vec<i32>, EngineError> {
         let t_pre0 = Instant::now();
         let (mut next_tok, _) = self.prefill_tokens(prompt_ids, 0, true, false)?;
-        stats.prefill_ms = t_pre0.elapsed().as_secs_f64() * 1000.0;
+        stats.prefill_ms = ms_since(t_pre0);
 
         let mut lookup = PromptLookupIndex::new();
-        if use_prompt_lookup {
-            for &t in prompt_ids {
-                lookup.push(t);
-            }
-            lookup.push(next_tok);
-        }
-
+        let mut idx = SpecIndexes::prompt_lookup_only(&mut lookup, use_prompt_lookup);
         let mut generated = Vec::with_capacity(max_new_tokens);
-        generated.push(next_tok);
+        idx.begin(prompt_ids, &mut generated, next_tok);
         if !on_batch(&[next_tok]) {
             stats.cancelled = true;
             return Ok(generated);
@@ -126,14 +122,10 @@ impl InklingRunner {
 
         let mut cur_pos = prompt_ids.len();
         let t_dec0 = Instant::now();
-        let (mut draft_buf, mut verify_in, mut verify_out) = (
-            [0i32; MAX_VERIFY_M],
-            [0i32; MAX_VERIFY_M],
-            [0i32; MAX_VERIFY_M],
-        );
+        let (mut batch, mut verify_out) = ([0i32; MAX_VERIFY_M], [0i32; MAX_VERIFY_M]);
 
         while generated.len() < max_new_tokens && cur_pos < self.max_ctx {
-            if eos_id >= 0 && next_tok == eos_id {
+            if is_eos_tok(eos_id, next_tok) {
                 break;
             }
             let remaining = max_new_tokens - generated.len();
@@ -154,69 +146,51 @@ impl InklingRunner {
             }
 
             let td0 = Instant::now();
-            let mut k = if use_prompt_lookup {
-                lookup.match_draft(clamped_k.min(max_k), max_k, &mut draft_buf)
-            } else {
-                0
-            };
+            let mut k = idx.lookup_draft_greedy(clamped_k.min(max_k), max_k, next_tok, &mut batch);
             let from_lookup = k > 0;
             if k == 0 {
                 k = clamped_k.min(max_k);
-                self.draft_dspark_block(next_tok, cur_pos, k, &mut draft_buf)?;
+                batch[0] = next_tok;
+                self.draft_dspark_block(next_tok, cur_pos, k, &mut batch[1..])?;
             }
-            stats.draft_ms += td0.elapsed().as_secs_f64() * 1000.0;
+            stats.draft_ms += ms_since(td0);
 
             let m = k + 1;
-            verify_in[0] = next_tok;
-            verify_in[1..m].copy_from_slice(&draft_buf[..k]);
-
             let tv0 = Instant::now();
-            self.verify_batch(&verify_in[..m], cur_pos, &mut verify_out[..m])?;
-            let mut accepted = 0usize;
-            while accepted < k && verify_out[accepted] == draft_buf[accepted] {
-                accepted += 1;
-            }
+            self.verify_batch(&batch[..m], cur_pos, &mut verify_out[..m])?;
+            let accepted = count_greedy_accepted(&batch[1..m], &verify_out[..k]);
             if accepted < k {
                 self.restore_swa_kv(cur_pos + accepted + 1, k - accepted)?;
             }
             self.commit_dspark_ctx(accepted + 1, INKLING_BATCH_M, cur_pos)?;
-            stats.verify_ms += tv0.elapsed().as_secs_f64() * 1000.0;
-
-            stats.verify_rounds += 1;
-            if from_lookup {
-                stats.lookup_rounds += 1;
-                stats.lookup_accepted += accepted;
-            }
-            stats.total_draft_proposed += k;
-            stats.total_draft_accepted += accepted;
+            stats.verify_ms += ms_since(tv0);
 
             let emit_start = generated.len();
-            let mut hit_eos = false;
-            for &tok in &verify_out[..=accepted] {
-                generated.push(tok);
-                if use_prompt_lookup {
-                    lookup.push(tok);
-                }
-                next_tok = tok;
-                cur_pos += 1;
-                stats.total_emitted += 1;
-                if (eos_id >= 0 && tok == eos_id)
-                    || generated.len() >= max_new_tokens
-                    || cur_pos >= self.max_ctx
-                {
-                    hit_eos = eos_id >= 0 && tok == eos_id;
-                    break;
-                }
-            }
+            let v = emit_greedy_verified(
+                &mut idx,
+                &verify_out[..m],
+                accepted,
+                &mut generated,
+                &mut cur_pos,
+                max_new_tokens,
+                self.max_ctx,
+                eos_id,
+                next_tok,
+            );
+            next_tok = v.cur_tok;
+            stats.verify_rounds += 1;
+            stats.total_emitted += generated.len() - emit_start;
+            record_draft_round_stats(stats, from_lookup, k, accepted);
+
             if !on_batch(&generated[emit_start..]) {
                 stats.cancelled = true;
                 break;
             }
-            if hit_eos {
+            if v.hit_eos {
                 break;
             }
         }
-        stats.decode_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
+        stats.decode_ms = ms_since(t_dec0);
         Ok(generated)
     }
 }

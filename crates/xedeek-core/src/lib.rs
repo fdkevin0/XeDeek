@@ -39,9 +39,12 @@ pub use config::{
     IMAGE_PAD_TOKEN_ID,
 };
 pub use error::CoreError;
-pub use probe::{evaluate_f32_differential, percentile_stats, splitmix64, OpCorrectnessResult};
+pub use probe::{
+    evaluate_f32_differential, next_range_f32, parse_meminfo_kb_field, percentile_stats,
+    splitmix64, OpCorrectnessResult,
+};
 pub use roles::{AttnGateType, ExpertQuant, TensorDType, WeightQuant};
-pub use rope::{build_rope_cos_sin_f16, yarn_get_mscale, RopeYarnParams};
+pub use rope::{build_rope_cos_sin_f16, build_rope_cos_sin_f32, yarn_get_mscale, RopeYarnParams};
 pub use util::{
     fnv1a_32, fnv1a_64, fnv1a_64_update, hex_decode, hex_decode_to_slice, hex_encode,
     hex_encode_to_slice, lexically_normalize, write_atomic, AtomicTempFile,

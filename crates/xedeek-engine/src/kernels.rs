@@ -2,50 +2,10 @@
 //! shared across `flash_next`, `hybrid_moe`, `qwen3_dense`, `qwen38_dense`, `dflash2`, and `inkling`.
 
 use xedeek_l0::{
-    ensure_l0_arg, launch_args, AttnGateType, ComputeSink, HotKernel, Kernel, KernelCatalog,
-    KernelUnit, L0Result, MoeDownMbHcInjectArgs, MoeDownReduceArgs, MoeDownReduceHcInjectArgs,
-    MoeDownReduceHcInjectSharedDnArgs, MoeGroupBufs,
+    clamp_split_k_pow2, dispatch_kernel, ensure_l0_arg, launch_args, AttnGateType, ComputeSink,
+    HotKernel, KernelCatalog, L0Result, MoeDownMbHcInjectArgs, MoeDownReduceArgs,
+    MoeDownReduceHcInjectArgs, MoeDownReduceHcInjectSharedDnArgs, MoeGroupBufs,
 };
-
-/// Compact Level Zero kernel lookup + argument packing + 1D/2D launch macro shared across all
-/// engine kernel dispatch modules.
-macro_rules! dispatch_kernel {
-    ($cat:expr, $sink:expr, hot: $key:expr, 1d($l:expr, $g:expr), [$($args:tt)*]) => {{
-        let k = $cat.hot_kernel($key)?;
-        $sink.exec_1d(k, ($l) as u32, ($g) as u32, &xedeek_l0::launch_args![$($args)*])
-    }};
-    ($cat:expr, $sink:expr, hot: $key:expr, 2d($l:expr, $g:expr), [$($args:tt)*]) => {{
-        let k = $cat.hot_kernel($key)?;
-        $sink.exec_2d(k, $l, $g, &xedeek_l0::launch_args![$($args)*])
-    }};
-    ($cat:expr, $sink:expr, hot: $key:expr, schemas($s:ident), 1d($l:expr, $g:expr), [$($args:tt)*]) => {{
-        let k = $cat.hot_kernel($key)?;
-        let $s = k.arg_schemas();
-        $sink.exec_1d(k, ($l) as u32, ($g) as u32, &xedeek_l0::launch_args![$($args)*])
-    }};
-    ($cat:expr, $sink:expr, esimd($unit:expr, $pats:expr), 1d($l:expr, $g:expr), [$($args:tt)*]) => {{
-        let k = $crate::kernels::find_esimd_kernel($cat, $unit, $pats)?;
-        $sink.exec_1d(k, ($l) as u32, ($g) as u32, &xedeek_l0::launch_args![$($args)*])
-    }};
-    ($cat:expr, $sink:expr, esimd($unit:expr, $pats:expr), 2d($l:expr, $g:expr), [$($args:tt)*]) => {{
-        let k = $crate::kernels::find_esimd_kernel($cat, $unit, $pats)?;
-        $sink.exec_2d(k, $l, $g, &xedeek_l0::launch_args![$($args)*])
-    }};
-    ($cat:expr, $sink:expr, esimd($unit:expr, $pats:expr), schemas($s:ident), 1d($l:expr, $g:expr), [$($args:tt)*]) => {{
-        let k = $crate::kernels::find_esimd_kernel($cat, $unit, $pats)?;
-        let $s = k.arg_schemas();
-        $sink.exec_1d(k, ($l) as u32, ($g) as u32, &xedeek_l0::launch_args![$($args)*])
-    }};
-}
-pub(crate) use dispatch_kernel;
-
-#[inline]
-fn clamp_split_k(mut sk: i32, num_kg: i32) -> i32 {
-    while sk > 1 && num_kg < sk {
-        sk /= 2;
-    }
-    sk
-}
 
 #[inline]
 fn check_router_512_dims(
@@ -86,7 +46,7 @@ pub fn fused_w4a16_gate_up_silu<S: ComputeSink + ?Sized>(
     );
     let (num_kg, num_tiles) = (hidden / 128, inter / 16);
     if m == 1 {
-        let sk = clamp_split_k(if inter <= 512 && num_kg >= 16 { 16 } else { 8 }, num_kg);
+        let sk = clamp_split_k_pow2(if inter <= 512 && num_kg >= 16 { 16 } else { 8 }, num_kg);
         let wg_tiles = if sk <= 4 { 32 / sk } else { 16 / sk };
         return dispatch_kernel!(
             catalog, sink,
@@ -97,7 +57,7 @@ pub fn fused_w4a16_gate_up_silu<S: ComputeSink + ?Sized>(
     }
     if m <= 8 {
         let m2_sk16 = m == 2 && inter <= 512 && num_kg >= 16;
-        let sk = clamp_split_k(if m2_sk16 { 16 } else { 8 }, num_kg);
+        let sk = clamp_split_k_pow2(if m2_sk16 { 16 } else { 8 }, num_kg);
         if m2_sk16 || sk == 8 || sk == 4 {
             let key = if m2_sk16 {
                 HotKernel::FusedGateUpSiluVerifyM2Sk16
@@ -284,7 +244,7 @@ pub fn moe_w4a16_gate_up_swiglu<S: ComputeSink + ?Sized>(
     } else {
         split_k.min(8)
     };
-    let sk = clamp_split_k(base_sk, num_kg);
+    let sk = clamp_split_k_pow2(base_sk, num_kg);
     let softcap = gate_cap > 0.0 || up_cap > 0.0;
     let wg_tiles = if sk <= 2 { 32 / sk } else { 16 / sk };
     let (num_tiles, total_tiles) = (inter / 16, num_active * (inter / 16));
@@ -670,17 +630,6 @@ pub fn moe_w4a16_down_grouped_accum_hc_inject<S: ComputeSink + ?Sized>(
     )
 }
 
-/// Finds an ESIMD kernel (`simd_size == 1`) in `unit` matching all `substrings`.
-pub(crate) fn find_esimd_kernel<'a>(
-    catalog: &'a KernelCatalog,
-    unit: KernelUnit,
-    substrings: &[&str],
-) -> L0Result<&'a Kernel> {
-    catalog.find_kernel(unit, |k| {
-        k.execution_env().simd_size == 1 && substrings.iter().all(|s| k.name().contains(s))
-    })
-}
-
 /// Optional shared-expert `W4A16_G128` Gate+Up+SiLU arguments for heterogeneous-WG
 /// fusion with MoE Router Stage 1 (`m in {1..4}`, `hidden % 128 == 0`, `sh_inter % 16 == 0`).
 #[derive(Clone, Copy, Debug)]
@@ -1006,7 +955,7 @@ pub fn moe_w3a16_down_accum<S: ComputeSink + ?Sized>(
     } else {
         split_k.min(4)
     };
-    let sk = clamp_split_k(base_sk, num_kg);
+    let sk = clamp_split_k_pow2(base_sk, num_kg);
     let (wg_tiles, num_n_tiles) = (if sk == 1 { 2 } else { 1 }, hidden / 16);
     dispatch_kernel!(
         catalog, sink,

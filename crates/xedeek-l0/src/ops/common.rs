@@ -5,6 +5,16 @@ use xedeek_core::AttnGateType;
 use crate::ensure_l0_arg;
 use crate::error::{L0Error, L0Result};
 
+/// Clamps a power-of-two split-K factor down by repeated halving until `sk <= limit` or `sk <= 1`.
+#[inline]
+#[must_use]
+pub const fn clamp_split_k_pow2(mut sk: i32, limit: i32) -> i32 {
+    while sk > 1 && limit < sk {
+        sk /= 2;
+    }
+    sk
+}
+
 /// Shared split-K selection heuristics matching the compiled ESIMD kernel instantiations.
 pub(crate) struct SplitKPolicy;
 
@@ -35,7 +45,7 @@ impl SplitKPolicy {
         } else {
             8
         };
-        Self::clamp_pow2(desired.min(max_sk), num_k)
+        clamp_split_k_pow2(desired.min(max_sk), num_k)
     }
 
     /// Q8_0_G128 linear / gate-up split-K (`1 | 2 | 4 | 8`).
@@ -70,7 +80,7 @@ impl SplitKPolicy {
         } else {
             requested
         };
-        Self::clamp_pow2(sk, num_kg)
+        clamp_split_k_pow2(sk, num_kg)
     }
 
     /// NVFP4 MoE gate-up split-K (`1 | 4 | 8`).
@@ -109,14 +119,6 @@ impl SplitKPolicy {
         } else {
             1
         }
-    }
-
-    #[inline]
-    const fn clamp_pow2(mut sk: i32, limit: i32) -> i32 {
-        while sk > 1 && limit < sk {
-            sk /= 2;
-        }
-        sk
     }
 }
 
@@ -208,7 +210,7 @@ macro_rules! define_kernel_facade {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*
         #[derive(Clone, Copy)]
-        pub struct $name<'a>(&'a $crate::catalog::KernelCatalog);
+        pub struct $name<'a>(pub(crate) &'a $crate::catalog::KernelCatalog);
 
         impl<'a> $name<'a> {
             /// Borrow the kernel facade over `catalog`.
@@ -245,23 +247,49 @@ macro_rules! define_args {
     };
 }
 
-/// Resolves a `HotKernel`, builds `LaunchArgs`, and submits a 1D/2D/3D launch to `ComputeSink`.
+/// Resolves a kernel from [`crate::KernelCatalog`] (via `hot: HotKernel` or `esimd(unit, pats)`),
+/// packs [`crate::LaunchArgs`] via [`crate::launch_args!`], and submits a 1D/2D/3D launch to a
+/// [`crate::ComputeSink`].
+///
+/// Supports optional `schemas(ident)` binding for schema-adaptive `u64s(ident)` arguments and
+/// optional trailing `, signal, wait` event arguments (omitted for unsignaled `exec_1d`/`exec_2d`).
 #[macro_export]
-#[doc(hidden)]
-macro_rules! launch_hot {
-    ($cat:expr, $sink:expr, $key:expr, 1d($local:expr, $groups:expr), [$($a:tt)*], $sig:expr, $wait:expr) => {{
+macro_rules! dispatch_kernel {
+    (@submit $sink:expr, $k:expr, 1d($l:expr, $g:expr), $args:expr) => {
+        $sink.exec_1d($k, ($l) as u32, ($g) as u32, &$args)
+    };
+    (@submit $sink:expr, $k:expr, 2d($l:expr, $g:expr), $args:expr) => {
+        $sink.exec_2d($k, $l, $g, &$args)
+    };
+    (@submit $sink:expr, $k:expr, 1d($l:expr, $g:expr), $args:expr, $sig:expr, $wait:expr) => {
+        $sink.launch_1d($k, $l, $g, &$args, $sig, $wait)
+    };
+    (@submit $sink:expr, $k:expr, 2d($l:expr, $g:expr), $args:expr, $sig:expr, $wait:expr) => {
+        $sink.launch_2d($k, $l, $g, &$args, $sig, $wait)
+    };
+    (@submit $sink:expr, $k:expr, 3d($l:expr, $g:expr), $args:expr, $sig:expr, $wait:expr) => {
+        $sink.launch_kernel($k, $l, $g, &$args, $sig, $wait)
+    };
+    ($cat:expr, $sink:expr, hot: $key:expr, $dim:tt($l:expr, $g:expr), [$($args:tt)*] $(, $sig:expr, $wait:expr)?) => {{
         let __k = $cat.hot_kernel($key)?;
-        let __a = $crate::launch_args![$($a)*];
-        $sink.launch_1d(__k, $local, $groups, &__a, $sig, $wait)
+        let __a = $crate::launch_args![$($args)*];
+        $crate::dispatch_kernel!(@submit $sink, __k, $dim($l, $g), __a $(, $sig, $wait)?)
     }};
-    ($cat:expr, $sink:expr, $key:expr, 2d($local:expr, $groups:expr), [$($a:tt)*], $sig:expr, $wait:expr) => {{
+    ($cat:expr, $sink:expr, hot: $key:expr, schemas($s:ident), $dim:tt($l:expr, $g:expr), [$($args:tt)*] $(, $sig:expr, $wait:expr)?) => {{
         let __k = $cat.hot_kernel($key)?;
-        let __a = $crate::launch_args![$($a)*];
-        $sink.launch_2d(__k, $local, $groups, &__a, $sig, $wait)
+        let $s = __k.arg_schemas();
+        let __a = $crate::launch_args![$($args)*];
+        $crate::dispatch_kernel!(@submit $sink, __k, $dim($l, $g), __a $(, $sig, $wait)?)
     }};
-    ($cat:expr, $sink:expr, $key:expr, 3d($local:expr, $groups:expr), [$($a:tt)*], $sig:expr, $wait:expr) => {{
-        let __k = $cat.hot_kernel($key)?;
-        let __a = $crate::launch_args![$($a)*];
-        $sink.launch_kernel(__k, $local, $groups, &__a, $sig, $wait)
+    ($cat:expr, $sink:expr, esimd($unit:expr, $pats:expr), $dim:tt($l:expr, $g:expr), [$($args:tt)*] $(, $sig:expr, $wait:expr)?) => {{
+        let __k = $cat.esimd_kernel($unit, $pats)?;
+        let __a = $crate::launch_args![$($args)*];
+        $crate::dispatch_kernel!(@submit $sink, __k, $dim($l, $g), __a $(, $sig, $wait)?)
+    }};
+    ($cat:expr, $sink:expr, esimd($unit:expr, $pats:expr), schemas($s:ident), $dim:tt($l:expr, $g:expr), [$($args:tt)*] $(, $sig:expr, $wait:expr)?) => {{
+        let __k = $cat.esimd_kernel($unit, $pats)?;
+        let $s = __k.arg_schemas();
+        let __a = $crate::launch_args![$($args)*];
+        $crate::dispatch_kernel!(@submit $sink, __k, $dim($l, $g), __a $(, $sig, $wait)?)
     }};
 }
