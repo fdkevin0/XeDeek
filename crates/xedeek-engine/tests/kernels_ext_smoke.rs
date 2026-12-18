@@ -936,3 +936,167 @@ fn batched_qsa_indexer_matches_single_row_bit_exact() {
     check_batched_indexer_bit_exact(&ctx, &catalog, &mut rt, 2543, 8, 2048);
     check_batched_indexer_bit_exact(&ctx, &catalog, &mut rt, 257, 6, 64);
 }
+
+fn interleave_w4_gate_up_tiles(
+    g_qw: &[u32],
+    g_sc: &[u16],
+    u_qw: &[u32],
+    u_sc: &[u16],
+    inter: usize,
+    hidden: usize,
+) -> (Vec<u32>, Vec<u16>) {
+    let num_tiles = inter / xedeek_core::quant::w4a16::W4A16G128Spec::TILE_N;
+    let num_kg = hidden / xedeek_core::quant::w4a16::W4A16G128Spec::GROUP_SIZE;
+    let qw_tile = num_kg * 256;
+    let sc_tile = num_kg * 16;
+    let mut gu_qw = Vec::with_capacity(g_qw.len() + u_qw.len());
+    let mut gu_sc = Vec::with_capacity(g_sc.len() + u_sc.len());
+    for nt in 0..num_tiles {
+        gu_qw.extend_from_slice(&g_qw[nt * qw_tile..(nt + 1) * qw_tile]);
+        gu_qw.extend_from_slice(&u_qw[nt * qw_tile..(nt + 1) * qw_tile]);
+        gu_sc.extend_from_slice(&g_sc[nt * sc_tile..(nt + 1) * sc_tile]);
+        gu_sc.extend_from_slice(&u_sc[nt * sc_tile..(nt + 1) * sc_tile]);
+    }
+    (gu_qw, gu_sc)
+}
+
+fn max_swiglu_row_err(got_f16: &[u16], gate_f32: &[f32], up_f32: &[f32]) -> f32 {
+    got_f16
+        .iter()
+        .zip(gate_f32.iter().zip(up_f32.iter()))
+        .map(|(&got_bits, (&g, &u))| {
+            let expected = (g / (1.0 + (-g).exp())) * u;
+            (f16::from_bits(got_bits).to_f32() - expected).abs()
+        })
+        .fold(0.0f32, f32::max)
+}
+
+fn eval_w4_gu_grouped_splitk1_bn4_errors(
+    ctx: &L0Context,
+    catalog: &KernelCatalog,
+    rt: &mut L0Runtime,
+    tok_ids: [i32; 4],
+    pair_ids: [i32; 4],
+) -> [f32; 4] {
+    use xedeek_core::quant::w4a16::{quantize_pack_w4a16_g128, ref_gemm_w4a16_g128};
+
+    const HIDDEN: usize = 256; // num_kg = 2 -> SPLIT_K = 1
+    const INTER: usize = 128;
+    const M: usize = 5;
+
+    let x_f16: Vec<u16> = (0..M * HIDDEN)
+        .map(|i| {
+            let v = (((i * 37 + 11) % 61) as f32 - 30.0) * 0.04;
+            f16::from_f32(v).to_bits()
+        })
+        .collect();
+    // Gate and up use distinct, negatively-biased vs positively-biased patterns so
+    // any gate/up register clobber (silu(up)*up instead of silu(gate)*up) produces O(1) error.
+    let w_gate: Vec<f32> = (0..INTER * HIDDEN)
+        .map(|i| (((i * 29 + 7) % 43) as f32 - 25.0) * 0.008)
+        .collect();
+    let w_up: Vec<f32> = (0..INTER * HIDDEN)
+        .map(|i| (((i * 53 + 19) % 47) as f32 - 19.0) * 0.008)
+        .collect();
+
+    let (g_qw, g_sc) = quantize_pack_w4a16_g128(&w_gate, INTER, HIDDEN).unwrap();
+    let (u_qw, u_sc) = quantize_pack_w4a16_g128(&w_up, INTER, HIDDEN).unwrap();
+    let (gu_qw, gu_sc) = interleave_w4_gate_up_tiles(&g_qw, &g_sc, &u_qw, &u_sc, INTER, HIDDEN);
+
+    let ref_gate = ref_gemm_w4a16_g128(&x_f16, &g_qw, &g_sc, M, INTER, HIDDEN).unwrap();
+    let ref_up = ref_gemm_w4a16_g128(&x_f16, &u_qw, &u_sc, M, INTER, HIDDEN).unwrap();
+
+    let d_x = upload_slice(ctx, rt, &x_f16);
+    let d_qw = upload_slice(ctx, rt, &gu_qw);
+    let d_sc = upload_slice(ctx, rt, &gu_sc);
+    let d_slots = upload_slice(ctx, rt, &[0i32]);
+    let d_cnt = upload_slice(ctx, rt, &[4i32]);
+    let d_tok_ids = upload_slice(
+        ctx,
+        rt,
+        &[tok_ids[0], tok_ids[1], tok_ids[2], tok_ids[3], 0, 0, 0, 0],
+    );
+    let d_pair_ids = upload_slice(
+        ctx,
+        rt,
+        &[
+            pair_ids[0],
+            pair_ids[1],
+            pair_ids[2],
+            pair_ids[3],
+            0,
+            0,
+            0,
+            0,
+        ],
+    );
+    let d_out_mid = upload_slice(ctx, rt, &vec![f16::NAN.to_bits(); 4 * INTER]);
+
+    {
+        let sink = rt.compute().unwrap();
+        moe_gate_up_swiglu_grouped(
+            catalog,
+            sink,
+            false,
+            d_x.device_addr(),
+            d_qw.device_addr(),
+            d_sc.device_addr(),
+            d_slots.device_addr(),
+            d_cnt.device_addr(),
+            d_tok_ids.device_addr(),
+            d_pair_ids.device_addr(),
+            d_out_mid.device_addr(),
+            1,
+            INTER as i32,
+            HIDDEN as i32,
+            0.0,
+            0.0,
+        )
+        .unwrap();
+        sink.synchronize().unwrap();
+    }
+
+    let out_bytes = download_bytes(ctx, rt, &d_out_mid, 4 * INTER * 2);
+    let out_f16: &[u16] = bytemuck::cast_slice(&out_bytes);
+    std::array::from_fn(|r| {
+        let pid = pair_ids[r] as usize;
+        let tid = tok_ids[r] as usize;
+        max_swiglu_row_err(
+            &out_f16[pid * INTER..(pid + 1) * INTER],
+            &ref_gate[tid * INTER..(tid + 1) * INTER],
+            &ref_up[tid * INTER..(tid + 1) * INTER],
+        )
+    })
+}
+
+/// Regression test for the oneAPI 2026.2.1 IGC PHI-copy WAR clobber in
+/// `launch_moe_gate_up_swiglu_grouped_impl<1, false>` (`SPLIT_K=1, BN=4`), where `r=0`
+/// previously computed `silu(up) * up` instead of `silu(gate) * up`.
+#[test]
+fn moe_w4a16_gate_up_swiglu_grouped_splitk1_bn4_matches_scalar_ref() {
+    let Some((ctx, catalog, mut rt)) = try_open_l0() else {
+        return;
+    };
+    let errs =
+        eval_w4_gu_grouped_splitk1_bn4_errors(&ctx, &catalog, &mut rt, [1, 4, 0, 3], [2, 0, 3, 1]);
+    assert!(
+        errs[0] < 0.01,
+        "W4A16 grouped SPLIT_K=1 BN=4 r=0 mismatch: max_abs_err={}",
+        errs[0]
+    );
+    assert!(
+        errs[1] < 0.01,
+        "W4A16 grouped SPLIT_K=1 BN=4 r=1 mismatch: max_abs_err={}",
+        errs[1]
+    );
+    assert!(
+        errs[2] < 0.01,
+        "W4A16 grouped SPLIT_K=1 BN=4 r=2 mismatch: max_abs_err={}",
+        errs[2]
+    );
+    assert!(
+        errs[3] < 0.01,
+        "W4A16 grouped SPLIT_K=1 BN=4 r=3 mismatch: max_abs_err={}",
+        errs[3]
+    );
+}

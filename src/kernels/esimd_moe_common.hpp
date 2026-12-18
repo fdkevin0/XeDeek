@@ -1072,24 +1072,6 @@ XEDEEK_ESIMD_INLINE void dispatch_bn_1_4(int bn, Fn&& fn) {
 }
 
 template <typename Trait>
-XEDEEK_ESIMD_INLINE void dispatch_gate_up_range_bn(
-    int bn, const sycl::half* x, int hidden, int32_t tok0, int32_t tok1, int32_t tok2, int32_t tok3,
-    const uint32_t* slot_qw, const sycl::half* slot_sc, size_t gate_w_base, size_t up_w_base,
-    size_t gate_s_base, size_t up_s_base, int kg_begin, int kg_end, esimd::simd<float, 64>& sg,
-    esimd::simd<float, 64>& su) {
-  dispatch_bn_1_4(bn, [&](auto bn_c) XEDEEK_ESIMD_LAMBDA {
-    constexpr int kBn = bn_c.value;
-    esimd::simd<float, kBn * 16> sgn, sun;
-    Trait::template gate_up_range_ntok<kBn>(x, hidden, tok0, (kBn > 1) ? tok1 : tok0,
-                                            (kBn > 2) ? tok2 : tok0, (kBn > 3) ? tok3 : tok0,
-                                            slot_qw, slot_sc, gate_w_base, up_w_base, gate_s_base,
-                                            up_s_base, kg_begin, kg_end, sgn, sun);
-    sg.template select<kBn * 16, 1>(0) = sgn;
-    su.template select<kBn * 16, 1>(0) = sun;
-  });
-}
-
-template <typename Trait>
 XEDEEK_ESIMD_INLINE void dispatch_down_range_bn(int bn, const sycl::half* x_mid, int inter,
                                                 int32_t pid0, int32_t pid1, int32_t pid2,
                                                 int32_t pid3, const uint32_t* slot_qw,
@@ -1623,21 +1605,28 @@ XEDEEK_ESIMD_INLINE void moe_gate_up_swiglu_grouped_kernel(
     const int32_t tok1 = (bn > 1) ? g_toks[base + 1] : tok0;
     const int32_t tok2 = (bn > 2) ? g_toks[base + 2] : tok0;
     const int32_t tok3 = (bn > 3) ? g_toks[base + 3] : tok0;
-    esimd::simd<float, 64> sg = 0.0f, su = 0.0f;
-    if (valid_tile) {
-      dispatch_gate_up_range_bn<Trait>(bn, x, hidden, tok0, tok1, tok2, tok3, slot_qw, slot_sc,
-                                       gate_w_base, up_w_base, gate_s_base, up_s_base, kg_begin,
-                                       kg_end, sg, su);
-    }
-
-    slm_reduce_pair_rows_splitk<4, SPLIT_K>(
-        lid, local_t, s, valid_tile, bn, base + 4 < cnt,
-        [&](int r, esimd::simd<float, 16>& gv, esimd::simd<float, 16>& uv) XEDEEK_ESIMD_LAMBDA {
-          gv = sg.select<16, 1>(r * 16);
-          uv = su.select<16, 1>(r * 16);
-        },
-        [&](int r, esimd::simd<float, 16> g_sum, esimd::simd<float, 16> u_sum)
-            XEDEEK_ESIMD_LAMBDA { store_swiglu(r, g_sum, u_sum, base); });
+    // Reduce and store inside each WG-uniform `kBn` arm instead of merging into a shared
+    // 64-float `sg`/`su` PHI across `bn=1..4`: oneAPI 2026.2.1 IGC emits a WAR-clobbering
+    // register copy (`r68 <- r78` before `r76 <- r68`) at the `BN=4, SPLIT_K=1` join,
+    // overwriting `r=0` gate with up.
+    dispatch_bn_1_4(bn, [&](auto bn_c) XEDEEK_ESIMD_LAMBDA {
+      constexpr int kBn = bn_c.value;
+      esimd::simd<float, kBn * 16> sgn = 0.0f, sun = 0.0f;
+      if (valid_tile) {
+        Trait::template gate_up_range_ntok<kBn>(x, hidden, tok0, (kBn > 1) ? tok1 : tok0,
+                                                (kBn > 2) ? tok2 : tok0, (kBn > 3) ? tok3 : tok0,
+                                                slot_qw, slot_sc, gate_w_base, up_w_base,
+                                                gate_s_base, up_s_base, kg_begin, kg_end, sgn, sun);
+      }
+      slm_reduce_pair_rows_splitk<kBn, SPLIT_K>(
+          lid, local_t, s, valid_tile, kBn, base + 4 < cnt,
+          [&](int r, esimd::simd<float, 16>& gv, esimd::simd<float, 16>& uv) XEDEEK_ESIMD_LAMBDA {
+            gv = sgn.template select<16, 1>(r * 16);
+            uv = sun.template select<16, 1>(r * 16);
+          },
+          [&](int r, esimd::simd<float, 16> g_sum, esimd::simd<float, 16> u_sum)
+              XEDEEK_ESIMD_LAMBDA { store_swiglu(r, g_sum, u_sum, base); });
+    });
   }
 }
 
