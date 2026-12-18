@@ -78,9 +78,7 @@ impl Eagle3Drafter {
         target_fp: &str,
         max_ctx: usize,
         kv_quant: KvQuantMode,
-        kv_cache_dir: Option<&Path>,
-        kv_cache_disk_gb: f64,
-        kv_cache_ttl_hours: f64,
+        target_cache: &NvmeStateCache,
     ) -> Result<Self, EngineError> {
         let manifest = inspect_hf_draft_dir(draft_dir)?;
         if manifest.draft_family != Some(HfDraftFamily::Eagle3) {
@@ -188,8 +186,7 @@ impl Eagle3Drafter {
             "qwen3-eagle3|target={target_fp}|draft={}|kv={kv_quant:?}|ctx={max_ctx}",
             manifest.fingerprint
         );
-        let nvme_cache =
-            NvmeStateCache::open(kv_cache_dir, kv_cache_disk_gb, kv_cache_ttl_hours, eagle_fp)?;
+        let nvme_cache = target_cache.with_fingerprint(eagle_fp);
 
         let (h, inter, q_dim, qkv_dim, qkv_in, fc_in) = (
             cfg.hidden_size as usize,
@@ -599,10 +596,6 @@ impl Eagle3Drafter {
 
     pub(crate) fn reset_kv(&mut self) {
         self.kv.reset();
-    }
-
-    pub(crate) fn clear_prefix_cache(&mut self) {
-        self.nvme_cache.flush();
     }
 
     pub(crate) fn truncate_kv(&mut self, pos: usize) {

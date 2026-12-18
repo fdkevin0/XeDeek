@@ -1,7 +1,7 @@
 //! Safe Rust KV cache management for XeDeek:
-//! - [`NvmePrefixStore`]: crash-safe L2 NVMe SSD prefix store with content-addressed `1 MiB`
-//!   `O_DIRECT` + `io_uring` blocks, H-GDSF eviction, linearizable async writes, and lock-free
-//!   `fsync`/unlink.
+//! - [`NvmePrefixStore`]: L2 NVMe prefix cache with content-addressed `1 MiB`
+//!   `O_DIRECT` + `io_uring` blocks and H-GDSF eviction. The index is synced before
+//!   reclamation. Blocks are rebuildable and checked on restore.
 //!
 //! Enforces `#![forbid(unsafe_code)]`.
 //!
