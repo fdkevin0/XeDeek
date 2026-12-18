@@ -85,7 +85,7 @@ impl ZebinPack {
         })
     }
 
-    /// Extract all 13 [`KernelUnit::ALL`] `.o` bundles from `dir` into a [`ZebinPack`].
+    /// Extract every `.o` bundle in [`KernelUnit::ALL`] from `dir` into a [`ZebinPack`].
     pub fn from_kernels_dir(
         dir: impl AsRef<Path>,
         device_arch: impl Into<String>,

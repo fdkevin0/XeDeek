@@ -2,7 +2,7 @@ use half::f16;
 use xedeek_l0::{
     DeviceArena, GroupCount, GroupSize, KernelCatalog, KernelUnit, L0Context, L0Runtime,
     LaunchArgs, MiscKernels, Module, PinnedHostPool, Q8GateUpSiluArgs, Q8LinearArgs, W4a16Kernels,
-    W4a16LinearSplitArgs, ZebinPack,
+    W4a16LinearSplitArgs,
 };
 
 use crate::harness::{
@@ -14,20 +14,24 @@ use crate::refs::rmsnorm_f16_to_f32;
 
 #[test]
 #[ignore = "requires kernels/xedeek_acm_g10.zebin_pack or compiled .o artifacts"]
-fn extracts_all_12_kernel_objects_and_ze_info() {
-    let pack = ZebinPack::from_file(kernels_dir()).expect("load ZebinPack");
+fn extracts_all_kernel_units_and_ze_info() {
+    let pack = crate::common::read_pack(&kernels_dir());
     eprintln!(
         "Loaded {} EM_INTELGT .zebin blobs ({} kernels) across {} units",
         pack.total_blob_count(),
         pack.total_kernel_count(),
         pack.unit_count(),
     );
-    assert_eq!(pack.unit_count(), KernelUnit::ALL.len());
-    assert!(pack.total_kernel_count() >= 500);
+    let nonempty: Vec<_> = pack
+        .iter_bundles()
+        .filter(|(_, bundle)| bundle.kernel_count() > 0)
+        .map(|(unit, _)| unit)
+        .collect();
+    assert_eq!(nonempty, KernelUnit::ALL);
 }
 
 #[test]
-#[ignore = "requires live Intel Arc GPU and compiled esimd_norms_rope.cpp.o"]
+#[ignore = "requires live Intel Arc GPU and NormsRope kernels"]
 fn live_a770_esimd_residual_add_f16_zero_sycl() {
     let mut g = GpuTestCtx::new();
     assert_eq!(g.ctx.device_info().vendor_id, 0x8086, "expected Intel GPU");

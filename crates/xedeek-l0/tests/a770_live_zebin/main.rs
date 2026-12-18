@@ -3,6 +3,8 @@
 //! Run on an A770 host with:
 //! `XEDEEK_KERNELS_DIR=$PWD/kernels cargo test -p xedeek-l0 --test a770_live_zebin -- --ignored`
 
+#[path = "../common/mod.rs"]
+mod common;
 mod core_ops;
 mod dhc_gdn_gqa;
 mod harness;

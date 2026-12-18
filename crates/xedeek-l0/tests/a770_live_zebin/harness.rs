@@ -1,14 +1,13 @@
 //! Shared GPU test harness, compact LE POD/arg helpers, and `xedeek-core` quantizer delegates.
 
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use half::f16;
 use xedeek_core::quant::{nvfp4, q8, w3a16, w4a16};
+pub(crate) use xedeek_l0::resolve_kernels_path as kernels_dir;
 use xedeek_l0::{
-    resolve_kernels_path, ComputeSink, DeviceBuffer, GroupCount, GroupSize, HotKernel, Kernel,
-    KernelCatalog, KernelUnit, L0Context, L0Runtime, LaunchArgs, PagedKvBufs, PinnedHostBuffer,
-    ZebinBundle, ZebinPack, DEFAULT_PACK_FILENAME,
+    ComputeSink, DeviceBuffer, GroupCount, GroupSize, HotKernel, Kernel, KernelCatalog, KernelUnit,
+    L0Context, L0Runtime, LaunchArgs, PagedKvBufs, PinnedHostBuffer, ZebinBundle,
 };
 
 pub(crate) trait TestPod: Copy {
@@ -258,37 +257,11 @@ pub(crate) fn find_esimd<'a>(
         .expect("esimd kernel")
 }
 
-pub(crate) fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .expect("workspace root")
-}
-
 pub(crate) fn load_norms_rope_bundle() -> ZebinBundle {
-    let obj = workspace_root()
-        .join("build/CMakeFiles/xedeek_kernels.dir/src/kernels/esimd_norms_rope.cpp.o");
-    if obj.is_file() {
-        return ZebinBundle::from_object_file(&obj).expect("extract esimd_norms_rope.cpp.o");
-    }
-    ZebinPack::from_file(kernels_dir())
-        .expect("load ZebinPack")
+    crate::common::read_pack(&kernels_dir())
         .bundle_for(KernelUnit::NormsRope)
         .expect("NormsRope unit in pack")
         .clone()
-}
-
-pub(crate) fn kernels_dir() -> PathBuf {
-    let r = resolve_kernels_path();
-    if r.is_file() {
-        r
-    } else if r.is_dir() && r.join(DEFAULT_PACK_FILENAME).is_file() {
-        r.join(DEFAULT_PACK_FILENAME)
-    } else if r.exists() {
-        r
-    } else {
-        workspace_root().join("kernels").join(DEFAULT_PACK_FILENAME)
-    }
 }
 
 pub(crate) fn f16_vec(len: usize, seed: usize, scale: f32) -> Vec<f16> {
