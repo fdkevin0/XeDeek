@@ -252,6 +252,7 @@ pub(crate) struct HybridMoeExec {
     residency: ExpertResidencyTracker,
     expert_store: OwnedExpertStore,
     cpu_engine: CpuMoeEngine,
+    planned_swaps: Vec<SwapDecision>,
     pending_promo: Option<SwapDecision>,
     d_slot_table: DeviceBuffer,
     d_dev_hot_batch_meta: Option<DeviceBuffer>,
@@ -321,6 +322,7 @@ impl HybridMoeExec {
             residency,
             expert_store,
             cpu_engine: CpuMoeEngine::new(cpu_threads),
+            planned_swaps: Vec::new(),
             pending_promo: None,
             d_slot_table,
             d_dev_hot_batch_meta,
@@ -595,7 +597,7 @@ impl HybridMoeExec {
         }
 
         if allow_eplb && !defer_residency && self.cfg.enable_eplb && self.cfg.hot_cap > 0 {
-            self.schedule_async_promotion(moe_idx, hot, weight_arena, runtime, true)?;
+            self.schedule_layer_promotions(moe_idx, hot, weight_arena, runtime, true)?;
         }
         Ok(())
     }
@@ -851,7 +853,7 @@ impl HybridMoeExec {
                     .record_decode_round(l as u32, &rr, n_valid, top_k)?;
             }
             if self.cfg.enable_eplb && self.cfg.hot_cap > 0 {
-                self.schedule_async_promotion(l, hot_for_layer(l), weight_arena, runtime, false)?;
+                self.schedule_layer_promotions(l, hot_for_layer(l), weight_arena, runtime, false)?;
             }
         }
         Ok(())
@@ -953,7 +955,7 @@ impl HybridMoeExec {
         )
     }
 
-    fn schedule_async_promotion(
+    fn schedule_layer_promotions(
         &mut self,
         moe_idx: usize,
         hot: HotExpertSlices,
@@ -961,18 +963,31 @@ impl HybridMoeExec {
         runtime: &mut L0Runtime,
         wait_hot_moe: bool,
     ) -> Result<(), EngineError> {
-        if !self.cfg.enable_eplb
-            || self.cfg.hot_cap == 0
-            || self.cfg.hot_cap >= self.cfg.num_experts
-        {
-            return Ok(());
-        }
-        let mut decisions = Vec::new();
         self.residency
-            .plan_rebalance(moe_idx as u32, &mut decisions)?;
-        let Some(dec) = decisions.into_iter().next() else {
-            return Ok(());
-        };
+            .plan_rebalance(moe_idx as u32, &mut self.planned_swaps)?;
+        // Each swap reuses the same BCS stage. The first completion also proves
+        // the compute dependency for every subsequent slot of this layer.
+        for i in 0..self.planned_swaps.len() {
+            self.submit_promotion(
+                self.planned_swaps[i],
+                hot,
+                weight_arena,
+                runtime,
+                wait_hot_moe && i == 0,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn submit_promotion(
+        &mut self,
+        dec: SwapDecision,
+        hot: HotExpertSlices,
+        weight_arena: &mut DeviceArena,
+        runtime: &mut L0Runtime,
+        wait_hot_moe: bool,
+    ) -> Result<(), EngineError> {
+        let moe_idx = dec.layer_idx as usize;
         self.finish_pending_promotion(None)?;
 
         let swap = self.residency.prepare_swap(&dec)?;
