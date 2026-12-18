@@ -3,6 +3,7 @@
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/sycl.hpp>
 
+#include "kernels/esimd_attn_common.hpp"
 #include "kernels/esimd_lsc_props.hpp"
 
 namespace xedeek {
@@ -25,6 +26,7 @@ struct InklingAttnParams {
 };
 
 namespace esimd = sycl::ext::intel::esimd;
+namespace ad = xedeek::kernels::attn_detail;
 
 namespace {
 
@@ -37,17 +39,9 @@ SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline float clamp_scalar(flo
 }
 
 template <int kN>
-SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline esimd::simd<float, kN> clamp_vec(
-    esimd::simd<float, kN> x, float clip) {
+ESIMD_INLINE esimd::simd<float, kN> clamp_vec(esimd::simd<float, kN> x, float clip) {
   if (clip <= 0.0f) return x;
   return esimd::min(esimd::max(x, -clip), clip);
-}
-
-template <int kN>
-SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline esimd::simd<float, kN> esimd_sigmoid(
-    esimd::simd<float, kN> x) {
-  esimd::simd<float, kN> c = esimd::min(esimd::max(x, -60.0f), 60.0f);
-  return 1.0f / (1.0f + esimd::exp(-c));
 }
 
 template <bool kProjectedRel>
@@ -306,37 +300,29 @@ SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline void inkling_attn_core
         vs = v_scales[sc];
       }
       const float s0 = dot_qk(k_raw, ks) + get_rel_bias(t);
-      const float new_max = (s0 > m_max) ? s0 : m_max;
-      const float exp_old = (l_sum > 0.0f) ? esimd::exp(m_max - new_max) : 0.0f;
-      const float p0 = esimd::exp(s0 - new_max);
+      float p0 = 0.0f;
+      const float exp_old = ad::online_softmax_step_scalar(s0, m_max, l_sum, p0);
       const float w0 = kIsQ8 ? (p0 * vs) : p0;
 
       o0 = o0 * exp_old + v_half(v_raw, 0) * w0;
       o1 = o1 * exp_old + v_half(v_raw, 1) * w0;
-      l_sum = l_sum * exp_old + p0;
-      m_max = new_max;
     }
   }
 
   if constexpr (SPLIT_KV == 1) {
-    float out_scale = 0.0f;
-    if (sinks_tok != nullptr) {
-      const float sink_logit = static_cast<float>(sinks_tok[head]);
-      const float final_max = (sink_logit > m_max) ? sink_logit : m_max;
-      const float kv_exp = (l_sum > 0.0f) ? esimd::exp(m_max - final_max) : 0.0f;
-      const float final_l = l_sum * kv_exp + esimd::exp(sink_logit - final_max);
-      out_scale = (final_l > 0.0f) ? (kv_exp / final_l) : 0.0f;
-    } else {
-      out_scale = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-    }
+    const bool has_sink = (sinks_tok != nullptr);
+    const float out_scale = ad::compute_sink_out_scale(
+        m_max, l_sum, has_sink, has_sink ? static_cast<float>(sinks_tok[head]) : 0.0f);
     o0 *= out_scale;
     o1 *= out_scale;
 
     if (gate_tok != nullptr) {
       esimd::simd<sycl::half, kHeadDim> gh = esimd::block_load<sycl::half, kHeadDim>(
           gate_tok + static_cast<size_t>(head) * kHeadDim, kLoadProps);
-      o0 *= esimd_sigmoid(esimd::simd<float, kHalfDim>(gh.select<kHalfDim, 1>(0)));
-      o1 *= esimd_sigmoid(esimd::simd<float, kHalfDim>(gh.select<kHalfDim, 1>(kHalfDim)));
+      o0 *= ad::esimd_sigmoid<kHalfDim, true>(
+          esimd::simd<float, kHalfDim>(gh.select<kHalfDim, 1>(0)));
+      o1 *= ad::esimd_sigmoid<kHalfDim, true>(
+          esimd::simd<float, kHalfDim>(gh.select<kHalfDim, 1>(kHalfDim)));
     }
 
     esimd::simd<sycl::half, kHeadDim> out_h;
@@ -357,34 +343,18 @@ SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline void inkling_attn_core
     esimd::barrier();
 
     if (s < kMergeThreads) {
-      const esimd::simd<float, SPLIT_KV> m_all = esimd::slm_block_load<float, SPLIT_KV>(0u);
-      const esimd::simd<float, SPLIT_KV> l_all = esimd::slm_block_load<float, SPLIT_KV>(64u);
-      float g_max = esimd::hmax<float>(m_all);
       const bool has_sink = (sinks_tok != nullptr);
       const float sink_logit = has_sink ? static_cast<float>(sinks_tok[head]) : -1e30f;
-      if (has_sink && sink_logit > g_max) g_max = sink_logit;
-
-      esimd::simd<float, SPLIT_KV> w_all = esimd::exp(m_all - g_max);
-      w_all.merge(0.0f, l_all <= 0.0f);
-      float g_l = esimd::reduce<float>(l_all * w_all, std::plus<>{});
-      if (has_sink) g_l += esimd::exp(sink_logit - g_max);
-      w_all *= (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
-
-      esimd::simd<float, kChunkD> acc = 0.0f;
+      const esimd::simd<float, SPLIT_KV> w_all =
+          ad::attn_slm_compute_weights<SPLIT_KV, true>(0u, 64u, has_sink, sink_logit);
       const uint32_t d_byte_off = static_cast<uint32_t>(s * kChunkD) * sizeof(float);
-      for (int ks_id = 0; ks_id < SPLIT_KV; ++ks_id) {
-        const float w = static_cast<float>(w_all[ks_id]);
-        if (w > 0.0f) {
-          acc += esimd::slm_block_load<float, kChunkD>(128u + static_cast<uint32_t>(ks_id) * 512u +
-                                                       d_byte_off) *
-                 w;
-        }
-      }
+      esimd::simd<float, kChunkD> acc =
+          ad::attn_slm_weighted_accum<SPLIT_KV, kChunkD>(128u, 512u, d_byte_off, w_all);
 
       if (gate_tok != nullptr) {
         const sycl::half* g_ptr =
             gate_tok + static_cast<size_t>(head) * kHeadDim + static_cast<size_t>(s * kChunkD);
-        acc *= esimd_sigmoid(
+        acc *= ad::esimd_sigmoid<kChunkD, true>(
             esimd::simd<float, kChunkD>(esimd::block_load<sycl::half, kChunkD>(g_ptr)));
       }
 

@@ -6,6 +6,7 @@
 #include <type_traits>
 
 #include "kernels/esimd_abi_types.hpp"
+#include "kernels/esimd_attn_common.hpp"
 #include "kernels/esimd_quant_primitives.hpp"
 
 namespace xedeek::kernels {
@@ -49,10 +50,8 @@ ESIMD_INLINE void apply_optional_rmsnorm_rope_factored(esimd::simd<float, kHalfD
                                                        float rms_eps) {
   constexpr auto kNormProps = xedeek::esimd_lsc::kLoadCached32;
   if (norm_w != nullptr) {
-    const float rms_in =
-        esimd::reduce<float>(v0 * v0 + v1 * v1, std::plus<>{}) * (1.0f / kHeadDim) + rms_eps;
-    float inv_rms = esimd::rsqrt(rms_in);
-    inv_rms = inv_rms * (1.5f - 0.5f * rms_in * inv_rms * inv_rms);
+    const float inv_rms = attn_detail::rsqrt_nr(
+        esimd::reduce<float>(v0 * v0 + v1 * v1, std::plus<>{}) * (1.0f / kHeadDim) + rms_eps);
     v0 = v0 * inv_rms * esimd::block_load<float, kHalfDim>(norm_w, kNormProps);
     v1 = v1 * inv_rms * esimd::block_load<float, kHalfDim>(norm_w + kHalfDim, kNormProps);
   }
@@ -502,9 +501,7 @@ ESIMD_INLINE void dflash2_rmsnorm_slm_store(const esimd::simd<float, 64>& rf0,
   }
   esimd::slm_scalar_store<float>(static_cast<uint32_t>(lid) * sizeof(float), local_sq);
   esimd::barrier();
-  const auto all_sq = esimd::slm_block_load<float, kThreadsPerRow>(0u);
-  const float inv_rms =
-      esimd::rsqrt(esimd::reduce<float>(all_sq, std::plus<>{}) * inv_hidden + eps);
+  const float inv_rms = attn_detail::slm_reduce_inv_rms<kThreadsPerRow, false>(0u, inv_hidden, eps);
   if (has0) {
     esimd::block_store<sycl::half, 64>(
         o_row + lid * 64, esimd::simd<sycl::half, 64>((rf0 * inv_rms) * wf0), kStoreProps);
@@ -619,9 +616,8 @@ ESIMD_INLINE void dflash2_conv_prep_body(sycl::nd_item<1> item, int ng_tiles, in
       constexpr int kN = decltype(n_tag)::value;
 #pragma unroll
       for (int r = 0; r < M_TILE; ++r) {
-        const auto all_sq =
-            esimd::slm_block_load<float, kN>(kSlmRmsOff + static_cast<uint32_t>(r * 64 * 4));
-        inv_r[r] = esimd::rsqrt(esimd::reduce<float>(all_sq, std::plus<>{}) * inv_hidden + eps);
+        inv_r[r] = attn_detail::slm_reduce_inv_rms<kN, false>(
+            kSlmRmsOff + static_cast<uint32_t>(r * 64 * 4), inv_hidden, eps);
       }
     };
     if (hidden <= 2048) {

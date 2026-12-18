@@ -147,7 +147,7 @@ impl MiscKernels<'_> {
         let num_k_groups = up_k_pad / 128;
         let (split_k, sk_idx) = if (num_k_groups % 3) == 0 {
             (3, 2)
-        } else if m <= 2 && (num_k_groups % 2) == 0 {
+        } else if m <= 4 && (num_k_groups % 2) == 0 {
             (2, 1)
         } else {
             (1, 0)

@@ -51,11 +51,7 @@ ESIMD_INLINE void dpas_mxfp4_g32_accum(const uint32_t* w64_ptr, const uint8_t* s
   }
 }
 
-struct Mxfp4Trait {
-  static constexpr size_t kScalesPerKb = 32u;
-  static constexpr bool kHasBias = true;
-  static constexpr bool kHasGlobalScales = false;
-
+struct Mxfp4Trait : fp4::Fp4MoeTraitBase<Mxfp4Trait, 32u, true, false> {
   ESIMD_INLINE static esimd::simd<float, 16> kblk64_dot16_uncached(
       const uint32_t* w_ptr, const uint8_t* s_ptr, esimd::simd<sycl::half, 64>& x_h) {
     auto sc32 = esimd::block_load<uint8_t, 32>(s_ptr, kMxScale32Props);
@@ -127,10 +123,10 @@ inline sycl::event launch_moe_mxfp4_gate_up_swiglu_impl(
       [total_tiles, num_tiles, active_expert_ids, num_k_blocks, experts_qw, expert_qw_stride,
        experts_sc, expert_sc_stride, x, experts_bias, expert_bias_stride, alpha, limit, out_mid,
        inter](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-        fp4::moe_fp4_gate_up_swiglu_body<Mxfp4Trait, SPLIT_K, kWgTiles, false>(
-            item, total_tiles, num_tiles, num_k_blocks, active_expert_ids, experts_qw,
-            expert_qw_stride, experts_sc, expert_sc_stride, nullptr, experts_bias,
-            expert_bias_stride, x, inter, alpha, limit, out_mid);
+        moe_detail::moe_gate_up_swiglu_kernel<Mxfp4Trait, SPLIT_K, false, kWgTiles>(
+            item, num_tiles, total_tiles, active_expert_ids, num_k_blocks, experts_qw,
+            expert_qw_stride, experts_sc, expert_sc_stride, x, alpha, limit, out_mid, inter,
+            nullptr, experts_bias, expert_bias_stride);
       });
 }
 
@@ -156,19 +152,10 @@ inline sycl::event launch_moe_mxfp4_down_accum_impl(
       [num_k_blocks, num_n_tiles, num_active, active_expert_ids, active_expert_weights, x_mid,
        inter, experts_qw, expert_qw_stride, experts_sc, expert_sc_stride, experts_bias, hidden,
        residual_add, y](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-        int nt = 0;
-        esimd::simd<float, kTileN> accum;
-        if (fp4::moe_fp4_down_compute_reduce<Mxfp4Trait, SPLIT_K, 4, kWgTiles>(
-                item, num_k_blocks, num_n_tiles, num_active, active_expert_ids,
-                active_expert_weights, nullptr, experts_bias, hidden, x_mid, inter, experts_qw,
-                expert_qw_stride, experts_sc, expert_sc_stride, nt, accum)) {
-          if (residual_add != nullptr) {
-            accum += esimd::simd<float, kTileN>(
-                esimd::block_load<sycl::half, kTileN>(residual_add + nt * kTileN, fp4::kActProps));
-          }
-          esimd::block_store<sycl::half, kTileN>(
-              y + nt * kTileN, esimd::simd<sycl::half, kTileN>(accum), fp4::kStoreProps);
-        }
+        moe_detail::moe_down_accum_kernel<Mxfp4Trait, SPLIT_K, 4, kWgTiles>(
+            item, num_k_blocks, num_n_tiles, num_active, active_expert_ids, active_expert_weights,
+            x_mid, inter, experts_qw, expert_qw_stride, experts_sc, expert_sc_stride, residual_add,
+            y, nullptr, experts_bias, hidden);
       });
 }
 

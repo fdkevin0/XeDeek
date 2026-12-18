@@ -472,7 +472,7 @@ fn run_pre_moe_attn_or_gdn(
                 m_dense as i32,
                 pos_start as i32,
                 gate_type,
-                false,
+                true,
             )?;
         }
         if m_dense < m {
@@ -505,7 +505,7 @@ fn run_pre_moe_attn_or_gdn(
             m_i32,
             pos_start as i32,
             gate_type,
-            false,
+            true,
         )?;
     }
     launch_linear_or_hc_inject(

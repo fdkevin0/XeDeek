@@ -4,6 +4,7 @@
 #include <sycl/sycl.hpp>
 
 #include "kernels/esimd_abi_types.hpp"
+#include "kernels/esimd_attn_common.hpp"
 #include "kernels/esimd_lsc_props.hpp"
 
 namespace xedeek::kernels {
@@ -24,6 +25,7 @@ struct PrefillAttentionArgs {
 };
 
 namespace esimd = sycl::ext::intel::esimd;
+namespace ad = attn_detail;
 
 // ---------------------------------------------------------------------------
 // Kernel 5a: ESIMD FlashDecoding over Q8_0 / Q4_0 Paged KV Cache
@@ -31,21 +33,14 @@ namespace esimd = sycl::ext::intel::esimd;
 namespace detail {
 
 template <bool kPartial>
-SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline float online_softmax_step4(
-    const esimd::simd<float, 4>& dots, const esimd::simd_mask<4>& invalid, float& m_max,
-    float& l_sum, esimd::simd<float, 64>& o0, esimd::simd<float, 64>& o1,
-    esimd::simd<float, 4>& p_out) {
-  const float blk_max = esimd::hmax<float>(dots);
-  const float new_max = (blk_max > m_max) ? blk_max : m_max;
-  const float exp_old = (l_sum > 0.0f) ? esimd::exp(m_max - new_max) : 0.0f;
-  p_out = esimd::exp(dots - new_max);
-  if constexpr (kPartial) {
-    p_out.merge(0.0f, invalid);
-  }
+ESIMD_INLINE float online_softmax_step4(const esimd::simd<float, 4>& dots,
+                                        const esimd::simd_mask<4>& invalid, float& m_max,
+                                        float& l_sum, esimd::simd<float, 64>& o0,
+                                        esimd::simd<float, 64>& o1, esimd::simd<float, 4>& p_out) {
+  const float exp_old =
+      ad::online_softmax_update_vec<4, kPartial>(dots, invalid, m_max, l_sum, p_out);
   o0 *= exp_old;
   o1 *= exp_old;
-  l_sum = l_sum * exp_old + esimd::reduce<float>(p_out, std::plus<>{});
-  m_max = new_max;
   return exp_old;
 }
 
@@ -275,24 +270,11 @@ ESIMD_INLINE void attn_slm_merge_and_store(uint32_t h_slm, int s, int total_blks
   esimd::barrier();
 
   if (s < kMergeThreads) {
-    const esimd::simd<float, SPLIT_KV> m_all = esimd::slm_block_load<float, SPLIT_KV>(h_slm);
-    const esimd::simd<float, SPLIT_KV> l_all = esimd::slm_block_load<float, SPLIT_KV>(h_slm + 64u);
-    const float g_max = esimd::hmax<float>(m_all);
-    esimd::simd<float, SPLIT_KV> w_all = esimd::exp(m_all - g_max);
-    w_all.merge(0.0f, l_all <= 0.0f);
-    const float g_l = esimd::reduce<float>(l_all * w_all, std::plus<>{});
-    w_all *= (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
-
-    esimd::simd<float, kChunkD> acc = 0.0f;
+    const esimd::simd<float, SPLIT_KV> w_all =
+        ad::attn_slm_compute_weights<SPLIT_KV, false>(h_slm, h_slm + 64u, false, 0.0f);
     const uint32_t d_byte_off = static_cast<uint32_t>(s * kChunkD) * sizeof(float);
-    for (int ks_id = 0; ks_id < SPLIT_KV; ++ks_id) {
-      const float w = static_cast<float>(w_all[ks_id]);
-      if (w > 0.0f) {
-        acc += esimd::slm_block_load<float, kChunkD>(
-                   h_slm + 128u + static_cast<uint32_t>(ks_id) * 512u + d_byte_off) *
-               w;
-      }
-    }
+    const esimd::simd<float, kChunkD> acc =
+        ad::attn_slm_weighted_accum<SPLIT_KV, kChunkD>(h_slm + 128u, 512u, d_byte_off, w_all);
     esimd::block_store<sycl::half, kChunkD>(dst + s * kChunkD,
                                             esimd::simd<sycl::half, kChunkD>(acc));
   }
@@ -311,13 +293,8 @@ SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline void gqa_flash_split_b
   const int seq_len = (kv_cap > 0 && raw_seq > kv_cap) ? kv_cap : raw_seq;
 
   const int total_blks = (seq_len + 3) / 4;
-  const int blks_per_split = (total_blks + SPLIT_KV - 1) / SPLIT_KV;
-  const int blk_begin = s * blks_per_split;
-  int blk_end = blk_begin + blks_per_split;
-  if (blk_end > total_blks) blk_end = total_blks;
-  const int kv_begin = blk_begin * 4;
-  int kv_end = blk_end * 4;
-  if (kv_end > seq_len) kv_end = seq_len;
+  int kv_begin = 0, kv_end = 0;
+  ad::compute_split_range(seq_len, s, SPLIT_KV, kv_begin, kv_end);
 
   float m_max = -1e30f;
   float l_sum = 0.0f;
@@ -540,28 +517,7 @@ static sycl::event xmx_prefill_forward_impl(sycl::queue& q, const PrefillAttenti
         const uint32_t q_thr_base = kQSlmOff + static_cast<uint32_t>(lid * 8) * 128u;
 
         // Load Q[4, 128] ONCE into Q_slm in DPAS A-ready layout.
-        if (valid_q > 0) {
-          esimd::simd<sycl::half, kHeadDim> qr[kMQ];
-#pragma unroll
-          for (int r = 0; r < kMQ; ++r) {
-            qr[r] = (r < valid_q)
-                        ? esimd::block_load<sycl::half, kHeadDim>(
-                              q_rot + static_cast<size_t>(m_thr + r) * q_dim + head * kHeadDim,
-                              kLoadProps)
-                        : esimd::simd<sycl::half, kHeadDim>(0);
-          }
-#pragma unroll
-          for (int dstep = 0; dstep < 8; ++dstep) {
-            const int d0 = dstep * 16;
-            esimd::simd<sycl::half, kMQ * 16> a_blk;
-#pragma unroll
-            for (int r = 0; r < kMQ; ++r) {
-              a_blk.select<16, 1>(r * 16) = qr[r].select<16, 1>(d0);
-            }
-            esimd::slm_block_store<sycl::half, kMQ * 16>(
-                q_thr_base + static_cast<uint32_t>(dstep) * 128u, a_blk);
-          }
-        }
+        ad::prefill_stage_q_slm<kHeadDim, kMQ>(q_rot, m_thr, valid_q, q_dim, head, q_thr_base);
 
         float m_max[kMQ];
         float l_sum[kMQ];
@@ -583,11 +539,8 @@ static sycl::event xmx_prefill_forward_impl(sycl::queue& q, const PrefillAttenti
 
         auto scatter_k_vnni = [&](esimd::simd<sycl::half, 16> ka, esimd::simd<sycl::half, 16> kb,
                                   int dstep) SYCL_ESIMD_FUNCTION {
-          esimd::simd<uint32_t, 16> pairs;
-          pairs.select<8, 2>(0) = ka.bit_cast_view<uint32_t>();
-          pairs.select<8, 2>(1) = kb.bit_cast_view<uint32_t>();
-          const uint32_t blk_base = kKvSlmOff + static_cast<uint32_t>(k_nb * 8 + dstep) * 256u;
-          esimd::slm_scatter<uint64_t, 8>(p_offs + blk_base, pairs.bit_cast_view<uint64_t>());
+          ad::scatter_k_vnni_16(ka, kb, p_offs,
+                                kKvSlmOff + static_cast<uint32_t>(k_nb * 8 + dstep) * 256u);
         };
 
         for (int kv0 = 0; kv0 < wg_max_kv; kv0 += kBN) {
@@ -713,18 +666,8 @@ static sycl::event xmx_prefill_forward_impl(sycl::queue& q, const PrefillAttenti
                 if constexpr (!kIsQ4) sc *= ks_all;
 
                 const esimd::simd_mask<kBN> invalid = (kv0 + lanes32) > q_pos;
-                sc.merge(-1e30f, invalid);
-
-                const float blk_max = esimd::hmax<float>(sc);
-                const float new_max = (blk_max > m_max[r]) ? blk_max : m_max[r];
-                const float exp_old = (l_sum[r] > 0.0f) ? esimd::exp(m_max[r] - new_max) : 0.0f;
-                esimd::simd<float, kBN> p = esimd::exp(sc - new_max);
-                p.merge(0.0f, invalid);
-
-#pragma unroll
-                for (int db = 0; db < 16; ++db) o_tile[db].select<8, 1>(r * 8) *= exp_old;
-                l_sum[r] = l_sum[r] * exp_old + esimd::reduce<float>(p, std::plus<>{});
-                m_max[r] = new_max;
+                esimd::simd<float, kBN> p = ad::prefill_online_softmax_row<kBN, kMQ, 16>(
+                    sc, invalid, r, m_max, l_sum, o_tile);
 
                 p_lo.select<16, 1>(r * 16) = esimd::simd<sycl::half, 16>(p.select<16, 1>(0));
                 p_hi.select<16, 1>(r * 16) = esimd::simd<sycl::half, 16>(p.select<16, 1>(16));
@@ -757,14 +700,7 @@ static sycl::event xmx_prefill_forward_impl(sycl::queue& q, const PrefillAttenti
 
           const uint32_t v_half_base = kKvSlmOff + static_cast<uint32_t>(v_ks * 16) * 256u +
                                        static_cast<uint32_t>(v_p) * 32u;
-#pragma unroll
-          for (int db = 0; db < 16; ++db) {
-            esimd::simd<sycl::half, 16> vpack;
-            vpack.select<8, 2>(0) = va_h.select<8, 1>(db * 8);
-            vpack.select<8, 2>(1) = vb_h.select<8, 1>(db * 8);
-            esimd::slm_block_store<sycl::half, 16>(v_half_base + static_cast<uint32_t>(db) * 256u,
-                                                   vpack);
-          }
+          ad::pack_store_v_vnni_slm<16>(va_h, vb_h, v_half_base);
 
           esimd::barrier();
 

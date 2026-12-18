@@ -3,16 +3,17 @@
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/sycl.hpp>
 
+#include "kernels/esimd_attn_common.hpp"
 #include "kernels/esimd_lsc_props.hpp"
 
 namespace xedeek::kernels {
 
 namespace esimd = sycl::ext::intel::esimd;
+namespace ad = attn_detail;
 
 namespace {
 
 constexpr int kHeadDim = 64;
-constexpr int kHalfDim = 32;
 constexpr int kPageTokens = 64;
 constexpr float kAttnScale64 = 0.125f;  // exact 1 / sqrt(64)
 
@@ -21,31 +22,6 @@ inline constexpr auto kLoadProps32 = xedeek::esimd_lsc::kLoadCached32;
 inline constexpr auto kStoreProps64 = xedeek::esimd_lsc::kStoreStream64;
 inline constexpr auto kStoreProps32 = xedeek::esimd_lsc::kStoreStream32;
 inline constexpr auto kScaleLoad8 = xedeek::esimd_lsc::kLoadCached8;
-
-SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline esimd::simd<float, 64> apply_rope_hd64(
-    esimd::simd<float, 64>& x, const sycl::half* rope_cos, const sycl::half* rope_sin, int pos) {
-  const esimd::simd<float, 32> c = esimd::block_load<sycl::half, 32>(
-      rope_cos + static_cast<size_t>(pos) * kHalfDim, kLoadProps32);
-  const esimd::simd<float, 32> s = esimd::block_load<sycl::half, 32>(
-      rope_sin + static_cast<size_t>(pos) * kHalfDim, kLoadProps32);
-  const esimd::simd<float, 32> x0 = x.select<32, 1>(0);
-  const esimd::simd<float, 32> x1 = x.select<32, 1>(32);
-  esimd::simd<float, 64> rot;
-  rot.select<32, 1>(0) = x0 * c - x1 * s;
-  rot.select<32, 1>(32) = x1 * c + x0 * s;
-  return rot;
-}
-
-SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline float compute_sink_out_scale(
-    float m_max, float l_sum, bool has_sink, float sink_logit) {
-  if (has_sink) {
-    const float final_max = (sink_logit > m_max) ? sink_logit : m_max;
-    const float exp_o = (l_sum > 0.0f) ? esimd::exp(m_max - final_max) : 0.0f;
-    const float denom = l_sum * exp_o + esimd::exp(sink_logit - final_max);
-    return (denom > 0.0f) ? (exp_o / denom) : 0.0f;
-  }
-  return (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-}
 
 ESIMD_INLINE void quantize_store_q8_hd64(const esimd::simd<float, 64>& v, int8_t* dst_data,
                                          sycl::half* dst_scale) {
@@ -74,12 +50,9 @@ ESIMD_INLINE void attn64_scalar_step(const esimd::simd<float, 64>& q, const int8
       esimd::reduce<float>(q * esimd::simd<float, 64>(k_raw.bit_cast_view<int8_t>()),
                            std::plus<>{}) *
       ks;
-  const float new_max = (score > m_max) ? score : m_max;
-  const float exp_old = (l_sum > 0.0f) ? esimd::exp(m_max - new_max) : 0.0f;
-  const float p = esimd::exp(score - new_max);
+  float p = 0.0f;
+  const float exp_old = ad::online_softmax_step_scalar(score, m_max, l_sum, p);
   o = o * exp_old + esimd::simd<float, 64>(v_raw.bit_cast_view<int8_t>()) * (p * vs);
-  l_sum = l_sum * exp_old + p;
-  m_max = new_max;
 }
 
 // Accumulates Q*K^T online softmax + V for one head (hd=64) across logical positions `[kv_begin, kv_end)`.
@@ -134,13 +107,8 @@ ESIMD_INLINE void attn64_accumulate_range(const esimd::simd<float, 64>& q, const
       const esimd::simd<float, 4> vs4 = vs_raw.bit_cast_view<sycl::half>();
       dots *= ks4;
 
-      const float blk_max = esimd::hmax<float>(dots);
-      const float new_max = (blk_max > m_max) ? blk_max : m_max;
-      const float exp_old = (l_sum > 0.0f) ? esimd::exp(m_max - new_max) : 0.0f;
-      const esimd::simd<float, 4> p = esimd::exp(dots - new_max);
-      o *= exp_old;
-      l_sum = l_sum * exp_old + esimd::reduce<float>(p, std::plus<>{});
-      m_max = new_max;
+      esimd::simd<float, 4> p;
+      o *= ad::online_softmax_update_vec<4, false>(dots, esimd::simd_mask<4>(0), m_max, l_sum, p);
       const esimd::simd<float, 4> w = p * vs4;
 
       auto vb = v_raw.bit_cast_view<int8_t>();
@@ -209,7 +177,7 @@ inline sycl::event launch_gqa64_sink_decode_impl(sycl::queue& q, const sycl::hal
         if constexpr (SPLIT_KV == 1) {
           const bool has_sink = (sinks != nullptr);
           const float out_scale =
-              compute_sink_out_scale(m_max, l_sum, has_sink, has_sink ? sinks[head] : 0.0f);
+              ad::compute_sink_out_scale(m_max, l_sum, has_sink, has_sink ? sinks[head] : 0.0f);
           esimd::block_store<sycl::half, 64>(out + static_cast<size_t>(head) * kHeadDim,
                                              esimd::simd<sycl::half, 64>(o * out_scale),
                                              kStoreProps64);
@@ -291,7 +259,7 @@ sycl::event launch_qkv_bias_rope_kvwrite_64(sycl::queue& q, const sycl::half* qk
         }
 
         if (hid < n_heads) {
-          const esimd::simd<float, 64> rot = apply_rope_hd64(x, rope_cos, rope_sin, pos);
+          const esimd::simd<float, 64> rot = ad::apply_rope_64(x, rope_cos, rope_sin, pos);
           esimd::block_store<sycl::half, 64>(
               q_out + static_cast<size_t>(tok) * q_dim + static_cast<size_t>(hid) * kHeadDim,
               esimd::simd<sycl::half, 64>(rot), kStoreProps64);
@@ -303,14 +271,13 @@ sycl::event launch_qkv_bias_rope_kvwrite_64(sycl::queue& q, const sycl::half* qk
             (swa_ring_cap > 0) ? (eff_pos / kPageTokens) : page_table[eff_pos / kPageTokens];
         const int slot = eff_pos % kPageTokens;
 
-        if (hid < n_heads + n_kv) {
-          const int kvh = hid - n_heads;
-          const size_t sc_idx = (static_cast<size_t>(page_id) * n_kv + kvh) * kPageTokens + slot;
-          quantize_store_q8_hd64(apply_rope_hd64(x, rope_cos, rope_sin, pos),
+        const bool is_k = (hid < n_heads + n_kv);
+        const int kvh = is_k ? (hid - n_heads) : (hid - n_heads - n_kv);
+        const size_t sc_idx = (static_cast<size_t>(page_id) * n_kv + kvh) * kPageTokens + slot;
+        if (is_k) {
+          quantize_store_q8_hd64(ad::apply_rope_64(x, rope_cos, rope_sin, pos),
                                  k_pages + sc_idx * kHeadDim, k_scales + sc_idx);
         } else {
-          const int kvh = hid - n_heads - n_kv;
-          const size_t sc_idx = (static_cast<size_t>(page_id) * n_kv + kvh) * kPageTokens + slot;
           quantize_store_q8_hd64(x, v_pages + sc_idx * kHeadDim, v_scales + sc_idx);
         }
       });
@@ -375,27 +342,7 @@ sycl::event launch_gqa64_sink_prefill(sycl::queue& q, const sycl::half* q_rot,
 
         // Stage Q[4, 64] into Q_slm in DPAS A-ready layout (4 dsteps x 128B).
         const uint32_t q_thr_base = kQSlmOff + static_cast<uint32_t>(lid * 4) * 128u;
-        if (valid_q > 0) {
-          esimd::simd<sycl::half, kHeadDim> qr[kMQ];
-#pragma unroll
-          for (int r = 0; r < kMQ; ++r) {
-            qr[r] = (r < valid_q)
-                        ? esimd::block_load<sycl::half, kHeadDim>(
-                              q_rot + static_cast<size_t>(m_thr + r) * q_dim + head * kHeadDim,
-                              kLoadProps64)
-                        : esimd::simd<sycl::half, kHeadDim>(0);
-          }
-#pragma unroll
-          for (int dstep = 0; dstep < 4; ++dstep) {
-            esimd::simd<sycl::half, kMQ * 16> a_blk;
-#pragma unroll
-            for (int r = 0; r < kMQ; ++r) {
-              a_blk.select<16, 1>(r * 16) = qr[r].select<16, 1>(dstep * 16);
-            }
-            esimd::slm_block_store<sycl::half, kMQ * 16>(
-                q_thr_base + static_cast<uint32_t>(dstep) * 128u, a_blk);
-          }
-        }
+        ad::prefill_stage_q_slm<kHeadDim, kMQ>(q_rot, m_thr, valid_q, q_dim, head, q_thr_base);
 
         float m_max[kMQ];
         float l_sum[kMQ];
@@ -444,13 +391,8 @@ sycl::event launch_gqa64_sink_prefill(sycl::queue& q, const sycl::half* q_rot,
 #pragma unroll
           for (int dstep = 0; dstep < 4; ++dstep) {
             const int d0 = dstep * 16;
-            esimd::simd<sycl::half, 16> ka = k_b.select<16, 1>(d0);
-            esimd::simd<sycl::half, 16> kb = k_b.select<16, 1>(kHeadDim + d0);
-            esimd::simd<uint32_t, 16> pairs;
-            pairs.select<8, 2>(0) = ka.bit_cast_view<uint32_t>();
-            pairs.select<8, 2>(1) = kb.bit_cast_view<uint32_t>();
-            const uint32_t blk_base = kKvSlmOff + static_cast<uint32_t>(k_nb * 4 + dstep) * 256u;
-            esimd::slm_scatter<uint64_t, 8>(p_offs + blk_base, pairs.bit_cast_view<uint64_t>());
+            ad::scatter_k_vnni_16(k_b.select<16, 1>(d0), k_b.select<16, 1>(kHeadDim + d0), p_offs,
+                                  kKvSlmOff + static_cast<uint32_t>(k_nb * 4 + dstep) * 256u);
           }
 
           esimd::barrier();
@@ -503,18 +445,8 @@ sycl::event launch_gqa64_sink_prefill(sycl::queue& q, const sycl::half* q_rot,
                 sc *= ks_all;
 
                 const esimd::simd_mask<kBN> invalid = (kv_pos > q_pos) | (kv_pos < q_kv_begin);
-                sc.merge(-1e30f, invalid);
-
-                const float blk_max = esimd::hmax<float>(sc);
-                const float new_max = (blk_max > m_max[r]) ? blk_max : m_max[r];
-                const float exp_old = (l_sum[r] > 0.0f) ? esimd::exp(m_max[r] - new_max) : 0.0f;
-                esimd::simd<float, kBN> p = esimd::exp(sc - new_max);
-                p.merge(0.0f, invalid);
-
-#pragma unroll
-                for (int db = 0; db < 8; ++db) o_tile[db].select<8, 1>(r * 8) *= exp_old;
-                l_sum[r] = l_sum[r] * exp_old + esimd::reduce<float>(p, std::plus<>{});
-                m_max[r] = new_max;
+                esimd::simd<float, kBN> p = ad::prefill_online_softmax_row<kBN, kMQ, 8>(
+                    sc, invalid, r, m_max, l_sum, o_tile);
 
                 p_lo.select<16, 1>(r * 16) = esimd::simd<sycl::half, 16>(p.select<16, 1>(0));
                 p_hi.select<16, 1>(r * 16) = esimd::simd<sycl::half, 16>(p.select<16, 1>(16));
@@ -532,14 +464,7 @@ sycl::event launch_gqa64_sink_prefill(sycl::queue& q, const sycl::half* q_rot,
               esimd::simd<float, kHeadDim>(v_b.select<kHeadDim, 1>(kHeadDim)) * vs1;
           const uint32_t v_half_base =
               kKvSlmOff + static_cast<uint32_t>(v_ks * 8) * 256u + static_cast<uint32_t>(v_p) * 32u;
-#pragma unroll
-          for (int db = 0; db < 8; ++db) {
-            esimd::simd<sycl::half, 16> vpack;
-            vpack.select<8, 2>(0) = va_h.select<8, 1>(db * 8);
-            vpack.select<8, 2>(1) = vb_h.select<8, 1>(db * 8);
-            esimd::slm_block_store<sycl::half, 16>(v_half_base + static_cast<uint32_t>(db) * 256u,
-                                                   vpack);
-          }
+          ad::pack_store_v_vnni_slm<8>(va_h, vb_h, v_half_base);
 
           esimd::barrier();
 
@@ -569,7 +494,7 @@ sycl::event launch_gqa64_sink_prefill(sycl::queue& q, const sycl::half* q_rot,
           for (int r = 0; r < kMQ; ++r) {
             if (r < valid_q) {
               const float out_scale =
-                  compute_sink_out_scale(m_max[r], l_sum[r], has_sink, sink_logit);
+                  ad::compute_sink_out_scale(m_max[r], l_sum[r], has_sink, sink_logit);
               esimd::simd<sycl::half, kHeadDim> out_h;
 #pragma unroll
               for (int db = 0; db < 8; ++db) {

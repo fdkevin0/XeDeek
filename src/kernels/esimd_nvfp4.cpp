@@ -30,14 +30,6 @@ ESIMD_INLINE esimd::simd<sycl::half, 16> decode_fp8_e4m3_to_f16(esimd::simd<uint
   return res;
 }
 
-ESIMD_INLINE esimd::simd<float, 16> esimd_nvfp4_softcap16(esimd::simd<float, 16> v, float cap) {
-  const esimd::simd<float, 16> z = v * (1.0f / cap);
-  const esimd::simd<float, 16> e = esimd::exp(-2.0f * esimd::abs(z));
-  esimd::simd<float, 16> t = (1.0f - e) / (1.0f + e);
-  t.merge(-t, z < 0.0f);
-  return t * cap;
-}
-
 template <bool UNCACHED_W = false>
 ESIMD_INLINE esimd::simd<float, 16> nvfp4_kblk64_dot16(const uint32_t* w_ptr, const uint8_t* s_ptr,
                                                        esimd::simd<sycl::half, 64>& x_h) {
@@ -88,11 +80,7 @@ ESIMD_INLINE void store_nvfp4_tile16(esimd::simd<float, 16> sum, float global_sc
                                      fp4::kStoreProps);
 }
 
-struct Nvfp4Trait {
-  static constexpr size_t kScalesPerKb = 64u;
-  static constexpr bool kHasBias = false;
-  static constexpr bool kHasGlobalScales = true;
-
+struct Nvfp4Trait : fp4::Fp4MoeTraitBase<Nvfp4Trait, 64u, false, true> {
   ESIMD_INLINE static esimd::simd<float, 16> kblk64_dot16_uncached(
       const uint32_t* w_ptr, const uint8_t* s_ptr, esimd::simd<sycl::half, 64>& x_h) {
     return nvfp4_kblk64_dot16<true>(w_ptr, s_ptr, x_h);
@@ -119,8 +107,8 @@ struct Nvfp4Trait {
                                                     float up_cap) {
     esimd::simd<float, 16> g_sum = g_raw;
     if constexpr (SOFTCAP) {
-      if (gate_cap > 0.0f) g_sum = esimd_nvfp4_softcap16(g_raw, gate_cap);
-      if (up_cap > 0.0f) u_sum = esimd_nvfp4_softcap16(u_sum, up_cap);
+      if (gate_cap > 0.0f) g_sum = moe_detail::esimd_softcap16(g_raw, gate_cap);
+      if (up_cap > 0.0f) u_sum = moe_detail::esimd_softcap16(u_sum, up_cap);
     }
     const auto g_clamped = esimd::min(esimd::max(g_raw, -60.0f), 60.0f);
     return (g_sum / (1.0f + esimd::exp(-g_clamped))) * u_sum;
@@ -149,12 +137,9 @@ inline sycl::event launch_nvfp4_gemv_slm(sycl::queue& q, const sycl::half* x,
         if constexpr (SPLIT_K > 1) {
           esimd::slm_init<static_cast<uint32_t>(kLocal * kTileN * sizeof(float))>();
         }
-        const int wg_id = static_cast<int>(item.get_group(0));
-        const int lid = static_cast<int>(item.get_local_id(0));
-        const int local_nt = lid / SPLIT_K, s = lid % SPLIT_K;
-        const int nt = wg_id * kWgTiles + local_nt;
-        const int kb_begin = (s * num_k_blocks) / SPLIT_K;
-        const int kb_end = ((s + 1) * num_k_blocks) / SPLIT_K;
+        int lid = 0, local_nt = 0, s = 0, nt = 0, kb_begin = 0, kb_end = 0;
+        moe_detail::splitk_tile_bounds<SPLIT_K, kWgTiles>(item, num_k_blocks, lid, local_nt, s, nt,
+                                                          kb_begin, kb_end);
 
         esimd::simd<float, kTileN> total_acc = 0.0f;
         if (nt < num_n_tiles && kb_begin < kb_end) {
@@ -187,8 +172,7 @@ inline sycl::event launch_nvfp4_dpas_verify_slm(sycl::queue& q, const sycl::half
   static_assert(SPLIT_K == 1 || SPLIT_K == 2 || SPLIT_K == 4 || SPLIT_K == 8);
   constexpr int kTileN = Nvfp4G16Spec::kTileN, kBlock = Nvfp4G16Spec::kKBlock;
   constexpr int kWgTiles = 16 / SPLIT_K, kLocal = kWgTiles * SPLIT_K;
-  constexpr uint32_t kRowBytes = static_cast<uint32_t>(kTileN * sizeof(float));
-  constexpr uint32_t kThreadSlmBytes = static_cast<uint32_t>(MB) * kRowBytes;
+  constexpr uint32_t kThreadSlmBytes = static_cast<uint32_t>(MB * kTileN * sizeof(float));
   const int num_n_tiles = n / kTileN;
   const int num_wgs = (num_n_tiles + kWgTiles - 1) / kWgTiles;
   const int num_k_blocks = k / kBlock;
@@ -200,12 +184,9 @@ inline sycl::event launch_nvfp4_dpas_verify_slm(sycl::queue& q, const sycl::half
         if constexpr (SPLIT_K > 1) {
           esimd::slm_init<static_cast<uint32_t>(kLocal) * kThreadSlmBytes>();
         }
-        const int wg_id = static_cast<int>(item.get_group(0));
-        const int lid = static_cast<int>(item.get_local_id(0));
-        const int local_nt = lid / SPLIT_K, s = lid % SPLIT_K;
-        const int nt = wg_id * kWgTiles + local_nt;
-        const int kb_begin = (s * num_k_blocks) / SPLIT_K;
-        const int kb_end = ((s + 1) * num_k_blocks) / SPLIT_K;
+        int lid = 0, local_nt = 0, s = 0, nt = 0, kb_begin = 0, kb_end = 0;
+        moe_detail::splitk_tile_bounds<SPLIT_K, kWgTiles>(item, num_k_blocks, lid, local_nt, s, nt,
+                                                          kb_begin, kb_end);
 
         esimd::simd<float, MB * 8> C0 = 0.0f, C1 = 0.0f;
         if (nt < num_n_tiles && kb_begin < kb_end) {
@@ -228,40 +209,15 @@ inline sycl::event launch_nvfp4_dpas_verify_slm(sycl::queue& q, const sycl::half
           }
         }
 
-        if constexpr (SPLIT_K > 1) {
-          const uint32_t my_off = static_cast<uint32_t>(lid) * kThreadSlmBytes;
-#pragma unroll
-          for (int r = 0; r < MB; ++r) {
-            esimd::simd<float, kTileN> row_v;
-            row_v.select<8, 1>(0) = C0.template select<8, 1>(r * 8);
-            row_v.select<8, 1>(8) = C1.template select<8, 1>(r * 8);
-            esimd::slm_block_store<float, kTileN>(my_off + static_cast<uint32_t>(r) * kRowBytes,
-                                                  row_v);
-          }
-          esimd::barrier();
-          if (s != 0) return;
-        }
-        if (nt < num_n_tiles) {
-          const uint32_t base_off = static_cast<uint32_t>(local_nt * SPLIT_K) * kThreadSlmBytes;
-#pragma unroll
-          for (int r = 0; r < MB; ++r) {
-            esimd::simd<float, kTileN> sum;
-            sum.select<8, 1>(0) = C0.template select<8, 1>(r * 8);
-            sum.select<8, 1>(8) = C1.template select<8, 1>(r * 8);
-            if constexpr (SPLIT_K > 1) {
-#pragma unroll
-              for (int k_s = 1; k_s < SPLIT_K; ++k_s) {
-                sum += esimd::slm_block_load<float, kTileN>(
-                    base_off + static_cast<uint32_t>(k_s) * kThreadSlmBytes +
-                    static_cast<uint32_t>(r) * kRowBytes);
-              }
-            }
-            const float gs = global_scale;
-            const sycl::half* res = residual_add;
-            const size_t y_off = static_cast<size_t>(r) * n + nt * kTileN;
-            store_nvfp4_tile16(sum, gs, res, y, y_off);
-          }
-        }
+        moe_detail::slm_reduce_rows_splitk<MB, SPLIT_K>(
+            lid, local_nt, s, nt < num_n_tiles, MB, false,
+            [&](int r) XEDEEK_ESIMD_LAMBDA { return moe_detail::join_dpas_row16(C0, C1, r); },
+            [&](int r, esimd::simd<float, kTileN> sum) XEDEEK_ESIMD_LAMBDA {
+              const float gs = global_scale;
+              const sycl::half* res = residual_add;
+              const size_t y_off = static_cast<size_t>(r) * n + nt * kTileN;
+              store_nvfp4_tile16(sum, gs, res, y, y_off);
+            });
       });
 }
 
@@ -312,12 +268,9 @@ inline sycl::event launch_nvfp4_dpas_prefill(sycl::queue& q, const sycl::half* x
         if (valid_nt) {
           const int valid_m = ((m - m_base) < 8) ? (m - m_base) : 8;
           for (int r = 0; r < valid_m; ++r) {
-            esimd::simd<float, kTileN> sum;
-            sum.select<8, 1>(0) = C0.select<8, 1>(r * 8);
-            sum.select<8, 1>(8) = C1.select<8, 1>(r * 8);
             const float gs = global_scale;
             const size_t y_off = static_cast<size_t>(m_base + r) * n + nt * kTileN;
-            store_nvfp4_tile16(sum, gs, residual_add, y, y_off);
+            store_nvfp4_tile16(moe_detail::join_dpas_row16(C0, C1, r), gs, residual_add, y, y_off);
           }
         }
       });
@@ -338,32 +291,33 @@ inline sycl::event launch_moe_nvfp4_gate_up_swiglu_impl(
   const size_t expert_qw_stride = Nvfp4G16Spec::qweight_u32_count(2 * inter, hidden);
   const size_t expert_sc_stride = Nvfp4G16Spec::scale_u8_count(2 * inter, hidden);
 
-  return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
-                                          sycl::range<1>(kLocal)),
-                        [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-                          const int nt_arg = num_tiles;
-                          const int tt_arg = total_tiles;
-                          const int32_t* ids_arg = active_expert_ids;
-                          const int nkb_arg = num_k_blocks;
-                          const uint32_t* qw_arg = experts_qw;
-                          const size_t qw_s = expert_qw_stride;
-                          const uint8_t* sc_arg = experts_sc;
-                          const size_t sc_s = expert_sc_stride;
-                          const sycl::half* x_arg = x;
-                          const float* gs_arg = experts_global_scales;
-                          if constexpr (SOFTCAP) {
-                            const float gc = gate_cap, uc = up_cap;
-                            sycl::half* om = out_mid;
-                            fp4::moe_fp4_gate_up_swiglu_body<Nvfp4Trait, SPLIT_K, kWgTiles, true>(
-                                item, tt_arg, nt_arg, nkb_arg, ids_arg, qw_arg, qw_s, sc_arg, sc_s,
-                                gs_arg, nullptr, 0u, x_arg, inter, gc, uc, om);
-                          } else {
-                            sycl::half* om = out_mid;
-                            fp4::moe_fp4_gate_up_swiglu_body<Nvfp4Trait, SPLIT_K, kWgTiles, false>(
-                                item, tt_arg, nt_arg, nkb_arg, ids_arg, qw_arg, qw_s, sc_arg, sc_s,
-                                gs_arg, nullptr, 0u, x_arg, inter, 0.0f, 0.0f, om);
-                          }
-                        });
+  return q.parallel_for(
+      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
+                        sycl::range<1>(kLocal)),
+      [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        const int nt_arg = num_tiles;
+        const int tt_arg = total_tiles;
+        const int32_t* ids_arg = active_expert_ids;
+        const int nkb_arg = num_k_blocks;
+        const uint32_t* qw_arg = experts_qw;
+        const size_t qw_s = expert_qw_stride;
+        const uint8_t* sc_arg = experts_sc;
+        const size_t sc_s = expert_sc_stride;
+        const sycl::half* x_arg = x;
+        const float* gs_arg = experts_global_scales;
+        if constexpr (SOFTCAP) {
+          const float gc = gate_cap, uc = up_cap;
+          sycl::half* om = out_mid;
+          moe_detail::moe_gate_up_swiglu_kernel<Nvfp4Trait, SPLIT_K, true, kWgTiles>(
+              item, nt_arg, tt_arg, ids_arg, nkb_arg, qw_arg, qw_s, sc_arg, sc_s, x_arg, gc, uc, om,
+              inter, gs_arg);
+        } else {
+          sycl::half* om = out_mid;
+          moe_detail::moe_gate_up_swiglu_kernel<Nvfp4Trait, SPLIT_K, false, kWgTiles>(
+              item, nt_arg, tt_arg, ids_arg, nkb_arg, qw_arg, qw_s, sc_arg, sc_s, x_arg, 0.0f, 0.0f,
+              om, inter, gs_arg);
+        }
+      });
 }
 
 template <int SPLIT_K>
@@ -388,19 +342,10 @@ inline sycl::event launch_moe_nvfp4_down_accum_impl(
       [num_k_blocks, num_n_tiles, num_active, active_expert_ids, active_expert_weights,
        experts_global_scales, x_mid, inter, experts_qw, expert_qw_stride, experts_sc,
        expert_sc_stride, residual_add, y](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-        int nt = 0;
-        esimd::simd<float, kTileN> sum;
-        if (fp4::moe_fp4_down_compute_reduce<Nvfp4Trait, SPLIT_K, 8, kWgTiles>(
-                item, num_k_blocks, num_n_tiles, num_active, active_expert_ids,
-                active_expert_weights, experts_global_scales, nullptr, 0, x_mid, inter, experts_qw,
-                expert_qw_stride, experts_sc, expert_sc_stride, nt, sum)) {
-          if (residual_add != nullptr) {
-            sum += esimd::simd<float, kTileN>(
-                esimd::block_load<sycl::half, kTileN>(residual_add + nt * kTileN, fp4::kActProps));
-          }
-          esimd::block_store<sycl::half, kTileN>(
-              y + nt * kTileN, esimd::simd<sycl::half, kTileN>(sum), fp4::kStoreProps);
-        }
+        moe_detail::moe_down_accum_kernel<Nvfp4Trait, SPLIT_K, 8, kWgTiles>(
+            item, num_k_blocks, num_n_tiles, num_active, active_expert_ids, active_expert_weights,
+            x_mid, inter, experts_qw, expert_qw_stride, experts_sc, expert_sc_stride, residual_add,
+            y, experts_global_scales);
       });
 }
 
@@ -431,10 +376,10 @@ inline sycl::event launch_moe_nvfp4_down_sconv_res_impl(
        out](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
         int nt = 0;
         esimd::simd<float, kTileN> sum;
-        if (!fp4::moe_fp4_down_compute_reduce<Nvfp4Trait, SPLIT_K, 8, kWgTiles>(
+        if (!moe_detail::moe_down_compute_reduce<Nvfp4Trait, SPLIT_K, 8, kWgTiles>(
                 item, num_k_blocks, num_n_tiles, num_active, active_expert_ids,
-                active_expert_weights, experts_global_scales, nullptr, 0, x_mid, inter, experts_qw,
-                expert_qw_stride, experts_sc, expert_sc_stride, nt, sum)) {
+                active_expert_weights, x_mid, inter, experts_qw, expert_qw_stride, experts_sc,
+                expert_sc_stride, nt, sum, experts_global_scales)) {
           return;
         }
         const int c = nt * kTileN;

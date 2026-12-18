@@ -25,6 +25,17 @@ ESIMD_INLINE void q8_sub_accum16(esimd::simd<uint32_t, 16> raw, float x0, float 
 }
 
 template <int SPLIT_K, int kWgTiles>
+ESIMD_INLINE void q8_splitk_bounds(int wg_n, int lid, int kg_per_split, int num_k_groups,
+                                   int& local_nt, int& s, int& nt, int& kg_begin, int& kg_end) {
+  local_nt = lid / SPLIT_K;
+  s = lid % SPLIT_K;
+  nt = wg_n * kWgTiles + local_nt;
+  kg_begin = s * kg_per_split;
+  kg_end = kg_begin + kg_per_split;
+  if (kg_end > num_k_groups) kg_end = num_k_groups;
+}
+
+template <int SPLIT_K, int kWgTiles>
 ESIMD_INLINE bool q8_g128_slm_m1_accum(sycl::nd_item<2> item, int kg_per_split, int num_k_groups,
                                        int num_n_tiles, const sycl::half* x, int in_features,
                                        const uint32_t* qweight, const sycl::half* scales,
@@ -39,17 +50,12 @@ ESIMD_INLINE bool q8_g128_slm_m1_accum(sycl::nd_item<2> item, int kg_per_split, 
   }
 
   const int row_m = static_cast<int>(item.get_group(0));
-  const int wg_n = static_cast<int>(item.get_group(1));
   const int lid = static_cast<int>(item.get_local_id(1));
-  const int local_nt = lid / SPLIT_K;
-  const int s = lid % SPLIT_K;
-  const int nt = wg_n * kWgTiles + local_nt;
+  int local_nt = 0, s = 0, nt = 0, kg_begin = 0, kg_end = 0;
+  q8_splitk_bounds<SPLIT_K, kWgTiles>(static_cast<int>(item.get_group(1)), lid, kg_per_split,
+                                      num_k_groups, local_nt, s, nt, kg_begin, kg_end);
   row_m_out = row_m;
   nt_out = nt;
-
-  const int kg_begin = s * kg_per_split;
-  int kg_end = kg_begin + kg_per_split;
-  if (kg_end > num_k_groups) kg_end = num_k_groups;
 
   esimd::simd<float, kTileN> total_acc = 0.0f;
   if (nt < num_n_tiles && kg_begin < kg_end) {
@@ -110,16 +116,11 @@ ESIMD_INLINE bool q8_g128_slm_verify_accum(sycl::nd_item<1> item, int kg_per_spl
     esimd::slm_init<static_cast<uint32_t>(kLocal) * kThreadSlmBytes>();
   }
 
-  const int wg = static_cast<int>(item.get_group(0));
   const int lid = static_cast<int>(item.get_local_id(0));
-  const int local_nt = lid / SPLIT_K;
-  const int s = lid % SPLIT_K;
-  const int nt = wg * kWgTiles + local_nt;
+  int local_nt = 0, s = 0, nt = 0, kg_begin = 0, kg_end = 0;
+  q8_splitk_bounds<SPLIT_K, kWgTiles>(static_cast<int>(item.get_group(0)), lid, kg_per_split,
+                                      num_k_groups, local_nt, s, nt, kg_begin, kg_end);
   nt_out = nt;
-
-  const int kg_begin = s * kg_per_split;
-  int kg_end = kg_begin + kg_per_split;
-  if (kg_end > num_k_groups) kg_end = num_k_groups;
 
 #pragma unroll
   for (int r = 0; r < M_TILE; ++r) total_acc[r] = 0.0f;
@@ -256,6 +257,23 @@ ESIMD_INLINE bool argmax_wg_reduce(sycl::nd_item<2> item, const LogitT* logits, 
   return false;
 }
 
+// Capture `dst` before `draft_vocab_map` to preserve L0 ABI `(out_token_ids, draft_vocab_map)`.
+ESIMD_INLINE void store_mapped_argmax(int32_t raw_id, int vocab, int32_t* dst,
+                                      const uint32_t* draft_vocab_map) {
+  if (raw_id >= vocab) raw_id = 0;
+  *dst = (draft_vocab_map != nullptr) ? static_cast<int32_t>(draft_vocab_map[raw_id]) : raw_id;
+}
+
+template <typename StoreProps>
+ESIMD_INLINE void q8_store_linear_tile16(esimd::simd<float, 16> sum, const sycl::half* residual_add,
+                                         sycl::half* out, size_t out_off, StoreProps store_props) {
+  if (residual_add != nullptr) {
+    sum += esimd::simd<float, 16>(
+        esimd::block_load<sycl::half, 16>(residual_add + out_off, kActProps));
+  }
+  esimd::block_store<sycl::half, 16>(out + out_off, esimd::simd<sycl::half, 16>(sum), store_props);
+}
+
 }  // namespace
 
 sycl::event launch_embed_lookup(sycl::queue& q, const sycl::half* embed_table_host_or_dev,
@@ -366,12 +384,7 @@ inline sycl::event launch_q8_g128_linear_f16_slm(sycl::queue& q, const sycl::hal
             sum += esimd::simd<float, kTileN>(
                 esimd::block_load<sycl::half, kTileN>(bias + nt * kTileN, kActProps));
           }
-          if (residual_add != nullptr) {
-            sum += esimd::simd<float, kTileN>(
-                esimd::block_load<sycl::half, kTileN>(residual_add + out_off, kActProps));
-          }
-          esimd::block_store<sycl::half, kTileN>(
-              out + out_off, esimd::simd<sycl::half, kTileN>(sum), xedeek::esimd_lsc::kAlign32);
+          q8_store_linear_tile16(sum, residual_add, out, out_off, xedeek::esimd_lsc::kAlign32);
         }
       });
 }
@@ -408,13 +421,8 @@ inline sycl::event launch_q8_g128_linear_f16_verify_slm(sycl::queue& q, const sy
 #pragma unroll
           for (int r = 0; r < M_TILE; ++r) {
             const size_t out_off = static_cast<size_t>(r) * out_features + nt * kTileN;
-            esimd::simd<float, kTileN> sum = acc[r] + b_vec;
-            if (residual_add != nullptr) {
-              sum += esimd::simd<float, kTileN>(
-                  esimd::block_load<sycl::half, kTileN>(residual_add + out_off, kActProps));
-            }
-            esimd::block_store<sycl::half, kTileN>(
-                out + out_off, esimd::simd<sycl::half, kTileN>(sum), xedeek::esimd_lsc::kAlign32);
+            q8_store_linear_tile16(acc[r] + b_vec, residual_add, out, out_off,
+                                   xedeek::esimd_lsc::kAlign32);
           }
         }
       });
@@ -429,9 +437,6 @@ inline sycl::event launch_q8_g128_dpas_prefill_slm(sycl::queue& q, const sycl::h
   constexpr int kTileN = Q8G128Spec::kTileN;
   constexpr int kBM = 128;
   constexpr int kBNTiles = 8;
-  constexpr int kGM = 8;
-  constexpr uint32_t kASlmBytes = kBM * 32u * sizeof(sycl::half);
-  constexpr uint32_t kStageBytes = kASlmBytes + kBNTiles * 16u * 32u * sizeof(sycl::half);
 
   const int num_n_tiles = out_features / kTileN;
   const int num_k_groups = in_features / Q8G128Spec::kGroupSize;
@@ -443,144 +448,20 @@ inline sycl::event launch_q8_g128_dpas_prefill_slm(sycl::queue& q, const sycl::h
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(total_wgs) * 32u), sycl::range<1>(32)),
       [num_n_wgs, num_m_wgs, num_n_tiles, m, in_features, num_k_groups, scales, qweight, x,
-       total_chunks, bias, out_features, residual_add,
-       out](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-        esimd::slm_init<2u * kStageBytes>();
-        const int group_id = static_cast<int>(item.get_group(0));
-        const int lid = static_cast<int>(item.get_local_id(0));
-        const int strip_wgs = kGM * num_n_wgs;
-        const int strip_idx = group_id / strip_wgs;
-        const int m_strip_base = strip_idx * kGM;
-        const int rem_m = num_m_wgs - m_strip_base;
-        const int gm_eff = (rem_m < kGM) ? rem_m : kGM;
-        const int in_strip = group_id - strip_idx * strip_wgs;
-        const int wg_n = in_strip / gm_eff;
-        const int wg_m = m_strip_base + (in_strip - wg_n * gm_eff);
-
-        const int tm = lid >> 3, tn = lid & 7;
-        const int u_nt = lid >> 2, u_sub = lid & 3;
-        const int u_ks = u_sub >> 1, u_hd = u_sub & 1;
-
-        const int m_wg_base = wg_m * kBM;
-        const int nt_wg_base = wg_n * kBNTiles;
-        const int my_nt = nt_wg_base + tn;
-        const int unpack_nt = nt_wg_base + u_nt;
-        const int safe_u_nt = (unpack_nt < num_n_tiles) ? unpack_nt : (num_n_tiles - 1);
-        const int a_row0 = m_wg_base + lid * 4;
-        uint32_t r_off[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          r_off[i] =
-              static_cast<uint32_t>(((a_row0 + i < m) ? (a_row0 + i) : (m - 1)) * in_features);
-        }
-
-        esimd::simd<float, 64> c[4][2];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) c[i][0] = 0.0f, c[i][1] = 0.0f;
-
-        const size_t u_w_base = static_cast<size_t>(safe_u_nt) * num_k_groups * 512u + u_sub * 32u;
-        const size_t u_s_base = static_cast<size_t>(safe_u_nt) * num_k_groups * kTileN;
-        const uint32_t u_b0_rel =
-            kASlmBytes + static_cast<uint32_t>(((u_nt * 2 + u_ks) * 2 + 0) * 256 + u_hd * 128);
-        const uint32_t u_b1_rel = u_b0_rel + 256u;
-        const uint32_t a_slm_rel = static_cast<uint32_t>(lid) * 128u;
-
-        auto load_x4 = [&](uint32_t k_off,
-                           esimd::simd<sycl::half, 32>(&xr)[4]) SYCL_ESIMD_FUNCTION {
-#pragma unroll
-          for (int i = 0; i < 4; ++i) {
-            xr[i] = esimd::block_load<sycl::half, 32>(x + (r_off[i] + k_off), kActProps);
-          }
-        };
-        auto store_stage_slm = [&](uint32_t stage_off, esimd::simd<sycl::half, 32>(&xr)[4],
-                                   esimd::simd<uint32_t, 32> p32,
-                                   const esimd::simd<sycl::half, 16>& sc_h) SYCL_ESIMD_FUNCTION {
-          esimd::simd<uint32_t, 32> b0_h, b1_h;
-          unpack_q8_ksub_scaled_vnni(p32, sc_h, b0_h, b1_h);
-          esimd::slm_block_store<uint32_t, 32>(stage_off + u_b0_rel, b0_h);
-          esimd::slm_block_store<uint32_t, 32>(stage_off + u_b1_rel, b1_h);
-          esimd::simd<sycl::half, 64> a_ks0, a_ks1;
-#pragma unroll
-          for (int i = 0; i < 4; ++i) {
-            a_ks0.select<16, 1>(i * 16) = xr[i].select<16, 1>(0);
-            a_ks1.select<16, 1>(i * 16) = xr[i].select<16, 1>(16);
-          }
-          esimd::slm_block_store<sycl::half, 64>(stage_off + a_slm_rel, a_ks0);
-          esimd::slm_block_store<sycl::half, 64>(stage_off + 4096u + a_slm_rel, a_ks1);
-        };
-        auto compute_stage_dpas = [&](uint32_t stage_off) SYCL_ESIMD_FUNCTION {
-#pragma unroll
-          for (int ks = 0; ks < 2; ++ks) {
-            const uint32_t b_base =
-                stage_off + kASlmBytes + static_cast<uint32_t>((tn * 2 + ks) * 512);
-            const auto B0 = esimd::slm_block_load<sycl::half, 128>(b_base);
-            const auto B1 = esimd::slm_block_load<sycl::half, 128>(b_base + 256u);
-            const uint32_t a_base = stage_off + static_cast<uint32_t>(ks * 128 + tm * 32) * 32u;
-            auto A0 = esimd::slm_block_load<sycl::half, 128>(a_base + 0u);
-            auto A1 = esimd::slm_block_load<sycl::half, 128>(a_base + 256u);
-            c[0][0] = xmx::dpas<8, 8, float>(c[0][0], B0, A0);
-            c[0][1] = xmx::dpas<8, 8, float>(c[0][1], B1, A0);
-            A0 = esimd::slm_block_load<sycl::half, 128>(a_base + 512u);
-            c[1][0] = xmx::dpas<8, 8, float>(c[1][0], B0, A1);
-            c[1][1] = xmx::dpas<8, 8, float>(c[1][1], B1, A1);
-            A1 = esimd::slm_block_load<sycl::half, 128>(a_base + 768u);
-            c[2][0] = xmx::dpas<8, 8, float>(c[2][0], B0, A0);
-            c[2][1] = xmx::dpas<8, 8, float>(c[2][1], B1, A0);
-            c[3][0] = xmx::dpas<8, 8, float>(c[3][0], B0, A1);
-            c[3][1] = xmx::dpas<8, 8, float>(c[3][1], B1, A1);
-          }
-        };
-
-        {
-          const auto s0 = esimd::block_load<sycl::half, 16>(scales + u_s_base, kActProps);
-          const auto p0 = esimd::block_load<uint32_t, 32>(qweight + u_w_base, kWeightProps);
-          esimd::simd<sycl::half, 32> xr[4];
-          load_x4(0u, xr);
-          store_stage_slm(0u, xr, p0, s0);
-        }
-        esimd::barrier();
-#pragma nounroll
-        for (int step = 0; step < total_chunks - 1; ++step) {
-          const uint32_t nxt_step = static_cast<uint32_t>(step + 1);
-          const auto nxt_p32 = esimd::block_load<uint32_t, 32>(
-              qweight + u_w_base + static_cast<size_t>(nxt_step) * 128u, kWeightProps);
-          const auto nxt_scale = esimd::block_load<sycl::half, 16>(
-              scales + u_s_base + static_cast<size_t>(nxt_step >> 2) * kTileN, kActProps);
-          esimd::simd<sycl::half, 32> xr[4];
-          load_x4(nxt_step * 32u, xr);
-          compute_stage_dpas(static_cast<uint32_t>(step & 1) * kStageBytes);
-          store_stage_slm((nxt_step & 1u) * kStageBytes, xr, nxt_p32, nxt_scale);
-          esimd::barrier();
-        }
-        compute_stage_dpas(static_cast<uint32_t>((total_chunks - 1) & 1) * kStageBytes);
-
-        if (my_nt < num_n_tiles) {
-          esimd::simd<float, 16> b_vec = 0.0f;
-          if (bias != nullptr) {
-            b_vec = esimd::block_load<sycl::half, 16>(bias + my_nt * kTileN, kActProps);
-          }
-          const int row_base = m_wg_base + tm * 32;
-#pragma unroll
-          for (int blk = 0; blk < 4; ++blk) {
-            const int r0 = row_base + blk * 8;
-            if (r0 >= m) continue;
-            const int valid = ((m - r0) < 8) ? (m - r0) : 8;
-            for (int r = 0; r < valid; ++r) {
-              esimd::simd<float, 16> sum;
-              sum.select<8, 1>(0) = c[blk][0].select<8, 1>(r * 8);
-              sum.select<8, 1>(8) = c[blk][1].select<8, 1>(r * 8);
-              sum += b_vec;
-              const size_t out_off = static_cast<size_t>(r0 + r) * out_features + my_nt * kTileN;
-              if (residual_add != nullptr) {
-                sum += esimd::simd<float, 16>(
-                    esimd::block_load<sycl::half, 16>(residual_add + out_off, kActProps));
-              }
-              esimd::block_store<sycl::half, 16>(out + out_off, esimd::simd<sycl::half, 16>(sum),
-                                                 kStoreStreamingProps);
-            }
-          }
-        }
-      });
+       total_chunks, bias, out_features, residual_add, out](sycl::nd_item<1> item)
+          SYCL_ESIMD_KERNEL {
+            dpas_prefill_slm_128x128_kernel<Q8PrefillSlmTrait>(
+                item, num_m_wgs, num_n_wgs, num_n_tiles, m, in_features, num_k_groups, total_chunks,
+                x, qweight, scales,
+                [&](int row, int my_nt, esimd::simd<float, 16> sum) SYCL_ESIMD_FUNCTION {
+                  if (bias != nullptr) {
+                    sum += esimd::simd<float, 16>(
+                        esimd::block_load<sycl::half, 16>(bias + my_nt * kTileN, kActProps));
+                  }
+                  const size_t out_off = static_cast<size_t>(row) * out_features + my_nt * kTileN;
+                  q8_store_linear_tile16(sum, residual_add, out, out_off, kStoreStreamingProps);
+                });
+          });
 }
 
 template <int SPLIT_K>
@@ -610,14 +491,10 @@ inline sycl::event launch_q8_g128_gate_up_silu_f16_slm(sycl::queue& q, const syc
       [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
         if constexpr (SPLIT_K > 1) esimd::slm_init<2u * kHalfSlmBytes>();
         const int row_m = static_cast<int>(item.get_group(0));
-        const int wg_n = static_cast<int>(item.get_group(1));
         const int lid = static_cast<int>(item.get_local_id(1));
-        const int local_nt = lid / SPLIT_K;
-        const int s = lid % SPLIT_K;
-        const int nt = wg_n * kWgTiles + local_nt;
-        const int kg_begin = s * kg_per_split;
-        int kg_end = kg_begin + kg_per_split;
-        if (kg_end > num_k_groups) kg_end = num_k_groups;
+        int local_nt = 0, s = 0, nt = 0, kg_begin = 0, kg_end = 0;
+        q8_splitk_bounds<SPLIT_K, kWgTiles>(static_cast<int>(item.get_group(1)), lid, kg_per_split,
+                                            num_k_groups, local_nt, s, nt, kg_begin, kg_end);
 
         esimd::simd<float, kTileN> gate_acc = 0.0f, up_acc = 0.0f;
         if (nt < num_n_tiles && kg_begin < kg_end) {
@@ -736,9 +613,7 @@ sycl::event launch_gpu_argmax_f16(sycl::queue& q, const sycl::half* logits, int3
           argmax_reduce_lanes<kBlocks>(esimd::block_load<float, kBlocks>(scratch_vals + off),
                                        esimd::block_load<int32_t, kBlocks>(scratch_idxs + off),
                                        vocab, win_v, raw_id);
-          if (raw_id >= vocab) raw_id = 0;
-          out_token_ids[row] =
-              (draft_vocab_map != nullptr) ? static_cast<int32_t>(draft_vocab_map[raw_id]) : raw_id;
+          store_mapped_argmax(raw_id, vocab, out_token_ids + row, draft_vocab_map);
         });
   }
 
@@ -751,10 +626,8 @@ sycl::event launch_gpu_argmax_f16(sycl::queue& q, const sycl::half* logits, int3
                           int32_t raw_id = 0;
                           if (argmax_wg_reduce<sycl::half, kThreads, 1>(item, logits, vocab, row,
                                                                         blk, win_v, raw_id)) {
-                            if (raw_id >= vocab) raw_id = 0;
-                            out_token_ids[row] = (draft_vocab_map != nullptr)
-                                                     ? static_cast<int32_t>(draft_vocab_map[raw_id])
-                                                     : raw_id;
+                            store_mapped_argmax(raw_id, vocab, out_token_ids + row,
+                                                draft_vocab_map);
                           }
                         });
 }
@@ -789,9 +662,7 @@ sycl::event launch_gpu_argmax_f32(sycl::queue& q, const float* logits, int32_t* 
           argmax_reduce_lanes<kBlocks>(esimd::block_load<float, kBlocks>(scratch_vals + off),
                                        esimd::block_load<int32_t, kBlocks>(scratch_idxs + off),
                                        vocab, win_v, raw_id);
-          if (raw_id >= vocab) raw_id = 0;
-          out_token_ids[row] =
-              (draft_vocab_map != nullptr) ? static_cast<int32_t>(draft_vocab_map[raw_id]) : raw_id;
+          store_mapped_argmax(raw_id, vocab, out_token_ids + row, draft_vocab_map);
         });
   }
 
@@ -804,9 +675,7 @@ sycl::event launch_gpu_argmax_f32(sycl::queue& q, const float* logits, int32_t* 
         float win_v = 0.0f;
         int32_t raw_id = 0;
         if (argmax_wg_reduce<float, kThreads, 1>(item, logits, vocab, row, blk, win_v, raw_id)) {
-          if (raw_id >= vocab) raw_id = 0;
-          out_token_ids[row] =
-              (draft_vocab_map != nullptr) ? static_cast<int32_t>(draft_vocab_map[raw_id]) : raw_id;
+          store_mapped_argmax(raw_id, vocab, out_token_ids + row, draft_vocab_map);
         }
       });
 }

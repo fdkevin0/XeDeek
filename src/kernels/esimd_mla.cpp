@@ -4,12 +4,14 @@
 #include <sycl/sycl.hpp>
 
 #include "kernels/esimd_abi_types.hpp"
+#include "kernels/esimd_attn_common.hpp"
 #include "kernels/esimd_lsc_props.hpp"
 
 namespace xedeek::kernels {
 
 namespace esimd = sycl::ext::intel::esimd;
 namespace xmx = sycl::ext::intel::esimd::xmx;
+namespace ad = attn_detail;
 
 namespace {
 
@@ -87,13 +89,7 @@ ESIMD_INLINE void load_ckv_half256(const int8_t* c_kv_i8, const sycl::half* c_kv
       c_kv_sc + static_cast<size_t>(kv) * kKvGroups + d_half * 8, kLoadProps8);
 }
 
-ESIMD_INLINE void scatter_k_vnni_16(esimd::simd<sycl::half, 16> ka, esimd::simd<sycl::half, 16> kb,
-                                    const esimd::simd<uint32_t, 8>& p_offs, uint32_t blk_base) {
-  esimd::simd<uint32_t, 16> pairs;
-  pairs.select<8, 2>(0) = ka.bit_cast_view<uint32_t>();
-  pairs.select<8, 2>(1) = kb.bit_cast_view<uint32_t>();
-  esimd::slm_scatter<uint64_t, 8>(p_offs + blk_base, pairs.bit_cast_view<uint64_t>());
-}
+using ad::scatter_k_vnni_16;
 
 ESIMD_INLINE void scatter_k_vnni_64(esimd::simd<sycl::half, 64>& ka64,
                                     esimd::simd<sycl::half, 64>& kb64,
@@ -101,8 +97,8 @@ ESIMD_INLINE void scatter_k_vnni_64(esimd::simd<sycl::half, 64>& ka64,
                                     int step_base) {
 #pragma unroll
   for (int ds_s = 0; ds_s < 4; ++ds_s) {
-    scatter_k_vnni_16(ka64.select<16, 1>(ds_s * 16), kb64.select<16, 1>(ds_s * 16), p_offs,
-                      slm_off + static_cast<uint32_t>(step_base + ds_s) * 256u);
+    ad::scatter_k_vnni_16(ka64.select<16, 1>(ds_s * 16), kb64.select<16, 1>(ds_s * 16), p_offs,
+                          slm_off + static_cast<uint32_t>(step_base + ds_s) * 256u);
   }
 }
 
@@ -211,17 +207,8 @@ ESIMD_INLINE void mla_prefill_online_softmax(esimd::simd<float, kMQ * 8>& s0,
       sc.template select<8, 1>(8) = s1.template select<8, 1>(r * 8);
       esimd::simd_mask<kBN> invalid = (kv_glob + lanes16) > q_pos;
       if constexpr (kCheckSlab) invalid |= ((kv_loc + lanes16) >= wg_eff_slab);
-      sc.merge(-1e30f, invalid);
-
-      const float blk_max = esimd::hmax<float>(sc);
-      const float new_max = (blk_max > m_max[r]) ? blk_max : m_max[r];
-      const float exp_old = (l_sum[r] > 0.0f) ? esimd::exp(m_max[r] - new_max) : 0.0f;
-      esimd::simd<float, kBN> p = esimd::exp(sc - new_max);
-      p.merge(0.0f, invalid);
-#pragma unroll
-      for (int db = 0; db < 16; ++db) o_tile[db].template select<8, 1>(r * 8) *= exp_old;
-      l_sum[r] = l_sum[r] * exp_old + esimd::reduce<float>(p, std::plus<>{});
-      m_max[r] = new_max;
+      const esimd::simd<float, kBN> p =
+          ad::prefill_online_softmax_row<kBN, kMQ, 16>(sc, invalid, r, m_max, l_sum, o_tile);
       p_h.template select<16, 1>(r * 16) = esimd::simd<sycl::half, 16>(p);
     }
   }

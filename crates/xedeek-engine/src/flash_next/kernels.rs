@@ -363,12 +363,11 @@ pub fn qsa_indexer_score_topk_batched<S: ComputeSink + ?Sized>(
         m > 0 && out_stride >= params.budget && lb > 0 && score_stride >= lb,
         "qsa_indexer_score_topk_batched invalid params"
     );
-    let (l, g) = chunk_grid(lb, 16, m);
     dispatch_kernel!(
-        catalog, sink, hot: HotKernel::QsaIndexerScoreTopkBatchedStage1, 2d(l, g),
-        [opt: pos_start_dev, i32: pos_start_imm, i32: params.compress, ptr: q_idx, opt: k_idx_causal,
-         ptr: k_idx, ptr: scores_scratch, i32: score_stride, opt: head_weights,
-         f32: params.scale, bool: params.use_relu]
+        catalog, sink, hot: HotKernel::QsaIndexerScoreTopkBatchedStage1, 1d(16, (lb + 15) / 16),
+        [opt: pos_start_dev, i32: pos_start_imm, i32: m, i32: params.compress, ptr: q_idx,
+         opt: k_idx_causal, ptr: k_idx, ptr: scores_scratch, i32: score_stride,
+         opt: head_weights, f32: params.scale, bool: params.use_relu]
     )?;
     dispatch_kernel!(
         catalog, sink, hot: HotKernel::QsaIndexerScoreTopkBatchedStage2, 1d(32, m),

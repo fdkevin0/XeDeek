@@ -7,6 +7,7 @@
 
 #include "kernels/esimd_abi_types.hpp"
 #include "kernels/esimd_lsc_props.hpp"
+#include "kernels/esimd_moe_common.hpp"
 
 namespace xedeek::kernels::fp4 {
 
@@ -106,17 +107,50 @@ ESIMD_INLINE void slm_stage_a_8x64(const sycl::half* src_mat, int32_t row_id, in
                                          a32.select<16, 1>(16));
 }
 
+template <typename Derived, size_t kScalesPerKbVal, bool kHasBiasVal, bool kHasGlobalScalesVal>
+struct Fp4MoeTraitBase {
+  using ScaleT = uint8_t;
+  static constexpr int kGroup = 64;
+  static constexpr size_t kU32PerBlk = 128u;
+  static constexpr size_t kScalesPerBlk = kScalesPerKbVal;
+  static constexpr size_t kScalesPerKb = kScalesPerKbVal;
+  static constexpr bool kHasBias = kHasBiasVal;
+  static constexpr bool kHasGlobalScales = kHasGlobalScalesVal;
+  static constexpr bool kUseStoreProps = true;
+
+  ESIMD_INLINE static esimd::simd<float, 16> kgroup_dot16(const sycl::half* x_ptr,
+                                                          const uint32_t* w_ptr,
+                                                          const uint8_t* s_ptr) {
+    auto x_h = esimd::block_load<sycl::half, 64>(x_ptr, kActProps);
+    return Derived::kblk64_dot16_uncached(w_ptr, s_ptr, x_h);
+  }
+
+  ESIMD_INLINE static void kgroup_dot16_pair(const sycl::half* x_ptr, const uint32_t* gw_ptr,
+                                             const uint32_t* uw_ptr, const uint8_t* gs_ptr,
+                                             const uint8_t* us_ptr,
+                                             esimd::simd<float, 16>& gate_acc,
+                                             esimd::simd<float, 16>& up_acc) {
+    auto x_h = esimd::block_load<sycl::half, 64>(x_ptr, kActProps);
+    gate_acc += Derived::kblk64_dot16_uncached(gw_ptr, gs_ptr, x_h);
+    up_acc += Derived::kblk64_dot16_uncached(uw_ptr, us_ptr, x_h);
+  }
+
+  template <bool SOFTCAP>
+  ESIMD_INLINE static esimd::simd<sycl::half, 16> eval_act(esimd::simd<float, 16> g,
+                                                           esimd::simd<float, 16> u, float p0,
+                                                           float p1) {
+    return esimd::simd<sycl::half, 16>(Derived::template swiglu<SOFTCAP>(g, u, p0, p1));
+  }
+};
+
 template <int kStrides>
 ESIMD_INLINE bool slm_reduce_tile16(int lid, int group_base_tid, int lane_in_group,
                                     esimd::simd<float, 16>& val) {
   esimd::slm_block_store<float, 16>(static_cast<uint32_t>(lid) * 64u, val);
   esimd::barrier();
   if (lane_in_group != 0) return false;
-  const uint32_t base_off = static_cast<uint32_t>(group_base_tid) * 64u;
-#pragma unroll
-  for (int t = 1; t < kStrides; ++t) {
-    val += esimd::slm_block_load<float, 16>(base_off + static_cast<uint32_t>(t) * 64u);
-  }
+  val = moe_detail::slm_reduce_splitk_vec16<kStrides>(static_cast<uint32_t>(group_base_tid) * 64u,
+                                                      64u);
   return true;
 }
 
@@ -201,16 +235,12 @@ ESIMD_INLINE void moe_fp4_grouped_xmx_body(
     }
     if (valid_nt) {
       for (int r = 0; r < valid_m; ++r) {
-        esimd::simd<float, kTileN> v0;
-        v0.select<8, 1>(0) = c0_0.select<8, 1>(r * 8);
-        v0.select<8, 1>(8) = c0_1.select<8, 1>(r * 8);
+        esimd::simd<float, kTileN> v0 = moe_detail::join_dpas_row16(c0_0, c0_1, r);
         if constexpr (Trait::kHasBias) v0 += bias0;
         const int32_t pid = g_pairs[tok_base + r];
         esimd::simd<float, kTileN> out_v;
         if constexpr (kIsGateUp) {
-          esimd::simd<float, kTileN> v1;
-          v1.select<8, 1>(0) = c1_0.select<8, 1>(r * 8);
-          v1.select<8, 1>(8) = c1_1.select<8, 1>(r * 8);
+          esimd::simd<float, kTileN> v1 = moe_detail::join_dpas_row16(c1_0, c1_1, r);
           if constexpr (Trait::kHasBias) v1 += bias1;
           if constexpr (Trait::kHasGlobalScales) {
             v0 *= s2_0;
@@ -226,145 +256,6 @@ ESIMD_INLINE void moe_fp4_grouped_xmx_body(
       }
     }
   }
-}
-
-template <typename Trait, int SPLIT_K, int kWgTiles, bool kSoftcap>
-ESIMD_INLINE void moe_fp4_gate_up_swiglu_body(sycl::nd_item<1> item, int total_tiles, int num_tiles,
-                                              int num_k_blocks, const int32_t* active_expert_ids,
-                                              const uint32_t* experts_qw, size_t expert_qw_stride,
-                                              const uint8_t* experts_sc, size_t expert_sc_stride,
-                                              const float* experts_global_scales,
-                                              const sycl::half* experts_bias,
-                                              size_t expert_bias_stride, const sycl::half* x,
-                                              int inter, float p0, float p1, sycl::half* out_mid) {
-  constexpr int kTileN = 16, kBlock = 64, kLocal = kWgTiles * SPLIT_K;
-  if constexpr (SPLIT_K > 1) {
-    esimd::slm_init<static_cast<uint32_t>(kLocal * 2 * kTileN * sizeof(float))>();
-  }
-  const int wg_id = static_cast<int>(item.get_group(0));
-  const int lid = static_cast<int>(item.get_local_id(0));
-  const int local_t = lid / SPLIT_K, s = lid % SPLIT_K;
-  const int tile_idx = wg_id * kWgTiles + local_t;
-  const bool valid_tile = (tile_idx < total_tiles);
-  const int expert_idx = valid_tile ? (tile_idx / num_tiles) : 0;
-  const int nt = valid_tile ? (tile_idx % num_tiles) : 0;
-  const int32_t slot = valid_tile ? active_expert_ids[expert_idx] : -1;
-  const int kb_begin = (s * num_k_blocks) / SPLIT_K;
-  const int kb_end = ((s + 1) * num_k_blocks) / SPLIT_K;
-
-  esimd::simd<float, kTileN> gate_acc = 0.0f, up_acc = 0.0f;
-  if (valid_tile && slot >= 0 && kb_begin < kb_end) {
-    const uint32_t* slot_qw = experts_qw + static_cast<size_t>(slot) * expert_qw_stride;
-    const uint8_t* slot_sc = experts_sc + static_cast<size_t>(slot) * expert_sc_stride;
-    const size_t gate_w_base = static_cast<size_t>(2 * nt) * num_k_blocks * 128u;
-    const size_t up_w_base = static_cast<size_t>(2 * nt + 1) * num_k_blocks * 128u;
-    const size_t gate_s_base = static_cast<size_t>(2 * nt) * num_k_blocks * Trait::kScalesPerKb;
-    const size_t up_s_base = static_cast<size_t>(2 * nt + 1) * num_k_blocks * Trait::kScalesPerKb;
-    for (int kb = kb_begin; kb < kb_end; ++kb) {
-      auto x_h = esimd::block_load<sycl::half, 64>(x + static_cast<size_t>(kb) * kBlock, kActProps);
-      gate_acc += Trait::kblk64_dot16_uncached(
-          slot_qw + gate_w_base + static_cast<size_t>(kb) * 128u,
-          slot_sc + gate_s_base + static_cast<size_t>(kb) * Trait::kScalesPerKb, x_h);
-      up_acc += Trait::kblk64_dot16_uncached(
-          slot_qw + up_w_base + static_cast<size_t>(kb) * 128u,
-          slot_sc + up_s_base + static_cast<size_t>(kb) * Trait::kScalesPerKb, x_h);
-    }
-  }
-  if constexpr (SPLIT_K > 1) {
-    const uint32_t my_off = static_cast<uint32_t>(lid) * 128u;
-    esimd::slm_block_store<float, kTileN>(my_off, gate_acc);
-    esimd::slm_block_store<float, kTileN>(my_off + 64u, up_acc);
-    esimd::barrier();
-    if (s != 0) return;
-    const uint32_t base_off = static_cast<uint32_t>(local_t * SPLIT_K) * 128u;
-#pragma unroll
-    for (int k_s = 1; k_s < SPLIT_K; ++k_s) {
-      gate_acc +=
-          esimd::slm_block_load<float, kTileN>(base_off + static_cast<uint32_t>(k_s) * 128u);
-      up_acc +=
-          esimd::slm_block_load<float, kTileN>(base_off + static_cast<uint32_t>(k_s) * 128u + 64u);
-    }
-  }
-  if (valid_tile && slot >= 0) {
-    if constexpr (Trait::kHasBias) {
-      if (experts_bias != nullptr) {
-        const sycl::half* eb = experts_bias + static_cast<size_t>(slot) * expert_bias_stride;
-        gate_acc += esimd::simd<float, kTileN>(esimd::block_load<sycl::half, kTileN>(
-            eb + static_cast<size_t>(2 * nt) * kTileN, kActProps));
-        up_acc += esimd::simd<float, kTileN>(esimd::block_load<sycl::half, kTileN>(
-            eb + static_cast<size_t>(2 * nt + 1) * kTileN, kActProps));
-      }
-    }
-    if constexpr (Trait::kHasGlobalScales) {
-      gate_acc *= experts_global_scales[static_cast<size_t>(slot) * 2u + 0u];
-      up_acc *= experts_global_scales[static_cast<size_t>(slot) * 2u + 1u];
-    }
-    const auto act = Trait::template swiglu<kSoftcap>(gate_acc, up_acc, p0, p1);
-    esimd::block_store<sycl::half, kTileN>(
-        out_mid + static_cast<size_t>(expert_idx) * inter + nt * kTileN,
-        esimd::simd<sycl::half, kTileN>(act), kStoreProps);
-  }
-}
-
-template <typename Trait, int SPLIT_K, int kExpertThreads, int kWgTiles>
-ESIMD_INLINE bool moe_fp4_down_compute_reduce(
-    sycl::nd_item<1> item, int num_k_blocks, int num_n_tiles, int num_active,
-    const int32_t* active_expert_ids, const float* active_expert_weights,
-    const float* experts_global_scales, const sycl::half* experts_bias, int hidden,
-    const sycl::half* x_mid, int inter, const uint32_t* experts_qw, size_t expert_qw_stride,
-    const uint8_t* experts_sc, size_t expert_sc_stride, int& nt_out,
-    esimd::simd<float, 16>& sum_out) {
-  constexpr int kTileN = 16, kBlock = 64;
-  constexpr int kThreadsPerTile = kExpertThreads * SPLIT_K;
-  constexpr int kLocal = kWgTiles * kThreadsPerTile;
-  esimd::slm_init<static_cast<uint32_t>(kLocal * kTileN * sizeof(float))>();
-
-  const int wg_id = static_cast<int>(item.get_group(0));
-  const int lid = static_cast<int>(item.get_local_id(0));
-  const int local_nt = lid / kThreadsPerTile, rem = lid % kThreadsPerTile;
-  const int e_lane = rem / SPLIT_K, s = rem % SPLIT_K;
-  const int nt = wg_id * kWgTiles + local_nt;
-  nt_out = nt;
-
-  const int kb_begin = (s * num_k_blocks) / SPLIT_K;
-  const int kb_end = ((s + 1) * num_k_blocks) / SPLIT_K;
-  esimd::simd<float, kTileN> accum = 0.0f;
-  if (nt < num_n_tiles && kb_begin < kb_end) {
-    const size_t tile_w_base = static_cast<size_t>(nt) * num_k_blocks * 128u;
-    const size_t tile_s_base = static_cast<size_t>(nt) * num_k_blocks * Trait::kScalesPerKb;
-    for (int a = e_lane; a < num_active; a += kExpertThreads) {
-      const int32_t slot = active_expert_ids[a];
-      if (slot < 0) continue;
-      const float eff_wt =
-          Trait::kHasGlobalScales
-              ? (active_expert_weights[a] * experts_global_scales[static_cast<size_t>(slot)])
-              : active_expert_weights[a];
-      const sycl::half* xm_a = x_mid + static_cast<size_t>(a) * inter;
-      const uint32_t* slot_qw = experts_qw + static_cast<size_t>(slot) * expert_qw_stride;
-      const uint8_t* slot_sc = experts_sc + static_cast<size_t>(slot) * expert_sc_stride;
-      esimd::simd<float, kTileN> e_acc = 0.0f;
-      for (int kb = kb_begin; kb < kb_end; ++kb) {
-        auto x_h =
-            esimd::block_load<sycl::half, 64>(xm_a + static_cast<size_t>(kb) * kBlock, kActProps);
-        e_acc += Trait::kblk64_dot16_uncached(
-            slot_qw + tile_w_base + static_cast<size_t>(kb) * 128u,
-            slot_sc + tile_s_base + static_cast<size_t>(kb) * Trait::kScalesPerKb, x_h);
-      }
-      if constexpr (Trait::kHasBias) {
-        if (s == 0 && experts_bias != nullptr) {
-          e_acc += esimd::simd<float, kTileN>(esimd::block_load<sycl::half, kTileN>(
-              experts_bias + static_cast<size_t>(slot) * hidden + nt * kTileN, kActProps));
-        }
-      }
-      accum += e_acc * eff_wt;
-    }
-  }
-  if (!slm_reduce_tile16<kThreadsPerTile>(lid, local_nt * kThreadsPerTile, rem, accum)) {
-    return false;
-  }
-  if (nt >= num_n_tiles) return false;
-  sum_out = accum;
-  return true;
 }
 
 }  // namespace xedeek::kernels::fp4

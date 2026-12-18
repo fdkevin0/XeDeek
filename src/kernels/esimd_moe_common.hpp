@@ -201,6 +201,18 @@ XEDEEK_ESIMD_INLINE void scale_accum_ntok(esimd::simd<float, BN * 16>& out,
   }
 }
 
+template <int SPLIT_K, int kWgTiles>
+XEDEEK_ESIMD_INLINE void splitk_tile_bounds(sycl::nd_item<1> item, int num_k_groups, int& lid,
+                                            int& local_nt, int& s, int& nt, int& kg_begin,
+                                            int& kg_end) {
+  lid = static_cast<int>(item.get_local_id(0));
+  local_nt = lid / SPLIT_K;
+  s = lid % SPLIT_K;
+  nt = static_cast<int>(item.get_group(0)) * kWgTiles + local_nt;
+  kg_begin = (s * num_k_groups) / SPLIT_K;
+  kg_end = ((s + 1) * num_k_groups) / SPLIT_K;
+}
+
 template <int SPLIT_K>
 XEDEEK_ESIMD_INLINE esimd::simd<float, 16> slm_reduce_splitk_vec16(uint32_t base_off,
                                                                    uint32_t stride_bytes) {
@@ -568,11 +580,23 @@ XEDEEK_ESIMD_INLINE esimd::simd<float, BN * 16> gather_xf16_ntok(
 // ---------------------------------------------------------------------------
 
 struct W4A16MoeTrait {
+  using ScaleT = sycl::half;
   static constexpr int kTileN = W4A16G128Spec::kTileN;
   static constexpr int kGroup = W4A16G128Spec::kGroupSize;
   static constexpr size_t kU32PerBlk = 256u;
+  static constexpr size_t kScalesPerBlk = 16u;
   static constexpr int kBk32ChunksPerGroup = 4;
   static constexpr bool kHasGroupedGateUpBundleFuse = true;
+  static constexpr bool kHasBias = false;
+  static constexpr bool kHasGlobalScales = false;
+  static constexpr bool kUseStoreProps = false;
+
+  template <bool SOFTCAP>
+  static XEDEEK_ESIMD_INLINE esimd::simd<sycl::half, 16> eval_act(esimd::simd<float, 16> g,
+                                                                  esimd::simd<float, 16> u,
+                                                                  float p0, float p1) {
+    return eval_swiglu16<SOFTCAP>(g, u, p0, p1);
+  }
 
   [[nodiscard]] static constexpr size_t qweight_u32_count(int n, int k) noexcept {
     return W4A16G128Spec::qweight_u32_count(n, k);
@@ -749,11 +773,23 @@ struct W4A16MoeTrait {
 };
 
 struct W3A16MoeTrait {
+  using ScaleT = sycl::half;
   static constexpr int kTileN = W3A16G64Spec::kTileN;
   static constexpr int kGroup = W3A16G64Spec::kGroupSize;
   static constexpr size_t kU32PerBlk = W3A16G64Spec::kU32PerTileGroup;
+  static constexpr size_t kScalesPerBlk = 16u;
   static constexpr int kBk32ChunksPerGroup = 2;
   static constexpr bool kHasGroupedGateUpBundleFuse = false;
+  static constexpr bool kHasBias = false;
+  static constexpr bool kHasGlobalScales = false;
+  static constexpr bool kUseStoreProps = false;
+
+  template <bool SOFTCAP>
+  static XEDEEK_ESIMD_INLINE esimd::simd<sycl::half, 16> eval_act(esimd::simd<float, 16> g,
+                                                                  esimd::simd<float, 16> u,
+                                                                  float p0, float p1) {
+    return eval_swiglu16<SOFTCAP>(g, u, p0, p1);
+  }
 
   [[nodiscard]] static constexpr size_t qweight_u32_count(int n, int k) noexcept {
     return W3A16G64Spec::qweights_u32_count(n, k);
@@ -1121,84 +1157,130 @@ XEDEEK_ESIMD_INLINE void slm_reduce_pair_swiglu_m1(int lid, int local_t, int s, 
 }
 
 // ---------------------------------------------------------------------------
-// Unified MoE Device Kernel Bodies (shared across W4A16 & W3A16)
+// Unified MoE Device Kernel Bodies (shared across W4A16, W3A16, NVFP4, MXFP4)
 // ---------------------------------------------------------------------------
 
-template <typename Trait, int SPLIT_K, bool SOFTCAP>
+template <typename Trait, int SPLIT_K, bool SOFTCAP,
+          int kWgTiles = (SPLIT_K <= 2) ? (32 / SPLIT_K) : (16 / SPLIT_K)>
 XEDEEK_ESIMD_INLINE void moe_gate_up_swiglu_kernel(
     sycl::nd_item<1> item, int num_tiles, int total_tiles, const int32_t* active_expert_ids,
     int num_k_groups, const uint32_t* experts_qw, size_t expert_qw_stride,
-    const sycl::half* experts_sc, size_t expert_sc_stride, const sycl::half* x, float gate_cap,
-    float up_cap, sycl::half* out_mid, int inter) {
+    const typename Trait::ScaleT* experts_sc, size_t expert_sc_stride, const sycl::half* x,
+    float p0, float p1, sycl::half* out_mid, int inter,
+    const float* experts_global_scales = nullptr, const sycl::half* experts_bias = nullptr,
+    size_t expert_bias_stride = 0u) {
   constexpr int kGroup = Trait::kGroup;
   constexpr size_t kU32PerBlk = Trait::kU32PerBlk;
-  constexpr int kWgTiles = (SPLIT_K <= 2) ? (32 / SPLIT_K) : (16 / SPLIT_K);
+  constexpr size_t kScalesPerBlk = Trait::kScalesPerBlk;
   constexpr int kLocal = kWgTiles * SPLIT_K;
-  constexpr uint32_t kSlmBytes =
-      (SPLIT_K > 1) ? static_cast<uint32_t>(kLocal * 2 * 16 * sizeof(float)) : 0u;
-  if constexpr (SPLIT_K > 1) esimd::slm_init<kSlmBytes>();
+  constexpr uint32_t kPairBytes = 2u * 16u * sizeof(float);
+  if constexpr (SPLIT_K > 1) esimd::slm_init<static_cast<uint32_t>(kLocal) * kPairBytes>();
 
-  const int wg_id = static_cast<int>(item.get_group(0));
-  const int lid = static_cast<int>(item.get_local_id(0));
-  const int local_t = lid / SPLIT_K;
-  const int s = lid % SPLIT_K;
-  const int linear_tile = wg_id * kWgTiles + local_t;
-  const int expert_idx = linear_tile / num_tiles;
-  const int nt = linear_tile - expert_idx * num_tiles;
+  int lid = 0, local_t = 0, s = 0, linear_tile = 0, kg_begin = 0, kg_end = 0;
+  splitk_tile_bounds<SPLIT_K, kWgTiles>(item, num_k_groups, lid, local_t, s, linear_tile, kg_begin,
+                                        kg_end);
   const bool valid_tile = (linear_tile < total_tiles);
+  const int expert_idx = valid_tile ? (linear_tile / num_tiles) : 0;
+  const int nt = valid_tile ? (linear_tile - expert_idx * num_tiles) : 0;
   const int32_t slot = valid_tile ? active_expert_ids[expert_idx] : -1;
-  const int kg_begin = (s * num_k_groups) / SPLIT_K;
-  const int kg_end = ((s + 1) * num_k_groups) / SPLIT_K;
 
   esimd::simd<float, 16> gate_acc = 0.0f, up_acc = 0.0f;
-  if (slot >= 0 && kg_begin < kg_end) {
+  if (valid_tile && slot >= 0 && kg_begin < kg_end) {
     const uint32_t* slot_qw = experts_qw + static_cast<size_t>(slot) * expert_qw_stride;
-    const sycl::half* slot_sc = experts_sc + static_cast<size_t>(slot) * expert_sc_stride;
+    const typename Trait::ScaleT* slot_sc =
+        experts_sc + static_cast<size_t>(slot) * expert_sc_stride;
     const size_t gate_w_base = static_cast<size_t>(2 * nt) * num_k_groups * kU32PerBlk;
     const size_t up_w_base = static_cast<size_t>(2 * nt + 1) * num_k_groups * kU32PerBlk;
-    const size_t gate_s_base = static_cast<size_t>(2 * nt) * num_k_groups * 16u;
-    const size_t up_s_base = static_cast<size_t>(2 * nt + 1) * num_k_groups * 16u;
+    const size_t gate_s_base = static_cast<size_t>(2 * nt) * num_k_groups * kScalesPerBlk;
+    const size_t up_s_base = static_cast<size_t>(2 * nt + 1) * num_k_groups * kScalesPerBlk;
     for (int kg = kg_begin; kg < kg_end; ++kg) {
       Trait::kgroup_dot16_pair(x + static_cast<size_t>(kg) * kGroup,
                                slot_qw + gate_w_base + static_cast<size_t>(kg) * kU32PerBlk,
                                slot_qw + up_w_base + static_cast<size_t>(kg) * kU32PerBlk,
-                               slot_sc + gate_s_base + static_cast<size_t>(kg) * 16u,
-                               slot_sc + up_s_base + static_cast<size_t>(kg) * 16u, gate_acc,
-                               up_acc);
+                               slot_sc + gate_s_base + static_cast<size_t>(kg) * kScalesPerBlk,
+                               slot_sc + up_s_base + static_cast<size_t>(kg) * kScalesPerBlk,
+                               gate_acc, up_acc);
     }
   }
-  slm_reduce_pair_swiglu_m1<SPLIT_K, SOFTCAP>(
-      lid, local_t, s, valid_tile && slot >= 0, gate_acc, up_acc, gate_cap, up_cap,
-      out_mid + static_cast<size_t>(expert_idx) * inter + nt * 16);
+  if constexpr (SPLIT_K > 1) {
+    const uint32_t my_off = static_cast<uint32_t>(lid) * kPairBytes;
+    esimd::slm_block_store<float, 16>(my_off, gate_acc);
+    esimd::slm_block_store<float, 16>(my_off + 64u, up_acc);
+    esimd::barrier();
+    if (s != 0) return;
+    const uint32_t base_off = static_cast<uint32_t>(local_t * SPLIT_K) * kPairBytes;
+#pragma unroll
+    for (int ks = 1; ks < SPLIT_K; ++ks) {
+      const uint32_t off = base_off + static_cast<uint32_t>(ks) * kPairBytes;
+      gate_acc += esimd::slm_block_load<float, 16>(off);
+      up_acc += esimd::slm_block_load<float, 16>(off + 64u);
+    }
+  }
+  if (valid_tile && slot >= 0) {
+    if constexpr (Trait::kHasBias) {
+      if (experts_bias != nullptr) {
+        const sycl::half* eb = experts_bias + static_cast<size_t>(slot) * expert_bias_stride;
+        gate_acc += esimd::simd<float, 16>(
+            esimd::block_load<sycl::half, 16>(eb + static_cast<size_t>(2 * nt) * 16u, kActProps));
+        up_acc += esimd::simd<float, 16>(esimd::block_load<sycl::half, 16>(
+            eb + static_cast<size_t>(2 * nt + 1) * 16u, kActProps));
+      }
+    }
+    if constexpr (Trait::kHasGlobalScales) {
+      gate_acc *= experts_global_scales[static_cast<size_t>(slot) * 2u + 0u];
+      up_acc *= experts_global_scales[static_cast<size_t>(slot) * 2u + 1u];
+    }
+    const auto act = Trait::template eval_act<SOFTCAP>(gate_acc, up_acc, p0, p1);
+    sycl::half* dst = out_mid + static_cast<size_t>(expert_idx) * inter + nt * 16;
+    if constexpr (Trait::kUseStoreProps) {
+      esimd::block_store<sycl::half, 16>(dst, act, kStoreProps);
+    } else {
+      esimd::block_store<sycl::half, 16>(dst, act);
+    }
+  }
 }
 
-template <typename Trait, int SPLIT_K>
+template <typename Trait, int SPLIT_K, int kExpertThreads = 8>
 XEDEEK_ESIMD_INLINE esimd::simd<float, 16> moe_down_m1_accum_loop(
     int nt, int e_tid, int s, int num_k_groups, int num_n_tiles, int num_active,
     const int32_t* active_expert_ids, const float* active_expert_weights, const sycl::half* x_mid,
-    int inter, const uint32_t* experts_qw, size_t expert_qw_stride, const sycl::half* experts_sc,
-    size_t expert_sc_stride) {
+    int inter, const uint32_t* experts_qw, size_t expert_qw_stride,
+    const typename Trait::ScaleT* experts_sc, size_t expert_sc_stride,
+    const float* experts_global_scales = nullptr, const sycl::half* experts_bias = nullptr,
+    int hidden = 0) {
   constexpr int kGroup = Trait::kGroup;
   constexpr size_t kU32PerBlk = Trait::kU32PerBlk;
+  constexpr size_t kScalesPerBlk = Trait::kScalesPerBlk;
   const int kg_begin = (s * num_k_groups) / SPLIT_K;
   const int kg_end = ((s + 1) * num_k_groups) / SPLIT_K;
 
   esimd::simd<float, 16> weighted_acc = 0.0f;
   if (nt < num_n_tiles && kg_begin < kg_end) {
     const size_t tile_w_base = static_cast<size_t>(nt) * num_k_groups * kU32PerBlk;
-    const size_t tile_s_base = static_cast<size_t>(nt) * num_k_groups * 16u;
-    for (int e = e_tid; e < num_active; e += 8) {
+    const size_t tile_s_base = static_cast<size_t>(nt) * num_k_groups * kScalesPerBlk;
+    for (int e = e_tid; e < num_active; e += kExpertThreads) {
       const int32_t slot = active_expert_ids[e];
       if (slot < 0) continue;
-      const float rw = active_expert_weights[e];
+      const float rw =
+          Trait::kHasGlobalScales
+              ? (active_expert_weights[e] * experts_global_scales[static_cast<size_t>(slot)])
+              : active_expert_weights[e];
       const sycl::half* x_e = x_mid + static_cast<size_t>(e) * inter;
       const uint32_t* slot_qw = experts_qw + static_cast<size_t>(slot) * expert_qw_stride;
-      const sycl::half* slot_sc = experts_sc + static_cast<size_t>(slot) * expert_sc_stride;
+      const typename Trait::ScaleT* slot_sc =
+          experts_sc + static_cast<size_t>(slot) * expert_sc_stride;
       esimd::simd<float, 16> exp_acc = 0.0f;
       for (int kg = kg_begin; kg < kg_end; ++kg) {
-        exp_acc += Trait::kgroup_dot16(x_e + static_cast<size_t>(kg) * kGroup,
-                                       slot_qw + tile_w_base + static_cast<size_t>(kg) * kU32PerBlk,
-                                       slot_sc + tile_s_base + static_cast<size_t>(kg) * 16u);
+        exp_acc +=
+            Trait::kgroup_dot16(x_e + static_cast<size_t>(kg) * kGroup,
+                                slot_qw + tile_w_base + static_cast<size_t>(kg) * kU32PerBlk,
+                                slot_sc + tile_s_base + static_cast<size_t>(kg) * kScalesPerBlk);
+      }
+      if constexpr (Trait::kHasBias) {
+        if (s == 0 && experts_bias != nullptr) {
+          exp_acc += esimd::simd<float, 16>(esimd::block_load<sycl::half, 16>(
+              experts_bias + static_cast<size_t>(slot) * hidden + nt * 16, kActProps));
+        }
       }
       weighted_acc += exp_acc * rw;
     }
@@ -1206,14 +1288,16 @@ XEDEEK_ESIMD_INLINE esimd::simd<float, 16> moe_down_m1_accum_loop(
   return weighted_acc;
 }
 
-template <typename Trait, int SPLIT_K>
-XEDEEK_ESIMD_INLINE void moe_down_accum_kernel(
+template <typename Trait, int SPLIT_K, int kExpertThreads = 8,
+          int kWgTiles = (SPLIT_K == 1) ? 2 : 1>
+XEDEEK_ESIMD_INLINE bool moe_down_compute_reduce(
     sycl::nd_item<1> item, int num_k_groups, int num_n_tiles, int num_active,
     const int32_t* active_expert_ids, const float* active_expert_weights, const sycl::half* x_mid,
-    int inter, const uint32_t* experts_qw, size_t expert_qw_stride, const sycl::half* experts_sc,
-    size_t expert_sc_stride, const sycl::half* residual_add, sycl::half* y) {
-  constexpr int kThreadsPerTile = 8 * SPLIT_K;
-  constexpr int kWgTiles = (SPLIT_K == 1) ? 2 : 1;
+    int inter, const uint32_t* experts_qw, size_t expert_qw_stride,
+    const typename Trait::ScaleT* experts_sc, size_t expert_sc_stride, int& nt_out,
+    esimd::simd<float, 16>& sum_out, const float* experts_global_scales = nullptr,
+    const sycl::half* experts_bias = nullptr, int hidden = 0) {
+  constexpr int kThreadsPerTile = kExpertThreads * SPLIT_K;
   constexpr int kLocal = kWgTiles * kThreadsPerTile;
   esimd::slm_init<static_cast<uint32_t>(kLocal) * 64u>();
 
@@ -1224,24 +1308,51 @@ XEDEEK_ESIMD_INLINE void moe_down_accum_kernel(
   const int e_tid = rem / SPLIT_K;
   const int s = rem - e_tid * SPLIT_K;
   const int nt = wg_id * kWgTiles + local_nt;
+  nt_out = nt;
 
-  const esimd::simd<float, 16> weighted_acc = moe_down_m1_accum_loop<Trait, SPLIT_K>(
-      nt, e_tid, s, num_k_groups, num_n_tiles, num_active, active_expert_ids, active_expert_weights,
-      x_mid, inter, experts_qw, expert_qw_stride, experts_sc, expert_sc_stride);
+  const esimd::simd<float, 16> weighted_acc =
+      moe_down_m1_accum_loop<Trait, SPLIT_K, kExpertThreads>(
+          nt, e_tid, s, num_k_groups, num_n_tiles, num_active, active_expert_ids,
+          active_expert_weights, x_mid, inter, experts_qw, expert_qw_stride, experts_sc,
+          expert_sc_stride, experts_global_scales, experts_bias, hidden);
 
   esimd::slm_block_store<float, 16>(static_cast<uint32_t>(lid) * 64u, weighted_acc);
   esimd::barrier();
-  if (rem == 0 && nt < num_n_tiles) {
-    const uint32_t base_off = static_cast<uint32_t>(local_nt * kThreadsPerTile) * 64u;
-    esimd::simd<float, 16> sum = weighted_acc;
+  if (rem != 0 || nt >= num_n_tiles) return false;
+  const uint32_t base_off = static_cast<uint32_t>(local_nt * kThreadsPerTile) * 64u;
+  esimd::simd<float, 16> sum = weighted_acc;
 #pragma unroll
-    for (int t = 1; t < kThreadsPerTile; ++t) {
-      sum += esimd::slm_block_load<float, 16>(base_off + static_cast<uint32_t>(t) * 64u);
-    }
-    if (residual_add != nullptr) {
-      sum += esimd::simd<float, 16>(
-          esimd::block_load<sycl::half, 16>(residual_add + nt * 16, kActProps));
-    }
+  for (int t = 1; t < kThreadsPerTile; ++t) {
+    sum += esimd::slm_block_load<float, 16>(base_off + static_cast<uint32_t>(t) * 64u);
+  }
+  sum_out = sum;
+  return true;
+}
+
+template <typename Trait, int SPLIT_K, int kExpertThreads = 8,
+          int kWgTiles = (SPLIT_K == 1) ? 2 : 1>
+XEDEEK_ESIMD_INLINE void moe_down_accum_kernel(
+    sycl::nd_item<1> item, int num_k_groups, int num_n_tiles, int num_active,
+    const int32_t* active_expert_ids, const float* active_expert_weights, const sycl::half* x_mid,
+    int inter, const uint32_t* experts_qw, size_t expert_qw_stride,
+    const typename Trait::ScaleT* experts_sc, size_t expert_sc_stride,
+    const sycl::half* residual_add, sycl::half* y, const float* experts_global_scales = nullptr,
+    const sycl::half* experts_bias = nullptr, int hidden = 0) {
+  int nt = 0;
+  esimd::simd<float, 16> sum;
+  if (!moe_down_compute_reduce<Trait, SPLIT_K, kExpertThreads, kWgTiles>(
+          item, num_k_groups, num_n_tiles, num_active, active_expert_ids, active_expert_weights,
+          x_mid, inter, experts_qw, expert_qw_stride, experts_sc, expert_sc_stride, nt, sum,
+          experts_global_scales, experts_bias, hidden)) {
+    return;
+  }
+  if (residual_add != nullptr) {
+    sum += esimd::simd<float, 16>(
+        esimd::block_load<sycl::half, 16>(residual_add + nt * 16, kActProps));
+  }
+  if constexpr (Trait::kUseStoreProps) {
+    esimd::block_store<sycl::half, 16>(y + nt * 16, esimd::simd<sycl::half, 16>(sum), kStoreProps);
+  } else {
     esimd::block_store<sycl::half, 16>(y + nt * 16, esimd::simd<sycl::half, 16>(sum));
   }
 }
@@ -1523,9 +1634,8 @@ XEDEEK_ESIMD_INLINE void moe_gate_up_swiglu_grouped_kernel(
     const int32_t tok1 = (bn > 1) ? g_toks[base + 1] : tok0;
     const int32_t tok2 = (bn > 2) ? g_toks[base + 2] : tok0;
     const int32_t tok3 = (bn > 3) ? g_toks[base + 3] : tok0;
-    // Keep each `bn` specialization's accumulators and reduction/store inside the
-    // WG-uniform `dispatch_bn_1_4` branch so no 64-float `sg`/`su` PHI merges
-    // across `bn=1..4`. Merging them triggered an Intel IGC WAR clobber in PHI
+    // Reduce and store inside each WG-uniform `kBn` arm instead of merging into a shared
+    // 64-float `sg`/`su` PHI across `bn=1..4`: oneAPI 2026.2.1 IGC emits a WAR-clobbering
     // register copy (`r68 <- r78` before `r76 <- r68`) at the `BN=4, SPLIT_K=1` join,
     // overwriting `r=0` gate with up.
     dispatch_bn_1_4(bn, [&](auto bn_c) XEDEEK_ESIMD_LAMBDA {

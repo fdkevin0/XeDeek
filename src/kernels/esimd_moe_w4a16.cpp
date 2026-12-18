@@ -189,16 +189,12 @@ inline sycl::event launch_moe_w4a16_down_reduce_stage2_hc_inject_shared_dn_impl(
         if constexpr (SPLIT_K > 1) {
           esimd::slm_init<kSlmBytes>();
         }
-
-        const int wg_id = static_cast<int>(item.get_group(0));
-        const int lid = static_cast<int>(item.get_local_id(0));
-        const int local_nt = lid / SPLIT_K;
-        const int s = lid % SPLIT_K;
-        const int nt = wg_id * kWgTiles + local_nt;
-        const bool valid_tile = (nt < num_n_tiles);
-
-        const int kg_begin = (s * num_k_groups) / SPLIT_K;
-        const int kg_end = ((s + 1) * num_k_groups) / SPLIT_K;
+        // Capture num_n_tiles before num_k_groups to match L0 ABI.
+        const int nnt = num_n_tiles;
+        int lid = 0, local_nt = 0, s = 0, nt = 0, kg_begin = 0, kg_end = 0;
+        splitk_tile_bounds<SPLIT_K, kWgTiles>(item, num_k_groups, lid, local_nt, s, nt, kg_begin,
+                                              kg_end);
+        const bool valid_tile = (nt < nnt);
 
         esimd::simd<float, 4 * kTileN> sp = 0.0f;
         if (valid_tile && kg_begin < kg_end) {
