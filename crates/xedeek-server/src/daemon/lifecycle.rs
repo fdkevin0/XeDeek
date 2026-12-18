@@ -24,6 +24,9 @@ use crate::session::{ActivityTracker, DaemonServices, ModelSession, SessionConfi
 use crate::{read_unpoison, write_unpoison};
 
 const RUNNER_CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
+// Releasing a large model's host and GPU allocations can outlast the shutdown RPC.
+// Two bounded attempts still fit within the service's 30-second stop window.
+const RUNNER_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Closure returning freshly loaded `(DaemonConfig, ModelRegistry)` on `reload-config`.
 pub type ConfigLoader =
@@ -663,13 +666,15 @@ impl LifecycleActor {
         *write_unpoison(&self.shared.active_session) = None;
         self.shared.metrics.on_session_stopped();
         loop {
-            // The RPC only acknowledges the request. The supervisor owns the exit barrier.
-            let result = tokio::time::timeout(RUNNER_CONTROL_TIMEOUT, async {
-                if let Err(err) = live.control.shutdown(force).await {
+            let result = async {
+                let signal = live.control.shutdown(force);
+                if let Err(err) = tokio::time::timeout(RUNNER_CONTROL_TIMEOUT, signal).await? {
                     tracing::warn!(model = %live.model_id, error = %err, "runner shutdown returned error");
                 }
-                (&mut live.exit_rx).await
-            }).await;
+                // Only the supervisor can confirm that the old process has exited.
+                tokio::time::timeout(RUNNER_EXIT_TIMEOUT, &mut live.exit_rx).await
+            }
+            .await;
             match result {
                 Ok(Ok(_)) => return Ok(()),
                 Err(_) if !force => {

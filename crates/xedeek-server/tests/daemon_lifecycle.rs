@@ -90,7 +90,7 @@ async fn assert_transitioning_http(addr: SocketAddr, expected_state: &str) {
     assert_eq!(r.json()["error"]["code"], "model_transitioning");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn lifecycle_state_machine_switch_unload_and_cache_reset() {
     let tok = qwen_tokenizer();
     let (tx_a, rx_a) = oneshot::channel();
@@ -125,6 +125,12 @@ async fn lifecycle_state_machine_switch_unload_and_cache_reset() {
 
     let ((snap2, stages2), ()) = tokio::join!(load_ok(&daemon, "model-b"), async {
         ctrl_a.shutdown_entered.notified().await;
+        // A 95B runner can take over six seconds to exit after acknowledging shutdown.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(7), ctrl_a.shutdown_entered.notified())
+                .await
+                .is_err()
+        );
         assert_eq!(
             daemon.lifecycle_snapshot().state,
             DaemonStateKind::Unloading
