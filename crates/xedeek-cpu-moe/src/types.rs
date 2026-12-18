@@ -367,3 +367,66 @@ pub struct CpuExpertPrefillGroup<'a> {
     /// Routing weights aligned with `token_indices`.
     pub route_weights: &'a [f32],
 }
+
+/// Non-owning borrowed view of one `MXFP4_G32` non-gated (`w1` + `w2`) expert in host RAM.
+#[derive(Debug, Clone, Copy)]
+pub struct Mxfp4Relu2ExpertView<'a> {
+    /// Tiled `w1` (`[inter, latent]`) `MXFP4_G32` words.
+    pub w1_qw: &'a [u32],
+    /// Tiled `w1` (`[inter, latent / 32]`) `UE8M0` scales.
+    pub w1_sc: &'a [u8],
+    /// Tiled `w2` (`[latent, inter]`) `MXFP4_G32` words.
+    pub w2_qw: &'a [u32],
+    /// Tiled `w2` (`[latent, inter / 32]`) `UE8M0` scales.
+    pub w2_sc: &'a [u8],
+}
+
+impl Mxfp4Relu2ExpertView<'_> {
+    /// Validates that all four slices match canonical `Mxfp4G32Spec` lengths for `(latent, inter)`.
+    pub fn validate(&self, latent: usize, inter: usize) -> Result<(), CpuMoeError> {
+        use xedeek_core::quant::mxfp4::Mxfp4G32Spec;
+        let checks = [
+            (
+                "w1_qw",
+                Mxfp4G32Spec::qweight_u32_count(inter, latent),
+                self.w1_qw.len(),
+            ),
+            (
+                "w1_sc",
+                Mxfp4G32Spec::scale_u8_count(inter, latent),
+                self.w1_sc.len(),
+            ),
+            (
+                "w2_qw",
+                Mxfp4G32Spec::qweight_u32_count(latent, inter),
+                self.w2_qw.len(),
+            ),
+            (
+                "w2_sc",
+                Mxfp4G32Spec::scale_u8_count(latent, inter),
+                self.w2_sc.len(),
+            ),
+        ];
+        for (what, expected, actual) in checks {
+            if actual < expected {
+                return Err(CpuMoeError::BufferLengthMismatch {
+                    what,
+                    expected,
+                    actual,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One unique cold `MXFP4_G32` non-gated expert grouped across arbitrary tokens (`M >= 1`).
+#[derive(Debug, Clone, Copy)]
+pub struct Mxfp4Relu2Group<'a> {
+    /// Borrowed `MXFP4_G32` expert weights.
+    pub expert: Mxfp4Relu2ExpertView<'a>,
+    /// Token indices into `x_f16[num_tokens, latent]` and `y_out_f16[num_tokens, latent]`.
+    pub token_indices: &'a [usize],
+    /// Routing weights aligned with `token_indices`.
+    pub route_weights: &'a [f32],
+}
