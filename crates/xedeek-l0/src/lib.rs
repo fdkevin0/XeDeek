@@ -51,6 +51,8 @@ pub mod module;
 pub mod moe_ops;
 #[path = "ops/mxfp4.rs"]
 pub mod mxfp4_ops;
+#[path = "ops/nemochonk.rs"]
+pub mod nemochonk_ops;
 #[path = "ops/nvfp4.rs"]
 pub mod nvfp4_ops;
 #[path = "ops/common.rs"]
@@ -117,7 +119,12 @@ pub use moe_ops::{
 };
 pub use mxfp4_ops::{
     GptOssRouterArgs, MoeMxfp4DownAccumArgs, MoeMxfp4DownGroupedStage1Args, MoeMxfp4GateUpArgs,
-    MoeMxfp4GateUpGroupedArgs, Mxfp4Kernels,
+    MoeMxfp4GateUpGroupedArgs, MoeMxfp4UpRelu2Args, MoeMxfp4UpRelu2GroupedArgs, Mxfp4Kernels,
+};
+pub use nemochonk_ops::{
+    DsaIndexerScoresArgs, DsaKvScatterArgs, DsaMqa256FwdArgs, LayerNormF16Args,
+    NemoChonkGdpStepArgs, NemoChonkKernels, NemoChonkRouterArgs, WideResReadRmsNormArgs,
+    WideResWriteArgs,
 };
 pub use nvfp4_ops::{
     MoeNvfp4DownAccumArgs, MoeNvfp4DownGroupedStage1Args, MoeNvfp4DownSconvResArgs,

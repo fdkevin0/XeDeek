@@ -121,6 +121,14 @@ fn format_assistant_tool_calls(msg: &Value, cm: &mut ChatMessage, style: ChatTem
             format_harmony_tool_call(&mut cm.tool_calls_markup, fn_name, &args_val);
             continue;
         }
+        if style == ChatTemplateStyle::Mistral5 {
+            let args_json = serde_json::to_string(&args_val).unwrap_or_else(|_| "{}".to_owned());
+            let _ = write!(
+                cm.tool_calls_markup,
+                "[TOOL_CALLS]{fn_name}[ARGS]{args_json}"
+            );
+            continue;
+        }
 
         if !cm.content.is_empty() {
             cm.content.push('\n');
@@ -215,7 +223,7 @@ pub fn parse_chat_messages(body: &Value, style: ChatTemplateStyle) -> Vec<ChatMe
                     }
                     prev_was_tool = false;
                     out.push(cm);
-                } else if style == ChatTemplateStyle::Glm4 {
+                } else if matches!(style, ChatTemplateStyle::Glm4 | ChatTemplateStyle::Mistral5) {
                     prev_was_tool = false;
                     out.push(cm);
                 } else if style.uses_native_tool_role() {
@@ -254,6 +262,7 @@ pub fn parse_chat_messages(body: &Value, style: ChatTemplateStyle) -> Vec<ChatMe
         match style {
             ChatTemplateStyle::Inkling => inject_inkling_tools(&mut out, tools),
             ChatTemplateStyle::Harmony => inject_harmony_tools(&mut out, tools),
+            ChatTemplateStyle::Mistral5 => inject_mistral5_tools(&mut out, tools),
             _ => inject_tools_into_system(&mut out, tools, style),
         }
     }
@@ -289,6 +298,33 @@ fn inject_inkling_tools(out: &mut Vec<ChatMessage>, tools: &[Value]) {
         spec.insert("parameters".into(), sort_json_keys(&parameters));
         spec.insert("type".into(), Value::String(tool_type.to_owned()));
         specs.push(Value::Object(spec));
+    }
+    let json_str = serde_json::to_string(&Value::Array(specs)).unwrap_or_else(|_| "[]".to_owned());
+    out.insert(0, ChatMessage::new("tool_declare", json_str));
+}
+
+fn inject_mistral5_tools(out: &mut Vec<ChatMessage>, tools: &[Value]) {
+    let mut specs = Vec::with_capacity(tools.len());
+    for tool in tools {
+        let fn_val = tool.get("function").unwrap_or(tool);
+        let name = fn_val.get("name").and_then(Value::as_str).unwrap_or("");
+        let description = fn_val
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let parameters = fn_val
+            .get("parameters")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new()));
+        specs.push(json!({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": description,
+                "parameters": parameters,
+            }
+        }));
     }
     let json_str = serde_json::to_string(&Value::Array(specs)).unwrap_or_else(|_| "[]".to_owned());
     out.insert(0, ChatMessage::new("tool_declare", json_str));

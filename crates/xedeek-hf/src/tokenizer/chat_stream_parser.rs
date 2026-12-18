@@ -16,6 +16,11 @@ const THINK_CLOSE: &str = "</think>";
 const TOOL_OPEN: &str = "<tool_call>";
 const TOOL_CLOSE: &str = "</tool_call>";
 
+const MISTRAL5_THINK_OPEN: &str = "[THINK]";
+const MISTRAL5_THINK_CLOSE: &str = "[/THINK]";
+const MISTRAL5_TOOL_CALLS: &str = "[TOOL_CALLS]";
+const MISTRAL5_ARGS: &str = "[ARGS]";
+
 const INKLING_MSG_MODEL: &str = "<|message_model|>";
 const INKLING_THINKING: &str = "<|content_thinking|>";
 const INKLING_TEXT: &str = "<|content_text|>";
@@ -93,6 +98,7 @@ enum StreamDialect {
     ChatMl,
     Inkling,
     Harmony,
+    Mistral5,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +135,14 @@ impl ChatStreamParser {
             ChatTemplateStyle::Inkling => (StreamDialect::Inkling, StreamMode::Idle),
             // Generation prompt ends with `<|start|>assistant`, so the first token begins the header.
             ChatTemplateStyle::Harmony => (StreamDialect::Harmony, StreamMode::Header),
+            ChatTemplateStyle::Mistral5 => (
+                StreamDialect::Mistral5,
+                if initially_in_think {
+                    StreamMode::Thinking
+                } else {
+                    StreamMode::Content
+                },
+            ),
             _ => (
                 StreamDialect::ChatMl,
                 if initially_in_think {
@@ -216,26 +230,53 @@ impl ChatStreamParser {
         }
         let end_tags: &[&str] = match self.dialect {
             StreamDialect::ChatMl => &[THINK_CLOSE],
+            StreamDialect::Mistral5 => &[MISTRAL5_THINK_CLOSE],
             StreamDialect::Inkling => &[INKLING_END_MSG],
             StreamDialect::Harmony => HARMONY_END_TAGS,
         };
         let hit = drain_until_tag_idx(&mut self.buf, end_tags, flush, |s| out.push_text(s, true));
         if hit.is_some() {
-            if self.dialect == StreamDialect::ChatMl {
+            if matches!(
+                self.dialect,
+                StreamDialect::ChatMl | StreamDialect::Mistral5
+            ) {
                 self.mode = StreamMode::Content;
-                self.strip_leading_nl_content = true;
+                self.strip_leading_nl_content = self.dialect == StreamDialect::ChatMl;
             } else {
                 self.mode = StreamMode::Idle;
             }
             return true;
         }
-        if flush && self.dialect != StreamDialect::ChatMl {
+        if flush
+            && !matches!(
+                self.dialect,
+                StreamDialect::ChatMl | StreamDialect::Mistral5
+            )
+        {
             self.mode = StreamMode::Idle;
         }
         false
     }
 
     fn step_content(&mut self, out: &mut ChatStreamOutput, flush: bool) -> bool {
+        if self.dialect == StreamDialect::Mistral5 {
+            let tags: &[&str] = if self.parse_tools {
+                &[MISTRAL5_THINK_OPEN, MISTRAL5_TOOL_CALLS]
+            } else {
+                &[MISTRAL5_THINK_OPEN]
+            };
+            if let Some(idx) =
+                drain_until_tag_idx(&mut self.buf, tags, flush, |s| out.push_text(s, false))
+            {
+                if idx == 0 {
+                    self.mode = StreamMode::Thinking;
+                } else {
+                    self.mode = StreamMode::ToolCall(String::new());
+                }
+                return true;
+            }
+            return false;
+        }
         if self.dialect == StreamDialect::ChatMl {
             if self.strip_leading_nl_content {
                 let skip = self
@@ -272,7 +313,7 @@ impl ChatStreamParser {
         let end_tags: &[&str] = match self.dialect {
             StreamDialect::Inkling => &[INKLING_END_MSG],
             StreamDialect::Harmony => HARMONY_END_TAGS,
-            StreamDialect::ChatMl => unreachable!(),
+            StreamDialect::ChatMl | StreamDialect::Mistral5 => unreachable!(),
         };
         let hit = drain_until_tag_idx(&mut self.buf, end_tags, flush, |s| out.push_text(s, false));
         if hit.is_some() || flush {
@@ -335,7 +376,7 @@ impl ChatStreamParser {
                 }
                 HARMONY_IDLE_TAGS
             }
-            StreamDialect::ChatMl => return false,
+            StreamDialect::ChatMl | StreamDialect::Mistral5 => return false,
         };
         if !flush && is_prefix_of_any(&self.buf, open_tags) {
             return false;
@@ -383,7 +424,7 @@ impl ChatStreamParser {
                 }
                 false
             }
-            StreamDialect::ChatMl => false,
+            StreamDialect::ChatMl | StreamDialect::Mistral5 => false,
         }
     }
 
@@ -413,10 +454,27 @@ impl ChatStreamParser {
     }
 
     fn step_tool_call(&mut self, out: &mut ChatStreamOutput, flush: bool) -> bool {
+        if self.dialect == StreamDialect::Mistral5 {
+            if let Some((pos, _, tag_len)) =
+                find_earliest_tag_idx(&self.buf, &[MISTRAL5_TOOL_CALLS])
+            {
+                let body = self.buf[..pos].to_owned();
+                self.buf.drain(..pos + tag_len);
+                self.emit_mistral5_tool_call(&body, out);
+                return true;
+            }
+            if flush || self.buf.len() > self.max_tool_bytes {
+                let body = std::mem::take(&mut self.buf);
+                self.mode = StreamMode::Content;
+                self.emit_mistral5_tool_call(&body, out);
+            }
+            return false;
+        }
         let end_tags: &[&str] = match self.dialect {
             StreamDialect::ChatMl => &[TOOL_CLOSE],
             StreamDialect::Inkling => &[INKLING_END_MSG],
             StreamDialect::Harmony => HARMONY_END_TAGS,
+            StreamDialect::Mistral5 => unreachable!(),
         };
         if let Some((pos, _, tag_len)) = find_earliest_tag_idx(&self.buf, end_tags) {
             let body = self.buf[..pos].to_owned();
@@ -455,6 +513,7 @@ impl ChatStreamParser {
                         self.finalize_harmony_tool(&fn_name, &body, out);
                     }
                 }
+                StreamDialect::Mistral5 => unreachable!(),
             }
             return true;
         }
@@ -485,9 +544,36 @@ impl ChatStreamParser {
                         out.push_text(&body, false);
                     }
                 }
+                StreamDialect::Mistral5 => unreachable!(),
             }
         }
         false
+    }
+
+    fn emit_mistral5_tool_call(&mut self, body: &str, out: &mut ChatStreamOutput) {
+        if let Some((name, raw_args)) = body.split_once(MISTRAL5_ARGS) {
+            let name = name.trim();
+            if !name.is_empty() {
+                let trimmed = raw_args.trim();
+                let arguments = if trimmed.is_empty() {
+                    "{}".to_owned()
+                } else if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                    val.to_string()
+                } else {
+                    trimmed.to_owned()
+                };
+                out.tool_calls.push(ParsedToolCall {
+                    id: self.ids.next(),
+                    name: name.to_owned(),
+                    arguments,
+                });
+                out.raw_content.push_str(MISTRAL5_TOOL_CALLS);
+                out.raw_content.push_str(body);
+                return;
+            }
+        }
+        out.push_text(MISTRAL5_TOOL_CALLS, false);
+        out.push_text(body, false);
     }
 
     fn flush_to_idle(&mut self, out: &mut ChatStreamOutput) -> bool {

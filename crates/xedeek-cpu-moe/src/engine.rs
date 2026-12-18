@@ -4,11 +4,12 @@ use std::sync::{Mutex, PoisonError};
 
 use crate::error::CpuMoeError;
 use crate::grouped::{eval_grouped_core, GroupList};
+use crate::mxfp4_relu2::{eval_mxfp4_relu2_core, eval_mxfp4_relu2_single};
 use crate::scratch::{check_y_out_f16, ScratchBuffers};
 use crate::spin_pool::SpinPool;
 use crate::types::{
     resolve_cpu_moe_isa, resolve_cpu_moe_isa_for, CpuExpertBatchGroup, CpuExpertPrefillGroup,
-    CpuExpertView, CpuMoeIsa, MoeWeightFormat,
+    CpuExpertView, CpuMoeIsa, MoeWeightFormat, Mxfp4Relu2ExpertView, Mxfp4Relu2Group,
 };
 
 struct EngineState {
@@ -182,6 +183,68 @@ impl CpuMoeEngine {
             GroupList::Prefill(groups),
             hidden,
             inter,
+            y_out_f16,
+        )
+    }
+
+    /// Evaluates `M=1` cold `MXFP4_G32` non-gated clamped squared-ReLU experts into FP16 `y_out_f16`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors explicit zero-allocation slice ABI for M=1 MXFP4 cold experts"
+    )]
+    pub fn eval_mxfp4_relu2_experts_f16(
+        &self,
+        x_f16: &[u16],
+        experts: &[Mxfp4Relu2ExpertView<'_>],
+        route_weights: &[f32],
+        latent: usize,
+        inter: usize,
+        clamp_scale: f32,
+        y_out_f16: &mut [u16],
+    ) -> Result<(), CpuMoeError> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let EngineState { pool, scratch } = &mut *st;
+        eval_mxfp4_relu2_single(
+            pool,
+            scratch,
+            self.active_isa(),
+            x_f16,
+            experts,
+            route_weights,
+            latent,
+            inter,
+            clamp_scale,
+            y_out_f16,
+        )
+    }
+
+    /// Evaluates grouped arbitrary-`M` cold `MXFP4_G32` non-gated clamped squared-ReLU experts into FP16 `y_out_f16`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors explicit zero-allocation slice ABI for grouped MXFP4 cold experts"
+    )]
+    pub fn eval_mxfp4_relu2_grouped_f16(
+        &self,
+        x_f16: &[u16],
+        num_tokens: usize,
+        groups: &[Mxfp4Relu2Group<'_>],
+        latent: usize,
+        inter: usize,
+        clamp_scale: f32,
+        y_out_f16: &mut [u16],
+    ) -> Result<(), CpuMoeError> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let EngineState { pool, scratch } = &mut *st;
+        eval_mxfp4_relu2_core(
+            pool,
+            scratch,
+            self.active_isa(),
+            x_f16,
+            num_tokens,
+            groups,
+            latent,
+            inter,
+            clamp_scale,
             y_out_f16,
         )
     }

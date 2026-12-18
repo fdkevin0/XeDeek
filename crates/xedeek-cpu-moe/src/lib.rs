@@ -17,6 +17,7 @@ pub mod error;
 mod grouped;
 mod kernel_skeleton;
 pub mod mmap;
+mod mxfp4_relu2;
 mod scratch;
 pub mod simd_util;
 pub mod spin_pool;
@@ -43,5 +44,5 @@ pub use types::{
     cpu_moe_isa_policy, cpu_supports_avx2_moe, cpu_supports_avx512_moe, resolve_cpu_moe_isa,
     resolve_cpu_moe_isa_for, resolve_isa_choice, set_cpu_moe_isa_policy, CpuExpertBatchGroup,
     CpuExpertPrefillGroup, CpuExpertView, CpuIsaChoice, CpuMoeIsa, CpuMoeIsaPolicy,
-    MoeWeightFormat,
+    MoeWeightFormat, Mxfp4Relu2ExpertView, Mxfp4Relu2Group,
 };
