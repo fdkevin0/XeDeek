@@ -572,6 +572,67 @@ fn render_chat_messages(
                 sink.breakpoint(pending_sys_bp)?;
             }
         }
+        ChatTemplateStyle::Mistral5 => {
+            sink.push_str("<s>");
+            let mut emitted_settings = false;
+            let mut tools_json: Option<&str> = None;
+            let effort = if enable_thinking { "high" } else { "low" };
+            for (i, m) in messages.iter().enumerate() {
+                match eff_role(&m.role) {
+                    "tool_declare" => {
+                        if !m.content.is_empty() {
+                            tools_json = Some(&m.content);
+                        }
+                    }
+                    "system" => {
+                        if !m.content.is_empty() {
+                            sink.push_str("[SYSTEM_PROMPT]");
+                            sink.push_str(&m.content);
+                            sink.push_str("[/SYSTEM_PROMPT]");
+                            sink.breakpoint(m.cache_breakpoint)?;
+                        }
+                    }
+                    "assistant" => {
+                        if !sink.try_splice(messages, i, false, "</s>", |_, _, _| {})? {
+                            if !m.reasoning_content.is_empty() {
+                                sink.push_str("[THINK]");
+                                sink.push_str(&m.reasoning_content);
+                                sink.push_str("[/THINK]");
+                            }
+                            sink.push_str(&m.content);
+                            if !m.tool_calls_markup.is_empty() {
+                                sink.push_str(&m.tool_calls_markup);
+                            }
+                            sink.push_str("</s>");
+                            sink.breakpoint(m.cache_breakpoint)?;
+                        }
+                    }
+                    "tool" => {
+                        sink.push_str("[TOOL_RESULTS]");
+                        sink.push_str(&m.content);
+                        sink.push_str("[/TOOL_RESULTS]");
+                        sink.breakpoint(m.cache_breakpoint)?;
+                    }
+                    _ => {
+                        if !emitted_settings {
+                            emitted_settings = true;
+                            if let Some(tj) = tools_json.take() {
+                                sink.push_str("[AVAILABLE_TOOLS]");
+                                sink.push_str(tj);
+                                sink.push_str("[/AVAILABLE_TOOLS]");
+                            }
+                            sink.push_str("[MODEL_SETTINGS]{\"reasoning_effort\": \"");
+                            sink.push_str(effort);
+                            sink.push_str("\"}[/MODEL_SETTINGS]");
+                        }
+                        sink.push_str("[INST]");
+                        sink.push_str(&m.content);
+                        sink.push_str("[/INST]");
+                        sink.breakpoint(m.cache_breakpoint)?;
+                    }
+                }
+            }
+        }
         ChatTemplateStyle::Harmony => {
             let (dev, tools, start_idx) = collect_harmony_header(messages);
             let header_bp = messages[..start_idx].iter().any(|m| m.cache_breakpoint);
