@@ -375,6 +375,10 @@ async fn http_data_plane_status_matrix_across_all_six_states() {
     let (daemon, actor) = start_daemon(DaemonConfig::default(), make_registry(), backend);
     let (addr, srv_task) = spawn_tcp(&daemon).await;
 
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("daemon.sock");
+    let uds_task = spawn_uds(&sock, &daemon);
+
     // State 1: Unloaded
     assert_eq!(
         http_tcp(addr, "GET", "/health", None).await.ok_json()["state"],
@@ -412,6 +416,10 @@ async fn http_data_plane_status_matrix_across_all_six_states() {
     load_entered.notified().await;
     wait_for_state(&daemon, DaemonStateKind::Loading).await;
     assert_transitioning_http(addr, "loading").await;
+    assert_eq!(
+        uds_status(&sock).await.lifecycle.state,
+        DaemonStateKind::Loading
+    );
 
     // State 3: Ready
     load_release.notify_one();
@@ -436,6 +444,10 @@ async fn http_data_plane_status_matrix_across_all_six_states() {
     let unload_task = tokio::spawn(async move { lc2.unload(false).await });
     wait_for_state(&daemon, DaemonStateKind::Draining).await;
     assert_transitioning_http(addr, "draining").await;
+    assert_eq!(
+        uds_status(&sock).await.lifecycle.state,
+        DaemonStateKind::Draining
+    );
 
     // State 5: Unloading
     req_release.notify_one();
@@ -443,6 +455,10 @@ async fn http_data_plane_status_matrix_across_all_six_states() {
     unload_entered.notified().await;
     wait_for_state(&daemon, DaemonStateKind::Unloading).await;
     assert_transitioning_http(addr, "unloading").await;
+    assert_eq!(
+        uds_status(&sock).await.lifecycle.state,
+        DaemonStateKind::Unloading
+    );
     unload_release.notify_one();
     unload_task.await.unwrap().unwrap();
 
@@ -485,6 +501,29 @@ async fn http_data_plane_status_matrix_across_all_six_states() {
     daemon.trigger_shutdown();
     actor.await.unwrap();
     srv_task.await.unwrap().unwrap();
+    uds_task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_idle_rpc_releases_slots_without_claiming_idle() {
+    let (exit_tx, exit_rx) = oneshot::channel();
+    let gate = Arc::new(Notify::new());
+    let ctrl = StubControl::with(Some(Arc::clone(&gate)), Some(exit_tx));
+    let engine = StubEngine::empty("model-a").build();
+    let backend = ScriptedBackend::queued(
+        qwen_tokenizer(),
+        vec![SpawnPlan::ok(45002, engine, Arc::clone(&ctrl), exit_rx)],
+    );
+    let (daemon, actor) = start_daemon(DaemonConfig::default(), make_registry(), backend);
+    load_ok(&daemon, "model-a").await;
+    ctrl.idle_notified.notified().await;
+    let session = daemon.active_session().unwrap();
+    assert_eq!(session.available_slots(), 0);
+    assert!(!daemon.lifecycle().snapshot().await.unwrap().gpu_idle);
+    assert_eq!(session.available_slots(), session.max_batch_size());
+    gate.notify_one();
+    daemon.trigger_shutdown();
+    actor.await.unwrap();
 }
 
 #[tokio::test]
@@ -519,7 +558,9 @@ async fn two_tier_idle_watchdog_enters_idle_then_auto_unloads() {
     assert_eq!(snap.state, DaemonStateKind::Ready);
     assert!(snap.gpu_idle && snap.keep_alive_remaining_s == Some(20));
 
-    tokio::time::advance(Duration::from_secs(21)).await;
+    tokio::time::advance(Duration::from_secs(7)).await;
+    assert_eq!(daemon.lifecycle_snapshot().keep_alive_remaining_s, Some(13));
+    tokio::time::advance(Duration::from_secs(14)).await;
     shutdown_entered.notified().await;
     wait_for_state(&daemon, DaemonStateKind::Unloaded).await;
     assert_eq!(ctrl.shutdown_calls.load(Ordering::Relaxed), 1);

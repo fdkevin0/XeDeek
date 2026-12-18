@@ -195,7 +195,8 @@ pub async fn serve_control_uds_listener(
 }
 
 async fn handle_status(State(state): State<Arc<DaemonState>>) -> Response {
-    let lifecycle = state.live_lifecycle_snapshot().await;
+    // The actor may be waiting for a runner. Read its published progress directly.
+    let lifecycle = state.lifecycle_snapshot();
     let cfg = state.daemon_cfg();
     let (
         max_batch_size,

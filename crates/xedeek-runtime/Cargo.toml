@@ -16,7 +16,7 @@ rand_chacha.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 tokio-util.workspace = true
 toktrie.workspace = true
 tracing.workspace = true

@@ -551,6 +551,39 @@ async fn malformed_tokenizer_leaves_no_runner_socket() {
 }
 
 #[tokio::test]
+async fn cancellation_reaps_a_runner_stalled_after_connecting() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let tmp = tempdir().unwrap();
+    let xdg = isolated_xdg(tmp.path());
+    fs::create_dir_all(&xdg.runtime_dir).unwrap();
+    let socket = xdg.runner_socket_path(1);
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let hung = tmp.path().join("hung-runner.sh");
+    fs::write(&hung, "#!/bin/sh\nexec /usr/bin/cat >/dev/null\n").unwrap();
+    fs::set_permissions(&hung, fs::Permissions::from_mode(0o755)).unwrap();
+    let backend = ProcessRunnerBackend::new(hung, xdg, true);
+    let (tx, _rx) = mpsc::channel(8);
+    let cancel = CancellationToken::new();
+    let req = RunnerSpawnRequest {
+        model_id: "hung-model".into(),
+        spec: ModelSpec::new("hung-model"),
+        daemon_cfg: DaemonConfig::default(),
+        generation: 1,
+        cancel: cancel.clone(),
+    };
+    let (result, _open) = tokio::join!(backend.spawn_runner(req, tx), async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        assert!(reader.read_line(&mut String::new()).await.unwrap() > 0);
+        cancel.cancel();
+        reader
+    });
+    assert!(result.unwrap_err().to_string().contains("spawn cancelled"));
+    assert!(!socket.exists());
+}
+
+#[tokio::test]
 async fn runner_startup_timeout_kills_hung_child_and_returns_error() {
     let tmp = tempdir().unwrap();
     let xdg = isolated_xdg(tmp.path());

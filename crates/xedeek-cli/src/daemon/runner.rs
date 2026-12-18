@@ -13,7 +13,7 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use xedeek_core::{DaemonConfig, ModelSpec, XdgPaths};
@@ -103,12 +103,6 @@ impl RunnerControl for ProcessRunnerControl {
     }
 }
 
-async fn kill_child_err(child: &mut Child, msg: impl Into<String>) -> InferenceError {
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-    InferenceError::Execution(msg.into())
-}
-
 #[async_trait]
 impl RunnerBackend for ProcessRunnerBackend {
     async fn spawn_runner(
@@ -181,68 +175,58 @@ impl RunnerBackend for ProcessRunnerBackend {
         })?;
         let runner_pid = child.id();
         let mut child_stdin = child.stdin.take();
-        if let Some(ref mut stdin) = child_stdin {
-            if let Err(e) = stdin.write_all(launch_line.as_bytes()).await {
-                return Err(kill_child_err(
-                    &mut child,
-                    format!("failed to write runner launch payload to stdin: {e}"),
-                )
-                .await);
-            }
-            if let Err(e) = stdin.flush().await {
-                return Err(kill_child_err(
-                    &mut child,
-                    format!("failed to flush runner launch payload to stdin: {e}"),
-                )
-                .await);
-            }
-        }
-
-        let _ = progress_tx
-            .send(LifecycleProgressEvent::spawning(&req.model_id, runner_pid))
-            .await;
-        let _ = progress_tx
-            .send(LifecycleProgressEvent::loading(
-                &req.model_id,
-                "waiting for runner ready",
-                runner_pid,
-            ))
-            .await;
-
         let uds_client = Arc::new(UdsRunnerClient::new(&socket_path));
-        let startup_deadline = tokio::time::Instant::now() + self.startup_timeout;
-        let timeout_msg = || {
-            format!(
-                "runner startup timed out after {}s",
-                self.startup_timeout.as_secs()
-            )
-        };
-        let ready_info = loop {
-            if req.cancel.is_cancelled() {
-                return Err(kill_child_err(&mut child, "runner spawn cancelled").await);
-            }
-            if tokio::time::Instant::now() >= startup_deadline {
-                return Err(kill_child_err(&mut child, timeout_msg()).await);
-            }
-            if let Ok(Some(status)) = child.try_wait() {
-                return Err(InferenceError::Execution(format!(
-                    "runner process exited prematurely during load ({status})"
-                )));
-            }
-            match uds_client.ready().await {
-                Ok(info) => break info,
-                Err(_) => {
-                    tokio::select! {
-                        biased;
-                        () = req.cancel.cancelled() => {
-                            return Err(kill_child_err(&mut child, "runner spawn cancelled").await);
-                        }
-                        () = tokio::time::sleep_until(startup_deadline) => {
-                            return Err(kill_child_err(&mut child, timeout_msg()).await);
-                        }
-                        () = tokio::time::sleep(Duration::from_millis(25)) => {}
-                    }
+        let startup =
+            async {
+                if let Some(stdin) = &mut child_stdin {
+                    stdin.write_all(launch_line.as_bytes()).await.map_err(|e| {
+                        format!("failed to write runner launch payload to stdin: {e}")
+                    })?;
+                    stdin.flush().await.map_err(|e| {
+                        format!("failed to flush runner launch payload to stdin: {e}")
+                    })?;
                 }
+                let _ = progress_tx
+                    .send(LifecycleProgressEvent::spawning(&req.model_id, runner_pid))
+                    .await;
+                let _ = progress_tx
+                    .send(LifecycleProgressEvent::loading(
+                        &req.model_id,
+                        "waiting for runner ready",
+                        runner_pid,
+                    ))
+                    .await;
+                loop {
+                    if let Ok(info) = uds_client.ready().await {
+                        return Ok(info);
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            };
+        // The deadline covers a connected runner that never sends its ready reply.
+        let result = tokio::select! {
+            biased;
+            () = req.cancel.cancelled() => Err("runner spawn cancelled".into()),
+            () = tokio::time::sleep(self.startup_timeout) => Err(format!(
+                "runner startup timed out after {}s", self.startup_timeout.as_secs()
+            )),
+            status = child.wait() => Err(match status {
+                Ok(status) => format!("runner process exited prematurely during load ({status})"),
+                Err(err) => format!("runner wait failed during load: {err}"),
+            }),
+            ready = startup => ready,
+        };
+        let ready_info = match result {
+            Ok(info) => info,
+            Err(reason) => {
+                let _ = child.start_kill();
+                if let Err(err) = child.wait().await {
+                    return Err(InferenceError::Execution(format!(
+                        "{reason}; runner wait failed: {err}"
+                    )));
+                }
+                let _ = fs::remove_file(&socket_path);
+                return Err(InferenceError::Execution(reason));
             }
         };
 
