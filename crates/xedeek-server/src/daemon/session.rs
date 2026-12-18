@@ -8,7 +8,9 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::Response;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::{mpsc, Notify, OnceCell, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
+use tokio::sync::{
+    mpsc, AcquireError, Notify, OnceCell, OwnedSemaphorePermit, Semaphore, SemaphorePermit,
+};
 use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use xedeek_hf::tokenizer::{
@@ -144,28 +146,35 @@ impl ActivityTracker {
 }
 
 /// Admission ticket granting either an immediate GPU slot or a queued slot.
-pub(crate) struct AdmittedSlot {
-    pre_acquired_permit: Option<OwnedSemaphorePermit>,
-    queue_slot: Option<QueueSlot>,
+pub(crate) enum AdmittedSlot {
+    Acquired(OwnedSemaphorePermit),
+    Queued(Arc<Semaphore>, QueueSlot),
 }
 
-struct QueueSlot {
-    metrics: Arc<ServerMetrics>,
-    released: bool,
-}
-
-impl QueueSlot {
-    fn release(&mut self) {
-        if !self.released {
-            self.metrics.dec_queued_requests();
-            self.released = true;
-        }
-    }
-}
+pub(crate) struct QueueSlot(Arc<ServerMetrics>);
 
 impl Drop for QueueSlot {
     fn drop(&mut self) {
-        self.release();
+        self.0.dec_queued_requests();
+    }
+}
+
+impl AdmittedSlot {
+    async fn acquire(
+        self,
+        cancel: &CancellationToken,
+    ) -> Option<Result<OwnedSemaphorePermit, AcquireError>> {
+        let wait = async move {
+            match self {
+                Self::Acquired(permit) => Ok(permit),
+                Self::Queued(sem, _ticket) => sem.acquire_owned().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            permit = wait => Some(permit),
+        }
     }
 }
 
@@ -349,6 +358,10 @@ impl ModelSession {
         self.cancel.is_cancelled()
     }
 
+    pub(crate) async fn cancelled(&self) {
+        self.cancel.cancelled().await;
+    }
+
     /// Inserts an EOS-terminated assistant turn into the session's token splice LRU cache.
     pub fn cache_assistant_tokens(
         &self,
@@ -470,10 +483,7 @@ impl ModelSession {
             return Arc::clone(&self.gpu_semaphore)
                 .try_acquire_owned()
                 .ok()
-                .map(|p| AdmittedSlot {
-                    pre_acquired_permit: Some(p),
-                    queue_slot: None,
-                })
+                .map(AdmittedSlot::Acquired)
                 .ok_or_else(|| {
                     Box::new(reject_unavailable(
                         metrics,
@@ -492,13 +502,10 @@ impl ModelSession {
                 "server_busy",
             )));
         }
-        Ok(AdmittedSlot {
-            pre_acquired_permit: None,
-            queue_slot: Some(QueueSlot {
-                metrics: Arc::clone(metrics),
-                released: false,
-            }),
-        })
+        Ok(AdmittedSlot::Queued(
+            Arc::clone(&self.gpu_semaphore),
+            QueueSlot(Arc::clone(metrics)),
+        ))
     }
 
     async fn encode_vision_images(
@@ -889,7 +896,7 @@ impl ModelSession {
         cmpl_id: String,
         prompt_len: usize,
         gen_req: GenerateRequest,
-        mut admitted: AdmittedSlot,
+        admitted: AdmittedSlot,
     ) -> (
         mpsc::Receiver<TokenBatch>,
         EngineTaskHandle,
@@ -897,47 +904,45 @@ impl ModelSession {
     ) {
         let child_cancel = self.cancel.child_token();
         let (token_tx, token_rx) = mpsc::channel::<TokenBatch>(64);
-        let (engine, sem, task_cancel, metrics, activity) = (
+        let (engine, task_cancel, metrics, activity) = (
             Arc::clone(&self.engine),
-            Arc::clone(&self.gpu_semaphore),
             child_cancel.clone(),
             Arc::clone(&services.metrics),
             Arc::clone(&services.activity),
         );
         let engine_task = tokio::spawn(async move {
-            let permit = match admitted.pre_acquired_permit.take() {
-                Some(p) => Ok(p),
-                None => sem.acquire_owned().await,
-            };
-            if let Some(slot) = admitted.queue_slot.as_mut() {
-                slot.release();
-            }
+            let permit = admitted.acquire(&task_cancel).await;
             let t_run = Instant::now();
-            let (res, active_guard) = match permit {
-                Ok(_permit) if task_cancel.is_cancelled() => (
-                    Err(InferenceError::Execution("request cancelled".into())),
-                    None,
-                ),
-                Ok(_permit) => {
-                    activity.mark_activity();
-                    metrics.begin_request_with_id(&cmpl_id, prompt_len, 0);
-                    let guard = ActiveRequestGuard {
-                        metrics: Arc::clone(&metrics),
-                        cmpl_id,
-                        activity,
-                        armed: true,
-                    };
-                    (
-                        engine.generate(gen_req, token_tx, task_cancel).await,
-                        Some(guard),
+            let _permit = match permit {
+                Some(Ok(permit)) => permit,
+                Some(Err(_)) => {
+                    return (
+                        t_run,
+                        Err(InferenceError::Execution("server shutting down".into())),
+                        None,
                     )
                 }
-                Err(_) => (
-                    Err(InferenceError::Execution("server shutting down".into())),
-                    None,
-                ),
+                None => {
+                    return (
+                        t_run,
+                        Ok(GenMetrics {
+                            cancelled: true,
+                            ..GenMetrics::default()
+                        }),
+                        None,
+                    )
+                }
             };
-            (t_run, res, active_guard)
+            activity.mark_activity();
+            metrics.begin_request_with_id(&cmpl_id, prompt_len, 0);
+            let guard = ActiveRequestGuard {
+                metrics,
+                cmpl_id,
+                activity,
+                armed: true,
+            };
+            let res = engine.generate(gen_req, token_tx, task_cancel).await;
+            (t_run, res, Some(guard))
         });
         (token_rx, engine_task, child_cancel)
     }
@@ -961,5 +966,36 @@ impl ModelSession {
             guard.disarm();
         }
         drop_guard.disarm();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    use xedeek_runtime::telemetry::TelemetryProbePaths;
+
+    use super::*;
+
+    #[test]
+    fn cancelled_waiter_releases_queue_capacity_while_gpu_is_busy() {
+        let metrics = Arc::new(ServerMetrics::new(
+            ModelRuntimeInfo::default(),
+            TelemetryProbePaths::default(),
+        ));
+        let sem = Arc::new(Semaphore::new(1));
+        let _busy = sem.try_acquire().unwrap();
+        metrics.inc_queued_requests();
+        let ticket = AdmittedSlot::Queued(Arc::clone(&sem), QueueSlot(Arc::clone(&metrics)));
+        let cancel = CancellationToken::new();
+        let mut wait = pin!(ticket.acquire(&cancel));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(metrics.queued_requests(), 1);
+        cancel.cancel();
+        assert!(matches!(wait.as_mut().poll(&mut cx), Poll::Ready(None)));
+        assert_eq!(metrics.queued_requests(), 0);
     }
 }

@@ -353,11 +353,31 @@ struct DrainOutcome {
     logprobs: Vec<TokenLogprob>,
 }
 
+async fn send_events(
+    session: &ModelSession,
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    events: impl IntoIterator<Item = Event>,
+) -> bool {
+    // A matched stop sequence cancels generation but must still flush its final SSE events.
+    tokio::select! {
+        biased;
+        () = session.cancelled() => false,
+        sent = async {
+            for ev in events {
+                if tx.send(Ok(ev)).await.is_err() {
+                    return false;
+                }
+            }
+            true
+        } => sent,
+    }
+}
+
 async fn drain_token_stream(
     services: &DaemonServices,
     session: &ModelSession,
     req: &PreparedRequest,
-    token_rx: &mut mpsc::Receiver<TokenBatch>,
+    mut token_rx: mpsc::Receiver<TokenBatch>,
     cancel: &CancellationToken,
     mut sink: DrainSink<'_, '_>,
 ) -> DrainOutcome {
@@ -414,11 +434,9 @@ async fn drain_token_stream(
                     if holdback.hit_stop() {
                         cancel.cancel();
                     }
-                    for ev in events {
-                        if tx.send(Ok(ev)).await.is_err() {
-                            cancel.cancel();
-                            break 'stream;
-                        }
+                    if !send_events(session, tx, events).await {
+                        cancel.cancel();
+                        break 'stream;
                     }
                 }
             }
@@ -458,7 +476,7 @@ pub(crate) fn spawn_sse_response(
     services: DaemonServices,
     session: Arc<ModelSession>,
     req: PreparedRequest,
-    mut token_rx: mpsc::Receiver<TokenBatch>,
+    token_rx: mpsc::Receiver<TokenBatch>,
     engine_task: EngineTaskHandle,
     cancel: CancellationToken,
 ) -> Response {
@@ -471,7 +489,7 @@ pub(crate) fn spawn_sse_response(
             &services,
             &session,
             &req,
-            &mut token_rx,
+            token_rx,
             &cancel,
             DrainSink::Sse {
                 tx: &sse_tx,
@@ -549,11 +567,7 @@ pub(crate) fn spawn_sse_response(
                     let timings =
                         make_timings_json(wall_s, queue_wait_ms, ttft_ms, tpot_ms, &final_metrics);
                     emitter.push_final_chunks(finish_reason, usage, timings, &mut events);
-                    for ev in events {
-                        if sse_tx.send(Ok(ev)).await.is_err() {
-                            break;
-                        }
-                    }
+                    send_events(&session, &sse_tx, events).await;
                 } else {
                     finish_reason = if shutdown_hit {
                         "shutdown"
@@ -572,10 +586,15 @@ pub(crate) fn spawn_sse_response(
                 };
                 let err_chunk =
                     json!({"error": {"message": err_msg, "type": err_type, "code": null}});
-                let _ = sse_tx
-                    .send(Ok(Event::default().data(err_chunk.to_string())))
-                    .await;
-                let _ = sse_tx.send(Ok(Event::default().data("[DONE]"))).await;
+                send_events(
+                    &session,
+                    &sse_tx,
+                    [
+                        Event::default().data(err_chunk.to_string()),
+                        Event::default().data("[DONE]"),
+                    ],
+                )
+                .await;
             }
         }
 
@@ -616,7 +635,7 @@ pub(crate) async fn finish_non_streaming(
     services: DaemonServices,
     session: Arc<ModelSession>,
     req: PreparedRequest,
-    mut token_rx: mpsc::Receiver<TokenBatch>,
+    token_rx: mpsc::Receiver<TokenBatch>,
     engine_task: EngineTaskHandle,
     cancel: CancellationToken,
 ) -> Response {
@@ -625,7 +644,7 @@ pub(crate) async fn finish_non_streaming(
         &services,
         &session,
         &req,
-        &mut token_rx,
+        token_rx,
         &cancel,
         DrainSink::Buffered {
             logprobs: Vec::new(),

@@ -298,17 +298,25 @@ impl<Ctrl: Send + 'static> ServingActor<Ctrl> {
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         let guard = self.acquire_in_flight();
+        // Only the producer can cancel this child independently of the caller.
+        let stream = cancel.child_token();
         self.send_cmd(ActorCmd::Generate {
             req: Box::new(req),
             tx,
-            cancel,
+            cancel: stream.clone(),
             reply: reply_tx,
             guard,
         })
         .map_err(|e| InferenceError::Execution(e.to_string()))?;
-        reply_rx
+        let metrics = reply_rx
             .await
-            .map_err(|_| InferenceError::Execution("xedeek-gpu worker exited".into()))?
+            .map_err(|_| InferenceError::Execution("xedeek-gpu worker exited".into()))??;
+        if stream.is_cancelled() && !cancel.is_cancelled() {
+            return Err(InferenceError::Execution(
+                "token stream capacity exceeded".into(),
+            ));
+        }
+        Ok(metrics)
     }
 }
 
@@ -1476,6 +1484,29 @@ mod tests {
             ops,
             vec!["reset_state", "prefill", "decode_one", "enter_idle", "drop"]
         );
+    }
+
+    #[test]
+    fn saturated_stream_does_not_block_or_cancel_a_sibling_request() {
+        let mut target = MockTarget::simple();
+        target.max_batch = 2;
+        let engine = ManagedCausalEngine::new(target);
+        let parent = CancellationToken::new();
+        let (slow_tx, mut slow_rx) = mpsc::channel(1);
+        let (fast_tx, _fast_rx) = mpsc::channel(3);
+        let (slow, fast) = test_rt().block_on(async {
+            tokio::join!(
+                engine.generate(test_req(vec![2], 3, -1), slow_tx, parent.clone()),
+                engine.generate(test_req(vec![6], 3, -1), fast_tx, parent.clone())
+            )
+        });
+        assert!(slow
+            .unwrap_err()
+            .to_string()
+            .contains("token stream capacity exceeded"));
+        assert_eq!(slow_rx.try_recv().unwrap().tokens, [3]);
+        assert_eq!(fast.unwrap().generated, [7, 8, 9]);
+        assert!(!parent.is_cancelled());
     }
 
     #[test]

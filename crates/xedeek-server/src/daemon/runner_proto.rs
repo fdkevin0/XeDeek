@@ -8,7 +8,7 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
@@ -274,31 +274,22 @@ impl InternalRunnerState {
 
                 let mut read_half = reader.into_inner();
                 let mut eof_buf = [0u8; 16];
-                let mut disconnected = false;
-                loop {
-                    tokio::select! {
-                        biased;
-                        read_res = read_half.read(&mut eof_buf) => {
-                            if matches!(read_res, Ok(0) | Err(_)) {
-                                child_cancel.cancel();
-                                disconnected = true;
-                                break;
-                            }
+                let disconnected = tokio::select! {
+                    biased;
+                    () = self.shutdown.cancelled() => true,
+                    () = async {
+                        while let Ok(1..) = read_half.read(&mut eof_buf).await {}
+                    } => true,
+                    result = async {
+                        while let Some(batch) = token_rx.recv().await {
+                            write_ndjson_line(&mut writer, &GenerateStreamFrame::Tokens(batch)).await?;
                         }
-                        maybe_batch = token_rx.recv() => {
-                            let Some(batch) = maybe_batch else { break };
-                            if write_ndjson_line(&mut writer, &GenerateStreamFrame::Tokens(batch))
-                                .await
-                                .is_err()
-                            {
-                                child_cancel.cancel();
-                                disconnected = true;
-                                break;
-                            }
-                        }
-                    }
-                }
+                        Ok::<_, std::io::Error>(())
+                    } => result.is_err(),
+                };
                 if disconnected {
+                    child_cancel.cancel();
+                    drop(token_rx);
                     let _ = engine_task.await;
                     return;
                 }
@@ -461,55 +452,103 @@ impl InferenceEngine for UdsRunnerClient {
         tx: mpsc::Sender<TokenBatch>,
         cancel: CancellationToken,
     ) -> Result<GenMetrics, InferenceError> {
-        if cancel.is_cancelled() {
+        let Some(stream) = cancel
+            .run_until_cancelled(
+                self.connect_and_send(&RunnerCommand::Generate { req: Box::new(req) }),
+            )
+            .await
+        else {
             return Ok(GenMetrics {
                 cancelled: true,
                 ..Default::default()
             });
+        };
+        receive_generation(BufReader::new(stream?), tx, cancel).await
+    }
+}
+
+async fn receive_generation(
+    mut reader: impl AsyncBufRead + Unpin,
+    tx: mpsc::Sender<TokenBatch>,
+    cancel: CancellationToken,
+) -> Result<GenMetrics, InferenceError> {
+    let mut line = String::new();
+    let mut generated = Vec::new();
+    loop {
+        line.clear();
+        let read_res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            () = tx.closed() => break,
+            res = reader.read_line(&mut line) => res,
+        };
+        let n = read_res
+            .map_err(|e| InferenceError::Execution(format!("UDS stream read error: {e}")))?;
+        if n == 0 {
+            return Err(InferenceError::Execution(
+                "runner UDS stream ended before Done frame".into(),
+            ));
         }
-        let stream = self
-            .connect_and_send(&RunnerCommand::Generate { req: Box::new(req) })
-            .await?;
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        let mut generated = Vec::new();
-        loop {
-            line.clear();
-            let read_res = tokio::select! {
-                biased;
-                () = cancel.cancelled() => {
-                    return Ok(GenMetrics { generated, cancelled: true, ..Default::default() });
-                }
-                res = reader.read_line(&mut line) => res,
-            };
-            let n = read_res
-                .map_err(|e| InferenceError::Execution(format!("UDS stream read error: {e}")))?;
-            if n == 0 {
-                break;
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<GenerateStreamFrame>(trimmed).map_err(|e| {
-                InferenceError::Execution(format!("decode NDJSON frame failed: {e}"))
-            })? {
-                GenerateStreamFrame::Tokens(batch) => {
-                    generated.extend_from_slice(&batch.tokens);
-                    if tx.send(batch).await.is_err() {
-                        return Ok(GenMetrics {
-                            generated,
-                            cancelled: true,
-                            ..Default::default()
-                        });
-                    }
-                }
-                GenerateStreamFrame::Done(metrics) => return Ok(*metrics),
-                GenerateStreamFrame::Error(msg) => return Err(InferenceError::Execution(msg)),
-            }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
         }
-        Err(InferenceError::Execution(
-            "runner UDS stream ended before Done frame".into(),
-        ))
+        match serde_json::from_str::<GenerateStreamFrame>(trimmed)
+            .map_err(|e| InferenceError::Execution(format!("decode NDJSON frame failed: {e}")))?
+        {
+            GenerateStreamFrame::Tokens(batch) => {
+                let Some(Ok(permit)) = cancel.run_until_cancelled(tx.reserve()).await else {
+                    break;
+                };
+                generated.extend_from_slice(&batch.tokens);
+                permit.send(batch);
+            }
+            GenerateStreamFrame::Done(metrics) => return Ok(*metrics),
+            GenerateStreamFrame::Error(msg) => return Err(InferenceError::Execution(msg)),
+        }
+    }
+    Ok(GenMetrics {
+        generated,
+        cancelled: true,
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_backpressured_stream_reports_only_forwarded_tokens() {
+        let mut frames = Vec::new();
+        write_ndjson_line(
+            &mut frames,
+            &GenerateStreamFrame::Tokens(TokenBatch::from_tokens(vec![12])),
+        )
+        .await
+        .unwrap();
+        write_ndjson_line(
+            &mut frames,
+            &GenerateStreamFrame::Tokens(TokenBatch::from_tokens(vec![34])),
+        )
+        .await
+        .unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let mut pump = pin!(receive_generation(frames.as_slice(), tx, cancel.clone()));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(pump.as_mut().poll(&mut cx).is_pending());
+        cancel.cancel();
+        let result = pump.as_mut().poll(&mut cx).map(|res| {
+            let metrics = res.unwrap();
+            (metrics.cancelled, metrics.generated)
+        });
+        assert_eq!(result, Poll::Ready((true, vec![12])));
+        assert_eq!(rx.try_recv().unwrap().tokens, [12]);
+        assert!(rx.is_closed());
     }
 }
