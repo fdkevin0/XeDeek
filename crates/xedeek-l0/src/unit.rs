@@ -25,7 +25,7 @@ macro_rules! define_kernel_units {
         }
 
         impl KernelUnit {
-            /// All 16 supported kernel units.
+            /// All supported kernel units.
             pub const ALL: [KernelUnit; [ $( $id ),* ].len()] = [ $( Self::$variant, )* ];
 
             /// Compiled object filename for unit extraction from CMake object outputs.
@@ -85,6 +85,8 @@ define_kernel_units! {
     Gqa64Sink = 14 => "esimd_gqa64_sink.cpp.o",
     /// Multi-Head Latent Attention (MLA) compressed KV, absorbed decode, XMX prefill, and `noaux_tc` router.
     Mla = 15 => "esimd_mla.cpp.o",
+    /// Mistral 5 (`NemoChonk`) Wide Residual, GDP Householder=3 recurrence, DSA indexer/MQA-1, and router.
+    NemoChonk = 16 => "esimd_nemochonk.cpp.o",
 }
 
 impl KernelUnit {

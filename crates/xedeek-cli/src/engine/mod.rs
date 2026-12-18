@@ -20,6 +20,7 @@ use xedeek_engine::gpt_oss::{GptOssLoadOptions, GptOssRunner};
 use xedeek_engine::hybrid_moe::{HybridMoeOptions, HybridMoeRunner};
 use xedeek_engine::inkling::{InklingLoadOptions, InklingRunner};
 use xedeek_engine::mla_moe::{MlaLoadOptions, MlaMoeRunner};
+use xedeek_engine::nemochonk::{NemoChonkLoadOptions, NemoChonkRunner};
 use xedeek_engine::qwen38_dense::{Qwen38DenseOptions, Qwen38DenseRunner};
 use xedeek_engine::qwen3_dense::{Qwen3DenseOptions, Qwen3DenseRunner};
 use xedeek_engine::spec_decode::{parse_adaptive_k_mode, SpecDecodeConfig};
@@ -218,10 +219,10 @@ fn normalize_optional_path(path: Option<&Path>) -> Option<&Path> {
     path.filter(|p| !p.as_os_str().is_empty())
 }
 
-/// Returns `true` when `path` is a local HuggingFace checkpoint directory containing `config.json`.
+/// Returns `true` when `path` is a local HuggingFace checkpoint directory containing `config.json` or Mistral `params.json`.
 #[must_use]
 pub fn is_hf_model_dir(path: &Path) -> bool {
-    path.is_dir() && path.join("config.json").is_file()
+    path.is_dir() && (path.join("config.json").is_file() || path.join("params.json").is_file())
 }
 
 fn resolve_effective_draft_path(spec: &ModelSpec) -> Option<&Path> {
@@ -481,6 +482,18 @@ impl DefaultEngineBuilder {
                     enable_eplb: true, kv_cache_dir, kv_cache_disk_gb, kv_cache_ttl_hours,
                 };
                 Arc::new(MlaMoeRunner::load(model_path, &opts)?)
+            }
+            ModelFamily::NemoChonk => {
+                let opts = NemoChonkLoadOptions {
+                    kernels_dir, max_ctx, prefill_chunk_m: 128, hot_experts_per_layer: None,
+                    cpu_threads, vram_cap_bytes: resolve_vram_cap_bytes(spec, xdg),
+                    vram_headroom_bytes: spec.vram_headroom_mb.unwrap_or(512) * 1024 * 1024,
+                    enable_eplb: true,
+                    load_mtp: spec.spec_enabled != Some(false),
+                    mtp_draft_k: spec.draft_k.map_or(3, |k| k.clamp(1, 3)),
+                    mtp_adaptive_k: spec_cfg.adaptive_k,
+                };
+                Arc::new(NemoChonkRunner::load(model_path, &opts)?)
             }
             ModelFamily::Eagle3Draft => bail!("model '{model_id}' at {} is an EAGLE-3 draft model and cannot be loaded as a target model", model_path.display()),
         };

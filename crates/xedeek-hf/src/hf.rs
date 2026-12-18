@@ -29,11 +29,13 @@ pub const MODELSCOPE_API_BASE_URL: &str = "https://modelscope.cn/api/v1/models";
 /// when [`RepoDownloadOptions::include_patterns`] is empty.
 pub const DEFAULT_REPO_INCLUDE_PATTERNS: &[&str] = &[
     "config.json",
+    "params.json",
     "configuration.json",
     "generation_config.json",
     "processor_config.json",
     "chat_template.jinja",
     "tokenizer.json",
+    "tekken.json",
     "tokenizer_config.json",
     "tokenizer-compat/tokenizer.json",
     "special_tokens_map.json",
@@ -41,6 +43,7 @@ pub const DEFAULT_REPO_INCLUDE_PATTERNS: &[&str] = &[
     "merges.txt",
     "*.safetensors",
     "model.safetensors.index.json",
+    "consolidated.safetensors.index.json",
     "encoding_*.py",
     "LICENSE*",
     "NOTICE*",

@@ -171,6 +171,13 @@ const DEEPSEEK_V3_SPEC: ChatTemplateSpec = ChatTemplateSpec {
     reasoning_only_after_last_user_query: true,
     ..BASE_SPEC
 };
+const MISTRAL5_SPEC: ChatTemplateSpec = ChatTemplateSpec {
+    bos: "<s>",
+    uses_native_tool_role: true,
+    history_think_open: "[THINK]",
+    history_think_close: "[/THINK]",
+    ..BASE_SPEC
+};
 
 /// Chat prompt formatting dialect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +202,8 @@ pub enum ChatTemplateStyle {
     Glm4,
     /// DeepSeek-V3 / R1 template (`<｜begin▁of▁sentence｜><｜User｜><｜Assistant｜>`).
     DeepSeekV3,
+    /// Mistral 5 (`NemoChonk`) Tekken template (`<s>[SYSTEM_PROMPT]...[MODEL_SETTINGS]...[INST]...[/INST][THINK]...[/THINK]...</s>`).
+    Mistral5,
 }
 
 impl ChatTemplateStyle {
@@ -212,6 +221,7 @@ impl ChatTemplateStyle {
             Self::Harmony => &HARMONY_SPEC,
             Self::Glm4 => &GLM4_SPEC,
             Self::DeepSeekV3 => &DEEPSEEK_V3_SPEC,
+            Self::Mistral5 => &MISTRAL5_SPEC,
         }
     }
 
@@ -408,7 +418,11 @@ pub(crate) fn match_dialect_markers(
     if has_added("<|start_header_id|>") && (!strict_tokens || has_added("<|eot_id|>")) {
         Some(ChatTemplateStyle::Llama3)
     } else if has_any("[INST]") && (!strict_tokens || has_any("[/INST]")) {
-        Some(ChatTemplateStyle::Mistral)
+        if has_any("[MODEL_SETTINGS]") && has_any("[THINK]") {
+            Some(ChatTemplateStyle::Mistral5)
+        } else {
+            Some(ChatTemplateStyle::Mistral)
+        }
     } else if has_added("<|message_model|>") || has_added("<|content_model_end_sampling|>") {
         Some(ChatTemplateStyle::Inkling)
     } else if has_added("<|channel|>")
@@ -496,6 +510,10 @@ pub(crate) fn normalize_minimal_tokenizer_json(
         "<｜tool▁call▁begin｜>",
         "<｜tool▁call▁end｜>",
         "<｜tool▁sep｜>",
+        "[THINK]",
+        "[/THINK]",
+        "[TOOL_CALLS]",
+        "[ARGS]",
     ];
 
     let mut added_to_vocab: Vec<(String, i64)> = Vec::new();

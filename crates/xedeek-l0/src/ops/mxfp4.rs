@@ -81,6 +81,33 @@ define_args! {
         "Active experts per token (`1..=16`)." top_k: i32,
         "Batch token count (`m > 0`)." m: i32,
     }
+
+    /// Typed arguments for [`Mxfp4Kernels::moe_mxfp4_up_relu2`].
+    pub struct MoeMxfp4UpRelu2Args {
+        "Input activations `[hidden]` FP16." x: u64,
+        "Packed expert non-gated up MXFP4 weights `[E, inter, hidden]`." experts_qw: u64,
+        "Expert UE8M0 block scales `[E, inter, hidden / 32]`." experts_sc: u64,
+        "Active expert slot IDs `[num_active]`." active_expert_ids: u64,
+        "Output intermediate activations `[num_active, inter]` FP16." out_mid: u64,
+        "Active expert count (`> 0`)." num_active: i32,
+        "Intermediate width (`> 0`, `% 16 == 0`)." inter: i32,
+        "Hidden width (`> 0`, `% 64 == 0`)." hidden: i32,
+        "Clamped squared-ReLU tanh clamp scale (`16.0` for Mistral 5; `<= 0` disables clamp)." clamp_scale: f32,
+    }
+
+    /// Typed arguments for [`Mxfp4Kernels::moe_mxfp4_up_relu2_grouped`].
+    pub struct MoeMxfp4UpRelu2GroupedArgs {
+        "Input activations `[m, hidden]` FP16." x: u64,
+        "Packed expert non-gated up MXFP4 weights `[E, inter, hidden]`." experts_qw: u64,
+        "Expert UE8M0 block scales `[E, inter, hidden / 32]`." experts_sc: u64,
+        "Grouped-batch metadata pointers." groups: MoeGroupBufs,
+        "Output intermediate activations FP16." out_mid: u64,
+        "Active expert group count (`> 0`)." num_groups: i32,
+        "Group token list stride (`> 0`)." group_stride: i32,
+        "Intermediate width (`> 0`, `% 16 == 0`)." inter: i32,
+        "Hidden width (`> 0`, `% 64 == 0`)." hidden: i32,
+        "Clamped squared-ReLU tanh clamp scale (`16.0` for Mistral 5; `<= 0` disables clamp)." clamp_scale: f32,
+    }
 }
 
 define_kernel_facade!(
@@ -272,6 +299,71 @@ impl Mxfp4Kernels<'_> {
             [
                 ptr: p.x, i32: p.hidden, i32: p.num_experts, ptr: p.router_w, i32: p.hidden / 32,
                 opt: p.router_bias, i32: p.top_k, ptr: p.out_ids, ptr: p.out_wts,
+            ],
+            signal, wait
+        )
+    }
+
+    /// Launch single-token (`M = 1`) non-gated `MXFP4_G32` active-expert Up-Projection + clamped squared-ReLU.
+    pub fn moe_mxfp4_up_relu2<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        p: &MoeMxfp4UpRelu2Args,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        check_moe_dims("moe_mxfp4_up_relu2", p.num_active, p.inter, p.hidden, 64)?;
+        let num_k_blocks = p.hidden / 64;
+        let sk = if num_k_blocks >= 4 {
+            4
+        } else if num_k_blocks >= 2 {
+            2
+        } else {
+            1
+        };
+        let sk_idx = HotKernel::moe_dn_sk_idx(sk).unwrap_or(0);
+        let (wg_tiles, num_tiles) = (16 / sk, p.inter / 16);
+        let total_tiles = p.num_active * num_tiles;
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeMxfp4UpRelu2 { sk_idx },
+            1d((wg_tiles * sk) as u32, ceil_div(total_tiles, wg_tiles) as u32),
+            [
+                i32: total_tiles, i32: num_tiles, ptr: p.active_expert_ids, i32: num_k_blocks,
+                ptr: p.experts_qw, u64: (p.inter as u64) * (p.hidden as u64) / 8,
+                ptr: p.experts_sc, u64: (p.inter as u64) * ((p.hidden / 32) as u64),
+                ptr: p.x, f32: p.clamp_scale, ptr: p.out_mid, i32: p.inter,
+            ],
+            signal, wait
+        )
+    }
+
+    /// Launch grouped multi-token non-gated `MXFP4_G32` Up-Projection + clamped squared-ReLU via XMX DPAS.
+    pub fn moe_mxfp4_up_relu2_grouped<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        p: &MoeMxfp4UpRelu2GroupedArgs,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        check_moe_grouped_dims(
+            "moe_mxfp4_up_relu2_grouped",
+            p.num_groups,
+            p.group_stride,
+            p.inter,
+            p.hidden,
+            64,
+        )?;
+        let num_tiles = p.inter / 16;
+        let wgs_per_group = ceil_div(num_tiles, 16);
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeMxfp4UpRelu2Grouped,
+            1d(16, (p.num_groups * wgs_per_group) as u32),
+            [
+                i32: wgs_per_group, ptr: p.groups.slots, ptr: p.groups.tok_cnt, i32: num_tiles,
+                ptr: p.experts_qw, u64: (p.inter as u64) * (p.hidden as u64) / 8,
+                ptr: p.experts_sc, u64: (p.inter as u64) * ((p.hidden / 32) as u64),
+                i32: p.hidden / 64, ptr: p.groups.tok_ids, i32: p.group_stride, ptr: p.groups.pair_ids,
+                i32: p.hidden, ptr: p.x, f32: p.clamp_scale, ptr: p.out_mid, i32: p.inter,
             ],
             signal, wait
         )

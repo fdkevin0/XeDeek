@@ -410,6 +410,9 @@ hot_kernels! {
         |t, u| t.for_sk(u, &SK_MOE_DN, |sk_idx| H::MoeMxfp4DownAccum { sk_idx }, |sk| format!("launch_moe_mxfp4_down_accum_implILi{sk}EE")),
     MoeMxfp4GateUpSwigluGrouped @ Mxfp4 ; sub1!(H::MoeMxfp4GateUpSwigluGrouped, "launch_moe_mxfp4_gate_up_swiglu_grouped_xmxE"),
     MoeMxfp4DownGroupedStage1 @ Mxfp4 ; sub1!(H::MoeMxfp4DownGroupedStage1, "launch_moe_mxfp4_down_grouped_xmx_stage1E"),
+    MoeMxfp4UpRelu2 { sk_idx: usize } @ Mxfp4 [3] => sk_idx ;
+        |t, u| t.for_sk(u, &SK_MOE_DN, |sk_idx| H::MoeMxfp4UpRelu2 { sk_idx }, |sk| format!("launch_moe_mxfp4_up_relu2_implILi{sk}EE")),
+    MoeMxfp4UpRelu2Grouped @ Mxfp4 ; sub1!(H::MoeMxfp4UpRelu2Grouped, "launch_moe_mxfp4_up_relu2_grouped_xmxE"),
     GptOssRouterTopk @ Mxfp4 ; sub1!(H::GptOssRouterTopk, "launch_gpt_oss_router_topkE"),
 
     // Gqa64Sink
@@ -437,6 +440,20 @@ hot_kernels! {
         t.sub(H::MlaUnabsorbedFlashPrefillSlab { is_d128: false }, u, "launch_mla_unabsorbed_flash_prefill_slab_implILi192ELi256EE");
         t.sub(H::MlaUnabsorbedFlashPrefillSlab { is_d128: true }, u, "launch_mla_unabsorbed_flash_prefill_slab_implILi128ELi128EE");
     },
+
+    // NemoChonk
+    NemoChonkClampedRelu2Inplace @ NemoChonk ; sub1!(H::NemoChonkClampedRelu2Inplace, "launch_clamped_relu2_inplaceE"),
+    NemoChonkWideResInit @ NemoChonk ; sub1!(H::NemoChonkWideResInit, "launch_wide_res_initE"),
+    NemoChonkWideResReadRmsnorm @ NemoChonk ; sub1!(H::NemoChonkWideResReadRmsnorm, "launch_wide_res_read_rmsnormE"),
+    NemoChonkWideResWrite @ NemoChonk ; sub1!(H::NemoChonkWideResWrite, "launch_wide_res_writeE"),
+    NemoChonkRouterTopk @ NemoChonk ; sub1!(H::NemoChonkRouterTopk, "launch_nemochonk_router_topkE"),
+    NemoChonkGdpStep @ NemoChonk ; sub1!(H::NemoChonkGdpStep, "launch_gdp_stepE"),
+    NemoChonkLayerNormF16 @ NemoChonk ; sub1!(H::NemoChonkLayerNormF16, "launch_layernorm_f16E"),
+    NemoChonkDsaKvScatter @ NemoChonk ; sub1!(H::NemoChonkDsaKvScatter, "launch_dsa_kv_scatterE"),
+    NemoChonkDsaIndexerScores @ NemoChonk ; sub1!(H::NemoChonkDsaIndexerScores, "launch_dsa_indexer_scoresE"),
+    NemoChonkDsaRadixTopk @ NemoChonk ; sub1!(H::NemoChonkDsaRadixTopk, "launch_dsa_radix_topkE"),
+    NemoChonkDsaMqa256Fwd @ NemoChonk ; sub1!(H::NemoChonkDsaMqa256Fwd, "launch_dsa_mqa256_fwdE"),
+    NemoChonkDsaMqa256SplitReduce @ NemoChonk ; sub1!(H::NemoChonkDsaMqa256SplitReduce, "launch_dsa_mqa256_split_reduceE"),
 }
 
 impl HotKernel {
@@ -661,7 +678,7 @@ mod tests {
 
     #[test]
     fn hot_kernel_indices_are_bijective_and_resolve_parity() {
-        assert_eq!(HOT_KERNEL_COUNT, 640);
+        assert_eq!(HOT_KERNEL_COUNT, 656);
         let mut units: [Vec<KernelMeta<'_>>; KernelUnit::ALL.len()] =
             std::array::from_fn(|_| Vec::new());
         units[KernelUnit::W4a16Gemv.id() as usize] = vec![
