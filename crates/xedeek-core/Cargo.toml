@@ -7,16 +7,20 @@ license.workspace = true
 repository.workspace = true
 description = "Core model configurations, XDG registry, preset resolution, and quantization layouts for XeDeek."
 
+[features]
+default = []
+schema = ["dep:schemars"]
+
 [dependencies]
 half.workspace = true
-schemars.workspace = true
+schemars = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
-tempfile.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

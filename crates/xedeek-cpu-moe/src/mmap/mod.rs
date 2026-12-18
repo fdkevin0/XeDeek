@@ -13,6 +13,7 @@ pub use direct_ple::{
     align_direct_range, direct_ple_slot_bytes, DirectPleReader, DirectReadReq,
     DIRECT_PLE_BLOCK_BYTES, DIRECT_PLE_MAX_BATCH,
 };
+pub(crate) use spill::open_unlinked_temp_file;
 pub use spill::{fs_available_bytes, TempFileMmap, TempFileMmapWriter};
 
 use std::fs::File;
@@ -82,27 +83,21 @@ impl Drop for PrewarmThreadGuard {
 /// Parses `MemAvailable` in bytes from Linux `/proc/meminfo` text.
 #[must_use]
 pub fn parse_meminfo_available_bytes(meminfo: &str) -> Option<u64> {
-    for line in meminfo.lines() {
-        if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
-            return kb.checked_mul(1024);
-        }
-    }
-    None
+    meminfo.lines().find_map(|line| {
+        line.strip_prefix("MemAvailable:")?
+            .split_whitespace()
+            .next()?
+            .parse::<u64>()
+            .ok()?
+            .checked_mul(1024)
+    })
 }
 
 /// Returns Linux `MemAvailable` in bytes from `/proc/meminfo`, or `None` if unavailable.
 #[must_use]
 pub fn host_mem_available_bytes() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-        parse_meminfo_available_bytes(&text)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    parse_meminfo_available_bytes(&text)
 }
 
 /// Read-only memory-mapped file handle with explicit kernel paging hints (`madvise`).
@@ -156,21 +151,6 @@ impl ReadOnlyMmap {
     /// ignoring `EINVAL`/`ENOSYS` when unsupported.
     pub fn advise_nohugepage(&self) -> Result<(), CpuMoeError> {
         direct_io::advise_ignore_unsupported(&self.mmap, Advice::NoHugePage)
-    }
-
-    /// Merges `[start, end)` byte ranges into sorted, non-overlapping 4 KiB page-aligned spans
-    /// clamped to `self.len()`.
-    #[must_use]
-    pub fn merge_page_ranges(&self, ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-        merge_page_ranges_with_len(ranges, self.mmap.len())
-    }
-
-    /// Spawns `num_threads` low-overhead background prewarm worker(s) to populate
-    /// page cache and PTEs sequentially across the entire mapping, then applies `MADV_RANDOM`.
-    pub fn prewarm_background_then_advise_random(&self, num_threads: usize) {
-        let len = self.mmap.len();
-        let _ = self.advise_hugepage();
-        self.prewarm_ranges_then_advise_random(vec![(0, len)], num_threads);
     }
 
     /// Spawns `num_threads` background prewarm worker(s) to populate page cache only for
@@ -272,12 +252,31 @@ impl ReadOnlyMmap {
 
     /// Returns an aligned `&[u32]` slice of `count` elements at `byte_offset`.
     pub fn slice_u32(&self, byte_offset: usize, count: usize) -> Result<&[u32], CpuMoeError> {
-        self.slice_typed::<u32>(byte_offset, count)
-    }
-
-    /// Returns an aligned `&[u16]` slice of `count` elements at `byte_offset`.
-    pub fn slice_u16(&self, byte_offset: usize, count: usize) -> Result<&[u16], CpuMoeError> {
-        self.slice_typed::<u16>(byte_offset, count)
+        let byte_len =
+            count
+                .checked_mul(std::mem::size_of::<u32>())
+                .ok_or(CpuMoeError::MmapOutOfBounds {
+                    offset: byte_offset,
+                    len: usize::MAX,
+                    file_len: self.mmap.len(),
+                })?;
+        self.check_bounds(byte_offset, byte_len)?;
+        let align = std::mem::align_of::<u32>();
+        if count == 0 {
+            return Ok(&[]);
+        }
+        // SAFETY: `byte_offset + byte_len <= self.mmap.len()` was just verified,
+        // and we verify pointer alignment before forming `&[u32]`.
+        let ptr = unsafe { self.mmap.as_ptr().add(byte_offset) };
+        if !(ptr as usize).is_multiple_of(align) {
+            return Err(CpuMoeError::MmapMisaligned {
+                offset: byte_offset,
+                align,
+            });
+        }
+        // SAFETY: `ptr` is non-null, `align`-aligned, valid for `count * size_of::<u32>()`
+        // bytes within the immutable read-only `Mmap` for lifetime `&self`.
+        Ok(unsafe { std::slice::from_raw_parts(ptr.cast::<u32>(), count) })
     }
 
     fn check_bounds(&self, offset: usize, len: usize) -> Result<(), CpuMoeError> {
@@ -291,34 +290,6 @@ impl ReadOnlyMmap {
             return Err(oob());
         }
         Ok(())
-    }
-
-    fn slice_typed<T>(&self, byte_offset: usize, count: usize) -> Result<&[T], CpuMoeError> {
-        let byte_len =
-            count
-                .checked_mul(std::mem::size_of::<T>())
-                .ok_or(CpuMoeError::MmapOutOfBounds {
-                    offset: byte_offset,
-                    len: usize::MAX,
-                    file_len: self.mmap.len(),
-                })?;
-        self.check_bounds(byte_offset, byte_len)?;
-        let align = std::mem::align_of::<T>();
-        if count == 0 {
-            return Ok(&[]);
-        }
-        // SAFETY: `byte_offset + byte_len <= self.mmap.len()` was just verified,
-        // and we verify pointer alignment before forming `&[T]`.
-        let ptr = unsafe { self.mmap.as_ptr().add(byte_offset) };
-        if !(ptr as usize).is_multiple_of(align) {
-            return Err(CpuMoeError::MmapMisaligned {
-                offset: byte_offset,
-                align,
-            });
-        }
-        // SAFETY: `ptr` is non-null, `align`-aligned, valid for `count * size_of::<T>()`
-        // bytes within the immutable read-only `Mmap` for lifetime `&self`.
-        Ok(unsafe { std::slice::from_raw_parts(ptr.cast::<T>(), count) })
     }
 }
 

@@ -1,19 +1,10 @@
-//! Persistent Zen 4 AVX-512 cold-expert execution engine (`M=1`, `M=1..8`, prefill, L3 prefetch).
+//! Persistent Zen 4 AVX-512 cold-expert execution engine (`M=1`, `M=1..8`, prefill).
 
-use std::hint::spin_loop;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use crate::dispatch::{run_dn, run_gu};
 use crate::error::CpuMoeError;
-use crate::grouped::{
-    eval_grouped_core, prefetch_experts_l3 as grouped_prefetch, tile_range_for_tid, GroupList,
-};
-use crate::mmap::InferenceActiveGuard;
-use crate::scratch::{
-    ensure_expert_rem, ensure_zeroed, validate_common, OutBuf, ScratchBuffers, SyncMutPtr,
-};
-use crate::simd_util::{convert_f32_to_f16, prepare_x_bias_from_f32, prepare_x_f32};
+use crate::grouped::{eval_grouped_core, GroupList};
+use crate::scratch::{check_y_out_f16, ScratchBuffers};
 use crate::spin_pool::SpinPool;
 use crate::types::{
     resolve_cpu_moe_isa, resolve_cpu_moe_isa_for, CpuExpertBatchGroup, CpuExpertPrefillGroup,
@@ -123,30 +114,6 @@ impl CpuMoeEngine {
             .unwrap_or_else(|| resolve_cpu_moe_isa_for(fmt))
     }
 
-    /// Evaluates `M=1` cold experts and writes weighted sum into `y_out_f32[hidden]`.
-    pub fn eval_cold_experts_f32(
-        &self,
-        gu_fmt: MoeWeightFormat,
-        dn_fmt: MoeWeightFormat,
-        x_f16: &[u16],
-        experts: &[CpuExpertView<'_>],
-        route_weights: &[f32],
-        hidden: usize,
-        inter: usize,
-        y_out_f32: &mut [f32],
-    ) -> Result<(), CpuMoeError> {
-        self.eval_m1_checked(
-            gu_fmt,
-            dn_fmt,
-            x_f16,
-            experts,
-            route_weights,
-            hidden,
-            inter,
-            OutBuf::F32(y_out_f32),
-        )
-    }
-
     /// Evaluates `M=1` cold experts and converts output to IEEE-754 FP16 bits.
     pub fn eval_cold_experts_f16(
         &self,
@@ -159,234 +126,15 @@ impl CpuMoeEngine {
         inter: usize,
         y_out_f16: &mut [u16],
     ) -> Result<(), CpuMoeError> {
-        self.eval_m1_checked(
-            gu_fmt,
-            dn_fmt,
-            x_f16,
-            experts,
-            route_weights,
-            hidden,
-            inter,
-            OutBuf::F16(y_out_f16),
-        )
-    }
-
-    fn eval_m1_checked(
-        &self,
-        gu_fmt: MoeWeightFormat,
-        dn_fmt: MoeWeightFormat,
-        x_f16: &[u16],
-        experts: &[CpuExpertView<'_>],
-        route_weights: &[f32],
-        hidden: usize,
-        inter: usize,
-        mut out: OutBuf<'_>,
-    ) -> Result<(), CpuMoeError> {
-        out.check_len(hidden)?;
-        if experts.is_empty() {
-            out.fill_zero(hidden);
-            return Ok(());
-        }
-        validate_m1(gu_fmt, dn_fmt, x_f16, experts, route_weights, hidden, inter)?;
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let EngineState { pool, scratch: sc } = &mut *st;
-        let (gu_isa, dn_isa) = (self.active_isa_for(gu_fmt), self.active_isa_for(dn_fmt));
-        match out {
-            OutBuf::F32(y32) => Self::eval_m1_inner(
-                pool,
-                sc,
-                gu_isa,
-                dn_isa,
-                gu_fmt,
-                dn_fmt,
-                x_f16,
-                experts,
-                route_weights,
-                hidden,
-                inter,
-                y32,
-            ),
-            OutBuf::F16(y16) => {
-                ensure_zeroed(&mut sc.y_f32, hidden);
-                let mut y_tmp = std::mem::take(&mut sc.y_f32);
-                Self::eval_m1_inner(
-                    pool,
-                    sc,
-                    gu_isa,
-                    dn_isa,
-                    gu_fmt,
-                    dn_fmt,
-                    x_f16,
-                    experts,
-                    route_weights,
-                    hidden,
-                    inter,
-                    &mut y_tmp[..hidden],
-                );
-                convert_f32_to_f16(&y_tmp[..hidden], &mut y16[..hidden]);
-                sc.y_f32 = y_tmp;
-            }
-        }
-        Ok(())
-    }
-
-    fn eval_m1_inner(
-        pool: &mut SpinPool,
-        sc: &mut ScratchBuffers,
-        gu_isa: CpuMoeIsa,
-        dn_isa: CpuMoeIsa,
-        gu_fmt: MoeWeightFormat,
-        dn_fmt: MoeWeightFormat,
-        x_f16: &[u16],
-        experts: &[CpuExpertView<'_>],
-        route_weights: &[f32],
-        hidden: usize,
-        inter: usize,
-        y_out_f32: &mut [f32],
-    ) {
-        let _inference_guard = InferenceActiveGuard::acquire();
-        let (x_grps, dn_grp) = (hidden / gu_fmt.group_size(), dn_fmt.group_size());
-        let (mid_grps, tiles_per_mid_grp) = (inter / dn_grp, dn_grp / 16);
-        let (gu_qw_s, gu_sc_s) = (x_grps * gu_fmt.u32_per_tile_group(), x_grps * 16);
-        let (dn_qw_s, dn_sc_s) = (mid_grps * dn_fmt.u32_per_tile_group(), mid_grps * 16);
-        let (num_cold, dn_tiles) = (experts.len(), hidden / 16);
-        let total_gu_groups = num_cold * mid_grps;
-
-        ensure_zeroed(&mut sc.x_f32, hidden);
-        ensure_zeroed(&mut sc.x_bias, x_grps);
-        ensure_zeroed(&mut sc.mid_f32, num_cold * inter);
-        ensure_zeroed(&mut sc.mid_bias, total_gu_groups);
-        ensure_expert_rem(&mut sc.expert_rem, num_cold);
-        for slot in &sc.expert_rem[..num_cold] {
-            slot.0.store(mid_grps, Ordering::Relaxed);
-        }
-        let ScratchBuffers {
-            x_f32,
-            x_bias,
-            mid_f32,
-            mid_bias,
-            expert_rem,
-            ..
-        } = sc;
-        let expert_rem = &expert_rem[..num_cold];
-
-        prepare_x_f32(
-            gu_isa,
-            gu_fmt,
-            &x_f16[..hidden],
-            &mut x_f32[..hidden],
-            &mut x_bias[..x_grps],
-            hidden,
-        );
-        let nt = pool.num_threads();
-        let (mid_p, midb_p) = (
-            SyncMutPtr::new(mid_f32.as_mut_ptr()),
-            SyncMutPtr::new(mid_bias.as_mut_ptr()),
-        );
-        let y_p = SyncMutPtr::new(y_out_f32.as_mut_ptr());
-
-        // Single SpinPool barrier: each thread completes its Pass 1 `gate_up + silu` groups,
-        // releasing per-expert counters, then immediately pipelines into Pass 2 `down_proj`
-        // as each expert becomes ready. Deadlock-free because Pass 1 finishes unconditionally
-        // before any thread polls `expert_rem`.
-        pool.run(|tid, _| {
-            let (b, end) = (
-                (total_gu_groups * tid) / nt,
-                (total_gu_groups * (tid + 1)) / nt,
-            );
-            let mut cur = b;
-            while cur < end {
-                let (e, kg_b) = (cur / mid_grps, cur % mid_grps);
-                let kg_e = mid_grps.min(kg_b + (end - cur));
-                let n_grp = kg_e - kg_b;
-                let (tb, te) = (kg_b * tiles_per_mid_grp, kg_e * tiles_per_mid_grp);
-                let ex = &experts[e];
-                // SAFETY: `(e, kg_b..kg_e)` maps to strictly disjoint slices across `tid`s.
-                let m_dst = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        mid_p.ptr().add(e * inter + kg_b * dn_grp),
-                        n_grp * dn_grp,
-                    )
-                };
-                // SAFETY: `(e, kg_b..kg_e)` maps to strictly disjoint bias elements across `tid`s.
-                let mb_dst = unsafe {
-                    std::slice::from_raw_parts_mut(midb_p.ptr().add(e * mid_grps + kg_b), n_grp)
-                };
-                run_gu(
-                    gu_isa,
-                    gu_fmt,
-                    x_f32,
-                    x_bias,
-                    &ex.gate_up_qw[2 * tb * gu_qw_s..],
-                    &ex.gate_up_sc[2 * tb * gu_sc_s..],
-                    m_dst,
-                    0,
-                    te - tb,
-                    hidden,
-                );
-                prepare_x_bias_from_f32(dn_isa, dn_fmt, m_dst, mb_dst, n_grp * dn_grp);
-                expert_rem[e].0.fetch_sub(n_grp, Ordering::Release);
-                cur += n_grp;
-            }
-
-            let (tb, te, chunk_cols) = tile_range_for_tid(dn_tiles, nt, tid);
-            if tb >= te {
-                return;
-            }
-            // SAFETY: `[tb * 16 .. tb * 16 + chunk_cols]` is strictly disjoint across `tid`s.
-            let y_slice =
-                unsafe { std::slice::from_raw_parts_mut(y_p.ptr().add(tb * 16), chunk_cols) };
-            for (e, ex) in experts.iter().enumerate() {
-                while expert_rem[e].0.load(Ordering::Acquire) != 0 {
-                    spin_loop();
-                }
-                // SAFETY: `expert_rem[e] == 0` with Acquire guarantees all Pass 1 writes to
-                // `mid_f32[e * inter..(e + 1) * inter]` and `mid_bias[e * mid_grps..(e + 1) * mid_grps]`
-                // happened-before this read.
-                let m_slice =
-                    unsafe { std::slice::from_raw_parts(mid_p.ptr().add(e * inter), inter) };
-                // SAFETY: Same Acquire synchronization guarantees `mid_bias[e * mid_grps..]` is fully initialized and read-only here.
-                let mb_slice =
-                    unsafe { std::slice::from_raw_parts(midb_p.ptr().add(e * mid_grps), mid_grps) };
-                run_dn(
-                    dn_isa,
-                    dn_fmt,
-                    m_slice,
-                    mb_slice,
-                    &ex.down_qw[tb * dn_qw_s..],
-                    &ex.down_sc[tb * dn_sc_s..],
-                    y_slice,
-                    route_weights[e],
-                    e > 0,
-                    0,
-                    te - tb,
-                    inter,
-                );
-            }
-        });
-    }
-
-    /// Grouped multi-token (`1 <= num_tokens <= 8`) cold-expert evaluation into FP32 `y_out_f32`.
-    pub fn eval_cold_experts_batch_f32(
-        &self,
-        gu_fmt: MoeWeightFormat,
-        dn_fmt: MoeWeightFormat,
-        x_f16: &[u16],
-        num_tokens: usize,
-        groups: &[CpuExpertBatchGroup<'_>],
-        hidden: usize,
-        inter: usize,
-        y_out_f32: &mut [f32],
-    ) -> Result<(), CpuMoeError> {
         self.eval_grouped_checked(
             gu_fmt,
             dn_fmt,
             x_f16,
-            num_tokens,
-            GroupList::Batch(groups),
+            1,
+            GroupList::Single(experts, route_weights),
             hidden,
             inter,
-            OutBuf::F32(y_out_f32),
+            y_out_f16,
         )
     }
 
@@ -410,31 +158,7 @@ impl CpuMoeEngine {
             GroupList::Batch(groups),
             hidden,
             inter,
-            OutBuf::F16(y_out_f16),
-        )
-    }
-
-    /// Grouped arbitrary-`M` prefill cold-expert evaluation into FP32 `y_out_f32`.
-    pub fn eval_cold_experts_prefill_f32(
-        &self,
-        gu_fmt: MoeWeightFormat,
-        dn_fmt: MoeWeightFormat,
-        x_f16: &[u16],
-        num_tokens: usize,
-        groups: &[CpuExpertPrefillGroup<'_>],
-        hidden: usize,
-        inter: usize,
-        y_out_f32: &mut [f32],
-    ) -> Result<(), CpuMoeError> {
-        self.eval_grouped_checked(
-            gu_fmt,
-            dn_fmt,
-            x_f16,
-            num_tokens,
-            GroupList::Prefill(groups),
-            hidden,
-            inter,
-            OutBuf::F32(y_out_f32),
+            y_out_f16,
         )
     }
 
@@ -458,7 +182,7 @@ impl CpuMoeEngine {
             GroupList::Prefill(groups),
             hidden,
             inter,
-            OutBuf::F16(y_out_f16),
+            y_out_f16,
         )
     }
 
@@ -471,7 +195,7 @@ impl CpuMoeEngine {
         groups: GroupList<'_>,
         hidden: usize,
         inter: usize,
-        out: OutBuf<'_>,
+        y_out_f16: &mut [u16],
     ) -> Result<(), CpuMoeError> {
         if num_tokens == 0 {
             return Ok(());
@@ -484,7 +208,7 @@ impl CpuMoeEngine {
         let total = num_tokens
             .checked_mul(hidden)
             .ok_or(CpuMoeError::InvalidArgument("num_tokens * hidden overflow"))?;
-        out.check_len(total)?;
+        check_y_out_f16(y_out_f16, total)?;
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let EngineState { pool, scratch } = &mut *st;
         eval_grouped_core(
@@ -499,37 +223,7 @@ impl CpuMoeEngine {
             groups,
             hidden,
             inter,
-            out,
+            y_out_f16,
         )
     }
-
-    /// Prefetches cold expert weights into L3 cache (`_MM_HINT_T2`) in parallel, aborting on `stop_flag`.
-    pub fn prefetch_experts_l3(&self, views: &[CpuExpertView<'_>], stop_flag: Option<&AtomicBool>) {
-        let _inference_guard = InferenceActiveGuard::acquire();
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        grouped_prefetch(&mut st.pool, views, stop_flag);
-    }
-}
-
-fn validate_m1(
-    gu_fmt: MoeWeightFormat,
-    dn_fmt: MoeWeightFormat,
-    x_f16: &[u16],
-    experts: &[CpuExpertView<'_>],
-    route_weights: &[f32],
-    hidden: usize,
-    inter: usize,
-) -> Result<(), CpuMoeError> {
-    validate_common(gu_fmt, dn_fmt, x_f16, 1, hidden, inter)?;
-    if route_weights.len() < experts.len() {
-        return Err(CpuMoeError::BufferLengthMismatch {
-            what: "route_weights",
-            expected: experts.len(),
-            actual: route_weights.len(),
-        });
-    }
-    for ex in experts {
-        ex.validate(gu_fmt, dn_fmt, hidden, inter)?;
-    }
-    Ok(())
 }

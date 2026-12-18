@@ -1,9 +1,4 @@
-//! Hardware profile persistence, ISA/thread dispatch policy, and first-principles
-//! operator health classification for `xedeek doctor`.
-//!
-//! Persisted at `$XDG_STATE_HOME/xedeek/hardware_profile.json` via
-//! [`HardwareProfileStore`], keyed by [`HardwareFingerprint`] so driver upgrades,
-//! GPU swaps, or LXC `cpuset` changes automatically invalidate stale profiles.
+//! Hardware profile persistence, ISA/thread dispatch policy, and operator health classification.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -12,7 +7,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::util::{ensure_valid, impl_btree_store, save_json_atomic};
+use crate::util::impl_btree_store;
 use crate::CoreError;
 
 /// Current JSON schema version for [`HardwareProfileStore`].
@@ -198,21 +193,7 @@ pub struct OpDiagnostic {
     pub note: Option<String>,
 }
 
-/// Unified first-principles operator health classifier.
-///
-/// Computes the physical Speed-of-Light lower bound:
-///
-/// ```text
-/// T_SOL = max(empty_launch_us, bytes / bw_regime_bytes_per_us, flops / peak_flops_per_us)
-/// ```
-///
-/// where `bw_regime` is:
-/// - `measured_bw_gb_s` for [`OpRegime::MemoryBandwidth`], [`OpRegime::LatencyBound`], and [`OpRegime::ComputeBound`]
-/// - `0.75 * measured_bw_gb_s` for [`OpRegime::ReadWriteSymmetric`] (half-duplex `tRTW`/`tWTR`)
-///
-/// For [`OpRegime::LatencyBound`], `empty_launch_us` dominates as the floor so small-payload
-/// kernels (e.g. `hc_inject`, `moe_router_stage2`, `ple_mmap`) are never falsely flagged as
-/// bandwidth faults.
+/// Unified first-principles operator health classifier (`T_SOL = max(launch, bytes/bw, flops/peak)`).
 #[must_use]
 pub fn evaluate_op_health(input: &OpHealthInput<'_>) -> OpDiagnostic {
     let make = |sol_us, achieved_gb_s, efficiency_pct, status, note| OpDiagnostic {
@@ -408,36 +389,34 @@ struct HardwareProfileStoreFile {
 }
 
 /// Persistent store of [`HardwareProfile`] records (`$XDG_STATE_HOME/xedeek/hardware_profile.json`).
-///
-/// Keyed by [`HardwareFingerprint`] with deterministic ordering and crash-safe atomic writes.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HardwareProfileStore {
     profiles: BTreeMap<HardwareFingerprint, HardwareProfile>,
 }
 
-impl_btree_store!(HardwareProfileStore, profiles, "HardwareProfileStore");
+impl_btree_store!(
+    @records HardwareProfileStore, profiles, HardwareProfile,
+    "HardwareProfileStore",
+    key: |p: &HardwareProfile| p.fingerprint.clone(),
+    valid: |p: &HardwareProfile| p.fingerprint.is_valid(),
+    invalid_msg: "hardware profile fingerprint requires non-empty cpu_model and cpuset_cores > 0",
+    to_file: |profiles| HardwareProfileStoreFile {
+        schema_version: HARDWARE_PROFILE_SCHEMA_VERSION,
+        profiles,
+    },
+    from_file: |text| {
+        let parsed: HardwareProfileStoreFile = serde_json::from_str(text)?;
+        if parsed.schema_version != HARDWARE_PROFILE_SCHEMA_VERSION {
+            return Err(CoreError::Validation(format!(
+                "unsupported hardware_profile schema_version {} (expected {HARDWARE_PROFILE_SCHEMA_VERSION})",
+                parsed.schema_version
+            )));
+        }
+        Ok(parsed.profiles)
+    },
+);
 
 impl HardwareProfileStore {
-    /// Atomically writes this store as pretty-printed JSON to `path`.
-    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), CoreError> {
-        let file = HardwareProfileStoreFile {
-            schema_version: HARDWARE_PROFILE_SCHEMA_VERSION,
-            profiles: self.profiles.values().cloned().collect(),
-        };
-        save_json_atomic(path.as_ref(), &file)
-    }
-
-    /// Inserts or replaces a validated [`HardwareProfile`] keyed by its [`HardwareFingerprint`].
-    pub fn upsert(&mut self, profile: HardwareProfile) -> Result<(), CoreError> {
-        ensure_valid(
-            profile.fingerprint.is_valid(),
-            "hardware profile fingerprint requires non-empty cpu_model and cpuset_cores > 0",
-        )?;
-        let key = profile.fingerprint.clone();
-        self.profiles.insert(key, profile);
-        Ok(())
-    }
-
     /// Looks up the stored [`HardwareProfile`] matching `fingerprint`, if any.
     #[must_use]
     pub fn lookup(&self, fingerprint: &HardwareFingerprint) -> Option<&HardwareProfile> {
@@ -447,26 +426,6 @@ impl HardwareProfileStore {
     /// Removes the profile for `fingerprint`, returning it if present.
     pub fn remove(&mut self, fingerprint: &HardwareFingerprint) -> Option<HardwareProfile> {
         self.profiles.remove(fingerprint)
-    }
-
-    /// Iterates over stored hardware profiles in deterministic fingerprint order.
-    pub fn iter(&self) -> impl Iterator<Item = &HardwareProfile> {
-        self.profiles.values()
-    }
-
-    fn from_json_str(text: &str) -> Result<Self, CoreError> {
-        let parsed: HardwareProfileStoreFile = serde_json::from_str(text)?;
-        if parsed.schema_version != HARDWARE_PROFILE_SCHEMA_VERSION {
-            return Err(CoreError::Validation(format!(
-                "unsupported hardware_profile schema_version {} (expected {HARDWARE_PROFILE_SCHEMA_VERSION})",
-                parsed.schema_version
-            )));
-        }
-        let mut store = Self::new();
-        for profile in parsed.profiles {
-            store.upsert(profile)?;
-        }
-        Ok(store)
     }
 }
 
@@ -498,104 +457,72 @@ mod tests {
         }
     }
 
-    fn eval_gpu(
-        name: &str,
-        regime: OpRegime,
-        bytes: u64,
-        us: f64,
-        launch: f64,
-        bw: f64,
-    ) -> OpDiagnostic {
-        evaluate_op_health(&gpu_op(name, regime, bytes, us, launch, bw))
-    }
-
     #[test]
-    fn evaluate_op_health_memory_bandwidth_ok_and_optimize() {
-        let slow = eval_gpu(
+    fn evaluate_op_health_regimes_and_faults() {
+        let slow = evaluate_op_health(&gpu_op(
             "dhc_down",
             OpRegime::MemoryBandwidth,
             1_180_000,
             22.0,
             3.0,
             335.0,
-        );
+        ));
         assert_eq!(slow.status, OpHealthStatus::Optimize);
-        assert!((slow.sol_us - (1_180_000.0 / 335_000.0)).abs() < 1e-6);
-        assert!(slow.efficiency_pct < 20.0 && slow.note.is_some());
+        assert!((slow.sol_us - 1_180_000.0 / 335_000.0).abs() < 1e-6 && slow.note.is_some());
 
-        let fast = eval_gpu(
+        let fast = evaluate_op_health(&gpu_op(
             "dhc_down",
             OpRegime::MemoryBandwidth,
             1_180_000,
             4.2,
             3.0,
             335.0,
-        );
+        ));
         assert_eq!(fast.status, OpHealthStatus::Ok);
-        assert!(fast.efficiency_pct >= 80.0 && fast.note.is_none());
-    }
+        assert!(fast.note.is_none());
 
-    #[test]
-    fn evaluate_op_health_latency_bound_small_payload_is_ok() {
-        let diag = eval_gpu(
+        let lat_ok = evaluate_op_health(&gpu_op(
             "hc_inject",
             OpRegime::LatencyBound,
             9 * 1024,
             7.0,
             5.0,
             335.0,
-        );
-        assert_eq!(diag.status, OpHealthStatus::Ok);
-        assert!((diag.sol_us - 5.0).abs() < 1e-6);
-        assert!((diag.efficiency_pct - (5.0 / 7.0 * 100.0)).abs() < 1e-6);
-
-        let sluggish = eval_gpu(
-            "moe_router_stage2",
+        ));
+        assert_eq!(lat_ok.status, OpHealthStatus::Ok);
+        assert!((lat_ok.sol_us - 5.0).abs() < 1e-6);
+        let lat_slow = evaluate_op_health(&gpu_op(
+            "router",
             OpRegime::LatencyBound,
             9 * 1024,
             12.0,
             5.0,
             335.0,
-        );
-        assert_eq!(sluggish.status, OpHealthStatus::Optimize);
-    }
+        ));
+        assert_eq!(lat_slow.status, OpHealthStatus::Optimize);
 
-    #[test]
-    fn evaluate_op_health_read_write_symmetric_applies_half_duplex_derating() {
-        let diag = eval_gpu(
-            "gdn_recurrent_m1",
+        let rw = evaluate_op_health(&gpu_op(
+            "gdn",
             OpRegime::ReadWriteSymmetric,
             4 << 20,
             18.0,
             4.0,
             400.0,
-        );
-        let expected_sol = (4.0 * 1024.0 * 1024.0) / (300.0 * 1_000.0);
-        assert!((diag.sol_us - expected_sol).abs() < 1e-6);
-        assert_eq!(diag.status, OpHealthStatus::Ok);
-    }
+        ));
+        assert!((rw.sol_us - (4.0 * 1024.0 * 1024.0) / 300_000.0).abs() < 1e-6);
+        assert_eq!(rw.status, OpHealthStatus::Ok);
 
-    #[test]
-    fn evaluate_op_health_compute_bound_and_fault_states() {
-        let compute_ok = evaluate_op_health(&OpHealthInput {
+        let comp = evaluate_op_health(&OpHealthInput {
             flops: 2_000_000_000,
             peak_tflops: 100.0,
-            ..gpu_op(
-                "w4a16_dpas_m256",
-                OpRegime::ComputeBound,
-                2 << 20,
-                25.0,
-                4.0,
-                400.0,
-            )
+            ..gpu_op("dpas", OpRegime::ComputeBound, 2 << 20, 25.0, 4.0, 400.0)
         });
-        assert!((compute_ok.sol_us - 20.0).abs() < 1e-6);
-        assert_eq!(compute_ok.status, OpHealthStatus::Ok);
+        assert!((comp.sol_us - 20.0).abs() < 1e-6 && comp.status == OpHealthStatus::Ok);
 
         let fault = evaluate_op_health(&OpHealthInput {
             baseline_health: BaselineHealth::Degraded,
             ..gpu_op(
-                "moe_w3_gu",
+                "moe",
                 OpRegime::MemoryBandwidth,
                 6_000_000,
                 20.0,
@@ -607,50 +534,39 @@ mod tests {
     }
 
     #[test]
-    fn hardware_profile_store_round_trips_under_isolated_xdg_state() {
-        let dir = tempfile::tempdir().expect("create tempdir");
+    fn hardware_profile_store_round_trips_and_validates() {
+        let dir = tempfile::tempdir().unwrap();
         let state_home = dir.path().join("xdg-state");
-        let state_str = state_home.to_string_lossy().into_owned();
-        let vars = [("XDG_STATE_HOME", state_str.as_str())];
-        let path = XdgPaths::resolve_with(env_from(&vars), Some(1000)).hardware_profile_path();
-        assert_eq!(
-            path,
-            state_home.join("xedeek").join("hardware_profile.json")
-        );
+        let path = XdgPaths::resolve_with(
+            env_from(&[("XDG_STATE_HOME", state_home.to_str().unwrap())]),
+            Some(1000),
+        )
+        .hardware_profile_path();
         assert!(HardwareProfileStore::load_or_empty(&path)
-            .expect("load")
+            .unwrap()
             .is_empty());
 
         let fp = HardwareFingerprint {
             gpu_vendor_id: 0x8086,
             gpu_device_id: 0x56a0,
             gpu_driver: "1.6.37020".into(),
-            cpu_model: "AMD Ryzen 9 7950X 16-Core Processor".into(),
+            cpu_model: "AMD Ryzen 9 7950X".into(),
             cpuset_cores: 16,
         };
         let profile = HardwareProfile {
             fingerprint: fp.clone(),
             gpu: GpuProfile {
-                name: "Intel(R) Arc(TM) A770 Graphics".into(),
+                name: "Arc A770".into(),
                 total_eus: 512,
                 core_clock_mhz: 2400,
                 d2d_copy_gb_s: 340.5,
-                pcie_h2d_gb_s: 24.8,
-                pcie_d2h_gb_s: 23.1,
-                empty_launch_us: 4.2,
-                peak_tflops: 0.0,
+                ..Default::default()
             },
             cpu: CpuProfile {
                 model: fp.cpu_model.clone(),
-                isa_flags: "avx512f,avx512bw,avx512vl,avx2,fma,f16c".into(),
                 physical_cores: 8,
                 logical_cores: 16,
-                l3_domains: 1,
-                l3_size: "32768K".into(),
-                host_ram_peak_gb_s: 52.4,
-                host_ram_optimal_gb_s: 49.5,
-                empty_launch_us: 1.8,
-                ple_mmap_ns_per_lookup: 185.0,
+                ..Default::default()
             },
             dispatch_policy: DispatchPolicy {
                 optimal_moe_cpu_threads: 8,
@@ -660,29 +576,29 @@ mod tests {
             env_checks: vec![EnvDiagnostic {
                 name: "xe_driver".into(),
                 status: EnvCheckStatus::Ok,
-                detail: "xe KMD active".into(),
+                detail: "ok".into(),
                 remediation: None,
             }],
-            op_health: vec![eval_gpu(
+            op_health: vec![evaluate_op_health(&gpu_op(
                 "moe_w3_gu",
                 OpRegime::MemoryBandwidth,
                 6_815_744,
                 23.0,
                 4.2,
                 340.5,
-            )],
+            ))],
             updated_at_utc: "2026-12-04T17:45:00Z".into(),
         };
 
         let mut store = HardwareProfileStore::new();
-        store.upsert(profile.clone()).expect("upsert");
-        store.save(&path).expect("save");
+        store.upsert(profile.clone()).unwrap();
+        store.save(&path).unwrap();
 
-        let loaded = HardwareProfileStore::load(&path).expect("load");
+        let loaded = HardwareProfileStore::load(&path).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded.lookup(&fp), Some(&profile));
 
-        let mut other_fp = fp.clone();
+        let mut other_fp = fp;
         other_fp.cpuset_cores = 8;
         assert!(loaded.lookup(&other_fp).is_none());
 

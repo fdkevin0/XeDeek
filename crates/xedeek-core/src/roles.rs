@@ -1,6 +1,4 @@
-//! Typed enum definitions for packed tensor data types and attention output gates.
-//!
-//! `AttnGateType` discriminants match the C++ ESIMD kernel ABI (`src/kernels/esimd_abi_types.hpp`).
+//! Typed enum definitions for packed tensor data types and attention output gates (C++ ESIMD ABI).
 
 use crate::quant::nvfp4::Nvfp4G16Spec;
 use crate::quant::q8::Q8G128Spec;
@@ -50,10 +48,6 @@ macro_rules! impl_quant_conversions {
     ($ty:ty, $role:literal, $expected:literal, { $($var:ident => ($dtype:ident, $label:literal)),+ $(,)? }) => {
         impl $ty {
             /// Converts a [`TensorDType`] into this quantization format.
-            ///
-            /// # Errors
-            ///
-            /// Returns [`CoreError::Validation`] if `dtype` is unsupported.
             pub fn from_tensor_dtype(dtype: TensorDType) -> Result<Self, CoreError> {
                 match dtype {
                     $(TensorDType::$dtype => Ok(Self::$var),)+

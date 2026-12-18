@@ -1,18 +1,4 @@
-//! Unified `NVFP4_G16` (`4.50 bpp`) tiled layout for Intel Arc ESIMD and XMX DPAS.
-//!
-//! Matches NVIDIA ModelOpt / OCP microscaling NVFP4 (`E2M1` 4-bit weights, `FP8_E4M3FN`
-//! per-group-16 scales, and per-tensor/per-expert `f32` `global_scale = weight_scale_2`):
-//!
-//! $$W_{n,k} = \text{E2M1}(\text{nibble}_{n,k}) \times \text{FP8\_E4M3}(\text{scale}_{n,\lfloor k/16 \rfloor}) \times \text{global\_scale}$$
-//!
-//! - 8 consecutive `K` nibbles (`4` bytes) are packed little-endian into one `u32`
-//!   (nibble `j` at bits `4*j..=4*j+3`; low nibble = even `k`, high nibble = odd `k`).
-//! - Physical `qweight` layout: `[n_tile][k_blk64][k_sub (0..7)][n_in (0..15)]` of `u32`
-//!   (`512 B` per `(n_tile, k_blk64)` = two 256-byte LSC block loads).
-//! - Physical `scales` layout: `[n_tile][k_blk64][g (0..3)][n_in (0..15)]` of raw `FP8_E4M3FN` `u8`
-//!   (`64 B` per `(n_tile, k_blk64)` = one 64-byte LSC cache-line load).
-//! - Each group `g` (`16` K-elements × `16` N-rows) maps 1-to-1 to a single Intel Xe XMX DPAS
-//!   `K=16` step, and every `E2M1 × FP8_E4M3FN` product is 0-ULP exact in IEEE-754 binary16.
+//! Unified `NVFP4_G16` (`4.50 bpp`, E2M1 + FP8 E4M3FN group-16) tiled layout for ESIMD and XMX DPAS.
 
 use crate::quant::{
     check_len_eq, dequantize_unpack_fp4, impl_fp4_spec, inv_pos, ref_gemm_f16_x_f32_w, slice_amax,
@@ -44,10 +30,6 @@ impl Nvfp4G16Spec {
 impl_fp4_spec!(Nvfp4G16Spec);
 
 /// Validates that `n > 0`, `k > 0`, `n % 16 == 0`, and `k % 64 == 0`.
-///
-/// # Errors
-///
-/// Returns [`CoreError::InvalidShape`] if any condition fails.
 pub fn validate_nvfp4_shape(n: usize, k: usize) -> Result<(), CoreError> {
     validate_tiled_shape(
         n,
@@ -63,6 +45,13 @@ pub fn validate_nvfp4_shape(n: usize, k: usize) -> Result<(), CoreError> {
 #[inline]
 pub const fn decode_e2m1_nibble(nib: u8) -> f32 {
     NVFP4_E2M1_LUT[(nib & 0x0F) as usize]
+}
+
+/// Exact 256-entry OCP FP8 E4M3FN -> FP32 lookup table (`S=1, E=4, M=3, bias=7`; NaN mapped to `0.0`).
+#[must_use]
+pub fn fp8_e4m3fn_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| core::array::from_fn(|bits| decode_fp8_e4m3_to_f32(bits as u8)))
 }
 
 /// Decodes a single OCP `FP8_E4M3FN` byte to `f32` (`0x7F`/`0xFF` decode to `0.0` as invalid NaN).
@@ -120,14 +109,7 @@ pub fn encode_f32_to_e2m1_nibble(val: f32) -> u8 {
     }
 }
 
-/// Losslessly repacks row-major HuggingFace NVFP4 tensors (`weight [n, k/2]` `U8` +
-/// `weight_scale [n, k/16]` `FP8_E4M3FN`) into XeDeek tiled `(qweight [u32], scales [u8])`.
-///
-/// Performs pure index transposition with zero dequantization or rounding.
-///
-/// # Errors
-///
-/// Returns [`CoreError::InvalidShape`] or [`CoreError::BufferLengthMismatch`] on invalid inputs.
+/// Losslessly repacks row-major HuggingFace NVFP4 tensors into XeDeek tiled `(qweight, scales)`.
 pub fn repack_row_major_nvfp4_g16(
     raw_weights_u8: &[u8],
     raw_scales_fp8: &[u8],
@@ -160,12 +142,7 @@ pub fn repack_row_major_nvfp4_g16(
     Ok((qweight, scales))
 }
 
-/// Interleaves tiled `gate [inter, hidden]` and `up [inter, hidden]` `NVFP4_G16` buffers at
-/// `TILE_N = 16` granularity (`[gate_tile_0, up_tile_0, ...]`) for fused MoE SwiGLU kernels.
-///
-/// # Errors
-///
-/// Returns [`CoreError::InvalidShape`] or [`CoreError::BufferLengthMismatch`] on invalid inputs.
+/// Interleaves tiled `gate` and `up` `NVFP4_G16` buffers at `TILE_N = 16` granularity.
 pub fn interleave_nvfp4_gate_up(
     gate_qw: &[u32],
     gate_sc: &[u8],
@@ -199,13 +176,6 @@ pub fn interleave_nvfp4_gate_up(
 }
 
 /// Reference FP32 -> `NVFP4_G16` quantizer producing tiled `(qweight, scales, global_scale)`.
-///
-/// Uses the NVIDIA ModelOpt two-level scaling convention:
-/// `global_scale = amax / (448.0 * 6.0)`, `block_scale = fp8_e4m3(blk_max / (6.0 * global_scale))`.
-///
-/// # Errors
-///
-/// Returns [`CoreError::InvalidShape`] or [`CoreError::BufferLengthMismatch`] on invalid inputs.
 pub fn quantize_pack_nvfp4_g16(
     src_row_major: &[f32],
     n: usize,
@@ -260,10 +230,6 @@ pub fn quantize_pack_nvfp4_g16(
 }
 
 /// Unpacks tiled `NVFP4_G16` buffers back into dense row-major FP32 `W[n, k]`.
-///
-/// # Errors
-///
-/// Returns [`CoreError::InvalidShape`] or [`CoreError::BufferLengthMismatch`] on invalid inputs.
 pub fn dequantize_unpack_nvfp4_g16(
     qweight: &[u32],
     scales: &[u8],
@@ -283,10 +249,6 @@ pub fn dequantize_unpack_nvfp4_g16(
 }
 
 /// Exact CPU FP32 reference GEMM `Y[m, n] = X_f16[m, k] * W_nvfp4^T`.
-///
-/// # Errors
-///
-/// Returns [`CoreError::InvalidShape`] or [`CoreError::BufferLengthMismatch`] on invalid inputs.
 pub fn ref_gemm_nvfp4_g16(
     x_f16: &[u16],
     qweight: &[u32],

@@ -9,9 +9,14 @@ description = "OpenAI-compatible Axum HTTP/SSE inference server and daemon contr
 
 [dependencies]
 async-trait.workspace = true
-axum = "0.8"
+axum = { version = "0.8", default-features = false, features = [
+  "http1",
+  "json",
+  "tokio",
+] }
 base64.workspace = true
 bytes.workspace = true
+futures-core.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
@@ -26,7 +31,6 @@ tokio = { workspace = true, features = [
   "time",
   "io-util",
 ] }
-tokio-stream = "0.1"
 tokio-util.workspace = true
 tower-http = { version = "0.6", features = ["cors"] }
 tracing.workspace = true

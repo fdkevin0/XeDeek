@@ -6,11 +6,7 @@
 //! 3. `reasoning`: `<think>...</think>` separation (`enable_thinking=true`) + exact isolated answer.
 //! 4. `tools`: two-turn tool-calling round-trip with verbatim secret passcode extraction.
 //! 5. `needle`: long-context needle retrieval (~85% depth) + Turn-2 warm prefix-cache hit.
-//!
-//! Optionally monitors peak Linux DRM VRAM/GTT residency (via [`xedeek_runtime::telemetry::probe_drm_fdinfo`])
-//! plus host `VmRSS` for a running server PID and enforces `--memory-cap-gib`.
 
-pub mod client;
 pub mod gates;
 pub mod memory;
 pub mod prompts;
@@ -22,18 +18,16 @@ use std::time::Duration;
 
 use tokio::sync::Semaphore;
 
-pub use client::{
-    extract_cached_tokens, parse_json_chat_response, parse_sse_chat_payload, ChatCompletionRequest,
-    ChatCompletionResponse, OpenAiQualifyClient, ResponseMode,
+pub use crate::client::{
+    ChatCompletionRequest, ChatCompletionResponse, HttpDaemonClient, ResponseMode,
 };
 pub use gates::{
     extract_tool_call, gate_chat, gate_load, gate_needle, gate_reasoning, gate_tools,
-    ChatGateResult, ExtractedToolCall, GateResults, LoadGateResult, NeedleGateResult,
-    ReasoningGateResult, ToolsGateResult,
+    ExtractedToolCall, GateResult, GateResults,
 };
 pub use memory::{
-    sample_proc_memory, MemoryGatePolicy, MemoryMonitor, MemoryProbeFn, MemorySummary,
-    MemoryTracker, ProcMemorySample,
+    sample_proc_memory, MemoryGatePolicy, MemoryProbeFn, MemorySummary, PeakMemoryMetrics,
+    ProcMemoryMonitor, ProcMemorySample, ProcMemoryTracker,
 };
 pub use prompts::{
     build_needle_haystack, contains_isolated_answer, count_replacement_chars, detect_looping,
@@ -46,6 +40,10 @@ pub use report::{format_qualify_summary, QualifyReport, QUALIFY_SCHEMA_VERSION};
 /// Runtime configuration for [`run_qualify`].
 #[derive(Debug, Clone)]
 pub struct QualifyConfig {
+    /// Target model identifier listed by `/v1/models` and sent to `/v1/chat/completions`.
+    pub model: String,
+    /// Wire transport mode (`Json` or `Stream`).
+    pub mode: ResponseMode,
     /// Target haystack context tokens for the `needle` gate (default `16384`).
     pub needle_ctx: usize,
     /// Maximum concurrent gates (`1` runs strictly sequentially in canonical order).
@@ -57,6 +55,8 @@ pub struct QualifyConfig {
 impl Default for QualifyConfig {
     fn default() -> Self {
         Self {
+            model: String::new(),
+            mode: ResponseMode::Json,
             needle_ctx: 16_384,
             concurrency: 1,
             memory_policy: MemoryGatePolicy::Skip,
@@ -80,7 +80,7 @@ impl QualifyConfig {
 
 /// Runs all 5 qualification gates against `client` using `panel` and `config`.
 pub async fn run_qualify(
-    client: &OpenAiQualifyClient,
+    client: &HttpDaemonClient,
     panel: &PromptPanel,
     config: &QualifyConfig,
 ) -> QualifyReport {
@@ -91,83 +91,64 @@ pub async fn run_qualify(
             cap_gib,
             interval,
             proc_root,
-        } => Some(MemoryMonitor::spawn_proc(
+        } => Some((
             *pid,
-            *cap_gib,
-            *interval,
-            proc_root.clone(),
+            ProcMemoryMonitor::spawn_proc(*pid, *cap_gib, *interval, proc_root.clone()),
         )),
     };
 
-    let gates = execute_gates(client, panel, config.needle_ctx, config.concurrency).await;
+    let gates = execute_gates(client, panel, config).await;
     let memory = match monitor {
-        Some(m) => Some(m.stop_and_summary().await),
+        Some((pid, m)) => Some(m.stop().await.qualify_summary(pid)),
         None => None,
     };
 
-    QualifyReport::build(client.base_url(), client.model(), gates, memory)
+    QualifyReport::build(client.base_url(), &config.model, gates, memory)
 }
 
 /// Runs all 5 qualification gates with an injected [`MemoryProbeFn`] seam for deterministic
 /// offline VRAM-cap testing (no live `/proc` or sleeps required).
 pub async fn run_qualify_with_memory_probe(
-    client: &OpenAiQualifyClient,
+    client: &HttpDaemonClient,
     panel: &PromptPanel,
-    needle_ctx: usize,
-    concurrency: usize,
+    config: &QualifyConfig,
     pid: u32,
     cap_gib: Option<f64>,
     probe: MemoryProbeFn,
 ) -> QualifyReport {
-    let monitor = MemoryMonitor::spawn_with_probe(pid, cap_gib, Duration::from_secs(60), probe);
-    let gates = execute_gates(client, panel, needle_ctx, concurrency).await;
-    let memory = Some(monitor.stop_and_summary().await);
-    QualifyReport::build(client.base_url(), client.model(), gates, memory)
+    let monitor = ProcMemoryMonitor::spawn_with_probe(cap_gib, Duration::from_secs(60), probe);
+    let gates = execute_gates(client, panel, config).await;
+    let memory = Some(monitor.stop().await.qualify_summary(pid));
+    QualifyReport::build(client.base_url(), &config.model, gates, memory)
 }
 
 async fn execute_gates(
-    client: &OpenAiQualifyClient,
+    client: &HttpDaemonClient,
     panel: &PromptPanel,
-    needle_ctx: usize,
-    concurrency: usize,
+    config: &QualifyConfig,
 ) -> GateResults {
-    let max_conc = concurrency.max(1);
-    if max_conc == 1 {
-        let load = gate_load(client).await;
-        let chat = gate_chat(client, panel).await;
-        let reasoning = gate_reasoning(client, panel).await;
-        let tools = gate_tools(client, panel).await;
-        let needle = gate_needle(client, panel, needle_ctx).await;
-        return GateResults {
-            load,
-            chat,
-            reasoning,
-            tools,
-            needle,
-        };
-    }
-
-    let sem = Arc::new(Semaphore::new(max_conc));
+    let sem = Arc::new(Semaphore::new(config.concurrency.max(1)));
+    let (model, mode, needle_ctx) = (config.model.as_str(), config.mode, config.needle_ctx);
     let (load, chat, reasoning, tools, needle) = tokio::join!(
         async {
             let _permit = sem.acquire().await;
-            gate_load(client).await
+            gate_load(client, model).await
         },
         async {
             let _permit = sem.acquire().await;
-            gate_chat(client, panel).await
+            gate_chat(client, model, mode, panel).await
         },
         async {
             let _permit = sem.acquire().await;
-            gate_reasoning(client, panel).await
+            gate_reasoning(client, model, mode, panel).await
         },
         async {
             let _permit = sem.acquire().await;
-            gate_tools(client, panel).await
+            gate_tools(client, model, mode, panel).await
         },
         async {
             let _permit = sem.acquire().await;
-            gate_needle(client, panel, needle_ctx).await
+            gate_needle(client, model, mode, panel, needle_ctx).await
         },
     );
 

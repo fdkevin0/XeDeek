@@ -7,18 +7,20 @@ use std::time::Instant;
 
 use crate::kv::KV_PAGE_TOKENS;
 use crate::policy::{
-    dflash2_step_concentration, dflash2_survival_cutoff, topk_softmax_prob, topk_token_unary_prob,
-    AdaptiveKController, ChainLookupIndex, DraftDistribution, PromptLookupIndex,
-    CHAIN_DEFAULT_MIN_MATCH_LEN,
+    dflash2_step_concentration, topk_softmax_prob, topk_token_unary_prob, AdaptiveKConfig,
+    AdaptiveKController, ChainLookupIndex, PromptLookupIndex,
 };
 use xedeek_runtime::api::GenerateRequest;
-use xedeek_runtime::sampler::{DraftDist, TokenSampler};
+use xedeek_runtime::sampler::DraftDist;
 
-use crate::causal_actor::spec_helpers::make_adaptive_k_config;
 use crate::causal_target::{CustomSpecOutput, SpecDecodeConfig, SpeculativeStats, MAX_VERIFY_M};
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::qwen3_dense::eagle3::{Eagle3Drafter, EAGLE_AUX_QUEUE_CAP, EAGLE_CHUNK_M};
 use crate::qwen3_dense::loader::DenseLoaded;
+use crate::spec_driver::{
+    copy_recent_window, initial_recent, new_sampler, verify_round, RoundPolicy, RoundReport,
+    SpecIndexes,
+};
 use crate::EngineError;
 
 impl DenseLoaded {
@@ -125,39 +127,17 @@ impl DenseLoaded {
         self.save_eagle_nvme(eagle, prompt_ids, cached_blocks, full_blocks, &final_b_aux)?;
         let prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0;
 
-        let mut sampler = (!greedy).then(|| TokenSampler::new(req.sampling.clone()));
-        let mut recent = Vec::new();
-        if !greedy && req.sampling.penalty_window > 0 {
-            recent.extend_from_slice(
-                &prompt_ids[prompt_ids.len().saturating_sub(req.sampling.penalty_window)..],
-            );
-        }
+        let mut sampler = new_sampler(req);
+        let mut recent = initial_recent(prompt_ids, &req.sampling, 0);
         if let (Some(smp), Some(mut l)) = (sampler.as_mut(), logits_opt) {
             cur_tok = smp.sample(&mut l, &recent);
             recent.push(cur_tok);
         }
 
         let (mut lookup, mut chain) = (PromptLookupIndex::new(), ChainLookupIndex::new());
-        let use_chain = cfg.use_prompt_lookup && cfg.lookup_chain > 0;
-        for &t in prompt_ids {
-            if cfg.use_prompt_lookup {
-                lookup.push(t);
-            }
-            if use_chain {
-                chain.push(t);
-            }
-        }
+        let mut idx = SpecIndexes::new(&mut lookup, &mut chain, &cfg);
         let mut generated = Vec::with_capacity(max_gen);
-        push_tok(
-            &mut generated,
-            &mut lookup,
-            &mut chain,
-            cfg.use_prompt_lookup,
-            use_chain,
-            &mut recent,
-            false,
-            cur_tok,
-        );
+        idx.begin(prompt_ids, &mut generated, cur_tok);
         // Exclude the prefill-emitted token so `fill_custom_spec` computes `(N - 1) / decode_s`.
         let mut stats = SpeculativeStats {
             prefill_ms,
@@ -177,10 +157,10 @@ impl DenseLoaded {
         }
 
         let mut adaptive =
-            AdaptiveKController::new(make_adaptive_k_config(cfg.adaptive_k, cfg.draft_k, 8));
+            AdaptiveKController::new(AdaptiveKConfig::for_draft_k(cfg.adaptive_k, cfg.draft_k, 8));
         let (mut cur_pos, mut eagle_kv_pos, mut aux_in_queue) =
             (prompt_ids.len(), prompt_ids.len() - 1, 1usize);
-        let (mut cooldown, mut cutoff) = (0usize, cfg.draft_conf.clamp(0.0, 1.0));
+        let mut policy = RoundPolicy::new(cfg.draft_conf.clamp(0.0, 1.0));
         let mut history = prompt_ids.clone();
         history.push(cur_tok);
         let (mut batch, mut ddists) = ([0i32; 8], [DraftDist::default(); 8]);
@@ -201,16 +181,7 @@ impl DenseLoaded {
                 } else {
                     nt
                 };
-                push_tok(
-                    &mut generated,
-                    &mut lookup,
-                    &mut chain,
-                    cfg.use_prompt_lookup,
-                    use_chain,
-                    &mut recent,
-                    !greedy,
-                    tok,
-                );
+                idx.emit(&mut generated, &mut recent, !greedy, tok);
                 history.push(tok);
                 (cur_tok, cur_pos, stats.verify_rounds, stats.total_emitted) = (
                     tok,
@@ -228,21 +199,18 @@ impl DenseLoaded {
                 continue;
             }
             let max_rem = (max_gen - generated.len()).min(max_k);
-            let (mut k, mut used_lookup) = (0usize, false);
-            if cfg.use_prompt_lookup && cooldown == 0 {
-                let kl = lookup.match_draft(cfg.draft_k.min(7), max_rem, &mut batch[1..]);
-                if kl >= 2 {
-                    (k, batch[0], used_lookup) = (kl, cur_tok, true);
-                    if !greedy {
-                        for d in &mut ddists[..k] {
-                            *d = DraftDist::point_mass(0);
-                        }
-                        for i in 0..k {
-                            ddists[i] = DraftDist::point_mass(batch[i + 1]);
-                        }
-                    }
-                }
+            let mut k = 0usize;
+            if policy.lookup_ready() {
+                k = idx.lookup_draft(
+                    cfg.draft_k.min(7),
+                    max_rem,
+                    cur_tok,
+                    &mut batch,
+                    &mut ddists,
+                    greedy,
+                );
             }
+            let used_lookup = k > 0;
             let td0 = Instant::now();
             if !used_lookup {
                 if aux_in_queue > 8 {
@@ -263,11 +231,8 @@ impl DenseLoaded {
                 let n_pending = cur_pos - eagle_kv_pos;
                 let k_plan = adaptive.select_k(max_rem);
                 batch[0] = cur_tok;
-                let win = req.sampling.penalty_window;
-                draft_recent.clear();
-                if !greedy && win > 0 && !recent.is_empty() {
-                    draft_recent.extend_from_slice(&recent[recent.len().saturating_sub(win)..]);
-                }
+                let (win, cutoff) = (req.sampling.penalty_window, policy.cutoff());
+                copy_recent_window(&mut draft_recent, &recent, win);
                 let (mut survival, mut actual_k) = (1.0f32, 0usize);
                 for s in 0..k_plan {
                     let embed_mmap = &self.embed_tokens_f16;
@@ -300,12 +265,11 @@ impl DenseLoaded {
                     }
                     if let Some(smp) = sampler.as_mut() {
                         let dist = smp.build_draft_dist_from_topk(&dvals, &dids, &draft_recent);
-                        if s >= 1 && cutoff > 0.0 {
-                            let pdist = to_policy_dist(&dist);
-                            if survival * dflash2_step_concentration(&dvals, &dids, &pdist) < cutoff
-                            {
-                                break;
-                            }
+                        if s >= 1
+                            && cutoff > 0.0
+                            && survival * dflash2_step_concentration(&dvals, &dids, &dist) < cutoff
+                        {
+                            break;
                         }
                         let d_tok = smp.sample_from_draft_dist(&dist);
                         ddists[s] = dist;
@@ -330,22 +294,7 @@ impl DenseLoaded {
                     }
                     actual_k = s + 1;
                 }
-                k = actual_k;
-                if use_chain && k < max_rem {
-                    let mut app = [0i32; 7];
-                    let na = chain.extend_after_draft(
-                        &batch[1..=k],
-                        &mut app[..cfg.lookup_chain.min(max_rem - k)],
-                        CHAIN_DEFAULT_MIN_MATCH_LEN,
-                    );
-                    batch[1 + k..1 + k + na].copy_from_slice(&app[..na]);
-                    if !greedy {
-                        for t in k..k + na {
-                            ddists[t] = DraftDist::point_mass(batch[t + 1]);
-                        }
-                    }
-                    k += na;
-                }
+                k = idx.extend_chain(actual_k, max_rem, &mut batch, &mut ddists, greedy);
             }
             let round_draft_ms = td0.elapsed().as_secs_f64() * 1000.0;
             stats.draft_ms += round_draft_ms;
@@ -360,71 +309,22 @@ impl DenseLoaded {
                 &mut vids,
             )?;
             let (gen_before, pos_before) = (generated.len(), cur_pos);
-            let (mut accepted, mut all_acc, mut hit_eos) = (0usize, true, false);
-            for i in 0..k {
-                let r = i * LM_VERIFY_TOPK;
-                let (acc, tok) = if let Some(smp) = sampler.as_mut() {
-                    let res = smp.verify_draft_from_topk(
-                        &vvals[r..r + LM_VERIFY_TOPK],
-                        &vids[r..r + LM_VERIFY_TOPK],
-                        batch[i + 1],
-                        &ddists[i],
-                        &recent,
-                    );
-                    (res.accepted, res.token)
-                } else {
-                    (vids[r] == batch[i + 1], vids[r])
-                };
-                push_tok(
-                    &mut generated,
-                    &mut lookup,
-                    &mut chain,
-                    cfg.use_prompt_lookup,
-                    use_chain,
-                    &mut recent,
-                    !greedy,
-                    tok,
-                );
-                history.push(tok);
-                if acc {
-                    accepted += 1;
-                    if (req.eos_id >= 0 && tok == req.eos_id) || generated.len() >= max_gen {
-                        all_acc = false;
-                        hit_eos = req.eos_id >= 0 && tok == req.eos_id;
-                        break;
-                    }
-                } else {
-                    (cur_tok, all_acc) = (tok, false);
-                    if req.eos_id >= 0 && tok == req.eos_id {
-                        hit_eos = true;
-                    }
-                    break;
-                }
-            }
-            if all_acc && generated.len() < max_gen {
-                let r = k * LM_VERIFY_TOPK;
-                cur_tok = sampler.as_mut().map_or(vids[r], |smp| {
-                    smp.sample_from_topk(
-                        &vvals[r..r + LM_VERIFY_TOPK],
-                        &vids[r..r + LM_VERIFY_TOPK],
-                        &recent,
-                    )
-                });
-                push_tok(
-                    &mut generated,
-                    &mut lookup,
-                    &mut chain,
-                    cfg.use_prompt_lookup,
-                    use_chain,
-                    &mut recent,
-                    !greedy,
-                    cur_tok,
-                );
-                history.push(cur_tok);
-                if req.eos_id >= 0 && cur_tok == req.eos_id {
-                    hit_eos = true;
-                }
-            }
+            let v = verify_round(
+                &mut idx,
+                k,
+                &batch,
+                &vvals,
+                &vids,
+                &ddists,
+                sampler.as_mut(),
+                &mut recent,
+                &mut generated,
+                max_gen,
+                req.eos_id,
+                cur_tok,
+            );
+            cur_tok = v.cur_tok;
+            history.extend_from_slice(&generated[gen_before..]);
             let emitted = generated.len() - gen_before;
             cur_pos += emitted;
             if emitted > 0 {
@@ -454,33 +354,26 @@ impl DenseLoaded {
             }
             let round_verify_ms = tv0.elapsed().as_secs_f64() * 1000.0;
             stats.verify_ms += round_verify_ms;
-            if used_lookup {
-                stats.lookup_rounds += 1;
-                stats.lookup_accepted += accepted;
-                if accepted == 0 {
-                    cooldown = 2;
-                }
-                adaptive.observe_lookup_round(accepted);
-            } else {
-                cooldown = cooldown.saturating_sub(1);
-                adaptive.observe_neural_round(
-                    k as i32,
-                    accepted as i32,
-                    round_draft_ms,
-                    round_verify_ms,
-                    all_acc,
-                );
-                cutoff = dflash2_survival_cutoff(&adaptive, k, cfg.draft_conf);
-            }
+            policy.observe(
+                &mut adaptive,
+                &mut stats,
+                &RoundReport {
+                    used_lookup,
+                    planned_k: k,
+                    k,
+                    accepted: v.accepted,
+                    all_accepted: v.all_accepted,
+                    draft_ms: round_draft_ms,
+                    verify_ms: round_verify_ms,
+                },
+            );
             stats.verify_rounds += 1;
-            stats.total_draft_proposed += k;
-            stats.total_draft_accepted += accepted;
             stats.total_emitted += emitted;
             if emitted > 0 && !on_batch(&generated[gen_before..]) {
                 stats.cancelled = true;
                 break;
             }
-            if hit_eos {
+            if v.hit_eos {
                 break;
             }
         }
@@ -559,35 +452,5 @@ impl DenseLoaded {
             .kv
             .capture_slot_pages_d2h(0, list, stage, prefix.len())?;
         eagle.store_nvme_checkpoint(list, stage, prefix, t_blob, final_b_aux)
-    }
-}
-
-fn to_policy_dist(d: &DraftDist) -> DraftDistribution {
-    DraftDistribution {
-        count: d.count,
-        ids: d.ids,
-        probs: d.probs,
-    }
-}
-
-fn push_tok(
-    generated: &mut Vec<i32>,
-    lookup: &mut PromptLookupIndex,
-    chain: &mut ChainLookupIndex,
-    use_lookup: bool,
-    use_chain: bool,
-    recent: &mut Vec<i32>,
-    track_recent: bool,
-    tok: i32,
-) {
-    generated.push(tok);
-    if use_lookup {
-        lookup.push(tok);
-    }
-    if use_chain {
-        chain.push(tok);
-    }
-    if track_recent {
-        recent.push(tok);
     }
 }

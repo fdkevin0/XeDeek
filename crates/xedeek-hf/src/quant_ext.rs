@@ -6,10 +6,18 @@
 
 use bytemuck::cast_slice;
 use rayon::prelude::*;
-use xedeek_core::quant::q8::Q8G128Spec;
-use xedeek_core::quant::w3a16::{validate_w3a16_shape, W3A16G64Spec};
-use xedeek_core::quant::w4a16::{validate_w4a16_shape, W4A16G128Spec};
-use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
+pub use xedeek_core::quant::mxfp4::ue8m0_lut;
+pub use xedeek_core::quant::nvfp4::fp8_e4m3fn_lut;
+use xedeek_core::quant::nvfp4::NVFP4_E2M1_LUT;
+use xedeek_core::quant::q8::{dequantize_unpack_q8_g128, quantize_q8_group_into_tile, Q8G128Spec};
+use xedeek_core::quant::w3a16::{
+    pack_w3_split_plane_into_tile, quantize_w3a16_group_into_tile, validate_w3a16_shape,
+    W3A16G64Spec,
+};
+use xedeek_core::quant::w4a16::{
+    quantize_w4a16_group_into_tile, validate_w4a16_shape, W4A16G128Spec,
+};
+use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits, sym_f16_scale};
 use xedeek_core::TensorDType;
 
 use crate::HfError;
@@ -101,11 +109,6 @@ pub const AUTOGPTQ_SYM_QZEROS_WORD: u32 = 0x7777_7777;
 /// symmetric 3-bit quantization (`zp = 4`, stored as `zp - 1 = 3`, `0b011` repeated 32 times).
 pub const AUTOGPTQ_SYM_QZEROS_3BIT_WORDS: [u32; 3] = [0xDB6D_B6DB, 0xB6DB_6DB6, 0x6DB6_DB6D];
 
-/// 16-entry NVFP4 E2M1 nibble lookup table.
-pub const NVFP4_E2M1_LUT: [f32; 16] = [
-    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
-];
-
 fn check_len(label: &str, expected: usize, actual: usize) -> Result<(), HfError> {
     if actual != expected {
         return Err(HfError::InvalidShape(format!(
@@ -113,33 +116,6 @@ fn check_len(label: &str, expected: usize, actual: usize) -> Result<(), HfError>
         )));
     }
     Ok(())
-}
-
-#[inline]
-fn sym_f16_scale(vals: &[f32], qmax: f32) -> (u16, f32) {
-    let max_abs = vals.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
-    let scale_h = f32_to_f16_bits(max_abs / qmax);
-    let q_scale = f16_bits_to_f32(scale_h);
-    (scale_h, if q_scale > 0.0 { 1.0 / q_scale } else { 0.0 })
-}
-
-#[inline]
-fn pack_w3_split_plane(
-    u_vals: &[u32; W3A16G64Spec::GROUP_SIZE],
-    qw_tile: &mut [u32],
-    kg: usize,
-    lane: usize,
-) {
-    let blk_base = kg * W3A16G64Spec::U32_PER_TILE_GROUP;
-    for p in 0..W3A16G64Spec::LO2_SUBS_PER_GROUP {
-        let lo2_word = (0..16).fold(0u32, |w, j| w | ((u_vals[p * 16 + j] & 3) << (2 * j)));
-        qw_tile[blk_base + p * W3A16G64Spec::TILE_N + lane] = lo2_word;
-    }
-    for q in 0..W3A16G64Spec::HI1_SUBS_PER_GROUP {
-        let hi1_word = (0..32).fold(0u32, |w, j| w | (((u_vals[q * 32 + j] >> 2) & 1) << j));
-        qw_tile[blk_base + W3A16G64Spec::LO2_U32_PER_GROUP + q * W3A16G64Spec::TILE_N + lane] =
-            hi1_word;
-    }
 }
 
 trait QuantSpec: Sync {
@@ -156,27 +132,6 @@ trait QuantSpec: Sync {
         kg: usize,
         lane: usize,
     );
-}
-
-#[inline]
-fn quantize_sym_subgroups<S: QuantSpec>(
-    grp: &[f32],
-    qw_tile: &mut [u32],
-    sc_tile: &mut [u16],
-    (kg, lane): (usize, usize),
-    qmax: f32,
-    pack_per_u32: usize,
-    encode: impl Fn(f32, f32) -> u32,
-) {
-    let (scale_h, inv) = sym_f16_scale(grp, qmax);
-    sc_tile[kg * S::TILE_N + lane] = scale_h;
-    let (subs, bits) = (S::GROUP_SIZE / pack_per_u32, 32 / pack_per_u32);
-    for sub in 0..subs {
-        let base = sub * pack_per_u32;
-        let packed =
-            (0..pack_per_u32).fold(0u32, |w, j| w | (encode(grp[base + j], inv) << (bits * j)));
-        qw_tile[(kg * subs + sub) * S::TILE_N + lane] = packed;
-    }
 }
 
 impl QuantSpec for W4A16G128Spec {
@@ -200,18 +155,7 @@ impl QuantSpec for W4A16G128Spec {
         kg: usize,
         lane: usize,
     ) {
-        quantize_sym_subgroups::<Self>(
-            grp,
-            qw_tile,
-            sc_tile,
-            (kg, lane),
-            7.0,
-            Self::PACK_PER_U32,
-            |v, inv| {
-                ((((v * inv).round_ties_even() as i32).clamp(-8, 7) + Self::ZERO_OFFSET) as u32)
-                    & 0xF
-            },
-        );
+        quantize_w4a16_group_into_tile(grp, qw_tile, sc_tile, kg, lane);
     }
 }
 
@@ -236,15 +180,7 @@ impl QuantSpec for Q8G128Spec {
         kg: usize,
         lane: usize,
     ) {
-        quantize_sym_subgroups::<Self>(
-            grp,
-            qw_tile,
-            sc_tile,
-            (kg, lane),
-            127.0,
-            Self::PACK_PER_U32,
-            |v, inv| u32::from((((v * inv).round_ties_even() as i32).clamp(-127, 127) as i8) as u8),
-        );
+        quantize_q8_group_into_tile(grp, qw_tile, sc_tile, kg, lane);
     }
 }
 
@@ -274,38 +210,7 @@ impl QuantSpec for W3A16G64Spec {
             0.650, 0.675, 0.700, 0.725, 0.750, 0.775, 0.800, 0.825, 0.850, 0.875, 0.900, 0.925,
             0.950, 0.975, 1.000,
         ];
-        let (max_pos, max_neg) = grp
-            .iter()
-            .fold((0.0f32, 0.0f32), |(p, n), &v| (p.max(v), n.max(-v)));
-        let s0 = (max_pos / 3.0).max(max_neg / 4.0);
-        let (mut best_err, mut best_scale_h) = (f32::INFINITY, 0u16);
-        for &mult in &MULT_GRID {
-            let cand_h = f32_to_f16_bits(s0 * mult);
-            let cand_f32 = f16_bits_to_f32(cand_h);
-            let inv_s = if cand_f32 > 0.0 { 1.0 / cand_f32 } else { 0.0 };
-            let err: f32 = grp
-                .iter()
-                .map(|&v| {
-                    let d = v - (v * inv_s).round_ties_even().clamp(-4.0, 3.0) * cand_f32;
-                    d * d
-                })
-                .sum();
-            if err < best_err {
-                (best_err, best_scale_h) = (err, cand_h);
-            }
-        }
-        let scale_f32 = f16_bits_to_f32(best_scale_h);
-        let inv_scale = if scale_f32 > 0.0 {
-            1.0 / scale_f32
-        } else {
-            0.0
-        };
-        sc_tile[kg * Self::TILE_N + lane] = best_scale_h;
-        let u_vals = std::array::from_fn(|i| {
-            let q = ((grp[i] * inv_scale).round_ties_even() as i32).clamp(Self::Q_MIN, Self::Q_MAX);
-            (q + Self::ZERO_OFFSET) as u32
-        });
-        pack_w3_split_plane(&u_vals, qw_tile, kg, lane);
+        quantize_w3a16_group_into_tile(grp, qw_tile, sc_tile, kg, lane, &MULT_GRID);
     }
 }
 
@@ -450,40 +355,6 @@ fn interleave_tiled_gate_up<S: QuantSpec>(
     Ok((out_qw, out_sc))
 }
 
-/// Exact 256-entry OCP FP8 E4M3FN -> FP32 lookup table (`S=1, E=4, M=3, bias=7`; NaN mapped to `0.0`).
-#[must_use]
-pub fn fp8_e4m3fn_lut() -> &'static [f32; 256] {
-    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
-    LUT.get_or_init(|| {
-        std::array::from_fn(|bits| {
-            let sign = if (bits & 0x80) != 0 { -1.0f64 } else { 1.0f64 };
-            let (exp, mant) = ((bits >> 3) & 0x0F, bits & 0x07);
-            if exp == 0x0F && mant == 0x07 {
-                0.0
-            } else if exp == 0 {
-                (sign * (mant as f64 / 8.0) * 2.0f64.powi(-6)) as f32
-            } else {
-                (sign * (1.0 + mant as f64 / 8.0) * 2.0f64.powi(exp as i32 - 7)) as f32
-            }
-        })
-    })
-}
-
-/// Exact 256-entry OCP MX UE8M0 exponent-only scale LUT (`bits 0..=254 -> 2^(bits-127)`, `255 -> 0.0`).
-#[must_use]
-pub fn ue8m0_lut() -> &'static [f32; 256] {
-    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
-    LUT.get_or_init(|| {
-        std::array::from_fn(|bits| {
-            if bits == 255 {
-                0.0
-            } else {
-                2.0f64.powi(bits as i32 - 127) as f32
-            }
-        })
-    })
-}
-
 /// Decodes raw little-endian BF16 bytes into an `f32` vector (parallelized for large tensors).
 pub fn bf16_bytes_to_f32(raw: &[u8]) -> Result<Vec<f32>, HfError> {
     if !raw.len().is_multiple_of(2) {
@@ -560,21 +431,6 @@ pub(crate) fn dequant_fp8_block_generic(
         }
     });
     Ok(out)
-}
-
-/// Dequantizes block-wise `[128, 128]` FP8 E4M3FN weights `[rows, cols]` using `scale_inv [rows/128, cols/128]`.
-pub fn dequant_fp8_block128(
-    w_f8_u8: &[u8],
-    scale_inv_f32: &[f32],
-    rows: usize,
-    cols: usize,
-) -> Result<Vec<f32>, HfError> {
-    if rows == 0 || cols == 0 || !rows.is_multiple_of(128) || !cols.is_multiple_of(128) {
-        return Err(HfError::InvalidShape(format!(
-            "FP8 block-128 requires rows,cols > 0 and divisible by 128, got ({rows}, {cols})"
-        )));
-    }
-    dequant_fp8_block_generic(w_f8_u8, scale_inv_f32, rows, cols, (128, 128))
 }
 
 /// Dequantizes NVFP4 (`packed_u8` E2M1 nibbles × `block_scales_fp8_u8` block-16 scales × `global_scale`).
@@ -697,18 +553,6 @@ pub fn quantize_pack_w4a16_g128_mxfp8_w13(
     )
 }
 
-/// Unpacks tiled `W4A16_G128` `(qweight, scales)` back to row-major FP32 `[n, k]`.
-pub fn unpack_w4a16_g128(
-    qweight: &[u32],
-    scales: &[u16],
-    n: usize,
-    k: usize,
-) -> Result<Vec<f32>, HfError> {
-    Ok(xedeek_core::quant::w4a16::dequantize_unpack_w4a16_g128(
-        qweight, scales, n, k,
-    )?)
-}
-
 /// Quantizes and packs row-major FP32 `[n, k]` into canonical `W3A16_G64` (2+1 split-plane, 15-pt MSE).
 pub fn quantize_pack_w3a16_g64_mse15(
     w_nk: &[f32],
@@ -755,36 +599,7 @@ pub fn unpack_q8_g128(
     n: usize,
     k: usize,
 ) -> Result<Vec<f32>, HfError> {
-    validate_w4a16_shape(n, k)?;
-    check_len(
-        "Q8_0 qweight",
-        Q8G128Spec::qweight_u32_count(n, k),
-        qweight.len(),
-    )?;
-    check_len(
-        "Q8_0 scales",
-        Q8G128Spec::scale_f16_count(n, k),
-        scales.len(),
-    )?;
-    let num_kg = k / Q8G128Spec::GROUP_SIZE;
-    let mut dst = vec![0.0f32; n * k];
-    dst.par_chunks_mut(k)
-        .enumerate()
-        .for_each(|(row, row_out)| {
-            for kg in 0..num_kg {
-                let s = f16_bits_to_f32(scales[Q8G128Spec::scale_index(row, kg, num_kg)]);
-                let grp =
-                    &mut row_out[kg * Q8G128Spec::GROUP_SIZE..(kg + 1) * Q8G128Spec::GROUP_SIZE];
-                for sub in 0..Q8G128Spec::SUBS_PER_GROUP {
-                    let packed = qweight[Q8G128Spec::qweight_index(row, kg, sub, num_kg)];
-                    for j in 0..Q8G128Spec::PACK_PER_U32 {
-                        grp[sub * Q8G128Spec::PACK_PER_U32 + j] =
-                            f32::from(((packed >> (8 * j)) & 0xFF) as u8 as i8) * s;
-                    }
-                }
-            }
-        });
-    Ok(dst)
+    Ok(dequantize_unpack_q8_g128(qweight, scales, n, k)?)
 }
 
 /// Losslessly bit-repacks AutoRound (`auto_gptq`, 4-bit, `group_size=128`, `sym=True`)
@@ -880,7 +695,7 @@ pub fn repack_autoround_w3a16_g64(
                         u_vals[half * 32 + m] = ((bits96 >> (3 * m)) & 0x7) as u32;
                     }
                 }
-                pack_w3_split_plane(&u_vals, qw_tile, kg, lane);
+                pack_w3_split_plane_into_tile(&u_vals, qw_tile, kg, lane);
             }
         }
     })
@@ -1069,37 +884,6 @@ pub fn gather_w4a16_rows(
     Ok((out_qw, out_sc))
 }
 
-type PackedBytePair = (TensorDType, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
-
-fn quantize_pair_w4_or_q8(
-    a: &[f32],
-    a_dims: (usize, usize),
-    b: &[f32],
-    b_dims: (usize, usize),
-    use_q8: bool,
-) -> Result<PackedBytePair, HfError> {
-    let (dt, (aq, asc), (bq, bsc)) = if use_q8 {
-        (
-            TensorDType::Q8_0,
-            quantize_pack_q8_g128(a, a_dims.0, a_dims.1)?,
-            quantize_pack_q8_g128(b, b_dims.0, b_dims.1)?,
-        )
-    } else {
-        (
-            TensorDType::W4A16G128,
-            quantize_pack_w4a16_g128(a, a_dims.0, a_dims.1)?,
-            quantize_pack_w4a16_g128(b, b_dims.0, b_dims.1)?,
-        )
-    };
-    Ok((
-        dt,
-        cast_slice::<u32, u8>(&aq).to_vec(),
-        cast_slice::<u16, u8>(&asc).to_vec(),
-        cast_slice::<u32, u8>(&bq).to_vec(),
-        cast_slice::<u16, u8>(&bsc).to_vec(),
-    ))
-}
-
 /// Packs dynamic Hyper-Connections (`hc = 4`, `W4A16_G128` or `Q8_0`) into a typed [`DynamicHcPacked`].
 pub fn pack_dynamic_hc(
     down_f32: &[f32],
@@ -1117,13 +901,19 @@ pub fn pack_dynamic_hc(
         up_padded[r * up_k_pad..r * up_k_pad + hc_lowrank]
             .copy_from_slice(&up_f32[r * hc_lowrank..(r + 1) * hc_lowrank]);
     }
-    let (dtype, down_qw, down_sc, up_qw, up_sc) = quantize_pair_w4_or_q8(
-        down_f32,
-        (hc_lowrank, hc_hidden),
-        &up_padded,
-        (hc_hidden, up_k_pad),
-        use_q8,
-    )?;
+    let (dtype, (dq, dsc), (uq, usc)) = if use_q8 {
+        (
+            TensorDType::Q8_0,
+            quantize_pack_q8_g128(down_f32, hc_lowrank, hc_hidden)?,
+            quantize_pack_q8_g128(&up_padded, hc_hidden, up_k_pad)?,
+        )
+    } else {
+        (
+            TensorDType::W4A16G128,
+            quantize_pack_w4a16_g128(down_f32, hc_lowrank, hc_hidden)?,
+            quantize_pack_w4a16_g128(&up_padded, hc_hidden, up_k_pad)?,
+        )
+    };
     let inject_f16 = inject_f32.map(|inj| {
         inj.iter()
             .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
@@ -1133,41 +923,11 @@ pub fn pack_dynamic_hc(
         dtype,
         lowrank: hc_lowrank,
         up_k_pad,
-        down_qw,
-        down_sc,
-        up_qw,
-        up_sc,
+        down_qw: cast_slice::<u32, u8>(&dq).to_vec(),
+        down_sc: cast_slice::<u16, u8>(&dsc).to_vec(),
+        up_qw: cast_slice::<u32, u8>(&uq).to_vec(),
+        up_sc: cast_slice::<u16, u8>(&usc).to_vec(),
         inject_f16,
-    })
-}
-
-/// Packs Layer-1 PLE key/value projections as a typed [`PleProjPacked`] (`W4A16_G128` or `Q8_0`).
-pub fn pack_real_ple_proj(
-    key_proj_f32: &[f32],
-    val_proj_f32: &[f32],
-    key_rows: usize,
-    val_rows: usize,
-    cols: usize,
-    use_q8: bool,
-) -> Result<PleProjPacked, HfError> {
-    check_len("PLE key_proj", key_rows * cols, key_proj_f32.len())?;
-    check_len("PLE val_proj", val_rows * cols, val_proj_f32.len())?;
-    let (dtype, key_qw, key_sc, val_qw, val_sc) = quantize_pair_w4_or_q8(
-        key_proj_f32,
-        (key_rows, cols),
-        val_proj_f32,
-        (val_rows, cols),
-        use_q8,
-    )?;
-    Ok(PleProjPacked {
-        dtype,
-        key_rows,
-        val_rows,
-        in_cols: cols,
-        key_qw,
-        key_sc,
-        val_qw,
-        val_sc,
     })
 }
 

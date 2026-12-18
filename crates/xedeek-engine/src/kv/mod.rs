@@ -1,5 +1,4 @@
 //! Safe Rust KV cache management for XeDeek:
-//! - [`DraftKvWindow`]: deterministic sink + sliding-window physical slot mapper.
 //! - [`NvmePrefixStore`]: crash-safe L2 NVMe SSD prefix store with content-addressed `1 MiB`
 //!   `O_DIRECT` + `io_uring` blocks, H-GDSF eviction, linearizable async writes, and lock-free
 //!   `fsync`/unlink.
@@ -9,20 +8,18 @@
 //! # Example
 //!
 //! ```
-//! use xedeek_engine::kv::{DraftKvWindow, KV_PAGE_TOKENS};
+//! use xedeek_engine::kv::{build_checkpoints, KV_PAGE_TOKENS};
+//! use xedeek_runtime::api::PromptCachePlan;
 //!
-//! let win = DraftKvWindow::default();
-//! win.validate().unwrap();
-//! assert_eq!(win.physical_slot(4352), 256);
+//! let plan = PromptCachePlan { sys_prefix_len: 64, ..Default::default() };
+//! assert_eq!(build_checkpoints(256, 0, 128, &plan), vec![64, 128]);
 //! assert_eq!(KV_PAGE_TOKENS, 64);
 //! ```
 
-pub mod draft_window;
 pub mod error;
 pub mod nvme;
 pub(crate) mod paged;
 
-pub use draft_window::{DraftKvWindow, DRAFT_KV_ALIGN_TOKENS};
 pub use error::KvError;
 pub use nvme::{
     DiskCheckpointMeta, NvmePrefixStore, NvmePrefixStoreConfig, PrefixHash, DIRECT_IO_ALIGN,

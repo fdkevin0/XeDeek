@@ -16,8 +16,6 @@ pub struct Candidate {
 
 /// Strict total descending comparator: higher finite logit first, smaller token ID breaks ties,
 /// and `NaN` always ranks after all non-`NaN` values.
-///
-/// Uses [`f32::total_cmp`] for total ordering across `NaN` logits without undefined behavior.
 #[must_use]
 #[inline]
 pub fn desc_cmp(a: &Candidate, b: &Candidate) -> Ordering {
@@ -28,10 +26,8 @@ pub fn desc_cmp(a: &Candidate, b: &Candidate) -> Ordering {
         .then_with(|| a.id.cmp(&b.id))
 }
 
-/// Wrapper whose [`Ord`] places the *worst* candidate at the top of a [`BinaryHeap`].
 #[derive(Debug, Clone, Copy)]
 struct WorstFirst(Candidate);
-
 impl PartialEq for WorstFirst {
     fn eq(&self, other: &Self) -> bool {
         desc_cmp(&self.0, &other.0) == Ordering::Equal
@@ -56,11 +52,26 @@ pub fn argmax(logits: &[f32]) -> i32 {
     let (mut best_idx, mut best_val) = (0i32, f32::NEG_INFINITY);
     for (i, &v) in logits.iter().enumerate() {
         if v > best_val {
-            best_val = v;
-            best_idx = i as i32;
+            (best_val, best_idx) = (v, i as i32);
         }
     }
     best_idx
+}
+
+#[inline]
+fn exp_weight(val: f32, max_logit: f32, inv_temp: f64) -> f64 {
+    if val.is_nan() {
+        0.0
+    } else {
+        (f64::from(val - max_logit) * inv_temp).exp()
+    }
+}
+
+fn renorm(probs: &mut [f64], sum: f64) {
+    let inv = 1.0 / sum;
+    for p in probs {
+        *p *= inv;
+    }
 }
 
 fn softmax_candidates(
@@ -76,21 +87,14 @@ fn softmax_candidates(
     let inv_temp = 1.0 / f64::from(temperature);
     let mut sum = 0.0f64;
     for (p, c) in probs.iter_mut().zip(candidates) {
-        let w = if c.val.is_nan() {
-            0.0
-        } else {
-            (f64::from(c.val - max_logit) * inv_temp).exp()
-        };
+        let w = exp_weight(c.val, max_logit, inv_temp);
         *p = w;
         sum += w;
     }
     if sum <= 0.0 || !sum.is_finite() {
         return false;
     }
-    let inv_sum = 1.0 / sum;
-    for p in probs.iter_mut() {
-        *p *= inv_sum;
-    }
+    renorm(probs, sum);
     true
 }
 
@@ -125,10 +129,7 @@ pub fn finalize_candidates_distribution(
         })
         .unwrap_or(count);
     if keep < count {
-        let inv_renorm = 1.0 / probs[..keep].iter().sum::<f64>();
-        for p in &mut probs[..keep] {
-            *p *= inv_renorm;
-        }
+        renorm(&mut probs[..keep], cum);
     }
     keep
 }
@@ -152,8 +153,7 @@ fn try_fast_top_p_prefix(
         }
     }
     top_buf[..FAST_TOP_P].select_nth_unstable_by(FAST_TOP_P - 1, desc_cmp);
-    let mut cutoff = top_buf[FAST_TOP_P - 1];
-    let mut buf_len = FAST_TOP_P;
+    let (mut cutoff, mut buf_len) = (top_buf[FAST_TOP_P - 1], FAST_TOP_P);
 
     for (i, &v) in logits.iter().enumerate().skip(FAST_TOP_P) {
         let cand = Candidate {
@@ -194,16 +194,12 @@ fn try_fast_top_p_prefix(
     let (chunks, rem) = logits.as_chunks::<4>();
     for ch in chunks {
         for (acc, &v) in z.iter_mut().zip(ch) {
-            if !v.is_nan() {
-                *acc += (f64::from(v - max_logit) * inv_temp).exp();
-            }
+            *acc += exp_weight(v, max_logit, inv_temp);
         }
     }
     let mut z_sum = (z[0] + z[1]) + (z[2] + z[3]);
     for &v in rem {
-        if !v.is_nan() {
-            z_sum += (f64::from(v - max_logit) * inv_temp).exp();
-        }
+        z_sum += exp_weight(v, max_logit, inv_temp);
     }
     if z_sum <= 0.0 || !z_sum.is_finite() {
         return set_point_mass(candidates, probs);
@@ -213,11 +209,7 @@ fn try_fast_top_p_prefix(
     let mut top_probs = [0.0f64; FAST_TOP_P];
     let mut cum = 0.0f64;
     for j in 0..FAST_TOP_P {
-        let p = if top_buf[j].val.is_nan() {
-            0.0
-        } else {
-            (f64::from(top_buf[j].val - max_logit) * inv_temp).exp() * inv_z
-        };
+        let p = exp_weight(top_buf[j].val, max_logit, inv_temp) * inv_z;
         top_probs[j] = p;
         cum += p;
         if cum >= threshold {
@@ -225,8 +217,8 @@ fn try_fast_top_p_prefix(
             candidates.clear();
             candidates.extend_from_slice(&top_buf[..keep]);
             probs.clear();
-            let inv_renorm = 1.0 / cum;
-            probs.extend(top_probs[..keep].iter().map(|&tp| tp * inv_renorm));
+            probs.extend_from_slice(&top_probs[..keep]);
+            renorm(probs, cum);
             return Some(keep);
         }
     }
@@ -250,8 +242,6 @@ pub fn build_target_distribution(
     let use_top_k = params.top_k > 0 && params.top_k < vocab;
     let use_top_p = params.top_p < 1.0 - 1e-7;
 
-    // Fast exact two-stage prefix selection for top_k == 0 && top_p < 1.0:
-    // collects exact top-256 in L1D + exact full-vocab Z without sorting 248K entries.
     if !use_top_k && use_top_p && vocab > 256 {
         if let Some(keep) = try_fast_top_p_prefix(params, logits, candidates, probs) {
             return keep;
@@ -287,15 +277,13 @@ pub fn build_target_distribution(
     for (i, &val) in logits.iter().enumerate() {
         candidates.push(Candidate { id: i as i32, val });
         if val > max_logit {
-            max_logit = val;
-            best_idx = i;
+            (max_logit, best_idx) = (val, i);
         }
     }
     if use_top_p {
         candidates.sort_unstable_by(desc_cmp);
         return finalize_candidates_distribution(params, candidates, probs);
     }
-
     if !softmax_candidates(candidates, max_logit, params.temperature, probs) {
         candidates[0] = candidates[best_idx];
         probs[0] = 1.0;

@@ -7,9 +7,10 @@ use xedeek_core::quant::f32_to_f16_bits;
 use xedeek_core::quant::mxfp4::{
     pack_mxfp4_from_hf_blocks, pack_mxfp4_gate_up_from_hf_blocks, Mxfp4G32Spec,
 };
-use xedeek_core::quant::q8::{quantize_pack_q8_g128, Q8G128Spec};
+use xedeek_core::quant::q8::Q8G128Spec;
 
-use crate::load::{par_collect_experts, PackedLinear};
+use crate::load::{concat_u32_and, par_collect_experts, PackedLinear};
+use crate::quant_ext::quantize_pack_q8_g128;
 use crate::safetensors::SafetensorsLoader;
 use crate::HfError;
 
@@ -43,21 +44,6 @@ fn load_u8_checked(
         )));
     }
     Ok(raw)
-}
-
-fn concat_mxfp4(
-    parts: Vec<(Vec<u32>, Vec<u8>)>,
-    num_experts: usize,
-    rows: usize,
-    cols: usize,
-) -> (Vec<u32>, Vec<u8>) {
-    let mut qw = Vec::with_capacity(num_experts * Mxfp4G32Spec::qweight_u32_count(rows, cols));
-    let mut sc = Vec::with_capacity(num_experts * Mxfp4G32Spec::scale_u8_count(rows, cols));
-    for (q, s) in parts {
-        qw.extend_from_slice(&q);
-        sc.extend_from_slice(&s);
-    }
-    (qw, sc)
 }
 
 /// Loads and losslessly tiles all `num_experts` `MXFP4_G32` experts for one `gpt-oss` layer.
@@ -114,8 +100,8 @@ pub fn load_mxfp4_experts_layer(
         )?)
     })?;
 
-    let (gu_qw, gu_sc) = concat_mxfp4(gu_parts, num_experts, 2 * inter, hidden);
-    let (dn_qw, dn_sc) = concat_mxfp4(dn_parts, num_experts, hidden, inter);
+    let (gu_qw, gu_sc) = concat_u32_and(gu_parts);
+    let (dn_qw, dn_sc) = concat_u32_and(dn_parts);
 
     let gu_bias_key = format!("{base}.gate_up_proj_bias");
     let gu_bias_f16 = if loader.has(&gu_bias_key) {

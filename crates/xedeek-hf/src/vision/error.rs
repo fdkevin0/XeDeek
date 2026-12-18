@@ -27,14 +27,6 @@ pub enum VisionError {
         /// Actual dimensions in file.
         actual: Vec<usize>,
     },
-    /// Tensor dtype is not one of F16, BF16, or F32.
-    #[error("unsupported dtype `{dtype}` for tensor `{name}`")]
-    UnsupportedDtype {
-        /// Tensor key name.
-        name: String,
-        /// Dtype found in file.
-        dtype: String,
-    },
     /// Invalid vision or resize configuration parameter.
     #[error("invalid vision configuration: {0}")]
     InvalidConfig(String),

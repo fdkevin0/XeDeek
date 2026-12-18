@@ -1,12 +1,5 @@
 #!/usr/bin/env python3
-"""Independent FP64 synthetic Qwen4 / Flash-Next HF Safetensors & golden-trace generator.
-
-Generates a compact, standard HuggingFace Safetensors model directory (`config.json` +
-`model.safetensors`) matching `Qwen4MoeForConditionalGeneration` (4-stream Dynamic HC-4,
-Real Layer-1 PLE N-gram embedding, 3 GDN layers + 1 QSA full-attention layer, 20 routed
-MoE experts + shared expert) along with exact FP64 golden JSON traces (`prompt_ids`,
-`prefill_last_logits_head16`, `generated_ids`) consumed by Rust GPU parity tests.
-"""
+"""Independent FP64 synthetic Qwen4 / Flash-Next HF Safetensors & golden-trace generator."""
 
 from __future__ import annotations
 
@@ -45,8 +38,7 @@ PLE_LAYER_MULTIPLIERS = (1000003, 1000033, 1000037)
 
 
 def rmsnorm_f64(x: np.ndarray, w: np.ndarray, eps: float) -> np.ndarray:
-    rms = np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + eps)
-    return (x / rms) * w
+    return (x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + eps)) * w
 
 
 def sigmoid_f64(x: np.ndarray | float) -> np.ndarray:
@@ -61,19 +53,23 @@ def softplus_f64(x: np.ndarray) -> np.ndarray:
     return np.where(x > 20.0, x, np.log1p(np.exp(np.minimum(x, 20.0))))
 
 
-def _quant_dequant_linear(w_bf16_f32: np.ndarray, *, use_q8: bool) -> np.ndarray:
-    return fake_quant_g128(w_bf16_f32, bits=8 if use_q8 else 4).astype(np.float64)
+def _softmax_f64(x: np.ndarray) -> np.ndarray:
+    e = np.exp(x - np.max(x))
+    return e / np.sum(e)
 
 
-def _quant_dequant_dhc_up(up_bf16_f32: np.ndarray) -> np.ndarray:
-    rows, lowrank = up_bf16_f32.shape
-    k_pad = ((lowrank + 127) // 128) * 128
-    padded = np.zeros((rows, k_pad), dtype=np.float32)
-    padded[:, :lowrank] = up_bf16_f32
-    return _quant_dequant_linear(padded, use_q8=True)[:, :lowrank]
+def _qd(w: np.ndarray, *, use_q8: bool = False) -> np.ndarray:
+    return fake_quant_g128(w, bits=8 if use_q8 else 4).astype(np.float64)
 
 
-def _run_dynamic_hc_f64(
+def _qd_dhc_up(up: np.ndarray) -> np.ndarray:
+    rows, lr = up.shape
+    padded = np.zeros((rows, ((lr + 127) // 128) * 128), dtype=np.float32)
+    padded[:, :lr] = up
+    return _qd(padded, use_q8=True)[:, :lr]
+
+
+def _run_hc(
     x_hc: np.ndarray,
     hc_norm_p1: np.ndarray,
     down_w: np.ndarray,
@@ -83,172 +79,107 @@ def _run_dynamic_hc_f64(
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """Exact FP64 4-stream Dynamic Hyper-Connection mixer matching `esimd_hc_qsa_ple.cpp`."""
     hc_count, h_dim = x_hc.shape
-    norm_4 = hc_norm_p1.reshape(hc_count, h_dim)
-    hc_normed = np.empty_like(x_hc)
-    for s in range(hc_count):
-        hc_normed[s] = rmsnorm_f64(x_hc[s], norm_4[s], eps)
-
+    hc_normed = rmsnorm_f64(x_hc, hc_norm_p1.reshape(hc_count, h_dim), eps)
     flat = hc_normed.reshape(-1)
-    post: np.ndarray | None = None
-    if inject_w is not None:
-        dots = 0.25 * (inject_w @ flat)
-        post = 2.0 * sigmoid_f64(dots)
-
-    mid = silu_f64(0.25 * (down_w @ flat))
-    gate = (up_w @ mid).reshape(hc_count, h_dim)
-    mixed = 0.25 * np.sum(sigmoid_f64(gate) * hc_normed, axis=0)
-    return mixed, post
+    post = 2.0 * sigmoid_f64(0.25 * (inject_w @ flat)) if inject_w is not None else None
+    gate = (up_w @ silu_f64(0.25 * (down_w @ flat))).reshape(hc_count, h_dim)
+    return 0.25 * np.sum(sigmoid_f64(gate) * hc_normed, axis=0), post
 
 
-def _ple_lookup_f64(
-    tok_cur: int,
-    tok_prev1: int,
-    tok_prev2: int,
-    pos: int,
-    eos_token_id: int,
-    multipliers: tuple[int, int, int],
-    vocab_sizes: np.ndarray,
-    offsets: np.ndarray,
-    ple_table: np.ndarray,
-) -> np.ndarray:
+def _ple_lookup(tok: int, p1: int, p2: int, pos: int, eos: int, ple: dict[str, Any]) -> np.ndarray:
     """Exact Layer-1 PLE N-gram hash matching `xedeek_engine::flash_next::prep::ple_real`."""
-    t0 = tok_cur & MASK64
-    t1 = (
-        tok_prev1 & MASK64
-        if (pos >= 1 and tok_prev1 >= 0 and tok_prev1 != eos_token_id)
-        else eos_token_id & MASK64
-    )
-    t2 = (
-        tok_prev2 & MASK64
-        if (
-            pos >= 2
-            and t1 != (eos_token_id & MASK64)
-            and tok_prev2 >= 0
-            and tok_prev2 != eos_token_id
-        )
-        else eos_token_id & MASK64
-    )
-    m0, m1, m2 = (m & MASK64 for m in multipliers)
+    em, t0 = eos & MASK64, tok & MASK64
+    t1 = p1 & MASK64 if (pos >= 1 and p1 >= 0 and p1 != eos) else em
+    t2 = p2 & MASK64 if (pos >= 2 and t1 != em and p2 >= 0 and p2 != eos) else em
+    m0, m1, m2 = (m & MASK64 for m in ple["multipliers"])
     mix2 = ((t0 * m0) & MASK64) ^ ((t1 * m1) & MASK64)
     mix3 = mix2 ^ ((t2 * m2) & MASK64)
-
-    n_heads = int(vocab_sizes.shape[0])
-    heads_per_ngram = n_heads // 2
-    ple_dim = int(ple_table.shape[1])
-    emb = np.empty(n_heads * ple_dim, dtype=np.float64)
-    for h in range(n_heads):
-        mixed = mix2 if h < heads_per_ngram else mix3
-        row = int(mixed % int(vocab_sizes[h])) + int(offsets[h])
-        emb[h * ple_dim : (h + 1) * ple_dim] = ple_table[row]
+    vs, offs, tbl = ple["vocab_sizes"], ple["offsets"], ple["table"]
+    nh, pd = int(vs.shape[0]), int(tbl.shape[1])
+    emb = np.empty(nh * pd, dtype=np.float64)
+    for h in range(nh):
+        row = int((mix2 if h < nh // 2 else mix3) % int(vs[h])) + int(offs[h])
+        emb[h * pd : (h + 1) * pd] = tbl[row]
     return emb
 
 
+def _apply_rope(x: np.ndarray, c: np.ndarray, s: np.ndarray, hr: int, rd: int) -> None:
+    x0, x1 = x[:, :hr].copy(), x[:, hr:rd].copy()
+    x[:, :hr], x[:, hr:rd] = x0 * c - x1 * s, x1 * c + x0 * s
+
+
 def run_fp64_golden(
-    text_cfg: dict[str, Any],
-    weights: dict[str, Any],
-    prompt_ids: list[int],
-    gen_steps: int = 8,
+    text_cfg: dict[str, Any], weights: dict[str, Any], prompt_ids: list[int], gen_steps: int = 8
 ) -> dict[str, Any]:
     """Exact FP64 reference matching Qwen4 / Flash-Next (DHC-4 + Real PLE + GDN + QSA + MoE)."""
-    n_layers = int(text_cfg["num_hidden_layers"])
-    hidden = int(text_cfg["hidden_size"])
-    eps = float(text_cfg["rms_norm_eps"])
-    rope_cfg = text_cfg["rope_parameters"]
-    rope_theta = float(rope_cfg["rope_theta"])
-    n_heads = int(text_cfg["num_attention_heads"])
-    n_kv = int(text_cfg["num_key_value_heads"])
-    head_dim = int(text_cfg["head_dim"])
-    rot_dim = round(head_dim * float(rope_cfg["partial_rotary_factor"]))
-    half_rot = rot_dim // 2
-    gqa = n_heads // n_kv
-    full_stride = int(text_cfg["full_attention_interval"])
-    gdn_kh = int(text_cfg["linear_num_key_heads"])
-    gdn_vh = int(text_cfg["linear_num_value_heads"])
-    gdn_hd = int(text_cfg["linear_key_head_dim"])
-    gdn_qkv_dim = (2 * gdn_kh + gdn_vh) * gdn_hd
-    gdn_q_scale = 1.0 / math.sqrt(gdn_hd)
-    top_k = int(text_cfg["num_experts_per_tok"])
-    norm_topk = bool(text_cfg.get("norm_topk_prob", True))
-    hc_count = int(text_cfg["hc_count"])
-    ple_layer = int(text_cfg["ple_layer_ids"][0]) - 1
-    eos_token_id = int(text_cfg["eos_token_id"])
+    tc = text_cfg
+    n_layers, hidden, eps = (
+        int(tc["num_hidden_layers"]),
+        int(tc["hidden_size"]),
+        float(tc["rms_norm_eps"]),
+    )
+    rope = tc["rope_parameters"]
+    n_heads, n_kv, hd = (
+        int(tc["num_attention_heads"]),
+        int(tc["num_key_value_heads"]),
+        int(tc["head_dim"]),
+    )
+    rot_dim = round(hd * float(rope["partial_rotary_factor"]))
+    hr, gqa, stride = rot_dim // 2, n_heads // n_kv, int(tc["full_attention_interval"])
+    gkh, gvh, ghd = (
+        int(tc["linear_num_key_heads"]),
+        int(tc["linear_num_value_heads"]),
+        int(tc["linear_key_head_dim"]),
+    )
+    gqkv_d, gq_s = (2 * gkh + gvh) * ghd, 1.0 / math.sqrt(ghd)
+    top_k, norm_tk = int(tc["num_experts_per_tok"]), bool(tc.get("norm_topk_prob", True))
+    hc_c, ple_li, eos = (
+        int(tc["hc_count"]),
+        int(tc["ple_layer_ids"][0]) - 1,
+        int(tc["eos_token_id"]),
+    )
+    freqs = 1.0 / (float(rope["rope_theta"]) ** (2.0 * np.arange(hr, dtype=np.float64) / rot_dim))
 
-    gdn_conv_state = {
-        layer_idx: np.zeros((4, gdn_qkv_dim), dtype=np.float64)
-        for layer_idx in range(n_layers)
-        if ((layer_idx + 1) % full_stride) != 0
+    gdn_conv = {
+        i: np.zeros((4, gqkv_d), dtype=np.float64) for i in range(n_layers) if (i + 1) % stride
     }
-    gdn_rec_state = {
-        layer_idx: np.zeros((gdn_vh, gdn_hd, gdn_hd), dtype=np.float64)
-        for layer_idx in range(n_layers)
-        if ((layer_idx + 1) % full_stride) != 0
-    }
-    kv_k: dict[int, list[np.ndarray]] = {
-        layer_idx: [] for layer_idx in range(n_layers) if ((layer_idx + 1) % full_stride) == 0
-    }
-    kv_v: dict[int, list[np.ndarray]] = {
-        layer_idx: [] for layer_idx in range(n_layers) if ((layer_idx + 1) % full_stride) == 0
-    }
-    ple_conv_hist: list[np.ndarray] = []
+    gdn_rec = {i: np.zeros((gvh, ghd, ghd), dtype=np.float64) for i in gdn_conv}
+    kv_k: dict[int, list[np.ndarray]] = {i: [] for i in range(n_layers) if (i + 1) % stride == 0}
+    kv_v: dict[int, list[np.ndarray]] = {i: [] for i in kv_k}
+    ple_hist: list[np.ndarray] = []
     tok_hist = [-1, -1]
 
-    def step_token(tok_id: int, pos: int) -> np.ndarray:
-        emb = weights["embed"][tok_id]
-        x_hc = np.tile(emb[None, :], (hc_count, 1))
+    def step_token(tok: int, pos: int) -> np.ndarray:
+        x_hc = np.tile(weights["embed"][tok][None, :], (hc_c, 1))
+        p2, p1 = (tok_hist[0] if pos >= 2 else -1), (tok_hist[1] if pos >= 1 else -1)
+        tok_hist[0], tok_hist[1] = tok_hist[1], tok
 
-        tok_prev2 = tok_hist[0] if pos >= 2 else -1
-        tok_prev1 = tok_hist[1] if pos >= 1 else -1
-        tok_hist[0] = tok_hist[1]
-        tok_hist[1] = tok_id
-
-        for layer_idx in range(n_layers):
-            lw = weights["layers"][layer_idx]
-            is_gdn = ((layer_idx + 1) % full_stride) != 0
-
-            if layer_idx == ple_layer:
+        for li in range(n_layers):
+            lw = weights["layers"][li]
+            if li == ple_li:
                 ple = lw["ple"]
-                ple_emb = _ple_lookup_f64(
-                    tok_id,
-                    tok_prev1,
-                    tok_prev2,
-                    pos,
-                    eos_token_id,
-                    ple["multipliers"],
-                    ple["vocab_sizes"],
-                    ple["offsets"],
-                    ple["table"],
-                )
-                ple_key = (ple["key_proj"] @ ple_emb).reshape(hc_count, hidden)
-                ple_val = ple["val_proj"] @ ple_emb
-                nk_w = ple["norm_key"].reshape(hc_count, hidden)
-                nq_w = ple["norm_query"].reshape(hc_count, hidden)
-                nc_w = ple["norm_conv"].reshape(hc_count, hidden)
-                conv_w = ple["conv_w"].reshape(4, hc_count, hidden)
-
-                gated_4 = np.empty((hc_count, hidden), dtype=np.float64)
-                normed_4 = np.empty((hc_count, hidden), dtype=np.float64)
-                inv_sqrt_h = 1.0 / math.sqrt(hidden)
-                for s in range(hc_count):
-                    nk = rmsnorm_f64(ple_key[s], nk_w[s], eps)
-                    nq = rmsnorm_f64(x_hc[s], nq_w[s], eps)
-                    dot = float(np.dot(nk, nq)) * inv_sqrt_h
+                pe = _ple_lookup(tok, p1, p2, pos, eos, ple)
+                pk, pv = (ple["key_proj"] @ pe).reshape(hc_c, hidden), ple["val_proj"] @ pe
+                nk_w = ple["norm_key"].reshape(hc_c, hidden)
+                nq_w = ple["norm_query"].reshape(hc_c, hidden)
+                nc_w = ple["norm_conv"].reshape(hc_c, hidden)
+                cw = ple["conv_w"].reshape(4, hc_c, hidden)
+                gated, normed = np.empty((hc_c, hidden)), np.empty((hc_c, hidden))
+                inv_sh = 1.0 / math.sqrt(hidden)
+                for s in range(hc_c):
+                    nk, nq = rmsnorm_f64(pk[s], nk_w[s], eps), rmsnorm_f64(x_hc[s], nq_w[s], eps)
+                    dot = float(np.dot(nk, nq)) * inv_sh
                     mag = math.sqrt(max(abs(dot), 1e-6))
-                    g = mag if dot >= 0.0 else -mag
-                    sig = float(sigmoid_f64(g))
-                    gated_4[s] = sig * ple_val
-                    normed_4[s] = rmsnorm_f64(gated_4[s], nc_w[s], eps)
+                    gated[s] = float(sigmoid_f64(mag if dot >= 0.0 else -mag)) * pv
+                    normed[s] = rmsnorm_f64(gated[s], nc_w[s], eps)
+                ple_hist.append(normed)
+                acc = cw[3] * normed
+                for lag, ci in ((3, 2), (6, 1), (9, 0)):
+                    if pos >= lag:
+                        acc = acc + cw[ci] * ple_hist[pos - lag]
+                x_hc = x_hc + gated + silu_f64(acc)
 
-                ple_conv_hist.append(normed_4)
-                acc = conv_w[3] * normed_4
-                if pos >= 3:
-                    acc = acc + conv_w[2] * ple_conv_hist[pos - 3]
-                if pos >= 6:
-                    acc = acc + conv_w[1] * ple_conv_hist[pos - 6]
-                if pos >= 9:
-                    acc = acc + conv_w[0] * ple_conv_hist[pos - 9]
-                x_hc = x_hc + gated_4 + silu_f64(acc)
-
-            x_norm, a_post = _run_dynamic_hc_f64(
+            xn, ap = _run_hc(
                 x_hc,
                 lw["attn_hc_norm"],
                 lw["attn_hc_down"],
@@ -256,97 +187,53 @@ def run_fp64_golden(
                 lw["attn_hc_inject"],
                 eps,
             )
-            assert a_post is not None
+            assert ap is not None
 
-            if is_gdn:
-                qkv = lw["gdn_qkv"] @ x_norm
-                z = lw["gdn_z"] @ x_norm
-                a = lw["gdn_a"] @ x_norm
-                b = lw["gdn_b"] @ x_norm
-
-                cstate = gdn_conv_state[layer_idx]
-                s0 = cstate[(pos - 3) & 3].copy()
-                s1 = cstate[(pos - 2) & 3].copy()
-                s2 = cstate[(pos - 1) & 3].copy()
-                cstate[pos & 3] = qkv
-                cw = lw["gdn_conv_w"]
-                qkv_conv = silu_f64(cw[0] * s0 + cw[1] * s1 + cw[2] * s2 + cw[3] * qkv)
-
-                q_all = qkv_conv[: gdn_kh * gdn_hd].reshape(gdn_kh, gdn_hd)
-                k_all = qkv_conv[gdn_kh * gdn_hd : 2 * gdn_kh * gdn_hd].reshape(gdn_kh, gdn_hd)
-                v_all = qkv_conv[2 * gdn_kh * gdn_hd :].reshape(gdn_vh, gdn_hd)
-                z_all = z.reshape(gdn_vh, gdn_hd)
-                kv_ratio = gdn_vh // gdn_kh
-
-                gdn_out = np.empty((gdn_vh, gdn_hd), dtype=np.float64)
-                for vh in range(gdn_vh):
-                    kh = vh // kv_ratio
-                    qv = q_all[kh]
-                    kv = k_all[kh]
-                    qv = (qv / math.sqrt(float(np.sum(qv * qv)) + eps)) * gdn_q_scale
-                    kv = kv / math.sqrt(float(np.sum(kv * kv)) + eps)
-                    g_val = math.exp(
-                        -math.exp(float(lw["gdn_a_log"][vh]))
-                        * float(softplus_f64(a[vh] + lw["gdn_dt_bias"][vh]))
-                    )
-                    beta = float(sigmoid_f64(b[vh]))
-                    state_s = gdn_rec_state[layer_idx][vh] * g_val
-                    kv_mem = state_s @ kv
-                    state_s = state_s + np.outer((v_all[vh] - kv_mem) * beta, kv)
-                    gdn_rec_state[layer_idx][vh] = state_s
-                    o_v = state_s @ qv
-                    y_v = rmsnorm_f64(o_v, lw["gdn_norm_w"], eps) * sigmoid_f64(z_all[vh])
-                    gdn_out[vh] = y_v
-
-                attn_proj = lw["gdn_out"] @ gdn_out.reshape(-1)
-            else:
-                q_dim = n_heads * head_dim
-                kv_dim = n_kv * head_dim
-                qkv = lw["qkv"] @ x_norm
-                q = qkv[:q_dim].reshape(n_heads, head_dim)
-                k = qkv[q_dim : q_dim + kv_dim].reshape(n_kv, head_dim)
-                v = qkv[q_dim + kv_dim :].reshape(n_kv, head_dim)
-
-                q = rmsnorm_f64(q, lw["q_norm"], eps)
-                k = rmsnorm_f64(k, lw["k_norm"], eps)
-
-                freqs = 1.0 / (
-                    rope_theta ** (2.0 * np.arange(half_rot, dtype=np.float64) / rot_dim)
+            if (li + 1) % stride:
+                qkv, z, a, b = (lw[k] @ xn for k in ("gdn_qkv", "gdn_z", "gdn_a", "gdn_b"))
+                cs, cw = gdn_conv[li], lw["gdn_conv_w"]
+                s0, s1, s2 = (
+                    cs[(pos - 3) & 3].copy(),
+                    cs[(pos - 2) & 3].copy(),
+                    cs[(pos - 1) & 3].copy(),
                 )
-                angles = pos * freqs
-                c_ang = np.cos(angles)
-                s_ang = np.sin(angles)
+                cs[pos & 3] = qkv
+                qc = silu_f64(cw[0] * s0 + cw[1] * s1 + cw[2] * s2 + cw[3] * qkv)
+                kd = gkh * ghd
+                qa, ka = qc[:kd].reshape(gkh, ghd), qc[kd : 2 * kd].reshape(gkh, ghd)
+                va, za = qc[2 * kd :].reshape(gvh, ghd), z.reshape(gvh, ghd)
+                gout = np.empty((gvh, ghd), dtype=np.float64)
+                for vh in range(gvh):
+                    kh = vh // (gvh // gkh)
+                    qv = (qa[kh] / math.sqrt(float(np.sum(qa[kh] * qa[kh])) + eps)) * gq_s
+                    kv = ka[kh] / math.sqrt(float(np.sum(ka[kh] * ka[kh])) + eps)
+                    sp = float(softplus_f64(a[vh] + lw["gdn_dt_bias"][vh]))
+                    st = gdn_rec[li][vh] * math.exp(-math.exp(float(lw["gdn_a_log"][vh])) * sp)
+                    st = st + np.outer((va[vh] - st @ kv) * float(sigmoid_f64(b[vh])), kv)
+                    gdn_rec[li][vh] = st
+                    gout[vh] = rmsnorm_f64(st @ qv, lw["gdn_norm_w"], eps) * sigmoid_f64(za[vh])
+                aproj = lw["gdn_out"] @ gout.reshape(-1)
+            else:
+                qd, kvd = n_heads * hd, n_kv * hd
+                qkv = lw["qkv"] @ xn
+                q = rmsnorm_f64(qkv[:qd].reshape(n_heads, hd), lw["q_norm"], eps)
+                k = rmsnorm_f64(qkv[qd : qd + kvd].reshape(n_kv, hd), lw["k_norm"], eps)
+                v = qkv[qd + kvd :].reshape(n_kv, hd)
+                ca, sa = np.cos(pos * freqs), np.sin(pos * freqs)
+                _apply_rope(q, ca, sa, hr, rot_dim)
+                _apply_rope(k, ca, sa, hr, rot_dim)
+                kv_k[li].append(k.copy())
+                kv_v[li].append(v.copy())
+                km, vm = np.stack(kv_k[li], axis=0), np.stack(kv_v[li], axis=0)
+                aout = np.empty((n_heads, hd), dtype=np.float64)
+                inv_shd = 1.0 / math.sqrt(hd)
+                for hi in range(n_heads):
+                    kvh = hi // gqa
+                    aout[hi] = _softmax_f64((km[:, kvh, :] @ q[hi]) * inv_shd) @ vm[:, kvh, :]
+                aproj = lw["o_proj"] @ (aout.reshape(-1) * sigmoid_f64(lw["attn_gate"] @ xn))
 
-                q0, q1 = q[:, :half_rot].copy(), q[:, half_rot:rot_dim].copy()
-                q[:, :half_rot] = q0 * c_ang - q1 * s_ang
-                q[:, half_rot:rot_dim] = q1 * c_ang + q0 * s_ang
-
-                k0, k1 = k[:, :half_rot].copy(), k[:, half_rot:rot_dim].copy()
-                k[:, :half_rot] = k0 * c_ang - k1 * s_ang
-                k[:, half_rot:rot_dim] = k1 * c_ang + k0 * s_ang
-
-                kv_k[layer_idx].append(k.copy())
-                kv_v[layer_idx].append(v.copy())
-
-                k_mat = np.stack(kv_k[layer_idx], axis=0)
-                v_mat = np.stack(kv_v[layer_idx], axis=0)
-                attn_out = np.empty((n_heads, head_dim), dtype=np.float64)
-                scale = 1.0 / math.sqrt(head_dim)
-                for h_i in range(n_heads):
-                    kvh = h_i // gqa
-                    scores = (k_mat[:, kvh, :] @ q[h_i]) * scale
-                    scores = scores - np.max(scores)
-                    probs = np.exp(scores)
-                    probs = probs / np.sum(probs)
-                    attn_out[h_i] = probs @ v_mat[:, kvh, :]
-
-                ag = lw["attn_gate"] @ x_norm
-                attn_flat = attn_out.reshape(-1) * sigmoid_f64(ag)
-                attn_proj = lw["o_proj"] @ attn_flat
-
-            x_hc = x_hc + np.outer(a_post, attn_proj)
-
-            x_norm, m_post = _run_dynamic_hc_f64(
+            x_hc = x_hc + np.outer(ap, aproj)
+            xn, mp = _run_hc(
                 x_hc,
                 lw["mlp_hc_norm"],
                 lw["mlp_hc_down"],
@@ -354,35 +241,22 @@ def run_fp64_golden(
                 lw["mlp_hc_inject"],
                 eps,
             )
-            assert m_post is not None
+            assert mp is not None
 
-            r_logits = lw["router_w"] @ x_norm
-            r_logits = r_logits - np.max(r_logits)
-            r_probs = np.exp(r_logits)
-            r_probs = r_probs / np.sum(r_probs)
+            rp = _softmax_f64(lw["router_w"] @ xn)
+            tids = sorted(range(len(rp)), key=lambda i: (-float(rp[i]), i))[:top_k]
+            twts = np.array([rp[i] for i in tids], dtype=np.float64)
+            if norm_tk:
+                twts = twts / np.sum(twts)
+            moe = np.zeros(hidden, dtype=np.float64)
+            for eid, wt in zip(tids, twts, strict=True):
+                mid = silu_f64(lw["exp_gate"][eid] @ xn) * (lw["exp_up"][eid] @ xn)
+                moe += wt * (lw["exp_down"][eid] @ mid)
+            sout = lw["shared_down"] @ (silu_f64(lw["shared_gate"] @ xn) * (lw["shared_up"] @ xn))
+            sg = float(sigmoid_f64(float(lw["shared_expert_gate"] @ xn)))
+            x_hc = x_hc + np.outer(mp, moe + sg * sout)
 
-            order = sorted(range(len(r_probs)), key=lambda i: (-float(r_probs[i]), i))
-            top_ids = order[:top_k]
-            top_wts = np.array([r_probs[i] for i in top_ids], dtype=np.float64)
-            if norm_topk:
-                top_wts = top_wts / np.sum(top_wts)
-
-            moe_out = np.zeros(hidden, dtype=np.float64)
-            for eid, wt in zip(top_ids, top_wts, strict=True):
-                g_e = lw["exp_gate"][eid] @ x_norm
-                u_e = lw["exp_up"][eid] @ x_norm
-                mid_e = silu_f64(g_e) * u_e
-                moe_out += wt * (lw["exp_down"][eid] @ mid_e)
-
-            sg = lw["shared_gate"] @ x_norm
-            su = lw["shared_up"] @ x_norm
-            smid = silu_f64(sg) * su
-            sout = lw["shared_down"] @ smid
-            sgate = float(sigmoid_f64(float(lw["shared_expert_gate"] @ x_norm)))
-
-            x_hc = x_hc + np.outer(m_post, moe_out + sgate * sout)
-
-        x_final, _ = _run_dynamic_hc_f64(
+        xf, _ = _run_hc(
             x_hc,
             weights["final_hc_norm"],
             weights["final_hc_down"],
@@ -390,29 +264,17 @@ def run_fp64_golden(
             None,
             eps,
         )
-        return weights["lm_head"] @ x_final
+        return weights["lm_head"] @ xf
 
-    last_logits = None
+    last = None
     for pos, tok in enumerate(prompt_ids):
-        last_logits = step_token(tok, pos)
-    assert last_logits is not None
-    prefill_logits16 = [float(v) for v in last_logits[:16]]
-
-    generated: list[int] = []
-    next_tok = int(np.argmax(last_logits))
-    generated.append(next_tok)
-    cur_pos = len(prompt_ids)
-    for _ in range(1, gen_steps):
-        logits = step_token(next_tok, cur_pos)
-        cur_pos += 1
-        next_tok = int(np.argmax(logits))
-        generated.append(next_tok)
-
-    return {
-        "prompt_ids": prompt_ids,
-        "prefill_last_logits_head16": prefill_logits16,
-        "generated_ids": generated,
-    }
+        last = step_token(tok, pos)
+    assert last is not None
+    head16 = [float(v) for v in last[:16]]
+    gen = [int(np.argmax(last))]
+    for step in range(1, gen_steps):
+        gen.append(int(np.argmax(step_token(gen[-1], len(prompt_ids) + step - 1))))
+    return {"prompt_ids": prompt_ids, "prefill_last_logits_head16": head16, "generated_ids": gen}
 
 
 def _build_hf_config(text_cfg: dict[str, Any], moe_quant: str) -> dict[str, Any]:
@@ -424,43 +286,46 @@ def _build_hf_config(text_cfg: dict[str, Any], moe_quant: str) -> dict[str, Any]
     if moe_quant == "bf16":
         return cfg
 
-    n_layers = int(text_cfg["num_hidden_layers"])
-    n_experts = int(text_cfg["num_experts"])
-    full_stride = int(text_cfg["full_attention_interval"])
-    ple_layer = int(text_cfg["ple_layer_ids"][0]) - 1
-
-    bf16_spec = {"bits": 16, "data_type": "bf16"}
-    w3_spec = {"bits": 3, "group_size": 64, "sym": True, "data_type": "int"}
-    extra_config: dict[str, dict[str, Any]] = {
-        "model.language_model.embed_tokens": dict(bf16_spec),
-        "lm_head": dict(bf16_spec),
-        "model.language_model.hyper_connection_mixer.input_mix_weight_down": dict(bf16_spec),
-        "model.language_model.hyper_connection_mixer.input_mix_weight_up": dict(bf16_spec),
+    n_layers, n_exp = int(text_cfg["num_hidden_layers"]), int(text_cfg["num_experts"])
+    stride, ple_li = int(text_cfg["full_attention_interval"]), int(text_cfg["ple_layer_ids"][0]) - 1
+    bf16 = {"bits": 16, "data_type": "bf16"}
+    w3 = {"bits": 3, "group_size": 64, "sym": True, "data_type": "int"}
+    extra: dict[str, dict[str, Any]] = {
+        k: dict(bf16)
+        for k in (
+            "model.language_model.embed_tokens",
+            "lm_head",
+            "model.language_model.hyper_connection_mixer.input_mix_weight_down",
+            "model.language_model.hyper_connection_mixer.input_mix_weight_up",
+        )
     }
-    for layer_idx in range(n_layers):
-        p = f"model.language_model.layers.{layer_idx}"
-        extra_config[f"{p}.attn_hyper_connection.input_mix_weight_down"] = dict(bf16_spec)
-        extra_config[f"{p}.attn_hyper_connection.input_mix_weight_up"] = dict(bf16_spec)
-        extra_config[f"{p}.mlp_hyper_connection.input_mix_weight_down"] = dict(bf16_spec)
-        extra_config[f"{p}.mlp_hyper_connection.input_mix_weight_up"] = dict(bf16_spec)
-        if layer_idx == ple_layer:
-            extra_config[f"{p}.ple.key_proj"] = dict(bf16_spec)
-            extra_config[f"{p}.ple.value_proj"] = dict(bf16_spec)
-        if ((layer_idx + 1) % full_stride) != 0:
-            for proj in ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj"):
-                extra_config[f"{p}.linear_attn.{proj}"] = dict(bf16_spec)
+    for li in range(n_layers):
+        p = f"model.language_model.layers.{li}"
+        keys = [
+            f"{p}.{k}_hyper_connection.input_mix_weight_{d}"
+            for k in ("attn", "mlp")
+            for d in ("down", "up")
+        ]
+        if li == ple_li:
+            keys += [f"{p}.ple.key_proj", f"{p}.ple.value_proj"]
+        if (li + 1) % stride:
+            keys += [
+                f"{p}.linear_attn.{pr}"
+                for pr in ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj")
+            ]
         else:
-            for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
-                extra_config[f"{p}.self_attn.{proj}"] = dict(bf16_spec)
-            extra_config[f"{p}.self_attn.indexer.index_qk_proj"] = dict(bf16_spec)
-        extra_config[f"{p}.mlp.gate"] = dict(bf16_spec)
-        extra_config[f"{p}.mlp.shared_expert_gate"] = dict(bf16_spec)
-        for proj in ("gate_proj", "up_proj", "down_proj"):
-            extra_config[f"{p}.mlp.shared_expert.{proj}"] = dict(bf16_spec)
+            keys += [
+                f"{p}.self_attn.{pr}"
+                for pr in ("q_proj", "k_proj", "v_proj", "o_proj", "indexer.index_qk_proj")
+            ]
+        keys += [f"{p}.mlp.gate", f"{p}.mlp.shared_expert_gate"]
+        keys += [f"{p}.mlp.shared_expert.{pr}" for pr in ("gate_proj", "up_proj", "down_proj")]
+        for k in keys:
+            extra[k] = dict(bf16)
         if moe_quant == "w3_gu_w4_dn":
-            for eid in range(n_experts):
-                extra_config[f"{p}.mlp.experts.{eid}.gate_proj"] = dict(w3_spec)
-                extra_config[f"{p}.mlp.experts.{eid}.up_proj"] = dict(w3_spec)
+            for eid in range(n_exp):
+                extra[f"{p}.mlp.experts.{eid}.gate_proj"] = dict(w3)
+                extra[f"{p}.mlp.experts.{eid}.up_proj"] = dict(w3)
 
     cfg["quantization_config"] = {
         "quant_method": "auto-round",
@@ -470,7 +335,7 @@ def _build_hf_config(text_cfg: dict[str, Any], moe_quant: str) -> dict[str, Any]
         "sym": True,
         "data_type": "int",
         "scale_dtype": "torch.float16",
-        "extra_config": extra_config,
+        "extra_config": extra,
     }
     return cfg
 
@@ -487,8 +352,7 @@ def generate_synthetic_flash_next(
         raise ValueError(
             f"Unsupported moe_quant={moe_quant!r}, expected one of {MOE_QUANT_CHOICES}"
         )
-    is_autoround = moe_quant != "bf16"
-    use_q8_sensitive = not is_autoround
+    is_ar, use_q8 = moe_quant != "bf16", moe_quant == "bf16"
     rng = np.random.default_rng(seed)
 
     text_cfg: dict[str, Any] = {
@@ -506,18 +370,10 @@ def generate_synthetic_flash_next(
         "vocab_size": 512,
         "max_position_embeddings": 4096,
         "rms_norm_eps": 1e-6,
-        "rope_parameters": {
-            "rope_theta": 10000000.0,
-            "partial_rotary_factor": 0.25,
-        },
+        "rope_parameters": {"rope_theta": 10000000.0, "partial_rotary_factor": 0.25},
         "tie_word_embeddings": False,
         "full_attention_interval": 4,
-        "layer_types": [
-            "linear_attention",
-            "linear_attention",
-            "linear_attention",
-            "full_attention",
-        ],
+        "layer_types": ["linear_attention"] * 3 + ["full_attention"],
         "linear_num_key_heads": 2,
         "linear_num_value_heads": 4,
         "linear_key_head_dim": 128,
@@ -536,270 +392,216 @@ def generate_synthetic_flash_next(
         "eos_token_id": 511,
     }
 
-    h_dim = int(text_cfg["hidden_size"])
-    hc_count = int(text_cfg["hc_count"])
-    hc_hidden = hc_count * h_dim
-    hc_lowrank = int(text_cfg["hc_lowrank"])
-    vocab = int(text_cfg["vocab_size"])
-    n_exp = int(text_cfg["num_experts"])
-    i_moe = int(text_cfg["moe_intermediate_size"])
-    i_sh = int(text_cfg["shared_expert_intermediate_size"])
-    n_heads = int(text_cfg["num_attention_heads"])
-    head_dim = int(text_cfg["head_dim"])
-    kv_dim = int(text_cfg["num_key_value_heads"]) * head_dim
-    gdn_qkv_dim = (
-        2 * int(text_cfg["linear_num_key_heads"]) + int(text_cfg["linear_num_value_heads"])
-    ) * int(text_cfg["linear_key_head_dim"])
-    gdn_v_dim = int(text_cfg["linear_num_value_heads"]) * int(text_cfg["linear_value_head_dim"])
-    gdn_vh = int(text_cfg["linear_num_value_heads"])
-    idx_qk_dim = (int(text_cfg["indexer_n_heads"]) + 1) * int(text_cfg["indexer_head_dim"])
-    ple_layer = int(text_cfg["ple_layer_ids"][0]) - 1
-    ple_heads = int(text_cfg["heads_per_ngram"]) * (int(text_cfg["ngram_size"]) - 1)
-    ple_dim = int(text_cfg["ple_embed_dim"]) // ple_heads
-    ple_rows_per_head = 64
-    ple_total_rows = ple_heads * ple_rows_per_head
+    h_dim, hc_c, hc_lr, hc_hid = 256, 4, 32, 1024
+    vocab, n_exp, i_moe, i_sh = 512, 20, 128, 128
+    n_heads, hd, kv_dim = 4, 256, 512
+    gqkv_d, gv_d, gvh, idx_d = 1024, 512, 4, 640
+    ple_li, ple_h, ple_d, ple_rph = 1, 16, 16, 64
 
-    def rand_bf16(shape: tuple[int, ...], std: float = 0.06) -> np.ndarray:
+    def rbf(shape: tuple[int, ...], std: float = 0.06) -> np.ndarray:
         return round_to_bf16_f32((rng.standard_normal(shape) * std).astype(np.float32))
 
-    def rand_norm_p1(size: int) -> tuple[np.ndarray, np.ndarray]:
-        """Return `(stored_w_minus_1, effective_w)` for Qwen4 `RMSNorm(1 + w)` vectors."""
+    def rnorm_p1(size: int) -> tuple[np.ndarray, np.ndarray]:
         eff = (1.0 + rng.standard_normal(size) * 0.05).astype(np.float32)
-        stored = (eff - np.float32(1.0)).astype(np.float32)
-        return stored, (stored + np.float32(1.0)).astype(np.float32)
+        st = (eff - np.float32(1.0)).astype(np.float32)
+        return st, (st + np.float32(1.0)).astype(np.float32)
 
     tensors: dict[str, tuple[str, tuple[int, ...], bytes]] = {}
     weights: dict[str, Any] = {"layers": []}
 
-    # Global embeddings, lm_head, and final Dynamic HC-4 mixer
-    embed_f32 = rand_bf16((vocab, h_dim), std=0.25)
-    tensors["model.language_model.embed_tokens.weight"] = tensor_entry(embed_f32, as_bf16=True)
-    weights["embed"] = embed_f32.astype(np.float16).astype(np.float64)
+    def put(k: str, arr: np.ndarray, bf16: bool = False) -> None:
+        tensors[k] = tensor_entry(arr, as_bf16=bf16)
 
-    lm_f32 = rand_bf16((vocab, h_dim), std=0.18)
-    tensors["lm_head.weight"] = tensor_entry(lm_f32, as_bf16=True)
-    weights["lm_head"] = _quant_dequant_linear(lm_f32, use_q8=True)
+    def put_hc(pfx: str, dst: dict[str, Any], kp: str, *, inj: bool) -> None:
+        ns, np1 = rnorm_p1(hc_hid)
+        dn, up = rbf((hc_lr, hc_hid), 0.05), rbf((hc_hid, hc_lr), 0.05)
+        put(f"{pfx}.hc_norm.weight", ns)
+        put(f"{pfx}.input_mix_weight_down.weight", dn, True)
+        put(f"{pfx}.input_mix_weight_up.weight", up, True)
+        dst[f"{kp}_norm"] = np1.astype(np.float64)
+        dst[f"{kp}_down"] = _qd(dn, use_q8=True)
+        dst[f"{kp}_up"] = _qd_dhc_up(up)
+        if inj:
+            iw = (rng.standard_normal((hc_c, hc_hid)) * 0.04).astype(np.float32)
+            put(f"{pfx}.block_inject_weight.weight", iw)
+            dst[f"{kp}_inject"] = iw.astype(np.float64)
 
-    fhc_norm_stored, fhc_norm_p1 = rand_norm_p1(hc_hidden)
-    fhc_down = rand_bf16((hc_lowrank, hc_hidden), std=0.05)
-    fhc_up = rand_bf16((hc_hidden, hc_lowrank), std=0.05)
-    fhc_prefix = "model.language_model.hyper_connection_mixer"
-    tensors[f"{fhc_prefix}.hc_norm.weight"] = tensor_entry(fhc_norm_stored)
-    tensors[f"{fhc_prefix}.input_mix_weight_down.weight"] = tensor_entry(fhc_down, as_bf16=True)
-    tensors[f"{fhc_prefix}.input_mix_weight_up.weight"] = tensor_entry(fhc_up, as_bf16=True)
-    weights["final_hc_norm"] = fhc_norm_p1.astype(np.float64)
-    weights["final_hc_down"] = _quant_dequant_linear(fhc_down, use_q8=True)
-    weights["final_hc_up"] = _quant_dequant_dhc_up(fhc_up)
+    embed, lm_w = rbf((vocab, h_dim), 0.25), rbf((vocab, h_dim), 0.18)
+    put("model.language_model.embed_tokens.weight", embed, True)
+    put("lm_head.weight", lm_w, True)
+    weights["embed"], weights["lm_head"] = (
+        embed.astype(np.float16).astype(np.float64),
+        _qd(lm_w, use_q8=True),
+    )
+    put_hc("model.language_model.hyper_connection_mixer", weights, "final_hc", inj=False)
 
-    for layer_idx in range(int(text_cfg["num_hidden_layers"])):
-        p = f"model.language_model.layers.{layer_idx}"
+    for li in range(4):
+        p = f"model.language_model.layers.{li}"
         lw: dict[str, Any] = {}
-        is_gdn = ((layer_idx + 1) % int(text_cfg["full_attention_interval"])) != 0
-
-        # Attention & MLP Dynamic HC-4 mixers
         for kind in ("attn", "mlp"):
-            hc_norm_stored, hc_norm_p1 = rand_norm_p1(hc_hidden)
-            hc_down = rand_bf16((hc_lowrank, hc_hidden), std=0.05)
-            hc_up = rand_bf16((hc_hidden, hc_lowrank), std=0.05)
-            hc_inject = (rng.standard_normal((hc_count, hc_hidden)) * 0.04).astype(np.float32)
-            hp = f"{p}.{kind}_hyper_connection"
-            tensors[f"{hp}.hc_norm.weight"] = tensor_entry(hc_norm_stored)
-            tensors[f"{hp}.input_mix_weight_down.weight"] = tensor_entry(hc_down, as_bf16=True)
-            tensors[f"{hp}.input_mix_weight_up.weight"] = tensor_entry(hc_up, as_bf16=True)
-            tensors[f"{hp}.block_inject_weight.weight"] = tensor_entry(hc_inject)
-            lw[f"{kind}_hc_norm"] = hc_norm_p1.astype(np.float64)
-            lw[f"{kind}_hc_down"] = _quant_dequant_linear(hc_down, use_q8=True)
-            lw[f"{kind}_hc_up"] = _quant_dequant_dhc_up(hc_up)
-            lw[f"{kind}_hc_inject"] = hc_inject.astype(np.float64)
+            put_hc(f"{p}.{kind}_hyper_connection", lw, f"{kind}_hc", inj=True)
 
-        # Layer-1 Real PLE module
-        if layer_idx == ple_layer:
-            ple_key = rand_bf16((hc_hidden, h_dim), std=0.05)
-            ple_val = rand_bf16((h_dim, h_dim), std=0.05)
-            nk_stored, nk_p1 = rand_norm_p1(hc_hidden)
-            nq_stored, nq_p1 = rand_norm_p1(hc_hidden)
-            nc_stored, nc_p1 = rand_norm_p1(hc_hidden)
-            ple_conv_hf = (rng.standard_normal((hc_hidden, 1, 4)) * 0.12).astype(np.float32)
-            ple_mults = np.array(PLE_LAYER_MULTIPLIERS, dtype=np.int64)
-            ple_vsizes = np.full(ple_heads, ple_rows_per_head, dtype=np.int64)
-            ple_offsets = np.arange(ple_heads, dtype=np.int64) * ple_rows_per_head
-            ple_table = rand_bf16((ple_total_rows, ple_dim), std=0.35)
-
-            tensors[f"{p}.ple.key_proj.weight"] = tensor_entry(ple_key, as_bf16=True)
-            tensors[f"{p}.ple.value_proj.weight"] = tensor_entry(ple_val, as_bf16=True)
-            tensors[f"{p}.ple.norm_key.weight"] = tensor_entry(nk_stored)
-            tensors[f"{p}.ple.norm_query.weight"] = tensor_entry(nq_stored)
-            tensors[f"{p}.ple.norm_conv.weight"] = tensor_entry(nc_stored)
-            tensors[f"{p}.ple.conv1d.weight"] = tensor_entry(ple_conv_hf)
-            tensors[f"{p}.ple.ple_embedding.layer_multipliers"] = tensor_entry(ple_mults)
-            tensors[f"{p}.ple.ple_embedding.ngram_heads_vocab_sizes"] = tensor_entry(ple_vsizes)
-            tensors[f"{p}.ple.ple_embedding.ngram_heads_offsets"] = tensor_entry(ple_offsets)
-            tensors[f"{p}.ple.ple_embedding.ngram_embedding.shard_0.weight"] = tensor_entry(
-                ple_table, as_bf16=True
-            )
-
+        if li == ple_li:
+            pk, pv = rbf((hc_hid, h_dim), 0.05), rbf((h_dim, h_dim), 0.05)
+            nks, nkp = rnorm_p1(hc_hid)
+            nqs, nqp = rnorm_p1(hc_hid)
+            ncs, ncp = rnorm_p1(hc_hid)
+            pconv = (rng.standard_normal((hc_hid, 1, 4)) * 0.12).astype(np.float32)
+            pmults = np.array(PLE_LAYER_MULTIPLIERS, dtype=np.int64)
+            pvs = np.full(ple_h, ple_rph, dtype=np.int64)
+            poffs = np.arange(ple_h, dtype=np.int64) * ple_rph
+            ptbl = rbf((ple_h * ple_rph, ple_d), 0.35)
+            for sfx, arr, bf in (
+                ("key_proj.weight", pk, True),
+                ("value_proj.weight", pv, True),
+                ("norm_key.weight", nks, False),
+                ("norm_query.weight", nqs, False),
+                ("norm_conv.weight", ncs, False),
+                ("conv1d.weight", pconv, False),
+                ("ple_embedding.layer_multipliers", pmults, False),
+                ("ple_embedding.ngram_heads_vocab_sizes", pvs, False),
+                ("ple_embedding.ngram_heads_offsets", poffs, False),
+                ("ple_embedding.ngram_embedding.shard_0.weight", ptbl, True),
+            ):
+                put(f"{p}.ple.{sfx}", arr, bf)
             lw["ple"] = {
-                "key_proj": _quant_dequant_linear(ple_key, use_q8=use_q8_sensitive),
-                "val_proj": _quant_dequant_linear(ple_val, use_q8=use_q8_sensitive),
-                "norm_key": nk_p1.astype(np.float64),
-                "norm_query": nq_p1.astype(np.float64),
-                "norm_conv": nc_p1.astype(np.float64),
-                "conv_w": ple_conv_hf[:, 0, :].T.astype(np.float64),
+                "key_proj": _qd(pk, use_q8=use_q8),
+                "val_proj": _qd(pv, use_q8=use_q8),
+                "norm_key": nkp.astype(np.float64),
+                "norm_query": nqp.astype(np.float64),
+                "norm_conv": ncp.astype(np.float64),
+                "conv_w": pconv[:, 0, :].T.astype(np.float64),
                 "multipliers": PLE_LAYER_MULTIPLIERS,
-                "vocab_sizes": ple_vsizes,
-                "offsets": ple_offsets,
-                "table": ple_table.astype(np.float64),
+                "vocab_sizes": pvs,
+                "offsets": poffs,
+                "table": ptbl.astype(np.float64),
             }
 
-        if is_gdn:
-            gqkv = rand_bf16((gdn_qkv_dim, h_dim))
-            gz = rand_bf16((gdn_v_dim, h_dim))
-            ga = rand_bf16((gdn_vh, h_dim), std=0.05)
-            gb = rand_bf16((gdn_vh, h_dim), std=0.05)
-            gconv_hf = (rng.standard_normal((gdn_qkv_dim, 1, 4)) * 0.12).astype(np.float32)
-            galog = rng.uniform(-1.5, -0.3, size=gdn_vh).astype(np.float32)
-            gdt = rng.uniform(-0.2, 0.2, size=gdn_vh).astype(np.float32)
-            # `linear_attn.norm.weight` is unshifted in Qwen4 (no +1.0 offset).
-            gnorm = (1.0 + rng.standard_normal(int(text_cfg["linear_key_head_dim"])) * 0.05).astype(
-                np.float32
+        if (li + 1) % 4:
+            gqkv, gz = rbf((gqkv_d, h_dim)), rbf((gv_d, h_dim))
+            ga, gb = rbf((gvh, h_dim), 0.05), rbf((gvh, h_dim), 0.05)
+            gconv = (rng.standard_normal((gqkv_d, 1, 4)) * 0.12).astype(np.float32)
+            galog = rng.uniform(-1.5, -0.3, size=gvh).astype(np.float32)
+            gdt = rng.uniform(-0.2, 0.2, size=gvh).astype(np.float32)
+            gnorm = (1.0 + rng.standard_normal(128) * 0.05).astype(np.float32)
+            gout = rbf((h_dim, gv_d))
+            for sfx, arr, bf in (
+                ("in_proj_qkv.weight", gqkv, True),
+                ("in_proj_z.weight", gz, True),
+                ("in_proj_a.weight", ga, True),
+                ("in_proj_b.weight", gb, True),
+                ("conv1d.weight", gconv, False),
+                ("A_log", galog, False),
+                ("dt_bias", gdt, False),
+                ("norm.weight", gnorm, False),
+                ("out_proj.weight", gout, True),
+            ):
+                put(f"{p}.linear_attn.{sfx}", arr, bf)
+            lw.update(
+                {
+                    "gdn_qkv": _qd(gqkv),
+                    "gdn_z": _qd(gz),
+                    "gdn_a": ga.astype(np.float16).astype(np.float64),
+                    "gdn_b": gb.astype(np.float16).astype(np.float64),
+                    "gdn_conv_w": gconv[:, 0, :].T.astype(np.float64),
+                    "gdn_a_log": galog.astype(np.float64),
+                    "gdn_dt_bias": gdt.astype(np.float64),
+                    "gdn_norm_w": gnorm.astype(np.float64),
+                    "gdn_out": _qd(gout),
+                }
             )
-            gout = rand_bf16((h_dim, gdn_v_dim))
-
-            tensors[f"{p}.linear_attn.in_proj_qkv.weight"] = tensor_entry(gqkv, as_bf16=True)
-            tensors[f"{p}.linear_attn.in_proj_z.weight"] = tensor_entry(gz, as_bf16=True)
-            tensors[f"{p}.linear_attn.in_proj_a.weight"] = tensor_entry(ga, as_bf16=True)
-            tensors[f"{p}.linear_attn.in_proj_b.weight"] = tensor_entry(gb, as_bf16=True)
-            tensors[f"{p}.linear_attn.conv1d.weight"] = tensor_entry(gconv_hf)
-            tensors[f"{p}.linear_attn.A_log"] = tensor_entry(galog)
-            tensors[f"{p}.linear_attn.dt_bias"] = tensor_entry(gdt)
-            tensors[f"{p}.linear_attn.norm.weight"] = tensor_entry(gnorm)
-            tensors[f"{p}.linear_attn.out_proj.weight"] = tensor_entry(gout, as_bf16=True)
-
-            lw["gdn_qkv"] = _quant_dequant_linear(gqkv, use_q8=False)
-            lw["gdn_z"] = _quant_dequant_linear(gz, use_q8=False)
-            lw["gdn_a"] = ga.astype(np.float16).astype(np.float64)
-            lw["gdn_b"] = gb.astype(np.float16).astype(np.float64)
-            lw["gdn_conv_w"] = gconv_hf[:, 0, :].T.astype(np.float64)
-            lw["gdn_a_log"] = galog.astype(np.float64)
-            lw["gdn_dt_bias"] = gdt.astype(np.float64)
-            lw["gdn_norm_w"] = gnorm.astype(np.float64)
-            lw["gdn_out"] = _quant_dequant_linear(gout, use_q8=False)
         else:
-            q_w = rand_bf16((n_heads * head_dim, h_dim))
-            ag_w = rand_bf16((n_heads * head_dim, h_dim))
-            k_w = rand_bf16((kv_dim, h_dim))
-            v_w = rand_bf16((kv_dim, h_dim))
-            # Qwen4 stores `self_attn.q_proj` interleaved per head: [Q_h(head_dim), Gate_h(head_dim)].
-            q_proj_hf = np.stack(
-                [q_w.reshape(n_heads, head_dim, h_dim), ag_w.reshape(n_heads, head_dim, h_dim)],
-                axis=1,
-            ).reshape(2 * n_heads * head_dim, h_dim)
-            qn_stored, qn_p1 = rand_norm_p1(head_dim)
-            kn_stored, kn_p1 = rand_norm_p1(head_dim)
-            o_w = rand_bf16((h_dim, n_heads * head_dim))
-            iqk_w = rand_bf16((idx_qk_dim, h_dim))
-            iqn_stored = np.zeros(int(text_cfg["indexer_head_dim"]), dtype=np.float32)
-            ikn_stored = np.zeros(int(text_cfg["indexer_head_dim"]), dtype=np.float32)
-
-            tensors[f"{p}.self_attn.q_proj.weight"] = tensor_entry(q_proj_hf, as_bf16=True)
-            tensors[f"{p}.self_attn.k_proj.weight"] = tensor_entry(k_w, as_bf16=True)
-            tensors[f"{p}.self_attn.v_proj.weight"] = tensor_entry(v_w, as_bf16=True)
-            tensors[f"{p}.self_attn.q_norm.weight"] = tensor_entry(qn_stored)
-            tensors[f"{p}.self_attn.k_norm.weight"] = tensor_entry(kn_stored)
-            tensors[f"{p}.self_attn.o_proj.weight"] = tensor_entry(o_w, as_bf16=True)
-            tensors[f"{p}.self_attn.indexer.index_qk_proj.weight"] = tensor_entry(
-                iqk_w, as_bf16=True
+            qw, agw = rbf((n_heads * hd, h_dim)), rbf((n_heads * hd, h_dim))
+            kw, vw = rbf((kv_dim, h_dim)), rbf((kv_dim, h_dim))
+            q_hf = np.stack(
+                [qw.reshape(n_heads, hd, h_dim), agw.reshape(n_heads, hd, h_dim)], axis=1
+            ).reshape(2 * n_heads * hd, h_dim)
+            qns, qnp = rnorm_p1(hd)
+            kns, knp = rnorm_p1(hd)
+            ow, iqk, z128 = (
+                rbf((h_dim, n_heads * hd)),
+                rbf((idx_d, h_dim)),
+                np.zeros(128, dtype=np.float32),
             )
-            tensors[f"{p}.self_attn.indexer.q_layernorm.weight"] = tensor_entry(iqn_stored)
-            tensors[f"{p}.self_attn.indexer.k_layernorm.weight"] = tensor_entry(ikn_stored)
-
-            qkv_cat = np.concatenate([q_w, k_w, v_w], axis=0)
-            lw["qkv"] = _quant_dequant_linear(qkv_cat, use_q8=False)
-            lw["q_norm"] = qn_p1.astype(np.float64)
-            lw["k_norm"] = kn_p1.astype(np.float64)
-            lw["attn_gate"] = _quant_dequant_linear(ag_w, use_q8=False)
-            lw["o_proj"] = _quant_dequant_linear(o_w, use_q8=False)
-
-        # Shared expert & router
-        sh_g = rand_bf16((i_sh, h_dim))
-        sh_u = rand_bf16((i_sh, h_dim))
-        sh_dn = rand_bf16((h_dim, i_sh))
-        sh_gate = rand_bf16((1, h_dim), std=0.08)
-        router = rand_bf16((n_exp, h_dim), std=0.20)
-
-        tensors[f"{p}.mlp.shared_expert.gate_proj.weight"] = tensor_entry(sh_g, as_bf16=True)
-        tensors[f"{p}.mlp.shared_expert.up_proj.weight"] = tensor_entry(sh_u, as_bf16=True)
-        tensors[f"{p}.mlp.shared_expert.down_proj.weight"] = tensor_entry(sh_dn, as_bf16=True)
-        tensors[f"{p}.mlp.shared_expert_gate.weight"] = tensor_entry(sh_gate, as_bf16=True)
-        tensors[f"{p}.mlp.gate.weight"] = tensor_entry(router, as_bf16=True)
-
-        lw["shared_gate"] = _quant_dequant_linear(sh_g, use_q8=False)
-        lw["shared_up"] = _quant_dequant_linear(sh_u, use_q8=False)
-        lw["shared_down"] = _quant_dequant_linear(sh_dn, use_q8=False)
-        lw["shared_expert_gate"] = sh_gate.reshape(-1).astype(np.float64)
-        lw["router_w"] = router.astype(np.float16).astype(np.float64)
-
-        # Routed MoE experts
-        exp_gates: list[np.ndarray] = []
-        exp_ups: list[np.ndarray] = []
-        exp_downs: list[np.ndarray] = []
-        if is_autoround:
-            gu_quant = (
-                quantize_autoround_w3_g64
-                if moe_quant == "w3_gu_w4_dn"
-                else quantize_autoround_w4_g128
+            for sfx, arr, bf in (
+                ("q_proj.weight", q_hf, True),
+                ("k_proj.weight", kw, True),
+                ("v_proj.weight", vw, True),
+                ("q_norm.weight", qns, False),
+                ("k_norm.weight", kns, False),
+                ("o_proj.weight", ow, True),
+                ("indexer.index_qk_proj.weight", iqk, True),
+                ("indexer.q_layernorm.weight", z128, False),
+                ("indexer.k_layernorm.weight", z128, False),
+            ):
+                put(f"{p}.self_attn.{sfx}", arr, bf)
+            lw.update(
+                {
+                    "qkv": _qd(np.concatenate([qw, kw, vw], axis=0)),
+                    "q_norm": qnp.astype(np.float64),
+                    "k_norm": knp.astype(np.float64),
+                    "attn_gate": _qd(agw),
+                    "o_proj": _qd(ow),
+                }
             )
+
+        sh_g, sh_u, sh_dn = rbf((i_sh, h_dim)), rbf((i_sh, h_dim)), rbf((h_dim, i_sh))
+        sh_gate, router = rbf((1, h_dim), 0.08), rbf((n_exp, h_dim), 0.20)
+        for sfx, arr in (
+            ("shared_expert.gate_proj.weight", sh_g),
+            ("shared_expert.up_proj.weight", sh_u),
+            ("shared_expert.down_proj.weight", sh_dn),
+            ("shared_expert_gate.weight", sh_gate),
+            ("gate.weight", router),
+        ):
+            put(f"{p}.mlp.{sfx}", arr, True)
+        lw.update(
+            {
+                "shared_gate": _qd(sh_g),
+                "shared_up": _qd(sh_u),
+                "shared_down": _qd(sh_dn),
+                "shared_expert_gate": sh_gate.reshape(-1).astype(np.float64),
+                "router_w": router.astype(np.float16).astype(np.float64),
+            }
+        )
+
+        exp_g, exp_u, exp_d = [], [], []
+        gu_q = (
+            quantize_autoround_w3_g64 if moe_quant == "w3_gu_w4_dn" else quantize_autoround_w4_g128
+        )
+        if is_ar:
             for eid in range(n_exp):
-                eg = rand_bf16((i_moe, h_dim))
-                eu = rand_bf16((i_moe, h_dim))
-                ed = rand_bf16((h_dim, i_moe))
-                g_qw, g_qz, g_sc, g_dq = gu_quant(eg)
-                u_qw, u_qz, u_sc, u_dq = gu_quant(eu)
-                d_qw, d_qz, d_sc, d_dq = quantize_autoround_w4_g128(ed)
-
+                eg, eu, ed = rbf((i_moe, h_dim)), rbf((i_moe, h_dim)), rbf((h_dim, i_moe))
                 ep = f"{p}.mlp.experts.{eid}"
-                for proj_name, (qw, qz, sc) in (
-                    ("gate_proj", (g_qw, g_qz, g_sc)),
-                    ("up_proj", (u_qw, u_qz, u_sc)),
-                    ("down_proj", (d_qw, d_qz, d_sc)),
+                for proj, arr, qfn, dl in (
+                    ("gate_proj", eg, gu_q, exp_g),
+                    ("up_proj", eu, gu_q, exp_u),
+                    ("down_proj", ed, quantize_autoround_w4_g128, exp_d),
                 ):
-                    tensors[f"{ep}.{proj_name}.qweight"] = tensor_entry(qw)
-                    tensors[f"{ep}.{proj_name}.qzeros"] = tensor_entry(qz)
-                    tensors[f"{ep}.{proj_name}.scales"] = tensor_entry(sc)
-
-                exp_gates.append(g_dq.astype(np.float64))
-                exp_ups.append(u_dq.astype(np.float64))
-                exp_downs.append(d_dq.astype(np.float64))
+                    qw_, qz_, sc_, dq_ = qfn(arr)
+                    put(f"{ep}.{proj}.qweight", qw_)
+                    put(f"{ep}.{proj}.qzeros", qz_)
+                    put(f"{ep}.{proj}.scales", sc_)
+                    dl.append(dq_.astype(np.float64))
         else:
-            fused_gu = np.empty((n_exp, 2 * i_moe, h_dim), dtype=np.float32)
-            fused_dn = np.empty((n_exp, h_dim, i_moe), dtype=np.float32)
+            fgu = np.empty((n_exp, 2 * i_moe, h_dim), dtype=np.float32)
+            fdn = np.empty((n_exp, h_dim, i_moe), dtype=np.float32)
             for eid in range(n_exp):
-                eg = rand_bf16((i_moe, h_dim))
-                eu = rand_bf16((i_moe, h_dim))
-                ed = rand_bf16((h_dim, i_moe))
-                fused_gu[eid, :i_moe, :] = eg
-                fused_gu[eid, i_moe:, :] = eu
-                fused_dn[eid] = ed
-                exp_gates.append(_quant_dequant_linear(eg, use_q8=False))
-                exp_ups.append(_quant_dequant_linear(eu, use_q8=False))
-                exp_downs.append(_quant_dequant_linear(ed, use_q8=False))
-            tensors[f"{p}.mlp.experts.gate_up_proj"] = tensor_entry(fused_gu, as_bf16=True)
-            tensors[f"{p}.mlp.experts.down_proj"] = tensor_entry(fused_dn, as_bf16=True)
-
-        lw["exp_gate"] = exp_gates
-        lw["exp_up"] = exp_ups
-        lw["exp_down"] = exp_downs
+                eg, eu, ed = rbf((i_moe, h_dim)), rbf((i_moe, h_dim)), rbf((h_dim, i_moe))
+                fgu[eid, :i_moe, :], fgu[eid, i_moe:, :], fdn[eid] = eg, eu, ed
+                exp_g.append(_qd(eg))
+                exp_u.append(_qd(eu))
+                exp_d.append(_qd(ed))
+            put(f"{p}.mlp.experts.gate_up_proj", fgu, True)
+            put(f"{p}.mlp.experts.down_proj", fdn, True)
+        lw.update({"exp_gate": exp_g, "exp_up": exp_u, "exp_down": exp_d})
         weights["layers"].append(lw)
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    hf_config = _build_hf_config(text_cfg, moe_quant)
-    (out_dir / "config.json").write_text(json.dumps(hf_config, indent=2) + "\n", encoding="utf-8")
-    write_safetensors(
-        out_dir / "model.safetensors",
-        tensors,
-        metadata={"format": "pt", "generator": "xedeek-synthetic-flash-next"},
-    )
-
+    cfg_json = json.dumps(_build_hf_config(text_cfg, moe_quant), indent=2) + "\n"
+    (out_dir / "config.json").write_text(cfg_json, encoding="utf-8")
+    meta = {"format": "pt", "generator": "xedeek-synthetic-flash-next"}
+    write_safetensors(out_dir / "model.safetensors", tensors, metadata=meta)
     golden = run_fp64_golden(text_cfg, weights, list(DEFAULT_PROMPT_IDS), gen_steps=gen_steps)
     out_golden.parent.mkdir(parents=True, exist_ok=True)
     out_golden.write_text(json.dumps(golden, indent=2) + "\n", encoding="utf-8")
@@ -808,57 +610,36 @@ def generate_synthetic_flash_next(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Synthetic Qwen4 / Flash-Next HF Safetensors + FP64 golden trace generator"
+        description="Synthetic Qwen4 / Flash-Next HF + FP64 golden generator"
     )
-    ap.add_argument(
-        "--synthetic-flash-next",
-        action="store_true",
-        help="Generate synthetic HF Safetensors directory + FP64 golden JSON",
-    )
-    ap.add_argument(
-        "--out-dir",
-        "--out",
-        dest="out_dir",
-        type=Path,
-        help="Output HuggingFace model directory (writes config.json + model.safetensors)",
-    )
-    ap.add_argument("--golden-out", type=Path, help="Output FP64 golden JSON path")
-    ap.add_argument("--seed", type=int, default=2026, help="PRNG seed")
-    ap.add_argument("--gen-steps", type=int, default=8, help="Greedy decode steps")
-    ap.add_argument(
-        "--moe-quant",
-        choices=MOE_QUANT_CHOICES,
-        default="w4a16_g128",
-        help="Routed MoE expert format in model.safetensors",
-    )
-    ap.add_argument("--self-test", action="store_true", help="Run built-in synthetic self-test")
+    ap.add_argument("--synthetic-flash-next", action="store_true")
+    ap.add_argument("--out-dir", "--out", dest="out_dir", type=Path)
+    ap.add_argument("--golden-out", type=Path)
+    ap.add_argument("--seed", type=int, default=2026)
+    ap.add_argument("--gen-steps", type=int, default=8)
+    ap.add_argument("--moe-quant", choices=MOE_QUANT_CHOICES, default="w4a16_g128")
+    ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args(argv)
-
     if args.self_test:
         with tempfile.TemporaryDirectory(prefix="xedeek_synth_flash_") as td:
-            tdp = Path(td)
             g = generate_synthetic_flash_next(
-                tdp / "synth_hf", tdp / "golden.json", moe_quant=args.moe_quant
+                Path(td) / "synth_hf", Path(td) / "golden.json", moe_quant=args.moe_quant
             )
             assert len(g["generated_ids"]) == args.gen_steps
             print(f"synthetic_flash_next self-test PASS: gen={g['generated_ids']}")
         return 0
-
     if not args.synthetic_flash_next:
         ap.error("Specify --synthetic-flash-next or --self-test")
     if args.out_dir is None or args.golden_out is None:
         ap.error("--synthetic-flash-next requires --out-dir and --golden-out")
-
-    golden = generate_synthetic_flash_next(
+    g = generate_synthetic_flash_next(
         args.out_dir,
         args.golden_out,
         seed=args.seed,
         gen_steps=args.gen_steps,
         moe_quant=args.moe_quant,
     )
-    print(
-        f"Generated synthetic Flash-Next HF dir -> {args.out_dir} (gen={golden['generated_ids']})"
-    )
+    print(f"Generated synthetic Flash-Next HF dir -> {args.out_dir} (gen={g['generated_ids']})")
     return 0
 
 

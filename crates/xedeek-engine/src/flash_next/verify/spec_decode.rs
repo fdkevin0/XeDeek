@@ -5,18 +5,11 @@
 use std::path::Path;
 use std::time::Instant;
 
-use crate::policy::{
-    dflash2_survival_cutoff, AdaptiveKController, ChainLookupIndex, DraftDistribution,
-    PromptLookupIndex,
-};
+use crate::policy::{AdaptiveKConfig, AdaptiveKController, ChainLookupIndex, PromptLookupIndex};
 use xedeek_hf::dir_has_embedded_mtp;
 use xedeek_runtime::sampler::{DraftDist, SamplingParams, TokenSampler};
 
 use super::mtp_runner::{MtpDraftOutput, Qwen4MtpRunner, MTP_MAX_DRAFT_K};
-pub(crate) use crate::causal_actor::spec_helpers::push_spec_tok;
-use crate::causal_actor::spec_helpers::{
-    clamp_spec_max_k, finish_draft_and_chain, make_adaptive_k_config, verify_draft_round,
-};
 pub use crate::causal_target::{
     parse_adaptive_k_mode, AdaptiveKMode, SpecDecodeConfig, SpeculativeStats,
 };
@@ -31,12 +24,12 @@ use crate::flash_next::verify::target_verify::{
 };
 use crate::flash_next::verify::verify_ws::{VerifyWorkspace, GPU_VERIFY_TOPK};
 use crate::flash_next::verify::{draft_step_for_model, load_dflash2_for_model};
+use crate::spec_driver::{
+    clamp_spec_max_k, copy_recent_window, finish_dflash2_draft, initial_recent, is_eos_tok,
+    ms_since, new_sampler_from_params, prefill_tail_len, sample_or_argmax, verify_round,
+    RoundPolicy, RoundReport, SpecIndexes,
+};
 use crate::EngineError;
-
-#[inline]
-fn ms_since(t0: Instant) -> f64 {
-    t0.elapsed().as_secs_f64() * 1000.0
-}
 
 pub(crate) fn sample_tail_from_vws(
     vws: &VerifyWorkspace,
@@ -50,13 +43,6 @@ pub(crate) fn sample_tail_from_vws(
     let tok = sampler.sample_from_topk(&vals, &ids, recent_tokens);
     recent_tokens.push(tok);
     Ok(tok)
-}
-
-fn copy_recent_window(dst: &mut Vec<i32>, src: &[i32], window: usize) {
-    dst.clear();
-    if window > 0 && !src.is_empty() {
-        dst.extend_from_slice(&src[src.len().saturating_sub(window)..]);
-    }
 }
 
 /// Concrete speculative draft backend owned by [`SpeculativeDecoder`].
@@ -106,7 +92,7 @@ impl SpeculativeDecoder {
                 lookup_chain: 0,
                 use_prompt_lookup: false,
             };
-            let ak = make_adaptive_k_config(AdaptiveKMode::Off, dk, dk + 1);
+            let ak = AdaptiveKConfig::for_draft_k(AdaptiveKMode::Off, dk, dk + 1);
             (SpeculativeBackend::Qwen4Mtp(Box::new(mtp)), mc, ak)
         } else {
             if !(1..=7).contains(&cfg.draft_k) {
@@ -123,7 +109,7 @@ impl SpeculativeDecoder {
                     "DFlash2 hidden_size {dh} != Target hidden_size {th}"
                 )));
             }
-            let ak = make_adaptive_k_config(cfg.adaptive_k, cfg.draft_k, df2.block_size());
+            let ak = AdaptiveKConfig::for_draft_k(cfg.adaptive_k, cfg.draft_k, df2.block_size());
             let dc = SpecDecodeConfig {
                 draft_conf: cfg.draft_conf.clamp(0.0, 1.0),
                 lookup_chain: cfg.lookup_chain.min(7),
@@ -162,6 +148,13 @@ impl SpeculativeDecoder {
             SpeculativeBackend::DFlash2(d) => d.reset_context(),
             SpeculativeBackend::Qwen4Mtp(m) => m.reset_context(kv_base_pos),
         }
+    }
+
+    /// Resets per-request adaptive-k and prompt/chain lookup indexes.
+    pub(crate) fn reset_round_state(&mut self) {
+        self.adaptive_ctrl.reset_for_request();
+        self.lookup.reset();
+        self.chain_lookup.reset();
     }
 
     /// Returns immutable access to the underlying `DFlash2Runner`, or `None` when backed by MTP.
@@ -206,26 +199,17 @@ impl SpeculativeDecoder {
         }
         reset_states(model)?;
         self.reset_draft_context(0);
-        self.adaptive_ctrl.reset_for_request();
-        self.lookup.reset();
-        self.chain_lookup.reset();
+        self.reset_round_state();
 
         let greedy = sampling.is_pure_greedy();
-        let mut smp = (!greedy).then(|| TokenSampler::new(sampling.clone()));
-        let mut recent = Vec::new();
-        if !greedy && sampling.penalty_window > 0 {
-            recent.reserve(prompt_ids.len().min(sampling.penalty_window) + max_new_tokens);
-            copy_recent_window(&mut recent, prompt_ids, sampling.penalty_window);
-        }
+        let mut smp = new_sampler_from_params(sampling);
+        let mut recent = initial_recent(prompt_ids, sampling, max_new_tokens);
 
         let tp0 = Instant::now();
         if max_new_tokens == 1 {
             let (argmax, l_opt) = prefill_tokens(model, prompt_ids, 0, true, !greedy)?;
             stats.prefill_ms = ms_since(tp0);
-            let tok = match (smp.as_mut(), l_opt) {
-                (Some(s), Some(mut l)) => s.sample(&mut l, &recent),
-                _ => argmax,
-            };
+            let tok = sample_or_argmax(smp.as_mut(), argmax, l_opt, &recent);
             stats.cancelled = !on_batch(&[tok]);
             stats.total_emitted = 1;
             return Ok((vec![tok], stats));
@@ -241,29 +225,19 @@ impl SpeculativeDecoder {
         };
         stats.prefill_ms = ms_since(tp0);
         if let Some(s) = smp.as_mut() {
-            let tl = if prompt_ids.len() > 128 {
-                64
-            } else {
-                prompt_ids.len()
-            };
-            cur = sample_tail_from_vws(&self.vws, tl, s, &mut recent)?;
+            cur = sample_tail_from_vws(
+                &self.vws,
+                prefill_tail_len(prompt_ids.len()),
+                s,
+                &mut recent,
+            )?;
         }
 
         let mut gen = Vec::with_capacity(max_new_tokens);
-        let ul = self.cfg.use_prompt_lookup;
-        let uc = ul && self.cfg.lookup_chain > 0;
-        for &t in prompt_ids {
-            if ul {
-                self.lookup.push(t);
-            }
-            if uc {
-                self.chain_lookup.push(t);
-            }
-        }
-        let (lu, ch) = (&mut self.lookup, &mut self.chain_lookup);
-        push_spec_tok(&mut gen, lu, ch, ul, uc, &mut recent, false, cur);
+        SpecIndexes::new(&mut self.lookup, &mut self.chain_lookup, &self.cfg)
+            .begin(prompt_ids, &mut gen, cur);
         let ok = on_batch(&[cur]);
-        if !ok || (eos_id >= 0 && cur == eos_id) {
+        if !ok || is_eos_tok(eos_id, cur) {
             stats.cancelled = !ok;
             stats.total_emitted = 1;
             stats.k_choice_counts = *self.adaptive_ctrl.k_choice_counts();
@@ -345,21 +319,16 @@ impl SpeculativeDecoder {
     {
         let greedy = sampler.is_none();
         let is_mtp = self.is_mtp();
-        let ul = !is_mtp && self.cfg.use_prompt_lookup;
-        let uc = ul && self.cfg.lookup_chain > 0;
         let mtp_k = self.cfg.draft_k.clamp(1, MTP_MAX_DRAFT_K);
 
         let mut pos = start_pos;
         let mut yielded = None;
         let mut pend_toks = [0i32; 8];
         let mut pend_len = 0usize;
-        let mut lu_cool = 0usize;
-        let mut cutoff = self.cfg.draft_conf;
+        let mut policy = RoundPolicy::new(self.cfg.draft_conf);
         let mut batch = [0i32; 8];
         let mut step_probs = [0.0f32; 8];
         let mut ddists = [DraftDist::default(); 8];
-        let mut pdists: [DraftDistribution; 8] =
-            core::array::from_fn(|_| DraftDistribution::default());
         let mut v_vals = [0.0f32; 8 * GPU_VERIFY_TOPK];
         let mut v_ids = [0i32; 8 * GPU_VERIFY_TOPK];
         let mut draft_rec = Vec::new();
@@ -369,12 +338,13 @@ impl SpeculativeDecoder {
             if should_yield() {
                 self.reset_draft_context(pos);
                 if let Some(pool) = model.kv_pool.as_mut() {
-                    pool.truncate_to_tokens(0, pos);
+                    pool.pool.truncate_to_tokens(0, pos);
                 }
                 yielded = Some((cur_tok, pos));
                 break;
             }
 
+            let mut idx = SpecIndexes::new(&mut self.lookup, &mut self.chain_lookup, &self.cfg);
             let rem = max_new_tokens - generated.len();
             let draft_round = match &mut self.backend {
                 SpeculativeBackend::Qwen4Mtp(mtp) => {
@@ -411,9 +381,7 @@ impl SpeculativeDecoder {
                                 o0
                             } else {
                                 let prev = batch[step];
-                                if !mtp.is_valid_draft_token(prev)
-                                    || (eos_id >= 0 && prev == eos_id)
-                                {
+                                if !mtp.is_valid_draft_token(prev) || is_eos_tok(eos_id, prev) {
                                     break;
                                 }
                                 mtp.draft_step_from_self_hc(model, prev, greedy)?
@@ -454,28 +422,27 @@ impl SpeculativeDecoder {
                     } else {
                         let max_rem = rem.min(ctx_k);
                         let max_dk = self.cfg.draft_k.min(df2.block_size() - 1);
-                        let mut hit = None;
-                        if self.cfg.use_prompt_lookup && lu_cool == 0 {
+                        let mut k_lu = 0;
+                        if policy.lookup_ready() {
                             let tl0 = Instant::now();
-                            let k_lu = self.lookup.match_draft(max_dk, max_rem, &mut batch[1..]);
+                            k_lu = idx.lookup_draft(
+                                max_dk,
+                                max_rem,
+                                cur_tok,
+                                &mut batch,
+                                &mut ddists,
+                                greedy,
+                            );
                             stats.draft_ms += ms_since(tl0);
-                            if k_lu >= 2 {
-                                batch[0] = cur_tok;
-                                if !greedy {
-                                    for (i, d) in ddists[..k_lu].iter_mut().enumerate() {
-                                        *d = DraftDist::point_mass(batch[i + 1]);
-                                    }
-                                }
-                                hit = Some((k_lu, 0usize, true, 0.0));
-                            }
                         }
-                        if hit.is_some() {
-                            hit
+                        if k_lu > 0 {
+                            Some((k_lu, 0usize, true, 0.0))
                         } else {
                             let pk = self.adaptive_ctrl.select_k(max_rem);
                             batch[0] = cur_tok;
                             let td0 = Instant::now();
-                            let p = (greedy && cutoff > 0.0).then_some(&mut step_probs[..pk]);
+                            let p =
+                                (greedy && policy.cutoff() > 0.0).then_some(&mut step_probs[..pk]);
                             draft_step_for_model(
                                 df2,
                                 model,
@@ -489,25 +456,19 @@ impl SpeculativeDecoder {
                             if track_metrics {
                                 model.step_tracker.record_draft_pass();
                             }
-                            let (ch, smp) = (&mut self.chain_lookup, sampler.as_deref_mut());
-                            let lc = self.cfg.lookup_chain;
-                            let pw = sampling.penalty_window;
-                            let k = finish_draft_and_chain(
+                            let k = finish_dflash2_draft(
                                 df2,
-                                ch,
-                                smp,
+                                &mut idx,
+                                sampler.as_deref_mut(),
                                 cur_tok,
                                 pk,
                                 max_rem,
-                                lc,
-                                uc,
-                                cutoff,
-                                pw,
+                                policy.cutoff(),
+                                sampling.penalty_window,
                                 recent,
                                 &mut draft_rec,
                                 &step_probs,
                                 &mut batch,
-                                &mut pdists,
                                 &mut ddists,
                             );
                             let dt = ms_since(td0);
@@ -536,29 +497,22 @@ impl SpeculativeDecoder {
                 stats.verify_ms += v_ms;
 
                 let pos0 = pos;
-                let (lu, ch, smp) = (
-                    &mut self.lookup,
-                    &mut self.chain_lookup,
-                    sampler.as_deref_mut(),
-                );
-                let (acc, all_acc, hit_eos, next_tok) = verify_draft_round(
+                let v = verify_round(
+                    &mut idx,
                     k,
                     &batch,
                     &v_vals,
                     &v_ids,
                     &ddists,
-                    smp,
-                    lu,
-                    ch,
-                    ul,
-                    uc,
+                    sampler.as_deref_mut(),
                     recent,
                     generated,
                     max_new_tokens,
                     eos_id,
                     cur_tok,
                 );
-                cur_tok = next_tok;
+                let (acc, hit_eos) = (v.accepted, v.hit_eos);
+                cur_tok = v.cur_tok;
                 let emitted = generated.len() - gen0;
                 pos += emitted;
                 if emitted > 0 {
@@ -581,6 +535,8 @@ impl SpeculativeDecoder {
                                 .copy_from_slice(&generated[gen0..gen0 + pend_len]);
                         }
                         stats.k_choice_counts[k.min(stats.k_choice_counts.len() - 1)] += 1;
+                        stats.total_draft_proposed += k;
+                        stats.total_draft_accepted += acc;
                     }
                     SpeculativeBackend::DFlash2(df2) => {
                         if emitted > 0 {
@@ -592,25 +548,21 @@ impl SpeculativeDecoder {
                             d_ms += ams;
                             stats.draft_ms += ams;
                         }
-                        if used_lu {
-                            stats.lookup_rounds += 1;
-                            stats.lookup_accepted += acc;
-                            if acc == 0 {
-                                lu_cool = 2;
-                            }
-                            self.adaptive_ctrl.observe_lookup_round(acc);
-                        } else {
-                            lu_cool = lu_cool.saturating_sub(1);
-                            let ac = &mut self.adaptive_ctrl;
-                            ac.observe_neural_round_budgeted(
-                                pk as i32, k as i32, acc as i32, d_ms, v_ms, all_acc,
-                            );
-                            cutoff = dflash2_survival_cutoff(ac, pk, self.cfg.draft_conf);
-                        }
+                        policy.observe(
+                            &mut self.adaptive_ctrl,
+                            stats,
+                            &RoundReport {
+                                used_lookup: used_lu,
+                                planned_k: pk,
+                                k,
+                                accepted: acc,
+                                all_accepted: v.all_accepted,
+                                draft_ms: d_ms,
+                                verify_ms: v_ms,
+                            },
+                        );
                     }
                 }
-                stats.total_draft_proposed += k;
-                stats.total_draft_accepted += acc;
                 (acc, hit_eos)
             } else {
                 let tv0 = Instant::now();
@@ -619,20 +571,20 @@ impl SpeculativeDecoder {
                 let wl = is_mtp && !greedy;
                 let (am, l_opt) = forward_single_token(model, cur_tok, pos, true, wl, true, false)?;
                 stats.verify_ms += ms_since(tv0);
-                let next = match (wl, sampler.as_deref_mut(), l_opt) {
-                    (true, Some(s), Some(mut l)) => s.sample(&mut l, recent),
-                    _ => am,
+                let next = if wl {
+                    sample_or_argmax(sampler.as_deref_mut(), am, l_opt, recent)
+                } else {
+                    am
                 };
                 if let SpeculativeBackend::Qwen4Mtp(mtp) = &mut self.backend {
                     mtp.save_last_target_hc(model, 0)?;
                     pend_len = 0;
                     mtp.observe_target_tokens(&[next]);
                 }
-                let (lu, ch) = (&mut self.lookup, &mut self.chain_lookup);
-                push_spec_tok(generated, lu, ch, ul, uc, recent, !greedy, next);
+                idx.emit(generated, recent, !greedy, next);
                 cur_tok = next;
                 pos += 1;
-                (0, eos_id >= 0 && next == eos_id)
+                (0, is_eos_tok(eos_id, next))
             };
 
             let emitted = generated.len() - gen0;

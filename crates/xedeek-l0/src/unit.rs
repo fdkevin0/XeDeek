@@ -16,45 +16,79 @@ pub fn pack_filename_for_arch(arch: &str) -> String {
     format!("xedeek_{}.zebin_pack", arch.replace('-', "_"))
 }
 
-/// Compilation unit identifier for the compiled `.o` `.zebin` bundles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum KernelUnit {
+macro_rules! define_kernel_units {
+    ($( $(#[$doc:meta])* $variant:ident = $id:literal => $file:literal ),* $(,)?) => {
+        /// Compilation unit identifier for the compiled `.o` `.zebin` bundles.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum KernelUnit {
+            $( $(#[$doc])* $variant, )*
+        }
+
+        impl KernelUnit {
+            /// All 16 supported kernel units.
+            pub const ALL: [KernelUnit; [ $( $id ),* ].len()] = [ $( Self::$variant, )* ];
+
+            /// Compiled object filename for unit extraction from CMake object outputs.
+            #[inline]
+            pub const fn file_name(self) -> &'static str {
+                match self { $( Self::$variant => $file, )* }
+            }
+
+            /// Stable numeric ID encoded in `.zebin_pack` (`XZBP`) unit headers.
+            #[inline]
+            pub const fn id(self) -> u32 {
+                match self { $( Self::$variant => $id, )* }
+            }
+
+            /// Decode a [`KernelUnit`] from its `.zebin_pack` numeric ID.
+            #[inline]
+            pub const fn from_id(id: u32) -> Option<Self> {
+                match id {
+                    $( $id => Some(Self::$variant), )*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+define_kernel_units! {
     /// Hyper-Connections (HC/DHC), MoE router, QSA indexer, and PLE kernels.
-    HcQsaPle,
+    HcQsaPle = 0 => "esimd_hc_qsa_ple.cpp.o",
     /// Gated DeltaNet conv1d, recurrent, chunked prefill, and replay kernels.
-    GatedDeltanet,
+    GatedDeltanet = 1 => "esimd_gated_deltanet.cpp.o",
     /// Head-dim=256 GQA attention, QK-norm/Partial-RoPE, and paged KV scatter/gather kernels.
-    GqaRope,
+    GqaRope = 2 => "esimd_gqa_rope.cpp.o",
     /// W4A16 GEMV/DPAS linear and fused gate-up SiLU kernels.
-    W4a16Gemv,
+    W4a16Gemv = 3 => "esimd_w4a16_gemv.cpp.o",
     /// W3A16 MoE expert gate-up and down-projection kernels.
-    MoeW3a16,
+    MoeW3a16 = 4 => "esimd_moe_w3a16.cpp.o",
     /// W4A16 MoE expert gate-up, down-projection, and hot-pack kernels.
-    MoeW4a16,
+    MoeW4a16 = 5 => "esimd_moe_w4a16.cpp.o",
     /// RMSNorm, residual add, and Eagle3 norm-concat kernels.
-    NormsRope,
+    NormsRope = 6 => "esimd_norms_rope.cpp.o",
     /// Embedding lookup, FP16/FP32 conversion, argmax, and Q8 LM-head kernels.
-    EmbedSample,
+    EmbedSample = 7 => "sycl_embed_sample.cpp.o",
     /// DFlash2 speculative draft model kernels.
-    Dflash2,
+    Dflash2 = 8 => "esimd_dflash2.cpp.o",
     /// Flash decoding / XMX prefill attention kernels.
-    FlashAttn,
+    FlashAttn = 9 => "esimd_flash_attn.cpp.o",
     /// Sliding-window and relative-bias attention decode/verify kernels.
-    SwaAttn,
+    SwaAttn = 10 => "esimd_swa_attn.cpp.o",
     /// Looped-depth transformer auxiliary ops and MTP drafter kernels.
-    LoopOps,
+    LoopOps = 11 => "esimd_loop_ops.cpp.o",
     /// Native lossless NVFP4_G16 dense linear and MoE expert kernels.
-    Nvfp4,
+    Nvfp4 = 12 => "esimd_nvfp4.cpp.o",
     /// Native lossless MXFP4_G32 MoE expert and GptOss router kernels.
-    Mxfp4,
+    Mxfp4 = 13 => "esimd_mxfp4.cpp.o",
     /// Head-dim=64 GQA attention with SWA ring buffer, learned sinks, and FP16 bias/pad epilogues.
-    Gqa64Sink,
+    Gqa64Sink = 14 => "esimd_gqa64_sink.cpp.o",
     /// Multi-Head Latent Attention (MLA) compressed KV, absorbed decode, XMX prefill, and `noaux_tc` router.
-    Mla,
+    Mla = 15 => "esimd_mla.cpp.o",
 }
 
 impl KernelUnit {
-    /// The 9 required `.o` kernel units (excludes optional `dflash2`/`flash_attn`/`swa_attn`/`loop_ops`/`mxfp4`/`gqa64_sink`/`mla`).
+    /// The 9 required `.o` kernel units.
     pub const REQUIRED: [KernelUnit; 9] = [
         Self::HcQsaPle,
         Self::GatedDeltanet,
@@ -66,96 +100,6 @@ impl KernelUnit {
         Self::EmbedSample,
         Self::Nvfp4,
     ];
-
-    /// All 16 supported kernel units (9 core + `Dflash2` + `FlashAttn` + `SwaAttn` + `LoopOps` + `Mxfp4` + `Gqa64Sink` + `Mla`).
-    pub const ALL: [KernelUnit; 16] = [
-        Self::HcQsaPle,
-        Self::GatedDeltanet,
-        Self::GqaRope,
-        Self::W4a16Gemv,
-        Self::MoeW3a16,
-        Self::MoeW4a16,
-        Self::NormsRope,
-        Self::EmbedSample,
-        Self::Dflash2,
-        Self::FlashAttn,
-        Self::SwaAttn,
-        Self::LoopOps,
-        Self::Nvfp4,
-        Self::Mxfp4,
-        Self::Gqa64Sink,
-        Self::Mla,
-    ];
-
-    /// Compiled object filename for unit extraction from CMake object outputs.
-    #[inline]
-    pub const fn file_name(self) -> &'static str {
-        match self {
-            Self::HcQsaPle => "esimd_hc_qsa_ple.cpp.o",
-            Self::GatedDeltanet => "esimd_gated_deltanet.cpp.o",
-            Self::GqaRope => "esimd_gqa_rope.cpp.o",
-            Self::W4a16Gemv => "esimd_w4a16_gemv.cpp.o",
-            Self::MoeW3a16 => "esimd_moe_w3a16.cpp.o",
-            Self::MoeW4a16 => "esimd_moe_w4a16.cpp.o",
-            Self::NormsRope => "esimd_norms_rope.cpp.o",
-            Self::EmbedSample => "sycl_embed_sample.cpp.o",
-            Self::Dflash2 => "esimd_dflash2.cpp.o",
-            Self::FlashAttn => "esimd_flash_attn.cpp.o",
-            Self::SwaAttn => "esimd_swa_attn.cpp.o",
-            Self::LoopOps => "esimd_loop_ops.cpp.o",
-            Self::Nvfp4 => "esimd_nvfp4.cpp.o",
-            Self::Mxfp4 => "esimd_mxfp4.cpp.o",
-            Self::Gqa64Sink => "esimd_gqa64_sink.cpp.o",
-            Self::Mla => "esimd_mla.cpp.o",
-        }
-    }
-
-    /// Stable numeric ID encoded in `.zebin_pack` (`XZBP`) unit headers.
-    #[inline]
-    pub const fn id(self) -> u32 {
-        match self {
-            Self::HcQsaPle => 0,
-            Self::GatedDeltanet => 1,
-            Self::GqaRope => 2,
-            Self::W4a16Gemv => 3,
-            Self::MoeW3a16 => 4,
-            Self::MoeW4a16 => 5,
-            Self::NormsRope => 6,
-            Self::EmbedSample => 7,
-            Self::Dflash2 => 8,
-            Self::FlashAttn => 9,
-            Self::SwaAttn => 10,
-            Self::LoopOps => 11,
-            Self::Nvfp4 => 12,
-            Self::Mxfp4 => 13,
-            Self::Gqa64Sink => 14,
-            Self::Mla => 15,
-        }
-    }
-
-    /// Decode a [`KernelUnit`] from its `.zebin_pack` numeric ID.
-    #[inline]
-    pub const fn from_id(id: u32) -> Option<Self> {
-        match id {
-            0 => Some(Self::HcQsaPle),
-            1 => Some(Self::GatedDeltanet),
-            2 => Some(Self::GqaRope),
-            3 => Some(Self::W4a16Gemv),
-            4 => Some(Self::MoeW3a16),
-            5 => Some(Self::MoeW4a16),
-            6 => Some(Self::NormsRope),
-            7 => Some(Self::EmbedSample),
-            8 => Some(Self::Dflash2),
-            9 => Some(Self::FlashAttn),
-            10 => Some(Self::SwaAttn),
-            11 => Some(Self::LoopOps),
-            12 => Some(Self::Nvfp4),
-            13 => Some(Self::Mxfp4),
-            14 => Some(Self::Gqa64Sink),
-            15 => Some(Self::Mla),
-            _ => None,
-        }
-    }
 }
 
 /// Resolve the path to `xedeek_acm_g10.zebin_pack` (or directory override).

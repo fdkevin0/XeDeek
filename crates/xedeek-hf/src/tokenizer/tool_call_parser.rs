@@ -1,17 +1,13 @@
-//! Streaming `<tool_call>...</tool_call>` parser and batch extractor (XML & JSON).
+//! Tool-call payload parsers (XML, JSON, GLM-4) and deterministic call-ID generator.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value};
 
 use crate::tokenizer::chat_template::trim_ws;
-use crate::tokenizer::stream_parsers::partial_tag_suffix_len;
 
-const TOOL_OPEN: &str = "<tool_call>";
-const TOOL_CLOSE: &str = "</tool_call>";
-
-/// Default maximum buffered bytes for an unclosed `<tool_call>` block (`1 MiB`).
-pub const DEFAULT_MAX_TOOL_CALL_BYTES: usize = 1024 * 1024;
+/// Default maximum buffered bytes for an unclosed tool-call block (`1 MiB`).
+pub(crate) const DEFAULT_MAX_TOOL_CALL_BYTES: usize = 1024 * 1024;
 
 static TOOL_CALL_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -195,161 +191,11 @@ fn try_parse_tool_call_glm4(
     })
 }
 
-fn try_parse_tool_call(inner: &str, next_id: &mut dyn FnMut() -> String) -> Option<ParsedToolCall> {
+pub(crate) fn try_parse_tool_call(
+    inner: &str,
+    next_id: &mut dyn FnMut() -> String,
+) -> Option<ParsedToolCall> {
     try_parse_tool_call_xml(inner, next_id)
         .or_else(|| try_parse_tool_call_json(inner, next_id))
         .or_else(|| try_parse_tool_call_glm4(inner, next_id))
-}
-
-/// Extracts `<tool_call>...</tool_call>` blocks (both Qwen3.8 XML and Qwen3 JSON)
-/// from `text`, removing matched blocks and trimming surrounding whitespace when
-/// at least one call is extracted.
-pub fn extract_tool_calls(text: &mut String) -> Vec<ParsedToolCall> {
-    extract_tool_calls_with_id_gen(text, next_default_tool_call_id)
-}
-
-/// Extracts `<tool_call>...</tool_call>` blocks using an explicit call-ID generator seam.
-pub fn extract_tool_calls_with_id_gen<F>(text: &mut String, mut next_id: F) -> Vec<ParsedToolCall>
-where
-    F: FnMut() -> String,
-{
-    let mut calls = Vec::new();
-    let mut cleaned = String::with_capacity(text.len());
-    let mut pos = 0;
-
-    while let Some(rel_open) = text[pos..].find(TOOL_OPEN) {
-        let open_pos = pos + rel_open;
-        let body_start = open_pos + TOOL_OPEN.len();
-        let Some(rel_close) = text[body_start..].find(TOOL_CLOSE) else {
-            break;
-        };
-        let close_pos = body_start + rel_close;
-        if let Some(call) = try_parse_tool_call(&text[body_start..close_pos], &mut next_id) {
-            cleaned.push_str(&text[pos..open_pos]);
-            calls.push(call);
-        } else {
-            cleaned.push_str(&text[pos..close_pos + TOOL_CLOSE.len()]);
-        }
-        pos = close_pos + TOOL_CLOSE.len();
-    }
-    cleaned.push_str(&text[pos..]);
-    if !calls.is_empty() {
-        *text = trim_ws(&cleaned).to_owned();
-    }
-    calls
-}
-
-/// Output chunk produced by [`ToolCallStreamParser`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ToolCallOutput {
-    /// Non-tool-call content ready to emit.
-    pub content: String,
-    /// Completed tool calls parsed from `<tool_call>...</tool_call>` blocks.
-    pub tool_calls: Vec<ParsedToolCall>,
-}
-
-/// Streaming parser for `<tool_call>...</tool_call>` blocks (XML and JSON)
-/// with bounded buffering on unclosed `<tool_call>` tags.
-#[derive(Debug, Clone)]
-pub struct ToolCallStreamParser {
-    in_call: bool,
-    buf: String,
-    max_buffer_bytes: usize,
-    ids: CallIdGen,
-}
-
-impl Default for ToolCallStreamParser {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ToolCallStreamParser {
-    /// Creates a new [`ToolCallStreamParser`] with [`DEFAULT_MAX_TOOL_CALL_BYTES`].
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            in_call: false,
-            buf: String::new(),
-            max_buffer_bytes: DEFAULT_MAX_TOOL_CALL_BYTES,
-            ids: CallIdGen::new(),
-        }
-    }
-
-    /// Configures the maximum buffered byte length for an unclosed `<tool_call>` block.
-    ///
-    /// When exceeded before `</tool_call>` arrives, the parser aborts the unclosed block and
-    /// emits `<tool_call>` plus buffered bytes as ordinary content.
-    #[must_use]
-    pub const fn with_max_buffer_bytes(mut self, max_buffer_bytes: usize) -> Self {
-        self.max_buffer_bytes = max_buffer_bytes;
-        self
-    }
-
-    /// Configures a deterministic per-parser call-ID prefix (`<prefix>_1`, `<prefix>_2`, ...).
-    #[must_use]
-    pub fn with_id_prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.ids.set_prefix(prefix.into());
-        self
-    }
-
-    /// Feeds incremental content text into the parser.
-    #[must_use]
-    pub fn push(&mut self, text: &str) -> ToolCallOutput {
-        self.buf.push_str(text);
-        self.drain(false)
-    }
-
-    /// Flushes any remaining buffered text at end-of-stream.
-    #[must_use]
-    pub fn flush(&mut self) -> ToolCallOutput {
-        self.drain(true)
-    }
-
-    fn drain(&mut self, flush: bool) -> ToolCallOutput {
-        let mut out = ToolCallOutput::default();
-        while !self.buf.is_empty() {
-            if !self.in_call {
-                if let Some(pos) = self.buf.find(TOOL_OPEN) {
-                    out.content.push_str(&self.buf[..pos]);
-                    self.buf.drain(..pos + TOOL_OPEN.len());
-                    self.in_call = true;
-                    continue;
-                }
-                let safe = if flush {
-                    self.buf.len()
-                } else {
-                    self.buf.len() - partial_tag_suffix_len(&self.buf, TOOL_OPEN)
-                };
-                if safe > 0 {
-                    out.content.push_str(&self.buf[..safe]);
-                    self.buf.drain(..safe);
-                }
-                break;
-            }
-
-            if let Some(close_pos) = self.buf.find(TOOL_CLOSE) {
-                let inner = self.buf[..close_pos].to_owned();
-                let mut next_id = || self.ids.next();
-                if let Some(call) = try_parse_tool_call(&inner, &mut next_id) {
-                    out.tool_calls.push(call);
-                } else {
-                    out.content.push_str(TOOL_OPEN);
-                    out.content.push_str(&inner);
-                    out.content.push_str(TOOL_CLOSE);
-                }
-                self.buf.drain(..close_pos + TOOL_CLOSE.len());
-                self.in_call = false;
-                continue;
-            }
-            if flush || self.buf.len() > self.max_buffer_bytes {
-                out.content.push_str(TOOL_OPEN);
-                out.content.push_str(&self.buf);
-                self.buf.clear();
-                self.in_call = false;
-            }
-            break;
-        }
-        out
-    }
 }

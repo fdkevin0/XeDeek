@@ -1,7 +1,9 @@
 //! Axum HTTP router for the daemon data plane, observability endpoints, and graceful shutdown.
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, State};
@@ -14,10 +16,16 @@ use tokio::net::TcpListener;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use xedeek_runtime::telemetry::{DaemonStateKind, DASHBOARD_HTML, REDACTED_DAEMON_ERROR};
 
-use crate::daemon_state::DaemonState;
-use crate::dispatch::{handle_chat_with_context, handle_completion_with_context};
-use crate::openai::openai_error_response;
-use crate::session::ChatContext;
+use crate::control_routes::json_err;
+use crate::lifecycle::DaemonState;
+use crate::openai::{
+    openai_error_response, unix_epoch_ms, ValidatedChatRequest, ValidatedCompletionRequest,
+};
+use crate::session::{reject_bad_request, ModelSession, PrepareInput};
+use crate::sse::{finish_non_streaming, spawn_sse_response};
+
+static COMPLETION_SEQ: AtomicU64 = AtomicU64::new(0);
+static TEXT_COMPLETION_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Cross-Origin Resource Sharing policy for the HTTP data plane.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,15 +62,14 @@ impl CorsPolicy {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .filter_map(|origin| {
-                    if let Ok(hv) = HeaderValue::from_str(origin) {
-                        Some(hv)
-                    } else {
-                        tracing::warn!(
-                            origin,
-                            "ignoring invalid header value in XEDEEK_CORS_ORIGINS"
-                        );
-                        None
-                    }
+                    HeaderValue::from_str(origin)
+                        .inspect_err(|_| {
+                            tracing::warn!(
+                                origin,
+                                "ignoring invalid header value in XEDEEK_CORS_ORIGINS"
+                            );
+                        })
+                        .ok()
                 })
                 .collect();
             return if origins.is_empty() {
@@ -71,7 +78,6 @@ impl CorsPolicy {
                 Self::RestrictOrigins(origins)
             };
         }
-
         if is_loopback_host(host) {
             Self::AllowAll
         } else {
@@ -104,20 +110,16 @@ fn is_loopback_host(host: &str) -> bool {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed);
-    if unbracketed.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    unbracketed
-        .parse::<IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
+    unbracketed.eq_ignore_ascii_case("localhost")
+        || unbracketed
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
-
-// --- Daemon Data-Plane Router ---
 
 /// Builds the daemon data-plane Axum [`Router`] with host/env-derived CORS policy and
 /// lifecycle-aware OpenAI/observability routes.
 pub fn build_daemon_router(state: Arc<DaemonState>) -> Router {
-    let cors = CorsPolicy::for_host_and_env(&state.daemon_cfg().host);
+    let cors = CorsPolicy::for_host_and_env(state.daemon_cfg().host());
     build_daemon_router_with_cors(state, cors)
 }
 
@@ -163,11 +165,7 @@ pub async fn serve_daemon_tcp(
 }
 
 async fn handle_daemon_health(State(state): State<Arc<DaemonState>>) -> Json<Value> {
-    let snap = state.lifecycle_snapshot();
-    Json(json!({
-        "status": "ok",
-        "state": snap.state.as_str(),
-    }))
+    Json(json!({ "status": "ok", "state": state.lifecycle_snapshot().state.as_str() }))
 }
 
 async fn handle_daemon_ready(State(state): State<Arc<DaemonState>>) -> Response {
@@ -186,55 +184,65 @@ async fn handle_daemon_ready(State(state): State<Arc<DaemonState>>) -> Response 
                 .into_response();
         }
     }
-
     let reason = if state.is_shutting_down() {
-        "daemon shutting down".to_owned()
+        "daemon shutting down".into()
     } else {
         match snap.state {
-            DaemonStateKind::Unloaded => "no model loaded".to_owned(),
+            DaemonStateKind::Unloaded => "no model loaded".into(),
             DaemonStateKind::Loading => snap.target_model.as_deref().map_or_else(
-                || "loading model".to_owned(),
+                || "loading model".into(),
                 |m| format!("loading model '{m}'"),
             ),
-            DaemonStateKind::Draining => "draining active requests".to_owned(),
-            DaemonStateKind::Unloading => "unloading active model".to_owned(),
-            DaemonStateKind::Failed => REDACTED_DAEMON_ERROR.to_owned(),
-            DaemonStateKind::Ready => "active session unavailable".to_owned(),
+            DaemonStateKind::Draining => "draining active requests".into(),
+            DaemonStateKind::Unloading => "unloading active model".into(),
+            DaemonStateKind::Failed => REDACTED_DAEMON_ERROR.into(),
+            DaemonStateKind::Ready => "active session unavailable".into(),
         }
     };
-
     (
         StatusCode::SERVICE_UNAVAILABLE,
-        Json(json!({
-            "status": "not_ready",
-            "state": snap.state.as_str(),
-            "reason": reason,
-        })),
+        Json(json!({ "status": "not_ready", "state": snap.state.as_str(), "reason": reason })),
     )
         .into_response()
 }
 
 async fn handle_daemon_models(State(state): State<Arc<DaemonState>>) -> Json<Value> {
-    let snap = state.lifecycle_snapshot();
-    if snap.state == DaemonStateKind::Ready {
-        if let Some(session) = state.active_session() {
-            return Json(json!({
-                "object": "list",
-                "data": [{ "id": session.model_id, "object": "model" }],
-            }));
-        }
-    }
-    Json(json!({
-        "object": "list",
-        "data": [],
-    }))
+    let data = if state.lifecycle_snapshot().state == DaemonStateKind::Ready {
+        state
+            .active_session()
+            .map(|s| vec![json!({ "id": s.model_id, "object": "model" })])
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Json(json!({ "object": "list", "data": data }))
 }
 
-fn unavailable_resp(
-    msg: impl Into<String>,
-    code: &str,
-    retry_after: Option<&'static str>,
-) -> Response {
+fn active_session_or_unavailable(state: &DaemonState) -> Result<Arc<ModelSession>, Box<Response>> {
+    let snap = state.lifecycle_snapshot();
+    if !state.is_shutting_down() && snap.state == DaemonStateKind::Ready {
+        if let Some(session) = state.active_session() {
+            return Ok(session);
+        }
+    }
+    let (msg, code, retry_after) = match snap.state {
+        DaemonStateKind::Unloaded => (
+            "No model is currently loaded. Load a model via the daemon control plane.".into(),
+            "no_model_loaded",
+            None,
+        ),
+        DaemonStateKind::Loading | DaemonStateKind::Draining | DaemonStateKind::Unloading => (
+            format!("Model is currently {}", snap.state.as_str()),
+            "model_transitioning",
+            Some("2"),
+        ),
+        DaemonStateKind::Failed => (REDACTED_DAEMON_ERROR.into(), "model_load_failed", None),
+        DaemonStateKind::Ready => (
+            "Daemon is shutting down or transitioning".into(),
+            "model_transitioning",
+            Some("2"),
+        ),
+    };
     let mut resp = openai_error_response(
         StatusCode::SERVICE_UNAVAILABLE,
         msg,
@@ -245,39 +253,67 @@ fn unavailable_resp(
         resp.headers_mut()
             .insert(header::RETRY_AFTER, HeaderValue::from_static(secs));
     }
-    resp
+    Err(Box::new(resp))
 }
 
-fn active_chat_context_or_unavailable(state: &DaemonState) -> Result<ChatContext, Box<Response>> {
-    let snap = state.lifecycle_snapshot();
-    if !state.is_shutting_down() && snap.state == DaemonStateKind::Ready {
-        if let Some(session) = state.active_session() {
-            return Ok(state.chat_context_for(session));
-        }
+async fn dispatch_inference(
+    state: &DaemonState,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    raw_body: Bytes,
+    is_chat: bool,
+) -> Response {
+    let session = match active_session_or_unavailable(state) {
+        Ok(s) => s,
+        Err(resp) => return *resp,
+    };
+    let services = state.services();
+    let t_arrival = Instant::now();
+    let input = if is_chat {
+        ValidatedChatRequest::parse(&raw_body).map(PrepareInput::Chat)
+    } else {
+        ValidatedCompletionRequest::parse(&raw_body).map(PrepareInput::Completion)
+    };
+    let input = match input {
+        Ok(v) => v,
+        Err(e) => return reject_bad_request(&services.metrics, e.message, Some(e.code)),
+    };
+    let stream = input.stream();
+    let admitted = match session.admit_request(&services) {
+        Ok(slot) => slot,
+        Err(resp) => return *resp,
+    };
+    let (seq, prefix) = if is_chat {
+        (&COMPLETION_SEQ, "chatcmpl")
+    } else {
+        (&TEXT_COMPLETION_SEQ, "cmpl")
+    };
+    let cmpl_id = format!(
+        "{prefix}-{}-{}",
+        unix_epoch_ms(),
+        seq.fetch_add(1, Ordering::Relaxed) + 1
+    );
+    let client_ip = connect_info.map_or_else(String::new, |Extension(ConnectInfo(addr))| {
+        addr.ip().to_string()
+    });
+    let (req, gen_req) = match session
+        .prepare_request(&services, input, cmpl_id, client_ip, t_arrival)
+        .await
+    {
+        Ok(pair) => pair,
+        Err(resp) => return *resp,
+    };
+    let (token_rx, engine_task, child_cancel) = session.spawn_generation(
+        &services,
+        req.cmpl_id.clone(),
+        req.prompt_len,
+        gen_req,
+        admitted,
+    );
+    if stream {
+        spawn_sse_response(services, session, req, token_rx, engine_task, child_cancel)
+    } else {
+        finish_non_streaming(services, session, req, token_rx, engine_task, child_cancel).await
     }
-    Err(Box::new(match snap.state {
-        DaemonStateKind::Unloaded => unavailable_resp(
-            "No model is currently loaded. Load a model via the daemon control plane.",
-            "no_model_loaded",
-            None,
-        ),
-        DaemonStateKind::Loading | DaemonStateKind::Draining | DaemonStateKind::Unloading => {
-            unavailable_resp(
-                format!("Model is currently {}", snap.state.as_str()),
-                "model_transitioning",
-                Some("2"),
-            )
-        }
-        DaemonStateKind::Failed => {
-            unavailable_resp(REDACTED_DAEMON_ERROR, "model_load_failed", None)
-        }
-        // Shutting down or active_session cleared concurrently.
-        DaemonStateKind::Ready => unavailable_resp(
-            "Daemon is shutting down or transitioning",
-            "model_transitioning",
-            Some("2"),
-        ),
-    }))
 }
 
 async fn handle_daemon_chat_completions(
@@ -285,10 +321,7 @@ async fn handle_daemon_chat_completions(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     raw_body: Bytes,
 ) -> Response {
-    match active_chat_context_or_unavailable(&state) {
-        Ok(ctx) => handle_chat_with_context(ctx, connect_info, raw_body).await,
-        Err(resp) => *resp,
-    }
+    dispatch_inference(&state, connect_info, raw_body, true).await
 }
 
 async fn handle_daemon_completions(
@@ -296,33 +329,31 @@ async fn handle_daemon_completions(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     raw_body: Bytes,
 ) -> Response {
-    match active_chat_context_or_unavailable(&state) {
-        Ok(ctx) => handle_completion_with_context(ctx, connect_info, raw_body).await,
-        Err(resp) => *resp,
-    }
+    dispatch_inference(&state, connect_info, raw_body, false).await
 }
 
 async fn handle_daemon_metrics(State(state): State<Arc<DaemonState>>) -> Response {
-    let body = match state.render_prometheus().await {
-        Ok(body) => body,
+    match state.render_prometheus().await {
+        Ok(body) => (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(
+                    "application/openmetrics-text; version=1.0.0; charset=utf-8",
+                ),
+            )],
+            body,
+        )
+            .into_response(),
         Err(e) => {
             tracing::error!(error = %e, "prometheus metrics render task failed");
-            return (
+            (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Internal metrics rendering error",
             )
-                .into_response();
+                .into_response()
         }
-    };
-    (
-        StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/openmetrics-text; version=1.0.0; charset=utf-8"),
-        )],
-        body,
-    )
-        .into_response()
+    }
 }
 
 async fn handle_daemon_api_metrics(State(state): State<Arc<DaemonState>>) -> Response {
@@ -330,11 +361,10 @@ async fn handle_daemon_api_metrics(State(state): State<Arc<DaemonState>>) -> Res
         Ok(val) => Json(val).into_response(),
         Err(e) => {
             tracing::error!(error = %e, "dashboard JSON metrics render task failed");
-            (
+            json_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "Internal metrics rendering error" })),
+                "Internal metrics rendering error",
             )
-                .into_response()
         }
     }
 }

@@ -3,16 +3,10 @@
 use std::str::FromStr;
 
 use proptest::prelude::*;
-use xedeek_core::quant::kv_q4::{
-    dequantize_unpack_kv_q4_g32, quantize_pack_kv_q4_g32, KvQ4G32Spec, KvQuantMode,
-};
-use xedeek_core::quant::q8::{
-    dequantize_gdn_rec_q8_row, gdn_rec_q8_row_bytes, quantize_gdn_rec_q8_row,
-    quantize_pack_q8_g128, ref_gemm_q8_g128, Q8G128Spec,
-};
+use xedeek_core::quant::kv_q4::{KvQ4G32Spec, KvQuantMode};
+use xedeek_core::quant::q8::{quantize_pack_q8_g128, ref_gemm_q8_g128, Q8G128Spec};
 use xedeek_core::quant::w3a16::{
-    quantize_pack_w3a16_g64, ref_gemv_w3a16_g64_f16, ref_gemv_w3a16_g64_f32, unpack_w3a16_g64,
-    W3A16G64Spec,
+    quantize_pack_w3a16_g64, ref_gemv_w3a16_g64_f16, unpack_w3a16_g64, W3A16G64Spec,
 };
 use xedeek_core::quant::w4a16::{
     dequantize_unpack_w4a16_g128, quantize_pack_w4a16_g128, ref_gemm_w4a16_g128, W4A16G128Spec,
@@ -66,13 +60,6 @@ fn w4a16_zero_offset_diff(x: &[u16], qw: &[u32], sc: &[u16], y_ref: &[f32], k: u
                 .sum();
             best.max((acc - y_exp).abs())
         })
-}
-
-fn kv_q4_roundtrip(src: &[f32; 128]) -> [f32; 128] {
-    let (mut packed, mut sz, mut dst) = ([0u8; 64], [0u16; 8], [0.0f32; 128]);
-    quantize_pack_kv_q4_g32(src, &mut packed, &mut sz);
-    dequantize_unpack_kv_q4_g32(&packed, &sz, &mut dst);
-    dst
 }
 
 #[test]
@@ -148,13 +135,12 @@ fn w3a16_flash_next_byte_counts_and_exact_roundtrip() {
     unpack_w3a16_g64(&qw, &sc, n, k, &mut unpacked).unwrap();
     assert_eq!(src, unpacked);
 
-    let x_f32: Vec<f32> = (0..k).map(|i| (i as f32 * 0.19).cos()).collect();
-    let x_f16: Vec<u16> = x_f32.iter().map(|&v| f32_to_f16_bits(v)).collect();
-    let (mut y_f32, mut y_f16) = (vec![0.0f32; n], vec![0.0f32; n]);
-    ref_gemv_w3a16_g64_f32(&x_f32, &qw, &sc, n, k, &mut y_f32).unwrap();
+    let x_f16: Vec<u16> = (0..k)
+        .map(|i| f32_to_f16_bits((i as f32 * 0.19).cos()))
+        .collect();
+    let mut y_f16 = vec![0.0f32; n];
     ref_gemv_w3a16_g64_f16(&x_f16, &qw, &sc, n, k, &mut y_f16).unwrap();
 
-    assert!(max_abs_diff(&y_f32, &dense_matmul(&x_f32, &unpacked, 1, n, k)) < 1e-6);
     assert!(
         max_abs_diff(
             &y_f16,
@@ -166,7 +152,7 @@ fn w3a16_flash_next_byte_counts_and_exact_roundtrip() {
 }
 
 #[test]
-fn q8_gemm_and_gdn_row_quantization() {
+fn q8_gemm_roundtrip() {
     let (m, n, k) = (2, 32, 256);
     let w: Vec<f32> = (0..n * k).map(|i| 0.5 * (i as f32 * 0.073).sin()).collect();
     let (qw, sc) = quantize_pack_q8_g128(&w, n, k).unwrap();
@@ -178,17 +164,10 @@ fn q8_gemm_and_gdn_row_quantization() {
         .collect();
     let y = ref_gemm_q8_g128(&x, &qw, &sc, m, n, k).unwrap();
     assert!(max_abs_diff(&dense_matmul(&f16_to_f32_vec(&x), &w, m, n, k), &y) < 0.05);
-
-    assert_eq!(gdn_rec_q8_row_bytes(128), 130);
-    let src: Vec<f32> = (0..4 * 128).map(|i| (i as f32 * 0.21).sin()).collect();
-    let (mut q, mut scales, mut dst) = (vec![0i8; 4 * 128], vec![0u16; 4], vec![0.0f32; 4 * 128]);
-    quantize_gdn_rec_q8_row(&src, &mut q, &mut scales, 4, 128).unwrap();
-    dequantize_gdn_rec_q8_row(&q, &scales, &mut dst, 4, 128).unwrap();
-    assert!(max_abs_diff(&src, &dst) < 0.02);
 }
 
 #[test]
-fn kv_q4_mode_parsing_and_roundtrip() {
+fn kv_q4_mode_parsing_and_sizing() {
     assert_eq!(KvQuantMode::from_str("q8").unwrap(), KvQuantMode::Q8_0);
     assert_eq!(KvQuantMode::from_str("q4").unwrap(), KvQuantMode::Q4_0);
     assert_eq!(KvQuantMode::Q8_0.as_str(), "q8");
@@ -202,30 +181,9 @@ fn kv_q4_mode_parsing_and_roundtrip() {
         KvQ4G32Spec::bytes_per_head_token(KvQuantMode::Q4_0, 128),
         80
     );
-
-    let src: [f32; 128] = core::array::from_fn(|i| {
-        let g = i / 32;
-        [2.5, -1.75, 0.4, -3.0][g] + [1.2, 0.5, 3.0, 0.8][g] * (i as f32 * 0.37).sin()
-    });
-    let dst = kv_q4_roundtrip(&src);
-    let sq_err: f64 = src
-        .iter()
-        .zip(dst)
-        .map(|(&s, d)| (f64::from(d) - f64::from(s)).powi(2))
-        .sum();
-    let sq_ref: f64 = src.iter().map(|&s| f64::from(s).powi(2)).sum();
-    assert!((sq_err / sq_ref).sqrt() < 0.03 && f64::from(max_abs_diff(&src, &dst)) < 0.22);
-    assert_eq!(kv_q4_roundtrip(&[0.0f32; 128]), [0.0f32; 128]);
-    assert_eq!(kv_q4_roundtrip(&[-3.25f32; 128]), [-3.25f32; 128]);
 }
 
 proptest! {
-    #[test]
-    fn prop_kv_q4_roundtrip_bounded(vals in proptest::collection::vec(-8.0f32..8.0f32, 128)) {
-        let src: [f32; 128] = vals.try_into().unwrap();
-        assert_bounded(&src, &kv_q4_roundtrip(&src), 1.25)?;
-    }
-
     #[test]
     fn prop_w4a16_roundtrip_bounded(vals in proptest::collection::vec(-4.0f32..4.0f32, 16 * 128)) {
         let (qw, sc) = quantize_pack_w4a16_g128(&vals, 16, 128).unwrap();

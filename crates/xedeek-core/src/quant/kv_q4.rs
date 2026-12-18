@@ -1,15 +1,7 @@
 //! Asymmetric per-group-32 4-bit KV cache quantization (`KV_Q4_G32`) and mode sizing.
-//!
-//! Layout for `head_dim = 128`:
-//! - 4 groups of 32 elements: `g0 = [0..32]`, `g1 = [32..64]`, `g2 = [64..96]`, `g3 = [96..128]`.
-//! - Planar low/high nibble packing in 64 bytes:
-//!   `byte[i] = (u[i] & 0x0F) | ((u[i + 64] & 0x0F) << 4)`.
-//! - 8 IEEE-754 `f16` scale/zero values (16 bytes): `scales[0..4]`, `zeros[4..8]`.
-//! - Dequantization: `x_hat[g*32 + j] = u[g*32 + j] * s_g + z_g`, `u in [0..15]`.
 
 use std::str::FromStr;
 
-use crate::quant::{f16_bits_to_f32, f32_to_f16_bits, inv_pos};
 use crate::CoreError;
 
 /// KV cache quantization mode.
@@ -89,76 +81,5 @@ impl KvQ4G32Spec {
     pub const fn bytes_per_head_token(mode: KvQuantMode, head_dim: usize) -> usize {
         Self::data_bytes_per_head_token(mode, head_dim)
             + Self::scale_halves_per_head_token(mode, head_dim) * core::mem::size_of::<u16>()
-    }
-}
-
-/// Quantizes and packs a 128-element head vector into `KV_Q4_G32` planar nibbles and FP16 scales/zeros.
-///
-/// Matches the ESIMD Q4 KV write kernel bit-for-bit.
-///
-/// # Example
-///
-/// ```
-/// use xedeek_core::quant::kv_q4::{dequantize_unpack_kv_q4_g32, quantize_pack_kv_q4_g32};
-///
-/// let src = [-3.25f32; 128];
-/// let mut packed = [0u8; 64];
-/// let mut sz = [0u16; 8];
-/// let mut dst = [0.0f32; 128];
-/// quantize_pack_kv_q4_g32(&src, &mut packed, &mut sz);
-/// dequantize_unpack_kv_q4_g32(&packed, &sz, &mut dst);
-/// assert_eq!(dst, src);
-/// ```
-pub fn quantize_pack_kv_q4_g32(
-    src: &[f32; 128],
-    dst_bytes: &mut [u8; 64],
-    dst_scales_zeros_f16: &mut [u16; 8],
-) {
-    let mut u = [0u8; 128];
-    for g in 0..KvQ4G32Spec::NUM_GROUPS {
-        let base = g * KvQ4G32Spec::GROUP_SIZE;
-        let grp = &src[base..base + KvQ4G32Spec::GROUP_SIZE];
-        let (mn, mx) = grp[1..]
-            .iter()
-            .fold((grp[0], grp[0]), |(lo, hi), &v| (lo.min(v), hi.max(v)));
-        let z_h = f32_to_f16_bits(mn);
-        let z_f = f16_bits_to_f32(z_h);
-        let range = mx - z_f;
-        let s_h = f32_to_f16_bits(if range > 0.0 { range / 15.0 } else { 0.0 });
-        let inv_s = inv_pos(f16_bits_to_f32(s_h));
-
-        dst_scales_zeros_f16[g] = s_h;
-        dst_scales_zeros_f16[4 + g] = z_h;
-
-        for (j, &v) in grp.iter().enumerate() {
-            let qf = ((v - z_f) * inv_s).round_ties_even();
-            let qi = (qf as i32).clamp(0, 15);
-            u[base + j] = qi as u8;
-        }
-    }
-    for i in 0..64 {
-        dst_bytes[i] = (u[i] & 0x0F) | ((u[i + 64] & 0x0F) << 4);
-    }
-}
-
-/// Unpacks and dequantizes `KV_Q4_G32` planar nibbles and FP16 scales/zeros back to 128 floats.
-pub fn dequantize_unpack_kv_q4_g32(
-    src_bytes: &[u8; 64],
-    src_scales_zeros_f16: &[u16; 8],
-    dst: &mut [f32; 128],
-) {
-    let mut s = [0.0f32; 4];
-    let mut z = [0.0f32; 4];
-    for g in 0..4 {
-        s[g] = f16_bits_to_f32(src_scales_zeros_f16[g]);
-        z[g] = f16_bits_to_f32(src_scales_zeros_f16[4 + g]);
-    }
-    for (i, &b) in src_bytes.iter().enumerate() {
-        let lo = b & 0x0F;
-        let hi = b >> 4;
-        let g_lo = i >> 5;
-        let g_hi = 2 + (i >> 5);
-        dst[i] = f32::from(lo) * s[g_lo] + z[g_lo];
-        dst[i + 64] = f32::from(hi) * s[g_hi] + z[g_hi];
     }
 }

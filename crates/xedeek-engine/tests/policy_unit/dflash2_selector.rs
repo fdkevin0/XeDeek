@@ -7,8 +7,9 @@ use rand_chacha::ChaCha20Rng;
 use xedeek_engine::policy::{
     dflash2_step_concentration, sample_dflash2_stochastic_draft, topk_softmax_prob,
     topk_token_unary_prob, truncate_draft_by_confidence, ChainLookupIndex, DFlash2PathSelector,
-    DraftDistribution, DraftStepSampler,
+    DraftStepSampler,
 };
+use xedeek_runtime::sampler::DraftDist;
 
 fn fp16(v: f32) -> u16 {
     f16::from_f32(v).to_bits()
@@ -71,7 +72,7 @@ impl DraftStepSampler for TestSampler {
         topk_vals: &[f32],
         topk_ids: &[i32],
         _recent_tokens: &[i32],
-    ) -> DraftDistribution {
+    ) -> DraftDist {
         let mut pairs: Vec<(i32, f32)> = topk_ids
             .iter()
             .copied()
@@ -80,10 +81,10 @@ impl DraftStepSampler for TestSampler {
             .collect();
         pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
         if pairs.is_empty() {
-            return DraftDistribution::default();
+            return DraftDist::default();
         }
         if self.temperature <= 1e-6 {
-            return DraftDistribution::point_mass(pairs[0].0);
+            return DraftDist::point_mass(pairs[0].0);
         }
         let (inv_t, max_s) = (1.0 / f64::from(self.temperature), f64::from(pairs[0].1));
         let mut probs: Vec<f64> = pairs
@@ -103,7 +104,7 @@ impl DraftStepSampler for TestSampler {
             }
         }
         let keep_sum: f64 = probs[..keep].iter().sum();
-        let mut out = DraftDistribution {
+        let mut out = DraftDist {
             count: keep.min(64),
             ..Default::default()
         };
@@ -113,7 +114,7 @@ impl DraftStepSampler for TestSampler {
         out
     }
 
-    fn sample_from_draft_dist(&mut self, dist: &DraftDistribution) -> i32 {
+    fn sample_from_draft_dist(&mut self, dist: &DraftDist) -> i32 {
         if dist.count <= 1 {
             return if dist.count == 1 { dist.ids[0] } else { 0 };
         }
@@ -143,8 +144,8 @@ fn run_stochastic<const M: usize>(
     steps: usize,
     top_k: usize,
     cutoff: f32,
-) -> (usize, [i32; M], [DraftDistribution; M]) {
-    let (mut toks, mut dists) = ([0i32; M], [DraftDistribution::default(); M]);
+) -> (usize, [i32; M], [DraftDist; M]) {
+    let (mut toks, mut dists) = ([0i32; M], [DraftDist::default(); M]);
     let kept = sample_dflash2_stochastic_draft(
         sampler,
         sel,
@@ -164,7 +165,7 @@ fn run_stochastic<const M: usize>(
     (kept, toks, dists)
 }
 
-fn find_tail_seed_22(unary: &[f32], ids: &[i32]) -> Option<(usize, DraftDistribution)> {
+fn find_tail_seed_22(unary: &[f32], ids: &[i32]) -> Option<(usize, DraftDist)> {
     for seed in 1u64..100 {
         let mut s = TestSampler::new(1.0, 0.96, seed);
         let (k, toks, dists) = run_stochastic::<3>(&mut s, None, 0, unary, ids, None, 3, 4, 0.35);
@@ -290,7 +291,7 @@ fn stochastic_draft_survival_pruning_and_f_tm1_measurability() {
         1.0f32.ln(),
         1.0f32.ln(),
     ];
-    let mut d_step1 = DraftDistribution {
+    let mut d_step1 = DraftDist {
         count: 4,
         ..Default::default()
     };

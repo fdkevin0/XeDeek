@@ -124,72 +124,61 @@ impl Deref for TempFileMmap {
 }
 
 /// Returns available unprivileged free space in bytes on the filesystem containing `dir`
-/// (or its nearest existing ancestor), or `None` if unavailable on this platform.
+/// (or its nearest existing ancestor), or `None` if unavailable.
 #[must_use]
 pub fn fs_available_bytes(dir: &Path) -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
 
-        let mut probe = dir;
-        while !probe.exists() {
-            probe = probe.parent()?;
-        }
-        let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
-        let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-        // SAFETY: `c_path` is a valid NUL-terminated path and `st` is a valid out-pointer for `statvfs`.
-        let rc = unsafe { libc::statvfs(c_path.as_ptr(), st.as_mut_ptr()) };
-        if rc != 0 {
-            return None;
-        }
-        // SAFETY: `statvfs` returned 0, so `st` is fully initialized.
-        let st = unsafe { st.assume_init() };
-        let block_size = if st.f_frsize > 0 {
-            st.f_frsize
-        } else {
-            st.f_bsize
-        };
-        st.f_bavail.checked_mul(block_size)
+    let mut probe = dir;
+    while !probe.exists() {
+        probe = probe.parent()?;
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = dir;
-        None
+    let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
+    let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `c_path` is a valid NUL-terminated path and `st` is a valid out-pointer for `statvfs`.
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), st.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
     }
+    // SAFETY: `statvfs` returned 0, so `st` is fully initialized.
+    let st = unsafe { st.assume_init() };
+    let block_size = if st.f_frsize > 0 {
+        st.f_frsize
+    } else {
+        st.f_bsize
+    };
+    st.f_bavail.checked_mul(block_size)
 }
 
-fn open_unlinked_temp_file(dir: &Path) -> io::Result<File> {
+pub(crate) fn open_unlinked_temp_file(dir: &Path) -> io::Result<File> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
     fs::create_dir_all(dir)?;
 
-    #[cfg(target_os = "linux")]
-    {
-        use std::ffi::CString;
-        use std::os::fd::FromRawFd;
-        use std::os::unix::ffi::OsStrExt;
-
-        if let Ok(c_dir) = CString::new(dir.as_os_str().as_bytes()) {
-            // SAFETY: `c_dir` is a valid NUL-terminated directory path; `O_TMPFILE | O_RDWR` takes
-            // a mode argument (`0o600`) and returns either a fresh owned fd or `-1` with `errno`.
-            let fd = unsafe {
-                libc::open(
-                    c_dir.as_ptr(),
-                    libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
-                    0o600 as libc::c_uint,
-                )
-            };
-            if fd >= 0 {
-                // SAFETY: `fd` is a newly created owned file descriptor returned by `open(2)`.
-                return Ok(unsafe { File::from_raw_fd(fd) });
-            }
-            let err = io::Error::last_os_error();
-            let code = err.raw_os_error();
-            if !matches!(
-                code,
-                Some(libc::EOPNOTSUPP | libc::EISDIR | libc::EINVAL | libc::ENOENT)
-            ) {
-                return Err(err);
-            }
+    if let Ok(c_dir) = CString::new(dir.as_os_str().as_bytes()) {
+        // SAFETY: `c_dir` is a valid NUL-terminated directory path; `O_TMPFILE | O_RDWR` takes
+        // a mode argument (`0o600`) and returns either a fresh owned fd or `-1` with `errno`.
+        let fd = unsafe {
+            libc::open(
+                c_dir.as_ptr(),
+                libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: `fd` is a newly created owned file descriptor returned by `open(2)`.
+            return Ok(unsafe { File::from_raw_fd(fd) });
+        }
+        let err = io::Error::last_os_error();
+        let code = err.raw_os_error();
+        if !matches!(
+            code,
+            Some(libc::EOPNOTSUPP | libc::EISDIR | libc::EINVAL | libc::ENOENT)
+        ) {
+            return Err(err);
         }
     }
 
@@ -197,17 +186,14 @@ fn open_unlinked_temp_file(dir: &Path) -> io::Result<File> {
 }
 
 fn open_and_unlink_fallback(dir: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
     let pid = std::process::id();
     for _ in 0..64 {
         let seq = FALLBACK_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let candidate = dir.join(format!(".xedeek-cold-{pid}-{seq}.tmp"));
         let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
+        opts.read(true).write(true).create_new(true).mode(0o600);
         match opts.open(&candidate) {
             Ok(file) => {
                 // Unlink immediately so the inode vanishes on close or crash.

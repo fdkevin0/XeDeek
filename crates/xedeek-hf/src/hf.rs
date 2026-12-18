@@ -4,7 +4,7 @@
 //! `HUGGING_FACE_HUB_TOKEN`, and validates that all URLs use `http://` or `https://`.
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -191,68 +191,7 @@ pub fn is_modelscope_url(url: &str) -> bool {
     host == "modelscope.cn" || host.ends_with(".modelscope.cn")
 }
 
-/// Resolves a local model directory or HuggingFace Hub cache snapshot directory (`"auto"`).
-pub fn resolve_local_model_dir(local_dir: &str, repo_id: Option<&str>) -> Result<PathBuf, HfError> {
-    let home = || std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
-    let base = if local_dir == "auto" {
-        let repo = repo_id
-            .ok_or_else(|| HfError::InvalidInput("--local-dir auto requires --hf-repo".into()))?;
-        validate_repo_id(repo)?;
-        let hf_home = std::env::var_os("HF_HOME")
-            .map_or_else(|| home().join(".cache").join("huggingface"), PathBuf::from);
-        let hub_dir = std::env::var_os("HUGGINGFACE_HUB_CACHE")
-            .map_or_else(|| hf_home.join("hub"), PathBuf::from);
-        hub_dir.join(format!("models--{}", repo.replace('/', "--")))
-    } else if let Some(rest) = local_dir.strip_prefix("~/") {
-        home().join(rest)
-    } else {
-        PathBuf::from(local_dir)
-    };
-
-    if !base.exists() {
-        return Err(HfError::MissingAsset(format!(
-            "local model directory does not exist: {}",
-            base.display()
-        )));
-    }
-    if base.join("config.json").is_file() {
-        return Ok(base);
-    }
-
-    let snapshots_dir = base.join("snapshots");
-    if snapshots_dir.is_dir() {
-        if let Ok(rev) = fs::read_to_string(base.join("refs").join("main")) {
-            let rev_trimmed = rev.trim();
-            validate_safe_rel_path(rev_trimmed)?;
-            let cand = snapshots_dir.join(rev_trimmed);
-            if cand.join("config.json").is_file() {
-                return Ok(cand);
-            }
-        }
-        let mut snaps: Vec<_> = fs::read_dir(&snapshots_dir)?
-            .filter_map(Result::ok)
-            .filter(|e| e.path().join("config.json").is_file())
-            .map(|e| {
-                let mtime = e
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                (mtime, e.path())
-            })
-            .collect();
-        snaps.sort_by_key(|a| std::cmp::Reverse(a.0));
-        if let Some((_, newest)) = snaps.into_iter().next() {
-            return Ok(newest);
-        }
-    }
-
-    Err(HfError::MissingAsset(format!(
-        "no config.json found in {} (or its snapshots/)",
-        base.display()
-    )))
-}
-
-/// Blocking HTTP/HTTPS client for HuggingFace Hub range fetches and shard downloads.
+/// Blocking HTTP/HTTPS client for HuggingFace Hub shard downloads.
 #[derive(Clone)]
 pub struct HfClient {
     agent: Agent,
@@ -271,19 +210,12 @@ impl HfClient {
         Self::with_config(user_agent, timeout, token, 5)
     }
 
-    fn build_get(
-        &self,
-        url: &str,
-        range: Option<String>,
-    ) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+    fn build_get(&self, url: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
         let mut req = self.agent.get(url).header("User-Agent", &self.user_agent);
         if let Some(ref token) = self.auth_token {
             if !is_modelscope_url(url) {
                 req = req.header("Authorization", &format!("Bearer {token}"));
             }
-        }
-        if let Some(range) = range {
-            req = req.header("Range", &range);
         }
         req
     }
@@ -318,116 +250,68 @@ impl HfClient {
         }
     }
 
-    /// Fetches a URL (or inclusive `[start, end]` byte range) with retry/backoff and optional HF auth.
-    /// Un-ranged fetches are capped at `64 MiB`.
-    pub fn http_get(&self, url: &str, byte_range: Option<(u64, u64)>) -> Result<Vec<u8>, HfError> {
-        const MAX_HTTP_GET_BYTES: u64 = 64 * 1024 * 1024;
+    fn retry_get<T>(
+        &self,
+        url: &str,
+        max_backoff_secs: u64,
+        label: &str,
+        mut on_body: impl FnMut(&mut ureq::Body) -> Result<T, HfError>,
+    ) -> Result<T, HfError> {
         validate_http_url(url)?;
-        let expected_len = byte_range.map(|(lo, hi)| hi.saturating_sub(lo).saturating_add(1));
-        let read_limit = expected_len.unwrap_or(MAX_HTTP_GET_BYTES);
         let mut last_err = String::new();
-
-        let range_hdr = byte_range.map(|(lo, hi)| format!("bytes={lo}-{hi}"));
         for attempt in 1..=self.retries {
-            match self.build_get(url, range_hdr.clone()).call() {
-                Ok(mut resp) => {
-                    let mut buf = Vec::new();
-                    match resp
-                        .body_mut()
-                        .as_reader()
-                        .take(read_limit.saturating_add(1))
-                        .read_to_end(&mut buf)
-                    {
-                        Ok(_) => match expected_len {
-                            Some(exp) if buf.len() as u64 == exp => return Ok(buf),
-                            Some(exp) => {
-                                last_err = format!(
-                                    "Range read length mismatch from {url}: got {}B, expected {exp}B",
-                                    buf.len()
-                                );
-                            }
-                            None if buf.len() as u64 > MAX_HTTP_GET_BYTES => {
-                                return Err(HfError::Http(format!(
-                                    "HTTP response from {url} exceeded {} MiB limit",
-                                    MAX_HTTP_GET_BYTES / (1024 * 1024)
-                                )));
-                            }
-                            None => return Ok(buf),
-                        },
-                        Err(e) => last_err = format!("body read failed for {url}: {e}"),
+            match self.build_get(url).call() {
+                Ok(mut resp) => match on_body(resp.body_mut()) {
+                    Ok(v) => return Ok(v),
+                    Err(HfError::Http(msg)) if msg.contains("exceeded") => {
+                        return Err(HfError::Http(msg));
                     }
-                }
-                Err(e) => last_err = format!("HTTP request failed for {url}: {e}"),
+                    Err(e) => last_err = e.to_string(),
+                },
+                Err(e) => last_err = format!("{label} failed for {url}: {e}"),
             }
             if attempt < self.retries {
-                std::thread::sleep(Duration::from_secs((2 * attempt as u64).min(10)));
+                std::thread::sleep(Duration::from_secs(
+                    (2 * attempt as u64).min(max_backoff_secs),
+                ));
             }
         }
-
         Err(HfError::Http(format!(
-            "HTTP fetch failed after {} attempts for {url}: {last_err}",
+            "{label} failed after {} attempts for {url}: {last_err}",
             self.retries
         )))
     }
 
-    /// Streams a remote file directly to `dst` (resuming via HTTP `Range` when `resume` is true).
-    pub fn download_file(
-        &self,
-        url: &str,
-        dst: impl AsRef<Path>,
-        resume: bool,
-    ) -> Result<u64, HfError> {
-        validate_http_url(url)?;
+    /// Fetches a URL with retry/backoff and optional HF auth (capped at `64 MiB`).
+    pub fn http_get(&self, url: &str) -> Result<Vec<u8>, HfError> {
+        const MAX_HTTP_GET_BYTES: u64 = 64 * 1024 * 1024;
+        self.retry_get(url, 10, "HTTP fetch", |body| {
+            let mut buf = Vec::new();
+            body.as_reader()
+                .take(MAX_HTTP_GET_BYTES.saturating_add(1))
+                .read_to_end(&mut buf)?;
+            if buf.len() as u64 > MAX_HTTP_GET_BYTES {
+                return Err(HfError::Http(format!(
+                    "HTTP response from {url} exceeded {} MiB limit",
+                    MAX_HTTP_GET_BYTES / (1024 * 1024)
+                )));
+            }
+            Ok(buf)
+        })
+    }
+
+    /// Streams a remote file directly to `dst`.
+    pub fn download_file(&self, url: &str, dst: impl AsRef<Path>) -> Result<u64, HfError> {
         let dst = dst.as_ref();
         if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
-
-        let mut last_err = String::new();
-        for attempt in 1..=self.retries {
-            let existing = if resume && dst.is_file() {
-                fs::metadata(dst).map_or(0, |m| m.len())
-            } else {
-                0
-            };
-            let range = (resume && existing > 0).then(|| format!("bytes={existing}-"));
-            match self.build_get(url, range).call() {
-                Ok(mut resp) => {
-                    let mut out = if resume && existing > 0 && resp.status().as_u16() == 206 {
-                        OpenOptions::new().append(true).open(dst)?
-                    } else {
-                        File::create(dst)?
-                    };
-                    let mut reader = resp.body_mut().as_reader();
-                    let mut chunk = vec![0u8; 4 * 1024 * 1024];
-                    let mut ok = true;
-                    loop {
-                        match reader.read(&mut chunk) {
-                            Ok(0) => break,
-                            Ok(n) => out.write_all(&chunk[..n])?,
-                            Err(e) => {
-                                last_err = format!("stream read error for {url}: {e}");
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if ok {
-                        out.flush()?;
-                        return Ok(fs::metadata(dst)?.len());
-                    }
-                }
-                Err(e) => last_err = format!("download failed for {url}: {e}"),
-            }
-            if attempt < self.retries {
-                std::thread::sleep(Duration::from_secs((2 * attempt as u64).min(15)));
-            }
-        }
-
-        Err(HfError::Http(format!(
-            "download failed after {} attempts for {url}: {last_err}",
-            self.retries
-        )))
+        self.retry_get(url, 15, "download", |body| {
+            let mut out = std::io::BufWriter::with_capacity(256 * 1024, File::create(dst)?);
+            let bytes = std::io::copy(&mut body.as_reader(), &mut out)?;
+            out.flush()?;
+            Ok(bytes)
+        })
     }
 
     /// Lists all files in a HuggingFace (or opt-in ModelScope) model repository, rejecting path traversal.
@@ -444,7 +328,7 @@ impl HfClient {
             let endpoint = resolve_hf_endpoint(hf_endpoint)?;
             format!("{endpoint}/api/models/{repo_id}?blobs=true")
         };
-        let body = self.http_get(&api_url, None)?;
+        let body = self.http_get(&api_url)?;
         let json: Value = serde_json::from_slice(&body)?;
         let mut entries = if modelscope {
             parse_modelscope_repo_files(&json)?
@@ -539,12 +423,9 @@ impl HfClient {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
-        let tmp = tempfile::Builder::new()
-            .prefix(".xedeek-dl-")
-            .suffix(".tmp")
-            .tempfile_in(parent)?;
-        let bytes = self.download_file(url, tmp.path(), false)?;
-        tmp.persist(dst).map_err(|err| HfError::Io(err.error))?;
+        let tmp = xedeek_core::AtomicTempFile::new_in(parent, ".xedeek-dl-", ".tmp")?;
+        let bytes = self.download_file(url, tmp.path())?;
+        tmp.persist(dst)?;
         Ok(bytes)
     }
 }
@@ -680,22 +561,5 @@ mod tests {
             Err(HfError::InvalidInput(_))
         ));
         assert!(resolve_repo_base_url("Qwen/Qwen3-30B-A3B", None, false).is_ok());
-    }
-
-    #[test]
-    fn resolve_local_model_dir_rejects_invalid_repo_and_refs_main_traversal() {
-        assert!(matches!(
-            resolve_local_model_dir("auto", Some("../escape")),
-            Err(HfError::InvalidInput(_))
-        ));
-
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let base = tmp.path().join("repo");
-        fs::create_dir_all(base.join("snapshots")).expect("mkdir snapshots");
-        fs::create_dir_all(base.join("refs")).expect("mkdir refs");
-        fs::write(base.join("refs").join("main"), "../../outside\n").expect("write refs/main");
-        let err = resolve_local_model_dir(&base.to_string_lossy(), None)
-            .expect_err("must reject traversal in refs/main");
-        assert!(matches!(err, HfError::InvalidInput(_)));
     }
 }

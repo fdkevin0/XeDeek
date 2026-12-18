@@ -4,9 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use xedeek_core::{DFlash2Config, ModelConfig, ModelFamily, TensorDType};
+use xedeek_core::{DFlash2Config, ModelConfig, ModelFamily, RopeYarnParams, TensorDType};
 
 use crate::prequant::{MoeQuantMode, PreQuantFormat};
 use crate::HfError;
@@ -249,36 +250,8 @@ impl HfDirManifest {
     }
 }
 
-/// Computes a deterministic 64-hex-char SHA-256 fingerprint for a local HuggingFace directory.
-pub fn compute_hf_dir_fingerprint(hf_dir: &Path) -> Result<String, HfError> {
-    let cfg_path = hf_dir.join("config.json");
-    if !cfg_path.is_file() {
-        return Err(HfError::MissingAsset(format!(
-            "missing config.json in {}",
-            hf_dir.display()
-        )));
-    }
-    let mut hasher = Sha256::new();
-    hasher.update(b"xedeek-hf-dir-v1\0");
-    let norm = fs::canonicalize(hf_dir).unwrap_or_else(|_| hf_dir.to_path_buf());
-    hasher.update(norm.to_string_lossy().as_bytes());
-    hasher.update([0u8]);
-
-    let cfg_bytes = fs::read(&cfg_path)?;
-    hasher.update((cfg_bytes.len() as u64).to_le_bytes());
-    hasher.update(&cfg_bytes);
-
-    let idx_path = hf_dir.join("model.safetensors.index.json");
-    if idx_path.is_file() {
-        let idx_bytes = fs::read(&idx_path)?;
-        hasher.update([1u8]);
-        hasher.update((idx_bytes.len() as u64).to_le_bytes());
-        hasher.update(&idx_bytes);
-    } else {
-        hasher.update([0u8]);
-    }
-
-    let mut shards: Vec<(String, u64, u128)> = Vec::new();
+fn list_safetensors_shards(hf_dir: &Path) -> Result<Vec<(String, u64, u128)>, HfError> {
+    let mut shards = Vec::new();
     for entry in fs::read_dir(hf_dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -297,6 +270,39 @@ pub fn compute_hf_dir_fingerprint(hf_dir: &Path) -> Result<String, HfError> {
         }
     }
     shards.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok(shards)
+}
+
+fn hash_len_bytes(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+/// Computes a deterministic 64-hex-char SHA-256 fingerprint for a local HuggingFace directory.
+pub fn compute_hf_dir_fingerprint(hf_dir: &Path) -> Result<String, HfError> {
+    let cfg_path = hf_dir.join("config.json");
+    if !cfg_path.is_file() {
+        return Err(HfError::MissingAsset(format!(
+            "missing config.json in {}",
+            hf_dir.display()
+        )));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"xedeek-hf-dir-v1\0");
+    let norm = fs::canonicalize(hf_dir).unwrap_or_else(|_| hf_dir.to_path_buf());
+    hasher.update(norm.to_string_lossy().as_bytes());
+    hasher.update([0u8]);
+    hash_len_bytes(&mut hasher, &fs::read(&cfg_path)?);
+
+    let idx_path = hf_dir.join("model.safetensors.index.json");
+    if idx_path.is_file() {
+        hasher.update([1u8]);
+        hash_len_bytes(&mut hasher, &fs::read(&idx_path)?);
+    } else {
+        hasher.update([0u8]);
+    }
+
+    let shards = list_safetensors_shards(hf_dir)?;
     if shards.is_empty() {
         return Err(HfError::MissingAsset(format!(
             "no .safetensors shards found in {}",
@@ -305,45 +311,27 @@ pub fn compute_hf_dir_fingerprint(hf_dir: &Path) -> Result<String, HfError> {
     }
     hasher.update((shards.len() as u64).to_le_bytes());
     for (name, len, mtime) in &shards {
-        hasher.update((name.len() as u64).to_le_bytes());
-        hasher.update(name.as_bytes());
+        hash_len_bytes(&mut hasher, name.as_bytes());
         hasher.update(len.to_le_bytes());
         hasher.update(mtime.to_le_bytes());
     }
-    Ok(hex::encode(hasher.finalize()))
+    Ok(xedeek_core::hex_encode(&hasher.finalize()))
 }
 
 pub(crate) fn sum_safetensors_bytes(hf_dir: &Path) -> u64 {
-    fs::read_dir(hf_dir).map_or(0, |rd| {
-        rd.flatten()
-            .filter(|e| {
-                let p = e.path();
-                p.extension().and_then(|s| s.to_str()) == Some("safetensors") && p.is_file()
-            })
-            .filter_map(|e| e.metadata().ok().map(|m| m.len()))
-            .fold(0u64, u64::saturating_add)
+    list_safetensors_shards(hf_dir).map_or(0, |shards| {
+        shards
+            .into_iter()
+            .fold(0u64, |acc, (_, len, _)| acc.saturating_add(len))
     })
 }
 
 /// Parses blockwise FP8 scale block shape `(block_rows, block_cols)` from `config.json`.
 #[must_use]
 pub fn parse_fp8_block_size(cfg_raw: &Value) -> (usize, usize) {
-    let qcfg = cfg_raw.get("quantization_config").or_else(|| {
-        cfg_raw
-            .get("text_config")
-            .and_then(|t| t.get("quantization_config"))
-    });
-    if let Some(arr) = qcfg
-        .and_then(|q| q.get("weight_block_size"))
-        .and_then(Value::as_array)
-    {
-        if let [r, c] = arr.as_slice() {
-            if let (Some(r), Some(c)) = (r.as_u64(), c.as_u64()) {
-                return (r as usize, c as usize);
-            }
-        }
-    }
-    (128, 128)
+    parse_raw_hf_config(cfg_raw)
+        .ok()
+        .map_or((128, 128), |raw| raw_fp8_block_size(&raw))
 }
 
 pub(crate) fn read_config_json(hf_dir: &Path) -> Result<Value, HfError> {
@@ -357,72 +345,270 @@ pub(crate) fn read_config_json(hf_dir: &Path) -> Result<Value, HfError> {
     Ok(serde_json::from_str(&fs::read_to_string(&cfg_path)?)?)
 }
 
-pub(crate) fn req_u32(val: &Value, key: &str) -> Result<u32, HfError> {
-    opt_u32(val, key)
-        .ok_or_else(|| HfError::InvalidInput(format!("config.json missing integer key `{key}`")))
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum EosTokenId {
+    Single(i64),
+    Many(Vec<i64>),
 }
 
-pub(crate) fn opt_u32(val: &Value, key: &str) -> Option<u32> {
-    val.get(key)
-        .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-}
-
-pub(crate) fn opt_u32_any(vals: &[&Value], keys: &[&str]) -> Option<u32> {
-    for &k in keys {
-        for &v in vals {
-            if let Some(n) = opt_u32(v, k) {
-                return Some(n);
-            }
+impl EosTokenId {
+    pub(crate) fn first(&self) -> Option<i64> {
+        match self {
+            Self::Single(id) => Some(*id),
+            Self::Many(ids) => ids.first().copied(),
         }
     }
-    None
 }
 
-pub(crate) fn opt_f32(val: &Value, key: &str) -> Option<f32> {
-    opt_f64(val, key).map(|v| v as f32)
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum BoolOrU32 {
+    Bool(bool),
+    Int(u32),
 }
 
-pub(crate) fn opt_f32_any(vals: &[&Value], keys: &[&str]) -> Option<f32> {
-    opt_f64_any(vals, keys).map(|v| v as f32)
-}
-
-pub(crate) fn opt_f64(val: &Value, key: &str) -> Option<f64> {
-    val.get(key).and_then(Value::as_f64)
-}
-
-pub(crate) fn opt_f64_any(vals: &[&Value], keys: &[&str]) -> Option<f64> {
-    for &k in keys {
-        for &v in vals {
-            if let Some(n) = opt_f64(v, k) {
-                return Some(n);
-            }
+impl BoolOrU32 {
+    pub(crate) const fn as_bool(self) -> bool {
+        match self {
+            Self::Bool(b) => b,
+            Self::Int(n) => n != 0,
         }
     }
-    None
 }
 
-pub(crate) fn opt_bool(val: &Value, key: &str) -> Option<bool> {
-    val.get(key).and_then(Value::as_bool)
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct RawQuantConfig {
+    pub(crate) weight_block_size: Option<Vec<usize>>,
 }
 
-pub(crate) fn parse_partial_rotary_dim(tcfg: &Value, head_dim: u32) -> u32 {
-    let factor = opt_f64(tcfg, "partial_rotary_factor")
-        .or_else(|| {
-            tcfg.get("rope_parameters")
-                .and_then(|r| opt_f64(r, "partial_rotary_factor"))
-        })
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct RawRopeConfig {
+    #[serde(alias = "type")]
+    pub(crate) rope_type: Option<String>,
+    pub(crate) rope_theta: Option<f64>,
+    pub(crate) partial_rotary_factor: Option<f64>,
+    pub(crate) rope_interleave: Option<bool>,
+    pub(crate) factor: Option<f32>,
+    pub(crate) original_max_position_embeddings: Option<u32>,
+    pub(crate) beta_fast: Option<f32>,
+    pub(crate) beta_slow: Option<f32>,
+    pub(crate) truncate: Option<bool>,
+    pub(crate) mscale: Option<f32>,
+    pub(crate) mscale_all_dim: Option<f32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct RawLoopConfig {
+    #[serde(alias = "core_start", alias = "start_layer")]
+    pub(crate) loop_start_layer: Option<u32>,
+    #[serde(alias = "core_end", alias = "end_layer")]
+    pub(crate) loop_end_layer: Option<u32>,
+    #[serde(alias = "loop_count", alias = "num_passes", alias = "num_loops")]
+    pub(crate) loop_repeats: Option<u32>,
+    #[serde(alias = "gate_rank")]
+    pub(crate) controller_rank: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct RawMtpConfig {
+    pub(crate) num_hidden_layers: Option<u32>,
+    pub(crate) rope_theta: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct RawEagleConfig {
+    pub(crate) aux_hidden_state_layers: Option<Vec<u32>>,
+    pub(crate) norm_before_residual: Option<bool>,
+}
+
+/// Typed HuggingFace `config.json` representation shared by target and draft parsers.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct RawHfConfig {
+    pub(crate) text_config: Option<Box<RawHfConfig>>,
+    pub(crate) quantization_config: Option<RawQuantConfig>,
+    pub(crate) rope_parameters: Option<RawRopeConfig>,
+    pub(crate) rope_scaling: Option<RawRopeConfig>,
+    pub(crate) loop_config: Option<RawLoopConfig>,
+    pub(crate) mtp: Option<RawMtpConfig>,
+    pub(crate) dflash_config: Option<Box<RawHfConfig>>,
+    pub(crate) draft_config: Option<Box<RawHfConfig>>,
+    pub(crate) transformer_layer_config: Option<Box<RawHfConfig>>,
+    pub(crate) eagle_config: Option<RawEagleConfig>,
+    pub(crate) model_type: Option<String>,
+    pub(crate) architectures: Option<Vec<String>>,
+    pub(crate) eos_token_id: Option<EosTokenId>,
+    #[serde(alias = "num_draft_layers")]
+    pub(crate) num_hidden_layers: Option<u32>,
+    pub(crate) mtp_num_hidden_layers: Option<u32>,
+    pub(crate) hidden_size: Option<u32>,
+    pub(crate) intermediate_size: Option<u32>,
+    pub(crate) moe_intermediate_size: Option<u32>,
+    pub(crate) num_attention_heads: Option<u32>,
+    pub(crate) num_key_value_heads: Option<u32>,
+    pub(crate) head_dim: Option<u32>,
+    pub(crate) vocab_size: Option<u32>,
+    pub(crate) unpadded_vocab_size: Option<u32>,
+    pub(crate) draft_vocab_size: Option<u32>,
+    pub(crate) max_position_embeddings: Option<u32>,
+    pub(crate) model_max_length: Option<u32>,
+    pub(crate) rms_norm_eps: Option<f64>,
+    pub(crate) rope_theta: Option<f64>,
+    pub(crate) partial_rotary_factor: Option<f64>,
+    pub(crate) rope_interleave: Option<bool>,
+    pub(crate) tie_word_embeddings: Option<bool>,
+    pub(crate) attention_bias: Option<bool>,
+    pub(crate) qkv_bias: Option<bool>,
+    pub(crate) mlp_bias: Option<bool>,
+    #[serde(alias = "sliding_window_size", alias = "local_window")]
+    pub(crate) sliding_window: Option<u32>,
+    pub(crate) use_sliding_window: Option<bool>,
+    pub(crate) global_attn_stride: Option<u32>,
+    pub(crate) linear_num_key_heads: Option<u32>,
+    pub(crate) linear_num_value_heads: Option<u32>,
+    pub(crate) linear_key_head_dim: Option<u32>,
+    pub(crate) linear_value_head_dim: Option<u32>,
+    pub(crate) linear_conv_kernel_dim: Option<u32>,
+    pub(crate) full_attention_interval: Option<u32>,
+    pub(crate) layer_types: Option<Vec<Value>>,
+    pub(crate) hc_count: Option<u32>,
+    pub(crate) hc_lowrank: Option<u32>,
+    pub(crate) ple_layer_ids: Option<Vec<u32>>,
+    pub(crate) ngram_size: Option<u32>,
+    pub(crate) heads_per_ngram: Option<u32>,
+    pub(crate) ple_embed_dim: Option<u32>,
+    pub(crate) indexer_n_heads: Option<u32>,
+    pub(crate) indexer_head_dim: Option<u32>,
+    pub(crate) indexer_compress_ratio: Option<u32>,
+    pub(crate) indexer_budget: Option<u32>,
+    pub(crate) num_experts: Option<u32>,
+    pub(crate) n_routed_experts: Option<u32>,
+    pub(crate) num_local_experts: Option<u32>,
+    #[serde(alias = "moe_top_k", alias = "experts_per_token")]
+    pub(crate) num_experts_per_tok: Option<u32>,
+    pub(crate) norm_topk_prob: Option<bool>,
+    pub(crate) decoder_sparse_step: Option<u32>,
+    pub(crate) n_shared_experts: Option<u32>,
+    pub(crate) shared_expert_intermediate_size: Option<u32>,
+    pub(crate) swiglu_limit: Option<f32>,
+    pub(crate) q_lora_rank: Option<u32>,
+    pub(crate) kv_lora_rank: Option<u32>,
+    pub(crate) qk_nope_head_dim: Option<u32>,
+    pub(crate) qk_rope_head_dim: Option<u32>,
+    pub(crate) v_head_dim: Option<u32>,
+    pub(crate) first_k_dense_replace: Option<u32>,
+    pub(crate) n_group: Option<u32>,
+    pub(crate) topk_group: Option<u32>,
+    pub(crate) routed_scaling_factor: Option<f32>,
+    #[serde(alias = "core_start", alias = "start_layer")]
+    pub(crate) loop_start_layer: Option<u32>,
+    #[serde(alias = "core_end", alias = "end_layer")]
+    pub(crate) loop_end_layer: Option<u32>,
+    #[serde(alias = "loop_count", alias = "num_passes", alias = "num_loops")]
+    pub(crate) loop_repeats: Option<u32>,
+    #[serde(alias = "gate_rank")]
+    pub(crate) controller_rank: Option<u32>,
+    pub(crate) sconv_kernel_size: Option<u32>,
+    #[serde(alias = "attnres_block_size")]
+    pub(crate) n_layers_per_attn_res_block: Option<u32>,
+    #[serde(alias = "gate_cap")]
+    pub(crate) mlp_gate_softcap: Option<f32>,
+    #[serde(alias = "up_cap")]
+    pub(crate) mlp_up_softcap: Option<f32>,
+    #[serde(alias = "logit_softcap")]
+    pub(crate) final_logit_softcapping: Option<f32>,
+    #[serde(alias = "qk_clip")]
+    pub(crate) qk_l2_clip_threshold: Option<f32>,
+    #[serde(alias = "rel_clip")]
+    pub(crate) rel_l2_clip_threshold: Option<f32>,
+    pub(crate) route_scale: Option<f32>,
+    pub(crate) use_gate_bias: Option<bool>,
+    pub(crate) router_use_sigmoid: Option<BoolOrU32>,
+    #[serde(alias = "aux_layer_ids")]
+    pub(crate) target_layer_ids: Option<Vec<u32>>,
+    pub(crate) aux_hidden_state_layers: Option<Vec<u32>>,
+    pub(crate) norm_before_residual: Option<bool>,
+    pub(crate) block_size: Option<u32>,
+    pub(crate) conv_group_size: Option<u32>,
+    pub(crate) selector_top_k: Option<u32>,
+    pub(crate) mask_token_id: Option<u32>,
+    pub(crate) causal_block: Option<bool>,
+}
+
+pub(crate) fn parse_raw_hf_config(val: &Value) -> Result<RawHfConfig, HfError> {
+    RawHfConfig::deserialize(val)
+        .map_err(|e| HfError::InvalidInput(format!("invalid config.json: {e}")))
+}
+
+pub(crate) fn raw_text(raw: &RawHfConfig) -> &RawHfConfig {
+    raw.text_config.as_deref().unwrap_or(raw)
+}
+
+pub(crate) fn raw_model_type<'a>(tcfg: &'a RawHfConfig, root: &'a RawHfConfig) -> Option<&'a str> {
+    tcfg.model_type.as_deref().or(root.model_type.as_deref())
+}
+
+pub(crate) fn raw_fp8_block_size(raw: &RawHfConfig) -> (usize, usize) {
+    let qcfg = raw
+        .quantization_config
+        .as_ref()
+        .or_else(|| raw.text_config.as_deref()?.quantization_config.as_ref());
+    if let Some([r, c]) = qcfg.and_then(|q| q.weight_block_size.as_deref()) {
+        return (*r, *c);
+    }
+    (128, 128)
+}
+
+pub(crate) fn raw_rope_theta(tcfg: &RawHfConfig, extra_first: Option<f64>, default: f32) -> f32 {
+    extra_first
+        .or_else(|| tcfg.rope_parameters.as_ref()?.rope_theta)
+        .or(tcfg.rope_theta)
+        .map_or(default, |v| v as f32)
+}
+
+pub(crate) fn raw_partial_rotary_dim(tcfg: &RawHfConfig, head_dim: u32) -> u32 {
+    let factor = tcfg
+        .partial_rotary_factor
+        .or_else(|| tcfg.rope_parameters.as_ref()?.partial_rotary_factor)
         .unwrap_or(0.25);
     (f64::from(head_dim) * factor).round_ties_even() as u32
 }
 
-pub(crate) fn parse_rope_theta(tcfg: &Value, extra_first: Option<&Value>, default: f32) -> f32 {
-    extra_first
-        .and_then(|v| opt_f64(v, "rope_theta"))
-        .or_else(|| {
-            tcfg.get("rope_parameters")
-                .and_then(|r| opt_f64(r, "rope_theta"))
-        })
-        .or_else(|| opt_f64(tcfg, "rope_theta"))
-        .map_or(default, |v| v as f32)
+pub(crate) fn raw_rope_yarn(
+    tcfg: &RawHfConfig,
+    fallback_rope_params: bool,
+    default_factor: f32,
+    default_truncate: bool,
+) -> Option<RopeYarnParams> {
+    let rs = tcfg.rope_scaling.as_ref().or_else(|| {
+        fallback_rope_params
+            .then_some(tcfg.rope_parameters.as_ref())
+            .flatten()
+    })?;
+    if !rs
+        .rope_type
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("yarn"))
+    {
+        return None;
+    }
+    Some(RopeYarnParams {
+        factor: rs.factor.unwrap_or(default_factor),
+        original_max_pos: rs.original_max_position_embeddings.unwrap_or(4096),
+        beta_fast: rs.beta_fast.unwrap_or(32.0),
+        beta_slow: rs.beta_slow.unwrap_or(1.0),
+        truncate: rs.truncate.unwrap_or(default_truncate),
+        mscale: rs.mscale.unwrap_or(1.0),
+        mscale_all_dim: rs.mscale_all_dim.unwrap_or(0.0),
+    })
+}
+
+pub(crate) fn req_u32(val: Option<u32>, key: &str) -> Result<u32, HfError> {
+    val.ok_or_else(|| HfError::InvalidInput(format!("config.json missing integer key `{key}`")))
 }

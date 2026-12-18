@@ -4,33 +4,29 @@
 
 mod common;
 
-use std::collections::VecDeque;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
+use serde::de::DeserializeOwned;
 use serde_json::json;
-use tokio::net::{TcpListener, UnixStream};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, Notify};
-use tokio_util::sync::CancellationToken;
-use xedeek_core::{DaemonConfig, ModelRegistry, ModelSpec};
-use xedeek_hf::tokenizer::BpeTokenizer;
-use xedeek_runtime::telemetry::{DaemonLifecycleSnapshot, DaemonStateKind, ModelRuntimeInfo};
+use xedeek_core::{DaemonConfig, ModelRegistry, ModelSpec, XdgPaths};
+use xedeek_runtime::telemetry::{DaemonStateKind, REDACTED_DAEMON_ERROR};
 use xedeek_server::{
-    bind_control_uds, serve_control_uds_listener, serve_daemon_tcp, ConfigLoader,
-    DaemonModelsResponse, DaemonState, DaemonStatusResponse, GenMetrics, GenerateRequest,
-    InferenceEngine, InferenceError, LifecycleProgressEvent, LoadRequest, ReloadConfigResponse,
-    RunnerBackend, RunnerControl, RunnerExit, RunnerSpawnRequest, SessionConfig, SpawnedRunner,
-    TokenBatch, UnloadResponse,
+    bind_control_uds, serve_control_uds_listener, serve_daemon_tcp, DaemonModelsResponse,
+    DaemonState, DaemonStatusResponse, LifecycleProgressEvent, ReloadConfigResponse, RunnerBackend,
+    RunnerExit, SessionConfig, UnloadResponse,
 };
 
-use common::{http_io, http_tcp, make_test_tokenizer as build_tok};
-
-fn make_test_tokenizer() -> Arc<BpeTokenizer> {
-    build_tok("qwen")
-}
+use common::stub::{ScriptedBackend, SpawnPlan, StubControl, StubEngine};
+use common::{
+    assert_json_subset, collect_progress, http_tcp, http_uds, load_ok, load_req, qwen_tokenizer,
+    start_daemon, static_config_loader, wait_for_state,
+};
 
 fn make_registry() -> ModelRegistry {
     let mut reg = ModelRegistry::new();
@@ -39,356 +35,85 @@ fn make_registry() -> ModelRegistry {
     reg
 }
 
-fn static_config_loader(cfg: DaemonConfig, reg: ModelRegistry) -> ConfigLoader {
-    Arc::new(move || Ok((cfg.clone(), reg.clone())))
+async fn uds_json<T: DeserializeOwned>(
+    sock: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> T {
+    let r = http_uds(sock, method, path, body).await;
+    assert_eq!(r.status, 200, "UDS {method} {path}: {}", r.body);
+    serde_json::from_str(&r.body).expect("parse UDS JSON")
 }
 
-fn load_req(model_id: &str) -> LoadRequest {
-    LoadRequest {
-        model_id: model_id.into(),
-        ..LoadRequest::default()
-    }
+async fn uds_status(sock: &Path) -> DaemonStatusResponse {
+    uds_json(sock, "GET", "/v1/daemon/status", None).await
 }
 
-fn start_daemon(
-    cfg: DaemonConfig,
-    reg: ModelRegistry,
-    backend: Arc<dyn RunnerBackend>,
-) -> (Arc<DaemonState>, tokio::task::JoinHandle<()>) {
-    let loader = static_config_loader(cfg.clone(), reg.clone());
-    DaemonState::start(cfg, reg, backend, loader)
+async fn uds_load_ready(sock: &Path, body: &str) -> DaemonStatusResponse {
+    let r = http_uds(sock, "POST", "/v1/daemon/load", Some(body)).await;
+    assert!(
+        r.status == 200 && r.body.contains(r#""stage":"ready""#),
+        "{}",
+        r.body
+    );
+    uds_status(sock).await
 }
 
-async fn load_ok(daemon: &DaemonState, model_id: &str) -> (DaemonLifecycleSnapshot, Vec<String>) {
-    let (tx, rx) = mpsc::channel(16);
-    let snap = daemon
-        .lifecycle()
-        .load(load_req(model_id), tx)
-        .await
-        .unwrap();
-    (snap, collect_progress(rx).await)
+fn spawn_uds(
+    sock: &Path,
+    daemon: &Arc<DaemonState>,
+) -> tokio::task::JoinHandle<std::io::Result<()>> {
+    let listener = bind_control_uds(sock).unwrap();
+    let (srv_sock, srv_state) = (sock.to_path_buf(), Arc::clone(daemon));
+    tokio::spawn(async move { serve_control_uds_listener(listener, &srv_sock, srv_state).await })
 }
 
-struct MockControl {
-    idle_calls: AtomicUsize,
-    shutdown_calls: AtomicUsize,
-    last_force: AtomicBool,
-    idle_notified: Arc<Notify>,
-    shutdown_gate: Mutex<Option<oneshot::Receiver<()>>>,
-    shutdown_entered: Arc<Notify>,
+async fn spawn_tcp(
+    daemon: &Arc<DaemonState>,
+) -> (SocketAddr, tokio::task::JoinHandle<std::io::Result<()>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(serve_daemon_tcp(listener, Arc::clone(daemon)));
+    (addr, task)
 }
 
-impl MockControl {
-    fn new_with(gate: Option<oneshot::Receiver<()>>) -> Arc<Self> {
-        Arc::new(Self {
-            idle_calls: AtomicUsize::new(0),
-            shutdown_calls: AtomicUsize::new(0),
-            last_force: AtomicBool::new(false),
-            idle_notified: Arc::new(Notify::new()),
-            shutdown_gate: Mutex::new(gate),
-            shutdown_entered: Arc::new(Notify::new()),
-        })
-    }
-
-    fn new() -> Arc<Self> {
-        Self::new_with(None)
-    }
-}
-
-#[async_trait]
-impl RunnerControl for MockControl {
-    async fn enter_idle(&self) -> Result<(), InferenceError> {
-        self.idle_calls.fetch_add(1, Ordering::Relaxed);
-        self.idle_notified.notify_one();
-        Ok(())
-    }
-
-    async fn shutdown(&self, force: bool) -> Result<(), InferenceError> {
-        self.shutdown_calls.fetch_add(1, Ordering::Relaxed);
-        self.last_force.store(force, Ordering::Release);
-        self.shutdown_entered.notify_one();
-        let gate = self.shutdown_gate.lock().unwrap().take();
-        if let Some(rx) = gate {
-            let _ = rx.await;
-        }
-        Ok(())
-    }
-}
-
-struct MockEngine {
-    tok: Arc<BpeTokenizer>,
-    model_name: String,
-    reply_text: String,
-    started: Option<Arc<Notify>>,
-    release: Mutex<Option<oneshot::Receiver<()>>>,
-    cancelled_flag: Option<Arc<AtomicBool>>,
-    cancelled_notify: Option<Arc<Notify>>,
-}
-
-impl MockEngine {
-    fn fast(tok: Arc<BpeTokenizer>, model_name: &str, reply_text: &str) -> Arc<Self> {
-        Arc::new(Self {
-            tok,
-            model_name: model_name.to_owned(),
-            reply_text: reply_text.to_owned(),
-            started: None,
-            release: Mutex::new(None),
-            cancelled_flag: None,
-            cancelled_notify: None,
-        })
-    }
-
-    fn blocking(
-        tok: Arc<BpeTokenizer>,
-        model_name: &str,
-        started: Arc<Notify>,
-        release: oneshot::Receiver<()>,
-        cancelled_flag: Arc<AtomicBool>,
-        cancelled_notify: Arc<Notify>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            tok,
-            model_name: model_name.to_owned(),
-            reply_text: "blocked-reply".into(),
-            started: Some(started),
-            release: Mutex::new(Some(release)),
-            cancelled_flag: Some(cancelled_flag),
-            cancelled_notify: Some(cancelled_notify),
-        })
-    }
-}
-
-#[async_trait]
-impl InferenceEngine for MockEngine {
-    fn runtime_info(&self) -> ModelRuntimeInfo {
-        ModelRuntimeInfo {
-            model_name: self.model_name.clone(),
-            max_ctx: 4096,
-            vram_used_bytes: 1_000_000,
-            vram_cap_bytes: 16_000_000,
-            ..Default::default()
-        }
-    }
-
-    async fn generate(
-        &self,
-        req: GenerateRequest,
-        tx: mpsc::Sender<TokenBatch>,
-        cancel: CancellationToken,
-    ) -> Result<GenMetrics, InferenceError> {
-        if let Some(ref notify) = self.started {
-            notify.notify_one();
-        }
-        let release = self.release.lock().unwrap().take();
-        if let Some(rx) = release {
-            tokio::select! {
-                () = cancel.cancelled() => {
-                    if let Some(ref flag) = self.cancelled_flag { flag.store(true, Ordering::Release); }
-                    if let Some(ref notify) = self.cancelled_notify { notify.notify_one(); }
-                    return Ok(GenMetrics { cancelled: true, ..Default::default() });
-                }
-                _ = rx => {}
-            }
-        }
-        let mut ids = self.tok.encode(&self.reply_text).unwrap();
-        if req.eos_id >= 0 {
-            ids.push(req.eos_id);
-        }
-        let _ = tx.send(TokenBatch::from_tokens(ids.clone())).await;
-        Ok(GenMetrics {
-            generated: ids,
-            prefill_ms: 5.0,
-            decode_ms: 10.0,
-            tok_s: 100.0,
-            ..Default::default()
-        })
-    }
-}
-
-enum SpawnPlan {
-    Succeed {
-        pid: Option<u32>,
-        engine: Arc<dyn InferenceEngine>,
-        control: Arc<MockControl>,
-        exit_rx: oneshot::Receiver<RunnerExit>,
-        gate: Option<(Arc<Notify>, oneshot::Receiver<()>)>,
-    },
-    Fail(String),
-}
-
-impl SpawnPlan {
-    fn ok(
-        pid: u32,
-        engine: Arc<dyn InferenceEngine>,
-        control: Arc<MockControl>,
-        exit_rx: oneshot::Receiver<RunnerExit>,
-    ) -> Self {
-        Self::Succeed {
-            pid: Some(pid),
-            engine,
-            control,
-            exit_rx,
-            gate: None,
-        }
-    }
-}
-
-struct ScriptedBackend {
-    tok: Arc<BpeTokenizer>,
-    plans: Mutex<VecDeque<SpawnPlan>>,
-}
-
-impl ScriptedBackend {
-    fn new(tok: Arc<BpeTokenizer>, plans: Vec<SpawnPlan>) -> Arc<Self> {
-        Arc::new(Self {
-            tok,
-            plans: Mutex::new(VecDeque::from(plans)),
-        })
-    }
-}
-
-#[async_trait]
-impl RunnerBackend for ScriptedBackend {
-    async fn spawn_runner(
-        &self,
-        req: RunnerSpawnRequest,
-        progress_tx: mpsc::Sender<LifecycleProgressEvent>,
-    ) -> Result<SpawnedRunner, InferenceError> {
-        let plan = self
-            .plans
-            .lock()
-            .unwrap()
-            .pop_front()
-            .expect("unexpected spawn_runner call");
-        match plan {
-            SpawnPlan::Succeed {
-                pid,
-                engine,
-                control,
-                exit_rx,
-                gate,
-            } => {
-                let _ = progress_tx
-                    .send(LifecycleProgressEvent::loading(
-                        req.model_id,
-                        "loading weights",
-                        pid,
-                    ))
-                    .await;
-                if let Some((entered, release)) = gate {
-                    entered.notify_one();
-                    let _ = release.await;
-                }
-                Ok(SpawnedRunner {
-                    runner_pid: pid,
-                    runtime_info: engine.runtime_info(),
-                    engine,
-                    tokenizer: Arc::clone(&self.tok),
-                    session_cfg: SessionConfig {
-                        default_max_tokens: 64,
-                        eos_id: 302,
-                        ..SessionConfig::default()
-                    },
-                    load_ms: 12.5,
-                    exit_rx,
-                    control,
-                })
-            }
-            SpawnPlan::Fail(msg) => Err(InferenceError::Execution(msg)),
-        }
-    }
-}
-
-async fn http_uds(sock_path: &Path, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
-    let stream = loop {
-        match UnixStream::connect(sock_path).await {
-            Ok(s) => break s,
-            Err(_) => tokio::task::yield_now().await,
-        }
-    };
-    let reply = http_io(stream, method, path, body).await;
-    (reply.status, reply.body)
-}
-
-async fn uds_status(sock_path: &Path) -> DaemonStatusResponse {
-    let (st, body) = http_uds(sock_path, "GET", "/v1/daemon/status", None).await;
-    assert_eq!(st, 200);
-    serde_json::from_str(&body).expect("parse status")
-}
-
-async fn uds_load_ready(sock_path: &Path, body: &str) -> DaemonStatusResponse {
-    let (st, resp) = http_uds(sock_path, "POST", "/v1/daemon/load", Some(body)).await;
-    assert_eq!(st, 200);
-    assert!(resp.contains(r#""stage":"ready""#), "{resp}");
-    uds_status(sock_path).await
-}
-
-async fn collect_progress(mut rx: mpsc::Receiver<LifecycleProgressEvent>) -> Vec<String> {
-    let mut stages = Vec::new();
-    while let Some(ev) = rx.recv().await {
-        stages.push(ev.stage);
-    }
-    stages
-}
-
-async fn wait_for_state(state: &DaemonState, expected: DaemonStateKind) {
-    while state.lifecycle_snapshot().state != expected {
-        tokio::task::yield_now().await;
-    }
-}
-
-async fn assert_transitioning_http(addr: std::net::SocketAddr, expected_state: &str) {
-    let r = http_tcp(addr, "GET", "/health", None).await;
+async fn assert_transitioning_http(addr: SocketAddr, expected_state: &str) {
     assert_eq!(
-        (r.status, r.json()["state"].as_str()),
-        (200, Some(expected_state))
+        http_tcp(addr, "GET", "/health", None).await.ok_json()["state"],
+        expected_state
     );
     assert_eq!(http_tcp(addr, "GET", "/ready", None).await.status, 503);
     let r = http_tcp(addr, "POST", "/v1/chat/completions", Some("{}")).await;
-    assert_eq!(
-        (
-            r.status,
-            r.header("retry-after"),
-            r.json()["error"]["code"].as_str()
-        ),
-        (503, Some("2"), Some("model_transitioning"))
-    );
+    assert_eq!(r.status, 503);
+    assert_eq!(r.header("retry-after"), Some("2"));
+    assert_eq!(r.json()["error"]["code"], "model_transitioning");
 }
 
 #[tokio::test]
 async fn lifecycle_state_machine_switch_unload_and_cache_reset() {
-    let tok = make_test_tokenizer();
-    let (_tx_a, exit_rx_a) = oneshot::channel();
-    let (_tx_b, exit_rx_b) = oneshot::channel();
-    let (ctrl_a, ctrl_b) = (MockControl::new(), MockControl::new());
+    let tok = qwen_tokenizer();
+    let (_tx_a, rx_a) = oneshot::channel();
+    let (_tx_b, rx_b) = oneshot::channel();
+    let (ctrl_a, ctrl_b) = (StubControl::new(), StubControl::new());
 
-    let backend = ScriptedBackend::new(
-        Arc::clone(&tok),
-        vec![
-            SpawnPlan::ok(
-                41001,
-                MockEngine::fast(Arc::clone(&tok), "model-a", "hello from A"),
-                Arc::clone(&ctrl_a),
-                exit_rx_a,
-            ),
-            SpawnPlan::ok(
-                41002,
-                MockEngine::fast(Arc::clone(&tok), "model-b", "hello from B"),
-                Arc::clone(&ctrl_b),
-                exit_rx_b,
-            ),
-        ],
-    );
-    let (daemon, actor_task) = start_daemon(DaemonConfig::default(), make_registry(), backend);
+    let eng_a = StubEngine::text(Arc::clone(&tok), "model-a", "hello from A").build();
+    let eng_b = StubEngine::text(Arc::clone(&tok), "model-b", "hello from B").build();
+    let plans = vec![
+        SpawnPlan::ok(41001, eng_a, Arc::clone(&ctrl_a), rx_a),
+        SpawnPlan::ok(41002, eng_b, Arc::clone(&ctrl_b), rx_b),
+    ];
+    let backend = ScriptedBackend::queued(tok, plans);
+    let (daemon, actor) = start_daemon(DaemonConfig::default(), make_registry(), backend);
     assert_eq!(daemon.lifecycle_snapshot().state, DaemonStateKind::Unloaded);
     assert!(daemon.active_session().is_none());
 
-    // 1. Unloaded -> Loading(model-a) -> Ready(model-a)
     let (snap1, stages1) = load_ok(&daemon, "model-a").await;
     assert_eq!(stages1, vec!["spawning", "loading", "ready"]);
+    assert_eq!(snap1.state, DaemonStateKind::Ready);
     assert_eq!(
-        (snap1.state, snap1.active_model.as_deref(), snap1.runner_pid),
-        (DaemonStateKind::Ready, Some("model-a"), Some(41001))
+        (snap1.active_model.as_deref(), snap1.runner_pid),
+        (Some("model-a"), Some(41001))
     );
 
     let session_a = daemon.active_session().expect("session A active");
@@ -398,76 +123,63 @@ async fn lifecycle_state_machine_switch_unload_and_cache_reset() {
     assert_eq!(session_a.record_prompt_lcp(&[10, 20, 30], 0).best_lcp, 3);
     drop(session_a);
 
-    // 2. Ready(model-a) -> Draining -> Unloading -> Loading(model-b) -> Ready(model-b)
     let (snap2, stages2) = load_ok(&daemon, "model-b").await;
     assert_eq!(
         stages2,
         vec!["draining", "unloading", "spawning", "loading", "ready"]
     );
+    assert_eq!(snap2.state, DaemonStateKind::Ready);
     assert_eq!(
-        (snap2.state, snap2.active_model.as_deref(), snap2.runner_pid),
-        (DaemonStateKind::Ready, Some("model-b"), Some(41002))
+        (snap2.active_model.as_deref(), snap2.runner_pid),
+        (Some("model-b"), Some(41002))
     );
     assert_eq!(ctrl_a.shutdown_calls.load(Ordering::Relaxed), 1);
 
     let session_b = daemon.active_session().expect("session B active");
-    assert_eq!(
-        (
-            session_b.generation,
-            session_b.record_prompt_lcp(&[10, 20, 30], 0).best_lcp
-        ),
-        (2, 0)
-    );
+    assert_eq!(session_b.generation, 2);
+    assert_eq!(session_b.record_prompt_lcp(&[10, 20, 30], 0).best_lcp, 0);
     drop(session_b);
 
-    // 3. Ready(model-b) -> Unloaded
     let snap3 = daemon.lifecycle().unload(false).await.unwrap();
     assert_eq!(snap3.state, DaemonStateKind::Unloaded);
     assert!(snap3.active_model.is_none() && daemon.active_session().is_none());
     assert_eq!(ctrl_b.shutdown_calls.load(Ordering::Relaxed), 1);
 
     daemon.trigger_shutdown();
-    actor_task.await.unwrap();
+    actor.await.unwrap();
 }
 
 #[tokio::test]
 async fn force_unload_cancels_in_flight_request_immediately() {
-    let tok = make_test_tokenizer();
+    let tok = qwen_tokenizer();
     let (_exit_tx, exit_rx) = oneshot::channel();
-    let ctrl = MockControl::new();
+    let ctrl = StubControl::new();
     let req_started = Arc::new(Notify::new());
-    let (_release_tx, release_rx) = oneshot::channel();
     let cancelled_flag = Arc::new(AtomicBool::new(false));
     let cancelled_notify = Arc::new(Notify::new());
 
-    let engine = MockEngine::blocking(
-        Arc::clone(&tok),
-        "model-a",
-        Arc::clone(&req_started),
-        release_rx,
-        Arc::clone(&cancelled_flag),
-        Arc::clone(&cancelled_notify),
-    );
-    let backend = ScriptedBackend::new(
-        Arc::clone(&tok),
+    let engine = StubEngine::text(Arc::clone(&tok), "model-a", "blocked-reply")
+        .split_gate(
+            Vec::new(),
+            Arc::clone(&req_started),
+            None,
+            Some((Arc::clone(&cancelled_flag), Arc::clone(&cancelled_notify))),
+        )
+        .build();
+    let backend = ScriptedBackend::queued(
+        tok,
         vec![SpawnPlan::ok(42001, engine, Arc::clone(&ctrl), exit_rx)],
     );
-    let (daemon, actor_task) = start_daemon(DaemonConfig::default(), make_registry(), backend);
+    let (daemon, actor) = start_daemon(DaemonConfig::default(), make_registry(), backend);
 
     load_ok(&daemon, "model-a").await;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let srv_task = tokio::spawn(serve_daemon_tcp(listener, Arc::clone(&daemon)));
+    let (addr, srv_task) = spawn_tcp(&daemon).await;
 
-    let chat_task = tokio::spawn(async move {
-        http_tcp(
-            addr,
-            "POST",
-            "/v1/chat/completions",
-            Some(r#"{"messages":[{"role":"user","content":"hi"}]}"#),
-        )
-        .await
-    });
+    let body = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+    let chat_task =
+        tokio::spawn(
+            async move { http_tcp(addr, "POST", "/v1/chat/completions", Some(body)).await },
+        );
     req_started.notified().await;
     let snap = daemon.lifecycle().unload(true).await.unwrap();
     cancelled_notify.notified().await;
@@ -478,42 +190,33 @@ async fn force_unload_cancels_in_flight_request_immediately() {
     assert!(chat.status == 503 && chat.body.contains("server_shutting_down"));
 
     daemon.trigger_shutdown();
-    actor_task.await.unwrap();
+    actor.await.unwrap();
     srv_task.await.unwrap().unwrap();
 }
 
 #[tokio::test]
 async fn load_failure_and_unexpected_runner_crash_transition_to_failed_and_recover() {
-    let tok = make_test_tokenizer();
+    let tok = qwen_tokenizer();
     let (crash_tx, crash_rx) = oneshot::channel();
     let (_tx_rec, exit_rx_rec) = oneshot::channel();
-    let backend = ScriptedBackend::new(
-        Arc::clone(&tok),
+    let eng_a = StubEngine::text(Arc::clone(&tok), "model-a", "ok").build();
+    let eng_b = StubEngine::text(Arc::clone(&tok), "model-b", "recovered").build();
+    let backend = ScriptedBackend::queued(
+        tok,
         vec![
             SpawnPlan::Fail("out of VRAM".into()),
-            SpawnPlan::ok(
-                43001,
-                MockEngine::fast(Arc::clone(&tok), "model-a", "ok"),
-                MockControl::new(),
-                crash_rx,
-            ),
-            SpawnPlan::ok(
-                43002,
-                MockEngine::fast(Arc::clone(&tok), "model-b", "recovered"),
-                MockControl::new(),
-                exit_rx_rec,
-            ),
+            SpawnPlan::ok(43001, eng_a, StubControl::new(), crash_rx),
+            SpawnPlan::ok(43002, eng_b, StubControl::new(), exit_rx_rec),
         ],
     );
-    let (daemon, actor_task) = start_daemon(DaemonConfig::default(), make_registry(), backend);
+    let (daemon, actor) = start_daemon(DaemonConfig::default(), make_registry(), backend);
 
-    // 1. Load failure -> Failed
     let (tx1, rx1) = mpsc::channel(16);
     let err = daemon
         .lifecycle()
         .load(load_req("model-a"), tx1)
         .await
-        .expect_err("expected load failure");
+        .unwrap_err();
     assert_eq!(collect_progress(rx1).await, vec!["spawning", "error"]);
     assert!(err.to_string().contains("out of VRAM"));
     let snap = daemon.lifecycle_snapshot();
@@ -524,14 +227,12 @@ async fn load_failure_and_unexpected_runner_crash_transition_to_failed_and_recov
         .unwrap_or("")
         .contains("out of VRAM"));
 
-    // 2. Recover -> Ready(model-a)
     assert_eq!(
         load_ok(&daemon, "model-a").await.0.state,
         DaemonStateKind::Ready
     );
     assert!(daemon.active_session().is_some());
 
-    // 3. Unexpected crash -> Failed
     crash_tx
         .send(RunnerExit {
             exit_code: Some(139),
@@ -547,73 +248,64 @@ async fn load_failure_and_unexpected_runner_crash_transition_to_failed_and_recov
         .unwrap_or("")
         .contains("SIGSEGV"));
 
-    // 4. Recover -> Ready(model-b)
     let (recovered, _) = load_ok(&daemon, "model-b").await;
-    assert_eq!(
-        (recovered.state, recovered.active_model.as_deref()),
-        (DaemonStateKind::Ready, Some("model-b"))
-    );
+    assert_eq!(recovered.state, DaemonStateKind::Ready);
+    assert_eq!(recovered.active_model.as_deref(), Some("model-b"));
 
     daemon.trigger_shutdown();
-    actor_task.await.unwrap();
+    actor.await.unwrap();
 }
 
 #[tokio::test]
 async fn http_data_plane_status_matrix_across_all_six_states() {
-    let tok = make_test_tokenizer();
+    let tok = qwen_tokenizer();
     let load_entered = Arc::new(Notify::new());
-    let (load_release_tx, load_release_rx) = oneshot::channel();
+    let load_release = Arc::new(Notify::new());
     let req_started = Arc::new(Notify::new());
-    let (req_release_tx, req_release_rx) = oneshot::channel();
-    let (unload_release_tx, unload_release_rx) = oneshot::channel();
-    let ctrl_a = MockControl::new_with(Some(unload_release_rx));
+    let req_release = Arc::new(Notify::new());
+    let unload_release = Arc::new(Notify::new());
+    let ctrl_a = StubControl::with(Some(Arc::clone(&unload_release)), None);
     let unload_entered = Arc::clone(&ctrl_a.shutdown_entered);
     let (_exit_tx_a, exit_rx_a) = oneshot::channel();
 
-    let engine_a = MockEngine::blocking(
-        Arc::clone(&tok),
-        "model-a",
-        Arc::clone(&req_started),
-        req_release_rx,
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(Notify::new()),
-    );
-    let backend = ScriptedBackend::new(
-        Arc::clone(&tok),
+    let engine_a = StubEngine::text(Arc::clone(&tok), "model-a", "blocked-reply")
+        .split_gate(
+            Vec::new(),
+            Arc::clone(&req_started),
+            Some(Arc::clone(&req_release)),
+            None,
+        )
+        .build();
+    let backend = ScriptedBackend::queued(
+        tok,
         vec![
             SpawnPlan::Succeed {
                 pid: Some(44001),
                 engine: engine_a,
                 control: ctrl_a,
                 exit_rx: exit_rx_a,
-                gate: Some((Arc::clone(&load_entered), load_release_rx)),
+                gate: Some((Arc::clone(&load_entered), Arc::clone(&load_release))),
             },
             SpawnPlan::Fail("corrupt weights at /var/private/secret/model.safetensors".into()),
         ],
     );
-    let (daemon, actor_task) = start_daemon(DaemonConfig::default(), make_registry(), backend);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let srv_task = tokio::spawn(serve_daemon_tcp(listener, Arc::clone(&daemon)));
+    let (daemon, actor) = start_daemon(DaemonConfig::default(), make_registry(), backend);
+    let (addr, srv_task) = spawn_tcp(&daemon).await;
 
     // State 1: Unloaded
-    let r = http_tcp(addr, "GET", "/health", None).await;
     assert_eq!(
-        (r.status, r.json()["state"].as_str()),
-        (200, Some("unloaded"))
+        http_tcp(addr, "GET", "/health", None).await.ok_json()["state"],
+        "unloaded"
     );
     assert_eq!(http_tcp(addr, "GET", "/ready", None).await.status, 503);
-    let r = http_tcp(addr, "GET", "/v1/models", None).await;
-    assert_eq!((r.status, r.json()["data"].clone()), (200, json!([])));
-    let r = http_tcp(addr, "POST", "/v1/chat/completions", Some("{}")).await;
     assert_eq!(
-        (
-            r.status,
-            r.header("retry-after"),
-            r.json()["error"]["code"].as_str()
-        ),
-        (503, None, Some("no_model_loaded"))
+        http_tcp(addr, "GET", "/v1/models", None).await.ok_json()["data"],
+        json!([])
     );
+    let r = http_tcp(addr, "POST", "/v1/chat/completions", Some("{}")).await;
+    assert_eq!(r.status, 503);
+    assert_eq!(r.header("retry-after"), None);
+    assert_eq!(r.json()["error"]["code"], "no_model_loaded");
     assert_eq!(http_tcp(addr, "GET", "/", None).await.status, 200);
     assert_eq!(http_tcp(addr, "GET", "/dashboard", None).await.status, 200);
     let prom = http_tcp(addr, "GET", "/metrics", None).await;
@@ -639,35 +331,23 @@ async fn http_data_plane_status_matrix_across_all_six_states() {
     assert_transitioning_http(addr, "loading").await;
 
     // State 3: Ready
-    load_release_tx.send(()).unwrap();
+    load_release.notify_one();
     load_task.await.unwrap().unwrap();
-    let r = http_tcp(addr, "GET", "/ready", None).await;
-    let rj = r.json();
-    assert_eq!(
-        (
-            r.status,
-            rj["status"].as_str(),
-            rj["model"].as_str(),
-            rj["max_batch_size"].as_u64(),
-            rj["available_slots"].as_u64()
-        ),
-        (200, Some("ready"), Some("model-a"), Some(1), Some(1))
+    assert_json_subset(
+        &http_tcp(addr, "GET", "/ready", None).await.ok_json(),
+        &json!({"status": "ready", "model": "model-a", "max_batch_size": 1, "available_slots": 1}),
     );
     assert_eq!(
-        http_tcp(addr, "GET", "/v1/models", None).await.json()["data"][0]["id"],
+        http_tcp(addr, "GET", "/v1/models", None).await.ok_json()["data"][0]["id"],
         "model-a"
     );
 
     // State 4: Draining
-    let inflight = tokio::spawn(async move {
-        http_tcp(
-            addr,
-            "POST",
-            "/v1/chat/completions",
-            Some(r#"{"messages":[{"role":"user","content":"hello"}]}"#),
-        )
-        .await
-    });
+    let body = r#"{"messages":[{"role":"user","content":"hello"}]}"#;
+    let inflight =
+        tokio::spawn(
+            async move { http_tcp(addr, "POST", "/v1/chat/completions", Some(body)).await },
+        );
     req_started.notified().await;
     let lc2 = Arc::clone(daemon.lifecycle());
     let unload_task = tokio::spawn(async move { lc2.unload(false).await });
@@ -675,12 +355,12 @@ async fn http_data_plane_status_matrix_across_all_six_states() {
     assert_transitioning_http(addr, "draining").await;
 
     // State 5: Unloading
-    req_release_tx.send(()).unwrap();
+    req_release.notify_one();
     assert_eq!(inflight.await.unwrap().status, 200);
     unload_entered.notified().await;
     wait_for_state(&daemon, DaemonStateKind::Unloading).await;
     assert_transitioning_http(addr, "unloading").await;
-    unload_release_tx.send(()).unwrap();
+    unload_release.notify_one();
     unload_task.await.unwrap().unwrap();
 
     // State 6: Failed
@@ -688,39 +368,26 @@ async fn http_data_plane_status_matrix_across_all_six_states() {
     let _ = daemon.lifecycle().load(load_req("model-b"), tx_fail).await;
     assert_eq!(daemon.lifecycle_snapshot().state, DaemonStateKind::Failed);
     assert_eq!(
-        http_tcp(addr, "GET", "/health", None).await.json()["state"],
+        http_tcp(addr, "GET", "/health", None).await.ok_json()["state"],
         "failed"
     );
     let r = http_tcp(addr, "GET", "/ready", None).await;
-    assert_eq!(
-        (r.status, r.json()["reason"].as_str()),
-        (503, Some(xedeek_runtime::telemetry::REDACTED_DAEMON_ERROR))
-    );
+    assert_eq!(r.status, 503);
+    assert_eq!(r.json()["reason"], REDACTED_DAEMON_ERROR);
     assert!(!r.body.contains("/var/private/secret"));
     let r = http_tcp(addr, "POST", "/v1/chat/completions", Some("{}")).await;
-    assert_eq!(
-        (
-            r.status,
-            r.header("retry-after"),
-            r.json()["error"]["code"].as_str(),
-            r.json()["error"]["message"].as_str()
-        ),
-        (
-            503,
-            None,
-            Some("model_load_failed"),
-            Some(xedeek_runtime::telemetry::REDACTED_DAEMON_ERROR)
-        )
+    assert_eq!(r.status, 503);
+    assert_eq!(r.header("retry-after"), None);
+    assert_json_subset(
+        &r.json(),
+        &json!({"error": {"code": "model_load_failed", "message": REDACTED_DAEMON_ERROR}}),
     );
     assert!(!r.body.contains("/var/private/secret"));
     let r = http_tcp(addr, "POST", "/v1/completions", Some("{}")).await;
     assert!(r.status == 503 && !r.body.contains("/var/private/secret"));
     let r = http_tcp(addr, "GET", "/api/metrics", None).await;
     assert!(r.status == 200 && !r.body.contains("/var/private/secret"));
-    assert_eq!(
-        r.json()["daemon"]["last_error"],
-        xedeek_runtime::telemetry::REDACTED_DAEMON_ERROR
-    );
+    assert_eq!(r.json()["daemon"]["last_error"], REDACTED_DAEMON_ERROR);
     assert!(daemon
         .lifecycle_snapshot()
         .last_error
@@ -733,36 +400,32 @@ async fn http_data_plane_status_matrix_across_all_six_states() {
         .contains(r#"xedeek_daemon_state{state="failed"} 1"#));
 
     daemon.trigger_shutdown();
-    actor_task.await.unwrap();
+    actor.await.unwrap();
     srv_task.await.unwrap().unwrap();
 }
 
 #[tokio::test]
 async fn two_tier_idle_watchdog_enters_idle_then_auto_unloads() {
     tokio::time::pause();
-    let tok = make_test_tokenizer();
+    let tok = qwen_tokenizer();
     let (_exit_tx, exit_rx) = oneshot::channel();
-    let ctrl = MockControl::new();
+    let ctrl = StubControl::new();
     let (idle_notified, shutdown_entered) = (
         Arc::clone(&ctrl.idle_notified),
         Arc::clone(&ctrl.shutdown_entered),
     );
 
-    let backend = ScriptedBackend::new(
-        Arc::clone(&tok),
-        vec![SpawnPlan::ok(
-            45001,
-            MockEngine::fast(Arc::clone(&tok), "model-a", "hi"),
-            Arc::clone(&ctrl),
-            exit_rx,
-        )],
+    let eng = StubEngine::text(Arc::clone(&tok), "model-a", "hi").build();
+    let backend = ScriptedBackend::queued(
+        tok,
+        vec![SpawnPlan::ok(45001, eng, Arc::clone(&ctrl), exit_rx)],
     );
     let cfg = DaemonConfig {
         idle_timeout_secs: 10,
         keep_alive_secs: 20,
         ..DaemonConfig::default()
     };
-    let (daemon, actor_task) = start_daemon(cfg, make_registry(), backend);
+    let (daemon, actor) = start_daemon(cfg, make_registry(), backend);
 
     load_ok(&daemon, "model-a").await;
     assert!(!daemon.lifecycle_snapshot().gpu_idle);
@@ -771,10 +434,8 @@ async fn two_tier_idle_watchdog_enters_idle_then_auto_unloads() {
     idle_notified.notified().await;
     assert_eq!(ctrl.idle_calls.load(Ordering::Relaxed), 1);
     let snap = daemon.lifecycle_snapshot();
-    assert_eq!(
-        (snap.state, snap.gpu_idle, snap.keep_alive_remaining_s),
-        (DaemonStateKind::Ready, true, Some(20))
-    );
+    assert_eq!(snap.state, DaemonStateKind::Ready);
+    assert!(snap.gpu_idle && snap.keep_alive_remaining_s == Some(20));
 
     tokio::time::advance(Duration::from_secs(21)).await;
     shutdown_entered.notified().await;
@@ -783,23 +444,19 @@ async fn two_tier_idle_watchdog_enters_idle_then_auto_unloads() {
     assert!(!ctrl.last_force.load(Ordering::Acquire) && daemon.active_session().is_none());
 
     daemon.trigger_shutdown();
-    actor_task.await.unwrap();
+    actor.await.unwrap();
 }
 
 #[tokio::test]
 async fn control_plane_uds_routes_status_models_load_unload_and_reload() {
     let dir = tempfile::tempdir().unwrap();
-    let sock_path = dir.path().join("daemon.sock");
-    let tok = make_test_tokenizer();
+    let sock = dir.path().join("daemon.sock");
+    let tok = qwen_tokenizer();
     let (_exit_tx, exit_rx) = oneshot::channel();
-    let backend = ScriptedBackend::new(
-        Arc::clone(&tok),
-        vec![SpawnPlan::ok(
-            46001,
-            MockEngine::fast(Arc::clone(&tok), "model-a", "hi"),
-            MockControl::new(),
-            exit_rx,
-        )],
+    let eng = StubEngine::text(Arc::clone(&tok), "model-a", "hi").build();
+    let backend = ScriptedBackend::queued(
+        tok,
+        vec![SpawnPlan::ok(46001, eng, StubControl::new(), exit_rx)],
     );
 
     let mut updated_reg = make_registry();
@@ -811,34 +468,29 @@ async fn control_plane_uds_routes_status_models_load_unload_and_reload() {
         },
         updated_reg,
     );
-    let (daemon, actor_task) =
+    let (daemon, actor) =
         DaemonState::start(DaemonConfig::default(), make_registry(), backend, loader);
-    let uds_listener = bind_control_uds(&sock_path).unwrap();
-    let (srv_sock, srv_state) = (sock_path.clone(), Arc::clone(&daemon));
-    let uds_task = tokio::spawn(async move {
-        serve_control_uds_listener(uds_listener, &srv_sock, srv_state).await
-    });
+    let uds_task = spawn_uds(&sock, &daemon);
 
-    let status = uds_status(&sock_path).await;
+    let status = uds_status(&sock).await;
     assert_eq!(
         (status.lifecycle.state, status.generation),
         (DaemonStateKind::Unloaded, 0)
     );
 
-    let (st, body) = http_uds(&sock_path, "GET", "/v1/daemon/models", None).await;
-    assert_eq!(st, 200);
-    let models: DaemonModelsResponse = serde_json::from_str(&body).unwrap();
+    let models: DaemonModelsResponse = uds_json(&sock, "GET", "/v1/daemon/models", None).await;
     assert!(models.models.len() == 2 && models.active_model.is_none());
 
-    let (st, body) = http_uds(
-        &sock_path,
+    let r = http_uds(
+        &sock,
         "POST",
         "/v1/daemon/load",
         Some(r#"{"model_id":"model-a"}"#),
     )
     .await;
-    assert_eq!(st, 200);
-    let stages: Vec<String> = body
+    assert_eq!(r.status, 200);
+    let stages: Vec<String> = r
+        .body
         .lines()
         .map(|l| {
             serde_json::from_str::<LifecycleProgressEvent>(l)
@@ -848,111 +500,41 @@ async fn control_plane_uds_routes_status_models_load_unload_and_reload() {
         .collect();
     assert_eq!(stages, vec!["spawning", "loading", "ready"]);
 
-    let (st, body) = http_uds(&sock_path, "POST", "/v1/daemon/unload", Some("{}")).await;
-    assert_eq!(st, 200);
-    let unload: UnloadResponse = serde_json::from_str(&body).unwrap();
+    let unload: UnloadResponse = uds_json(&sock, "POST", "/v1/daemon/unload", Some("{}")).await;
     assert_eq!(
         (unload.status.as_str(), unload.lifecycle.state),
         ("unloaded", DaemonStateKind::Unloaded)
     );
 
-    let (st, body) = http_uds(&sock_path, "POST", "/v1/daemon/reload-config", None).await;
-    assert_eq!(st, 200);
-    let reload: ReloadConfigResponse = serde_json::from_str(&body).unwrap();
-    assert_eq!(
-        (
-            reload.status.as_str(),
-            reload.models_count,
-            reload.daemon.port
-        ),
-        ("reloaded", 3, 9091)
-    );
+    let reload: ReloadConfigResponse =
+        uds_json(&sock, "POST", "/v1/daemon/reload-config", None).await;
+    assert_eq!(reload.status, "reloaded");
+    assert_eq!((reload.models_count, reload.daemon.port), (3, 9091));
 
     daemon.trigger_shutdown();
-    actor_task.await.unwrap();
+    actor.await.unwrap();
     uds_task.await.unwrap().unwrap();
-    assert!(!sock_path.exists());
-}
-
-struct SpecAwareBackend {
-    tok: Arc<BpeTokenizer>,
-    spawns: Mutex<Vec<(String, Option<bool>)>>,
-    exit_txs: Mutex<Vec<oneshot::Sender<RunnerExit>>>,
-}
-
-struct SpecMockEngine {
-    model_name: String,
-    dflash2_enabled: bool,
-}
-
-#[async_trait]
-impl InferenceEngine for SpecMockEngine {
-    fn runtime_info(&self) -> ModelRuntimeInfo {
-        ModelRuntimeInfo {
-            model_name: self.model_name.clone(),
-            max_ctx: 4096,
-            dflash2_enabled: self.dflash2_enabled,
-            ..Default::default()
-        }
-    }
-    async fn generate(
-        &self,
-        _req: GenerateRequest,
-        _tx: mpsc::Sender<TokenBatch>,
-        _cancel: CancellationToken,
-    ) -> Result<GenMetrics, InferenceError> {
-        Ok(GenMetrics::default())
-    }
-}
-
-#[async_trait]
-impl RunnerBackend for SpecAwareBackend {
-    async fn spawn_runner(
-        &self,
-        req: RunnerSpawnRequest,
-        progress_tx: mpsc::Sender<LifecycleProgressEvent>,
-    ) -> Result<SpawnedRunner, InferenceError> {
-        self.spawns
-            .lock()
-            .unwrap()
-            .push((req.model_id.clone(), req.spec.spec_enabled));
-        let has_draft =
-            xedeek_hf::has_available_draft(&req.spec.model, req.spec.draft_model.as_deref());
-        let engine = Arc::new(SpecMockEngine {
-            model_name: req.model_id.clone(),
-            dflash2_enabled: req.spec.spec_enabled.unwrap_or(has_draft),
-        });
-        let (exit_tx, exit_rx) = oneshot::channel();
-        self.exit_txs.lock().unwrap().push(exit_tx);
-        let pid = Some(7000 + req.generation as u32);
-        let _ = progress_tx
-            .send(LifecycleProgressEvent::loading(
-                req.model_id,
-                "loading weights",
-                pid,
-            ))
-            .await;
-        Ok(SpawnedRunner {
-            runner_pid: pid,
-            runtime_info: engine.runtime_info(),
-            engine,
-            tokenizer: Arc::clone(&self.tok),
-            session_cfg: SessionConfig::default(),
-            load_ms: 5.0,
-            exit_rx,
-            control: MockControl::new(),
-        })
-    }
+    assert!(!sock.exists());
 }
 
 #[tokio::test]
 async fn spec_enabled_toggle_propagates_to_runner_and_status() {
     let tmp = tempfile::tempdir().unwrap();
-    let sock_path = tmp.path().join("daemon-spec.sock");
-    let backend = Arc::new(SpecAwareBackend {
-        tok: make_test_tokenizer(),
-        spawns: Mutex::new(Vec::new()),
-        exit_txs: Mutex::new(Vec::new()),
+    let sock = tmp.path().join("daemon-spec.sock");
+    let backend = ScriptedBackend::dynamic(qwen_tokenizer(), SessionConfig::default(), |req| {
+        let has_draft =
+            xedeek_hf::has_available_draft(&req.spec.model, req.spec.draft_model.as_deref());
+        let dflash = req.spec.spec_enabled.unwrap_or(has_draft);
+        let (tx, rx) = oneshot::channel();
+        let eng = StubEngine::empty(&req.model_id)
+            .with(|e| e.info.dflash2_enabled = dflash)
+            .build();
+        SpawnPlan::ok(
+            7000 + req.generation as u32,
+            eng,
+            StubControl::with(None, Some(tx)),
+            rx,
+        )
     });
 
     let mut reg = ModelRegistry::new();
@@ -965,69 +547,63 @@ async fn spec_enabled_toggle_propagates_to_runner_and_status() {
     reg.insert("model-spec-disabled", spec_disabled).unwrap();
     reg.insert("model-no-draft", ModelSpec::new("b")).unwrap();
 
-    let (daemon, actor_task) = start_daemon(
-        DaemonConfig::default(),
-        reg,
-        Arc::clone(&backend) as Arc<dyn RunnerBackend>,
-    );
-    let uds_listener = bind_control_uds(&sock_path).unwrap();
-    let (srv_sock, srv_state) = (sock_path.clone(), Arc::clone(&daemon));
-    let uds_task = tokio::spawn(async move {
-        serve_control_uds_listener(uds_listener, &srv_sock, srv_state).await
-    });
+    let dyn_be: Arc<dyn RunnerBackend> = Arc::clone(&backend) as _;
+    let (daemon, actor) = start_daemon(DaemonConfig::default(), reg, dyn_be);
+    let uds_task = spawn_uds(&sock, &daemon);
 
-    assert!(!uds_status(&sock_path).await.spec_enabled);
+    assert!(!uds_status(&sock).await.spec_enabled);
 
-    let s = uds_load_ready(&sock_path, r#"{"model_id":"model-with-draft"}"#).await;
+    let s = uds_load_ready(&sock, r#"{"model_id":"model-with-draft"}"#).await;
     assert_eq!((s.spec_enabled, s.generation), (true, 1));
     let s = uds_load_ready(
-        &sock_path,
+        &sock,
         r#"{"model_id":"model-with-draft","spec_enabled":true}"#,
     )
     .await;
     assert_eq!((s.spec_enabled, s.generation), (true, 1));
     let s = uds_load_ready(
-        &sock_path,
+        &sock,
         r#"{"model_id":"model-with-draft","spec_enabled":false}"#,
     )
     .await;
     assert_eq!((s.spec_enabled, s.generation), (false, 2));
     let s = uds_load_ready(
-        &sock_path,
+        &sock,
         r#"{"model_id":"model-with-draft","spec_enabled":true}"#,
     )
     .await;
     assert_eq!((s.spec_enabled, s.generation), (true, 3));
 
-    let (st, body) = http_uds(
-        &sock_path,
-        "POST",
-        "/v1/daemon/load",
-        Some(r#"{"model_id":"model-no-draft","spec_enabled":true}"#),
-    )
-    .await;
-    assert!(st == 200 && body.contains(r#""stage":"error""#) && body.contains("draft_model"));
-    let s = uds_status(&sock_path).await;
-    assert_eq!(
-        (
-            s.lifecycle.active_model.as_deref(),
-            s.spec_enabled,
-            s.generation
-        ),
-        (Some("model-with-draft"), true, 3)
+    let err_load = r#"{"model_id":"model-no-draft","spec_enabled":true}"#;
+    let r = http_uds(&sock, "POST", "/v1/daemon/load", Some(err_load)).await;
+    assert!(
+        r.status == 200 && r.body.contains(r#""stage":"error""#) && r.body.contains("draft_model")
     );
+    let s = uds_status(&sock).await;
+    assert_eq!(
+        s.lifecycle.active_model.as_deref(),
+        Some("model-with-draft")
+    );
+    assert_eq!((s.spec_enabled, s.generation), (true, 3));
 
-    let s = uds_load_ready(&sock_path, r#"{"model_id":"model-spec-disabled"}"#).await;
+    let s = uds_load_ready(&sock, r#"{"model_id":"model-spec-disabled"}"#).await;
     assert_eq!((s.spec_enabled, s.generation), (false, 4));
     let s = uds_load_ready(
-        &sock_path,
+        &sock,
         r#"{"model_id":"model-spec-disabled","spec_enabled":true}"#,
     )
     .await;
     assert_eq!((s.spec_enabled, s.generation), (true, 5));
 
+    let recorded: Vec<_> = backend
+        .spawns
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| (r.model_id.clone(), r.spec.spec_enabled))
+        .collect();
     assert_eq!(
-        *backend.spawns.lock().unwrap(),
+        recorded,
         vec![
             ("model-with-draft".to_owned(), None),
             ("model-with-draft".to_owned(), Some(false)),
@@ -1037,53 +613,31 @@ async fn spec_enabled_toggle_propagates_to_runner_and_status() {
         ]
     );
     daemon.trigger_shutdown();
-    actor_task.await.unwrap();
+    actor.await.unwrap();
     uds_task.await.unwrap().unwrap();
-}
-
-struct RecordingSpecBackend {
-    tok: Arc<BpeTokenizer>,
-    recorded: Mutex<Vec<ModelSpec>>,
-}
-
-#[async_trait]
-impl RunnerBackend for RecordingSpecBackend {
-    async fn spawn_runner(
-        &self,
-        req: RunnerSpawnRequest,
-        _progress_tx: mpsc::Sender<LifecycleProgressEvent>,
-    ) -> Result<SpawnedRunner, InferenceError> {
-        self.recorded.lock().unwrap().push(req.spec);
-        let (_exit_tx, exit_rx) = oneshot::channel();
-        Ok(SpawnedRunner {
-            runner_pid: None,
-            engine: MockEngine::fast(Arc::clone(&self.tok), &req.model_id, "ok"),
-            tokenizer: Arc::clone(&self.tok),
-            runtime_info: ModelRuntimeInfo {
-                model_name: req.model_id,
-                ..Default::default()
-            },
-            session_cfg: SessionConfig::default(),
-            load_ms: 1.0,
-            exit_rx,
-            control: MockControl::new(),
-        })
-    }
 }
 
 #[tokio::test]
 async fn lifecycle_resolves_relative_model_paths_against_xdg_and_daemon_models_dir() {
     let tmp = tempfile::tempdir().unwrap();
-    let xdg = xedeek_core::XdgPaths {
+    let xdg = XdgPaths {
         config_dir: tmp.path().join("config"),
         data_dir: tmp.path().join("data"),
         state_dir: tmp.path().join("state"),
         cache_dir: tmp.path().join("cache"),
         runtime_dir: tmp.path().join("run"),
     };
-    let backend = Arc::new(RecordingSpecBackend {
-        tok: make_test_tokenizer(),
-        recorded: Mutex::new(Vec::new()),
+    let tok = qwen_tokenizer();
+    let tok_cb = Arc::clone(&tok);
+    let backend = ScriptedBackend::dynamic(tok, SessionConfig::default(), move |req| {
+        let (tx, rx) = oneshot::channel();
+        SpawnPlan::Succeed {
+            pid: None,
+            engine: StubEngine::text(Arc::clone(&tok_cb), &req.model_id, "ok").build(),
+            control: StubControl::with(None, Some(tx)),
+            exit_rx: rx,
+            gate: None,
+        }
     });
 
     let mut reg = ModelRegistry::new();
@@ -1093,34 +647,34 @@ async fn lifecycle_resolves_relative_model_paths_against_xdg_and_daemon_models_d
     reg.insert("abs-model", ModelSpec::new("/opt/fixed/qwen4"))
         .unwrap();
 
-    let loader = static_config_loader(
-        DaemonConfig {
-            models_dir: tmp.path().join("custom-models"),
-            ..DaemonConfig::default()
-        },
-        reg.clone(),
-    );
-    let (daemon, actor_task) = DaemonState::start_with_xdg(
-        DaemonConfig::default(),
-        reg,
-        xdg.clone(),
-        Arc::clone(&backend) as Arc<dyn RunnerBackend>,
-        loader,
-    );
+    let custom_cfg = DaemonConfig {
+        models_dir: tmp.path().join("custom-models"),
+        ..DaemonConfig::default()
+    };
+    let loader = static_config_loader(custom_cfg, reg.clone());
+    let dyn_be: Arc<dyn RunnerBackend> = Arc::clone(&backend) as _;
+    let (daemon, actor) =
+        DaemonState::start_with_xdg(DaemonConfig::default(), reg, xdg.clone(), dyn_be, loader);
 
     load_ok(&daemon, "rel-model").await;
     daemon.lifecycle().reload_config().await.unwrap();
     load_ok(&daemon, "abs-model").await;
     load_ok(&daemon, "rel-model").await;
 
-    let specs = backend.recorded.lock().unwrap().clone();
+    let specs: Vec<_> = backend
+        .spawns
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.spec.clone())
+        .collect();
     assert_eq!(specs.len(), 3);
     assert_eq!(specs[0].model, xdg.models_dir().join("qwen4"));
     assert_eq!(
         specs[0].tokenizer,
         Some(xdg.models_dir().join("qwen4/tokenizer.json"))
     );
-    assert_eq!(specs[1].model, std::path::PathBuf::from("/opt/fixed/qwen4"));
+    assert_eq!(specs[1].model, PathBuf::from("/opt/fixed/qwen4"));
     assert_eq!(specs[2].model, tmp.path().join("custom-models/qwen4"));
     assert_eq!(
         specs[2].tokenizer,
@@ -1128,5 +682,5 @@ async fn lifecycle_resolves_relative_model_paths_against_xdg_and_daemon_models_d
     );
 
     daemon.trigger_shutdown();
-    actor_task.await.unwrap();
+    actor.await.unwrap();
 }

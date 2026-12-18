@@ -1,10 +1,8 @@
-//! Shared request completion parameters, drop-cancellation guard, logging,
-//! and JSONL session-forensics emission helpers.
+//! Shared prepared request metadata, completion outcome helpers, and JSONL session-forensics emission.
 
 use std::time::Instant;
 
 use serde_json::{json, Value};
-use tokio_util::sync::CancellationToken;
 use xedeek_hf::tokenizer::ChatTemplateStyle;
 use xedeek_runtime::telemetry::{
     cache_tier_name, format_telemetry_diag, round_metric, timestamp_iso8601_utc,
@@ -13,46 +11,19 @@ use xedeek_runtime::telemetry::{
 
 use crate::engine_trait::GenMetrics;
 use crate::openai::RequestForensics;
-use crate::timings::make_usage_json;
-
-/// Cancels an engine request's [`CancellationToken`] on drop unless marked complete.
-pub(crate) struct CancelOnDrop {
-    cancel: CancellationToken,
-    completed: bool,
-}
-
-impl CancelOnDrop {
-    pub(crate) fn new(cancel: CancellationToken) -> Self {
-        Self {
-            cancel,
-            completed: false,
-        }
-    }
-
-    pub(crate) fn disarm(&mut self) {
-        self.completed = true;
-    }
-}
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        if !self.completed {
-            self.cancel.cancel();
-        }
-    }
-}
+use crate::timings::{effective_submit_gap_ms, make_usage_json};
 
 /// Wire format for OpenAI completion responses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResponseFormat {
-    /// `/v1/chat/completions` (`chat.completion` / `chat.completion.chunk`, dialect-aware think + tool parsing).
+    /// `/v1/chat/completions` (`chat.completion` / `chat.completion.chunk`).
     Chat(ChatTemplateStyle),
-    /// `/v1/completions` (`text_completion`, raw decoded text without chat/think/tool wrapping).
+    /// `/v1/completions` (`text_completion`, raw decoded text).
     TextCompletion,
 }
 
-/// Shared execution parameters passed to both streaming and non-streaming completion handlers.
-pub(crate) struct ChatCompletionParams {
+/// Prepared request metadata shared across dispatch, streaming, non-streaming, and forensics.
+pub(crate) struct PreparedRequest {
     pub(crate) format: ResponseFormat,
     pub(crate) cmpl_id: String,
     pub(crate) client_ip: String,
@@ -87,41 +58,107 @@ pub(crate) struct CompletionOutcome<'a> {
     pub(crate) gen: &'a GenMetrics,
 }
 
+impl<'a> CompletionOutcome<'a> {
+    pub(crate) fn aborted(
+        finish_reason: &'a str,
+        queue_wait_ms: f64,
+        ttft_ms: f64,
+        tpot_ms: f64,
+        wall_s: f64,
+        gen: &'a GenMetrics,
+        empty_tc: &'a Value,
+    ) -> Self {
+        Self {
+            stream: false,
+            finish_reason,
+            queue_wait_ms,
+            ttft_ms,
+            decode_ms: gen.decode_ms,
+            tpot_ms,
+            wall_s,
+            content: "",
+            reasoning: "",
+            tool_calls: empty_tc,
+            gen,
+        }
+    }
+}
+
 pub(crate) fn log_and_record_completion(
     metrics: &ServerMetrics,
     session_logger: &SessionLogger,
     model_name: &str,
-    params: &ChatCompletionParams,
+    req: &PreparedRequest,
     outcome: &CompletionOutcome<'_>,
-    rec: CompletedRequestRecord,
 ) {
-    let diag = format_telemetry_diag(&rec);
-    let submit_gap_ms = rec.submit_gap_ms;
-    metrics.end_request_with_id(&params.cmpl_id, rec);
-
-    let client = if params.client_ip.is_empty() {
+    let g = outcome.gen;
+    let client = if req.client_ip.is_empty() {
         "-"
     } else {
-        params.client_ip.as_str()
+        req.client_ip.as_str()
     };
-    let gen = outcome.gen;
+    let submit_gap_ms = effective_submit_gap_ms(outcome.decode_ms, g);
+    let rec = CompletedRequestRecord {
+        timestamp: timestamp_iso8601_utc(),
+        client: client.to_owned(),
+        stream: outcome.stream,
+        prompt_tokens: req.prompt_len,
+        cached_tokens: g.cached_tokens,
+        gen_tokens: g.generated.len(),
+        ttft_ms: outcome.ttft_ms,
+        decode_tok_s: g.tok_s,
+        accept_rate: g.accept_rate,
+        vram_hit_rate: g.vram_hit_rate,
+        temperature: req.temperature,
+        finish_reason: outcome.finish_reason.to_owned(),
+        wall_s: outcome.wall_s,
+        queue_wait_ms: outcome.queue_wait_ms,
+        prefill_ms: g.prefill_ms,
+        decode_ms: outcome.decode_ms,
+        tpot_ms: outcome.tpot_ms,
+        spec_proposed_tokens: g.spec_proposed_tokens,
+        spec_accepted_tokens: g.spec_accepted_tokens,
+        spec_verify_rounds: g.verify_rounds as u64,
+        prefill_promotions: g.prefill_promotions,
+        decode_promotions: g.decode_promotions,
+        avg_k: g.avg_k,
+        tokens_per_step: g.tokens_per_step,
+        ms_per_step: g.ms_per_step,
+        decode_vram_hit_rate: g.decode_vram_hit_rate,
+        prefill_vram_hit_rate: g.prefill_vram_hit_rate,
+        cache_tier: g.cache_tier,
+        prefix_restore_ms: g.prefix_restore_ms,
+        route_wait_ms: g.route_wait_ms,
+        cpu_cold_ms: g.cpu_cold_ms,
+        host_ram_gb_s: g.host_ram_gb_s,
+        draft_ms: g.draft_ms,
+        lm_head_ms: g.lm_head_ms,
+        commit_ms: g.commit_ms,
+        submit_gap_ms,
+        adaptive_k_rls_slope_ms: g.adaptive_k_rls_slope_ms,
+        l3_prefetch_recall: g.l3_prefetch_recall,
+        k_hist: g.k_hist,
+        hw: g.hw,
+    };
+    let diag = format_telemetry_diag(&rec);
+    metrics.end_request_with_id(&req.cmpl_id, rec);
     tracing::info!(
         client,
-        cmpl_id = params.cmpl_id.as_str(),
+        cmpl_id = req.cmpl_id.as_str(),
         stream = outcome.stream,
-        cached = gen.cached_tokens,
-        prompt_tokens = params.prompt_len,
-        gen = gen.generated.len(),
+        cached = g.cached_tokens,
+        prompt_tokens = req.prompt_len,
+        gen = g.generated.len(),
         ttft_ms = round_metric(outcome.ttft_ms, 1),
-        decode_tok_s = round_metric(gen.tok_s, 1),
-        accept_pct = round_metric(gen.accept_rate * 100.0, 1),
-        temp = round_metric(f64::from(params.temperature), 2),
+        decode_tok_s = round_metric(g.tok_s, 1),
+        accept_pct = round_metric(g.accept_rate * 100.0, 1),
+        temp = round_metric(f64::from(req.temperature), 2),
         finish = outcome.finish_reason,
         wall_s = round_metric(outcome.wall_s, 2),
         qwait_ms = round_metric(outcome.queue_wait_ms, 1),
-        tier = cache_tier_name(gen.cache_tier),
-        splice_hits = params.forensics.splice_hits,
-        assistant_turns = params.forensics.assistant_turns,
+        tier = cache_tier_name(g.cache_tier),
+        splice_hits = req.forensics.splice_hits,
+        assistant_turns = req.forensics.assistant_turns,
         diag,
         "completion"
     );
@@ -129,27 +166,24 @@ pub(crate) fn log_and_record_completion(
     if !session_logger.enabled() {
         return;
     }
-    let f = &params.forensics;
+    let f = &req.forensics;
     let mut cache_debug = json!({
-        "cached_tokens": gen.cached_tokens,
-        "prompt_tokens": params.prompt_len,
-        "best_lcp": f.lcp.best_lcp,
-        "diff_at": f.lcp.first_diff_pos,
+        "cached_tokens": g.cached_tokens, "prompt_tokens": req.prompt_len,
+        "best_lcp": f.lcp.best_lcp, "diff_at": f.lcp.first_diff_pos,
         "sliding_window_dropped_toks": f.lcp.sliding_window_dropped_toks,
-        "splice_hits": f.splice_hits,
-        "checkpoints": f.checkpoints,
+        "splice_hits": f.splice_hits, "checkpoints": f.checkpoints,
         "allow_nvme_spill": f.allow_nvme_spill,
     });
     if let Some(obj) = cache_debug.as_object_mut() {
-        if let Some(key_hash) = f.cache_key_hash {
-            obj.insert("cache_key".into(), json!(format!("{key_hash:08x}")));
+        if let Some(h) = f.cache_key_hash {
+            obj.insert("cache_key".into(), json!(format!("{h:08x}")));
         }
         if !f.allow_nvme_spill {
             obj.insert("retention".into(), json!("mem"));
         }
     }
     let record = SessionRecord {
-        req_id: params.cmpl_id.clone(),
+        req_id: req.cmpl_id.clone(),
         ts: timestamp_iso8601_utc(),
         client_ip: client.to_owned(),
         model: model_name.to_owned(),
@@ -160,26 +194,26 @@ pub(crate) fn log_and_record_completion(
             "reasoning_content": outcome.reasoning,
             "tool_calls": if outcome.tool_calls.is_array() { outcome.tool_calls.clone() } else { json!([]) },
             "finish_reason": outcome.finish_reason,
-            "usage": make_usage_json(params.prompt_len, gen.generated.len(), gen.cached_tokens),
+            "usage": make_usage_json(req.prompt_len, g.generated.len(), g.cached_tokens),
         }),
         cache_debug,
         metrics: json!({
             "queue_wait_ms": round_metric(outcome.queue_wait_ms, 2),
             "ttft_ms": round_metric(outcome.ttft_ms, 2),
-            "prefill_ms": round_metric(gen.prefill_ms, 2),
-            "decode_ms": round_metric(gen.decode_ms, 2),
-            "decode_tok_s": round_metric(gen.tok_s, 2),
-            "accept_rate": round_metric(gen.accept_rate, 4),
-            "vram_hit_rate": if gen.vram_hit_rate >= 0.0 { round_metric(gen.vram_hit_rate, 4) } else { -1.0 },
+            "prefill_ms": round_metric(g.prefill_ms, 2),
+            "decode_ms": round_metric(g.decode_ms, 2),
+            "decode_tok_s": round_metric(g.tok_s, 2),
+            "accept_rate": round_metric(g.accept_rate, 4),
+            "vram_hit_rate": if g.vram_hit_rate >= 0.0 { round_metric(g.vram_hit_rate, 4) } else { -1.0 },
             "wall_s": round_metric(outcome.wall_s, 4),
-            "route_wait_ms": round_metric(gen.route_wait_ms, 2),
-            "cpu_cold_ms": round_metric(gen.cpu_cold_ms, 2),
-            "host_ram_gb_s": round_metric(gen.host_ram_gb_s, 2),
-            "draft_ms": round_metric(gen.draft_ms, 2),
-            "lm_head_ms": round_metric(gen.lm_head_ms, 2),
-            "commit_ms": round_metric(gen.commit_ms, 2),
+            "route_wait_ms": round_metric(g.route_wait_ms, 2),
+            "cpu_cold_ms": round_metric(g.cpu_cold_ms, 2),
+            "host_ram_gb_s": round_metric(g.host_ram_gb_s, 2),
+            "draft_ms": round_metric(g.draft_ms, 2),
+            "lm_head_ms": round_metric(g.lm_head_ms, 2),
+            "commit_ms": round_metric(g.commit_ms, 2),
             "submit_gap_ms": round_metric(submit_gap_ms, 2),
-            "hw": gen.hw.to_json_value(gen.generated.len()),
+            "hw": g.hw.to_json_value(g.generated.len()),
         }),
     };
     let _ = session_logger.log_value(&record);

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 pub use xedeek_hf::PleRamQuant;
 use xedeek_l0::{ComputeSink, KernelCatalog, L0Result};
 
-pub use crate::causal_target::{DevSlice, ZERO_ALLOC};
+pub use crate::causal_target::DevSlice;
 pub use crate::lm_head::{LinearWeight, WeightQuant};
 
 /// Optional explicit override for cold-expert host backing (e.g. parsed from `XEDEEK_COLD_EXPERT_MMAP`).
@@ -39,8 +39,6 @@ pub const PREFILL_CHUNK_M: usize = 512;
 /// Maximum PCIe cold-miss staging slots per prefill wave (`16`).
 pub const MAX_PCIE_MISSES: usize = 16;
 
-/// Unclassified kernel launch tag (default).
-pub const OP_TAG_UNCLASSIFIED: u8 = 0;
 /// Dynamic Hyper-Connections (`dhc4_fused_2k`: split into `dhc_down` vs `dhc_up` by kernel name).
 pub const OP_TAG_DHC: u8 = 1;
 /// Hyper-Connections residual block injection (`hc_block_inject`, `hc_dual_block_inject_with_residual`).

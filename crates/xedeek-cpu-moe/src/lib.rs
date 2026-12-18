@@ -11,7 +11,6 @@
 )]
 #![cfg_attr(not(test), warn(clippy::unwrap_used))]
 
-mod dispatch;
 pub mod doctor_probe;
 pub mod engine;
 pub mod error;
@@ -22,19 +21,12 @@ mod scratch;
 pub mod simd_util;
 pub mod spin_pool;
 pub mod types;
-pub mod w3a16_avx512;
-pub mod w4a16_avx512;
+mod w3a16_avx512;
+mod w4a16_avx512;
 
 pub use doctor_probe::{
-    bench_moe_spec, bench_moe_spec_with_verify, bench_ple_mmap_random_lookup,
-    build_moe_gemv_thread_candidates, build_thread_sweep, candidate_benchmark_isas,
-    detect_cpu_host_info, detect_l3_info, measure_spin_pool_empty_launch_us, percentile_stats,
-    read_cpu_model, run_cpu_doctor_probe, run_host_ram_sweep, run_moe_gemv_thread_sweep,
-    select_faster_isa, select_optimal_moe_gemv_threads, select_optimal_moe_threads,
-    CpuDoctorReport, CpuHostInfo, CpuIsaFlags, CpuOpBenchSample, CpuOpCorrectnessResult, MoeOpKind,
-    MoeOpSpec, PleMmapBenchSample, ThreadScaleSample, COLD_L3_TARGET_BYTES, CPU_DIFF_MAX_ABS_TOL,
-    CPU_DIFF_MIN_COS_SIM, CPU_OP_BENCH_SPECS, DOCTOR_MOE_SPECS, MOE_GEMV_THREAD_KNEE_FRACTION,
-    MOE_THREAD_SWEEP_SPEC, OPTIMAL_THREAD_BW_KNEE_FRACTION,
+    read_cpu_model, run_cpu_doctor_probe, CpuDoctorReport, CpuHostInfo, CpuIsaFlags,
+    CpuOpBenchSample, OpCorrectnessResult, PleMmapBenchSample, ThreadScaleSample,
 };
 pub use engine::CpuMoeEngine;
 pub use error::CpuMoeError;

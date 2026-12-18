@@ -1,6 +1,6 @@
 //! Hybrid GPU-hot + Zen 4 CPU-cold Sparse MoE runner (`Qwen3-30B-A3B` `128E/top8`).
 //!
-//! Reuses [`crate::causal_actor`] (`ManagedCausalEngine`), [`CausalTarget`],
+//! Reuses `crate::causal_actor` (`ManagedCausalEngine`), [`CausalTarget`],
 //! `PagedKvDevice`, `LmHeadDevice`, `AuxCaptureBuf`, `DFlashTargetRef`, and the shared
 //! `HybridMoeExec` engine.
 
@@ -112,8 +112,17 @@ impl CausalTarget for HybridMoeTarget {
         }
     }
 
-    fn load_ms(&self) -> f64 {
-        self.state.load_ms
+    crate::models::causal_target_methods! {
+        load_ms(self => self.state.load_ms);
+        prefill(self, ids, pos, cl, wl => prefill_impl(&mut self.state, ids, pos, cl, wl));
+        decode_one(self, tok, pos, wl => decode_one_impl(&mut self.state, tok, pos, wl));
+        slot0_prefix_forward;
+        clear_prefix_cache(self => self.state.nvme_cache.flush());
+        commit_verify(self, n => commit_verify_impl(&mut self.state, n));
+        max_batch_size(self => self.state.kv.max_slots());
+        can_fit_slot(self, slot, n => self.state.kv.can_fit_tokens_slot(slot, n));
+        prefill_chunk_slot(self, slot, ids, pos, cl, wl => prefill_chunk_slot_impl(&mut self.state, slot, ids, pos, cl, wl));
+        decode_batch_topk64(self, sl, t, p, v, i => forward_batch_decode_impl(&mut self.state, sl, t, p, v, i));
     }
 
     fn enter_idle(&mut self) -> Result<(), EngineError> {
@@ -129,48 +138,6 @@ impl CausalTarget for HybridMoeTarget {
         self.state.last_verify_m = 0;
         self.state.last_verify_pos_start = 0;
         Ok(())
-    }
-
-    fn prefill(
-        &mut self,
-        prompt_ids: &[i32],
-        pos_start: usize,
-        compute_last: bool,
-        want_logits: bool,
-    ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        prefill_impl(
-            &mut self.state,
-            prompt_ids,
-            pos_start,
-            compute_last,
-            want_logits,
-        )
-    }
-
-    fn decode_one(
-        &mut self,
-        token_id: i32,
-        pos: usize,
-        want_logits: bool,
-    ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        decode_one_impl(&mut self.state, token_id, pos, want_logits)
-    }
-
-    fn try_restore_prefix(
-        &mut self,
-        prompt_ids: &[i32],
-        max_restore_tokens: usize,
-        need_logits: bool,
-    ) -> Result<PrefixRestore, EngineError> {
-        self.try_restore_prefix_slot(0, prompt_ids, max_restore_tokens, need_logits)
-    }
-
-    fn save_prefix_checkpoint(&mut self, tokens: &[i32]) -> Result<(), EngineError> {
-        self.save_prefix_checkpoint_slot(0, tokens)
-    }
-
-    fn clear_prefix_cache(&mut self) {
-        self.state.nvme_cache.flush();
     }
 
     fn dflash_target_ref(&mut self) -> Option<DFlashTargetRef<'_>> {
@@ -212,18 +179,6 @@ impl CausalTarget for HybridMoeTarget {
             out_topk_vals,
             out_topk_ids,
         )
-    }
-
-    fn commit_verify(&mut self, n_valid: usize) -> Result<(), EngineError> {
-        commit_verify_impl(&mut self.state, n_valid)
-    }
-
-    fn max_batch_size(&self) -> usize {
-        self.state.kv.max_slots()
-    }
-
-    fn can_fit_slot(&self, slot: usize, total_tokens: usize) -> bool {
-        self.state.kv.can_fit_tokens_slot(slot, total_tokens)
     }
 
     fn reset_slot(&mut self, slot: usize) -> Result<(), EngineError> {
@@ -270,42 +225,6 @@ impl CausalTarget for HybridMoeTarget {
             list,
             slot,
             tokens,
-        )
-    }
-
-    fn prefill_chunk_slot(
-        &mut self,
-        slot: usize,
-        chunk_ids: &[i32],
-        pos_start: usize,
-        compute_last: bool,
-        want_logits: bool,
-    ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        prefill_chunk_slot_impl(
-            &mut self.state,
-            slot,
-            chunk_ids,
-            pos_start,
-            compute_last,
-            want_logits,
-        )
-    }
-
-    fn decode_batch_topk64(
-        &mut self,
-        slots: &[usize],
-        tokens: &[i32],
-        positions: &[usize],
-        out_topk_vals: &mut [f32],
-        out_topk_ids: &mut [i32],
-    ) -> Result<(), EngineError> {
-        forward_batch_decode_impl(
-            &mut self.state,
-            slots,
-            tokens,
-            positions,
-            out_topk_vals,
-            out_topk_ids,
         )
     }
 }

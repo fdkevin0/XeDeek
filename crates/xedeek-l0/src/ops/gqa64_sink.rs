@@ -1,232 +1,135 @@
 //! Head-dim=64 GQA attention with QKV bias, YaRN RoPE, Q8_0 paged/ring KV, SWA, and learned softmax sinks.
 
-use crate::catalog::{ComputeSink, KernelCatalog};
-use crate::ensure_l0_arg;
+use crate::attn_ops::PagedKvBufs;
+use crate::catalog::ComputeSink;
 use crate::error::L0Result;
 use crate::event::Event;
 use crate::hot_kernels::HotKernel;
-use crate::launch_args;
-use crate::unit::KernelUnit;
+use crate::ops_common::{ceil_div, check_gqa_dims, SplitKPolicy};
+use crate::{define_args, define_kernel_facade, ensure_l0_arg, launch_hot};
 
-/// Zero-cost borrowed facade for head-dim=64 GQA+sink attention and FP16 bias/padding helpers.
-#[derive(Clone, Copy)]
-pub struct Gqa64SinkKernels<'a>(&'a KernelCatalog);
-
-impl<'a> Gqa64SinkKernels<'a> {
-    /// Borrow the `Gqa64Sink` kernel facade over `catalog`.
-    #[inline]
-    pub const fn new(catalog: &'a KernelCatalog) -> Self {
-        Self(catalog)
+define_args! {
+    /// Typed arguments for [`Gqa64SinkKernels::qkv_bias_rope_kvwrite_64`].
+    pub struct QkvBiasRopeKvwrite64Args {
+        "Packed QKV input `[m, (n_heads + 2 * n_kv) * 64]` FP16." qkv: u64,
+        "Optional QKV bias vector FP16." qkv_bias: Option<u64>,
+        "RoPE cosine table." rope_cos: u64,
+        "RoPE sine table." rope_sin: u64,
+        "Rotated Q output `[m, n_heads * 64]` FP16." q_out: u64,
+        "Paged/ring KV cache buffers." kv: PagedKvBufs,
+        "Token count (`m > 0`)." m: i32,
+        "Starting token position (`>= 0`)." pos_start: i32,
+        "Query head count." n_heads: i32,
+        "KV head count." n_kv: i32,
+        "SWA ring capacity (`0` = linear paged)." swa_ring_cap: i32,
     }
 
+    /// Typed arguments for [`Gqa64SinkKernels::gqa64_sink_decode`] and [`Gqa64SinkKernels::gqa64_sink_prefill`].
+    pub struct Gqa64SinkArgs {
+        "Rotated Q input `[m, n_heads * 64]` FP16." q_rot: u64,
+        "Paged/ring KV cache buffers." kv: PagedKvBufs,
+        "Optional per-head learned softmax sink logits FP32." sinks: Option<u64>,
+        "Attention output `[m, n_heads * 64]` FP16." out: u64,
+        "Query token count (`1` for decode, `>= 1` for prefill)." m: i32,
+        "Starting token position (`pos` for decode, `pos_start` for prefill)." pos: i32,
+        "Query head count." n_heads: i32,
+        "KV head count." n_kv: i32,
+        "Sliding-window span (`0` = full causal)." swa_window: i32,
+        "SWA ring capacity (`0` = linear paged)." swa_ring_cap: i32,
+    }
+}
+
+define_kernel_facade!(
+    /// Zero-cost borrowed facade for head-dim=64 GQA+sink attention and FP16 padding helpers.
+    Gqa64SinkKernels
+);
+
+impl Gqa64SinkKernels<'_> {
     /// Launch fused QKV bias + full head-dim=64 RoPE + Q8_0 paged/SWA-ring KV cache write.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors flat Level-Zero ESIMD kernel ABI arguments"
-    )]
     pub fn qkv_bias_rope_kvwrite_64<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        qkv: u64,
-        qkv_bias: Option<u64>,
-        rope_cos: u64,
-        rope_sin: u64,
-        q_out: u64,
-        k_pages: u64,
-        k_scales: u64,
-        v_pages: u64,
-        v_scales: u64,
-        page_table: u64,
-        m: i32,
-        pos_start: i32,
-        n_heads: i32,
-        n_kv: i32,
-        swa_ring_cap: i32,
+        p: &QkvBiasRopeKvwrite64Args,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
+        check_gqa_dims("qkv_bias_rope_kvwrite_64", p.m, p.n_heads, p.n_kv)?;
         ensure_l0_arg!(
-            m > 0 && pos_start >= 0 && n_heads > 0 && n_kv > 0 && (n_heads % n_kv) == 0,
-            "qkv_bias_rope_kvwrite_64 invalid dims: m={m}, pos_start={pos_start}, n_heads={n_heads}, n_kv={n_kv}"
+            p.pos_start >= 0,
+            "qkv_bias_rope_kvwrite_64 invalid pos_start={}",
+            p.pos_start
         );
-        let kernel = self.0.hot_or_find_esimd(
-            Some(HotKernel::QkvBiasRopeKvwrite64),
-            KernelUnit::Gqa64Sink,
-            || "launch_qkv_bias_rope_kvwrite_64E".to_owned(),
-        )?;
-        let (q_dim, total_heads) = (n_heads * 64, n_heads + 2 * n_kv);
-        let args = launch_args![
-            i32: total_heads, i32: pos_start, i32: q_dim + 2 * n_kv * 64, ptr: qkv, opt: qkv_bias,
-            i32: n_heads, ptr: rope_cos, ptr: rope_sin, ptr: q_out, i32: q_dim, i32: swa_ring_cap,
-            ptr: page_table, i32: n_kv, ptr: k_pages, ptr: k_scales, ptr: v_pages, ptr: v_scales,
-        ];
-        sink.launch_2d(
-            kernel,
-            (16, 1),
-            (((total_heads + 15) / 16) as u32, m as u32),
-            &args,
-            signal,
-            wait,
+        let (q_dim, total_heads) = (p.n_heads * 64, p.n_heads + 2 * p.n_kv);
+        launch_hot!(
+            self.0, sink, HotKernel::QkvBiasRopeKvwrite64,
+            2d((16, 1), (ceil_div(total_heads, 16) as u32, p.m as u32)),
+            [
+                i32: total_heads, i32: p.pos_start, i32: q_dim + 2 * p.n_kv * 64, ptr: p.qkv,
+                opt: p.qkv_bias, i32: p.n_heads, ptr: p.rope_cos, ptr: p.rope_sin, ptr: p.q_out,
+                i32: q_dim, i32: p.swa_ring_cap, ptr: p.kv.page_table, i32: p.n_kv,
+                ptr: p.kv.k_pages, ptr: p.kv.k_scales, ptr: p.kv.v_pages, ptr: p.kv.v_scales,
+            ],
+            signal, wait
         )
     }
 
     /// Launch single-token (`M = 1`) head-dim=64 GQA decode with SWA and learned softmax sink.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors flat Level-Zero ESIMD kernel ABI arguments"
-    )]
     pub fn gqa64_sink_decode<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        q_rot: u64,
-        k_pages: u64,
-        k_scales: u64,
-        v_pages: u64,
-        v_scales: u64,
-        page_table: u64,
-        sinks: Option<u64>,
-        out: u64,
-        pos: i32,
-        n_heads: i32,
-        n_kv: i32,
-        swa_window: i32,
-        swa_ring_cap: i32,
+        p: &Gqa64SinkArgs,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        ensure_l0_arg!(
-            pos >= 0 && n_heads > 0 && n_kv > 0 && (n_heads % n_kv) == 0,
-            "gqa64_sink_decode invalid dims: pos={pos}, n_heads={n_heads}, n_kv={n_kv}"
-        );
-        let kv_len = pos + 1;
-        let kv_start = if swa_window > 0 && kv_len > swa_window {
-            kv_len - swa_window
+        check_gqa_dims("gqa64_sink_decode", 1, p.n_heads, p.n_kv)?;
+        ensure_l0_arg!(p.pos >= 0, "gqa64_sink_decode invalid pos={}", p.pos);
+        let kv_len = p.pos + 1;
+        let kv_start = if p.swa_window > 0 && kv_len > p.swa_window {
+            kv_len - p.swa_window
         } else {
             0
         };
         let win_len = kv_len - kv_start;
-        let sk = if win_len >= 1024 {
-            16
-        } else if win_len >= 256 {
-            8
-        } else if win_len >= 64 {
-            4
-        } else {
-            1
-        };
-        let hot = HotKernel::inkling_sk_idx(sk).map(|sk_idx| HotKernel::Gqa64SinkDecode { sk_idx });
-        let kernel = self.0.hot_or_find_esimd(hot, KernelUnit::Gqa64Sink, || {
-            format!("launch_gqa64_sink_decode_implILi{sk}EE")
-        })?;
-        let args = launch_args![
-            i32: n_heads / n_kv, ptr: q_rot, i32: win_len, i32: kv_start, i32: kv_len,
-            ptr: k_pages, ptr: k_scales, ptr: v_pages, ptr: v_scales, ptr: page_table,
-            i32: n_kv, i32: swa_ring_cap, opt: sinks, ptr: out,
-        ];
-        sink.launch_2d(
-            kernel,
-            (sk as u32, 1),
-            (1, n_heads as u32),
-            &args,
-            signal,
-            wait,
+        let sk = SplitKPolicy::attn_window_sk(win_len);
+        let sk_idx = HotKernel::inkling_sk_idx(sk).unwrap_or(0);
+        launch_hot!(
+            self.0, sink, HotKernel::Gqa64SinkDecode { sk_idx },
+            2d((sk as u32, 1), (1, p.n_heads as u32)),
+            [
+                i32: p.n_heads / p.n_kv, ptr: p.q_rot, i32: win_len, i32: kv_start, i32: kv_len,
+                ptr: p.kv.k_pages, ptr: p.kv.k_scales, ptr: p.kv.v_pages, ptr: p.kv.v_scales,
+                ptr: p.kv.page_table, i32: p.n_kv, i32: p.swa_ring_cap, opt: p.sinks, ptr: p.out,
+            ],
+            signal, wait
         )
     }
 
     /// Launch causal multi-token (`M >= 1`) head-dim=64 GQA prefill with SWA and learned sink.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors flat Level-Zero ESIMD kernel ABI arguments"
-    )]
     pub fn gqa64_sink_prefill<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        q_rot: u64,
-        k_pages: u64,
-        k_scales: u64,
-        v_pages: u64,
-        v_scales: u64,
-        page_table: u64,
-        sinks: Option<u64>,
-        out: u64,
-        m: i32,
-        pos_start: i32,
-        n_heads: i32,
-        n_kv: i32,
-        swa_window: i32,
-        swa_ring_cap: i32,
+        p: &Gqa64SinkArgs,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        ensure_l0_arg!(
-            m > 0 && pos_start >= 0 && n_heads > 0 && n_kv > 0 && (n_heads % n_kv) == 0,
-            "gqa64_sink_prefill invalid dims: m={m}, pos_start={pos_start}, n_heads={n_heads}, n_kv={n_kv}"
-        );
-        let kernel = self.0.hot_or_find_esimd(
-            Some(HotKernel::Gqa64SinkPrefill),
-            KernelUnit::Gqa64Sink,
-            || "launch_gqa64_sink_prefillE".to_owned(),
-        )?;
-        let q_wg_tiles = (m + 63) / 64;
-        let args = launch_args![
-            i32: q_wg_tiles, i32: n_heads / n_kv, i32: m, i32: pos_start, i32: swa_window,
-            ptr: q_rot, i32: n_heads * 64, i32: swa_ring_cap, ptr: page_table, i32: n_kv,
-            ptr: k_pages, ptr: k_scales, ptr: v_pages, ptr: v_scales, opt: sinks, ptr: out,
-        ];
-        sink.launch_1d(
-            kernel,
-            16,
-            (n_heads * q_wg_tiles) as u32,
-            &args,
-            signal,
-            wait,
-        )
-    }
-
-    /// Launch fused FP16 bias + residual add: `out[m, h] = y[m, h] + bias[h] + residual[m, h]`.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors flat Level-Zero ESIMD kernel ABI arguments"
-    )]
-    pub fn add_bias_residual_f16<S: ComputeSink + ?Sized>(
-        &self,
-        sink: &mut S,
-        y: u64,
-        bias: Option<u64>,
-        residual: Option<u64>,
-        out: u64,
-        m: i32,
-        hidden: i32,
-        signal: Option<&Event>,
-        wait: &[&Event],
-    ) -> L0Result<()> {
-        ensure_l0_arg!(
-            m > 0 && hidden > 0 && (hidden % 32) == 0,
-            "add_bias_residual_f16 invalid dims: m={m}, hidden={hidden}"
-        );
-        let kernel = self.0.hot_or_find_esimd(
-            Some(HotKernel::AddBiasResidualF16),
-            KernelUnit::Gqa64Sink,
-            || "launch_add_bias_residual_f16E".to_owned(),
-        )?;
-        let num_chunks = hidden / 32;
-        let args =
-            launch_args![i32: num_chunks, i32: hidden, ptr: y, opt: bias, opt: residual, ptr: out];
-        sink.launch_2d(
-            kernel,
-            (16, 1),
-            (((num_chunks + 15) / 16) as u32, m as u32),
-            &args,
-            signal,
-            wait,
+        check_gqa_dims("gqa64_sink_prefill", p.m, p.n_heads, p.n_kv)?;
+        ensure_l0_arg!(p.pos >= 0, "gqa64_sink_prefill invalid pos={}", p.pos);
+        let q_wg_tiles = ceil_div(p.m, 64);
+        launch_hot!(
+            self.0, sink, HotKernel::Gqa64SinkPrefill,
+            1d(16, (p.n_heads * q_wg_tiles) as u32),
+            [
+                i32: q_wg_tiles, i32: p.n_heads / p.n_kv, i32: p.m, i32: p.pos, i32: p.swa_window,
+                ptr: p.q_rot, i32: p.n_heads * 64, i32: p.swa_ring_cap, ptr: p.kv.page_table,
+                i32: p.n_kv, ptr: p.kv.k_pages, ptr: p.kv.k_scales, ptr: p.kv.v_pages,
+                ptr: p.kv.v_scales, opt: p.sinks, ptr: p.out,
+            ],
+            signal, wait
         )
     }
 
     /// Zero-pad FP16 matrix rows from `[m, src_cols]` to `[m, dst_cols]` (multiples of 32).
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors flat Level-Zero ESIMD kernel ABI arguments"
-    )]
+    #[expect(clippy::too_many_arguments, reason = "compact 5-param padding kernel")]
     pub fn zero_pad_rows_f16<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
@@ -246,20 +149,12 @@ impl<'a> Gqa64SinkKernels<'a> {
                 && (dst_cols % 32) == 0,
             "zero_pad_rows_f16 invalid dims: m={m}, src_cols={src_cols}, dst_cols={dst_cols}"
         );
-        let kernel = self.0.hot_or_find_esimd(
-            Some(HotKernel::ZeroPadRowsF16),
-            KernelUnit::Gqa64Sink,
-            || "launch_zero_pad_rows_f16E".to_owned(),
-        )?;
         let num_chunks = dst_cols / 32;
-        let args = launch_args![i32: num_chunks, i32: src_cols, ptr: src, ptr: dst, i32: dst_cols];
-        sink.launch_2d(
-            kernel,
-            (16, 1),
-            (((num_chunks + 15) / 16) as u32, m as u32),
-            &args,
-            signal,
-            wait,
+        launch_hot!(
+            self.0, sink, HotKernel::ZeroPadRowsF16,
+            2d((16, 1), (ceil_div(num_chunks, 16) as u32, m as u32)),
+            [i32: num_chunks, i32: src_cols, ptr: src, ptr: dst, i32: dst_cols],
+            signal, wait
         )
     }
 }

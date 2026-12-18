@@ -4,13 +4,144 @@ use std::io::Cursor;
 use std::path::Path;
 use std::time::Instant;
 
-use crate::SafetensorsLoader;
-use faer::linalg::matmul::matmul;
-use faer::{Accum, MatMut, MatRef, Par};
-use half::f16;
+use crate::{f32_slice_to_f16_bits, SafetensorsLoader};
 use image::imageops::{self, FilterType};
 use image::{ImageReader, Limits};
 use rayon::prelude::*;
+
+#[derive(Clone, Copy)]
+enum MatmulAccum {
+    Replace,
+    Add,
+}
+
+#[inline]
+fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = [0.0_f32; 8];
+    let (a_chunks, a_rem) = a.as_chunks::<8>();
+    let (b_chunks, b_rem) = b.as_chunks::<8>();
+    for (ac, bc) in a_chunks.iter().zip(b_chunks) {
+        for i in 0..8 {
+            acc[i] = ac[i].mul_add(bc[i], acc[i]);
+        }
+    }
+    let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
+    for (&x, &y) in a_rem.iter().zip(b_rem) {
+        sum = x.mul_add(y, sum);
+    }
+    sum
+}
+
+#[inline]
+fn sgemm_nt_4x4(
+    a0: &[f32],
+    a1: &[f32],
+    a2: &[f32],
+    a3: &[f32],
+    b0: &[f32],
+    b1: &[f32],
+    b2: &[f32],
+    b3: &[f32],
+) -> [[f32; 4]; 4] {
+    let k = a0.len();
+    let (a0, a1, a2, a3) = (&a0[..k], &a1[..k], &a2[..k], &a3[..k]);
+    let (b0, b1, b2, b3) = (&b0[..k], &b1[..k], &b2[..k], &b3[..k]);
+    let mut c = [[0.0_f32; 4]; 4];
+    for p in 0..k {
+        let va = [a0[p], a1[p], a2[p], a3[p]];
+        let vb = [b0[p], b1[p], b2[p], b3[p]];
+        for r in 0..4 {
+            for col in 0..4 {
+                c[r][col] = va[r].mul_add(vb[col], c[r][col]);
+            }
+        }
+    }
+    c
+}
+
+/// Computes a row-block of `out = [out +] scale * (a @ b_t^T) [+ bias]`.
+/// `a` is `[rows, k]` row-major, `b_t` is `[n, k]` row-major, `out` is `[rows, n]` row-major.
+fn sgemm_nt_block(
+    a: &[f32],
+    b_t: &[f32],
+    k: usize,
+    n: usize,
+    scale: f32,
+    bias: Option<&[f32]>,
+    accum: MatmulAccum,
+    out: &mut [f32],
+) {
+    let rows = out.len() / n;
+    let mut r = 0;
+    while r + 4 <= rows {
+        let a0 = &a[r * k..(r + 1) * k];
+        let a1 = &a[(r + 1) * k..(r + 2) * k];
+        let a2 = &a[(r + 2) * k..(r + 3) * k];
+        let a3 = &a[(r + 3) * k..(r + 4) * k];
+        let mut j = 0;
+        while j + 4 <= n {
+            let tile = sgemm_nt_4x4(
+                a0,
+                a1,
+                a2,
+                a3,
+                &b_t[j * k..(j + 1) * k],
+                &b_t[(j + 1) * k..(j + 2) * k],
+                &b_t[(j + 2) * k..(j + 3) * k],
+                &b_t[(j + 3) * k..(j + 4) * k],
+            );
+            for (dr, tile_row) in tile.iter().enumerate() {
+                let dst = &mut out[(r + dr) * n + j..(r + dr) * n + j + 4];
+                for col in 0..4 {
+                    let val = tile_row[col] * scale + bias.map_or(0.0, |b| b[j + col]);
+                    match accum {
+                        MatmulAccum::Replace => dst[col] = val,
+                        MatmulAccum::Add => dst[col] += val,
+                    }
+                }
+            }
+            j += 4;
+        }
+        while j < n {
+            let b_row = &b_t[j * k..(j + 1) * k];
+            let bias_j = bias.map_or(0.0, |b| b[j]);
+            for dr in 0..4 {
+                let val = dot_f32(&a[(r + dr) * k..(r + dr + 1) * k], b_row) * scale + bias_j;
+                let dst = &mut out[(r + dr) * n + j];
+                match accum {
+                    MatmulAccum::Replace => *dst = val,
+                    MatmulAccum::Add => *dst += val,
+                }
+            }
+            j += 1;
+        }
+        r += 4;
+    }
+    while r < rows {
+        let a_row = &a[r * k..(r + 1) * k];
+        let dst_row = &mut out[r * n..(r + 1) * n];
+        for (j, (dst, b_row)) in dst_row.iter_mut().zip(b_t.chunks_exact(k)).enumerate() {
+            let val = dot_f32(a_row, b_row) * scale + bias.map_or(0.0, |b| b[j]);
+            match accum {
+                MatmulAccum::Replace => *dst = val,
+                MatmulAccum::Add => *dst += val,
+            }
+        }
+        r += 1;
+    }
+}
+
+/// Computes `out = a @ b` sequentially (`a`: `[m, k]`, `b`: `[k, n]`, `out`: `[m, n]`, row-major).
+fn sgemm_nn_seq(a: &[f32], b: &[f32], m: usize, k: usize, n: usize, out: &mut [f32]) {
+    out.fill(0.0);
+    for (a_row, c_row) in a.chunks_exact(k).zip(out.chunks_exact_mut(n)).take(m) {
+        for (&a_ik, b_row) in a_row.iter().zip(b.chunks_exact(n)) {
+            for (c_ij, &b_kj) in c_row.iter_mut().zip(b_row) {
+                *c_ij = a_ik.mul_add(b_kj, *c_ij);
+            }
+        }
+    }
+}
 
 const MAX_DECODE_IMAGE_DIM: u32 = 8192;
 const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
@@ -71,19 +202,29 @@ impl LinearLayer {
     }
 
     /// Computes `out = [out +] x @ weight^T + bias` where `x` is `[m, in_features]`.
-    fn forward(&self, x: &[f32], m: usize, out: &mut [f32], accum: Accum) {
+    fn forward(&self, x: &[f32], m: usize, out: &mut [f32], accum: MatmulAccum) {
         debug_assert_eq!(x.len(), m * self.in_features);
         debug_assert_eq!(out.len(), m * self.out_features);
-        let a = MatRef::from_row_major_slice(x, m, self.in_features);
-        let b = MatRef::from_row_major_slice(&self.weight, self.out_features, self.in_features)
-            .transpose();
-        let c = MatMut::from_row_major_slice_mut(out, m, self.out_features);
-        matmul(c, accum, a, b, 1.0_f32, Par::rayon(0));
-        out.par_chunks_exact_mut(self.out_features).for_each(|row| {
-            for (dst, &b_val) in row.iter_mut().zip(&self.bias) {
-                *dst += b_val;
-            }
-        });
+        let k = self.in_features;
+        let n = self.out_features;
+        let row_block = 4;
+        out.par_chunks_mut(row_block * n)
+            .enumerate()
+            .for_each(|(blk_idx, out_chunk)| {
+                let row_start = blk_idx * row_block;
+                let rows = out_chunk.len() / n;
+                let a_chunk = &x[row_start * k..(row_start + rows) * k];
+                sgemm_nt_block(
+                    a_chunk,
+                    &self.weight,
+                    k,
+                    n,
+                    1.0_f32,
+                    Some(&self.bias),
+                    accum,
+                    out_chunk,
+                );
+            });
     }
 }
 
@@ -296,7 +437,7 @@ impl CpuVisionEncoder {
         // 2. Patch embedding: [seq_len, 1536] -> [seq_len, 1152]
         let mut hidden = vec![0.0_f32; seq_len * h];
         self.patch_embed
-            .forward(&patches, seq_len, &mut hidden, Accum::Replace);
+            .forward(&patches, seq_len, &mut hidden, MatmulAccum::Replace);
 
         // 3. Add bilinearly-interpolated 2D learned position embeddings
         self.add_bilinear_pos_embed(&mut hidden, grid_h, grid_w);
@@ -315,7 +456,7 @@ impl CpuVisionEncoder {
         for blk in &self.blocks {
             blk.norm1.apply(&hidden, cfg.layer_norm_eps, &mut norm_buf);
             blk.qkv
-                .forward(&norm_buf, seq_len, &mut qkv_buf, Accum::Replace);
+                .forward(&norm_buf, seq_len, &mut qkv_buf, MatmulAccum::Replace);
 
             // Multi-head bidirectional self-attention across 16 heads in parallel.
             // Each head computes Q_h @ K_h^T * scale -> softmax -> probs @ V_h with Par::Seq
@@ -347,13 +488,15 @@ impl CpuVisionEncoder {
 
                     // scores = Q_h @ K_h^T * scale -> [seq_len, seq_len]
                     let mut scores = vec![0.0_f32; seq_len * seq_len];
-                    matmul(
-                        MatMut::from_row_major_slice_mut(&mut scores, seq_len, seq_len),
-                        Accum::Replace,
-                        MatRef::from_row_major_slice(&q_h, seq_len, head_dim),
-                        MatRef::from_row_major_slice(&k_h, seq_len, head_dim).transpose(),
+                    sgemm_nt_block(
+                        &q_h,
+                        &k_h,
+                        head_dim,
+                        seq_len,
                         attn_scale,
-                        Par::Seq,
+                        None,
+                        MatmulAccum::Replace,
+                        &mut scores,
                     );
 
                     for row in scores.chunks_exact_mut(seq_len) {
@@ -371,14 +514,7 @@ impl CpuVisionEncoder {
 
                     // out_h = probs @ V_h -> [seq_len, head_dim]
                     let mut out_h = vec![0.0_f32; seq_len * head_dim];
-                    matmul(
-                        MatMut::from_row_major_slice_mut(&mut out_h, seq_len, head_dim),
-                        Accum::Replace,
-                        MatRef::from_row_major_slice(&scores, seq_len, seq_len),
-                        MatRef::from_row_major_slice(&v_h, seq_len, head_dim),
-                        1.0_f32,
-                        Par::Seq,
-                    );
+                    sgemm_nn_seq(&scores, &v_h, seq_len, seq_len, head_dim, &mut out_h);
                     out_h
                 })
                 .collect();
@@ -395,15 +531,15 @@ impl CpuVisionEncoder {
                 });
 
             blk.proj
-                .forward(&attn_out, seq_len, &mut hidden, Accum::Add);
+                .forward(&attn_out, seq_len, &mut hidden, MatmulAccum::Add);
             blk.norm2.apply(&hidden, cfg.layer_norm_eps, &mut norm_buf);
             blk.mlp_fc1
-                .forward(&norm_buf, seq_len, &mut mlp_buf, Accum::Replace);
+                .forward(&norm_buf, seq_len, &mut mlp_buf, MatmulAccum::Replace);
             mlp_buf
                 .par_iter_mut()
                 .for_each(|v| *v = gelu_pytorch_tanh(*v));
             blk.mlp_fc2
-                .forward(&mlp_buf, seq_len, &mut hidden, Accum::Add);
+                .forward(&mlp_buf, seq_len, &mut hidden, MatmulAccum::Add);
         }
 
         // 6. Patch Merger (use_postshuffle_norm=False: LayerNorm(1152) BEFORE 2x2 concat)
@@ -415,18 +551,15 @@ impl CpuVisionEncoder {
         let mut merger_mid = vec![0.0_f32; num_tokens * merged_h];
         self.merger
             .fc1
-            .forward(&norm_buf, num_tokens, &mut merger_mid, Accum::Replace);
+            .forward(&norm_buf, num_tokens, &mut merger_mid, MatmulAccum::Replace);
         merger_mid.par_iter_mut().for_each(|v| *v = gelu_exact(*v));
 
         let mut out_f32 = vec![0.0_f32; num_tokens * cfg.out_hidden_size];
         self.merger
             .fc2
-            .forward(&merger_mid, num_tokens, &mut out_f32, Accum::Replace);
+            .forward(&merger_mid, num_tokens, &mut out_f32, MatmulAccum::Replace);
 
-        let embeddings_f16: Vec<u16> = out_f32
-            .par_iter()
-            .map(|&v| f16::from_f32(v).to_bits())
-            .collect();
+        let embeddings_f16 = f32_slice_to_f16_bits(&out_f32);
 
         Ok(VisionEmbedding {
             embeddings_f16,
@@ -694,5 +827,39 @@ mod tests {
 
         let err = decode_image_bounded(&png).expect_err("must reject 9000x9000 PNG bomb");
         assert!(matches!(err, VisionError::ImageDecode(_)));
+    }
+
+    #[test]
+    fn sgemm_nt_block_and_nn_seq_match_exact_results() {
+        // 5x2 * 5x2^T -> 5x5 exercises both 4x4 tile and remainder row/col paths.
+        let a = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
+        let b_t = [1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, -1.0, -1.0, 2.0];
+        let bias = [0.5, -0.5, 1.0, 0.0, 2.0];
+        let mut out = [99.0_f32; 25];
+        sgemm_nt_block(
+            &a,
+            &b_t,
+            2,
+            5,
+            0.5,
+            Some(&bias),
+            MatmulAccum::Replace,
+            &mut out,
+        );
+        // Row 0 ([1, 2]): dot = [1, 2, 3, 0, 3] -> *0.5 + bias = [1.0, 0.5, 2.5, 0.0, 3.5]
+        assert_eq!(&out[0..5], &[1.0, 0.5, 2.5, 0.0, 3.5]);
+        // Row 4 ([9, 10]): dot = [9, 10, 19, 8, 11] -> *0.5 + bias = [5.0, 4.5, 10.5, 4.0, 7.5]
+        assert_eq!(&out[20..25], &[5.0, 4.5, 10.5, 4.0, 7.5]);
+
+        sgemm_nt_block(&a, &b_t, 2, 5, 1.0, None, MatmulAccum::Add, &mut out);
+        assert_eq!(&out[0..5], &[2.0, 2.5, 5.5, 0.0, 6.5]);
+        assert_eq!(&out[20..25], &[14.0, 14.5, 29.5, 12.0, 18.5]);
+
+        // NN: [2, 3] @ [3, 2] -> [2, 2]
+        let p = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let v = [7.0, 8.0, 9.0, 10.0, 11.0, 12.0];
+        let mut nn_out = [0.0_f32; 4];
+        sgemm_nn_seq(&p, &v, 2, 3, 2, &mut nn_out);
+        assert_eq!(nn_out, [58.0, 64.0, 139.0, 154.0]);
     }
 }

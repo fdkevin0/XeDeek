@@ -1,5 +1,3 @@
-#include "kernels/esimd_norms_rope.hpp"
-
 #include <cmath>
 #include <cstdint>
 #include <sycl/ext/intel/esimd.hpp>
@@ -348,42 +346,15 @@ sycl::event launch_rmsnorm(sycl::queue& q, const sycl::half* x, const float* wei
                         });
 }
 
-sycl::event launch_fused_qknorm_rope_kvwrite(
-    sycl::queue& q, const sycl::half* qkv, const float* q_norm, const float* k_norm,
-    const float* rope_cos, const float* rope_sin, sycl::half* q_out, int8_t* k_pages,
-    sycl::half* k_scales, int8_t* v_pages, sycl::half* v_scales, const int32_t* page_table, int m,
-    int pos_start_imm, const int32_t* pos_start_dev, int n_heads, int n_kv_heads, float eps,
-    int kv_sink, int kv_window, KvQuantMode kv_quant) {
-  const int mask = ((kv_quant == KvQuantMode::kQ4_0) ? 4 : 0) | ((kv_window > 0) ? 2 : 0) |
-                   ((q_norm != nullptr && k_norm != nullptr) ? 1 : 0);
-  auto call = [&](auto w, auto n, auto q4) {
-    constexpr bool kW = decltype(w)::value;
-    return detail::launch_fused_qknorm_rope_kvwrite_impl<kW, decltype(n)::value,
-                                                         decltype(q4)::value>(
-        q, qkv, q_norm, k_norm, rope_cos, rope_sin, q_out, k_pages, k_scales, v_pages, v_scales,
-        page_table, m, pos_start_imm, pos_start_dev, n_heads, n_kv_heads, eps, kW ? kv_sink : 0,
-        kW ? kv_window : 0);
-  };
-  using T = std::true_type;
-  using F = std::false_type;
-  switch (mask) {
-    case 0:
-      return call(F{}, F{}, F{});
-    case 1:
-      return call(F{}, T{}, F{});
-    case 2:
-      return call(T{}, F{}, F{});
-    case 3:
-      return call(T{}, T{}, F{});
-    case 4:
-      return call(F{}, F{}, T{});
-    case 5:
-      return call(F{}, T{}, T{});
-    case 6:
-      return call(T{}, F{}, T{});
-    default:
-      return call(T{}, T{}, T{});
-  }
+void anchor_norms_rope_kernels(void (**out)()) {
+  *out++ = reinterpret_cast<void (*)()>(
+      &detail::launch_fused_qknorm_rope_kvwrite_impl<false, false, false>);
+  *out++ = reinterpret_cast<void (*)()>(
+      &detail::launch_fused_qknorm_rope_kvwrite_impl<false, true, false>);
+  *out++ = reinterpret_cast<void (*)()>(
+      &detail::launch_fused_qknorm_rope_kvwrite_impl<false, false, true>);
+  *out++ = reinterpret_cast<void (*)()>(
+      &detail::launch_fused_qknorm_rope_kvwrite_impl<false, true, true>);
 }
 
 sycl::event launch_capture_aux_slice(sycl::queue& q, const sycl::half* residual,

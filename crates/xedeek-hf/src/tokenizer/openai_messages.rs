@@ -1,11 +1,20 @@
 //! OpenAI `/v1/chat/completions` message and `tools` normalization.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use serde_json::{json, Map, Value};
 
 use crate::tokenizer::bpe::ChatTemplateStyle;
 use crate::tokenizer::chat_template::{trim_leading_rn, trim_rn, ChatMessage};
+
+fn str_field<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
+    obj.get(key).and_then(Value::as_str)
+}
+
+fn non_empty_str<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
+    str_field(obj, key).filter(|s| !s.is_empty())
+}
 
 fn sort_json_keys(val: &Value) -> Value {
     match val {
@@ -14,11 +23,7 @@ fn sort_json_keys(val: &Value) -> Value {
                 .iter()
                 .map(|(k, v)| (k.as_str(), sort_json_keys(v)))
                 .collect();
-            let mut out = Map::with_capacity(sorted.len());
-            for (k, v) in sorted {
-                out.insert(k.to_owned(), v);
-            }
-            Value::Object(out)
+            Value::Object(sorted.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
         }
         Value::Array(arr) => Value::Array(arr.iter().map(sort_json_keys).collect()),
         other => other.clone(),
@@ -27,8 +32,7 @@ fn sort_json_keys(val: &Value) -> Value {
 
 fn has_ephemeral_cache_control(obj: &Value) -> bool {
     obj.get("cache_control")
-        .and_then(|cc| cc.get("type"))
-        .and_then(Value::as_str)
+        .and_then(|cc| str_field(cc, "type"))
         == Some("ephemeral")
 }
 
@@ -39,15 +43,11 @@ fn extract_content_and_breakpoint(msg: &Value, cm: &mut ChatMessage) {
     if let Some(s) = c.as_str() {
         s.clone_into(&mut cm.content);
     } else if let Some(arr) = c.as_array() {
-        for part in arr {
-            if part.is_object() {
-                if has_ephemeral_cache_control(part) {
-                    cm.cache_breakpoint = true;
-                }
-                if part.get("type").and_then(Value::as_str) == Some("text") {
-                    if let Some(txt) = part.get("text").and_then(Value::as_str) {
-                        cm.content.push_str(txt);
-                    }
+        for part in arr.iter().filter(|p| p.is_object()) {
+            cm.cache_breakpoint |= has_ephemeral_cache_control(part);
+            if str_field(part, "type") == Some("text") {
+                if let Some(txt) = str_field(part, "text") {
+                    cm.content.push_str(txt);
                 }
             }
         }
@@ -55,49 +55,35 @@ fn extract_content_and_breakpoint(msg: &Value, cm: &mut ChatMessage) {
 }
 
 fn lookup_tool_name_by_call_id(msgs: &[Value], call_id: &str) -> Option<String> {
-    for prev in msgs {
-        if prev.get("role").and_then(Value::as_str) != Some("assistant") {
-            continue;
-        }
-        let Some(tcs) = prev.get("tool_calls").and_then(Value::as_array) else {
-            continue;
-        };
-        for tc in tcs {
-            if tc.get("id").and_then(Value::as_str) == Some(call_id) {
-                if let Some(name) = tc
-                    .get("function")
-                    .and_then(|f| f.get("name"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    return Some(name.to_owned());
-                }
-            }
-        }
-    }
-    None
+    msgs.iter()
+        .filter(|prev| str_field(prev, "role") == Some("assistant"))
+        .filter_map(|prev| prev.get("tool_calls").and_then(Value::as_array))
+        .flatten()
+        .find(|tc| str_field(tc, "id") == Some(call_id))
+        .and_then(|tc| tc.get("function").and_then(|f| non_empty_str(f, "name")))
+        .map(str::to_owned)
 }
 
 fn format_inkling_tool_call(out: &mut String, fn_name: &str, args_val: &Value) {
-    let args_obj = match args_val {
-        Value::Object(_) => sort_json_keys(args_val),
-        _ => Value::Object(Map::new()),
+    let args_obj = if args_val.is_object() {
+        sort_json_keys(args_val)
+    } else {
+        Value::Object(Map::new())
     };
-    out.push_str("<|message_model|>");
-    out.push_str(fn_name);
-    out.push_str("<|content_invoke_tool_json|>{\"name\":");
-    out.push_str(&serde_json::to_string(fn_name).unwrap_or_else(|_| "\"\"".to_owned()));
-    out.push_str(",\"args\":");
-    out.push_str(&serde_json::to_string(&args_obj).unwrap_or_else(|_| "{}".to_owned()));
-    out.push_str("}<|end_message|>");
+    let name_json = serde_json::to_string(fn_name).unwrap_or_else(|_| "\"\"".to_owned());
+    let args_json = serde_json::to_string(&args_obj).unwrap_or_else(|_| "{}".to_owned());
+    let _ = write!(
+        out,
+        "<|message_model|>{fn_name}<|content_invoke_tool_json|>{{\"name\":{name_json},\"args\":{args_json}}}<|end_message|>"
+    );
 }
 
 fn format_harmony_tool_call(out: &mut String, fn_name: &str, args_val: &Value) {
-    out.push_str("<|start|>assistant to=functions.");
-    out.push_str(fn_name);
-    out.push_str("<|channel|>commentary json<|message|>");
-    out.push_str(&serde_json::to_string(args_val).unwrap_or_else(|_| "{}".to_owned()));
-    out.push_str("<|call|>");
+    let args_json = serde_json::to_string(args_val).unwrap_or_else(|_| "{}".to_owned());
+    let _ = write!(
+        out,
+        "<|start|>assistant to=functions.{fn_name}<|channel|>commentary json<|message|>{args_json}<|call|>"
+    );
 }
 
 fn append_json_or_str(out: &mut String, v: &Value) {
@@ -140,27 +126,20 @@ fn format_assistant_tool_calls(msg: &Value, cm: &mut ChatMessage, style: ChatTem
             cm.content.push('\n');
         }
         if style == ChatTemplateStyle::Glm4 {
-            cm.content.push_str("<tool_call>");
-            cm.content.push_str(fn_name);
+            let _ = write!(cm.content, "<tool_call>{fn_name}");
             if let Some(obj) = args_val.as_object() {
                 for (k, v) in obj {
-                    cm.content.push_str("<arg_key>");
-                    cm.content.push_str(k);
-                    cm.content.push_str("</arg_key><arg_value>");
+                    let _ = write!(cm.content, "<arg_key>{k}</arg_key><arg_value>");
                     append_json_or_str(&mut cm.content, v);
                     cm.content.push_str("</arg_value>");
                 }
             }
             cm.content.push_str("</tool_call>");
         } else if style.uses_xml_tool_calls() {
-            cm.content.push_str("<tool_call>\n<function=");
-            cm.content.push_str(fn_name);
-            cm.content.push('>');
+            let _ = write!(cm.content, "<tool_call>\n<function={fn_name}>");
             if let Some(obj) = args_val.as_object() {
                 for (k, v) in obj {
-                    cm.content.push_str("\n<parameter=");
-                    cm.content.push_str(k);
-                    cm.content.push_str(">\n");
+                    let _ = write!(cm.content, "\n<parameter={k}>\n");
                     append_json_or_str(&mut cm.content, v);
                     cm.content.push_str("\n</parameter>");
                 }
@@ -168,9 +147,7 @@ fn format_assistant_tool_calls(msg: &Value, cm: &mut ChatMessage, style: ChatTem
             cm.content.push_str("\n</function>\n</tool_call>");
         } else {
             let call_json = json!({ "name": fn_name, "arguments": args_val });
-            cm.content.push_str("<tool_call>\n");
-            cm.content.push_str(&call_json.to_string());
-            cm.content.push_str("\n</tool_call>");
+            let _ = write!(cm.content, "<tool_call>\n{call_json}\n</tool_call>");
         }
     }
 }
@@ -183,114 +160,89 @@ pub fn parse_chat_messages(body: &Value, style: ChatTemplateStyle) -> Vec<ChatMe
     let Some(msgs) = body.get("messages").and_then(Value::as_array) else {
         return out;
     };
+    let is_protocol_style = matches!(
+        style,
+        ChatTemplateStyle::Inkling | ChatTemplateStyle::Harmony
+    );
 
     let mut prev_was_tool = false;
-    for msg in msgs {
-        if !msg.is_object() {
-            continue;
-        }
-        let explicit_name = msg
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+    for msg in msgs.iter().filter(|m| m.is_object()) {
         let mut cm = ChatMessage {
-            role: msg
-                .get("role")
-                .and_then(Value::as_str)
-                .unwrap_or("user")
-                .to_owned(),
-            name: explicit_name,
+            role: str_field(msg, "role").unwrap_or("user").to_owned(),
+            name: non_empty_str(msg, "name").map(str::to_owned),
             cache_breakpoint: has_ephemeral_cache_control(msg),
             ..Default::default()
         };
         extract_content_and_breakpoint(msg, &mut cm);
 
-        if cm.role == "assistant" {
-            if let Some(r) = msg
-                .get("reasoning_content")
-                .or_else(|| msg.get("reasoning"))
-                .and_then(Value::as_str)
-            {
-                r.clone_into(&mut cm.reasoning_content);
-            }
-            if cm.reasoning_content.is_empty()
-                && !matches!(
-                    style,
-                    ChatTemplateStyle::Inkling | ChatTemplateStyle::Harmony
-                )
-            {
-                if let Some(open) = cm.content.find("<think>") {
-                    let body_start = open + "<think>".len();
-                    if let Some(rel_close) = cm.content[body_start..].find("</think>") {
-                        let close = body_start + rel_close;
-                        cm.content[body_start..close].clone_into(&mut cm.reasoning_content);
-                        let mut stripped = String::with_capacity(cm.content.len());
-                        stripped.push_str(&cm.content[..open]);
-                        stripped.push_str(&cm.content[close + "</think>".len()..]);
-                        cm.content = stripped;
-                    }
+        match cm.role.as_str() {
+            "assistant" => {
+                if let Some(r) =
+                    str_field(msg, "reasoning_content").or_else(|| str_field(msg, "reasoning"))
+                {
+                    r.clone_into(&mut cm.reasoning_content);
                 }
-            }
-            if !matches!(
-                style,
-                ChatTemplateStyle::Inkling | ChatTemplateStyle::Harmony
-            ) {
-                let trimmed_reasoning = trim_rn(&cm.reasoning_content).to_owned();
-                cm.reasoning_content = trimmed_reasoning;
-                let trimmed_content = trim_leading_rn(&cm.content).to_owned();
-                cm.content = trimmed_content;
-            }
-            format_assistant_tool_calls(msg, &mut cm, style);
-            prev_was_tool = false;
-            out.push(cm);
-        } else if cm.role == "tool" {
-            if matches!(
-                style,
-                ChatTemplateStyle::Inkling | ChatTemplateStyle::Harmony
-            ) {
-                if cm.name.is_none() {
-                    if let Some(call_id) = msg
-                        .get("tool_call_id")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        cm.name = lookup_tool_name_by_call_id(msgs, call_id);
-                    }
-                }
-                prev_was_tool = false;
-                out.push(cm);
-            } else if style == ChatTemplateStyle::Glm4 {
-                prev_was_tool = false;
-                out.push(cm);
-            } else if style.uses_native_tool_role() {
-                // Qwen4 uses native `<|im_start|>tool\n{content}\n<|im_end|>`
-                // (`<tool_response>` is no longer used in Qwen4 chat encoding).
-                if !cm.content.ends_with('\n') {
-                    cm.content.push('\n');
-                }
-                prev_was_tool = false;
-                out.push(cm);
-            } else {
-                let wrapped = format!("<tool_response>\n{}\n</tool_response>", cm.content);
-                if prev_was_tool && out.last().is_some_and(|m: &ChatMessage| m.role == "user") {
-                    if let Some(last) = out.last_mut() {
-                        last.content.push('\n');
-                        last.content.push_str(&wrapped);
-                        if cm.cache_breakpoint {
-                            last.cache_breakpoint = true;
+                if !is_protocol_style {
+                    if cm.reasoning_content.is_empty() {
+                        if let Some(open) = cm.content.find("<think>") {
+                            let body_start = open + "<think>".len();
+                            if let Some(rel_close) = cm.content[body_start..].find("</think>") {
+                                let close = body_start + rel_close;
+                                cm.content[body_start..close].clone_into(&mut cm.reasoning_content);
+                                cm.content = format!(
+                                    "{}{}",
+                                    &cm.content[..open],
+                                    &cm.content[close + "</think>".len()..]
+                                );
+                            }
                         }
                     }
-                } else {
-                    cm.role = "user".into();
-                    cm.content = wrapped;
+                    let trimmed_r = trim_rn(&cm.reasoning_content).to_owned();
+                    cm.reasoning_content = trimmed_r;
+                    let trimmed_c = trim_leading_rn(&cm.content).to_owned();
+                    cm.content = trimmed_c;
+                }
+                format_assistant_tool_calls(msg, &mut cm, style);
+                prev_was_tool = false;
+                out.push(cm);
+            }
+            "tool" => {
+                if is_protocol_style {
+                    if cm.name.is_none() {
+                        if let Some(call_id) = non_empty_str(msg, "tool_call_id") {
+                            cm.name = lookup_tool_name_by_call_id(msgs, call_id);
+                        }
+                    }
+                    prev_was_tool = false;
                     out.push(cm);
-                    prev_was_tool = true;
+                } else if style == ChatTemplateStyle::Glm4 {
+                    prev_was_tool = false;
+                    out.push(cm);
+                } else if style.uses_native_tool_role() {
+                    if !cm.content.ends_with('\n') {
+                        cm.content.push('\n');
+                    }
+                    prev_was_tool = false;
+                    out.push(cm);
+                } else {
+                    let wrapped = format!("<tool_response>\n{}\n</tool_response>", cm.content);
+                    if prev_was_tool && out.last().is_some_and(|m: &ChatMessage| m.role == "user") {
+                        if let Some(last) = out.last_mut() {
+                            let _ = write!(last.content, "\n{wrapped}");
+                            last.cache_breakpoint |= cm.cache_breakpoint;
+                        }
+                    } else {
+                        cm.role = "user".into();
+                        cm.content = wrapped;
+                        out.push(cm);
+                        prev_was_tool = true;
+                    }
                 }
             }
-        } else {
-            prev_was_tool = false;
-            out.push(cm);
+            _ => {
+                prev_was_tool = false;
+                out.push(cm);
+            }
         }
     }
 
@@ -299,12 +251,10 @@ pub fn parse_chat_messages(body: &Value, style: ChatTemplateStyle) -> Vec<ChatMe
         .and_then(Value::as_array)
         .filter(|t| !t.is_empty())
     {
-        if style == ChatTemplateStyle::Inkling {
-            inject_inkling_tools(&mut out, tools);
-        } else if style == ChatTemplateStyle::Harmony {
-            inject_harmony_tools(&mut out, tools);
-        } else {
-            inject_tools_into_system(&mut out, tools, style);
+        match style {
+            ChatTemplateStyle::Inkling => inject_inkling_tools(&mut out, tools),
+            ChatTemplateStyle::Harmony => inject_harmony_tools(&mut out, tools),
+            _ => inject_tools_into_system(&mut out, tools, style),
         }
     }
     out

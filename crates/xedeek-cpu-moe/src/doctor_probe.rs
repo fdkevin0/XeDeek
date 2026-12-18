@@ -1,27 +1,28 @@
-//! Reusable CPU hardware probe, host RAM roofline sweep, Cold-L3 MoE ISA auto-tuner,
-//! and PLE `ReadOnlyMmap` latency benchmark shared by `xedeek doctor` and `cpu_op_bench`.
+//! CPU hardware probe, host DRAM roofline sweep, Cold-L3 MoE ISA auto-tuner, and PLE mmap benchmark.
 
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
 use std::env;
-use std::fs::{self, File};
+use std::fs;
 use std::hint::black_box;
 use std::io::Write;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use crate::dispatch::{run_dn, run_gu};
-use crate::mmap::ReadOnlyMmap;
+use crate::kernel_skeleton::{run_dn, run_gu};
+use crate::mmap::{open_unlinked_temp_file, ReadOnlyMmap};
 use crate::simd_util::{prepare_x_bias_from_f32, prepare_x_f32, sum_u64_stream};
-use crate::spin_pool::{detect_cpu_topology, CpuTopology, SpinPool};
+use crate::spin_pool::{detect_cpu_topology, read_cpu_sysfs, CpuTopology, SpinPool};
 use crate::types::{
     cpu_supports_avx2_moe, cpu_supports_avx512_moe, resolve_cpu_moe_isa, CpuIsaChoice, CpuMoeIsa,
     MoeWeightFormat,
 };
+pub use xedeek_core::{
+    evaluate_f32_differential, percentile_stats, splitmix64, OpCorrectnessResult,
+};
 
-/// Cold-L3 rotation pool target (`256 MiB`, `>= 8x` Zen 4 32 MiB L3) to force true host DRAM reads.
+/// Cold-L3 rotation pool target (`256 MiB`) to force true host DRAM reads.
 pub const COLD_L3_TARGET_BYTES: usize = 256 * 1024 * 1024;
 /// Temporary mmap file size for PLE random-row lookup benchmark (`64 MiB`).
 pub const PLE_MMAP_BYTES: usize = 64 * 1024 * 1024;
@@ -29,11 +30,9 @@ pub const PLE_MMAP_BYTES: usize = 64 * 1024 * 1024;
 pub const PLE_ROW_BYTES: usize = 512;
 /// Number of random lookups per timed batch in the PLE benchmark.
 pub const PLE_LOOKUPS_PER_BATCH: usize = 1_000;
-/// Bandwidth knee fraction used to choose `optimal_moe_cpu_threads` (`93%` of peak RAM BW).
-pub const OPTIMAL_THREAD_BW_KNEE_FRACTION: f64 = 0.93;
-/// Knee fraction (`97%`) of peak real MoE expert GEMV GB/s used to pick CCX-optimal thread count.
+/// Knee fraction (`97%`) of peak real MoE expert GEMV GB/s used to pick CCX-optimal threads.
 pub const MOE_GEMV_THREAD_KNEE_FRACTION: f64 = 0.97;
-/// Representative `1.08 MiB` Cold-L3 MoE expert spec used for CCX-aligned thread tuning.
+/// Representative Cold-L3 MoE expert spec used for CCX-aligned thread tuning.
 pub const MOE_THREAD_SWEEP_SPEC: MoeOpSpec = MoeOpSpec::new(
     "moe_w4a16_g128_gate_up_swiglu_H2048_I512",
     MoeWeightFormat::W4A16G128,
@@ -47,17 +46,17 @@ pub const CPU_DIFF_MAX_ABS_TOL: f32 = 1e-3;
 pub const CPU_DIFF_MIN_COS_SIM: f32 = 0.9999;
 
 #[inline]
-fn splitmix64(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
+fn next_range_f32(state: &mut u64, lo: f32, hi: f32) -> f32 {
+    lo + (((splitmix64(state) >> 40) as u32) as f32 / ((1u32 << 24) as f32)) * (hi - lo)
 }
 
 #[inline]
-fn next_range_f32(state: &mut u64, lo: f32, hi: f32) -> f32 {
-    lo + (((splitmix64(state) >> 40) as u32) as f32 / ((1u32 << 24) as f32)) * (hi - lo)
+fn gb_per_sec(bytes: usize, us: f64) -> f64 {
+    if us > 0.0 {
+        (bytes as f64) / (us * 1_000.0)
+    } else {
+        0.0
+    }
 }
 
 /// Detected x86-64 SIMD instruction-set feature flags.
@@ -69,7 +68,7 @@ pub struct CpuIsaFlags {
     pub avx512bw: bool,
     /// AVX-512 Vector Length (`avx512vl`).
     pub avx512vl: bool,
-    /// AVX-512 Vector Neural Network Instructions (`avx512vnni`).
+    /// AVX-512 VNNI (`avx512vnni`).
     pub avx512vnni: bool,
     /// AVX2 (`avx2`).
     pub avx2: bool,
@@ -145,10 +144,10 @@ pub struct CpuHostInfo {
     pub spin_pool_threads: usize,
 }
 
-/// One measurement point from the host DRAM sequential-read thread-scaling sweep.
+/// One measurement point from a host DRAM or MoE GEMV thread-scaling sweep.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThreadScaleSample {
-    /// Number of `SpinPool` threads used for this point.
+    /// Number of `SpinPool` threads used.
     pub threads: usize,
     /// Cold-L3 buffer size in MiB.
     pub pool_mib: f64,
@@ -213,97 +212,24 @@ impl MoeOpSpec {
     }
 }
 
-const fn spec(
-    name: &'static str,
-    fmt: MoeWeightFormat,
-    kind: MoeOpKind,
-    hidden: usize,
-    inter: usize,
-) -> MoeOpSpec {
-    MoeOpSpec::new(name, fmt, kind, hidden, inter)
-}
-
-/// Full operator suite exercised by `cpu_op_bench`.
-pub const CPU_OP_BENCH_SPECS: &[MoeOpSpec] = &[
-    spec(
-        "moe_w4a16_g128_gate_up_swiglu_H2048_I512",
-        MoeWeightFormat::W4A16G128,
-        MoeOpKind::GateUpSwiglu,
-        2048,
-        512,
-    ),
-    spec(
+/// Cold-L3 operator subset exercised by `run_cpu_doctor_probe` to pick W4A16 & W3A16 ISAs.
+pub const DOCTOR_MOE_SPECS: &[MoeOpSpec] = &[
+    MOE_THREAD_SWEEP_SPEC,
+    MoeOpSpec::new(
         "moe_w4a16_g128_down_H2048_I512",
         MoeWeightFormat::W4A16G128,
         MoeOpKind::Down,
         2048,
         512,
     ),
-    spec(
-        "moe_w4a16_g128_gate_up_swiglu_H2560_I768",
-        MoeWeightFormat::W4A16G128,
-        MoeOpKind::GateUpSwiglu,
-        2560,
-        768,
-    ),
-    spec(
-        "moe_w4a16_g128_down_H2560_I768",
-        MoeWeightFormat::W4A16G128,
-        MoeOpKind::Down,
-        2560,
-        768,
-    ),
-    spec(
-        "moe_w4a16_g128_gate_up_swiglu_H2048_I768",
-        MoeWeightFormat::W4A16G128,
-        MoeOpKind::GateUpSwiglu,
-        2048,
-        768,
-    ),
-    spec(
-        "moe_w4a16_g128_down_H2048_I768",
-        MoeWeightFormat::W4A16G128,
-        MoeOpKind::Down,
-        2048,
-        768,
-    ),
-    spec(
+    MoeOpSpec::new(
         "moe_w3a16_g64_gate_up_swiglu_H2048_I512",
         MoeWeightFormat::W3A16G64,
         MoeOpKind::GateUpSwiglu,
         2048,
         512,
     ),
-    spec(
-        "moe_w3a16_g64_gate_up_swiglu_H2560_I768",
-        MoeWeightFormat::W3A16G64,
-        MoeOpKind::GateUpSwiglu,
-        2560,
-        768,
-    ),
 ];
-
-/// Focused Cold-L3 operator subset exercised by `run_cpu_doctor_probe` to pick W4A16 & W3A16 ISAs.
-pub const DOCTOR_MOE_SPECS: &[MoeOpSpec] = &[
-    CPU_OP_BENCH_SPECS[0],
-    CPU_OP_BENCH_SPECS[1],
-    CPU_OP_BENCH_SPECS[6],
-];
-
-/// Correctness verification outcome for a CPU MoE operator (NaN canary + differential oracle).
-#[derive(Debug, Clone, PartialEq)]
-pub struct CpuOpCorrectnessResult {
-    /// Whether all correctness gates (`nan_count == 0`, `max_abs_diff <= 1e-3`, `cos_sim >= 0.9999`) passed.
-    pub passed: bool,
-    /// Number of `NaN` or non-finite elements remaining in the canary-poisoned output buffer.
-    pub nan_count: usize,
-    /// Maximum absolute element-wise difference across all compared reference paths.
-    pub max_abs_diff: f32,
-    /// Minimum cosine similarity across all compared reference paths.
-    pub cos_sim: f32,
-    /// Optional diagnostic note describing the oracle comparisons or failure reason.
-    pub note: Option<String>,
-}
 
 /// Measured performance of one Cold-L3 CPU MoE operator on a specific ISA.
 #[derive(Debug, Clone, PartialEq)]
@@ -332,8 +258,8 @@ pub struct CpuOpBenchSample {
     pub achieved_gb_s: f64,
     /// Percentage of measured host DRAM ceiling.
     pub pct_of_host_ram_ceiling: f64,
-    /// Optional NaN-canary + differential oracle correctness verification result.
-    pub correctness: Option<CpuOpCorrectnessResult>,
+    /// Optional NaN-canary + differential oracle correctness result.
+    pub correctness: Option<OpCorrectnessResult>,
 }
 
 /// Measured PLE `ReadOnlyMmap` random small-row lookup performance.
@@ -405,21 +331,11 @@ pub fn detect_l3_info(cpu_order: &[usize]) -> (usize, String) {
     let mut domains = BTreeSet::new();
     let mut l3_size = None;
     for &cpu in cpu_order {
-        if let Ok(t) = fs::read_to_string(format!(
-            "/sys/devices/system/cpu/cpu{cpu}/cache/index3/shared_cpu_list"
-        )) {
-            if !t.trim().is_empty() {
-                domains.insert(t.trim().to_owned());
-            }
+        if let Some(list) = read_cpu_sysfs(cpu, "cache/index3/shared_cpu_list") {
+            domains.insert(list);
         }
         if l3_size.is_none() {
-            if let Ok(t) = fs::read_to_string(format!(
-                "/sys/devices/system/cpu/cpu{cpu}/cache/index3/size"
-            )) {
-                if !t.trim().is_empty() {
-                    l3_size = Some(t.trim().to_owned());
-                }
-            }
+            l3_size = read_cpu_sysfs(cpu, "cache/index3/size");
         }
     }
     (
@@ -444,16 +360,7 @@ pub fn detect_cpu_host_info(topo: &CpuTopology, spin_pool_threads: usize) -> Cpu
     }
 }
 
-/// Computes `(median, min, p90)` from a non-empty sample slice.
-#[must_use]
-pub fn percentile_stats(samples: &mut [f64]) -> (f64, f64, f64) {
-    samples.sort_unstable_by(f64::total_cmp);
-    let n = samples.len();
-    (samples[n / 2], samples[0], samples[(n * 9 / 10).min(n - 1)])
-}
-
-/// Builds the sorted list of thread counts to sweep for host DRAM read scaling,
-/// explicitly including cumulative CCX-aligned core counts (`1 CCX`, `2 CCXs`, ...).
+/// Builds sorted thread counts for host DRAM read scaling, including cumulative CCX counts.
 #[must_use]
 pub fn build_thread_sweep(topo: &CpuTopology, selected_threads: usize) -> Vec<usize> {
     let max_logical = topo.cpu_order.len().max(1);
@@ -468,8 +375,7 @@ pub fn build_thread_sweep(topo: &CpuTopology, selected_threads: usize) -> Vec<us
     set.into_iter().collect()
 }
 
-/// Builds L3/CCD-aligned physical-core thread candidates (`1T/CCD`, `2T/CCD`, `3T/CCD`, plus
-/// cumulative L3 domain boundaries) for real Cold-L3 MoE expert GEMV latency sweeping.
+/// Builds L3/CCD-aligned physical-core thread candidates for Cold-L3 MoE expert GEMV sweeping.
 #[must_use]
 pub fn build_moe_gemv_thread_candidates(topo: &CpuTopology) -> Vec<usize> {
     let phys = topo.physical_cores.max(1).min(topo.cpu_order.len().max(1));
@@ -495,11 +401,11 @@ pub fn build_moe_gemv_thread_candidates(topo: &CpuTopology) -> Vec<usize> {
     set.into_iter().collect()
 }
 
-fn select_knee_threads(
+/// Selects the smallest physical-core thread count reaching `>= 97%` of peak MoE GEMV GB/s.
+#[must_use]
+pub fn select_optimal_moe_gemv_threads(
     samples: &[ThreadScaleSample],
     physical_cores: usize,
-    knee_fraction: f64,
-    allow_smt_fallback: bool,
 ) -> usize {
     let fallback = physical_cores.max(1);
     let peak = samples
@@ -509,7 +415,7 @@ fn select_knee_threads(
     if !peak.is_finite() || peak <= 0.0 {
         return fallback;
     }
-    let threshold = peak * knee_fraction;
+    let threshold = peak * MOE_GEMV_THREAD_KNEE_FRACTION;
     let mut sorted: Vec<&ThreadScaleSample> = samples.iter().collect();
     sorted.sort_unstable_by_key(|s| s.threads);
     if let Some(best) = sorted
@@ -518,45 +424,13 @@ fn select_knee_threads(
     {
         return best.threads;
     }
-    if allow_smt_fallback {
-        if let Some(best) = sorted.iter().find(|s| s.achieved_gb_s >= threshold) {
-            return best.threads;
-        }
-    }
     sorted
         .into_iter()
         .max_by(|a, b| a.achieved_gb_s.total_cmp(&b.achieved_gb_s))
         .map_or(fallback, |s| s.threads)
 }
 
-/// Selects the optimal `SpinPool` thread count from a Cold-L3 MoE expert GEMV thread sweep,
-/// choosing the smallest physical-core thread count reaching `>= 97%` of peak real MoE GB/s.
-#[must_use]
-pub fn select_optimal_moe_gemv_threads(
-    samples: &[ThreadScaleSample],
-    physical_cores: usize,
-) -> usize {
-    select_knee_threads(
-        samples,
-        physical_cores,
-        MOE_GEMV_THREAD_KNEE_FRACTION,
-        false,
-    )
-}
-
-/// Selects the optimal `SpinPool` thread count from a host DRAM read scaling sweep,
-/// choosing the smallest thread count reaching `>= 93%` of peak measured RAM bandwidth.
-#[must_use]
-pub fn select_optimal_moe_threads(samples: &[ThreadScaleSample], physical_cores: usize) -> usize {
-    select_knee_threads(
-        samples,
-        physical_cores,
-        OPTIMAL_THREAD_BW_KNEE_FRACTION,
-        true,
-    )
-}
-
-/// Picks the fastest tested ISA for `fmt` from Cold-L3 benchmark samples.
+/// Picks the fastest passing ISA for `fmt` from Cold-L3 benchmark samples.
 #[must_use]
 pub fn select_faster_isa(samples: &[CpuOpBenchSample], fmt: MoeWeightFormat) -> CpuIsaChoice {
     [CpuMoeIsa::Avx512, CpuMoeIsa::Avx2, CpuMoeIsa::Scalar]
@@ -626,19 +500,15 @@ impl ColdL3MoeFixture {
 
         let mut qw_pool = vec![0u32; num_slots * qw_len];
         let mut sc_pool = vec![0u16; num_slots * sc_len];
-        init_pool.run_chunks_mut(&mut qw_pool, 1024, |_tid, _nt, offset, chunk| {
+        init_pool.run_chunks_mut(&mut qw_pool, 1024, |_, _, off, chunk| {
             let mut rng =
-                0x243f_6a88_85a3_08d3_u64 ^ (offset as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            for slot in chunk.iter_mut() {
-                *slot = splitmix64(&mut rng) as u32;
-            }
+                0x243f_6a88_85a3_08d3_u64 ^ (off as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            chunk.fill_with(|| splitmix64(&mut rng) as u32);
         });
-        init_pool.run_chunks_mut(&mut sc_pool, 1024, |_tid, _nt, offset, chunk| {
+        init_pool.run_chunks_mut(&mut sc_pool, 1024, |_, _, off, chunk| {
             let mut rng =
-                0x1319_8a2e_0370_7344_u64 ^ (offset as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            for slot in chunk.iter_mut() {
-                *slot = half::f16::from_f32(next_range_f32(&mut rng, 0.01, 0.08)).to_bits();
-            }
+                0x1319_8a2e_0370_7344_u64 ^ (off as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            chunk.fill_with(|| half::f16::from_f32(next_range_f32(&mut rng, 0.01, 0.08)).to_bits());
         });
 
         let num_kg = k_cols / spec.fmt.group_size();
@@ -710,52 +580,38 @@ impl ColdL3MoeFixture {
         });
     }
 
-    fn time_slots(
-        &self,
-        pool: &mut SpinPool,
-        isa: CpuMoeIsa,
-        slot_base: usize,
-        warmup: usize,
-        iters: usize,
-        out: &mut [f32],
-    ) -> (f64, f64, f64, f64) {
-        let (med, min, p90) = measure_us_stats(warmup, iters, |step| {
-            self.run_slot(pool, isa, (slot_base + step) % self.num_slots, out);
-            black_box(out.as_ptr());
-        });
-        let gb_s = if med > 0.0 {
-            (self.slot_bytes as f64) / (med * 1_000.0)
-        } else {
-            0.0
-        };
-        (med, min, p90, gb_s)
+    fn run_slot0(&self, pool: &mut SpinPool, isa: CpuMoeIsa) -> Vec<f32> {
+        let mut out = vec![f32::NAN; self.out_len];
+        self.run_slot(pool, isa, 0, &mut out);
+        out
     }
 
-    fn verify_slot0(&self, pool: &mut SpinPool, isa: CpuMoeIsa) -> CpuOpCorrectnessResult {
-        let mut out_actual = vec![f32::NAN; self.out_len];
-        self.run_slot(pool, isa, 0, &mut out_actual);
-        let mut out_scalar = vec![f32::NAN; self.out_len];
-        self.run_slot(pool, CpuMoeIsa::Scalar, 0, &mut out_scalar);
-
-        let (mut nan_count, mut max_abs_diff, mut cos_sim) =
-            compare_f32_outputs(&out_actual, &out_scalar);
-        let mut checks = vec!["scalar"];
-
+    fn verify_slot0(&self, pool: &mut SpinPool, isa: CpuMoeIsa) -> OpCorrectnessResult {
+        let actual = self.run_slot0(pool, isa);
+        let mut refs = vec![(CpuMoeIsa::Scalar, "scalar")];
         if isa == CpuMoeIsa::Avx512 && cpu_supports_avx2_moe() {
-            let mut out_avx2 = vec![f32::NAN; self.out_len];
-            self.run_slot(pool, CpuMoeIsa::Avx2, 0, &mut out_avx2);
-            let (n2, d2, c2) = compare_f32_outputs(&out_actual, &out_avx2);
-            nan_count += n2;
-            max_abs_diff = max_abs_diff.max(d2);
-            cos_sim = cos_sim.min(c2);
-            checks.push("avx2");
+            refs.push((CpuMoeIsa::Avx2, "avx2"));
         }
-
+        let (mut nan_count, mut max_abs_diff, mut cos_sim) = (0usize, 0.0f32, 1.0f32);
+        let mut labels = Vec::with_capacity(refs.len());
+        for (ref_isa, label) in refs {
+            let r = evaluate_f32_differential(
+                &actual,
+                &self.run_slot0(pool, ref_isa),
+                CPU_DIFF_MAX_ABS_TOL,
+                CPU_DIFF_MIN_COS_SIM,
+                label,
+            );
+            nan_count += r.nan_count;
+            max_abs_diff = max_abs_diff.max(r.max_abs_diff);
+            cos_sim = cos_sim.min(r.cos_sim);
+            labels.push(label);
+        }
         let passed = nan_count == 0
             && max_abs_diff <= CPU_DIFF_MAX_ABS_TOL
             && cos_sim >= CPU_DIFF_MIN_COS_SIM;
-        let vs = checks.join("+");
-        CpuOpCorrectnessResult {
+        let vs = labels.join("+");
+        OpCorrectnessResult {
             passed,
             nan_count,
             max_abs_diff,
@@ -772,31 +628,69 @@ impl ColdL3MoeFixture {
     }
 }
 
-fn measure_us_stats(warmup: usize, iters: usize, mut f: impl FnMut(usize)) -> (f64, f64, f64) {
+fn try_measure_us_stats<E>(
+    warmup: usize,
+    iters: usize,
+    mut f: impl FnMut(usize) -> Result<(), E>,
+) -> Result<(f64, f64, f64), E> {
     for w in 0..warmup {
-        f(w);
+        f(w)?;
     }
     let mut samples = Vec::with_capacity(iters);
     for i in 0..iters {
         let t0 = Instant::now();
-        f(warmup + i);
+        f(warmup + i)?;
         samples.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
     }
-    percentile_stats(&mut samples)
+    Ok(percentile_stats(&mut samples))
 }
 
-fn fill_pct_of_peak(rows: &mut [ThreadScaleSample]) -> f64 {
+fn measure_us_stats(warmup: usize, iters: usize, mut f: impl FnMut(usize)) -> (f64, f64, f64) {
+    let Ok(stats) = try_measure_us_stats::<std::convert::Infallible>(warmup, iters, |step| {
+        f(step);
+        Ok(())
+    });
+    stats
+}
+
+fn sweep_thread_scale(
+    topo: &CpuTopology,
+    candidates: Vec<usize>,
+    bytes_per_pass: usize,
+    pool_mib: f64,
+    warmup: usize,
+    iters: usize,
+    mut run_step: impl FnMut(usize, &mut SpinPool, usize),
+) -> (Vec<ThreadScaleSample>, f64) {
+    let mut rows: Vec<ThreadScaleSample> = candidates
+        .into_iter()
+        .enumerate()
+        .map(|(idx, threads)| {
+            let mut pool = SpinPool::with_topology(threads, topo);
+            pool.pin_main_thread();
+            let (median_us, min_us, p90_us) =
+                measure_us_stats(warmup, iters, |step| run_step(idx, &mut pool, step));
+            ThreadScaleSample {
+                threads: pool.num_threads(),
+                pool_mib,
+                median_us,
+                min_us,
+                p90_us,
+                achieved_gb_s: gb_per_sec(bytes_per_pass, median_us),
+                pct_of_peak: 0.0,
+            }
+        })
+        .collect();
     let peak = rows.iter().map(|r| r.achieved_gb_s).fold(0.0_f64, f64::max);
     if peak > 0.0 {
-        for r in rows {
+        for r in &mut rows {
             r.pct_of_peak = (r.achieved_gb_s / peak) * 100.0;
         }
     }
-    peak
+    (rows, peak)
 }
 
-/// Sweeps real Cold-L3 (`>= 256 MiB`) `1.08 MiB` MoE expert GEMV latency across CCX-aligned
-/// thread counts using CCX-contiguous [`SpinPool`] pinning (including real barrier tax).
+/// Sweeps Cold-L3 MoE expert GEMV latency across CCX-aligned thread counts.
 #[must_use]
 pub fn run_moe_gemv_thread_sweep(
     isa: CpuMoeIsa,
@@ -810,66 +704,20 @@ pub fn run_moe_gemv_thread_sweep(
 
     let mut out = vec![0.0f32; fix.out_len];
     let warmup = 4usize;
-    let mut rows: Vec<ThreadScaleSample> = build_moe_gemv_thread_candidates(topo)
-        .into_iter()
-        .enumerate()
-        .map(|(idx, threads)| {
-            let mut pool = SpinPool::with_topology(threads, topo);
-            pool.pin_main_thread();
-            let slot_base = (idx * (warmup + iters + 1)) % fix.num_slots;
-            let (median_us, min_us, p90_us, achieved_gb_s) =
-                fix.time_slots(&mut pool, isa, slot_base, warmup, iters, &mut out);
-            ThreadScaleSample {
-                threads: pool.num_threads(),
-                pool_mib: fix.pool_mib(),
-                median_us,
-                min_us,
-                p90_us,
-                achieved_gb_s,
-                pct_of_peak: 0.0,
-            }
-        })
-        .collect();
-    let _ = fill_pct_of_peak(&mut rows);
-    rows
-}
-
-fn bench_host_ram_read_for_threads(
-    buf: &[u64],
-    isa: CpuMoeIsa,
-    topo: &CpuTopology,
-    threads: usize,
-    iters: usize,
-) -> ThreadScaleSample {
-    let bytes = std::mem::size_of_val(buf);
-    let mut pool = SpinPool::with_topology(threads, topo);
-    pool.pin_main_thread();
-    let run_pass = |pool: &mut SpinPool| -> u64 {
-        let accum = AtomicU64::new(0);
-        let len = buf.len();
-        pool.run(|tid, nt| {
-            let local = sum_u64_stream(isa, &buf[(len * tid) / nt..(len * (tid + 1)) / nt]);
-            accum.fetch_add(local, Ordering::Relaxed);
-        });
-        black_box(accum.load(Ordering::Relaxed))
-    };
-
-    let (median_us, min_us, p90_us) = measure_us_stats(2, iters, |_| {
-        let _ = run_pass(&mut pool);
-    });
-    ThreadScaleSample {
-        threads: pool.num_threads(),
-        pool_mib: (bytes as f64) / (1024.0 * 1024.0),
-        median_us,
-        min_us,
-        p90_us,
-        achieved_gb_s: if median_us > 0.0 {
-            (bytes as f64) / (median_us * 1_000.0)
-        } else {
-            0.0
+    sweep_thread_scale(
+        topo,
+        build_moe_gemv_thread_candidates(topo),
+        fix.slot_bytes,
+        fix.pool_mib(),
+        warmup,
+        iters,
+        |idx, pool, step| {
+            let slot = (idx * (warmup + iters + 1) + step) % fix.num_slots;
+            fix.run_slot(pool, isa, slot, &mut out);
+            black_box(out.as_ptr());
         },
-        pct_of_peak: 0.0,
-    }
+    )
+    .0
 }
 
 /// Runs the Cold-L3 (`>= 256 MiB`) host DRAM sequential-read sweep across `SpinPool` thread counts.
@@ -878,7 +726,6 @@ pub fn run_host_ram_sweep(
     isa: CpuMoeIsa,
     topo: &CpuTopology,
     selected_threads: usize,
-    full_sweep: bool,
     iters: usize,
 ) -> (Vec<ThreadScaleSample>, f64) {
     let mut buf = vec![0u64; COLD_L3_TARGET_BYTES / 8];
@@ -891,18 +738,24 @@ pub fn run_host_ram_sweep(
             }
         });
     }
-    let sweep_iters = iters.clamp(6, 14);
-    let counts = if full_sweep {
-        build_thread_sweep(topo, selected_threads)
-    } else {
-        vec![selected_threads]
-    };
-    let mut rows: Vec<ThreadScaleSample> = counts
-        .into_iter()
-        .map(|t| bench_host_ram_read_for_threads(&buf, isa, topo, t, sweep_iters))
-        .collect();
-    let peak = fill_pct_of_peak(&mut rows);
-    (rows, peak)
+    let bytes = std::mem::size_of_val(buf.as_slice());
+    let len = buf.len();
+    sweep_thread_scale(
+        topo,
+        build_thread_sweep(topo, selected_threads),
+        bytes,
+        (bytes as f64) / (1024.0 * 1024.0),
+        2,
+        iters.clamp(6, 14),
+        |_, pool, _| {
+            let accum = AtomicU64::new(0);
+            pool.run(|tid, nt| {
+                let local = sum_u64_stream(isa, &buf[(len * tid) / nt..(len * (tid + 1)) / nt]);
+                accum.fetch_add(local, Ordering::Relaxed);
+            });
+            black_box(accum.load(Ordering::Relaxed));
+        },
+    )
 }
 
 /// Measures the median empty `SpinPool::run` dispatch barrier latency in microseconds.
@@ -916,34 +769,7 @@ pub fn measure_spin_pool_empty_launch_us(pool: &mut SpinPool, warmup: usize, ite
     .0
 }
 
-fn compare_f32_outputs(actual: &[f32], reference: &[f32]) -> (usize, f32, f32) {
-    let (mut nan_count, mut max_abs_diff, mut dot, mut norm_a, mut norm_r) =
-        (0usize, 0.0_f32, 0.0_f64, 0.0_f64, 0.0_f64);
-    for (&a, &r) in actual.iter().zip(reference.iter()) {
-        if !a.is_finite() || !r.is_finite() {
-            nan_count += 1;
-            continue;
-        }
-        max_abs_diff = max_abs_diff.max((a - r).abs());
-        let (af, rf) = (f64::from(a), f64::from(r));
-        dot += af * rf;
-        norm_a += af * af;
-        norm_r += rf * rf;
-    }
-    let cos_sim = if nan_count > 0 {
-        0.0_f32
-    } else if norm_a == 0.0 && norm_r == 0.0 {
-        1.0_f32
-    } else if norm_a == 0.0 || norm_r == 0.0 {
-        0.0_f32
-    } else {
-        (dot / (norm_a.sqrt() * norm_r.sqrt())).clamp(-1.0, 1.0) as f32
-    };
-    (nan_count, max_abs_diff, cos_sim)
-}
-
-/// Benchmarks one Cold-L3 (`>= 256 MiB`) MoE operator across each ISA in `isas`,
-/// running NaN-canary + differential correctness checks before timing.
+/// Benchmarks one Cold-L3 MoE operator across `isas` with NaN-canary + differential checks.
 #[must_use]
 pub fn bench_moe_spec(
     pool: &mut SpinPool,
@@ -953,21 +779,6 @@ pub fn bench_moe_spec(
     iters: usize,
     host_ram_ceiling_gb_s: f64,
 ) -> Vec<CpuOpBenchSample> {
-    bench_moe_spec_with_verify(pool, spec, isas, warmup, iters, host_ram_ceiling_gb_s, true)
-}
-
-/// Benchmarks one Cold-L3 (`>= 256 MiB`) MoE operator across each ISA in `isas`,
-/// with optional NaN-canary + differential correctness verification.
-#[must_use]
-pub fn bench_moe_spec_with_verify(
-    pool: &mut SpinPool,
-    spec: &MoeOpSpec,
-    isas: &[CpuMoeIsa],
-    warmup: usize,
-    iters: usize,
-    host_ram_ceiling_gb_s: f64,
-    verify: bool,
-) -> Vec<CpuOpBenchSample> {
     let iters = iters.max(1);
     let fix = ColdL3MoeFixture::new(*spec, resolve_cpu_moe_isa(), pool, 2);
     let mut out = vec![f32::NAN; fix.out_len];
@@ -976,10 +787,13 @@ pub fn bench_moe_spec_with_verify(
     isas.iter()
         .enumerate()
         .map(|(isa_idx, &isa)| {
-            let correctness = verify.then(|| fix.verify_slot0(pool, isa));
+            let correctness = Some(fix.verify_slot0(pool, isa));
             let slot_base = (isa_idx * (warmup + iters + 1)) % fix.num_slots;
-            let (median_us, min_us, p90_us, achieved_gb_s) =
-                fix.time_slots(pool, isa, slot_base, warmup, iters, &mut out);
+            let (median_us, min_us, p90_us) = measure_us_stats(warmup, iters, |step| {
+                fix.run_slot(pool, isa, (slot_base + step) % fix.num_slots, &mut out);
+                black_box(out.as_ptr());
+            });
+            let achieved_gb_s = gb_per_sec(fix.slot_bytes, median_us);
             CpuOpBenchSample {
                 op: spec.name.to_owned(),
                 fmt: spec.fmt,
@@ -1003,46 +817,25 @@ pub fn bench_moe_spec_with_verify(
         .collect()
 }
 
-struct TempFileGuard(PathBuf);
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-#[inline]
-fn xorshift64(state: &mut u64) -> u64 {
-    let mut x = *state;
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    *state = x;
-    x
-}
-
 /// Benchmarks `ReadOnlyMmap` random small-row lookup latency under `MADV_NOHUGEPAGE + MADV_RANDOM`.
 pub fn bench_ple_mmap_random_lookup(
     warmup: usize,
     iters: usize,
 ) -> Result<PleMmapBenchSample, String> {
-    let iters = iters.max(1);
-    let path = env::temp_dir().join(format!("xedeek-cpu-doctor-ple-{}.bin", std::process::id()));
-    let _guard = TempFileGuard(path.clone());
-
-    {
-        let mut file = File::create(&path).map_err(|e| format!("create temp PLE file: {e}"))?;
-        let chunk: Vec<u8> = (0usize..1024 * 1024)
-            .map(|i| ((i.wrapping_mul(31) ^ 0xA5) & 0xFF) as u8)
-            .collect();
-        for _ in 0..(PLE_MMAP_BYTES / chunk.len()) {
-            file.write_all(&chunk)
-                .map_err(|e| format!("write temp PLE file: {e}"))?;
-        }
-        file.flush()
-            .map_err(|e| format!("flush temp PLE file: {e}"))?;
+    let mut file = open_unlinked_temp_file(&env::temp_dir())
+        .map_err(|e| format!("create temp PLE file: {e}"))?;
+    let chunk: Vec<u8> = (0usize..1024 * 1024)
+        .map(|i| ((i.wrapping_mul(31) ^ 0xA5) & 0xFF) as u8)
+        .collect();
+    for _ in 0..(PLE_MMAP_BYTES / chunk.len()) {
+        file.write_all(&chunk)
+            .map_err(|e| format!("write temp PLE file: {e}"))?;
     }
+    file.flush()
+        .map_err(|e| format!("flush temp PLE file: {e}"))?;
 
-    let mmap = ReadOnlyMmap::open(&path).map_err(|e| format!("open ReadOnlyMmap: {e}"))?;
+    let mmap = ReadOnlyMmap::from_file(&file).map_err(|e| format!("open ReadOnlyMmap: {e}"))?;
+    drop(file);
     mmap.advise_nohugepage()
         .map_err(|e| format!("advise_nohugepage: {e}"))?;
     mmap.advise_random()
@@ -1056,28 +849,21 @@ pub fn bench_ple_mmap_random_lookup(
 
     let (num_rows, row_u32s) = (mmap.len() / PLE_ROW_BYTES, PLE_ROW_BYTES / 4);
     let mut rng = 0x1234_5678_9abc_def1u64;
-    let run_batch = |rng_state: &mut u64| -> Result<u32, String> {
+    let (med_us, min_us, p90_us) = try_measure_us_stats(warmup, iters.max(1), |_| {
         let mut checksum = 0u32;
         for _ in 0..PLE_LOOKUPS_PER_BATCH {
-            let row = (xorshift64(rng_state) as usize) % num_rows;
+            let row = (splitmix64(&mut rng) as usize) % num_rows;
             let slice = mmap
                 .slice_u32(row * PLE_ROW_BYTES, row_u32s)
                 .map_err(|e| format!("slice_u32: {e}"))?;
             checksum ^= slice.iter().fold(0u32, |a, &v| a.wrapping_add(v));
         }
-        Ok(black_box(checksum))
-    };
-
-    for _ in 0..warmup {
-        let _ = run_batch(&mut rng)?;
-    }
-    let mut samples_ns = Vec::with_capacity(iters);
-    for _ in 0..iters {
-        let t0 = Instant::now();
-        let _ = run_batch(&mut rng)?;
-        samples_ns.push(t0.elapsed().as_secs_f64() * 1e9 / (PLE_LOOKUPS_PER_BATCH as f64));
-    }
-    let (ns_per_lookup, min_ns_per_lookup, p90_ns_per_lookup) = percentile_stats(&mut samples_ns);
+        black_box(checksum);
+        Ok::<(), String>(())
+    })?;
+    let scale = 1_000.0 / (PLE_LOOKUPS_PER_BATCH as f64);
+    let (ns_per_lookup, min_ns_per_lookup, p90_ns_per_lookup) =
+        (med_us * scale, min_us * scale, p90_us * scale);
     Ok(PleMmapBenchSample {
         op: "ple_mmap_random_lookup",
         file_mib: (mmap.len() as f64) / (1024.0 * 1024.0),
@@ -1094,8 +880,7 @@ pub fn bench_ple_mmap_random_lookup(
     })
 }
 
-/// Runs the full CPU doctor probe: host RAM sweep, `SpinPool` barrier latency, Cold-L3 ISA A/B,
-/// and PLE `ReadOnlyMmap` lookup latency.
+/// Runs the full CPU doctor probe: host RAM sweep, `SpinPool` floor, Cold-L3 ISA A/B, and PLE mmap.
 #[must_use]
 pub fn run_cpu_doctor_probe(threads_override: Option<usize>) -> CpuDoctorReport {
     let topo = detect_cpu_topology();
@@ -1106,7 +891,7 @@ pub fn run_cpu_doctor_probe(threads_override: Option<usize>) -> CpuDoctorReport 
         .clamp(1, max_logical);
 
     let (thread_scaling, host_ram_peak_gb_s) =
-        run_host_ram_sweep(active_isa, &topo, initial_threads, true, 10);
+        run_host_ram_sweep(active_isa, &topo, initial_threads, 10);
     let optimal_moe_cpu_threads = threads_override.map_or_else(
         || {
             select_optimal_moe_gemv_threads(
@@ -1193,30 +978,6 @@ mod tests {
         assert_eq!(res.nan_count, 0, "{}", spec.name);
         assert!(res.max_abs_diff <= CPU_DIFF_MAX_ABS_TOL, "{}", spec.name);
         assert!(res.cos_sim >= CPU_DIFF_MIN_COS_SIM, "{}", spec.name);
-    }
-
-    #[test]
-    fn select_optimal_moe_threads_picks_first_physical_knee_at_93_pct() {
-        let samples = [
-            scale_sample(1, 18.0),
-            scale_sample(2, 30.0),
-            scale_sample(4, 38.0),
-            scale_sample(6, 47.0),
-            scale_sample(8, 49.5),
-            scale_sample(16, 50.0),
-        ];
-        assert_eq!(select_optimal_moe_threads(&samples, 8), 6);
-    }
-
-    #[test]
-    fn select_optimal_moe_threads_falls_back_to_smt_only_when_physical_below_knee() {
-        let samples = [
-            scale_sample(4, 35.0),
-            scale_sample(8, 50.0),
-            scale_sample(12, 57.0),
-            scale_sample(16, 60.0),
-        ];
-        assert_eq!(select_optimal_moe_threads(&samples, 8), 12);
     }
 
     #[test]
@@ -1330,7 +1091,7 @@ mod tests {
     #[test]
     fn select_faster_isa_skips_failed_correctness_candidate() {
         let mut fast_broken = op_sample(MoeWeightFormat::W4A16G128, CpuMoeIsa::Avx512, 99.0);
-        fast_broken.correctness = Some(CpuOpCorrectnessResult {
+        fast_broken.correctness = Some(OpCorrectnessResult {
             passed: false,
             nan_count: 1,
             max_abs_diff: 0.5,
@@ -1338,7 +1099,7 @@ mod tests {
             note: Some("canary nan".into()),
         });
         let mut slower_ok = op_sample(MoeWeightFormat::W4A16G128, CpuMoeIsa::Avx2, 48.0);
-        slower_ok.correctness = Some(CpuOpCorrectnessResult {
+        slower_ok.correctness = Some(OpCorrectnessResult {
             passed: true,
             nan_count: 0,
             max_abs_diff: 1e-5,

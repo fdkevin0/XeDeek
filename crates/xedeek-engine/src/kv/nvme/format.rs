@@ -81,7 +81,7 @@ impl PrefixHash {
         let mut out = [0u8; 16];
         let ok = s.len() == 32
             && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            && hex::decode_to_slice(s, &mut out).is_ok();
+            && xedeek_core::hex_decode_to_slice(s, &mut out);
         check_err!(ok, KvError::NvmeInvalidHash(s.to_owned()));
         Ok(Self(out))
     }
@@ -89,17 +89,17 @@ impl PrefixHash {
     /// Encodes the hash as a 32-byte lowercase ASCII hex array.
     pub fn to_hex_bytes(self) -> [u8; 32] {
         let mut out = [0u8; 32];
-        let _ = hex::encode_to_slice(self.0, &mut out);
+        let _ = xedeek_core::hex_encode_to_slice(&self.0, &mut out);
         out
     }
 
     /// Formats the hash as a 32-character lowercase hex `String`.
     pub fn to_hex(self) -> String {
-        hex::encode(self.0)
+        xedeek_core::hex_encode(&self.0)
     }
     /// Two-character hex shard directory prefix (e.g. `"ab"`).
     pub fn shard_prefix(self) -> String {
-        hex::encode(&self.0[..1])
+        xedeek_core::hex_encode(&self.0[..1])
     }
     /// Returns the raw 16-byte content hash.
     pub const fn as_bytes(self) -> [u8; 16] {

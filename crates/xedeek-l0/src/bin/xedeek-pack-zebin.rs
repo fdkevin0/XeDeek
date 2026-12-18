@@ -116,7 +116,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let sha_hex = hex::encode(verified.payload_sha256());
+    let sha_hex = xedeek_core::hex_encode(verified.payload_sha256());
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     println!(
         "packed {} units ({} blobs, {} kernels, arch={}) -> {} ({} bytes / {:.2} MiB, sha256={}) in {:.1} ms",

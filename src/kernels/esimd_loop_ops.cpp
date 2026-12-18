@@ -1,9 +1,6 @@
-#include "kernels/esimd_loop_ops.hpp"
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <stdexcept>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/sycl.hpp>
 
@@ -11,6 +8,9 @@
 #include "kernels/esimd_lsc_props.hpp"
 
 namespace xedeek::kernels {
+
+inline constexpr int kInklingCrossPassRank = 64;
+inline constexpr int kInklingDsparkCands = 256;
 
 namespace esimd = sycl::ext::intel::esimd;
 
@@ -835,46 +835,6 @@ SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline void inkling_attn_prep
 }
 
 template <bool kIsGlobal>
-sycl::event launch_inkling_attn_prep_store_impl(
-    sycl::queue& q, sycl::half* qrgs, const sycl::half* k_proj, const sycl::half* v_proj,
-    const sycl::half* in_k, const sycl::half* in_v, const float* k_sconv_w, const float* v_sconv_w,
-    const sycl::half* k_sconv_proj, const sycl::half* v_sconv_proj, sycl::half* k_ring,
-    sycl::half* v_ring, const float* q_clip_scale, const float* rel_clip_scale, sycl::half* k_cache,
-    sycl::half* v_cache, int num_heads, int num_kv_heads, int head_dim, int d_rel, int hidden,
-    int max_kv_slots, float qk_clip, float rel_clip, float eps, int pos_imm,
-    const int32_t* pos_dev) {
-  constexpr int kThreads = 4;
-  constexpr uint32_t kSlmBytes = kIsGlobal ? (8u * sizeof(float)) : (4u * sizeof(float));
-  const int r_wgs = (num_heads + kThreads - 1) / kThreads;
-  const int total_wgs = num_heads + r_wgs + 2 * num_kv_heads;
-  const int q_dim = num_heads * head_dim;
-  const int kv_dim = num_kv_heads * head_dim;
-
-  return q.parallel_for(
-      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(total_wgs), kThreads),
-                        sycl::range<2>(1, kThreads)),
-      [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-        esimd::slm_init<kSlmBytes>();
-        const int kind_id = static_cast<int>(item.get_group(0));
-        const int lid = static_cast<int>(item.get_local_id(1));
-        const int p = (pos_dev != nullptr) ? pos_dev[0] : pos_imm;
-        if constexpr (!kIsGlobal) {
-          inkling_attn_prep_store_body<false, false>(
-              kind_id, lid, p, num_heads, head_dim, qrgs, q_clip_scale, qk_clip, r_wgs, d_rel,
-              q_dim, rel_clip_scale, rel_clip, num_kv_heads, k_proj, v_proj, k_sconv_w, v_sconv_w,
-              nullptr, nullptr, nullptr, nullptr, k_ring, v_ring, k_cache, v_cache, nullptr,
-              nullptr, 0, kv_dim, eps, max_kv_slots);
-        } else {
-          inkling_attn_prep_store_body<true, false>(
-              kind_id, lid, p, num_heads, head_dim, qrgs, q_clip_scale, qk_clip, r_wgs, d_rel,
-              q_dim, rel_clip_scale, rel_clip, num_kv_heads, k_proj, v_proj, k_sconv_w, v_sconv_w,
-              k_sconv_proj, v_sconv_proj, in_k, in_v, k_ring, v_ring, k_cache, v_cache, nullptr,
-              nullptr, hidden, kv_dim, eps, max_kv_slots);
-        }
-      });
-}
-
-template <bool kIsGlobal>
 sycl::event launch_inkling_attn_prep_store_q8_impl(
     sycl::queue& q, sycl::half* qrgs, const sycl::half* k_proj, const sycl::half* v_proj,
     const sycl::half* in_k, const sycl::half* in_v, const float* k_sconv_w, const float* v_sconv_w,
@@ -916,44 +876,11 @@ sycl::event launch_inkling_attn_prep_store_q8_impl(
 
 }  // namespace
 
-sycl::event launch_inkling_attn_prep_store(
-    sycl::queue& q, sycl::half* qrgs, const sycl::half* k_proj, const sycl::half* v_proj,
-    const sycl::half* in_k, const sycl::half* in_v, const float* k_sconv_w, const float* v_sconv_w,
-    const sycl::half* k_sconv_proj, const sycl::half* v_sconv_proj, sycl::half* k_ring,
-    sycl::half* v_ring, const float* q_clip_scale, const float* rel_clip_scale, sycl::half* k_cache,
-    sycl::half* v_cache, int num_heads, int num_kv_heads, int head_dim, int d_rel, int hidden,
-    int max_kv_slots, bool is_global, float qk_clip, float rel_clip, float eps, int pos_imm,
-    const int32_t* pos_dev) {
-  return is_global ? launch_inkling_attn_prep_store_impl<true>(
-                         q, qrgs, k_proj, v_proj, in_k, in_v, k_sconv_w, v_sconv_w, k_sconv_proj,
-                         v_sconv_proj, k_ring, v_ring, q_clip_scale, rel_clip_scale, k_cache,
-                         v_cache, num_heads, num_kv_heads, head_dim, d_rel, hidden, max_kv_slots,
-                         qk_clip, rel_clip, eps, pos_imm, pos_dev)
-                   : launch_inkling_attn_prep_store_impl<false>(
-                         q, qrgs, k_proj, v_proj, in_k, in_v, k_sconv_w, v_sconv_w, k_sconv_proj,
-                         v_sconv_proj, k_ring, v_ring, q_clip_scale, rel_clip_scale, k_cache,
-                         v_cache, num_heads, num_kv_heads, head_dim, d_rel, hidden, max_kv_slots,
-                         qk_clip, rel_clip, eps, pos_imm, pos_dev);
-}
-
-sycl::event launch_inkling_attn_prep_store_q8(
-    sycl::queue& q, sycl::half* qrgs, const sycl::half* k_proj, const sycl::half* v_proj,
-    const sycl::half* in_k, const sycl::half* in_v, const float* k_sconv_w, const float* v_sconv_w,
-    const sycl::half* k_sconv_proj, const sycl::half* v_sconv_proj, sycl::half* k_ring,
-    sycl::half* v_ring, const float* q_clip_scale, const float* rel_clip_scale, int8_t* k_cache,
-    float* k_scales, int8_t* v_cache, float* v_scales, int num_heads, int num_kv_heads,
-    int head_dim, int d_rel, int hidden, int max_kv_slots, bool is_global, float qk_clip,
-    float rel_clip, float eps, int pos_imm, const int32_t* pos_dev) {
-  return is_global ? launch_inkling_attn_prep_store_q8_impl<true>(
-                         q, qrgs, k_proj, v_proj, in_k, in_v, k_sconv_w, v_sconv_w, k_sconv_proj,
-                         v_sconv_proj, k_ring, v_ring, q_clip_scale, rel_clip_scale, k_cache,
-                         k_scales, v_cache, v_scales, num_heads, num_kv_heads, head_dim, d_rel,
-                         hidden, max_kv_slots, qk_clip, rel_clip, eps, pos_imm, pos_dev)
-                   : launch_inkling_attn_prep_store_q8_impl<false>(
-                         q, qrgs, k_proj, v_proj, in_k, in_v, k_sconv_w, v_sconv_w, k_sconv_proj,
-                         v_sconv_proj, k_ring, v_ring, q_clip_scale, rel_clip_scale, k_cache,
-                         k_scales, v_cache, v_scales, num_heads, num_kv_heads, head_dim, d_rel,
-                         hidden, max_kv_slots, qk_clip, rel_clip, eps, pos_imm, pos_dev);
+void anchor_loop_ops_kernels(void (**out)()) {
+  *out++ = reinterpret_cast<void (*)()>(&launch_inkling_attn_prep_store_q8_impl<true>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_inkling_attn_prep_store_q8_impl<false>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_inkling_moe_gate_up_swiglu_impl<1>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_inkling_moe_gate_up_swiglu_impl<2>);
 }
 
 namespace {
@@ -1764,24 +1691,6 @@ sycl::event launch_inkling_moe_down_sconv_res(
       });
 }
 
-sycl::event launch_inkling_moe_gate_up_swiglu(sycl::queue& q, const sycl::half* x,
-                                              const uint32_t* experts_qw,
-                                              const sycl::half* experts_sc,
-                                              const int32_t* active_expert_ids, sycl::half* out_mid,
-                                              int num_active, int inter, int hidden, float gate_cap,
-                                              float up_cap) {
-  const int total_tiles = num_active * (inter / W4A16G128Spec::kTileN);
-  const int num_k_groups = hidden / W4A16G128Spec::kGroupSize;
-  if (total_tiles <= 1024 && num_k_groups >= 8) {
-    return launch_inkling_moe_gate_up_swiglu_impl<2>(q, x, experts_qw, experts_sc,
-                                                     active_expert_ids, out_mid, num_active, inter,
-                                                     hidden, gate_cap, up_cap);
-  }
-  return launch_inkling_moe_gate_up_swiglu_impl<1>(q, x, experts_qw, experts_sc, active_expert_ids,
-                                                   out_mid, num_active, inter, hidden, gate_cap,
-                                                   up_cap);
-}
-
 sycl::event launch_inkling_f16_softcap_argmax(sycl::queue& q, const sycl::half* logits_f16,
                                               float* logits_f32_out, int32_t* out_token,
                                               const uint32_t* draft_vocab_map, float* argmax_vals,
@@ -1878,221 +1787,6 @@ sycl::event launch_inkling_f16_softcap_argmax(sycl::queue& q, const sycl::half* 
         const int32_t best = argmax_idx_tie_low<kNumWgs>(vals, idxs, esimd::hmax<float>(vals));
         out_token[0] =
             (draft_vocab_map != nullptr) ? static_cast<int32_t>(draft_vocab_map[best]) : best;
-      });
-}
-
-// --- Batched Speculative Verify (M = 1..8) Kernels for Real Inkling-2-Mini ---
-
-template <int kSplitK>
-sycl::event launch_inkling_w4a16_batched_f32_impl(sycl::queue& q, const sycl::half* x,
-                                                  const uint32_t* qweight, const sycl::half* scales,
-                                                  sycl::half* y, int m, int n, int k) {
-  constexpr int kTileN = W4A16G128Spec::kTileN, kGroup = W4A16G128Spec::kGroupSize;
-  constexpr int kWgTiles = (kSplitK == 1) ? 16 : ((kSplitK == 3) ? 4 : ((kSplitK == 6) ? 2 : 4));
-  constexpr int kLocal = kWgTiles * kSplitK;
-  constexpr uint32_t kSlmBytes =
-      (kSplitK > 1) ? static_cast<uint32_t>(kLocal * 2 * kTileN * sizeof(float)) : 0u;
-
-  const int num_n_tiles = n / kTileN;
-  const int num_wgs = (num_n_tiles + kWgTiles - 1) / kWgTiles;
-  const int num_k_groups = k / kGroup;
-  const int num_pairs = (m + 1) / 2;
-
-  return q.parallel_for(
-      sycl::nd_range<2>(
-          sycl::range<2>(static_cast<size_t>(num_pairs), static_cast<size_t>(num_wgs) * kLocal),
-          sycl::range<2>(1, kLocal)),
-      [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-        if constexpr (kSplitK > 1) esimd::slm_init<kSlmBytes>();
-        const int pair_id = static_cast<int>(item.get_group(0));
-        const int lid = static_cast<int>(item.get_local_id(1));
-        const int local_t = lid / kSplitK, s = lid % kSplitK;
-        const int nt = static_cast<int>(item.get_group(1)) * kWgTiles + local_t;
-
-        const int tok0 = pair_id * 2, tok1 = tok0 + 1;
-        const bool has1 = (tok1 < m);
-        const int kg_begin = (s * num_k_groups) / kSplitK;
-        const int kg_end = ((s + 1) * num_k_groups) / kSplitK;
-        esimd::simd<float, kTileN> acc0 = 0.0f, acc1 = 0.0f;
-
-        if (nt < num_n_tiles && kg_begin < kg_end) {
-          const sycl::half* x0_base = x + static_cast<size_t>(tok0) * static_cast<size_t>(k);
-          const sycl::half* x1_base =
-              x + static_cast<size_t>(has1 ? tok1 : tok0) * static_cast<size_t>(k);
-          const uint32_t* w_base = qweight + static_cast<size_t>(nt) * num_k_groups * 256u;
-          const sycl::half* s_base = scales + static_cast<size_t>(nt) * num_k_groups * kTileN;
-          esimd::simd<float, kTileN> d0 = 0.0f, d1 = 0.0f;
-          for (int kg = kg_begin; kg < kg_end; ++kg) {
-            w4a16_accum_kgroup<true, false>(w_base + static_cast<size_t>(kg) * 256u, nullptr,
-                                            x0_base + static_cast<size_t>(kg) * kGroup,
-                                            x1_base + static_cast<size_t>(kg) * kGroup,
-                                            s_base + static_cast<size_t>(kg) * kTileN, nullptr,
-                                            has1, acc0, d0, acc1, d1);
-          }
-        }
-
-        constexpr auto kStoreProps = xedeek::esimd_lsc::kStoreStream32;
-        if constexpr (kSplitK > 1) {
-          slm_store_reduce2<kSplitK, kTileN>(lid, local_t, s, acc0, acc1, has1);
-          if (s != 0) return;
-        }
-        if (nt < num_n_tiles) {
-          esimd::block_store<sycl::half, kTileN>(
-              y + static_cast<size_t>(tok0) * static_cast<size_t>(n) + nt * kTileN,
-              esimd::simd<sycl::half, kTileN>(acc0), kStoreProps);
-          if (has1) {
-            esimd::block_store<sycl::half, kTileN>(
-                y + static_cast<size_t>(tok1) * static_cast<size_t>(n) + nt * kTileN,
-                esimd::simd<sycl::half, kTileN>(acc1), kStoreProps);
-          }
-        }
-      });
-}
-
-sycl::event launch_inkling_w4a16_batched_f32(sycl::queue& q, const sycl::half* x,
-                                             const uint32_t* qweight, const sycl::half* scales,
-                                             sycl::half* y, int m, int n, int k, int split_k) {
-  switch (split_k) {
-    case 1:
-      return launch_inkling_w4a16_batched_f32_impl<1>(q, x, qweight, scales, y, m, n, k);
-    case 3:
-      return launch_inkling_w4a16_batched_f32_impl<3>(q, x, qweight, scales, y, m, n, k);
-    default:
-      return launch_inkling_w4a16_batched_f32_impl<4>(q, x, qweight, scales, y, m, n, k);
-  }
-}
-
-sycl::event launch_inkling_moe_group_experts(sycl::queue& q, const int32_t* expert_ids, int m,
-                                             int top_k, int32_t* uniq_expert_id, int32_t* uniq_cnt,
-                                             int32_t* uniq_pair_idx, int32_t* num_uniq) {
-  const int total_pairs = m * top_k;
-  return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(1), sycl::range<1>(1)),
-                        [=](sycl::nd_item<1>) SYCL_ESIMD_KERNEL {
-                          int32_t n_u = 0;
-                          for (int p = 0; p < total_pairs; ++p) {
-                            const int32_t eid = expert_ids[p];
-                            if (eid < 0) continue;
-                            int32_t found = -1;
-                            for (int32_t u = 0; u < n_u; ++u) {
-                              if (uniq_expert_id[u] == eid && uniq_cnt[u] < 2) {
-                                found = u;
-                                break;
-                              }
-                            }
-                            if (found >= 0) {
-                              uniq_pair_idx[found * 8 + 1] = p;
-                              uniq_cnt[found] = 2;
-                            } else {
-                              uniq_expert_id[n_u] = eid;
-                              uniq_cnt[n_u] = 1;
-                              uniq_pair_idx[n_u * 8] = p;
-                              ++n_u;
-                            }
-                          }
-                          num_uniq[0] = n_u;
-                        });
-}
-
-sycl::event launch_inkling_moe_gate_up_swiglu_batched(
-    sycl::queue& q, const sycl::half* x_batch, const uint32_t* experts_qw,
-    const sycl::half* experts_sc, const int32_t* uniq_expert_id, const int32_t* uniq_cnt,
-    const int32_t* uniq_pair_idx, const int32_t* num_uniq, sycl::half* out_mid, int max_uniq,
-    int top_k, int inter, int hidden, float gate_cap, float up_cap) {
-  constexpr int kTileN = W4A16G128Spec::kTileN, kGroup = W4A16G128Spec::kGroupSize;
-  constexpr int kSplitK = 2, kWgTiles = 8, kLocal = kWgTiles * kSplitK;
-  constexpr uint32_t kSlmBytes = static_cast<uint32_t>(kLocal * 4 * kTileN * sizeof(float));
-
-  const int num_tiles = inter / kTileN;
-  const int total_tiles = max_uniq * num_tiles;
-  const int num_wgs = (total_tiles + kWgTiles - 1) / kWgTiles;
-  const int num_k_groups = hidden / kGroup;
-  const size_t expert_qw_stride = W4A16G128Spec::qweight_u32_count(2 * inter, hidden);
-  const size_t expert_sc_stride = W4A16G128Spec::scale_f16_count(2 * inter, hidden);
-
-  return q.parallel_for(
-      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
-                        sycl::range<1>(kLocal)),
-      [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-        esimd::slm_init<kSlmBytes>();
-        const int lid = static_cast<int>(item.get_local_id(0));
-        const int local_t = lid / kSplitK, s = lid % kSplitK;
-        const int linear_tile = static_cast<int>(item.get_group(0)) * kWgTiles + local_t;
-
-        bool valid = (linear_tile < total_tiles);
-        int u = 0, nt = 0;
-        int32_t slot = -1, cnt = 0;
-        if (valid) {
-          u = linear_tile / num_tiles;
-          if (u >= num_uniq[0]) {
-            valid = false;
-          } else {
-            nt = linear_tile - u * num_tiles;
-            slot = uniq_expert_id[u];
-            cnt = uniq_cnt[u];
-            if (slot < 0 || cnt <= 0) valid = false;
-          }
-        }
-
-        const bool has1 = valid && (cnt > 1);
-        const int32_t pair0 = valid ? uniq_pair_idx[u * 8] : 0;
-        const int32_t pair1 = has1 ? uniq_pair_idx[u * 8 + 1] : pair0;
-        esimd::simd<float, kTileN> gate_acc0 = 0.0f, up_acc0 = 0.0f, gate_acc1 = 0.0f,
-                                   up_acc1 = 0.0f;
-
-        if (valid) {
-          const uint32_t* slot_qw = experts_qw + static_cast<size_t>(slot) * expert_qw_stride;
-          const sycl::half* slot_sc = experts_sc + static_cast<size_t>(slot) * expert_sc_stride;
-          const size_t gate_w_base = static_cast<size_t>(2 * nt) * num_k_groups * 256u;
-          const size_t up_w_base = static_cast<size_t>(2 * nt + 1) * num_k_groups * 256u;
-          const size_t gate_s_base = static_cast<size_t>(2 * nt) * num_k_groups * kTileN;
-          const size_t up_s_base = static_cast<size_t>(2 * nt + 1) * num_k_groups * kTileN;
-
-          const int tok0 = pair0 / top_k;
-          const int tok1 = pair1 / top_k;
-          const sycl::half* x0_base =
-              x_batch + static_cast<size_t>(tok0) * static_cast<size_t>(hidden);
-          const sycl::half* x1_base =
-              x_batch + static_cast<size_t>(tok1) * static_cast<size_t>(hidden);
-          const int kg_begin = (s * num_k_groups) / kSplitK;
-          const int kg_end = ((s + 1) * num_k_groups) / kSplitK;
-
-          for (int kg = kg_begin; kg < kg_end; ++kg) {
-            w4a16_accum_kgroup<true, true>(slot_qw + gate_w_base + static_cast<size_t>(kg) * 256u,
-                                           slot_qw + up_w_base + static_cast<size_t>(kg) * 256u,
-                                           x0_base + static_cast<size_t>(kg) * kGroup,
-                                           x1_base + static_cast<size_t>(kg) * kGroup,
-                                           slot_sc + gate_s_base + static_cast<size_t>(kg) * kTileN,
-                                           slot_sc + up_s_base + static_cast<size_t>(kg) * kTileN,
-                                           has1, gate_acc0, up_acc0, gate_acc1, up_acc1);
-          }
-        }
-
-        const uint32_t my_off = static_cast<uint32_t>(lid * 4 * kTileN) * sizeof(float);
-        esimd::slm_block_store<float, kTileN>(my_off, gate_acc0);
-        esimd::slm_block_store<float, kTileN>(my_off + kTileN * sizeof(float), up_acc0);
-        esimd::slm_block_store<float, kTileN>(my_off + 2 * kTileN * sizeof(float), gate_acc1);
-        esimd::slm_block_store<float, kTileN>(my_off + 3 * kTileN * sizeof(float), up_acc1);
-        esimd::barrier();
-
-        if (valid && s == 0) {
-          const uint32_t off1 =
-              static_cast<uint32_t>((local_t * kSplitK + 1) * 4 * kTileN) * sizeof(float);
-          gate_acc0 += esimd::slm_block_load<float, kTileN>(off1);
-          up_acc0 += esimd::slm_block_load<float, kTileN>(off1 + kTileN * sizeof(float));
-          if (has1) {
-            gate_acc1 += esimd::slm_block_load<float, kTileN>(off1 + 2 * kTileN * sizeof(float));
-            up_acc1 += esimd::slm_block_load<float, kTileN>(off1 + 3 * kTileN * sizeof(float));
-          }
-          constexpr auto kStoreProps = xedeek::esimd_lsc::kStoreStream32;
-          const auto mid0 = eval_softcap_swiglu<kTileN>(gate_acc0, up_acc0, gate_cap, up_cap);
-          esimd::block_store<sycl::half, kTileN>(
-              out_mid + static_cast<size_t>(pair0) * inter + nt * kTileN, mid0, kStoreProps);
-          if (has1) {
-            const auto mid1 = eval_softcap_swiglu<kTileN>(gate_acc1, up_acc1, gate_cap, up_cap);
-            esimd::block_store<sycl::half, kTileN>(
-                out_mid + static_cast<size_t>(pair1) * inter + nt * kTileN, mid1, kStoreProps);
-          }
-        }
       });
 }
 

@@ -249,35 +249,15 @@ impl CausalTarget for InklingRunner {
         }
     }
 
-    fn load_ms(&self) -> f64 {
-        self.load_ms
+    crate::models::causal_target_methods! {
+        load_ms(self => self.load_ms);
+        reset_state(self => InklingRunner::reset_state(self));
+        prefill(self, ids, pos, cl, wl => self.prefill_tokens(ids, pos, cl, wl));
+        decode_one(self, tok, pos, wl => self.decode_one_token(tok, pos, wl));
     }
 
     fn enter_idle(&mut self) -> Result<(), EngineError> {
         self.runtime.enter_idle().map_err(EngineError::from)
-    }
-
-    fn reset_state(&mut self) -> Result<(), EngineError> {
-        InklingRunner::reset_state(self)
-    }
-
-    fn prefill(
-        &mut self,
-        prompt_ids: &[i32],
-        pos_start: usize,
-        compute_last: bool,
-        want_logits: bool,
-    ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        self.prefill_tokens(prompt_ids, pos_start, compute_last, want_logits)
-    }
-
-    fn decode_one(
-        &mut self,
-        token_id: i32,
-        pos: usize,
-        want_logits: bool,
-    ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        self.decode_one_token(token_id, pos, want_logits)
     }
 
     fn has_custom_speculative(&self) -> bool {

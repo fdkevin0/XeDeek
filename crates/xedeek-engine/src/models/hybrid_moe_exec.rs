@@ -10,20 +10,24 @@ use xedeek_hf::PackedExpertBank;
 use xedeek_l0::event::ROUTE_SPIN_BUDGET_US;
 use xedeek_l0::{
     DeviceArena, DeviceBuffer, Event, EventPool, ImmediateList, KernelCatalog, L0Context,
-    L0Runtime, MiscKernels, MoeKernels, Nvfp4Kernels, PinnedHostBuffer,
+    L0Runtime, MiscKernels, MoeKernels, PinnedHostBuffer,
 };
 
 use crate::causal_target::{
-    eval_cold_nvfp4_experts_f16, expert_quant_cpu_moe_fmt, upload_bytes_arena, upload_f32_arena,
-    DevSlice, ExpertByteLens, ExpertQuant, Nvfp4ColdExpertGroup, Nvfp4ColdExpertView,
-    UploadStagingRing,
+    eval_cold_nvfp4_experts_f16, expert_quant_cpu_moe_fmt, split_expert_bank, upload_bytes_arena,
+    upload_f32_arena, DevSlice, ExpertByteLens, ExpertQuant, Nvfp4ColdExpertGroup,
+    Nvfp4ColdExpertView, UploadStagingRing,
 };
 use crate::dflash2::kernels::moe_build_batch_hot_meta_dev;
+use crate::flash_next::model_types::HostLayerColdExperts;
 use crate::flash_next::moe_packs::{
-    moe_meta_addrs, MoeMetaMut, PrefillMoeScratch, MAX_ROUTED_EXPERTS_CAP,
-    PREFILL_META_GROUP_STRIDE, PREFILL_META_MAX_GROUPS, SIZEOF_PREFILL_MOE_META,
+    moe_meta_addrs, PrefillMoeScratch, MAX_ROUTED_EXPERTS_CAP, PREFILL_META_MAX_GROUPS,
+    SIZEOF_PREFILL_MOE_META,
 };
-use crate::flash_next::prefill::moe::resident_prefill_max_groups;
+use crate::flash_next::prefill::moe::{
+    launch_build_prefill_hot_meta_dev, pack_prefill_hot_and_cold_groups,
+    resident_prefill_max_groups,
+};
 use crate::flash_next::prep::budget::{MAX_VERIFY_M, PREFILL_CHUNK_M};
 use crate::flash_next::prep::hot_order::save_persisted_hot_order;
 use crate::flash_next::verify::verify_ws::{
@@ -31,7 +35,6 @@ use crate::flash_next::verify::verify_ws::{
     DEV_HOT_META_GROUP_SLOTS_OFF, DEV_HOT_META_GROUP_TOKS_OFF, DEV_HOT_META_GROUP_WTS_OFF,
     DEV_HOT_META_SIZE_BYTES, DEV_HOT_META_TOK_CNT_OFF, DEV_HOT_META_TOK_PAIRS_OFF,
 };
-use crate::kernels::{moe_w3a16_down_accum, moe_w4a16_gate_up_swiglu};
 use crate::lm_head::{dispatch_moe_dn_grouped, dispatch_moe_gu_grouped};
 use crate::policy::{ExpertResidencyTracker, SwapDecision};
 use crate::EngineError;
@@ -67,76 +70,32 @@ pub(crate) fn compute_expert_byte_lens(
 /// Owned per-layer host cold-expert buffers populated directly from HuggingFace Safetensors.
 #[derive(Default)]
 pub(crate) struct OwnedLayerExperts {
-    gu_qw: Vec<u32>,
-    gu_sc: Vec<u16>,
-    gu_nv_sc: Vec<u8>,
+    cold: HostLayerColdExperts,
     gu_nv_gs: Vec<f32>,
-    dn_qw: Vec<u32>,
-    dn_sc: Vec<u16>,
-    dn_nv_sc: Vec<u8>,
     dn_nv_gs: Vec<f32>,
-}
-
-fn split_bank(bank: PackedExpertBank) -> (Vec<u32>, Vec<u16>, Vec<u8>, Vec<f32>) {
-    match bank {
-        PackedExpertBank::W4a16 { qw, sc, .. } | PackedExpertBank::W3a16 { qw, sc, .. } => {
-            (qw, sc, Vec::new(), Vec::new())
-        }
-        PackedExpertBank::Nvfp4 {
-            qw,
-            sc,
-            global_scales,
-            ..
-        } => (qw, Vec::new(), sc, global_scales),
-    }
 }
 
 impl OwnedLayerExperts {
     pub(crate) fn from_banks(gu: PackedExpertBank, dn: PackedExpertBank) -> Self {
-        let (gu_qw, gu_sc, gu_nv_sc, gu_nv_gs) = split_bank(gu);
-        let (dn_qw, dn_sc, dn_nv_sc, dn_nv_gs) = split_bank(dn);
+        let (gu_qw, gu_sc, gu_nv_sc, gu_nv_gs) = split_expert_bank(gu);
+        let (dn_qw, dn_sc, dn_nv_sc, dn_nv_gs) = split_expert_bank(dn);
         Self {
-            gu_qw,
-            gu_sc,
-            gu_nv_sc,
+            cold: HostLayerColdExperts::from_heap(gu_qw, gu_sc, gu_nv_sc, dn_qw, dn_sc, dn_nv_sc),
             gu_nv_gs,
-            dn_qw,
-            dn_sc,
-            dn_nv_sc,
             dn_nv_gs,
         }
     }
 }
 
-fn slice_chunk<'a, T>(
-    buf: &'a [T],
-    idx: usize,
-    len: usize,
-    label: &str,
-) -> Result<&'a [T], EngineError> {
-    let off = idx * len;
-    buf.get(off..off + len)
-        .ok_or_else(|| EngineError::Runtime(format!("cold {label} slice out of bounds")))
-}
-
 /// Owned host-memory store for cold routed MoE experts (`W3A16`, `W4A16`, and `NVFP4`).
 pub(crate) struct OwnedExpertStore {
     layers: Vec<OwnedLayerExperts>,
-    gu_qw_u32: usize,
-    gu_sc_bytes: usize,
-    dn_qw_u32: usize,
-    dn_sc_bytes: usize,
+    lens: ExpertByteLens,
 }
 
 impl OwnedExpertStore {
     pub(crate) fn new(layers: Vec<OwnedLayerExperts>, lens: ExpertByteLens) -> Self {
-        Self {
-            layers,
-            gu_qw_u32: lens.gu_qw / 4,
-            gu_sc_bytes: lens.gu_sc,
-            dn_qw_u32: lens.dn_qw / 4,
-            dn_sc_bytes: lens.dn_sc,
-        }
+        Self { layers, lens }
     }
 
     fn layer(&self, layer: usize) -> Result<&OwnedLayerExperts, EngineError> {
@@ -146,44 +105,38 @@ impl OwnedExpertStore {
     }
 
     fn view(&self, layer: usize, eid: usize) -> Result<CpuExpertView<'_>, EngineError> {
-        let h = self.layer(layer)?;
-        Ok(CpuExpertView {
-            gate_up_qw: slice_chunk(&h.gu_qw, eid, self.gu_qw_u32, "gu_qw")?,
-            gate_up_sc: slice_chunk(&h.gu_sc, eid, self.gu_sc_bytes / 2, "gu_sc")?,
-            down_qw: slice_chunk(&h.dn_qw, eid, self.dn_qw_u32, "dn_qw")?,
-            down_sc: slice_chunk(&h.dn_sc, eid, self.dn_sc_bytes / 2, "dn_sc")?,
-        })
+        self.layer(layer)?.cold.view(
+            eid,
+            self.lens.gu_qw / 4,
+            self.lens.gu_sc / 2,
+            self.lens.dn_qw / 4,
+            self.lens.dn_sc / 2,
+        )
     }
 
     fn view_raw_bytes(&self, layer: usize, eid: usize) -> Result<[&[u8]; 4], EngineError> {
-        let h = self.layer(layer)?;
-        let gu_qw = cast_slice(slice_chunk(&h.gu_qw, eid, self.gu_qw_u32, "gu_qw")?);
-        let gu_sc = if h.gu_nv_sc.is_empty() {
-            cast_slice(slice_chunk(&h.gu_sc, eid, self.gu_sc_bytes / 2, "gu_sc")?)
-        } else {
-            slice_chunk(&h.gu_nv_sc, eid, self.gu_sc_bytes, "gu_nv_sc")?
-        };
-        let dn_qw = cast_slice(slice_chunk(&h.dn_qw, eid, self.dn_qw_u32, "dn_qw")?);
-        let dn_sc = if h.dn_nv_sc.is_empty() {
-            cast_slice(slice_chunk(&h.dn_sc, eid, self.dn_sc_bytes / 2, "dn_sc")?)
-        } else {
-            slice_chunk(&h.dn_nv_sc, eid, self.dn_sc_bytes, "dn_nv_sc")?
-        };
-        Ok([gu_qw, gu_sc, dn_qw, dn_sc])
+        self.layer(layer)?.cold.view_raw_bytes(
+            eid,
+            self.lens.gu_qw,
+            self.lens.gu_sc,
+            self.lens.dn_qw,
+            self.lens.dn_sc,
+        )
     }
 
     fn view_nvfp4(&self, layer: usize, eid: usize) -> Result<Nvfp4ColdExpertView<'_>, EngineError> {
-        let h = self.layer(layer)?;
         let [gate_s2, up_s2] = self.gu_global_scale_pair(layer, eid);
-        Ok(Nvfp4ColdExpertView {
-            gate_up_qw: slice_chunk(&h.gu_qw, eid, self.gu_qw_u32, "nvfp4 gu_qw")?,
-            gate_up_sc: slice_chunk(&h.gu_nv_sc, eid, self.gu_sc_bytes, "nvfp4 gu_sc")?,
+        let down_s2 = self.dn_global_scale(layer, eid);
+        self.layer(layer)?.cold.view_nvfp4(
+            eid,
+            self.lens.gu_qw / 4,
+            self.lens.gu_sc,
+            self.lens.dn_qw / 4,
+            self.lens.dn_sc,
             gate_s2,
             up_s2,
-            down_qw: slice_chunk(&h.dn_qw, eid, self.dn_qw_u32, "nvfp4 dn_qw")?,
-            down_sc: slice_chunk(&h.dn_nv_sc, eid, self.dn_sc_bytes, "nvfp4 dn_sc")?,
-            down_s2: self.dn_global_scale(layer, eid),
-        })
+            down_s2,
+        )
     }
 
     fn gu_global_scale_pair(&self, layer: usize, eid: usize) -> [f32; 2] {
@@ -583,12 +536,7 @@ impl HybridMoeExec {
         allow_eplb: bool,
         defer_residency: bool,
     ) -> Result<(), EngineError> {
-        let (hidden, inter, num_e, top_k) = (
-            self.cfg.hidden,
-            self.cfg.inter,
-            self.cfg.num_experts,
-            self.cfg.top_k,
-        );
+        let (num_e, top_k) = (self.cfg.num_experts, self.cfg.top_k);
         if self.cfg.hot_cap == num_e {
             let list = runtime.compute()?;
             return self.launch_m1_hot_experts(
@@ -664,45 +612,15 @@ impl HybridMoeExec {
             }
         }
         if !cold_eids.is_empty() {
-            let x_u16: &[u16] = cast_slice(&self.h_x_norm.as_bytes()[..hidden * 2]);
-            let y_u16: &mut [u16] = cast_slice_mut(&mut self.h_y_cpu.as_bytes_mut()[..hidden * 2]);
-            if let (Some(gu_fmt), Some(dn_fmt)) = (
-                expert_quant_cpu_moe_fmt(self.cfg.gu_quant),
-                expert_quant_cpu_moe_fmt(self.cfg.dn_quant),
-            ) {
-                let mut views = Vec::with_capacity(cold_eids.len());
-                for &eid in &cold_eids {
-                    views.push(self.expert_store.view(moe_idx, eid)?);
-                }
-                self.cpu_engine.eval_cold_experts_f16(
-                    gu_fmt, dn_fmt, x_u16, &views, &cold_wts, hidden, inter, y_u16,
-                )?;
-            } else if self.cfg.gu_quant == ExpertQuant::Nvfp4G16
-                && self.cfg.dn_quant == ExpertQuant::Nvfp4G16
-            {
-                let tok0 = [0usize];
-                let mut nv_groups = Vec::with_capacity(cold_eids.len());
-                for (i, &eid) in cold_eids.iter().enumerate() {
-                    nv_groups.push(Nvfp4ColdExpertGroup {
-                        expert: self.expert_store.view_nvfp4(moe_idx, eid)?,
-                        token_indices: &tok0,
-                        route_weights: &cold_wts[i..=i],
-                    });
-                }
-                eval_cold_nvfp4_experts_f16(
-                    x_u16,
-                    1,
-                    &nv_groups,
-                    hidden,
-                    inter,
-                    self.cfg.swiglu_gate_cap,
-                    self.cfg.swiglu_up_cap,
-                    y_u16,
-                )?;
-            } else {
-                return Err(self.mixed_cold_err());
-            }
-            self.upload_and_accum_cpu_out(ws_arena, runtime, catalog, sc.d_y_cpu, d_res, 1)?;
+            let tok0 = [0usize];
+            let groups: Vec<(usize, &[usize], &[f32])> = cold_eids
+                .iter()
+                .enumerate()
+                .map(|(i, &eid)| (eid, &tok0[..], &cold_wts[i..=i]))
+                .collect();
+            self.eval_cold_groups_and_upload(
+                moe_idx, 1, &groups, false, ws_arena, runtime, catalog, sc.d_y_cpu, d_res,
+            )?;
         }
 
         if allow_eplb && !defer_residency && self.cfg.enable_eplb && self.cfg.hot_cap > 0 {
@@ -729,12 +647,7 @@ impl HybridMoeExec {
         d_res: u64,
         defer_residency: bool,
     ) -> Result<(), EngineError> {
-        let (hidden, inter, num_e, top_k) = (
-            self.cfg.hidden,
-            self.cfg.inter,
-            self.cfg.num_experts,
-            self.cfg.top_k,
-        );
+        let (num_e, top_k) = (self.cfg.num_experts, self.cfg.top_k);
         if self.cfg.hot_cap == num_e {
             return self.launch_batch_hot_experts(
                 runtime,
@@ -814,58 +727,15 @@ impl HybridMoeExec {
             }
         }
         if n_cold > 0 {
-            let x_u16: &[u16] = cast_slice(&self.h_x_norm.as_bytes()[..m * hidden * 2]);
-            let y_u16: &mut [u16] =
-                cast_slice_mut(&mut self.h_y_cpu.as_bytes_mut()[..m * hidden * 2]);
-            if let (Some(gu_fmt), Some(dn_fmt)) = (
-                expert_quant_cpu_moe_fmt(self.cfg.gu_quant),
-                expert_quant_cpu_moe_fmt(self.cfg.dn_quant),
-            ) {
-                let mut groups = [EMPTY_BATCH_GROUP; 64];
-                for i in 0..n_cold {
-                    groups[i] = CpuExpertBatchGroup {
-                        expert: self.expert_store.view(moe_idx, cold_eids[i])?,
-                        num_tokens: cold_cnt[i],
-                        token_indices: cold_toks[i],
-                        route_weights: cold_wts[i],
-                    };
-                }
-                self.cpu_engine.eval_cold_experts_batch_f16(
-                    gu_fmt,
-                    dn_fmt,
-                    x_u16,
-                    m,
-                    &groups[..n_cold],
-                    hidden,
-                    inter,
-                    y_u16,
-                )?;
-            } else if self.cfg.gu_quant == ExpertQuant::Nvfp4G16
-                && self.cfg.dn_quant == ExpertQuant::Nvfp4G16
-            {
-                let mut nv_groups = Vec::with_capacity(n_cold);
-                for i in 0..n_cold {
+            let groups: Vec<(usize, &[usize], &[f32])> = (0..n_cold)
+                .map(|i| {
                     let c = cold_cnt[i];
-                    nv_groups.push(Nvfp4ColdExpertGroup {
-                        expert: self.expert_store.view_nvfp4(moe_idx, cold_eids[i])?,
-                        token_indices: &cold_toks[i][..c],
-                        route_weights: &cold_wts[i][..c],
-                    });
-                }
-                eval_cold_nvfp4_experts_f16(
-                    x_u16,
-                    m,
-                    &nv_groups,
-                    hidden,
-                    inter,
-                    self.cfg.swiglu_gate_cap,
-                    self.cfg.swiglu_up_cap,
-                    y_u16,
-                )?;
-            } else {
-                return Err(self.mixed_cold_err());
-            }
-            self.upload_and_accum_cpu_out(ws_arena, runtime, catalog, sc.d_y_cpu, d_res, m)?;
+                    (cold_eids[i], &cold_toks[i][..c], &cold_wts[i][..c])
+                })
+                .collect();
+            self.eval_cold_groups_and_upload(
+                moe_idx, m, &groups, false, ws_arena, runtime, catalog, sc.d_y_cpu, d_res,
+            )?;
         }
         Ok(())
     }
@@ -888,12 +758,7 @@ impl HybridMoeExec {
         d_norm: DevSlice,
         d_res: u64,
     ) -> Result<(), EngineError> {
-        let (hidden, inter, num_e, top_k) = (
-            self.cfg.hidden,
-            self.cfg.inter,
-            self.cfg.num_experts,
-            self.cfg.top_k,
-        );
+        let (num_e, top_k) = (self.cfg.num_experts, self.cfg.top_k);
         let is_hybrid = self.cfg.hot_cap < num_e;
 
         // 100%-resident zero-sync GPU fast path.
@@ -905,25 +770,18 @@ impl HybridMoeExec {
             let meta = self.prefill_grouped_meta(max_groups);
             let d_slot_row = self.d_slot_table.device_addr() + ((moe_idx * num_e * 2) as u64);
             let list = runtime.compute()?;
-            MoeKernels::new(catalog).moe_build_prefill_hot_meta_dev(
+            launch_build_prefill_hot_meta_dev(
+                catalog,
                 list,
                 sc.d_router_ids.addr,
                 sc.d_router_wts.addr,
                 Some(sc.d_router_keff.addr),
                 d_slot_row,
-                meta.slots,
-                meta.cnt,
-                meta.tids,
-                meta.pids,
-                meta.wts,
-                meta.hcnt,
-                meta.hpids,
-                m as i32,
-                num_e as i32,
-                top_k as i32,
-                max_groups as i32,
-                None,
-                &[],
+                self.d_prefill_moe_meta.device_addr(),
+                m,
+                num_e,
+                top_k,
+                max_groups,
             )?;
             return self.launch_grouped_hot(catalog, list, hot, sc, meta, d_norm.addr, d_res, m);
         }
@@ -950,66 +808,62 @@ impl HybridMoeExec {
         }
 
         if !self.moe_scratch.cold_pairs.is_empty() {
-            let x_u16: &[u16] = cast_slice(&self.h_x_norm.as_bytes()[..m * hidden * 2]);
-            let y_u16: &mut [u16] =
-                cast_slice_mut(&mut self.h_y_cpu.as_bytes_mut()[..m * hidden * 2]);
-            if let (Some(gu_fmt), Some(dn_fmt)) = (
-                expert_quant_cpu_moe_fmt(self.cfg.gu_quant),
-                expert_quant_cpu_moe_fmt(self.cfg.dn_quant),
-            ) {
-                let mut cold_groups = Vec::with_capacity(num_e);
-                for e in 0..num_e {
-                    let c = self.moe_scratch.cold_cnt[e];
-                    if c > 0 {
-                        let off = self.moe_scratch.cold_off[e] as usize;
-                        cold_groups.push(CpuExpertPrefillGroup {
-                            expert: self.expert_store.view(moe_idx, e)?,
-                            token_indices: &self.moe_scratch.cold_tok_ids[off..off + (c as usize)],
-                            route_weights: &self.moe_scratch.cold_wts[off..off + (c as usize)],
-                        });
-                    }
+            let mut groups = Vec::with_capacity(num_e);
+            for e in 0..num_e {
+                let c = self.moe_scratch.cold_cnt[e] as usize;
+                if c > 0 {
+                    let off = self.moe_scratch.cold_off[e] as usize;
+                    groups.push((
+                        e,
+                        &self.moe_scratch.cold_tok_ids[off..off + c],
+                        &self.moe_scratch.cold_wts[off..off + c],
+                    ));
                 }
-                self.cpu_engine.eval_cold_experts_prefill_f16(
-                    gu_fmt,
-                    dn_fmt,
-                    x_u16,
-                    m,
-                    &cold_groups,
-                    hidden,
-                    inter,
-                    y_u16,
-                )?;
-            } else if self.cfg.gu_quant == ExpertQuant::Nvfp4G16
-                && self.cfg.dn_quant == ExpertQuant::Nvfp4G16
-            {
-                let mut nv_groups = Vec::with_capacity(num_e);
-                for e in 0..num_e {
-                    let c = self.moe_scratch.cold_cnt[e];
-                    if c > 0 {
-                        let off = self.moe_scratch.cold_off[e] as usize;
-                        nv_groups.push(Nvfp4ColdExpertGroup {
-                            expert: self.expert_store.view_nvfp4(moe_idx, e)?,
-                            token_indices: &self.moe_scratch.cold_tok_ids[off..off + (c as usize)],
-                            route_weights: &self.moe_scratch.cold_wts[off..off + (c as usize)],
-                        });
-                    }
-                }
-                eval_cold_nvfp4_experts_f16(
-                    x_u16,
-                    m,
-                    &nv_groups,
-                    hidden,
-                    inter,
-                    self.cfg.swiglu_gate_cap,
-                    self.cfg.swiglu_up_cap,
-                    y_u16,
-                )?;
-            } else {
-                return Err(self.mixed_cold_err());
             }
+            eval_cold_groups_cpu(
+                &self.cfg,
+                &self.expert_store,
+                &self.cpu_engine,
+                self.h_x_norm.as_bytes(),
+                self.h_y_cpu.as_bytes_mut(),
+                moe_idx,
+                m,
+                &groups,
+                true,
+            )?;
             self.upload_and_accum_cpu_out(ws_arena, runtime, catalog, sc.d_y_cpu, d_res, m)?;
         }
         Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared CPU/NVFP4 cold expert eval + H2D accumulate for M=1 and M=2..8"
+    )]
+    fn eval_cold_groups_and_upload(
+        &mut self,
+        moe_idx: usize,
+        m: usize,
+        groups: &[(usize, &[usize], &[f32])],
+        prefill: bool,
+        ws_arena: &mut DeviceArena,
+        runtime: &mut L0Runtime,
+        catalog: &KernelCatalog,
+        d_y_cpu: DevSlice,
+        d_res: u64,
+    ) -> Result<(), EngineError> {
+        eval_cold_groups_cpu(
+            &self.cfg,
+            &self.expert_store,
+            &self.cpu_engine,
+            self.h_x_norm.as_bytes(),
+            self.h_y_cpu.as_bytes_mut(),
+            moe_idx,
+            m,
+            groups,
+            prefill,
+        )?;
+        self.upload_and_accum_cpu_out(ws_arena, runtime, catalog, d_y_cpu, d_res, m)
     }
 
     /// Commits `n_valid` verified tokens to TinyLFU residency and schedules async BCS EPLB swaps.
@@ -1060,13 +914,6 @@ impl HybridMoeExec {
             })
             .min(self.cfg.top_k)
             .min(MAX_ROUTED_EXPERTS_CAP)
-    }
-
-    fn mixed_cold_err(&self) -> EngineError {
-        EngineError::Runtime(format!(
-            "unsupported mixed cold-expert CPU fallback gu={:?} dn={:?}",
-            self.cfg.gu_quant, self.cfg.dn_quant
-        ))
     }
 
     fn enqueue_route_d2h(
@@ -1137,74 +984,21 @@ impl HybridMoeExec {
             .h_router_keff
             .as_ref()
             .map(|h| cast_slice(&h.as_bytes()[..m * 4]));
-        let slot_row = &self.h_slot_table[moe_idx * num_e..(moe_idx + 1) * num_e];
-        let meta = MoeMetaMut::from_bytes_mut(
-            &mut self.h_prefill_moe_meta.as_bytes_mut()[..SIZEOF_PREFILL_MOE_META],
-            PREFILL_META_MAX_GROUPS,
-            PREFILL_CHUNK_M,
+        pack_prefill_hot_and_cold_groups(
+            &mut self.residency,
+            &mut self.moe_scratch,
+            self.h_prefill_moe_meta.as_bytes_mut(),
+            &self.h_slot_table[moe_idx * num_e..(moe_idx + 1) * num_e],
+            moe_idx,
             m,
-        );
-        let scratch = &mut self.moe_scratch;
-        scratch.hot_eid_to_grp[..num_e].fill(-1);
-        scratch.cold_cnt[..num_e].fill(0);
-        scratch.cold_pairs.clear();
-        let (mut num_groups, mut pair_cursor) = (0usize, 0usize);
-        for ti in 0..m {
-            let k_eff = keff
-                .map_or(top_k, |ks| ks[ti].max(0) as usize)
-                .min(top_k)
-                .min(MAX_ROUTED_EXPERTS_CAP);
-            let row = ti * top_k;
-            if is_hybrid {
-                self.residency.record_prefill_token(
-                    moe_idx as u32,
-                    &ids[row..row + k_eff],
-                    top_k as u32,
-                )?;
-            }
-            for j in 0..k_eff {
-                let eid = ids[row + j];
-                if eid < 0 || (eid as usize) >= num_e {
-                    continue;
-                }
-                let (eu, wt) = (eid as usize, wts[row + j]);
-                let slot = if self.cfg.hot_cap > 0 {
-                    slot_row[eu]
-                } else {
-                    -1
-                };
-                if slot >= 0 {
-                    let mut g = scratch.hot_eid_to_grp[eu];
-                    if g < 0 || meta.group_tok_cnt[g as usize] >= PREFILL_META_GROUP_STRIDE as i32 {
-                        if num_groups >= PREFILL_META_MAX_GROUPS {
-                            continue;
-                        }
-                        g = num_groups as i16;
-                        num_groups += 1;
-                        scratch.hot_eid_to_grp[eu] = g;
-                        meta.group_slots[g as usize] = i32::from(slot);
-                        meta.group_tok_cnt[g as usize] = 0;
-                    }
-                    let gu = g as usize;
-                    let pos = meta.group_tok_cnt[gu] as usize;
-                    meta.group_tok_cnt[gu] = (pos + 1) as i32;
-                    let pid = pair_cursor as i32;
-                    pair_cursor += 1;
-                    let goff = gu * PREFILL_META_GROUP_STRIDE + pos;
-                    meta.group_tok_ids[goff] = ti as i32;
-                    meta.group_pair_ids[goff] = pid;
-                    meta.group_tok_wts[goff] = wt;
-                    let hc = meta.tok_hot_cnt[ti] as usize;
-                    meta.tok_hot_pair_ids[ti * MAX_ROUTED_EXPERTS_CAP + hc] = pid;
-                    meta.tok_hot_cnt[ti] = (hc + 1) as i32;
-                } else {
-                    scratch.cold_cnt[eu] += 1;
-                    scratch.cold_pairs.push((ti, eid, wt));
-                }
-            }
-        }
-        scratch.build_csr_cold(num_e);
-        Ok(num_groups)
+            num_e,
+            top_k,
+            self.cfg.hot_cap > 0,
+            is_hybrid,
+            ids,
+            wts,
+            keff,
+        )
     }
 
     fn schedule_async_promotion(
@@ -1376,106 +1170,39 @@ impl HybridMoeExec {
         num_active: i32,
     ) -> Result<(), EngineError> {
         let (hidden, inter) = (self.cfg.hidden as i32, self.cfg.inter as i32);
-        match self.cfg.gu_quant {
-            ExpertQuant::W3A16G64 => MoeKernels::new(catalog).moe_w3a16_gate_up_swiglu(
-                list,
-                d_x,
-                hot.gu_qw.addr,
-                hot.gu_sc.addr,
-                d_ids,
-                d_moe_mid,
-                num_active,
-                inter,
-                hidden,
-                self.cfg.swiglu_gate_cap,
-                self.cfg.swiglu_up_cap,
-                0,
-                None,
-                &[],
-            )?,
-            ExpertQuant::W4A16G128 => moe_w4a16_gate_up_swiglu(
-                catalog,
-                list,
-                d_x,
-                hot.gu_qw.addr,
-                hot.gu_sc.addr,
-                d_ids,
-                d_moe_mid,
-                num_active,
-                inter,
-                hidden,
-                self.cfg.swiglu_gate_cap,
-                self.cfg.swiglu_up_cap,
-                0,
-            )?,
-            ExpertQuant::Nvfp4G16 => Nvfp4Kernels::new(catalog).moe_nvfp4_gate_up_swiglu(
-                list,
-                d_x,
-                hot.gu_qw.addr,
-                hot.gu_sc.addr,
-                hot.gu_gs.addr,
-                d_ids,
-                d_moe_mid,
-                num_active,
-                inter,
-                hidden,
-                self.cfg.swiglu_gate_cap,
-                self.cfg.swiglu_up_cap,
-                0,
-                None,
-                &[],
-            )?,
-        }
-        match self.cfg.dn_quant {
-            ExpertQuant::W3A16G64 => moe_w3a16_down_accum(
-                catalog,
-                list,
-                d_moe_mid,
-                hot.dn_qw.addr,
-                hot.dn_sc.addr,
-                d_ids,
-                d_wts,
-                d_res,
-                num_active,
-                hidden,
-                inter,
-                Some(d_res),
-                0,
-            )?,
-            ExpertQuant::W4A16G128 => MoeKernels::new(catalog).moe_w4a16_down_accum(
-                list,
-                d_moe_mid,
-                hot.dn_qw.addr,
-                hot.dn_sc.addr,
-                d_ids,
-                d_wts,
-                d_res,
-                num_active,
-                hidden,
-                inter,
-                Some(d_res),
-                self.cfg.dn_split_k,
-                None,
-                &[],
-            )?,
-            ExpertQuant::Nvfp4G16 => Nvfp4Kernels::new(catalog).moe_nvfp4_down_accum(
-                list,
-                d_moe_mid,
-                hot.dn_qw.addr,
-                hot.dn_sc.addr,
-                hot.dn_gs.addr,
-                d_ids,
-                d_wts,
-                d_res,
-                num_active,
-                hidden,
-                inter,
-                Some(d_res),
-                0,
-                None,
-                &[],
-            )?,
-        }
+        crate::lm_head::dispatch_moe_gu_m1(
+            catalog,
+            list,
+            self.cfg.gu_quant,
+            d_x,
+            hot.gu_qw.addr,
+            hot.gu_sc.addr,
+            hot.gu_gs.addr,
+            d_ids,
+            d_moe_mid,
+            num_active,
+            inter,
+            hidden,
+            self.cfg.swiglu_gate_cap,
+            self.cfg.swiglu_up_cap,
+        )?;
+        crate::lm_head::dispatch_moe_dn_m1(
+            catalog,
+            list,
+            self.cfg.dn_quant,
+            d_moe_mid,
+            hot.dn_qw.addr,
+            hot.dn_sc.addr,
+            hot.dn_gs.addr,
+            d_ids,
+            d_wts,
+            d_res,
+            num_active,
+            hidden,
+            inter,
+            Some(d_res),
+            self.cfg.dn_split_k,
+        )?;
         Ok(())
     }
 
@@ -1607,4 +1334,99 @@ impl HybridMoeExec {
         )?;
         Ok(())
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "disjoint field borrows for M=1, M=2..8, and prefill CPU/NVFP4 cold expert eval"
+)]
+fn eval_cold_groups_cpu(
+    cfg: &HybridMoeExecConfig,
+    store: &OwnedExpertStore,
+    cpu_engine: &CpuMoeEngine,
+    h_x_norm: &[u8],
+    h_y_cpu: &mut [u8],
+    moe_idx: usize,
+    m: usize,
+    groups: &[(usize, &[usize], &[f32])],
+    prefill: bool,
+) -> Result<(), EngineError> {
+    let (hidden, inter) = (cfg.hidden, cfg.inter);
+    let x_u16: &[u16] = cast_slice(&h_x_norm[..m * hidden * 2]);
+    let y_u16: &mut [u16] = cast_slice_mut(&mut h_y_cpu[..m * hidden * 2]);
+    if let (Some(gu_fmt), Some(dn_fmt)) = (
+        expert_quant_cpu_moe_fmt(cfg.gu_quant),
+        expert_quant_cpu_moe_fmt(cfg.dn_quant),
+    ) {
+        if prefill {
+            let mut cg = Vec::with_capacity(groups.len());
+            for &(e, toks, wts) in groups {
+                cg.push(CpuExpertPrefillGroup {
+                    expert: store.view(moe_idx, e)?,
+                    token_indices: toks,
+                    route_weights: wts,
+                });
+            }
+            cpu_engine.eval_cold_experts_prefill_f16(
+                gu_fmt, dn_fmt, x_u16, m, &cg, hidden, inter, y_u16,
+            )?;
+        } else if m == 1 {
+            let mut views = Vec::with_capacity(groups.len());
+            let mut wts = Vec::with_capacity(groups.len());
+            for &(eid, _, w) in groups {
+                views.push(store.view(moe_idx, eid)?);
+                wts.push(w[0]);
+            }
+            cpu_engine
+                .eval_cold_experts_f16(gu_fmt, dn_fmt, x_u16, &views, &wts, hidden, inter, y_u16)?;
+        } else {
+            let mut batch = [EMPTY_BATCH_GROUP; 64];
+            for (i, &(eid, toks, wts)) in groups.iter().enumerate() {
+                let (mut ti, mut rw) = ([0usize; 8], [0.0f32; 8]);
+                ti[..toks.len()].copy_from_slice(toks);
+                rw[..wts.len()].copy_from_slice(wts);
+                batch[i] = CpuExpertBatchGroup {
+                    expert: store.view(moe_idx, eid)?,
+                    num_tokens: toks.len(),
+                    token_indices: ti,
+                    route_weights: rw,
+                };
+            }
+            cpu_engine.eval_cold_experts_batch_f16(
+                gu_fmt,
+                dn_fmt,
+                x_u16,
+                m,
+                &batch[..groups.len()],
+                hidden,
+                inter,
+                y_u16,
+            )?;
+        }
+        return Ok(());
+    }
+    if cfg.gu_quant == ExpertQuant::Nvfp4G16 && cfg.dn_quant == ExpertQuant::Nvfp4G16 {
+        let mut nv = Vec::with_capacity(groups.len());
+        for &(eid, toks, wts) in groups {
+            nv.push(Nvfp4ColdExpertGroup {
+                expert: store.view_nvfp4(moe_idx, eid)?,
+                token_indices: toks,
+                route_weights: wts,
+            });
+        }
+        return eval_cold_nvfp4_experts_f16(
+            x_u16,
+            m,
+            &nv,
+            hidden,
+            inter,
+            cfg.swiglu_gate_cap,
+            cfg.swiglu_up_cap,
+            y_u16,
+        );
+    }
+    Err(EngineError::Runtime(format!(
+        "unsupported mixed NVFP4/non-NVFP4 CPU cold expert formats ({:?}, {:?})",
+        cfg.gu_quant, cfg.dn_quant
+    )))
 }

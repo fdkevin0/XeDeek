@@ -1,5 +1,3 @@
-#include "kernels/esimd_mla.hpp"
-
 #include <cstddef>
 #include <cstdint>
 #include <sycl/ext/intel/esimd.hpp>
@@ -1165,22 +1163,6 @@ sycl::event launch_mla_absorb_q(sycl::queue& q, const sycl::half* q_b, const int
       });
 }
 
-sycl::event launch_mla_absorbed_decode(sycl::queue& q, const sycl::half* q_abs,
-                                       const sycl::half* q_b, const int8_t* c_kv_i8,
-                                       const sycl::half* c_kv_sc, const sycl::half* k_pe_f16,
-                                       sycl::half* o_latent, float* part_o, float* part_m,
-                                       float* part_l, int m, int pos_start, int n_heads, int d_nope,
-                                       float softmax_scale, int num_splits) {
-  if (num_splits <= 1) {
-    return launch_mla_absorbed_decode_impl<true>(q, q_abs, q_b, c_kv_i8, c_kv_sc, k_pe_f16,
-                                                 o_latent, part_o, part_m, part_l, m, pos_start,
-                                                 n_heads, d_nope, softmax_scale, 1);
-  }
-  return launch_mla_absorbed_decode_impl<false>(q, q_abs, q_b, c_kv_i8, c_kv_sc, k_pe_f16, o_latent,
-                                                part_o, part_m, part_l, m, pos_start, n_heads,
-                                                d_nope, softmax_scale, num_splits);
-}
-
 sycl::event launch_mla_split_reduce(sycl::queue& q, const float* part_o, const float* part_m,
                                     const float* part_l, sycl::half* o_latent, int m, int n_heads,
                                     int num_splits) {
@@ -1233,15 +1215,6 @@ sycl::event launch_mla_split_reduce(sycl::queue& q, const float* part_o, const f
             o_latent + static_cast<size_t>(mh) * kKvLoraRank + dim_off,
             esimd::simd<sycl::half, kSlice>(g_o * inv), kStoreProps32);
       });
-}
-
-sycl::event launch_mla_expand_v(sycl::queue& q, const sycl::half* o_latent, const uint32_t* kv_b_qw,
-                                const sycl::half* kv_b_sc, sycl::half* o_h, int m, int n_heads,
-                                int d_nope, int d_v, int is_q8) {
-  return (is_q8 != 0) ? launch_mla_expand_v_impl<true>(q, o_latent, kv_b_qw, kv_b_sc, o_h, m,
-                                                       n_heads, d_nope, d_v)
-                      : launch_mla_expand_v_impl<false>(q, o_latent, kv_b_qw, kv_b_sc, o_h, m,
-                                                        n_heads, d_nope, d_v);
 }
 
 sycl::event launch_mla_flash_prefill(sycl::queue& q, const sycl::half* q_abs, const sycl::half* q_b,
@@ -1554,19 +1527,13 @@ sycl::event launch_mla_dequant_c_kv(sycl::queue& q, const int8_t* c_kv_i8,
       });
 }
 
-sycl::event launch_mla_unabsorbed_flash_prefill_slab(
-    sycl::queue& q, const sycl::half* q_b, const sycl::half* kv_b, const sycl::half* k_pe_f16,
-    float* state_o, float* state_m, float* state_l, sycl::half* o_h, int m, int pos_start,
-    int kv_slab_start, int slab_len, int n_heads, int d_nope, int d_v, float softmax_scale,
-    int is_last_slab) {
-  if (d_nope == 128 && d_v == 128) {
-    return launch_mla_unabsorbed_flash_prefill_slab_impl<128, 128>(
-        q, q_b, kv_b, k_pe_f16, state_o, state_m, state_l, o_h, m, pos_start, kv_slab_start,
-        slab_len, n_heads, softmax_scale, is_last_slab);
-  }
-  return launch_mla_unabsorbed_flash_prefill_slab_impl<192, 256>(
-      q, q_b, kv_b, k_pe_f16, state_o, state_m, state_l, o_h, m, pos_start, kv_slab_start, slab_len,
-      n_heads, softmax_scale, is_last_slab);
+void anchor_mla_kernels(void (**out)()) {
+  *out++ = reinterpret_cast<void (*)()>(&launch_mla_absorbed_decode_impl<true>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_mla_absorbed_decode_impl<false>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_mla_expand_v_impl<true>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_mla_expand_v_impl<false>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_mla_unabsorbed_flash_prefill_slab_impl<128, 128>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_mla_unabsorbed_flash_prefill_slab_impl<192, 256>);
 }
 
 }  // namespace xedeek::kernels

@@ -1,12 +1,10 @@
-//! Interactive terminal workbench (`xedeek tui`) built with `ratatui` + `crossterm`.
+//! Interactive streaming chat TUI (`xedeek tui`) built with `ratatui` + `crossterm`.
 //!
-//! Enforces `#![forbid(unsafe_code)]`, installs an RAII terminal guard + panic hook so raw mode
-//! and the alternate screen are always restored, and routes tracing logs to an in-memory ring
-//! buffer (`L` / `Ctrl+L` overlay) so stdout/stderr never corrupt the terminal UI.
+//! Installs an RAII terminal guard + panic hook so raw mode and the alternate screen are always
+//! restored, and routes tracing logs into an in-memory ring buffer (`Ctrl+L`) so stdout/stderr
+//! never corrupt the terminal UI.
 
 mod client;
-mod markdown;
-mod params;
 mod state;
 mod view;
 
@@ -35,9 +33,7 @@ use crate::cli::TuiArgs;
 
 use self::client::TuiClient;
 use self::state::{AppState, TuiEffect, TuiEvent};
-use self::view::draw_ui;
 
-/// `MakeWriter` forwarding `tracing` output into the TUI's in-memory event ring buffer.
 #[derive(Clone)]
 struct TuiLogMakeWriter {
     tx: UnboundedSender<TuiEvent>,
@@ -75,8 +71,7 @@ impl Drop for TuiLogWriter {
         if self.buf.is_empty() {
             return;
         }
-        let text = String::from_utf8_lossy(&self.buf);
-        for line in text.lines() {
+        for line in String::from_utf8_lossy(&self.buf).lines() {
             let trimmed = line.trim_end();
             if !trimmed.is_empty() {
                 let _ = self.tx.send(TuiEvent::LogLine(trimmed.to_owned()));
@@ -96,7 +91,6 @@ fn init_tui_tracing(tx: UnboundedSender<TuiEvent>) {
         .try_init();
 }
 
-/// RAII terminal guard guaranteeing alternate-screen exit and raw-mode restoration on drop or panic.
 struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
 }
@@ -107,8 +101,8 @@ impl TerminalGuard {
         let mut stdout = io::stdout();
         execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)
             .context("failed to enter alternate screen")?;
-        let backend = CrosstermBackend::new(stdout);
-        let mut terminal = Terminal::new(backend).context("failed to initialize ratatui")?;
+        let mut terminal =
+            Terminal::new(CrosstermBackend::new(stdout)).context("failed to initialize ratatui")?;
         terminal.clear().context("failed to clear terminal")?;
         Ok(Self { terminal })
     }
@@ -136,7 +130,7 @@ fn install_panic_restore_hook() {
     }));
 }
 
-/// Launches the interactive `xedeek tui` workbench.
+/// Launches the interactive `xedeek tui` streaming chat interface.
 pub async fn run_tui(args: &TuiArgs, xdg: &XdgPaths) -> Result<()> {
     if !io::stdout().is_terminal() || !io::stdin().is_terminal() {
         bail!("`xedeek tui` requires an interactive terminal (TTY)");
@@ -151,14 +145,7 @@ pub async fn run_tui(args: &TuiArgs, xdg: &XdgPaths) -> Result<()> {
     let mut app = AppState::new(client.base_url.clone(), args.model.clone());
     let mut active_stream_cancel: Option<CancellationToken> = None;
 
-    // Immediate initial telemetry refresh (+ optional --model switch if explicitly requested).
     spawn_telemetry_poll(client.clone(), ev_tx.clone());
-    if let Some(ref model_id) = args.model {
-        let initial_effects = app.update(TuiEvent::LogLine(format!(
-            "Target model override: {model_id}"
-        )));
-        dispatch_effects(initial_effects, &client, &ev_tx, &mut active_stream_cancel);
-    }
 
     let mut term_events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -167,7 +154,7 @@ pub async fn run_tui(args: &TuiArgs, xdg: &XdgPaths) -> Result<()> {
     loop {
         guard
             .terminal
-            .draw(|f| draw_ui(f, &mut app))
+            .draw(|f| app.draw_ui(f))
             .context("failed to draw TUI frame")?;
 
         if app.should_quit() {
@@ -176,9 +163,7 @@ pub async fn run_tui(args: &TuiArgs, xdg: &XdgPaths) -> Result<()> {
 
         tokio::select! {
             maybe_ct = term_events.next() => {
-                let Some(ct_res) = maybe_ct else {
-                    break;
-                };
+                let Some(ct_res) = maybe_ct else { break; };
                 match ct_res {
                     Ok(CrosstermEvent::Key(key)) if key.kind == KeyEventKind::Press => {
                         let effects = app.update(TuiEvent::Key(key));
@@ -195,9 +180,7 @@ pub async fn run_tui(args: &TuiArgs, xdg: &XdgPaths) -> Result<()> {
                 }
             }
             maybe_ev = ev_rx.recv() => {
-                let Some(ev) = maybe_ev else {
-                    break;
-                };
+                let Some(ev) = maybe_ev else { break; };
                 if matches!(ev, TuiEvent::StreamFinished { .. } | TuiEvent::StreamFailed(_)) {
                     active_stream_cancel = None;
                 }
@@ -218,20 +201,9 @@ pub async fn run_tui(args: &TuiArgs, xdg: &XdgPaths) -> Result<()> {
 
 fn spawn_telemetry_poll(client: TuiClient, tx: UnboundedSender<TuiEvent>) {
     tokio::spawn(async move {
-        let (snapshot, models, warnings) = client.poll_telemetry().await;
-        for warning in warnings {
-            let _ = tx.send(TuiEvent::LogLine(warning));
-        }
-        let _ = tx.send(TuiEvent::Telemetry { snapshot, models });
+        let snapshot = client.poll_telemetry().await;
+        let _ = tx.send(TuiEvent::Telemetry(snapshot));
     });
-}
-
-fn spawn_client<F, Fut>(client: &TuiClient, tx: &UnboundedSender<TuiEvent>, f: F)
-where
-    F: FnOnce(TuiClient, UnboundedSender<TuiEvent>) -> Fut,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
-{
-    tokio::spawn(f(client.clone(), tx.clone()));
 }
 
 fn dispatch_effects(
@@ -248,46 +220,16 @@ fn dispatch_effects(
                 }
                 let token = CancellationToken::new();
                 *active_stream_cancel = Some(token.clone());
-                spawn_client(client, tx, move |c, t| async move {
-                    c.stream_chat(payload, token, t).await;
-                });
+                let c = client.clone();
+                let t = tx.clone();
+                tokio::spawn(async move { c.stream_chat(payload, token, t).await });
             }
             TuiEffect::CancelStream => {
                 if let Some(token) = active_stream_cancel.take() {
                     token.cancel();
                 }
             }
-            TuiEffect::SaveModelSpec {
-                model_id,
-                spec,
-                reload,
-            } => spawn_client(client, tx, move |c, t| async move {
-                c.save_model_spec(model_id, spec, reload, t).await;
-            }),
-            TuiEffect::SwitchModel { model_id } => {
-                spawn_client(client, tx, move |c, t| async move {
-                    c.switch_model(model_id, t).await;
-                });
-            }
-            TuiEffect::SetDefaultModel { model_id } => {
-                spawn_client(client, tx, move |c, t| async move {
-                    c.set_default_model(model_id, t).await;
-                });
-            }
-            TuiEffect::UnregisterModel { model_id } => {
-                spawn_client(client, tx, move |c, t| async move {
-                    c.unregister_model(model_id, t).await;
-                });
-            }
-            TuiEffect::PullModel { repo_id, alias } => {
-                client.spawn_pull(repo_id, alias, tx.clone());
-            }
-            TuiEffect::SaveTranscript { path, markdown } => {
-                TuiClient::save_transcript(path, &markdown, tx);
-            }
-            TuiEffect::RefreshNow => {
-                spawn_telemetry_poll(client.clone(), tx.clone());
-            }
+            TuiEffect::RefreshNow => spawn_telemetry_poll(client.clone(), tx.clone()),
         }
     }
 }

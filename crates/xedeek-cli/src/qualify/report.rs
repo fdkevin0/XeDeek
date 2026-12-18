@@ -4,11 +4,12 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::Serialize;
+use serde_json::Value;
 use xedeek_runtime::telemetry::timestamp_iso8601_utc;
 
-use crate::qualify::gates::GateResults;
+use crate::qualify::gates::{GateResult, GateResults};
 use crate::qualify::memory::MemorySummary;
 
 /// Canonical qualification JSON report schema version (`schema_version = 2`).
@@ -62,42 +63,37 @@ impl QualifyReport {
         if memory.as_ref().is_some_and(|m| m.cap_exceeded) {
             flags.push("MEMORY_CAP_EXCEEDED".to_owned());
         }
-        let ok = flags.is_empty();
-        let peak_drm_vram_gib = memory.as_ref().map(|m| m.peak_drm_vram_gib);
-        let peak_rss_gib = memory.as_ref().map(|m| m.peak_rss_gib);
-
         Self {
             schema_version: QUALIFY_SCHEMA_VERSION,
             timestamp_utc: timestamp_iso8601_utc(),
             base_url: base_url.into(),
             model: model.into(),
-            ok,
+            ok: flags.is_empty(),
             flags,
             gates,
+            peak_drm_vram_gib: memory.as_ref().map(|m| m.peak_drm_vram_gib),
+            peak_rss_gib: memory.as_ref().map(|m| m.peak_rss_gib),
             memory,
-            peak_drm_vram_gib,
-            peak_rss_gib,
         }
     }
 
     /// Writes this report atomically as pretty-printed JSON to `path`, creating parent directories if needed.
     pub fn write_json(&self, path: &Path) -> Result<()> {
-        let rendered = serde_json::to_string_pretty(self)
-            .context("failed to serialize QualifyReport to JSON")?;
-        xedeek_core::write_atomic(path, format!("{rendered}\n").as_bytes())
-            .with_context(|| format!("failed to write qualification report to {}", path.display()))
+        crate::write_pretty_json(self, path, "qualification report")
     }
 }
 
 fn write_gate_row(
     out: &mut String,
     name: &str,
-    passed: bool,
-    error: Option<&str>,
+    gate: &GateResult,
     ok_detail: impl FnOnce() -> String,
 ) {
-    let detail = error.map_or_else(ok_detail, |e| format!("error={e}"));
-    let _ = writeln!(out, "{name:<12} {:<6} {detail}", pass_fail(passed));
+    let detail = gate
+        .error
+        .as_deref()
+        .map_or_else(ok_detail, |e| format!("error={e}"));
+    let _ = writeln!(out, "{name:<12} {:<6} {detail}", pass_fail(gate.passed));
 }
 
 /// Formats a concise human-readable terminal summary table for [`QualifyReport`].
@@ -106,91 +102,71 @@ pub fn format_qualify_summary(report: &QualifyReport) -> String {
     let mut out = String::with_capacity(512);
     let _ = writeln!(
         out,
-        "XeDeek Qualification: {} | model={} | endpoint={}",
+        "XeDeek Qualification: {} | model={} | endpoint={}\n{:<12} {:<6} DETAILS\n{}",
         pass_fail(report.ok),
         report.model,
-        report.base_url
+        report.base_url,
+        "GATE",
+        "STATUS",
+        "-".repeat(72),
     );
-    let _ = writeln!(out, "{:<12} {:<6} DETAILS", "GATE", "STATUS");
-    let _ = writeln!(out, "{}", "-".repeat(72));
 
     let g = &report.gates;
-    write_gate_row(
-        &mut out,
-        "load",
-        g.load.passed,
-        g.load.error.as_deref(),
-        || {
-            let listed = g
-                .load
-                .listed_models
-                .as_deref()
-                .map_or_else(String::new, |m| m.join(", "));
-            format!("models=[{listed}]")
-        },
-    );
-    write_gate_row(
-        &mut out,
-        "chat",
-        g.chat.passed,
-        g.chat.error.as_deref(),
-        || {
-            format!(
-                "finish={} fffd={} looping={} tokens={}",
-                g.chat.finish_reason.as_deref().unwrap_or("-"),
-                g.chat.fffd_count.unwrap_or(0),
-                g.chat.looping.unwrap_or(false),
-                g.chat
-                    .completion_tokens
-                    .map_or_else(|| "-".to_owned(), |n| n.to_string()),
-            )
-        },
-    );
-    write_gate_row(
-        &mut out,
-        "reasoning",
-        g.reasoning.passed,
-        g.reasoning.error.as_deref(),
-        || {
-            format!(
-                "think_sep={} exact_match={} fffd={} looping={}",
-                g.reasoning.has_think_separation.unwrap_or(false),
-                g.reasoning.exact_match.unwrap_or(false),
-                g.reasoning.fffd_count.unwrap_or(0),
-                g.reasoning.looping.unwrap_or(false),
-            )
-        },
-    );
-    write_gate_row(
-        &mut out,
-        "tools",
-        g.tools.passed,
-        g.tools.error.as_deref(),
-        || {
-            format!(
-                "invoked={} secret_found={} fffd={} looping={}",
-                g.tools.tool_invoked.unwrap_or(false),
-                g.tools.secret_found.unwrap_or(false),
-                g.tools.fffd_count.unwrap_or(0),
-                g.tools.looping.unwrap_or(false),
-            )
-        },
-    );
-    write_gate_row(
-        &mut out,
-        "needle",
-        g.needle.passed,
-        g.needle.error.as_deref(),
-        || {
-            format!(
-                "ctx={} t1_hit={} t2_hit={} t2_cached={}",
-                g.needle.target_ctx,
-                g.needle.turn1_passkey_found.unwrap_or(false),
-                g.needle.turn2_passkey_found.unwrap_or(false),
-                g.needle.turn2_cached_tokens.unwrap_or(0),
-            )
-        },
-    );
+    write_gate_row(&mut out, "load", &g.load, || {
+        let listed = g
+            .load
+            .details
+            .get("listed_models")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        format!("models=[{listed}]")
+    });
+    write_gate_row(&mut out, "chat", &g.chat, || {
+        format!(
+            "finish={} fffd={} looping={} tokens={}",
+            g.chat.detail_str("finish_reason").unwrap_or("-"),
+            g.chat.detail_u64("fffd_count").unwrap_or(0),
+            g.chat.detail_bool("looping").unwrap_or(false),
+            g.chat
+                .detail_u64("completion_tokens")
+                .map_or_else(|| "-".to_owned(), |n| n.to_string()),
+        )
+    });
+    write_gate_row(&mut out, "reasoning", &g.reasoning, || {
+        format!(
+            "think_sep={} exact_match={} fffd={} looping={}",
+            g.reasoning
+                .detail_bool("has_think_separation")
+                .unwrap_or(false),
+            g.reasoning.detail_bool("exact_match").unwrap_or(false),
+            g.reasoning.detail_u64("fffd_count").unwrap_or(0),
+            g.reasoning.detail_bool("looping").unwrap_or(false),
+        )
+    });
+    write_gate_row(&mut out, "tools", &g.tools, || {
+        format!(
+            "invoked={} secret_found={} fffd={} looping={}",
+            g.tools.detail_bool("tool_invoked").unwrap_or(false),
+            g.tools.detail_bool("secret_found").unwrap_or(false),
+            g.tools.detail_u64("fffd_count").unwrap_or(0),
+            g.tools.detail_bool("looping").unwrap_or(false),
+        )
+    });
+    write_gate_row(&mut out, "needle", &g.needle, || {
+        format!(
+            "ctx={} t1_hit={} t2_hit={} t2_cached={}",
+            g.needle.detail_u64("target_ctx").unwrap_or(0),
+            g.needle.detail_bool("turn1_passkey_found").unwrap_or(false),
+            g.needle.detail_bool("turn2_passkey_found").unwrap_or(false),
+            g.needle.detail_u64("turn2_cached_tokens").unwrap_or(0),
+        )
+    });
 
     if let Some(ref mem) = report.memory {
         let _ = writeln!(
@@ -205,11 +181,9 @@ pub fn format_qualify_summary(report: &QualifyReport) -> String {
             mem.peak_total_gib,
         );
     }
-
     if !report.flags.is_empty() {
         let _ = writeln!(out, "Flags        : {}", report.flags.join(", "));
     }
-
     out
 }
 

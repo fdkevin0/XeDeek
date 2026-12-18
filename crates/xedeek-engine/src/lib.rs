@@ -21,7 +21,8 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used))]
 
-pub mod causal_actor;
+pub(crate) mod arena_upload;
+pub(crate) mod causal_actor;
 pub(crate) mod causal_target;
 pub(crate) mod dflash2;
 pub(crate) mod flash_next;
@@ -29,17 +30,21 @@ pub(crate) mod flash_next_actor;
 pub(crate) mod kernels;
 pub mod kv;
 pub(crate) mod lm_head;
-pub mod models;
+pub(crate) mod models;
 pub mod policy;
-pub mod prefix_cache;
+pub(crate) mod prefix_cache;
+pub(crate) mod spec_driver;
 
 pub use models::{gpt_oss, hybrid_moe, inkling, mla_moe, qwen38_dense, qwen3_dense};
 
 pub use causal_actor::ManagedCausalEngine;
 pub use causal_target::{CausalTarget, ParityOutput};
+pub use flash_next::decode::forward_single_token;
 pub use flash_next::kernels as kernels_ext;
+pub use flash_next::loader::load_flash_next_model;
 pub use flash_next::model_types::{ColdExpertBackingOverride, FlashNextLoadOptions, PleRamQuant};
 pub use flash_next::op_profiler::{OpClass, OpProfileEntry, OpProfileReport};
+pub use flash_next::prefill::prefill_tokens;
 pub use flash_next::prep::{
     compute_auto_vram_cap_bytes, compute_ple_global_rows, dhc_block_weight_bytes,
     estimate_vram_budget, gather_host_kv_tokens, host_sparse_kv_vram_cap_for_layers,
@@ -52,9 +57,11 @@ pub use flash_next::prep::{
     MAX_VERIFY_M, MIN_VRAM_DRIVER_RESERVE_BYTES, PLE_CACHE_SETS, PLE_CACHE_WAYS, PREFILL_CHUNK_M,
     QWEN38_FLASH_NEXT_48_LAYER_WEIGHTS, VRAM_ARENA_ALIGN,
 };
-pub use flash_next::{decode, loader, model_types, op_profiler, prefill, runtime_ops, spec_decode};
+pub use flash_next::runtime_ops::reset_states;
+pub use flash_next::spec_decode;
 pub use flash_next_actor::FlashNextRunner;
 pub use lm_head::{LinearWeight, WeightQuant};
+pub use prefix_cache::build_checkpoints;
 
 use crate::kv::KvError;
 use crate::policy::PolicyError;

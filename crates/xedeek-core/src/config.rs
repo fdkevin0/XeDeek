@@ -1,6 +1,7 @@
 //! Validated runtime model configuration (`ModelConfig`) and built-in architecture presets.
 
 use crate::rope::RopeYarnParams;
+use crate::util::define_config_with_defaults;
 use crate::{AttnGateType, CoreError};
 
 /// Maximum number of EAGLE-3 / DFlash auxiliary hidden-state layers (`8`).
@@ -171,43 +172,8 @@ impl core::fmt::Display for ModelFamily {
     }
 }
 
-macro_rules! define_model_config {
-    (
-        $(#[$struct_meta:meta])*
-        pub struct ModelConfig {
-            $($(#[$field_meta:meta])* pub $field:ident : $ty:ty = $default:expr,)*
-        }
-    ) => {
-        $(#[$struct_meta])*
-        pub struct ModelConfig {
-            $($(#[$field_meta])* pub $field: $ty,)*
-        }
-
-        impl Default for ModelConfig {
-            fn default() -> Self {
-                Self { $($field: $default,)* }
-            }
-        }
-    };
-}
-
-define_model_config! {
-    /// Unified runtime configuration for Qwen3, EAGLE-3, Sparse MoE, Inkling-2-Mini, and Qwen3.8 models.
-    ///
-    /// Decouples `hidden_size` from `q_dim = num_attention_heads * head_dim` because models such as
-    /// Qwen3-0.6B have `hidden_size = 1024` while `q_dim = 2048`.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use xedeek_core::ModelConfig;
-    ///
-    /// let cfg = ModelConfig::qwen38_flash_next();
-    /// cfg.validate().expect("built-in preset is valid");
-    /// assert_eq!(cfg.num_full_attn_layers(), 12);
-    /// assert!(cfg.is_gdn_layer(0));
-    /// assert!(!cfg.is_gdn_layer(3));
-    /// ```
+define_config_with_defaults! {
+    /// Unified runtime configuration for Qwen3, EAGLE-3, Sparse MoE, Inkling, Qwen3.8, GptOss, and MLA models.
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub struct ModelConfig {
         /// Model architecture family (makes mutually incompatible extensions unrepresentable).
@@ -538,27 +504,13 @@ impl ModelConfig {
             * ((self.head_dim as usize) + core::mem::size_of::<u16>())
     }
 
-    /// Validates all dimensional, alignment, MoE, looped, EAGLE-3, and Qwen3.8 invariants.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::InvalidConfig`] if any invariant is violated.
+    /// Validates all dimensional, alignment, MoE, looped, EAGLE-3, Qwen3.8, and MLA invariants.
     pub fn validate(&self) -> Result<(), CoreError> {
-        self.validate_dimensions()?;
-        self.validate_mlp_and_moe()?;
-        self.validate_float_params()?;
-        self.validate_family_extensions()
-    }
-
-    const fn dim_align(&self) -> u32 {
-        if matches!(self.family, ModelFamily::GptOssMoe) {
+        let align = if matches!(self.family, ModelFamily::GptOssMoe) {
             64
         } else {
             128
-        }
-    }
-
-    fn validate_dimensions(&self) -> Result<(), CoreError> {
+        };
         let q_dim = self
             .num_attention_heads
             .checked_mul(self.head_dim)
@@ -567,7 +519,6 @@ impl ModelConfig {
             .num_key_value_heads
             .checked_mul(self.head_dim)
             .ok_or(CoreError::InvalidConfig("ModelConfig kv_dim overflow"))?;
-        let align = self.dim_align();
         ensure_cfg(
             self.num_hidden_layers > 0
                 && self.hidden_size > 0
@@ -584,11 +535,8 @@ impl ModelConfig {
                 && self.active_lm_head_vocab > 0
                 && self.active_lm_head_vocab <= self.vocab_size,
             "Invalid ModelConfig dimensions",
-        )
-    }
+        )?;
 
-    fn validate_mlp_and_moe(&self) -> Result<(), CoreError> {
-        let align = self.dim_align();
         if self.family.is_moe() {
             ensure_cfg(
                 self.num_experts > 0
@@ -602,16 +550,14 @@ impl ModelConfig {
             ensure_cfg(
                 self.intermediate_size == 0 || self.intermediate_size.is_multiple_of(align),
                 "Invalid intermediate_size in MoE ModelConfig",
-            )
+            )?;
         } else {
             ensure_cfg(
                 self.intermediate_size > 0 && self.intermediate_size.is_multiple_of(128),
                 "Invalid dense intermediate_size in ModelConfig",
-            )
+            )?;
         }
-    }
 
-    fn validate_float_params(&self) -> Result<(), CoreError> {
         let non_neg = [
             self.rms_norm_eps,
             self.rope_theta,
@@ -623,24 +569,18 @@ impl ModelConfig {
             self.rel_pos_clip,
             self.mscale_all_dim,
         ];
-        let pos = [self.route_scale, self.routed_scaling_factor];
         ensure_cfg(
             non_neg.into_iter().all(|v| v.is_finite() && v >= 0.0)
-                && pos.into_iter().all(|v| v.is_finite() && v > 0.0),
+                && [self.route_scale, self.routed_scaling_factor]
+                    .into_iter()
+                    .all(|v| v.is_finite() && v > 0.0),
             "Invalid softcap, norm/rope parameter, or routing scale in ModelConfig",
-        )
+        )?;
+
+        self.validate_family_extensions()
     }
 
     fn validate_family_extensions(&self) -> Result<(), CoreError> {
-        if self.family.is_looped() {
-            ensure_cfg(
-                self.loop_start_layer < self.loop_end_layer
-                    && self.loop_end_layer <= self.num_hidden_layers
-                    && self.loop_count > 0,
-                "Invalid looped transformer ModelConfig fields",
-            )?;
-        }
-
         let max_aux = EAGLE3_MAX_AUX_LAYERS as u32;
         if self.family.is_eagle3() {
             let two_hidden = self
@@ -662,36 +602,41 @@ impl ModelConfig {
             )?;
         }
 
-        if self.family.is_qwen38() {
-            ensure_cfg(
-                self.gdn_num_k_heads > 0
-                    && self.gdn_num_v_heads > 0
-                    && self.gdn_num_v_heads.is_multiple_of(self.gdn_num_k_heads)
-                    && self.gdn_head_dim > 0
-                    && self.gdn_conv_k > 0
-                    && self.partial_rotary_dim <= self.head_dim
-                    && self.partial_rotary_dim.is_multiple_of(2),
-                "Invalid Qwen3.8 GDN/RoPE fields in ModelConfig",
-            )?;
-            ensure_cfg(
-                self.shared_inter == 0 || self.shared_inter.is_multiple_of(128),
-                "Invalid Qwen3.8 shared_inter in ModelConfig",
-            )?;
-            ensure_cfg(
-                self.qsa_indexer_heads == 0 || self.qsa_indexer_head_dim > 0,
-                "Invalid Qwen3.8 QSA indexer dimensions in ModelConfig",
-            )?;
-            ensure_cfg(
-                self.ple_heads == 0
-                    || (self.ple_dim > 0
-                        && self.ple_ngram > 0
-                        && self.ple_layer < self.num_hidden_layers),
-                "Invalid Qwen3.8 PLE parameters in ModelConfig",
-            )?;
-        }
-
-        if self.family.is_mla() {
-            ensure_cfg(
+        match self.family {
+            ModelFamily::InklingLoopedMoe => ensure_cfg(
+                self.loop_start_layer < self.loop_end_layer
+                    && self.loop_end_layer <= self.num_hidden_layers
+                    && self.loop_count > 0,
+                "Invalid looped transformer ModelConfig fields",
+            ),
+            ModelFamily::Qwen38Dense | ModelFamily::FlashNextMoe => {
+                ensure_cfg(
+                    self.gdn_num_k_heads > 0
+                        && self.gdn_num_v_heads > 0
+                        && self.gdn_num_v_heads.is_multiple_of(self.gdn_num_k_heads)
+                        && self.gdn_head_dim > 0
+                        && self.gdn_conv_k > 0
+                        && self.partial_rotary_dim <= self.head_dim
+                        && self.partial_rotary_dim.is_multiple_of(2),
+                    "Invalid Qwen3.8 GDN/RoPE fields in ModelConfig",
+                )?;
+                ensure_cfg(
+                    self.shared_inter == 0 || self.shared_inter.is_multiple_of(128),
+                    "Invalid Qwen3.8 shared_inter in ModelConfig",
+                )?;
+                ensure_cfg(
+                    self.qsa_indexer_heads == 0 || self.qsa_indexer_head_dim > 0,
+                    "Invalid Qwen3.8 QSA indexer dimensions in ModelConfig",
+                )?;
+                ensure_cfg(
+                    self.ple_heads == 0
+                        || (self.ple_dim > 0
+                            && self.ple_ngram > 0
+                            && self.ple_layer < self.num_hidden_layers),
+                    "Invalid Qwen3.8 PLE parameters in ModelConfig",
+                )
+            }
+            ModelFamily::MlaMoe => ensure_cfg(
                 self.kv_lora_rank == 512
                     && self.qk_rope_head_dim == 64
                     && self.qk_nope_head_dim > 0
@@ -706,9 +651,12 @@ impl ModelConfig {
                     && self.num_experts.is_multiple_of(self.n_group)
                     && (1..=self.n_group).contains(&self.topk_group),
                 "Invalid MLA ModelConfig parameters",
-            )?;
+            ),
+            ModelFamily::Qwen3Dense
+            | ModelFamily::Eagle3Draft
+            | ModelFamily::HybridMoe
+            | ModelFamily::GptOssMoe => Ok(()),
         }
-        Ok(())
     }
 }
 

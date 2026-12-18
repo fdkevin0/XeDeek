@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use xedeek_core::quant::w4a16::W4A16G128Spec;
-use xedeek_core::{AttnGateType, ModelConfig, ModelFamily, RopeYarnParams, TensorDType};
+use xedeek_core::{AttnGateType, ModelConfig, ModelFamily, TensorDType};
 
 use crate::draft_parse::{
     estimate_qwen4_mtp_vram, has_dflash2_config_markers, has_eagle3_config_markers,
@@ -21,8 +21,9 @@ pub use crate::manifest::{
     VISUAL_PREFIX,
 };
 use crate::manifest::{
-    opt_bool, opt_f32, opt_f32_any, opt_u32, opt_u32_any, parse_partial_rotary_dim,
-    parse_rope_theta, read_config_json, req_u32, sum_safetensors_bytes,
+    parse_raw_hf_config, raw_fp8_block_size, raw_model_type, raw_partial_rotary_dim,
+    raw_rope_theta, raw_rope_yarn, raw_text, read_config_json, req_u32, sum_safetensors_bytes,
+    BoolOrU32, EosTokenId, RawHfConfig,
 };
 use crate::prequant::{
     detect_prequant_format, infer_prequant_moe_mode, loader_has_nvfp4, loader_has_prequant,
@@ -34,13 +35,13 @@ use crate::HfError;
 
 /// Auto-detects the XeDeek [`ModelFamily`] from a HuggingFace `config.json` value.
 pub fn detect_model_family(hf_cfg: &Value) -> Result<ModelFamily, HfError> {
-    let tcfg = hf_cfg.get("text_config").unwrap_or(hf_cfg);
+    detect_model_family_raw(&parse_raw_hf_config(hf_cfg)?)
+}
+
+fn detect_model_family_raw(raw: &RawHfConfig) -> Result<ModelFamily, HfError> {
+    let tcfg = raw_text(raw);
     let mut explicit_dense_only = false;
-    if let Some(mtype) = tcfg
-        .get("model_type")
-        .or_else(|| hf_cfg.get("model_type"))
-        .and_then(Value::as_str)
-    {
+    if let Some(mtype) = raw_model_type(tcfg, raw) {
         let lower = mtype.to_ascii_lowercase();
         if lower.starts_with("inkling") {
             return Ok(ModelFamily::InklingLoopedMoe);
@@ -65,19 +66,15 @@ pub fn detect_model_family(hf_cfg: &Value) -> Result<ModelFamily, HfError> {
             )));
         }
     }
-    if tcfg.get("loop_config").is_some()
-        || hf_cfg.get("loop_config").is_some()
-        || opt_u32(tcfg, "loop_repeats").unwrap_or(1) > 1
-        || opt_u32(tcfg, "loop_count").unwrap_or(1) > 1
+    if tcfg.loop_config.is_some() || raw.loop_config.is_some() || tcfg.loop_repeats.unwrap_or(1) > 1
     {
         return Ok(ModelFamily::InklingLoopedMoe);
     }
 
-    let has_gdn = tcfg.get("linear_num_key_heads").is_some();
-    let has_experts = tcfg.get("num_experts").and_then(Value::as_u64).unwrap_or(0) > 0;
-    let has_flash_markers = ["hc_count", "ple_layer_ids", "indexer_n_heads"]
-        .iter()
-        .any(|k| tcfg.get(*k).is_some());
+    let has_gdn = tcfg.linear_num_key_heads.is_some();
+    let has_experts = tcfg.num_experts.unwrap_or(0) > 0;
+    let has_flash_markers =
+        tcfg.hc_count.is_some() || tcfg.ple_layer_ids.is_some() || tcfg.indexer_n_heads.is_some();
 
     if explicit_dense_only {
         if has_gdn || has_experts {
@@ -94,17 +91,13 @@ pub fn detect_model_family(hf_cfg: &Value) -> Result<ModelFamily, HfError> {
         return Ok(ModelFamily::HybridMoe);
     }
 
-    let has_dense_core = [
-        "num_hidden_layers",
-        "hidden_size",
-        "intermediate_size",
-        "num_attention_heads",
-        "num_key_value_heads",
-        "vocab_size",
-    ]
-    .iter()
-    .all(|k| tcfg.get(*k).is_some());
-    if has_dense_core {
+    if tcfg.num_hidden_layers.is_some()
+        && tcfg.hidden_size.is_some()
+        && tcfg.intermediate_size.is_some()
+        && tcfg.num_attention_heads.is_some()
+        && tcfg.num_key_value_heads.is_some()
+        && tcfg.vocab_size.is_some()
+    {
         return Ok(ModelFamily::Qwen3Dense);
     }
     Err(HfError::InvalidInput(
@@ -121,10 +114,11 @@ pub fn detect_draft_family(hf_dir: &Path) -> Result<HfDraftFamily, HfError> {
         return Ok(HfDraftFamily::Qwen4Mtp);
     }
     let hf_cfg = read_config_json(hf_dir)?;
-    if has_dflash2_config_markers(&hf_cfg) {
+    let raw = parse_raw_hf_config(&hf_cfg)?;
+    if has_dflash2_config_markers(&raw) {
         return Ok(HfDraftFamily::DFlash2);
     }
-    if has_eagle3_config_markers(&hf_cfg) {
+    if has_eagle3_config_markers(&raw) {
         return Ok(HfDraftFamily::Eagle3);
     }
 
@@ -257,12 +251,13 @@ pub fn estimate_draft_vram_reserve_bytes(target_dir: &Path, draft_dir: Option<&P
 /// Inspects a local HuggingFace target model directory (`< 5 ms`, zero weight payload reads).
 pub fn inspect_hf_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
     let hf_cfg = read_config_json(hf_dir)?;
-    let family = detect_model_family(&hf_cfg)?;
+    let raw = parse_raw_hf_config(&hf_cfg)?;
+    let family = detect_model_family_raw(&raw)?;
     let prequant = detect_prequant_format(&hf_cfg)?;
     let loader = SafetensorsLoader::open(hf_dir)?;
     let fingerprint = compute_hf_dir_fingerprint(hf_dir)?;
     let total_safetensors_bytes = sum_safetensors_bytes(hf_dir);
-    let fp8_block_size = parse_fp8_block_size(&hf_cfg);
+    let fp8_block_size = raw_fp8_block_size(&raw);
 
     let has_vision = loader
         .tensor_names()
@@ -272,14 +267,14 @@ pub fn inspect_hf_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
     let has_dspark_mtp = dir_has_dspark_mtp(hf_dir);
 
     let parsed = match family {
-        ModelFamily::FlashNextMoe => parse_flash_next_manifest(&hf_cfg, &loader, prequant)?,
-        ModelFamily::Qwen38Dense => parse_qwen38_dense_manifest(&hf_cfg, &loader)?,
-        ModelFamily::HybridMoe => parse_hybrid_moe_manifest(&hf_cfg, &loader)?,
-        ModelFamily::InklingLoopedMoe => parse_inkling_manifest(&hf_cfg, &loader)?,
-        ModelFamily::GptOssMoe => parse_gpt_oss_manifest(&hf_cfg, &loader)?,
-        ModelFamily::MlaMoe => parse_mla_moe_manifest(&hf_cfg, &loader)?,
+        ModelFamily::FlashNextMoe => parse_flash_next_manifest(&raw, &hf_cfg, &loader, prequant)?,
+        ModelFamily::Qwen38Dense => parse_qwen38_dense_manifest(&raw, &loader)?,
+        ModelFamily::HybridMoe => parse_hybrid_moe_manifest(&raw, &loader)?,
+        ModelFamily::InklingLoopedMoe => parse_inkling_manifest(&raw, &loader)?,
+        ModelFamily::GptOssMoe => parse_gpt_oss_manifest(&raw, &loader)?,
+        ModelFamily::MlaMoe => parse_mla_moe_manifest(&raw, &hf_cfg, &loader)?,
         ModelFamily::Qwen3Dense | ModelFamily::Eagle3Draft => {
-            parse_qwen3_dense_manifest(&hf_cfg, &loader)?
+            parse_qwen3_dense_manifest(&raw, &loader)?
         }
     };
 
@@ -384,7 +379,7 @@ impl ParsedFamily {
     }
 }
 
-fn parse_core_config(tcfg: &Value, family: ModelFamily) -> Result<ModelConfig, HfError> {
+fn parse_core_config(tcfg: &RawHfConfig, family: ModelFamily) -> Result<ModelConfig, HfError> {
     let (max_pos, rms_eps, rope_theta, req_hd, kv_def) = match family {
         ModelFamily::FlashNextMoe | ModelFamily::Qwen38Dense => {
             (262_144, 1e-6, 10_000_000.0, true, false)
@@ -396,20 +391,21 @@ fn parse_core_config(tcfg: &Value, family: ModelFamily) -> Result<ModelConfig, H
             (40_960, 1e-6, 1_000_000.0, false, false)
         }
     };
-    let num_hidden_layers = req_u32(tcfg, "num_hidden_layers")?;
-    let hidden_size = req_u32(tcfg, "hidden_size")?;
-    let num_attention_heads = req_u32(tcfg, "num_attention_heads")?;
+    let num_hidden_layers = req_u32(tcfg.num_hidden_layers, "num_hidden_layers")?;
+    let hidden_size = req_u32(tcfg.hidden_size, "hidden_size")?;
+    let num_attention_heads = req_u32(tcfg.num_attention_heads, "num_attention_heads")?;
     let num_key_value_heads = if kv_def {
-        opt_u32(tcfg, "num_key_value_heads").unwrap_or(num_attention_heads)
+        tcfg.num_key_value_heads.unwrap_or(num_attention_heads)
     } else {
-        req_u32(tcfg, "num_key_value_heads")?
+        req_u32(tcfg.num_key_value_heads, "num_key_value_heads")?
     };
     let head_dim = if req_hd {
-        req_u32(tcfg, "head_dim")?
+        req_u32(tcfg.head_dim, "head_dim")?
     } else {
-        opt_u32(tcfg, "head_dim").unwrap_or(hidden_size / num_attention_heads.max(1))
+        tcfg.head_dim
+            .unwrap_or(hidden_size / num_attention_heads.max(1))
     };
-    let vocab_size = req_u32(tcfg, "vocab_size")?;
+    let vocab_size = req_u32(tcfg.vocab_size, "vocab_size")?;
     Ok(ModelConfig {
         family,
         num_hidden_layers,
@@ -419,20 +415,20 @@ fn parse_core_config(tcfg: &Value, family: ModelFamily) -> Result<ModelConfig, H
         head_dim,
         vocab_size,
         active_lm_head_vocab: vocab_size,
-        max_position_embeddings: opt_u32(tcfg, "max_position_embeddings").unwrap_or(max_pos),
-        rms_norm_eps: opt_f32(tcfg, "rms_norm_eps").unwrap_or(rms_eps),
-        rope_theta: parse_rope_theta(tcfg, None, rope_theta),
-        tie_word_embeddings: opt_bool(tcfg, "tie_word_embeddings").unwrap_or(false),
+        max_position_embeddings: tcfg.max_position_embeddings.unwrap_or(max_pos),
+        rms_norm_eps: tcfg.rms_norm_eps.map_or(rms_eps, |v| v as f32),
+        rope_theta: raw_rope_theta(tcfg, None, rope_theta),
+        tie_word_embeddings: tcfg.tie_word_embeddings.unwrap_or(false),
         ..ModelConfig::default()
     })
 }
 
-fn parse_gdn_fields(tcfg: &Value, cfg: &mut ModelConfig) -> Result<(), HfError> {
-    cfg.gdn_num_k_heads = req_u32(tcfg, "linear_num_key_heads")?;
-    cfg.gdn_num_v_heads = req_u32(tcfg, "linear_num_value_heads")?;
-    cfg.gdn_head_dim = req_u32(tcfg, "linear_value_head_dim")?;
-    cfg.gdn_conv_k = opt_u32(tcfg, "linear_conv_kernel_dim").unwrap_or(4);
-    cfg.partial_rotary_dim = parse_partial_rotary_dim(tcfg, cfg.head_dim);
+fn parse_gdn_fields(tcfg: &RawHfConfig, cfg: &mut ModelConfig) -> Result<(), HfError> {
+    cfg.gdn_num_k_heads = req_u32(tcfg.linear_num_key_heads, "linear_num_key_heads")?;
+    cfg.gdn_num_v_heads = req_u32(tcfg.linear_num_value_heads, "linear_num_value_heads")?;
+    cfg.gdn_head_dim = req_u32(tcfg.linear_value_head_dim, "linear_value_head_dim")?;
+    cfg.gdn_conv_k = tcfg.linear_conv_kernel_dim.unwrap_or(4);
+    cfg.partial_rotary_dim = raw_partial_rotary_dim(tcfg, cfg.head_dim);
     cfg.attn_gate_type = AttnGateType::Sigmoid;
     Ok(())
 }
@@ -460,39 +456,6 @@ fn probe_lm_head_dtype(
     } else {
         fallback
     }
-}
-
-fn parse_rope_yarn(
-    tcfg: &Value,
-    fallback_rope_params: bool,
-    default_factor: f32,
-    default_truncate: bool,
-) -> Option<RopeYarnParams> {
-    let rs = tcfg
-        .get("rope_scaling")
-        .or_else(|| {
-            fallback_rope_params
-                .then(|| tcfg.get("rope_parameters"))
-                .flatten()
-        })
-        .filter(|v| !v.is_null())?;
-    let rtype = rs
-        .get("rope_type")
-        .or_else(|| rs.get("type"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if !rtype.eq_ignore_ascii_case("yarn") {
-        return None;
-    }
-    Some(RopeYarnParams {
-        factor: opt_f32(rs, "factor").unwrap_or(default_factor),
-        original_max_pos: opt_u32(rs, "original_max_position_embeddings").unwrap_or(4096),
-        beta_fast: opt_f32(rs, "beta_fast").unwrap_or(32.0),
-        beta_slow: opt_f32(rs, "beta_slow").unwrap_or(1.0),
-        truncate: opt_bool(rs, "truncate").unwrap_or(default_truncate),
-        mscale: opt_f32(rs, "mscale").unwrap_or(1.0),
-        mscale_all_dim: opt_f32(rs, "mscale_all_dim").unwrap_or(0.0),
-    })
 }
 
 fn probe_dhc_meta(
@@ -528,42 +491,37 @@ fn probe_dhc_meta(
 }
 
 fn parse_flash_next_manifest(
+    raw: &RawHfConfig,
     hf_cfg: &Value,
     loader: &SafetensorsLoader,
     prequant: PreQuantFormat,
 ) -> Result<ParsedFamily, HfError> {
-    let tcfg = hf_cfg.get("text_config").unwrap_or(hf_cfg);
+    let tcfg = raw_text(raw);
     let mut cfg = parse_core_config(tcfg, ModelFamily::FlashNextMoe)?;
     parse_gdn_fields(tcfg, &mut cfg)?;
-    if let Some(gdn_k) = opt_u32(tcfg, "linear_key_head_dim").filter(|&k| k != cfg.gdn_head_dim) {
+    if let Some(gdn_k) = tcfg.linear_key_head_dim.filter(|&k| k != cfg.gdn_head_dim) {
         return Err(HfError::InvalidInput(format!(
             "FlashNextMoe requires linear_key_head_dim ({gdn_k}) == linear_value_head_dim ({})",
             cfg.gdn_head_dim
         )));
     }
-    let raw_hc_count = opt_u32(tcfg, "hc_count").unwrap_or(4);
+    let raw_hc_count = tcfg.hc_count.unwrap_or(4);
     if !matches!(raw_hc_count, 1 | 4) {
         return Err(HfError::InvalidInput(format!(
             "FlashNextMoe supports hc_count in {{1, 4}}, got {raw_hc_count}"
         )));
     }
 
-    let ple_layer_ids: Vec<u32> = match tcfg.get("ple_layer_ids") {
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
-            .collect(),
-        Some(_) => Vec::new(),
-        None => vec![2],
-    };
+    let ple_layer_ids = tcfg.ple_layer_ids.as_deref().unwrap_or(&[2]);
     let ple_layer = ple_layer_ids.first().map_or(0, |&id| id.saturating_sub(1));
-    let ngram_size = opt_u32(tcfg, "ngram_size").unwrap_or(3);
+    let ngram_size = tcfg.ngram_size.unwrap_or(3);
     let ple_heads = if ple_layer_ids.is_empty() {
         0
     } else {
-        ngram_size.saturating_sub(1) * opt_u32(tcfg, "heads_per_ngram").unwrap_or(8)
+        ngram_size.saturating_sub(1) * tcfg.heads_per_ngram.unwrap_or(8)
     };
-    let ple_dim = opt_u32(tcfg, "ple_embed_dim")
+    let ple_dim = tcfg
+        .ple_embed_dim
         .unwrap_or(cfg.hidden_size)
         .checked_div(ple_heads)
         .unwrap_or(0);
@@ -581,20 +539,15 @@ fn parse_flash_next_manifest(
             &format!("{layer_prefix}{l}.self_attn.indexer.index_qk_proj"),
         )
     });
-    let mtype_lower = tcfg
-        .get("model_type")
-        .or_else(|| hf_cfg.get("model_type"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let mtype_lower = raw_model_type(tcfg, raw).unwrap_or("").to_ascii_lowercase();
 
-    let moe_inter = req_u32(tcfg, "moe_intermediate_size")?;
+    let moe_inter = req_u32(tcfg.moe_intermediate_size, "moe_intermediate_size")?;
     cfg.intermediate_size = moe_inter;
     cfg.has_qk_norm = true;
-    cfg.num_experts = req_u32(tcfg, "num_experts")?;
-    cfg.num_experts_per_tok = req_u32(tcfg, "num_experts_per_tok")?;
+    cfg.num_experts = req_u32(tcfg.num_experts, "num_experts")?;
+    cfg.num_experts_per_tok = req_u32(tcfg.num_experts_per_tok, "num_experts_per_tok")?;
     cfg.moe_intermediate_size = moe_inter;
-    cfg.norm_topk_prob = opt_bool(tcfg, "norm_topk_prob").unwrap_or(true);
+    cfg.norm_topk_prob = tcfg.norm_topk_prob.unwrap_or(true);
     cfg.decoder_sparse_step = 1;
     cfg.num_shared_experts = 1;
     cfg.full_attn_stride = resolve_full_attn_stride(tcfg, cfg.num_hidden_layers)?;
@@ -604,17 +557,17 @@ fn parse_flash_next_manifest(
         } else {
             AttnGateType::Sigmoid
         };
-    cfg.qsa_indexer_heads = match opt_u32(tcfg, "indexer_n_heads") {
+    cfg.qsa_indexer_heads = match tcfg.indexer_n_heads {
         Some(h) => h,
         None if has_indexer_tensors => 4,
         None => 0,
     };
-    cfg.qsa_indexer_head_dim = opt_u32(tcfg, "indexer_head_dim").unwrap_or(128);
-    cfg.qsa_compress = opt_u32(tcfg, "indexer_compress_ratio").unwrap_or(4);
-    cfg.qsa_budget = opt_u32(tcfg, "indexer_budget").unwrap_or(2048);
+    cfg.qsa_indexer_head_dim = tcfg.indexer_head_dim.unwrap_or(128);
+    cfg.qsa_compress = tcfg.indexer_compress_ratio.unwrap_or(4);
+    cfg.qsa_budget = tcfg.indexer_budget.unwrap_or(2048);
     cfg.hc_count = 4;
-    cfg.hc_lowrank = opt_u32(tcfg, "hc_lowrank").unwrap_or(320);
-    cfg.shared_inter = opt_u32(tcfg, "shared_expert_intermediate_size").unwrap_or(640);
+    cfg.hc_lowrank = tcfg.hc_lowrank.unwrap_or(320);
+    cfg.shared_inter = tcfg.shared_expert_intermediate_size.unwrap_or(640);
     (cfg.ple_layer, cfg.ple_ngram, cfg.ple_heads, cfg.ple_dim) =
         (ple_layer, ngram_size, ple_heads, ple_dim);
     cfg.validate()?;
@@ -649,14 +602,12 @@ fn parse_flash_next_manifest(
     };
     let final_dhc = probe_dhc_meta(loader, final_hc, cfg.hc_lowrank as usize, false)?;
 
-    let eos_token_id = match tcfg
-        .get("eos_token_id")
-        .or_else(|| hf_cfg.get("eos_token_id"))
-    {
-        Some(Value::Array(arr)) => arr.first().and_then(Value::as_i64).unwrap_or(248_044),
-        Some(v) => v.as_i64().unwrap_or(248_044),
-        None => 248_044,
-    };
+    let eos_token_id = tcfg
+        .eos_token_id
+        .as_ref()
+        .or(raw.eos_token_id.as_ref())
+        .and_then(EosTokenId::first)
+        .unwrap_or(248_044);
     let ple_meta = discover_ple_meta(
         loader,
         &layer_prefix,
@@ -665,7 +616,7 @@ fn parse_flash_next_manifest(
         is_autoround,
         eos_token_id,
     )?;
-    if ple_meta.is_none() && tcfg.get("ple_layer_ids").is_none() {
+    if ple_meta.is_none() && tcfg.ple_layer_ids.is_none() {
         (cfg.ple_heads, cfg.ple_dim, cfg.ple_layer, cfg.ple_ngram) = (0, 0, 0, 0);
     }
 
@@ -683,8 +634,8 @@ fn parse_flash_next_manifest(
     })
 }
 
-fn resolve_full_attn_stride(tcfg: &Value, n_layers: u32) -> Result<u32, HfError> {
-    if let Some(interval) = opt_u32(tcfg, "full_attention_interval") {
+fn resolve_full_attn_stride(tcfg: &RawHfConfig, n_layers: u32) -> Result<u32, HfError> {
+    if let Some(interval) = tcfg.full_attention_interval {
         if interval == 0 {
             return Err(HfError::InvalidInput(
                 "config.json full_attention_interval must be >= 1".into(),
@@ -692,7 +643,7 @@ fn resolve_full_attn_stride(tcfg: &Value, n_layers: u32) -> Result<u32, HfError>
         }
         return Ok(interval);
     }
-    if let Some(arr) = tcfg.get("layer_types").and_then(Value::as_array) {
+    if let Some(arr) = tcfg.layer_types.as_deref() {
         if arr.is_empty() {
             return Ok(4);
         }
@@ -821,14 +772,14 @@ fn discover_ple_meta(
 }
 
 fn parse_qwen38_dense_manifest(
-    hf_cfg: &Value,
+    raw: &RawHfConfig,
     loader: &SafetensorsLoader,
 ) -> Result<ParsedFamily, HfError> {
-    let tcfg = hf_cfg.get("text_config").unwrap_or(hf_cfg);
+    let tcfg = raw_text(raw);
     let mut cfg = parse_core_config(tcfg, ModelFamily::Qwen38Dense)?;
     parse_gdn_fields(tcfg, &mut cfg)?;
-    cfg.intermediate_size = req_u32(tcfg, "intermediate_size")?;
-    cfg.full_attn_stride = opt_u32(tcfg, "full_attention_interval").unwrap_or(4);
+    cfg.intermediate_size = req_u32(tcfg.intermediate_size, "intermediate_size")?;
+    cfg.full_attn_stride = tcfg.full_attention_interval.unwrap_or(4);
     cfg.gdn_gate_type = AttnGateType::Swish;
     cfg.validate()?;
     Ok(ParsedFamily::basic(
@@ -839,16 +790,16 @@ fn parse_qwen38_dense_manifest(
 }
 
 fn parse_hybrid_moe_manifest(
-    hf_cfg: &Value,
+    raw: &RawHfConfig,
     loader: &SafetensorsLoader,
 ) -> Result<ParsedFamily, HfError> {
-    let mut cfg = parse_core_config(hf_cfg, ModelFamily::HybridMoe)?;
-    let moe_inter = req_u32(hf_cfg, "moe_intermediate_size")?;
+    let mut cfg = parse_core_config(raw, ModelFamily::HybridMoe)?;
+    let moe_inter = req_u32(raw.moe_intermediate_size, "moe_intermediate_size")?;
     (cfg.intermediate_size, cfg.moe_intermediate_size) = (moe_inter, moe_inter);
-    cfg.num_experts = req_u32(hf_cfg, "num_experts")?;
-    cfg.num_experts_per_tok = req_u32(hf_cfg, "num_experts_per_tok")?;
-    cfg.norm_topk_prob = opt_bool(hf_cfg, "norm_topk_prob").unwrap_or(true);
-    cfg.decoder_sparse_step = opt_u32(hf_cfg, "decoder_sparse_step").unwrap_or(1);
+    cfg.num_experts = req_u32(raw.num_experts, "num_experts")?;
+    cfg.num_experts_per_tok = req_u32(raw.num_experts_per_tok, "num_experts_per_tok")?;
+    cfg.norm_topk_prob = raw.norm_topk_prob.unwrap_or(true);
+    cfg.decoder_sparse_step = raw.decoder_sparse_step.unwrap_or(1);
     cfg.validate()?;
 
     let mut out = ParsedFamily::basic(
@@ -867,23 +818,24 @@ fn parse_hybrid_moe_manifest(
 }
 
 fn parse_inkling_manifest(
-    hf_cfg: &Value,
+    raw: &RawHfConfig,
     loader: &SafetensorsLoader,
 ) -> Result<ParsedFamily, HfError> {
-    let raw_cfg = hf_cfg.get("text_config").unwrap_or(hf_cfg);
+    let tcfg = raw_text(raw);
     let llm_prefix = if loader.has("model.llm.embed.weight") {
         "model.llm"
     } else {
         "model"
     };
     let is_real_inkling2 = loader.has(&format!("{llm_prefix}.embed.weight"));
-    let mut cfg = parse_core_config(raw_cfg, ModelFamily::InklingLoopedMoe)?;
-    let num_experts = opt_u32_any(&[raw_cfg], &["n_routed_experts", "num_experts"]).unwrap_or(0);
-    let moe_inter =
-        opt_u32_any(&[raw_cfg], &["moe_intermediate_size", "intermediate_size"]).unwrap_or(1152);
-    let empty = Value::Object(serde_json::Map::new());
-    let loop_cfg = raw_cfg.get("loop_config").unwrap_or(&empty);
-    let unpadded = opt_u32(raw_cfg, "unpadded_vocab_size").unwrap_or(cfg.vocab_size);
+    let mut cfg = parse_core_config(tcfg, ModelFamily::InklingLoopedMoe)?;
+    let num_experts = tcfg.n_routed_experts.or(tcfg.num_experts).unwrap_or(0);
+    let moe_inter = tcfg
+        .moe_intermediate_size
+        .or(tcfg.intermediate_size)
+        .unwrap_or(1152);
+    let loop_cfg = tcfg.loop_config.as_ref();
+    let unpadded = tcfg.unpadded_vocab_size.unwrap_or(cfg.vocab_size);
     if is_real_inkling2 && unpadded < cfg.vocab_size {
         cfg.active_lm_head_vocab =
             align_up_u64(u64::from(unpadded), W4A16G128Spec::TILE_N as u64) as u32;
@@ -894,39 +846,41 @@ fn parse_inkling_manifest(
         cfg.num_experts,
     ) = (moe_inter, moe_inter, num_experts);
     let n_layers = cfg.num_hidden_layers;
-    let u32_raw = |k: &[&str], d: u32| opt_u32_any(&[raw_cfg], k).unwrap_or(d);
-    let u32_both = |k: &[&str], d: u32| opt_u32_any(&[raw_cfg, loop_cfg], k).unwrap_or(d);
-    let f32_raw = |k: &[&str], d: f32| opt_f32_any(&[raw_cfg], k).unwrap_or(d);
-    cfg.max_position_embeddings =
-        u32_raw(&["model_max_length", "max_position_embeddings"], 1_048_576);
-    cfg.num_experts_per_tok = u32_raw(
-        &["num_experts_per_tok", "moe_top_k"],
-        if num_experts > 0 { 8 } else { 0 },
-    );
-    cfg.loop_start_layer = u32_both(&["loop_start_layer", "core_start", "start_layer"], 0);
-    cfg.loop_end_layer = u32_both(&["loop_end_layer", "core_end", "end_layer"], n_layers);
-    cfg.loop_count = u32_both(
-        &["loop_repeats", "loop_count", "num_passes", "num_loops"],
-        2,
-    );
-    cfg.controller_rank = u32_both(&["controller_rank", "gate_rank"], 64);
-    cfg.swa_window_size = u32_raw(
-        &["sliding_window_size", "sliding_window", "local_window"],
-        1024,
-    );
-    cfg.global_attn_stride = u32_raw(&["global_attn_stride"], 6);
-    cfg.sconv_taps = u32_raw(&["sconv_kernel_size"], 4);
-    cfg.attnres_block_size = u32_raw(&["n_layers_per_attn_res_block", "attnres_block_size"], 6);
-    cfg.swiglu_gate_cap = f32_raw(&["mlp_gate_softcap", "gate_cap"], 4.0);
-    cfg.swiglu_up_cap = f32_raw(&["mlp_up_softcap", "up_cap"], 25.0);
-    cfg.final_logit_softcap = f32_raw(&["final_logit_softcapping", "logit_softcap"], 30.0);
-    cfg.qk_clip = f32_raw(&["qk_l2_clip_threshold", "qk_clip"], 22.627);
-    cfg.rel_pos_clip = f32_raw(&["rel_l2_clip_threshold", "rel_clip"], 8.0);
-    cfg.route_scale = f32_raw(&["route_scale"], 1.0);
-    cfg.router_use_sigmoid = opt_bool(raw_cfg, "use_gate_bias").unwrap_or(is_real_inkling2)
-        || opt_bool(raw_cfg, "router_use_sigmoid")
-            .or_else(|| opt_u32(raw_cfg, "router_use_sigmoid").map(|v| v != 0))
-            .unwrap_or(false);
+    cfg.max_position_embeddings = tcfg
+        .model_max_length
+        .or(tcfg.max_position_embeddings)
+        .unwrap_or(1_048_576);
+    cfg.num_experts_per_tok =
+        tcfg.num_experts_per_tok
+            .unwrap_or(if num_experts > 0 { 8 } else { 0 });
+    cfg.loop_start_layer = tcfg
+        .loop_start_layer
+        .or_else(|| loop_cfg?.loop_start_layer)
+        .unwrap_or(0);
+    cfg.loop_end_layer = tcfg
+        .loop_end_layer
+        .or_else(|| loop_cfg?.loop_end_layer)
+        .unwrap_or(n_layers);
+    cfg.loop_count = tcfg
+        .loop_repeats
+        .or_else(|| loop_cfg?.loop_repeats)
+        .unwrap_or(2);
+    cfg.controller_rank = tcfg
+        .controller_rank
+        .or_else(|| loop_cfg?.controller_rank)
+        .unwrap_or(64);
+    cfg.swa_window_size = tcfg.sliding_window.unwrap_or(1024);
+    cfg.global_attn_stride = tcfg.global_attn_stride.unwrap_or(6);
+    cfg.sconv_taps = tcfg.sconv_kernel_size.unwrap_or(4);
+    cfg.attnres_block_size = tcfg.n_layers_per_attn_res_block.unwrap_or(6);
+    cfg.swiglu_gate_cap = tcfg.mlp_gate_softcap.unwrap_or(4.0);
+    cfg.swiglu_up_cap = tcfg.mlp_up_softcap.unwrap_or(25.0);
+    cfg.final_logit_softcap = tcfg.final_logit_softcapping.unwrap_or(30.0);
+    cfg.qk_clip = tcfg.qk_l2_clip_threshold.unwrap_or(22.627);
+    cfg.rel_pos_clip = tcfg.rel_l2_clip_threshold.unwrap_or(8.0);
+    cfg.route_scale = tcfg.route_scale.unwrap_or(1.0);
+    cfg.router_use_sigmoid = tcfg.use_gate_bias.unwrap_or(is_real_inkling2)
+        || tcfg.router_use_sigmoid.is_some_and(BoolOrU32::as_bool);
     cfg.validate()?;
 
     let lm_is_nvfp4 = loader_has_nvfp4(loader, &format!("{llm_prefix}.unembed"))
@@ -949,34 +903,25 @@ fn parse_inkling_manifest(
 }
 
 fn parse_qwen3_dense_manifest(
-    hf_cfg: &Value,
+    raw: &RawHfConfig,
     loader: &SafetensorsLoader,
 ) -> Result<ParsedFamily, HfError> {
-    let tcfg = hf_cfg.get("text_config").unwrap_or(hf_cfg);
-    if ["attention_bias", "qkv_bias", "mlp_bias"]
-        .iter()
-        .any(|k| opt_bool(tcfg, k).unwrap_or(false))
+    let tcfg = raw_text(raw);
+    if tcfg.attention_bias.unwrap_or(false)
+        || tcfg.qkv_bias.unwrap_or(false)
+        || tcfg.mlp_bias.unwrap_or(false)
     {
         return Err(HfError::InvalidInput(
             "Qwen3Dense does not support attention_bias, qkv_bias, or mlp_bias".into(),
         ));
     }
-    let swa_active = tcfg
-        .get("sliding_window")
-        .and_then(Value::as_u64)
-        .is_some_and(|w| w > 0)
-        && opt_bool(tcfg, "use_sliding_window").unwrap_or(true);
-    if swa_active {
+    if tcfg.sliding_window.is_some_and(|w| w > 0) && tcfg.use_sliding_window.unwrap_or(true) {
         return Err(HfError::InvalidInput(
             "Qwen3Dense does not support sliding_window attention".into(),
         ));
     }
     let mut cfg = parse_core_config(tcfg, ModelFamily::Qwen3Dense)?;
-    let model_type = tcfg
-        .get("model_type")
-        .or_else(|| hf_cfg.get("model_type"))
-        .and_then(Value::as_str)
-        .map(str::to_ascii_lowercase);
+    let model_type = raw_model_type(tcfg, raw).map(str::to_ascii_lowercase);
     if matches!(model_type.as_deref(), Some("llama" | "mistral")) && cfg.head_dim != 128 {
         return Err(HfError::InvalidInput(format!(
             "model_type {:?} requires head_dim=128 on Qwen3Dense (got {})",
@@ -986,7 +931,7 @@ fn parse_qwen3_dense_manifest(
     }
     let layer_prefix =
         detect_lang_layer_prefix(loader, &["model.language_model.embed_tokens.weight"]);
-    cfg.intermediate_size = req_u32(tcfg, "intermediate_size")?;
+    cfg.intermediate_size = req_u32(tcfg.intermediate_size, "intermediate_size")?;
     cfg.has_qk_norm = loader.has(&format!("{layer_prefix}0.self_attn.q_norm.weight"))
         && loader.has(&format!("{layer_prefix}0.self_attn.k_norm.weight"));
     cfg.validate()?;
@@ -998,33 +943,29 @@ fn parse_qwen3_dense_manifest(
 }
 
 fn parse_gpt_oss_manifest(
-    hf_cfg: &Value,
+    raw: &RawHfConfig,
     loader: &SafetensorsLoader,
 ) -> Result<ParsedFamily, HfError> {
-    let tcfg = hf_cfg.get("text_config").unwrap_or(hf_cfg);
+    let tcfg = raw_text(raw);
     let mut cfg = parse_core_config(tcfg, ModelFamily::GptOssMoe)?;
-    let inter = req_u32(tcfg, "intermediate_size")?;
+    let inter = req_u32(tcfg.intermediate_size, "intermediate_size")?;
     (cfg.intermediate_size, cfg.moe_intermediate_size) = (inter, inter);
-    cfg.num_experts = opt_u32_any(&[tcfg], &["num_local_experts", "num_experts"]).unwrap_or(32);
-    cfg.num_experts_per_tok =
-        opt_u32_any(&[tcfg], &["experts_per_token", "num_experts_per_tok"]).unwrap_or(4);
+    cfg.num_experts = tcfg.num_local_experts.or(tcfg.num_experts).unwrap_or(32);
+    cfg.num_experts_per_tok = tcfg.num_experts_per_tok.unwrap_or(4);
     cfg.norm_topk_prob = true;
     cfg.decoder_sparse_step = 1;
-    cfg.swa_window_size = opt_u32(tcfg, "sliding_window").unwrap_or(128);
-    cfg.global_attn_stride = tcfg
-        .get("layer_types")
-        .and_then(Value::as_array)
-        .map_or_else(
-            || opt_u32(tcfg, "global_attn_stride").unwrap_or(2),
-            |arr| {
-                arr.iter()
-                    .position(|v| v.as_str() == Some("full_attention"))
-                    .map_or(0, |i| (i as u32) + 1)
-            },
-        );
-    cfg.has_attention_bias = opt_bool(tcfg, "attention_bias").unwrap_or(true);
-    cfg.swiglu_limit = opt_f32(tcfg, "swiglu_limit").unwrap_or(7.0);
-    cfg.rope_yarn = parse_rope_yarn(tcfg, false, 32.0, false);
+    cfg.swa_window_size = tcfg.sliding_window.unwrap_or(128);
+    cfg.global_attn_stride = tcfg.layer_types.as_deref().map_or_else(
+        || tcfg.global_attn_stride.unwrap_or(2),
+        |arr| {
+            arr.iter()
+                .position(|v| v.as_str() == Some("full_attention"))
+                .map_or(0, |i| (i as u32) + 1)
+        },
+    );
+    cfg.has_attention_bias = tcfg.attention_bias.unwrap_or(true);
+    cfg.swiglu_limit = tcfg.swiglu_limit.unwrap_or(7.0);
+    cfg.rope_yarn = raw_rope_yarn(tcfg, false, 32.0, false);
     cfg.validate()?;
 
     let mut out = ParsedFamily::basic(
@@ -1037,47 +978,46 @@ fn parse_gpt_oss_manifest(
 }
 
 fn parse_mla_moe_manifest(
+    raw: &RawHfConfig,
     hf_cfg: &Value,
     loader: &SafetensorsLoader,
 ) -> Result<ParsedFamily, HfError> {
-    let tcfg = hf_cfg.get("text_config").unwrap_or(hf_cfg);
+    let tcfg = raw_text(raw);
     let mut cfg = parse_core_config(tcfg, ModelFamily::MlaMoe)?;
     let (qk_nope, qk_rope) = (
-        req_u32(tcfg, "qk_nope_head_dim")?,
-        req_u32(tcfg, "qk_rope_head_dim")?,
+        req_u32(tcfg.qk_nope_head_dim, "qk_nope_head_dim")?,
+        req_u32(tcfg.qk_rope_head_dim, "qk_rope_head_dim")?,
     );
-    let moe_inter = req_u32(tcfg, "moe_intermediate_size")?;
-    let n_shared = opt_u32(tcfg, "n_shared_experts").unwrap_or(1);
-    let rope_yarn = parse_rope_yarn(tcfg, true, 1.0, true);
-    cfg.intermediate_size = req_u32(tcfg, "intermediate_size")?;
+    let moe_inter = req_u32(tcfg.moe_intermediate_size, "moe_intermediate_size")?;
+    let n_shared = tcfg.n_shared_experts.unwrap_or(1);
+    let rope_yarn = raw_rope_yarn(tcfg, true, 1.0, true);
+    cfg.intermediate_size = req_u32(tcfg.intermediate_size, "intermediate_size")?;
     cfg.head_dim = qk_nope + qk_rope;
     cfg.has_qk_norm = false;
-    cfg.num_experts =
-        opt_u32_any(&[tcfg], &["n_routed_experts", "num_experts"]).ok_or_else(|| {
-            HfError::InvalidInput("MLA config.json missing n_routed_experts/num_experts".into())
-        })?;
-    cfg.num_experts_per_tok = req_u32(tcfg, "num_experts_per_tok")?;
+    cfg.num_experts = tcfg.n_routed_experts.or(tcfg.num_experts).ok_or_else(|| {
+        HfError::InvalidInput("MLA config.json missing n_routed_experts/num_experts".into())
+    })?;
+    cfg.num_experts_per_tok = req_u32(tcfg.num_experts_per_tok, "num_experts_per_tok")?;
     cfg.moe_intermediate_size = moe_inter;
-    cfg.norm_topk_prob = opt_bool(tcfg, "norm_topk_prob").unwrap_or(true);
+    cfg.norm_topk_prob = tcfg.norm_topk_prob.unwrap_or(true);
     cfg.decoder_sparse_step = 1;
     cfg.num_shared_experts = n_shared;
-    cfg.shared_inter = opt_u32(tcfg, "shared_expert_intermediate_size")
+    cfg.shared_inter = tcfg
+        .shared_expert_intermediate_size
         .unwrap_or(moe_inter.saturating_mul(n_shared.max(1)));
     cfg.router_use_sigmoid = true;
-    cfg.q_lora_rank = req_u32(tcfg, "q_lora_rank")?;
-    cfg.kv_lora_rank = req_u32(tcfg, "kv_lora_rank")?;
+    cfg.q_lora_rank = req_u32(tcfg.q_lora_rank, "q_lora_rank")?;
+    cfg.kv_lora_rank = req_u32(tcfg.kv_lora_rank, "kv_lora_rank")?;
     cfg.qk_nope_head_dim = qk_nope;
     cfg.qk_rope_head_dim = qk_rope;
-    cfg.v_head_dim = req_u32(tcfg, "v_head_dim")?;
-    cfg.first_k_dense_replace = opt_u32(tcfg, "first_k_dense_replace").unwrap_or(1);
-    cfg.n_group = opt_u32(tcfg, "n_group").unwrap_or(1);
-    cfg.topk_group = opt_u32(tcfg, "topk_group").unwrap_or(1);
-    cfg.routed_scaling_factor = opt_f32(tcfg, "routed_scaling_factor").unwrap_or(1.0);
-    cfg.rope_interleave = opt_bool(tcfg, "rope_interleave")
-        .or_else(|| {
-            tcfg.get("rope_parameters")
-                .and_then(|r| opt_bool(r, "rope_interleave"))
-        })
+    cfg.v_head_dim = req_u32(tcfg.v_head_dim, "v_head_dim")?;
+    cfg.first_k_dense_replace = tcfg.first_k_dense_replace.unwrap_or(1);
+    cfg.n_group = tcfg.n_group.unwrap_or(1);
+    cfg.topk_group = tcfg.topk_group.unwrap_or(1);
+    cfg.routed_scaling_factor = tcfg.routed_scaling_factor.unwrap_or(1.0);
+    cfg.rope_interleave = tcfg
+        .rope_interleave
+        .or_else(|| tcfg.rope_parameters.as_ref()?.rope_interleave)
         .unwrap_or(true);
     cfg.mscale_all_dim = rope_yarn.map_or(0.0, |y| y.mscale_all_dim);
     cfg.rope_yarn = rope_yarn;

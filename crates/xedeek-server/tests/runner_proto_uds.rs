@@ -3,120 +3,22 @@
 //! `/internal/ready`, `/internal/generate` streaming, `/internal/enter-idle`,
 //! `/internal/shutdown`, and deterministic mid-stream cancellation propagation.
 
+mod common;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 use xedeek_runtime::sampler::SamplingParams;
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 use xedeek_server::{
-    serve_internal_runner_uds, GenMetrics, GenerateRequest, InferenceEngine, InferenceError,
-    InternalRunnerState, PromptCachePlan, SessionConfig, TokenBatch, UdsRunnerClient,
+    serve_internal_runner_uds, GenMetrics, GenerateRequest, InferenceEngine, InternalRunnerState,
+    PromptCachePlan, RunnerReadyInfo, SessionConfig, TokenBatch, UdsRunnerClient,
 };
 
-struct StreamingMockEngine {
-    info: ModelRuntimeInfo,
-    batches: Vec<Vec<i32>>,
-    prewarm_done: bool,
-}
-
-#[async_trait]
-impl InferenceEngine for StreamingMockEngine {
-    fn runtime_info(&self) -> ModelRuntimeInfo {
-        self.info.clone()
-    }
-
-    fn is_prewarm_complete(&self) -> bool {
-        self.prewarm_done
-    }
-
-    async fn generate(
-        &self,
-        _req: GenerateRequest,
-        tx: mpsc::Sender<TokenBatch>,
-        _cancel: CancellationToken,
-    ) -> Result<GenMetrics, InferenceError> {
-        let mut all = Vec::new();
-        for batch in &self.batches {
-            all.extend_from_slice(batch);
-            let _ = tx.send(TokenBatch::from_tokens(batch.clone())).await;
-        }
-        Ok(GenMetrics {
-            generated: all,
-            cached_tokens: 12,
-            prefill_ms: 8.5,
-            decode_ms: 19.25,
-            tok_s: 155.0,
-            verify_rounds: 2,
-            ..Default::default()
-        })
-    }
-}
-
-struct GatedEngine {
-    model_name: &'static str,
-    first_tokens: Vec<i32>,
-    second_tokens: Option<Vec<i32>>,
-    started: Arc<Notify>,
-    release: Option<Arc<Notify>>,
-    cancelled_notify: Option<Arc<Notify>>,
-    saw_cancel: Option<Arc<AtomicBool>>,
-}
-
-#[async_trait]
-impl InferenceEngine for GatedEngine {
-    fn runtime_info(&self) -> ModelRuntimeInfo {
-        ModelRuntimeInfo {
-            model_name: self.model_name.into(),
-            max_ctx: 2048,
-            ..Default::default()
-        }
-    }
-
-    async fn generate(
-        &self,
-        _req: GenerateRequest,
-        tx: mpsc::Sender<TokenBatch>,
-        cancel: CancellationToken,
-    ) -> Result<GenMetrics, InferenceError> {
-        let _ = tx
-            .send(TokenBatch::from_tokens(self.first_tokens.clone()))
-            .await;
-        self.started.notify_one();
-        let on_cancel = || {
-            if let Some(flag) = &self.saw_cancel {
-                flag.store(true, Ordering::Release);
-            }
-            if let Some(n) = &self.cancelled_notify {
-                n.notify_one();
-            }
-            Ok(GenMetrics {
-                generated: self.first_tokens.clone(),
-                cancelled: true,
-                ..Default::default()
-            })
-        };
-        let Some(release) = &self.release else {
-            cancel.cancelled().await;
-            return on_cancel();
-        };
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => on_cancel(),
-            () = release.notified() => {
-                let mut generated = self.first_tokens.clone();
-                if let Some(second) = &self.second_tokens {
-                    let _ = tx.send(TokenBatch::from_tokens(second.clone())).await;
-                    generated.extend_from_slice(second);
-                }
-                Ok(GenMetrics { generated, cancelled: false, ..Default::default() })
-            }
-        }
-    }
-}
+use common::stub::StubEngine;
 
 fn greedy_req(prompt_ids: Vec<i32>, max_tokens: usize) -> GenerateRequest {
     GenerateRequest {
@@ -130,15 +32,6 @@ fn greedy_req(prompt_ids: Vec<i32>, max_tokens: usize) -> GenerateRequest {
     }
 }
 
-async fn connect_when_ready(client: &UdsRunnerClient) -> xedeek_server::RunnerReadyInfo {
-    loop {
-        if let Ok(info) = client.ready().await {
-            return info;
-        }
-        tokio::task::yield_now().await;
-    }
-}
-
 async fn spawn_uds_runner(
     name: &str,
     state: Arc<InternalRunnerState>,
@@ -146,7 +39,7 @@ async fn spawn_uds_runner(
     tempfile::TempDir,
     PathBuf,
     Arc<UdsRunnerClient>,
-    xedeek_server::RunnerReadyInfo,
+    RunnerReadyInfo,
     tokio::task::JoinHandle<std::io::Result<()>>,
 ) {
     let dir = tempfile::tempdir().expect("create tempdir");
@@ -154,7 +47,12 @@ async fn spawn_uds_runner(
     let srv_sock = sock_path.clone();
     let task = tokio::spawn(async move { serve_internal_runner_uds(&srv_sock, state).await });
     let client = Arc::new(UdsRunnerClient::new(&sock_path));
-    let ready = connect_when_ready(&client).await;
+    let ready = loop {
+        if let Ok(info) = client.ready().await {
+            break info;
+        }
+        tokio::task::yield_now().await;
+    };
     (dir, sock_path, client, ready, task)
 }
 
@@ -169,7 +67,7 @@ async fn collect_batches(mut rx: mpsc::Receiver<TokenBatch>) -> Vec<Vec<i32>> {
 #[tokio::test]
 async fn uds_runner_round_trip_ready_generate_idle_and_shutdown() {
     let idle_calls = Arc::new(AtomicUsize::new(0));
-    let idle_calls_hook = Arc::clone(&idle_calls);
+    let idle_hook = Arc::clone(&idle_calls);
     let runtime_info = ModelRuntimeInfo {
         model_name: "qwen3.8-test".into(),
         max_ctx: 8192,
@@ -180,12 +78,20 @@ async fn uds_runner_round_trip_ready_generate_idle_and_shutdown() {
         vram_cap_bytes: 16_000_000,
         dflash2_enabled: true,
     };
-    let engine = Arc::new(StreamingMockEngine {
-        info: runtime_info.clone(),
-        batches: vec![vec![10, 11], vec![12, 13, 14]],
-        prewarm_done: true,
-    });
-    let session_cfg = SessionConfig {
+    let engine = StubEngine::batches("qwen3.8-test", vec![vec![10, 11], vec![12, 13, 14]])
+        .with(|e| {
+            e.info = runtime_info.clone();
+            e.metrics = GenMetrics {
+                cached_tokens: 12,
+                prefill_ms: 8.5,
+                decode_ms: 19.25,
+                tok_s: 155.0,
+                verify_rounds: 2,
+                ..Default::default()
+            };
+        })
+        .build();
+    let cfg = SessionConfig {
         max_ctx: 8192,
         default_max_tokens: 256,
         eos_id: 302,
@@ -194,23 +100,16 @@ async fn uds_runner_round_trip_ready_generate_idle_and_shutdown() {
         fail_fast_on_full: false,
     };
     let state = Arc::new(
-        InternalRunnerState::new("qwen3.8-test", engine, session_cfg.clone()).with_enter_idle(
-            move || {
-                idle_calls_hook.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            },
-        ),
+        InternalRunnerState::new("qwen3.8-test", engine, cfg.clone()).with_enter_idle(move || {
+            idle_hook.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }),
     );
     let (_dir, sock_path, client, ready, server_task) =
         spawn_uds_runner("runner.sock", state).await;
-    assert_eq!(
-        (
-            ready.model_id.as_str(),
-            &ready.runtime_info,
-            &ready.session_cfg
-        ),
-        ("qwen3.8-test", &runtime_info, &session_cfg)
-    );
+    assert_eq!(ready.model_id, "qwen3.8-test");
+    assert_eq!(ready.runtime_info, runtime_info);
+    assert_eq!(ready.session_cfg, cfg);
     assert!(ready.prewarm_complete && client.is_prewarm_complete());
     assert_eq!(client.runtime_info(), runtime_info);
 
@@ -227,46 +126,43 @@ async fn uds_runner_round_trip_ready_generate_idle_and_shutdown() {
     let metrics = client
         .generate(req, tx, CancellationToken::new())
         .await
-        .expect("generate succeeds over UDS");
+        .unwrap();
     assert_eq!(
         collect_batches(rx).await,
         vec![vec![10, 11], vec![12, 13, 14]]
     );
+    assert_eq!(metrics.generated, vec![10, 11, 12, 13, 14]);
     assert_eq!(
         (
-            &metrics.generated,
             metrics.cached_tokens,
             metrics.verify_rounds,
             metrics.cancelled
         ),
-        (&vec![10, 11, 12, 13, 14], 12, 2, false)
+        (12, 2, false)
     );
 
-    client.enter_idle().await.expect("enter_idle succeeds");
+    client.enter_idle().await.unwrap();
     assert_eq!(idle_calls.load(Ordering::Relaxed), 1);
 
-    client.shutdown(false).await.expect("shutdown succeeds");
-    server_task
-        .await
-        .expect("server task joins")
-        .expect("server exits cleanly");
+    client.shutdown(false).await.unwrap();
+    server_task.await.unwrap().unwrap();
     assert!(!sock_path.exists());
 }
 
 #[tokio::test]
 async fn uds_runner_cancels_engine_on_mid_stream_client_disconnect() {
-    let first_batch_sent = Arc::new(Notify::new());
-    let engine_cancelled = Arc::new(Notify::new());
+    let first_sent = Arc::new(Notify::new());
+    let cancelled = Arc::new(Notify::new());
     let saw_cancel = Arc::new(AtomicBool::new(false));
-    let engine = Arc::new(GatedEngine {
-        model_name: "cancel-test",
-        first_tokens: vec![42, 43],
-        second_tokens: None,
-        started: Arc::clone(&first_batch_sent),
-        release: None,
-        cancelled_notify: Some(Arc::clone(&engine_cancelled)),
-        saw_cancel: Some(Arc::clone(&saw_cancel)),
-    });
+    let engine = StubEngine::empty("cancel-test")
+        .with(|e| e.info.max_ctx = 2048)
+        .split_gate(
+            vec![42, 43],
+            first_sent,
+            None,
+            Some((Arc::clone(&saw_cancel), Arc::clone(&cancelled))),
+        )
+        .build();
     let state = Arc::new(InternalRunnerState::new(
         "cancel-test",
         engine,
@@ -287,41 +183,31 @@ async fn uds_runner_cancels_engine_on_mid_stream_client_disconnect() {
         );
     });
 
-    assert_eq!(
-        rx.recv().await.expect("receive first token batch").tokens,
-        vec![42, 43]
-    );
+    assert_eq!(rx.recv().await.unwrap().tokens, vec![42, 43]);
     cancel.cancel();
-    engine_cancelled.notified().await;
+    cancelled.notified().await;
     assert!(saw_cancel.load(Ordering::Acquire));
 
-    let metrics = done_rx
-        .await
-        .expect("client reports result")
-        .expect("cancelled generate returns Ok");
-    assert!(metrics.cancelled);
-    assert_eq!(metrics.generated, vec![42, 43]);
+    let metrics = done_rx.await.unwrap().unwrap();
+    assert!(metrics.cancelled && metrics.generated == vec![42, 43]);
 
     state.trigger_shutdown();
-    server_task
-        .await
-        .expect("server task joins")
-        .expect("server exits cleanly");
+    server_task.await.unwrap().unwrap();
 }
 
 #[tokio::test]
 async fn uds_runner_graceful_shutdown_drains_inflight_generation_and_rejects_new_ones() {
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    let engine = Arc::new(GatedEngine {
-        model_name: "drain-test",
-        first_tokens: vec![7],
-        second_tokens: Some(vec![8]),
-        started: Arc::clone(&started),
-        release: Some(Arc::clone(&release)),
-        cancelled_notify: None,
-        saw_cancel: None,
-    });
+    let engine = StubEngine::batches("drain-test", vec![vec![8]])
+        .with(|e| e.info.max_ctx = 2048)
+        .split_gate(
+            vec![7],
+            Arc::clone(&started),
+            Some(Arc::clone(&release)),
+            None,
+        )
+        .build();
     let state = Arc::new(InternalRunnerState::new(
         "drain-test",
         engine,
@@ -339,38 +225,25 @@ async fn uds_runner_graceful_shutdown_drains_inflight_generation_and_rejects_new
     });
 
     started.notified().await;
-    assert_eq!(rx1.recv().await.expect("first token batch").tokens, vec![7]);
+    assert_eq!(rx1.recv().await.unwrap().tokens, vec![7]);
 
-    client
-        .shutdown(false)
-        .await
-        .expect("graceful shutdown accepted");
+    client.shutdown(false).await.unwrap();
     let (tx2, _rx2) = mpsc::channel(4);
     let err = client
         .generate(greedy_req(vec![1], 4), tx2, CancellationToken::new())
         .await
-        .expect_err("new request must be rejected while draining");
+        .unwrap_err();
     assert!(
         err.to_string().contains("503"),
         "expected HTTP 503, got: {err}"
     );
 
     release.notify_one();
-    assert_eq!(
-        rx1.recv().await.expect("second token batch").tokens,
-        vec![8]
-    );
-    let metrics = gen_task
-        .await
-        .expect("gen task joins")
-        .expect("in-flight generation completes cleanly");
-    assert!(!metrics.cancelled);
-    assert_eq!(metrics.generated, vec![7, 8]);
+    assert_eq!(rx1.recv().await.unwrap().tokens, vec![8]);
+    let metrics = gen_task.await.unwrap().unwrap();
+    assert!(!metrics.cancelled && metrics.generated == vec![7, 8]);
 
-    server_task
-        .await
-        .expect("server task joins")
-        .expect("server exits cleanly after drain");
+    server_task.await.unwrap().unwrap();
     assert!(!sock_path.exists());
 }
 
@@ -381,16 +254,13 @@ async fn bind_control_uds_refuses_active_socket_and_sets_owner_only_permissions(
 
     let dir = tempfile::tempdir().expect("create tempdir");
     let sock_path = dir.path().join("active.sock");
-    let listener = xedeek_server::bind_control_uds(&sock_path).expect("initial bind succeeds");
-    let mode = std::fs::metadata(&sock_path)
-        .expect("socket metadata")
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(mode, 0o600);
+    let listener = xedeek_server::bind_control_uds(&sock_path).expect("initial bind");
+    assert_eq!(
+        std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 
-    let err = xedeek_server::bind_control_uds(&sock_path)
-        .expect_err("binding over an active listener must fail");
+    let err = xedeek_server::bind_control_uds(&sock_path).expect_err("active socket must fail");
     assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
 
     drop(listener);

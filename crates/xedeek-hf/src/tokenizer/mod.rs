@@ -8,7 +8,7 @@
 //! # Example
 //!
 //! ```
-//! use xedeek_hf::tokenizer::{ChatMessage, ChatTemplateStyle, ThinkStreamParser, apply_chat_template};
+//! use xedeek_hf::tokenizer::{ChatMessage, ChatStreamParser, ChatTemplateStyle, apply_chat_template};
 //!
 //! let msgs = vec![
 //!     ChatMessage::new("system", "Be concise."),
@@ -17,8 +17,8 @@
 //! let prompt = apply_chat_template(&msgs, ChatTemplateStyle::Qwen3, false);
 //! assert!(prompt.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
 //!
-//! let mut think = ThinkStreamParser::new(false);
-//! let out = think.push("<think>\nplan\n</think>\n\nHello");
+//! let mut parser = ChatStreamParser::new(ChatTemplateStyle::Qwen3, false, false);
+//! let out = parser.push("<think>\nplan\n</think>\n\nHello");
 //! assert_eq!(out.reasoning, "plan\n");
 //! assert_eq!(out.content, "Hello");
 //! ```
@@ -28,8 +28,8 @@ mod bpe_json;
 pub mod chat_stream_parser;
 pub mod chat_template;
 pub mod openai_messages;
-pub mod stream_parsers;
-pub mod tool_call_parser;
+mod stream_parsers;
+mod tool_call_parser;
 
 pub use bpe::{
     BpeTokenizer, ChatTemplateSpec, ChatTemplateStyle, IncrementalDetokenizer, TokenizerError,
@@ -40,8 +40,4 @@ pub use chat_template::{
     AssistantTokenLookup, ChatMessage,
 };
 pub use openai_messages::parse_chat_messages;
-pub use stream_parsers::{ThinkOutput, ThinkStreamParser};
-pub use tool_call_parser::{
-    extract_tool_calls, extract_tool_calls_with_id_gen, ParsedToolCall, ToolCallOutput,
-    ToolCallStreamParser, DEFAULT_MAX_TOOL_CALL_BYTES,
-};
+pub use tool_call_parser::ParsedToolCall;

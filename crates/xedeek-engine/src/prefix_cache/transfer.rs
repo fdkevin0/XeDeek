@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use xedeek_core::quant::kv_q4::KvQ4G32Spec;
 use xedeek_l0::{DeviceArena, DeviceBuffer, ImmediateList, L0Result, L0Runtime, PinnedHostBuffer};
 
 use super::store::{
@@ -16,6 +15,8 @@ use crate::flash_next::prep::budget::MAX_VERIFY_M;
 use crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
 use crate::flash_next::prep::sparse_slot_cache::HostSparseKvSlotCache;
 use crate::flash_next::verify::VerifyWorkspace;
+use crate::kv::paged::kv_page_byte_strides;
+use crate::models::nvme_cache::{copy_dev_slice_h2d_chunked, copy_host_to_dev_at_chunked};
 use crate::EngineError;
 
 const STAGE_CAP_BYTES: usize = 256 * 1024 * 1024;
@@ -54,12 +55,11 @@ fn kv_page_dims(
     layout: StateLayout,
     skip_vram: bool,
 ) -> (usize, usize, usize, usize, usize) {
-    let n_kvh = model.config.num_key_value_heads as usize;
-    let hd = model.config.head_dim as usize;
-    let page_k =
-        n_kvh * KV_PAGE_TOKENS * KvQ4G32Spec::data_bytes_per_head_token(model.kv_quant, hd);
-    let page_s =
-        n_kvh * KV_PAGE_TOKENS * KvQ4G32Spec::scale_halves_per_head_token(model.kv_quant, hd) * 2;
+    let (page_k, page_s) = kv_page_byte_strides(
+        model.kv_quant,
+        model.config.num_key_value_heads as usize,
+        model.config.head_dim as usize,
+    );
     let vram_pages = model
         .qsa_vram_cap_tokens
         .div_ceil(KV_PAGE_TOKENS)
@@ -245,41 +245,6 @@ impl<'a> D2hBatch<'a> {
     }
 }
 
-fn slice_h2d(
-    rt: &mut L0Runtime,
-    arena: &mut DeviceArena,
-    st: &mut PinnedHostBuffer,
-    dst: DevSlice,
-    src: &[u8],
-) -> Result<(), EngineError> {
-    let cap = st.len();
-    for (i, chunk) in src.chunks(cap).enumerate() {
-        st.write_bytes(chunk)?;
-        let list = rt.compute()?;
-        dst.offset_bytes(i * cap)
-            .copy_h2d(arena, list, st, 0, chunk.len(), None, &[])?;
-        list.synchronize()?;
-    }
-    Ok(())
-}
-
-fn buf_h2d_at(
-    rt: &mut L0Runtime,
-    st: &mut PinnedHostBuffer,
-    dst: &mut DeviceBuffer,
-    dev_off: usize,
-    src: &[u8],
-) -> Result<(), EngineError> {
-    let cap = st.len();
-    for (i, chunk) in src.chunks(cap).enumerate() {
-        st.write_bytes(chunk)?;
-        let list = rt.compute()?;
-        list.copy_h2d_at(dst, dev_off + i * cap, st, 0, chunk.len(), None, &[])?;
-        list.synchronize()?;
-    }
-    Ok(())
-}
-
 fn restore_kv_pair_vram(
     rt: &mut L0Runtime,
     st: &mut PinnedHostBuffer,
@@ -293,18 +258,19 @@ fn restore_kv_pair_vram(
     if plan.vram_bytes == 0 {
         return Ok(());
     }
+    let list = rt.compute()?;
     if plan.use_paged {
         for (lp, &phys_i32) in plan.page_table.iter().take(plan.vram_pages).enumerate() {
             let phys = usize::try_from(phys_i32)
                 .map_err(|_| EngineError::InvalidKvPlan("negative physical KV page id"))?;
             let pb = plan.page_bytes;
             let (ks, vs) = (k_off + lp * pb, v_off + lp * pb);
-            buf_h2d_at(rt, st, k_buf, phys * pb, &buf[ks..ks + pb])?;
-            buf_h2d_at(rt, st, v_buf, phys * pb, &buf[vs..vs + pb])?;
+            copy_host_to_dev_at_chunked(list, k_buf, phys * pb, st, &buf[ks..ks + pb])?;
+            copy_host_to_dev_at_chunked(list, v_buf, phys * pb, st, &buf[vs..vs + pb])?;
         }
     } else {
-        buf_h2d_at(rt, st, k_buf, 0, &buf[k_off..k_off + plan.vram_bytes])?;
-        buf_h2d_at(rt, st, v_buf, 0, &buf[v_off..v_off + plan.vram_bytes])?;
+        copy_host_to_dev_at_chunked(list, k_buf, 0, st, &buf[k_off..k_off + plan.vram_bytes])?;
+        copy_host_to_dev_at_chunked(list, v_buf, 0, st, &buf[v_off..v_off + plan.vram_bytes])?;
     }
     Ok(())
 }
@@ -367,13 +333,18 @@ pub(crate) fn stage_snapshot_d2h_slot(
         .collect();
     let (k_plan, s_plan) = make_kv_plans(&page_table, use_paged_vram, dims);
 
+    let offs = layout.offsets(
+        model
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, dl)| !dl.is_gdn)
+            .map(|(l, _)| k_idx_slices[l].addr != 0),
+    );
     let mut batch = D2hBatch::new(&mut model.runtime, stage_buf, layout.total_bytes);
     let arena = &model.state_arena;
-    let mut cur = 0usize;
-    batch.queue_slice(arena, gdn_conv, cur, layout.gdn_conv_bytes)?;
-    cur = align64(cur + layout.gdn_conv_bytes);
-    batch.queue_slice(arena, gdn_rec, cur, layout.gdn_rec_bytes)?;
-    cur = align64(cur + layout.gdn_rec_bytes);
+    batch.queue_slice(arena, gdn_conv, offs.gdn_conv, layout.gdn_conv_bytes)?;
+    batch.queue_slice(arena, gdn_rec, offs.gdn_rec, layout.gdn_rec_bytes)?;
 
     let mut hsk_opt = if slot == 0 {
         model.host_sparse_kv.as_mut()
@@ -386,7 +357,13 @@ pub(crate) fn stage_snapshot_d2h_slot(
     let host_start_page = if migrated { 0 } else { vram_pages };
     let host_pages = layout.qsa_num_pages.saturating_sub(host_start_page);
 
-    for (l, dl) in model.layers.iter().enumerate().filter(|(_, dl)| !dl.is_gdn) {
+    for ((l, dl), lo) in model
+        .layers
+        .iter()
+        .enumerate()
+        .filter(|(_, dl)| !dl.is_gdn)
+        .zip(&offs.layers)
+    {
         let qi = dl.qsa_idx as usize;
         let (k_len, s_len) = (layout.qsa_k_bytes_per_layer, layout.qsa_s_bytes_per_layer);
         let streamed = if (k_len > vram_k_b || s_len > vram_s_b)
@@ -420,7 +397,7 @@ pub(crate) fn stage_snapshot_d2h_slot(
         };
 
         let kv = &model.kv_layers[qi];
-        let v_off = align64(cur + k_len);
+        let (cur, v_off) = (lo.k, lo.v);
         batch.queue_kv_pair_vram(&kv.k_pages, &kv.v_pages, &k_plan, cur, v_off)?;
         if k_len > vram_k_b {
             if let Some((ref dk, ref dv, _, _)) = streamed {
@@ -440,9 +417,8 @@ pub(crate) fn stage_snapshot_d2h_slot(
                 );
             }
         }
-        cur = align64(v_off + k_len);
 
-        let vs_off = align64(cur + s_len);
+        let (cur, vs_off) = (lo.k_scales, lo.v_scales);
         batch.queue_kv_pair_vram(&kv.k_scales, &kv.v_scales, &s_plan, cur, vs_off)?;
         if s_len > vram_s_b {
             if let Some((_, _, ref dks, ref dvs)) = streamed {
@@ -462,16 +438,18 @@ pub(crate) fn stage_snapshot_d2h_slot(
                 );
             }
         }
-        cur = align64(vs_off + s_len);
-
-        if k_idx_slices[l].addr != 0 && layout.qsa_idx_bytes_per_layer > 0 {
-            batch.queue_slice(arena, k_idx_slices[l], cur, layout.qsa_idx_bytes_per_layer)?;
-            cur = align64(cur + layout.qsa_idx_bytes_per_layer);
+        if let Some(idx_off) = lo.k_idx {
+            batch.queue_slice(
+                arena,
+                k_idx_slices[l],
+                idx_off,
+                layout.qsa_idx_bytes_per_layer,
+            )?;
         }
     }
 
     if ple_is_real {
-        batch.queue_slice(arena, ple_hist, cur, layout.ple_hist_bytes)?;
+        batch.queue_slice(arena, ple_hist, offs.ple_hist, layout.ple_hist_bytes)?;
     }
 
     let payload = batch.finish()?;
@@ -508,10 +486,9 @@ pub(crate) fn restore_snapshot_slot(
         .max(layout.ple_hist_bytes);
     let stage_buf = ensure_stage_buf(stage, model, max_xfer)?;
     let buf = snap.state_bytes.as_slice();
-    let mut cur = 0usize;
 
     if slot == 0 {
-        model.reset_gdn_rec_pingpong();
+        model.gdn_rec_swapped = false;
     }
     let gdn_conv = model.gdn_conv_all_slot(slot);
     let gdn_rec = model.gdn_rec_all_slot(slot);
@@ -519,27 +496,31 @@ pub(crate) fn restore_snapshot_slot(
     let k_idx_slices: Vec<_> = (0..model.layers.len())
         .map(|l| model.layer_qsa_k_idx_slot(l, slot))
         .collect();
+    let offs = layout.offsets(
+        (0..model.layers.len())
+            .filter(|&l| !model.layers[l].is_gdn)
+            .map(|l| k_idx_slices[l].addr != 0),
+    );
+    let mut layer_offs = offs.layers.iter();
 
     if layout.gdn_conv_bytes > 0 {
-        slice_h2d(
-            &mut model.runtime,
+        copy_dev_slice_h2d_chunked(
             &mut model.state_arena,
-            stage_buf,
+            model.runtime.compute()?,
             gdn_conv,
-            &buf[cur..cur + layout.gdn_conv_bytes],
-        )?;
-    }
-    cur = align64(cur + layout.gdn_conv_bytes);
-    if layout.gdn_rec_bytes > 0 {
-        slice_h2d(
-            &mut model.runtime,
-            &mut model.state_arena,
+            &buf[offs.gdn_conv..offs.gdn_conv + layout.gdn_conv_bytes],
             stage_buf,
-            gdn_rec,
-            &buf[cur..cur + layout.gdn_rec_bytes],
         )?;
     }
-    cur = align64(cur + layout.gdn_rec_bytes);
+    if layout.gdn_rec_bytes > 0 {
+        copy_dev_slice_h2d_chunked(
+            &mut model.state_arena,
+            model.runtime.compute()?,
+            gdn_rec,
+            &buf[offs.gdn_rec..offs.gdn_rec + layout.gdn_rec_bytes],
+            stage_buf,
+        )?;
+    }
 
     let restore_to_host =
         model.host_sparse_kv_slot(slot).is_some() && snap.tokens.len() > model.qsa_vram_cap_tokens;
@@ -573,7 +554,7 @@ pub(crate) fn restore_snapshot_slot(
     let page_table: Vec<i32> = if use_paged_vram {
         let vram_toks = snap.tokens.len().min(model.qsa_vram_cap_tokens);
         if let Some(pool) = model.kv_pool.as_mut() {
-            pool.reset_slot(slot);
+            pool.pool.reset_slot(slot);
             if !restore_to_host && vram_toks > 0 {
                 pool.pool.ensure_tokens(slot, vram_toks)?;
             }
@@ -598,9 +579,13 @@ pub(crate) fn restore_snapshot_slot(
         if dl.is_gdn {
             continue;
         }
+        let lo = layer_offs
+            .next()
+            .expect("one offset row per full-attn layer");
         let qi = dl.qsa_idx as usize;
         let (k_len, s_len) = (layout.qsa_k_bytes_per_layer, layout.qsa_s_bytes_per_layer);
-        let (k_cur, v_off) = (cur, align64(cur + k_len));
+        let (k_cur, v_off) = (lo.k, lo.v);
+        let cur = k_cur;
         let kv = &mut model.kv_layers[qi];
         restore_kv_pair_vram(
             &mut model.runtime,
@@ -623,9 +608,7 @@ pub(crate) fn restore_snapshot_slot(
                     .copy_from_slice(&buf[v_off + vram_k_b..v_off + k_len]);
             }
         }
-        cur = align64(v_off + k_len);
-
-        let vs_off = align64(cur + s_len);
+        let (cur, vs_off) = (lo.k_scales, lo.v_scales);
         let kv = &mut model.kv_layers[qi];
         restore_kv_pair_vram(
             &mut model.runtime,
@@ -658,17 +641,16 @@ pub(crate) fn restore_snapshot_slot(
                     .copy_from_slice(&buf[vs_off + vram_s_b..vs_off + s_len]);
             }
         }
-        cur = align64(vs_off + s_len);
-
-        if k_idx.addr != 0 {
+        if let Some(idx_off) = lo.k_idx {
+            let cur = idx_off;
             let copy_b = layout.qsa_idx_bytes_per_layer.min(k_idx.alloc.size);
             if copy_b > 0 {
-                slice_h2d(
-                    &mut model.runtime,
+                copy_dev_slice_h2d_chunked(
                     &mut model.state_arena,
-                    stage_buf,
+                    model.runtime.compute()?,
                     k_idx,
                     &buf[cur..cur + copy_b],
+                    stage_buf,
                 )?;
             }
             if k_idx.alloc.size > copy_b {
@@ -683,19 +665,16 @@ pub(crate) fn restore_snapshot_slot(
                 )?;
                 list.synchronize()?;
             }
-            if layout.qsa_idx_bytes_per_layer > 0 {
-                cur = align64(cur + layout.qsa_idx_bytes_per_layer);
-            }
         }
     }
 
     if layout.ple_hist_bytes > 0 && model.ple.is_real() {
-        slice_h2d(
-            &mut model.runtime,
+        copy_dev_slice_h2d_chunked(
             &mut model.state_arena,
-            stage_buf,
+            model.runtime.compute()?,
             ple_hist,
-            &buf[cur..cur + layout.ple_hist_bytes],
+            &buf[offs.ple_hist..offs.ple_hist + layout.ple_hist_bytes],
+            stage_buf,
         )?;
     }
 

@@ -44,13 +44,14 @@ impl CausalTarget for GptOssTarget {
         }
     }
 
-    fn load_ms(&self) -> f64 {
-        self.load_ms
+    crate::models::causal_target_methods! {
+        load_ms(self => self.load_ms);
+        prefill(self, ids, pos, cl, wl => self.prefill_tokens(ids, pos, cl, wl));
+        decode_one(self, tok, pos, wl => self.forward_chunk(&[tok], pos, true, wl));
     }
 
     fn enter_idle(&mut self) -> Result<(), EngineError> {
-        self.runtime.enter_idle()?;
-        Ok(())
+        Ok(self.runtime.enter_idle()?)
     }
 
     fn reset_state(&mut self) -> Result<(), EngineError> {
@@ -90,25 +91,6 @@ impl CausalTarget for GptOssTarget {
     fn clear_prefix_cache(&mut self) {
         self.cached_tokens.clear();
         self.kv_high_water = 0;
-    }
-
-    fn prefill(
-        &mut self,
-        prompt_ids: &[i32],
-        pos_start: usize,
-        compute_last: bool,
-        want_logits: bool,
-    ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        self.prefill_tokens(prompt_ids, pos_start, compute_last, want_logits)
-    }
-
-    fn decode_one(
-        &mut self,
-        token_id: i32,
-        pos: usize,
-        want_logits: bool,
-    ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        self.forward_chunk(&[token_id], pos, true, want_logits)
     }
 }
 

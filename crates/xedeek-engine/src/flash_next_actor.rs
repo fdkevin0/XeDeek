@@ -15,8 +15,8 @@ use xedeek_runtime::api::{
 use xedeek_runtime::telemetry::{global_host_prober, ModelRuntimeInfo, RequestResourceSnapshot};
 
 use crate::causal_actor::causal_engine::{
-    run_greedy_decode_steps, run_standard_decode, B1SpecOutcome, InFlightGuard, ServingActor,
-    ServingActorBackend, StandardDecodeOps,
+    run_greedy_decode_steps, run_greedy_parity, run_standard_decode, B1SpecOutcome, InFlightGuard,
+    ServingActor, ServingActorBackend, StandardDecodeOps,
 };
 use crate::causal_actor::slot_pool::{
     BatchSlotBackend, DecodeBatchItem, LoneSlot0SpecResume, PendingRequest, SpecContinuation,
@@ -155,18 +155,9 @@ impl RunnerState {
 
     fn finish_request_metrics(&mut self, metrics: &mut GenMetrics, prompt_len: usize) {
         let prompt_new = prompt_len.saturating_sub(metrics.cached_tokens.max(0) as usize);
-        let (ple, dflash2_vram, rls_slope) =
-            (self.ple_stats(), self.dflash2_vram(), self.rls_slope_ms());
-        self.model.step_tracker.finish_into_metrics(
-            metrics,
-            &self.model.step_bytes,
-            &self.model.residency,
-            self.model.runtime.counters(),
-            ple,
-            dflash2_vram,
-            prompt_new,
-            rls_slope,
-        );
+        let mut tracker = std::mem::take(&mut self.model.step_tracker);
+        self.finish_tracker_into_metrics(&mut tracker, metrics, prompt_new);
+        self.model.step_tracker = tracker;
         self.model.maybe_checkpoint_hot_order();
     }
 
@@ -505,20 +496,15 @@ impl ServingActorBackend for RunnerState {
     ) -> Result<ParityOutput, EngineError> {
         self.cache.invalidate_l1();
         reset_states(&mut self.model)?;
-        let t_pre = Instant::now();
-        let (first_tok, logits_opt) = prefill_tokens(&mut self.model, prompt_ids, 0, true, true)?;
-        let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
-        let (generated_ids, decode_ms) =
-            run_greedy_decode_steps(prompt_ids.len(), first_tok, gen_steps, |tok, pos| {
-                Ok(forward_single_token(&mut self.model, tok, pos, true, false, true, false)?.0)
-            })?;
+        let out = run_greedy_parity(
+            &mut self.model,
+            prompt_ids.len(),
+            gen_steps,
+            |m| prefill_tokens(m, prompt_ids, 0, true, true),
+            |m, tok, pos| Ok(forward_single_token(m, tok, pos, true, false, true, false)?.0),
+        )?;
         let _ = self.model.runtime.enter_idle();
-        Ok(ParityOutput {
-            prefill_last_logits: logits_opt.unwrap_or_default(),
-            generated_ids,
-            prefill_ms,
-            decode_ms,
-        })
+        Ok(out)
     }
     fn handle_custom(&mut self, ctrl: FlashCustomCmd) {
         match ctrl {
@@ -644,7 +630,7 @@ impl ServingActorBackend for RunnerState {
             }
         };
         if is_multimodal {
-            self.model.clear_multimodal_inputs();
+            self.model.active_multimodal = None;
         }
         run_res?;
         self.finish_request_metrics(&mut metrics, req.prompt_ids.len());
@@ -1121,9 +1107,8 @@ mod tests {
     use xedeek_l0::L0Counters;
 
     fn test_step_fixture(hot_cap: u32) -> (PrecomputedStepBytes, ExpertResidencyTracker) {
-        let cfg = ModelConfig::qwen38_flash_next();
         let mut bytes = PrecomputedStepBytes::compute(
-            &cfg,
+            &ModelConfig::qwen38_flash_next(),
             KvQuantMode::Q8_0,
             10_000_000_000,
             72_000_000,
@@ -1143,6 +1128,23 @@ mod tests {
         .unwrap();
         residency.init_hot_order(0, &[0, 1]).unwrap();
         (bytes, residency)
+    }
+
+    fn swap_dec(
+        promote_expert: u32,
+        evict_expert: u32,
+        vram_slot: i16,
+        promote_freq: u16,
+        evict_freq: u16,
+    ) -> SwapDecision {
+        SwapDecision {
+            layer_idx: 0,
+            promote_expert,
+            evict_expert,
+            vram_slot,
+            promote_freq,
+            evict_freq,
+        }
     }
 
     enum StepTestMode {
@@ -1226,7 +1228,7 @@ mod tests {
                     .slot_trackers
                     .iter()
                     .enumerate()
-                    .filter_map(|(idx, tr)| tr.is_some().then_some(idx))
+                    .filter_map(|(i, tr)| tr.is_some().then_some(i))
                     .collect();
                 let n = active.len();
                 for (bi, s) in active.into_iter().enumerate() {
@@ -1294,17 +1296,8 @@ mod tests {
                     );
                 } else {
                     self.residency.record_prefill_token(0, &[2, 3], 2)?;
-                    self.residency.commit_swap(
-                        &SwapDecision {
-                            layer_idx: 0,
-                            promote_expert: 2,
-                            evict_expert: 1,
-                            vram_slot: 1,
-                            promote_freq: 10,
-                            evict_freq: 1,
-                        },
-                        true,
-                    )?;
+                    self.residency
+                        .commit_swap(&swap_dec(2, 1, 1, 10, 1), true)?;
                     self.step_tracker.record_moe_step(
                         false,
                         false,
@@ -1321,8 +1314,11 @@ mod tests {
             }
             self.step_tracker
                 .record_gpu_pass(&self.bytes, pos_start + toks.len() - 1);
-            let counters = self.step_tracker.take_step_counters();
-            let delta = StepDelta::between(&before, &self.snap(), counters);
+            let delta = StepDelta::between(
+                &before,
+                &self.snap(),
+                self.step_tracker.take_step_counters(),
+            );
             if let Some(tr) = self.slot_trackers[slot].as_mut() {
                 tr.record_step_delta(&delta, &self.bytes, 0, 0, 1, true, toks.len());
             }
@@ -1343,18 +1339,9 @@ mod tests {
                 StepTestMode::B2WithProc => {
                     let ids: Vec<i32> = (0..b).map(|i| if i % 2 == 0 { 0 } else { 4 }).collect();
                     self.residency.record_decode_round(0, &ids, b, 1)?;
-                    for (promote, evict, pf, ef) in [(5, 0, 12, 2), (0, 5, 14, 3)] {
-                        self.residency.commit_swap(
-                            &SwapDecision {
-                                layer_idx: 0,
-                                promote_expert: promote,
-                                evict_expert: evict,
-                                vram_slot: 0,
-                                promote_freq: pf,
-                                evict_freq: ef,
-                            },
-                            false,
-                        )?;
+                    for (p, e, pf, ef) in [(5, 0, 12, 2), (0, 5, 14, 3)] {
+                        self.residency
+                            .commit_swap(&swap_dec(p, e, 0, pf, ef), false)?;
                     }
                     self.total_decode_promos += 2;
                     self.l0.h2d_bytes += 1001;
@@ -1400,8 +1387,11 @@ mod tests {
                         Some(self.proc_now.gpu_energy_joules.unwrap_or(0.0) + 0.5);
                 }
             }
-            let counters = self.step_tracker.take_step_counters();
-            let delta = StepDelta::between(&before, &self.snap(), counters);
+            let delta = StepDelta::between(
+                &before,
+                &self.snap(),
+                self.step_tracker.take_step_counters(),
+            );
             for (bi, inp) in inputs.iter().enumerate() {
                 if let Some(tr) = self.slot_trackers[inp.slot_id].as_mut() {
                     tr.record_step_delta(&delta, &self.bytes, 0, bi, b, false, 0);
@@ -1435,10 +1425,10 @@ mod tests {
         ) {
             if matches!(self.mode, StepTestMode::B8InProcess) {
                 let active_cnt = self.slot_trackers.iter().filter(|t| t.is_some()).count();
-                let needs_flush = self.slot_trackers[slot]
+                if self.slot_trackers[slot]
                     .as_ref()
-                    .is_some_and(|tr| !tr.has_proc_sample() || active_cnt == 1);
-                if needs_flush {
+                    .is_some_and(|tr| !tr.has_proc_sample() || active_cnt == 1)
+                {
                     self.flush_batch_proc_across_active();
                 }
             }
@@ -1473,47 +1463,32 @@ mod tests {
         let mut backend = MetricsTestBackend::new(StepTestMode::B2WithProc, 16, 4);
         let mut pool = SlotPool::new(4).with_prefill_chunk_m(8);
         let mut pending = VecDeque::new();
-
         let (req0, _rx0, _c0, mut rep0) = make_pending_req(vec![1, 2, 3], 3);
         let (req1, _rx1, _c1, mut rep1) = make_pending_req(vec![4, 5, 6], 3);
-        pending.push_back(req0);
-        pending.push_back(req1);
-
+        pending.extend([req0, req1]);
         pool.admit_from_pending(&mut backend, &mut pending);
         pool.step_once(&mut backend);
         pool.step_once(&mut backend);
         pool.step_once(&mut backend);
-
         assert_eq!(pool.active_count(), 0);
-        let m0 = rep0.try_recv().unwrap().unwrap();
-        let m1 = rep1.try_recv().unwrap().unwrap();
-
-        assert_eq!(m0.verify_rounds, 2);
-        assert_eq!(m0.k_hist[0], 2);
-        assert!(m0.ms_per_step > 0.0);
-        assert!((m0.tokens_per_step - 1.0).abs() < 1e-6);
-        assert!((m0.route_wait_ms - 4.0).abs() < 1e-6);
-        assert!((m0.cpu_cold_ms - 8.0).abs() < 1e-6);
-        assert!((m0.lm_head_ms - 2.0).abs() < 1e-6);
-        assert!((m0.host_ram_gb_s - 0.5).abs() < 1e-6);
-
-        assert_eq!(m1.verify_rounds, 2);
-        assert_eq!(m1.k_hist[0], 2);
-        assert!(m1.ms_per_step > 0.0);
-        assert!((m1.tokens_per_step - 1.0).abs() < 1e-6);
-        assert!((m1.route_wait_ms - 4.0).abs() < 1e-6);
-        assert!((m1.cpu_cold_ms - 8.0).abs() < 1e-6);
-        assert!((m1.lm_head_ms - 2.0).abs() < 1e-6);
-        assert!((m1.host_ram_gb_s - 0.5).abs() < 1e-6);
-
-        assert!((m0.prefill_vram_hit_rate - 1.0).abs() < 1e-6);
-        assert_eq!(m0.prefill_promotions, 0);
-        assert!((m1.prefill_vram_hit_rate - 0.0).abs() < 1e-6);
-        assert_eq!(m1.prefill_promotions, 1);
-
-        assert!((m0.mean_active_experts - 1.0).abs() < 1e-6);
-        assert!((m1.mean_active_experts - 1.0).abs() < 1e-6);
-
+        let (m0, m1) = (
+            rep0.try_recv().unwrap().unwrap(),
+            rep1.try_recv().unwrap().unwrap(),
+        );
+        let check_common = |m: &GenMetrics| {
+            assert_eq!((m.verify_rounds, m.k_hist[0]), (2, 2));
+            assert!(m.ms_per_step > 0.0);
+            assert!((m.tokens_per_step - 1.0).abs() < 1e-6);
+            assert!((m.route_wait_ms - 4.0).abs() < 1e-6);
+            assert!((m.cpu_cold_ms - 8.0).abs() < 1e-6);
+            assert!((m.lm_head_ms - 2.0).abs() < 1e-6);
+            assert!((m.host_ram_gb_s - 0.5).abs() < 1e-6);
+            assert!((m.mean_active_experts - 1.0).abs() < 1e-6);
+        };
+        check_common(&m0);
+        check_common(&m1);
+        assert!((m0.prefill_vram_hit_rate - 1.0).abs() < 1e-6 && m0.prefill_promotions == 0);
+        assert!((m1.prefill_vram_hit_rate - 0.0).abs() < 1e-6 && m1.prefill_promotions == 1);
         assert_eq!(
             m0.hw.ddr5_read_bytes + m1.hw.ddr5_read_bytes,
             backend.total_ddr5_bytes
@@ -1533,37 +1508,35 @@ mod tests {
     fn flash_slot_pool_supports_b8_and_zero_proc_storm_decode_metrics() {
         let mut backend = MetricsTestBackend::new(StepTestMode::B8InProcess, 64, 8);
         let mut pool = SlotPool::new(8).with_prefill_chunk_m(8);
-        let mut pending = VecDeque::new();
-        let mut rxs = Vec::new();
-        let mut replies = Vec::new();
-        let mut push_req = |p: Vec<i32>| {
-            let (req, rx, _c, rep) = make_pending_req(p, 10);
+        let (mut pending, mut rxs, mut replies) = (VecDeque::new(), Vec::new(), Vec::new());
+        for i in 1..=8 {
+            let (req, rx, _c, rep) = make_pending_req(vec![i, i + 1], 10);
             pending.push_back(req);
             rxs.push(rx);
             replies.push(rep);
-        };
-        push_req(vec![1, 2]);
-        push_req(vec![2, 3]);
-        push_req(vec![3, 4]);
-        push_req(vec![4, 5]);
-        push_req(vec![5, 6]);
-        push_req(vec![6, 7]);
-        push_req(vec![7, 8]);
-        push_req(vec![8, 9]);
-
+        }
         pool.admit_from_pending(&mut backend, &mut pending);
-        assert_eq!(pool.active_count(), 8);
-        assert!(pending.is_empty());
-        assert_eq!(backend.proc_snapshot_calls, 1);
-
+        assert_eq!(
+            (
+                pool.active_count(),
+                pending.is_empty(),
+                backend.proc_snapshot_calls
+            ),
+            (8, true, 1)
+        );
         std::iter::repeat_with(|| pool.step_once(&mut backend))
             .take(16)
             .for_each(drop);
         assert_eq!(backend.inner.decode_batches[7].len(), 8);
-        assert_eq!(pool.active_count(), 0);
-        assert!(backend.batch_proc_cursor.is_none());
-        assert_eq!(backend.decode_proc_snapshot_calls, 0);
-        assert_eq!(backend.proc_snapshot_calls, 3);
+        assert_eq!(
+            (
+                pool.active_count(),
+                backend.batch_proc_cursor.is_none(),
+                backend.decode_proc_snapshot_calls,
+                backend.proc_snapshot_calls
+            ),
+            (0, true, 0, 3)
+        );
 
         let all_metrics: Vec<GenMetrics> = replies
             .into_iter()
@@ -1571,16 +1544,17 @@ mod tests {
             .collect();
         let m7 = &all_metrics[7];
         assert_eq!(m7.verify_rounds, 9);
-        assert!((m7.route_wait_ms - 27.0).abs() < 1e-6);
-        assert!((m7.cpu_cold_ms - 45.0).abs() < 1e-6);
-        assert!((m7.lm_head_ms - 9.0).abs() < 1e-6);
-        assert!((m7.host_ram_gb_s - 0.8).abs() < 1e-6);
+        assert!((m7.route_wait_ms - 27.0).abs() < 1e-6 && (m7.cpu_cold_ms - 45.0).abs() < 1e-6);
+        assert!((m7.lm_head_ms - 9.0).abs() < 1e-6 && (m7.host_ram_gb_s - 0.8).abs() < 1e-6);
         assert!((m7.decode_vram_hit_rate - 0.75).abs() < 1e-6);
-
-        let total_joules: f64 = all_metrics.iter().map(|m| m.hw.gpu_joules).sum();
-        let total_nvme_read: u64 = all_metrics.iter().map(|m| m.hw.nvme_read_bytes).sum();
-        assert!((total_joules - 8.0).abs() < 1e-9);
-        assert_eq!(total_nvme_read, 16 * 1003);
+        assert!((all_metrics.iter().map(|m| m.hw.gpu_joules).sum::<f64>() - 8.0).abs() < 1e-9);
+        assert_eq!(
+            all_metrics
+                .iter()
+                .map(|m| m.hw.nvme_read_bytes)
+                .sum::<u64>(),
+            16 * 1003
+        );
         assert!(all_metrics
             .iter()
             .all(|m| (m.hw.gpu_ccs_busy_ratio - 0.75).abs() < 1e-6));
@@ -1594,17 +1568,7 @@ mod tests {
         let mut st = EngineStepTracker::default();
         st.begin_request(&tracker, 1, L0Counters::default(), PleCacheStats::default());
         tracker
-            .commit_swap(
-                &SwapDecision {
-                    layer_idx: 0,
-                    promote_expert: 2,
-                    evict_expert: 1,
-                    vram_slot: 1,
-                    promote_freq: 10,
-                    evict_freq: 1,
-                },
-                false,
-            )
+            .commit_swap(&swap_dec(2, 1, 1, 10, 1), false)
             .unwrap();
         tracker.record_decode_round(0, &[2], 1, 1).unwrap();
         let mut m1 = GenMetrics {
@@ -1621,71 +1585,46 @@ mod tests {
         st.record_cpu_dominance(true);
         st.record_cpu_dominance(false);
         st.record_accept_len(3);
-        st.finish_into_metrics(
-            &mut m1,
-            &b,
-            &tracker,
-            L0Counters {
-                h2d_bytes: 1024,
-                d2h_bytes: 512,
-                event_waits: 10,
-                event_futex_fallbacks: 1,
-                ..Default::default()
-            },
-            PleCacheStats {
-                lookups: 10,
-                hits: 7,
-            },
-            0,
-            4,
-            0.25,
+        let c1 = L0Counters {
+            h2d_bytes: 1024,
+            d2h_bytes: 512,
+            event_waits: 10,
+            event_futex_fallbacks: 1,
+            ..Default::default()
+        };
+        let ple1 = PleCacheStats {
+            lookups: 10,
+            hits: 7,
+        };
+        st.finish_into_metrics(&mut m1, &b, &tracker, c1, ple1, 0, 4, 0.25);
+        assert_eq!(
+            (
+                m1.decode_promotions,
+                m1.hw.pcie_h2d_bytes,
+                m1.hw.ddr5_read_bytes
+            ),
+            (1, 1024, 2 * b.expert_bytes + 3 * 34)
         );
-        assert_eq!(m1.decode_promotions, 1);
-        assert!((m1.host_ram_gb_s - 2.0).abs() < 1e-6);
-        assert!((m1.submit_gap_ms - 4.0).abs() < 1e-6);
+        assert!((m1.host_ram_gb_s - 2.0).abs() < 1e-6 && (m1.submit_gap_ms - 4.0).abs() < 1e-6);
         assert!((m1.hw.cpu_dominated_layers_pct - 50.0).abs() < 1e-6);
-        assert!((m1.hw.batch_cold_dedup_ratio - 2.0).abs() < 1e-6);
-        assert!((m1.hw.spin_wait_fallback_rate - 0.1).abs() < 1e-6);
-        assert_eq!(m1.hw.pcie_h2d_bytes, 1024);
-        assert_eq!(m1.hw.ddr5_read_bytes, 2 * b.expert_bytes + 3 * 34);
-
-        st.begin_request(
-            &tracker,
-            1,
-            L0Counters {
-                h2d_bytes: 1024,
-                d2h_bytes: 512,
-                ..Default::default()
-            },
-            PleCacheStats {
-                lookups: 10,
-                hits: 7,
-            },
+        assert!(
+            (m1.hw.batch_cold_dedup_ratio - 2.0).abs() < 1e-6
+                && (m1.hw.spin_wait_fallback_rate - 0.1).abs() < 1e-6
         );
+
+        let c2 = L0Counters {
+            h2d_bytes: 1024,
+            d2h_bytes: 512,
+            ..Default::default()
+        };
+        st.begin_request(&tracker, 1, c2, ple1);
         tracker.record_decode_round(0, &[0], 1, 1).unwrap();
         let mut m2 = GenMetrics {
             decode_ms: 5.0,
             generated: vec![1, 2],
             ..Default::default()
         };
-        st.finish_into_metrics(
-            &mut m2,
-            &b,
-            &tracker,
-            L0Counters {
-                h2d_bytes: 1024,
-                d2h_bytes: 512,
-                ..Default::default()
-            },
-            PleCacheStats {
-                lookups: 10,
-                hits: 7,
-            },
-            0,
-            0,
-            0.0,
-        );
-        assert_eq!(m2.decode_promotions, 0);
-        assert_eq!(m2.hw.pcie_h2d_bytes, 0);
+        st.finish_into_metrics(&mut m2, &b, &tracker, c2, ple1, 0, 0, 0.0);
+        assert_eq!((m2.decode_promotions, m2.hw.pcie_h2d_bytes), (0, 0));
     }
 }

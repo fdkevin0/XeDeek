@@ -2,21 +2,10 @@
 
 use thiserror::Error;
 
-/// Errors returned by KV window validation, paged KV planning, and L2 NVMe persistence.
+/// Errors returned by paged KV planning and L2 NVMe persistence.
 #[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum KvError {
-    /// `DraftKvWindow` configuration violates alignment or positivity invariants.
-    #[error(
-        "invalid DraftKvWindow (sink_tokens={sink_tokens}, window_tokens={window_tokens}): \
-         window_tokens must be > 0 and both must be multiples of 64"
-    )]
-    DraftWindowInvalid {
-        /// Configured sink token count.
-        sink_tokens: usize,
-        /// Configured sliding window token count.
-        window_tokens: usize,
-    },
     /// `NvmePrefixStore` requires a non-empty cache directory path.
     #[error("NvmePrefixStore requires non-empty cache_dir")]
     NvmeEmptyCacheDir,

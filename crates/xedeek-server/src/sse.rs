@@ -1,41 +1,43 @@
-//! Non-blocking Server-Sent Events (SSE) streaming pipeline and chunk emitters.
-//!
-//! Reads [`TokenBatch`]es from a bounded `tokio::sync::mpsc::Receiver` while the
-//! engine runs independently in its own Tokio task, ensuring GPU execution never
-//! blocks on socket writes or client backpressure.
+//! Unified token-drain, stop-holdback, SSE streaming, and non-streaming JSON completion pipeline.
 
 use std::convert::Infallible;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Instant;
 
+use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
+use axum::Json;
+use futures_core::Stream;
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
-use xedeek_hf::tokenizer::{ChatStreamOutput, ChatStreamParser, ParsedToolCall};
+use xedeek_hf::tokenizer::{trim_ws, ChatStreamOutput, ChatStreamParser};
 
-use crate::assistant_cache::StopHoldback;
+struct ReceiverStream<T>(mpsc::Receiver<T>);
+
+impl<T> Stream for ReceiverStream<T> {
+    type Item = T;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+use crate::assistant_cache::{find_earliest_stop, StopHoldback};
 use crate::engine_trait::{GenMetrics, InferenceError, TokenBatch, TokenLogprob};
-use crate::forensics::{CancelOnDrop, ChatCompletionParams, CompletionOutcome, ResponseFormat};
+use crate::forensics::{CompletionOutcome, PreparedRequest, ResponseFormat};
 use crate::openai::{
-    format_chat_logprob_entries, format_text_logprobs, make_sse_chunk,
-    make_sse_chunk_with_logprobs, make_text_sse_chunk, make_text_sse_chunk_with_logprobs,
-    unix_epoch_sec,
+    format_chat_logprob_entries, format_text_logprobs, make_sse_chunk, openai_error_response,
+    tool_calls_to_json, unix_epoch_sec, SseChunkBody,
 };
-use crate::session::{await_engine_task, ChatContext, EngineTaskHandle};
+use crate::session::{await_engine_task, DaemonServices, EngineTaskHandle, ModelSession};
 use crate::timings::{
-    compute_finish_reason_with_stops, compute_tpot_ms, compute_ttft_ms, is_eos_token_id,
+    compute_finish_reason_with_stops, compute_tpot_ms, compute_ttft_ms, filter_non_eos_logprobs,
     make_timings_json, make_usage_json,
 };
-
-struct SseMeta {
-    cmpl_id: String,
-    created: i64,
-    model_name: String,
-    logprobs_enabled: bool,
-    logged_content: String,
-}
 
 struct ChatSseState {
     sent_role: bool,
@@ -56,14 +58,16 @@ enum EmitterMode {
     },
 }
 
-struct SseEmitter {
-    meta: SseMeta,
+struct SseEmitter<'a> {
+    req: &'a PreparedRequest,
+    created: i64,
+    logged_content: String,
     mode: EmitterMode,
 }
 
-impl SseEmitter {
-    fn new(params: &ChatCompletionParams, model_name: String) -> Self {
-        let mode = match params.format {
+impl<'a> SseEmitter<'a> {
+    fn new(req: &'a PreparedRequest) -> Self {
+        let mode = match req.format {
             ResponseFormat::Chat(style) => EmitterMode::Chat(ChatSseState {
                 sent_role: false,
                 emitted_tool_calls: false,
@@ -72,7 +76,7 @@ impl SseEmitter {
                 cached_reasoning: String::new(),
                 cached_content: String::new(),
                 logged_tool_calls: Vec::new(),
-                parser: ChatStreamParser::new(style, params.initially_in_think, params.has_tools),
+                parser: ChatStreamParser::new(style, req.initially_in_think, req.has_tools),
             }),
             ResponseFormat::TextCompletion => EmitterMode::Text {
                 text_offset: 0,
@@ -80,15 +84,237 @@ impl SseEmitter {
             },
         };
         Self {
-            meta: SseMeta {
-                cmpl_id: params.cmpl_id.clone(),
-                created: unix_epoch_sec(),
-                model_name,
-                logprobs_enabled: params.logprobs_enabled,
-                logged_content: String::new(),
-            },
+            req,
+            created: unix_epoch_sec(),
+            logged_content: String::new(),
             mode,
         }
+    }
+
+    fn emit_batch(
+        &mut self,
+        text: &str,
+        batch_logprobs: &[TokenLogprob],
+        mut decode_token: impl FnMut(u32) -> String,
+        out: &mut Vec<Event>,
+    ) {
+        if self.req.logprobs_enabled && !batch_logprobs.is_empty() {
+            match &mut self.mode {
+                EmitterMode::Chat(c) => c.pending_logprobs.extend(format_chat_logprob_entries(
+                    batch_logprobs,
+                    &mut decode_token,
+                )),
+                EmitterMode::Text {
+                    pending_logprobs, ..
+                } => pending_logprobs.extend_from_slice(batch_logprobs),
+            }
+        }
+        if text.is_empty() {
+            return;
+        }
+        match &mut self.mode {
+            EmitterMode::Chat(c) => {
+                let parsed = c.parser.push(text);
+                Self::emit_chat_parsed(
+                    self.req,
+                    self.created,
+                    &mut self.logged_content,
+                    c,
+                    &parsed,
+                    out,
+                );
+            }
+            EmitterMode::Text {
+                text_offset,
+                pending_logprobs,
+            } => {
+                if self.req.session_log_enabled {
+                    self.logged_content.push_str(text);
+                }
+                let lp = if self.req.logprobs_enabled && !pending_logprobs.is_empty() {
+                    format_text_logprobs(
+                        &std::mem::take(pending_logprobs),
+                        text_offset,
+                        decode_token,
+                    )
+                } else {
+                    Value::Null
+                };
+                let chunk = make_sse_chunk(
+                    &self.req.cmpl_id,
+                    self.created,
+                    &self.req.model_name,
+                    SseChunkBody::Text(text),
+                    lp,
+                    None,
+                );
+                out.push(Event::default().data(chunk.to_string()));
+            }
+        }
+    }
+
+    fn emit_chat_parsed(
+        req: &PreparedRequest,
+        created: i64,
+        logged_content: &mut String,
+        c: &mut ChatSseState,
+        parsed: &ChatStreamOutput,
+        out: &mut Vec<Event>,
+    ) {
+        c.cached_reasoning.push_str(&parsed.reasoning);
+        c.cached_content.push_str(&parsed.raw_content);
+        if !parsed.reasoning.is_empty() {
+            Self::emit_chat_delta(
+                req,
+                created,
+                c,
+                Map::from_iter([("reasoning_content".into(), json!(parsed.reasoning))]),
+                out,
+            );
+        }
+        if !parsed.content.is_empty() {
+            if req.session_log_enabled {
+                logged_content.push_str(&parsed.content);
+            }
+            Self::emit_chat_delta(
+                req,
+                created,
+                c,
+                Map::from_iter([("content".into(), json!(parsed.content))]),
+                out,
+            );
+        }
+        for tc in &parsed.tool_calls {
+            if req.session_log_enabled {
+                c.logged_tool_calls.push(json!({
+                    "id": tc.id, "type": "function",
+                    "function": { "name": tc.name, "arguments": tc.arguments },
+                }));
+            }
+            let idx = c.tool_call_index;
+            c.tool_call_index += 1;
+            c.emitted_tool_calls = true;
+            Self::emit_chat_delta(
+                req,
+                created,
+                c,
+                Map::from_iter([(
+                    "tool_calls".into(),
+                    json!([{
+                        "index": idx, "id": tc.id, "type": "function",
+                        "function": { "name": tc.name, "arguments": tc.arguments },
+                    }]),
+                )]),
+                out,
+            );
+        }
+    }
+
+    fn emit_chat_delta(
+        req: &PreparedRequest,
+        created: i64,
+        c: &mut ChatSseState,
+        mut delta: Map<String, Value>,
+        out: &mut Vec<Event>,
+    ) {
+        if !c.sent_role {
+            delta.insert("role".into(), json!("assistant"));
+            c.sent_role = true;
+        }
+        let lp = if req.logprobs_enabled && !c.pending_logprobs.is_empty() {
+            json!({ "content": std::mem::take(&mut c.pending_logprobs) })
+        } else {
+            Value::Null
+        };
+        let chunk = make_sse_chunk(
+            &req.cmpl_id,
+            created,
+            &req.model_name,
+            SseChunkBody::ChatDelta(Value::Object(delta)),
+            lp,
+            None,
+        );
+        out.push(Event::default().data(chunk.to_string()));
+    }
+
+    fn flush_and_finish(&mut self, decode_token: impl FnMut(u32) -> String, out: &mut Vec<Event>) {
+        match &mut self.mode {
+            EmitterMode::Chat(c) => {
+                let rem = c.parser.flush();
+                Self::emit_chat_parsed(
+                    self.req,
+                    self.created,
+                    &mut self.logged_content,
+                    c,
+                    &rem,
+                    out,
+                );
+                if !c.sent_role {
+                    Self::emit_chat_delta(
+                        self.req,
+                        self.created,
+                        c,
+                        Map::from_iter([("content".into(), json!(""))]),
+                        out,
+                    );
+                } else if self.req.logprobs_enabled && !c.pending_logprobs.is_empty() {
+                    Self::emit_chat_delta(self.req, self.created, c, Map::new(), out);
+                }
+            }
+            EmitterMode::Text {
+                text_offset,
+                pending_logprobs,
+            } if self.req.logprobs_enabled && !pending_logprobs.is_empty() => {
+                let lp = format_text_logprobs(
+                    &std::mem::take(pending_logprobs),
+                    text_offset,
+                    decode_token,
+                );
+                let chunk = make_sse_chunk(
+                    &self.req.cmpl_id,
+                    self.created,
+                    &self.req.model_name,
+                    SseChunkBody::Text(""),
+                    lp,
+                    None,
+                );
+                out.push(Event::default().data(chunk.to_string()));
+            }
+            EmitterMode::Text { .. } => {}
+        }
+    }
+
+    fn push_final_chunks(
+        &self,
+        finish_reason: &str,
+        usage: Option<Value>,
+        timings: Value,
+        out: &mut Vec<Event>,
+    ) {
+        let (object, body) = match self.mode {
+            EmitterMode::Chat(_) => ("chat.completion.chunk", SseChunkBody::ChatDelta(json!({}))),
+            EmitterMode::Text { .. } => ("text_completion", SseChunkBody::Text("")),
+        };
+        let mut final_chunk = make_sse_chunk(
+            &self.req.cmpl_id,
+            self.created,
+            &self.req.model_name,
+            body,
+            Value::Null,
+            Some(finish_reason),
+        );
+        if let Some(usage) = usage {
+            out.push(Event::default().data(final_chunk.to_string()));
+            let usage_chunk = json!({
+                "id": self.req.cmpl_id, "object": object, "created": self.created,
+                "model": self.req.model_name, "choices": [], "usage": usage, "timings": timings,
+            });
+            out.push(Event::default().data(usage_chunk.to_string()));
+        } else {
+            final_chunk["timings"] = timings;
+            out.push(Event::default().data(final_chunk.to_string()));
+        }
+        out.push(Event::default().data("[DONE]"));
     }
 
     fn emitted_tool_calls(&self) -> bool {
@@ -104,266 +330,134 @@ impl SseEmitter {
 
     fn into_log_parts(self) -> (String, String, Vec<Value>) {
         match self.mode {
-            EmitterMode::Chat(c) => (
-                self.meta.logged_content,
-                c.cached_reasoning,
-                c.logged_tool_calls,
-            ),
-            EmitterMode::Text { .. } => (self.meta.logged_content, String::new(), Vec::new()),
-        }
-    }
-
-    fn emit_batch(
-        &mut self,
-        text: &str,
-        batch_logprobs: &[TokenLogprob],
-        decode_token: impl FnMut(u32) -> String,
-        log_enabled: bool,
-        out: &mut Vec<Event>,
-    ) {
-        if self.meta.logprobs_enabled && !batch_logprobs.is_empty() {
-            match &mut self.mode {
-                EmitterMode::Chat(c) => {
-                    c.pending_logprobs
-                        .extend(format_chat_logprob_entries(batch_logprobs, decode_token));
-                    self.emit_text(text, log_enabled, out);
-                    return;
-                }
-                EmitterMode::Text {
-                    pending_logprobs, ..
-                } => {
-                    pending_logprobs.extend_from_slice(batch_logprobs);
-                }
-            }
-        }
-        self.emit_text_with_decoder(text, decode_token, log_enabled, out);
-    }
-
-    fn emit_text(&mut self, text: &str, log_enabled: bool, out: &mut Vec<Event>) {
-        self.emit_text_with_decoder(text, |_| String::new(), log_enabled, out);
-    }
-
-    fn emit_text_with_decoder(
-        &mut self,
-        text: &str,
-        decode_token: impl FnMut(u32) -> String,
-        log_enabled: bool,
-        out: &mut Vec<Event>,
-    ) {
-        if text.is_empty() {
-            return;
-        }
-        match &mut self.mode {
-            EmitterMode::Chat(c) => {
-                let parsed = c.parser.push(text);
-                Self::emit_chat_parsed(&mut self.meta, c, &parsed, log_enabled, out);
-            }
-            EmitterMode::Text {
-                text_offset,
-                pending_logprobs,
-            } => {
-                if log_enabled {
-                    self.meta.logged_content.push_str(text);
-                }
-                let lp = if self.meta.logprobs_enabled && !pending_logprobs.is_empty() {
-                    format_text_logprobs(
-                        &std::mem::take(pending_logprobs),
-                        text_offset,
-                        decode_token,
-                    )
-                } else {
-                    Value::Null
-                };
-                let chunk = make_text_sse_chunk_with_logprobs(
-                    &self.meta.cmpl_id,
-                    self.meta.created,
-                    &self.meta.model_name,
-                    text,
-                    lp,
-                    None,
-                );
-                out.push(Event::default().data(chunk.to_string()));
-            }
-        }
-    }
-
-    fn flush_think_tail(&mut self, log_enabled: bool, out: &mut Vec<Event>) {
-        if let EmitterMode::Chat(c) = &mut self.mode {
-            let rem = c.parser.flush();
-            Self::emit_chat_parsed(&mut self.meta, c, &rem, log_enabled, out);
-        }
-    }
-
-    fn finish_stream(&mut self, decode_token: impl FnMut(u32) -> String, out: &mut Vec<Event>) {
-        match &mut self.mode {
-            EmitterMode::Chat(c) => {
-                if !c.sent_role {
-                    Self::emit_chat_field(&self.meta, c, "content", json!(""), out);
-                } else if self.meta.logprobs_enabled && !c.pending_logprobs.is_empty() {
-                    Self::emit_chat_delta(&self.meta, c, Map::new(), out);
-                }
-            }
-            EmitterMode::Text {
-                text_offset,
-                pending_logprobs,
-            } => {
-                if self.meta.logprobs_enabled && !pending_logprobs.is_empty() {
-                    let lp = format_text_logprobs(
-                        &std::mem::take(pending_logprobs),
-                        text_offset,
-                        decode_token,
-                    );
-                    let chunk = make_text_sse_chunk_with_logprobs(
-                        &self.meta.cmpl_id,
-                        self.meta.created,
-                        &self.meta.model_name,
-                        "",
-                        lp,
-                        None,
-                    );
-                    out.push(Event::default().data(chunk.to_string()));
-                }
-            }
-        }
-    }
-
-    fn push_final_chunks(
-        &self,
-        finish_reason: &str,
-        usage: Option<Value>,
-        timings: Value,
-        out: &mut Vec<Event>,
-    ) {
-        let m = &self.meta;
-        let (object, mut final_chunk) = match self.mode {
-            EmitterMode::Chat(_) => (
-                "chat.completion.chunk",
-                make_sse_chunk(
-                    &m.cmpl_id,
-                    m.created,
-                    &m.model_name,
-                    json!({}),
-                    Some(finish_reason),
-                ),
-            ),
-            EmitterMode::Text { .. } => (
-                "text_completion",
-                make_text_sse_chunk(
-                    &m.cmpl_id,
-                    m.created,
-                    &m.model_name,
-                    "",
-                    Some(finish_reason),
-                ),
-            ),
-        };
-        if let Some(usage) = usage {
-            out.push(Event::default().data(final_chunk.to_string()));
-            let usage_chunk = json!({
-                "id": m.cmpl_id, "object": object, "created": m.created, "model": m.model_name,
-                "choices": [], "usage": usage, "timings": timings,
-            });
-            out.push(Event::default().data(usage_chunk.to_string()));
-        } else {
-            final_chunk["timings"] = timings;
-            out.push(Event::default().data(final_chunk.to_string()));
-        }
-        out.push(Event::default().data("[DONE]"));
-    }
-
-    fn emit_chat_parsed(
-        meta: &mut SseMeta,
-        c: &mut ChatSseState,
-        parsed: &ChatStreamOutput,
-        log_enabled: bool,
-        out: &mut Vec<Event>,
-    ) {
-        c.cached_reasoning.push_str(&parsed.reasoning);
-        c.cached_content.push_str(&parsed.raw_content);
-        if !parsed.reasoning.is_empty() {
-            Self::emit_chat_field(meta, c, "reasoning_content", json!(parsed.reasoning), out);
-        }
-        if !parsed.content.is_empty() {
-            if log_enabled {
-                meta.logged_content.push_str(&parsed.content);
-            }
-            Self::emit_chat_field(meta, c, "content", json!(parsed.content), out);
-        }
-        Self::emit_tool_calls(meta, c, &parsed.tool_calls, log_enabled, out);
-    }
-
-    fn emit_chat_field(
-        meta: &SseMeta,
-        c: &mut ChatSseState,
-        key: &str,
-        val: Value,
-        out: &mut Vec<Event>,
-    ) {
-        let mut delta = Map::new();
-        delta.insert(key.into(), val);
-        Self::emit_chat_delta(meta, c, delta, out);
-    }
-
-    fn emit_chat_delta(
-        meta: &SseMeta,
-        c: &mut ChatSseState,
-        mut delta: Map<String, Value>,
-        out: &mut Vec<Event>,
-    ) {
-        if !c.sent_role {
-            delta.insert("role".into(), json!("assistant"));
-            c.sent_role = true;
-        }
-        let lp = if meta.logprobs_enabled && !c.pending_logprobs.is_empty() {
-            json!({ "content": std::mem::take(&mut c.pending_logprobs) })
-        } else {
-            Value::Null
-        };
-        let chunk = make_sse_chunk_with_logprobs(
-            &meta.cmpl_id,
-            meta.created,
-            &meta.model_name,
-            Value::Object(delta),
-            lp,
-            None,
-        );
-        out.push(Event::default().data(chunk.to_string()));
-    }
-
-    fn emit_tool_calls(
-        meta: &SseMeta,
-        c: &mut ChatSseState,
-        calls: &[ParsedToolCall],
-        log_enabled: bool,
-        out: &mut Vec<Event>,
-    ) {
-        for tc in calls {
-            if log_enabled {
-                c.logged_tool_calls.push(json!({
-                    "id": tc.id, "type": "function",
-                    "function": { "name": tc.name, "arguments": tc.arguments },
-                }));
-            }
-            let idx = c.tool_call_index;
-            c.tool_call_index += 1;
-            c.emitted_tool_calls = true;
-            Self::emit_chat_field(
-                meta,
-                c,
-                "tool_calls",
-                json!([{
-                    "index": idx, "id": tc.id, "type": "function",
-                    "function": { "name": tc.name, "arguments": tc.arguments },
-                }]),
-                out,
-            );
+            EmitterMode::Chat(c) => (self.logged_content, c.cached_reasoning, c.logged_tool_calls),
+            EmitterMode::Text { .. } => (self.logged_content, String::new(), Vec::new()),
         }
     }
 }
 
+enum DrainSink<'a, 'b> {
+    Sse {
+        tx: &'a mpsc::Sender<Result<Event, Infallible>>,
+        emitter: &'a mut SseEmitter<'b>,
+    },
+    Buffered {
+        logprobs: Vec<TokenLogprob>,
+    },
+}
+
+struct DrainOutcome {
+    t_first: Option<Instant>,
+    hit_stop: bool,
+    tail: String,
+    logprobs: Vec<TokenLogprob>,
+}
+
+async fn drain_token_stream(
+    services: &DaemonServices,
+    session: &ModelSession,
+    req: &PreparedRequest,
+    token_rx: &mut mpsc::Receiver<TokenBatch>,
+    cancel: &CancellationToken,
+    mut sink: DrainSink<'_, '_>,
+) -> DrainOutcome {
+    let mut detok = session.new_detokenizer();
+    let mut holdback = StopHoldback::new(req.stop_sequences.clone());
+    let mut t_first: Option<Instant> = None;
+
+    'stream: loop {
+        let batch = match &sink {
+            DrainSink::Sse { tx, .. } => tokio::select! {
+                biased;
+                () = tx.closed() => { cancel.cancel(); break 'stream; }
+                maybe = token_rx.recv() => match maybe {
+                    Some(b) => b,
+                    None => break 'stream,
+                }
+            },
+            DrainSink::Buffered { .. } => match token_rx.recv().await {
+                Some(b) => b,
+                None => break 'stream,
+            },
+        };
+        if batch.tokens.is_empty() {
+            continue;
+        }
+        t_first.get_or_insert_with(Instant::now);
+        services
+            .metrics
+            .on_active_tokens_for(&req.cmpl_id, batch.tokens.len(), None);
+        if holdback.hit_stop() {
+            continue;
+        }
+        let filtered_lp = if req.logprobs_enabled && !batch.logprobs.is_empty() {
+            filter_non_eos_logprobs(
+                batch.logprobs,
+                req.effective_eos_id,
+                &req.effective_stop_token_ids,
+            )
+        } else {
+            Vec::new()
+        };
+
+        match &mut sink {
+            DrainSink::Sse { tx, emitter } => {
+                if let Ok(delta) = detok.push(&batch.tokens) {
+                    let safe = holdback.push(&delta);
+                    let lp = if holdback.hit_stop() {
+                        &[][..]
+                    } else {
+                        &filtered_lp
+                    };
+                    let mut events = Vec::new();
+                    emitter.emit_batch(&safe, lp, |id| session.decode_token(id), &mut events);
+                    if holdback.hit_stop() {
+                        cancel.cancel();
+                    }
+                    for ev in events {
+                        if tx.send(Ok(ev)).await.is_err() {
+                            cancel.cancel();
+                            break 'stream;
+                        }
+                    }
+                }
+            }
+            DrainSink::Buffered { logprobs } => {
+                logprobs.extend(filtered_lp);
+                if !req.stop_sequences.is_empty() {
+                    if let Ok(piece) = detok.push(&batch.tokens) {
+                        let _ = holdback.push(&piece);
+                        if holdback.hit_stop() {
+                            cancel.cancel();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let hit_stop = holdback.hit_stop();
+    let tail = if !hit_stop && matches!(sink, DrainSink::Sse { .. }) {
+        holdback.finish(&detok.flush().unwrap_or_default())
+    } else {
+        String::new()
+    };
+    let logprobs = match sink {
+        DrainSink::Buffered { logprobs } => logprobs,
+        DrainSink::Sse { .. } => Vec::new(),
+    };
+    DrainOutcome {
+        t_first,
+        hit_stop,
+        tail,
+        logprobs,
+    }
+}
+
 pub(crate) fn spawn_sse_response(
-    state: ChatContext,
-    params: ChatCompletionParams,
+    services: DaemonServices,
+    session: Arc<ModelSession>,
+    req: PreparedRequest,
     mut token_rx: mpsc::Receiver<TokenBatch>,
     engine_task: EngineTaskHandle,
     cancel: CancellationToken,
@@ -371,118 +465,64 @@ pub(crate) fn spawn_sse_response(
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
 
     tokio::spawn(async move {
-        let mut guard = CancelOnDrop::new(cancel.clone());
-        let log_enabled = params.session_log_enabled;
-        let mut emitter = SseEmitter::new(&params, params.model_name.clone());
-        let mut detok = state.new_detokenizer();
-        let mut holdback = StopHoldback::new(params.stop_sequences.clone());
-        let mut t_first: Option<Instant> = None;
-
-        'stream: loop {
-            let batch = tokio::select! {
-                biased;
-                () = sse_tx.closed() => { cancel.cancel(); break 'stream; }
-                maybe_batch = token_rx.recv() => match maybe_batch {
-                    Some(batch) => batch,
-                    None => break 'stream,
-                }
-            };
-            if batch.tokens.is_empty() {
-                continue;
-            }
-            t_first.get_or_insert_with(Instant::now);
-            state.record_active_tokens(&params.cmpl_id, batch.tokens.len());
-            if holdback.hit_stop() {
-                continue;
-            }
-            if let Ok(delta) = detok.push(&batch.tokens) {
-                let safe = holdback.push(&delta);
-                let mut events = Vec::new();
-                if params.logprobs_enabled && !batch.logprobs.is_empty() && !holdback.hit_stop() {
-                    let filtered: Vec<_> = batch
-                        .logprobs
-                        .into_iter()
-                        .filter(|lp| {
-                            !is_eos_token_id(
-                                lp.token_id as i32,
-                                params.effective_eos_id,
-                                &params.effective_stop_token_ids,
-                            )
-                        })
-                        .collect();
-                    emitter.emit_batch(
-                        &safe,
-                        &filtered,
-                        |id| state.decode_token(id),
-                        log_enabled,
-                        &mut events,
-                    );
-                } else {
-                    emitter.emit_text(&safe, log_enabled, &mut events);
-                }
-                if holdback.hit_stop() {
-                    cancel.cancel();
-                }
-                for ev in events {
-                    if sse_tx.send(Ok(ev)).await.is_err() {
-                        cancel.cancel();
-                        break 'stream;
-                    }
-                }
-            }
-        }
+        let drop_guard = cancel.clone().drop_guard();
+        let mut emitter = SseEmitter::new(&req);
+        let drain = drain_token_stream(
+            &services,
+            &session,
+            &req,
+            &mut token_rx,
+            &cancel,
+            DrainSink::Sse {
+                tx: &sse_tx,
+                emitter: &mut emitter,
+            },
+        )
+        .await;
 
         let (queue_wait_ms, gen_res, mut active_guard) =
-            await_engine_task(engine_task, params.t_enqueue).await;
-        let mut finish_reason = "error";
-        let mut final_metrics = GenMetrics::default();
-        let mut effective_decode_ms = 0.0;
-        let mut ttft_ms = 0.0;
+            await_engine_task(engine_task, req.t_enqueue).await;
+        let (mut finish_reason, mut final_metrics, mut effective_decode_ms, mut ttft_ms) =
+            ("error", GenMetrics::default(), 0.0, 0.0);
 
         match gen_res {
             Ok(m) => {
                 final_metrics = m;
                 ttft_ms = compute_ttft_ms(
-                    params.t_arrival,
-                    t_first,
+                    req.t_arrival,
+                    drain.t_first,
                     queue_wait_ms,
                     final_metrics.prefill_ms,
                 );
-                let shutdown_hit = state.is_shutting_down();
-                if !shutdown_hit && (!final_metrics.cancelled || holdback.hit_stop()) {
+                let shutdown_hit = session.is_cancelled();
+                if !shutdown_hit && (!final_metrics.cancelled || drain.hit_stop) {
                     let mut events = Vec::new();
-                    if !holdback.hit_stop() {
-                        let tail = detok.flush().unwrap_or_default();
-                        let rem = holdback.finish(&tail);
-                        emitter.emit_text(&rem, log_enabled, &mut events);
+                    if !drain.hit_stop {
+                        emitter.emit_batch(&drain.tail, &[], |_| String::new(), &mut events);
                     }
-                    emitter.flush_think_tail(log_enabled, &mut events);
-
-                    if !holdback.hit_stop() {
+                    emitter.flush_and_finish(|id| session.decode_token(id), &mut events);
+                    if !drain.hit_stop {
                         if let Some((cached_content, cached_reasoning)) =
                             emitter.cached_chat_texts()
                         {
-                            state.cache_assistant_turn(
-                                params.prev_turn_fnv1a,
+                            session.cache_assistant_turn(
+                                req.prev_turn_fnv1a,
                                 cached_content,
                                 cached_reasoning,
                                 &final_metrics.generated,
-                                params.effective_eos_id,
-                                &params.effective_stop_token_ids,
-                                params.initially_in_think,
+                                req.effective_eos_id,
+                                &req.effective_stop_token_ids,
+                                req.initially_in_think,
                             );
                         }
                     }
 
-                    emitter.finish_stream(|id| state.decode_token(id), &mut events);
                     let t_end = Instant::now();
-                    let wall_s = t_end
-                        .saturating_duration_since(params.t_arrival)
-                        .as_secs_f64();
+                    let wall_s = t_end.saturating_duration_since(req.t_arrival).as_secs_f64();
                     effective_decode_ms = if final_metrics.decode_ms > 0.0 {
                         final_metrics.decode_ms
                     } else {
-                        t_first.map_or(0.0, |tf| {
+                        drain.t_first.map_or(0.0, |tf| {
                             t_end.saturating_duration_since(tf).as_secs_f64() * 1000.0
                         })
                     };
@@ -490,18 +530,18 @@ pub(crate) fn spawn_sse_response(
                         compute_tpot_ms(final_metrics.generated.len(), effective_decode_ms);
                     finish_reason = if emitter.emitted_tool_calls() {
                         "tool_calls"
-                    } else if holdback.hit_stop() {
+                    } else if drain.hit_stop {
                         "stop"
                     } else {
                         compute_finish_reason_with_stops(
                             &final_metrics.generated,
-                            params.effective_eos_id,
-                            &params.effective_stop_token_ids,
+                            req.effective_eos_id,
+                            &req.effective_stop_token_ids,
                         )
                     };
-                    let usage = params.include_usage.then(|| {
+                    let usage = req.include_usage.then(|| {
                         make_usage_json(
-                            params.prompt_len,
+                            req.prompt_len,
                             final_metrics.generated.len(),
                             final_metrics.cached_tokens,
                         )
@@ -526,11 +566,7 @@ pub(crate) fn spawn_sse_response(
                 let (err_msg, err_type) = match &err {
                     InferenceError::InvalidRequest(msg) => (msg.as_str(), "invalid_request_error"),
                     InferenceError::Execution(msg) => {
-                        tracing::error!(
-                            cmpl_id = %params.cmpl_id,
-                            error = %msg,
-                            "streaming inference execution failed"
-                        );
+                        tracing::error!(cmpl_id = %req.cmpl_id, error = %msg, "streaming inference execution failed");
                         ("Internal inference error", "server_error")
                     }
                 };
@@ -543,15 +579,16 @@ pub(crate) fn spawn_sse_response(
             }
         }
 
-        let wall_s = params.t_arrival.elapsed().as_secs_f64();
+        let wall_s = req.t_arrival.elapsed().as_secs_f64();
         if effective_decode_ms <= 0.0 {
             effective_decode_ms = final_metrics.decode_ms;
         }
         let tpot_ms = compute_tpot_ms(final_metrics.generated.len(), effective_decode_ms);
         let (logged_content, cached_reasoning, logged_tool_calls) = emitter.into_log_parts();
         let tc_val = Value::Array(logged_tool_calls);
-        state.finalize_completion(
-            &params,
+        session.finalize_completion(
+            &services,
+            &req,
             &CompletionOutcome {
                 stream: true,
                 finish_reason,
@@ -566,11 +603,265 @@ pub(crate) fn spawn_sse_response(
                 gen: &final_metrics,
             },
             &mut active_guard,
-            &mut guard,
+            drop_guard,
         );
     });
 
-    Sse::new(ReceiverStream::new(sse_rx))
+    Sse::new(ReceiverStream(sse_rx))
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+pub(crate) async fn finish_non_streaming(
+    services: DaemonServices,
+    session: Arc<ModelSession>,
+    req: PreparedRequest,
+    mut token_rx: mpsc::Receiver<TokenBatch>,
+    engine_task: EngineTaskHandle,
+    cancel: CancellationToken,
+) -> Response {
+    let drop_guard = cancel.clone().drop_guard();
+    let mut drain = drain_token_stream(
+        &services,
+        &session,
+        &req,
+        &mut token_rx,
+        &cancel,
+        DrainSink::Buffered {
+            logprobs: Vec::new(),
+        },
+    )
+    .await;
+    let (queue_wait_ms, gen_res, mut active_guard) =
+        await_engine_task(engine_task, req.t_enqueue).await;
+    let wall_s = req.t_arrival.elapsed().as_secs_f64();
+
+    let m = match gen_res {
+        Ok(m) => m,
+        Err(err) => {
+            let (empty, empty_tc) = (GenMetrics::default(), json!([]));
+            session.finalize_completion(
+                &services,
+                &req,
+                &CompletionOutcome::aborted(
+                    "error",
+                    queue_wait_ms,
+                    0.0,
+                    0.0,
+                    wall_s,
+                    &empty,
+                    &empty_tc,
+                ),
+                &mut active_guard,
+                drop_guard,
+            );
+            return match err {
+                InferenceError::InvalidRequest(msg) => openai_error_response(
+                    StatusCode::BAD_REQUEST,
+                    msg,
+                    "invalid_request_error",
+                    Some("invalid_request"),
+                ),
+                InferenceError::Execution(msg) => {
+                    tracing::error!(cmpl_id = %req.cmpl_id, error = %msg, "inference execution failed");
+                    openai_error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Internal inference error",
+                        "server_error",
+                        None,
+                    )
+                }
+            };
+        }
+    };
+
+    let ttft_ms = compute_ttft_ms(req.t_arrival, drain.t_first, queue_wait_ms, m.prefill_ms);
+    let tpot_ms = compute_tpot_ms(m.generated.len(), m.decode_ms);
+
+    if m.cancelled && !drain.hit_stop {
+        let shutting_down = session.is_cancelled();
+        let empty_tc = json!([]);
+        let reason = if shutting_down {
+            "shutdown"
+        } else {
+            "disconnect"
+        };
+        session.finalize_completion(
+            &services,
+            &req,
+            &CompletionOutcome::aborted(
+                reason,
+                queue_wait_ms,
+                ttft_ms,
+                tpot_ms,
+                wall_s,
+                &m,
+                &empty_tc,
+            ),
+            &mut active_guard,
+            drop_guard,
+        );
+        return if shutting_down {
+            openai_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Server shutting down or model unloading",
+                "server_error",
+                Some("server_shutting_down"),
+            )
+        } else {
+            StatusCode::from_u16(499)
+                .unwrap_or(StatusCode::BAD_REQUEST)
+                .into_response()
+        };
+    }
+
+    let mut raw_content = session.decode_tokens(&m.generated);
+    let mut truncated_by_stop = false;
+    if let Some(pos) = (!req.stop_sequences.is_empty())
+        .then(|| find_earliest_stop(&raw_content, &req.stop_sequences))
+        .flatten()
+    {
+        raw_content.truncate(pos);
+        truncated_by_stop = true;
+    }
+    if req.logprobs_enabled && truncated_by_stop {
+        let mut kept_bytes = 0usize;
+        let keep_n = drain
+            .logprobs
+            .iter()
+            .take_while(|lp| {
+                kept_bytes += session.decode_token(lp.token_id).len();
+                kept_bytes <= raw_content.len()
+            })
+            .count();
+        drain.logprobs.truncate(keep_n);
+    }
+
+    let usage = make_usage_json(req.prompt_len, m.generated.len(), m.cached_tokens);
+    let timings = make_timings_json(wall_s, queue_wait_ms, ttft_ms, tpot_ms, &m);
+    let base_finish = if drain.hit_stop || truncated_by_stop {
+        "stop"
+    } else {
+        compute_finish_reason_with_stops(
+            &m.generated,
+            req.effective_eos_id,
+            &req.effective_stop_token_ids,
+        )
+    };
+
+    let (object, choice, finish_reason, logged_content, logged_reasoning, logged_tc) = match req
+        .format
+    {
+        ResponseFormat::Chat(style) => {
+            let mut parser = ChatStreamParser::new(style, req.initially_in_think, req.has_tools);
+            let (a, b) = (parser.push(&raw_content), parser.flush());
+            let reasoning = format!("{}{}", a.reasoning, b.reasoning);
+            let raw_cached = format!("{}{}", a.raw_content, b.raw_content);
+            let mut content = format!("{}{}", a.content, b.content);
+            let mut tool_calls = a.tool_calls;
+            tool_calls.extend(b.tool_calls);
+            if !tool_calls.is_empty() {
+                content = trim_ws(&content).to_string();
+            }
+            if !drain.hit_stop && !truncated_by_stop {
+                session.cache_assistant_turn(
+                    req.prev_turn_fnv1a,
+                    &raw_cached,
+                    &reasoning,
+                    &m.generated,
+                    req.effective_eos_id,
+                    &req.effective_stop_token_ids,
+                    req.initially_in_think,
+                );
+            }
+
+            let finish_reason = if tool_calls.is_empty() {
+                base_finish
+            } else {
+                "tool_calls"
+            };
+            let mut msg_obj = Map::from_iter([("role".into(), json!("assistant"))]);
+            if !reasoning.is_empty() {
+                msg_obj.insert("reasoning_content".into(), json!(reasoning));
+            }
+            let logged_tc = if tool_calls.is_empty() {
+                msg_obj.insert("content".into(), json!(content));
+                json!([])
+            } else {
+                let tc_arr = tool_calls_to_json(&tool_calls);
+                msg_obj.insert(
+                    "content".into(),
+                    if content.is_empty() {
+                        Value::Null
+                    } else {
+                        json!(content)
+                    },
+                );
+                msg_obj.insert("tool_calls".into(), tc_arr.clone());
+                tc_arr
+            };
+            let logprobs = if req.logprobs_enabled {
+                json!({"content": format_chat_logprob_entries(&drain.logprobs, |id| session.decode_token(id))})
+            } else {
+                Value::Null
+            };
+            let choice = json!({
+                "index": 0, "message": Value::Object(msg_obj),
+                "logprobs": logprobs, "finish_reason": finish_reason,
+            });
+            (
+                "chat.completion",
+                choice,
+                finish_reason,
+                content,
+                reasoning,
+                logged_tc,
+            )
+        }
+        ResponseFormat::TextCompletion => {
+            let logprobs = if req.logprobs_enabled {
+                let mut offset = 0usize;
+                format_text_logprobs(&drain.logprobs, &mut offset, |id| session.decode_token(id))
+            } else {
+                Value::Null
+            };
+            let choice = json!({
+                "text": raw_content, "index": 0,
+                "logprobs": logprobs, "finish_reason": base_finish,
+            });
+            (
+                "text_completion",
+                choice,
+                base_finish,
+                raw_content,
+                String::new(),
+                json!([]),
+            )
+        }
+    };
+
+    let payload = json!({
+        "id": req.cmpl_id, "object": object, "created": unix_epoch_sec(),
+        "model": req.model_name, "choices": [choice], "usage": usage, "timings": timings,
+    });
+    session.finalize_completion(
+        &services,
+        &req,
+        &CompletionOutcome {
+            stream: false,
+            finish_reason,
+            queue_wait_ms,
+            ttft_ms,
+            decode_ms: m.decode_ms,
+            tpot_ms,
+            wall_s,
+            content: &logged_content,
+            reasoning: &logged_reasoning,
+            tool_calls: &logged_tc,
+            gen: &m,
+        },
+        &mut active_guard,
+        drop_guard,
+    );
+    Json(payload).into_response()
 }

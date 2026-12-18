@@ -1,10 +1,10 @@
 //! GPU forward pass (decode `M=1` and chunked prefill `M<=256`) for `GptOssTarget` (`MXFP4_G32`).
 
-use xedeek_l0::{Gqa64SinkKernels, MiscKernels, MoeKernels, Mxfp4Kernels, W4a16Kernels};
+use xedeek_l0::{Gqa64SinkKernels, MoeKernels, Mxfp4Kernels, W4a16Kernels};
 
 use crate::flash_next::moe_packs::{MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE};
 use crate::flash_next::prefill::moe::resident_prefill_max_groups;
-use crate::models::causal::run_prefill_chunks;
+use crate::models::causal::{rmsnorm_f16, run_prefill_chunks, update_l1_cached_tokens};
 use crate::models::loader::stage_embed_to_dev;
 use crate::EngineError;
 
@@ -88,7 +88,6 @@ impl GptOssTarget {
         for l in 0..self.layers.len() {
             let lw = self.layers[l];
             {
-                let misc = MiscKernels::new(&self.catalog);
                 let gqa = Gqa64SinkKernels::new(&self.catalog);
                 let mxfp4 = Mxfp4Kernels::new(&self.catalog);
                 let list = self.runtime.compute()?;
@@ -96,133 +95,105 @@ impl GptOssTarget {
                 // Attention pre-norm + optional K zero-padding -> QKV Q8_0 linear (XMX DPAS for M>8).
                 // On M=1 decode, write directly into `d_norm_pad_m1` whose `[hidden..pad_k]` tail
                 // is permanently zero-initialized at load time (eliminates 24 zero_pad launches/tok).
-                let qkv_in_addr = if needs_pad && m == 1 {
-                    let dst = self.ws.d_norm_pad_m1.device_addr();
-                    misc.rmsnorm(
-                        list,
-                        self.ws.d_residual.addr,
-                        lw.input_ln.addr,
-                        dst,
-                        1,
-                        hidden as i32,
-                        eps,
-                        None,
-                        &[],
-                    )?;
-                    dst
+                let norm_dst = if needs_pad && m == 1 {
+                    self.ws.d_norm_pad_m1.device_addr()
                 } else {
-                    misc.rmsnorm(
+                    self.ws.d_norm.addr
+                };
+                rmsnorm_f16(
+                    &self.catalog,
+                    list,
+                    self.ws.d_residual.addr,
+                    lw.input_ln.addr,
+                    norm_dst,
+                    m_i32,
+                    hidden as i32,
+                    eps,
+                )?;
+                let qkv_in_addr = if needs_pad && m > 1 {
+                    gqa.zero_pad_rows_f16(
                         list,
-                        self.ws.d_residual.addr,
-                        lw.input_ln.addr,
                         self.ws.d_norm.addr,
+                        self.ws.d_norm_pad.addr,
                         m_i32,
                         hidden as i32,
-                        eps,
+                        self.pad_k as i32,
                         None,
                         &[],
                     )?;
-                    if needs_pad {
-                        gqa.zero_pad_rows_f16(
-                            list,
-                            self.ws.d_norm.addr,
-                            self.ws.d_norm_pad.addr,
-                            m_i32,
-                            hidden as i32,
-                            self.pad_k as i32,
-                            None,
-                            &[],
-                        )?;
-                        self.ws.d_norm_pad.addr
-                    } else {
-                        self.ws.d_norm.addr
-                    }
+                    self.ws.d_norm_pad.addr
+                } else {
+                    norm_dst
                 };
                 lw.qkv
                     .linear_f16(&self.catalog, list, qkv_in_addr, self.ws.d_qkv.addr, m_i32)?;
 
-                // QKV bias + YaRN RoPE + Q8_0 KV cache write (SWA ring or full-attn paged).
+                let kv = xedeek_l0::PagedKvBufs {
+                    k_pages: lw.k_pages.addr,
+                    k_scales: lw.k_scales.addr,
+                    v_pages: lw.v_pages.addr,
+                    v_scales: lw.v_scales.addr,
+                    page_table: page_table_addr,
+                };
                 gqa.qkv_bias_rope_kvwrite_64(
                     list,
-                    self.ws.d_qkv.addr,
-                    lw.qkv_bias.opt_addr(),
-                    rope_cos_addr,
-                    rope_sin_addr,
-                    self.ws.d_q_rot.addr,
-                    lw.k_pages.addr,
-                    lw.k_scales.addr,
-                    lw.v_pages.addr,
-                    lw.v_scales.addr,
-                    page_table_addr,
-                    m_i32,
-                    pos_start as i32,
-                    n_heads,
-                    n_kv,
-                    lw.swa_ring_cap,
+                    &xedeek_l0::QkvBiasRopeKvwrite64Args {
+                        qkv: self.ws.d_qkv.addr,
+                        qkv_bias: lw.qkv_bias.opt_addr(),
+                        rope_cos: rope_cos_addr,
+                        rope_sin: rope_sin_addr,
+                        q_out: self.ws.d_q_rot.addr,
+                        kv,
+                        m: m_i32,
+                        pos_start: pos_start as i32,
+                        n_heads,
+                        n_kv,
+                        swa_ring_cap: lw.swa_ring_cap,
+                    },
                     None,
                     &[],
                 )?;
 
                 // GQA head_dim=64 attention with SWA + learned softmax sink.
+                let gqa_args = xedeek_l0::Gqa64SinkArgs {
+                    q_rot: self.ws.d_q_rot.addr,
+                    kv,
+                    sinks: lw.sinks.opt_addr(),
+                    out: self.ws.d_attn_out.addr,
+                    m: m_i32,
+                    pos: pos_start as i32,
+                    n_heads,
+                    n_kv,
+                    swa_window: lw.swa_window,
+                    swa_ring_cap: lw.swa_ring_cap,
+                };
                 if m == 1 {
-                    gqa.gqa64_sink_decode(
-                        list,
-                        self.ws.d_q_rot.addr,
-                        lw.k_pages.addr,
-                        lw.k_scales.addr,
-                        lw.v_pages.addr,
-                        lw.v_scales.addr,
-                        page_table_addr,
-                        lw.sinks.opt_addr(),
-                        self.ws.d_attn_out.addr,
-                        pos_start as i32,
-                        n_heads,
-                        n_kv,
-                        lw.swa_window,
-                        lw.swa_ring_cap,
-                        None,
-                        &[],
-                    )?;
+                    gqa.gqa64_sink_decode(list, &gqa_args, None, &[])?;
                 } else {
-                    gqa.gqa64_sink_prefill(
-                        list,
-                        self.ws.d_q_rot.addr,
-                        lw.k_pages.addr,
-                        lw.k_scales.addr,
-                        lw.v_pages.addr,
-                        lw.v_scales.addr,
-                        page_table_addr,
-                        lw.sinks.opt_addr(),
-                        self.ws.d_attn_out.addr,
-                        m_i32,
-                        pos_start as i32,
-                        n_heads,
-                        n_kv,
-                        lw.swa_window,
-                        lw.swa_ring_cap,
-                        None,
-                        &[],
-                    )?;
+                    gqa.gqa64_sink_prefill(list, &gqa_args, None, &[])?;
                 }
 
                 // O-proj Q8_0 with fused bias + in-place residual add (1 launch on decode & prefill).
                 W4a16Kernels::new(&self.catalog).q8_g128_linear_f16_bias_residual(
                     list,
-                    self.ws.d_attn_out.addr,
-                    lw.o_proj.w.addr,
-                    lw.o_proj.s.addr,
-                    self.ws.d_residual.addr,
-                    m_i32,
-                    lw.o_proj.out_features,
-                    lw.o_proj.in_features,
-                    lw.o_bias.opt_addr(),
-                    Some(self.ws.d_residual.addr),
+                    &xedeek_l0::Q8LinearArgs {
+                        x: self.ws.d_attn_out.addr,
+                        qweight: lw.o_proj.w.addr,
+                        scales: lw.o_proj.s.addr,
+                        out: self.ws.d_residual.addr,
+                        m: m_i32,
+                        out_features: lw.o_proj.out_features,
+                        in_features: lw.o_proj.in_features,
+                        bias: lw.o_bias.opt_addr(),
+                        residual_add: Some(self.ws.d_residual.addr),
+                    },
                     None,
                     &[],
                 )?;
 
                 // Post-attention RMSNorm + Router Top-K + Softmax(Top-K).
-                misc.rmsnorm(
+                rmsnorm_f16(
+                    &self.catalog,
                     list,
                     self.ws.d_residual.addr,
                     lw.post_ln.addr,
@@ -230,20 +201,20 @@ impl GptOssTarget {
                     m_i32,
                     hidden as i32,
                     eps,
-                    None,
-                    &[],
                 )?;
                 mxfp4.gpt_oss_router_topk(
                     list,
-                    self.ws.d_norm.addr,
-                    lw.router_w.addr,
-                    lw.router_bias.opt_addr(),
-                    self.ws.d_router_ids.addr,
-                    self.ws.d_router_wts.addr,
-                    num_experts as i32,
-                    hidden as i32,
-                    top_k as i32,
-                    m_i32,
+                    &xedeek_l0::GptOssRouterArgs {
+                        x: self.ws.d_norm.addr,
+                        router_w: lw.router_w.addr,
+                        router_bias: lw.router_bias.opt_addr(),
+                        out_ids: self.ws.d_router_ids.addr,
+                        out_wts: self.ws.d_router_wts.addr,
+                        num_experts: num_experts as i32,
+                        hidden: hidden as i32,
+                        top_k: top_k as i32,
+                        m: m_i32,
+                    },
                     None,
                     &[],
                 )?;
@@ -252,33 +223,37 @@ impl GptOssTarget {
                 if m == 1 {
                     mxfp4.moe_mxfp4_gate_up_swiglu(
                         list,
-                        self.ws.d_norm.addr,
-                        lw.experts_gu_qw.addr,
-                        lw.experts_gu_sc.addr,
-                        lw.experts_gu_bias.opt_addr(),
-                        self.ws.d_router_ids.addr,
-                        self.ws.d_moe_mid.addr,
-                        top_k as i32,
-                        inter as i32,
-                        hidden as i32,
-                        GPT_OSS_SWIGLU_ALPHA,
-                        swiglu_limit,
+                        &xedeek_l0::MoeMxfp4GateUpArgs {
+                            x: self.ws.d_norm.addr,
+                            experts_qw: lw.experts_gu_qw.addr,
+                            experts_sc: lw.experts_gu_sc.addr,
+                            experts_bias: lw.experts_gu_bias.opt_addr(),
+                            active_expert_ids: self.ws.d_router_ids.addr,
+                            out_mid: self.ws.d_moe_mid.addr,
+                            num_active: top_k as i32,
+                            inter: inter as i32,
+                            hidden: hidden as i32,
+                            alpha: GPT_OSS_SWIGLU_ALPHA,
+                            limit: swiglu_limit,
+                        },
                         None,
                         &[],
                     )?;
                     mxfp4.moe_mxfp4_down_accum(
                         list,
-                        self.ws.d_moe_mid.addr,
-                        lw.experts_dn_qw.addr,
-                        lw.experts_dn_sc.addr,
-                        lw.experts_dn_bias.opt_addr(),
-                        self.ws.d_router_ids.addr,
-                        self.ws.d_router_wts.addr,
-                        self.ws.d_residual.addr,
-                        top_k as i32,
-                        hidden as i32,
-                        inter as i32,
-                        Some(self.ws.d_residual.addr),
+                        &xedeek_l0::MoeMxfp4DownAccumArgs {
+                            x_mid: self.ws.d_moe_mid.addr,
+                            experts_qw: lw.experts_dn_qw.addr,
+                            experts_sc: lw.experts_dn_sc.addr,
+                            experts_bias: lw.experts_dn_bias.opt_addr(),
+                            active_expert_ids: self.ws.d_router_ids.addr,
+                            active_expert_weights: self.ws.d_router_wts.addr,
+                            y: self.ws.d_residual.addr,
+                            num_active: top_k as i32,
+                            hidden: hidden as i32,
+                            inter: inter as i32,
+                            residual_add: Some(self.ws.d_residual.addr),
+                        },
                         None,
                         &[],
                     )?;
@@ -292,16 +267,9 @@ impl GptOssTarget {
 
         // 3. Record resident KV prefix state for exact L1 multi-turn prefix cache reuse.
         if pos_start == 0 {
-            self.cached_tokens.clear();
             self.kv_high_water = 0;
-        } else if pos_start < self.cached_tokens.len() {
-            self.cached_tokens.truncate(pos_start);
         }
-        if self.cached_tokens.len() == pos_start {
-            self.cached_tokens.extend_from_slice(tokens);
-        } else {
-            self.cached_tokens.clear();
-        }
+        update_l1_cached_tokens(&mut self.cached_tokens, pos_start, tokens);
         self.kv_high_water = self.kv_high_water.max(pos_start + m);
 
         // 4. Final RMSNorm + LM head on the last token of the chunk.
@@ -312,36 +280,22 @@ impl GptOssTarget {
             return Ok((0, None));
         }
         let last_res_addr = self.ws.d_residual.addr + (((m - 1) * hidden * 2) as u64);
-        let misc = MiscKernels::new(&self.catalog);
         let list = self.runtime.compute()?;
         let lm_in_addr = if needs_pad {
-            let dst = self.ws.d_norm_pad_m1.device_addr();
-            misc.rmsnorm(
-                list,
-                last_res_addr,
-                self.final_norm.addr,
-                dst,
-                1,
-                hidden as i32,
-                eps,
-                None,
-                &[],
-            )?;
-            dst
+            self.ws.d_norm_pad_m1.device_addr()
         } else {
-            misc.rmsnorm(
-                list,
-                last_res_addr,
-                self.final_norm.addr,
-                self.ws.d_norm.addr,
-                1,
-                hidden as i32,
-                eps,
-                None,
-                &[],
-            )?;
             self.ws.d_norm.addr
         };
+        rmsnorm_f16(
+            &self.catalog,
+            list,
+            last_res_addr,
+            self.final_norm.addr,
+            lm_in_addr,
+            1,
+            hidden as i32,
+            eps,
+        )?;
         self.lm_head
             .forward_last_token(&self.catalog, list, lm_in_addr, want_logits)
     }
@@ -364,69 +318,76 @@ impl GptOssTarget {
         let mxfp4 = Mxfp4Kernels::new(&self.catalog);
         let list = self.runtime.compute()?;
 
+        let groups = xedeek_l0::MoeGroupBufs {
+            slots: self.ws.d_grp_slots.addr,
+            tok_cnt: self.ws.d_grp_cnt.addr,
+            tok_ids: self.ws.d_grp_tok_ids.addr,
+            pair_ids: self.ws.d_grp_pair_ids.addr,
+            tok_wts: self.ws.d_grp_wts.addr,
+        };
         // Zero-sync device-side MoE token bucketing (eliminates per-layer D2H + sync + H2D).
         moe.moe_build_prefill_hot_meta_dev(
             list,
-            self.ws.d_router_ids.addr,
-            self.ws.d_router_wts.addr,
-            None,
-            self.ws.d_slot_table_identity.device_addr(),
-            self.ws.d_grp_slots.addr,
-            self.ws.d_grp_cnt.addr,
-            self.ws.d_grp_tok_ids.addr,
-            self.ws.d_grp_pair_ids.addr,
-            self.ws.d_grp_wts.addr,
-            self.ws.d_tok_cnt.addr,
-            self.ws.d_tok_pair_ids.addr,
-            m as i32,
-            num_experts as i32,
-            top_k as i32,
-            max_groups as i32,
+            &xedeek_l0::MoeBuildPrefillHotMetaArgs {
+                d_routed_ids: self.ws.d_router_ids.addr,
+                d_routed_wts: self.ws.d_router_wts.addr,
+                d_k_eff: None,
+                d_slot_table_layer: self.ws.d_slot_table_identity.device_addr(),
+                groups,
+                tok_hot_cnt: self.ws.d_tok_cnt.addr,
+                tok_hot_pair_ids: self.ws.d_tok_pair_ids.addr,
+                m: m as i32,
+                num_experts: num_experts as i32,
+                top_k: top_k as i32,
+                max_groups_bound: max_groups as i32,
+            },
             None,
             &[],
         )?;
 
         mxfp4.moe_mxfp4_gate_up_swiglu_grouped(
             list,
-            self.ws.d_norm.addr,
-            lw.experts_gu_qw.addr,
-            lw.experts_gu_sc.addr,
-            lw.experts_gu_bias.opt_addr(),
-            self.ws.d_grp_slots.addr,
-            self.ws.d_grp_cnt.addr,
-            self.ws.d_grp_tok_ids.addr,
-            self.ws.d_grp_pair_ids.addr,
-            self.ws.d_moe_mid.addr,
-            max_groups as i32,
-            PREFILL_META_GROUP_STRIDE as i32,
-            inter as i32,
-            hidden as i32,
-            GPT_OSS_SWIGLU_ALPHA,
-            self.cfg.swiglu_limit,
+            &xedeek_l0::MoeMxfp4GateUpGroupedArgs {
+                x: self.ws.d_norm.addr,
+                experts_qw: lw.experts_gu_qw.addr,
+                experts_sc: lw.experts_gu_sc.addr,
+                experts_bias: lw.experts_gu_bias.opt_addr(),
+                groups,
+                out_mid: self.ws.d_moe_mid.addr,
+                num_groups: max_groups as i32,
+                group_stride: PREFILL_META_GROUP_STRIDE as i32,
+                inter: inter as i32,
+                hidden: hidden as i32,
+                alpha: GPT_OSS_SWIGLU_ALPHA,
+                limit: self.cfg.swiglu_limit,
+            },
             None,
             &[],
         )?;
         mxfp4.moe_mxfp4_down_grouped_accum(
             list,
-            self.ws.d_moe_mid.addr,
-            lw.experts_dn_qw.addr,
-            lw.experts_dn_sc.addr,
-            lw.experts_dn_bias.opt_addr(),
-            self.ws.d_grp_slots.addr,
-            self.ws.d_grp_cnt.addr,
-            self.ws.d_grp_pair_ids.addr,
-            self.ws.d_grp_wts.addr,
-            self.ws.d_tok_cnt.addr,
-            self.ws.d_tok_pair_ids.addr,
-            self.ws.d_pair_out.addr,
-            self.ws.d_residual.addr,
-            m as i32,
-            MAX_ROUTED_EXPERTS_CAP as i32,
-            max_groups as i32,
-            PREFILL_META_GROUP_STRIDE as i32,
-            hidden as i32,
-            inter as i32,
-            Some(self.ws.d_residual.addr),
+            &xedeek_l0::MoeMxfp4DownGroupedStage1Args {
+                x_mid: self.ws.d_moe_mid.addr,
+                experts_qw: lw.experts_dn_qw.addr,
+                experts_sc: lw.experts_dn_sc.addr,
+                experts_bias: lw.experts_dn_bias.opt_addr(),
+                groups,
+                pair_out_half: self.ws.d_pair_out.addr,
+                num_groups: max_groups as i32,
+                group_stride: PREFILL_META_GROUP_STRIDE as i32,
+                hidden: hidden as i32,
+                inter: inter as i32,
+            },
+            &xedeek_l0::MoeDownReduceArgs {
+                pair_out_half: self.ws.d_pair_out.addr,
+                tok_hot_cnt: self.ws.d_tok_cnt.addr,
+                tok_hot_pair_ids: self.ws.d_tok_pair_ids.addr,
+                y: self.ws.d_residual.addr,
+                m: m as i32,
+                top_k: MAX_ROUTED_EXPERTS_CAP as i32,
+                hidden: hidden as i32,
+                residual_add: Some(self.ws.d_residual.addr),
+            },
             None,
             &[],
         )?;

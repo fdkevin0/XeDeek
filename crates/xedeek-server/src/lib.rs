@@ -24,40 +24,37 @@
 #![cfg_attr(not(test), warn(clippy::unwrap_used))]
 
 pub mod assistant_cache;
-mod daemon;
-mod dispatch;
+pub mod daemon;
 pub mod engine_trait;
 mod forensics;
-mod non_streaming;
 pub mod openai;
 pub mod routes;
 pub mod sse;
 pub mod timings;
 
-pub use daemon::{control_routes, daemon_state, lifecycle, runner_proto, session};
+pub use daemon::{control_routes, lifecycle, runner_proto, session};
 
 pub use assistant_cache::{find_earliest_stop, AssistantTokenCache, StopHoldback};
 pub use control_routes::{
     bind_control_uds, build_control_router, serve_control_uds_listener, DaemonModelEntry,
-    DaemonModelsResponse, DaemonStatusResponse, ReloadConfigResponse, UnloadResponse,
+    DaemonModelsResponse, DaemonStatusResponse, ReloadConfigResponse, UdsHttpClient,
+    UdsNdjsonStream, UnloadResponse,
 };
-pub use daemon_state::DaemonState;
 pub use engine_trait::{
     GenMetrics, GenerateRequest, InferenceEngine, InferenceError, MultimodalEmbedding,
     PromptCachePlan, ResponseFormatMode, TokenBatch, TokenLogprob, MAX_TOP_LOGPROBS,
     MIN_PREFIX_CHECKPOINT_TOKENS,
 };
 pub use lifecycle::{
-    xdg_config_loader, ConfigLoader, LifecycleError, LifecycleHandle, LifecycleProgressEvent,
-    LoadRequest, ReloadConfigResult, RunnerBackend, RunnerControl, RunnerExit, RunnerSpawnRequest,
-    SpawnedRunner, UnloadRequest,
+    xdg_config_loader, ConfigLoader, DaemonState, LifecycleError, LifecycleHandle,
+    LifecycleProgressEvent, LoadRequest, ReloadConfigResult, RunnerBackend, RunnerControl,
+    RunnerExit, RunnerSpawnRequest, SpawnedRunner, UnloadRequest,
 };
 pub use routes::{
     build_daemon_router, build_daemon_router_with_cors, serve_daemon_tcp, CorsPolicy,
 };
 pub use runner_proto::{
-    build_internal_runner_router, serve_internal_runner_uds, GenerateStreamFrame,
-    InternalAckResponse, InternalRunnerState, InternalShutdownRequest, RunnerReadyInfo,
+    serve_internal_runner_uds, GenerateStreamFrame, InternalRunnerState, RunnerReadyInfo,
     UdsRunnerClient,
 };
 pub use session::{ModelSession, SessionConfig};

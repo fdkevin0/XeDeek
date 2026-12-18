@@ -1,39 +1,16 @@
-//! Internal Unix Domain Socket (UDS) protocol between the `xedeek serve` daemon
+//! Internal Unix Domain Socket (UDS) NDJSON protocol between the `xedeek serve` daemon
 //! and isolated per-model runner child processes.
-//!
-//! Provides:
-//! - Shared wire types ([`RunnerReadyInfo`], [`GenerateRequest`],
-//!   [`GenerateStreamFrame`], [`InternalShutdownRequest`]).
-//! - Runner-side Axum server ([`build_internal_runner_router`], [`serve_internal_runner_uds`])
-//!   that streams NDJSON token frames and cancels the engine's [`CancellationToken`]
-//!   immediately upon client disconnect.
-//! - Daemon-side UDS HTTP/1.1 client ([`UdsRunnerClient`]) implementing both
-//!   [`InferenceEngine`] and [`RunnerControl`].
 
-use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::task::{Context, Poll};
 
 use async_trait::async_trait;
-use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{header, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
-use http_body_util::{BodyExt, Full};
-use hyper::client::conn::http1;
-use hyper::Request;
-use hyper_util::rt::TokioIo;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, Notify};
-use tokio_stream::wrappers::ReceiverStream;
-use tokio_stream::Stream;
 use tokio_util::sync::CancellationToken;
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
@@ -45,7 +22,12 @@ use crate::lifecycle::RunnerControl;
 use crate::session::SessionConfig;
 use crate::{read_unpoison, write_unpoison};
 
-/// Readiness and metadata payload returned by `GET /internal/ready`.
+pub use crate::control_routes::{UdsHttpClient, UdsNdjsonStream};
+
+/// Maximum size of a single NDJSON command line read by the runner (`128 MiB`).
+const MAX_RUNNER_LINE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Readiness and metadata payload returned by the runner `ready` RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunnerReadyInfo {
     /// Logical model identifier loaded by this runner.
@@ -58,7 +40,7 @@ pub struct RunnerReadyInfo {
     pub prewarm_complete: bool,
 }
 
-/// Single NDJSON frame streamed from `POST /internal/generate`.
+/// Single NDJSON frame streamed during a runner `generate` RPC.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum GenerateStreamFrame {
@@ -70,24 +52,36 @@ pub enum GenerateStreamFrame {
     Error(String),
 }
 
-/// Optional request body for `POST /internal/shutdown`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InternalShutdownRequest {
-    /// When `true`, abort any in-flight generation immediately.
-    #[serde(default)]
-    pub force: bool,
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum RunnerCommand {
+    Ready,
+    Generate { req: Box<GenerateRequest> },
+    EnterIdle,
+    Shutdown { force: bool },
 }
 
-/// Simple acknowledgment payload returned by `/internal/enter-idle` and `/internal/shutdown`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InternalAckResponse {
-    /// Status string (e.g., `"idle"` or `"shutting_down"`).
-    pub status: String,
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+enum RunnerReply<T> {
+    Ok(T),
+    Error(String),
+}
+
+async fn write_ndjson_line<W: AsyncWriteExt + Unpin, T: Serialize>(
+    writer: &mut W,
+    value: &T,
+) -> std::io::Result<()> {
+    let mut bytes = serde_json::to_vec(value)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    bytes.push(b'\n');
+    writer.write_all(&bytes).await?;
+    writer.flush().await
 }
 
 // --- Runner Server Side ---
 
-/// Shared state for the runner's internal UDS HTTP server.
+/// Shared state for the runner's internal UDS NDJSON server.
 pub struct InternalRunnerState {
     model_id: String,
     engine: Arc<dyn InferenceEngine>,
@@ -111,6 +105,16 @@ impl std::fmt::Debug for InternalRunnerState {
             )
             .field("shutdown", &self.shutdown.is_cancelled())
             .finish_non_exhaustive()
+    }
+}
+
+struct ActiveGenerationGuard(Arc<InternalRunnerState>);
+
+impl Drop for ActiveGenerationGuard {
+    fn drop(&mut self) {
+        if self.0.active_generations.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.drain_notify.notify_waiters();
+        }
     }
 }
 
@@ -139,18 +143,18 @@ impl InternalRunnerState {
             return None;
         }
         self.active_generations.fetch_add(1, Ordering::AcqRel);
-        let guard = ActiveGenerationGuard {
-            state: Arc::clone(self),
-        };
+        let guard = ActiveGenerationGuard(Arc::clone(self));
         if self.draining.load(Ordering::Acquire) || self.shutdown.is_cancelled() {
-            drop(guard);
             return None;
         }
         Some(guard)
     }
 
-    fn request_graceful_shutdown(self: &Arc<Self>) {
+    fn begin_drain(&self) {
         self.draining.store(true, Ordering::Release);
+    }
+
+    fn finish_graceful_shutdown(self: &Arc<Self>) {
         if self.active_generations.load(Ordering::Acquire) == 0 {
             self.trigger_shutdown();
             return;
@@ -172,7 +176,7 @@ impl InternalRunnerState {
         });
     }
 
-    /// Installs a custom synchronous hook invoked on `POST /internal/enter-idle`.
+    /// Installs a custom synchronous hook invoked on `enter_idle`.
     #[must_use]
     pub fn with_enter_idle(
         mut self,
@@ -201,234 +205,143 @@ impl InternalRunnerState {
         }
     }
 
-    fn spawn_engine_generation(
-        &self,
-        gen_req: GenerateRequest,
-        token_tx: mpsc::Sender<TokenBatch>,
-    ) -> (
-        CancellationToken,
-        tokio::task::JoinHandle<Result<GenMetrics, InferenceError>>,
-    ) {
-        let child_cancel = self.shutdown.child_token();
-        let engine = Arc::clone(&self.engine);
-        let engine_cancel = child_cancel.clone();
-        let handle =
-            tokio::spawn(async move { engine.generate(gen_req, token_tx, engine_cancel).await });
-        (child_cancel, handle)
-    }
+    async fn handle_conn(self: Arc<Self>, stream: UnixStream) {
+        let (read_half, mut writer) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        let Ok(n) = (&mut reader)
+            .take(MAX_RUNNER_LINE_BYTES)
+            .read_line(&mut line)
+            .await
+        else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        let cmd: RunnerCommand = match serde_json::from_str(line.trim()) {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = write_ndjson_line(
+                    &mut writer,
+                    &RunnerReply::<()>::Error(format!("invalid runner command: {err}")),
+                )
+                .await;
+                return;
+            }
+        };
 
-    async fn run_enter_idle(&self) -> Result<Result<(), InferenceError>, tokio::task::JoinError> {
-        let hook = Arc::clone(&self.on_enter_idle);
-        tokio::task::spawn_blocking(move || hook()).await
+        match cmd {
+            RunnerCommand::Ready => {
+                let _ = write_ndjson_line(&mut writer, &RunnerReply::Ok(self.ready_info())).await;
+            }
+            RunnerCommand::EnterIdle => {
+                let hook = Arc::clone(&self.on_enter_idle);
+                let reply = match tokio::task::spawn_blocking(move || hook()).await {
+                    Ok(Ok(())) => RunnerReply::Ok(()),
+                    Ok(Err(err)) => RunnerReply::Error(err.to_string()),
+                    Err(e) => RunnerReply::Error(format!("enter_idle task failed: {e}")),
+                };
+                let _ = write_ndjson_line(&mut writer, &reply).await;
+            }
+            RunnerCommand::Shutdown { force } => {
+                self.begin_drain();
+                let _ = write_ndjson_line(&mut writer, &RunnerReply::Ok(())).await;
+                if force {
+                    self.trigger_shutdown();
+                } else {
+                    self.finish_graceful_shutdown();
+                }
+            }
+            RunnerCommand::Generate { req } => {
+                let Some(_active_guard) = self.begin_generation() else {
+                    let _ = write_ndjson_line(
+                        &mut writer,
+                        &GenerateStreamFrame::Error(
+                            "503 runner is draining or shutting down".into(),
+                        ),
+                    )
+                    .await;
+                    return;
+                };
+                let (token_tx, mut token_rx) = mpsc::channel::<TokenBatch>(64);
+                let child_cancel = self.shutdown.child_token();
+                let (engine, engine_cancel) = (Arc::clone(&self.engine), child_cancel.clone());
+                let engine_task =
+                    tokio::spawn(
+                        async move { engine.generate(*req, token_tx, engine_cancel).await },
+                    );
+
+                let mut read_half = reader.into_inner();
+                let mut eof_buf = [0u8; 16];
+                let mut disconnected = false;
+                loop {
+                    tokio::select! {
+                        biased;
+                        read_res = read_half.read(&mut eof_buf) => {
+                            if matches!(read_res, Ok(0) | Err(_)) {
+                                child_cancel.cancel();
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                        maybe_batch = token_rx.recv() => {
+                            let Some(batch) = maybe_batch else { break };
+                            if write_ndjson_line(&mut writer, &GenerateStreamFrame::Tokens(batch))
+                                .await
+                                .is_err()
+                            {
+                                child_cancel.cancel();
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if disconnected {
+                    let _ = engine_task.await;
+                    return;
+                }
+                let terminal = match engine_task.await {
+                    Ok(Ok(metrics)) => GenerateStreamFrame::Done(Box::new(metrics)),
+                    Ok(Err(err)) => GenerateStreamFrame::Error(err.to_string()),
+                    Err(e) => {
+                        GenerateStreamFrame::Error(format!("runner engine task panicked: {e}"))
+                    }
+                };
+                let _ = write_ndjson_line(&mut writer, &terminal).await;
+            }
+        }
     }
 }
 
-/// Builds the runner-side internal Axum [`Router`] exposing `/internal/ready`,
-/// `/internal/generate`, `/internal/enter-idle`, and `/internal/shutdown`.
-pub fn build_internal_runner_router(state: Arc<InternalRunnerState>) -> Router {
-    Router::new()
-        .route("/internal/ready", get(handle_internal_ready))
-        .route(
-            "/internal/generate",
-            post(handle_internal_generate).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
-        )
-        .route("/internal/enter-idle", post(handle_internal_enter_idle))
-        .route("/internal/shutdown", post(handle_internal_shutdown))
-        .with_state(state)
-}
-
-/// Binds a Unix domain socket at `socket_path` and serves the internal runner router
-/// until `state.trigger_shutdown()` (or `POST /internal/shutdown`) is invoked.
+/// Binds a Unix domain socket at `socket_path` and serves the internal NDJSON runner protocol
+/// until `state.trigger_shutdown()` (or a `shutdown` RPC) is invoked.
 pub async fn serve_internal_runner_uds(
     socket_path: &Path,
     state: Arc<InternalRunnerState>,
 ) -> std::io::Result<()> {
     let listener = bind_control_uds(socket_path)?;
-    let app = build_internal_runner_router(Arc::clone(&state));
-    let serve_res = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            state.wait_for_shutdown().await;
-        })
-        .await;
+    loop {
+        tokio::select! {
+            biased;
+            () = state.wait_for_shutdown() => break,
+            accepted = listener.accept() => {
+                let (stream, _) = accepted?;
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    st.handle_conn(stream).await;
+                });
+            }
+        }
+    }
     let _ = std::fs::remove_file(socket_path);
-    serve_res
-}
-
-struct ActiveGenerationGuard {
-    state: Arc<InternalRunnerState>,
-}
-
-impl Drop for ActiveGenerationGuard {
-    fn drop(&mut self) {
-        if self.state.active_generations.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.state.drain_notify.notify_waiters();
-        }
-    }
-}
-
-async fn handle_internal_ready(
-    State(state): State<Arc<InternalRunnerState>>,
-) -> Json<RunnerReadyInfo> {
-    Json(state.ready_info())
-}
-
-/// Stream wrapper that cancels `cancel` immediately if the HTTP response body is
-/// dropped (e.g., on client disconnect) before reaching stream completion.
-struct CancelOnDropStream {
-    inner: ReceiverStream<Result<Bytes, Infallible>>,
-    cancel: CancellationToken,
-    finished: bool,
-}
-
-impl Stream for CancelOnDropStream {
-    type Item = Result<Bytes, Infallible>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let poll = Pin::new(&mut self.inner).poll_next(cx);
-        if matches!(poll, Poll::Ready(None)) {
-            self.finished = true;
-        }
-        poll
-    }
-}
-
-impl Drop for CancelOnDropStream {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.cancel.cancel();
-        }
-    }
-}
-
-fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
-    (status, Json(json!({ "error": msg.into() }))).into_response()
-}
-
-fn encode_ndjson_frame(frame: &GenerateStreamFrame) -> Bytes {
-    let mut line = serde_json::to_string(frame).unwrap_or_else(|_| {
-        r#"{"type":"error","data":"failed to serialize stream frame"}"#.to_owned()
-    });
-    line.push('\n');
-    Bytes::from(line)
-}
-
-async fn handle_internal_generate(
-    State(state): State<Arc<InternalRunnerState>>,
-    raw_body: Bytes,
-) -> Response {
-    let Some(active_guard) = state.begin_generation() else {
-        return json_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "runner is draining or shutting down",
-        );
-    };
-    let gen_req: GenerateRequest = match serde_json::from_slice(&raw_body) {
-        Ok(req) => req,
-        Err(err) => {
-            return json_err(
-                StatusCode::BAD_REQUEST,
-                format!("invalid generate request: {err}"),
-            )
-        }
-    };
-
-    let (frame_tx, frame_rx) = mpsc::channel::<Result<Bytes, Infallible>>(64);
-    let (token_tx, mut token_rx) = mpsc::channel::<TokenBatch>(64);
-    let (child_cancel, engine_task) = state.spawn_engine_generation(gen_req, token_tx);
-
-    let pump_cancel = child_cancel.clone();
-    tokio::spawn(async move {
-        let _active_guard = active_guard;
-        loop {
-            tokio::select! {
-                biased;
-                () = frame_tx.closed() => { pump_cancel.cancel(); break; }
-                maybe_batch = token_rx.recv() => {
-                    let Some(batch) = maybe_batch else { break; };
-                    let bytes = encode_ndjson_frame(&GenerateStreamFrame::Tokens(batch));
-                    if frame_tx.send(Ok(bytes)).await.is_err() {
-                        pump_cancel.cancel();
-                        break;
-                    }
-                }
-            }
-        }
-        if frame_tx.is_closed() {
-            pump_cancel.cancel();
-            let _ = engine_task.await;
-            return;
-        }
-        let terminal = match engine_task.await {
-            Ok(Ok(metrics)) => GenerateStreamFrame::Done(Box::new(metrics)),
-            Ok(Err(err)) => GenerateStreamFrame::Error(err.to_string()),
-            Err(e) => GenerateStreamFrame::Error(format!("runner engine task panicked: {e}")),
-        };
-        let _ = frame_tx.send(Ok(encode_ndjson_frame(&terminal))).await;
-    });
-
-    let stream = CancelOnDropStream {
-        inner: ReceiverStream::new(frame_rx),
-        cancel: child_cancel,
-        finished: false,
-    };
-    (
-        StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/x-ndjson"),
-        )],
-        Body::from_stream(stream),
-    )
-        .into_response()
-}
-
-async fn handle_internal_enter_idle(State(state): State<Arc<InternalRunnerState>>) -> Response {
-    match state.run_enter_idle().await {
-        Ok(Ok(())) => Json(InternalAckResponse {
-            status: "idle".into(),
-        })
-        .into_response(),
-        Ok(Err(err)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-        Err(e) => json_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("enter_idle task failed: {e}"),
-        ),
-    }
-}
-
-async fn handle_internal_shutdown(
-    State(state): State<Arc<InternalRunnerState>>,
-    raw_body: Bytes,
-) -> Response {
-    let req = if raw_body.is_empty() {
-        InternalShutdownRequest::default()
-    } else {
-        match serde_json::from_slice::<InternalShutdownRequest>(&raw_body) {
-            Ok(req) => req,
-            Err(err) => {
-                return json_err(
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid shutdown request: {err}"),
-                );
-            }
-        }
-    };
-    let status = if req.force {
-        state.trigger_shutdown();
-        "shutting_down"
-    } else {
-        state.request_graceful_shutdown();
-        "draining"
-    };
-    Json(InternalAckResponse {
-        status: status.into(),
-    })
-    .into_response()
+    Ok(())
 }
 
 // --- Daemon Client Side ---
 
-/// HTTP/1.1-over-UDS client talking to an isolated model runner process.
+/// Raw NDJSON-over-UDS client talking to an isolated model runner process.
 ///
 /// Implements [`InferenceEngine`] for streaming token generation and [`RunnerControl`]
 /// for idle residency and shutdown.
@@ -467,100 +380,57 @@ impl UdsRunnerClient {
         &self.socket_path
     }
 
-    async fn send_http(
-        &self,
-        method: &str,
-        path: &str,
-        json_body: Option<Vec<u8>>,
-    ) -> Result<
-        (
-            hyper::Response<hyper::body::Incoming>,
-            tokio::task::JoinHandle<()>,
-        ),
-        InferenceError,
-    > {
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(format!("http://localhost{path}"))
-            .header(header::HOST, "localhost");
-        let payload = match json_body {
-            Some(bytes) => {
-                builder = builder.header(header::CONTENT_TYPE, "application/json");
-                Bytes::from(bytes)
-            }
-            None => Bytes::new(),
-        };
-        let req = builder
-            .body(Full::new(payload))
-            .map_err(|e| InferenceError::Execution(format!("build {path} request failed: {e}")))?;
-
-        let stream = UnixStream::connect(&self.socket_path)
+    async fn connect_and_send(&self, cmd: &RunnerCommand) -> Result<UnixStream, InferenceError> {
+        let mut stream = UnixStream::connect(&self.socket_path)
             .await
-            .map_err(|e| InferenceError::Execution(format!("runner UDS connect failed: {e}")))?;
-        let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
+            .map_err(|e| InferenceError::Execution(format!("UDS connect failed: {e}")))?;
+        write_ndjson_line(&mut stream, cmd)
             .await
-            .map_err(|e| InferenceError::Execution(format!("runner UDS handshake failed: {e}")))?;
-        let conn_task = tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let resp = sender
-            .send_request(req)
-            .await
-            .map_err(|e| InferenceError::Execution(format!("runner UDS request failed: {e}")))?;
-        Ok((resp, conn_task))
+            .map_err(|e| InferenceError::Execution(format!("UDS write failed: {e}")))?;
+        Ok(stream)
     }
 
-    async fn send_unary(
+    async fn call_unary<Resp: DeserializeOwned>(
         &self,
-        method: &str,
-        path: &str,
-        json_body: Option<Vec<u8>>,
-    ) -> Result<Bytes, InferenceError> {
-        let (resp, _conn_task) = self.send_http(method, path, json_body).await?;
-        let status = resp.status();
-        let body = resp
-            .into_body()
-            .collect()
+        cmd: &RunnerCommand,
+    ) -> Result<Resp, InferenceError> {
+        let stream = self.connect_and_send(cmd).await?;
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
             .await
-            .map_err(|e| InferenceError::Execution(format!("read {path} response failed: {e}")))?
-            .to_bytes();
-        if !status.is_success() {
-            return Err(InferenceError::Execution(format!(
-                "runner {path} returned HTTP {}: {}",
-                status.as_u16(),
-                String::from_utf8_lossy(&body)
-            )));
+            .map_err(|e| InferenceError::Execution(format!("UDS read failed: {e}")))?;
+        if n == 0 {
+            return Err(InferenceError::Execution(
+                "runner closed UDS connection before replying".into(),
+            ));
         }
-        Ok(body)
+        match serde_json::from_str::<RunnerReply<Resp>>(line.trim())
+            .map_err(|e| InferenceError::Execution(format!("decode runner reply failed: {e}")))?
+        {
+            RunnerReply::Ok(val) => Ok(val),
+            RunnerReply::Error(msg) => Err(InferenceError::Execution(msg)),
+        }
     }
 
-    /// Queries `GET /internal/ready` and caches the runner's runtime metadata locally.
+    /// Queries runner readiness and caches its runtime metadata locally.
     pub async fn ready(&self) -> Result<RunnerReadyInfo, InferenceError> {
-        let body = self.send_unary("GET", "/internal/ready", None).await?;
-        let info: RunnerReadyInfo = serde_json::from_slice(&body).map_err(|e| {
-            InferenceError::Execution(format!("decode RunnerReadyInfo failed: {e}"))
-        })?;
+        let info: RunnerReadyInfo = self.call_unary(&RunnerCommand::Ready).await?;
         *write_unpoison(&self.runtime_info) = info.runtime_info.clone();
         self.prewarm_complete
             .store(info.prewarm_complete, Ordering::Release);
         Ok(info)
     }
 
-    /// Invokes `POST /internal/enter-idle` on the runner.
+    /// Instructs the runner to enter low-power GPU idle residency.
     pub async fn enter_idle(&self) -> Result<(), InferenceError> {
-        self.send_unary("POST", "/internal/enter-idle", None)
-            .await?;
-        Ok(())
+        self.call_unary(&RunnerCommand::EnterIdle).await
     }
 
-    /// Invokes `POST /internal/shutdown` on the runner.
+    /// Instructs the runner to shut down (`force = false` drains in-flight requests first).
     pub async fn shutdown(&self, force: bool) -> Result<(), InferenceError> {
-        let payload = serde_json::to_vec(&InternalShutdownRequest { force }).map_err(|e| {
-            InferenceError::Execution(format!("encode shutdown request failed: {e}"))
-        })?;
-        self.send_unary("POST", "/internal/shutdown", Some(payload))
-            .await?;
-        Ok(())
+        self.call_unary(&RunnerCommand::Shutdown { force }).await
     }
 }
 
@@ -597,80 +467,45 @@ impl InferenceEngine for UdsRunnerClient {
                 ..Default::default()
             });
         }
-
-        let payload = serde_json::to_vec(&req).map_err(|e| {
-            InferenceError::Execution(format!("encode generate request failed: {e}"))
-        })?;
-        let (resp, conn_task) = self
-            .send_http("POST", "/internal/generate", Some(payload))
+        let stream = self
+            .connect_and_send(&RunnerCommand::Generate { req: Box::new(req) })
             .await?;
-        let status = resp.status();
-        let mut body = resp.into_body();
-        if !status.is_success() {
-            let err_bytes = body
-                .collect()
-                .await
-                .map_err(|e| InferenceError::Execution(format!("read error body failed: {e}")))?
-                .to_bytes();
-            return Err(InferenceError::Execution(format!(
-                "runner /internal/generate returned HTTP {}: {}",
-                status.as_u16(),
-                String::from_utf8_lossy(&err_bytes)
-            )));
-        }
-
-        let mut line_buf: Vec<u8> = Vec::with_capacity(1024);
-        let mut generated_so_far: Vec<i32> = Vec::new();
-        let abort_cancelled = |body: hyper::body::Incoming,
-                               conn_task: tokio::task::JoinHandle<()>,
-                               generated: Vec<i32>| {
-            // Drop body & abort connection driver so the UDS closes immediately and runner cancels.
-            drop(body);
-            conn_task.abort();
-            Ok(GenMetrics {
-                generated,
-                cancelled: true,
-                ..Default::default()
-            })
-        };
-
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let mut generated = Vec::new();
         loop {
-            let maybe_frame = tokio::select! {
+            line.clear();
+            let read_res = tokio::select! {
                 biased;
-                () = cancel.cancelled() => return abort_cancelled(body, conn_task, generated_so_far),
-                next = body.frame() => next,
+                () = cancel.cancelled() => {
+                    return Ok(GenMetrics { generated, cancelled: true, ..Default::default() });
+                }
+                res = reader.read_line(&mut line) => res,
             };
-            let Some(frame_res) = maybe_frame else {
+            let n = read_res
+                .map_err(|e| InferenceError::Execution(format!("UDS stream read error: {e}")))?;
+            if n == 0 {
                 break;
-            };
-            let frame = frame_res.map_err(|e| {
-                InferenceError::Execution(format!("runner UDS stream read error: {e}"))
-            })?;
-            let Ok(chunk) = frame.into_data() else {
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
                 continue;
-            };
-            line_buf.extend_from_slice(&chunk);
-
-            while let Some(nl_pos) = line_buf.iter().position(|&b| b == b'\n') {
-                let line: Vec<u8> = line_buf.drain(..=nl_pos).collect();
-                let trimmed = line.strip_suffix(b"\n").unwrap_or(&line);
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let decoded: GenerateStreamFrame =
-                    serde_json::from_slice(trimmed).map_err(|e| {
-                        InferenceError::Execution(format!("decode GenerateStreamFrame failed: {e}"))
-                    })?;
-                match decoded {
-                    GenerateStreamFrame::Tokens(batch) => {
-                        generated_so_far.extend_from_slice(&batch.tokens);
-                        if tx.send(batch).await.is_err() {
-                            return abort_cancelled(body, conn_task, generated_so_far);
-                        }
+            }
+            match serde_json::from_str::<GenerateStreamFrame>(trimmed).map_err(|e| {
+                InferenceError::Execution(format!("decode NDJSON frame failed: {e}"))
+            })? {
+                GenerateStreamFrame::Tokens(batch) => {
+                    generated.extend_from_slice(&batch.tokens);
+                    if tx.send(batch).await.is_err() {
+                        return Ok(GenMetrics {
+                            generated,
+                            cancelled: true,
+                            ..Default::default()
+                        });
                     }
-                    GenerateStreamFrame::Done(metrics) => return Ok(*metrics),
-                    GenerateStreamFrame::Error(msg) => return Err(InferenceError::Execution(msg)),
                 }
+                GenerateStreamFrame::Done(metrics) => return Ok(*metrics),
+                GenerateStreamFrame::Error(msg) => return Err(InferenceError::Execution(msg)),
             }
         }
         Err(InferenceError::Execution(

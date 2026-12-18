@@ -349,7 +349,7 @@ pub async fn run_runner_subprocess(args: &RunnerArgs) -> Result<()> {
     let mock_engine = args.mock_engine;
 
     let engine = tokio::task::spawn_blocking(move || {
-        DefaultEngineBuilder.build(&model_id, &spec, &daemon_cfg, &xdg, mock_engine)
+        DefaultEngineBuilder::build(&model_id, &spec, &daemon_cfg, &xdg, mock_engine)
     })
     .await
     .context("engine build task panicked")??;

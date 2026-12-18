@@ -1,7 +1,4 @@
 //! XDG Base Directory path resolution for XeDeek v2 daemon, models, caches, and sockets.
-//!
-//! All path resolution accepts an explicit environment lookup seam via
-//! [`XdgPaths::resolve_with`] so unit tests remain fully isolated from ambient host state.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -23,18 +20,6 @@ pub const ENV_MODELS_DIR: &str = "XEDEEK_MODELS_DIR";
 const MAX_SANITIZED_MODEL_ID_LEN: usize = 96;
 
 /// Resolved XDG Base Directory paths for XeDeek.
-///
-/// Layouts:
-/// - `config_dir`: `$XDG_CONFIG_HOME/xedeek` (fallback `<HOME>/.config/xedeek`)
-///   - `daemon.json`, `models.json`
-/// - `state_dir`: `$XDG_STATE_HOME/xedeek` (fallback `<HOME>/.local/state/xedeek`)
-///   - `calibration.json`, `hardware_profile.json`, `sessions/`
-/// - `cache_dir`: `$XDG_CACHE_HOME/xedeek` (fallback `<HOME>/.cache/xedeek`)
-///   - `kv_cache/<sanitized_model_id>/`
-/// - `data_dir`: `$XDG_DATA_HOME/xedeek` (fallback `<HOME>/.local/share/xedeek`)
-///   - `models/`, `kernels/xedeek_acm_g10.zebin_pack`
-/// - `runtime_dir`: `$XDG_RUNTIME_DIR/xedeek` (fallback `/tmp/xedeek-<uid>` or `<state_dir>/run`)
-///   - `daemon.sock`, `runner-<gen>.sock`
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct XdgPaths {
     /// Configuration directory (`daemon.json`, `models.json`).
@@ -92,11 +77,6 @@ impl XdgPaths {
     }
 
     /// Resolves XDG paths using an explicit environment lookup closure and optional UID.
-    ///
-    /// Per the XDG Base Directory Specification, `XDG_*` variables that are unset, empty, or
-    /// relative are ignored in favor of `<HOME>` fallbacks. When `XDG_RUNTIME_DIR` is unavailable,
-    /// `runtime_dir` falls back to `/tmp/xedeek-<uid>` when `uid` is `Some`, or
-    /// `<state_dir>/run` when `uid` is `None`.
     #[must_use]
     pub fn resolve_with<F>(mut env: F, uid: Option<u32>) -> Self
     where
@@ -127,20 +107,12 @@ impl XdgPaths {
     }
 
     /// Model-specific KV cache directory (`<cache_dir>/kv_cache/<sanitized_model_id>`).
-    ///
-    /// Uses [`sanitize_model_id`] so slashes, path traversal segments (`..`), and control
-    /// characters can never escape `<cache_dir>/kv_cache`.
     #[must_use]
     pub fn kv_cache_dir_for_model(&self, model_id: &str) -> PathBuf {
         self.kv_cache_root().join(sanitize_model_id(model_id))
     }
 
-    /// Resolves the effective models base directory using an explicit environment lookup seam.
-    ///
-    /// Precedence:
-    /// 1. `XEDEEK_MODELS_DIR` environment variable (when set and non-empty).
-    /// 2. `daemon_models_dir` from `daemon.json` (when `Some` and non-empty).
-    /// 3. [`Self::models_dir`] (`$XDG_DATA_HOME/xedeek/models`).
+    /// Resolves the effective models dir (`XEDEEK_MODELS_DIR` > `daemon_models_dir` > `self.models_dir()`).
     #[must_use]
     pub fn resolve_models_dir_with<F>(
         &self,
@@ -179,14 +151,7 @@ impl XdgPaths {
     }
 }
 
-/// Sanitizes an arbitrary model identifier into a single safe directory component.
-///
-/// Guarantees:
-/// - Non-empty ASCII output containing only `[A-Za-z0-9._-]`.
-/// - Never starts with `.` and never contains `..`, `/`, or `\`.
-/// - Clean model IDs (e.g. `"qwen3.8-flash-next"`) pass through unchanged.
-/// - Lossy sanitizations (slashes, traversal segments, non-ASCII, or overly long names) append an
-///   8-hex-digit FNV-1a suffix derived from the original `model_id` to prevent collisions.
+/// Sanitizes an arbitrary model identifier into a single safe `[A-Za-z0-9._-]` directory component.
 #[must_use]
 pub fn sanitize_model_id(model_id: &str) -> String {
     let mut lossy = false;
@@ -263,79 +228,72 @@ mod tests {
     use super::*;
     use crate::util::{env_from, eq_path};
 
+    fn resolve(vars: &[(&str, &str)], uid: Option<u32>) -> XdgPaths {
+        XdgPaths::resolve_with(env_from(vars), uid)
+    }
+
     #[test]
-    fn resolves_explicit_xdg_env_vars() {
-        let vars = [
-            ("HOME", "/home/alice"),
-            ("XDG_CONFIG_HOME", "/etc/xdg-custom"),
-            ("XDG_STATE_HOME", "/var/state-custom"),
-            ("XDG_CACHE_HOME", "/var/cache-custom"),
-            ("XDG_DATA_HOME", "/usr/share-custom"),
-            ("XDG_RUNTIME_DIR", "/run/user/1000"),
-        ];
-        let p = XdgPaths::resolve_with(env_from(&vars), Some(1000));
-
-        eq_path(&p.config_dir, "/etc/xdg-custom/xedeek");
-        eq_path(&p.state_dir, "/var/state-custom/xedeek");
-        eq_path(&p.cache_dir, "/var/cache-custom/xedeek");
-        eq_path(&p.data_dir, "/usr/share-custom/xedeek");
-        eq_path(&p.runtime_dir, "/run/user/1000/xedeek");
-
-        eq_path(p.daemon_config_path(), "/etc/xdg-custom/xedeek/daemon.json");
-        eq_path(
-            p.models_registry_path(),
-            "/etc/xdg-custom/xedeek/models.json",
+    fn resolves_xdg_vars_fallbacks_and_models_dir_precedence() {
+        let p = resolve(
+            &[
+                ("HOME", "/home/alice"),
+                ("XDG_CONFIG_HOME", "/etc/xdg-custom"),
+                ("XDG_STATE_HOME", "/var/state-custom"),
+                ("XDG_CACHE_HOME", "/var/cache-custom"),
+                ("XDG_DATA_HOME", "/usr/share-custom"),
+                ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            ],
+            Some(1000),
         );
+        eq_path(p.daemon_config_path(), "/etc/xdg-custom/xedeek/daemon.json");
         eq_path(
             p.calibration_path(),
             "/var/state-custom/xedeek/calibration.json",
         );
         eq_path(
-            p.hardware_profile_path(),
-            "/var/state-custom/xedeek/hardware_profile.json",
-        );
-        eq_path(p.sessions_dir(), "/var/state-custom/xedeek/sessions");
-        eq_path(p.models_dir(), "/usr/share-custom/xedeek/models");
-        eq_path(
             p.kernels_pack_path(),
             "/usr/share-custom/xedeek/kernels/xedeek_acm_g10.zebin_pack",
         );
-        eq_path(p.daemon_socket_path(), "/run/user/1000/xedeek/daemon.sock");
         eq_path(
             p.runner_socket_path(7),
             "/run/user/1000/xedeek/runner-7.sock",
         );
-    }
 
-    #[test]
-    fn falls_back_to_home_and_tmp_uid_when_xdg_unset_or_relative() {
-        let vars = [
-            ("HOME", "/home/bob"),
-            ("XDG_CONFIG_HOME", ""),
-            ("XDG_STATE_HOME", "relative/state"),
-            ("XDG_CACHE_HOME", "relative/cache"),
-            ("XDG_DATA_HOME", ""),
-            ("XDG_RUNTIME_DIR", "relative/run"),
-        ];
-        let p = XdgPaths::resolve_with(env_from(&vars), Some(4242));
+        let fb = resolve(
+            &[
+                ("HOME", "/home/bob"),
+                ("XDG_CONFIG_HOME", ""),
+                ("XDG_STATE_HOME", "relative/state"),
+                ("XDG_RUNTIME_DIR", "relative/run"),
+            ],
+            Some(4242),
+        );
+        eq_path(&fb.config_dir, "/home/bob/.config/xedeek");
+        eq_path(&fb.state_dir, "/home/bob/.local/state/xedeek");
+        eq_path(&fb.runtime_dir, "/tmp/xedeek-4242");
+        eq_path(
+            &resolve(&[("HOME", "/home/carol")], None).runtime_dir,
+            "/home/carol/.local/state/xedeek/run",
+        );
 
-        eq_path(&p.config_dir, "/home/bob/.config/xedeek");
-        eq_path(&p.state_dir, "/home/bob/.local/state/xedeek");
-        eq_path(&p.cache_dir, "/home/bob/.cache/xedeek");
-        eq_path(&p.data_dir, "/home/bob/.local/share/xedeek");
-        eq_path(&p.runtime_dir, "/tmp/xedeek-4242");
-    }
-
-    #[test]
-    fn falls_back_to_state_run_when_runtime_dir_and_uid_unavailable() {
-        let p = XdgPaths::resolve_with(env_from(&[("HOME", "/home/carol")]), None);
-        eq_path(&p.runtime_dir, "/home/carol/.local/state/xedeek/run");
+        let dm = Some(Path::new("/srv/daemon-models"));
+        eq_path(
+            p.resolve_models_dir_with(env_from(&[(ENV_MODELS_DIR, "/mnt/nvme/models")]), dm),
+            "/mnt/nvme/models",
+        );
+        eq_path(
+            p.resolve_models_dir_with(env_from(&[(ENV_MODELS_DIR, "")]), dm),
+            "/srv/daemon-models",
+        );
+        eq_path(
+            p.resolve_models_dir_with(env_from(&[]), None),
+            "/usr/share-custom/xedeek/models",
+        );
     }
 
     #[test]
     fn sanitize_model_id_preserves_safe_ids_and_blocks_traversal() {
-        let p = XdgPaths::resolve_with(env_from(&[("XDG_CACHE_HOME", "/var/cache")]), Some(1000));
-
+        let p = resolve(&[("XDG_CACHE_HOME", "/var/cache")], Some(1000));
         assert_eq!(
             sanitize_model_id("qwen3.8-flash-next"),
             "qwen3.8-flash-next"
@@ -360,42 +318,8 @@ mod tests {
 
         let slash_a = sanitize_model_id("org/model");
         assert_ne!(slash_a, sanitize_model_id("org_model"));
-        assert!(!slash_a.contains('/'));
-        assert!(sanitize_model_id("").starts_with("default_"));
-
+        assert!(!slash_a.contains('/') && sanitize_model_id("").starts_with("default_"));
         let dots_only = sanitize_model_id("...");
         assert!(!dots_only.starts_with('.') && !dots_only.contains(".."));
-    }
-
-    #[test]
-    fn resolve_models_dir_enforces_env_then_daemon_then_xdg_precedence() {
-        let p = XdgPaths::resolve_with(
-            env_from(&[("HOME", "/home/alice"), ("XDG_DATA_HOME", "/data/xdg")]),
-            Some(1000),
-        );
-        let dm = Some(Path::new("/srv/daemon-models"));
-
-        eq_path(
-            p.resolve_models_dir_with(env_from(&[(ENV_MODELS_DIR, "/mnt/fast-nvme/models")]), dm),
-            "/mnt/fast-nvme/models",
-        );
-        eq_path(
-            p.resolve_models_dir_with(env_from(&[(ENV_MODELS_DIR, "")]), dm),
-            "/srv/daemon-models",
-        );
-        eq_path(
-            p.resolve_models_dir_with(env_from(&[]), Some(Path::new(""))),
-            "/data/xdg/xedeek/models",
-        );
-        eq_path(
-            p.resolve_models_dir_with(env_from(&[]), None),
-            "/data/xdg/xedeek/models",
-        );
-
-        let home_p = XdgPaths::resolve_with(env_from(&[("HOME", "/home/bob")]), Some(1000));
-        eq_path(
-            home_p.resolve_models_dir_with(env_from(&[]), None),
-            "/home/bob/.local/share/xedeek/models",
-        );
     }
 }

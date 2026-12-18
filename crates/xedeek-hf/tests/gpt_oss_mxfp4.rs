@@ -1,46 +1,21 @@
 //! Direct HuggingFace Safetensors manifest inspection and MXFP4_G32 weight loader tests
 //! for `openai/gpt-oss-20b` (`ModelFamily::GptOssMoe`).
 
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
+mod common;
 
+use std::fs;
+
+use common::{det_mat, f32_to_bf16_bytes, write_st};
 use tempfile::TempDir;
 use xedeek_core::quant::mxfp4::dequantize_unpack_mxfp4_g32;
 use xedeek_core::{ModelFamily, TensorDType};
 use xedeek_hf::{
     inspect_hf_dir, load_fused_qkv_bias_f16, load_fused_qkv_q8_padded_k, load_linear_q8_padded_k,
-    load_mxfp4_experts_layer, write_safetensors, SafetensorsLoader, SafetensorsOutputTensor,
+    load_mxfp4_experts_layer, SafetensorsLoader,
 };
 
-fn f32_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
-    vals.iter()
-        .flat_map(|&v| ((v.to_bits() >> 16) as u16).to_le_bytes())
-        .collect()
-}
-
 fn bf16_det(rows: usize, cols: usize, scale: f32) -> Vec<u8> {
-    let vals: Vec<f32> = (0..rows * cols)
-        .map(|i| (((i.wrapping_mul(2_654_435_761) >> 20) & 0xFF) as f32 / 128.0 - 1.0) * scale)
-        .collect();
-    f32_to_bf16_bytes(&vals)
-}
-
-fn write_st(path: &Path, entries: &[(&str, &'static str, Vec<usize>, Vec<u8>)]) {
-    let map: BTreeMap<_, _> = entries
-        .iter()
-        .map(|(name, dtype, shape, data)| {
-            (
-                (*name).to_owned(),
-                SafetensorsOutputTensor {
-                    dtype,
-                    shape: shape.clone(),
-                    data: data.as_slice(),
-                },
-            )
-        })
-        .collect();
-    write_safetensors(path, &map, None).expect("write_safetensors");
+    f32_to_bf16_bytes(&det_mat(rows, cols, scale))
 }
 
 #[test]

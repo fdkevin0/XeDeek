@@ -1,16 +1,15 @@
 //! Unified batched forward pass (`M=1` decode, `M>8` XMX-128 prefill, `M<=8` Top-64 verify,
 //! and `B`-slot continuous batching) for dense Qwen3 (`0.6B` / `8B` / `14B`).
 
-use xedeek_l0::MiscKernels;
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::causal_target::{PrefixRestore, MAX_VERIFY_M};
 use crate::lm_head::WeightQuant;
 use crate::models::causal::{
-    commit_paged_verify, dispatch_paged_gqa_128, finalize_last_token_lm_head,
-    finalize_verify_topk64, run_prefill_chunks, validate_batch_decode, PagedAttnSlots,
+    commit_paged_verify, dispatch_paged_gqa_128_block, run_paged_batch_decode,
+    run_paged_chunk_slot, run_paged_verify_batch, run_prefill_chunks, Gqa128Layer, Gqa128Scratch,
+    PagedAttnSlots, PagedForwardTarget, PagedIo,
 };
-use crate::models::loader::stage_embed_to_dev;
 use crate::models::nvme_cache::{restore_paged_kv_nvme_slot, save_paged_kv_nvme_slot};
 use crate::qwen3_dense::loader::DenseLoaded;
 use crate::EngineError;
@@ -26,6 +25,25 @@ enum DenseExecMode<'a> {
         slots: &'a [usize],
         positions: &'a [usize],
     },
+}
+
+impl PagedForwardTarget for DenseLoaded {
+    fn paged_io(&mut self) -> PagedIo<'_> {
+        PagedIo {
+            runtime: &mut self.runtime,
+            catalog: &self.catalog,
+            cfg: &self.cfg,
+            kv: &mut self.kv,
+            embed_tokens_f16: &self.embed_tokens_f16,
+            h_embed_stage: &mut self.ws.h_embed_stage,
+            ws_arena: &mut self.ws_arena,
+            d_residual: self.ws.d_residual,
+            final_norm: self.final_norm,
+            d_norm: self.ws.d_norm,
+            lm_head: &mut self.lm_head,
+            aux: &mut self.aux,
+        }
+    }
 }
 
 impl DenseLoaded {
@@ -71,51 +89,27 @@ impl DenseLoaded {
         want_logits: bool,
         capture_aux: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        let m = toks.len();
-        if m == 0 || m > self.prefill_chunk_m || pos_start + m > self.max_ctx {
-            return Err(EngineError::Runtime(format!(
-                "qwen3_dense forward_chunk invalid m={m}, pos={pos_start}"
-            )));
-        }
-        let hidden = self.cfg.hidden_size as usize;
-        {
-            let list = self.runtime.compute()?;
-            self.kv.ensure_tokens_slot(slot, list, pos_start + m)?;
-            stage_embed_to_dev(
-                &self.embed_tokens_f16,
-                self.cfg.vocab_size,
-                hidden,
-                toks,
-                &mut self.ws.h_embed_stage,
-                &mut self.ws_arena,
-                list,
-                self.ws.d_residual,
-            )?;
-        }
-        self.run_layers_mode(
-            m,
-            DenseExecMode::Single {
-                slot,
-                pos_start,
-                capture_aux,
-            },
-        )?;
-        if !compute_last {
-            self.runtime.compute()?.synchronize()?;
-            return Ok((0, None));
-        }
-        let list = self.runtime.compute()?;
-        finalize_last_token_lm_head(
-            &self.catalog,
-            list,
-            self.ws.d_residual,
-            self.final_norm,
-            self.ws.d_norm,
-            &mut self.lm_head,
-            m,
-            hidden,
-            self.cfg.rms_norm_eps,
+        let (max_ctx, chunk_m) = (self.max_ctx, self.prefill_chunk_m);
+        run_paged_chunk_slot(
+            self,
+            "qwen3_dense",
+            slot,
+            toks,
+            pos_start,
+            max_ctx,
+            chunk_m,
+            compute_last,
             want_logits,
+            |this, m| {
+                this.run_layers_mode(
+                    m,
+                    DenseExecMode::Single {
+                        slot,
+                        pos_start,
+                        capture_aux,
+                    },
+                )
+            },
         )
     }
 
@@ -150,62 +144,34 @@ impl DenseLoaded {
         out_vals: &mut [f32],
         out_ids: &mut [i32],
     ) -> Result<u64, EngineError> {
-        let m = tokens.len();
-        if m == 0 || m > MAX_VERIFY_M || pos_start + m > self.max_ctx {
-            return Err(EngineError::Runtime(format!(
-                "qwen3_dense verify_batch invalid m={m}, pos={pos_start}"
-            )));
-        }
-        let hidden = self.cfg.hidden_size as usize;
-        if capture_aux && !aux_layer_ids.is_empty() {
-            let ctx = self.runtime.context().clone();
-            self.aux.ensure_allocated(
-                &ctx,
-                MAX_VERIFY_M,
-                aux_layer_ids,
-                hidden,
-                self.layers.len() + 1,
-            )?;
-        }
-        {
-            let list = self.runtime.compute()?;
-            self.kv.ensure_tokens(list, pos_start + m)?;
-            stage_embed_to_dev(
-                &self.embed_tokens_f16,
-                self.cfg.vocab_size,
-                hidden,
-                tokens,
-                &mut self.ws.h_embed_stage,
-                &mut self.ws_arena,
-                list,
-                self.ws.d_residual,
-            )?;
-        }
-        self.run_layers_mode(
-            m,
-            DenseExecMode::Single {
-                slot: 0,
-                pos_start,
-                capture_aux: capture_aux && !aux_layer_ids.is_empty(),
-            },
-        )?;
-        let list = self.runtime.compute()?;
-        finalize_verify_topk64(
-            &self.catalog,
-            list,
-            self.ws.d_residual,
-            self.final_norm,
-            self.ws.d_norm,
-            &mut self.lm_head,
-            m,
-            hidden,
-            self.cfg.rms_norm_eps,
+        let (max_ctx, aux_cap) = (self.max_ctx, self.layers.len() + 1);
+        let do_aux = capture_aux && !aux_layer_ids.is_empty();
+        let aux_addr = run_paged_verify_batch(
+            self,
+            "qwen3_dense",
+            tokens,
+            pos_start,
+            max_ctx,
+            aux_cap,
+            aux_layer_ids,
+            do_aux,
             out_vals,
             out_ids,
+            |_| Ok(()),
+            |this, m| {
+                this.run_layers_mode(
+                    m,
+                    DenseExecMode::Single {
+                        slot: 0,
+                        pos_start,
+                        capture_aux: do_aux,
+                    },
+                )
+            },
         )?;
         self.last_verify_pos_start = pos_start;
-        self.last_verify_m = m;
-        Ok(self.aux.addr())
+        self.last_verify_m = tokens.len();
+        Ok(aux_addr)
     }
 
     pub(crate) fn forward_batch_decode(
@@ -216,64 +182,38 @@ impl DenseLoaded {
         out_vals: &mut [f32],
         out_ids: &mut [i32],
     ) -> Result<(), EngineError> {
-        let b = validate_batch_decode(
+        let (max_slots, max_ctx) = (self.kv.max_slots().min(MAX_VERIFY_M), self.max_ctx);
+        run_paged_batch_decode(
+            self,
             "qwen3_dense",
             slots,
             tokens,
             positions,
-            self.kv.max_slots().min(MAX_VERIFY_M),
-            self.max_ctx,
-        )?;
-        let hidden = self.cfg.hidden_size as usize;
-        {
-            let list = self.runtime.compute()?;
-            for i in 0..b {
-                self.kv
-                    .ensure_tokens_slot(slots[i], list, positions[i] + 1)?;
-            }
-            stage_embed_to_dev(
-                &self.embed_tokens_f16,
-                self.cfg.vocab_size,
-                hidden,
-                tokens,
-                &mut self.ws.h_embed_stage,
-                &mut self.ws_arena,
-                list,
-                self.ws.d_residual,
-            )?;
-        }
-        self.run_layers_mode(b, DenseExecMode::Multi { slots, positions })?;
-        let list = self.runtime.compute()?;
-        finalize_verify_topk64(
-            &self.catalog,
-            list,
-            self.ws.d_residual,
-            self.final_norm,
-            self.ws.d_norm,
-            &mut self.lm_head,
-            b,
-            hidden,
-            self.cfg.rms_norm_eps,
+            max_slots,
+            max_ctx,
             out_vals,
             out_ids,
+            |this, b| this.run_layers_mode(b, DenseExecMode::Multi { slots, positions }),
         )
     }
 
     fn run_layers_mode(&mut self, m: usize, mode: DenseExecMode<'_>) -> Result<(), EngineError> {
-        let (m_i32, hidden, inter) = (
+        let (m_i32, hidden, inter, eps) = (
             m as i32,
             self.cfg.hidden_size as i32,
             self.cfg.intermediate_size as i32,
-        );
-        let (q_dim, kv_dim, eps) = (
-            self.cfg.q_dim() as i32,
-            self.cfg.kv_dim() as i32,
             self.cfg.rms_norm_eps,
         );
-        let (cos_addr, sin_addr) = (
-            self.ws.d_rope_cos.device_addr(),
-            self.ws.d_rope_sin.device_addr(),
-        );
+        let gqa_ws = Gqa128Scratch {
+            d_residual: self.ws.d_residual,
+            d_norm: self.ws.d_norm,
+            d_qkv: self.ws.d_qkv,
+            d_qkv_planar: self.ws.d_qkv_planar,
+            d_q_rot: self.ws.d_q_rot,
+            d_attn_out: self.ws.d_attn_out,
+            cos_addr: self.ws.d_rope_cos.device_addr(),
+            sin_addr: self.ws.d_rope_sin.device_addr(),
+        };
         let (capture_aux, attn_slots) = match mode {
             DenseExecMode::Single {
                 slot,
@@ -287,56 +227,27 @@ impl DenseLoaded {
         let list = self.runtime.compute()?;
 
         for (l, lw) in self.layers.iter().enumerate() {
-            MiscKernels::new(&self.catalog).rmsnorm(
-                list,
-                self.ws.d_residual.addr,
-                lw.attn_norm.addr,
-                self.ws.d_norm.addr,
-                m_i32,
-                hidden,
-                eps,
-                None,
-                &[],
-            )?;
             if capture_aux {
                 self.aux
                     .capture_layer(&self.catalog, list, l, self.ws.d_residual.addr, m_i32)?;
             }
-            lw.qkv.dispatch_arena(
+            dispatch_paged_gqa_128_block(
                 &self.catalog,
                 &mut self.ws_arena,
-                list,
-                self.ws.d_norm.addr,
-                self.ws.d_qkv,
-                self.ws.d_qkv_planar,
-                m_i32,
-                q_dim,
-                kv_dim,
-                hidden,
-            )?;
-            dispatch_paged_gqa_128(
-                &self.catalog,
                 list,
                 &self.kv,
                 l,
                 &self.cfg,
-                lw.q_norm.opt_addr(),
-                lw.k_norm.opt_addr(),
-                cos_addr,
-                sin_addr,
-                self.ws.d_qkv,
-                self.ws.d_q_rot,
-                self.ws.d_attn_out,
+                Gqa128Layer {
+                    attn_norm: lw.attn_norm,
+                    qkv: &lw.qkv,
+                    q_norm: lw.q_norm.opt_addr(),
+                    k_norm: lw.k_norm.opt_addr(),
+                    o_proj: &lw.o_proj,
+                },
+                gqa_ws,
                 m,
                 attn_slots,
-            )?;
-            lw.o_proj.linear_f16_residual(
-                &self.catalog,
-                list,
-                self.ws.d_attn_out.addr,
-                self.ws.d_residual.addr,
-                m_i32,
-                Some(self.ws.d_residual.addr),
             )?;
             lw.mlp.dispatch(
                 &self.catalog,

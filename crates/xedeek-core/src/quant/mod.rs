@@ -1,12 +1,4 @@
-//! Quantization packing, unpacking, and reference GEMM/GEMV layouts for Intel Arc A770.
-//!
-//! Covers:
-//! - [`w4a16`]: `W4A16_G128` symmetric 4-bit weights (ESIMD GEMV / XMX DPAS GEMM).
-//! - [`w3a16`]: `W3A16_G64` 2+1 split-plane 3-bit weights (`3.250 bpw`).
-//! - [`nvfp4`]: `NVFP4_G16` lossless OCP E2M1 + FP8 E4M3 group-16 layout (`4.50 bpp`).
-//! - [`mxfp4`]: `MXFP4_G32` lossless OCP E2M1 + UE8M0 group-32 layout (`4.25 bpp`).
-//! - [`q8`]: `Q8_0` group-128 linear weights (`lm_head`) and per-row GDN recurrent snapshots.
-//! - [`kv_q4`]: `KV_Q4_G32` asymmetric planar 4-bit KV cache (`80 B/head-tok`).
+//! Quantization packing, unpacking, and reference GEMM/GEMV layouts (`w4a16`, `w3a16`, `nvfp4`, `mxfp4`, `q8`, `kv_q4`).
 
 pub mod kv_q4;
 pub mod mxfp4;
@@ -24,17 +16,6 @@ pub(crate) const E2M1_LUT: [f32; 16] = [
 ];
 
 /// Converts an `f32` to IEEE-754 binary16 bits using round-to-nearest-even.
-///
-/// Matches `sycl::half` and the legacy C++ `f32_to_f16_bits` helper bit-for-bit.
-///
-/// # Example
-///
-/// ```
-/// use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
-///
-/// let h = f32_to_f16_bits(-7.5);
-/// assert_eq!(f16_bits_to_f32(h), -7.5);
-/// ```
 #[must_use]
 #[inline]
 pub fn f32_to_f16_bits(v: f32) -> u16 {
@@ -208,38 +189,102 @@ pub(crate) fn dequantize_unpack_fp4(
     Ok(dst)
 }
 
+/// Computes a symmetric FP16 group scale and its reciprocal `inv_scale` (`0.0` if scale is zero).
+#[must_use]
+#[inline]
+pub fn sym_f16_scale(vals: &[f32], qmax: f32) -> (u16, f32) {
+    let max_abs = slice_amax(vals);
+    let scale_h = f32_to_f16_bits(if max_abs > 0.0 { max_abs / qmax } else { 0.0 });
+    (scale_h, inv_pos(f16_bits_to_f32(scale_h)))
+}
+
+#[inline]
+pub(crate) fn quantize_g128_group_into_tile(
+    grp: &[f32],
+    qw_tile: &mut [u32],
+    sc_tile: &mut [u16],
+    (kg, lane): (usize, usize),
+    qmax: f32,
+    pack_per_u32: usize,
+    pack_word: impl Fn(&[f32], f32) -> u32,
+) {
+    let (scale_h, inv_scale) = sym_f16_scale(grp, qmax);
+    sc_tile[kg * 16 + lane] = scale_h;
+    let subs_per_group = 128 / pack_per_u32;
+    for sub in 0..subs_per_group {
+        let base = sub * pack_per_u32;
+        qw_tile[(kg * subs_per_group + sub) * 16 + lane] =
+            pack_word(&grp[base..base + pack_per_u32], inv_scale);
+    }
+}
+
 pub(crate) fn quantize_pack_tiled_g128(
     src_row_major: &[f32],
     (n, k): (usize, usize),
     pack_per_u32: usize,
-    max_q: f32,
-    pack_word: impl Fn(&[f32], f32) -> u32,
+    quantize_group: impl Fn(&[f32], &mut [u32], &mut [u16], usize, usize),
 ) -> Result<(Vec<u32>, Vec<u16>), CoreError> {
     validate_tiled_shape(n, k, 16, 128, G128_SHAPE_ERR)?;
     check_len_eq("src_row_major", src_row_major.len(), n * k)?;
 
     let num_k_groups = k / 128;
-    let subs_per_group = 128 / pack_per_u32;
+    let qw_per_tile = num_k_groups * (128 / pack_per_u32) * 16;
+    let sc_per_tile = num_k_groups * 16;
     let mut qweight = vec![0u32; n * k / pack_per_u32];
     let mut scales = vec![0u16; n * num_k_groups];
 
-    for row in 0..n {
-        let row_slice = &src_row_major[row * k..(row + 1) * k];
-        for kg in 0..num_k_groups {
-            let grp = &row_slice[kg * 128..(kg + 1) * 128];
-            let max_abs = slice_amax(grp);
-            let scale_h = f32_to_f16_bits(if max_abs > 0.0 { max_abs / max_q } else { 0.0 });
-            let inv_scale = inv_pos(f16_bits_to_f32(scale_h));
-            scales[tiled_index(row, kg, 0, num_k_groups, 1, 16)] = scale_h;
-
-            for sub in 0..subs_per_group {
-                let base = sub * pack_per_u32;
-                let word = pack_word(&grp[base..base + pack_per_u32], inv_scale);
-                qweight[tiled_index(row, kg, sub, num_k_groups, subs_per_group, 16)] = word;
+    for (nt, (qw_tile, sc_tile)) in qweight
+        .chunks_mut(qw_per_tile)
+        .zip(scales.chunks_mut(sc_per_tile))
+        .enumerate()
+    {
+        for lane in 0..16 {
+            let row = nt * 16 + lane;
+            let row_slice = &src_row_major[row * k..(row + 1) * k];
+            for kg in 0..num_k_groups {
+                quantize_group(
+                    &row_slice[kg * 128..(kg + 1) * 128],
+                    qw_tile,
+                    sc_tile,
+                    kg,
+                    lane,
+                );
             }
         }
     }
     Ok((qweight, scales))
+}
+
+pub(crate) fn dequantize_unpack_tiled_g128(
+    qweight: &[u32],
+    scales: &[u16],
+    (n, k): (usize, usize),
+    pack_per_u32: usize,
+    decode_lane: impl Fn(u32, usize) -> f32,
+) -> Result<Vec<f32>, CoreError> {
+    validate_tiled_shape(n, k, 16, 128, G128_SHAPE_ERR)?;
+    check_len_eq("qweight", qweight.len(), n * k / pack_per_u32)?;
+    check_len_eq("scales", scales.len(), n * (k / 128))?;
+
+    let num_k_groups = k / 128;
+    let subs_per_group = 128 / pack_per_u32;
+    let mut dst = vec![0.0f32; n * k];
+
+    for row in 0..n {
+        let row_slice = &mut dst[row * k..(row + 1) * k];
+        for kg in 0..num_k_groups {
+            let s = f16_bits_to_f32(scales[tiled_index(row, kg, 0, num_k_groups, 1, 16)]);
+            let grp = &mut row_slice[kg * 128..(kg + 1) * 128];
+            for sub in 0..subs_per_group {
+                let packed = qweight[tiled_index(row, kg, sub, num_k_groups, subs_per_group, 16)];
+                let base = sub * pack_per_u32;
+                for j in 0..pack_per_u32 {
+                    grp[base + j] = decode_lane(packed, j) * s;
+                }
+            }
+        }
+    }
+    Ok(dst)
 }
 
 pub(crate) fn ref_gemm_tiled_g128(

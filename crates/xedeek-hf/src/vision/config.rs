@@ -79,28 +79,44 @@ impl VisionConfig {
 
     /// Parses `vision_config` from `<hf_dir>/config.json` (falling back to [`Self::qwen4_35b_a3b`] defaults).
     pub fn from_hf_dir(hf_dir: &Path) -> Result<Self, VisionError> {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct RawVisionConfig {
+            depth: Option<usize>,
+            hidden_size: Option<usize>,
+            num_heads: Option<usize>,
+            intermediate_size: Option<usize>,
+            out_hidden_size: Option<usize>,
+            in_channels: Option<usize>,
+            patch_size: Option<usize>,
+            spatial_merge_size: Option<usize>,
+            temporal_patch_size: Option<usize>,
+            num_position_embeddings: Option<usize>,
+        }
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct RawHfVisionRoot {
+            vision_config: Option<RawVisionConfig>,
+        }
+
         let mut cfg = Self::qwen4_35b_a3b();
         let cfg_path = hf_dir.join("config.json");
         if cfg_path.is_file() {
-            let root: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cfg_path)?)
+            let root: RawHfVisionRoot = serde_json::from_str(&fs::read_to_string(&cfg_path)?)
                 .map_err(|e| VisionError::InvalidConfig(format!("invalid config.json: {e}")))?;
-            if let Some(vc) = root.get("vision_config") {
-                for (key, dst) in [
-                    ("depth", &mut cfg.depth),
-                    ("hidden_size", &mut cfg.hidden_size),
-                    ("num_heads", &mut cfg.num_heads),
-                    ("intermediate_size", &mut cfg.intermediate_size),
-                    ("out_hidden_size", &mut cfg.out_hidden_size),
-                    ("in_channels", &mut cfg.in_channels),
-                    ("patch_size", &mut cfg.patch_size),
-                    ("spatial_merge_size", &mut cfg.spatial_merge_size),
-                    ("temporal_patch_size", &mut cfg.temporal_patch_size),
-                    ("num_position_embeddings", &mut cfg.num_position_embeddings),
-                ] {
-                    if let Some(v) = vc.get(key).and_then(serde_json::Value::as_u64) {
-                        *dst = v as usize;
-                    }
-                }
+            if let Some(vc) = root.vision_config {
+                cfg.depth = vc.depth.unwrap_or(cfg.depth);
+                cfg.hidden_size = vc.hidden_size.unwrap_or(cfg.hidden_size);
+                cfg.num_heads = vc.num_heads.unwrap_or(cfg.num_heads);
+                cfg.intermediate_size = vc.intermediate_size.unwrap_or(cfg.intermediate_size);
+                cfg.out_hidden_size = vc.out_hidden_size.unwrap_or(cfg.out_hidden_size);
+                cfg.in_channels = vc.in_channels.unwrap_or(cfg.in_channels);
+                cfg.patch_size = vc.patch_size.unwrap_or(cfg.patch_size);
+                cfg.spatial_merge_size = vc.spatial_merge_size.unwrap_or(cfg.spatial_merge_size);
+                cfg.temporal_patch_size = vc.temporal_patch_size.unwrap_or(cfg.temporal_patch_size);
+                cfg.num_position_embeddings = vc
+                    .num_position_embeddings
+                    .unwrap_or(cfg.num_position_embeddings);
             }
         }
         cfg.validate()?;

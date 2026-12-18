@@ -1,15 +1,4 @@
-//! Pure Safe Rust inference policy engines for XeDeek:
-//! - [`AdaptiveKController`]: online Huber-RLS calibrated speculative draft length controller.
-//! - [`DFlash2PathSelector`], [`ChainLookupIndex`], [`DFlash2RingKvLayout`], [`DFlash2FactoredRope`]:
-//!   DFlash2 draft verification pruning, bilinear path DP, ring KV, and 2D factored RoPE.
-//! - [`ExpertResidencyTracker`] & waterfill planners: TinyLFU MoE hot/cold residency management.
-//! - [`HeterogeneousMakespanPlanner`]: CPU/GPU expert wave makespan optimizer.
-//! - [`PromptLookupIndex`]: zero-VRAM 4-gram suffix drafter.
-//! - [`PleNgramReader`]: bounds-checked W4A16 PLE N-gram table reader with 8-way cache.
-//!
-//! Enforces `#![forbid(unsafe_code)]`.
-//!
-//! # Example
+//! Pure Safe Rust inference policy engines for XeDeek (`#![forbid(unsafe_code)]`).
 //!
 //! ```
 //! use xedeek_engine::policy::{
@@ -23,10 +12,10 @@
 //!     ..Default::default()
 //! });
 //! ak.observe_neural_round(4, 4, 2.0, 60.0, true);
-//! assert_eq!(ak.current_k(), 7);
+//! assert_eq!(ak.select_k(7), 7);
 //!
 //! let ring = DFlash2RingKvLayout::create(262_144, 2048).unwrap();
-//! assert_eq!(ring.effective_window(), 2048);
+//! assert_eq!(ring.kv_ring_cap, 2048);
 //!
 //! let tracker = ExpertResidencyTracker::new(ExpertResidencyConfig {
 //!     num_layers: 1,
@@ -38,47 +27,91 @@
 //! assert_eq!(tracker.slot_of(0, 8).unwrap(), -1);
 //! ```
 
+use half::f16;
+use thiserror::Error;
+
 pub mod adaptive_k;
-pub mod dflash2_draft_policy;
-pub mod dflash2_ring_kv;
-pub mod dflash2_selector;
-pub mod dflash2_stochastic;
-pub mod error;
+pub mod dflash2;
 pub mod makespan;
-mod ngram_ring;
-pub mod ple;
-pub mod prompt_lookup;
 pub mod residency;
 
 pub use adaptive_k::{AdaptiveKConfig, AdaptiveKController, AdaptiveKMode, MedianRing};
-pub use dflash2_draft_policy::{
-    topk_softmax_prob, truncate_draft_by_confidence, ChainLookupIndex, CHAIN_DEFAULT_MIN_MATCH_LEN,
-    CHAIN_HIST_CAP,
-};
-pub use dflash2_ring_kv::{
-    DFlash2FactoredRope, DFlash2RingKvLayout, DFLASH2_DEFAULT_RING_CAP, DFLASH2_ROPE_BLOCK_MASK,
-    DFLASH2_ROPE_BLOCK_SHIFT, DFLASH2_ROPE_BLOCK_SIZE,
-};
-pub use dflash2_selector::{
-    DFlash2PathSelector, DFlash2SelectionResult, DFLASH2_SELECTOR_MAX_STEPS,
-    DFLASH2_SELECTOR_MAX_TOP_K,
-};
-pub use dflash2_stochastic::{
+pub use dflash2::{
     dflash2_step_concentration, dflash2_survival_cutoff, sample_dflash2_stochastic_draft,
-    topk_token_unary_prob, DraftDistribution, DraftStepSampler,
+    topk_softmax_prob, topk_token_unary_prob, truncate_draft_by_confidence, ChainLookupIndex,
+    DFlash2FactoredRope, DFlash2PathSelector, DFlash2RingKvLayout, DFlash2SelectionResult,
+    DraftStepSampler, PromptLookupIndex, CHAIN_DEFAULT_MIN_MATCH_LEN, CHAIN_HIST_CAP,
+    DFLASH2_SELECTOR_MAX_STEPS, DFLASH2_SELECTOR_MAX_TOP_K, PROMPT_LOOKUP_HIST_CAP,
 };
-pub use error::PolicyError;
 pub use makespan::{
     BranchReadyUs, CostCurve, DeviceTopologyProfile, ExpertStorage, ExpertWork,
     HeterogeneousMakespanPlanner, Placement, StageCalibration, TopologyMemory,
 };
-pub use ple::{
-    dequantize_ple_w4a16_row, pack_ple_w4a16_row, ple_grouped_rms_norm, PleCacheStats,
-    PleNgramConfig, PleNgramReader, PLE_CACHE_WAYS,
-};
-pub use prompt_lookup::{PromptLookupIndex, PROMPT_LOOKUP_HIST_CAP};
 pub use residency::{
-    compute_greedy_waterfill_caps, compute_l3_prefetch_experts, compute_mem_derived_floors,
-    compute_nonuniform_layer_caps, parse_sysfs_cache_size_bytes, ExpertResidencyConfig,
+    compute_greedy_waterfill_caps, compute_nonuniform_layer_caps, ExpertResidencyConfig,
     ExpertResidencyTracker, LayerResidencyStats, SwapDecision,
 };
+
+/// Errors returned by policy validation, DFlash2 selection, makespan planning,
+/// TinyLFU residency tracking, and PLE N-gram table loading.
+#[non_exhaustive]
+#[derive(Debug, Error)]
+pub enum PolicyError {
+    /// Invalid `--adaptive-k` mode string.
+    #[error("invalid adaptive-k mode (expected off|streak|calibrated): {0:?}")]
+    InvalidAdaptiveKMode(String),
+    /// Invalid configuration or input dimensions.
+    #[error("invalid configuration or argument: {0}")]
+    InvalidArgument(&'static str),
+    /// Index out of bounds for layer, head, or row.
+    #[error("index out of range: {0}")]
+    OutOfRange(&'static str),
+    /// Swap state machine conflict (`begin_swap`/`finish_swap`/`commit_swap`).
+    #[error("invalid residency state transition: {0}")]
+    InvalidState(&'static str),
+    /// PLE N-gram table is not attached or smaller than expected.
+    #[error("PLE N-gram table error: {0}")]
+    PleTable(&'static str),
+    /// Underlying filesystem I/O failure when loading a PLE N-gram table.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Dequantizes one symmetric W4A16 PLE row into `dst`.
+pub fn dequantize_ple_w4a16_row(
+    src: &[u8],
+    dst: &mut [f32],
+    row_dim: u32,
+    group_size: u32,
+) -> Result<(), PolicyError> {
+    if row_dim == 0
+        || !row_dim.is_multiple_of(2)
+        || group_size == 0
+        || !group_size.is_multiple_of(2)
+        || !row_dim.is_multiple_of(group_size)
+    {
+        return Err(PolicyError::InvalidArgument(
+            "dequantize_ple_w4a16_row: invalid row_dim or group_size",
+        ));
+    }
+    let (dim, gs) = (row_dim as usize, group_size as usize);
+    let num_groups = dim / gs;
+    if dst.len() < dim || src.len() < dim / 2 + num_groups * 2 {
+        return Err(PolicyError::InvalidArgument(
+            "dequantize_ple_w4a16_row: slice shorter than expected",
+        ));
+    }
+    let (nibble_src, scale_src) = src.split_at(dim / 2);
+    for g in 0..num_groups {
+        let s =
+            f16::from_bits(u16::from_le_bytes([scale_src[g * 2], scale_src[g * 2 + 1]])).to_f32();
+        let out = &mut dst[g * gs..(g + 1) * gs];
+        let byte_base = (g * gs) >> 1;
+        for i in (0..gs).step_by(2) {
+            let packed = nibble_src[byte_base + (i >> 1)];
+            out[i] = (i32::from(packed & 0x0f) - 8) as f32 * s;
+            out[i + 1] = (i32::from((packed >> 4) & 0x0f) - 8) as f32 * s;
+        }
+    }
+    Ok(())
+}

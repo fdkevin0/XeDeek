@@ -12,59 +12,17 @@ use xedeek_hf::{
     f32_slice_to_f16_bits, inspect_hf_dir, load_inkling_experts_layer, load_inkling_f32,
     load_inkling_linear, loader_has_nvfp4, pack_f32_linear, PackedLinear, SafetensorsLoader,
 };
-use xedeek_l0::{
-    ArenaAlloc, DeviceArena, KernelCatalog, KernelUnit, L0Context, L0Runtime, PinnedHostBuffer,
-};
+use xedeek_l0::{DeviceArena, KernelCatalog, KernelUnit, L0Context, L0Runtime, PinnedHostBuffer};
 
-use crate::causal_target::{with_upload_ring, DevSlice, ExpertQuant, MAX_VERIFY_M, ZERO_ALLOC};
+use crate::arena_upload::{run_two_pass, WeightPass};
+use crate::causal_target::{DevSlice, ExpertQuant, MAX_VERIFY_M};
 use crate::lm_head::WeightQuant;
-use crate::models::loader::{reserve_if, ArenaUploader, LinearAlloc};
 use crate::EngineError;
 
 use super::state::{
     alloc_visits, alloc_workspace, InklingLayerWeights, InklingLoadOptions, InklingRunner,
     INKLING_BATCH_M, INKLING_UNPADDED_VOCAB,
 };
-
-struct InklingLayerAllocs {
-    is_global: bool,
-    has_controllers: bool,
-    attn_norm: ArenaAlloc,
-    k_in_norm: ArenaAlloc,
-    v_in_norm: ArenaAlloc,
-    sconv_w_static: ArenaAlloc,
-    k_sconv_w: ArenaAlloc,
-    v_sconv_w: ArenaAlloc,
-    k_sconv_proj: ArenaAlloc,
-    v_sconv_proj: ArenaAlloc,
-    mlp_sconv_w: ArenaAlloc,
-    qkv: LinearAlloc,
-    qrgs_rows: usize,
-    wk: LinearAlloc,
-    wv: LinearAlloc,
-    q_clip_scale: ArenaAlloc,
-    rel_clip_scale: ArenaAlloc,
-    rel_bias: ArenaAlloc,
-    rel_buckets: i32,
-    d_rel_proj: i32,
-    o_proj: LinearAlloc,
-    mlp_norm: ArenaAlloc,
-    router_w: ArenaAlloc,
-    router_bias: ArenaAlloc,
-    experts_gu_quant: TensorDType,
-    experts_dn_quant: TensorDType,
-    experts_gu_w: ArenaAlloc,
-    experts_gu_s: ArenaAlloc,
-    experts_gu_gs: ArenaAlloc,
-    experts_dn_w: ArenaAlloc,
-    experts_dn_s: ArenaAlloc,
-    experts_dn_gs: ArenaAlloc,
-    attnres_q: ArenaAlloc,
-    mlp_query: ArenaAlloc,
-    ctrl_w_down: ArenaAlloc,
-    ctrl_w_up_forget: ArenaAlloc,
-    ctrl_w_up_gain: ArenaAlloc,
-}
 
 impl InklingRunner {
     /// Loads a real `Inkling-2-Mini` HuggingFace Safetensors directory (and optional `DSpark` MTP
@@ -167,160 +125,262 @@ impl InklingRunner {
         );
         let (loop_start, loop_end) = (cfg.loop_start_layer as usize, cfg.loop_end_layer as usize);
 
-        // Pass 1: metadata-only header shape & dtype probing to reserve exact DeviceArena sizes.
-        let mut weight_arena = DeviceArena::for_device(&ctx);
         let cp_q_key = format!("{llm_prefix}.middle_cycle_cross_pass_queries");
         let cp_kv_q_key = format!("{llm_prefix}.middle_cycle_cross_pass_kv_queries");
-        let a_embed_norm = weight_arena.reserve(hidden * 4)?;
-        let a_output_query = weight_arena.reserve(hidden * 4)?;
-        let a_cross_q = weight_arena.reserve(tensor_numel(&loader, &cp_q_key)? * 4)?;
-        let a_cross_kv_q = weight_arena.reserve(tensor_numel(&loader, &cp_kv_q_key)? * 4)?;
-        let a_final_norm = weight_arena.reserve(hidden * 4)?;
-        let a_lm = LinearAlloc::reserve(&mut weight_arena, lm_head_quant, active_vocab, hidden)?;
-
-        let mut layer_allocs = Vec::with_capacity(n_layers);
+        let cp_q_n = tensor_numel(&loader, &cp_q_key)?;
+        let cp_kv_q_n = tensor_numel(&loader, &cp_kv_q_key)?;
         let mut max_qrgs_rows = 0usize;
-        for l in 0..n_layers {
-            let p = format!("{llm_prefix}.layers.{l}");
-            let is_global = attnres_block_size > 0 && (l + 1).is_multiple_of(attnres_block_size);
-            let has_controllers = l >= loop_start && l < loop_end;
-            let qrgs_rows = tensor_rows(&loader, &format!("{p}.attn.wq_du.weight"))?
-                + tensor_rows(&loader, &format!("{p}.attn.wr_du.weight"))?
-                + tensor_rows(&loader, &format!("{p}.attn.gate_attn.weight"))?
-                + align_up(
-                    tensor_rows(&loader, &format!("{p}.attn.attn_sink_proj.weight"))?,
-                    W4A16G128Spec::TILE_N,
-                );
-            max_qrgs_rows = max_qrgs_rows.max(qrgs_rows);
-
-            let exp_base = format!("{p}.mlp.experts");
-            let exp_is_nvfp4 = loader.has(&format!("{exp_base}.w13_weight_scale_2"))
-                || (loader.has(&format!("{exp_base}.w13_weight_amax"))
-                    && loader.has(&format!("{exp_base}.w13_weight_outer_scale_denominator")))
-                || loader_has_nvfp4(&loader, &format!("{exp_base}.0.gate_proj"));
-            let exp_dtype = if exp_is_nvfp4 {
-                TensorDType::Nvfp4G16
-            } else {
-                TensorDType::W4A16G128
-            };
-            let eq = ExpertQuant::from_tensor_dtype(exp_dtype)?;
-
-            let (_, _, rel_info) = loader.tensor_info(&format!("{p}.attn.rel_logits_proj.proj"))?;
-            let (rel_r, rel_c) = (
-                rel_info.shape.first().copied().unwrap_or(0),
-                rel_info.shape.get(1).copied().unwrap_or(0),
-            );
-            let (rel_buckets, d_rel_proj) = if rel_r == cfg.num_attention_heads as usize {
-                (rel_c as i32, 0)
-            } else {
-                (rel_c as i32, rel_r as i32)
-            };
-
-            let (ctrl_w_down, ctrl_w_up_forget, ctrl_w_up_gain) = if has_controllers {
-                let (mut wd, mut wuf, mut wug) = (0, 0, 0);
-                for s in ["attn", "k", "v", "mlp"] {
-                    wd += tensor_numel(&loader, &format!("{p}.controllers.{s}.down_weight"))?;
-                    wuf += tensor_numel(&loader, &format!("{p}.controllers.{s}.forget_weight"))?;
-                    wug += tensor_numel(&loader, &format!("{p}.controllers.{s}.gain_weight"))?;
-                }
-                (
-                    weight_arena.reserve(wd * 2)?,
-                    weight_arena.reserve(wuf * 2)?,
-                    weight_arena.reserve(wug * 2)?,
-                )
-            } else {
-                (ZERO_ALLOC, ZERO_ALLOC, ZERO_ALLOC)
-            };
-
-            let attnres_q = if l > 0 {
-                let k = format!("{llm_prefix}.attn_res.attn_queries.{}", l - 1);
-                weight_arena.reserve(tensor_numel(&loader, &k)? * 4)?
-            } else {
-                ZERO_ALLOC
-            };
-            let mlp_query = weight_arena.reserve(
-                tensor_numel(&loader, &format!("{llm_prefix}.attn_res.mlp_queries.{l}"))? * 4,
-            )?;
-
-            layer_allocs.push(InklingLayerAllocs {
-                is_global,
-                has_controllers,
-                attn_norm: weight_arena.reserve(hidden * 4)?,
-                k_in_norm: reserve_if(&mut weight_arena, is_global, hidden * 4)?,
-                v_in_norm: reserve_if(&mut weight_arena, is_global, hidden * 4)?,
-                sconv_w_static: weight_arena.reserve(4 * hidden * 4)?,
-                k_sconv_w: weight_arena.reserve(4 * kv_dim * 4)?,
-                v_sconv_w: weight_arena.reserve(4 * kv_dim * 4)?,
-                k_sconv_proj: reserve_if(&mut weight_arena, is_global, 32 * hidden * 2)?,
-                v_sconv_proj: reserve_if(&mut weight_arena, is_global, 32 * hidden * 2)?,
-                mlp_sconv_w: weight_arena.reserve(4 * hidden * 4)?,
-                qkv: LinearAlloc::reserve(
-                    &mut weight_arena,
-                    WeightQuant::W4A16G128,
-                    qrgs_rows,
-                    hidden,
-                )?,
-                qrgs_rows,
-                wk: LinearAlloc::reserve_probed(
-                    &mut weight_arena,
-                    &loader,
-                    &format!("{p}.attn.wk_dv"),
-                    TensorDType::W4A16G128,
-                    kv_dim,
-                    hidden,
-                )?,
-                wv: LinearAlloc::reserve_probed(
-                    &mut weight_arena,
-                    &loader,
-                    &format!("{p}.attn.wv_dv"),
-                    TensorDType::W4A16G128,
-                    kv_dim,
-                    hidden,
-                )?,
-                q_clip_scale: weight_arena
-                    .reserve(tensor_numel(&loader, &format!("{p}.attn.q_l2_clip.scale"))? * 4)?,
-                rel_clip_scale: weight_arena
-                    .reserve(tensor_numel(&loader, &format!("{p}.attn.rel_l2_clip.scale"))? * 4)?,
-                rel_bias: weight_arena.reserve(rel_r * rel_c * 2)?,
-                rel_buckets,
-                d_rel_proj,
-                o_proj: LinearAlloc::reserve_probed(
-                    &mut weight_arena,
-                    &loader,
-                    &format!("{p}.attn.wo_ud"),
-                    TensorDType::W4A16G128,
-                    hidden,
-                    cfg.q_dim() as usize,
-                )?,
-                mlp_norm: weight_arena.reserve(hidden * 4)?,
-                router_w: weight_arena.reserve(num_experts * hidden * 2)?,
-                router_bias: weight_arena.reserve(num_experts * 4)?,
-                experts_gu_quant: exp_dtype,
-                experts_dn_quant: exp_dtype,
-                experts_gu_w: weight_arena
-                    .reserve(num_experts * eq.qweight_u32_count(2 * moe_inter, hidden) * 4)?,
-                experts_gu_s: weight_arena
-                    .reserve(num_experts * eq.scale_bytes(2 * moe_inter, hidden))?,
-                experts_gu_gs: reserve_if(&mut weight_arena, exp_is_nvfp4, num_experts * 2 * 4)?,
-                experts_dn_w: weight_arena
-                    .reserve(num_experts * eq.qweight_u32_count(hidden, moe_inter) * 4)?,
-                experts_dn_s: weight_arena
-                    .reserve(num_experts * eq.scale_bytes(hidden, moe_inter))?,
-                experts_dn_gs: reserve_if(&mut weight_arena, exp_is_nvfp4, num_experts * 4)?,
-                attnres_q,
-                mlp_query,
-                ctrl_w_down,
-                ctrl_w_up_forget,
-                ctrl_w_up_gain,
-            });
-        }
-
-        weight_arena.materialize(&ctx)?;
-        let weight_vram_bytes = weight_arena.total_allocated_bytes() as u64;
         let list = runtime.compute()?;
 
-        // Pass 2: stream global weights and per-layer weights into VRAM via staging ring.
-        let mut layers = Vec::with_capacity(n_layers);
+        // Declarative two-pass reserve + stream upload into `weight_arena`.
+        let tp = run_two_pass(
+            &ctx,
+            list,
+            DeviceArena::for_device(&ctx),
+            Some(&loader),
+            (0, 0),
+            |p| {
+                let d_embed_norm = p.f32(&format!("{llm_prefix}.embed_norm.weight"), hidden)?;
+                let d_output_query =
+                    p.f32(&format!("{llm_prefix}.attn_res.output_query"), hidden)?;
+                let d_cross_pass_q = p.f32(&cp_q_key, cp_q_n)?;
+                let d_cross_pass_kv_q = p.f32(&cp_kv_q_key, cp_kv_q_n)?;
+                let d_final_norm = p.f32(&format!("{llm_prefix}.norm.weight"), hidden)?;
+                let lm_head = p.custom_packed(lm_head_quant, active_vocab, hidden, || {
+                    load_inkling_lm_head(&loader, &lm_key, lm_prefix, lm_is_nvfp4, active_vocab)
+                })?;
+
+                let mut layers = Vec::with_capacity(n_layers);
+                for l in 0..n_layers {
+                    let lp = format!("{llm_prefix}.layers.{l}");
+                    let is_global =
+                        attnres_block_size > 0 && (l + 1).is_multiple_of(attnres_block_size);
+                    let has_controllers = l >= loop_start && l < loop_end;
+                    let qrgs_rows = tensor_rows(&loader, &format!("{lp}.attn.wq_du.weight"))?
+                        + tensor_rows(&loader, &format!("{lp}.attn.wr_du.weight"))?
+                        + tensor_rows(&loader, &format!("{lp}.attn.gate_attn.weight"))?
+                        + align_up(
+                            tensor_rows(&loader, &format!("{lp}.attn.attn_sink_proj.weight"))?,
+                            W4A16G128Spec::TILE_N,
+                        );
+                    max_qrgs_rows = max_qrgs_rows.max(qrgs_rows);
+
+                    let exp_base = format!("{lp}.mlp.experts");
+                    let exp_is_nvfp4 = loader.has(&format!("{exp_base}.w13_weight_scale_2"))
+                        || (loader.has(&format!("{exp_base}.w13_weight_amax"))
+                            && loader
+                                .has(&format!("{exp_base}.w13_weight_outer_scale_denominator")))
+                        || loader_has_nvfp4(&loader, &format!("{exp_base}.0.gate_proj"));
+                    let exp_dtype = if exp_is_nvfp4 {
+                        TensorDType::Nvfp4G16
+                    } else {
+                        TensorDType::W4A16G128
+                    };
+                    let eq = ExpertQuant::from_tensor_dtype(exp_dtype)?;
+
+                    let (_, _, rel_info) =
+                        loader.tensor_info(&format!("{lp}.attn.rel_logits_proj.proj"))?;
+                    let (rel_r, rel_c) = (
+                        rel_info.shape.first().copied().unwrap_or(0),
+                        rel_info.shape.get(1).copied().unwrap_or(0),
+                    );
+                    let (rel_buckets, d_rel_proj) = if rel_r == cfg.num_attention_heads as usize {
+                        (rel_c as i32, 0)
+                    } else {
+                        (rel_c as i32, rel_r as i32)
+                    };
+
+                    let (attn_norm, k_in_norm, v_in_norm) = if is_global {
+                        (
+                            p.f32(&format!("{lp}.q_input_norm.weight"), hidden)?,
+                            p.f32(&format!("{lp}.k_input_norm.weight"), hidden)?,
+                            p.f32(&format!("{lp}.v_input_norm.weight"), hidden)?,
+                        )
+                    } else {
+                        (
+                            p.f32(&format!("{lp}.attn_norm.weight"), hidden)?,
+                            DevSlice::null(),
+                            DevSlice::null(),
+                        )
+                    };
+                    let qkv = p.custom_packed(WeightQuant::W4A16G128, qrgs_rows, hidden, || {
+                        load_fused_qrgs(&loader, &lp, qrgs_rows)
+                    })?;
+                    let wk_k = format!("{lp}.attn.wk_dv");
+                    let wk = p.custom_packed_probed(
+                        &wk_k,
+                        TensorDType::W4A16G128,
+                        kv_dim,
+                        hidden,
+                        || Ok(load_inkling_linear(&loader, &wk_k, TensorDType::W4A16G128)?),
+                    )?;
+                    let wv_k = format!("{lp}.attn.wv_dv");
+                    let wv = p.custom_packed_probed(
+                        &wv_k,
+                        TensorDType::W4A16G128,
+                        kv_dim,
+                        hidden,
+                        || Ok(load_inkling_linear(&loader, &wv_k, TensorDType::W4A16G128)?),
+                    )?;
+                    let q_clip_k = format!("{lp}.attn.q_l2_clip.scale");
+                    let q_clip_scale = p.f32(&q_clip_k, tensor_numel(&loader, &q_clip_k)?)?;
+                    let rel_clip_k = format!("{lp}.attn.rel_l2_clip.scale");
+                    let rel_clip_scale = p.f32(&rel_clip_k, tensor_numel(&loader, &rel_clip_k)?)?;
+                    let rel_bias =
+                        p.f16(&format!("{lp}.attn.rel_logits_proj.proj"), rel_r * rel_c)?;
+
+                    let (k_sconv_w, v_sconv_w, k_sconv_proj, v_sconv_proj) = if is_global {
+                        (
+                            p.f32(&format!("{lp}.attn.k_sconv.static_w"), 4 * kv_dim)?,
+                            p.f32(&format!("{lp}.attn.v_sconv.static_w"), 4 * kv_dim)?,
+                            p.f16(&format!("{lp}.attn.k_sconv.weight_proj"), 32 * hidden)?,
+                            p.f16(&format!("{lp}.attn.v_sconv.weight_proj"), 32 * hidden)?,
+                        )
+                    } else {
+                        (
+                            p.custom_f32s(4 * kv_dim, || {
+                                Ok(flip_transpose_sconv4(
+                                    &loader.load_f32(&format!("{lp}.attn.k_sconv.weight"))?.1,
+                                    kv_dim,
+                                ))
+                            })?,
+                            p.custom_f32s(4 * kv_dim, || {
+                                Ok(flip_transpose_sconv4(
+                                    &loader.load_f32(&format!("{lp}.attn.v_sconv.weight"))?.1,
+                                    kv_dim,
+                                ))
+                            })?,
+                            DevSlice::null(),
+                            DevSlice::null(),
+                        )
+                    };
+                    let sconv_w_static = p.custom_f32s(4 * hidden, || {
+                        Ok(flip_transpose_sconv4(
+                            &loader.load_f32(&format!("{lp}.attn_sconv.weight"))?.1,
+                            hidden,
+                        ))
+                    })?;
+                    let mlp_sconv_w = p.custom_f32s(4 * hidden, || {
+                        Ok(flip_transpose_sconv4(
+                            &loader.load_f32(&format!("{lp}.mlp_sconv.weight"))?.1,
+                            hidden,
+                        ))
+                    })?;
+                    let o_k = format!("{lp}.attn.wo_ud");
+                    let o_proj = p.custom_packed_probed(
+                        &o_k,
+                        TensorDType::W4A16G128,
+                        hidden,
+                        cfg.q_dim() as usize,
+                        || Ok(load_inkling_linear(&loader, &o_k, TensorDType::W4A16G128)?),
+                    )?;
+                    let mlp_norm = p.f32(&format!("{lp}.mlp_norm.weight"), hidden)?;
+                    let router_w = p.f16(&format!("{lp}.mlp.gate.weight"), num_experts * hidden)?;
+                    let router_bias = p.f32(&format!("{lp}.mlp.gate.bias"), num_experts)?;
+
+                    let a_gu_w = p.step_alloc(
+                        num_experts * eq.qweight_u32_count(2 * moe_inter, hidden) * 4,
+                    )?;
+                    let a_gu_s =
+                        p.step_alloc(num_experts * eq.scale_bytes(2 * moe_inter, hidden))?;
+                    let a_gu_gs = p.step_alloc(if exp_is_nvfp4 { num_experts * 8 } else { 0 })?;
+                    let a_dn_w =
+                        p.step_alloc(num_experts * eq.qweight_u32_count(hidden, moe_inter) * 4)?;
+                    let a_dn_s = p.step_alloc(num_experts * eq.scale_bytes(hidden, moe_inter))?;
+                    let a_dn_gs = p.step_alloc(if exp_is_nvfp4 { num_experts * 4 } else { 0 })?;
+                    let (
+                        experts_gate_up_w,
+                        experts_gate_up_s,
+                        experts_gu_gs,
+                        experts_down_w,
+                        experts_down_s,
+                        experts_dn_gs,
+                    ) = if p.is_upload() {
+                        let (gu_bank, dn_bank) = load_inkling_experts_layer(
+                            &loader,
+                            &manifest.layer_prefix,
+                            l,
+                            num_experts,
+                            moe_inter,
+                            hidden,
+                        )?;
+                        (
+                            p.upload_alloc(a_gu_w, gu_bank.qweight_bytes())?,
+                            p.upload_alloc(a_gu_s, gu_bank.scale_bytes())?,
+                            p.upload_alloc(a_gu_gs, cast_slice(gu_bank.global_scales()))?,
+                            p.upload_alloc(a_dn_w, dn_bank.qweight_bytes())?,
+                            p.upload_alloc(a_dn_s, dn_bank.scale_bytes())?,
+                            p.upload_alloc(a_dn_gs, cast_slice(dn_bank.global_scales()))?,
+                        )
+                    } else {
+                        Default::default()
+                    };
+
+                    let attnres_q = if l > 0 {
+                        let k = format!("{llm_prefix}.attn_res.attn_queries.{}", l - 1);
+                        p.f32(&k, tensor_numel(&loader, &k)?)?
+                    } else {
+                        DevSlice::null()
+                    };
+                    let mq_k = format!("{llm_prefix}.attn_res.mlp_queries.{l}");
+                    let mlp_query = p.f32(&mq_k, tensor_numel(&loader, &mq_k)?)?;
+
+                    let (ctrl_w_down, ctrl_w_up_forget, ctrl_w_up_gain) = if has_controllers {
+                        load_controllers_pass(p, &loader, &lp)?
+                    } else {
+                        (DevSlice::null(), DevSlice::null(), DevSlice::null())
+                    };
+
+                    layers.push(InklingLayerWeights {
+                        attn_norm,
+                        k_in_norm,
+                        v_in_norm,
+                        sconv_w_static,
+                        k_sconv_w,
+                        v_sconv_w,
+                        k_sconv_proj,
+                        v_sconv_proj,
+                        mlp_sconv_w,
+                        qkv,
+                        wk,
+                        wv,
+                        q_clip_scale,
+                        rel_clip_scale,
+                        rel_bias,
+                        rel_buckets,
+                        d_rel_proj,
+                        o_proj,
+                        mlp_norm,
+                        router_w,
+                        router_bias,
+                        experts_gu_quant: exp_dtype,
+                        experts_dn_quant: exp_dtype,
+                        experts_gate_up_w,
+                        experts_gate_up_s,
+                        experts_gu_gs,
+                        experts_down_w,
+                        experts_down_s,
+                        experts_dn_gs,
+                        attnres_q,
+                        mlp_query,
+                        ctrl_w_down,
+                        ctrl_w_up_forget,
+                        ctrl_w_up_gain,
+                    });
+                }
+                Ok((
+                    d_embed_norm,
+                    d_output_query,
+                    d_cross_pass_q,
+                    d_cross_pass_kv_q,
+                    d_final_norm,
+                    lm_head,
+                    layers,
+                ))
+            },
+        )?;
+        let weight_arena = tp.arena;
+        let weight_vram_bytes = weight_arena.total_allocated_bytes() as u64;
         let (
             d_embed_norm,
             d_output_query,
@@ -328,185 +388,8 @@ impl InklingRunner {
             d_cross_pass_kv_q,
             d_final_norm,
             lm_head,
-        ) = with_upload_ring(&ctx, list, |ring, list| {
-            let mut up = ArenaUploader::new(&mut weight_arena, list, ring, &loader, (0, 0));
-            let d_embed_norm = up.f32(&format!("{llm_prefix}.embed_norm.weight"), a_embed_norm)?;
-            let d_output_query = up.f32(
-                &format!("{llm_prefix}.attn_res.output_query"),
-                a_output_query,
-            )?;
-            let d_cross_pass_q = up.f32(&cp_q_key, a_cross_q)?;
-            let d_cross_pass_kv_q = up.f32(&cp_kv_q_key, a_cross_kv_q)?;
-            let d_final_norm = up.f32(&format!("{llm_prefix}.norm.weight"), a_final_norm)?;
-            let lm_packed =
-                load_inkling_lm_head(&loader, &lm_key, lm_prefix, lm_is_nvfp4, active_vocab)?;
-            let lm_head = up.packed(a_lm, &lm_packed)?;
-            drop(lm_packed);
-
-            for (l, a) in layer_allocs.iter().enumerate() {
-                let p = format!("{llm_prefix}.layers.{l}");
-                let (attn_norm, k_in_norm, v_in_norm) = if a.is_global {
-                    (
-                        up.f32(&format!("{p}.q_input_norm.weight"), a.attn_norm)?,
-                        up.f32(&format!("{p}.k_input_norm.weight"), a.k_in_norm)?,
-                        up.f32(&format!("{p}.v_input_norm.weight"), a.v_in_norm)?,
-                    )
-                } else {
-                    (
-                        up.f32(&format!("{p}.attn_norm.weight"), a.attn_norm)?,
-                        DevSlice::null(),
-                        DevSlice::null(),
-                    )
-                };
-
-                let qrgs_p = load_fused_qrgs(&loader, &p, a.qrgs_rows)?;
-                let qkv = up.packed(a.qkv, &qrgs_p)?;
-                drop(qrgs_p);
-                let wk = up.packed(
-                    a.wk,
-                    &load_inkling_linear(
-                        &loader,
-                        &format!("{p}.attn.wk_dv"),
-                        TensorDType::W4A16G128,
-                    )?,
-                )?;
-                let wv = up.packed(
-                    a.wv,
-                    &load_inkling_linear(
-                        &loader,
-                        &format!("{p}.attn.wv_dv"),
-                        TensorDType::W4A16G128,
-                    )?,
-                )?;
-                let q_clip_scale = up.f32(&format!("{p}.attn.q_l2_clip.scale"), a.q_clip_scale)?;
-                let rel_clip_scale =
-                    up.f32(&format!("{p}.attn.rel_l2_clip.scale"), a.rel_clip_scale)?;
-                let rel_bias = up.f16(&format!("{p}.attn.rel_logits_proj.proj"), a.rel_bias)?;
-
-                let (k_sconv_w, v_sconv_w, k_sconv_proj, v_sconv_proj) = if a.is_global {
-                    (
-                        up.f32(&format!("{p}.attn.k_sconv.static_w"), a.k_sconv_w)?,
-                        up.f32(&format!("{p}.attn.v_sconv.static_w"), a.v_sconv_w)?,
-                        up.f16(&format!("{p}.attn.k_sconv.weight_proj"), a.k_sconv_proj)?,
-                        up.f16(&format!("{p}.attn.v_sconv.weight_proj"), a.v_sconv_proj)?,
-                    )
-                } else {
-                    let k_sw = flip_transpose_sconv4(
-                        &loader.load_f32(&format!("{p}.attn.k_sconv.weight"))?.1,
-                        kv_dim,
-                    );
-                    let v_sw = flip_transpose_sconv4(
-                        &loader.load_f32(&format!("{p}.attn.v_sconv.weight"))?.1,
-                        kv_dim,
-                    );
-                    (
-                        up.bytes(a.k_sconv_w, cast_slice(&k_sw))?,
-                        up.bytes(a.v_sconv_w, cast_slice(&v_sw))?,
-                        DevSlice::null(),
-                        DevSlice::null(),
-                    )
-                };
-                let a_sw = flip_transpose_sconv4(
-                    &loader.load_f32(&format!("{p}.attn_sconv.weight"))?.1,
-                    hidden,
-                );
-                let sconv_w_static = up.bytes(a.sconv_w_static, cast_slice(&a_sw))?;
-                let m_sw = flip_transpose_sconv4(
-                    &loader.load_f32(&format!("{p}.mlp_sconv.weight"))?.1,
-                    hidden,
-                );
-                let mlp_sconv_w = up.bytes(a.mlp_sconv_w, cast_slice(&m_sw))?;
-                let o_proj = up.packed(
-                    a.o_proj,
-                    &load_inkling_linear(
-                        &loader,
-                        &format!("{p}.attn.wo_ud"),
-                        TensorDType::W4A16G128,
-                    )?,
-                )?;
-                let mlp_norm = up.f32(&format!("{p}.mlp_norm.weight"), a.mlp_norm)?;
-                let router_w = up.f16(&format!("{p}.mlp.gate.weight"), a.router_w)?;
-                let router_bias = up.f32(&format!("{p}.mlp.gate.bias"), a.router_bias)?;
-
-                let (gu_bank, dn_bank) = load_inkling_experts_layer(
-                    &loader,
-                    &manifest.layer_prefix,
-                    l,
-                    num_experts,
-                    moe_inter,
-                    hidden,
-                )?;
-                let experts_gate_up_w = up.bytes(a.experts_gu_w, gu_bank.qweight_bytes())?;
-                let experts_gate_up_s = up.bytes(a.experts_gu_s, gu_bank.scale_bytes())?;
-                let experts_gu_gs =
-                    up.bytes(a.experts_gu_gs, cast_slice(gu_bank.global_scales()))?;
-                let experts_down_w = up.bytes(a.experts_dn_w, dn_bank.qweight_bytes())?;
-                let experts_down_s = up.bytes(a.experts_dn_s, dn_bank.scale_bytes())?;
-                let experts_dn_gs =
-                    up.bytes(a.experts_dn_gs, cast_slice(dn_bank.global_scales()))?;
-                drop((gu_bank, dn_bank));
-
-                let attnres_q = up.f32(
-                    &format!("{llm_prefix}.attn_res.attn_queries.{}", l.saturating_sub(1)),
-                    a.attnres_q,
-                )?;
-                let mlp_query = up.f32(
-                    &format!("{llm_prefix}.attn_res.mlp_queries.{l}"),
-                    a.mlp_query,
-                )?;
-
-                let (ctrl_w_down, ctrl_w_up_forget, ctrl_w_up_gain) = if a.has_controllers {
-                    upload_controllers(&mut up, &loader, &p, a)?
-                } else {
-                    (DevSlice::null(), DevSlice::null(), DevSlice::null())
-                };
-
-                layers.push(InklingLayerWeights {
-                    attn_norm,
-                    k_in_norm,
-                    v_in_norm,
-                    sconv_w_static,
-                    k_sconv_w,
-                    v_sconv_w,
-                    k_sconv_proj,
-                    v_sconv_proj,
-                    mlp_sconv_w,
-                    qkv,
-                    wk,
-                    wv,
-                    q_clip_scale,
-                    rel_clip_scale,
-                    rel_bias,
-                    rel_buckets: a.rel_buckets,
-                    d_rel_proj: a.d_rel_proj,
-                    o_proj,
-                    mlp_norm,
-                    router_w,
-                    router_bias,
-                    experts_gu_quant: a.experts_gu_quant,
-                    experts_dn_quant: a.experts_dn_quant,
-                    experts_gate_up_w,
-                    experts_gate_up_s,
-                    experts_gu_gs,
-                    experts_down_w,
-                    experts_down_s,
-                    experts_dn_gs,
-                    attnres_q,
-                    mlp_query,
-                    ctrl_w_down,
-                    ctrl_w_up_forget,
-                    ctrl_w_up_gain,
-                });
-            }
-            Ok((
-                d_embed_norm,
-                d_output_query,
-                d_cross_pass_q,
-                d_cross_pass_kv_q,
-                d_final_norm,
-                lm_head,
-            ))
-        })?;
+            layers,
+        ) = tp.value;
 
         let (kv_arena, visits, kv_vram_bytes, num_local_visits) =
             alloc_visits(&ctx, &cfg, max_ctx)?;
@@ -579,23 +462,36 @@ impl InklingRunner {
     }
 }
 
-fn upload_controllers(
-    up: &mut ArenaUploader<'_>,
+fn load_controllers_pass(
+    p: &mut WeightPass<'_>,
     loader: &SafetensorsLoader,
-    p: &str,
-    a: &InklingLayerAllocs,
+    lp: &str,
 ) -> Result<(DevSlice, DevSlice, DevSlice), EngineError> {
+    let (mut wd, mut wuf, mut wug) = (0, 0, 0);
+    for s in ["attn", "k", "v", "mlp"] {
+        wd += tensor_numel(loader, &format!("{lp}.controllers.{s}.down_weight"))?;
+        wuf += tensor_numel(loader, &format!("{lp}.controllers.{s}.forget_weight"))?;
+        wug += tensor_numel(loader, &format!("{lp}.controllers.{s}.gain_weight"))?;
+    }
+    let (a_wd, a_wuf, a_wug) = (
+        p.step_alloc(wd * 2)?,
+        p.step_alloc(wuf * 2)?,
+        p.step_alloc(wug * 2)?,
+    );
+    if !p.is_upload() {
+        return Ok((DevSlice::null(), DevSlice::null(), DevSlice::null()));
+    }
     let (mut c_wd, mut c_wuf, mut c_wug) = (Vec::new(), Vec::new(), Vec::new());
     for s in ["attn", "k", "v", "mlp"] {
-        let (_, v) = loader.load_f32(&format!("{p}.controllers.{s}.down_weight"))?;
+        let (_, v) = loader.load_f32(&format!("{lp}.controllers.{s}.down_weight"))?;
         c_wd.extend(v.into_iter().map(|x| f16::from_f32(x).to_bits()));
-        let (fsh, fv) = loader.load_f32(&format!("{p}.controllers.{s}.forget_weight"))?;
+        let (fsh, fv) = loader.load_f32(&format!("{lp}.controllers.{s}.forget_weight"))?;
         c_wuf.extend(
             transpose_2d(&fv, fsh[0], fsh[1])
                 .into_iter()
                 .map(|x| f16::from_f32(x).to_bits()),
         );
-        let (gsh, gv) = loader.load_f32(&format!("{p}.controllers.{s}.gain_weight"))?;
+        let (gsh, gv) = loader.load_f32(&format!("{lp}.controllers.{s}.gain_weight"))?;
         c_wug.extend(
             transpose_2d(&gv, gsh[0], gsh[1])
                 .into_iter()
@@ -603,9 +499,9 @@ fn upload_controllers(
         );
     }
     Ok((
-        up.bytes(a.ctrl_w_down, cast_slice(&c_wd))?,
-        up.bytes(a.ctrl_w_up_forget, cast_slice(&c_wuf))?,
-        up.bytes(a.ctrl_w_up_gain, cast_slice(&c_wug))?,
+        p.upload_alloc(a_wd, cast_slice(&c_wd))?,
+        p.upload_alloc(a_wuf, cast_slice(&c_wuf))?,
+        p.upload_alloc(a_wug, cast_slice(&c_wug))?,
     ))
 }
 

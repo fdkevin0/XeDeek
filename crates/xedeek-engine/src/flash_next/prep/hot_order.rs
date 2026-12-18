@@ -3,6 +3,8 @@
 use std::fs;
 use std::path::Path;
 
+use half::f16;
+
 use crate::policy::ExpertResidencyTracker;
 use crate::EngineError;
 
@@ -151,6 +153,45 @@ pub(crate) fn resolve_persisted_layer_order(
             .then(|| ord.to_vec());
     }
     Some(ord.to_vec())
+}
+
+/// Seeds `residency` hot order for `layer` from persisted `XDHOT01`/`XDHOT02` data, or falls back
+/// to descending router bias / router weight L2 norm.
+pub(crate) fn seed_layer_hot_order(
+    residency: &mut ExpertResidencyTracker,
+    layer: usize,
+    num_experts: usize,
+    hidden: usize,
+    rw_f16_bytes: &[u8],
+    rb_f32: Option<&[f32]>,
+    persisted: Option<&PersistedHotOrder>,
+) -> Result<(), EngineError> {
+    if let Some(order) = resolve_persisted_layer_order(layer, num_experts, persisted) {
+        residency.init_hot_order(layer as u32, &order)?;
+        return Ok(());
+    }
+    let scores: Vec<f32> = if let Some(rb) = rb_f32.filter(|b| b.len() >= num_experts) {
+        rb[..num_experts].to_vec()
+    } else {
+        (0..num_experts)
+            .map(|e| {
+                let row = &rw_f16_bytes[e * hidden * 2..(e + 1) * hidden * 2];
+                row.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| f16::from_bits(u16::from_le_bytes(*c)).to_f32().powi(2))
+                    .sum()
+            })
+            .collect()
+    };
+    let mut order: Vec<u32> = (0..num_experts as u32).collect();
+    order.sort_by(|&a, &b| {
+        scores[b as usize]
+            .total_cmp(&scores[a as usize])
+            .then(a.cmp(&b))
+    });
+    residency.init_heuristic_hot_order(layer as u32, &order)?;
+    Ok(())
 }
 
 #[cfg(test)]

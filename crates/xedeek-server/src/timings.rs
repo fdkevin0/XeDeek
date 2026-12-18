@@ -3,17 +3,26 @@
 use std::time::Instant;
 
 use serde_json::{json, Map, Value};
-use xedeek_runtime::telemetry::{
-    cache_tier_name, compute_submit_gap_ms, round_metric, timestamp_iso8601_utc,
-    CompletedRequestRecord,
-};
+use xedeek_runtime::telemetry::{cache_tier_name, compute_submit_gap_ms, round_metric};
 
-use crate::engine_trait::GenMetrics;
+use crate::engine_trait::{GenMetrics, TokenLogprob};
 
 /// Returns `true` if `token_id` matches either `eos_id` or any entry in `stop_token_ids`.
 #[must_use]
 pub fn is_eos_token_id(token_id: i32, eos_id: i32, stop_token_ids: &[i32]) -> bool {
     (eos_id >= 0 && token_id == eos_id) || stop_token_ids.contains(&token_id)
+}
+
+/// Filters out EOS/stop token entries from a batch of [`TokenLogprob`]s.
+pub(crate) fn filter_non_eos_logprobs(
+    logprobs: Vec<TokenLogprob>,
+    eos_id: i32,
+    stop_token_ids: &[i32],
+) -> Vec<TokenLogprob> {
+    logprobs
+        .into_iter()
+        .filter(|lp| !is_eos_token_id(lp.token_id as i32, eos_id, stop_token_ids))
+        .collect()
 }
 
 /// Computes OpenAI `finish_reason` from generated tokens and EOS ID.
@@ -40,10 +49,7 @@ pub fn compute_finish_reason_with_stops(
 }
 
 /// Computes user-perceived time to first token in milliseconds (`t_first - t_arrival`),
-/// including tokenization, ViT encoding, and queue wait.
-///
-/// Falls back to `queue_wait_ms + prefill_ms` when the stream ends without emitting a token
-/// batch yet compute prefill ran.
+/// falling back to `queue_wait_ms + prefill_ms` when no batch arrived yet prefill ran.
 #[must_use]
 pub(crate) fn compute_ttft_ms(
     t_arrival: Instant,
@@ -85,7 +91,7 @@ pub fn make_usage_json(
     })
 }
 
-fn effective_submit_gap_ms(decode_ms: f64, m: &GenMetrics) -> f64 {
+pub(crate) fn effective_submit_gap_ms(decode_ms: f64, m: &GenMetrics) -> f64 {
     if m.submit_gap_ms.is_finite() && m.submit_gap_ms > 0.0 {
         m.submit_gap_ms
     } else {
@@ -110,7 +116,7 @@ pub fn make_timings_json(
     m: &GenMetrics,
 ) -> Value {
     let mut j = Map::new();
-    for (key, val, dp) in [
+    for (k, v, dp) in [
         ("wall_seconds", wall_s, 4),
         ("queue_wait_ms", queue_wait_ms, 2),
         ("ttft_ms", ttft_ms, 2),
@@ -120,12 +126,12 @@ pub fn make_timings_json(
         ("decode_tok_s", m.tok_s, 2),
         ("accept_rate", m.accept_rate, 4),
     ] {
-        j.insert(key.into(), json!(round_metric(val, dp)));
+        j.insert(k.into(), json!(round_metric(v, dp)));
     }
     j.insert("cached_tokens".into(), json!(m.cached_tokens));
 
     let gap = effective_submit_gap_ms(m.decode_ms, m);
-    for (key, val, dp) in [
+    for (k, v, dp) in [
         ("avg_k", m.avg_k, 2),
         ("tokens_per_step", m.tokens_per_step, 2),
         ("ms_per_step", m.ms_per_step, 2),
@@ -140,18 +146,18 @@ pub fn make_timings_json(
         ("adaptive_k_rls_slope_ms", m.adaptive_k_rls_slope_ms, 3),
         ("mean_active_experts", m.mean_active_experts, 2),
     ] {
-        if val > 0.0 {
-            j.insert(key.into(), json!(round_metric(val, dp)));
+        if v > 0.0 {
+            j.insert(k.into(), json!(round_metric(v, dp)));
         }
     }
-    for (key, val) in [
+    for (k, v) in [
         ("vram_hit_rate", m.vram_hit_rate),
         ("decode_vram_hit_rate", m.decode_vram_hit_rate),
         ("prefill_vram_hit_rate", m.prefill_vram_hit_rate),
         ("l3_prefetch_recall", m.l3_prefetch_recall),
     ] {
-        if val >= 0.0 {
-            j.insert(key.into(), json!(round_metric(val, 4)));
+        if v >= 0.0 {
+            j.insert(k.into(), json!(round_metric(v, 4)));
         }
     }
     let tier = cache_tier_name(m.cache_tier);
@@ -179,83 +185,4 @@ pub fn make_timings_json(
     }
     j.insert("hw".into(), m.hw.to_json_value(m.generated.len()));
     Value::Object(j)
-}
-
-/// Borrowed request-level metadata passed alongside [`GenMetrics`] to [`make_completed_record`].
-#[derive(Debug, Clone, Copy)]
-pub struct CompletedRecordInput<'a> {
-    /// Client IP address (empty string normalizes to `"-"`).
-    pub client_ip: &'a str,
-    /// Whether the request used SSE streaming.
-    pub stream: bool,
-    /// Number of prompt tokens evaluated.
-    pub prompt_tokens: usize,
-    /// Time spent waiting in the admission queue in milliseconds.
-    pub queue_wait_ms: f64,
-    /// Time to first token in milliseconds.
-    pub ttft_ms: f64,
-    /// Decode phase duration in milliseconds.
-    pub decode_ms: f64,
-    /// Time per output token in milliseconds.
-    pub tpot_ms: f64,
-    /// Sampling temperature used for the request.
-    pub temperature: f32,
-    /// OpenAI finish reason (`"stop"`, `"length"`, `"tool_calls"`, etc.).
-    pub finish_reason: &'a str,
-    /// Total request wall-clock duration in seconds.
-    pub wall_s: f64,
-}
-
-/// Builds a [`CompletedRequestRecord`] for [`xedeek_runtime::telemetry::ServerMetrics::end_request_with_id`].
-#[must_use]
-pub fn make_completed_record(
-    input: &CompletedRecordInput<'_>,
-    m: &GenMetrics,
-) -> CompletedRequestRecord {
-    CompletedRequestRecord {
-        timestamp: timestamp_iso8601_utc(),
-        client: if input.client_ip.is_empty() {
-            "-".into()
-        } else {
-            input.client_ip.to_owned()
-        },
-        stream: input.stream,
-        prompt_tokens: input.prompt_tokens,
-        cached_tokens: m.cached_tokens,
-        gen_tokens: m.generated.len(),
-        ttft_ms: input.ttft_ms,
-        decode_tok_s: m.tok_s,
-        accept_rate: m.accept_rate,
-        vram_hit_rate: m.vram_hit_rate,
-        temperature: input.temperature,
-        finish_reason: input.finish_reason.to_owned(),
-        wall_s: input.wall_s,
-        queue_wait_ms: input.queue_wait_ms,
-        prefill_ms: m.prefill_ms,
-        decode_ms: input.decode_ms,
-        tpot_ms: input.tpot_ms,
-        spec_proposed_tokens: m.spec_proposed_tokens,
-        spec_accepted_tokens: m.spec_accepted_tokens,
-        spec_verify_rounds: m.verify_rounds as u64,
-        prefill_promotions: m.prefill_promotions,
-        decode_promotions: m.decode_promotions,
-        avg_k: m.avg_k,
-        tokens_per_step: m.tokens_per_step,
-        ms_per_step: m.ms_per_step,
-        decode_vram_hit_rate: m.decode_vram_hit_rate,
-        prefill_vram_hit_rate: m.prefill_vram_hit_rate,
-        cache_tier: m.cache_tier,
-        prefix_restore_ms: m.prefix_restore_ms,
-        route_wait_ms: m.route_wait_ms,
-        cpu_cold_ms: m.cpu_cold_ms,
-        host_ram_gb_s: m.host_ram_gb_s,
-        draft_ms: m.draft_ms,
-        lm_head_ms: m.lm_head_ms,
-        commit_ms: m.commit_ms,
-        submit_gap_ms: effective_submit_gap_ms(input.decode_ms, m),
-        adaptive_k_rls_slope_ms: m.adaptive_k_rls_slope_ms,
-        l3_prefetch_recall: m.l3_prefetch_recall,
-        k_hist: m.k_hist,
-        hw: m.hw,
-    }
 }

@@ -6,16 +6,14 @@ use std::path::Path;
 use bytemuck::cast_slice;
 use xedeek_core::{DFlash2Config, ModelConfig, TensorDType, EAGLE3_MAX_AUX_LAYERS};
 use xedeek_hf::{
-    f32_slice_to_f16_bits, inspect_hf_draft_dir, load_fused_gate_up, load_fused_qkv, load_linear,
-    load_norm_f32, load_pruned_draft_lm_head_for_dirs, load_tensor_f16_bytes, HfDraftFamily,
-    PackedLinear, SafetensorsLoader,
+    f32_slice_to_f16_bits, inspect_hf_draft_dir, load_fused_gate_up, load_fused_qkv,
+    load_pruned_draft_lm_head_for_dirs, HfDraftFamily, SafetensorsLoader,
 };
-use xedeek_l0::{ArenaAlloc, DeviceArena, ImmediateList, L0Context, PinnedHostBuffer};
+use xedeek_l0::{DeviceArena, ImmediateList, L0Context, PinnedHostBuffer};
 
-use crate::causal_target::{
-    upload_bytes_arena, upload_f32_arena, with_upload_ring, DevSlice, UploadStagingRing, ZERO_ALLOC,
-};
-use crate::lm_head::{upload_packed_linear_arena, LinearWeight, WeightQuant};
+use crate::arena_upload::{alloc_arena_slices, alloc_arena_vec, run_two_pass, WeightPass};
+use crate::causal_target::{upload_bytes_arena, with_upload_ring, DevSlice};
+use crate::lm_head::{LinearWeight, WeightQuant};
 use crate::policy::{DFlash2FactoredRope, DFlash2PathSelector, DFlash2RingKvLayout};
 use crate::EngineError;
 
@@ -142,27 +140,7 @@ pub(crate) struct DFlash2LoadedState {
     pub(crate) selector: Option<DFlash2PathSelector<'static>>,
 }
 
-type LinAlloc = (ArenaAlloc, ArenaAlloc);
-const ZERO_LIN: LinAlloc = (ZERO_ALLOC, ZERO_ALLOC);
 const W4: WeightQuant = WeightQuant::W4A16G128;
-
-struct ConvAlloc {
-    base: (Option<String>, ArenaAlloc),
-    proj: (Option<String>, LinAlloc),
-}
-
-struct LayerAlloc {
-    attn_norm: ArenaAlloc,
-    q_norm: (Option<String>, ArenaAlloc),
-    k_norm: (Option<String>, ArenaAlloc),
-    qkv: LinAlloc,
-    o: LinAlloc,
-    attn_conv: ConvAlloc,
-    mlp_norm: ArenaAlloc,
-    gate_up: LinAlloc,
-    down: LinAlloc,
-    mlp_conv: ConvAlloc,
-}
 
 fn find_pfx(ld: &SafetensorsLoader, sfx: &str) -> Option<String> {
     [
@@ -196,184 +174,102 @@ fn expect_2d(shape: &[usize], name: &str) -> Result<(usize, usize), EngineError>
     }
 }
 
-fn res_w4(arena: &mut DeviceArena, r: usize, c: usize) -> Result<LinAlloc, EngineError> {
-    Ok((
-        arena.reserve(W4.qweight_bytes(r, c))?,
-        arena.reserve(W4.scale_bytes(r, c))?,
-    ))
-}
-
-fn res_opt(arena: &mut DeviceArena, on: bool, bytes: usize) -> Result<ArenaAlloc, EngineError> {
-    if on {
-        Ok(arena.reserve(bytes)?)
-    } else {
-        Ok(ZERO_ALLOC)
-    }
-}
-
-fn res_conv(
+fn load_conv_pass(
+    p: &mut WeightPass<'_>,
     ld: &SafetensorsLoader,
-    arena: &mut DeviceArena,
     l: usize,
     pfx: &str,
-) -> Result<ConvAlloc, EngineError> {
-    let bk = find_layer(ld, l, &format!("{pfx}.base_kernel"));
-    let pk = find_layer(ld, l, &format!("{pfx}.kernel_projection.weight"))
+) -> Result<ConvSlices, EngineError> {
+    let base = match find_layer(ld, l, &format!("{pfx}.base_kernel")) {
+        Some(k) => p.f16(&k, ld.tensor_info(&k)?.2.numel())?,
+        None => DevSlice::null(),
+    };
+    let proj_k = find_layer(ld, l, &format!("{pfx}.kernel_projection.weight"))
         .or_else(|| find_layer(ld, l, &format!("{pfx}.kernel_proj.weight")));
-    let ba = match bk.as_deref() {
-        Some(k) => arena.reserve(ld.tensor_info(k)?.2.numel() * 2)?,
-        None => ZERO_ALLOC,
-    };
-    let pa = match pk.as_deref() {
+    let proj = match proj_k {
         Some(k) => {
-            let (r, c) = expect_2d(&ld.tensor_info(k)?.2.shape, k)?;
-            res_w4(arena, r, c)?
+            let (r, c) = expect_2d(&ld.tensor_info(&k)?.2.shape, &k)?;
+            p.linear_fixed(strip_w(&k), W4, TensorDType::W4A16G128, r, c)?
         }
-        None => ZERO_LIN,
+        None => LinearWeight::default(),
     };
-    Ok(ConvAlloc {
-        base: (bk, ba),
-        proj: (pk, pa),
-    })
+    Ok(ConvSlices { base, proj })
 }
 
-fn alloc_arena_vec(
-    ctx: &L0Context,
-    sizes: &[usize],
-) -> Result<(DeviceArena, u64, Vec<DevSlice>), EngineError> {
-    let mut arena = DeviceArena::for_device(ctx);
-    let mut allocs = Vec::with_capacity(sizes.len());
-    for &sz in sizes {
-        allocs.push(res_opt(&mut arena, sz > 0, sz)?);
-    }
-    arena.materialize(ctx)?;
-    let vram = arena.total_allocated_bytes() as u64;
-    let slices = allocs
-        .into_iter()
-        .map(|a| {
-            Ok(if a.size > 0 {
-                DevSlice::from_alloc(&arena, a)?
-            } else {
-                DevSlice::null()
-            })
-        })
-        .collect::<Result<Vec<_>, EngineError>>()?;
-    Ok((arena, vram, slices))
-}
-
-struct Uploader<'a> {
-    ld: &'a SafetensorsLoader,
-    arena: &'a mut DeviceArena,
-    list: &'a mut ImmediateList,
-    ring: &'a mut UploadStagingRing,
-    fp8: (usize, usize),
-}
-
-impl Uploader<'_> {
-    fn bytes(&mut self, a: ArenaAlloc, data: &[u8]) -> Result<DevSlice, EngineError> {
-        let ds = DevSlice::from_alloc(self.arena, a)?;
-        upload_bytes_arena(self.arena, self.list, self.ring, ds, data)?;
-        Ok(ds)
-    }
-
-    fn packed(&mut self, a: LinAlloc, p: &PackedLinear) -> Result<LinearWeight, EngineError> {
-        let (dw, ds) = (
-            DevSlice::from_alloc(self.arena, a.0)?,
-            DevSlice::from_alloc(self.arena, a.1)?,
-        );
-        upload_packed_linear_arena(self.arena, self.list, self.ring, p, dw, ds)
-    }
-
-    fn lin(&mut self, a: LinAlloc, key: &str) -> Result<LinearWeight, EngineError> {
-        let p = load_linear(self.ld, strip_w(key), TensorDType::W4A16G128, self.fp8)?;
-        self.packed(a, &p)
-    }
-
-    fn norm(&mut self, a: ArenaAlloc, key: &str) -> Result<DevSlice, EngineError> {
-        let ds = DevSlice::from_alloc(self.arena, a)?;
-        upload_f32_arena(
-            self.arena,
-            self.list,
-            self.ring,
-            ds,
-            &load_norm_f32(self.ld, key, false)?,
-        )?;
-        Ok(ds)
-    }
-
-    fn opt_norm(
-        &mut self,
-        (key, a): &(Option<String>, ArenaAlloc),
-    ) -> Result<DevSlice, EngineError> {
-        match key.as_deref() {
-            Some(k) => self.norm(*a, k),
-            None => Ok(DevSlice::null()),
-        }
-    }
-
-    fn opt_f16(&mut self, a: ArenaAlloc, key: Option<&str>) -> Result<DevSlice, EngineError> {
-        match key.filter(|_| a.size > 0) {
-            Some(k) => self.bytes(a, &load_tensor_f16_bytes(self.ld, k)?.1),
-            None => Ok(DevSlice::null()),
-        }
-    }
-
-    fn conv(&mut self, c: &ConvAlloc) -> Result<ConvSlices, EngineError> {
-        let base = self.opt_f16(c.base.1, c.base.0.as_deref())?;
-        let proj = match c.proj.0.as_deref() {
-            Some(k) => self.lin(c.proj.1, k)?,
-            None => LinearWeight::default(),
-        };
-        Ok(ConvSlices { base, proj })
-    }
-
-    fn layer(&mut self, l: usize, a: &LayerAlloc) -> Result<DFlash2LayerWeights, EngineError> {
-        let ld = self.ld;
-        let attn_norm = self.norm(a.attn_norm, &req_layer(ld, l, "input_layernorm.weight")?)?;
-        let (q_norm, k_norm) = (self.opt_norm(&a.q_norm)?, self.opt_norm(&a.k_norm)?);
+fn load_dflash2_layer_pass(
+    p: &mut WeightPass<'_>,
+    ld: &SafetensorsLoader,
+    l: usize,
+    dims: (usize, usize, usize, usize, usize),
+) -> Result<DFlash2LayerWeights, EngineError> {
+    let (hidden, inter, q_dim, qkv_dim, head_dim) = dims;
+    let attn_norm = p.norm(&req_layer(ld, l, "input_layernorm.weight")?, false, hidden)?;
+    let q_norm = match find_layer(ld, l, "self_attn.q_norm.weight") {
+        Some(k) => p.norm(&k, false, head_dim)?,
+        None => DevSlice::null(),
+    };
+    let k_norm = match find_layer(ld, l, "self_attn.k_norm.weight") {
+        Some(k) => p.norm(&k, false, head_dim)?,
+        None => DevSlice::null(),
+    };
+    let fp8 = p.fp8_block();
+    let qkv = p.custom_packed(W4, qkv_dim, hidden, || {
         let qk = req_layer(ld, l, "self_attn.q_proj.weight")?;
         let kk = req_layer(ld, l, "self_attn.k_proj.weight")?;
         let vk = req_layer(ld, l, "self_attn.v_proj.weight")?;
-        let qkv_p = load_fused_qkv(
+        Ok(load_fused_qkv(
             ld,
             strip_w(&qk),
             strip_w(&kk),
             strip_w(&vk),
             TensorDType::W4A16G128,
-            self.fp8,
-        )?;
-        let qkv = self.packed(a.qkv, &qkv_p)?;
-        let o = self.lin(a.o, &req_layer(ld, l, "self_attn.o_proj.weight")?)?;
-        let attn_conv = self.conv(&a.attn_conv)?;
-        let mlp_norm = self.norm(
-            a.mlp_norm,
-            &req_layer(ld, l, "post_attention_layernorm.weight")?,
-        )?;
+            fp8,
+        )?)
+    })?;
+    let o = p.linear_fixed(
+        strip_w(&req_layer(ld, l, "self_attn.o_proj.weight")?),
+        W4,
+        TensorDType::W4A16G128,
+        hidden,
+        q_dim,
+    )?;
+    let attn_conv = load_conv_pass(p, ld, l, "attention_conv")?;
+    let mlp_norm = p.norm(
+        &req_layer(ld, l, "post_attention_layernorm.weight")?,
+        false,
+        hidden,
+    )?;
+    let gate_up = p.custom_packed(W4, 2 * inter, hidden, || {
         let gk = req_layer(ld, l, "mlp.gate_proj.weight")?;
         let uk = req_layer(ld, l, "mlp.up_proj.weight")?;
-        let gu_p = load_fused_gate_up(
+        Ok(load_fused_gate_up(
             ld,
             strip_w(&gk),
             strip_w(&uk),
             TensorDType::W4A16G128,
-            self.fp8,
-        )?;
-        let gate_up = self.packed(a.gate_up, &gu_p)?;
-        let down = self.lin(a.down, &req_layer(ld, l, "mlp.down_proj.weight")?)?;
-        let mlp_conv = self.conv(&a.mlp_conv)?;
-        Ok(DFlash2LayerWeights {
-            attn_norm,
-            q_norm,
-            k_norm,
-            qkv,
-            o,
-            attn_conv,
-            mlp_norm,
-            gate_up,
-            down,
-            mlp_conv,
-        })
-    }
+            fp8,
+        )?)
+    })?;
+    let down = p.linear_fixed(
+        strip_w(&req_layer(ld, l, "mlp.down_proj.weight")?),
+        W4,
+        TensorDType::W4A16G128,
+        hidden,
+        inter,
+    )?;
+    let mlp_conv = load_conv_pass(p, ld, l, "mlp_conv")?;
+    Ok(DFlash2LayerWeights {
+        attn_norm,
+        q_norm,
+        k_norm,
+        qkv,
+        o,
+        attn_conv,
+        mlp_norm,
+        gate_up,
+        down,
+        mlp_conv,
+    })
 }
 
 fn load_nonzero_indices_i64(ld: &SafetensorsLoader, name: &str) -> Result<Vec<i64>, EngineError> {
@@ -524,8 +420,6 @@ pub(crate) fn load_dflash2_state(
     );
     let n_layers = cfg.num_hidden_layers as usize;
 
-    // Pass 1: metadata-only shape inspection to reserve exact DeviceArena sizes upfront.
-    let mut weight_arena = DeviceArena::for_device(ctx);
     let (fc_r, fc_c) = expect_2d(&ld.tensor_info(&fc_key)?.2.shape, &fc_key)?;
     let exp_fc_c = (cfg.num_aux_layers as usize) * hidden;
     if fc_r != hidden || fc_c != exp_fc_c {
@@ -534,125 +428,106 @@ pub(crate) fn load_dflash2_state(
             cfg.num_aux_layers
         )));
     }
-    let a_fc = res_w4(&mut weight_arena, fc_r, fc_c)?;
-    let a_hnorm_alloc = res_opt(&mut weight_arena, hnorm_key.is_some(), hidden * 4)?;
-    let a_hnorm = (hnorm_key, a_hnorm_alloc);
-    let a_fnorm = weight_arena.reserve(hidden * 4)?;
-    let a_lm = if let Some(ref lk) = lm_key {
+    let lm_dims = if let Some(ref lk) = lm_key {
         let (r, c) = expect_2d(&ld.tensor_info(lk)?.2.shape, lk)?;
         cfg.active_lm_head_vocab = r as u32;
-        res_w4(&mut weight_arena, r, c)?
+        Some((r, c))
     } else if let Some(ref plm) = pruned_lm {
         cfg.active_lm_head_vocab = plm.draft_to_target.len() as u32;
-        (
-            weight_arena.reserve(plm.qw.len() * 4)?,
-            weight_arena.reserve(plm.sc.len() * 2)?,
-        )
+        None
     } else {
-        ZERO_LIN
+        None
     };
     cfg.normalize_active_vocab();
-    let a_vmap = if let Some(ref dk) = d2t_key {
-        weight_arena.reserve(ld.tensor_info(dk)?.2.numel() * 4)?
-    } else if let Some(ref plm) = pruned_lm {
-        weight_arena.reserve(plm.draft_to_target.len() * 4)?
-    } else {
-        ZERO_ALLOC
-    };
-    let a_sel_h = match sel_h_key.as_deref().filter(|_| ext.has_selector) {
+
+    let sel_h_elems = match sel_h_key.as_deref().filter(|_| ext.has_selector) {
         Some(hk) => {
             let (r, c) = expect_2d(&ld.tensor_info(hk)?.2.shape, hk)?;
-            weight_arena.reserve(r * c * 2)?
+            r * c
         }
-        None => ZERO_ALLOC,
+        None => 0,
     };
 
-    let mut l_allocs = Vec::with_capacity(n_layers);
-    for l in 0..n_layers {
-        let (qk, kk) = (
-            find_layer(&ld, l, "self_attn.q_norm.weight"),
-            find_layer(&ld, l, "self_attn.k_norm.weight"),
-        );
-        let (qa, ka) = (
-            res_opt(&mut weight_arena, qk.is_some(), head_dim * 4)?,
-            res_opt(&mut weight_arena, kk.is_some(), head_dim * 4)?,
-        );
-        l_allocs.push(LayerAlloc {
-            attn_norm: weight_arena.reserve(hidden * 4)?,
-            q_norm: (qk, qa),
-            k_norm: (kk, ka),
-            qkv: res_w4(&mut weight_arena, qkv_dim, hidden)?,
-            o: res_w4(&mut weight_arena, hidden, q_dim)?,
-            attn_conv: res_conv(&ld, &mut weight_arena, l, "attention_conv")?,
-            mlp_norm: weight_arena.reserve(hidden * 4)?,
-            gate_up: res_w4(&mut weight_arena, 2 * inter, hidden)?,
-            down: res_w4(&mut weight_arena, hidden, inter)?,
-            mlp_conv: res_conv(&ld, &mut weight_arena, l, "mlp_conv")?,
-        });
-    }
-    weight_arena.materialize(ctx)?;
-    let weight_vram = weight_arena.total_allocated_bytes() as u64;
-
-    // Pass 2: stream global and per-layer weights from Safetensors into VRAM via staging ring.
-    let up_res = with_upload_ring(ctx, list, |ring, list| {
-        let mut up = Uploader {
-            ld: &ld,
-            arena: &mut weight_arena,
-            list,
-            ring,
-            fp8: manifest.fp8_block_size,
-        };
-        let d_fc = up.lin(a_fc, &fc_key)?;
-        let d_hidden_norm = up.opt_norm(&a_hnorm)?;
-        let d_final_norm = up.norm(a_fnorm, &fnorm_key)?;
-        let d_lm_head = if let Some(ref lk) = lm_key {
-            up.lin(a_lm, lk)?
-        } else if let Some(ref plm) = pruned_lm {
-            LinearWeight {
-                quant: W4,
-                w: up.bytes(a_lm.0, cast_slice(&plm.qw))?,
-                s: up.bytes(a_lm.1, cast_slice(&plm.sc))?,
-                global_scale: 1.0,
-                out_features: plm.draft_to_target.len() as i32,
-                in_features: hidden as i32,
-            }
-        } else {
-            LinearWeight::default()
-        };
-        let (d_vmap, d2t) = if let Some(ref dk) = d2t_key {
-            let (_, raw_d2t) = up.ld.load_i64(dk)?;
-            let t2d_nz = t2d_key
-                .as_deref()
-                .map(|tk| load_nonzero_indices_i64(up.ld, tk))
-                .transpose()?;
-            let vmap = resolve_d2t_vocab_map(&raw_d2t, t2d_nz.as_deref(), cfg.vocab_size as usize)?;
-            (up.bytes(a_vmap, cast_slice(&vmap))?, vmap)
-        } else if let Some(ref plm) = pruned_lm {
-            (
-                up.bytes(a_vmap, cast_slice(&plm.draft_to_target))?,
-                plm.draft_to_target.clone(),
-            )
-        } else {
-            (DevSlice::null(), Vec::new())
-        };
-        let d_sel_h = up.opt_f16(a_sel_h, sel_h_key.as_deref())?;
-        let layers = l_allocs
-            .iter()
-            .enumerate()
-            .map(|(l, a)| up.layer(l, a))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((
-            d_fc,
-            d_hidden_norm,
-            d_final_norm,
-            d_lm_head,
-            d_vmap,
-            d2t,
-            d_sel_h,
-            layers,
-        ))
-    })?;
+    // Declarative two-pass reserve + stream upload into `weight_arena`.
+    let tp = run_two_pass(
+        ctx,
+        list,
+        DeviceArena::for_device(ctx),
+        Some(&ld),
+        manifest.fp8_block_size,
+        |p| {
+            let d_fc = p.linear_fixed(strip_w(&fc_key), W4, TensorDType::W4A16G128, fc_r, fc_c)?;
+            let d_hidden_norm = match hnorm_key.as_deref() {
+                Some(k) => p.norm(k, false, hidden)?,
+                None => DevSlice::null(),
+            };
+            let d_final_norm = p.norm(&fnorm_key, false, hidden)?;
+            let d_lm_head = if let (Some(lk), Some((r, c))) = (lm_key.as_deref(), lm_dims) {
+                p.linear_fixed(strip_w(lk), W4, TensorDType::W4A16G128, r, c)?
+            } else if let Some(ref plm) = pruned_lm {
+                p.raw_linear(
+                    W4,
+                    plm.draft_to_target.len(),
+                    hidden,
+                    cast_slice(&plm.qw),
+                    cast_slice(&plm.sc),
+                )?
+            } else {
+                LinearWeight::default()
+            };
+            let (d_vmap, d2t) = if let Some(ref dk) = d2t_key {
+                let a = p.step_alloc(ld.tensor_info(dk)?.2.numel() * 4)?;
+                if p.is_upload() {
+                    let (_, raw_d2t) = ld.load_i64(dk)?;
+                    let t2d_nz = t2d_key
+                        .as_deref()
+                        .map(|tk| load_nonzero_indices_i64(&ld, tk))
+                        .transpose()?;
+                    let vmap = resolve_d2t_vocab_map(
+                        &raw_d2t,
+                        t2d_nz.as_deref(),
+                        cfg.vocab_size as usize,
+                    )?;
+                    (p.upload_alloc(a, cast_slice(&vmap))?, vmap)
+                } else {
+                    (DevSlice::null(), Vec::new())
+                }
+            } else if let Some(ref plm) = pruned_lm {
+                (
+                    p.slice(&plm.draft_to_target)?,
+                    if p.is_upload() {
+                        plm.draft_to_target.clone()
+                    } else {
+                        Vec::new()
+                    },
+                )
+            } else {
+                (DevSlice::null(), Vec::new())
+            };
+            let d_sel_h = match sel_h_key.as_deref().filter(|_| sel_h_elems > 0) {
+                Some(k) => p.f16(k, sel_h_elems)?,
+                None => DevSlice::null(),
+            };
+            let layers = (0..n_layers)
+                .map(|l| {
+                    load_dflash2_layer_pass(p, &ld, l, (hidden, inter, q_dim, qkv_dim, head_dim))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((
+                d_fc,
+                d_hidden_norm,
+                d_final_norm,
+                d_lm_head,
+                d_vmap,
+                d2t,
+                d_sel_h,
+                layers,
+            ))
+        },
+    )?;
     drop(pruned_lm);
+    let weight_arena = tp.arena;
+    let weight_vram = weight_arena.total_allocated_bytes() as u64;
     let (
         d_fc,
         d_hidden_norm,
@@ -662,7 +537,7 @@ pub(crate) fn load_dflash2_state(
         draft_to_target,
         d_selector_h_proj,
         layers,
-    ) = up_res;
+    ) = tp.value;
 
     let mut host_selector_bytes = 0u64;
     let selector = match (
@@ -684,8 +559,12 @@ pub(crate) fn load_dflash2_state(
     };
 
     let kv_ring_cap = DFlash2RingKvLayout::create(max_ctx, ext.sliding_window)?.kv_ring_cap;
-    let (kv_arena, kv_vram, mut kv_slices) =
-        alloc_arena_vec(ctx, &vec![kv_ring_cap * kv_dim * 2; 2 * n_layers])?;
+    let (kv_arena, mut kv_slices) = alloc_arena_vec(
+        ctx,
+        DeviceArena::for_device(ctx),
+        &vec![kv_ring_cap * kv_dim * 2; 2 * n_layers],
+    )?;
+    let kv_vram = kv_arena.total_allocated_bytes() as u64;
     let d_v_ctx = kv_slices.split_off(n_layers);
     let d_k_ctx = kv_slices;
 
@@ -701,9 +580,10 @@ pub(crate) fn load_dflash2_state(
         0
     };
     let sel_rank = selector.as_ref().map_or(1, DFlash2PathSelector::rank);
-    let (mut ws_arena, ws_vram, ws_vec) = alloc_arena_vec(
+    let (mut ws_arena, ws): (DeviceArena, [DevSlice; WS_COUNT]) = alloc_arena_slices(
         ctx,
-        &[
+        DeviceArena::for_device(ctx),
+        [
             DFlash2FactoredRope::lo_elems(max_ctx, head_dim) * 4,
             DFlash2FactoredRope::hi_elems(max_ctx, head_dim) * 4,
             8,
@@ -725,9 +605,7 @@ pub(crate) fn load_dflash2_state(
             b * sel_rank * 4,
         ],
     )?;
-    let ws: [DevSlice; WS_COUNT] = ws_vec
-        .try_into()
-        .map_err(|_| EngineError::Runtime("ws len".into()))?;
+    let ws_vram = ws_arena.total_allocated_bytes() as u64;
     let rope = DFlash2FactoredRope::build(max_ctx, cfg.rope_theta, head_dim)?;
     with_upload_ring(ctx, list, |ring, list| {
         upload_bytes_arena(

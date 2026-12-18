@@ -1,5 +1,3 @@
-#include "kernels/sycl_embed_sample.hpp"
-
 #include <cstdint>
 #include <limits>
 #include <sycl/ext/intel/esimd.hpp>
@@ -258,20 +256,6 @@ ESIMD_INLINE bool argmax_wg_reduce(sycl::nd_item<2> item, const LogitT* logits, 
   return false;
 }
 
-template <int... Vals, typename Fn>
-inline sycl::event dispatch_m(int val, Fn&& fn) {
-  sycl::event ev;
-  bool matched = false;
-  (void)((!matched && val == Vals ? (ev = fn(std::integral_constant<int, Vals>{}), matched = true)
-                                  : false) ||
-         ...);
-  if (!matched) {
-    constexpr int kLast = (Vals, ...);
-    ev = fn(std::integral_constant<int, kLast>{});
-  }
-  return ev;
-}
-
 }  // namespace
 
 sycl::event launch_embed_lookup(sycl::queue& q, const sycl::half* embed_table_host_or_dev,
@@ -350,22 +334,6 @@ inline sycl::event launch_q8_lm_head_verify_slm(sycl::queue& q, const sycl::half
           }
         }
       });
-}
-
-sycl::event launch_q8_lm_head(sycl::queue& q, const sycl::half* x, const uint32_t* qweight,
-                              const sycl::half* scales, float* logits_out, int m, int vocab,
-                              int hidden) {
-  if (m >= 2 && m <= 8) {
-    return dispatch_m<2, 3, 4, 5, 6, 7, 8>(m, [&](auto mt) {
-      return (hidden >= 4096) ? launch_q8_lm_head_verify_slm<decltype(mt)::value, 4>(
-                                    q, x, qweight, scales, logits_out, vocab, hidden)
-                              : launch_q8_lm_head_verify_slm<decltype(mt)::value, 2>(
-                                    q, x, qweight, scales, logits_out, vocab, hidden);
-    });
-  }
-  return (hidden >= 4096)
-             ? launch_q8_lm_head_slm<4>(q, x, qweight, scales, logits_out, m, vocab, hidden)
-             : launch_q8_lm_head_slm<2>(q, x, qweight, scales, logits_out, m, vocab, hidden);
 }
 
 template <int SPLIT_K>
@@ -615,31 +583,6 @@ inline sycl::event launch_q8_g128_dpas_prefill_slm(sycl::queue& q, const sycl::h
       });
 }
 
-sycl::event launch_q8_g128_linear_f16(sycl::queue& q, const sycl::half* x, const uint32_t* qweight,
-                                      const sycl::half* scales, sycl::half* out, int m,
-                                      int out_features, int in_features, const sycl::half* bias,
-                                      const sycl::half* residual_add) {
-  if (m > 8) {
-    return launch_q8_g128_dpas_prefill_slm(q, x, qweight, scales, out, m, out_features, in_features,
-                                           bias, residual_add);
-  }
-  const int num_k_groups = in_features / Q8G128Spec::kGroupSize;
-  const int sk = (num_k_groups >= 16) ? 8 : (num_k_groups >= 8 ? 4 : (num_k_groups >= 2 ? 2 : 1));
-  if (m >= 2 && m <= 8) {
-    return dispatch_m<8, 4, 2, 1>(sk, [&](auto sk_tag) {
-      return dispatch_m<2, 3, 4, 5, 6, 7, 8>(m, [&](auto m_tag) {
-        return launch_q8_g128_linear_f16_verify_slm<decltype(m_tag)::value,
-                                                    decltype(sk_tag)::value>(
-            q, x, qweight, scales, out, out_features, in_features, bias, residual_add);
-      });
-    });
-  }
-  return dispatch_m<8, 4, 2, 1>(sk, [&](auto sk_tag) {
-    return launch_q8_g128_linear_f16_slm<decltype(sk_tag)::value>(
-        q, x, qweight, scales, out, m, out_features, in_features, bias, residual_add);
-  });
-}
-
 template <int SPLIT_K>
 inline sycl::event launch_q8_g128_gate_up_silu_f16_slm(sycl::queue& q, const sycl::half* x,
                                                        const uint32_t* gate_qw,
@@ -732,27 +675,40 @@ inline sycl::event launch_q8_g128_gate_up_silu_f16_slm(sycl::queue& q, const syc
       });
 }
 
-sycl::event launch_q8_g128_gate_up_silu_f16(sycl::queue& q, const sycl::half* x,
-                                            const uint32_t* gate_qw, const sycl::half* gate_sc,
-                                            const uint32_t* up_qw, const sycl::half* up_sc,
-                                            sycl::half* out, int m, int inter_features,
-                                            int in_features) {
-  const int num_k_groups = in_features / Q8G128Spec::kGroupSize;
-  const int sk = (num_k_groups >= 16) ? 8 : (num_k_groups >= 8 ? 4 : (num_k_groups >= 2 ? 2 : 1));
-  return dispatch_m<8, 4, 2, 1>(sk, [&](auto sk_tag) {
-    return launch_q8_g128_gate_up_silu_f16_slm<decltype(sk_tag)::value>(
-        q, x, gate_qw, gate_sc, up_qw, up_sc, out, m, inter_features, in_features);
-  });
+namespace {
+
+template <int... SKs>
+void anchor_q8_sk(void (**&out)()) {
+  ((*out++ = reinterpret_cast<void (*)()>(&launch_q8_g128_linear_f16_slm<SKs>),
+    *out++ = reinterpret_cast<void (*)()>(&launch_q8_g128_gate_up_silu_f16_slm<SKs>)),
+   ...);
+}
+
+template <int MB, int... SKs>
+void anchor_q8_verify_row(void (**&out)()) {
+  *out++ = reinterpret_cast<void (*)()>(&launch_q8_lm_head_verify_slm<MB, 2>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_q8_lm_head_verify_slm<MB, 4>);
+  ((*out++ = reinterpret_cast<void (*)()>(&launch_q8_g128_linear_f16_verify_slm<MB, SKs>)), ...);
+}
+
+template <int... MBs>
+void anchor_q8_verify_all(void (**&out)()) {
+  (anchor_q8_verify_row<MBs, 1, 2, 4, 8>(out), ...);
+}
+
+}  // namespace
+
+void anchor_embed_sample_kernels(void (**out)()) {
+  *out++ = reinterpret_cast<void (*)()>(&launch_q8_lm_head_slm<2>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_q8_lm_head_slm<4>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_q8_g128_dpas_prefill_slm);
+  anchor_q8_sk<1, 2, 4, 8>(out);
+  anchor_q8_verify_all<2, 3, 4, 5, 6, 7, 8>(out);
 }
 
 sycl::event launch_gpu_argmax_f16(sycl::queue& q, const sycl::half* logits, int32_t* out_token_ids,
                                   const uint32_t* draft_vocab_map, float* scratch_vals,
                                   int32_t* scratch_idxs, int m, int vocab) {
-  if (m <= 0 || vocab <= 0 || logits == nullptr || out_token_ids == nullptr) return sycl::event{};
-  if (vocab < 64 || (vocab % 64) != 0 || (reinterpret_cast<uintptr_t>(logits) % 64u) != 0u) {
-    throw std::invalid_argument(
-        "launch_gpu_argmax_f16 requires vocab>=64, vocab%64==0, 64B logits");
-  }
   if (scratch_vals != nullptr && scratch_idxs != nullptr && vocab >= 32768 && m <= 16) {
     constexpr int kBlocks = 32;
     constexpr int kThreads = 16;
@@ -806,11 +762,6 @@ sycl::event launch_gpu_argmax_f16(sycl::queue& q, const sycl::half* logits, int3
 sycl::event launch_gpu_argmax_f32(sycl::queue& q, const float* logits, int32_t* out_token_ids,
                                   const uint32_t* draft_vocab_map, float* scratch_vals,
                                   int32_t* scratch_idxs, int m, int vocab) {
-  if (m <= 0 || vocab <= 0 || logits == nullptr || out_token_ids == nullptr) return sycl::event{};
-  if ((reinterpret_cast<uintptr_t>(logits) % 64u) != 0u || (m > 1 && (vocab % 16) != 0)) {
-    throw std::invalid_argument(
-        "launch_gpu_argmax_f32 requires 64B logits (and vocab%16==0 for m>1)");
-  }
   if (scratch_vals != nullptr && scratch_idxs != nullptr && vocab >= 32768 && m <= 16) {
     constexpr int kBlocks = 32;
     constexpr int kThreads = 16;

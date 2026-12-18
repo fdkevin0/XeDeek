@@ -146,17 +146,10 @@ pub struct ResponseFormatDto {
     pub json_schema: Option<JsonSchemaFormatDto>,
 }
 
-/// Typed, boundary-validated `/v1/completions` JSON request.
-///
-/// Unknown OpenAI extension fields (e.g. `user`, `n`, `suffix`, `best_of`) are
-/// accepted gracefully while every parameter consumed by XeDeek is strictly type- and range-checked.
-#[derive(Debug, Clone, Deserialize)]
-pub struct CompletionRequest {
-    /// Optional requested model identifier.
-    #[serde(default)]
-    pub model: Option<String>,
-    /// Raw text prompt (required; string or single-element string array).
-    pub prompt: PromptInputDto,
+/// Generation, sampling, streaming, and prefix-cache parameters shared by
+/// [`CompletionRequest`] and [`ChatCompletionRequest`].
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CommonGenParamsDto {
     /// Optional maximum generated tokens.
     #[serde(default)]
     pub max_tokens: Option<i64>,
@@ -169,9 +162,6 @@ pub struct CompletionRequest {
     /// Top-K candidate truncation (`>= 0`; `0` disables).
     #[serde(default)]
     pub top_k: Option<i64>,
-    /// Minimum probability threshold in `[0.0, 1.0]` (`0.0` disables).
-    #[serde(default)]
-    pub min_p: Option<f64>,
     /// HuggingFace repetition penalty (`> 0.0`).
     #[serde(default)]
     pub repetition_penalty: Option<f64>,
@@ -202,6 +192,25 @@ pub struct CompletionRequest {
     /// When `true`, suppresses EOS stopping so generation runs to `max_tokens` (benchmark parity).
     #[serde(default)]
     pub ignore_eos: bool,
+}
+
+/// Typed, boundary-validated `/v1/completions` JSON request.
+///
+/// Unknown OpenAI extension fields (e.g. `user`, `n`, `suffix`, `best_of`) are
+/// accepted gracefully while every parameter consumed by XeDeek is strictly type- and range-checked.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CompletionRequest {
+    /// Optional requested model identifier.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Raw text prompt (required; string or single-element string array).
+    pub prompt: PromptInputDto,
+    /// Shared generation, sampling, streaming, and cache parameters.
+    #[serde(flatten)]
+    pub common: CommonGenParamsDto,
+    /// Minimum probability threshold in `[0.0, 1.0]` (`0.0` disables).
+    #[serde(default)]
+    pub min_p: Option<f64>,
     /// When `true`, requests echoing the prompt back (rejected with HTTP 400).
     #[serde(default)]
     pub echo: bool,
@@ -222,54 +231,15 @@ pub struct ChatCompletionRequest {
     /// Optional OpenAI function tool definitions.
     #[serde(default)]
     pub tools: Option<Vec<Value>>,
-    /// Whether to stream Server-Sent Events.
-    #[serde(default)]
-    pub stream: bool,
-    /// Optional streaming configuration.
-    #[serde(default)]
-    pub stream_options: Option<StreamOptionsDto>,
+    /// Shared generation, sampling, streaming, and cache parameters.
+    #[serde(flatten)]
+    pub common: CommonGenParamsDto,
     /// Optional chat template flags.
     #[serde(default)]
     pub chat_template_kwargs: Option<ChatTemplateKwargsDto>,
-    /// Optional maximum generated tokens.
-    #[serde(default)]
-    pub max_tokens: Option<i64>,
     /// Optional OpenAI v2 alias for `max_tokens`.
     #[serde(default)]
     pub max_completion_tokens: Option<i64>,
-    /// Sampling temperature (`>= 0.0`; `<= 1e-6` selects greedy decoding).
-    #[serde(default)]
-    pub temperature: Option<f64>,
-    /// Nucleus sampling threshold in `(0.0, 1.0]`.
-    #[serde(default)]
-    pub top_p: Option<f64>,
-    /// Top-K candidate truncation (`>= 0`; `0` disables).
-    #[serde(default)]
-    pub top_k: Option<i64>,
-    /// HuggingFace repetition penalty (`> 0.0`).
-    #[serde(default)]
-    pub repetition_penalty: Option<f64>,
-    /// OpenAI presence penalty.
-    #[serde(default)]
-    pub presence_penalty: Option<f64>,
-    /// OpenAI frequency penalty.
-    #[serde(default)]
-    pub frequency_penalty: Option<f64>,
-    /// Deterministic PRNG seed (`u64` or signed `i64` bit-preserved for OpenAI client parity).
-    #[serde(default)]
-    pub seed: Option<Value>,
-    /// Stop sequences (`string` or `string[]`).
-    #[serde(default)]
-    pub stop: Option<StopSequencesDto>,
-    /// Optional client prefix-cache affinity key.
-    #[serde(default)]
-    pub prompt_cache_key: Option<String>,
-    /// Optional retention hint (`"in_memory"` disables L2 NVMe spill).
-    #[serde(default)]
-    pub prompt_cache_retention: Option<String>,
-    /// When `true`, suppresses EOS stopping so generation runs to `max_tokens` (benchmark parity).
-    #[serde(default)]
-    pub ignore_eos: bool,
     /// Whether to return log probabilities of the output tokens.
     #[serde(default)]
     pub logprobs: Option<bool>,
@@ -291,9 +261,10 @@ pub struct RequestValidationError {
     pub code: &'static str,
 }
 
-/// Validated `/v1/chat/completions` payload produced once at the HTTP boundary.
+/// Validated generation, sampling, streaming, and cache parameters shared by
+/// [`ValidatedChatRequest`] and [`ValidatedCompletionRequest`].
 #[derive(Debug, Clone)]
-pub struct ValidatedChatRequest {
+pub struct ValidatedCommonParams {
     /// Raw JSON body retained for tokenizer normalization and optional session logging.
     pub body: Value,
     /// Validated sampling hyperparameters.
@@ -304,12 +275,6 @@ pub struct ValidatedChatRequest {
     pub stream: bool,
     /// Whether `stream_options.include_usage` is enabled.
     pub include_usage: bool,
-    /// Whether `tools` is present and non-empty.
-    pub has_tools: bool,
-    /// Number of tool definitions attached.
-    pub tool_count: usize,
-    /// Whether `chat_template_kwargs.enable_thinking` is enabled.
-    pub enable_thinking: bool,
     /// Optional validated positive `max_tokens` / `max_completion_tokens`.
     pub requested_max_tokens: Option<usize>,
     /// Optional trimmed `prompt_cache_key`.
@@ -320,29 +285,26 @@ pub struct ValidatedChatRequest {
     pub ignore_eos: bool,
 }
 
+/// Validated `/v1/chat/completions` payload produced once at the HTTP boundary.
+#[derive(Debug, Clone)]
+pub struct ValidatedChatRequest {
+    /// Validated shared generation, sampling, streaming, and cache parameters.
+    pub common: ValidatedCommonParams,
+    /// Whether `tools` is present and non-empty.
+    pub has_tools: bool,
+    /// Number of tool definitions attached.
+    pub tool_count: usize,
+    /// Whether `chat_template_kwargs.enable_thinking` is enabled.
+    pub enable_thinking: bool,
+}
+
 /// Validated `/v1/completions` payload produced once at the HTTP boundary.
 #[derive(Debug, Clone)]
 pub struct ValidatedCompletionRequest {
-    /// Raw JSON body retained for optional session logging.
-    pub body: Value,
+    /// Validated shared generation, sampling, streaming, and cache parameters.
+    pub common: ValidatedCommonParams,
     /// Validated non-empty raw prompt text (encoded directly without chat templates).
     pub prompt: String,
-    /// Validated sampling hyperparameters.
-    pub sampling: SamplingParams,
-    /// Validated non-empty stop sequences (at most 4).
-    pub stop_sequences: Vec<String>,
-    /// Whether SSE streaming was requested.
-    pub stream: bool,
-    /// Whether `stream_options.include_usage` is enabled.
-    pub include_usage: bool,
-    /// Optional validated positive `max_tokens`.
-    pub requested_max_tokens: Option<usize>,
-    /// Optional trimmed `prompt_cache_key`.
-    pub prompt_cache_key: Option<String>,
-    /// Whether L2 NVMe spill is allowed.
-    pub allow_nvme_spill: bool,
-    /// Whether EOS stopping is disabled (`ignore_eos: true`).
-    pub ignore_eos: bool,
 }
 
 impl RequestValidationError {
@@ -351,6 +313,86 @@ impl RequestValidationError {
             message: message.into(),
             code,
         }
+    }
+}
+
+impl ValidatedCommonParams {
+    fn parse(
+        body: Value,
+        dto: CommonGenParamsDto,
+        max_completion_tokens: Option<i64>,
+        min_p: Option<f64>,
+        logprobs: Option<u8>,
+        response_format: ResponseFormatMode,
+    ) -> Result<Self, RequestValidationError> {
+        let err = |msg: &str| RequestValidationError::new("invalid_sampling_params", msg);
+        let mut sampling = match dto.temperature {
+            Some(t) if (0.0..=1e-6).contains(&t) => SamplingParams::greedy(),
+            Some(t) => SamplingParams {
+                temperature: t as f32,
+                ..SamplingParams::default()
+            },
+            None => SamplingParams::default(),
+        };
+        if let Some(v) = dto.top_p {
+            sampling.top_p = v as f32;
+        }
+        if let Some(top_k) = dto.top_k {
+            sampling.top_k = usize::try_from(top_k)
+                .map_err(|_| err("`top_k` must be a non-negative integer"))?;
+        }
+        if let Some(min_p) = min_p {
+            if !min_p.is_finite() || !(0.0..=1.0).contains(&min_p) {
+                return Err(err("`min_p` must be finite and in [0.0, 1.0]"));
+            }
+            if min_p > 0.0 {
+                // `SamplingParams` does not yet implement min_p truncation; range-validated for OpenAI/vLLM parity.
+                tracing::debug!(min_p, "min_p validated; sampler currently ignores min_p");
+            }
+        }
+        if let Some(rp) = dto.repetition_penalty {
+            sampling.repetition_penalty = rp as f32;
+        }
+        if let Some(pp) = dto.presence_penalty {
+            sampling.presence_penalty = pp as f32;
+        }
+        if let Some(fp) = dto.frequency_penalty {
+            sampling.frequency_penalty = fp as f32;
+        }
+        if let Some(seed_val) = dto.seed.as_ref().filter(|v| !v.is_null()) {
+            sampling.seed = seed_val
+                .as_u64()
+                .or_else(|| seed_val.as_i64().map(|i| i as u64))
+                .ok_or_else(|| err("`seed` must be an integer"))?;
+        }
+        sampling.logprobs = logprobs;
+        sampling.response_format = response_format;
+        sampling
+            .validate()
+            .map_err(|e| RequestValidationError::new("invalid_sampling_params", e.to_string()))?;
+        sampling.top_p = sampling.top_p.clamp(1e-6, 1.0);
+
+        let requested_max_tokens = validate_max_tokens(dto.max_tokens, max_completion_tokens)?;
+        let stop_sequences = validate_stop_sequences(dto.stop)?;
+        let prompt_cache_key = dto
+            .prompt_cache_key
+            .as_deref()
+            .map(trim_ws)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let allow_nvme_spill =
+            dto.prompt_cache_retention.as_deref().map(trim_ws) != Some("in_memory");
+        Ok(Self {
+            body,
+            sampling,
+            stop_sequences,
+            stream: dto.stream,
+            include_usage: dto.stream_options.is_some_and(|o| o.include_usage),
+            requested_max_tokens,
+            prompt_cache_key,
+            allow_nvme_spill,
+            ignore_eos: dto.ignore_eos,
+        })
     }
 }
 
@@ -401,39 +443,19 @@ impl ValidatedCompletionRequest {
                 "`echo: true` is not supported",
             ));
         }
-
-        let mut sampling = validate_sampling_input(SamplingInput {
-            temperature: dto.temperature,
-            top_p: dto.top_p,
-            top_k: dto.top_k,
-            min_p: dto.min_p,
-            repetition_penalty: dto.repetition_penalty,
-            presence_penalty: dto.presence_penalty,
-            frequency_penalty: dto.frequency_penalty,
-            seed: dto.seed.as_ref(),
-        })?;
-        sampling.logprobs = dto
+        let logprobs = dto
             .logprobs
             .map(|n| validate_logprob_limit(n, "logprobs"))
             .transpose()?;
-        let requested_max_tokens = validate_max_tokens(dto.max_tokens, None)?;
-        let stop_sequences = validate_stop_sequences(dto.stop)?;
-        let (prompt_cache_key, allow_nvme_spill) = parse_cache_options(
-            dto.prompt_cache_key.as_deref(),
-            dto.prompt_cache_retention.as_deref(),
-        );
-        Ok(Self {
+        let common = ValidatedCommonParams::parse(
             body,
-            prompt,
-            sampling,
-            stop_sequences,
-            stream: dto.stream,
-            include_usage: dto.stream_options.is_some_and(|o| o.include_usage),
-            requested_max_tokens,
-            prompt_cache_key,
-            allow_nvme_spill,
-            ignore_eos: dto.ignore_eos,
-        })
+            dto.common,
+            None,
+            dto.min_p,
+            logprobs,
+            ResponseFormatMode::Text,
+        )?;
+        Ok(Self { common, prompt })
     }
 }
 
@@ -453,39 +475,22 @@ impl ValidatedChatRequest {
                 "`messages` must be a non-empty array",
             ));
         }
-
-        let mut sampling = validate_sampling_input(SamplingInput {
-            temperature: dto.temperature,
-            top_p: dto.top_p,
-            top_k: dto.top_k,
-            min_p: None,
-            repetition_penalty: dto.repetition_penalty,
-            presence_penalty: dto.presence_penalty,
-            frequency_penalty: dto.frequency_penalty,
-            seed: dto.seed.as_ref(),
-        })?;
-        sampling.logprobs = validate_chat_logprobs(dto.logprobs, dto.top_logprobs)?;
-        sampling.response_format = validate_response_format(dto.response_format)?;
-        let requested_max_tokens = validate_max_tokens(dto.max_tokens, dto.max_completion_tokens)?;
-        let stop_sequences = validate_stop_sequences(dto.stop)?;
+        let logprobs = validate_chat_logprobs(dto.logprobs, dto.top_logprobs)?;
+        let response_format = validate_response_format(dto.response_format)?;
         let tool_count = dto.tools.as_ref().map_or(0, Vec::len);
-        let (prompt_cache_key, allow_nvme_spill) = parse_cache_options(
-            dto.prompt_cache_key.as_deref(),
-            dto.prompt_cache_retention.as_deref(),
-        );
-        Ok(Self {
+        let common = ValidatedCommonParams::parse(
             body,
-            sampling,
-            stop_sequences,
-            stream: dto.stream,
-            include_usage: dto.stream_options.is_some_and(|o| o.include_usage),
+            dto.common,
+            dto.max_completion_tokens,
+            None,
+            logprobs,
+            response_format,
+        )?;
+        Ok(Self {
+            common,
             has_tools: tool_count > 0,
             tool_count,
             enable_thinking: dto.chat_template_kwargs.is_some_and(|k| k.enable_thinking),
-            requested_max_tokens,
-            prompt_cache_key,
-            allow_nvme_spill,
-            ignore_eos: dto.ignore_eos,
         })
     }
 }
@@ -535,17 +540,6 @@ fn validate_stop_sequences(
         }
     }
     Ok(out)
-}
-
-fn parse_cache_options(key: Option<&str>, retention: Option<&str>) -> (Option<String>, bool) {
-    let prompt_cache_key = key
-        .map(trim_ws)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    (
-        prompt_cache_key,
-        retention.map(trim_ws) != Some("in_memory"),
-    )
 }
 
 fn validate_logprob_limit(n: i64, field: &str) -> Result<u8, RequestValidationError> {
@@ -628,103 +622,6 @@ fn validate_max_tokens(
     usize::try_from(val).map(Some).map_err(|_| {
         RequestValidationError::new("invalid_max_tokens", format!("`{field}` is out of range"))
     })
-}
-
-#[derive(Clone, Copy)]
-struct SamplingInput<'a> {
-    temperature: Option<f64>,
-    top_p: Option<f64>,
-    top_k: Option<i64>,
-    min_p: Option<f64>,
-    repetition_penalty: Option<f64>,
-    presence_penalty: Option<f64>,
-    frequency_penalty: Option<f64>,
-    seed: Option<&'a Value>,
-}
-
-fn check_f32(
-    val: Option<f64>,
-    pred: impl FnOnce(f64) -> bool,
-    msg: &str,
-) -> Result<Option<f32>, RequestValidationError> {
-    match val {
-        Some(v) if !v.is_finite() || !pred(v) => {
-            Err(RequestValidationError::new("invalid_sampling_params", msg))
-        }
-        Some(v) => Ok(Some(v as f32)),
-        None => Ok(None),
-    }
-}
-
-fn validate_sampling_input(
-    input: SamplingInput<'_>,
-) -> Result<SamplingParams, RequestValidationError> {
-    let err = |msg: &str| RequestValidationError::new("invalid_sampling_params", msg);
-    let mut p = match check_f32(
-        input.temperature,
-        |t| t >= 0.0,
-        "`temperature` must be finite and >= 0.0",
-    )? {
-        Some(t) if t <= 1e-6 => SamplingParams::greedy(),
-        Some(t) => SamplingParams {
-            temperature: t,
-            ..SamplingParams::default()
-        },
-        None => SamplingParams::default(),
-    };
-    if let Some(top_p) = check_f32(
-        input.top_p,
-        |v| v > 0.0 && v <= 1.0,
-        "`top_p` must be finite and in (0.0, 1.0]",
-    )? {
-        p.top_p = top_p.clamp(1e-6, 1.0);
-    }
-    if let Some(top_k) = input.top_k {
-        if top_k < 0 {
-            return Err(err("`top_k` must be >= 0"));
-        }
-        p.top_k = usize::try_from(top_k).map_err(|_| err("`top_k` is out of range"))?;
-    }
-    if let Some(min_p) = check_f32(
-        input.min_p,
-        |v| (0.0..=1.0).contains(&v),
-        "`min_p` must be finite and in [0.0, 1.0]",
-    )? {
-        if min_p > 0.0 {
-            // `SamplingParams` does not yet implement min_p truncation; range-validated for OpenAI/vLLM parity.
-            tracing::debug!(min_p, "min_p validated; sampler currently ignores min_p");
-        }
-    }
-    if let Some(rp) = check_f32(
-        input.repetition_penalty,
-        |v| v > 0.0,
-        "`repetition_penalty` must be finite and > 0.0",
-    )? {
-        p.repetition_penalty = rp;
-    }
-    if let Some(pp) = check_f32(
-        input.presence_penalty,
-        |_| true,
-        "`presence_penalty` must be finite",
-    )? {
-        p.presence_penalty = pp;
-    }
-    if let Some(fp) = check_f32(
-        input.frequency_penalty,
-        |_| true,
-        "`frequency_penalty` must be finite",
-    )? {
-        p.frequency_penalty = fp;
-    }
-    if let Some(seed_val) = input.seed.filter(|v| !v.is_null()) {
-        p.seed = seed_val
-            .as_u64()
-            .or_else(|| seed_val.as_i64().map(|i| i as u64))
-            .ok_or_else(|| err("`seed` must be an integer"))?;
-    }
-    p.validate()
-        .map_err(|e| RequestValidationError::new("invalid_sampling_params", e.to_string()))?;
-    Ok(p)
 }
 
 fn decode_data_image_url(url: &str) -> Result<Vec<u8>, String> {
@@ -1000,98 +897,46 @@ pub fn format_text_logprobs(
     })
 }
 
-/// Formats an OpenAI `chat.completion.chunk` SSE payload with optional `logprobs`.
-#[must_use]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "public helper accepts owned serde_json::Value delta and logprobs"
-)]
-pub fn make_sse_chunk_with_logprobs(
-    cmpl_id: &str,
-    created: i64,
-    model_name: &str,
-    delta: Value,
-    logprobs: Value,
-    finish_reason: Option<&str>,
-) -> Value {
-    json!({
-        "id": cmpl_id,
-        "object": "chat.completion.chunk",
-        "created": created,
-        "model": model_name,
-        "choices": [{
-            "index": 0,
-            "delta": delta,
-            "logprobs": logprobs,
-            "finish_reason": finish_reason,
-        }],
-    })
+/// Payload variant for [`make_sse_chunk`].
+#[derive(Debug, Clone)]
+pub enum SseChunkBody<'a> {
+    /// `/v1/chat/completions` (`chat.completion.chunk`) delta object.
+    ChatDelta(Value),
+    /// `/v1/completions` (`text_completion`) text fragment.
+    Text(&'a str),
 }
 
-/// Formats an OpenAI `chat.completion.chunk` SSE payload.
-#[must_use]
-pub fn make_sse_chunk(
-    cmpl_id: &str,
-    created: i64,
-    model_name: &str,
-    delta: Value,
-    finish_reason: Option<&str>,
-) -> Value {
-    make_sse_chunk_with_logprobs(
-        cmpl_id,
-        created,
-        model_name,
-        delta,
-        Value::Null,
-        finish_reason,
-    )
-}
-
-/// Formats an OpenAI `text_completion` SSE payload for `/v1/completions` with optional `logprobs`.
+/// Formats an OpenAI `chat.completion.chunk` or `text_completion` SSE payload.
 #[must_use]
 #[expect(
     clippy::needless_pass_by_value,
     reason = "public helper accepts owned serde_json::Value logprobs"
 )]
-pub fn make_text_sse_chunk_with_logprobs(
+pub fn make_sse_chunk(
     cmpl_id: &str,
     created: i64,
     model_name: &str,
-    text: &str,
+    body: SseChunkBody<'_>,
     logprobs: Value,
     finish_reason: Option<&str>,
 ) -> Value {
+    let (object, choice) = match body {
+        SseChunkBody::ChatDelta(delta) => (
+            "chat.completion.chunk",
+            json!({ "index": 0, "delta": delta, "logprobs": logprobs, "finish_reason": finish_reason }),
+        ),
+        SseChunkBody::Text(text) => (
+            "text_completion",
+            json!({ "text": text, "index": 0, "logprobs": logprobs, "finish_reason": finish_reason }),
+        ),
+    };
     json!({
         "id": cmpl_id,
-        "object": "text_completion",
+        "object": object,
         "created": created,
         "model": model_name,
-        "choices": [{
-            "text": text,
-            "index": 0,
-            "logprobs": logprobs,
-            "finish_reason": finish_reason,
-        }],
+        "choices": [choice],
     })
-}
-
-/// Formats an OpenAI `text_completion` SSE payload for `/v1/completions`.
-#[must_use]
-pub fn make_text_sse_chunk(
-    cmpl_id: &str,
-    created: i64,
-    model_name: &str,
-    text: &str,
-    finish_reason: Option<&str>,
-) -> Value {
-    make_text_sse_chunk_with_logprobs(
-        cmpl_id,
-        created,
-        model_name,
-        text,
-        Value::Null,
-        finish_reason,
-    )
 }
 
 /// Converts [`ParsedToolCall`] values into OpenAI `tool_calls` JSON array.
@@ -1203,14 +1048,15 @@ mod tests {
     fn validated_chat_request_accepts_valid_and_rejects_malformed_params() {
         let ok = chat_with(r#""temperature":0.7,"top_p":0.9,"max_tokens":64,"stop":["END"]"#);
         let p = ValidatedChatRequest::parse(ok.as_bytes()).expect("valid request");
-        assert!((p.sampling.temperature - 0.7).abs() < 1e-6 && !p.ignore_eos);
-        assert_eq!(p.requested_max_tokens, Some(64));
-        assert_eq!(p.stop_sequences, vec!["END"]);
+        assert!((p.common.sampling.temperature - 0.7).abs() < 1e-6 && !p.common.ignore_eos);
+        assert_eq!(p.common.requested_max_tokens, Some(64));
+        assert_eq!(p.common.stop_sequences, vec!["END"]);
 
         let eos = chat_with(r#""ignore_eos":true,"max_tokens":16"#);
         assert!(
             ValidatedChatRequest::parse(eos.as_bytes())
                 .unwrap()
+                .common
                 .ignore_eos
         );
 
@@ -1240,18 +1086,19 @@ mod tests {
         let valid = br#"{"model":"qwen","prompt":"2 + 2 =","max_tokens":32,"temperature":0.7,"top_p":0.9,"top_k":40,"min_p":0.05,"repetition_penalty":1.1,"stop":"END","stream":true,"stream_options":{"include_usage":true},"seed":42,"ignore_eos":true,"echo":false}"#;
         let p = ValidatedCompletionRequest::parse(valid).expect("valid completion request");
         assert_eq!(p.prompt, "2 + 2 =");
-        assert_eq!(p.requested_max_tokens, Some(32));
+        assert_eq!(p.common.requested_max_tokens, Some(32));
         assert!(
-            (p.sampling.temperature - 0.7).abs() < 1e-6 && (p.sampling.top_p - 0.9).abs() < 1e-6
+            (p.common.sampling.temperature - 0.7).abs() < 1e-6
+                && (p.common.sampling.top_p - 0.9).abs() < 1e-6
         );
-        assert_eq!((p.sampling.top_k, p.sampling.seed), (40, 42));
-        assert!((p.sampling.repetition_penalty - 1.1).abs() < 1e-6);
-        assert_eq!(p.stop_sequences, vec!["END"]);
-        assert!(p.stream && p.include_usage && p.ignore_eos);
+        assert_eq!((p.common.sampling.top_k, p.common.sampling.seed), (40, 42));
+        assert!((p.common.sampling.repetition_penalty - 1.1).abs() < 1e-6);
+        assert_eq!(p.common.stop_sequences, vec!["END"]);
+        assert!(p.common.stream && p.common.include_usage && p.common.ignore_eos);
 
         let arr = ValidatedCompletionRequest::parse(br#"{"prompt":["Hello raw prompt"]}"#).unwrap();
         assert_eq!(arr.prompt, "Hello raw prompt");
-        assert!(!arr.stream && !arr.ignore_eos);
+        assert!(!arr.common.stream && !arr.common.ignore_eos);
 
         cmpl_code(r#"{"prompt":""}"#, "empty_prompt");
         cmpl_code(r#"{"prompt":[]}"#, "empty_prompt");
@@ -1271,7 +1118,14 @@ mod tests {
 
     #[test]
     fn make_text_sse_chunk_matches_openai_text_completion_schema() {
-        let c = make_text_sse_chunk("cmpl-123-1", 1_700_000_000, "mock-model", " world", None);
+        let c = make_sse_chunk(
+            "cmpl-123-1",
+            1_700_000_000,
+            "mock-model",
+            SseChunkBody::Text(" world"),
+            Value::Null,
+            None,
+        );
         assert_eq!(c["id"], "cmpl-123-1");
         assert_eq!(c["object"], "text_completion");
         assert_eq!(c["created"], 1_700_000_000);
@@ -1282,7 +1136,14 @@ mod tests {
             c["choices"][0]["logprobs"].is_null() && c["choices"][0]["finish_reason"].is_null()
         );
 
-        let done = make_text_sse_chunk("cmpl-123-1", 1_700_000_000, "mock-model", "", Some("stop"));
+        let done = make_sse_chunk(
+            "cmpl-123-1",
+            1_700_000_000,
+            "mock-model",
+            SseChunkBody::Text(""),
+            Value::Null,
+            Some("stop"),
+        );
         assert_eq!(done["choices"][0]["finish_reason"], "stop");
     }
 

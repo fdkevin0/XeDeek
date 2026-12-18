@@ -12,6 +12,8 @@ use std::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle, Thread};
 
+use crate::scratch::SyncMutPtr;
+
 const SPIN_LIMIT: u32 = 200_000;
 
 /// Detected CPU core topology with physical cores spread round-robin across L3/CCD domains
@@ -50,13 +52,18 @@ impl CpuTopology {
 /// the process's `sched_getaffinity` mask (safe inside non-contiguous container / LXC `cpuset`s).
 #[must_use]
 pub fn detect_cpu_topology() -> CpuTopology {
-    let allowed = allowed_cpu_ids();
-    let entries: Vec<(usize, i32, i32, usize)> = allowed
+    let entries: Vec<(usize, i32, i32, usize)> = allowed_cpu_ids()
         .into_iter()
         .map(|cpu| {
-            let pkg_id = read_sysfs_i32(cpu, "topology/physical_package_id").unwrap_or(0);
-            let core_id = read_sysfs_i32(cpu, "topology/core_id").unwrap_or(cpu as i32);
-            let l3_id = read_sysfs_l3_domain(cpu).unwrap_or(pkg_id.max(0) as usize);
+            let pkg_id = read_cpu_sysfs(cpu, "topology/physical_package_id")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let core_id = read_cpu_sysfs(cpu, "topology/core_id")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(cpu as i32);
+            let l3_id = read_cpu_sysfs(cpu, "cache/index3/shared_cpu_list")
+                .and_then(|s| parse_min_cpu_in_list(&s))
+                .unwrap_or(pkg_id.max(0) as usize);
             (cpu, pkg_id, core_id, l3_id)
         })
         .collect();
@@ -146,15 +153,10 @@ fn allowed_cpu_ids() -> Vec<usize> {
     (0..hw).collect()
 }
 
-fn read_sysfs_i32(cpu: usize, rel: &str) -> Option<i32> {
-    let path = format!("/sys/devices/system/cpu/cpu{cpu}/{rel}");
-    fs::read_to_string(path).ok()?.trim().parse::<i32>().ok()
-}
-
-fn read_sysfs_l3_domain(cpu: usize) -> Option<usize> {
-    let path = format!("/sys/devices/system/cpu/cpu{cpu}/cache/index3/shared_cpu_list");
-    let text = fs::read_to_string(path).ok()?;
-    parse_min_cpu_in_list(&text)
+pub(crate) fn read_cpu_sysfs(cpu: usize, rel: &str) -> Option<String> {
+    let text = fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/{rel}")).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn parse_min_cpu_in_list(list: &str) -> Option<usize> {
@@ -265,21 +267,18 @@ impl SpinPool {
         }
 
         let worker_count = count - 1;
-        let mut parked = Vec::with_capacity(worker_count);
-        let mut done_epochs = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
-            parked.push(CacheAligned(AtomicBool::new(false)));
-            done_epochs.push(CacheAligned(AtomicU64::new(0)));
-        }
-
         let shared = Arc::new(PoolShared {
             num_threads: count,
             epoch: CacheAligned(AtomicU64::new(0)),
-            done_epochs,
+            done_epochs: (0..worker_count)
+                .map(|_| CacheAligned(AtomicU64::new(0)))
+                .collect(),
             stop: CacheAligned(AtomicBool::new(false)),
             task_ptr: CacheAligned(AtomicPtr::new(std::ptr::null_mut())),
             task_fn: CacheAligned(AtomicPtr::new(std::ptr::null_mut())),
-            parked,
+            parked: (0..worker_count)
+                .map(|_| CacheAligned(AtomicBool::new(false)))
+                .collect(),
             worker_panic: std::sync::Mutex::new(None),
         });
 
@@ -408,16 +407,6 @@ impl SpinPool {
     where
         F: Fn(usize, usize, usize, &mut [T]) + Sync,
     {
-        struct DisjointMutPtr<T>(*mut T);
-        impl<T> DisjointMutPtr<T> {
-            fn ptr(&self) -> *mut T {
-                self.0
-            }
-        }
-        // SAFETY: Each worker accesses a strictly disjoint index sub-range of `slice`
-        // and `SpinPool::run` joins all workers before `slice` borrow ends.
-        unsafe impl<T: Send> Sync for DisjointMutPtr<T> {}
-
         let len = slice.len();
         if len == 0 {
             return;
@@ -428,12 +417,14 @@ impl SpinPool {
             f(0, self.shared.num_threads, 0, slice);
             return;
         }
-        let base = DisjointMutPtr(slice.as_mut_ptr());
+        let base = SyncMutPtr::new(slice.as_mut_ptr());
         self.run(|tid, nt| {
-            let ub = (units * tid) / nt;
-            let ue = (units * (tid + 1)) / nt;
-            let start = ub * gran;
-            let end = if tid + 1 == nt { len } else { ue * gran };
+            let start = ((units * tid) / nt) * gran;
+            let end = if tid + 1 == nt {
+                len
+            } else {
+                ((units * (tid + 1)) / nt) * gran
+            };
             if start >= end {
                 return;
             }

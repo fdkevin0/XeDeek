@@ -5,16 +5,14 @@ use std::path::Path;
 use xedeek_core::ModelConfig;
 use xedeek_l0::{DeviceArena, DeviceBuffer, ImmediateList, L0Context, PinnedHostBuffer};
 
+use crate::arena_upload::alloc_arena_slices;
 use crate::causal_target::{upload_buf, upload_bytes_arena, with_upload_ring};
-use crate::flash_next::loader::ple::{reserve_if, reserve_many, slices_from};
 use crate::flash_next::model_config_types::{FlashNextLoadOptions, MAX_FLASH_NEXT_BATCH_SIZE};
 use crate::flash_next::model_types::{
     align64, BatchDecodeScratch, DevSlice, FlashNextKvPool, QsaHostSparseKv, QsaLayerKvBuffers,
     WorkspaceSlices,
 };
-use crate::flash_next::moe_packs::{
-    DispatchPack, RoutedPack, DEV_HOT_META_SIZE_BYTES, GPU_VERIFY_TOPK, SIZEOF_BATCH_ROUTED_PACK,
-};
+use crate::flash_next::moe_packs::{DispatchPack, RoutedPack, GPU_VERIFY_TOPK};
 use crate::flash_next::multimodal::build_1d_rope_cos_sin;
 use crate::flash_next::prep::budget::{
     host_sparse_kv_vram_cap_for_layers, MAX_VERIFY_M, PREFILL_CHUNK_M,
@@ -183,17 +181,9 @@ pub(crate) fn alloc_kv_buffers(
         list.synchronize()?;
         (None, Vec::new())
     };
-    let batch_scratch = if slots > 1 {
-        Some(BatchDecodeScratch {
-            d_batch_routed_pack: dev(SIZEOF_BATCH_ROUTED_PACK)?,
-            h_batch_routed_pack: pin(SIZEOF_BATCH_ROUTED_PACK)?,
-            d_dev_hot_batch_meta: dev(DEV_HOT_META_SIZE_BYTES)?,
-            h_topk_vals: pin(slots * GPU_VERIFY_TOPK * 4)?,
-            h_topk_ids: pin(slots * GPU_VERIFY_TOPK * 4)?,
-        })
-    } else {
-        None
-    };
+    let batch_scratch = (slots > 1)
+        .then(|| BatchDecodeScratch::alloc(ctx, slots * GPU_VERIFY_TOPK * 4))
+        .transpose()?;
     Ok(AllocatedKvBuffers {
         kv_layers,
         d_kv_page_table,
@@ -226,7 +216,6 @@ pub(crate) fn alloc_workspace(
     flags: (bool, bool, bool),
 ) -> Result<(DeviceArena, WorkspaceSlices), EngineError> {
     let ((max_ctx, max_batch, dhc_lr, dhc_upk, cap), (need_planar, gn, dn)) = (dims, flags);
-    let mut a = DeviceArena::for_device(ctx);
     let nz = |v: u32, d: usize| if v > 0 { v as usize } else { d };
     let (h, top_k, m, vocab) = (
         cfg.hidden_size as usize,
@@ -292,30 +281,51 @@ pub(crate) fn alloc_workspace(
         std::mem::size_of::<DispatchPack>(),
         2048,
     );
-    let core = reserve_many(
-        &mut a,
+    let hp = cap >= 2;
+    let opt_sz = |c: bool, n: usize| if c { n } else { 0 };
+    let (
+        mut a,
+        [rope_cos, rope_sin, x_hc, x_in, norm, hc_post, phase, gqa_split_scratch, qsa_q_idx, qsa_k_idx_causal, qsa_scores, qsa_indices, qsa_count, shared_mid, shared_out, shared_hc_post, moe_mid, moe_out, y_cpu, router_logits, routed_pack, hot_pack, logits_f32, logits_f16, out_token, argmax_vals, argmax_idxs, pcie_gu_qw, pcie_gu_sc, pcie_gu_gs, pcie_dn_qw, pcie_dn_sc, pcie_dn_gs, qkv_planar],
+    ) = alloc_arena_slices(
+        ctx,
+        DeviceArena::for_device(ctx),
         [
-            rp, rp, hc_b, h_b, h_b, m16, phase_b, gqa_b, iq, ik, isc, ii, ic, sm, h_b, m16, mm,
-            h_b, h_b, rl, rpk, hpk, lf32, lf16, 4, am, am,
+            rp,
+            rp,
+            hc_b,
+            h_b,
+            h_b,
+            m16,
+            phase_b,
+            gqa_b,
+            iq,
+            ik,
+            isc,
+            ii,
+            ic,
+            sm,
+            h_b,
+            m16,
+            mm,
+            h_b,
+            h_b,
+            rl,
+            rpk,
+            hpk,
+            lf32,
+            lf16,
+            4,
+            am,
+            am,
+            opt_sz(hp, cap * ep[0]),
+            opt_sz(hp, cap * ep[1]),
+            opt_sz(hp && gn, cap * 8),
+            opt_sz(hp, cap * ep[2]),
+            opt_sz(hp, cap * ep[3]),
+            opt_sz(hp && dn, cap * 4),
+            opt_sz(need_planar, qkv_b),
         ],
     )?;
-    let hp = cap >= 2;
-    let mut rif = |c, n| reserve_if(&mut a, c, n);
-    let opt = [
-        rif(hp, cap * ep[0])?,
-        rif(hp, cap * ep[1])?,
-        rif(hp && gn, cap * 8)?,
-        rif(hp, cap * ep[2])?,
-        rif(hp, cap * ep[3])?,
-        rif(hp && dn, cap * 4)?,
-        rif(need_planar, qkv_b)?,
-    ];
-
-    a.materialize(ctx)?;
-    let [rope_cos, rope_sin, x_hc, x_in, norm, hc_post, phase, gqa_split_scratch, qsa_q_idx, qsa_k_idx_causal, qsa_scores, qsa_indices, qsa_count, shared_mid, shared_out, shared_hc_post, moe_mid, moe_out, y_cpu, router_logits, routed_pack, hot_pack, logits_f32, logits_f16, out_token, argmax_vals, argmax_idxs] =
-        slices_from(&a, core)?;
-    let [pcie_gu_qw, pcie_gu_sc, pcie_gu_gs, pcie_dn_qw, pcie_dn_sc, pcie_dn_gs, qkv_planar] =
-        slices_from(&a, opt)?;
     let (cos_b, sin_b) = build_1d_rope_cos_sin(max_ctx, half_rot, cfg.rope_theta);
     with_upload_ring(ctx, list, |ring, list| {
         upload_bytes_arena(&mut a, list, ring, rope_cos, &cos_b)?;

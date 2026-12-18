@@ -1,9 +1,6 @@
-#include "kernels/esimd_dflash2.hpp"
-
 #include <cmath>
 #include <cstdint>
 #include <limits>
-#include <stdexcept>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/sycl.hpp>
 #include <type_traits>
@@ -12,6 +9,12 @@
 #include "kernels/esimd_quant_primitives.hpp"
 
 namespace xedeek::kernels {
+
+inline constexpr int kDFlash2MaxBlock = 16;
+inline constexpr int kDFlash2ConvGroupSize = 16;
+inline constexpr int kDFlash2TopK = 16;
+inline constexpr int kDFlash2TopKBlocks = 32;
+inline constexpr int kGpuVerifyTopK = 64;
 
 namespace esimd = sycl::ext::intel::esimd;
 namespace xmx = sycl::ext::intel::esimd::xmx;
@@ -242,10 +245,6 @@ template <typename LogitT>
 sycl::event launch_gpu_topk64_logits_impl(sycl::queue& q, const LogitT* d_logits,
                                           float* d_topk_vals, int32_t* d_topk_ids, int m,
                                           int vocab) {
-  if (m <= 0 || m > kDFlash2MaxBlock || vocab <= 0 || d_logits == nullptr ||
-      d_topk_vals == nullptr || d_topk_ids == nullptr) {
-    throw std::invalid_argument("launch_gpu_topk64_logits: invalid arguments");
-  }
   constexpr int kK = kGpuVerifyTopK;
   constexpr int kThreads = 64;
   constexpr uint32_t kSlmValsOff = 0u;
@@ -941,32 +940,37 @@ sycl::event launch_dflash2_fused_conv_finish_rmsnorm_fast(sycl::queue& q, const 
       });
 }
 
-template <int... Vals, typename Fn>
-inline sycl::event dispatch_1_to_8(int val, Fn&& fn) {
-  sycl::event ev;
-  bool matched = false;
-  (void)((!matched && val == Vals ? (ev = fn(std::integral_constant<int, Vals>{}), matched = true)
-                                  : false) ||
-         ...);
-  if (!matched) {
-    constexpr int kLast = (Vals, ...);
-    ev = fn(std::integral_constant<int, kLast>{});
-  }
-  return ev;
+template <int... Bs>
+void anchor_dflash2_prep(void (**&out)()) {
+  ((*out++ = reinterpret_cast<void (*)()>(&launch_dflash2_fused_rmsnorm_conv_prep_impl<Bs>),
+    *out++ = reinterpret_cast<void (*)()>(&launch_dflash2_fused_conv_proj_prep_impl<Bs>)),
+   ...);
+}
+
+template <int T, int C>
+void anchor_dflash2_norm_combo(void (**&out)()) {
+  *out++ = reinterpret_cast<void (*)()>(&launch_dflash2_rmsnorm_f32_to_f16_fast<T, C>);
+  *out++ =
+      reinterpret_cast<void (*)()>(&launch_dflash2_fused_conv_finish_rmsnorm_fast<T, C, false>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_dflash2_fused_conv_finish_rmsnorm_fast<T, C, true>);
 }
 
 }  // namespace
+
+void anchor_dflash2_kernels(void (**out)()) {
+  *out++ = reinterpret_cast<void (*)()>(&launch_gpu_topk64_logits_impl<sycl::half>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_gpu_topk64_logits_impl<float>);
+  anchor_dflash2_prep<1, 2, 3, 4, 5, 6, 7, 8>(out);
+  anchor_dflash2_norm_combo<32, 1>(out);
+  anchor_dflash2_norm_combo<64, 1>(out);
+  anchor_dflash2_norm_combo<64, 2>(out);
+}
 
 sycl::event launch_dflash2_topk_candidates(sycl::queue& q, const float* logits, float* out_vals,
                                            int32_t* out_ids, const uint32_t* draft_vocab_map,
                                            float* scratch_vals, int32_t* scratch_ids,
                                            int block_size, int vocab,
                                            sycl::event* stage1_event_out) {
-  if (block_size <= 0 || block_size > kDFlash2MaxBlock || vocab < kDFlash2TopK ||
-      logits == nullptr || out_vals == nullptr || out_ids == nullptr || scratch_vals == nullptr ||
-      scratch_ids == nullptr) {
-    throw std::invalid_argument("launch_dflash2_topk_candidates: invalid arguments");
-  }
   constexpr int kThreads = 16;
   sycl::event ev1 = q.parallel_for(
       sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(block_size),
@@ -984,36 +988,10 @@ sycl::event launch_dflash2_topk_candidates(sycl::queue& q, const float* logits, 
                         });
 }
 
-sycl::event launch_dflash2_rmsnorm_f32_to_f16(sycl::queue& q, const float* x_f32,
-                                              const float* weight, sycl::half* out_f16, int m,
-                                              int hidden, float eps) {
-  if (m <= 0 || hidden < 64 || (hidden % 32) != 0) {
-    throw std::invalid_argument("launch_dflash2_rmsnorm_f32_to_f16: invalid m or hidden");
-  }
-  if ((hidden % 64) == 0 && hidden <= 8192 && (reinterpret_cast<uintptr_t>(x_f32) % 32u) == 0u &&
-      (reinterpret_cast<uintptr_t>(weight) % 32u) == 0u &&
-      (reinterpret_cast<uintptr_t>(out_f16) % 32u) == 0u) {
-    if (hidden <= 2048) {
-      return launch_dflash2_rmsnorm_f32_to_f16_fast<32, 1>(q, x_f32, weight, out_f16, m, hidden,
-                                                           eps);
-    }
-    if (hidden <= 4096) {
-      return launch_dflash2_rmsnorm_f32_to_f16_fast<64, 1>(q, x_f32, weight, out_f16, m, hidden,
-                                                           eps);
-    }
-    return launch_dflash2_rmsnorm_f32_to_f16_fast<64, 2>(q, x_f32, weight, out_f16, m, hidden, eps);
-  }
-  throw std::invalid_argument(
-      "launch_dflash2_rmsnorm_f32_to_f16 requires hidden%64==0, hidden<=8192, and 32B alignment");
-}
-
 sycl::event launch_dflash2_kv_append(sycl::queue& q, const sycl::half* kv_in, const float* k_norm,
                                      const float* rope_lo, const float* rope_hi, sycl::half* k_ctx,
                                      sycl::half* v_ctx, int m, int pos_start, int n_kv_heads,
                                      int kv_ring_cap, float rms_eps) {
-  if (m <= 0 || n_kv_heads <= 0 || kv_ring_cap < 0) {
-    throw std::invalid_argument("launch_dflash2_kv_append: invalid m, n_kv_heads, or kv_ring_cap");
-  }
   const int kv_dim = n_kv_heads * kHeadDim;
   const int ring_mask =
       (kv_ring_cap > 0 && (kv_ring_cap & (kv_ring_cap - 1)) == 0) ? (kv_ring_cap - 1) : 0;
@@ -1052,11 +1030,6 @@ sycl::event launch_dflash2_topk_candidates_f16(sycl::queue& q, const sycl::half*
                                                float* out_vals, int32_t* out_ids,
                                                const uint32_t* draft_vocab_map, float* scratch_vals,
                                                int32_t* scratch_ids, int block_size, int vocab) {
-  if (block_size <= 0 || block_size > kDFlash2MaxBlock || vocab < kDFlash2TopK ||
-      logits_f16 == nullptr || out_vals == nullptr || out_ids == nullptr ||
-      scratch_vals == nullptr || scratch_ids == nullptr) {
-    throw std::invalid_argument("launch_dflash2_topk_candidates_f16: invalid arguments");
-  }
   constexpr int kThreads = 16;
   q.parallel_for(
       sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(block_size),
@@ -1076,9 +1049,6 @@ sycl::event launch_dflash2_topk_candidates_f16(sycl::queue& q, const sycl::half*
 sycl::event launch_dflash2_selector_gates(sycl::queue& q, const sycl::half* final_hidden,
                                           const sycl::half* h_proj, float* out_gates, int steps,
                                           int rank, int hidden) {
-  if (steps <= 0 || steps > kDFlash2MaxBlock || rank <= 0 || hidden < 64 || (hidden % 64) != 0) {
-    throw std::invalid_argument("launch_dflash2_selector_gates: invalid args");
-  }
   constexpr int kLocal = 16;
   const int global_r = ((rank + kLocal - 1) / kLocal) * kLocal;
   return q.parallel_for(
@@ -1101,88 +1071,12 @@ sycl::event launch_dflash2_selector_gates(sycl::queue& q, const sycl::half* fina
       });
 }
 
-sycl::event launch_gpu_topk64_logits_f16(sycl::queue& q, const sycl::half* d_logits_f16,
-                                         float* d_topk_vals, int32_t* d_topk_ids, int m,
-                                         int vocab) {
-  return launch_gpu_topk64_logits_impl<sycl::half>(q, d_logits_f16, d_topk_vals, d_topk_ids, m,
-                                                   vocab);
-}
-
-sycl::event launch_gpu_topk64_logits_f32(sycl::queue& q, const float* d_logits_f32,
-                                         float* d_topk_vals, int32_t* d_topk_ids, int m,
-                                         int vocab) {
-  return launch_gpu_topk64_logits_impl<float>(q, d_logits_f32, d_topk_vals, d_topk_ids, m, vocab);
-}
-
-sycl::event launch_dflash2_fused_conv_proj_prep(
-    sycl::queue& q, const sycl::half* norm_x, const sycl::half* conv_base,
-    const uint32_t* conv_proj_w, const sycl::half* conv_proj_s, sycl::half* out_delta_kernels,
-    sycl::half* out_conv_f16, int block_size, int hidden) {
-  if (block_size <= 0 || block_size > kDFlash2MaxBlock || hidden < 64 || (hidden % 64) != 0 ||
-      norm_x == nullptr || conv_base == nullptr || conv_proj_w == nullptr ||
-      conv_proj_s == nullptr || out_delta_kernels == nullptr || out_conv_f16 == nullptr) {
-    throw std::invalid_argument("launch_dflash2_fused_conv_proj_prep: invalid arguments");
-  }
-  if (block_size <= 8 && (hidden % 256) == 0) {
-    return dispatch_1_to_8<1, 2, 3, 4, 5, 6, 7, 8>(block_size, [&](auto mt) {
-      return launch_dflash2_fused_conv_proj_prep_impl<decltype(mt)::value>(
-          q, norm_x, conv_base, conv_proj_w, conv_proj_s, out_delta_kernels, out_conv_f16, hidden);
-    });
-  }
-  throw std::invalid_argument(
-      "launch_dflash2_fused_conv_proj_prep: requires block_size <= 8 and hidden % 128 == 0");
-}
-
-sycl::event launch_dflash2_fused_rmsnorm_conv_prep(
-    sycl::queue& q, const float* residual_f32, const float* norm_w, const sycl::half* conv_base,
-    const uint32_t* conv_proj_w, const sycl::half* conv_proj_s, sycl::half* out_delta_kernels,
-    sycl::half* out_conv_f16, int block_size, int hidden, float eps, sycl::half* out_norm_f16) {
-  if (block_size <= 0 || block_size > kDFlash2MaxBlock || hidden < 64 || (hidden % 64) != 0 ||
-      residual_f32 == nullptr || norm_w == nullptr || out_conv_f16 == nullptr) {
-    throw std::invalid_argument("launch_dflash2_fused_rmsnorm_conv_prep: invalid arguments");
-  }
-  if (conv_base == nullptr || conv_proj_w == nullptr || conv_proj_s == nullptr) {
-    sycl::event ev = launch_dflash2_rmsnorm_f32_to_f16(q, residual_f32, norm_w, out_conv_f16,
-                                                       block_size, hidden, eps);
-    if (out_norm_f16 != nullptr && out_norm_f16 != out_conv_f16) {
-      ev = q.memcpy(
-          out_norm_f16, out_conv_f16,
-          static_cast<size_t>(block_size) * static_cast<size_t>(hidden) * sizeof(sycl::half));
-    }
-    return ev;
-  }
-  if (out_delta_kernels == nullptr) {
-    throw std::invalid_argument(
-        "launch_dflash2_fused_rmsnorm_conv_prep: out_delta_kernels required");
-  }
-  if (out_norm_f16 != nullptr && out_norm_f16 != out_conv_f16) {
-    launch_dflash2_rmsnorm_f32_to_f16(q, residual_f32, norm_w, out_norm_f16, block_size, hidden,
-                                      eps);
-    return launch_dflash2_fused_conv_proj_prep(q, out_norm_f16, conv_base, conv_proj_w, conv_proj_s,
-                                               out_delta_kernels, out_conv_f16, block_size, hidden);
-  }
-  if (block_size <= 8 && (hidden % 256) == 0) {
-    return dispatch_1_to_8<1, 2, 3, 4, 5, 6, 7, 8>(block_size, [&](auto mt) {
-      return launch_dflash2_fused_rmsnorm_conv_prep_impl<decltype(mt)::value>(
-          q, residual_f32, norm_w, conv_base, conv_proj_w, conv_proj_s, out_delta_kernels,
-          out_conv_f16, hidden, eps, out_norm_f16);
-    });
-  }
-  throw std::invalid_argument(
-      "launch_dflash2_fused_rmsnorm_conv_prep: B>8 or hidden%256!=0 requires distinct "
-      "out_norm_f16");
-}
-
 sycl::event launch_dflash2_fused_qkv_bidir_attn_dev(
     sycl::queue& q, const sycl::half* qkv, const float* q_norm, const float* k_norm,
     const float* rope_lo, const float* rope_hi, const sycl::half* k_ctx, const sycl::half* v_ctx,
     sycl::half* attn_out, const int32_t* pos_ctx_dev, int block_size, int n_heads, int n_kv_heads,
     int head_dim, int sliding_window, bool causal_block, int kv_ring_cap, float rms_eps) {
-  if (block_size <= 0 || block_size > kDFlash2MaxBlock || n_heads <= 0 || n_kv_heads <= 0 ||
-      (n_heads % n_kv_heads) != 0 || head_dim != kHeadDim || qkv == nullptr ||
-      attn_out == nullptr || pos_ctx_dev == nullptr || kv_ring_cap < 0) {
-    throw std::invalid_argument("launch_dflash2_fused_qkv_bidir_attn_dev: invalid args");
-  }
+  (void)head_dim;
   const int gqa_ratio = n_heads / n_kv_heads;
   const int q_dim = n_heads * kHeadDim;
   const int kv_dim = n_kv_heads * kHeadDim;
@@ -1292,47 +1186,6 @@ sycl::event launch_dflash2_fused_qkv_bidir_attn_dev(
                                                esimd::simd<sycl::half, kSlice>(out_acc * inv_l),
                                                xedeek::esimd_lsc::kStoreStream16);
       });
-}
-
-sycl::event launch_dflash2_fused_conv_finish_rmsnorm(sycl::queue& q, const sycl::half* x_in,
-                                                     const sycl::half* base_kernel_finish,
-                                                     const sycl::half* delta_kernels,
-                                                     float* residual_f32, const float* norm_w,
-                                                     sycl::half* out_norm_f16, int block_size,
-                                                     int hidden, float eps, int norm_row_offset,
-                                                     int norm_rows) {
-  const int eff_norm_rows = (norm_rows < 0) ? (block_size - norm_row_offset) : norm_rows;
-  if (block_size <= 0 || block_size > kDFlash2MaxBlock || hidden < 64 || (hidden % 64) != 0 ||
-      x_in == nullptr || residual_f32 == nullptr || norm_w == nullptr || out_norm_f16 == nullptr ||
-      norm_row_offset < 0 || eff_norm_rows < 0 || norm_row_offset + eff_norm_rows > block_size) {
-    throw std::invalid_argument("launch_dflash2_fused_conv_finish_rmsnorm: invalid arguments");
-  }
-  const bool has_conv = (base_kernel_finish != nullptr && delta_kernels != nullptr);
-  if (hidden <= 8192 && (reinterpret_cast<uintptr_t>(x_in) % 32u) == 0u &&
-      (reinterpret_cast<uintptr_t>(residual_f32) % 32u) == 0u &&
-      (reinterpret_cast<uintptr_t>(norm_w) % 32u) == 0u &&
-      (reinterpret_cast<uintptr_t>(out_norm_f16) % 32u) == 0u &&
-      (!has_conv || (reinterpret_cast<uintptr_t>(base_kernel_finish) % 32u) == 0u)) {
-    auto call = [&](auto t, auto c) {
-      return has_conv ? launch_dflash2_fused_conv_finish_rmsnorm_fast<decltype(t)::value,
-                                                                      decltype(c)::value, true>(
-                            q, x_in, base_kernel_finish, delta_kernels, residual_f32, norm_w,
-                            out_norm_f16, block_size, hidden, eps, norm_row_offset, eff_norm_rows)
-                      : launch_dflash2_fused_conv_finish_rmsnorm_fast<decltype(t)::value,
-                                                                      decltype(c)::value, false>(
-                            q, x_in, base_kernel_finish, delta_kernels, residual_f32, norm_w,
-                            out_norm_f16, block_size, hidden, eps, norm_row_offset, eff_norm_rows);
-    };
-    if (hidden <= 2048) {
-      return call(std::integral_constant<int, 32>{}, std::integral_constant<int, 1>{});
-    }
-    if (hidden <= 4096) {
-      return call(std::integral_constant<int, 64>{}, std::integral_constant<int, 1>{});
-    }
-    return call(std::integral_constant<int, 64>{}, std::integral_constant<int, 2>{});
-  }
-  throw std::invalid_argument(
-      "launch_dflash2_fused_conv_finish_rmsnorm: requires hidden <= 8192 and hidden % 64 == 0");
 }
 
 }  // namespace xedeek::kernels

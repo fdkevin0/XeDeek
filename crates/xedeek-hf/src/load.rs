@@ -17,8 +17,8 @@ use xedeek_core::TensorDType;
 use crate::config_parse::{HfPleDtype, HfPleMeta, PleRamQuant};
 use crate::prequant::{
     deinterleave_nvfp4_q_gate, deinterleave_w4a16_q_gate, load_linear_as_w4a16, load_nvfp4_matrix,
-    load_prequant_matrix, loader_has_nvfp4, loader_has_prequant, MoeQuantMode, PackedNvfp4Matrix,
-    PackedW4Matrix,
+    load_prequant_matrix, loader_has_nvfp4, loader_has_prequant, MoeQuantMode, PackedMatrix,
+    PackedNvfp4Matrix,
 };
 use crate::quant_ext::{
     align_up_u64, bf16_bytes_to_f16_bytes, bf16_bytes_to_f32, dequant_fp8_block_generic,
@@ -84,7 +84,7 @@ impl PackedLinear {
         }
     }
 
-    pub(crate) fn from_w4(m: PackedW4Matrix) -> Self {
+    pub(crate) fn from_w4(m: PackedMatrix) -> Self {
         Self::W4a16 {
             rows: m.rows,
             cols: m.cols,
@@ -443,25 +443,26 @@ fn load_linear_or_fp8_f32(
     load_f32_or_fp8(loader, prefix, None)
 }
 
-pub(crate) fn load_linear_with_fallback<F>(
+fn load_linear_inner<F>(
     loader: &SafetensorsLoader,
     prefix: &str,
     fallback_dtype: TensorDType,
-    check_fp8_scale_inv: bool,
+    allow_nvfp4: bool,
+    allow_prequant: bool,
+    has_fp8_scale: bool,
     load_fallback: F,
 ) -> Result<PackedLinear, HfError>
 where
     F: FnOnce(&SafetensorsLoader, &str) -> Result<(Vec<usize>, Vec<f32>), HfError>,
 {
-    if loader_has_nvfp4(loader, prefix) {
+    if allow_nvfp4 && loader_has_nvfp4(loader, prefix) {
         return Ok(PackedLinear::from_nvfp4(load_nvfp4_matrix(loader, prefix)?));
     }
-    if loader_has_prequant(loader, prefix) {
+    if allow_prequant && loader_has_prequant(loader, prefix) {
         return Ok(PackedLinear::from_w4(load_linear_as_w4a16(loader, prefix)?));
     }
     let w_key = format!("{prefix}.weight");
-    let has_scale_inv = check_fp8_scale_inv && loader.has(&format!("{prefix}.weight_scale_inv"));
-    if !has_scale_inv {
+    if !has_fp8_scale && loader.has(&w_key) {
         let (_, _, info) = loader.tensor_info(&w_key)?;
         if info.dtype == "BF16"
             && info.shape.len() == 2
@@ -485,6 +486,28 @@ where
     pack_f32_linear(&w_f32, shape[0], shape[1], fallback_dtype)
 }
 
+pub(crate) fn load_linear_with_fallback<F>(
+    loader: &SafetensorsLoader,
+    prefix: &str,
+    fallback_dtype: TensorDType,
+    check_fp8_scale_inv: bool,
+    load_fallback: F,
+) -> Result<PackedLinear, HfError>
+where
+    F: FnOnce(&SafetensorsLoader, &str) -> Result<(Vec<usize>, Vec<f32>), HfError>,
+{
+    let has_scale_inv = check_fp8_scale_inv && loader.has(&format!("{prefix}.weight_scale_inv"));
+    load_linear_inner(
+        loader,
+        prefix,
+        fallback_dtype,
+        true,
+        true,
+        has_scale_inv,
+        load_fallback,
+    )
+}
+
 /// Loads one linear projection from `loader` at `prefix`, returning a typed [`PackedLinear`].
 pub fn load_linear(
     loader: &SafetensorsLoader,
@@ -497,25 +520,41 @@ pub fn load_linear(
     })
 }
 
-pub(crate) fn pack_bf16_linear(
-    raw_bf16: &[u8],
+fn pack_linear_pair(
     rows: usize,
     cols: usize,
     dtype: TensorDType,
+    pack_w4: impl FnOnce() -> Result<(Vec<u32>, Vec<u16>), HfError>,
+    pack_q8: impl FnOnce() -> Result<(Vec<u32>, Vec<u16>), HfError>,
 ) -> Result<PackedLinear, HfError> {
     match dtype {
         TensorDType::W4A16G128 => {
-            let (qw, sc) = quantize_pack_w4a16_g128_bf16(raw_bf16, rows, cols)?;
+            let (qw, sc) = pack_w4()?;
             Ok(PackedLinear::W4a16 { rows, cols, qw, sc })
         }
         TensorDType::Q8_0 => {
-            let (qw, sc) = quantize_pack_q8_g128_bf16(raw_bf16, rows, cols)?;
+            let (qw, sc) = pack_q8()?;
             Ok(PackedLinear::Q8 { rows, cols, qw, sc })
         }
         other => Err(HfError::UnsupportedDtype(format!(
             "unsupported dense linear target dtype {other:?}"
         ))),
     }
+}
+
+pub(crate) fn pack_bf16_linear(
+    raw_bf16: &[u8],
+    rows: usize,
+    cols: usize,
+    dtype: TensorDType,
+) -> Result<PackedLinear, HfError> {
+    pack_linear_pair(
+        rows,
+        cols,
+        dtype,
+        || quantize_pack_w4a16_g128_bf16(raw_bf16, rows, cols),
+        || quantize_pack_q8_g128_bf16(raw_bf16, rows, cols),
+    )
 }
 
 /// Quantizes a row-major FP32 matrix `[rows, cols]` into [`PackedLinear`] (`W4A16G128` or `Q8_0`).
@@ -525,19 +564,13 @@ pub fn pack_f32_linear(
     cols: usize,
     dtype: TensorDType,
 ) -> Result<PackedLinear, HfError> {
-    match dtype {
-        TensorDType::W4A16G128 => {
-            let (qw, sc) = quantize_pack_w4a16_g128(w_f32, rows, cols)?;
-            Ok(PackedLinear::W4a16 { rows, cols, qw, sc })
-        }
-        TensorDType::Q8_0 => {
-            let (qw, sc) = quantize_pack_q8_g128(w_f32, rows, cols)?;
-            Ok(PackedLinear::Q8 { rows, cols, qw, sc })
-        }
-        other => Err(HfError::UnsupportedDtype(format!(
-            "unsupported dense linear target dtype {other:?}"
-        ))),
-    }
+    pack_linear_pair(
+        rows,
+        cols,
+        dtype,
+        || quantize_pack_w4a16_g128(w_f32, rows, cols),
+        || quantize_pack_q8_g128(w_f32, rows, cols),
+    )
 }
 
 /// Loads and fuses three projections (`q_prefix`, `k_prefix`, `v_prefix`) along output rows.
@@ -1002,6 +1035,16 @@ pub(crate) fn assemble_expert_bank_nvfp4(
     }
 }
 
+pub(crate) fn concat_u32_and<S: Copy>(parts: Vec<(Vec<u32>, Vec<S>)>) -> (Vec<u32>, Vec<S>) {
+    let mut qw = Vec::with_capacity(parts.iter().map(|(q, _)| q.len()).sum());
+    let mut sc = Vec::with_capacity(parts.iter().map(|(_, s)| s.len()).sum());
+    for (q, s) in parts {
+        qw.extend_from_slice(&q);
+        sc.extend_from_slice(&s);
+    }
+    (qw, sc)
+}
+
 pub(crate) fn assemble_expert_bank_w4_or_w3(
     parts: Vec<(Vec<u32>, Vec<u16>)>,
     num_experts: usize,
@@ -1009,12 +1052,7 @@ pub(crate) fn assemble_expert_bank_w4_or_w3(
     cols: usize,
     dtype: TensorDType,
 ) -> PackedExpertBank {
-    let mut qw = Vec::with_capacity(parts.iter().map(|(q, _)| q.len()).sum());
-    let mut sc = Vec::with_capacity(parts.iter().map(|(_, s)| s.len()).sum());
-    for (q, s) in parts {
-        qw.extend_from_slice(&q);
-        sc.extend_from_slice(&s);
-    }
+    let (qw, sc) = concat_u32_and(parts);
     match dtype {
         TensorDType::W3A16G64 => PackedExpertBank::W3a16 {
             num_experts,
@@ -1033,43 +1071,28 @@ pub(crate) fn assemble_expert_bank_w4_or_w3(
     }
 }
 
+const fn w4_or_q8_dtype(use_q8: bool) -> TensorDType {
+    if use_q8 {
+        TensorDType::Q8_0
+    } else {
+        TensorDType::W4A16G128
+    }
+}
+
 fn load_w4_or_q8_direct(
     loader: &SafetensorsLoader,
     prefix: &str,
     use_q8: bool,
 ) -> Result<(usize, usize, Vec<u8>, Vec<u8>), HfError> {
-    if !use_q8 && loader_has_prequant(loader, prefix) {
-        let m = load_linear_as_w4a16(loader, prefix)?;
-        return Ok((
-            m.rows,
-            m.cols,
-            cast_slice::<u32, u8>(&m.qw).to_vec(),
-            cast_slice::<u16, u8>(&m.sc).to_vec(),
-        ));
-    }
-    let dt = if use_q8 {
-        TensorDType::Q8_0
-    } else {
-        TensorDType::W4A16G128
-    };
-    let w_key = format!("{prefix}.weight");
-    let use_bf16 = loader.has(&w_key)
-        && find_fp8_scale_key(loader, prefix).is_none()
-        && loader
-            .tensor_info(&w_key)
-            .is_ok_and(|(_, _, i)| i.dtype == "BF16" && i.shape.len() == 2);
-    let packed = if use_bf16 {
-        let (raw_info, raw_bf16) = loader.load_raw_bytes(&w_key)?;
-        pack_bf16_linear(&raw_bf16, raw_info.shape[0], raw_info.shape[1], dt)?
-    } else {
-        let (sh, vals) = load_linear_or_fp8_f32(loader, prefix)?;
-        if sh.len() != 2 {
-            return Err(HfError::InvalidShape(format!(
-                "expected 2D linear weight for {prefix}, got {sh:?}"
-            )));
-        }
-        pack_f32_linear(&vals, sh[0], sh[1], dt)?
-    };
+    let packed = load_linear_inner(
+        loader,
+        prefix,
+        w4_or_q8_dtype(use_q8),
+        false,
+        !use_q8,
+        find_fp8_scale_key(loader, prefix).is_some(),
+        load_linear_or_fp8_f32,
+    )?;
     Ok((
         packed.rows(),
         packed.cols(),
@@ -1165,11 +1188,7 @@ pub fn load_dynamic_hc(
                 })
                 .transpose()?;
             return Ok(DynamicHcPacked {
-                dtype: if use_q8 {
-                    TensorDType::Q8_0
-                } else {
-                    TensorDType::W4A16G128
-                },
+                dtype: w4_or_q8_dtype(use_q8),
                 lowrank: lr,
                 up_k_pad,
                 down_qw,
@@ -1217,11 +1236,7 @@ pub fn load_ple_proj(
         )));
     }
     Ok(PleProjPacked {
-        dtype: if use_q8 {
-            TensorDType::Q8_0
-        } else {
-            TensorDType::W4A16G128
-        },
+        dtype: w4_or_q8_dtype(use_q8),
         key_rows: kr,
         val_rows: vr,
         in_cols: kc,

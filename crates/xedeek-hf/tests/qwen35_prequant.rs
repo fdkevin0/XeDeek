@@ -1,35 +1,14 @@
 //! Offline unit test verifying pre-quantized AutoRound `W4A16_G128` `in_proj_{a,b}` dequantization
 //! via `load_tensor_f16_bytes` and `qwen3_5_moe` manifest inspection.
 
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
+mod common;
 
+use std::fs;
+
+use common::{write_st, StEntry};
 use tempfile::TempDir;
 use xedeek_core::{AttnGateType, ModelFamily};
-use xedeek_hf::{
-    dir_has_embedded_mtp, inspect_hf_dir, load_tensor_f16_bytes, write_safetensors,
-    SafetensorsLoader, SafetensorsOutputTensor,
-};
-
-type StEntry = (String, &'static str, Vec<usize>, Vec<u8>);
-
-fn write_st(path: &Path, entries: &[StEntry]) {
-    let map: BTreeMap<_, _> = entries
-        .iter()
-        .map(|(name, dtype, shape, data)| {
-            (
-                name.clone(),
-                SafetensorsOutputTensor {
-                    dtype,
-                    shape: shape.clone(),
-                    data: data.as_slice(),
-                },
-            )
-        })
-        .collect();
-    write_safetensors(path, &map, None).expect("write_safetensors");
-}
+use xedeek_hf::{dir_has_embedded_mtp, inspect_hf_dir, load_tensor_f16_bytes, SafetensorsLoader};
 
 fn autoround_sym_w4_entries(
     prefix: &str,

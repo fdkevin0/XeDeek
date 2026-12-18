@@ -4,6 +4,36 @@ use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
 
 use crate::types::{resolve_cpu_moe_isa, CpuMoeIsa, MoeWeightFormat};
 
+fn assert_group_slices(k: usize, grp: usize, x_len: usize, bias_len: usize) {
+    assert!(
+        k.is_multiple_of(grp),
+        "k ({k}) must be a multiple of group_size ({grp})"
+    );
+    assert!(x_len >= k, "x_f32 too short: {x_len} < {k}");
+    assert!(
+        bias_len >= k / grp,
+        "x_bias too short: {bias_len} < {}",
+        k / grp
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! dispatch_simd_isa {
+    ($isa:expr, $avx512:ident, $avx2:ident, ($($arg:expr),+ $(,)?)) => {
+        match $isa {
+            CpuMoeIsa::Avx512 => {
+                // SAFETY: Caller verified `avx512f` (+ `f16c` where required) and slice bounds.
+                return unsafe { $avx512($($arg),+) };
+            }
+            CpuMoeIsa::Avx2 => {
+                // SAFETY: Caller verified `avx2` (+ `f16c` where required) and slice bounds.
+                return unsafe { $avx2($($arg),+) };
+            }
+            CpuMoeIsa::Scalar => {}
+        }
+    };
+}
+
 /// Converts FP16 `x_f16[k]` to FP32 and precomputes group bias sums for `fmt`.
 pub fn prepare_x_f32(
     isa: CpuMoeIsa,
@@ -14,33 +44,16 @@ pub fn prepare_x_f32(
     k: usize,
 ) {
     let (grp, mul) = (fmt.group_size(), fmt.bias_scale());
-    assert!(
-        k.is_multiple_of(grp),
-        "k ({k}) must be a multiple of group_size ({grp})"
-    );
     assert!(x_f16.len() >= k, "x_f16 too short: {} < {k}", x_f16.len());
-    assert!(x_f32.len() >= k, "x_f32 too short: {} < {k}", x_f32.len());
-    assert!(
-        x_bias.len() >= k / grp,
-        "x_bias too short: {} < {}",
-        x_bias.len(),
-        k / grp
-    );
+    assert_group_slices(k, grp, x_f32.len(), x_bias.len());
     let isa = isa.clamp_to_supported();
     #[cfg(target_arch = "x86_64")]
-    match isa {
-        CpuMoeIsa::Avx512 => {
-            // SAFETY: `isa.clamp_to_supported()` verified `avx512f + f16c`, and all slices are bounds-checked above.
-            unsafe { prepare_x_f32_avx512(x_f16, x_f32, x_bias, k, grp, mul) };
-            return;
-        }
-        CpuMoeIsa::Avx2 => {
-            // SAFETY: `isa.clamp_to_supported()` verified `avx2 + f16c`, and all slices are bounds-checked above.
-            unsafe { prepare_x_f32_avx2(x_f16, x_f32, x_bias, k, grp, mul) };
-            return;
-        }
-        CpuMoeIsa::Scalar => {}
-    }
+    dispatch_simd_isa!(
+        isa,
+        prepare_x_f32_avx512,
+        prepare_x_f32_avx2,
+        (x_f16, x_f32, x_bias, k, grp, mul)
+    );
     let _ = isa;
     for (kg, bias_slot) in x_bias.iter_mut().enumerate().take(k / grp) {
         let base = kg * grp;
@@ -63,36 +76,18 @@ pub fn prepare_x_bias_from_f32(
     k: usize,
 ) {
     let (grp, mul) = (fmt.group_size(), fmt.bias_scale());
-    assert!(
-        k.is_multiple_of(grp),
-        "k ({k}) must be a multiple of group_size ({grp})"
-    );
-    assert!(x_f32.len() >= k, "x_f32 too short: {} < {k}", x_f32.len());
-    assert!(
-        x_bias.len() >= k / grp,
-        "x_bias too short: {} < {}",
-        x_bias.len(),
-        k / grp
-    );
+    assert_group_slices(k, grp, x_f32.len(), x_bias.len());
     let isa = isa.clamp_to_supported();
     #[cfg(target_arch = "x86_64")]
-    match isa {
-        CpuMoeIsa::Avx512 => {
-            // SAFETY: `isa.clamp_to_supported()` verified `avx512f`, and all slices are bounds-checked above.
-            unsafe { prepare_x_bias_from_f32_avx512(x_f32, x_bias, k, grp, mul) };
-            return;
-        }
-        CpuMoeIsa::Avx2 => {
-            // SAFETY: `isa.clamp_to_supported()` verified `avx2`, and all slices are bounds-checked above.
-            unsafe { prepare_x_bias_from_f32_avx2(x_f32, x_bias, k, grp, mul) };
-            return;
-        }
-        CpuMoeIsa::Scalar => {}
-    }
+    dispatch_simd_isa!(
+        isa,
+        prepare_x_bias_from_f32_avx512,
+        prepare_x_bias_from_f32_avx2,
+        (x_f32, x_bias, k, grp, mul)
+    );
     let _ = isa;
     for kg in 0..(k / grp) {
-        let sum: f32 = x_f32[kg * grp..(kg + 1) * grp].iter().sum();
-        x_bias[kg] = mul * sum;
+        x_bias[kg] = mul * x_f32[kg * grp..(kg + 1) * grp].iter().sum::<f32>();
     }
 }
 
@@ -100,19 +95,12 @@ pub fn prepare_x_bias_from_f32(
 pub fn convert_f32_to_f16(src: &[f32], dst: &mut [u16]) {
     let n = src.len().min(dst.len());
     #[cfg(target_arch = "x86_64")]
-    match resolve_cpu_moe_isa() {
-        CpuMoeIsa::Avx512 => {
-            // SAFETY: `resolve_cpu_moe_isa()` verified `avx512f + f16c`.
-            unsafe { convert_f32_to_f16_avx512(&src[..n], &mut dst[..n]) };
-            return;
-        }
-        CpuMoeIsa::Avx2 => {
-            // SAFETY: `resolve_cpu_moe_isa()` verified `avx2 + f16c`.
-            unsafe { convert_f32_to_f16_avx2(&src[..n], &mut dst[..n]) };
-            return;
-        }
-        CpuMoeIsa::Scalar => {}
-    }
+    dispatch_simd_isa!(
+        resolve_cpu_moe_isa(),
+        convert_f32_to_f16_avx512,
+        convert_f32_to_f16_avx2,
+        (&src[..n], &mut dst[..n])
+    );
     for i in 0..n {
         dst[i] = f32_to_f16_bits(src[i]);
     }
@@ -125,17 +113,7 @@ pub fn convert_f32_to_f16(src: &[f32], dst: &mut [u16]) {
 pub fn sum_u64_stream(isa: CpuMoeIsa, data: &[u64]) -> u64 {
     let isa = isa.clamp_to_supported();
     #[cfg(target_arch = "x86_64")]
-    match isa {
-        CpuMoeIsa::Avx512 => {
-            // SAFETY: `isa.clamp_to_supported()` verified `avx512f`.
-            return unsafe { sum_u64_stream_avx512(data) };
-        }
-        CpuMoeIsa::Avx2 => {
-            // SAFETY: `isa.clamp_to_supported()` verified `avx2`.
-            return unsafe { sum_u64_stream_avx2(data) };
-        }
-        CpuMoeIsa::Scalar => {}
-    }
+    dispatch_simd_isa!(isa, sum_u64_stream_avx512, sum_u64_stream_avx2, (data));
     let _ = isa;
     let (mut s0, mut s1, mut s2, mut s3) = (0u64, 0u64, 0u64, 0u64);
     let (chunks, rem) = data.as_chunks::<4>();

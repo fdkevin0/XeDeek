@@ -12,9 +12,7 @@ use xedeek_runtime::api::GenerateRequest;
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::causal_actor::ManagedCausalEngine;
-use crate::causal_target::{
-    CausalTarget, CustomSpecOutput, DFlashTargetRef, PrefixRestore, SpecDecodeConfig,
-};
+use crate::causal_target::{CausalTarget, CustomSpecOutput, DFlashTargetRef, SpecDecodeConfig};
 use crate::EngineError;
 
 use eagle3::Eagle3Drafter;
@@ -52,12 +50,20 @@ impl CausalTarget for Qwen3DenseTarget {
         info
     }
 
-    fn load_ms(&self) -> f64 {
-        self.target.load_ms
-    }
-
-    fn enter_idle(&mut self) -> Result<(), EngineError> {
-        self.target.enter_idle()
+    crate::models::causal_target_methods! {
+        load_ms(self => self.target.load_ms);
+        enter_idle(self => self.target.enter_idle());
+        prefill(self, ids, pos, cl, wl => self.target.prefill(ids, pos, cl, wl));
+        decode_one(self, tok, pos, wl => self.target.forward_chunk(&[tok], pos, true, wl, false));
+        slot0_prefix_forward;
+        verify_batch_topk64(self, t, p, a, c, v, i => self.target.verify_batch_topk64(t, p, a, c, v, i));
+        commit_verify(self, n => self.target.commit_verify(n));
+        max_batch_size(self => self.target.max_batch_size());
+        can_fit_slot(self, slot, n => self.target.can_fit_slot(slot, n));
+        try_restore_prefix_slot(self, slot, ids, max_t, _nl => self.target.try_restore_prefix_slot(slot, ids, max_t));
+        save_prefix_checkpoint_slot(self, slot, ids => self.target.save_prefix_checkpoint_slot(slot, ids));
+        prefill_chunk_slot(self, slot, ids, pos, cl, wl => self.target.forward_chunk_slot(slot, ids, pos, cl, wl, false));
+        decode_batch_topk64(self, sl, t, p, v, i => self.target.forward_batch_decode(sl, t, p, v, i));
     }
 
     fn reset_state(&mut self) -> Result<(), EngineError> {
@@ -66,41 +72,6 @@ impl CausalTarget for Qwen3DenseTarget {
             e.reset_kv();
         }
         Ok(())
-    }
-
-    fn prefill(
-        &mut self,
-        prompt_ids: &[i32],
-        pos_start: usize,
-        compute_last: bool,
-        want_logits: bool,
-    ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        self.target
-            .prefill(prompt_ids, pos_start, compute_last, want_logits)
-    }
-
-    fn decode_one(
-        &mut self,
-        token_id: i32,
-        pos: usize,
-        want_logits: bool,
-    ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        self.target
-            .forward_chunk(&[token_id], pos, true, want_logits, false)
-    }
-
-    fn try_restore_prefix(
-        &mut self,
-        prompt_ids: &[i32],
-        max_restore_tokens: usize,
-        _need_logits: bool,
-    ) -> Result<PrefixRestore, EngineError> {
-        self.target
-            .try_restore_prefix_slot(0, prompt_ids, max_restore_tokens)
-    }
-
-    fn save_prefix_checkpoint(&mut self, tokens: &[i32]) -> Result<(), EngineError> {
-        self.target.save_prefix_checkpoint_slot(0, tokens)
     }
 
     fn clear_prefix_cache(&mut self) {
@@ -112,29 +83,6 @@ impl CausalTarget for Qwen3DenseTarget {
 
     fn dflash_target_ref(&mut self) -> Option<DFlashTargetRef<'_>> {
         Some(self.target.dflash_target_ref())
-    }
-
-    fn verify_batch_topk64(
-        &mut self,
-        tokens: &[i32],
-        pos_start: usize,
-        aux_layer_ids: &[u32],
-        capture_aux: bool,
-        out_topk_vals: &mut [f32],
-        out_topk_ids: &mut [i32],
-    ) -> Result<u64, EngineError> {
-        self.target.verify_batch_topk64(
-            tokens,
-            pos_start,
-            aux_layer_ids,
-            capture_aux,
-            out_topk_vals,
-            out_topk_ids,
-        )
-    }
-
-    fn commit_verify(&mut self, n_valid: usize) -> Result<(), EngineError> {
-        self.target.commit_verify(n_valid)
     }
 
     fn has_custom_speculative(&self) -> bool {
@@ -156,14 +104,6 @@ impl CausalTarget for Qwen3DenseTarget {
         Ok(Some(out))
     }
 
-    fn max_batch_size(&self) -> usize {
-        self.target.max_batch_size()
-    }
-
-    fn can_fit_slot(&self, slot: usize, total_tokens: usize) -> bool {
-        self.target.can_fit_slot(slot, total_tokens)
-    }
-
     fn reset_slot(&mut self, slot: usize) -> Result<(), EngineError> {
         self.target.reset_slot(slot);
         if slot == 0 {
@@ -172,49 +112,6 @@ impl CausalTarget for Qwen3DenseTarget {
             }
         }
         Ok(())
-    }
-
-    fn try_restore_prefix_slot(
-        &mut self,
-        slot: usize,
-        prompt_ids: &[i32],
-        max_restore_tokens: usize,
-        _need_logits: bool,
-    ) -> Result<PrefixRestore, EngineError> {
-        self.target
-            .try_restore_prefix_slot(slot, prompt_ids, max_restore_tokens)
-    }
-
-    fn save_prefix_checkpoint_slot(
-        &mut self,
-        slot: usize,
-        tokens: &[i32],
-    ) -> Result<(), EngineError> {
-        self.target.save_prefix_checkpoint_slot(slot, tokens)
-    }
-
-    fn prefill_chunk_slot(
-        &mut self,
-        slot: usize,
-        chunk_ids: &[i32],
-        pos_start: usize,
-        compute_last: bool,
-        want_logits: bool,
-    ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        self.target
-            .forward_chunk_slot(slot, chunk_ids, pos_start, compute_last, want_logits, false)
-    }
-
-    fn decode_batch_topk64(
-        &mut self,
-        slots: &[usize],
-        tokens: &[i32],
-        positions: &[usize],
-        out_topk_vals: &mut [f32],
-        out_topk_ids: &mut [i32],
-    ) -> Result<(), EngineError> {
-        self.target
-            .forward_batch_decode(slots, tokens, positions, out_topk_vals, out_topk_ids)
     }
 }
 

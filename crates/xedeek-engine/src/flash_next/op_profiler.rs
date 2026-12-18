@@ -10,7 +10,9 @@ use crate::flash_next::decode::forward_single_token;
 use crate::flash_next::model_types::{DevSlice, DynamicHcDeviceWeights, LoadedModel};
 use crate::flash_next::prefill::prefill_tokens;
 use crate::flash_next::runtime_ops::reset_states;
+#[cfg(test)]
 use crate::flash_next::verify::target_verify::{commit_verify, verify_batch_argmax};
+#[cfg(test)]
 use crate::flash_next::verify::VerifyWorkspace;
 use crate::lm_head::LinearWeight;
 use crate::EngineError;
@@ -18,7 +20,7 @@ use crate::EngineError;
 pub use crate::flash_next::model_config_types::{
     OP_TAG_DHC, OP_TAG_GDN_AB_CONV, OP_TAG_GDN_OUT, OP_TAG_GDN_QKV_Z, OP_TAG_GDN_RECURRENT,
     OP_TAG_HC_INJECT, OP_TAG_LM_HEAD_ARGMAX, OP_TAG_MOE_ROUTER_PACK, OP_TAG_MOE_W3_GU,
-    OP_TAG_MOE_W4_DN, OP_TAG_PLE_EMBED, OP_TAG_QSA_ALL, OP_TAG_SHARED_EXPERT, OP_TAG_UNCLASSIFIED,
+    OP_TAG_MOE_W4_DN, OP_TAG_PLE_EMBED, OP_TAG_QSA_ALL, OP_TAG_SHARED_EXPERT,
 };
 
 const NUM_OP_CLASSES: usize = 15;
@@ -60,6 +62,42 @@ pub enum OpClass {
     Other = 14,
 }
 
+const OP_CLASS_NAMES: [&str; NUM_OP_CLASSES] = [
+    "dhc_down",
+    "dhc_up",
+    "hc_inject",
+    "gdn_qkv_z",
+    "gdn_ab_conv",
+    "gdn_recurrent",
+    "gdn_out",
+    "qsa_all",
+    "moe_router_pack",
+    "moe_w3_gu",
+    "moe_w4_dn",
+    "shared_expert",
+    "ple_embed",
+    "lm_head_argmax",
+    "other",
+];
+
+const OP_TAG_TO_CLASS: [OpClass; 14] = {
+    let mut t = [OpClass::Other; 14];
+    t[OP_TAG_DHC as usize] = OpClass::DhcDown;
+    t[OP_TAG_HC_INJECT as usize] = OpClass::HcInject;
+    t[OP_TAG_GDN_QKV_Z as usize] = OpClass::GdnQkvZ;
+    t[OP_TAG_GDN_AB_CONV as usize] = OpClass::GdnAbConv;
+    t[OP_TAG_GDN_RECURRENT as usize] = OpClass::GdnRecurrent;
+    t[OP_TAG_GDN_OUT as usize] = OpClass::GdnOut;
+    t[OP_TAG_QSA_ALL as usize] = OpClass::QsaAll;
+    t[OP_TAG_MOE_ROUTER_PACK as usize] = OpClass::MoeRouterPack;
+    t[OP_TAG_MOE_W3_GU as usize] = OpClass::MoeW3Gu;
+    t[OP_TAG_MOE_W4_DN as usize] = OpClass::MoeW4Dn;
+    t[OP_TAG_SHARED_EXPERT as usize] = OpClass::SharedExpert;
+    t[OP_TAG_PLE_EMBED as usize] = OpClass::PleEmbed;
+    t[OP_TAG_LM_HEAD_ARGMAX as usize] = OpClass::LmHeadArgmax;
+    t
+};
+
 impl OpClass {
     /// Ordered list of all op classes.
     pub const ALL: [Self; NUM_OP_CLASSES] = [
@@ -83,48 +121,21 @@ impl OpClass {
     /// Stable snake_case identifier for JSON and table output.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::DhcDown => "dhc_down",
-            Self::DhcUp => "dhc_up",
-            Self::HcInject => "hc_inject",
-            Self::GdnQkvZ => "gdn_qkv_z",
-            Self::GdnAbConv => "gdn_ab_conv",
-            Self::GdnRecurrent => "gdn_recurrent",
-            Self::GdnOut => "gdn_out",
-            Self::QsaAll => "qsa_all",
-            Self::MoeRouterPack => "moe_router_pack",
-            Self::MoeW3Gu => "moe_w3_gu",
-            Self::MoeW4Dn => "moe_w4_dn",
-            Self::SharedExpert => "shared_expert",
-            Self::PleEmbed => "ple_embed",
-            Self::LmHeadArgmax => "lm_head_argmax",
-            Self::Other => "other",
-        }
+        OP_CLASS_NAMES[self as usize]
     }
 }
 
 /// Classifies a `(profile_tag, kernel_name)` pair into its [`OpClass`] bucket.
 #[must_use]
 pub fn classify_kernel_record(tag: u8, kernel_name: &str) -> OpClass {
-    match tag {
-        OP_TAG_DHC if kernel_name.contains("up_gated") || kernel_name.contains("gated_mix") => {
-            OpClass::DhcUp
-        }
-        OP_TAG_DHC => OpClass::DhcDown,
-        OP_TAG_HC_INJECT => OpClass::HcInject,
-        OP_TAG_GDN_QKV_Z => OpClass::GdnQkvZ,
-        OP_TAG_GDN_AB_CONV => OpClass::GdnAbConv,
-        OP_TAG_GDN_RECURRENT => OpClass::GdnRecurrent,
-        OP_TAG_GDN_OUT => OpClass::GdnOut,
-        OP_TAG_QSA_ALL => OpClass::QsaAll,
-        OP_TAG_MOE_ROUTER_PACK => OpClass::MoeRouterPack,
-        OP_TAG_MOE_W3_GU => OpClass::MoeW3Gu,
-        OP_TAG_MOE_W4_DN => OpClass::MoeW4Dn,
-        OP_TAG_SHARED_EXPERT => OpClass::SharedExpert,
-        OP_TAG_PLE_EMBED => OpClass::PleEmbed,
-        OP_TAG_LM_HEAD_ARGMAX => OpClass::LmHeadArgmax,
-        _ => OpClass::Other,
+    if tag == OP_TAG_DHC && (kernel_name.contains("up_gated") || kernel_name.contains("gated_mix"))
+    {
+        return OpClass::DhcUp;
     }
+    OP_TAG_TO_CLASS
+        .get(tag as usize)
+        .copied()
+        .unwrap_or(OpClass::Other)
 }
 
 /// Single op class row in the GPU hardware timestamp waterfall.
@@ -464,7 +475,8 @@ pub fn profile_decode_ops(
 /// Executes a calibrated per-op GPU hardware timestamp profile over `measure_steps` warm `M=2`
 /// greedy verify steps (`verify_batch_argmax`) after prefilling `prompt_ids` and running
 /// `warmup_steps` unmeasured verify steps.
-pub fn profile_verify_m2_ops(
+#[cfg(test)]
+pub(crate) fn profile_verify_m2_ops(
     model: &mut LoadedModel,
     vws: &mut VerifyWorkspace,
     prompt_ids: &[i32],

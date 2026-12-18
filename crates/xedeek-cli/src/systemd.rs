@@ -106,31 +106,23 @@ fn stage_atomic_copy(src: &Path, dest: &Path, mode: u32) -> Result<()> {
         .with_context(|| format!("failed to create {}", dest_dir.display()))?;
     // Stage to a unique sibling temporary file and atomically persist so replacing
     // an active binary or mmap'd pack never fails with ETXTBSY or partial reads.
-    let mut staged = tempfile::NamedTempFile::new_in(dest_dir)
+    let mut staged = xedeek_core::AtomicTempFile::new_in(dest_dir, ".xedeek-stage-", ".tmp")
         .with_context(|| format!("failed to create staging file in {}", dest_dir.display()))?;
     let mut src_file =
         fs::File::open(src).with_context(|| format!("failed to open {}", src.display()))?;
-    std::io::copy(&mut src_file, staged.as_file_mut()).with_context(|| {
+    std::io::copy(&mut src_file, &mut staged).with_context(|| {
         format!(
             "failed to stage {} to {}",
             src.display(),
             staged.path().display()
         )
     })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        staged
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(mode))
-            .with_context(|| format!("failed to set permissions on {}", staged.path().display()))?;
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
-    staged.persist(dest).map_err(|e| {
-        anyhow::Error::new(e.error)
-            .context(format!("failed to atomically replace {}", dest.display()))
-    })?;
+    staged
+        .set_mode(mode)
+        .with_context(|| format!("failed to set permissions on {}", staged.path().display()))?;
+    staged
+        .persist(dest)
+        .with_context(|| format!("failed to atomically replace {}", dest.display()))?;
     Ok(())
 }
 

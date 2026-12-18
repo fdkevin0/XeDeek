@@ -1,8 +1,4 @@
 //! Rotary Positional Embedding (`RoPE`) and `YaRN` frequency/cos/sin table generation.
-//!
-//! Matches HuggingFace `transformers` standard and `YaRN` (`_compute_yarn_parameters`)
-//! inverse-frequency blending and attention concentration (`mscale`) scaling folded directly
-//! into the precomputed FP16 `(cos, sin)` tables.
 
 use crate::quant::f32_to_f16_bits;
 
@@ -132,8 +128,7 @@ pub fn compute_rope_inv_freq(
     (inv_freq, y.attention_factor())
 }
 
-/// Builds precomputed FP16 little-endian `(cos_bytes, sin_bytes)` tables of shape
-/// `[max_ctx, rot_dim / 2]` with YaRN `attention_factor` folded into `cos` and `sin`.
+/// Builds precomputed FP16 `(cos_bytes, sin_bytes)` tables `[max_ctx, rot_dim / 2]`.
 #[must_use]
 pub fn build_rope_cos_sin_f16(
     max_ctx: usize,

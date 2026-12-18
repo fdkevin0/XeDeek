@@ -1,18 +1,35 @@
 //! Unified forward execution (`prefill`, `decode_one`, `verify_batch_topk64`,
 //! `forward_batch_decode`, `commit_verify`) for [`HybridMoeState`].
 
-use xedeek_l0::MiscKernels;
-
 use crate::causal_target::MAX_VERIFY_M;
 use crate::flash_next::prep::budget::PREFILL_CHUNK_M;
 use crate::hybrid_moe::loader::HybridMoeState;
-use crate::kernels::{moe_router_512_topk, moe_router_512_topk_prefill};
+use crate::kernels::{moe_router_512_topk_prefill, moe_router_512_topk_with_hot_pack};
 use crate::models::causal::{
-    commit_paged_verify, dispatch_paged_gqa_128, finalize_last_token_lm_head,
-    finalize_verify_topk64, run_prefill_chunks, validate_batch_decode, PagedAttnSlots,
+    commit_paged_verify, dispatch_paged_gqa_128_block, rmsnorm_f16, run_paged_batch_decode,
+    run_paged_chunk_slot, run_paged_verify_batch, run_prefill_chunks, Gqa128Layer, Gqa128Scratch,
+    PagedAttnSlots, PagedForwardTarget, PagedIo,
 };
-use crate::models::loader::stage_embed_to_dev;
 use crate::EngineError;
+
+impl PagedForwardTarget for HybridMoeState {
+    fn paged_io(&mut self) -> PagedIo<'_> {
+        PagedIo {
+            runtime: &mut self.runtime,
+            catalog: &self.catalog,
+            cfg: &self.cfg,
+            kv: &mut self.kv,
+            embed_tokens_f16: &self.embed_tokens_f16,
+            h_embed_stage: &mut self.ws.h_embed_stage,
+            ws_arena: &mut self.ws.arena,
+            d_residual: self.ws.d_residual,
+            final_norm: self.d_final_norm,
+            d_norm: self.ws.d_norm,
+            lm_head: &mut self.lm_head,
+            aux: &mut self.aux,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum AttnMode<'a> {
@@ -88,58 +105,31 @@ fn run_chunk_for_last(
     want_logits: bool,
     allow_eplb: bool,
 ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-    let m = tokens.len();
-    if m == 0
-        || m > target.max_chunk_m
-        || slot >= target.kv.max_slots()
-        || pos_start + m > target.max_ctx
-    {
-        return Err(EngineError::Runtime(format!(
-            "HybridMoeTarget invalid chunk slot={slot} m={m} pos={pos_start}"
-        )));
-    }
     target.moe_exec.flush_and_save(None)?;
-    {
-        let list = target.runtime.compute()?;
-        target.kv.ensure_tokens_slot(slot, list, pos_start + m)?;
-        stage_embed_to_dev(
-            &target.embed_tokens_f16,
-            target.cfg.vocab_size,
-            target.cfg.hidden_size as usize,
-            tokens,
-            &mut target.ws.h_embed_stage,
-            &mut target.ws.arena,
-            list,
-            target.ws.d_residual,
-        )?;
-    }
-    run_layers(
+    let (max_ctx, max_chunk_m) = (target.max_ctx, target.max_chunk_m);
+    run_paged_chunk_slot(
         target,
-        m,
-        AttnMode::Single {
-            slot,
-            pos_start,
-            capture_aux: false,
-            allow_eplb,
-            defer_residency: false,
-        },
-    )?;
-    if !compute_last {
-        target.runtime.compute()?.synchronize()?;
-        return Ok((0, None));
-    }
-    let list = target.runtime.compute()?;
-    finalize_last_token_lm_head(
-        &target.catalog,
-        list,
-        target.ws.d_residual,
-        target.d_final_norm,
-        target.ws.d_norm,
-        &mut target.lm_head,
-        m,
-        target.cfg.hidden_size as usize,
-        target.cfg.rms_norm_eps,
+        "HybridMoeTarget",
+        slot,
+        tokens,
+        pos_start,
+        max_ctx,
+        max_chunk_m,
+        compute_last,
         want_logits,
+        |st, m| {
+            run_layers(
+                st,
+                m,
+                AttnMode::Single {
+                    slot,
+                    pos_start,
+                    capture_aux: false,
+                    allow_eplb,
+                    defer_residency: false,
+                },
+            )
+        },
     )
 }
 
@@ -152,47 +142,19 @@ pub(crate) fn forward_batch_decode_impl(
     out_vals: &mut [f32],
     out_ids: &mut [i32],
 ) -> Result<(), EngineError> {
-    let b = validate_batch_decode(
+    target.moe_exec.flush_and_save(None)?;
+    let (max_slots, max_ctx) = (target.kv.max_slots().min(MAX_VERIFY_M), target.max_ctx);
+    run_paged_batch_decode(
+        target,
         "HybridMoeTarget",
         slots,
         tokens,
         positions,
-        target.kv.max_slots().min(MAX_VERIFY_M),
-        target.max_ctx,
-    )?;
-    target.moe_exec.flush_and_save(None)?;
-    {
-        let list = target.runtime.compute()?;
-        for i in 0..b {
-            target
-                .kv
-                .ensure_tokens_slot(slots[i], list, positions[i] + 1)?;
-        }
-        stage_embed_to_dev(
-            &target.embed_tokens_f16,
-            target.cfg.vocab_size,
-            target.cfg.hidden_size as usize,
-            tokens,
-            &mut target.ws.h_embed_stage,
-            &mut target.ws.arena,
-            list,
-            target.ws.d_residual,
-        )?;
-    }
-    run_layers(target, b, AttnMode::Multi { slots, positions })?;
-    let list = target.runtime.compute()?;
-    finalize_verify_topk64(
-        &target.catalog,
-        list,
-        target.ws.d_residual,
-        target.d_final_norm,
-        target.ws.d_norm,
-        &mut target.lm_head,
-        b,
-        target.cfg.hidden_size as usize,
-        target.cfg.rms_norm_eps,
+        max_slots,
+        max_ctx,
         out_vals,
         out_ids,
+        |st, b| run_layers(st, b, AttnMode::Multi { slots, positions }),
     )
 }
 
@@ -205,66 +167,38 @@ pub(crate) fn verify_batch_impl(
     out_topk_vals: &mut [f32],
     out_topk_ids: &mut [i32],
 ) -> Result<u64, EngineError> {
-    let m = tokens.len();
-    if !(1..=MAX_VERIFY_M).contains(&m) || pos_start + m > target.max_ctx {
-        return Err(EngineError::Runtime(format!(
-            "HybridMoeTarget verify_batch_topk64 invalid m={m} pos={pos_start}"
-        )));
-    }
-    if capture_aux {
-        let ctx = target.runtime.context().clone();
-        target.aux.ensure_allocated(
-            &ctx,
-            MAX_VERIFY_M,
-            aux_layer_ids,
-            target.cfg.hidden_size as usize,
-            target.cfg.num_hidden_layers as usize,
-        )?;
-    }
-    target.moe_exec.flush_and_save(None)?;
-    {
-        let list = target.runtime.compute()?;
-        target.kv.ensure_tokens_slot(0, list, pos_start + m)?;
-        stage_embed_to_dev(
-            &target.embed_tokens_f16,
-            target.cfg.vocab_size,
-            target.cfg.hidden_size as usize,
-            tokens,
-            &mut target.ws.h_embed_stage,
-            &mut target.ws.arena,
-            list,
-            target.ws.d_residual,
-        )?;
-    }
-    target.last_verify_pos_start = pos_start;
-    target.last_verify_m = m;
-
-    run_layers(
+    let (max_ctx, aux_cap) = (target.max_ctx, target.cfg.num_hidden_layers as usize);
+    run_paged_verify_batch(
         target,
-        m,
-        AttnMode::Single {
-            slot: 0,
-            pos_start,
-            capture_aux,
-            allow_eplb: false,
-            defer_residency: true,
-        },
-    )?;
-    let list = target.runtime.compute()?;
-    finalize_verify_topk64(
-        &target.catalog,
-        list,
-        target.ws.d_residual,
-        target.d_final_norm,
-        target.ws.d_norm,
-        &mut target.lm_head,
-        m,
-        target.cfg.hidden_size as usize,
-        target.cfg.rms_norm_eps,
+        "HybridMoeTarget",
+        tokens,
+        pos_start,
+        max_ctx,
+        aux_cap,
+        aux_layer_ids,
+        capture_aux,
         out_topk_vals,
         out_topk_ids,
-    )?;
-    Ok(target.aux.addr())
+        |st| {
+            st.moe_exec.flush_and_save(None)?;
+            st.last_verify_pos_start = pos_start;
+            st.last_verify_m = tokens.len();
+            Ok(())
+        },
+        |st, m| {
+            run_layers(
+                st,
+                m,
+                AttnMode::Single {
+                    slot: 0,
+                    pos_start,
+                    capture_aux,
+                    allow_eplb: false,
+                    defer_residency: true,
+                },
+            )
+        },
+    )
 }
 
 pub(crate) fn commit_verify_impl(
@@ -291,17 +225,22 @@ fn run_layers(
     m: usize,
     mode: AttnMode<'_>,
 ) -> Result<(), EngineError> {
-    let (hidden, q_dim, kv_dim, eps) = (
-        target.cfg.hidden_size as i32,
-        target.cfg.q_dim() as i32,
-        target.cfg.kv_dim() as i32,
-        target.cfg.rms_norm_eps,
-    );
+    let (hidden, eps) = (target.cfg.hidden_size as i32, target.cfg.rms_norm_eps);
     let (num_e, top_k) = (
         target.cfg.num_experts as i32,
         target.cfg.num_experts_per_tok as usize,
     );
     let m_i32 = m as i32;
+    let gqa_ws = Gqa128Scratch {
+        d_residual: target.ws.d_residual,
+        d_norm: target.ws.d_norm,
+        d_qkv: target.ws.d_qkv,
+        d_qkv_planar: target.ws.d_qkv_planar,
+        d_q_rot: target.ws.d_q_rot,
+        d_attn_out: target.ws.d_attn_out,
+        cos_addr: target.ws.d_rope_cos.addr,
+        sin_addr: target.ws.d_rope_sin.addr,
+    };
     let (capture_aux, allow_eplb, defer_residency, attn_slots) = match mode {
         AttnMode::Single {
             slot,
@@ -336,55 +275,26 @@ fn run_layers(
                     m_i32,
                 )?;
             }
-            MiscKernels::new(&target.catalog).rmsnorm(
-                list,
-                target.ws.d_residual.addr,
-                lw.attn_norm.addr,
-                target.ws.d_norm.addr,
-                m_i32,
-                hidden,
-                eps,
-                None,
-                &[],
-            )?;
-            lw.qkv.dispatch_arena(
+            dispatch_paged_gqa_128_block(
                 &target.catalog,
                 &mut target.ws.arena,
-                list,
-                target.ws.d_norm.addr,
-                target.ws.d_qkv,
-                target.ws.d_qkv_planar,
-                m_i32,
-                q_dim,
-                kv_dim,
-                hidden,
-            )?;
-            dispatch_paged_gqa_128(
-                &target.catalog,
                 list,
                 &target.kv,
                 l,
                 &target.cfg,
-                lw.q_norm.opt_addr(),
-                lw.k_norm.opt_addr(),
-                target.ws.d_rope_cos.addr,
-                target.ws.d_rope_sin.addr,
-                target.ws.d_qkv,
-                target.ws.d_q_rot,
-                target.ws.d_attn_out,
+                Gqa128Layer {
+                    attn_norm: lw.attn_norm,
+                    qkv: &lw.qkv,
+                    q_norm: lw.q_norm.opt_addr(),
+                    k_norm: lw.k_norm.opt_addr(),
+                    o_proj: &lw.o_proj,
+                },
+                gqa_ws,
                 m,
                 attn_slots,
             )?;
-
-            lw.o_proj.linear_f16_residual(
+            rmsnorm_f16(
                 &target.catalog,
-                list,
-                target.ws.d_attn_out.addr,
-                target.ws.d_residual.addr,
-                m_i32,
-                Some(target.ws.d_residual.addr),
-            )?;
-            MiscKernels::new(&target.catalog).rmsnorm(
                 list,
                 target.ws.d_residual.addr,
                 lw.mlp_norm.addr,
@@ -392,8 +302,6 @@ fn run_layers(
                 m_i32,
                 hidden,
                 eps,
-                None,
-                &[],
             )?;
             dispatch_router(
                 target,
@@ -466,7 +374,7 @@ fn dispatch_router(
     let mut off = 0usize;
     while off < m {
         let sub_m = (m - off).min(8);
-        moe_router_512_topk(
+        moe_router_512_topk_with_hot_pack(
             &target.catalog,
             list,
             target
@@ -493,6 +401,10 @@ fn dispatch_router(
             None,
             sub_m as i32,
             false,
+            None,
+            None,
+            None,
+            None,
         )?;
         off += sub_m;
     }

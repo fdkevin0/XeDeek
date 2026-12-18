@@ -62,36 +62,28 @@ pub(crate) fn sync_kv_page_table_slot(
     let Some(pool) = model.kv_pool.as_mut() else {
         return Ok(());
     };
-    let pt = pool.pool.page_table(slot);
-    let synced = pool.synced_pages.get(slot).copied().unwrap_or(0);
-    if pt.len() <= synced {
-        if let Some(s) = pool.synced_pages.get_mut(slot) {
-            *s = pt.len();
-        }
-        return Ok(());
-    }
-    let off = synced * 4;
-    let bytes: &[u8] = bytemuck::cast_slice(&pt[synced..]);
     let stage = pool
         .h_pt_stage
         .get_mut(slot)
         .ok_or(EngineError::InvalidKvPlan(
             "KV page table slot out of range",
         ))?;
-    let end = off
-        .checked_add(bytes.len())
-        .filter(|&e| e <= stage.len())
-        .ok_or(EngineError::InvalidKvPlan("KV page table staging overflow"))?;
-    stage.as_bytes_mut()[off..end].copy_from_slice(bytes);
     let list = model.runtime.compute()?;
     let dst = if slot == 0 {
         &mut model.d_kv_page_table
     } else {
         &mut model.extra_kv_page_tables[slot - 1]
     };
-    list.copy_h2d_at(dst, off, stage, off, bytes.len(), None, &[])?;
-    pool.synced_pages[slot] = pt.len();
-    Ok(())
+    pool.pool.sync_unsynced(slot, |synced, entries| {
+        let (off, bytes): (usize, &[u8]) = (synced * 4, bytemuck::cast_slice(entries));
+        let end = off
+            .checked_add(bytes.len())
+            .filter(|&e| e <= stage.len())
+            .ok_or(EngineError::InvalidKvPlan("KV page table staging overflow"))?;
+        stage.as_bytes_mut()[off..end].copy_from_slice(bytes);
+        list.copy_h2d_at(dst, off, stage, off, bytes.len(), None, &[])?;
+        Ok(())
+    })
 }
 
 fn ensure_vram_kv_tokens(
@@ -362,7 +354,7 @@ pub fn reset_slot_state(model: &mut LoadedModel, slot: usize) -> Result<(), Engi
         return reset_states(model);
     }
     if slot == 0 {
-        model.reset_gdn_rec_pingpong();
+        model.gdn_rec_swapped = false;
     }
     let mut slices = vec![
         model.gdn_conv_all_slot(slot),
@@ -379,7 +371,7 @@ pub fn reset_slot_state(model: &mut LoadedModel, slot: usize) -> Result<(), Engi
     }
     model.runtime.synchronize_active()?;
     if let Some(pool) = model.kv_pool.as_mut() {
-        pool.reset_slot(slot);
+        pool.pool.reset_slot(slot);
     }
     if slot == 0 {
         model.kv_alloc.reset();
@@ -394,8 +386,8 @@ pub fn reset_slot_state(model: &mut LoadedModel, slot: usize) -> Result<(), Engi
 
 /// Clears all persistent sequence state across all slots.
 pub fn reset_states(model: &mut LoadedModel) -> Result<(), EngineError> {
-    model.clear_multimodal_inputs();
-    model.reset_gdn_rec_pingpong();
+    model.active_multimodal = None;
+    model.gdn_rec_swapped = false;
     let list = model.runtime.compute()?;
     model
         .state_arena
@@ -404,7 +396,7 @@ pub fn reset_states(model: &mut LoadedModel) -> Result<(), EngineError> {
     model.kv_alloc.reset();
     if let Some(pool) = model.kv_pool.as_mut() {
         for s in 0..model.max_batch_size {
-            pool.reset_slot(s);
+            pool.pool.reset_slot(s);
         }
     }
     model.residency.reset_prefill_window(0);

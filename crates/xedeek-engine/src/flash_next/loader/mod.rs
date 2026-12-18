@@ -19,14 +19,12 @@ use xedeek_l0::{
     PinnedHostBuffer,
 };
 
-use crate::causal_target::{with_upload_ring, DenseNvfp4SeqBuf, ExpertByteLens, ExpertQuant};
+use crate::arena_upload::{opt_slice, reserve_if, run_two_pass};
+use crate::causal_target::{DenseNvfp4SeqBuf, ExpertByteLens, ExpertQuant};
 use crate::flash_next::loader::alloc::{alloc_kv_buffers, alloc_workspace};
 use crate::flash_next::loader::experts::try_load_persisted_hot_order;
-use crate::flash_next::loader::layers::{reserve_all_layers, upload_all_layers, LayerUploadCtx};
-use crate::flash_next::loader::ple::{
-    opt_slice, reserve_dhc, reserve_if, reserve_ple_table, upload_ple_table, ArenaUploader,
-    LinearAlloc,
-};
+use crate::flash_next::loader::layers::{load_all_layers_pass, LayerUploadCtx};
+use crate::flash_next::loader::ple::{load_dhc_pass, load_ple_table_pass};
 use crate::flash_next::model_types::{
     DevSlice, DynamicHcDeviceWeights, FlashNextLoadOptions, LoadedModel, PleBackend, WeightQuant,
     MAX_FLASH_NEXT_BATCH_SIZE,
@@ -134,13 +132,9 @@ pub fn load_flash_next_model(
     };
     let dhc_summary = summarize_manifest_dhc(&manifest)?;
     let (dhc_lr, dhc_upk) = (dhc_summary.max_lowrank, dhc_summary.max_up_k_pad);
-    let (ple_mode, ple_q, ple_ck) = match manifest.ple_meta.as_ref() {
-        Some(pm) => (
-            true,
-            WeightQuant::from_tensor_dtype(pm.proj_dtype)?,
-            pm.conv_k,
-        ),
-        None => (false, WeightQuant::W4A16G128, 4),
+    let (ple_mode, ple_q) = match manifest.ple_meta.as_ref() {
+        Some(pm) => (true, WeightQuant::from_tensor_dtype(pm.proj_dtype)?),
+        None => (false, WeightQuant::W4A16G128),
     };
 
     let ctx = L0Context::new()?;
@@ -219,34 +213,7 @@ pub fn load_flash_next_model(
     ];
     let catalog = KernelCatalog::load_units_from_dir(&ctx, &opts.kernels_dir, &units)?;
 
-    // Pass 1: reserve weight_arena + state_arena (metadata-only, zero weight reads)
-    let mut weight_arena = DeviceArena::for_device(&ctx);
-    let fn_b = if manifest.final_dhc.is_some() {
-        16 * h
-    } else {
-        4 * h
-    };
-    let (h_fn, h_mean_hc) = (weight_arena.reserve(fn_b)?, weight_arena.reserve(16)?);
-    let avoc = cfg.active_lm_head_vocab as usize;
-    let h_lm = LinearAlloc::reserve(&mut weight_arena, lm_q, avoc, h)?;
-    let h_final_dhc = manifest
-        .final_dhc
-        .map(|dm| reserve_dhc(&mut weight_arena, dm, h))
-        .transpose()?;
-    let ple_allocs = ple_mode
-        .then(|| reserve_ple_table(&mut weight_arena, h, ple_ck, ple_q))
-        .transpose()?;
-    let lr = reserve_all_layers(
-        &mut weight_arena,
-        &manifest,
-        &loader,
-        &layer_hot_caps,
-        lens,
-        nvfp4,
-    )?;
-    weight_arena.materialize(&ctx)?;
-    let weight_vram_bytes = weight_arena.total_allocated_bytes() as u64;
-
+    // Allocate state_arena upfront so Pass 2 can bind per-layer GDN / QSA / PLE state slices.
     let gdn_conv_b = 4 * (cfg.gdn_qkv_dim() as usize) * 2;
     let gdn_rec_b = (cfg.gdn_num_v_heads as usize) * (cfg.gdn_head_dim as usize).pow(2) * 4;
     let comp = cfg.qsa_compress as usize;
@@ -259,13 +226,12 @@ pub fn load_flash_next_model(
     let (mut state_arena, [mut s_gc, mut s_gr, mut s_ph], mut s_kidx) =
         alloc_state_arena(&ctx, &cfg, max_batch_size, num_gdn, gb, max_blk, ple_mode)?;
 
-    // Pass 2: stream global tensors + per-layer weights + hot experts directly from HF shards
     let list = runtime.compute()?;
     let root = manifest
         .layer_prefix
         .strip_suffix("layers.")
         .unwrap_or("model.");
-    let final_norm_key = if h_final_dhc.is_some() {
+    let final_norm_key = if manifest.final_dhc.is_some() {
         format!("{root}hyper_connection_mixer.hc_norm.weight")
     } else {
         format!("{root}norm.weight")
@@ -339,66 +305,66 @@ pub fn load_flash_next_model(
     let u_ctx = LayerUploadCtx {
         manifest: &manifest,
         ctx: &ctx,
-        lr: &lr,
         kidx: &s_kidx[0],
         caps: &layer_hot_caps,
         lens,
+        nvfp4,
         gdn: (s_gc[0], gdn_conv_b, s_gr[0], gdn_rec_b),
         persisted_hot_order: persisted_hot_order.as_ref(),
         cold_spill,
     };
     let (ple_hist0, extra_ple_hist) = (s_ph[0], s_ph.split_off(1));
-    let (final_norm, lm_head, mean_hc_weights, final_dhc, embed_tokens_f16, uploaded, ple) =
-        with_upload_ring(&ctx, list, |ring, list| {
-            let (fn_s, lm_w, mh_s, fdhc) = {
-                let fp8 = manifest.fp8_block_size;
-                let mut up = ArenaUploader {
-                    arena: &mut weight_arena,
-                    list,
-                    ring,
-                    loader: &loader,
-                    fp8,
-                    prefix: "",
-                };
-                let fn_s = up.norm(&final_norm_key, true, h_fn)?;
-                let lm_w = up.linear_dt(h_lm, &lm_prefix, manifest.lm_head_dtype)?;
-                let mh_s = up.f32s(h_mean_hc, &[0.25f32; 4])?;
-                let fdhc = match h_final_dhc.as_ref() {
-                    Some(da) => up.dhc(&format!("{root}hyper_connection_mixer"), da, fn_s, h)?,
-                    None => DynamicHcDeviceWeights::default(),
-                };
-                (fn_s, lm_w, mh_s, fdhc)
-            };
-            let emb = load_tensor_f16_bytes(&loader, &format!("{root}embed_tokens.weight"))?.1;
-            let up_l = upload_all_layers(
-                &loader,
-                &u_ctx,
-                &mut weight_arena,
-                list,
-                ring,
-                &mut residency,
-            )?;
-            let ple = if let (Some(pa), Some(ref hf_ple)) = (ple_allocs, &manifest.ple_meta) {
-                let mut up = ArenaUploader {
-                    arena: &mut weight_arena,
-                    list,
-                    ring,
-                    loader: &loader,
-                    fp8: (0, 0),
-                    prefix: "",
-                };
-                let (lp, plan) = (manifest.layer_prefix.as_str(), (opts.ple_quant, host_plan));
-                let st = upload_ple_table(&mut up, &cfg, lp, hf_ple, plan, pa, ple_hist0)?;
-                PleBackend::Real {
-                    state: Box::new(st),
-                    extra_conv_hist: extra_ple_hist,
+    let avoc = cfg.active_lm_head_vocab as usize;
+    let fn_elems = if manifest.final_dhc.is_some() {
+        4 * h
+    } else {
+        h
+    };
+
+    // Declarative two-pass reserve & HF stream upload into `weight_arena`.
+    let tp = run_two_pass(
+        &ctx,
+        list,
+        DeviceArena::for_device(&ctx),
+        Some(&loader),
+        manifest.fp8_block_size,
+        |p| {
+            let fn_s = p.norm(&final_norm_key, true, fn_elems)?;
+            let mh_s = p.slice(&[0.25f32; 4])?;
+            let lm_w = p.linear_fixed(&lm_prefix, lm_q, manifest.lm_head_dtype, avoc, h)?;
+            let fdhc = match manifest.final_dhc {
+                Some(dm) => {
+                    load_dhc_pass(p, &format!("{root}hyper_connection_mixer"), dm, fn_s, h)?
                 }
-            } else {
-                PleBackend::None
+                None => DynamicHcDeviceWeights::default(),
             };
-            Ok((fn_s, lm_w, mh_s, fdhc, emb, up_l, ple))
-        })?;
-    let nvfp4_seq = uploaded
+            let ple_st = match manifest.ple_meta.as_ref() {
+                Some(hf_ple) => load_ple_table_pass(
+                    p,
+                    &cfg,
+                    &manifest.layer_prefix,
+                    hf_ple,
+                    (opts.ple_quant, host_plan),
+                    ple_hist0,
+                )?,
+                None => None,
+            };
+            let up_l = load_all_layers_pass(p, &u_ctx, &mut residency)?;
+            Ok((fn_s, lm_w, mh_s, fdhc, up_l, ple_st))
+        },
+    )?;
+    let weight_arena = tp.arena;
+    let weight_vram_bytes = weight_arena.total_allocated_bytes() as u64;
+    let (final_norm, lm_head, mean_hc_weights, final_dhc, uploaded, ple_st) = tp.value;
+    let embed_tokens_f16 = load_tensor_f16_bytes(&loader, &format!("{root}embed_tokens.weight"))?.1;
+    let ple = match ple_st {
+        Some(st) => PleBackend::Real {
+            state: Box::new(st),
+            extra_conv_hist: extra_ple_hist,
+        },
+        None => PleBackend::None,
+    };
+    let nvfp4_seq = tp
         .need_nvfp4_seq
         .then(|| DenseNvfp4SeqBuf::allocate(&ctx, list, PREFILL_CHUNK_M.max(MAX_VERIFY_M)))
         .transpose()?;
@@ -423,7 +389,7 @@ pub fn load_flash_next_model(
     };
     let dims = (max_ctx, max_batch_size, dhc_lr, dhc_upk, pcie_miss_cap);
     let ep = [lens.gu_qw, lens.gu_sc, lens.dn_qw, lens.dn_sc];
-    let fl = (uploaded.need_qkv_planar, nvfp4.0, nvfp4.1);
+    let fl = (tp.need_qkv_planar, nvfp4.0, nvfp4.1);
     let (workspace_arena, ws) = alloc_workspace(&cfg, &ctx, list, dims, ep, fl)?;
     let workspace_vram_bytes = workspace_arena.total_allocated_bytes() as u64;
 

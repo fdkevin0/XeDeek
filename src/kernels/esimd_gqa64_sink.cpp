@@ -1,5 +1,3 @@
-#include "kernels/esimd_gqa64_sink.hpp"
-
 #include <cstddef>
 #include <cstdint>
 #include <sycl/ext/intel/esimd.hpp>
@@ -318,32 +316,11 @@ sycl::event launch_qkv_bias_rope_kvwrite_64(sycl::queue& q, const sycl::half* qk
       });
 }
 
-sycl::event launch_gqa64_sink_decode(sycl::queue& q, const sycl::half* q_rot, const int8_t* k_pages,
-                                     const sycl::half* k_scales, const int8_t* v_pages,
-                                     const sycl::half* v_scales, const int32_t* page_table,
-                                     const float* sinks, sycl::half* out, int pos, int n_heads,
-                                     int n_kv, int swa_window, int swa_ring_cap) {
-  const int kv_len = pos + 1;
-  const int win_len = (swa_window > 0 && kv_len > swa_window) ? swa_window : kv_len;
-  const int sk = (win_len >= 1024) ? 16 : (win_len >= 256 ? 8 : (win_len >= 64 ? 4 : 1));
-  switch (sk) {
-    case 1:
-      return launch_gqa64_sink_decode_impl<1>(q, q_rot, k_pages, k_scales, v_pages, v_scales,
-                                              page_table, sinks, out, pos, n_heads, n_kv,
-                                              swa_window, swa_ring_cap);
-    case 4:
-      return launch_gqa64_sink_decode_impl<4>(q, q_rot, k_pages, k_scales, v_pages, v_scales,
-                                              page_table, sinks, out, pos, n_heads, n_kv,
-                                              swa_window, swa_ring_cap);
-    case 8:
-      return launch_gqa64_sink_decode_impl<8>(q, q_rot, k_pages, k_scales, v_pages, v_scales,
-                                              page_table, sinks, out, pos, n_heads, n_kv,
-                                              swa_window, swa_ring_cap);
-    default:
-      return launch_gqa64_sink_decode_impl<16>(q, q_rot, k_pages, k_scales, v_pages, v_scales,
-                                               page_table, sinks, out, pos, n_heads, n_kv,
-                                               swa_window, swa_ring_cap);
-  }
+void anchor_gqa64_sink_kernels(void (**out)()) {
+  *out++ = reinterpret_cast<void (*)()>(&launch_gqa64_sink_decode_impl<1>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_gqa64_sink_decode_impl<4>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_gqa64_sink_decode_impl<8>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_gqa64_sink_decode_impl<16>);
 }
 
 // ---------------------------------------------------------------------------
@@ -609,42 +586,7 @@ sycl::event launch_gqa64_sink_prefill(sycl::queue& q, const sycl::half* q_rot,
 }
 
 // ---------------------------------------------------------------------------
-// 4. Fused FP16 Bias + Residual Add (`out = y + bias + residual`)
-// ---------------------------------------------------------------------------
-sycl::event launch_add_bias_residual_f16(sycl::queue& q, const sycl::half* y,
-                                         const sycl::half* bias, const sycl::half* residual,
-                                         sycl::half* out, int m, int hidden) {
-  constexpr int kChunk = 32;
-  constexpr int kLocal = 16;
-  const int num_chunks = hidden / kChunk;
-  const int num_wgs_x = (num_chunks + kLocal - 1) / kLocal;
-
-  return q.parallel_for(sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(m),
-                                                         static_cast<size_t>(num_wgs_x) * kLocal),
-                                          sycl::range<2>(1u, static_cast<size_t>(kLocal))),
-                        [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-                          const int tok = static_cast<int>(item.get_group(0));
-                          const int cid = static_cast<int>(item.get_global_id(1));
-                          if (cid >= num_chunks) return;
-                          const int col = cid * kChunk;
-                          const size_t off = static_cast<size_t>(tok) * hidden + col;
-                          esimd::simd<float, kChunk> acc =
-                              esimd::block_load<sycl::half, kChunk>(y + off, kLoadProps32);
-                          if (bias != nullptr) {
-                            acc += esimd::simd<float, kChunk>(
-                                esimd::block_load<sycl::half, kChunk>(bias + col, kLoadProps32));
-                          }
-                          if (residual != nullptr) {
-                            acc += esimd::simd<float, kChunk>(esimd::block_load<sycl::half, kChunk>(
-                                residual + off, kLoadProps32));
-                          }
-                          esimd::block_store<sycl::half, kChunk>(
-                              out + off, esimd::simd<sycl::half, kChunk>(acc), kStoreProps32);
-                        });
-}
-
-// ---------------------------------------------------------------------------
-// 5. Row Zero-Padding (`[m, src_cols] -> [m, dst_cols]` FP16, multiples of 32)
+// 4. Row Zero-Padding (`[m, src_cols] -> [m, dst_cols]` FP16, multiples of 32)
 // ---------------------------------------------------------------------------
 sycl::event launch_zero_pad_rows_f16(sycl::queue& q, const sycl::half* src, sycl::half* dst, int m,
                                      int src_cols, int dst_cols) {

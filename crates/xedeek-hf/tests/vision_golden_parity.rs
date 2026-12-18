@@ -73,7 +73,7 @@ fn live_golden_parity_and_cpu_latency() {
 
     let golden_raw = fs::read_to_string(&golden_path).expect("read golden json");
     let golden: GoldenFixture = serde_json::from_str(&golden_raw).expect("parse golden json");
-    let rgb = hex::decode(&golden.rgb_bytes_hex).expect("decode rgb hex");
+    let rgb = xedeek_core::hex_decode(&golden.rgb_bytes_hex).expect("decode rgb hex");
 
     // Warmup + parity run on 224x224
     let emb = encoder

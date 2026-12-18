@@ -28,19 +28,18 @@ crossterm = { version = "0.28", default-features = false, features = [
   "event-stream",
   "events",
 ] }
+futures-core = { version = "0.3", default-features = false }
 futures-util = { version = "0.3", default-features = false }
 half = { version = "2", default-features = false, features = [
   "std",
   "bytemuck",
 ] }
-hex = { version = "0.4", default-features = false, features = ["std"] }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 io-uring = { version = "0.7", default-features = false }
 llguidance = { version = "1.9", default-features = false, features = ["ahash"] }
-proptest = "1"
-pulldown-cmark = { version = "0.13", default-features = false }
+proptest = { version = "1", default-features = false, features = ["std"] }
 rand = { version = "0.9", default-features = false, features = [
   "std",
   "std_rng",

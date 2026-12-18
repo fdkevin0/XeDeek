@@ -8,8 +8,7 @@ use xedeek_engine::policy::residency::{
     COLD_START_WARM_ROUND_SWAPS, INVALID_SKETCH_EXPERT,
 };
 use xedeek_engine::policy::{
-    compute_greedy_waterfill_caps, compute_l3_prefetch_experts, compute_mem_derived_floors,
-    compute_nonuniform_layer_caps, parse_sysfs_cache_size_bytes, ExpertResidencyConfig,
+    compute_greedy_waterfill_caps, compute_nonuniform_layer_caps, ExpertResidencyConfig,
     ExpertResidencyTracker,
 };
 
@@ -114,11 +113,14 @@ impl ZipfSim {
         reset: bool,
     ) -> (f64, u64) {
         let nl = t.num_layers();
-        if reset {
-            for l in 0..nl {
-                t.reset_stats(l).unwrap();
-            }
-        }
+        let (r0, h0) = if reset {
+            (0..nl).fold((0u64, 0u64), |(ra, ha), l| {
+                let st = t.stats(l).unwrap();
+                (ra + st.total_routed, ha + st.vram_hits)
+            })
+        } else {
+            (0, 0)
+        };
         let (max_cdf, mut ids, mut total_swaps) = (*self.cdf.last().unwrap(), [0i32; 50], 0u64);
         for _ in 0..rounds {
             self.clock += 1;
@@ -162,11 +164,11 @@ impl ZipfSim {
                 }
             }
         }
-        let (r, h) = (0..nl).fold((0u64, 0u64), |(ra, ha), l| {
+        let (r1, h1) = (0..nl).fold((0u64, 0u64), |(ra, ha), l| {
             let st = t.stats(l).unwrap();
             (ra + st.total_routed, ha + st.vram_hits)
         });
-        ((h as f64) / (r as f64), total_swaps)
+        (((h1 - h0) as f64) / ((r1 - r0) as f64), total_swaps)
     }
 
     fn run_noisy(&mut self, t: &mut ExpertResidencyTracker, rounds: usize) {
@@ -205,7 +207,6 @@ fn init_hot_order_hysteresis_and_halving_saturation() {
     dec_n(&mut h, 383, &[0, 5], 1, 2);
     assert_eq!(h.freq(0, 0).unwrap(), 383);
     h.record_decode_round(0, &[0, 5], 1, 2).unwrap();
-    assert_eq!(h.step_count(0).unwrap(), 384);
     assert_eq!(h.freq(0, 0).unwrap(), 192);
     dec_n(&mut h, 384, &[0], 1, 1);
     check_freqs(&h, 0, &[(5, 96), (0, u16::midpoint(192, 384))]);
@@ -320,23 +321,7 @@ fn simulation_ab_48l_zipf_and_cross_domain_switch_and_noisy_anti_thrash() {
 }
 
 #[test]
-fn hardware_formulas_waterfill_and_nonuniform_caps() {
-    const MIB: u64 = 1024 * 1024;
-    const GIB: u64 = 1024 * MIB;
-    assert_eq!(parse_sysfs_cache_size_bytes("32768K\n"), 32 * MIB);
-    assert_eq!(parse_sysfs_cache_size_bytes("96M"), 96 * MIB);
-    assert_eq!(parse_sysfs_cache_size_bytes("1G"), GIB);
-    assert_eq!(parse_sysfs_cache_size_bytes("65536"), 65536);
-    assert_eq!(parse_sysfs_cache_size_bytes("invalid"), 0);
-
-    assert_eq!(compute_l3_prefetch_experts(0, 2_200_000), 7);
-    assert_eq!(compute_l3_prefetch_experts(32 * MIB, 2_176_000), 7);
-    assert_eq!(compute_l3_prefetch_experts(32 * MIB, 2_652_897), 6);
-    assert_eq!(compute_l3_prefetch_experts(96 * MIB, 2_176_000), 16);
-    assert_eq!(compute_l3_prefetch_experts(8 * MIB, 2_652_897), 2);
-
-    assert_eq!(compute_mem_derived_floors(16 * GIB), (4 * GIB, 6 * GIB));
-
+fn waterfill_and_nonuniform_caps() {
     let counts = [
         10u64, 500, 1, 90, 5, 100, 15, 5, 400, 1, 300, 20, 60, 70, 5, 350, 80, 1,
     ];

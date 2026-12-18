@@ -5,12 +5,12 @@ use std::path::PathBuf;
 use xedeek_core::{ModelConfig, TensorDType};
 use xedeek_l0::{ArenaAlloc, DeviceArena, KernelCatalog, L0Context, L0Runtime, PinnedHostBuffer};
 
+use crate::arena_upload::{opt_slice, reserve_if};
 use crate::causal_target::{DevSlice, MAX_VERIFY_M};
 use crate::flash_next::moe_packs::{
     DEV_HOT_META_SIZE_BYTES, MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE,
 };
 use crate::lm_head::LinearWeight;
-use crate::models::loader::{opt_slice, reserve_if};
 use crate::EngineError;
 
 use super::kernels::{

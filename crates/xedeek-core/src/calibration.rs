@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::util::{ensure_valid, impl_btree_store, save_json_atomic};
+use crate::util::impl_btree_store;
 use crate::CoreError;
 
 /// Persisted VRAM headroom calibration record stored in [`CalibrationStore`].
@@ -59,24 +59,6 @@ pub struct VramCalibrationLookupResult {
 }
 
 /// Matches an optional calibration record against the active device and driver strings.
-///
-/// # Example
-///
-/// ```
-/// use xedeek_core::{
-///     lookup_vram_calibration, VramCalibrationLookupStatus, VramCalibrationRecord,
-/// };
-///
-/// let rec = VramCalibrationRecord {
-///     device: "Intel(R) Arc(TM) A770 Graphics".into(),
-///     driver: "1.6.37020".into(),
-///     peak_no_evict_mb: 15808,
-///     safe_cap_mb: 15552,
-/// };
-/// let res = lookup_vram_calibration(Some(&rec), "Intel(R) Arc(TM) A770 Graphics", "1.6.37020");
-/// assert_eq!(res.status, VramCalibrationLookupStatus::Matched);
-/// assert_eq!(res.safe_cap_bytes, 15552 * 1024 * 1024);
-/// ```
 #[must_use]
 pub fn lookup_vram_calibration(
     rec: Option<&VramCalibrationRecord>,
@@ -108,52 +90,29 @@ struct CalibrationStoreFile {
 }
 
 /// Persistent v2 VRAM calibration store (`$XDG_STATE_HOME/xedeek/calibration.json`).
-///
-/// Stores [`VramCalibrationRecord`] entries keyed by `(device, driver)` with deterministic
-/// ordering and crash-safe atomic persistence.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CalibrationStore {
     records: BTreeMap<(String, String), VramCalibrationRecord>,
 }
 
-impl_btree_store!(CalibrationStore, records, "CalibrationStore");
+impl_btree_store!(
+    @records CalibrationStore, records, VramCalibrationRecord,
+    "CalibrationStore",
+    key: |r: &VramCalibrationRecord| (r.device.clone(), r.driver.clone()),
+    valid: VramCalibrationRecord::is_valid,
+    invalid_msg: "calibration record requires non-empty device, driver, and safe_cap_mb > 0",
+    to_file: |records| CalibrationStoreFile { records },
+    from_file: |text| Ok(serde_json::from_str::<CalibrationStoreFile>(text)?.records),
+);
 
 impl CalibrationStore {
-    /// Atomically writes this store as pretty-printed JSON to `path`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::Json`] or [`CoreError::Io`].
-    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), CoreError> {
-        let file = CalibrationStoreFile {
-            records: self.records.values().cloned().collect(),
-        };
-        save_json_atomic(path.as_ref(), &file)
-    }
-
-    /// Inserts or replaces a validated [`VramCalibrationRecord`] keyed by `(device, driver)`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::Validation`] if `record.is_valid()` is `false`.
-    pub fn upsert(&mut self, record: VramCalibrationRecord) -> Result<(), CoreError> {
-        ensure_valid(
-            record.is_valid(),
-            "calibration record requires non-empty device, driver, and safe_cap_mb > 0",
-        )?;
-        let key = (record.device.clone(), record.driver.clone());
-        self.records.insert(key, record);
-        Ok(())
-    }
-
     /// Returns the stored record matching `(device, driver)`, if any.
     #[must_use]
     pub fn get(&self, device: &str, driver: &str) -> Option<&VramCalibrationRecord> {
         self.records.get(&(device.to_owned(), driver.to_owned()))
     }
 
-    /// Matches `(device, driver)` against stored records, returning a
-    /// [`VramCalibrationLookupResult`].
+    /// Matches `(device, driver)` against stored records.
     #[must_use]
     pub fn lookup(&self, device: &str, driver: &str) -> VramCalibrationLookupResult {
         if let Some(rec) = self.get(device, driver) {
@@ -170,20 +129,6 @@ impl CalibrationStore {
     /// Removes the record for `(device, driver)`, returning it if present.
     pub fn remove(&mut self, device: &str, driver: &str) -> Option<VramCalibrationRecord> {
         self.records.remove(&(device.to_owned(), driver.to_owned()))
-    }
-
-    /// Iterates over stored records ordered by `(device, driver)`.
-    pub fn iter(&self) -> impl Iterator<Item = &VramCalibrationRecord> {
-        self.records.values()
-    }
-
-    fn from_json_str(text: &str) -> Result<Self, CoreError> {
-        let parsed: CalibrationStoreFile = serde_json::from_str(text)?;
-        let mut store = Self::new();
-        for rec in parsed.records {
-            store.upsert(rec)?;
-        }
-        Ok(store)
     }
 }
 

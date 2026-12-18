@@ -22,36 +22,28 @@ pub const DEFAULT_ZE_LOADER_NAME: &str = "libze_loader.so.1";
 /// Fallback shared library path on Debian/Ubuntu x86_64 systems.
 pub const FALLBACK_DEBIAN_ZE_LOADER_PATH: &str = "/usr/lib/x86_64-linux-gnu/libze_loader.so.1";
 
-pub type ze_result_t = u32;
-pub type ze_structure_type_t = u32;
-pub type ze_init_flags_t = u32;
-pub type ze_device_type_t = u32;
-pub type ze_device_property_flags_t = u32;
-pub type ze_context_flags_t = u32;
-pub type ze_command_queue_flags_t = u32;
-pub type ze_command_queue_mode_t = u32;
-pub type ze_command_queue_priority_t = u32;
-pub type ze_command_queue_group_property_flags_t = u32;
-pub type ze_command_list_flags_t = u32;
-pub type ze_device_mem_alloc_flags_t = u32;
-pub type ze_host_mem_alloc_flags_t = u32;
-pub type ze_module_format_t = u32;
-pub type ze_kernel_flags_t = u32;
-pub type ze_kernel_indirect_access_flags_t = u32;
-pub type ze_event_pool_flags_t = u32;
-pub type ze_event_scope_flags_t = u32;
+macro_rules! ze_type_aliases {
+    ($ty:ty => $($name:ident),* $(,)?) => {
+        $(pub type $name = $ty;)*
+    };
+}
 
-pub type ze_driver_handle_t = *mut c_void;
-pub type ze_device_handle_t = *mut c_void;
-pub type ze_context_handle_t = *mut c_void;
-pub type ze_command_queue_handle_t = *mut c_void;
-pub type ze_command_list_handle_t = *mut c_void;
-pub type ze_fence_handle_t = *mut c_void;
-pub type ze_module_handle_t = *mut c_void;
-pub type ze_module_build_log_handle_t = *mut c_void;
-pub type ze_kernel_handle_t = *mut c_void;
-pub type ze_event_pool_handle_t = *mut c_void;
-pub type ze_event_handle_t = *mut c_void;
+ze_type_aliases!(u32 =>
+    ze_result_t, ze_structure_type_t, ze_init_flags_t, ze_device_type_t,
+    ze_device_property_flags_t, ze_context_flags_t, ze_command_queue_flags_t,
+    ze_command_queue_mode_t, ze_command_queue_priority_t,
+    ze_command_queue_group_property_flags_t, ze_command_list_flags_t,
+    ze_device_mem_alloc_flags_t, ze_host_mem_alloc_flags_t, ze_module_format_t,
+    ze_kernel_flags_t, ze_kernel_indirect_access_flags_t, ze_event_pool_flags_t,
+    ze_event_scope_flags_t,
+);
+
+ze_type_aliases!(*mut c_void =>
+    ze_driver_handle_t, ze_device_handle_t, ze_context_handle_t,
+    ze_command_queue_handle_t, ze_command_list_handle_t, ze_fence_handle_t,
+    ze_module_handle_t, ze_module_build_log_handle_t, ze_kernel_handle_t,
+    ze_event_pool_handle_t, ze_event_handle_t,
+);
 
 pub use crate::error::ZE_RESULT_SUCCESS;
 pub const ZE_RESULT_NOT_READY: ze_result_t = 1;
@@ -243,215 +235,77 @@ pub struct ze_kernel_timestamp_result_t {
     pub context: ze_kernel_timestamp_data_t,
 }
 
-pub type PfnZeInit = unsafe extern "C" fn(ze_init_flags_t) -> ze_result_t;
-pub type PfnZeDriverGet = unsafe extern "C" fn(*mut u32, *mut ze_driver_handle_t) -> ze_result_t;
-pub type PfnZeDeviceGet =
-    unsafe extern "C" fn(ze_driver_handle_t, *mut u32, *mut ze_device_handle_t) -> ze_result_t;
-pub type PfnZeDeviceGetProperties =
-    unsafe extern "C" fn(ze_device_handle_t, *mut ze_device_properties_t) -> ze_result_t;
-pub type PfnZeDeviceGetCommandQueueGroupProperties = unsafe extern "C" fn(
-    ze_device_handle_t,
-    *mut u32,
-    *mut ze_command_queue_group_properties_t,
-) -> ze_result_t;
-pub type PfnZeDeviceGetMemoryProperties = unsafe extern "C" fn(
-    ze_device_handle_t,
-    *mut u32,
-    *mut ze_device_memory_properties_t,
-) -> ze_result_t;
-pub type PfnZeContextCreate = unsafe extern "C" fn(
-    ze_driver_handle_t,
-    *const ze_context_desc_t,
-    *mut ze_context_handle_t,
-) -> ze_result_t;
-pub type PfnZeContextDestroy = unsafe extern "C" fn(ze_context_handle_t) -> ze_result_t;
-pub type PfnZeMemAllocDevice = unsafe extern "C" fn(
-    ze_context_handle_t,
-    *const ze_device_mem_alloc_desc_t,
-    usize,
-    usize,
-    ze_device_handle_t,
-    *mut *mut c_void,
-) -> ze_result_t;
-pub type PfnZeMemAllocHost = unsafe extern "C" fn(
-    ze_context_handle_t,
-    *const ze_host_mem_alloc_desc_t,
-    usize,
-    usize,
-    *mut *mut c_void,
-) -> ze_result_t;
-pub type PfnZeMemFree = unsafe extern "C" fn(ze_context_handle_t, *mut c_void) -> ze_result_t;
-pub type PfnZeContextMakeMemoryResident = unsafe extern "C" fn(
-    ze_context_handle_t,
-    ze_device_handle_t,
-    *mut c_void,
-    usize,
-) -> ze_result_t;
-pub type PfnZeContextEvictMemory = unsafe extern "C" fn(
-    ze_context_handle_t,
-    ze_device_handle_t,
-    *mut c_void,
-    usize,
-) -> ze_result_t;
-pub type PfnZeModuleCreate = unsafe extern "C" fn(
-    ze_context_handle_t,
-    ze_device_handle_t,
-    *const ze_module_desc_t,
-    *mut ze_module_handle_t,
-    *mut ze_module_build_log_handle_t,
-) -> ze_result_t;
-pub type PfnZeModuleDestroy = unsafe extern "C" fn(ze_module_handle_t) -> ze_result_t;
-pub type PfnZeModuleBuildLogGetString =
-    unsafe extern "C" fn(ze_module_build_log_handle_t, *mut usize, *mut c_char) -> ze_result_t;
-pub type PfnZeModuleBuildLogDestroy =
-    unsafe extern "C" fn(ze_module_build_log_handle_t) -> ze_result_t;
-pub type PfnZeKernelCreate = unsafe extern "C" fn(
-    ze_module_handle_t,
-    *const ze_kernel_desc_t,
-    *mut ze_kernel_handle_t,
-) -> ze_result_t;
-pub type PfnZeKernelDestroy = unsafe extern "C" fn(ze_kernel_handle_t) -> ze_result_t;
-pub type PfnZeKernelSetGroupSize =
-    unsafe extern "C" fn(ze_kernel_handle_t, u32, u32, u32) -> ze_result_t;
-pub type PfnZeKernelSetArgumentValue =
-    unsafe extern "C" fn(ze_kernel_handle_t, u32, usize, *const c_void) -> ze_result_t;
-pub type PfnZeKernelSetIndirectAccess =
-    unsafe extern "C" fn(ze_kernel_handle_t, ze_kernel_indirect_access_flags_t) -> ze_result_t;
-pub type PfnZeCommandQueueCreate = unsafe extern "C" fn(
-    ze_context_handle_t,
-    ze_device_handle_t,
-    *const ze_command_queue_desc_t,
-    *mut ze_command_queue_handle_t,
-) -> ze_result_t;
-pub type PfnZeCommandQueueDestroy = unsafe extern "C" fn(ze_command_queue_handle_t) -> ze_result_t;
-pub type PfnZeCommandQueueExecuteCommandLists = unsafe extern "C" fn(
-    ze_command_queue_handle_t,
-    u32,
-    *mut ze_command_list_handle_t,
-    ze_fence_handle_t,
-) -> ze_result_t;
-pub type PfnZeCommandQueueSynchronize =
-    unsafe extern "C" fn(ze_command_queue_handle_t, u64) -> ze_result_t;
-pub type PfnZeCommandListCreate = unsafe extern "C" fn(
-    ze_context_handle_t,
-    ze_device_handle_t,
-    *const ze_command_list_desc_t,
-    *mut ze_command_list_handle_t,
-) -> ze_result_t;
-pub type PfnZeCommandListCreateImmediate = unsafe extern "C" fn(
-    ze_context_handle_t,
-    ze_device_handle_t,
-    *const ze_command_queue_desc_t,
-    *mut ze_command_list_handle_t,
-) -> ze_result_t;
-pub type PfnZeCommandListDestroy = unsafe extern "C" fn(ze_command_list_handle_t) -> ze_result_t;
-pub type PfnZeCommandListClose = unsafe extern "C" fn(ze_command_list_handle_t) -> ze_result_t;
-pub type PfnZeCommandListReset = unsafe extern "C" fn(ze_command_list_handle_t) -> ze_result_t;
-pub type PfnZeCommandListHostSynchronize =
-    unsafe extern "C" fn(ze_command_list_handle_t, u64) -> ze_result_t;
-pub type PfnZeCommandListAppendBarrier = unsafe extern "C" fn(
-    ze_command_list_handle_t,
-    ze_event_handle_t,
-    u32,
-    *mut ze_event_handle_t,
-) -> ze_result_t;
-pub type PfnZeCommandListAppendLaunchKernel = unsafe extern "C" fn(
-    ze_command_list_handle_t,
-    ze_kernel_handle_t,
-    *const ze_group_count_t,
-    ze_event_handle_t,
-    u32,
-    *mut ze_event_handle_t,
-) -> ze_result_t;
-pub type PfnZeCommandListAppendMemoryCopy = unsafe extern "C" fn(
-    ze_command_list_handle_t,
-    *mut c_void,
-    *const c_void,
-    usize,
-    ze_event_handle_t,
-    u32,
-    *mut ze_event_handle_t,
-) -> ze_result_t;
-pub type PfnZeCommandListAppendMemoryFill = unsafe extern "C" fn(
-    ze_command_list_handle_t,
-    *mut c_void,
-    *const c_void,
-    usize,
-    usize,
-    ze_event_handle_t,
-    u32,
-    *mut ze_event_handle_t,
-) -> ze_result_t;
-pub type PfnZeEventPoolCreate = unsafe extern "C" fn(
-    ze_context_handle_t,
-    *const ze_event_pool_desc_t,
-    u32,
-    *mut ze_device_handle_t,
-    *mut ze_event_pool_handle_t,
-) -> ze_result_t;
-pub type PfnZeEventPoolDestroy = unsafe extern "C" fn(ze_event_pool_handle_t) -> ze_result_t;
-pub type PfnZeEventCreate = unsafe extern "C" fn(
-    ze_event_pool_handle_t,
-    *const ze_event_desc_t,
-    *mut ze_event_handle_t,
-) -> ze_result_t;
-pub type PfnZeEventDestroy = unsafe extern "C" fn(ze_event_handle_t) -> ze_result_t;
-pub type PfnZeEventQueryStatus = unsafe extern "C" fn(ze_event_handle_t) -> ze_result_t;
-pub type PfnZeEventHostSynchronize = unsafe extern "C" fn(ze_event_handle_t, u64) -> ze_result_t;
-pub type PfnZeEventHostReset = unsafe extern "C" fn(ze_event_handle_t) -> ze_result_t;
-pub type PfnZeEventQueryKernelTimestamp =
-    unsafe extern "C" fn(ze_event_handle_t, *mut ze_kernel_timestamp_result_t) -> ze_result_t;
+macro_rules! define_ze_lib {
+    (
+        $(
+            $field:ident : $sym:literal => fn($($arg:ty),* $(,)?) -> ze_result_t;
+        )*
+    ) => {
+        /// Dynamically loaded Level Zero C API function table.
+        ///
+        /// The `Library` handle is retained for the lifetime of this struct so all
+        /// resolved function pointers remain valid.
+        pub(crate) struct ZeLib {
+            _lib: Library,
+            $(pub $field: unsafe extern "C" fn($($arg),*) -> ze_result_t,)*
+        }
 
-/// Dynamically loaded Level Zero C API function table.
-///
-/// The `Library` handle is retained for the lifetime of this struct so all
-/// resolved function pointers remain valid.
-pub(crate) struct ZeLib {
-    _lib: Library,
-    pub ze_init: PfnZeInit,
-    pub ze_driver_get: PfnZeDriverGet,
-    pub ze_device_get: PfnZeDeviceGet,
-    pub ze_device_get_properties: PfnZeDeviceGetProperties,
-    pub ze_device_get_command_queue_group_properties: PfnZeDeviceGetCommandQueueGroupProperties,
-    pub ze_device_get_memory_properties: PfnZeDeviceGetMemoryProperties,
-    pub ze_context_create: PfnZeContextCreate,
-    pub ze_context_destroy: PfnZeContextDestroy,
-    pub ze_mem_alloc_device: PfnZeMemAllocDevice,
-    pub ze_mem_alloc_host: PfnZeMemAllocHost,
-    pub ze_mem_free: PfnZeMemFree,
-    pub ze_context_make_memory_resident: PfnZeContextMakeMemoryResident,
-    pub ze_context_evict_memory: PfnZeContextEvictMemory,
-    pub ze_module_create: PfnZeModuleCreate,
-    pub ze_module_destroy: PfnZeModuleDestroy,
-    pub ze_module_build_log_get_string: PfnZeModuleBuildLogGetString,
-    pub ze_module_build_log_destroy: PfnZeModuleBuildLogDestroy,
-    pub ze_kernel_create: PfnZeKernelCreate,
-    pub ze_kernel_destroy: PfnZeKernelDestroy,
-    pub ze_kernel_set_group_size: PfnZeKernelSetGroupSize,
-    pub ze_kernel_set_argument_value: PfnZeKernelSetArgumentValue,
-    pub ze_kernel_set_indirect_access: PfnZeKernelSetIndirectAccess,
-    pub ze_command_queue_create: PfnZeCommandQueueCreate,
-    pub ze_command_queue_destroy: PfnZeCommandQueueDestroy,
-    pub ze_command_queue_execute_command_lists: PfnZeCommandQueueExecuteCommandLists,
-    pub ze_command_queue_synchronize: PfnZeCommandQueueSynchronize,
-    pub ze_command_list_create: PfnZeCommandListCreate,
-    pub ze_command_list_create_immediate: PfnZeCommandListCreateImmediate,
-    pub ze_command_list_destroy: PfnZeCommandListDestroy,
-    pub ze_command_list_close: PfnZeCommandListClose,
-    pub ze_command_list_reset: PfnZeCommandListReset,
-    pub ze_command_list_host_synchronize: PfnZeCommandListHostSynchronize,
-    pub ze_command_list_append_barrier: PfnZeCommandListAppendBarrier,
-    pub ze_command_list_append_launch_kernel: PfnZeCommandListAppendLaunchKernel,
-    pub ze_command_list_append_memory_copy: PfnZeCommandListAppendMemoryCopy,
-    pub ze_command_list_append_memory_fill: PfnZeCommandListAppendMemoryFill,
-    pub ze_event_pool_create: PfnZeEventPoolCreate,
-    pub ze_event_pool_destroy: PfnZeEventPoolDestroy,
-    pub ze_event_create: PfnZeEventCreate,
-    pub ze_event_destroy: PfnZeEventDestroy,
-    pub ze_event_query_status: PfnZeEventQueryStatus,
-    pub ze_event_host_synchronize: PfnZeEventHostSynchronize,
-    pub ze_event_host_reset: PfnZeEventHostReset,
-    pub ze_event_query_kernel_timestamp: PfnZeEventQueryKernelTimestamp,
+        impl ZeLib {
+            fn load_table(lib: Library, path: &str) -> L0Result<Self> {
+                Ok(Self {
+                    $($field: load_sym(&lib, path, $sym)?,)*
+                    _lib: lib,
+                })
+            }
+        }
+    };
+}
+
+define_ze_lib! {
+    ze_init: b"zeInit\0" => fn(ze_init_flags_t) -> ze_result_t;
+    ze_driver_get: b"zeDriverGet\0" => fn(*mut u32, *mut ze_driver_handle_t) -> ze_result_t;
+    ze_device_get: b"zeDeviceGet\0" => fn(ze_driver_handle_t, *mut u32, *mut ze_device_handle_t) -> ze_result_t;
+    ze_device_get_properties: b"zeDeviceGetProperties\0" => fn(ze_device_handle_t, *mut ze_device_properties_t) -> ze_result_t;
+    ze_device_get_command_queue_group_properties: b"zeDeviceGetCommandQueueGroupProperties\0" => fn(ze_device_handle_t, *mut u32, *mut ze_command_queue_group_properties_t) -> ze_result_t;
+    ze_device_get_memory_properties: b"zeDeviceGetMemoryProperties\0" => fn(ze_device_handle_t, *mut u32, *mut ze_device_memory_properties_t) -> ze_result_t;
+    ze_context_create: b"zeContextCreate\0" => fn(ze_driver_handle_t, *const ze_context_desc_t, *mut ze_context_handle_t) -> ze_result_t;
+    ze_context_destroy: b"zeContextDestroy\0" => fn(ze_context_handle_t) -> ze_result_t;
+    ze_mem_alloc_device: b"zeMemAllocDevice\0" => fn(ze_context_handle_t, *const ze_device_mem_alloc_desc_t, usize, usize, ze_device_handle_t, *mut *mut c_void) -> ze_result_t;
+    ze_mem_alloc_host: b"zeMemAllocHost\0" => fn(ze_context_handle_t, *const ze_host_mem_alloc_desc_t, usize, usize, *mut *mut c_void) -> ze_result_t;
+    ze_mem_free: b"zeMemFree\0" => fn(ze_context_handle_t, *mut c_void) -> ze_result_t;
+    ze_context_make_memory_resident: b"zeContextMakeMemoryResident\0" => fn(ze_context_handle_t, ze_device_handle_t, *mut c_void, usize) -> ze_result_t;
+    ze_context_evict_memory: b"zeContextEvictMemory\0" => fn(ze_context_handle_t, ze_device_handle_t, *mut c_void, usize) -> ze_result_t;
+    ze_module_create: b"zeModuleCreate\0" => fn(ze_context_handle_t, ze_device_handle_t, *const ze_module_desc_t, *mut ze_module_handle_t, *mut ze_module_build_log_handle_t) -> ze_result_t;
+    ze_module_destroy: b"zeModuleDestroy\0" => fn(ze_module_handle_t) -> ze_result_t;
+    ze_module_build_log_get_string: b"zeModuleBuildLogGetString\0" => fn(ze_module_build_log_handle_t, *mut usize, *mut c_char) -> ze_result_t;
+    ze_module_build_log_destroy: b"zeModuleBuildLogDestroy\0" => fn(ze_module_build_log_handle_t) -> ze_result_t;
+    ze_kernel_create: b"zeKernelCreate\0" => fn(ze_module_handle_t, *const ze_kernel_desc_t, *mut ze_kernel_handle_t) -> ze_result_t;
+    ze_kernel_destroy: b"zeKernelDestroy\0" => fn(ze_kernel_handle_t) -> ze_result_t;
+    ze_kernel_set_group_size: b"zeKernelSetGroupSize\0" => fn(ze_kernel_handle_t, u32, u32, u32) -> ze_result_t;
+    ze_kernel_set_argument_value: b"zeKernelSetArgumentValue\0" => fn(ze_kernel_handle_t, u32, usize, *const c_void) -> ze_result_t;
+    ze_kernel_set_indirect_access: b"zeKernelSetIndirectAccess\0" => fn(ze_kernel_handle_t, ze_kernel_indirect_access_flags_t) -> ze_result_t;
+    ze_command_queue_create: b"zeCommandQueueCreate\0" => fn(ze_context_handle_t, ze_device_handle_t, *const ze_command_queue_desc_t, *mut ze_command_queue_handle_t) -> ze_result_t;
+    ze_command_queue_destroy: b"zeCommandQueueDestroy\0" => fn(ze_command_queue_handle_t) -> ze_result_t;
+    ze_command_queue_execute_command_lists: b"zeCommandQueueExecuteCommandLists\0" => fn(ze_command_queue_handle_t, u32, *mut ze_command_list_handle_t, ze_fence_handle_t) -> ze_result_t;
+    ze_command_queue_synchronize: b"zeCommandQueueSynchronize\0" => fn(ze_command_queue_handle_t, u64) -> ze_result_t;
+    ze_command_list_create: b"zeCommandListCreate\0" => fn(ze_context_handle_t, ze_device_handle_t, *const ze_command_list_desc_t, *mut ze_command_list_handle_t) -> ze_result_t;
+    ze_command_list_create_immediate: b"zeCommandListCreateImmediate\0" => fn(ze_context_handle_t, ze_device_handle_t, *const ze_command_queue_desc_t, *mut ze_command_list_handle_t) -> ze_result_t;
+    ze_command_list_destroy: b"zeCommandListDestroy\0" => fn(ze_command_list_handle_t) -> ze_result_t;
+    ze_command_list_close: b"zeCommandListClose\0" => fn(ze_command_list_handle_t) -> ze_result_t;
+    ze_command_list_reset: b"zeCommandListReset\0" => fn(ze_command_list_handle_t) -> ze_result_t;
+    ze_command_list_host_synchronize: b"zeCommandListHostSynchronize\0" => fn(ze_command_list_handle_t, u64) -> ze_result_t;
+    ze_command_list_append_barrier: b"zeCommandListAppendBarrier\0" => fn(ze_command_list_handle_t, ze_event_handle_t, u32, *mut ze_event_handle_t) -> ze_result_t;
+    ze_command_list_append_launch_kernel: b"zeCommandListAppendLaunchKernel\0" => fn(ze_command_list_handle_t, ze_kernel_handle_t, *const ze_group_count_t, ze_event_handle_t, u32, *mut ze_event_handle_t) -> ze_result_t;
+    ze_command_list_append_memory_copy: b"zeCommandListAppendMemoryCopy\0" => fn(ze_command_list_handle_t, *mut c_void, *const c_void, usize, ze_event_handle_t, u32, *mut ze_event_handle_t) -> ze_result_t;
+    ze_command_list_append_memory_fill: b"zeCommandListAppendMemoryFill\0" => fn(ze_command_list_handle_t, *mut c_void, *const c_void, usize, usize, ze_event_handle_t, u32, *mut ze_event_handle_t) -> ze_result_t;
+    ze_event_pool_create: b"zeEventPoolCreate\0" => fn(ze_context_handle_t, *const ze_event_pool_desc_t, u32, *mut ze_device_handle_t, *mut ze_event_pool_handle_t) -> ze_result_t;
+    ze_event_pool_destroy: b"zeEventPoolDestroy\0" => fn(ze_event_pool_handle_t) -> ze_result_t;
+    ze_event_create: b"zeEventCreate\0" => fn(ze_event_pool_handle_t, *const ze_event_desc_t, *mut ze_event_handle_t) -> ze_result_t;
+    ze_event_destroy: b"zeEventDestroy\0" => fn(ze_event_handle_t) -> ze_result_t;
+    ze_event_query_status: b"zeEventQueryStatus\0" => fn(ze_event_handle_t) -> ze_result_t;
+    ze_event_host_synchronize: b"zeEventHostSynchronize\0" => fn(ze_event_handle_t, u64) -> ze_result_t;
+    ze_event_host_reset: b"zeEventHostReset\0" => fn(ze_event_handle_t) -> ze_result_t;
+    ze_event_query_kernel_timestamp: b"zeEventQueryKernelTimestamp\0" => fn(ze_event_handle_t, *mut ze_kernel_timestamp_result_t) -> ze_result_t;
 }
 
 // SAFETY: Level Zero C API function pointers are stateless and thread-safe to transfer across threads.
@@ -495,93 +349,6 @@ impl ZeLib {
             path: path.to_owned(),
             message: e.to_string(),
         })?;
-
-        Ok(Self {
-            ze_init: load_sym(&lib, path, b"zeInit\0")?,
-            ze_driver_get: load_sym(&lib, path, b"zeDriverGet\0")?,
-            ze_device_get: load_sym(&lib, path, b"zeDeviceGet\0")?,
-            ze_device_get_properties: load_sym(&lib, path, b"zeDeviceGetProperties\0")?,
-            ze_device_get_command_queue_group_properties: load_sym(
-                &lib,
-                path,
-                b"zeDeviceGetCommandQueueGroupProperties\0",
-            )?,
-            ze_device_get_memory_properties: load_sym(
-                &lib,
-                path,
-                b"zeDeviceGetMemoryProperties\0",
-            )?,
-            ze_context_create: load_sym(&lib, path, b"zeContextCreate\0")?,
-            ze_context_destroy: load_sym(&lib, path, b"zeContextDestroy\0")?,
-            ze_mem_alloc_device: load_sym(&lib, path, b"zeMemAllocDevice\0")?,
-            ze_mem_alloc_host: load_sym(&lib, path, b"zeMemAllocHost\0")?,
-            ze_mem_free: load_sym(&lib, path, b"zeMemFree\0")?,
-            ze_context_make_memory_resident: load_sym(
-                &lib,
-                path,
-                b"zeContextMakeMemoryResident\0",
-            )?,
-            ze_context_evict_memory: load_sym(&lib, path, b"zeContextEvictMemory\0")?,
-            ze_module_create: load_sym(&lib, path, b"zeModuleCreate\0")?,
-            ze_module_destroy: load_sym(&lib, path, b"zeModuleDestroy\0")?,
-            ze_module_build_log_get_string: load_sym(&lib, path, b"zeModuleBuildLogGetString\0")?,
-            ze_module_build_log_destroy: load_sym(&lib, path, b"zeModuleBuildLogDestroy\0")?,
-            ze_kernel_create: load_sym(&lib, path, b"zeKernelCreate\0")?,
-            ze_kernel_destroy: load_sym(&lib, path, b"zeKernelDestroy\0")?,
-            ze_kernel_set_group_size: load_sym(&lib, path, b"zeKernelSetGroupSize\0")?,
-            ze_kernel_set_argument_value: load_sym(&lib, path, b"zeKernelSetArgumentValue\0")?,
-            ze_kernel_set_indirect_access: load_sym(&lib, path, b"zeKernelSetIndirectAccess\0")?,
-            ze_command_queue_create: load_sym(&lib, path, b"zeCommandQueueCreate\0")?,
-            ze_command_queue_destroy: load_sym(&lib, path, b"zeCommandQueueDestroy\0")?,
-            ze_command_queue_execute_command_lists: load_sym(
-                &lib,
-                path,
-                b"zeCommandQueueExecuteCommandLists\0",
-            )?,
-            ze_command_queue_synchronize: load_sym(&lib, path, b"zeCommandQueueSynchronize\0")?,
-            ze_command_list_create: load_sym(&lib, path, b"zeCommandListCreate\0")?,
-            ze_command_list_create_immediate: load_sym(
-                &lib,
-                path,
-                b"zeCommandListCreateImmediate\0",
-            )?,
-            ze_command_list_destroy: load_sym(&lib, path, b"zeCommandListDestroy\0")?,
-            ze_command_list_close: load_sym(&lib, path, b"zeCommandListClose\0")?,
-            ze_command_list_reset: load_sym(&lib, path, b"zeCommandListReset\0")?,
-            ze_command_list_host_synchronize: load_sym(
-                &lib,
-                path,
-                b"zeCommandListHostSynchronize\0",
-            )?,
-            ze_command_list_append_barrier: load_sym(&lib, path, b"zeCommandListAppendBarrier\0")?,
-            ze_command_list_append_launch_kernel: load_sym(
-                &lib,
-                path,
-                b"zeCommandListAppendLaunchKernel\0",
-            )?,
-            ze_command_list_append_memory_copy: load_sym(
-                &lib,
-                path,
-                b"zeCommandListAppendMemoryCopy\0",
-            )?,
-            ze_command_list_append_memory_fill: load_sym(
-                &lib,
-                path,
-                b"zeCommandListAppendMemoryFill\0",
-            )?,
-            ze_event_pool_create: load_sym(&lib, path, b"zeEventPoolCreate\0")?,
-            ze_event_pool_destroy: load_sym(&lib, path, b"zeEventPoolDestroy\0")?,
-            ze_event_create: load_sym(&lib, path, b"zeEventCreate\0")?,
-            ze_event_destroy: load_sym(&lib, path, b"zeEventDestroy\0")?,
-            ze_event_query_status: load_sym(&lib, path, b"zeEventQueryStatus\0")?,
-            ze_event_host_synchronize: load_sym(&lib, path, b"zeEventHostSynchronize\0")?,
-            ze_event_host_reset: load_sym(&lib, path, b"zeEventHostReset\0")?,
-            ze_event_query_kernel_timestamp: load_sym(
-                &lib,
-                path,
-                b"zeEventQueryKernelTimestamp\0",
-            )?,
-            _lib: lib,
-        })
+        Self::load_table(lib, path)
     }
 }

@@ -20,7 +20,7 @@ impl<T> SyncMutPtr<T> {
     }
 
     #[inline]
-    pub(crate) fn ptr(self) -> *mut T {
+    pub(crate) fn ptr(&self) -> *mut T {
         self.0
     }
 }
@@ -46,7 +46,6 @@ pub(crate) struct ScratchBuffers {
     pub(crate) x_bias: Vec<f32>,
     pub(crate) mid_f32: Vec<f32>,
     pub(crate) mid_bias: Vec<f32>,
-    pub(crate) y_f32: Vec<f32>,
     pub(crate) tls_y_tile: Vec<f32>,
     pub(crate) active_groups: Vec<usize>,
     pub(crate) group_slot_off: Vec<usize>,
@@ -58,34 +57,15 @@ pub(crate) struct ScratchBuffers {
     pub(crate) expert_rem: Vec<PaddedAtomicUsize>,
 }
 
-/// Typed output buffer for CPU MoE evaluation (`FP32` or `FP16`).
-pub(crate) enum OutBuf<'a> {
-    F32(&'a mut [f32]),
-    F16(&'a mut [u16]),
-}
-
-impl OutBuf<'_> {
-    pub(crate) fn check_len(&self, expected: usize) -> Result<(), CpuMoeError> {
-        let (what, actual) = match self {
-            Self::F32(s) => ("y_out_f32", s.len()),
-            Self::F16(s) => ("y_out_f16", s.len()),
-        };
-        if actual < expected {
-            return Err(CpuMoeError::BufferLengthMismatch {
-                what,
-                expected,
-                actual,
-            });
-        }
-        Ok(())
+pub(crate) fn check_y_out_f16(y_out_f16: &[u16], expected: usize) -> Result<(), CpuMoeError> {
+    if y_out_f16.len() < expected {
+        return Err(CpuMoeError::BufferLengthMismatch {
+            what: "y_out_f16",
+            expected,
+            actual: y_out_f16.len(),
+        });
     }
-
-    pub(crate) fn fill_zero(&mut self, len: usize) {
-        match self {
-            Self::F32(s) => s[..len].fill(0.0),
-            Self::F16(s) => s[..len].fill(0),
-        }
-    }
+    Ok(())
 }
 
 pub(crate) fn ensure_zeroed(buf: &mut Vec<f32>, len: usize) {

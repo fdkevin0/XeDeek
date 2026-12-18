@@ -1,110 +1,144 @@
 //! Native lossless `MXFP4_G32` (`4.25 bpp`) MoE expert and GptOss router kernel launchers.
 
-use crate::catalog::{ComputeSink, KernelCatalog};
-use crate::ensure_l0_arg;
+use crate::catalog::ComputeSink;
 use crate::error::L0Result;
 use crate::event::Event;
 use crate::hot_kernels::HotKernel;
-use crate::launch_args;
-use crate::moe_ops::MoeKernels;
-use crate::unit::KernelUnit;
+use crate::moe_ops::{MoeDownReduceArgs, MoeGroupBufs, MoeKernels};
+use crate::ops_common::{ceil_div, check_moe_dims, check_moe_grouped_dims};
+use crate::{define_args, define_kernel_facade, ensure_l0_arg, launch_hot};
 
-/// Zero-cost borrowed facade for native `MXFP4_G32` MoE expert and GptOss router kernels.
-#[derive(Clone, Copy)]
-pub struct Mxfp4Kernels<'a>(&'a KernelCatalog);
-
-impl<'a> Mxfp4Kernels<'a> {
-    /// Borrow the `MXFP4_G32` kernel facade over `catalog`.
-    #[inline]
-    pub const fn new(catalog: &'a KernelCatalog) -> Self {
-        Self(catalog)
+define_args! {
+    /// Typed arguments for [`Mxfp4Kernels::moe_mxfp4_gate_up_swiglu`].
+    pub struct MoeMxfp4GateUpArgs {
+        "Input activations `[hidden]` FP16." x: u64,
+        "Packed expert gate+up MXFP4 weights." experts_qw: u64,
+        "Expert UE8M0 block scales." experts_sc: u64,
+        "Optional per-expert gate+up bias `[E, 2 * inter]` FP16." experts_bias: Option<u64>,
+        "Active expert slot IDs `[num_active]`." active_expert_ids: u64,
+        "Output intermediate activations `[num_active, inter]` FP16." out_mid: u64,
+        "Active expert count (`> 0`)." num_active: i32,
+        "Intermediate width (`> 0`, `% 16 == 0`)." inter: i32,
+        "Hidden width (`> 0`, `% 64 == 0`)." hidden: i32,
+        "SwiGLU alpha slope." alpha: f32,
+        "Clamped SwiGLU limit." limit: f32,
     }
 
+    /// Typed arguments for [`Mxfp4Kernels::moe_mxfp4_down_accum`].
+    pub struct MoeMxfp4DownAccumArgs {
+        "Input intermediate activations `[num_active, inter]` FP16." x_mid: u64,
+        "Packed expert down MXFP4 weights." experts_qw: u64,
+        "Expert UE8M0 block scales." experts_sc: u64,
+        "Optional per-expert down bias `[E, hidden]` FP16." experts_bias: Option<u64>,
+        "Active expert slot IDs `[num_active]`." active_expert_ids: u64,
+        "Active expert routing weights `[num_active]` FP32." active_expert_weights: u64,
+        "Output hidden states `[hidden]` FP16." y: u64,
+        "Active expert count (`> 0`)." num_active: i32,
+        "Hidden width (`> 0`, `% 16 == 0`)." hidden: i32,
+        "Intermediate width (`> 0`, `% 64 == 0`)." inter: i32,
+        "Optional residual add `[hidden]` FP16." residual_add: Option<u64>,
+    }
+
+    /// Typed arguments for [`Mxfp4Kernels::moe_mxfp4_gate_up_swiglu_grouped`].
+    pub struct MoeMxfp4GateUpGroupedArgs {
+        "Input activations `[m, hidden]` FP16." x: u64,
+        "Packed expert gate+up MXFP4 weights." experts_qw: u64,
+        "Expert UE8M0 block scales." experts_sc: u64,
+        "Optional per-expert gate+up bias FP16." experts_bias: Option<u64>,
+        "Grouped-batch metadata pointers." groups: MoeGroupBufs,
+        "Output intermediate activations FP16." out_mid: u64,
+        "Active expert group count (`> 0`)." num_groups: i32,
+        "Group token list stride (`> 0`)." group_stride: i32,
+        "Intermediate width (`> 0`, `% 16 == 0`)." inter: i32,
+        "Hidden width (`> 0`, `% 64 == 0`)." hidden: i32,
+        "SwiGLU alpha slope." alpha: f32,
+        "Clamped SwiGLU limit." limit: f32,
+    }
+
+    /// Typed arguments for [`Mxfp4Kernels::moe_mxfp4_down_grouped_stage1`].
+    pub struct MoeMxfp4DownGroupedStage1Args {
+        "Input intermediate activations FP16." x_mid: u64,
+        "Packed expert down MXFP4 weights." experts_qw: u64,
+        "Expert UE8M0 block scales." experts_sc: u64,
+        "Optional per-expert down bias FP16." experts_bias: Option<u64>,
+        "Grouped-batch metadata pointers." groups: MoeGroupBufs,
+        "Output per-pair partial buffer FP16." pair_out_half: u64,
+        "Active expert group count (`> 0`)." num_groups: i32,
+        "Group token list stride (`> 0`)." group_stride: i32,
+        "Hidden width (`> 0`, `% 16 == 0`)." hidden: i32,
+        "Intermediate width (`> 0`, `% 64 == 0`)." inter: i32,
+    }
+
+    /// Typed arguments for [`Mxfp4Kernels::gpt_oss_router_topk`].
+    pub struct GptOssRouterArgs {
+        "Input hidden states `[m, hidden]` FP16." x: u64,
+        "Router weights `[num_experts, hidden]` FP16." router_w: u64,
+        "Optional router bias `[num_experts]` FP32." router_bias: Option<u64>,
+        "Output selected expert IDs `[m, top_k]` i32." out_ids: u64,
+        "Output routing weights `[m, top_k]` f32." out_wts: u64,
+        "Total experts (`1..=64`)." num_experts: i32,
+        "Hidden width (`> 0`, `% 32 == 0`)." hidden: i32,
+        "Active experts per token (`1..=16`)." top_k: i32,
+        "Batch token count (`m > 0`)." m: i32,
+    }
+}
+
+define_kernel_facade!(
+    /// Zero-cost borrowed facade for native `MXFP4_G32` MoE expert and GptOss router kernels.
+    Mxfp4Kernels
+);
+
+impl Mxfp4Kernels<'_> {
     /// Launch single-token (`M = 1`) `MXFP4_G32` active-expert fused Gate + Up + Bias + Clamped SwiGLU.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors flat Level-Zero ESIMD kernel ABI arguments"
-    )]
     pub fn moe_mxfp4_gate_up_swiglu<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        x: u64,
-        experts_qw: u64,
-        experts_sc: u64,
-        experts_bias: Option<u64>,
-        active_expert_ids: u64,
-        out_mid: u64,
-        num_active: i32,
-        inter: i32,
-        hidden: i32,
-        alpha: f32,
-        limit: f32,
+        p: &MoeMxfp4GateUpArgs,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        ensure_l0_arg!(
-            num_active > 0 && inter > 0 && (inter % 16) == 0 && hidden > 0 && (hidden % 64) == 0,
-            "moe_mxfp4_gate_up_swiglu invalid dims: num_active={num_active}, inter={inter}, hidden={hidden}"
-        );
-        let num_k_blocks = hidden / 64;
-        let sk = if num_k_blocks >= 4 && num_active <= 8 {
+        check_moe_dims(
+            "moe_mxfp4_gate_up_swiglu",
+            p.num_active,
+            p.inter,
+            p.hidden,
+            64,
+        )?;
+        let num_k_blocks = p.hidden / 64;
+        let sk = if num_k_blocks >= 4 && p.num_active <= 8 {
             4
         } else if num_k_blocks >= 2 {
             2
         } else {
             1
         };
-        let hot =
-            HotKernel::moe_dn_sk_idx(sk).map(|sk_idx| HotKernel::MoeMxfp4GateUpSwiglu { sk_idx });
-        let kernel = self.0.hot_or_find_esimd(hot, KernelUnit::Mxfp4, || {
-            format!("launch_moe_mxfp4_gate_up_swiglu_implILi{sk}EE")
-        })?;
-        let (wg_tiles, num_tiles) = (16 / sk, inter / 16);
-        let total_tiles = num_active * num_tiles;
-        let args = launch_args![
-            i32: total_tiles, i32: num_tiles, ptr: active_expert_ids, i32: num_k_blocks,
-            ptr: experts_qw, u64: ((2 * inter) as u64) * (hidden as u64) / 8,
-            ptr: experts_sc, u64: ((2 * inter) as u64) * ((hidden / 32) as u64),
-            ptr: x, opt: experts_bias, u64: (2 * inter) as u64, f32: alpha, f32: limit,
-            ptr: out_mid, i32: inter,
-        ];
-        sink.launch_1d(
-            kernel,
-            (wg_tiles * sk) as u32,
-            ((total_tiles + wg_tiles - 1) / wg_tiles) as u32,
-            &args,
-            signal,
-            wait,
+        let sk_idx = HotKernel::moe_dn_sk_idx(sk).unwrap_or(0);
+        let (wg_tiles, num_tiles) = (16 / sk, p.inter / 16);
+        let total_tiles = p.num_active * num_tiles;
+        launch_hot!(
+            self.0, sink, HotKernel::MoeMxfp4GateUpSwiglu { sk_idx },
+            1d((wg_tiles * sk) as u32, ceil_div(total_tiles, wg_tiles) as u32),
+            [
+                i32: total_tiles, i32: num_tiles, ptr: p.active_expert_ids, i32: num_k_blocks,
+                ptr: p.experts_qw, u64: ((2 * p.inter) as u64) * (p.hidden as u64) / 8,
+                ptr: p.experts_sc, u64: ((2 * p.inter) as u64) * ((p.hidden / 32) as u64),
+                ptr: p.x, opt: p.experts_bias, u64: (2 * p.inter) as u64, f32: p.alpha, f32: p.limit,
+                ptr: p.out_mid, i32: p.inter,
+            ],
+            signal, wait
         )
     }
 
     /// Launch single-token (`M = 1`) `MXFP4_G32` active-expert Down-Projection + Bias + Residual.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors flat Level-Zero ESIMD kernel ABI arguments"
-    )]
     pub fn moe_mxfp4_down_accum<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        x_mid: u64,
-        experts_qw: u64,
-        experts_sc: u64,
-        experts_bias: Option<u64>,
-        active_expert_ids: u64,
-        active_expert_weights: u64,
-        y: u64,
-        num_active: i32,
-        hidden: i32,
-        inter: i32,
-        residual_add: Option<u64>,
+        p: &MoeMxfp4DownAccumArgs,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        ensure_l0_arg!(
-            num_active > 0 && hidden > 0 && (hidden % 16) == 0 && inter > 0 && (inter % 64) == 0,
-            "moe_mxfp4_down_accum invalid dims: num_active={num_active}, hidden={hidden}, inter={inter}"
-        );
-        let num_k_blocks = inter / 64;
+        check_moe_dims("moe_mxfp4_down_accum", p.num_active, p.hidden, p.inter, 64)?;
+        let num_k_blocks = p.inter / 64;
         let sk = if num_k_blocks >= 4 {
             4
         } else if num_k_blocks >= 2 {
@@ -112,237 +146,134 @@ impl<'a> Mxfp4Kernels<'a> {
         } else {
             1
         };
-        let hot =
-            HotKernel::moe_dn_sk_idx(sk).map(|sk_idx| HotKernel::MoeMxfp4DownAccum { sk_idx });
-        let kernel = self.0.hot_or_find_esimd(hot, KernelUnit::Mxfp4, || {
-            format!("launch_moe_mxfp4_down_accum_implILi{sk}EE")
-        })?;
-        let (wg_tiles, num_n_tiles) = (if sk <= 2 { 2 } else { 1 }, hidden / 16);
-        let args = launch_args![
-            i32: num_k_blocks, i32: num_n_tiles, i32: num_active, ptr: active_expert_ids,
-            ptr: active_expert_weights, ptr: x_mid, i32: inter, ptr: experts_qw,
-            u64: (hidden as u64) * (inter as u64) / 8, ptr: experts_sc,
-            u64: (hidden as u64) * ((inter / 32) as u64), opt: experts_bias, i32: hidden,
-            opt: residual_add, ptr: y,
-        ];
-        sink.launch_1d(
-            kernel,
-            (wg_tiles * 4 * sk) as u32,
-            ((num_n_tiles + wg_tiles - 1) / wg_tiles) as u32,
-            &args,
-            signal,
-            wait,
+        let sk_idx = HotKernel::moe_dn_sk_idx(sk).unwrap_or(0);
+        let (wg_tiles, num_n_tiles) = (if sk <= 2 { 2 } else { 1 }, p.hidden / 16);
+        launch_hot!(
+            self.0, sink, HotKernel::MoeMxfp4DownAccum { sk_idx },
+            1d((wg_tiles * 4 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
+            [
+                i32: num_k_blocks, i32: num_n_tiles, i32: p.num_active, ptr: p.active_expert_ids,
+                ptr: p.active_expert_weights, ptr: p.x_mid, i32: p.inter, ptr: p.experts_qw,
+                u64: (p.hidden as u64) * (p.inter as u64) / 8, ptr: p.experts_sc,
+                u64: (p.hidden as u64) * ((p.inter / 32) as u64), opt: p.experts_bias, i32: p.hidden,
+                opt: p.residual_add, ptr: p.y,
+            ],
+            signal, wait
         )
     }
 
     /// Launch grouped multi-token `MXFP4_G32` fused Gate + Up + Bias + Clamped SwiGLU via XMX DPAS.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors flat Level-Zero ESIMD kernel ABI arguments"
-    )]
     pub fn moe_mxfp4_gate_up_swiglu_grouped<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        x: u64,
-        experts_qw: u64,
-        experts_sc: u64,
-        experts_bias: Option<u64>,
-        group_slots: u64,
-        group_tok_cnt: u64,
-        group_tok_ids: u64,
-        group_pair_ids: u64,
-        out_mid: u64,
-        num_groups: i32,
-        group_stride: i32,
-        inter: i32,
-        hidden: i32,
-        alpha: f32,
-        limit: f32,
+        p: &MoeMxfp4GateUpGroupedArgs,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        ensure_l0_arg!(
-            num_groups > 0 && group_stride > 0 && inter > 0 && (inter % 16) == 0 && hidden > 0 && (hidden % 64) == 0,
-            "moe_mxfp4_gate_up_swiglu_grouped invalid dims: num_groups={num_groups}, group_stride={group_stride}, inter={inter}, hidden={hidden}"
-        );
-        let kernel = self.0.hot_or_find_esimd(
-            Some(HotKernel::MoeMxfp4GateUpSwigluGrouped),
-            KernelUnit::Mxfp4,
-            || "launch_moe_mxfp4_gate_up_swiglu_grouped_xmxE".to_owned(),
+        check_moe_grouped_dims(
+            "moe_mxfp4_gate_up_swiglu_grouped",
+            p.num_groups,
+            p.group_stride,
+            p.inter,
+            p.hidden,
+            64,
         )?;
-        let num_tiles = inter / 16;
-        let wgs_per_group = (num_tiles + 15) / 16;
-        let args = launch_args![
-            i32: wgs_per_group, ptr: group_slots, ptr: group_tok_cnt, i32: num_tiles,
-            ptr: experts_qw, u64: ((2 * inter) as u64) * (hidden as u64) / 8,
-            ptr: experts_sc, u64: ((2 * inter) as u64) * ((hidden / 32) as u64),
-            i32: hidden / 64, ptr: group_tok_ids, i32: group_stride, ptr: group_pair_ids,
-            opt: experts_bias, u64: (2 * inter) as u64, i32: hidden, ptr: x,
-            f32: alpha, f32: limit, ptr: out_mid, i32: inter,
-        ];
-        sink.launch_1d(
-            kernel,
-            16,
-            (num_groups * wgs_per_group) as u32,
-            &args,
-            signal,
-            wait,
+        let num_tiles = p.inter / 16;
+        let wgs_per_group = ceil_div(num_tiles, 16);
+        launch_hot!(
+            self.0, sink, HotKernel::MoeMxfp4GateUpSwigluGrouped,
+            1d(16, (p.num_groups * wgs_per_group) as u32),
+            [
+                i32: wgs_per_group, ptr: p.groups.slots, ptr: p.groups.tok_cnt, i32: num_tiles,
+                ptr: p.experts_qw, u64: ((2 * p.inter) as u64) * (p.hidden as u64) / 8,
+                ptr: p.experts_sc, u64: ((2 * p.inter) as u64) * ((p.hidden / 32) as u64),
+                i32: p.hidden / 64, ptr: p.groups.tok_ids, i32: p.group_stride, ptr: p.groups.pair_ids,
+                opt: p.experts_bias, u64: (2 * p.inter) as u64, i32: p.hidden, ptr: p.x,
+                f32: p.alpha, f32: p.limit, ptr: p.out_mid, i32: p.inter,
+            ],
+            signal, wait
         )
     }
 
     /// Launch grouped multi-token `MXFP4_G32` down-projection Stage 1 via XMX DPAS.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors flat Level-Zero ESIMD kernel ABI arguments"
-    )]
     pub fn moe_mxfp4_down_grouped_stage1<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        x_mid: u64,
-        experts_qw: u64,
-        experts_sc: u64,
-        experts_bias: Option<u64>,
-        group_slots: u64,
-        group_tok_cnt: u64,
-        group_pair_ids: u64,
-        group_tok_wts: u64,
-        pair_out_half: u64,
-        num_groups: i32,
-        group_stride: i32,
-        hidden: i32,
-        inter: i32,
+        p: &MoeMxfp4DownGroupedStage1Args,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        ensure_l0_arg!(
-            num_groups > 0 && group_stride > 0 && hidden > 0 && (hidden % 16) == 0 && inter > 0 && (inter % 64) == 0,
-            "moe_mxfp4_down_grouped_stage1 invalid dims: num_groups={num_groups}, group_stride={group_stride}, hidden={hidden}, inter={inter}"
-        );
-        let kernel = self.0.hot_or_find_esimd(
-            Some(HotKernel::MoeMxfp4DownGroupedStage1),
-            KernelUnit::Mxfp4,
-            || "launch_moe_mxfp4_down_grouped_xmx_stage1E".to_owned(),
+        check_moe_grouped_dims(
+            "moe_mxfp4_down_grouped_stage1",
+            p.num_groups,
+            p.group_stride,
+            p.hidden,
+            p.inter,
+            64,
         )?;
-        let num_n_tiles = hidden / 16;
-        let wgs_per_group = (num_n_tiles + 15) / 16;
-        let args = launch_args![
-            i32: wgs_per_group, ptr: group_slots, ptr: group_tok_cnt, i32: num_n_tiles,
-            ptr: experts_qw, u64: (hidden as u64) * (inter as u64) / 8,
-            ptr: experts_sc, u64: (hidden as u64) * ((inter / 32) as u64),
-            i32: inter / 64, ptr: group_pair_ids, i32: group_stride, ptr: group_tok_wts,
-            opt: experts_bias, i32: hidden, i32: inter, ptr: x_mid, ptr: pair_out_half,
-        ];
-        sink.launch_1d(
-            kernel,
-            16,
-            (num_groups * wgs_per_group) as u32,
-            &args,
-            signal,
-            wait,
+        let num_n_tiles = p.hidden / 16;
+        let wgs_per_group = ceil_div(num_n_tiles, 16);
+        launch_hot!(
+            self.0, sink, HotKernel::MoeMxfp4DownGroupedStage1,
+            1d(16, (p.num_groups * wgs_per_group) as u32),
+            [
+                i32: wgs_per_group, ptr: p.groups.slots, ptr: p.groups.tok_cnt, i32: num_n_tiles,
+                ptr: p.experts_qw, u64: (p.hidden as u64) * (p.inter as u64) / 8,
+                ptr: p.experts_sc, u64: (p.hidden as u64) * ((p.inter / 32) as u64),
+                i32: p.inter / 64, ptr: p.groups.pair_ids, i32: p.group_stride, ptr: p.groups.tok_wts,
+                opt: p.experts_bias, i32: p.hidden, i32: p.inter, ptr: p.x_mid, ptr: p.pair_out_half,
+            ],
+            signal, wait
         )
     }
 
-    /// Launch complete 2-stage grouped multi-token `MXFP4_G32` down-projection + deterministic
-    /// FP32 reduction into `y[m, hidden]` (reusing `MoeW4a16DownReduceStage2`).
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors flat Level-Zero ESIMD kernel ABI arguments"
-    )]
+    /// Launch complete 2-stage grouped multi-token `MXFP4_G32` down-projection + FP32 reduction.
     pub fn moe_mxfp4_down_grouped_accum<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        x_mid: u64,
-        experts_qw: u64,
-        experts_sc: u64,
-        experts_bias: Option<u64>,
-        group_slots: u64,
-        group_tok_cnt: u64,
-        group_pair_ids: u64,
-        group_tok_wts: u64,
-        tok_hot_cnt: u64,
-        tok_hot_pair_ids: u64,
-        pair_out_half: u64,
-        y: u64,
-        m: i32,
-        top_k: i32,
-        num_groups: i32,
-        group_stride: i32,
-        hidden: i32,
-        inter: i32,
-        residual_add: Option<u64>,
+        s1: &MoeMxfp4DownGroupedStage1Args,
+        s2: &MoeDownReduceArgs,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
         ensure_l0_arg!(
-            m > 0 && top_k > 0,
-            "moe_mxfp4_down_grouped_accum invalid dims: m={m}, top_k={top_k}"
+            s2.m > 0 && s2.top_k > 0,
+            "moe_mxfp4_down_grouped_accum invalid dims: m={}, top_k={}",
+            s2.m,
+            s2.top_k
         );
-        self.moe_mxfp4_down_grouped_stage1(
-            sink,
-            x_mid,
-            experts_qw,
-            experts_sc,
-            experts_bias,
-            group_slots,
-            group_tok_cnt,
-            group_pair_ids,
-            group_tok_wts,
-            pair_out_half,
-            num_groups,
-            group_stride,
-            hidden,
-            inter,
-            None,
-            wait,
-        )?;
-        MoeKernels::new(self.0).moe_w4a16_down_reduce_stage2(
-            sink,
-            pair_out_half,
-            tok_hot_cnt,
-            tok_hot_pair_ids,
-            y,
-            m,
-            top_k,
-            hidden,
-            residual_add,
-            signal,
-            &[],
-        )
+        self.moe_mxfp4_down_grouped_stage1(sink, s1, None, wait)?;
+        MoeKernels::new(self.0).moe_w4a16_down_reduce_stage2(sink, s2, signal, &[])
     }
 
     /// Launch GptOss router GEMV + bias + top-K + softmax-over-top-K (`num_experts <= 64`, `top_k <= 16`).
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors flat Level-Zero ESIMD kernel ABI arguments"
-    )]
     pub fn gpt_oss_router_topk<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        x: u64,
-        router_w: u64,
-        router_bias: Option<u64>,
-        out_ids: u64,
-        out_wts: u64,
-        num_experts: i32,
-        hidden: i32,
-        top_k: i32,
-        m: i32,
+        p: &GptOssRouterArgs,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
         ensure_l0_arg!(
-            m > 0 && (1..=64).contains(&num_experts) && (1..=16).contains(&top_k) && top_k <= num_experts && hidden > 0 && (hidden % 32) == 0,
-            "gpt_oss_router_topk invalid dims: m={m}, num_experts={num_experts}, top_k={top_k}, hidden={hidden}"
+            p.m > 0
+                && (1..=64).contains(&p.num_experts)
+                && (1..=16).contains(&p.top_k)
+                && p.top_k <= p.num_experts
+                && p.hidden > 0
+                && (p.hidden % 32) == 0,
+            "gpt_oss_router_topk invalid dims: m={}, num_experts={}, top_k={}, hidden={}",
+            p.m,
+            p.num_experts,
+            p.top_k,
+            p.hidden
         );
-        let kernel = self.0.hot_or_find_esimd(
-            Some(HotKernel::GptOssRouterTopk),
-            KernelUnit::Mxfp4,
-            || "launch_gpt_oss_router_topkE".to_owned(),
-        )?;
-        let args = launch_args![
-            ptr: x, i32: hidden, i32: num_experts, ptr: router_w, i32: hidden / 32,
-            opt: router_bias, i32: top_k, ptr: out_ids, ptr: out_wts,
-        ];
-        sink.launch_1d(kernel, 32, m as u32, &args, signal, wait)
+        launch_hot!(
+            self.0, sink, HotKernel::GptOssRouterTopk, 1d(32, p.m as u32),
+            [
+                ptr: p.x, i32: p.hidden, i32: p.num_experts, ptr: p.router_w, i32: p.hidden / 32,
+                opt: p.router_bias, i32: p.top_k, ptr: p.out_ids, ptr: p.out_wts,
+            ],
+            signal, wait
+        )
     }
 }

@@ -1012,7 +1012,6 @@ fn build_token_windows(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::pack_ple_w4a16_row;
     use std::sync::atomic::{AtomicU64, Ordering};
     use xedeek_core::TensorDType;
     use xedeek_hf::HfPleShardSpan;
@@ -1085,7 +1084,8 @@ mod tests {
     #[test]
     fn stage_token_f16_respects_zero_token_id_setting() {
         let mut packed = vec![0u8; PleCompressedFormat::W4a16.row_bytes(4)];
-        pack_ple_w4a16_row(&[1.0f32, -2.0, 3.0, -4.0], &mut packed, 4, 4).unwrap();
+        packed[..2].copy_from_slice(&[0x59, 0x2C]);
+        packed[2..4].copy_from_slice(&f32_to_f16_bits(0.5).to_le_bytes());
         let b = PleTableBacking::from_ram_compressed(
             PleCompressedFormat::W4a16,
             4,

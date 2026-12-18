@@ -32,116 +32,112 @@ fn assert_caps(f: ModelFamily, [ple, kv, hd, pr]: [bool; 4], max_batch_size: usi
 }
 
 #[test]
-fn qwen3_model_presets_match_legacy_dimensions() {
-    let c06 = ModelConfig::qwen3_0_6b(24_576);
-    c06.validate().unwrap();
-    assert_eq!(c06.family, ModelFamily::Qwen3Dense);
-    assert!(c06.tie_word_embeddings);
-    assert_eq!((c06.hidden_size, c06.gqa_ratio()), (1024, 2));
-    assert_qkv(&c06, 2048, 1024, 4096);
-    assert_eq!(c06.kv_bytes_per_token(), 28 * 2 * 8 * 130);
+fn dense_and_eagle3_config_dimensions_and_validation() {
+    let dense = ModelConfig {
+        num_hidden_layers: 40,
+        hidden_size: 5120,
+        intermediate_size: 17_408,
+        num_attention_heads: 40,
+        num_key_value_heads: 8,
+        ..ModelConfig::default()
+    };
+    dense.validate().unwrap();
+    assert_qkv(&dense, 5120, 1024, 7168);
+    assert_eq!(dense.kv_bytes_per_token(), 83_200);
+    assert!(!dense.family.is_eagle3() && !dense.norm_before_residual && dense.has_qk_norm);
+    assert_eq!(
+        (dense.qkv_input_dim, dense.effective_qkv_in_dim()),
+        (0, 5120)
+    );
+    assert_eq!(dense.eagle_fc_in_dim(), 0);
 
-    let c8 = ModelConfig::qwen3_8b();
-    c8.validate().unwrap();
-    assert_qkv(&c8, 4096, 1024, 6144);
-    assert_eq!(c8.kv_bytes_per_token(), 36 * 2 * 8 * 130);
+    let eagle3 = ModelConfig {
+        family: ModelFamily::Eagle3Draft,
+        num_hidden_layers: 1,
+        active_lm_head_vocab: 32_000,
+        norm_before_residual: true,
+        has_qk_norm: false,
+        qkv_input_dim: 10_240,
+        num_aux_layers: 3,
+        aux_layer_ids: [2, 20, 37, 0, 0, 0, 0, 0],
+        ..dense
+    };
+    eagle3.validate().unwrap();
+    assert!(eagle3.family.is_eagle3() && eagle3.norm_before_residual && !eagle3.has_qk_norm);
+    assert_eq!(eagle3.effective_qkv_in_dim(), 10_240);
+    assert_eq!(eagle3.eagle_fc_in_dim(), 15_360);
+    assert_eq!(eagle3.kv_bytes_per_token(), 2 * 8 * 130);
 
-    let c14 = ModelConfig::qwen3_14b();
-    c14.validate().unwrap();
-    assert_qkv(&c14, 5120, 1024, 7168);
-    assert_eq!(c14.kv_bytes_per_token(), 83_200);
-    assert!(!c14.family.is_eagle3() && !c14.norm_before_residual && c14.has_qk_norm);
-    assert_eq!((c14.qkv_input_dim, c14.effective_qkv_in_dim()), (0, 5120));
-    assert_eq!(c14.eagle_fc_in_dim(), 0);
+    assert_invalid(dense, |c| c.active_lm_head_vocab = c.vocab_size + 1);
+    assert_invalid(eagle3, |c| c.num_aux_layers = 0);
+    assert_invalid(eagle3, |c| c.qkv_input_dim = c.hidden_size);
 }
 
 #[test]
-fn eagle3_preset_validates_dimensions() {
-    let e = ModelConfig::qwen3_14b_eagle3(32_000, true);
-    e.validate().unwrap();
-    assert_eq!(e.num_hidden_layers, 1);
-    assert_eq!(e.family, ModelFamily::Eagle3Draft);
-    assert!(e.family.is_eagle3() && e.norm_before_residual && !e.has_qk_norm);
-    assert_eq!(e.effective_qkv_in_dim(), 10_240);
-    assert_eq!(e.eagle_fc_in_dim(), 15_360);
-    assert_eq!(e.num_aux_layers, 3);
-    assert_eq!(e.aux_layer_ids, [2, 20, 37, 0, 0, 0, 0, 0]);
-    assert_eq!(e.kv_bytes_per_token(), 2 * 8 * 130);
-}
-
-#[test]
-fn invalid_configs_are_rejected() {
-    let e3 = || ModelConfig::qwen3_14b_eagle3(32_000, true);
-    assert_invalid(ModelConfig::qwen3_14b(), |c| {
-        c.active_lm_head_vocab = c.vocab_size + 1;
-    });
-    assert_invalid(e3(), |c| c.num_aux_layers = 0);
-    assert_invalid(e3(), |c| c.qkv_input_dim = c.hidden_size);
-    assert_invalid(ModelConfig::qwen3_30b_a3b(), |c| {
-        c.num_experts_per_tok = c.num_experts + 1;
-    });
-    assert_invalid(ModelConfig::inkling2_mini(), |c| {
-        c.loop_start_layer = c.loop_end_layer;
-    });
-    assert_invalid(ModelConfig::qwen38_27b(), |c| c.partial_rotary_dim = 63);
-}
-
-#[test]
-fn v3_moe_v4_inkling_v5_qwen38_presets_and_role_ids() {
-    let m = ModelConfig::qwen3_30b_a3b();
-    m.validate().unwrap();
-    assert_eq!(m.family, ModelFamily::HybridMoe);
-    assert!(m.family.is_moe());
-    assert_eq!((m.num_experts, m.num_experts_per_tok), (128, 8));
-    assert_eq!((m.moe_intermediate_size, m.logical_num_layers()), (768, 48));
-    assert_eq!((m.q_dim(), m.kv_dim()), (4096, 512));
-    assert_eq!(m.kv_bytes_per_token(), 48 * 2 * 4 * 130);
-
-    let ink = ModelConfig::inkling2_mini();
-    ink.validate().unwrap();
-    assert_eq!(ink.family, ModelFamily::InklingLoopedMoe);
-    assert!(ink.family.is_moe() && ink.family.is_looped());
-    assert_eq!((ink.num_hidden_layers, ink.logical_num_layers()), (24, 48));
-    assert_eq!((ink.hidden_size, ink.moe_intermediate_size), (2304, 1152));
-    assert_near(f64::from(ink.swiglu_gate_cap), 4.0, 1e-6);
-    assert_near(f64::from(ink.swiglu_up_cap), 25.0, 1e-6);
-    assert_near(f64::from(ink.final_logit_softcap), 30.0, 1e-6);
-
-    let c27 = ModelConfig::qwen38_27b();
-    c27.validate().unwrap();
-    assert_eq!(c27.family, ModelFamily::Qwen38Dense);
-    assert_eq!(c27.num_full_attn_layers(), 16);
-    assert!(c27.is_gdn_layer(0) && c27.is_gdn_layer(2) && !c27.is_gdn_layer(3));
-    assert_eq!((c27.gdn_qkv_dim(), c27.gdn_v_dim()), (10_240, 6144));
-    assert_eq!(c27.attn_gate_type, AttnGateType::Swish);
-    assert_eq!(c27.effective_gdn_gate_type(), AttnGateType::Swish);
-
+fn flash_next_qwen4_looped_swa_and_role_ids() {
     let cfn = ModelConfig::qwen38_flash_next();
     cfn.validate().unwrap();
     assert_eq!(cfn.family, ModelFamily::FlashNextMoe);
     assert_eq!(cfn.num_full_attn_layers(), 12);
+    assert!(cfn.is_gdn_layer(0) && cfn.is_gdn_layer(2) && !cfn.is_gdn_layer(3));
     assert_eq!((cfn.num_experts, cfn.num_experts_per_tok), (512, 10));
     assert_eq!(cfn.attn_gate_type, AttnGateType::Sigmoid);
     assert_eq!(cfn.effective_gdn_gate_type(), AttnGateType::Sigmoid);
+    assert_invalid(cfn, |c| c.num_experts_per_tok = c.num_experts + 1);
+    assert_invalid(cfn, |c| c.partial_rotary_dim = 63);
 
     let mut fb = ModelConfig::qwen4_35b_a3b();
+    fb.validate().unwrap();
     fb.gdn_gate_type = AttnGateType::None;
     assert_eq!(fb.effective_gdn_gate_type(), AttnGateType::Sigmoid);
     fb.gdn_gate_type = AttnGateType::Swish;
     assert_eq!(fb.effective_gdn_gate_type(), AttnGateType::Swish);
 
-    assert_eq!(TensorDType::W3A16G64 as u32, 5);
-    assert_eq!(TensorDType::Nvfp4G16 as u32, 6);
-    assert_eq!(TensorDType::Mxfp4G32 as u32, 8);
-    assert!(TensorDType::try_from(99).is_err() && AttnGateType::try_from(99).is_err());
+    let ink = ModelConfig {
+        family: ModelFamily::InklingLoopedMoe,
+        num_hidden_layers: 24,
+        hidden_size: 2304,
+        intermediate_size: 1152,
+        num_attention_heads: 24,
+        num_key_value_heads: 8,
+        num_experts: 128,
+        num_experts_per_tok: 8,
+        moe_intermediate_size: 1152,
+        loop_start_layer: 6,
+        loop_end_layer: 18,
+        loop_count: 3,
+        ..ModelConfig::default()
+    };
+    ink.validate().unwrap();
+    assert!(ink.family.is_moe() && ink.family.is_looped());
+    assert_eq!((ink.num_hidden_layers, ink.logical_num_layers()), (24, 48));
+    assert_invalid(ink, |c| c.loop_start_layer = c.loop_end_layer);
 
-    let goss = ModelConfig::gpt_oss_20b();
+    let goss = ModelConfig {
+        family: ModelFamily::GptOssMoe,
+        num_hidden_layers: 24,
+        hidden_size: 2880,
+        intermediate_size: 2880,
+        num_attention_heads: 64,
+        num_key_value_heads: 8,
+        head_dim: 64,
+        num_experts: 32,
+        num_experts_per_tok: 4,
+        moe_intermediate_size: 2880,
+        swa_window_size: 128,
+        global_attn_stride: 2,
+        ..ModelConfig::default()
+    };
     goss.validate().unwrap();
-    assert_eq!(goss.family, ModelFamily::GptOssMoe);
     assert_eq!(goss.num_full_attn_layers(), 12);
     assert!(goss.family.is_moe() && goss.is_swa_layer(0) && !goss.is_swa_layer(1));
     assert!(goss.is_swa_layer(22) && !goss.is_swa_layer(23));
     assert_qkv(&goss, 4096, 512, 5120);
+
+    assert_eq!(TensorDType::W3A16G64 as u32, 5);
+    assert_eq!(TensorDType::Nvfp4G16 as u32, 6);
+    assert_eq!(TensorDType::Mxfp4G32 as u32, 8);
+    assert!(TensorDType::try_from(99).is_err() && AttnGateType::try_from(99).is_err());
 }
 
 #[test]
@@ -205,10 +201,27 @@ fn dflash2_config_flags_report_conv_and_causal_modes() {
 }
 
 #[test]
-fn mla_presets_and_yarn_mscale_invariants() {
-    let glm = ModelConfig::glm47_flash();
-    glm.validate().expect("glm47_flash preset valid");
-    assert_eq!(glm.family, ModelFamily::MlaMoe);
+fn mla_config_and_yarn_mscale_invariants() {
+    let glm = ModelConfig {
+        family: ModelFamily::MlaMoe,
+        num_hidden_layers: 47,
+        hidden_size: 2048,
+        intermediate_size: 10_240,
+        num_attention_heads: 20,
+        num_key_value_heads: 20,
+        head_dim: 256,
+        num_experts: 64,
+        num_experts_per_tok: 4,
+        moe_intermediate_size: 1536,
+        q_lora_rank: 768,
+        kv_lora_rank: 512,
+        qk_nope_head_dim: 192,
+        qk_rope_head_dim: 64,
+        v_head_dim: 256,
+        first_k_dense_replace: 1,
+        ..ModelConfig::default()
+    };
+    glm.validate().expect("glm mla config valid");
     assert!(glm.family.is_mla() && glm.is_dense_mlp_layer(0) && !glm.is_dense_mlp_layer(1));
     assert_eq!(glm.mla_qk_head_dim(), 256);
     assert_eq!(glm.kv_bytes_per_token(), 47 * 672);
@@ -218,15 +231,28 @@ fn mla_presets_and_yarn_mscale_invariants() {
         1e-7,
     );
 
-    let dsv3 = ModelConfig::deepseek_v3();
-    dsv3.validate().expect("deepseek_v3 preset valid");
-    assert_eq!(dsv3.family, ModelFamily::MlaMoe);
-    assert!(dsv3.family.is_mla() && dsv3.is_dense_mlp_layer(0) && dsv3.is_dense_mlp_layer(2));
-    assert!(!dsv3.is_dense_mlp_layer(3));
+    let dsv3 = ModelConfig {
+        num_hidden_layers: 61,
+        head_dim: 192,
+        qk_nope_head_dim: 128,
+        v_head_dim: 128,
+        first_k_dense_replace: 3,
+        mscale_all_dim: 1.0,
+        rope_yarn: Some(RopeYarnParams {
+            factor: 40.0,
+            mscale_all_dim: 1.0,
+            ..RopeYarnParams::default()
+        }),
+        ..glm
+    };
+    dsv3.validate().expect("deepseek mla config valid");
+    assert!(
+        dsv3.is_dense_mlp_layer(0) && dsv3.is_dense_mlp_layer(2) && !dsv3.is_dense_mlp_layer(3)
+    );
     assert_eq!(dsv3.mla_qk_head_dim(), 192);
     assert_eq!(dsv3.kv_bytes_per_token(), 61 * 672);
 
-    let yarn = dsv3.rope_yarn.expect("deepseek_v3 YaRN");
+    let yarn = dsv3.rope_yarn.expect("deepseek YaRN");
     let m = xedeek_core::yarn_get_mscale(40.0, 1.0);
     assert_near(m, 0.1 * 40.0f64.ln() + 1.0, 1e-12);
     assert_near(yarn.attention_factor(), 1.0, 1e-12);

@@ -3,11 +3,12 @@
 
 use crate::causal_target::DevSlice;
 use crate::kv::{KvError, KV_PAGE_TOKENS};
+use crate::EngineError;
 use xedeek_core::quant::kv_q4::{KvQ4G32Spec, KvQuantMode};
 use xedeek_core::ModelConfig;
 use xedeek_l0::{
-    ComputeSink, DeviceArena, DeviceBuffer, HotKernel, ImmediateList, KernelCatalog, KernelUnit,
-    L0Context, L0Result, PinnedHostBuffer,
+    ComputeSink, DeviceArena, DeviceBuffer, HotKernel, ImmediateList, KernelCatalog, L0Context,
+    L0Result, PinnedHostBuffer,
 };
 
 macro_rules! ensure_plan {
@@ -16,6 +17,143 @@ macro_rules! ensure_plan {
             return Err(KvError::InvalidPlan($m));
         }
     };
+}
+
+/// Byte sizes `(data_bytes, scale_bytes)` of one 64-token KV page for one layer.
+#[inline]
+#[must_use]
+pub(crate) fn kv_page_byte_strides(
+    kv_quant: KvQuantMode,
+    num_kv_heads: usize,
+    head_dim: usize,
+) -> (usize, usize) {
+    let nh_tok = num_kv_heads * KV_PAGE_TOKENS;
+    (
+        nh_tok * KvQ4G32Spec::data_bytes_per_head_token(kv_quant, head_dim),
+        nh_tok * KvQ4G32Spec::scale_halves_per_head_token(kv_quant, head_dim) * 2,
+    )
+}
+
+/// Paged L1/host KV cache geometry and exact byte/element offset helpers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvPageLayout {
+    /// KV quantization mode (`Q8_0` or `Q4_0`).
+    pub kv_quant: KvQuantMode,
+    /// Number of full/QSA attention layers carrying KV state.
+    pub num_kv_layers: usize,
+    /// Number of KV heads per layer.
+    pub num_kv_heads: usize,
+    /// Dimension per head.
+    pub head_dim: usize,
+    /// Maximum logical token slots covered (`max_pages * 64`).
+    pub max_tokens: usize,
+    /// Total allocated 64-token pages.
+    pub max_pages: usize,
+    /// Quantized data bytes per `(head, token)`.
+    pub data_bytes_per_ht: usize,
+    /// FP16 scale/zero half-words per `(head, token)`.
+    pub scale_halves_per_ht: usize,
+    /// `k_pages` (or `v_pages`) byte count per layer.
+    pub data_bytes_per_layer: usize,
+    /// `k_scales` (or `v_scales`) `u16` element count per layer.
+    pub scale_elems_per_layer: usize,
+    /// Device page-table byte count (`max_pages * 4`).
+    pub page_table_bytes: usize,
+    /// Total VRAM bytes across all layers (`K+V` data, scales, and page table).
+    pub total_vram_bytes: usize,
+}
+
+impl KvPageLayout {
+    /// Computes exact [`KvPageLayout`] for `num_kv_layers` full-attention layers and `max_tokens`.
+    pub fn plan(
+        cfg: &ModelConfig,
+        max_tokens: usize,
+        kv_quant: KvQuantMode,
+    ) -> Result<Self, EngineError> {
+        Self::plan_with_layers(
+            cfg,
+            (cfg.num_full_attn_layers() as usize).max(1),
+            max_tokens,
+            kv_quant,
+        )
+    }
+
+    /// Computes exact [`KvPageLayout`] for an explicit `num_kv_layers` slice (may be `0`).
+    pub fn plan_with_layers(
+        cfg: &ModelConfig,
+        num_kv_layers: usize,
+        max_tokens: usize,
+        kv_quant: KvQuantMode,
+    ) -> Result<Self, EngineError> {
+        cfg.validate()?;
+        Self::from_parts(
+            num_kv_layers,
+            cfg.num_key_value_heads as usize,
+            cfg.head_dim as usize,
+            max_tokens,
+            kv_quant,
+        )
+        .map_err(|e| match e {
+            KvError::InvalidPlan(m) => EngineError::InvalidKvPlan(m),
+            other => EngineError::from(other),
+        })
+    }
+
+    fn from_parts(
+        num_kv_layers: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        max_tokens: usize,
+        kv_quant: KvQuantMode,
+    ) -> Result<Self, KvError> {
+        ensure_plan!(max_tokens > 0, "max_tokens must be > 0");
+        ensure_plan!(
+            kv_quant != KvQuantMode::Q4_0 || head_dim == KvQ4G32Spec::HEAD_DIM,
+            "KV Q4_0 requires head_dim == 128"
+        );
+        let max_pages = max_tokens.div_ceil(KV_PAGE_TOKENS);
+        let data_bytes_per_ht = KvQ4G32Spec::data_bytes_per_head_token(kv_quant, head_dim);
+        let scale_halves_per_ht = KvQ4G32Spec::scale_halves_per_head_token(kv_quant, head_dim);
+        let head_tok_slots = max_pages * num_kv_heads * KV_PAGE_TOKENS;
+        let data_bytes_per_layer = head_tok_slots * data_bytes_per_ht;
+        let scale_elems_per_layer = head_tok_slots * scale_halves_per_ht;
+        let page_table_bytes = max_pages * 4;
+        let total_vram_bytes =
+            num_kv_layers * 2 * (data_bytes_per_layer + scale_elems_per_layer * 2)
+                + page_table_bytes;
+        Ok(Self {
+            kv_quant,
+            num_kv_layers,
+            num_kv_heads,
+            head_dim,
+            max_tokens: max_pages * KV_PAGE_TOKENS,
+            max_pages,
+            data_bytes_per_ht,
+            scale_halves_per_ht,
+            data_bytes_per_layer,
+            scale_elems_per_layer,
+            page_table_bytes,
+            total_vram_bytes,
+        })
+    }
+
+    /// Maps a token position to `(page_idx, slot_in_page)`.
+    #[must_use]
+    pub const fn token_page_slot(pos: usize) -> (usize, usize) {
+        (pos / KV_PAGE_TOKENS, pos % KV_PAGE_TOKENS)
+    }
+
+    /// Linear head-token index inside a layer's `k_pages` / `k_scales` layout.
+    #[must_use]
+    pub const fn head_token_index(&self, page: usize, kv_head: usize, slot: usize) -> usize {
+        (page * self.num_kv_heads + kv_head) * KV_PAGE_TOKENS + slot
+    }
+
+    /// Byte offset inside a layer's `k_pages` / `v_pages` buffer.
+    #[must_use]
+    pub const fn data_byte_offset(&self, page: usize, kv_head: usize, slot: usize) -> usize {
+        self.head_token_index(page, kv_head, slot) * self.data_bytes_per_ht
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,15 +173,18 @@ impl PagedKvConfig {
             self.head_dim == 128 || self.head_dim == 256,
             "head_dim must be 128 or 256"
         );
-        let q4_ok = self.kv_quant != KvQuantMode::Q4_0 || self.head_dim == KvQ4G32Spec::HEAD_DIM;
-        ensure_plan!(q4_ok, "KV Q4_0 requires head_dim == 128");
-        let data_ht = KvQ4G32Spec::data_bytes_per_head_token(self.kv_quant, self.head_dim);
-        let scale_ht = KvQ4G32Spec::scale_halves_per_head_token(self.kv_quant, self.head_dim);
+        let lay = KvPageLayout::from_parts(
+            self.num_kv_layers,
+            self.num_kv_heads,
+            self.head_dim,
+            self.max_ctx,
+            self.kv_quant,
+        )?;
         let nh_tok = self.num_kv_heads * KV_PAGE_TOKENS;
         Ok((
-            self.max_ctx.div_ceil(KV_PAGE_TOKENS),
-            nh_tok * data_ht,
-            nh_tok * scale_ht * 2,
+            lay.max_pages,
+            nh_tok * lay.data_bytes_per_ht,
+            nh_tok * lay.scale_halves_per_ht * 2,
         ))
     }
 
@@ -102,7 +243,6 @@ impl MultiSlotPagePool {
     pub fn max_slots(&self) -> usize {
         self.slots.len()
     }
-    #[cfg(test)]
     pub fn free_pages(&self) -> usize {
         self.free_pages.len()
     }
@@ -164,11 +304,18 @@ impl MultiSlotPagePool {
         }
     }
 
-    fn sync_unsynced(
+    fn reset_canonical_slot0(&mut self) {
+        self.reset_slot(0);
+        self.free_pages.clear();
+        self.free_pages
+            .extend((0..self.per_slot_max_pages as i32).rev());
+    }
+
+    pub(crate) fn sync_unsynced<E>(
         &mut self,
         slot: usize,
-        upload: impl FnOnce(usize, &[i32]) -> Result<(), KvError>,
-    ) -> Result<(), KvError> {
+        upload: impl FnOnce(usize, &[i32]) -> Result<(), E>,
+    ) -> Result<(), E> {
         let Some(m) = self.slots.get_mut(slot) else {
             return Ok(());
         };
@@ -178,6 +325,64 @@ impl MultiSlotPagePool {
             m.synced_pages = m.page_table.len();
         }
         Ok(())
+    }
+}
+
+/// Logical-to-physical single-slot KV page table backed by `MultiSlotPagePool`.
+#[derive(Debug, Clone)]
+pub struct KvSlotAllocator {
+    pool: MultiSlotPagePool,
+}
+
+impl KvSlotAllocator {
+    /// Creates an allocator managing `max_pages` 64-token physical pages.
+    pub fn new(max_pages: usize) -> Result<Self, EngineError> {
+        let pool = MultiSlotPagePool::new(max_pages, max_pages, 1)
+            .map_err(|_| EngineError::InvalidKvPlan("max_pages out of valid range"))?;
+        Ok(Self { pool })
+    }
+
+    /// Total physical page capacity.
+    #[must_use]
+    pub const fn max_pages(&self) -> usize {
+        self.pool.per_slot_max_pages
+    }
+    /// Number of currently free physical pages.
+    #[must_use]
+    pub fn free_page_count(&self) -> usize {
+        self.pool.free_pages()
+    }
+    /// Current logical sequence length in tokens.
+    #[must_use]
+    pub fn allocated_tokens(&self) -> usize {
+        self.pool.allocated_tokens(0)
+    }
+    /// Active logical-to-physical page mapping slice.
+    #[must_use]
+    pub fn page_table(&self) -> &[i32] {
+        self.pool.page_table(0)
+    }
+
+    /// Ensures physical pages exist for `[0 .. new_total_tokens)` and returns the physical slot for `new_total_tokens - 1`.
+    pub fn ensure_tokens(&mut self, new_total_tokens: usize) -> Result<usize, EngineError> {
+        self.pool
+            .ensure_tokens(0, new_total_tokens)
+            .map_err(|_| EngineError::InvalidKvPlan("KV page capacity exhausted"))?;
+        if new_total_tokens == 0 {
+            return Ok(0);
+        }
+        let (lpage, slot) = KvPageLayout::token_page_slot(new_total_tokens - 1);
+        Ok(self.pool.page_table(0)[lpage] as usize * KV_PAGE_TOKENS + slot)
+    }
+
+    /// Rolls back logical sequence length to `valid_tokens`, returning newly freed pages to the pool.
+    pub fn truncate_to_tokens(&mut self, valid_tokens: usize) {
+        self.pool.truncate_to_tokens(0, valid_tokens);
+    }
+
+    /// Resets all logical mappings and restores the canonical identity free-page stack.
+    pub fn reset(&mut self) {
+        self.pool.reset_canonical_slot0();
     }
 }
 
@@ -364,7 +569,7 @@ impl PagedKvDevice {
             let (off, len) = (start * 4, entries.len() * 4);
             h_pt.as_bytes_mut()[off..off + len].copy_from_slice(bytemuck::cast_slice(entries));
             list.copy_h2d_at(d_pt, off, h_pt, off, len, None, &[])?;
-            Ok(())
+            Ok::<(), KvError>(())
         })?;
         Ok(pages)
     }
@@ -470,12 +675,7 @@ pub fn fused_qknorm_rope_kvwrite<S: ComputeSink + ?Sized>(
         "fused_qknorm_rope_kvwrite invalid dims: m={m}, n_heads={n_heads}, n_kv_heads={n_kv_heads}"
     );
     let has_qk_norm = q_norm.is_some() && k_norm.is_some();
-    let (qk, q4) = (usize::from(has_qk_norm), usize::from(is_q4));
-    let kernel = catalog.hot_or_find_esimd(
-        Some(HotKernel::FusedQknormRopeKvwrite { has_qk_norm, is_q4 }),
-        KernelUnit::NormsRope,
-        || format!("launch_fused_qknorm_rope_kvwrite_implILb0ELb{qk}ELb{q4}EE"),
-    )?;
+    let kernel = catalog.hot_kernel(HotKernel::FusedQknormRopeKvwrite { has_qk_norm, is_q4 })?;
     let (total_heads, q_dim, kv_dim) = (
         n_heads + 2 * n_kv_heads,
         n_heads * DENSE_HEAD_DIM,

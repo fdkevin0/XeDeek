@@ -45,17 +45,10 @@ impl DirectBlockIo {
     /// slots and an initial 4 KiB-aligned DMA bounce buffer of `queue_depth * initial_slot_bytes`.
     pub fn new(queue_depth: usize, initial_slot_bytes: usize) -> Result<Self, CpuMoeError> {
         let qd = queue_depth.clamp(1, 256);
-        let slot_bytes = initial_slot_bytes
-            .max(DIRECT_BLOCK_ALIGN)
-            .next_multiple_of(DIRECT_BLOCK_ALIGN);
-        let total = qd
-            .checked_mul(slot_bytes)
-            .ok_or(CpuMoeError::InvalidArgument(
-                "DirectBlockIo bounce overflow",
-            ))?;
+        let (bounce, _) = AlignedDmaPool::new_slots(qd, initial_slot_bytes)?;
         Ok(Self {
             queue_depth: qd,
-            bounce: AlignedDmaPool::new(total)?,
+            bounce,
             backend: DirectIoBackend::new(qd),
         })
     }
@@ -71,15 +64,11 @@ impl DirectBlockIo {
         &mut self,
         writes: &[DirectBlockWrite<'_>],
     ) -> Result<(), CpuMoeError> {
-        if writes.is_empty() {
-            return Ok(());
-        }
         for w in writes {
-            if w.data.is_empty() || !w.data.len().is_multiple_of(DIRECT_BLOCK_ALIGN) {
-                return Err(CpuMoeError::InvalidArgument(
-                    "DirectBlockWrite data length must be a positive multiple of 4096",
-                ));
-            }
+            validate_block_len(
+                w.data.len(),
+                "DirectBlockWrite data length must be a positive multiple of 4096",
+            )?;
         }
         for chunk in writes.chunks(self.queue_depth) {
             self.write_chunk(chunk)?;
@@ -98,43 +87,27 @@ impl DirectBlockIo {
                 "DirectBlockRead slice length must match out slice length",
             ));
         }
-        if reads.is_empty() {
-            return Ok(());
-        }
         for r in reads {
-            if r.expected_len == 0 || !r.expected_len.is_multiple_of(DIRECT_BLOCK_ALIGN) {
-                return Err(CpuMoeError::InvalidArgument(
-                    "DirectBlockRead expected_len must be a positive multiple of 4096",
-                ));
-            }
+            validate_block_len(
+                r.expected_len,
+                "DirectBlockRead expected_len must be a positive multiple of 4096",
+            )?;
         }
-        let mut offset = 0usize;
-        while offset < reads.len() {
-            let end = (offset + self.queue_depth).min(reads.len());
-            self.read_chunk(&reads[offset..end], &mut out[offset..end])?;
-            offset = end;
+        for (r_chunk, o_chunk) in reads
+            .chunks(self.queue_depth)
+            .zip(out.chunks_mut(self.queue_depth))
+        {
+            self.read_chunk(r_chunk, o_chunk)?;
         }
         Ok(())
     }
 
-    fn ensure_chunk_slots(&mut self, count: usize, max_len: usize) -> Result<usize, CpuMoeError> {
-        let slot_bytes = max_len
-            .max(DIRECT_BLOCK_ALIGN)
-            .next_multiple_of(DIRECT_BLOCK_ALIGN);
-        let needed = count
-            .checked_mul(slot_bytes)
-            .ok_or(CpuMoeError::InvalidArgument(
-                "DirectBlockIo buffer overflow",
-            ))?;
-        self.bounce.ensure_size(needed)?;
-        Ok(slot_bytes)
-    }
-
     fn write_chunk(&mut self, chunk: &[DirectBlockWrite<'_>]) -> Result<(), CpuMoeError> {
         let max_len = chunk.iter().map(|w| w.data.len()).max().unwrap_or(0);
-        let slot_bytes = self.ensure_chunk_slots(chunk.len(), max_len)?;
+        let slot_bytes = self.bounce.ensure_slots(chunk.len(), max_len)?;
 
-        let mut opened: Vec<(File, PathBuf, &Path, usize)> = Vec::with_capacity(chunk.len());
+        let mut opened: Vec<(Option<File>, PathBuf, &Path, usize)> =
+            Vec::with_capacity(chunk.len());
         for (i, w) in chunk.iter().enumerate() {
             if let Some(parent) = w.path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 fs::create_dir_all(parent)?;
@@ -143,35 +116,34 @@ impl DirectBlockIo {
             let file = match open_direct_write(&tmp_path) {
                 Ok(f) => f,
                 Err(err) => {
-                    cleanup_opened_tmps(opened);
+                    cleanup_opened_tmps(&mut opened);
                     return Err(err.into());
                 }
             };
             self.bounce.slot_mut(i, slot_bytes)[..w.data.len()].copy_from_slice(w.data);
-            opened.push((file, tmp_path, w.path, w.data.len()));
+            opened.push((Some(file), tmp_path, w.path, w.data.len()));
         }
 
-        let refs: Vec<(&File, usize)> = opened.iter().map(|(f, _, _, len)| (f, *len)).collect();
+        let refs: Vec<(&File, usize)> = opened
+            .iter()
+            .filter_map(|(f, _, _, len)| f.as_ref().map(|file| (file, *len)))
+            .collect();
         if let Err(err) =
             self.backend
                 .run_rw_batch(IoDir::Write, &mut self.bounce, slot_bytes, &refs)
         {
-            cleanup_opened_tmps(opened);
+            cleanup_opened_tmps(&mut opened);
             return Err(err);
         }
 
         // L3 `.blk` files are rebuildable cache entries verified by `XDKBLK01` checksum + SHA-256
         // on load; skip per-file `fdatasync` so checkpoints commit at NVMe bandwidth.
-        let rename_pairs: Vec<(PathBuf, &Path)> = opened
-            .into_iter()
-            .map(|(file, tmp, dst, _)| {
-                drop(file);
-                (tmp, dst)
-            })
-            .collect();
-        for (idx, (tmp, dst)) in rename_pairs.iter().enumerate() {
+        for (file, _, _, _) in &mut opened {
+            file.take();
+        }
+        for (idx, (_, tmp, dst, _)) in opened.iter().enumerate() {
             if let Err(err) = fs::rename(tmp, dst) {
-                for (rem_tmp, _) in &rename_pairs[idx..] {
+                for (_, rem_tmp, _, _) in &opened[idx..] {
                     let _ = fs::remove_file(rem_tmp);
                 }
                 return Err(err.into());
@@ -186,7 +158,7 @@ impl DirectBlockIo {
         out: &mut [Vec<u8>],
     ) -> Result<(), CpuMoeError> {
         let max_len = chunk.iter().map(|r| r.expected_len).max().unwrap_or(0);
-        let slot_bytes = self.ensure_chunk_slots(chunk.len(), max_len)?;
+        let slot_bytes = self.bounce.ensure_slots(chunk.len(), max_len)?;
 
         let mut files: Vec<(File, usize)> = Vec::with_capacity(chunk.len());
         for r in chunk {
@@ -218,15 +190,22 @@ impl DirectBlockIo {
     }
 }
 
+fn validate_block_len(len: usize, msg: &'static str) -> Result<(), CpuMoeError> {
+    if len == 0 || !len.is_multiple_of(DIRECT_BLOCK_ALIGN) {
+        return Err(CpuMoeError::InvalidArgument(msg));
+    }
+    Ok(())
+}
+
 fn tmp_path_for(dst: &Path) -> PathBuf {
     let mut os = dst.as_os_str().to_os_string();
     os.push(".tmp");
     PathBuf::from(os)
 }
 
-fn cleanup_opened_tmps(opened: Vec<(File, PathBuf, &Path, usize)>) {
+fn cleanup_opened_tmps(opened: &mut [(Option<File>, PathBuf, &Path, usize)]) {
     for (file, tmp, _, _) in opened {
-        drop(file);
+        file.take();
         let _ = fs::remove_file(tmp);
     }
 }

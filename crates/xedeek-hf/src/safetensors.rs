@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -258,28 +259,6 @@ pub fn decode_safetensors_f32(
     Ok(out)
 }
 
-/// Decodes raw safetensors float payload (`BF16`, `F16`, `F32`, `F8_E4M3`) into IEEE-754 FP16 bits,
-/// rejecting non-finite source values or FP16 overflow.
-pub fn decode_safetensors_to_f16_bytes_checked(
-    raw: &[u8],
-    dtype: &str,
-    expected_elems: usize,
-    name: &str,
-) -> Result<Vec<u8>, HfError> {
-    let f32_vals = decode_safetensors_f32(raw, dtype, expected_elems, name)?;
-    let mut out = Vec::with_capacity(f32_vals.len() * 2);
-    for &v in &f32_vals {
-        let h = f16::from_f32(v);
-        if !v.is_finite() || !h.is_finite() {
-            return Err(HfError::NonFinite(format!(
-                "non-finite or FP16-overflow value in tensor {name} (value={v})"
-            )));
-        }
-        out.extend_from_slice(&h.to_bits().to_le_bytes());
-    }
-    Ok(out)
-}
-
 /// A tensor payload descriptor passed to [`write_safetensors`].
 #[derive(Debug, Clone)]
 pub struct SafetensorsOutputTensor<'a> {
@@ -340,12 +319,9 @@ pub fn write_safetensors(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".xedeek-st-")
-        .suffix(".tmp")
-        .tempfile_in(parent)?;
+    let mut tmp = xedeek_core::AtomicTempFile::new_in(parent, ".xedeek-st-", ".tmp")?;
     {
-        let mut f = std::io::BufWriter::new(tmp.as_file_mut());
+        let mut f = std::io::BufWriter::new(&mut tmp);
         f.write_all(&(hdr_bytes.len() as u64).to_le_bytes())?;
         f.write_all(&hdr_bytes)?;
         for tensor in tensors.values() {
@@ -353,7 +329,7 @@ pub fn write_safetensors(
         }
         f.flush()?;
     }
-    tmp.persist(path).map_err(|err| HfError::Io(err.error))?;
+    tmp.persist(path)?;
     Ok(8 + hdr_bytes.len() as u64 + offset)
 }
 
@@ -364,49 +340,16 @@ pub const EXTRA_TENSORS_FILENAME: &str = "model_extra_tensors.safetensors";
 pub const MTP_TENSORS_FILENAME: &str = "mtp.safetensors";
 
 pub(crate) fn read_exact_at_file(path: &Path, offset: u64, dst: &mut [u8]) -> Result<(), HfError> {
-    let file = File::open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        file.read_exact_at(dst, offset)?;
-    }
-    #[cfg(not(unix))]
-    {
-        use std::io::{Seek, SeekFrom};
-        let mut file = file;
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(dst)?;
-    }
+    File::open(path)?.read_exact_at(dst, offset)?;
     Ok(())
 }
 
 struct LoadedShard {
-    #[cfg(unix)]
     file: File,
-    #[cfg(not(unix))]
-    file: Mutex<File>,
     header: SafetensorsHeader,
 }
 
 impl LoadedShard {
-    fn from_open_file(file: File, header: SafetensorsHeader) -> Self {
-        Self {
-            #[cfg(unix)]
-            file,
-            #[cfg(not(unix))]
-            file: Mutex::new(file),
-            header,
-        }
-    }
-
-    fn data_base(&self) -> u64 {
-        self.header.data_base
-    }
-
-    fn tensor_keys(&self) -> impl Iterator<Item = &String> {
-        self.header.tensors.keys()
-    }
-
     fn data_offset(&self, info: &SafetensorInfo, name: &str) -> Result<u64, HfError> {
         self.header
             .data_base
@@ -421,25 +364,6 @@ impl LoadedShard {
                 shard_path.display()
             ))
         })
-    }
-
-    fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), HfError> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileExt;
-            self.file.read_exact_at(dst, offset)?;
-        }
-        #[cfg(not(unix))]
-        {
-            use std::io::{Seek, SeekFrom};
-            let mut guard = self
-                .file
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.seek(SeekFrom::Start(offset))?;
-            guard.read_exact(dst)?;
-        }
-        Ok(())
     }
 }
 
@@ -489,14 +413,16 @@ impl ShardSlot {
         }
     }
 
-    fn preloaded(path: PathBuf, file: File, header: SafetensorsHeader) -> Self {
+    fn open_preloaded(path: PathBuf) -> Result<Self, HfError> {
+        let mut file = File::open(&path)?;
+        let header = read_safetensors_header_from_file(&mut file)?;
         let loaded = OnceLock::new();
-        let _ = loaded.set(LoadedShard::from_open_file(file, header));
-        Self {
+        let _ = loaded.set(LoadedShard { file, header });
+        Ok(Self {
             path,
             loaded,
             init_lock: Mutex::new(()),
-        }
+        })
     }
 
     fn get_or_load(&self) -> Result<&LoadedShard, HfError> {
@@ -512,7 +438,7 @@ impl ShardSlot {
         }
         let mut file = File::open(&self.path)?;
         let header = read_safetensors_header_from_file(&mut file)?;
-        let _ = self.loaded.set(LoadedShard::from_open_file(file, header));
+        let _ = self.loaded.set(LoadedShard { file, header });
         self.loaded.get().ok_or_else(|| {
             HfError::MissingAsset(format!("shard header missing: {}", self.path.display()))
         })
@@ -567,24 +493,30 @@ impl SafetensorsLoader {
                     model_dir.display()
                 )));
             }
-            let mut file = File::open(&single)?;
-            let hdr = read_safetensors_header_from_file(&mut file)?;
-            let map = hdr.tensors.keys().map(|k| (k.clone(), 0usize)).collect();
-            shard_ids.insert(single.clone(), 0);
-            shards.push(ShardSlot::preloaded(single, file, hdr));
+            let slot = ShardSlot::open_preloaded(single.clone())?;
+            let map = slot
+                .get_or_load()?
+                .header
+                .tensors
+                .keys()
+                .map(|k| (k.clone(), 0usize))
+                .collect();
+            shard_ids.insert(single, 0);
+            shards.push(slot);
             map
         };
 
         let extra = model_dir.join(EXTRA_TENSORS_FILENAME);
         if extra.is_file() {
-            let mut file = File::open(&extra)?;
-            let hdr = read_safetensors_header_from_file(&mut file)?;
-            let sid = *shard_ids.entry(extra.clone()).or_insert_with(|| {
-                let id = shards.len();
-                shards.push(ShardSlot::preloaded(extra, file, hdr));
+            let sid = if let Some(id) = shard_ids.get(&extra).copied() {
                 id
-            });
-            for key in shards[sid].get_or_load()?.tensor_keys() {
+            } else {
+                let id = shards.len();
+                shards.push(ShardSlot::open_preloaded(extra.clone())?);
+                shard_ids.insert(extra, id);
+                id
+            };
+            for key in shards[sid].get_or_load()?.header.tensors.keys() {
                 weight_map.entry(key.clone()).or_insert(sid);
             }
         }
@@ -604,9 +536,14 @@ impl SafetensorsLoader {
                 path.display()
             )));
         }
-        let mut file = File::open(&path)?;
-        let hdr = read_safetensors_header_from_file(&mut file)?;
-        let weight_map = hdr.tensors.keys().map(|k| (k.clone(), 0usize)).collect();
+        let slot = ShardSlot::open_preloaded(path.clone())?;
+        let weight_map = slot
+            .get_or_load()?
+            .header
+            .tensors
+            .keys()
+            .map(|k| (k.clone(), 0usize))
+            .collect();
         let model_dir = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -614,7 +551,7 @@ impl SafetensorsLoader {
             .to_path_buf();
         Ok(Self {
             model_dir,
-            shards: vec![ShardSlot::preloaded(path, file, hdr)],
+            shards: vec![slot],
             weight_map,
         })
     }
@@ -691,14 +628,13 @@ impl SafetensorsLoader {
     /// Returns metadata for `name`, loading and caching its shard header on first access.
     pub fn tensor_info(&self, name: &str) -> Result<(PathBuf, u64, SafetensorInfo), HfError> {
         let (slot, loaded, info) = self.resolve_tensor(name)?;
-        Ok((slot.path.clone(), loaded.data_base(), info.clone()))
+        Ok((slot.path.clone(), loaded.header.data_base, info.clone()))
     }
 
     fn load_typed_words<T: bytemuck::Pod + Default>(
         &self,
         name: &str,
         allowed_dtypes: Option<&[&str]>,
-        from_le: fn(T) -> T,
     ) -> Result<(SafetensorInfo, Vec<T>), HfError> {
         let (_, loaded, info) = self.resolve_tensor(name)?;
         if let Some(allowed) = allowed_dtypes {
@@ -717,29 +653,25 @@ impl SafetensorsLoader {
             )));
         }
         let mut buf = vec![T::default(); len / elem_bytes];
-        loaded.read_exact_at(offset, bytemuck::cast_slice_mut(&mut buf))?;
-        #[cfg(target_endian = "big")]
-        for w in &mut buf {
-            *w = from_le(*w);
-        }
-        #[cfg(not(target_endian = "big"))]
-        let _ = from_le;
+        loaded
+            .file
+            .read_exact_at(bytemuck::cast_slice_mut(&mut buf), offset)?;
         Ok((info.clone(), buf))
     }
 
     /// Reads raw payload bytes plus [`SafetensorInfo`] for `name`.
     pub fn load_raw_bytes(&self, name: &str) -> Result<(SafetensorInfo, Vec<u8>), HfError> {
-        self.load_typed_words(name, None, |b| b)
+        self.load_typed_words(name, None)
     }
 
     /// Reads raw payload bytes directly into a `Vec<u32>` (little-endian) for `I32`/`U32` tensors.
     pub fn load_u32_words(&self, name: &str) -> Result<(SafetensorInfo, Vec<u32>), HfError> {
-        self.load_typed_words(name, Some(&["I32", "U32"]), u32::from_le)
+        self.load_typed_words(name, Some(&["I32", "U32"]))
     }
 
     /// Reads raw payload bytes directly into a `Vec<u16>` (little-endian) for 16-bit tensors.
     pub fn load_u16_words(&self, name: &str) -> Result<(SafetensorInfo, Vec<u16>), HfError> {
-        self.load_typed_words(name, None, u16::from_le)
+        self.load_typed_words(name, None)
     }
 
     /// Reads a byte sub-range `[rel_offset..rel_offset + dst.len()]` of tensor `name` directly.
@@ -763,7 +695,8 @@ impl SafetensorsLoader {
             .data_offset(info, name)?
             .checked_add(rel_offset)
             .ok_or_else(|| HfError::InvalidShape(format!("offset overflow for {name}")))?;
-        loaded.read_exact_at(offset, dst)
+        loaded.file.read_exact_at(dst, offset)?;
+        Ok(())
     }
 
     /// Loads `name` decoded as `Vec<f32>` along with its shape.

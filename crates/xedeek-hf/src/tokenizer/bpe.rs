@@ -7,200 +7,10 @@ use thiserror::Error;
 use tokenizers::Tokenizer;
 
 use crate::tokenizer::bpe_json::{
-    compute_max_vocab_len, detect_eos_id, detect_eos_ids, detect_explicit_dialect,
-    detect_pretokenizer_mode, detect_qwen4_special_think, normalize_minimal_tokenizer_json,
-    ExplicitTemplateDialect, PreTokenizerMode,
+    detect_pretokenizer_mode, match_dialect_markers, normalize_minimal_tokenizer_json,
+    PreTokenizerMode, TokenizerMeta,
 };
-
-/// Declarative formatting specification for a [`ChatTemplateStyle`] dialect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ChatTemplateSpec {
-    /// Whether `enable_thinking = true` pre-opens `<think>` in the generation prompt.
-    pub opens_think_prefix_when_enabled: bool,
-    /// Whether tool calls use `<tool_call><function=...>...</function></tool_call>` XML syntax.
-    pub uses_xml_tool_calls: bool,
-    /// Whether tool results use a native `<|im_start|>tool` turn instead of `<tool_response>`.
-    pub uses_native_tool_role: bool,
-    /// Assistant generation prompt suffix emitted after `<|im_start|>assistant\n` when thinking is enabled.
-    pub gen_prefix_thinking: &'static str,
-    /// Assistant generation prompt suffix emitted after `<|im_start|>assistant\n` when thinking is disabled.
-    pub gen_prefix_no_thinking: &'static str,
-    /// Opening reasoning wrapper used when formatting historical assistant turns.
-    pub history_think_open: &'static str,
-    /// Closing reasoning wrapper used when formatting historical assistant turns.
-    pub history_think_close: &'static str,
-    /// Whether historical assistant turns always emit the `<think>...</think>` wrapper even when reasoning is empty.
-    pub always_wrap_assistant_think: bool,
-    /// Whether historical assistant reasoning is retained only after the last non-tool user query.
-    pub reasoning_only_after_last_user_query: bool,
-}
-
-impl ChatTemplateSpec {
-    /// Returns the assistant generation prompt suffix for `enable_thinking`.
-    #[must_use]
-    pub const fn generation_prefix(&self, enable_thinking: bool) -> &'static str {
-        if enable_thinking {
-            self.gen_prefix_thinking
-        } else {
-            self.gen_prefix_no_thinking
-        }
-    }
-
-    /// Returns the assistant prefix emitted before cached spliced assistant tokens.
-    #[must_use]
-    pub const fn splice_prefix(
-        &self,
-        had_open_think_prefix: bool,
-        enable_thinking: bool,
-        has_reasoning: bool,
-    ) -> &'static str {
-        if had_open_think_prefix {
-            self.gen_prefix_thinking
-        } else if self.always_wrap_assistant_think || (!enable_thinking && !has_reasoning) {
-            self.gen_prefix_no_thinking
-        } else {
-            ""
-        }
-    }
-}
-
-const BASE_SPEC: ChatTemplateSpec = ChatTemplateSpec {
-    opens_think_prefix_when_enabled: false,
-    uses_xml_tool_calls: false,
-    uses_native_tool_role: false,
-    gen_prefix_thinking: "",
-    gen_prefix_no_thinking: "",
-    history_think_open: "",
-    history_think_close: "",
-    always_wrap_assistant_think: false,
-    reasoning_only_after_last_user_query: false,
-};
-
-const QWEN3_SPEC: ChatTemplateSpec = ChatTemplateSpec {
-    gen_prefix_no_thinking: "<think>\n\n</think>\n\n",
-    history_think_open: "<think>\n",
-    history_think_close: "\n</think>\n\n",
-    reasoning_only_after_last_user_query: true,
-    ..BASE_SPEC
-};
-const QWEN3_INSTRUCT_SPEC: ChatTemplateSpec = ChatTemplateSpec {
-    history_think_open: "<think>\n",
-    history_think_close: "\n</think>\n\n",
-    ..BASE_SPEC
-};
-const INKLING_SPEC: ChatTemplateSpec = ChatTemplateSpec {
-    uses_native_tool_role: true,
-    history_think_open: "<|content_thinking|>",
-    history_think_close: "<|end_message|>",
-    ..BASE_SPEC
-};
-const QWEN38_SPEC: ChatTemplateSpec = ChatTemplateSpec {
-    opens_think_prefix_when_enabled: true,
-    uses_xml_tool_calls: true,
-    gen_prefix_thinking: "<think>\n",
-    gen_prefix_no_thinking: "<think>\n\n</think>\n\n",
-    history_think_open: "<think>\n",
-    history_think_close: "\n</think>\n\n",
-    always_wrap_assistant_think: true,
-    ..BASE_SPEC
-};
-const QWEN4_SPEC: ChatTemplateSpec = ChatTemplateSpec {
-    opens_think_prefix_when_enabled: true,
-    uses_xml_tool_calls: true,
-    uses_native_tool_role: true,
-    gen_prefix_thinking: "<think>",
-    gen_prefix_no_thinking: "<think></think>",
-    history_think_open: "<think>",
-    history_think_close: "</think>",
-    always_wrap_assistant_think: true,
-    ..BASE_SPEC
-};
-const HARMONY_SPEC: ChatTemplateSpec = ChatTemplateSpec {
-    uses_native_tool_role: true,
-    history_think_open: "<|channel|>analysis<|message|>",
-    history_think_close: "<|end|>",
-    reasoning_only_after_last_user_query: true,
-    ..BASE_SPEC
-};
-const GLM4_SPEC: ChatTemplateSpec = ChatTemplateSpec {
-    opens_think_prefix_when_enabled: true,
-    uses_native_tool_role: true,
-    gen_prefix_thinking: "<think>",
-    gen_prefix_no_thinking: "</think>",
-    history_think_open: "<think>",
-    history_think_close: "</think>",
-    reasoning_only_after_last_user_query: true,
-    ..BASE_SPEC
-};
-const DEEPSEEK_V3_SPEC: ChatTemplateSpec = ChatTemplateSpec {
-    opens_think_prefix_when_enabled: true,
-    gen_prefix_thinking: "<think>\n",
-    history_think_open: "<think>\n",
-    history_think_close: "\n</think>",
-    reasoning_only_after_last_user_query: true,
-    ..BASE_SPEC
-};
-
-/// Chat prompt formatting dialect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChatTemplateStyle {
-    /// Qwen3 hybrid-thinking ChatML (`<think>\n\n</think>\n\n` when thinking is disabled).
-    Qwen3,
-    /// Qwen3 non-thinking Instruct ChatML (e.g. `Qwen3-30B-A3B-Instruct-2507`; omits empty `<think>` tags).
-    Qwen3Instruct,
-    /// Inkling-2-Mini native protocol (`<|message_*|>` / `<|content_*|>` / `<|end_message|>` / `<|content_model_end_sampling|>`).
-    Inkling,
-    /// Qwen3.8 ChatML (`>= 240k` vocab; preserves `<think>` wrapper on assistant turns).
-    Qwen38,
-    /// Qwen4 ChatML (`>= 240k` vocab with special `<think>`/`<tool_call>`; uses `<think></think>` when off).
-    Qwen4,
-    /// Llama-3 / 3.1 / 3.2 / 3.3 header template (`<|begin_of_text|><|start_header_id|>...<|eot_id|>`).
-    Llama3,
-    /// Mistral Instruct template (`<s>[INST] ... [/INST]...</s>`).
-    Mistral,
-    /// OpenAI Harmony protocol (`gpt-oss`: `<|start|>` / `<|channel|>` / `<|message|>` / `<|end|>` / `<|call|>` / `<|return|>`).
-    Harmony,
-    /// GLM-4 / GLM-4.7-Flash template (`[gMASK]<sop><|system|><|user|><|assistant|><|observation|>`).
-    Glm4,
-    /// DeepSeek-V3 / R1 template (`<｜begin▁of▁sentence｜><｜User｜><｜Assistant｜>`).
-    DeepSeekV3,
-}
-
-impl ChatTemplateStyle {
-    /// Returns the declarative [`ChatTemplateSpec`] for this dialect.
-    #[must_use]
-    pub const fn spec(self) -> &'static ChatTemplateSpec {
-        match self {
-            Self::Qwen3 => &QWEN3_SPEC,
-            Self::Qwen3Instruct => &QWEN3_INSTRUCT_SPEC,
-            Self::Inkling => &INKLING_SPEC,
-            Self::Qwen38 => &QWEN38_SPEC,
-            Self::Qwen4 => &QWEN4_SPEC,
-            Self::Llama3 | Self::Mistral => &BASE_SPEC,
-            Self::Harmony => &HARMONY_SPEC,
-            Self::Glm4 => &GLM4_SPEC,
-            Self::DeepSeekV3 => &DEEPSEEK_V3_SPEC,
-        }
-    }
-
-    /// Returns true when `enable_thinking = true` pre-opens `<think>` in the generation prompt.
-    #[must_use]
-    pub const fn opens_think_prefix_when_enabled(self) -> bool {
-        self.spec().opens_think_prefix_when_enabled
-    }
-
-    /// Returns true when tool calls use `<tool_call><function=...>...</function></tool_call>` XML syntax.
-    #[must_use]
-    pub const fn uses_xml_tool_calls(self) -> bool {
-        self.spec().uses_xml_tool_calls
-    }
-
-    /// Returns true when tool results use a native `<|im_start|>tool` turn instead of `<tool_response>`.
-    #[must_use]
-    pub const fn uses_native_tool_role(self) -> bool {
-        self.spec().uses_native_tool_role
-    }
-}
+pub use crate::tokenizer::bpe_json::{ChatTemplateSpec, ChatTemplateStyle};
 
 /// Errors returned when loading, encoding, or decoding with [`BpeTokenizer`].
 #[non_exhaustive]
@@ -231,7 +41,7 @@ pub struct BpeTokenizer {
     eos_ids: Vec<i32>,
     vocab_size: usize,
     pretok_mode: PreTokenizerMode,
-    explicit_dialect: ExplicitTemplateDialect,
+    explicit_dialect: Option<ChatTemplateStyle>,
     is_qwen4_tokenizer: bool,
     has_thinking_template: bool,
 }
@@ -256,30 +66,7 @@ impl BpeTokenizer {
             source,
         })?;
         let val: Value = serde_json::from_slice(&bytes)?;
-        let (has_thinking, template_emits_think, dir_dialect) = p
-            .parent()
-            .map_or((true, true, ExplicitTemplateDialect::Auto), |dir| {
-                detect_dir_template_hints(dir)
-            });
-        let strip_unused_think = !has_thinking && !template_emits_think;
-        let mut tok = Self::from_json_value_inner(val, strip_unused_think)?;
-        tok.has_thinking_template = has_thinking;
-        if tok.explicit_dialect == ExplicitTemplateDialect::Auto {
-            tok.explicit_dialect = dir_dialect;
-        }
-        if let Some(dir) = p.parent() {
-            for id in detect_dir_eos_ids(dir) {
-                if id >= 0 && !tok.eos_ids.contains(&id) {
-                    tok.eos_ids.push(id);
-                }
-            }
-            if tok.eos_id < 0 {
-                if let Some(&first) = tok.eos_ids.first() {
-                    tok.eos_id = first;
-                }
-            }
-        }
-        Ok(tok)
+        Self::from_json_value_with_dir(val, p.parent())
     }
 
     /// Loads a [`BpeTokenizer`] from a JSON string.
@@ -290,19 +77,53 @@ impl BpeTokenizer {
 
     /// Loads a [`BpeTokenizer`] from a parsed [`serde_json::Value`].
     pub fn from_json_value(val: Value) -> Result<Self, TokenizerError> {
-        Self::from_json_value_inner(val, false)
+        Self::from_json_value_with_dir(val, None)
     }
 
-    fn from_json_value_inner(
+    fn from_json_value_with_dir(
         mut val: Value,
-        strip_unused_think: bool,
+        dir: Option<&Path>,
     ) -> Result<Self, TokenizerError> {
-        let vocab_size = compute_max_vocab_len(&val).max(1);
-        let pretok_mode = detect_pretokenizer_mode(&val, vocab_size);
-        let explicit_dialect = detect_explicit_dialect(&val);
-        let eos_id = detect_eos_id(&val);
-        let eos_ids = detect_eos_ids(&val, eos_id, explicit_dialect);
-        let is_qwen4_tokenizer = detect_qwen4_special_think(&val);
+        let (
+            explicit_dialect,
+            has_thinking_template,
+            strip_unused_think,
+            vocab_size,
+            pretok_mode,
+            mut eos_id,
+            mut eos_ids,
+            is_qwen4_tokenizer,
+        ) = {
+            let meta = TokenizerMeta::from_value(&val);
+            let (explicit_dialect, has_thinking_template, template_emits_think) =
+                detect_dialect_and_hints(&meta, dir);
+            let vocab_size = meta.max_vocab_len().max(1);
+            let pretok_mode = detect_pretokenizer_mode(&val, vocab_size);
+            let eos_id = meta.eos_id();
+            let eos_ids = meta.eos_ids(eos_id, explicit_dialect);
+            (
+                explicit_dialect,
+                has_thinking_template,
+                !has_thinking_template && !template_emits_think,
+                vocab_size,
+                pretok_mode,
+                eos_id,
+                eos_ids,
+                meta.has_qwen4_special_think(),
+            )
+        };
+        if let Some(dir) = dir {
+            for id in detect_dir_eos_ids(dir) {
+                if id >= 0 && !eos_ids.contains(&id) {
+                    eos_ids.push(id);
+                }
+            }
+            if eos_id < 0 {
+                if let Some(&first) = eos_ids.first() {
+                    eos_id = first;
+                }
+            }
+        }
 
         normalize_minimal_tokenizer_json(&mut val, pretok_mode, strip_unused_think);
         let serialized = serde_json::to_vec(&val)?;
@@ -317,7 +138,7 @@ impl BpeTokenizer {
             pretok_mode,
             explicit_dialect,
             is_qwen4_tokenizer,
-            has_thinking_template: true,
+            has_thinking_template,
         })
     }
 
@@ -355,26 +176,19 @@ impl BpeTokenizer {
     /// Infers the [`ChatTemplateStyle`] from special tokens, pre-tokenizer mode, vocabulary size, and sibling metadata.
     #[must_use]
     pub const fn chat_template_style(&self) -> ChatTemplateStyle {
-        match self.explicit_dialect {
-            ExplicitTemplateDialect::Llama3 => ChatTemplateStyle::Llama3,
-            ExplicitTemplateDialect::Mistral => ChatTemplateStyle::Mistral,
-            ExplicitTemplateDialect::Inkling => ChatTemplateStyle::Inkling,
-            ExplicitTemplateDialect::Harmony => ChatTemplateStyle::Harmony,
-            ExplicitTemplateDialect::Glm4 => ChatTemplateStyle::Glm4,
-            ExplicitTemplateDialect::DeepSeekV3 => ChatTemplateStyle::DeepSeekV3,
-            ExplicitTemplateDialect::Auto => match self.pretok_mode {
-                PreTokenizerMode::O200kBase => ChatTemplateStyle::Inkling,
-                PreTokenizerMode::Qwen3
-                    if self.vocab_size >= 240_000 && self.is_qwen4_tokenizer =>
-                {
-                    ChatTemplateStyle::Qwen4
-                }
-                PreTokenizerMode::Qwen3 if self.vocab_size >= 240_000 => ChatTemplateStyle::Qwen38,
-                PreTokenizerMode::Qwen3 if !self.has_thinking_template => {
-                    ChatTemplateStyle::Qwen3Instruct
-                }
-                PreTokenizerMode::Qwen3 => ChatTemplateStyle::Qwen3,
-            },
+        if let Some(style) = self.explicit_dialect {
+            return style;
+        }
+        match self.pretok_mode {
+            PreTokenizerMode::O200kBase => ChatTemplateStyle::Inkling,
+            PreTokenizerMode::Qwen3 if self.vocab_size >= 240_000 && self.is_qwen4_tokenizer => {
+                ChatTemplateStyle::Qwen4
+            }
+            PreTokenizerMode::Qwen3 if self.vocab_size >= 240_000 => ChatTemplateStyle::Qwen38,
+            PreTokenizerMode::Qwen3 if !self.has_thinking_template => {
+                ChatTemplateStyle::Qwen3Instruct
+            }
+            PreTokenizerMode::Qwen3 => ChatTemplateStyle::Qwen3,
         }
     }
 
@@ -568,24 +382,6 @@ fn strip_trailing_fffd(s: &mut String) -> bool {
     s.len() != orig
 }
 
-fn classify_template_str(template: &str) -> ExplicitTemplateDialect {
-    if template.contains("<|start_header_id|>") {
-        ExplicitTemplateDialect::Llama3
-    } else if template.contains("[INST]") {
-        ExplicitTemplateDialect::Mistral
-    } else if template.contains("<|message_model|>") {
-        ExplicitTemplateDialect::Inkling
-    } else if template.contains("<|channel|>") && template.contains("<|message|>") {
-        ExplicitTemplateDialect::Harmony
-    } else if template.contains("[gMASK]") && template.contains("<|user|>") {
-        ExplicitTemplateDialect::Glm4
-    } else if template.contains("<｜User｜>") && template.contains("<｜Assistant｜>") {
-        ExplicitTemplateDialect::DeepSeekV3
-    } else {
-        ExplicitTemplateDialect::Auto
-    }
-}
-
 fn collect_json_eos_ids(val: &Value, out: &mut Vec<i32>) {
     let push_id = |id: i64, out: &mut Vec<i32>| {
         let id = id as i32;
@@ -632,38 +428,52 @@ fn template_emits_think_in_generation_prompt(template: &str) -> bool {
     }
 }
 
-fn detect_dir_template_hints(dir: &Path) -> (bool, bool, ExplicitTemplateDialect) {
+/// Unified dialect & thinking-hint detector across `tokenizer.json`, sibling Jinja/config templates,
+/// and `config.json` `model_type`.
+fn detect_dialect_and_hints(
+    meta: &TokenizerMeta<'_>,
+    dir: Option<&Path>,
+) -> (Option<ChatTemplateStyle>, bool, bool) {
+    let mut dialect = meta.explicit_dialect();
+    let Some(dir) = dir else {
+        return (dialect, true, true);
+    };
     let template = std::fs::read_to_string(dir.join("chat_template.jinja"))
         .ok()
         .or_else(|| {
             read_json(&dir.join("tokenizer_config.json"))
                 .and_then(|v| v.get("chat_template")?.as_str().map(str::to_owned))
         });
-    let (has_thinking, emits_think, mut dialect) = match template {
-        Some(t) => (
-            t.contains("enable_thinking"),
-            template_emits_think_in_generation_prompt(&t),
-            classify_template_str(&t),
-        ),
-        None => (true, true, ExplicitTemplateDialect::Auto),
+    let (has_thinking, emits_think) = match template {
+        Some(t) => {
+            if dialect.is_none() {
+                let has = |tok: &str| t.contains(tok);
+                dialect = match_dialect_markers(has, has, false);
+            }
+            (
+                t.contains("enable_thinking"),
+                template_emits_think_in_generation_prompt(&t),
+            )
+        }
+        None => (true, true),
     };
-    if dialect == ExplicitTemplateDialect::Auto {
-        if let Some(val) = read_json(&dir.join("config.json")) {
-            let mtype = val
+    if dialect.is_none() {
+        if let Some(cfg) = read_json(&dir.join("config.json")) {
+            let mtype = cfg
                 .get("text_config")
                 .and_then(|t| t.get("model_type"))
-                .or_else(|| val.get("model_type"))
+                .or_else(|| cfg.get("model_type"))
                 .and_then(Value::as_str)
                 .map(str::to_ascii_lowercase);
             dialect = match mtype.as_deref() {
-                Some("llama") => ExplicitTemplateDialect::Llama3,
-                Some("mistral") => ExplicitTemplateDialect::Mistral,
-                Some("gpt_oss") => ExplicitTemplateDialect::Harmony,
-                Some("glm4_moe_lite") => ExplicitTemplateDialect::Glm4,
-                Some("deepseek_v3" | "deepseek_v2") => ExplicitTemplateDialect::DeepSeekV3,
-                _ => ExplicitTemplateDialect::Auto,
+                Some("llama") => Some(ChatTemplateStyle::Llama3),
+                Some("mistral") => Some(ChatTemplateStyle::Mistral),
+                Some("gpt_oss") => Some(ChatTemplateStyle::Harmony),
+                Some("glm4_moe_lite") => Some(ChatTemplateStyle::Glm4),
+                Some("deepseek_v3" | "deepseek_v2") => Some(ChatTemplateStyle::DeepSeekV3),
+                _ => None,
             };
         }
     }
-    (has_thinking, emits_think, dialect)
+    (dialect, has_thinking, emits_think)
 }

@@ -8,15 +8,15 @@ use xedeek_core::{ModelConfig, TensorDType};
 use xedeek_hf::{inspect_hf_draft_dir, load_linear, HfDraftFamily, SafetensorsLoader};
 use xedeek_l0::{
     AttnKernels, ComputeSink, DeviceArena, DeviceBuffer, GroupCount, GroupSize, HotKernel,
-    ImmediateList, KernelCatalog, KernelUnit, L0Context, L0Result, MiscKernels, PinnedHostBuffer,
+    ImmediateList, KernelCatalog, L0Context, L0Result, MiscKernels, PinnedHostBuffer,
 };
 
+use crate::arena_upload::{reserve_if, ArenaUploader, LinearAlloc};
 use crate::causal_target::{capture_aux_slice, with_upload_ring, DevSlice};
 use crate::kv::paged::{fused_qknorm_rope_kvwrite, PagedKvConfig, PagedKvDevice};
 use crate::lm_head::{LinearWeight, LmHeadDevice, WeightQuant, LM_VERIFY_TOPK};
 use crate::models::loader::{
-    reserve_if, stage_embed_to_dev, upload_rope_tables_buf, ArenaUploader, DenseMlpWeights,
-    LinearAlloc, QkvWeight,
+    stage_embed_to_dev, upload_rope_tables_buf, DenseMlpWeights, QkvWeight,
 };
 use crate::models::nvme_cache::NvmeStateCache;
 use crate::EngineError;
@@ -444,41 +444,44 @@ impl Eagle3Drafter {
             is_q4,
         )?;
         let attn = AttnKernels::new(catalog);
+        let kv_bufs = xedeek_l0::PagedKvBufs {
+            k_pages: kp,
+            k_scales: ks,
+            v_pages: vp,
+            v_scales: vs,
+            page_table: pt_addr,
+        };
         if m <= 8 {
             attn.gqa_flash_decoding(
                 list,
-                self.d_q_rot.addr,
-                kp,
-                ks,
-                vp,
-                vs,
-                pt_addr,
-                self.d_attn_out.addr,
-                m_i32,
-                pos_start as i32,
-                None,
-                n_heads,
-                n_kv,
-                0,
-                is_q4,
+                &xedeek_l0::GqaFlashDecodeArgs {
+                    q_rot: self.d_q_rot.addr,
+                    kv: kv_bufs,
+                    attn_out: self.d_attn_out.addr,
+                    m: m_i32,
+                    pos_start_imm: pos_start as i32,
+                    pos_start_dev: None,
+                    n_heads,
+                    n_kv_heads: n_kv,
+                    kv_cap: 0,
+                    is_q4,
+                },
                 None,
                 &[],
             )?;
         } else {
             attn.gqa_xmx_prefill_128(
                 list,
-                self.d_q_rot.addr,
-                kp,
-                ks,
-                vp,
-                vs,
-                pt_addr,
-                self.d_attn_out.addr,
-                m_i32,
-                pos_start as i32,
-                n_heads,
-                n_kv,
-                is_q4,
+                &xedeek_l0::GqaXmxPrefill128Args {
+                    q_rot: self.d_q_rot.addr,
+                    kv: kv_bufs,
+                    attn_out: self.d_attn_out.addr,
+                    m: m_i32,
+                    pos_start: pos_start as i32,
+                    n_heads,
+                    n_kv_heads: n_kv,
+                    is_q4,
+                },
                 None,
                 &[],
             )?;
@@ -836,15 +839,7 @@ fn eagle3_dual_rmsnorm_concat<S: ComputeSink + ?Sized>(
     } else {
         (32, hidden / 32, HotKernel::Eagle3DualRmsnormConcatGeneric)
     };
-    let kernel = catalog.hot_or_find_esimd(Some(hot), KernelUnit::NormsRope, || match hot {
-        HotKernel::Eagle3DualRmsnormConcatFast { .. } => {
-            format!(
-                "launch_eagle3_dual_rmsnorm_concat_fastILi{threads}ELi{}EE",
-                if hidden <= 4096 { 1 } else { 2 }
-            )
-        }
-        _ => "launch_eagle3_dual_rmsnorm_concatERN".to_owned(),
-    })?;
+    let kernel = catalog.hot_kernel(hot)?;
     let args = xedeek_l0::launch_args![
         ptr: h_state, ptr: embed, i32: hidden, ptr: hidden_ln_w, ptr: input_ln_w, ptr: qkv_in_2h,
         opt: residual_out, i32: chunks, f32: 1.0f32 / (hidden as f32), f32: eps, bool: norm_before_residual,

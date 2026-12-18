@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use xedeek_core::quant::kv_q4::KvQ4G32Spec;
 use xedeek_l0::event::ROUTE_SPIN_BUDGET_US;
 use xedeek_l0::{AttnGateType, DeviceBuffer, ImmediateList, PinnedHostBuffer};
 
@@ -136,6 +135,17 @@ impl KvPlaneAddrs {
         .map(pinned_addr);
         Self { p, pt: 0 }.with_read_pt(h)
     }
+
+    #[inline]
+    pub(super) const fn to_paged_kv_bufs(self) -> xedeek_l0::PagedKvBufs {
+        xedeek_l0::PagedKvBufs {
+            k_pages: self.p[0],
+            k_scales: self.p[1],
+            v_pages: self.p[2],
+            v_scales: self.p[3],
+            page_table: self.pt,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -190,13 +200,11 @@ pub(super) struct DecodeCtx {
 
 #[inline]
 pub(super) fn kv_page_byte_strides(model: &LoadedModel) -> (usize, usize) {
-    let (nk, hd) = (
+    crate::kv::paged::kv_page_byte_strides(
+        model.kv_quant,
         model.config.num_key_value_heads as usize,
         model.config.head_dim as usize,
-    );
-    let dk = KvQ4G32Spec::data_bytes_per_head_token(model.kv_quant, hd);
-    let ds = KvQ4G32Spec::scale_halves_per_head_token(model.kv_quant, hd) * 2;
-    (nk * KV_PAGE_TOKENS * dk, nk * KV_PAGE_TOKENS * ds)
+    )
 }
 
 pub(super) fn copy_kv_h2d_pages(
@@ -336,28 +344,22 @@ pub(super) fn dispatch_usm_sparse_decode(
     let (t, list) = (ctx.target, model.runtime.compute()?);
     xedeek_l0::AttnKernels::new(&model.catalog).gqa_usm_sparse_decode_256_split(
         list,
-        t.q_rot + row_off,
-        t.gate.map(|a| a + row_off),
-        vram.p[0],
-        vram.p[1],
-        vram.p[2],
-        vram.p[3],
-        vram.pt,
-        ctx.vram_cap as i32,
-        host.p[0],
-        host.p[1],
-        host.p[2],
-        host.p[3],
-        host.pt,
-        d_idx,
-        d_cnt,
-        stride as i32,
+        &xedeek_l0::GqaUsmSparseDecode256Args {
+            q_rot: t.q_rot + row_off,
+            attn_gate: t.gate.map(|a| a + row_off),
+            kv_vram: vram.to_paged_kv_bufs(),
+            vram_cap_tokens: ctx.vram_cap as i32,
+            kv_host: host.to_paged_kv_bufs(),
+            row_slots: d_idx,
+            row_counts: d_cnt,
+            row_slot_stride: stride as i32,
+            attn_out: t.attn_out + row_off,
+            m: m_sparse as i32,
+            n_heads: t.n_heads,
+            n_kv_heads: t.n_kv,
+            gate_type: t.gate_type,
+        },
         model.ws.gqa_split_scratch.addr,
-        t.attn_out + row_off,
-        m_sparse as i32,
-        t.n_heads,
-        t.n_kv,
-        t.gate_type,
         None,
         &[],
     )?;

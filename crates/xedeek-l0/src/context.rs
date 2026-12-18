@@ -10,7 +10,7 @@ use crate::error::{ze_check, L0Error, L0Result};
 use crate::ffi::{
     ze_command_queue_group_properties_t, ze_context_desc_t, ze_context_handle_t,
     ze_device_handle_t, ze_device_memory_properties_t, ze_device_properties_t, ze_device_uuid_t,
-    ze_driver_handle_t, ZeLib, ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE,
+    ze_driver_handle_t, ze_result_t, ZeLib, ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE,
     ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY, ZE_DEVICE_TYPE_GPU, ZE_INIT_FLAG_GPU_ONLY,
     ZE_MAX_DEVICE_NAME, ZE_MAX_DEVICE_UUID_SIZE, ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES,
     ZE_STRUCTURE_TYPE_CONTEXT_DESC, ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES,
@@ -129,6 +129,22 @@ impl fmt::Debug for L0Context {
     }
 }
 
+fn ze_query_vec<T: Clone>(
+    api: &'static str,
+    init: T,
+    mut f: impl FnMut(*mut u32, *mut T) -> ze_result_t,
+) -> L0Result<Vec<T>> {
+    let mut count: u32 = 0;
+    ze_check(api, f(&raw mut count, ptr::null_mut()))?;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut items = vec![init; count as usize];
+    ze_check(api, f(&raw mut count, items.as_mut_ptr()))?;
+    items.truncate(count as usize);
+    Ok(items)
+}
+
 impl L0Context {
     /// Initialize Level Zero via `libze_loader.so.1` and open the first available GPU device.
     pub fn new() -> L0Result<Self> {
@@ -137,47 +153,29 @@ impl L0Context {
 
     /// Initialize Level Zero and open the GPU at `device_index`.
     pub fn with_device_index(device_index: usize) -> L0Result<Self> {
-        let lib = ZeLib::load_default()?;
-        Self::from_lib(lib, device_index)
+        Self::from_lib(ZeLib::load_default()?, device_index)
     }
 
     fn from_lib(lib: ZeLib, device_index: usize) -> L0Result<Self> {
         // SAFETY: `zeInit` initializes the Level Zero loader/drivers for GPU devices.
         ze_check("zeInit", unsafe { (lib.ze_init)(ZE_INIT_FLAG_GPU_ONLY) })?;
 
-        let mut driver_count: u32 = 0;
-        // SAFETY: Querying driver count with null output pointer per Level Zero spec.
-        let rc = unsafe { (lib.ze_driver_get)(&raw mut driver_count, ptr::null_mut()) };
-        ze_check("zeDriverGet(count)", rc)?;
-        if driver_count == 0 {
-            return Err(L0Error::NoGpuDevice);
-        }
-
-        let mut drivers = vec![ptr::null_mut(); driver_count as usize];
-        // SAFETY: `drivers` has capacity for `driver_count` handles.
-        let rc = unsafe { (lib.ze_driver_get)(&raw mut driver_count, drivers.as_mut_ptr()) };
-        ze_check("zeDriverGet", rc)?;
-
-        let mut gpu_devices: Vec<(ze_driver_handle_t, ze_device_handle_t, DeviceInfo)> = Vec::new();
-        for &driver in drivers.iter().take(driver_count as usize) {
-            let mut dev_count: u32 = 0;
-            // SAFETY: `driver` is a valid driver handle; querying device count with null output pointer.
-            let rc = unsafe { (lib.ze_device_get)(driver, &raw mut dev_count, ptr::null_mut()) };
-            ze_check("zeDeviceGet(count)", rc)?;
-            if dev_count == 0 {
-                continue;
-            }
-            let mut devs = vec![ptr::null_mut(); dev_count as usize];
-            // SAFETY: `driver` is valid and `devs` has capacity for `dev_count` handles.
-            let rc = unsafe { (lib.ze_device_get)(driver, &raw mut dev_count, devs.as_mut_ptr()) };
-            ze_check("zeDeviceGet", rc)?;
-
-            for &dev in devs.iter().take(dev_count as usize) {
+        let drivers = ze_query_vec("zeDriverGet", ptr::null_mut(), |c, p| {
+            // SAFETY: Querying driver count (null `p`) or filling `p` with capacity `*c`.
+            unsafe { (lib.ze_driver_get)(c, p) }
+        })?;
+        let mut gpu_devices = Vec::new();
+        for driver in drivers {
+            let devs = ze_query_vec("zeDeviceGet", ptr::null_mut(), |c, p| {
+                // SAFETY: `driver` is valid; querying count (null `p`) or filling `p` with capacity `*c`.
+                unsafe { (lib.ze_device_get)(driver, c, p) }
+            })?;
+            for dev in devs {
                 let props = query_device_properties(&lib, dev)?;
                 if props.device_type == ZE_DEVICE_TYPE_GPU {
-                    let total_vram_bytes =
+                    let vram =
                         query_total_vram_bytes(&lib, dev).unwrap_or(props.max_mem_alloc_size);
-                    gpu_devices.push((driver, dev, parse_device_info(&props, total_vram_bytes)));
+                    gpu_devices.push((driver, dev, parse_device_info(&props, vram)));
                 }
             }
         }
@@ -186,9 +184,7 @@ impl L0Context {
             .into_iter()
             .nth(device_index)
             .ok_or(L0Error::NoGpuDevice)?;
-
         let ordinals = discover_queue_ordinals(&lib, device)?;
-
         let desc = ze_context_desc_t {
             stype: ZE_STRUCTURE_TYPE_CONTEXT_DESC,
             p_next: ptr::null(),
@@ -265,35 +261,22 @@ fn query_device_properties(
 }
 
 fn query_total_vram_bytes(lib: &ZeLib, device: ze_device_handle_t) -> L0Result<u64> {
-    let mut count: u32 = 0;
-    // SAFETY: `device` is a valid device handle; querying memory bank count with null output pointer.
-    let rc =
-        unsafe { (lib.ze_device_get_memory_properties)(device, &raw mut count, ptr::null_mut()) };
-    ze_check("zeDeviceGetMemoryProperties(count)", rc)?;
-    if count == 0 {
-        return Ok(0);
-    }
-    let mut mems = vec![
-        ze_device_memory_properties_t {
-            stype: ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES,
-            p_next: ptr::null_mut(),
-            flags: 0,
-            max_clock_rate: 0,
-            max_bus_width: 0,
-            total_size: 0,
-            name: [0; ZE_MAX_DEVICE_NAME],
-        };
-        count as usize
-    ];
-    // SAFETY: `device` is valid and `mems` has capacity for `count` descriptors.
-    let rc =
-        unsafe { (lib.ze_device_get_memory_properties)(device, &raw mut count, mems.as_mut_ptr()) };
-    ze_check("zeDeviceGetMemoryProperties", rc)?;
-    let total = mems
+    let init = ze_device_memory_properties_t {
+        stype: ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES,
+        p_next: ptr::null_mut(),
+        flags: 0,
+        max_clock_rate: 0,
+        max_bus_width: 0,
+        total_size: 0,
+        name: [0; ZE_MAX_DEVICE_NAME],
+    };
+    let mems = ze_query_vec("zeDeviceGetMemoryProperties", init, |c, p| {
+        // SAFETY: `device` is valid; querying memory bank count (null `p`) or filling `p` with capacity `*c`.
+        unsafe { (lib.ze_device_get_memory_properties)(device, c, p) }
+    })?;
+    Ok(mems
         .iter()
-        .take(count as usize)
-        .fold(0u64, |acc, m| acc.saturating_add(m.total_size));
-    Ok(total)
+        .fold(0u64, |acc, m| acc.saturating_add(m.total_size)))
 }
 
 fn parse_device_info(props: &ze_device_properties_t, total_vram_bytes: u64) -> DeviceInfo {
@@ -306,7 +289,6 @@ fn parse_device_info(props: &ze_device_properties_t, total_vram_bytes: u64) -> D
         .num_slices
         .saturating_mul(props.num_subslices_per_slice)
         .saturating_mul(props.num_eus_per_subslice);
-
     DeviceInfo {
         name,
         vendor_id: props.vendor_id,
@@ -326,73 +308,48 @@ fn parse_device_info(props: &ze_device_properties_t, total_vram_bytes: u64) -> D
 
 /// Select Compute and dedicated BCS Copy ordinals from Level Zero queue group properties.
 pub(crate) fn select_ordinals(groups: &[(u32, u32)]) -> L0Result<QueueOrdinals> {
-    let mut compute: Option<(u32, u32)> = None;
-    let mut dedicated_copy: Option<(u32, u32)> = None;
-
+    let (mut compute, mut dedicated_copy) = (None, None);
     for (ordinal, &(flags, num_queues)) in groups.iter().enumerate() {
         let ord = ordinal as u32;
         let is_compute = (flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE) != 0;
         let is_copy = (flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY) != 0;
-
-        if is_compute && compute.is_none() {
-            compute = Some((ord, num_queues));
+        if is_compute {
+            compute.get_or_insert((ord, num_queues));
         }
-        if is_copy && !is_compute && dedicated_copy.is_none() {
-            dedicated_copy = Some((ord, num_queues));
+        if is_copy && !is_compute {
+            dedicated_copy.get_or_insert((ord, num_queues));
         }
     }
-
-    let (compute_ord, compute_num_queues) = compute.ok_or(L0Error::NoComputeQueueGroup)?;
-    let (copy_ord, copy_num_queues, has_dedicated_bcs) = match dedicated_copy {
+    let (compute, compute_num_queues) = compute.ok_or(L0Error::NoComputeQueueGroup)?;
+    let (copy, copy_num_queues, has_dedicated_bcs) = match dedicated_copy {
         Some((ord, n)) => (ord, n, true),
-        None => (compute_ord, compute_num_queues, false),
+        None => (compute, compute_num_queues, false),
     };
-
     Ok(QueueOrdinals {
-        compute: compute_ord,
+        compute,
         compute_num_queues,
-        copy: copy_ord,
+        copy,
         copy_num_queues,
         has_dedicated_bcs,
     })
 }
 
 fn discover_queue_ordinals(lib: &ZeLib, device: ze_device_handle_t) -> L0Result<QueueOrdinals> {
-    let mut count: u32 = 0;
-    // SAFETY: `device` is a valid device handle; querying queue group count with null output pointer.
-    let rc = unsafe {
-        (lib.ze_device_get_command_queue_group_properties)(device, &raw mut count, ptr::null_mut())
+    let init = ze_command_queue_group_properties_t {
+        stype: ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES,
+        p_next: ptr::null_mut(),
+        flags: 0,
+        max_memory_fill_pattern_size: 0,
+        num_queues: 0,
     };
-    ze_check("zeDeviceGetCommandQueueGroupProperties(count)", rc)?;
-    if count == 0 {
+    let props = ze_query_vec("zeDeviceGetCommandQueueGroupProperties", init, |c, p| {
+        // SAFETY: `device` is valid; querying queue group count (null `p`) or filling `p` with capacity `*c`.
+        unsafe { (lib.ze_device_get_command_queue_group_properties)(device, c, p) }
+    })?;
+    if props.is_empty() {
         return Err(L0Error::NoComputeQueueGroup);
     }
-
-    let mut props = vec![
-        ze_command_queue_group_properties_t {
-            stype: ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES,
-            p_next: ptr::null_mut(),
-            flags: 0,
-            max_memory_fill_pattern_size: 0,
-            num_queues: 0,
-        };
-        count as usize
-    ];
-    // SAFETY: `device` is valid and `props` has capacity for `count` descriptors.
-    let rc = unsafe {
-        (lib.ze_device_get_command_queue_group_properties)(
-            device,
-            &raw mut count,
-            props.as_mut_ptr(),
-        )
-    };
-    ze_check("zeDeviceGetCommandQueueGroupProperties", rc)?;
-
-    let summary: Vec<(u32, u32)> = props
-        .iter()
-        .take(count as usize)
-        .map(|p| (p.flags, p.num_queues))
-        .collect();
+    let summary: Vec<(u32, u32)> = props.iter().map(|p| (p.flags, p.num_queues)).collect();
     select_ordinals(&summary)
 }
 

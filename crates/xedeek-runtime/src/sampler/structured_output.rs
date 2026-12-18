@@ -24,9 +24,7 @@ pub enum ResponseFormatMode {
     JsonSchema(Value),
 }
 
-/// Maximum token byte length accepted by [`TokTrie`] (`PARENT_BITS = 10` => `<= 1024`).
 const MAX_TRIE_TOKEN_LEN: usize = 1024;
-/// Synthetic special-token bytes marking EOS inside [`TokTrie`] so EOS never matches JSON content.
 const EOS_SPECIAL_BYTES: &[u8] = b"\xFF<|eos|>";
 
 /// Errors returned while validating a JSON Schema or initializing constrained-decoding state.
@@ -62,10 +60,6 @@ fn build_json_schema_init(schema: &Value) -> Result<GrammarInit, StructuredOutpu
 
 /// Validates a JSON Schema upfront without requiring a loaded tokenizer.
 ///
-/// Compiles the schema through `llguidance` using the exact same options and limits applied during
-/// token sampling so any unsupported, unsatisfiable, or broken-`$ref` schema is rejected at the
-/// HTTP/API boundary.
-///
 /// # Errors
 ///
 /// Returns [`StructuredOutputError::InvalidSchema`] if `schema` is not a JSON object or cannot be
@@ -80,9 +74,6 @@ pub fn validate_json_schema(schema: &Value) -> Result<(), StructuredOutputError>
 
 /// Reusable per-model [`llguidance::ParserFactory`] holding the precomputed [`TokTrie`] over a
 /// model's vocabulary.
-///
-/// Building a [`StructuredOutputFactory`] once at model load amortizes trie construction across all
-/// subsequent `json_object` and `json_schema` requests.
 pub struct StructuredOutputFactory {
     factory: ParserFactory,
     vocab_len: usize,
@@ -101,7 +92,7 @@ impl fmt::Debug for StructuredOutputFactory {
 
 impl StructuredOutputFactory {
     /// Builds a reusable [`StructuredOutputFactory`] from per-token decoded vocabulary byte pieces
-    /// (`vocab_pieces[token_id]`) and an optional EOS token ID.
+    /// and an optional EOS token ID.
     ///
     /// # Errors
     ///
@@ -159,8 +150,7 @@ impl StructuredOutputFactory {
     ///
     /// # Errors
     ///
-    /// Returns [`StructuredOutputError`] if a `JsonSchema` is invalid or parser initialization
-    /// fails.
+    /// Returns [`StructuredOutputError`] if a `JsonSchema` is invalid or parser initialization fails.
     pub fn create_mask(
         &self,
         mode: &ResponseFormatMode,
@@ -185,8 +175,7 @@ impl StructuredOutputFactory {
     ///
     /// # Errors
     ///
-    /// Returns [`StructuredOutputError::InvalidSchema`] if `schema` is invalid or cannot be
-    /// compiled.
+    /// Returns [`StructuredOutputError::InvalidSchema`] if `schema` is invalid or cannot be compiled.
     pub fn json_schema_mask(
         &self,
         schema: &Value,
@@ -196,12 +185,22 @@ impl StructuredOutputFactory {
             .factory
             .create_parser_from_init_default(init)
             .map_err(|err| StructuredOutputError::InvalidSchema(err.to_string()))?;
-        StructuredOutputMask::from_matcher(
-            Matcher::new(Ok(parser)),
-            self.vocab_len,
-            self.real_eos,
-            self.tok_eos,
-        )
+        let mut matcher = Matcher::new(Ok(parser));
+        if let Some(err) = matcher.get_error() {
+            return Err(StructuredOutputError::InitFailed(err));
+        }
+        let next_mask = matcher
+            .compute_mask_or_eos()
+            .map_err(|err| StructuredOutputError::InitFailed(err.to_string()))?;
+        let complete = StructuredOutputMask::compute_complete(&matcher, &next_mask, self.tok_eos);
+        Ok(StructuredOutputMask {
+            matcher,
+            next_mask,
+            vocab_len: self.vocab_len,
+            real_eos: self.real_eos,
+            tok_eos: self.tok_eos,
+            complete,
+        })
     }
 }
 
@@ -227,29 +226,6 @@ impl fmt::Debug for StructuredOutputMask {
 }
 
 impl StructuredOutputMask {
-    fn from_matcher(
-        mut matcher: Matcher,
-        vocab_len: usize,
-        real_eos: Option<u32>,
-        tok_eos: u32,
-    ) -> Result<Self, StructuredOutputError> {
-        if let Some(err) = matcher.get_error() {
-            return Err(StructuredOutputError::InitFailed(err));
-        }
-        let next_mask = matcher
-            .compute_mask_or_eos()
-            .map_err(|err| StructuredOutputError::InitFailed(err.to_string()))?;
-        let complete = Self::compute_complete(&matcher, &next_mask, tok_eos);
-        Ok(Self {
-            matcher,
-            next_mask,
-            vocab_len,
-            real_eos,
-            tok_eos,
-            complete,
-        })
-    }
-
     fn compute_complete(matcher: &Matcher, mask: &SimpleVob, tok_eos: u32) -> bool {
         matcher.is_stopped() || (mask.is_allowed(tok_eos) && mask.num_set() == 1)
     }
@@ -296,8 +272,7 @@ impl StructuredOutputMask {
         StructuredOutputFactory::new(vocab_pieces, eos_id)?.json_schema_mask(schema)
     }
 
-    /// Returns `true` once the constrained output has reached a terminal state where only EOS is
-    /// valid (or EOS has already been consumed).
+    /// Returns `true` once only EOS is valid (or EOS has already been consumed).
     #[must_use]
     pub const fn is_complete(&self) -> bool {
         self.complete
@@ -312,10 +287,7 @@ impl StructuredOutputMask {
         }
     }
 
-    /// Advances the grammar state after sampling `token_id`.
-    ///
-    /// Returns `true` if `token_id` was accepted by the grammar (including `eos_id` in an
-    /// accepting/terminal state).
+    /// Advances the grammar state after sampling `token_id`, returning `true` if accepted.
     pub fn advance_token(&mut self, token_id: u32) -> bool {
         if (token_id as usize) >= self.vocab_len || !self.next_mask.is_allowed(token_id) {
             return false;

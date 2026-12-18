@@ -1,20 +1,7 @@
-//! Unified `MXFP4_G32` (`4.25 bpp`) tiled layout for Intel Arc ESIMD and XMX DPAS.
-//!
-//! Matches OCP Microscaling FP4 / OpenAI `gpt-oss` checkpoints (`E2M1` 4-bit weights +
-//! raw `UE8M0` per-group-32 power-of-two exponent scales):
-//!
-//! $$W_{n,k} = \text{E2M1}(\text{nibble}_{n,k}) \times 2^{\text{scale}_{n,\lfloor k/32 \rfloor} - 127}$$
-//!
-//! - 8 consecutive `K` nibbles (`4` bytes) are packed little-endian into one `u32`
-//!   (nibble `j` at bits `4*j..=4*j+3`; low nibble = even `k`, high nibble = odd `k`).
-//! - Physical `qweight` layout: `[n_tile][k_blk64][k_sub (0..7)][n_in (0..15)]` of `u32`
-//!   (`512 B` per `(n_tile, k_blk64)` = two 256-byte LSC block loads).
-//! - Physical `scales` layout: `[n_tile][k_blk64][g (0..1)][n_in (0..15)]` of raw `UE8M0` `u8`
-//!   (`32 B` per `(n_tile, k_blk64)` = one 32-byte LSC block load).
+//! Unified `MXFP4_G32` (`4.25 bpp`, E2M1 + UE8M0 group-32) tiled layout for ESIMD and XMX DPAS.
 
 use crate::quant::{
-    check_len_eq, dequantize_unpack_fp4, impl_fp4_spec, ref_gemm_f16_x_f32_w, tile_fp4_row,
-    validate_tiled_shape,
+    check_len_eq, dequantize_unpack_fp4, impl_fp4_spec, tile_fp4_row, validate_tiled_shape,
 };
 use crate::CoreError;
 
@@ -35,10 +22,6 @@ impl Mxfp4G32Spec {
 impl_fp4_spec!(Mxfp4G32Spec);
 
 /// Validates that `n > 0`, `k > 0`, `n % 16 == 0`, and `k % 64 == 0`.
-///
-/// # Errors
-///
-/// Returns [`CoreError::InvalidShape`] if any condition fails.
 pub fn validate_mxfp4_shape(n: usize, k: usize) -> Result<(), CoreError> {
     validate_tiled_shape(
         n,
@@ -49,9 +32,14 @@ pub fn validate_mxfp4_shape(n: usize, k: usize) -> Result<(), CoreError> {
     )
 }
 
-/// Decodes a single OCP `UE8M0` scale byte to exact `f32` (`2^(e - 127)`).
-///
-/// Maps `0xFF` (NaN in OCP MX) to `0.0` and `0x00` to `2^-127` (`0x0040_0000`).
+/// Exact 256-entry OCP MX UE8M0 exponent-only scale LUT (`bits 0..=254 -> 2^(bits-127)`, `255 -> 0.0`).
+#[must_use]
+pub fn ue8m0_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| core::array::from_fn(|bits| decode_ue8m0_to_f32(bits as u8)))
+}
+
+/// Decodes a single OCP `UE8M0` scale byte to exact `f32` (`2^(e - 127)`, `0xFF -> 0.0`).
 #[must_use]
 #[inline]
 pub const fn decode_ue8m0_to_f32(e: u8) -> f32 {
@@ -91,12 +79,7 @@ fn pack_mxfp4_rows(
     Ok((qw, sc))
 }
 
-/// Losslessly tiles a single HuggingFace `MXFP4_G32` matrix (`blocks [n, k/32, 16]` +
-/// `scales [n, k/32]`) into canonical [`Mxfp4G32Spec`] `(qweight, scales)` buffers.
-///
-/// # Errors
-///
-/// Returns [`CoreError::InvalidShape`] or [`CoreError::BufferLengthMismatch`] on invalid inputs.
+/// Losslessly tiles a HuggingFace `MXFP4_G32` matrix into canonical `(qweight, scales)` buffers.
 pub fn pack_mxfp4_from_hf_blocks(
     hf_blocks: &[u8],
     hf_scales: &[u8],
@@ -113,14 +96,7 @@ pub fn pack_mxfp4_from_hf_blocks(
     )
 }
 
-/// Losslessly tiles a row-interleaved HuggingFace `GptOss` `gate_up_proj` matrix
-/// (`[2 * inter, k/32, 16]` where even rows are `gate` and odd rows are `up`) into
-/// tile-interleaved [`Mxfp4G32Spec`] `(qweight, scales)` where tile `2 * nt` holds
-/// 16 `gate` rows and tile `2 * nt + 1` holds the corresponding 16 `up` rows.
-///
-/// # Errors
-///
-/// Returns [`CoreError::InvalidShape`] or [`CoreError::BufferLengthMismatch`] on invalid inputs.
+/// Losslessly tiles a row-interleaved HuggingFace `GptOss` `gate_up_proj` matrix into tile-interleaved `(qweight, scales)`.
 pub fn pack_mxfp4_gate_up_from_hf_blocks(
     hf_blocks: &[u8],
     hf_scales: &[u8],
@@ -144,10 +120,6 @@ pub fn pack_mxfp4_gate_up_from_hf_blocks(
 }
 
 /// Unpacks tiled `MXFP4_G32` buffers back into dense row-major FP32 `W[n, k]`.
-///
-/// # Errors
-///
-/// Returns [`CoreError::InvalidShape`] or [`CoreError::BufferLengthMismatch`] on invalid inputs.
 pub fn dequantize_unpack_mxfp4_g32(
     qweight: &[u32],
     scales: &[u8],
@@ -163,25 +135,6 @@ pub fn dequantize_unpack_mxfp4_g32(
         decode_ue8m0_to_f32,
         |e2m1, s| e2m1 * s,
     )
-}
-
-/// Reference FP64-accumulated GEMM: `Y[m, n] = X_f16[m, k] * W_mxfp4[n, k]^T`.
-///
-/// # Errors
-///
-/// Returns [`CoreError::InvalidShape`] or [`CoreError::BufferLengthMismatch`] on invalid inputs.
-pub fn ref_gemm_mxfp4_g32(
-    x_f16: &[u16],
-    qweight: &[u32],
-    scales: &[u8],
-    m: usize,
-    n: usize,
-    k: usize,
-) -> Result<Vec<f32>, CoreError> {
-    validate_mxfp4_shape(n, k)?;
-    check_len_eq("x_f16", x_f16.len(), m * k)?;
-    let w = dequantize_unpack_mxfp4_g32(qweight, scales, n, k)?;
-    Ok(ref_gemm_f16_x_f32_w(x_f16, &w, m, n, k))
 }
 
 #[cfg(test)]

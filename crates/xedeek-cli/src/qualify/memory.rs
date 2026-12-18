@@ -1,14 +1,12 @@
-//! Linux DRM VRAM/GTT + `VmRSS` memory sampler for `xedeek qualify`.
-//!
-//! Reuses [`xedeek_runtime::telemetry::probe_drm_fdinfo`] and [`xedeek_runtime::telemetry::parse_drm_fdinfo_size`]
-//! instead of re-implementing `/proc/<pid>/fdinfo` parsing.
+//! Linux DRM VRAM/GTT + `VmRSS` memory sampler shared by `xedeek qualify`, `xedeek bench`,
+//! and `xedeek bench serve`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use xedeek_runtime::telemetry::{parse_drm_fdinfo_size, probe_drm_fdinfo, round_metric};
@@ -49,6 +47,25 @@ pub struct MemorySummary {
     pub cap_exceeded: bool,
 }
 
+/// Peak Linux DRM VRAM / GTT and host `VmRSS` memory metrics captured during a benchmark.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PeakMemoryMetrics {
+    /// Peak resident GPU VRAM (`drm-resident-vram0`) in GiB.
+    pub peak_drm_vram_gib: f64,
+    /// Peak resident GPU GTT (`drm-resident-gtt`) in GiB.
+    pub peak_drm_gtt_gib: f64,
+    /// Peak total resident DRM memory (`vram + gtt + system`) in GiB.
+    pub peak_drm_total_gib: f64,
+    /// Peak host process `VmRSS` in GiB.
+    pub peak_rss_gib: f64,
+    /// Peak combined DRM + RSS memory in GiB.
+    pub peak_total_gib: f64,
+    /// Number of samples collected.
+    pub samples: usize,
+    /// Source of memory telemetry (`"proc_self"`, `"proc_pid"`, or `"api_metrics"`).
+    pub source: String,
+}
+
 /// Policy controlling whether DRM/RSS monitoring and cap checks run during qualification.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MemoryGatePolicy {
@@ -79,9 +96,13 @@ pub fn sample_proc_memory(pid: u32, proc_root: &Path) -> ProcMemorySample {
     let drm_resident_bytes = drm_vram_resident_bytes
         .saturating_add(drm_gtt_resident_bytes)
         .saturating_add(drm_system_resident_bytes);
-
-    let rss_bytes = read_proc_vm_rss(&proc_dir.join("status")).unwrap_or(0);
-    let total_bytes = drm_resident_bytes.saturating_add(rss_bytes);
+    let rss_bytes = fs::read_to_string(proc_dir.join("status"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("VmRSS:").and_then(parse_drm_fdinfo_size))
+        })
+        .unwrap_or(0);
 
     ProcMemorySample {
         drm_resident_bytes,
@@ -89,134 +110,85 @@ pub fn sample_proc_memory(pid: u32, proc_root: &Path) -> ProcMemorySample {
         drm_gtt_resident_bytes,
         drm_system_resident_bytes,
         rss_bytes,
-        total_bytes,
+        total_bytes: drm_resident_bytes.saturating_add(rss_bytes),
     }
 }
 
-fn read_proc_vm_rss(status_path: &Path) -> Option<u64> {
-    fs::read_to_string(status_path)
-        .ok()?
-        .lines()
-        .find_map(|line| line.strip_prefix("VmRSS:").and_then(parse_drm_fdinfo_size))
-}
-
-/// Pure, deterministic peak memory tracker without timers or threads.
-#[derive(Debug, Clone)]
-pub struct MemoryTracker {
-    pid: u32,
+/// Pure, deterministic peak DRM/RSS memory tracker shared by `qualify` and `bench`.
+#[derive(Debug, Clone, Default)]
+pub struct ProcMemoryTracker {
     cap_bytes: Option<u64>,
-    peak_drm_bytes: u64,
+    peak_vram_bytes: u64,
+    peak_gtt_bytes: u64,
+    peak_drm_total_bytes: u64,
     peak_rss_bytes: u64,
     peak_total_bytes: u64,
-    samples_taken: usize,
+    samples: usize,
     cap_exceeded: bool,
 }
 
-impl MemoryTracker {
-    /// Creates a new tracker for `pid` with an optional total memory cap in GiB.
+impl ProcMemoryTracker {
+    /// Creates a new tracker with an optional total memory cap in GiB.
     #[must_use]
-    pub fn new(pid: u32, cap_gib: Option<f64>) -> Self {
-        let cap_bytes = cap_gib.map(|g| (g.max(0.0) * GIB_F64) as u64);
+    pub fn new(cap_gib: Option<f64>) -> Self {
         Self {
-            pid,
-            cap_bytes,
-            peak_drm_bytes: 0,
-            peak_rss_bytes: 0,
-            peak_total_bytes: 0,
-            samples_taken: 0,
-            cap_exceeded: false,
+            cap_bytes: cap_gib.map(|g| (g.max(0.0) * GIB_F64) as u64),
+            ..Self::default()
         }
     }
 
-    /// Records a single memory sample and updates peak & cap-exceeded state.
+    /// Incorporates a single [`ProcMemorySample`] into the peak watermarks and cap check.
     pub fn record(&mut self, snap: ProcMemorySample) {
-        self.samples_taken += 1;
-        self.peak_drm_bytes = self.peak_drm_bytes.max(snap.drm_resident_bytes);
+        self.samples += 1;
+        self.peak_vram_bytes = self.peak_vram_bytes.max(snap.drm_vram_resident_bytes);
+        self.peak_gtt_bytes = self.peak_gtt_bytes.max(snap.drm_gtt_resident_bytes);
+        self.peak_drm_total_bytes = self.peak_drm_total_bytes.max(snap.drm_resident_bytes);
         self.peak_rss_bytes = self.peak_rss_bytes.max(snap.rss_bytes);
         self.peak_total_bytes = self.peak_total_bytes.max(snap.total_bytes);
-        if let Some(cap) = self.cap_bytes {
-            if snap.total_bytes > cap {
-                self.cap_exceeded = true;
-            }
+        if self.cap_bytes.is_some_and(|cap| snap.total_bytes > cap) {
+            self.cap_exceeded = true;
         }
     }
 
-    /// Consumes recorded peak counters into a serializable [`MemorySummary`].
+    /// Projects recorded peaks into a [`MemorySummary`] for `xedeek qualify`.
     #[must_use]
-    pub fn summary(&self) -> MemorySummary {
+    pub fn qualify_summary(&self, pid: u32) -> MemorySummary {
         MemorySummary {
-            pid: self.pid,
-            samples: self.samples_taken,
-            peak_drm_vram_gib: round_metric(self.peak_drm_bytes as f64 / GIB_F64, 4),
+            pid,
+            samples: self.samples,
+            peak_drm_vram_gib: round_metric(self.peak_drm_total_bytes as f64 / GIB_F64, 4),
             peak_rss_gib: round_metric(self.peak_rss_bytes as f64 / GIB_F64, 4),
             peak_total_gib: round_metric(self.peak_total_bytes as f64 / GIB_F64, 4),
             cap_exceeded: self.cap_exceeded,
         }
     }
+
+    /// Projects recorded peaks into a [`PeakMemoryMetrics`] for `xedeek bench`.
+    #[must_use]
+    pub fn bench_metrics(&self, source: impl Into<String>) -> PeakMemoryMetrics {
+        PeakMemoryMetrics {
+            peak_drm_vram_gib: round_metric(self.peak_vram_bytes as f64 / GIB_F64, 4),
+            peak_drm_gtt_gib: round_metric(self.peak_gtt_bytes as f64 / GIB_F64, 4),
+            peak_drm_total_gib: round_metric(self.peak_drm_total_bytes as f64 / GIB_F64, 4),
+            peak_rss_gib: round_metric(self.peak_rss_bytes as f64 / GIB_F64, 4),
+            peak_total_gib: round_metric(self.peak_total_bytes as f64 / GIB_F64, 4),
+            samples: self.samples,
+            source: source.into(),
+        }
+    }
 }
 
-/// Pluggable sampling probe used by [`MemoryMonitor`] for deterministic tests.
+/// Pluggable sampling probe used by [`ProcMemoryMonitor`] for deterministic tests.
 pub type MemoryProbeFn = Arc<dyn Fn() -> ProcMemorySample + Send + Sync>;
 
-/// Generic background Tokio poller shared by `qualify` and `bench` memory monitors.
-pub(crate) struct PeriodicMemoryPoller<T> {
+/// Background Tokio task polling DRM VRAM/GTT + `VmRSS` while `qualify` or `bench` executes.
+pub struct ProcMemoryMonitor {
     stop_tx: Option<oneshot::Sender<()>>,
-    task: JoinHandle<T>,
+    task: JoinHandle<ProcMemoryTracker>,
 }
 
-impl<T: Send + 'static> PeriodicMemoryPoller<T> {
-    pub(crate) fn spawn<S>(
-        interval: Duration,
-        probe: MemoryProbeFn,
-        mut state: S,
-        record: fn(&mut S, ProcMemorySample),
-        finish: fn(&S) -> T,
-    ) -> Self
-    where
-        S: Send + 'static,
-    {
-        let effective_interval = interval.max(Duration::from_millis(50));
-        let (stop_tx, mut stop_rx) = oneshot::channel();
-        // Take an immediate synchronous sample before work begins so even instant runs record >= 1.
-        record(&mut state, probe());
-
-        let task = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(effective_interval);
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = &mut stop_rx => {
-                        record(&mut state, probe());
-                        break;
-                    }
-                    _ = ticker.tick() => {
-                        record(&mut state, probe());
-                    }
-                }
-            }
-            finish(&state)
-        });
-
-        Self {
-            stop_tx: Some(stop_tx),
-            task,
-        }
-    }
-
-    pub(crate) async fn stop_or_else(mut self, fallback: impl FnOnce() -> T) -> T {
-        if let Some(tx) = self.stop_tx.take() {
-            let _ = tx.send(());
-        }
-        self.task.await.unwrap_or_else(|_| fallback())
-    }
-}
-
-/// Background Tokio task that samples process DRM/RSS memory while qualification gates execute.
-pub struct MemoryMonitor(PeriodicMemoryPoller<MemorySummary>);
-
-impl MemoryMonitor {
-    /// Starts periodic memory sampling for `pid` under `proc_root`.
+impl ProcMemoryMonitor {
+    /// Starts periodic `/proc/<pid>` sampling using [`sample_proc_memory`].
     #[must_use]
     pub fn spawn_proc(
         pid: u32,
@@ -225,31 +197,52 @@ impl MemoryMonitor {
         proc_root: PathBuf,
     ) -> Self {
         let probe: MemoryProbeFn = Arc::new(move || sample_proc_memory(pid, &proc_root));
-        Self::spawn_with_probe(pid, cap_gib, interval, probe)
+        Self::spawn_with_probe(cap_gib, interval, probe)
     }
 
-    /// Starts periodic memory sampling using a custom `probe` closure (for deterministic tests).
+    /// Starts periodic sampling with an injected probe closure (for deterministic tests).
     #[must_use]
     pub fn spawn_with_probe(
-        pid: u32,
         cap_gib: Option<f64>,
         interval: Duration,
         probe: MemoryProbeFn,
     ) -> Self {
-        Self(PeriodicMemoryPoller::spawn(
-            interval,
-            probe,
-            MemoryTracker::new(pid, cap_gib),
-            MemoryTracker::record,
-            MemoryTracker::summary,
-        ))
+        let effective_interval = interval.max(Duration::from_millis(50));
+        let (stop_tx, mut stop_rx) = oneshot::channel();
+        let mut tracker = ProcMemoryTracker::new(cap_gib);
+        // Immediate synchronous sample before work begins so even instant runs record >= 1.
+        tracker.record(probe());
+
+        let task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(effective_interval);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => {
+                        tracker.record(probe());
+                        break;
+                    }
+                    _ = ticker.tick() => {
+                        tracker.record(probe());
+                    }
+                }
+            }
+            tracker
+        });
+
+        Self {
+            stop_tx: Some(stop_tx),
+            task,
+        }
     }
 
-    /// Signals the monitor to stop, takes one final sample, and returns the peak [`MemorySummary`].
-    pub async fn stop_and_summary(self) -> MemorySummary {
-        self.0
-            .stop_or_else(|| MemoryTracker::new(0, None).summary())
-            .await
+    /// Signals the monitor to stop, takes one final sample, and returns the accumulated tracker.
+    pub async fn stop(mut self) -> ProcMemoryTracker {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        self.task.await.unwrap_or_default()
     }
 }
 
@@ -266,7 +259,6 @@ mod tests {
         let fdinfo = pid_dir.join("fdinfo");
         fs::create_dir_all(&fdinfo).expect("create fdinfo dir");
 
-        // Client 7 appears on two fds (must be deduplicated, not doubled).
         fs::write(
             fdinfo.join("3"),
             "drm-client-id:\t7\ndrm-resident-vram0:\t1048576 KiB\n",
@@ -277,7 +269,6 @@ mod tests {
             "drm-client-id:\t7\ndrm-resident-vram0:\t1048576 KiB\n",
         )
         .expect("write fd 4");
-        // Client 9 contributes distinct VRAM + GTT residency.
         fs::write(
             fdinfo.join("5"),
             "drm-client-id:\t9\ndrm-resident-vram0:\t524288 KiB\ndrm-resident-gtt:\t131072 KiB\n",
@@ -301,30 +292,47 @@ mod tests {
     }
 
     #[test]
-    fn memory_tracker_enforces_cap_and_rounds_gib() {
+    fn proc_memory_tracker_enforces_cap_and_records_vram_gtt_rss() {
         let gib = 1024 * 1024 * 1024u64;
-        let mut under = MemoryTracker::new(100, Some(4.0));
+        let mut under = ProcMemoryTracker::new(Some(16.0));
         under.record(ProcMemorySample {
-            drm_resident_bytes: 2 * gib,
-            rss_bytes: gib,
-            total_bytes: 3 * gib,
-            ..ProcMemorySample::default()
+            drm_resident_bytes: 10 * gib,
+            drm_vram_resident_bytes: 9 * gib,
+            drm_gtt_resident_bytes: gib,
+            drm_system_resident_bytes: 0,
+            rss_bytes: 2 * gib,
+            total_bytes: 12 * gib,
         });
-        let s_under = under.summary();
-        assert_eq!(s_under.samples, 1);
-        assert!(!s_under.cap_exceeded);
-        assert!((s_under.peak_drm_vram_gib - 2.0).abs() < 1e-6);
-        assert!((s_under.peak_rss_gib - 1.0).abs() < 1e-6);
-        assert!((s_under.peak_total_gib - 3.0).abs() < 1e-6);
+        under.record(ProcMemorySample {
+            drm_resident_bytes: 11 * gib,
+            drm_vram_resident_bytes: 8 * gib,
+            drm_gtt_resident_bytes: 3 * gib,
+            drm_system_resident_bytes: 0,
+            rss_bytes: 4 * gib,
+            total_bytes: 15 * gib,
+        });
 
-        let mut over = MemoryTracker::new(100, Some(2.5));
+        let q = under.qualify_summary(100);
+        assert_eq!(q.samples, 2);
+        assert!(!q.cap_exceeded);
+        assert!((q.peak_drm_vram_gib - 11.0).abs() < 1e-6);
+        assert!((q.peak_rss_gib - 4.0).abs() < 1e-6);
+        assert!((q.peak_total_gib - 15.0).abs() < 1e-6);
+
+        let b = under.bench_metrics("proc_pid");
+        assert_eq!(b.samples, 2);
+        assert_eq!(b.source, "proc_pid");
+        assert!((b.peak_drm_vram_gib - 9.0).abs() < 1e-6);
+        assert!((b.peak_drm_gtt_gib - 3.0).abs() < 1e-6);
+        assert!((b.peak_drm_total_gib - 11.0).abs() < 1e-6);
+
+        let mut over = ProcMemoryTracker::new(Some(2.5));
         over.record(ProcMemorySample {
             drm_resident_bytes: 2 * gib,
             rss_bytes: gib,
             total_bytes: 3 * gib,
             ..ProcMemorySample::default()
         });
-        let s_over = over.summary();
-        assert!(s_over.cap_exceeded);
+        assert!(over.qualify_summary(100).cap_exceeded);
     }
 }

@@ -156,18 +156,7 @@ impl<Ctrl: Send + 'static> ServingActor<Ctrl> {
         info: ModelRuntimeInfo,
         load_ms: f64,
     ) -> Result<Self, EngineError> {
-        let (tx, rx) = std_mpsc::channel();
-        let worker = std::thread::Builder::new()
-            .name("xedeek-gpu".into())
-            .spawn(move || run_serving_loop(state, &rx))
-            .map_err(|e| EngineError::Runtime(format!("failed to spawn xedeek-gpu thread: {e}")))?;
-        Ok(Self {
-            tx: Mutex::new(Some(tx)),
-            worker: Some(worker),
-            in_flight: Arc::new(AtomicUsize::new(0)),
-            info,
-            load_ms,
-        })
+        Self::spawn_with_init(move || Ok((state, info, load_ms)))
     }
 
     /// Spawns `xedeek-gpu`, initializes backend state ON that thread (binding Level Zero TLS/handles
@@ -529,19 +518,9 @@ fn run_serving_loop<B: ServingActorBackend>(mut st: B, rx: &std_mpsc::Receiver<A
             match res {
                 Ok(B1SpecOutcome::Finished(metrics)) => finish_pending(item, Ok(*metrics)),
                 Ok(B1SpecOutcome::Yielded(cont)) => {
-                    if shutdown {
-                        let _ = st.reset_slot(0);
-                        finish_pending(
-                            item,
-                            Ok(GenMetrics {
-                                generated: cont.generated,
-                                cancelled: true,
-                                ..Default::default()
-                            }),
-                        );
+                    if finish_yielded_or_adopt(&mut pool, &mut st, item, max_gen, *cont, shutdown) {
                         break;
                     }
-                    pool.adopt_spec_continuation(&mut st, 0, item, max_gen, *cont);
                 }
                 Ok(B1SpecOutcome::FallbackToPool) => pending.push_front(item),
                 Err(err) => {
@@ -571,20 +550,16 @@ fn run_serving_loop<B: ServingActorBackend>(mut st: B, rx: &std_mpsc::Receiver<A
                     !pending.is_empty()
                 });
                 if let Ok(Some((item, max_gen, cont))) = res {
-                    if shutdown_seen {
-                        let _ = st.reset_slot(0);
-                        finish_pending(
-                            item,
-                            Ok(GenMetrics {
-                                generated: cont.generated,
-                                cancelled: true,
-                                ..Default::default()
-                            }),
-                        );
-                        pool.cancel_all(&mut st);
+                    if finish_yielded_or_adopt(
+                        &mut pool,
+                        &mut st,
+                        item,
+                        max_gen,
+                        cont,
+                        shutdown_seen,
+                    ) {
                         break;
                     }
-                    pool.adopt_spec_continuation(&mut st, 0, item, max_gen, cont);
                 }
                 if shutdown_seen {
                     pool.cancel_all(&mut st);
@@ -609,6 +584,33 @@ fn run_serving_loop<B: ServingActorBackend>(mut st: B, rx: &std_mpsc::Receiver<A
     }
 }
 
+/// Handles a yielded `B == 1` speculative continuation: cancels everything on shutdown
+/// (returning `true` to exit the serving loop) or adopts the continuation into Slot `0`.
+fn finish_yielded_or_adopt<B: BatchSlotBackend>(
+    pool: &mut SlotPool<InFlightGuard>,
+    st: &mut B,
+    item: PendingRequest<InFlightGuard>,
+    max_gen: usize,
+    cont: SpecContinuation,
+    shutdown: bool,
+) -> bool {
+    if shutdown {
+        let _ = st.reset_slot(0);
+        finish_pending(
+            item,
+            Ok(GenMetrics {
+                generated: cont.generated,
+                cancelled: true,
+                ..Default::default()
+            }),
+        );
+        pool.cancel_all(st);
+        return true;
+    }
+    pool.adopt_spec_continuation(st, 0, item, max_gen, cont);
+    false
+}
+
 /// Shared greedy parity decode loop returning `(generated_ids, decode_ms)`.
 pub(crate) fn run_greedy_decode_steps(
     prompt_len: usize,
@@ -630,6 +632,29 @@ pub(crate) fn run_greedy_decode_steps(
         }
     }
     Ok((generated_ids, t_dec.elapsed().as_secs_f64() * 1000.0))
+}
+
+/// Runs timed prefill + greedy autoregressive decode steps and packages [`ParityOutput`].
+pub(crate) fn run_greedy_parity<C>(
+    ctx: &mut C,
+    prompt_len: usize,
+    gen_steps: usize,
+    prefill: impl FnOnce(&mut C) -> Result<(i32, Option<Vec<f32>>), EngineError>,
+    mut decode_step: impl FnMut(&mut C, i32, usize) -> Result<i32, EngineError>,
+) -> Result<ParityOutput, EngineError> {
+    let t_pre = Instant::now();
+    let (first_tok, logits_opt) = prefill(ctx)?;
+    let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+    let (generated_ids, decode_ms) =
+        run_greedy_decode_steps(prompt_len, first_tok, gen_steps, |tok, pos| {
+            decode_step(ctx, tok, pos)
+        })?;
+    Ok(ParityOutput {
+        prefill_last_logits: logits_opt.unwrap_or_default(),
+        generated_ids,
+        prefill_ms,
+        decode_ms,
+    })
 }
 
 /// Backend hooks for [`run_standard_decode`] shared by `ManagedCausalEngine` and `FlashNextRunner`.
@@ -773,6 +798,30 @@ pub(crate) fn run_standard_decode(
     Ok(())
 }
 
+fn restore_prefix_or_reset<T: CausalTarget>(
+    target: &mut T,
+    slot: Option<usize>,
+    prompt_ids: &[i32],
+    need_logits: bool,
+) -> Result<PrefixRestore, EngineError> {
+    let max_restore = if need_logits {
+        prompt_ids.len().saturating_sub(1)
+    } else {
+        prompt_ids.len()
+    };
+    let restore = match slot {
+        Some(s) => target.try_restore_prefix_slot(s, prompt_ids, max_restore, need_logits)?,
+        None => target.try_restore_prefix(prompt_ids, max_restore, need_logits)?,
+    };
+    if restore.cached_tokens == 0 {
+        match slot {
+            Some(s) => target.reset_slot(s)?,
+            None => target.reset_state()?,
+        }
+    }
+    Ok(restore)
+}
+
 struct CausalStandardOps<'a, T: CausalTarget>(&'a mut T);
 
 impl<T: CausalTarget> StandardDecodeOps for CausalStandardOps<'_, T> {
@@ -781,18 +830,7 @@ impl<T: CausalTarget> StandardDecodeOps for CausalStandardOps<'_, T> {
         prompt_ids: &[i32],
         need_logits: bool,
     ) -> Result<PrefixRestore, EngineError> {
-        let max_restore = if need_logits {
-            prompt_ids.len().saturating_sub(1)
-        } else {
-            prompt_ids.len()
-        };
-        let restore = self
-            .0
-            .try_restore_prefix(prompt_ids, max_restore, need_logits)?;
-        if restore.cached_tokens == 0 {
-            self.0.reset_state()?;
-        }
-        Ok(restore)
+        restore_prefix_or_reset(self.0, None, prompt_ids, need_logits)
     }
     fn checkpoints(
         &self,
@@ -858,18 +896,7 @@ impl<T: CausalTarget> BatchSlotBackend for EngineState<T> {
         need_logits: bool,
         _allow_l1: bool,
     ) -> Result<PrefixRestore, EngineError> {
-        let max_restore = if need_logits {
-            prompt_ids.len().saturating_sub(1)
-        } else {
-            prompt_ids.len()
-        };
-        let restore =
-            self.target
-                .try_restore_prefix_slot(slot, prompt_ids, max_restore, need_logits)?;
-        if restore.cached_tokens == 0 {
-            self.target.reset_slot(slot)?;
-        }
-        Ok(restore)
+        restore_prefix_or_reset(&mut self.target, Some(slot), prompt_ids, need_logits)
     }
     fn save_prefix_checkpoint_slot(
         &mut self,
@@ -940,20 +967,15 @@ impl<T: CausalTarget> ServingActorBackend for EngineState<T> {
         gen_steps: usize,
     ) -> Result<ParityOutput, EngineError> {
         self.target.reset_state()?;
-        let t_pre = Instant::now();
-        let (first_tok, logits_opt) = self.target.prefill(prompt_ids, 0, true, true)?;
-        let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
-        let (generated_ids, decode_ms) =
-            run_greedy_decode_steps(prompt_ids.len(), first_tok, gen_steps, |tok, pos| {
-                Ok(self.target.decode_one(tok, pos, false)?.0)
-            })?;
+        let out = run_greedy_parity(
+            &mut self.target,
+            prompt_ids.len(),
+            gen_steps,
+            |t| t.prefill(prompt_ids, 0, true, true),
+            |t, tok, pos| Ok(t.decode_one(tok, pos, false)?.0),
+        )?;
         let _ = self.target.enter_idle();
-        Ok(ParityOutput {
-            prefill_last_logits: logits_opt.unwrap_or_default(),
-            generated_ids,
-            prefill_ms,
-            decode_ms,
-        })
+        Ok(out)
     }
     fn handle_custom(&mut self, ctrl: CausalCustomCmd<T>) {
         let _ = ctrl.reply.send((ctrl.func)(&mut self.target));
@@ -1232,6 +1254,14 @@ mod tests {
             .unwrap()
     }
 
+    fn argmax_id(logits: &[f32]) -> i32 {
+        logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map_or(0, |(i, _)| i as i32)
+    }
+
     struct MockTarget {
         load_ms: f64,
         max_batch: usize,
@@ -1312,16 +1342,12 @@ mod tests {
                 let _ = release.recv();
             }
             if let Some(ref logits) = self.prefill_logits {
-                let argmax = if self.decode_script.is_empty() {
+                let id = if self.decode_script.is_empty() {
                     prompt.last().copied().unwrap_or(0) + 1
                 } else {
-                    logits
-                        .iter()
-                        .enumerate()
-                        .max_by(|a, b| a.1.total_cmp(b.1))
-                        .map_or(0, |(i, _)| i as i32)
+                    argmax_id(logits)
                 };
-                return Ok((argmax, want.then(|| logits.clone())));
+                return Ok((id, want.then(|| logits.clone())));
             }
             Ok((prompt.last().copied().unwrap_or(0) + 1, None))
         }
@@ -1336,24 +1362,19 @@ mod tests {
                 let idx = self.step.min(self.decode_script.len() - 1);
                 self.step += 1;
                 let logits = self.decode_script[idx].clone();
-                let argmax = logits
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.total_cmp(b.1))
-                    .map_or(0, |(i, _)| i as i32);
-                return Ok((argmax, want.then_some(logits)));
+                return Ok((argmax_id(&logits), want.then_some(logits)));
             }
             Ok((tok + 1, None))
         }
         fn max_batch_size(&self) -> usize {
             self.max_batch
         }
-        fn reset_slot(&mut self, _slot: usize) -> Result<(), EngineError> {
+        fn reset_slot(&mut self, _: usize) -> Result<(), EngineError> {
             Ok(())
         }
         fn prefill_chunk_slot(
             &mut self,
-            _slot: usize,
+            _: usize,
             chunk: &[i32],
             pos: usize,
             c: bool,
@@ -1365,7 +1386,7 @@ mod tests {
             &mut self,
             slots: &[usize],
             tokens: &[i32],
-            _positions: &[usize],
+            _: &[usize],
             out_vals: &mut [f32],
             out_ids: &mut [i32],
         ) -> Result<(), EngineError> {
@@ -1385,12 +1406,13 @@ mod tests {
         let eng = ManagedCausalEngine::new(MockTarget::simple());
         assert_eq!(eng.load_ms(), 12.5);
         let p = eng.forward_greedy_parity(&[10, 20], 3).unwrap();
-        assert_eq!(p.generated_ids, vec![21, 22, 23]);
-        assert_eq!(p.prefill_last_logits.len(), 16);
+        assert_eq!(
+            (p.generated_ids, p.prefill_last_logits.len()),
+            (vec![21, 22, 23], 16)
+        );
 
-        let rt = test_rt();
         let (tx, mut rx) = mpsc::channel(8);
-        let m = rt
+        let m = test_rt()
             .block_on(eng.generate(test_req(vec![5, 6], 4, 9), tx, CancellationToken::new()))
             .unwrap();
         assert_eq!(m.generated, vec![7, 8, 9]);
@@ -1400,9 +1422,7 @@ mod tests {
         assert_eq!(streamed, vec![7, 8, 9]);
         eng.enter_idle().unwrap();
         eng.with_target_mut(|t| {
-            assert_eq!(t.idle_calls, 2);
-            assert_eq!(t.reset_calls, 2);
-            assert_eq!(t.max_ctx(), 64);
+            assert_eq!((t.idle_calls, t.reset_calls, t.max_ctx()), (2, 2, 64));
             Ok(())
         })
         .unwrap();
@@ -1411,22 +1431,25 @@ mod tests {
     #[test]
     fn xedeek_gpu_thread_lifecycle_generate_idle_and_drop() {
         let events = Arc::new(Mutex::new(Vec::new()));
-        let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
-        let (release_tx, release_rx) = std_mpsc::sync_channel(1);
+        let ((entered_tx, entered_rx), (release_tx, release_rx)) =
+            (std_mpsc::sync_channel(1), std_mpsc::sync_channel(1));
         let mut target = MockTarget::simple();
         target.events = Some(Arc::clone(&events));
         target.gate = Some((entered_tx, release_rx));
         let eng = Arc::new(ManagedCausalEngine::new(target));
 
-        let rt = test_rt();
         let (tx, _rx) = mpsc::channel(8);
         let eng_bg = Arc::clone(&eng);
         let gen_handle = std::thread::spawn(move || {
-            rt.block_on(eng_bg.generate(test_req(vec![1, 2], 2, -1), tx, CancellationToken::new()))
+            test_rt()
+                .block_on(eng_bg.generate(
+                    test_req(vec![1, 2], 2, -1),
+                    tx,
+                    CancellationToken::new(),
+                ))
                 .unwrap()
         });
         entered_rx.recv().unwrap();
-
         eng.enter_idle().unwrap();
         assert_eq!(
             events
@@ -1437,10 +1460,8 @@ mod tests {
                 .count(),
             0
         );
-
         release_tx.send(()).unwrap();
         assert_eq!(gen_handle.join().unwrap().generated, vec![3, 4]);
-
         eng.enter_idle().unwrap();
         drop(eng);
 
@@ -1460,8 +1481,8 @@ mod tests {
     #[test]
     fn managed_causal_engine_batches_concurrent_requests_on_xedeek_gpu_thread() {
         let max_batch = Arc::new(AtomicUsize::new(0));
-        let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
-        let (release_tx, release_rx) = std_mpsc::sync_channel(1);
+        let ((entered_tx, entered_rx), (release_tx, release_rx)) =
+            (std_mpsc::sync_channel(1), std_mpsc::sync_channel(1));
         let mut target = MockTarget::simple();
         target.max_batch = 2;
         target.max_batch_observed = Some(Arc::clone(&max_batch));
@@ -1469,8 +1490,7 @@ mod tests {
         let eng = Arc::new(ManagedCausalEngine::new(target));
 
         let (m1, m2, ()) = test_rt().block_on(async {
-            let (tx1, _rx1) = mpsc::channel(8);
-            let (tx2, _rx2) = mpsc::channel(8);
+            let ((tx1, _rx1), (tx2, _rx2)) = (mpsc::channel(8), mpsc::channel(8));
             let f1 = eng.generate(test_req(vec![10, 11], 4, -1), tx1, CancellationToken::new());
             let f2 = eng.generate(
                 test_req(vec![100, 101], 4, -1),
@@ -1498,7 +1518,6 @@ mod tests {
             &cancel
         ));
         assert_eq!(rx.try_recv().unwrap().tokens, vec![1]);
-
         assert!(send_stream_event(
             &tx,
             TokenBatch::from_tokens(vec![2]),
@@ -1518,7 +1537,6 @@ mod tests {
             TokenBatch::from_tokens(vec![4]),
             &CancellationToken::new()
         ));
-
         let srv_err = EngineError::InvalidInput("bad draft_k".into()).into_server_error();
         assert!(matches!(srv_err, InferenceError::InvalidRequest(msg) if msg == "bad draft_k"));
     }
@@ -1549,19 +1567,24 @@ mod tests {
         let mut req = test_req(vec![1, 2], 8, 6);
         req.sampling.logprobs = Some(2);
         req.sampling.response_format = ResponseFormatMode::JsonObject;
-
         let metrics = test_rt()
             .block_on(eng.generate(req, tx, CancellationToken::new()))
             .unwrap();
         assert_eq!(metrics.generated, vec![0, 2, 3, 4, 1, 6]);
 
         let batches: Vec<TokenBatch> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-        assert_eq!(batches.len(), 6);
-        assert_eq!(batches[0].tokens, vec![0]);
-        assert_eq!(batches[0].logprobs.len(), 1);
-        assert_eq!(batches[0].logprobs[0].token_id, 0);
+        assert_eq!(
+            (batches.len(), &batches[0].tokens, batches[0].logprobs.len()),
+            (6, &vec![0], 1)
+        );
+        assert_eq!(
+            (
+                batches[0].logprobs[0].token_id,
+                batches[0].logprobs[0].top_logprobs.len()
+            ),
+            (0, 1)
+        );
         assert!(batches[0].logprobs[0].logprob <= 0.0);
-        assert_eq!(batches[0].logprobs[0].top_logprobs.len(), 1);
 
         let json_bytes: Vec<u8> = metrics
             .generated
@@ -1570,8 +1593,10 @@ mod tests {
             .filter(|&id| id != 6)
             .flat_map(|id| vocab[id as usize].iter().copied())
             .collect();
-        let parsed: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
-        assert_eq!(parsed, serde_json::json!({ "a": 1 }));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&json_bytes).unwrap(),
+            serde_json::json!({ "a": 1 })
+        );
     }
 
     #[test]
@@ -1602,10 +1627,7 @@ mod tests {
 
         let schema = serde_json::json!({
             "type": "object",
-            "properties": {
-                "status": { "type": "string", "enum": ["ok"] },
-                "code": { "type": "integer" }
-            },
+            "properties": { "status": { "type": "string", "enum": ["ok"] }, "code": { "type": "integer" } },
             "required": ["status", "code"],
             "additionalProperties": false
         });
@@ -1615,33 +1637,25 @@ mod tests {
             req
         };
         let decode_json = |generated: &[i32]| -> serde_json::Value {
-            let json_bytes: Vec<u8> = generated
+            let bytes: Vec<u8> = generated
                 .iter()
                 .copied()
                 .filter(|&id| id != 11)
                 .flat_map(|id| vocab[id as usize].iter().copied())
                 .collect();
-            serde_json::from_slice(&json_bytes).unwrap()
+            serde_json::from_slice(&bytes).unwrap()
         };
-
         let rt = test_rt();
-        let (tx1, _rx1) = mpsc::channel(32);
-        let m1 = rt
-            .block_on(eng.generate(make_req(), tx1, CancellationToken::new()))
-            .unwrap();
-        assert_eq!(
-            decode_json(&m1.generated),
-            serde_json::json!({ "status": "ok", "code": 1 })
-        );
-
-        let (tx2, _rx2) = mpsc::channel(32);
-        let m2 = rt
-            .block_on(eng.generate(make_req(), tx2, CancellationToken::new()))
-            .unwrap();
-        assert_eq!(
-            decode_json(&m2.generated),
-            serde_json::json!({ "status": "ok", "code": 1 })
-        );
+        for _ in 0..2 {
+            let (tx, _rx) = mpsc::channel(32);
+            let m = rt
+                .block_on(eng.generate(make_req(), tx, CancellationToken::new()))
+                .unwrap();
+            assert_eq!(
+                decode_json(&m.generated),
+                serde_json::json!({ "status": "ok", "code": 1 })
+            );
+        }
     }
 
     #[test]

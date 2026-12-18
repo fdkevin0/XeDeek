@@ -2,9 +2,12 @@
 //! management (`status`, `models`, `load`, `unload`, `reload-config`).
 
 use std::convert::Infallible;
-use std::path::Path;
+use std::marker::PhantomData;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, State};
@@ -12,16 +15,20 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use http_body_util::{BodyExt, Full};
+use hyper::client::conn::http1;
+use hyper::Request;
+use hyper_util::rt::TokioIo;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::net::UnixListener;
-use tokio_stream::wrappers::ReceiverStream;
-use tokio_stream::StreamExt;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc;
 use xedeek_core::{DaemonConfig, ModelSpec};
 use xedeek_runtime::telemetry::DaemonLifecycleSnapshot;
 
-use crate::daemon_state::DaemonState;
-use crate::lifecycle::{LifecycleError, LoadRequest, UnloadRequest};
+use crate::engine_trait::InferenceError;
+use crate::lifecycle::{DaemonState, LifecycleError, LoadRequest, UnloadRequest};
 
 /// Response payload for `GET /v1/daemon/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,7 +215,7 @@ async fn handle_status(State(state): State<Arc<DaemonState>>) -> Response {
             session.runtime_info.vram_used_bytes,
             session.runtime_info.vram_cap_bytes,
         ),
-        None => (cfg.max_batch_size.max(1), 0, 0, false, 0, 0, 0),
+        None => (cfg.effective_max_batch_size(), 0, 0, false, 0, 0, 0),
     };
     let (host, port) = cfg.into_listen_host_port();
     Json(DaemonStatusResponse {
@@ -245,8 +252,26 @@ async fn handle_models(State(state): State<Arc<DaemonState>>) -> Json<DaemonMode
     })
 }
 
-fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
+pub(crate) fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
+}
+
+struct NdjsonReceiverStream<T>(mpsc::Receiver<T>);
+
+impl<T: Serialize + Unpin> futures_core::Stream for NdjsonReceiverStream<T> {
+    type Item = Result<Bytes, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx).map(|opt| {
+            opt.map(|ev| {
+                let mut line = serde_json::to_string(&ev).unwrap_or_else(|_| {
+                    r#"{"stage":"error","message":"failed to serialize progress event"}"#.to_owned()
+                });
+                line.push('\n');
+                Ok(Bytes::from(line))
+            })
+        })
+    }
 }
 
 async fn handle_load(State(state): State<Arc<DaemonState>>, raw_body: Bytes) -> Response {
@@ -259,13 +284,7 @@ async fn handle_load(State(state): State<Arc<DaemonState>>, raw_body: Bytes) -> 
             )
         }
     };
-    let stream = ReceiverStream::new(state.spawn_load_model(req)).map(|ev| {
-        let mut line = serde_json::to_string(&ev).unwrap_or_else(|_| {
-            r#"{"stage":"error","message":"failed to serialize progress event"}"#.to_owned()
-        });
-        line.push('\n');
-        Ok::<Bytes, Infallible>(Bytes::from(line))
-    });
+    let stream = NdjsonReceiverStream(state.spawn_load_model(req));
     (
         StatusCode::OK,
         [(
@@ -313,5 +332,179 @@ async fn handle_reload_config(State(state): State<Arc<DaemonState>>) -> Response
             json_err(StatusCode::BAD_REQUEST, err.to_string())
         }
         Err(err) => json_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+// --- Reusable HTTP/1.1-over-UDS Control-Plane Client ---
+
+/// Active NDJSON response stream returned by [`UdsHttpClient::stream_ndjson`].
+///
+/// Dropping this stream aborts the underlying HTTP/1.1 connection driver so the UDS
+/// closes immediately and the peer detects client disconnect.
+pub struct UdsNdjsonStream<T> {
+    body: hyper::body::Incoming,
+    conn_task: tokio::task::JoinHandle<()>,
+    line_buf: Vec<u8>,
+    _marker: PhantomData<fn() -> T>,
+}
+
+impl<T: DeserializeOwned> UdsNdjsonStream<T> {
+    /// Reads and decodes the next non-empty NDJSON frame, or returns `None` on EOF.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InferenceError::Execution`] on transport read failure or invalid JSON.
+    pub async fn next(&mut self) -> Option<Result<T, InferenceError>> {
+        loop {
+            if let Some(nl_pos) = self.line_buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.line_buf.drain(..=nl_pos).collect();
+                let trimmed = line.strip_suffix(b"\n").unwrap_or(&line);
+                if trimmed.is_empty() {
+                    continue;
+                }
+                return Some(serde_json::from_slice(trimmed).map_err(|e| {
+                    InferenceError::Execution(format!("decode NDJSON frame failed: {e}"))
+                }));
+            }
+            match self.body.frame().await? {
+                Ok(frame) => {
+                    if let Ok(chunk) = frame.into_data() {
+                        self.line_buf.extend_from_slice(&chunk);
+                    }
+                }
+                Err(e) => {
+                    return Some(Err(InferenceError::Execution(format!(
+                        "UDS stream read error: {e}"
+                    ))));
+                }
+            }
+        }
+    }
+}
+
+impl<T> Drop for UdsNdjsonStream<T> {
+    fn drop(&mut self) {
+        self.conn_task.abort();
+    }
+}
+
+/// Reusable HTTP/1.1-over-Unix-Domain-Socket client supporting JSON and NDJSON endpoints.
+#[derive(Debug, Clone)]
+pub struct UdsHttpClient {
+    socket_path: PathBuf,
+}
+
+impl UdsHttpClient {
+    /// Creates a new [`UdsHttpClient`] targeting `socket_path`.
+    #[must_use]
+    pub fn new(socket_path: impl Into<PathBuf>) -> Self {
+        Self {
+            socket_path: socket_path.into(),
+        }
+    }
+
+    /// Returns the Unix domain socket path targeted by this client.
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    async fn send_checked(
+        &self,
+        method: &str,
+        path: &str,
+        json_body: Option<Vec<u8>>,
+    ) -> Result<(hyper::body::Incoming, tokio::task::JoinHandle<()>), InferenceError> {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(format!("http://localhost{path}"))
+            .header(header::HOST, "localhost");
+        let payload = match json_body {
+            Some(bytes) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Bytes::from(bytes)
+            }
+            None => Bytes::new(),
+        };
+        let req = builder
+            .body(Full::new(payload))
+            .map_err(|e| InferenceError::Execution(format!("build {path} request failed: {e}")))?;
+        let stream = UnixStream::connect(&self.socket_path)
+            .await
+            .map_err(|e| InferenceError::Execution(format!("UDS connect failed: {e}")))?;
+        let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|e| InferenceError::Execution(format!("UDS handshake failed: {e}")))?;
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|e| InferenceError::Execution(format!("UDS request failed: {e}")))?;
+        let status = resp.status();
+        let incoming = resp.into_body();
+        if !status.is_success() {
+            let err_bytes = incoming
+                .collect()
+                .await
+                .map_err(|e| InferenceError::Execution(format!("read {path} error failed: {e}")))?
+                .to_bytes();
+            return Err(InferenceError::Execution(format!(
+                "UDS {path} returned HTTP {}: {}",
+                status.as_u16(),
+                String::from_utf8_lossy(&err_bytes)
+            )));
+        }
+        Ok((incoming, conn_task))
+    }
+
+    /// Sends an HTTP/1.1 JSON request over UDS and deserializes the JSON response.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InferenceError::Execution`] on serialization, transport, HTTP, or decode failure.
+    pub async fn request_json<Req: Serialize + Sync, Resp: DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Req>,
+    ) -> Result<Resp, InferenceError> {
+        let payload = body
+            .map(|b| {
+                serde_json::to_vec(b).map_err(|e| {
+                    InferenceError::Execution(format!("encode {path} body failed: {e}"))
+                })
+            })
+            .transpose()?;
+        let (incoming, _conn_task) = self.send_checked(method, path, payload).await?;
+        let bytes = incoming
+            .collect()
+            .await
+            .map_err(|e| InferenceError::Execution(format!("read {path} response failed: {e}")))?
+            .to_bytes();
+        serde_json::from_slice(&bytes)
+            .map_err(|e| InferenceError::Execution(format!("decode {path} response failed: {e}")))
+    }
+
+    /// Sends a `POST` JSON request over UDS and returns an incremental [`UdsNdjsonStream`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InferenceError::Execution`] on serialization, transport, or non-2xx status failure.
+    pub async fn stream_ndjson<Req: Serialize + Sync, Frame: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &Req,
+    ) -> Result<UdsNdjsonStream<Frame>, InferenceError> {
+        let payload = serde_json::to_vec(body)
+            .map_err(|e| InferenceError::Execution(format!("encode {path} body failed: {e}")))?;
+        let (body, conn_task) = self.send_checked("POST", path, Some(payload)).await?;
+        Ok(UdsNdjsonStream {
+            body,
+            conn_task,
+            line_buf: Vec::with_capacity(1024),
+            _marker: PhantomData,
+        })
     }
 }

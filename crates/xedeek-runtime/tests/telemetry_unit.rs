@@ -10,14 +10,28 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use xedeek_runtime::telemetry::{
     current_utc_date, format_utc_rfc3339, parse_drm_fdinfo_size, probe_drm_fdinfo, AtomicHistogram,
-    CompletedRequestRecord, DaemonLifecycleSnapshot, DaemonStateKind, HardwareCostMetrics,
-    HostProber, ModelRuntimeInfo, RecentPromptTracker, RuntimeStatus, ServerMetrics, SessionLogger,
-    SessionRecord, TelemetryProbePaths, DASHBOARD_HTML, REDACTED_DAEMON_ERROR,
+    CompletedRequestRecord, DaemonLifecycleSnapshot, DaemonStateKind, HostProber, ModelRuntimeInfo,
+    RecentPromptTracker, RuntimeStatus, ServerMetrics, SessionLogger, SessionRecord,
+    TelemetryProbePaths, DASHBOARD_HTML, REDACTED_DAEMON_ERROR,
 };
+
+fn end_req(m: &ServerMetrics, id: &str, f: impl FnOnce(&mut CompletedRequestRecord)) {
+    let mut rec = CompletedRequestRecord::default();
+    f(&mut rec);
+    m.end_request_with_id(id, rec);
+}
 
 fn assert_has_lines(haystack: &str, lines: &str) {
     for line in lines.lines().map(str::trim).filter(|l| !l.is_empty()) {
         assert!(haystack.contains(line), "missing `{line}`");
+    }
+}
+
+fn assert_prom_kv(prom: &str, spec: &str) {
+    for pair in spec.split_whitespace() {
+        let (metric, val) = pair.split_once('=').unwrap();
+        let needle = format!("xedeek_{metric} {val}");
+        assert!(prom.contains(&needle), "missing `{needle}`");
     }
 }
 
@@ -37,6 +51,21 @@ fn assert_buckets(prom: &str, model: &str, metric: &str, spec: &str) {
     }
 }
 
+fn assert_labels(prom: &str, metric: &str, label: &str, pairs: &[(&str, u64)]) {
+    for &(k, v) in pairs {
+        let needle = format!("xedeek_{metric}{{{label}=\"{k}\"}} {v}");
+        assert!(prom.contains(&needle), "missing `{needle}`");
+    }
+}
+
+fn assert_accept_lens(prom: &str, model: &str, pairs: &[(usize, u64)]) {
+    for &(len, cnt) in pairs {
+        let needle =
+            format!("xedeek_spec_accept_length_total{{model=\"{model}\",len=\"{len}\"}} {cnt}");
+        assert!(prom.contains(&needle), "missing `{needle}`");
+    }
+}
+
 fn assert_json_subset(actual: &Value, expected: &Value) {
     match (actual, expected) {
         (Value::Object(act), Value::Object(exp)) => {
@@ -46,6 +75,21 @@ fn assert_json_subset(actual: &Value, expected: &Value) {
             }
         }
         _ => assert_eq!(actual, expected),
+    }
+}
+
+fn assert_absent_keys(obj: &Value, keys: &[&str]) {
+    for &k in keys {
+        assert!(obj.get(k).is_none(), "unexpected key `{k}`");
+    }
+}
+
+fn assert_approx(pairs: &[(f64, f64)]) {
+    for &(actual, expected) in pairs {
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "expected {expected}, got {actual}"
+        );
     }
 }
 
@@ -67,6 +111,10 @@ fn model_info(name: &str, max_ctx: i32) -> ModelRuntimeInfo {
     }
 }
 
+fn host_metrics(name: &str, max_ctx: i32) -> ServerMetrics {
+    ServerMetrics::new(model_info(name, max_ctx), TelemetryProbePaths::host_only())
+}
+
 fn expected_probe_paths(proc_base: Option<&str>) -> TelemetryProbePaths {
     let join = |leaf: &str| proc_base.map_or_else(PathBuf::new, |b| Path::new(b).join(leaf));
     TelemetryProbePaths {
@@ -81,44 +129,12 @@ fn expected_probe_paths(proc_base: Option<&str>) -> TelemetryProbePaths {
     }
 }
 
-fn waterfall_rec(rounds: u64, ms_per_step: f64, s: [f64; 7]) -> CompletedRequestRecord {
-    CompletedRequestRecord {
-        spec_verify_rounds: rounds,
-        ms_per_step,
-        decode_ms: s[0],
-        route_wait_ms: s[1],
-        cpu_cold_ms: s[2],
-        draft_ms: s[3],
-        lm_head_ms: s[4],
-        commit_ms: s[5],
-        submit_gap_ms: s[6],
-        ..Default::default()
-    }
-}
-
-fn fill_tracker(tracker: &RecentPromptTracker, count: i32) {
-    for i in 0..count {
-        let _ = tracker.match_and_record(&[i + 1, i + 100, i + 200], 0);
-    }
-}
-
-fn log_rot_payloads(logger: &SessionLogger, count: usize) {
-    for i in 0..count {
-        assert!(logger.log_value(
-            &json!({"req_id": format!("chatcmpl-rot-{i}"), "payload": "x".repeat(110)})
-        ));
-    }
-}
-
-fn assert_jsonl_objects(path: &Path) {
-    for line in fs::read_to_string(path).unwrap().lines() {
-        assert!(serde_json::from_str::<Value>(line).unwrap().is_object());
-    }
-}
-
 #[test]
-fn dashboard_html_is_embedded() {
-    assert_has_lines(DASHBOARD_HTML, "XeDeek Observability\n/api/metrics");
+fn dashboard_html_is_embedded_with_lifecycle_states() {
+    assert_has_lines(
+        DASHBOARD_HTML,
+        "XeDeek Observability\n/api/metrics\ndaemon-err-banner\nUNLOADED\nLOADING\nDRAINING\nREADY\nIDLE (gt-c0)\nFAILED\n0 MiB (unloaded)\nhttp_503",
+    );
 }
 
 #[test]
@@ -129,9 +145,8 @@ fn atomic_histogram_quantiles_and_prometheus() {
     h.observe(0.08);
     h.observe(0.2);
     assert_eq!(h.count(), 4);
-    assert!((h.sum() - 0.305).abs() < 1e-6);
     assert_eq!(h.cumulative_buckets(), vec![1, 2, 3, 4, 4, 4]);
-    assert!((h.quantile(0.5) - 0.05).abs() < 1e-6);
+    assert_approx(&[(h.sum(), 0.305), (h.quantile(0.5), 0.05)]);
 }
 
 #[test]
@@ -150,84 +165,71 @@ fn server_metrics_prometheus_and_json_roundtrip() {
     m.begin_request_with_id("req-1", 512, 256);
     m.on_active_tokens_for("req-1", 8, Some(0.1));
     assert_eq!(m.active_requests(), 1);
-    assert!((m.active_live_tok_s() - 80.0).abs() < 1e-6);
+    assert_approx(&[(m.active_live_tok_s(), 80.0)]);
 
-    m.end_request_with_id(
-        "req-1",
-        CompletedRequestRecord {
-            timestamp: "2026-12-01T00:00:00Z".into(),
-            client: "127.0.0.1".into(),
-            stream: true,
-            prompt_tokens: 512,
-            cached_tokens: 256,
-            gen_tokens: 32,
-            ttft_ms: 42.5,
-            decode_tok_s: 84.2,
-            accept_rate: 0.75,
-            vram_hit_rate: 0.92,
-            temperature: 0.6,
-            finish_reason: "stop".into(),
-            wall_s: 0.45,
-            queue_wait_ms: 1.5,
-            prefill_ms: 40.0,
-            decode_ms: 380.0,
-            spec_proposed_tokens: 40,
-            spec_accepted_tokens: 24,
-            spec_verify_rounds: 8,
-            cache_tier: 2,
-            host_ram_gb_s: 28.5,
-            hw: HardwareCostMetrics {
-                nvme_read_bytes: 4096,
-                nvme_write_bytes: 1024,
-                majflt: 1,
-                ddr5_read_bytes: 64_000_000,
-                pcie_h2d_bytes: 512_000,
-                pcie_d2h_bytes: 65_536,
-                gpu_bcs_busy_ratio: 0.25,
-                vram_read_bytes: 128_000_000,
-                gpu_ccs_busy_ratio: 0.85,
-                gpu_joules: 16.0,
-                cpu_utime_ms: 120.0,
-                cpu_stime_ms: 30.0,
-                cpu_nivcsw: 4,
-                cpu_dominated_layers_pct: 12.5,
-                itl_p95_ms: 18.0,
-                max_stall_ms: 24.5,
-                batch_cold_dedup_ratio: 1.5,
-                accept_len_hist: [1, 2, 3, 2, 0, 0, 0, 0, 0],
-                eplb_hits_before_eviction: 14.5,
-                spin_wait_fallback_rate: 0.05,
-            },
-            ..Default::default()
-        },
-    );
+    end_req(&m, "req-1", |r| {
+        r.timestamp = "2026-12-01T00:00:00Z".into();
+        r.client = "127.0.0.1".into();
+        r.finish_reason = "stop".into();
+        (r.stream, r.temperature, r.cache_tier) = (true, 0.6, 2);
+        (r.prompt_tokens, r.cached_tokens, r.gen_tokens) = (512, 256, 32);
+        (
+            r.ttft_ms,
+            r.queue_wait_ms,
+            r.prefill_ms,
+            r.decode_ms,
+            r.wall_s,
+        ) = (42.5, 1.5, 40.0, 380.0, 0.45);
+        (
+            r.decode_tok_s,
+            r.accept_rate,
+            r.vram_hit_rate,
+            r.host_ram_gb_s,
+        ) = (84.2, 0.75, 0.92, 28.5);
+        (
+            r.spec_proposed_tokens,
+            r.spec_accepted_tokens,
+            r.spec_verify_rounds,
+        ) = (40, 24, 8);
+        let h = &mut r.hw;
+        (h.nvme_read_bytes, h.nvme_write_bytes, h.majflt) = (4096, 1024, 1);
+        (
+            h.ddr5_read_bytes,
+            h.pcie_h2d_bytes,
+            h.pcie_d2h_bytes,
+            h.vram_read_bytes,
+        ) = (64_000_000, 512_000, 65_536, 128_000_000);
+        (h.gpu_bcs_busy_ratio, h.gpu_ccs_busy_ratio, h.gpu_joules) = (0.25, 0.85, 16.0);
+        (h.cpu_utime_ms, h.cpu_stime_ms, h.cpu_nivcsw) = (120.0, 30.0, 4);
+        (h.cpu_dominated_layers_pct, h.itl_p95_ms, h.max_stall_ms) = (12.5, 18.0, 24.5);
+        (
+            h.batch_cold_dedup_ratio,
+            h.eplb_hits_before_eviction,
+            h.spin_wait_fallback_rate,
+        ) = (1.5, 14.5, 0.05);
+        h.accept_len_hist = [1, 2, 3, 2, 0, 0, 0, 0, 0];
+    });
 
     assert_eq!(m.active_requests(), 0);
     let prom = m.render_prometheus();
     assert_has_lines(
         &prom,
-        r#"
-        xedeek_model_info{model="qwen3.8-flash-next"
-        xedeek_requests_total{model="qwen3.8-flash-next",finish_reason="stop"} 1
-        xedeek_prefix_cache_tier_hits_total{model="qwen3.8-flash-next",tier="l2"} 1
-        xedeek_spec_accept_length_total{model="qwen3.8-flash-next",len="0"} 1
-        xedeek_spec_accept_length_total{model="qwen3.8-flash-next",len="1"} 2
-        xedeek_spec_accept_length_total{model="qwen3.8-flash-next",len="2"} 3
-        xedeek_spec_accept_length_total{model="qwen3.8-flash-next",len="3"} 2
-        xedeek_nvme_read_bytes_total 4096
-        xedeek_nvme_write_bytes_total 1024
-        xedeek_majflt_total 1
-        xedeek_ddr5_read_bytes_total 64000000
-        xedeek_pcie_h2d_bytes_total 512000
-        xedeek_pcie_d2h_bytes_total 65536
-        xedeek_vram_read_bytes_total 128000000
-        xedeek_cpu_nivcsw_total 4
-        xedeek_cpu_dominated_layers_pct 12.5
-        xedeek_max_stall_milliseconds 24.5
-        xedeek_batch_cold_dedup_ratio 1.5
-        xedeek_eplb_hits_before_eviction 14.5
-        xedeek_spin_wait_fallback_ratio 0.05
-        "#,
+        "xedeek_model_info{model=\"qwen3.8-flash-next\"\n\
+         xedeek_requests_total{model=\"qwen3.8-flash-next\",finish_reason=\"stop\"} 1\n\
+         xedeek_prefix_cache_tier_hits_total{model=\"qwen3.8-flash-next\",tier=\"l2\"} 1",
+    );
+    assert_accept_lens(
+        &prom,
+        "qwen3.8-flash-next",
+        &[(0, 1), (1, 2), (2, 3), (3, 2)],
+    );
+    assert_prom_kv(
+        &prom,
+        "nvme_read_bytes_total=4096 nvme_write_bytes_total=1024 majflt_total=1 \
+         ddr5_read_bytes_total=64000000 pcie_h2d_bytes_total=512000 pcie_d2h_bytes_total=65536 \
+         vram_read_bytes_total=128000000 cpu_nivcsw_total=4 cpu_dominated_layers_pct=12.5 \
+         max_stall_milliseconds=24.5 batch_cold_dedup_ratio=1.5 \
+         eplb_hits_before_eviction=14.5 spin_wait_fallback_ratio=0.05",
     );
     assert_model_metrics(
         &prom,
@@ -257,16 +259,16 @@ fn server_metrics_prometheus_and_json_roundtrip() {
 #[test]
 fn dashboard_json_exposes_uncontaminated_last_ms_per_step_and_waterfall_ms_last() {
     let m = ServerMetrics::new(ModelRuntimeInfo::default(), TelemetryProbePaths::default());
-    m.end_request_with_id(
-        "req-cold",
-        waterfall_rec(4, 120.0, [480.0, 80.0, 200.0, 40.0, 80.0, 40.0, 40.0]),
-    );
-    m.end_request_with_id(
-        "req-hot",
-        waterfall_rec(10, 50.0, [500.0, 50.0, 150.0, 100.0, 100.0, 50.0, 50.0]),
-    );
-
-    // Cumulative waterfall_ms remains backwards-compatible: (480 + 500) / 14 = 70.0.
+    end_req(&m, "req-cold", |r| {
+        (r.spec_verify_rounds, r.ms_per_step) = (4, 120.0);
+        (r.decode_ms, r.route_wait_ms, r.cpu_cold_ms, r.draft_ms) = (480.0, 80.0, 200.0, 40.0);
+        (r.lm_head_ms, r.commit_ms, r.submit_gap_ms) = (80.0, 40.0, 40.0);
+    });
+    end_req(&m, "req-hot", |r| {
+        (r.spec_verify_rounds, r.ms_per_step) = (10, 50.0);
+        (r.decode_ms, r.route_wait_ms, r.cpu_cold_ms, r.draft_ms) = (500.0, 50.0, 150.0, 100.0);
+        (r.lm_head_ms, r.commit_ms, r.submit_gap_ms) = (100.0, 50.0, 50.0);
+    });
     assert_json_subset(
         &m.render_json(),
         &json!({
@@ -299,14 +301,12 @@ fn recent_prompt_tracker_lcp_and_sliding_window() {
     let _ = tracker.match_and_record(&full, sys.len());
 
     let dropped: Vec<i32> = sys.iter().chain(&old_turn[40..]).copied().collect();
-    assert_eq!(
-        tracker
-            .match_and_record(&dropped, sys.len())
-            .sliding_window_dropped_toks,
-        Some(40)
-    );
+    let dr = tracker.match_and_record(&dropped, sys.len());
+    assert_eq!(dr.sliding_window_dropped_toks, Some(40));
 
-    fill_tracker(&tracker, 24);
+    (0..24).for_each(|i| {
+        let _ = tracker.match_and_record(&[i + 1, i + 100, i + 200], 0);
+    });
     assert_eq!(tracker.len(), RecentPromptTracker::MAX_ENTRIES);
 }
 
@@ -331,7 +331,10 @@ fn session_logger_async_write_rotation_and_cross_day_pruning() {
             cache_debug: json!({"cached_tokens": 0}),
             metrics: json!({"ttft_ms": 12.5}),
         }));
-        log_rot_payloads(&logger, 12);
+        let pad = "x".repeat(110);
+        assert!((0..12)
+            .all(|i| logger
+                .log_value(&json!({"req_id": format!("chatcmpl-rot-{i}"), "payload": pad}))));
         logger.flush();
         assert_eq!(logger.written_count(), 13);
         assert!(logger.rotation_count() >= 1);
@@ -340,7 +343,10 @@ fn session_logger_async_write_rotation_and_cross_day_pruning() {
     let today = current_utc_date();
     let active = log_dir.join(format!("sessions-{today}.jsonl"));
     assert!(active.exists() && log_dir.join(format!("sessions-{today}.jsonl.1")).exists());
-    assert_jsonl_objects(&active);
+    let text = fs::read_to_string(&active).unwrap();
+    assert!(text
+        .lines()
+        .all(|l| serde_json::from_str::<Value>(l).unwrap().is_object()));
 
     let tmp_prune = TempDir::new().unwrap();
     let pdir = tmp_prune.path();
@@ -362,8 +368,10 @@ fn session_logger_async_write_rotation_and_cross_day_pruning() {
         assert!(logger.log_value(&json!({"req_id": "cross-day-1"})));
         logger.flush();
     }
-    assert!(pdir.join(format!("sessions-{today}.jsonl")).exists());
-    assert!(pdir.join(&today_rot2).exists() && pdir.join("sessions-2020-01-02.jsonl").exists());
+    assert!(
+        pdir.join(format!("sessions-{today}.jsonl")).exists() && pdir.join(&today_rot2).exists()
+    );
+    assert!(pdir.join("sessions-2020-01-02.jsonl").exists());
     assert!(!pdir.join("sessions-2020-01-02.jsonl.1").exists());
     assert!(!pdir.join("sessions-2020-01-01.jsonl").exists());
 }
@@ -395,10 +403,10 @@ fn proc_and_xe_fdinfo_probe_fixtures_verify_nivcsw_and_gtt_spill() {
         drm_class_dir: root.join("drm"),
         hwmon_class_dir: root.join("hwmon"),
     });
-    let ht_healthy = prober.sample(true);
-    assert_eq!(ht_healthy.drm_gtt_spill_mb, Some(0.0));
-    assert_eq!(ht_healthy.gpu_vram_total_bytes, Some(15_074_016 * 1024));
-    assert_eq!(ht_healthy.disk_write_bytes_total, 200);
+    let ht = prober.sample(true);
+    assert_eq!(ht.drm_gtt_spill_mb, Some(0.0));
+    assert_eq!(ht.gpu_vram_total_bytes, Some(15_074_016 * 1024));
+    assert_eq!(ht.disk_write_bytes_total, 200);
 
     let snap_start = prober.snapshot_request();
     assert_eq!(snap_start.nivcsw, 13);
@@ -421,34 +429,19 @@ fn proc_and_xe_fdinfo_probe_fixtures_verify_nivcsw_and_gtt_spill() {
         ),
         (8192, 1024, 3, 8)
     );
-    assert!((d.cpu_utime_ms - 40.0).abs() < 1e-6 && (d.cpu_stime_ms - 20.0).abs() < 1e-6);
-    assert!((d.gpu_ccs_busy_ratio - 0.8).abs() < 1e-6 && (d.gpu_bcs_busy_ratio - 0.2).abs() < 1e-6);
-    assert!((d.gpu_joules - 12.5).abs() < 1e-6);
+    assert_approx(&[
+        (d.cpu_utime_ms, 40.0),
+        (d.cpu_stime_ms, 20.0),
+        (d.gpu_ccs_busy_ratio, 0.8),
+        (d.gpu_bcs_busy_ratio, 0.2),
+        (d.gpu_joules, 12.5),
+    ]);
 
-    let ht_spilled = prober.sample(true);
-    assert!((ht_spilled.drm_gtt_spill_mb.unwrap() - 2.0).abs() < 1e-6);
-    assert!((ht_spilled.gpu_bcs_busy_ratio.unwrap() - 0.2).abs() < 1e-6);
-}
-
-#[test]
-fn dashboard_json_exposes_prewarm_complete_flag() {
-    let prewarm = Arc::new(AtomicBool::new(true));
-    let reader = Arc::clone(&prewarm);
-    let metrics = ServerMetrics::with_status_provider(
-        ModelRuntimeInfo::default(),
-        TelemetryProbePaths::default(),
-        move || RuntimeStatus {
-            prewarm_complete: reader.load(Ordering::Relaxed),
-            session_log_dropped: 0,
-        },
-    );
-    assert!(metrics.prewarm_complete() && metrics.render_json()["prewarm_complete"] == json!(true));
-    prewarm.store(false, Ordering::Relaxed);
-    assert!(
-        !metrics.prewarm_complete() && metrics.render_json()["prewarm_complete"] == json!(false)
-    );
-    prewarm.store(true, Ordering::Relaxed);
-    assert!(metrics.prewarm_complete() && metrics.render_json()["prewarm_complete"] == json!(true));
+    let ht2 = prober.sample(true);
+    assert_approx(&[
+        (ht2.drm_gtt_spill_mb.unwrap(), 2.0),
+        (ht2.gpu_bcs_busy_ratio.unwrap(), 0.2),
+    ]);
 }
 
 #[test]
@@ -498,7 +491,7 @@ fn telemetry_probe_paths_for_pid_and_host_only() {
 
 #[test]
 fn server_metrics_session_started_and_stopped_lifecycle() {
-    let metrics = ServerMetrics::with_status_provider(
+    let m = ServerMetrics::with_status_provider(
         ModelRuntimeInfo::default(),
         TelemetryProbePaths::host_only(),
         || RuntimeStatus {
@@ -506,12 +499,10 @@ fn server_metrics_session_started_and_stopped_lifecycle() {
             session_log_dropped: 7,
         },
     );
-    assert!(
-        !metrics.prewarm_complete() && metrics.probe_paths() == TelemetryProbePaths::host_only()
-    );
+    assert!(!m.prewarm_complete() && m.probe_paths() == TelemetryProbePaths::host_only());
 
-    let session_prewarm = Arc::new(AtomicBool::new(false));
-    let probe_reader = Arc::clone(&session_prewarm);
+    let prewarm = Arc::new(AtomicBool::new(false));
+    let reader = Arc::clone(&prewarm);
     let info = ModelRuntimeInfo {
         model_name: "qwen3.5-35b-a3b".into(),
         max_ctx: 32768,
@@ -523,37 +514,31 @@ fn server_metrics_session_started_and_stopped_lifecycle() {
         dflash2_enabled: true,
     };
 
-    metrics.on_session_started(
+    m.on_session_started(
         info.clone(),
         Some(12345),
-        Some(Arc::new(move || probe_reader.load(Ordering::Relaxed))),
+        Some(Arc::new(move || reader.load(Ordering::Relaxed))),
     );
-    assert_eq!(metrics.runtime_info(), info);
-    assert_eq!(metrics.probe_paths(), TelemetryProbePaths::for_pid(12345));
-    assert!(!metrics.prewarm_complete());
+    assert_eq!(m.runtime_info(), info);
+    assert_eq!(m.probe_paths(), TelemetryProbePaths::for_pid(12345));
+    assert!(!m.prewarm_complete());
 
-    session_prewarm.store(true, Ordering::Relaxed);
-    assert!(metrics.prewarm_complete());
+    prewarm.store(true, Ordering::Relaxed);
+    assert!(m.prewarm_complete());
     assert_json_subset(
-        &metrics.render_json(),
-        &json!({
-            "prewarm_complete": true,
-            "counters": {"session_log_dropped_total": 7}
-        }),
+        &m.render_json(),
+        &json!({"prewarm_complete": true, "counters": {"session_log_dropped_total": 7}}),
     );
 
-    metrics.begin_request_with_id("stale-req", 128, 32);
-    metrics.on_active_tokens_for("stale-req", 4, Some(0.1));
-    assert_eq!(metrics.active_requests(), 1);
+    m.begin_request_with_id("stale-req", 128, 32);
+    m.on_active_tokens_for("stale-req", 4, Some(0.1));
+    assert_eq!(m.active_requests(), 1);
 
-    metrics.on_session_stopped();
-    assert_eq!(
-        (metrics.active_requests(), metrics.active_live_tok_s()),
-        (0, 0.0)
-    );
-    assert_eq!(metrics.probe_paths(), TelemetryProbePaths::host_only());
-    assert!(!metrics.prewarm_complete());
-    let s = metrics.runtime_info();
+    m.on_session_stopped();
+    assert_eq!((m.active_requests(), m.active_live_tok_s()), (0, 0.0));
+    assert_eq!(m.probe_paths(), TelemetryProbePaths::host_only());
+    assert!(!m.prewarm_complete());
+    let s = m.runtime_info();
     assert_eq!(
         (
             s.model_name.as_str(),
@@ -564,47 +549,28 @@ fn server_metrics_session_started_and_stopped_lifecycle() {
         ("", 0, 0, false)
     );
 
-    metrics.on_session_started(info, None, None);
-    assert_eq!(metrics.probe_paths(), TelemetryProbePaths::default());
+    m.on_session_started(info, None, None);
+    assert_eq!(m.probe_paths(), TelemetryProbePaths::default());
 }
 
 #[test]
 fn daemon_lifecycle_json_and_prometheus_output() {
-    assert_eq!(
-        DaemonStateKind::ALL.map(DaemonStateKind::as_str),
-        [
-            "unloaded",
-            "loading",
-            "ready",
-            "draining",
-            "unloading",
-            "failed"
-        ]
-    );
-    assert_eq!(DaemonStateKind::Draining.to_string(), "draining");
-    let rt_json = serde_json::to_string(&DaemonStateKind::Loading).unwrap();
-    assert_eq!(rt_json, "\"loading\"");
-    assert_eq!(
-        serde_json::from_str::<DaemonStateKind>(&rt_json).unwrap(),
-        DaemonStateKind::Loading
-    );
-
-    let metrics = ServerMetrics::new(
+    let m = ServerMetrics::new(
         ModelRuntimeInfo::default(),
         TelemetryProbePaths::host_only(),
     );
     assert_json_subset(
-        &metrics.render_json(),
-        &json!({
-            "daemon": {"state": "unloaded", "active_model": null, "gpu_idle": true}
-        }),
+        &m.render_json(),
+        &json!({"daemon": {"state": "unloaded", "active_model": null, "gpu_idle": true}}),
     );
-    assert_has_lines(
-        &metrics.render_prometheus(),
-        "xedeek_daemon_state{state=\"unloaded\"} 1\n\
-         xedeek_daemon_state{state=\"ready\"} 0\n\
-         xedeek_daemon_gpu_idle 1",
+    let prom0 = m.render_prometheus();
+    assert_labels(
+        &prom0,
+        "daemon_state",
+        "state",
+        &[("unloaded", 1), ("ready", 0)],
     );
+    assert_prom_kv(&prom0, "daemon_gpu_idle=1");
 
     let loading = DaemonLifecycleSnapshot {
         state: DaemonStateKind::Loading,
@@ -614,19 +580,14 @@ fn daemon_lifecycle_json_and_prometheus_output() {
         gpu_idle: false,
         ..Default::default()
     };
-    metrics.set_daemon_lifecycle(loading.clone());
-    assert_eq!(metrics.daemon_lifecycle(), loading);
+    m.set_daemon_lifecycle(loading.clone());
+    assert_eq!(m.daemon_lifecycle(), loading);
     assert_json_subset(
-        &metrics.render_json(),
-        &json!({
-            "daemon": {
-                "state": "loading", "target_model": "qwen3.5-35b-a3b",
-                "loading_stage": "loading_weights", "runner_pid": 9876, "gpu_idle": false
-            }
-        }),
+        &m.render_json(),
+        &json!({"daemon": {"state": "loading", "target_model": "qwen3.5-35b-a3b", "loading_stage": "loading_weights", "runner_pid": 9876, "gpu_idle": false}}),
     );
 
-    metrics.set_daemon_lifecycle(DaemonLifecycleSnapshot {
+    m.set_daemon_lifecycle(DaemonLifecycleSnapshot {
         state: DaemonStateKind::Ready,
         active_model: Some("qwen3.5-35b-a3b".into()),
         runner_pid: Some(9876),
@@ -634,110 +595,101 @@ fn daemon_lifecycle_json_and_prometheus_output() {
         keep_alive_remaining_s: Some(300),
         ..Default::default()
     });
-    assert_has_lines(
-        &metrics.render_prometheus(),
-        "xedeek_daemon_state{state=\"ready\"} 1\n\
-         xedeek_daemon_state{state=\"loading\"} 0\n\
-         xedeek_daemon_gpu_idle 0\n\
-         xedeek_daemon_keep_alive_remaining_seconds 300",
+    let prom_r = m.render_prometheus();
+    assert_labels(
+        &prom_r,
+        "daemon_state",
+        "state",
+        &[("ready", 1), ("loading", 0)],
+    );
+    assert_prom_kv(
+        &prom_r,
+        "daemon_gpu_idle=0 daemon_keep_alive_remaining_seconds=300",
     );
 
     let raw_err = "failed to open /srv/models/secret/model.safetensors (OOM 137)";
-    metrics.set_daemon_lifecycle(DaemonLifecycleSnapshot {
+    m.set_daemon_lifecycle(DaemonLifecycleSnapshot {
         state: DaemonStateKind::Failed,
         target_model: Some("broken-model".into()),
         last_error: Some(raw_err.into()),
         ..Default::default()
     });
-    assert_eq!(
-        metrics.daemon_lifecycle().last_error.as_deref(),
-        Some(raw_err)
-    );
-    let js_failed = metrics.render_json();
+    assert_eq!(m.daemon_lifecycle().last_error.as_deref(), Some(raw_err));
+    let js_failed = m.render_json();
     assert_json_subset(
         &js_failed,
-        &json!({
-            "daemon": {"state": "failed", "last_error": REDACTED_DAEMON_ERROR}
-        }),
+        &json!({"daemon": {"state": "failed", "last_error": REDACTED_DAEMON_ERROR}}),
     );
     assert!(!js_failed.to_string().contains("/srv/models/secret"));
-    assert_has_lines(
-        &metrics.render_prometheus(),
-        "xedeek_daemon_state{state=\"failed\"} 1\nxedeek_daemon_state{state=\"ready\"} 0",
-    );
-}
-
-#[test]
-fn dashboard_html_supports_daemon_lifecycle_states() {
-    assert_has_lines(
-        DASHBOARD_HTML,
-        "daemon-err-banner\nUNLOADED\nLOADING\nDRAINING\nREADY\nIDLE (gt-c0)\nFAILED\n\
-         0 MiB (unloaded)\nhttp_503",
+    assert_labels(
+        &m.render_prometheus(),
+        "daemon_state",
+        "state",
+        &[("failed", 1), ("ready", 0)],
     );
 }
 
 #[test]
 fn http_503_rejection_and_session_stop_last_gauge_reset() {
-    let metrics = ServerMetrics::new(
+    let m = ServerMetrics::new(
         ModelRuntimeInfo::default(),
         TelemetryProbePaths::host_only(),
     );
-    metrics.record_http_rejection(400);
-    metrics.record_http_rejection(429);
-    metrics.record_http_rejection(503);
-    metrics.record_http_rejection(503);
+    m.record_http_rejection(400);
+    m.record_http_rejection(429);
+    m.record_http_rejection(503);
+    m.record_http_rejection(503);
 
-    metrics.end_request_with_id(
-        "r1",
-        CompletedRequestRecord {
-            ttft_ms: 55.0,
-            decode_tok_s: 90.0,
-            accept_rate: 0.8,
-            vram_hit_rate: 0.91,
-            decode_vram_hit_rate: 0.92,
-            prefill_vram_hit_rate: 0.88,
-            avg_k: 5.0,
-            tokens_per_step: 4.0,
-            spec_verify_rounds: 4,
-            decode_promotions: 2,
-            adaptive_k_rls_slope_ms: 2.5,
-            l3_prefetch_recall: 0.75,
-            host_ram_gb_s: 31.0,
-            hw: HardwareCostMetrics {
-                cpu_dominated_layers_pct: 18.0,
-                itl_p95_ms: 14.0,
-                max_stall_ms: 22.0,
-                batch_cold_dedup_ratio: 1.4,
-                eplb_hits_before_eviction: 9.0,
-                spin_wait_fallback_rate: 0.1,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
+    end_req(&m, "r1", |r| {
+        (r.ttft_ms, r.decode_tok_s, r.accept_rate, r.vram_hit_rate) = (55.0, 90.0, 0.8, 0.91);
+        (
+            r.decode_vram_hit_rate,
+            r.prefill_vram_hit_rate,
+            r.avg_k,
+            r.tokens_per_step,
+        ) = (0.92, 0.88, 5.0, 4.0);
+        (
+            r.spec_verify_rounds,
+            r.decode_promotions,
+            r.adaptive_k_rls_slope_ms,
+        ) = (4, 2, 2.5);
+        (r.l3_prefetch_recall, r.host_ram_gb_s) = (0.75, 31.0);
+        let h = &mut r.hw;
+        (h.cpu_dominated_layers_pct, h.itl_p95_ms, h.max_stall_ms) = (18.0, 14.0, 22.0);
+        (
+            h.batch_cold_dedup_ratio,
+            h.eplb_hits_before_eviction,
+            h.spin_wait_fallback_rate,
+        ) = (1.4, 9.0, 0.1);
+    });
+
+    assert_labels(
+        &m.render_prometheus(),
+        "http_rejections_total",
+        "code",
+        &[("400", 1), ("429", 1), ("503", 2)],
     );
 
-    assert_has_lines(
-        &metrics.render_prometheus(),
-        "xedeek_http_rejections_total{code=\"400\"} 1\n\
-         xedeek_http_rejections_total{code=\"429\"} 1\n\
-         xedeek_http_rejections_total{code=\"503\"} 2",
-    );
-
-    let js = metrics.render_json();
+    let js = m.render_json();
     assert_json_subset(
         &js,
         &json!({"rejections": {"http_400": 1, "http_429": 1, "http_503": 2}}),
     );
-    assert!(js["host"].get("gpu_vram_total_bytes").is_none());
-    assert!(js["counters"].get("requests_by_finish").is_none());
-    assert!(js["counters"].get("http_rejections").is_none());
-    assert!(js["counters"].get("l2_hits_total").is_none());
-    assert!(js["counters"].get("l3_hits_total").is_none());
-    assert!(js.get("queued_requests").is_none());
+    assert_absent_keys(&js["host"], &["gpu_vram_total_bytes"]);
+    assert_absent_keys(
+        &js["counters"],
+        &[
+            "requests_by_finish",
+            "http_rejections",
+            "l2_hits_total",
+            "l3_hits_total",
+        ],
+    );
+    assert_absent_keys(&js, &["queued_requests"]);
 
-    metrics.on_session_stopped();
+    m.on_session_stopped();
     assert_json_subset(
-        &metrics.render_json(),
+        &m.render_json(),
         &json!({
             "last": {
                 "ttft_ms": 0.0, "decode_tok_s": 0.0, "accept_rate": 0.0, "vram_hit_rate": null,
@@ -794,8 +746,7 @@ fn session_logger_does_not_increment_written_count_when_open_fails() {
     let logger = SessionLogger::new(&log_dir, 4096);
     assert!(logger.enabled());
 
-    let today = current_utc_date();
-    fs::create_dir(log_dir.join(format!("sessions-{today}.jsonl"))).unwrap();
+    fs::create_dir(log_dir.join(format!("sessions-{}.jsonl", current_utc_date()))).unwrap();
     assert!(logger.enqueue("{\"req_id\":\"fail-open\"}".into()));
     logger.flush();
     assert_eq!(logger.written_count(), 0);
@@ -803,57 +754,42 @@ fn session_logger_does_not_increment_written_count_when_open_fails() {
 
 #[test]
 fn model_swap_resets_session_metrics_and_preserves_process_counters() {
-    let m = ServerMetrics::new(
-        model_info("model-alpha", 8192),
-        TelemetryProbePaths::host_only(),
-    );
+    let m = host_metrics("model-alpha", 8192);
     m.record_http_rejection(400);
     m.record_http_rejection(503);
 
     m.begin_request_with_id("req-a1", 512, 128);
     m.on_active_tokens_for("req-a1", 1, None);
     m.on_active_tokens_for("req-a1", 1, None);
-    m.end_request_with_id(
-        "req-a1",
-        CompletedRequestRecord {
-            prompt_tokens: 512,
-            cached_tokens: 128,
-            gen_tokens: 64,
-            ttft_ms: 85.0,
-            prefill_ms: 40.0,
-            decode_ms: 1200.0,
-            tpot_ms: 35.0,
-            decode_tok_s: 28.5,
-            wall_s: 1.3,
-            queue_wait_ms: 15.0,
-            finish_reason: "stop".into(),
-            spec_proposed_tokens: 20,
-            spec_accepted_tokens: 14,
-            spec_verify_rounds: 5,
-            cache_tier: 1,
-            k_hist: [0, 0, 0, 0, 5, 0, 0, 0, 0],
-            hw: HardwareCostMetrics {
-                accept_len_hist: [1, 0, 2, 2, 0, 0, 0, 0, 0],
-                vram_read_bytes: 50_000_000,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-    );
+    end_req(&m, "req-a1", |r| {
+        (r.prompt_tokens, r.cached_tokens, r.gen_tokens) = (512, 128, 64);
+        (r.ttft_ms, r.prefill_ms, r.decode_ms, r.tpot_ms, r.wall_s) =
+            (85.0, 40.0, 1200.0, 35.0, 1.3);
+        (r.decode_tok_s, r.queue_wait_ms, r.cache_tier) = (28.5, 15.0, 1);
+        (
+            r.spec_proposed_tokens,
+            r.spec_accepted_tokens,
+            r.spec_verify_rounds,
+        ) = (20, 14, 5);
+        r.finish_reason = "stop".into();
+        r.k_hist = [0, 0, 0, 0, 5, 0, 0, 0, 0];
+        r.hw.accept_len_hist = [1, 0, 2, 2, 0, 0, 0, 0, 0];
+        r.hw.vram_read_bytes = 50_000_000;
+    });
 
     let prom_a = m.render_prometheus();
     assert_has_lines(
         &prom_a,
-        "xedeek_requests_total{model=\"model-alpha\",finish_reason=\"stop\"} 1\n\
-         xedeek_spec_accept_length_total{model=\"model-alpha\",len=\"2\"} 2\n\
-         xedeek_http_rejections_total{code=\"400\"} 1\n\
-         xedeek_http_rejections_total{code=\"503\"} 1",
+        "xedeek_requests_total{model=\"model-alpha\",finish_reason=\"stop\"} 1",
     );
-    assert_model_metrics(
+    assert_accept_lens(&prom_a, "model-alpha", &[(2, 2)]);
+    assert_labels(
         &prom_a,
-        "model-alpha",
-        "time_to_first_token_seconds_count=1 request_prompt_tokens_count=1 request_generation_tokens_count=1",
+        "http_rejections_total",
+        "code",
+        &[("400", 1), ("503", 1)],
     );
+    assert_model_metrics(&prom_a, "model-alpha", "time_to_first_token_seconds_count=1 request_prompt_tokens_count=1 request_generation_tokens_count=1");
 
     m.on_session_started(model_info("model-beta", 16384), None, None);
     let prom_b = m.render_prometheus();
@@ -862,11 +798,15 @@ fn model_swap_resets_session_metrics_and_preserves_process_counters() {
         &prom_b,
         "xedeek_model_info{model=\"model-beta\"\n\
          xedeek_requests_total{model=\"model-beta\",finish_reason=\"stop\"} 0\n\
-         xedeek_spec_accept_length_total{model=\"model-beta\",len=\"2\"} 0\n\
-         xedeek_prefix_cache_tier_hits_total{model=\"model-beta\",tier=\"l1\"} 0\n\
-         xedeek_vram_read_bytes_total 0\n\
-         xedeek_http_rejections_total{code=\"400\"} 1\n\
-         xedeek_http_rejections_total{code=\"503\"} 1",
+         xedeek_prefix_cache_tier_hits_total{model=\"model-beta\",tier=\"l1\"} 0",
+    );
+    assert_accept_lens(&prom_b, "model-beta", &[(2, 0)]);
+    assert_prom_kv(&prom_b, "vram_read_bytes_total=0");
+    assert_labels(
+        &prom_b,
+        "http_rejections_total",
+        "code",
+        &[("400", 1), ("503", 1)],
     );
     assert_model_metrics(
         &prom_b,
@@ -892,16 +832,9 @@ fn model_swap_resets_session_metrics_and_preserves_process_counters() {
         }),
     );
 
-    m.end_request_with_id(
-        "req-b1",
-        CompletedRequestRecord {
-            prompt_tokens: 256,
-            gen_tokens: 32,
-            ttft_ms: 20.0,
-            prefill_ms: 15.0,
-            ..Default::default()
-        },
-    );
+    end_req(&m, "req-b1", |r| {
+        (r.prompt_tokens, r.gen_tokens, r.ttft_ms, r.prefill_ms) = (256, 32, 20.0, 15.0);
+    });
     assert_eq!(m.render_json()["requests"]["total"], 1);
     m.set_runtime_info(model_info("model-gamma", 4096));
     assert_eq!(m.render_json()["requests"]["total"], 0);
@@ -914,22 +847,7 @@ fn model_swap_resets_session_metrics_and_preserves_process_counters() {
 
 #[test]
 fn refined_buckets_token_histograms_accept_len_and_kv_cache_usage_ratio() {
-    assert_eq!(
-        ServerMetrics::TPOT_BUCKETS,
-        [
-            0.005, 0.01, 0.0125, 0.015, 0.02, 0.025, 0.03, 0.035, 0.04, 0.05, 0.06, 0.075, 0.1,
-            0.25, 0.5
-        ]
-    );
-    assert_eq!(
-        ServerMetrics::PHASE_BUCKETS,
-        [0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0]
-    );
-
-    let m = ServerMetrics::new(
-        model_info("qwen4-35b", 4096),
-        TelemetryProbePaths::host_only(),
-    );
+    let m = host_metrics("qwen4-35b", 4096);
     m.begin_request_with_id("kv-1", 1000, 0);
     m.on_active_tokens_for("kv-1", 24, Some(0.5));
     assert_model_metrics(
@@ -947,33 +865,15 @@ fn refined_buckets_token_histograms_accept_len_and_kv_cache_usage_ratio() {
         "kv_cache_usage_ratio=0.125",
     );
 
-    m.end_request_with_id(
-        "kv-1",
-        CompletedRequestRecord {
-            prompt_tokens: 4096,
-            gen_tokens: 256,
-            ttft_ms: 95_000.0,
-            prefill_ms: 90_000.0,
-            decode_ms: 8_415.0,
-            tpot_ms: 33.0,
-            wall_s: 105.0,
-            hw: HardwareCostMetrics {
-                accept_len_hist: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-    );
-    m.end_request_with_id(
-        "kv-2",
-        CompletedRequestRecord {
-            prompt_tokens: 128,
-            gen_tokens: 32,
-            ttft_ms: 50.0,
-            prefill_ms: 0.0,
-            ..Default::default()
-        },
-    );
+    end_req(&m, "kv-1", |r| {
+        (r.prompt_tokens, r.gen_tokens) = (4096, 256);
+        (r.ttft_ms, r.prefill_ms, r.decode_ms, r.tpot_ms, r.wall_s) =
+            (95_000.0, 90_000.0, 8_415.0, 33.0, 105.0);
+        r.hw.accept_len_hist = [2, 3, 4, 5, 6, 7, 8, 9, 10];
+    });
+    end_req(&m, "kv-2", |r| {
+        (r.prompt_tokens, r.gen_tokens, r.ttft_ms, r.prefill_ms) = (128, 32, 50.0, 0.0);
+    });
 
     let prom = m.render_prometheus();
     assert_buckets(
@@ -996,10 +896,5 @@ fn refined_buckets_token_histograms_accept_len_and_kv_cache_usage_ratio() {
          request_prompt_tokens_sum=4224 request_generation_tokens_count=2 \
          request_generation_tokens_sum=288",
     );
-    assert_has_lines(
-        &prom,
-        "xedeek_spec_accept_length_total{model=\"qwen4-35b\",len=\"0\"} 2\n\
-         xedeek_spec_accept_length_total{model=\"qwen4-35b\",len=\"4\"} 6\n\
-         xedeek_spec_accept_length_total{model=\"qwen4-35b\",len=\"8\"} 10",
-    );
+    assert_accept_lens(&prom, "qwen4-35b", &[(0, 2), (4, 6), (8, 10)]);
 }

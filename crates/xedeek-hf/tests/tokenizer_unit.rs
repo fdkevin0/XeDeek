@@ -1,93 +1,17 @@
 //! Unit tests for `xedeek-hf::tokenizer`.
 
-use serde_json::{json, Map, Value};
+mod common;
+
+use common::{added_tok, added_toks, make_synthetic_tokenizer_json, tok_with_sibling};
+use serde_json::{json, Value};
 use xedeek_hf::tokenizer::{
-    apply_chat_template, encode_chat_messages, extract_tool_calls, hash_chat_turn_fnv1a,
-    parse_chat_messages, AssistantTokenEntry, BpeTokenizer, ChatMessage, ChatStreamOutput,
-    ChatStreamParser, ChatTemplateStyle, IncrementalDetokenizer, ParsedToolCall, ThinkOutput,
-    ThinkStreamParser, ToolCallOutput, ToolCallStreamParser,
+    apply_chat_template, encode_chat_messages, hash_chat_turn_fnv1a, parse_chat_messages,
+    AssistantTokenEntry, BpeTokenizer, ChatMessage, ChatStreamOutput, ChatStreamParser,
+    ChatTemplateStyle, IncrementalDetokenizer, ParsedToolCall,
 };
-
-fn byte_level_char(b: u8) -> String {
-    let cp = match b {
-        33..=126 | 161..=172 | 174..=255 => u32::from(b),
-        _ => {
-            let extra = (0..b)
-                .filter(|v| !matches!(v, 33..=126 | 161..=172 | 174..=255))
-                .count() as u32;
-            256 + extra
-        }
-    };
-    char::from_u32(cp).unwrap().to_string()
-}
-
-fn added_tok(id: i64, content: &str, special: bool) -> Value {
-    json!({"id": id, "content": content, "special": special})
-}
-
-fn added_toks(specs: &[(i64, &str, bool)]) -> Value {
-    Value::Array(
-        specs
-            .iter()
-            .map(|&(id, c, sp)| added_tok(id, c, sp))
-            .collect(),
-    )
-}
-
-fn make_synthetic_tokenizer_json() -> Value {
-    let mut vocab = Map::new();
-    for b in 0..=255u8 {
-        vocab.insert(byte_level_char(b), json!(b));
-    }
-    let g = byte_level_char(0x20);
-    for (k, id) in [
-        ("he".to_owned(), 256),
-        ("ll".to_owned(), 257),
-        ("hell".to_owned(), 258),
-        ("hello".to_owned(), 259),
-        (format!("{g}w"), 260),
-        (format!("{g}wo"), 261),
-        (format!("{g}wor"), 262),
-        (format!("{g}worl"), 263),
-        (format!("{g}world"), 264),
-        (format!("{g}{g}"), 265),
-    ] {
-        vocab.insert(k, json!(id));
-    }
-    let merges = json!([
-        ["h", "e"],
-        ["l", "l"],
-        ["he", "ll"],
-        ["hell", "o"],
-        [g, "w"],
-        [format!("{g}w"), "o"],
-        [format!("{g}wo"), "r"],
-        [format!("{g}wor"), "l"],
-        [format!("{g}worl"), "d"],
-        [g, g]
-    ]);
-    let added = added_toks(&[
-        (300, "<|endoftext|>", true),
-        (301, "<|im_start|>", true),
-        (302, "<|im_end|>", true),
-        (303, "<think>", false),
-        (304, "</think>", false),
-    ]);
-    json!({"model": {"type": "BPE", "vocab": vocab, "merges": merges}, "added_tokens": added})
-}
 
 fn tok_from(v: Value) -> BpeTokenizer {
     BpeTokenizer::from_json_value(v).unwrap()
-}
-
-fn tok_with_sibling(tok_json: &Value, sibling: Option<(&str, &str)>) -> BpeTokenizer {
-    let dir = tempfile::tempdir().unwrap();
-    let tok_path = dir.path().join("tokenizer.json");
-    std::fs::write(&tok_path, serde_json::to_string(tok_json).unwrap()).unwrap();
-    if let Some((name, content)) = sibling {
-        std::fs::write(dir.path().join(name), content).unwrap();
-    }
-    BpeTokenizer::from_file(&tok_path).unwrap()
 }
 
 fn tok_with_jinja(tok_json: &Value, jinja: &str) -> BpeTokenizer {
@@ -110,34 +34,6 @@ fn assert_stream(
         assert_eq!(got.name, name);
         assert_eq!(got.arguments, args);
     }
-}
-
-fn run_think_stream(initially_in_think: bool, chunks: &[&str]) -> ThinkOutput {
-    let mut p = ThinkStreamParser::new(initially_in_think);
-    let mut out = ThinkOutput::default();
-    for c in chunks {
-        let o = p.push(c);
-        out.reasoning.push_str(&o.reasoning);
-        out.content.push_str(&o.content);
-    }
-    let f = p.flush();
-    out.reasoning.push_str(&f.reasoning);
-    out.content.push_str(&f.content);
-    out
-}
-
-fn run_tool_stream(chunks: &[&str]) -> ToolCallOutput {
-    let mut sp = ToolCallStreamParser::new();
-    let mut out = ToolCallOutput::default();
-    for c in chunks {
-        let o = sp.push(c);
-        out.content.push_str(&o.content);
-        out.tool_calls.extend(o.tool_calls);
-    }
-    let f = sp.flush();
-    out.content.push_str(&f.content);
-    out.tool_calls.extend(f.tool_calls);
-    out
 }
 
 fn run_chat_stream(
@@ -376,8 +272,10 @@ fn chat_templates_and_think_stream_parser() {
         "<|message_system|><|content_text|>Be concise.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hi<|end_message|>"
     );
 
-    let o = run_think_stream(
+    let (o, _) = run_chat_stream(
+        ChatTemplateStyle::Qwen3,
         false,
+        None,
         &[
             "<thi",
             "nk>\n",
@@ -395,33 +293,54 @@ fn chat_templates_and_think_stream_parser() {
 
 #[test]
 fn tool_calls_xml_json_key_order_and_streaming() {
-    let mut text = "<tool_call>\n<function=search>\n<parameter=zebra>\nfirst\n</parameter>\n\
-        <parameter=alpha>\n2\n</parameter>\n<parameter=middle>\ntrue\n</parameter>\n\
-        </function>\n</tool_call>\n\
-        <tool_call>\n{\"name\":\"ping\",\"arguments\":{\"host\":\"localhost\"}}\n</tool_call>"
-        .to_owned();
-    let calls = extract_tool_calls(&mut text);
-    assert_eq!(calls.len(), 2);
-    assert_eq!(text, "");
-    assert_eq!(calls[0].name, "search");
-    assert_eq!(
-        calls[0].arguments,
-        "{\"zebra\":\"first\",\"alpha\":2,\"middle\":true}"
+    let (batch, _) = run_chat_stream(
+        ChatTemplateStyle::Qwen3,
+        true,
+        None,
+        &[
+            "<tool_call>\n<function=search>\n<parameter=zebra>\nfirst\n</parameter>\n\
+            <parameter=alpha>\n2\n</parameter>\n<parameter=middle>\ntrue\n</parameter>\n\
+            </function>\n</tool_call>\n\
+            <tool_call>\n{\"name\":\"ping\",\"arguments\":{\"host\":\"localhost\"}}\n</tool_call>",
+        ],
     );
-    assert_eq!(calls[1].name, "ping");
+    assert_eq!(batch.content.trim(), "");
+    assert_stream(
+        &batch,
+        "",
+        &batch.content,
+        &[
+            (
+                "",
+                "search",
+                "{\"zebra\":\"first\",\"alpha\":2,\"middle\":true}",
+            ),
+            ("", "ping", "{\"host\":\"localhost\"}"),
+        ],
+    );
 
-    let out = run_tool_stream(&[
+    let (out, _) = run_chat_stream(
+        ChatTemplateStyle::Qwen3,
+        true,
+        None,
+        &[
+            "Wait ",
+            "<tool_",
+            "call>\n<function=get_weather>\n<parameter=city>\n",
+            "Tokyo\n</parameter>\n</function>\n</tool",
+            "_call>",
+            "<tool_call>{\"name\":\"time\",\"arguments\":{}}</tool_call>",
+        ],
+    );
+    assert_stream(
+        &out,
+        "",
         "Wait ",
-        "<tool_",
-        "call>\n<function=get_weather>\n<parameter=city>\n",
-        "Tokyo\n</parameter>\n</function>\n</tool",
-        "_call>",
-        "<tool_call>{\"name\":\"time\",\"arguments\":{}}</tool_call>",
-    ]);
-    assert_eq!(out.content, "Wait ");
-    assert_eq!(out.tool_calls.len(), 2);
-    assert_eq!(out.tool_calls[0].name, "get_weather");
-    assert_eq!(out.tool_calls[1].name, "time");
+        &[
+            ("", "get_weather", "{\"city\":\"Tokyo\"}"),
+            ("", "time", "{}"),
+        ],
+    );
 }
 
 #[test]
@@ -489,23 +408,13 @@ fn sliding_window_incremental_detokenizer_matches_full_decode_over_long_stream()
 }
 
 #[test]
-fn tool_call_stream_parser_caps_unclosed_buffer_and_supports_deterministic_ids() {
-    let mut det = ToolCallStreamParser::new().with_id_prefix("det");
+fn chat_stream_parser_supports_deterministic_tool_call_ids() {
+    let mut det =
+        ChatStreamParser::new(ChatTemplateStyle::Qwen3, false, true).with_id_prefix("det");
     let c1 = det.push("<tool_call>{\"name\":\"ping\",\"arguments\":{}}</tool_call>");
     let c2 = det.push("<tool_call>{\"name\":\"pong\",\"arguments\":{}}</tool_call>");
     assert_eq!(c1.tool_calls[0].id, "det_1");
     assert_eq!(c2.tool_calls[0].id, "det_2");
-
-    let mut capped = ToolCallStreamParser::new().with_max_buffer_bytes(16);
-    let o_open = capped.push("hi <tool_call>0123456789");
-    assert_eq!(o_open.content, "hi ");
-    assert_eq!(o_open.tool_calls, []);
-    let o_overflow = capped.push("abcdefg");
-    assert_eq!(o_overflow.content, "<tool_call>0123456789abcdefg");
-    assert_eq!(o_overflow.tool_calls, []);
-    let o_next = capped.push("<tool_call>{\"name\":\"ok\",\"arguments\":{}}</tool_call>");
-    assert_eq!(o_next.tool_calls.len(), 1);
-    assert_eq!(o_next.tool_calls[0].name, "ok");
 }
 
 #[test]

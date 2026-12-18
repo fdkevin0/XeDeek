@@ -1,9 +1,8 @@
-#include "kernels/esimd_gqa_rope.hpp"
-
 #include <cstdint>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/sycl.hpp>
 
+#include "kernels/esimd_abi_types.hpp"
 #include "kernels/esimd_lsc_props.hpp"
 
 namespace xedeek::kernels {
@@ -1106,63 +1105,90 @@ ESIMD_INLINE void gqa_sparse_kv_loop_256(
   }
 }
 
+template <AttnGateType kGateType, bool kHasGate, bool kDualSource>
+ESIMD_INLINE void gqa_sparse_decode_256_run(
+    int wg, int s, int n_heads, int gqa_ratio, const int32_t* row_counts, const sycl::half* q_rot,
+    int q_dim, const int32_t* row_slots, int row_slot_stride, int n_kv_heads, int vram_cap_tokens,
+    const int32_t* page_table_v, const int8_t* k_pages_v, const sycl::half* k_scales_v,
+    const int8_t* v_pages_v, const sycl::half* v_scales_v, const int32_t* page_table_h,
+    const int8_t* k_pages_h, const sycl::half* k_scales_h, const int8_t* v_pages_h,
+    const sycl::half* v_scales_h, const sycl::half* attn_gate, sycl::half* attn_out) {
+  constexpr int kSplitKv = 16;
+  esimd::slm_init<128u + static_cast<uint32_t>(kSplitKv) * 256u * 4u>();
+  const int tok = wg / n_heads, head = wg % n_heads, kvh = head / gqa_ratio;
+  int kv_begin = 0, kv_end = 0;
+  compute_split_range(row_counts[tok], s, kSplitKv, kv_begin, kv_end);
+  float m_max = -1e30f, l_sum = 0.0f;
+  esimd::simd<float, 64> o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+  gqa_sparse_kv_loop_256<kDualSource, false>(
+      kv_begin, kv_end, tok, head, kvh, q_dim, n_kv_heads, row_slot_stride, vram_cap_tokens, q_rot,
+      row_slots, k_pages_v, k_scales_v, v_pages_v, v_scales_v, page_table_v, k_pages_h, k_scales_h,
+      v_pages_h, v_scales_h, page_table_h, m_max, l_sum, o0, o1, o2, o3);
+  gqa_decode_256_slm_merge_and_store<kHasGate ? kGateType : AttnGateType::kNone, kHasGate>(
+      s, tok, head, q_dim, m_max, l_sum, o0, o1, o2, o3, attn_gate, attn_out);
+}
+
+template <int kSplitKv, int kSubSplits, bool kDualSource>
+ESIMD_INLINE void gqa_sparse_split_s1_run(int wg, int lid, int gqa_ratio, int n_kv_heads,
+                                          const int32_t* row_counts, const sycl::half* q_rot,
+                                          int q_dim, const int32_t* row_slots, int row_slot_stride,
+                                          int vram_cap_tokens, const int32_t* page_table_v,
+                                          const int8_t* k_pages_v, const sycl::half* k_scales_v,
+                                          const int8_t* v_pages_v, const sycl::half* v_scales_v,
+                                          const int32_t* page_table_h, const int8_t* k_pages_h,
+                                          const sycl::half* k_scales_h, const int8_t* v_pages_h,
+                                          const sycl::half* v_scales_h, int m, int n_heads,
+                                          float* split_scratch) {
+  esimd::slm_init<64u * (8u + 128u * sizeof(float))>();
+  const int sub = lid / gqa_ratio, q_local = lid % gqa_ratio;
+  const int p = wg % kSplitKv, wg_kv = wg / kSplitKv;
+  const int tok = wg_kv / n_kv_heads, kvh = wg_kv % n_kv_heads;
+  const int head = kvh * gqa_ratio + q_local;
+  int kv_begin = 0, kv_end = 0;
+  compute_split_range(row_counts[tok], p * kSubSplits + sub, kSplitKv * kSubSplits, kv_begin,
+                      kv_end);
+  float m_max = -1e30f, l_sum = 0.0f;
+  esimd::simd<float, 64> o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+  gqa_sparse_kv_loop_256<kDualSource, true>(
+      kv_begin, kv_end, tok, head, kvh, q_dim, n_kv_heads, row_slot_stride, vram_cap_tokens, q_rot,
+      row_slots, k_pages_v, k_scales_v, v_pages_v, v_scales_v, page_table_v, k_pages_h, k_scales_h,
+      v_pages_h, v_scales_h, page_table_h, m_max, l_sum, o0, o1, o2, o3);
+  gqa_split_s1_slm_merge_256<kSplitKv, kSubSplits>(q_local, sub, tok, head, p, m, n_heads, m_max,
+                                                   l_sum, o0, o1, o2, o3, split_scratch);
+}
+
 template <AttnGateType kGateType, bool kHasGate>
 inline sycl::event launch_qwen38_gqa_sparse_decode_256_impl(
     sycl::queue& q, const sycl::half* q_rot, const sycl::half* attn_gate, const int8_t* k_pages,
     const sycl::half* k_scales, const int8_t* v_pages, const sycl::half* v_scales,
     const int32_t* page_table, const int32_t* row_slots, const int32_t* row_counts,
     int row_slot_stride, sycl::half* attn_out, int m, int n_heads, int n_kv_heads) {
-  constexpr int kHeadDim = 256;
-  constexpr int kChunk = 64;
   constexpr int kSplitKv = 16;
-  constexpr uint32_t kTotalSlmBytes = 128u + static_cast<uint32_t>(kSplitKv) * kHeadDim * 4u;
-
-  const int gqa_ratio = n_heads / n_kv_heads;
-  const int q_dim = n_heads * kHeadDim;
-  const size_t num_wgs = static_cast<size_t>(m) * n_heads;
-
+  const int gqa_ratio = n_heads / n_kv_heads, q_dim = n_heads * 256;
+  const auto range = sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(m) * n_heads * kSplitKv),
+                                       sycl::range<1>(kSplitKv));
   if constexpr (kHasGate) {
     return q.parallel_for(
-        sycl::nd_range<1>(sycl::range<1>(num_wgs * kSplitKv), sycl::range<1>(kSplitKv)),
-        [n_heads, gqa_ratio, row_counts, q_rot, q_dim, row_slots, row_slot_stride, n_kv_heads,
-         page_table, k_scales, v_scales, k_pages, v_pages, attn_gate,
-         attn_out](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-          esimd::slm_init<kTotalSlmBytes>();
-          const int wg = static_cast<int>(item.get_group(0));
-          const int s = static_cast<int>(item.get_local_id(0));
-          const int tok = wg / n_heads, head = wg % n_heads, kvh = head / gqa_ratio;
-          int kv_begin = 0, kv_end = 0;
-          compute_split_range(row_counts[tok], s, kSplitKv, kv_begin, kv_end);
-          float m_max = -1e30f, l_sum = 0.0f;
-          esimd::simd<float, kChunk> o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-          gqa_sparse_kv_loop_256<false, false>(
-              kv_begin, kv_end, tok, head, kvh, q_dim, n_kv_heads, row_slot_stride, 0, q_rot,
-              row_slots, k_pages, k_scales, v_pages, v_scales, page_table, nullptr, nullptr,
-              nullptr, nullptr, nullptr, m_max, l_sum, o0, o1, o2, o3);
-          gqa_decode_256_slm_merge_and_store<kGateType, true>(s, tok, head, q_dim, m_max, l_sum, o0,
-                                                              o1, o2, o3, attn_gate, attn_out);
+        range, [n_heads, gqa_ratio, row_counts, q_rot, q_dim, row_slots, row_slot_stride,
+                n_kv_heads, page_table, k_scales, v_scales, k_pages, v_pages, attn_gate,
+                attn_out](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+          gqa_sparse_decode_256_run<kGateType, true, false>(
+              static_cast<int>(item.get_group(0)), static_cast<int>(item.get_local_id(0)), n_heads,
+              gqa_ratio, row_counts, q_rot, q_dim, row_slots, row_slot_stride, n_kv_heads, 0,
+              page_table, k_pages, k_scales, v_pages, v_scales, nullptr, nullptr, nullptr, nullptr,
+              nullptr, attn_gate, attn_out);
         });
   } else {
     return q.parallel_for(
-        sycl::nd_range<1>(sycl::range<1>(num_wgs * kSplitKv), sycl::range<1>(kSplitKv)),
-        [n_heads, gqa_ratio, row_counts, q_rot, q_dim, row_slots, row_slot_stride, n_kv_heads,
-         page_table, k_scales, v_scales, k_pages, v_pages, attn_out](sycl::nd_item<1> item)
-            SYCL_ESIMD_KERNEL {
-              esimd::slm_init<kTotalSlmBytes>();
-              const int wg = static_cast<int>(item.get_group(0));
-              const int s = static_cast<int>(item.get_local_id(0));
-              const int tok = wg / n_heads, head = wg % n_heads, kvh = head / gqa_ratio;
-              int kv_begin = 0, kv_end = 0;
-              compute_split_range(row_counts[tok], s, kSplitKv, kv_begin, kv_end);
-              float m_max = -1e30f, l_sum = 0.0f;
-              esimd::simd<float, kChunk> o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-              gqa_sparse_kv_loop_256<false, false>(
-                  kv_begin, kv_end, tok, head, kvh, q_dim, n_kv_heads, row_slot_stride, 0, q_rot,
-                  row_slots, k_pages, k_scales, v_pages, v_scales, page_table, nullptr, nullptr,
-                  nullptr, nullptr, nullptr, m_max, l_sum, o0, o1, o2, o3);
-              gqa_decode_256_slm_merge_and_store<AttnGateType::kNone, false>(
-                  s, tok, head, q_dim, m_max, l_sum, o0, o1, o2, o3, nullptr, attn_out);
-            });
+        range, [n_heads, gqa_ratio, row_counts, q_rot, q_dim, row_slots, row_slot_stride,
+                n_kv_heads, page_table, k_scales, v_scales, k_pages, v_pages,
+                attn_out](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+          gqa_sparse_decode_256_run<kGateType, false, false>(
+              static_cast<int>(item.get_group(0)), static_cast<int>(item.get_local_id(0)), n_heads,
+              gqa_ratio, row_counts, q_rot, q_dim, row_slots, row_slot_stride, n_kv_heads, 0,
+              page_table, k_pages, k_scales, v_pages, v_scales, nullptr, nullptr, nullptr, nullptr,
+              nullptr, nullptr, attn_out);
+        });
   }
 }
 
@@ -1174,61 +1200,34 @@ inline sycl::event launch_qwen38_gqa_usm_sparse_decode_256_impl(
     const sycl::half* k_scales_h, const int8_t* v_pages_h, const sycl::half* v_scales_h,
     const int32_t* page_table_h, const int32_t* row_slots, const int32_t* row_counts,
     int row_slot_stride, sycl::half* attn_out, int m, int n_heads, int n_kv_heads) {
-  constexpr int kHeadDim = 256;
-  constexpr int kChunk = 64;
   constexpr int kSplitKv = 16;
-  constexpr uint32_t kTotalSlmBytes = 128u + static_cast<uint32_t>(kSplitKv) * kHeadDim * 4u;
-
-  const int gqa_ratio = n_heads / n_kv_heads;
-  const int q_dim = n_heads * kHeadDim;
-  const size_t num_wgs = static_cast<size_t>(m) * n_heads;
-
+  const int gqa_ratio = n_heads / n_kv_heads, q_dim = n_heads * 256;
+  const auto range = sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(m) * n_heads * kSplitKv),
+                                       sycl::range<1>(kSplitKv));
   if constexpr (kHasGate) {
     return q.parallel_for(
-        sycl::nd_range<1>(sycl::range<1>(num_wgs * kSplitKv), sycl::range<1>(kSplitKv)),
-        [n_heads, gqa_ratio, row_counts, q_rot, q_dim, row_slots, row_slot_stride, n_kv_heads,
-         vram_cap_tokens, page_table_v, k_pages_v, k_scales_v, v_pages_v, v_scales_v, page_table_h,
-         k_pages_h, k_scales_h, v_pages_h, v_scales_h, attn_gate, attn_out](sycl::nd_item<1> item)
-            SYCL_ESIMD_KERNEL {
-              esimd::slm_init<kTotalSlmBytes>();
-              const int wg = static_cast<int>(item.get_group(0));
-              const int s = static_cast<int>(item.get_local_id(0));
-              const int tok = wg / n_heads, head = wg % n_heads, kvh = head / gqa_ratio;
-              int kv_begin = 0, kv_end = 0;
-              compute_split_range(row_counts[tok], s, kSplitKv, kv_begin, kv_end);
-              float m_max = -1e30f, l_sum = 0.0f;
-              esimd::simd<float, kChunk> o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-              gqa_sparse_kv_loop_256<true, false>(
-                  kv_begin, kv_end, tok, head, kvh, q_dim, n_kv_heads, row_slot_stride,
-                  vram_cap_tokens, q_rot, row_slots, k_pages_v, k_scales_v, v_pages_v, v_scales_v,
-                  page_table_v, k_pages_h, k_scales_h, v_pages_h, v_scales_h, page_table_h, m_max,
-                  l_sum, o0, o1, o2, o3);
-              gqa_decode_256_slm_merge_and_store<kGateType, true>(
-                  s, tok, head, q_dim, m_max, l_sum, o0, o1, o2, o3, attn_gate, attn_out);
-            });
+        range, [n_heads, gqa_ratio, row_counts, q_rot, q_dim, row_slots, row_slot_stride,
+                n_kv_heads, vram_cap_tokens, page_table_v, k_pages_v, k_scales_v, v_pages_v,
+                v_scales_v, page_table_h, k_pages_h, k_scales_h, v_pages_h, v_scales_h, attn_gate,
+                attn_out](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+          gqa_sparse_decode_256_run<kGateType, true, true>(
+              static_cast<int>(item.get_group(0)), static_cast<int>(item.get_local_id(0)), n_heads,
+              gqa_ratio, row_counts, q_rot, q_dim, row_slots, row_slot_stride, n_kv_heads,
+              vram_cap_tokens, page_table_v, k_pages_v, k_scales_v, v_pages_v, v_scales_v,
+              page_table_h, k_pages_h, k_scales_h, v_pages_h, v_scales_h, attn_gate, attn_out);
+        });
   } else {
     return q.parallel_for(
-        sycl::nd_range<1>(sycl::range<1>(num_wgs * kSplitKv), sycl::range<1>(kSplitKv)),
-        [n_heads, gqa_ratio, row_counts, q_rot, q_dim, row_slots, row_slot_stride, n_kv_heads,
-         vram_cap_tokens, page_table_v, k_pages_v, k_scales_v, v_pages_v, v_scales_v, page_table_h,
-         k_pages_h, k_scales_h, v_pages_h, v_scales_h, attn_out](sycl::nd_item<1> item)
-            SYCL_ESIMD_KERNEL {
-              esimd::slm_init<kTotalSlmBytes>();
-              const int wg = static_cast<int>(item.get_group(0));
-              const int s = static_cast<int>(item.get_local_id(0));
-              const int tok = wg / n_heads, head = wg % n_heads, kvh = head / gqa_ratio;
-              int kv_begin = 0, kv_end = 0;
-              compute_split_range(row_counts[tok], s, kSplitKv, kv_begin, kv_end);
-              float m_max = -1e30f, l_sum = 0.0f;
-              esimd::simd<float, kChunk> o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-              gqa_sparse_kv_loop_256<true, false>(
-                  kv_begin, kv_end, tok, head, kvh, q_dim, n_kv_heads, row_slot_stride,
-                  vram_cap_tokens, q_rot, row_slots, k_pages_v, k_scales_v, v_pages_v, v_scales_v,
-                  page_table_v, k_pages_h, k_scales_h, v_pages_h, v_scales_h, page_table_h, m_max,
-                  l_sum, o0, o1, o2, o3);
-              gqa_decode_256_slm_merge_and_store<AttnGateType::kNone, false>(
-                  s, tok, head, q_dim, m_max, l_sum, o0, o1, o2, o3, nullptr, attn_out);
-            });
+        range, [n_heads, gqa_ratio, row_counts, q_rot, q_dim, row_slots, row_slot_stride,
+                n_kv_heads, vram_cap_tokens, page_table_v, k_pages_v, k_scales_v, v_pages_v,
+                v_scales_v, page_table_h, k_pages_h, k_scales_h, v_pages_h, v_scales_h,
+                attn_out](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+          gqa_sparse_decode_256_run<kGateType, false, true>(
+              static_cast<int>(item.get_group(0)), static_cast<int>(item.get_local_id(0)), n_heads,
+              gqa_ratio, row_counts, q_rot, q_dim, row_slots, row_slot_stride, n_kv_heads,
+              vram_cap_tokens, page_table_v, k_pages_v, k_scales_v, v_pages_v, v_scales_v,
+              page_table_h, k_pages_h, k_scales_h, v_pages_h, v_scales_h, nullptr, attn_out);
+        });
   }
 }
 
@@ -1238,43 +1237,21 @@ inline sycl::event launch_qwen38_gqa_sparse_decode_256_split_s1_impl(
     const int8_t* v_pages, const sycl::half* v_scales, const int32_t* page_table,
     const int32_t* row_slots, const int32_t* row_counts, int row_slot_stride, float* split_scratch,
     int m, int n_heads, int n_kv_heads) {
-  constexpr int kHeadDim = 256;
-  constexpr int kChunk = 64;
-  constexpr int kHalfDim = 128;
-  constexpr int kTotalSplits = kSplitKv * kSubSplits;
-  constexpr int kMaxLocal = 64;
-  constexpr uint32_t kTotalSlmBytes =
-      static_cast<uint32_t>(kMaxLocal) * (8u + static_cast<uint32_t>(kHalfDim) * sizeof(float));
-
-  const int gqa_ratio = n_heads / n_kv_heads;
-  const int q_dim = n_heads * kHeadDim;
+  const int gqa_ratio = n_heads / n_kv_heads, q_dim = n_heads * 256;
   const int local_size = gqa_ratio * kSubSplits;
   const size_t num_wgs = static_cast<size_t>(m) * n_kv_heads * kSplitKv;
-
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(num_wgs * static_cast<size_t>(local_size)),
                         sycl::range<1>(static_cast<size_t>(local_size))),
       [gqa_ratio, n_kv_heads, row_counts, q_rot, q_dim, row_slots, row_slot_stride, page_table,
-       k_scales, v_scales, k_pages, v_pages, m, n_heads,
-       split_scratch](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-        esimd::slm_init<kTotalSlmBytes>();
-        const int wg = static_cast<int>(item.get_group(0));
-        const int lid = static_cast<int>(item.get_local_id(0));
-        const int sub = lid / gqa_ratio, q_local = lid % gqa_ratio;
-        const int p = wg % kSplitKv, wg_kv = wg / kSplitKv;
-        const int tok = wg_kv / n_kv_heads, kvh = wg_kv % n_kv_heads;
-        const int head = kvh * gqa_ratio + q_local;
-        int kv_begin = 0, kv_end = 0;
-        compute_split_range(row_counts[tok], p * kSubSplits + sub, kTotalSplits, kv_begin, kv_end);
-        float m_max = -1e30f, l_sum = 0.0f;
-        esimd::simd<float, kChunk> o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-        gqa_sparse_kv_loop_256<false, true>(
-            kv_begin, kv_end, tok, head, kvh, q_dim, n_kv_heads, row_slot_stride, 0, q_rot,
-            row_slots, k_pages, k_scales, v_pages, v_scales, page_table, nullptr, nullptr, nullptr,
-            nullptr, nullptr, m_max, l_sum, o0, o1, o2, o3);
-        gqa_split_s1_slm_merge_256<kSplitKv, kSubSplits>(
-            q_local, sub, tok, head, p, m, n_heads, m_max, l_sum, o0, o1, o2, o3, split_scratch);
-      });
+       k_scales, v_scales, k_pages, v_pages, m, n_heads, split_scratch](sycl::nd_item<1> item)
+          SYCL_ESIMD_KERNEL {
+            gqa_sparse_split_s1_run<kSplitKv, kSubSplits, false>(
+                static_cast<int>(item.get_group(0)), static_cast<int>(item.get_local_id(0)),
+                gqa_ratio, n_kv_heads, row_counts, q_rot, q_dim, row_slots, row_slot_stride, 0,
+                page_table, k_pages, k_scales, v_pages, v_scales, nullptr, nullptr, nullptr,
+                nullptr, nullptr, m, n_heads, split_scratch);
+          });
 }
 
 template <int kSplitKv, int kSubSplits>
@@ -1285,19 +1262,9 @@ inline sycl::event launch_qwen38_gqa_usm_sparse_decode_256_split_s1_impl(
     const int8_t* v_pages_h, const sycl::half* v_scales_h, const int32_t* page_table_h,
     const int32_t* row_slots, const int32_t* row_counts, int row_slot_stride, float* split_scratch,
     int m, int n_heads, int n_kv_heads) {
-  constexpr int kHeadDim = 256;
-  constexpr int kChunk = 64;
-  constexpr int kHalfDim = 128;
-  constexpr int kTotalSplits = kSplitKv * kSubSplits;
-  constexpr int kMaxLocal = 64;
-  constexpr uint32_t kTotalSlmBytes =
-      static_cast<uint32_t>(kMaxLocal) * (8u + static_cast<uint32_t>(kHalfDim) * sizeof(float));
-
-  const int gqa_ratio = n_heads / n_kv_heads;
-  const int q_dim = n_heads * kHeadDim;
+  const int gqa_ratio = n_heads / n_kv_heads, q_dim = n_heads * 256;
   const int local_size = gqa_ratio * kSubSplits;
   const size_t num_wgs = static_cast<size_t>(m) * n_kv_heads * kSplitKv;
-
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(num_wgs * static_cast<size_t>(local_size)),
                         sycl::range<1>(static_cast<size_t>(local_size))),
@@ -1305,23 +1272,11 @@ inline sycl::event launch_qwen38_gqa_usm_sparse_decode_256_split_s1_impl(
        page_table_v, page_table_h, k_pages_v, k_pages_h, k_scales_v, k_scales_h, v_pages_v,
        v_pages_h, v_scales_v, v_scales_h, m, n_heads,
        split_scratch](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-        esimd::slm_init<kTotalSlmBytes>();
-        const int wg = static_cast<int>(item.get_group(0));
-        const int lid = static_cast<int>(item.get_local_id(0));
-        const int sub = lid / gqa_ratio, q_local = lid % gqa_ratio;
-        const int p = wg % kSplitKv, wg_kv = wg / kSplitKv;
-        const int tok = wg_kv / n_kv_heads, kvh = wg_kv % n_kv_heads;
-        const int head = kvh * gqa_ratio + q_local;
-        int kv_begin = 0, kv_end = 0;
-        compute_split_range(row_counts[tok], p * kSubSplits + sub, kTotalSplits, kv_begin, kv_end);
-        float m_max = -1e30f, l_sum = 0.0f;
-        esimd::simd<float, kChunk> o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-        gqa_sparse_kv_loop_256<true, true>(
-            kv_begin, kv_end, tok, head, kvh, q_dim, n_kv_heads, row_slot_stride, vram_cap_tokens,
-            q_rot, row_slots, k_pages_v, k_scales_v, v_pages_v, v_scales_v, page_table_v, k_pages_h,
-            k_scales_h, v_pages_h, v_scales_h, page_table_h, m_max, l_sum, o0, o1, o2, o3);
-        gqa_split_s1_slm_merge_256<kSplitKv, kSubSplits>(
-            q_local, sub, tok, head, p, m, n_heads, m_max, l_sum, o0, o1, o2, o3, split_scratch);
+        gqa_sparse_split_s1_run<kSplitKv, kSubSplits, true>(
+            static_cast<int>(item.get_group(0)), static_cast<int>(item.get_local_id(0)), gqa_ratio,
+            n_kv_heads, row_counts, q_rot, q_dim, row_slots, row_slot_stride, vram_cap_tokens,
+            page_table_v, k_pages_v, k_scales_v, v_pages_v, v_scales_v, page_table_h, k_pages_h,
+            k_scales_h, v_pages_h, v_scales_h, m, n_heads, split_scratch);
       });
 }
 
@@ -1559,175 +1514,37 @@ inline sycl::event launch_qwen38_gqa_prefill_256_impl(
       });
 }
 
-template <typename Fn>
-inline sycl::event dispatch_gate(const sycl::half* attn_gate, AttnGateType gate_type, Fn&& fn) {
-  if (attn_gate == nullptr || gate_type == AttnGateType::kNone) {
-    return fn.template operator()<AttnGateType::kNone, false>();
-  }
-  if (gate_type == AttnGateType::kSigmoid) {
-    return fn.template operator()<AttnGateType::kSigmoid, true>();
-  }
-  return fn.template operator()<AttnGateType::kSwish, true>();
+template <AttnGateType G, bool H>
+void anchor_gqa_gate(void (**&out)()) {
+  *out++ = reinterpret_cast<void (*)()>(&launch_qwen38_gqa_decode_256_impl<G, H>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_qwen38_gqa_decode_256_split_s2_impl<G, H, 16>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_qwen38_gqa_sparse_decode_256_impl<G, H>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_qwen38_gqa_usm_sparse_decode_256_impl<G, H>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_qwen38_gqa_prefill_256_impl<G, H>);
 }
 
 }  // namespace detail
 
-sycl::event launch_qwen38_qknorm_prope_kvwrite(
-    sycl::queue& q, const sycl::half* qkv, const float* q_norm, const float* k_norm,
-    const float* rope_cos, const float* rope_sin, sycl::half* q_out, int8_t* k_pages,
-    sycl::half* k_scales, int8_t* v_pages, sycl::half* v_scales, const int32_t* page_table, int m,
-    int pos_start_imm, const int32_t* pos_start_dev, int n_heads, int n_kv_heads, float eps) {
-  if (q_norm != nullptr && k_norm != nullptr) {
-    return detail::launch_qwen38_qknorm_prope_kvwrite_impl<true>(
-        q, qkv, q_norm, k_norm, rope_cos, rope_sin, q_out, k_pages, k_scales, v_pages, v_scales,
-        page_table, m, pos_start_imm, pos_start_dev, n_heads, n_kv_heads, eps);
-  }
-  return detail::launch_qwen38_qknorm_prope_kvwrite_impl<false>(
-      q, qkv, q_norm, k_norm, rope_cos, rope_sin, q_out, k_pages, k_scales, v_pages, v_scales,
-      page_table, m, pos_start_imm, pos_start_dev, n_heads, n_kv_heads, eps);
-}
-
-sycl::event launch_qwen38_qknorm_prope_kvwrite_with_idx(
-    sycl::queue& q, const sycl::half* qkv, const float* q_norm, const float* k_norm,
-    const float* rope_cos, const float* rope_sin, sycl::half* q_out, int8_t* k_pages,
-    sycl::half* k_scales, int8_t* v_pages, sycl::half* v_scales, const int32_t* page_table,
-    const sycl::half* idx_qk_f16, const float* idx_q_norm, const float* idx_k_norm,
-    float* q_idx_out, float* k_idx_cache, int idx_compress, int m, int pos_start_imm,
-    const int32_t* pos_start_dev, int n_heads, int n_kv_heads, float eps) {
-  if (q_norm != nullptr && k_norm != nullptr) {
-    return detail::launch_qwen38_qknorm_prope_kvwrite_with_idx_impl<true>(
-        q, qkv, q_norm, k_norm, rope_cos, rope_sin, q_out, k_pages, k_scales, v_pages, v_scales,
-        page_table, idx_qk_f16, idx_q_norm, idx_k_norm, q_idx_out, k_idx_cache, idx_compress, m,
-        pos_start_imm, pos_start_dev, n_heads, n_kv_heads, eps);
-  }
-  return detail::launch_qwen38_qknorm_prope_kvwrite_with_idx_impl<false>(
-      q, qkv, q_norm, k_norm, rope_cos, rope_sin, q_out, k_pages, k_scales, v_pages, v_scales,
-      page_table, idx_qk_f16, idx_q_norm, idx_k_norm, q_idx_out, k_idx_cache, idx_compress, m,
-      pos_start_imm, pos_start_dev, n_heads, n_kv_heads, eps);
-}
-
-sycl::event launch_qwen38_gqa_decode_256(sycl::queue& q, const sycl::half* q_rot,
-                                         const sycl::half* attn_gate, const int8_t* k_pages,
-                                         const sycl::half* k_scales, const int8_t* v_pages,
-                                         const sycl::half* v_scales, const int32_t* page_table,
-                                         sycl::half* attn_out, int m, int pos_start_imm,
-                                         const int32_t* pos_start_dev, int n_heads, int n_kv_heads,
-                                         AttnGateType gate_type) {
-  return detail::dispatch_gate(attn_gate, gate_type, [&]<AttnGateType G, bool H>() {
-    return detail::launch_qwen38_gqa_decode_256_impl<G, H>(
-        q, q_rot, attn_gate, k_pages, k_scales, v_pages, v_scales, page_table, attn_out, m,
-        pos_start_imm, pos_start_dev, n_heads, n_kv_heads);
-  });
-}
-
-sycl::event launch_qwen38_gqa_decode_256_split(
-    sycl::queue& q, const sycl::half* q_rot, const sycl::half* attn_gate, const int8_t* k_pages,
-    const sycl::half* k_scales, const int8_t* v_pages, const sycl::half* v_scales,
-    const int32_t* page_table, float* split_scratch, sycl::half* attn_out, int m, int pos_start_imm,
-    const int32_t* pos_start_dev, int n_heads, int n_kv_heads, AttnGateType gate_type) {
-  if (n_heads / n_kv_heads <= 8) {
-    detail::launch_qwen38_gqa_decode_256_split_s1_impl<16, 8>(
-        q, q_rot, k_pages, k_scales, v_pages, v_scales, page_table, split_scratch, m, pos_start_imm,
-        pos_start_dev, n_heads, n_kv_heads);
-  } else {
-    detail::launch_qwen38_gqa_decode_256_split_s1_impl<16, 4>(
-        q, q_rot, k_pages, k_scales, v_pages, v_scales, page_table, split_scratch, m, pos_start_imm,
-        pos_start_dev, n_heads, n_kv_heads);
-  }
-  return detail::dispatch_gate(attn_gate, gate_type, [&]<AttnGateType G, bool H>() {
-    return detail::launch_qwen38_gqa_decode_256_split_s2_impl<G, H, 16>(q, split_scratch, attn_gate,
-                                                                        attn_out, m, n_heads);
-  });
-}
-
-sycl::event launch_qwen38_gqa_sparse_decode_256(sycl::queue& q, const sycl::half* q_rot,
-                                                const sycl::half* attn_gate, const int8_t* k_pages,
-                                                const sycl::half* k_scales, const int8_t* v_pages,
-                                                const sycl::half* v_scales,
-                                                const int32_t* page_table, const int32_t* row_slots,
-                                                const int32_t* row_counts, int row_slot_stride,
-                                                sycl::half* attn_out, int m, int n_heads,
-                                                int n_kv_heads, AttnGateType gate_type) {
-  return detail::dispatch_gate(attn_gate, gate_type, [&]<AttnGateType G, bool H>() {
-    return detail::launch_qwen38_gqa_sparse_decode_256_impl<G, H>(
-        q, q_rot, attn_gate, k_pages, k_scales, v_pages, v_scales, page_table, row_slots,
-        row_counts, row_slot_stride, attn_out, m, n_heads, n_kv_heads);
-  });
-}
-
-sycl::event launch_qwen38_gqa_usm_sparse_decode_256(
-    sycl::queue& q, const sycl::half* q_rot, const sycl::half* attn_gate, const int8_t* k_pages_v,
-    const sycl::half* k_scales_v, const int8_t* v_pages_v, const sycl::half* v_scales_v,
-    const int32_t* page_table_v, int vram_cap_tokens, const int8_t* k_pages_h,
-    const sycl::half* k_scales_h, const int8_t* v_pages_h, const sycl::half* v_scales_h,
-    const int32_t* page_table_h, const int32_t* row_slots, const int32_t* row_counts,
-    int row_slot_stride, sycl::half* attn_out, int m, int n_heads, int n_kv_heads,
-    AttnGateType gate_type) {
-  return detail::dispatch_gate(attn_gate, gate_type, [&]<AttnGateType G, bool H>() {
-    return detail::launch_qwen38_gqa_usm_sparse_decode_256_impl<G, H>(
-        q, q_rot, attn_gate, k_pages_v, k_scales_v, v_pages_v, v_scales_v, page_table_v,
-        vram_cap_tokens, k_pages_h, k_scales_h, v_pages_h, v_scales_h, page_table_h, row_slots,
-        row_counts, row_slot_stride, attn_out, m, n_heads, n_kv_heads);
-  });
-}
-
-sycl::event launch_qwen38_gqa_sparse_decode_256_split(
-    sycl::queue& q, const sycl::half* q_rot, const sycl::half* attn_gate, const int8_t* k_pages,
-    const sycl::half* k_scales, const int8_t* v_pages, const sycl::half* v_scales,
-    const int32_t* page_table, const int32_t* row_slots, const int32_t* row_counts,
-    int row_slot_stride, float* split_scratch, sycl::half* attn_out, int m, int n_heads,
-    int n_kv_heads, AttnGateType gate_type) {
-  if (n_heads / n_kv_heads <= 8) {
-    detail::launch_qwen38_gqa_sparse_decode_256_split_s1_impl<16, 8>(
-        q, q_rot, k_pages, k_scales, v_pages, v_scales, page_table, row_slots, row_counts,
-        row_slot_stride, split_scratch, m, n_heads, n_kv_heads);
-  } else {
-    detail::launch_qwen38_gqa_sparse_decode_256_split_s1_impl<16, 4>(
-        q, q_rot, k_pages, k_scales, v_pages, v_scales, page_table, row_slots, row_counts,
-        row_slot_stride, split_scratch, m, n_heads, n_kv_heads);
-  }
-  return detail::dispatch_gate(attn_gate, gate_type, [&]<AttnGateType G, bool H>() {
-    return detail::launch_qwen38_gqa_decode_256_split_s2_impl<G, H, 16>(q, split_scratch, attn_gate,
-                                                                        attn_out, m, n_heads);
-  });
-}
-
-sycl::event launch_qwen38_gqa_usm_sparse_decode_256_split(
-    sycl::queue& q, const sycl::half* q_rot, const sycl::half* attn_gate, const int8_t* k_pages_v,
-    const sycl::half* k_scales_v, const int8_t* v_pages_v, const sycl::half* v_scales_v,
-    const int32_t* page_table_v, int vram_cap_tokens, const int8_t* k_pages_h,
-    const sycl::half* k_scales_h, const int8_t* v_pages_h, const sycl::half* v_scales_h,
-    const int32_t* page_table_h, const int32_t* row_slots, const int32_t* row_counts,
-    int row_slot_stride, float* split_scratch, sycl::half* attn_out, int m, int n_heads,
-    int n_kv_heads, AttnGateType gate_type) {
-  if (n_heads / n_kv_heads <= 8) {
-    detail::launch_qwen38_gqa_usm_sparse_decode_256_split_s1_impl<16, 8>(
-        q, q_rot, k_pages_v, k_scales_v, v_pages_v, v_scales_v, page_table_v, vram_cap_tokens,
-        k_pages_h, k_scales_h, v_pages_h, v_scales_h, page_table_h, row_slots, row_counts,
-        row_slot_stride, split_scratch, m, n_heads, n_kv_heads);
-  } else {
-    detail::launch_qwen38_gqa_usm_sparse_decode_256_split_s1_impl<16, 4>(
-        q, q_rot, k_pages_v, k_scales_v, v_pages_v, v_scales_v, page_table_v, vram_cap_tokens,
-        k_pages_h, k_scales_h, v_pages_h, v_scales_h, page_table_h, row_slots, row_counts,
-        row_slot_stride, split_scratch, m, n_heads, n_kv_heads);
-  }
-  return detail::dispatch_gate(attn_gate, gate_type, [&]<AttnGateType G, bool H>() {
-    return detail::launch_qwen38_gqa_decode_256_split_s2_impl<G, H, 16>(q, split_scratch, attn_gate,
-                                                                        attn_out, m, n_heads);
-  });
-}
-
-sycl::event launch_qwen38_gqa_prefill_256(sycl::queue& q, const sycl::half* q_rot,
-                                          const sycl::half* attn_gate, const int8_t* k_pages,
-                                          const sycl::half* k_scales, const int8_t* v_pages,
-                                          const sycl::half* v_scales, const int32_t* page_table,
-                                          sycl::half* attn_out, int m, int pos_start, int n_heads,
-                                          int n_kv_heads, AttnGateType gate_type) {
-  return detail::dispatch_gate(attn_gate, gate_type, [&]<AttnGateType G, bool H>() {
-    return detail::launch_qwen38_gqa_prefill_256_impl<G, H>(q, q_rot, attn_gate, k_pages, k_scales,
-                                                            v_pages, v_scales, page_table, attn_out,
-                                                            m, pos_start, n_heads, n_kv_heads);
-  });
+void anchor_gqa_rope_kernels(void (**out)()) {
+  *out++ = reinterpret_cast<void (*)()>(&detail::launch_qwen38_qknorm_prope_kvwrite_impl<true>);
+  *out++ = reinterpret_cast<void (*)()>(&detail::launch_qwen38_qknorm_prope_kvwrite_impl<false>);
+  *out++ =
+      reinterpret_cast<void (*)()>(&detail::launch_qwen38_qknorm_prope_kvwrite_with_idx_impl<true>);
+  *out++ = reinterpret_cast<void (*)()>(
+      &detail::launch_qwen38_qknorm_prope_kvwrite_with_idx_impl<false>);
+  *out++ = reinterpret_cast<void (*)()>(&detail::launch_qwen38_gqa_decode_256_split_s1_impl<16, 8>);
+  *out++ = reinterpret_cast<void (*)()>(&detail::launch_qwen38_gqa_decode_256_split_s1_impl<16, 4>);
+  *out++ = reinterpret_cast<void (*)()>(
+      &detail::launch_qwen38_gqa_sparse_decode_256_split_s1_impl<16, 8>);
+  *out++ = reinterpret_cast<void (*)()>(
+      &detail::launch_qwen38_gqa_sparse_decode_256_split_s1_impl<16, 4>);
+  *out++ = reinterpret_cast<void (*)()>(
+      &detail::launch_qwen38_gqa_usm_sparse_decode_256_split_s1_impl<16, 8>);
+  *out++ = reinterpret_cast<void (*)()>(
+      &detail::launch_qwen38_gqa_usm_sparse_decode_256_split_s1_impl<16, 4>);
+  detail::anchor_gqa_gate<AttnGateType::kNone, false>(out);
+  detail::anchor_gqa_gate<AttnGateType::kSigmoid, true>(out);
+  detail::anchor_gqa_gate<AttnGateType::kSwish, true>(out);
 }
 
 }  // namespace xedeek::kernels

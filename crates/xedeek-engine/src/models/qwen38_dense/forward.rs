@@ -3,22 +3,40 @@
 
 use std::time::Instant;
 
-use xedeek_l0::{AttnGateType, AttnKernels, GdnKernels, ImmediateList, KernelCatalog, MiscKernels};
+use xedeek_l0::{AttnGateType, AttnKernels, GdnKernels};
 
 use crate::causal_target::{PrefixRestore, MAX_VERIFY_M};
 use crate::dflash2::kernels::gdn_restore_and_replay_36l;
 use crate::kernels::{gdn_ab_proj_f16, gdn_chunked_prefill, gqa_prefill_256};
 use crate::kv::{KV_PAGE_TOKENS, MIN_EXACT_PREFIX_LEN};
-use crate::lm_head::WeightQuant;
+use crate::lm_head::dispatch_gdn_qkv_z;
 use crate::models::causal::{
-    commit_paged_verify, finalize_last_token_lm_head, finalize_verify_topk64, run_prefill_chunks,
-    validate_batch_decode,
+    commit_paged_verify, rmsnorm_f16, run_paged_batch_decode, run_paged_chunk_slot,
+    run_paged_verify_batch, run_prefill_chunks, PagedForwardTarget, PagedIo,
 };
-use crate::models::loader::stage_embed_to_dev;
 use crate::models::nvme_cache::{copy_dev_to_host_chunked, copy_host_to_dev_chunked};
 use crate::EngineError;
 
-use super::loader::{GdnSpecRollback, Q38LayerWeights, Qwen38DenseTarget};
+use super::loader::{GdnSpecRollback, Qwen38DenseTarget};
+
+impl PagedForwardTarget for Qwen38DenseTarget {
+    fn paged_io(&mut self) -> PagedIo<'_> {
+        PagedIo {
+            runtime: &mut self.runtime,
+            catalog: &self.catalog,
+            cfg: &self.cfg,
+            kv: &mut self.kv,
+            embed_tokens_f16: &self.embed_tokens_f16,
+            h_embed_stage: &mut self.ws.h_embed_stage,
+            ws_arena: &mut self.ws_arena,
+            d_residual: self.ws.d_residual,
+            final_norm: self.final_norm,
+            d_norm: self.ws.d_norm,
+            lm_head: &mut self.lm_head,
+            aux: &mut self.aux,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Q38ExecMode<'a> {
@@ -32,46 +50,6 @@ enum Q38ExecMode<'a> {
         slots: &'a [usize],
         positions: &'a [usize],
     },
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors fused GDN in_proj_qkv + in_proj_z kernel operands"
-)]
-fn dispatch_gdn_qkv_z(
-    catalog: &KernelCatalog,
-    list: &mut ImmediateList,
-    lw: &Q38LayerWeights,
-    x: u64,
-    y_qkv: u64,
-    gdn_qkv: i32,
-    y_z: u64,
-    gdn_v: i32,
-    m: i32,
-    hidden: i32,
-) -> Result<(), EngineError> {
-    if lw.gdn_qkv.quant == WeightQuant::W4A16G128 && lw.gdn_z.quant == WeightQuant::W4A16G128 {
-        xedeek_l0::W4a16Kernels::new(catalog).w4a16_linear_split(
-            list,
-            x,
-            lw.gdn_qkv.w.addr,
-            lw.gdn_qkv.s.addr,
-            y_qkv,
-            gdn_qkv,
-            y_z,
-            gdn_v,
-            0,
-            0,
-            m,
-            hidden,
-            None,
-            &[],
-        )?;
-        return Ok(());
-    }
-    lw.gdn_qkv.linear_f16(catalog, list, x, y_qkv, m)?;
-    lw.gdn_z.linear_f16(catalog, list, x, y_z, m)?;
-    Ok(())
 }
 
 impl Qwen38DenseTarget {
@@ -235,59 +213,30 @@ impl Qwen38DenseTarget {
         compute_last: bool,
         want_logits: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        let m = toks.len();
-        if m == 0
-            || m > self.prefill_chunk_m
-            || slot >= self.kv.max_slots()
-            || pos_start + m > self.max_ctx
-        {
-            return Err(EngineError::Runtime(format!(
-                "qwen38_dense forward_chunk_slot invalid slot={slot}, m={m}, pos={pos_start}"
-            )));
-        }
-        let hidden = self.cfg.hidden_size as usize;
-        {
-            let list = self.runtime.compute()?;
-            self.kv.ensure_tokens_slot(slot, list, pos_start + m)?;
-            stage_embed_to_dev(
-                &self.embed_tokens_f16,
-                self.cfg.vocab_size,
-                hidden,
-                toks,
-                &mut self.ws.h_embed_stage,
-                &mut self.ws_arena,
-                list,
-                self.ws.d_residual,
-            )?;
-        }
-        self.run_layers(
-            m,
-            Q38ExecMode::Single {
-                slot,
-                pos_start,
-                capture_aux: false,
-                record_replay: false,
+        let (max_ctx, chunk_m) = (self.max_ctx, self.prefill_chunk_m);
+        let (tok, logits) = run_paged_chunk_slot(
+            self,
+            "qwen38_dense",
+            slot,
+            toks,
+            pos_start,
+            max_ctx,
+            chunk_m,
+            compute_last,
+            want_logits,
+            |this, m| {
+                this.run_layers(
+                    m,
+                    Q38ExecMode::Single {
+                        slot,
+                        pos_start,
+                        capture_aux: false,
+                        record_replay: false,
+                    },
+                )
             },
         )?;
-        if !compute_last {
-            self.last_slot_argmax[slot] = None;
-            self.runtime.compute()?.synchronize()?;
-            return Ok((0, None));
-        }
-        let list = self.runtime.compute()?;
-        let (tok, logits) = finalize_last_token_lm_head(
-            &self.catalog,
-            list,
-            self.ws.d_residual,
-            self.final_norm,
-            self.ws.d_norm,
-            &mut self.lm_head,
-            m,
-            hidden,
-            self.cfg.rms_norm_eps,
-            want_logits,
-        )?;
-        self.last_slot_argmax[slot] = Some((pos_start + m, tok));
+        self.last_slot_argmax[slot] = compute_last.then_some((pos_start + toks.len(), tok));
         Ok((tok, logits))
     }
 
@@ -301,83 +250,64 @@ impl Qwen38DenseTarget {
         out_ids: &mut [i32],
     ) -> Result<u64, EngineError> {
         let m = tokens.len();
-        if m == 0 || m > MAX_VERIFY_M || pos_start + m > self.max_ctx {
-            return Err(EngineError::Runtime(format!(
-                "qwen38_dense verify_batch invalid m={m}, pos={pos_start}"
-            )));
-        }
-        let ctx = self.runtime.context().clone();
-        if self.spec_rollback.is_none() && self.num_gdn_layers > 0 {
-            let list = self.runtime.compute()?;
-            self.spec_rollback = Some(GdnSpecRollback::allocate(
-                &ctx,
-                list,
-                &self.cfg,
-                &self.layers,
-                self.num_gdn_layers,
-            )?);
-        }
-        let hidden = self.cfg.hidden_size as usize;
-        if capture_aux && !aux_layer_ids.is_empty() {
-            self.aux.ensure_allocated(
-                &ctx,
-                MAX_VERIFY_M,
-                aux_layer_ids,
-                hidden,
-                self.layers.len() + 1,
-            )?;
-        }
-        {
-            let list = self.runtime.compute()?;
-            self.kv.ensure_tokens(list, pos_start + m)?;
-            if let Some(rb) = self.spec_rollback.as_ref() {
-                let nl = self.num_gdn_layers as i32;
-                GdnKernels::new(&self.catalog).gdn_state_copy(
-                    list,
-                    Some(self.d_gdn_conv_states[0].device_addr()),
-                    Some(self.d_gdn_rec_states[0].device_addr()),
-                    Some(rb.d_conv_snap.device_addr()),
-                    Some(rb.d_rec_snap.device_addr()),
-                    nl * (self.cfg.gdn_qkv_dim() as i32),
-                    nl * (self.cfg.gdn_num_v_heads as i32),
-                    self.cfg.gdn_head_dim as i32,
-                    None,
-                    &[],
-                )?;
-            }
-            stage_embed_to_dev(
-                &self.embed_tokens_f16,
-                self.cfg.vocab_size,
-                hidden,
-                tokens,
-                &mut self.ws.h_embed_stage,
-                &mut self.ws_arena,
-                list,
-                self.ws.d_residual,
-            )?;
-        }
-        self.run_layers(
-            m,
-            Q38ExecMode::Single {
-                slot: 0,
-                pos_start,
-                capture_aux: capture_aux && !aux_layer_ids.is_empty(),
-                record_replay: self.num_gdn_layers > 0,
-            },
-        )?;
-        let list = self.runtime.compute()?;
-        finalize_verify_topk64(
-            &self.catalog,
-            list,
-            self.ws.d_residual,
-            self.final_norm,
-            self.ws.d_norm,
-            &mut self.lm_head,
-            m,
-            hidden,
-            self.cfg.rms_norm_eps,
+        let (max_ctx, aux_cap, has_gdn) =
+            (self.max_ctx, self.layers.len() + 1, self.num_gdn_layers > 0);
+        let do_aux = capture_aux && !aux_layer_ids.is_empty();
+        let aux_addr = run_paged_verify_batch(
+            self,
+            "qwen38_dense",
+            tokens,
+            pos_start,
+            max_ctx,
+            aux_cap,
+            aux_layer_ids,
+            do_aux,
             out_vals,
             out_ids,
+            |this| {
+                if !has_gdn {
+                    return Ok(());
+                }
+                if this.spec_rollback.is_none() {
+                    let ctx = this.runtime.context().clone();
+                    let list = this.runtime.compute()?;
+                    this.spec_rollback = Some(GdnSpecRollback::allocate(
+                        &ctx,
+                        list,
+                        &this.cfg,
+                        &this.layers,
+                        this.num_gdn_layers,
+                    )?);
+                }
+                if let Some(rb) = this.spec_rollback.as_ref() {
+                    let list = this.runtime.compute()?;
+                    let nl = this.num_gdn_layers as i32;
+                    GdnKernels::new(&this.catalog).gdn_state_copy(
+                        list,
+                        Some(this.d_gdn_conv_states[0].device_addr()),
+                        Some(this.d_gdn_rec_states[0].device_addr()),
+                        Some(rb.d_conv_snap.device_addr()),
+                        Some(rb.d_rec_snap.device_addr()),
+                        nl * (this.cfg.gdn_qkv_dim() as i32),
+                        nl * (this.cfg.gdn_num_v_heads as i32),
+                        this.cfg.gdn_head_dim as i32,
+                        None,
+                        &[],
+                    )?;
+                }
+                Ok(())
+            },
+            |this, m| {
+                this.run_layers(
+                    m,
+                    Q38ExecMode::Single {
+                        slot: 0,
+                        pos_start,
+                        capture_aux: do_aux,
+                        record_replay: has_gdn,
+                    },
+                )
+            },
         )?;
         self.last_verify_pos_start = pos_start;
         self.last_verify_m = m;
@@ -385,7 +315,7 @@ impl Qwen38DenseTarget {
             .get((m - 1) * crate::lm_head::LM_VERIFY_TOPK)
             .copied()
             .map(|tok| (pos_start + m, tok));
-        Ok(self.aux.addr())
+        Ok(aux_addr)
     }
 
     pub(crate) fn commit_verify_impl(&mut self, n_valid: usize) -> Result<(), EngineError> {
@@ -433,46 +363,18 @@ impl Qwen38DenseTarget {
         out_vals: &mut [f32],
         out_ids: &mut [i32],
     ) -> Result<(), EngineError> {
-        let b = validate_batch_decode(
+        let (max_slots, max_ctx) = (self.kv.max_slots(), self.max_ctx);
+        run_paged_batch_decode(
+            self,
             "qwen38_dense",
             slots,
             tokens,
             positions,
-            self.kv.max_slots(),
-            self.max_ctx,
-        )?;
-        let hidden = self.cfg.hidden_size as usize;
-        {
-            let list = self.runtime.compute()?;
-            for i in 0..b {
-                self.kv
-                    .ensure_tokens_slot(slots[i], list, positions[i] + 1)?;
-            }
-            stage_embed_to_dev(
-                &self.embed_tokens_f16,
-                self.cfg.vocab_size,
-                hidden,
-                tokens,
-                &mut self.ws.h_embed_stage,
-                &mut self.ws_arena,
-                list,
-                self.ws.d_residual,
-            )?;
-        }
-        self.run_layers(b, Q38ExecMode::Multi { slots, positions })?;
-        let list = self.runtime.compute()?;
-        finalize_verify_topk64(
-            &self.catalog,
-            list,
-            self.ws.d_residual,
-            self.final_norm,
-            self.ws.d_norm,
-            &mut self.lm_head,
-            b,
-            hidden,
-            self.cfg.rms_norm_eps,
+            max_slots,
+            max_ctx,
             out_vals,
             out_ids,
+            |this, b| this.run_layers(b, Q38ExecMode::Multi { slots, positions }),
         )
     }
 
@@ -500,7 +402,7 @@ impl Qwen38DenseTarget {
             self.cfg.gdn_v_dim() as usize,
             self.cfg.gdn_head_dim as i32,
         );
-        let (gdn_vh, gdn_qkv, gdn_v) = (gdn_vh_u as i32, gdn_qkv_u as i32, gdn_v_u as i32);
+        let (gdn_vh, gdn_qkv) = (gdn_vh_u as i32, gdn_qkv_u as i32);
         let q_scale = 1.0f32 / (gdn_hd as f32).sqrt();
         let conv_stride = 4u64 * (gdn_qkv_u as u64) * 2;
         let rec_stride = (gdn_vh_u as u64) * (gdn_hd as u64) * (gdn_hd as u64) * 4;
@@ -522,7 +424,8 @@ impl Qwen38DenseTarget {
                 self.aux
                     .capture_layer(&self.catalog, list, l, self.ws.d_residual.addr, m_i32)?;
             }
-            MiscKernels::new(&self.catalog).rmsnorm(
+            rmsnorm_f16(
+                &self.catalog,
                 list,
                 self.ws.d_residual.addr,
                 lw.attn_norm.addr,
@@ -530,8 +433,6 @@ impl Qwen38DenseTarget {
                 m_i32,
                 hidden,
                 eps,
-                None,
-                &[],
             )?;
 
             if lw.is_gdn {
@@ -558,14 +459,12 @@ impl Qwen38DenseTarget {
                 dispatch_gdn_qkv_z(
                     &self.catalog,
                     list,
-                    lw,
+                    &lw.gdn_qkv,
+                    Some(&lw.gdn_z),
                     self.ws.d_norm.addr,
                     qkv_dst,
-                    gdn_qkv,
                     self.ws.d_gdn_z.addr,
-                    gdn_v,
                     m_i32,
-                    hidden,
                 )?;
                 gdn_ab_proj_f16(
                     &self.catalog,
@@ -597,15 +496,17 @@ impl Qwen38DenseTarget {
                         self.d_gdn_rec_states[slot].device_addr() + (gl as u64) * rec_stride;
                     gdn.gdn_conv1d_silu(
                         list,
-                        qkv_a,
-                        lw.gdn_conv_w.addr,
-                        None,
-                        conv_st,
-                        conv_a,
-                        cnt,
-                        gdn_qkv,
-                        pos,
-                        None,
+                        &xedeek_l0::GdnConv1dArgs {
+                            qkv_in: qkv_a,
+                            conv_w: lw.gdn_conv_w.addr,
+                            conv_bias: None,
+                            conv_state: conv_st,
+                            qkv_out: conv_a,
+                            m: cnt,
+                            channels: gdn_qkv,
+                            ring_pos_imm: pos,
+                            ring_pos_dev: None,
+                        },
                         None,
                         &[],
                     )?;
@@ -632,21 +533,23 @@ impl Qwen38DenseTarget {
                     } else {
                         gdn.gdn_recurrent_step(
                             list,
-                            conv_a,
-                            Some(z_a),
-                            a_a,
-                            b_a,
-                            lw.gdn_a_log.addr,
-                            lw.gdn_dt_bias.addr,
-                            lw.gdn_norm_w.addr,
-                            rec_st,
-                            out_a,
-                            cnt,
-                            gdn_kh,
-                            gdn_vh,
-                            eps,
-                            q_scale,
-                            AttnGateType::Swish,
+                            &xedeek_l0::GdnRecurrentArgs {
+                                qkv_conv: conv_a,
+                                z: Some(z_a),
+                                a: a_a,
+                                b: b_a,
+                                a_log: lw.gdn_a_log.addr,
+                                dt_bias: lw.gdn_dt_bias.addr,
+                                norm_w: lw.gdn_norm_w.addr,
+                                rec_state: rec_st,
+                                out: out_a,
+                                m: cnt,
+                                num_k_heads: gdn_kh,
+                                num_v_heads: gdn_vh,
+                                eps,
+                                q_scale,
+                                gate_type: AttnGateType::Swish,
+                            },
                             None,
                             &[],
                         )?;
@@ -728,25 +631,30 @@ impl Qwen38DenseTarget {
                                     out_a: u64|
                  -> Result<(), EngineError> {
                     let pt = self.kv.page_table_addr_slot(slot);
+                    let kv = xedeek_l0::PagedKvBufs {
+                        k_pages: kp,
+                        k_scales: ks,
+                        v_pages: vp,
+                        v_scales: vs,
+                        page_table: pt,
+                    };
                     attn.qknorm_prope_kvwrite(
                         list,
-                        qkv_a,
-                        Some(lw.q_norm.addr),
-                        Some(lw.k_norm.addr),
-                        cos_addr,
-                        sin_addr,
-                        qrot_a,
-                        kp,
-                        ks,
-                        vp,
-                        vs,
-                        pt,
-                        cnt,
-                        pos,
-                        None,
-                        n_heads,
-                        n_kv,
-                        eps,
+                        &xedeek_l0::QknormPropeKvwriteArgs {
+                            qkv: qkv_a,
+                            q_norm: Some(lw.q_norm.addr),
+                            k_norm: Some(lw.k_norm.addr),
+                            rope_cos: cos_addr,
+                            rope_sin: sin_addr,
+                            q_out: qrot_a,
+                            kv,
+                            m: cnt,
+                            pos_start_imm: pos,
+                            pos_start_dev: None,
+                            n_heads,
+                            n_kv_heads: n_kv,
+                            eps,
+                        },
                         None,
                         &[],
                     )?;
@@ -771,20 +679,18 @@ impl Qwen38DenseTarget {
                     } else {
                         attn.gqa_decode_256(
                             list,
-                            qrot_a,
-                            Some(gate_a),
-                            kp,
-                            ks,
-                            vp,
-                            vs,
-                            pt,
-                            out_a,
-                            cnt,
-                            pos,
-                            None,
-                            n_heads,
-                            n_kv,
-                            self.full_gate_type,
+                            &xedeek_l0::GqaDecode256Args {
+                                q_rot: qrot_a,
+                                attn_gate: Some(gate_a),
+                                kv,
+                                attn_out: out_a,
+                                m: cnt,
+                                pos_start_imm: pos,
+                                pos_start_dev: None,
+                                n_heads,
+                                n_kv_heads: n_kv,
+                                gate_type: self.full_gate_type,
+                            },
                             None,
                             &[],
                         )?;

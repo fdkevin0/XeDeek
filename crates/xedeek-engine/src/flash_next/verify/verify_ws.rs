@@ -4,23 +4,19 @@
 use crate::policy::{ExpertResidencyTracker, SwapDecision};
 use xedeek_l0::{DeviceBuffer, Event, EventPool, PinnedHostBuffer};
 
-use crate::causal_target::capture_aux_slice;
+use crate::causal_target::{capture_aux_slice, ExpertQuant};
 use crate::dflash2::kernels::gdn_restore_and_replay_36l;
 use crate::dflash2::runner::DFlash2Runner;
-use crate::flash_next::decode::moe::{
-    can_fuse_shared_dn, collect_batch_cold_routes, launch_moe_batch_router, launch_moe_grouped_hot,
-    launch_shared_expert,
-};
+use crate::flash_next::decode::{run_batched_moe_step, BatchMoeStepOpts};
 use crate::flash_next::kernels::qsa_indexer_prep_qk;
 use crate::flash_next::loader::experts::{execute_expert_swap, ExpertSwapMode};
 use crate::flash_next::model_config_types::OP_TAG_LM_HEAD_ARGMAX;
-use crate::flash_next::model_types::LoadedModel;
+use crate::flash_next::model_types::{BatchDecodeScratch, LoadedModel};
 pub use crate::flash_next::moe_packs::GPU_VERIFY_TOPK;
 pub(crate) use crate::flash_next::moe_packs::{
     VerifyRouteEntry, DEV_HOT_META_GROUP_CNT_OFF, DEV_HOT_META_GROUP_PAIRS_OFF,
     DEV_HOT_META_GROUP_SLOTS_OFF, DEV_HOT_META_GROUP_TOKS_OFF, DEV_HOT_META_GROUP_WTS_OFF,
     DEV_HOT_META_SIZE_BYTES, DEV_HOT_META_TOK_CNT_OFF, DEV_HOT_META_TOK_PAIRS_OFF,
-    SIZEOF_BATCH_ROUTED_PACK,
 };
 use crate::flash_next::prep::budget::MAX_VERIFY_M;
 use crate::flash_next::runtime_ops::ensure_kv_backing_for_range;
@@ -40,14 +36,10 @@ struct VerifyGpuBuffers {
     d_qsa_k_idx_snap: Option<DeviceBuffer>,
     d_qsa_replay_qk: Option<DeviceBuffer>,
     d_ple_conv_hist_snap: Option<DeviceBuffer>,
-    d_dev_hot_batch_meta: DeviceBuffer,
-    d_batch_routed_pack: DeviceBuffer,
-    h_batch_routed_pack: PinnedHostBuffer,
+    batch_moe: BatchDecodeScratch,
     d_verify_logits_f16: DeviceBuffer,
     d_verify_topk_vals: DeviceBuffer,
     d_verify_topk_ids: DeviceBuffer,
-    h_verify_topk_vals: PinnedHostBuffer,
-    h_verify_topk_ids: PinnedHostBuffer,
     ev_gdn_src_ready: Event,
     ev_gdn_snap_stages: [Event; 3],
 }
@@ -142,12 +134,6 @@ impl GdnVerifyMode {
     }
 }
 
-/// Returns whether `m` is eligible for `M=2..4` fused verify router-to-meta and 1-stage MoE down paths.
-#[must_use]
-pub(crate) const fn supports_fused_verify_mb(m: usize) -> bool {
-    m >= 2 && m <= 4
-}
-
 /// Returns whether `m` is eligible for `M=1..4` fused verify epilogues (`attn_hc`, `ab_conv1d`, `shared_gu`, `shared_dn`).
 #[must_use]
 pub(crate) const fn supports_fused_verify_m1_4(m: usize) -> bool {
@@ -224,14 +210,6 @@ impl VerifyWorkspace {
             .ok_or_else(|| EngineError::Runtime("VerifyWorkspace uninitialized".into()))
     }
 
-    fn moe_addrs(&self) -> Result<(u64, u64), EngineError> {
-        let g = self.gpu()?;
-        Ok((
-            g.d_batch_routed_pack.device_addr(),
-            g.d_dev_hot_batch_meta.device_addr(),
-        ))
-    }
-
     /// Lazily allocates GPU/pinned verify & rollback buffers on first use.
     pub fn ensure_allocated(
         &mut self,
@@ -253,26 +231,23 @@ impl VerifyWorkspace {
         let ctx = model.runtime.context().clone();
         let cfg = &model.config;
         let (hidden, vocab) = (cfg.hidden_size as usize, cfg.active_lm_head_vocab as usize);
-        let d_aux_hidden = DeviceBuffer::alloc_aligned(
-            &ctx,
-            (MAX_VERIFY_M * aux_layer_ids.len().max(1) * hidden * 2).max(64),
-        )?;
+        let alloc = |n| DeviceBuffer::alloc_aligned(&ctx, n);
+        let d_aux_hidden = alloc((MAX_VERIFY_M * aux_layer_ids.len().max(1) * hidden * 2).max(64))?;
 
         let num_gdn = model.num_gdn_layers;
         let gdn_replay = if num_gdn > 0 {
             let (gdn_qkv, gdn_vh) = (cfg.gdn_qkv_dim() as usize, cfg.gdn_num_v_heads as usize);
-            let conv_snap = DeviceBuffer::alloc_aligned(&ctx, num_gdn * 4 * gdn_qkv * 2)?;
-            let replay_qkv =
-                DeviceBuffer::alloc_aligned(&ctx, num_gdn * MAX_VERIFY_M * gdn_qkv * 2)?;
-            let replay_a = DeviceBuffer::alloc_aligned(&ctx, num_gdn * MAX_VERIFY_M * gdn_vh * 2)?;
-            let replay_b = DeviceBuffer::alloc_aligned(&ctx, num_gdn * MAX_VERIFY_M * gdn_vh * 2)?;
+            let conv_snap = alloc(num_gdn * 4 * gdn_qkv * 2)?;
+            let replay_qkv = alloc(num_gdn * MAX_VERIFY_M * gdn_qkv * 2)?;
+            let replay_a = alloc(num_gdn * MAX_VERIFY_M * gdn_vh * 2)?;
+            let replay_b = alloc(num_gdn * MAX_VERIFY_M * gdn_vh * 2)?;
             let mut ptr_bytes = Vec::with_capacity(num_gdn * 24);
             for dl in model.layers.iter().filter(|dl| dl.is_gdn) {
                 ptr_bytes.extend_from_slice(&dl.gdn_conv_w.addr.to_le_bytes());
                 ptr_bytes.extend_from_slice(&dl.gdn_a_log.addr.to_le_bytes());
                 ptr_bytes.extend_from_slice(&dl.gdn_dt_bias.addr.to_le_bytes());
             }
-            let mut replay_ptrs = DeviceBuffer::alloc_aligned(&ctx, ptr_bytes.len())?;
+            let mut replay_ptrs = alloc(ptr_bytes.len())?;
             let mut h_stage = PinnedHostBuffer::alloc_aligned(&ctx, ptr_bytes.len())?;
             h_stage.write_bytes(&ptr_bytes)?;
             let list = model.runtime.compute()?;
@@ -295,14 +270,8 @@ impl VerifyWorkspace {
                 let hd = cfg.qsa_indexer_head_dim as usize;
                 let qk_dim = ((cfg.qsa_indexer_heads + 1) * cfg.qsa_indexer_head_dim) as usize;
                 (
-                    Some(DeviceBuffer::alloc_aligned(
-                        &ctx,
-                        n_qsa * MAX_VERIFY_M * hd * 4,
-                    )?),
-                    Some(DeviceBuffer::alloc_aligned(
-                        &ctx,
-                        n_qsa * MAX_VERIFY_M * qk_dim * 2,
-                    )?),
+                    Some(alloc(n_qsa * MAX_VERIFY_M * hd * 4)?),
+                    Some(alloc(n_qsa * MAX_VERIFY_M * qk_dim * 2)?),
                 )
             } else {
                 (None, None)
@@ -311,7 +280,7 @@ impl VerifyWorkspace {
         let d_ple_conv_hist_snap = model
             .ple
             .is_real()
-            .then(|| DeviceBuffer::alloc_aligned(&ctx, 10 * 4 * hidden * 4))
+            .then(|| alloc(10 * 4 * hidden * 4))
             .transpose()?;
         let snap_pool = EventPool::new(&ctx, 4)?;
         let ev_gdn_src_ready = snap_pool.create_event()?;
@@ -330,14 +299,10 @@ impl VerifyWorkspace {
             d_qsa_k_idx_snap,
             d_qsa_replay_qk,
             d_ple_conv_hist_snap,
-            d_dev_hot_batch_meta: DeviceBuffer::alloc_aligned(&ctx, DEV_HOT_META_SIZE_BYTES)?,
-            d_batch_routed_pack: DeviceBuffer::alloc_aligned(&ctx, SIZEOF_BATCH_ROUTED_PACK)?,
-            h_batch_routed_pack: PinnedHostBuffer::alloc_aligned(&ctx, SIZEOF_BATCH_ROUTED_PACK)?,
-            d_verify_logits_f16: DeviceBuffer::alloc_aligned(&ctx, MAX_VERIFY_M * vocab * 2)?,
-            d_verify_topk_vals: DeviceBuffer::alloc_aligned(&ctx, topk_bytes)?,
-            d_verify_topk_ids: DeviceBuffer::alloc_aligned(&ctx, topk_bytes)?,
-            h_verify_topk_vals: PinnedHostBuffer::alloc_aligned(&ctx, topk_bytes)?,
-            h_verify_topk_ids: PinnedHostBuffer::alloc_aligned(&ctx, topk_bytes)?,
+            batch_moe: BatchDecodeScratch::alloc(&ctx, topk_bytes)?,
+            d_verify_logits_f16: alloc(MAX_VERIFY_M * vocab * 2)?,
+            d_verify_topk_vals: alloc(topk_bytes)?,
+            d_verify_topk_ids: alloc(topk_bytes)?,
             ev_gdn_src_ready,
             ev_gdn_snap_stages,
         });
@@ -413,7 +378,7 @@ impl VerifyWorkspace {
                     ));
                 }
                 if n_valid == self.last_verify_m {
-                    model.flip_gdn_rec_pingpong();
+                    model.gdn_rec_swapped = !model.gdn_rec_swapped;
                     self.last_verify_straddled_migration = false;
                     return Ok(());
                 }
@@ -422,7 +387,7 @@ impl VerifyWorkspace {
             }
             GdnVerifyMode::PingPongBatched => {
                 if n_valid == self.last_verify_m {
-                    model.flip_gdn_rec_pingpong();
+                    model.gdn_rec_swapped = !model.gdn_rec_swapped;
                     self.last_verify_straddled_migration = false;
                     return Ok(());
                 }
@@ -433,14 +398,10 @@ impl VerifyWorkspace {
                         let conv_bytes =
                             model.num_gdn_layers * 4 * (model.config.gdn_qkv_dim() as usize) * 2;
                         if let Some(gdn) = self.gpu()?.gdn_replay.as_ref() {
-                            let dst_slab = model
-                                .state_arena
-                                .slab_mut(model.gdn_conv_all.alloc.slab_idx)?;
-                            let dst_off =
-                                model.gdn_conv_all.alloc.offset + model.gdn_conv_all.inner_off;
-                            model.runtime.compute()?.copy_d2d_at(
-                                dst_slab,
-                                dst_off,
+                            let list = model.runtime.compute()?;
+                            model.gdn_conv_all.copy_d2d_from_buf(
+                                &mut model.state_arena,
+                                list,
                                 &gdn.conv_snap,
                                 0,
                                 conv_bytes,
@@ -450,7 +411,7 @@ impl VerifyWorkspace {
                         }
                     } else if self.gpu()?.gdn_replay.is_some() {
                         self.replay_gdn_layers(model, s_cur_base, s_spec_base, n_valid)?;
-                        model.flip_gdn_rec_pingpong();
+                        model.gdn_rec_swapped = !model.gdn_rec_swapped;
                     }
                 }
                 self.restore_states(model, n_valid, true)
@@ -584,23 +545,21 @@ impl VerifyWorkspace {
         let list = model.runtime.compute()?;
         list.set_profile_tag(OP_TAG_LM_HEAD_ARGMAX);
         let logits_addr = gpu.d_verify_logits_f16.device_addr();
-        model
-            .lm_head
-            .linear_f16(&model.catalog, list, model.ws.norm.addr, logits_addr, m_i32)?;
-        xedeek_l0::MiscKernels::new(&model.catalog).gpu_topk64_logits_f16(
+        crate::lm_head::dispatch_lm_head_topk64_f16(
+            &model.catalog,
             list,
+            &model.lm_head,
+            model.ws.norm.addr,
             logits_addr,
             gpu.d_verify_topk_vals.device_addr(),
             gpu.d_verify_topk_ids.device_addr(),
             m_i32,
             vocab,
-            None,
-            &[],
         )?;
         let n_bytes = m * GPU_VERIFY_TOPK * 4;
         if out_topk_vals.is_some() {
             list.copy_d2h(
-                &mut gpu.h_verify_topk_vals,
+                &mut gpu.batch_moe.h_topk_vals,
                 &gpu.d_verify_topk_vals,
                 n_bytes,
                 None,
@@ -608,7 +567,7 @@ impl VerifyWorkspace {
             )?;
         }
         list.copy_d2h(
-            &mut gpu.h_verify_topk_ids,
+            &mut gpu.batch_moe.h_topk_ids,
             &gpu.d_verify_topk_ids,
             n_bytes,
             None,
@@ -618,16 +577,8 @@ impl VerifyWorkspace {
         if record_replay {
             model.step_tracker.record_lm_head(t_lm.elapsed());
         }
-        if let Some(dv) = out_topk_vals {
-            dv[..m * GPU_VERIFY_TOPK].copy_from_slice(bytemuck::cast_slice(
-                &gpu.h_verify_topk_vals.as_bytes()[..n_bytes],
-            ));
-        }
-        if let Some(di) = out_topk_ids {
-            di[..m * GPU_VERIFY_TOPK].copy_from_slice(bytemuck::cast_slice(
-                &gpu.h_verify_topk_ids.as_bytes()[..n_bytes],
-            ));
-        }
+        gpu.batch_moe
+            .copy_topk64_slices(m, out_topk_vals, out_topk_ids);
         Ok(())
     }
 
@@ -670,7 +621,7 @@ impl VerifyWorkspace {
             )?;
             let n_bytes = m * 4;
             list.copy_d2h_at(
-                &mut gpu.h_verify_topk_ids,
+                &mut gpu.batch_moe.h_topk_ids,
                 0,
                 &gpu.d_verify_topk_ids,
                 OUT_OFF,
@@ -683,7 +634,7 @@ impl VerifyWorkspace {
                 model.step_tracker.record_lm_head(t_lm.elapsed());
             }
             out_argmax_ids[..m].copy_from_slice(bytemuck::cast_slice(
-                &gpu.h_verify_topk_ids.as_bytes()[..n_bytes],
+                &gpu.batch_moe.h_topk_ids.as_bytes()[..n_bytes],
             ));
             return Ok(());
         }
@@ -702,124 +653,31 @@ impl VerifyWorkspace {
         Ok(())
     }
 
-    pub(crate) fn launch_moe_resident(
-        &mut self,
-        model: &mut LoadedModel,
-        layer: usize,
-        m: usize,
-        fuse_hc_inject: bool,
-    ) -> Result<(), EngineError> {
-        let (pack_addr, dm) = self.moe_addrs()?;
-        let fuse_shared_dn = fuse_hc_inject && can_fuse_shared_dn(model, layer, m);
-        let fuse_meta = supports_fused_verify_mb(m);
-        let fused_sh_gu =
-            launch_moe_batch_router(model, layer, m, pack_addr, fuse_meta.then_some(dm), true)?;
-        launch_shared_expert(model, layer, m as i32, fused_sh_gu, fuse_shared_dn)?;
-        launch_moe_grouped_hot(
-            model,
-            layer,
-            m,
-            pack_addr,
-            dm,
-            fuse_meta,
-            fuse_hc_inject,
-            fuse_shared_dn,
-        )
-    }
-
-    pub(crate) fn launch_moe_hybrid(
-        &mut self,
-        model: &mut LoadedModel,
-        layer: usize,
-        m: usize,
-        fuse_hc_inject: bool,
-    ) -> Result<(), EngineError> {
-        let hidden = model.config.hidden_size as usize;
-        let lcap = model.layer_hot_caps[layer];
-        let (pack_addr, dm) = self.moe_addrs()?;
-
-        let fuse_meta = supports_fused_verify_mb(m) && lcap > 0;
-        if fuse_meta && self.promo_ev_pending {
-            self.promo_ev_pending = false;
-            model.runtime.compute()?.barrier(None, &[&model.ev_promo])?;
-        }
-        let fused_sh_gu =
-            launch_moe_batch_router(model, layer, m, pack_addr, fuse_meta.then_some(dm), true)?;
-        {
-            let gpu = self.gpu_mut()?;
-            let list = model.runtime.compute()?;
-            model.ev_route.reset()?;
-            model.ws.norm.copy_d2h(
-                &model.workspace_arena,
-                list,
-                &mut model.h_x_norm,
-                0,
-                m * hidden * 2,
-                None,
-                &[],
-            )?;
-            list.copy_d2h(
-                &mut gpu.h_batch_routed_pack,
-                &gpu.d_batch_routed_pack,
-                SIZEOF_BATCH_ROUTED_PACK,
-                Some(&model.ev_route),
-                &[],
-            )?;
-        }
-        let fuse_shared_dn = lcap > 0 && fuse_hc_inject && can_fuse_shared_dn(model, layer, m);
-        launch_shared_expert(model, layer, m as i32, fused_sh_gu, fuse_shared_dn)?;
-        if lcap > 0 {
-            if self.promo_ev_pending {
-                self.promo_ev_pending = false;
-                model.runtime.compute()?.barrier(None, &[&model.ev_promo])?;
-            }
-            model.ev_hot_moe.reset()?;
-            launch_moe_grouped_hot(
-                model,
-                layer,
-                m,
-                pack_addr,
-                dm,
-                fuse_meta,
-                fuse_hc_inject,
-                fuse_shared_dn,
-            )?;
-            model
-                .runtime
-                .compute()?
-                .barrier(Some(&model.ev_hot_moe), &[])?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn wait_and_collect_moe_routes(
+    pub(crate) fn run_moe_verify_batch(
         &mut self,
         model: &mut LoadedModel,
         layer: usize,
         m: usize,
         record_replay: bool,
-        cold_eids: &mut [usize],
-        cold_cnts: &mut [usize],
-    ) -> Result<(usize, u64, u64), EngineError> {
+    ) -> Result<(), EngineError> {
         let top_k = model.config.num_experts_per_tok;
-        let t_rw = std::time::Instant::now();
-        model
-            .ev_route
-            .wait_bounded_spin_us(xedeek_l0::event::ROUTE_SPIN_BUDGET_US)?;
-        if record_replay {
-            model.step_tracker.record_route_wait(t_rw.elapsed());
-        }
-        let pack_bytes = &self.gpu()?.h_batch_routed_pack.as_bytes()[..SIZEOF_BATCH_ROUTED_PACK];
-        let mut pack_copy = [0u8; SIZEOF_BATCH_ROUTED_PACK];
-        pack_copy.copy_from_slice(pack_bytes);
-        let routes = &mut self.last_verify_routes;
-        collect_batch_cold_routes(
-            model,
+        let opts = BatchMoeStepOpts {
             layer,
             m,
-            &pack_copy,
-            cold_eids,
-            cold_cnts,
+            allow_fused_verify: true,
+            fuse_hc_inject: model.dn_quant == ExpertQuant::W4A16G128 && model.config.hc_count == 4,
+            record_metrics: record_replay,
+        };
+        let gpu = self
+            .gpu
+            .as_mut()
+            .ok_or_else(|| EngineError::Runtime("VerifyWorkspace uninitialized".into()))?;
+        let routes = &mut self.last_verify_routes;
+        run_batched_moe_step(
+            model,
+            &mut gpu.batch_moe,
+            opts,
+            &mut self.promo_ev_pending,
             |t, row_ids, residency| {
                 if record_replay {
                     let entry = &mut routes[layer * MAX_VERIFY_M + t];
@@ -855,10 +713,10 @@ impl VerifyWorkspace {
         let start = last_row * GPU_VERIFY_TOPK * 4;
         let end = start + GPU_VERIFY_TOPK * 4;
         out_vals.copy_from_slice(bytemuck::cast_slice(
-            &gpu.h_verify_topk_vals.as_bytes()[start..end],
+            &gpu.batch_moe.h_topk_vals.as_bytes()[start..end],
         ));
         out_ids.copy_from_slice(bytemuck::cast_slice(
-            &gpu.h_verify_topk_ids.as_bytes()[start..end],
+            &gpu.batch_moe.h_topk_ids.as_bytes()[start..end],
         ));
         Ok(())
     }
@@ -1044,16 +902,8 @@ impl VerifyWorkspace {
                 .and_then(|x| x.d_ple_conv_hist_snap.as_mut()),
         ) {
             let bytes = 10 * 4 * (model.config.hidden_size as usize) * 4;
-            let slab = model.state_arena.slab(rp.conv_hist.alloc.slab_idx)?;
-            list.copy_d2d_at(
-                ps,
-                0,
-                slab,
-                rp.conv_hist.alloc.offset + rp.conv_hist.inner_off,
-                bytes,
-                None,
-                &[],
-            )?;
+            rp.conv_hist
+                .copy_d2d_to_buf(&model.state_arena, list, ps, 0, bytes, None, &[])?;
         }
         let vmax = model.config.vocab_size.saturating_sub(1) as i32;
         for (t, &tok) in toks.iter().enumerate() {
@@ -1081,12 +931,11 @@ impl VerifyWorkspace {
                     .filter(|dl| !dl.is_gdn && dl.qsa_k_idx_cache.addr != 0)
                 {
                     let src = dl.qsa_k_idx_cache.offset_bytes(fb * hd * 4);
-                    let slab = model.state_arena.slab(src.alloc.slab_idx)?;
-                    list.copy_d2d_at(
+                    src.copy_d2d_to_buf(
+                        &model.state_arena,
+                        list,
                         ks,
                         (dl.qsa_idx as usize) * ss,
-                        slab,
-                        src.alloc.offset + src.inner_off,
                         cb,
                         None,
                         &[],
@@ -1189,10 +1038,9 @@ impl VerifyWorkspace {
                 {
                     let qi = dl.qsa_idx as usize;
                     let dst = dl.qsa_k_idx_cache.offset_bytes(self.qsa_first_blk * hd * 4);
-                    let slab = model.state_arena.slab_mut(dst.alloc.slab_idx)?;
-                    list.copy_d2d_at(
-                        slab,
-                        dst.alloc.offset + dst.inner_off,
+                    dst.copy_d2d_from_buf(
+                        &mut model.state_arena,
+                        list,
                         ks,
                         qi * ss,
                         cb,
@@ -1228,11 +1076,9 @@ impl VerifyWorkspace {
             let sb = 4 * (model.config.hidden_size as usize) * 4;
             for t in n_valid..self.last_verify_m {
                 let slot = (pos_start + t) % 10;
-                let dst = rp.conv_hist.offset_bytes(slot * sb);
-                let slab = model.state_arena.slab_mut(dst.alloc.slab_idx)?;
-                list.copy_d2d_at(
-                    slab,
-                    dst.alloc.offset + dst.inner_off,
+                rp.conv_hist.offset_bytes(slot * sb).copy_d2d_from_buf(
+                    &mut model.state_arena,
+                    list,
                     ps,
                     slot * sb,
                     sb,
@@ -1301,6 +1147,7 @@ pub(crate) fn select_round_robin_eplb_swaps(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flash_next::decode::supports_fused_verify_mb;
     use crate::policy::ExpertResidencyConfig;
 
     #[test]

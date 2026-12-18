@@ -359,7 +359,7 @@ pub struct BenchArgs {
     pub mock_engine: bool,
 }
 
-const fn resolve_bench_format(
+pub(crate) const fn resolve_bench_format(
     explicit: Option<BenchOutputFormat>,
     global_json: bool,
 ) -> BenchOutputFormat {
@@ -404,9 +404,10 @@ impl BenchArgs {
     }
 }
 
-/// Arguments for `xedeek bench serve`.
+/// Shared OpenAI server target, auth, timeout, concurrency, PID, and `--json-out` flags
+/// flattened into `xedeek bench serve` and `xedeek qualify`.
 #[derive(Args, Debug, Clone, PartialEq)]
-pub struct BenchServeArgs {
+pub struct ServerTargetArgs {
     /// OpenAI-compatible server base URL (e.g. `http://127.0.0.1:8080`).
     #[arg(long, visible_alias = "url", default_value = "http://127.0.0.1:8080")]
     pub base_url: String,
@@ -416,6 +417,26 @@ pub struct BenchServeArgs {
     /// Concurrent in-flight worker slots (`1..=16`, default `1`).
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=16))]
     pub concurrency: u8,
+    /// Optional server PID for peak Linux DRM VRAM/GTT + `VmRSS` sampling.
+    #[arg(long, visible_alias = "pid")]
+    pub server_pid: Option<u32>,
+    /// Per-request HTTP timeout in seconds (default `600`).
+    #[arg(long, default_value_t = 600.0)]
+    pub timeout: f64,
+    /// Optional Bearer API key for authenticated OpenAI endpoints.
+    #[arg(long)]
+    pub api_key: Option<String>,
+    /// Write the structured schema-v2 JSON report to this file path.
+    #[arg(long)]
+    pub json_out: Option<PathBuf>,
+}
+
+/// Arguments for `xedeek bench serve`.
+#[derive(Args, Debug, Clone, PartialEq)]
+pub struct BenchServeArgs {
+    /// Shared OpenAI server connection, auth, timeout, concurrency, PID, and `--json-out` flags.
+    #[command(flatten)]
+    pub target: ServerTargetArgs,
     /// Target input prompt length in approximate tokens (default `512`).
     #[arg(long, default_value_t = 512)]
     pub isl: usize,
@@ -437,21 +458,9 @@ pub struct BenchServeArgs {
     /// Deterministic PRNG seed for synthetic prompt generation.
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
-    /// Optional server PID for peak Linux DRM VRAM/GTT + `VmRSS` sampling.
-    #[arg(long, visible_alias = "pid")]
-    pub server_pid: Option<u32>,
-    /// Per-request HTTP timeout in seconds (default `600`).
-    #[arg(long, default_value_t = 600.0)]
-    pub timeout: f64,
-    /// Optional Bearer API key for authenticated OpenAI endpoints.
-    #[arg(long)]
-    pub api_key: Option<String>,
     /// Output format (`table`, `markdown`, or `json`; defaults to `table`, or `json` when global `--json` is passed).
     #[arg(long, value_enum)]
     pub format: Option<BenchOutputFormat>,
-    /// Write the structured schema-v2 JSON serving benchmark report to this file path.
-    #[arg(long)]
-    pub json_out: Option<PathBuf>,
 }
 
 impl BenchServeArgs {
@@ -476,39 +485,21 @@ pub struct DoctorArgs {
 /// Arguments for `xedeek qualify`.
 #[derive(Args, Debug, Clone, PartialEq)]
 pub struct QualifyArgs {
-    /// OpenAI-compatible server base URL (e.g. `http://127.0.0.1:8080/v1`).
-    #[arg(long, visible_alias = "url", default_value = "http://127.0.0.1:8080")]
-    pub base_url: String,
-    /// Served model identifier expected in `/v1/models` and chat completions.
-    #[arg(long)]
-    pub model: String,
+    /// Shared OpenAI server connection, auth, timeout, concurrency, PID, and `--json-out` flags.
+    #[command(flatten)]
+    pub target: ServerTargetArgs,
     /// Optional path to a custom `prompts.json` panel (defaults to embedded `bench/prompts.json`).
     #[arg(long)]
     pub prompts: Option<PathBuf>,
     /// Target context tokens for the long-context needle retrieval gate.
     #[arg(long, default_value_t = 16_384)]
     pub needle_ctx: usize,
-    /// Optional server PID for peak Linux DRM VRAM/GTT + `VmRSS` sampling.
-    #[arg(long, visible_alias = "pid")]
-    pub server_pid: Option<u32>,
     /// Fail qualification (`MEMORY_CAP_EXCEEDED`) if peak DRM + RSS exceeds this GiB cap.
     #[arg(long)]
     pub memory_cap_gib: Option<f64>,
     /// Skip DRM VRAM/RSS memory sampling and cap checks even when `--server-pid` is provided.
     #[arg(long)]
     pub skip_vram_gate: bool,
-    /// Per-request HTTP timeout in seconds.
-    #[arg(long, default_value_t = 600.0)]
-    pub timeout: f64,
-    /// Optional Bearer API key for authenticated OpenAI endpoints.
-    #[arg(long)]
-    pub api_key: Option<String>,
-    /// Write the structured schema-v2 JSON qualification report to this file path.
-    #[arg(long)]
-    pub json_out: Option<PathBuf>,
-    /// Maximum number of concurrent gates (`1` runs sequentially in canonical order).
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=16))]
-    pub concurrency: u8,
     /// Use SSE streaming (`"stream": true`) for chat completion gates instead of non-streaming JSON.
     #[arg(long)]
     pub stream: bool,
@@ -550,45 +541,31 @@ pub fn parse_duration_secs(raw: &str) -> Result<u64> {
     if let Ok(secs) = trimmed.parse::<u64>() {
         return Ok(secs);
     }
-
-    let mut total = Duration::ZERO;
-    let mut rest = trimmed;
-    let mut parsed_any = false;
-
+    let (mut total, mut rest) = (Duration::ZERO, trimmed);
     while !rest.is_empty() {
-        rest = rest.trim_start();
-        if rest.is_empty() {
-            break;
-        }
-        let digit_end = rest
+        let d_end = rest
             .find(|c: char| !c.is_ascii_digit())
             .unwrap_or(rest.len());
-        if digit_end == 0 {
+        if d_end == 0 {
             bail!("invalid duration '{trimmed}': expected digits near '{rest}'");
         }
-        let value: u64 = rest[..digit_end]
+        let val: u64 = rest[..d_end]
             .parse()
             .map_err(|_| anyhow::anyhow!("invalid duration '{trimmed}': integer overflow"))?;
-        rest = rest[digit_end..].trim_start();
-
-        let unit_end = rest
+        rest = rest[d_end..].trim_start();
+        let u_end = rest
             .find(|c: char| c.is_ascii_digit() || c.is_whitespace())
             .unwrap_or(rest.len());
-        if unit_end == 0 {
-            bail!("invalid duration '{trimmed}': missing time unit after '{value}'");
+        if u_end == 0 {
+            bail!("invalid duration '{trimmed}': missing time unit after '{val}'");
         }
-        let unit = &rest[..unit_end];
-        rest = &rest[unit_end..];
-
-        let segment = match unit {
-            "ns" | "nsec" | "nsecs" | "nanosecond" | "nanoseconds" => Duration::from_nanos(value),
+        let seg = match &rest[..u_end] {
+            "ns" | "nsec" | "nsecs" | "nanosecond" | "nanoseconds" => Duration::from_nanos(val),
             "us" | "µs" | "μs" | "usec" | "usecs" | "microsecond" | "microseconds" => {
-                Duration::from_micros(value)
+                Duration::from_micros(val)
             }
-            "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => {
-                Duration::from_millis(value)
-            }
-            _ => {
+            "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => Duration::from_millis(val),
+            unit => {
                 let scale = match unit {
                     "s" | "sec" | "secs" | "second" | "seconds" => 1,
                     "m" | "min" | "mins" | "minute" | "minutes" => 60,
@@ -597,21 +574,15 @@ pub fn parse_duration_secs(raw: &str) -> Result<u64> {
                     "w" | "wk" | "wks" | "week" | "weeks" => 604_800,
                     other => bail!("invalid duration '{trimmed}': unknown unit '{other}'"),
                 };
-                value
-                    .checked_mul(scale)
+                val.checked_mul(scale)
                     .map(Duration::from_secs)
                     .ok_or_else(|| anyhow::anyhow!("invalid duration '{trimmed}': overflow"))?
             }
         };
-
         total = total
-            .checked_add(segment)
+            .checked_add(seg)
             .ok_or_else(|| anyhow::anyhow!("invalid duration '{trimmed}': total overflow"))?;
-        parsed_any = true;
-    }
-
-    if !parsed_any {
-        bail!("duration must not be empty");
+        rest = rest[u_end..].trim_start();
     }
     if !total.is_zero() && total.as_secs() == 0 {
         bail!("duration '{trimmed}' must be at least 1s (or 0 to disable)");

@@ -5,21 +5,18 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use xedeek_core::quant::kv_q4::KvQuantMode;
-use xedeek_core::{ModelConfig, TensorDType};
+use xedeek_core::ModelConfig;
 use xedeek_hf::{inspect_hf_dir, SafetensorsLoader};
 use xedeek_l0::{
-    ArenaAlloc, DeviceArena, DeviceBuffer, KernelCatalog, KernelUnit, L0Context, L0Runtime,
-    PinnedHostBuffer,
+    DeviceArena, DeviceBuffer, KernelCatalog, KernelUnit, L0Context, L0Runtime, PinnedHostBuffer,
 };
 
-use crate::causal_target::{
-    with_upload_ring, AuxCaptureBuf, DenseNvfp4SeqBuf, DevSlice, MAX_VERIFY_M,
-};
+use crate::arena_upload::{alloc_arena_slices, run_two_pass};
+use crate::causal_target::{AuxCaptureBuf, DenseNvfp4SeqBuf, DevSlice, MAX_VERIFY_M};
 use crate::kv::paged::PagedKvDevice;
 use crate::lm_head::{LinearWeight, LmHeadDevice};
 use crate::models::loader::{
-    load_embed_and_lm_head, opt_slice, reserve_if, upload_rope_tables_buf, ArenaUploader,
-    DenseMlpAlloc, DenseMlpWeights, LinearAlloc, QkvWeight,
+    load_embed_and_lm_head, upload_rope_tables_buf, DenseMlpWeights, QkvWeight,
 };
 use crate::models::nvme_cache::{
     NvmeStateCache, DEFAULT_NVME_CACHE_DISK_GB, DEFAULT_NVME_CACHE_TTL_HOURS, NVME_STAGE_CAP_BYTES,
@@ -118,16 +115,6 @@ pub(crate) struct DenseLoaded {
     pub(crate) last_verify_m: usize,
 }
 
-struct LayerAllocs {
-    an: ArenaAlloc,
-    qkv: LinearAlloc,
-    qn: ArenaAlloc,
-    kn: ArenaAlloc,
-    o: LinearAlloc,
-    mn: ArenaAlloc,
-    mlp: DenseMlpAlloc,
-}
-
 impl DenseLoaded {
     pub(crate) fn load(hf_dir: &Path, opts: &Qwen3DenseOptions) -> Result<Self, EngineError> {
         let t0 = Instant::now();
@@ -185,111 +172,90 @@ impl DenseLoaded {
             cfg.qkv_dim() as usize,
         );
 
-        // Pass 1: metadata-only dtype probing to reserve exact DeviceArena sizes upfront.
-        let mut weight_arena = DeviceArena::new();
-        let final_norm_a = weight_arena.reserve(hidden * 4)?;
-        let mut la = Vec::with_capacity(n_layers);
-        for l in 0..n_layers {
-            let lp = format!("{layer_prefix}{l}");
-            la.push(LayerAllocs {
-                an: weight_arena.reserve(hidden * 4)?,
-                qkv: QkvWeight::reserve_probed(&mut weight_arena, &loader, &lp, qkv_dim, hidden)?,
-                qn: reserve_if(&mut weight_arena, has_qk_norm, DENSE_HD * 4)?,
-                kn: reserve_if(&mut weight_arena, has_qk_norm, DENSE_HD * 4)?,
-                o: LinearAlloc::reserve_probed(
-                    &mut weight_arena,
-                    &loader,
-                    &format!("{lp}.self_attn.o_proj"),
-                    TensorDType::W4A16G128,
-                    hidden,
-                    q_dim,
-                )?,
-                mn: weight_arena.reserve(hidden * 4)?,
-                mlp: DenseMlpWeights::reserve_probed(
-                    &mut weight_arena,
-                    &loader,
-                    &lp,
-                    inter,
-                    hidden,
-                )?,
-            });
-        }
-        weight_arena.materialize(&ctx)?;
-
-        // Pass 2: stream layer-by-layer from Safetensors, upload immediately, drop host buffers.
         let final_norm_key = loader
             .find_first(&["model.norm.weight", "model.language_model.norm.weight"])
             .ok_or_else(|| {
                 EngineError::Runtime("missing model.norm.weight in HF directory".into())
             })?;
-        let mut layers = Vec::with_capacity(n_layers);
-        let (mut need_qkv_planar, mut need_nvfp4_seq) = (false, false);
-        let final_norm = with_upload_ring(&ctx, list, |ring, list| {
-            let mut up = ArenaUploader::new(&mut weight_arena, list, ring, &loader, fp8_block);
-            let final_norm = up.norm(final_norm_key, false, final_norm_a)?;
-            for (l, a) in la.iter().enumerate() {
-                let lp = format!("{layer_prefix}{l}");
-                let attn_norm = up.norm(&format!("{lp}.input_layernorm.weight"), false, a.an)?;
-                let (qkv, planar) = QkvWeight::upload_from_hf(&mut up, &lp, a.qkv)?;
-                need_qkv_planar |= planar;
-                let q_norm = up.norm(&format!("{lp}.self_attn.q_norm.weight"), false, a.qn)?;
-                let k_norm = up.norm(&format!("{lp}.self_attn.k_norm.weight"), false, a.kn)?;
-                let o_proj = up.linear(
-                    a.o,
-                    &format!("{lp}.self_attn.o_proj"),
-                    TensorDType::W4A16G128,
-                )?;
-                let mlp_norm = up.norm(
-                    &format!("{lp}.post_attention_layernorm.weight"),
-                    false,
-                    a.mn,
-                )?;
-                let mlp = DenseMlpWeights::upload_from_hf(&mut up, &lp, a.mlp)?;
-                need_nvfp4_seq |= mlp.gate_up_is_nvfp4();
-                layers.push(DenseLayerWeights {
-                    attn_norm,
-                    qkv,
-                    q_norm,
-                    k_norm,
-                    o_proj,
-                    mlp_norm,
-                    mlp,
-                });
-            }
-            Ok(final_norm)
-        })?;
-
-        let mut ws_arena = DeviceArena::new();
-        let (r_res, r_nrm, r_qkv, r_qr, r_ao, r_mlp) = (
-            ws_arena.reserve(prefill_chunk_m * hidden * 2)?,
-            ws_arena.reserve(prefill_chunk_m * hidden * 2)?,
-            ws_arena.reserve(prefill_chunk_m * qkv_dim * 2)?,
-            ws_arena.reserve(prefill_chunk_m * q_dim * 2)?,
-            ws_arena.reserve(prefill_chunk_m * q_dim * 2)?,
-            ws_arena.reserve(prefill_chunk_m * inter * 2)?,
-        );
-        let r_qkv_planar = reserve_if(
-            &mut ws_arena,
-            need_qkv_planar,
-            prefill_chunk_m * qkv_dim * 2,
+        let tp = run_two_pass(
+            &ctx,
+            list,
+            DeviceArena::new(),
+            Some(&loader),
+            fp8_block,
+            |p| {
+                let final_norm = p.norm(final_norm_key, false, hidden)?;
+                let mut layers = Vec::with_capacity(n_layers);
+                for l in 0..n_layers {
+                    let lp = format!("{layer_prefix}{l}");
+                    layers.push(DenseLayerWeights {
+                        attn_norm: p.norm(
+                            &format!("{lp}.input_layernorm.weight"),
+                            false,
+                            hidden,
+                        )?,
+                        qkv: QkvWeight::load_pass(p, &lp, qkv_dim, hidden)?,
+                        q_norm: p.norm_if(
+                            has_qk_norm,
+                            &format!("{lp}.self_attn.q_norm.weight"),
+                            false,
+                            DENSE_HD,
+                        )?,
+                        k_norm: p.norm_if(
+                            has_qk_norm,
+                            &format!("{lp}.self_attn.k_norm.weight"),
+                            false,
+                            DENSE_HD,
+                        )?,
+                        o_proj: p.linear_w4(&format!("{lp}.self_attn.o_proj"), hidden, q_dim)?,
+                        mlp_norm: p.norm(
+                            &format!("{lp}.post_attention_layernorm.weight"),
+                            false,
+                            hidden,
+                        )?,
+                        mlp: DenseMlpWeights::load_pass(p, &lp, inter, hidden)?,
+                    });
+                }
+                Ok((final_norm, layers))
+            },
         )?;
-        ws_arena.materialize(&ctx)?;
+        let (weight_arena, (final_norm, layers)) = (tp.arena, tp.value);
+
+        let (ws_arena, [d_residual, d_norm, d_qkv, d_q_rot, d_attn_out, d_mlp_mid, d_qkv_planar]) =
+            alloc_arena_slices(
+                &ctx,
+                DeviceArena::new(),
+                [
+                    prefill_chunk_m * hidden * 2,
+                    prefill_chunk_m * hidden * 2,
+                    prefill_chunk_m * qkv_dim * 2,
+                    prefill_chunk_m * q_dim * 2,
+                    prefill_chunk_m * q_dim * 2,
+                    prefill_chunk_m * inter * 2,
+                    if tp.need_qkv_planar {
+                        prefill_chunk_m * qkv_dim * 2
+                    } else {
+                        0
+                    },
+                ],
+            )?;
         let (d_rope_cos, d_rope_sin) =
             upload_rope_tables_buf(&ctx, list, max_ctx, DENSE_HD, cfg.rope_theta)?;
-        let nvfp4_seq = need_nvfp4_seq
+        let nvfp4_seq = tp
+            .need_nvfp4_seq
             .then(|| DenseNvfp4SeqBuf::allocate(&ctx, list, prefill_chunk_m.max(MAX_VERIFY_M)))
             .transpose()?;
 
         let ws = DenseWorkspace {
             d_rope_cos,
             d_rope_sin,
-            d_residual: DevSlice::from_alloc(&ws_arena, r_res)?,
-            d_norm: DevSlice::from_alloc(&ws_arena, r_nrm)?,
-            d_qkv: DevSlice::from_alloc(&ws_arena, r_qkv)?,
-            d_qkv_planar: opt_slice(&ws_arena, r_qkv_planar)?,
-            d_q_rot: DevSlice::from_alloc(&ws_arena, r_qr)?,
-            d_attn_out: DevSlice::from_alloc(&ws_arena, r_ao)?,
-            d_mlp_mid: DevSlice::from_alloc(&ws_arena, r_mlp)?,
+            d_residual,
+            d_norm,
+            d_qkv,
+            d_qkv_planar,
+            d_q_rot,
+            d_attn_out,
+            d_mlp_mid,
             nvfp4_seq,
             h_embed_stage: PinnedHostBuffer::alloc_aligned(&ctx, prefill_chunk_m * hidden * 2)?,
         };
@@ -310,18 +276,16 @@ impl DenseLoaded {
             "qwen3-dense|fp={}|kv={:?}|ctx={max_ctx}|l={}|h={}",
             manifest.fingerprint, opts.kv_quant, cfg.num_hidden_layers, cfg.hidden_size
         );
-        let nvme_cache = NvmeStateCache::open(
-            opts.kv_cache_dir.as_deref(),
-            opts.kv_cache_disk_gb,
-            opts.kv_cache_ttl_hours,
+        let (nvme_cache, nvme_stage) = NvmeStateCache::open_staged(
+            (
+                opts.kv_cache_dir.as_deref(),
+                opts.kv_cache_disk_gb,
+                opts.kv_cache_ttl_hours,
+            ),
             fp,
+            &ctx,
+            kv.bytes_per_page().max(NVME_STAGE_CAP_BYTES),
         )?;
-        let nvme_stage = if nvme_cache.enabled() {
-            let stage_bytes = kv.bytes_per_page().max(NVME_STAGE_CAP_BYTES);
-            Some(PinnedHostBuffer::alloc_aligned(&ctx, stage_bytes)?)
-        } else {
-            None
-        };
 
         Ok(Self {
             model_name,

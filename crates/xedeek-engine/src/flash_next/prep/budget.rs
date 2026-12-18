@@ -991,7 +991,7 @@ mod tests {
             family: xedeek_core::ModelFamily::FlashNextMoe,
             draft_family: None,
             dflash2: None,
-            prequant: xedeek_hf::PreQuantFormat::AutoRound,
+            prequant: xedeek_hf::prequant::PreQuantFormat::AutoRound,
             moe_quant: xedeek_hf::MoeQuantMode::W3GuW4Dn,
             lm_head_dtype: TensorDType::Q8_0,
             gu_dtype: TensorDType::W3A16G64,

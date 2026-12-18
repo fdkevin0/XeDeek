@@ -9,7 +9,7 @@ use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::quant::q8::Q8G128Spec;
 use xedeek_core::quant::w4a16::W4A16G128Spec;
 use xedeek_core::{ModelConfig, TensorDType};
-use xedeek_engine::policy::{dequantize_ple_w4a16_row, pack_ple_w4a16_row};
+use xedeek_engine::policy::dequantize_ple_w4a16_row;
 use xedeek_engine::{
     compute_auto_vram_cap_bytes, compute_ple_global_rows, estimate_vram_budget,
     gather_host_kv_tokens, plan_nonuniform_hot_caps, GdnStateLayout, HostSparseKvPlan,
@@ -297,9 +297,11 @@ fn ple_ngram_hash_and_in_ram_w4_cache_work() {
     compute_ple_global_rows(&meta, w1, &mut r1).unwrap();
     assert_eq!(r0, r1);
 
-    let src: Vec<f32> = (0..160).map(|i| (i as f32) * 0.01 - 0.5).collect();
     let mut row = vec![0u8; PleCompressedFormat::W4a16.row_bytes(160)];
-    pack_ple_w4a16_row(&src, &mut row, 160, 160).unwrap();
+    for (i, b) in row[..80].iter_mut().enumerate() {
+        *b = ((i * 5 + 3) % 16) as u8 | ((((i * 7 + 1) % 16) as u8) << 4);
+    }
+    row[80..82].copy_from_slice(&f32_to_f16_bits(0.125).to_le_bytes());
     let mut exp_f32 = vec![0.0f32; 160];
     dequantize_ple_w4a16_row(&row, &mut exp_f32, 160, 160).unwrap();
     let exp_f16: Vec<u16> = exp_f32.iter().map(|&v| f32_to_f16_bits(v)).collect();

@@ -21,55 +21,48 @@ use crate::zebin::{
     ZebinBlob,
 };
 
-/// Work-group dimensions `(x, y, z)` passed to `zeKernelSetGroupSize`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GroupSize {
-    /// Work-items along the X dimension.
-    pub x: u32,
-    /// Work-items along the Y dimension.
-    pub y: u32,
-    /// Work-items along the Z dimension.
-    pub z: u32,
+macro_rules! define_dim3 {
+    ($(#[$doc:meta])* pub struct $name:ident, $item:literal) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct $name {
+            #[doc = concat!($item, " along the X dimension.")]
+            pub x: u32,
+            #[doc = concat!($item, " along the Y dimension.")]
+            pub y: u32,
+            #[doc = concat!($item, " along the Z dimension.")]
+            pub z: u32,
+        }
+
+        impl $name {
+            #[doc = concat!("Create a 3D ", $item, ".")]
+            #[inline]
+            pub const fn new(x: u32, y: u32, z: u32) -> Self {
+                Self { x, y, z }
+            }
+
+            #[doc = concat!("Create a 1D ", $item, " `(x, 1, 1)`.")]
+            #[inline]
+            pub const fn d1(x: u32) -> Self {
+                Self { x, y: 1, z: 1 }
+            }
+        }
+    };
 }
 
-impl GroupSize {
-    /// Create a 3D work-group size.
-    #[inline]
-    pub const fn new(x: u32, y: u32, z: u32) -> Self {
-        Self { x, y, z }
-    }
+define_dim3!(
+    /// Work-group dimensions `(x, y, z)` passed to `zeKernelSetGroupSize`.
+    pub struct GroupSize,
+    "Work-items"
+);
 
-    /// Create a 1D work-group size `(x, 1, 1)`.
-    #[inline]
-    pub const fn d1(x: u32) -> Self {
-        Self { x, y: 1, z: 1 }
-    }
-}
-
-/// Dispatch grid dimensions `(x, y, z)` passed to `zeCommandListAppendLaunchKernel`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GroupCount {
-    /// Work-groups along the X dimension.
-    pub x: u32,
-    /// Work-groups along the Y dimension.
-    pub y: u32,
-    /// Work-groups along the Z dimension.
-    pub z: u32,
-}
+define_dim3!(
+    /// Dispatch grid dimensions `(x, y, z)` passed to `zeCommandListAppendLaunchKernel`.
+    pub struct GroupCount,
+    "Work-groups"
+);
 
 impl GroupCount {
-    /// Create a 3D work-group dispatch count.
-    #[inline]
-    pub const fn new(x: u32, y: u32, z: u32) -> Self {
-        Self { x, y, z }
-    }
-
-    /// Create a 1D work-group dispatch count `(x, 1, 1)`.
-    #[inline]
-    pub const fn d1(x: u32) -> Self {
-        Self { x, y: 1, z: 1 }
-    }
-
     #[inline]
     pub(crate) const fn to_raw(self) -> ze_group_count_t {
         ze_group_count_t {
@@ -108,6 +101,19 @@ pub struct LaunchArgs {
     args: Vec<KernelArg>,
 }
 
+macro_rules! impl_scalar_arg {
+    ($($(#[$doc:meta])* $fn_name:ident ($ty:ty)),* $(,)?) => {
+        $(
+            $(#[$doc])*
+            #[inline]
+            pub fn $fn_name(mut self, v: $ty) -> Self {
+                self.args.push(KernelArg::Scalar(v.to_ne_bytes().to_vec()));
+                self
+            }
+        )*
+    };
+}
+
 impl LaunchArgs {
     /// Create an empty argument list.
     #[inline]
@@ -117,9 +123,8 @@ impl LaunchArgs {
 
     /// Append a `DeviceBuffer` base pointer argument.
     #[inline]
-    pub fn device_buffer(mut self, buf: &DeviceBuffer) -> Self {
-        self.args.push(KernelArg::DevicePtr(buf.device_addr()));
-        self
+    pub fn device_buffer(self, buf: &DeviceBuffer) -> Self {
+        self.device_addr(buf.device_addr())
     }
 
     /// Append a raw device USM address (e.g., an offset slice inside a `DeviceBuffer`).
@@ -131,9 +136,8 @@ impl LaunchArgs {
 
     /// Append a null device pointer (`nullptr`, `0u64`) for optional pointer arguments.
     #[inline]
-    pub fn null_ptr(mut self) -> Self {
-        self.args.push(KernelArg::DevicePtr(0));
-        self
+    pub fn null_ptr(self) -> Self {
+        self.device_addr(0)
     }
 
     /// Append an arbitrary POD scalar or by-value struct byte slice (e.g., `PlanarSplit3`).
@@ -150,26 +154,14 @@ impl LaunchArgs {
         self
     }
 
-    /// Append a 32-bit signed integer scalar argument.
-    #[inline]
-    pub fn scalar_i32(mut self, v: i32) -> Self {
-        self.args.push(KernelArg::Scalar(v.to_ne_bytes().to_vec()));
-        self
-    }
-
-    /// Append a 64-bit unsigned integer (`size_t`) scalar argument.
-    #[inline]
-    pub fn scalar_u64(mut self, v: u64) -> Self {
-        self.args.push(KernelArg::Scalar(v.to_ne_bytes().to_vec()));
-        self
-    }
-
-    /// Append a 32-bit IEEE float scalar argument.
-    #[inline]
-    pub fn scalar_f32(mut self, v: f32) -> Self {
-        self.args.push(KernelArg::Scalar(v.to_ne_bytes().to_vec()));
-        self
-    }
+    impl_scalar_arg!(
+        /// Append a 32-bit signed integer scalar argument.
+        scalar_i32(i32),
+        /// Append a 64-bit unsigned integer (`size_t`) scalar argument.
+        scalar_u64(u64),
+        /// Append a 32-bit IEEE float scalar argument.
+        scalar_f32(f32),
+    );
 
     /// Append a boolean scalar argument (1 byte).
     #[inline]
@@ -212,54 +204,21 @@ impl LaunchArgs {
 #[macro_export]
 macro_rules! launch_args {
     (@push $args:ident $(,)?) => {};
-    (@push $args:ident, i32: $v:expr $(, $($rest:tt)*)?) => {
-        $args = $args.scalar_i32($v);
-        $crate::launch_args!(@push $args $(, $($rest)*)?);
-    };
-    (@push $args:ident, u64: $v:expr $(, $($rest:tt)*)?) => {
-        $args = $args.scalar_u64($v);
-        $crate::launch_args!(@push $args $(, $($rest)*)?);
-    };
-    (@push $args:ident, f32: $v:expr $(, $($rest:tt)*)?) => {
-        $args = $args.scalar_f32($v);
-        $crate::launch_args!(@push $args $(, $($rest)*)?);
-    };
-    (@push $args:ident, bool: $v:expr $(, $($rest:tt)*)?) => {
-        $args = $args.scalar_bool($v);
-        $crate::launch_args!(@push $args $(, $($rest)*)?);
-    };
-    (@push $args:ident, ptr: $v:expr $(, $($rest:tt)*)?) => {
-        $args = $args.device_addr($v);
-        $crate::launch_args!(@push $args $(, $($rest)*)?);
-    };
-    (@push $args:ident, opt: $v:expr $(, $($rest:tt)*)?) => {
-        $args = $args.device_addr($v.unwrap_or(0));
-        $crate::launch_args!(@push $args $(, $($rest)*)?);
-    };
-    (@push $args:ident, pod: $v:expr $(, $($rest:tt)*)?) => {
-        $args = $args.pod_bytes($v);
-        $crate::launch_args!(@push $args $(, $($rest)*)?);
-    };
-    (@push $args:ident, slm: $v:expr $(, $($rest:tt)*)?) => {
-        $args = $args.local_mem($v);
-        $crate::launch_args!(@push $args $(, $($rest)*)?);
-    };
-    (@push $args:ident, u64s($schemas:expr): $v:expr $(, $($rest:tt)*)?) => {
-        $args = $args.u64_for_schema($schemas, $v);
-        $crate::launch_args!(@push $args $(, $($rest)*)?);
-    };
+    (@push $args:ident, i32: $v:expr $(, $($rest:tt)*)?) => { $args = $args.scalar_i32($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, u64: $v:expr $(, $($rest:tt)*)?) => { $args = $args.scalar_u64($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, f32: $v:expr $(, $($rest:tt)*)?) => { $args = $args.scalar_f32($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, bool: $v:expr $(, $($rest:tt)*)?) => { $args = $args.scalar_bool($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, ptr: $v:expr $(, $($rest:tt)*)?) => { $args = $args.device_addr($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, opt: $v:expr $(, $($rest:tt)*)?) => { $args = $args.device_addr($v.unwrap_or(0)); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, pod: $v:expr $(, $($rest:tt)*)?) => { $args = $args.pod_bytes($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, slm: $v:expr $(, $($rest:tt)*)?) => { $args = $args.local_mem($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, u64s($schemas:expr): $v:expr $(, $($rest:tt)*)?) => { $args = $args.u64_for_schema($schemas, $v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, if $cond:expr => { $($inner:tt)* } $(, $($rest:tt)*)?) => {
-        if $cond {
-            $crate::launch_args!(@push $args, $($inner)*);
-        }
+        if $cond { $crate::launch_args!(@push $args, $($inner)*); }
         $crate::launch_args!(@push $args $(, $($rest)*)?);
     };
     (@push $args:ident, if let Some($p:ident) = $opt:expr => { $($inner:tt)* } else { $($els:tt)* } $(, $($rest:tt)*)?) => {
-        if let Some($p) = $opt {
-            $crate::launch_args!(@push $args, $($inner)*);
-        } else {
-            $crate::launch_args!(@push $args, $($els)*);
-        }
+        if let Some($p) = $opt { $crate::launch_args!(@push $args, $($inner)*); } else { $crate::launch_args!(@push $args, $($els)*); }
         $crate::launch_args!(@push $args $(, $($rest)*)?);
     };
     ($($tt:tt)*) => {{
@@ -332,7 +291,6 @@ impl Module {
                 "zebin module bytes must not be empty".into(),
             ));
         }
-
         let desc = ze_module_desc_t {
             stype: ZE_STRUCTURE_TYPE_MODULE_DESC,
             p_next: ptr::null(),
@@ -342,9 +300,8 @@ impl Module {
             p_build_flags: ptr::null(),
             p_constants: ptr::null(),
         };
-
-        let mut handle: ze_module_handle_t = ptr::null_mut();
-        let mut build_log: ze_module_build_log_handle_t = ptr::null_mut();
+        let (mut handle, mut build_log): (ze_module_handle_t, ze_module_build_log_handle_t) =
+            (ptr::null_mut(), ptr::null_mut());
         // SAFETY: `ctx.inner.context` and `ctx.inner.device` are live handles; `desc.p_input_module` points to `zebin_bytes`.
         let rc = unsafe {
             (ctx.inner.lib.ze_module_create)(
@@ -355,10 +312,11 @@ impl Module {
                 &raw mut build_log,
             )
         };
-
         if rc != ZE_RESULT_SUCCESS {
-            let log = read_and_destroy_build_log(ctx, build_log);
-            return Err(L0Error::ModuleBuild { code: rc, log });
+            return Err(L0Error::ModuleBuild {
+                code: rc,
+                log: read_and_destroy_build_log(ctx, build_log),
+            });
         }
         if !build_log.is_null() {
             // SAFETY: `build_log` was returned by `zeModuleCreate` and is non-null.
@@ -366,12 +324,11 @@ impl Module {
                 let _ = (ctx.inner.lib.ze_module_build_log_destroy)(build_log);
             }
         }
-
-        let mut kernels_by_name = HashMap::with_capacity(ze_info.kernels.len());
-        for k in &ze_info.kernels {
-            kernels_by_name.insert(k.name.clone(), k.clone());
-        }
-
+        let kernels_by_name = ze_info
+            .kernels
+            .iter()
+            .map(|k| (k.name.clone(), k.clone()))
+            .collect();
         Ok(Self {
             inner: Arc::new(ModuleInner {
                 ctx: ctx.clone(),
@@ -395,7 +352,6 @@ impl Module {
             L0Error::Zebin(format!("kernel `{name}` not found in module .ze_info"))
         })?;
         let arg_schemas = kinfo.arg_schemas()?;
-
         let c_name = CString::new(name).map_err(|_| {
             L0Error::InvalidArgument(format!("kernel name `{name}` contains interior NUL"))
         })?;
@@ -531,60 +487,40 @@ impl Kernel {
             )));
         }
         validate_launch_args(&self.name, &self.arg_schemas, args.as_slice())?;
-
+        let lib = &self.module.ctx.inner.lib;
         // SAFETY: `self.handle` is a live kernel handle and `group_size` dimensions are non-zero.
         let rc = unsafe {
-            (self.module.ctx.inner.lib.ze_kernel_set_group_size)(
-                self.handle,
-                group_size.x,
-                group_size.y,
-                group_size.z,
-            )
+            (lib.ze_kernel_set_group_size)(self.handle, group_size.x, group_size.y, group_size.z)
         };
         ze_check("zeKernelSetGroupSize", rc)?;
 
         for (idx, arg) in args.as_slice().iter().enumerate() {
             let arg_index = u32::try_from(idx)
                 .map_err(|_| L0Error::InvalidArgument("too many kernel arguments".into()))?;
-            match arg {
+            let raw_ptr: *const c_void;
+            let (api, size, val_ptr) = match arg {
                 KernelArg::DevicePtr(addr) => {
-                    let raw_ptr = *addr as *const c_void;
-                    // SAFETY: `arg_index` was validated against `.ze_info`; `raw_ptr` lives for the FFI call.
-                    let rc = unsafe {
-                        (self.module.ctx.inner.lib.ze_kernel_set_argument_value)(
-                            self.handle,
-                            arg_index,
-                            std::mem::size_of::<*const c_void>(),
-                            (&raw const raw_ptr).cast::<c_void>(),
-                        )
-                    };
-                    ze_check("zeKernelSetArgumentValue(ptr)", rc)?;
+                    raw_ptr = *addr as *const c_void;
+                    (
+                        "zeKernelSetArgumentValue(ptr)",
+                        std::mem::size_of::<*const c_void>(),
+                        (&raw const raw_ptr).cast::<c_void>(),
+                    )
                 }
                 KernelArg::LocalMem(byte_len) => {
-                    // SAFETY: `arg_index` is a validated SLM parameter; Level Zero takes null value with `byte_len`.
-                    let rc = unsafe {
-                        (self.module.ctx.inner.lib.ze_kernel_set_argument_value)(
-                            self.handle,
-                            arg_index,
-                            *byte_len,
-                            ptr::null(),
-                        )
-                    };
-                    ze_check("zeKernelSetArgumentValue(local)", rc)?;
+                    ("zeKernelSetArgumentValue(local)", *byte_len, ptr::null())
                 }
-                KernelArg::Scalar(bytes) => {
-                    // SAFETY: `arg_index` and `bytes.len()` match the validated `.ze_info` by-value schema.
-                    let rc = unsafe {
-                        (self.module.ctx.inner.lib.ze_kernel_set_argument_value)(
-                            self.handle,
-                            arg_index,
-                            bytes.len(),
-                            bytes.as_ptr().cast::<c_void>(),
-                        )
-                    };
-                    ze_check("zeKernelSetArgumentValue(scalar)", rc)?;
-                }
-            }
+                KernelArg::Scalar(bytes) => (
+                    "zeKernelSetArgumentValue(scalar)",
+                    bytes.len(),
+                    bytes.as_ptr().cast::<c_void>(),
+                ),
+            };
+            // SAFETY: `arg_index`, `size`, and `val_ptr` match the validated `.ze_info` schema; `raw_ptr`/`bytes` live for this FFI call.
+            let rc = unsafe {
+                (lib.ze_kernel_set_argument_value)(self.handle, arg_index, size, val_ptr)
+            };
+            ze_check(api, rc)?;
         }
         Ok(())
     }
@@ -622,45 +558,40 @@ pub(crate) fn validate_launch_args(
     for (schema, arg) in schemas.iter().zip(args.iter()) {
         let idx = schema.arg_index;
         match (schema.kind, arg) {
+            (ZeArgKind::DevicePtr { byte_size }, KernelArg::DevicePtr(_))
+                if byte_size == ptr_size => {}
             (ZeArgKind::DevicePtr { byte_size }, KernelArg::DevicePtr(_)) => {
-                if byte_size != ptr_size {
-                    return Err(L0Error::InvalidArgument(format!(
-                        "kernel `{kernel_name}` arg[{idx}] schema pointer size {byte_size} != host {ptr_size}"
-                    )));
-                }
+                return Err(L0Error::InvalidArgument(format!(
+                    "kernel `{kernel_name}` arg[{idx}] schema pointer size {byte_size} != host {ptr_size}"
+                )));
             }
-            (ZeArgKind::LocalMem, KernelArg::LocalMem(bytes)) => {
-                if *bytes == 0 {
-                    return Err(L0Error::InvalidArgument(format!(
-                        "kernel `{kernel_name}` arg[{idx}] local_mem size must be > 0"
-                    )));
-                }
+            (ZeArgKind::LocalMem, KernelArg::LocalMem(bytes)) if *bytes > 0 => {}
+            (ZeArgKind::LocalMem, KernelArg::LocalMem(_)) => {
+                return Err(L0Error::InvalidArgument(format!(
+                    "kernel `{kernel_name}` arg[{idx}] local_mem size must be > 0"
+                )));
             }
+            (ZeArgKind::ByValue { byte_size }, KernelArg::Scalar(bytes))
+                if bytes.len() == byte_size as usize => {}
             (ZeArgKind::ByValue { byte_size }, KernelArg::Scalar(bytes)) => {
-                if bytes.len() != byte_size as usize {
-                    return Err(L0Error::InvalidArgument(format!(
-                        "kernel `{kernel_name}` arg[{idx}] expects {byte_size} by-value bytes, got {}",
-                        bytes.len()
-                    )));
-                }
+                return Err(L0Error::InvalidArgument(format!(
+                    "kernel `{kernel_name}` arg[{idx}] expects {byte_size} by-value bytes, got {}",
+                    bytes.len()
+                )));
             }
             (expected, got) => {
+                let got_label = match got {
+                    KernelArg::DevicePtr(_) => "DevicePtr",
+                    KernelArg::LocalMem(_) => "LocalMem",
+                    KernelArg::Scalar(_) => "ByValue",
+                };
                 return Err(L0Error::InvalidArgument(format!(
-                    "kernel `{kernel_name}` arg[{idx}] type mismatch: schema expects {expected:?}, got {}",
-                    arg_kind_label(got)
+                    "kernel `{kernel_name}` arg[{idx}] type mismatch: schema expects {expected:?}, got {got_label}"
                 )));
             }
         }
     }
     Ok(())
-}
-
-fn arg_kind_label(arg: &KernelArg) -> &'static str {
-    match arg {
-        KernelArg::DevicePtr(_) => "DevicePtr",
-        KernelArg::LocalMem(_) => "LocalMem",
-        KernelArg::Scalar(_) => "ByValue",
-    }
 }
 
 #[cfg(test)]
@@ -696,8 +627,12 @@ mod tests {
         assert!(validate_launch_args("test_k", &schemas, ok_args.as_slice()).is_ok());
 
         // Wrong count
-        let short_args = LaunchArgs::new().scalar_i32(42);
-        assert!(validate_launch_args("test_k", &schemas, short_args.as_slice()).is_err());
+        assert!(validate_launch_args(
+            "test_k",
+            &schemas,
+            LaunchArgs::new().scalar_i32(42).as_slice()
+        )
+        .is_err());
 
         // Wrong scalar size (8 instead of 4)
         let bad_sz = LaunchArgs::new()

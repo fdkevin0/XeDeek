@@ -1,14 +1,14 @@
-#include "kernels/esimd_gated_deltanet.hpp"
-
 #include <algorithm>
 #include <cstdint>
-#include <stdexcept>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/sycl.hpp>
 
+#include "kernels/esimd_abi_types.hpp"
 #include "kernels/esimd_lsc_props.hpp"
 
 namespace xedeek::kernels {
+
+using ::xedeek::GdnReplayLayerPtrs;
 
 namespace esimd = sycl::ext::intel::esimd;
 
@@ -974,12 +974,7 @@ inline sycl::event launch_gdn_restore_and_replay_36l_impl(
     const sycl::half* replay_b, const GdnReplayLayerPtrs* d_layer_weights, const float* conv_w_all,
     const float* a_log_all, const float* dt_bias_all, int num_layers, int n_valid, int replay_max_m,
     int pos_start, int num_k_heads, int num_v_heads, int head_dim, float eps) {
-  if (num_layers <= 0 || n_valid < 0 || n_valid > 8 || (n_valid > 0 && replay_max_m < n_valid) ||
-      (kUsePtrTable && n_valid > 0 && d_layer_weights == nullptr) || head_dim != 128 ||
-      num_k_heads <= 0 || num_v_heads <= 0 || (num_v_heads % num_k_heads) != 0) {
-    throw std::invalid_argument(
-        "launch_gdn_restore_and_replay_36l: invalid layers/n_valid/heads/head_dim");
-  }
+  (void)head_dim;
 
   constexpr int kHeadDim = 128;
   constexpr int kHalfDim = 64;
@@ -1006,11 +1001,6 @@ inline sycl::event launch_gdn_restore_and_replay_36l_impl(
   const size_t q_dim = static_cast<size_t>(num_k_heads) * kHeadDim;
   const size_t v_dim = static_cast<size_t>(num_v_heads) * kHeadDim;
   const size_t channels = 2u * q_dim + v_dim;
-  if (n_valid == 0) {
-    return launch_gdn_state_copy(q, conv_snap, rec_snap, conv_base, rec_base,
-                                 static_cast<int>(static_cast<size_t>(num_layers) * channels),
-                                 num_layers * num_v_heads, head_dim);
-  }
   const int num_conv_chunks = static_cast<int>(channels / 64u);
   const size_t total_v_heads = static_cast<size_t>(num_layers) * static_cast<size_t>(num_v_heads);
 
@@ -1216,61 +1206,32 @@ inline sycl::event launch_gdn_restore_and_replay_36l_impl(
       });
 }
 
-template <typename Fn>
-inline sycl::event dispatch_gdn_gate(const sycl::half* z, AttnGateType gate_type, Fn&& fn) {
-  if (z == nullptr || gate_type == AttnGateType::kNone) {
-    return fn.template operator()<AttnGateType::kNone, false>();
-  }
-  if (gate_type == AttnGateType::kSigmoid) {
-    return fn.template operator()<AttnGateType::kSigmoid, true>();
-  }
-  return fn.template operator()<AttnGateType::kSwish, true>();
+template <AttnGateType G, bool H>
+void anchor_gdn_gate(void (**&out)()) {
+  *out++ = reinterpret_cast<void (*)()>(&launch_gdn_recurrent_m1<G, H>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_gdn_recurrent_m2_pingpong<G, H>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_gdn_recurrent_batched<G, H>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_gdn_recurrent_batched_pingpong<G, H>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_gdn_chunked_prefill_impl<G, H>);
+}
+
+template <int... Ms>
+void anchor_gdn_ab_conv(void (**&out)()) {
+  ((*out++ = reinterpret_cast<void (*)()>(&launch_gdn_ab_conv1d_silu_fused_impl<Ms, false>),
+    *out++ = reinterpret_cast<void (*)()>(&launch_gdn_ab_conv1d_silu_fused_impl<Ms, true>)),
+   ...);
 }
 
 }  // namespace detail
 
-sycl::event launch_gdn_conv1d_silu(sycl::queue& q, const sycl::half* qkv_in, const float* conv_w,
-                                   const float* conv_bias, sycl::half* conv_state,
-                                   sycl::half* qkv_out, int m, int channels, int ring_pos_imm,
-                                   const int32_t* ring_pos_dev) {
-  if (conv_bias != nullptr) {
-    return detail::launch_gdn_conv1d_silu_impl<true>(
-        q, qkv_in, conv_w, conv_bias, conv_state, qkv_out, m, channels, ring_pos_imm, ring_pos_dev);
-  }
-  return detail::launch_gdn_conv1d_silu_impl<false>(q, qkv_in, conv_w, nullptr, conv_state, qkv_out,
-                                                    m, channels, ring_pos_imm, ring_pos_dev);
-}
-
-sycl::event launch_gdn_ab_conv1d_silu_fused(
-    sycl::queue& q, const sycl::half* x, const sycl::half* wa, const sycl::half* wb,
-    sycl::half* out_a, sycl::half* out_b, int num_v_heads, int hidden, const sycl::half* qkv_in,
-    const float* conv_w, const float* conv_bias, sycl::half* conv_state, sycl::half* qkv_out, int m,
-    int channels, int ring_pos_imm, const int32_t* ring_pos_dev) {
-  if (m < 1 || m > 4 || num_v_heads <= 0 || hidden <= 0 || (hidden % 32) != 0 || channels < 64 ||
-      (channels % 64) != 0) {
-    throw std::invalid_argument(
-        "launch_gdn_ab_conv1d_silu_fused requires m in {1..4}, nv>0, hidden%32==0, channels%64==0");
-  }
-  auto run_m = [&]<int kM>() {
-    if (conv_bias != nullptr) {
-      return detail::launch_gdn_ab_conv1d_silu_fused_impl<kM, true>(
-          q, x, wa, wb, out_a, out_b, num_v_heads, hidden, qkv_in, conv_w, conv_bias, conv_state,
-          qkv_out, channels, ring_pos_imm, ring_pos_dev);
-    }
-    return detail::launch_gdn_ab_conv1d_silu_fused_impl<kM, false>(
-        q, x, wa, wb, out_a, out_b, num_v_heads, hidden, qkv_in, conv_w, nullptr, conv_state,
-        qkv_out, channels, ring_pos_imm, ring_pos_dev);
-  };
-  switch (m) {
-    case 1:
-      return run_m.template operator()<1>();
-    case 2:
-      return run_m.template operator()<2>();
-    case 3:
-      return run_m.template operator()<3>();
-    default:
-      return run_m.template operator()<4>();
-  }
+void anchor_gated_deltanet_kernels(void (**out)()) {
+  *out++ = reinterpret_cast<void (*)()>(&detail::launch_gdn_conv1d_silu_impl<false>);
+  *out++ = reinterpret_cast<void (*)()>(&detail::launch_gdn_conv1d_silu_impl<true>);
+  detail::anchor_gdn_ab_conv<1, 2, 3, 4>(out);
+  detail::anchor_gdn_gate<AttnGateType::kNone, false>(out);
+  detail::anchor_gdn_gate<AttnGateType::kSigmoid, true>(out);
+  detail::anchor_gdn_gate<AttnGateType::kSwish, true>(out);
+  *out++ = reinterpret_cast<void (*)()>(&detail::launch_gdn_restore_and_replay_36l_impl<true>);
 }
 
 sycl::event launch_gdn_state_copy(sycl::queue& q, const sycl::half* src_conv, const float* src_rec,
@@ -1316,90 +1277,6 @@ sycl::event launch_gdn_state_copy(sycl::queue& q, const sycl::half* src_conv, co
                             esimd::block_store<uint32_t, 64>(dst_rec_u32 + u32_off, v, kStoreProps);
                           }
                         });
-}
-
-sycl::event launch_gdn_recurrent_step(sycl::queue& q, const sycl::half* qkv_conv,
-                                      const sycl::half* z, const sycl::half* a, const sycl::half* b,
-                                      const float* a_log, const float* dt_bias, const float* norm_w,
-                                      float* rec_state, sycl::half* out, int m, int num_k_heads,
-                                      int num_v_heads, int head_dim, float eps, float q_scale,
-                                      AttnGateType gate_type) {
-  (void)head_dim;  // Specialized for head_dim == 128 (Qwen3.8-27B & Flash-Next).
-  return detail::dispatch_gdn_gate(z, gate_type, [&]<AttnGateType G, bool H>() {
-    if (m == 1) {
-      return detail::launch_gdn_recurrent_m1<G, H>(q, qkv_conv, z, a, b, a_log, dt_bias, norm_w,
-                                                   rec_state, out, num_k_heads, num_v_heads, eps,
-                                                   q_scale);
-    }
-    return detail::launch_gdn_recurrent_batched<G, H>(q, qkv_conv, z, a, b, a_log, dt_bias, norm_w,
-                                                      rec_state, out, m, num_k_heads, num_v_heads,
-                                                      eps, q_scale);
-  });
-}
-
-sycl::event launch_gdn_recurrent_m2_pingpong_step(
-    sycl::queue& q, const sycl::half* qkv_conv, const sycl::half* z, const sycl::half* a,
-    const sycl::half* b, const float* a_log, const float* dt_bias, const float* norm_w,
-    float* rec_cur, float* rec_spec, sycl::half* out, int num_k_heads, int num_v_heads,
-    int head_dim, float eps, float q_scale, AttnGateType gate_type) {
-  (void)head_dim;
-  return detail::dispatch_gdn_gate(z, gate_type, [&]<AttnGateType G, bool H>() {
-    return detail::launch_gdn_recurrent_m2_pingpong<G, H>(q, qkv_conv, z, a, b, a_log, dt_bias,
-                                                          norm_w, rec_cur, rec_spec, out,
-                                                          num_k_heads, num_v_heads, eps, q_scale);
-  });
-}
-
-sycl::event launch_gdn_recurrent_batched_pingpong_step(
-    sycl::queue& q, const sycl::half* qkv_conv, const sycl::half* z, const sycl::half* a,
-    const sycl::half* b, const float* a_log, const float* dt_bias, const float* norm_w,
-    const float* rec_cur, float* rec_spec, sycl::half* out, int m, int num_k_heads, int num_v_heads,
-    int head_dim, float eps, float q_scale, AttnGateType gate_type) {
-  (void)head_dim;
-  return detail::dispatch_gdn_gate(z, gate_type, [&]<AttnGateType G, bool H>() {
-    return detail::launch_gdn_recurrent_batched_pingpong<G, H>(
-        q, qkv_conv, z, a, b, a_log, dt_bias, norm_w, rec_cur, rec_spec, out, m, num_k_heads,
-        num_v_heads, eps, q_scale);
-  });
-}
-
-sycl::event launch_gdn_chunked_prefill(sycl::queue& q, const sycl::half* qkv_conv,
-                                       const sycl::half* z, const sycl::half* a,
-                                       const sycl::half* b, const float* a_log,
-                                       const float* dt_bias, const float* norm_w, float* rec_state,
-                                       sycl::half* out, int m, int num_k_heads, int num_v_heads,
-                                       int head_dim, float eps, float q_scale,
-                                       AttnGateType gate_type) {
-  (void)head_dim;  // Specialized for head_dim == 128 (Qwen3.8-27B & Flash-Next).
-  return detail::dispatch_gdn_gate(z, gate_type, [&]<AttnGateType G, bool H>() {
-    return detail::launch_gdn_chunked_prefill_impl<G, H>(q, qkv_conv, z, a, b, a_log, dt_bias,
-                                                         norm_w, rec_state, out, m, num_k_heads,
-                                                         num_v_heads, eps, q_scale);
-  });
-}
-
-sycl::event launch_gdn_restore_and_replay_36l(
-    sycl::queue& q, const sycl::half* conv_snap, const float* rec_snap, sycl::half* conv_base,
-    float* rec_base, const sycl::half* replay_qkv, const sycl::half* replay_a,
-    const sycl::half* replay_b, const GdnReplayLayerPtrs* d_layer_weights, int num_layers,
-    int n_valid, int replay_max_m, int pos_start, int num_k_heads, int num_v_heads, int head_dim,
-    float eps) {
-  return detail::launch_gdn_restore_and_replay_36l_impl<true>(
-      q, conv_snap, rec_snap, conv_base, rec_base, replay_qkv, replay_a, replay_b, d_layer_weights,
-      nullptr, nullptr, nullptr, num_layers, n_valid, replay_max_m, pos_start, num_k_heads,
-      num_v_heads, head_dim, eps);
-}
-
-sycl::event launch_gdn_restore_and_replay_36l(
-    sycl::queue& q, const sycl::half* conv_snap, const float* rec_snap, sycl::half* conv_base,
-    float* rec_base, const sycl::half* replay_qkv, const sycl::half* replay_a,
-    const sycl::half* replay_b, const float* conv_w_all, const float* a_log_all,
-    const float* dt_bias_all, int num_layers, int n_valid, int replay_max_m, int pos_start,
-    int num_k_heads, int num_v_heads, int head_dim, float eps) {
-  return detail::launch_gdn_restore_and_replay_36l_impl<false>(
-      q, conv_snap, rec_snap, conv_base, rec_base, replay_qkv, replay_a, replay_b, nullptr,
-      conv_w_all, a_log_all, dt_bias_all, num_layers, n_valid, replay_max_m, pos_start, num_k_heads,
-      num_v_heads, head_dim, eps);
 }
 
 }  // namespace xedeek::kernels

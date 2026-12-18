@@ -7,8 +7,10 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
+#[cfg(feature = "tui")]
+use xedeek_cli::tui;
 use xedeek_cli::{
-    commands, daemon, install_daemon_with, journalctl_logs, runner, systemctl_action, tui,
+    commands, daemon, install_daemon_with, journalctl_logs, runner, systemctl_action,
     uninstall_daemon_with, Cli, Command, DaemonAction, OsCommandRunner,
 };
 use xedeek_core::XdgPaths;
@@ -34,15 +36,31 @@ async fn run() -> Result<()> {
         Command::Status => commands::cmd_status(cli.json, &xdg).await?,
         Command::Ls => commands::cmd_ls(cli.json, &xdg).await?,
         Command::Pull(args) => {
-            let json = cli.json;
-            tokio::task::spawn_blocking(move || commands::cmd_pull(&args, json, &xdg))
-                .await
-                .context("pull task panicked")??;
+            #[cfg(feature = "hub")]
+            {
+                let json = cli.json;
+                tokio::task::spawn_blocking(move || commands::cmd_pull(&args, json, &xdg))
+                    .await
+                    .context("pull task panicked")??;
+            }
+            #[cfg(not(feature = "hub"))]
+            {
+                let _ = args;
+                anyhow::bail!("xedeek was built without the 'hub' feature");
+            }
         }
         Command::Use(args) => commands::cmd_use(&args, &xdg).await?,
         Command::Unload(args) => commands::cmd_unload(&args, &xdg).await?,
         Command::Chat(args) => commands::cmd_chat(&args, &xdg).await?,
-        Command::Tui(args) => tui::run_tui(&args, &xdg).await?,
+        Command::Tui(args) => {
+            #[cfg(feature = "tui")]
+            tui::run_tui(&args, &xdg).await?;
+            #[cfg(not(feature = "tui"))]
+            {
+                let _ = args;
+                anyhow::bail!("xedeek was built without the 'tui' feature");
+            }
+        }
         Command::Doctor(args) => commands::cmd_doctor(&args, cli.json, &xdg).await?,
         Command::Bench(args) => commands::cmd_bench(&args, cli.json, &xdg).await?,
         Command::Qualify(args) => commands::cmd_qualify(&args, cli.json).await?,

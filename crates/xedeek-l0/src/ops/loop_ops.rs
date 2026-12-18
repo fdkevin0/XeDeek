@@ -1,44 +1,57 @@
 //! Sliding-window and relative-bias attention (`esimd_swa_attn.cpp.o`, `head_dim=128`) launchers.
 
-use crate::catalog::{ComputeSink, KernelCatalog};
-use crate::ensure_l0_arg;
+use crate::catalog::ComputeSink;
 use crate::error::L0Result;
 use crate::event::Event;
 use crate::hot_kernels::HotKernel;
-use crate::launch_args;
-use crate::unit::KernelUnit;
+use crate::{define_args, define_kernel_facade, ensure_l0_arg, launch_hot};
 
-/// Sliding-window / relative-bias attention configuration parameters matching C++ `xedeek::InklingAttnParams`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SwaAttnParams {
-    /// Number of query attention heads.
-    pub num_heads: i32,
-    /// Number of key/value heads.
-    pub num_kv_heads: i32,
-    /// Per-head dimension.
-    pub head_dim: i32,
-    /// Relative position dimension.
-    pub d_rel: i32,
-    /// Sliding-window attention span in tokens.
-    pub swa_window: i32,
-    /// Maximum KV cache slots allocated.
-    pub max_kv_slots: i32,
-    /// Active KV sequence length.
-    pub kv_len: i32,
-    /// Current token position.
-    pub pos: i32,
-    /// Query/key soft-clip threshold.
-    pub qk_clip: f32,
-    /// Relative bias soft-clip threshold.
-    pub rel_clip: f32,
-    /// Minimum log-scale floor.
-    pub log_scale_floor: f32,
-    /// Log-scale alpha multiplier.
-    pub log_scale_alpha: f32,
-    /// Whether this layer uses global attention instead of sliding window.
-    pub is_global: bool,
-    /// Relative position table extent.
-    pub rel_extent: i32,
+define_args! {
+    /// Sliding-window / relative-bias attention configuration parameters matching C++ `xedeek::InklingAttnParams`.
+    #[derive(PartialEq)]
+    pub struct SwaAttnParams {
+        "Number of query attention heads." num_heads: i32,
+        "Number of key/value heads." num_kv_heads: i32,
+        "Per-head dimension." head_dim: i32,
+        "Relative position dimension." d_rel: i32,
+        "Sliding-window attention span in tokens." swa_window: i32,
+        "Maximum KV cache slots allocated." max_kv_slots: i32,
+        "Active KV sequence length." kv_len: i32,
+        "Current token position." pos: i32,
+        "Query/key soft-clip threshold." qk_clip: f32,
+        "Relative bias soft-clip threshold." rel_clip: f32,
+        "Minimum log-scale floor." log_scale_floor: f32,
+        "Log-scale alpha multiplier." log_scale_alpha: f32,
+        "Whether this layer uses global attention instead of sliding window." is_global: bool,
+        "Relative position table extent." rel_extent: i32,
+    }
+
+    /// Shared tensor buffers for [`LoopKernels::swa_attn_decode`] and [`LoopKernels::swa_attn_verify`].
+    pub struct SwaAttnBufs {
+        "Query input buffer." q_in: u64,
+        "Optional relative position query buffer." r_in: Option<u64>,
+        "Optional output gate buffer." gate_in: Option<u64>,
+        "K cache buffer (FP16 or Q8_0 when `q8_scales` is `Some`)." k_cache: u64,
+        "V cache buffer (FP16 or Q8_0 when `q8_scales` is `Some`)." v_cache: u64,
+        "Optional `(k_scales, v_scales)` for `Q8_0` KV cache." q8_scales: Option<(u64, u64)>,
+        "Optional QK-clip scale buffer." q_clip_scale: Option<u64>,
+        "Optional relative logits projection buffer." rel_logits_proj: Option<u64>,
+        "Optional relative clip scale buffer." rel_clip_scale: Option<u64>,
+        "Optional softmax sinks buffer." sinks: Option<u64>,
+        "Attention output buffer." out: u64,
+    }
+
+    /// Typed arguments for [`LoopKernels::swa_attn_verify`].
+    pub struct SwaAttnVerifyArgs {
+        "Tensor buffers." bufs: SwaAttnBufs,
+        "Attention configuration parameters." params: SwaAttnParams,
+        "Batch token count (`m > 0`)." m: i32,
+        "Query token stride." q_stride: i32,
+        "Relative query token stride." r_stride: i32,
+        "Gate token stride." gate_stride: i32,
+        "Sinks token stride." sinks_stride: i32,
+        "Optional split-KV override (`<= 0` for auto)." force_split_kv: i32,
+    }
 }
 
 struct SwaPlan {
@@ -50,19 +63,14 @@ struct SwaPlan {
     rel_ext: i32,
     use_proj: bool,
     sk: i32,
+    sk_idx: usize,
     gqa_ratio: i32,
     num_buckets: i32,
     slot_stride: u64,
 }
 
 impl SwaPlan {
-    fn new(
-        p: &SwaAttnParams,
-        eff_kv_len: i32,
-        r_in: Option<u64>,
-        rel_logits_proj: Option<u64>,
-        force_split_kv: i32,
-    ) -> Self {
+    fn new(p: &SwaAttnParams, eff_kv_len: i32, b: &SwaAttnBufs, force_split_kv: i32) -> Self {
         let is_local = !p.is_global && p.swa_window > 0;
         let win_len = if is_local {
             eff_kv_len.min(p.swa_window)
@@ -85,7 +93,8 @@ impl SwaPlan {
         } else {
             p.swa_window
         };
-        let use_proj = r_in.is_some() && rel_logits_proj.is_some() && p.d_rel > 0 && rel_ext > 0;
+        let use_proj =
+            b.r_in.is_some() && b.rel_logits_proj.is_some() && p.d_rel > 0 && rel_ext > 0;
         let sk_raw = if force_split_kv > 0 {
             force_split_kv
         } else if win_len <= 24 {
@@ -93,14 +102,11 @@ impl SwaPlan {
         } else {
             16
         };
-        let sk = if sk_raw <= 1 {
-            1
-        } else if sk_raw <= 4 {
-            4
-        } else if sk_raw <= 8 {
-            8
-        } else {
-            16
+        let sk = match sk_raw {
+            ..=1 => 1,
+            2..=4 => 4,
+            5..=8 => 8,
+            _ => 16,
         };
         Self {
             is_local,
@@ -111,6 +117,7 @@ impl SwaPlan {
             rel_ext,
             use_proj,
             sk,
+            sk_idx: HotKernel::inkling_sk_idx(sk).unwrap_or(0),
             gqa_ratio: p.num_heads / p.num_kv_heads,
             num_buckets: if p.d_rel > 0 { p.d_rel } else { rel_ext },
             slot_stride: (p.num_kv_heads as u64) * 128,
@@ -118,35 +125,21 @@ impl SwaPlan {
     }
 }
 
-/// Zero-cost borrowed facade for sliding-window attention and looped-depth kernels.
-#[derive(Clone, Copy)]
-pub struct LoopKernels<'a>(&'a KernelCatalog);
+define_kernel_facade!(
+    /// Zero-cost borrowed facade for sliding-window attention and looped-depth kernels.
+    LoopKernels
+);
 
-impl<'a> LoopKernels<'a> {
-    /// Borrow the sliding-window attention / loop-ops kernel facade over `catalog`.
-    #[inline]
-    pub const fn new(catalog: &'a KernelCatalog) -> Self {
-        Self(catalog)
-    }
-
-    #[allow(
+impl LoopKernels<'_> {
+    /// Launch single-token (`M=1`) sliding-window / relative-bias attention (FP16 or `Q8_0` KV).
+    #[expect(
         clippy::too_many_arguments,
-        reason = "internal unified decode launcher"
+        reason = "typed bufs + params + optional pos_dev/split"
     )]
-    fn launch_decode<S: ComputeSink + ?Sized>(
-        self,
+    pub fn swa_attn_decode<S: ComputeSink + ?Sized>(
+        &self,
         sink: &mut S,
-        q_in: u64,
-        r_in: Option<u64>,
-        gate_in: Option<u64>,
-        k_cache: u64,
-        v_cache: u64,
-        q8_scales: Option<(u64, u64)>,
-        q_clip_scale: Option<u64>,
-        rel_logits_proj: Option<u64>,
-        rel_clip_scale: Option<u64>,
-        sinks: Option<u64>,
-        out: u64,
+        b: &SwaAttnBufs,
         p: &SwaAttnParams,
         pos_dev: Option<u64>,
         force_split_kv: i32,
@@ -162,76 +155,50 @@ impl<'a> LoopKernels<'a> {
                 && (pos_dev.is_some() || p.kv_len >= 0),
             "swa_attn_decode: invalid SwaAttnParams"
         );
-        let plan = SwaPlan::new(p, p.kv_len, r_in, rel_logits_proj, force_split_kv);
-        let (sk, use_proj, is_q8) = (plan.sk, plan.use_proj, q8_scales.is_some());
-        let hot = HotKernel::inkling_sk_idx(sk).map(|sk_idx| {
-            if is_q8 {
-                HotKernel::SwaAttnDecodeQ8 { sk_idx, use_proj }
-            } else {
-                HotKernel::SwaAttnDecode { sk_idx, use_proj }
+        let plan = SwaPlan::new(p, p.kv_len, b, force_split_kv);
+        let (use_proj, is_q8) = (plan.use_proj, b.q8_scales.is_some());
+        let key = if is_q8 {
+            HotKernel::SwaAttnDecodeQ8 {
+                sk_idx: plan.sk_idx,
+                use_proj,
             }
-        });
-        let q8_tag = if is_q8 { "_q8" } else { "" };
-        let kernel = self.0.hot_or_find_esimd(hot, KernelUnit::SwaAttn, || {
-            format!(
-                "launch_inkling_attn_decode{q8_tag}_implILi{sk}ELb{}EE",
-                usize::from(use_proj)
-            )
-        })?;
-        let args = launch_args![
-            i32: plan.gqa_ratio, i32: p.pos, i32: plan.win_len, i32: p.kv_len - plan.win_len,
-            f32: plan.attn_scale, opt: pos_dev, bool: plan.is_local, i32: p.swa_window,
-            bool: p.is_global, f32: plan.inv_log_floor, f32: plan.inv_sqrt_d,
-            ptr: q_in, opt: q_clip_scale, f32: p.qk_clip, opt: rel_clip_scale,
-            opt: rel_logits_proj, i32: p.d_rel,
-            if use_proj => { opt: r_in, i32: p.max_kv_slots, i32: plan.rel_ext, f32: p.rel_clip, i32: plan.num_buckets },
-            if !use_proj => { i32: p.max_kv_slots, i32: plan.rel_ext, i32: plan.num_buckets, f32: p.rel_clip, opt: r_in },
-            u64: plan.slot_stride,
-            if is_q8 => { u64: p.num_kv_heads as u64 },
-            ptr: k_cache, ptr: v_cache,
-            if is_q8 => { ptr: q8_scales.map_or(0, |s| s.0), ptr: q8_scales.map_or(0, |s| s.1) },
-            ptr: out, opt: sinks, opt: gate_in,
-        ];
-        sink.launch_2d(
-            kernel,
-            (sk as u32, 1),
-            (1, p.num_heads as u32),
-            &args,
-            signal,
-            wait,
+        } else {
+            HotKernel::SwaAttnDecode {
+                sk_idx: plan.sk_idx,
+                use_proj,
+            }
+        };
+        launch_hot!(
+            self.0, sink, key, 2d((plan.sk as u32, 1), (1, p.num_heads as u32)),
+            [
+                i32: plan.gqa_ratio, i32: p.pos, i32: plan.win_len, i32: p.kv_len - plan.win_len,
+                f32: plan.attn_scale, opt: pos_dev, bool: plan.is_local, i32: p.swa_window,
+                bool: p.is_global, f32: plan.inv_log_floor, f32: plan.inv_sqrt_d,
+                ptr: b.q_in, opt: b.q_clip_scale, f32: p.qk_clip, opt: b.rel_clip_scale,
+                opt: b.rel_logits_proj, i32: p.d_rel,
+                if use_proj => { opt: b.r_in, i32: p.max_kv_slots, i32: plan.rel_ext, f32: p.rel_clip, i32: plan.num_buckets },
+                if !use_proj => { i32: p.max_kv_slots, i32: plan.rel_ext, i32: plan.num_buckets, f32: p.rel_clip, opt: b.r_in },
+                u64: plan.slot_stride,
+                if is_q8 => { u64: p.num_kv_heads as u64 },
+                ptr: b.k_cache, ptr: b.v_cache,
+                if is_q8 => { ptr: b.q8_scales.map_or(0, |s| s.0), ptr: b.q8_scales.map_or(0, |s| s.1) },
+                ptr: b.out, opt: b.sinks, opt: b.gate_in,
+            ],
+            signal, wait
         )
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "internal unified verify launcher"
-    )]
-    fn launch_verify<S: ComputeSink + ?Sized>(
-        self,
+    /// Launch batched causal sliding-window / relative-bias attention (FP16 or `Q8_0` KV).
+    pub fn swa_attn_verify<S: ComputeSink + ?Sized>(
+        &self,
         sink: &mut S,
-        q_in: u64,
-        r_in: Option<u64>,
-        gate_in: Option<u64>,
-        k_cache: u64,
-        v_cache: u64,
-        q8_scales: Option<(u64, u64)>,
-        q_clip_scale: Option<u64>,
-        rel_logits_proj: Option<u64>,
-        rel_clip_scale: Option<u64>,
-        sinks: Option<u64>,
-        out: u64,
-        p: &SwaAttnParams,
-        m: i32,
-        q_stride: i32,
-        r_stride: i32,
-        gate_stride: i32,
-        sinks_stride: i32,
-        force_split_kv: i32,
+        a: &SwaAttnVerifyArgs,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
+        let (b, p) = (&a.bufs, &a.params);
         ensure_l0_arg!(
-            m > 0
+            a.m > 0
                 && p.head_dim == 128
                 && p.num_heads > 0
                 && p.num_kv_heads > 0
@@ -239,244 +206,37 @@ impl<'a> LoopKernels<'a> {
                 && p.max_kv_slots > 0,
             "swa_attn_verify: invalid SwaAttnParams or m"
         );
-        let plan = SwaPlan::new(p, p.pos + m, r_in, rel_logits_proj, force_split_kv);
-        let (sk, use_proj, is_q8) = (plan.sk, plan.use_proj, q8_scales.is_some());
-        let hot = HotKernel::inkling_sk_idx(sk).map(|sk_idx| {
-            if is_q8 {
-                HotKernel::SwaAttnVerifyQ8 { sk_idx, use_proj }
-            } else {
-                HotKernel::SwaAttnVerify { sk_idx, use_proj }
+        let plan = SwaPlan::new(p, p.pos + a.m, b, a.force_split_kv);
+        let (use_proj, is_q8) = (plan.use_proj, b.q8_scales.is_some());
+        let key = if is_q8 {
+            HotKernel::SwaAttnVerifyQ8 {
+                sk_idx: plan.sk_idx,
+                use_proj,
             }
-        });
-        let q8_tag = if is_q8 { "_q8" } else { "" };
-        let kernel = self.0.hot_or_find_esimd(hot, KernelUnit::SwaAttn, || {
-            format!(
-                "launch_inkling_attn_verify{q8_tag}_implILi{sk}ELb{}EE",
-                usize::from(use_proj)
-            )
-        })?;
-        let args = launch_args![
-            i32: p.num_heads, i32: plan.gqa_ratio, i32: p.pos, bool: plan.is_local,
-            i32: p.swa_window, bool: p.is_global, f32: plan.inv_log_floor, f32: plan.inv_sqrt_d,
-            ptr: q_in, i32: q_stride, opt: r_in, i32: r_stride, opt: gate_in, i32: gate_stride,
-            opt: sinks, i32: sinks_stride, opt: q_clip_scale, f32: p.qk_clip,
-            opt: rel_clip_scale, opt: rel_logits_proj, i32: p.d_rel, i32: p.max_kv_slots,
-            i32: plan.rel_ext,
-            if use_proj => { f32: p.rel_clip, i32: plan.num_buckets },
-            if !use_proj => { i32: plan.num_buckets, f32: p.rel_clip },
-            u64: plan.slot_stride,
-            if is_q8 => { u64: p.num_kv_heads as u64 },
-            ptr: k_cache, ptr: v_cache,
-            if is_q8 => { ptr: q8_scales.map_or(0, |s| s.0), ptr: q8_scales.map_or(0, |s| s.1) },
-            ptr: out, u64: (p.num_heads as u64) * 128,
-        ];
-        sink.launch_2d(
-            kernel,
-            (sk as u32, 1),
-            (1, (m as u32) * (p.num_heads as u32)),
-            &args,
-            signal,
-            wait,
-        )
-    }
-
-    /// Launch single-token (`M=1`) sliding-window / relative-bias attention with QK-clip, sinks, and gate.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors flat Level-Zero ESIMD kernel ABI arguments"
-    )]
-    pub fn swa_attn_decode<S: ComputeSink + ?Sized>(
-        &self,
-        sink: &mut S,
-        q_in: u64,
-        r_in: Option<u64>,
-        gate_in: Option<u64>,
-        k_cache: u64,
-        v_cache: u64,
-        q_clip_scale: Option<u64>,
-        rel_logits_proj: Option<u64>,
-        rel_clip_scale: Option<u64>,
-        sinks: Option<u64>,
-        out: u64,
-        p: &SwaAttnParams,
-        pos_dev: Option<u64>,
-        force_split_kv: i32,
-        signal: Option<&Event>,
-        wait: &[&Event],
-    ) -> L0Result<()> {
-        self.launch_decode(
-            sink,
-            q_in,
-            r_in,
-            gate_in,
-            k_cache,
-            v_cache,
-            None,
-            q_clip_scale,
-            rel_logits_proj,
-            rel_clip_scale,
-            sinks,
-            out,
-            p,
-            pos_dev,
-            force_split_kv,
-            signal,
-            wait,
-        )
-    }
-
-    /// Launch batched causal (`M=1..8`) sliding-window / relative-bias attention for speculative verify.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors flat Level-Zero ESIMD kernel ABI arguments"
-    )]
-    pub fn swa_attn_verify<S: ComputeSink + ?Sized>(
-        &self,
-        sink: &mut S,
-        q_in: u64,
-        r_in: Option<u64>,
-        gate_in: Option<u64>,
-        k_cache: u64,
-        v_cache: u64,
-        q_clip_scale: Option<u64>,
-        rel_logits_proj: Option<u64>,
-        rel_clip_scale: Option<u64>,
-        sinks: Option<u64>,
-        out: u64,
-        p: &SwaAttnParams,
-        m: i32,
-        q_stride: i32,
-        r_stride: i32,
-        gate_stride: i32,
-        sinks_stride: i32,
-        force_split_kv: i32,
-        signal: Option<&Event>,
-        wait: &[&Event],
-    ) -> L0Result<()> {
-        self.launch_verify(
-            sink,
-            q_in,
-            r_in,
-            gate_in,
-            k_cache,
-            v_cache,
-            None,
-            q_clip_scale,
-            rel_logits_proj,
-            rel_clip_scale,
-            sinks,
-            out,
-            p,
-            m,
-            q_stride,
-            r_stride,
-            gate_stride,
-            sinks_stride,
-            force_split_kv,
-            signal,
-            wait,
-        )
-    }
-
-    /// Launch single-token (`M=1`) `Q8_0` KV sliding-window / relative-bias attention.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors flat Level-Zero ESIMD kernel ABI arguments"
-    )]
-    pub fn swa_attn_decode_q8<S: ComputeSink + ?Sized>(
-        &self,
-        sink: &mut S,
-        q_in: u64,
-        r_in: Option<u64>,
-        gate_in: Option<u64>,
-        k_cache: u64,
-        k_scales: u64,
-        v_cache: u64,
-        v_scales: u64,
-        q_clip_scale: Option<u64>,
-        rel_logits_proj: Option<u64>,
-        rel_clip_scale: Option<u64>,
-        sinks: Option<u64>,
-        out: u64,
-        p: &SwaAttnParams,
-        pos_dev: Option<u64>,
-        force_split_kv: i32,
-        signal: Option<&Event>,
-        wait: &[&Event],
-    ) -> L0Result<()> {
-        self.launch_decode(
-            sink,
-            q_in,
-            r_in,
-            gate_in,
-            k_cache,
-            v_cache,
-            Some((k_scales, v_scales)),
-            q_clip_scale,
-            rel_logits_proj,
-            rel_clip_scale,
-            sinks,
-            out,
-            p,
-            pos_dev,
-            force_split_kv,
-            signal,
-            wait,
-        )
-    }
-
-    /// Launch batched causal (`M=1..256`) `Q8_0` KV sliding-window / relative-bias attention.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors flat Level-Zero ESIMD kernel ABI arguments"
-    )]
-    pub fn swa_attn_verify_q8<S: ComputeSink + ?Sized>(
-        &self,
-        sink: &mut S,
-        q_in: u64,
-        r_in: Option<u64>,
-        gate_in: Option<u64>,
-        k_cache: u64,
-        k_scales: u64,
-        v_cache: u64,
-        v_scales: u64,
-        q_clip_scale: Option<u64>,
-        rel_logits_proj: Option<u64>,
-        rel_clip_scale: Option<u64>,
-        sinks: Option<u64>,
-        out: u64,
-        p: &SwaAttnParams,
-        m: i32,
-        q_stride: i32,
-        r_stride: i32,
-        gate_stride: i32,
-        sinks_stride: i32,
-        force_split_kv: i32,
-        signal: Option<&Event>,
-        wait: &[&Event],
-    ) -> L0Result<()> {
-        self.launch_verify(
-            sink,
-            q_in,
-            r_in,
-            gate_in,
-            k_cache,
-            v_cache,
-            Some((k_scales, v_scales)),
-            q_clip_scale,
-            rel_logits_proj,
-            rel_clip_scale,
-            sinks,
-            out,
-            p,
-            m,
-            q_stride,
-            r_stride,
-            gate_stride,
-            sinks_stride,
-            force_split_kv,
-            signal,
-            wait,
+        } else {
+            HotKernel::SwaAttnVerify {
+                sk_idx: plan.sk_idx,
+                use_proj,
+            }
+        };
+        launch_hot!(
+            self.0, sink, key, 2d((plan.sk as u32, 1), (1, (a.m as u32) * (p.num_heads as u32))),
+            [
+                i32: p.num_heads, i32: plan.gqa_ratio, i32: p.pos, bool: plan.is_local,
+                i32: p.swa_window, bool: p.is_global, f32: plan.inv_log_floor, f32: plan.inv_sqrt_d,
+                ptr: b.q_in, i32: a.q_stride, opt: b.r_in, i32: a.r_stride, opt: b.gate_in,
+                i32: a.gate_stride, opt: b.sinks, i32: a.sinks_stride, opt: b.q_clip_scale,
+                f32: p.qk_clip, opt: b.rel_clip_scale, opt: b.rel_logits_proj, i32: p.d_rel,
+                i32: p.max_kv_slots, i32: plan.rel_ext,
+                if use_proj => { f32: p.rel_clip, i32: plan.num_buckets },
+                if !use_proj => { i32: plan.num_buckets, f32: p.rel_clip },
+                u64: plan.slot_stride,
+                if is_q8 => { u64: p.num_kv_heads as u64 },
+                ptr: b.k_cache, ptr: b.v_cache,
+                if is_q8 => { ptr: b.q8_scales.map_or(0, |s| s.0), ptr: b.q8_scales.map_or(0, |s| s.1) },
+                ptr: b.out, u64: (p.num_heads as u64) * 128,
+            ],
+            signal, wait
         )
     }
 }

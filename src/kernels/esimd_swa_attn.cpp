@@ -1,16 +1,28 @@
-#include "kernels/esimd_swa_attn.hpp"
-
-#include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/sycl.hpp>
 
 #include "kernels/esimd_lsc_props.hpp"
 
 namespace xedeek {
+
+struct InklingAttnParams {
+  int num_heads;
+  int num_kv_heads;
+  int head_dim;
+  int d_rel;
+  int swa_window;
+  int max_kv_slots;
+  int kv_len;
+  int pos;
+  float qk_clip;
+  float rel_clip;
+  float log_scale_floor;
+  float log_scale_alpha;
+  bool is_global;
+  int rel_extent = 0;
+};
 
 namespace esimd = sycl::ext::intel::esimd;
 
@@ -382,361 +394,150 @@ SYCL_ESIMD_FUNCTION __attribute__((always_inline)) inline void inkling_attn_core
   }
 }
 
-template <int SPLIT_KV, bool kProjectedRel>
-sycl::event launch_inkling_attn_decode_impl(
-    sycl::queue& q, const sycl::half* q_in, const sycl::half* r_in, const sycl::half* gate_in,
-    const sycl::half* k_cache, const sycl::half* v_cache, const sycl::half* q_clip_scale,
-    const sycl::half* rel_logits_proj, const sycl::half* rel_clip_scale, const sycl::half* sinks,
-    sycl::half* out, const InklingAttnParams& p, int win_len_imm, int start_t_imm,
-    float attn_scale_imm, const int32_t* pos_dev, float inv_sqrt_d, float inv_log_floor) {
-  static_assert(SPLIT_KV == 1 || SPLIT_KV == 4 || SPLIT_KV == 8 || SPLIT_KV == 16);
-  constexpr uint32_t kHeadSlmBytes = 128u + static_cast<uint32_t>(SPLIT_KV) * 512u;
-  const int gqa_ratio = p.num_heads / p.num_kv_heads;
-  const int d_rel = p.d_rel, swa_window = p.swa_window;
-  const int rel_ext = (p.rel_extent > 0) ? p.rel_extent : swa_window;
-  const int max_kv_slots = p.max_kv_slots, pos_imm = p.pos;
-  const float qk_clip = p.qk_clip, rel_clip = p.rel_clip;
-  const bool is_global = p.is_global, is_local = (!is_global && swa_window > 0);
-  const int num_buckets = (d_rel > 0) ? d_rel : rel_ext;
-  const size_t slot_stride = static_cast<size_t>(p.num_kv_heads) * kHeadDim;
-
-  return q.parallel_for(
-      sycl::nd_range<2>(
-          sycl::range<2>(static_cast<size_t>(p.num_heads), static_cast<size_t>(SPLIT_KV)),
-          sycl::range<2>(1, static_cast<size_t>(SPLIT_KV))),
-      [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-        if constexpr (SPLIT_KV > 1) esimd::slm_init<kHeadSlmBytes>();
-        const int head = static_cast<int>(item.get_group(0));
-        const int s = static_cast<int>(item.get_local_id(1));
-        const int kvh = head / gqa_ratio;
-        int pos = pos_imm, win_len = win_len_imm, start_t = start_t_imm;
-        float attn_scale = attn_scale_imm;
-        if (pos_dev != nullptr) {
-          pos = pos_dev[0];
-          const int cur_kv_len = pos + 1;
-          win_len = (is_local && cur_kv_len > swa_window) ? swa_window : cur_kv_len;
-          start_t = cur_kv_len - win_len;
-          attn_scale = compute_log_attn_scale(is_global, win_len, inv_log_floor, inv_sqrt_d);
-        }
-        if constexpr (kProjectedRel) {
-          inkling_attn_core<SPLIT_KV, true, false>(
-              head, s, kvh, pos, win_len, start_t, attn_scale, is_local, q_in, q_clip_scale,
-              qk_clip, rel_clip_scale, rel_logits_proj, d_rel, r_in, max_kv_slots, rel_ext,
-              rel_clip, num_buckets, 0, 0.0f, nullptr, slot_stride, 0u, k_cache, v_cache, nullptr,
-              nullptr, out + static_cast<size_t>(head) * kHeadDim, sinks, gate_in);
-        } else {
-          inkling_attn_core<SPLIT_KV, false, false>(
-              head, s, kvh, pos, win_len, start_t, attn_scale, is_local, q_in, q_clip_scale,
-              qk_clip, rel_clip_scale, rel_logits_proj, d_rel, nullptr, max_kv_slots, rel_ext, 0.0f,
-              0, num_buckets, rel_clip, r_in, slot_stride, 0u, k_cache, v_cache, nullptr, nullptr,
-              out + static_cast<size_t>(head) * kHeadDim, sinks, gate_in);
-        }
-      });
-}
-
-template <int SPLIT_KV, bool kProjectedRel>
-sycl::event launch_inkling_attn_verify_impl(
-    sycl::queue& q, const sycl::half* q_in, const sycl::half* r_in, const sycl::half* gate_in,
-    const sycl::half* k_cache, const sycl::half* v_cache, const sycl::half* q_clip_scale,
-    const sycl::half* rel_logits_proj, const sycl::half* rel_clip_scale, const sycl::half* sinks,
-    sycl::half* out, const InklingAttnParams& p, int m, int q_stride, int r_stride, int gate_stride,
-    int sinks_stride, float inv_sqrt_d, float inv_log_floor) {
-  static_assert(SPLIT_KV == 1 || SPLIT_KV == 4 || SPLIT_KV == 8 || SPLIT_KV == 16);
-  constexpr uint32_t kHeadSlmBytes = 128u + static_cast<uint32_t>(SPLIT_KV) * 512u;
-  const int num_heads = p.num_heads, gqa_ratio = num_heads / p.num_kv_heads;
-  const int d_rel = p.d_rel, swa_window = p.swa_window;
-  const int rel_ext = (p.rel_extent > 0) ? p.rel_extent : swa_window;
-  const int max_kv_slots = p.max_kv_slots, pos_start = p.pos;
-  const float qk_clip = p.qk_clip, rel_clip = p.rel_clip;
-  const bool is_global = p.is_global, is_local = (!is_global && swa_window > 0);
-  const int num_buckets = (d_rel > 0) ? d_rel : rel_ext;
-  const size_t slot_stride = static_cast<size_t>(p.num_kv_heads) * kHeadDim;
-  const size_t out_tok_stride = static_cast<size_t>(num_heads) * kHeadDim;
-
-  return q.parallel_for(
-      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(m) * static_cast<size_t>(num_heads),
-                                       static_cast<size_t>(SPLIT_KV)),
-                        sycl::range<2>(1, static_cast<size_t>(SPLIT_KV))),
-      [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-        if constexpr (SPLIT_KV > 1) esimd::slm_init<kHeadSlmBytes>();
-        const int wg = static_cast<int>(item.get_group(0));
-        const int tok_idx = wg / num_heads, head = wg - tok_idx * num_heads;
-        const int s = static_cast<int>(item.get_local_id(1)), kvh = head / gqa_ratio;
-        const int pos = pos_start + tok_idx, cur_kv_len = pos + 1;
-        const int win_len = (is_local && cur_kv_len > swa_window) ? swa_window : cur_kv_len;
-        const int start_t = cur_kv_len - win_len;
-        const float attn_scale =
-            compute_log_attn_scale(is_global, win_len, inv_log_floor, inv_sqrt_d);
-        const auto* q_tok = q_in + static_cast<size_t>(tok_idx) * static_cast<size_t>(q_stride);
-        const auto* r_tok =
-            r_in ? (r_in + static_cast<size_t>(tok_idx) * static_cast<size_t>(r_stride)) : nullptr;
-        const auto* gate_tok =
-            gate_in ? (gate_in + static_cast<size_t>(tok_idx) * static_cast<size_t>(gate_stride))
-                    : nullptr;
-        const auto* sinks_tok =
-            sinks ? (sinks + static_cast<size_t>(tok_idx) * static_cast<size_t>(sinks_stride))
-                  : nullptr;
-        if constexpr (kProjectedRel) {
-          inkling_attn_core<SPLIT_KV, true, false>(
-              head, s, kvh, pos, win_len, start_t, attn_scale, is_local, q_tok, q_clip_scale,
-              qk_clip, rel_clip_scale, rel_logits_proj, d_rel, r_tok, max_kv_slots, rel_ext,
-              rel_clip, num_buckets, 0, 0.0f, nullptr, slot_stride, 0u, k_cache, v_cache, nullptr,
-              nullptr,
-              out + static_cast<size_t>(tok_idx) * out_tok_stride +
-                  static_cast<size_t>(head) * kHeadDim,
-              sinks_tok, gate_tok);
-        } else {
-          inkling_attn_core<SPLIT_KV, false, false>(
-              head, s, kvh, pos, win_len, start_t, attn_scale, is_local, q_tok, q_clip_scale,
-              qk_clip, rel_clip_scale, rel_logits_proj, d_rel, nullptr, max_kv_slots, rel_ext, 0.0f,
-              0, num_buckets, rel_clip, r_tok, slot_stride, 0u, k_cache, v_cache, nullptr, nullptr,
-              out + static_cast<size_t>(tok_idx) * out_tok_stride +
-                  static_cast<size_t>(head) * kHeadDim,
-              sinks_tok, gate_tok);
-        }
-      });
-}
-
-template <int SPLIT_KV, bool kProjectedRel>
-sycl::event launch_inkling_attn_decode_q8_impl(
-    sycl::queue& q, const sycl::half* q_in, const sycl::half* r_in, const sycl::half* gate_in,
-    const int8_t* k_cache, const float* k_scales, const int8_t* v_cache, const float* v_scales,
-    const sycl::half* q_clip_scale, const sycl::half* rel_logits_proj,
-    const sycl::half* rel_clip_scale, const sycl::half* sinks, sycl::half* out,
-    const InklingAttnParams& p, int win_len_imm, int start_t_imm, float attn_scale_imm,
-    const int32_t* pos_dev, float inv_sqrt_d, float inv_log_floor) {
-  static_assert(SPLIT_KV == 1 || SPLIT_KV == 4 || SPLIT_KV == 8 || SPLIT_KV == 16);
-  constexpr uint32_t kHeadSlmBytes = 128u + static_cast<uint32_t>(SPLIT_KV) * 512u;
-  const int gqa_ratio = p.num_heads / p.num_kv_heads;
-  const int d_rel = p.d_rel, swa_window = p.swa_window;
-  const int rel_ext = (p.rel_extent > 0) ? p.rel_extent : swa_window;
-  const int max_kv_slots = p.max_kv_slots, pos_imm = p.pos;
-  const float qk_clip = p.qk_clip, rel_clip = p.rel_clip;
-  const bool is_global = p.is_global, is_local = (!is_global && swa_window > 0);
-  const int num_buckets = (d_rel > 0) ? d_rel : rel_ext;
-  const size_t slot_stride = static_cast<size_t>(p.num_kv_heads) * kHeadDim;
-  const size_t scale_slot_stride = static_cast<size_t>(p.num_kv_heads);
-
-  return q.parallel_for(
-      sycl::nd_range<2>(
-          sycl::range<2>(static_cast<size_t>(p.num_heads), static_cast<size_t>(SPLIT_KV)),
-          sycl::range<2>(1, static_cast<size_t>(SPLIT_KV))),
-      [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-        if constexpr (SPLIT_KV > 1) esimd::slm_init<kHeadSlmBytes>();
-        const int head = static_cast<int>(item.get_group(0));
-        const int s = static_cast<int>(item.get_local_id(1));
-        const int kvh = head / gqa_ratio;
-        int pos = pos_imm, win_len = win_len_imm, start_t = start_t_imm;
-        float attn_scale = attn_scale_imm;
-        if (pos_dev != nullptr) {
-          pos = pos_dev[0];
-          const int cur_kv_len = pos + 1;
-          win_len = (is_local && cur_kv_len > swa_window) ? swa_window : cur_kv_len;
-          start_t = cur_kv_len - win_len;
-          attn_scale = compute_log_attn_scale(is_global, win_len, inv_log_floor, inv_sqrt_d);
-        }
-        if constexpr (kProjectedRel) {
-          inkling_attn_core<SPLIT_KV, true, true>(
-              head, s, kvh, pos, win_len, start_t, attn_scale, is_local, q_in, q_clip_scale,
-              qk_clip, rel_clip_scale, rel_logits_proj, d_rel, r_in, max_kv_slots, rel_ext,
-              rel_clip, num_buckets, 0, 0.0f, nullptr, slot_stride, scale_slot_stride, k_cache,
-              v_cache, k_scales, v_scales, out + static_cast<size_t>(head) * kHeadDim, sinks,
-              gate_in);
-        } else {
-          inkling_attn_core<SPLIT_KV, false, true>(
-              head, s, kvh, pos, win_len, start_t, attn_scale, is_local, q_in, q_clip_scale,
-              qk_clip, rel_clip_scale, rel_logits_proj, d_rel, nullptr, max_kv_slots, rel_ext, 0.0f,
-              0, num_buckets, rel_clip, r_in, slot_stride, scale_slot_stride, k_cache, v_cache,
-              k_scales, v_scales, out + static_cast<size_t>(head) * kHeadDim, sinks, gate_in);
-        }
-      });
-}
-
-template <int SPLIT_KV, bool kProjectedRel>
-sycl::event launch_inkling_attn_verify_q8_impl(
-    sycl::queue& q, const sycl::half* q_in, const sycl::half* r_in, const sycl::half* gate_in,
-    const int8_t* k_cache, const float* k_scales, const int8_t* v_cache, const float* v_scales,
-    const sycl::half* q_clip_scale, const sycl::half* rel_logits_proj,
-    const sycl::half* rel_clip_scale, const sycl::half* sinks, sycl::half* out,
-    const InklingAttnParams& p, int m, int q_stride, int r_stride, int gate_stride,
-    int sinks_stride, float inv_sqrt_d, float inv_log_floor) {
-  static_assert(SPLIT_KV == 1 || SPLIT_KV == 4 || SPLIT_KV == 8 || SPLIT_KV == 16);
-  constexpr uint32_t kHeadSlmBytes = 128u + static_cast<uint32_t>(SPLIT_KV) * 512u;
-  const int num_heads = p.num_heads, gqa_ratio = num_heads / p.num_kv_heads;
-  const int d_rel = p.d_rel, swa_window = p.swa_window;
-  const int rel_ext = (p.rel_extent > 0) ? p.rel_extent : swa_window;
-  const int max_kv_slots = p.max_kv_slots, pos_start = p.pos;
-  const float qk_clip = p.qk_clip, rel_clip = p.rel_clip;
-  const bool is_global = p.is_global, is_local = (!is_global && swa_window > 0);
-  const int num_buckets = (d_rel > 0) ? d_rel : rel_ext;
-  const size_t slot_stride = static_cast<size_t>(p.num_kv_heads) * kHeadDim;
-  const size_t scale_slot_stride = static_cast<size_t>(p.num_kv_heads);
-  const size_t out_tok_stride = static_cast<size_t>(num_heads) * kHeadDim;
-
-  return q.parallel_for(
-      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(m) * static_cast<size_t>(num_heads),
-                                       static_cast<size_t>(SPLIT_KV)),
-                        sycl::range<2>(1, static_cast<size_t>(SPLIT_KV))),
-      [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-        if constexpr (SPLIT_KV > 1) esimd::slm_init<kHeadSlmBytes>();
-        const int wg = static_cast<int>(item.get_group(0));
-        const int tok_idx = wg / num_heads, head = wg - tok_idx * num_heads;
-        const int s = static_cast<int>(item.get_local_id(1)), kvh = head / gqa_ratio;
-        const int pos = pos_start + tok_idx, cur_kv_len = pos + 1;
-        const int win_len = (is_local && cur_kv_len > swa_window) ? swa_window : cur_kv_len;
-        const int start_t = cur_kv_len - win_len;
-        const float attn_scale =
-            compute_log_attn_scale(is_global, win_len, inv_log_floor, inv_sqrt_d);
-        const auto* q_tok = q_in + static_cast<size_t>(tok_idx) * static_cast<size_t>(q_stride);
-        const auto* r_tok =
-            r_in ? (r_in + static_cast<size_t>(tok_idx) * static_cast<size_t>(r_stride)) : nullptr;
-        const auto* gate_tok =
-            gate_in ? (gate_in + static_cast<size_t>(tok_idx) * static_cast<size_t>(gate_stride))
-                    : nullptr;
-        const auto* sinks_tok =
-            sinks ? (sinks + static_cast<size_t>(tok_idx) * static_cast<size_t>(sinks_stride))
-                  : nullptr;
-        if constexpr (kProjectedRel) {
-          inkling_attn_core<SPLIT_KV, true, true>(
-              head, s, kvh, pos, win_len, start_t, attn_scale, is_local, q_tok, q_clip_scale,
-              qk_clip, rel_clip_scale, rel_logits_proj, d_rel, r_tok, max_kv_slots, rel_ext,
-              rel_clip, num_buckets, 0, 0.0f, nullptr, slot_stride, scale_slot_stride, k_cache,
-              v_cache, k_scales, v_scales,
-              out + static_cast<size_t>(tok_idx) * out_tok_stride +
-                  static_cast<size_t>(head) * kHeadDim,
-              sinks_tok, gate_tok);
-        } else {
-          inkling_attn_core<SPLIT_KV, false, true>(
-              head, s, kvh, pos, win_len, start_t, attn_scale, is_local, q_tok, q_clip_scale,
-              qk_clip, rel_clip_scale, rel_logits_proj, d_rel, nullptr, max_kv_slots, rel_ext, 0.0f,
-              0, num_buckets, rel_clip, r_tok, slot_stride, scale_slot_stride, k_cache, v_cache,
-              k_scales, v_scales,
-              out + static_cast<size_t>(tok_idx) * out_tok_stride +
-                  static_cast<size_t>(head) * kHeadDim,
-              sinks_tok, gate_tok);
-        }
-      });
-}
-
-struct InklingHostSetup {
-  int win_len, start_t;
-  float inv_sqrt_d, inv_log_floor, attn_scale;
-  bool use_projected_rel;
-  int sk;
-};
-
-InklingHostSetup prepare_inkling_attn_host(const InklingAttnParams& p, const sycl::half* r_in,
-                                           const sycl::half* rel_logits_proj, int kv_len_eff,
-                                           int force_split_kv) {
-  const bool is_local = (!p.is_global && p.swa_window > 0);
-  const int win_len = is_local ? std::min(kv_len_eff, p.swa_window) : kv_len_eff;
-  const int start_t = kv_len_eff - win_len;
-  const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(p.head_dim));
-  const float inv_log_floor =
-      (p.log_scale_floor > 1.0f) ? (1.0f / std::log(p.log_scale_floor)) : 0.0f;
-  float log_mult = 1.0f;
-  if (p.is_global && win_len > 1 && inv_log_floor > 0.0f) {
-    const float ratio = std::log(static_cast<float>(win_len)) * inv_log_floor;
-    if (ratio > 1.0f) log_mult = ratio;
+#define XEDEEK_INKLING_ATTN_CALL(IS_Q8, Q_T, R_T, S_ST, K_SC, V_SC, DST, SNK, GT)                  \
+  if constexpr (kProjectedRel) {                                                                   \
+    inkling_attn_core<SPLIT_KV, true, IS_Q8>(                                                      \
+        head, s, kvh, pos, win_len, start_t, attn_scale, is_local, Q_T, q_clip_scale, qk_clip,     \
+        rel_clip_scale, rel_logits_proj, d_rel, R_T, max_kv_slots, rel_ext, rel_clip, num_buckets, \
+        0, 0.0f, nullptr, slot_stride, S_ST, k_cache, v_cache, K_SC, V_SC, DST, SNK, GT);          \
+  } else {                                                                                         \
+    inkling_attn_core<SPLIT_KV, false, IS_Q8>(                                                     \
+        head, s, kvh, pos, win_len, start_t, attn_scale, is_local, Q_T, q_clip_scale, qk_clip,     \
+        rel_clip_scale, rel_logits_proj, d_rel, nullptr, max_kv_slots, rel_ext, 0.0f, 0,           \
+        num_buckets, rel_clip, R_T, slot_stride, S_ST, k_cache, v_cache, K_SC, V_SC, DST, SNK,     \
+        GT);                                                                                       \
   }
-  const int rel_ext = (p.rel_extent > 0) ? p.rel_extent : p.swa_window;
-  return {win_len,
-          start_t,
-          inv_sqrt_d,
-          inv_log_floor,
-          inv_sqrt_d * log_mult,
-          (r_in != nullptr && rel_logits_proj != nullptr && p.d_rel > 0 && rel_ext > 0),
-          (force_split_kv > 0) ? force_split_kv : ((win_len <= 24) ? 1 : 16)};
-}
 
-template <typename Fn>
-sycl::event dispatch_inkling_sk_proj(int sk, bool use_projected_rel, Fn&& fn) {
-  auto run = [&](auto proj_tag) -> sycl::event {
-    if (sk <= 1) return fn(std::integral_constant<int, 1>{}, proj_tag);
-    if (sk <= 4) return fn(std::integral_constant<int, 4>{}, proj_tag);
-    if (sk <= 8) return fn(std::integral_constant<int, 8>{}, proj_tag);
-    return fn(std::integral_constant<int, 16>{}, proj_tag);
-  };
-  return use_projected_rel ? run(std::true_type{}) : run(std::false_type{});
-}
-
-void validate_inkling_params(const InklingAttnParams& p, bool require_valid_kv_len, int m_min,
-                             const char* msg) {
-  if (m_min <= 0 || p.head_dim != kHeadDim || p.num_heads <= 0 || p.num_kv_heads <= 0 ||
-      (p.num_heads % p.num_kv_heads) != 0 || p.max_kv_slots <= 0 ||
-      (require_valid_kv_len && p.kv_len < 0)) {
-    throw std::invalid_argument(msg);
+#define XEDEEK_INKLING_DECODE_IMPL(FN_NAME, IS_Q8, KV_ARGS, S_ST_DECL, S_ST, K_SC, V_SC)        \
+  template <int SPLIT_KV, bool kProjectedRel>                                                   \
+  sycl::event FN_NAME(sycl::queue& q, const sycl::half* q_in, const sycl::half* r_in,           \
+                      const sycl::half* gate_in, KV_ARGS, const sycl::half* q_clip_scale,       \
+                      const sycl::half* rel_logits_proj, const sycl::half* rel_clip_scale,      \
+                      const sycl::half* sinks, sycl::half* out, const InklingAttnParams& p,     \
+                      int win_len_imm, int start_t_imm, float attn_scale_imm,                   \
+                      const int32_t* pos_dev, float inv_sqrt_d, float inv_log_floor) {          \
+    static_assert(SPLIT_KV == 1 || SPLIT_KV == 4 || SPLIT_KV == 8 || SPLIT_KV == 16);           \
+    constexpr uint32_t kHeadSlmBytes = 128u + static_cast<uint32_t>(SPLIT_KV) * 512u;           \
+    const int gqa_ratio = p.num_heads / p.num_kv_heads;                                         \
+    const int d_rel = p.d_rel, swa_window = p.swa_window;                                       \
+    const int rel_ext = (p.rel_extent > 0) ? p.rel_extent : swa_window;                         \
+    const int max_kv_slots = p.max_kv_slots, pos_imm = p.pos;                                   \
+    const float qk_clip = p.qk_clip, rel_clip = p.rel_clip;                                     \
+    const bool is_global = p.is_global, is_local = (!is_global && swa_window > 0);              \
+    const int num_buckets = (d_rel > 0) ? d_rel : rel_ext;                                      \
+    const size_t slot_stride = static_cast<size_t>(p.num_kv_heads) * kHeadDim;                  \
+    S_ST_DECL                                                                                   \
+    return q.parallel_for(                                                                      \
+        sycl::nd_range<2>(                                                                      \
+            sycl::range<2>(static_cast<size_t>(p.num_heads), static_cast<size_t>(SPLIT_KV)),    \
+            sycl::range<2>(1, static_cast<size_t>(SPLIT_KV))),                                  \
+        [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {                                          \
+          if constexpr (SPLIT_KV > 1) esimd::slm_init<kHeadSlmBytes>();                         \
+          const int head = static_cast<int>(item.get_group(0));                                 \
+          const int s = static_cast<int>(item.get_local_id(1));                                 \
+          const int kvh = head / gqa_ratio;                                                     \
+          int pos = pos_imm, win_len = win_len_imm, start_t = start_t_imm;                      \
+          float attn_scale = attn_scale_imm;                                                    \
+          if (pos_dev != nullptr) {                                                             \
+            pos = pos_dev[0];                                                                   \
+            const int cur_kv_len = pos + 1;                                                     \
+            win_len = (is_local && cur_kv_len > swa_window) ? swa_window : cur_kv_len;          \
+            start_t = cur_kv_len - win_len;                                                     \
+            attn_scale = compute_log_attn_scale(is_global, win_len, inv_log_floor, inv_sqrt_d); \
+          }                                                                                     \
+          XEDEEK_INKLING_ATTN_CALL(IS_Q8, q_in, r_in, S_ST, K_SC, V_SC,                         \
+                                   out + static_cast<size_t>(head) * kHeadDim, sinks, gate_in)  \
+        });                                                                                     \
   }
+
+#define XEDEEK_INKLING_VERIFY_IMPL(FN_NAME, IS_Q8, KV_ARGS, S_ST_DECL, S_ST, K_SC, V_SC)           \
+  template <int SPLIT_KV, bool kProjectedRel>                                                      \
+  sycl::event FN_NAME(sycl::queue& q, const sycl::half* q_in, const sycl::half* r_in,              \
+                      const sycl::half* gate_in, KV_ARGS, const sycl::half* q_clip_scale,          \
+                      const sycl::half* rel_logits_proj, const sycl::half* rel_clip_scale,         \
+                      const sycl::half* sinks, sycl::half* out, const InklingAttnParams& p, int m, \
+                      int q_stride, int r_stride, int gate_stride, int sinks_stride,               \
+                      float inv_sqrt_d, float inv_log_floor) {                                     \
+    static_assert(SPLIT_KV == 1 || SPLIT_KV == 4 || SPLIT_KV == 8 || SPLIT_KV == 16);              \
+    constexpr uint32_t kHeadSlmBytes = 128u + static_cast<uint32_t>(SPLIT_KV) * 512u;              \
+    const int num_heads = p.num_heads, gqa_ratio = num_heads / p.num_kv_heads;                     \
+    const int d_rel = p.d_rel, swa_window = p.swa_window;                                          \
+    const int rel_ext = (p.rel_extent > 0) ? p.rel_extent : swa_window;                            \
+    const int max_kv_slots = p.max_kv_slots, pos_start = p.pos;                                    \
+    const float qk_clip = p.qk_clip, rel_clip = p.rel_clip;                                        \
+    const bool is_global = p.is_global, is_local = (!is_global && swa_window > 0);                 \
+    const int num_buckets = (d_rel > 0) ? d_rel : rel_ext;                                         \
+    const size_t slot_stride = static_cast<size_t>(p.num_kv_heads) * kHeadDim;                     \
+    S_ST_DECL                                                                                      \
+    const size_t out_tok_stride = static_cast<size_t>(num_heads) * kHeadDim;                       \
+    return q.parallel_for(                                                                         \
+        sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(m) * static_cast<size_t>(num_heads),  \
+                                         static_cast<size_t>(SPLIT_KV)),                           \
+                          sycl::range<2>(1, static_cast<size_t>(SPLIT_KV))),                       \
+        [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {                                             \
+          if constexpr (SPLIT_KV > 1) esimd::slm_init<kHeadSlmBytes>();                            \
+          const int wg = static_cast<int>(item.get_group(0));                                      \
+          const int tok_idx = wg / num_heads, head = wg - tok_idx * num_heads;                     \
+          const int s = static_cast<int>(item.get_local_id(1)), kvh = head / gqa_ratio;            \
+          const int pos = pos_start + tok_idx, cur_kv_len = pos + 1;                               \
+          const int win_len = (is_local && cur_kv_len > swa_window) ? swa_window : cur_kv_len;     \
+          const int start_t = cur_kv_len - win_len;                                                \
+          const float attn_scale =                                                                 \
+              compute_log_attn_scale(is_global, win_len, inv_log_floor, inv_sqrt_d);               \
+          const auto* q_tok = q_in + static_cast<size_t>(tok_idx) * static_cast<size_t>(q_stride); \
+          const auto* r_tok =                                                                      \
+              r_in ? (r_in + static_cast<size_t>(tok_idx) * static_cast<size_t>(r_stride))         \
+                   : nullptr;                                                                      \
+          const auto* gate_tok =                                                                   \
+              gate_in                                                                              \
+                  ? (gate_in + static_cast<size_t>(tok_idx) * static_cast<size_t>(gate_stride))    \
+                  : nullptr;                                                                       \
+          const auto* sinks_tok =                                                                  \
+              sinks ? (sinks + static_cast<size_t>(tok_idx) * static_cast<size_t>(sinks_stride))   \
+                    : nullptr;                                                                     \
+          XEDEEK_INKLING_ATTN_CALL(IS_Q8, q_tok, r_tok, S_ST, K_SC, V_SC,                          \
+                                   out + static_cast<size_t>(tok_idx) * out_tok_stride +           \
+                                       static_cast<size_t>(head) * kHeadDim,                       \
+                                   sinks_tok, gate_tok)                                            \
+        });                                                                                        \
+  }
+
+#define XEDEEK_KV_F16 const sycl::half *k_cache, const sycl::half *v_cache
+#define XEDEEK_KV_Q8 \
+  const int8_t *k_cache, const float *k_scales, const int8_t *v_cache, const float *v_scales
+
+XEDEEK_INKLING_DECODE_IMPL(launch_inkling_attn_decode_impl, false, XEDEEK_KV_F16, , 0u, nullptr,
+                           nullptr)
+XEDEEK_INKLING_VERIFY_IMPL(launch_inkling_attn_verify_impl, false, XEDEEK_KV_F16, , 0u, nullptr,
+                           nullptr)
+XEDEEK_INKLING_DECODE_IMPL(launch_inkling_attn_decode_q8_impl, true, XEDEEK_KV_Q8,
+                           const size_t scale_slot_stride = static_cast<size_t>(p.num_kv_heads);
+                           , scale_slot_stride, k_scales, v_scales)
+XEDEEK_INKLING_VERIFY_IMPL(launch_inkling_attn_verify_q8_impl, true, XEDEEK_KV_Q8,
+                           const size_t scale_slot_stride = static_cast<size_t>(p.num_kv_heads);
+                           , scale_slot_stride, k_scales, v_scales)
+
+#undef XEDEEK_KV_F16
+#undef XEDEEK_KV_Q8
+#undef XEDEEK_INKLING_VERIFY_IMPL
+#undef XEDEEK_INKLING_DECODE_IMPL
+#undef XEDEEK_INKLING_ATTN_CALL
+
+template <int SK, bool PROJ>
+void anchor_swa_combo(void (**&out)()) {
+  *out++ = reinterpret_cast<void (*)()>(&launch_inkling_attn_decode_impl<SK, PROJ>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_inkling_attn_verify_impl<SK, PROJ>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_inkling_attn_decode_q8_impl<SK, PROJ>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_inkling_attn_verify_q8_impl<SK, PROJ>);
+}
+
+template <int... SKs>
+void anchor_swa_all(void (**&out)()) {
+  ((anchor_swa_combo<SKs, false>(out), anchor_swa_combo<SKs, true>(out)), ...);
 }
 
 }  // namespace
 
-sycl::event launch_inkling_attn_decode(
-    sycl::queue& q, const sycl::half* q_in, const sycl::half* r_in, const sycl::half* gate_in,
-    const sycl::half* k_cache, const sycl::half* v_cache, const sycl::half* q_clip_scale,
-    const sycl::half* rel_logits_proj, const sycl::half* rel_clip_scale, const sycl::half* sinks,
-    sycl::half* out, const InklingAttnParams& p, const int32_t* pos_dev, int force_split_kv) {
-  validate_inkling_params(p, pos_dev == nullptr, 1,
-                          "launch_inkling_attn_decode: invalid InklingAttnParams");
-  const auto cfg = prepare_inkling_attn_host(p, r_in, rel_logits_proj, p.kv_len, force_split_kv);
-  return dispatch_inkling_sk_proj(cfg.sk, cfg.use_projected_rel, [&](auto sk_tag, auto proj_tag) {
-    return launch_inkling_attn_decode_impl<decltype(sk_tag)::value, decltype(proj_tag)::value>(
-        q, q_in, r_in, gate_in, k_cache, v_cache, q_clip_scale, rel_logits_proj, rel_clip_scale,
-        sinks, out, p, cfg.win_len, cfg.start_t, cfg.attn_scale, pos_dev, cfg.inv_sqrt_d,
-        cfg.inv_log_floor);
-  });
-}
-
-sycl::event launch_inkling_attn_verify(
-    sycl::queue& q, const sycl::half* q_in, const sycl::half* r_in, const sycl::half* gate_in,
-    const sycl::half* k_cache, const sycl::half* v_cache, const sycl::half* q_clip_scale,
-    const sycl::half* rel_logits_proj, const sycl::half* rel_clip_scale, const sycl::half* sinks,
-    sycl::half* out, const InklingAttnParams& p, int m, int q_stride, int r_stride, int gate_stride,
-    int sinks_stride, int force_split_kv) {
-  validate_inkling_params(p, false, m,
-                          "launch_inkling_attn_verify: invalid InklingAttnParams or m");
-  const auto cfg = prepare_inkling_attn_host(p, r_in, rel_logits_proj, p.pos + m, force_split_kv);
-  return dispatch_inkling_sk_proj(cfg.sk, cfg.use_projected_rel, [&](auto sk_tag, auto proj_tag) {
-    return launch_inkling_attn_verify_impl<decltype(sk_tag)::value, decltype(proj_tag)::value>(
-        q, q_in, r_in, gate_in, k_cache, v_cache, q_clip_scale, rel_logits_proj, rel_clip_scale,
-        sinks, out, p, m, q_stride, r_stride, gate_stride, sinks_stride, cfg.inv_sqrt_d,
-        cfg.inv_log_floor);
-  });
-}
-
-sycl::event launch_inkling_attn_decode_q8(
-    sycl::queue& q, const sycl::half* q_in, const sycl::half* r_in, const sycl::half* gate_in,
-    const int8_t* k_cache, const float* k_scales, const int8_t* v_cache, const float* v_scales,
-    const sycl::half* q_clip_scale, const sycl::half* rel_logits_proj,
-    const sycl::half* rel_clip_scale, const sycl::half* sinks, sycl::half* out,
-    const InklingAttnParams& p, const int32_t* pos_dev, int force_split_kv) {
-  validate_inkling_params(p, pos_dev == nullptr, 1,
-                          "launch_inkling_attn_decode_q8: invalid InklingAttnParams");
-  const auto cfg = prepare_inkling_attn_host(p, r_in, rel_logits_proj, p.kv_len, force_split_kv);
-  return dispatch_inkling_sk_proj(cfg.sk, cfg.use_projected_rel, [&](auto sk_tag, auto proj_tag) {
-    return launch_inkling_attn_decode_q8_impl<decltype(sk_tag)::value, decltype(proj_tag)::value>(
-        q, q_in, r_in, gate_in, k_cache, k_scales, v_cache, v_scales, q_clip_scale, rel_logits_proj,
-        rel_clip_scale, sinks, out, p, cfg.win_len, cfg.start_t, cfg.attn_scale, pos_dev,
-        cfg.inv_sqrt_d, cfg.inv_log_floor);
-  });
-}
-
-sycl::event launch_inkling_attn_verify_q8(
-    sycl::queue& q, const sycl::half* q_in, const sycl::half* r_in, const sycl::half* gate_in,
-    const int8_t* k_cache, const float* k_scales, const int8_t* v_cache, const float* v_scales,
-    const sycl::half* q_clip_scale, const sycl::half* rel_logits_proj,
-    const sycl::half* rel_clip_scale, const sycl::half* sinks, sycl::half* out,
-    const InklingAttnParams& p, int m, int q_stride, int r_stride, int gate_stride,
-    int sinks_stride, int force_split_kv) {
-  validate_inkling_params(p, false, m,
-                          "launch_inkling_attn_verify_q8: invalid InklingAttnParams or m");
-  const auto cfg = prepare_inkling_attn_host(p, r_in, rel_logits_proj, p.pos + m, force_split_kv);
-  return dispatch_inkling_sk_proj(cfg.sk, cfg.use_projected_rel, [&](auto sk_tag, auto proj_tag) {
-    return launch_inkling_attn_verify_q8_impl<decltype(sk_tag)::value, decltype(proj_tag)::value>(
-        q, q_in, r_in, gate_in, k_cache, k_scales, v_cache, v_scales, q_clip_scale, rel_logits_proj,
-        rel_clip_scale, sinks, out, p, m, q_stride, r_stride, gate_stride, sinks_stride,
-        cfg.inv_sqrt_d, cfg.inv_log_floor);
-  });
-}
+void anchor_swa_attn_kernels(void (**out)()) { anchor_swa_all<1, 4, 8, 16>(out); }
 
 }  // namespace xedeek

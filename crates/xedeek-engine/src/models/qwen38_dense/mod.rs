@@ -9,7 +9,7 @@ use std::path::Path;
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::causal_actor::ManagedCausalEngine;
-use crate::causal_target::{CausalTarget, DFlashTargetRef, PrefixRestore, SpecDecodeConfig};
+use crate::causal_target::{CausalTarget, DFlashTargetRef, SpecDecodeConfig};
 use crate::lm_head::WeightQuant;
 use crate::models::causal::make_dflash_target_ref;
 use crate::EngineError;
@@ -48,68 +48,23 @@ impl CausalTarget for Qwen38DenseTarget {
         }
     }
 
-    fn load_ms(&self) -> f64 {
-        self.load_ms
+    crate::models::causal_target_methods! {
+        load_ms(self => self.load_ms);
+        reset_state(self => self.reset_all_state());
+        prefill(self, ids, pos, cl, wl => self.prefill_tokens(ids, pos, cl, wl));
+        decode_one(self, tok, pos, wl => self.forward_chunk_slot(0, &[tok], pos, true, wl));
+        verify_batch_topk64(self, t, p, a, c, v, i => self.verify_batch_impl(t, p, a, c, v, i));
+        commit_verify(self, n => self.commit_verify_impl(n));
+        reset_slot(self, slot => self.reset_single_slot(slot));
+        slot0_prefix_forward;
+        try_restore_prefix_slot(self, slot, ids, max_t, nl => self.try_restore_nvme_slot(slot, ids, max_t, nl));
+        save_prefix_checkpoint_slot(self, slot, ids => self.save_nvme_slot(slot, ids));
+        prefill_chunk_slot(self, slot, ids, pos, cl, wl => self.forward_chunk_slot(slot, ids, pos, cl, wl));
+        decode_batch_topk64(self, sl, t, p, v, i => self.forward_batch_decode(sl, t, p, v, i));
     }
 
     fn enter_idle(&mut self) -> Result<(), EngineError> {
         self.runtime.enter_idle().map_err(EngineError::from)
-    }
-
-    fn reset_state(&mut self) -> Result<(), EngineError> {
-        self.reset_all_state()
-    }
-
-    fn prefill(
-        &mut self,
-        prompt_ids: &[i32],
-        pos_start: usize,
-        compute_last: bool,
-        want_logits: bool,
-    ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        self.prefill_tokens(prompt_ids, pos_start, compute_last, want_logits)
-    }
-
-    fn decode_one(
-        &mut self,
-        token_id: i32,
-        pos: usize,
-        want_logits: bool,
-    ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        self.forward_chunk_slot(0, &[token_id], pos, true, want_logits)
-    }
-
-    fn dflash_target_ref(&mut self) -> Option<DFlashTargetRef<'_>> {
-        Some(make_dflash_target_ref(
-            &mut self.runtime,
-            &self.catalog,
-            &self.embed_tokens_f16,
-            &self.lm_head,
-            &self.cfg,
-        ))
-    }
-
-    fn verify_batch_topk64(
-        &mut self,
-        tokens: &[i32],
-        pos_start: usize,
-        aux_layer_ids: &[u32],
-        capture_aux: bool,
-        out_topk_vals: &mut [f32],
-        out_topk_ids: &mut [i32],
-    ) -> Result<u64, EngineError> {
-        self.verify_batch_impl(
-            tokens,
-            pos_start,
-            aux_layer_ids,
-            capture_aux,
-            out_topk_vals,
-            out_topk_ids,
-        )
-    }
-
-    fn commit_verify(&mut self, n_valid: usize) -> Result<(), EngineError> {
-        self.commit_verify_impl(n_valid)
     }
 
     fn max_batch_size(&self) -> usize {
@@ -120,65 +75,18 @@ impl CausalTarget for Qwen38DenseTarget {
         slot < self.kv.max_slots() && self.kv.can_fit_tokens_slot(slot, total_tokens)
     }
 
-    fn reset_slot(&mut self, slot: usize) -> Result<(), EngineError> {
-        self.reset_single_slot(slot)
-    }
-
-    fn try_restore_prefix(
-        &mut self,
-        prompt_ids: &[i32],
-        max_restore_tokens: usize,
-        need_logits: bool,
-    ) -> Result<PrefixRestore, EngineError> {
-        self.try_restore_nvme_slot(0, prompt_ids, max_restore_tokens, need_logits)
-    }
-
-    fn save_prefix_checkpoint(&mut self, tokens: &[i32]) -> Result<(), EngineError> {
-        self.save_nvme_slot(0, tokens)
-    }
-
     fn clear_prefix_cache(&mut self) {
         self.nvme_cache.flush();
     }
 
-    fn try_restore_prefix_slot(
-        &mut self,
-        slot: usize,
-        prompt_ids: &[i32],
-        max_restore_tokens: usize,
-        need_logits: bool,
-    ) -> Result<PrefixRestore, EngineError> {
-        self.try_restore_nvme_slot(slot, prompt_ids, max_restore_tokens, need_logits)
-    }
-
-    fn save_prefix_checkpoint_slot(
-        &mut self,
-        slot: usize,
-        tokens: &[i32],
-    ) -> Result<(), EngineError> {
-        self.save_nvme_slot(slot, tokens)
-    }
-
-    fn prefill_chunk_slot(
-        &mut self,
-        slot: usize,
-        chunk_ids: &[i32],
-        pos_start: usize,
-        compute_last: bool,
-        want_logits: bool,
-    ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        self.forward_chunk_slot(slot, chunk_ids, pos_start, compute_last, want_logits)
-    }
-
-    fn decode_batch_topk64(
-        &mut self,
-        slots: &[usize],
-        tokens: &[i32],
-        positions: &[usize],
-        out_topk_vals: &mut [f32],
-        out_topk_ids: &mut [i32],
-    ) -> Result<(), EngineError> {
-        self.forward_batch_decode(slots, tokens, positions, out_topk_vals, out_topk_ids)
+    fn dflash_target_ref(&mut self) -> Option<DFlashTargetRef<'_>> {
+        Some(make_dflash_target_ref(
+            &mut self.runtime,
+            &self.catalog,
+            &self.embed_tokens_f16,
+            &self.lm_head,
+            &self.cfg,
+        ))
     }
 }
 

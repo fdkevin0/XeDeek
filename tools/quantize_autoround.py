@@ -1,13 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible Intel AutoRound symmetric quantization recipe for XeDeek checkpoints.
-
-Presets:
-  - `w4a16`: W4A16-G128 (`sym=True`) on MoE routed experts (or dense transformer linears);
-    dense GDN/QSA/shared/routers/HC/PLE/MTP/vision/embed/lm_head stay BF16.
-  - `w3gu-w4dn`: W3A16-G64 gate/up + W4A16-G128 down + BF16 dense/critical layers.
-
-Pure helpers require only the Python stdlib so they can be tested offline without `torch`.
-"""
+"""Reproducible Intel AutoRound symmetric quantization recipe for XeDeek checkpoints."""
 
 from __future__ import annotations
 
@@ -47,26 +39,24 @@ _SKIPPABLE_FAMILY_TOKENS: dict[str, tuple[str, ...]] = {
     "mtp": ("mtp.", ".mtp."),
 }
 DEFAULT_SKIP_SHARD_FAMILIES: tuple[str, ...] = ("ple", "vision")
-_ALWAYS_BF16_SUBSTRINGS = (
+_MOE_DENSE_BF16 = ("linear_attn", "self_attn", "mlp.shared_expert")
+_ALWAYS_BF16 = (
     "embed_tokens",
     "lm_head",
-    *_SKIPPABLE_FAMILY_TOKENS["vision"],
-    *_SKIPPABLE_FAMILY_TOKENS["mtp"],
-    *_SKIPPABLE_FAMILY_TOKENS["ple"],
     "hyper_connection",
     "shared_expert_gate",
     ".indexer.",
+    *(t for f in ("vision", "mtp", "ple") for t in _SKIPPABLE_FAMILY_TOKENS[f]),
 )
-_MOE_DENSE_BF16_SUBSTRINGS = ("linear_attn", "self_attn", "mlp.shared_expert")
-_DENSE_SENSITIVE_SUFFIXES = (
+_DENSE_SENSITIVE_SFX = (
     ".linear_attn.in_proj_a",
     ".linear_attn.in_proj_b",
     ".linear_attn.conv1d",
     ".mlp.gate",
 )
-_GATE_UP_SUFFIXES = (".gate_proj", ".up_proj", ".gate_up_proj", ".w1", ".w3", ".w13")
-_DOWN_SUFFIXES = (".down_proj", ".w2")
-_DENSE_QUANT_SUFFIXES = (
+_GATE_UP_SFX = (".gate_proj", ".up_proj", ".gate_up_proj", ".w1", ".w3", ".w13")
+_DOWN_SFX = (".down_proj", ".w2")
+_DENSE_QUANT_SFX = (
     ".self_attn.q_proj",
     ".self_attn.k_proj",
     ".self_attn.v_proj",
@@ -78,6 +68,23 @@ _DENSE_QUANT_SUFFIXES = (
     ".mlp.up_proj",
     ".mlp.gate_up_proj",
     ".mlp.down_proj",
+)
+_MOE_PROTECTED_STEMS = (
+    "embed_tokens",
+    "lm_head",
+    "hyper_connection",
+    "indexer",
+    "linear_attn",
+    "self_attn",
+    "shared_expert",
+    "mtp",
+    "ple",
+    "visual",
+)
+_MOE_PROTECTED_REGEXES = (*(f".*{t}.*" for t in _MOE_PROTECTED_STEMS), r".*\.mlp\.gate$")
+_MOE_W3_GATE_UP_REGEXES = (
+    r"^model\.(language_model\.)?layers\.\d+\.mlp\.experts\.\d+\.(gate_proj|up_proj|w1|w3)$",
+    r"^model\.(language_model\.)?layers\.\d+\.mlp\.experts\.(gate_up_proj|w13)$",
 )
 _PRESERVED_AUX_FILES = (
     "LICENSE",
@@ -100,23 +107,6 @@ _AUTOROUND_NGRAM_BUG_OLD = (
 )
 _AUTOROUND_NGRAM_BUG_NEW = (
     'if hasattr(type(m), "__name__") and "ngramembedding" in type(m).__name__.lower():'
-)
-_MOE_PROTECTED_REGEXES = (
-    ".*embed_tokens.*",
-    ".*lm_head.*",
-    ".*hyper_connection.*",
-    ".*indexer.*",
-    ".*linear_attn.*",
-    ".*self_attn.*",
-    ".*shared_expert.*",
-    r".*\.mlp\.gate$",
-    ".*mtp.*",
-    ".*ple.*",
-    ".*visual.*",
-)
-_MOE_W3_GATE_UP_REGEXES = (
-    r"^model\.(language_model\.)?layers\.\d+\.mlp\.experts\.\d+\.(gate_proj|up_proj|w1|w3)$",
-    r"^model\.(language_model\.)?layers\.\d+\.mlp\.experts\.(gate_up_proj|w13)$",
 )
 _VALID_FP_DTYPES = frozenset({"float", "fp", "bf16", "fp16", "bfloat16", "float16", "float32"})
 
@@ -149,100 +139,82 @@ def configure_hf_transfer(env: MutableMapping[str, str] | None = None) -> bool:
     return False
 
 
-def _normalize_module_name(name: str) -> str:
-    return name.strip().removesuffix(".weight")
-
-
-def _is_routed_expert_module(name: str) -> bool:
+def _is_routed_expert(name: str) -> bool:
     return ".mlp.experts." in name or name.startswith("mlp.experts.")
 
 
 def _is_always_bf16(name: str) -> bool:
-    if name in ("embed_tokens", "lm_head") or name.endswith(
-        (".embed_tokens", ".lm_head", ".mlp.gate")
-    ):
-        return True
-    if any(tok in name for tok in _ALWAYS_BF16_SUBSTRINGS):
-        return True
-    leaf = name.rsplit(".", maxsplit=1)[-1]
-    return "norm" in leaf or leaf in ("A_log", "dt_bias")
-
-
-def _has_any_suffix(name: str, suffixes: tuple[str, ...]) -> bool:
-    return name.endswith(suffixes)
+    leaf = name.rsplit(".", 1)[-1]
+    return (
+        name in ("embed_tokens", "lm_head")
+        or name.endswith((".embed_tokens", ".lm_head", ".mlp.gate"))
+        or any(t in name for t in _ALWAYS_BF16)
+        or "norm" in leaf
+        or leaf in ("A_log", "dt_bias")
+    )
 
 
 def parse_skip_shard_families(raw: str) -> tuple[str, ...]:
-    items = tuple(dict.fromkeys(tok.strip().lower() for tok in raw.split(",") if tok.strip()))
+    items = tuple(dict.fromkeys(t.strip().lower() for t in raw.split(",") if t.strip()))
+    valid = sorted(_SKIPPABLE_FAMILY_TOKENS)
     if not items:
-        raise ValueError(
-            f"Empty --skip-shard-families; choose from {sorted(_SKIPPABLE_FAMILY_TOKENS)}"
-        )
-    unknown = [tok for tok in items if tok not in _SKIPPABLE_FAMILY_TOKENS]
-    if unknown:
-        raise ValueError(
-            f"Unknown skip shard families {unknown!r}; expected subset of {sorted(_SKIPPABLE_FAMILY_TOKENS)}"
-        )
+        raise ValueError(f"Empty --skip-shard-families; choose from {valid}")
+    if bad := [t for t in items if t not in _SKIPPABLE_FAMILY_TOKENS]:
+        raise ValueError(f"Unknown skip shard families {bad!r}; expected subset of {valid}")
     return items
 
 
-def _validate_safe_shard_name(shard_name: str) -> str:
-    if not isinstance(shard_name, str) or not shard_name or shard_name in (".", ".."):
-        raise ValueError(f"Invalid safetensors shard filename: {shard_name!r}")
-    if any(c in shard_name for c in ("/", "\\", "\x00")):
-        raise ValueError(
-            f"Unsafe safetensors shard filename (path separators forbidden): {shard_name!r}"
-        )
-    if Path(shard_name).is_absolute() or Path(shard_name).name != shard_name:
-        raise ValueError(f"Unsafe safetensors shard filename (must be a basename): {shard_name!r}")
-    return shard_name
+def _safe_shard(name: str) -> str:
+    if not isinstance(name, str) or not name or name in (".", ".."):
+        raise ValueError(f"Invalid safetensors shard filename: {name!r}")
+    if any(c in name for c in ("/", "\\", "\x00")):
+        raise ValueError(f"Unsafe safetensors shard filename (path separators forbidden): {name!r}")
+    if Path(name).is_absolute() or Path(name).name != name:
+        raise ValueError(f"Unsafe safetensors shard filename (must be a basename): {name!r}")
+    return name
 
 
-def _resolve_contained_shard(root_dir: Path, shard_name: str) -> Path:
-    safe_name = _validate_safe_shard_name(shard_name)
-    root_resolved = root_dir.resolve()
-    candidate = (root_resolved / safe_name).resolve()
-    if not candidate.is_relative_to(root_resolved):
-        raise ValueError(
-            f"Safetensors shard {safe_name!r} resolves outside {root_resolved}: {candidate}"
-        )
-    return candidate
+def _contained_shard(root_dir: Path, shard_name: str) -> Path:
+    safe, root = _safe_shard(shard_name), root_dir.resolve()
+    cand = (root / safe).resolve()
+    if not cand.is_relative_to(root):
+        raise ValueError(f"Safetensors shard {safe!r} resolves outside {root}: {cand}")
+    return cand
+
+
+def _write_index(path: Path, metadata: Mapping[str, Any], weight_map: Mapping[str, str]) -> None:
+    obj = {"metadata": dict(metadata), "weight_map": dict(sorted(weight_map.items()))}
+    path.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def partition_safetensors_shards(
-    weight_map: Mapping[str, str],
-    skip_families: Iterable[str] = DEFAULT_SKIP_SHARD_FAMILIES,
+    weight_map: Mapping[str, str], skip_families: Iterable[str] = DEFAULT_SKIP_SHARD_FAMILIES
 ) -> ShardPartition:
     """Partition `weight_map` into calibration shards vs purely-skippable auxiliary shards."""
-    families = tuple(skip_families)
-    unknown = [f for f in families if f not in _SKIPPABLE_FAMILY_TOKENS]
-    if unknown:
-        raise ValueError(
-            f"Unknown skip shard families {unknown!r}; expected subset of {sorted(_SKIPPABLE_FAMILY_TOKENS)}"
-        )
-    skip_tokens = tuple(tok for f in families for tok in _SKIPPABLE_FAMILY_TOKENS[f])
+    fams = tuple(skip_families)
+    if bad := [f for f in fams if f not in _SKIPPABLE_FAMILY_TOKENS]:
+        raise ValueError(f"Unknown skip shard families {bad!r}")
+    toks = tuple(t for f in fams for t in _SKIPPABLE_FAMILY_TOKENS[f])
+    by_shard: dict[str, list[str]] = {}
+    for tname, sname in sorted(weight_map.items()):
+        by_shard.setdefault(_safe_shard(sname), []).append(tname)
 
-    shard_to_tensors: dict[str, list[str]] = {}
-    for tensor_name, shard_name in sorted(weight_map.items()):
-        shard_to_tensors.setdefault(_validate_safe_shard_name(shard_name), []).append(tensor_name)
-
-    kept_shards, skipped_shards, mixed_shards = [], [], []
-    for shard_name, tensors in sorted(shard_to_tensors.items()):
-        matches = [any(tok in t for tok in skip_tokens) for t in tensors]
-        if all(matches):
-            skipped_shards.append(shard_name)
+    kept, skipped, mixed = [], [], []
+    for sname, tensors in sorted(by_shard.items()):
+        hits = [any(t in tn for t in toks) for tn in tensors]
+        if all(hits):
+            skipped.append(sname)
         else:
-            kept_shards.append(shard_name)
-            if any(matches):
-                mixed_shards.append(shard_name)
-
-    skipped_set = set(skipped_shards)
+            kept.append(sname)
+            if any(hits):
+                mixed.append(sname)
+    sset, items = set(skipped), sorted(weight_map.items())
     return ShardPartition(
-        kept_weight_map={k: v for k, v in sorted(weight_map.items()) if v not in skipped_set},
-        skipped_weight_map={k: v for k, v in sorted(weight_map.items()) if v in skipped_set},
-        kept_shards=tuple(kept_shards),
-        skipped_shards=tuple(skipped_shards),
-        mixed_shards=tuple(mixed_shards),
+        {k: v for k, v in items if v not in sset},
+        {k: v for k, v in items if v in sset},
+        tuple(kept),
+        tuple(skipped),
+        tuple(mixed),
     )
 
 
@@ -252,54 +224,46 @@ def read_safetensors_header(path: Path) -> dict[str, Any]:
         raw_len = fh.read(8)
         if len(raw_len) != 8:
             raise ValueError(f"Truncated safetensors header length in {path}")
-        (header_len,) = struct.unpack("<Q", raw_len)
-        header_bytes = fh.read(header_len)
-        if len(header_bytes) != header_len:
+        (hlen,) = struct.unpack("<Q", raw_len)
+        hbytes = fh.read(hlen)
+        if len(hbytes) != hlen:
             raise ValueError(f"Truncated safetensors JSON header in {path}")
-    parsed = json.loads(header_bytes.decode("utf-8"))
+    parsed = json.loads(hbytes.decode("utf-8"))
     if not isinstance(parsed, dict):
         raise ValueError(f"Invalid safetensors header object in {path}")
     return parsed
 
 
-def _safetensors_tensor_bytes(path: Path) -> int:
+def _st_bytes(path: Path) -> int:
     try:
-        header = read_safetensors_header(path)
+        hdr = read_safetensors_header(path)
     except (OSError, ValueError, json.JSONDecodeError):
         return path.stat().st_size if path.is_file() else 0
-    return sum(
-        max(0, int(meta["data_offsets"][1]) - int(meta["data_offsets"][0]))
-        for key, meta in header.items()
-        if key != "__metadata__"
-        and isinstance(meta, Mapping)
-        and isinstance(meta.get("data_offsets"), list)
-        and len(meta["data_offsets"]) == 2
-    )
-
-
-def _is_quantizable_param_key(key: str) -> bool:
-    return key.endswith(".weight") or (
-        _is_routed_expert_module(key) and _has_any_suffix(key, _GATE_UP_SUFFIXES + _DOWN_SUFFIXES)
-    )
+    tot = 0
+    for k, m in hdr.items():
+        if k != "__metadata__" and isinstance(m, Mapping):
+            offs = m.get("data_offsets")
+            if isinstance(offs, list) and len(offs) == 2:
+                tot += max(0, int(offs[1]) - int(offs[0]))
+    return tot
 
 
 def extract_module_names_from_checkpoint(src_dir: Path) -> list[str]:
-    idx_path = src_dir / "model.safetensors.index.json"
-    if idx_path.is_file():
-        wm = json.loads(idx_path.read_text(encoding="utf-8")).get("weight_map", {})
+    keys: Iterable[str] = ()
+    if (idx := src_dir / "model.safetensors.index.json").is_file():
+        wm = json.loads(idx.read_text(encoding="utf-8")).get("weight_map", {})
         if isinstance(wm, Mapping):
-            return sorted({_normalize_module_name(k) for k in wm if _is_quantizable_param_key(k)})
-    single_path = src_dir / "model.safetensors"
-    if single_path.is_file():
-        header = read_safetensors_header(single_path)
-        return sorted(
-            {
-                _normalize_module_name(k)
-                for k in header
-                if k != "__metadata__" and _is_quantizable_param_key(k)
-            }
-        )
-    return []
+            keys = wm
+    elif (single := src_dir / "model.safetensors").is_file():
+        keys = (k for k in read_safetensors_header(single) if k != "__metadata__")
+    sfx = _GATE_UP_SFX + _DOWN_SFX
+    return sorted(
+        {
+            k.strip().removesuffix(".weight")
+            for k in keys
+            if k.endswith(".weight") or (_is_routed_expert(k) and k.endswith(sfx))
+        }
+    )
 
 
 def stage_calibration_checkpoint(src_dir: Path, stage_dir: Path, partition: ShardPartition) -> Path:
@@ -307,46 +271,19 @@ def stage_calibration_checkpoint(src_dir: Path, stage_dir: Path, partition: Shar
     if stage_dir.exists():
         shutil.rmtree(stage_dir)
     stage_dir.mkdir(parents=True, exist_ok=True)
-    skipped_set = set(partition.skipped_shards)
+    sset = set(partition.skipped_shards)
     for entry in sorted(src_dir.iterdir()):
-        if entry.name != "model.safetensors.index.json" and entry.name not in skipped_set:
+        if entry.name != "model.safetensors.index.json" and entry.name not in sset:
             os.symlink(entry.resolve(), stage_dir / entry.name)
-
-    src_idx_path = src_dir / "model.safetensors.index.json"
-    metadata: dict[str, Any] = {}
-    if src_idx_path.is_file():
-        raw_meta = json.loads(src_idx_path.read_text(encoding="utf-8")).get("metadata")
-        if isinstance(raw_meta, Mapping):
-            metadata = dict(raw_meta)
-    kept_bytes = sum(
-        _safetensors_tensor_bytes(_resolve_contained_shard(src_dir, s))
-        for s in partition.kept_shards
-    )
-    if kept_bytes > 0:
-        metadata["total_size"] = kept_bytes
-    (stage_dir / "model.safetensors.index.json").write_text(
-        json.dumps(
-            {"metadata": metadata, "weight_map": dict(sorted(partition.kept_weight_map.items()))},
-            indent=2,
-            sort_keys=True,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    meta: dict[str, Any] = {}
+    if (src_idx := src_dir / "model.safetensors.index.json").is_file():
+        raw_m = json.loads(src_idx.read_text(encoding="utf-8")).get("metadata")
+        if isinstance(raw_m, Mapping):
+            meta = dict(raw_m)
+    if (kept_b := sum(_st_bytes(_contained_shard(src_dir, s)) for s in partition.kept_shards)) > 0:
+        meta["total_size"] = kept_b
+    _write_index(stage_dir / "model.safetensors.index.json", meta, partition.kept_weight_map)
     return stage_dir
-
-
-def _resolve_collision_free_shard_name(out_dir: Path, orig_name: str) -> str:
-    if not (out_dir / orig_name).exists():
-        return orig_name
-    stem = orig_name.removesuffix(".safetensors")
-    suffix = ".safetensors" if orig_name.endswith(".safetensors") else ""
-    candidate = f"preserved-{stem}{suffix}"
-    counter = 1
-    while (out_dir / candidate).exists():
-        candidate = f"preserved-{counter}-{stem}{suffix}"
-        counter += 1
-    return candidate
 
 
 def merge_skipped_shards(
@@ -364,70 +301,58 @@ def merge_skipped_shards(
             "overwritten_placeholders": 0,
             "total_tensors": 0,
         }
-
-    idx_path, single_path = out_dir / "model.safetensors.index.json", out_dir / "model.safetensors"
-    if idx_path.is_file():
-        index_data = json.loads(idx_path.read_text(encoding="utf-8"))
-        weight_map: dict[str, str] = dict(index_data.get("weight_map", {}))
-        metadata: dict[str, Any] = dict(index_data.get("metadata", {}))
-    elif single_path.is_file():
-        weight_map = {
-            k: "model.safetensors"
-            for k in read_safetensors_header(single_path)
-            if k != "__metadata__"
+    idx_p, single_p = out_dir / "model.safetensors.index.json", out_dir / "model.safetensors"
+    if idx_p.is_file():
+        data = json.loads(idx_p.read_text(encoding="utf-8"))
+        wm, meta = dict(data.get("weight_map", {})), dict(data.get("metadata", {}))
+    elif single_p.is_file():
+        wm = {
+            k: "model.safetensors" for k in read_safetensors_header(single_p) if k != "__metadata__"
         }
-        metadata = {}
+        meta = {}
     else:
         raise FileNotFoundError(f"Export directory {out_dir} lacks safetensors weights")
 
-    shard_remap: dict[str, str] = {}
-    restored_methods: dict[str, str] = {}
-    for orig_shard in sorted(set(skipped_weight_map.values())):
-        src_shard = _resolve_contained_shard(src_dir, orig_shard)
-        if not src_shard.is_file():
-            raise FileNotFoundError(f"Skipped source shard missing: {src_shard}")
-        target_shard = _validate_safe_shard_name(
-            _resolve_collision_free_shard_name(out_dir, orig_shard)
-        )
-        dst_shard = _resolve_contained_shard(out_dir, target_shard)
+    remap: dict[str, str] = {}
+    methods: dict[str, str] = {}
+    for orig in sorted(set(skipped_weight_map.values())):
+        src_s = _contained_shard(src_dir, orig)
+        if not src_s.is_file():
+            raise FileNotFoundError(f"Skipped source shard missing: {src_s}")
+        target = orig
+        if (out_dir / target).exists():
+            stem = orig.removesuffix(".safetensors")
+            sfx = ".safetensors" if orig.endswith(".safetensors") else ""
+            target, i = f"preserved-{stem}{sfx}", 1
+            while (out_dir / target).exists():
+                target, i = f"preserved-{i}-{stem}{sfx}", i + 1
+        dst_s = _contained_shard(out_dir, _safe_shard(target))
         method = "copy"
         if link_if_possible:
             try:
-                os.link(src_shard, dst_shard)
+                os.link(src_s, dst_s)
                 method = "hardlink"
             except OSError:
-                shutil.copy2(src_shard, dst_shard)
+                shutil.copy2(src_s, dst_s)
         else:
-            shutil.copy2(src_shard, dst_shard)
-        shard_remap[orig_shard] = target_shard
-        restored_methods[target_shard] = method
+            shutil.copy2(src_s, dst_s)
+        remap[orig], methods[target] = target, method
 
-    overwritten = sum(1 for k in skipped_weight_map if k in weight_map)
-    for tensor_name, orig_shard in sorted(skipped_weight_map.items()):
-        weight_map[tensor_name] = shard_remap[orig_shard]
-
-    resolved = {s: _resolve_contained_shard(out_dir, s) for s in sorted(set(weight_map.values()))}
+    overwritten = sum(k in wm for k in skipped_weight_map)
+    for tname, orig in sorted(skipped_weight_map.items()):
+        wm[tname] = remap[orig]
+    resolved = {s: _contained_shard(out_dir, s) for s in sorted(set(wm.values()))}
     if missing := [s for s, p in resolved.items() if not p.is_file()]:
-        raise FileNotFoundError(
-            f"Reconciled index references missing shard files in {out_dir}: {missing}"
-        )
-    if (total_bytes := sum(_safetensors_tensor_bytes(p) for p in resolved.values())) > 0:
-        metadata["total_size"] = total_bytes
-    idx_path.write_text(
-        json.dumps(
-            {"metadata": metadata, "weight_map": dict(sorted(weight_map.items()))},
-            indent=2,
-            sort_keys=True,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+        raise FileNotFoundError(f"Missing shard files in {out_dir}: {missing}")
+    if (tot := sum(_st_bytes(p) for p in resolved.values())) > 0:
+        meta["total_size"] = tot
+    _write_index(idx_p, meta, wm)
     return {
-        "restored_shards": sorted(shard_remap.values()),
-        "restored_methods": restored_methods,
+        "restored_shards": sorted(remap.values()),
+        "restored_methods": methods,
         "restored_tensors": len(skipped_weight_map),
         "overwritten_placeholders": overwritten,
-        "total_tensors": len(weight_map),
+        "total_tensors": len(wm),
     }
 
 
@@ -435,39 +360,34 @@ def check_autoround_qwen4_ngram_compat(
     *, apply_patch: bool = False, model_py_path: Path | None = None
 ) -> tuple[bool | None, str]:
     """Check (and optionally idempotently patch) AutoRound's case-sensitive `NgramEmbedding` check."""
-    target_path = model_py_path
-    if target_path is None:
+    target = model_py_path
+    if target is None:
         if importlib.util.find_spec("auto_round") is None:
             return None, "auto_round not installed"
         try:
             spec = importlib.util.find_spec("auto_round.utils.model")
         except ModuleNotFoundError:
-            return None, "auto_round.utils.model not found"
+            spec = None
         if spec is None or not spec.origin:
             return None, "auto_round.utils.model not found"
-        target_path = Path(spec.origin).resolve()
-    if not target_path.is_file():
-        return None, f"missing {target_path}"
-
-    src = target_path.read_text(encoding="utf-8")
-    if (
-        _AUTOROUND_NGRAM_BUG_NEW in src or "ngramembedding" in src.lower()
-    ) and _AUTOROUND_NGRAM_BUG_OLD not in src:
-        return True, f"already case-insensitive in {target_path}"
+        target = Path(spec.origin).resolve()
+    if not target.is_file():
+        return None, f"missing {target}"
+    src = target.read_text(encoding="utf-8")
     if _AUTOROUND_NGRAM_BUG_OLD not in src:
-        return True, f"pattern not present in {target_path}"
-    if not apply_patch:
-        return (
-            False,
-            f"case-sensitive NgramEmbedding bug detected in {target_path} (pass --auto-patch-autoround)",
+        kind = (
+            "already case-insensitive" if "ngramembedding" in src.lower() else "pattern not present"
         )
+        return True, f"{kind} in {target}"
+    if not apply_patch:
+        return False, f"case-sensitive NgramEmbedding bug in {target} (pass --auto-patch-autoround)"
     try:
-        target_path.write_text(
+        target.write_text(
             src.replace(_AUTOROUND_NGRAM_BUG_OLD, _AUTOROUND_NGRAM_BUG_NEW, 1), encoding="utf-8"
         )
     except OSError as exc:
-        return False, f"cannot patch read-only {target_path}: {exc}"
-    return True, f"patched case-insensitive NGramEmbedding check in {target_path}"
+        return False, f"cannot patch read-only {target}: {exc}"
+    return True, f"patched case-insensitive NGramEmbedding check in {target}"
 
 
 def build_autoround_regex_rules(preset: PresetName, *, is_moe: bool) -> dict[str, dict[str, Any]]:
@@ -475,26 +395,25 @@ def build_autoround_regex_rules(preset: PresetName, *, is_moe: bool) -> dict[str
         raise ValueError(f"Unsupported preset {preset!r}; expected one of {VALID_PRESETS}")
     if not is_moe:
         return {}
-    rules = {pat: dict(BF16_SPEC) for pat in _MOE_PROTECTED_REGEXES}
+    rules = {p: dict(BF16_SPEC) for p in _MOE_PROTECTED_REGEXES}
     if preset == "w3gu-w4dn":
-        for pat in _MOE_W3_GATE_UP_REGEXES:
-            rules[pat] = dict(W3A16_G64_SPEC)
+        rules.update({p: dict(W3A16_G64_SPEC) for p in _MOE_W3_GATE_UP_REGEXES})
     return rules
 
 
-def _is_gate_up_name_or_regex(name: str) -> bool:
-    if _has_any_suffix(name, _GATE_UP_SUFFIXES) or name in _MOE_W3_GATE_UP_REGEXES:
+def _is_gate_up_pat(name: str) -> bool:
+    if name.endswith(_GATE_UP_SFX) or name in _MOE_W3_GATE_UP_REGEXES:
         return True
-    normalized = name.rstrip("$")
-    while normalized.endswith(".*"):
-        normalized = normalized[:-2]
-    normalized = normalized.replace(r"\.", ".")
-    if _has_any_suffix(normalized, _GATE_UP_SUFFIXES):
+    norm = name.rstrip("$")
+    while norm.endswith(".*"):
+        norm = norm[:-2]
+    norm = norm.replace(r"\.", ".")
+    if norm.endswith(_GATE_UP_SFX):
         return True
-    leaf = normalized.rsplit(".", maxsplit=1)[-1] if "." in normalized else ""
+    leaf = norm.rsplit(".", 1)[-1] if "." in norm else ""
     if leaf.startswith("(") and leaf.endswith(")"):
-        branches = [b.strip() for b in leaf[1:-1].split("|") if b.strip()]
-        return bool(branches) and all(f".{b}" in _GATE_UP_SUFFIXES for b in branches)
+        parts = [b.strip() for b in leaf[1:-1].split("|") if b.strip()]
+        return bool(parts) and all(f".{b}" in _GATE_UP_SFX for b in parts)
     return False
 
 
@@ -503,45 +422,34 @@ def build_layer_config(
 ) -> dict[str, dict[str, Any]]:
     if preset not in VALID_PRESETS:
         raise ValueError(f"Unsupported preset {preset!r}; expected one of {VALID_PRESETS}")
-    normalized = sorted({_normalize_module_name(m) for m in module_names if m and m.strip()})
-    is_moe = any(_is_routed_expert_module(m) for m in normalized)
-    layer_cfg: dict[str, dict[str, Any]] = {}
-    for name in normalized:
-        if _is_always_bf16(name):
+    names = sorted({m.strip().removesuffix(".weight") for m in module_names if m and m.strip()})
+    is_moe = any(_is_routed_expert(m) for m in names)
+    out: dict[str, dict[str, Any]] = {}
+    for n in names:
+        q = (
+            _is_routed_expert(n) and n.endswith(_GATE_UP_SFX + _DOWN_SFX)
+            if is_moe
+            else n.endswith(_DENSE_QUANT_SFX) and not n.endswith(_DENSE_SENSITIVE_SFX)
+        )
+        if _is_always_bf16(n) or not q:
             spec = BF16_SPEC
-        elif is_moe:
-            if _is_routed_expert_module(name) and _has_any_suffix(
-                name, _GATE_UP_SUFFIXES + _DOWN_SUFFIXES
-            ):
-                spec = (
-                    W3A16_G64_SPEC
-                    if preset == "w3gu-w4dn" and _has_any_suffix(name, _GATE_UP_SUFFIXES)
-                    else W4A16_G128_SPEC
-                )
-            else:
-                spec = BF16_SPEC
-        elif _has_any_suffix(name, _DENSE_QUANT_SUFFIXES) and not _has_any_suffix(
-            name, _DENSE_SENSITIVE_SUFFIXES
-        ):
-            spec = (
-                W3A16_G64_SPEC
-                if preset == "w3gu-w4dn" and _has_any_suffix(name, _GATE_UP_SUFFIXES)
-                else W4A16_G128_SPEC
-            )
+        elif preset == "w3gu-w4dn" and n.endswith(_GATE_UP_SFX):
+            spec = W3A16_G64_SPEC
         else:
-            spec = BF16_SPEC
-        layer_cfg[name] = dict(spec)
-    return layer_cfg
+            spec = W4A16_G128_SPEC
+        out[n] = dict(spec)
+    return out
 
 
 def summarize_layer_config(layer_cfg: Mapping[str, Mapping[str, Any]]) -> QuantSummary:
-    bits = [int(spec.get("bits", 16)) for spec in layer_cfg.values()]
+    bits = [int(s.get("bits", 16)) for s in layer_cfg.values()]
+    is_moe = any(_is_routed_expert(n) for n in layer_cfg)
     return QuantSummary(
-        is_moe=any(_is_routed_expert_module(n) for n in layer_cfg),
-        total_modules=len(layer_cfg),
-        bf16_modules=sum(b >= 16 for b in bits),
-        w4_modules=sum(b == 4 for b in bits),
-        w3_modules=sum(b == 3 for b in bits),
+        is_moe,
+        len(layer_cfg),
+        sum(b >= 16 for b in bits),
+        sum(b == 4 for b in bits),
+        sum(b == 3 for b in bits),
     )
 
 
@@ -557,81 +465,59 @@ def validate_output_config(config_dict: Mapping[str, Any], preset: PresetName) -
     if not isinstance(qc, Mapping):
         return ["Missing `quantization_config` object in exported config.json"]
 
-    top_bits, top_gs, top_sym = qc.get("bits"), qc.get("group_size"), qc.get("sym")
-    errors = [
-        msg
-        for ok, msg in (
-            (
-                str(qc.get("quant_method", "")) in ("auto-round", "gptq"),
-                f"Unexpected quant_method={qc.get('quant_method')!r}",
-            ),
-            (top_bits == 4, f"Top-level bits={top_bits!r}; expected 4"),
-            (top_gs == 128, f"Top-level group_size={top_gs!r}; expected 128"),
-            (top_sym is True, f"Top-level sym={top_sym!r}; symmetric sym=True required"),
-            (
-                qc.get("packing_format") in (None, "auto_round:auto_gptq", "auto_gptq"),
-                f"Unsupported packing_format={qc.get('packing_format')!r}",
-            ),
-            (
-                qc.get("scale_dtype") in (None, "torch.float16", "float16", "fp16"),
-                f"Unsupported scale_dtype={qc.get('scale_dtype')!r}",
-            ),
-        )
-        if not ok
-    ]
+    tb, tgs, tsym = qc.get("bits"), qc.get("group_size"), qc.get("sym")
+    errs: list[str] = []
+    if str(qc.get("quant_method", "")) not in ("auto-round", "gptq"):
+        errs.append(f"Unexpected quant_method={qc.get('quant_method')!r}")
+    if tb != 4:
+        errs.append(f"Top-level bits={tb!r}; expected 4")
+    if tgs != 128:
+        errs.append(f"Top-level group_size={tgs!r}; expected 128")
+    if tsym is not True:
+        errs.append(f"Top-level sym={tsym!r}; symmetric sym=True required")
+    if qc.get("packing_format") not in (None, "auto_round:auto_gptq", "auto_gptq"):
+        errs.append(f"Unsupported packing_format={qc.get('packing_format')!r}")
+    if qc.get("scale_dtype") not in (None, "torch.float16", "float16", "fp16"):
+        errs.append(f"Unsupported scale_dtype={qc.get('scale_dtype')!r}")
 
     extra = qc.get("extra_config")
     extra_map: Mapping[str, Any] = extra if isinstance(extra, Mapping) else {}
-    num_experts = int(tcfg.get("num_experts", 0) or 0)
-    has_w3, protected_dense = False, False
-
+    num_exp = int(tcfg.get("num_experts", 0) or 0)
+    has_w3 = prot_dense = False
     for mod, spec in extra_map.items():
         if not isinstance(spec, Mapping):
-            errors.append(f"extra_config[{mod!r}] is not an object")
+            errs.append(f"extra_config[{mod!r}] is not an object")
             continue
-        bits, gs, sym, dtype = (
-            spec.get("bits", top_bits),
-            spec.get("group_size", top_gs),
-            spec.get("sym", top_sym),
-            spec.get("data_type"),
-        )
-        if isinstance(bits, int) and bits >= 16:
-            if dtype is not None and str(dtype).lower() not in _VALID_FP_DTYPES:
-                errors.append(f"extra_config[{mod!r}] unexpected data_type={dtype!r}")
-            if any(tok in mod for tok in _MOE_DENSE_BF16_SUBSTRINGS):
-                protected_dense = True
+        b, gs = spec.get("bits", tb), spec.get("group_size", tgs)
+        sym, dt = spec.get("sym", tsym), spec.get("data_type")
+        if isinstance(b, int) and b >= 16:
+            if dt is not None and str(dt).lower() not in _VALID_FP_DTYPES:
+                errs.append(f"extra_config[{mod!r}] unexpected data_type={dt!r}")
+            prot_dense = prot_dense or any(t in mod for t in _MOE_DENSE_BF16)
             continue
-        if _is_always_bf16(mod) or (
-            num_experts > 0 and any(tok in mod for tok in _MOE_DENSE_BF16_SUBSTRINGS)
-        ):
-            errors.append(
-                f"Protected module {mod!r} was quantized to bits={bits!r} (must stay BF16)"
-            )
+        if _is_always_bf16(mod) or (num_exp > 0 and any(t in mod for t in _MOE_DENSE_BF16)):
+            errs.append(f"Protected module {mod!r} was quantized to bits={b!r} (must stay BF16)")
             continue
         if sym is not True:
-            errors.append(f"Module {mod!r} has sym={sym!r}; symmetric sym=True required")
-        if bits == 4 and gs != 128:
-            errors.append(f"4-bit module {mod!r} has group_size={gs!r}; expected 128")
-        elif bits == 3:
+            errs.append(f"Module {mod!r} has sym={sym!r}; symmetric sym=True required")
+        if b == 4 and gs != 128:
+            errs.append(f"4-bit module {mod!r} has group_size={gs!r}; expected 128")
+        elif b == 3:
             has_w3 = True
             if preset != "w3gu-w4dn":
-                errors.append(f"Unexpected 3-bit module {mod!r} under preset='w4a16'")
+                errs.append(f"Unexpected 3-bit module {mod!r} under preset='w4a16'")
             if gs != 64:
-                errors.append(f"3-bit module {mod!r} has group_size={gs!r}; expected 64")
-            if not _is_gate_up_name_or_regex(mod):
-                errors.append(f"3-bit module {mod!r} is not a gate/up projection")
-        elif bits != 4:
-            errors.append(f"Unsupported bits={bits!r} for module {mod!r}")
+                errs.append(f"3-bit module {mod!r} has group_size={gs!r}; expected 64")
+            if not _is_gate_up_pat(mod):
+                errs.append(f"3-bit module {mod!r} is not a gate/up projection")
+        elif b != 4:
+            errs.append(f"Unsupported bits={b!r} for module {mod!r}")
 
     if preset == "w3gu-w4dn" and not has_w3:
-        errors.append(
-            "Preset 'w3gu-w4dn' requires bits=3, group_size=64 gate/up entries in extra_config"
-        )
-    if num_experts > 0 and not protected_dense:
-        errors.append(
-            "MoE checkpoint extra_config has no BF16-protected linear_attn/self_attn/shared_expert entries"
-        )
-    return errors
+        errs.append("Preset 'w3gu-w4dn' requires bits=3, group_size=64 gate/up entries")
+    if num_exp > 0 and not prot_dense:
+        errs.append("MoE extra_config has no BF16-protected linear_attn/self_attn/shared_expert")
+    return errs
 
 
 def render_model_card(
@@ -647,46 +533,38 @@ def render_model_card(
         raise ValueError(f"Unsupported preset {preset!r}; expected one of {VALID_PRESETS}")
     lic = (license_id or str(args.get("license") or "apache-2.0")).strip() or "apache-2.0"
     lic_disp = "Apache-2.0" if lic.lower() == "apache-2.0" else lic
-    is_mixed = preset == "w3gu-w4dn"
+    mixed = preset == "w3gu-w4dn"
     tags = ["auto-round", "quantized", "w4a16", "symmetric", "xedeek", "intel-arc"]
-    if is_mixed:
-        tags.extend(["w3a16-g64", "mixed-precision"])
-    tags_yaml = "\n".join(f"  - {t}" for t in tags)
-    base_tag = (
-        "qwen4-35b-a3b" if "qwen4" in source_repo.lower() else source_repo.split("/")[-1].lower()
-    )
+    if mixed:
+        tags += ["w3a16-g64", "mixed-precision"]
+    short = source_repo.split("/")[-1]
+    base_tag = "qwen4-35b-a3b" if "qwen4" in source_repo.lower() else short.lower()
     scheme = (
         "Mixed W3A16-G64 (gate/up) + W4A16-G128 (down) + BF16 dense"
-        if is_mixed
+        if mixed
         else "W4A16-G128 (symmetric) + BF16 dense"
     )
+    tags_yaml = "\n".join(f"  - {t}" for t in tags)
+    it, ns = int(args.get("iters", 200)), int(args.get("nsamples", 128))
+    sl, bs = int(args.get("seqlen", 2048)), int(args.get("batch_size", 1))
+    s = quant_stats
     return (
-        f"---\nbase_model: {source_repo}\nlicense: {lic}\nlibrary_name: transformers\ntags:\n{tags_yaml}\n---\n\n"
-        f"# {source_repo.split('/')[-1]} — Intel AutoRound (`{preset}`)\n\n"
+        f"---\nbase_model: {source_repo}\nlicense: {lic}\nlibrary_name: transformers\n"
+        f"tags:\n{tags_yaml}\n---\n\n# {short} — Intel AutoRound (`{preset}`)\n\n"
         f"Standard Intel AutoRound (`auto_round:auto_gptq`, symmetric) quantization of "
         f"[`{source_repo}`](https://huggingface.co/{source_repo}) (`{source_revision}`).\n\n"
         f"- **Preset**: `{preset}` — {scheme}\n"
-        f"- **Tuning**: `iters={int(args.get('iters', 200))}`, `nsamples={int(args.get('nsamples', 128))}`, "
-        f"`seqlen={int(args.get('seqlen', 2048))}`, `batch_size={int(args.get('batch_size', 1))}`\n"
-        f"- **Modules**: `{quant_stats.total_modules}` total (`{quant_stats.w4_modules}` W4, "
-        f"`{quant_stats.w3_modules}` W3, `{quant_stats.bf16_modules}` BF16)\n\n"
+        f"- **Tuning**: `iters={it}`, `nsamples={ns}`, `seqlen={sl}`, `batch_size={bs}`\n"
+        f"- **Modules**: `{s.total_modules}` total (`{s.w4_modules}` W4, `{s.w3_modules}` W3, `{s.bf16_modules}` BF16)\n\n"
         f"```bash\nxedeek pull <your-org>/<this-repo> --name {base_tag}\nxedeek daemon start\nxedeek use {base_tag}\n```\n\n"
         f"Derived from [`{source_repo}`](https://huggingface.co/{source_repo}) under **{lic_disp}** license.\n"
     )
 
 
-def _collect_block_name_to_quantize(module_names: Iterable[str]) -> str | None:
-    names = list(module_names)
-    for prefix in ("model.language_model.layers", "model.layers"):
-        if any(n.startswith(f"{prefix}.") for n in names):
-            return prefix
-    return None
-
-
 def resolve_exported_checkpoint_dir(output_dir: Path) -> Path:
     if (output_dir / "config.json").is_file():
         return output_dir
-    candidates = [
+    cands = [
         c
         for c in sorted(output_dir.iterdir())
         if c.is_dir()
@@ -694,47 +572,45 @@ def resolve_exported_checkpoint_dir(output_dir: Path) -> Path:
         and (c / "config.json").is_file()
         and ((c / "model.safetensors.index.json").is_file() or any(c.glob("*.safetensors")))
     ]
-    if len(candidates) == 1:
-        return candidates[0]
-    if len(candidates) > 1:
+    if len(cands) == 1:
+        return cands[0]
+    if len(cands) > 1:
         raise RuntimeError(
-            f"Ambiguous exported checkpoint directories under {output_dir}: {', '.join(c.name for c in candidates)}"
+            f"Ambiguous exported dirs under {output_dir}: {', '.join(c.name for c in cands)}"
         )
     raise FileNotFoundError(
         f"No exported checkpoint (config.json + .safetensors) found in {output_dir}"
     )
 
 
-def _filter_supported_kwargs(callable_obj: Any, kwargs: Mapping[str, Any]) -> dict[str, Any]:
-    params = inspect.signature(callable_obj).parameters
-    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-        return dict(kwargs)
-    return {k: v for k, v in kwargs.items() if k in params}
-
-
-def _is_multimodal_checkpoint(src_dir: Path) -> bool:
-    cfg_path = src_dir / "config.json"
-    if not cfg_path.is_file():
-        return False
-    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-    return cfg.get("model_type") in ("qwen4_moe", "qwen3_5_moe", "qwen3_vl_moe") or any(
-        isinstance(a, str) and a.endswith("ForConditionalGeneration")
-        for a in (cfg.get("architectures") or [])
-    )
-
-
-def _load_transformers_model(src_dir: Path, load_kwargs: Mapping[str, Any]) -> Any:
+def _load_model(
+    src_dir: Path, args: argparse.Namespace, offload: Path | None, *, fb: bool = False
+) -> Any:
+    import torch
     import transformers
 
-    if _is_multimodal_checkpoint(src_dir):
-        for cls_name in (
-            "AutoModelForImageTextToText",
-            "AutoModelForMultimodalLM",
-            "AutoModelForCausalLM",
-        ):
-            if (cls := getattr(transformers, cls_name, None)) is not None:
-                return cls.from_pretrained(str(src_dir), **load_kwargs)
-    return transformers.AutoModelForCausalLM.from_pretrained(str(src_dir), **load_kwargs)
+    dmap = args.device_map or (
+        "auto" if offload is not None or (not fb and not args.low_gpu_mem_usage) else "cpu"
+    )
+    kw: dict[str, Any] = {
+        "torch_dtype": torch.bfloat16,
+        "low_cpu_mem_usage": True,
+        "trust_remote_code": args.trust_remote_code,
+        "device_map": dmap,
+    }
+    if offload is not None:
+        kw["offload_folder"] = str(offload)
+    cfg_p = src_dir / "config.json"
+    cfg = json.loads(cfg_p.read_text(encoding="utf-8")) if cfg_p.is_file() else {}
+    archs = cfg.get("architectures") or []
+    is_mm = cfg.get("model_type") in ("qwen4_moe", "qwen3_5_moe", "qwen3_vl_moe") or any(
+        isinstance(a, str) and a.endswith("ForConditionalGeneration") for a in archs
+    )
+    names = ("AutoModelForImageTextToText", "AutoModelForMultimodalLM", "AutoModelForCausalLM")
+    for name in names if is_mm else ("AutoModelForCausalLM",):
+        if (cls := getattr(transformers, name, None)) is not None:
+            return cls.from_pretrained(str(src_dir), **kw)
+    return transformers.AutoModelForCausalLM.from_pretrained(str(src_dir), **kw)
 
 
 def _run_quantization(args: argparse.Namespace) -> int:
@@ -742,78 +618,61 @@ def _run_quantization(args: argparse.Namespace) -> int:
     if args.push_to_hub and not token:
         print("ERROR: --push-to-hub requires HF_TOKEN in environment", file=sys.stderr)
         return 2
-
     configure_hf_transfer()
     if args.disk_stream:
         os.environ.setdefault("AR_DISK_STREAM_MODEL", "1")
-    ngram_ok, ngram_note = check_autoround_qwen4_ngram_compat(apply_patch=args.auto_patch_autoround)
-    if ngram_ok is not None:
-        print(f"[autoround] Qwen4 NGramEmbedding check: {ngram_note}", flush=True)
+    ok, note = check_autoround_qwen4_ngram_compat(apply_patch=args.auto_patch_autoround)
+    if ok is not None:
+        print(f"[autoround] Qwen4 NGramEmbedding check: {note}", flush=True)
 
     import torch
     from auto_round import AutoRound
     from huggingface_hub import HfApi, snapshot_download
     from transformers import AutoTokenizer
 
-    model_path = Path(args.model)
-    source_revision = args.revision
-    if model_path.is_dir():
-        local_src, source_repo = model_path.resolve(), args.source_repo or model_path.name
+    mpath, rev = Path(args.model), args.revision
+    if mpath.is_dir():
+        local_src, src_repo = mpath.resolve(), args.source_repo or mpath.name
     else:
-        source_repo = args.source_repo or args.model
-        source_revision = (
-            getattr(HfApi(token=token).model_info(args.model, revision=args.revision), "sha", None)
-            or args.revision
-        )
-        local_src = Path(
-            snapshot_download(repo_id=args.model, revision=source_revision, token=token)
-        )
+        src_repo = args.source_repo or args.model
+        info = HfApi(token=token).model_info(args.model, revision=args.revision)
+        rev = getattr(info, "sha", None) or args.revision
+        local_src = Path(snapshot_download(repo_id=args.model, revision=rev, token=token))
 
     out_dir = Path(args.output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    offload_dir = Path(args.offload_dir).resolve() if args.offload_dir else None
-    if offload_dir is not None:
-        offload_dir.mkdir(parents=True, exist_ok=True)
+    offload = Path(args.offload_dir).resolve() if args.offload_dir else None
+    if offload is not None:
+        offload.mkdir(parents=True, exist_ok=True)
 
-    quant_src, stage_dir, skipped_wm = local_src, None, {}
-    idx_path = local_src / "model.safetensors.index.json"
-    if args.skip_unquantized_shards and idx_path.is_file():
-        families = parse_skip_shard_families(args.skip_shard_families)
+    qsrc, stage_dir, skipped_wm = local_src, None, {}
+    if (
+        args.skip_unquantized_shards
+        and (idx := local_src / "model.safetensors.index.json").is_file()
+    ):
+        wm = json.loads(idx.read_text(encoding="utf-8")).get("weight_map", {})
         part = partition_safetensors_shards(
-            json.loads(idx_path.read_text(encoding="utf-8")).get("weight_map", {}),
-            skip_families=families,
+            wm, skip_families=parse_skip_shard_families(args.skip_shard_families)
         )
         if part.skipped_shards:
-            stage_dir = (offload_dir or out_dir) / ".autoround_calibration_stage"
-            quant_src = stage_calibration_checkpoint(local_src, stage_dir, part)
-            skipped_wm = part.skipped_weight_map
+            stage_dir = (offload or out_dir) / ".autoround_calibration_stage"
+            qsrc, skipped_wm = (
+                stage_calibration_checkpoint(local_src, stage_dir, part),
+                part.skipped_weight_map,
+            )
 
     try:
-        tokenizer = AutoTokenizer.from_pretrained(
+        tok = AutoTokenizer.from_pretrained(
             str(local_src), trust_remote_code=args.trust_remote_code
         )
-        discovered = extract_module_names_from_checkpoint(quant_src)
-        model_arg: Any = str(quant_src)
+        discovered = extract_module_names_from_checkpoint(qsrc)
+        model_arg: Any = str(qsrc)
         if not args.disk_stream or not discovered:
-            load_kw: dict[str, Any] = {
-                "torch_dtype": torch.bfloat16,
-                "low_cpu_mem_usage": True,
-                "trust_remote_code": args.trust_remote_code,
-                "device_map": args.device_map
-                or ("auto" if offload_dir is not None or not args.low_gpu_mem_usage else "cpu"),
-            }
-            if offload_dir is not None:
-                load_kw["offload_folder"] = str(offload_dir)
-            loaded = _load_transformers_model(quant_src, load_kw)
-            discovered = [n for n, m in loaded.named_modules() if isinstance(m, torch.nn.Linear)]
-            model_arg = loaded
+            model_arg = _load_model(qsrc, args, offload)
+            discovered = [n for n, m in model_arg.named_modules() if isinstance(m, torch.nn.Linear)]
 
-        layer_cfg = build_layer_config(discovered, args.preset)
-        stats = summarize_layer_config(layer_cfg)
-        effective_cfg = {
-            **build_autoround_regex_rules(args.preset, is_moe=stats.is_moe),
-            **layer_cfg,
-        }
+        lcfg = build_layer_config(discovered, args.preset)
+        stats = summarize_layer_config(lcfg)
         raw_kw: dict[str, Any] = {
             "bits": 4,
             "group_size": 128,
@@ -826,36 +685,33 @@ def _run_quantization(args: argparse.Namespace) -> int:
             "low_gpu_mem_usage": args.low_gpu_mem_usage,
             "low_cpu_mem_usage": args.low_cpu_mem_usage,
             "scale_dtype": torch.float16,
-            "layer_config": effective_cfg,
             "trust_remote_code": bool(args.trust_remote_code),
+            "layer_config": {
+                **build_autoround_regex_rules(args.preset, is_moe=stats.is_moe),
+                **lcfg,
+            },
         }
-        if (blk := _collect_block_name_to_quantize(discovered)) is not None:
-            raw_kw["block_name_to_quantize"] = blk
+        for pfx in ("model.language_model.layers", "model.layers"):
+            if any(n.startswith(f"{pfx}.") for n in discovered):
+                raw_kw["block_name_to_quantize"] = pfx
+                break
         if args.device_map is not None:
             raw_kw["device_map"] = args.device_map
-        if offload_dir is not None:
-            raw_kw["offload_folder"] = str(offload_dir)
-        ar_kwargs = _filter_supported_kwargs(AutoRound.__init__, raw_kw)
+        if offload is not None:
+            raw_kw["offload_folder"] = str(offload)
+        params = inspect.signature(AutoRound.__init__).parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        ar_kw = dict(raw_kw) if has_varkw else {k: v for k, v in raw_kw.items() if k in params}
         try:
-            autoround = AutoRound(model_arg, tokenizer, **ar_kwargs)
+            ar = AutoRound(model_arg, tok, **ar_kw)
         except TypeError:
             if not isinstance(model_arg, str):
                 raise
-            fb_kw: dict[str, Any] = {
-                "torch_dtype": torch.bfloat16,
-                "low_cpu_mem_usage": True,
-                "device_map": args.device_map or ("auto" if offload_dir is not None else "cpu"),
-                "trust_remote_code": args.trust_remote_code,
-            }
-            if offload_dir is not None:
-                fb_kw["offload_folder"] = str(offload_dir)
-            autoround = AutoRound(
-                _load_transformers_model(quant_src, fb_kw), tokenizer, **ar_kwargs
-            )
+            ar = AutoRound(_load_model(qsrc, args, offload, fb=True), tok, **ar_kw)
 
-        autoround.quantize_and_save(output_dir=str(out_dir), format="auto_round:auto_gptq")
+        ar.quantize_and_save(output_dir=str(out_dir), format="auto_round:auto_gptq")
         export_dir = resolve_exported_checkpoint_dir(out_dir)
-        tokenizer.save_pretrained(str(export_dir))
+        tok.save_pretrained(str(export_dir))
         for fname in _PRESERVED_AUX_FILES:
             if (src_f := local_src / fname).is_file() and not (export_dir / fname).exists():
                 shutil.copy2(src_f, export_dir / fname)
@@ -865,136 +721,112 @@ def _run_quantization(args: argparse.Namespace) -> int:
         if stage_dir is not None and stage_dir.exists():
             shutil.rmtree(stage_dir, ignore_errors=True)
 
-    errors = validate_output_config(
-        json.loads((export_dir / "config.json").read_text(encoding="utf-8")), args.preset
-    )
-    if errors:
+    cfg = json.loads((export_dir / "config.json").read_text(encoding="utf-8"))
+    if errs := validate_output_config(cfg, args.preset):
         print(
             "ERROR: Post-quantization config validation failed:\n"
-            + "\n".join(f"  - {e}" for e in errors),
+            + "\n".join(f"  - {e}" for e in errs),
             file=sys.stderr,
         )
         return 1
-    (export_dir / "README.md").write_text(
-        render_model_card(source_repo, source_revision, args.preset, vars(args), stats),
-        encoding="utf-8",
-    )
+    card = render_model_card(src_repo, rev, args.preset, vars(args), stats)
+    (export_dir / "README.md").write_text(card, encoding="utf-8")
     if args.push_to_hub:
         api = HfApi(token=token)
         api.create_repo(repo_id=args.push_to_hub, exist_ok=True, private=args.private)
-        api.upload_folder(
-            folder_path=str(export_dir),
-            repo_id=args.push_to_hub,
-            commit_message=f"Add Intel AutoRound {args.preset} symmetric checkpoint",
-        )
+        msg = f"Add Intel AutoRound {args.preset} symmetric checkpoint"
+        api.upload_folder(folder_path=str(export_dir), repo_id=args.push_to_hub, commit_message=msg)
     return 0
 
 
-def _sample_dry_run_modules(model_spec: str) -> list[str]:
-    if Path(model_spec).is_dir() and (
-        extracted := extract_module_names_from_checkpoint(Path(model_spec))
-    ):
-        return extracted
-    return [
-        "model.language_model.embed_tokens.weight",
-        "lm_head.weight",
-        "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
-        "model.language_model.layers.0.mlp.gate.weight",
-        "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight",
-        "model.language_model.layers.0.mlp.experts.0.gate_proj.weight",
-        "model.language_model.layers.0.mlp.experts.0.up_proj.weight",
-        "model.language_model.layers.0.mlp.experts.0.down_proj.weight",
-        "model.language_model.layers.3.self_attn.q_proj.weight",
-        "model.visual.blocks.0.attn.qkv.weight",
-        "mtp.layers.0.self_attn.q_proj.weight",
-    ]
-
-
 def build_arg_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(
-        description="Intel AutoRound symmetric quantization recipe for XeDeek"
-    )
-    ap.add_argument("--model", required=True, help="HF repo ID or local checkpoint directory")
-    ap.add_argument("--preset", choices=VALID_PRESETS, default="w4a16")
-    ap.add_argument("--output-dir", required=True)
-    ap.add_argument("--push-to-hub", default=None)
-    ap.add_argument("--private", action="store_true")
-    ap.add_argument("--revision", default="main")
-    ap.add_argument("--source-repo", default=None)
-    ap.add_argument("--license", default="apache-2.0")
-    ap.add_argument("--trust-remote-code", action=argparse.BooleanOptionalAction, default=False)
-    ap.add_argument("--iters", type=int, default=200)
-    ap.add_argument("--nsamples", type=int, default=128)
-    ap.add_argument("--seqlen", type=int, default=2048)
-    ap.add_argument("--batch-size", type=int, default=1)
-    ap.add_argument("--gradient-accumulate-steps", type=int, default=1)
-    ap.add_argument("--auto-patch-autoround", action=argparse.BooleanOptionalAction, default=False)
-    ap.add_argument("--low-gpu-mem-usage", action=argparse.BooleanOptionalAction, default=True)
-    ap.add_argument("--low-cpu-mem-usage", action=argparse.BooleanOptionalAction, default=True)
-    ap.add_argument("--disk-stream", action=argparse.BooleanOptionalAction, default=True)
-    ap.add_argument("--offload-dir", default=None)
-    ap.add_argument("--device-map", default=None)
-    ap.add_argument(
-        "--skip-unquantized-shards", action=argparse.BooleanOptionalAction, default=False
-    )
-    ap.add_argument("--skip-shard-families", default=",".join(DEFAULT_SKIP_SHARD_FAMILIES))
-    ap.add_argument("--dry-run", action="store_true")
+    ap = argparse.ArgumentParser(description="Intel AutoRound symmetric quantization recipe")
+    add = ap.add_argument
+    add("--model", required=True, help="HF repo ID or local checkpoint directory")
+    add("--preset", choices=VALID_PRESETS, default="w4a16")
+    add("--output-dir", required=True)
+    add("--push-to-hub", default=None)
+    add("--revision", default="main")
+    add("--source-repo", default=None)
+    add("--license", default="apache-2.0")
+    add("--offload-dir", default=None)
+    add("--device-map", default=None)
+    add("--iters", type=int, default=200)
+    add("--nsamples", type=int, default=128)
+    add("--seqlen", type=int, default=2048)
+    add("--batch-size", type=int, default=1)
+    add("--gradient-accumulate-steps", type=int, default=1)
+    bool_act = argparse.BooleanOptionalAction
+    add("--trust-remote-code", action=bool_act, default=False)
+    add("--auto-patch-autoround", action=bool_act, default=False)
+    add("--low-gpu-mem-usage", action=bool_act, default=True)
+    add("--low-cpu-mem-usage", action=bool_act, default=True)
+    add("--disk-stream", action=bool_act, default=True)
+    add("--skip-unquantized-shards", action=bool_act, default=False)
+    add("--private", action="store_true")
+    add("--skip-shard-families", default=",".join(DEFAULT_SKIP_SHARD_FAMILIES))
+    add("--dry-run", action="store_true")
     return ap
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = build_arg_parser()
     args = ap.parse_args(argv)
-    if any(
-        v <= 0
-        for v in (
-            args.iters,
-            args.nsamples,
-            args.seqlen,
-            args.batch_size,
-            args.gradient_accumulate_steps,
-        )
-    ):
+    pos = (args.iters, args.nsamples, args.seqlen, args.batch_size, args.gradient_accumulate_steps)
+    if any(v <= 0 for v in pos):
         ap.error(
             "--iters, --nsamples, --seqlen, --batch-size, and --gradient-accumulate-steps must be > 0"
         )
     try:
-        families = parse_skip_shard_families(args.skip_shard_families)
+        fams = parse_skip_shard_families(args.skip_shard_families)
     except ValueError as exc:
         ap.error(str(exc))
 
     if args.dry_run:
-        hf_transfer_on = configure_hf_transfer()
-        stats = summarize_layer_config(
-            build_layer_config(_sample_dry_run_modules(args.model), args.preset)
+        hf_on = configure_hf_transfer()
+        mods = (
+            extract_module_names_from_checkpoint(Path(args.model))
+            if Path(args.model).is_dir()
+            else []
         )
+        if not mods:
+            mods = [
+                "model.language_model.embed_tokens.weight",
+                "lm_head.weight",
+                "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+                "model.language_model.layers.0.mlp.gate.weight",
+                "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight",
+                "model.language_model.layers.0.mlp.experts.0.gate_proj.weight",
+                "model.language_model.layers.0.mlp.experts.0.up_proj.weight",
+                "model.language_model.layers.0.mlp.experts.0.down_proj.weight",
+                "model.language_model.layers.3.self_attn.q_proj.weight",
+                "model.visual.blocks.0.attn.qkv.weight",
+                "mtp.layers.0.self_attn.q_proj.weight",
+            ]
+        stats = summarize_layer_config(build_layer_config(mods, args.preset))
         card = render_model_card(
             args.source_repo or args.model, args.revision, args.preset, vars(args), stats
         )
-        print(
-            json.dumps(
-                {
-                    "dry_run": True,
-                    "model": args.model,
-                    "preset": args.preset,
-                    "output_dir": str(Path(args.output_dir)),
-                    "offload_dir": str(Path(args.offload_dir)) if args.offload_dir else None,
-                    "push_to_hub": args.push_to_hub,
-                    "hf_token_set": bool(os.environ.get("HF_TOKEN")),
-                    "hf_transfer_enabled": hf_transfer_on,
-                    "low_memory": {
-                        "disk_stream": args.disk_stream,
-                        "low_cpu_mem_usage": args.low_cpu_mem_usage,
-                        "low_gpu_mem_usage": args.low_gpu_mem_usage,
-                        "skip_unquantized_shards": args.skip_unquantized_shards,
-                        "skip_shard_families": list(families),
-                    },
-                    "stats": vars(stats),
-                    "model_card_bytes": len(card.encode("utf-8")),
-                },
-                indent=2,
-            )
-        )
+        out = {
+            "dry_run": True,
+            "model": args.model,
+            "preset": args.preset,
+            "output_dir": str(Path(args.output_dir)),
+            "offload_dir": str(Path(args.offload_dir)) if args.offload_dir else None,
+            "push_to_hub": args.push_to_hub,
+            "hf_token_set": bool(os.environ.get("HF_TOKEN")),
+            "hf_transfer_enabled": hf_on,
+            "low_memory": {
+                "disk_stream": args.disk_stream,
+                "low_cpu_mem_usage": args.low_cpu_mem_usage,
+                "low_gpu_mem_usage": args.low_gpu_mem_usage,
+                "skip_unquantized_shards": args.skip_unquantized_shards,
+                "skip_shard_families": list(fams),
+            },
+            "stats": vars(stats),
+            "model_card_bytes": len(card.encode("utf-8")),
+        }
+        print(json.dumps(out, indent=2))
         return 0
     return _run_quantization(args)
 

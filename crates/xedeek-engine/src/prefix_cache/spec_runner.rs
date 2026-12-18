@@ -5,16 +5,20 @@
 use std::time::Instant;
 
 use xedeek_runtime::api::PromptCachePlan;
-use xedeek_runtime::sampler::{SamplingParams, TokenSampler};
+use xedeek_runtime::sampler::SamplingParams;
 
 use super::{build_checkpoints, CacheLookupOutcome, PrefixCacheManager};
 use crate::flash_next::model_types::LoadedModel;
 use crate::flash_next::prefill::prefill_tokens;
 use crate::flash_next::prep::budget::MAX_VERIFY_M;
 use crate::flash_next::spec_decode::{
-    push_spec_tok, sample_tail_from_vws, SpeculativeBackend, SpeculativeDecoder, SpeculativeStats,
+    sample_tail_from_vws, SpeculativeBackend, SpeculativeDecoder, SpeculativeStats,
 };
 use crate::flash_next::verify::{prefill_prompt_with_aux, prefill_prompt_with_mtp};
+use crate::spec_driver::{
+    initial_recent, is_eos_tok, ms_since, new_sampler_from_params, prefill_tail_len,
+    sample_or_argmax, SpecIndexes,
+};
 use crate::EngineError;
 
 /// Output telemetry returned by [`run_speculative_with_cache`].
@@ -143,10 +147,7 @@ where
         cache.best_recent_lcp(prompt_ids)
     };
     let outcome = if is_multimodal {
-        match &mut spec.backend {
-            SpeculativeBackend::DFlash2(dflash2) => dflash2.reset_context(),
-            SpeculativeBackend::Qwen4Mtp(mtp) => mtp.reset_context(0),
-        }
+        spec.reset_draft_context(0);
         CacheLookupOutcome::default()
     } else {
         match &mut spec.backend {
@@ -173,16 +174,9 @@ where
     };
     let restored_len = outcome.cached_tokens;
 
-    spec.adaptive_ctrl.reset_for_request();
-    spec.lookup.reset();
-    spec.chain_lookup.reset();
-    let mut sampler = (!pure_greedy).then(|| TokenSampler::new(sampling.clone()));
-    let mut recent_tokens = Vec::new();
-    if !pure_greedy && sampling.penalty_window > 0 {
-        let start = prompt_ids.len().saturating_sub(sampling.penalty_window);
-        recent_tokens.reserve((prompt_ids.len() - start) + max_new_tokens);
-        recent_tokens.extend_from_slice(&prompt_ids[start..]);
-    }
+    spec.reset_round_state();
+    let mut sampler = new_sampler_from_params(sampling);
+    let mut recent_tokens = initial_recent(prompt_ids, sampling, max_new_tokens);
 
     let tp0 = Instant::now();
     if max_new_tokens == 1 {
@@ -203,11 +197,8 @@ where
             )?;
             let (argmax_tok, logits_opt) =
                 prefill_tokens(model, &prompt_ids[off..], off, true, !pure_greedy)?;
-            stats.prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0;
-            let tok = match (sampler.as_mut(), logits_opt) {
-                (Some(smp), Some(mut logits)) => smp.sample(&mut logits, &recent_tokens),
-                _ => argmax_tok,
-            };
+            stats.prefill_ms = ms_since(tp0);
+            let tok = sample_or_argmax(sampler.as_mut(), argmax_tok, logits_opt, &recent_tokens);
             if !is_multimodal {
                 let _ =
                     cache.save_checkpoint(model, prompt_ids, Some(argmax_tok), None, allow_nvme);
@@ -245,8 +236,7 @@ where
             cache_plan,
             allow_nvme,
         )?;
-        let suffix_len = prompt_ids.len() - off;
-        let tail_len = if suffix_len > 128 { 64 } else { suffix_len };
+        let tail_len = prefill_tail_len(prompt_ids.len() - off);
         let (argmax_tok, aux_tail) = match &mut spec.backend {
             SpeculativeBackend::DFlash2(dflash2) => {
                 let argmax = prefill_prompt_with_aux(
@@ -277,7 +267,7 @@ where
             Some(smp) => sample_tail_from_vws(&spec.vws, tail_len, smp, &mut recent_tokens)?,
             None => argmax_tok,
         };
-        stats.prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0;
+        stats.prefill_ms = ms_since(tp0);
         (tok, Some((argmax_tok, aux_tail)))
     };
     model.step_tracker.account_prefill_untracked(
@@ -287,28 +277,14 @@ where
     );
 
     let mut generated = Vec::with_capacity(max_new_tokens);
-    let use_chain = spec.cfg.use_prompt_lookup && spec.cfg.lookup_chain > 0;
-    for &t in prompt_ids {
-        if spec.cfg.use_prompt_lookup {
-            spec.lookup.push(t);
-        }
-        if use_chain {
-            spec.chain_lookup.push(t);
-        }
-    }
-    push_spec_tok(
+    SpecIndexes::new(&mut spec.lookup, &mut spec.chain_lookup, &spec.cfg).begin(
+        prompt_ids,
         &mut generated,
-        &mut spec.lookup,
-        &mut spec.chain_lookup,
-        spec.cfg.use_prompt_lookup,
-        use_chain,
-        &mut recent_tokens,
-        false,
         cur_tok,
     );
     let batch_ok = on_batch(&[cur_tok]);
     model.step_tracker.mark_first_token();
-    if !batch_ok || (eos_id >= 0 && cur_tok == eos_id) {
+    if !batch_ok || is_eos_tok(eos_id, cur_tok) {
         if !is_multimodal {
             if let Some((argmax_tok, aux_tail)) = tail_save {
                 let _ = cache.save_checkpoint(

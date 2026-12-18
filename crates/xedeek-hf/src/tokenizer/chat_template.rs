@@ -112,10 +112,6 @@ impl PromptSink<'_, '_> {
         self.buf().push_str(s);
     }
 
-    fn push(&mut self, ch: char) {
-        self.buf().push(ch);
-    }
-
     fn flush(&mut self) -> Result<(), TokenizerError> {
         if let Self::Encoded {
             tok, out, pending, ..
@@ -205,17 +201,17 @@ impl PromptSink<'_, '_> {
     }
 }
 
-fn append_message_body(
+fn append_role_turn(
     out: &mut String,
     msg: &ChatMessage,
+    role: &str,
     idx: usize,
     last_query_idx: usize,
     spec: &ChatTemplateSpec,
 ) {
-    let role = eff_role(&msg.role);
-    out.push_str("<|im_start|>");
+    out.push_str(spec.role_open);
     out.push_str(role);
-    out.push('\n');
+    out.push_str(spec.role_close);
     if role == "assistant" && !spec.history_think_open.is_empty() {
         let reasoning = trim_rn(&msg.reasoning_content);
         let should_wrap = spec.always_wrap_assistant_think
@@ -234,7 +230,7 @@ fn append_message_body(
     } else {
         out.push_str(&msg.content);
     }
-    out.push_str("<|im_end|>");
+    out.push_str(spec.turn_end);
 }
 
 fn append_inkling_effort(out: &mut String, enable_thinking: bool) {
@@ -438,6 +434,74 @@ fn append_glm4_message(
     }
 }
 
+fn render_standard_template(
+    sink: &mut PromptSink<'_, '_>,
+    messages: &[ChatMessage],
+    style: ChatTemplateStyle,
+    spec: &ChatTemplateSpec,
+    enable_thinking: bool,
+) -> Result<(), TokenizerError> {
+    let last_query_idx = find_last_query_idx(messages, spec);
+    let has_role_delims = !spec.role_open.is_empty();
+    let has_think_history = !spec.history_think_open.is_empty();
+    sink.push_str(spec.bos);
+    let mut prev_role: Option<&str> = None;
+    for (i, m) in messages.iter().enumerate() {
+        let role = eff_role(&m.role);
+        let allow_splice = has_role_delims
+            && role == "assistant"
+            && (!spec.reasoning_only_after_last_user_query
+                || trim_ws(&m.reasoning_content).is_empty()
+                || (last_query_idx < usize::MAX && i > last_query_idx));
+        let spliced = allow_splice
+            && sink.try_splice(
+                messages,
+                i,
+                has_think_history,
+                spec.turn_end,
+                |p, entry, norm_r| {
+                    p.push_str(spec.gen_open);
+                    if has_think_history {
+                        p.push_str(spec.splice_prefix(
+                            entry.had_open_think_prefix,
+                            enable_thinking,
+                            !norm_r.is_empty(),
+                        ));
+                    }
+                },
+            )?;
+        if !spliced {
+            let b = sink.buf();
+            if has_role_delims {
+                append_role_turn(b, m, role, i, last_query_idx, spec);
+            } else if style == ChatTemplateStyle::Glm4 {
+                append_glm4_message(b, m, prev_role, i, last_query_idx);
+            } else {
+                match role {
+                    "system" => b.push_str(&m.content),
+                    "assistant" => {
+                        b.push_str("<｜Assistant｜>");
+                        b.push_str(&m.content);
+                        b.push_str("<｜end▁of▁sentence｜>");
+                    }
+                    _ => {
+                        b.push_str("<｜User｜>");
+                        b.push_str(&m.content);
+                    }
+                }
+            }
+            sink.breakpoint(m.cache_breakpoint)?;
+        }
+        if !spec.turn_sep.is_empty() {
+            sink.push_str(spec.turn_sep);
+        }
+        prev_role = Some(role);
+    }
+    sink.push_str(spec.gen_open);
+    sink.push_str(spec.generation_prefix(enable_thinking));
+    Ok(())
+}
+
 fn render_chat_messages(
     sink: &mut PromptSink<'_, '_>,
     messages: &[ChatMessage],
@@ -471,26 +535,6 @@ fn render_chat_messages(
             if !effort_emitted {
                 append_inkling_effort(sink.buf(), enable_thinking);
             }
-        }
-        ChatTemplateStyle::Llama3 => {
-            sink.push_str("<|begin_of_text|>");
-            for (i, m) in messages.iter().enumerate() {
-                let role = eff_role(&m.role);
-                if role != "assistant"
-                    || !sink.try_splice(messages, i, false, "<|eot_id|>", |p, _, _| {
-                        p.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
-                    })?
-                {
-                    let b = sink.buf();
-                    b.push_str("<|start_header_id|>");
-                    b.push_str(role);
-                    b.push_str("<|end_header_id|>\n\n");
-                    b.push_str(&m.content);
-                    b.push_str("<|eot_id|>");
-                    sink.breakpoint(m.cache_breakpoint)?;
-                }
-            }
-            sink.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
         }
         ChatTemplateStyle::Mistral => {
             sink.push_str("<s>");
@@ -544,67 +588,14 @@ fn render_chat_messages(
             }
             sink.push_str("<|start|>assistant");
         }
-        ChatTemplateStyle::Glm4 => {
-            let last_query_idx = find_last_query_idx(messages, spec);
-            sink.push_str("[gMASK]<sop>");
-            let mut prev_role: Option<&str> = None;
-            for (i, m) in messages.iter().enumerate() {
-                append_glm4_message(sink.buf(), m, prev_role, i, last_query_idx);
-                prev_role = Some(eff_role(&m.role));
-                sink.breakpoint(m.cache_breakpoint)?;
-            }
-            sink.push_str("<|assistant|>");
-            sink.push_str(spec.generation_prefix(enable_thinking));
-        }
-        ChatTemplateStyle::DeepSeekV3 => {
-            sink.push_str("<｜begin▁of▁sentence｜>");
-            for m in messages {
-                let b = sink.buf();
-                match eff_role(&m.role) {
-                    "system" => b.push_str(&m.content),
-                    "assistant" => {
-                        b.push_str("<｜Assistant｜>");
-                        b.push_str(&m.content);
-                        b.push_str("<｜end▁of▁sentence｜>");
-                    }
-                    _ => {
-                        b.push_str("<｜User｜>");
-                        b.push_str(&m.content);
-                    }
-                }
-                sink.breakpoint(m.cache_breakpoint)?;
-            }
-            sink.push_str("<｜Assistant｜>");
-            sink.push_str(spec.generation_prefix(enable_thinking));
-        }
-        ChatTemplateStyle::Qwen3
+        ChatTemplateStyle::Llama3
+        | ChatTemplateStyle::Glm4
+        | ChatTemplateStyle::DeepSeekV3
+        | ChatTemplateStyle::Qwen3
         | ChatTemplateStyle::Qwen3Instruct
         | ChatTemplateStyle::Qwen38
         | ChatTemplateStyle::Qwen4 => {
-            let last_query_idx = find_last_query_idx(messages, spec);
-            for (i, m) in messages.iter().enumerate() {
-                let role = eff_role(&m.role);
-                let allow = role == "assistant"
-                    && (!spec.reasoning_only_after_last_user_query
-                        || trim_ws(&m.reasoning_content).is_empty()
-                        || (last_query_idx < usize::MAX && i > last_query_idx));
-                if !allow
-                    || !sink.try_splice(messages, i, true, "<|im_end|>", |p, spliced, norm_r| {
-                        p.push_str("<|im_start|>assistant\n");
-                        p.push_str(spec.splice_prefix(
-                            spliced.had_open_think_prefix,
-                            enable_thinking,
-                            !norm_r.is_empty(),
-                        ));
-                    })?
-                {
-                    append_message_body(sink.buf(), m, i, last_query_idx, spec);
-                    sink.breakpoint(m.cache_breakpoint)?;
-                }
-                sink.push('\n');
-            }
-            sink.push_str("<|im_start|>assistant\n");
-            sink.push_str(spec.generation_prefix(enable_thinking));
+            render_standard_template(sink, messages, style, spec, enable_thinking)?;
         }
     }
     sink.flush()

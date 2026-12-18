@@ -11,24 +11,32 @@ description = "Safe Rust Ollama-like daemon CLI and OpenAI server entrypoint (xe
 name = "xedeek"
 path = "src/main.rs"
 
+[features]
+default = ["tui", "hub"]
+tui = ["dep:crossterm", "dep:futures-util", "dep:ratatui", "dep:unicode-width"]
+hub = ["xedeek-hf/hub"]
+
 [dependencies]
 anyhow = "1"
 async-trait.workspace = true
 bytes.workspace = true
-clap = { version = "4", features = ["derive"] }
-crossterm.workspace = true
-futures-util.workspace = true
+clap = { version = "4", default-features = false, features = [
+  "std",
+  "derive",
+  "help",
+  "usage",
+  "error-context",
+] }
+crossterm = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-pulldown-cmark.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
-ratatui.workspace = true
-sd-notify = "0.4"
+ratatui = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = [
   "rt-multi-thread",
   "macros",
@@ -41,12 +49,16 @@ tokio = { workspace = true, features = [
 ] }
 tokio-util.workspace = true
 tracing.workspace = true
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-unicode-width.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+  "fmt",
+  "env-filter",
+  "std",
+] }
+unicode-width = { workspace = true, optional = true }
 xedeek-core.workspace = true
 xedeek-cpu-moe.workspace = true
 xedeek-engine.workspace = true
-xedeek-hf = { workspace = true, features = ["hub", "tokenizer"] }
+xedeek-hf = { workspace = true, features = ["tokenizer"] }
 xedeek-l0.workspace = true
 xedeek-runtime.workspace = true
 xedeek-server.workspace = true
@@ -54,7 +66,13 @@ xedeek-server.workspace = true
 [dev-dependencies]
 hyper = { workspace = true, features = ["server"] }
 schemars.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "test-util"] }
+xedeek-core = { workspace = true, features = ["schema"] }
+
+[[test]]
+name = "pull_integration"
+required-features = ["hub"]
 
 [lints]
 workspace = true

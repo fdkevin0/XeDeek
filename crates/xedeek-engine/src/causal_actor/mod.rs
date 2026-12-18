@@ -3,29 +3,25 @@
 
 pub mod causal_engine;
 pub(crate) mod slot_pool;
-pub(crate) mod spec_helpers;
 
 use std::time::Instant;
 
-use crate::policy::{
-    dflash2_survival_cutoff, AdaptiveKController, ChainLookupIndex, DraftDistribution,
-    PromptLookupIndex,
-};
+use crate::policy::{AdaptiveKConfig, AdaptiveKController, ChainLookupIndex, PromptLookupIndex};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use xedeek_runtime::api::{GenMetrics, GenerateRequest, TokenBatch};
-use xedeek_runtime::sampler::{DraftDist, TokenSampler};
+use xedeek_runtime::sampler::DraftDist;
 
 use crate::causal_target::{fill_custom_spec, send_stream_event, CausalTarget, CustomSpecOutput};
 use crate::causal_target::{SpecDecodeConfig, SpeculativeStats, MAX_VERIFY_M};
 use crate::dflash2::DFlash2Runner;
 use crate::lm_head::LM_VERIFY_TOPK;
+use crate::spec_driver::{
+    clamp_spec_max_k, finish_dflash2_draft, initial_recent, new_sampler, verify_round, RoundPolicy,
+    RoundReport, SpecIndexes,
+};
 use crate::EngineError;
 use slot_pool::SpecContinuation;
-use spec_helpers::{
-    clamp_spec_max_k, finish_draft_and_chain, make_adaptive_k_config, push_spec_tok,
-    verify_draft_round,
-};
 
 pub use causal_engine::ManagedCausalEngine;
 
@@ -40,7 +36,7 @@ pub(crate) struct DFlashSpecState {
 
 impl DFlashSpecState {
     pub(crate) fn new(dflash2: DFlash2Runner, cfg: SpecDecodeConfig) -> Self {
-        let ak = make_adaptive_k_config(cfg.adaptive_k, cfg.draft_k, dflash2.block_size());
+        let ak = AdaptiveKConfig::for_draft_k(cfg.adaptive_k, cfg.draft_k, dflash2.block_size());
         let aux_layers = dflash2.aux_layer_ids();
         Self {
             dflash2,
@@ -166,13 +162,9 @@ pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
     let _ = target.save_prefix_checkpoint(prompt_ids);
     metrics.prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0;
 
-    let mut sampler = (!greedy).then(|| TokenSampler::new(req.sampling.clone()));
-    let (mut recent, mut draft_recent) = (Vec::new(), Vec::new());
-    if !greedy && req.sampling.penalty_window > 0 {
-        recent.extend_from_slice(
-            &prompt_ids[prompt_ids.len().saturating_sub(req.sampling.penalty_window)..],
-        );
-    }
+    let mut sampler = new_sampler(req);
+    let mut recent = initial_recent(prompt_ids, &req.sampling, 0);
+    let mut draft_recent = Vec::new();
     if let Some(smp) = sampler.as_mut() {
         let row = last_take.saturating_sub(1) * LM_VERIFY_TOPK;
         cur_tok = smp.sample_from_topk(
@@ -183,26 +175,9 @@ pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
         recent.push(cur_tok);
     }
 
-    let use_chain = spec.cfg.use_prompt_lookup && spec.cfg.lookup_chain > 0;
-    for &t in prompt_ids {
-        if spec.cfg.use_prompt_lookup {
-            spec.lookup.push(t);
-        }
-        if use_chain {
-            spec.chain.push(t);
-        }
-    }
+    let mut idx = SpecIndexes::new(&mut spec.lookup, &mut spec.chain, &spec.cfg);
     let mut generated = Vec::with_capacity(max_gen);
-    push_spec_tok(
-        &mut generated,
-        &mut spec.lookup,
-        &mut spec.chain,
-        spec.cfg.use_prompt_lookup,
-        use_chain,
-        &mut recent,
-        false,
-        cur_tok,
-    );
+    idx.begin(prompt_ids, &mut generated, cur_tok);
     if !send_stream_event(tx, TokenBatch::from_tokens(vec![cur_tok]), cancel)
         || req.is_eos_token(cur_tok)
     {
@@ -211,14 +186,13 @@ pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
         return Ok(None);
     }
 
-    let (mut cur_pos, mut cooldown, mut cutoff) = (prompt_ids.len(), 0usize, spec.cfg.draft_conf);
+    let (mut cur_pos, mut policy) = (prompt_ids.len(), RoundPolicy::new(spec.cfg.draft_conf));
     let (target_max_ctx, draft_max_ctx, max_dk) = (
         target.max_ctx(),
         spec.dflash2.max_ctx(),
         spec.cfg.draft_k.min(spec.dflash2.block_size() - 1),
     );
     let (mut batch, mut probs, mut ddists) = ([0i32; 8], [0.0f32; 8], [DraftDist::default(); 8]);
-    let mut pdists: [DraftDistribution; 8] = core::array::from_fn(|_| DraftDistribution::default());
     let (mut stats, t_dec) = (SpeculativeStats::default(), Instant::now());
 
     while generated.len() < max_gen {
@@ -230,16 +204,7 @@ pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
         );
         if max_k < 1 {
             let (next_tok, _) = target.decode_one(cur_tok, cur_pos, false)?;
-            push_spec_tok(
-                &mut generated,
-                &mut spec.lookup,
-                &mut spec.chain,
-                spec.cfg.use_prompt_lookup,
-                use_chain,
-                &mut recent,
-                !greedy,
-                next_tok,
-            );
+            idx.emit(&mut generated, &mut recent, !greedy, next_tok);
             (cur_tok, cur_pos, stats.verify_rounds, stats.total_emitted) = (
                 next_tok,
                 cur_pos + 1,
@@ -256,18 +221,11 @@ pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
             continue;
         }
         let max_rem = (max_gen - generated.len()).min(max_k);
-        let (mut k, mut planned_k, mut used_lookup) = (0usize, 0usize, false);
-        if spec.cfg.use_prompt_lookup && cooldown == 0 {
-            let kl = spec.lookup.match_draft(max_dk, max_rem, &mut batch[1..]);
-            if kl >= 2 {
-                (k, batch[0], used_lookup) = (kl, cur_tok, true);
-                if !greedy {
-                    for (i, d) in ddists[..k].iter_mut().enumerate() {
-                        *d = DraftDist::point_mass(batch[i + 1]);
-                    }
-                }
-            }
+        let (mut k, mut planned_k) = (0usize, 0usize);
+        if policy.lookup_ready() {
+            k = idx.lookup_draft(max_dk, max_rem, cur_tok, &mut batch, &mut ddists, greedy);
         }
+        let used_lookup = k > 0;
         let td0 = Instant::now();
         if !used_lookup {
             planned_k = spec.adaptive.select_k(max_rem);
@@ -281,25 +239,22 @@ pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
                 cur_pos,
                 k,
                 &mut batch[1..],
-                (greedy && cutoff > 0.0).then_some(&mut probs[..k]),
+                (greedy && policy.cutoff() > 0.0).then_some(&mut probs[..k]),
                 greedy,
             )?;
-            k = finish_draft_and_chain(
+            k = finish_dflash2_draft(
                 &mut spec.dflash2,
-                &mut spec.chain,
+                &mut idx,
                 sampler.as_mut(),
                 cur_tok,
                 k,
                 max_rem,
-                spec.cfg.lookup_chain,
-                use_chain,
-                cutoff,
+                policy.cutoff(),
                 req.sampling.penalty_window,
                 &recent,
                 &mut draft_recent,
                 &probs,
                 &mut batch,
-                &mut pdists,
                 &mut ddists,
             );
         }
@@ -316,24 +271,21 @@ pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
             &mut vids,
         )?;
         let (gen_before, pos_before) = (generated.len(), cur_pos);
-        let (accepted, all_acc, hit_eos, next_cur_tok) = verify_draft_round(
+        let v = verify_round(
+            &mut idx,
             k,
             &batch,
             &vvals,
             &vids,
             &ddists,
             sampler.as_mut(),
-            &mut spec.lookup,
-            &mut spec.chain,
-            spec.cfg.use_prompt_lookup,
-            use_chain,
             &mut recent,
             &mut generated,
             max_gen,
             req.eos_id,
             cur_tok,
         );
-        cur_tok = next_cur_tok;
+        cur_tok = v.cur_tok;
         let emitted = generated.len() - gen_before;
         cur_pos += emitted;
         if emitted > 0 {
@@ -342,28 +294,20 @@ pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
         }
         let round_verify_ms = tv0.elapsed().as_secs_f64() * 1000.0;
         stats.verify_ms += round_verify_ms;
-        if used_lookup {
-            stats.lookup_rounds += 1;
-            stats.lookup_accepted += accepted;
-            if accepted == 0 {
-                cooldown = 2;
-            }
-            spec.adaptive.observe_lookup_round(accepted);
-        } else {
-            cooldown = cooldown.saturating_sub(1);
-            spec.adaptive.observe_neural_round_budgeted(
-                planned_k as i32,
-                k as i32,
-                accepted as i32,
-                round_draft_ms,
-                round_verify_ms,
-                all_acc,
-            );
-            cutoff = dflash2_survival_cutoff(&spec.adaptive, planned_k, spec.cfg.draft_conf);
-        }
+        policy.observe(
+            &mut spec.adaptive,
+            &mut stats,
+            &RoundReport {
+                used_lookup,
+                planned_k,
+                k,
+                accepted: v.accepted,
+                all_accepted: v.all_accepted,
+                draft_ms: round_draft_ms,
+                verify_ms: round_verify_ms,
+            },
+        );
         stats.verify_rounds += 1;
-        stats.total_draft_proposed += k;
-        stats.total_draft_accepted += accepted;
         stats.total_emitted += emitted;
         if emitted > 0
             && !send_stream_event(
@@ -375,7 +319,7 @@ pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
             stats.cancelled = true;
             break;
         }
-        if hit_eos {
+        if v.hit_eos {
             break;
         }
         if generated.len() < max_gen && should_yield() {

@@ -8,3 +8,4 @@ mod dhc_gdn_gqa;
 mod harness;
 mod moe_hc_router;
 mod nvfp4_swa_mla;
+mod refs;

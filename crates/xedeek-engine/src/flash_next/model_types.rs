@@ -16,7 +16,7 @@ use xedeek_l0::{
 use crate::causal_target::{DenseNvfp4SeqBuf, ExpertQuant};
 pub use crate::flash_next::model_config_types::{
     ColdExpertBackingOverride, DevSlice, DynamicHcDeviceWeights, FlashNextLoadOptions,
-    LinearWeight, PleRamQuant, WeightQuant, MAX_FLASH_NEXT_BATCH_SIZE, ZERO_ALLOC,
+    LinearWeight, PleRamQuant, WeightQuant, MAX_FLASH_NEXT_BATCH_SIZE,
 };
 use crate::flash_next::moe_packs::{LblHostWorkspace, PrefillMoeScratch};
 use crate::flash_next::prep::hot_order::save_persisted_hot_order;
@@ -28,8 +28,18 @@ use crate::flash_next::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
 use crate::kv::paged::MultiSlotPagePool;
 use crate::EngineError;
 
+/// Per-tensor FP32 global scale defaulting to `1.0`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GlobalScale(pub(crate) f32);
+
+impl Default for GlobalScale {
+    fn default() -> Self {
+        Self(1.0)
+    }
+}
+
 /// Device weight and recurrent state slices for one transformer layer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LayerDeviceWeights {
     pub(crate) is_gdn: bool,
     pub(crate) gdn_idx: i32,
@@ -47,11 +57,11 @@ pub struct LayerDeviceWeights {
     pub(crate) gdn_qkv_quant: WeightQuant,
     pub(crate) gdn_qkv_w: DevSlice,
     pub(crate) gdn_qkv_s: DevSlice,
-    pub(crate) gdn_qkv_gs: f32,
+    pub(crate) gdn_qkv_gs: GlobalScale,
     pub(crate) gdn_z_quant: WeightQuant,
     pub(crate) gdn_z_w: DevSlice,
     pub(crate) gdn_z_s: DevSlice,
-    pub(crate) gdn_z_gs: f32,
+    pub(crate) gdn_z_gs: GlobalScale,
     pub(crate) gdn_a_w: DevSlice,
     pub(crate) gdn_b_w: DevSlice,
     pub(crate) gdn_conv_w: DevSlice,
@@ -64,20 +74,20 @@ pub struct LayerDeviceWeights {
     pub(crate) qkv_quant: WeightQuant,
     pub(crate) qkv_w: DevSlice,
     pub(crate) qkv_s: DevSlice,
-    pub(crate) qkv_gs: [f32; 3],
+    pub(crate) qkv_gs: [GlobalScale; 3],
     pub(crate) qsa_gate_concat: bool,
     pub(crate) qsa_idx_concat: bool,
     pub(crate) gate_quant: WeightQuant,
     pub(crate) gate_w: DevSlice,
     pub(crate) gate_s: DevSlice,
-    pub(crate) gate_gs: f32,
+    pub(crate) gate_gs: GlobalScale,
     pub(crate) q_norm: DevSlice,
     pub(crate) k_norm: DevSlice,
     pub(crate) o_proj: LinearWeight,
     pub(crate) idx_qk_quant: WeightQuant,
     pub(crate) idx_qk_w: DevSlice,
     pub(crate) idx_qk_s: DevSlice,
-    pub(crate) idx_qk_gs: f32,
+    pub(crate) idx_qk_gs: GlobalScale,
     pub(crate) idx_q_norm: DevSlice,
     pub(crate) idx_k_norm: DevSlice,
     pub(crate) idx_wt: DevSlice,
@@ -96,78 +106,6 @@ pub struct LayerDeviceWeights {
     pub(crate) hot_dn_qw: DevSlice,
     pub(crate) hot_dn_sc: DevSlice,
     pub(crate) hot_dn_gs: DevSlice,
-}
-
-impl Default for LayerDeviceWeights {
-    fn default() -> Self {
-        Self {
-            is_gdn: false,
-            gdn_idx: 0,
-            qsa_idx: 0,
-            attn_norm: DevSlice::default(),
-            mlp_norm: DevSlice::default(),
-            attn_hc_pre: DevSlice::default(),
-            attn_hc_post: DevSlice::default(),
-            attn_hc_res: DevSlice::default(),
-            mlp_hc_pre: DevSlice::default(),
-            mlp_hc_post: DevSlice::default(),
-            mlp_hc_res: DevSlice::default(),
-            attn_dhc: DynamicHcDeviceWeights::default(),
-            mlp_dhc: DynamicHcDeviceWeights::default(),
-            gdn_qkv_quant: WeightQuant::W4A16G128,
-            gdn_qkv_w: DevSlice::default(),
-            gdn_qkv_s: DevSlice::default(),
-            gdn_qkv_gs: 1.0,
-            gdn_z_quant: WeightQuant::W4A16G128,
-            gdn_z_w: DevSlice::default(),
-            gdn_z_s: DevSlice::default(),
-            gdn_z_gs: 1.0,
-            gdn_a_w: DevSlice::default(),
-            gdn_b_w: DevSlice::default(),
-            gdn_conv_w: DevSlice::default(),
-            gdn_a_log: DevSlice::default(),
-            gdn_dt_bias: DevSlice::default(),
-            gdn_norm_w: DevSlice::default(),
-            gdn_out: LinearWeight::default(),
-            gdn_conv_state: DevSlice::default(),
-            gdn_rec_state: DevSlice::default(),
-            qkv_quant: WeightQuant::W4A16G128,
-            qkv_w: DevSlice::default(),
-            qkv_s: DevSlice::default(),
-            qkv_gs: [1.0; 3],
-            qsa_gate_concat: false,
-            qsa_idx_concat: false,
-            gate_quant: WeightQuant::W4A16G128,
-            gate_w: DevSlice::default(),
-            gate_s: DevSlice::default(),
-            gate_gs: 1.0,
-            q_norm: DevSlice::default(),
-            k_norm: DevSlice::default(),
-            o_proj: LinearWeight::default(),
-            idx_qk_quant: WeightQuant::W4A16G128,
-            idx_qk_w: DevSlice::default(),
-            idx_qk_s: DevSlice::default(),
-            idx_qk_gs: 1.0,
-            idx_q_norm: DevSlice::default(),
-            idx_k_norm: DevSlice::default(),
-            idx_wt: DevSlice::default(),
-            qsa_k_idx_cache: DevSlice::default(),
-            shared_gu_quant: WeightQuant::W4A16G128,
-            shared_gu_w: DevSlice::default(),
-            shared_gu_s: DevSlice::default(),
-            shared_gu_gs: DevSlice::default(),
-            shared_dn: LinearWeight::default(),
-            shared_gate_w: DevSlice::default(),
-            router_w: DevSlice::default(),
-            router_bias: DevSlice::default(),
-            hot_gu_qw: DevSlice::default(),
-            hot_gu_sc: DevSlice::default(),
-            hot_gu_gs: DevSlice::default(),
-            hot_dn_qw: DevSlice::default(),
-            hot_dn_sc: DevSlice::default(),
-            hot_dn_gs: DevSlice::default(),
-        }
-    }
 }
 
 enum ColdExpertStorage {
@@ -294,6 +232,7 @@ impl HostLayerColdExperts {
 
     /// Returns `true` when this layer's cold experts are backed by an unlinked `O_TMPFILE` mmap.
     #[must_use]
+    #[cfg(test)]
     pub fn is_tmpfile_mmap(&self) -> bool {
         matches!(self.storage, ColdExpertStorage::TmpFileMmap { .. })
     }
@@ -432,6 +371,18 @@ pub struct QsaLayerKvBuffers {
     pub(crate) v_pages: DeviceBuffer,
     pub(crate) k_scales: DeviceBuffer,
     pub(crate) v_scales: DeviceBuffer,
+}
+
+impl QsaLayerKvBuffers {
+    pub(crate) fn paged_bufs(&self, page_table: u64) -> xedeek_l0::PagedKvBufs {
+        xedeek_l0::PagedKvBufs {
+            k_pages: self.k_pages.device_addr(),
+            k_scales: self.k_scales.device_addr(),
+            v_pages: self.v_pages.device_addr(),
+            v_scales: self.v_scales.device_addr(),
+            page_table,
+        }
+    }
 }
 
 /// Optional host-pinned sparse KV mirror used when `max_ctx > qsa_vram_cap_tokens`.
@@ -707,13 +658,10 @@ pub struct WorkspaceSlices {
     pub(crate) qkv_planar: DevSlice,
 }
 
-/// Shared multi-slot VRAM KV page allocator + per-slot H2D sync cursor (allocated only when `max_batch_size > 1`).
+/// Shared multi-slot VRAM KV page allocator + per-slot pinned staging mirror (allocated only when `max_batch_size > 1`).
 pub struct FlashNextKvPool {
     pub(crate) pool: MultiSlotPagePool,
-    pub(crate) synced_pages: Vec<usize>,
     /// Per-slot pinned mirror of each slot's device KV page table (`h_pt_stage[slot][page * 4..]`).
-    /// Disjoint per-slot buffers and monotonic per-page offsets allow async in-order `compute()`
-    /// H2D copies without `list.synchronize()?` stalls (`reset_slot_state`/`reset_states` sync before reuse).
     pub(crate) h_pt_stage: Vec<PinnedHostBuffer>,
 }
 
@@ -726,42 +674,59 @@ impl FlashNextKvPool {
         max_slots: usize,
     ) -> Result<Self, EngineError> {
         let stage_bytes = (per_slot_max_pages * 4).max(64);
-        let mut h_pt_stage = Vec::with_capacity(max_slots);
-        for _ in 0..max_slots {
-            h_pt_stage.push(PinnedHostBuffer::alloc_aligned(ctx, stage_bytes)?);
-        }
+        let h_pt_stage = (0..max_slots)
+            .map(|_| PinnedHostBuffer::alloc_aligned(ctx, stage_bytes))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             pool: MultiSlotPagePool::new(total_pages, per_slot_max_pages, max_slots)?,
-            synced_pages: vec![0; max_slots],
             h_pt_stage,
         })
     }
-
-    /// Resets `slot` in the shared physical pool and clears its sync cursor.
-    pub(crate) fn reset_slot(&mut self, slot: usize) {
-        self.pool.reset_slot(slot);
-        if let Some(s) = self.synced_pages.get_mut(slot) {
-            *s = 0;
-        }
-    }
-
-    /// Truncates `slot` to `valid_tokens` and clamps its sync cursor.
-    pub(crate) fn truncate_to_tokens(&mut self, slot: usize, valid_tokens: usize) {
-        self.pool.truncate_to_tokens(slot, valid_tokens);
-        if let Some(s) = self.synced_pages.get_mut(slot) {
-            *s = (*s).min(self.pool.page_table(slot).len());
-        }
-    }
 }
 
-/// Lightweight device/host staging scratch for batched `M = B` (`B >= 2, k = 0`) decode.
-/// Allocated only when `max_batch_size > 1` (`~18 KiB` VRAM).
+/// Device/host staging scratch shared by batched `M = B` decode and `M = 2..8` verify.
 pub struct BatchDecodeScratch {
     pub(crate) d_batch_routed_pack: DeviceBuffer,
     pub(crate) h_batch_routed_pack: PinnedHostBuffer,
     pub(crate) d_dev_hot_batch_meta: DeviceBuffer,
     pub(crate) h_topk_vals: PinnedHostBuffer,
     pub(crate) h_topk_ids: PinnedHostBuffer,
+}
+
+impl BatchDecodeScratch {
+    pub(crate) fn alloc(ctx: &L0Context, topk_bytes: usize) -> Result<Self, EngineError> {
+        use crate::flash_next::moe_packs::{DEV_HOT_META_SIZE_BYTES, SIZEOF_BATCH_ROUTED_PACK};
+        Ok(Self {
+            d_batch_routed_pack: DeviceBuffer::alloc_aligned(ctx, SIZEOF_BATCH_ROUTED_PACK)?,
+            h_batch_routed_pack: PinnedHostBuffer::alloc_aligned(ctx, SIZEOF_BATCH_ROUTED_PACK)?,
+            d_dev_hot_batch_meta: DeviceBuffer::alloc_aligned(ctx, DEV_HOT_META_SIZE_BYTES)?,
+            h_topk_vals: PinnedHostBuffer::alloc_aligned(ctx, topk_bytes)?,
+            h_topk_ids: PinnedHostBuffer::alloc_aligned(ctx, topk_bytes)?,
+        })
+    }
+
+    pub(crate) fn moe_addrs(&self) -> (u64, u64) {
+        (
+            self.d_batch_routed_pack.device_addr(),
+            self.d_dev_hot_batch_meta.device_addr(),
+        )
+    }
+
+    pub(crate) fn copy_topk64_slices(
+        &self,
+        m: usize,
+        out_vals: Option<&mut [f32]>,
+        out_ids: Option<&mut [i32]>,
+    ) {
+        let n = m * crate::flash_next::moe_packs::GPU_VERIFY_TOPK;
+        let bytes = n * 4;
+        if let Some(dv) = out_vals {
+            dv[..n].copy_from_slice(bytemuck::cast_slice(&self.h_topk_vals.as_bytes()[..bytes]));
+        }
+        if let Some(di) = out_ids {
+            di[..n].copy_from_slice(bytemuck::cast_slice(&self.h_topk_ids.as_bytes()[..bytes]));
+        }
+    }
 }
 
 /// Layer-1 PLE N-gram backend state owned by [`LoadedModel`].
@@ -1043,9 +1008,9 @@ impl LoadedModel {
         Ok(())
     }
 
-    /// Releases any per-request multimodal state and temporary device M-RoPE buffers (`0 B` steady VRAM).
-    pub(crate) fn clear_multimodal_inputs(&mut self) {
-        self.active_multimodal = None;
+    pub(crate) fn ple_overlap_active(&self) -> bool {
+        let l = self.config.ple_layer as usize;
+        l >= 1 && l < self.layers.len() && self.ple.is_real() && self.layers[l].attn_dhc.active
     }
 
     /// Ensures the active M-RoPE device table covers positions up to `end_pos` (no-op for text-only).
@@ -1064,9 +1029,6 @@ impl LoadedModel {
         Ok(())
     }
 
-    /// Contiguous GDN conv1d state slice for all GDN layers of `slot`.
-    #[inline]
-    #[must_use]
     pub(crate) fn gdn_conv_all_slot(&self, slot: usize) -> DevSlice {
         if slot == 0 {
             self.gdn_conv_all
@@ -1075,9 +1037,6 @@ impl LoadedModel {
         }
     }
 
-    /// Contiguous GDN recurrent state slice for all local GDN layers of `slot`.
-    #[inline]
-    #[must_use]
     pub(crate) fn gdn_rec_all_slot(&self, slot: usize) -> DevSlice {
         if slot == 0 {
             self.gdn_rec_all
@@ -1086,9 +1045,6 @@ impl LoadedModel {
         }
     }
 
-    /// Per-layer GDN conv1d state slice for `slot`.
-    #[inline]
-    #[must_use]
     pub(crate) fn layer_gdn_conv_slot(&self, layer: usize, slot: usize) -> DevSlice {
         if slot == 0 {
             self.layers[layer].gdn_conv_state
@@ -1118,25 +1074,12 @@ impl LoadedModel {
             crate::EngineError::Runtime("GDN ping-pong buffer unallocated".into())
         })?;
         let off = (gdn_idx * self.gdn_rec_layer_bytes) as u64;
-        let primary_addr = self.gdn_rec_all.addr + off;
-        let alt_addr = alt.device_addr() + off;
+        let (primary_addr, alt_addr) = (self.gdn_rec_all.addr + off, alt.device_addr() + off);
         Ok(if self.gdn_rec_swapped {
             (alt_addr, primary_addr)
         } else {
             (primary_addr, alt_addr)
         })
-    }
-
-    /// Flips Slot 0's active GDN recurrent buffer after an accepted `M=2` ping-pong verify step.
-    #[inline]
-    pub(crate) fn flip_gdn_rec_pingpong(&mut self) {
-        self.gdn_rec_swapped = !self.gdn_rec_swapped;
-    }
-
-    /// Resets Slot 0's active GDN recurrent buffer back to `gdn_rec_all` (call when clearing/overwriting Slot 0).
-    #[inline]
-    pub(crate) fn reset_gdn_rec_pingpong(&mut self) {
-        self.gdn_rec_swapped = false;
     }
 
     /// Materializes Slot 0's active GDN recurrent state back into `gdn_rec_all` if currently swapped.
@@ -1148,38 +1091,37 @@ impl LoadedModel {
             crate::EngineError::Runtime("GDN ping-pong buffer unallocated".into())
         })?;
         let rec_bytes = self.num_gdn_layers * self.gdn_rec_layer_bytes;
-        let dst_slab = self.state_arena.slab_mut(self.gdn_rec_all.alloc.slab_idx)?;
-        let dst_off = self.gdn_rec_all.alloc.offset + self.gdn_rec_all.inner_off;
-        self.runtime
-            .compute()?
-            .copy_d2d_at(dst_slab, dst_off, alt, 0, rec_bytes, None, &[])?;
+        let list = self.runtime.compute()?;
+        self.gdn_rec_all.copy_d2d_from_buf(
+            &mut self.state_arena,
+            list,
+            alt,
+            0,
+            rec_bytes,
+            None,
+            &[],
+        )?;
         self.gdn_rec_swapped = false;
         Ok(())
     }
 
     /// Per-layer authoritative GDN recurrent state device address for `slot`.
-    #[inline]
-    #[must_use]
     pub(crate) fn layer_gdn_rec_addr(&self, layer: usize, slot: usize) -> u64 {
+        let gdn_idx = self.layers[layer].gdn_idx as usize;
         if slot == 0 {
             if self.gdn_rec_swapped {
                 if let Some(alt) = self.gdn_rec_alt.as_ref() {
-                    let gdn_idx = self.layers[layer].gdn_idx as usize;
                     return alt.device_addr() + (gdn_idx * self.gdn_rec_layer_bytes) as u64;
                 }
             }
             self.layers[layer].gdn_rec_state.addr
         } else {
-            let gdn_idx = self.layers[layer].gdn_idx as usize;
             self.extra_gdn_rec_all[slot - 1]
                 .offset_bytes(gdn_idx * self.gdn_rec_layer_bytes)
                 .addr
         }
     }
 
-    /// Per-layer QSA compressed indexer key cache slice for `slot`.
-    #[inline]
-    #[must_use]
     pub(crate) fn layer_qsa_k_idx_slot(&self, layer: usize, slot: usize) -> DevSlice {
         if slot == 0 {
             self.layers[layer].qsa_k_idx_cache
@@ -1188,9 +1130,6 @@ impl LoadedModel {
         }
     }
 
-    /// Device address of `slot`'s VRAM KV page table.
-    #[inline]
-    #[must_use]
     pub(crate) fn kv_page_table_addr(&self, slot: usize) -> u64 {
         if slot == 0 {
             self.d_kv_page_table.device_addr()
@@ -1199,8 +1138,6 @@ impl LoadedModel {
         }
     }
 
-    /// Mutable reference to `slot`'s host-sparse KV mirror, if allocated.
-    #[inline]
     pub(crate) fn host_sparse_kv_slot(&self, slot: usize) -> Option<&QsaHostSparseKv> {
         if slot == 0 {
             self.host_sparse_kv.as_ref()
@@ -1211,8 +1148,6 @@ impl LoadedModel {
         }
     }
 
-    /// Mutable reference to `slot`'s host-sparse KV mirror, if allocated.
-    #[inline]
     pub(crate) fn host_sparse_kv_slot_mut(&mut self, slot: usize) -> Option<&mut QsaHostSparseKv> {
         if slot == 0 {
             self.host_sparse_kv.as_mut()
@@ -1223,9 +1158,6 @@ impl LoadedModel {
         }
     }
 
-    /// Two-token PLE N-gram history `[tok_prev2, tok_prev1]` for `slot`.
-    #[inline]
-    #[must_use]
     pub(crate) fn tok_hist_slot(&self, slot: usize) -> [i32; 2] {
         if slot == 0 {
             self.tok_hist
@@ -1234,8 +1166,6 @@ impl LoadedModel {
         }
     }
 
-    /// Updates the two-token PLE N-gram history `[tok_prev2, tok_prev1]` for `slot`.
-    #[inline]
     pub(crate) fn set_tok_hist_slot(&mut self, slot: usize, hist: [i32; 2]) {
         if slot == 0 {
             self.tok_hist = hist;
@@ -1244,38 +1174,34 @@ impl LoadedModel {
         }
     }
 
-    /// Returns allocated VRAM KV token count for `slot`.
-    #[inline]
-    #[must_use]
+    pub(crate) fn advance_tok_hist_slot(&mut self, slot: usize, toks: &[i32]) {
+        let mut h = self.tok_hist_slot(slot);
+        for &t in toks {
+            h = [h[1], t];
+        }
+        self.set_tok_hist_slot(slot, h);
+    }
+
     pub(crate) fn kv_allocated_tokens_slot(&self, slot: usize) -> usize {
-        if let Some(pool) = self.kv_pool.as_ref() {
-            pool.pool.allocated_tokens(slot)
-        } else {
-            self.kv_alloc.allocated_tokens()
-        }
+        self.kv_pool.as_ref().map_or_else(
+            || self.kv_alloc.allocated_tokens(),
+            |p| p.pool.allocated_tokens(slot),
+        )
     }
 
-    /// Returns the host-side logical-to-physical VRAM page table slice for `slot`.
-    #[inline]
-    #[must_use]
     pub(crate) fn kv_page_table_host_slot(&self, slot: usize) -> &[i32] {
-        if let Some(pool) = self.kv_pool.as_ref() {
-            pool.pool.page_table(slot)
-        } else {
-            self.kv_alloc.page_table()
-        }
+        self.kv_pool
+            .as_ref()
+            .map_or_else(|| self.kv_alloc.page_table(), |p| p.pool.page_table(slot))
     }
 
-    /// Returns `true` if `slot` can allocate enough shared VRAM KV pages to fit `total_tokens`.
-    #[inline]
-    #[must_use]
     pub(crate) fn can_fit_kv_slot(&self, slot: usize, total_tokens: usize) -> bool {
         let vram_need = total_tokens.min(self.qsa_vram_cap_tokens);
-        if let Some(pool) = self.kv_pool.as_ref() {
-            pool.pool.can_fit_tokens(slot, vram_need)
-        } else {
-            vram_need <= self.qsa_vram_cap_tokens
-        }
+        self.kv_pool
+            .as_ref()
+            .map_or(vram_need <= self.qsa_vram_cap_tokens, |p| {
+                p.pool.can_fit_tokens(slot, vram_need)
+            })
     }
 }
 

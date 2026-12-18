@@ -8,7 +8,6 @@ repository.workspace = true
 description = "Thin, safe Level Zero FFI and offline .zebin loader for Intel Arc GPUs (zero libsycl)"
 
 [dependencies]
-hex.workspace = true
 libloading = "0.8"
 object = { version = "0.36", default-features = false, features = [
   "read_core",

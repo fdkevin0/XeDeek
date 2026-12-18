@@ -50,7 +50,6 @@ impl Default for MockEngineConfig {
 pub struct MockEngine {
     cfg: MockEngineConfig,
     idle_calls: AtomicU64,
-    generate_calls: AtomicU64,
 }
 
 impl MockEngine {
@@ -60,20 +59,7 @@ impl MockEngine {
         Self {
             cfg,
             idle_calls: AtomicU64::new(0),
-            generate_calls: AtomicU64::new(0),
         }
-    }
-
-    /// Number of times [`ManagedEngine::enter_idle`] has been invoked.
-    #[must_use]
-    pub fn idle_calls(&self) -> u64 {
-        self.idle_calls.load(Ordering::Relaxed)
-    }
-
-    /// Number of times [`InferenceEngine::generate`] has been invoked.
-    #[must_use]
-    pub fn generate_calls(&self) -> u64 {
-        self.generate_calls.load(Ordering::Relaxed)
     }
 }
 
@@ -119,7 +105,6 @@ impl InferenceEngine for MockEngine {
             )));
         }
 
-        self.generate_calls.fetch_add(1, Ordering::Relaxed);
         let max_tokens = req.max_tokens.max(1);
         let mut generated = Vec::with_capacity(max_tokens);
 

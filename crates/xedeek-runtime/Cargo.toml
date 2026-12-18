@@ -16,7 +16,6 @@ rand_chacha.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-time = { version = "0.3", features = ["formatting"] }
 tokio = { workspace = true, features = ["sync"] }
 tokio-util.workspace = true
 toktrie.workspace = true

@@ -1,8 +1,5 @@
-#include "kernels/esimd_w4a16_gemv.hpp"
-
 #include <algorithm>
 #include <cstdint>
-#include <stdexcept>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/sycl.hpp>
 #include <type_traits>
@@ -19,17 +16,6 @@ using namespace xedeek::esimd_quant;
 using namespace moe_detail;
 
 namespace {
-
-[[nodiscard]] inline int select_w4a16_split_k(int n, int k, bool allow_large_n_sk16) noexcept {
-  const int num_kg = k / W4A16G128Spec::kGroupSize;
-  const int num_n_tiles = n / W4A16G128Spec::kTileN;
-  const int desired = (num_n_tiles >= 4096)                             ? 1
-                      : (num_n_tiles <= 128 && num_kg >= 16)            ? 16
-                      : (num_n_tiles >= 256 && num_kg >= 96)            ? 4
-                      : (allow_large_n_sk16 && n >= 12288 && k <= 8192) ? 16
-                                                                        : 8;
-  return clamp_split_k(desired, 16, num_kg);
-}
 
 template <bool SPLIT_OUT>
 [[nodiscard]] inline auto select_out_arg(sycl::half* y, PlanarSplit3 split_arg) noexcept {
@@ -103,14 +89,6 @@ inline sycl::event launch_w4a16_gemv_slm(sycl::queue& q, const sycl::half* x,
                                 }
                               });
                         });
-}
-
-sycl::event launch_w4a16_gemv_splitk(sycl::queue& q, const sycl::half* x, const uint32_t* qweight,
-                                     const sycl::half* scales, sycl::half* y, int n, int k,
-                                     int split_k, const sycl::half* residual_add) {
-  return dispatch_sk_1_2_4_8_16(split_k, [&](auto sk_c) {
-    return launch_w4a16_gemv_slm<sk_c.value>(q, x, qweight, scales, y, n, k, residual_add);
-  });
 }
 
 // ---------------------------------------------------------------------------
@@ -207,16 +185,6 @@ inline sycl::event launch_w4a16_dpas_verify_slm(sycl::queue& q, const sycl::half
             lid, local_nt, s, nt < num_n_tiles, M_TILE, false,
             [&](int r) XEDEEK_ESIMD_LAMBDA { return join_dpas_row16(acc0, acc1, r); }, emit_row);
       });
-}
-
-template <int M_TILE>
-sycl::event launch_w4a16_dpas_verify(sycl::queue& q, const sycl::half* x, const uint32_t* qweight,
-                                     const sycl::half* scales, sycl::half* y, int n, int k,
-                                     int split_k, const sycl::half* residual_add) {
-  return dispatch_sk_1_2_4_8_16(split_k, [&](auto sk_c) {
-    return launch_w4a16_dpas_verify_slm<M_TILE, sk_c.value>(q, x, qweight, scales, y, n, k,
-                                                            residual_add);
-  });
 }
 
 // ---------------------------------------------------------------------------
@@ -443,40 +411,6 @@ inline sycl::event launch_w4a16_dpas_prefill_slm(sycl::queue& q, const sycl::hal
       });
 }
 
-namespace {
-
-template <int M_TILE>
-inline sycl::event launch_w4a16_dpas_verify_split_dispatch(sycl::queue& q, const sycl::half* x,
-                                                           const uint32_t* qweight,
-                                                           const sycl::half* scales, int n, int k,
-                                                           int split_k, PlanarSplit3 split) {
-  return dispatch_sk_1_2_4_8_16(split_k, [&](auto sk_c) {
-    return launch_w4a16_dpas_verify_slm<M_TILE, sk_c.value, true>(q, x, qweight, scales, nullptr, n,
-                                                                  k, nullptr, split);
-  });
-}
-
-}  // namespace
-
-sycl::event launch_w4a16_linear(sycl::queue& q, const sycl::half* x, const uint32_t* qweight,
-                                const sycl::half* scales, sycl::half* y, int m, int n, int k,
-                                const sycl::half* residual_add) {
-  if (m == 1) {
-    return launch_w4a16_gemv_splitk(q, x, qweight, scales, y, n, k,
-                                    select_w4a16_split_k(n, k, true), residual_add);
-  }
-  if (m <= 8) {
-    const int sk = select_w4a16_split_k(n, k, false);
-    return dispatch_mtile_2_8(m, [&](auto m_c) {
-      return launch_w4a16_dpas_verify<m_c.value>(q, x, qweight, scales, y, n, k, sk, residual_add);
-    });
-  }
-  if (m >= 32) {
-    return launch_w4a16_dpas_prefill_slm(q, x, qweight, scales, y, m, n, k, residual_add);
-  }
-  return launch_w4a16_dpas_prefill(q, x, qweight, scales, y, m, n, k, residual_add);
-}
-
 // ---------------------------------------------------------------------------
 // 5. W4A16_G128 M=1..4 Linear with Fused 4-Stream HC Post-Injection Epilogue
 // ---------------------------------------------------------------------------
@@ -562,91 +496,6 @@ inline sycl::event launch_w4a16_mb_hc_inject_slm(sycl::queue& q, const sycl::hal
                               item, num_k_groups, num_n_tiles, k, qweight, x, scales, x_hc, hc_post,
                               hc_post_stride, n);
                         });
-}
-
-sycl::event launch_w4a16_linear_hc_inject(sycl::queue& q, const sycl::half* x,
-                                          const uint32_t* qweight, const sycl::half* scales,
-                                          sycl::half* x_hc, const float* hc_post,
-                                          int hc_post_stride, int m, int n, int k) {
-  constexpr int kTileN = W4A16G128Spec::kTileN;
-  constexpr int kGroup = W4A16G128Spec::kGroupSize;
-  if (m < 1 || m > 4 || n <= 0 || (n % kTileN) != 0 || k <= 0 || (k % kGroup) != 0 ||
-      x == nullptr || qweight == nullptr || scales == nullptr || x_hc == nullptr ||
-      hc_post == nullptr) {
-    throw std::invalid_argument("launch_w4a16_linear_hc_inject: invalid arguments");
-  }
-  const int sk = select_w4a16_split_k(n, k, false);
-  if (m == 1) {
-    return dispatch_sk_1_2_4_8_16(
-        sk,
-        [&](auto sk_c) {
-          return launch_w4a16_gemv_hc_inject_slm<sk_c.value>(q, x, qweight, scales, x_hc, hc_post,
-                                                             n, k);
-        },
-        16);
-  }
-  if (m == 2) {
-    return dispatch_sk_1_2_4_8_16(
-        sk,
-        [&](auto sk_c) {
-          return launch_w4a16_m2_hc_inject_slm<sk_c.value>(q, x, qweight, scales, x_hc, hc_post,
-                                                           hc_post_stride, n, k);
-        },
-        16);
-  }
-  return dispatch_bool(m == 3, [&](auto is_m3) {
-    constexpr int kM = is_m3.value ? 3 : 4;
-    return dispatch_sk_1_2_4_8_16(
-        sk,
-        [&](auto sk_c) {
-          return launch_w4a16_mb_hc_inject_slm<kM, sk_c.value>(q, x, qweight, scales, x_hc, hc_post,
-                                                               hc_post_stride, n, k);
-        },
-        16);
-  });
-}
-
-sycl::event launch_w4a16_linear_split(sycl::queue& q, const sycl::half* x, const uint32_t* qweight,
-                                      const sycl::half* scales, sycl::half* y0, int n0,
-                                      sycl::half* y1, int n1, sycl::half* y2, int n2, int m,
-                                      int k) {
-  constexpr int kTileN = W4A16G128Spec::kTileN;
-  if (m <= 0 || n0 <= 0 || n1 < 0 || n2 < 0 || (n0 % kTileN) != 0 || (n1 % kTileN) != 0 ||
-      (n2 % kTileN) != 0 || y0 == nullptr || (n1 > 0 && y1 == nullptr) ||
-      (n2 > 0 && y2 == nullptr)) {
-    throw std::invalid_argument("launch_w4a16_linear_split: invalid arguments");
-  }
-  if (n1 == 0 && n2 == 0) {
-    return launch_w4a16_linear(q, x, qweight, scales, y0, m, n0, k, nullptr);
-  }
-  if (n1 == 0) {
-    y1 = y2;
-    n1 = n2;
-    y2 = nullptr;
-    n2 = 0;
-  }
-
-  const int n = n0 + n1 + n2;
-  const PlanarSplit3 split{y0, y1, y2, n0, n1, n2, 0u};
-  const int sk = select_w4a16_split_k(n, k, false);
-
-  if (m == 1) {
-    return dispatch_sk_1_2_4_8_16(sk, [&](auto sk_c) {
-      return launch_w4a16_gemv_slm<sk_c.value, true>(q, x, qweight, scales, nullptr, n, k, nullptr,
-                                                     split);
-    });
-  }
-  if (m <= 8) {
-    return dispatch_mtile_2_8(m, [&](auto m_c) {
-      return launch_w4a16_dpas_verify_split_dispatch<m_c.value>(q, x, qweight, scales, n, k, sk,
-                                                                split);
-    });
-  }
-  if (m >= 32) {
-    return launch_w4a16_dpas_prefill_slm<true>(q, x, qweight, scales, nullptr, m, n, k, nullptr,
-                                               split);
-  }
-  return launch_w4a16_dpas_prefill<true>(q, x, qweight, scales, nullptr, m, n, k, nullptr, split);
 }
 
 // ---------------------------------------------------------------------------
@@ -1049,64 +898,46 @@ inline sycl::event launch_fused_gate_up_silu_verify_slm(sycl::queue& q, const sy
       });
 }
 
-sycl::event launch_fused_w4a16_gate_up_silu(sycl::queue& q, const sycl::half* x,
-                                            const uint32_t* qw_interleaved,
-                                            const sycl::half* sc_interleaved, sycl::half* out_mid,
-                                            int m, int inter, int hidden) {
-  const int num_kg = hidden / W4A16G128Spec::kGroupSize;
-  if (m == 1) {
-    const int sk = clamp_split_k((inter <= 512 && num_kg >= 16) ? 16 : 8, 16, num_kg);
-    return dispatch_sk_1_2_4_8_16(sk, [&](auto sk_c) {
-      return launch_fused_gate_up_silu_m1<sk_c.value>(q, x, qw_interleaved, sc_interleaved, out_mid,
-                                                      inter, hidden);
-    });
-  }
-  if (m <= 8) {
-    if (m == 2 && inter <= 512 && num_kg >= 16) {
-      return launch_fused_gate_up_silu_verify_slm<2, 16>(q, x, qw_interleaved, sc_interleaved,
-                                                         out_mid, inter, hidden);
-    }
-    const int sk = clamp_split_k(8, 8, num_kg);
-    if (sk == 8 || sk == 4) {
-      return dispatch_bool(sk == 8, [&](auto is_sk8) {
-        constexpr int kSk = is_sk8.value ? 8 : 4;
-        return dispatch_mtile_2_8(m, [&](auto m_c) {
-          return launch_fused_gate_up_silu_verify_slm<m_c.value, kSk>(
-              q, x, qw_interleaved, sc_interleaved, out_mid, inter, hidden);
-        });
-      });
-    }
-    return launch_fused_gate_up_silu_dpas(q, x, qw_interleaved, sc_interleaved, out_mid, m, inter,
-                                          hidden);
-  }
-  if (m >= 24) {
-    return launch_fused_gate_up_silu_prefill_slm(q, x, qw_interleaved, sc_interleaved, out_mid, m,
-                                                 inter, hidden);
-  }
-  return launch_fused_gate_up_silu_dpas(q, x, qw_interleaved, sc_interleaved, out_mid, m, inter,
-                                        hidden);
+namespace {
+
+template <int... SKs>
+void anchor_w4_sk(void (**&out)()) {
+  ((*out++ = reinterpret_cast<void (*)()>(&launch_w4a16_gemv_slm<SKs, false>),
+    *out++ = reinterpret_cast<void (*)()>(&launch_w4a16_gemv_slm<SKs, true>),
+    *out++ = reinterpret_cast<void (*)()>(&launch_w4a16_gemv_hc_inject_slm<SKs>),
+    *out++ = reinterpret_cast<void (*)()>(&launch_w4a16_m2_hc_inject_slm<SKs>),
+    *out++ = reinterpret_cast<void (*)()>(&launch_w4a16_mb_hc_inject_slm<3, SKs>),
+    *out++ = reinterpret_cast<void (*)()>(&launch_w4a16_mb_hc_inject_slm<4, SKs>),
+    *out++ = reinterpret_cast<void (*)()>(&launch_fused_gate_up_silu_m1<SKs>)),
+   ...);
 }
 
-template sycl::event launch_w4a16_dpas_verify<2>(sycl::queue&, const sycl::half*, const uint32_t*,
-                                                 const sycl::half*, sycl::half*, int, int, int,
-                                                 const sycl::half*);
-template sycl::event launch_w4a16_dpas_verify<3>(sycl::queue&, const sycl::half*, const uint32_t*,
-                                                 const sycl::half*, sycl::half*, int, int, int,
-                                                 const sycl::half*);
-template sycl::event launch_w4a16_dpas_verify<4>(sycl::queue&, const sycl::half*, const uint32_t*,
-                                                 const sycl::half*, sycl::half*, int, int, int,
-                                                 const sycl::half*);
-template sycl::event launch_w4a16_dpas_verify<5>(sycl::queue&, const sycl::half*, const uint32_t*,
-                                                 const sycl::half*, sycl::half*, int, int, int,
-                                                 const sycl::half*);
-template sycl::event launch_w4a16_dpas_verify<6>(sycl::queue&, const sycl::half*, const uint32_t*,
-                                                 const sycl::half*, sycl::half*, int, int, int,
-                                                 const sycl::half*);
-template sycl::event launch_w4a16_dpas_verify<7>(sycl::queue&, const sycl::half*, const uint32_t*,
-                                                 const sycl::half*, sycl::half*, int, int, int,
-                                                 const sycl::half*);
-template sycl::event launch_w4a16_dpas_verify<8>(sycl::queue&, const sycl::half*, const uint32_t*,
-                                                 const sycl::half*, sycl::half*, int, int, int,
-                                                 const sycl::half*);
+template <int MB, int... SKs>
+void anchor_w4_verify_row(void (**&out)()) {
+  ((*out++ = reinterpret_cast<void (*)()>(&launch_w4a16_dpas_verify_slm<MB, SKs, false>),
+    *out++ = reinterpret_cast<void (*)()>(&launch_w4a16_dpas_verify_slm<MB, SKs, true>)),
+   ...);
+  *out++ = reinterpret_cast<void (*)()>(&launch_fused_gate_up_silu_verify_slm<MB, 4>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_fused_gate_up_silu_verify_slm<MB, 8>);
+}
+
+template <int... MBs>
+void anchor_w4_verify_all(void (**&out)()) {
+  (anchor_w4_verify_row<MBs, 1, 2, 4, 8, 16>(out), ...);
+}
+
+}  // namespace
+
+void anchor_w4a16_gemv_kernels(void (**out)()) {
+  anchor_w4_sk<1, 2, 4, 8, 16>(out);
+  anchor_w4_verify_all<2, 3, 4, 5, 6, 7, 8>(out);
+  *out++ = reinterpret_cast<void (*)()>(&launch_w4a16_dpas_prefill<false>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_w4a16_dpas_prefill<true>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_w4a16_dpas_prefill_slm<false>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_w4a16_dpas_prefill_slm<true>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_fused_gate_up_silu_verify_slm<2, 16>);
+  *out++ = reinterpret_cast<void (*)()>(&launch_fused_gate_up_silu_dpas);
+  *out++ = reinterpret_cast<void (*)()>(&launch_fused_gate_up_silu_prefill_slm);
+}
 
 }  // namespace xedeek::kernels

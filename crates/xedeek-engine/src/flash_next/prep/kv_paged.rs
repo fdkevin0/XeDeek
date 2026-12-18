@@ -1,8 +1,9 @@
 //! Safe paged KV cache, GDN recurrent state offset planner, and slot allocator metadata.
 
 use crate::flash_next::prep::budget::{align_arena, host_sparse_kv_vram_cap_for_layers};
+pub use crate::kv::paged::{KvPageLayout, KvSlotAllocator};
 use crate::EngineError;
-use xedeek_core::quant::kv_q4::{KvQ4G32Spec, KvQuantMode};
+use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::ModelConfig;
 use EngineError::InvalidKvPlan as KvErr;
 
@@ -10,115 +11,6 @@ use EngineError::InvalidKvPlan as KvErr;
 pub const KV_PAGE_TOKENS: usize = crate::kv::KV_PAGE_TOKENS;
 /// Causal conv1d state tap depth per GDN layer (`4`).
 pub const GDN_CONV_HISTORY_TAPS: usize = 4;
-
-/// Paged L1/host KV cache geometry and exact byte/element offset helpers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KvPageLayout {
-    /// KV quantization mode (`Q8_0` or `Q4_0`).
-    pub kv_quant: KvQuantMode,
-    /// Number of full/QSA attention layers carrying KV state.
-    pub num_kv_layers: usize,
-    /// Number of KV heads per layer.
-    pub num_kv_heads: usize,
-    /// Dimension per head.
-    pub head_dim: usize,
-    /// Maximum logical token slots covered (`max_pages * 64`).
-    pub max_tokens: usize,
-    /// Total allocated 64-token pages.
-    pub max_pages: usize,
-    /// Quantized data bytes per `(head, token)`.
-    pub data_bytes_per_ht: usize,
-    /// FP16 scale/zero half-words per `(head, token)`.
-    pub scale_halves_per_ht: usize,
-    /// `k_pages` (or `v_pages`) byte count per layer.
-    pub data_bytes_per_layer: usize,
-    /// `k_scales` (or `v_scales`) `u16` element count per layer.
-    pub scale_elems_per_layer: usize,
-    /// Device page-table byte count (`max_pages * 4`).
-    pub page_table_bytes: usize,
-    /// Total VRAM bytes across all layers (`K+V` data, scales, and page table).
-    pub total_vram_bytes: usize,
-}
-
-impl KvPageLayout {
-    /// Computes exact [`KvPageLayout`] for `num_kv_layers` full-attention layers and `max_tokens`.
-    pub fn plan(
-        cfg: &ModelConfig,
-        max_tokens: usize,
-        kv_quant: KvQuantMode,
-    ) -> Result<Self, EngineError> {
-        Self::plan_with_layers(
-            cfg,
-            (cfg.num_full_attn_layers() as usize).max(1),
-            max_tokens,
-            kv_quant,
-        )
-    }
-
-    /// Computes exact [`KvPageLayout`] for an explicit `num_kv_layers` slice (may be `0`).
-    pub fn plan_with_layers(
-        cfg: &ModelConfig,
-        num_kv_layers: usize,
-        max_tokens: usize,
-        kv_quant: KvQuantMode,
-    ) -> Result<Self, EngineError> {
-        cfg.validate()?;
-        if max_tokens == 0 {
-            return Err(KvErr("max_tokens must be > 0"));
-        }
-        let head_dim = cfg.head_dim as usize;
-        if kv_quant == KvQuantMode::Q4_0 && head_dim != KvQ4G32Spec::HEAD_DIM {
-            return Err(KvErr("KV Q4_0 requires head_dim == 128"));
-        }
-        let (num_kv_heads, max_pages) = (
-            cfg.num_key_value_heads as usize,
-            max_tokens.div_ceil(KV_PAGE_TOKENS),
-        );
-        let data_bytes_per_ht = KvQ4G32Spec::data_bytes_per_head_token(kv_quant, head_dim);
-        let scale_halves_per_ht = KvQ4G32Spec::scale_halves_per_head_token(kv_quant, head_dim);
-        let head_tok_slots = max_pages * num_kv_heads * KV_PAGE_TOKENS;
-        let (data_bytes_per_layer, scale_elems_per_layer) = (
-            head_tok_slots * data_bytes_per_ht,
-            head_tok_slots * scale_halves_per_ht,
-        );
-        let page_table_bytes = max_pages * 4;
-        let total_vram_bytes =
-            num_kv_layers * 2 * (data_bytes_per_layer + scale_elems_per_layer * 2)
-                + page_table_bytes;
-        Ok(Self {
-            kv_quant,
-            num_kv_layers,
-            num_kv_heads,
-            head_dim,
-            max_tokens: max_pages * KV_PAGE_TOKENS,
-            max_pages,
-            data_bytes_per_ht,
-            scale_halves_per_ht,
-            data_bytes_per_layer,
-            scale_elems_per_layer,
-            page_table_bytes,
-            total_vram_bytes,
-        })
-    }
-
-    /// Maps a token position to `(page_idx, slot_in_page)`.
-    #[must_use]
-    pub const fn token_page_slot(pos: usize) -> (usize, usize) {
-        (pos / KV_PAGE_TOKENS, pos % KV_PAGE_TOKENS)
-    }
-
-    /// Linear head-token index inside a layer's `k_pages` / `k_scales` layout.
-    #[must_use]
-    pub const fn head_token_index(&self, page: usize, kv_head: usize, slot: usize) -> usize {
-        (page * self.num_kv_heads + kv_head) * KV_PAGE_TOKENS + slot
-    }
-
-    /// Byte offset inside a layer's `k_pages` / `v_pages` buffer.
-    #[must_use]
-    pub const fn data_byte_offset(&self, page: usize, kv_head: usize, slot: usize) -> usize {
-        self.head_token_index(page, kv_head, slot) * self.data_bytes_per_ht
-    }
-}
 
 /// Combined VRAM + pinned-host sparse KV plan for long-context QSA layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,90 +194,5 @@ impl StateArenaPlan {
             ple_conv_hist_offset,
             total_bytes: cursor,
         })
-    }
-}
-
-/// Logical-to-physical KV page table and free-page metadata allocator.
-#[derive(Debug, Clone)]
-pub struct KvSlotAllocator {
-    max_pages: usize,
-    free_pages: Vec<i32>,
-    logical_pages: Vec<i32>,
-    allocated_tokens: usize,
-}
-
-impl KvSlotAllocator {
-    /// Creates an allocator managing `max_pages` 64-token physical pages.
-    pub fn new(max_pages: usize) -> Result<Self, EngineError> {
-        if max_pages == 0 || max_pages > i32::MAX as usize {
-            return Err(KvErr("max_pages out of valid range"));
-        }
-        Ok(Self {
-            max_pages,
-            free_pages: (0..max_pages as i32).rev().collect(),
-            logical_pages: Vec::with_capacity(max_pages),
-            allocated_tokens: 0,
-        })
-    }
-
-    /// Total physical page capacity.
-    #[must_use]
-    pub const fn max_pages(&self) -> usize {
-        self.max_pages
-    }
-    /// Number of currently free physical pages.
-    #[must_use]
-    pub fn free_page_count(&self) -> usize {
-        self.free_pages.len()
-    }
-    /// Current logical sequence length in tokens.
-    #[must_use]
-    pub const fn allocated_tokens(&self) -> usize {
-        self.allocated_tokens
-    }
-    /// Active logical-to-physical page mapping slice.
-    #[must_use]
-    pub fn page_table(&self) -> &[i32] {
-        &self.logical_pages
-    }
-
-    /// Ensures physical pages exist for `[0 .. new_total_tokens)` and returns the physical slot for `new_total_tokens - 1`.
-    pub fn ensure_tokens(&mut self, new_total_tokens: usize) -> Result<usize, EngineError> {
-        let needed_pages = new_total_tokens.div_ceil(KV_PAGE_TOKENS);
-        if needed_pages > self.max_pages {
-            return Err(KvErr("KV page capacity exhausted"));
-        }
-        while self.logical_pages.len() < needed_pages {
-            let pid = self
-                .free_pages
-                .pop()
-                .ok_or(KvErr("free page stack exhausted"))?;
-            self.logical_pages.push(pid);
-        }
-        self.allocated_tokens = self.allocated_tokens.max(new_total_tokens);
-        if new_total_tokens == 0 {
-            return Ok(0);
-        }
-        let (lpage, slot) = KvPageLayout::token_page_slot(new_total_tokens - 1);
-        Ok(self.logical_pages[lpage] as usize * KV_PAGE_TOKENS + slot)
-    }
-
-    /// Rolls back logical sequence length to `valid_tokens`, returning newly freed pages to the pool.
-    pub fn truncate_to_tokens(&mut self, valid_tokens: usize) {
-        let keep_pages = valid_tokens.div_ceil(KV_PAGE_TOKENS);
-        while self.logical_pages.len() > keep_pages {
-            if let Some(pid) = self.logical_pages.pop() {
-                self.free_pages.push(pid);
-            }
-        }
-        self.allocated_tokens = self.allocated_tokens.min(valid_tokens);
-    }
-
-    /// Resets all logical mappings and restores the canonical identity free-page stack.
-    pub fn reset(&mut self) {
-        self.logical_pages.clear();
-        self.free_pages.clear();
-        self.free_pages.extend((0..self.max_pages as i32).rev());
-        self.allocated_tokens = 0;
     }
 }

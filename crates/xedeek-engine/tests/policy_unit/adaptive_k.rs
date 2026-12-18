@@ -7,6 +7,8 @@ use xedeek_engine::policy::{
     AdaptiveKMode, MedianRing,
 };
 
+const MAX_K: usize = AdaptiveKController::MAX_K;
+
 fn approx(a: f64, b: f64, eps: f64) {
     assert!((a - b).abs() <= eps * b.abs().max(1.0), "{a} != {b}");
 }
@@ -51,15 +53,8 @@ fn obs_seq(c: &mut AdaptiveKController, n: usize, rs: &[(i32, i32, f64, f64, boo
 fn timings(c: &mut AdaptiveKController, n: usize, xs: &[(usize, f64)]) {
     for _ in 0..n {
         for &(m, ms) in xs {
-            c.record_verify_timing(m, ms);
+            c.observe_neural_round((m - 1) as i32, 1, 0.0, ms, false);
         }
-    }
-}
-
-fn check_buckets(c: &AdaptiveKController, want: &[usize]) {
-    assert_eq!(c.num_buckets(), want.len());
-    for (i, &w) in want.iter().enumerate() {
-        assert_eq!(c.bucket(i), w);
     }
 }
 
@@ -67,6 +62,14 @@ fn push_ring<const N: usize>(r: &mut MedianRing<N>, xs: &[f64]) {
     for &x in xs {
         r.push(x);
     }
+}
+
+fn prior_expected_emitted(k: usize, p: f64) -> f64 {
+    AdaptiveKController::new(AdaptiveKConfig {
+        prior_accept_p: p,
+        ..Default::default()
+    })
+    .expected_emitted(k)
 }
 
 fn check_prop(
@@ -85,7 +88,7 @@ fn check_prop(
     });
     for (pk, acc, d, v, all) in rounds {
         c.observe_neural_round(pk, acc, d, v, all);
-        prop_assert!((1..=AdaptiveKController::MAX_K).contains(&c.current_k()));
+        prop_assert!((1..=MAX_K).contains(&c.select_k(MAX_K)));
         let s = c.rls_slope_ms();
         prop_assert!(s.is_finite() && (1.0..=15.0).contains(&s));
         prop_assert_eq!(c.select_k(1), 1);
@@ -135,70 +138,40 @@ fn median_ring_rejects_outliers_and_invalid_samples() {
 
 #[test]
 fn expected_emitted_matches_geometric_closed_form() {
-    approx(
-        AdaptiveKController::expected_emitted_for_p(0, 0.8),
-        1.0,
-        1e-12,
-    );
-    approx(
-        AdaptiveKController::expected_emitted_for_p(4, 0.0),
-        1.0,
-        1e-12,
-    );
-    approx(
-        AdaptiveKController::expected_emitted_for_p(4, 1.0),
-        5.0,
-        1e-12,
-    );
-    approx(
-        AdaptiveKController::expected_emitted_for_p(7, 1.0),
-        8.0,
-        1e-12,
-    );
-    approx(
-        AdaptiveKController::expected_emitted_for_p(2, 0.5),
-        1.75,
-        1e-12,
-    );
-    approx(
-        AdaptiveKController::expected_emitted_for_p(4, 0.8),
-        3.3616,
-        1e-12,
-    );
+    approx(prior_expected_emitted(0, 0.8), 1.0, 1e-12);
+    approx(prior_expected_emitted(4, 0.0), 1.0, 1e-12);
+    approx(prior_expected_emitted(4, 1.0), 5.0, 1e-12);
+    approx(prior_expected_emitted(7, 1.0), 8.0, 1e-12);
+    approx(prior_expected_emitted(2, 0.5), 1.75, 1e-12);
+    approx(prior_expected_emitted(4, 0.8), 3.3616, 1e-12);
 }
 
 #[test]
 fn mode_off_and_streak_reproduce_upshift_and_dropback() {
     let mut off = new_ctrl(AdaptiveKMode::Off, 4);
-    assert_eq!(off.num_buckets(), 1);
-    assert!(off.is_cached_bucket(4) && !off.is_cached_bucket(7));
     obs_n(&mut off, 4, (4, 4, 4.0, 20.0, true));
-    assert_eq!(off.current_k(), 4);
     assert_eq!(off.select_k(10), 4);
     assert_eq!(off.select_k(2), 2);
 
     let mut s = new_ctrl(AdaptiveKMode::Streak, 4);
-    assert_eq!(s.num_buckets(), 2);
-    assert!(s.is_cached_bucket(4) && s.is_cached_bucket(7) && !s.is_cached_bucket(2));
-
     s.observe_neural_round(4, 4, 0.0, 25.0, true);
-    assert_eq!(s.current_k(), 4);
+    assert_eq!(s.select_k(MAX_K), 4);
     s.observe_neural_round(4, 4, 0.0, 25.0, true);
-    assert_eq!(s.current_k(), 4);
+    assert_eq!(s.select_k(MAX_K), 4);
     s.observe_neural_round(4, 4, 0.0, 25.0, true);
-    assert_eq!(s.current_k(), 7);
+    assert_eq!(s.select_k(MAX_K), 7);
     assert_eq!(s.select_k(6), 4);
     assert_eq!(s.select_k(7), 7);
 
     s.observe_neural_round(7, 4, 0.0, 30.0, false);
-    assert_eq!(s.current_k(), 7);
+    assert_eq!(s.select_k(MAX_K), 7);
     s.observe_neural_round(7, 3, 0.0, 30.0, false);
-    assert_eq!(s.current_k(), 4);
+    assert_eq!(s.select_k(MAX_K), 4);
 
     obs_n(&mut s, 2, (4, 4, 0.0, 25.0, true));
     s.observe_lookup_round(0);
     s.observe_neural_round(4, 4, 0.0, 25.0, true);
-    assert_eq!(s.current_k(), 4);
+    assert_eq!(s.select_k(MAX_K), 4);
 }
 
 #[test]
@@ -209,18 +182,14 @@ fn calibrated_controller_upshift_cooldown_downshift_and_rls() {
         prior_accept_p: 0.70,
         ..Default::default()
     });
-    check_buckets(&c, &[2, 4, 7]);
     c.observe_neural_round(4, 4, 2.0, 60.0, true);
-    assert_eq!(c.current_k(), 7);
-    assert_eq!(c.cooldown_remaining(), 2);
+    assert_eq!(c.select_k(MAX_K), 7);
     c.observe_neural_round(7, 0, 3.5, 70.0, false);
-    assert_eq!(c.current_k(), 7);
-    assert_eq!(c.cooldown_remaining(), 1);
+    assert_eq!(c.select_k(MAX_K), 7);
     c.observe_neural_round(7, 0, 3.5, 70.0, false);
-    assert_eq!(c.current_k(), 7);
-    assert_eq!(c.cooldown_remaining(), 0);
+    assert_eq!(c.select_k(MAX_K), 7);
     obs_n(&mut c, 10, (7, 0, 3.5, 70.0, false));
-    assert_eq!(c.current_k(), 2);
+    assert_eq!(c.select_k(MAX_K), 2);
 }
 
 #[test]
@@ -240,34 +209,27 @@ fn huber_clamped_rls_resists_spikes_and_confounding() {
             (5, 4, 3.0, 54.52, false),
         ],
     );
-    assert!(c.verify_rls_ready());
-    assert_eq!(c.verify_rls_samples(), 6);
     approx(c.rls_slope_ms(), 5.42, 1e-4);
 
     // +250ms OS-preemption spike rejected by 1.75x stall gate; sub-1.75x bounded by Huber delta 10ms.
     c.observe_neural_round(3, 1, 3.0, 293.68, false);
-    assert_eq!(c.verify_rls_samples(), 6);
     approx(c.rls_slope_ms(), 5.42, 1e-4);
     c.observe_neural_round(3, 1, 3.0, 73.68, false);
-    assert_eq!(c.verify_rls_samples(), 7);
     assert!(c.rls_slope_ms() > 4.3 && c.rls_slope_ms() < 5.42);
 
     // Cross-question baseline shift immunity.
-    c.reset();
-    timings(&mut c, 1, &[(4, 32.8), (6, 39.2), (8, 45.6)]);
-    c.reset_for_request();
-    timings(&mut c, 1, &[(4, 77.8), (6, 84.2), (8, 90.6)]);
-    c.reset_for_request();
-    timings(&mut c, 1, &[(6, 54.2), (8, 60.6), (4, 47.8)]);
-    assert_eq!(c.verify_rls_samples(), 6);
-    assert!(c.verify_rls_ready());
-    approx(c.rls_slope_ms(), 3.2, 1e-4);
+    let mut c2 = cal_ctrl(5, 3, 7, &[3, 5, 7]);
+    timings(&mut c2, 1, &[(4, 32.8), (6, 39.2), (8, 45.6)]);
+    c2.reset_for_request();
+    timings(&mut c2, 1, &[(4, 77.8), (6, 84.2), (8, 90.6)]);
+    c2.reset_for_request();
+    timings(&mut c2, 1, &[(6, 54.2), (8, 60.6), (4, 47.8)]);
+    approx(c2.rls_slope_ms(), 3.2, 1e-4);
 }
 
 #[test]
 fn jensen_unbiased_expected_emitted_and_survival_cutoff() {
     let mut c = cal_ctrl(5, 3, 7, &[2, 3, 5, 7]);
-    assert!(!c.is_cached_bucket(2));
     obs_seq(
         &mut c,
         2,
@@ -278,11 +240,10 @@ fn jensen_unbiased_expected_emitted_and_survival_cutoff() {
             (5, 1, 3.0, 75.0, false),
         ],
     );
-    assert!(
-        c.expected_emitted(7)
-            > AdaptiveKController::expected_emitted_for_p(7, c.estimated_accept_prob())
-    );
-    assert!(c.utility(7) > c.utility(3) && c.current_k() >= 5);
+    // Pooled p = (0.75 * 4 + 16) / (4 + 22) ~= 0.7308; Jensen-unbiased mixture strictly exceeds it.
+    let p_pool = (0.75 * 4.0 + 16.0) / (4.0 + 22.0);
+    assert!(c.expected_emitted(7) > prior_expected_emitted(7, p_pool));
+    assert!(c.select_k(MAX_K) >= 5);
 
     let mut surv = AdaptiveKController::new(AdaptiveKConfig {
         mode: AdaptiveKMode::Calibrated,
@@ -294,10 +255,8 @@ fn jensen_unbiased_expected_emitted_and_survival_cutoff() {
         3,
         &[(3, 3, 10.0, 40.0, true), (1, 1, 10.0, 32.0, true)],
     );
-    assert!(!surv.verify_rls_ready());
     assert!((f64::from(dflash2_survival_cutoff(&surv, 1, 0.05)) - 3.0 * 2.0 / 42.0).abs() < 1e-5);
     surv.observe_neural_round(3, 3, 10.0, 40.0, true);
-    assert!(surv.verify_rls_ready());
     let cutoff = dflash2_survival_cutoff(&surv, 3, 0.05);
     assert!((cutoff - 0.15).abs() < 1e-5);
     assert_eq!(truncate_draft_by_confidence(&[0.8, 0.2, 0.7], cutoff, 1), 2);
@@ -327,20 +286,23 @@ fn survival_cutoff_resists_inflated_rls_slope_and_draft_k_buckets() {
         4
     );
 
-    let c5 = AdaptiveKController::new(AdaptiveKConfig::for_draft_k(
+    let mut c5 = AdaptiveKController::new(AdaptiveKConfig::for_draft_k(
         AdaptiveKMode::Calibrated,
         5,
         8,
     ));
-    check_buckets(&c5, &[4, 5]);
-    assert_eq!(c5.current_k(), 5);
-    let c7 = AdaptiveKController::new(AdaptiveKConfig::for_draft_k(
+    assert_eq!(c5.select_k(MAX_K), 5);
+    obs_n(&mut c5, 10, (5, 0, 3.0, 70.0, false));
+    assert_eq!(c5.select_k(MAX_K), 4);
+
+    let mut c7 = AdaptiveKController::new(AdaptiveKConfig::for_draft_k(
         AdaptiveKMode::Calibrated,
         7,
         8,
     ));
-    check_buckets(&c7, &[4, 5, 7]);
-    assert_eq!(c7.current_k(), 7);
+    assert_eq!(c7.select_k(MAX_K), 7);
+    obs_n(&mut c7, 10, (7, 0, 3.0, 70.0, false));
+    assert_eq!(c7.select_k(MAX_K), 4);
 }
 
 #[test]
@@ -372,7 +334,6 @@ fn budgeted_observe_prevents_post_truncation_poisoning_and_sample0_spike() {
         4,
         &[(4, 3, 2.0, 39.0, false), (5, 4, 2.0, 41.0, false)],
     );
-    assert!(c.verify_rls_ready());
     assert!(
         c.rls_slope_ms() < 3.0,
         "unexpected inflated slope {}",

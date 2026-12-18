@@ -8,22 +8,21 @@ use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{ModelConfig, TensorDType};
 use xedeek_hf::{
     concat_packed_linears, inspect_hf_dir, load_conv1d_tap_major_f32, load_deinterleaved_q_gate,
-    load_linear, probe_linear_dtype, SafetensorsLoader,
+    load_linear, probe_linear_dtype, probe_qkv_dtype, SafetensorsLoader,
 };
 use xedeek_l0::{
-    ArenaAlloc, AttnGateType, DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, KernelUnit,
-    L0Context, L0Runtime, PinnedHostBuffer,
+    AttnGateType, DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, KernelUnit, L0Context,
+    L0Runtime, PinnedHostBuffer,
 };
 
+use crate::arena_upload::{alloc_arena_slices, run_two_pass};
 use crate::causal_target::{
-    qkv_scales_equal, upload_buf, with_upload_ring, AuxCaptureBuf, DenseNvfp4SeqBuf, DevSlice,
-    MAX_VERIFY_M, ZERO_ALLOC,
+    qkv_scales_equal, upload_buf, AuxCaptureBuf, DenseNvfp4SeqBuf, DevSlice, MAX_VERIFY_M,
 };
 use crate::kv::paged::PagedKvDevice;
-use crate::lm_head::{LinearWeight, LmHeadDevice, WeightQuant};
+use crate::lm_head::{upload_packed_linear_arena, LinearWeight, LmHeadDevice, WeightQuant};
 use crate::models::loader::{
-    load_embed_and_lm_head, opt_slice, reserve_if, upload_rope_tables_buf, ArenaUploader,
-    DenseMlpAlloc, DenseMlpWeights, LinearAlloc, QkvWeight,
+    load_embed_and_lm_head, upload_rope_tables_buf, DenseMlpWeights, QkvWeight,
 };
 use crate::models::nvme_cache::{
     NvmeStateCache, DEFAULT_NVME_CACHE_DISK_GB, DEFAULT_NVME_CACHE_TTL_HOURS, NVME_STAGE_CAP_BYTES,
@@ -215,37 +214,6 @@ pub struct Qwen38DenseTarget {
     pub(crate) last_verify_m: usize,
 }
 
-enum LayerBranchAllocs {
-    Gdn {
-        qkv: LinearAlloc,
-        qkv_w_bytes: usize,
-        qkv_s_bytes: usize,
-        z_fused: bool,
-        z: LinearAlloc,
-        a_w: ArenaAlloc,
-        b_w: ArenaAlloc,
-        conv_w: ArenaAlloc,
-        a_log: ArenaAlloc,
-        dt_bias: ArenaAlloc,
-        norm_w: ArenaAlloc,
-        out: LinearAlloc,
-    },
-    FullAttn {
-        qkv: LinearAlloc,
-        gate: LinearAlloc,
-        q_norm: ArenaAlloc,
-        k_norm: ArenaAlloc,
-        o: LinearAlloc,
-    },
-}
-
-struct Q38LayerAllocs {
-    attn_norm: ArenaAlloc,
-    mlp_norm: ArenaAlloc,
-    mlp: DenseMlpAlloc,
-    branch: LayerBranchAllocs,
-}
-
 impl Qwen38DenseTarget {
     pub(crate) fn load(hf_dir: &Path, opts: &Qwen38DenseOptions) -> Result<Self, EngineError> {
         let t0 = Instant::now();
@@ -317,280 +285,206 @@ impl Qwen38DenseTarget {
             cfg.gdn_conv_k as usize,
         );
 
-        // Pass 1: metadata-only dtype probing to reserve exact DeviceArena sizes upfront.
-        let mut weight_arena = DeviceArena::new();
-        let final_norm_a = weight_arena.reserve(hidden * 4)?;
-        let mut layer_allocs = Vec::with_capacity(n_layers);
-        let mut num_gdn_layers = 0usize;
-        for l in 0..n_layers {
-            let lp = format!("{layer_prefix}{l}");
-            let is_gdn = cfg.is_gdn_layer(l as u32);
-            let attn_norm = weight_arena.reserve(hidden * 4)?;
-            let mlp_norm = weight_arena.reserve(hidden * 4)?;
-            let mlp =
-                DenseMlpWeights::reserve_probed(&mut weight_arena, &loader, &lp, inter, hidden)?;
-            let branch = if is_gdn {
-                num_gdn_layers += 1;
-                let qkv_q = WeightQuant::from_tensor_dtype(probe_linear_dtype(
-                    &loader,
-                    &format!("{lp}.linear_attn.in_proj_qkv"),
-                    TensorDType::W4A16G128,
-                ))?;
-                let z_q = WeightQuant::from_tensor_dtype(probe_linear_dtype(
-                    &loader,
-                    &format!("{lp}.linear_attn.in_proj_z"),
-                    TensorDType::W4A16G128,
-                ))?;
-                let (qkv_wb, qkv_sb) = (
-                    qkv_q.qweight_bytes(gdn_qkv, hidden),
-                    qkv_q.scale_bytes(gdn_qkv, hidden),
-                );
-                let (z_wb, z_sb) = (
-                    z_q.qweight_bytes(gdn_v, hidden),
-                    z_q.scale_bytes(gdn_v, hidden),
-                );
-                let z_fused = qkv_q == WeightQuant::W4A16G128 && z_q == WeightQuant::W4A16G128;
-                let (qkv, z) = if z_fused {
-                    (
-                        LinearAlloc {
-                            w: weight_arena.reserve(qkv_wb + z_wb)?,
-                            s: weight_arena.reserve(qkv_sb + z_sb)?,
-                        },
-                        LinearAlloc {
-                            w: ZERO_ALLOC,
-                            s: ZERO_ALLOC,
-                        },
-                    )
-                } else {
-                    (
-                        LinearAlloc::reserve(&mut weight_arena, qkv_q, gdn_qkv, hidden)?,
-                        LinearAlloc::reserve(&mut weight_arena, z_q, gdn_v, hidden)?,
-                    )
-                };
-                LayerBranchAllocs::Gdn {
-                    qkv,
-                    qkv_w_bytes: qkv_wb,
-                    qkv_s_bytes: qkv_sb,
-                    z_fused,
-                    z,
-                    a_w: weight_arena.reserve(gdn_vh * hidden * 2)?,
-                    b_w: weight_arena.reserve(gdn_vh * hidden * 2)?,
-                    conv_w: weight_arena.reserve(gdn_conv_k * gdn_qkv * 4)?,
-                    a_log: weight_arena.reserve(gdn_vh * 4)?,
-                    dt_bias: weight_arena.reserve(gdn_vh * 4)?,
-                    norm_w: weight_arena.reserve(gdn_hd * 4)?,
-                    out: LinearAlloc::reserve_probed(
-                        &mut weight_arena,
-                        &loader,
-                        &format!("{lp}.linear_attn.out_proj"),
-                        TensorDType::W4A16G128,
-                        hidden,
-                        gdn_v,
-                    )?,
-                }
-            } else {
-                LayerBranchAllocs::FullAttn {
-                    qkv: QkvWeight::reserve_probed(
-                        &mut weight_arena,
-                        &loader,
-                        &lp,
-                        qkv_dim,
-                        hidden,
-                    )?,
-                    gate: LinearAlloc::reserve_probed(
-                        &mut weight_arena,
-                        &loader,
-                        &format!("{lp}.self_attn.q_proj"),
-                        TensorDType::W4A16G128,
-                        q_dim,
-                        hidden,
-                    )?,
-                    q_norm: weight_arena.reserve(head_dim * 4)?,
-                    k_norm: weight_arena.reserve(head_dim * 4)?,
-                    o: LinearAlloc::reserve_probed(
-                        &mut weight_arena,
-                        &loader,
-                        &format!("{lp}.self_attn.o_proj"),
-                        TensorDType::W4A16G128,
-                        hidden,
-                        q_dim,
-                    )?,
-                }
-            };
-            layer_allocs.push(Q38LayerAllocs {
-                attn_norm,
-                mlp_norm,
-                mlp,
-                branch,
-            });
-        }
-        weight_arena.materialize(&ctx)?;
-
-        // Pass 2: stream layer-by-layer (`+1.0` RMSNorm shift on all norms EXCEPT `linear_attn.norm.weight`).
         let final_norm_key = loader
             .find_first(&["model.language_model.norm.weight", "model.norm.weight"])
             .ok_or_else(|| {
                 EngineError::Runtime("missing norm.weight in Qwen3.8 HF directory".into())
             })?;
-        let mut layers = Vec::with_capacity(n_layers);
-        let (mut gdn_seq, mut kv_seq) = (0usize, 0usize);
-        let (mut need_qkv_planar, mut need_nvfp4_seq) = (false, false);
+        let num_gdn_layers = (0..n_layers)
+            .filter(|&l| cfg.is_gdn_layer(l as u32))
+            .count();
 
-        let final_norm = with_upload_ring(&ctx, list, |ring, list| {
-            let mut up = ArenaUploader::new(&mut weight_arena, list, ring, &loader, fp8_block);
-            let final_norm = up.norm(final_norm_key, true, final_norm_a)?;
-            for (l, a) in layer_allocs.iter().enumerate() {
-                let lp = format!("{layer_prefix}{l}");
-                let is_gdn = matches!(a.branch, LayerBranchAllocs::Gdn { .. });
-                let mut lw = Q38LayerWeights {
-                    is_gdn,
-                    attn_norm: up.norm(
-                        &format!("{lp}.input_layernorm.weight"),
-                        true,
-                        a.attn_norm,
-                    )?,
-                    mlp_norm: up.norm(
-                        &format!("{lp}.post_attention_layernorm.weight"),
-                        true,
-                        a.mlp_norm,
-                    )?,
-                    mlp: DenseMlpWeights::upload_from_hf(&mut up, &lp, a.mlp)?,
-                    ..Default::default()
-                };
-                need_nvfp4_seq |= lw.mlp.gate_up_is_nvfp4();
-                if is_gdn {
-                    lw.gdn_layer_idx = gdn_seq;
-                    gdn_seq += 1;
-                } else {
-                    lw.kv_layer_idx = kv_seq;
-                    kv_seq += 1;
-                }
-
-                match &a.branch {
-                    LayerBranchAllocs::Gdn {
-                        qkv,
-                        qkv_w_bytes,
-                        qkv_s_bytes,
-                        z_fused,
-                        z,
-                        a_w,
-                        b_w,
-                        conv_w,
-                        a_log,
-                        dt_bias,
-                        norm_w,
-                        out,
-                    } => {
-                        lw.gdn_qkv = up.linear(
-                            *qkv,
-                            &format!("{lp}.linear_attn.in_proj_qkv"),
-                            TensorDType::W4A16G128,
-                        )?;
-                        let gz = load_linear(
+        // Two-pass declarative reserve + stream (`+1.0` RMSNorm shift on all norms EXCEPT `linear_attn.norm.weight`).
+        let tp = run_two_pass(
+            &ctx,
+            list,
+            DeviceArena::new(),
+            Some(&loader),
+            fp8_block,
+            |p| {
+                let final_norm = p.norm(final_norm_key, true, hidden)?;
+                let mut layers = Vec::with_capacity(n_layers);
+                let (mut gdn_seq, mut kv_seq) = (0usize, 0usize);
+                for l in 0..n_layers {
+                    let lp = format!("{layer_prefix}{l}");
+                    let is_gdn = cfg.is_gdn_layer(l as u32);
+                    let mut lw = Q38LayerWeights {
+                        is_gdn,
+                        attn_norm: p.norm(&format!("{lp}.input_layernorm.weight"), true, hidden)?,
+                        mlp_norm: p.norm(
+                            &format!("{lp}.post_attention_layernorm.weight"),
+                            true,
+                            hidden,
+                        )?,
+                        mlp: DenseMlpWeights::load_pass(p, &lp, inter, hidden)?,
+                        ..Default::default()
+                    };
+                    if is_gdn {
+                        lw.gdn_layer_idx = gdn_seq;
+                        gdn_seq += 1;
+                        let qkv_k = format!("{lp}.linear_attn.in_proj_qkv");
+                        let z_k = format!("{lp}.linear_attn.in_proj_z");
+                        let qkv_q = WeightQuant::from_tensor_dtype(probe_linear_dtype(
                             &loader,
-                            &format!("{lp}.linear_attn.in_proj_z"),
+                            &qkv_k,
                             TensorDType::W4A16G128,
-                            fp8_block,
-                        )?;
-                        lw.gdn_z = if *z_fused {
-                            let zw = lw.gdn_qkv.w.offset_bytes(*qkv_w_bytes);
-                            let zs = lw.gdn_qkv.s.offset_bytes(*qkv_s_bytes);
-                            let res = crate::lm_head::upload_packed_linear_arena(
-                                &mut weight_arena,
-                                list,
-                                ring,
-                                &gz,
-                                zw,
-                                zs,
-                            )?;
-                            up = ArenaUploader::new(
-                                &mut weight_arena,
-                                list,
-                                ring,
-                                &loader,
-                                fp8_block,
-                            );
-                            res
+                        ))?;
+                        let z_q = WeightQuant::from_tensor_dtype(probe_linear_dtype(
+                            &loader,
+                            &z_k,
+                            TensorDType::W4A16G128,
+                        ))?;
+                        let (qkv_wb, qkv_sb) = (
+                            qkv_q.qweight_bytes(gdn_qkv, hidden),
+                            qkv_q.scale_bytes(gdn_qkv, hidden),
+                        );
+                        let (z_wb, z_sb) = (
+                            z_q.qweight_bytes(gdn_v, hidden),
+                            z_q.scale_bytes(gdn_v, hidden),
+                        );
+                        let z_fused =
+                            qkv_q == WeightQuant::W4A16G128 && z_q == WeightQuant::W4A16G128;
+                        if z_fused {
+                            let (aw, as_) =
+                                (p.step_alloc(qkv_wb + z_wb)?, p.step_alloc(qkv_sb + z_sb)?);
+                            if p.is_upload() {
+                                let gq = load_linear(
+                                    &loader,
+                                    &qkv_k,
+                                    TensorDType::W4A16G128,
+                                    fp8_block,
+                                )?;
+                                let gz =
+                                    load_linear(&loader, &z_k, TensorDType::W4A16G128, fp8_block)?;
+                                p.upload_with(|arena, list, ring| {
+                                    let w = DevSlice::from_alloc(arena, aw)?;
+                                    let s = DevSlice::from_alloc(arena, as_)?;
+                                    lw.gdn_qkv =
+                                        upload_packed_linear_arena(arena, list, ring, &gq, w, s)?;
+                                    lw.gdn_z = upload_packed_linear_arena(
+                                        arena,
+                                        list,
+                                        ring,
+                                        &gz,
+                                        w.offset_bytes(qkv_wb),
+                                        s.offset_bytes(qkv_sb),
+                                    )?;
+                                    Ok(())
+                                })?;
+                            }
                         } else {
-                            up.packed(*z, &gz)?
-                        };
-                        drop(gz);
-                        lw.gdn_a_w = up.f16(&format!("{lp}.linear_attn.in_proj_a.weight"), *a_w)?;
-                        lw.gdn_b_w = up.f16(&format!("{lp}.linear_attn.in_proj_b.weight"), *b_w)?;
-                        let (_, _, conv_tm) = load_conv1d_tap_major_f32(
-                            &loader,
-                            &format!("{lp}.linear_attn.conv1d.weight"),
+                            lw.gdn_qkv = p.linear_fixed(
+                                &qkv_k,
+                                qkv_q,
+                                TensorDType::W4A16G128,
+                                gdn_qkv,
+                                hidden,
+                            )?;
+                            lw.gdn_z =
+                                p.linear_fixed(&z_k, z_q, TensorDType::W4A16G128, gdn_v, hidden)?;
+                        }
+                        lw.gdn_a_w = p.f16(
+                            &format!("{lp}.linear_attn.in_proj_a.weight"),
+                            gdn_vh * hidden,
                         )?;
-                        lw.gdn_conv_w = up.bytes(*conv_w, bytemuck::cast_slice(&conv_tm))?;
-                        lw.gdn_a_log = up.f32(&format!("{lp}.linear_attn.A_log"), *a_log)?;
-                        lw.gdn_dt_bias = up.f32(&format!("{lp}.linear_attn.dt_bias"), *dt_bias)?;
+                        lw.gdn_b_w = p.f16(
+                            &format!("{lp}.linear_attn.in_proj_b.weight"),
+                            gdn_vh * hidden,
+                        )?;
+                        lw.gdn_conv_w = p.custom_f32s(gdn_conv_k * gdn_qkv, || {
+                            Ok(load_conv1d_tap_major_f32(
+                                &loader,
+                                &format!("{lp}.linear_attn.conv1d.weight"),
+                            )?
+                            .2)
+                        })?;
+                        lw.gdn_a_log = p.f32(&format!("{lp}.linear_attn.A_log"), gdn_vh)?;
+                        lw.gdn_dt_bias = p.f32(&format!("{lp}.linear_attn.dt_bias"), gdn_vh)?;
                         // Standard ones-initialized RMSNormGated: NO +1.0 shift.
                         lw.gdn_norm_w =
-                            up.norm(&format!("{lp}.linear_attn.norm.weight"), false, *norm_w)?;
-                        lw.gdn_out = up.linear(
-                            *out,
-                            &format!("{lp}.linear_attn.out_proj"),
-                            TensorDType::W4A16G128,
-                        )?;
-                    }
-                    LayerBranchAllocs::FullAttn {
-                        qkv,
-                        gate,
-                        q_norm,
-                        k_norm,
-                        o,
-                    } => {
-                        let (q_p, gate_p) = load_deinterleaved_q_gate(
-                            &loader,
-                            &format!("{lp}.self_attn.q_proj"),
-                            n_heads,
-                            head_dim,
-                            TensorDType::W4A16G128,
-                            fp8_block,
-                        )?;
-                        let k_p = load_linear(
-                            &loader,
-                            &format!("{lp}.self_attn.k_proj"),
-                            TensorDType::W4A16G128,
-                            fp8_block,
-                        )?;
-                        let v_p = load_linear(
-                            &loader,
-                            &format!("{lp}.self_attn.v_proj"),
-                            TensorDType::W4A16G128,
-                            fp8_block,
-                        )?;
-                        let qkv_p = concat_packed_linears(&[q_p, k_p, v_p])?;
-                        let qkv_w = up.bytes(qkv.w, qkv_p.qweight_bytes())?;
-                        let qkv_s = up.bytes(qkv.s, qkv_p.scale_bytes())?;
-                        let qkv_gs = qkv_p.qkv_global_scales();
-                        let qkv_quant = WeightQuant::from_tensor_dtype(qkv_p.dtype())?;
-                        need_qkv_planar |=
-                            qkv_quant == WeightQuant::Nvfp4G16 && !qkv_scales_equal(qkv_gs);
-                        lw.qkv = QkvWeight {
-                            quant: qkv_quant,
-                            w: qkv_w,
-                            s: qkv_s,
-                            gs: qkv_gs,
+                            p.norm(&format!("{lp}.linear_attn.norm.weight"), false, gdn_hd)?;
+                        lw.gdn_out =
+                            p.linear_w4(&format!("{lp}.linear_attn.out_proj"), hidden, gdn_v)?;
+                    } else {
+                        lw.kv_layer_idx = kv_seq;
+                        kv_seq += 1;
+                        let (qp, kp, vp) = (
+                            format!("{lp}.self_attn.q_proj"),
+                            format!("{lp}.self_attn.k_proj"),
+                            format!("{lp}.self_attn.v_proj"),
+                        );
+                        let (aw, as_, agw, alloc_gs) = if p.is_upload() {
+                            (
+                                p.step_alloc(0)?,
+                                p.step_alloc(0)?,
+                                p.step_alloc(0)?,
+                                p.step_alloc(0)?,
+                            )
+                        } else {
+                            let qkv_q = WeightQuant::from_tensor_dtype(probe_qkv_dtype(
+                                &loader,
+                                &qp,
+                                &kp,
+                                &vp,
+                                TensorDType::W4A16G128,
+                            ))?;
+                            let gate_q = WeightQuant::from_tensor_dtype(probe_linear_dtype(
+                                &loader,
+                                &qp,
+                                TensorDType::W4A16G128,
+                            ))?;
+                            (
+                                p.step_alloc(qkv_q.qweight_bytes(qkv_dim, hidden))?,
+                                p.step_alloc(qkv_q.scale_bytes(qkv_dim, hidden))?,
+                                p.step_alloc(gate_q.qweight_bytes(q_dim, hidden))?,
+                                p.step_alloc(gate_q.scale_bytes(q_dim, hidden))?,
+                            )
                         };
-                        drop(qkv_p);
-                        lw.attn_gate = up.packed(*gate, &gate_p)?;
-                        drop(gate_p);
+                        if p.is_upload() {
+                            let (q_p, gate_p) = load_deinterleaved_q_gate(
+                                &loader,
+                                &qp,
+                                n_heads,
+                                head_dim,
+                                TensorDType::W4A16G128,
+                                fp8_block,
+                            )?;
+                            let k_p = load_linear(&loader, &kp, TensorDType::W4A16G128, fp8_block)?;
+                            let v_p = load_linear(&loader, &vp, TensorDType::W4A16G128, fp8_block)?;
+                            let qkv_p = concat_packed_linears(&[q_p, k_p, v_p])?;
+                            let qkv_w = p.upload_alloc(aw, qkv_p.qweight_bytes())?;
+                            let qkv_s = p.upload_alloc(as_, qkv_p.scale_bytes())?;
+                            let qkv_gs = qkv_p.qkv_global_scales();
+                            let qkv_quant = WeightQuant::from_tensor_dtype(qkv_p.dtype())?;
+                            p.need_qkv_planar |=
+                                qkv_quant == WeightQuant::Nvfp4G16 && !qkv_scales_equal(qkv_gs);
+                            lw.qkv = QkvWeight {
+                                quant: qkv_quant,
+                                w: qkv_w,
+                                s: qkv_s,
+                                gs: qkv_gs,
+                            };
+                            p.upload_with(|arena, list, ring| {
+                                let w = DevSlice::from_alloc(arena, agw)?;
+                                let s = DevSlice::from_alloc(arena, alloc_gs)?;
+                                lw.attn_gate =
+                                    upload_packed_linear_arena(arena, list, ring, &gate_p, w, s)?;
+                                Ok(())
+                            })?;
+                        }
                         lw.q_norm =
-                            up.norm(&format!("{lp}.self_attn.q_norm.weight"), true, *q_norm)?;
+                            p.norm(&format!("{lp}.self_attn.q_norm.weight"), true, head_dim)?;
                         lw.k_norm =
-                            up.norm(&format!("{lp}.self_attn.k_norm.weight"), true, *k_norm)?;
-                        lw.o_proj = up.linear(
-                            *o,
-                            &format!("{lp}.self_attn.o_proj"),
-                            TensorDType::W4A16G128,
-                        )?;
+                            p.norm(&format!("{lp}.self_attn.k_norm.weight"), true, head_dim)?;
+                        lw.o_proj =
+                            p.linear_w4(&format!("{lp}.self_attn.o_proj"), hidden, q_dim)?;
                     }
+                    layers.push(lw);
                 }
-                layers.push(lw);
-            }
-            Ok(final_norm)
-        })?;
+                Ok((final_norm, layers))
+            },
+        )?;
+        let (weight_arena, (final_norm, layers)) = (tp.arena, tp.value);
 
         let (conv_slot_bytes, rec_slot_bytes) =
             gdn_slot_state_bytes(num_gdn_layers, gdn_qkv, gdn_vh, gdn_hd);
@@ -606,30 +500,33 @@ impl Qwen38DenseTarget {
         }
         list.synchronize()?;
 
-        let mut ws_arena = DeviceArena::new();
-        let (a_res, a_nrm, a_gqkv, a_gqkvc, a_gz, a_ga, a_gb, a_gout) = (
-            ws_arena.reserve(prefill_chunk_m * hidden * 2)?,
-            ws_arena.reserve(prefill_chunk_m * hidden * 2)?,
-            ws_arena.reserve(prefill_chunk_m * gdn_qkv * 2)?,
-            ws_arena.reserve(prefill_chunk_m * gdn_qkv * 2)?,
-            ws_arena.reserve(prefill_chunk_m * gdn_v * 2)?,
-            ws_arena.reserve(prefill_chunk_m * gdn_vh * 2)?,
-            ws_arena.reserve(prefill_chunk_m * gdn_vh * 2)?,
-            ws_arena.reserve(prefill_chunk_m * gdn_v * 2)?,
-        );
-        let (a_qkv, a_agate, a_qrot, a_aout, a_mlp) = (
-            ws_arena.reserve(prefill_chunk_m * qkv_dim * 2)?,
-            ws_arena.reserve(prefill_chunk_m * q_dim * 2)?,
-            ws_arena.reserve(prefill_chunk_m * q_dim * 2)?,
-            ws_arena.reserve(prefill_chunk_m * q_dim * 2)?,
-            ws_arena.reserve(prefill_chunk_m * inter * 2)?,
-        );
-        let a_qkv_planar = reserve_if(
-            &mut ws_arena,
-            need_qkv_planar,
-            prefill_chunk_m * qkv_dim * 2,
+        let (
+            ws_arena,
+            [d_residual, d_norm, d_gdn_qkv, d_gdn_qkv_conv, d_gdn_z, d_gdn_a, d_gdn_b, d_gdn_out, d_qkv, d_attn_gate, d_q_rot, d_attn_out, d_mlp_mid, d_qkv_planar],
+        ) = alloc_arena_slices(
+            &ctx,
+            DeviceArena::new(),
+            [
+                prefill_chunk_m * hidden * 2,
+                prefill_chunk_m * hidden * 2,
+                prefill_chunk_m * gdn_qkv * 2,
+                prefill_chunk_m * gdn_qkv * 2,
+                prefill_chunk_m * gdn_v * 2,
+                prefill_chunk_m * gdn_vh * 2,
+                prefill_chunk_m * gdn_vh * 2,
+                prefill_chunk_m * gdn_v * 2,
+                prefill_chunk_m * qkv_dim * 2,
+                prefill_chunk_m * q_dim * 2,
+                prefill_chunk_m * q_dim * 2,
+                prefill_chunk_m * q_dim * 2,
+                prefill_chunk_m * inter * 2,
+                if tp.need_qkv_planar {
+                    prefill_chunk_m * qkv_dim * 2
+                } else {
+                    0
+                },
+            ],
         )?;
-        ws_arena.materialize(&ctx)?;
 
         let rot_dim = if cfg.partial_rotary_dim > 0 {
             cfg.partial_rotary_dim as usize
@@ -638,26 +535,27 @@ impl Qwen38DenseTarget {
         };
         let (d_rope_cos, d_rope_sin) =
             upload_rope_tables_buf(&ctx, list, max_ctx, rot_dim, cfg.rope_theta)?;
-        let nvfp4_seq = need_nvfp4_seq
+        let nvfp4_seq = tp
+            .need_nvfp4_seq
             .then(|| DenseNvfp4SeqBuf::allocate(&ctx, list, prefill_chunk_m.max(MAX_VERIFY_M)))
             .transpose()?;
         let ws = Q38Workspace {
             d_rope_cos,
             d_rope_sin,
-            d_residual: DevSlice::from_alloc(&ws_arena, a_res)?,
-            d_norm: DevSlice::from_alloc(&ws_arena, a_nrm)?,
-            d_gdn_qkv: DevSlice::from_alloc(&ws_arena, a_gqkv)?,
-            d_gdn_qkv_conv: DevSlice::from_alloc(&ws_arena, a_gqkvc)?,
-            d_gdn_z: DevSlice::from_alloc(&ws_arena, a_gz)?,
-            d_gdn_a: DevSlice::from_alloc(&ws_arena, a_ga)?,
-            d_gdn_b: DevSlice::from_alloc(&ws_arena, a_gb)?,
-            d_gdn_out: DevSlice::from_alloc(&ws_arena, a_gout)?,
-            d_qkv: DevSlice::from_alloc(&ws_arena, a_qkv)?,
-            d_qkv_planar: opt_slice(&ws_arena, a_qkv_planar)?,
-            d_attn_gate: DevSlice::from_alloc(&ws_arena, a_agate)?,
-            d_q_rot: DevSlice::from_alloc(&ws_arena, a_qrot)?,
-            d_attn_out: DevSlice::from_alloc(&ws_arena, a_aout)?,
-            d_mlp_mid: DevSlice::from_alloc(&ws_arena, a_mlp)?,
+            d_residual,
+            d_norm,
+            d_gdn_qkv,
+            d_gdn_qkv_conv,
+            d_gdn_z,
+            d_gdn_a,
+            d_gdn_b,
+            d_gdn_out,
+            d_qkv,
+            d_qkv_planar,
+            d_attn_gate,
+            d_q_rot,
+            d_attn_out,
+            d_mlp_mid,
             nvfp4_seq,
             h_embed_stage: PinnedHostBuffer::alloc_aligned(&ctx, prefill_chunk_m * hidden * 2)?,
         };
@@ -687,22 +585,19 @@ impl Qwen38DenseTarget {
             "qwen38-dense|fp={}|ctx={max_ctx}|l={}|h={}",
             manifest.fingerprint, cfg.num_hidden_layers, cfg.hidden_size
         );
-        let nvme_cache = NvmeStateCache::open(
-            opts.kv_cache_dir.as_deref(),
-            opts.kv_cache_disk_gb,
-            opts.kv_cache_ttl_hours,
+        let (nvme_cache, nvme_stage) = NvmeStateCache::open_staged(
+            (
+                opts.kv_cache_dir.as_deref(),
+                opts.kv_cache_disk_gb,
+                opts.kv_cache_ttl_hours,
+            ),
             fp,
-        )?;
-        let nvme_stage = if nvme_cache.enabled() {
-            let stage_bytes = kv
-                .bytes_per_page()
+            &ctx,
+            kv.bytes_per_page()
                 .max(conv_slot_bytes.min(NVME_STAGE_CAP_BYTES))
                 .max(rec_slot_bytes.min(NVME_STAGE_CAP_BYTES))
-                .max(64 * 1024);
-            Some(PinnedHostBuffer::alloc_aligned(&ctx, stage_bytes)?)
-        } else {
-            None
-        };
+                .max(64 * 1024),
+        )?;
 
         Ok(Self {
             model_name,

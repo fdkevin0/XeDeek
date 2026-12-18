@@ -14,7 +14,7 @@ use xedeek_core::TensorDType;
 use xedeek_cpu_moe::MoeWeightFormat;
 use xedeek_l0::{
     ArenaAlloc, ComputeSink, DeviceArena, DeviceBuffer, Event, EventPool, HotKernel, ImmediateList,
-    KernelCatalog, KernelUnit, L0Context, L0Error, L0Result, L0Runtime, PinnedHostBuffer,
+    KernelCatalog, L0Context, L0Error, L0Result, L0Runtime, PinnedHostBuffer,
 };
 use xedeek_runtime::api::{GenMetrics, GenerateRequest, ResponseFormatMode, TokenBatch};
 use xedeek_runtime::sampler::{
@@ -143,6 +143,66 @@ impl DevSlice {
             signal,
             wait,
         )
+    }
+
+    /// Enqueues a device-to-device copy from `self` into `dst[dst_offset..dst_offset + len]`.
+    pub fn copy_d2d_to_buf(
+        self,
+        arena: &DeviceArena,
+        list: &mut ImmediateList,
+        dst: &mut DeviceBuffer,
+        dst_offset: usize,
+        len: usize,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        let slab = arena.slab(self.alloc.slab_idx)?;
+        list.copy_d2d_at(
+            dst,
+            dst_offset,
+            slab,
+            self.alloc.offset + self.inner_off,
+            len,
+            signal,
+            wait,
+        )
+    }
+
+    /// Enqueues a device-to-device copy from `src[src_offset..src_offset + len]` into `self`.
+    pub fn copy_d2d_from_buf(
+        self,
+        arena: &mut DeviceArena,
+        list: &mut ImmediateList,
+        src: &DeviceBuffer,
+        src_offset: usize,
+        len: usize,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        let slab = arena.slab_mut(self.alloc.slab_idx)?;
+        list.copy_d2d_at(
+            slab,
+            self.alloc.offset + self.inner_off,
+            src,
+            src_offset,
+            len,
+            signal,
+            wait,
+        )
+    }
+
+    /// Zero-fills `len` bytes starting at `self` inside `arena`.
+    pub fn fill_zero(
+        self,
+        arena: &mut DeviceArena,
+        list: &mut ImmediateList,
+        len: usize,
+    ) -> L0Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let slab = arena.slab_mut(self.alloc.slab_idx)?;
+        list.fill_zero_at(slab, self.alloc.offset + self.inner_off, len, None, &[])
     }
 }
 
@@ -1002,15 +1062,7 @@ pub fn capture_aux_slice<S: ComputeSink + ?Sized>(
         m > 0 && hidden > 0 && (hidden % 128) == 0 && num_aux > 0 && (0..num_aux).contains(&aux_slot),
         "capture_aux_slice invalid dims: m={m}, hidden={hidden}, num_aux={num_aux}, aux_slot={aux_slot}"
     );
-    let kernel = catalog.hot_or_find(
-        Some(HotKernel::CaptureAuxSlice),
-        KernelUnit::NormsRope,
-        |k| {
-            k.execution_env().simd_size == 1
-                && k.name().contains("launch_capture_aux_slice")
-                && k.name().contains("nd_itemILi2EEEE_")
-        },
-    )?;
+    let kernel = catalog.hot_kernel(HotKernel::CaptureAuxSlice)?;
     let chunks = hidden / 128;
     let args = xedeek_l0::launch_args![
         i32: chunks, i32: hidden, i32: num_aux, i32: aux_slot, ptr: residual, ptr: aux_hidden,
@@ -1027,6 +1079,30 @@ pub(crate) const fn expert_quant_cpu_moe_fmt(quant: ExpertQuant) -> Option<MoeWe
         ExpertQuant::W3A16G64 => Some(MoeWeightFormat::W3A16G64),
         ExpertQuant::W4A16G128 => Some(MoeWeightFormat::W4A16G128),
         ExpertQuant::Nvfp4G16 => None,
+    }
+}
+
+/// Converts a `W3A16G64`/`W4A16G128` [`TensorDType`] into [`MoeWeightFormat`].
+pub(crate) fn tensor_dtype_cpu_moe_fmt(dt: TensorDType) -> Result<MoeWeightFormat, EngineError> {
+    ExpertQuant::from_tensor_dtype(dt)
+        .ok()
+        .and_then(expert_quant_cpu_moe_fmt)
+        .ok_or_else(|| EngineError::Runtime(format!("unsupported MoE weight dtype {dt:?}")))
+}
+
+/// Unpacks a [`xedeek_hf::PackedExpertBank`] into `(qw, f16_sc, nvfp4_sc, nvfp4_global_scales)`.
+pub(crate) fn split_expert_bank(
+    bank: xedeek_hf::PackedExpertBank,
+) -> (Vec<u32>, Vec<u16>, Vec<u8>, Vec<f32>) {
+    match bank {
+        xedeek_hf::PackedExpertBank::W4a16 { qw, sc, .. }
+        | xedeek_hf::PackedExpertBank::W3a16 { qw, sc, .. } => (qw, sc, Vec::new(), Vec::new()),
+        xedeek_hf::PackedExpertBank::Nvfp4 {
+            qw,
+            sc,
+            global_scales,
+            ..
+        } => (qw, Vec::new(), sc, global_scales),
     }
 }
 

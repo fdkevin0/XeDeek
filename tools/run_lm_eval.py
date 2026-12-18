@@ -23,7 +23,6 @@ from _env import strip_socks_proxy_env
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1/chat/completions"
 DEFAULT_MODEL_NAME = "qwen4-35b-a3b"
 DEFAULT_OUTPUT_DIR = Path("bench/eval_results")
-
 SUITES: dict[str, tuple[str, int | None]] = {
     "quick": ("gsm8k", 20),
     "standard": ("gsm8k,ifeval", 100),
@@ -46,8 +45,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="Run lm_eval against a XeDeek OpenAI endpoint via uvx."
     )
     ap.add_argument("--suite", choices=tuple(SUITES), default="quick")
-    ap.add_argument("--tasks", default=None, help="Comma-separated tasks overriding --suite.")
-    ap.add_argument("--limit", type=int, default=None, help="Max samples per task.")
+    ap.add_argument("--tasks", default=None)
+    ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--base-url", default=DEFAULT_BASE_URL)
     ap.add_argument("--model-name", "--model", dest="model_name", default=DEFAULT_MODEL_NAME)
     ap.add_argument("--num-concurrent", type=int, default=1)
@@ -84,16 +83,15 @@ def build_command(
         raise ValueError("--max-gen-toks must be >= 1")
     if limit is not None and limit < 1:
         raise ValueError("--limit must be >= 1")
-
     if tasks is not None:
-        effective_tasks, effective_limit = tasks.strip(), limit
-        if not effective_tasks:
+        eff_tasks, eff_limit = tasks.strip(), limit
+        if not eff_tasks:
             raise ValueError("--tasks must not be empty")
     else:
-        effective_tasks, default_limit = SUITES[suite]
-        effective_limit = limit if limit is not None else default_limit
+        eff_tasks, def_lim = SUITES[suite]
+        eff_limit = limit if limit is not None else def_lim
 
-    model_args = f"model={model_name},base_url={base_url},num_concurrent={num_concurrent},tokenized_requests=False"
+    margs = f"model={model_name},base_url={base_url},num_concurrent={num_concurrent},tokenized_requests=False"
     cmd = [
         "uvx",
         "--from",
@@ -102,9 +100,9 @@ def build_command(
         "--model",
         "local-chat-completions",
         "--model_args",
-        model_args,
+        margs,
         "--tasks",
-        effective_tasks,
+        eff_tasks,
         "--gen_kwargs",
         f"max_gen_toks={max_gen_toks}",
         "--output_path",
@@ -112,8 +110,8 @@ def build_command(
     ]
     if apply_chat_template:
         cmd.append("--apply_chat_template")
-    if effective_limit is not None:
-        cmd.extend(["--limit", str(effective_limit)])
+    if eff_limit is not None:
+        cmd.extend(["--limit", str(eff_limit)])
     return cmd
 
 
@@ -130,9 +128,9 @@ def check_health(base_url: str, timeout: float = 5.0) -> tuple[bool, str]:
     try:
         with urllib.request.urlopen(
             urllib.request.Request(url, method="GET"), timeout=timeout
-        ) as resp:
-            status = getattr(resp, "status", 200)
-            return (200 <= status < 300, f"Health check ({status}) at {url}")
+        ) as r:
+            st = getattr(r, "status", 200)
+            return (200 <= st < 300, f"Health check ({st}) at {url}")
     except urllib.error.HTTPError as exc:
         return False, f"Health check failed with HTTP {exc.code} at {url}: {exc.reason}"
     except (urllib.error.URLError, OSError) as exc:
@@ -144,41 +142,33 @@ def parse_eval_summary(payload: Mapping[str, Any]) -> list[MetricRow]:
     if not isinstance(results, Mapping):
         return []
     rows: list[MetricRow] = []
-    for task_name, metrics in results.items():
+    for task, metrics in results.items():
         if not isinstance(metrics, Mapping):
             continue
-        for key, raw_val in metrics.items():
+        for key, val in metrics.items():
             if (
                 not isinstance(key, str)
                 or key == "alias"
-                or isinstance(raw_val, bool)
-                or not isinstance(raw_val, (int, float))
+                or isinstance(val, bool)
+                or not isinstance(val, (int, float))
             ):
                 continue
-            metric_name, sep, filter_name = key.partition(",")
-            if metric_name.endswith("_stderr"):
+            mname, sep, fname = key.partition(",")
+            if mname.endswith("_stderr"):
                 continue
-            raw_se = metrics.get(
-                f"{metric_name}_stderr,{filter_name}" if sep else f"{metric_name}_stderr"
-            )
+            se = metrics.get(f"{mname}_stderr,{fname}" if sep else f"{mname}_stderr")
             stderr = (
-                float(raw_se)
-                if not isinstance(raw_se, bool) and isinstance(raw_se, (int, float))
-                else None
+                float(se) if not isinstance(se, bool) and isinstance(se, (int, float)) else None
             )
-            rows.append(
-                MetricRow(
-                    str(task_name), metric_name, filter_name or "none", float(raw_val), stderr
-                )
-            )
+            rows.append(MetricRow(str(task), mname, fname or "none", float(val), stderr))
     return rows
 
 
 def format_summary_table(rows: Sequence[MetricRow]) -> str:
     if not rows:
         return "No numeric evaluation metrics found in results JSON."
-    headers = ("Task", "Metric", "Filter", "Score", "Stderr")
-    table = [
+    hdrs = ("Task", "Metric", "Filter", "Score", "Stderr")
+    tbl = [
         (
             r.task,
             r.metric,
@@ -188,17 +178,12 @@ def format_summary_table(rows: Sequence[MetricRow]) -> str:
         )
         for r in rows
     ]
-    widths = [max(len(headers[i]), *(len(r[i]) for r in table)) for i in range(len(headers))]
+    ws = [max(len(hdrs[i]), *(len(r[i]) for r in tbl)) for i in range(5)]
 
-    def _fmt(cols: Sequence[str]) -> str:
-        return " | ".join(
-            cols[i].rjust(widths[i]) if i >= 3 else cols[i].ljust(widths[i])
-            for i in range(len(cols))
-        )
+    def _row(c: Sequence[str]) -> str:
+        return " | ".join(c[i].rjust(ws[i]) if i >= 3 else c[i].ljust(ws[i]) for i in range(5))
 
-    return "\n".join(
-        [_fmt(headers), "-+-".join("-" * w for w in widths), *(_fmt(r) for r in table)]
-    )
+    return "\n".join([_row(hdrs), "-+-".join("-" * w for w in ws), *(_row(r) for r in tbl)])
 
 
 def main(
@@ -226,36 +211,32 @@ def main(
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
-    effective_env = build_env(os.environ if env is None else env, args.hf_endpoint)
+    eff_env = build_env(os.environ if env is None else env, args.hf_endpoint)
     if args.dry_run:
-        hf_ep = effective_env.get("HF_ENDPOINT")
-        prefix = f"HF_ENDPOINT={shlex.quote(hf_ep)} " if hf_ep else ""
-        print(f"{prefix}{shlex.join(cmd)}")
+        ep = eff_env.get("HF_ENDPOINT")
+        print(f"{f'HF_ENDPOINT={shlex.quote(ep)} ' if ep else ''}{shlex.join(cmd)}")
         return 0
-
     ok, msg = (check_health if health_checker is None else health_checker)(args.base_url)
     if not ok:
         print(f"Error: {msg}", file=sys.stderr)
         return 1
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    started_at = time.time() - 1.0
-    run_fn = runner or (lambda c, e: subprocess.run(c, env=e, check=False).returncode)
-    rc = run_fn(cmd, effective_env)
+    started = time.time() - 1.0
+    rc = (runner or (lambda c, e: subprocess.run(c, env=e, check=False).returncode))(cmd, eff_env)
     if rc != 0:
         return rc
-
-    candidates = [
+    cands = [
         (p.stat().st_mtime, p)
         for p in args.output_dir.rglob("results*.json")
-        if p.is_file() and p.stat().st_mtime >= started_at
+        if p.is_file() and p.stat().st_mtime >= started
     ]
-    if not candidates:
+    if not cands:
         print(f"Warning: no results*.json found under {args.output_dir}", file=sys.stderr)
         return 0
-    results_path = max(candidates, key=lambda item: item[0])[1]
-    rows = parse_eval_summary(json.loads(results_path.read_text(encoding="utf-8")))
-    print(f"\n=== lm-evaluation-harness summary ({results_path}) ===\n{format_summary_table(rows)}")
+    rp = max(cands, key=lambda item: item[0])[1]
+    rows = parse_eval_summary(json.loads(rp.read_text(encoding="utf-8")))
+    print(f"\n=== lm-evaluation-harness summary ({rp}) ===\n{format_summary_table(rows)}")
     return 0
 
 

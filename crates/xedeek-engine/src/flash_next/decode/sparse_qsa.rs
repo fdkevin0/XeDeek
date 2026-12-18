@@ -96,23 +96,21 @@ fn launch_qknorm_prope_kvwrite(
     let list = model.runtime.compute()?;
     xedeek_l0::AttnKernels::new(&model.catalog).qknorm_prope_kvwrite(
         list,
-        call.qkv,
-        dl.q_norm.opt_addr(),
-        dl.k_norm.opt_addr(),
-        rc,
-        rs,
-        call.target.q_rot,
-        dst.p[0],
-        dst.p[1],
-        dst.p[2],
-        dst.p[3],
-        dst.pt,
-        call.m as i32,
-        call.pos_start as i32,
-        None,
-        n_heads,
-        n_kv,
-        eps,
+        &xedeek_l0::QknormPropeKvwriteArgs {
+            qkv: call.qkv,
+            q_norm: dl.q_norm.opt_addr(),
+            k_norm: dl.k_norm.opt_addr(),
+            rope_cos: rc,
+            rope_sin: rs,
+            q_out: call.target.q_rot,
+            kv: dst.to_paged_kv_bufs(),
+            m: call.m as i32,
+            pos_start_imm: call.pos_start as i32,
+            pos_start_dev: None,
+            n_heads,
+            n_kv_heads: n_kv,
+            eps,
+        },
         None,
         &[],
     )?;
@@ -216,18 +214,16 @@ pub(crate) fn run_in_vram_sparse_qsa(
     has_gate: bool,
     gate_type: AttnGateType,
 ) -> Result<(), EngineError> {
-    let gate = has_gate.then_some(model.ws.attn_gate.addr);
-    let target = SparseDecodeTarget::from_model(
-        model,
-        model.ws.q_rot.addr,
-        gate,
-        model.ws.attn_out.addr,
-        gate_type,
-    );
     let call = QsaCall {
         slot: 0,
         qkv: model.ws.qkv.addr,
-        target,
+        target: SparseDecodeTarget::from_model(
+            model,
+            model.ws.q_rot.addr,
+            has_gate.then_some(model.ws.attn_gate.addr),
+            model.ws.attn_out.addr,
+            gate_type,
+        ),
         idx_qk: idx_qk_src,
         k_idx_cache: dl.qsa_k_idx_cache,
         pos_start,
@@ -236,12 +232,12 @@ pub(crate) fn run_in_vram_sparse_qsa(
     run_in_vram_sparse_qsa_impl(model, dl, call)
 }
 
-/// Runs `m = 1` in-VRAM sparse QSA for one row of an `M = B` batched decode on `slot`.
+/// Runs `m = 1` sparse QSA (host-migrated or in-VRAM) for one row of a decode/prefill batch on `slot`.
 #[expect(
     clippy::too_many_arguments,
     reason = "pub(crate) batched-decode row-slot entry point matching decode/{mod,batch}.rs callers"
 )]
-pub(crate) fn run_in_vram_sparse_qsa_row_slot(
+pub(crate) fn run_sparse_qsa_row_slot(
     model: &mut LoadedModel,
     slot: usize,
     dl: &LayerDeviceWeights,
@@ -253,19 +249,28 @@ pub(crate) fn run_in_vram_sparse_qsa_row_slot(
     k_idx_cache: DevSlice,
     pos: usize,
     gate_type: AttnGateType,
+    host_migrated: bool,
 ) -> Result<(), EngineError> {
-    let target =
-        SparseDecodeTarget::from_model(model, q_rot_addr, gate_addr, attn_out_addr, gate_type);
     let call = QsaCall {
         slot,
         qkv: qkv_addr,
-        target,
+        target: SparseDecodeTarget::from_model(
+            model,
+            q_rot_addr,
+            gate_addr,
+            attn_out_addr,
+            gate_type,
+        ),
         idx_qk: idx_qk_addr,
         k_idx_cache,
         pos_start: pos,
         m: 1,
     };
-    run_in_vram_sparse_qsa_impl(model, dl, call)
+    if host_migrated {
+        run_host_sparse_qsa_impl(model, dl, call, false)
+    } else {
+        run_in_vram_sparse_qsa_impl(model, dl, call)
+    }
 }
 
 fn run_in_vram_sparse_qsa_impl(
@@ -280,22 +285,20 @@ fn run_in_vram_sparse_qsa_impl(
     let list = model.runtime.compute()?;
     xedeek_l0::AttnKernels::new(&model.catalog).gqa_sparse_decode_256_split(
         list,
-        t.q_rot,
-        t.gate,
-        vram.p[0],
-        vram.p[1],
-        vram.p[2],
-        vram.p[3],
-        vram.pt,
-        model.ws.qsa_indices.addr,
-        model.ws.qsa_count.addr,
-        budget as i32,
+        &xedeek_l0::GqaSparseDecode256Args {
+            q_rot: t.q_rot,
+            attn_gate: t.gate,
+            kv: vram.to_paged_kv_bufs(),
+            row_slots: model.ws.qsa_indices.addr,
+            row_counts: model.ws.qsa_count.addr,
+            row_slot_stride: budget as i32,
+            attn_out: t.attn_out,
+            m: call.m as i32,
+            n_heads: t.n_heads,
+            n_kv_heads: t.n_kv,
+            gate_type: t.gate_type,
+        },
         model.ws.gqa_split_scratch.addr,
-        t.attn_out,
-        call.m as i32,
-        t.n_heads,
-        t.n_kv,
-        t.gate_type,
         None,
         &[],
     )?;
@@ -350,38 +353,6 @@ pub(crate) fn run_host_sparse_qsa_rows(
     run_host_sparse_qsa_impl(model, dl, call, true)
 }
 
-/// Runs `m = 1` host-migrated USM sparse QSA for one row of an `M = B` batched decode on `slot`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "pub(crate) batched-decode row-slot entry point matching decode/{mod,batch}.rs callers"
-)]
-pub(crate) fn run_host_sparse_qsa_row_slot(
-    model: &mut LoadedModel,
-    slot: usize,
-    dl: &LayerDeviceWeights,
-    qkv_addr: u64,
-    q_rot_addr: u64,
-    gate_addr: Option<u64>,
-    attn_out_addr: u64,
-    idx_qk_addr: u64,
-    k_idx_cache: DevSlice,
-    pos: usize,
-    gate_type: AttnGateType,
-) -> Result<(), EngineError> {
-    let target =
-        SparseDecodeTarget::from_model(model, q_rot_addr, gate_addr, attn_out_addr, gate_type);
-    let call = QsaCall {
-        slot,
-        qkv: qkv_addr,
-        target,
-        idx_qk: idx_qk_addr,
-        k_idx_cache,
-        pos_start: pos,
-        m: 1,
-    };
-    run_host_sparse_qsa_impl(model, dl, call, false)
-}
-
 fn run_host_sparse_qsa_impl(
     model: &mut LoadedModel,
     dl: &LayerDeviceWeights,
@@ -424,27 +395,17 @@ fn run_host_sparse_qsa_impl(
         return dispatch_nvme_sliding_window(model, &ctx, call.pos_start, call.m);
     }
     if !use_vram_prefix {
-        let list = model.runtime.compute()?;
-        xedeek_l0::AttnKernels::new(&model.catalog).gqa_decode_256(
-            list,
+        return super::dispatch_gqa_decode_256(
+            model,
+            host.to_paged_kv_bufs(),
             t.q_rot,
             t.gate,
-            host.p[0],
-            host.p[1],
-            host.p[2],
-            host.p[3],
-            host.pt,
             t.attn_out,
             1,
             call.pos_start as i32,
-            None,
-            t.n_heads,
-            t.n_kv,
             t.gate_type,
-            None,
-            &[],
-        )?;
-        return Ok(());
+            false,
+        );
     }
 
     // Indexer-free sliding-window fallback (zero CPU KV gather/scatter and zero ev_qsa_sync.wait).

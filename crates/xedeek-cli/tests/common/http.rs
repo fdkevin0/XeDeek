@@ -1,24 +1,23 @@
-//! Shared loopback HTTP/1.1 test server and `xedeek` subprocess helpers for
-//! `qualify_integration` and `bench_serve_integration`.
+//! Shared loopback HTTP/1.1 test server and HTTP client/response helpers for `xedeek-cli` tests.
 
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::process::{Command as StdCommand, Output};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper::server::conn::http1;
+use hyper::client::conn::http1 as client_http1;
+use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper::{header, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use serde_json::Value;
-use tokio::net::TcpListener;
+use serde_json::{json, Value};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
-use xedeek_cli::{OpenAiQualifyClient, ResponseMode};
+use xedeek_cli::HttpDaemonClient;
 
 pub struct LoopbackHttpServer {
     addr: SocketAddr,
@@ -49,7 +48,7 @@ impl LoopbackHttpServer {
                         tokio::spawn(async move {
                             let io = TokioIo::new(stream);
                             let svc = service_fn(move |req| h(req));
-                            let _ = http1::Builder::new().serve_connection(io, svc).await;
+                            let _ = server_http1::Builder::new().serve_connection(io, svc).await;
                         });
                     }
                 }
@@ -60,6 +59,10 @@ impl LoopbackHttpServer {
             addr,
             shutdown_tx: Some(shutdown_tx),
         }
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
     }
 
     pub fn base_url(&self) -> String {
@@ -75,47 +78,83 @@ impl Drop for LoopbackHttpServer {
     }
 }
 
-pub fn json_response(status: StatusCode, body: &Value) -> Response<Full<Bytes>> {
-    let raw = serde_json::to_vec(body).expect("serialize JSON response");
+pub fn bytes_response(
+    status: StatusCode,
+    content_type: &str,
+    body: impl Into<Bytes>,
+) -> Response<Full<Bytes>> {
     Response::builder()
         .status(status)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from(raw)))
-        .expect("build JSON HTTP response")
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Full::new(body.into()))
+        .expect("build HTTP response")
 }
 
-pub fn sse_response(payload: String) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/event-stream")
-        .body(Full::new(Bytes::from(payload)))
-        .expect("build SSE HTTP response")
+pub fn json_response(status: StatusCode, body: &Value) -> Response<Full<Bytes>> {
+    let raw = serde_json::to_vec(body).expect("serialize JSON response");
+    bytes_response(status, "application/json", raw)
 }
 
-pub fn make_client(
-    url: &str,
-    model: &str,
-    api_key: Option<&str>,
-    mode: ResponseMode,
-) -> OpenAiQualifyClient {
-    OpenAiQualifyClient::new(
-        url,
-        model,
-        Duration::from_secs(10),
-        api_key.map(str::to_owned),
-        mode,
+pub fn sse_response(payload: impl Into<Bytes>) -> Response<Full<Bytes>> {
+    bytes_response(StatusCode::OK, "text/event-stream", payload)
+}
+
+pub fn not_found() -> Response<Full<Bytes>> {
+    json_response(
+        StatusCode::NOT_FOUND,
+        &json!({ "error": { "message": "not found" } }),
     )
-    .expect("build OpenAI client")
 }
 
-pub async fn run_xedeek_args(args: Vec<String>) -> Output {
-    tokio::task::spawn_blocking(move || {
-        StdCommand::new(env!("CARGO_BIN_EXE_xedeek"))
-            .args(&args)
-            .env_clear()
-            .output()
-            .expect("spawn xedeek")
+pub fn check_bearer(req: &Request<Incoming>, expected: &str) -> Option<Response<Full<Bytes>>> {
+    let auth = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    (auth != Some(format!("Bearer {expected}").as_str())).then(|| {
+        json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": { "message": "unauthorized" } }),
+        )
     })
-    .await
-    .expect("join xedeek command")
+}
+
+pub async fn read_json_body(req: Request<Incoming>) -> Value {
+    let raw = req
+        .into_body()
+        .collect()
+        .await
+        .expect("read request body")
+        .to_bytes();
+    serde_json::from_slice(&raw).unwrap_or(Value::Null)
+}
+
+pub async fn http_get_json(addr: SocketAddr, path: &str) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(addr).await.expect("TCP connect");
+    let (mut sender, conn) = client_http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("HTTP/1.1 handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("http://localhost{path}"))
+        .header(header::HOST, "localhost")
+        .body(Full::new(Bytes::new()))
+        .expect("build GET request");
+    let resp = sender.send_request(req).await.expect("send GET request");
+    let status = resp.status();
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("read body")
+        .to_bytes();
+    (status, serde_json::from_slice(&body).expect("parse JSON"))
+}
+
+pub fn make_client(url: &str, api_key: Option<&str>) -> HttpDaemonClient {
+    HttpDaemonClient::new(url, Duration::from_secs(10), api_key.map(str::to_owned))
+        .expect("build HTTP daemon client")
 }

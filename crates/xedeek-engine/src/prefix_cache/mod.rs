@@ -16,11 +16,11 @@ use crate::dflash2::DFlash2Runner;
 use crate::flash_next::model_types::{FlashNextLoadOptions, LoadedModel};
 use crate::flash_next::runtime_ops::{reset_slot_state, reset_states};
 use crate::flash_next::verify::VerifyWorkspace;
-use crate::kv::NvmePrefixStore;
+use crate::models::nvme_cache::NvmeStateCache;
 use crate::EngineError;
 use store::{
     compute_state_layout, finalize_staged_checkpoint, load_nvme_snapshot, match_nvme_meta,
-    open_nvme_store, AuxTailSnapshot, PrefixSnapshot, StagedSnapshot,
+    AuxTailSnapshot, PrefixSnapshot, StagedSnapshot,
 };
 use transfer::{
     capture_tail_aux, ensure_stage_buf, restore_snapshot_slot, stage_snapshot_d2h_slot,
@@ -54,8 +54,7 @@ pub struct PrefixCacheStats {
 
 /// Manages 2-tier L1 VRAM in-place sequence reuse and L2 NVMe `DirectBlockIo` persistence.
 pub struct PrefixCacheManager {
-    model_fingerprint: String,
-    nvme: Option<NvmePrefixStore>,
+    nvme: NvmeStateCache,
     stage: Option<PinnedHostBuffer>,
     l1_resident_tokens: Vec<i32>,
     l1_last_first_tok: Option<i32>,
@@ -72,9 +71,14 @@ impl PrefixCacheManager {
         model: &mut LoadedModel,
         opts: &FlashNextLoadOptions,
     ) -> Result<Self, EngineError> {
-        let nvme = open_nvme_store(opts)?;
+        let nvme = NvmeStateCache::open(
+            opts.kv_cache_dir.as_deref(),
+            opts.kv_cache_disk_gb,
+            opts.kv_cache_ttl_hours,
+            compute_model_fingerprint(q3a_path.as_ref(), model),
+        )?;
         let mut stage = None;
-        if nvme.is_some() {
+        if nvme.enabled() {
             let layout = compute_state_layout(model, model.max_ctx);
             let want = layout
                 .gdn_rec_bytes
@@ -86,7 +90,6 @@ impl PrefixCacheManager {
             }
         }
         Ok(Self {
-            model_fingerprint: compute_model_fingerprint(q3a_path.as_ref(), model),
             nvme,
             stage,
             l1_resident_tokens: Vec::new(),
@@ -101,7 +104,7 @@ impl PrefixCacheManager {
     /// Returns `true` when `PromptCachePlan` permits spilling checkpoints to L2 NVMe.
     #[must_use]
     pub fn effective_allow_nvme(&self, plan: &PromptCachePlan) -> bool {
-        self.nvme.is_some() && (plan.allow_nvme_spill || *plan == PromptCachePlan::default())
+        self.nvme.enabled() && (plan.allow_nvme_spill || *plan == PromptCachePlan::default())
     }
 
     /// Returns whether live DFlash2 context matches the resident L1 prefix tokens.
@@ -125,8 +128,8 @@ impl PrefixCacheManager {
         finalize_staged_checkpoint(
             staged,
             self.stage.as_ref(),
-            self.nvme.as_ref(),
-            &self.model_fingerprint,
+            self.nvme.store(),
+            self.nvme.fingerprint(),
         );
     }
 
@@ -139,20 +142,7 @@ impl PrefixCacheManager {
 
     /// Flushes any pending async L2 NVMe writes to disk.
     pub fn flush_nvme(&self) {
-        if let Some(nvme) = self.nvme.as_ref() {
-            nvme.flush();
-        }
-    }
-
-    /// Non-blocking hint to warm L2 NVMe blocks for the longest cached prefix of `prompt_ids`.
-    pub fn prefetch_nvme_prefix(&self, prompt_ids: &[i32]) {
-        if let Some(nvme) = self.nvme.as_ref() {
-            if let Some(meta) =
-                match_nvme_meta(nvme, &self.model_fingerprint, prompt_ids, false, false, 0)
-            {
-                nvme.prefetch_session_blocks(&meta);
-            }
-        }
+        self.nvme.flush();
     }
 
     /// Returns aggregate L1/L2 prefix cache statistics.
@@ -163,7 +153,7 @@ impl PrefixCacheManager {
             l2_hits: self.l2_hits,
             ..Default::default()
         };
-        if let Some(n) = self.nvme.as_ref() {
+        if let Some(n) = self.nvme.store() {
             s.l2_entries = n.entries();
             s.l2_disk_bytes = n.disk_bytes();
             s.l2_unique_blocks = n.unique_blocks();
@@ -268,10 +258,10 @@ impl PrefixCacheManager {
         };
 
         if prompt_ids.len() > l1_len && prompt_ids.len() >= MIN_EXACT_PREFIX_LEN {
-            let nvme_meta = self.nvme.as_ref().and_then(|n| {
+            let nvme_meta = self.nvme.store().and_then(|n| {
                 match_nvme_meta(
                     n,
-                    &self.model_fingerprint,
+                    self.nvme.fingerprint(),
                     prompt_ids,
                     need_logits,
                     is_dflash2,
@@ -282,7 +272,7 @@ impl PrefixCacheManager {
                 let t0 = Instant::now();
                 if let Some(snap) = self
                     .nvme
-                    .as_ref()
+                    .store()
                     .and_then(|n| load_nvme_snapshot(n, model, &meta))
                 {
                     let df2_pass = dflash2_ctx.as_mut().map(|(d, v)| (&mut **d, &mut **v));
@@ -325,14 +315,14 @@ impl PrefixCacheManager {
         aux_tail: Option<AuxTailSnapshot>,
         allow_nvme: bool,
     ) -> Result<Option<StagedSnapshot>, EngineError> {
-        let Some(nvme) = self.nvme.as_ref().filter(|_| allow_nvme) else {
+        let Some(nvme) = self.nvme.store().filter(|_| allow_nvme) else {
             return Ok(None);
         };
         if tokens.len() < MIN_EXACT_PREFIX_LEN || tokens.len() > model.max_ctx {
             return Ok(None);
         }
         if nvme.has_exact(
-            &self.model_fingerprint,
+            self.nvme.fingerprint(),
             tokens,
             next_token.is_some(),
             aux_tail.is_some(),

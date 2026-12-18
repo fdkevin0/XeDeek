@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use xedeek_l0::{DeviceArena, DeviceBuffer, ImmediateList, PinnedHostBuffer};
+use xedeek_l0::{DeviceArena, DeviceBuffer, ImmediateList, L0Context, PinnedHostBuffer};
 
 use crate::causal_target::{DevSlice, PrefixRestore};
 use crate::kv::paged::PagedKvDevice;
@@ -31,6 +31,21 @@ pub(crate) struct NvmeStateCache {
 }
 
 impl NvmeStateCache {
+    /// Opens the cache and, when enabled, allocates its pinned staging buffer of `stage_bytes`.
+    pub(crate) fn open_staged(
+        opts: (Option<&Path>, f64, f64),
+        fingerprint: String,
+        ctx: &L0Context,
+        stage_bytes: usize,
+    ) -> Result<(Self, Option<PinnedHostBuffer>), EngineError> {
+        let cache = Self::open(opts.0, opts.1, opts.2, fingerprint)?;
+        let stage = cache
+            .enabled()
+            .then(|| PinnedHostBuffer::alloc_aligned(ctx, stage_bytes))
+            .transpose()?;
+        Ok((cache, stage))
+    }
+
     pub(crate) fn open(
         cache_dir: Option<&Path>,
         disk_gb: f64,
@@ -45,6 +60,16 @@ impl NvmeStateCache {
     #[must_use]
     pub(crate) const fn enabled(&self) -> bool {
         self.store.is_some()
+    }
+
+    #[must_use]
+    pub(crate) fn store(&self) -> Option<&NvmePrefixStore> {
+        self.store.as_ref()
+    }
+
+    #[must_use]
+    pub(crate) fn fingerprint(&self) -> &str {
+        &self.fingerprint
     }
 
     #[must_use]
@@ -225,6 +250,23 @@ pub(crate) fn copy_dev_to_host_chunked(
     Ok(out)
 }
 
+/// Copies `src` into `dst` at `dev_off` in `stage.len()`-bounded chunks.
+pub(crate) fn copy_host_to_dev_at_chunked(
+    list: &mut ImmediateList,
+    dst: &mut DeviceBuffer,
+    dev_off: usize,
+    stage: &mut PinnedHostBuffer,
+    src: &[u8],
+) -> Result<(), EngineError> {
+    let cap = stage.len().max(1);
+    for (i, chunk) in src.chunks(cap).enumerate() {
+        stage.as_bytes_mut()[..chunk.len()].copy_from_slice(chunk);
+        list.copy_h2d_at(dst, dev_off + i * cap, stage, 0, chunk.len(), None, &[])?;
+        list.synchronize()?;
+    }
+    Ok(())
+}
+
 /// Restores a full [`DeviceBuffer`] from host RAM in `stage.len()`-bounded chunks.
 pub(crate) fn copy_host_to_dev_chunked(
     list: &mut ImmediateList,
@@ -239,17 +281,7 @@ pub(crate) fn copy_host_to_dev_chunked(
             dst.len()
         )));
     }
-    let total = src.len();
-    let chunk_cap = stage.len().max(1);
-    let mut off = 0usize;
-    while off < total {
-        let len = (total - off).min(chunk_cap);
-        stage.as_bytes_mut()[..len].copy_from_slice(&src[off..off + len]);
-        list.copy_h2d_at(dst, off, stage, 0, len, None, &[])?;
-        list.synchronize()?;
-        off += len;
-    }
-    Ok(())
+    copy_host_to_dev_at_chunked(list, dst, 0, stage, src)
 }
 
 /// Copies `slice[0..total_bytes]` from a [`DeviceArena`] to `dst` using chunked pinned staging.

@@ -1,12 +1,14 @@
 //! GPU forward pass (decode `M=1` and chunked prefill `M<=256`) for [`MlaMoeState`].
 
 use xedeek_l0::{
-    ImmediateList, KernelCatalog, MiscKernels, MlaAbsorbedDecodeArgs, MlaFlashPrefillArgs,
-    MlaKernels, MlaRopeKvWriteArgs, MlaRouterArgs, MlaUnabsorbedPrefillSlabArgs, W4a16Kernels,
+    ImmediateList, KernelCatalog, MlaAbsorbedDecodeArgs, MlaFlashPrefillArgs, MlaKernels,
+    MlaRopeKvWriteArgs, MlaRouterArgs, MlaUnabsorbedPrefillSlabArgs, W4a16Kernels,
 };
 
 use crate::lm_head::WeightQuant;
-use crate::models::causal::{finalize_last_token_lm_head, run_prefill_chunks};
+use crate::models::causal::{
+    finalize_last_token_lm_head, rmsnorm_f16, run_prefill_chunks, update_l1_cached_tokens,
+};
 use crate::models::loader::stage_embed_to_dev;
 use crate::EngineError;
 
@@ -52,15 +54,17 @@ fn run_mla_mlp_accum(
     if m <= 8 && mlp.gate.quant == WeightQuant::Q8G128 && mlp.up.quant == WeightQuant::Q8G128 {
         W4a16Kernels::new(catalog).q8_g128_gate_up_silu_f16(
             list,
-            d_x,
-            mlp.gate.w.addr,
-            mlp.gate.s.addr,
-            mlp.up.w.addr,
-            mlp.up.s.addr,
-            d_gate,
-            m,
-            inter,
-            mlp.gate.in_features,
+            &xedeek_l0::Q8GateUpSiluArgs {
+                x: d_x,
+                gate_qw: mlp.gate.w.addr,
+                gate_sc: mlp.gate.s.addr,
+                up_qw: mlp.up.w.addr,
+                up_sc: mlp.up.s.addr,
+                out: d_gate,
+                m,
+                inter_features: inter,
+                in_features: mlp.gate.in_features,
+            },
             None,
             &[],
         )?;
@@ -120,11 +124,11 @@ pub(crate) fn forward_chunk(
     for l in 0..st.layers.len() {
         let lw = st.layers[l];
         {
-            let misc = MiscKernels::new(&st.catalog);
             let mla = MlaKernels::new(&st.catalog);
             let list = st.runtime.compute()?;
 
-            misc.rmsnorm(
+            rmsnorm_f16(
+                &st.catalog,
                 list,
                 st.ws.d_residual.addr,
                 lw.in_norm.addr,
@@ -132,45 +136,27 @@ pub(crate) fn forward_chunk(
                 m_i32,
                 hidden as i32,
                 eps,
-                None,
-                &[],
             )?;
 
             // Q & KV LoRA compression: fuse q_a + kv_a via planar split on M <= 8.
             if m <= 8 && lw.qkv_a_fused {
                 W4a16Kernels::new(&st.catalog).w4a16_linear_split(
                     list,
-                    st.ws.d_norm.addr,
-                    lw.q_a_proj.w.addr,
-                    lw.q_a_proj.s.addr,
-                    st.ws.d_q_a.addr,
-                    q_lora,
-                    st.ws.d_kv_a.addr,
-                    (MLA_KV_LORA_RANK + MLA_ROPE_DIM) as i32,
-                    0,
-                    0,
-                    m_i32,
-                    hidden as i32,
+                    &xedeek_l0::W4a16LinearSplitArgs {
+                        x: st.ws.d_norm.addr,
+                        qweight: lw.q_a_proj.w.addr,
+                        scales: lw.q_a_proj.s.addr,
+                        y0: st.ws.d_q_a.addr,
+                        n0: q_lora,
+                        y1: st.ws.d_kv_a.addr,
+                        n1: (MLA_KV_LORA_RANK + MLA_ROPE_DIM) as i32,
+                        y2: 0,
+                        n2: 0,
+                        m: m_i32,
+                        k: hidden as i32,
+                    },
                     None,
                     &[],
-                )?;
-                misc.rmsnorm(
-                    list,
-                    st.ws.d_q_a.addr,
-                    lw.q_a_norm.addr,
-                    st.ws.d_q_a_norm.addr,
-                    m_i32,
-                    q_lora,
-                    eps,
-                    None,
-                    &[],
-                )?;
-                lw.q_b_proj.linear_f16(
-                    &st.catalog,
-                    list,
-                    st.ws.d_q_a_norm.addr,
-                    st.ws.d_q_b.addr,
-                    m_i32,
                 )?;
             } else {
                 lw.q_a_proj.linear_f16(
@@ -178,24 +164,6 @@ pub(crate) fn forward_chunk(
                     list,
                     st.ws.d_norm.addr,
                     st.ws.d_q_a.addr,
-                    m_i32,
-                )?;
-                misc.rmsnorm(
-                    list,
-                    st.ws.d_q_a.addr,
-                    lw.q_a_norm.addr,
-                    st.ws.d_q_a_norm.addr,
-                    m_i32,
-                    q_lora,
-                    eps,
-                    None,
-                    &[],
-                )?;
-                lw.q_b_proj.linear_f16(
-                    &st.catalog,
-                    list,
-                    st.ws.d_q_a_norm.addr,
-                    st.ws.d_q_b.addr,
                     m_i32,
                 )?;
                 lw.kv_a_proj.linear_f16(
@@ -206,6 +174,23 @@ pub(crate) fn forward_chunk(
                     m_i32,
                 )?;
             }
+            rmsnorm_f16(
+                &st.catalog,
+                list,
+                st.ws.d_q_a.addr,
+                lw.q_a_norm.addr,
+                st.ws.d_q_a_norm.addr,
+                m_i32,
+                q_lora,
+                eps,
+            )?;
+            lw.q_b_proj.linear_f16(
+                &st.catalog,
+                list,
+                st.ws.d_q_a_norm.addr,
+                st.ws.d_q_b.addr,
+                m_i32,
+            )?;
 
             mla.rope_kv_write(
                 list,
@@ -380,7 +365,8 @@ pub(crate) fn forward_chunk(
                 m_i32,
                 Some(st.ws.d_residual.addr),
             )?;
-            misc.rmsnorm(
+            rmsnorm_f16(
+                &st.catalog,
                 list,
                 st.ws.d_residual.addr,
                 lw.post_norm.addr,
@@ -388,8 +374,6 @@ pub(crate) fn forward_chunk(
                 m_i32,
                 hidden as i32,
                 eps,
-                None,
-                &[],
             )?;
         }
 
@@ -465,12 +449,7 @@ pub(crate) fn forward_chunk(
 
     st.moe_exec.flush_and_save(None)?;
 
-    if pos_start <= st.cached_tokens.len() {
-        st.cached_tokens.truncate(pos_start);
-        st.cached_tokens.extend_from_slice(tokens);
-    } else {
-        st.cached_tokens.clear();
-    }
+    update_l1_cached_tokens(&mut st.cached_tokens, pos_start, tokens);
 
     if !compute_last && !want_logits {
         st.runtime.compute()?.synchronize()?;

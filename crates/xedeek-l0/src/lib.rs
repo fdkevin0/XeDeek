@@ -49,6 +49,8 @@ pub mod moe_ops;
 pub mod mxfp4_ops;
 #[path = "ops/nvfp4.rs"]
 pub mod nvfp4_ops;
+#[path = "ops/common.rs"]
+mod ops_common;
 mod pack;
 pub mod unit;
 #[path = "ops/w4a16.rs"]
@@ -56,7 +58,11 @@ pub mod w4a16_ops;
 
 pub use pack::{zebin, zebin_pack};
 
-pub use attn_ops::{AttnGateType, AttnKernels};
+pub use attn_ops::{
+    AttnGateType, AttnKernels, GqaDecode256Args, GqaFlashDecodeArgs, GqaSparseDecode256Args,
+    GqaUsmSparseDecode256Args, GqaXmxPrefill128Args, PagedKvBufs, QknormPropeKvwriteArgs,
+    QsaIdxPrepArgs,
+};
 pub use catalog::{AsL0Context, ComputeSink, KernelCatalog};
 pub use cmdlist::{
     measure_d2d_copy_bandwidth_gb_s, D2dBandwidthReport, ImmediateList, KernelTimestampRecord,
@@ -76,10 +82,10 @@ pub use event::{
     ticks_delta, ticks_to_ns, valid_bits_mask, Event, EventPool, TimestampEventPool,
     DEFAULT_SPIN_BUDGET,
 };
-pub use gdn_ops::GdnKernels;
-pub use gqa64_sink_ops::Gqa64SinkKernels;
+pub use gdn_ops::{GdnAbProjArgs, GdnConv1dArgs, GdnKernels, GdnRecurrentArgs};
+pub use gqa64_sink_ops::{Gqa64SinkArgs, Gqa64SinkKernels, QkvBiasRopeKvwrite64Args};
 pub use hot_kernels::HotKernel;
-pub use loop_ops::{LoopKernels, SwaAttnParams};
+pub use loop_ops::{LoopKernels, SwaAttnBufs, SwaAttnParams, SwaAttnVerifyArgs};
 pub use memory::{
     ArenaAlloc, DeviceArena, DeviceBuffer, PinnedHostBuffer, PinnedHostPool,
     DEFAULT_ARENA_ALIGNMENT, DEFAULT_MAX_SLAB_BYTES, DEFAULT_USM_ALIGNMENT,
@@ -92,14 +98,27 @@ pub use mla_ops::{
     MlaUnabsorbedPrefillSlabArgs,
 };
 pub use module::{GroupCount, GroupSize, Kernel, LaunchArgs, Module};
-pub use moe_ops::MoeKernels;
-pub use mxfp4_ops::Mxfp4Kernels;
-pub use nvfp4_ops::Nvfp4Kernels;
+pub use moe_ops::{
+    MoeBuildPrefillHotMetaArgs, MoeDownAccumHcInjectArgs, MoeDownMbHcInjectArgs, MoeDownReduceArgs,
+    MoeDownReduceHcInjectArgs, MoeDownReduceHcInjectSharedDnArgs, MoeGroupBufs, MoeKernels,
+    MoeW3a16GateUpArgs, MoeW4a16DownAccumArgs,
+};
+pub use mxfp4_ops::{
+    GptOssRouterArgs, MoeMxfp4DownAccumArgs, MoeMxfp4DownGroupedStage1Args, MoeMxfp4GateUpArgs,
+    MoeMxfp4GateUpGroupedArgs, Mxfp4Kernels,
+};
+pub use nvfp4_ops::{
+    MoeNvfp4DownAccumArgs, MoeNvfp4DownGroupedStage1Args, MoeNvfp4DownSconvResArgs,
+    MoeNvfp4GateUpArgs, MoeNvfp4GateUpGroupedArgs, Nvfp4Kernels,
+};
 pub use unit::{
     pack_filename_for_arch, resolve_kernels_path, resolve_kernels_path_for_arch, KernelUnit,
     BMG_G21_PACK_FILENAME, DEFAULT_PACK_FILENAME,
 };
-pub use w4a16_ops::{PlanarSplit3, W4a16Kernels};
+pub use w4a16_ops::{
+    PlanarSplit3, Q8GateUpSiluArgs, Q8LinearArgs, W4a16HcInjectArgs, W4a16Kernels,
+    W4a16LinearSplitArgs,
+};
 pub use zebin::{
     parse_ze_info, parse_ze_info_from_zebin, parse_zebin_blob, ZeArgKind, ZeArgSchema,
     ZeExecutionEnv, ZeInfo, ZeKernelInfo, ZePayloadArg, ZebinBlob, ZebinBundle, EM_INTELGT,

@@ -7,67 +7,58 @@
 #![warn(missing_docs)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used))]
 
-pub mod bench;
-pub mod calibrate;
-pub mod cli;
-pub mod client;
+pub(crate) mod bench;
+pub(crate) mod calibrate;
+pub(crate) mod cli;
+pub(crate) mod client;
+/// User-facing CLI command handlers.
 pub mod commands;
+/// Daemon supervisor, UDS lifecycle manager, and runner subprocess.
 pub mod daemon;
-pub mod doctor;
-pub mod engine;
-pub mod pull;
+pub(crate) mod doctor;
+pub(crate) mod engine;
+#[cfg(feature = "hub")]
+pub(crate) mod pull;
+/// Live OpenAI server qualification harness (`xedeek qualify`).
 pub mod qualify;
-pub mod systemd;
+pub(crate) mod systemd;
+/// Interactive `ratatui` terminal workbench (`xedeek tui`).
+#[cfg(feature = "tui")]
 pub mod tui;
 
-pub use daemon::{notify, runner};
-pub use engine::{mock, traits};
+pub use daemon::runner;
+pub(crate) use engine::{mock, traits};
 
 pub use bench::{
-    collect_bench_provenance, compute_decode_rate_and_tpot, format_bench_markdown,
-    format_bench_serve_markdown, format_bench_serve_table, format_bench_table,
-    format_op_profile_summary, parse_api_metrics_provenance, percentile_sorted, run_bench,
-    run_bench_serve, run_bench_serve_with_memory_probe, run_bench_with_memory_probe,
-    salted_prompt_ids, BenchConfig, BenchOutputFormat, BenchProvenance, BenchReport,
-    BenchServeConfig, BenchServeReport, BenchServeSummaryConfig, CacheMode, DecodeBenchPoint,
-    MetricSummary, PeakMemoryMetrics, PeakMemoryMonitor, PeakMemoryTracker, PerTokenBytes,
-    PrefillBenchPoint, ServeProvenance, SpecSummary, WaterfallMs, BENCH_SCHEMA_VERSION,
+    format_bench_serve_markdown, run_bench_serve, run_bench_serve_with_memory_probe,
+    BenchOutputFormat, BenchServeConfig, CacheMode, BENCH_SCHEMA_VERSION,
     BENCH_SERVE_SCHEMA_VERSION,
 };
 pub use cli::{
-    parse_duration_secs, BenchArgs, BenchServeArgs, BenchSubcommand, ChatArgs, Cli, Command,
-    DaemonAction, DaemonInstallArgs, DaemonLogsArgs, DaemonRunArgs, DaemonUninstallArgs,
-    DoctorArgs, PleQuantArg, PullArgs, QualifyArgs, RunnerArgs, TuiArgs, UnloadArgs, UseArgs,
+    BenchArgs, BenchServeArgs, BenchSubcommand, ChatArgs, Cli, Command, DaemonAction,
+    DaemonInstallArgs, DaemonUninstallArgs, DoctorArgs, QualifyArgs, ServerTargetArgs, UseArgs,
 };
-pub use client::{
-    format_connect_addr, send_chat_completion, ChatOutcome, DaemonControlClient, HttpDaemonClient,
-};
-pub use daemon::{run_daemon_foreground, start_daemon_supervisor, DaemonHandle};
-pub use doctor::{
-    build_hardware_profile, format_doctor_report, format_utc_rfc3339, run_doctor, DoctorReport,
-    DoctorSummary, MIN_HEALTHY_GPU_D2D_GB_S, MIN_HEALTHY_HOST_RAM_GB_S, MIN_HEALTHY_PCIE_GB_S,
-};
-pub use engine::{
-    apply_spec_override, build_mock_tokenizer, is_hf_model_dir, load_tokenizer_for_spec,
-    session_config_from_spec, DefaultEngineBuilder, MockEngine, MockEngineConfig,
-};
-pub use notify::{notify_ready, notify_stopping};
-pub use pull::{
-    cmd_pull, format_pull_report, resolve_pull_model_name, run_pull, sanitize_model_dir_name,
-    PullReport,
-};
+pub use client::{send_chat_completion, ChatOutcome, DaemonControlClient, HttpDaemonClient};
+pub use daemon::{start_daemon_supervisor, DaemonHandle};
 pub use qualify::{
-    build_needle_haystack, count_replacement_chars, detect_looping, format_qualify_summary,
-    normalize_base_url, run_qualify, run_qualify_with_memory_probe, sample_proc_memory,
-    MemoryGatePolicy, MemorySummary, OpenAiQualifyClient, ProcMemorySample, PromptPanel,
-    QualifyConfig, QualifyReport, ResponseMode,
+    format_qualify_summary, run_qualify, run_qualify_with_memory_probe, MemoryGatePolicy,
+    ProcMemorySample, PromptPanel, QualifyConfig, QualifyReport, ResponseMode,
 };
-pub use runner::{
-    run_runner_subprocess, ProcessRunnerBackend, RunnerLaunchPayload,
-    DEFAULT_RUNNER_STARTUP_TIMEOUT,
-};
+pub use runner::ProcessRunnerBackend;
 pub use systemd::{
-    install_daemon_with, journalctl_logs, render_systemd_unit, systemctl_action, systemd_unit_path,
-    uninstall_daemon_with, InstallReport, OsCommandRunner, SystemCommandRunner, SYSTEMD_UNIT_NAME,
+    install_daemon_with, journalctl_logs, systemctl_action, uninstall_daemon_with, OsCommandRunner,
+    SystemCommandRunner,
 };
-pub use traits::ManagedEngine;
+
+/// Serializes `value` as pretty-printed JSON with a trailing newline and writes it atomically.
+pub(crate) fn write_pretty_json<T: serde::Serialize>(
+    value: &T,
+    path: &std::path::Path,
+    label: &str,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let rendered = serde_json::to_string_pretty(value)
+        .with_context(|| format!("failed to serialize {label}"))?;
+    xedeek_core::write_atomic(path, format!("{rendered}\n").as_bytes())
+        .with_context(|| format!("failed to write {label} to {}", path.display()))
+}

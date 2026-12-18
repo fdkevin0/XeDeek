@@ -5,54 +5,20 @@
 //! - `noaux_tc` router (`n_group=1` GLM-4.7-Flash and `n_group=8, topk_group=4` DeepSeek-V3)
 //! - GLM-4 & DeepSeek-V3 chat template rendering + `<arg_key>`/`<arg_value>` tool call parsing
 
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
+mod common;
 
+use std::fs;
+
+use common::{det_vec as make_deterministic_vec, f32_to_bf16_bytes, write_st};
 use tempfile::TempDir;
 use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
-use xedeek_core::{build_rope_cos_sin_f16, ModelFamily, TensorDType};
+use xedeek_core::{ModelFamily, TensorDType};
 #[cfg(feature = "tokenizer")]
-use xedeek_hf::tokenizer::{
-    apply_chat_template, extract_tool_calls, BpeTokenizer, ChatMessage, ChatStreamParser,
-    ChatTemplateStyle,
-};
+use xedeek_hf::tokenizer::{apply_chat_template, ChatMessage, ChatStreamParser, ChatTemplateStyle};
 use xedeek_hf::{
     detect_model_family, inspect_hf_dir, load_mla_kv_b_proj, pack_w_uk_t_q8_g64, quant_ext,
-    write_safetensors, PackedLinear, SafetensorsLoader, SafetensorsOutputTensor,
+    PackedLinear, SafetensorsLoader,
 };
-
-fn f32_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
-    vals.iter()
-        .flat_map(|&v| ((v.to_bits() >> 16) as u16).to_le_bytes())
-        .collect()
-}
-
-fn make_deterministic_vec(len: usize, seed: usize, scale: f32) -> Vec<f32> {
-    (0..len)
-        .map(|i| {
-            (((i.wrapping_add(seed).wrapping_mul(2_654_435_761) >> 20) & 0xFF) as f32 / 128.0 - 1.0)
-                * scale
-        })
-        .collect()
-}
-
-fn write_st(path: &Path, entries: &[(&str, &'static str, Vec<usize>, Vec<u8>)]) {
-    let map: BTreeMap<_, _> = entries
-        .iter()
-        .map(|(name, dtype, shape, data)| {
-            (
-                (*name).to_owned(),
-                SafetensorsOutputTensor {
-                    dtype,
-                    shape: shape.clone(),
-                    data: data.as_slice(),
-                },
-            )
-        })
-        .collect();
-    write_safetensors(path, &map, None).expect("write_safetensors");
-}
 
 fn write_mla_dir(cfg: &serde_json::Value, hidden: usize) -> TempDir {
     let dir = TempDir::new().expect("tempdir");
@@ -230,64 +196,6 @@ fn eval_mla_absorbed_vs_expanded(
     (max_abs, cos)
 }
 
-fn apply_rope_ref(x: &[f32], cos_half: &[f32], sin_half: &[f32], interleave: bool) -> Vec<f32> {
-    let half = x.len() / 2;
-    let mut out = vec![0.0f32; x.len()];
-    for i in 0..half {
-        let (i0, i1) = if interleave {
-            (2 * i, 2 * i + 1)
-        } else {
-            (i, i + half)
-        };
-        let (x0, x1) = (x[i0], x[i1]);
-        out[i0] = x0 * cos_half[i] - x1 * sin_half[i];
-        out[i1] = x0 * sin_half[i] + x1 * cos_half[i];
-    }
-    out
-}
-
-fn router_noaux_tc_ref(
-    logits: &[f32],
-    e_bias: &[f32],
-    n_group: usize,
-    topk_group: usize,
-    top_k: usize,
-    norm_topk_prob: bool,
-    routed_scaling_factor: f32,
-) -> (Vec<i32>, Vec<f32>) {
-    let scores: Vec<f32> = logits.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
-    let mut choice: Vec<f32> = scores.iter().zip(e_bias).map(|(s, b)| s + b).collect();
-
-    if n_group > 1 && topk_group < n_group {
-        let gsz = logits.len() / n_group;
-        let mut g_ranked: Vec<(usize, f32)> = (0..n_group)
-            .map(|g| {
-                let mut gvals = choice[g * gsz..(g + 1) * gsz].to_vec();
-                gvals.sort_by(|a, b| b.total_cmp(a));
-                (g, gvals[0] + gvals[1])
-            })
-            .collect();
-        g_ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-        for &(g, _) in &g_ranked[topk_group..] {
-            choice[g * gsz..(g + 1) * gsz].fill(f32::NEG_INFINITY);
-        }
-    }
-
-    let mut ranked: Vec<(usize, f32)> = choice.into_iter().enumerate().collect();
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let out_ids: Vec<i32> = ranked[..top_k].iter().map(|&(e, _)| e as i32).collect();
-    let mut out_wts: Vec<f32> = ranked[..top_k].iter().map(|&(e, _)| scores[e]).collect();
-    let scale = if norm_topk_prob {
-        routed_scaling_factor / (out_wts.iter().sum::<f32>() + 1e-20)
-    } else {
-        routed_scaling_factor
-    };
-    for w in &mut out_wts {
-        *w *= scale;
-    }
-    (out_ids, out_wts)
-}
-
 #[test]
 fn detect_and_inspect_glm4_moe_lite_and_deepseek_v3_manifests() {
     let glm_cfg = serde_json::json!({
@@ -394,63 +302,6 @@ fn mla_kv_b_proj_split_and_absorbed_attention_matches_expanded_reference() {
     assert!(pack_w_uk_t_q8_g64(&w_kv_b[..16], n_heads, d_nope, d_v, kv_lora).is_err());
 }
 
-#[test]
-fn mla_rope_interleave_vs_half_split_parity() {
-    let (cos_b, sin_b) = build_rope_cos_sin_f16(16, 64, 1_000_000.0, None);
-    let pos = 5usize;
-    let slice_f32 = |buf: &[u8]| -> Vec<f32> {
-        bytemuck::cast_slice::<u8, u16>(buf)[pos * 32..(pos + 1) * 32]
-            .iter()
-            .map(|&h| f16_bits_to_f32(h))
-            .collect()
-    };
-    let (cos_half, sin_half) = (slice_f32(&cos_b), slice_f32(&sin_b));
-
-    let x = make_deterministic_vec(64, 31, 1.0);
-    let y_inter = apply_rope_ref(&x, &cos_half, &sin_half, true);
-    let y_half = apply_rope_ref(&x, &cos_half, &sin_half, false);
-
-    assert!((y_inter[0] - (x[0] * cos_half[0] - x[1] * sin_half[0])).abs() < 1e-6);
-    assert!((y_inter[1] - (x[0] * sin_half[0] + x[1] * cos_half[0])).abs() < 1e-6);
-    assert!((y_half[0] - (x[0] * cos_half[0] - x[32] * sin_half[0])).abs() < 1e-6);
-    assert!((y_half[32] - (x[0] * sin_half[0] + x[32] * cos_half[0])).abs() < 1e-6);
-
-    let (norm_x, norm_i, norm_h) = (
-        dot_slice(&x, &x),
-        dot_slice(&y_inter, &y_inter),
-        dot_slice(&y_half, &y_half),
-    );
-    assert!((norm_x - norm_i).abs() < 1e-2 && (norm_x - norm_h).abs() < 1e-2);
-    assert!((y_inter[0] - y_half[0]).abs() > 1e-3);
-}
-
-#[test]
-fn mla_noaux_tc_router_glm_and_deepseek_group_masking() {
-    let (ids_g, wts_g) = router_noaux_tc_ref(
-        &[0.2, -0.5, 1.5, 0.8, -1.2, 0.4, 2.0, -0.1],
-        &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0],
-        1,
-        1,
-        4,
-        true,
-        1.8,
-    );
-    assert_eq!(ids_g, vec![7, 6, 2, 3]);
-    assert!((wts_g.iter().sum::<f32>() - 1.8).abs() < 1e-5 && wts_g[0] < wts_g[1]);
-
-    let (ids_d, wts_d) = router_noaux_tc_ref(
-        &[3.0, -5.0, 1.0, 1.0, 0.8, 0.8, -2.0, -2.0],
-        &[0.0; 8],
-        4,
-        2,
-        3,
-        true,
-        2.5,
-    );
-    assert_eq!(ids_d, vec![2, 3, 4]);
-    assert!((wts_d.iter().sum::<f32>() - 2.5).abs() < 1e-5);
-}
-
 #[cfg(feature = "tokenizer")]
 #[test]
 fn glm4_and_deepseek_v3_chat_templates_and_arg_key_tool_parsing() {
@@ -486,63 +337,51 @@ fn glm4_and_deepseek_v3_chat_templates_and_arg_key_tool_parsing() {
             && ds_prompt.ends_with("<｜Assistant｜><think>\n")
     );
 
-    let mut raw_glm_tool = "Let me check.\n<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value><arg_key>days</arg_key><arg_value>3</arg_value></tool_call>".to_owned();
-    let calls = extract_tool_calls(&mut raw_glm_tool);
-    assert_eq!(raw_glm_tool, "Let me check.");
-    assert_eq!(calls.len(), 1);
-    let parsed_args: serde_json::Value =
-        serde_json::from_str(&calls[0].arguments).expect("valid JSON args");
-    assert_eq!(calls[0].name, "get_weather");
-    assert_eq!(parsed_args["city"], serde_json::json!("Tokyo"));
-    assert_eq!(parsed_args["days"], serde_json::json!(3));
-
     let mut parser = ChatStreamParser::new(ChatTemplateStyle::Glm4, false, true);
     let out1 = parser.push("<think>Checking</think>");
-    let out2 = parser.push("Let me check.\n<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value></tool_call>");
+    let out2 = parser.push("Let me check.\n<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value><arg_key>days</arg_key><arg_value>3</arg_value></tool_call>");
     let out3 = parser.flush();
     assert!(format!("{}{}{}", out1.reasoning, out2.reasoning, out3.reasoning).contains("Checking"));
     assert_eq!(
-        out1.tool_calls.len() + out2.tool_calls.len() + out3.tool_calls.len(),
-        1
+        format!("{}{}{}", out1.content, out2.content, out3.content).trim(),
+        "Let me check."
     );
-    assert_eq!(
-        out2.tool_calls
-            .first()
-            .or_else(|| out3.tool_calls.first())
-            .expect("stream tool call")
-            .name,
-        "get_weather"
-    );
+    let all_calls: Vec<_> = out1
+        .tool_calls
+        .into_iter()
+        .chain(out2.tool_calls)
+        .chain(out3.tool_calls)
+        .collect();
+    assert_eq!(all_calls.len(), 1);
+    assert_eq!(all_calls[0].name, "get_weather");
+    let parsed_args: serde_json::Value =
+        serde_json::from_str(&all_calls[0].arguments).expect("valid JSON args");
+    assert_eq!(parsed_args["city"], serde_json::json!("Tokyo"));
+    assert_eq!(parsed_args["days"], serde_json::json!(3));
 }
 
 #[cfg(feature = "tokenizer")]
 #[test]
 fn glm4_multi_eos_token_ids_loaded_from_config_and_added_tokens() {
-    let dir = TempDir::new().expect("tempdir");
     let tok_json = serde_json::json!({
         "version": "1.0",
-        "added_tokens": [
-            {"id": 10, "content": "[gMASK]", "special": true},
-            {"id": 11, "content": "<sop>", "special": true},
-            {"id": 12, "content": "<|endoftext|>", "special": true},
-            {"id": 13, "content": "<|user|>", "special": true},
-            {"id": 14, "content": "<|assistant|>", "special": true},
-            {"id": 15, "content": "<|observation|>", "special": true}
-        ],
+        "added_tokens": common::added_toks(&[
+            (10, "[gMASK]", true),
+            (11, "<sop>", true),
+            (12, "<|endoftext|>", true),
+            (13, "<|user|>", true),
+            (14, "<|assistant|>", true),
+            (15, "<|observation|>", true),
+        ]),
         "model": {"type": "BPE", "vocab": {"a": 0, "b": 1}, "merges": []}
     });
-    fs::write(
-        dir.path().join("tokenizer.json"),
-        serde_json::to_string(&tok_json).unwrap(),
-    )
-    .expect("write tokenizer.json");
-    fs::write(
-        dir.path().join("config.json"),
-        r#"{"model_type": "glm4_moe_lite", "eos_token_id": [12, 13, 15]}"#,
-    )
-    .expect("write config.json");
-
-    let tok = BpeTokenizer::from_file(dir.path().join("tokenizer.json")).expect("load tokenizer");
+    let tok = common::tok_with_sibling(
+        &tok_json,
+        Some((
+            "config.json",
+            r#"{"model_type": "glm4_moe_lite", "eos_token_id": [12, 13, 15]}"#,
+        )),
+    );
     assert_eq!(tok.chat_template_style(), ChatTemplateStyle::Glm4);
     assert_eq!(tok.eos_token_id(), 12);
     assert_eq!(tok.eos_token_ids(), &[12, 13, 15]);

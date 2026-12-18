@@ -1,9 +1,11 @@
 //! Integration tests for direct HuggingFace Safetensors loading and inspection.
 
-use std::collections::BTreeMap;
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use common::{det_mat, f32_to_bf16_bytes, write_st, StEntry};
 use tempfile::TempDir;
 use xedeek_core::quant::nvfp4::quantize_pack_nvfp4_g16;
 use xedeek_core::quant::w4a16::dequantize_unpack_w4a16_g128;
@@ -14,41 +16,10 @@ use xedeek_hf::{
     inspect_hf_draft_dir, load_deinterleaved_q_gate, load_dspark_mtp_weights, load_dynamic_hc,
     load_fused_gate_up, load_fused_qkv, load_inkling_experts_layer, load_inkling_f32, load_linear,
     load_moe_experts_layer, load_norm_f32, load_ple_meta, load_ple_proj, load_tensor_f16_bytes,
-    pack_f32_linear, pack_ple_ram_table, resolve_tokenizer_path, write_safetensors, HfDraftFamily,
-    HfPleDtype, HfPleMeta, HfPleShardSpan, MoeQuantMode, PackedExpertBank, PleRamQuant,
-    SafetensorsLoader, SafetensorsOutputTensor, EXPECTED_MTP_TENSORS, MTP_TENSORS_FILENAME,
+    pack_f32_linear, pack_ple_ram_table, resolve_tokenizer_path, HfDraftFamily, HfPleDtype,
+    HfPleMeta, HfPleShardSpan, MoeQuantMode, PackedExpertBank, PleRamQuant, SafetensorsLoader,
+    EXPECTED_MTP_TENSORS, MTP_TENSORS_FILENAME,
 };
-
-type StEntry = (String, &'static str, Vec<usize>, Vec<u8>);
-
-fn f32_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
-    vals.iter()
-        .flat_map(|&v| ((v.to_bits() >> 16) as u16).to_le_bytes())
-        .collect()
-}
-
-fn det_mat(rows: usize, cols: usize, scale: f32) -> Vec<f32> {
-    (0..rows * cols)
-        .map(|i| (((i.wrapping_mul(2_654_435_761) >> 20) & 0xFF) as f32 / 128.0 - 1.0) * scale)
-        .collect()
-}
-
-fn write_st(path: &Path, entries: &[StEntry]) {
-    let map: BTreeMap<_, _> = entries
-        .iter()
-        .map(|(n, dt, sh, d)| {
-            (
-                n.clone(),
-                SafetensorsOutputTensor {
-                    dtype: dt,
-                    shape: sh.clone(),
-                    data: d.as_slice(),
-                },
-            )
-        })
-        .collect();
-    write_safetensors(path, &map, None).expect("write_safetensors");
-}
 
 fn write_hf_dir(cfg: Option<&str>, entries: &[StEntry]) -> TempDir {
     let dir = TempDir::new().expect("tempdir");

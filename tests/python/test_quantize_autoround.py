@@ -59,8 +59,7 @@ def _iso_env(tmp_path: Path, *, hf_token: str | None = None) -> dict[str, str]:
 
 
 def _write_st(path: Path, tensors: dict[str, bytes]) -> None:
-    hdr: dict[str, Any] = {}
-    buf = bytearray()
+    hdr, buf = {}, bytearray()
     for name, raw in tensors.items():
         start = len(buf)
         buf.extend(raw)
@@ -96,31 +95,27 @@ def test_build_layer_config_moe_and_dense_presets() -> None:
     assert w3["model.language_model.layers.0.mlp.experts.0.gate_proj"] == qa.W3A16_G64_SPEC
     assert w3["model.language_model.layers.0.mlp.experts.0.down_proj"] == qa.W4A16_G128_SPEC
 
-    dense_w3 = qa.build_layer_config(DENSE_MODULES, "w3gu-w4dn")
-    assert qa.summarize_layer_config(dense_w3) == qa.QuantSummary(False, 8, 3, 3, 2)
-    assert dense_w3["model.language_model.layers.0.linear_attn.in_proj_a"] == qa.BF16_SPEC
-    assert dense_w3["model.language_model.layers.0.mlp.gate_proj"] == qa.W3A16_G64_SPEC
-    assert dense_w3["model.language_model.layers.0.mlp.down_proj"] == qa.W4A16_G128_SPEC
+    dense = qa.build_layer_config(DENSE_MODULES, "w3gu-w4dn")
+    assert qa.summarize_layer_config(dense) == qa.QuantSummary(False, 8, 3, 3, 2)
+    assert dense["model.language_model.layers.0.linear_attn.in_proj_a"] == qa.BF16_SPEC
+    assert dense["model.language_model.layers.0.mlp.gate_proj"] == qa.W3A16_G64_SPEC
+    assert dense["model.language_model.layers.0.mlp.down_proj"] == qa.W4A16_G128_SPEC
 
     with pytest.raises(ValueError, match="Unsupported preset"):
         qa.build_layer_config(QWEN4_MODULES, cast(Any, "invalid"))
 
 
 def test_validate_output_config_and_autoround_018_regexes() -> None:
+    bf16 = {".*linear_attn.*": {"bits": 16, "data_type": "float"}}
     extra = {
-        ".*linear_attn.*": {"bits": 16, "data_type": "float"},
+        **bf16,
         "model.language_model.layers.0.mlp.experts.0.gate_proj": {"bits": 3, "group_size": 64},
         r".*model\.language_model\.layers\.[0-1]\.mlp\.experts\.gate_up_proj.*": {
             "bits": 3,
             "group_size": 64,
         },
     }
-    assert (
-        qa.validate_output_config(
-            _base_valid_cfg({".*linear_attn.*": {"bits": 16, "data_type": "float"}}), "w4a16"
-        )
-        == []
-    )
+    assert qa.validate_output_config(_base_valid_cfg(bf16), "w4a16") == []
     assert qa.validate_output_config(_base_valid_cfg(extra), "w3gu-w4dn") == []
 
     bad = _base_valid_cfg(
@@ -149,18 +144,13 @@ def test_validate_output_config_and_autoround_018_regexes() -> None:
 def test_extract_fused_3d_experts_and_regex_rules(tmp_path: Path) -> None:
     ckpt = tmp_path / "qwen4"
     ckpt.mkdir()
+    wm = {
+        "model.language_model.layers.0.mlp.experts.gate_up_proj": "s1.safetensors",
+        "model.language_model.layers.0.mlp.experts.down_proj": "s1.safetensors",
+        "model.language_model.layers.0.linear_attn.in_proj_qkv.weight": "s2.safetensors",
+    }
     (ckpt / "model.safetensors.index.json").write_text(
-        json.dumps(
-            {
-                "metadata": {},
-                "weight_map": {
-                    "model.language_model.layers.0.mlp.experts.gate_up_proj": "s1.safetensors",
-                    "model.language_model.layers.0.mlp.experts.down_proj": "s1.safetensors",
-                    "model.language_model.layers.0.linear_attn.in_proj_qkv.weight": "s2.safetensors",
-                },
-            }
-        ),
-        encoding="utf-8",
+        json.dumps({"metadata": {}, "weight_map": wm}), encoding="utf-8"
     )
     cfg = qa.build_layer_config(qa.extract_module_names_from_checkpoint(ckpt), "w3gu-w4dn")
     assert cfg["model.language_model.layers.0.mlp.experts.gate_up_proj"] == qa.W3A16_G64_SPEC
@@ -178,19 +168,13 @@ def test_stage_merge_and_single_file_upgrade(tmp_path: Path) -> None:
     src, out = tmp_path / "src", tmp_path / "out"
     src.mkdir()
     out.mkdir()
-    _write_st(
-        src / "s1.safetensors",
-        {"model.language_model.layers.0.mlp.experts.0.gate_proj.weight": b"LLM"},
-    )
-    _write_st(
-        src / "s2.safetensors", {"model.language_model.embed_tokens_per_layer.weight": b"PLE_BYTES"}
-    )
-    _write_st(src / "s3.safetensors", {"model.visual.blocks.0.attn.qkv.weight": b"VIS"})
-    wm = {
-        "model.language_model.layers.0.mlp.experts.0.gate_proj.weight": "s1.safetensors",
-        "model.language_model.embed_tokens_per_layer.weight": "s2.safetensors",
-        "model.visual.blocks.0.attn.qkv.weight": "s3.safetensors",
-    }
+    k1 = "model.language_model.layers.0.mlp.experts.0.gate_proj.weight"
+    k2 = "model.language_model.embed_tokens_per_layer.weight"
+    k3 = "model.visual.blocks.0.attn.qkv.weight"
+    _write_st(src / "s1.safetensors", {k1: b"LLM"})
+    _write_st(src / "s2.safetensors", {k2: b"PLE_BYTES"})
+    _write_st(src / "s3.safetensors", {k3: b"VIS"})
+    wm = {k1: "s1.safetensors", k2: "s2.safetensors", k3: "s3.safetensors"}
     (src / "model.safetensors.index.json").write_text(
         json.dumps({"metadata": {"total_size": 15}, "weight_map": wm}), encoding="utf-8"
     )
@@ -201,21 +185,10 @@ def test_stage_merge_and_single_file_upgrade(tmp_path: Path) -> None:
     assert (stage / "s1.safetensors").is_symlink()
     assert not (stage / "s2.safetensors").exists()
 
-    # Collision with s2.safetensors
-    _write_st(
-        out / "s2.safetensors",
-        {"model.language_model.layers.0.mlp.experts.0.gate_proj.qweight": b"Q4"},
-    )
+    qk = "model.language_model.layers.0.mlp.experts.0.gate_proj.qweight"
+    _write_st(out / "s2.safetensors", {qk: b"Q4"})
     (out / "model.safetensors.index.json").write_text(
-        json.dumps(
-            {
-                "metadata": {},
-                "weight_map": {
-                    "model.language_model.layers.0.mlp.experts.0.gate_proj.qweight": "s2.safetensors"
-                },
-            }
-        ),
-        encoding="utf-8",
+        json.dumps({"metadata": {}, "weight_map": {qk: "s2.safetensors"}}), encoding="utf-8"
     )
     merged = qa.merge_skipped_shards(src, out, part.skipped_weight_map)
     assert merged["restored_tensors"] == 2
@@ -223,14 +196,10 @@ def test_stage_merge_and_single_file_upgrade(tmp_path: Path) -> None:
     idx = json.loads((out / "model.safetensors.index.json").read_text(encoding="utf-8"))
     assert idx["metadata"]["total_size"] == len(b"Q4") + len(b"PLE_BYTES") + len(b"VIS")
 
-    # Single-file export upgrade
     single_out = tmp_path / "single_out"
     single_out.mkdir()
     _write_st(single_out / "model.safetensors", {"w.qweight": b"QUANT"})
-    merged2 = qa.merge_skipped_shards(
-        src, single_out, {"model.visual.blocks.0.attn.qkv.weight": "s3.safetensors"}
-    )
-    assert merged2["total_tensors"] == 2
+    assert qa.merge_skipped_shards(src, single_out, {k3: "s3.safetensors"})["total_tensors"] == 2
 
 
 def test_shard_security_and_invalid_families(tmp_path: Path) -> None:
@@ -251,19 +220,15 @@ def test_shard_security_and_invalid_families(tmp_path: Path) -> None:
 
 
 def test_ngram_compat_resolve_export_and_card(tmp_path: Path) -> None:
-    model_py = tmp_path / "model.py"
-    model_py.write_text(
+    mpy = tmp_path / "model.py"
+    mpy.write_text(
         f"def f(m):\n    {qa._AUTOROUND_NGRAM_BUG_OLD}\n        return []\n", encoding="utf-8"
     )
-    assert (
-        qa.check_autoround_qwen4_ngram_compat(apply_patch=False, model_py_path=model_py)[0] is False
-    )
-    assert (
-        qa.check_autoround_qwen4_ngram_compat(apply_patch=True, model_py_path=model_py)[0] is True
-    )
+    assert qa.check_autoround_qwen4_ngram_compat(apply_patch=False, model_py_path=mpy)[0] is False
+    assert qa.check_autoround_qwen4_ngram_compat(apply_patch=True, model_py_path=mpy)[0] is True
     assert (
         "already case-insensitive"
-        in qa.check_autoround_qwen4_ngram_compat(apply_patch=True, model_py_path=model_py)[1]
+        in qa.check_autoround_qwen4_ngram_compat(apply_patch=True, model_py_path=mpy)[1]
     )
 
     nested = tmp_path / "root" / "export"
@@ -286,23 +251,20 @@ def test_ngram_compat_resolve_export_and_card(tmp_path: Path) -> None:
 
 def test_cli_dry_run_security_defaults_and_push_fail_fast(tmp_path: Path) -> None:
     secret = "hf_test_secret_token_never_print_me"
+    cmd = [
+        sys.executable,
+        str(SCRIPT_PATH),
+        "--model",
+        "Qwen/Qwen4-35B-A3B",
+        "--preset",
+        "w3gu-w4dn",
+        "--output-dir",
+        str(tmp_path / "out"),
+        "--skip-unquantized-shards",
+        "--dry-run",
+    ]
     proc = subprocess.run(
-        [
-            sys.executable,
-            str(SCRIPT_PATH),
-            "--model",
-            "Qwen/Qwen4-35B-A3B",
-            "--preset",
-            "w3gu-w4dn",
-            "--output-dir",
-            str(tmp_path / "out"),
-            "--skip-unquantized-shards",
-            "--dry-run",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-        env=_iso_env(tmp_path, hf_token=secret),
+        cmd, check=True, capture_output=True, text=True, env=_iso_env(tmp_path, hf_token=secret)
     )
     assert secret not in proc.stdout
     assert secret not in proc.stderr
@@ -311,21 +273,18 @@ def test_cli_dry_run_security_defaults_and_push_fail_fast(tmp_path: Path) -> Non
     assert payload["hf_token_set"] is True
     assert payload["stats"]["w3_modules"] == 2
 
+    fail_cmd = [
+        sys.executable,
+        str(SCRIPT_PATH),
+        "--model",
+        "Qwen/Qwen4-35B-A3B",
+        "--output-dir",
+        str(tmp_path / "o"),
+        "--push-to-hub",
+        "org/repo",
+    ]
     fail = subprocess.run(
-        [
-            sys.executable,
-            str(SCRIPT_PATH),
-            "--model",
-            "Qwen/Qwen4-35B-A3B",
-            "--output-dir",
-            str(tmp_path / "o"),
-            "--push-to-hub",
-            "org/repo",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=_iso_env(tmp_path),
+        fail_cmd, capture_output=True, text=True, check=False, env=_iso_env(tmp_path)
     )
     assert fail.returncode == 2
     assert "HF_TOKEN" in fail.stderr

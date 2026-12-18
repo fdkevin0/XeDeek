@@ -3,16 +3,13 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use xedeek_core::quant::kv_q4::KvQ4G32Spec;
 use xedeek_l0::PinnedHostBuffer;
 
-use crate::flash_next::model_types::{
-    align64, FlashNextLoadOptions, LoadedModel, PleBackend, WeightQuant,
-};
+use crate::flash_next::model_types::{align64, LoadedModel, PleBackend, WeightQuant};
 use crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
+use crate::kv::paged::kv_page_byte_strides;
 pub use crate::kv::{build_checkpoints, MIN_EXACT_PREFIX_LEN};
 use crate::kv::{DiskCheckpointMeta, NvmePrefixStore};
-use crate::EngineError;
 
 /// Number of top routed experts captured per layer in a snapshot's TinyLFU sketch.
 pub(crate) const SKETCH_TOP_K: usize = 16;
@@ -118,11 +115,13 @@ pub(crate) fn compute_state_layout(model: &LoadedModel, n_tok: usize) -> StateLa
         (0, 0)
     };
     let qsa_num_pages = n_tok.div_ceil(KV_PAGE_TOKENS);
-    let n_kvh = cfg.num_key_value_heads as usize;
-    let data_ht = KvQ4G32Spec::data_bytes_per_head_token(model.kv_quant, cfg.head_dim as usize);
-    let scale_ht = KvQ4G32Spec::scale_halves_per_head_token(model.kv_quant, cfg.head_dim as usize);
-    let qsa_k_bytes_per_layer = qsa_num_pages * n_kvh * KV_PAGE_TOKENS * data_ht;
-    let qsa_s_bytes_per_layer = qsa_num_pages * n_kvh * KV_PAGE_TOKENS * scale_ht * 2;
+    let (page_k, page_s) = kv_page_byte_strides(
+        model.kv_quant,
+        cfg.num_key_value_heads as usize,
+        cfg.head_dim as usize,
+    );
+    let qsa_k_bytes_per_layer = qsa_num_pages * page_k;
+    let qsa_s_bytes_per_layer = qsa_num_pages * page_s;
     let qsa_idx_bytes_per_layer = if cfg.qsa_indexer_heads > 0 && cfg.qsa_compress > 0 {
         n_tok.div_ceil(cfg.qsa_compress as usize) * (cfg.qsa_indexer_head_dim as usize) * 4
     } else {
@@ -133,15 +132,7 @@ pub(crate) fn compute_state_layout(model: &LoadedModel, n_tok: usize) -> StateLa
         PleBackend::None => 0,
     };
 
-    let mut cur = align64(align64(gdn_conv_bytes) + gdn_rec_bytes);
-    for dl in model.layers.iter().filter(|dl| !dl.is_gdn) {
-        cur = align64(align64(cur + qsa_k_bytes_per_layer) + qsa_k_bytes_per_layer);
-        cur = align64(align64(cur + qsa_s_bytes_per_layer) + qsa_s_bytes_per_layer);
-        if dl.qsa_k_idx_cache.addr != 0 && qsa_idx_bytes_per_layer > 0 {
-            cur = align64(cur + qsa_idx_bytes_per_layer);
-        }
-    }
-    StateLayout {
+    let mut layout = StateLayout {
         gdn_conv_bytes,
         gdn_rec_bytes,
         qsa_num_pages,
@@ -149,7 +140,69 @@ pub(crate) fn compute_state_layout(model: &LoadedModel, n_tok: usize) -> StateLa
         qsa_s_bytes_per_layer,
         qsa_idx_bytes_per_layer,
         ple_hist_bytes,
-        total_bytes: align64(cur + ple_hist_bytes),
+        total_bytes: 0,
+    };
+    let has_idx = model
+        .layers
+        .iter()
+        .filter(|dl| !dl.is_gdn)
+        .map(|dl| dl.qsa_k_idx_cache.addr != 0);
+    layout.total_bytes = layout.offsets(has_idx).total;
+    layout
+}
+
+/// Byte offsets of one full-attention layer's sections inside the serialized state blob.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LayerOffsets {
+    pub k: usize,
+    pub v: usize,
+    pub k_scales: usize,
+    pub v_scales: usize,
+    /// Compressed QSA indexer cache (`None` when the layer has no indexer buffer).
+    pub k_idx: Option<usize>,
+}
+
+/// Declarative `align64` section table of a serialized state blob:
+/// `[gdn_conv | gdn_rec | per-layer (K, V, K scales, V scales, idx?)... | ple_hist]`.
+#[derive(Debug, Clone)]
+pub(crate) struct StateOffsets {
+    pub gdn_conv: usize,
+    pub gdn_rec: usize,
+    pub layers: Vec<LayerOffsets>,
+    pub ple_hist: usize,
+    pub total: usize,
+}
+
+impl StateLayout {
+    /// Walks the section table for the non-GDN layers whose indexer-cache presence is `has_idx`.
+    pub(crate) fn offsets(&self, has_idx: impl IntoIterator<Item = bool>) -> StateOffsets {
+        let gdn_rec = align64(self.gdn_conv_bytes);
+        let mut cur = align64(gdn_rec + self.gdn_rec_bytes);
+        let mut section = |len: usize| {
+            let off = cur;
+            cur = align64(cur + len);
+            off
+        };
+        let layers = has_idx
+            .into_iter()
+            .map(|idx| {
+                let (k_len, s_len) = (self.qsa_k_bytes_per_layer, self.qsa_s_bytes_per_layer);
+                LayerOffsets {
+                    k: section(k_len),
+                    v: section(k_len),
+                    k_scales: section(s_len),
+                    v_scales: section(s_len),
+                    k_idx: idx.then(|| section(self.qsa_idx_bytes_per_layer)),
+                }
+            })
+            .collect();
+        StateOffsets {
+            gdn_conv: 0,
+            gdn_rec,
+            layers,
+            ple_hist: cur,
+            total: align64(cur + self.ple_hist_bytes),
+        }
     }
 }
 
@@ -173,17 +226,6 @@ pub(crate) fn layout_from_disk_meta(
         && meta.ple_hist_bytes as usize == exp.ple_hist_bytes
         && meta.state_bytes as usize == exp.total_bytes;
     ok.then_some(exp)
-}
-
-pub(crate) fn open_nvme_store(
-    opts: &FlashNextLoadOptions,
-) -> Result<Option<NvmePrefixStore>, EngineError> {
-    NvmePrefixStore::open_optional(
-        opts.kv_cache_dir.as_deref(),
-        opts.kv_cache_disk_gb,
-        opts.kv_cache_ttl_hours,
-    )
-    .map_err(|e| EngineError::Runtime(format!("L2 NVMe init failed: {e}")))
 }
 
 pub(crate) fn match_nvme_meta(
@@ -304,8 +346,7 @@ pub(crate) fn compute_precision_digest(
     ple_quants: Option<(WeightQuant, WeightQuant)>,
     layer_dhcs: impl IntoIterator<Item = ((bool, WeightQuant), (bool, WeightQuant))>,
 ) -> u64 {
-    let mut h = xedeek_core::FNV1A_64_OFFSET_BASIS;
-    h = xedeek_core::fnv1a_64_update(h, &[weight_quant_tag(lm_head_quant)]);
+    let mut h = xedeek_core::fnv1a_64(&[weight_quant_tag(lm_head_quant)]);
     h = xedeek_core::fnv1a_64_update(h, &[u8::from(final_dhc.0), weight_quant_tag(final_dhc.1)]);
     h = match ple_quants {
         Some((kq, vq)) => {
@@ -371,6 +412,29 @@ pub fn compute_model_fingerprint(hf_dir: &Path, model: &LoadedModel) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offsets_follow_align64_section_order() {
+        let layout = StateLayout {
+            gdn_conv_bytes: 100,
+            gdn_rec_bytes: 64,
+            qsa_num_pages: 1,
+            qsa_k_bytes_per_layer: 70,
+            qsa_s_bytes_per_layer: 10,
+            qsa_idx_bytes_per_layer: 8,
+            ple_hist_bytes: 5,
+            total_bytes: 0,
+        };
+        let o = layout.offsets([true, false]);
+        assert_eq!((o.gdn_conv, o.gdn_rec), (0, 128));
+        let l0 = o.layers[0];
+        assert_eq!((l0.k, l0.v, l0.k_scales, l0.v_scales), (192, 320, 448, 512));
+        assert_eq!(l0.k_idx, Some(576));
+        assert_eq!(o.layers[1].k, 640);
+        assert_eq!(o.layers[1].k_idx, None);
+        assert_eq!(o.ple_hist, o.layers[1].v_scales + 64);
+        assert_eq!(o.total % 64, 0);
+    }
 
     #[test]
     fn precision_digest_changes_on_single_layer_dhc_or_ple_or_lm_head_change() {

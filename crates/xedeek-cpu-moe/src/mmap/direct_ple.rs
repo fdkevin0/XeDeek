@@ -111,10 +111,8 @@ impl DirectPleReader {
             ));
         }
         let cap = batch_cap.clamp(1, DIRECT_PLE_MAX_BATCH);
-        let slot_bytes = direct_ple_slot_bytes(max_row_bytes);
-        let total_bounce = cap
-            .checked_mul(slot_bytes)
-            .ok_or(CpuMoeError::InvalidArgument("bounce buffer size overflow"))?;
+        let (bounce, slot_bytes) =
+            AlignedDmaPool::new_slots(cap, direct_ple_slot_bytes(max_row_bytes))?;
 
         let mut files = Vec::with_capacity(paths.len());
         for p in paths {
@@ -128,7 +126,7 @@ impl DirectPleReader {
         }
         Ok(Self {
             files,
-            bounce: AlignedDmaPool::new(total_bounce)?,
+            bounce,
             slot_bytes,
             max_row_bytes,
             batch_cap: cap,
@@ -406,27 +404,16 @@ mod tests {
         assert_eq!(reader.file_count(), 1);
         assert_eq!(reader.file_len(0), Some(file_size as u64));
 
+        let req = |byte_offset, byte_len| DirectReadReq {
+            file_idx: 0,
+            byte_offset,
+            byte_len,
+        };
         let reqs = [
-            DirectReadReq {
-                file_idx: 0,
-                byte_offset: 0,
-                byte_len: 320,
-            },
-            DirectReadReq {
-                file_idx: 0,
-                byte_offset: 777,
-                byte_len: 320,
-            },
-            DirectReadReq {
-                file_idx: 0,
-                byte_offset: 3968,
-                byte_len: 320,
-            },
-            DirectReadReq {
-                file_idx: 0,
-                byte_offset: (file_size - 320) as u64,
-                byte_len: 320,
-            },
+            req(0, 320),
+            req(777, 320),
+            req(3968, 320),
+            req((file_size - 320) as u64, 320),
         ];
 
         let mut dst = vec![0u8; reqs.len() * 320];
@@ -436,20 +423,14 @@ mod tests {
         assert_eq!(&dst[640..960], &payload[3968..3968 + 320]);
         assert_eq!(&dst[960..1280], &payload[file_size - 320..file_size]);
 
-        let queued = reader.submit_prefetch(&reqs).unwrap();
-        assert_eq!(queued, 4);
+        assert_eq!(reader.submit_prefetch(&reqs).unwrap(), 4);
         assert_eq!(reader.pending_prefetch_count(), 4);
         let mut async_dst = vec![0u8; reqs.len() * 320];
-        let collected = reader.collect_prefetch(320, &mut async_dst).unwrap();
-        assert_eq!(collected, 4);
+        assert_eq!(reader.collect_prefetch(320, &mut async_dst).unwrap(), 4);
         assert_eq!(reader.pending_prefetch_count(), 0);
         assert_eq!(async_dst, dst);
 
-        let oob = [DirectReadReq {
-            file_idx: 0,
-            byte_offset: (file_size - 100) as u64,
-            byte_len: 320,
-        }];
+        let oob = [req((file_size - 100) as u64, 320)];
         assert!(reader.read_batch(&oob, 320, &mut dst[..320]).is_err());
     }
 }

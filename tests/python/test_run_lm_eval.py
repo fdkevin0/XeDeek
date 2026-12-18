@@ -71,10 +71,8 @@ def test_build_command_custom_args_and_validation() -> None:
     )
     assert cmd[cmd.index("--output_path") + 1] == "out/custom"
     assert cmd[cmd.index("--gen_kwargs") + 1] == "max_gen_toks=4096"
-    assert (
-        cmd[cmd.index("--model_args") + 1]
-        == "model=custom-model,base_url=http://127.0.0.1:9000/v1/chat/completions,num_concurrent=4,tokenized_requests=False"
-    )
+    margs = "model=custom-model,base_url=http://127.0.0.1:9000/v1/chat/completions,num_concurrent=4,tokenized_requests=False"
+    assert cmd[cmd.index("--model_args") + 1] == margs
     assert "--apply_chat_template" not in cmd
     with pytest.raises(ValueError, match="max-gen-toks"):
         run_lm_eval.build_command(max_gen_toks=0)
@@ -91,19 +89,15 @@ def test_health_url_and_build_env_sanitization() -> None:
     )
     with pytest.raises(ValueError, match="Invalid --base-url"):
         run_lm_eval.health_url_for("file://localhost/etc/passwd")
-
-    env = run_lm_eval.build_env(
-        {
-            "PATH": "/usr/bin",
-            "HF_ENDPOINT": "https://old.example",
-            "ALL_PROXY": "socks5://127.0.0.1:1080",
-            "all_proxy": "socks5h://127.0.0.1:1080",
-            "HTTPS_PROXY": "http://127.0.0.1:7890",
-            "UV_NO_CONFIG": "0",
-        },
-        "https://new.example",
-    )
-    assert env == {
+    raw = {
+        "PATH": "/usr/bin",
+        "HF_ENDPOINT": "https://old.example",
+        "ALL_PROXY": "socks5://127.0.0.1:1080",
+        "all_proxy": "socks5h://127.0.0.1:1080",
+        "HTTPS_PROXY": "http://127.0.0.1:7890",
+        "UV_NO_CONFIG": "0",
+    }
+    assert run_lm_eval.build_env(raw, "https://new.example") == {
         "PATH": "/usr/bin",
         "HF_ENDPOINT": "https://new.example",
         "HTTPS_PROXY": "http://127.0.0.1:7890",
@@ -113,36 +107,37 @@ def test_health_url_and_build_env_sanitization() -> None:
 
 def test_dry_run_skips_health_and_runner() -> None:
     called: list[str] = []
-    stdout = io.StringIO()
-    with redirect_stdout(stdout):
+    out = io.StringIO()
+    argv = [
+        "--suite",
+        "zh",
+        "--model",
+        "qwen4-test",
+        "--max-gen-toks",
+        "4096",
+        "--hf-endpoint",
+        "https://mirror.example",
+        "--dry-run",
+    ]
+    with redirect_stdout(out):
         rc = run_lm_eval.main(
-            [
-                "--suite",
-                "zh",
-                "--model",
-                "qwen4-test",
-                "--max-gen-toks",
-                "4096",
-                "--hf-endpoint",
-                "https://mirror.example",
-                "--dry-run",
-            ],
+            argv,
             env={"PATH": "/usr/bin"},
             health_checker=lambda _u: (called.append("health") or False, "no"),
             runner=lambda _c, _e: called.append("runner") or 1,
         )
     assert rc == 0
     assert called == []
-    rendered = stdout.getvalue().strip()
-    assert rendered.startswith("HF_ENDPOINT=https://mirror.example uvx ")
-    assert "model=qwen4-test" in rendered
-    assert "--gen_kwargs max_gen_toks=4096" in rendered
+    text = out.getvalue().strip()
+    assert text.startswith("HF_ENDPOINT=https://mirror.example uvx ")
+    assert "model=qwen4-test" in text
+    assert "--gen_kwargs max_gen_toks=4096" in text
 
 
 def test_health_failure_aborts_before_runner() -> None:
     called: list[bool] = []
-    stderr = io.StringIO()
-    with redirect_stderr(stderr):
+    err = io.StringIO()
+    with redirect_stderr(err):
         rc = run_lm_eval.main(
             ["--suite", "quick"],
             env={"PATH": "/usr/bin"},
@@ -151,7 +146,7 @@ def test_health_failure_aborts_before_runner() -> None:
         )
     assert rc == 1
     assert called == []
-    assert "server down" in stderr.getvalue()
+    assert "server down" in err.getvalue()
 
 
 def test_main_runs_with_sanitized_env_and_prints_summary(tmp_path: Path) -> None:
@@ -159,13 +154,13 @@ def test_main_runs_with_sanitized_env_and_prints_summary(tmp_path: Path) -> None
 
     def fake_runner(_cmd: list[str], env: dict[str, str]) -> int:
         captured_env.update(env)
-        out = tmp_path / "model" / "results_2026.json"
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(SAMPLE_RESULTS_PAYLOAD), encoding="utf-8")
+        p = tmp_path / "model" / "results_2026.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(SAMPLE_RESULTS_PAYLOAD), encoding="utf-8")
         return 0
 
-    stdout = io.StringIO()
-    with redirect_stdout(stdout):
+    out = io.StringIO()
+    with redirect_stdout(out):
         rc = run_lm_eval.main(
             ["--suite", "standard", "--max-gen-toks", "3072", "--output-dir", str(tmp_path)],
             env={"PATH": "/usr/bin", "ALL_PROXY": "socks5://127.0.0.1:1080"},
@@ -175,11 +170,11 @@ def test_main_runs_with_sanitized_env_and_prints_summary(tmp_path: Path) -> None
     assert rc == 0
     assert "ALL_PROXY" not in captured_env
     assert captured_env["UV_NO_CONFIG"] == "1"
-    output = stdout.getvalue()
-    assert "gsm8k" in output
-    assert "0.7500" in output
-    assert "±0.0993" in output
-    assert "N/A" in output
+    text = out.getvalue()
+    assert "gsm8k" in text
+    assert "0.7500" in text
+    assert "±0.0993" in text
+    assert "N/A" in text
     assert (
         run_lm_eval.format_summary_table([])
         == "No numeric evaluation metrics found in results JSON."

@@ -11,7 +11,6 @@ use crate::dflash2::kernels::moe_build_batch_hot_meta_dev;
 use crate::flash_next::kernels::{
     fused_w4a16_gate_up_silu, hc_block_inject, hc_dual_block_inject_with_residual,
     moe_down_grouped_accum, moe_gate_up_swiglu_grouped, moe_router_512_topk_with_hot_pack,
-    moe_w3a16_down_accum, moe_w4a16_gate_up_swiglu,
 };
 use crate::flash_next::model_types::{DevSlice, DynamicHcDeviceWeights, LoadedModel};
 use crate::flash_next::moe_packs::{
@@ -364,32 +363,75 @@ impl Qwen4MtpRunner {
             let (qw, qs, qkv, qr) = (w.qkv_w.addr, w.qkv_s.addr, ws.qkv.addr, ws.q_rot.addr);
             let w4 = xedeek_l0::W4a16Kernels::new(cat);
             w4.w4a16_linear_split(
-                list, norm, qw, qs, qkv, qkv_dim, y1, n1, 0, 0, mi, hi, None, ev,
+                list,
+                &xedeek_l0::W4a16LinearSplitArgs {
+                    x: norm,
+                    qweight: qw,
+                    scales: qs,
+                    y0: qkv,
+                    n0: qkv_dim,
+                    y1,
+                    n1,
+                    y2: 0,
+                    n2: 0,
+                    m: mi,
+                    k: hi,
+                },
+                None,
+                ev,
             )?;
             if has_gate && !w.qsa_gate_concat {
                 w.gate.linear_f16(cat, list, norm, ws.attn_gate.addr, mi)?;
             }
             let attn = xedeek_l0::AttnKernels::new(cat);
-            let kp = self.s.kv.k_pages.device_addr();
-            let ks = self.s.kv.k_scales.device_addr();
-            let vp = self.s.kv.v_pages.device_addr();
-            let vs = self.s.kv.v_scales.device_addr();
-            let pt = self.s.d_page_table.device_addr();
+            let kv = xedeek_l0::PagedKvBufs {
+                k_pages: self.s.kv.k_pages.device_addr(),
+                k_scales: self.s.kv.k_scales.device_addr(),
+                v_pages: self.s.kv.v_pages.device_addr(),
+                v_scales: self.s.kv.v_scales.device_addr(),
+                page_table: self.s.d_page_table.device_addr(),
+            };
             let pl = pos_local as i32;
-            let (qn, kn, rc, rs) = (
-                w.q_norm.opt_addr(),
-                w.k_norm.opt_addr(),
-                ws.rope_cos.addr,
-                ws.rope_sin.addr,
-            );
             attn.qknorm_prope_kvwrite(
-                list, qkv, qn, kn, rc, rs, qr, kp, ks, vp, vs, pt, mi, pl, None, nh, nkv, eps,
-                None, ev,
+                list,
+                &xedeek_l0::QknormPropeKvwriteArgs {
+                    qkv,
+                    q_norm: w.q_norm.opt_addr(),
+                    k_norm: w.k_norm.opt_addr(),
+                    rope_cos: ws.rope_cos.addr,
+                    rope_sin: ws.rope_sin.addr,
+                    q_out: qr,
+                    kv,
+                    m: mi,
+                    pos_start_imm: pl,
+                    pos_start_dev: None,
+                    n_heads: nh,
+                    n_kv_heads: nkv,
+                    eps,
+                },
+                None,
+                ev,
             )?;
             let g = has_gate.then_some(ws.attn_gate.addr);
             let (sc, ao) = (ws.gqa_split_scratch.addr, ws.attn_out.addr);
             attn.gqa_decode_256_split(
-                list, qr, g, kp, ks, vp, vs, pt, sc, ao, mi, pl, None, nh, nkv, gt, None, None, ev,
+                list,
+                &xedeek_l0::GqaDecode256Args {
+                    q_rot: qr,
+                    attn_gate: g,
+                    kv,
+                    attn_out: ao,
+                    m: mi,
+                    pos_start_imm: pl,
+                    pos_start_dev: None,
+                    n_heads: nh,
+                    n_kv_heads: nkv,
+                    gate_type: gt,
+                },
+                sc,
+                None,
+                None,
+                ev,
             )?;
             w.o_proj.linear_f16(cat, list, ao, ws.attn_proj.addr, mi)?;
             hc_inj(cat, list, x_hc, ws.attn_proj.addr, ws.hc_post.addr, hi, mi)?;
@@ -438,14 +480,19 @@ impl Qwen4MtpRunner {
             )
         };
         let vocab = lm.out_features;
-        lm.linear_f16(cat, list, ws.norm.addr, logits, 1)?;
-
-        let misc = xedeek_l0::MiscKernels::new(cat);
         if topk64 {
             let nb = GPU_VERIFY_TOPK * 4;
-            let tv = self.s.d_topk_vals.device_addr();
-            let ti = self.s.d_topk_ids.device_addr();
-            misc.gpu_topk64_logits_f16(list, logits, tv, ti, 1, vocab, None, &[])?;
+            crate::lm_head::dispatch_lm_head_topk64_f16(
+                cat,
+                list,
+                &lm,
+                ws.norm.addr,
+                logits,
+                self.s.d_topk_vals.device_addr(),
+                self.s.d_topk_ids.device_addr(),
+                1,
+                vocab,
+            )?;
             list.copy_d2h(&mut self.s.h_topk_vals, &self.s.d_topk_vals, nb, None, &[])?;
             list.copy_d2h(&mut self.s.h_topk_ids, &self.s.d_topk_ids, nb, None, &[])?;
             list.synchronize()?;
@@ -463,16 +510,20 @@ impl Qwen4MtpRunner {
             return Ok(MtpDraftOutput::TopK64(Box::new((vals, ids))));
         }
 
-        let out = self.s.d_argmax_out.device_addr();
-        let two_stage =
-            !full || (vocab >= 32_768 && (vocab % 64) == 0 && logits.is_multiple_of(64));
-        if two_stage {
-            let vm = (!full).then(|| self.w.d_vocab_map.opt_addr()).flatten();
-            let (av, ai) = (ws.argmax_vals.addr, ws.argmax_idxs.addr);
-            misc.gpu_argmax_f16_2stage(list, logits, out, vm, av, ai, 1, vocab, None, &[])?;
-        } else {
-            misc.gpu_argmax_f16_single(list, logits, out, None, 1, vocab, None, &[])?;
-        }
+        lm.linear_f16(cat, list, ws.norm.addr, logits, 1)?;
+        let vm = (!full).then(|| self.w.d_vocab_map.opt_addr()).flatten();
+        crate::lm_head::dispatch_f16_argmax(
+            cat,
+            list,
+            logits,
+            self.s.d_argmax_out.device_addr(),
+            vm,
+            ws.argmax_vals.addr,
+            ws.argmax_idxs.addr,
+            1,
+            vocab,
+            !full,
+        )?;
         list.copy_d2h(&mut self.s.h_argmax_out, &self.s.d_argmax_out, 4, None, &[])?;
         list.synchronize()?;
         let id = cast_slice::<u8, i32>(&self.s.h_argmax_out.as_bytes()[..4])[0];
@@ -687,26 +738,47 @@ impl Qwen4MtpRunner {
                 self.launch_mtp_router(model, 1, mlp_post, has_sh, Some((st.addr, hs, hw)))?;
                 self.launch_mtp_shared_expert(model, 1, h)?;
                 let (cat, ws, list) = (&model.catalog, &model.ws, model.runtime.compute()?);
-                let moe = xedeek_l0::MoeKernels::new(cat);
-                let (n, mid, out, ev) = (ws.norm.addr, ws.moe_mid.addr, ws.moe_out.addr, &[]);
-                if w3_gu {
-                    moe.moe_w3a16_gate_up_swiglu(
-                        list, n, gq, gs, hs, mid, tk, inter, h, gc, uc, 0, None, ev,
-                    )?;
-                } else {
-                    moe_w4a16_gate_up_swiglu(
-                        cat, list, n, gq, gs, hs, mid, tk, inter, h, gc, uc, 0,
-                    )?;
-                }
-                if w3_dn {
-                    moe_w3a16_down_accum(
-                        cat, list, mid, dq, ds, hs, hw, out, tk, h, inter, None, 0,
-                    )?;
-                } else {
-                    moe.moe_w4a16_down_accum(
-                        list, mid, dq, ds, hs, hw, out, tk, h, inter, None, 0, None, ev,
-                    )?;
-                }
+                let (n, mid, out) = (ws.norm.addr, ws.moe_mid.addr, ws.moe_out.addr);
+                let q_of = |w3| {
+                    if w3 {
+                        crate::causal_target::ExpertQuant::W3A16G64
+                    } else {
+                        crate::causal_target::ExpertQuant::W4A16G128
+                    }
+                };
+                crate::lm_head::dispatch_moe_gu_m1(
+                    cat,
+                    list,
+                    q_of(w3_gu),
+                    n,
+                    gq,
+                    gs,
+                    0,
+                    hs,
+                    mid,
+                    tk,
+                    inter,
+                    h,
+                    gc,
+                    uc,
+                )?;
+                crate::lm_head::dispatch_moe_dn_m1(
+                    cat,
+                    list,
+                    q_of(w3_dn),
+                    mid,
+                    dq,
+                    ds,
+                    0,
+                    hs,
+                    hw,
+                    out,
+                    tk,
+                    h,
+                    inter,
+                    None,
+                    0,
+                )?;
             } else {
                 let (pack, wts, keff) = self.launch_mtp_router(model, m, mlp_post, has_sh, None)?;
                 self.launch_mtp_shared_expert(model, m as i32, h)?;

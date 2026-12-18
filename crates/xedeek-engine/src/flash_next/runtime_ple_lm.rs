@@ -1,5 +1,6 @@
 //! Layer-1 PLE N-gram execution and Final LM Head / argmax helpers split from `runtime_ops.rs`.
 
+use xedeek_core::WeightQuant;
 use xedeek_l0::{DeviceArena, Event, ImmediateList, PinnedHostBuffer};
 
 use crate::flash_next::kernels::{f16_to_f32, hc_input_mix, q8_lm_head, real_ple_gate_conv_add};
@@ -7,7 +8,6 @@ use crate::flash_next::model_config_types::{OP_TAG_LM_HEAD_ARGMAX, OP_TAG_PLE_EM
 use crate::flash_next::model_types::{DevSlice, LoadedModel, MAX_FLASH_NEXT_BATCH_SIZE};
 use crate::flash_next::prep::ple_table::PleNgramWindow;
 use crate::flash_next::runtime_ops::run_dynamic_hc_input;
-use crate::lm_head::WeightQuant;
 use crate::EngineError;
 
 const NO_WAIT: &[&Event] = &[];
@@ -174,25 +174,8 @@ pub fn stage_ple_host_slot(
         .real_state_mut()
         .ok_or(EngineError::InvalidPle("missing real_ple state"))?;
     let out: &mut [u16] = bytemuck::cast_slice_mut(model.h_ple_emb.as_bytes_mut());
-    if m > 1 {
-        return rp.cache.stage_batch_f16(
-            &rp.backing,
-            &rp.meta,
-            hist,
-            toks,
-            pos,
-            h,
-            &mut out[..m * h],
-        );
-    }
-    let w = PleNgramWindow {
-        tok_prev2: hist[0],
-        tok_prev1: hist[1],
-        tok_cur: toks[0],
-        pos: pos as i32,
-    };
     rp.cache
-        .stage_windows_f16(&rp.backing, &rp.meta, &[w], h, &mut out[..h])
+        .stage_batch_f16(&rp.backing, &rp.meta, hist, toks, pos, h, &mut out[..m * h])
 }
 
 /// Pure-GPU Phase 2 of Real Layer-1 PLE for `slot`.
@@ -204,15 +187,6 @@ pub fn launch_ple_gpu_slot(
 ) -> Result<(), EngineError> {
     let hist = model.ple.real_conv_hist_slot(slot).addr;
     launch_ple_gpu_common(model, m, |_| hist, |i| (pos + i) as i32)
-}
-
-/// Runs Real Layer-1 PLE N-gram fetch + projection + conv1d + residual add into `ws.x_hc` for slot `0`.
-pub fn run_ple_step(
-    model: &mut LoadedModel,
-    toks: &[i32],
-    pos_start: usize,
-) -> Result<(), EngineError> {
-    run_ple_step_slot(model, 0, toks, pos_start)
 }
 
 /// Runs Real Layer-1 PLE N-gram fetch + projection + conv1d + residual add into `ws.x_hc` for `slot`.
@@ -345,18 +319,18 @@ pub fn run_last_token_lm_head(
     } else {
         lm.linear_f16(cat, l, ws.norm.addr, ws.logits_f16.addr, 1)?;
         if !want_logits {
-            let misc = xedeek_l0::MiscKernels::new(cat);
-            let (lf16, out, av, ai) = (
+            crate::lm_head::dispatch_f16_argmax(
+                cat,
+                l,
                 ws.logits_f16.addr,
                 ws.out_token.addr,
+                None,
                 ws.argmax_vals.addr,
                 ws.argmax_idxs.addr,
-            );
-            if v >= 32_768 && (v % 64) == 0 && lf16.is_multiple_of(64) {
-                misc.gpu_argmax_f16_2stage(l, lf16, out, None, av, ai, 1, v, None, NO_WAIT)?;
-            } else {
-                misc.gpu_argmax_f16_single(l, lf16, out, None, 1, v, None, NO_WAIT)?;
-            }
+                1,
+                v,
+                false,
+            )?;
             return read_dev_i32(arena, l, ws.out_token, &mut model.h_out_tok).map(|t| (t, None));
         }
         f16_to_f32(cat, l, ws.logits_f16.addr, ws.logits_f32.addr, v as u64)?;

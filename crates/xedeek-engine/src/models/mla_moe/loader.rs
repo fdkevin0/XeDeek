@@ -10,12 +10,10 @@ use xedeek_hf::{
     f32_slice_to_f16_bits, inspect_hf_dir, load_mla_kv_b_proj, load_moe_experts_layer,
     load_norm_f32, probe_linear_dtype, SafetensorsLoader,
 };
-use xedeek_l0::{
-    ArenaAlloc, DeviceArena, DeviceBuffer, KernelCatalog, KernelUnit, L0Context, L0Runtime,
-    PinnedHostBuffer,
-};
+use xedeek_l0::{DeviceArena, KernelCatalog, KernelUnit, L0Context, L0Runtime, PinnedHostBuffer};
 
-use crate::causal_target::{with_upload_ring, DevSlice, ExpertQuant};
+use crate::arena_upload::{alloc_arena_slices, alloc_arena_vec, run_two_pass, WeightPass};
+use crate::causal_target::{upload_buf, DevSlice, ExpertQuant};
 use crate::flash_next::moe_packs::SIZEOF_PREFILL_MOE_META;
 use crate::flash_next::prep::budget::{
     compute_auto_vram_cap_bytes, PREFILL_CHUNK_M, VRAM_ARENA_ALIGN,
@@ -25,9 +23,7 @@ use crate::models::hybrid_moe_exec::{
     compute_expert_byte_lens, upload_initial_hot_experts, HotExpertSlices, HybridMoeExec,
     HybridMoeExecConfig, MoeDeviceScratch, OwnedExpertStore, OwnedLayerExperts,
 };
-use crate::models::loader::{
-    load_embed_and_lm_head, opt_slice, reserve_if, ArenaUploader, LinearAlloc,
-};
+use crate::models::loader::load_embed_and_lm_head;
 use crate::models::nvme_cache::{NvmeStateCache, NVME_STAGE_CAP_BYTES};
 use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
 use crate::EngineError;
@@ -64,38 +60,6 @@ struct LayerDtypes {
     has_ebias: bool,
 }
 
-#[derive(Clone, Copy)]
-struct MlpAllocs {
-    gate: LinearAlloc,
-    up: LinearAlloc,
-    down: LinearAlloc,
-}
-
-struct LayerAllocs {
-    in_norm: ArenaAlloc,
-    q_a: LinearAlloc,
-    q_a_norm: ArenaAlloc,
-    q_b: LinearAlloc,
-    kv_a: LinearAlloc,
-    kv_a_norm: ArenaAlloc,
-    kv_b: LinearAlloc,
-    w_uk_t_q8: ArenaAlloc,
-    w_uk_t_sc: ArenaAlloc,
-    o_proj: LinearAlloc,
-    post_norm: ArenaAlloc,
-    kv_c_i8: ArenaAlloc,
-    kv_c_sc: ArenaAlloc,
-    kv_k_pe: ArenaAlloc,
-    dense: Option<MlpAllocs>,
-    shared: Option<MlpAllocs>,
-    router_w: ArenaAlloc,
-    router_e_bias: ArenaAlloc,
-    hot_gu_qw: ArenaAlloc,
-    hot_gu_sc: ArenaAlloc,
-    hot_dn_qw: ArenaAlloc,
-    hot_dn_sc: ArenaAlloc,
-}
-
 fn probe_mlp_dtypes(loader: &SafetensorsLoader, pfx: &str) -> MlpDtypes {
     MlpDtypes {
         gate: probe_linear_dtype(loader, &format!("{pfx}.gate_proj"), TensorDType::Q8_0),
@@ -104,30 +68,30 @@ fn probe_mlp_dtypes(loader: &SafetensorsLoader, pfx: &str) -> MlpDtypes {
     }
 }
 
-fn reserve_mlp(
-    arena: &mut DeviceArena,
+fn load_mlp_pass(
+    p: &mut WeightPass<'_>,
+    pfx: &str,
     dt: MlpDtypes,
     inter: usize,
     hidden: usize,
-) -> Result<MlpAllocs, EngineError> {
-    let q = |d| WeightQuant::from_tensor_dtype(d).unwrap_or(WeightQuant::W4A16G128);
-    Ok(MlpAllocs {
-        gate: LinearAlloc::reserve(arena, q(dt.gate), inter, hidden)?,
-        up: LinearAlloc::reserve(arena, q(dt.up), inter, hidden)?,
-        down: LinearAlloc::reserve(arena, q(dt.down), hidden, inter)?,
-    })
-}
-
-fn upload_mlp(
-    up: &mut ArenaUploader<'_>,
-    pfx: &str,
-    dt: MlpDtypes,
-    alloc: MlpAllocs,
 ) -> Result<MlaMlpWeights, EngineError> {
+    let q = |d| WeightQuant::from_tensor_dtype(d).unwrap_or(WeightQuant::W4A16G128);
     Ok(MlaMlpWeights {
-        gate: up.linear(alloc.gate, &format!("{pfx}.gate_proj"), dt.gate)?,
-        up: up.linear(alloc.up, &format!("{pfx}.up_proj"), dt.up)?,
-        down: up.linear(alloc.down, &format!("{pfx}.down_proj"), dt.down)?,
+        gate: p.linear_fixed(
+            &format!("{pfx}.gate_proj"),
+            q(dt.gate),
+            dt.gate,
+            inter,
+            hidden,
+        )?,
+        up: p.linear_fixed(&format!("{pfx}.up_proj"), q(dt.up), dt.up, inter, hidden)?,
+        down: p.linear_fixed(
+            &format!("{pfx}.down_proj"),
+            q(dt.down),
+            dt.down,
+            hidden,
+            inter,
+        )?,
     })
 }
 
@@ -330,113 +294,62 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
         load_embed_and_lm_head(&loader, &ctx, list, &manifest, &cfg, 1)?
     };
 
-    // 2. Reserve weight & KV arenas.
-    let mut weight_arena = DeviceArena::new();
-    let mut kv_arena = DeviceArena::new();
-    let wq = |d| WeightQuant::from_tensor_dtype(d).unwrap_or(WeightQuant::W4A16G128);
-    let mut layer_allocs = Vec::with_capacity(num_layers);
-    for (l, dt) in layer_dtypes.iter().enumerate() {
-        let in_norm = weight_arena.reserve(hidden * 4)?;
-        let (qa_wb, qa_sb) = linear_sizes(dt.qa, q_lora, hidden);
-        let (kva_wb, kva_sb) = linear_sizes(dt.kva, kv_lora + MLA_ROPE_DIM, hidden);
-        let can_fuse = dt.qa != TensorDType::Q8_0
-            && dt.kva != TensorDType::Q8_0
-            && (qa_wb % VRAM_ARENA_ALIGN) == 0
-            && (qa_sb % VRAM_ARENA_ALIGN) == 0;
-        let (q_a, kv_a) = if can_fuse {
-            let (qa_w, kva_w) = (weight_arena.reserve(qa_wb)?, weight_arena.reserve(kva_wb)?);
-            let (qa_s, kva_s) = (weight_arena.reserve(qa_sb)?, weight_arena.reserve(kva_sb)?);
-            (
-                LinearAlloc { w: qa_w, s: qa_s },
-                LinearAlloc { w: kva_w, s: kva_s },
-            )
-        } else {
-            (
-                LinearAlloc::reserve(&mut weight_arena, wq(dt.qa), q_lora, hidden)?,
-                LinearAlloc::reserve(
-                    &mut weight_arena,
-                    wq(dt.kva),
-                    kv_lora + MLA_ROPE_DIM,
-                    hidden,
-                )?,
-            )
-        };
-        let is_moe = l >= first_dense;
-        let has_hot = is_moe && hot_cap > 0;
-        layer_allocs.push(LayerAllocs {
-            in_norm,
-            q_a,
-            q_a_norm: weight_arena.reserve(q_lora * 4)?,
-            q_b: LinearAlloc::reserve(&mut weight_arena, wq(dt.qb), n_heads * d_qk, q_lora)?,
-            kv_a,
-            kv_a_norm: weight_arena.reserve(kv_lora * 2)?,
-            kv_b: LinearAlloc::reserve(
-                &mut weight_arena,
-                wq(dt.kvb),
-                n_heads * (d_nope + d_v),
-                kv_lora,
-            )?,
-            w_uk_t_q8: weight_arena.reserve(n_heads * kv_lora * d_nope)?,
-            w_uk_t_sc: weight_arena.reserve(n_heads * kv_lora * (d_nope / 64) * 2)?,
-            o_proj: LinearAlloc::reserve(&mut weight_arena, wq(dt.o), hidden, n_heads * d_v)?,
-            post_norm: weight_arena.reserve(hidden * 4)?,
-            kv_c_i8: kv_arena.reserve(max_ctx * MLA_KV_LORA_RANK)?,
-            kv_c_sc: kv_arena.reserve(max_ctx * MLA_KV_GROUPS * 2)?,
-            kv_k_pe: kv_arena.reserve(max_ctx * MLA_ROPE_DIM * 2)?,
-            dense: dt
-                .dense
-                .map(|m| reserve_mlp(&mut weight_arena, m, dense_inter, hidden))
-                .transpose()?,
-            shared: dt
-                .shared
-                .map(|m| reserve_mlp(&mut weight_arena, m, shared_inter, hidden))
-                .transpose()?,
-            router_w: reserve_if(&mut weight_arena, is_moe, num_experts * hidden * 2)?,
-            router_e_bias: reserve_if(&mut weight_arena, is_moe && dt.has_ebias, num_experts * 4)?,
-            hot_gu_qw: reserve_if(&mut weight_arena, has_hot, hot_cap * lens.gu_qw)?,
-            hot_gu_sc: reserve_if(&mut weight_arena, has_hot, hot_cap * lens.gu_sc)?,
-            hot_dn_qw: reserve_if(&mut weight_arena, has_hot, hot_cap * lens.dn_qw)?,
-            hot_dn_sc: reserve_if(&mut weight_arena, has_hot, hot_cap * lens.dn_sc)?,
-        });
+    // 2. Allocate KV arena & workspace arena & RoPE buffers.
+    let mut kv_sizes = Vec::with_capacity(num_layers * 3);
+    for _ in 0..num_layers {
+        kv_sizes.extend_from_slice(&[
+            max_ctx * MLA_KV_LORA_RANK,
+            max_ctx * MLA_KV_GROUPS * 2,
+            max_ctx * MLA_ROPE_DIM * 2,
+        ]);
     }
-    let final_norm_alloc = weight_arena.reserve(hidden * 4)?;
-    weight_arena.materialize(&ctx)?;
-    kv_arena.materialize(&ctx)?;
+    let (kv_arena, kv_slices) = alloc_arena_vec(&ctx, DeviceArena::new(), &kv_sizes)?;
 
-    // 3. Allocate workspace arena & RoPE buffers.
-    let mut ws_arena = DeviceArena::new();
-    let a_residual = ws_arena.reserve(prefill_chunk_m * hidden * 2)?;
-    let a_norm = ws_arena.reserve(prefill_chunk_m * hidden * 2)?;
-    let a_q_a = ws_arena.reserve(prefill_chunk_m * q_lora * 2)?;
-    let a_q_a_norm = ws_arena.reserve(prefill_chunk_m * q_lora * 2)?;
-    let a_q_b = ws_arena.reserve(prefill_chunk_m * n_heads * d_qk * 2)?;
-    let a_kv_a = ws_arena.reserve(prefill_chunk_m * (kv_lora + MLA_ROPE_DIM) * 2)?;
-    let a_q_abs = ws_arena.reserve(prefill_chunk_m * n_heads * kv_lora * 2)?;
-    let a_o_latent = ws_arena.reserve(prefill_chunk_m * n_heads * kv_lora * 2)?;
-    let a_o_h = ws_arena.reserve(prefill_chunk_m * n_heads * d_v * 2)?;
-    let a_proj_tmp = ws_arena.reserve(prefill_chunk_m * hidden * 2)?;
-    let a_mlp_gate = ws_arena.reserve(prefill_chunk_m * max_mlp_inter * 2)?;
-    let a_mlp_up = ws_arena.reserve(prefill_chunk_m * max_mlp_inter * 2)?;
-    let a_part_o = ws_arena.reserve(n_heads * MLA_MAX_SPLITS * kv_lora * 4)?;
-    let a_part_m = ws_arena.reserve(n_heads * MLA_MAX_SPLITS * 4)?;
-    let a_part_l = ws_arena.reserve(n_heads * MLA_MAX_SPLITS * 4)?;
-    let a_router_ids = ws_arena.reserve(prefill_chunk_m * top_k * 4)?;
-    let a_router_wts = ws_arena.reserve(prefill_chunk_m * top_k * 4)?;
-    let a_router_keff = ws_arena.reserve(prefill_chunk_m * 4)?;
-    let a_hot_slots = ws_arena.reserve(top_k.max(16) * 4)?;
-    let a_hot_wts = ws_arena.reserve(top_k.max(16) * 4)?;
-    let a_hot_cnt = ws_arena.reserve(16)?;
-    let a_moe_mid = ws_arena.reserve(prefill_chunk_m * top_k * moe_inter * 2)?;
-    let a_moe_part = ws_arena.reserve(prefill_chunk_m * top_k * hidden * 2)?;
-    let a_y_cpu = ws_arena.reserve(prefill_chunk_m * hidden * 2)?;
-    ws_arena.materialize(&ctx)?;
+    let (
+        ws_arena,
+        [d_residual, d_norm, d_q_a, d_q_a_norm, d_q_b, d_kv_a, d_q_abs, d_o_latent, d_o_h, d_proj_tmp, d_mlp_gate, d_mlp_up, d_part_o, d_part_m, d_part_l, d_router_ids, d_router_wts, d_router_keff, d_hot_slots, d_hot_wts, d_hot_cnt, d_moe_mid, d_moe_pair_out, d_y_cpu],
+    ) = alloc_arena_slices(
+        &ctx,
+        DeviceArena::new(),
+        [
+            prefill_chunk_m * hidden * 2,
+            prefill_chunk_m * hidden * 2,
+            prefill_chunk_m * q_lora * 2,
+            prefill_chunk_m * q_lora * 2,
+            prefill_chunk_m * n_heads * d_qk * 2,
+            prefill_chunk_m * (kv_lora + MLA_ROPE_DIM) * 2,
+            prefill_chunk_m * n_heads * kv_lora * 2,
+            prefill_chunk_m * n_heads * kv_lora * 2,
+            prefill_chunk_m * n_heads * d_v * 2,
+            prefill_chunk_m * hidden * 2,
+            prefill_chunk_m * max_mlp_inter * 2,
+            prefill_chunk_m * max_mlp_inter * 2,
+            n_heads * MLA_MAX_SPLITS * kv_lora * 4,
+            n_heads * MLA_MAX_SPLITS * 4,
+            n_heads * MLA_MAX_SPLITS * 4,
+            prefill_chunk_m * top_k * 4,
+            prefill_chunk_m * top_k * 4,
+            prefill_chunk_m * 4,
+            top_k.max(16) * 4,
+            top_k.max(16) * 4,
+            16,
+            prefill_chunk_m * top_k * moe_inter * 2,
+            prefill_chunk_m * top_k * hidden * 2,
+            prefill_chunk_m * hidden * 2,
+        ],
+    )?;
 
     let (rope_cos_b, rope_sin_b) =
         build_rope_cos_sin_f16(max_ctx, MLA_ROPE_DIM, cfg.rope_theta, cfg.rope_yarn);
-    let mut d_rope_cos = DeviceBuffer::alloc_aligned(&ctx, rope_cos_b.len())?;
-    let mut d_rope_sin = DeviceBuffer::alloc_aligned(&ctx, rope_sin_b.len())?;
+    let (d_rope_cos, d_rope_sin) = {
+        let list = runtime.compute()?;
+        (
+            upload_buf(&ctx, list, &rope_cos_b)?,
+            upload_buf(&ctx, list, &rope_sin_b)?,
+        )
+    };
 
-    // 4. Residency tracker + initial hot slot table (`0..hot_cap` pinned per MoE layer).
+    // 3. Residency tracker + initial hot slot table (`0..hot_cap` pinned per MoE layer).
     let mut residency = ExpertResidencyTracker::new(ExpertResidencyConfig {
         num_layers: moe_layers.max(1) as u32,
         num_experts: num_experts as u32,
@@ -454,190 +367,265 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
         }
     }
 
-    // 5. Pass 2: Stream weights layer-by-layer from HF -> VRAM.
+    // 4. Two-pass declarative weight reserve + stream upload from HF -> VRAM.
     let keep_cold_on_host = hot_cap < num_experts;
     let mut host_layers = Vec::with_capacity(if keep_cold_on_host { moe_layers } else { 0 });
-    let mut layers = Vec::with_capacity(num_layers);
+    let wq = |d| WeightQuant::from_tensor_dtype(d).unwrap_or(WeightQuant::W4A16G128);
 
-    let final_norm = {
+    let tp = {
         let list = runtime.compute()?;
-        with_upload_ring(&ctx, list, |ring, list| {
-            ring.enqueue_device_buffer(list, &mut d_rope_cos, &rope_cos_b)?;
-            ring.enqueue_device_buffer(list, &mut d_rope_sin, &rope_sin_b)?;
+        run_two_pass(
+            &ctx,
+            list,
+            DeviceArena::new(),
+            Some(&loader),
+            fp8_block,
+            |p| {
+                let mut layers = Vec::with_capacity(num_layers);
+                for (l, dt) in layer_dtypes.iter().enumerate() {
+                    let lp = format!("{layer_prefix}{l}");
+                    let in_norm = p.norm(&format!("{lp}.input_layernorm.weight"), false, hidden)?;
 
-            for l in 0..num_layers {
-                let (a, dt) = (&layer_allocs[l], &layer_dtypes[l]);
-                let lp = format!("{layer_prefix}{l}");
-                let (
-                    in_norm,
-                    q_a_proj,
-                    q_a_norm,
-                    q_b_proj,
-                    kv_a_proj,
-                    kv_a_norm,
-                    kv_b_proj,
-                    w_uk_t_q8,
-                    w_uk_t_sc,
-                    o_proj,
-                    post_norm,
-                    dense_mlp,
-                    shared_mlp,
-                    router_w,
-                    router_e_bias,
-                ) = {
-                    let mut up =
-                        ArenaUploader::new(&mut weight_arena, list, ring, &loader, fp8_block);
-                    let in_norm =
-                        up.norm(&format!("{lp}.input_layernorm.weight"), false, a.in_norm)?;
-                    let q_a_proj = up.linear(a.q_a, &format!("{lp}.self_attn.q_a_proj"), dt.qa)?;
-                    let q_a_norm = up.norm(
+                    // Preserve contiguous q_a + kv_a layout for fused W4A16 GEMV when aligned.
+                    let (qa_wb, qa_sb) = linear_sizes(dt.qa, q_lora, hidden);
+                    let (kva_wb, kva_sb) = linear_sizes(dt.kva, kv_lora + MLA_ROPE_DIM, hidden);
+                    let can_fuse = dt.qa != TensorDType::Q8_0
+                        && dt.kva != TensorDType::Q8_0
+                        && (qa_wb % VRAM_ARENA_ALIGN) == 0
+                        && (qa_sb % VRAM_ARENA_ALIGN) == 0;
+                    let (q_a_proj, kv_a_proj) = if can_fuse {
+                        let (a_qaw, a_kvaw, a_qas, a_kvas) = (
+                            p.step_alloc(qa_wb)?,
+                            p.step_alloc(kva_wb)?,
+                            p.step_alloc(qa_sb)?,
+                            p.step_alloc(kva_sb)?,
+                        );
+                        if p.is_upload() {
+                            let qp = xedeek_hf::load_linear(
+                                &loader,
+                                &format!("{lp}.self_attn.q_a_proj"),
+                                dt.qa,
+                                fp8_block,
+                            )?;
+                            let kp = xedeek_hf::load_linear(
+                                &loader,
+                                &format!("{lp}.self_attn.kv_a_proj_with_mqa"),
+                                dt.kva,
+                                fp8_block,
+                            )?;
+                            let (mut qa_w, mut kva_w) = Default::default();
+                            p.upload_with(|arena, list, ring| {
+                                let (qw, qs) = (
+                                    DevSlice::from_alloc(arena, a_qaw)?,
+                                    DevSlice::from_alloc(arena, a_qas)?,
+                                );
+                                let (kw, ks) = (
+                                    DevSlice::from_alloc(arena, a_kvaw)?,
+                                    DevSlice::from_alloc(arena, a_kvas)?,
+                                );
+                                qa_w = crate::lm_head::upload_packed_linear_arena(
+                                    arena, list, ring, &qp, qw, qs,
+                                )?;
+                                kva_w = crate::lm_head::upload_packed_linear_arena(
+                                    arena, list, ring, &kp, kw, ks,
+                                )?;
+                                Ok(())
+                            })?;
+                            (qa_w, kva_w)
+                        } else {
+                            Default::default()
+                        }
+                    } else {
+                        (
+                            p.linear_fixed(
+                                &format!("{lp}.self_attn.q_a_proj"),
+                                wq(dt.qa),
+                                dt.qa,
+                                q_lora,
+                                hidden,
+                            )?,
+                            p.linear_fixed(
+                                &format!("{lp}.self_attn.kv_a_proj_with_mqa"),
+                                wq(dt.kva),
+                                dt.kva,
+                                kv_lora + MLA_ROPE_DIM,
+                                hidden,
+                            )?,
+                        )
+                    };
+
+                    let q_a_norm = p.norm(
                         &format!("{lp}.self_attn.q_a_layernorm.weight"),
                         false,
-                        a.q_a_norm,
+                        q_lora,
                     )?;
-                    let q_b_proj = up.linear(a.q_b, &format!("{lp}.self_attn.q_b_proj"), dt.qb)?;
-                    let kv_a_proj = up.linear(
-                        a.kv_a,
-                        &format!("{lp}.self_attn.kv_a_proj_with_mqa"),
-                        dt.kva,
+                    let q_b_proj = p.linear_fixed(
+                        &format!("{lp}.self_attn.q_b_proj"),
+                        wq(dt.qb),
+                        dt.qb,
+                        n_heads * d_qk,
+                        q_lora,
                     )?;
-                    let kv_a_norm_f16 = f32_slice_to_f16_bits(&load_norm_f32(
-                        &loader,
-                        &format!("{lp}.self_attn.kv_a_layernorm.weight"),
-                        false,
-                    )?);
-                    let kv_a_norm = up.bytes(a.kv_a_norm, cast_slice(&kv_a_norm_f16))?;
-                    let kv_b_packed = load_mla_kv_b_proj(
-                        &loader,
-                        &format!("{lp}.self_attn.kv_b_proj"),
-                        dt.kvb,
-                        fp8_block,
-                        n_heads,
-                        d_nope,
-                        d_v,
-                        kv_lora,
+                    let kv_a_norm = p.custom_bytes(kv_lora * 2, || {
+                        let f16 = f32_slice_to_f16_bits(&load_norm_f32(
+                            &loader,
+                            &format!("{lp}.self_attn.kv_a_layernorm.weight"),
+                            false,
+                        )?);
+                        Ok(cast_slice::<u16, u8>(&f16).to_vec())
+                    })?;
+                    let a_kvb_w =
+                        p.step_alloc(wq(dt.kvb).qweight_bytes(n_heads * (d_nope + d_v), kv_lora))?;
+                    let a_kvb_s =
+                        p.step_alloc(wq(dt.kvb).scale_bytes(n_heads * (d_nope + d_v), kv_lora))?;
+                    let a_wuk_q8 = p.step_alloc(n_heads * kv_lora * d_nope)?;
+                    let a_wuk_sc = p.step_alloc(n_heads * kv_lora * (d_nope / 64) * 2)?;
+                    let (kv_b_proj, w_uk_t_q8, w_uk_t_sc) = if p.is_upload() {
+                        let packed = load_mla_kv_b_proj(
+                            &loader,
+                            &format!("{lp}.self_attn.kv_b_proj"),
+                            dt.kvb,
+                            fp8_block,
+                            n_heads,
+                            d_nope,
+                            d_v,
+                            kv_lora,
+                        )?;
+                        let mut kvb = crate::lm_head::LinearWeight::default();
+                        p.upload_with(|arena, list, ring| {
+                            let (w, s) = (
+                                DevSlice::from_alloc(arena, a_kvb_w)?,
+                                DevSlice::from_alloc(arena, a_kvb_s)?,
+                            );
+                            kvb = crate::lm_head::upload_packed_linear_arena(
+                                arena,
+                                list,
+                                ring,
+                                &packed.kv_b,
+                                w,
+                                s,
+                            )?;
+                            Ok(())
+                        })?;
+                        (
+                            kvb,
+                            p.upload_alloc(a_wuk_q8, cast_slice(&packed.w_uk_t_q8))?,
+                            p.upload_alloc(a_wuk_sc, cast_slice(&packed.w_uk_t_sc))?,
+                        )
+                    } else {
+                        Default::default()
+                    };
+                    let o_proj = p.linear_fixed(
+                        &format!("{lp}.self_attn.o_proj"),
+                        wq(dt.o),
+                        dt.o,
+                        hidden,
+                        n_heads * d_v,
                     )?;
-                    let kv_b_proj = up.packed(a.kv_b, &kv_b_packed.kv_b)?;
-                    let w_uk_t_q8 = up.bytes(a.w_uk_t_q8, cast_slice(&kv_b_packed.w_uk_t_q8))?;
-                    let w_uk_t_sc = up.bytes(a.w_uk_t_sc, cast_slice(&kv_b_packed.w_uk_t_sc))?;
-                    let o_proj = up.linear(a.o_proj, &format!("{lp}.self_attn.o_proj"), dt.o)?;
-                    let post_norm = up.norm(
+                    let post_norm = p.norm(
                         &format!("{lp}.post_attention_layernorm.weight"),
                         false,
-                        a.post_norm,
+                        hidden,
                     )?;
-                    let dense_mlp = match (a.dense, dt.dense) {
-                        (Some(alloc), Some(mdt)) => {
-                            Some(upload_mlp(&mut up, &format!("{lp}.mlp"), mdt, alloc)?)
-                        }
-                        _ => None,
-                    };
-                    let shared_mlp = match (a.shared, dt.shared) {
-                        (Some(alloc), Some(mdt)) => Some(upload_mlp(
-                            &mut up,
-                            &format!("{lp}.mlp.shared_experts"),
-                            mdt,
-                            alloc,
-                        )?),
-                        _ => None,
-                    };
-                    let router_w = up.f16(&format!("{lp}.mlp.gate.weight"), a.router_w)?;
-                    let router_e_bias = up.norm(
+                    let dense_mlp = dt
+                        .dense
+                        .map(|mdt| load_mlp_pass(p, &format!("{lp}.mlp"), mdt, dense_inter, hidden))
+                        .transpose()?;
+                    let shared_mlp = dt
+                        .shared
+                        .map(|mdt| {
+                            load_mlp_pass(
+                                p,
+                                &format!("{lp}.mlp.shared_experts"),
+                                mdt,
+                                shared_inter,
+                                hidden,
+                            )
+                        })
+                        .transpose()?;
+                    let is_moe = l >= first_dense;
+                    let has_hot = is_moe && hot_cap > 0;
+                    let router_w = p.f16_if(
+                        is_moe,
+                        &format!("{lp}.mlp.gate.weight"),
+                        num_experts * hidden,
+                    )?;
+                    let router_e_bias = p.norm_if(
+                        is_moe && dt.has_ebias,
                         &format!("{lp}.mlp.gate.e_score_correction_bias"),
                         false,
-                        a.router_e_bias,
+                        num_experts,
                     )?;
-                    (
+                    let hot = HotExpertSlices {
+                        gu_qw: p.alloc_slice(if has_hot { hot_cap * lens.gu_qw } else { 0 })?,
+                        gu_sc: p.alloc_slice(if has_hot { hot_cap * lens.gu_sc } else { 0 })?,
+                        dn_qw: p.alloc_slice(if has_hot { hot_cap * lens.dn_qw } else { 0 })?,
+                        dn_sc: p.alloc_slice(if has_hot { hot_cap * lens.dn_sc } else { 0 })?,
+                        ..Default::default()
+                    };
+                    if p.is_upload() && dense_mlp.is_none() {
+                        let (gu_bank, dn_bank) = load_moe_experts_layer(
+                            &loader,
+                            layer_prefix,
+                            l,
+                            num_experts,
+                            moe_inter,
+                            hidden,
+                            manifest.moe_quant,
+                            fp8_block,
+                        )?;
+                        if hot_cap > 0 {
+                            p.upload_with(|arena, list, ring| {
+                                upload_initial_hot_experts(
+                                    arena,
+                                    list,
+                                    ring,
+                                    hot,
+                                    &init_order[..hot_cap],
+                                    &gu_bank,
+                                    &dn_bank,
+                                    lens,
+                                )
+                            })?;
+                        }
+                        if keep_cold_on_host {
+                            host_layers.push(OwnedLayerExperts::from_banks(gu_bank, dn_bank));
+                        }
+                    }
+                    let qkv_a_fused = q_a_proj.quant == WeightQuant::W4A16G128
+                        && kv_a_proj.quant == WeightQuant::W4A16G128
+                        && q_a_proj.w.addr + (qa_wb as u64) == kv_a_proj.w.addr
+                        && q_a_proj.s.addr + (qa_sb as u64) == kv_a_proj.s.addr;
+                    let ks = &kv_slices[l * 3..l * 3 + 3];
+                    layers.push(MlaLayerWeights {
                         in_norm,
                         q_a_proj,
                         q_a_norm,
                         q_b_proj,
                         kv_a_proj,
+                        qkv_a_fused,
                         kv_a_norm,
                         kv_b_proj,
                         w_uk_t_q8,
                         w_uk_t_sc,
                         o_proj,
                         post_norm,
+                        kv_c_i8: ks[0],
+                        kv_c_sc: ks[1],
+                        kv_k_pe: ks[2],
                         dense_mlp,
                         shared_mlp,
                         router_w,
                         router_e_bias,
-                    )
-                };
-
-                let mut hot = HotExpertSlices::default();
-                if dense_mlp.is_none() {
-                    let (gu_bank, dn_bank) = load_moe_experts_layer(
-                        &loader,
-                        layer_prefix,
-                        l,
-                        num_experts,
-                        moe_inter,
-                        hidden,
-                        manifest.moe_quant,
-                        fp8_block,
-                    )?;
-                    if hot_cap > 0 {
-                        hot = HotExpertSlices {
-                            gu_qw: opt_slice(&weight_arena, a.hot_gu_qw)?,
-                            gu_sc: opt_slice(&weight_arena, a.hot_gu_sc)?,
-                            dn_qw: opt_slice(&weight_arena, a.hot_dn_qw)?,
-                            dn_sc: opt_slice(&weight_arena, a.hot_dn_sc)?,
-                            ..Default::default()
-                        };
-                        upload_initial_hot_experts(
-                            &mut weight_arena,
-                            list,
-                            ring,
-                            hot,
-                            &init_order[..hot_cap],
-                            &gu_bank,
-                            &dn_bank,
-                            lens,
-                        )?;
-                    }
-                    if keep_cold_on_host {
-                        host_layers.push(OwnedLayerExperts::from_banks(gu_bank, dn_bank));
-                    }
+                        hot,
+                    });
                 }
-
-                let (qa_wb, qa_sb) = linear_sizes(dt.qa, q_lora, hidden);
-                let qkv_a_fused = q_a_proj.quant == WeightQuant::W4A16G128
-                    && kv_a_proj.quant == WeightQuant::W4A16G128
-                    && q_a_proj.w.addr + (qa_wb as u64) == kv_a_proj.w.addr
-                    && q_a_proj.s.addr + (qa_sb as u64) == kv_a_proj.s.addr;
-
-                layers.push(MlaLayerWeights {
-                    in_norm,
-                    q_a_proj,
-                    q_a_norm,
-                    q_b_proj,
-                    kv_a_proj,
-                    qkv_a_fused,
-                    kv_a_norm,
-                    kv_b_proj,
-                    w_uk_t_q8,
-                    w_uk_t_sc,
-                    o_proj,
-                    post_norm,
-                    kv_c_i8: DevSlice::from_alloc(&kv_arena, a.kv_c_i8)?,
-                    kv_c_sc: DevSlice::from_alloc(&kv_arena, a.kv_c_sc)?,
-                    kv_k_pe: DevSlice::from_alloc(&kv_arena, a.kv_k_pe)?,
-                    dense_mlp,
-                    shared_mlp,
-                    router_w,
-                    router_e_bias,
-                    hot,
-                });
-            }
-            ArenaUploader::new(&mut weight_arena, list, ring, &loader, fp8_block).norm(
-                &format!("{model_prefix}norm.weight"),
-                false,
-                final_norm_alloc,
-            )
-        })?
+                let final_norm = p.norm(&format!("{model_prefix}norm.weight"), false, hidden)?;
+                Ok((final_norm, layers))
+            },
+        )?
     };
+    let (weight_arena, (final_norm, layers)) = (tp.arena, tp.value);
 
     let moe_exec = {
         let list = runtime.compute()?;
@@ -670,31 +658,31 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
     };
 
     let ws = MlaWorkspace {
-        d_residual: DevSlice::from_alloc(&ws_arena, a_residual)?,
-        d_norm: DevSlice::from_alloc(&ws_arena, a_norm)?,
-        d_q_a: DevSlice::from_alloc(&ws_arena, a_q_a)?,
-        d_q_a_norm: DevSlice::from_alloc(&ws_arena, a_q_a_norm)?,
-        d_q_b: DevSlice::from_alloc(&ws_arena, a_q_b)?,
-        d_kv_a: DevSlice::from_alloc(&ws_arena, a_kv_a)?,
-        d_q_abs: DevSlice::from_alloc(&ws_arena, a_q_abs)?,
-        d_o_latent: DevSlice::from_alloc(&ws_arena, a_o_latent)?,
-        d_o_h: DevSlice::from_alloc(&ws_arena, a_o_h)?,
-        d_proj_tmp: DevSlice::from_alloc(&ws_arena, a_proj_tmp)?,
-        d_mlp_gate: DevSlice::from_alloc(&ws_arena, a_mlp_gate)?,
-        d_mlp_up: DevSlice::from_alloc(&ws_arena, a_mlp_up)?,
-        d_part_o: DevSlice::from_alloc(&ws_arena, a_part_o)?,
-        d_part_m: DevSlice::from_alloc(&ws_arena, a_part_m)?,
-        d_part_l: DevSlice::from_alloc(&ws_arena, a_part_l)?,
+        d_residual,
+        d_norm,
+        d_q_a,
+        d_q_a_norm,
+        d_q_b,
+        d_kv_a,
+        d_q_abs,
+        d_o_latent,
+        d_o_h,
+        d_proj_tmp,
+        d_mlp_gate,
+        d_mlp_up,
+        d_part_o,
+        d_part_m,
+        d_part_l,
         moe: MoeDeviceScratch {
-            d_moe_mid: DevSlice::from_alloc(&ws_arena, a_moe_mid)?,
-            d_moe_pair_out: DevSlice::from_alloc(&ws_arena, a_moe_part)?,
-            d_y_cpu: DevSlice::from_alloc(&ws_arena, a_y_cpu)?,
-            d_router_ids: DevSlice::from_alloc(&ws_arena, a_router_ids)?,
-            d_router_wts: DevSlice::from_alloc(&ws_arena, a_router_wts)?,
-            d_router_keff: DevSlice::from_alloc(&ws_arena, a_router_keff)?,
-            d_hot_slots: DevSlice::from_alloc(&ws_arena, a_hot_slots)?,
-            d_hot_wts: DevSlice::from_alloc(&ws_arena, a_hot_wts)?,
-            d_hot_cnt: DevSlice::from_alloc(&ws_arena, a_hot_cnt)?,
+            d_moe_mid,
+            d_moe_pair_out,
+            d_y_cpu,
+            d_router_ids,
+            d_router_wts,
+            d_router_keff,
+            d_hot_slots,
+            d_hot_wts,
+            d_hot_cnt,
         },
         d_rope_cos,
         d_rope_sin,

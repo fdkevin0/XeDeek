@@ -66,12 +66,7 @@ impl DeviceBuffer {
                 &raw mut raw,
             )
         };
-        ze_check("zeMemAllocDevice", rc)?;
-        if raw.is_null() {
-            return Err(L0Error::InvalidArgument(
-                "zeMemAllocDevice succeeded but returned a null pointer".into(),
-            ));
-        }
+        check_alloc_ptr("zeMemAllocDevice", rc, raw)?;
         Ok(Self {
             ctx: ctx.clone(),
             ptr: raw,
@@ -87,47 +82,44 @@ impl DeviceBuffer {
 
     /// Pin this device allocation in GPU memory via `zeContextMakeMemoryResident`.
     pub fn make_resident(&self) -> L0Result<()> {
-        let mut guard = self
-            .resident
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *guard {
-            return Ok(());
-        }
-        // SAFETY: `self.ptr` is a live device USM allocation of `self.len` bytes in `self.ctx`.
-        let rc = unsafe {
-            (self.ctx.inner.lib.ze_context_make_memory_resident)(
-                self.ctx.inner.context,
-                self.ctx.inner.device,
-                self.ptr,
-                self.len,
-            )
-        };
-        ze_check("zeContextMakeMemoryResident", rc)?;
-        *guard = true;
-        Ok(())
+        self.set_residency(true)
     }
 
     /// Evict a resident device allocation via `zeContextEvictMemory`.
     pub fn evict(&self) -> L0Result<()> {
+        self.set_residency(false)
+    }
+
+    fn set_residency(&self, target: bool) -> L0Result<()> {
         let mut guard = self
             .resident
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !*guard {
+        if *guard == target {
             return Ok(());
         }
+        let (api, f) = if target {
+            (
+                "zeContextMakeMemoryResident",
+                self.ctx.inner.lib.ze_context_make_memory_resident,
+            )
+        } else {
+            (
+                "zeContextEvictMemory",
+                self.ctx.inner.lib.ze_context_evict_memory,
+            )
+        };
         // SAFETY: `self.ptr` is a live device USM allocation of `self.len` bytes in `self.ctx`.
         let rc = unsafe {
-            (self.ctx.inner.lib.ze_context_evict_memory)(
+            f(
                 self.ctx.inner.context,
                 self.ctx.inner.device,
                 self.ptr,
                 self.len,
             )
         };
-        ze_check("zeContextEvictMemory", rc)?;
-        *guard = false;
+        ze_check(api, rc)?;
+        *guard = target;
         Ok(())
     }
 
@@ -238,12 +230,7 @@ impl PinnedHostBuffer {
                 &raw mut raw,
             )
         };
-        ze_check("zeMemAllocHost", rc)?;
-        if raw.is_null() {
-            return Err(L0Error::InvalidArgument(
-                "zeMemAllocHost succeeded but returned a null pointer".into(),
-            ));
-        }
+        check_alloc_ptr("zeMemAllocHost", rc, raw)?;
         Ok(Self {
             ctx: ctx.clone(),
             ptr: raw.cast::<u8>(),
@@ -361,13 +348,17 @@ impl fmt::Debug for DeviceArena {
 }
 
 impl DeviceArena {
-    /// Create a new 2-pass arena using [`DEFAULT_MAX_SLAB_BYTES`] (`2 GiB`).
-    pub fn new() -> Self {
+    const fn from_cap(max_slab_bytes: usize) -> Self {
         Self {
-            max_slab_bytes: DEFAULT_MAX_SLAB_BYTES,
+            max_slab_bytes,
             slab_sizes: Vec::new(),
             slabs: Vec::new(),
         }
+    }
+
+    /// Create a new 2-pass arena using [`DEFAULT_MAX_SLAB_BYTES`] (`2 GiB`).
+    pub fn new() -> Self {
+        Self::from_cap(DEFAULT_MAX_SLAB_BYTES)
     }
 
     /// Create a new 2-pass arena capped to `min(2 GiB, device.max_mem_alloc_size)`.
@@ -378,11 +369,7 @@ impl DeviceArena {
         } else {
             DEFAULT_MAX_SLAB_BYTES
         };
-        Self {
-            max_slab_bytes: cap,
-            slab_sizes: Vec::new(),
-            slabs: Vec::new(),
-        }
+        Self::from_cap(cap)
     }
 
     /// Create a new 2-pass arena with an explicit slab byte ceiling (`>= 256`).
@@ -392,11 +379,7 @@ impl DeviceArena {
                 "max_slab_bytes ({max_slab_bytes}) must be >= {DEFAULT_ARENA_ALIGNMENT}"
             )));
         }
-        Ok(Self {
-            max_slab_bytes,
-            slab_sizes: Vec::new(),
-            slabs: Vec::new(),
-        })
+        Ok(Self::from_cap(max_slab_bytes))
     }
 
     /// Pass 1: reserve `bytes` with [`DEFAULT_ARENA_ALIGNMENT`] (256B) alignment.
@@ -420,20 +403,15 @@ impl DeviceArena {
                 self.max_slab_bytes
             )));
         }
-
         let need_new_slab = match self.slab_sizes.last().copied() {
             None => true,
-            Some(cur) => {
-                let aligned_off = align_up(cur, eff_align)?;
-                aligned_off
-                    .checked_add(aligned_size)
-                    .is_none_or(|end| end > self.max_slab_bytes)
-            }
+            Some(cur) => align_up(cur, eff_align)?
+                .checked_add(aligned_size)
+                .is_none_or(|end| end > self.max_slab_bytes),
         };
         if need_new_slab {
             self.slab_sizes.push(0);
         }
-
         let slab_idx = self.slab_sizes.len() - 1;
         let offset = align_up(self.slab_sizes[slab_idx], eff_align)?;
         self.slab_sizes[slab_idx] = offset + aligned_size;
@@ -497,22 +475,18 @@ impl DeviceArena {
 
     /// Borrow an allocated slab by index.
     pub fn slab(&self, slab_idx: usize) -> L0Result<&DeviceBuffer> {
-        self.slabs.get(slab_idx).ok_or_else(|| {
-            L0Error::InvalidArgument(format!(
-                "slab index {slab_idx} out of bounds (materialized={})",
-                self.slabs.len()
-            ))
-        })
+        let len = self.slabs.len();
+        self.slabs
+            .get(slab_idx)
+            .ok_or_else(|| bounds_err("slab index", slab_idx, "materialized", len))
     }
 
     /// Mutably borrow an allocated slab by index.
     pub fn slab_mut(&mut self, slab_idx: usize) -> L0Result<&mut DeviceBuffer> {
         let len = self.slabs.len();
-        self.slabs.get_mut(slab_idx).ok_or_else(|| {
-            L0Error::InvalidArgument(format!(
-                "slab index {slab_idx} out of bounds (materialized={len})"
-            ))
-        })
+        self.slabs
+            .get_mut(slab_idx)
+            .ok_or_else(|| bounds_err("slab index", slab_idx, "materialized", len))
     }
 
     /// Apply `f` mutably to every materialized slab in index order.
@@ -564,10 +538,9 @@ impl PinnedHostPool {
             ));
         }
         validate_alloc_args(slot_bytes, alignment)?;
-        let mut slots = Vec::with_capacity(num_slots);
-        for _ in 0..num_slots {
-            slots.push(PinnedHostBuffer::alloc(ctx, slot_bytes, alignment)?);
-        }
+        let slots = (0..num_slots)
+            .map(|_| PinnedHostBuffer::alloc(ctx, slot_bytes, alignment))
+            .collect::<L0Result<Vec<_>>>()?;
         Ok(Self { alignment, slots })
     }
 
@@ -593,22 +566,18 @@ impl PinnedHostPool {
 
     /// Borrow staging slot `idx`.
     pub fn slot(&self, idx: usize) -> L0Result<&PinnedHostBuffer> {
-        self.slots.get(idx).ok_or_else(|| {
-            L0Error::InvalidArgument(format!(
-                "pinned pool slot {idx} out of bounds (num_slots={})",
-                self.slots.len()
-            ))
-        })
+        let len = self.slots.len();
+        self.slots
+            .get(idx)
+            .ok_or_else(|| bounds_err("pinned pool slot", idx, "num_slots", len))
     }
 
     /// Mutably borrow staging slot `idx`.
     pub fn slot_mut(&mut self, idx: usize) -> L0Result<&mut PinnedHostBuffer> {
         let len = self.slots.len();
-        self.slots.get_mut(idx).ok_or_else(|| {
-            L0Error::InvalidArgument(format!(
-                "pinned pool slot {idx} out of bounds (num_slots={len})"
-            ))
-        })
+        self.slots
+            .get_mut(idx)
+            .ok_or_else(|| bounds_err("pinned pool slot", idx, "num_slots", len))
     }
 
     /// Borrow all slots as an immutable slice.
@@ -622,6 +591,20 @@ impl PinnedHostPool {
     pub fn slots_mut(&mut self) -> &mut [PinnedHostBuffer] {
         &mut self.slots
     }
+}
+
+fn check_alloc_ptr(api: &'static str, rc: u32, raw: *mut c_void) -> L0Result<()> {
+    ze_check(api, rc)?;
+    if raw.is_null() {
+        return Err(L0Error::InvalidArgument(format!(
+            "{api} succeeded but returned a null pointer"
+        )));
+    }
+    Ok(())
+}
+
+fn bounds_err(kind: &str, idx: usize, limit_name: &str, len: usize) -> L0Error {
+    L0Error::InvalidArgument(format!("{kind} {idx} out of bounds ({limit_name}={len})"))
 }
 
 fn align_up(value: usize, align: usize) -> L0Result<usize> {

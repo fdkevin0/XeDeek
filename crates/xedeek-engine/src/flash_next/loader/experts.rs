@@ -2,88 +2,18 @@
 
 use std::path::Path;
 
-use half::f16;
-use xedeek_core::TensorDType;
-use xedeek_cpu_moe::MoeWeightFormat;
 use xedeek_hf::PackedExpertBank;
 use xedeek_l0::{DeviceArena, Event, EventPool, ImmediateList, L0Context, PinnedHostBuffer};
 
-use crate::causal_target::ExpertByteLens;
+use crate::causal_target::{split_expert_bank, ExpertByteLens};
 use crate::flash_next::model_types::{DevSlice, HostLayerColdExperts, LoadedModel};
 pub(crate) use crate::flash_next::prep::hot_order::{
-    resolve_persisted_layer_order, try_load_persisted_hot_order, PersistedHotOrder,
+    seed_layer_hot_order, try_load_persisted_hot_order, PersistedHotOrder,
 };
 use crate::policy::residency::{prompt_fill_swap_budget, SwapDecision};
-use crate::policy::ExpertResidencyTracker;
 use crate::EngineError;
 
 const NO_WAIT: &[&Event] = &[];
-
-/// Converts [`TensorDType`] into [`MoeWeightFormat`].
-pub(crate) fn dtype_to_moe_fmt(dt: TensorDType) -> Result<MoeWeightFormat, EngineError> {
-    match dt {
-        TensorDType::W3A16G64 => Ok(MoeWeightFormat::W3A16G64),
-        TensorDType::W4A16G128 => Ok(MoeWeightFormat::W4A16G128),
-        other => Err(EngineError::Runtime(format!(
-            "unsupported MoE weight dtype {other:?}"
-        ))),
-    }
-}
-
-/// Seeds initial hot expert ordering from persisted `hot_order_*.bin`, router bias, or router norm.
-pub(super) fn seed_layer_hot_order(
-    residency: &mut ExpertResidencyTracker,
-    layer: usize,
-    num_e: usize,
-    hidden: usize,
-    rw_bytes: &[u8],
-    rb_bytes: Option<&[u8]>,
-    persisted: Option<&PersistedHotOrder>,
-) -> Result<(), EngineError> {
-    if let Some(order) = resolve_persisted_layer_order(layer, num_e, persisted) {
-        return Ok(residency.init_hot_order(layer as u32, &order)?);
-    }
-    let scores: Vec<f32> = if let Some(rb) = rb_bytes.filter(|b| b.len() >= num_e * 4) {
-        rb.as_chunks::<4>()
-            .0
-            .iter()
-            .take(num_e)
-            .map(|c| f32::from_le_bytes(*c))
-            .collect()
-    } else {
-        (0..num_e)
-            .map(|e| {
-                let r = &rw_bytes[e * hidden * 2..(e + 1) * hidden * 2];
-                r.as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| f16::from_bits(u16::from_le_bytes(*c)).to_f32().powi(2))
-                    .sum()
-            })
-            .collect()
-    };
-    let mut order: Vec<u32> = (0..num_e as u32).collect();
-    order.sort_by(|&a, &b| {
-        scores[b as usize]
-            .total_cmp(&scores[a as usize])
-            .then(a.cmp(&b))
-    });
-    Ok(residency.init_heuristic_hot_order(layer as u32, &order)?)
-}
-
-fn unpack_bank(bank: PackedExpertBank) -> (Vec<u32>, Vec<u16>, Vec<u8>, Vec<f32>) {
-    match bank {
-        PackedExpertBank::W4a16 { qw, sc, .. } | PackedExpertBank::W3a16 { qw, sc, .. } => {
-            (qw, sc, Vec::new(), Vec::new())
-        }
-        PackedExpertBank::Nvfp4 {
-            qw,
-            sc,
-            global_scales,
-            ..
-        } => (qw, Vec::new(), sc, global_scales),
-    }
-}
 
 /// Moves packed per-layer MoE expert banks into [`HostLayerColdExperts`] and returns optional NVFP4 scales.
 pub(super) fn cold_experts_from_banks(
@@ -91,7 +21,8 @@ pub(super) fn cold_experts_from_banks(
     dn_bank: PackedExpertBank,
     spill_dir: Option<&Path>,
 ) -> Result<(HostLayerColdExperts, Vec<f32>, Vec<f32>), EngineError> {
-    let ((gq, gs, gn, ggs), (dq, ds, dn, dgs)) = (unpack_bank(gu_bank), unpack_bank(dn_bank));
+    let ((gq, gs, gn, ggs), (dq, ds, dn, dgs)) =
+        (split_expert_bank(gu_bank), split_expert_bank(dn_bank));
     let cold = match spill_dir {
         Some(d) => HostLayerColdExperts::from_tmpfile_mmap(d, &gq, &gs, &gn, &dq, &ds, &dn)?,
         None => HostLayerColdExperts::from_heap(gq, gs, gn, dq, ds, dn),

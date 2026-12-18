@@ -4,49 +4,307 @@
 use std::path::Path;
 
 use xedeek_core::ModelConfig;
-use xedeek_l0::{AttnKernels, ImmediateList, KernelCatalog, L0Runtime, MiscKernels};
+use xedeek_l0::{
+    AttnKernels, DeviceArena, ImmediateList, KernelCatalog, L0Runtime, MiscKernels,
+    PinnedHostBuffer,
+};
 
-use crate::causal_target::{DFlashTargetRef, DevSlice};
+use crate::causal_target::{AuxCaptureBuf, DFlashTargetRef, DevSlice, MAX_VERIFY_M};
 use crate::dflash2::DFlash2Runner;
 use crate::kv::paged::{fused_qknorm_rope_kvwrite, PagedKvDevice};
-use crate::lm_head::LmHeadDevice;
+use crate::lm_head::{LinearWeight, LmHeadDevice};
+use crate::models::loader::{stage_embed_to_dev, QkvWeight};
 use crate::EngineError;
 
-/// Slot addressing mode for shared paged-KV GQA-128 attention dispatch.
-#[derive(Clone, Copy)]
-pub(crate) enum PagedAttnSlots<'a> {
-    Single {
-        slot: usize,
-        pos_start: usize,
-    },
-    Multi {
-        slots: &'a [usize],
-        positions: &'a [usize],
-    },
-}
-
-/// Runs fused QK-norm + RoPE + paged KV write followed by `gqa_flash_decoding` (`m <= 8`) or
-/// `gqa_xmx_prefill_128` (`m > 8`) for both single-slot and multi-slot decode.
+/// Applies RMSNorm (`out = rmsnorm(x, w, eps)`) on `list` with no event dependencies.
+#[inline]
 #[expect(
     clippy::too_many_arguments,
-    reason = "shared paged-KV head_dim=128 attention dispatch across Qwen3 dense and hybrid MoE"
+    reason = "mirrors MiscKernels::rmsnorm without trailing None/&[] boilerplate"
 )]
-pub(crate) fn dispatch_paged_gqa_128(
+pub(crate) fn rmsnorm_f16(
     catalog: &KernelCatalog,
+    list: &mut ImmediateList,
+    x: u64,
+    w: u64,
+    out: u64,
+    m: i32,
+    hidden: i32,
+    eps: f32,
+) -> Result<(), EngineError> {
+    MiscKernels::new(catalog)
+        .rmsnorm(list, x, w, out, m, hidden, eps, None, &[])
+        .map_err(EngineError::from)
+}
+
+/// Updates contiguous L1 resident token prefix history after executing `[pos_start..pos_start+m)`.
+pub(crate) fn update_l1_cached_tokens(cached: &mut Vec<i32>, pos_start: usize, tokens: &[i32]) {
+    if pos_start <= cached.len() {
+        cached.truncate(pos_start);
+        cached.extend_from_slice(tokens);
+    } else {
+        cached.clear();
+    }
+}
+
+/// Borrowed per-target I/O handles shared by paged-KV causal runners (`Qwen3Dense`,
+/// `Qwen38Dense`, `HybridMoe`) for unified embed staging, KV reservation, and LM-head tail.
+pub(crate) struct PagedIo<'a> {
+    pub(crate) runtime: &'a mut L0Runtime,
+    pub(crate) catalog: &'a KernelCatalog,
+    pub(crate) cfg: &'a ModelConfig,
+    pub(crate) kv: &'a mut PagedKvDevice,
+    pub(crate) embed_tokens_f16: &'a [u8],
+    pub(crate) h_embed_stage: &'a mut PinnedHostBuffer,
+    pub(crate) ws_arena: &'a mut DeviceArena,
+    pub(crate) d_residual: DevSlice,
+    pub(crate) final_norm: DevSlice,
+    pub(crate) d_norm: DevSlice,
+    pub(crate) lm_head: &'a mut LmHeadDevice,
+    pub(crate) aux: &'a mut AuxCaptureBuf,
+}
+
+/// Borrowed handle provider for shared paged-KV forward / verify / batch-decode scaffolding.
+pub(crate) trait PagedForwardTarget {
+    fn paged_io(&mut self) -> PagedIo<'_>;
+}
+
+impl PagedIo<'_> {
+    fn stage_embed(&mut self, toks: &[i32]) -> Result<(), EngineError> {
+        let list = self.runtime.compute()?;
+        stage_embed_to_dev(
+            self.embed_tokens_f16,
+            self.cfg.vocab_size,
+            self.cfg.hidden_size as usize,
+            toks,
+            self.h_embed_stage,
+            self.ws_arena,
+            list,
+            self.d_residual,
+        )
+    }
+
+    fn finalize_topk64(
+        &mut self,
+        m: usize,
+        out_vals: &mut [f32],
+        out_ids: &mut [i32],
+    ) -> Result<(), EngineError> {
+        let list = self.runtime.compute()?;
+        finalize_verify_topk64(
+            self.catalog,
+            list,
+            self.d_residual,
+            self.final_norm,
+            self.d_norm,
+            self.lm_head,
+            m,
+            self.cfg.hidden_size as usize,
+            self.cfg.rms_norm_eps,
+            out_vals,
+            out_ids,
+        )
+    }
+}
+
+/// Shared single-slot chunk forward pass: validate -> reserve KV -> stage embeddings ->
+/// `run_layers` -> synchronize or finalize last-token RMSNorm + LM head.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared single-slot forward driver across paged-KV causal targets"
+)]
+pub(crate) fn run_paged_chunk_slot<M: PagedForwardTarget>(
+    target: &mut M,
+    label: &str,
+    slot: usize,
+    toks: &[i32],
+    pos_start: usize,
+    max_ctx: usize,
+    max_chunk_m: usize,
+    compute_last: bool,
+    want_logits: bool,
+    run_layers: impl FnOnce(&mut M, usize) -> Result<(), EngineError>,
+) -> Result<(i32, Option<Vec<f32>>), EngineError> {
+    let m = toks.len();
+    {
+        let mut io = target.paged_io();
+        if m == 0 || m > max_chunk_m || slot >= io.kv.max_slots() || pos_start + m > max_ctx {
+            return Err(EngineError::Runtime(format!(
+                "{label} invalid chunk slot={slot}, m={m}, pos={pos_start}"
+            )));
+        }
+        let list = io.runtime.compute()?;
+        io.kv.ensure_tokens_slot(slot, list, pos_start + m)?;
+        io.stage_embed(toks)?;
+    }
+    run_layers(target, m)?;
+    let io = target.paged_io();
+    if !compute_last {
+        io.runtime.compute()?.synchronize()?;
+        return Ok((0, None));
+    }
+    let list = io.runtime.compute()?;
+    finalize_last_token_lm_head(
+        io.catalog,
+        list,
+        io.d_residual,
+        io.final_norm,
+        io.d_norm,
+        io.lm_head,
+        m,
+        io.cfg.hidden_size as usize,
+        io.cfg.rms_norm_eps,
+        want_logits,
+    )
+}
+
+/// Shared multi-slot batched decode driver: validate -> reserve KV per slot -> stage embeddings ->
+/// `run_layers` -> finalize batched Top-64 logits.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared multi-slot batch decode driver across paged-KV causal targets"
+)]
+pub(crate) fn run_paged_batch_decode<M: PagedForwardTarget>(
+    target: &mut M,
+    label: &str,
+    slots: &[usize],
+    tokens: &[i32],
+    positions: &[usize],
+    max_slots: usize,
+    max_ctx: usize,
+    out_vals: &mut [f32],
+    out_ids: &mut [i32],
+    run_layers: impl FnOnce(&mut M, usize) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    let b = validate_batch_decode(label, slots, tokens, positions, max_slots, max_ctx)?;
+    {
+        let mut io = target.paged_io();
+        let list = io.runtime.compute()?;
+        for i in 0..b {
+            io.kv.ensure_tokens_slot(slots[i], list, positions[i] + 1)?;
+        }
+        io.stage_embed(tokens)?;
+    }
+    run_layers(target, b)?;
+    target.paged_io().finalize_topk64(b, out_vals, out_ids)
+}
+
+/// Shared speculative verification driver (`M <= MAX_VERIFY_M`): validate -> lazy aux alloc ->
+/// optional `pre_stage` hook (e.g. GDN state snapshot) -> reserve Slot-0 KV -> stage embeddings ->
+/// `run_layers` -> finalize Top-64 logits -> return aux device address.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared speculative verify driver across paged-KV causal targets"
+)]
+pub(crate) fn run_paged_verify_batch<M: PagedForwardTarget>(
+    target: &mut M,
+    label: &str,
+    tokens: &[i32],
+    pos_start: usize,
+    max_ctx: usize,
+    aux_layers_cap: usize,
+    aux_layer_ids: &[u32],
+    capture_aux: bool,
+    out_vals: &mut [f32],
+    out_ids: &mut [i32],
+    pre_stage: impl FnOnce(&mut M) -> Result<(), EngineError>,
+    run_layers: impl FnOnce(&mut M, usize) -> Result<(), EngineError>,
+) -> Result<u64, EngineError> {
+    let m = tokens.len();
+    if !(1..=MAX_VERIFY_M).contains(&m) || pos_start + m > max_ctx {
+        return Err(EngineError::Runtime(format!(
+            "{label} verify_batch invalid m={m}, pos={pos_start}"
+        )));
+    }
+    if capture_aux && !aux_layer_ids.is_empty() {
+        let io = target.paged_io();
+        let ctx = io.runtime.context().clone();
+        io.aux.ensure_allocated(
+            &ctx,
+            MAX_VERIFY_M,
+            aux_layer_ids,
+            io.cfg.hidden_size as usize,
+            aux_layers_cap,
+        )?;
+    }
+    pre_stage(target)?;
+    {
+        let mut io = target.paged_io();
+        let list = io.runtime.compute()?;
+        io.kv.ensure_tokens_slot(0, list, pos_start + m)?;
+        io.stage_embed(tokens)?;
+    }
+    run_layers(target, m)?;
+    let mut io = target.paged_io();
+    io.finalize_topk64(m, out_vals, out_ids)?;
+    Ok(io.aux.addr())
+}
+
+/// Scratch slices for [`dispatch_paged_gqa_128_block`].
+#[derive(Clone, Copy)]
+pub(crate) struct Gqa128Scratch {
+    pub(crate) d_residual: DevSlice,
+    pub(crate) d_norm: DevSlice,
+    pub(crate) d_qkv: DevSlice,
+    pub(crate) d_qkv_planar: DevSlice,
+    pub(crate) d_q_rot: DevSlice,
+    pub(crate) d_attn_out: DevSlice,
+    pub(crate) cos_addr: u64,
+    pub(crate) sin_addr: u64,
+}
+
+/// Layer weights for [`dispatch_paged_gqa_128_block`].
+#[derive(Clone, Copy)]
+pub(crate) struct Gqa128Layer<'a> {
+    pub(crate) attn_norm: DevSlice,
+    pub(crate) qkv: &'a QkvWeight,
+    pub(crate) q_norm: Option<u64>,
+    pub(crate) k_norm: Option<u64>,
+    pub(crate) o_proj: &'a LinearWeight,
+}
+
+/// Executes a full pre-norm paged-KV GQA-128 attention block with residual accumulation:
+/// `RMSNorm -> QKV -> QK-norm + RoPE + KV-write + GQA-128 -> O-proj + residual`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared GQA-128 attention block across Qwen3 dense and hybrid MoE"
+)]
+pub(crate) fn dispatch_paged_gqa_128_block(
+    catalog: &KernelCatalog,
+    ws_arena: &mut DeviceArena,
     list: &mut ImmediateList,
     kv: &PagedKvDevice,
     layer: usize,
     cfg: &ModelConfig,
-    q_norm: Option<u64>,
-    k_norm: Option<u64>,
-    cos_addr: u64,
-    sin_addr: u64,
-    d_qkv: DevSlice,
-    d_q_rot: DevSlice,
-    d_attn_out: DevSlice,
+    lw: Gqa128Layer<'_>,
+    ws: Gqa128Scratch,
     m: usize,
     slots: PagedAttnSlots<'_>,
 ) -> Result<(), EngineError> {
+    let m_i32 = m as i32;
+    let hidden = cfg.hidden_size as i32;
+    rmsnorm_f16(
+        catalog,
+        list,
+        ws.d_residual.addr,
+        lw.attn_norm.addr,
+        ws.d_norm.addr,
+        m_i32,
+        hidden,
+        cfg.rms_norm_eps,
+    )?;
+    lw.qkv.dispatch_arena(
+        catalog,
+        ws_arena,
+        list,
+        ws.d_norm.addr,
+        ws.d_qkv,
+        ws.d_qkv_planar,
+        m_i32,
+        cfg.q_dim() as i32,
+        cfg.kv_dim() as i32,
+        hidden,
+    )?;
     let kv_l = kv.layer(layer)?;
     let (kp, ks, vp, vs) = (
         kv_l.k_pages_addr(),
@@ -70,44 +328,65 @@ pub(crate) fn dispatch_paged_gqa_128(
      -> Result<(), EngineError> {
         let pt = kv.page_table_addr_slot(slot);
         fused_qknorm_rope_kvwrite(
-            catalog, list, qkv_a, q_norm, k_norm, cos_addr, sin_addr, qrot_a, kp, ks, vp, vs, pt,
-            count, pos, None, n_heads, n_kv, eps, is_q4,
+            catalog,
+            list,
+            qkv_a,
+            lw.q_norm,
+            lw.k_norm,
+            ws.cos_addr,
+            ws.sin_addr,
+            qrot_a,
+            kp,
+            ks,
+            vp,
+            vs,
+            pt,
+            count,
+            pos,
+            None,
+            n_heads,
+            n_kv,
+            eps,
+            is_q4,
         )?;
+        let kv_bufs = xedeek_l0::PagedKvBufs {
+            k_pages: kp,
+            k_scales: ks,
+            v_pages: vp,
+            v_scales: vs,
+            page_table: pt,
+        };
         if count <= 8 {
             attn.gqa_flash_decoding(
                 list,
-                qrot_a,
-                kp,
-                ks,
-                vp,
-                vs,
-                pt,
-                out_a,
-                count,
-                pos,
-                None,
-                n_heads,
-                n_kv,
-                0,
-                is_q4,
+                &xedeek_l0::GqaFlashDecodeArgs {
+                    q_rot: qrot_a,
+                    kv: kv_bufs,
+                    attn_out: out_a,
+                    m: count,
+                    pos_start_imm: pos,
+                    pos_start_dev: None,
+                    n_heads,
+                    n_kv_heads: n_kv,
+                    kv_cap: 0,
+                    is_q4,
+                },
                 None,
                 &[],
             )?;
         } else {
             attn.gqa_xmx_prefill_128(
                 list,
-                qrot_a,
-                kp,
-                ks,
-                vp,
-                vs,
-                pt,
-                out_a,
-                count,
-                pos,
-                n_heads,
-                n_kv,
-                is_q4,
+                &xedeek_l0::GqaXmxPrefill128Args {
+                    q_rot: qrot_a,
+                    kv: kv_bufs,
+                    attn_out: out_a,
+                    m: count,
+                    pos_start: pos,
+                    n_heads,
+                    n_kv_heads: n_kv,
+                    is_q4,
+                },
                 None,
                 &[],
             )?;
@@ -118,11 +397,11 @@ pub(crate) fn dispatch_paged_gqa_128(
         PagedAttnSlots::Single { slot, pos_start } => run_one(
             slot,
             pos_start as i32,
-            m as i32,
-            d_qkv.addr,
-            d_q_rot.addr,
-            d_attn_out.addr,
-        ),
+            m_i32,
+            ws.d_qkv.addr,
+            ws.d_q_rot.addr,
+            ws.d_attn_out.addr,
+        )?,
         PagedAttnSlots::Multi { slots, positions } => {
             let (qkv_dim, q_dim) = (cfg.qkv_dim() as usize, cfg.q_dim() as usize);
             for i in 0..m {
@@ -130,14 +409,36 @@ pub(crate) fn dispatch_paged_gqa_128(
                     slots[i],
                     positions[i] as i32,
                     1,
-                    d_qkv.offset_bytes(i * qkv_dim * 2).addr,
-                    d_q_rot.offset_bytes(i * q_dim * 2).addr,
-                    d_attn_out.offset_bytes(i * q_dim * 2).addr,
+                    ws.d_qkv.offset_bytes(i * qkv_dim * 2).addr,
+                    ws.d_q_rot.offset_bytes(i * q_dim * 2).addr,
+                    ws.d_attn_out.offset_bytes(i * q_dim * 2).addr,
                 )?;
             }
-            Ok(())
         }
     }
+    lw.o_proj
+        .linear_f16_residual(
+            catalog,
+            list,
+            ws.d_attn_out.addr,
+            ws.d_residual.addr,
+            m_i32,
+            Some(ws.d_residual.addr),
+        )
+        .map_err(EngineError::from)
+}
+
+/// Slot addressing mode for shared paged-KV GQA-128 attention dispatch.
+#[derive(Clone, Copy)]
+pub(crate) enum PagedAttnSlots<'a> {
+    Single {
+        slot: usize,
+        pos_start: usize,
+    },
+    Multi {
+        slots: &'a [usize],
+        positions: &'a [usize],
+    },
 }
 
 /// Runs a chunked prefill loop across `tokens` in `chunk_m`-bounded chunks, forwarding
@@ -225,7 +526,8 @@ pub(crate) fn finalize_last_token_lm_head(
     want_logits: bool,
 ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
     let last_off = (m - 1) * hidden * 2;
-    MiscKernels::new(catalog).rmsnorm(
+    rmsnorm_f16(
+        catalog,
         list,
         d_residual.offset_bytes(last_off).addr,
         final_norm.addr,
@@ -233,8 +535,6 @@ pub(crate) fn finalize_last_token_lm_head(
         1,
         hidden as i32,
         eps,
-        None,
-        &[],
     )?;
     lm_head.forward_last_token(catalog, list, d_norm.addr, want_logits)
 }
@@ -258,7 +558,8 @@ pub(crate) fn finalize_verify_topk64(
     out_vals: &mut [f32],
     out_ids: &mut [i32],
 ) -> Result<(), EngineError> {
-    MiscKernels::new(catalog).rmsnorm(
+    rmsnorm_f16(
+        catalog,
         list,
         d_residual.addr,
         final_norm.addr,
@@ -266,8 +567,6 @@ pub(crate) fn finalize_verify_topk64(
         m as i32,
         hidden as i32,
         eps,
-        None,
-        &[],
     )?;
     lm_head.forward_verify_topk64(catalog, list, d_norm.addr, m, out_vals, out_ids)
 }

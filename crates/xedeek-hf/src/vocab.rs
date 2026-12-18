@@ -30,22 +30,18 @@ pub struct VocabPruneStats {
 /// Builds the GPT-2 / Qwen byte-level BPE Unicode character -> raw byte lookup table.
 #[must_use]
 pub fn build_bpe_char_to_byte() -> HashMap<char, u8> {
-    let mut bs: Vec<u32> = (u32::from(b'!')..=u32::from(b'~'))
-        .chain(0xA1..=0xAC)
-        .chain(0xAE..=0xFF)
-        .collect();
-    let mut cs = bs.clone();
-    let mut n = 0u32;
-    for b in 0..256u32 {
-        if !bs.contains(&b) {
-            bs.push(b);
-            cs.push(256 + n);
-            n += 1;
-        }
-    }
-    bs.into_iter()
-        .zip(cs)
-        .filter_map(|(b, c)| char::from_u32(c).map(|ch| (ch, b as u8)))
+    let mut extra = 256u32;
+    (0u8..=255)
+        .filter_map(|b| {
+            let cp = if matches!(b, 33..=126 | 161..=172 | 174..=255) {
+                u32::from(b)
+            } else {
+                let c = extra;
+                extra += 1;
+                c
+            };
+            char::from_u32(cp).map(|ch| (ch, b))
+        })
         .collect()
 }
 
@@ -55,32 +51,16 @@ pub fn decode_bpe_token<S: std::hash::BuildHasher>(
     token_str: &str,
     char_to_byte: &HashMap<char, u8, S>,
 ) -> String {
-    let mut bytes = Vec::with_capacity(token_str.len());
-    for ch in token_str.chars() {
-        let Some(&b) = char_to_byte.get(&ch) else {
-            return token_str.to_owned();
-        };
-        bytes.push(b);
-    }
-    let mut input: &[u8] = &bytes;
-    let mut out = String::with_capacity(input.len());
-    while !input.is_empty() {
-        match std::str::from_utf8(input) {
-            Ok(valid) => {
-                out.push_str(valid);
-                break;
-            }
-            Err(err) => {
-                let valid_len = err.valid_up_to();
-                if valid_len > 0 {
-                    if let Ok(prefix) = std::str::from_utf8(&input[..valid_len]) {
-                        out.push_str(prefix);
-                    }
-                }
-                let skip = err.error_len().unwrap_or(input.len() - valid_len);
-                input = &input[valid_len + skip..];
-            }
-        }
+    let Some(bytes) = token_str
+        .chars()
+        .map(|ch| char_to_byte.get(&ch).copied())
+        .collect::<Option<Vec<u8>>>()
+    else {
+        return token_str.to_owned();
+    };
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        out.push_str(chunk.valid());
     }
     out
 }
@@ -170,13 +150,40 @@ fn select_matching(
     added
 }
 
-/// Builds a strictly increasing `Vec<u32>` draft -> target token ID map of length `pruned_vocab_size`.
-pub fn build_pruned_vocab_map(
+#[derive(Clone, Copy)]
+enum PrunePlan {
+    Prefix,
+    Bilingual { cjk_ratio: f64 },
+    SplitBpe,
+}
+
+fn fill_prefix_ids(
+    selected: &mut BTreeSet<u32>,
+    count: usize,
+    mut tid: usize,
+    vocab_size: usize,
+    pruned_vocab_size: usize,
+) -> Result<usize, HfError> {
+    let mut filled = 0usize;
+    while filled < count {
+        if tid >= vocab_size {
+            return Err(HfError::InvalidInput(format!(
+                "exhausted vocab_size={vocab_size} while filling {pruned_vocab_size} tokens"
+            )));
+        }
+        if selected.insert(tid as u32) {
+            filled += 1;
+        }
+        tid += 1;
+    }
+    Ok(tid)
+}
+
+fn prune_vocab_inner(
     tokenizer_json: &Value,
     pruned_vocab_size: usize,
     vocab_size: usize,
-    strategy: Option<VocabPruneStrategy>,
-    cjk_ratio: f64,
+    plan: PrunePlan,
     pin_byte_tokens: bool,
     extra_pinned: &[u32],
 ) -> Result<(Vec<u32>, VocabPruneStats), HfError> {
@@ -191,10 +198,12 @@ pub fn build_pruned_vocab_map(
             W4A16G128Spec::TILE_N
         )));
     }
-    if !cjk_ratio.is_finite() || !(0.0..=1.0).contains(&cjk_ratio) {
-        return Err(HfError::InvalidInput(format!(
-            "cjk_ratio={cjk_ratio} must be in [0.0, 1.0]"
-        )));
+    if let PrunePlan::Bilingual { cjk_ratio } = plan {
+        if !cjk_ratio.is_finite() || !(0.0..=1.0).contains(&cjk_ratio) {
+            return Err(HfError::InvalidInput(format!(
+                "cjk_ratio={cjk_ratio} must be in [0.0, 1.0]"
+            )));
+        }
     }
     if pruned_vocab_size == vocab_size {
         return Ok((
@@ -207,11 +216,6 @@ pub fn build_pruned_vocab_map(
         ));
     }
 
-    let resolved = strategy.unwrap_or(if pruned_vocab_size >= 32_768 {
-        VocabPruneStrategy::Bilingual
-    } else {
-        VocabPruneStrategy::Prefix
-    });
     let pinned = collect_pinned_tokens(tokenizer_json, vocab_size, pin_byte_tokens, extra_pinned);
     if pinned.len() > pruned_vocab_size {
         return Err(HfError::InvalidInput(format!(
@@ -221,31 +225,21 @@ pub fn build_pruned_vocab_map(
     }
     let mut selected = pinned.clone();
     let remaining = pruned_vocab_size - selected.len();
-    let fill_prefix =
-        |selected: &mut BTreeSet<u32>, count: usize, mut tid: usize| -> Result<usize, HfError> {
-            let mut filled = 0usize;
-            while filled < count {
-                if tid >= vocab_size {
-                    return Err(HfError::InvalidInput(format!(
-                    "exhausted vocab_size={vocab_size} while filling {pruned_vocab_size} tokens"
-                )));
-                }
-                if selected.insert(tid as u32) {
-                    filled += 1;
-                }
-                tid += 1;
-            }
-            Ok(tid)
-        };
-
     let mut cjk_added = 0usize;
-    match resolved {
-        VocabPruneStrategy::Prefix => {
-            fill_prefix(&mut selected, remaining, 0)?;
+
+    match plan {
+        PrunePlan::Prefix => {
+            fill_prefix_ids(&mut selected, remaining, 0, vocab_size, pruned_vocab_size)?;
         }
-        VocabPruneStrategy::Bilingual => {
+        PrunePlan::Bilingual { cjk_ratio } => {
             let cjk_quota = ((remaining as f64) * cjk_ratio).round_ties_even() as usize;
-            let next_tid = fill_prefix(&mut selected, remaining.saturating_sub(cjk_quota), 0)?;
+            let next_tid = fill_prefix_ids(
+                &mut selected,
+                remaining.saturating_sub(cjk_quota),
+                0,
+                vocab_size,
+                pruned_vocab_size,
+            )?;
             if cjk_quota > 0 {
                 if let Some(id_to_tok) = sorted_vocab_entries(tokenizer_json, vocab_size) {
                     let c2b = build_bpe_char_to_byte();
@@ -256,7 +250,59 @@ pub fn build_pruned_vocab_map(
             }
             let shortfall = pruned_vocab_size.saturating_sub(selected.len());
             if shortfall > 0 {
-                fill_prefix(&mut selected, shortfall, next_tid)?;
+                fill_prefix_ids(
+                    &mut selected,
+                    shortfall,
+                    next_tid,
+                    vocab_size,
+                    pruned_vocab_size,
+                )?;
+            }
+        }
+        PrunePlan::SplitBpe => {
+            let id_to_tok = sorted_vocab_entries(tokenizer_json, vocab_size);
+            let hi_space: Vec<u32> = id_to_tok
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .filter(|&&(tid, tok)| tid >= 10_000 && tok.starts_with('Ġ'))
+                .map(|&(tid, _)| tid)
+                .collect();
+            if hi_space.len() < 4_096 {
+                return prune_vocab_inner(
+                    tokenizer_json,
+                    pruned_vocab_size,
+                    vocab_size,
+                    PrunePlan::Bilingual { cjk_ratio: 0.25 },
+                    true,
+                    &[],
+                );
+            }
+            let entries = id_to_tok.as_deref().unwrap_or(&[]);
+            let (space_quota, cjk_quota) = ((remaining * 55) / 100, (remaining * 25) / 100);
+            let subword_quota = remaining.saturating_sub(space_quota + cjk_quota);
+            let add_space = |sel: &mut BTreeSet<u32>, limit: usize| {
+                let mut added = 0;
+                for &tid in &hi_space {
+                    if added >= limit {
+                        break;
+                    }
+                    added += usize::from(sel.insert(tid));
+                }
+            };
+            add_space(&mut selected, space_quota);
+            let c2b = build_bpe_char_to_byte();
+            select_matching(&mut selected, entries, subword_quota, |tok| {
+                !tok.starts_with('Ġ') && decode_bpe_token(tok, &c2b).is_ascii()
+            });
+            cjk_added = select_matching(&mut selected, entries, cjk_quota, |tok| {
+                is_common_bmp_cjk(&decode_bpe_token(tok, &c2b))
+            });
+            let rem = pruned_vocab_size.saturating_sub(selected.len());
+            add_space(&mut selected, rem);
+            let shortfall = pruned_vocab_size.saturating_sub(selected.len());
+            if shortfall > 0 {
+                fill_prefix_ids(&mut selected, shortfall, 0, vocab_size, pruned_vocab_size)?;
             }
         }
     }
@@ -271,6 +317,40 @@ pub fn build_pruned_vocab_map(
     ))
 }
 
+/// Builds a strictly increasing `Vec<u32>` draft -> target token ID map of length `pruned_vocab_size`.
+pub fn build_pruned_vocab_map(
+    tokenizer_json: &Value,
+    pruned_vocab_size: usize,
+    vocab_size: usize,
+    strategy: Option<VocabPruneStrategy>,
+    cjk_ratio: f64,
+    pin_byte_tokens: bool,
+    extra_pinned: &[u32],
+) -> Result<(Vec<u32>, VocabPruneStats), HfError> {
+    if !cjk_ratio.is_finite() || !(0.0..=1.0).contains(&cjk_ratio) {
+        return Err(HfError::InvalidInput(format!(
+            "cjk_ratio={cjk_ratio} must be in [0.0, 1.0]"
+        )));
+    }
+    let resolved = strategy.unwrap_or(if pruned_vocab_size >= 32_768 {
+        VocabPruneStrategy::Bilingual
+    } else {
+        VocabPruneStrategy::Prefix
+    });
+    let plan = match resolved {
+        VocabPruneStrategy::Prefix => PrunePlan::Prefix,
+        VocabPruneStrategy::Bilingual => PrunePlan::Bilingual { cjk_ratio },
+    };
+    prune_vocab_inner(
+        tokenizer_json,
+        pruned_vocab_size,
+        vocab_size,
+        plan,
+        pin_byte_tokens,
+        extra_pinned,
+    )
+}
+
 /// Builds a strictly increasing `Vec<u32>` draft -> target token ID map, automatically handling
 /// split-block BPE tokenizers where leading-space `Ġ...` words live in a high-ID block.
 pub fn build_split_bpe_pruned_vocab_map(
@@ -278,83 +358,14 @@ pub fn build_split_bpe_pruned_vocab_map(
     pruned_vocab_size: usize,
     vocab_size: usize,
 ) -> Result<(Vec<u32>, VocabPruneStats), HfError> {
-    let fallback = || {
-        build_pruned_vocab_map(
-            tokenizer_json,
-            pruned_vocab_size,
-            vocab_size,
-            Some(VocabPruneStrategy::Bilingual),
-            0.25,
-            true,
-            &[],
-        )
-    };
-    if pruned_vocab_size == 0
-        || pruned_vocab_size > vocab_size
-        || !pruned_vocab_size.is_multiple_of(W4A16G128Spec::TILE_N)
-    {
-        return fallback();
-    }
-    let Some(id_to_tok) = sorted_vocab_entries(tokenizer_json, vocab_size) else {
-        return fallback();
-    };
-    let hi_space: Vec<u32> = id_to_tok
-        .iter()
-        .filter(|&&(tid, tok)| tid >= 10_000 && tok.starts_with('Ġ'))
-        .map(|&(tid, _)| tid)
-        .collect();
-    if hi_space.len() < 4_096 {
-        return fallback();
-    }
-
-    let pinned = collect_pinned_tokens(tokenizer_json, vocab_size, true, &[]);
-    if pinned.len() > pruned_vocab_size {
-        return Err(HfError::InvalidInput(format!(
-            "too many pinned/added tokens ({}) for pruned_vocab_size={pruned_vocab_size}",
-            pinned.len()
-        )));
-    }
-    let mut selected = pinned.clone();
-    let remaining = pruned_vocab_size - selected.len();
-    let (space_quota, cjk_quota) = ((remaining * 55) / 100, (remaining * 25) / 100);
-    let subword_quota = remaining.saturating_sub(space_quota + cjk_quota);
-
-    let mut space_added = 0usize;
-    for &tid in &hi_space {
-        if space_added >= space_quota {
-            break;
-        }
-        if selected.insert(tid) {
-            space_added += 1;
-        }
-    }
-    let c2b = build_bpe_char_to_byte();
-    select_matching(&mut selected, &id_to_tok, subword_quota, |tok| {
-        !tok.starts_with('Ġ') && decode_bpe_token(tok, &c2b).is_ascii()
-    });
-    let cjk_added = select_matching(&mut selected, &id_to_tok, cjk_quota, |tok| {
-        is_common_bmp_cjk(&decode_bpe_token(tok, &c2b))
-    });
-    for &tid in &hi_space {
-        if selected.len() >= pruned_vocab_size {
-            break;
-        }
-        selected.insert(tid);
-    }
-    for tid in 0..vocab_size {
-        if selected.len() >= pruned_vocab_size {
-            break;
-        }
-        selected.insert(tid as u32);
-    }
-    Ok((
-        selected.into_iter().collect(),
-        VocabPruneStats {
-            pinned: pinned.len(),
-            general: pruned_vocab_size - pinned.len() - cjk_added,
-            cjk: cjk_added,
-        },
-    ))
+    prune_vocab_inner(
+        tokenizer_json,
+        pruned_vocab_size,
+        vocab_size,
+        PrunePlan::SplitBpe,
+        true,
+        &[],
+    )
 }
 
 /// Reads `tokenizer_path` (`tokenizer.json`) and builds a pruned draft -> target vocabulary map.

@@ -145,9 +145,8 @@ enum LazyCatalogSource {
 
 /// Native `.zebin` catalog over compiled ESIMD/SYCL kernel units.
 ///
-/// Supports both eager full-catalog loading ([`Self::load_from_dir`] / [`Self::load_from_pack`])
-/// and selective per-family loading ([`Self::load_units_from_dir`] / [`Self::load_units_from_pack`])
-/// where unrequested units initialize lazily on first access.
+/// Supports eager full-catalog loading ([`Self::load_from_dir`] / [`Self::load_from_pack`])
+/// and selective per-family loading ([`Self::load_units_from_dir`]) with lazy on-demand init.
 pub struct KernelCatalog {
     ctx: L0Context,
     source: Option<LazyCatalogSource>,
@@ -167,46 +166,42 @@ impl fmt::Debug for KernelCatalog {
 }
 
 impl KernelCatalog {
-    /// Load all units of a [`KernelCatalog`] directly from a standalone `.zebin_pack` (`XZBP` v1)
-    /// file with zero dependency on CMake `build/` `.o` objects.
-    ///
-    /// When the active Level Zero device maps to a known target architecture
-    /// ([`DeviceInfo::expected_device_arch`](crate::context::DeviceInfo::expected_device_arch)),
-    /// validates that `pack.device_arch()` matches it.
+    /// Load all units directly from a standalone `.zebin_pack` (`XZBP` v1) file.
     pub fn load_from_pack<C: AsL0Context + ?Sized>(
         runtime: &C,
         pack_path: impl AsRef<Path>,
     ) -> L0Result<Self> {
         let ctx = runtime.as_l0_context();
         let expected_arch = ctx.device_info().expected_device_arch();
-        Self::load_from_pack_for_arch(ctx, pack_path, expected_arch)
+        Self::load_pack(ctx, pack_path.as_ref(), expected_arch, &KernelUnit::ALL)
     }
 
-    /// Load all units of a [`KernelCatalog`] from a `.zebin_pack` file, enforcing `expected_arch` if `Some`.
-    pub fn load_from_pack_for_arch<C: AsL0Context + ?Sized>(
+    /// Load all units from `dir`, preferring an arch-matching `.zebin_pack` over `.o` objects.
+    pub fn load_from_dir<C: AsL0Context + ?Sized>(
         runtime: &C,
-        pack_path: impl AsRef<Path>,
-        expected_arch: Option<&str>,
+        dir: impl AsRef<Path>,
     ) -> L0Result<Self> {
-        Self::load_units_from_pack_for_arch(runtime, pack_path, expected_arch, &KernelUnit::ALL)
+        Self::load_units_from_dir(runtime, dir, &KernelUnit::ALL)
     }
 
-    /// Load only `initial_units` eagerly from a `.zebin_pack` file while keeping the remaining
-    /// units available for lazy on-demand initialization on first access.
-    pub fn load_units_from_pack<C: AsL0Context + ?Sized>(
+    /// Load `initial_units` eagerly from `dir`, leaving other units for lazy on-demand init.
+    pub fn load_units_from_dir<C: AsL0Context + ?Sized>(
         runtime: &C,
-        pack_path: impl AsRef<Path>,
+        dir: impl AsRef<Path>,
         initial_units: &[KernelUnit],
     ) -> L0Result<Self> {
+        let dir = dir.as_ref();
         let ctx = runtime.as_l0_context();
         let expected_arch = ctx.device_info().expected_device_arch();
-        Self::load_units_from_pack_for_arch(ctx, pack_path, expected_arch, initial_units)
+        if let Some(pack_path) = resolve_pack_path_for_arch(dir, expected_arch) {
+            return Self::load_pack(ctx, &pack_path, expected_arch, initial_units);
+        }
+        Self::from_object_files_dir(ctx, dir, initial_units)
     }
 
-    /// Load only `initial_units` eagerly from a `.zebin_pack` file, enforcing `expected_arch` if `Some`.
-    pub fn load_units_from_pack_for_arch<C: AsL0Context + ?Sized>(
-        runtime: &C,
-        pack_path: impl AsRef<Path>,
+    fn load_pack(
+        ctx: &L0Context,
+        pack_path: &Path,
         expected_arch: Option<&str>,
         initial_units: &[KernelUnit],
     ) -> L0Result<Self> {
@@ -219,15 +214,10 @@ impl KernelCatalog {
                 )));
             }
         }
-        let ctx = runtime.as_l0_context();
         let eager_all = initial_units.len() == KernelUnit::ALL.len();
         let catalog = Self::empty(
             ctx.clone(),
-            if eager_all {
-                None
-            } else {
-                Some(LazyCatalogSource::Pack(pack.clone()))
-            },
+            (!eager_all).then(|| LazyCatalogSource::Pack(pack.clone())),
         );
         if eager_all {
             for (unit, bundle) in pack.iter_bundles() {
@@ -240,39 +230,8 @@ impl KernelCatalog {
                 }
             }
         }
-        catalog.rebuild_all_hot_kernels();
+        catalog.populate_hot_kernels(None);
         Ok(catalog)
-    }
-
-    /// Load all units of a [`KernelCatalog`] from `dir`, preferring a standalone `.zebin_pack`
-    /// matching the detected GPU architecture (e.g. `xedeek_bmg_g21.zebin_pack` on Arc Battlemage
-    /// or `xedeek_acm_g10.zebin_pack` on Arc Alchemist), and falling back to `.o` object extraction
-    /// only when no pack is present.
-    pub fn load_from_dir<C: AsL0Context + ?Sized>(
-        runtime: &C,
-        dir: impl AsRef<Path>,
-    ) -> L0Result<Self> {
-        Self::load_units_from_dir(runtime, dir, &KernelUnit::ALL)
-    }
-
-    /// Load only `initial_units` eagerly from `dir` (preferring an arch-matching `.zebin_pack`),
-    /// leaving all other units for lazy on-demand loading if accessed later (e.g. by a drafter).
-    pub fn load_units_from_dir<C: AsL0Context + ?Sized>(
-        runtime: &C,
-        dir: impl AsRef<Path>,
-        initial_units: &[KernelUnit],
-    ) -> L0Result<Self> {
-        let dir = dir.as_ref();
-        let expected_arch = runtime.as_l0_context().device_info().expected_device_arch();
-        if let Some(pack_path) = resolve_pack_path_for_arch(dir, expected_arch) {
-            return Self::load_units_from_pack_for_arch(
-                runtime,
-                pack_path,
-                expected_arch,
-                initial_units,
-            );
-        }
-        Self::from_object_files_dir(runtime.as_l0_context(), dir, initial_units)
     }
 
     fn empty(ctx: L0Context, source: Option<LazyCatalogSource>) -> Self {
@@ -330,7 +289,7 @@ impl KernelCatalog {
                 }
             }
         }
-        catalog.rebuild_all_hot_kernels();
+        catalog.populate_hot_kernels(None);
         Ok(catalog)
     }
 
@@ -375,30 +334,19 @@ impl KernelCatalog {
         Ok(())
     }
 
-    fn rebuild_all_hot_kernels(&self) {
+    fn populate_hot_kernels(&self, only_unit: Option<KernelUnit>) {
         let unit_kernels: [&[Kernel]; KernelUnit::ALL.len()] = std::array::from_fn(|uid| {
+            if only_unit.is_some_and(|u| u.id() as usize != uid) {
+                return &[][..];
+            }
             self.units[uid]
                 .get()
                 .map_or(&[][..], |entry| entry.kernels.as_slice())
         });
-        let table = build_hot_kernel_table(&unit_kernels);
-        for (idx, slot) in table.into_iter().enumerate() {
-            if let Some((u, k)) = slot {
-                let packed = (u32::from(u) << 16) | u32::from(k);
-                self.hot_kernels[idx].store(packed, Ordering::Release);
-            }
-        }
-    }
-
-    fn populate_hot_kernels_for_unit(&self, unit: KernelUnit) {
-        let uid = unit.id() as usize;
-        let Some(entry) = self.units[uid].get() else {
-            return;
-        };
-        let mut unit_kernels: [&[Kernel]; KernelUnit::ALL.len()] = [&[]; KernelUnit::ALL.len()];
-        unit_kernels[uid] = entry.kernels.as_slice();
-        let table = build_hot_kernel_table(&unit_kernels);
-        for (idx, slot) in table.into_iter().enumerate() {
+        for (idx, slot) in build_hot_kernel_table(&unit_kernels)
+            .into_iter()
+            .enumerate()
+        {
             if let Some((u, k)) = slot {
                 let packed = (u32::from(u) << 16) | u32::from(k);
                 self.hot_kernels[idx].store(packed, Ordering::Release);
@@ -452,7 +400,7 @@ impl KernelCatalog {
                 let _ = self.units[uid].set(entry);
             }
         }
-        self.populate_hot_kernels_for_unit(unit);
+        self.populate_hot_kernels(Some(unit));
         self.units[uid]
             .get()
             .ok_or_else(|| L0Error::Zebin(format!("kernel unit {unit:?} not loaded")))
@@ -505,6 +453,18 @@ impl KernelCatalog {
         let u = (packed >> 16) as usize;
         let k = (packed & 0xFFFF) as usize;
         self.units[u].get()?.kernels.get(k)
+    }
+
+    /// O(1) lookup for a pre-resolved [`HotKernel`], lazily loading `key.unit()` on first access.
+    #[inline]
+    pub fn hot_kernel(&self, key: HotKernel) -> L0Result<&Kernel> {
+        if let Some(k) = self.hot_kernel_opt(key) {
+            return Ok(k);
+        }
+        let unit = key.unit();
+        let _ = self.unit_entry(unit)?;
+        self.hot_kernel_opt(key)
+            .ok_or_else(|| L0Error::Zebin(format!("hot kernel {key:?} not found in {unit:?}")))
     }
 
     /// O(1) lookup for a pre-resolved [`HotKernel`], lazily loading `unit` on first access and

@@ -1,96 +1,167 @@
 //! Head-dim=256 GQA/QSA and dense FlashAttention launchers.
 
-use crate::catalog::{ComputeSink, KernelCatalog};
-use crate::ensure_l0_arg;
-use crate::error::{L0Error, L0Result};
+use crate::catalog::ComputeSink;
+use crate::error::L0Result;
 use crate::event::Event;
 use crate::hot_kernels::HotKernel;
 use crate::launch_args;
 use crate::module::LaunchArgs;
-use crate::unit::KernelUnit;
+use crate::ops_common::{ceil_div, check_gqa_dims, check_grid_u32, resolve_gate};
+use crate::{define_args, define_kernel_facade, ensure_l0_arg, launch_hot};
 
 /// Attention/GDN output gate activation re-exported from [`xedeek_core::AttnGateType`].
 pub use xedeek_core::AttnGateType;
 
-#[inline]
-fn resolve_gate(attn_gate: Option<u64>, gate_type: AttnGateType) -> (bool, u32, usize) {
-    let has_gate = attn_gate.is_some() && gate_type != AttnGateType::None;
-    let eff = if has_gate {
-        gate_type
-    } else {
-        AttnGateType::None
-    } as u32;
-    (has_gate, eff, eff as usize)
-}
-
-/// Zero-cost borrowed facade for GQA/QSA and dense FlashAttention kernels.
-#[derive(Clone, Copy)]
-pub struct AttnKernels<'a>(&'a KernelCatalog);
-
-impl<'a> AttnKernels<'a> {
-    /// Borrow the attention kernel facade over `catalog`.
-    #[inline]
-    pub const fn new(catalog: &'a KernelCatalog) -> Self {
-        Self(catalog)
+define_args! {
+    /// Paged quantized KV cache device pointers shared by attention launchers.
+    pub struct PagedKvBufs {
+        "Device address of K cache pages." k_pages: u64,
+        "Device address of K page quantization scales." k_scales: u64,
+        "Device address of V cache pages." v_pages: u64,
+        "Device address of V page quantization scales." v_scales: u64,
+        "Device address of logical-to-physical page table." page_table: u64,
     }
 
+    /// Typed arguments for [`AttnKernels::qknorm_prope_kvwrite`].
+    pub struct QknormPropeKvwriteArgs {
+        "Packed QKV input `[m, q_dim + 2 * kv_dim]` FP16." qkv: u64,
+        "Optional Q RMSNorm weight `[256]` FP16." q_norm: Option<u64>,
+        "Optional K RMSNorm weight `[256]` FP16." k_norm: Option<u64>,
+        "RoPE cosine table." rope_cos: u64,
+        "RoPE sine table." rope_sin: u64,
+        "Rotated Q output `[m, n_heads * 256]` FP16." q_out: u64,
+        "Paged KV cache buffers." kv: PagedKvBufs,
+        "Batch token count (`m > 0`)." m: i32,
+        "Immediate starting token position." pos_start_imm: i32,
+        "Optional device-side starting position override." pos_start_dev: Option<u64>,
+        "Query head count." n_heads: i32,
+        "KV head count." n_kv_heads: i32,
+        "RMSNorm epsilon." eps: f32,
+    }
+
+    /// Extra QSA indexer prep arguments for [`AttnKernels::qknorm_prope_kvwrite_with_idx`].
+    pub struct QsaIdxPrepArgs {
+        "Input indexer QK FP16 buffer." idx_qk_f16: u64,
+        "Optional indexer Q RMSNorm weight." idx_q_norm: Option<u64>,
+        "Optional indexer K RMSNorm weight." idx_k_norm: Option<u64>,
+        "Optional indexer Q output buffer." q_idx_out: Option<u64>,
+        "Optional indexer K cache buffer." k_idx_cache: Option<u64>,
+        "Indexer compression factor (`> 0`)." idx_compress: i32,
+    }
+
+    /// Typed arguments for [`AttnKernels::gqa_decode_256`] and [`AttnKernels::gqa_decode_256_split`].
+    pub struct GqaDecode256Args {
+        "Rotated Q input `[m, n_heads * 256]` FP16." q_rot: u64,
+        "Optional attention output gate tensor." attn_gate: Option<u64>,
+        "Paged KV cache buffers." kv: PagedKvBufs,
+        "Attention output `[m, n_heads * 256]` FP16." attn_out: u64,
+        "Token count (`m > 0`)." m: i32,
+        "Immediate starting position." pos_start_imm: i32,
+        "Optional device-side starting position override." pos_start_dev: Option<u64>,
+        "Query head count." n_heads: i32,
+        "KV head count." n_kv_heads: i32,
+        "Output gate activation type." gate_type: AttnGateType,
+    }
+
+    /// Typed arguments for [`AttnKernels::gqa_sparse_decode_256`] and [`AttnKernels::gqa_sparse_decode_256_split`].
+    pub struct GqaSparseDecode256Args {
+        "Rotated Q input `[m, n_heads * 256]` FP16." q_rot: u64,
+        "Optional attention output gate tensor." attn_gate: Option<u64>,
+        "Paged KV cache buffers." kv: PagedKvBufs,
+        "Selected sparse token slot table." row_slots: u64,
+        "Per-row active sparse slot counts." row_counts: u64,
+        "Row stride in `row_slots` (`> 0`)." row_slot_stride: i32,
+        "Attention output `[m, n_heads * 256]` FP16." attn_out: u64,
+        "Token count (`m > 0`)." m: i32,
+        "Query head count." n_heads: i32,
+        "KV head count." n_kv_heads: i32,
+        "Output gate activation type." gate_type: AttnGateType,
+    }
+
+    /// Typed arguments for [`AttnKernels::gqa_usm_sparse_decode_256`] and [`AttnKernels::gqa_usm_sparse_decode_256_split`].
+    pub struct GqaUsmSparseDecode256Args {
+        "Rotated Q input `[m, n_heads * 256]` FP16." q_rot: u64,
+        "Optional attention output gate tensor." attn_gate: Option<u64>,
+        "VRAM-resident paged KV cache buffers." kv_vram: PagedKvBufs,
+        "Token capacity of the VRAM KV tier (`>= 0`)." vram_cap_tokens: i32,
+        "Host USM paged KV cache buffers." kv_host: PagedKvBufs,
+        "Selected sparse token slot table." row_slots: u64,
+        "Per-row active sparse slot counts." row_counts: u64,
+        "Row stride in `row_slots` (`> 0`)." row_slot_stride: i32,
+        "Attention output `[m, n_heads * 256]` FP16." attn_out: u64,
+        "Token count (`m > 0`)." m: i32,
+        "Query head count." n_heads: i32,
+        "KV head count." n_kv_heads: i32,
+        "Output gate activation type." gate_type: AttnGateType,
+    }
+
+    /// Typed arguments for [`AttnKernels::gqa_flash_decoding`].
+    pub struct GqaFlashDecodeArgs {
+        "Rotated Q input `[m, n_heads * 128]` FP16." q_rot: u64,
+        "Paged KV cache buffers." kv: PagedKvBufs,
+        "Attention output `[m, n_heads * 128]` FP16." attn_out: u64,
+        "Token count (`m > 0`)." m: i32,
+        "Immediate starting position." pos_start_imm: i32,
+        "Optional device-side starting position override." pos_start_dev: Option<u64>,
+        "Query head count." n_heads: i32,
+        "KV head count." n_kv_heads: i32,
+        "KV cache capacity cap (`0` = unbounded)." kv_cap: i32,
+        "`true` for `Q4_0` KV cache, `false` for `Q8_0`." is_q4: bool,
+    }
+
+    /// Typed arguments for [`AttnKernels::gqa_xmx_prefill_128`].
+    pub struct GqaXmxPrefill128Args {
+        "Rotated Q input `[m, n_heads * 128]` FP16." q_rot: u64,
+        "Paged KV cache buffers." kv: PagedKvBufs,
+        "Attention output `[m, n_heads * 128]` FP16." attn_out: u64,
+        "Query token count (`m > 0`)." m: i32,
+        "Starting token position." pos_start: i32,
+        "Query head count." n_heads: i32,
+        "KV head count." n_kv_heads: i32,
+        "`true` for `Q4_0` KV cache, `false` for `Q8_0`." is_q4: bool,
+    }
+}
+
+define_kernel_facade!(
+    /// Zero-cost borrowed facade for GQA/QSA and dense FlashAttention kernels.
+    AttnKernels
+);
+
+impl AttnKernels<'_> {
     /// Launch head_dim=256 Q/K RMSNorm + 25% Partial RoPE + INT8 Paged KV write.
     pub fn qknorm_prope_kvwrite<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        qkv: u64,
-        q_norm: Option<u64>,
-        k_norm: Option<u64>,
-        rope_cos: u64,
-        rope_sin: u64,
-        q_out: u64,
-        k_pages: u64,
-        k_scales: u64,
-        v_pages: u64,
-        v_scales: u64,
-        page_table: u64,
-        m: i32,
-        pos_start_imm: i32,
-        pos_start_dev: Option<u64>,
-        n_heads: i32,
-        n_kv_heads: i32,
-        eps: f32,
+        p: &QknormPropeKvwriteArgs,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
         ensure_l0_arg!(
-            m > 0 && n_heads > 0 && n_kv_heads > 0,
-            "qknorm_prope_kvwrite invalid dims: m={m}, n_heads={n_heads}, n_kv_heads={n_kv_heads}"
+            p.m > 0 && p.n_heads > 0 && p.n_kv_heads > 0,
+            "qknorm_prope_kvwrite invalid dims: m={}, n_heads={}, n_kv_heads={}",
+            p.m,
+            p.n_heads,
+            p.n_kv_heads
         );
-        let has_qk_norm = q_norm.is_some() && k_norm.is_some();
-        let kernel = self.0.hot_or_find_esimd(
-            Some(HotKernel::PropeKvwrite { has_qk_norm }),
-            KernelUnit::GqaRope,
-            || {
-                format!(
-                    "launch_qwen38_qknorm_prope_kvwrite_implILb{}EE",
-                    usize::from(has_qk_norm)
-                )
-            },
-        )?;
-        let (total_heads, q_dim, kv_dim) =
-            (n_heads + 2 * n_kv_heads, n_heads * 256, n_kv_heads * 256);
-        let head_wgs = (total_heads + 7) / 8;
-        let args = launch_args![
-            i32: total_heads, opt: pos_start_dev, i32: pos_start_imm, ptr: qkv,
-            i32: q_dim + 2 * kv_dim, i32: n_heads,
-            if has_qk_norm => { f32: eps, opt: q_norm },
-            ptr: rope_cos, ptr: rope_sin, ptr: q_out, i32: q_dim, i32: n_kv_heads,
-            if has_qk_norm => { opt: k_norm },
-            ptr: k_pages, ptr: k_scales, ptr: page_table, i32: kv_dim, ptr: v_pages, ptr: v_scales,
-        ];
-        sink.launch_2d(
-            kernel,
-            (8, 1),
-            (head_wgs as u32, m as u32),
-            &args,
-            signal,
-            wait,
+        let has_qk_norm = p.q_norm.is_some() && p.k_norm.is_some();
+        let (total_heads, q_dim, kv_dim) = (
+            p.n_heads + 2 * p.n_kv_heads,
+            p.n_heads * 256,
+            p.n_kv_heads * 256,
+        );
+        launch_hot!(
+            self.0, sink, HotKernel::PropeKvwrite { has_qk_norm },
+            2d((8, 1), (ceil_div(total_heads, 8) as u32, p.m as u32)),
+            [
+                i32: total_heads, opt: p.pos_start_dev, i32: p.pos_start_imm, ptr: p.qkv,
+                i32: q_dim + 2 * kv_dim, i32: p.n_heads,
+                if has_qk_norm => { f32: p.eps, opt: p.q_norm },
+                ptr: p.rope_cos, ptr: p.rope_sin, ptr: p.q_out, i32: q_dim, i32: p.n_kv_heads,
+                if has_qk_norm => { opt: p.k_norm },
+                ptr: p.kv.k_pages, ptr: p.kv.k_scales, ptr: p.kv.page_table, i32: kv_dim,
+                ptr: p.kv.v_pages, ptr: p.kv.v_scales,
+            ],
+            signal, wait
         )
     }
 
@@ -98,107 +169,63 @@ impl<'a> AttnKernels<'a> {
     pub fn qknorm_prope_kvwrite_with_idx<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        qkv: u64,
-        q_norm: Option<u64>,
-        k_norm: Option<u64>,
-        rope_cos: u64,
-        rope_sin: u64,
-        q_out: u64,
-        k_pages: u64,
-        k_scales: u64,
-        v_pages: u64,
-        v_scales: u64,
-        page_table: u64,
-        idx_qk_f16: u64,
-        idx_q_norm: Option<u64>,
-        idx_k_norm: Option<u64>,
-        q_idx_out: Option<u64>,
-        k_idx_cache: Option<u64>,
-        idx_compress: i32,
-        m: i32,
-        pos_start_imm: i32,
-        pos_start_dev: Option<u64>,
-        n_heads: i32,
-        n_kv_heads: i32,
-        eps: f32,
+        p: &QknormPropeKvwriteArgs,
+        idx: &QsaIdxPrepArgs,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
         ensure_l0_arg!(
-            m > 0 && n_heads > 0 && n_kv_heads > 0 && idx_compress > 0,
-            "qknorm_prope_kvwrite_with_idx invalid dims: m={m}, n_heads={n_heads}, n_kv_heads={n_kv_heads}, idx_compress={idx_compress}"
+            p.m > 0 && p.n_heads > 0 && p.n_kv_heads > 0 && idx.idx_compress > 0,
+            "qknorm_prope_kvwrite_with_idx invalid dims: m={}, n_heads={}, n_kv_heads={}, idx_compress={}",
+            p.m, p.n_heads, p.n_kv_heads, idx.idx_compress
         );
-        let has_qk_norm = q_norm.is_some() && k_norm.is_some();
-        let kernel = self.0.hot_or_find_esimd(
-            Some(HotKernel::PropeKvwriteWithIdx { has_qk_norm }),
-            KernelUnit::GqaRope,
-            || {
-                format!(
-                    "launch_qwen38_qknorm_prope_kvwrite_with_idx_implILb{}EE",
-                    usize::from(has_qk_norm)
-                )
-            },
-        )?;
-        let (total_heads, q_dim, kv_dim) =
-            (n_heads + 2 * n_kv_heads, n_heads * 256, n_kv_heads * 256);
-        let head_wgs = (total_heads + 7) / 8;
-        let qkv_wgs = m * head_wgs;
-        let args = launch_args![
-            opt: pos_start_dev, i32: pos_start_imm, i32: qkv_wgs, opt: q_idx_out, ptr: idx_qk_f16,
-            i32: m, opt: idx_q_norm, f32: eps, opt: k_idx_cache, i32: idx_compress, opt: idx_k_norm,
-            f32: 1.0f32 / (idx_compress as f32), i32: head_wgs, i32: total_heads, ptr: qkv,
-            i32: q_dim + 2 * kv_dim, i32: n_heads,
-            if has_qk_norm => { opt: q_norm },
-            ptr: rope_cos, ptr: rope_sin, ptr: q_out, i32: q_dim, i32: n_kv_heads,
-            if has_qk_norm => { opt: k_norm },
-            ptr: k_pages, ptr: k_scales, ptr: page_table, i32: kv_dim, ptr: v_pages, ptr: v_scales,
-        ];
-        sink.launch_1d(kernel, 8, (qkv_wgs + 1) as u32, &args, signal, wait)
+        let has_qk_norm = p.q_norm.is_some() && p.k_norm.is_some();
+        let (total_heads, q_dim, kv_dim) = (
+            p.n_heads + 2 * p.n_kv_heads,
+            p.n_heads * 256,
+            p.n_kv_heads * 256,
+        );
+        let head_wgs = ceil_div(total_heads, 8);
+        let qkv_wgs = p.m * head_wgs;
+        launch_hot!(
+            self.0, sink, HotKernel::PropeKvwriteWithIdx { has_qk_norm },
+            1d(8, (qkv_wgs + 1) as u32),
+            [
+                opt: p.pos_start_dev, i32: p.pos_start_imm, i32: qkv_wgs, opt: idx.q_idx_out,
+                ptr: idx.idx_qk_f16, i32: p.m, opt: idx.idx_q_norm, f32: p.eps, opt: idx.k_idx_cache,
+                i32: idx.idx_compress, opt: idx.idx_k_norm, f32: 1.0f32 / (idx.idx_compress as f32),
+                i32: head_wgs, i32: total_heads, ptr: p.qkv, i32: q_dim + 2 * kv_dim, i32: p.n_heads,
+                if has_qk_norm => { opt: p.q_norm },
+                ptr: p.rope_cos, ptr: p.rope_sin, ptr: p.q_out, i32: q_dim, i32: p.n_kv_heads,
+                if has_qk_norm => { opt: p.k_norm },
+                ptr: p.kv.k_pages, ptr: p.kv.k_scales, ptr: p.kv.page_table, i32: kv_dim,
+                ptr: p.kv.v_pages, ptr: p.kv.v_scales,
+            ],
+            signal, wait
+        )
     }
 
     /// Launch head_dim=256 GQA FlashDecoding (`SPLIT_KV=32` SLM merge + optional output gate).
     pub fn gqa_decode_256<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        q_rot: u64,
-        attn_gate: Option<u64>,
-        k_pages: u64,
-        k_scales: u64,
-        v_pages: u64,
-        v_scales: u64,
-        page_table: u64,
-        attn_out: u64,
-        m: i32,
-        pos_start_imm: i32,
-        pos_start_dev: Option<u64>,
-        n_heads: i32,
-        n_kv_heads: i32,
-        gate_type: AttnGateType,
+        p: &GqaDecode256Args,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        ensure_l0_arg!(
-            m > 0 && n_heads > 0 && n_kv_heads > 0 && (n_heads % n_kv_heads) == 0,
-            "gqa_decode_256 invalid dims: m={m}, n_heads={n_heads}, n_kv_heads={n_kv_heads}"
-        );
-        let (has_gate, eff_gate, gate_idx) = resolve_gate(attn_gate, gate_type);
-        let kernel = self.0.hot_or_find_esimd(
-            (gate_idx < 3).then_some(HotKernel::Gqa256Decode { gate_idx }),
-            KernelUnit::GqaRope,
-            || {
-                format!(
-                    "launch_qwen38_gqa_decode_256_implILNS_12AttnGateTypeE{eff_gate}ELb{}EE",
-                    usize::from(has_gate)
-                )
-            },
-        )?;
-        let args = launch_args![
-            i32: n_heads, i32: n_heads / n_kv_heads, opt: pos_start_dev, i32: pos_start_imm,
-            ptr: q_rot, i32: n_heads * 256, ptr: page_table, i32: n_kv_heads,
-            ptr: k_scales, ptr: v_scales, ptr: k_pages, ptr: v_pages,
-            if has_gate => { opt: attn_gate }, ptr: attn_out,
-        ];
-        sink.launch_1d(kernel, 32, (m * n_heads) as u32, &args, signal, wait)
+        check_gqa_dims("gqa_decode_256", p.m, p.n_heads, p.n_kv_heads)?;
+        let (has_gate, gate_idx) = resolve_gate(p.attn_gate, p.gate_type);
+        launch_hot!(
+            self.0, sink, HotKernel::Gqa256Decode { gate_idx },
+            1d(32, (p.m * p.n_heads) as u32),
+            [
+                i32: p.n_heads, i32: p.n_heads / p.n_kv_heads, opt: p.pos_start_dev, i32: p.pos_start_imm,
+                ptr: p.q_rot, i32: p.n_heads * 256, ptr: p.kv.page_table, i32: p.n_kv_heads,
+                ptr: p.kv.k_scales, ptr: p.kv.v_scales, ptr: p.kv.k_pages, ptr: p.kv.v_pages,
+                if has_gate => { opt: p.attn_gate }, ptr: p.attn_out,
+            ],
+            signal, wait
+        )
     }
 
     /// Required FP32 scratch buffer size (in bytes) for [`Self::gqa_decode_256_split`].
@@ -207,7 +234,7 @@ impl<'a> AttnKernels<'a> {
         m * n_heads * 16 * (256 + 2) * std::mem::size_of::<f32>()
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "internal shared 2-stage split launcher"
     )]
@@ -217,8 +244,7 @@ impl<'a> AttnKernels<'a> {
         m: i32,
         n_heads: i32,
         n_kv_heads: i32,
-        s1_sub8: (HotKernel, &'static str),
-        s1_sub4: (HotKernel, &'static str),
+        s1_keys: (HotKernel, HotKernel),
         args_s1: &LaunchArgs,
         split_scratch: u64,
         attn_gate: Option<u64>,
@@ -229,14 +255,12 @@ impl<'a> AttnKernels<'a> {
         wait: &[&Event],
     ) -> L0Result<()> {
         let gqa_ratio = n_heads / n_kv_heads;
-        let (sub_splits, hot_s1, name_s1) = if gqa_ratio <= 8 {
-            (8u32, s1_sub8.0, s1_sub8.1)
+        let (sub_splits, hot_s1) = if gqa_ratio <= 8 {
+            (8u32, s1_keys.0)
         } else {
-            (4u32, s1_sub4.0, s1_sub4.1)
+            (4u32, s1_keys.1)
         };
-        let k_s1 = self
-            .0
-            .hot_or_find_esimd(Some(hot_s1), KernelUnit::GqaRope, || name_s1.to_owned())?;
+        let k_s1 = self.0.hot_kernel(hot_s1)?;
         sink.launch_1d(
             k_s1,
             gqa_ratio as u32 * sub_splits,
@@ -245,91 +269,53 @@ impl<'a> AttnKernels<'a> {
             s1_signal,
             wait,
         )?;
-        let (has_gate, eff_gate, gate_idx) = resolve_gate(attn_gate, gate_type);
-        let k_s2 = self.0.hot_or_find_esimd(
-            (gate_idx < 3).then_some(HotKernel::Gqa256DecodeSplitS2 { gate_idx }),
-            KernelUnit::GqaRope,
-            || format!("launch_qwen38_gqa_decode_256_split_s2_implILNS_12AttnGateTypeE{eff_gate}ELb{}ELi16EE", usize::from(has_gate)),
-        )?;
-        let args_s2 = launch_args![
-            i32: n_heads, i32: m, ptr: split_scratch, i32: n_heads * 256,
-            if has_gate => { opt: attn_gate }, ptr: attn_out,
-        ];
-        sink.launch_1d(k_s2, 8, (m * n_heads * 4) as u32, &args_s2, signal, &[])
+        let (has_gate, gate_idx) = resolve_gate(attn_gate, gate_type);
+        launch_hot!(
+            self.0, sink, HotKernel::Gqa256DecodeSplitS2 { gate_idx },
+            1d(8, (m * n_heads * 4) as u32),
+            [
+                i32: n_heads, i32: m, ptr: split_scratch, i32: n_heads * 256,
+                if has_gate => { opt: attn_gate }, ptr: attn_out,
+            ],
+            signal, &[]
+        )
     }
 
-    /// Launch 2-Stage GQA-Grouped Split-KV `head_dim=256` FlashDecoding (`P=16` WGs/KV-head x `8` sub-splits).
+    /// Launch 2-Stage GQA-Grouped Split-KV `head_dim=256` FlashDecoding.
     pub fn gqa_decode_256_split<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        q_rot: u64,
-        attn_gate: Option<u64>,
-        k_pages: u64,
-        k_scales: u64,
-        v_pages: u64,
-        v_scales: u64,
-        page_table: u64,
+        p: &GqaDecode256Args,
         split_scratch: u64,
-        attn_out: u64,
-        m: i32,
-        pos_start_imm: i32,
-        pos_start_dev: Option<u64>,
-        n_heads: i32,
-        n_kv_heads: i32,
-        gate_type: AttnGateType,
         s1_signal: Option<&Event>,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        ensure_l0_arg!(
-            m > 0 && n_heads > 0 && n_kv_heads > 0 && (n_heads % n_kv_heads) == 0,
-            "gqa_decode_256_split invalid dims: m={m}, n_heads={n_heads}, n_kv_heads={n_kv_heads}"
-        );
-        let gqa_ratio = n_heads / n_kv_heads;
+        check_gqa_dims("gqa_decode_256_split", p.m, p.n_heads, p.n_kv_heads)?;
+        let gqa_ratio = p.n_heads / p.n_kv_heads;
         if gqa_ratio > 16 {
-            return self.gqa_decode_256(
-                sink,
-                q_rot,
-                attn_gate,
-                k_pages,
-                k_scales,
-                v_pages,
-                v_scales,
-                page_table,
-                attn_out,
-                m,
-                pos_start_imm,
-                pos_start_dev,
-                n_heads,
-                n_kv_heads,
-                gate_type,
-                signal,
-                wait,
-            );
+            return self.gqa_decode_256(sink, p, signal, wait);
         }
         let args_s1 = launch_args![
-            i32: gqa_ratio, i32: n_kv_heads, opt: pos_start_dev, i32: pos_start_imm,
-            ptr: q_rot, i32: n_heads * 256, ptr: page_table, ptr: k_scales, ptr: v_scales,
-            ptr: k_pages, ptr: v_pages, i32: m, i32: n_heads, ptr: split_scratch,
+            i32: gqa_ratio, i32: p.n_kv_heads, opt: p.pos_start_dev, i32: p.pos_start_imm,
+            ptr: p.q_rot, i32: p.n_heads * 256, ptr: p.kv.page_table, ptr: p.kv.k_scales,
+            ptr: p.kv.v_scales, ptr: p.kv.k_pages, ptr: p.kv.v_pages, i32: p.m, i32: p.n_heads,
+            ptr: split_scratch,
         ];
         self.launch_split_s1_s2(
             sink,
-            m,
-            n_heads,
-            n_kv_heads,
+            p.m,
+            p.n_heads,
+            p.n_kv_heads,
             (
                 HotKernel::Gqa256DecodeSplitS1,
-                "launch_qwen38_gqa_decode_256_split_s1_implILi16ELi8EE",
-            ),
-            (
                 HotKernel::Gqa256DecodeSplitS1Sub4,
-                "launch_qwen38_gqa_decode_256_split_s1_implILi16ELi4EE",
             ),
             &args_s1,
             split_scratch,
-            attn_gate,
-            attn_out,
-            gate_type,
+            p.attn_gate,
+            p.attn_out,
+            p.gate_type,
             s1_signal,
             signal,
             wait,
@@ -340,75 +326,41 @@ impl<'a> AttnKernels<'a> {
     pub fn gqa_sparse_decode_256_split<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        q_rot: u64,
-        attn_gate: Option<u64>,
-        k_pages: u64,
-        k_scales: u64,
-        v_pages: u64,
-        v_scales: u64,
-        page_table: u64,
-        row_slots: u64,
-        row_counts: u64,
-        row_slot_stride: i32,
+        p: &GqaSparseDecode256Args,
         split_scratch: u64,
-        attn_out: u64,
-        m: i32,
-        n_heads: i32,
-        n_kv_heads: i32,
-        gate_type: AttnGateType,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
+        check_gqa_dims("gqa_sparse_decode_256_split", p.m, p.n_heads, p.n_kv_heads)?;
         ensure_l0_arg!(
-            m > 0 && n_heads > 0 && n_kv_heads > 0 && (n_heads % n_kv_heads) == 0 && row_slot_stride > 0,
-            "gqa_sparse_decode_256_split invalid dims: m={m}, n_heads={n_heads}, n_kv_heads={n_kv_heads}, row_slot_stride={row_slot_stride}"
+            p.row_slot_stride > 0,
+            "gqa_sparse_decode_256_split invalid stride={}",
+            p.row_slot_stride
         );
-        let gqa_ratio = n_heads / n_kv_heads;
+        let gqa_ratio = p.n_heads / p.n_kv_heads;
         if gqa_ratio > 16 {
-            return self.gqa_sparse_decode_256(
-                sink,
-                q_rot,
-                attn_gate,
-                k_pages,
-                k_scales,
-                v_pages,
-                v_scales,
-                page_table,
-                row_slots,
-                row_counts,
-                row_slot_stride,
-                attn_out,
-                m,
-                n_heads,
-                n_kv_heads,
-                gate_type,
-                signal,
-                wait,
-            );
+            return self.gqa_sparse_decode_256(sink, p, signal, wait);
         }
         let args_s1 = launch_args![
-            i32: gqa_ratio, i32: n_kv_heads, ptr: row_counts, ptr: q_rot, i32: n_heads * 256,
-            ptr: row_slots, i32: row_slot_stride, ptr: page_table, ptr: k_scales, ptr: v_scales,
-            ptr: k_pages, ptr: v_pages, i32: m, i32: n_heads, ptr: split_scratch,
+            i32: gqa_ratio, i32: p.n_kv_heads, ptr: p.row_counts, ptr: p.q_rot, i32: p.n_heads * 256,
+            ptr: p.row_slots, i32: p.row_slot_stride, ptr: p.kv.page_table, ptr: p.kv.k_scales,
+            ptr: p.kv.v_scales, ptr: p.kv.k_pages, ptr: p.kv.v_pages, i32: p.m, i32: p.n_heads,
+            ptr: split_scratch,
         ];
         self.launch_split_s1_s2(
             sink,
-            m,
-            n_heads,
-            n_kv_heads,
+            p.m,
+            p.n_heads,
+            p.n_kv_heads,
             (
                 HotKernel::Gqa256SparseDecodeSplitS1,
-                "launch_qwen38_gqa_sparse_decode_256_split_s1_implILi16ELi8EE",
-            ),
-            (
                 HotKernel::Gqa256SparseDecodeSplitS1Sub4,
-                "launch_qwen38_gqa_sparse_decode_256_split_s1_implILi16ELi4EE",
             ),
             &args_s1,
             split_scratch,
-            attn_gate,
-            attn_out,
-            gate_type,
+            p.attn_gate,
+            p.attn_out,
+            p.gate_type,
             None,
             signal,
             wait,
@@ -419,312 +371,205 @@ impl<'a> AttnKernels<'a> {
     pub fn gqa_usm_sparse_decode_256_split<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        q_rot: u64,
-        attn_gate: Option<u64>,
-        k_pages_v: u64,
-        k_scales_v: u64,
-        v_pages_v: u64,
-        v_scales_v: u64,
-        page_table_v: u64,
-        vram_cap_tokens: i32,
-        k_pages_h: u64,
-        k_scales_h: u64,
-        v_pages_h: u64,
-        v_scales_h: u64,
-        page_table_h: u64,
-        row_slots: u64,
-        row_counts: u64,
-        row_slot_stride: i32,
+        p: &GqaUsmSparseDecode256Args,
         split_scratch: u64,
-        attn_out: u64,
-        m: i32,
-        n_heads: i32,
-        n_kv_heads: i32,
-        gate_type: AttnGateType,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
+        check_gqa_dims(
+            "gqa_usm_sparse_decode_256_split",
+            p.m,
+            p.n_heads,
+            p.n_kv_heads,
+        )?;
         ensure_l0_arg!(
-            m > 0 && n_heads > 0 && n_kv_heads > 0 && (n_heads % n_kv_heads) == 0 && row_slot_stride > 0 && vram_cap_tokens >= 0,
-            "gqa_usm_sparse_decode_256_split invalid dims: m={m}, n_heads={n_heads}, n_kv_heads={n_kv_heads}, row_slot_stride={row_slot_stride}, vram_cap_tokens={vram_cap_tokens}"
+            p.row_slot_stride > 0 && p.vram_cap_tokens >= 0,
+            "gqa_usm_sparse_decode_256_split invalid stride={}, vram_cap={}",
+            p.row_slot_stride,
+            p.vram_cap_tokens
         );
-        let gqa_ratio = n_heads / n_kv_heads;
+        let gqa_ratio = p.n_heads / p.n_kv_heads;
         if gqa_ratio > 16 {
-            return self.gqa_usm_sparse_decode_256(
-                sink,
-                q_rot,
-                attn_gate,
-                k_pages_v,
-                k_scales_v,
-                v_pages_v,
-                v_scales_v,
-                page_table_v,
-                vram_cap_tokens,
-                k_pages_h,
-                k_scales_h,
-                v_pages_h,
-                v_scales_h,
-                page_table_h,
-                row_slots,
-                row_counts,
-                row_slot_stride,
-                attn_out,
-                m,
-                n_heads,
-                n_kv_heads,
-                gate_type,
-                signal,
-                wait,
-            );
+            return self.gqa_usm_sparse_decode_256(sink, p, signal, wait);
         }
         let args_s1 = launch_args![
-            i32: gqa_ratio, i32: n_kv_heads, ptr: row_counts, ptr: q_rot, i32: n_heads * 256,
-            ptr: row_slots, i32: row_slot_stride, i32: vram_cap_tokens,
-            ptr: page_table_v, ptr: page_table_h, ptr: k_pages_v, ptr: k_pages_h,
-            ptr: k_scales_v, ptr: k_scales_h, ptr: v_pages_v, ptr: v_pages_h,
-            ptr: v_scales_v, ptr: v_scales_h, i32: m, i32: n_heads, ptr: split_scratch,
+            i32: gqa_ratio, i32: p.n_kv_heads, ptr: p.row_counts, ptr: p.q_rot, i32: p.n_heads * 256,
+            ptr: p.row_slots, i32: p.row_slot_stride, i32: p.vram_cap_tokens,
+            ptr: p.kv_vram.page_table, ptr: p.kv_host.page_table, ptr: p.kv_vram.k_pages,
+            ptr: p.kv_host.k_pages, ptr: p.kv_vram.k_scales, ptr: p.kv_host.k_scales,
+            ptr: p.kv_vram.v_pages, ptr: p.kv_host.v_pages, ptr: p.kv_vram.v_scales,
+            ptr: p.kv_host.v_scales, i32: p.m, i32: p.n_heads, ptr: split_scratch,
         ];
         self.launch_split_s1_s2(
             sink,
-            m,
-            n_heads,
-            n_kv_heads,
+            p.m,
+            p.n_heads,
+            p.n_kv_heads,
             (
                 HotKernel::Gqa256UsmSparseDecodeSplitS1,
-                "launch_qwen38_gqa_usm_sparse_decode_256_split_s1_implILi16ELi8EE",
-            ),
-            (
                 HotKernel::Gqa256UsmSparseDecodeSplitS1Sub4,
-                "launch_qwen38_gqa_usm_sparse_decode_256_split_s1_implILi16ELi4EE",
             ),
             &args_s1,
             split_scratch,
-            attn_gate,
-            attn_out,
-            gate_type,
+            p.attn_gate,
+            p.attn_out,
+            p.gate_type,
             None,
             signal,
             wait,
         )
     }
 
-    /// Launch gather-free indirect Sparse head_dim=256 GQA FlashDecoding (`SPLIT_KV=16` SLM merge + optional output gate).
+    /// Launch gather-free indirect Sparse head_dim=256 GQA FlashDecoding.
     pub fn gqa_sparse_decode_256<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        q_rot: u64,
-        attn_gate: Option<u64>,
-        k_pages: u64,
-        k_scales: u64,
-        v_pages: u64,
-        v_scales: u64,
-        page_table: u64,
-        row_slots: u64,
-        row_counts: u64,
-        row_slot_stride: i32,
-        attn_out: u64,
-        m: i32,
-        n_heads: i32,
-        n_kv_heads: i32,
-        gate_type: AttnGateType,
+        p: &GqaSparseDecode256Args,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
+        check_gqa_dims("gqa_sparse_decode_256", p.m, p.n_heads, p.n_kv_heads)?;
         ensure_l0_arg!(
-            m > 0 && n_heads > 0 && n_kv_heads > 0 && (n_heads % n_kv_heads) == 0 && row_slot_stride > 0,
-            "gqa_sparse_decode_256 invalid dims: m={m}, n_heads={n_heads}, n_kv_heads={n_kv_heads}, row_slot_stride={row_slot_stride}"
+            p.row_slot_stride > 0,
+            "gqa_sparse_decode_256 invalid stride={}",
+            p.row_slot_stride
         );
-        let (has_gate, eff_gate, gate_idx) = resolve_gate(attn_gate, gate_type);
-        let kernel = self.0.hot_or_find_esimd(
-            (gate_idx < 3).then_some(HotKernel::Gqa256SparseDecode { gate_idx }),
-            KernelUnit::GqaRope,
-            || {
-                format!(
-                    "launch_qwen38_gqa_sparse_decode_256_implILNS_12AttnGateTypeE{eff_gate}ELb{}EE",
-                    usize::from(has_gate)
-                )
-            },
-        )?;
-        let args = launch_args![
-            i32: n_heads, i32: n_heads / n_kv_heads, ptr: row_counts, ptr: q_rot, i32: n_heads * 256,
-            ptr: row_slots, i32: row_slot_stride, i32: n_kv_heads, ptr: page_table,
-            ptr: k_scales, ptr: v_scales, ptr: k_pages, ptr: v_pages,
-            if has_gate => { opt: attn_gate }, ptr: attn_out,
-        ];
-        sink.launch_1d(kernel, 16, (m * n_heads) as u32, &args, signal, wait)
+        let (has_gate, gate_idx) = resolve_gate(p.attn_gate, p.gate_type);
+        launch_hot!(
+            self.0, sink, HotKernel::Gqa256SparseDecode { gate_idx },
+            1d(16, (p.m * p.n_heads) as u32),
+            [
+                i32: p.n_heads, i32: p.n_heads / p.n_kv_heads, ptr: p.row_counts, ptr: p.q_rot,
+                i32: p.n_heads * 256, ptr: p.row_slots, i32: p.row_slot_stride, i32: p.n_kv_heads,
+                ptr: p.kv.page_table, ptr: p.kv.k_scales, ptr: p.kv.v_scales, ptr: p.kv.k_pages,
+                ptr: p.kv.v_pages, if has_gate => { opt: p.attn_gate }, ptr: p.attn_out,
+            ],
+            signal, wait
+        )
     }
 
     /// Launch gather-free dual-source (VRAM + Host USM) indirect Sparse head_dim=256 GQA FlashDecoding.
     pub fn gqa_usm_sparse_decode_256<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        q_rot: u64,
-        attn_gate: Option<u64>,
-        k_pages_v: u64,
-        k_scales_v: u64,
-        v_pages_v: u64,
-        v_scales_v: u64,
-        page_table_v: u64,
-        vram_cap_tokens: i32,
-        k_pages_h: u64,
-        k_scales_h: u64,
-        v_pages_h: u64,
-        v_scales_h: u64,
-        page_table_h: u64,
-        row_slots: u64,
-        row_counts: u64,
-        row_slot_stride: i32,
-        attn_out: u64,
-        m: i32,
-        n_heads: i32,
-        n_kv_heads: i32,
-        gate_type: AttnGateType,
+        p: &GqaUsmSparseDecode256Args,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
+        check_gqa_dims("gqa_usm_sparse_decode_256", p.m, p.n_heads, p.n_kv_heads)?;
         ensure_l0_arg!(
-            m > 0 && n_heads > 0 && n_kv_heads > 0 && (n_heads % n_kv_heads) == 0 && row_slot_stride > 0 && vram_cap_tokens >= 0,
-            "gqa_usm_sparse_decode_256 invalid dims: m={m}, n_heads={n_heads}, n_kv_heads={n_kv_heads}, row_slot_stride={row_slot_stride}, vram_cap_tokens={vram_cap_tokens}"
+            p.row_slot_stride > 0 && p.vram_cap_tokens >= 0,
+            "gqa_usm_sparse_decode_256 invalid stride={}, vram_cap={}",
+            p.row_slot_stride,
+            p.vram_cap_tokens
         );
-        let (has_gate, eff_gate, gate_idx) = resolve_gate(attn_gate, gate_type);
-        let kernel = self.0.hot_or_find_esimd(
-            (gate_idx < 3).then_some(HotKernel::Gqa256UsmSparseDecode { gate_idx }),
-            KernelUnit::GqaRope,
-            || format!("launch_qwen38_gqa_usm_sparse_decode_256_implILNS_12AttnGateTypeE{eff_gate}ELb{}EE", usize::from(has_gate)),
-        )?;
-        let args = launch_args![
-            i32: n_heads, i32: n_heads / n_kv_heads, ptr: row_counts, ptr: q_rot, i32: n_heads * 256,
-            ptr: row_slots, i32: row_slot_stride, i32: n_kv_heads, i32: vram_cap_tokens,
-            ptr: page_table_v, ptr: k_pages_v, ptr: k_scales_v, ptr: v_pages_v, ptr: v_scales_v,
-            ptr: page_table_h, ptr: k_pages_h, ptr: k_scales_h, ptr: v_pages_h, ptr: v_scales_h,
-            if has_gate => { opt: attn_gate }, ptr: attn_out,
-        ];
-        sink.launch_1d(kernel, 16, (m * n_heads) as u32, &args, signal, wait)
+        let (has_gate, gate_idx) = resolve_gate(p.attn_gate, p.gate_type);
+        launch_hot!(
+            self.0, sink, HotKernel::Gqa256UsmSparseDecode { gate_idx },
+            1d(16, (p.m * p.n_heads) as u32),
+            [
+                i32: p.n_heads, i32: p.n_heads / p.n_kv_heads, ptr: p.row_counts, ptr: p.q_rot,
+                i32: p.n_heads * 256, ptr: p.row_slots, i32: p.row_slot_stride, i32: p.n_kv_heads,
+                i32: p.vram_cap_tokens, ptr: p.kv_vram.page_table, ptr: p.kv_vram.k_pages,
+                ptr: p.kv_vram.k_scales, ptr: p.kv_vram.v_pages, ptr: p.kv_vram.v_scales,
+                ptr: p.kv_host.page_table, ptr: p.kv_host.k_pages, ptr: p.kv_host.k_scales,
+                ptr: p.kv_host.v_pages, ptr: p.kv_host.v_scales,
+                if has_gate => { opt: p.attn_gate }, ptr: p.attn_out,
+            ],
+            signal, wait
+        )
     }
 
     /// Launch `head_dim=128` GQA FlashDecoding over `Q8_0` (`is_q4=false`) or `Q4_0` (`is_q4=true`) paged KV.
     pub fn gqa_flash_decoding<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        q_rot: u64,
-        k_pages: u64,
-        k_scales: u64,
-        v_pages: u64,
-        v_scales: u64,
-        page_table: u64,
-        attn_out: u64,
-        m: i32,
-        pos_start_imm: i32,
-        pos_start_dev: Option<u64>,
-        n_heads: i32,
-        n_kv_heads: i32,
-        kv_cap: i32,
-        is_q4: bool,
+        p: &GqaFlashDecodeArgs,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        ensure_l0_arg!(
-            m > 0 && n_heads > 0 && n_kv_heads > 0 && (n_heads % n_kv_heads) == 0,
-            "gqa_flash_decoding invalid dims: m={m}, n_heads={n_heads}, n_kv_heads={n_kv_heads}"
-        );
-        let (gqa_ratio, q_dim, inv_sqrt_d, q4_flag) = (
-            n_heads / n_kv_heads,
-            n_heads * 128,
+        check_gqa_dims("gqa_flash_decoding", p.m, p.n_heads, p.n_kv_heads)?;
+        let (gqa_ratio, q_dim, inv_sqrt_d) = (
+            p.n_heads / p.n_kv_heads,
+            p.n_heads * 128,
             1.0f32 / (128.0f32).sqrt(),
-            usize::from(is_q4),
         );
-        let use_split1 = pos_start_dev.is_none() && {
-            let raw = pos_start_imm + m;
-            (if kv_cap > 0 { raw.min(kv_cap) } else { raw }) <= 16
+        let use_split1 = p.pos_start_dev.is_none() && {
+            let raw = p.pos_start_imm + p.m;
+            (if p.kv_cap > 0 { raw.min(p.kv_cap) } else { raw }) <= 16
         };
         let use_group =
-            !use_split1 && m > 1 && m * n_kv_heads >= 32 && matches!(gqa_ratio, 2 | 4 | 5);
-        let split_kv = if m == 1 { 16 } else { 8 };
-        let total_items = (m as u64) * (n_heads as u64);
+            !use_split1 && p.m > 1 && p.m * p.n_kv_heads >= 32 && matches!(gqa_ratio, 2 | 4 | 5);
+        let split_kv = if p.m == 1 { 16 } else { 8 };
+        let total_items = (p.m as u64) * (p.n_heads as u64);
 
-        let (kernel, local, groups) = if use_split1 {
-            let k = self.0.hot_or_find_esimd(
-                Some(HotKernel::GqaFlashDecodingSlm { sk_idx: 0, is_q4 }),
-                KernelUnit::FlashAttn,
-                || format!("launch_gqa_flash_decoding_slmILi1ELb{q4_flag}EE"),
-            )?;
-            let wgs = u32::try_from(total_items.div_ceil(16))
-                .map_err(|_| L0Error::InvalidArgument("gqa_flash_decoding grid overflow".into()))?;
-            (k, 16u32, wgs)
+        let (key, local, groups) = if use_split1 {
+            (
+                HotKernel::GqaFlashDecodingSlm {
+                    sk_idx: 0,
+                    is_q4: p.is_q4,
+                },
+                16u32,
+                check_grid_u32("gqa_flash_decoding", total_items.div_ceil(16))?,
+            )
         } else if use_group {
             let gqa_idx = match gqa_ratio {
                 2 => 0,
                 4 => 1,
                 _ => 2,
             };
-            let k = self.0.hot_or_find_esimd(
-                Some(HotKernel::GqaGroupFlashDecoding { gqa_idx, is_q4 }),
-                KernelUnit::FlashAttn,
-                || format!("launch_gqa_group_flash_decodingILi{gqa_ratio}ELi8ELb{q4_flag}EE"),
-            )?;
-            (k, (gqa_ratio * 8) as u32, (m * n_kv_heads) as u32)
+            (
+                HotKernel::GqaGroupFlashDecoding {
+                    gqa_idx,
+                    is_q4: p.is_q4,
+                },
+                (gqa_ratio * 8) as u32,
+                (p.m * p.n_kv_heads) as u32,
+            )
         } else {
-            let sk_idx = if split_kv == 8 { 1 } else { 2 };
-            let k = self.0.hot_or_find_esimd(
-                Some(HotKernel::GqaFlashDecodingSlm { sk_idx, is_q4 }),
-                KernelUnit::FlashAttn,
-                || format!("launch_gqa_flash_decoding_slmILi{split_kv}ELb{q4_flag}EE"),
-            )?;
-            (k, split_kv as u32, (m * n_heads) as u32)
+            (
+                HotKernel::GqaFlashDecodingSlm {
+                    sk_idx: if split_kv == 8 { 1 } else { 2 },
+                    is_q4: p.is_q4,
+                },
+                split_kv as u32,
+                (p.m * p.n_heads) as u32,
+            )
         };
-        let args = launch_args![
-            if use_split1 => { u64: total_items, i32: m, i32: gqa_ratio },
-            if use_group => { i32: m },
-            if !use_split1 && !use_group => { i32: n_heads, i32: gqa_ratio },
-            opt: pos_start_dev, i32: pos_start_imm, i32: kv_cap, ptr: q_rot, i32: q_dim,
-            f32: inv_sqrt_d, ptr: k_pages, ptr: k_scales, ptr: v_pages, ptr: v_scales,
-            ptr: page_table, i32: n_kv_heads, ptr: attn_out,
-        ];
-        sink.launch_1d(kernel, local, groups, &args, signal, wait)
+        launch_hot!(
+            self.0, sink, key, 1d(local, groups),
+            [
+                if use_split1 => { u64: total_items, i32: p.m, i32: gqa_ratio },
+                if use_group => { i32: p.m },
+                if !use_split1 && !use_group => { i32: p.n_heads, i32: gqa_ratio },
+                opt: p.pos_start_dev, i32: p.pos_start_imm, i32: p.kv_cap, ptr: p.q_rot, i32: q_dim,
+                f32: inv_sqrt_d, ptr: p.kv.k_pages, ptr: p.kv.k_scales, ptr: p.kv.v_pages,
+                ptr: p.kv.v_scales, ptr: p.kv.page_table, i32: p.n_kv_heads, ptr: p.attn_out,
+            ],
+            signal, wait
+        )
     }
 
     /// Launch 64-query SLM-tiled XMX `dpas<8,4>` causal GQA prefill (`head_dim=128`, `Q8_0` or `Q4_0`).
     pub fn gqa_xmx_prefill_128<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        q_rot: u64,
-        k_pages: u64,
-        k_scales: u64,
-        v_pages: u64,
-        v_scales: u64,
-        page_table: u64,
-        attn_out: u64,
-        m: i32,
-        pos_start: i32,
-        n_heads: i32,
-        n_kv_heads: i32,
-        is_q4: bool,
+        p: &GqaXmxPrefill128Args,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        ensure_l0_arg!(
-            m > 0 && n_heads > 0 && n_kv_heads > 0 && (n_heads % n_kv_heads) == 0,
-            "gqa_xmx_prefill_128 invalid dims: m={m}, n_heads={n_heads}, n_kv_heads={n_kv_heads}"
-        );
-        let kernel = self.0.hot_or_find_esimd(
-            Some(HotKernel::GqaXmxPrefill128 { is_q4 }),
-            KernelUnit::FlashAttn,
-            || format!("xmx_prefill_forward_implILb{}EE", usize::from(is_q4)),
-        )?;
-        let q_wg_tiles = (m + 63) / 64;
-        let args = launch_args![
-            i32: q_wg_tiles, i32: n_heads / n_kv_heads, i32: m, i32: pos_start,
-            ptr: q_rot, i32: n_heads * 128, ptr: page_table, i32: n_kv_heads,
-            ptr: k_pages, ptr: k_scales, f32: 1.0f32 / (128.0f32).sqrt(),
-            ptr: v_pages, ptr: v_scales, ptr: attn_out,
-        ];
-        sink.launch_1d(
-            kernel,
-            16,
-            (n_heads * q_wg_tiles) as u32,
-            &args,
-            signal,
-            wait,
+        check_gqa_dims("gqa_xmx_prefill_128", p.m, p.n_heads, p.n_kv_heads)?;
+        let q_wg_tiles = ceil_div(p.m, 64);
+        launch_hot!(
+            self.0, sink, HotKernel::GqaXmxPrefill128 { is_q4: p.is_q4 },
+            1d(16, (p.n_heads * q_wg_tiles) as u32),
+            [
+                i32: q_wg_tiles, i32: p.n_heads / p.n_kv_heads, i32: p.m, i32: p.pos_start,
+                ptr: p.q_rot, i32: p.n_heads * 128, ptr: p.kv.page_table, i32: p.n_kv_heads,
+                ptr: p.kv.k_pages, ptr: p.kv.k_scales, f32: 1.0f32 / (128.0f32).sqrt(),
+                ptr: p.kv.v_pages, ptr: p.kv.v_scales, ptr: p.attn_out,
+            ],
+            signal, wait
         )
     }
 }

@@ -12,7 +12,7 @@ use crate::context::L0Context;
 use crate::error::{ze_check, L0Error, L0Result};
 use crate::event::{ticks_delta, ticks_to_ns, Event, EventPool, TimestampEventPool};
 use crate::ffi::{
-    ze_command_list_handle_t, ze_command_queue_desc_t, ze_event_handle_t,
+    ze_command_list_handle_t, ze_command_queue_desc_t, ze_event_handle_t, ze_result_t,
     ZE_COMMAND_QUEUE_FLAG_IN_ORDER, ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS,
     ZE_COMMAND_QUEUE_PRIORITY_NORMAL, ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC,
 };
@@ -180,12 +180,9 @@ impl KernelTimestampRecorder {
 
     fn drain(&mut self) -> L0Result<StepGpuTimestamps> {
         let count = self.entries.len();
-        let res = self.pool.timer_resolution();
-        let valid_bits = self.pool.valid_bits();
+        let (res, valid_bits) = (self.pool.timer_resolution(), self.pool.valid_bits());
         let mut records = Vec::with_capacity(count);
-        let mut kernel_sum_ns = 0.0f64;
-        let mut first_start: Option<u64> = None;
-        let mut last_end: Option<u64> = None;
+        let (mut kernel_sum_ns, mut first_start, mut last_end) = (0.0f64, None, None);
 
         for (idx, (tag, kernel_name)) in self.entries.drain(..).enumerate() {
             let ev = self.pool.event(idx).ok_or_else(|| {
@@ -193,12 +190,9 @@ impl KernelTimestampRecorder {
             })?;
             ev.wait()?;
             let (start_tick, end_tick) = ev.query_kernel_timestamp_ticks()?;
-            let dt_ticks = ticks_delta(start_tick, end_tick, valid_bits);
-            let duration_ns = ticks_to_ns(dt_ticks, res);
+            let duration_ns = ticks_to_ns(ticks_delta(start_tick, end_tick, valid_bits), res);
             kernel_sum_ns += duration_ns;
-            if first_start.is_none() {
-                first_start = Some(start_tick);
-            }
+            first_start.get_or_insert(start_tick);
             last_end = Some(end_tick);
             records.push(KernelTimestampRecord {
                 tag,
@@ -209,20 +203,16 @@ impl KernelTimestampRecorder {
             });
         }
         self.pool.reset_prefix(count)?;
-        let dropped_launches = std::mem::take(&mut self.dropped);
-
         let gpu_span_ns = match (first_start, last_end) {
             (Some(s), Some(e)) => ticks_to_ns(ticks_delta(s, e, valid_bits), res),
             _ => 0.0,
         };
-        let gpu_bubbles_ns = (gpu_span_ns - kernel_sum_ns).max(0.0);
-
         Ok(StepGpuTimestamps {
             records,
             gpu_span_ns,
             kernel_sum_ns,
-            gpu_bubbles_ns,
-            dropped_launches,
+            gpu_bubbles_ns: (gpu_span_ns - kernel_sum_ns).max(0.0),
+            dropped_launches: std::mem::take(&mut self.dropped),
             timer_resolution: res,
             valid_bits,
         })
@@ -264,6 +254,51 @@ impl fmt::Debug for ImmediateList {
             .field("ordinal", &self.ordinal)
             .finish_non_exhaustive()
     }
+}
+
+macro_rules! impl_copy_pair {
+    (
+        $fn_full:ident, $fn_at:ident, $dir:expr,
+        $dst_ty:ty => $dst_ptr:ident, $src_ty:ty => $src_ptr:ident,
+        $doc_full:literal, $doc_at:literal
+    ) => {
+        #[doc = $doc_full]
+        pub fn $fn_full(
+            &mut self,
+            dst: &mut $dst_ty,
+            src: &$src_ty,
+            len: usize,
+            signal: Option<&Event>,
+            wait: &[&Event],
+        ) -> L0Result<()> {
+            self.$fn_at(dst, 0, src, 0, len, signal, wait)
+        }
+
+        #[doc = $doc_at]
+        pub fn $fn_at(
+            &mut self,
+            dst: &mut $dst_ty,
+            dst_offset: usize,
+            src: &$src_ty,
+            src_offset: usize,
+            len: usize,
+            signal: Option<&Event>,
+            wait: &[&Event],
+        ) -> L0Result<()> {
+            self.copy_region(
+                $dir,
+                dst.$dst_ptr(),
+                dst.len(),
+                dst_offset,
+                src.$src_ptr(),
+                src.len(),
+                src_offset,
+                len,
+                signal,
+                wait,
+            )
+        }
+    };
 }
 
 impl ImmediateList {
@@ -342,10 +377,10 @@ impl ImmediateList {
     ///
     /// Caller must ensure `self.synchronize()` has completed before calling this method.
     pub fn drain_kernel_timestamps(&mut self) -> L0Result<Option<StepGpuTimestamps>> {
-        match self.profiler.as_mut() {
-            Some(prof) => prof.drain().map(Some),
-            None => Ok(None),
-        }
+        self.profiler
+            .as_mut()
+            .map(KernelTimestampRecorder::drain)
+            .transpose()
     }
 
     /// Discard any recorded events since the last drain and reset them for the next step.
@@ -368,189 +403,28 @@ impl ImmediateList {
         self.ordinal
     }
 
-    /// Enqueue an asynchronous host-to-device copy (`src[0..len]` -> `dst[0..len]`).
-    ///
-    /// # Synchronization
-    ///
-    /// The copy executes asynchronously on the GPU. Callers must keep `dst`, `src`,
-    /// `signal`, and `wait` alive and avoid mutating/reading conflicting ranges until
-    /// [`Self::synchronize`] or a dependent [`Event::wait`] completes.
-    pub fn copy_h2d(
-        &mut self,
-        dst: &mut DeviceBuffer,
-        src: &PinnedHostBuffer,
-        len: usize,
-        signal: Option<&Event>,
-        wait: &[&Event],
-    ) -> L0Result<()> {
-        self.copy_h2d_at(dst, 0, src, 0, len, signal, wait)
-    }
+    impl_copy_pair!(
+        copy_h2d, copy_h2d_at, CopyDir::H2d,
+        DeviceBuffer => as_mut_ptr, PinnedHostBuffer => as_void_ptr,
+        "Enqueue an asynchronous host-to-device copy (`src[0..len]` -> `dst[0..len]`).",
+        "Enqueue an asynchronous host-to-device copy (`src[src_offset..]` -> `dst[dst_offset..]`)."
+    );
 
-    /// Enqueue an asynchronous host-to-device copy (`src[src_offset..]` -> `dst[dst_offset..]`).
-    ///
-    /// # Synchronization
-    ///
-    /// Executes asynchronously; callers must synchronize before dropping or mutating
-    /// `dst`, `src`, or referenced [`Event`]s.
-    pub fn copy_h2d_at(
-        &mut self,
-        dst: &mut DeviceBuffer,
-        dst_offset: usize,
-        src: &PinnedHostBuffer,
-        src_offset: usize,
-        len: usize,
-        signal: Option<&Event>,
-        wait: &[&Event],
-    ) -> L0Result<()> {
-        validate_copy_range(src_offset, dst_offset, len, src.len(), dst.len())?;
-        // SAFETY: `validate_copy_range` verified `dst_offset + len <= dst.len()`.
-        let dst_ptr = unsafe {
-            dst.as_mut_ptr()
-                .cast::<u8>()
-                .add(dst_offset)
-                .cast::<c_void>()
-        };
-        // SAFETY: `validate_copy_range` verified `src_offset + len <= src.len()`.
-        let src_ptr = unsafe {
-            src.as_void_ptr()
-                .cast::<u8>()
-                .add(src_offset)
-                .cast::<c_void>()
-        };
-        append_copy_raw(
-            &self.ctx,
-            self.handle,
-            "zeCommandListAppendMemoryCopy(H2D)",
-            dst_ptr,
-            src_ptr,
-            len,
-            signal,
-            wait,
-        )?;
-        self.h2d_bytes = self.h2d_bytes.saturating_add(len as u64);
-        Ok(())
-    }
+    impl_copy_pair!(
+        copy_d2h, copy_d2h_at, CopyDir::D2h,
+        PinnedHostBuffer => as_mut_void_ptr, DeviceBuffer => as_ptr,
+        "Enqueue an asynchronous device-to-host copy (`src[0..len]` -> `dst[0..len]`).",
+        "Enqueue an asynchronous device-to-host copy (`src[src_offset..]` -> `dst[dst_offset..]`)."
+    );
 
-    /// Enqueue an asynchronous device-to-host copy (`src[0..len]` -> `dst[0..len]`).
-    ///
-    /// # Synchronization
-    ///
-    /// Executes asynchronously; callers must synchronize before reading/dropping `dst`,
-    /// dropping/mutating `src`, or dropping referenced [`Event`]s.
-    pub fn copy_d2h(
-        &mut self,
-        dst: &mut PinnedHostBuffer,
-        src: &DeviceBuffer,
-        len: usize,
-        signal: Option<&Event>,
-        wait: &[&Event],
-    ) -> L0Result<()> {
-        self.copy_d2h_at(dst, 0, src, 0, len, signal, wait)
-    }
+    impl_copy_pair!(
+        copy_d2d, copy_d2d_at, CopyDir::D2d,
+        DeviceBuffer => as_mut_ptr, DeviceBuffer => as_ptr,
+        "Enqueue an asynchronous device-to-device copy (`src[0..len]` -> `dst[0..len]`).",
+        "Enqueue an asynchronous device-to-device copy (`src[src_offset..]` -> `dst[dst_offset..]`)."
+    );
 
-    /// Enqueue an asynchronous device-to-host copy (`src[src_offset..]` -> `dst[dst_offset..]`).
-    ///
-    /// # Synchronization
-    ///
-    /// Executes asynchronously; callers must synchronize before reading/dropping `dst`,
-    /// dropping/mutating `src`, or dropping referenced [`Event`]s.
-    pub fn copy_d2h_at(
-        &mut self,
-        dst: &mut PinnedHostBuffer,
-        dst_offset: usize,
-        src: &DeviceBuffer,
-        src_offset: usize,
-        len: usize,
-        signal: Option<&Event>,
-        wait: &[&Event],
-    ) -> L0Result<()> {
-        validate_copy_range(src_offset, dst_offset, len, src.len(), dst.len())?;
-        // SAFETY: `validate_copy_range` verified `dst_offset + len <= dst.len()`.
-        let dst_ptr = unsafe {
-            dst.as_mut_void_ptr()
-                .cast::<u8>()
-                .add(dst_offset)
-                .cast::<c_void>()
-        };
-        // SAFETY: `validate_copy_range` verified `src_offset + len <= src.len()`.
-        let src_ptr = unsafe { src.as_ptr().cast::<u8>().add(src_offset).cast::<c_void>() };
-        append_copy_raw(
-            &self.ctx,
-            self.handle,
-            "zeCommandListAppendMemoryCopy(D2H)",
-            dst_ptr,
-            src_ptr,
-            len,
-            signal,
-            wait,
-        )?;
-        self.d2h_bytes = self.d2h_bytes.saturating_add(len as u64);
-        Ok(())
-    }
-
-    /// Enqueue an asynchronous device-to-device copy (`src[0..len]` -> `dst[0..len]`).
-    ///
-    /// # Synchronization
-    ///
-    /// Executes asynchronously; callers must keep `dst`, `src`, and referenced [`Event`]s
-    /// alive until completion.
-    pub fn copy_d2d(
-        &mut self,
-        dst: &mut DeviceBuffer,
-        src: &DeviceBuffer,
-        len: usize,
-        signal: Option<&Event>,
-        wait: &[&Event],
-    ) -> L0Result<()> {
-        self.copy_d2d_at(dst, 0, src, 0, len, signal, wait)
-    }
-
-    /// Enqueue an asynchronous device-to-device copy (`src[src_offset..]` -> `dst[dst_offset..]`).
-    ///
-    /// # Synchronization
-    ///
-    /// Executes asynchronously; callers must keep `dst`, `src`, and referenced [`Event`]s
-    /// alive until completion.
-    pub fn copy_d2d_at(
-        &mut self,
-        dst: &mut DeviceBuffer,
-        dst_offset: usize,
-        src: &DeviceBuffer,
-        src_offset: usize,
-        len: usize,
-        signal: Option<&Event>,
-        wait: &[&Event],
-    ) -> L0Result<()> {
-        validate_copy_range(src_offset, dst_offset, len, src.len(), dst.len())?;
-        // SAFETY: `validate_copy_range` verified `dst_offset + len <= dst.len()`.
-        let dst_ptr = unsafe {
-            dst.as_mut_ptr()
-                .cast::<u8>()
-                .add(dst_offset)
-                .cast::<c_void>()
-        };
-        // SAFETY: `validate_copy_range` verified `src_offset + len <= src.len()`.
-        let src_ptr = unsafe { src.as_ptr().cast::<u8>().add(src_offset).cast::<c_void>() };
-        append_copy_raw(
-            &self.ctx,
-            self.handle,
-            "zeCommandListAppendMemoryCopy(D2D)",
-            dst_ptr,
-            src_ptr,
-            len,
-            signal,
-            wait,
-        )?;
-        self.d2d_bytes = self.d2d_bytes.saturating_add(len as u64);
-        Ok(())
-    }
-
-    /// Enqueue an asynchronous device-to-device copy between two [`ArenaAlloc`] slices,
-    /// supporting copies within the same slab as well as across slabs.
-    ///
-    /// # Synchronization
-    ///
-    /// Executes asynchronously; `arena` slabs and referenced [`Event`]s must outlive the copy.
+    /// Enqueue an asynchronous device-to-device copy between two [`ArenaAlloc`] slices.
     pub fn copy_d2d_arena(
         &mut self,
         arena: &mut DeviceArena,
@@ -575,6 +449,47 @@ impl ImmediateList {
             wait,
         )?;
         self.d2d_bytes = self.d2d_bytes.saturating_add(len as u64);
+        Ok(())
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "internal typed copy dispatch")]
+    fn copy_region(
+        &mut self,
+        dir: CopyDir,
+        dst_base: *mut c_void,
+        dst_len: usize,
+        dst_offset: usize,
+        src_base: *const c_void,
+        src_len: usize,
+        src_offset: usize,
+        len: usize,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        validate_copy_range(src_offset, dst_offset, len, src_len, dst_len)?;
+        // SAFETY: `validate_copy_range` verified `[dst_offset..dst_offset + len)` and `[src_offset..src_offset + len)` bounds.
+        let (dst_ptr, src_ptr) = unsafe {
+            (
+                dst_base.cast::<u8>().add(dst_offset).cast::<c_void>(),
+                src_base.cast::<u8>().add(src_offset).cast::<c_void>(),
+            )
+        };
+        let (api_name, counter) = match dir {
+            CopyDir::H2d => ("zeCommandListAppendMemoryCopy(H2D)", &mut self.h2d_bytes),
+            CopyDir::D2h => ("zeCommandListAppendMemoryCopy(D2H)", &mut self.d2h_bytes),
+            CopyDir::D2d => ("zeCommandListAppendMemoryCopy(D2D)", &mut self.d2d_bytes),
+        };
+        append_copy_raw(
+            &self.ctx,
+            self.handle,
+            api_name,
+            dst_ptr,
+            src_ptr,
+            len,
+            signal,
+            wait,
+        )?;
+        *counter = counter.saturating_add(len as u64);
         Ok(())
     }
 
@@ -633,27 +548,11 @@ impl ImmediateList {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        if signal.is_none() {
-            if let Some(ts_ev) = self
-                .profiler
+        let eff_signal = signal.or_else(|| {
+            self.profiler
                 .as_mut()
                 .and_then(|prof| prof.record_launch(kernel.name()))
-            {
-                append_launch_raw(
-                    &self.ctx,
-                    self.handle,
-                    self.kind,
-                    kernel,
-                    group_size,
-                    group_count,
-                    args,
-                    Some(ts_ev),
-                    wait,
-                )?;
-                self.kernel_launches = self.kernel_launches.saturating_add(1);
-                return Ok(());
-            }
-        }
+        });
         append_launch_raw(
             &self.ctx,
             self.handle,
@@ -662,7 +561,7 @@ impl ImmediateList {
             group_size,
             group_count,
             args,
-            signal,
+            eff_signal,
             wait,
         )?;
         self.kernel_launches = self.kernel_launches.saturating_add(1);
@@ -680,36 +579,22 @@ impl ImmediateList {
 
 impl Drop for ImmediateList {
     fn drop(&mut self) {
-        if self.h2d_bytes > 0 {
-            self.ctx
-                .inner
-                .flushed_h2d_bytes
-                .fetch_add(self.h2d_bytes, Ordering::Relaxed);
-        }
-        if self.d2h_bytes > 0 {
-            self.ctx
-                .inner
-                .flushed_d2h_bytes
-                .fetch_add(self.d2h_bytes, Ordering::Relaxed);
-        }
-        if self.d2d_bytes > 0 {
-            self.ctx
-                .inner
-                .flushed_d2d_bytes
-                .fetch_add(self.d2d_bytes, Ordering::Relaxed);
-        }
-        if self.kernel_launches > 0 {
-            self.ctx
-                .inner
-                .flushed_kernel_launches
-                .fetch_add(self.kernel_launches, Ordering::Relaxed);
+        let inner = &self.ctx.inner;
+        for (val, dst) in [
+            (self.h2d_bytes, &inner.flushed_h2d_bytes),
+            (self.d2h_bytes, &inner.flushed_d2h_bytes),
+            (self.d2d_bytes, &inner.flushed_d2d_bytes),
+            (self.kernel_launches, &inner.flushed_kernel_launches),
+        ] {
+            if val > 0 {
+                dst.fetch_add(val, Ordering::Relaxed);
+            }
         }
         if !self.handle.is_null() {
             // SAFETY: `self.handle` is live and exclusively owned by `self`; drain before destroying.
             unsafe {
-                let _ =
-                    (self.ctx.inner.lib.ze_command_list_host_synchronize)(self.handle, u64::MAX);
-                let _ = (self.ctx.inner.lib.ze_command_list_destroy)(self.handle);
+                let _ = (inner.lib.ze_command_list_host_synchronize)(self.handle, u64::MAX);
+                let _ = (inner.lib.ze_command_list_destroy)(self.handle);
             }
         }
     }
@@ -769,34 +654,28 @@ impl L0Runtime {
 
     /// Return a mutable reference to the Compute immediate list, creating it lazily if idle.
     pub fn compute(&mut self) -> L0Result<&mut ImmediateList> {
-        match self.compute {
-            Some(ref mut list) => Ok(list),
-            None => Ok(self
-                .compute
-                .insert(ImmediateList::new(&self.ctx, QueueKind::Compute)?)),
+        if self.compute.is_none() {
+            self.compute = Some(ImmediateList::new(&self.ctx, QueueKind::Compute)?);
         }
+        Ok(self.compute.as_mut().expect("compute list initialized"))
     }
 
     /// Return a mutable reference to the dedicated BCS Copy immediate list, creating it lazily.
     pub fn copy(&mut self) -> L0Result<&mut ImmediateList> {
-        match self.copy {
-            Some(ref mut list) => Ok(list),
-            None => Ok(self
-                .copy
-                .insert(ImmediateList::new(&self.ctx, QueueKind::Copy)?)),
+        if self.copy.is_none() {
+            self.copy = Some(ImmediateList::new(&self.ctx, QueueKind::Copy)?);
         }
+        Ok(self.copy.as_mut().expect("copy list initialized"))
     }
 
     /// Drain all in-flight GPU work and destroy idle immediate command lists so the
     /// Linux `xe` driver can exit `gt-c0` high-power residency.
     pub fn enter_idle(&mut self) -> L0Result<()> {
-        if let Some(list) = self.compute.take() {
-            list.synchronize()?;
-            drop(list);
-        }
-        if let Some(list) = self.copy.take() {
-            list.synchronize()?;
-            drop(list);
+        for slot in [&mut self.compute, &mut self.copy] {
+            if let Some(list) = slot.take() {
+                list.synchronize()?;
+                drop(list);
+            }
         }
         Ok(())
     }
@@ -804,10 +683,7 @@ impl L0Runtime {
     /// Synchronizes both active `compute` and `copy` immediate command lists if
     /// initialized, without destroying them.
     pub fn synchronize_active(&mut self) -> L0Result<()> {
-        if let Some(list) = self.compute.as_ref() {
-            list.synchronize()?;
-        }
-        if let Some(list) = self.copy.as_ref() {
+        for list in [&self.compute, &self.copy].into_iter().flatten() {
             list.synchronize()?;
         }
         Ok(())
@@ -823,36 +699,18 @@ impl L0Runtime {
     #[must_use]
     pub fn counters(&self) -> L0Counters {
         let inner = &self.ctx.inner;
-        let compute_h2d = self.compute.as_ref().map_or(0, |l| l.h2d_bytes);
-        let compute_d2h = self.compute.as_ref().map_or(0, |l| l.d2h_bytes);
-        let compute_d2d = self.compute.as_ref().map_or(0, |l| l.d2d_bytes);
-        let compute_launches = self.compute.as_ref().map_or(0, |l| l.kernel_launches);
-        let copy_h2d = self.copy.as_ref().map_or(0, |l| l.h2d_bytes);
-        let copy_d2h = self.copy.as_ref().map_or(0, |l| l.d2h_bytes);
-        let copy_d2d = self.copy.as_ref().map_or(0, |l| l.d2d_bytes);
-        let copy_launches = self.copy.as_ref().map_or(0, |l| l.kernel_launches);
+        let sum = |f: fn(&ImmediateList) -> u64, flushed: &std::sync::atomic::AtomicU64| {
+            flushed
+                .load(Ordering::Relaxed)
+                .saturating_add(self.compute.as_ref().map_or(0, f))
+                .saturating_add(self.copy.as_ref().map_or(0, f))
+        };
         let fallbacks = inner.event_futex_fallbacks.load(Ordering::Relaxed);
         L0Counters {
-            h2d_bytes: inner
-                .flushed_h2d_bytes
-                .load(Ordering::Relaxed)
-                .saturating_add(compute_h2d)
-                .saturating_add(copy_h2d),
-            d2h_bytes: inner
-                .flushed_d2h_bytes
-                .load(Ordering::Relaxed)
-                .saturating_add(compute_d2h)
-                .saturating_add(copy_d2h),
-            d2d_bytes: inner
-                .flushed_d2d_bytes
-                .load(Ordering::Relaxed)
-                .saturating_add(compute_d2d)
-                .saturating_add(copy_d2d),
-            kernel_launches: inner
-                .flushed_kernel_launches
-                .load(Ordering::Relaxed)
-                .saturating_add(compute_launches)
-                .saturating_add(copy_launches),
+            h2d_bytes: sum(|l| l.h2d_bytes, &inner.flushed_h2d_bytes),
+            d2h_bytes: sum(|l| l.d2h_bytes, &inner.flushed_d2h_bytes),
+            d2d_bytes: sum(|l| l.d2d_bytes, &inner.flushed_d2d_bytes),
+            kernel_launches: sum(|l| l.kernel_launches, &inner.flushed_kernel_launches),
             event_waits: inner.event_waits.load(Ordering::Relaxed),
             spin_wait_hits: inner.spin_wait_hits.load(Ordering::Relaxed),
             event_futex_fallbacks: fallbacks,
@@ -889,7 +747,6 @@ pub fn measure_d2d_copy_bandwidth_gb_s(
     list.fill_zero(&mut src, None, &[])?;
     list.fill_zero(&mut dst, None, &[])?;
     list.synchronize()?;
-
     for _ in 0..warmup_iters {
         list.copy_d2d(&mut dst, &src, copy_bytes, None, &[])?;
     }
@@ -898,20 +755,18 @@ pub fn measure_d2d_copy_bandwidth_gb_s(
     let mut host_ms_samples = Vec::with_capacity(measure_iters);
     let mut gpu_ms_samples = Vec::with_capacity(measure_iters);
     let info = ctx.device_info();
-
     for _ in 0..measure_iters {
         ts_ev.reset()?;
         let t0 = Instant::now();
         list.copy_d2d(&mut dst, &src, copy_bytes, Some(ts_ev), &[])?;
         list.synchronize()?;
-        let host_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        host_ms_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
         ts_ev.wait()?;
         let (s_tick, e_tick) = ts_ev.query_kernel_timestamp_ticks()?;
         let gpu_ns = ticks_to_ns(
             ticks_delta(s_tick, e_tick, info.kernel_timestamp_valid_bits),
             info.timer_resolution,
         );
-        host_ms_samples.push(host_ms);
         gpu_ms_samples.push(gpu_ns / 1_000_000.0);
     }
 
@@ -920,14 +775,12 @@ pub fn measure_d2d_copy_bandwidth_gb_s(
     let median_ms = host_ms_samples[measure_iters / 2];
     let mean_ms = host_ms_samples.iter().sum::<f64>() / (measure_iters as f64);
     let gpu_ts_median_ms = gpu_ms_samples[measure_iters / 2];
-
     let bytes_f = copy_bytes as f64;
     let unidirectional_gb_s = if median_ms > 0.0 {
         bytes_f / (median_ms * 1_000_000.0)
     } else {
         0.0
     };
-    let total_rw_gb_s = unidirectional_gb_s * 2.0;
     let gpu_ts_total_rw_gb_s = if gpu_ts_median_ms > 0.0 {
         (2.0 * bytes_f) / (gpu_ts_median_ms * 1_000_000.0)
     } else {
@@ -940,7 +793,7 @@ pub fn measure_d2d_copy_bandwidth_gb_s(
         measure_iters,
         median_ms,
         mean_ms,
-        total_rw_gb_s,
+        total_rw_gb_s: unidirectional_gb_s * 2.0,
         unidirectional_gb_s,
         gpu_ts_median_ms,
         gpu_ts_total_rw_gb_s,
@@ -949,6 +802,34 @@ pub fn measure_d2d_copy_bandwidth_gb_s(
     })
 }
 
+#[derive(Clone, Copy)]
+enum CopyDir {
+    H2d,
+    D2h,
+    D2d,
+}
+
+#[inline]
+fn with_sync_events<F>(
+    api_name: &'static str,
+    signal: Option<&Event>,
+    wait: &[&Event],
+    f: F,
+) -> L0Result<()>
+where
+    F: FnOnce(ze_event_handle_t, u32, *mut ze_event_handle_t) -> ze_result_t,
+{
+    let mut wait_raw: Vec<ze_event_handle_t> = wait.iter().map(|e| e.raw()).collect();
+    let (n_wait, p_wait) = if wait_raw.is_empty() {
+        (0, ptr::null_mut())
+    } else {
+        (wait_raw.len() as u32, wait_raw.as_mut_ptr())
+    };
+    let rc = f(signal.map_or(ptr::null_mut(), Event::raw), n_wait, p_wait);
+    ze_check(api_name, rc)
+}
+
+#[expect(clippy::too_many_arguments, reason = "raw Level Zero copy wrapper")]
 fn append_copy_raw(
     ctx: &L0Context,
     handle: ze_command_list_handle_t,
@@ -959,24 +840,14 @@ fn append_copy_raw(
     signal: Option<&Event>,
     wait: &[&Event],
 ) -> L0Result<()> {
-    let mut wait_raw = collect_wait_events(wait);
-    // SAFETY: Caller validated `dst_ptr`/`src_ptr` ranges for `len` bytes; `handle` and event handles are live.
-    let rc = unsafe {
-        (ctx.inner.lib.ze_command_list_append_memory_copy)(
-            handle,
-            dst_ptr,
-            src_ptr,
-            len,
-            signal.map_or(ptr::null_mut(), Event::raw),
-            wait_raw.len() as u32,
-            if wait_raw.is_empty() {
-                ptr::null_mut()
-            } else {
-                wait_raw.as_mut_ptr()
-            },
-        )
-    };
-    ze_check(api_name, rc)
+    with_sync_events(api_name, signal, wait, |sig, n_wait, p_wait| {
+        // SAFETY: Caller validated `dst_ptr`/`src_ptr` ranges for `len` bytes; `handle` and event handles are live.
+        unsafe {
+            (ctx.inner.lib.ze_command_list_append_memory_copy)(
+                handle, dst_ptr, src_ptr, len, sig, n_wait, p_wait,
+            )
+        }
+    })
 }
 
 fn append_fill_zero_raw(
@@ -988,25 +859,26 @@ fn append_fill_zero_raw(
     wait: &[&Event],
 ) -> L0Result<()> {
     let zero: u8 = 0;
-    let mut wait_raw = collect_wait_events(wait);
-    // SAFETY: Caller validated `dst_ptr` range for `len` bytes; `zero` pattern and event handles are valid for this call.
-    let rc = unsafe {
-        (ctx.inner.lib.ze_command_list_append_memory_fill)(
-            handle,
-            dst_ptr,
-            (&raw const zero).cast(),
-            1,
-            len,
-            signal.map_or(ptr::null_mut(), Event::raw),
-            wait_raw.len() as u32,
-            if wait_raw.is_empty() {
-                ptr::null_mut()
-            } else {
-                wait_raw.as_mut_ptr()
-            },
-        )
-    };
-    ze_check("zeCommandListAppendMemoryFill(zero)", rc)
+    with_sync_events(
+        "zeCommandListAppendMemoryFill(zero)",
+        signal,
+        wait,
+        |sig, n_wait, p_wait| {
+            // SAFETY: Caller validated `dst_ptr` range for `len` bytes; `zero` pattern and event handles are valid for this call.
+            unsafe {
+                (ctx.inner.lib.ze_command_list_append_memory_fill)(
+                    handle,
+                    dst_ptr,
+                    (&raw const zero).cast(),
+                    1,
+                    len,
+                    sig,
+                    n_wait,
+                    p_wait,
+                )
+            }
+        },
+    )
 }
 
 fn append_barrier_raw(
@@ -1015,23 +887,18 @@ fn append_barrier_raw(
     signal: Option<&Event>,
     wait: &[&Event],
 ) -> L0Result<()> {
-    let mut wait_raw = collect_wait_events(wait);
-    // SAFETY: `handle` and all signal/wait event handles are live.
-    let rc = unsafe {
-        (ctx.inner.lib.ze_command_list_append_barrier)(
-            handle,
-            signal.map_or(ptr::null_mut(), Event::raw),
-            wait_raw.len() as u32,
-            if wait_raw.is_empty() {
-                ptr::null_mut()
-            } else {
-                wait_raw.as_mut_ptr()
-            },
-        )
-    };
-    ze_check("zeCommandListAppendBarrier", rc)
+    with_sync_events(
+        "zeCommandListAppendBarrier",
+        signal,
+        wait,
+        |sig, n_wait, p_wait| {
+            // SAFETY: `handle` and all signal/wait event handles are live.
+            unsafe { (ctx.inner.lib.ze_command_list_append_barrier)(handle, sig, n_wait, p_wait) }
+        },
+    )
 }
 
+#[expect(clippy::too_many_arguments, reason = "raw Level Zero launch wrapper")]
 fn append_launch_raw(
     ctx: &L0Context,
     handle: ze_command_list_handle_t,
@@ -1053,26 +920,26 @@ fn append_launch_raw(
             "group count dimensions must be > 0, got {group_count:?}"
         )));
     }
-
     kernel.configure(group_size, args)?;
     let raw_count = group_count.to_raw();
-    let mut wait_raw = collect_wait_events(wait);
-    // SAFETY: `kernel` was configured and validated against `.ze_info`; `handle`, `raw_count`, and event handles are valid.
-    let rc = unsafe {
-        (ctx.inner.lib.ze_command_list_append_launch_kernel)(
-            handle,
-            kernel.raw(),
-            &raw const raw_count,
-            signal.map_or(ptr::null_mut(), Event::raw),
-            wait_raw.len() as u32,
-            if wait_raw.is_empty() {
-                ptr::null_mut()
-            } else {
-                wait_raw.as_mut_ptr()
-            },
-        )
-    };
-    ze_check("zeCommandListAppendLaunchKernel", rc)
+    with_sync_events(
+        "zeCommandListAppendLaunchKernel",
+        signal,
+        wait,
+        |sig, n_wait, p_wait| {
+            // SAFETY: `kernel` was configured and validated against `.ze_info`; `handle`, `raw_count`, and event handles are valid.
+            unsafe {
+                (ctx.inner.lib.ze_command_list_append_launch_kernel)(
+                    handle,
+                    kernel.raw(),
+                    &raw const raw_count,
+                    sig,
+                    n_wait,
+                    p_wait,
+                )
+            }
+        },
+    )
 }
 
 fn resolve_arena_d2d_addrs(
@@ -1084,9 +951,27 @@ fn resolve_arena_d2d_addrs(
     len: usize,
 ) -> L0Result<(u64, u64)> {
     validate_copy_range(src_offset, dst_offset, len, src.size, dst.size)?;
-    let dst_base = arena.device_addr(dst)?;
-    let src_base = arena.device_addr(src)?;
-    Ok((dst_base + dst_offset as u64, src_base + src_offset as u64))
+    Ok((
+        arena.device_addr(dst)? + dst_offset as u64,
+        arena.device_addr(src)? + src_offset as u64,
+    ))
+}
+
+fn validate_range(label: &str, offset: usize, len: usize, bound: usize) -> L0Result<()> {
+    if len == 0 {
+        return Err(L0Error::InvalidArgument(format!(
+            "{label} length must be > 0"
+        )));
+    }
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| L0Error::InvalidArgument(format!("{label} range overflow")))?;
+    if end > bound {
+        return Err(L0Error::InvalidArgument(format!(
+            "{label} range [{offset}..{end}) exceeds bounds ({bound})"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_copy_range(
@@ -1096,40 +981,12 @@ fn validate_copy_range(
     src_len: usize,
     dst_len: usize,
 ) -> L0Result<()> {
-    if len == 0 {
-        return Err(L0Error::InvalidArgument("copy length must be > 0".into()));
-    }
-    let src_end = src_offset
-        .checked_add(len)
-        .ok_or_else(|| L0Error::InvalidArgument("source copy range overflow".into()))?;
-    let dst_end = dst_offset
-        .checked_add(len)
-        .ok_or_else(|| L0Error::InvalidArgument("destination copy range overflow".into()))?;
-    if src_end > src_len || dst_end > dst_len {
-        return Err(L0Error::InvalidArgument(format!(
-            "copy range [{src_offset}..{src_end}) -> [{dst_offset}..{dst_end}) exceeds bounds (src={src_len}, dst={dst_len})"
-        )));
-    }
-    Ok(())
+    validate_range("source copy", src_offset, len, src_len)?;
+    validate_range("destination copy", dst_offset, len, dst_len)
 }
 
 fn validate_fill_range(dst_offset: usize, len: usize, dst_len: usize) -> L0Result<()> {
-    if len == 0 {
-        return Err(L0Error::InvalidArgument("fill length must be > 0".into()));
-    }
-    let dst_end = dst_offset
-        .checked_add(len)
-        .ok_or_else(|| L0Error::InvalidArgument("fill range overflow".into()))?;
-    if dst_end > dst_len {
-        return Err(L0Error::InvalidArgument(format!(
-            "fill range [{dst_offset}..{dst_end}) exceeds buffer length {dst_len}"
-        )));
-    }
-    Ok(())
-}
-
-fn collect_wait_events(wait: &[&Event]) -> Vec<ze_event_handle_t> {
-    wait.iter().map(|e| e.raw()).collect()
+    validate_range("fill", dst_offset, len, dst_len)
 }
 
 #[cfg(test)]

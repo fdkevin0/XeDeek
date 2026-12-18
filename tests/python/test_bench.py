@@ -61,14 +61,7 @@ def _sample_ledger(matrix: dict[str, Any], *, host: str = "a770-16g-zen4") -> di
         "layer3": {
             "ok": True,
             "flags": [],
-            "gates": {
-                "load": True,
-                "chat": True,
-                "reasoning": True,
-                "tools": True,
-                "needle": True,
-                "memory": True,
-            },
+            "gates": {k: True for k in ("load", "chat", "reasoning", "tools", "needle", "memory")},
             "peak_vram_gib": 15.35,
         },
     }
@@ -98,58 +91,46 @@ def _make_fake_runner(captured: list[list[str]]) -> bench.CommandRunner:
         if argv[0] == "git":
             return subprocess.CompletedProcess(argv, 0, stdout="deadbeef1234\n", stderr="")
         if "bench" in argv:
+            payload = {
+                "load_ms": 11200.0,
+                "prefill": [
+                    {"label": "pp512", "prefill_tok_s": 1950.5},
+                    {"label": "pp2048", "prefill_tok_s": 2010.25},
+                ],
+                "decode": [
+                    {"label": "tg128@d0", "decode_tok_s": 138.4},
+                    {"label": "tg128@d4096", "decode_tok_s": 121.8},
+                ],
+                "peak_memory": {"peak_drm_vram_gib": 14.95, "peak_rss_gib": 3.1},
+            }
             Path(argv[argv.index("--json-out") + 1]).write_text(
-                json.dumps(
-                    {
-                        "load_ms": 11200.0,
-                        "prefill": [
-                            {"label": "pp512", "prefill_tok_s": 1950.5},
-                            {"label": "pp2048", "prefill_tok_s": 2010.25},
-                        ],
-                        "decode": [
-                            {"label": "tg128@d0", "decode_tok_s": 138.4},
-                            {"label": "tg128@d4096", "decode_tok_s": 121.8},
-                        ],
-                        "peak_memory": {"peak_drm_vram_gib": 14.95, "peak_rss_gib": 3.1},
-                    }
-                ),
-                encoding="utf-8",
+                json.dumps(payload), encoding="utf-8"
             )
             return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
         if "profile" in argv:
             art = Path(argv[argv.index("--artifact-dir") + 1])
             art.mkdir(parents=True, exist_ok=True)
-            (art / "profile_export_aiperf.json").write_text(
-                json.dumps(
-                    {
-                        "time_to_first_token": {"p50": 180.5, "avg": 185.0},
-                        "inter_token_latency": {"p50": 7.25},
-                        "output_token_throughput_per_user": {"p50": 140.2, "avg": 138.0},
-                        "output_token_throughput": {"avg": 138.0},
-                        "completed_request_count": {"avg": 24},
-                        "request_error_rate": {"avg": 0.0},
-                    }
-                ),
-                encoding="utf-8",
-            )
+            payload = {
+                "time_to_first_token": {"p50": 180.5, "avg": 185.0},
+                "inter_token_latency": {"p50": 7.25},
+                "output_token_throughput_per_user": {"p50": 140.2, "avg": 138.0},
+                "output_token_throughput": {"avg": 138.0},
+                "completed_request_count": {"avg": 24},
+                "request_error_rate": {"avg": 0.0},
+            }
+            (art / "profile_export_aiperf.json").write_text(json.dumps(payload), encoding="utf-8")
             return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
         if "qualify" in argv:
-            return subprocess.CompletedProcess(
-                argv,
-                0,
-                stdout=json.dumps(
-                    {
-                        "ok": True,
-                        "flags": [],
-                        "peak_drm_vram_gib": 15.32,
-                        "gates": {
-                            k: {"passed": True}
-                            for k in ("load", "chat", "reasoning", "tools", "needle", "memory")
-                        },
-                    }
-                ),
-                stderr="",
-            )
+            payload = {
+                "ok": True,
+                "flags": [],
+                "peak_drm_vram_gib": 15.32,
+                "gates": {
+                    k: {"passed": True}
+                    for k in ("load", "chat", "reasoning", "tools", "needle", "memory")
+                },
+            }
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
         return subprocess.CompletedProcess(argv, 1, stdout="", stderr="unexpected")
 
     return _runner
@@ -160,8 +141,8 @@ def test_protocol_sha256_stability_and_sensitivity() -> None:
     sha = bench.compute_protocol_sha256(base)
     assert len(sha) == 64
 
-    added_model = copy.deepcopy(base)
-    added_model["models"]["extra"] = {
+    added = copy.deepcopy(base)
+    added["models"]["extra"] = {
         "display_name": "X",
         "quant": "W4A16_G128",
         "hf_repo": "o/x",
@@ -169,19 +150,15 @@ def test_protocol_sha256_stability_and_sensitivity() -> None:
         "vram_cap_gb": 15.0,
         "strategies": ["pure"],
     }
-    assert bench.compute_protocol_sha256(added_model) == sha
+    assert bench.compute_protocol_sha256(added) == sha
 
-    mut_l1 = copy.deepcopy(base)
-    mut_l1["protocol"]["layer1_hardware"]["tg"] = 256
-    assert bench.compute_protocol_sha256(mut_l1) != sha
-
-    mut_l2 = copy.deepcopy(base)
-    mut_l2["protocol"]["layer2_serving"]["requests"] = 32
-    assert bench.compute_protocol_sha256(mut_l2) != sha
-
-    mut_l3 = copy.deepcopy(base)
-    mut_l3["protocol"]["layer3_qualify"]["needle_ctx"] = 8192
-    assert bench.compute_protocol_sha256(mut_l3) != sha
+    mut1, mut2, mut3 = copy.deepcopy(base), copy.deepcopy(base), copy.deepcopy(base)
+    mut1["protocol"]["layer1_hardware"]["tg"] = 256
+    mut2["protocol"]["layer2_serving"]["requests"] = 32
+    mut3["protocol"]["layer3_qualify"]["needle_ctx"] = 8192
+    assert bench.compute_protocol_sha256(mut1) != sha
+    assert bench.compute_protocol_sha256(mut2) != sha
+    assert bench.compute_protocol_sha256(mut3) != sha
 
 
 def test_validate_matrix_and_ledger_reject_drift() -> None:
@@ -191,8 +168,8 @@ def test_validate_matrix_and_ledger_reject_drift() -> None:
     bad_m["protocol"]["layer1_hardware"]["spec_enabled"] = True
     bad_m["models"]["qwen4-35b-a3b"]["strategies"] = ["mtp", "pure"]
     joined_m = "\n".join(bench.validate_matrix(bad_m))
-    assert "spec_enabled must be false" in joined_m
-    assert "starting with 'pure'" in joined_m
+    assert "spec_enabled: must be False" in joined_m
+    assert "must start with 'pure'" in joined_m
 
     sha = bench.compute_protocol_sha256(matrix)
     good = _sample_ledger(matrix)
@@ -204,7 +181,11 @@ def test_validate_matrix_and_ledger_reject_drift() -> None:
     )
     bad_l = copy.deepcopy(good)
     bad_l["protocol_sha256"] = "0" * 64
-    bad_l["layer2"]["dspark"] = {"tok_s_total": 99.0}
+    bad_l["layer2"]["dspark"] = {
+        "completed_requests": 1,
+        "error_rate_pct": 0.0,
+        "tok_s_total": 99.0,
+    }
     joined_l = "\n".join(
         bench.validate_ledger(
             bad_l, matrix, sha, expected_host="a770-16g-zen4", expected_model="qwen4-35b-a3b"

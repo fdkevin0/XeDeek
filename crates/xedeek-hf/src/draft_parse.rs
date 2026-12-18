@@ -10,44 +10,49 @@ use xedeek_core::{AttnGateType, DFlash2Config, ModelConfig, ModelFamily, EAGLE3_
 use crate::error::HfError;
 use crate::load::load_pruned_vocab_from_dirs;
 use crate::manifest::{
-    opt_bool, opt_f32, opt_f32_any, opt_u32, opt_u32_any, parse_fp8_block_size,
-    parse_partial_rotary_dim, parse_rope_theta, read_config_json, req_u32, HfDirManifest,
-    HfDraftFamily,
+    parse_raw_hf_config, raw_fp8_block_size, raw_partial_rotary_dim, raw_rope_theta, raw_text,
+    read_config_json, req_u32, HfDirManifest, HfDraftFamily, RawHfConfig,
 };
 use crate::safetensors::SafetensorsLoader;
 
 const DEFAULT_QWEN4_MTP_PRUNED_VOCAB: u32 = 32_768;
 const DEFAULT_DFLASH2_PRUNED_VOCAB: u32 = 32_768;
 
+fn first_in<T>(scopes: &[&RawHfConfig], f: impl Fn(&RawHfConfig) -> Option<T>) -> Option<T> {
+    scopes.iter().find_map(|s| f(s))
+}
+
 fn parse_draft_core_dims(
-    scopes: &[&Value],
+    scopes: &[&RawHfConfig],
     label: &str,
 ) -> Result<(u32, u32, u32, u32, u32, u32), HfError> {
-    let req = |k: &str| {
-        opt_u32_any(scopes, &[k])
+    let req = |f: fn(&RawHfConfig) -> Option<u32>, k: &str| {
+        first_in(scopes, f)
             .ok_or_else(|| HfError::InvalidInput(format!("{label} config.json missing {k}")))
     };
-    let hidden = req("hidden_size")?;
-    let inter = req("intermediate_size")?;
-    let n_heads = req("num_attention_heads")?;
-    let n_kv = opt_u32_any(scopes, &["num_key_value_heads"]).unwrap_or(n_heads);
-    let head_dim = opt_u32_any(scopes, &["head_dim"]).unwrap_or(hidden / n_heads.max(1));
-    let vocab = opt_u32_any(scopes, &["vocab_size"]).unwrap_or(151_936);
+    let hidden = req(|s| s.hidden_size, "hidden_size")?;
+    let inter = req(|s| s.intermediate_size, "intermediate_size")?;
+    let n_heads = req(|s| s.num_attention_heads, "num_attention_heads")?;
+    let n_kv = first_in(scopes, |s| s.num_key_value_heads).unwrap_or(n_heads);
+    let head_dim = first_in(scopes, |s| s.head_dim).unwrap_or(hidden / n_heads.max(1));
+    let vocab = first_in(scopes, |s| s.vocab_size).unwrap_or(151_936);
     Ok((hidden, inter, n_heads, n_kv, head_dim, vocab))
 }
 
 pub(crate) fn inspect_dflash2_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
-    let cfg_raw = read_config_json(hf_dir)?;
+    let raw = parse_raw_hf_config(&read_config_json(hf_dir)?)?;
     let loader = SafetensorsLoader::open(hf_dir)?;
-    let dcfg = cfg_raw
-        .get("dflash_config")
-        .or_else(|| cfg_raw.get("draft_config"))
-        .unwrap_or(&cfg_raw);
-    let tcfg = cfg_raw
-        .get("transformer_layer_config")
-        .or_else(|| dcfg.get("transformer_layer_config"))
-        .unwrap_or(&cfg_raw);
-    let scopes = [tcfg, dcfg, &cfg_raw];
+    let dcfg = raw
+        .dflash_config
+        .as_deref()
+        .or(raw.draft_config.as_deref())
+        .unwrap_or(&raw);
+    let tcfg = raw
+        .transformer_layer_config
+        .as_deref()
+        .or(dcfg.transformer_layer_config.as_deref())
+        .unwrap_or(&raw);
+    let scopes = [tcfg, dcfg, &raw];
     let (
         hidden_size,
         intermediate_size,
@@ -69,24 +74,21 @@ pub(crate) fn inspect_dflash2_dir(hf_dir: &Path) -> Result<HfDirManifest, HfErro
         None => vocab_size,
     };
 
-    let aux_arr_val = ["target_layer_ids", "aux_layer_ids"]
-        .into_iter()
-        .find_map(|k| dcfg.get(k).or_else(|| cfg_raw.get(k)));
     let mut aux_layer_ids = [0u32; EAGLE3_MAX_AUX_LAYERS];
     let mut num_aux_layers = 0u32;
-    if let Some(Value::Array(arr)) = aux_arr_val {
+    if let Some(arr) = dcfg
+        .target_layer_ids
+        .as_deref()
+        .or(raw.target_layer_ids.as_deref())
+    {
         if arr.len() > EAGLE3_MAX_AUX_LAYERS {
             return Err(HfError::InvalidInput(format!(
                 "DFlash config.json has {} target_layer_ids, exceeding max {EAGLE3_MAX_AUX_LAYERS}",
                 arr.len()
             )));
         }
-        for (i, v) in arr.iter().enumerate() {
-            if let Some(id) = v.as_u64() {
-                aux_layer_ids[i] = id as u32;
-                num_aux_layers += 1;
-            }
-        }
+        aux_layer_ids[..arr.len()].copy_from_slice(arr);
+        num_aux_layers = arr.len() as u32;
     }
 
     let sel_a = loader.find_first(&[
@@ -113,23 +115,14 @@ pub(crate) fn inspect_dflash2_dir(hf_dir: &Path) -> Result<HfDirManifest, HfErro
         .iter()
         .any(|k| k.contains("attention_conv.") || k.contains("mlp_conv."));
 
-    let rope_theta = opt_f32_any(&scopes, &["rope_theta"])
-        .or_else(|| {
-            ["rope_parameters", "rope_scaling"]
-                .into_iter()
-                .find_map(|sub| {
-                    scopes
-                        .iter()
-                        .find_map(|s| s.get(sub))
-                        .and_then(|v| opt_f32(v, "rope_theta"))
-                })
-        })
-        .unwrap_or(1_000_000.0);
+    let rope_theta = first_in(&scopes, |s| s.rope_theta)
+        .or_else(|| first_in(&scopes, |s| s.rope_parameters.as_ref()?.rope_theta))
+        .or_else(|| first_in(&scopes, |s| s.rope_scaling.as_ref()?.rope_theta))
+        .map_or(1_000_000.0, |v| v as f32);
 
     let config = ModelConfig {
         family: ModelFamily::Qwen3Dense,
-        num_hidden_layers: opt_u32_any(&scopes, &["num_hidden_layers", "num_draft_layers"])
-            .unwrap_or(5),
+        num_hidden_layers: first_in(&scopes, |s| s.num_hidden_layers).unwrap_or(5),
         hidden_size,
         intermediate_size,
         num_attention_heads,
@@ -137,9 +130,8 @@ pub(crate) fn inspect_dflash2_dir(hf_dir: &Path) -> Result<HfDirManifest, HfErro
         head_dim,
         vocab_size,
         active_lm_head_vocab,
-        max_position_embeddings: opt_u32_any(&scopes, &["max_position_embeddings"])
-            .unwrap_or(40_960),
-        rms_norm_eps: opt_f32_any(&scopes, &["rms_norm_eps"]).unwrap_or(1e-6),
+        max_position_embeddings: first_in(&scopes, |s| s.max_position_embeddings).unwrap_or(40_960),
+        rms_norm_eps: first_in(&scopes, |s| s.rms_norm_eps).map_or(1e-6, |v| v as f32),
         rope_theta,
         has_qk_norm: true,
         num_aux_layers,
@@ -147,25 +139,23 @@ pub(crate) fn inspect_dflash2_dir(hf_dir: &Path) -> Result<HfDirManifest, HfErro
         ..ModelConfig::default()
     };
     let dflash2 = DFlash2Config {
-        block_size: opt_u32_any(&scopes, &["block_size"]).unwrap_or(16),
+        block_size: first_in(&scopes, |s| s.block_size).unwrap_or(16),
         conv_group_size: if has_gated_conv {
-            opt_u32_any(&scopes, &["conv_group_size"]).unwrap_or(16)
+            first_in(&scopes, |s| s.conv_group_size).unwrap_or(16)
         } else {
             0
         },
-        sliding_window: opt_u32_any(&scopes, &["sliding_window"]).unwrap_or(2048),
+        sliding_window: first_in(&scopes, |s| s.sliding_window).unwrap_or(2048),
         selector_rank,
         selector_top_k: if has_selector {
-            opt_u32_any(&scopes, &["selector_top_k"]).unwrap_or(16)
+            first_in(&scopes, |s| s.selector_top_k).unwrap_or(16)
         } else {
             0
         },
         has_selector,
-        mask_token_id: opt_u32_any(&scopes, &["mask_token_id"]).unwrap_or(151_669),
+        mask_token_id: first_in(&scopes, |s| s.mask_token_id).unwrap_or(151_669),
         has_gated_conv,
-        causal_block_mask: opt_bool(dcfg, "causal_block")
-            .or_else(|| opt_bool(&cfg_raw, "causal_block"))
-            .unwrap_or(false),
+        causal_block_mask: dcfg.causal_block.or(raw.causal_block).unwrap_or(false),
     };
     let layer_prefix = ["layers.", "model.layers.", "draft_model.layers."]
         .into_iter()
@@ -186,10 +176,10 @@ pub(crate) fn inspect_dflash2_dir(hf_dir: &Path) -> Result<HfDirManifest, HfErro
 }
 
 pub(crate) fn inspect_eagle3_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
-    let cfg_raw = read_config_json(hf_dir)?;
+    let raw = parse_raw_hf_config(&read_config_json(hf_dir)?)?;
     let loader = SafetensorsLoader::open(hf_dir)?;
-    let tcfg = cfg_raw.get("text_config").unwrap_or(&cfg_raw);
-    let scopes = [tcfg, &cfg_raw];
+    let tcfg = raw_text(&raw);
+    let scopes = [tcfg, &raw];
     let (
         hidden_size,
         intermediate_size,
@@ -198,7 +188,7 @@ pub(crate) fn inspect_eagle3_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError
         head_dim,
         vocab_size,
     ) = parse_draft_core_dims(&scopes, "EAGLE-3")?;
-    let draft_vocab = opt_u32_any(&scopes, &["draft_vocab_size"]).unwrap_or(vocab_size);
+    let draft_vocab = first_in(&scopes, |s| s.draft_vocab_size).unwrap_or(vocab_size);
     let has_qk_norm = loader
         .find_first(&[
             "midlayer.self_attn.q_norm.weight",
@@ -220,23 +210,18 @@ pub(crate) fn inspect_eagle3_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError
         .clamp(1, EAGLE3_MAX_AUX_LAYERS) as u32;
 
     let mut aux_layer_ids = [0u32; EAGLE3_MAX_AUX_LAYERS];
-    if let Some(Value::Array(arr)) = cfg_raw
-        .get("eagle_config")
-        .and_then(|e| e.get("aux_hidden_state_layers"))
-        .or_else(|| cfg_raw.get("aux_hidden_state_layers"))
+    if let Some(arr) = raw
+        .eagle_config
+        .as_ref()
+        .and_then(|e| e.aux_hidden_state_layers.as_deref())
+        .or(raw.aux_hidden_state_layers.as_deref())
     {
-        for (i, v) in arr.iter().take(EAGLE3_MAX_AUX_LAYERS).enumerate() {
-            if let Some(id) = v.as_u64() {
-                aux_layer_ids[i] = id as u32;
-            }
-        }
+        let n = arr.len().min(EAGLE3_MAX_AUX_LAYERS);
+        aux_layer_ids[..n].copy_from_slice(&arr[..n]);
     }
-    let norm_before_residual = opt_bool(&cfg_raw, "norm_before_residual")
-        .or_else(|| {
-            cfg_raw
-                .get("eagle_config")
-                .and_then(|e| opt_bool(e, "norm_before_residual"))
-        })
+    let norm_before_residual = raw
+        .norm_before_residual
+        .or_else(|| raw.eagle_config.as_ref()?.norm_before_residual)
         .unwrap_or(true);
     let config = ModelConfig {
         family: ModelFamily::Eagle3Draft,
@@ -248,9 +233,9 @@ pub(crate) fn inspect_eagle3_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError
         head_dim,
         vocab_size,
         active_lm_head_vocab: draft_vocab,
-        max_position_embeddings: opt_u32(tcfg, "max_position_embeddings").unwrap_or(40_960),
-        rms_norm_eps: opt_f32(tcfg, "rms_norm_eps").unwrap_or(1e-6),
-        rope_theta: opt_f32(tcfg, "rope_theta").unwrap_or(1_000_000.0),
+        max_position_embeddings: tcfg.max_position_embeddings.unwrap_or(40_960),
+        rms_norm_eps: tcfg.rms_norm_eps.map_or(1e-6, |v| v as f32),
+        rope_theta: tcfg.rope_theta.map_or(1_000_000.0, |v| v as f32),
         norm_before_residual,
         has_qk_norm,
         qkv_input_dim: 2 * hidden_size,
@@ -341,48 +326,29 @@ fn estimate_dflash2_vram(cfg: &ModelConfig, has_own_lm_head: bool) -> u64 {
     l * layer_w + (lm_vocab * h * 55) / 100 + 256 * 1024 * 1024
 }
 
-fn has_config_markers(cfg: &Value, keys: &[&str], substr: &str, check_model_type: bool) -> bool {
-    keys.iter().any(|k| cfg.get(*k).is_some())
+fn has_arch_substr(cfg: &RawHfConfig, substr: &str) -> bool {
+    cfg.architectures
+        .as_deref()
+        .is_some_and(|a| a.iter().any(|s| s.to_ascii_lowercase().contains(substr)))
+}
+
+pub(crate) fn has_dflash2_config_markers(cfg: &RawHfConfig) -> bool {
+    cfg.dflash_config.is_some()
+        || cfg.mask_token_id.is_some()
+        || cfg.block_size.is_some()
+        || cfg.transformer_layer_config.is_some()
+        || has_arch_substr(cfg, "dflash")
         || cfg
-            .get("architectures")
-            .and_then(Value::as_array)
-            .is_some_and(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .any(|s| s.to_ascii_lowercase().contains(substr))
-            })
-        || (check_model_type
-            && cfg
-                .get("model_type")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.to_ascii_lowercase().contains(substr)))
+            .model_type
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().contains("dflash"))
 }
 
-pub(crate) fn has_dflash2_config_markers(cfg: &Value) -> bool {
-    has_config_markers(
-        cfg,
-        &[
-            "dflash_config",
-            "mask_token_id",
-            "block_size",
-            "transformer_layer_config",
-        ],
-        "dflash",
-        true,
-    )
-}
-
-pub(crate) fn has_eagle3_config_markers(cfg: &Value) -> bool {
-    has_config_markers(
-        cfg,
-        &[
-            "eagle_config",
-            "draft_vocab_size",
-            "aux_hidden_state_layers",
-        ],
-        "eagle",
-        false,
-    )
+pub(crate) fn has_eagle3_config_markers(cfg: &RawHfConfig) -> bool {
+    cfg.eagle_config.is_some()
+        || cfg.draft_vocab_size.is_some()
+        || cfg.aux_hidden_state_layers.is_some()
+        || has_arch_substr(cfg, "eagle")
 }
 
 /// Parses a 1-layer Qwen4 Native MTP [`ModelConfig`] from `config.json`.
@@ -390,11 +356,18 @@ pub fn parse_qwen4_mtp_config(
     hf_cfg: &Value,
     active_lm_head_vocab: u32,
 ) -> Result<ModelConfig, HfError> {
-    let tcfg = hf_cfg.get("text_config").unwrap_or(hf_cfg);
-    let mtp_cfg = tcfg.get("mtp");
-    let head_dim = req_u32(tcfg, "head_dim")?;
-    let moe_intermediate_size = req_u32(tcfg, "moe_intermediate_size")?;
-    let num_experts = req_u32(tcfg, "num_experts")?;
+    parse_qwen4_mtp_config_raw(&parse_raw_hf_config(hf_cfg)?, active_lm_head_vocab)
+}
+
+fn parse_qwen4_mtp_config_raw(
+    raw: &RawHfConfig,
+    active_lm_head_vocab: u32,
+) -> Result<ModelConfig, HfError> {
+    let tcfg = raw_text(raw);
+    let mtp_cfg = tcfg.mtp.as_ref();
+    let head_dim = req_u32(tcfg.head_dim, "head_dim")?;
+    let moe_intermediate_size = req_u32(tcfg.moe_intermediate_size, "moe_intermediate_size")?;
+    let num_experts = req_u32(tcfg.num_experts, "num_experts")?;
 
     let cfg = ModelConfig {
         family: if num_experts > 0 {
@@ -403,41 +376,41 @@ pub fn parse_qwen4_mtp_config(
             ModelFamily::Qwen38Dense
         },
         num_hidden_layers: mtp_cfg
-            .and_then(|m| opt_u32(m, "num_hidden_layers"))
-            .or_else(|| opt_u32(tcfg, "mtp_num_hidden_layers"))
+            .and_then(|m| m.num_hidden_layers)
+            .or(tcfg.mtp_num_hidden_layers)
             .unwrap_or(1),
-        hidden_size: req_u32(tcfg, "hidden_size")?,
+        hidden_size: req_u32(tcfg.hidden_size, "hidden_size")?,
         intermediate_size: moe_intermediate_size,
-        num_attention_heads: req_u32(tcfg, "num_attention_heads")?,
-        num_key_value_heads: req_u32(tcfg, "num_key_value_heads")?,
+        num_attention_heads: req_u32(tcfg.num_attention_heads, "num_attention_heads")?,
+        num_key_value_heads: req_u32(tcfg.num_key_value_heads, "num_key_value_heads")?,
         head_dim,
-        vocab_size: req_u32(tcfg, "vocab_size")?,
+        vocab_size: req_u32(tcfg.vocab_size, "vocab_size")?,
         active_lm_head_vocab,
-        max_position_embeddings: opt_u32(tcfg, "max_position_embeddings").unwrap_or(1_048_576),
-        rms_norm_eps: opt_f32(tcfg, "rms_norm_eps").unwrap_or(1e-6),
-        rope_theta: parse_rope_theta(tcfg, mtp_cfg, 10_000_000.0),
+        max_position_embeddings: tcfg.max_position_embeddings.unwrap_or(1_048_576),
+        rms_norm_eps: tcfg.rms_norm_eps.map_or(1e-6, |v| v as f32),
+        rope_theta: raw_rope_theta(tcfg, mtp_cfg.and_then(|m| m.rope_theta), 10_000_000.0),
         tie_word_embeddings: false,
         has_qk_norm: true,
         num_experts,
-        num_experts_per_tok: req_u32(tcfg, "num_experts_per_tok")?,
+        num_experts_per_tok: req_u32(tcfg.num_experts_per_tok, "num_experts_per_tok")?,
         moe_intermediate_size,
-        norm_topk_prob: opt_bool(tcfg, "norm_topk_prob").unwrap_or(true),
+        norm_topk_prob: tcfg.norm_topk_prob.unwrap_or(true),
         decoder_sparse_step: 1,
         num_shared_experts: 1,
         full_attn_stride: 1,
-        gdn_num_k_heads: opt_u32(tcfg, "linear_num_key_heads").unwrap_or(16),
-        gdn_num_v_heads: opt_u32(tcfg, "linear_num_value_heads").unwrap_or(32),
-        gdn_head_dim: opt_u32(tcfg, "linear_value_head_dim").unwrap_or(128),
-        gdn_conv_k: opt_u32(tcfg, "linear_conv_kernel_dim").unwrap_or(4),
-        partial_rotary_dim: parse_partial_rotary_dim(tcfg, head_dim),
+        gdn_num_k_heads: tcfg.linear_num_key_heads.unwrap_or(16),
+        gdn_num_v_heads: tcfg.linear_num_value_heads.unwrap_or(32),
+        gdn_head_dim: tcfg.linear_value_head_dim.unwrap_or(128),
+        gdn_conv_k: tcfg.linear_conv_kernel_dim.unwrap_or(4),
+        partial_rotary_dim: raw_partial_rotary_dim(tcfg, head_dim),
         attn_gate_type: AttnGateType::Sigmoid,
-        qsa_indexer_heads: opt_u32(tcfg, "indexer_n_heads").unwrap_or(4),
-        qsa_indexer_head_dim: opt_u32(tcfg, "indexer_head_dim").unwrap_or(128),
-        qsa_compress: opt_u32(tcfg, "indexer_compress_ratio").unwrap_or(4),
-        qsa_budget: opt_u32(tcfg, "indexer_budget").unwrap_or(2048),
-        hc_count: opt_u32(tcfg, "hc_count").unwrap_or(4),
-        hc_lowrank: opt_u32(tcfg, "hc_lowrank").unwrap_or(256),
-        shared_inter: opt_u32(tcfg, "shared_expert_intermediate_size").unwrap_or(512),
+        qsa_indexer_heads: tcfg.indexer_n_heads.unwrap_or(4),
+        qsa_indexer_head_dim: tcfg.indexer_head_dim.unwrap_or(128),
+        qsa_compress: tcfg.indexer_compress_ratio.unwrap_or(4),
+        qsa_budget: tcfg.indexer_budget.unwrap_or(2048),
+        hc_count: tcfg.hc_count.unwrap_or(4),
+        hc_lowrank: tcfg.hc_lowrank.unwrap_or(256),
+        shared_inter: tcfg.shared_expert_intermediate_size.unwrap_or(512),
         ..ModelConfig::default()
     };
     cfg.validate()?;
@@ -468,8 +441,8 @@ pub fn load_qwen4_mtp_manifest_and_vocab(
     } else {
         target_dir
     };
-    let hf_cfg = read_config_json(cfg_dir)?;
-    let fp8_block = parse_fp8_block_size(&hf_cfg);
+    let raw = parse_raw_hf_config(&read_config_json(cfg_dir)?)?;
+    let fp8_block = raw_fp8_block_size(&raw);
     let pruned_vocab = default_pruned_vocab.min(full_vocab) & !63;
     let vocab_map = if pruned_vocab < full_vocab {
         load_pruned_vocab_from_dirs(
@@ -489,7 +462,7 @@ pub fn load_qwen4_mtp_manifest_and_vocab(
         vocab_map.len()
     };
     Ok(Qwen4MtpManifest {
-        config: parse_qwen4_mtp_config(&hf_cfg, active_vocab as u32)?,
+        config: parse_qwen4_mtp_config_raw(&raw, active_vocab as u32)?,
         fp8_block,
         vocab_map,
     })
