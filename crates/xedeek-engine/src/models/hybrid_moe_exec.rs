@@ -40,6 +40,7 @@ use crate::flash_next::verify::verify_ws::{
 use crate::linear_dispatch::{
     dispatch_moe_dn_grouped, dispatch_moe_dn_m1, dispatch_moe_gu_grouped, dispatch_moe_gu_m1,
 };
+use crate::policy::eplb::EplbRounds;
 use crate::policy::hot_order::save_persisted_hot_order;
 use crate::policy::{ExpertResidencyTracker, SwapDecision};
 use crate::EngineError;
@@ -252,6 +253,7 @@ pub(crate) struct HybridMoeExec {
     residency: ExpertResidencyTracker,
     expert_store: OwnedExpertStore,
     cpu_engine: CpuMoeEngine,
+    eplb_rounds: EplbRounds,
     planned_swaps: Vec<SwapDecision>,
     pending_promo: Option<SwapDecision>,
     d_slot_table: DeviceBuffer,
@@ -322,6 +324,7 @@ impl HybridMoeExec {
             residency,
             expert_store,
             cpu_engine: CpuMoeEngine::new(cpu_threads),
+            eplb_rounds: EplbRounds::new(),
             planned_swaps: Vec::new(),
             pending_promo: None,
             d_slot_table,
@@ -597,7 +600,13 @@ impl HybridMoeExec {
         }
 
         if allow_eplb && !defer_residency && self.cfg.enable_eplb && self.cfg.hot_cap > 0 {
-            self.schedule_layer_promotions(moe_idx, hot, weight_arena, runtime, true)?;
+            self.residency
+                .plan_rebalance(moe_idx as u32, &mut self.planned_swaps)?;
+            // The first completion also proves the compute dependency for every
+            // subsequent slot of this layer because they share one BCS stage.
+            for i in 0..self.planned_swaps.len() {
+                self.submit_promotion(self.planned_swaps[i], hot, weight_arena, runtime, i == 0)?;
+            }
         }
         Ok(())
     }
@@ -852,8 +861,14 @@ impl HybridMoeExec {
                 self.residency
                     .record_decode_round(l as u32, &rr, n_valid, top_k)?;
             }
-            if self.cfg.enable_eplb && self.cfg.hot_cap > 0 {
-                self.schedule_layer_promotions(l, hot_for_layer(l), weight_arena, runtime, false)?;
+        }
+        if self.cfg.enable_eplb && self.cfg.hot_cap > 0 {
+            self.eplb_rounds
+                .plan(&mut self.residency, &mut self.planned_swaps)?;
+            for i in 0..self.planned_swaps.len() {
+                let dec = self.planned_swaps[i];
+                let hot = hot_for_layer(dec.layer_idx as usize);
+                self.submit_promotion(dec, hot, weight_arena, runtime, false)?;
             }
         }
         Ok(())
@@ -953,30 +968,6 @@ impl HybridMoeExec {
             wts,
             keff,
         )
-    }
-
-    fn schedule_layer_promotions(
-        &mut self,
-        moe_idx: usize,
-        hot: HotExpertSlices,
-        weight_arena: &mut DeviceArena,
-        runtime: &mut L0Runtime,
-        wait_hot_moe: bool,
-    ) -> Result<(), EngineError> {
-        self.residency
-            .plan_rebalance(moe_idx as u32, &mut self.planned_swaps)?;
-        // Each swap reuses the same BCS stage. The first completion also proves
-        // the compute dependency for every subsequent slot of this layer.
-        for i in 0..self.planned_swaps.len() {
-            self.submit_promotion(
-                self.planned_swaps[i],
-                hot,
-                weight_arena,
-                runtime,
-                wait_hot_moe && i == 0,
-            )?;
-        }
-        Ok(())
     }
 
     fn submit_promotion(
