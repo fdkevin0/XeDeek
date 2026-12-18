@@ -325,6 +325,11 @@ impl StubControl {
         Self::with(None, None)
     }
 
+    pub fn exits_on_shutdown() -> (Arc<Self>, oneshot::Receiver<RunnerExit>) {
+        let (tx, rx) = oneshot::channel();
+        (Self::with(None, Some(tx)), rx)
+    }
+
     pub fn with(
         gate: Option<Arc<Notify>>,
         exit_tx: Option<oneshot::Sender<RunnerExit>>,
@@ -356,7 +361,12 @@ impl RunnerControl for StubControl {
         if let Some(g) = &self.gate {
             g.notified().await;
         }
-        let _ = self.exit_tx.lock().unwrap().take();
+        let _ = self.exit_tx.lock().unwrap().take().map(|tx| {
+            tx.send(RunnerExit {
+                exit_code: Some(0),
+                message: "runner exited".into(),
+            })
+        });
         Ok(())
     }
 }

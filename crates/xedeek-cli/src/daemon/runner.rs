@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use xedeek_core::{DaemonConfig, ModelSpec, XdgPaths};
 use xedeek_server::{
@@ -82,8 +82,9 @@ impl ProcessRunnerBackend {
 
 struct ProcessRunnerControl {
     uds: Arc<UdsRunnerClient>,
-    kill_tx: Mutex<Option<oneshot::Sender<()>>>,
-    _stdin_guard: Mutex<Option<ChildStdin>>,
+    force_stop: CancellationToken,
+    // Keep stdin open through graceful teardown so the orphan watchdog stays disarmed.
+    _stdin_guard: Option<ChildStdin>,
 }
 
 #[async_trait]
@@ -93,15 +94,12 @@ impl RunnerControl for ProcessRunnerControl {
     }
 
     async fn shutdown(&self, force: bool) -> std::result::Result<(), InferenceError> {
-        let uds_res = self.uds.shutdown(force).await;
-        // Drop the stdin pipe so the runner's orphan guard also triggers cleanly.
-        let _ = self._stdin_guard.lock().await.take();
-        if force || uds_res.is_err() {
-            if let Some(tx) = self.kill_tx.lock().await.take() {
-                let _ = tx.send(());
-            }
+        if force {
+            // Escalation must also work when the runner has stopped servicing RPCs.
+            self.force_stop.cancel();
+            return Ok(());
         }
-        Ok(())
+        self.uds.shutdown(false).await
     }
 }
 
@@ -131,6 +129,14 @@ impl RunnerBackend for ProcessRunnerBackend {
 
         let socket_path = self.xdg.runner_socket_path(req.generation);
         let spec_for_tok = effective_spec.clone();
+        let mock_engine = self.mock_engine;
+        let tokenizer = tokio::task::spawn_blocking(move || {
+            load_tokenizer_for_spec(&spec_for_tok, mock_engine)
+        })
+        .await
+        .map_err(|e| InferenceError::Execution(format!("tokenizer load task panicked: {e}")))?
+        .map_err(|e| InferenceError::Execution(format!("tokenizer load failed: {e}")))?;
+
         let payload = RunnerLaunchPayload {
             spec: effective_spec,
             daemon_cfg: req.daemon_cfg.clone(),
@@ -241,49 +247,36 @@ impl RunnerBackend for ProcessRunnerBackend {
         };
 
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let mock_engine = self.mock_engine;
-        let tokenizer = tokio::task::spawn_blocking(move || {
-            load_tokenizer_for_spec(&spec_for_tok, mock_engine)
-        })
-        .await
-        .map_err(|e| InferenceError::Execution(format!("tokenizer load task panicked: {e}")))?
-        .map_err(|e| InferenceError::Execution(format!("tokenizer load failed: {e}")))?;
-
         let (exit_tx, exit_rx) = oneshot::channel::<RunnerExit>();
-        let (kill_tx, mut kill_rx) = oneshot::channel::<()>();
-        let sock_cleanup = socket_path.clone();
+        let force_stop = CancellationToken::new();
+        let kill = force_stop.clone();
 
         tokio::spawn(async move {
-            let exit = tokio::select! {
-                status_res = child.wait() => {
-                    match status_res {
-                        Ok(status) => RunnerExit {
-                            exit_code: status.code(),
-                            message: format!("runner exited ({status})"),
-                        },
-                        Err(err) => RunnerExit {
-                            exit_code: None,
-                            message: format!("runner wait error: {err}"),
-                        },
+            let status = tokio::select! {
+                result = child.wait() => result,
+                () = kill.cancelled() => {
+                    if let Err(err) = child.start_kill() {
+                        tracing::warn!(error = %err, "failed to signal runner");
                     }
-                }
-                _ = &mut kill_rx => {
-                    let _ = child.kill().await;
-                    let status = child.wait().await.ok();
-                    RunnerExit {
-                        exit_code: status.and_then(|s| s.code()),
-                        message: "runner terminated by supervisor".into(),
-                    }
+                    child.wait().await
                 }
             };
-            let _ = fs::remove_file(&sock_cleanup);
-            let _ = exit_tx.send(exit);
+            match status {
+                Ok(status) => {
+                    let _ = fs::remove_file(&socket_path);
+                    let _ = exit_tx.send(RunnerExit {
+                        exit_code: status.code(),
+                        message: format!("runner exited ({status})"),
+                    });
+                }
+                Err(err) => tracing::error!(error = %err, "runner exit could not be confirmed"),
+            }
         });
 
         let control = Arc::new(ProcessRunnerControl {
             uds: Arc::clone(&uds_client),
-            kill_tx: Mutex::new(Some(kill_tx)),
-            _stdin_guard: Mutex::new(child_stdin),
+            force_stop,
+            _stdin_guard: child_stdin,
         });
 
         Ok(SpawnedRunner {

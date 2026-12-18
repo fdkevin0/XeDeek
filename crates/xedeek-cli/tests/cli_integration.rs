@@ -338,6 +338,7 @@ async fn supervisor_and_real_runner_subprocess_lifecycle_hot_switch_and_crash_re
     .await;
 
     let pid_a = load_ready_pid(&client, "model-a").await;
+    assert!(xdg.runner_socket_path(1).exists());
     assert_ready_http(handle.addr, StatusCode::OK, "model", "model-a").await;
 
     let ip = handle.addr.ip().to_string();
@@ -348,6 +349,8 @@ async fn supervisor_and_real_runner_subprocess_lifecycle_hot_switch_and_crash_re
 
     let pid_b = load_ready_pid(&client, "model-b").await;
     assert_ne!(pid_a, pid_b);
+    assert!(!xdg.runner_socket_path(1).exists());
+    assert!(xdg.runner_socket_path(2).exists());
     assert_ready_http(handle.addr, StatusCode::OK, "model", "model-b").await;
 
     let unload = client
@@ -358,6 +361,7 @@ async fn supervisor_and_real_runner_subprocess_lifecycle_hot_switch_and_crash_re
         .await
         .unwrap();
     assert_eq!(unload.lifecycle.state, DaemonStateKind::Unloaded);
+    assert!(!xdg.runner_socket_path(2).exists());
     assert_ready_http(
         handle.addr,
         StatusCode::SERVICE_UNAVAILABLE,
@@ -385,6 +389,16 @@ async fn supervisor_and_real_runner_subprocess_lifecycle_hot_switch_and_crash_re
 
     load_ready_pid(&client, "model-b").await;
     assert_ready_http(handle.addr, StatusCode::OK, "model", "model-b").await;
+
+    let forced = client
+        .unload(&UnloadRequest {
+            force: true,
+            drain_timeout_secs: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(forced.lifecycle.state, DaemonStateKind::Unloaded);
+    assert!(!xdg.runner_socket_path(4).exists());
 
     handle.shutdown();
     handle.wait().await.unwrap();
@@ -515,6 +529,25 @@ async fn unified_cli_use_save_status_and_chat_end_to_end_with_mock_engine() {
 
     handle.shutdown();
     handle.wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn malformed_tokenizer_leaves_no_runner_socket() {
+    let tmp = tempdir().unwrap();
+    let xdg = isolated_xdg(tmp.path());
+    fs::write(tmp.path().join("tokenizer.json"), "{").unwrap();
+    let backend = ProcessRunnerBackend::new(env!("CARGO_BIN_EXE_xedeek"), xdg.clone(), true);
+    let (tx, _rx) = mpsc::channel(8);
+    let req = RunnerSpawnRequest {
+        model_id: "invalid-tokenizer".into(),
+        spec: ModelSpec::new(tmp.path()),
+        daemon_cfg: DaemonConfig::default(),
+        generation: 1,
+        cancel: CancellationToken::new(),
+    };
+    let err = backend.spawn_runner(req, tx).await.unwrap_err();
+    assert!(err.to_string().contains("tokenizer load failed"));
+    assert!(!xdg.runner_socket_path(1).exists());
 }
 
 #[tokio::test]
