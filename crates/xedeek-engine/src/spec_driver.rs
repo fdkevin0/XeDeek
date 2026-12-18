@@ -13,8 +13,24 @@ use crate::policy::{
     AdaptiveKController, ChainLookupIndex, DraftStepSampler, PromptLookupIndex,
     CHAIN_DEFAULT_MIN_MATCH_LEN,
 };
-use xedeek_runtime::api::GenerateRequest;
+use crate::EngineError;
+use xedeek_runtime::api::{GenerateRequest, StopTokens};
 use xedeek_runtime::sampler::{DraftDist, SamplingParams, TokenSampler};
+
+/// State at a committed speculative boundary. The sampler owns the RNG cursor, which
+/// cannot be reconstructed from token counts after draft and rejection sampling.
+pub(crate) struct SpecContinuation {
+    pub(crate) cur_tok: i32,
+    pub(crate) cur_pos: usize,
+    pub(crate) generated: Vec<i32>,
+    pub(crate) recent: Vec<i32>,
+    pub(crate) sampler: Option<TokenSampler>,
+    pub(crate) t_dec: Instant,
+    pub(crate) stats: SpeculativeStats,
+    pub(crate) cache_tier: i32,
+    pub(crate) cached_tokens: usize,
+    pub(crate) restore_ms: f64,
+}
 
 struct SamplerBridge<'a>(&'a mut TokenSampler);
 impl DraftStepSampler for SamplerBridge<'_> {
@@ -67,11 +83,6 @@ pub(crate) fn ms_since(t0: Instant) -> f64 {
 }
 
 #[inline]
-pub(crate) const fn is_eos_tok(eos_id: i32, tok: i32) -> bool {
-    eos_id >= 0 && tok == eos_id
-}
-
-#[inline]
 pub(crate) const fn prefill_tail_len(suffix_len: usize) -> usize {
     if suffix_len > 128 {
         64
@@ -98,6 +109,16 @@ pub(crate) fn sample_or_argmax(
         (Some(smp), Some(mut l)) => smp.sample(&mut l, recent),
         _ => argmax,
     }
+}
+
+/// A target-only step must keep sampling with the same history even when the draft no longer fits.
+pub(crate) fn decode_target_only(
+    sampler: Option<&mut TokenSampler>,
+    recent: &[i32],
+    decode: impl FnOnce(bool) -> Result<(i32, Option<Vec<f32>>), EngineError>,
+) -> Result<i32, EngineError> {
+    let (argmax, logits) = decode(sampler.is_some())?;
+    Ok(sample_or_argmax(sampler, argmax, logits, recent))
 }
 
 /// Prompt-lookup and optional chain-lookup indexes of one request, borrowed from the runner's state.
@@ -323,7 +344,7 @@ pub(crate) fn record_draft_round_stats(
 }
 
 /// Emits greedy-verified argmax tokens `verify_argmax[..=accepted]` into `generated` and `idx`,
-/// advancing `cur_pos` and stopping at `eos_id`, `max_new_tokens`, or `max_ctx`.
+/// advancing `cur_pos` and stopping at any terminal token, `max_new_tokens`, or `max_ctx`.
 #[allow(
     clippy::too_many_arguments,
     reason = "mirrors greedy verify_round state transitions"
@@ -336,23 +357,24 @@ pub(crate) fn emit_greedy_verified(
     cur_pos: &mut usize,
     max_new_tokens: usize,
     max_ctx: usize,
-    eos_id: i32,
+    stops: StopTokens<'_>,
     mut cur_tok: i32,
 ) -> Verified {
+    let start = generated.len();
     let mut hit_eos = false;
     for &tok in &verify_argmax[..=accepted] {
         generated.push(tok);
         idx.push(tok);
         cur_tok = tok;
         *cur_pos += 1;
-        if is_eos_tok(eos_id, tok) || generated.len() >= max_new_tokens || *cur_pos >= max_ctx {
-            hit_eos = is_eos_tok(eos_id, tok);
+        hit_eos = stops.contains(tok);
+        if hit_eos || generated.len() >= max_new_tokens || *cur_pos >= max_ctx {
             break;
         }
     }
     Verified {
-        accepted,
-        all_accepted: accepted + 1 == verify_argmax.len(),
+        accepted: accepted.min(generated.len() - start),
+        all_accepted: generated.len() - start == verify_argmax.len(),
         hit_eos,
         cur_tok,
     }
@@ -375,7 +397,7 @@ pub(crate) fn verify_round(
     recent: &mut Vec<i32>,
     generated: &mut Vec<i32>,
     max_new_tokens: usize,
-    eos_id: i32,
+    stops: StopTokens<'_>,
     mut cur_tok: i32,
 ) -> Verified {
     let track_recent = sampler.is_some();
@@ -396,14 +418,11 @@ pub(crate) fn verify_round(
             None => (vids[r] == draft_tok, vids[r]),
         };
         idx.emit(generated, recent, track_recent, tok);
-        if acc {
-            accepted += 1;
-            if is_eos_tok(eos_id, tok) || generated.len() >= max_new_tokens {
-                (all_accepted, hit_eos) = (false, is_eos_tok(eos_id, tok));
-                break;
-            }
-        } else {
-            (cur_tok, all_accepted, hit_eos) = (tok, false, is_eos_tok(eos_id, tok));
+        cur_tok = tok;
+        accepted += usize::from(acc);
+        hit_eos = stops.contains(tok);
+        if !acc || hit_eos || generated.len() >= max_new_tokens {
+            all_accepted = false;
             break;
         }
     }
@@ -417,7 +436,7 @@ pub(crate) fn verify_round(
             )
         });
         idx.emit(generated, recent, track_recent, cur_tok);
-        hit_eos |= is_eos_tok(eos_id, cur_tok);
+        hit_eos = stops.contains(cur_tok);
     }
     Verified {
         accepted,
@@ -515,7 +534,7 @@ mod tests {
             &mut cur_pos,
             10,
             64,
-            99,
+            99.into(),
             5,
         );
         assert_eq!(v.accepted, 2);
@@ -532,6 +551,106 @@ mod tests {
         assert_eq!(stats.lookup_accepted, 3);
         assert_eq!(stats.total_draft_proposed, 9);
         assert_eq!(stats.total_draft_accepted, 5);
+    }
+
+    #[test]
+    fn target_only_step_requests_logits_for_penalties_and_preserves_greedy_fast_path() {
+        let mut sampler = TokenSampler::new(SamplingParams {
+            repetition_penalty: 2.0,
+            seed: 42,
+            ..SamplingParams::greedy()
+        });
+        let penalized = decode_target_only(Some(&mut sampler), &[0], |want_logits| {
+            assert!(want_logits);
+            Ok((0, Some(vec![3.0, 2.0])))
+        })
+        .unwrap();
+        assert_eq!(penalized, 1);
+
+        let greedy = decode_target_only(None, &[0], |want_logits| {
+            assert!(!want_logits);
+            Ok((0, None))
+        })
+        .unwrap();
+        assert_eq!(greedy, 0);
+    }
+
+    #[test]
+    fn secondary_stop_cuts_a_verified_burst_before_the_bonus_and_kv_commit() {
+        let mut lookup = PromptLookupIndex::new();
+        let mut idx = SpecIndexes::prompt_lookup_only(&mut lookup, false);
+        let mut generated = vec![5];
+        let stops = StopTokens::new(99, &[20]);
+        let mut ids = [0; LM_VERIFY_TOPK * 4];
+        ids[0] = 10;
+        ids[LM_VERIFY_TOPK] = 20;
+        ids[LM_VERIFY_TOPK * 2] = 30;
+        ids[LM_VERIFY_TOPK * 3] = 40;
+        let v = verify_round(
+            &mut idx,
+            3,
+            &[5, 10, 20, 30, 0, 0, 0, 0],
+            &[],
+            &ids,
+            &[DraftDist::default(); 8],
+            None,
+            &mut Vec::new(),
+            &mut generated,
+            8,
+            stops,
+            5,
+        );
+        assert_eq!(generated, [5, 10, 20]);
+        assert_eq!(
+            (v.cur_tok, v.accepted, v.all_accepted, v.hit_eos),
+            (20, 2, false, true)
+        );
+
+        let mut dspark = vec![5];
+        let mut pos = 4;
+        let v = emit_greedy_verified(
+            &mut idx,
+            &[10, 20, 30, 40],
+            3,
+            &mut dspark,
+            &mut pos,
+            8,
+            64,
+            stops,
+            5,
+        );
+        assert_eq!(dspark, [5, 10, 20]);
+        assert_eq!((pos, v.accepted, v.hit_eos), (6, 2, true));
+    }
+
+    #[test]
+    fn secondary_stop_applies_to_corrections_and_bonus_tokens_without_primary_eos() {
+        let mut lookup = PromptLookupIndex::new();
+        let mut idx = SpecIndexes::prompt_lookup_only(&mut lookup, false);
+        let mut ids = [0; LM_VERIFY_TOPK * 2];
+        ids[0] = 7;
+        ids[LM_VERIFY_TOPK] = 8;
+        let mut round = |draft, stop| {
+            let mut generated = vec![5];
+            let result = verify_round(
+                &mut idx,
+                1,
+                &[5, draft, 0, 0, 0, 0, 0, 0],
+                &[],
+                &ids,
+                &[DraftDist::default(); 8],
+                None,
+                &mut Vec::new(),
+                &mut generated,
+                8,
+                StopTokens::new(-1, &[stop]),
+                5,
+            );
+            (generated, result.accepted, result.hit_eos)
+        };
+        assert_eq!(round(9, 7), (vec![5, 7], 0, true));
+        assert_eq!(round(7, 8), (vec![5, 7, 8], 1, true));
+        assert_eq!(round(7, 9), (vec![5, 7, 8], 1, false));
     }
 
     #[test]

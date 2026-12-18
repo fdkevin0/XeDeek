@@ -21,7 +21,7 @@ use crate::lifecycle::DaemonState;
 use crate::openai::{
     openai_error_response, unix_epoch_ms, ValidatedChatRequest, ValidatedCompletionRequest,
 };
-use crate::session::{reject_bad_request, ModelSession, PrepareInput};
+use crate::session::{reject_bad_request, reject_unavailable, ModelSession, PrepareInput};
 use crate::sse::{finish_non_streaming, spawn_sse_response};
 
 static COMPLETION_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -295,10 +295,14 @@ async fn dispatch_inference(
     let client_ip = connect_info.map_or_else(String::new, |Extension(ConnectInfo(addr))| {
         addr.ip().to_string()
     });
-    let (req, gen_req) = match session
-        .prepare_request(&services, input, cmpl_id, client_ip, t_arrival)
-        .await
-    {
+    let prepared = tokio::select! {
+        biased;
+        () = session.cancelled() => return reject_unavailable(
+            &services.metrics, "Server shutting down", "server_shutting_down",
+        ),
+        result = session.prepare_request(&services, input, cmpl_id, client_ip, t_arrival) => result,
+    };
+    let (req, gen_req) = match prepared {
         Ok(pair) => pair,
         Err(resp) => return *resp,
     };

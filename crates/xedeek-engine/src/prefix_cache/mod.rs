@@ -57,7 +57,7 @@ pub struct PrefixCacheManager {
     nvme: NvmeStateCache,
     stage: Option<PinnedHostBuffer>,
     l1_resident_tokens: Vec<i32>,
-    l1_last_first_tok: Option<i32>,
+    l1_next_argmax: Option<i32>,
     l1_dflash2_synced: bool,
     recent_prompts: VecDeque<Vec<i32>>,
     l1_hits: u64,
@@ -70,12 +70,17 @@ impl PrefixCacheManager {
         q3a_path: impl AsRef<Path>,
         model: &mut LoadedModel,
         opts: &FlashNextLoadOptions,
+        draft: Option<&DFlash2Runner>,
     ) -> Result<Self, EngineError> {
         let nvme = NvmeStateCache::open(
             opts.kv_cache_dir.as_deref(),
             opts.kv_cache_disk_gb,
             opts.kv_cache_ttl_hours,
-            compute_model_fingerprint(q3a_path.as_ref(), model),
+            compute_model_fingerprint(
+                q3a_path.as_ref(),
+                model,
+                draft.map(|d| d.config().aux_layers()),
+            ),
         )?;
         let mut stage = None;
         if nvme.enabled() {
@@ -93,7 +98,7 @@ impl PrefixCacheManager {
             nvme,
             stage,
             l1_resident_tokens: Vec::new(),
-            l1_last_first_tok: None,
+            l1_next_argmax: None,
             l1_dflash2_synced: false,
             recent_prompts: VecDeque::with_capacity(MAX_RECENT_PROMPTS),
             l1_hits: 0,
@@ -105,12 +110,6 @@ impl PrefixCacheManager {
     #[must_use]
     pub fn effective_allow_nvme(&self, plan: &PromptCachePlan) -> bool {
         self.nvme.enabled() && (plan.allow_nvme_spill || *plan == PromptCachePlan::default())
-    }
-
-    /// Returns whether live DFlash2 context matches the resident L1 prefix tokens.
-    #[must_use]
-    pub const fn l1_dflash2_synced(&self) -> bool {
-        self.l1_dflash2_synced
     }
 
     pub(crate) fn capture_tail_aux(
@@ -136,7 +135,7 @@ impl PrefixCacheManager {
     /// Invalidates L1 resident sequence tracking (called whenever `reset_states` runs directly).
     pub fn invalidate_l1(&mut self) {
         self.l1_resident_tokens.clear();
-        self.l1_last_first_tok = None;
+        self.l1_next_argmax = None;
         self.l1_dflash2_synced = false;
     }
 
@@ -164,12 +163,14 @@ impl PrefixCacheManager {
         s
     }
 
-    /// Records the live GPU/host resident sequence after a completed request.
+    /// The last emitted token has not entered KV yet. Only the unmodified target
+    /// argmax can answer a later exact greedy hit, even if sampling chose another token.
     pub fn record_l1_resident(
         &mut self,
         prompt_ids: &[i32],
         generated: &[i32],
-        dflash2_synced: bool,
+        next_argmax: Option<i32>,
+        draft_ctx_len: Option<usize>,
     ) {
         self.l1_resident_tokens.clear();
         self.l1_resident_tokens.extend_from_slice(prompt_ids);
@@ -177,8 +178,8 @@ impl PrefixCacheManager {
             self.l1_resident_tokens
                 .extend_from_slice(&generated[..generated.len() - 1]);
         }
-        self.l1_last_first_tok = generated.last().copied();
-        self.l1_dflash2_synced = dflash2_synced;
+        self.l1_next_argmax = next_argmax;
+        self.l1_dflash2_synced = draft_ctx_len == Some(self.l1_resident_tokens.len());
     }
 
     /// Records `prompt_ids` in the recent-prompt window for LCP checkpoint prediction.
@@ -250,12 +251,15 @@ impl PrefixCacheManager {
         allow_l1: bool,
     ) -> Result<CacheLookupOutcome, EngineError> {
         let is_dflash2 = dflash2_ctx.is_some();
-        let l1_len = if allow_l1 && slot == 0 {
-            self.match_l1_len(prompt_ids, need_logits, is_dflash2)
-        } else {
-            self.invalidate_l1();
-            0
-        };
+        let draft_synced = self.l1_dflash2_synced;
+        let l1 = self.take_l1_match(prompt_ids, need_logits, is_dflash2, allow_l1 && slot == 0);
+        let l1_len = l1.cached_tokens;
+        if let Some((df2, _)) = dflash2_ctx
+            .as_mut()
+            .filter(|_| !draft_synced || l1_len == 0)
+        {
+            df2.reset_context();
+        }
 
         if prompt_ids.len() > l1_len && prompt_ids.len() >= MIN_EXACT_PREFIX_LEN {
             let nvme_meta = self.nvme.store().and_then(|n| {
@@ -275,9 +279,14 @@ impl PrefixCacheManager {
                     .store()
                     .and_then(|n| load_nvme_snapshot(n, model, &meta))
                 {
-                    let df2_pass = dflash2_ctx.as_mut().map(|(d, v)| (&mut **d, &mut **v));
-                    let out = self
-                        .restore_snap_into_outcome(model, slot, prompt_ids, &snap, df2_pass, t0)?;
+                    let out = self.restore_snap_into_outcome(
+                        model,
+                        slot,
+                        prompt_ids,
+                        &snap,
+                        dflash2_ctx,
+                        t0,
+                    )?;
                     self.l2_hits += 1;
                     return Ok(out);
                 }
@@ -287,17 +296,9 @@ impl PrefixCacheManager {
         if l1_len > 0 {
             self.l1_hits += 1;
             model.residency.reset_prefill_window(l1_len as u32);
-            return Ok(CacheLookupOutcome {
-                cache_tier: 1,
-                cached_tokens: l1_len,
-                restore_ms: 0.0,
-                exact_next_token: (l1_len == prompt_ids.len())
-                    .then_some(self.l1_last_first_tok)
-                    .flatten(),
-            });
+            return Ok(l1);
         }
 
-        self.invalidate_l1();
         if allow_l1 && slot == 0 && model.max_batch_size <= 1 {
             reset_states(model)?;
         } else {
@@ -374,21 +375,109 @@ impl PrefixCacheManager {
         self.stage_checkpoint_slot(model, 0, tokens, next_token, aux_tail, allow_nvme)
     }
 
-    fn match_l1_len(&self, prompt_ids: &[i32], need_logits: bool, is_dflash2: bool) -> usize {
+    /// Taking slot zero for a request consumes the previous mapping before any
+    /// fallible restore or prefill can overwrite it. Only completion publishes a new one.
+    fn take_l1_match(
+        &mut self,
+        prompt_ids: &[i32],
+        need_logits: bool,
+        is_dflash2: bool,
+        allow_l1: bool,
+    ) -> CacheLookupOutcome {
         let len = self.l1_resident_tokens.len();
-        if len < MIN_EXACT_PREFIX_LEN
-            || len > prompt_ids.len()
-            || !prompt_ids.starts_with(&self.l1_resident_tokens)
-        {
-            return 0;
+        let exact = len == prompt_ids.len();
+        let exact_next_token = self
+            .l1_next_argmax
+            .filter(|_| exact && !need_logits && (!is_dflash2 || self.l1_dflash2_synced));
+        let matches = allow_l1
+            && len >= MIN_EXACT_PREFIX_LEN
+            && (!exact || exact_next_token.is_some())
+            && prompt_ids.starts_with(&self.l1_resident_tokens);
+        self.invalidate_l1();
+        if !matches {
+            return CacheLookupOutcome::default();
         }
-        if len == prompt_ids.len()
-            && (need_logits
-                || self.l1_last_first_tok.is_none()
-                || (is_dflash2 && !self.l1_dflash2_synced))
-        {
-            return 0;
+        CacheLookupOutcome {
+            cache_tier: 1,
+            cached_tokens: len,
+            restore_ms: 0.0,
+            exact_next_token,
         }
-        len
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROMPT: [i32; MIN_EXACT_PREFIX_LEN] = [11; MIN_EXACT_PREFIX_LEN];
+
+    fn memory_only_cache() -> PrefixCacheManager {
+        PrefixCacheManager {
+            nvme: NvmeStateCache::open(None, 0.0, 0.0, String::new()).unwrap(),
+            stage: None,
+            l1_resident_tokens: Vec::new(),
+            l1_next_argmax: None,
+            l1_dflash2_synced: false,
+            recent_prompts: VecDeque::new(),
+            l1_hits: 0,
+            l2_hits: 0,
+        }
+    }
+
+    #[test]
+    fn exact_hit_after_sampling_uses_the_target_argmax_and_consumes_the_mapping() {
+        let mut cache = memory_only_cache();
+        cache.record_l1_resident(&PROMPT, &[7], Some(42), None);
+        let hit = cache.take_l1_match(&PROMPT, false, false, true);
+        assert_eq!(hit.exact_next_token, Some(42));
+        // A failed restore or decode never publishes a replacement mapping.
+        assert_eq!(
+            cache
+                .take_l1_match(&PROMPT, false, false, true)
+                .cached_tokens,
+            0
+        );
+    }
+
+    #[test]
+    fn sampled_verify_round_without_raw_argmax_only_reuses_the_committed_prefix() {
+        let mut cache = memory_only_cache();
+        let committed = [PROMPT.as_slice(), &[7]].concat();
+        cache.record_l1_resident(&PROMPT, &[7, 9], None, None);
+        assert_eq!(
+            cache
+                .take_l1_match(&committed, false, false, true)
+                .cached_tokens,
+            0
+        );
+        cache.record_l1_resident(&PROMPT, &[7, 9], None, None);
+        let extended = [PROMPT.as_slice(), &[7, 15]].concat();
+        let hit = cache.take_l1_match(&extended, false, false, true);
+        assert_eq!(hit.cached_tokens, committed.len());
+        assert_eq!(hit.exact_next_token, None);
+    }
+
+    #[test]
+    fn target_only_extension_invalidates_exact_dflash2_reuse() {
+        let mut cache = memory_only_cache();
+        let extended = [PROMPT.as_slice(), &[7]].concat();
+        cache.record_l1_resident(&PROMPT, &[7], Some(7), Some(PROMPT.len()));
+        let hit = cache.take_l1_match(&extended, false, true, true);
+        assert_eq!(hit.cached_tokens, PROMPT.len());
+        cache.record_l1_resident(&extended, &[9], Some(9), Some(PROMPT.len()));
+        assert_eq!(
+            cache
+                .take_l1_match(&extended, false, true, true)
+                .cached_tokens,
+            0
+        );
+        cache.record_l1_resident(&extended, &[9], Some(9), Some(extended.len()));
+        assert_eq!(
+            cache
+                .take_l1_match(&extended, false, true, true)
+                .exact_next_token,
+            Some(9)
+        );
     }
 }

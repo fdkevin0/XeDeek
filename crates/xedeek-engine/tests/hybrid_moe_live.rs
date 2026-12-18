@@ -287,7 +287,7 @@ fn nemochonk_nano_live_a770_golden_parity_and_mtp() {
         max_tokens: gen_ids.len(),
         eos_id: 2,
         stop_token_ids: Vec::new(),
-        sampling: xedeek_runtime::sampler::SamplingParams::default(),
+        sampling: xedeek_runtime::sampler::SamplingParams::greedy(),
         multimodal_inputs: Vec::new(),
     };
     let mut streamed = Vec::new();
@@ -339,6 +339,23 @@ fn nemochonk_nano_live_a770_golden_parity_and_mtp() {
         st.total_draft_accepted > 0,
         "expected positive MTP draft acceptance"
     );
+
+    // The first accepted draft is a secondary stop. It counts as accepted without a bonus.
+    let stop_req = xedeek_runtime::api::GenerateRequest {
+        stop_token_ids: vec![1073],
+        ..spec_req
+    };
+    let mut stopped_stream = Vec::new();
+    let stopped = target
+        .generate_custom_speculative(&stop_req, stop_req.max_tokens, &mut |batch| {
+            stopped_stream.extend_from_slice(batch);
+            true
+        })
+        .expect("MTP with a secondary stop")
+        .expect("MTP speculative output");
+    assert_eq!(stopped_stream, [34, 1073]);
+    assert_eq!(stopped.generated, [34, 1073]);
+    assert_eq!(stopped.stats.total_draft_accepted, 1);
 
     target.enter_idle().expect("enter_idle");
 }

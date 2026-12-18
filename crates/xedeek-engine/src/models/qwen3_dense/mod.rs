@@ -77,9 +77,6 @@ impl CausalTarget for Qwen3DenseTarget {
 
     fn clear_prefix_cache(&mut self) {
         self.target.flush_nvme();
-        if let Some(e) = self.eagle3.as_mut() {
-            e.clear_prefix_cache();
-        }
     }
 
     fn dflash_target_ref(&mut self) -> Option<DFlashTargetRef<'_>> {

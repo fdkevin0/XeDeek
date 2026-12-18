@@ -4,10 +4,11 @@
 
 use std::time::Instant;
 
-use xedeek_runtime::api::PromptCachePlan;
+use xedeek_runtime::api::{PromptCachePlan, StopTokens};
 use xedeek_runtime::sampler::SamplingParams;
 
 use super::{build_checkpoints, CacheLookupOutcome, PrefixCacheManager};
+use crate::dflash2::DFlash2Runner;
 use crate::flash_next::model_types::LoadedModel;
 use crate::flash_next::prefill::prefill_tokens;
 use crate::flash_next::prep::budget::MAX_VERIFY_M;
@@ -16,30 +17,18 @@ use crate::flash_next::spec_decode::{
 };
 use crate::flash_next::verify::{prefill_prompt_with_aux, prefill_prompt_with_mtp};
 use crate::spec_driver::{
-    initial_recent, is_eos_tok, ms_since, new_sampler_from_params, prefill_tail_len,
-    sample_or_argmax, SpecIndexes,
+    initial_recent, ms_since, new_sampler_from_params, prefill_tail_len, sample_or_argmax,
+    SpecContinuation, SpecIndexes,
 };
 use crate::EngineError;
 
 /// Output telemetry returned by [`run_speculative_with_cache`].
 pub(crate) type SpecRunOutput = crate::causal_target::CustomSpecOutput;
 
-/// Live Slot-0 speculative state yielded when a 2nd concurrent request arrives (`B: 1 -> >= 2`).
-pub(crate) struct YieldedSpecState {
-    pub cur_tok: i32,
-    pub cur_pos: usize,
-    pub generated: Vec<i32>,
-    pub recent_tokens: Vec<i32>,
-    pub stats: SpeculativeStats,
-    pub cache_tier: i32,
-    pub cached_tokens: usize,
-    pub restore_ms: f64,
-}
-
 /// Outcome of an interruptible `B == 1` speculative run.
 pub(crate) enum SpecRunOutcome {
     Finished(SpecRunOutput),
-    Yielded(YieldedSpecState),
+    Yielded(Box<SpecContinuation>),
 }
 
 fn prefill_checkpoints(
@@ -64,15 +53,21 @@ fn prefill_checkpoints(
 
 fn finish_outcome(
     cache: &mut PrefixCacheManager,
+    spec: &SpeculativeDecoder,
     is_multimodal: bool,
     prompt_ids: &[i32],
     generated: Vec<i32>,
     stats: SpeculativeStats,
     outcome: CacheLookupOutcome,
-    dflash2_synced: bool,
+    next_argmax: Option<i32>,
 ) -> SpecRunOutcome {
     if !is_multimodal {
-        cache.record_l1_resident(prompt_ids, &generated, dflash2_synced);
+        cache.record_l1_resident(
+            prompt_ids,
+            &generated,
+            next_argmax,
+            spec.dflash2().map(DFlash2Runner::ctx_len),
+        );
         cache.record_recent_prompt(prompt_ids);
     }
     SpecRunOutcome::Finished(SpecRunOutput {
@@ -92,7 +87,7 @@ pub(crate) fn run_speculative_with_cache<F>(
     prompt_ids: &[i32],
     cache_plan: &PromptCachePlan,
     max_new_tokens: usize,
-    eos_id: i32,
+    stops: StopTokens<'_>,
     sampling: &SamplingParams,
     on_batch: F,
 ) -> Result<SpecRunOutput, EngineError>
@@ -106,7 +101,7 @@ where
         prompt_ids,
         cache_plan,
         max_new_tokens,
-        eos_id,
+        stops,
         sampling,
         on_batch,
         || false,
@@ -125,7 +120,7 @@ pub(crate) fn run_speculative_with_cache_interruptible<F, Y>(
     prompt_ids: &[i32],
     cache_plan: &PromptCachePlan,
     max_new_tokens: usize,
-    eos_id: i32,
+    stops: StopTokens<'_>,
     sampling: &SamplingParams,
     mut on_batch: F,
     mut should_yield: Y,
@@ -151,18 +146,12 @@ where
         CacheLookupOutcome::default()
     } else {
         match &mut spec.backend {
-            SpeculativeBackend::DFlash2(dflash2) => {
-                let o = cache.lookup_and_restore(
-                    model,
-                    prompt_ids,
-                    !pure_greedy,
-                    Some((dflash2, &mut spec.vws)),
-                )?;
-                if o.cache_tier == 0 {
-                    dflash2.reset_context();
-                }
-                o
-            }
+            SpeculativeBackend::DFlash2(dflash2) => cache.lookup_and_restore(
+                model,
+                prompt_ids,
+                !pure_greedy,
+                Some((dflash2, &mut spec.vws)),
+            )?,
             SpeculativeBackend::Qwen4Mtp(mtp, _) => {
                 // `need_logits = true` ensures at least the final prompt token runs so Target
                 // produces fresh `target_hc_hidden` for the first MTP draft step.
@@ -180,11 +169,9 @@ where
 
     let tp0 = Instant::now();
     if max_new_tokens == 1 {
-        let (tok, keep_df2) = if let (true, Some(tok)) =
-            (restored_len == prompt_ids.len(), outcome.exact_next_token)
-        {
+        let (tok, next_argmax) = if let Some(tok) = outcome.exact_next_token {
             stats.prefill_ms = outcome.restore_ms;
-            (tok, outcome.cache_tier != 0)
+            (tok, tok)
         } else {
             let off = prefill_checkpoints(
                 model,
@@ -203,7 +190,7 @@ where
                 let _ =
                     cache.save_checkpoint(model, prompt_ids, Some(argmax_tok), None, allow_nvme);
             }
-            (tok, outcome.cache_tier == 1 && cache.l1_dflash2_synced())
+            (tok, argmax_tok)
         };
         if !on_batch(&[tok]) {
             stats.cancelled = true;
@@ -211,12 +198,13 @@ where
         stats.total_emitted = 1;
         return Ok(finish_outcome(
             cache,
+            spec,
             is_multimodal,
             prompt_ids,
             vec![tok],
             stats,
             outcome,
-            keep_df2,
+            Some(next_argmax),
         ));
     }
 
@@ -284,7 +272,8 @@ where
     );
     let batch_ok = on_batch(&[cur_tok]);
     model.step_tracker.mark_first_token();
-    if !batch_ok || is_eos_tok(eos_id, cur_tok) {
+    if !batch_ok || stops.contains(cur_tok) {
+        let next_argmax = tail_save.as_ref().map_or(cur_tok, |(argmax, _)| *argmax);
         if !is_multimodal {
             if let Some((argmax_tok, aux_tail)) = tail_save {
                 let _ = cache.save_checkpoint(
@@ -301,12 +290,13 @@ where
         stats.k_choice_counts = *spec.adaptive_ctrl.k_choice_counts();
         return Ok(finish_outcome(
             cache,
+            spec,
             is_multimodal,
             prompt_ids,
             generated,
             stats,
             outcome,
-            true,
+            Some(next_argmax),
         ));
     }
 
@@ -333,7 +323,7 @@ where
         cur_tok,
         prompt_ids.len(),
         max_new_tokens,
-        eos_id,
+        stops,
         sampling,
         sampler.as_mut(),
         &mut generated,
@@ -347,25 +337,28 @@ where
         cache.finalize_staged_checkpoint(staged);
     }
     if let Some((y_tok, y_pos)) = yielded {
-        cache.invalidate_l1();
-        return Ok(SpecRunOutcome::Yielded(YieldedSpecState {
+        return Ok(SpecRunOutcome::Yielded(Box::new(SpecContinuation {
             cur_tok: y_tok,
             cur_pos: y_pos,
             generated,
-            recent_tokens,
+            recent: recent_tokens,
+            sampler,
+            t_dec: Instant::now(),
             stats,
             cache_tier: outcome.cache_tier,
             cached_tokens: restored_len,
             restore_ms: outcome.restore_ms,
-        }));
+        })));
     }
+    let next_argmax = generated.last().copied().filter(|_| pure_greedy);
     Ok(finish_outcome(
         cache,
+        spec,
         is_multimodal,
         prompt_ids,
         generated,
         stats,
         outcome,
-        true,
+        next_argmax,
     ))
 }

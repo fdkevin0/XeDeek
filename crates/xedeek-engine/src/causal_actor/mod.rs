@@ -17,11 +17,10 @@ use crate::causal_target::{SpecDecodeConfig, SpeculativeStats, MAX_VERIFY_M};
 use crate::dflash2::DFlash2Runner;
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::spec_driver::{
-    clamp_spec_max_k, finish_dflash2_draft, initial_recent, new_sampler, verify_round, RoundPolicy,
-    RoundReport, SpecIndexes,
+    clamp_spec_max_k, decode_target_only, finish_dflash2_draft, initial_recent, new_sampler,
+    verify_round, RoundPolicy, RoundReport, SpecContinuation, SpecIndexes,
 };
 use crate::EngineError;
-use slot_pool::SpecContinuation;
 
 pub use causal_engine::ManagedCausalEngine;
 
@@ -193,9 +192,29 @@ pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
         spec.cfg.draft_k.min(spec.dflash2.block_size() - 1),
     );
     let (mut batch, mut probs, mut ddists) = ([0i32; 8], [0.0f32; 8], [DraftDist::default(); 8]);
-    let (mut stats, t_dec) = (SpeculativeStats::default(), Instant::now());
+    let mut stats = SpeculativeStats {
+        prefill_ms: metrics.prefill_ms,
+        ..Default::default()
+    };
+    let t_dec = Instant::now();
 
     while generated.len() < max_gen {
+        if should_yield() {
+            spec.dflash2.reset_context();
+            stats.k_choice_counts = *spec.adaptive.k_choice_counts();
+            return Ok(Some(SpecContinuation {
+                cur_tok,
+                cur_pos,
+                generated,
+                recent,
+                sampler,
+                t_dec,
+                stats,
+                cache_tier: metrics.cache_tier,
+                cached_tokens: metrics.cached_tokens.max(0) as usize,
+                restore_ms: metrics.prefix_restore_ms,
+            }));
+        }
         let max_k = clamp_spec_max_k(
             target_max_ctx,
             draft_max_ctx,
@@ -203,7 +222,9 @@ pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
             cur_pos,
         );
         if max_k < 1 {
-            let (next_tok, _) = target.decode_one(cur_tok, cur_pos, false)?;
+            let next_tok = decode_target_only(sampler.as_mut(), &recent, |want_logits| {
+                target.decode_one(cur_tok, cur_pos, want_logits)
+            })?;
             idx.emit(&mut generated, &mut recent, !greedy, next_tok);
             (cur_tok, cur_pos, stats.verify_rounds, stats.total_emitted) = (
                 next_tok,
@@ -282,7 +303,7 @@ pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
             &mut recent,
             &mut generated,
             max_gen,
-            req.eos_id,
+            req.stop_tokens(),
             cur_tok,
         );
         cur_tok = v.cur_tok;
@@ -321,22 +342,6 @@ pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
         }
         if v.hit_eos {
             break;
-        }
-        if generated.len() < max_gen && should_yield() {
-            spec.dflash2.reset_context();
-            stats.k_choice_counts = *spec.adaptive.k_choice_counts();
-            return Ok(Some(SpecContinuation {
-                cur_tok,
-                cur_pos,
-                generated,
-                recent,
-                t_dec,
-                stats,
-                cache_tier: metrics.cache_tier,
-                cached_tokens: metrics.cached_tokens.max(0) as usize,
-                restore_ms: metrics.prefix_restore_ms,
-                prefill_ms: metrics.prefill_ms,
-            }));
         }
     }
     stats.decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
