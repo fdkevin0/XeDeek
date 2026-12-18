@@ -101,6 +101,24 @@ impl MtpAdaptiveKController {
         }
     }
 
+    /// Overrides initial hardware timing priors before live EMA calibration converges.
+    #[must_use]
+    pub const fn with_initial_timings(
+        mut self,
+        v0_ms: f64,
+        v1_ms: f64,
+        v_slope_ms: f64,
+        d1_ms: f64,
+        d_self_ms: f64,
+    ) -> Self {
+        self.v0_ms = v0_ms;
+        self.v1_ms = v1_ms;
+        self.v_slope_ms = v_slope_ms;
+        self.d1_ms = d1_ms;
+        self.d_self_ms = d_self_ms;
+        self
+    }
+
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
         !matches!(self.mode, AdaptiveKMode::Off)

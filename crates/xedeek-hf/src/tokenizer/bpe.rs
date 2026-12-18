@@ -84,6 +84,10 @@ impl BpeTokenizer {
         mut val: Value,
         dir: Option<&Path>,
     ) -> Result<Self, TokenizerError> {
+        if crate::tokenizer::tekken::is_tekken_json(&val) {
+            val = crate::tokenizer::tekken::tekken_to_hf_tokenizer_json(val)
+                .map_err(|e| TokenizerError::Backend(e.into()))?;
+        }
         let (
             explicit_dialect,
             has_thinking_template,
