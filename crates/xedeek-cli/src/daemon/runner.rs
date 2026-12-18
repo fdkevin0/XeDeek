@@ -151,6 +151,12 @@ impl RunnerBackend for ProcessRunnerBackend {
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
+        if self.mock_engine {
+            cmd.arg("--mock-engine")
+                .env_clear()
+                .env("HOME", &self.xdg.runtime_dir)
+                .env("PATH", "/usr/bin");
+        }
         for (var, dir) in [
             ("XDG_CONFIG_HOME", self.xdg.config_dir.parent()),
             ("XDG_STATE_HOME", self.xdg.state_dir.parent()),
@@ -161,9 +167,6 @@ impl RunnerBackend for ProcessRunnerBackend {
             if let Some(parent) = dir.filter(|p| p.is_absolute()) {
                 cmd.env(var, parent);
             }
-        }
-        if self.mock_engine {
-            cmd.arg("--mock-engine");
         }
 
         let t0 = Instant::now();

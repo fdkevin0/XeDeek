@@ -30,7 +30,7 @@ pub struct XdgPaths {
     pub cache_dir: PathBuf,
     /// Data directory (`kernels/xedeek_acm_g10.zebin_pack`).
     pub data_dir: PathBuf,
-    /// Runtime socket directory (`daemon.sock`, `runner-<gen>.sock`).
+    /// Runtime socket directory (`daemon.sock`, `runner-<pid>-<gen>.sock`).
     pub runtime_dir: PathBuf,
 }
 
