@@ -36,8 +36,8 @@ use crate::flash_next::moe_packs::{
 };
 use crate::flash_next::prep::budget::{
     compute_auto_vram_cap_bytes, estimate_vram_budget_slots, host_sparse_kv_vram_cap_for_layers,
-    plan_nonuniform_hot_caps, ColdExpertBacking, HostMemoryInput, HostMemoryPlan, VramBudgetParams,
-    DEFAULT_VRAM_HEADROOM_BYTES, MAX_VERIFY_M, PREFILL_CHUNK_M,
+    plan_nonuniform_hot_caps, summarize_manifest_dhc, ColdExpertBacking, HostMemoryInput,
+    HostMemoryPlan, VramBudgetParams, DEFAULT_VRAM_HEADROOM_BYTES, MAX_VERIFY_M, PREFILL_CHUNK_M,
 };
 use crate::flash_next::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
 use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
@@ -132,15 +132,8 @@ pub fn load_flash_next_model(
         dn_qw: dn_qw_u32 * 4,
         dn_sc: dn_sc_bytes,
     };
-    let (has_dhc, dhc_q, dhc_lr, dhc_upk) = match manifest.layer_dhc.first().copied().flatten() {
-        Some(dm) => (
-            true,
-            WeightQuant::from_tensor_dtype(dm.dtype)?,
-            dm.lowrank,
-            dm.up_k_pad,
-        ),
-        None => (false, WeightQuant::W4A16G128, 0, 0),
-    };
+    let dhc_summary = summarize_manifest_dhc(&manifest)?;
+    let (dhc_lr, dhc_upk) = (dhc_summary.max_lowrank, dhc_summary.max_up_k_pad);
     let (ple_mode, ple_q, ple_ck) = match manifest.ple_meta.as_ref() {
         Some(pm) => (
             true,
@@ -170,14 +163,15 @@ pub fn load_flash_next_model(
             lm_head_quant: lm_q,
             gu_dtype: gu_dt,
             dn_dtype: dn_dt,
-            has_dynamic_hc: has_dhc,
-            dhc_quant: dhc_q,
+            has_dynamic_hc: dhc_summary.has_dynamic_hc,
+            dhc_quant: dhc_summary.representative_quant,
             dhc_lowrank: dhc_lr,
             dhc_up_k_pad: dhc_upk,
             ple_mode,
             ple_proj_quant: ple_q,
             host_sparse_kv: max_ctx > host_sparse_kv_vram_cap_for_layers(num_qsa),
             effective_vram_cap_bytes: vram_cap_bytes as usize,
+            dhc_weights_bytes_override: Some(dhc_summary.total_weight_bytes),
         };
         estimate_vram_budget_slots(&cfg, &bp, max_batch_size)?.recommended_hot_cap
     };

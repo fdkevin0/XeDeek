@@ -21,11 +21,12 @@ use crate::prequant::{
     PackedW4Matrix,
 };
 use crate::quant_ext::{
-    bf16_bytes_to_f16_bytes, bf16_bytes_to_f32, dequant_fp8_block_generic, fp8_e4m3fn_lut,
-    gather_w4a16_rows, interleave_gate_up, interleave_w3a16_gate_up, interleave_w4a16_gate_up,
-    pack_dynamic_hc, pack_ple_q8_table, pack_ple_w4a16_table, pack_real_ple_meta,
-    quantize_pack_q8_g128, quantize_pack_q8_g128_bf16, quantize_pack_w3a16_g64_mse15,
-    quantize_pack_w4a16_g128, quantize_pack_w4a16_g128_bf16, unpack_q8_g128,
+    align_up_u64, bf16_bytes_to_f16_bytes, bf16_bytes_to_f32, dequant_fp8_block_generic,
+    fp8_e4m3fn_lut, gather_w4a16_rows, interleave_gate_up, interleave_w3a16_gate_up,
+    interleave_w4a16_gate_up, pack_dynamic_hc, pack_ple_q8_table, pack_ple_w4a16_table,
+    pack_real_ple_meta, quantize_pack_q8_g128, quantize_pack_q8_g128_bf16,
+    quantize_pack_w3a16_g64_mse15, quantize_pack_w4a16_g128, quantize_pack_w4a16_g128_bf16,
+    unpack_q8_g128,
 };
 use crate::safetensors::{read_exact_at_file, SafetensorsLoader};
 use crate::HfError;
@@ -1099,6 +1100,42 @@ fn probe_linear_dims(
     Ok(None)
 }
 
+fn load_dhc_up_padded(
+    loader: &SafetensorsLoader,
+    up_prefix: &str,
+    hc_hidden: usize,
+    lowrank: usize,
+    use_q8: bool,
+) -> Result<(usize, Vec<u8>, Vec<u8>), HfError> {
+    if lowrank.is_multiple_of(W4A16G128Spec::GROUP_SIZE) {
+        let (_, _, qw, sc) = load_w4_or_q8_direct(loader, up_prefix, use_q8)?;
+        return Ok((lowrank, qw, sc));
+    }
+    let (ush, up) = load_linear_or_fp8_f32(loader, up_prefix)?;
+    if ush != [hc_hidden, lowrank] {
+        return Err(HfError::InvalidShape(format!(
+            "DHC {up_prefix} expected [{hc_hidden}, {lowrank}], got {ush:?}"
+        )));
+    }
+    let up_k_pad = align_up_u64(lowrank as u64, W4A16G128Spec::GROUP_SIZE as u64) as usize;
+    let mut up_padded = vec![0.0f32; hc_hidden * up_k_pad];
+    for r in 0..hc_hidden {
+        up_padded[r * up_k_pad..r * up_k_pad + lowrank]
+            .copy_from_slice(&up[r * lowrank..(r + 1) * lowrank]);
+    }
+    let dt = if use_q8 {
+        TensorDType::Q8_0
+    } else {
+        TensorDType::W4A16G128
+    };
+    let packed = pack_f32_linear(&up_padded, hc_hidden, up_k_pad, dt)?;
+    Ok((
+        up_k_pad,
+        packed.qweight_bytes().to_vec(),
+        packed.scale_bytes().to_vec(),
+    ))
+}
+
 /// Loads one Dynamic Hyper-Connections (`hc = 4`) block from `loader` at `prefix`.
 pub fn load_dynamic_hc(
     loader: &SafetensorsLoader,
@@ -1115,12 +1152,12 @@ pub fn load_dynamic_hc(
         probe_linear_dims(loader, &down_prefix)?,
         probe_linear_dims(loader, &up_prefix)?,
     ) {
-        if lr == ulr && h == uh && lr.is_multiple_of(W4A16G128Spec::GROUP_SIZE) {
+        if lr == ulr && h == uh {
             let (d_res, u_res) = rayon::join(
                 || load_w4_or_q8_direct(loader, &down_prefix, use_q8),
-                || load_w4_or_q8_direct(loader, &up_prefix, use_q8),
+                || load_dhc_up_padded(loader, &up_prefix, h, lr, use_q8),
             );
-            let ((_, _, down_qw, down_sc), (_, _, up_qw, up_sc)) = (d_res?, u_res?);
+            let ((_, _, down_qw, down_sc), (up_k_pad, up_qw, up_sc)) = (d_res?, u_res?);
             let inject_f16 = has_inject
                 .then(|| {
                     load_tensor_f16_bytes(loader, &format!("{inject_prefix}.weight"))
@@ -1134,7 +1171,7 @@ pub fn load_dynamic_hc(
                     TensorDType::W4A16G128
                 },
                 lowrank: lr,
-                up_k_pad: lr,
+                up_k_pad,
                 down_qw,
                 down_sc,
                 up_qw,

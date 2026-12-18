@@ -5,7 +5,8 @@ use std::time::Instant;
 
 use xedeek_core::ModelFamily;
 use xedeek_engine::{
-    estimate_vram_budget, plan_nonuniform_hot_caps, VramBudgetParams, WeightQuant,
+    estimate_vram_budget, plan_nonuniform_hot_caps, summarize_manifest_dhc, VramBudgetParams,
+    WeightQuant,
 };
 use xedeek_hf::inspect_hf_dir;
 
@@ -36,8 +37,8 @@ fn real_r60_hf_dir_manifest_and_budget_under_50ms() {
     assert_eq!(cfg.hidden_size, 2560);
 
     let lm_head_quant = WeightQuant::from_tensor_dtype(manifest.lm_head_dtype).unwrap();
-    let dhc0 = manifest.layer_dhc[0].expect("layer 0 DHC metadata");
-    let dhc_quant = WeightQuant::from_tensor_dtype(dhc0.dtype).unwrap();
+    let dhc = summarize_manifest_dhc(&manifest).expect("DHC summary");
+    assert!(dhc.has_dynamic_hc);
     let ple = manifest.ple_meta.as_ref().expect("real PLE metadata");
     let ple_proj_quant = WeightQuant::from_tensor_dtype(ple.proj_dtype).unwrap();
     assert!(ple.total_rows > 0);
@@ -49,14 +50,15 @@ fn real_r60_hf_dir_manifest_and_budget_under_50ms() {
         &VramBudgetParams {
             max_ctx: 262_144,
             lm_head_quant,
-            has_dynamic_hc: true,
-            dhc_quant,
-            dhc_lowrank: dhc0.lowrank,
-            dhc_up_k_pad: dhc0.up_k_pad,
+            has_dynamic_hc: dhc.has_dynamic_hc,
+            dhc_quant: dhc.representative_quant,
+            dhc_lowrank: dhc.max_lowrank,
+            dhc_up_k_pad: dhc.max_up_k_pad,
             ple_mode: true,
             ple_proj_quant,
             host_sparse_kv: true,
             effective_vram_cap_bytes: cap_1483,
+            dhc_weights_bytes_override: Some(dhc.total_weight_bytes),
             gu_dtype: manifest.gu_dtype,
             dn_dtype: manifest.dn_dtype,
         },
@@ -71,8 +73,8 @@ fn real_r60_hf_dir_manifest_and_budget_under_50ms() {
 
     eprintln!(
         "[R60_LIVE] elapsed={elapsed_ms:.2}ms dhc=({},{}) ple_rows={} fixed={:.2}GiB total={total_vram_gib:.2}GiB slot_all={:.2}MiB hot_cap={} caps_sum={}",
-        dhc0.lowrank,
-        dhc0.up_k_pad,
+        dhc.max_lowrank,
+        dhc.max_up_k_pad,
         ple.total_rows,
         est.fixed_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
         est.expert_slot_bytes_all_layers as f64 / (1024.0 * 1024.0),

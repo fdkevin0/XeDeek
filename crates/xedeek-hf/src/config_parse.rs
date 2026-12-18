@@ -315,6 +315,7 @@ pub fn inspect_hf_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
         has_real_ple: parsed.ple_meta.is_some(),
         ple_meta: parsed.ple_meta,
         layer_dhc: parsed.layer_dhc,
+        layer_mlp_dhc: parsed.layer_mlp_dhc,
         final_dhc: parsed.final_dhc,
         total_safetensors_bytes,
         draft_reserve_bytes,
@@ -362,6 +363,7 @@ struct ParsedFamily {
     dn_dtype: TensorDType,
     ple_meta: Option<HfPleMeta>,
     layer_dhc: Vec<Option<HfDynamicHcMeta>>,
+    layer_mlp_dhc: Vec<Option<HfDynamicHcMeta>>,
     final_dhc: Option<HfDynamicHcMeta>,
 }
 
@@ -376,6 +378,7 @@ impl ParsedFamily {
             dn_dtype: TensorDType::W4A16G128,
             ple_meta: None,
             layer_dhc: Vec::new(),
+            layer_mlp_dhc: Vec::new(),
             final_dhc: None,
         }
     }
@@ -494,26 +497,33 @@ fn parse_rope_yarn(
 
 fn probe_dhc_meta(
     loader: &SafetensorsLoader,
-    down_prefix: &str,
+    hc_prefix: &str,
     default_lowrank: usize,
-    is_autoround: bool,
-    inject_key: Option<&str>,
+    check_inject: bool,
 ) -> Result<Option<HfDynamicHcMeta>, HfError> {
-    let Some(lr_raw) = probe_linear_out_rows(loader, down_prefix)? else {
+    let down_prefix = format!("{hc_prefix}.input_mix_weight_down");
+    let Some(lr_raw) = probe_linear_out_rows(loader, &down_prefix)? else {
         return Ok(None);
     };
     let lowrank = if lr_raw > 0 { lr_raw } else { default_lowrank };
     let up_k_pad = align_up_u64(lowrank as u64, W4A16G128Spec::GROUP_SIZE as u64) as usize;
-    let dtype = if is_autoround || loader_has_prequant(loader, down_prefix) {
+    let up_prefix = format!("{hc_prefix}.input_mix_weight_up");
+    // `dhc4_fused_2k` shares one format across `down` and `up`; only keep W4 when the whole block
+    // is pre-quantized (or `up` is absent in header-only fixtures) so BF16 weights never degrade.
+    let down_prequant = loader_has_prequant(loader, &down_prefix);
+    let up_prequant =
+        !has_proj_tensor(loader, &up_prefix) || loader_has_prequant(loader, &up_prefix);
+    let dtype = if down_prequant && up_prequant {
         TensorDType::W4A16G128
     } else {
         TensorDType::Q8_0
     };
+    let has_inject = check_inject && loader.has(&format!("{hc_prefix}.block_inject_weight.weight"));
     Ok(Some(HfDynamicHcMeta {
         dtype,
         lowrank,
         up_k_pad,
-        has_inject: inject_key.is_some_and(|k| loader.has(k)),
+        has_inject,
     }))
 }
 
@@ -615,29 +625,29 @@ fn parse_flash_next_manifest(
         crate::load::probe_expert_dtypes(loader, &layer_prefix, 0, moe_quant);
 
     let mut layer_dhc = Vec::with_capacity(cfg.num_hidden_layers as usize);
+    let mut layer_mlp_dhc = Vec::with_capacity(cfg.num_hidden_layers as usize);
     for l in 0..cfg.num_hidden_layers {
-        let down_pfx = format!("{layer_prefix}{l}.attn_hyper_connection.input_mix_weight_down");
-        let inj_key = format!("{layer_prefix}{l}.attn_hyper_connection.block_inject_weight.weight");
+        let attn_pfx = format!("{layer_prefix}{l}.attn_hyper_connection");
+        let mlp_pfx = format!("{layer_prefix}{l}.mlp_hyper_connection");
         layer_dhc.push(probe_dhc_meta(
             loader,
-            &down_pfx,
+            &attn_pfx,
             cfg.hc_lowrank as usize,
-            is_autoround,
-            Some(&inj_key),
+            true,
+        )?);
+        layer_mlp_dhc.push(probe_dhc_meta(
+            loader,
+            &mlp_pfx,
+            cfg.hc_lowrank as usize,
+            true,
         )?);
     }
-    let final_down = if layer_prefix.starts_with("model.language_model.") {
-        "model.language_model.hyper_connection_mixer.input_mix_weight_down"
+    let final_hc = if layer_prefix.starts_with("model.language_model.") {
+        "model.language_model.hyper_connection_mixer"
     } else {
-        "model.hyper_connection_mixer.input_mix_weight_down"
+        "model.hyper_connection_mixer"
     };
-    let final_dhc = probe_dhc_meta(
-        loader,
-        final_down,
-        cfg.hc_lowrank as usize,
-        is_autoround,
-        None,
-    )?;
+    let final_dhc = probe_dhc_meta(loader, final_hc, cfg.hc_lowrank as usize, false)?;
 
     let eos_token_id = match tcfg
         .get("eos_token_id")
@@ -668,6 +678,7 @@ fn parse_flash_next_manifest(
         dn_dtype,
         ple_meta,
         layer_dhc,
+        layer_mlp_dhc,
         final_dhc,
     })
 }

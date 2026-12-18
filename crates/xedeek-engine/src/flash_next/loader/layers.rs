@@ -97,12 +97,18 @@ pub(crate) fn reserve_all_layers(
     for (l, &cap) in caps.iter().enumerate() {
         let (lcap, lp) = (cap as usize, format!("{}{l}", manifest.layer_prefix));
         let k = |rel: &str| format!("{lp}.{rel}");
-        let dhc_m = manifest.layer_dhc.get(l).copied().flatten();
-        let nb = if dhc_m.is_some() { 4 * h } else { h } * 4;
+        let attn_dhc_m = manifest.layer_dhc.get(l).copied().flatten();
+        let mlp_dhc_m = manifest
+            .layer_mlp_dhc
+            .get(l)
+            .copied()
+            .flatten()
+            .or(attn_dhc_m);
+        let nb = if attn_dhc_m.is_some() { 4 * h } else { h } * 4;
         let norms_hc = reserve_many(a, [nb, nb, 96, 96])?;
-        let dhc = match dhc_m {
-            Some(dm) => Some((reserve_dhc(a, dm, h)?, reserve_dhc(a, dm, h)?)),
-            None => None,
+        let dhc = match (attn_dhc_m, mlp_dhc_m) {
+            (Some(am), Some(mm)) => Some((reserve_dhc(a, am, h)?, reserve_dhc(a, mm, h)?)),
+            _ => None,
         };
 
         let probe_q = |p: &str| WeightQuant::from_tensor_dtype(probe_linear_dtype(loader, p, w4));

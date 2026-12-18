@@ -198,8 +198,10 @@ pub struct HfDirManifest {
     pub has_real_ple: bool,
     /// Parsed Layer-1 PLE metadata and zero-copy shard spans when `has_real_ple == true`.
     pub ple_meta: Option<HfPleMeta>,
-    /// Optional per-layer Dynamic HC metadata (`len == num_hidden_layers` for Flash-Next).
+    /// Optional per-layer attention Dynamic HC metadata (`len == num_hidden_layers` for Flash-Next).
     pub layer_dhc: Vec<Option<HfDynamicHcMeta>>,
+    /// Optional per-layer MLP Dynamic HC metadata (`len == num_hidden_layers` for Flash-Next).
+    pub layer_mlp_dhc: Vec<Option<HfDynamicHcMeta>>,
     /// Optional final Dynamic HC mixer metadata (`hyper_connection_mixer`).
     pub final_dhc: Option<HfDynamicHcMeta>,
     /// Total size in bytes of all `.safetensors` files in `model_dir`.
@@ -238,6 +240,7 @@ impl HfDirManifest {
             has_real_ple: false,
             ple_meta: None,
             layer_dhc: Vec::new(),
+            layer_mlp_dhc: Vec::new(),
             final_dhc: None,
             total_safetensors_bytes: sum_safetensors_bytes(hf_dir),
             draft_reserve_bytes,

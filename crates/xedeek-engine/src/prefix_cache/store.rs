@@ -6,7 +6,9 @@ use std::sync::Arc;
 use xedeek_core::quant::kv_q4::KvQ4G32Spec;
 use xedeek_l0::PinnedHostBuffer;
 
-use crate::flash_next::model_types::{align64, FlashNextLoadOptions, LoadedModel, PleBackend};
+use crate::flash_next::model_types::{
+    align64, FlashNextLoadOptions, LoadedModel, PleBackend, WeightQuant,
+};
 use crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
 pub use crate::kv::{build_checkpoints, MIN_EXACT_PREFIX_LEN};
 use crate::kv::{DiskCheckpointMeta, NvmePrefixStore};
@@ -284,6 +286,47 @@ pub(crate) fn finalize_staged_checkpoint(
     );
 }
 
+#[inline]
+const fn weight_quant_tag(q: WeightQuant) -> u8 {
+    match q {
+        WeightQuant::W4A16G128 => 1,
+        WeightQuant::Q8G128 => 2,
+        WeightQuant::Nvfp4G16 => 3,
+    }
+}
+
+/// Computes an FNV-1a 64-bit digest covering all runtime non-expert precision dimensions
+/// (`lm_head`, `final_dhc`, `ple.{key_proj,val_proj}`, and per-layer `attn_dhc`/`mlp_dhc`).
+#[must_use]
+pub(crate) fn compute_precision_digest(
+    lm_head_quant: WeightQuant,
+    final_dhc: (bool, WeightQuant),
+    ple_quants: Option<(WeightQuant, WeightQuant)>,
+    layer_dhcs: impl IntoIterator<Item = ((bool, WeightQuant), (bool, WeightQuant))>,
+) -> u64 {
+    let mut h = xedeek_core::FNV1A_64_OFFSET_BASIS;
+    h = xedeek_core::fnv1a_64_update(h, &[weight_quant_tag(lm_head_quant)]);
+    h = xedeek_core::fnv1a_64_update(h, &[u8::from(final_dhc.0), weight_quant_tag(final_dhc.1)]);
+    h = match ple_quants {
+        Some((kq, vq)) => {
+            xedeek_core::fnv1a_64_update(h, &[1, weight_quant_tag(kq), weight_quant_tag(vq)])
+        }
+        None => xedeek_core::fnv1a_64_update(h, &[0]),
+    };
+    for ((aa, aq), (ma, mq)) in layer_dhcs {
+        h = xedeek_core::fnv1a_64_update(
+            h,
+            &[
+                u8::from(aa),
+                weight_quant_tag(aq),
+                u8::from(ma),
+                weight_quant_tag(mq),
+            ],
+        );
+    }
+    h
+}
+
 /// Computes a deterministic model fingerprint invalidating stale L2 NVMe `.blk` pools across
 /// model/quant/ctx edits.
 #[must_use]
@@ -294,12 +337,26 @@ pub fn compute_model_fingerprint(hf_dir: &Path, model: &LoadedModel) -> String {
     } else {
         model.hf_fingerprint.clone()
     };
-    let ple_tag = match &model.ple {
-        PleBackend::Real { state, .. } => state.backing.mode_name(),
-        PleBackend::None => "none",
+    let (ple_tag, ple_quants) = match &model.ple {
+        PleBackend::Real { state, .. } => (
+            state.backing.mode_name(),
+            Some((state.key_proj.quant, state.val_proj.quant)),
+        ),
+        PleBackend::None => ("none", None),
     };
+    let prec_hash = compute_precision_digest(
+        model.lm_head.quant,
+        (model.final_dhc.active, model.final_dhc.quant),
+        ple_quants,
+        model.layers.iter().map(|dl| {
+            (
+                (dl.attn_dhc.active, dl.attn_dhc.quant),
+                (dl.mlp_dhc.active, dl.mlp_dhc.quant),
+            )
+        }),
+    );
     format!(
-        "xedeek-hf-fp32|dir={dir_fp}|gu={:?}|dn={:?}|kv={:?}|ple={ple_tag}|ctx={}|vcap={}|l={}|h={}|layers=0..{}",
+        "xedeek-hf-fp32|dir={dir_fp}|gu={:?}|dn={:?}|kv={:?}|ple={ple_tag}|prec={prec_hash:016x}|ctx={}|vcap={}|l={}|h={}|layers=0..{}",
         model.gu_quant,
         model.dn_quant,
         model.kv_quant,
@@ -309,4 +366,38 @@ pub fn compute_model_fingerprint(hf_dir: &Path, model: &LoadedModel) -> String {
         model.config.hidden_size,
         model.config.num_hidden_layers,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn precision_digest_changes_on_single_layer_dhc_or_ple_or_lm_head_change() {
+        let w4 = WeightQuant::W4A16G128;
+        let q8 = WeightQuant::Q8G128;
+        let base_layers = [((true, w4), (true, w4)), ((true, w4), (true, w4))];
+        let d_base = compute_precision_digest(q8, (true, w4), Some((w4, w4)), base_layers);
+        let d_same = compute_precision_digest(q8, (true, w4), Some((w4, w4)), base_layers);
+        assert_eq!(d_base, d_same);
+
+        // Single-layer attn_dhc or mlp_dhc flip must invalidate even when final_dhc is unchanged.
+        let l1_attn_q8 = [((true, w4), (true, w4)), ((true, q8), (true, w4))];
+        let l1_mlp_q8 = [((true, w4), (true, w4)), ((true, w4), (true, q8))];
+        let d_l1_attn = compute_precision_digest(q8, (true, w4), Some((w4, w4)), l1_attn_q8);
+        let d_l1_mlp = compute_precision_digest(q8, (true, w4), Some((w4, w4)), l1_mlp_q8);
+        assert_ne!(d_l1_attn, d_base);
+        assert_ne!(d_l1_mlp, d_base);
+        assert_ne!(d_l1_attn, d_l1_mlp);
+
+        // final_dhc inactive vs active, PLE val_proj flip, and lm_head flip must all diverge.
+        let d_final_q8 = compute_precision_digest(q8, (true, q8), Some((w4, w4)), base_layers);
+        let d_final_off = compute_precision_digest(q8, (false, w4), Some((w4, w4)), base_layers);
+        let d_ple_val_q8 = compute_precision_digest(q8, (true, w4), Some((w4, q8)), base_layers);
+        let d_lm_w4 = compute_precision_digest(w4, (true, w4), Some((w4, w4)), base_layers);
+        assert_ne!(d_final_q8, d_base);
+        assert_ne!(d_final_off, d_base);
+        assert_ne!(d_ple_val_q8, d_base);
+        assert_ne!(d_lm_w4, d_base);
+    }
 }

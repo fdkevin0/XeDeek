@@ -20,7 +20,7 @@ use xedeek_core::quant::nvfp4::Nvfp4G16Spec;
 use xedeek_core::quant::w3a16::W3A16G64Spec;
 use xedeek_core::quant::w4a16::W4A16G128Spec;
 use xedeek_core::{ModelConfig, TensorDType, EAGLE3_MAX_AUX_LAYERS};
-use xedeek_hf::PleRamQuant;
+use xedeek_hf::{HfDirManifest, HfDynamicHcMeta, PleRamQuant};
 
 /// 1 MiB in bytes (`1024 * 1024`).
 pub const VRAM_MIB: usize = 1024 * 1024;
@@ -138,6 +138,9 @@ pub struct VramBudgetParams {
     pub host_sparse_kv: bool,
     /// Target effective VRAM cap in bytes.
     pub effective_vram_cap_bytes: usize,
+    /// Optional exact summed DHC weight bytes across all layers and `final_dhc`
+    /// (overrides uniform `(2*L + 1) * dhc_quant` extrapolation when set).
+    pub dhc_weights_bytes_override: Option<usize>,
     /// Routed MoE Gate+Up quantization (`W4A16G128` or `W3A16G64`).
     pub gu_dtype: TensorDType,
     /// Routed MoE Down quantization (`F16` inherits `gu_dtype`).
@@ -159,10 +162,74 @@ impl VramBudgetParams {
             ple_proj_quant: WeightQuant::W4A16G128,
             host_sparse_kv: false,
             effective_vram_cap_bytes,
+            dhc_weights_bytes_override: None,
             gu_dtype: TensorDType::W3A16G64,
             dn_dtype: TensorDType::W4A16G128,
         }
     }
+}
+
+/// Exact byte cost of one Dynamic HC-4 block (down + up + norm + optional inject weights).
+#[must_use]
+pub fn dhc_block_weight_bytes(
+    quant: WeightQuant,
+    lowrank: usize,
+    up_k_pad: usize,
+    hc_hidden: usize,
+    has_inject: bool,
+) -> usize {
+    quant.total_weight_bytes(lowrank, hc_hidden)
+        + quant.total_weight_bytes(hc_hidden, up_k_pad)
+        + 4 * hc_hidden
+        + usize::from(has_inject) * 8 * hc_hidden
+}
+
+/// Aggregated per-block Dynamic HC-4 precision, workspace bounds, and exact total weight bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ManifestDhcSummary {
+    /// `true` when at least one per-layer or final DHC block is present.
+    pub has_dynamic_hc: bool,
+    /// Representative DHC quantization (`Q8G128` if any block is Q8, otherwise `W4A16G128`).
+    pub representative_quant: WeightQuant,
+    /// Maximum `lowrank` across all discovered DHC blocks.
+    pub max_lowrank: usize,
+    /// Maximum `up_k_pad` across all discovered DHC blocks.
+    pub max_up_k_pad: usize,
+    /// Exact summed weight bytes across all per-layer (`attn` + `mlp`) and `final` DHC blocks.
+    pub total_weight_bytes: usize,
+}
+
+/// Computes exact DHC weight bytes and max workspace dimensions across all layers and `final_dhc`.
+pub fn summarize_manifest_dhc(manifest: &HfDirManifest) -> Result<ManifestDhcSummary, EngineError> {
+    let hc_h = 4 * (manifest.config.hidden_size as usize);
+    let nl = manifest.config.num_hidden_layers as usize;
+    let mut out = ManifestDhcSummary::default();
+    let mut add_block = |dm: HfDynamicHcMeta| -> Result<(), EngineError> {
+        let q = WeightQuant::from_tensor_dtype(dm.dtype)?;
+        out.has_dynamic_hc = true;
+        if q == WeightQuant::Q8G128 {
+            out.representative_quant = WeightQuant::Q8G128;
+        }
+        out.max_lowrank = out.max_lowrank.max(dm.lowrank);
+        out.max_up_k_pad = out.max_up_k_pad.max(dm.up_k_pad);
+        out.total_weight_bytes +=
+            dhc_block_weight_bytes(q, dm.lowrank, dm.up_k_pad, hc_h, dm.has_inject);
+        Ok(())
+    };
+    for l in 0..nl {
+        let attn = manifest.layer_dhc.get(l).copied().flatten();
+        let mlp = manifest.layer_mlp_dhc.get(l).copied().flatten().or(attn);
+        if let Some(am) = attn {
+            add_block(am)?;
+        }
+        if let Some(mm) = mlp {
+            add_block(mm)?;
+        }
+    }
+    if let Some(fm) = manifest.final_dhc {
+        add_block(fm)?;
+    }
+    Ok(out)
 }
 
 /// Breakdown of estimated VRAM and host KV memory footprints for Qwen3.8-Flash-Next.
@@ -279,12 +346,16 @@ pub fn estimate_vram_budget_slots(
         + (2 * hd + 2 * h + 300) * 4;
     let shared_w = if si > 0 { w4(2 * si, h) + w4(h, si) } else { 0 };
     let router_w = num_e * (2 * h + 4) + 2 * h;
-    let dhc_q = params.dhc_quant;
-    let dhc_w = usize::from(params.has_dynamic_hc)
-        * (2 * nl + 1)
-        * (dhc_q.total_weight_bytes(params.dhc_lowrank, hc_h)
-            + dhc_q.total_weight_bytes(hc_h, params.dhc_up_k_pad)
-            + 12 * hc_h);
+    let dhc_w = if let Some(exact) = params.dhc_weights_bytes_override {
+        exact
+    } else {
+        let dhc_q = params.dhc_quant;
+        usize::from(params.has_dynamic_hc)
+            * (2 * nl + 1)
+            * (dhc_q.total_weight_bytes(params.dhc_lowrank, hc_h)
+                + dhc_q.total_weight_bytes(hc_h, params.dhc_up_k_pad)
+                + 12 * hc_h)
+    };
     let ple_q = params.ple_proj_quant;
     let ple_w = usize::from(params.ple_mode)
         * (ple_q.total_weight_bytes(hc_h, h) + ple_q.total_weight_bytes(h, h) + 272 * h);
@@ -885,5 +956,108 @@ mod tests {
         (b35.has_dynamic_hc, b35.ple_mode) = (false, false);
         (b35.gu_dtype, b35.dn_dtype) = (TensorDType::W4A16G128, TensorDType::W4A16G128);
         assert_1m_bounded(&ModelConfig::qwen4_35b_a3b(), &b35, cap, 700, 128);
+    }
+
+    #[test]
+    fn summarize_manifest_dhc_accounts_heterogeneous_layers_and_q8_dhc_budget() {
+        let mut cfg = ModelConfig::qwen4_35b_a3b();
+        cfg.normalize_active_vocab();
+        let w4_meta = HfDynamicHcMeta {
+            dtype: TensorDType::W4A16G128,
+            lowrank: 256,
+            up_k_pad: 256,
+            has_inject: true,
+        };
+        let q8_meta = HfDynamicHcMeta {
+            dtype: TensorDType::Q8_0,
+            lowrank: 256,
+            up_k_pad: 256,
+            has_inject: true,
+        };
+        let final_q8 = HfDynamicHcMeta {
+            dtype: TensorDType::Q8_0,
+            lowrank: 320,
+            up_k_pad: 384,
+            has_inject: false,
+        };
+        let mut layer_dhc = vec![Some(q8_meta); cfg.num_hidden_layers as usize];
+        let mut layer_mlp_dhc = vec![Some(q8_meta); cfg.num_hidden_layers as usize];
+        layer_dhc[0] = Some(w4_meta);
+        layer_mlp_dhc[0] = Some(w4_meta);
+
+        let manifest = HfDirManifest {
+            model_dir: std::path::PathBuf::new(),
+            config: cfg,
+            family: xedeek_core::ModelFamily::FlashNextMoe,
+            draft_family: None,
+            dflash2: None,
+            prequant: xedeek_hf::PreQuantFormat::AutoRound,
+            moe_quant: xedeek_hf::MoeQuantMode::W3GuW4Dn,
+            lm_head_dtype: TensorDType::Q8_0,
+            gu_dtype: TensorDType::W3A16G64,
+            dn_dtype: TensorDType::W4A16G128,
+            fp8_block_size: (128, 128),
+            layer_prefix: "model.language_model.layers.".to_owned(),
+            has_vision: false,
+            has_embedded_mtp: false,
+            has_dspark_mtp: false,
+            has_real_ple: true,
+            ple_meta: None,
+            layer_dhc,
+            layer_mlp_dhc,
+            final_dhc: Some(final_q8),
+            total_safetensors_bytes: 0,
+            draft_reserve_bytes: 0,
+            fingerprint: String::new(),
+        };
+
+        let s = summarize_manifest_dhc(&manifest).unwrap();
+        let hc_h = 4 * (cfg.hidden_size as usize);
+        let expected_bytes =
+            2 * dhc_block_weight_bytes(WeightQuant::W4A16G128, 256, 256, hc_h, true)
+                + 78 * dhc_block_weight_bytes(WeightQuant::Q8G128, 256, 256, hc_h, true)
+                + dhc_block_weight_bytes(WeightQuant::Q8G128, 320, 384, hc_h, false);
+        assert!(s.has_dynamic_hc);
+        assert_eq!(s.representative_quant, WeightQuant::Q8G128);
+        assert_eq!((s.max_lowrank, s.max_up_k_pad), (320, 384));
+        assert_eq!(s.total_weight_bytes, expected_bytes);
+
+        // Compare against uniform all-W4 DHC: 78 layer Q8 blocks (+156 MiB) + Q8 final block.
+        let cap = (15_744 - 426) * VRAM_MIB;
+        let mut p_w4 = VramBudgetParams::mixed_w3_gu_w4_dn(cap);
+        (
+            p_w4.max_ctx,
+            p_w4.lm_head_quant,
+            p_w4.dhc_lowrank,
+            p_w4.dhc_up_k_pad,
+        ) = (8_192, WeightQuant::Q8G128, 256, 256);
+        let e_w4 = est(&cfg, &p_w4, 1);
+
+        let p_q8_uniform = VramBudgetParams {
+            dhc_quant: WeightQuant::Q8G128,
+            ..p_w4
+        };
+        let e_q8_uniform = est(&cfg, &p_q8_uniform, 1);
+        assert_eq!(
+            e_q8_uniform.backbone_weights_bytes - e_w4.backbone_weights_bytes,
+            162 * VRAM_MIB
+        );
+        assert!(e_q8_uniform.recommended_hot_cap < 256);
+        assert!(
+            e_q8_uniform.fixed_vram_bytes
+                + e_q8_uniform.recommended_hot_cap * e_q8_uniform.expert_slot_bytes_all_layers
+                <= cap
+        );
+
+        let p_hetero = VramBudgetParams {
+            dhc_quant: s.representative_quant,
+            dhc_lowrank: s.max_lowrank,
+            dhc_up_k_pad: s.max_up_k_pad,
+            dhc_weights_bytes_override: Some(s.total_weight_bytes),
+            ..p_w4
+        };
+        let e_hetero = est(&cfg, &p_hetero, 1);
+        assert!(e_hetero.backbone_weights_bytes > e_w4.backbone_weights_bytes + 150 * VRAM_MIB);
+        assert!(e_hetero.recommended_hot_cap < 256);
     }
 }

@@ -881,6 +881,85 @@ fn dhc_and_ple_support_fp8_scales_and_prequant_autoround() {
         1.0,
         1e-4,
     );
+
+    // 3. AutoRound checkpoint keeping DHC blocks in BF16 preserves Q8_0 per block while PLE stays W4;
+    //    mixed attn/mlp, mixed down/up, and heterogeneous layer-0 W4 vs layer-1 Q8 are all tracked.
+    let hc0_a = "model.layers.0.attn_hyper_connection";
+    let hc0_m = "model.layers.0.mlp_hyper_connection";
+    let hc1_a = "model.layers.1.attn_hyper_connection";
+    let hc1_m = "model.layers.1.mlp_hyper_connection";
+    let fhc = "model.hyper_connection_mixer";
+    let mut mixed = ar_batch(&[
+        ("model.layers.0.mlp.experts.0.down_proj", 128, 128, 10, 0.25),
+        // Layer 0: attn_dhc fully pre-quantized W4; mlp_dhc mixed (down W4 + up BF16 -> Q8_0).
+        (
+            &format!("{hc0_a}.input_mix_weight_down"),
+            128,
+            512,
+            10,
+            0.25,
+        ),
+        (&format!("{hc0_a}.input_mix_weight_up"), 512, 128, 12, 0.25),
+        (
+            &format!("{hc0_m}.input_mix_weight_down"),
+            128,
+            512,
+            10,
+            0.25,
+        ),
+        // Layer 1: attn_dhc BF16 -> Q8_0; mlp_dhc fully pre-quantized W4 -> W4A16G128.
+        (
+            &format!("{hc1_m}.input_mix_weight_down"),
+            128,
+            512,
+            10,
+            0.25,
+        ),
+        (&format!("{hc1_m}.input_mix_weight_up"), 512, 128, 12, 0.25),
+    ]);
+    mixed.extend([
+        bf16_0(format!("{hc0_m}.input_mix_weight_up.weight"), &[512, 128]),
+        bf16_0(format!("{hc1_a}.input_mix_weight_down.weight"), &[128, 512]),
+        bf16_0(format!("{hc1_a}.input_mix_weight_up.weight"), &[512, 128]),
+        bf16_0(format!("{fhc}.input_mix_weight_down.weight"), &[128, 512]),
+        bf16_0(format!("{fhc}.input_mix_weight_up.weight"), &[512, 128]),
+        bf16_0("model.layers.1.ple.key_proj.weight", &[512, 128]),
+        bf16_0("model.layers.1.ple.value_proj.weight", &[128, 128]),
+        bf16_0(
+            "model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
+            &[4, 8],
+        ),
+    ]);
+    let mixed_dir = write_hf_dir(Some(cfg), &mixed);
+    let mm = inspect_hf_dir(mixed_dir.path()).unwrap();
+    assert_eq!(mm.layer_dhc[0].unwrap().dtype, TensorDType::W4A16G128);
+    assert_eq!(mm.layer_mlp_dhc[0].unwrap().dtype, TensorDType::Q8_0);
+    assert_eq!(mm.layer_dhc[1].unwrap().dtype, TensorDType::Q8_0);
+    assert_eq!(mm.layer_mlp_dhc[1].unwrap().dtype, TensorDType::W4A16G128);
+    assert_eq!(mm.final_dhc.unwrap().dtype, TensorDType::Q8_0);
+    assert_eq!(mm.ple_meta.unwrap().proj_dtype, TensorDType::W4A16G128);
+
+    // 4. Non-128-aligned lowrank (32 -> up_k_pad=128) keeps direct down path without FP32 roundtrip.
+    let pad_entries = [
+        bf16_fill("hc32.input_mix_weight_down.weight", &[32, 512], 0.5),
+        bf16_fill("hc32.input_mix_weight_up.weight", &[512, 32], 0.25),
+    ];
+    let pad_dir = write_hf_dir(None, &pad_entries);
+    let pad_loader = SafetensorsLoader::open(pad_dir.path()).unwrap();
+    let pad_dhc = load_dynamic_hc(&pad_loader, "hc32", true, false).unwrap();
+    assert_eq!(
+        (pad_dhc.dtype, pad_dhc.lowrank, pad_dhc.up_k_pad),
+        (TensorDType::Q8_0, 32, 128)
+    );
+    let up_unpacked = xedeek_hf::quant_ext::unpack_q8_g128(
+        bytemuck::cast_slice(&pad_dhc.up_qw),
+        bytemuck::cast_slice(&pad_dhc.up_sc),
+        512,
+        128,
+    )
+    .unwrap();
+    assert_approx(up_unpacked[0], 0.25, 1e-2);
+    assert_approx(up_unpacked[32], 0.0, 1e-6);
 }
 
 #[test]

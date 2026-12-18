@@ -65,12 +65,12 @@ def _quant_dequant_linear(w_bf16_f32: np.ndarray, *, use_q8: bool) -> np.ndarray
     return fake_quant_g128(w_bf16_f32, bits=8 if use_q8 else 4).astype(np.float64)
 
 
-def _quant_dequant_dhc_up(up_bf16_f32: np.ndarray, *, use_q8: bool) -> np.ndarray:
+def _quant_dequant_dhc_up(up_bf16_f32: np.ndarray) -> np.ndarray:
     rows, lowrank = up_bf16_f32.shape
     k_pad = ((lowrank + 127) // 128) * 128
     padded = np.zeros((rows, k_pad), dtype=np.float32)
     padded[:, :lowrank] = up_bf16_f32
-    return _quant_dequant_linear(padded, use_q8=use_q8)[:, :lowrank]
+    return _quant_dequant_linear(padded, use_q8=True)[:, :lowrank]
 
 
 def _run_dynamic_hc_f64(
@@ -588,8 +588,8 @@ def generate_synthetic_flash_next(
     tensors[f"{fhc_prefix}.input_mix_weight_down.weight"] = tensor_entry(fhc_down, as_bf16=True)
     tensors[f"{fhc_prefix}.input_mix_weight_up.weight"] = tensor_entry(fhc_up, as_bf16=True)
     weights["final_hc_norm"] = fhc_norm_p1.astype(np.float64)
-    weights["final_hc_down"] = _quant_dequant_linear(fhc_down, use_q8=use_q8_sensitive)
-    weights["final_hc_up"] = _quant_dequant_dhc_up(fhc_up, use_q8=use_q8_sensitive)
+    weights["final_hc_down"] = _quant_dequant_linear(fhc_down, use_q8=True)
+    weights["final_hc_up"] = _quant_dequant_dhc_up(fhc_up)
 
     for layer_idx in range(int(text_cfg["num_hidden_layers"])):
         p = f"model.language_model.layers.{layer_idx}"
@@ -608,8 +608,8 @@ def generate_synthetic_flash_next(
             tensors[f"{hp}.input_mix_weight_up.weight"] = tensor_entry(hc_up, as_bf16=True)
             tensors[f"{hp}.block_inject_weight.weight"] = tensor_entry(hc_inject)
             lw[f"{kind}_hc_norm"] = hc_norm_p1.astype(np.float64)
-            lw[f"{kind}_hc_down"] = _quant_dequant_linear(hc_down, use_q8=use_q8_sensitive)
-            lw[f"{kind}_hc_up"] = _quant_dequant_dhc_up(hc_up, use_q8=use_q8_sensitive)
+            lw[f"{kind}_hc_down"] = _quant_dequant_linear(hc_down, use_q8=True)
+            lw[f"{kind}_hc_up"] = _quant_dequant_dhc_up(hc_up)
             lw[f"{kind}_hc_inject"] = hc_inject.astype(np.float64)
 
         # Layer-1 Real PLE module

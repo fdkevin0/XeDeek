@@ -103,8 +103,12 @@ def fake_quant_g128(w_f32: np.ndarray, *, bits: int) -> np.ndarray:
         raise ValueError(f"G128 quant requires N%16==0 and K%128==0, got ({n}, {k})")
     qmin, qmax = (-127, 127) if bits == 8 else (-8, 7)
     w_grp = w.reshape(n, k // GROUP_SIZE, GROUP_SIZE)
-    scale_f32 = (np.max(np.abs(w_grp), axis=2) / float(qmax)).astype(np.float16).astype(np.float32)
-    inv_scale = np.where(scale_f32 > 0.0, 1.0 / scale_f32, 0.0)
+    scale_f32 = (
+        (np.max(np.abs(w_grp), axis=2) / np.float32(qmax)).astype(np.float16).astype(np.float32)
+    )
+    inv_scale = np.divide(
+        np.float32(1.0), scale_f32, out=np.zeros_like(scale_f32), where=scale_f32 > 0.0
+    )
     q = np.clip(np.rint(w_grp * inv_scale[:, :, None]), qmin, qmax).astype(np.int32)
     return (q.astype(np.float32) * scale_f32[:, :, None]).reshape(n, k)
 
