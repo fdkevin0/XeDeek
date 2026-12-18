@@ -614,6 +614,8 @@ impl SpeculativeDecoder {
                 (acc, hit_eos)
             } else {
                 let tv0 = Instant::now();
+                // Drain any in-flight VerifyCopy EPLB promotion before M=1 decode touches slot tables or staging.
+                self.vws.wait_pending_promo(model)?;
                 let wl = is_mtp && !greedy;
                 let (am, l_opt) = forward_single_token(model, cur_tok, pos, true, wl, true, false)?;
                 stats.verify_ms += ms_since(tv0);

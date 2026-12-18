@@ -400,6 +400,8 @@ impl Qwen4MtpRunner {
         self.run_mtp_moe(model, m)?;
         self.last_out_row = m - 1;
         if !compute_logits {
+            // Ensure async H2D from `h_embed_stage` / `h_y_cpu` completes before the next prefill subchunk rewrites them.
+            model.runtime.compute()?.synchronize()?;
             return Ok(None);
         }
 

@@ -483,6 +483,87 @@ impl<'a> MiscKernels<'a> {
         sink.launch_1d(k2, 16, 1, &args2, signal, &[])
     }
 
+    /// Launch single-stage ESIMD FP32 argmax (`vocab >= 1`, 64B-aligned `logits`, `vocab % 16 == 0` when `m > 1`).
+    pub fn gpu_argmax_f32_single<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        logits: u64,
+        out_token_ids: u64,
+        draft_vocab_map: Option<u64>,
+        m: i32,
+        vocab: i32,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        ensure_l0_arg!(
+            m > 0 && vocab > 0 && logits.is_multiple_of(64) && (m == 1 || (vocab % 16) == 0),
+            "gpu_argmax_f32_single requires m>0, vocab>0, 64B logits (and vocab%16==0 for m>1) (got m={m}, vocab={vocab})"
+        );
+        let kernel = self.0.hot_or_find(
+            Some(HotKernel::GpuArgmaxF32Single),
+            KernelUnit::EmbedSample,
+            |k| {
+                k.execution_env().simd_size == 1
+                    && k.name().contains("launch_gpu_argmax_f32")
+                    && k.name().contains("nd_itemILi2EEEE0_")
+            },
+        )?;
+        let args = launch_args![ptr: logits, i32: vocab, ptr: out_token_ids, opt: draft_vocab_map];
+        sink.launch_2d(kernel, (64, 1), (1, m as u32), &args, signal, wait)
+    }
+
+    /// Launch 2-stage 32-WG ESIMD FP32 argmax (`1 <= m <= 16`, `vocab >= 32768`, 64B-aligned `logits`,
+    /// `vocab % 16 == 0` when `m > 1`, `scratch_vals` and `scratch_idxs` at least `m * 32 * 4` bytes each).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors flat Level-Zero ESIMD 2-stage argmax ABI"
+    )]
+    pub fn gpu_argmax_f32_2stage<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        logits: u64,
+        out_token_ids: u64,
+        draft_vocab_map: Option<u64>,
+        scratch_vals: u64,
+        scratch_idxs: u64,
+        m: i32,
+        vocab: i32,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        ensure_l0_arg!(
+            (1..=16).contains(&m)
+                && vocab >= 32_768
+                && logits.is_multiple_of(64)
+                && (m == 1 || (vocab % 16) == 0),
+            "gpu_argmax_f32_2stage requires 1<=m<=16, vocab>=32768, 64B logits (and vocab%16==0 for m>1) (got m={m}, vocab={vocab})"
+        );
+        let k1 = self.0.hot_or_find(
+            Some(HotKernel::GpuArgmaxF32Stage1),
+            KernelUnit::EmbedSample,
+            |k| {
+                k.execution_env().simd_size == 1
+                    && k.name().contains("launch_gpu_argmax_f32")
+                    && k.name().ends_with("nd_itemILi2EEEE_")
+            },
+        )?;
+        let k2 = self.0.hot_or_find(
+            Some(HotKernel::GpuArgmaxF32Stage2),
+            KernelUnit::EmbedSample,
+            |k| {
+                k.execution_env().simd_size == 1
+                    && k.name().contains("launch_gpu_argmax_f32")
+                    && k.name().ends_with("nd_itemILi1EEEE_")
+            },
+        )?;
+        let args1 = launch_args![ptr: logits, i32: vocab, ptr: scratch_vals, ptr: scratch_idxs];
+        sink.launch_2d(k1, (16, 1), (32, m as u32), &args1, None, wait)?;
+        let args2 = launch_args![
+            i32: m, ptr: scratch_vals, ptr: scratch_idxs, i32: vocab, ptr: out_token_ids, opt: draft_vocab_map,
+        ];
+        sink.launch_1d(k2, 16, 1, &args2, signal, &[])
+    }
+
     /// Launch ESIMD Top-64 FP16 logit extraction (`d_topk_vals[m, 64]`, `d_topk_ids[m, 64]`).
     pub fn gpu_topk64_logits_f16<S: ComputeSink + ?Sized>(
         &self,

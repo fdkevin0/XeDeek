@@ -164,6 +164,9 @@ define_hot_kernels! {
     GpuArgmaxF16Single [1] => 0,
     GpuArgmaxF16Stage1 [1] => 0,
     GpuArgmaxF16Stage2 [1] => 0,
+    GpuArgmaxF32Single [1] => 0,
+    GpuArgmaxF32Stage1 [1] => 0,
+    GpuArgmaxF32Stage2 [1] => 0,
     F16ToF32Vec8 [1] => 0,
     F16ToF32Scalar [1] => 0,
     Q8LmHeadVerify { m_idx: usize, sk4: bool } [14] => m_idx * 2 + sk4 as usize,
@@ -661,6 +664,15 @@ fn resolve_norms_and_embed(t: &mut HotTable<'_>) {
     t.pred(H::GpuArgmaxF16Stage2, U::EmbedSample, |k| {
         is_esimd_sub(k, "launch_gpu_argmax_f16") && k.name.ends_with("nd_itemILi1EEEE_")
     });
+    t.pred(H::GpuArgmaxF32Single, U::EmbedSample, |k| {
+        is_esimd_sub(k, "launch_gpu_argmax_f32") && k.name.contains("nd_itemILi2EEEE0_")
+    });
+    t.pred(H::GpuArgmaxF32Stage1, U::EmbedSample, |k| {
+        is_esimd_sub(k, "launch_gpu_argmax_f32") && k.name.ends_with("nd_itemILi2EEEE_")
+    });
+    t.pred(H::GpuArgmaxF32Stage2, U::EmbedSample, |k| {
+        is_esimd_sub(k, "launch_gpu_argmax_f32") && k.name.ends_with("nd_itemILi1EEEE_")
+    });
     t.pred(H::F16ToF32Vec8, U::EmbedSample, |k| {
         k.name.contains("launch_f16_to_f32") && k.name.contains("nd_item")
     });
@@ -796,7 +808,7 @@ mod tests {
 
     #[test]
     fn hot_kernel_indices_are_bijective_and_resolve_parity() {
-        assert_eq!(HOT_KERNEL_COUNT, 638);
+        assert_eq!(HOT_KERNEL_COUNT, 641);
         let mut units: [Vec<KernelMeta<'_>>; KernelUnit::ALL.len()] =
             std::array::from_fn(|_| Vec::new());
         units[KernelUnit::W4a16Gemv.id() as usize] = vec![

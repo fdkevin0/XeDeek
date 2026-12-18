@@ -37,6 +37,17 @@ inline sycl::event launch_gpu_argmax_f16(sycl::queue& q, const sycl::half* logit
                                vocab);
 }
 
+sycl::event launch_gpu_argmax_f32(sycl::queue& q, const float* logits, int32_t* out_token_ids,
+                                  const uint32_t* draft_vocab_map, float* scratch_vals,
+                                  int32_t* scratch_idxs, int m, int vocab);
+
+inline sycl::event launch_gpu_argmax_f32(sycl::queue& q, const float* logits,
+                                         int32_t* out_token_ids, int m, int vocab,
+                                         const uint32_t* draft_vocab_map = nullptr) {
+  return launch_gpu_argmax_f32(q, logits, out_token_ids, draft_vocab_map, nullptr, nullptr, m,
+                               vocab);
+}
+
 // FP16->FP32 conversion helper.
 sycl::event launch_f16_to_f32(sycl::queue& q, const sycl::half* src, float* dst, size_t n_elems);
 

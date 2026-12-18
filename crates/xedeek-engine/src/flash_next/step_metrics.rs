@@ -489,8 +489,8 @@ impl EngineStepTracker {
         for (dst, v) in self.acc_ns.iter_mut().zip(delta.counters.ns) {
             *dst += v;
         }
-        for i in 0..5 {
-            self.acc_cnt[i] += c[i];
+        for (dst, &v) in self.acc_cnt[..5].iter_mut().zip(&c[..5]) {
+            *dst += v;
         }
         self.acc_l0_waits.0 += delta.l0_d.event_waits;
         self.acc_l0_waits.1 += delta.l0_d.event_futex_fallbacks;

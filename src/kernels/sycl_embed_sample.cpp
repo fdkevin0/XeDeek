@@ -197,10 +197,10 @@ ESIMD_INLINE void argmax_reduce_lanes(const esimd::simd<float, N>& vals,
   win_i = esimd::hmin<int32_t>(cands);
 }
 
-template <int kThreads, int kBlocks>
-ESIMD_INLINE bool argmax_f16_wg_reduce(sycl::nd_item<2> item, const sycl::half* logits, int vocab,
-                                       int& row_out, int& blk_out, float& win_v_out,
-                                       int32_t& win_i_out) {
+template <typename LogitT, int kThreads, int kBlocks>
+ESIMD_INLINE bool argmax_wg_reduce(sycl::nd_item<2> item, const LogitT* logits, int vocab,
+                                   int& row_out, int& blk_out, float& win_v_out,
+                                   int32_t& win_i_out) {
   constexpr uint32_t kSlmIdxsOff = kThreads * sizeof(float);
   constexpr float kNegInf = -std::numeric_limits<float>::infinity();
   esimd::slm_init<kSlmIdxsOff + kThreads * sizeof(int32_t)>();
@@ -208,7 +208,7 @@ ESIMD_INLINE bool argmax_f16_wg_reduce(sycl::nd_item<2> item, const sycl::half* 
   const int row = static_cast<int>(item.get_group(0));
   const int blk = (kBlocks > 1) ? static_cast<int>(item.get_group(1)) : 0;
   const int lid = static_cast<int>(item.get_local_id(1));
-  const sycl::half* row_ptr = logits + static_cast<size_t>(row) * vocab;
+  const LogitT* row_ptr = logits + static_cast<size_t>(row) * vocab;
   row_out = row;
   blk_out = blk;
 
@@ -218,8 +218,15 @@ ESIMD_INLINE bool argmax_f16_wg_reduce(sycl::nd_item<2> item, const sycl::half* 
   const int total_vec64 = vocab / 64;
   for (int vidx = blk * kThreads + lid; vidx < total_vec64; vidx += kBlocks * kThreads) {
     const int base_id = vidx * 64;
-    const esimd::simd<float, 64> v =
-        esimd::block_load<sycl::half, 64>(row_ptr + base_id, xedeek::esimd_lsc::kLoadStream64);
+    esimd::simd<float, 64> v;
+    if constexpr (std::is_same_v<LogitT, sycl::half>) {
+      v = esimd::block_load<sycl::half, 64>(row_ptr + base_id, xedeek::esimd_lsc::kLoadStream64);
+    } else {
+      v.select<32, 1>(0) =
+          esimd::block_load<float, 32>(row_ptr + base_id, xedeek::esimd_lsc::kLoadStream64);
+      v.select<32, 1>(32) =
+          esimd::block_load<float, 32>(row_ptr + base_id + 32, xedeek::esimd_lsc::kLoadStream64);
+    }
     const esimd::simd_mask<64> better = (v > best_vec);
     best_vec.merge(v, better);
     best_idx.merge(lanes64 + base_id, better);
@@ -227,6 +234,17 @@ ESIMD_INLINE bool argmax_f16_wg_reduce(sycl::nd_item<2> item, const sycl::half* 
   float my_max = kNegInf;
   int32_t my_idx = vocab;
   argmax_reduce_lanes<64>(best_vec, best_idx, vocab, my_max, my_idx);
+  if constexpr (!std::is_same_v<LogitT, sycl::half>) {
+    if (blk == 0 && lid == 0) {
+      for (int id = total_vec64 * 64; id < vocab; ++id) {
+        const float val = row_ptr[id];
+        if (val > my_max || (val == my_max && id < my_idx)) {
+          my_max = val;
+          my_idx = id;
+        }
+      }
+    }
+  }
   esimd::slm_scalar_store<float>(static_cast<uint32_t>(lid) * sizeof(float), my_max);
   esimd::slm_scalar_store<int32_t>(kSlmIdxsOff + static_cast<uint32_t>(lid) * sizeof(int32_t),
                                    my_idx);
@@ -744,8 +762,66 @@ sycl::event launch_gpu_argmax_f16(sycl::queue& q, const sycl::half* logits, int3
                      int row = 0, blk = 0;
                      float win_v = 0.0f;
                      int32_t win_i = 0;
-                     if (argmax_f16_wg_reduce<kThreads, kBlocks>(item, logits, vocab, row, blk,
-                                                                 win_v, win_i)) {
+                     if (argmax_wg_reduce<sycl::half, kThreads, kBlocks>(item, logits, vocab, row,
+                                                                         blk, win_v, win_i)) {
+                       const size_t off = static_cast<size_t>(row) * kBlocks + blk;
+                       scratch_vals[off] = win_v;
+                       scratch_idxs[off] = win_i;
+                     }
+                   });
+    return q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(16), sycl::range<1>(16)),
+        [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+          const int row = static_cast<int>(item.get_local_id(0));
+          if (row >= m) return;
+          const size_t off = static_cast<size_t>(row) * kBlocks;
+          float win_v = 0.0f;
+          int32_t raw_id = 0;
+          argmax_reduce_lanes<kBlocks>(esimd::block_load<float, kBlocks>(scratch_vals + off),
+                                       esimd::block_load<int32_t, kBlocks>(scratch_idxs + off),
+                                       vocab, win_v, raw_id);
+          if (raw_id >= vocab) raw_id = 0;
+          out_token_ids[row] =
+              (draft_vocab_map != nullptr) ? static_cast<int32_t>(draft_vocab_map[raw_id]) : raw_id;
+        });
+  }
+
+  constexpr int kThreads = 64;
+  return q.parallel_for(sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(m), kThreads),
+                                          sycl::range<2>(1, kThreads)),
+                        [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+                          int row = 0, blk = 0;
+                          float win_v = 0.0f;
+                          int32_t raw_id = 0;
+                          if (argmax_wg_reduce<sycl::half, kThreads, 1>(item, logits, vocab, row,
+                                                                        blk, win_v, raw_id)) {
+                            if (raw_id >= vocab) raw_id = 0;
+                            out_token_ids[row] = (draft_vocab_map != nullptr)
+                                                     ? static_cast<int32_t>(draft_vocab_map[raw_id])
+                                                     : raw_id;
+                          }
+                        });
+}
+
+sycl::event launch_gpu_argmax_f32(sycl::queue& q, const float* logits, int32_t* out_token_ids,
+                                  const uint32_t* draft_vocab_map, float* scratch_vals,
+                                  int32_t* scratch_idxs, int m, int vocab) {
+  if (m <= 0 || vocab <= 0 || logits == nullptr || out_token_ids == nullptr) return sycl::event{};
+  if ((reinterpret_cast<uintptr_t>(logits) % 64u) != 0u || (m > 1 && (vocab % 16) != 0)) {
+    throw std::invalid_argument(
+        "launch_gpu_argmax_f32 requires 64B logits (and vocab%16==0 for m>1)");
+  }
+  if (scratch_vals != nullptr && scratch_idxs != nullptr && vocab >= 32768 && m <= 16) {
+    constexpr int kBlocks = 32;
+    constexpr int kThreads = 16;
+    q.parallel_for(sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(m), kBlocks * kThreads),
+                                     sycl::range<2>(1, kThreads)),
+                   [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+                     int row = 0, blk = 0;
+                     float win_v = 0.0f;
+                     int32_t win_i = 0;
+                     if (argmax_wg_reduce<float, kThreads, kBlocks>(item, logits, vocab, row, blk,
+                                                                    win_v, win_i)) {
                        const size_t off = static_cast<size_t>(row) * kBlocks + blk;
                        scratch_vals[off] = win_v;
                        scratch_idxs[off] = win_i;
@@ -776,7 +852,7 @@ sycl::event launch_gpu_argmax_f16(sycl::queue& q, const sycl::half* logits, int3
         int row = 0, blk = 0;
         float win_v = 0.0f;
         int32_t raw_id = 0;
-        if (argmax_f16_wg_reduce<kThreads, 1>(item, logits, vocab, row, blk, win_v, raw_id)) {
+        if (argmax_wg_reduce<float, kThreads, 1>(item, logits, vocab, row, blk, win_v, raw_id)) {
           if (raw_id >= vocab) raw_id = 0;
           out_token_ids[row] =
               (draft_vocab_map != nullptr) ? static_cast<int32_t>(draft_vocab_map[raw_id]) : raw_id;

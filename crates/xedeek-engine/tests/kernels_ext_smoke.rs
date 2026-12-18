@@ -1100,3 +1100,186 @@ fn moe_w4a16_gate_up_swiglu_grouped_splitk1_bn4_matches_scalar_ref() {
         errs[3]
     );
 }
+
+/// Regression test proving FP32 `q8_lm_head` + `gpu_argmax_f32_{single,2stage}` preserves a
+/// sub-FP16-ULP logit margin (`2 / 2048 = 0.0009765625` at `4.18359375`) where FP16 logits tie
+/// and flip argmax to the lower token ID (`49 < 185`), including non-64-aligned tail vocabs.
+#[test]
+fn q8_lm_head_fp32_breaks_sub_fp16_ulp_margin_without_lower_id_tie() {
+    use xedeek_core::quant::q8::quantize_pack_q8_g128;
+    use xedeek_l0::MiscKernels;
+
+    let Some((ctx, catalog, mut rt)) = try_open_l0() else {
+        return;
+    };
+
+    const VOCAB: usize = 256;
+    const HIDDEN: usize = 128;
+    const SCALE: f32 = 1.0 / 2048.0; // exact power-of-2 FP16 scale
+    const W_MAX: f32 = 127.0 * SCALE;
+    const LARGE_VOCAB: usize = 32_781; // >= 32768 with non-64-aligned 13-element tail
+
+    let x_f16 = [f16::from_f32(1.0).to_bits(); HIDDEN];
+    let mut w_f32 = vec![0.0f32; VOCAB * HIDDEN];
+    // Row 49: 67 * 127 + 57 = 8566 -> exact dot = 8566 / 2048 = 4.1826171875 (FP16 = 4.18359375)
+    w_f32[49 * HIDDEN..49 * HIDDEN + 67].fill(W_MAX);
+    w_f32[49 * HIDDEN + 67] = 57.0 * SCALE;
+    // Row 185: 67 * 127 + 59 = 8568 -> exact dot = 8568 / 2048 = 4.18359375 (FP16 = 4.18359375)
+    w_f32[185 * HIDDEN..185 * HIDDEN + 67].fill(W_MAX);
+    w_f32[185 * HIDDEN + 67] = 59.0 * SCALE;
+
+    // Non-64-aligned large FP32 logit vector: row 49 = 4.1826171875, tail row 32_775 = 4.18359375.
+    let mut large_logits = vec![-1.0f32; LARGE_VOCAB];
+    large_logits[49] = 8566.0 * SCALE;
+    large_logits[32_775] = 8568.0 * SCALE;
+
+    // Tiny non-64-aligned vocab (v = 17 < 64): exact tie at indices 3 and 15 must pick lower ID 3.
+    let mut tiny_logits = vec![-2.0f32; 17];
+    tiny_logits[3] = 8568.0 * SCALE;
+    tiny_logits[15] = 8568.0 * SCALE;
+
+    let (qw, sc) = quantize_pack_q8_g128(&w_f32, VOCAB, HIDDEN).unwrap();
+    let d_x = upload_slice(&ctx, &mut rt, &x_f16);
+    let d_qw = upload_slice(&ctx, &mut rt, &qw);
+    let d_sc = upload_slice(&ctx, &mut rt, &sc);
+    let d_large_f32 = upload_slice(&ctx, &mut rt, &large_logits);
+    let d_tiny_f32 = upload_slice(&ctx, &mut rt, &tiny_logits);
+    let d_logits_f16 = DeviceBuffer::alloc_aligned(&ctx, VOCAB * 2).unwrap();
+    let d_out_tok_f16 = DeviceBuffer::alloc_aligned(&ctx, 64).unwrap();
+    let d_logits_f32 = DeviceBuffer::alloc_aligned(&ctx, VOCAB * 4).unwrap();
+    let d_out_tok_f32 = DeviceBuffer::alloc_aligned(&ctx, 64).unwrap();
+    let d_out_tok_2stage = DeviceBuffer::alloc_aligned(&ctx, 64).unwrap();
+    let d_out_tok_tiny = DeviceBuffer::alloc_aligned(&ctx, 64).unwrap();
+    let d_scratch_vals = DeviceBuffer::alloc_aligned(&ctx, 2048).unwrap();
+    let d_scratch_idxs = DeviceBuffer::alloc_aligned(&ctx, 2048).unwrap();
+
+    {
+        let sink = rt.compute().unwrap();
+        let misc = MiscKernels::new(&catalog);
+        W4a16Kernels::new(&catalog)
+            .q8_g128_linear_f16(
+                sink,
+                d_x.device_addr(),
+                d_qw.device_addr(),
+                d_sc.device_addr(),
+                d_logits_f16.device_addr(),
+                1,
+                VOCAB as i32,
+                HIDDEN as i32,
+                None,
+                &[],
+            )
+            .unwrap();
+        misc.gpu_argmax_f16_single(
+            sink,
+            d_logits_f16.device_addr(),
+            d_out_tok_f16.device_addr(),
+            None,
+            1,
+            VOCAB as i32,
+            None,
+            &[],
+        )
+        .unwrap();
+        q8_lm_head(
+            &catalog,
+            sink,
+            d_x.device_addr(),
+            d_qw.device_addr(),
+            d_sc.device_addr(),
+            d_logits_f32.device_addr(),
+            1,
+            VOCAB as i32,
+            HIDDEN as i32,
+        )
+        .unwrap();
+        misc.gpu_argmax_f32_single(
+            sink,
+            d_logits_f32.device_addr(),
+            d_out_tok_f32.device_addr(),
+            None,
+            1,
+            VOCAB as i32,
+            None,
+            &[],
+        )
+        .unwrap();
+        misc.gpu_argmax_f32_2stage(
+            sink,
+            d_large_f32.device_addr(),
+            d_out_tok_2stage.device_addr(),
+            None,
+            d_scratch_vals.device_addr(),
+            d_scratch_idxs.device_addr(),
+            1,
+            LARGE_VOCAB as i32,
+            None,
+            &[],
+        )
+        .unwrap();
+        misc.gpu_argmax_f32_single(
+            sink,
+            d_tiny_f32.device_addr(),
+            d_out_tok_tiny.device_addr(),
+            None,
+            1,
+            17,
+            None,
+            &[],
+        )
+        .unwrap();
+        sink.synchronize().unwrap();
+    }
+
+    let f16_bytes = download_bytes(&ctx, &mut rt, &d_logits_f16, VOCAB * 2);
+    let f16_logits: &[u16] = bytemuck::cast_slice(&f16_bytes);
+    let f16_argmax = i32::from_le_bytes(
+        download_bytes(&ctx, &mut rt, &d_out_tok_f16, 4)[..4]
+            .try_into()
+            .unwrap(),
+    );
+
+    let f32_bytes = download_bytes(&ctx, &mut rt, &d_logits_f32, VOCAB * 4);
+    let f32_logits: &[f32] = bytemuck::cast_slice(&f32_bytes);
+    let f32_argmax_single = i32::from_le_bytes(
+        download_bytes(&ctx, &mut rt, &d_out_tok_f32, 4)[..4]
+            .try_into()
+            .unwrap(),
+    );
+    let f32_argmax_2stage = i32::from_le_bytes(
+        download_bytes(&ctx, &mut rt, &d_out_tok_2stage, 4)[..4]
+            .try_into()
+            .unwrap(),
+    );
+    let f32_argmax_tiny = i32::from_le_bytes(
+        download_bytes(&ctx, &mut rt, &d_out_tok_tiny, 4)[..4]
+            .try_into()
+            .unwrap(),
+    );
+
+    let tied_f16 = f16::from_f32(8568.0 * SCALE).to_bits();
+    assert_eq!(
+        f16_logits[49], tied_f16,
+        "FP16 row 49 should round to 4.18359375"
+    );
+    assert_eq!(
+        f16_logits[185], tied_f16,
+        "FP16 row 185 should round to 4.18359375"
+    );
+    assert_eq!(f16_argmax, 49, "FP16 tie-break should pick lower ID 49");
+
+    assert_eq!(f32_logits[49], 8566.0 * SCALE, "FP32 row 49 mismatch");
+    assert_eq!(f32_logits[185], 8568.0 * SCALE, "FP32 row 185 mismatch");
+    assert_eq!(
+        f32_argmax_single, 185,
+        "FP32 single-stage argmax must pick true winner 185"
+    );
+    assert_eq!(
+        f32_argmax_2stage, 32_775,
+        "FP32 2-stage argmax must pick tail winner 32775 over 49"
+    );
+    assert_eq!(
+        f32_argmax_tiny, 3,
+        "FP32 single-stage argmax must break exact tie to lower ID 3"
+    );
+}

@@ -593,11 +593,12 @@ pub(crate) fn restore_snapshot_slot(
     };
 
     let (k_plan, s_plan) = make_kv_plans(&page_table, use_paged_vram, dims);
-    for l in 0..model.layers.len() {
-        if model.layers[l].is_gdn {
+    let layers = std::sync::Arc::clone(&model.layers);
+    for (dl, &k_idx) in layers.iter().zip(&k_idx_slices) {
+        if dl.is_gdn {
             continue;
         }
-        let qi = model.layers[l].qsa_idx as usize;
+        let qi = dl.qsa_idx as usize;
         let (k_len, s_len) = (layout.qsa_k_bytes_per_layer, layout.qsa_s_bytes_per_layer);
         let (k_cur, v_off) = (cur, align64(cur + k_len));
         let kv = &mut model.kv_layers[qi];
@@ -659,7 +660,6 @@ pub(crate) fn restore_snapshot_slot(
         }
         cur = align64(vs_off + s_len);
 
-        let k_idx = k_idx_slices[l];
         if k_idx.addr != 0 {
             let copy_b = layout.qsa_idx_bytes_per_layer.min(k_idx.alloc.size);
             if copy_b > 0 {

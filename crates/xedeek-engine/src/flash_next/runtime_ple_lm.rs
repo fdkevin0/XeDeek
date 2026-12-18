@@ -1,12 +1,13 @@
 //! Layer-1 PLE N-gram execution and Final LM Head / argmax helpers split from `runtime_ops.rs`.
 
-use xedeek_l0::Event;
+use xedeek_l0::{DeviceArena, Event, ImmediateList, PinnedHostBuffer};
 
-use crate::flash_next::kernels::{f16_to_f32, hc_input_mix, real_ple_gate_conv_add};
+use crate::flash_next::kernels::{f16_to_f32, hc_input_mix, q8_lm_head, real_ple_gate_conv_add};
 use crate::flash_next::model_config_types::{OP_TAG_LM_HEAD_ARGMAX, OP_TAG_PLE_EMBED};
 use crate::flash_next::model_types::{DevSlice, LoadedModel, MAX_FLASH_NEXT_BATCH_SIZE};
 use crate::flash_next::prep::ple_table::PleNgramWindow;
 use crate::flash_next::runtime_ops::run_dynamic_hc_input;
+use crate::lm_head::WeightQuant;
 use crate::EngineError;
 
 const NO_WAIT: &[&Event] = &[];
@@ -262,7 +263,24 @@ pub fn run_ple_batch_slots(
     launch_ple_gpu_batch(model, slots)
 }
 
+fn read_dev_i32(
+    arena: &DeviceArena,
+    list: &mut ImmediateList,
+    src: DevSlice,
+    stage: &mut PinnedHostBuffer,
+) -> Result<i32, EngineError> {
+    src.copy_d2h(arena, list, stage, 0, 4, None, NO_WAIT)?;
+    list.synchronize()?;
+    let b: [u8; 4] = stage.as_bytes()[..4]
+        .try_into()
+        .map_err(|_| EngineError::Runtime("invalid out_token bytes".into()))?;
+    Ok(i32::from_le_bytes(b))
+}
+
 /// Runs Final 4-stream collapse (`final_dhc` or mean `[0.25; 4]`) -> FinalNorm -> LM Head -> Argmax/Logits.
+///
+/// `Q8_0` LM heads emit exact FP32 logits directly into `ws.logits_f32` (avoiding FP16 rounding ties),
+/// matching [`crate::lm_head::LmHeadDevice::forward_last_token`].
 pub fn run_last_token_lm_head(
     model: &mut LoadedModel,
     last_x_hc: DevSlice,
@@ -290,44 +308,65 @@ pub fn run_last_token_lm_head(
         xedeek_l0::MiscKernels::new(cat).rmsnorm(l, xin, fnw, nrm, 1, h, eps, None, NO_WAIT)?;
     }
 
+    let lm = model.lm_head;
     let (cat, arena, l) = (
         &model.catalog,
         &model.workspace_arena,
         model.runtime.compute()?,
     );
     l.set_profile_tag(OP_TAG_LM_HEAD_ARGMAX);
-    model
-        .lm_head
-        .linear_f16(cat, l, ws.norm.addr, ws.logits_f16.addr, 1)?;
-    if !want_logits {
-        let misc = xedeek_l0::MiscKernels::new(cat);
-        let (lf16, out, av, ai) = (
-            ws.logits_f16.addr,
-            ws.out_token.addr,
-            ws.argmax_vals.addr,
-            ws.argmax_idxs.addr,
-        );
-        if v >= 32_768 && (v % 64) == 0 && lf16.is_multiple_of(64) {
-            misc.gpu_argmax_f16_2stage(l, lf16, out, None, av, ai, 1, v, None, NO_WAIT)?;
-        } else {
-            misc.gpu_argmax_f16_single(l, lf16, out, None, 1, v, None, NO_WAIT)?;
+    if lm.quant == WeightQuant::Q8G128 {
+        q8_lm_head(
+            cat,
+            l,
+            ws.norm.addr,
+            lm.w.addr,
+            lm.s.addr,
+            ws.logits_f32.addr,
+            1,
+            lm.out_features,
+            lm.in_features,
+        )?;
+        if !want_logits {
+            let misc = xedeek_l0::MiscKernels::new(cat);
+            let (lf32, out, av, ai) = (
+                ws.logits_f32.addr,
+                ws.out_token.addr,
+                ws.argmax_vals.addr,
+                ws.argmax_idxs.addr,
+            );
+            if v >= 32_768 && lf32.is_multiple_of(64) {
+                misc.gpu_argmax_f32_2stage(l, lf32, out, None, av, ai, 1, v, None, NO_WAIT)?;
+            } else {
+                misc.gpu_argmax_f32_single(l, lf32, out, None, 1, v, None, NO_WAIT)?;
+            }
+            return read_dev_i32(arena, l, ws.out_token, &mut model.h_out_tok).map(|t| (t, None));
         }
-        let h_tok = &mut model.h_out_tok;
-        ws.out_token
-            .copy_d2h(arena, l, h_tok, 0, 4, None, NO_WAIT)?;
-        l.synchronize()?;
-        let b: [u8; 4] = h_tok.as_bytes()[..4]
-            .try_into()
-            .map_err(|_| EngineError::Runtime("invalid out_token bytes".into()))?;
-        return Ok((i32::from_le_bytes(b), None));
+    } else {
+        lm.linear_f16(cat, l, ws.norm.addr, ws.logits_f16.addr, 1)?;
+        if !want_logits {
+            let misc = xedeek_l0::MiscKernels::new(cat);
+            let (lf16, out, av, ai) = (
+                ws.logits_f16.addr,
+                ws.out_token.addr,
+                ws.argmax_vals.addr,
+                ws.argmax_idxs.addr,
+            );
+            if v >= 32_768 && (v % 64) == 0 && lf16.is_multiple_of(64) {
+                misc.gpu_argmax_f16_2stage(l, lf16, out, None, av, ai, 1, v, None, NO_WAIT)?;
+            } else {
+                misc.gpu_argmax_f16_single(l, lf16, out, None, 1, v, None, NO_WAIT)?;
+            }
+            return read_dev_i32(arena, l, ws.out_token, &mut model.h_out_tok).map(|t| (t, None));
+        }
+        f16_to_f32(cat, l, ws.logits_f16.addr, ws.logits_f32.addr, v as u64)?;
     }
-    f16_to_f32(cat, l, ws.logits_f16.addr, ws.logits_f32.addr, v as u64)?;
     let (nb, h_log) = ((v as usize) * 4, &mut model.h_logits);
     ws.logits_f32
         .copy_d2h(arena, l, h_log, 0, nb, None, NO_WAIT)?;
     l.synchronize()?;
     let logits: Vec<f32> = bytemuck::cast_slice(&h_log.as_bytes()[..nb]).to_vec();
-    Ok((argmax_tie_smallest(&logits), Some(logits)))
+    Ok((argmax_tie_smallest(&logits), want_logits.then_some(logits)))
 }
 
 pub(crate) use crate::causal_target::argmax_tie_smallest;

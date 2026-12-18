@@ -14,10 +14,10 @@ pub use crate::kernels::{
     moe_router_512_topk_with_hot_pack, moe_w3a16_down_accum,
     moe_w4a16_down_grouped_accum_hc_inject, moe_w4a16_gate_up_swiglu, SharedGuFusedArgs,
 };
-pub use crate::lm_head::f16_to_f32;
 use crate::lm_head::{
     dispatch_linear_f16, dispatch_qkv_nvfp4, dispatch_qkv_nvfp4_arena, WeightQuant,
 };
+pub use crate::lm_head::{f16_to_f32, q8_lm_head};
 
 #[inline]
 fn hc_esimd<'a>(cat: &'a KernelCatalog, hot: HotKernel, sym: &str) -> L0Result<&'a Kernel> {

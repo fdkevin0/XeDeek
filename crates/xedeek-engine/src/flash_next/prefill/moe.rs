@@ -614,9 +614,12 @@ fn lbl_phase_b(
         let mb = &mut lbl_ws.h_hot_meta[hbank].as_bytes_mut()[..SIZEOF_PREFILL_MOE_META];
         let mut meta = MoeMetaMut::from_bytes_mut(mb, PREFILL_META_MAX_GROUPS, PREFILL_CHUNK_M, cm);
         let (mut ng, mut next_pid) = (0usize, 0i32);
-        for e in 0..num_e {
-            let cnt = sc.chunk_hot_cnt[e];
-            if cnt <= 0 || sr[e] < 0 {
+        for (e, (&cnt, &slot)) in sc.chunk_hot_cnt[..num_e]
+            .iter()
+            .zip(&sr[..num_e])
+            .enumerate()
+        {
+            if cnt <= 0 || slot < 0 {
                 continue;
             }
             (sc.hot_grp_base[e], sc.hot_pair_base[e], sc.hot_cur[e]) = (ng as i32, next_pid, 0);
@@ -624,7 +627,7 @@ fn lbl_phase_b(
                 if ng >= PREFILL_META_MAX_GROUPS {
                     break;
                 }
-                meta.group_slots[ng] = i32::from(sr[e]);
+                meta.group_slots[ng] = i32::from(slot);
                 meta.group_tok_cnt[ng] = (cnt as usize - p).min(PREFILL_META_GROUP_STRIDE) as i32;
                 ng += 1;
             }
