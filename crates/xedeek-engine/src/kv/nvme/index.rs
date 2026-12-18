@@ -18,7 +18,8 @@ pub struct NvmeIndex {
     entries: HashMap<PrefixHash, DiskCheckpointMeta>,
     block_refs: HashMap<PrefixHash, BlockRef>,
     total_disk_bytes: u64,
-    dirty: bool,
+    generation: u64,
+    persisted_generation: u64,
 }
 
 impl NvmeIndex {
@@ -44,7 +45,7 @@ impl NvmeIndex {
     }
     /// Whether in-memory metadata (such as hit counts) has unpersisted edits.
     pub const fn is_dirty(&self) -> bool {
-        self.dirty
+        self.generation != self.persisted_generation
     }
     /// Returns `true` if `block_hash` is already persisted and live in the content-addressed pool.
     pub fn has_block(&self, block_hash: PrefixHash) -> bool {
@@ -54,9 +55,22 @@ impl NvmeIndex {
     pub fn get(&self, hash: PrefixHash) -> Option<&DiskCheckpointMeta> {
         self.entries.get(&hash)
     }
-    /// Clears the dirty flag after `index.bin` has been durably persisted.
-    pub fn mark_clean(&mut self) {
-        self.dirty = false;
+
+    pub(super) fn mark_changed(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Returns the generation and bytes to publish together, skipping unchanged snapshots.
+    pub fn dirty_snapshot(&self) -> Option<(u64, Vec<u8>)> {
+        self.is_dirty()
+            .then(|| (self.generation, self.encode_snapshot()))
+    }
+
+    /// Acknowledges only the snapshot written to disk. Hits during publication stay dirty.
+    pub fn mark_persisted(&mut self, generation: u64) {
+        if self.generation == generation {
+            self.persisted_generation = generation;
+        }
     }
 
     fn retain_blocks(&mut self, hashes: &[PrefixHash], sizes: &[u64]) {
@@ -99,6 +113,7 @@ impl NvmeIndex {
         self.retain_blocks(&meta.block_hashes, sizes);
         if let Some(prev) = self.entries.insert(hash, meta) {
             self.release_blocks(&prev.block_hashes, &mut Vec::new());
+            self.mark_changed();
         }
     }
 
@@ -126,7 +141,7 @@ impl NvmeIndex {
         } else {
             self.entries.insert(hash, meta);
         }
-        self.dirty = true;
+        self.mark_changed();
         unlinked
     }
 
@@ -135,7 +150,7 @@ impl NvmeIndex {
         if let Some(e) = self.entries.get_mut(&hash) {
             e.last_access_epoch_s = now_s;
             e.hit_count = e.hit_count.saturating_add(1);
-            self.dirty = true;
+            self.mark_changed();
         }
     }
 
@@ -202,7 +217,7 @@ impl NvmeIndex {
             evicted += self.evict_entry(victim, &mut unlink);
         }
         if evicted > 0 {
-            self.dirty = true;
+            self.mark_changed();
         }
         (evicted, unlink)
     }
@@ -256,4 +271,26 @@ pub(crate) fn score_prefix_candidate(
     let pen = q.auxless_penalty_tokens;
     let penalized = q.need_aux && !aux_ok && pen > 0 && total > elen && (total - elen) < pen;
     Some((elen.saturating_sub(usize::from(penalized) * pen), elen))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kv::nvme::decode_index;
+
+    #[test]
+    fn hit_between_snapshot_and_publication_remains_dirty() {
+        let mut idx = NvmeIndex::new();
+        let hash = PrefixHash::compute("fp", &[1]);
+        idx.upsert_written(hash, DiskCheckpointMeta::new("fp", vec![1], 0), &[]);
+        let (first, _) = idx.dirty_snapshot().unwrap();
+        idx.record_hit(hash, 42);
+        idx.mark_persisted(first);
+
+        let (next, bytes) = idx.dirty_snapshot().unwrap();
+        let hit = &decode_index(&bytes).unwrap()[0];
+        assert_eq!((hit.hit_count, hit.last_access_epoch_s), (2, 42));
+        idx.mark_persisted(next);
+        assert!(idx.dirty_snapshot().is_none());
+    }
 }
