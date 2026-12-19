@@ -13,6 +13,47 @@ use xedeek_engine::{
 use xedeek_runtime::sampler::SamplingParams;
 
 #[test]
+#[ignore = "requires Arc A770, Qwen4 and its external DFlash2 weights"]
+fn qwen4_dflash2_keeps_the_auxiliary_tail_with_disk_caching() {
+    use common::{run_generate_greedy, test_model_path};
+    use xedeek_engine::FlashNextRunner;
+
+    let target = test_model_path("qwen4-35b-a3b");
+    let draft = test_model_path("qwen4-35b-a3b-dflash2");
+    let dir = tempfile::tempdir().unwrap();
+    let prompt: [i32; 520] = std::array::from_fn(|i| 100 + i as i32);
+    let run = |kv_cache_dir| {
+        let opts = FlashNextLoadOptions {
+            max_ctx: 4096,
+            hot_experts_per_layer: Some(128),
+            enable_eplb: false,
+            kv_cache_dir,
+            kv_cache_disk_gb: 1.0,
+            ..FlashNextLoadOptions::default()
+        };
+        let runner = FlashNextRunner::load_with_spec(
+            &target,
+            &opts,
+            Some(&draft),
+            SpecDecodeConfig::default(),
+        )
+        .unwrap();
+        let out = run_generate_greedy(&runner, &prompt, 64, -1);
+        assert!(out.spec_proposed_tokens > 0);
+        runner.flush_nvme_cache().unwrap();
+        (
+            out.generated,
+            runner.prefix_cache_stats().unwrap().l2_entries,
+        )
+    };
+    let (cold, disabled) = run(None);
+    let (stored, enabled) = run(Some(dir.path().to_owned()));
+    // A cut at 512 would leave DFlash2 just eight rows to build its 64-row context.
+    assert_eq!((disabled, enabled), (0, 1));
+    assert_eq!(stored, cold);
+}
+
+#[test]
 fn dflash2_r60_180b_greedy_parity_and_throughput_live() {
     let Some((model_path, draft_path)) =
         require_hf_pair("qwen3.8-flash-next", "qwen3.8-flash-next-dflash2")

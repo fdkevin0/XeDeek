@@ -19,6 +19,7 @@ use crate::dflash2::DFlash2Runner;
 use crate::flash_next::decode::forward_single_token;
 use crate::flash_next::model_types::LoadedModel;
 use crate::flash_next::prefill::prefill_tokens;
+use crate::flash_next::prep::budget::PrefillPlan;
 use crate::flash_next::runtime_ops::reset_states;
 use crate::flash_next::verify::target_verify::{
     commit_verify, prefill_prompt_with_aux, prefill_prompt_with_mtp, verify_batch_argmax,
@@ -113,6 +114,9 @@ impl SpeculativeDecoder {
                 lookup_chain: cfg.lookup_chain.min(7),
                 ..cfg
             };
+            // DFlash2 captures its own auxiliary tail. Choose its arithmetic before
+            // constructing the cache, even on a target with embedded MTP weights.
+            model.prefill_plan = PrefillPlan::Chunked(model.prefill_plan.chunk_size());
             (SpeculativeBackend::DFlash2(Box::new(df2)), dc, ak)
         };
         Ok(Self {

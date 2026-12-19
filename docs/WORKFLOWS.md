@@ -70,6 +70,12 @@ The fixed test pins 237 experts per layer and disables EPLB. The default-placeme
 
 The prefix test uses an isolated temporary directory for the NVMe store. It checks every logit for a partial L1 hit, verifies exact L2 and L1 hits with drafting resumed, then reloads the runner. The first 600 tokens are saved without any prefix hints. A 674-token follow-up must reuse the automatic 512-token snapshot even when the longer 600-token match exists.
 
+For an external draft, also place the Qwen4 DFlash2 weights in `qwen4-35b-a3b-dflash2` under the same model root. This test compares output with disk caching off and on for the same 520-token prompt. A snapshot at 512 would shorten the 64-row auxiliary tail to eight rows.
+
+```sh
+cargo test --release -p xedeek-engine --test dflash2_live qwen4_dflash2 -- --ignored
+```
+
 Use the paired kernel pack and enough system RAM for the default in-memory expert plan. The mixed Qwen4 path runs W3 gate/up and W4 down on the GPU across both host and device slots. A stale pack fails at load time. Disk-backed expert banks and CPU-only layers retain CPU offload, and these placement checks do not establish parity for that configuration.
 
 ## Optional Python (`tools/`)
