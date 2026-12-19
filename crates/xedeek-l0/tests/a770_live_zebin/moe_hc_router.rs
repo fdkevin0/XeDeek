@@ -885,8 +885,12 @@ fn live_a770_router_m1_512_and_m2_meta_parity() {
 #[test]
 #[ignore = "requires live Intel Arc A770 GPU and compiled .zebin_pack"]
 fn live_a770_w4_verify_rows_match_single_token_reductions() {
+    check_w4_verify_rows(2048, 2048);
+    check_w4_verify_rows(8192, 2048);
+}
+
+fn check_w4_verify_rows(n: usize, k: usize) {
     let mut g = GpuTestCtx::new();
-    let (n, k) = (2048, 2048);
     let (qw, sc) = quantize_pack_w4a16_g128(&f32_vec(n * k, 5000, 0.04, 0.0), n, k);
     let (weights, scales) = (g.upload(&qw), g.upload(&sc));
     let x = g.upload(&f16_vec(k, 1000, 0.2).repeat(4));
@@ -942,7 +946,7 @@ fn live_a770_w4_verify_rows_match_single_token_reductions() {
                 .zip(single.0.iter().cycle())
                 .position(|(a, b)| a != b),
             None,
-            "linear M={m}"
+            "linear M={m} N={n} K={k}"
         );
         assert_eq!(
             injected
@@ -950,7 +954,7 @@ fn live_a770_w4_verify_rows_match_single_token_reductions() {
                 .zip(single.1.iter().cycle())
                 .position(|(a, b)| a != b),
             None,
-            "HC inject M={m}"
+            "HC inject M={m} N={n} K={k}"
         );
     };
     check(2);

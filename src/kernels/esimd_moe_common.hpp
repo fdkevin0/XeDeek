@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/esimd/math.hpp>
 #include <sycl/sycl.hpp>
 #include <type_traits>
 
@@ -449,7 +450,7 @@ XEDEEK_ESIMD_INLINE void w4a16_accum_w64_ntok_half(esimd::simd<uint32_t, 64>& w6
 
 // Keep the same even/odd reduction as single-row GEMV while sharing each weight load.
 template <int M_TILE, typename SProps>
-XEDEEK_ESIMD_INLINE void w4a16_mtile_kgroup_dot(const sycl::half* x, size_t k_stride, size_t kg_off,
+XEDEEK_ESIMD_INLINE void w4a16_mtile_accumulate(const sycl::half* x, size_t k_stride, size_t kg_off,
                                                 const uint32_t* w_ptr, const sycl::half* s_ptr,
                                                 SProps s_props,
                                                 esimd::simd<float, 16> (&out)[M_TILE]) {
@@ -469,7 +470,10 @@ XEDEEK_ESIMD_INLINE void w4a16_mtile_kgroup_dot(const sycl::half* x, size_t k_st
   }
   const esimd::simd<float, 16> sf = esimd::block_load<sycl::half, 16>(s_ptr, s_props);
 #pragma unroll
-  for (int r = 0; r < M_TILE; ++r) out[r] = (even[r] + odd[r]) * sf;
+  for (int r = 0; r < M_TILE; ++r) {
+    // Keep the single-row FMA even when the caller packs the result into two halves.
+    out[r] = sycl::ext::intel::experimental::esimd::fma(even[r] + odd[r], sf, out[r]);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2193,12 +2197,9 @@ XEDEEK_ESIMD_INLINE void w4a16_mtile_hc_inject_kernel(sycl::nd_item<1> item, int
     const size_t k_sz = static_cast<size_t>(k);
     for (int kg = kg_begin; kg < kg_end; ++kg) {
       const uint32_t* w_ptr = qweight + tile_w_base + static_cast<size_t>(kg) * 256u;
-      esimd::simd<float, 16> rows[M_TILE];
-      w4a16_mtile_kgroup_dot<M_TILE>(x, k_sz, static_cast<size_t>(kg) * 128u, w_ptr,
+      w4a16_mtile_accumulate<M_TILE>(x, k_sz, static_cast<size_t>(kg) * 128u, w_ptr,
                                      scales + tile_s_base + static_cast<size_t>(kg) * 16u,
-                                     kScaleProps, rows);
-#pragma unroll
-      for (int r = 0; r < M_TILE; ++r) acc[r] += rows[r];
+                                     kScaleProps, acc);
     }
   }
 

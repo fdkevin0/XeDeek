@@ -131,6 +131,9 @@ inline sycl::event launch_w4a16_dpas_verify_slm(sycl::queue& q, const sycl::half
         splitk_tile_bounds<SPLIT_K, kWgTiles>(item, num_k_groups, lid, local_nt, s, nt, kg_begin,
                                               kg_end);
 
+        esimd::simd<float, kTileN> rows[M_TILE];
+#pragma unroll
+        for (int r = 0; r < M_TILE; ++r) rows[r] = 0.0f;
         esimd::simd<float, M_TILE * 8> acc0 = 0.0f;
         esimd::simd<float, M_TILE * 8> acc1 = 0.0f;
 
@@ -146,15 +149,9 @@ inline sycl::event launch_w4a16_dpas_verify_slm(sycl::queue& q, const sycl::half
               // Keep the L0 argument order x, k, scales.
               const sycl::half* x_base = x;
               const size_t k_sz = static_cast<size_t>(k);
-              esimd::simd<float, kTileN> rows[M_TILE];
-              w4a16_mtile_kgroup_dot<M_TILE>(
+              w4a16_mtile_accumulate<M_TILE>(
                   x_base, k_sz, static_cast<size_t>(kg) * kGroup, w_ptr,
                   scales + tile_s_base + static_cast<size_t>(kg) * kTileN, kWeightProps, rows);
-#pragma unroll
-              for (int r = 0; r < M_TILE; ++r) {
-                acc0.template select<8, 1>(r * 8) += rows[r].template select<8, 1>(0);
-                acc1.template select<8, 1>(r * 8) += rows[r].template select<8, 1>(8);
-              }
             } else {
               esimd::simd<float, M_TILE * 8> grp0 = 0.0f;
               esimd::simd<float, M_TILE * 8> grp1 = 0.0f;
@@ -186,7 +183,13 @@ inline sycl::event launch_w4a16_dpas_verify_slm(sycl::queue& q, const sycl::half
 
         slm_reduce_rows_splitk<M_TILE, SPLIT_K>(
             lid, local_nt, s, nt < num_n_tiles, M_TILE, false,
-            [&](int r) XEDEEK_ESIMD_LAMBDA { return join_dpas_row16(acc0, acc1, r); }, emit_row);
+            [&](int r) XEDEEK_ESIMD_LAMBDA {
+              if constexpr (M_TILE <= 4)
+                return rows[r];
+              else
+                return join_dpas_row16(acc0, acc1, r);
+            },
+            emit_row);
       });
 }
 
@@ -650,6 +653,9 @@ inline sycl::event launch_fused_gate_up_silu_verify_slm(sycl::queue& q, const sy
         splitk_tile_bounds<SPLIT_K, kWgTiles>(item, num_k_groups, lid, local_nt, s, nt, kg_begin,
                                               kg_end);
 
+        esimd::simd<float, kTileN> gate[M_TILE], up[M_TILE];
+#pragma unroll
+        for (int r = 0; r < M_TILE; ++r) gate[r] = up[r] = 0.0f;
         esimd::simd<float, M_TILE * 8> g0 = 0.0f, g1 = 0.0f;
         esimd::simd<float, M_TILE * 8> u0 = 0.0f, u1 = 0.0f;
 
@@ -670,19 +676,11 @@ inline sycl::event launch_fused_gate_up_silu_verify_slm(sycl::queue& q, const sy
               const size_t stride = static_cast<size_t>(hidden);
               const size_t k_off = static_cast<size_t>(kg) * kGroup;
               const size_t s_off = static_cast<size_t>(kg) * kTileN;
-              esimd::simd<float, kTileN> gate[M_TILE], up[M_TILE];
-              w4a16_mtile_kgroup_dot<M_TILE>(x_base, stride, k_off, gw_ptr,
+              w4a16_mtile_accumulate<M_TILE>(x_base, stride, k_off, gw_ptr,
                                              sc_interleaved + gate_s_base + s_off, kWeightProps,
                                              gate);
-              w4a16_mtile_kgroup_dot<M_TILE>(x_base, stride, k_off, uw_ptr,
+              w4a16_mtile_accumulate<M_TILE>(x_base, stride, k_off, uw_ptr,
                                              sc_interleaved + up_s_base + s_off, kWeightProps, up);
-#pragma unroll
-              for (int r = 0; r < M_TILE; ++r) {
-                g0.template select<8, 1>(r * 8) += gate[r].template select<8, 1>(0);
-                g1.template select<8, 1>(r * 8) += gate[r].template select<8, 1>(8);
-                u0.template select<8, 1>(r * 8) += up[r].template select<8, 1>(0);
-                u1.template select<8, 1>(r * 8) += up[r].template select<8, 1>(8);
-              }
               continue;
             }
 
@@ -728,8 +726,13 @@ inline sycl::event launch_fused_gate_up_silu_verify_slm(sycl::queue& q, const sy
         slm_reduce_pair_rows_splitk<M_TILE, SPLIT_K>(
             lid, local_nt, s, nt < num_tiles, M_TILE, false,
             [&](int r, esimd::simd<float, 16>& gv, esimd::simd<float, 16>& uv) XEDEEK_ESIMD_LAMBDA {
-              gv = join_dpas_row16(g0, g1, r);
-              uv = join_dpas_row16(u0, u1, r);
+              if constexpr (M_TILE <= 4) {
+                gv = gate[r];
+                uv = up[r];
+              } else {
+                gv = join_dpas_row16(g0, g1, r);
+                uv = join_dpas_row16(u0, u1, r);
+              }
             },
             [&](int r, esimd::simd<float, 16> gv, esimd::simd<float, 16> uv) XEDEEK_ESIMD_LAMBDA {
               esimd::block_store<sycl::half, 16>(

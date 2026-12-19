@@ -2116,12 +2116,9 @@ sycl::event launch_moe_router_stage1_with_shared_gu_impl(
             if (nt < num_sh_tiles && kg_begin < kg_end) {
               for (int kg = kg_begin; kg < kg_end; ++kg) {
                 const uint32_t* w_ptr = shared_gu_qw + w_base + static_cast<size_t>(kg) * 256u;
-                esimd::simd<float, kTileN> rows[M_TILE];
-                kernels::moe_detail::w4a16_mtile_kgroup_dot<M_TILE>(
+                kernels::moe_detail::w4a16_mtile_accumulate<M_TILE>(
                     x, h_sz, static_cast<size_t>(kg) * kGroup, w_ptr,
-                    shared_gu_sc + s_base + static_cast<size_t>(kg) * kTileN, kScaleProps, rows);
-#pragma unroll
-                for (int r = 0; r < M_TILE; ++r) acc[r] += rows[r];
+                    shared_gu_sc + s_base + static_cast<size_t>(kg) * kTileN, kScaleProps, acc);
               }
             }
             const uint32_t branch_off = (branch == 0) ? 0u : kBranchBytes;
