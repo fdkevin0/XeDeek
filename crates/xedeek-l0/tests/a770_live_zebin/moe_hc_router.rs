@@ -978,36 +978,45 @@ fn live_a770_qwen4_routed_down_matches_decode() {
     let residual = f16_vec(8 * H, 510000, 0.3);
     let x_hc = g.upload(&residual);
     let mlp_post = g.upload(&f32_vec(8, 710000, 0.5, 0.5)).addr;
-    let ids = g.upload(&[0i32, 1]);
-    let weights = g.upload(&[0.6f32, 0.4]);
+    let weights = g.upload(&[0.6f32, 0.4, 0.3, 0.7]);
     let cat = Rc::clone(&g.catalog);
     let moe = MoeKernels::new(&cat);
-    moe.moe_w4a16_down_accum_hc_inject(
-        g.rt.compute().unwrap(),
-        &MoeDownAccumHcInjectArgs {
-            x_mid,
-            experts_qw,
-            experts_sc,
-            active_expert_ids: ids.addr,
-            active_expert_weights: weights.addr,
-            x_hc: x_hc.addr,
-            mlp_post,
-            shared_out: None,
-            sh_post: None,
-            shared_dn: None,
-            num_active: 2,
-            hidden: H as i32,
-            inter: I as i32,
-            split_k: 0,
-        },
-        None,
-        &[],
-    )
-    .unwrap();
-    g.sync();
-    let expected = g.download::<u16>(x_hc, 4 * H);
+    let mut reference = |second: [i32; 2]| {
+        let ids = g.upload(&[0, 1, second[0], second[1]]);
+        g.write(x_hc, &residual);
+        let mut step = |row: u64| {
+            moe.moe_w4a16_down_accum_hc_inject(
+                g.rt.compute().unwrap(),
+                &MoeDownAccumHcInjectArgs {
+                    x_mid: x_mid + row * (I * 4) as u64,
+                    experts_qw,
+                    experts_sc,
+                    active_expert_ids: ids.addr + row * 8,
+                    active_expert_weights: weights.addr + row * 8,
+                    x_hc: x_hc.addr + row * (8 * H) as u64,
+                    mlp_post: mlp_post + row * 16,
+                    shared_out: None,
+                    sh_post: None,
+                    shared_dn: None,
+                    num_active: 2,
+                    hidden: H as i32,
+                    inter: I as i32,
+                    split_k: 0,
+                },
+                None,
+                &[],
+            )
+            .unwrap();
+        };
+        step(0);
+        step(1);
+        g.sync();
+        g.download::<u16>(x_hc, 8 * H)
+    };
+    let distinct = reference([2, 3]);
+    let reversed = reference([1, 0]);
     let tok_hot_cnt = g.upload(&[2i32, 2]).addr;
-    let mut compare = |meta: GroupedMoeMeta| {
+    let mut compare = |meta: GroupedMoeMeta, expected: &[u16]| {
         g.write(x_hc, &residual);
         let groups = meta.upload_bufs(&mut g);
         moe.moe_w4a16_down_mb_hc_inject(
@@ -1036,45 +1045,54 @@ fn live_a770_qwen4_routed_down_matches_decode() {
         )
         .unwrap();
         g.sync();
-        let got = g.download::<u16>(x_hc, 4 * H);
+        let got = g.download::<u16>(x_hc, 8 * H);
         assert_eq!(
             expected.iter().zip(&got).position(|(x, y)| x != y),
             None,
-            "first differing lane in the committed row"
+            "first differing HC lane"
         );
     };
-    compare(GroupedMoeMeta::from_routes(
-        4,
-        2,
-        2,
-        8,
-        [
-            (0, 0, 0, 0.6),
-            (0, 1, 1, 0.4),
-            (1, 0, 2, 0.3),
-            (1, 1, 3, 0.7),
-        ],
-    ));
-    compare(GroupedMoeMeta::from_groups(
-        &[
-            (1, &[(0, 1, 0.4)]),
-            (0, &[(0, 0, 0.6)]),
-            (2, &[(1, 2, 0.3)]),
-            (3, &[(1, 3, 0.7)]),
-        ],
-        8,
-    ));
-    compare(GroupedMoeMeta::from_routes(
-        4,
-        2,
-        2,
-        8,
-        [
-            (0, 0, 0, 0.6),
-            (0, 1, 1, 0.4),
-            (1, 0, 1, 0.3),
-            (1, 1, 0, 0.7),
-        ],
-    ));
+    compare(
+        GroupedMoeMeta::from_routes(
+            4,
+            2,
+            2,
+            8,
+            [
+                (0, 0, 0, 0.6),
+                (0, 1, 1, 0.4),
+                (1, 0, 2, 0.3),
+                (1, 1, 3, 0.7),
+            ],
+        ),
+        &distinct,
+    );
+    compare(
+        GroupedMoeMeta::from_groups(
+            &[
+                (1, &[(0, 1, 0.4)]),
+                (0, &[(0, 0, 0.6)]),
+                (2, &[(1, 2, 0.3)]),
+                (3, &[(1, 3, 0.7)]),
+            ],
+            8,
+        ),
+        &distinct,
+    );
+    compare(
+        GroupedMoeMeta::from_routes(
+            4,
+            2,
+            2,
+            8,
+            [
+                (0, 0, 0, 0.6),
+                (0, 1, 1, 0.4),
+                (1, 0, 1, 0.3),
+                (1, 1, 0, 0.7),
+            ],
+        ),
+        &reversed,
+    );
     g.finish();
 }
