@@ -1288,7 +1288,7 @@ fn qwen4_verify_router_matches_the_single_token_kernel() {
             .collect::<Vec<_>>()
     };
     let x = upload_slice(&ctx, &mut rt, &halves(values(H, 17., 1.)).repeat(4));
-    let router = upload_slice(&ctx, &mut rt, &halves(values(E * H, 101., 0.003)));
+    let router = upload_slice(&ctx, &mut rt, &halves(values(E * H, 101., 0.002)));
     let gate = upload_slice(&ctx, &mut rt, &halves(values(H, 67., 0.1)));
     let post = upload_slice(&ctx, &mut rt, &[0.2f32, 0.6, 0.8, 0.5].repeat(4));
     let weights: Vec<_> = (0..2 * I * H)
@@ -1346,6 +1346,7 @@ fn qwen4_verify_router_matches_the_single_token_kernel() {
     let outputs = [
         (&mid, 2 * I, "shared GU"),
         (&logits, 4 * E, "router logits"),
+        (&shared, 16, "shared post"),
     ];
     let reference = outputs.map(|(buf, len, _)| download_bytes(&ctx, &mut rt, buf, len));
     let mut check = |m: usize| {
@@ -1388,6 +1389,7 @@ fn qwen4_verify_router_matches_the_single_token_kernel() {
         };
         check_output(0);
         check_output(1);
+        check_output(2);
     };
     check(2);
     check(3);
