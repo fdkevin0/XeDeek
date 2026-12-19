@@ -60,6 +60,27 @@ fn english_prompts(model_path: &Path) -> [Vec<i32>; 2] {
     })
 }
 
+fn parity_cases([prose, code]: &[Vec<i32>; 2]) -> [(&'static str, &[i32], usize); 6] {
+    [
+        ("golden_syn8", &[100, 101, 102, 103, 104, 105, 106, 107], 16),
+        ("reasoning_math", &REASONING_MATH_PROMPT, 128),
+        ("legacy_ids_a", &LEGACY_IDS_A, 128),
+        ("legacy_ids_b", &LEGACY_IDS_B, 128),
+        ("prose_en", prose, 128),
+        ("code_rs", code, 128),
+    ]
+}
+
+fn parity_options() -> FlashNextLoadOptions {
+    FlashNextLoadOptions {
+        kernels_dir: kernels_dir(),
+        max_ctx: 16384,
+        vram_extra_reserve_bytes: 460 * 1024 * 1024,
+        max_batch_size: 1,
+        ..FlashNextLoadOptions::default()
+    }
+}
+
 fn first_difference(a: &[i32], b: &[i32]) -> Option<usize> {
     (0..a.len().max(b.len())).find(|&i| a.get(i) != b.get(i))
 }
@@ -115,15 +136,8 @@ macro_rules! log_mtp_row {
 #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model + MTP draft"]
 fn qwen4_mtp_live_parity_and_acceptance() {
     let model_path = test_model_path("qwen4-35b-a3b");
-    let [prose, code] = english_prompts(&model_path);
-    let opts = FlashNextLoadOptions {
-        kernels_dir: kernels_dir(),
-        max_ctx: 16384,
-        vram_extra_reserve_bytes: 460 * 1024 * 1024,
-        max_batch_size: 1,
-        ..FlashNextLoadOptions::default()
-    };
-    let mut model = load_flash_next_model(&model_path, &opts).expect("load target");
+    let english = english_prompts(&model_path);
+    let mut model = load_flash_next_model(&model_path, &parity_options()).expect("load target");
     let mut dec = SpeculativeDecoder::new(&mut model, &model_path, SpecDecodeConfig::default())
         .expect("load MTP");
     assert!(dec.is_mtp(), "expected Qwen4 MTP backend");
@@ -137,15 +151,7 @@ fn qwen4_mtp_live_parity_and_acceptance() {
         )
         .expect("warmup");
 
-    let golden_prompt: Vec<i32> = (100..108).collect();
-    for (name, prompt_ids, max_new) in [
-        ("golden_syn8", golden_prompt.as_slice(), 16usize),
-        ("reasoning_math", &REASONING_MATH_PROMPT, 128),
-        ("legacy_ids_a", &LEGACY_IDS_A, 128),
-        ("legacy_ids_b", &LEGACY_IDS_B, 128),
-        ("prose_en", &prose, 128),
-        ("code_rs", &code, 128),
-    ] {
+    for (name, prompt_ids, max_new) in parity_cases(&english) {
         let (base_out, _ms, base_tps) = run_m1_greedy!(model, prompt_ids, max_new);
         let (mtp_out, stats) = dec
             .generate(
@@ -158,6 +164,64 @@ fn qwen4_mtp_live_parity_and_acceptance() {
             .expect("mtp generate");
         log_mtp_row!("MTP dynamic", name, &base_out, base_tps, &mtp_out, &stats);
     }
+}
+
+#[test]
+#[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model + MTP draft"]
+fn qwen4_mtp_fixed_layout_parity() {
+    let model_path = test_model_path("qwen4-35b-a3b");
+    let english = english_prompts(&model_path);
+    let opts = FlashNextLoadOptions {
+        enable_eplb: false,
+        hot_experts_per_layer: Some(237),
+        cpu_threads: 6,
+        moe_top_p: 1.0,
+        ..parity_options()
+    };
+    let mut model = load_flash_next_model(&model_path, &opts).expect("load target");
+    let baselines = parity_cases(&english).map(|(name, prompt, max_new)| {
+        let (ids, _, tps) = run_m1_greedy!(model, prompt, max_new);
+        (name, prompt, ids, tps)
+    });
+    let greedy = SamplingParams::greedy();
+    let mut check = |tag: &str, cfg, widths: std::ops::RangeInclusive<usize>| {
+        let mut dec = SpeculativeDecoder::new(&mut model, &model_path, cfg).expect("load MTP");
+        assert!(dec.is_mtp());
+        baselines.iter().for_each(|&(name, prompt, ref base, tps)| {
+            let (out, stats) = dec
+                .generate(&mut model, prompt, base.len(), -1, &greedy)
+                .expect("MTP generate");
+            log_mtp_row!(tag, name, base, tps, &out, &stats);
+            // The last rounds can shrink to fit the remaining token budget.
+            let counts = &stats.k_choice_counts;
+            let max_k = counts
+                .iter()
+                .rposition(|&n| n > 0)
+                .expect("no decode rounds");
+            assert!(
+                widths.contains(&max_k),
+                "{tag} {name} expected peak K in {widths:?}, got {counts:?}"
+            );
+            assert_eq!(out, *base, "{tag} {name}");
+        });
+    };
+    let fixed = |draft_k| SpecDecodeConfig {
+        draft_k,
+        adaptive_k: AdaptiveKMode::Off,
+        ..SpecDecodeConfig::default()
+    };
+    check("MTP K=1", fixed(1), 1..=1);
+    check("MTP K=2", fixed(2), 2..=2);
+    check("MTP K=3", fixed(3), 3..=3);
+    check("MTP dynamic", SpecDecodeConfig::default(), 1..=3);
+
+    // Replay in reverse order to catch state left behind by speculative requests.
+    baselines
+        .into_iter()
+        .rev()
+        .for_each(|(name, prompt, base, _)| {
+            assert_eq!(run_m1_greedy!(model, prompt, base.len()).0, base, "{name}");
+        });
 }
 
 #[test]
