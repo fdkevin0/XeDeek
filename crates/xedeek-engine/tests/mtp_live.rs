@@ -183,11 +183,12 @@ fn qwen4_mtp_fixed_layout_parity() {
         let (ids, _, tps) = run_m1_greedy!(model, prompt, max_new);
         (name, prompt, ids, tps)
     });
+    let expected = baselines.each_ref().map(|(_, _, ids, _)| ids);
     let greedy = SamplingParams::greedy();
     let mut check = |tag: &str, cfg, widths: std::ops::RangeInclusive<usize>| {
         let mut dec = SpeculativeDecoder::new(&mut model, &model_path, cfg).expect("load MTP");
         assert!(dec.is_mtp());
-        baselines.iter().for_each(|&(name, prompt, ref base, tps)| {
+        let actual = baselines.each_ref().map(|&(name, prompt, ref base, tps)| {
             let (out, stats) = dec
                 .generate(&mut model, prompt, base.len(), -1, &greedy)
                 .expect("MTP generate");
@@ -202,8 +203,9 @@ fn qwen4_mtp_fixed_layout_parity() {
                 widths.contains(&max_k),
                 "{tag} {name} expected peak K in {widths:?}, got {counts:?}"
             );
-            assert_eq!(out, *base, "{tag} {name}");
+            out
         });
+        assert_eq!(actual.each_ref(), expected, "{tag}");
     };
     let fixed = |draft_k| SpecDecodeConfig {
         draft_k,
