@@ -154,9 +154,8 @@ where
                 Some((dflash2, &mut spec.vws)),
             )?,
             SpeculativeBackend::Qwen4Mtp(mtp, _) => {
-                // `need_logits = true` ensures at least the final prompt token runs so Target
-                // produces fresh `target_hc_hidden` for the first MTP draft step.
-                let o = cache.lookup_and_restore(model, prompt_ids, true, None)?;
+                // An exact greedy hit has no pending HC. The first target-only step supplies it.
+                let o = cache.lookup_and_restore(model, prompt_ids, !pure_greedy, None)?;
                 mtp.reset_context(o.cached_tokens);
                 o
             }
