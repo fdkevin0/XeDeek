@@ -165,7 +165,7 @@ impl GdnKernels<'_> {
                 self.0, sink, hot: HotKernel::GdnRecurrentBatched { gate_idx },
                 2d((32, 1), (1, p.num_v_heads as u32)),
                 [
-                    i32: p.m, i32: kv_ratio, ptr: p.qkv_conv, u64: 2 * q_dim + v_dim, u64: q_dim,
+                    i32: kv_ratio, i32: p.m, ptr: p.qkv_conv, u64: 2 * q_dim + v_dim, u64: q_dim,
                     f32: p.eps, f32: p.q_scale, ptr: p.a, i32: p.num_v_heads, ptr: p.b, ptr: p.a_log,
                     ptr: p.dt_bias, ptr: p.rec_state, ptr: p.norm_w,
                     if has_gate => { opt: p.z, u64: v_dim }, ptr: p.out,

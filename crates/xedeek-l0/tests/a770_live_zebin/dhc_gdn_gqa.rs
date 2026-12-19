@@ -947,6 +947,14 @@ fn live_a770_gdn_ping_pong_and_replay_match_sequential_state() {
     replay(1, &s1);
     replay(2, &s2);
     replay(3, &s3);
+
+    // Use a batch width different from the V/K head ratio.
+    g.write(state, &s0);
+    gdn.gdn_recurrent_step(g.rt.compute().unwrap(), &params(0, 4), None, &[])
+        .unwrap();
+    g.sync();
+    check("in-place M4 S4", &s4, g.download(state, S));
+    check_output(g.download(out, 4 * V));
     g.finish();
 }
 
