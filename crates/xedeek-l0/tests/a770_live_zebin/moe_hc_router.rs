@@ -4,7 +4,7 @@ use xedeek_l0::{
     ticks_delta, ticks_to_ns, ComputeSink, DhcWeightFormat, Event, GroupCount, GroupSize,
     HotKernel, KernelUnit, LaunchArgs, MoeDownAccumHcInjectArgs, MoeDownMbHcInjectArgs,
     MoeDownReduceHcInjectArgs, MoeDownReduceHcInjectSharedDnArgs, MoeKernels, MoeW3a16GateUpArgs,
-    MoeW4a16DownAccumArgs, TimestampEventPool, W4a16HcInjectArgs, W4a16Kernels,
+    MoeW4a16DownAccumArgs, PinnedHostBuffer, TimestampEventPool, W4a16HcInjectArgs, W4a16Kernels,
 };
 
 use crate::harness::{
@@ -51,72 +51,82 @@ fn live_a770_family2_moe_w3a16_gate_up_and_w4a16_down() {
     let d_gu_sc = g.upload(&gu.iter().flat_map(|v| &v.1).copied().collect::<Vec<_>>());
     let d_dn_qw = g.upload(&dn.iter().flat_map(|v| &v.0).copied().collect::<Vec<_>>());
     let d_dn_sc = g.upload(&dn.iter().flat_map(|v| &v.1).copied().collect::<Vec<_>>());
-    let d_slot_tbl = g.upload(&[-1i16, -1, 1, -1, -1, -1, -1, 0]);
     let d_routed_ids = g.upload(&[2i32, 5, 7]);
     let d_routed_wts = g.upload(&[0.45f32, 0.20, 0.35]);
     let (d_hot_slots, d_hot_wts) = g.alloc_pair(TOP_K * 4);
-    let (d_hot_cnt, d_out_mid, d_y) = (g.alloc(4), g.alloc(TOP_K * INTER * 2), g.alloc(HIDDEN * 2));
+    let d_hot_cnt = g.alloc(4);
 
-    let moe = MoeKernels::new(&g.catalog);
-    let c = g.rt.compute().unwrap();
-    moe.moe_build_hot_pack_dev(
-        c,
-        d_routed_ids.addr,
-        d_routed_wts.addr,
-        None,
-        d_slot_tbl.addr,
-        d_hot_slots.addr,
-        d_hot_wts.addr,
-        Some(d_hot_cnt.addr),
-        TOP_K as i32,
-        None,
-        &[],
-    )
-    .unwrap();
-    moe.moe_w3a16_gate_up_swiglu(
-        c,
-        &MoeW3a16GateUpArgs {
-            x: d_x.addr,
-            experts_qw: d_gu_qw.addr,
-            experts_sc: d_gu_sc.addr,
-            active_expert_ids: d_hot_slots.addr,
-            out_mid: d_out_mid.addr,
-            num_active: TOP_K as i32,
-            inter: INTER as i32,
-            hidden: HIDDEN as i32,
-            gate_cap: 0.0,
-            up_cap: 0.0,
-            split_k: 0,
-        },
-        None,
-        &[],
-    )
-    .unwrap();
-    moe.moe_w4a16_down_accum(
-        c,
-        &MoeW4a16DownAccumArgs {
-            x_mid: d_out_mid.addr,
-            experts_qw: d_dn_qw.addr,
-            experts_sc: d_dn_sc.addr,
-            active_expert_ids: d_hot_slots.addr,
-            active_expert_weights: d_hot_wts.addr,
-            y: d_y.addr,
-            num_active: TOP_K as i32,
-            hidden: HIDDEN as i32,
-            inter: INTER as i32,
-            residual_add: Some(d_res.addr),
-            split_k: 0,
-        },
-        None,
-        &[],
-    )
-    .unwrap();
-    g.sync();
+    let run = |g: &mut GpuTestCtx, tag: i16, [gu_qw, gu_sc, dn_qw, dn_sc]: [u64; 4]| {
+        let d_slot_tbl = g.upload(&[-1, -1, tag + 1, -1, -1, -1, -1, tag]);
+        // Gate-up skips stores to the padded row.
+        let d_out_mid = g.alloc_zeroed(TOP_K * INTER * 2);
+        let d_y = g.alloc(HIDDEN * 2);
+        let moe = MoeKernels::new(&g.catalog);
+        let c = g.rt.compute().unwrap();
+        moe.moe_build_hot_pack_dev(
+            c,
+            d_routed_ids.addr,
+            d_routed_wts.addr,
+            None,
+            d_slot_tbl.addr,
+            d_hot_slots.addr,
+            d_hot_wts.addr,
+            Some(d_hot_cnt.addr),
+            TOP_K as i32,
+            None,
+            &[],
+        )
+        .unwrap();
+        moe.moe_w3a16_gate_up_swiglu(
+            c,
+            &MoeW3a16GateUpArgs {
+                x: d_x.addr,
+                experts_qw: gu_qw,
+                experts_sc: gu_sc,
+                active_expert_ids: d_hot_slots.addr,
+                out_mid: d_out_mid.addr,
+                num_active: TOP_K as i32,
+                inter: INTER as i32,
+                hidden: HIDDEN as i32,
+                gate_cap: 0.0,
+                up_cap: 0.0,
+                split_k: 0,
+            },
+            None,
+            &[],
+        )
+        .unwrap();
+        moe.moe_w4a16_down_accum(
+            c,
+            &MoeW4a16DownAccumArgs {
+                x_mid: d_out_mid.addr,
+                experts_qw: dn_qw,
+                experts_sc: dn_sc,
+                active_expert_ids: d_hot_slots.addr,
+                active_expert_weights: d_hot_wts.addr,
+                y: d_y.addr,
+                num_active: TOP_K as i32,
+                hidden: HIDDEN as i32,
+                inter: INTER as i32,
+                residual_add: Some(d_res.addr),
+                split_k: 0,
+            },
+            None,
+            &[],
+        )
+        .unwrap();
+        g.sync();
 
-    assert_eq!(g.download::<i32>(d_hot_cnt, 1), vec![2]);
-    assert_eq!(g.download::<i32>(d_hot_slots, TOP_K), vec![1, 0, -1]);
-    assert_eq!(g.download::<f32>(d_hot_wts, TOP_K), vec![0.45, 0.35, 0.0]);
-    let got = g.download_f16(d_y, HIDDEN);
+        assert_eq!(g.download::<i32>(d_hot_cnt, 1), vec![2]);
+        let tag = i32::from(tag);
+        assert_eq!(g.download::<i32>(d_hot_slots, TOP_K), [tag + 1, tag, -1]);
+        assert_eq!(g.download::<f32>(d_hot_wts, TOP_K), vec![0.45, 0.35, 0.0]);
+        (d_out_mid, d_y)
+    };
+
+    let flat = [d_gu_qw.addr, d_gu_sc.addr, d_dn_qw.addr, d_dn_sc.addr];
+    let (flat_mid, flat_y) = run(&mut g, 0, flat);
+    let got = g.download_f16(flat_y, HIDDEN);
     let exp = ref_moe_w3gu_w4dn_m1(
         &x_f16,
         &[1, 0, -1],
@@ -128,6 +138,33 @@ fn live_a770_family2_moe_w3a16_gate_up_and_w4a16_down() {
         INTER,
     );
     assert_parity("moe_w3a16_gu_w4a16_dn", &got, &exp, 0.05, 0.9999);
+
+    g.catalog.require_indirect_moe().unwrap();
+    // Slot 0 reuses the start of each device bank. Slot 1 lives in pinned host USM.
+    let (h_gu_qw, h_gu_sc) = (g.pin(&gu[1].0), g.pin(&gu[1].1));
+    let (h_dn_qw, h_dn_sc) = (g.pin(&dn[1].0), g.pin(&dn[1].1));
+    let mut plane = |device: u64, host: &PinnedHostBuffer| {
+        let host = host.as_bytes().as_ptr() as u64;
+        g.upload([device.to_le_bytes(), host.to_le_bytes()].as_flattened())
+            .addr
+    };
+    let indirect = [
+        plane(d_gu_qw.addr, &h_gu_qw),
+        plane(d_gu_sc.addr, &h_gu_sc),
+        plane(d_dn_qw.addr, &h_dn_qw),
+        plane(d_dn_sc.addr, &h_dn_sc),
+    ];
+    let (indirect_mid, indirect_y) = run(&mut g, 0x4000, indirect);
+    assert_eq!(
+        g.download::<u16>(indirect_mid, TOP_K * INTER),
+        g.download::<u16>(flat_mid, TOP_K * INTER),
+        "indirect W3 gate-up",
+    );
+    assert_eq!(
+        g.download::<u16>(indirect_y, HIDDEN),
+        g.download::<u16>(flat_y, HIDDEN),
+        "indirect W4 down",
+    );
     g.finish();
 }
 
