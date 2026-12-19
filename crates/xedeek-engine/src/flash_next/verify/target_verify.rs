@@ -3,23 +3,18 @@
 
 use super::mtp_runner::Qwen4MtpRunner;
 use super::verify_ws::{
-    supports_fused_verify_m1_4, GdnVerifyMode, VerifyWorkspace, GPU_VERIFY_TOPK, MAX_FUSED_VERIFY_M,
+    supports_fused_verify_m1_4, GdnVerifyMode, VerifyWorkspace, GPU_VERIFY_TOPK,
 };
 use crate::dflash2::runner::DFlash2Runner;
 use crate::flash_next::decode::{
-    attn_hc_fuse_params, dispatch_gqa_decode_256, launch_linear_or_hc_inject,
-    run_dense_qsa_kvwrite, run_gdn_layer_contiguous, run_hc_input_norm, run_layer_attn_norm,
-    run_layer_post_attn, run_ple_at_layer_slot, run_qsa_qkv_proj, GdnRecurrentMode,
+    attn_hc_fuse_params, run_gdn_layer_contiguous, run_hc_input_norm, run_layer_attn_norm,
+    run_layer_post_attn, run_ple_at_layer_slot, run_target_qsa, GdnRecurrentMode,
 };
 use crate::flash_next::loader::experts::apply_prompt_hot_fill;
 use crate::flash_next::model_types::{LayerDeviceWeights, LoadedModel};
-use crate::flash_next::prep::budget::MAX_VERIFY_M;
+use crate::flash_next::prep::budget::{MAX_FUSED_VERIFY_M, MAX_VERIFY_M};
 use crate::flash_next::runtime_ops::stage_token_embeddings;
 use crate::flash_next::runtime_ple_lm::{begin_ple_prefetch_slot, stage_ple_host_slot};
-use crate::flash_next::sparse_qsa::{
-    mirror_vram_kv_pages_to_host, run_host_sparse_qsa_rows, run_in_vram_sparse_qsa,
-    sparse_budget_for,
-};
 use crate::EngineError;
 
 /// Prefills `prompt_ids` in `M <= 8` chunks while capturing 5-layer aux hidden states into `dflash2`.
@@ -424,84 +419,10 @@ fn run_pre_moe_attn_or_gdn(
     run_target_qsa(model, dl, idx_qk_dst, m, pos_start, vram_prefix_m, fuse_hc)
 }
 
-pub(crate) fn run_target_qsa(
-    model: &mut LoadedModel,
-    dl: &LayerDeviceWeights,
-    idx_qk_dst: u64,
-    m: usize,
-    pos_start: usize,
-    vram_prefix_m: usize,
-    fuse_hc: (bool, u64, i32),
-) -> Result<(), EngineError> {
-    let m_i32 = m as i32;
-    let gate_type = model.config.attn_gate_type;
-    let sparse_budget = sparse_budget_for(model);
-    let qi = dl.qsa_idx as usize;
-    let (has_gate, has_idx) = run_qsa_qkv_proj(model, dl, idx_qk_dst, m_i32, false)?;
-    let host_migrated = model.host_sparse_kv.as_ref().is_some_and(|h| h.migrated);
-    let vram_m = if host_migrated {
-        vram_prefix_m.min(m)
-    } else {
-        m
-    };
-    if host_migrated && vram_m > 0 {
-        model.kv_alloc.ensure_tokens(pos_start + vram_m)?;
-    }
-    // KV location and the attention budget are independent row boundaries.
-    let dense_m = if has_idx && dl.qsa_k_idx_cache.addr != 0 {
-        sparse_budget.saturating_sub(pos_start).min(vram_m)
-    } else {
-        vram_m
-    };
-    if dense_m > 0 {
-        let pt = model.d_kv_page_table.device_addr();
-        run_dense_qsa_kvwrite(
-            model,
-            dl,
-            model.ws.qkv.addr,
-            model.ws.q_rot.addr,
-            idx_qk_dst,
-            dl.qsa_k_idx_cache,
-            pt,
-            dense_m as i32,
-            pos_start as i32,
-            has_idx,
-            sparse_budget,
-        )?;
-        let kv = model.kv_layers[qi].paged_bufs(pt);
-        dispatch_gqa_decode_256(
-            model,
-            kv,
-            model.ws.q_rot.addr,
-            has_gate.then_some(model.ws.attn_gate.addr),
-            model.ws.attn_out.addr,
-            dense_m as i32,
-            pos_start as i32,
-            gate_type,
-            true,
-        )?;
-    }
-    if dense_m < vram_m {
-        run_in_vram_sparse_qsa(model, dl, idx_qk_dst, pos_start, dense_m..vram_m)?;
-    }
-    if host_migrated {
-        mirror_vram_kv_pages_to_host(model, qi, pos_start, vram_m)?;
-        run_host_sparse_qsa_rows(model, dl, idx_qk_dst, pos_start, m, vram_m)?;
-    }
-    launch_linear_or_hc_inject(
-        model,
-        model.ws.attn_out.addr,
-        &dl.o_proj,
-        m_i32,
-        fuse_hc.0,
-        fuse_hc.1,
-        fuse_hc.2,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flash_next::sparse_qsa::sparse_budget_for;
     use crate::{
         forward_single_token, load_flash_next_model, prefill_tokens, FlashNextLoadOptions,
     };

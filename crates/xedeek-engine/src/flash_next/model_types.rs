@@ -977,7 +977,7 @@ pub struct LoadedModel {
     pub(crate) h_pcie_stage: PinnedHostBuffer,
     pub(crate) h_wave_meta: [PinnedHostBuffer; 2],
     pub(crate) tok_hist: [i32; 2],
-    pub(crate) prefill_plan: super::prefill::PrefillPlan,
+    pub(crate) prefill_plan: super::prep::budget::PrefillPlan,
     pub(crate) pcie_miss_cap: usize,
     pub(crate) enable_eplb: bool,
     pub(crate) moe_top_p: f32,

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use xedeek_l0::PinnedHostBuffer;
 
 use crate::flash_next::model_types::{align64, LoadedModel, PleBackend, WeightQuant};
-use crate::flash_next::prefill::PrefillPlan;
+use crate::flash_next::prep::budget::PrefillPlan;
 use crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
 use crate::kv::paged::kv_page_byte_strides;
 pub use crate::kv::{build_checkpoints, MIN_EXACT_PREFIX_LEN};

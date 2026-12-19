@@ -33,11 +33,11 @@ use crate::flash_next::moe_packs::{
     PrefillMoeScratch, RoutedPack, GPU_VERIFY_TOPK, SIZEOF_PREFILL_MOE_META,
     SIZEOF_PREFILL_ROUTED_PACK,
 };
-use crate::flash_next::prefill::PrefillPlan;
 use crate::flash_next::prep::budget::{
     compute_auto_vram_cap_bytes, estimate_vram_budget_slots, host_sparse_kv_vram_cap_for_layers,
     plan_nonuniform_hot_caps, summarize_manifest_dhc, ColdExpertBacking, HostMemoryInput,
-    HostMemoryPlan, VramBudgetParams, DEFAULT_VRAM_HEADROOM_BYTES, MAX_VERIFY_M, PREFILL_CHUNK_M,
+    HostMemoryPlan, PrefillPlan, VramBudgetParams, DEFAULT_VRAM_HEADROOM_BYTES, MAX_VERIFY_M,
+    PREFILL_CHUNK_M,
 };
 use crate::flash_next::step_metrics::{EngineStepTracker, PrecomputedStepBytes};
 use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};

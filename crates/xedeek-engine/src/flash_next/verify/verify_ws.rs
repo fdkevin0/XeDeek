@@ -4,10 +4,10 @@
 use crate::policy::{eplb::EplbRounds, SwapDecision};
 use xedeek_l0::{DeviceBuffer, Event, EventPool, GdnKernels, PinnedHostBuffer};
 
-use crate::causal_target::{capture_aux_slice, ExpertQuant};
+use crate::causal_target::capture_aux_slice;
 use crate::dflash2::runner::DFlash2Runner;
 use crate::flash_next::decode::moe::{run_single_moe_step, SingleMoeRoutes};
-use crate::flash_next::decode::{run_batched_moe_step, BatchMoeStepOpts};
+use crate::flash_next::decode::run_target_moe;
 use crate::flash_next::kernels::qsa_indexer_prep_qk;
 use crate::flash_next::loader::experts::{execute_expert_swap, ExpertSwapMode};
 use crate::flash_next::model_types::{BatchDecodeScratch, LoadedModel};
@@ -17,7 +17,7 @@ pub(crate) use crate::flash_next::moe_packs::{
     DEV_HOT_META_GROUP_SLOTS_OFF, DEV_HOT_META_GROUP_TOKS_OFF, DEV_HOT_META_GROUP_WTS_OFF,
     DEV_HOT_META_SIZE_BYTES, DEV_HOT_META_TOK_CNT_OFF, DEV_HOT_META_TOK_PAIRS_OFF,
 };
-use crate::flash_next::prep::budget::MAX_VERIFY_M;
+use crate::flash_next::prep::budget::{MAX_FUSED_VERIFY_M, MAX_VERIFY_M};
 use crate::flash_next::runtime_ops::ensure_kv_backing_for_range;
 use crate::flash_next::runtime_ple_lm::{run_target_lm_head, TargetReadout};
 use crate::EngineError;
@@ -131,8 +131,6 @@ impl GdnVerifyMode {
     }
 }
 
-pub(crate) const MAX_FUSED_VERIFY_M: usize = 4;
-
 /// Returns whether `m` is eligible for `M=1..4` fused verify epilogues (`attn_hc`, `ab_conv1d`, `shared_gu`, `shared_dn`).
 #[must_use]
 pub(crate) const fn supports_fused_verify_m1_4(m: usize) -> bool {
@@ -167,34 +165,6 @@ pub struct VerifyWorkspace {
 impl Default for VerifyWorkspace {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl BatchDecodeScratch {
-    pub(crate) fn run_target_moe(
-        &mut self,
-        model: &mut LoadedModel,
-        layer: usize,
-        m: usize,
-        promo_pending: &mut bool,
-        mut routes: Option<&mut [VerifyRouteEntry]>,
-    ) -> Result<(), EngineError> {
-        let top_k = model.config.num_experts_per_tok;
-        let opts = BatchMoeStepOpts {
-            layer,
-            m,
-            allow_fused_verify: true,
-            fuse_hc_inject: model.dn_quant == ExpertQuant::W4A16G128 && model.config.hc_count == 4,
-            record_metrics: routes.is_some(),
-        };
-        run_batched_moe_step(model, self, opts, promo_pending, |t, row_ids, residency| {
-            if let Some(rows) = routes.as_mut() {
-                rows[t].capture(row_ids);
-            } else {
-                residency.record_prefill_token(layer as u32, row_ids, top_k)?;
-            }
-            Ok(())
-        })
     }
 }
 
@@ -663,8 +633,14 @@ impl VerifyWorkspace {
             let start = layer * MAX_VERIFY_M + row;
             &mut self.last_verify_routes[start..start + m]
         });
-        gpu.batch_moe
-            .run_target_moe(model, layer, m, &mut self.promo_ev_pending, routes)
+        run_target_moe(
+            model,
+            &mut gpu.batch_moe,
+            layer,
+            m,
+            &mut self.promo_ev_pending,
+            routes,
+        )
     }
 
     pub(crate) fn wait_pending_promo(

@@ -1,10 +1,11 @@
 //! Batched (`M=B`) continuous-batching decode pipeline and batched MoE execution.
 
+use crate::causal_target::ExpertQuant;
 use crate::flash_next::kernels::gdn_ab_proj_f16;
 use crate::flash_next::model_config_types::MAX_FLASH_NEXT_BATCH_SIZE;
 use crate::flash_next::model_types::{BatchDecodeScratch, LoadedModel, MoeLayerMode};
 use crate::flash_next::moe_exec::ColdBatchRoutes;
-use crate::flash_next::moe_packs::{GPU_VERIFY_TOPK, SIZEOF_BATCH_ROUTED_PACK};
+use crate::flash_next::moe_packs::{VerifyRouteEntry, GPU_VERIFY_TOPK, SIZEOF_BATCH_ROUTED_PACK};
 use crate::flash_next::runtime_ops::{ensure_kv_backing_for_range_slot, stage_token_embeddings};
 use crate::flash_next::runtime_ple_lm::{
     begin_ple_prefetch_batch, launch_ple_gpu_batch, run_ple_batch_slots, run_target_lm_head,
@@ -312,19 +313,51 @@ pub(crate) const fn supports_fused_verify_mb(m: usize) -> bool {
     m >= 2 && m <= 4
 }
 
-/// Configuration for a shared batched (`M=2..8`) MoE layer step across continuous-batching decode and verify.
-#[derive(Clone, Copy)]
-pub(crate) struct BatchMoeStepOpts {
-    pub(crate) layer: usize,
-    pub(crate) m: usize,
-    pub(crate) allow_fused_verify: bool,
-    pub(crate) fuse_hc_inject: bool,
-    pub(crate) record_metrics: bool,
+pub(crate) fn run_target_moe(
+    model: &mut LoadedModel,
+    scratch: &mut BatchDecodeScratch,
+    layer: usize,
+    m: usize,
+    promo_pending: &mut bool,
+    mut routes: Option<&mut [VerifyRouteEntry]>,
+) -> Result<(), EngineError> {
+    let top_k = model.config.num_experts_per_tok;
+    let opts = BatchMoeStepOpts {
+        layer,
+        m,
+        allow_fused_verify: true,
+        fuse_hc_inject: model.dn_quant == ExpertQuant::W4A16G128 && model.config.hc_count == 4,
+        record_metrics: routes.is_some(),
+    };
+    run_batched_moe_step(
+        model,
+        scratch,
+        opts,
+        promo_pending,
+        |t, row_ids, residency| {
+            if let Some(rows) = routes.as_mut() {
+                rows[t].capture(row_ids);
+            } else {
+                residency.record_prefill_token(layer as u32, row_ids, top_k)?;
+            }
+            Ok(())
+        },
+    )
 }
 
-/// Executes one batched (`M=2..8`) MoE layer (resident GPU or hybrid GPU-hot + CPU-cold)
+/// Configuration for a shared batched (`M=1..8`) MoE layer step across decode, prefill and verify.
+#[derive(Clone, Copy)]
+struct BatchMoeStepOpts {
+    layer: usize,
+    m: usize,
+    allow_fused_verify: bool,
+    fuse_hc_inject: bool,
+    record_metrics: bool,
+}
+
+/// Executes one batched (`M=1..8`) MoE layer (resident GPU or hybrid GPU-hot + CPU-cold)
 /// using a caller-owned [`BatchDecodeScratch`].
-pub(crate) fn run_batched_moe_step<F>(
+fn run_batched_moe_step<F>(
     model: &mut LoadedModel,
     scratch: &mut BatchDecodeScratch,
     opts: BatchMoeStepOpts,

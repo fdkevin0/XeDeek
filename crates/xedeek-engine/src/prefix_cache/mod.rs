@@ -14,7 +14,7 @@ use xedeek_runtime::api::PromptCachePlan;
 
 use crate::dflash2::DFlash2Runner;
 use crate::flash_next::model_types::{FlashNextLoadOptions, LoadedModel};
-use crate::flash_next::prefill::PrefillPlan;
+use crate::flash_next::prep::budget::PrefillPlan;
 use crate::flash_next::runtime_ops::{reset_slot_state, reset_states};
 use crate::flash_next::verify::VerifyWorkspace;
 use crate::models::nvme_cache::NvmeStateCache;

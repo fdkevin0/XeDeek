@@ -36,6 +36,35 @@ pub const VRAM_ARENA_ALIGN: usize = 256;
 pub const HOST_SPARSE_KV_VRAM_CAP_TOKENS: usize = 16_384;
 pub use crate::causal_target::MAX_VERIFY_M;
 
+pub(crate) const MAX_FUSED_VERIFY_M: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrefillPlan {
+    Chunked(usize),
+    /// Use decode reductions in the unfinished KV page, including after a cache hit.
+    PageTail,
+}
+
+impl PrefillPlan {
+    pub(crate) const fn chunk_size(self) -> usize {
+        match self {
+            Self::Chunked(n) => n,
+            Self::PageTail => PREFILL_CHUNK_M,
+        }
+    }
+
+    pub(crate) fn is_target_tile(self, m: usize) -> bool {
+        self == Self::PageTail && m <= MAX_FUSED_VERIFY_M
+    }
+
+    pub(crate) const fn wide_end(self, len: usize) -> Option<usize> {
+        match self {
+            Self::PageTail => Some(len / KV_PAGE_TOKENS * KV_PAGE_TOKENS),
+            Self::Chunked(_) => None,
+        }
+    }
+}
+
 /// Returns the VRAM KV token cap for `num_kv_layers` QSA layers (`32,768` when `<= 7`, `16,384` otherwise).
 #[must_use]
 pub const fn host_sparse_kv_vram_cap_for_layers(num_kv_layers: usize) -> usize {

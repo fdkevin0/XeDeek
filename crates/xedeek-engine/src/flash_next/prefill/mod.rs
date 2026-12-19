@@ -9,7 +9,7 @@ use xedeek_l0::{DeviceArena, Event, ImmediateList, PinnedHostBuffer};
 use crate::flash_next::decode::{
     attn_hc_fuse_params, dispatch_gqa_decode_256, forward_single_token_slot, run_dense_qsa_kvwrite,
     run_gdn_layer_contiguous, run_layer_attn_norm, run_layer_post_attn, run_ple_at_layer_slot,
-    run_qsa_qkv_proj, GdnRecurrentMode,
+    run_qsa_qkv_proj, run_target_moe, run_target_qsa, GdnRecurrentMode,
 };
 use crate::flash_next::kernels::{
     gqa_prefill_256, qsa_indexer_prep_qk, qsa_indexer_score_topk, QsaIndexerLaunchParams,
@@ -18,7 +18,7 @@ use crate::flash_next::loader::experts::apply_prompt_hot_fill;
 use crate::flash_next::model_types::{DevSlice, LoadedModel};
 use crate::flash_next::moe_packs::{MoeMetaMut, MAX_ROUTED_EXPERTS_CAP};
 use crate::flash_next::prefill::moe::run_moe_prefill;
-use crate::flash_next::prep::budget::{MAX_VERIFY_M, PREFILL_CHUNK_M};
+use crate::flash_next::prep::budget::{MAX_FUSED_VERIFY_M, MAX_VERIFY_M, PREFILL_CHUNK_M};
 use crate::flash_next::runtime_ops::{
     ensure_kv_backing_for_range_slot, kv_backing_addrs, stage_token_embeddings,
 };
@@ -29,39 +29,9 @@ use crate::flash_next::sparse_qsa::{
     run_host_sparse_qsa_rows, run_sparse_qsa_row_slot, sparse_budget_for,
     stage_host_sparse_kv_layer_slot,
 };
-use crate::flash_next::verify::target_verify::run_target_qsa;
-use crate::flash_next::verify::verify_ws::MAX_FUSED_VERIFY_M;
-use crate::kv::KV_PAGE_TOKENS;
 use crate::EngineError;
 
 const NO_WAIT: &[&Event] = &[];
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PrefillPlan {
-    Chunked(usize),
-    /// Use decode reductions in the unfinished KV page, including after a cache hit.
-    PageTail,
-}
-
-impl PrefillPlan {
-    pub(crate) const fn chunk_size(self) -> usize {
-        match self {
-            Self::Chunked(n) => n,
-            Self::PageTail => PREFILL_CHUNK_M,
-        }
-    }
-
-    fn is_target_tile(self, m: usize) -> bool {
-        self == Self::PageTail && m <= MAX_FUSED_VERIFY_M
-    }
-
-    pub(crate) const fn wide_end(self, len: usize) -> Option<usize> {
-        match self {
-            Self::PageTail => Some(len / KV_PAGE_TOKENS * KV_PAGE_TOKENS),
-            Self::Chunked(_) => None,
-        }
-    }
-}
 
 /// Returns whether prefill should use Layer-by-Layer (`LBL`) MoE coalescing for the
 /// remaining segment. Full-resident models skip LBL because chunked prefill already runs 100% on GPU.
@@ -248,7 +218,7 @@ fn run_prefill_chunk_slot(
         run_layer_pre_moe_slot(model, slot, l, &clamped, pos_start, false, pre)?;
         if model.prefill_plan.is_target_tile(m) {
             model.with_batch_scratch(|model, scratch| {
-                scratch.run_target_moe(model, l, m, &mut false, None)
+                run_target_moe(model, scratch, l, m, &mut false, None)
             })?;
         } else {
             run_moe_prefill(model, l, m)?;
