@@ -16,8 +16,7 @@ use crate::flash_next::model_config_types::{
 use crate::flash_next::model_types::{
     HostColdLayerSource, LayerDeviceWeights, LoadedModel, MoeLayerMode, WorkspaceSlices,
 };
-pub(crate) use crate::flash_next::moe_exec::MAX_COLD_GROUPS;
-use crate::flash_next::moe_exec::{eval_cold_experts_batch, eval_cold_experts_m1};
+use crate::flash_next::moe_exec::{eval_cold_experts_batch, eval_cold_experts_m1, ColdBatchRoutes};
 use crate::flash_next::moe_packs::{
     RoutedPack, VerifyRouteEntry, BATCH_ROUTED_KEFF_OFF, BATCH_ROUTED_WTS_OFF,
     DEV_HOT_META_GROUP_CNT_OFF, DEV_HOT_META_GROUP_PAIRS_OFF, DEV_HOT_META_GROUP_SLOTS_OFF,
@@ -808,17 +807,15 @@ pub(crate) fn launch_moe_grouped_hot(
     Ok(())
 }
 
-/// Parses a host-pinned batch routed pack (`[ids, wts, keff]`), groups cold expert misses into
-/// `cold_eids`/`cold_cnts` + `model.moe_scratch`, and invokes `on_row` for per-row route recording.
+/// Collects ordered cold routes and returns the number of distinct hot experts.
 pub(crate) fn collect_batch_cold_routes<F>(
     model: &mut LoadedModel,
     layer: usize,
     m: usize,
     pack_bytes: &[u8],
-    cold_eids: &mut [usize],
-    cold_cnts: &mut [usize],
+    cold: &mut ColdBatchRoutes,
     mut on_row: F,
-) -> Result<(usize, u64, u64), EngineError>
+) -> Result<u64, EngineError>
 where
     F: FnMut(usize, &[i32], &mut ExpertResidencyTracker) -> Result<(), EngineError>,
 {
@@ -831,14 +828,6 @@ where
         bytemuck::cast_slice(&pack_bytes[BATCH_ROUTED_WTS_OFF..BATCH_ROUTED_KEFF_OFF]);
     let keff_all: &[i32] =
         bytemuck::cast_slice(&pack_bytes[BATCH_ROUTED_KEFF_OFF..SIZEOF_BATCH_ROUTED_PACK]);
-    if model.moe_scratch.cold_tok_ids.len() < cold_eids.len() * 8 {
-        model
-            .moe_scratch
-            .cold_tok_ids
-            .resize(cold_eids.len() * 8, 0);
-        model.moe_scratch.cold_wts.resize(cold_eids.len() * 8, 0.0);
-    }
-    let mut n_cold = 0usize;
     let mut hot_seen_stack = [0u64; 8];
     let mut hot_seen_heap = if num_e > 512 {
         vec![0u64; num_e.div_ceil(64)]
@@ -850,7 +839,7 @@ where
     } else {
         &mut hot_seen_stack
     };
-    let (mut hot_unique, mut cold_visits) = (0u64, 0u64);
+    let mut hot_unique = 0u64;
     for (t, &keff_raw) in keff_all.iter().enumerate().take(m) {
         let k_eff = (keff_raw.max(0) as usize)
             .min(top_k)
@@ -862,23 +851,7 @@ where
             if eid >= 0 && (eid as usize) < num_e {
                 let eu = eid as usize;
                 if model.residency.slot_of(layer as u32, eid as u32)? < 0 {
-                    cold_visits += 1;
-                    let pos = cold_eids[..n_cold]
-                        .iter()
-                        .position(|&e| e == eu)
-                        .unwrap_or_else(|| {
-                            let idx = n_cold;
-                            cold_eids[idx] = eu;
-                            cold_cnts[idx] = 0;
-                            n_cold += 1;
-                            idx
-                        });
-                    let c = cold_cnts[pos];
-                    if c < 8 {
-                        model.moe_scratch.cold_tok_ids[pos * 8 + c] = t;
-                        model.moe_scratch.cold_wts[pos * 8 + c] = wts_all[row + j];
-                        cold_cnts[pos] = c + 1;
-                    }
+                    cold.push(t, eu, wts_all[row + j]);
                 } else {
                     let mask = 1u64 << (eu & 63);
                     if let Some(slot) = hot_seen.get_mut(eu >> 6) {
@@ -891,26 +864,21 @@ where
             }
         }
     }
-    Ok((n_cold, hot_unique, cold_visits))
+    Ok(hot_unique)
 }
 
 /// Evaluates batched cold experts on CPU `SpinPool`, records metrics, and uploads H2D (or zero-fills `moe_out`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "coordinates cold CPU eval, metric recording, and H2D/zero-fill upload"
-)]
 pub(crate) fn eval_and_upload_cold_moe_batch(
     model: &mut LoadedModel,
     layer: usize,
     m: usize,
-    cold_eids: &[usize],
-    cold_cnts: &[usize],
+    cold: &ColdBatchRoutes,
     record_metrics: bool,
     gpu_wrote_moe_out: bool,
     has_shared: bool,
 ) -> Result<(), EngineError> {
     let hidden = model.config.hidden_size as usize;
-    if !cold_eids.is_empty() {
+    if !cold.is_empty() {
         let t_cold = std::time::Instant::now();
         let spec = model.cold_moe_spec();
         let source = HostColdLayerSource::new(
@@ -922,24 +890,12 @@ pub(crate) fn eval_and_upload_cold_moe_batch(
         let x_u16: &[u16] = bytemuck::cast_slice(&model.h_x_norm.as_bytes()[..m * hidden * 2]);
         let y_u16: &mut [u16] =
             bytemuck::cast_slice_mut(&mut model.h_y_cpu.as_bytes_mut()[..m * hidden * 2]);
-        let (ctoks, cwts) = (
-            &model.moe_scratch.cold_tok_ids[..],
-            &model.moe_scratch.cold_wts[..],
-        );
         eval_cold_experts_batch(
             &model.cpu_engine,
             &source,
             spec,
             m,
-            cold_eids.len(),
-            |i| {
-                let cnt = cold_cnts[i].min(8);
-                (
-                    cold_eids[i],
-                    &ctoks[i * 8..i * 8 + cnt],
-                    &cwts[i * 8..i * 8 + cnt],
-                )
-            },
+            cold.groups(),
             x_u16,
             y_u16,
         )?;
