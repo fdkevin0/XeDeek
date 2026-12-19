@@ -6,14 +6,14 @@ use std::path::Path;
 use std::time::Instant;
 
 use common::{
-    QWEN38_REASONING_PROMPT as REASONING_MATH_PROMPT, kernels_dir, test_model_path, tok_s,
+    kernels_dir, test_model_path, tok_s, QWEN38_REASONING_PROMPT as REASONING_MATH_PROMPT,
 };
 use xedeek_engine::spec_decode::{AdaptiveKMode, SpecDecodeConfig, SpeculativeDecoder};
 use xedeek_engine::{
-    FlashNextLoadOptions, forward_single_token, load_flash_next_model, prefill_tokens, reset_states,
+    forward_single_token, load_flash_next_model, prefill_tokens, reset_states, FlashNextLoadOptions,
 };
 use xedeek_hf::resolve_tokenizer_path;
-use xedeek_hf::tokenizer::{BpeTokenizer, ChatMessage, ChatTemplateStyle, encode_chat_messages};
+use xedeek_hf::tokenizer::{encode_chat_messages, BpeTokenizer, ChatMessage, ChatTemplateStyle};
 use xedeek_runtime::sampler::SamplingParams;
 
 // The former prose_en and code_rs inputs decode to garbled text. Keep their exact IDs for regression.
