@@ -1211,51 +1211,39 @@ ESIMD_INLINE void moe_router_pack_hot_slots(const esimd::simd<int32_t, 16>& sel_
 }
 
 // Shared 16-thread cooperative SIMD32 Softmax/Sigmoid + 1-barrier ping-pong Top-K per token.
-template <bool kActiveGuard>
-ESIMD_INLINE void moe_router_pingpong_topk_16t(int tid, bool active, uint32_t tok_slm,
-                                               const float* tok_logits, int num_experts,
-                                               bool use_sigmoid, int top_k,
+ESIMD_INLINE void moe_router_pingpong_topk_16t(int tid, uint32_t tok_slm, const float* tok_logits,
+                                               int num_experts, bool use_sigmoid, int top_k,
                                                esimd::simd<int32_t, 16>& sel_ids,
                                                esimd::simd<float, 16>& sel_wts, float& topk_sum) {
   const int base = tid * 32;
   const esimd::simd<int32_t, 32> lane_idx(base, 1);
   esimd::simd<float, 32> v = -1e30f;
-  if (!kActiveGuard || active) {
-    if (base + 32 <= num_experts) {
-      v = esimd::block_load<float, 32>(tok_logits + base, kMetaProps);
-    } else if (base < num_experts) {
-      const esimd::simd<uint32_t, 32> byte_off(0u, 4u);
-      v.merge(esimd::gather<float, 32>(tok_logits + base, byte_off, lane_idx < num_experts),
-              lane_idx < num_experts);
-    }
+  if (base + 32 <= num_experts) {
+    v = esimd::block_load<float, 32>(tok_logits + base, kMetaProps);
+  } else if (base < num_experts) {
+    const esimd::simd<uint32_t, 32> byte_off(0u, 4u);
+    v.merge(esimd::gather<float, 32>(tok_logits + base, byte_off, lane_idx < num_experts),
+            lane_idx < num_experts);
   }
 
   esimd::simd<float, 32> p = -2.0f;
   if (use_sigmoid) {
-    if (!kActiveGuard || active) {
-      p = esimd_sigmoid<32>(v);
-      if (base + 32 > num_experts) p.merge(-2.0f, lane_idx >= num_experts);
-    }
+    p = esimd_sigmoid<32>(v);
+    if (base + 32 > num_experts) p.merge(-2.0f, lane_idx >= num_experts);
   } else {
-    if (!kActiveGuard || active) {
-      const float my_max = (base < num_experts) ? esimd::hmax<float>(v) : -1e30f;
-      esimd::slm_scalar_store<float>(tok_slm + 256u + static_cast<uint32_t>(tid) * 4u, my_max);
-    }
+    const float my_max = (base < num_experts) ? esimd::hmax<float>(v) : -1e30f;
+    esimd::slm_scalar_store<float>(tok_slm + 256u + static_cast<uint32_t>(tid) * 4u, my_max);
     esimd::barrier();
-    if (!kActiveGuard || active) {
-      const float max_v = esimd::hmax<float>(esimd::slm_block_load<float, 16>(tok_slm + 256u));
-      p = esimd::exp(v - max_v);
-      if (base + 32 > num_experts) p.merge(0.0f, lane_idx >= num_experts);
-      esimd::slm_scalar_store<float>(tok_slm + 320u + static_cast<uint32_t>(tid) * 4u,
-                                     esimd::reduce<float>(p, std::plus<>{}));
-    }
+    const float max_v = esimd::hmax<float>(esimd::slm_block_load<float, 16>(tok_slm + 256u));
+    p = esimd::exp(v - max_v);
+    if (base + 32 > num_experts) p.merge(0.0f, lane_idx >= num_experts);
+    esimd::slm_scalar_store<float>(tok_slm + 320u + static_cast<uint32_t>(tid) * 4u,
+                                   esimd::reduce<float>(p, std::plus<>{}));
     esimd::barrier();
-    if (!kActiveGuard || active) {
-      const float sum_exp =
-          esimd::reduce<float>(esimd::slm_block_load<float, 16>(tok_slm + 320u), std::plus<>{});
-      p *= (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
-      if (base + 32 > num_experts) p.merge(-2.0f, lane_idx >= num_experts);
-    }
+    const float sum_exp =
+        esimd::reduce<float>(esimd::slm_block_load<float, 16>(tok_slm + 320u), std::plus<>{});
+    p *= (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+    if (base + 32 > num_experts) p.merge(-2.0f, lane_idx >= num_experts);
   }
 
   const esimd::simd<int32_t, 16> k_idx(0, 1);
@@ -1265,33 +1253,29 @@ ESIMD_INLINE void moe_router_pingpong_topk_16t(int tid, bool active, uint32_t to
 
   for (int k = 0; k < top_k; ++k) {
     const uint32_t bank = tok_slm + static_cast<uint32_t>(k & 1) * 128u;
-    if (!kActiveGuard || active) {
-      float my_p = -2.0f;
-      int32_t my_e = 1024;
-      if (base < num_experts) {
-        my_p = esimd::hmax<float>(p);
-        esimd::simd<int32_t, 32> masked = 1024;
-        masked.merge(lane_idx, p == my_p);
-        my_e = esimd::hmin<int32_t>(masked);
-      }
-      esimd::slm_scalar_store<float>(bank + static_cast<uint32_t>(tid) * 4u, my_p);
-      esimd::slm_scalar_store<int32_t>(bank + 64u + static_cast<uint32_t>(tid) * 4u, my_e);
+    float my_p = -2.0f;
+    int32_t my_e = 1024;
+    if (base < num_experts) {
+      my_p = esimd::hmax<float>(p);
+      esimd::simd<int32_t, 32> masked = 1024;
+      masked.merge(lane_idx, p == my_p);
+      my_e = esimd::hmin<int32_t>(masked);
     }
+    esimd::slm_scalar_store<float>(bank + static_cast<uint32_t>(tid) * 4u, my_p);
+    esimd::slm_scalar_store<int32_t>(bank + 64u + static_cast<uint32_t>(tid) * 4u, my_e);
     esimd::barrier();
-    if (!kActiveGuard || active) {
-      const esimd::simd<float, 16> all_p = esimd::slm_block_load<float, 16>(bank);
-      const esimd::simd<int32_t, 16> all_e = esimd::slm_block_load<int32_t, 16>(bank + 64u);
-      const float g_p = esimd::hmax<float>(all_p);
-      esimd::simd<int32_t, 16> g_masked = 1024;
-      g_masked.merge(all_e, all_p == g_p);
-      const int32_t g_e = esimd::hmin<int32_t>(g_masked);
-      if ((g_e >> 5) == tid) p.merge(-2.0f, lane_idx == g_e);
-      if (tid == 0) {
-        const auto is_k = (k_idx == k);
-        sel_ids.merge(g_e, is_k);
-        sel_wts.merge(g_p, is_k);
-        topk_sum += g_p;
-      }
+    const esimd::simd<float, 16> all_p = esimd::slm_block_load<float, 16>(bank);
+    const esimd::simd<int32_t, 16> all_e = esimd::slm_block_load<int32_t, 16>(bank + 64u);
+    const float g_p = esimd::hmax<float>(all_p);
+    esimd::simd<int32_t, 16> g_masked = 1024;
+    g_masked.merge(all_e, all_p == g_p);
+    const int32_t g_e = esimd::hmin<int32_t>(g_masked);
+    if ((g_e >> 5) == tid) p.merge(-2.0f, lane_idx == g_e);
+    if (tid == 0) {
+      const auto is_k = (k_idx == k);
+      sel_ids.merge(g_e, is_k);
+      sel_wts.merge(g_p, is_k);
+      topk_sum += g_p;
     }
   }
 }
@@ -1751,14 +1735,37 @@ ESIMD_INLINE void moe_router_build_batch_meta(int top_k, uint32_t ids_slm_off, u
   out_batch_meta[kOffNumGroups] = num_g;
 }
 
-// Shared Stage-2 meta epilogue: finalize top-k, stage to SLM, barrier, build batch meta.
+// Per row: Top-K scratch, 16 IDs, 16 weights and up to 512 probabilities.
+// The workgroup also shares one 64-byte line of effective K values.
+constexpr uint32_t kMetaRowBytes = 512u + 512u * sizeof(float);
 template <int M_TILE>
-ESIMD_INLINE void moe_router_stage2_meta_epilogue(
-    int lid, int tok, int tid, bool active, esimd::simd<int32_t, 16>& sel_ids,
-    esimd::simd<float, 16>& sel_wts, float topk_sum, int top_k, float moe_top_p, int moe_min_k,
-    bool norm_topk_prob, float route_scale, int32_t* out_ids, float* out_wts, int32_t* out_k_eff,
-    uint32_t ids_slm_off, uint32_t wts_slm_off, uint32_t keff_slm_off,
-    const int16_t* slot_table_layer, int32_t* out_batch_meta) {
+ESIMD_INLINE void moe_router_stage2_meta(int lid, const float* logits, int num_experts,
+                                         bool use_sigmoid, int top_k, float moe_top_p,
+                                         int moe_min_k, bool norm_topk_prob, float route_scale,
+                                         int32_t* out_ids, float* out_wts, int32_t* out_k_eff,
+                                         const int16_t* slot_table_layer, int32_t* out_batch_meta) {
+  constexpr uint32_t slots = M_TILE == 2 ? 2u : 4u;
+  constexpr uint32_t ids_slm_off = slots * 384u;
+  constexpr uint32_t wts_slm_off = ids_slm_off + slots * 64u;
+  constexpr uint32_t keff_slm_off = wts_slm_off + slots * 64u;
+  const int tok = lid / 16;
+  const int tid = lid % 16;
+  const bool active = tok < M_TILE;
+  // The padded fourth row at M=3 participates in barriers but never commits results.
+  const float* row = logits + static_cast<size_t>(active ? tok : 0) * num_experts;
+  const uint32_t base = static_cast<uint32_t>(tok) * 384u;
+  const uint32_t probs = keff_slm_off + 64u + static_cast<uint32_t>(tok) * 512u * sizeof(float);
+  esimd::simd<int32_t, 16> sel_ids;
+  esimd::simd<float, 16> sel_wts;
+  float topk_sum = 0.0f;
+  // Match the fast M=1 softmax reduction and break ties before scaling probabilities.
+  if (num_experts <= 256) {
+    moe_router_slm_topk_16t<16>(tid, row, num_experts, use_sigmoid, top_k, base + 256u, base + 320u,
+                                base, probs, sel_ids, sel_wts, topk_sum);
+  } else {
+    moe_router_slm_topk_16t<32>(tid, row, num_experts, use_sigmoid, top_k, base + 256u, base + 320u,
+                                base, probs, sel_ids, sel_wts, topk_sum);
+  }
   if (active && tid == 0) {
     const int k_eff = moe_router_finalize_topk(
         sel_ids, sel_wts, topk_sum, top_k, moe_top_p, moe_min_k, norm_topk_prob, route_scale,
@@ -1865,9 +1872,8 @@ sycl::event launch_moe_router_512_topk_impl(
         esimd::simd<int32_t, 16> sel_ids;
         esimd::simd<float, 16> sel_wts;
         float topk_sum = 0.0f;
-        moe_router_pingpong_topk_16t<false>(
-            tid, true, 0u,
-            logits_scratch + static_cast<size_t>(tok) * static_cast<size_t>(num_experts),
+        moe_router_pingpong_topk_16t(
+            tid, 0u, logits_scratch + static_cast<size_t>(tok) * static_cast<size_t>(num_experts),
             num_experts, use_sigmoid, top_k, sel_ids, sel_wts, topk_sum);
         if (tid == 0) {
           const int k_eff = moe_router_finalize_topk(
@@ -1893,8 +1899,7 @@ sycl::event launch_moe_router_512_topk_m2_stage2_meta(
     const sycl::half* shared_gate_w, const float* mlp_hc_post, float* out_shared_hc_post,
     bool broadcast_mlp_post, const int16_t* slot_table_layer, int32_t* out_batch_meta) {
   constexpr int kLocal = 32;
-  constexpr uint32_t kProbsBase = 1088u;
-  constexpr uint32_t kSlmBytes = kProbsBase + 2u * 512u * sizeof(float);
+  constexpr uint32_t kSlmBytes = (kLocal / 16) * kMetaRowBytes + 64u;
   const bool do_shared = (out_shared_hc_post != nullptr && mlp_hc_post != nullptr);
   const size_t num_wgs = do_shared ? 2u : 1u;
 
@@ -1913,20 +1918,9 @@ sycl::event launch_moe_router_512_topk_m2_stage2_meta(
                                                       out_shared_hc_post, broadcast_mlp_post);
           return;
         }
-        const int tok = lid >> 4;
-        const int tid = lid & 15;
-        const uint32_t tok_slm = static_cast<uint32_t>(tok) * 384u;
-        esimd::simd<int32_t, 16> sel_ids;
-        esimd::simd<float, 16> sel_wts;
-        float topk_sum = 0.0f;
-        moe_router_slm_topk_16t<32>(
-            tid, logits_scratch + static_cast<size_t>(tok) * static_cast<size_t>(num_experts),
-            num_experts, use_sigmoid, top_k, tok_slm + 256u, tok_slm + 320u, tok_slm,
-            kProbsBase + static_cast<uint32_t>(tok) * 2048u, sel_ids, sel_wts, topk_sum);
-        moe_router_stage2_meta_epilogue<2>(lid, tok, tid, true, sel_ids, sel_wts, topk_sum, top_k,
-                                           moe_top_p, moe_min_k, norm_topk_prob, route_scale,
-                                           out_ids, out_wts, out_k_eff, 768u, 896u, 1024u,
-                                           slot_table_layer, out_batch_meta);
+        moe_router_stage2_meta<2>(lid, logits_scratch, num_experts, use_sigmoid, top_k, moe_top_p,
+                                  moe_min_k, norm_topk_prob, route_scale, out_ids, out_wts,
+                                  out_k_eff, slot_table_layer, out_batch_meta);
       });
 }
 
@@ -1941,10 +1935,7 @@ sycl::event launch_moe_router_512_topk_mb_stage2_meta_impl(
     bool broadcast_mlp_post, const int16_t* slot_table_layer, int32_t* out_batch_meta) {
   static_assert(M_TILE == 3 || M_TILE == 4, "M_TILE must be 3 or 4");
   constexpr int kLocal = 64;
-  constexpr uint32_t kIdsSlmOff = 1536u;
-  constexpr uint32_t kWtsSlmOff = 1792u;
-  constexpr uint32_t kKeffSlmOff = 2048u;
-  constexpr uint32_t kSlmBytes = 2080u;
+  constexpr uint32_t kSlmBytes = (kLocal / 16) * kMetaRowBytes + 64u;
   const bool do_shared = (out_shared_hc_post != nullptr && mlp_hc_post != nullptr);
   const size_t num_wgs = do_shared ? 2u : 1u;
 
@@ -1963,22 +1954,9 @@ sycl::event launch_moe_router_512_topk_mb_stage2_meta_impl(
                                                            out_shared_hc_post, broadcast_mlp_post);
           return;
         }
-        const int tok = lid >> 4;
-        const int tid = lid & 15;
-        const bool active = (tok < M_TILE);
-        const float* tok_logits =
-            active ? (logits_scratch + static_cast<size_t>(tok) * static_cast<size_t>(num_experts))
-                   : nullptr;
-        esimd::simd<int32_t, 16> sel_ids;
-        esimd::simd<float, 16> sel_wts;
-        float topk_sum = 0.0f;
-        moe_router_pingpong_topk_16t<true>(tid, active, static_cast<uint32_t>(tok) * 384u,
-                                           tok_logits, num_experts, use_sigmoid, top_k, sel_ids,
-                                           sel_wts, topk_sum);
-        moe_router_stage2_meta_epilogue<M_TILE>(
-            lid, tok, tid, active, sel_ids, sel_wts, topk_sum, top_k, moe_top_p, moe_min_k,
-            norm_topk_prob, route_scale, out_ids, out_wts, out_k_eff, kIdsSlmOff, kWtsSlmOff,
-            kKeffSlmOff, slot_table_layer, out_batch_meta);
+        moe_router_stage2_meta<M_TILE>(lid, logits_scratch, num_experts, use_sigmoid, top_k,
+                                       moe_top_p, moe_min_k, norm_topk_prob, route_scale, out_ids,
+                                       out_wts, out_k_eff, slot_table_layer, out_batch_meta);
       });
 }
 
@@ -2041,9 +2019,8 @@ sycl::event launch_moe_router_512_topk_prefill(
         esimd::simd<int32_t, 16> sel_ids;
         esimd::simd<float, 16> sel_wts;
         float topk_sum = 0.0f;
-        moe_router_pingpong_topk_16t<false>(
-            tid, true, 0u,
-            logits_scratch + static_cast<size_t>(tok) * static_cast<size_t>(num_experts),
+        moe_router_pingpong_topk_16t(
+            tid, 0u, logits_scratch + static_cast<size_t>(tok) * static_cast<size_t>(num_experts),
             num_experts, use_sigmoid, top_k, sel_ids, sel_wts, topk_sum);
         if (tid == 0) {
           moe_router_finalize_topk(

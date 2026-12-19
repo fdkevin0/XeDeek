@@ -1347,6 +1347,8 @@ fn qwen4_verify_router_matches_the_single_token_kernel() {
         (&mid, 2 * I, "shared GU"),
         (&logits, 4 * E, "router logits"),
         (&shared, 16, "shared post"),
+        (&ids, 32, "expert IDs"),
+        (&wts, 32, "routing weights"),
     ];
     let reference = outputs.map(|(buf, len, _)| download_bytes(&ctx, &mut rt, buf, len));
     let mut check = |m: usize| {
@@ -1390,6 +1392,8 @@ fn qwen4_verify_router_matches_the_single_token_kernel() {
         check_output(0);
         check_output(1);
         check_output(2);
+        check_output(3);
+        check_output(4);
     };
     check(2);
     check(3);
