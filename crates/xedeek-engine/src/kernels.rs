@@ -550,6 +550,7 @@ pub fn moe_w4a16_down_grouped_accum_hc_inject<S: ComputeSink + ?Sized>(
                 experts_qw,
                 experts_sc,
                 groups,
+                tok_hot_cnt,
                 x_hc,
                 mlp_post,
                 mlp_post_stride,

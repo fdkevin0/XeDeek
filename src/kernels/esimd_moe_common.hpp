@@ -2030,7 +2030,7 @@ XEDEEK_ESIMD_INLINE void moe_w4a16_down_mtile_hc_inject_kernel(
     sycl::nd_item<1> item, int num_k_groups, int num_n_tiles, int num_groups,
     const int32_t* group_slots, const int32_t* group_tok_cnt, const uint32_t* experts_qw,
     size_t expert_qw_stride, const sycl::half* experts_sc, size_t expert_sc_stride,
-    const int32_t* group_pair_ids, const int32_t* group_tok_ids, const float* group_tok_wts,
+    const int32_t* group_pair_ids, const int32_t* tok_hot_cnt, const float* group_tok_wts,
     const sycl::half* x_mid, int inter, const sycl::half* shared_mid, const uint32_t* shared_dn_qw,
     const sycl::half* shared_dn_sc, const float* sh_post, const float* mlp_post,
     int mlp_post_stride, const sycl::half* shared_out, int sh_post_stride, int hidden,
@@ -2039,7 +2039,10 @@ XEDEEK_ESIMD_INLINE void moe_w4a16_down_mtile_hc_inject_kernel(
   constexpr int kWgTiles = (SPLIT_K == 1) ? 2 : 1;
   constexpr int kLocal = kWgTiles * kThreadsPerTile;
   constexpr uint32_t kThreadSlmBytes = static_cast<uint32_t>(M_TILE) * 64u;
-  esimd::slm_init<static_cast<uint32_t>(kLocal + kWgTiles * 4) * kThreadSlmBytes>();
+  constexpr int kPairs = M_TILE * DeviceHotBatchMeta::kMaxTopK;
+  constexpr uint32_t kPartialsOff = static_cast<uint32_t>(kLocal + kWgTiles * 4) * kThreadSlmBytes;
+  constexpr uint32_t kWeightsOff = kPartialsOff + kWgTiles * kPairs * SPLIT_K * 64u;
+  esimd::slm_init<kWeightsOff + kPairs * 4u>();
 
   const int wg_id = static_cast<int>(item.get_group(0));
   const int lid = static_cast<int>(item.get_local_id(0));
@@ -2051,26 +2054,18 @@ XEDEEK_ESIMD_INLINE void moe_w4a16_down_mtile_hc_inject_kernel(
   const int kg_begin = (s * num_k_groups) / SPLIT_K;
   const int kg_end = ((s + 1) * num_k_groups) / SPLIT_K;
 
-  esimd::simd<float, 16> acc[M_TILE];
-#pragma unroll
-  for (int r = 0; r < M_TILE; ++r) acc[r] = 0.0f;
-
-  auto accum_tok = [&](int32_t tok, const esimd::simd<float, 16>& val) XEDEEK_ESIMD_LAMBDA {
-    if (tok == 0)
-      acc[0] += val;
-    else if constexpr (M_TILE == 2)
-      acc[1] += val;
-    else if (tok == 1)
-      acc[1] += val;
-    else if constexpr (M_TILE == 3)
-      acc[2] += val;
-    else if (tok == 2)
-      acc[2] += val;
-    else
-      acc[3] += val;
+  // Both metadata builders assign dense pair IDs in token and then hot-rank order.
+  // Grouping may fold a later row into any earlier expert. Keep the products separate
+  // until they can be accumulated by the same lanes as in single-token decode.
+  const uint32_t partial_base = kPartialsOff + (local_nt * kPairs * SPLIT_K + s) * 64u;
+  auto store_pair = [&](size_t i, const esimd::simd<float, 16>& val) XEDEEK_ESIMD_LAMBDA {
+    const int pid = group_pair_ids[i];
+    esimd::slm_block_store<float, 16>(partial_base + pid * SPLIT_K * 64u, val);
+    if (s == 0 && local_nt == 0)
+      esimd::slm_scalar_store<float>(kWeightsOff + pid * 4u, group_tok_wts[i]);
   };
 
-  if (nt < num_n_tiles && kg_begin < kg_end) {
+  if (nt < num_n_tiles) {
     const size_t tile_w_base = static_cast<size_t>(nt) * num_k_groups * 256u;
     const size_t tile_s_base = static_cast<size_t>(nt) * num_k_groups * 16u;
     for (int g = e_tid; g < num_groups; g += 8) {
@@ -2090,7 +2085,7 @@ XEDEEK_ESIMD_INLINE void moe_w4a16_down_mtile_hc_inject_kernel(
                                           slot_qw + tile_w_base + static_cast<size_t>(kg) * 256u,
                                           slot_sc + tile_s_base + static_cast<size_t>(kg) * 16u);
         }
-        accum_tok(group_tok_ids[g_off + 0], exp_acc * group_tok_wts[g_off + 0]);
+        store_pair(g_off, exp_acc);
       } else {
         const int eff_cnt = (M_TILE == 2) ? 2 : ((cnt < M_TILE) ? cnt : M_TILE);
         const int32_t pid1 = group_pair_ids[g_off + 1];
@@ -2103,12 +2098,26 @@ XEDEEK_ESIMD_INLINE void moe_w4a16_down_mtile_hc_inject_kernel(
 #pragma unroll
         for (int r = 0; r < M_TILE; ++r) {
           if (r < eff_cnt) {
-            accum_tok(group_tok_ids[g_off + r],
-                      sp.select<16, 1>(r * 16) * group_tok_wts[g_off + r]);
+            store_pair(g_off + r, sp.select<16, 1>(r * 16));
           }
         }
       }
     }
+  }
+
+  esimd::barrier();
+  esimd::simd<float, 16> acc[M_TILE];
+  int first = 0;
+#pragma unroll
+  for (int r = 0; r < M_TILE; ++r) {
+    acc[r] = 0.0f;
+    const int count = tok_hot_cnt[r];
+    for (int e = e_tid; e < count && nt < num_n_tiles; e += 8) {
+      const int pid = first + e;
+      acc[r] += esimd::slm_block_load<float, 16>(partial_base + pid * SPLIT_K * 64u) *
+                esimd::slm_scalar_load<float>(kWeightsOff + pid * 4u);
+    }
+    first += count;
   }
 
   moe_w4a16_folded_shared_dn_hc_epilogue<M_TILE, SPLIT_K>(

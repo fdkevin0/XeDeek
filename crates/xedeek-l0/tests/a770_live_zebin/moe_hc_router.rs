@@ -160,6 +160,7 @@ fn live_a770_moe_w4a16_down_m2_hc_inject_parity() {
     let (d_qw, d_sc) = (g.upload(&all_qw), g.upload(&all_sc));
     let (d_sh_qw, d_sh_sc) = (g.upload(&sh_qw), g.upload(&sh_sc));
     let (d_x_mid, d_sh_mid) = (g.upload(&h_x_mid), g.upload(&h_sh_mid));
+    let tok_hot_cnt = g.upload(&[4i32, 4]).addr;
     let groups = meta.upload_bufs(&mut g);
     let (d_xhc, d_mlp_post, d_sh_post) = (
         g.upload(&h_xhc_init),
@@ -175,6 +176,7 @@ fn live_a770_moe_w4a16_down_m2_hc_inject_parity() {
                 experts_qw: d_qw.addr,
                 experts_sc: d_sc.addr,
                 groups,
+                tok_hot_cnt,
                 x_hc: d_xhc.addr,
                 mlp_post: d_mlp_post.addr,
                 mlp_post_stride: 4,
@@ -1004,6 +1006,7 @@ fn live_a770_qwen4_routed_down_matches_decode() {
     .unwrap();
     g.sync();
     let expected = g.download::<u16>(x_hc, 4 * H);
+    let tok_hot_cnt = g.upload(&[2i32, 2]).addr;
     let mut compare = |meta: GroupedMoeMeta| {
         g.write(x_hc, &residual);
         let groups = meta.upload_bufs(&mut g);
@@ -1014,6 +1017,7 @@ fn live_a770_qwen4_routed_down_matches_decode() {
                 experts_qw,
                 experts_sc,
                 groups,
+                tok_hot_cnt,
                 x_hc: x_hc.addr,
                 mlp_post,
                 mlp_post_stride: 4,
@@ -1049,6 +1053,27 @@ fn live_a770_qwen4_routed_down_matches_decode() {
             (0, 1, 1, 0.4),
             (1, 0, 2, 0.3),
             (1, 1, 3, 0.7),
+        ],
+    ));
+    compare(GroupedMoeMeta::from_groups(
+        &[
+            (1, &[(0, 1, 0.4)]),
+            (0, &[(0, 0, 0.6)]),
+            (2, &[(1, 2, 0.3)]),
+            (3, &[(1, 3, 0.7)]),
+        ],
+        8,
+    ));
+    compare(GroupedMoeMeta::from_routes(
+        4,
+        2,
+        2,
+        8,
+        [
+            (0, 0, 0, 0.6),
+            (0, 1, 1, 0.4),
+            (1, 0, 1, 0.3),
+            (1, 1, 0, 0.7),
         ],
     ));
     g.finish();

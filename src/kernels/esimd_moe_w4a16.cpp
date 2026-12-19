@@ -232,51 +232,16 @@ inline sycl::event launch_moe_w4a16_down_reduce_stage2_hc_inject_shared_dn_impl(
       });
 }
 
-template <int SPLIT_K>
-inline sycl::event launch_moe_w4a16_down_m2_hc_inject_impl(
-    sycl::queue& q, const sycl::half* x_mid, const uint32_t* experts_qw,
-    const sycl::half* experts_sc, const int32_t* group_slots, const int32_t* group_tok_cnt,
-    const int32_t* group_tok_ids, const int32_t* group_pair_ids, const float* group_tok_wts,
-    sycl::half* x_hc, const float* mlp_post, int mlp_post_stride, const sycl::half* shared_out,
-    const float* sh_post, int sh_post_stride, const sycl::half* shared_mid,
-    const uint32_t* shared_dn_qw, const sycl::half* shared_dn_sc, int num_groups, int hidden,
-    int inter) {
-  static_assert(SPLIT_K == 1 || SPLIT_K == 2 || SPLIT_K == 4,
-                "MoE down_m2_hc_inject SPLIT_K must be 1, 2, or 4");
-  constexpr int kTileN = W4A16MoeTrait::kTileN;
-  constexpr int kGroup = W4A16MoeTrait::kGroup;
-  constexpr int kThreadsPerTile = 8 * SPLIT_K;
-  constexpr int kWgTiles = (SPLIT_K == 1) ? 2 : 1;
-  constexpr int kLocal = kWgTiles * kThreadsPerTile;
-
-  const int num_n_tiles = hidden / kTileN;
-  const int num_wgs = (num_n_tiles + kWgTiles - 1) / kWgTiles;
-  const int num_k_groups = inter / kGroup;
-  const size_t expert_qw_stride = W4A16MoeTrait::qweight_u32_count(hidden, inter);
-  const size_t expert_sc_stride = W4A16MoeTrait::scale_f16_count(hidden, inter);
-
-  return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
-                                          sycl::range<1>(kLocal)),
-                        [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-                          moe_w4a16_down_mtile_hc_inject_kernel<2, SPLIT_K>(
-                              item, num_k_groups, num_n_tiles, num_groups, group_slots,
-                              group_tok_cnt, experts_qw, expert_qw_stride, experts_sc,
-                              expert_sc_stride, group_pair_ids, group_tok_ids, group_tok_wts, x_mid,
-                              inter, shared_mid, shared_dn_qw, shared_dn_sc, sh_post, mlp_post,
-                              mlp_post_stride, shared_out, sh_post_stride, hidden, x_hc);
-                        });
-}
-
 template <int M_TILE, int SPLIT_K>
-inline sycl::event launch_moe_w4a16_down_mb_hc_inject_impl(
+inline sycl::event launch_moe_w4a16_down_mb_hc_inject_ordered(
     sycl::queue& q, const sycl::half* x_mid, const uint32_t* experts_qw,
     const sycl::half* experts_sc, const int32_t* group_slots, const int32_t* group_tok_cnt,
-    const int32_t* group_tok_ids, const int32_t* group_pair_ids, const float* group_tok_wts,
+    const int32_t* tok_hot_cnt, const int32_t* group_pair_ids, const float* group_tok_wts,
     sycl::half* x_hc, const float* mlp_post, int mlp_post_stride, const sycl::half* shared_out,
     const float* sh_post, int sh_post_stride, const sycl::half* shared_mid,
     const uint32_t* shared_dn_qw, const sycl::half* shared_dn_sc, int num_groups, int hidden,
     int inter) {
-  static_assert(M_TILE == 3 || M_TILE == 4, "M_TILE must be 3 or 4");
+  static_assert(M_TILE >= 2 && M_TILE <= 4, "M_TILE must be in [2, 4]");
   static_assert(SPLIT_K == 1 || SPLIT_K == 2 || SPLIT_K == 4,
                 "MoE down_mb_hc_inject SPLIT_K must be 1, 2, or 4");
   constexpr int kTileN = W4A16MoeTrait::kTileN;
@@ -297,7 +262,7 @@ inline sycl::event launch_moe_w4a16_down_mb_hc_inject_impl(
                           moe_w4a16_down_mtile_hc_inject_kernel<M_TILE, SPLIT_K>(
                               item, num_k_groups, num_n_tiles, num_groups, group_slots,
                               group_tok_cnt, experts_qw, expert_qw_stride, experts_sc,
-                              expert_sc_stride, group_pair_ids, group_tok_ids, group_tok_wts, x_mid,
+                              expert_sc_stride, group_pair_ids, tok_hot_cnt, group_tok_wts, x_mid,
                               inter, shared_mid, shared_dn_qw, shared_dn_sc, sh_post, mlp_post,
                               mlp_post_stride, shared_out, sh_post_stride, hidden, x_hc);
                         });
@@ -321,9 +286,9 @@ void anchor_moe_dn(void (**&out)()) {
     *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_down_grouped_stage1<SKs>),
     *out++ = reinterpret_cast<void (*)()>(
         &launch_moe_w4a16_down_reduce_stage2_hc_inject_shared_dn_impl<SKs>),
-    *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_down_m2_hc_inject_impl<SKs>),
-    *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_down_mb_hc_inject_impl<3, SKs>),
-    *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_down_mb_hc_inject_impl<4, SKs>)),
+    *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_down_mb_hc_inject_ordered<2, SKs>),
+    *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_down_mb_hc_inject_ordered<3, SKs>),
+    *out++ = reinterpret_cast<void (*)()>(&launch_moe_w4a16_down_mb_hc_inject_ordered<4, SKs>)),
    ...);
 }
 

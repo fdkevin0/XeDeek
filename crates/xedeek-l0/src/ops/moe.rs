@@ -118,7 +118,8 @@ define_args! {
         "Input intermediate activations." x_mid: u64,
         "Packed expert down weights." experts_qw: u64,
         "Expert FP16 scales." experts_sc: u64,
-        "Grouped-batch metadata pointers." groups: MoeGroupBufs,
+        "Dense pair IDs in token and hot-rank order, up to 16 per row." groups: MoeGroupBufs,
+        "Number of active hot pairs for each token." tok_hot_cnt: u64,
         "4-stream HC residual state `[m, 4, hidden]` FP16." x_hc: u64,
         "Routed MLP post-injection weights `[m, 4]` FP32." mlp_post: u64,
         "Row stride in `mlp_post`." mlp_post_stride: i32,
@@ -404,13 +405,9 @@ impl MoeKernels<'_> {
         // Splitting a dot product into more partial sums than decode changes FP16 residuals.
         let (num_kg, sk, sk_idx, wg_tiles, num_n_tiles) =
             w4_down_geom(p.hidden, p.inter, p.split_k, 2);
-        let key = if p.m == 2 {
-            HotKernel::MoeW4a16DownM2HcInject { sk_idx }
-        } else {
-            HotKernel::MoeW4a16DownMbHcInject {
-                m_idx: (p.m - 3) as usize,
-                sk_idx,
-            }
+        let key = HotKernel::MoeW4a16DownMbHcInject {
+            m_idx: (p.m - 2) as usize,
+            sk_idx,
         };
         let (sh_mid, sh_qw, sh_sc) = p.shared_dn.unwrap_or((0, 0, 0));
         dispatch_kernel!(
@@ -420,7 +417,7 @@ impl MoeKernels<'_> {
                 i32: num_kg, i32: num_n_tiles, i32: p.num_groups, ptr: p.groups.slots,
                 ptr: p.groups.tok_cnt, ptr: p.experts_qw, u64: (p.hidden as u64) * (p.inter as u64) / 8,
                 ptr: p.experts_sc, u64: (p.hidden as u64) * (num_kg as u64), ptr: p.groups.pair_ids,
-                ptr: p.groups.tok_ids, ptr: p.groups.tok_wts, ptr: p.x_mid, i32: p.inter,
+                ptr: p.tok_hot_cnt, ptr: p.groups.tok_wts, ptr: p.x_mid, i32: p.inter,
                 ptr: sh_mid, ptr: sh_qw, ptr: sh_sc, opt: p.sh_post, ptr: p.mlp_post,
                 i32: p.mlp_post_stride, opt: p.shared_out, i32: p.sh_post_stride, i32: p.hidden,
                 ptr: p.x_hc,

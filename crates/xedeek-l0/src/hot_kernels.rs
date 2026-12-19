@@ -191,10 +191,8 @@ hot_kernels! {
     },
     MoeW4a16DownReduceStage2HcInjectSharedDn { sk_idx: usize } @ MoeW4a16 [3] => sk_idx ;
         |t, u| t.for_sk(u, &SK_MOE_DN, |sk_idx| H::MoeW4a16DownReduceStage2HcInjectSharedDn { sk_idx }, |sk| format!("launch_moe_w4a16_down_reduce_stage2_hc_inject_shared_dn_implILi{sk}EE")),
-    MoeW4a16DownM2HcInject { sk_idx: usize } @ MoeW4a16 [3] => sk_idx ;
-        |t, u| t.for_sk(u, &SK_MOE_DN, |sk_idx| H::MoeW4a16DownM2HcInject { sk_idx }, |sk| format!("launch_moe_w4a16_down_m2_hc_inject_implILi{sk}EE")),
-    MoeW4a16DownMbHcInject { m_idx: usize, sk_idx: usize } @ MoeW4a16 [6] => m_idx * 3 + sk_idx ;
-        |t, u| t.for_range_sk(u, 3..=4, &SK_MOE_DN, |m_idx, sk_idx| H::MoeW4a16DownMbHcInject { m_idx, sk_idx }, |m, sk| format!("launch_moe_w4a16_down_mb_hc_inject_implILi{m}ELi{sk}EE")),
+    MoeW4a16DownMbHcInject { m_idx: usize, sk_idx: usize } @ MoeW4a16 [9] => m_idx * 3 + sk_idx ;
+        |t, u| t.for_range_sk(u, 2..=4, &SK_MOE_DN, |m_idx, sk_idx| H::MoeW4a16DownMbHcInject { m_idx, sk_idx }, |m, sk| format!("launch_moe_w4a16_down_mb_hc_inject_orderedILi{m}ELi{sk}EE")),
 
     // HcQsaPle
     Dhc4FusedNormDownSilu { m_idx: usize, st10: bool } @ HcQsaPle [16] => m_idx * 2 + st10 as usize ;
