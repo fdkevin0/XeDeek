@@ -131,10 +131,12 @@ impl GdnVerifyMode {
     }
 }
 
+pub(crate) const MAX_FUSED_VERIFY_M: usize = 4;
+
 /// Returns whether `m` is eligible for `M=1..4` fused verify epilogues (`attn_hc`, `ab_conv1d`, `shared_gu`, `shared_dn`).
 #[must_use]
 pub(crate) const fn supports_fused_verify_m1_4(m: usize) -> bool {
-    m >= 1 && m <= 4
+    m >= 1 && m <= MAX_FUSED_VERIFY_M
 }
 
 /// Standalone lazy workspace for speculative batch verification and rollback.
@@ -460,13 +462,16 @@ impl VerifyWorkspace {
         slot: i32,
         mixed_addr: u64,
         m_i32: i32,
+        row: usize,
     ) -> Result<(), EngineError> {
         let list = model.runtime.compute()?;
         capture_aux_slice(
             &model.catalog,
             list,
             mixed_addr,
-            self.d_aux_hidden_addr(),
+            self.d_aux_hidden_addr()
+                + (row * model.config.hidden_size as usize * self.aux_plan.num_aux() as usize * 2)
+                    as u64,
             m_i32,
             model.config.hidden_size as i32,
             self.aux_plan.num_aux(),
@@ -479,16 +484,16 @@ impl VerifyWorkspace {
         &self,
         model: &LoadedModel,
         gdn_idx: usize,
-        record_replay: bool,
+        replay_row: Option<usize>,
     ) -> Result<(u64, u64, u64), EngineError> {
         let gpu = self.gpu()?;
-        if !record_replay {
+        let Some(row) = replay_row else {
             return Ok((
                 model.ws.gdn_qkv.addr,
                 model.ws.gdn_a.addr,
                 model.ws.gdn_b.addr,
             ));
-        }
+        };
         let (gdn_qkv, gdn_vh) = (
             model.config.gdn_qkv_dim() as usize,
             model.config.gdn_num_v_heads as usize,
@@ -497,10 +502,11 @@ impl VerifyWorkspace {
             .gdn_replay
             .as_ref()
             .ok_or_else(|| EngineError::Runtime("GDN replay buffers unallocated".into()))?;
+        let base = gdn_idx * MAX_VERIFY_M + row;
         Ok((
-            gdn.replay_qkv.device_addr() + (gdn_idx * MAX_VERIFY_M * gdn_qkv * 2) as u64,
-            gdn.replay_a.device_addr() + (gdn_idx * MAX_VERIFY_M * gdn_vh * 2) as u64,
-            gdn.replay_b.device_addr() + (gdn_idx * MAX_VERIFY_M * gdn_vh * 2) as u64,
+            gdn.replay_qkv.device_addr() + (base * gdn_qkv * 2) as u64,
+            gdn.replay_a.device_addr() + (base * gdn_vh * 2) as u64,
+            gdn.replay_b.device_addr() + (base * gdn_vh * 2) as u64,
         ))
     }
 
@@ -509,18 +515,18 @@ impl VerifyWorkspace {
         model: &LoadedModel,
         qsa_idx: usize,
         has_idx: bool,
-        record_replay: bool,
+        replay_row: Option<usize>,
     ) -> Result<u64, EngineError> {
-        let rqk_addr = (has_idx && record_replay)
+        let rqk_addr = has_idx
             .then_some(self.gpu()?.d_qsa_replay_qk.as_ref())
             .flatten()
             .map(DeviceBuffer::device_addr);
         let idx_qk_dim =
             ((model.config.qsa_indexer_heads + 1) * model.config.qsa_indexer_head_dim) as usize;
-        Ok(match rqk_addr {
-            Some(base) => {
+        Ok(match rqk_addr.zip(replay_row) {
+            Some((base, row)) => {
                 self.qsa_replayed = true;
-                base + (qsa_idx * MAX_VERIFY_M * idx_qk_dim * 2) as u64
+                base + ((qsa_idx * MAX_VERIFY_M + row) * idx_qk_dim * 2) as u64
             }
             None => model.ws.qsa_idx_qk_f16.addr,
         })
@@ -605,7 +611,7 @@ impl VerifyWorkspace {
         model: &mut LoadedModel,
         layer: usize,
         m: usize,
-        record_replay: bool,
+        replay_row: Option<usize>,
     ) -> Result<(), EngineError> {
         let gpu = self
             .gpu
@@ -618,8 +624,8 @@ impl VerifyWorkspace {
                 model.runtime.compute()?.barrier(None, &[&model.ev_promo])?;
                 self.promo_ev_pending = false;
             }
-            let routes = if record_replay {
-                SingleMoeRoutes::Verify(&mut self.last_verify_routes[layer * MAX_VERIFY_M])
+            let routes = if let Some(row) = replay_row {
+                SingleMoeRoutes::Verify(&mut self.last_verify_routes[layer * MAX_VERIFY_M + row])
             } else {
                 SingleMoeRoutes::Prefill
             };
@@ -631,7 +637,7 @@ impl VerifyWorkspace {
             m,
             allow_fused_verify: true,
             fuse_hc_inject: model.dn_quant == ExpertQuant::W4A16G128 && model.config.hc_count == 4,
-            record_metrics: record_replay,
+            record_metrics: replay_row.is_some(),
         };
         let routes = &mut self.last_verify_routes;
         run_batched_moe_step(
@@ -640,8 +646,8 @@ impl VerifyWorkspace {
             opts,
             &mut self.promo_ev_pending,
             |t, row_ids, residency| {
-                if record_replay {
-                    routes[layer * MAX_VERIFY_M + t].capture(row_ids);
+                if let Some(row) = replay_row {
+                    routes[layer * MAX_VERIFY_M + row + t].capture(row_ids);
                 } else {
                     residency.record_prefill_token(layer as u32, row_ids, top_k)?;
                 }
