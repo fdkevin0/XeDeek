@@ -660,9 +660,8 @@ impl SpeculativeDecoder {
                     forward_single_token(model, cur_tok, pos, true, want_logits, true, false)
                 })?;
                 if let SpeculativeBackend::Qwen4Mtp(mtp, mtp_ctrl) = &mut self.backend {
-                    if mtp_ctrl_bypass {
-                        mtp.reset_kv_for_bypass(pos);
-                    }
+                    // A target-only step discards the pending rows even when the draft KV filled.
+                    mtp.reset_kv_for_bypass(pos);
                     mtp.save_last_target_hc(model, 0)?;
                     pend_len = 0;
                     mtp.observe_target_tokens(&[next]);
@@ -708,5 +707,55 @@ impl SpeculativeDecoder {
             }
         }
         Ok(yielded)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{load_flash_next_model, FlashNextLoadOptions};
+    use std::path::PathBuf;
+
+    #[test]
+    #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model"]
+    fn mtp_resumes_after_local_kv_exhaustion() -> Result<(), EngineError> {
+        let root = PathBuf::from(std::env::var_os("XEDEEK_TEST_MODEL_DIR").expect("model root"));
+        let path = root.join("qwen4-35b-a3b");
+        let opts = FlashNextLoadOptions {
+            hot_experts_per_layer: Some(128),
+            enable_eplb: false,
+            ..FlashNextLoadOptions::default()
+        };
+        let mut model = load_flash_next_model(&path, &opts)?;
+        let prompt = [100; crate::kv::KV_PAGE_TOKENS];
+        // Leave one free draft row after shifted prefill, keeping the target context large.
+        let mtp = Qwen4MtpRunner::load_for_model(&mut model, &path, prompt.len())?;
+        assert_eq!(mtp.remaining_ctx(), prompt.len());
+        let mode = AdaptiveKMode::Off;
+        let mut decoder = SpeculativeDecoder {
+            backend: SpeculativeBackend::Qwen4Mtp(
+                Box::new(mtp),
+                Box::new(MtpAdaptiveKController::new(mode, 1)),
+            ),
+            vws: VerifyWorkspace::new(),
+            cfg: SpecDecodeConfig {
+                draft_k: 1,
+                adaptive_k: mode,
+                ..SpecDecodeConfig::default()
+            },
+            lookup: PromptLookupIndex::new(),
+            chain_lookup: ChainLookupIndex::new(),
+            adaptive_ctrl: AdaptiveKController::new(AdaptiveKConfig::for_draft_k(mode, 1, 2)),
+        };
+        let (ids, stats) =
+            decoder.generate(&mut model, &prompt, 16, -1, &SamplingParams::greedy())?;
+        assert_eq!(ids.len(), 16);
+        assert!(stats.k_choice_counts[0] > 0);
+        assert!(
+            stats.k_choice_counts[1] > 1,
+            "K counts {:?}",
+            stats.k_choice_counts
+        );
+        Ok(())
     }
 }
