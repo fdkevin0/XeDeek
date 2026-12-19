@@ -364,16 +364,16 @@ impl VerifyWorkspace {
                 self.last_verify_m
             )));
         }
-        self.record_committed_routes(model, n_valid)?;
         let gdn_mode = self.last_verify_gdn_mode;
+        if gdn_mode == GdnVerifyMode::PingPongM2 && n_valid == 0 {
+            return Err(EngineError::Runtime(
+                "commit_verify(n_valid=0) unsupported in M=2 GDN ping-pong mode".into(),
+            ));
+        }
+        self.record_committed_routes(model, n_valid)?;
         self.last_verify_gdn_mode = GdnVerifyMode::Standard;
         match gdn_mode {
             GdnVerifyMode::PingPongM2 => {
-                if n_valid == 0 {
-                    return Err(EngineError::Runtime(
-                        "commit_verify(n_valid=0) unsupported in M=2 GDN ping-pong mode".into(),
-                    ));
-                }
                 if n_valid == self.last_verify_m {
                     model.gdn_rec_swapped = !model.gdn_rec_swapped;
                     self.last_verify_straddled_migration = false;

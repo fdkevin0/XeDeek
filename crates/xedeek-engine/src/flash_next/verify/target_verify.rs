@@ -180,7 +180,8 @@ pub fn verify_batch_argmax(
     )
 }
 
-/// Commits the first `n_valid` (`0 <= n_valid <= last_verify_m`) tokens, rolling back rejected state.
+/// Commits a verified prefix and rolls back the rejected suffix. M=2 GDN ping-pong
+/// overwrites the initial state with the mandatory seed and requires at least one row.
 pub fn commit_verify(
     model: &mut LoadedModel,
     vws: &mut VerifyWorkspace,
@@ -586,8 +587,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model"]
-    fn single_row_verify_matches_decode_and_only_counts_accepted_routes() -> Result<(), EngineError>
-    {
+    fn verify_matches_decode_and_only_counts_accepted_routes() -> Result<(), EngineError> {
         let mut model = load_verify_model(4096)?;
         let mut ws = VerifyWorkspace::new();
         ws.ensure_allocated(&mut model, &[])?;
@@ -615,6 +615,11 @@ mod tests {
         assert_eq!(model.residency.stats(0)?.decode_routed, top_k);
         commit_verify(&mut model, &mut ws, 1)?;
         assert_eq!(model.residency.stats(0)?.decode_routed, 2 * top_k);
+
+        verify_batch_argmax(&mut model, &mut ws, &[ids[0], 42], pos + 2, &mut [0; 2])?;
+        assert!(commit_verify(&mut model, &mut ws, 0).is_err());
+        commit_verify(&mut model, &mut ws, 2)?;
+        assert_eq!(model.residency.stats(0)?.decode_routed, 4 * top_k);
         Ok(())
     }
 
