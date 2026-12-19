@@ -18,6 +18,7 @@ Cold salted prompts (`--pp 512,2048 --tg 128 --depth 0,4096 --warmup 1 --repetit
 |---|---|---|---:|---:|---:|---:|---:|---:|
 | [`Qwen4-35B-A3B`](https://huggingface.co/fdkevin/Qwen4-35B-A3B-W3GuW4Dn-AutoRound) | `W3_GU_W4_DN` | `a770-16g-epyc` | — | — | — | `138.9 tok/s` | `128.0 tok/s` | — |
 | [`Qwen3.8-Flash-Next (180B W3/W4)`](https://huggingface.co/fdkevin/Qwen3.8-Flash-Next-W3GuW4Dn-AutoRound) | `W3_GU_W4_DN` | `a770-16g-epyc` | — | — | — | `42.2 tok/s` | `41.6 tok/s` | `15.58 GiB` |
+| [`NemoChonk-Nano-95B`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | `MXFP4_G32` | `a770-16g-epyc` | `50.3 s` | `92.7 tok/s` | `90.2 tok/s` | `25.6 tok/s` | `25.6 tok/s` | `14.99 GiB` |
 | [`gpt-oss-20b`](https://huggingface.co/openai/gpt-oss-20b) | `MXFP4_G32` | `a770-16g-epyc` | — | `1,412.3 tok/s` | `1,390.8 tok/s` | `110.2 tok/s` | `99.6 tok/s` | `11.08 GiB` |
 | [`GLM-4.7-Flash`](https://huggingface.co/Intel/GLM-4.7-Flash-int4-AutoRound) | `W4A16_G128` | `a770-16g-epyc` | — | `1,338.1 tok/s` | `1,096.0 tok/s` | `80.4 tok/s` | `80.8 tok/s` | `14.90 GiB` |
 | [`Qwen4-35B-A3B`](https://huggingface.co/fdkevin/Qwen4-35B-A3B-W3GuW4Dn-AutoRound) | `W3_GU_W4_DN` | `a770-16g-zen4` | `10.7 s` | `1,990.3 tok/s` | `2,036.2 tok/s` | `136.7 tok/s` | `126.1 tok/s` | `15.00 GiB` |
@@ -43,6 +44,8 @@ Locked dataset (`--public-dataset spec_bench --tokenizer builtin --warmup-reques
 | `Qwen4-35B-A3B` | Embedded MTP | `a770-16g-epyc` | — | `6.58 ms` | `152.0 / 152.0` | `119.4 tok/s` | — | `1.21x` |
 | `Qwen3.8-Flash-Next (180B W3/W4)` | Pure | `a770-16g-epyc` | — | — | `37.7 tok/s` | — | — | `1.00x` |
 | `Qwen3.8-Flash-Next (180B W3/W4)` | Embedded MTP | `a770-16g-epyc` | — | `20.14 ms` | `49.6 / 48.8` | `37.3 tok/s` | — | `1.29x` |
+| `NemoChonk-Nano-95B` | Pure | `a770-16g-epyc` | `546.9 ms` | `38.09 ms` | `26.2 / 26.3` | `24.3 tok/s` | — | `1.00x` |
+| `NemoChonk-Nano-95B` | Embedded MTP | `a770-16g-epyc` | `613.1 ms` | `29.30 ms` | `34.1 / 34.0` | `29.9 tok/s` | `55.4% / 2.04` | `1.30x` |
 | `gpt-oss-20b` | Pure | `a770-16g-epyc` | `112.8 ms` | — | `110.8 / 112.4` | `104.4 tok/s` | — | `1.00x` |
 | `GLM-4.7-Flash` | Pure | `a770-16g-epyc` | — | `11.15 ms` | `89.7 / 90.9` | `86.5 tok/s` | — | `1.00x` |
 | `Qwen4-35B-A3B` | Pure | `a770-16g-zen4` | `99.6 ms` | `7.57 ms` | `132.1 / 131.1` | `124.6 tok/s` | — | `1.00x` |
@@ -73,6 +76,7 @@ Locked dataset (`--public-dataset spec_bench --tokenizer builtin --warmup-reques
 |---|---|---|---|---:|
 | `Qwen4-35B-A3B` | `a770-16g-epyc` | `FAIL` | `5/6` | — |
 | `Qwen3.8-Flash-Next (180B W3/W4)` | `a770-16g-epyc` | `PASS` | `6/6` | `15.58 GiB` |
+| `NemoChonk-Nano-95B` | `a770-16g-epyc` | `PASS` | `6/6` | `15.00 GiB` |
 | `gpt-oss-20b` | `a770-16g-epyc` | `PASS` | `6/6` | `11.08 GiB` |
 | `GLM-4.7-Flash` | `a770-16g-epyc` | `PASS` | `6/6` | `14.93 GiB` |
 | `Qwen4-35B-A3B` | `a770-16g-zen4` | `PASS` | `6/6` | `15.47 GiB` |

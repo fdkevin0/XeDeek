@@ -1,0 +1,64 @@
+{
+  "git_sha": "307bc6ab8f1c",
+  "hardware": {
+    "host_label": "Arc A770 16GB @ 17.5 Gbps + EPYC 7532 (192 GiB DDR4)"
+  },
+  "host": "a770-16g-epyc",
+  "layer1": {
+    "decode_tok_s": {
+      "tg128@d0": 25.62,
+      "tg128@d4096": 25.64
+    },
+    "load_s": 50.28,
+    "peak_rss_gib": 47.69,
+    "peak_vram_gib": 14.99,
+    "prefill_tok_s": {
+      "pp2048": 90.19,
+      "pp512": 92.74
+    }
+  },
+  "layer2": {
+    "mtp": {
+      "accept_rate": 0.5535,
+      "completed_requests": 24,
+      "error_rate_pct": 0.0,
+      "itl_p50_ms": 29.3,
+      "tok_s_per_user_mean": 34.03,
+      "tok_s_per_user_p50": 34.14,
+      "tok_s_total": 29.91,
+      "tokens_per_step": 2.04,
+      "ttft_mean_ms": 658.8,
+      "ttft_p50_ms": 613.1,
+      "vram_gib": 14.99
+    },
+    "pure": {
+      "completed_requests": 24,
+      "error_rate_pct": 0.0,
+      "itl_p50_ms": 38.09,
+      "tok_s_per_user_mean": 26.27,
+      "tok_s_per_user_p50": 26.25,
+      "tok_s_total": 24.32,
+      "ttft_mean_ms": 623.08,
+      "ttft_p50_ms": 546.85,
+      "vram_gib": 14.99
+    }
+  },
+  "layer3": {
+    "flags": [],
+    "gates": {
+      "chat": true,
+      "load": true,
+      "memory": true,
+      "needle": true,
+      "reasoning": true,
+      "tools": true
+    },
+    "ok": true,
+    "peak_rss_gib": 49.22,
+    "peak_vram_gib": 15.0
+  },
+  "model": "nemochonk-nano",
+  "protocol_sha256": "39368d7bdb78d7eccd0ee1961e4d0cb93f75aa419840a39a4cfea7e54d67b909",
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-19T19:51:39Z"
+}
