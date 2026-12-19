@@ -143,6 +143,15 @@ enum LazyCatalogSource {
     ObjectDir(PathBuf),
 }
 
+// Flat and indirect kernels have identical arguments. Any matching variant can win hot lookup.
+fn supports_indirect_slots<'a>(family: &str, names: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut variants = names
+        .into_iter()
+        .filter(|name| name.contains(family))
+        .peekable();
+    variants.peek().is_some() && variants.all(|name| name.contains("moe_slots_v1_abi"))
+}
+
 /// Native `.zebin` catalog over compiled ESIMD/SYCL kernel units.
 ///
 /// Supports eager full-catalog loading ([`Self::load_from_dir`] / [`Self::load_from_pack`])
@@ -336,6 +345,30 @@ impl KernelCatalog {
         Ok(())
     }
 
+    /// Reject missing or stale W3 gate/up and W4 down kernels before routing indirect slots.
+    pub fn require_indirect_moe(&self) -> L0Result<()> {
+        for (unit, family) in [
+            (KernelUnit::MoeW3a16, "launch_moe_w3a16_gate_up_swiglu_"),
+            (KernelUnit::MoeW4a16, "launch_moe_down_accum_"),
+            (KernelUnit::MoeW4a16, "launch_moe_w4a16_down_grouped_"),
+            (KernelUnit::MoeW4a16, "launch_moe_w4a16_down_mb_"),
+        ] {
+            let names = self
+                .unit_entry(unit)?
+                .kernels
+                .iter()
+                .filter(|k| k.execution_env().simd_size == 1)
+                .map(Kernel::name);
+            if !supports_indirect_slots(family, names) {
+                return Err(L0Error::Zebin(format!(
+                    "{unit:?} lacks indirect MoE slot support for {family}*. \
+                     Rebuild the .o files or run scripts/build_zebin_pack.sh for a new pack"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     #[inline]
     fn unit_entry(&self, unit: KernelUnit) -> L0Result<&UnitEntry> {
         let uid = unit.id() as usize;
@@ -499,6 +532,18 @@ impl KernelCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indirect_slots_require_every_matching_variant_to_be_current() {
+        let family = "launch_moe_down_accum_";
+        let current = "16moe_slots_v1_abi26launch_moe_down_accum_implILi2EE";
+        let stale = "36launch_moe_down_accum_hc_inject_implILi2EE";
+        let unrelated = "launch_moe_w4a16_down_reduce_stage2ERN";
+        assert!(supports_indirect_slots(family, [current, unrelated]));
+        assert!(!supports_indirect_slots(family, [current, stale]));
+        assert!(!supports_indirect_slots(family, [stale]));
+        assert!(!supports_indirect_slots(family, [unrelated]));
+    }
 
     #[test]
     fn kernel_unit_all_covers_all_unique_ids_and_filenames() {

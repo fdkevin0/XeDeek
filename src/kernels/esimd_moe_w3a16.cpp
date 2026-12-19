@@ -6,7 +6,7 @@
 #include "kernels/esimd_abi_types.hpp"
 #include "kernels/esimd_moe_common.hpp"
 
-namespace xedeek::kernels {
+namespace xedeek::kernels::moe_slots_v1_abi {
 
 using namespace moe_detail;
 
@@ -98,4 +98,4 @@ void anchor_moe_w3a16_kernels(void (**out)()) {
   *out++ = reinterpret_cast<void (*)()>(&launch_moe_w3a16_down_reduce_stage2);
 }
 
-}  // namespace xedeek::kernels
+}  // namespace xedeek::kernels::moe_slots_v1_abi

@@ -6,7 +6,7 @@
 #include "kernels/esimd_abi_types.hpp"
 #include "kernels/esimd_moe_common.hpp"
 
-namespace xedeek::kernels {
+namespace xedeek::kernels::moe_slots_v1_abi {
 
 using ::xedeek::DeviceHotBatchMeta;
 
@@ -728,4 +728,4 @@ sycl::event launch_moe_build_prefill_hot_meta_dev(
       });
 }
 
-}  // namespace xedeek::kernels
+}  // namespace xedeek::kernels::moe_slots_v1_abi
