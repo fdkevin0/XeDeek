@@ -2732,7 +2732,7 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_norm_down_silu_body(
               ss_acc[r] += x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
             }
           }
-        } else if (M_TILE <= 2 && hidden == STREAM_THREADS * 256) {
+        } else if (M_TILE <= 4 && hidden == STREAM_THREADS * 256) {
 #pragma unroll
           for (int r = 0; r < M_TILE; ++r) {
             const size_t base = (static_cast<size_t>(r) * 4u + static_cast<size_t>(s_grp)) * h_sz +

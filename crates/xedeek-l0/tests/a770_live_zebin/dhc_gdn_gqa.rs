@@ -987,5 +987,7 @@ fn live_a770_qwen4_dhc_verify_rows_match_decode() {
         check(3, "mixed");
     };
     compare(2);
+    compare(3);
+    compare(4);
     g.finish();
 }
