@@ -481,35 +481,44 @@ fn run_pre_moe_attn_or_gdn(
         if m_dense < m {
             run_host_sparse_qsa_rows(model, dl, idx_qk_dst, pos_start, m, m_dense)?;
         }
-    } else if has_idx && dl.qsa_k_idx_cache.addr != 0 && pos_start >= sparse_budget {
-        run_in_vram_sparse_qsa(model, dl, idx_qk_dst, pos_start, m, has_gate, gate_type)?;
     } else {
-        let pt = model.d_kv_page_table.device_addr();
-        run_dense_qsa_kvwrite(
-            model,
-            dl,
-            model.ws.qkv.addr,
-            model.ws.q_rot.addr,
-            idx_qk_dst,
-            dl.qsa_k_idx_cache,
-            pt,
-            m_i32,
-            pos_start as i32,
-            has_idx,
-            sparse_budget,
-        )?;
-        let kv = model.kv_layers[qi].paged_bufs(pt);
-        dispatch_gqa_decode_256(
-            model,
-            kv,
-            model.ws.q_rot.addr,
-            has_gate.then_some(model.ws.attn_gate.addr),
-            model.ws.attn_out.addr,
-            m_i32,
-            pos_start as i32,
-            gate_type,
-            true,
-        )?;
+        // The last dense query and the first sparse query can share one verify batch.
+        let dense_m = if has_idx && dl.qsa_k_idx_cache.addr != 0 {
+            sparse_budget.saturating_sub(pos_start).min(m)
+        } else {
+            m
+        };
+        if dense_m > 0 {
+            let pt = model.d_kv_page_table.device_addr();
+            run_dense_qsa_kvwrite(
+                model,
+                dl,
+                model.ws.qkv.addr,
+                model.ws.q_rot.addr,
+                idx_qk_dst,
+                dl.qsa_k_idx_cache,
+                pt,
+                dense_m as i32,
+                pos_start as i32,
+                has_idx,
+                sparse_budget,
+            )?;
+            let kv = model.kv_layers[qi].paged_bufs(pt);
+            dispatch_gqa_decode_256(
+                model,
+                kv,
+                model.ws.q_rot.addr,
+                has_gate.then_some(model.ws.attn_gate.addr),
+                model.ws.attn_out.addr,
+                dense_m as i32,
+                pos_start as i32,
+                gate_type,
+                true,
+            )?;
+        }
+        if dense_m < m {
+            run_in_vram_sparse_qsa(model, dl, idx_qk_dst, pos_start, dense_m..m)?;
+        }
     }
     launch_linear_or_hc_inject(
         model,
@@ -538,6 +547,49 @@ mod tests {
             ..FlashNextLoadOptions::default()
         };
         load_flash_next_model(dir.join("qwen4-35b-a3b"), &opts)
+    }
+
+    fn check_boundary(model: &mut LoadedModel, pos: usize) -> Result<(), EngineError> {
+        let mut ws = VerifyWorkspace::new();
+        ws.ensure_allocated(model, &[])?;
+        let prompt = [100, 101, 102, 103, 104, 105, 106, 107].repeat(pos.div_ceil(8));
+        let (tok, _) = prefill_tokens(model, &prompt[..pos], 0, true, false)?;
+        let (next, first) = forward_single_token(model, tok, pos, true, true, false, false)?;
+        let (last, second) = forward_single_token(model, next, pos + 1, true, true, false, false)?;
+
+        crate::reset_states(model)?;
+        prefill_tokens(model, &prompt[..pos], 0, false, false)?;
+        let mut vals = [0.0; 2 * GPU_VERIFY_TOPK];
+        let mut ids = [0; 2 * GPU_VERIFY_TOPK];
+        verify_batch_topk64(model, &mut ws, &[tok, next], pos, &mut vals, &mut ids)?;
+        assert_eq!(ids[0], next);
+        assert_eq!(ids[GPU_VERIFY_TOPK], last);
+        assert_eq!(vals[0].to_bits(), first.unwrap()[next as usize].to_bits());
+        let second = second.unwrap();
+        assert_eq!(
+            vals[GPU_VERIFY_TOPK].to_bits(),
+            second[last as usize].to_bits()
+        );
+        commit_verify(model, &mut ws, 1)?;
+        let (_, replay) = forward_single_token(model, next, pos + 1, true, true, false, false)?;
+        let replay = replay.unwrap();
+        assert_eq!(second.len(), replay.len());
+        assert_eq!(
+            second
+                .iter()
+                .zip(replay)
+                .position(|(x, y)| x.to_bits() != y.to_bits()),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model"]
+    fn verify_across_sparse_budget_matches_decode() -> Result<(), EngineError> {
+        let mut model = load_verify_model()?;
+        let pos = sparse_budget_for(&model) - 1;
+        check_boundary(&mut model, pos)
     }
 
     #[test]
