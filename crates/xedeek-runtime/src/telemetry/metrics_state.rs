@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
+use tokio::time::Instant as TokioInstant;
+
 use crate::telemetry::histogram::AtomicHistogram;
 use crate::telemetry::host_probe::{HostProber, HostTelemetry, TelemetryProbePaths};
 use crate::telemetry::metrics_types::{
@@ -193,7 +195,7 @@ struct ActiveRequestState {
 pub(crate) struct MetricsState {
     pub(crate) epoch: Instant,
     mu: Mutex<(ModelRuntimeInfo, VecDeque<CompletedRequestRecord>)>,
-    daemon: Mutex<DaemonLifecycleSnapshot>,
+    daemon: Mutex<(DaemonLifecycleSnapshot, TokioInstant)>,
     active: Mutex<HashMap<String, ActiveRequestState>>,
     prober: HostProber,
     status_provider: Box<dyn Fn() -> RuntimeStatus + Send + Sync>,
@@ -256,7 +258,11 @@ impl MetricsState {
     }
 
     pub(crate) fn daemon_lifecycle(&self) -> DaemonLifecycleSnapshot {
-        lock(&self.daemon).clone()
+        let (mut snapshot, published_at) = lock(&self.daemon).clone();
+        if let Some(ttl) = &mut snapshot.keep_alive_remaining_s {
+            *ttl = ttl.saturating_sub(published_at.elapsed().as_secs());
+        }
+        snapshot
     }
 
     pub(crate) fn sample_host(&self, force_refresh: bool) -> HostTelemetry {
@@ -360,7 +366,7 @@ impl ServerMetrics {
         let state = Arc::new(MetricsState {
             epoch: Instant::now(),
             mu: Mutex::new((info, VecDeque::new())),
-            daemon: Mutex::default(),
+            daemon: Mutex::new((DaemonLifecycleSnapshot::default(), TokioInstant::now())),
             active: Mutex::default(),
             prober: HostProber::new(probe_paths),
             status_provider: Box::new(status_provider),
@@ -418,7 +424,7 @@ impl ServerMetrics {
 
     /// Updates the daemon lifecycle snapshot exposed via `/api/metrics` and `/metrics`.
     pub fn set_daemon_lifecycle(&self, snapshot: DaemonLifecycleSnapshot) {
-        *lock(&self.state.daemon) = snapshot;
+        *lock(&self.state.daemon) = (snapshot, TokioInstant::now());
     }
 
     /// Returns a clone of the current [`DaemonLifecycleSnapshot`].

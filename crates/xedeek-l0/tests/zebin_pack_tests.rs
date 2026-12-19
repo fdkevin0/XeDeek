@@ -1,15 +1,18 @@
 //! Offline roundtrip/tamper unit tests and live A770 verification for `.zebin_pack`.
 
+mod common;
+
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 use half::f16;
 use xedeek_l0::zebin_pack::resolve_pack_path;
 use xedeek_l0::{
-    DeviceArena, KernelCatalog, KernelUnit, L0Context, L0Runtime, PinnedHostPool, ZeExecutionEnv,
-    ZeInfo, ZeKernelInfo, ZePayloadArg, ZebinBlob, ZebinBundle, ZebinPack, ZebinPackEntry,
-    DEFAULT_DEVICE_ARCH, DEFAULT_PACK_FILENAME, ZEBIN_PACK_MAGIC, ZEBIN_PACK_VERSION,
+    parse_ze_info_from_zebin, DeviceArena, HotKernel, KernelCatalog, KernelUnit, L0Context,
+    L0Error, L0Runtime, PinnedHostPool, ZeExecutionEnv, ZeInfo, ZeKernelInfo, ZePayloadArg,
+    ZebinBlob, ZebinBundle, ZebinPack, ZebinPackEntry, DEFAULT_DEVICE_ARCH, DEFAULT_PACK_FILENAME,
+    ZEBIN_PACK_MAGIC, ZEBIN_PACK_VERSION,
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -223,45 +226,80 @@ fn resolve_pack_path_handles_file_dir_and_fallback() {
 }
 
 #[test]
-#[ignore = "requires live Intel Arc A770 and kernels/xedeek_acm_g10.zebin_pack"]
+#[ignore = "requires live Intel Arc A770 and a complete pack or compiled object directory"]
 fn live_a770_load_from_pack_and_execute_esimd_zero_error() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap();
-    let (kernels_dir, pack_path) = (root.join("kernels"), xedeek_l0::resolve_kernels_path());
-    let build_o_dir = root.join("build/CMakeFiles/xedeek_kernels.dir/src/kernels");
-
+    let source = xedeek_l0::resolve_kernels_path();
+    let pack = common::read_pack(&source);
     let ctx = L0Context::new().expect("L0Context::new");
-    let mut rt = L0Runtime::new(ctx.clone());
-    let t_pack = Instant::now();
-    let catalog = KernelCatalog::load_from_pack(&rt, &pack_path).expect("load_from_pack");
-    let pack_ms = t_pack.elapsed().as_secs_f64() * 1000.0;
-
-    for unit in KernelUnit::ALL {
-        assert!(catalog.has_unit(unit), "missing unit {unit:?} in pack");
-    }
-    let pack_count = catalog.total_kernel_count();
-    assert_eq!(pack_count, 515, "expected 515 kernels across all 12 units");
     assert_eq!(
-        KernelCatalog::load_from_dir(&rt, &kernels_dir)
-            .unwrap()
-            .total_kernel_count(),
-        pack_count
+        ctx.device_info().expected_device_arch(),
+        Some(pack.device_arch())
     );
-    if build_o_dir.is_dir() {
-        let t_obj = Instant::now();
-        assert_eq!(
-            KernelCatalog::load_from_dir(&rt, &build_o_dir)
-                .unwrap()
-                .total_kernel_count(),
-            pack_count
-        );
-        eprintln!(
-            "load_from_pack: {pack_ms:.2} ms vs .o: {:.2} ms ({pack_count})",
-            t_obj.elapsed().as_secs_f64() * 1000.0
-        );
-    }
+    let mut rt = L0Runtime::new(ctx.clone());
+
+    // ESIMD and SYCL blobs can share a name, so count distinct native symbols per unit.
+    let names: HashSet<_> = pack
+        .iter_bundles()
+        .flat_map(|(unit, bundle)| {
+            bundle
+                .blobs
+                .iter()
+                .flat_map(|blob| parse_ze_info_from_zebin(&blob.bytes).unwrap().kernels)
+                .map(move |k| (unit, k.name))
+        })
+        .collect();
+    let units: HashSet<_> = names.iter().map(|(unit, _)| *unit).collect();
+    assert_eq!(units, HashSet::from(KernelUnit::ALL));
+    let check_catalog = |catalog: &KernelCatalog| {
+        let loaded = catalog.total_kernel_count();
+        let missing = names.iter().find(|(unit, name)| {
+            catalog
+                .find_kernel(*unit, |kernel| kernel.name() == name)
+                .is_err()
+        });
+        assert_eq!(missing, None);
+        assert_eq!(loaded, names.len());
+        let simd = |key| catalog.hot_kernel(key).unwrap().execution_env().simd_size;
+        let sparse_simd = [0, 1, 2].map(|gate_idx| {
+            [
+                HotKernel::Gqa256SparseDecode { gate_idx },
+                HotKernel::Gqa256UsmSparseDecode { gate_idx },
+            ]
+            .map(simd)
+        });
+        assert_eq!(sparse_simd, [[1; 2]; 3]);
+        let w4 = [
+            HotKernel::MoeW4a16GateUpSwigluGrouped {
+                sk_idx: HotKernel::moe_gu_sk_idx(1).unwrap(),
+                softcap: true,
+            },
+            HotKernel::MoeW4a16GateUpSwigluXmx { softcap: true },
+        ];
+        assert_eq!(w4.map(simd), [1; 2]);
+    };
+
+    let dir = TempDirGuard::new("catalog");
+    let optional =
+        KernelCatalog::load_units_from_dir(&rt, &dir.0, &[KernelUnit::NemoChonk]).unwrap();
+    assert!(!optional.has_unit(KernelUnit::NemoChonk));
+    assert!(matches!(
+        KernelCatalog::load_from_dir(&rt, &dir.0),
+        Err(L0Error::Io(_))
+    ));
+
+    let pack_path = dir.0.join(DEFAULT_PACK_FILENAME);
+    pack.write_to_file(&pack_path).unwrap();
+    check_catalog(&KernelCatalog::load_from_pack(&rt, &pack_path).unwrap());
+    check_catalog(&KernelCatalog::load_from_dir(&rt, &dir.0).unwrap());
+    let catalog = KernelCatalog::load_from_dir(&rt, &source).unwrap();
+    check_catalog(&catalog);
+    eprintln!(
+        "{}: {} units, {} blobs, {} unique kernels",
+        ctx.device_info().name,
+        units.len(),
+        pack.total_blob_count(),
+        names.len()
+    );
 
     const N: usize = 1024;
     const BYTES: usize = N * 2;
@@ -330,6 +368,7 @@ fn live_a770_load_from_pack_and_execute_esimd_zero_error() {
             .abs()
         })
         .fold(0.0f32, f32::max);
+    eprintln!("residual_add_f16 max_err={max_err}");
     assert_eq!(max_err, 0.0);
     rt.enter_idle().unwrap();
 }

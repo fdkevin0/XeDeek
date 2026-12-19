@@ -90,12 +90,12 @@ async fn assert_transitioning_http(addr: SocketAddr, expected_state: &str) {
     assert_eq!(r.json()["error"]["code"], "model_transitioning");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn lifecycle_state_machine_switch_unload_and_cache_reset() {
     let tok = qwen_tokenizer();
-    let (_tx_a, rx_a) = oneshot::channel();
-    let (_tx_b, rx_b) = oneshot::channel();
-    let (ctrl_a, ctrl_b) = (StubControl::new(), StubControl::new());
+    let (tx_a, rx_a) = oneshot::channel();
+    let ctrl_a = StubControl::new();
+    let (ctrl_b, rx_b) = StubControl::exits_on_shutdown();
 
     let eng_a = StubEngine::text(Arc::clone(&tok), "model-a", "hello from A").build();
     let eng_b = StubEngine::text(Arc::clone(&tok), "model-b", "hello from B").build();
@@ -123,7 +123,25 @@ async fn lifecycle_state_machine_switch_unload_and_cache_reset() {
     assert_eq!(session_a.record_prompt_lcp(&[10, 20, 30], 0).best_lcp, 3);
     drop(session_a);
 
-    let (snap2, stages2) = load_ok(&daemon, "model-b").await;
+    let ((snap2, stages2), ()) = tokio::join!(load_ok(&daemon, "model-b"), async {
+        ctrl_a.shutdown_entered.notified().await;
+        // A 95B runner can take over six seconds to exit after acknowledging shutdown.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(7), ctrl_a.shutdown_entered.notified())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            daemon.lifecycle_snapshot().state,
+            DaemonStateKind::Unloading
+        );
+        assert!(daemon.active_session().is_none());
+        tx_a.send(RunnerExit {
+            exit_code: Some(0),
+            message: "model-a exited".into(),
+        })
+        .unwrap();
+    });
     assert_eq!(
         stages2,
         vec!["draining", "unloading", "spawning", "loading", "ready"]
@@ -138,10 +156,11 @@ async fn lifecycle_state_machine_switch_unload_and_cache_reset() {
     let session_b = daemon.active_session().expect("session B active");
     assert_eq!(session_b.generation, 2);
     assert_eq!(session_b.record_prompt_lcp(&[10, 20, 30], 0).best_lcp, 0);
-    drop(session_b);
 
     let snap3 = daemon.lifecycle().unload(false).await.unwrap();
     assert_eq!(snap3.state, DaemonStateKind::Unloaded);
+    assert!(session_b.is_cancelled());
+    assert!(session_b.try_acquire_all_slots().is_none());
     assert!(snap3.active_model.is_none() && daemon.active_session().is_none());
     assert_eq!(ctrl_b.shutdown_calls.load(Ordering::Relaxed), 1);
 
@@ -149,11 +168,82 @@ async fn lifecycle_state_machine_switch_unload_and_cache_reset() {
     actor.await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn switch_escalates_then_blocks_retries_until_exit_is_confirmed() {
+    let (exit_tx, exit_rx) = oneshot::channel();
+    let control = StubControl::new();
+    let (next, rx) = StubControl::exits_on_shutdown();
+    let backend = ScriptedBackend::queued(
+        qwen_tokenizer(),
+        vec![
+            SpawnPlan::ok(
+                41001,
+                StubEngine::empty("model-a").build(),
+                Arc::clone(&control),
+                exit_rx,
+            ),
+            SpawnPlan::ok(41002, StubEngine::empty("model-b").build(), next, rx),
+        ],
+    );
+    let (daemon, actor) = start_daemon(DaemonConfig::default(), make_registry(), backend.clone());
+    load_ok(&daemon, "model-a").await;
+    let progress = daemon.spawn_load_model(load_req("model-b"));
+    assert_eq!(
+        collect_progress(progress).await,
+        ["draining", "unloading", "error"]
+    );
+    assert_eq!(control.shutdown_calls.load(Ordering::Relaxed), 2);
+    assert!(control.last_force.load(Ordering::Acquire));
+    assert_eq!(daemon.lifecycle_snapshot().state, DaemonStateKind::Failed);
+    assert!(daemon.active_session().is_none());
+
+    let retry = daemon.spawn_load_model(load_req("model-b"));
+    assert_eq!(collect_progress(retry).await, ["error"]);
+    assert_eq!(backend.spawns.lock().unwrap().len(), 1);
+
+    exit_tx
+        .send(RunnerExit {
+            exit_code: None,
+            message: "signal".into(),
+        })
+        .unwrap();
+    let (snap, _) = load_ok(&daemon, "model-b").await;
+    assert_eq!(snap.runner_pid, Some(41002));
+    daemon.trigger_shutdown();
+    actor.await.unwrap();
+}
+
+#[tokio::test]
+async fn closed_supervisor_channel_cannot_authorize_a_new_runner() {
+    let (exit_tx, exit_rx) = oneshot::channel();
+    let control = StubControl::new();
+    let backend = ScriptedBackend::queued(
+        qwen_tokenizer(),
+        vec![SpawnPlan::ok(
+            41001,
+            StubEngine::empty("model-a").build(),
+            Arc::clone(&control),
+            exit_rx,
+        )],
+    );
+    let (daemon, actor) = start_daemon(DaemonConfig::default(), make_registry(), backend.clone());
+    load_ok(&daemon, "model-a").await;
+    let (result, ()) = tokio::join!(daemon.lifecycle().unload(false), async {
+        control.shutdown_entered.notified().await;
+        drop(exit_tx);
+    });
+    assert!(result.unwrap_err().to_string().contains("confirm exit"));
+    let progress = daemon.spawn_load_model(load_req("model-b"));
+    assert_eq!(collect_progress(progress).await, ["error"]);
+    assert_eq!(backend.spawns.lock().unwrap().len(), 1);
+    daemon.trigger_shutdown();
+    actor.await.unwrap();
+}
+
 #[tokio::test]
 async fn force_unload_cancels_in_flight_request_immediately() {
     let tok = qwen_tokenizer();
-    let (_exit_tx, exit_rx) = oneshot::channel();
-    let ctrl = StubControl::new();
+    let (ctrl, exit_rx) = StubControl::exits_on_shutdown();
     let req_started = Arc::new(Notify::new());
     let cancelled_flag = Arc::new(AtomicBool::new(false));
     let cancelled_notify = Arc::new(Notify::new());
@@ -198,7 +288,7 @@ async fn force_unload_cancels_in_flight_request_immediately() {
 async fn load_failure_and_unexpected_runner_crash_transition_to_failed_and_recover() {
     let tok = qwen_tokenizer();
     let (crash_tx, crash_rx) = oneshot::channel();
-    let (_tx_rec, exit_rx_rec) = oneshot::channel();
+    let (ctrl_rec, exit_rx_rec) = StubControl::exits_on_shutdown();
     let eng_a = StubEngine::text(Arc::clone(&tok), "model-a", "ok").build();
     let eng_b = StubEngine::text(Arc::clone(&tok), "model-b", "recovered").build();
     let backend = ScriptedBackend::queued(
@@ -206,7 +296,7 @@ async fn load_failure_and_unexpected_runner_crash_transition_to_failed_and_recov
         vec![
             SpawnPlan::Fail("out of VRAM".into()),
             SpawnPlan::ok(43001, eng_a, StubControl::new(), crash_rx),
-            SpawnPlan::ok(43002, eng_b, StubControl::new(), exit_rx_rec),
+            SpawnPlan::ok(43002, eng_b, ctrl_rec, exit_rx_rec),
         ],
     );
     let (daemon, actor) = start_daemon(DaemonConfig::default(), make_registry(), backend);
@@ -264,9 +354,9 @@ async fn http_data_plane_status_matrix_across_all_six_states() {
     let req_started = Arc::new(Notify::new());
     let req_release = Arc::new(Notify::new());
     let unload_release = Arc::new(Notify::new());
-    let ctrl_a = StubControl::with(Some(Arc::clone(&unload_release)), None);
+    let (exit_tx_a, exit_rx_a) = oneshot::channel();
+    let ctrl_a = StubControl::with(Some(Arc::clone(&unload_release)), Some(exit_tx_a));
     let unload_entered = Arc::clone(&ctrl_a.shutdown_entered);
-    let (_exit_tx_a, exit_rx_a) = oneshot::channel();
 
     let engine_a = StubEngine::text(Arc::clone(&tok), "model-a", "blocked-reply")
         .split_gate(
@@ -291,6 +381,10 @@ async fn http_data_plane_status_matrix_across_all_six_states() {
     );
     let (daemon, actor) = start_daemon(DaemonConfig::default(), make_registry(), backend);
     let (addr, srv_task) = spawn_tcp(&daemon).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("daemon.sock");
+    let uds_task = spawn_uds(&sock, &daemon);
 
     // State 1: Unloaded
     assert_eq!(
@@ -329,6 +423,10 @@ async fn http_data_plane_status_matrix_across_all_six_states() {
     load_entered.notified().await;
     wait_for_state(&daemon, DaemonStateKind::Loading).await;
     assert_transitioning_http(addr, "loading").await;
+    assert_eq!(
+        uds_status(&sock).await.lifecycle.state,
+        DaemonStateKind::Loading
+    );
 
     // State 3: Ready
     load_release.notify_one();
@@ -353,6 +451,10 @@ async fn http_data_plane_status_matrix_across_all_six_states() {
     let unload_task = tokio::spawn(async move { lc2.unload(false).await });
     wait_for_state(&daemon, DaemonStateKind::Draining).await;
     assert_transitioning_http(addr, "draining").await;
+    assert_eq!(
+        uds_status(&sock).await.lifecycle.state,
+        DaemonStateKind::Draining
+    );
 
     // State 5: Unloading
     req_release.notify_one();
@@ -360,6 +462,10 @@ async fn http_data_plane_status_matrix_across_all_six_states() {
     unload_entered.notified().await;
     wait_for_state(&daemon, DaemonStateKind::Unloading).await;
     assert_transitioning_http(addr, "unloading").await;
+    assert_eq!(
+        uds_status(&sock).await.lifecycle.state,
+        DaemonStateKind::Unloading
+    );
     unload_release.notify_one();
     unload_task.await.unwrap().unwrap();
 
@@ -402,14 +508,36 @@ async fn http_data_plane_status_matrix_across_all_six_states() {
     daemon.trigger_shutdown();
     actor.await.unwrap();
     srv_task.await.unwrap().unwrap();
+    uds_task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_idle_rpc_releases_slots_without_claiming_idle() {
+    let (exit_tx, exit_rx) = oneshot::channel();
+    let gate = Arc::new(Notify::new());
+    let ctrl = StubControl::with(Some(Arc::clone(&gate)), Some(exit_tx));
+    let engine = StubEngine::empty("model-a").build();
+    let backend = ScriptedBackend::queued(
+        qwen_tokenizer(),
+        vec![SpawnPlan::ok(45002, engine, Arc::clone(&ctrl), exit_rx)],
+    );
+    let (daemon, actor) = start_daemon(DaemonConfig::default(), make_registry(), backend);
+    load_ok(&daemon, "model-a").await;
+    ctrl.idle_notified.notified().await;
+    let session = daemon.active_session().unwrap();
+    assert_eq!(session.available_slots(), 0);
+    assert!(!daemon.lifecycle().snapshot().await.unwrap().gpu_idle);
+    assert_eq!(session.available_slots(), session.max_batch_size());
+    gate.notify_one();
+    daemon.trigger_shutdown();
+    actor.await.unwrap();
 }
 
 #[tokio::test]
 async fn two_tier_idle_watchdog_enters_idle_then_auto_unloads() {
     tokio::time::pause();
     let tok = qwen_tokenizer();
-    let (_exit_tx, exit_rx) = oneshot::channel();
-    let ctrl = StubControl::new();
+    let (ctrl, exit_rx) = StubControl::exits_on_shutdown();
     let (idle_notified, shutdown_entered) = (
         Arc::clone(&ctrl.idle_notified),
         Arc::clone(&ctrl.shutdown_entered),
@@ -437,7 +565,9 @@ async fn two_tier_idle_watchdog_enters_idle_then_auto_unloads() {
     assert_eq!(snap.state, DaemonStateKind::Ready);
     assert!(snap.gpu_idle && snap.keep_alive_remaining_s == Some(20));
 
-    tokio::time::advance(Duration::from_secs(21)).await;
+    tokio::time::advance(Duration::from_secs(7)).await;
+    assert_eq!(daemon.lifecycle_snapshot().keep_alive_remaining_s, Some(13));
+    tokio::time::advance(Duration::from_secs(14)).await;
     shutdown_entered.notified().await;
     wait_for_state(&daemon, DaemonStateKind::Unloaded).await;
     assert_eq!(ctrl.shutdown_calls.load(Ordering::Relaxed), 1);
@@ -452,12 +582,9 @@ async fn control_plane_uds_routes_status_models_load_unload_and_reload() {
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("daemon.sock");
     let tok = qwen_tokenizer();
-    let (_exit_tx, exit_rx) = oneshot::channel();
+    let (ctrl, exit_rx) = StubControl::exits_on_shutdown();
     let eng = StubEngine::text(Arc::clone(&tok), "model-a", "hi").build();
-    let backend = ScriptedBackend::queued(
-        tok,
-        vec![SpawnPlan::ok(46001, eng, StubControl::new(), exit_rx)],
-    );
+    let backend = ScriptedBackend::queued(tok, vec![SpawnPlan::ok(46001, eng, ctrl, exit_rx)]);
 
     let mut updated_reg = make_registry();
     updated_reg.insert("model-c", ModelSpec::new("c")).unwrap();

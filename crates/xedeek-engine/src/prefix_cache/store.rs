@@ -384,10 +384,20 @@ pub(crate) fn format_moe_pruning_fingerprint(moe_top_p: f32, moe_min_k: i32) -> 
     }
 }
 
+// Aux rows concatenate target features in draft layer order. Equal widths can
+// describe different layers, even for two drafts of the same target.
+fn draft_layout_suffix(aux_layers: Option<&[u32]>) -> String {
+    aux_layers.map_or_else(String::new, |ids| format!("|df2_aux={ids:?}"))
+}
+
 /// Computes a deterministic model fingerprint invalidating stale L2 NVMe `.blk` pools across
-/// model/quant/ctx edits.
+/// model, quantization, context, and draft feature layout edits.
 #[must_use]
-pub fn compute_model_fingerprint(hf_dir: &Path, model: &LoadedModel) -> String {
+pub fn compute_model_fingerprint(
+    hf_dir: &Path,
+    model: &LoadedModel,
+    aux_layers: Option<&[u32]>,
+) -> String {
     let dir_fp = if model.hf_fingerprint.is_empty() {
         xedeek_hf::compute_hf_dir_fingerprint(hf_dir)
             .unwrap_or_else(|_| hf_dir.to_string_lossy().into_owned())
@@ -413,8 +423,9 @@ pub fn compute_model_fingerprint(hf_dir: &Path, model: &LoadedModel) -> String {
         }),
     );
     let moe_pruning = format_moe_pruning_fingerprint(model.moe_top_p, model.moe_min_k);
+    let draft = draft_layout_suffix(aux_layers);
     format!(
-        "xedeek-hf-fp32|dir={dir_fp}|gu={:?}|dn={:?}|kv={:?}|ple={ple_tag}|prec={prec_hash:016x}{moe_pruning}|ctx={}|vcap={}|l={}|h={}|layers=0..{}",
+        "xedeek-hf-fp32|dir={dir_fp}|gu={:?}|dn={:?}|kv={:?}|ple={ple_tag}|prec={prec_hash:016x}{moe_pruning}|ctx={}|vcap={}|l={}|h={}|layers=0..{}{draft}",
         model.gu_quant,
         model.dn_quant,
         model.kv_quant,
@@ -429,6 +440,14 @@ pub fn compute_model_fingerprint(hf_dir: &Path, model: &LoadedModel) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dflash2_cache_key_identifies_ordered_features_and_preserves_target_only_keys() {
+        let layout = draft_layout_suffix(Some(&[3, 12, 21]));
+        assert_ne!(layout, draft_layout_suffix(Some(&[3, 12, 22])));
+        assert_ne!(layout, draft_layout_suffix(Some(&[21, 12, 3])));
+        assert_eq!(draft_layout_suffix(None), "");
+    }
 
     #[test]
     fn offsets_follow_align64_section_order() {

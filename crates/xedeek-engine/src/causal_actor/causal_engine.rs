@@ -17,7 +17,7 @@ use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use super::slot_pool::{
     finish_pending, BatchSlotBackend, DecodeBatchItem, LoneSlot0SpecResume, PendingRequest,
-    SlotPool, SpecContinuation, CB_PREFILL_CHUNK_M,
+    SlotPool, CB_PREFILL_CHUNK_M,
 };
 use super::{run_dflash2_spec, run_dflash2_spec_interruptible, DFlashSpecState};
 use crate::causal_target::{
@@ -26,6 +26,7 @@ use crate::causal_target::{
 };
 use crate::dflash2::DFlash2Runner;
 use crate::lm_head::LM_VERIFY_TOPK;
+use crate::spec_driver::SpecContinuation;
 use crate::EngineError;
 
 /// RAII counter guard tracking in-flight GPU requests so `enter_idle()` skips active work.
@@ -298,17 +299,25 @@ impl<Ctrl: Send + 'static> ServingActor<Ctrl> {
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         let guard = self.acquire_in_flight();
+        // Only the producer can cancel this child independently of the caller.
+        let stream = cancel.child_token();
         self.send_cmd(ActorCmd::Generate {
             req: Box::new(req),
             tx,
-            cancel,
+            cancel: stream.clone(),
             reply: reply_tx,
             guard,
         })
         .map_err(|e| InferenceError::Execution(e.to_string()))?;
-        reply_rx
+        let metrics = reply_rx
             .await
-            .map_err(|_| InferenceError::Execution("xedeek-gpu worker exited".into()))?
+            .map_err(|_| InferenceError::Execution("xedeek-gpu worker exited".into()))??;
+        if stream.is_cancelled() && !cancel.is_cancelled() {
+            return Err(InferenceError::Execution(
+                "token stream capacity exceeded".into(),
+            ));
+        }
+        Ok(metrics)
     }
 }
 
@@ -420,15 +429,12 @@ fn run_serving_loop<B: ServingActorBackend>(mut st: B, rx: &std_mpsc::Receiver<A
     let mut deferred: VecDeque<ActorCmd<B::Ctrl>> = VecDeque::new();
     let mut shutdown = false;
 
-    loop {
+    while !shutdown {
         if pool.active_count() == 0 && pending.is_empty() {
             while let Some(ctrl) = deferred.pop_front() {
                 if handle_actor_control(&mut st, ctrl, false) {
                     return;
                 }
-            }
-            if shutdown {
-                break;
             }
             let Ok(cmd) = rx.recv() else {
                 break;
@@ -457,37 +463,15 @@ fn run_serving_loop<B: ServingActorBackend>(mut st: B, rx: &std_mpsc::Receiver<A
         }
 
         if drain_actor_cmds(rx, &mut pending, &mut deferred) {
-            shutdown = true;
-        }
-        if shutdown {
-            pool.cancel_all(&mut st);
-            for item in pending.drain(..) {
-                finish_pending(
-                    item,
-                    Ok(GenMetrics {
-                        cancelled: true,
-                        ..Default::default()
-                    }),
-                );
-            }
             break;
         }
 
-        // Multimodal and full-logit requests (logprobs / JSON grammar) run exclusively on Slot 0.
+        pool.reap_cancelled(&mut st);
         if pool.active_count() == 0
-            && pending.front().is_some_and(|p| {
-                !p.req.multimodal_inputs.is_empty() || requires_full_logits(&p.req.sampling)
-            })
+            && pending.len() == 1
+            && !pending[0].requires_exclusive_slot()
+            && st.supports_b1_spec()
         {
-            if let Some(item) = pending.pop_front() {
-                let res = st.execute_single_generate(&item.req, &item.tx, &item.cancel);
-                finish_pending(item, res);
-                continue;
-            }
-        }
-
-        // Dynamic B == 1 speculative fast-path, yielding cleanly to SlotPool if a 2nd request arrives.
-        if pool.active_count() == 0 && pending.len() == 1 && st.supports_b1_spec() {
             let Some(item) = pending.pop_front() else {
                 continue;
             };
@@ -506,64 +490,43 @@ fn run_serving_loop<B: ServingActorBackend>(mut st: B, rx: &std_mpsc::Receiver<A
                 );
                 continue;
             }
-            let mut shutdown_seen = false;
             let res = st.run_b1_spec_interruptible(&item, max_gen, &mut || {
-                if drain_actor_cmds(rx, &mut pending, &mut deferred) {
-                    shutdown_seen = true;
-                    return true;
-                }
-                !pending.is_empty()
+                shutdown |= drain_actor_cmds(rx, &mut pending, &mut deferred);
+                shutdown || !pending.is_empty()
             });
-            shutdown |= shutdown_seen;
             match res {
-                Ok(B1SpecOutcome::Finished(metrics)) => finish_pending(item, Ok(*metrics)),
-                Ok(B1SpecOutcome::Yielded(cont)) => {
-                    if finish_yielded_or_adopt(&mut pool, &mut st, item, max_gen, *cont, shutdown) {
-                        break;
-                    }
+                Ok(B1SpecOutcome::Finished(metrics)) => {
+                    finish_pending(item, Ok(*metrics));
+                    continue;
                 }
+                Ok(B1SpecOutcome::Yielded(cont)) => {
+                    pool.adopt_spec_continuation(&mut st, 0, item, max_gen, *cont);
+                    continue;
+                }
+                // A declined request must reach admission in this iteration.
                 Ok(B1SpecOutcome::FallbackToPool) => pending.push_front(item),
                 Err(err) => {
                     let _ = st.reset_slot(0);
                     finish_pending(item, Err(err.into_server_error()));
+                    continue;
                 }
             }
             if shutdown {
-                pool.cancel_all(&mut st);
                 break;
             }
-            continue;
         }
 
-        pool.reap_cancelled(&mut st);
         pool.admit_from_pending(&mut st, &mut pending);
 
         // Resume B == 1 speculative decoding when active_slots returns to lone decoding Slot 0.
         if pool.active_count() == 1 && pending.is_empty() && st.supports_slot0_spec_resume() {
             if let Some(resume) = pool.take_lone_slot0_for_spec(&mut st) {
-                let mut shutdown_seen = false;
                 let res = st.resume_lone_slot0_spec(resume, &mut || {
-                    if drain_actor_cmds(rx, &mut pending, &mut deferred) {
-                        shutdown_seen = true;
-                        return true;
-                    }
-                    !pending.is_empty()
+                    shutdown |= drain_actor_cmds(rx, &mut pending, &mut deferred);
+                    shutdown || !pending.is_empty()
                 });
                 if let Ok(Some((item, max_gen, cont))) = res {
-                    if finish_yielded_or_adopt(
-                        &mut pool,
-                        &mut st,
-                        item,
-                        max_gen,
-                        cont,
-                        shutdown_seen,
-                    ) {
-                        break;
-                    }
-                }
-                if shutdown_seen {
-                    pool.cancel_all(&mut st);
-                    break;
+                    pool.adopt_spec_continuation(&mut st, 0, item, max_gen, cont);
                 }
                 continue;
             }
@@ -573,42 +536,28 @@ fn run_serving_loop<B: ServingActorBackend>(mut st: B, rx: &std_mpsc::Receiver<A
             pool.step_once(&mut st);
             st.on_batch_step_done();
         } else if let Some(item) = pending.pop_front() {
-            finish_pending(
-                item,
+            // Admission may itself drain the pool (cancelled or exact-hit requests).
+            let res = if item.requires_exclusive_slot() {
+                st.execute_single_generate(&item.req, &item.tx, &item.cancel)
+            } else {
                 Err(
                     EngineError::InvalidKvPlan("prompt exceeds shared KV page pool")
                         .into_server_error(),
-                ),
-            );
+                )
+            };
+            finish_pending(item, res);
         }
     }
-}
-
-/// Handles a yielded `B == 1` speculative continuation: cancels everything on shutdown
-/// (returning `true` to exit the serving loop) or adopts the continuation into Slot `0`.
-fn finish_yielded_or_adopt<B: BatchSlotBackend>(
-    pool: &mut SlotPool<InFlightGuard>,
-    st: &mut B,
-    item: PendingRequest<InFlightGuard>,
-    max_gen: usize,
-    cont: SpecContinuation,
-    shutdown: bool,
-) -> bool {
-    if shutdown {
-        let _ = st.reset_slot(0);
+    pool.cancel_all(&mut st);
+    for item in pending {
         finish_pending(
             item,
             Ok(GenMetrics {
-                generated: cont.generated,
                 cancelled: true,
                 ..Default::default()
             }),
         );
-        pool.cancel_all(st);
-        return true;
     }
-    pool.adopt_spec_continuation(st, 0, item, max_gen, cont);
-    false
 }
 
 /// Shared greedy parity decode loop returning `(generated_ids, decode_ms)`.
@@ -687,7 +636,7 @@ pub(crate) trait StandardDecodeOps {
     fn on_prefill_done(&mut self, _cached_tokens: usize, _new_tokens: usize) {}
     fn on_first_token(&mut self) {}
     fn on_step_emitted(&mut self) {}
-    fn on_finish(&mut self, _prompt_ids: &[i32], _generated: &[i32]) {}
+    fn on_finish(&mut self, _prompt_ids: &[i32], _generated: &[i32], _next_argmax: Option<i32>) {}
 }
 
 /// Shared single-sequence prefix-cached prefill + constrained/greedy autoregressive decode loop.
@@ -741,7 +690,9 @@ pub(crate) fn run_standard_decode(
     );
 
     let t_dec = Instant::now();
+    let mut next_argmax = None;
     if max_gen > 0 && !cancel.is_cancelled() {
+        next_argmax = Some(argmax_tok);
         let (mut cur_tok, first_lp) = match (!greedy, logits_opt) {
             (true, Some(mut logits)) => sampler.sample_with_logprob(&mut logits, &recent),
             _ => (argmax_tok, None),
@@ -768,10 +719,11 @@ pub(crate) fn run_standard_decode(
                 metrics.cancelled = true;
                 break;
             }
-            let (next_argmax, next_logits) = ops.decode_one(cur_tok, pos, !greedy)?;
+            let (raw_argmax, next_logits) = ops.decode_one(cur_tok, pos, !greedy)?;
+            next_argmax = Some(raw_argmax);
             let (next_tok, next_lp) = match (!greedy, next_logits) {
                 (true, Some(mut logits)) => sampler.sample_with_logprob(&mut logits, &recent),
-                _ => (next_argmax, None),
+                _ => (raw_argmax, None),
             };
             metrics.generated.push(next_tok);
             recent.push(next_tok);
@@ -794,7 +746,7 @@ pub(crate) fn run_standard_decode(
     }
     metrics.decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
     metrics.tok_s = crate::compute_decode_tok_s(metrics.generated.len(), metrics.decode_ms);
-    ops.on_finish(&req.prompt_ids, &metrics.generated);
+    ops.on_finish(&req.prompt_ids, &metrics.generated, next_argmax);
     Ok(())
 }
 
@@ -1271,6 +1223,7 @@ mod tests {
         events: Option<LifecycleLog>,
         gate: Option<Gate>,
         max_batch_observed: Option<Arc<AtomicUsize>>,
+        decline_spec_once: Option<bool>,
         prefill_logits: Option<Vec<f32>>,
         decode_script: Vec<Vec<f32>>,
     }
@@ -1286,6 +1239,7 @@ mod tests {
                 events: None,
                 gate: None,
                 max_batch_observed: None,
+                decline_spec_once: None,
                 prefill_logits: Some(vec![0.0; 16]),
                 decode_script: Vec::new(),
             }
@@ -1365,6 +1319,22 @@ mod tests {
                 return Ok((argmax_id(&logits), want.then_some(logits)));
             }
             Ok((tok + 1, None))
+        }
+        fn has_custom_speculative(&self) -> bool {
+            self.decline_spec_once.is_some()
+        }
+        fn generate_custom_speculative(
+            &mut self,
+            _: &GenerateRequest,
+            _: usize,
+            _: &mut dyn FnMut(&[i32]) -> bool,
+        ) -> Result<Option<crate::causal_target::CustomSpecOutput>, EngineError> {
+            assert_eq!(
+                self.decline_spec_once.replace(false),
+                Some(true),
+                "retried declined speculation"
+            );
+            Ok(None)
         }
         fn max_batch_size(&self) -> usize {
             self.max_batch
@@ -1479,6 +1449,40 @@ mod tests {
     }
 
     #[test]
+    fn saturated_stream_does_not_block_or_cancel_a_sibling_request() {
+        let max_batch = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std_mpsc::sync_channel(1);
+        let mut target = MockTarget::simple();
+        target.max_batch = 2;
+        target.gate = Some((entered_tx, release_rx));
+        target.max_batch_observed = Some(Arc::clone(&max_batch));
+        let engine = ManagedCausalEngine::new(target);
+        let parent = CancellationToken::new();
+        let (slow_tx, mut slow_rx) = mpsc::channel(2);
+        let (fast_tx, _fast_rx) = mpsc::channel(3);
+        let (slow, fast, ()) = test_rt().block_on(async {
+            let first = engine.generate(test_req(vec![2], 4, -1), slow_tx, parent.clone());
+            let second = async {
+                entered_rx.recv().unwrap();
+                engine
+                    .generate(test_req(vec![6], 3, -1), fast_tx, parent.clone())
+                    .await
+            };
+            tokio::join!(biased; first, second, async { release_tx.send(()).unwrap() })
+        });
+        assert_eq!(max_batch.load(Ordering::Acquire), 2);
+        assert!(slow
+            .unwrap_err()
+            .to_string()
+            .contains("token stream capacity exceeded"));
+        assert_eq!(slow_rx.try_recv().unwrap().tokens, [3]);
+        assert_eq!(slow_rx.try_recv().unwrap().tokens, [4]);
+        assert_eq!(fast.unwrap().generated, [7, 8, 9]);
+        assert!(!parent.is_cancelled());
+    }
+
+    #[test]
     fn managed_causal_engine_batches_concurrent_requests_on_xedeek_gpu_thread() {
         let max_batch = Arc::new(AtomicUsize::new(0));
         let ((entered_tx, entered_rx), (release_tx, release_rx)) =
@@ -1506,6 +1510,48 @@ mod tests {
         assert_eq!(m1.unwrap().generated, vec![12, 13, 14, 15]);
         assert_eq!(m2.unwrap().generated, vec![102, 103, 104, 105]);
         assert_eq!(max_batch.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn declined_speculation_runs_one_token_without_a_second_arrival() {
+        let mut target = MockTarget::simple();
+        target.max_batch = 2;
+        target.decline_spec_once = Some(true);
+        let engine = ManagedCausalEngine::new(target);
+        let (tx, mut rx) = mpsc::channel(1);
+        let metrics = test_rt()
+            .block_on(engine.generate(test_req(vec![7], 1, -1), tx, CancellationToken::new()))
+            .unwrap();
+        assert_eq!(metrics.generated, [8]);
+        assert_eq!(rx.try_recv().unwrap().tokens, [8]);
+    }
+
+    #[test]
+    fn logprobs_queued_during_prefill_run_with_full_logits() {
+        let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std_mpsc::sync_channel(1);
+        let mut target = MockTarget::simple();
+        target.max_batch = 2;
+        target.gate = Some((entered_tx, release_rx));
+        target.prefill_logits = Some(vec![0.0, 8.0, 1.0]);
+        let engine = ManagedCausalEngine::new(target);
+        let mut req = test_req(vec![1], 1, -1);
+        req.sampling.logprobs = Some(1);
+        let (tx, _rx) = mpsc::channel(4);
+        let (lp_tx, mut lp_rx) = mpsc::channel(1);
+        let (ordinary, exclusive) = test_rt().block_on(async {
+            let first = engine.generate(test_req(vec![4], 4, -1), tx, CancellationToken::new());
+            let second = async {
+                entered_rx.recv().unwrap();
+                engine.generate(req, lp_tx, CancellationToken::new()).await
+            };
+            let (a, b, ()) =
+                tokio::join!(biased; first, second, async {release_tx.send(()).unwrap()});
+            (a, b)
+        });
+        assert_eq!(ordinary.unwrap().generated, [5, 6, 7, 8]);
+        assert_eq!(exclusive.unwrap().generated, [1]);
+        assert_eq!(lp_rx.try_recv().unwrap().logprobs[0].token_id, 1);
     }
 
     #[test]

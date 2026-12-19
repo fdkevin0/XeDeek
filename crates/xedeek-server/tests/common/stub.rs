@@ -321,8 +321,19 @@ pub struct StubControl {
 }
 
 impl StubControl {
+    async fn wait_for_gate(&self) {
+        if let Some(g) = &self.gate {
+            g.notified().await;
+        }
+    }
+
     pub fn new() -> Arc<Self> {
         Self::with(None, None)
+    }
+
+    pub fn exits_on_shutdown() -> (Arc<Self>, oneshot::Receiver<RunnerExit>) {
+        let (tx, rx) = oneshot::channel();
+        (Self::with(None, Some(tx)), rx)
     }
 
     pub fn with(
@@ -346,6 +357,7 @@ impl RunnerControl for StubControl {
     async fn enter_idle(&self) -> Result<(), InferenceError> {
         self.idle_calls.fetch_add(1, Ordering::Relaxed);
         self.idle_notified.notify_one();
+        self.wait_for_gate().await;
         Ok(())
     }
 
@@ -353,10 +365,13 @@ impl RunnerControl for StubControl {
         self.shutdown_calls.fetch_add(1, Ordering::Relaxed);
         self.last_force.store(force, Ordering::Release);
         self.shutdown_entered.notify_one();
-        if let Some(g) = &self.gate {
-            g.notified().await;
-        }
-        let _ = self.exit_tx.lock().unwrap().take();
+        self.wait_for_gate().await;
+        let _ = self.exit_tx.lock().unwrap().take().map(|tx| {
+            tx.send(RunnerExit {
+                exit_code: Some(0),
+                message: "runner exited".into(),
+            })
+        });
         Ok(())
     }
 }

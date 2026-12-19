@@ -11,6 +11,7 @@ use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::causal_actor::ManagedCausalEngine;
 use crate::causal_target::{CausalTarget, DevSlice, PrefixRestore};
+use crate::models::hybrid_moe_exec::MoePass;
 use crate::models::nvme_cache::{
     l1_lcp_prefix_len, restore_arena_segments, save_device_segments, SegmentSrc,
 };
@@ -87,7 +88,7 @@ impl CausalTarget for MlaMoeTarget {
     crate::models::causal_target_methods! {
         load_ms(self => self.state.load_ms);
         prefill(self, ids, pos, cl, wl => forward::prefill_tokens(&mut self.state, ids, pos, cl, wl));
-        decode_one(self, tok, pos, wl => forward::forward_chunk(&mut self.state, &[tok], pos, true, wl));
+        decode_one(self, tok, pos, wl => forward::forward_chunk(&mut self.state, &[tok], pos, true, wl, MoePass::Decode));
     }
 
     fn enter_idle(&mut self) -> Result<(), EngineError> {

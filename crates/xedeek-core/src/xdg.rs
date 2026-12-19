@@ -30,7 +30,7 @@ pub struct XdgPaths {
     pub cache_dir: PathBuf,
     /// Data directory (`kernels/xedeek_acm_g10.zebin_pack`).
     pub data_dir: PathBuf,
-    /// Runtime socket directory (`daemon.sock`, `runner-<gen>.sock`).
+    /// Runtime socket directory (`daemon.sock`, `runner-<pid>-<gen>.sock`).
     pub runtime_dir: PathBuf,
 }
 
@@ -144,10 +144,11 @@ impl XdgPaths {
         self.kernels_dir().join(KERNEL_PACK_FILENAME)
     }
 
-    /// Path to an isolated runner generation socket (`<runtime_dir>/runner-<generation>.sock`).
+    /// Socket for this supervisor and generation. Daemons can share an XDG runtime directory.
     #[must_use]
     pub fn runner_socket_path(&self, generation: u64) -> PathBuf {
-        self.runtime_dir.join(format!("runner-{generation}.sock"))
+        self.runtime_dir
+            .join(format!("runner-{}-{generation}.sock", std::process::id()))
     }
 }
 
@@ -256,7 +257,7 @@ mod tests {
         );
         eq_path(
             p.runner_socket_path(7),
-            "/run/user/1000/xedeek/runner-7.sock",
+            &format!("/run/user/1000/xedeek/runner-{}-7.sock", std::process::id()),
         );
 
         let fb = resolve(

@@ -10,6 +10,7 @@ use crate::models::causal::{
     run_paged_chunk_slot, run_paged_verify_batch, run_prefill_chunks, Gqa128Layer, Gqa128Scratch,
     PagedAttnSlots, PagedForwardTarget, PagedIo,
 };
+use crate::models::hybrid_moe_exec::MoePass;
 use crate::EngineError;
 
 impl PagedForwardTarget for HybridMoeState {
@@ -29,21 +30,6 @@ impl PagedForwardTarget for HybridMoeState {
             aux: &mut self.aux,
         }
     }
-}
-
-#[derive(Clone, Copy)]
-enum AttnMode<'a> {
-    Single {
-        slot: usize,
-        pos_start: usize,
-        capture_aux: bool,
-        allow_eplb: bool,
-        defer_residency: bool,
-    },
-    Multi {
-        slots: &'a [usize],
-        positions: &'a [usize],
-    },
 }
 
 pub(crate) fn prefill_impl(
@@ -83,7 +69,7 @@ pub(crate) fn prefill_chunk_slot_impl(
         pos_start,
         compute_last,
         want_logits,
-        false,
+        MoePass::Prefill,
     )
 }
 
@@ -93,7 +79,15 @@ pub(crate) fn decode_one_impl(
     pos: usize,
     want_logits: bool,
 ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-    run_chunk_for_last(target, 0, &[token_id], pos, true, want_logits, true)
+    run_chunk_for_last(
+        target,
+        0,
+        &[token_id],
+        pos,
+        true,
+        want_logits,
+        MoePass::Decode,
+    )
 }
 
 fn run_chunk_for_last(
@@ -103,9 +97,8 @@ fn run_chunk_for_last(
     pos_start: usize,
     compute_last: bool,
     want_logits: bool,
-    allow_eplb: bool,
+    pass: MoePass,
 ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-    target.moe_exec.flush_and_save(None)?;
     let (max_ctx, max_chunk_m) = (target.max_ctx, target.max_chunk_m);
     run_paged_chunk_slot(
         target,
@@ -121,13 +114,9 @@ fn run_chunk_for_last(
             run_layers(
                 st,
                 m,
-                AttnMode::Single {
-                    slot,
-                    pos_start,
-                    capture_aux: false,
-                    allow_eplb,
-                    defer_residency: false,
-                },
+                PagedAttnSlots::Single { slot, pos_start },
+                pass,
+                false,
             )
         },
     )
@@ -142,7 +131,6 @@ pub(crate) fn forward_batch_decode_impl(
     out_vals: &mut [f32],
     out_ids: &mut [i32],
 ) -> Result<(), EngineError> {
-    target.moe_exec.flush_and_save(None)?;
     let (max_slots, max_ctx) = (target.kv.max_slots().min(MAX_VERIFY_M), target.max_ctx);
     run_paged_batch_decode(
         target,
@@ -154,20 +142,29 @@ pub(crate) fn forward_batch_decode_impl(
         max_ctx,
         out_vals,
         out_ids,
-        |st, b| run_layers(st, b, AttnMode::Multi { slots, positions }),
+        |st, b| {
+            run_layers(
+                st,
+                b,
+                PagedAttnSlots::Multi { slots, positions },
+                MoePass::Decode,
+                false,
+            )
+        },
     )
 }
 
-pub(crate) fn verify_batch_impl(
+pub(crate) fn forward_topk64_impl(
     target: &mut HybridMoeState,
     tokens: &[i32],
     pos_start: usize,
-    aux_layer_ids: &[u32],
-    capture_aux: bool,
+    pass: MoePass,
+    aux_layer_ids: Option<&[u32]>,
     out_topk_vals: &mut [f32],
     out_topk_ids: &mut [i32],
 ) -> Result<u64, EngineError> {
     let (max_ctx, aux_cap) = (target.max_ctx, target.cfg.num_hidden_layers as usize);
+    let capture_aux = aux_layer_ids.is_some();
     run_paged_verify_batch(
         target,
         "HybridMoeTarget",
@@ -175,27 +172,24 @@ pub(crate) fn verify_batch_impl(
         pos_start,
         max_ctx,
         aux_cap,
-        aux_layer_ids,
+        aux_layer_ids.unwrap_or_default(),
         capture_aux,
         out_topk_vals,
         out_topk_ids,
         |st| {
-            st.moe_exec.flush_and_save(None)?;
-            st.last_verify_pos_start = pos_start;
-            st.last_verify_m = tokens.len();
+            if pass == MoePass::Verify {
+                st.last_verify_pos_start = pos_start;
+                st.last_verify_m = tokens.len();
+            }
             Ok(())
         },
         |st, m| {
             run_layers(
                 st,
                 m,
-                AttnMode::Single {
-                    slot: 0,
-                    pos_start,
-                    capture_aux,
-                    allow_eplb: false,
-                    defer_residency: true,
-                },
+                PagedAttnSlots::Single { slot: 0, pos_start },
+                pass,
+                capture_aux,
             )
         },
     )
@@ -223,7 +217,9 @@ pub(crate) fn commit_verify_impl(
 fn run_layers(
     target: &mut HybridMoeState,
     m: usize,
-    mode: AttnMode<'_>,
+    attn_slots: PagedAttnSlots<'_>,
+    pass: MoePass,
+    capture_aux: bool,
 ) -> Result<(), EngineError> {
     let (hidden, eps) = (target.cfg.hidden_size as i32, target.cfg.rms_norm_eps);
     let (num_e, top_k) = (
@@ -241,27 +237,6 @@ fn run_layers(
         cos_addr: target.ws.d_rope_cos.addr,
         sin_addr: target.ws.d_rope_sin.addr,
     };
-    let (capture_aux, allow_eplb, defer_residency, attn_slots) = match mode {
-        AttnMode::Single {
-            slot,
-            pos_start,
-            capture_aux,
-            allow_eplb,
-            defer_residency,
-        } => (
-            capture_aux,
-            allow_eplb,
-            defer_residency,
-            PagedAttnSlots::Single { slot, pos_start },
-        ),
-        AttnMode::Multi { slots, positions } => (
-            false,
-            m == 1,
-            false,
-            PagedAttnSlots::Multi { slots, positions },
-        ),
-    };
-
     for l in 0..target.layers.len() {
         let lw = target.layers[l];
         {
@@ -326,8 +301,7 @@ fn run_layers(
             &target.catalog,
             target.ws.d_norm,
             target.ws.d_residual.addr,
-            allow_eplb,
-            defer_residency,
+            pass,
         )?;
     }
     Ok(())

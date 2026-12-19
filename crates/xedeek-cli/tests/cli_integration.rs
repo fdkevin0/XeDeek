@@ -338,6 +338,7 @@ async fn supervisor_and_real_runner_subprocess_lifecycle_hot_switch_and_crash_re
     .await;
 
     let pid_a = load_ready_pid(&client, "model-a").await;
+    assert!(xdg.runner_socket_path(1).exists());
     assert_ready_http(handle.addr, StatusCode::OK, "model", "model-a").await;
 
     let ip = handle.addr.ip().to_string();
@@ -348,6 +349,8 @@ async fn supervisor_and_real_runner_subprocess_lifecycle_hot_switch_and_crash_re
 
     let pid_b = load_ready_pid(&client, "model-b").await;
     assert_ne!(pid_a, pid_b);
+    assert!(!xdg.runner_socket_path(1).exists());
+    assert!(xdg.runner_socket_path(2).exists());
     assert_ready_http(handle.addr, StatusCode::OK, "model", "model-b").await;
 
     let unload = client
@@ -358,6 +361,7 @@ async fn supervisor_and_real_runner_subprocess_lifecycle_hot_switch_and_crash_re
         .await
         .unwrap();
     assert_eq!(unload.lifecycle.state, DaemonStateKind::Unloaded);
+    assert!(!xdg.runner_socket_path(2).exists());
     assert_ready_http(
         handle.addr,
         StatusCode::SERVICE_UNAVAILABLE,
@@ -385,6 +389,16 @@ async fn supervisor_and_real_runner_subprocess_lifecycle_hot_switch_and_crash_re
 
     load_ready_pid(&client, "model-b").await;
     assert_ready_http(handle.addr, StatusCode::OK, "model", "model-b").await;
+
+    let forced = client
+        .unload(&UnloadRequest {
+            force: true,
+            drain_timeout_secs: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(forced.lifecycle.state, DaemonStateKind::Unloaded);
+    assert!(!xdg.runner_socket_path(4).exists());
 
     handle.shutdown();
     handle.wait().await.unwrap();
@@ -518,24 +532,72 @@ async fn unified_cli_use_save_status_and_chat_end_to_end_with_mock_engine() {
 }
 
 #[tokio::test]
-async fn runner_startup_timeout_kills_hung_child_and_returns_error() {
+async fn malformed_tokenizer_leaves_no_runner_socket() {
     let tmp = tempdir().unwrap();
     let xdg = isolated_xdg(tmp.path());
-    let hung = tmp.path().join("hung-runner.sh");
-    fs::write(&hung, "#!/bin/sh\nexec cat >/dev/null\n").unwrap();
-    fs::set_permissions(&hung, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let backend = ProcessRunnerBackend::new(&hung, xdg, true)
-        .with_startup_timeout(Duration::from_millis(100));
+    fs::write(tmp.path().join("tokenizer.json"), "{").unwrap();
+    let backend = ProcessRunnerBackend::new(env!("CARGO_BIN_EXE_xedeek"), xdg.clone(), true);
     let (tx, _rx) = mpsc::channel(8);
     let req = RunnerSpawnRequest {
-        model_id: "hung-model".into(),
-        spec: ModelSpec::new("hung-model"),
+        model_id: "invalid-tokenizer".into(),
+        spec: ModelSpec::new(tmp.path()),
         daemon_cfg: DaemonConfig::default(),
         generation: 1,
         cancel: CancellationToken::new(),
     };
+    let err = backend.spawn_runner(req, tx).await.unwrap_err();
+    assert!(err.to_string().contains("tokenizer load failed"));
+    assert!(!xdg.runner_socket_path(1).exists());
+}
+
+fn hung_runner(xdg: &XdgPaths) -> (ProcessRunnerBackend, RunnerSpawnRequest) {
+    fs::create_dir_all(&xdg.runtime_dir).unwrap();
+    let hung = xdg.runtime_dir.join("hung-runner.sh");
+    fs::write(&hung, "#!/bin/sh\nexec /usr/bin/cat >/dev/null\n").unwrap();
+    fs::set_permissions(&hung, fs::Permissions::from_mode(0o755)).unwrap();
+    let req = RunnerSpawnRequest {
+        model_id: "hung-model".into(),
+        spec: ModelSpec::new(xdg.models_dir().join("hung-model")),
+        daemon_cfg: DaemonConfig::default(),
+        generation: 1,
+        cancel: CancellationToken::new(),
+    };
+    (ProcessRunnerBackend::new(hung, xdg.clone(), true), req)
+}
+
+#[tokio::test]
+async fn cancellation_reaps_a_runner_stalled_after_connecting() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let tmp = tempdir().unwrap();
+    let xdg = isolated_xdg(tmp.path());
+    let (backend, req) = hung_runner(&xdg);
+    let socket = xdg.runner_socket_path(req.generation);
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let (tx, _rx) = mpsc::channel(8);
+    let cancel = req.cancel.clone();
+    let err = tokio::try_join!(backend.spawn_runner(req, tx), async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        assert!(reader.read_line(&mut String::new()).await.unwrap() > 0);
+        cancel.cancel();
+        Ok(reader)
+    })
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("spawn cancelled"),
+        "unexpected: {err}"
+    );
+    assert!(!socket.exists());
+}
+
+#[tokio::test]
+async fn runner_startup_timeout_kills_hung_child_and_returns_error() {
+    let tmp = tempdir().unwrap();
+    let (backend, req) = hung_runner(&isolated_xdg(tmp.path()));
+    let (tx, _rx) = mpsc::channel(8);
     let err = backend
+        .with_startup_timeout(Duration::from_millis(100))
         .spawn_runner(req, tx)
         .await
         .expect_err("hung runner must time out");

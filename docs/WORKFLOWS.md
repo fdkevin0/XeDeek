@@ -8,6 +8,8 @@ Relative path order: `XEDEEK_MODELS_DIR` → `daemon.json.models_dir` → `$XDG_
 
 ## Daemon & HTTP API
 
+`xedeek status` shows progress during a load or drain. Each shutdown request has a three-second deadline. After the request returns, the supervisor allows up to ten seconds for the process to exit. A timeout during graceful shutdown triggers one forced attempt with the same limits. A new model can load only after the supervisor confirms the previous runner has exited.
+
 ```bash
 xedeek daemon install --host 127.0.0.1 --port 8080 --install-bin --enable-linger
 xedeek daemon logs -f | status | ls | use <name> [--no-spec --max-ctx 65536 --save] | unload
@@ -15,6 +17,8 @@ xedeek daemon logs -f | status | ls | use <name> [--no-spec --max-ctx 65536 --sa
 
 - `POST /v1/chat/completions`, `POST /v1/completions`, `GET /v1/models` (SSE, tools, `image_url`, `logprobs<=20`, `json_schema`, `include_usage`, `ignore_eos`)
 - `GET /health`, `GET /ready` (`503` on `fail_fast_on_full`), `GET /metrics`, `GET /api/metrics`, `GET /dashboard`
+
+A full SSE output queue cancels only the slow request. Clients receive `stream_capacity_exceeded` followed by `[DONE]`. Unloading a model cancels unfinished streams with `server_shutting_down`.
 
 ## Bench & Qualify
 

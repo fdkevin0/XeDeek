@@ -102,6 +102,18 @@ fn hybrid_moe_qwen3_30b_a3b_hot128_and_hot96_dflash2_parity_live() {
         runner_96.load_ms(), tok_s(base_96.generated_ids.len().saturating_sub(1), base_96.decode_ms),
         spec_96.tok_s, spec_96.accept_rate * 100.0, spec_96.tokens_per_step, stats_96.hit_rate() * 100.0,
     );
+    // Stop before the first draft so the final partial prompt batch has no later verify to drain it.
+    let first = base_96.generated_ids[0];
+    let early = run_generate_greedy(&runner_96, &PROMPT_IDS, 2, first);
+    assert_eq!(early.generated, [first]);
+    assert_eq!(early.verify_rounds, 0);
+    let routed = runner_96
+        .with_target_mut(|t| Ok(t.runtime_stats().total_routed))
+        .expect("prompt route count");
+    assert_eq!(
+        routed - stats_96.total_routed,
+        PROMPT_IDS.len() as u64 * 48 * 8
+    );
     runner_96.enter_idle().expect("hot96 enter_idle");
     drop(runner_96);
 
@@ -290,7 +302,7 @@ fn nemochonk_nano_live_a770_golden_parity_and_mtp() {
         max_tokens: gen_ids.len(),
         eos_id: 2,
         stop_token_ids: Vec::new(),
-        sampling: xedeek_runtime::sampler::SamplingParams::default(),
+        sampling: xedeek_runtime::sampler::SamplingParams::greedy(),
         multimodal_inputs: Vec::new(),
     };
     let mut streamed = Vec::new();
@@ -343,6 +355,23 @@ fn nemochonk_nano_live_a770_golden_parity_and_mtp() {
         st.total_draft_accepted > 0,
         "expected positive MTP draft acceptance"
     );
+
+    // The first accepted draft is a secondary stop. It counts as accepted without a bonus.
+    let stop_req = xedeek_runtime::api::GenerateRequest {
+        stop_token_ids: vec![1073],
+        ..spec_req
+    };
+    let mut stopped_stream = Vec::new();
+    let stopped = target
+        .generate_custom_speculative(&stop_req, stop_req.max_tokens, &mut |batch| {
+            stopped_stream.extend_from_slice(batch);
+            true
+        })
+        .expect("MTP with a secondary stop")
+        .expect("MTP speculative output");
+    assert_eq!(stopped_stream, [34, 1073]);
+    assert_eq!(stopped.generated, [34, 1073]);
+    assert_eq!(stopped.stats.total_draft_accepted, 1);
 
     target.enter_idle().expect("enter_idle");
     let has_hot_order = std::fs::read_dir(tmp_cache.path())

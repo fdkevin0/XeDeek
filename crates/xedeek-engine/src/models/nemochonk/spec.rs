@@ -24,8 +24,7 @@ use crate::models::causal::rmsnorm_f16;
 use crate::models::loader::stage_embed_to_dev;
 use crate::policy::PromptLookupIndex;
 use crate::spec_driver::{
-    copy_recent_window, initial_recent, is_eos_tok, ms_since, new_sampler, verify_round,
-    SpecIndexes,
+    copy_recent_window, initial_recent, ms_since, new_sampler, verify_round, SpecIndexes,
 };
 use crate::EngineError;
 
@@ -957,7 +956,7 @@ impl NemoChonkTarget {
             for step in 0..budget_k {
                 if step > 0 {
                     let prev_tok = batch[step];
-                    if req.is_eos_token(prev_tok) || is_eos_tok(req.eos_id, prev_tok) {
+                    if req.is_eos_token(prev_tok) {
                         break;
                     }
                     let ts0 = Instant::now();
@@ -1033,44 +1032,25 @@ impl NemoChonkTarget {
                 &mut recent,
                 &mut generated,
                 max_gen,
-                req.eos_id,
+                req.stop_tokens(),
                 cur_tok,
             );
-            // Enforce secondary stop/EOS token IDs if `req.eos_ids` contains additional stop IDs.
-            let mut hit_eos = verified.hit_eos;
-            if let Some(rel_eos) = generated[emit_start..]
-                .iter()
-                .position(|&t| req.is_eos_token(t))
-            {
-                let cut = emit_start + rel_eos + 1;
-                if cut < generated.len() {
-                    let trimmed = generated.len() - cut;
-                    generated.truncate(cut);
-                    if !greedy {
-                        recent.truncate(recent.len().saturating_sub(trimmed));
-                    }
-                }
-                hit_eos = true;
-            }
-            let emitted_now = generated.len() - emit_start;
-            let accepted = verified.accepted.min(emitted_now.saturating_sub(1));
-
-            if accepted < k {
-                self.rollback_gdp_after_verify(cur_pos, accepted, k)?;
-            }
-            self.seq_pos = cur_pos + accepted + 1;
+            let emitted = &generated[emit_start..];
+            // The last token is the next input, even when it was an accepted stop.
+            self.rollback_gdp_after_verify(cur_pos, emitted.len() - 1, k)?;
+            self.seq_pos = cur_pos + emitted.len();
             self.cached_tokens.truncate(self.seq_pos);
 
             let verify_ms = ms_since(tv0);
             stats.verify_ms += verify_ms;
             stats.verify_rounds += 1;
             stats.total_draft_proposed += k;
-            stats.total_draft_accepted += accepted;
-            stats.total_emitted += emitted_now;
+            stats.total_draft_accepted += verified.accepted;
+            stats.total_emitted += emitted.len();
             stats.k_choice_counts[k.min(8)] += 1;
             self.mtp_ctrl.observe_spec_round(
                 &round_probs[..k],
-                accepted,
+                verified.accepted,
                 d1_ms,
                 d_self_ms,
                 d_self_steps,
@@ -1078,25 +1058,22 @@ impl NemoChonkTarget {
                 is_probe,
             );
 
-            let mut commit_toks = [0i32; MAX_VERIFY_M];
-            let commit_len = emitted_now.min(MAX_VERIFY_M);
-            commit_toks[..commit_len]
-                .copy_from_slice(&generated[emit_start..emit_start + commit_len]);
-            pending = PendingMtpSync::OnDeviceLastH {
-                pos_start: cur_pos,
-                tokens: commit_toks,
-                len: commit_len,
-            };
-
-            if !on_batch(&generated[emit_start..]) {
+            if !on_batch(emitted) {
                 stats.cancelled = true;
                 break;
             }
-            cur_tok = generated[generated.len() - 1];
-            cur_pos += accepted + 1;
-            if hit_eos {
+            if verified.hit_eos {
                 break;
             }
+            let mut tokens = [0i32; MAX_VERIFY_M];
+            tokens[..emitted.len()].copy_from_slice(emitted);
+            pending = PendingMtpSync::OnDeviceLastH {
+                pos_start: cur_pos,
+                tokens,
+                len: emitted.len(),
+            };
+            cur_tok = verified.cur_tok;
+            cur_pos = self.seq_pos;
         }
 
         stats.decode_ms = ms_since(t_dec);

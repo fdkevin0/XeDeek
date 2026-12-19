@@ -1,7 +1,7 @@
 //! Standalone lazy `VerifyWorkspace` (`0 B` VRAM when unused) for `M=2..8`
 //! speculative verification, device-side hot MoE batch grouping, and GDN/QSA/PLE rollback.
 
-use crate::policy::{ExpertResidencyTracker, SwapDecision};
+use crate::policy::{eplb::EplbRounds, SwapDecision};
 use xedeek_l0::{DeviceBuffer, Event, EventPool, GdnKernels, PinnedHostBuffer};
 
 use crate::causal_target::{capture_aux_slice, ExpertQuant};
@@ -160,8 +160,8 @@ pub struct VerifyWorkspace {
     gdn_snap_mid_layer: usize,
     promo_ev_pending: bool,
     last_verify_gdn_mode: GdnVerifyMode,
-    eplb_step_id: u64,
-    eplb_layer_cursor: usize,
+    eplb_rounds: EplbRounds,
+    planned_swaps: Vec<SwapDecision>,
 }
 
 impl Default for VerifyWorkspace {
@@ -192,8 +192,8 @@ impl VerifyWorkspace {
             gdn_snap_mid_layer: 0,
             promo_ev_pending: false,
             last_verify_gdn_mode: GdnVerifyMode::Standard,
-            eplb_step_id: 0,
-            eplb_layer_cursor: 0,
+            eplb_rounds: EplbRounds::new(),
+            planned_swaps: Vec::new(),
         }
     }
 
@@ -680,9 +680,7 @@ impl VerifyWorkspace {
             &mut self.promo_ev_pending,
             |t, row_ids, residency| {
                 if record_replay {
-                    let entry = &mut routes[layer * MAX_VERIFY_M + t];
-                    entry.k_eff = row_ids.len() as u8;
-                    entry.ids[..row_ids.len()].copy_from_slice(row_ids);
+                    routes[layer * MAX_VERIFY_M + t].capture(row_ids);
                 } else {
                     residency.record_prefill_token(layer as u32, row_ids, top_k)?;
                 }
@@ -981,20 +979,9 @@ impl VerifyWorkspace {
             }
         }
         if model.enable_eplb {
-            let step_id = self.eplb_step_id;
-            self.eplb_step_id = self.eplb_step_id.wrapping_add(1);
-            let round_swap_budget = model
-                .residency
-                .adaptive_round_swap_budget(MAX_GLOBAL_EPLB_SWAPS_PER_ROUND);
-            let swaps = select_round_robin_eplb_swaps(
-                &mut model.residency,
-                &model.layer_hot_caps,
-                num_e,
-                step_id,
-                &mut self.eplb_layer_cursor,
-                round_swap_budget,
-            )?;
-            for dec in &swaps {
+            self.eplb_rounds
+                .plan(&mut model.residency, &mut self.planned_swaps)?;
+            for dec in &self.planned_swaps {
                 execute_expert_swap(
                     model,
                     dec,
@@ -1100,104 +1087,10 @@ impl VerifyWorkspace {
     }
 }
 
-pub(crate) const MAX_GLOBAL_EPLB_SWAPS_PER_ROUND: u32 = 2;
-
-/// Selects up to `max_swaps_per_round` EPLB swaps globally across layers using a round-robin cursor
-/// and `ExpertResidencyTracker::step_swaps_scheduled` / `record_step_swap`.
-pub(crate) fn select_round_robin_eplb_swaps(
-    residency: &mut ExpertResidencyTracker,
-    layer_hot_caps: &[u32],
-    num_experts: usize,
-    step_id: u64,
-    layer_cursor: &mut usize,
-    max_swaps_per_round: u32,
-) -> Result<Vec<SwapDecision>, EngineError> {
-    let n_layers = layer_hot_caps.len();
-    let mut selected = Vec::new();
-    if n_layers == 0 || max_swaps_per_round == 0 {
-        return Ok(selected);
-    }
-    let start = *layer_cursor % n_layers;
-    let mut decisions = Vec::new();
-    for offset in 0..n_layers {
-        let scheduled = residency.step_swaps_scheduled(step_id);
-        if scheduled >= max_swaps_per_round {
-            break;
-        }
-        let l = (start + offset) % n_layers;
-        *layer_cursor = (l + 1) % n_layers;
-        let lcap = layer_hot_caps[l] as usize;
-        if lcap == 0 || lcap >= num_experts {
-            continue;
-        }
-        residency.plan_rebalance(l as u32, &mut decisions)?;
-        if decisions.is_empty() {
-            continue;
-        }
-        let budget = (max_swaps_per_round - scheduled) as usize;
-        let take = decisions.len().min(budget);
-        if take > 0 {
-            selected.extend_from_slice(&decisions[..take]);
-            residency.record_step_swap(step_id, take as u32);
-        }
-    }
-    Ok(selected)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::flash_next::decode::supports_fused_verify_mb;
-    use crate::policy::ExpertResidencyConfig;
-
-    #[test]
-    fn round_robin_eplb_enforces_global_per_round_swap_cap() {
-        let mut tracker = ExpertResidencyTracker::new(ExpertResidencyConfig {
-            num_layers: 8,
-            num_experts: 8,
-            hot_capacity: 2,
-            halve_interval: 384,
-            rebalance_interval: 6,
-            cooldown_steps: 0,
-            max_swaps_per_rebalance: 2,
-            hysteresis_ratio: 1.5,
-            min_freq_margin: 5,
-            ..Default::default()
-        })
-        .unwrap();
-        for l in 0..8 {
-            tracker
-                .init_hot_order(l, &[0, 1, 2, 3, 4, 5, 6, 7])
-                .unwrap();
-        }
-        for _ in 0..24 {
-            for l in 0..8 {
-                tracker.record_decode_round(l, &[6, 7], 1, 2).unwrap();
-            }
-        }
-        let caps = [2u32; 8];
-        let mut cursor = 0usize;
-        let mut visited_layers = Vec::new();
-        for step_id in 0..4u64 {
-            let swaps = select_round_robin_eplb_swaps(
-                &mut tracker,
-                &caps,
-                8,
-                step_id,
-                &mut cursor,
-                MAX_GLOBAL_EPLB_SWAPS_PER_ROUND,
-            )
-            .unwrap();
-            assert!(swaps.len() <= MAX_GLOBAL_EPLB_SWAPS_PER_ROUND as usize);
-            assert_eq!(swaps.len(), 2);
-            assert_eq!(tracker.step_swaps_scheduled(step_id), 2);
-            for sw in swaps {
-                visited_layers.push(sw.layer_idx);
-                tracker.commit_swap(&sw, false).unwrap();
-            }
-        }
-        assert_eq!(visited_layers, vec![0, 1, 2, 3, 4, 5, 6, 7]);
-    }
 
     #[test]
     fn aux_capture_plan_maps_each_layer_to_next_layer_hc_input_mix_and_handles_final_layer() {

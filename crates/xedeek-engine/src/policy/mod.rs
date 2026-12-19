@@ -32,6 +32,7 @@ use thiserror::Error;
 
 pub mod adaptive_k;
 pub mod dflash2;
+pub(crate) mod eplb;
 pub(crate) mod hot_order;
 pub mod makespan;
 pub mod residency;

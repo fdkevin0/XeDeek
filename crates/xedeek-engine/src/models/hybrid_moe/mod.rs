@@ -17,12 +17,13 @@ use xedeek_runtime::telemetry::ModelRuntimeInfo;
 use crate::causal_actor::ManagedCausalEngine;
 use crate::causal_target::{CausalTarget, DFlashTargetRef, PrefixRestore, SpecDecodeConfig};
 use crate::models::causal::{load_dflash2_for_target, make_dflash_target_ref};
+use crate::models::hybrid_moe_exec::MoePass;
 use crate::models::nvme_cache::{restore_paged_kv_nvme_slot, save_paged_kv_nvme_slot};
 use crate::EngineError;
 
 use forward::{
-    commit_verify_impl, decode_one_impl, forward_batch_decode_impl, prefill_chunk_slot_impl,
-    prefill_impl, verify_batch_impl,
+    commit_verify_impl, decode_one_impl, forward_batch_decode_impl, forward_topk64_impl,
+    prefill_chunk_slot_impl, prefill_impl,
 };
 use loader::{load_state, HybridMoeState};
 
@@ -151,6 +152,25 @@ impl CausalTarget for HybridMoeTarget {
         ))
     }
 
+    fn prefill_aux_topk64(
+        &mut self,
+        tokens: &[i32],
+        pos_start: usize,
+        aux_layer_ids: &[u32],
+        out_topk_vals: &mut [f32],
+        out_topk_ids: &mut [i32],
+    ) -> Result<u64, EngineError> {
+        forward_topk64_impl(
+            &mut self.state,
+            tokens,
+            pos_start,
+            MoePass::Prefill,
+            Some(aux_layer_ids),
+            out_topk_vals,
+            out_topk_ids,
+        )
+    }
+
     fn verify_batch_topk64(
         &mut self,
         tokens: &[i32],
@@ -160,22 +180,12 @@ impl CausalTarget for HybridMoeTarget {
         out_topk_vals: &mut [f32],
         out_topk_ids: &mut [i32],
     ) -> Result<u64, EngineError> {
-        if self.state.last_verify_m > 0 {
-            let prev_m = self.state.last_verify_m;
-            let layers = &self.state.layers;
-            self.state.moe_exec.commit_verify_routes(
-                prev_m,
-                &mut self.state.weight_arena,
-                &mut self.state.runtime,
-                |l| layers[l].hot,
-            )?;
-        }
-        verify_batch_impl(
+        forward_topk64_impl(
             &mut self.state,
             tokens,
             pos_start,
-            aux_layer_ids,
-            capture_aux,
+            MoePass::Verify,
+            capture_aux.then_some(aux_layer_ids),
             out_topk_vals,
             out_topk_ids,
         )

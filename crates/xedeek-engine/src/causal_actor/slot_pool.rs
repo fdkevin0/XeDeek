@@ -17,10 +17,11 @@ use xedeek_runtime::api::{
 use xedeek_runtime::sampler::TokenSampler;
 
 use crate::causal_target::{
-    fill_custom_spec, send_stream_event, CustomSpecOutput, PrefixRestore, SpeculativeStats,
-    MAX_VERIFY_M,
+    fill_custom_spec, requires_full_logits, send_stream_event, CustomSpecOutput, PrefixRestore,
+    SpeculativeStats, MAX_VERIFY_M,
 };
 use crate::lm_head::LM_VERIFY_TOPK;
+use crate::spec_driver::SpecContinuation;
 use crate::EngineError;
 
 /// Maximum prompt tokens prefilled per chunk when interleaving prefill with active decode slots.
@@ -32,20 +33,6 @@ pub(crate) struct DecodeBatchItem {
     pub(crate) slot_id: usize,
     pub(crate) tok_id: i32,
     pub(crate) pos: usize,
-}
-
-/// Live `B == 1` speculative state handed off into [`SlotPool`] when `B` grows from `1` to `>= 2`.
-pub(crate) struct SpecContinuation {
-    pub(crate) cur_tok: i32,
-    pub(crate) cur_pos: usize,
-    pub(crate) generated: Vec<i32>,
-    pub(crate) recent: Vec<i32>,
-    pub(crate) t_dec: Instant,
-    pub(crate) stats: SpeculativeStats,
-    pub(crate) cache_tier: i32,
-    pub(crate) cached_tokens: usize,
-    pub(crate) restore_ms: f64,
-    pub(crate) prefill_ms: f64,
 }
 
 /// Extracted lone Slot-0 decoding state ready to resume `B == 1` speculative decoding.
@@ -74,6 +61,12 @@ pub(crate) struct PendingRequest<G> {
     pub(crate) cancel: CancellationToken,
     pub(crate) reply: oneshot::Sender<Result<GenMetrics, InferenceError>>,
     pub(crate) guard: G,
+}
+
+impl<G> PendingRequest<G> {
+    pub(crate) fn requires_exclusive_slot(&self) -> bool {
+        !self.req.multimodal_inputs.is_empty() || requires_full_logits(&self.req.sampling)
+    }
 }
 
 /// Drops `guard` strictly before sending `res` so post-`generate` `enter_idle` never sees a stale count.
@@ -299,14 +292,12 @@ impl<G> SlotPool<G> {
             .len()
             .saturating_sub(cont.cached_tokens);
         backend.adopt_slot_metrics(slot_id, prompt_new);
-        let greedy = pending.req.sampling.is_pure_greedy();
-        let sampler = (!greedy).then(|| TokenSampler::new(pending.req.sampling.clone()));
         let metrics = GenMetrics {
             generated: cont.generated,
             cache_tier: cont.cache_tier,
             cached_tokens: cont.cached_tokens as i32,
             prefix_restore_ms: cont.restore_ms,
-            prefill_ms: cont.prefill_ms,
+            prefill_ms: cont.stats.prefill_ms,
             ..Default::default()
         };
         self.slots[slot_id] = Some(ActiveSlot {
@@ -323,7 +314,7 @@ impl<G> SlotPool<G> {
                 t_dec: cont.t_dec,
                 decode_steps: 0,
             },
-            sampler,
+            sampler: cont.sampler,
             recent: cont.recent,
             metrics,
             spec_stats: Some(cont.stats),
@@ -359,14 +350,12 @@ impl<G> SlotPool<G> {
         };
         backend.restore_slot0_metrics();
         let mut stats = slot.spec_stats.take().unwrap_or_else(|| SpeculativeStats {
+            prefill_ms: slot.metrics.prefill_ms,
             verify_rounds: decode_steps,
             total_emitted: slot.metrics.generated.len().saturating_sub(1),
             k_choice_counts: slot.metrics.k_hist,
             ..Default::default()
         });
-        if stats.prefill_ms <= 0.0 {
-            stats.prefill_ms = slot.metrics.prefill_ms;
-        }
         stats.decode_ms += t_dec.elapsed().as_secs_f64() * 1000.0;
         Some(LoneSlot0SpecResume {
             req: slot.req,
@@ -424,10 +413,6 @@ impl<G> SlotPool<G> {
             let Some(front) = pending.front() else {
                 break;
             };
-            // Multimodal requests wait for active text slots to drain and run exclusively on Slot 0.
-            if !front.req.multimodal_inputs.is_empty() {
-                break;
-            }
             let prompt_len = front.req.prompt_ids.len();
             let max_gen = front.req.max_tokens.min(max_ctx.saturating_sub(prompt_len));
             if max_gen == 0 || front.cancel.is_cancelled() || front.tx.is_closed() {
@@ -442,7 +427,7 @@ impl<G> SlotPool<G> {
                 );
                 continue;
             }
-            if !backend.can_fit_slot(slot_id, prompt_len) {
+            if front.requires_exclusive_slot() || !backend.can_fit_slot(slot_id, prompt_len) {
                 break;
             }
             let item = pending.pop_front().expect("front exists");
@@ -970,11 +955,14 @@ mod tests {
                 generated: vec![50],
                 recent: vec![1, 2, 50],
                 t_dec: Instant::now(),
-                stats: SpeculativeStats::default(),
+                sampler: None,
+                stats: SpeculativeStats {
+                    prefill_ms: 1.0,
+                    ..Default::default()
+                },
                 cache_tier: 0,
                 cached_tokens: 0,
                 restore_ms: 0.0,
-                prefill_ms: 1.0,
             },
         );
         let (req1, _rx1, _c1, mut rep1) = make_pending_req(vec![7, 8], 1);
@@ -993,6 +981,65 @@ mod tests {
         assert_eq!(resume.cur_tok, 51);
         assert_eq!(resume.cur_pos, 4);
         assert_eq!(resume.generated, vec![50, 51]);
+        assert_eq!(resume.stats.prefill_ms.to_bits(), 1.0f64.to_bits());
+    }
+
+    fn first_token_continuation(cur_tok: i32, sampler: Option<TokenSampler>) -> SpecContinuation {
+        SpecContinuation {
+            cur_tok,
+            cur_pos: 2,
+            generated: vec![cur_tok],
+            recent: vec![3, 4, cur_tok],
+            sampler,
+            t_dec: Instant::now(),
+            stats: SpeculativeStats {
+                prefill_ms: 2.5,
+                ..Default::default()
+            },
+            cache_tier: 0,
+            cached_tokens: 0,
+            restore_ms: 0.0,
+        }
+    }
+
+    #[test]
+    fn slot_handoff_keeps_the_next_seeded_draw_after_prefill() {
+        let mut backend = FakeBatchBackend::new(16, 8, 2);
+        let mut pool = SlotPool::new(2);
+        let (mut req, _rx, _, _rep) = make_pending_req(vec![3, 4], 5);
+        req.req.sampling.temperature = 1.0;
+        req.req.sampling.seed = 42;
+        let mut sampler = TokenSampler::new(req.req.sampling.clone());
+        let first = sampler.sample(&mut [0.0; 16], &[]);
+        pool.adopt_spec_continuation(
+            &mut backend,
+            0,
+            req,
+            5,
+            first_token_continuation(first, Some(sampler)),
+        );
+        let resume = pool.take_lone_slot0_for_spec(&mut backend).unwrap();
+        let next = resume
+            .sampler
+            .unwrap()
+            .sample(&mut [0.0; 16], &resume.recent);
+        assert_eq!((first, next), (8, 6));
+    }
+
+    #[test]
+    fn secondary_stop_after_handoff_finishes_with_prefill_metrics() {
+        let mut backend = FakeBatchBackend::new(16, 8, 2);
+        let mut pool = SlotPool::new(2);
+        let (mut req, _rx, _, mut rep) = make_pending_req(vec![3, 4], 5);
+        req.req.stop_token_ids = vec![51];
+        pool.adopt_spec_continuation(&mut backend, 0, req, 5, first_token_continuation(50, None));
+        pool.step_once(&mut backend);
+        let metrics = rep.try_recv().unwrap().unwrap();
+        assert_eq!(metrics.generated, vec![50, 51]);
+        assert_eq!(metrics.prefill_ms.to_bits(), 2.5f64.to_bits());
+        assert_eq!(metrics.verify_rounds, 1);
+        assert!(!metrics.cancelled);
+        assert_eq!(pool.active_count(), 0);
     }
 
     #[test]
@@ -1037,6 +1084,19 @@ mod tests {
                 vec![(0, 102, 514), (1, 101, 512)],
             ]
         );
+    }
+
+    #[test]
+    fn grammar_waits_even_when_a_slot_is_free() {
+        let mut backend = FakeBatchBackend::new(16, 8, 2);
+        let mut pool = SlotPool::new(2);
+        let (text, _rx0, _, _rep0) = make_pending_req(vec![1], 3);
+        let (mut grammar, _rx1, _, _rep1) = make_pending_req(vec![2], 4);
+        grammar.req.sampling.response_format = xedeek_runtime::api::ResponseFormatMode::JsonObject;
+        let mut pending = VecDeque::from([text, grammar]);
+        pool.admit_from_pending(&mut backend, &mut pending);
+        assert_eq!(pool.active_count(), 1);
+        assert_eq!(pending.front().unwrap().req.prompt_ids, [2]);
     }
 
     #[test]

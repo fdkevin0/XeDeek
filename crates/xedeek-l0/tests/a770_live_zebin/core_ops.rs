@@ -2,7 +2,7 @@ use half::f16;
 use xedeek_l0::{
     DeviceArena, GroupCount, GroupSize, KernelCatalog, KernelUnit, L0Context, L0Runtime,
     LaunchArgs, MiscKernels, Module, PinnedHostPool, Q8GateUpSiluArgs, Q8LinearArgs, W4a16Kernels,
-    W4a16LinearSplitArgs, ZebinPack,
+    W4a16LinearSplitArgs,
 };
 
 use crate::harness::{
@@ -14,20 +14,24 @@ use crate::refs::rmsnorm_f16_to_f32;
 
 #[test]
 #[ignore = "requires kernels/xedeek_acm_g10.zebin_pack or compiled .o artifacts"]
-fn extracts_all_12_kernel_objects_and_ze_info() {
-    let pack = ZebinPack::from_file(kernels_dir()).expect("load ZebinPack");
+fn extracts_all_kernel_units_and_ze_info() {
+    let pack = crate::common::read_pack(&kernels_dir());
     eprintln!(
         "Loaded {} EM_INTELGT .zebin blobs ({} kernels) across {} units",
         pack.total_blob_count(),
         pack.total_kernel_count(),
         pack.unit_count(),
     );
-    assert_eq!(pack.unit_count(), KernelUnit::ALL.len());
-    assert!(pack.total_kernel_count() >= 500);
+    let nonempty: Vec<_> = pack
+        .iter_bundles()
+        .filter(|(_, bundle)| bundle.kernel_count() > 0)
+        .map(|(unit, _)| unit)
+        .collect();
+    assert_eq!(nonempty, KernelUnit::ALL);
 }
 
 #[test]
-#[ignore = "requires live Intel Arc GPU and compiled esimd_norms_rope.cpp.o"]
+#[ignore = "requires live Intel Arc GPU and NormsRope kernels"]
 fn live_a770_esimd_residual_add_f16_zero_sycl() {
     let mut g = GpuTestCtx::new();
     assert_eq!(g.ctx.device_info().vendor_id, 0x8086, "expected Intel GPU");
@@ -136,24 +140,18 @@ fn live_a770_esimd_rmsnorm_2d_slm_zero_sycl() {
 }
 
 #[test]
-#[ignore = "requires live Intel Arc A770 and compiled kernel objects"]
-fn live_a770_catalog_loads_all_9_bundles() {
+#[ignore = "requires live Intel Arc A770 and a complete pack or compiled object directory"]
+fn live_a770_catalog_loads_all_available_units() {
     let ctx = L0Context::new().expect("L0Context::new");
     let catalog = KernelCatalog::load_from_dir(&ctx, kernels_dir()).expect("KernelCatalog");
-    for unit in [
-        KernelUnit::HcQsaPle,
-        KernelUnit::GatedDeltanet,
-        KernelUnit::GqaRope,
-        KernelUnit::W4a16Gemv,
-        KernelUnit::MoeW3a16,
-        KernelUnit::MoeW4a16,
-        KernelUnit::NormsRope,
-        KernelUnit::EmbedSample,
-        KernelUnit::Dflash2,
-    ] {
-        assert!(catalog.has_unit(unit), "missing unit {unit:?}");
-    }
-    assert!(catalog.total_kernel_count() >= 400);
+    let missing: Vec<_> = KernelUnit::ALL
+        .into_iter()
+        .filter(|&unit| !catalog.has_unit(unit))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "units missing from catalog: {missing:?}"
+    );
 }
 
 #[test]

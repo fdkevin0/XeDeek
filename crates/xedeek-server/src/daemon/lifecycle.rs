@@ -23,6 +23,11 @@ use crate::engine_trait::{InferenceEngine, InferenceError};
 use crate::session::{ActivityTracker, DaemonServices, ModelSession, SessionConfig};
 use crate::{read_unpoison, write_unpoison};
 
+const RUNNER_CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
+// Releasing a large model's host and GPU allocations can outlast the shutdown RPC.
+// Two bounded attempts still fit within the service's 30-second stop window.
+const RUNNER_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Closure returning freshly loaded `(DaemonConfig, ModelRegistry)` on `reload-config`.
 pub type ConfigLoader =
     Arc<dyn Fn() -> Result<(DaemonConfig, ModelRegistry), CoreError> + Send + Sync>;
@@ -52,6 +57,9 @@ pub enum LifecycleError {
         /// Underlying error description.
         reason: String,
     },
+    /// The previous runner's process exit has not been confirmed by its supervisor.
+    #[error("could not confirm exit of runner '{0}'")]
+    ExitUnconfirmed(String),
     /// Configuration reload failed.
     #[error("failed to reload configuration: {0}")]
     ConfigReload(#[from] CoreError),
@@ -214,7 +222,8 @@ pub struct SpawnedRunner {
     pub session_cfg: SessionConfig,
     /// Measured model load duration in milliseconds.
     pub load_ms: f64,
-    /// Oneshot channel resolving if the runner exits unexpectedly.
+    /// Sent only after the runner exits, including requested shutdown and forced termination.
+    /// Dropping the sender without a value indicates loss of supervision.
     pub exit_rx: oneshot::Receiver<RunnerExit>,
     /// Control hooks for idle residency and shutdown.
     pub control: Arc<dyn RunnerControl>,
@@ -342,10 +351,20 @@ struct LiveRunner {
     session: Arc<ModelSession>,
     control: Arc<dyn RunnerControl>,
     exit_rx: oneshot::Receiver<RunnerExit>,
-    gpu_idle: bool,
     idle_entered_at: Option<TokioInstant>,
     keep_alive_override: Option<u64>,
     effective_keep_alive_secs: u64,
+}
+
+#[derive(Default)]
+enum RunnerSlot {
+    #[default]
+    Empty,
+    Live(Box<LiveRunner>),
+    Unconfirmed {
+        model_id: String,
+        exit_rx: oneshot::Receiver<RunnerExit>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,8 +393,7 @@ pub(crate) struct LifecycleActor {
     config_loader: ConfigLoader,
     cmd_rx: mpsc::Receiver<LifecycleCommand>,
     generation: u64,
-    snapshot: DaemonLifecycleSnapshot,
-    live: Option<LiveRunner>,
+    runner: RunnerSlot,
 }
 
 fn phase_snapshot(
@@ -403,56 +421,27 @@ impl LifecycleActor {
         config_loader: ConfigLoader,
     ) -> (Self, LifecycleHandle) {
         let (tx, cmd_rx) = mpsc::channel(32);
-        let initial = DaemonLifecycleSnapshot::default();
-        shared.metrics.set_daemon_lifecycle(initial.clone());
+        shared
+            .metrics
+            .set_daemon_lifecycle(DaemonLifecycleSnapshot::default());
         let actor = Self {
             shared,
             backend,
             config_loader,
             cmd_rx,
             generation: 0,
-            snapshot: initial,
-            live: None,
+            runner: RunnerSlot::Empty,
         };
         (actor, LifecycleHandle { tx })
     }
 
-    fn sync_metrics(&mut self, snapshot: DaemonLifecycleSnapshot) {
-        self.snapshot = snapshot.clone();
-        self.shared.metrics.set_daemon_lifecycle(snapshot);
-    }
-
-    fn compute_live_snapshot(&self) -> DaemonLifecycleSnapshot {
-        let mut snap = self.snapshot.clone();
-        if let Some(ref live) = self.live {
-            let keep_alive_secs = read_unpoison(&self.shared.daemon_cfg)
-                .effective_keep_alive_secs(live.keep_alive_override);
-            if keep_alive_secs > 0 {
-                if let Some(entered_at) = live.idle_entered_at {
-                    let deadline = entered_at + Duration::from_secs(keep_alive_secs);
-                    snap.keep_alive_remaining_s = Some(
-                        deadline
-                            .saturating_duration_since(TokioInstant::now())
-                            .as_secs(),
-                    );
-                }
-            }
-        }
-        snap
-    }
-
     fn next_idle_deadline(&self) -> (IdleAction, Option<TokioInstant>) {
-        let Some(ref live) = self.live else {
+        let RunnerSlot::Live(ref live) = self.runner else {
             return (IdleAction::None, None);
         };
-        let (idle_timeout_secs, keep_alive_secs) = {
-            let cfg = read_unpoison(&self.shared.daemon_cfg);
-            (
-                cfg.idle_timeout_secs,
-                cfg.effective_keep_alive_secs(live.keep_alive_override),
-            )
-        };
-        if !live.gpu_idle && idle_timeout_secs > 0 {
+        let idle_timeout_secs = read_unpoison(&self.shared.daemon_cfg).idle_timeout_secs;
+        let keep_alive_secs = live.effective_keep_alive_secs;
+        if live.idle_entered_at.is_none() && idle_timeout_secs > 0 {
             let deadline =
                 self.shared.activity.last_activity() + Duration::from_secs(idle_timeout_secs);
             return (IdleAction::EnterIdle, Some(deadline));
@@ -472,7 +461,7 @@ impl LifecycleActor {
     pub(crate) async fn run(mut self) {
         loop {
             let (idle_action, idle_deadline) = self.next_idle_deadline();
-            let has_live = self.live.is_some();
+            let has_live = matches!(self.runner, RunnerSlot::Live(_));
 
             tokio::select! {
                 biased;
@@ -489,9 +478,9 @@ impl LifecycleActor {
                     self.handle_command(cmd).await;
                 }
                 exit_res = async {
-                    match self.live.as_mut() {
-                        Some(live) => (&mut live.exit_rx).await,
-                        None => future::pending().await,
+                    match &mut self.runner {
+                        RunnerSlot::Live(live) => (&mut live.exit_rx).await,
+                        _ => future::pending().await,
                     }
                 }, if has_live => self.handle_unexpected_exit(exit_res),
                 () = self.shared.activity.notified(), if has_live => self.handle_activity_wakeup(),
@@ -521,7 +510,7 @@ impl LifecycleActor {
                 let _ = reply.send(self.handle_reload_config());
             }
             LifecycleCommand::Snapshot { reply } => {
-                let _ = reply.send(self.compute_live_snapshot());
+                let _ = reply.send(self.shared.metrics.daemon_lifecycle());
             }
         }
     }
@@ -568,23 +557,22 @@ impl LifecycleActor {
     }
 
     fn handle_activity_wakeup(&mut self) {
-        let Some(ref mut live) = self.live else {
+        let RunnerSlot::Live(ref mut live) = self.runner else {
             return;
         };
-        if live.gpu_idle || live.idle_entered_at.is_some() {
-            live.gpu_idle = false;
-            live.idle_entered_at = None;
+        if live.idle_entered_at.take().is_some() {
             let snap = Self::ready_snapshot(live.model_id.clone(), live.runner_pid, false, None);
-            self.sync_metrics(snap);
+            self.shared.metrics.set_daemon_lifecycle(snap);
         }
     }
 
     async fn handle_idle_timeout(&mut self, action: IdleAction) {
-        let is_idle_now = self.live.as_ref().is_some_and(|live| {
-            self.shared.metrics.active_requests() == 0
-                && self.shared.metrics.queued_requests() == 0
-                && live.session.available_slots() == live.session.max_batch_size()
-        });
+        let RunnerSlot::Live(live) = &mut self.runner else {
+            return;
+        };
+        let is_idle_now = self.shared.metrics.active_requests() == 0
+            && self.shared.metrics.queued_requests() == 0
+            && live.session.available_slots() == live.session.max_batch_size();
         if !is_idle_now {
             self.shared.activity.mark_activity();
             return;
@@ -593,42 +581,28 @@ impl LifecycleActor {
         match action {
             IdleAction::None => {}
             IdleAction::EnterIdle => {
-                let Some(ref live) = self.live else {
-                    return;
-                };
-                let (control, model_id, runner_pid, session) = (
-                    Arc::clone(&live.control),
-                    live.model_id.clone(),
-                    live.runner_pid,
-                    Arc::clone(&live.session),
-                );
-                // Hold all batch slots while entering GPU idle residency so no request
-                // starts concurrently with `enter_idle()`.
-                let Some(permit) = session.try_acquire_all_slots() else {
+                // Hold every slot while entering idle residency to exclude concurrent requests.
+                let Some(permit) = live.session.try_acquire_all_slots() else {
                     self.shared.activity.mark_activity();
                     return;
                 };
-                if let Err(err) = control.enter_idle().await {
-                    tracing::warn!(model = %model_id, error = %err, "runner enter_idle failed");
-                }
+                let result =
+                    tokio::time::timeout(RUNNER_CONTROL_TIMEOUT, live.control.enter_idle()).await;
                 drop(permit);
-
-                let keep_alive_secs = {
-                    let cfg = read_unpoison(&self.shared.daemon_cfg);
-                    if let Some(ref mut live) = self.live {
-                        live.gpu_idle = true;
-                        live.idle_entered_at = Some(TokioInstant::now());
-                        cfg.effective_keep_alive_secs(live.keep_alive_override)
-                    } else {
-                        cfg.effective_keep_alive_secs(None)
-                    }
-                };
-                self.sync_metrics(Self::ready_snapshot(
-                    model_id,
-                    runner_pid,
+                if !matches!(result, Ok(Ok(()))) {
+                    tracing::warn!(model = %live.model_id, ?result, "runner enter_idle failed");
+                    self.shared.activity.mark_activity();
+                    return;
+                }
+                live.idle_entered_at = Some(TokioInstant::now());
+                let keep_alive_secs = live.effective_keep_alive_secs;
+                let snap = Self::ready_snapshot(
+                    live.model_id.clone(),
+                    live.runner_pid,
                     true,
                     (keep_alive_secs > 0).then_some(keep_alive_secs),
-                ));
+                );
+                self.shared.metrics.set_daemon_lifecycle(snap);
             }
             IdleAction::AutoUnload => {
                 tracing::info!("Tier-2 keep_alive_secs expired; auto-unloading active model");
@@ -638,7 +612,7 @@ impl LifecycleActor {
     }
 
     fn handle_unexpected_exit(&mut self, exit_res: Result<RunnerExit, oneshot::error::RecvError>) {
-        let Some(live) = self.live.take() else {
+        let RunnerSlot::Live(live) = std::mem::take(&mut self.runner) else {
             return;
         };
         let reason = match exit_res {
@@ -656,31 +630,73 @@ impl LifecycleActor {
                 "runner for '{}' exited unexpectedly: {message}",
                 live.model_id
             ),
-            Err(_) => format!(
-                "runner for '{}' exited unexpectedly (exit channel dropped)",
-                live.model_id
-            ),
+            Err(_) => {
+                self.runner = RunnerSlot::Unconfirmed {
+                    model_id: live.model_id.clone(),
+                    exit_rx: live.exit_rx,
+                };
+                LifecycleError::ExitUnconfirmed(live.model_id.clone()).to_string()
+            }
         };
         tracing::error!(model = %live.model_id, reason = %reason, "unexpected runner exit");
         live.session.cancel();
         *write_unpoison(&self.shared.active_session) = None;
         self.shared.metrics.on_session_stopped();
-        self.sync_metrics(Self::failed_snapshot(live.model_id, reason));
+        self.shared
+            .metrics
+            .set_daemon_lifecycle(Self::failed_snapshot(live.model_id, reason));
     }
 
     async fn shutdown_active_runner(&mut self) {
-        if let Some(live) = self.live.take() {
+        if let RunnerSlot::Live(live) = std::mem::take(&mut self.runner) {
             live.session.cancel();
-            *write_unpoison(&self.shared.active_session) = None;
-            let _ = live.control.shutdown(false).await;
-            if tokio::time::timeout(Duration::from_secs(3), live.exit_rx)
-                .await
-                .is_err()
-            {
-                let _ = live.control.shutdown(true).await;
+            if self.stop_runner(live, false).await.is_ok() {
+                self.shared
+                    .metrics
+                    .set_daemon_lifecycle(DaemonLifecycleSnapshot::default());
             }
-            self.shared.metrics.on_session_stopped();
-            self.sync_metrics(DaemonLifecycleSnapshot::default());
+        }
+    }
+
+    async fn stop_runner(
+        &mut self,
+        mut live: Box<LiveRunner>,
+        mut force: bool,
+    ) -> Result<(), LifecycleError> {
+        *write_unpoison(&self.shared.active_session) = None;
+        self.shared.metrics.on_session_stopped();
+        loop {
+            let result = async {
+                let signal = live.control.shutdown(force);
+                if let Err(err) = tokio::time::timeout(RUNNER_CONTROL_TIMEOUT, signal).await? {
+                    tracing::warn!(model = %live.model_id, error = %err, "runner shutdown returned error");
+                }
+                // Only the supervisor can confirm that the old process has exited.
+                tokio::time::timeout(RUNNER_EXIT_TIMEOUT, &mut live.exit_rx).await
+            }
+            .await;
+            match result {
+                Ok(Ok(_)) => return Ok(()),
+                Err(_) if !force => {
+                    tracing::warn!(model = %live.model_id, "runner shutdown timed out, forcing exit");
+                    force = true;
+                }
+                _ => {
+                    let err = LifecycleError::ExitUnconfirmed(live.model_id.clone());
+                    tracing::error!(error = %err, "blocking model loads until runner exit is confirmed");
+                    self.shared
+                        .metrics
+                        .set_daemon_lifecycle(Self::failed_snapshot(
+                            live.model_id.clone(),
+                            err.to_string(),
+                        ));
+                    self.runner = RunnerSlot::Unconfirmed {
+                        model_id: live.model_id,
+                        exit_rx: live.exit_rx,
+                    };
+                    return Err(err);
+                }
+            }
         }
     }
 
@@ -690,14 +706,20 @@ impl LifecycleActor {
         drain_timeout_override: Option<u64>,
         target_model: Option<String>,
         progress_tx: Option<&mpsc::Sender<LifecycleProgressEvent>>,
-    ) {
-        let Some(live) = self.live.take() else {
-            return;
+    ) -> Result<(), LifecycleError> {
+        if let RunnerSlot::Unconfirmed { model_id, exit_rx } = &mut self.runner {
+            // A delayed wait() result permits a later retry. A closed channel never does.
+            exit_rx
+                .try_recv()
+                .map_err(|_| LifecycleError::ExitUnconfirmed(model_id.clone()))?;
+        }
+        let RunnerSlot::Live(live) = std::mem::take(&mut self.runner) else {
+            return Ok(());
         };
         let drain_secs = drain_timeout_override
             .unwrap_or_else(|| read_unpoison(&self.shared.daemon_cfg).drain_timeout_secs);
 
-        self.sync_metrics(phase_snapshot(
+        self.shared.metrics.set_daemon_lifecycle(phase_snapshot(
             DaemonStateKind::Draining,
             Some(live.model_id.clone()),
             target_model.clone(),
@@ -721,7 +743,7 @@ impl LifecycleActor {
 
         let effective_force = live.session.drain_active_slots(force, drain_secs).await;
 
-        self.sync_metrics(phase_snapshot(
+        self.shared.metrics.set_daemon_lifecycle(phase_snapshot(
             DaemonStateKind::Unloading,
             Some(live.model_id.clone()),
             target_model,
@@ -738,12 +760,7 @@ impl LifecycleActor {
                 .await;
         }
 
-        // Drop active session reference so AssistantTokenCache & RecentPromptTracker are purged.
-        *write_unpoison(&self.shared.active_session) = None;
-        if let Err(err) = live.control.shutdown(effective_force).await {
-            tracing::warn!(model = %live.model_id, error = %err, "runner shutdown returned error");
-        }
-        self.shared.metrics.on_session_stopped();
+        self.stop_runner(live, effective_force).await
     }
 
     async fn handle_unload(
@@ -751,15 +768,10 @@ impl LifecycleActor {
         req: UnloadRequest,
         progress_tx: Option<&mpsc::Sender<LifecycleProgressEvent>>,
     ) -> Result<DaemonLifecycleSnapshot, LifecycleError> {
-        if self.live.is_some() {
-            self.drain_and_unload_live(req.force, req.drain_timeout_secs, None, progress_tx)
-                .await;
-        } else {
-            *write_unpoison(&self.shared.active_session) = None;
-            self.shared.metrics.on_session_stopped();
-        }
+        self.drain_and_unload_live(req.force, req.drain_timeout_secs, None, progress_tx)
+            .await?;
         let snap = DaemonLifecycleSnapshot::default();
-        self.sync_metrics(snap.clone());
+        self.shared.metrics.set_daemon_lifecycle(snap.clone());
         Ok(snap)
     }
 
@@ -836,7 +848,7 @@ impl LifecycleActor {
         canonical_spec.max_batch_size = Some(desired_batch);
 
         if !req.force {
-            if let Some(ref live) = self.live {
+            if let RunnerSlot::Live(ref live) = self.runner {
                 if live.model_id == req.model_id
                     && live.resolved_spec == canonical_spec
                     && live.session.runtime_info.dflash2_enabled == desired_spec
@@ -851,24 +863,26 @@ impl LifecycleActor {
                             live.runner_pid,
                         ))
                         .await;
-                    return Ok(self.compute_live_snapshot());
+                    return Ok(self.shared.metrics.daemon_lifecycle());
                 }
             }
         }
 
-        if self.live.is_some() {
-            self.drain_and_unload_live(
+        if let Err(err) = self
+            .drain_and_unload_live(
                 req.force,
                 req.drain_timeout_secs,
                 Some(req.model_id.clone()),
                 Some(progress_tx),
             )
-            .await;
+            .await
+        {
+            return Self::fail_load(progress_tx, req.model_id, err.to_string()).await;
         }
 
         self.generation += 1;
         let generation = self.generation;
-        self.sync_metrics(phase_snapshot(
+        self.shared.metrics.set_daemon_lifecycle(phase_snapshot(
             DaemonStateKind::Loading,
             None,
             Some(req.model_id.clone()),
@@ -943,22 +957,21 @@ impl LifecycleActor {
                     .set_kv_cache_capacity_tokens(kv_cap_tokens);
                 self.shared.activity.mark_activity();
 
-                self.live = Some(LiveRunner {
+                self.runner = RunnerSlot::Live(Box::new(LiveRunner {
                     model_id: req.model_id.clone(),
                     resolved_spec: canonical_spec,
                     runner_pid: spawned.runner_pid,
                     session,
                     control: spawned.control,
                     exit_rx: spawned.exit_rx,
-                    gpu_idle: false,
                     idle_entered_at: None,
                     keep_alive_override: req.keep_alive_secs,
                     effective_keep_alive_secs: desired_keep_alive,
-                });
+                }));
 
                 let snap =
                     Self::ready_snapshot(req.model_id.clone(), spawned.runner_pid, false, None);
-                self.sync_metrics(snap.clone());
+                self.shared.metrics.set_daemon_lifecycle(snap.clone());
                 let _ = progress_tx
                     .send(LifecycleProgressEvent::ready(
                         req.model_id,
@@ -972,7 +985,12 @@ impl LifecycleActor {
                 let reason = err.to_string();
                 *write_unpoison(&self.shared.active_session) = None;
                 self.shared.metrics.on_session_stopped();
-                self.sync_metrics(Self::failed_snapshot(req.model_id.clone(), reason.clone()));
+                self.shared
+                    .metrics
+                    .set_daemon_lifecycle(Self::failed_snapshot(
+                        req.model_id.clone(),
+                        reason.clone(),
+                    ));
                 Self::fail_load(progress_tx, req.model_id, reason).await
             }
         }
@@ -986,6 +1004,16 @@ impl LifecycleActor {
         let models_count = new_registry.len();
         *write_unpoison(&self.shared.daemon_cfg) = new_cfg.clone();
         *write_unpoison(&self.shared.models_registry) = new_registry;
+        if let RunnerSlot::Live(live) = &mut self.runner {
+            let ttl = new_cfg.effective_keep_alive_secs(live.keep_alive_override);
+            live.effective_keep_alive_secs = ttl;
+            if let Some(since) = live.idle_entered_at {
+                let mut snap = self.shared.metrics.daemon_lifecycle();
+                snap.keep_alive_remaining_s =
+                    (ttl > 0).then(|| ttl.saturating_sub(since.elapsed().as_secs()));
+                self.shared.metrics.set_daemon_lifecycle(snap);
+            }
+        }
         Ok(ReloadConfigResult {
             models_count,
             daemon: new_cfg,

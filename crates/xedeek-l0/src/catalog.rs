@@ -177,6 +177,7 @@ impl KernelCatalog {
     }
 
     /// Load all units from `dir`, preferring an arch-matching `.zebin_pack` over `.o` objects.
+    /// Object directories may omit units outside [`KernelUnit::REQUIRED`].
     pub fn load_from_dir<C: AsL0Context + ?Sized>(
         runtime: &C,
         dir: impl AsRef<Path>,
@@ -253,40 +254,14 @@ impl KernelCatalog {
         dir: &Path,
         initial_units: &[KernelUnit],
     ) -> L0Result<Self> {
-        let eager_all = initial_units.len() == KernelUnit::ALL.len();
-        let catalog = Self::empty(
-            ctx.clone(),
-            if eager_all {
-                None
-            } else {
-                Some(LazyCatalogSource::ObjectDir(dir.to_path_buf()))
-            },
-        );
-        if eager_all {
-            for unit in KernelUnit::REQUIRED {
-                let path = dir.join(unit.file_name());
+        let source = (initial_units != KernelUnit::ALL)
+            .then(|| LazyCatalogSource::ObjectDir(dir.to_path_buf()));
+        let catalog = Self::empty(ctx.clone(), source);
+        for &unit in initial_units {
+            let path = dir.join(unit.file_name());
+            if KernelUnit::REQUIRED.contains(&unit) || path.try_exists()? {
                 let bundle = ZebinBundle::from_object_file(&path)?;
                 catalog.install_unit_from_bundle(unit, &bundle)?;
-            }
-            for unit in [
-                KernelUnit::Dflash2,
-                KernelUnit::FlashAttn,
-                KernelUnit::SwaAttn,
-                KernelUnit::LoopOps,
-            ] {
-                let path = dir.join(unit.file_name());
-                if path.exists() {
-                    let bundle = ZebinBundle::from_object_file(&path)?;
-                    catalog.install_unit_from_bundle(unit, &bundle)?;
-                }
-            }
-        } else {
-            for &unit in initial_units {
-                let path = dir.join(unit.file_name());
-                if path.exists() || KernelUnit::REQUIRED.contains(&unit) {
-                    let bundle = ZebinBundle::from_object_file(&path)?;
-                    catalog.install_unit_from_bundle(unit, &bundle)?;
-                }
             }
         }
         catalog.populate_hot_kernels(None);

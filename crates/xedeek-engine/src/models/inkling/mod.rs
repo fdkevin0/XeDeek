@@ -9,13 +9,12 @@ use std::time::Instant;
 
 use crate::policy::PromptLookupIndex;
 use xedeek_core::ModelConfig;
-use xedeek_runtime::api::GenerateRequest;
+use xedeek_runtime::api::{GenerateRequest, StopTokens};
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::causal_target::{CausalTarget, CustomSpecOutput, SpeculativeStats, MAX_VERIFY_M};
 use crate::spec_driver::{
-    count_greedy_accepted, emit_greedy_verified, is_eos_tok, ms_since, record_draft_round_stats,
-    SpecIndexes,
+    count_greedy_accepted, emit_greedy_verified, ms_since, record_draft_round_stats, SpecIndexes,
 };
 use crate::EngineError;
 
@@ -56,13 +55,13 @@ impl InklingRunner {
     }
 
     /// Lossless greedy speculative decoding using built-in 3L DSpark MTP + `PromptLookupIndex`.
-    pub fn generate_spec_dspark(
+    pub fn generate_spec_dspark<'a>(
         &mut self,
         prompt_ids: &[i32],
         max_new_tokens: usize,
         draft_k: usize,
         use_prompt_lookup: bool,
-        eos_id: i32,
+        stops: impl Into<StopTokens<'a>>,
         mut on_batch: impl FnMut(&[i32]) -> bool,
     ) -> Result<(Vec<i32>, SpeculativeStats), EngineError> {
         if !self.has_dspark_mtp() {
@@ -86,7 +85,7 @@ impl InklingRunner {
             max_new_tokens,
             clamped_k,
             use_prompt_lookup,
-            eos_id,
+            stops.into(),
             &mut stats,
             &mut on_batch,
         );
@@ -103,7 +102,7 @@ impl InklingRunner {
         max_new_tokens: usize,
         clamped_k: usize,
         use_prompt_lookup: bool,
-        eos_id: i32,
+        stops: StopTokens<'_>,
         stats: &mut SpeculativeStats,
         on_batch: &mut dyn FnMut(&[i32]) -> bool,
     ) -> Result<Vec<i32>, EngineError> {
@@ -125,7 +124,7 @@ impl InklingRunner {
         let (mut batch, mut verify_out) = ([0i32; MAX_VERIFY_M], [0i32; MAX_VERIFY_M]);
 
         while generated.len() < max_new_tokens && cur_pos < self.max_ctx {
-            if is_eos_tok(eos_id, next_tok) {
+            if stops.contains(next_tok) {
                 break;
             }
             let remaining = max_new_tokens - generated.len();
@@ -159,12 +158,7 @@ impl InklingRunner {
             let tv0 = Instant::now();
             self.verify_batch(&batch[..m], cur_pos, &mut verify_out[..m])?;
             let accepted = count_greedy_accepted(&batch[1..m], &verify_out[..k]);
-            if accepted < k {
-                self.restore_swa_kv(cur_pos + accepted + 1, k - accepted)?;
-            }
-            self.commit_dspark_ctx(accepted + 1, INKLING_BATCH_M, cur_pos)?;
-            stats.verify_ms += ms_since(tv0);
-
+            let verified_pos = cur_pos;
             let emit_start = generated.len();
             let v = emit_greedy_verified(
                 &mut idx,
@@ -174,13 +168,19 @@ impl InklingRunner {
                 &mut cur_pos,
                 max_new_tokens,
                 self.max_ctx,
-                eos_id,
+                stops,
                 next_tok,
             );
+            let emitted = generated.len() - emit_start;
+            if emitted < m {
+                self.restore_swa_kv(cur_pos, m - emitted)?;
+            }
+            self.commit_dspark_ctx(emitted, INKLING_BATCH_M, verified_pos)?;
+            stats.verify_ms += ms_since(tv0);
             next_tok = v.cur_tok;
             stats.verify_rounds += 1;
-            stats.total_emitted += generated.len() - emit_start;
-            record_draft_round_stats(stats, from_lookup, k, accepted);
+            stats.total_emitted += emitted;
+            record_draft_round_stats(stats, from_lookup, k, v.accepted);
 
             if !on_batch(&generated[emit_start..]) {
                 stats.cancelled = true;
@@ -247,8 +247,14 @@ impl CausalTarget for InklingRunner {
         if !self.has_dspark_mtp() || !req.sampling.is_pure_greedy() || max_gen <= 1 {
             return Ok(None);
         }
-        let (generated, stats) =
-            self.generate_spec_dspark(&req.prompt_ids, max_gen, 7, true, req.eos_id, on_batch)?;
+        let (generated, stats) = self.generate_spec_dspark(
+            &req.prompt_ids,
+            max_gen,
+            7,
+            true,
+            req.stop_tokens(),
+            on_batch,
+        )?;
         Ok(Some(CustomSpecOutput {
             generated,
             stats,

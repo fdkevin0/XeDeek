@@ -511,7 +511,7 @@ pub struct QualifyArgs {
 /// line on `stdin` rather than via argv (preventing `/proc/<pid>/cmdline` exposure).
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub struct RunnerArgs {
-    /// Unix domain socket path to bind (`runner-<gen>.sock`).
+    /// Unix domain socket path to bind (`runner-<pid>-<gen>.sock`).
     #[arg(long)]
     pub socket: PathBuf,
     /// Logical model identifier being served.

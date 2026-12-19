@@ -83,6 +83,9 @@ pub struct ExpertResidencyConfig {
     /// Maximum swaps emitted per `plan_rebalance` call (default `2`).
     pub max_swaps_per_rebalance: usize,
     /// Multiplicative TinyLFU hysteresis ratio (`>= 1.0`, default `1.5`).
+    /// A candidate must beat the resident and reach at least
+    /// `ceil(hysteresis_ratio * resident_hits) + min_freq_margin` hits.
+    /// Cold-seeded prefill windows use a separate fill threshold for unused slots.
     pub hysteresis_ratio: f32,
     /// Additive minimum frequency margin for TinyLFU promotions (default `5`).
     pub min_freq_margin: u32,
@@ -331,8 +334,8 @@ fn passes_hysteresis(
     if mode == SwapMode::PrefillWindow && st.is_cold_seeded && hot_freq == 0 {
         return cold_freq >= if st.prefill_window_blocks <= 2 { 1 } else { 2 };
     }
-    let min_req =
-        ((cfg.hysteresis_ratio * f32::from(hot_freq)) as u32).saturating_add(cfg.min_freq_margin);
+    let min_req = ((cfg.hysteresis_ratio * f32::from(hot_freq)).ceil() as u32)
+        .saturating_add(cfg.min_freq_margin);
     cold_freq > hot_freq && u32::from(cold_freq) >= min_req
 }
 
@@ -1318,4 +1321,37 @@ pub fn compute_nonuniform_layer_caps(
         reconcile_waterfill_remainder(target, min_cap, max_cap, &frac, &mut caps, cur_sum);
     }
     Ok(caps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn promotions_require_the_full_hysteresis_ratio_plus_margin() {
+        let mut tracker = ExpertResidencyTracker::new(ExpertResidencyConfig {
+            num_layers: 1,
+            num_experts: 2,
+            hot_capacity: 1,
+            min_freq_margin: 1,
+            rebalance_interval: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut swaps = Vec::new();
+        tracker.record_decode_round(0, &[0, 1], 1, 2).unwrap();
+        tracker.record_decode_round(0, &[1], 1, 1).unwrap();
+        tracker.plan_rebalance(0, &mut swaps).unwrap();
+        assert!(swaps.is_empty(), "2 hits fall short of 1.5 × 1 + 1");
+
+        tracker.record_decode_round(0, &[1], 1, 1).unwrap();
+        tracker.plan_rebalance(0, &mut swaps).unwrap();
+        assert_eq!(swaps.len(), 1);
+
+        tracker.record_decode_round(0, &[0, 1], 1, 2).unwrap();
+        assert!(
+            tracker.has_prompt_hot_fill_candidates(false),
+            "4 hits meet 1.5 × 2 + 1"
+        );
+    }
 }
