@@ -150,9 +150,10 @@ pub(crate) fn prefill_with_hc(
     }
     let chunk_cap = model.prefill_chunk_m.clamp(1, PREFILL_CHUNK_M);
     let num_e = model.config.num_experts as usize;
-    let all_res = !model.layer_hot_caps.is_empty()
-        && model.layer_hot_caps.iter().all(|&c| (c as usize) >= num_e);
-    let max_lbl = if all_res {
+    // The GPU can read indirect slots directly. LBL only amortizes CPU cold dispatches.
+    let gpu_only =
+        model.has_indirect_experts() || model.layer_hot_caps.iter().all(|&c| (c as usize) >= num_e);
+    let max_lbl = if gpu_only {
         0
     } else {
         moe::max_lbl_window_tokens(model)
@@ -163,7 +164,7 @@ pub(crate) fn prefill_with_hc(
         let cur_pos = pos_start + off;
         let rem = token_ids.len() - off;
         let seg_rem = vram_cap_split(model, 0, cur_pos, rem).unwrap_or(rem);
-        let use_lbl = should_use_lbl_window(seg_rem, chunk_cap, max_lbl, all_res);
+        let use_lbl = should_use_lbl_window(seg_rem, chunk_cap, max_lbl, gpu_only);
         let take = seg_rem.min(if use_lbl { max_lbl } else { chunk_cap });
         let is_last = off + take == token_ids.len();
         let (comp, want) = (is_last && compute_logits, is_last && want_logits);
