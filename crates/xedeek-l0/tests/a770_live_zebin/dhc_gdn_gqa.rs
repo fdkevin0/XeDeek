@@ -880,6 +880,11 @@ fn live_a770_gdn_ping_pong_and_replay_match_sequential_state() {
     let s2 = step(1);
     let s3 = step(2);
     let s4 = step(3);
+    let sequential = g.download::<u16>(out, 4 * V);
+    let check_output = |actual: Vec<u16>| {
+        let first = actual.iter().zip(&sequential).position(|(a, b)| a != b);
+        assert_eq!(first, None, "M={} first output mismatch", actual.len() / V);
+    };
     let check = |label: &str, expected: &[f32], got: Vec<f32>| {
         let first = got
             .iter()
@@ -893,19 +898,25 @@ fn live_a770_gdn_ping_pong_and_replay_match_sequential_state() {
     g.sync();
     check("M2 S1", &s1, g.download(state, S));
     check("M2 S2", &s2, g.download(temp, S));
+    check_output(g.download(out, 2 * V));
 
-    g.write(state, &s0);
-    gdn.gdn_recurrent_batched_pingpong(
-        g.rt.compute().unwrap(),
-        &params(0, 4),
-        temp.addr,
-        None,
-        &[],
-    )
-    .unwrap();
-    g.sync();
-    check("M4 S4", &s4, g.download(temp, S));
-    check("M4 source", &s0, g.download(state, S));
+    let mut batch = |m: usize, expected: &[f32]| {
+        g.write(state, &s0);
+        gdn.gdn_recurrent_batched_pingpong(
+            g.rt.compute().unwrap(),
+            &params(0, m as i32),
+            temp.addr,
+            None,
+            &[],
+        )
+        .unwrap();
+        g.sync();
+        check(&format!("M{m} S{m}"), expected, g.download(temp, S));
+        check(&format!("M{m} source"), &s0, g.download(state, S));
+        check_output(g.download(out, m * V));
+    };
+    batch(3, &s3);
+    batch(4, &s4);
 
     // Start two slots before the ring wraps, then reject the last one to three rows.
     let mut replay = |n, expected: &[f32]| {
