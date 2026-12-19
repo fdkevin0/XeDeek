@@ -252,6 +252,33 @@ fn verify_rows_match_decode_when_drafts_share_experts() {
     assert_decode_rows(CpuMoeIsa::Scalar, W3, W4, 42);
 }
 
+#[test]
+fn prefill_preserves_prompt_rounding_for_shared_experts() {
+    use MoeWeightFormat::{W3A16G64 as W3, W4A16G128 as W4};
+    let _gate = BENCH_GATE.read().unwrap();
+    const H: usize = 256;
+    const I: usize = 128;
+    let mut rng = Rng(9);
+    let expert = make_expert(&mut rng, W3, W4, H, I);
+    let x = rng.f16_vec(4 * H);
+    let groups = [CpuExpertPrefillGroup {
+        expert: expert.view(),
+        token_indices: &[0, 1, 2, 3],
+        route_weights: &[1.0; 4],
+    }];
+    let prefill = |isa| {
+        let mut y = [0u16; 4 * H];
+        CpuMoeEngine::with_isa(1, isa)
+            .eval_cold_experts_prefill_f16(W3, W4, &x, 4, &groups, H, I, &mut y)
+            .unwrap();
+        // The prompt path rounds this lane to 0x253d on all three ISAs.
+        // Using the decode reduction for AVX2 or AVX-512 yields 0x253c.
+        y[2 * H + 16]
+    };
+    assert_eq!(prefill(CpuMoeIsa::Avx512), 0x253d);
+    assert_eq!(prefill(CpuMoeIsa::Avx2), 0x253d);
+}
+
 fn cosine_sim_f64(a: &[f32], b: &[f64]) -> f64 {
     let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
     for (&x, &y) in a.iter().zip(b.iter()) {

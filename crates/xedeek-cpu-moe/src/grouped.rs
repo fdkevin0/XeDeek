@@ -4,7 +4,7 @@ use std::hint::spin_loop;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::error::CpuMoeError;
-use crate::kernel_skeleton::{run_dn_batch, run_gu_batch_slices};
+use crate::kernel_skeleton::{run_dn_batch, run_gu_batch_slices, Projection};
 use crate::mmap::InferenceActiveGuard;
 use crate::scratch::{
     ensure_expert_rem, ensure_zeroed, validate_common, GuTask, ScratchBuffers, SyncMutPtr,
@@ -157,7 +157,7 @@ pub(crate) fn eval_grouped_core(
     let single_tok_per_group = num_tokens == 1 && !shares_expert;
     // Verification must sum in caller order. A rejected row can change
     // group sizes, so only reorder the independent gate/up tasks below.
-    if matches!(groups, GroupList::Prefill(_)) {
+    let (gu, dn) = if matches!(groups, GroupList::Prefill(_)) {
         sc.active_groups.sort_unstable_by(|&a, &b| {
             groups
                 .get(b)
@@ -166,7 +166,10 @@ pub(crate) fn eval_grouped_core(
                 .cmp(&groups.get(a).1.len())
                 .then_with(|| a.cmp(&b))
         });
-    }
+        (Projection::Prefill(gu_fmt), Projection::Prefill(dn_fmt))
+    } else {
+        (Projection::Decode(gu_fmt), Projection::Decode(dn_fmt))
+    };
 
     let _inference_guard = InferenceActiveGuard::acquire();
     let (x_grps, dn_grp) = (hidden / gu_fmt.group_size(), dn_fmt.group_size());
@@ -347,7 +350,7 @@ pub(crate) fn eval_grouped_core(
             );
             run_gu_batch_slices(
                 gu_isa,
-                gu_fmt,
+                gu,
                 &x_ptrs[..task.bn],
                 &xb_ptrs[..task.bn],
                 qw_slice,
@@ -440,7 +443,7 @@ pub(crate) fn eval_grouped_core(
                 }
                 run_dn_batch(
                     dn_isa,
-                    dn_fmt,
+                    dn,
                     &m_ptrs[..bn],
                     &mb_ptrs[..bn],
                     &tok_ids[base..base + bn],

@@ -24,8 +24,17 @@ pub(crate) struct TileRange {
     pub(crate) k: usize,
 }
 
+/// Decode and verification share a reduction tree. Prompt evaluation keeps
+/// the historical grouping so cache contents and greedy baselines remain stable.
+#[derive(Clone, Copy)]
+pub(crate) enum Projection {
+    Decode(MoeWeightFormat),
+    Prefill(MoeWeightFormat),
+}
+
 /// Format-specific dequantization micro-kernels plugged into the shared CPU MoE skeletons.
 pub(crate) trait QuantKernel: Sized {
+    const PREFILL: bool;
     const GRP: usize;
     const U32_PER_GRP: usize;
     /// M=1 AVX-512 tile unroll width (`4` for W3A16 4-tile LUT reuse, `1` for W4A16).
@@ -77,8 +86,10 @@ pub(crate) trait QuantKernel: Sized {
 macro_rules! by_fmt {
     ($fmt:expr, $f:ident, $($arg:expr),+) => {
         match $fmt {
-            MoeWeightFormat::W3A16G64 => $f::<W3A16Kernel>($($arg),+),
-            MoeWeightFormat::W4A16G128 => $f::<W4A16Kernel>($($arg),+),
+            Projection::Decode(MoeWeightFormat::W3A16G64) => $f::<W3A16Kernel<false>>($($arg),+),
+            Projection::Prefill(MoeWeightFormat::W3A16G64) => $f::<W3A16Kernel<true>>($($arg),+),
+            Projection::Decode(MoeWeightFormat::W4A16G128) => $f::<W4A16Kernel<false>>($($arg),+),
+            Projection::Prefill(MoeWeightFormat::W4A16G128) => $f::<W4A16Kernel<true>>($($arg),+),
         }
     };
 }
@@ -106,7 +117,7 @@ macro_rules! dispatch_isa_chunks {
         if $isa != CpuMoeIsa::Scalar {
             // Larger AVX-512 groups spill the dual sums for gate/up. AVX2 already
             // splits each tile into subgroups of at most four tokens internally.
-            let width = if $isa == CpuMoeIsa::Avx512 { 4 } else { 8 };
+            let width = if $isa == CpuMoeIsa::Avx512 && !<$k>::PREFILL { 4 } else { 8 };
             let mut $off = 0usize;
             while $off < $len {
                 let take = ($len - $off).min(width);
@@ -139,12 +150,13 @@ pub(crate) fn run_gu(
     te: usize,
     hidden: usize,
 ) {
+    let fmt = Projection::Decode(fmt);
     run_gu_batch_slices(isa, fmt, &[x], &[xb], qw, sc, &mut [mid], tb, te, hidden);
 }
 
 pub(crate) fn run_gu_batch_slices(
     isa: CpuMoeIsa,
-    fmt: MoeWeightFormat,
+    fmt: Projection,
     x: &[&[f32]],
     xb: &[&[f32]],
     qw: &[u32],
@@ -180,7 +192,7 @@ pub(crate) fn run_dn(
     let h = y.len();
     run_dn_batch(
         isa,
-        fmt,
+        Projection::Decode(fmt),
         &[m],
         &[mb],
         &[0],
@@ -198,7 +210,7 @@ pub(crate) fn run_dn(
 
 pub(crate) fn run_dn_batch(
     isa: CpuMoeIsa,
-    fmt: MoeWeightFormat,
+    fmt: Projection,
     m: &[&[f32]],
     mb: &[&[f32]],
     toks: &[usize],

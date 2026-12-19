@@ -8,9 +8,10 @@ use crate::kernel_skeleton::QuantKernel;
 const GRP: usize = W3A16G64Spec::GROUP_SIZE;
 const U32_PER_GRP: usize = W3A16G64Spec::U32_PER_TILE_GROUP;
 
-pub(crate) struct W3A16Kernel;
+pub(crate) struct W3A16Kernel<const PREFILL: bool = false>;
 
-impl QuantKernel for W3A16Kernel {
+impl<const PREFILL: bool> QuantKernel for W3A16Kernel<PREFILL> {
+    const PREFILL: bool = PREFILL;
     const GRP: usize = GRP;
     const U32_PER_GRP: usize = U32_PER_GRP;
     const AVX512_M1_UNROLL: usize = 4;
@@ -57,7 +58,13 @@ impl QuantKernel for W3A16Kernel {
         sc_tiles: [*const u16; N],
         num_kg: usize,
     ) -> [[core::arch::x86_64::__m512; CNT]; N] {
-        gemv_w3a16_g64_ntiles_avx512::<N, CNT>(x_ptrs, x_bias_ptrs, qw_tiles, sc_tiles, num_kg)
+        gemv_w3a16_g64_ntiles_avx512::<N, CNT, PREFILL>(
+            x_ptrs,
+            x_bias_ptrs,
+            qw_tiles,
+            sc_tiles,
+            num_kg,
+        )
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -77,7 +84,7 @@ impl QuantKernel for W3A16Kernel {
         x_bias_vals: &[f32; CHUNK],
         qw_half_grp: *const u32,
     ) -> [core::arch::x86_64::__m256; CHUNK] {
-        accum_w3a16_g64_half_kg_avx2::<CHUNK>(x_grp_ptrs, x_bias_vals, qw_half_grp)
+        accum_w3a16_g64_half_kg_avx2::<CHUNK, PREFILL>(x_grp_ptrs, x_bias_vals, qw_half_grp)
     }
 }
 
@@ -159,12 +166,16 @@ unsafe fn w3_prefetch_tiles(qw_tiles: &[*const u32], next_off: usize) {
     }
 }
 
-/// Keep the same pairwise sums per token for single and shared experts.
+/// Keep the same pairwise sums for single and shared experts during verification.
 /// Changing this reduction tree can flip FP16 rounding after the projection.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
 #[inline]
-unsafe fn gemv_w3a16_g64_ntiles_avx512<const N_TILES: usize, const CNT: usize>(
+unsafe fn gemv_w3a16_g64_ntiles_avx512<
+    const N_TILES: usize,
+    const CNT: usize,
+    const PREFILL: bool,
+>(
     x_ptrs: &[*const f32; CNT],
     x_bias_ptrs: &[*const f32; CNT],
     qw_tiles: [*const u32; N_TILES],
@@ -175,6 +186,17 @@ unsafe fn gemv_w3a16_g64_ntiles_avx512<const N_TILES: usize, const CNT: usize>(
         __m256i, __m512, __m512i, _mm256_loadu_si256, _mm512_add_ps, _mm512_cvtph_ps,
         _mm512_fmadd_ps, _mm512_loadu_si512, _mm512_permutexvar_ps, _mm512_set1_ps,
         _mm512_setzero_ps, _mm512_setzero_si512, _mm512_srli_epi32,
+    };
+    let split = !PREFILL || CNT == 1;
+    // Give the two independent sums separate registers. Selecting the
+    // accumulator by loop parity spills them on wider verification groups.
+    let stride = if split { 2 } else { 1 };
+    let advance = |v| {
+        if split {
+            _mm512_srli_epi32(v, 8)
+        } else {
+            _mm512_srli_epi32(v, 4)
+        }
     };
     let c = w3_lut_consts_avx512();
     let mut totals = [[_mm512_setzero_ps(); CNT]; N_TILES];
@@ -196,28 +218,32 @@ unsafe fn gemv_w3a16_g64_ntiles_avx512<const N_TILES: usize, const CNT: usize>(
                 lo[tl] = _mm512_loadu_si512(qw_tiles[tl].add(grp_off + p * 16).cast::<__m512i>());
             }
             let k_off = k_grp_off + p * 16;
-            for n in (0..8).step_by(2) {
+            for n in (0..8).step_by(stride) {
                 for t in 0..CNT {
                     let even = w3_lo_lut_avx512(
                         &c,
                         *x_ptrs[t].add(k_off + 2 * n),
                         *x_ptrs[t].add(k_off + 2 * n + 1),
                     );
-                    let odd = w3_lo_lut_avx512(
-                        &c,
-                        *x_ptrs[t].add(k_off + 2 * n + 2),
-                        *x_ptrs[t].add(k_off + 2 * n + 3),
-                    );
                     for tl in 0..N_TILES {
                         acc[tl][t] = _mm512_add_ps(acc[tl][t], _mm512_permutexvar_ps(lo[tl], even));
-                        acc1[tl][t] = _mm512_add_ps(
-                            acc1[tl][t],
-                            _mm512_permutexvar_ps(_mm512_srli_epi32(lo[tl], 4), odd),
+                    }
+                    if split {
+                        let odd = w3_lo_lut_avx512(
+                            &c,
+                            *x_ptrs[t].add(k_off + 2 * n + 2),
+                            *x_ptrs[t].add(k_off + 2 * n + 3),
                         );
+                        for tl in 0..N_TILES {
+                            acc1[tl][t] = _mm512_add_ps(
+                                acc1[tl][t],
+                                _mm512_permutexvar_ps(_mm512_srli_epi32(lo[tl], 4), odd),
+                            );
+                        }
                     }
                 }
                 for v in &mut lo {
-                    *v = _mm512_srli_epi32(*v, 8);
+                    *v = advance(*v);
                 }
             }
         }
@@ -227,20 +253,24 @@ unsafe fn gemv_w3a16_g64_ntiles_avx512<const N_TILES: usize, const CNT: usize>(
                     _mm512_loadu_si512(qw_tiles[tl].add(grp_off + 64 + q * 16).cast::<__m512i>());
             }
             let k_off = k_grp_off + q * 32;
-            for n in (0..8).step_by(2) {
+            for n in (0..8).step_by(stride) {
                 for t in 0..CNT {
                     let even = w3_hi_lut_avx512(&c, x_ptrs[t].add(k_off + 4 * n));
-                    let odd = w3_hi_lut_avx512(&c, x_ptrs[t].add(k_off + 4 * n + 4));
                     for tl in 0..N_TILES {
                         acc[tl][t] = _mm512_add_ps(acc[tl][t], _mm512_permutexvar_ps(hi[tl], even));
-                        acc1[tl][t] = _mm512_add_ps(
-                            acc1[tl][t],
-                            _mm512_permutexvar_ps(_mm512_srli_epi32(hi[tl], 4), odd),
-                        );
+                    }
+                    if split {
+                        let odd = w3_hi_lut_avx512(&c, x_ptrs[t].add(k_off + 4 * n + 4));
+                        for tl in 0..N_TILES {
+                            acc1[tl][t] = _mm512_add_ps(
+                                acc1[tl][t],
+                                _mm512_permutexvar_ps(_mm512_srli_epi32(hi[tl], 4), odd),
+                            );
+                        }
                     }
                 }
                 for v in &mut hi {
-                    *v = _mm512_srli_epi32(*v, 8);
+                    *v = advance(*v);
                 }
             }
         }
@@ -249,19 +279,23 @@ unsafe fn gemv_w3a16_g64_ntiles_avx512<const N_TILES: usize, const CNT: usize>(
                 sc_tiles[tl].add(kg * 16).cast::<__m256i>(),
             ));
             for t in 0..CNT {
-                totals[tl][t] =
-                    _mm512_fmadd_ps(_mm512_add_ps(acc[tl][t], acc1[tl][t]), sc_f, totals[tl][t]);
+                let sums = if split {
+                    _mm512_add_ps(acc[tl][t], acc1[tl][t])
+                } else {
+                    acc[tl][t]
+                };
+                totals[tl][t] = _mm512_fmadd_ps(sums, sc_f, totals[tl][t]);
             }
         }
     }
     totals
 }
 
-/// Each token uses separate even/odd sums, including full four-token chunks.
+/// Only prefill retains the original single sum for full AVX2 chunks.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,f16c,fma")]
 #[inline(never)]
-unsafe fn accum_w3a16_g64_half_kg_avx2<const CNT: usize>(
+unsafe fn accum_w3a16_g64_half_kg_avx2<const CNT: usize, const PREFILL: bool>(
     x_grp_ptrs: &[*const f32; CNT],
     x_bias_vals: &[f32; CNT],
     qw_half_grp: *const u32,
@@ -271,6 +305,7 @@ unsafe fn accum_w3a16_g64_half_kg_avx2<const CNT: usize>(
         _mm256_loadu_si256, _mm256_or_si256, _mm256_set1_epi32, _mm256_set1_ps, _mm256_setzero_ps,
         _mm256_slli_epi32, _mm256_srli_epi32,
     };
+    let split = !PREFILL || CNT < 4;
     let mask_3 = _mm256_set1_epi32(3);
     let mask_4 = _mm256_set1_epi32(4);
     let mut acc0: [_; CNT] = std::array::from_fn(|t| _mm256_set1_ps(x_bias_vals[t]));
@@ -302,11 +337,12 @@ unsafe fn accum_w3a16_g64_half_kg_avx2<const CNT: usize>(
                     _mm256_and_si256(_mm256_srli_epi32(lo, 2), mask_3),
                     _mm256_and_si256(_mm256_srli_epi32(hi, 1), mask_4),
                 ));
+                let sums = if split { &mut acc1 } else { &mut acc0 };
                 for t in 0..CNT {
-                    acc1[t] = _mm256_fmadd_ps(
+                    sums[t] = _mm256_fmadd_ps(
                         odd,
                         _mm256_set1_ps(*x_grp_ptrs[t].add(k_sub + n + 1)),
-                        acc1[t],
+                        sums[t],
                     );
                 }
                 lo = _mm256_srli_epi32(lo, 4);
@@ -314,7 +350,11 @@ unsafe fn accum_w3a16_g64_half_kg_avx2<const CNT: usize>(
             }
         }
     }
-    std::array::from_fn(|t| _mm256_add_ps(acc0[t], acc1[t]))
+    if split {
+        std::array::from_fn(|t| _mm256_add_ps(acc0[t], acc1[t]))
+    } else {
+        acc0
+    }
 }
 
 #[cfg(test)]
