@@ -154,16 +154,17 @@ pub(crate) fn forward_batch_decode_impl(
     )
 }
 
-pub(crate) fn verify_batch_impl(
+pub(crate) fn forward_topk64_impl(
     target: &mut HybridMoeState,
     tokens: &[i32],
     pos_start: usize,
-    aux_layer_ids: &[u32],
-    capture_aux: bool,
+    pass: MoePass,
+    aux_layer_ids: Option<&[u32]>,
     out_topk_vals: &mut [f32],
     out_topk_ids: &mut [i32],
 ) -> Result<u64, EngineError> {
     let (max_ctx, aux_cap) = (target.max_ctx, target.cfg.num_hidden_layers as usize);
+    let capture_aux = aux_layer_ids.is_some();
     run_paged_verify_batch(
         target,
         "HybridMoeTarget",
@@ -171,13 +172,15 @@ pub(crate) fn verify_batch_impl(
         pos_start,
         max_ctx,
         aux_cap,
-        aux_layer_ids,
+        aux_layer_ids.unwrap_or_default(),
         capture_aux,
         out_topk_vals,
         out_topk_ids,
         |st| {
-            st.last_verify_pos_start = pos_start;
-            st.last_verify_m = tokens.len();
+            if pass == MoePass::Verify {
+                st.last_verify_pos_start = pos_start;
+                st.last_verify_m = tokens.len();
+            }
             Ok(())
         },
         |st, m| {
@@ -185,7 +188,7 @@ pub(crate) fn verify_batch_impl(
                 st,
                 m,
                 PagedAttnSlots::Single { slot: 0, pos_start },
-                MoePass::Verify,
+                pass,
                 capture_aux,
             )
         },

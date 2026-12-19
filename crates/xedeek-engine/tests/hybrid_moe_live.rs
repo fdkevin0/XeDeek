@@ -102,6 +102,18 @@ fn hybrid_moe_qwen3_30b_a3b_hot128_and_hot96_dflash2_parity_live() {
         runner_96.load_ms(), tok_s(base_96.generated_ids.len().saturating_sub(1), base_96.decode_ms),
         spec_96.tok_s, spec_96.accept_rate * 100.0, spec_96.tokens_per_step, stats_96.hit_rate() * 100.0,
     );
+    // Stop before the first draft so the final partial prompt batch has no later verify to drain it.
+    let first = base_96.generated_ids[0];
+    let early = run_generate_greedy(&runner_96, &PROMPT_IDS, 2, first);
+    assert_eq!(early.generated, [first]);
+    assert_eq!(early.verify_rounds, 0);
+    let routed = runner_96
+        .with_target_mut(|t| Ok(t.runtime_stats().total_routed))
+        .expect("prompt route count");
+    assert_eq!(
+        routed - stats_96.total_routed,
+        PROMPT_IDS.len() as u64 * 48 * 8
+    );
     runner_96.enter_idle().expect("hot96 enter_idle");
     drop(runner_96);
 

@@ -140,11 +140,10 @@ pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
         if let Some(cp) = next_cp.filter(|&cp| cp <= off + take) {
             take = cp - off;
         }
-        let aux_addr = target.verify_batch_topk64(
+        let aux_addr = target.prefill_aux_topk64(
             &prompt_ids[off..off + take],
             off,
             &spec.aux_layers,
-            true,
             &mut vvals[..take * LM_VERIFY_TOPK],
             &mut vids[..take * LM_VERIFY_TOPK],
         )?;

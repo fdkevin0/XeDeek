@@ -747,6 +747,26 @@ pub trait CausalTarget: Send + 'static {
     fn dflash_target_ref(&mut self) -> Option<DFlashTargetRef<'_>> {
         None
     }
+    /// Captures DFlash2 auxiliary states for prompt rows that are already committed.
+    /// Targets that defer verification side effects must account for these rows immediately.
+    fn prefill_aux_topk64(
+        &mut self,
+        tokens: &[i32],
+        pos_start: usize,
+        aux_layer_ids: &[u32],
+        out_topk_vals: &mut [f32],
+        out_topk_ids: &mut [i32],
+    ) -> Result<u64, EngineError> {
+        self.verify_batch_topk64(
+            tokens,
+            pos_start,
+            aux_layer_ids,
+            true,
+            out_topk_vals,
+            out_topk_ids,
+        )
+    }
+
     /// Runs batched `M=1..=8` speculative verification with optional aux capture and Top-64 logits.
     fn verify_batch_topk64(
         &mut self,
