@@ -967,14 +967,16 @@ fn live_a770_gdn_ping_pong_and_replay_match_sequential_state() {
     g.sync();
     check("ungated M3 S3", &s3, g.download(state, S));
     let batch_output = g.download::<u16>(out, 3 * V);
-    g.write(state, &s2);
-    gdn.gdn_recurrent_step(g.rt.compute().unwrap(), &ungated(2, 1), None, &[])
-        .unwrap();
+    g.write(state, &s0);
+    let mut ungated_step = |row| {
+        gdn.gdn_recurrent_step(g.rt.compute().unwrap(), &ungated(row, 1), None, &[])
+            .unwrap();
+    };
+    ungated_step(0);
+    ungated_step(1);
+    ungated_step(2);
     g.sync();
-    assert_eq!(
-        batch_output[2 * V..],
-        g.download::<u16>(out, 3 * V)[2 * V..]
-    );
+    assert_eq!(batch_output, g.download::<u16>(out, 3 * V));
     g.finish();
 }
 
