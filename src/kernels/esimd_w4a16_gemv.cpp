@@ -763,6 +763,8 @@ void anchor_w4_verify_row(void (**&out)()) {
    ...);
   *out++ = reinterpret_cast<void (*)()>(&launch_fused_gate_up_silu_verify_slm<MB, 4>);
   *out++ = reinterpret_cast<void (*)()>(&launch_fused_gate_up_silu_verify_slm<MB, 8>);
+  if constexpr (MB <= 4)
+    *out++ = reinterpret_cast<void (*)()>(&launch_fused_gate_up_silu_verify_slm<MB, 16>);
 }
 
 template <int... MBs>
@@ -779,7 +781,6 @@ void anchor_w4a16_gemv_kernels(void (**out)()) {
   *out++ = reinterpret_cast<void (*)()>(&launch_w4a16_dpas_prefill<true>);
   *out++ = reinterpret_cast<void (*)()>(&launch_w4a16_dpas_prefill_slm<false>);
   *out++ = reinterpret_cast<void (*)()>(&launch_w4a16_dpas_prefill_slm<true>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_fused_gate_up_silu_verify_slm<2, 16>);
   *out++ = reinterpret_cast<void (*)()>(&launch_fused_gate_up_silu_dpas);
   *out++ = reinterpret_cast<void (*)()>(&launch_fused_gate_up_silu_prefill_slm);
 }

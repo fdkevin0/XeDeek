@@ -1399,3 +1399,53 @@ fn qwen4_verify_router_matches_the_single_token_kernel() {
     check(3);
     check(4);
 }
+
+#[test]
+#[ignore = "requires live Intel Arc A770 and compiled kernel objects"]
+fn qwen4_shared_gu_preserves_small_terms_across_verify_rows() {
+    use xedeek_core::quant::w4a16::quantize_pack_w4a16_g128;
+
+    const H: usize = 2048;
+    const I: usize = 16;
+    let (ctx, cat, mut rt) = try_open_l0().expect("shared GU requires a live A770");
+    // Adjacent groups would round -128 + 2^-19 to -128 before cancellation.
+    let mut row = vec![0u16; H];
+    row[0] = f16::from_f32(128.0).to_bits();
+    row[256] = f16::from_f32(-128.0).to_bits();
+    row[384] = f16::from_f32(2f32.powi(-19)).to_bits();
+    let mut up = vec![0.0; H];
+    up[..2].copy_from_slice(&[1.0, 7.0]);
+    let mut gate = up.clone();
+    gate[256..258].copy_from_slice(&[1.0, 7.0]);
+    gate[384..386].copy_from_slice(&[1.0, 7.0]);
+    let w = [gate.repeat(I), up.repeat(I)].concat();
+    let (qw, sc) = quantize_pack_w4a16_g128(&w, 2 * I, H).unwrap();
+    let qw = upload_slice(&ctx, &mut rt, &qw);
+    let sc = upload_slice(&ctx, &mut rt, &sc);
+    let x = upload_slice(&ctx, &mut rt, &row.repeat(4));
+    let out = alloc_dev(&ctx, 4 * I * 2);
+    let mut run = |m: usize| {
+        fused_w4a16_gate_up_silu(
+            &cat,
+            rt.compute().unwrap(),
+            x.device_addr(),
+            qw.device_addr(),
+            sc.device_addr(),
+            out.device_addr(),
+            m as i32,
+            I as i32,
+            H as i32,
+        )
+        .unwrap();
+        let bytes = download_bytes(&ctx, &mut rt, &out, m * I * 2);
+        assert_eq!(
+            bytemuck::cast_slice::<u8, u16>(&bytes),
+            [0x0800u16; I].repeat(m),
+            "M={m}"
+        );
+    };
+    run(1);
+    run(2);
+    run(3);
+    run(4);
+}

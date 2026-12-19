@@ -141,7 +141,8 @@ hot_kernels! {
         |t, u| t.for_sk(u, &SK_SILU_M1, |sk_idx| H::FusedGateUpSiluM1 { sk_idx }, |sk| format!("launch_fused_gate_up_silu_m1ILi{sk}EE")),
     FusedGateUpSiluVerify { m_idx: usize, sk8: bool } @ W4a16Gemv [14] => m_idx * 2 + sk8 as usize ;
         |t, u| t.for_range_bool(u, 2..=8, |m_idx, sk8| H::FusedGateUpSiluVerify { m_idx, sk8 }, |m, sk8| format!("launch_fused_gate_up_silu_verify_slmILi{m}ELi{}EE", if sk8 { 8 } else { 4 })),
-    FusedGateUpSiluVerifyM2Sk16 @ W4a16Gemv ; sub1!(H::FusedGateUpSiluVerifyM2Sk16, "launch_fused_gate_up_silu_verify_slmILi2ELi16EE"),
+    FusedGateUpSiluVerifySk16 { m_idx: usize } @ W4a16Gemv [3] => m_idx ;
+        |t, u| t.for_range(u, 2..=4, |m_idx| H::FusedGateUpSiluVerifySk16 { m_idx }, |m| format!("launch_fused_gate_up_silu_verify_slmILi{m}ELi16EE")),
     FusedGateUpSiluPrefillSlm @ W4a16Gemv ; sub1!(H::FusedGateUpSiluPrefillSlm, "launch_fused_gate_up_silu_prefill_slmERN"),
     FusedGateUpSiluDpas @ W4a16Gemv ; sub1!(H::FusedGateUpSiluDpas, "launch_fused_gate_up_silu_dpasERN"),
 

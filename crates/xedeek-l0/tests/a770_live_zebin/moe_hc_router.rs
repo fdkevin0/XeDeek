@@ -572,7 +572,7 @@ fn live_a770_moe_router_stage1_with_shared_gu_parity() {
             (
                 find_esimd(
                     &cat,
-                    Some(HotKernel::FusedGateUpSiluVerifyM2Sk16),
+                    Some(HotKernel::FusedGateUpSiluVerifySk16 { m_idx: 0 }),
                     KernelUnit::W4a16Gemv,
                     "launch_fused_gate_up_silu_verify_slmILi2ELi16EE",
                 ),

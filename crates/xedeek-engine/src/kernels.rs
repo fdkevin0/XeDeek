@@ -45,8 +45,15 @@ pub fn fused_w4a16_gate_up_silu<S: ComputeSink + ?Sized>(
         "fused_w4a16_gate_up_silu invalid dims: m={m}, inter={inter}, hidden={hidden}"
     );
     let (num_kg, num_tiles) = (hidden / 128, inter / 16);
+    let sk = clamp_split_k_pow2(
+        if m <= 4 && inter <= 512 && num_kg >= 16 {
+            16
+        } else {
+            8
+        },
+        num_kg,
+    );
     if m == 1 {
-        let sk = clamp_split_k_pow2(if inter <= 512 && num_kg >= 16 { 16 } else { 8 }, num_kg);
         let wg_tiles = if sk <= 4 { 32 / sk } else { 16 / sk };
         return dispatch_kernel!(
             catalog, sink,
@@ -55,32 +62,23 @@ pub fn fused_w4a16_gate_up_silu<S: ComputeSink + ?Sized>(
             [i32: num_kg, i32: num_tiles, ptr: x, ptr: qw_interleaved, ptr: sc_interleaved, ptr: out_mid]
         );
     }
-    if m <= 8 {
-        let m2_sk16 = m == 2 && inter <= 512 && num_kg >= 16;
-        let sk = clamp_split_k_pow2(if m2_sk16 { 16 } else { 8 }, num_kg);
-        if m2_sk16 || sk == 8 || sk == 4 {
-            let key = if m2_sk16 {
-                HotKernel::FusedGateUpSiluVerifyM2Sk16
-            } else {
-                HotKernel::FusedGateUpSiluVerify {
-                    m_idx: (m - 2) as usize,
-                    sk8: sk == 8,
-                }
-            };
-            let wg_tiles = if m2_sk16 {
-                1
-            } else if sk <= 4 {
-                16 / sk
-            } else {
-                2
-            };
-            return dispatch_kernel!(
-                catalog, sink, hot: key,
-                1d(wg_tiles * sk, (num_tiles + wg_tiles - 1) / wg_tiles),
-                [i32: num_kg, i32: num_tiles, ptr: qw_interleaved, ptr: x, i32: hidden,
-                 ptr: sc_interleaved, ptr: out_mid, i32: inter]
-            );
-        }
+    if m <= 8 && sk >= 4 {
+        let m_idx = (m - 2) as usize;
+        let key = if sk == 16 {
+            HotKernel::FusedGateUpSiluVerifySk16 { m_idx }
+        } else {
+            HotKernel::FusedGateUpSiluVerify {
+                m_idx,
+                sk8: sk == 8,
+            }
+        };
+        let wg_tiles = 16 / sk;
+        return dispatch_kernel!(
+            catalog, sink, hot: key,
+            1d(wg_tiles * sk, (num_tiles + wg_tiles - 1) / wg_tiles),
+            [i32: num_kg, i32: num_tiles, ptr: qw_interleaved, ptr: x, i32: hidden,
+             ptr: sc_interleaved, ptr: out_mid, i32: inter]
+        );
     }
     if m >= 24 {
         let (num_m_wgs, num_n_wgs) = ((m + 63) / 64, (num_tiles + 3) / 4);
