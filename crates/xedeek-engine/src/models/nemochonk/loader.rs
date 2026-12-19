@@ -274,7 +274,8 @@ fn load_moe_weights(
         false,
         dim,
     )?;
-    let (router_w, rw_f16) = if hot_cap > 0 {
+    let need_seed_weights = hot_cap > 0 && hot_cap < num_experts;
+    let (router_w, rw_f16) = if need_seed_weights {
         p.f16_and_keep(&format!("{prefix}.gate.weight"), num_experts * dim)?
     } else {
         (
@@ -283,7 +284,7 @@ fn load_moe_weights(
         )
     };
     let has_bias = loader.has(&format!("{prefix}.router_biases"));
-    let (router_bias, rb_vals) = if hot_cap > 0 {
+    let (router_bias, rb_vals) = if need_seed_weights {
         p.f32_and_keep_if(has_bias, &format!("{prefix}.router_biases"), num_experts)?
     } else {
         (

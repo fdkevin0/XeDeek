@@ -295,6 +295,23 @@ const fn effective_moe_cpu_threads(configured: usize, policy: Option<DispatchPol
     }
 }
 
+/// MXFP4_G32 + `clamped_relu2` prefill benefits from all physical cores on single-CCD hosts where
+/// `hardware_profile.json` picks a smaller DDR5 bandwidth-knee count.
+fn effective_nemochonk_cpu_threads(
+    configured: usize,
+    base_threads: usize,
+    topo: &xedeek_cpu_moe::CpuTopology,
+) -> usize {
+    if configured > 0 {
+        return configured;
+    }
+    if topo.l3_domain_sizes.len() <= 1 {
+        topo.physical_cores.max(base_threads)
+    } else {
+        base_threads
+    }
+}
+
 fn spec_decode_config(spec: &ModelSpec, has_draft: bool) -> SpecDecodeConfig {
     SpecDecodeConfig {
         draft_k: spec
@@ -484,18 +501,12 @@ impl DefaultEngineBuilder {
                 Arc::new(MlaMoeRunner::load(model_path, &opts)?)
             }
             ModelFamily::NemoChonk => {
-                // MXFP4_G32 + clamped_relu2 prefill benefits from all physical cores on single-CCD
-                // hosts where `hardware_profile.json` picks a smaller DDR5 bandwidth-knee count.
-                let nemochonk_threads = if daemon_cfg.moe_cpu_threads > 0 {
-                    daemon_cfg.moe_cpu_threads
-                } else {
-                    let topo = xedeek_cpu_moe::detect_cpu_topology();
-                    if topo.l3_domain_sizes.len() <= 1 {
-                        topo.physical_cores.max(cpu_threads)
-                    } else {
-                        cpu_threads
-                    }
-                };
+                let topo = xedeek_cpu_moe::detect_cpu_topology();
+                let nemochonk_threads = effective_nemochonk_cpu_threads(
+                    daemon_cfg.moe_cpu_threads,
+                    cpu_threads,
+                    &topo,
+                );
                 let opts = NemoChonkLoadOptions {
                     kernels_dir, max_ctx, prefill_chunk_m: 128, hot_experts_per_layer: None,
                     cpu_threads: nemochonk_threads, vram_cap_bytes: resolve_vram_cap_bytes(spec, xdg),
@@ -720,6 +731,31 @@ mod tests {
             ),
             (Some(policy), 8, 12)
         );
+    }
+
+    #[test]
+    fn nemochonk_threads_uses_all_physical_cores_on_single_ccd_only() {
+        let single_ccd = xedeek_cpu_moe::CpuTopology {
+            physical_cores: 6,
+            l3_domain_sizes: vec![6],
+            cpu_order: vec![0, 1, 2, 3, 4, 5],
+        };
+        let multi_ccd = xedeek_cpu_moe::CpuTopology {
+            physical_cores: 32,
+            l3_domain_sizes: vec![4; 8],
+            cpu_order: (0..32).collect(),
+        };
+        let unknown_l3 = xedeek_cpu_moe::CpuTopology {
+            physical_cores: 8,
+            l3_domain_sizes: Vec::new(),
+            cpu_order: (0..8).collect(),
+        };
+        assert_eq!(effective_nemochonk_cpu_threads(0, 4, &single_ccd), 6);
+        assert_eq!(effective_nemochonk_cpu_threads(0, 0, &single_ccd), 6);
+        assert_eq!(effective_nemochonk_cpu_threads(3, 4, &single_ccd), 3);
+        assert_eq!(effective_nemochonk_cpu_threads(0, 12, &multi_ccd), 12);
+        assert_eq!(effective_nemochonk_cpu_threads(16, 12, &multi_ccd), 16);
+        assert_eq!(effective_nemochonk_cpu_threads(0, 4, &unknown_l3), 8);
     }
 
     #[test]

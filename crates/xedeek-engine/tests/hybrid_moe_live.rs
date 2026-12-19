@@ -154,9 +154,7 @@ fn nemochonk_nano_live_a770_golden_parity_and_mtp() {
     let kernels_dir = std::env::var("XEDEEK_KERNELS_DIR")
         .map_or_else(|_| xedeek_l0::resolve_kernels_path(), PathBuf::from);
 
-    let tmp_cache =
-        std::env::temp_dir().join(format!("xedeek_nemochonk_live_hot_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_cache);
+    let tmp_cache = tempfile::tempdir().expect("create temp hot_order dir");
 
     let opts = NemoChonkLoadOptions {
         kernels_dir,
@@ -168,7 +166,7 @@ fn nemochonk_nano_live_a770_golden_parity_and_mtp() {
         vram_headroom_bytes: 512 * 1024 * 1024,
         enable_eplb: false,
         load_mtp: true,
-        kv_cache_dir: Some(tmp_cache.clone()),
+        kv_cache_dir: Some(tmp_cache.path().to_path_buf()),
         ..NemoChonkLoadOptions::default()
     };
 
@@ -263,17 +261,9 @@ fn nemochonk_nano_live_a770_golden_parity_and_mtp() {
     let t_dec = Instant::now();
     for step in 0..24usize {
         let cur = *gen_ids.last().expect("non-empty gen");
-        let (next, step_logits) = target
-            .decode_one(cur, prompt_ids.len() + step, step == 1)
+        let (next, _) = target
+            .decode_one(cur, prompt_ids.len() + step, false)
             .expect("decode_one");
-        if let Some(lg) = step_logits {
-            eprintln!(
-                "[decode step=1 M=1] top1={next} logit[2731]={:.4} logit[9420]={:.4} (margin={:.4})",
-                lg[2731],
-                lg[9420],
-                lg[2731] - lg[9420],
-            );
-        }
         gen_ids.push(next);
     }
     let dec_s = t_dec.elapsed().as_secs_f64();
@@ -355,11 +345,12 @@ fn nemochonk_nano_live_a770_golden_parity_and_mtp() {
     );
 
     target.enter_idle().expect("enter_idle");
-    let has_hot_order = std::fs::read_dir(&tmp_cache)
+    let has_hot_order = std::fs::read_dir(tmp_cache.path())
         .expect("read tmp_cache")
         .filter_map(Result::ok)
         .any(|e| e.file_name().to_string_lossy().starts_with("hot_order_"));
-    let _ = std::fs::remove_dir_all(&tmp_cache);
+    // Drop `target` before `tmp_cache` so `NemoChonkTarget::drop()` cannot recreate the directory.
+    drop(target);
     assert!(
         has_hot_order,
         "expected persisted hot_order_*.bin after enter_idle"
