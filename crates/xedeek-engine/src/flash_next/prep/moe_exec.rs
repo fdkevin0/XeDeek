@@ -15,10 +15,98 @@ use crate::policy::residency::{PreparedSwap, MAX_EXPERTS};
 use crate::EngineError;
 
 /// Maximum cold expert groups in a batched decode/verify step (`MAX_VERIFY_M * MAX_ROUTED_EXPERTS_CAP`).
-pub(crate) const MAX_COLD_GROUPS: usize = MAX_VERIFY_M * MAX_ROUTED_EXPERTS_CAP;
+const MAX_COLD_GROUPS: usize = MAX_VERIFY_M * MAX_ROUTED_EXPERTS_CAP;
+
+#[derive(Clone, Copy, Default)]
+struct ColdGroup {
+    expert: usize,
+    tokens: [usize; MAX_VERIFY_M],
+    weights: [f32; MAX_VERIFY_M],
+    len: usize,
+}
+
+/// A common supersequence of the rows' cold routes. At most one group
+/// is needed per visit, and each group contains at most one visit per row.
+pub(crate) struct ColdBatchRoutes {
+    groups: [ColdGroup; MAX_COLD_GROUPS],
+    order: [usize; MAX_COLD_GROUPS],
+    count: usize,
+    token: usize,
+    next: usize,
+    unique: u64,
+    visits: u64,
+}
+
+impl ColdBatchRoutes {
+    pub(crate) fn new() -> Self {
+        Self {
+            groups: [ColdGroup::default(); MAX_COLD_GROUPS],
+            order: [0; MAX_COLD_GROUPS],
+            count: 0,
+            token: 0,
+            next: 0,
+            unique: 0,
+            visits: 0,
+        }
+    }
+
+    /// Receive row-major visits in their original router order.
+    pub(crate) fn push(&mut self, token: usize, expert: usize, weight: f32) {
+        if self.token != token {
+            self.token = token;
+            self.next = 0;
+        }
+        // Only reuse groups after this row's previous visit. Insert before
+        // the untouched suffix so a new leading expert need not break reuse.
+        let pending = &self.order[self.next..self.count];
+        if let Some(offset) = pending
+            .iter()
+            .position(|&i| self.groups[i].expert == expert)
+        {
+            self.next += offset;
+        } else {
+            if !self.order[..self.next]
+                .iter()
+                .any(|&i| self.groups[i].expert == expert)
+            {
+                self.unique += 1;
+            }
+            self.groups[self.count].expert = expert;
+            self.order.copy_within(self.next..self.count, self.next + 1);
+            self.order[self.next] = self.count;
+            self.count += 1;
+        }
+        let index = self.order[self.next];
+        self.next += 1;
+        let group = &mut self.groups[index];
+        group.tokens[group.len] = token;
+        group.weights[group.len] = weight;
+        group.len += 1;
+        self.visits += 1;
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub(crate) fn unique(&self) -> u64 {
+        self.unique
+    }
+
+    pub(crate) fn visits(&self) -> u64 {
+        self.visits
+    }
+
+    pub(crate) fn groups(&self) -> impl ExactSizeIterator<Item = (usize, &[usize], &[f32])> {
+        self.order[..self.count].iter().map(|&i| {
+            let g = &self.groups[i];
+            (g.expert, &g.tokens[..g.len], &g.weights[..g.len])
+        })
+    }
+}
 
 /// Empty [`CpuExpertBatchGroup`] template for stack-allocated batched CPU MoE dispatch.
-pub(crate) const EMPTY_BATCH_GROUP: CpuExpertBatchGroup<'static> = CpuExpertBatchGroup {
+const EMPTY_BATCH_GROUP: CpuExpertBatchGroup<'static> = CpuExpertBatchGroup {
     expert: CpuExpertView {
         gate_up_qw: &[],
         gate_up_sc: &[],
@@ -377,10 +465,10 @@ fn make_cpu_batch_group<'a>(
     toks: &[usize],
     wts: &[f32],
 ) -> CpuExpertBatchGroup<'a> {
-    let cnt = toks.len().min(wts.len()).min(8);
+    let cnt = toks.len();
     let (mut token_indices, mut route_weights) = ([0usize; 8], [0.0f32; 8]);
-    token_indices[..cnt].copy_from_slice(&toks[..cnt]);
-    route_weights[..cnt].copy_from_slice(&wts[..cnt]);
+    token_indices[..cnt].copy_from_slice(toks);
+    route_weights[..cnt].copy_from_slice(wts);
     CpuExpertBatchGroup {
         expert,
         num_tokens: cnt,
@@ -393,25 +481,23 @@ fn make_cpu_batch_group<'a>(
     clippy::too_many_arguments,
     reason = "stack-tiered helper avoids heap allocation on batched CPU MoE hot paths"
 )]
-fn eval_cold_cpu_batch_cap<'a, const CAP: usize, S, F>(
+fn eval_cold_cpu_batch_cap<'a, const CAP: usize, S>(
     cpu_engine: &CpuMoeEngine,
     source: &S,
     gu_fmt: MoeWeightFormat,
     dn_fmt: MoeWeightFormat,
     spec: ColdMoeSpec,
     m: usize,
-    num_groups: usize,
-    group_at: &F,
+    routes: impl ExactSizeIterator<Item = (usize, &'a [usize], &'a [f32])>,
     x_u16: &[u16],
     y_u16: &mut [u16],
 ) -> Result<(), EngineError>
 where
     S: ColdExpertSource<'a>,
-    F: Fn(usize) -> (usize, &'a [usize], &'a [f32]),
 {
     let mut groups = [EMPTY_BATCH_GROUP; CAP];
-    for (i, dst) in groups.iter_mut().enumerate().take(num_groups) {
-        let (eid, toks, wts) = group_at(i);
+    let num_groups = routes.len();
+    for (dst, (eid, toks, wts)) in groups[..num_groups].iter_mut().zip(routes) {
         *dst = make_cpu_batch_group(source.cpu_view(eid)?, toks, wts);
     }
     cpu_engine.eval_cold_experts_batch_f16(
@@ -429,74 +515,35 @@ where
 
 /// Evaluates `M = 2..=8` batched cold experts on CPU (`W3A16`/`W4A16`) or `NVFP4` into `y_u16`.
 ///
-/// `group_at(i)` yields `(expert_id, token_indices, route_weights)` for `i in 0..num_groups`.
-/// Stack-tiers `<= 24`, `<= 64`, and `<= MAX_COLD_GROUPS` groups with zero heap allocation on CPU paths.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "zero-alloc batched cold-expert dispatcher shared across decode, verify, and MTP"
-)]
-pub(crate) fn eval_cold_experts_batch<'a, S, F>(
+/// Stack-tiers CPU views by group count. A route pack has at most
+/// `MAX_VERIFY_M * MAX_ROUTED_EXPERTS_CAP` visits, even when every order conflicts.
+pub(crate) fn eval_cold_experts_batch<'a, S: ColdExpertSource<'a>>(
     cpu_engine: &CpuMoeEngine,
     source: &S,
     spec: ColdMoeSpec,
     m: usize,
-    num_groups: usize,
-    group_at: F,
+    routes: impl ExactSizeIterator<Item = (usize, &'a [usize], &'a [f32])>,
     x_u16: &[u16],
     y_u16: &mut [u16],
-) -> Result<(), EngineError>
-where
-    S: ColdExpertSource<'a>,
-    F: Fn(usize) -> (usize, &'a [usize], &'a [f32]),
-{
-    if num_groups == 0 {
-        return Ok(());
-    }
+) -> Result<(), EngineError> {
     match spec.backend()? {
         ColdExpertBackend::Cpu(gu_fmt, dn_fmt) => {
-            if num_groups <= 24 {
-                eval_cold_cpu_batch_cap::<24, _, _>(
-                    cpu_engine, source, gu_fmt, dn_fmt, spec, m, num_groups, &group_at, x_u16,
-                    y_u16,
-                )
-            } else if num_groups <= 64 {
-                eval_cold_cpu_batch_cap::<64, _, _>(
-                    cpu_engine, source, gu_fmt, dn_fmt, spec, m, num_groups, &group_at, x_u16,
-                    y_u16,
-                )
-            } else if num_groups <= MAX_COLD_GROUPS {
-                eval_cold_cpu_batch_cap::<MAX_COLD_GROUPS, _, _>(
-                    cpu_engine, source, gu_fmt, dn_fmt, spec, m, num_groups, &group_at, x_u16,
-                    y_u16,
-                )
-            } else {
-                let mut groups = Vec::with_capacity(num_groups);
-                for i in 0..num_groups {
-                    let (eid, toks, wts) = group_at(i);
-                    groups.push(make_cpu_batch_group(source.cpu_view(eid)?, toks, wts));
-                }
-                cpu_engine.eval_cold_experts_batch_f16(
-                    gu_fmt,
-                    dn_fmt,
-                    x_u16,
-                    m,
-                    &groups,
-                    spec.hidden,
-                    spec.inter,
-                    y_u16,
-                )?;
-                Ok(())
-            }
+            let run = match routes.len() {
+                0..=24 => eval_cold_cpu_batch_cap::<24, _>,
+                25..=64 => eval_cold_cpu_batch_cap::<64, _>,
+                _ => eval_cold_cpu_batch_cap::<MAX_COLD_GROUPS, _>,
+            };
+            run(
+                cpu_engine, source, gu_fmt, dn_fmt, spec, m, routes, x_u16, y_u16,
+            )
         }
         ColdExpertBackend::Nvfp4 => {
-            let mut groups = Vec::with_capacity(num_groups);
-            for i in 0..num_groups {
-                let (eid, token_indices, route_weights) = group_at(i);
-                let cnt = token_indices.len().min(route_weights.len()).min(8);
+            let mut groups = Vec::with_capacity(routes.len());
+            for (eid, token_indices, route_weights) in routes {
                 groups.push(Nvfp4ColdExpertGroup {
                     expert: source.nvfp4_view(eid)?,
-                    token_indices: &token_indices[..cnt],
-                    route_weights: &route_weights[..cnt],
+                    token_indices,
+                    route_weights,
                 });
             }
             eval_cold_nvfp4_experts_f16(
@@ -628,13 +675,37 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        eval_cold_experts_batch, slot_row_stage_offset, stage_expert_swap_payload,
+        eval_cold_experts_batch, slot_row_stage_offset, stage_expert_swap_payload, ColdBatchRoutes,
         ColdExpertBackend, ColdMoeSpec, SlotRowStage, SwapStageLayout, EMPTY_BATCH_GROUP,
         MAX_COLD_GROUPS,
     };
     use crate::causal_target::{ExpertByteLens, ExpertQuant};
     use crate::flash_next::model_types::{HostColdLayerSource, HostLayerColdExperts};
     use xedeek_cpu_moe::{CpuMoeEngine, CpuMoeIsa, MoeWeightFormat};
+
+    #[test]
+    fn cold_batch_preserves_route_order_for_every_row() {
+        let mut routes = ColdBatchRoutes::new();
+        routes.push(0, 5, 0.6);
+        routes.push(0, 7, 0.4);
+        routes.push(1, 3, 0.5);
+        routes.push(1, 5, 0.3);
+        routes.push(1, 7, 0.2);
+        routes.push(2, 7, 0.9);
+        routes.push(2, 5, 0.1);
+
+        assert_eq!((routes.unique(), routes.visits()), (3, 7));
+        let groups: Vec<_> = routes.groups().collect();
+        assert_eq!(
+            groups,
+            [
+                (3, &[1][..], &[0.5][..]),
+                (5, &[0, 1][..], &[0.6, 0.3][..]),
+                (7, &[0, 1, 2][..], &[0.4, 0.2, 0.9][..]),
+                (5, &[2][..], &[0.1][..]),
+            ]
+        );
+    }
 
     #[test]
     fn last_of_128_cold_groups_contributes_to_the_last_token() {
@@ -662,8 +733,7 @@ mod tests {
             &source,
             spec,
             8,
-            MAX_COLD_GROUPS,
-            |i| (i, &tokens[i / 16..=i / 16], &[1.0]),
+            (0..MAX_COLD_GROUPS).map(|i| (i, &tokens[i / 16..=i / 16], &[1.0][..])),
             &[0x3c00; 1024],
             &mut y,
         )

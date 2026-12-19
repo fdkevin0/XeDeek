@@ -108,12 +108,7 @@ impl MiscKernels<'_> {
         let do_inject = p.inject_w_f16.is_some() && p.out_post.is_some();
         let has_prev = p.prev_block_out.is_some() && p.prev_h_post.is_some();
         let write_prev = has_prev && p.x_hc_injected_out.is_some();
-        let fast_m2_role2 = m == 2 && do_inject && !has_prev && hidden == st * 256;
-        let role2_wgs = if (m == 1 && do_inject) || fast_m2_role2 {
-            4
-        } else {
-            m
-        };
+        let role2_wgs = if m == 1 && do_inject { 4 } else { m };
         dispatch_kernel!(
             self.0, sink, hot: key, 1d((4 * st) as u32, (num_down_tiles + role2_wgs) as u32),
             [

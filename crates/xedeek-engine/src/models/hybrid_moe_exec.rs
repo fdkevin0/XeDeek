@@ -21,7 +21,7 @@ use crate::flash_next::model_types::{HostColdLayerSource, HostLayerColdExperts};
 pub(crate) use crate::flash_next::moe_exec::HotExpertSlices;
 use crate::flash_next::moe_exec::{
     eval_cold_experts_batch, eval_cold_experts_m1, eval_cold_experts_prefill,
-    stage_and_copy_expert_swap, ColdMoeSpec, ExpertSwapBuffers, ExpertSwapPayload, MAX_COLD_GROUPS,
+    stage_and_copy_expert_swap, ColdBatchRoutes, ColdMoeSpec, ExpertSwapBuffers, ExpertSwapPayload,
 };
 use crate::flash_next::moe_packs::{
     moe_meta_addrs, PrefillMoeScratch, MAX_ROUTED_EXPERTS_CAP, PREFILL_META_MAX_GROUPS,
@@ -698,13 +698,7 @@ impl HybridMoeExec {
         let ids_all: &[i32] = cast_slice(&self.h_router_ids.as_bytes()[..m * top_k * 4]);
         let wts_all: &[f32] = cast_slice(&self.h_router_wts.as_bytes()[..m * top_k * 4]);
 
-        let (mut cold_eids, mut cold_toks, mut cold_wts, mut cold_cnt, mut n_cold) = (
-            [0usize; MAX_COLD_GROUPS],
-            [[0usize; 8]; MAX_COLD_GROUPS],
-            [[0.0f32; 8]; MAX_COLD_GROUPS],
-            [0usize; MAX_COLD_GROUPS],
-            0usize,
-        );
+        let mut cold = ColdBatchRoutes::new();
         let mut rows = [&[][..]; MAX_VERIFY_M];
         for (t, ids) in rows[..m].iter_mut().enumerate() {
             let k_eff = self.read_keff(t);
@@ -716,22 +710,7 @@ impl HybridMoeExec {
                 }
                 let eu = eid as usize;
                 if self.residency.slot_of(moe_idx as u32, eid as u32)? < 0 {
-                    let pos = cold_eids[..n_cold]
-                        .iter()
-                        .position(|&e| e == eu)
-                        .unwrap_or_else(|| {
-                            let idx = n_cold;
-                            cold_eids[idx] = eu;
-                            cold_cnt[idx] = 0;
-                            n_cold += 1;
-                            idx
-                        });
-                    let c = cold_cnt[pos];
-                    if c < 8 {
-                        cold_toks[pos][c] = t;
-                        cold_wts[pos][c] = wts_all[row + j];
-                        cold_cnt[pos] = c + 1;
-                    }
+                    cold.push(t, eu, wts_all[row + j]);
                 }
             }
         }
@@ -742,7 +721,7 @@ impl HybridMoeExec {
             top_k,
             rows[..m].iter().copied(),
         )?;
-        if n_cold > 0 {
+        if !cold.is_empty() {
             let act_b = m * self.cfg.hidden * 2;
             let source = self.expert_store.layer_source(moe_idx)?;
             let x_u16: &[u16] = cast_slice(&self.h_x_norm.as_bytes()[..act_b]);
@@ -752,11 +731,7 @@ impl HybridMoeExec {
                 &source,
                 self.cfg.cold_moe_spec(),
                 m,
-                n_cold,
-                |i| {
-                    let c = cold_cnt[i];
-                    (cold_eids[i], &cold_toks[i][..c], &cold_wts[i][..c])
-                },
+                cold.groups(),
                 x_u16,
                 y_u16,
             )?;

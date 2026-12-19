@@ -160,6 +160,7 @@ fn live_a770_moe_w4a16_down_m2_hc_inject_parity() {
     let (d_qw, d_sc) = (g.upload(&all_qw), g.upload(&all_sc));
     let (d_sh_qw, d_sh_sc) = (g.upload(&sh_qw), g.upload(&sh_sc));
     let (d_x_mid, d_sh_mid) = (g.upload(&h_x_mid), g.upload(&h_sh_mid));
+    let tok_hot_cnt = g.upload(&[4i32, 4]).addr;
     let groups = meta.upload_bufs(&mut g);
     let (d_xhc, d_mlp_post, d_sh_post) = (
         g.upload(&h_xhc_init),
@@ -175,6 +176,7 @@ fn live_a770_moe_w4a16_down_m2_hc_inject_parity() {
                 experts_qw: d_qw.addr,
                 experts_sc: d_sc.addr,
                 groups,
+                tok_hot_cnt,
                 x_hc: d_xhc.addr,
                 mlp_post: d_mlp_post.addr,
                 mlp_post_stride: 4,
@@ -570,7 +572,7 @@ fn live_a770_moe_router_stage1_with_shared_gu_parity() {
             (
                 find_esimd(
                     &cat,
-                    Some(HotKernel::FusedGateUpSiluVerifyM2Sk16),
+                    Some(HotKernel::FusedGateUpSiluVerifySk16 { m_idx: 0 }),
                     KernelUnit::W4a16Gemv,
                     "launch_fused_gate_up_silu_verify_slmILi2ELi16EE",
                 ),
@@ -879,5 +881,218 @@ fn live_a770_router_m1_512_and_m2_meta_parity() {
             max_abs_err_f32(&wts_ref, &wts_m2) <= 1e-6 && max_abs_err_f32(&sh_ref, &sh_m2) <= 1e-6
         );
     }
+    g.finish();
+}
+
+#[test]
+#[ignore = "requires live Intel Arc A770 GPU and compiled .zebin_pack"]
+fn live_a770_w4_verify_rows_match_single_token_reductions() {
+    check_w4_verify_rows(2048, 2048);
+    check_w4_verify_rows(8192, 2048);
+}
+
+fn check_w4_verify_rows(n: usize, k: usize) {
+    let mut g = GpuTestCtx::new();
+    let (qw, sc) = quantize_pack_w4a16_g128(&f32_vec(n * k, 5000, 0.04, 0.0), n, k);
+    let (weights, scales) = (g.upload(&qw), g.upload(&sc));
+    let x = g.upload(&f16_vec(k, 1000, 0.2).repeat(4));
+    let post = g.upload(&f32_vec(4, 300000, 0.6, 0.5));
+    let (y, hc) = (g.alloc(4 * n * 2), g.alloc(4 * 4 * n * 2));
+    let initial = f16_vec(4 * n, 200000, 0.3).repeat(4);
+    let mut project = |m: usize| {
+        g.write(hc, &initial);
+        let (w4, list) = (W4a16Kernels::new(&g.catalog), g.rt.compute().unwrap());
+        w4.w4a16_linear(
+            list,
+            x.addr,
+            weights.addr,
+            scales.addr,
+            y.addr,
+            m as i32,
+            n as i32,
+            k as i32,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        w4.w4a16_linear_hc_inject(
+            list,
+            &W4a16HcInjectArgs {
+                x: x.addr,
+                qweight: weights.addr,
+                scales: scales.addr,
+                x_hc: hc.addr,
+                hc_post: post.addr,
+                hc_post_stride: 0,
+                m: m as i32,
+                n: n as i32,
+                k: k as i32,
+            },
+            None,
+            &[],
+        )
+        .unwrap();
+        g.sync();
+        (
+            g.download::<u16>(y, m * n),
+            g.download::<u16>(hc, m * 4 * n),
+        )
+    };
+    let single = project(1);
+    let mut check = |m| {
+        let (linear, injected) = project(m);
+        assert_eq!(
+            linear
+                .iter()
+                .zip(single.0.iter().cycle())
+                .position(|(a, b)| a != b),
+            None,
+            "linear M={m} N={n} K={k}"
+        );
+        assert_eq!(
+            injected
+                .iter()
+                .zip(single.1.iter().cycle())
+                .position(|(a, b)| a != b),
+            None,
+            "HC inject M={m} N={n} K={k}"
+        );
+    };
+    check(2);
+    check(3);
+    check(4);
+    g.finish();
+}
+
+#[test]
+#[ignore = "requires live Intel Arc A770 and compiled kernel objects"]
+fn live_a770_qwen4_routed_down_matches_decode() {
+    const H: usize = 2048;
+    const I: usize = 512;
+    let mut g = GpuTestCtx::new();
+    let (qw, sc) = build_w4_expert_bank(4, H, I, 12000, 90000, 0.04);
+    let experts_qw = g.upload(&qw).addr;
+    let experts_sc = g.upload(&sc).addr;
+    let x_mid = g.upload(&f16_vec(4 * I, 410000, 0.25)).addr;
+    let residual = f16_vec(8 * H, 510000, 0.3);
+    let x_hc = g.upload(&residual);
+    let mlp_post = g.upload(&f32_vec(8, 710000, 0.5, 0.5)).addr;
+    let weights = g.upload(&[0.6f32, 0.4, 0.3, 0.7]);
+    let cat = Rc::clone(&g.catalog);
+    let moe = MoeKernels::new(&cat);
+    let mut reference = |second: [i32; 2]| {
+        let ids = g.upload(&[0, 1, second[0], second[1]]);
+        g.write(x_hc, &residual);
+        let mut step = |row: u64| {
+            moe.moe_w4a16_down_accum_hc_inject(
+                g.rt.compute().unwrap(),
+                &MoeDownAccumHcInjectArgs {
+                    x_mid: x_mid + row * (I * 4) as u64,
+                    experts_qw,
+                    experts_sc,
+                    active_expert_ids: ids.addr + row * 8,
+                    active_expert_weights: weights.addr + row * 8,
+                    x_hc: x_hc.addr + row * (8 * H) as u64,
+                    mlp_post: mlp_post + row * 16,
+                    shared_out: None,
+                    sh_post: None,
+                    shared_dn: None,
+                    num_active: 2,
+                    hidden: H as i32,
+                    inter: I as i32,
+                    split_k: 0,
+                },
+                None,
+                &[],
+            )
+            .unwrap();
+        };
+        step(0);
+        step(1);
+        g.sync();
+        g.download::<u16>(x_hc, 8 * H)
+    };
+    let distinct = reference([2, 3]);
+    let reversed = reference([1, 0]);
+    let tok_hot_cnt = g.upload(&[2i32, 2]).addr;
+    let mut compare = |meta: GroupedMoeMeta, expected: &[u16]| {
+        g.write(x_hc, &residual);
+        let groups = meta.upload_bufs(&mut g);
+        moe.moe_w4a16_down_mb_hc_inject(
+            g.rt.compute().unwrap(),
+            &MoeDownMbHcInjectArgs {
+                x_mid,
+                experts_qw,
+                experts_sc,
+                groups,
+                tok_hot_cnt,
+                x_hc: x_hc.addr,
+                mlp_post,
+                mlp_post_stride: 4,
+                shared_out: None,
+                sh_post: None,
+                sh_post_stride: 0,
+                shared_dn: None,
+                m: 2,
+                num_groups: meta.slots.len() as i32,
+                hidden: H as i32,
+                inter: I as i32,
+                split_k: 0,
+            },
+            None,
+            &[],
+        )
+        .unwrap();
+        g.sync();
+        let got = g.download::<u16>(x_hc, 8 * H);
+        assert_eq!(
+            expected.iter().zip(&got).position(|(x, y)| x != y),
+            None,
+            "first differing HC lane"
+        );
+    };
+    compare(
+        GroupedMoeMeta::from_routes(
+            4,
+            2,
+            2,
+            8,
+            [
+                (0, 0, 0, 0.6),
+                (0, 1, 1, 0.4),
+                (1, 0, 2, 0.3),
+                (1, 1, 3, 0.7),
+            ],
+        ),
+        &distinct,
+    );
+    compare(
+        GroupedMoeMeta::from_groups(
+            &[
+                (1, &[(0, 1, 0.4)]),
+                (0, &[(0, 0, 0.6)]),
+                (2, &[(1, 2, 0.3)]),
+                (3, &[(1, 3, 0.7)]),
+            ],
+            8,
+        ),
+        &distinct,
+    );
+    compare(
+        GroupedMoeMeta::from_routes(
+            4,
+            2,
+            2,
+            8,
+            [
+                (0, 0, 0, 0.6),
+                (0, 1, 1, 0.4),
+                (1, 0, 1, 0.3),
+                (1, 1, 0, 0.7),
+            ],
+        ),
+        &reversed,
+    );
     g.finish();
 }

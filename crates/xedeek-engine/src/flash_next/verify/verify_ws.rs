@@ -1,4 +1,4 @@
-//! Standalone lazy `VerifyWorkspace` (`0 B` VRAM when unused) for `M=2..8`
+//! Standalone lazy `VerifyWorkspace` (`0 B` VRAM when unused) for `M=1..8`
 //! speculative verification, device-side hot MoE batch grouping, and GDN/QSA/PLE rollback.
 
 use crate::policy::{eplb::EplbRounds, SwapDecision};
@@ -6,10 +6,10 @@ use xedeek_l0::{DeviceBuffer, Event, EventPool, GdnKernels, PinnedHostBuffer};
 
 use crate::causal_target::{capture_aux_slice, ExpertQuant};
 use crate::dflash2::runner::DFlash2Runner;
+use crate::flash_next::decode::moe::{run_single_moe_step, SingleMoeRoutes};
 use crate::flash_next::decode::{run_batched_moe_step, BatchMoeStepOpts};
 use crate::flash_next::kernels::qsa_indexer_prep_qk;
 use crate::flash_next::loader::experts::{execute_expert_swap, ExpertSwapMode};
-use crate::flash_next::model_config_types::OP_TAG_LM_HEAD_ARGMAX;
 use crate::flash_next::model_types::{BatchDecodeScratch, LoadedModel};
 pub use crate::flash_next::moe_packs::GPU_VERIFY_TOPK;
 pub(crate) use crate::flash_next::moe_packs::{
@@ -19,6 +19,7 @@ pub(crate) use crate::flash_next::moe_packs::{
 };
 use crate::flash_next::prep::budget::MAX_VERIFY_M;
 use crate::flash_next::runtime_ops::ensure_kv_backing_for_range;
+use crate::flash_next::runtime_ple_lm::{run_target_lm_head, TargetReadout};
 use crate::EngineError;
 
 struct GdnReplayBuffers {
@@ -36,9 +37,6 @@ struct VerifyGpuBuffers {
     d_qsa_replay_qk: Option<DeviceBuffer>,
     d_ple_conv_hist_snap: Option<DeviceBuffer>,
     batch_moe: BatchDecodeScratch,
-    d_verify_logits_f16: DeviceBuffer,
-    d_verify_topk_vals: DeviceBuffer,
-    d_verify_topk_ids: DeviceBuffer,
     ev_gdn_src_ready: Event,
     ev_gdn_snap_stages: [Event; 3],
 }
@@ -133,10 +131,12 @@ impl GdnVerifyMode {
     }
 }
 
+pub(crate) const MAX_FUSED_VERIFY_M: usize = 4;
+
 /// Returns whether `m` is eligible for `M=1..4` fused verify epilogues (`attn_hc`, `ab_conv1d`, `shared_gu`, `shared_dn`).
 #[must_use]
 pub(crate) const fn supports_fused_verify_m1_4(m: usize) -> bool {
-    m >= 1 && m <= 4
+    m >= 1 && m <= MAX_FUSED_VERIFY_M
 }
 
 /// Standalone lazy workspace for speculative batch verification and rollback.
@@ -229,7 +229,7 @@ impl VerifyWorkspace {
         model.ensure_gdn_rec_alt()?;
         let ctx = model.runtime.context().clone();
         let cfg = &model.config;
-        let (hidden, vocab) = (cfg.hidden_size as usize, cfg.active_lm_head_vocab as usize);
+        let hidden = cfg.hidden_size as usize;
         let alloc = |n| DeviceBuffer::alloc_aligned(&ctx, n);
         let d_aux_hidden = alloc((MAX_VERIFY_M * aux_layer_ids.len().max(1) * hidden * 2).max(64))?;
 
@@ -299,9 +299,6 @@ impl VerifyWorkspace {
             d_qsa_replay_qk,
             d_ple_conv_hist_snap,
             batch_moe: BatchDecodeScratch::alloc(&ctx, topk_bytes)?,
-            d_verify_logits_f16: alloc(MAX_VERIFY_M * vocab * 2)?,
-            d_verify_topk_vals: alloc(topk_bytes)?,
-            d_verify_topk_ids: alloc(topk_bytes)?,
             ev_gdn_src_ready,
             ev_gdn_snap_stages,
         });
@@ -367,16 +364,16 @@ impl VerifyWorkspace {
                 self.last_verify_m
             )));
         }
-        self.record_committed_routes(model, n_valid)?;
         let gdn_mode = self.last_verify_gdn_mode;
+        if gdn_mode == GdnVerifyMode::PingPongM2 && n_valid == 0 {
+            return Err(EngineError::Runtime(
+                "commit_verify(n_valid=0) unsupported in M=2 GDN ping-pong mode".into(),
+            ));
+        }
+        self.record_committed_routes(model, n_valid)?;
         self.last_verify_gdn_mode = GdnVerifyMode::Standard;
         match gdn_mode {
             GdnVerifyMode::PingPongM2 => {
-                if n_valid == 0 {
-                    return Err(EngineError::Runtime(
-                        "commit_verify(n_valid=0) unsupported in M=2 GDN ping-pong mode".into(),
-                    ));
-                }
                 if n_valid == self.last_verify_m {
                     model.gdn_rec_swapped = !model.gdn_rec_swapped;
                     self.last_verify_straddled_migration = false;
@@ -465,13 +462,16 @@ impl VerifyWorkspace {
         slot: i32,
         mixed_addr: u64,
         m_i32: i32,
+        row: usize,
     ) -> Result<(), EngineError> {
         let list = model.runtime.compute()?;
         capture_aux_slice(
             &model.catalog,
             list,
             mixed_addr,
-            self.d_aux_hidden_addr(),
+            self.d_aux_hidden_addr()
+                + (row * model.config.hidden_size as usize * self.aux_plan.num_aux() as usize * 2)
+                    as u64,
             m_i32,
             model.config.hidden_size as i32,
             self.aux_plan.num_aux(),
@@ -484,16 +484,16 @@ impl VerifyWorkspace {
         &self,
         model: &LoadedModel,
         gdn_idx: usize,
-        record_replay: bool,
+        replay_row: Option<usize>,
     ) -> Result<(u64, u64, u64), EngineError> {
         let gpu = self.gpu()?;
-        if !record_replay {
+        let Some(row) = replay_row else {
             return Ok((
                 model.ws.gdn_qkv.addr,
                 model.ws.gdn_a.addr,
                 model.ws.gdn_b.addr,
             ));
-        }
+        };
         let (gdn_qkv, gdn_vh) = (
             model.config.gdn_qkv_dim() as usize,
             model.config.gdn_num_v_heads as usize,
@@ -502,10 +502,11 @@ impl VerifyWorkspace {
             .gdn_replay
             .as_ref()
             .ok_or_else(|| EngineError::Runtime("GDN replay buffers unallocated".into()))?;
+        let base = gdn_idx * MAX_VERIFY_M + row;
         Ok((
-            gdn.replay_qkv.device_addr() + (gdn_idx * MAX_VERIFY_M * gdn_qkv * 2) as u64,
-            gdn.replay_a.device_addr() + (gdn_idx * MAX_VERIFY_M * gdn_vh * 2) as u64,
-            gdn.replay_b.device_addr() + (gdn_idx * MAX_VERIFY_M * gdn_vh * 2) as u64,
+            gdn.replay_qkv.device_addr() + (base * gdn_qkv * 2) as u64,
+            gdn.replay_a.device_addr() + (base * gdn_vh * 2) as u64,
+            gdn.replay_b.device_addr() + (base * gdn_vh * 2) as u64,
         ))
     }
 
@@ -514,18 +515,18 @@ impl VerifyWorkspace {
         model: &LoadedModel,
         qsa_idx: usize,
         has_idx: bool,
-        record_replay: bool,
+        replay_row: Option<usize>,
     ) -> Result<u64, EngineError> {
-        let rqk_addr = (has_idx && record_replay)
+        let rqk_addr = has_idx
             .then_some(self.gpu()?.d_qsa_replay_qk.as_ref())
             .flatten()
             .map(DeviceBuffer::device_addr);
         let idx_qk_dim =
             ((model.config.qsa_indexer_heads + 1) * model.config.qsa_indexer_head_dim) as usize;
-        Ok(match rqk_addr {
-            Some(base) => {
+        Ok(match rqk_addr.zip(replay_row) {
+            Some((base, row)) => {
                 self.qsa_replayed = true;
-                base + (qsa_idx * MAX_VERIFY_M * idx_qk_dim * 2) as u64
+                base + ((qsa_idx * MAX_VERIFY_M + row) * idx_qk_dim * 2) as u64
             }
             None => model.ws.qsa_idx_qk_f16.addr,
         })
@@ -540,35 +541,26 @@ impl VerifyWorkspace {
         out_topk_vals: Option<&mut [f32]>,
         out_topk_ids: Option<&mut [i32]>,
     ) -> Result<(), EngineError> {
-        let (m_i32, vocab) = (m as i32, model.config.active_lm_head_vocab as i32);
         let gpu = self.gpu_mut()?;
+        run_target_lm_head(model, m as i32, TargetReadout::TopK64)?;
         let list = model.runtime.compute()?;
-        list.set_profile_tag(OP_TAG_LM_HEAD_ARGMAX);
-        let logits_addr = gpu.d_verify_logits_f16.device_addr();
-        crate::lm_head::dispatch_lm_head_topk64_f16(
-            &model.catalog,
-            list,
-            &model.lm_head,
-            model.ws.norm.addr,
-            logits_addr,
-            gpu.d_verify_topk_vals.device_addr(),
-            gpu.d_verify_topk_ids.device_addr(),
-            m_i32,
-            vocab,
-        )?;
         let n_bytes = m * GPU_VERIFY_TOPK * 4;
         if out_topk_vals.is_some() {
-            list.copy_d2h(
+            model.ws.argmax_vals.copy_d2h(
+                &model.workspace_arena,
+                list,
                 &mut gpu.batch_moe.h_topk_vals,
-                &gpu.d_verify_topk_vals,
+                0,
                 n_bytes,
                 None,
                 &[],
             )?;
         }
-        list.copy_d2h(
+        model.ws.argmax_idxs.copy_d2h(
+            &model.workspace_arena,
+            list,
             &mut gpu.batch_moe.h_topk_ids,
-            &gpu.d_verify_topk_ids,
+            0,
             n_bytes,
             None,
             &[],
@@ -582,7 +574,7 @@ impl VerifyWorkspace {
         Ok(())
     }
 
-    /// Computes LM head + 32-WG 2-stage FP16 argmax for greedy verification (`-0.21 ms` vs 1-WG topk64).
+    /// Computes the same target argmax as single-token decode for every verified row.
     pub(crate) fn compute_lm_head_argmax(
         &mut self,
         model: &mut LoadedModel,
@@ -591,65 +583,26 @@ impl VerifyWorkspace {
         t_lm: std::time::Instant,
         out_argmax_ids: &mut [i32],
     ) -> Result<(), EngineError> {
-        let (m_i32, vocab) = (m as i32, model.config.active_lm_head_vocab as i32);
-        let logits_addr = self.gpu()?.d_verify_logits_f16.device_addr();
-        if vocab >= 32_768 && (vocab % 64) == 0 && logits_addr.is_multiple_of(64) {
-            const OUT_OFF: usize = 1024;
-            let gpu = self.gpu_mut()?;
-            let list = model.runtime.compute()?;
-            list.set_profile_tag(OP_TAG_LM_HEAD_ARGMAX);
-            model.lm_head.linear_f16(
-                &model.catalog,
-                list,
-                model.ws.norm.addr,
-                logits_addr,
-                m_i32,
-            )?;
-            let scratch_vals = gpu.d_verify_topk_vals.device_addr();
-            let scratch_idxs = gpu.d_verify_topk_ids.device_addr();
-            xedeek_l0::MiscKernels::new(&model.catalog).gpu_argmax_f16_2stage(
-                list,
-                logits_addr,
-                scratch_idxs + OUT_OFF as u64,
-                None,
-                scratch_vals,
-                scratch_idxs,
-                m_i32,
-                vocab,
-                None,
-                &[],
-            )?;
-            let n_bytes = m * 4;
-            list.copy_d2h_at(
-                &mut gpu.batch_moe.h_topk_ids,
-                0,
-                &gpu.d_verify_topk_ids,
-                OUT_OFF,
-                n_bytes,
-                None,
-                &[],
-            )?;
-            list.synchronize()?;
-            if record_replay {
-                model.step_tracker.record_lm_head(t_lm.elapsed());
-            }
-            out_argmax_ids[..m].copy_from_slice(bytemuck::cast_slice(
-                &gpu.batch_moe.h_topk_ids.as_bytes()[..n_bytes],
-            ));
-            return Ok(());
-        }
-        let mut topk_ids = [0i32; MAX_VERIFY_M * GPU_VERIFY_TOPK];
-        self.compute_lm_head_topk64(
-            model,
-            m,
-            record_replay,
-            t_lm,
+        let gpu = self.gpu_mut()?;
+        run_target_lm_head(model, m as i32, TargetReadout::Argmax)?;
+        let list = model.runtime.compute()?;
+        let n_bytes = m * 4;
+        model.ws.out_token.copy_d2h(
+            &model.workspace_arena,
+            list,
+            &mut gpu.batch_moe.h_topk_ids,
+            0,
+            n_bytes,
             None,
-            Some(&mut topk_ids[..m * GPU_VERIFY_TOPK]),
+            &[],
         )?;
-        for (i, dst) in out_argmax_ids.iter_mut().take(m).enumerate() {
-            *dst = topk_ids[i * GPU_VERIFY_TOPK];
+        list.synchronize()?;
+        if record_replay {
+            model.step_tracker.record_lm_head(t_lm.elapsed());
         }
+        out_argmax_ids[..m].copy_from_slice(bytemuck::cast_slice(
+            &gpu.batch_moe.h_topk_ids.as_bytes()[..n_bytes],
+        ));
         Ok(())
     }
 
@@ -658,20 +611,34 @@ impl VerifyWorkspace {
         model: &mut LoadedModel,
         layer: usize,
         m: usize,
-        record_replay: bool,
+        replay_row: Option<usize>,
     ) -> Result<(), EngineError> {
+        let gpu = self
+            .gpu
+            .as_mut()
+            .ok_or_else(|| EngineError::Runtime("VerifyWorkspace uninitialized".into()))?;
+        // The grouped down projection rounds intermediate results differently at M=1.
+        if m == 1 {
+            // Order slot reads after the previous round's copy-queue promotion.
+            if self.promo_ev_pending {
+                model.runtime.compute()?.barrier(None, &[&model.ev_promo])?;
+                self.promo_ev_pending = false;
+            }
+            let routes = if let Some(row) = replay_row {
+                SingleMoeRoutes::Verify(&mut self.last_verify_routes[layer * MAX_VERIFY_M + row])
+            } else {
+                SingleMoeRoutes::Prefill
+            };
+            return run_single_moe_step(model, layer, routes);
+        }
         let top_k = model.config.num_experts_per_tok;
         let opts = BatchMoeStepOpts {
             layer,
             m,
             allow_fused_verify: true,
             fuse_hc_inject: model.dn_quant == ExpertQuant::W4A16G128 && model.config.hc_count == 4,
-            record_metrics: record_replay,
+            record_metrics: replay_row.is_some(),
         };
-        let gpu = self
-            .gpu
-            .as_mut()
-            .ok_or_else(|| EngineError::Runtime("VerifyWorkspace uninitialized".into()))?;
         let routes = &mut self.last_verify_routes;
         run_batched_moe_step(
             model,
@@ -679,8 +646,8 @@ impl VerifyWorkspace {
             opts,
             &mut self.promo_ev_pending,
             |t, row_ids, residency| {
-                if record_replay {
-                    routes[layer * MAX_VERIFY_M + t].capture(row_ids);
+                if let Some(row) = replay_row {
+                    routes[layer * MAX_VERIFY_M + row + t].capture(row_ids);
                 } else {
                     residency.record_prefill_token(layer as u32, row_ids, top_k)?;
                 }
@@ -1091,6 +1058,65 @@ impl VerifyWorkspace {
 mod tests {
     use super::*;
     use crate::flash_next::decode::supports_fused_verify_mb;
+
+    #[test]
+    #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model"]
+    fn q8_verify_rows_preserve_target_scores() -> Result<(), EngineError> {
+        use crate::flash_next::prefill::prefill_tokens;
+        use crate::{load_flash_next_model, FlashNextLoadOptions};
+        use std::{path::PathBuf, time::Instant};
+
+        let dir = PathBuf::from(std::env::var_os("XEDEEK_TEST_MODEL_DIR").expect("model root"))
+            .join("qwen4-35b-a3b");
+        let opts = FlashNextLoadOptions {
+            hot_experts_per_layer: Some(128),
+            enable_eplb: false,
+            ..FlashNextLoadOptions::default()
+        };
+        let mut model = load_flash_next_model(&dir, &opts)?;
+        let mut vws = VerifyWorkspace::new();
+        vws.ensure_allocated(&mut model, &[])?;
+        let prompt = [100, 101, 102, 103, 104, 105, 106, 107];
+        let (winner, logits) = prefill_tokens(&mut model, &prompt, 0, true, true)?;
+        let score = logits.unwrap()[winner as usize];
+
+        // Duplicate the normalized row so the comparison only exercises the readout.
+        let norm = model.ws.norm;
+        let bytes = model.config.hidden_size as usize * 2;
+        let list = model.runtime.compute()?;
+        norm.copy_d2h(
+            &model.workspace_arena,
+            list,
+            &mut model.h_x_norm,
+            0,
+            bytes,
+            None,
+            &[],
+        )?;
+        norm.offset_bytes(bytes).copy_h2d(
+            &mut model.workspace_arena,
+            list,
+            &model.h_x_norm,
+            0,
+            bytes,
+            None,
+            &[],
+        )?;
+
+        let mut vals = [0.0; 2 * GPU_VERIFY_TOPK];
+        let mut ids = [-1; 2 * GPU_VERIFY_TOPK];
+        let mut argmax = [-1; 2];
+        let now = Instant::now();
+        vws.compute_lm_head_topk64(&mut model, 2, false, now, Some(&mut vals), Some(&mut ids))?;
+        vws.compute_lm_head_argmax(&mut model, 2, false, now, &mut argmax)?;
+        assert_eq!(argmax, [winner; 2]);
+        assert_eq!([ids[0], ids[GPU_VERIFY_TOPK]], argmax);
+        assert_eq!(
+            [vals[0].to_bits(), vals[GPU_VERIFY_TOPK].to_bits()],
+            [score.to_bits(); 2]
+        );
+        Ok(())
+    }
 
     #[test]
     fn aux_capture_plan_maps_each_layer_to_next_layer_hc_input_mix_and_handles_final_layer() {

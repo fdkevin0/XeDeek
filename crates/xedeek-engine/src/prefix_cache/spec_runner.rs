@@ -12,10 +12,7 @@ use crate::dflash2::DFlash2Runner;
 use crate::flash_next::model_types::LoadedModel;
 use crate::flash_next::prefill::prefill_tokens;
 use crate::flash_next::prep::budget::MAX_VERIFY_M;
-use crate::flash_next::spec_decode::{
-    sample_tail_from_vws, SpeculativeBackend, SpeculativeDecoder, SpeculativeStats,
-};
-use crate::flash_next::verify::{prefill_prompt_with_aux, prefill_prompt_with_mtp};
+use crate::flash_next::spec_decode::{SpeculativeBackend, SpeculativeDecoder, SpeculativeStats};
 use crate::spec_driver::{
     initial_recent, ms_since, new_sampler_from_params, prefill_tail_len, sample_or_argmax,
     SpecContinuation, SpecIndexes,
@@ -224,36 +221,25 @@ where
             cache_plan,
             allow_nvme,
         )?;
-        let tail_len = prefill_tail_len(prompt_ids.len() - off);
-        let (argmax_tok, aux_tail) = match &mut spec.backend {
-            SpeculativeBackend::DFlash2(dflash2) => {
-                let argmax = prefill_prompt_with_aux(
-                    model,
-                    &mut spec.vws,
-                    dflash2,
-                    &prompt_ids[off..],
-                    off,
-                )?;
-                let last_take = ((tail_len - 1) % MAX_VERIFY_M) + 1;
-                let aux = cache.capture_tail_aux(
-                    model,
-                    &spec.vws,
-                    dflash2,
-                    prompt_ids.len() - last_take,
-                    last_take,
-                )?;
-                (argmax, aux)
-            }
-            SpeculativeBackend::Qwen4Mtp(mtp, _) => {
-                mtp.reset_context(off);
-                let argmax =
-                    prefill_prompt_with_mtp(model, &mut spec.vws, mtp, &prompt_ids[off..], off)?;
-                (argmax, None)
-            }
-        };
-        let tok = match sampler.as_mut() {
-            Some(smp) => sample_tail_from_vws(&spec.vws, tail_len, smp, &mut recent_tokens)?,
-            None => argmax_tok,
+        let (tok, argmax_tok) = spec.prefill_prompt(
+            model,
+            &prompt_ids[off..],
+            off,
+            sampler.as_mut(),
+            &mut recent_tokens,
+        )?;
+        let aux_tail = if let Some(dflash2) = spec.dflash2() {
+            let tail_len = prefill_tail_len(prompt_ids.len() - off);
+            let last_take = ((tail_len - 1) % MAX_VERIFY_M) + 1;
+            cache.capture_tail_aux(
+                model,
+                &spec.vws,
+                dflash2,
+                prompt_ids.len() - last_take,
+                last_take,
+            )?
+        } else {
+            None
         };
         stats.prefill_ms = ms_since(tp0);
         (tok, Some((argmax_tok, aux_tail)))
@@ -361,4 +347,71 @@ where
         outcome,
         next_argmax,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{load_flash_next_model, spec_decode::SpecDecodeConfig, FlashNextLoadOptions};
+    use std::path::PathBuf;
+
+    #[test]
+    #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model with embedded MTP"]
+    fn mtp_streams_the_full_vocab_first_draw_but_caches_the_target_argmax(
+    ) -> Result<(), EngineError> {
+        let dir = PathBuf::from(std::env::var_os("XEDEEK_TEST_MODEL_DIR").expect("model root"))
+            .join("qwen4-35b-a3b");
+        let opts = FlashNextLoadOptions {
+            hot_experts_per_layer: Some(128),
+            enable_eplb: false,
+            ..FlashNextLoadOptions::default()
+        };
+        let mut model = load_flash_next_model(&dir, &opts)?;
+        let mut spec = SpeculativeDecoder::new(&mut model, &dir, SpecDecodeConfig::default())?;
+        let mut cache = PrefixCacheManager::new(&dir, &mut model, &opts, None)?;
+        let prompt = [
+            100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115,
+        ];
+        let sampling = SamplingParams {
+            temperature: 3.0,
+            seed: 42,
+            ..SamplingParams::greedy()
+        };
+
+        let (argmax, logits) = prefill_tokens(&mut model, &prompt, 0, true, true)?;
+        let (first, _) = spec.generate(&mut model, &prompt, 1, -1, &sampling)?;
+        // An accidental return to sampling the verifier's Top-64 cannot produce this token.
+        let mut logits = logits.unwrap();
+        let score = logits[first[0] as usize];
+        let (_, cutoff, _) = logits.select_nth_unstable_by(63, |a, b| b.total_cmp(a));
+        assert!(score < *cutoff);
+
+        let (direct, stats) =
+            spec.generate_stream(&mut model, &prompt, 4, first[0], &sampling, |_| true)?;
+        assert_eq!(direct, first);
+        assert_eq!(stats.verify_rounds, 0);
+        let mut streamed = Vec::new();
+        let out = run_speculative_with_cache(
+            &mut model,
+            &mut spec,
+            &mut cache,
+            &prompt,
+            &PromptCachePlan::default(),
+            4,
+            StopTokens::new(-1, &first),
+            &sampling,
+            |batch| {
+                streamed.extend_from_slice(batch);
+                true
+            },
+        )?;
+        assert_eq!(streamed, first);
+        assert_eq!(out.generated, first);
+        assert!(!out.stats.cancelled);
+        assert_eq!(out.stats.verify_rounds, 0);
+        let hit = cache.lookup_and_restore(&mut model, &prompt, false, None)?;
+        assert_eq!(hit.cached_tokens, prompt.len());
+        assert_eq!(hit.exact_next_token, Some(argmax));
+        Ok(())
+    }
 }

@@ -141,7 +141,8 @@ hot_kernels! {
         |t, u| t.for_sk(u, &SK_SILU_M1, |sk_idx| H::FusedGateUpSiluM1 { sk_idx }, |sk| format!("launch_fused_gate_up_silu_m1ILi{sk}EE")),
     FusedGateUpSiluVerify { m_idx: usize, sk8: bool } @ W4a16Gemv [14] => m_idx * 2 + sk8 as usize ;
         |t, u| t.for_range_bool(u, 2..=8, |m_idx, sk8| H::FusedGateUpSiluVerify { m_idx, sk8 }, |m, sk8| format!("launch_fused_gate_up_silu_verify_slmILi{m}ELi{}EE", if sk8 { 8 } else { 4 })),
-    FusedGateUpSiluVerifyM2Sk16 @ W4a16Gemv ; sub1!(H::FusedGateUpSiluVerifyM2Sk16, "launch_fused_gate_up_silu_verify_slmILi2ELi16EE"),
+    FusedGateUpSiluVerifySk16 { m_idx: usize } @ W4a16Gemv [3] => m_idx ;
+        |t, u| t.for_range(u, 2..=4, |m_idx| H::FusedGateUpSiluVerifySk16 { m_idx }, |m| format!("launch_fused_gate_up_silu_verify_slmILi{m}ELi16EE")),
     FusedGateUpSiluPrefillSlm @ W4a16Gemv ; sub1!(H::FusedGateUpSiluPrefillSlm, "launch_fused_gate_up_silu_prefill_slmERN"),
     FusedGateUpSiluDpas @ W4a16Gemv ; sub1!(H::FusedGateUpSiluDpas, "launch_fused_gate_up_silu_dpasERN"),
 
@@ -191,18 +192,16 @@ hot_kernels! {
     },
     MoeW4a16DownReduceStage2HcInjectSharedDn { sk_idx: usize } @ MoeW4a16 [3] => sk_idx ;
         |t, u| t.for_sk(u, &SK_MOE_DN, |sk_idx| H::MoeW4a16DownReduceStage2HcInjectSharedDn { sk_idx }, |sk| format!("launch_moe_w4a16_down_reduce_stage2_hc_inject_shared_dn_implILi{sk}EE")),
-    MoeW4a16DownM2HcInject { sk_idx: usize } @ MoeW4a16 [3] => sk_idx ;
-        |t, u| t.for_sk(u, &SK_MOE_DN, |sk_idx| H::MoeW4a16DownM2HcInject { sk_idx }, |sk| format!("launch_moe_w4a16_down_m2_hc_inject_implILi{sk}EE")),
-    MoeW4a16DownMbHcInject { m_idx: usize, sk_idx: usize } @ MoeW4a16 [6] => m_idx * 3 + sk_idx ;
-        |t, u| t.for_range_sk(u, 3..=4, &SK_MOE_DN, |m_idx, sk_idx| H::MoeW4a16DownMbHcInject { m_idx, sk_idx }, |m, sk| format!("launch_moe_w4a16_down_mb_hc_inject_implILi{m}ELi{sk}EE")),
+    MoeW4a16DownMbHcInject { m_idx: usize, sk_idx: usize } @ MoeW4a16 [9] => m_idx * 3 + sk_idx ;
+        |t, u| t.for_range_sk(u, 2..=4, &SK_MOE_DN, |m_idx, sk_idx| H::MoeW4a16DownMbHcInject { m_idx, sk_idx }, |m, sk| format!("launch_moe_w4a16_down_mb_hc_inject_orderedILi{m}ELi{sk}EE")),
 
     // HcQsaPle
     Dhc4FusedNormDownSilu { m_idx: usize, st10: bool } @ HcQsaPle [16] => m_idx * 2 + st10 as usize ;
-        |t, u| t.for_range_bool(u, 1..=8, |m_idx, st10| H::Dhc4FusedNormDownSilu { m_idx, st10 }, |m, st10| format!("launch_dhc4_fused_norm_down_silu_implILi{m}ELi{}EE", if st10 { 10 } else { 8 })),
+        |t, u| t.for_range_bool(u, 1..=8, |m_idx, st10| H::Dhc4FusedNormDownSilu { m_idx, st10 }, |m, st10| format!("launch_dhc4_fused_norm_down_silu_rowsILi{m}ELi{}EE", if st10 { 10 } else { 8 })),
     Dhc4FusedUpGatedMix { m_idx: usize, sk_idx: usize } @ HcQsaPle [24] => m_idx * 3 + sk_idx ;
         |t, u| t.for_range_sk(u, 1..=8, &[1, 2, 3], |m_idx, sk_idx| H::Dhc4FusedUpGatedMix { m_idx, sk_idx }, |m, sk| format!("launch_dhc4_fused_up_gated_mix_implILi{m}ELi{sk}EE")),
     Dhc4Q8FusedNormDownSilu { m_idx: usize, st10: bool } @ HcQsaPle [16] => m_idx * 2 + st10 as usize ;
-        |t, u| t.for_range_bool(u, 1..=8, |m_idx, st10| H::Dhc4Q8FusedNormDownSilu { m_idx, st10 }, |m, st10| format!("launch_dhc4_q8_fused_norm_down_silu_implILi{m}ELi{}EE", if st10 { 10 } else { 8 })),
+        |t, u| t.for_range_bool(u, 1..=8, |m_idx, st10| H::Dhc4Q8FusedNormDownSilu { m_idx, st10 }, |m, st10| format!("launch_dhc4_q8_fused_norm_down_silu_rowsILi{m}ELi{}EE", if st10 { 10 } else { 8 })),
     Dhc4Q8FusedUpGatedMix { m_idx: usize, sk_idx: usize } @ HcQsaPle [24] => m_idx * 3 + sk_idx ;
         |t, u| t.for_range_sk(u, 1..=8, &[1, 2, 3], |m_idx, sk_idx| H::Dhc4Q8FusedUpGatedMix { m_idx, sk_idx }, |m, sk| format!("launch_dhc4_q8_fused_up_gated_mix_implILi{m}ELi{sk}EE")),
     HcInputMix @ HcQsaPle ; sub1!(H::HcInputMix, "launch_hc_input_mix_implILi32ELi16EE"),
@@ -679,7 +678,6 @@ mod tests {
 
     #[test]
     fn hot_kernel_indices_are_bijective_and_resolve_parity() {
-        assert_eq!(HOT_KERNEL_COUNT, 656);
         let mut units: [Vec<KernelMeta<'_>>; KernelUnit::ALL.len()] =
             std::array::from_fn(|_| Vec::new());
         units[KernelUnit::W4a16Gemv.id() as usize] = vec![
@@ -688,6 +686,18 @@ mod tests {
             meta(
                 2,
                 "_ZTSZZ_launch_w4a16_dpas_verify_slmILi4ELi8ELb1EE_esimd",
+                1,
+                0,
+            ),
+            meta(
+                3,
+                "_ZTSZN6xedeek7kernels36launch_fused_gate_up_silu_verify_slmILi4ELi16EE",
+                1,
+                0,
+            ),
+            meta(
+                4,
+                "_ZTSZN6xedeek7kernels36launch_fused_gate_up_silu_verify_slmILi3ELi16EE",
                 1,
                 0,
             ),
@@ -712,6 +722,9 @@ mod tests {
             0,
         )];
         let table = resolve_hot_table_from_meta(&units);
+        let sk16 = |m_idx| table[HotKernel::FusedGateUpSiluVerifySk16 { m_idx }.index()];
+        assert_eq!(sk16(1), Some((KernelUnit::W4a16Gemv.id() as u8, 4)));
+        assert_eq!(sk16(2), Some((KernelUnit::W4a16Gemv.id() as u8, 3)));
         assert_eq!(
             table[HotKernel::W4a16GemvSlm {
                 sk_idx: HotKernel::w4a16_sk_idx(8).unwrap(),

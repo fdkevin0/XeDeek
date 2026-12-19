@@ -1,7 +1,7 @@
 //! MoE W3A16/W4A16 expert GEMV and hot-pack device launcher wrappers.
 
 use crate::catalog::ComputeSink;
-use crate::error::L0Result;
+use crate::error::{L0Error, L0Result};
 use crate::event::Event;
 use crate::hot_kernels::HotKernel;
 use crate::ops_common::{ceil_div, check_moe_dims, wg_tiles_slm, SplitKPolicy};
@@ -56,7 +56,7 @@ define_args! {
         "Hidden width (`> 0`, `% 16 == 0`)." hidden: i32,
         "Intermediate width (`> 0`, `% 128 == 0`)." inter: i32,
         "Optional residual add `[hidden]` FP16." residual_add: Option<u64>,
-        "Split-K override (`<= 0` = auto)." split_k: i32,
+        "Split-K override (`<= 0` = auto). The effective split must be 1, 2, or 4." split_k: i32,
     }
 
     /// Typed arguments for [`MoeKernels::moe_w4a16_down_accum_hc_inject`].
@@ -74,7 +74,7 @@ define_args! {
         "Active expert count (`> 0`)." num_active: i32,
         "Hidden width (`> 0`, `% 16 == 0`)." hidden: i32,
         "Intermediate width (`> 0`, `% 128 == 0`)." inter: i32,
-        "Split-K override (`<= 0` = auto)." split_k: i32,
+        "Split-K override (`<= 0` = auto). The effective split must be 1, 2, or 4." split_k: i32,
     }
 
     /// Typed arguments for [`MoeKernels::moe_w4a16_down_reduce_stage2_hc_inject`].
@@ -110,7 +110,7 @@ define_args! {
         "Active experts per token (`top_k > 0`)." top_k: i32,
         "Hidden width (`> 0`, `% 16 == 0`)." hidden: i32,
         "Shared intermediate width (`> 0`, `% 128 == 0`)." inter: i32,
-        "Split-K override (`<= 0` = auto)." split_k: i32,
+        "Split-K override (`<= 0` = auto). The effective split must be 1, 2, or 4." split_k: i32,
     }
 
     /// Typed arguments for [`MoeKernels::moe_w4a16_down_mb_hc_inject`].
@@ -118,7 +118,8 @@ define_args! {
         "Input intermediate activations." x_mid: u64,
         "Packed expert down weights." experts_qw: u64,
         "Expert FP16 scales." experts_sc: u64,
-        "Grouped-batch metadata pointers." groups: MoeGroupBufs,
+        "Dense pair IDs in token and hot-rank order, up to 16 per row." groups: MoeGroupBufs,
+        "Number of active hot pairs for each token." tok_hot_cnt: u64,
         "4-stream HC residual state `[m, 4, hidden]` FP16." x_hc: u64,
         "Routed MLP post-injection weights `[m, 4]` FP32." mlp_post: u64,
         "Row stride in `mlp_post`." mlp_post_stride: i32,
@@ -130,7 +131,7 @@ define_args! {
         "Number of active expert groups (`> 0`)." num_groups: i32,
         "Hidden width (`> 0`, `% 16 == 0`)." hidden: i32,
         "Intermediate width (`> 0`, `% 128 == 0`)." inter: i32,
-        "Split-K override (`<= 0` = auto)." split_k: i32,
+        "Split-K override (`<= 0` = auto). The effective split must be 1, 2, or 4." split_k: i32,
     }
 
     /// Typed arguments for [`MoeKernels::moe_build_prefill_hot_meta_dev`].
@@ -162,19 +163,18 @@ const fn reduce_stage2_geom(hidden: i32) -> (bool, i32, i32) {
 }
 
 #[inline]
-const fn w4_down_geom(
+fn w4_down_geom(
     hidden: i32,
     inter: i32,
     split_k: i32,
     max_auto: i32,
-) -> (i32, i32, usize, i32, i32) {
+) -> L0Result<(i32, i32, usize, i32, i32)> {
     let num_kg = inter / 128;
     let sk = SplitKPolicy::moe(num_kg, split_k, max_auto, 4);
-    let sk_idx = match HotKernel::moe_dn_sk_idx(sk) {
-        Some(i) => i,
-        None => 0,
-    };
-    (num_kg, sk, sk_idx, if sk == 1 { 2 } else { 1 }, hidden / 16)
+    let sk_idx = HotKernel::moe_dn_sk_idx(sk).ok_or_else(|| {
+        L0Error::InvalidArgument(format!("W4A16 MoE down has no kernel for split_k={sk}"))
+    })?;
+    Ok((num_kg, sk, sk_idx, if sk == 1 { 2 } else { 1 }, hidden / 16))
 }
 
 impl MoeKernels<'_> {
@@ -243,7 +243,7 @@ impl MoeKernels<'_> {
     ) -> L0Result<()> {
         check_moe_dims("moe_w4a16_down_accum", p.num_active, p.hidden, p.inter, 128)?;
         let (num_kg, sk, sk_idx, wg_tiles, num_n_tiles) =
-            w4_down_geom(p.hidden, p.inter, p.split_k, 2);
+            w4_down_geom(p.hidden, p.inter, p.split_k, 2)?;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeW4a16DownAccum { sk_idx },
             1d((wg_tiles * 8 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
@@ -277,7 +277,7 @@ impl MoeKernels<'_> {
             "moe_w4a16_down_accum_hc_inject mismatched shared_out/shared_dn and sh_post"
         );
         let (num_kg, sk, sk_idx, wg_tiles, num_n_tiles) =
-            w4_down_geom(p.hidden, p.inter, p.split_k, 2);
+            w4_down_geom(p.hidden, p.inter, p.split_k, 2)?;
         let (sh_mid, sh_qw, sh_sc) = p.shared_dn.unwrap_or((0, 0, 0));
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeW4a16DownAccumHcInject { sk_idx },
@@ -338,7 +338,7 @@ impl MoeKernels<'_> {
             "moe_w4a16_down_reduce_stage2_hc_inject_shared_dn invalid dims: m={}, top_k={}, hidden={}, inter={}",
             p.m, p.top_k, p.hidden, p.inter
         );
-        let (num_kg, sk, sk_idx, _, num_n_tiles) = w4_down_geom(p.hidden, p.inter, p.split_k, 4);
+        let (num_kg, sk, sk_idx, _, num_n_tiles) = w4_down_geom(p.hidden, p.inter, p.split_k, 4)?;
         let wg_tiles = 16 / sk;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeW4a16DownReduceStage2HcInjectSharedDn { sk_idx },
@@ -401,15 +401,12 @@ impl MoeKernels<'_> {
             p.hidden,
             p.inter
         );
+        // Splitting a dot product into more partial sums than decode changes FP16 residuals.
         let (num_kg, sk, sk_idx, wg_tiles, num_n_tiles) =
-            w4_down_geom(p.hidden, p.inter, p.split_k, 4);
-        let key = if p.m == 2 {
-            HotKernel::MoeW4a16DownM2HcInject { sk_idx }
-        } else {
-            HotKernel::MoeW4a16DownMbHcInject {
-                m_idx: (p.m - 3) as usize,
-                sk_idx,
-            }
+            w4_down_geom(p.hidden, p.inter, p.split_k, 2)?;
+        let key = HotKernel::MoeW4a16DownMbHcInject {
+            m_idx: (p.m - 2) as usize,
+            sk_idx,
         };
         let (sh_mid, sh_qw, sh_sc) = p.shared_dn.unwrap_or((0, 0, 0));
         dispatch_kernel!(
@@ -419,7 +416,7 @@ impl MoeKernels<'_> {
                 i32: num_kg, i32: num_n_tiles, i32: p.num_groups, ptr: p.groups.slots,
                 ptr: p.groups.tok_cnt, ptr: p.experts_qw, u64: (p.hidden as u64) * (p.inter as u64) / 8,
                 ptr: p.experts_sc, u64: (p.hidden as u64) * (num_kg as u64), ptr: p.groups.pair_ids,
-                ptr: p.groups.tok_ids, ptr: p.groups.tok_wts, ptr: p.x_mid, i32: p.inter,
+                ptr: p.tok_hot_cnt, ptr: p.groups.tok_wts, ptr: p.x_mid, i32: p.inter,
                 ptr: sh_mid, ptr: sh_qw, ptr: sh_sc, opt: p.sh_post, ptr: p.mlp_post,
                 i32: p.mlp_post_stride, opt: p.shared_out, i32: p.sh_post_stride, i32: p.hidden,
                 ptr: p.x_hc,
@@ -484,5 +481,29 @@ impl MoeKernels<'_> {
              ptr: d_slot_table_layer, ptr: d_out_meta],
             signal, wait
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{w4_down_geom, L0Error};
+
+    #[test]
+    fn w4_down_geometry_requires_a_matching_kernel() {
+        assert!(matches!(
+            w4_down_geom(2048, 512, 3, 2),
+            Err(L0Error::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn w4_down_geometry_tracks_the_effective_split_k() {
+        assert_eq!(w4_down_geom(2064, 640, 0, 2).unwrap(), (5, 1, 0, 2, 129));
+        assert_eq!(w4_down_geom(2048, 512, 0, 2).unwrap(), (4, 2, 1, 1, 128));
+        assert_eq!(w4_down_geom(2048, 512, 0, 4).unwrap(), (4, 4, 2, 1, 128));
+        assert_eq!(w4_down_geom(2048, 512, 1, 2).unwrap(), (4, 1, 0, 2, 128));
+        assert_eq!(w4_down_geom(2048, 512, 2, 4).unwrap(), (4, 2, 1, 1, 128));
+        assert_eq!(w4_down_geom(2048, 512, 4, 2).unwrap(), (4, 4, 2, 1, 128));
+        assert_eq!(w4_down_geom(2048, 256, 4, 2).unwrap(), (2, 2, 1, 1, 128));
     }
 }

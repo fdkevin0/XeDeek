@@ -424,7 +424,7 @@ fn read_single_i32(
 }
 
 /// ESIMD Top-64 FP32 logit extraction (`d_topk_vals[m, 64]`, `d_topk_ids[m, 64]`).
-fn gpu_topk64_logits_f32<S: ComputeSink + ?Sized>(
+pub(crate) fn gpu_topk64_logits_f32<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
     d_logits_f32: u64,

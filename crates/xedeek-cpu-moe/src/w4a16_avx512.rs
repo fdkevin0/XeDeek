@@ -10,9 +10,10 @@ use crate::kernel_skeleton::QuantKernel;
 const GRP: usize = W4A16G128Spec::GROUP_SIZE;
 const U32_PER_GRP: usize = W4A16G128Spec::SUBS_PER_GROUP * W4A16G128Spec::TILE_N;
 
-pub(crate) struct W4A16Kernel;
+pub(crate) struct W4A16Kernel<const PREFILL: bool = false>;
 
-impl QuantKernel for W4A16Kernel {
+impl<const PREFILL: bool> QuantKernel for W4A16Kernel<PREFILL> {
+    const PREFILL: bool = PREFILL;
     const GRP: usize = GRP;
     const U32_PER_GRP: usize = U32_PER_GRP;
     const AVX512_M1_UNROLL: usize = 1;
@@ -55,7 +56,7 @@ impl QuantKernel for W4A16Kernel {
         num_kg: usize,
     ) -> [[core::arch::x86_64::__m512; CNT]; N] {
         std::array::from_fn(|i| {
-            gemv_w4a16_g128_tile_avx512::<CNT>(
+            gemv_w4a16_g128_tile_avx512::<CNT, PREFILL>(
                 x_ptrs,
                 x_bias_ptrs,
                 qw_tiles[i],
@@ -101,12 +102,12 @@ impl QuantKernel for W4A16Kernel {
     }
 }
 
-/// Evaluates one 16-row tile across `CNT` tokens (`CNT == 1` uses dual accumulators `acc`/`acc1`;
-/// `CNT > 1` dead-code-eliminates `acc1` at compile time).
+/// Split even and odd nibbles for verification so sharing an expert with a
+/// speculative suffix preserves the single-token FMA order.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
 #[inline]
-unsafe fn gemv_w4a16_g128_tile_avx512<const CNT: usize>(
+unsafe fn gemv_w4a16_g128_tile_avx512<const CNT: usize, const PREFILL: bool>(
     x_ptrs: &[*const f32; CNT],
     x_bias_ptrs: &[*const f32; CNT],
     qw_tile: *const u32,
@@ -118,12 +119,13 @@ unsafe fn gemv_w4a16_g128_tile_avx512<const CNT: usize>(
         _mm512_cvtph_ps, _mm512_fmadd_ps, _mm512_loadu_si512, _mm512_set1_epi32, _mm512_set1_ps,
         _mm512_setzero_ps, _mm512_srli_epi32, _mm_prefetch, _MM_HINT_T0,
     };
+    let split = !PREFILL || CNT == 1;
     let mask_0f = _mm512_set1_epi32(0x0F);
     let mut totals = [_mm512_setzero_ps(); CNT];
     for kg in 0..num_kg {
         let qw_grp = qw_tile.add(kg * U32_PER_GRP);
         let mut acc: [_; CNT] = std::array::from_fn(|j| _mm512_set1_ps(*x_bias_ptrs[j].add(kg)));
-        let mut acc1 = _mm512_setzero_ps();
+        let mut acc1 = [_mm512_setzero_ps(); CNT];
         if kg + 1 < num_kg {
             _mm_prefetch::<_MM_HINT_T0>(qw_grp.add(256).cast::<i8>());
             _mm_prefetch::<_MM_HINT_T0>(qw_grp.add(272).cast::<i8>());
@@ -136,37 +138,31 @@ unsafe fn gemv_w4a16_g128_tile_avx512<const CNT: usize>(
             let k_off = kg * GRP + sub * 8;
             for nib in 0..7 {
                 let f = _mm512_cvtepi32_ps(_mm512_and_si512(p, mask_0f));
-                if CNT == 1 {
-                    let xv = _mm512_set1_ps(*x_ptrs[0].add(k_off + nib));
-                    if (nib & 1) == 0 {
-                        acc[0] = _mm512_fmadd_ps(f, xv, acc[0]);
-                    } else {
-                        acc1 = _mm512_fmadd_ps(f, xv, acc1);
-                    }
+                let sums = if !split || nib & 1 == 0 {
+                    &mut acc
                 } else {
-                    for j in 0..CNT {
-                        acc[j] =
-                            _mm512_fmadd_ps(f, _mm512_set1_ps(*x_ptrs[j].add(k_off + nib)), acc[j]);
-                    }
+                    &mut acc1
+                };
+                for j in 0..CNT {
+                    sums[j] =
+                        _mm512_fmadd_ps(f, _mm512_set1_ps(*x_ptrs[j].add(k_off + nib)), sums[j]);
                 }
                 p = _mm512_srli_epi32(p, 4);
             }
             let f7 = _mm512_cvtepi32_ps(p);
-            if CNT == 1 {
-                acc1 = _mm512_fmadd_ps(f7, _mm512_set1_ps(*x_ptrs[0].add(k_off + 7)), acc1);
-            } else {
-                for j in 0..CNT {
-                    acc[j] = _mm512_fmadd_ps(f7, _mm512_set1_ps(*x_ptrs[j].add(k_off + 7)), acc[j]);
-                }
+            let sums = if split { &mut acc1 } else { &mut acc };
+            for j in 0..CNT {
+                sums[j] = _mm512_fmadd_ps(f7, _mm512_set1_ps(*x_ptrs[j].add(k_off + 7)), sums[j]);
             }
         }
         let sc_f = _mm512_cvtph_ps(_mm256_loadu_si256(sc_tile.add(kg * 16).cast::<__m256i>()));
-        if CNT == 1 {
-            totals[0] = _mm512_fmadd_ps(_mm512_add_ps(acc[0], acc1), sc_f, totals[0]);
-        } else {
-            for j in 0..CNT {
-                totals[j] = _mm512_fmadd_ps(acc[j], sc_f, totals[j]);
-            }
+        for j in 0..CNT {
+            let sums = if split {
+                _mm512_add_ps(acc[j], acc1[j])
+            } else {
+                acc[j]
+            };
+            totals[j] = _mm512_fmadd_ps(sums, sc_f, totals[j]);
         }
     }
     totals

@@ -7,9 +7,9 @@ mod waves;
 use xedeek_l0::{DeviceArena, Event, ImmediateList, PinnedHostBuffer};
 
 use crate::flash_next::decode::{
-    dispatch_gqa_decode_256, forward_single_token, forward_single_token_slot,
-    run_dense_qsa_kvwrite, run_gdn_layer_contiguous, run_layer_attn_norm, run_layer_post_attn,
-    run_ple_at_layer_slot, run_qsa_qkv_proj, GdnRecurrentMode,
+    dispatch_gqa_decode_256, forward_single_token_slot, run_dense_qsa_kvwrite,
+    run_gdn_layer_contiguous, run_layer_attn_norm, run_layer_post_attn, run_ple_at_layer_slot,
+    run_qsa_qkv_proj, GdnRecurrentMode,
 };
 use crate::flash_next::kernels::{
     gqa_prefill_256, qsa_indexer_prep_qk, qsa_indexer_score_topk, QsaIndexerLaunchParams,
@@ -124,6 +124,25 @@ pub fn prefill_tokens(
     compute_logits: bool,
     want_logits: bool,
 ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
+    prefill_with_hc(
+        model,
+        token_ids,
+        pos_start,
+        compute_logits,
+        want_logits,
+        |_, _, _| Ok(()),
+    )
+}
+
+/// Expose each chunk's final HC rows before the next chunk reuses them.
+pub(crate) fn prefill_with_hc(
+    model: &mut LoadedModel,
+    token_ids: &[i32],
+    pos_start: usize,
+    compute_logits: bool,
+    want_logits: bool,
+    mut on_hc: impl FnMut(&mut LoadedModel, usize, &[i32]) -> Result<(), EngineError>,
+) -> Result<(i32, Option<Vec<f32>>), EngineError> {
     if token_ids.is_empty() {
         return Err(EngineError::Runtime(
             "prefill_tokens requires non-empty prompt".into(),
@@ -150,11 +169,11 @@ pub fn prefill_tokens(
         let (comp, want) = (is_last && compute_logits, is_last && want_logits);
         let chunk = &token_ids[off..off + take];
         last_out = if use_lbl {
-            moe::run_lbl_window(model, chunk, cur_pos, comp, want)?
-        } else if take == 1 {
-            forward_single_token(model, chunk[0], cur_pos, comp, want, false, true)?
+            moe::run_lbl_window(model, chunk, cur_pos, comp, want, &mut on_hc)?
         } else {
-            run_prefill_chunk_slot(model, 0, chunk, cur_pos, comp, want)?
+            let output = prefill_chunk_slot(model, 0, chunk, cur_pos, comp, want)?;
+            on_hc(model, cur_pos, chunk)?;
+            output
         };
         off += take;
     }

@@ -33,20 +33,6 @@ use crate::spec_driver::{
 };
 use crate::EngineError;
 
-pub(crate) fn sample_tail_from_vws(
-    vws: &VerifyWorkspace,
-    tail_len: usize,
-    sampler: &mut TokenSampler,
-    recent_tokens: &mut Vec<i32>,
-) -> Result<i32, EngineError> {
-    let mut vals = [0.0f32; GPU_VERIFY_TOPK];
-    let mut ids = [0i32; GPU_VERIFY_TOPK];
-    vws.read_tail_topk64(tail_len, &mut vals, &mut ids)?;
-    let tok = sampler.sample_from_topk(&vals, &ids, recent_tokens);
-    recent_tokens.push(tok);
-    Ok(tok)
-}
-
 /// Concrete speculative draft backend owned by [`SpeculativeDecoder`].
 pub(crate) enum SpeculativeBackend {
     /// Block-diffusion DFlash2 drafter (`k=1..7`).
@@ -181,6 +167,45 @@ impl SpeculativeDecoder {
         }
     }
 
+    /// Return both the emitted token and the target argmax retained for prefix checkpoints.
+    pub(crate) fn prefill_prompt(
+        &mut self,
+        model: &mut LoadedModel,
+        prompt: &[i32],
+        pos: usize,
+        mut sampler: Option<&mut TokenSampler>,
+        recent: &mut Vec<i32>,
+    ) -> Result<(i32, i32), EngineError> {
+        let (token, argmax) = match &mut self.backend {
+            SpeculativeBackend::DFlash2(d) => {
+                let argmax = prefill_prompt_with_aux(model, &mut self.vws, d, prompt, pos)?;
+                let token = if let Some(s) = sampler.as_deref_mut() {
+                    let mut vals = [0.0f32; GPU_VERIFY_TOPK];
+                    let mut ids = [0i32; GPU_VERIFY_TOPK];
+                    self.vws.read_tail_topk64(
+                        prefill_tail_len(prompt.len()),
+                        &mut vals,
+                        &mut ids,
+                    )?;
+                    s.sample_from_topk(&vals, &ids, recent)
+                } else {
+                    argmax
+                };
+                (token, argmax)
+            }
+            SpeculativeBackend::Qwen4Mtp(mtp, _) => {
+                let (argmax, logits) =
+                    prefill_prompt_with_mtp(model, mtp, prompt, pos, sampler.is_some())?;
+                let token = sample_or_argmax(sampler.as_deref_mut(), argmax, logits, recent);
+                (token, argmax)
+            }
+        };
+        if sampler.is_some() {
+            recent.push(token);
+        }
+        Ok((token, argmax))
+    }
+
     /// Generates up to `max_new_tokens` tokens using lossless speculative decoding.
     pub fn generate<'a>(
         &mut self,
@@ -229,23 +254,8 @@ impl SpeculativeDecoder {
             return Ok((vec![tok], stats));
         }
 
-        let mut cur = match &mut self.backend {
-            SpeculativeBackend::DFlash2(d) => {
-                prefill_prompt_with_aux(model, &mut self.vws, d, prompt_ids, 0)?
-            }
-            SpeculativeBackend::Qwen4Mtp(m, _) => {
-                prefill_prompt_with_mtp(model, &mut self.vws, m, prompt_ids, 0)?
-            }
-        };
+        let (cur, _) = self.prefill_prompt(model, prompt_ids, 0, smp.as_mut(), &mut recent)?;
         stats.prefill_ms = ms_since(tp0);
-        if let Some(s) = smp.as_mut() {
-            cur = sample_tail_from_vws(
-                &self.vws,
-                prefill_tail_len(prompt_ids.len()),
-                s,
-                &mut recent,
-            )?;
-        }
 
         let mut gen = Vec::with_capacity(max_new_tokens);
         SpecIndexes::new(&mut self.lookup, &mut self.chain_lookup, &self.cfg)
@@ -650,9 +660,8 @@ impl SpeculativeDecoder {
                     forward_single_token(model, cur_tok, pos, true, want_logits, true, false)
                 })?;
                 if let SpeculativeBackend::Qwen4Mtp(mtp, mtp_ctrl) = &mut self.backend {
-                    if mtp_ctrl_bypass {
-                        mtp.reset_kv_for_bypass(pos);
-                    }
+                    // A target-only step discards the pending rows even when the draft KV filled.
+                    mtp.reset_kv_for_bypass(pos);
                     mtp.save_last_target_hc(model, 0)?;
                     pend_len = 0;
                     mtp.observe_target_tokens(&[next]);
@@ -698,5 +707,55 @@ impl SpeculativeDecoder {
             }
         }
         Ok(yielded)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{load_flash_next_model, FlashNextLoadOptions};
+    use std::path::PathBuf;
+
+    #[test]
+    #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model"]
+    fn mtp_resumes_after_local_kv_exhaustion() -> Result<(), EngineError> {
+        let root = PathBuf::from(std::env::var_os("XEDEEK_TEST_MODEL_DIR").expect("model root"));
+        let path = root.join("qwen4-35b-a3b");
+        let opts = FlashNextLoadOptions {
+            hot_experts_per_layer: Some(128),
+            enable_eplb: false,
+            ..FlashNextLoadOptions::default()
+        };
+        let mut model = load_flash_next_model(&path, &opts)?;
+        let prompt = [100; crate::kv::KV_PAGE_TOKENS];
+        // Leave one free draft row after shifted prefill, keeping the target context large.
+        let mtp = Qwen4MtpRunner::load_for_model(&mut model, &path, prompt.len())?;
+        assert_eq!(mtp.remaining_ctx(), prompt.len());
+        let mode = AdaptiveKMode::Off;
+        let mut decoder = SpeculativeDecoder {
+            backend: SpeculativeBackend::Qwen4Mtp(
+                Box::new(mtp),
+                Box::new(MtpAdaptiveKController::new(mode, 1)),
+            ),
+            vws: VerifyWorkspace::new(),
+            cfg: SpecDecodeConfig {
+                draft_k: 1,
+                adaptive_k: mode,
+                ..SpecDecodeConfig::default()
+            },
+            lookup: PromptLookupIndex::new(),
+            chain_lookup: ChainLookupIndex::new(),
+            adaptive_ctrl: AdaptiveKController::new(AdaptiveKConfig::for_draft_k(mode, 1, 2)),
+        };
+        let (ids, stats) =
+            decoder.generate(&mut model, &prompt, 16, -1, &SamplingParams::greedy())?;
+        assert_eq!(ids.len(), 16);
+        assert!(stats.k_choice_counts[0] > 0);
+        assert!(
+            stats.k_choice_counts[1] > 1,
+            "K counts {:?}",
+            stats.k_choice_counts
+        );
+        Ok(())
     }
 }

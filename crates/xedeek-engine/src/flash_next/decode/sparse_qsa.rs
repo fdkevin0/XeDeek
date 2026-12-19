@@ -117,26 +117,26 @@ fn launch_qknorm_prope_kvwrite(
     Ok(())
 }
 
-/// Copies newly written dense VRAM KV pages `[pos_start..pos_start + m_dense)` to host DDR5 on straddle batches.
+/// Copies newly written VRAM KV pages `[pos_start..pos_start + vram_m)` to host DDR5 on straddle batches.
 pub(crate) fn mirror_vram_kv_pages_to_host(
     model: &mut LoadedModel,
     qi: usize,
     pos_start: usize,
-    m_dense: usize,
+    vram_m: usize,
 ) -> Result<(), EngineError> {
-    if m_dense == 0 {
+    if vram_m == 0 {
         return Ok(());
     }
     let strides = kv_page_byte_strides(model);
     let (p0, p1) = (
         pos_start / KV_PAGE_TOKENS,
-        (pos_start + m_dense - 1) / KV_PAGE_TOKENS,
+        (pos_start + vram_m - 1) / KV_PAGE_TOKENS,
     );
     let need_sync = model
         .host_sparse_kv
         .as_ref()
         .and_then(|h| h.cold_pool.as_ref())
-        .is_some_and(|p| p.needs_sync_before_write(pos_start, m_dense));
+        .is_some_and(|p| p.needs_sync_before_write(pos_start, vram_m));
     if need_sync {
         model.runtime.synchronize_active()?;
     }
@@ -145,7 +145,7 @@ pub(crate) fn mirror_vram_kv_pages_to_host(
         .as_mut()
         .filter(|h| h.is_nvme_streaming())
     {
-        h.prepare_cold_write_range(pos_start, m_dense)?;
+        h.prepare_cold_write_range(pos_start, vram_m)?;
     }
     let list = model.runtime.compute()?;
     let kv = &model.kv_layers[qi];
@@ -204,31 +204,50 @@ pub(crate) fn restore_vram_kv_prefix_from_host(
     Ok(())
 }
 
-/// Runs zero-sync in-VRAM Sparse QSA (`!host_migrated && pos_start >= sparse_budget`) for `m` rows.
+fn projected_rows(
+    model: &LoadedModel,
+    dl: &LayerDeviceWeights,
+    idx_qk_src: u64,
+    pos_start: usize,
+    rows: std::ops::Range<usize>,
+) -> QsaCall {
+    let has_idx =
+        model.config.qsa_indexer_heads > 0 && dl.idx_qk_w.addr != 0 && dl.qsa_k_idx_cache.addr != 0;
+    let idx_dim = if has_idx {
+        ((model.config.qsa_indexer_heads + 1) * model.config.qsa_indexer_head_dim) as usize
+    } else {
+        0
+    };
+    let gate_type = model.config.attn_gate_type;
+    let has_gate = dl.gate_w.addr != 0 && gate_type != AttnGateType::None;
+    let row_off = rows.start * (model.config.q_dim() as usize) * 2;
+    let q_rot = model.ws.q_rot.offset_bytes(row_off).addr;
+    let gate = has_gate.then_some(model.ws.attn_gate.offset_bytes(row_off).addr);
+    let attn_out = model.ws.attn_out.offset_bytes(row_off).addr;
+    let target = SparseDecodeTarget::from_model(model, q_rot, gate, attn_out, gate_type);
+    QsaCall {
+        slot: 0,
+        qkv: model
+            .ws
+            .qkv
+            .offset_bytes(rows.start * (model.config.qkv_dim() as usize) * 2)
+            .addr,
+        target,
+        idx_qk: idx_qk_src + (rows.start * idx_dim * 2) as u64,
+        k_idx_cache: dl.qsa_k_idx_cache,
+        pos_start: pos_start + rows.start,
+        m: rows.len(),
+    }
+}
+
 pub(crate) fn run_in_vram_sparse_qsa(
     model: &mut LoadedModel,
     dl: &LayerDeviceWeights,
     idx_qk_src: u64,
     pos_start: usize,
-    m: usize,
-    has_gate: bool,
-    gate_type: AttnGateType,
+    rows: std::ops::Range<usize>,
 ) -> Result<(), EngineError> {
-    let call = QsaCall {
-        slot: 0,
-        qkv: model.ws.qkv.addr,
-        target: SparseDecodeTarget::from_model(
-            model,
-            model.ws.q_rot.addr,
-            has_gate.then_some(model.ws.attn_gate.addr),
-            model.ws.attn_out.addr,
-            gate_type,
-        ),
-        idx_qk: idx_qk_src,
-        k_idx_cache: dl.qsa_k_idx_cache,
-        pos_start,
-        m,
-    };
+    let call = projected_rows(model, dl, idx_qk_src, pos_start, rows);
     run_in_vram_sparse_qsa_impl(model, dl, call)
 }
 
@@ -305,16 +324,16 @@ fn run_in_vram_sparse_qsa_impl(
     Ok(())
 }
 
-/// Runs zero-sync USM host-sparse QSA attention for `m - m_dense` rows (`1 <= m - m_dense <= 8`) when `hsk.migrated` is true.
+/// Runs zero-sync USM host-sparse QSA attention for `m - vram_m` rows (`1 <= m - vram_m <= 8`) when `hsk.migrated` is true.
 pub(crate) fn run_host_sparse_qsa_rows(
     model: &mut LoadedModel,
     dl: &LayerDeviceWeights,
     idx_qk_src: u64,
     pos_start: usize,
     m: usize,
-    m_dense: usize,
+    vram_m: usize,
 ) -> Result<(), EngineError> {
-    let m_sparse = m.saturating_sub(m_dense);
+    let m_sparse = m.saturating_sub(vram_m);
     if m_sparse == 0 {
         return Ok(());
     }
@@ -323,33 +342,7 @@ pub(crate) fn run_host_sparse_qsa_rows(
             "run_host_sparse_qsa_rows m_sparse={m_sparse} > {MAX_VERIFY_M}"
         )));
     }
-    let has_idx =
-        model.config.qsa_indexer_heads > 0 && dl.idx_qk_w.addr != 0 && dl.qsa_k_idx_cache.addr != 0;
-    let idx_dim = if has_idx {
-        ((model.config.qsa_indexer_heads + 1) * model.config.qsa_indexer_head_dim) as usize
-    } else {
-        0
-    };
-    let gate_type = model.config.attn_gate_type;
-    let has_gate = dl.gate_w.addr != 0 && gate_type != AttnGateType::None;
-    let row_off = m_dense * (model.config.q_dim() as usize) * 2;
-    let q_rot = model.ws.q_rot.offset_bytes(row_off).addr;
-    let gate = has_gate.then_some(model.ws.attn_gate.offset_bytes(row_off).addr);
-    let attn_out = model.ws.attn_out.offset_bytes(row_off).addr;
-    let target = SparseDecodeTarget::from_model(model, q_rot, gate, attn_out, gate_type);
-    let call = QsaCall {
-        slot: 0,
-        qkv: model
-            .ws
-            .qkv
-            .offset_bytes(m_dense * (model.config.qkv_dim() as usize) * 2)
-            .addr,
-        target,
-        idx_qk: idx_qk_src + (m_dense * idx_dim * 2) as u64,
-        k_idx_cache: dl.qsa_k_idx_cache,
-        pos_start: pos_start + m_dense,
-        m: m_sparse,
-    };
+    let call = projected_rows(model, dl, idx_qk_src, pos_start, vram_m..m);
     run_host_sparse_qsa_impl(model, dl, call, true)
 }
 

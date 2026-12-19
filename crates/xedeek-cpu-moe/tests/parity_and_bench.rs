@@ -197,6 +197,88 @@ fn make_batch_groups<'a>(
         .collect()
 }
 
+fn assert_decode_rows(isa: CpuMoeIsa, gu: MoeWeightFormat, dn: MoeWeightFormat, seed: u64) {
+    const H: usize = 256;
+    const I: usize = 128;
+    let mut rng = Rng(seed);
+    let experts = std::array::from_fn::<_, 3, _>(|_| make_expert(&mut rng, gu, dn, H, I));
+    let views = experts.each_ref().map(OwnedExpert::view);
+    let x = rng.f16_vec(4 * H);
+    let wts = [0.13, 0.15, 0.17, 0.12, 0.0, 0.0, 0.0, 0.0];
+    let eng = CpuMoeEngine::with_isa(2, isa);
+    let expected = std::array::from_fn::<_, 4, _>(|row| {
+        let mut y = [0u16; H];
+        eng.eval_cold_experts_f16(
+            gu,
+            dn,
+            &x[row * H..][..H],
+            &views,
+            &[wts[row]; 3],
+            H,
+            I,
+            &mut y,
+        )
+        .unwrap();
+        y
+    });
+    // A discarded suffix can hit just the last expert. Its higher visit
+    // count must not move it ahead of the others for the accepted rows.
+    let verify = |m: usize, kept: usize| {
+        let groups = make_batch_groups(&views, &[kept, kept, m], [0, 1, 2, 3, 0, 0, 0, 0], wts);
+        let mut y = vec![0u16; m * H];
+        eng.eval_cold_experts_batch_f16(gu, dn, &x[..m * H], m, &groups, H, I, &mut y)
+            .unwrap();
+        assert!(
+            y[..kept * H] == *expected[..kept].as_flattened(),
+            "{isa:?} {gu:?}/{dn:?} M={m} kept={kept}"
+        );
+    };
+    verify(2, 2);
+    verify(3, 3);
+    verify(4, 4);
+    verify(2, 1);
+    verify(3, 2);
+    verify(4, 2);
+}
+
+#[test]
+fn verify_rows_match_decode_when_drafts_share_experts() {
+    use MoeWeightFormat::{W3A16G64 as W3, W4A16G128 as W4};
+    let _gate = BENCH_GATE.read().unwrap();
+    assert_decode_rows(CpuMoeIsa::Avx512, W4, W4, 32);
+    assert_decode_rows(CpuMoeIsa::Avx512, W3, W3, 38);
+    assert_decode_rows(CpuMoeIsa::Avx512, W3, W4, 32);
+    assert_decode_rows(CpuMoeIsa::Avx2, W3, W4, 61);
+    assert_decode_rows(CpuMoeIsa::Scalar, W3, W4, 42);
+}
+
+#[test]
+fn prefill_preserves_prompt_rounding_for_shared_experts() {
+    use MoeWeightFormat::{W3A16G64 as W3, W4A16G128 as W4};
+    let _gate = BENCH_GATE.read().unwrap();
+    const H: usize = 256;
+    const I: usize = 128;
+    let mut rng = Rng(9);
+    let expert = make_expert(&mut rng, W3, W4, H, I);
+    let x = rng.f16_vec(4 * H);
+    let groups = [CpuExpertPrefillGroup {
+        expert: expert.view(),
+        token_indices: &[0, 1, 2, 3],
+        route_weights: &[1.0; 4],
+    }];
+    let prefill = |isa| {
+        let mut y = [0u16; 4 * H];
+        CpuMoeEngine::with_isa(1, isa)
+            .eval_cold_experts_prefill_f16(W3, W4, &x, 4, &groups, H, I, &mut y)
+            .unwrap();
+        // The prompt path rounds this lane to 0x253d on all three ISAs.
+        // Using the decode reduction for AVX2 or AVX-512 yields 0x253c.
+        y[2 * H + 16]
+    };
+    assert_eq!(prefill(CpuMoeIsa::Avx512), 0x253d);
+    assert_eq!(prefill(CpuMoeIsa::Avx2), 0x253d);
+}
+
 fn cosine_sim_f64(a: &[f32], b: &[f64]) -> f64 {
     let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
     for (&x, &y) in a.iter().zip(b.iter()) {

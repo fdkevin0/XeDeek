@@ -524,7 +524,7 @@ mod tests {
     fn classifies_dhc_down_and_up_and_aggregates_waterfall_conservation() {
         use OpClass::{DhcDown, DhcUp, LmHeadArgmax, MoeW3Gu};
         let cls = classify_kernel_record;
-        let d_k = "launch_dhc4_fused_norm_down_silu_implILi1ELi10EE";
+        let d_k = "launch_dhc4_fused_norm_down_silu_rowsILi1ELi10EE";
         let u_k = "launch_dhc4_fused_up_gated_mix_implILi1ELi2EE";
         assert_eq!(cls(OP_TAG_DHC, d_k), DhcDown);
         assert_eq!(cls(OP_TAG_DHC, u_k), DhcUp);

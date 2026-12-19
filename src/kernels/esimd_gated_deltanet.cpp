@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/esimd/math.hpp>
 #include <sycl/sycl.hpp>
 
 #include "kernels/esimd_abi_types.hpp"
@@ -89,9 +90,15 @@ ESIMD_INLINE void gdn_state_row_update(esimd::simd<float, 64>& s0, esimd::simd<f
                                        const esimd::simd<float, 64>& k0,
                                        const esimd::simd<float, 64>& k1, float g, float beta,
                                        float v_val) {
+  using sycl::ext::intel::experimental::esimd::fma;
+  const esimd::simd<float, 64> decay = g;
+  const esimd::simd<float, 64> zero = 0.0f;
+  // Match the hoisted M=1 decay. Explicit FMA fixes where K*g rounds in verify and replay.
+  const auto kg0 = fma(k0, decay, zero);
+  const auto kg1 = fma(k1, decay, zero);
+  const float kv_mem = esimd::reduce<float>(fma(s1, kg1, s0 * kg0), std::plus<>{});
   s0 *= g;
   s1 *= g;
-  const float kv_mem = esimd::reduce<float>(s0 * k0 + s1 * k1, std::plus<>{});
   const float delta = (v_val - kv_mem) * beta;
   s0 += delta * k0;
   s1 += delta * k1;
@@ -317,6 +324,20 @@ inline sycl::event launch_gdn_ab_conv1d_silu_fused_impl(
 #undef GDN_LAUNCH_AB_CONV
 }
 
+// M=1 reduces adjacent groups of eight rows. Keep this reduction tree when
+// 32 threads share the same 128-row head during verification.
+constexpr int kNormThreads = 16;
+constexpr uint32_t kNormStride = kNormThreads * sizeof(float);
+ESIMD_INLINE void gdn_norm_partials(int lid, int m, uint32_t out_off, uint32_t sq_off) {
+  esimd::barrier();
+  for (int i = lid; i < m * kNormThreads; i += 32) {
+    const auto row = esimd::slm_block_load<float, 8>(out_off + static_cast<uint32_t>(i) * 32u);
+    esimd::slm_scalar_store<float>(sq_off + static_cast<uint32_t>(i) * 4u,
+                                   esimd::reduce<float>(row * row, std::plus<>{}));
+  }
+  esimd::barrier();
+}
+
 // Fast M=1 decode path: Q and K live in registers (32 GRFs), S streams 1 row (16 GRFs)
 // at a time -> ~60 GRFs total, 0 spills, single VRAM read+write pass over S.
 template <AttnGateType kGateType, bool kHasGate>
@@ -328,7 +349,7 @@ inline sycl::event launch_gdn_recurrent_m1(sycl::queue& q, const sycl::half* qkv
                                            int num_v_heads, float eps, float q_scale) {
   constexpr int kHeadDim = 128;
   constexpr int kHalfDim = 64;
-  constexpr int kThreads = 16;
+  constexpr int kThreads = kNormThreads;
   constexpr int kRowsPerThr = kHeadDim / kThreads;  // 8
   constexpr uint32_t kSlmBytes = kThreads * sizeof(float);
 
@@ -402,7 +423,9 @@ inline sycl::event launch_gdn_recurrent_m2_pingpong(sycl::queue& q, const sycl::
   constexpr int kHalfDim = 64;
   constexpr int kThreads = 32;
   constexpr int kRowsPerThr = kHeadDim / kThreads;  // 4
-  constexpr uint32_t kSlmBytes = 2u * kThreads * sizeof(float);
+  constexpr uint32_t kRowBytes = kHeadDim * sizeof(float);
+  constexpr uint32_t kSqSlmOff = 2u * kRowBytes;
+  constexpr uint32_t kSlmBytes = kSqSlmOff + 2u * kNormStride;
 
   const int kv_ratio = num_v_heads / num_k_heads;
   const size_t q_dim = static_cast<size_t>(num_k_heads) * kHeadDim;
@@ -469,15 +492,12 @@ inline sycl::event launch_gdn_recurrent_m2_pingpong(sycl::queue& q, const sycl::
                                                static_cast<float>(v_loc1[r]), s_spec_row);
         }
 
-        esimd::slm_scalar_store<float>(static_cast<uint32_t>(lid) * 4u,
-                                       esimd::reduce<float>(o_loc0 * o_loc0, std::plus<>{}));
-        esimd::slm_scalar_store<float>(static_cast<uint32_t>(kThreads + lid) * 4u,
-                                       esimd::reduce<float>(o_loc1 * o_loc1, std::plus<>{}));
-        esimd::barrier();
-
-        const float inv_rms0 = slm_rmsnorm_inv128<kThreads>(0u, eps);
-        const float inv_rms1 =
-            slm_rmsnorm_inv128<kThreads>(static_cast<uint32_t>(kThreads) * 4u, eps);
+        esimd::slm_block_store<float, kRowsPerThr>(static_cast<uint32_t>(row0) * 4u, o_loc0);
+        esimd::slm_block_store<float, kRowsPerThr>(kRowBytes + static_cast<uint32_t>(row0) * 4u,
+                                                   o_loc1);
+        gdn_norm_partials(lid, 2, 0u, kSqSlmOff);
+        const float inv_rms0 = slm_rmsnorm_inv128<kNormThreads>(kSqSlmOff, eps);
+        const float inv_rms1 = slm_rmsnorm_inv128<kNormThreads>(kSqSlmOff + kNormStride, eps);
         const esimd::simd<float, kRowsPerThr> nw =
             esimd::block_load<float, kRowsPerThr>(norm_w + row0);
         const size_t out_row_off = static_cast<size_t>(vh) * kHeadDim + row0;
@@ -514,12 +534,12 @@ ESIMD_INLINE void gdn_recurrent_batched_body(
   constexpr auto kRowStoreProps = xedeek::esimd_lsc::kStoreStream8;
 
   constexpr uint32_t kQSlmOff = 0u;
-  constexpr uint32_t kKSlmOff = kQSlmOff + kMaxM * kHeadDim * sizeof(float);         // 4096
-  constexpr uint32_t kOSlmOff = kKSlmOff + kMaxM * kHeadDim * sizeof(float);         // 8192
-  constexpr uint32_t kGSlmOff = kOSlmOff + kMaxM * kHeadDim * sizeof(float);         // 12288
-  constexpr uint32_t kBSlmOff = kGSlmOff + kMaxM * sizeof(float);                    // 12320
-  constexpr uint32_t kSqSlmOff = kBSlmOff + kMaxM * sizeof(float);                   // 12352
-  constexpr uint32_t kTotalSlmBytes = kSqSlmOff + kMaxM * kThreads * sizeof(float);  // 13376
+  constexpr uint32_t kKSlmOff = kQSlmOff + kMaxM * kHeadDim * sizeof(float);  // 4096
+  constexpr uint32_t kOSlmOff = kKSlmOff + kMaxM * kHeadDim * sizeof(float);  // 8192
+  constexpr uint32_t kGSlmOff = kOSlmOff + kMaxM * kHeadDim * sizeof(float);  // 12288
+  constexpr uint32_t kBSlmOff = kGSlmOff + kMaxM * sizeof(float);             // 12320
+  constexpr uint32_t kSqSlmOff = kBSlmOff + kMaxM * sizeof(float);            // 12352
+  constexpr uint32_t kTotalSlmBytes = kSqSlmOff + kMaxM * kNormStride;
 
   esimd::slm_init<kTotalSlmBytes>();
   const int kh = vh / kv_ratio;
@@ -551,7 +571,6 @@ ESIMD_INLINE void gdn_recurrent_batched_body(
   const float* s_src_base = rec_src + head_off;
   float* s_dst_base = rec_dst + head_off;
 
-  esimd::simd<float, kMaxM> sq_sum = 0.0f;
   for (int r = 0; r < kRowsPerThr; ++r) {
     const int rv = row0 + r;
     const size_t row_off = static_cast<size_t>(rv) * kHeadDim;
@@ -571,25 +590,18 @@ ESIMD_INLINE void gdn_recurrent_batched_body(
       load_slm_vec128(kQSlmOff + t_off, q0, q1);
       const float o_val = esimd::reduce<float>(s0 * q0 + s1 * q1, std::plus<>{});
       esimd::slm_scalar_store<float>(kOSlmOff + t_off + static_cast<uint32_t>(rv) * 4u, o_val);
-      sq_sum[tok] = static_cast<float>(sq_sum[tok]) + o_val * o_val;
     }
     store_vec128_f32(s_dst_base + row_off, s0, s1);
   }
 
-  // Stage 3: Fused single-barrier gated RMSNorm across all M tokens.
-  for (int tok = 0; tok < m; ++tok) {
-    esimd::slm_scalar_store<float>(kSqSlmOff + static_cast<uint32_t>(tok * kThreads + lid) * 4u,
-                                   static_cast<float>(sq_sum[tok]));
-  }
-  esimd::barrier();
-
+  gdn_norm_partials(lid, m, kOSlmOff, kSqSlmOff);
   const esimd::simd<float, kRowsPerThr> nw = esimd::block_load<float, kRowsPerThr>(norm_w + row0);
   for (int tok = 0; tok < m; ++tok) {
     const uint32_t t_off = static_cast<uint32_t>(tok) * 512u;
     const esimd::simd<float, kRowsPerThr> o_loc = esimd::slm_block_load<float, kRowsPerThr>(
         kOSlmOff + t_off + static_cast<uint32_t>(row0) * 4u);
     const float inv_rms =
-        slm_rmsnorm_inv128<kThreads>(kSqSlmOff + static_cast<uint32_t>(tok * kThreads) * 4u, eps);
+        slm_rmsnorm_inv128<kNormThreads>(kSqSlmOff + static_cast<uint32_t>(tok) * kNormStride, eps);
     const size_t out_off = static_cast<size_t>(tok) * v_dim + static_cast<size_t>(vh) * kHeadDim +
                            static_cast<size_t>(row0);
     const sycl::half* z_ptr = kHasGate ? (z + out_off) : nullptr;

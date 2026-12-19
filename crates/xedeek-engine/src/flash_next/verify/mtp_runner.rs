@@ -14,7 +14,7 @@ use crate::flash_next::kernels::{
 };
 use crate::flash_next::model_types::{DevSlice, DynamicHcDeviceWeights, LoadedModel};
 use crate::flash_next::moe_exec::{
-    eval_cold_experts_batch, eval_cold_experts_m1, ColdMoeSpec, MAX_COLD_GROUPS,
+    eval_cold_experts_batch, eval_cold_experts_m1, ColdBatchRoutes, ColdMoeSpec,
 };
 use crate::flash_next::moe_packs::{
     BATCH_ROUTED_KEFF_OFF, BATCH_ROUTED_WTS_OFF, DEV_HOT_META_GROUP_CNT_OFF,
@@ -725,11 +725,7 @@ impl Qwen4MtpRunner {
                 )?;
             }
         } else {
-            let mut eids = [0usize; MAX_COLD_GROUPS];
-            let mut toks = [[0usize; 8]; MAX_COLD_GROUPS];
-            let mut wts = [[0.0f32; 8]; MAX_COLD_GROUPS];
-            let mut cnts = [0usize; MAX_COLD_GROUPS];
-            let mut n_groups = 0usize;
+            let mut cold = ColdBatchRoutes::new();
             for (tok, &k_raw) in keff_all.iter().enumerate().take(m) {
                 let k_eff = (k_raw.max(0) as usize).min(cap);
                 let base = tok * tk;
@@ -737,45 +733,15 @@ impl Qwen4MtpRunner {
                     .iter()
                     .zip(&wts_all[base..base + k_eff])
                 {
-                    if !(0..num_e).contains(&eid) {
-                        continue;
-                    }
-                    let eu = eid as usize;
-                    let idx = if let Some(p) = eids[..n_groups].iter().position(|&e| e == eu) {
-                        p
-                    } else if n_groups < MAX_COLD_GROUPS {
-                        let p = n_groups;
-                        eids[p] = eu;
-                        cnts[p] = 0;
-                        n_groups += 1;
-                        p
-                    } else {
-                        continue;
-                    };
-                    let c = cnts[idx];
-                    if c < 8 {
-                        toks[idx][c] = tok;
-                        wts[idx][c] = wt;
-                        cnts[idx] = c + 1;
+                    if (0..num_e).contains(&eid) {
+                        cold.push(tok, eid as usize, wt);
                     }
                 }
             }
-            if n_groups == 0 {
+            if cold.is_empty() {
                 y.fill(0);
             } else {
-                eval_cold_experts_batch(
-                    &model.cpu_engine,
-                    &source,
-                    spec,
-                    m,
-                    n_groups,
-                    |i| {
-                        let c = cnts[i];
-                        (eids[i], &toks[i][..c], &wts[i][..c])
-                    },
-                    x,
-                    y,
-                )?;
+                eval_cold_experts_batch(&model.cpu_engine, &source, spec, m, cold.groups(), x, y)?;
             }
         }
         let list = model.runtime.compute()?;

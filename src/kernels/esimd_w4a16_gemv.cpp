@@ -51,43 +51,6 @@ ESIMD_INLINE void dpas_w64_branch_2ks(const sycl::half* x, int hidden, size_t kg
   }
 }
 
-ESIMD_INLINE void accum_m2_row16_split(esimd::simd<float, 16>& acc0, esimd::simd<float, 16>& acc1,
-                                       esimd::simd<float, 16> r0, esimd::simd<float, 16> r1) {
-  acc0.select<8, 1>(0) += r0.select<8, 1>(0);
-  acc1.select<8, 1>(0) += r0.select<8, 1>(8);
-  acc0.select<8, 1>(8) += r1.select<8, 1>(0);
-  acc1.select<8, 1>(8) += r1.select<8, 1>(8);
-}
-
-template <int M_TILE, typename XElem, typename PropsT>
-ESIMD_INLINE void w4a16_accum_w64_mrows(const uint32_t* w_ptr, PropsT w_props,
-                                        const esimd::simd<XElem, 32> (&x_row)[M_TILE],
-                                        esimd::simd<float, 16> (&acc)[M_TILE]) {
-  esimd::simd<uint32_t, 64> w64 = esimd::block_load<uint32_t, 64>(w_ptr, w_props);
-  w4a16_for_each_nibble_pair(w64, [&](int sub, int i0, int i1, const esimd::simd<float, 16>& f0,
-                                      const esimd::simd<float, 16>& f1) XEDEEK_ESIMD_LAMBDA {
-#pragma unroll
-    for (int r = 0; r < M_TILE; ++r) {
-      acc[r] += f0 * static_cast<float>(x_row[r][sub * 8 + i0]) +
-                f1 * static_cast<float>(x_row[r][sub * 8 + i1]);
-    }
-  });
-}
-
-template <int M_TILE, typename PropsT>
-ESIMD_INLINE void accum_mrows_scaled_split(esimd::simd<float, M_TILE * 8>& acc0,
-                                           esimd::simd<float, M_TILE * 8>& acc1,
-                                           const esimd::simd<float, 16> (&g)[M_TILE],
-                                           const sycl::half* s_ptr, PropsT s_props) {
-  const esimd::simd<float, 16> sf = esimd::block_load<sycl::half, 16>(s_ptr, s_props);
-#pragma unroll
-  for (int r = 0; r < M_TILE; ++r) {
-    esimd::simd<float, 16> rv = g[r] * sf;
-    acc0.template select<8, 1>(r * 8) += rv.select<8, 1>(0);
-    acc1.template select<8, 1>(r * 8) += rv.select<8, 1>(8);
-  }
-}
-
 // Capture res_arg before out_arg so non-split L0 ABI order stays (residual_add, y).
 template <bool SPLIT_OUT, bool kStreaming = false, typename ResArg, typename OutArg>
 ESIMD_INLINE void emit_linear_opt(const ResArg& res_arg, const OutArg& out_arg, int row,
@@ -168,6 +131,9 @@ inline sycl::event launch_w4a16_dpas_verify_slm(sycl::queue& q, const sycl::half
         splitk_tile_bounds<SPLIT_K, kWgTiles>(item, num_k_groups, lid, local_nt, s, nt, kg_begin,
                                               kg_end);
 
+        esimd::simd<float, kTileN> rows[M_TILE];
+#pragma unroll
+        for (int r = 0; r < M_TILE; ++r) rows[r] = 0.0f;
         esimd::simd<float, M_TILE * 8> acc0 = 0.0f;
         esimd::simd<float, M_TILE * 8> acc1 = 0.0f;
 
@@ -179,32 +145,13 @@ inline sycl::event launch_w4a16_dpas_verify_slm(sycl::queue& q, const sycl::half
           for (int kg = kg_begin; kg < kg_end; ++kg) {
             const uint32_t* w_ptr = qweight + tile_w_base + static_cast<size_t>(kg) * 256u;
 
-            if constexpr (M_TILE == 2) {
-              esimd::simd<float, kTileN> r0, r1;
-              w4a16_m2_kgroup_dot(x, static_cast<size_t>(k), static_cast<size_t>(kg) * kGroup,
-                                  w_ptr, scales + tile_s_base + static_cast<size_t>(kg) * kTileN,
-                                  kWeightProps, r0, r1);
-              accum_m2_row16_split(acc0, acc1, r0, r1);
-            } else if constexpr (M_TILE == 3 || M_TILE == 4) {
-              esimd::simd<float, kTileN> g_acc[M_TILE];
-#pragma unroll
-              for (int r = 0; r < M_TILE; ++r) g_acc[r] = 0.0f;
-              // Capture `x` before `k` to preserve the L0 ABI arg order across all M_TILE branches.
+            if constexpr (M_TILE <= 4) {
+              // Keep the L0 argument order x, k, scales.
               const sycl::half* x_base = x;
               const size_t k_sz = static_cast<size_t>(k);
-              for (int chunk = 0; chunk < 4; ++chunk) {
-                const size_t k_off = static_cast<size_t>(kg) * kGroup + chunk * 32;
-                esimd::simd<float, 32> x_f[M_TILE];
-#pragma unroll
-                for (int r = 0; r < M_TILE; ++r) {
-                  x_f[r] = esimd::block_load<sycl::half, 32>(
-                      x_base + static_cast<size_t>(r) * k_sz + k_off, kActProps);
-                }
-                w4a16_accum_w64_mrows<M_TILE>(w_ptr + chunk * 64, kWeightProps, x_f, g_acc);
-              }
-              accum_mrows_scaled_split<M_TILE>(
-                  acc0, acc1, g_acc, scales + tile_s_base + static_cast<size_t>(kg) * kTileN,
-                  kWeightProps);
+              w4a16_mtile_accumulate<M_TILE>(
+                  x_base, k_sz, static_cast<size_t>(kg) * kGroup, w_ptr,
+                  scales + tile_s_base + static_cast<size_t>(kg) * kTileN, kWeightProps, rows);
             } else {
               esimd::simd<float, M_TILE * 8> grp0 = 0.0f;
               esimd::simd<float, M_TILE * 8> grp1 = 0.0f;
@@ -236,7 +183,13 @@ inline sycl::event launch_w4a16_dpas_verify_slm(sycl::queue& q, const sycl::half
 
         slm_reduce_rows_splitk<M_TILE, SPLIT_K>(
             lid, local_nt, s, nt < num_n_tiles, M_TILE, false,
-            [&](int r) XEDEEK_ESIMD_LAMBDA { return join_dpas_row16(acc0, acc1, r); }, emit_row);
+            [&](int r) XEDEEK_ESIMD_LAMBDA {
+              if constexpr (M_TILE <= 4)
+                return rows[r];
+              else
+                return join_dpas_row16(acc0, acc1, r);
+            },
+            emit_row);
       });
 }
 
@@ -700,6 +653,12 @@ inline sycl::event launch_fused_gate_up_silu_verify_slm(sycl::queue& q, const sy
         splitk_tile_bounds<SPLIT_K, kWgTiles>(item, num_k_groups, lid, local_nt, s, nt, kg_begin,
                                               kg_end);
 
+        if constexpr (M_TILE <= 4) {
+          w4a16_shared_gu_rows<M_TILE, SPLIT_K>(lid, local_nt, s, nt, num_k_groups, num_tiles,
+                                                qw_interleaved, x, hidden, sc_interleaved, out_mid,
+                                                inter, kWeightProps);
+          return;
+        }
         esimd::simd<float, M_TILE * 8> g0 = 0.0f, g1 = 0.0f;
         esimd::simd<float, M_TILE * 8> u0 = 0.0f, u1 = 0.0f;
 
@@ -714,73 +673,12 @@ inline sycl::event launch_fused_gate_up_silu_verify_slm(sycl::queue& q, const sy
             const uint32_t* gw_ptr = qw_interleaved + gate_w_base + static_cast<size_t>(kg) * 256u;
             const uint32_t* uw_ptr = qw_interleaved + up_w_base + static_cast<size_t>(kg) * 256u;
 
-            if constexpr (M_TILE == 2) {
-              esimd::simd<float, kTileN> gg_t0 = 0.0f, gg_t1 = 0.0f, gu_t0 = 0.0f, gu_t1 = 0.0f;
-              for (int chunk = 0; chunk < 4; ++chunk) {
-                esimd::simd<uint32_t, 64> gw64 =
-                    esimd::block_load<uint32_t, 64>(gw_ptr + chunk * 64, kWeightProps);
-                esimd::simd<uint32_t, 64> uw64 =
-                    esimd::block_load<uint32_t, 64>(uw_ptr + chunk * 64, kWeightProps);
-                const size_t k_off = static_cast<size_t>(kg) * kGroup + chunk * 32;
-                const esimd::simd<float, 32> x0_f =
-                    esimd::block_load<sycl::half, 32>(x + k_off, kActProps);
-                const esimd::simd<float, 32> x1_f = esimd::block_load<sycl::half, 32>(
-                    x + static_cast<size_t>(hidden) + k_off, kActProps);
-                w4a16_accum_m2_fused(gw64, x0_f, x1_f, gg_t0, gg_t1);
-                w4a16_accum_m2_fused(uw64, x0_f, x1_f, gu_t0, gu_t1);
-              }
-              const esimd::simd<float, kTileN> gs = esimd::block_load<sycl::half, kTileN>(
-                  sc_interleaved + gate_s_base + static_cast<size_t>(kg) * kTileN, kWeightProps);
-              const esimd::simd<float, kTileN> us = esimd::block_load<sycl::half, kTileN>(
-                  sc_interleaved + up_s_base + static_cast<size_t>(kg) * kTileN, kWeightProps);
-              accum_m2_row16_split(g0, g1, gg_t0 * gs, gg_t1 * gs);
-              accum_m2_row16_split(u0, u1, gu_t0 * us, gu_t1 * us);
-              continue;
-            } else if constexpr (M_TILE == 3 || M_TILE == 4) {
-              esimd::simd<float, kTileN> gg[M_TILE], gu[M_TILE];
-#pragma unroll
-              for (int r = 0; r < M_TILE; ++r) gg[r] = gu[r] = 0.0f;
-              // Capture `x` before `hidden` to preserve the L0 ABI arg order across all M_TILE
-              // branches.
-              const sycl::half* x_base = x;
-              const size_t h_sz = static_cast<size_t>(hidden);
-              for (int chunk = 0; chunk < 4; ++chunk) {
-                const size_t k_off = static_cast<size_t>(kg) * kGroup + chunk * 32;
-                esimd::simd<sycl::half, 32> x_h[M_TILE];
-#pragma unroll
-                for (int r = 0; r < M_TILE; ++r) {
-                  x_h[r] = esimd::block_load<sycl::half, 32>(
-                      x_base + static_cast<size_t>(r) * h_sz + k_off, kActProps);
-                }
-                w4a16_accum_w64_mrows<M_TILE>(gw_ptr + chunk * 64, kWeightProps, x_h, gg);
-                w4a16_accum_w64_mrows<M_TILE>(uw_ptr + chunk * 64, kWeightProps, x_h, gu);
-              }
-              accum_mrows_scaled_split<M_TILE>(
-                  g0, g1, gg, sc_interleaved + gate_s_base + static_cast<size_t>(kg) * kTileN,
-                  kWeightProps);
-              accum_mrows_scaled_split<M_TILE>(
-                  u0, u1, gu, sc_interleaved + up_s_base + static_cast<size_t>(kg) * kTileN,
-                  kWeightProps);
-              continue;
-            }
-
             esimd::simd<float, M_TILE * 8> gg0 = 0.0f, gg1 = 0.0f;
             esimd::simd<float, M_TILE * 8> gu0 = 0.0f, gu1 = 0.0f;
 
             for (int chunk = 0; chunk < 4; ++chunk) {
               const size_t chunk_k_off = static_cast<size_t>(kg) * kGroup + chunk * 32;
-              if constexpr (M_TILE <= 4) {
-                esimd::simd<uint32_t, 64> gw64 =
-                    esimd::block_load<uint32_t, 64>(gw_ptr + chunk * 64, kWeightProps);
-                esimd::simd<uint32_t, 64> uw64 =
-                    esimd::block_load<uint32_t, 64>(uw_ptr + chunk * 64, kWeightProps);
-                esimd::simd<sycl::half, M_TILE * 16> A0, A1;
-                dpas_load_a_2ks<M_TILE>(x, hidden, chunk_k_off, A0, A1);
-                dpas_w32_tile<M_TILE>(gw64.select<32, 1>(0), kBias, A0, gg0, gg1);
-                dpas_w32_tile<M_TILE>(uw64.select<32, 1>(0), kBias, A0, gu0, gu1);
-                dpas_w32_tile<M_TILE>(gw64.select<32, 1>(32), kBias, A1, gg0, gg1);
-                dpas_w32_tile<M_TILE>(uw64.select<32, 1>(32), kBias, A1, gu0, gu1);
-              } else if constexpr (M_TILE <= 6) {
+              if constexpr (M_TILE <= 6) {
                 esimd::simd<uint32_t, 64> gw64 =
                     esimd::block_load<uint32_t, 64>(gw_ptr + chunk * 64, kWeightProps);
                 esimd::simd<uint32_t, 64> uw64 =
@@ -849,6 +747,8 @@ void anchor_w4_verify_row(void (**&out)()) {
    ...);
   *out++ = reinterpret_cast<void (*)()>(&launch_fused_gate_up_silu_verify_slm<MB, 4>);
   *out++ = reinterpret_cast<void (*)()>(&launch_fused_gate_up_silu_verify_slm<MB, 8>);
+  if constexpr (MB <= 4)
+    *out++ = reinterpret_cast<void (*)()>(&launch_fused_gate_up_silu_verify_slm<MB, 16>);
 }
 
 template <int... MBs>
@@ -865,7 +765,6 @@ void anchor_w4a16_gemv_kernels(void (**out)()) {
   *out++ = reinterpret_cast<void (*)()>(&launch_w4a16_dpas_prefill<true>);
   *out++ = reinterpret_cast<void (*)()>(&launch_w4a16_dpas_prefill_slm<false>);
   *out++ = reinterpret_cast<void (*)()>(&launch_w4a16_dpas_prefill_slm<true>);
-  *out++ = reinterpret_cast<void (*)()>(&launch_fused_gate_up_silu_verify_slm<2, 16>);
   *out++ = reinterpret_cast<void (*)()>(&launch_fused_gate_up_silu_dpas);
   *out++ = reinterpret_cast<void (*)()>(&launch_fused_gate_up_silu_prefill_slm);
 }

@@ -800,3 +800,224 @@ fn live_a770_gqa_sparse_split_parity() {
     }
     g.finish();
 }
+
+#[test]
+#[ignore = "requires live Intel Arc A770 and compiled kernel objects"]
+fn live_a770_gdn_ping_pong_and_replay_match_sequential_state() {
+    let mut g = GpuTestCtx::new();
+    const NK: usize = 4;
+    const NV: usize = 12;
+    const V: usize = NV * 128;
+    const C: usize = (2 * NK + NV) * 128;
+    const S: usize = V * 128;
+    let conv_w = g.upload(&f32_vec(4 * C, 3, 0.4, 0.0));
+    let snap = g.upload(&f16_vec(4 * C, 31, 0.5));
+    let ring = g.upload(&f16_vec(4 * C, 31, 0.5));
+    let a_log = g.upload(&f32_vec(NV, 0, 0.3, -0.5));
+    let dt = g.upload(&f32_vec(NV, 4, 0.1, 0.0));
+    let norm = g.upload(&f32_vec(128, 5, 0.3, 0.9));
+    let s0 = f32_vec(S, 7, 0.7, 0.0);
+
+    let state = g.upload(&s0);
+    let temp = g.alloc(4 * S);
+    let inp = g.upload(&f16_vec(4 * C, 2000, 0.8));
+    let q = g.alloc(4 * C * 2);
+    let z = g.upload(&f16_vec(4 * V, 200, 1.0));
+    let a = g.upload(&f16_vec(4 * NV, 300, 0.6));
+    let b = g.upload(&f16_vec(4 * NV, 400, 0.6));
+    let out = g.alloc(4 * V * 2);
+    let ptrs = g.upload(
+        &[
+            conv_w.addr.to_le_bytes(),
+            a_log.addr.to_le_bytes(),
+            dt.addr.to_le_bytes(),
+        ]
+        .concat(),
+    );
+    let params = |t: usize, m: i32| GdnRecurrentArgs {
+        qkv_conv: q.addr + (t * C * 2) as u64,
+        z: Some(z.addr + (t * V * 2) as u64),
+        a: a.addr + (t * NV * 2) as u64,
+        b: b.addr + (t * NV * 2) as u64,
+        a_log: a_log.addr,
+        dt_bias: dt.addr,
+        norm_w: norm.addr,
+        rec_state: state.addr,
+        out: out.addr + (t * V * 2) as u64,
+        m,
+        num_k_heads: NK as i32,
+        num_v_heads: NV as i32,
+        eps: 1e-6,
+        q_scale: 0.088_388_35,
+        gate_type: AttnGateType::Sigmoid,
+    };
+    let cat = Rc::clone(&g.catalog);
+    let gdn = GdnKernels::new(&cat);
+    gdn.gdn_conv1d_silu(
+        g.rt.compute().unwrap(),
+        &GdnConv1dArgs {
+            qkv_in: inp.addr,
+            conv_w: conv_w.addr,
+            conv_bias: None,
+            conv_state: ring.addr,
+            qkv_out: q.addr,
+            m: 4,
+            channels: C as i32,
+            ring_pos_imm: 2,
+            ring_pos_dev: None,
+        },
+        None,
+        &[],
+    )
+    .unwrap();
+    let mut step = |t| {
+        gdn.gdn_recurrent_step(g.rt.compute().unwrap(), &params(t, 1), None, &[])
+            .unwrap();
+        g.sync();
+        g.download::<f32>(state, S)
+    };
+    let s1 = step(0);
+    let s2 = step(1);
+    let s3 = step(2);
+    let s4 = step(3);
+    let sequential = g.download::<u16>(out, 4 * V);
+    let check_output = |actual: Vec<u16>| {
+        let first = actual.iter().zip(&sequential).position(|(a, b)| a != b);
+        assert_eq!(first, None, "M={} first output mismatch", actual.len() / V);
+    };
+    let check = |label: &str, expected: &[f32], got: Vec<f32>| {
+        let first = got
+            .iter()
+            .zip(expected)
+            .position(|(x, y)| x.to_bits() != y.to_bits());
+        assert_eq!(first, None, "{label} first state mismatch");
+    };
+    g.write(state, &s0);
+    gdn.gdn_recurrent_m2_pingpong(g.rt.compute().unwrap(), &params(0, 2), temp.addr, None, &[])
+        .unwrap();
+    g.sync();
+    check("M2 S1", &s1, g.download(state, S));
+    check("M2 S2", &s2, g.download(temp, S));
+    check_output(g.download(out, 2 * V));
+
+    let mut batch = |m: usize, expected: &[f32]| {
+        g.write(state, &s0);
+        gdn.gdn_recurrent_batched_pingpong(
+            g.rt.compute().unwrap(),
+            &params(0, m as i32),
+            temp.addr,
+            None,
+            &[],
+        )
+        .unwrap();
+        g.sync();
+        check(&format!("M{m} S{m}"), expected, g.download(temp, S));
+        check(&format!("M{m} source"), &s0, g.download(state, S));
+        check_output(g.download(out, m * V));
+    };
+    batch(3, &s3);
+    batch(4, &s4);
+
+    // Start two slots before the ring wraps, then reject the last one to three rows.
+    let mut replay = |n, expected: &[f32]| {
+        gdn.gdn_restore_and_replay_36l(
+            g.rt.compute().unwrap(),
+            snap.addr,
+            state.addr,
+            ring.addr,
+            temp.addr,
+            inp.addr,
+            a.addr,
+            b.addr,
+            ptrs.addr,
+            1,
+            n,
+            4,
+            2,
+            NK as i32,
+            NV as i32,
+            1e-6,
+            None,
+            &[],
+        )
+        .unwrap();
+        g.sync();
+        check(&format!("replay S{n}"), expected, g.download(temp, S));
+    };
+    replay(1, &s1);
+    replay(2, &s2);
+    replay(3, &s3);
+
+    // Use a batch width different from the V/K head ratio.
+    g.write(state, &s0);
+    gdn.gdn_recurrent_step(g.rt.compute().unwrap(), &params(0, 4), None, &[])
+        .unwrap();
+    g.sync();
+    check("in-place M4 S4", &s4, g.download(state, S));
+    check_output(g.download(out, 4 * V));
+
+    let ungated = |row, width| GdnRecurrentArgs {
+        z: None,
+        gate_type: AttnGateType::None,
+        ..params(row, width)
+    };
+    g.write(state, &s0);
+    gdn.gdn_recurrent_step(g.rt.compute().unwrap(), &ungated(0, 3), None, &[])
+        .unwrap();
+    g.sync();
+    check("ungated M3 S3", &s3, g.download(state, S));
+    let batch_output = g.download::<u16>(out, 3 * V);
+    g.write(state, &s0);
+    let mut ungated_step = |row| {
+        gdn.gdn_recurrent_step(g.rt.compute().unwrap(), &ungated(row, 1), None, &[])
+            .unwrap();
+    };
+    ungated_step(0);
+    ungated_step(1);
+    ungated_step(2);
+    g.sync();
+    assert_eq!(batch_output, g.download::<u16>(out, 3 * V));
+    g.finish();
+}
+
+#[test]
+#[ignore = "requires live Intel Arc A770 and compiled kernel objects"]
+fn live_a770_qwen4_dhc_verify_rows_match_decode() {
+    let mut g = GpuTestCtx::new();
+    const H: usize = 2048;
+    let dhc = Dhc4Fixture::new(&mut g, DhcWeightFormat::W4A16, 4, H, 256, 256, 1e-6);
+    let input = f16_vec(4 * H, 8951, 0.7);
+    g.write(dhc.d_x_hc, &input.repeat(4));
+    let mut run = |m: usize| {
+        MiscKernels::new(&g.catalog)
+            .dhc4_fused_2k(g.rt.compute().unwrap(), &dhc.args(m), None, &[])
+            .unwrap();
+        g.sync();
+        [
+            g.download::<u16>(dhc.d_normed, m * 4 * H),
+            g.download::<u16>(dhc.d_out_post, m * 8),
+            g.download::<u16>(dhc.d_mid_pad, m * 256),
+            g.download::<u16>(dhc.d_out_mixed, m * H),
+        ]
+    };
+    let single = run(1);
+    let mut compare = |m| {
+        let results = run(m);
+        let check = |i: usize, name: &str| {
+            let n = results[i]
+                .iter()
+                .zip(single[i].iter().cycle())
+                .filter(|(x, y)| x != y)
+                .count();
+            assert_eq!(n, 0, "DHC M={m}, {name}");
+        };
+        check(0, "RMSNorm");
+        check(1, "inject weights");
+        check(2, "down");
+        check(3, "mixed");
+    };
+    compare(2);
+    compare(3);
+    compare(4);
+    g.finish();
+}

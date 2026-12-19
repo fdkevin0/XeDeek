@@ -366,6 +366,11 @@ impl QsaColdBlockPool {
         for lp in start_page..start_page + num_pages {
             self.spilled_per_layer[qi][lp] = true;
             self.lru_caches[qi].invalidate(lp);
+            // After rollback, contiguous migration reuses the old write ring as DMA scratch.
+            let slot = &mut self.ring_slots[lp % self.write_ring_pages];
+            if *slot == Some(lp) {
+                *slot = None;
+            }
         }
         Ok(())
     }
@@ -784,6 +789,36 @@ mod tests {
     use super::test_support::*;
     use super::*;
     use std::io::Write as _;
+
+    #[test]
+    fn qsa_cold_pool_remigration_reads_the_committed_boundary_page() {
+        let mut pool = make_pool(1, 512, 256);
+        let (wpt, rpt) = (pool.build_write_page_table(), pool.build_read_page_table());
+        let mut host = SimHost::new(1, pool.window_pages());
+        let cap = 256 * KV_PAGE_TOKENS;
+        host.write_pages(&mut pool, &wpt, &[255, 256]);
+        pool.invalidate_from_pos(cap + 1);
+        assert_eq!(pool.resident_slot_of(0, 256), Some(0));
+        assert_eq!(pool.resident_slot_of(0, 255), Some(15));
+        pool.invalidate_from_pos(cap);
+        assert_eq!(pool.resident_slot_of(0, 256), None);
+
+        // The last contiguous migration window overwrites ring slot 15 with page 239.
+        let pages: [_; 32] = std::array::from_fn(|i| page_bytes(0, 224 + i));
+        host.0 = std::array::from_fn(|p| {
+            let plane = pages.iter().flat_map(|page| &page[p]).copied().collect();
+            vec![plane]
+        });
+        let [k, v, ks, vs] = host.planes_mut(0);
+        pool.spill_layer_contiguous_pages(0, 224, 32, k, v, ks, vs)
+            .unwrap();
+        host.prep_write(&mut pool, cap, 1);
+        host.ensure(&mut pool, 0, &[255]);
+        let mut rem = [0];
+        pool.remap_positions_for_decode(0, &[(cap - 1) as i32], 0, &mut rem)
+            .unwrap();
+        host.assert_tok(&rpt, 0, cap - 1, rem[0]);
+    }
 
     #[test]
     fn qsa_cold_pool_1m_spill_stream_and_remap_parity_vs_contiguous_ram() {

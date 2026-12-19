@@ -6,6 +6,7 @@
 #include <sycl/sycl.hpp>
 
 #include "kernels/esimd_abi_types.hpp"
+#include "kernels/esimd_moe_common.hpp"
 #include "kernels/esimd_quant_primitives.hpp"
 
 namespace xedeek {
@@ -79,32 +80,6 @@ ESIMD_INLINE void w4_accum_m1(esimd::simd<uint32_t, 64>& w64, const esimd::simd<
   w4_accum_m<1>(w64, xs, r0, r1);
   a0 = r0[0];
   a1 = r1[0];
-}
-
-template <int M_TILE>
-ESIMD_INLINE void w4_accum_mtile_f16x(esimd::simd<uint32_t, 64>& w64,
-                                      const esimd::simd<sycl::half, 32> (&x_h)[M_TILE],
-                                      esimd::simd<float, 16> (&a)[M_TILE]) {
-  static constexpr uint32_t kMask[4] = {0x0000000Fu, 0x000000F0u, 0x00000F00u, 0x0000F000u};
-  static constexpr uint32_t kExp[4] = {0x4B000000u, 0x49000000u, 0x47000000u, 0x45000000u};
-  static constexpr float kBias[4] = {8388616.0f, 524296.0f, 32776.0f, 2056.0f};
-#pragma unroll
-  for (int sub = 0; sub < 4; ++sub) {
-    esimd::simd<uint32_t, 16> p = w64.select<16, 1>(sub * 16);
-    esimd::simd<uint32_t, 16> p_hi = p >> 16;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      esimd::simd<uint32_t, 16> b0 = (p & kMask[j]) | kExp[j];
-      esimd::simd<uint32_t, 16> b4 = (p_hi & kMask[j]) | kExp[j];
-      const esimd::simd<float, 16> f0 = b0.bit_cast_view<float>() - kBias[j];
-      const esimd::simd<float, 16> f4 = b4.bit_cast_view<float>() - kBias[j];
-#pragma unroll
-      for (int r = 0; r < M_TILE; ++r) {
-        a[r] += f0 * static_cast<float>(x_h[r][sub * 8 + j]) +
-                f4 * static_cast<float>(x_h[r][sub * 8 + j + 4]);
-      }
-    }
-  }
 }
 
 template <int M>
@@ -1235,52 +1210,40 @@ ESIMD_INLINE void moe_router_pack_hot_slots(const esimd::simd<int32_t, 16>& sel_
   }
 }
 
-// Shared 16-thread cooperative SIMD32 Softmax/Sigmoid + 1-barrier ping-pong Top-K per token.
-template <bool kActiveGuard>
-ESIMD_INLINE void moe_router_pingpong_topk_16t(int tid, bool active, uint32_t tok_slm,
-                                               const float* tok_logits, int num_experts,
-                                               bool use_sigmoid, int top_k,
+// Prefill 16-thread cooperative SIMD32 Softmax/Sigmoid + 1-barrier ping-pong Top-K per token.
+ESIMD_INLINE void moe_router_pingpong_topk_16t(int tid, uint32_t tok_slm, const float* tok_logits,
+                                               int num_experts, bool use_sigmoid, int top_k,
                                                esimd::simd<int32_t, 16>& sel_ids,
                                                esimd::simd<float, 16>& sel_wts, float& topk_sum) {
   const int base = tid * 32;
   const esimd::simd<int32_t, 32> lane_idx(base, 1);
   esimd::simd<float, 32> v = -1e30f;
-  if (!kActiveGuard || active) {
-    if (base + 32 <= num_experts) {
-      v = esimd::block_load<float, 32>(tok_logits + base, kMetaProps);
-    } else if (base < num_experts) {
-      const esimd::simd<uint32_t, 32> byte_off(0u, 4u);
-      v.merge(esimd::gather<float, 32>(tok_logits + base, byte_off, lane_idx < num_experts),
-              lane_idx < num_experts);
-    }
+  if (base + 32 <= num_experts) {
+    v = esimd::block_load<float, 32>(tok_logits + base, kMetaProps);
+  } else if (base < num_experts) {
+    const esimd::simd<uint32_t, 32> byte_off(0u, 4u);
+    v.merge(esimd::gather<float, 32>(tok_logits + base, byte_off, lane_idx < num_experts),
+            lane_idx < num_experts);
   }
 
   esimd::simd<float, 32> p = -2.0f;
   if (use_sigmoid) {
-    if (!kActiveGuard || active) {
-      p = esimd_sigmoid<32>(v);
-      if (base + 32 > num_experts) p.merge(-2.0f, lane_idx >= num_experts);
-    }
+    p = esimd_sigmoid<32>(v);
+    if (base + 32 > num_experts) p.merge(-2.0f, lane_idx >= num_experts);
   } else {
-    if (!kActiveGuard || active) {
-      const float my_max = (base < num_experts) ? esimd::hmax<float>(v) : -1e30f;
-      esimd::slm_scalar_store<float>(tok_slm + 256u + static_cast<uint32_t>(tid) * 4u, my_max);
-    }
+    const float my_max = (base < num_experts) ? esimd::hmax<float>(v) : -1e30f;
+    esimd::slm_scalar_store<float>(tok_slm + 256u + static_cast<uint32_t>(tid) * 4u, my_max);
     esimd::barrier();
-    if (!kActiveGuard || active) {
-      const float max_v = esimd::hmax<float>(esimd::slm_block_load<float, 16>(tok_slm + 256u));
-      p = esimd::exp(v - max_v);
-      if (base + 32 > num_experts) p.merge(0.0f, lane_idx >= num_experts);
-      esimd::slm_scalar_store<float>(tok_slm + 320u + static_cast<uint32_t>(tid) * 4u,
-                                     esimd::reduce<float>(p, std::plus<>{}));
-    }
+    const float max_v = esimd::hmax<float>(esimd::slm_block_load<float, 16>(tok_slm + 256u));
+    p = esimd::exp(v - max_v);
+    if (base + 32 > num_experts) p.merge(0.0f, lane_idx >= num_experts);
+    esimd::slm_scalar_store<float>(tok_slm + 320u + static_cast<uint32_t>(tid) * 4u,
+                                   esimd::reduce<float>(p, std::plus<>{}));
     esimd::barrier();
-    if (!kActiveGuard || active) {
-      const float sum_exp =
-          esimd::reduce<float>(esimd::slm_block_load<float, 16>(tok_slm + 320u), std::plus<>{});
-      p *= (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
-      if (base + 32 > num_experts) p.merge(-2.0f, lane_idx >= num_experts);
-    }
+    const float sum_exp =
+        esimd::reduce<float>(esimd::slm_block_load<float, 16>(tok_slm + 320u), std::plus<>{});
+    p *= (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+    if (base + 32 > num_experts) p.merge(-2.0f, lane_idx >= num_experts);
   }
 
   const esimd::simd<int32_t, 16> k_idx(0, 1);
@@ -1290,33 +1253,29 @@ ESIMD_INLINE void moe_router_pingpong_topk_16t(int tid, bool active, uint32_t to
 
   for (int k = 0; k < top_k; ++k) {
     const uint32_t bank = tok_slm + static_cast<uint32_t>(k & 1) * 128u;
-    if (!kActiveGuard || active) {
-      float my_p = -2.0f;
-      int32_t my_e = 1024;
-      if (base < num_experts) {
-        my_p = esimd::hmax<float>(p);
-        esimd::simd<int32_t, 32> masked = 1024;
-        masked.merge(lane_idx, p == my_p);
-        my_e = esimd::hmin<int32_t>(masked);
-      }
-      esimd::slm_scalar_store<float>(bank + static_cast<uint32_t>(tid) * 4u, my_p);
-      esimd::slm_scalar_store<int32_t>(bank + 64u + static_cast<uint32_t>(tid) * 4u, my_e);
+    float my_p = -2.0f;
+    int32_t my_e = 1024;
+    if (base < num_experts) {
+      my_p = esimd::hmax<float>(p);
+      esimd::simd<int32_t, 32> masked = 1024;
+      masked.merge(lane_idx, p == my_p);
+      my_e = esimd::hmin<int32_t>(masked);
     }
+    esimd::slm_scalar_store<float>(bank + static_cast<uint32_t>(tid) * 4u, my_p);
+    esimd::slm_scalar_store<int32_t>(bank + 64u + static_cast<uint32_t>(tid) * 4u, my_e);
     esimd::barrier();
-    if (!kActiveGuard || active) {
-      const esimd::simd<float, 16> all_p = esimd::slm_block_load<float, 16>(bank);
-      const esimd::simd<int32_t, 16> all_e = esimd::slm_block_load<int32_t, 16>(bank + 64u);
-      const float g_p = esimd::hmax<float>(all_p);
-      esimd::simd<int32_t, 16> g_masked = 1024;
-      g_masked.merge(all_e, all_p == g_p);
-      const int32_t g_e = esimd::hmin<int32_t>(g_masked);
-      if ((g_e >> 5) == tid) p.merge(-2.0f, lane_idx == g_e);
-      if (tid == 0) {
-        const auto is_k = (k_idx == k);
-        sel_ids.merge(g_e, is_k);
-        sel_wts.merge(g_p, is_k);
-        topk_sum += g_p;
-      }
+    const esimd::simd<float, 16> all_p = esimd::slm_block_load<float, 16>(bank);
+    const esimd::simd<int32_t, 16> all_e = esimd::slm_block_load<int32_t, 16>(bank + 64u);
+    const float g_p = esimd::hmax<float>(all_p);
+    esimd::simd<int32_t, 16> g_masked = 1024;
+    g_masked.merge(all_e, all_p == g_p);
+    const int32_t g_e = esimd::hmin<int32_t>(g_masked);
+    if ((g_e >> 5) == tid) p.merge(-2.0f, lane_idx == g_e);
+    if (tid == 0) {
+      const auto is_k = (k_idx == k);
+      sel_ids.merge(g_e, is_k);
+      sel_wts.merge(g_p, is_k);
+      topk_sum += g_p;
     }
   }
 }
@@ -1394,7 +1353,7 @@ ESIMD_INLINE void moe_shared_gu_m1_wg(int nt, int s, int num_k_groups, int num_s
 }
 
 // Shared concurrent shared_gate_w WG helper across all 5 Stage-2 router variants.
-template <int kM, int kLocal, bool kUse128Fast, bool kDynamicM>
+template <int kM, int kLocal, bool kDynamicM>
 ESIMD_INLINE void moe_router_shared_gate_wg(int tid, int tok_base, int valid_m, int hidden,
                                             int num_c32, const sycl::half* x,
                                             const sycl::half* shared_gate_w,
@@ -1414,15 +1373,21 @@ ESIMD_INLINE void moe_router_shared_gate_wg(int tid, int tok_base, int valid_m, 
     return;
   }
 
-  const size_t h_sz = static_cast<size_t>(hidden);
-  esimd::simd<float, 32> acc[kM];
+  // Use 16 lanes per row in both the single-token and batch-meta kernels.
+  constexpr int kLanes = 16;
+  constexpr int kRows = kLocal == kLanes ? kM : 1;
+  const int lane = tid % kLanes;
+  const int first = tid / kLanes;
+  if (first < active_m) {
+    const size_t h_sz = static_cast<size_t>(hidden);
+    esimd::simd<float, 32> acc[kRows];
 #pragma unroll
-  for (int r = 0; r < kM; ++r) acc[r] = 0.0f;
+    for (int r = 0; r < kRows; ++r) acc[r] = 0.0f;
 
-  if constexpr (kUse128Fast) {
-    if (hidden >= 2048 || kM == 1) {
-      const int k_begin = ((tid * num_c32) / kLocal) * 32;
-      const int k_end = (((tid + 1) * num_c32) / kLocal) * 32;
+    const int rows = kDynamicM ? active_m : kRows;
+    if (!kDynamicM && (hidden >= 2048 || kRows == 1)) {
+      const int k_begin = ((lane * num_c32) / kLanes) * 32;
+      const int k_end = (((lane + 1) * num_c32) / kLanes) * 32;
       int c = k_begin;
       for (; c + 128 <= k_end; c += 128) {
         esimd::simd<sycl::half, 128> wh =
@@ -1430,9 +1395,10 @@ ESIMD_INLINE void moe_router_shared_gate_wg(int tid, int tok_base, int valid_m, 
         const esimd::simd<float, 32> w0 = wh.select<32, 1>(0), w1 = wh.select<32, 1>(32),
                                      w2 = wh.select<32, 1>(64), w3 = wh.select<32, 1>(96);
 #pragma unroll
-        for (int r = 0; r < kM; ++r) {
+        for (int r = 0; r < kRows; ++r) {
           esimd::simd<sycl::half, 128> xh = esimd::block_load<sycl::half, 128>(
-              x + static_cast<size_t>(tok_base + r) * h_sz + static_cast<size_t>(c), kActProps);
+              x + static_cast<size_t>(tok_base + first + r) * h_sz + static_cast<size_t>(c),
+              kActProps);
           acc[r] += w0 * esimd::simd<float, 32>(xh.select<32, 1>(0)) +
                     w1 * esimd::simd<float, 32>(xh.select<32, 1>(32)) +
                     w2 * esimd::simd<float, 32>(xh.select<32, 1>(64)) +
@@ -1443,58 +1409,38 @@ ESIMD_INLINE void moe_router_shared_gate_wg(int tid, int tok_base, int valid_m, 
         const esimd::simd<float, 32> wv =
             esimd::block_load<sycl::half, 32>(shared_gate_w + c, kGateProps);
 #pragma unroll
-        for (int r = 0; r < kM; ++r) {
-          acc[r] += esimd::simd<float, 32>(esimd::block_load<sycl::half, 32>(
-                        x + static_cast<size_t>(tok_base + r) * h_sz + static_cast<size_t>(c),
-                        kActProps)) *
-                    wv;
+        for (int r = 0; r < kRows; ++r) {
+          acc[r] +=
+              esimd::simd<float, 32>(esimd::block_load<sycl::half, 32>(
+                  x + static_cast<size_t>(tok_base + first + r) * h_sz + static_cast<size_t>(c),
+                  kActProps)) *
+              wv;
         }
       }
     } else {
-      for (int c = tid * 32; c < hidden; c += kLocal * 32) {
+      for (int c = lane * 32; c < hidden; c += kLanes * 32) {
         const esimd::simd<float, 32> wv =
             esimd::block_load<sycl::half, 32>(shared_gate_w + c, kGateProps);
-#pragma unroll
-        for (int r = 0; r < kM; ++r) {
-          acc[r] += esimd::simd<float, 32>(esimd::block_load<sycl::half, 32>(
-                        x + static_cast<size_t>(tok_base + r) * h_sz + static_cast<size_t>(c),
-                        kActProps)) *
-                    wv;
+        for (int r = 0; r < rows; ++r) {
+          acc[r] +=
+              esimd::simd<float, 32>(esimd::block_load<sycl::half, 32>(
+                  x + static_cast<size_t>(tok_base + first + r) * h_sz + static_cast<size_t>(c),
+                  kActProps)) *
+              wv;
         }
       }
     }
-  } else {
-    for (int c = tid * 32; c < hidden; c += kLocal * 32) {
-      const esimd::simd<float, 32> wv =
-          esimd::block_load<sycl::half, 32>(shared_gate_w + c, kGateProps);
-      for (int r = 0; r < active_m; ++r) {
-        acc[r] +=
-            esimd::simd<float, 32>(esimd::block_load<sycl::half, 32>(
-                x + static_cast<size_t>(tok_base + r) * h_sz + static_cast<size_t>(c), kActProps)) *
-            wv;
-      }
-    }
-  }
 
-  for (int r = 0; r < active_m; ++r) {
-    esimd::slm_scalar_store<float>(static_cast<uint32_t>((r * kLocal + tid) * 4),
-                                   esimd::reduce<float>(acc[r], std::plus<>{}));
+    for (int r = 0; r < rows; ++r) {
+      esimd::slm_scalar_store<float>(static_cast<uint32_t>(((first + r) * kLanes + lane) * 4),
+                                     esimd::reduce<float>(acc[r], std::plus<>{}));
+    }
   }
   esimd::barrier();
-
   if (tid < active_m) {
-    float tot;
-    if constexpr (kLocal <= 32) {
-      tot = esimd::reduce<float>(
-          esimd::slm_block_load<float, kLocal>(static_cast<uint32_t>(tid * kLocal * 4)),
-          std::plus<>{});
-    } else {
-      const esimd::simd<float, 32> p0 =
-          esimd::slm_block_load<float, 32>(static_cast<uint32_t>(tid * kLocal * 4));
-      const esimd::simd<float, 32> p1 =
-          esimd::slm_block_load<float, 32>(static_cast<uint32_t>((tid * kLocal + 32) * 4));
-      tot = esimd::reduce<float>(p0 + p1, std::plus<>{});
-    }
+    const float tot = esimd::reduce<float>(
+        esimd::slm_block_load<float, kLanes>(static_cast<uint32_t>(tid * kLanes * 4)),
+        std::plus<>{});
     const float cl = (tot < -60.0f) ? -60.0f : ((tot > 60.0f) ? 60.0f : tot);
     const float gate = 1.0f / (1.0f + esimd::exp(-cl));
     const int t = tok_base + tid;
@@ -1513,29 +1459,38 @@ ESIMD_INLINE void moe_router_stage1_gemv_wg(int wg_e, int lid, int tok_base, int
                                             const sycl::half* router_w, const sycl::half* x,
                                             float* logits_scratch, const float* router_bias) {
   constexpr int kLocal = kExpertsPerWg * kSplitK;
-  const int local_e = lid / kSplitK;
+  // Four-expert shared-GU groups still have 16 threads. Use the second half for
+  // more rows so each expert has the same two partial sums as the fast M=1 router.
+  constexpr int kRowGroups = kSplitK == 2 ? 2 : 1;
+  constexpr int kRows = (kM + kRowGroups - 1) / kRowGroups;
+  const int lane = lid % kLocal;
+  const int start = (lid / kLocal) * kRows;
+  const int local_e = lane / kSplitK;
   const int s = lid % kSplitK;
   const int e = wg_e * kExpertsPerWg + local_e;
   const int active_m = kDynamicM ? valid_m : kM;
+  const int rows = kDynamicM ? valid_m : kRows;
   const int k_begin = ((s * num_c32) / kSplitK) * 32;
   const int k_end = (((s + 1) * num_c32) / kSplitK) * 32;
 
-  esimd::simd<float, 32> acc[kM];
+  esimd::simd<float, 32> acc[kRows];
 #pragma unroll
-  for (int r = 0; r < kM; ++r) acc[r] = 0.0f;
+  for (int r = 0; r < kRows; ++r) acc[r] = 0.0f;
 
   if (e < num_experts) {
     const size_t h_sz = static_cast<size_t>(hidden);
     const sycl::half* w_row = router_w + static_cast<size_t>(e) * h_sz;
-    if ((hidden % 512) == 0) {
+    if ((hidden % (128 * kSplitK)) == 0) {
       for (int c = k_begin; c + 128 <= k_end; c += 128) {
         esimd::simd<sycl::half, 128> wh =
             esimd::block_load<sycl::half, 128>(w_row + c, kScaleProps);
         const esimd::simd<float, 32> w0 = wh.select<32, 1>(0), w1 = wh.select<32, 1>(32),
                                      w2 = wh.select<32, 1>(64), w3 = wh.select<32, 1>(96);
-        for (int r = 0; r < active_m; ++r) {
+        for (int r = 0; r < rows; ++r) {
           esimd::simd<sycl::half, 128> xh = esimd::block_load<sycl::half, 128>(
-              x + static_cast<size_t>(tok_base + r) * h_sz + static_cast<size_t>(c), kActProps);
+              x + static_cast<size_t>(tok_base + ((start + r < active_m) ? start + r : 0)) * h_sz +
+                  static_cast<size_t>(c),
+              kActProps);
           acc[r] += w0 * esimd::simd<float, 32>(xh.select<32, 1>(0)) +
                     w1 * esimd::simd<float, 32>(xh.select<32, 1>(32)) +
                     w2 * esimd::simd<float, 32>(xh.select<32, 1>(64)) +
@@ -1545,17 +1500,19 @@ ESIMD_INLINE void moe_router_stage1_gemv_wg(int wg_e, int lid, int tok_base, int
     } else {
       for (int c = s * 32; c < hidden; c += kSplitK * 32) {
         const esimd::simd<float, 32> wv = esimd::block_load<sycl::half, 32>(w_row + c, kScaleProps);
-        for (int r = 0; r < active_m; ++r) {
+        for (int r = 0; r < rows; ++r) {
           const esimd::simd<float, 32> xv = esimd::block_load<sycl::half, 32>(
-              x + static_cast<size_t>(tok_base + r) * h_sz + static_cast<size_t>(c), kActProps);
+              x + static_cast<size_t>(tok_base + ((start + r < active_m) ? start + r : 0)) * h_sz +
+                  static_cast<size_t>(c),
+              kActProps);
           acc[r] += xv * wv;
         }
       }
     }
   }
 
-  for (int r = 0; r < active_m; ++r) {
-    esimd::slm_scalar_store<float>(static_cast<uint32_t>((r * kLocal + lid) * 4),
+  for (int r = 0; r < rows; ++r) {
+    esimd::slm_scalar_store<float>(static_cast<uint32_t>(((start + r) * kLocal + lane) * 4),
                                    esimd::reduce<float>(acc[r], std::plus<>{}));
   }
   esimd::barrier();
@@ -1563,10 +1520,10 @@ ESIMD_INLINE void moe_router_stage1_gemv_wg(int wg_e, int lid, int tok_base, int
   if (lid < active_m) {
     esimd::simd<float, kLocal> parts =
         esimd::slm_block_load<float, kLocal>(static_cast<uint32_t>(lid * kLocal * 4));
-    esimd::simd<float, kExpertsPerWg> logits =
-        parts.template select<kExpertsPerWg, 4>(0) + parts.template select<kExpertsPerWg, 4>(1) +
-        parts.template select<kExpertsPerWg, 4>(2) + parts.template select<kExpertsPerWg, 4>(3);
-
+    esimd::simd<float, kExpertsPerWg> logits = parts.template select<kExpertsPerWg, kSplitK>(0);
+#pragma unroll
+    for (int part = 1; part < kSplitK; ++part)
+      logits += parts.template select<kExpertsPerWg, kSplitK>(part);
     const int e_base = wg_e * kExpertsPerWg;
     float* dst = logits_scratch +
                  static_cast<size_t>(tok_base + lid) * static_cast<size_t>(num_experts) +
@@ -1670,6 +1627,20 @@ ESIMD_INLINE void moe_router_slm_topk_16t(int tid, const float* tok_logits, int 
     sel_ids.merge(g_e, is_k);
     sel_wts.merge(prob, is_k);
     topk_sum += prob;
+  }
+}
+
+ESIMD_INLINE void moe_router_select_16t(int tid, const float* row, int num_experts,
+                                        bool use_sigmoid, int top_k, uint32_t base, uint32_t probs,
+                                        esimd::simd<int32_t, 16>& sel_ids,
+                                        esimd::simd<float, 16>& sel_wts, float& topk_sum) {
+  // Match the fast M=1 softmax reduction and break ties before scaling probabilities.
+  if (num_experts <= 256) {
+    moe_router_slm_topk_16t<16>(tid, row, num_experts, use_sigmoid, top_k, base + 256u, base + 320u,
+                                base, probs, sel_ids, sel_wts, topk_sum);
+  } else {
+    moe_router_slm_topk_16t<32>(tid, row, num_experts, use_sigmoid, top_k, base + 256u, base + 320u,
+                                base, probs, sel_ids, sel_wts, topk_sum);
   }
 }
 
@@ -1778,14 +1749,31 @@ ESIMD_INLINE void moe_router_build_batch_meta(int top_k, uint32_t ids_slm_off, u
   out_batch_meta[kOffNumGroups] = num_g;
 }
 
-// Shared Stage-2 meta epilogue: finalize top-k, stage to SLM, barrier, build batch meta.
+// Per row: Top-K scratch, 16 IDs, 16 weights and up to 512 probabilities.
+// The workgroup also shares one 64-byte line of effective K values.
+constexpr uint32_t kMetaRowBytes = 512u + 512u * sizeof(float);
 template <int M_TILE>
-ESIMD_INLINE void moe_router_stage2_meta_epilogue(
-    int lid, int tok, int tid, bool active, esimd::simd<int32_t, 16>& sel_ids,
-    esimd::simd<float, 16>& sel_wts, float topk_sum, int top_k, float moe_top_p, int moe_min_k,
-    bool norm_topk_prob, float route_scale, int32_t* out_ids, float* out_wts, int32_t* out_k_eff,
-    uint32_t ids_slm_off, uint32_t wts_slm_off, uint32_t keff_slm_off,
-    const int16_t* slot_table_layer, int32_t* out_batch_meta) {
+ESIMD_INLINE void moe_router_stage2_meta(int lid, const float* logits, int num_experts,
+                                         bool use_sigmoid, int top_k, float moe_top_p,
+                                         int moe_min_k, bool norm_topk_prob, float route_scale,
+                                         int32_t* out_ids, float* out_wts, int32_t* out_k_eff,
+                                         const int16_t* slot_table_layer, int32_t* out_batch_meta) {
+  constexpr uint32_t slots = M_TILE == 2 ? 2u : 4u;
+  constexpr uint32_t ids_slm_off = slots * 384u;
+  constexpr uint32_t wts_slm_off = ids_slm_off + slots * 64u;
+  constexpr uint32_t keff_slm_off = wts_slm_off + slots * 64u;
+  const int tok = lid / 16;
+  const int tid = lid % 16;
+  const bool active = tok < M_TILE;
+  // The padded fourth row at M=3 participates in barriers but never commits results.
+  const float* row = logits + static_cast<size_t>(active ? tok : 0) * num_experts;
+  const uint32_t base = static_cast<uint32_t>(tok) * 384u;
+  const uint32_t probs = keff_slm_off + 64u + static_cast<uint32_t>(tok) * 512u * sizeof(float);
+  esimd::simd<int32_t, 16> sel_ids;
+  esimd::simd<float, 16> sel_wts;
+  float topk_sum = 0.0f;
+  moe_router_select_16t(tid, row, num_experts, use_sigmoid, top_k, base, probs, sel_ids, sel_wts,
+                        topk_sum);
   if (active && tid == 0) {
     const int k_eff = moe_router_finalize_topk(
         sel_ids, sel_wts, topk_sum, top_k, moe_top_p, moe_min_k, norm_topk_prob, route_scale,
@@ -1817,8 +1805,8 @@ ESIMD_INLINE void moe_router_stage2_fast_m1_body(
   esimd::slm_init<kSlmBytes>();
 
   if (wg == 1) {
-    moe_router_shared_gate_wg<1, kLocal, true, false>(
-        lid, 0, 1, num_c32 * 32, num_c32, x, shared_gate_w, mlp_hc_post, out_shared_hc_post, true);
+    moe_router_shared_gate_wg<1, kLocal, false>(lid, 0, 1, num_c32 * 32, num_c32, x, shared_gate_w,
+                                                mlp_hc_post, out_shared_hc_post, true);
     return;
   }
 
@@ -1867,7 +1855,7 @@ sycl::event launch_moe_router_512_topk_impl(
       });
 
   constexpr int kStage2Local = 16;
-  constexpr uint32_t kStage2Slm = 512u;
+  constexpr uint32_t kStage2Slm = 384u + 512u * sizeof(float);
   const bool do_shared = (out_shared_hc_post != nullptr && mlp_hc_post != nullptr);
   const int n_stage2_wgs = M_TILE + (do_shared ? 1 : 0);
 
@@ -1883,7 +1871,7 @@ sycl::event launch_moe_router_512_topk_impl(
         const int wg = static_cast<int>(item.get_group(0));
         const int tid = static_cast<int>(item.get_local_id(0));
         if (wg == M_TILE) {
-          moe_router_shared_gate_wg<M_TILE, kStage2Local, true, false>(
+          moe_router_shared_gate_wg<M_TILE, kStage2Local, false>(
               tid, 0, M_TILE, hidden, num_c32, x, shared_gate_w, mlp_hc_post, out_shared_hc_post,
               broadcast_mlp_post);
           return;
@@ -1892,10 +1880,9 @@ sycl::event launch_moe_router_512_topk_impl(
         esimd::simd<int32_t, 16> sel_ids;
         esimd::simd<float, 16> sel_wts;
         float topk_sum = 0.0f;
-        moe_router_pingpong_topk_16t<false>(
-            tid, true, 0u,
-            logits_scratch + static_cast<size_t>(tok) * static_cast<size_t>(num_experts),
-            num_experts, use_sigmoid, top_k, sel_ids, sel_wts, topk_sum);
+        moe_router_select_16t(tid, logits_scratch + static_cast<size_t>(tok) * num_experts,
+                              num_experts, use_sigmoid, top_k, 0u, 384u, sel_ids, sel_wts,
+                              topk_sum);
         if (tid == 0) {
           const int k_eff = moe_router_finalize_topk(
               sel_ids, sel_wts, topk_sum, top_k, moe_top_p, moe_min_k, norm_topk_prob, route_scale,
@@ -1920,8 +1907,7 @@ sycl::event launch_moe_router_512_topk_m2_stage2_meta(
     const sycl::half* shared_gate_w, const float* mlp_hc_post, float* out_shared_hc_post,
     bool broadcast_mlp_post, const int16_t* slot_table_layer, int32_t* out_batch_meta) {
   constexpr int kLocal = 32;
-  constexpr uint32_t kProbsBase = 1088u;
-  constexpr uint32_t kSlmBytes = kProbsBase + 2u * 512u * sizeof(float);
+  constexpr uint32_t kSlmBytes = (kLocal / 16) * kMetaRowBytes + 64u;
   const bool do_shared = (out_shared_hc_post != nullptr && mlp_hc_post != nullptr);
   const size_t num_wgs = do_shared ? 2u : 1u;
 
@@ -1935,25 +1921,14 @@ sycl::event launch_moe_router_512_topk_m2_stage2_meta(
         const int wg = static_cast<int>(item.get_group(0));
         const int lid = static_cast<int>(item.get_local_id(0));
         if (wg == 1) {
-          moe_router_shared_gate_wg<2, kLocal, false, false>(lid, 0, 2, hidden, 0, x, shared_gate_w,
-                                                             mlp_hc_post, out_shared_hc_post,
-                                                             broadcast_mlp_post);
+          moe_router_shared_gate_wg<2, kLocal, false>(lid, 0, 2, hidden, hidden / 32, x,
+                                                      shared_gate_w, mlp_hc_post,
+                                                      out_shared_hc_post, broadcast_mlp_post);
           return;
         }
-        const int tok = lid >> 4;
-        const int tid = lid & 15;
-        const uint32_t tok_slm = static_cast<uint32_t>(tok) * 384u;
-        esimd::simd<int32_t, 16> sel_ids;
-        esimd::simd<float, 16> sel_wts;
-        float topk_sum = 0.0f;
-        moe_router_slm_topk_16t<32>(
-            tid, logits_scratch + static_cast<size_t>(tok) * static_cast<size_t>(num_experts),
-            num_experts, use_sigmoid, top_k, tok_slm + 256u, tok_slm + 320u, tok_slm,
-            kProbsBase + static_cast<uint32_t>(tok) * 2048u, sel_ids, sel_wts, topk_sum);
-        moe_router_stage2_meta_epilogue<2>(lid, tok, tid, true, sel_ids, sel_wts, topk_sum, top_k,
-                                           moe_top_p, moe_min_k, norm_topk_prob, route_scale,
-                                           out_ids, out_wts, out_k_eff, 768u, 896u, 1024u,
-                                           slot_table_layer, out_batch_meta);
+        moe_router_stage2_meta<2>(lid, logits_scratch, num_experts, use_sigmoid, top_k, moe_top_p,
+                                  moe_min_k, norm_topk_prob, route_scale, out_ids, out_wts,
+                                  out_k_eff, slot_table_layer, out_batch_meta);
       });
 }
 
@@ -1968,10 +1943,7 @@ sycl::event launch_moe_router_512_topk_mb_stage2_meta_impl(
     bool broadcast_mlp_post, const int16_t* slot_table_layer, int32_t* out_batch_meta) {
   static_assert(M_TILE == 3 || M_TILE == 4, "M_TILE must be 3 or 4");
   constexpr int kLocal = 64;
-  constexpr uint32_t kIdsSlmOff = 1536u;
-  constexpr uint32_t kWtsSlmOff = 1792u;
-  constexpr uint32_t kKeffSlmOff = 2048u;
-  constexpr uint32_t kSlmBytes = 2080u;
+  constexpr uint32_t kSlmBytes = (kLocal / 16) * kMetaRowBytes + 64u;
   const bool do_shared = (out_shared_hc_post != nullptr && mlp_hc_post != nullptr);
   const size_t num_wgs = do_shared ? 2u : 1u;
 
@@ -1985,27 +1957,14 @@ sycl::event launch_moe_router_512_topk_mb_stage2_meta_impl(
         const int wg = static_cast<int>(item.get_group(0));
         const int lid = static_cast<int>(item.get_local_id(0));
         if (wg == 1) {
-          moe_router_shared_gate_wg<M_TILE, kLocal, false, false>(
-              lid, 0, M_TILE, hidden, 0, x, shared_gate_w, mlp_hc_post, out_shared_hc_post,
-              broadcast_mlp_post);
+          moe_router_shared_gate_wg<M_TILE, kLocal, false>(lid, 0, M_TILE, hidden, hidden / 32, x,
+                                                           shared_gate_w, mlp_hc_post,
+                                                           out_shared_hc_post, broadcast_mlp_post);
           return;
         }
-        const int tok = lid >> 4;
-        const int tid = lid & 15;
-        const bool active = (tok < M_TILE);
-        const float* tok_logits =
-            active ? (logits_scratch + static_cast<size_t>(tok) * static_cast<size_t>(num_experts))
-                   : nullptr;
-        esimd::simd<int32_t, 16> sel_ids;
-        esimd::simd<float, 16> sel_wts;
-        float topk_sum = 0.0f;
-        moe_router_pingpong_topk_16t<true>(tid, active, static_cast<uint32_t>(tok) * 384u,
-                                           tok_logits, num_experts, use_sigmoid, top_k, sel_ids,
-                                           sel_wts, topk_sum);
-        moe_router_stage2_meta_epilogue<M_TILE>(
-            lid, tok, tid, active, sel_ids, sel_wts, topk_sum, top_k, moe_top_p, moe_min_k,
-            norm_topk_prob, route_scale, out_ids, out_wts, out_k_eff, kIdsSlmOff, kWtsSlmOff,
-            kKeffSlmOff, slot_table_layer, out_batch_meta);
+        moe_router_stage2_meta<M_TILE>(lid, logits_scratch, num_experts, use_sigmoid, top_k,
+                                       moe_top_p, moe_min_k, norm_topk_prob, route_scale, out_ids,
+                                       out_wts, out_k_eff, slot_table_layer, out_batch_meta);
       });
 }
 
@@ -2059,7 +2018,7 @@ sycl::event launch_moe_router_512_topk_prefill(
         if (wg >= m) {
           const int tok_base = (wg - m) * kTileM;
           const int valid_m = ((m - tok_base) < kTileM) ? (m - tok_base) : kTileM;
-          moe_router_shared_gate_wg<kTileM, kStage2Local, false, true>(
+          moe_router_shared_gate_wg<kTileM, kStage2Local, true>(
               tid, tok_base, valid_m, hidden, 0, x, shared_gate_w, mlp_hc_post, out_shared_hc_post,
               broadcast_mlp_post);
           return;
@@ -2068,9 +2027,8 @@ sycl::event launch_moe_router_512_topk_prefill(
         esimd::simd<int32_t, 16> sel_ids;
         esimd::simd<float, 16> sel_wts;
         float topk_sum = 0.0f;
-        moe_router_pingpong_topk_16t<false>(
-            tid, true, 0u,
-            logits_scratch + static_cast<size_t>(tok) * static_cast<size_t>(num_experts),
+        moe_router_pingpong_topk_16t(
+            tid, 0u, logits_scratch + static_cast<size_t>(tok) * static_cast<size_t>(num_experts),
             num_experts, use_sigmoid, top_k, sel_ids, sel_wts, topk_sum);
         if (tid == 0) {
           moe_router_finalize_topk(
@@ -2091,7 +2049,7 @@ sycl::event launch_moe_router_stage1_with_shared_gu_impl(
   static_assert(M_TILE >= 1 && M_TILE <= 4, "M_TILE must be in 1..4");
   constexpr int kLocal = 16;
   constexpr int kExpertsPerWg = 4;
-  constexpr int kRouterSplitK = 4;
+  constexpr int kRouterSplitK = M_TILE == 1 ? 4 : 2;
   constexpr int kTileN = 16;
   constexpr int kGroup = 128;
   constexpr int kSharedSplitK = 16;
@@ -2106,118 +2064,31 @@ sycl::event launch_moe_router_stage1_with_shared_gu_impl(
   const int num_sh_tiles = sh_inter / kTileN;
   const int total_wgs = router_wgs + num_sh_tiles;
 
-  return q.parallel_for(
-      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(total_wgs) * kLocal),
-                        sycl::range<1>(kLocal)),
-      [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-        esimd::slm_init<kSlmBytes>();
-        const int wg = static_cast<int>(item.get_group(0));
-        const int lid = static_cast<int>(item.get_local_id(0));
+  return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(total_wgs) * kLocal),
+                                          sycl::range<1>(kLocal)),
+                        [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+                          esimd::slm_init<kSlmBytes>();
+                          const int wg = static_cast<int>(item.get_group(0));
+                          const int lid = static_cast<int>(item.get_local_id(0));
 
-        if (wg < router_wgs) {
-          moe_router_stage1_gemv_wg<M_TILE, kExpertsPerWg, kRouterSplitK, false>(
-              wg, lid, 0, M_TILE, num_c32, num_experts, hidden, router_w, x, logits_scratch,
-              router_bias);
-          return;
-        }
+                          if (wg < router_wgs) {
+                            moe_router_stage1_gemv_wg<M_TILE, kExpertsPerWg, kRouterSplitK, false>(
+                                wg, lid, 0, M_TILE, num_c32, num_experts, hidden, router_w, x,
+                                logits_scratch, router_bias);
+                            return;
+                          }
 
-        const int nt = wg - router_wgs;
-        const int s = lid;
-        if constexpr (M_TILE == 1) {
-          moe_shared_gu_m1_wg(nt, s, num_k_groups, num_sh_tiles, x, shared_gu_qw, shared_gu_sc,
-                              shared_mid);
-        } else if constexpr (M_TILE == 2) {
-          const int kg_begin = (s * num_k_groups) / kSharedSplitK;
-          const int kg_end = ((s + 1) * num_k_groups) / kSharedSplitK;
-          const size_t gate_w_base = static_cast<size_t>(2 * nt) * num_k_groups * 256u;
-          const size_t up_w_base = static_cast<size_t>(2 * nt + 1) * num_k_groups * 256u;
-          const size_t gate_s_base = static_cast<size_t>(2 * nt) * num_k_groups * kTileN;
-          const size_t up_s_base = static_cast<size_t>(2 * nt + 1) * num_k_groups * kTileN;
-          esimd::simd<float, kTileN> g_acc0 = 0.0f, g_acc1 = 0.0f, u_acc0 = 0.0f, u_acc1 = 0.0f;
-
-          if (nt < num_sh_tiles && kg_begin < kg_end) {
-            for (int kg = kg_begin; kg < kg_end; ++kg) {
-              const uint32_t* gw_ptr = shared_gu_qw + gate_w_base + static_cast<size_t>(kg) * 256u;
-              const uint32_t* uw_ptr = shared_gu_qw + up_w_base + static_cast<size_t>(kg) * 256u;
-              esimd::simd<float, kTileN> gg_t0 = 0.0f, gg_t1 = 0.0f, gu_t0 = 0.0f, gu_t1 = 0.0f;
-              for (int chunk = 0; chunk < 4; ++chunk) {
-                esimd::simd<uint32_t, 64> gw64 =
-                    esimd::block_load<uint32_t, 64>(gw_ptr + chunk * 64, kWeightProps);
-                esimd::simd<uint32_t, 64> uw64 =
-                    esimd::block_load<uint32_t, 64>(uw_ptr + chunk * 64, kWeightProps);
-                const size_t k_off = static_cast<size_t>(kg) * kGroup + chunk * 32;
-                const esimd::simd<float, 32> x0_f =
-                    esimd::block_load<sycl::half, 32>(x + k_off, kActProps);
-                const esimd::simd<float, 32> x1_f = esimd::block_load<sycl::half, 32>(
-                    x + static_cast<size_t>(hidden) + k_off, kActProps);
-                w4a16_accum_m2_fused(gw64, x0_f, x1_f, gg_t0, gg_t1);
-                w4a16_accum_m2_fused(uw64, x0_f, x1_f, gu_t0, gu_t1);
-              }
-              const esimd::simd<float, kTileN> gs = esimd::block_load<sycl::half, kTileN>(
-                  shared_gu_sc + gate_s_base + static_cast<size_t>(kg) * kTileN, kScaleProps);
-              const esimd::simd<float, kTileN> us = esimd::block_load<sycl::half, kTileN>(
-                  shared_gu_sc + up_s_base + static_cast<size_t>(kg) * kTileN, kScaleProps);
-              g_acc0 += gg_t0 * gs;
-              g_acc1 += gg_t1 * gs;
-              u_acc0 += gu_t0 * us;
-              u_acc1 += gu_t1 * us;
-            }
-          }
-          const uint32_t my_base = static_cast<uint32_t>(s) * kThreadSlmBytes;
-          esimd::slm_block_store<float, kTileN>(my_base, g_acc0);
-          esimd::slm_block_store<float, kTileN>(my_base + kRowBytes, g_acc1);
-          esimd::slm_block_store<float, kTileN>(my_base + kBranchBytes, u_acc0);
-          esimd::slm_block_store<float, kTileN>(my_base + kBranchBytes + kRowBytes, u_acc1);
-          moe_shared_gu_reduce_silu<2>(s, nt, num_sh_tiles, kRowBytes, kBranchBytes,
-                                       kThreadSlmBytes, shared_mid, sh_inter);
-        } else {
-          const int kg_begin = (s * num_k_groups) / kSharedSplitK;
-          const int kg_end = ((s + 1) * num_k_groups) / kSharedSplitK;
-          const uint32_t my_base = static_cast<uint32_t>(s) * kThreadSlmBytes;
-          const size_t h_sz = static_cast<size_t>(hidden);
-#pragma nounroll
-          for (int branch = 0; branch < 2; ++branch) {
-            const size_t w_base = static_cast<size_t>(2 * nt + branch) * num_k_groups * 256u;
-            const size_t s_base = static_cast<size_t>(2 * nt + branch) * num_k_groups * kTileN;
-            esimd::simd<float, kTileN> acc[M_TILE];
-#pragma unroll
-            for (int r = 0; r < M_TILE; ++r) acc[r] = 0.0f;
-            if (nt < num_sh_tiles && kg_begin < kg_end) {
-              for (int kg = kg_begin; kg < kg_end; ++kg) {
-                const uint32_t* w_ptr = shared_gu_qw + w_base + static_cast<size_t>(kg) * 256u;
-                esimd::simd<float, kTileN> grp[M_TILE];
-#pragma unroll
-                for (int r = 0; r < M_TILE; ++r) grp[r] = 0.0f;
-#pragma nounroll
-                for (int chunk = 0; chunk < 4; ++chunk) {
-                  const size_t k_off = static_cast<size_t>(kg) * kGroup + chunk * 32;
-                  esimd::simd<sycl::half, 32> x_h[M_TILE];
-#pragma unroll
-                  for (int r = 0; r < M_TILE; ++r) {
-                    x_h[r] = esimd::block_load<sycl::half, 32>(
-                        x + static_cast<size_t>(r) * h_sz + k_off, kActProps);
-                  }
-                  esimd::simd<uint32_t, 64> w64 =
-                      esimd::block_load<uint32_t, 64>(w_ptr + chunk * 64, kWeightProps);
-                  w4_accum_mtile_f16x<M_TILE>(w64, x_h, grp);
-                }
-                const esimd::simd<float, kTileN> sc = esimd::block_load<sycl::half, kTileN>(
-                    shared_gu_sc + s_base + static_cast<size_t>(kg) * kTileN, kScaleProps);
-#pragma unroll
-                for (int r = 0; r < M_TILE; ++r) acc[r] += grp[r] * sc;
-              }
-            }
-            const uint32_t branch_off = (branch == 0) ? 0u : kBranchBytes;
-#pragma unroll
-            for (int r = 0; r < M_TILE; ++r) {
-              esimd::slm_block_store<float, kTileN>(
-                  my_base + branch_off + static_cast<uint32_t>(r) * kRowBytes, acc[r]);
-            }
-          }
-          moe_shared_gu_reduce_silu<M_TILE>(s, nt, num_sh_tiles, kRowBytes, kBranchBytes,
-                                            kThreadSlmBytes, shared_mid, sh_inter);
-        }
-      });
+                          const int nt = wg - router_wgs;
+                          const int s = lid;
+                          if constexpr (M_TILE == 1) {
+                            moe_shared_gu_m1_wg(nt, s, num_k_groups, num_sh_tiles, x, shared_gu_qw,
+                                                shared_gu_sc, shared_mid);
+                          } else {
+                            kernels::moe_detail::w4a16_shared_gu_rows<M_TILE, kSharedSplitK>(
+                                lid, 0, s, nt, num_k_groups, num_sh_tiles, shared_gu_qw, x, hidden,
+                                shared_gu_sc, shared_mid, sh_inter, kScaleProps);
+                          }
+                        });
 }
 
 }  // namespace
@@ -2663,7 +2534,7 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_norm_down_silu_body(
   if (wg >= num_down_tiles) {
     const int role2_idx = wg - num_down_tiles;
     const int tok = (M_TILE == 1) ? 0 : role2_idx;
-    if (up_k_pad > lowrank && (M_TILE > 2 || role2_idx < M_TILE)) {
+    if (up_k_pad > lowrank && role2_idx < M_TILE) {
       const int pad_tiles = (up_k_pad - lowrank) / kTileN;
       const esimd::simd<sycl::half, kTileN> z16 = sycl::half(0.0f);
       for (int pt = lid; pt < pad_tiles; pt += kLocal) {
@@ -2682,7 +2553,8 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_norm_down_silu_body(
     const float* w_row = hc_norm_w + w_base;
     sycl::half* y_row = out_normed + x_base;
 
-    if (M_TILE > 2 || has_prev || hidden != STREAM_THREADS * 256) {
+    // One token per normalization group keeps the batched RMS reduction in decode order.
+    if (M_TILE > 1 || has_prev || hidden != STREAM_THREADS * 256) {
       esimd::simd<float, 32> ss_vec = 0.0f;
       if (!has_prev && (hidden % (STREAM_THREADS * 128)) == 0) {
         dhc4_sum_sq_4way<kStep>(x_row, ltid, hidden, ss_vec);
@@ -2759,91 +2631,6 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_norm_down_silu_body(
                 dhc4_inject_post_from_slm<kLocal>(256u + static_cast<uint32_t>(lid * 256));
           }
         }
-      }
-    } else if constexpr (M_TILE == 2) {
-      if (!do_inject) {
-        esimd::simd<float, 32> ss_vec = 0.0f;
-        dhc4_sum_sq_4way<kStep>(x_row, ltid, hidden, ss_vec);
-        esimd::slm_scalar_store<float>(static_cast<uint32_t>((s * 16 + ltid) * 4),
-                                       esimd::reduce<float>(ss_vec, std::plus<>{}));
-        esimd::barrier();
-        const float inv_rms =
-            dhc4_reduce_inv_rms<STREAM_THREADS>(static_cast<uint32_t>(s * 64), inv_h, eps);
-        for (int c = ltid * 32; c < hidden; c += 4 * kStep) {
-          esimd::simd<float, 32> xv[4], wv[4];
-#pragma unroll
-          for (int k = 0; k < 4; ++k)
-            xv[k] = esimd::block_load<sycl::half, 32>(x_row + c + k * kStep, kActProps);
-#pragma unroll
-          for (int k = 0; k < 4; ++k)
-            wv[k] = esimd::block_load<float, 32>(w_row + c + k * kStep, kActProps);
-#pragma unroll
-          for (int k = 0; k < 4; ++k) {
-            esimd::block_store<sycl::half, 32>(y_row + c + k * kStep,
-                                               esimd::simd<sycl::half, 32>(xv[k] * inv_rms * wv[k]),
-                                               kStoreProps);
-          }
-        }
-        return;
-      }
-      const size_t x_base0 = static_cast<size_t>(s) * h_sz;
-      const size_t x_base1 = (4u + static_cast<size_t>(s)) * h_sz;
-      const sycl::half* x_row0 = x_hc + x_base0;
-      const sycl::half* x_row1 = x_hc + x_base1;
-      sycl::half* y_row0 = out_normed + x_base0;
-      sycl::half* y_row1 = out_normed + x_base1;
-
-      esimd::simd<float, 32> ss0 = 0.0f, ss1 = 0.0f;
-      dhc4_sum_sq_4way<kStep>(x_row0, ltid, hidden, ss0);
-      dhc4_sum_sq_4way<kStep>(x_row1, ltid, hidden, ss1);
-      esimd::slm_scalar_store<float>(static_cast<uint32_t>((s * 16 + ltid) * 4),
-                                     esimd::reduce<float>(ss0, std::plus<>{}));
-      esimd::slm_scalar_store<float>(256u + static_cast<uint32_t>((s * 16 + ltid) * 4),
-                                     esimd::reduce<float>(ss1, std::plus<>{}));
-      esimd::barrier();
-
-      const float inv_rms0 =
-          dhc4_reduce_inv_rms<STREAM_THREADS>(static_cast<uint32_t>(s * 64), inv_h, eps);
-      const float inv_rms1 =
-          dhc4_reduce_inv_rms<STREAM_THREADS>(256u + static_cast<uint32_t>(s * 64), inv_h, eps);
-
-      esimd::simd<float, 32> d_t0 = 0.0f, d_t1 = 0.0f;
-      const sycl::half* iw_row =
-          inject_w_f16 + static_cast<size_t>(role2_idx) * static_cast<size_t>(hc_h) + w_base;
-      for (int c = ltid * 32; c < hidden; c += 4 * kStep) {
-        esimd::simd<float, 32> wv[4], iw[4];
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-          wv[k] = esimd::block_load<float, 32>(w_row + c + k * kStep, kActProps);
-          iw[k] = esimd::block_load<sycl::half, 32>(iw_row + c + k * kStep, kInjWeightProps);
-        }
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-          const int o = c + k * kStep;
-          const esimd::simd<float, 32> x0 =
-              esimd::block_load<sycl::half, 32>(x_row0 + o, kActProps);
-          const esimd::simd<sycl::half, 32> yh0(x0 * inv_rms0 * wv[k]);
-          if (s == role2_idx) esimd::block_store<sycl::half, 32>(y_row0 + o, yh0, kStoreProps);
-          d_t0 += esimd::simd<float, 32>(yh0) * iw[k];
-        }
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-          const int o = c + k * kStep;
-          const esimd::simd<float, 32> x1 =
-              esimd::block_load<sycl::half, 32>(x_row1 + o, kActProps);
-          const esimd::simd<sycl::half, 32> yh1(x1 * inv_rms1 * wv[k]);
-          if (s == role2_idx) esimd::block_store<sycl::half, 32>(y_row1 + o, yh1, kStoreProps);
-          d_t1 += esimd::simd<float, 32>(yh1) * iw[k];
-        }
-      }
-      esimd::slm_scalar_store<float>(512u + static_cast<uint32_t>(lid * 4),
-                                     esimd::reduce<float>(d_t0, std::plus<>{}));
-      esimd::slm_scalar_store<float>(768u + static_cast<uint32_t>(lid * 4),
-                                     esimd::reduce<float>(d_t1, std::plus<>{}));
-      esimd::barrier();
-      if (lid < 2) {
-        out_post[static_cast<size_t>(lid) * 4u + static_cast<size_t>(role2_idx)] =
-            dhc4_inject_post_from_slm<kLocal>(512u + static_cast<uint32_t>(lid * 256));
       }
     } else {
       esimd::simd<float, 32> ss_vec = 0.0f;
@@ -2927,7 +2714,7 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_norm_down_silu_body(
               ss_acc[r] += x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
             }
           }
-        } else if (M_TILE <= 2 && hidden == STREAM_THREADS * 256) {
+        } else if (M_TILE <= 4 && hidden == STREAM_THREADS * 256) {
 #pragma unroll
           for (int r = 0; r < M_TILE; ++r) {
             const size_t base = (static_cast<size_t>(r) * 4u + static_cast<size_t>(s_grp)) * h_sz +
@@ -3213,9 +3000,7 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_norm_down_silu_body(
     const bool do_inject = (inject_w_f16 != nullptr && out_post != nullptr);                     \
     const bool has_prev = (prev_block_out != nullptr && prev_h_post != nullptr);                 \
     const bool write_prev = (has_prev && x_hc_injected_out != nullptr);                          \
-    const bool fast_m2_role2 =                                                                   \
-        (M_TILE == 2 && do_inject && !has_prev && hidden == STREAM_THREADS * 256);               \
-    const int role2_wgs = ((M_TILE == 1 && do_inject) || fast_m2_role2) ? 4 : M_TILE;            \
+    const int role2_wgs = (M_TILE == 1 && do_inject) ? 4 : M_TILE;                               \
     const int total_wgs = num_down_tiles + role2_wgs;                                            \
     const float inv_h = 1.0f / static_cast<float>(hidden);                                       \
     return q.parallel_for(                                                                       \
@@ -3230,8 +3015,8 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_norm_down_silu_body(
         });                                                                                      \
   }
 
-XEDEEK_DHC4_LAUNCH_DOWN(launch_dhc4_fused_norm_down_silu_impl, W4A16G128Spec, false)
-XEDEEK_DHC4_LAUNCH_DOWN(launch_dhc4_q8_fused_norm_down_silu_impl, Q8G128Spec, true)
+XEDEEK_DHC4_LAUNCH_DOWN(launch_dhc4_fused_norm_down_silu_rows, W4A16G128Spec, false)
+XEDEEK_DHC4_LAUNCH_DOWN(launch_dhc4_q8_fused_norm_down_silu_rows, Q8G128Spec, true)
 #undef XEDEEK_DHC4_LAUNCH_DOWN
 
 template <int M_TILE, int SPLIT_K, bool IS_Q8>
@@ -3506,10 +3291,10 @@ void anchor_hc_m8(void (**&out)()) {
   ((*out++ = reinterpret_cast<void (*)()>(&launch_gdn_ab_proj_f16_impl<Ms, 16>),
     *out++ = reinterpret_cast<void (*)()>(&launch_gdn_ab_proj_f16_impl<Ms, 40>),
     *out++ = reinterpret_cast<void (*)()>(&launch_moe_router_512_topk_impl<Ms>),
-    *out++ = reinterpret_cast<void (*)()>(&launch_dhc4_fused_norm_down_silu_impl<Ms, 8>),
-    *out++ = reinterpret_cast<void (*)()>(&launch_dhc4_fused_norm_down_silu_impl<Ms, 10>),
-    *out++ = reinterpret_cast<void (*)()>(&launch_dhc4_q8_fused_norm_down_silu_impl<Ms, 8>),
-    *out++ = reinterpret_cast<void (*)()>(&launch_dhc4_q8_fused_norm_down_silu_impl<Ms, 10>),
+    *out++ = reinterpret_cast<void (*)()>(&launch_dhc4_fused_norm_down_silu_rows<Ms, 8>),
+    *out++ = reinterpret_cast<void (*)()>(&launch_dhc4_fused_norm_down_silu_rows<Ms, 10>),
+    *out++ = reinterpret_cast<void (*)()>(&launch_dhc4_q8_fused_norm_down_silu_rows<Ms, 8>),
+    *out++ = reinterpret_cast<void (*)()>(&launch_dhc4_q8_fused_norm_down_silu_rows<Ms, 10>),
     *out++ = reinterpret_cast<void (*)()>(&launch_dhc4_fused_up_gated_mix_impl<Ms, 1>),
     *out++ = reinterpret_cast<void (*)()>(&launch_dhc4_fused_up_gated_mix_impl<Ms, 2>),
     *out++ = reinterpret_cast<void (*)()>(&launch_dhc4_fused_up_gated_mix_impl<Ms, 3>),

@@ -3,11 +3,12 @@
 use crate::flash_next::kernels::gdn_ab_proj_f16;
 use crate::flash_next::model_config_types::MAX_FLASH_NEXT_BATCH_SIZE;
 use crate::flash_next::model_types::{BatchDecodeScratch, LoadedModel, MoeLayerMode};
+use crate::flash_next::moe_exec::ColdBatchRoutes;
 use crate::flash_next::moe_packs::{GPU_VERIFY_TOPK, SIZEOF_BATCH_ROUTED_PACK};
 use crate::flash_next::runtime_ops::{ensure_kv_backing_for_range_slot, stage_token_embeddings};
 use crate::flash_next::runtime_ple_lm::{
-    begin_ple_prefetch_batch, launch_ple_gpu_batch, run_ple_batch_slots, stage_ple_host_batch,
-    PleSlotInput,
+    begin_ple_prefetch_batch, launch_ple_gpu_batch, run_ple_batch_slots, run_target_lm_head,
+    stage_ple_host_batch, PleSlotInput, TargetReadout,
 };
 use crate::flash_next::sparse_qsa::sparse_budget_for;
 use crate::policy::ExpertResidencyTracker;
@@ -16,7 +17,7 @@ use crate::EngineError;
 use super::moe::{
     can_fuse_shared_dn, collect_batch_cold_routes, eval_and_upload_cold_moe_batch,
     inject_moe_residual, launch_moe_batch_router, launch_moe_grouped_hot, launch_shared_expert,
-    maybe_apply_eplb_swap, MAX_COLD_GROUPS,
+    maybe_apply_eplb_swap,
 };
 use super::{
     inject_hc_block, run_gdn_qkv_z_proj, run_hc_input_norm, run_layer_attn_norm,
@@ -27,7 +28,7 @@ use super::{
 /// writing Top-64 logits (`[B, 64]`) into `out_topk_vals` and `out_topk_ids`.
 ///
 /// Reuses `M = B` batched projections, HC/DHC, GPU Hot-MoE grouped kernels, CPU Cold-MoE, and LM
-/// Head `gpu_topk64_logits_f16` while dispatching single-sequence GDN and QSA state kernels via an
+/// Head Top-64 while dispatching single-sequence GDN and QSA state kernels via an
 /// async `for bi in 0..B` loop (`m = 1`, USM byte offsets).
 pub fn forward_batch_decode_slots(
     model: &mut LoadedModel,
@@ -272,7 +273,7 @@ pub fn forward_batch_decode_slots(
         true,
     )?;
 
-    let vocab = model.config.active_lm_head_vocab as i32;
+    run_target_lm_head(model, b_i32, TargetReadout::TopK64)?;
     let n_bytes = b * GPU_VERIFY_TOPK * 4;
     {
         let bs = model
@@ -280,17 +281,6 @@ pub fn forward_batch_decode_slots(
             .as_mut()
             .ok_or_else(|| EngineError::Runtime("batch_scratch not initialized".into()))?;
         let list = model.runtime.compute()?;
-        crate::lm_head::dispatch_lm_head_topk64_f16(
-            &model.catalog,
-            list,
-            &model.lm_head,
-            model.ws.norm.addr,
-            model.ws.logits_f16.addr,
-            model.ws.argmax_vals.addr,
-            model.ws.argmax_idxs.addr,
-            b_i32,
-            vocab,
-        )?;
         model.ws.argmax_vals.copy_d2h(
             &model.workspace_arena,
             list,
@@ -452,39 +442,28 @@ where
     }
     let mut pack_copy = [0u8; SIZEOF_BATCH_ROUTED_PACK];
     pack_copy.copy_from_slice(&scratch.h_batch_routed_pack.as_bytes()[..SIZEOF_BATCH_ROUTED_PACK]);
-    let (mut cold_eids, mut cold_cnts) = ([0usize; MAX_COLD_GROUPS], [0usize; MAX_COLD_GROUPS]);
-    let (n_cold, hot_unique, cold_visits) = collect_batch_cold_routes(
-        model,
-        layer,
-        m,
-        &pack_copy,
-        &mut cold_eids,
-        &mut cold_cnts,
-        on_row,
-    )?;
-
-    let has_cold = n_cold > 0;
+    let mut cold = ColdBatchRoutes::new();
+    let hot_unique = collect_batch_cold_routes(model, layer, m, &pack_copy, &mut cold, on_row)?;
     model.step_tracker.record_moe_step(
         opts.record_metrics,
         opts.record_metrics,
         hot_unique,
-        n_cold as u64,
-        cold_visits,
+        cold.unique(),
+        cold.visits(),
         model.step_bytes.expert_bytes,
     );
     eval_and_upload_cold_moe_batch(
         model,
         layer,
         m,
-        &cold_eids[..n_cold],
-        &cold_cnts[..n_cold],
+        &cold,
         opts.record_metrics,
         lcap > 0,
         has_shared,
     )?;
 
     if fuse_hc_inject {
-        if has_cold {
+        if !cold.is_empty() {
             let (mlp_dhc_active, mlp_hc_post) = (
                 model.layers[layer].mlp_dhc.active,
                 model.layers[layer].mlp_hc_post,
@@ -493,7 +472,7 @@ where
         }
         return Ok(());
     }
-    inject_moe_residual(model, layer, m, lcap > 0, has_cold)
+    inject_moe_residual(model, layer, m, lcap > 0, !cold.is_empty())
 }
 
 fn run_moe_batch_slots(

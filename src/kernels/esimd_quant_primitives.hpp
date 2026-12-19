@@ -179,35 +179,6 @@ SYCL_ESIMD_FUNCTION inline void unpack_q8_k16_to_vnni(esimd::simd<uint32_t, 64> 
   B1 = B1_u32.bit_cast_view<sycl::half>();
 }
 
-// Single-accumulator dual-row W4A16_G128 FP32 magic unpack shared across
-// fused router+shared_gu M=2 and standalone fused gate+up+SiLU M=2 (0-ULP parity).
-SYCL_ESIMD_FUNCTION inline void w4a16_accum_m2_fused(esimd::simd<uint32_t, 64>& w64,
-                                                     const esimd::simd<float, 32>& x0_f,
-                                                     const esimd::simd<float, 32>& x1_f,
-                                                     esimd::simd<float, 16>& a0,
-                                                     esimd::simd<float, 16>& a1) {
-  auto step = [&](const esimd::simd<uint32_t, 16>& p, const esimd::simd<uint32_t, 16>& p_hi,
-                  uint32_t mask, uint32_t exp_bits, float bias, int base, int i0,
-                  int i1) SYCL_ESIMD_FUNCTION {
-    esimd::simd<uint32_t, 16> b0 = (p & mask) | exp_bits;
-    esimd::simd<uint32_t, 16> b1 = (p_hi & mask) | exp_bits;
-    const esimd::simd<float, 16> f0 = b0.bit_cast_view<float>() - bias;
-    const esimd::simd<float, 16> f1 = b1.bit_cast_view<float>() - bias;
-    a0 += f0 * static_cast<float>(x0_f[base + i0]) + f1 * static_cast<float>(x0_f[base + i1]);
-    a1 += f0 * static_cast<float>(x1_f[base + i0]) + f1 * static_cast<float>(x1_f[base + i1]);
-  };
-#pragma unroll
-  for (int sub = 0; sub < 4; ++sub) {
-    const esimd::simd<uint32_t, 16> p = w64.select<16, 1>(sub * 16);
-    const esimd::simd<uint32_t, 16> p_hi = p >> 16;
-    const int base = sub * 8;
-    step(p, p_hi, 0x0000000Fu, 0x4B000000u, 8388616.0f, base, 0, 4);
-    step(p, p_hi, 0x000000F0u, 0x49000000u, 524296.0f, base, 1, 5);
-    step(p, p_hi, 0x00000F00u, 0x47000000u, 32776.0f, base, 2, 6);
-    step(p, p_hi, 0x0000F000u, 0x45000000u, 2056.0f, base, 3, 7);
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Shared GM-Swizzled Double-Buffered 128x128 SLM XMX DPAS Prefill Skeleton
 // (shared by W4A16_G128 in esimd_w4a16_gemv.cpp & Q8_G128 in sycl_embed_sample.cpp)
