@@ -83,6 +83,9 @@ pub struct ExpertResidencyConfig {
     /// Maximum swaps emitted per `plan_rebalance` call (default `2`).
     pub max_swaps_per_rebalance: usize,
     /// Multiplicative TinyLFU hysteresis ratio (`>= 1.0`, default `1.5`).
+    /// A candidate must beat the resident and reach at least
+    /// `ceil(hysteresis_ratio * resident_hits) + min_freq_margin` hits.
+    /// Cold-seeded prefill windows use a separate fill threshold for unused slots.
     pub hysteresis_ratio: f32,
     /// Additive minimum frequency margin for TinyLFU promotions (default `5`).
     pub min_freq_margin: u32,
