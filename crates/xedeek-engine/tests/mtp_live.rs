@@ -129,6 +129,99 @@ macro_rules! log_mtp_row {
 }
 
 #[test]
+#[ignore = "requires Arc A770 and Qwen4 with embedded MTP"]
+fn qwen4_cached_greedy_matches_cold_prefill_and_resumes_drafting() {
+    use common::{assert_logits_bit_exact, run_generate_greedy};
+    use xedeek_engine::FlashNextRunner;
+    use xedeek_runtime::api::PromptCachePlan;
+
+    let dir = test_model_path("qwen4-35b-a3b");
+    let [prompt, _] = english_prompts(&dir);
+    let cache = tempfile::tempdir().unwrap();
+    let opts = FlashNextLoadOptions {
+        kv_cache_dir: Some(cache.path().to_owned()),
+        kv_cache_disk_gb: 1.0,
+        ..parity_options()
+    };
+    let load = || {
+        FlashNextRunner::load_with_spec(&dir, &opts, Some(&dir), SpecDecodeConfig::default())
+            .unwrap()
+    };
+    let runner = load();
+    let cold = runner.forward_greedy_parity(&prompt, 128).unwrap();
+    assert_eq!(cold.generated_ids.len(), 128);
+    assert_eq!(cold.prefill_last_logits.len(), 248_320);
+    let len = prompt.len();
+    let plan = PromptCachePlan::default();
+    let _ = run_generate_greedy(&runner, &prompt[..len - 1], 1, -1);
+    let partial = runner
+        .forward_greedy_parity_cached(&prompt, &plan, 128)
+        .unwrap();
+    assert_eq!((partial.cache_tier, partial.cached_tokens), (1, len - 1));
+    assert_logits_bit_exact(
+        &cold.prefill_last_logits,
+        &partial.parity.prefill_last_logits,
+        "partial L1",
+    );
+    assert_eq!(partial.parity.generated_ids, cold.generated_ids);
+
+    let disk = run_generate_greedy(&runner, &prompt, 1, -1);
+    assert_eq!((disk.cache_tier, disk.cached_tokens), (2, len as i32));
+    assert_eq!(disk.generated, cold.generated_ids[..1]);
+    let exact = run_generate_greedy(&runner, &prompt, 128, -1);
+    assert_eq!((exact.cache_tier, exact.cached_tokens), (1, len as i32));
+    assert!(exact.spec_proposed_tokens > 0);
+    assert_eq!(exact.generated, cold.generated_ids);
+
+    // Include three already decoded rows in an otherwise fresh prompt.
+    let seed = run_generate_greedy(&runner, &prompt[..20], 4, -1);
+    let followup = [&prompt[..20], &seed.generated[..3], &prompt[20..]].concat();
+    let reused = runner
+        .forward_greedy_parity_cached(&followup, &plan, 8)
+        .unwrap();
+    assert_eq!((reused.cache_tier, reused.cached_tokens), (1, 23));
+    let replay = runner.forward_greedy_parity(&followup, 8).unwrap();
+    assert_logits_bit_exact(
+        &replay.prefill_last_logits,
+        &reused.parity.prefill_last_logits,
+        "generated prefix",
+    );
+    assert_eq!(reused.parity.generated_ids, replay.generated_ids);
+
+    let long: [i32; 674] = std::array::from_fn(|i| 100 + i as i32);
+    let full = runner.forward_greedy_parity(&long, 8).unwrap();
+    assert_eq!(
+        full.prefill_last_logits.len(),
+        cold.prefill_last_logits.len()
+    );
+    let hints = PromptCachePlan {
+        sys_prefix_len: 512,
+        allow_nvme_spill: true,
+        ..plan
+    };
+    let _ = runner
+        .forward_greedy_parity_cached(&long[..600], &hints, 1)
+        .unwrap();
+    runner.flush_nvme_cache().unwrap();
+    drop(runner);
+
+    // The 600-token snapshot split the second chunk in a different place.
+    let restarted = load();
+    let saved = run_generate_greedy(&restarted, &long[..600], 1, -1);
+    assert_eq!((saved.cache_tier, saved.cached_tokens), (2, 600));
+    let aligned = restarted
+        .forward_greedy_parity_cached(&long, &PromptCachePlan::default(), 8)
+        .unwrap();
+    assert_eq!((aligned.cache_tier, aligned.cached_tokens), (2, 512));
+    assert_logits_bit_exact(
+        &full.prefill_last_logits,
+        &aligned.parity.prefill_last_logits,
+        "aligned L2",
+    );
+    assert_eq!(aligned.parity.generated_ids, full.generated_ids);
+}
+
+#[test]
 #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model + MTP draft"]
 fn qwen4_mtp_live_parity_and_acceptance() {
     let model_path = test_model_path("qwen4-35b-a3b");
