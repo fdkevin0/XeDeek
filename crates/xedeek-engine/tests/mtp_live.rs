@@ -1,4 +1,4 @@
-//! Live Arc A770 diagnostic, parity, and throughput benchmark for Qwen4 MTP (`NEXTN`).
+//! Live Arc A770 greedy parity and throughput checks for Qwen4 MTP (`NEXTN`).
 
 mod common;
 
@@ -92,7 +92,7 @@ macro_rules! run_m1_greedy {
             prefill_tokens(&mut $model, $prompt, 0, true, false).expect("prefill base");
         let mut out = vec![cur];
         let tb0 = Instant::now();
-        for i in 1..$max_new {
+        out.extend((1..$max_new).map(|i| {
             let (nxt, _) = forward_single_token(
                 &mut $model,
                 cur,
@@ -103,9 +103,9 @@ macro_rules! run_m1_greedy {
                 false,
             )
             .expect("decode base");
-            out.push(nxt);
             cur = nxt;
-        }
+            nxt
+        }));
         let ms = tb0.elapsed().as_secs_f64() * 1000.0;
         (out, ms, tok_s($max_new - 1, ms))
     }};
@@ -114,11 +114,7 @@ macro_rules! run_m1_greedy {
 macro_rules! log_mtp_row {
     ($tag:expr, $name:expr, $base_out:expr, $base_tps:expr, $mtp_out:expr, $stats:expr) => {{
         let first_diff = first_difference($base_out, $mtp_out);
-        let alpha = if $stats.total_draft_proposed > 0 {
-            $stats.total_draft_accepted as f64 / $stats.total_draft_proposed as f64
-        } else {
-            0.0
-        };
+        let alpha = $stats.total_draft_accepted as f64 / $stats.total_draft_proposed.max(1) as f64;
         let emit = $stats.total_emitted as f64 / $stats.verify_rounds.max(1) as f64;
         let mtp_tps = tok_s($mtp_out.len().saturating_sub(1).max(1), $stats.decode_ms);
         eprintln!(
@@ -152,7 +148,7 @@ fn qwen4_mtp_live_parity_and_acceptance() {
         .expect("warmup");
 
     let cases = parity_cases(&english);
-    let lengths = cases.map(|(name, prompt_ids, max_new)| {
+    let comparisons = cases.map(|(name, prompt_ids, max_new)| {
         let (base_out, _ms, base_tps) = run_m1_greedy!(model, prompt_ids, max_new);
         let (mtp_out, stats) = dec
             .generate(
@@ -164,9 +160,23 @@ fn qwen4_mtp_live_parity_and_acceptance() {
             )
             .expect("mtp generate");
         log_mtp_row!("MTP dynamic", name, &base_out, base_tps, &mtp_out, &stats);
-        (base_out.len(), mtp_out.len())
+        assert_eq!(mtp_out.len(), max_new, "{name}");
+        (base_out, mtp_out)
     });
-    assert_eq!(lengths, cases.map(|(_, _, n)| (n, n)));
+    let differences = comparisons
+        .each_ref()
+        .map(|(base, mtp)| first_difference(base, mtp));
+    assert_eq!(differences, [None; 6]);
+
+    let mut reversed = cases;
+    reversed.reverse();
+    let mut replay = reversed.map(|(_, prompt, n)| run_m1_greedy!(model, prompt, n).0);
+    replay.reverse();
+    assert_eq!(
+        replay.each_ref(),
+        comparisons.each_ref().map(|(base, _)| base),
+        "greedy replay"
+    );
 }
 
 #[test]
@@ -181,16 +191,33 @@ fn qwen4_mtp_fixed_layout_parity() {
         moe_top_p: 1.0,
         ..parity_options()
     };
-    let mut model = load_flash_next_model(&model_path, &opts).expect("load target");
-    let baselines = parity_cases(&english).map(|(name, prompt, max_new)| {
-        let (ids, _, tps) = run_m1_greedy!(model, prompt, max_new);
+    check_draft_widths(&model_path, &opts, parity_cases(&english));
+}
+
+fn check_draft_widths<const N: usize>(
+    model_path: &Path,
+    opts: &FlashNextLoadOptions,
+    cases: [(&str, &[i32], usize); N],
+) {
+    let mut model = load_flash_next_model(model_path, opts).expect("load target");
+    let warmup = cases[0].1;
+    let _ = run_m1_greedy!(model, warmup, 16);
+    let baselines = cases.map(|(name, prompt, max_new)| {
+        let (ids, ms, tps) = run_m1_greedy!(model, prompt, max_new);
+        eprintln!(
+            "[BASE M=1   ] [{name:8}] {tps:6.2} tok/s | tpot={:5.2}ms",
+            ms / (max_new - 1) as f64
+        );
         (name, prompt, ids, tps)
     });
     let expected = baselines.each_ref().map(|(_, _, ids, _)| ids);
     let greedy = SamplingParams::greedy();
     let mut check = |tag: &str, cfg, widths: std::ops::RangeInclusive<usize>| {
-        let mut dec = SpeculativeDecoder::new(&mut model, &model_path, cfg).expect("load MTP");
+        let mut dec = SpeculativeDecoder::new(&mut model, model_path, cfg).expect("load MTP");
         assert!(dec.is_mtp());
+        let _ = dec
+            .generate(&mut model, warmup, 16, -1, &greedy)
+            .expect("warmup MTP");
         let actual = baselines.each_ref().map(|&(name, prompt, ref base, tps)| {
             let (out, stats) = dec
                 .generate(&mut model, prompt, base.len(), -1, &greedy)
@@ -221,7 +248,7 @@ fn qwen4_mtp_fixed_layout_parity() {
     check("MTP dynamic", SpecDecodeConfig::default(), 1..=3);
 
     // Replay in reverse order to catch state left behind by speculative requests.
-    let mut cases = parity_cases(&english);
+    let mut cases = cases;
     cases.reverse();
     let mut replay = cases.map(|(_, prompt, n)| run_m1_greedy!(model, prompt, n).0);
     replay.reverse();
@@ -237,13 +264,9 @@ fn qwen4_mtp_ab_k1_k2_k3_bilingual() {
     );
     let [prose, code] = english_prompts(&model_path);
     let opts = FlashNextLoadOptions {
-        kernels_dir: kernels_dir(),
-        max_ctx: 16384,
         vram_extra_reserve_bytes: 520 * 1024 * 1024,
-        max_batch_size: 1,
-        ..FlashNextLoadOptions::default()
+        ..parity_options()
     };
-    let mut model = load_flash_next_model(&model_path, &opts).expect("load target");
     let cases: [(&str, &[i32], usize); 5] = [
         ("code_rs", &code, 128),
         ("prose_en", &prose, 128),
@@ -251,73 +274,7 @@ fn qwen4_mtp_ab_k1_k2_k3_bilingual() {
         ("zh_prose", &ZH_PROSE_PROMPT, 128),
         ("zh_direct", &ZH_DIRECT_PROMPT, 128),
     ];
-    let _ = run_m1_greedy!(model, &code, 16);
-
-    let baselines: Vec<_> = cases
-        .iter()
-        .map(|&(name, prompt_ids, max_new)| {
-            let (out, ms, tps) = run_m1_greedy!(model, prompt_ids, max_new);
-            eprintln!(
-                "[BASE M=1   ] [{name:8}] {tps:6.2} tok/s | tpot={:5.2}ms",
-                ms / (max_new - 1) as f64
-            );
-            (name, out, tps)
-        })
-        .collect();
-
-    for (tag, cfg) in [
-        (
-            "embedded-mtp k=1 M=2",
-            SpecDecodeConfig {
-                draft_k: 1,
-                adaptive_k: AdaptiveKMode::Off,
-                ..Default::default()
-            },
-        ),
-        (
-            "embedded-mtp k=2 M=3",
-            SpecDecodeConfig {
-                draft_k: 2,
-                adaptive_k: AdaptiveKMode::Off,
-                ..Default::default()
-            },
-        ),
-        (
-            "embedded-mtp k=3 M=4",
-            SpecDecodeConfig {
-                draft_k: 3,
-                adaptive_k: AdaptiveKMode::Off,
-                ..Default::default()
-            },
-        ),
-        (
-            "embedded-mtp dyn 0..3",
-            SpecDecodeConfig {
-                draft_k: 3,
-                adaptive_k: AdaptiveKMode::Calibrated,
-                ..Default::default()
-            },
-        ),
-    ] {
-        let mut dec = SpeculativeDecoder::new(&mut model, &model_path, cfg).expect("load MTP");
-        assert!(dec.is_mtp());
-        let _ = dec
-            .generate(&mut model, &code, 16, -1, &SamplingParams::greedy())
-            .expect("warmup mtp");
-        for (&(name, prompt_ids, max_new), (_, base_out, base_tps)) in cases.iter().zip(&baselines)
-        {
-            let (mtp_out, stats) = dec
-                .generate(
-                    &mut model,
-                    prompt_ids,
-                    max_new,
-                    -1,
-                    &SamplingParams::greedy(),
-                )
-                .expect("mtp generate");
-            log_mtp_row!(tag, name, base_out, *base_tps, &mtp_out, &stats);
-        }
-    }
+    check_draft_widths(&model_path, &opts, cases);
 }
 
 #[test]
