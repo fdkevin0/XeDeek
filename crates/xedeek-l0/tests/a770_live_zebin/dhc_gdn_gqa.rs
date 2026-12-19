@@ -955,6 +955,26 @@ fn live_a770_gdn_ping_pong_and_replay_match_sequential_state() {
     g.sync();
     check("in-place M4 S4", &s4, g.download(state, S));
     check_output(g.download(out, 4 * V));
+
+    let ungated = |row, width| GdnRecurrentArgs {
+        z: None,
+        gate_type: AttnGateType::None,
+        ..params(row, width)
+    };
+    g.write(state, &s0);
+    gdn.gdn_recurrent_step(g.rt.compute().unwrap(), &ungated(0, 3), None, &[])
+        .unwrap();
+    g.sync();
+    check("ungated M3 S3", &s3, g.download(state, S));
+    let batch_output = g.download::<u16>(out, 3 * V);
+    g.write(state, &s2);
+    gdn.gdn_recurrent_step(g.rt.compute().unwrap(), &ungated(2, 1), None, &[])
+        .unwrap();
+    g.sync();
+    assert_eq!(
+        batch_output[2 * V..],
+        g.download::<u16>(out, 3 * V)[2 * V..]
+    );
     g.finish();
 }
 
