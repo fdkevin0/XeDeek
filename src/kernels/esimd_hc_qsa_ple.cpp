@@ -1210,7 +1210,7 @@ ESIMD_INLINE void moe_router_pack_hot_slots(const esimd::simd<int32_t, 16>& sel_
   }
 }
 
-// Shared 16-thread cooperative SIMD32 Softmax/Sigmoid + 1-barrier ping-pong Top-K per token.
+// Prefill 16-thread cooperative SIMD32 Softmax/Sigmoid + 1-barrier ping-pong Top-K per token.
 ESIMD_INLINE void moe_router_pingpong_topk_16t(int tid, uint32_t tok_slm, const float* tok_logits,
                                                int num_experts, bool use_sigmoid, int top_k,
                                                esimd::simd<int32_t, 16>& sel_ids,
@@ -1630,6 +1630,20 @@ ESIMD_INLINE void moe_router_slm_topk_16t(int tid, const float* tok_logits, int 
   }
 }
 
+ESIMD_INLINE void moe_router_select_16t(int tid, const float* row, int num_experts,
+                                        bool use_sigmoid, int top_k, uint32_t base, uint32_t probs,
+                                        esimd::simd<int32_t, 16>& sel_ids,
+                                        esimd::simd<float, 16>& sel_wts, float& topk_sum) {
+  // Match the fast M=1 softmax reduction and break ties before scaling probabilities.
+  if (num_experts <= 256) {
+    moe_router_slm_topk_16t<16>(tid, row, num_experts, use_sigmoid, top_k, base + 256u, base + 320u,
+                                base, probs, sel_ids, sel_wts, topk_sum);
+  } else {
+    moe_router_slm_topk_16t<32>(tid, row, num_experts, use_sigmoid, top_k, base + 256u, base + 320u,
+                                base, probs, sel_ids, sel_wts, topk_sum);
+  }
+}
+
 // Shared DeviceHotBatchMeta builder for M_TILE in {2, 3, 4} on thread 0.
 template <int M_TILE>
 ESIMD_INLINE void moe_router_build_batch_meta(int top_k, uint32_t ids_slm_off, uint32_t wts_slm_off,
@@ -1758,14 +1772,8 @@ ESIMD_INLINE void moe_router_stage2_meta(int lid, const float* logits, int num_e
   esimd::simd<int32_t, 16> sel_ids;
   esimd::simd<float, 16> sel_wts;
   float topk_sum = 0.0f;
-  // Match the fast M=1 softmax reduction and break ties before scaling probabilities.
-  if (num_experts <= 256) {
-    moe_router_slm_topk_16t<16>(tid, row, num_experts, use_sigmoid, top_k, base + 256u, base + 320u,
-                                base, probs, sel_ids, sel_wts, topk_sum);
-  } else {
-    moe_router_slm_topk_16t<32>(tid, row, num_experts, use_sigmoid, top_k, base + 256u, base + 320u,
-                                base, probs, sel_ids, sel_wts, topk_sum);
-  }
+  moe_router_select_16t(tid, row, num_experts, use_sigmoid, top_k, base, probs, sel_ids, sel_wts,
+                         topk_sum);
   if (active && tid == 0) {
     const int k_eff = moe_router_finalize_topk(
         sel_ids, sel_wts, topk_sum, top_k, moe_top_p, moe_min_k, norm_topk_prob, route_scale,
@@ -1847,7 +1855,7 @@ sycl::event launch_moe_router_512_topk_impl(
       });
 
   constexpr int kStage2Local = 16;
-  constexpr uint32_t kStage2Slm = 512u;
+  constexpr uint32_t kStage2Slm = 384u + 512u * sizeof(float);
   const bool do_shared = (out_shared_hc_post != nullptr && mlp_hc_post != nullptr);
   const int n_stage2_wgs = M_TILE + (do_shared ? 1 : 0);
 
@@ -1872,9 +1880,8 @@ sycl::event launch_moe_router_512_topk_impl(
         esimd::simd<int32_t, 16> sel_ids;
         esimd::simd<float, 16> sel_wts;
         float topk_sum = 0.0f;
-        moe_router_pingpong_topk_16t(
-            tid, 0u, logits_scratch + static_cast<size_t>(tok) * static_cast<size_t>(num_experts),
-            num_experts, use_sigmoid, top_k, sel_ids, sel_wts, topk_sum);
+        moe_router_select_16t(tid, logits_scratch + static_cast<size_t>(tok) * num_experts,
+                              num_experts, use_sigmoid, top_k, 0u, 384u, sel_ids, sel_wts, topk_sum);
         if (tid == 0) {
           const int k_eff = moe_router_finalize_topk(
               sel_ids, sel_wts, topk_sum, top_k, moe_top_p, moe_min_k, norm_topk_prob, route_scale,

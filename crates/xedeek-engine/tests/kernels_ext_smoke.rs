@@ -1314,35 +1314,38 @@ fn qwen4_verify_router_matches_the_single_token_kernel() {
         Some(gate.device_addr()),
         Some(post.device_addr()),
     );
-    moe_router_512_topk_with_hot_pack(
-        &catalog,
-        rt.compute().unwrap(),
-        x_addr,
-        r,
-        None,
-        l,
-        id,
-        w,
-        None,
-        E as i32,
-        H as i32,
-        8,
-        false,
-        true,
-        1.,
-        1.,
-        0,
-        g,
-        p,
-        Some(sh),
-        1,
-        false,
-        None,
-        None,
-        None,
-        gu,
-    )
-    .unwrap();
+    let run = |rt: &mut L0Runtime, m: i32| {
+        moe_router_512_topk_with_hot_pack(
+            &catalog,
+            rt.compute().unwrap(),
+            x_addr,
+            r,
+            None,
+            l,
+            id,
+            w,
+            None,
+            E as i32,
+            H as i32,
+            8,
+            false,
+            true,
+            1.,
+            1.,
+            0,
+            g,
+            p,
+            Some(sh),
+            m,
+            false,
+            None,
+            None,
+            None,
+            gu,
+        )
+        .unwrap();
+    };
+    run(&mut rt, 1);
     let outputs = [
         (&mid, 2 * I, "shared GU"),
         (&logits, 4 * E, "router logits"),
@@ -1351,6 +1354,22 @@ fn qwen4_verify_router_matches_the_single_token_kernel() {
         (&wts, 32, "routing weights"),
     ];
     let reference = outputs.map(|(buf, len, _)| download_bytes(&ctx, &mut rt, buf, len));
+    let verify = |rt: &mut L0Runtime, m: usize| {
+        let mut check_output = |i: usize| {
+            let (buf, len, label) = outputs[i];
+            let actual = download_bytes(&ctx, rt, buf, m * len);
+            let first = actual
+                .iter()
+                .zip(reference[i].iter().cycle())
+                .position(|(a, b)| a != b);
+            assert_eq!(first, None, "{label} M={m}");
+        };
+        check_output(0);
+        check_output(1);
+        check_output(2);
+        check_output(3);
+        check_output(4);
+    };
     let mut check = |m: usize| {
         moe_router_512_topk_mb_with_batch_meta(
             &catalog,
@@ -1380,20 +1399,9 @@ fn qwen4_verify_router_matches_the_single_token_kernel() {
             m as i32,
         )
         .unwrap();
-        let mut check_output = |i: usize| {
-            let (buf, len, label) = outputs[i];
-            let actual = download_bytes(&ctx, &mut rt, buf, m * len);
-            let first = actual
-                .iter()
-                .zip(reference[i].iter().cycle())
-                .position(|(a, b)| a != b);
-            assert_eq!(first, None, "{label} M={m}");
-        };
-        check_output(0);
-        check_output(1);
-        check_output(2);
-        check_output(3);
-        check_output(4);
+        verify(&mut rt, m);
+        run(&mut rt, m as i32);
+        verify(&mut rt, m);
     };
     check(2);
     check(3);
