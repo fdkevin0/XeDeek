@@ -348,8 +348,11 @@ pub(super) fn run_moe_prefill(
         model.layer_hot_caps[layer],
     );
 
-    // Zero-sync full-resident fast path: build `PrefillMoeMeta` on GPU directly from router outputs.
-    if (lcap as usize) >= num_e
+    // Waterfilling can fill one layer. Keep its token order consistent with the mixed
+    // layers: the GPU builder assigns rows to full and partial groups by atomic arrival.
+    let resident = lcap as usize >= num_e;
+    if resident
+        && !model.has_indirect_experts()
         && m <= PREFILL_CHUNK_M
         && num_e <= 512
         && top_k <= MAX_ROUTED_EXPERTS_CAP
@@ -384,7 +387,7 @@ pub(super) fn run_moe_prefill(
     {
         let (a, l, ws) = (&model.workspace_arena, model.runtime.compute()?, model.ws);
         model.ev_route.reset()?;
-        if model.expert_banks[layer].host().is_some() {
+        if !resident && model.expert_banks[layer].host().is_some() {
             d2h_slice(a, l, ws.norm, &mut model.h_x_norm, 0, m * h * 2)?;
         }
         let (hp, dp, ev) = (
