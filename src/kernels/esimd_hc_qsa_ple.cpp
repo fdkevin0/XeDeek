@@ -1488,29 +1488,38 @@ ESIMD_INLINE void moe_router_stage1_gemv_wg(int wg_e, int lid, int tok_base, int
                                             const sycl::half* router_w, const sycl::half* x,
                                             float* logits_scratch, const float* router_bias) {
   constexpr int kLocal = kExpertsPerWg * kSplitK;
-  const int local_e = lid / kSplitK;
+  // Four-expert shared-GU groups still have 16 threads. Use the second half for
+  // more rows so each expert has the same two partial sums as the fast M=1 router.
+  constexpr int kRowGroups = kSplitK == 2 ? 2 : 1;
+  constexpr int kRows = (kM + kRowGroups - 1) / kRowGroups;
+  const int lane = lid % kLocal;
+  const int start = (lid / kLocal) * kRows;
+  const int local_e = lane / kSplitK;
   const int s = lid % kSplitK;
   const int e = wg_e * kExpertsPerWg + local_e;
   const int active_m = kDynamicM ? valid_m : kM;
+  const int rows = kDynamicM ? valid_m : kRows;
   const int k_begin = ((s * num_c32) / kSplitK) * 32;
   const int k_end = (((s + 1) * num_c32) / kSplitK) * 32;
 
-  esimd::simd<float, 32> acc[kM];
+  esimd::simd<float, 32> acc[kRows];
 #pragma unroll
-  for (int r = 0; r < kM; ++r) acc[r] = 0.0f;
+  for (int r = 0; r < kRows; ++r) acc[r] = 0.0f;
 
   if (e < num_experts) {
     const size_t h_sz = static_cast<size_t>(hidden);
     const sycl::half* w_row = router_w + static_cast<size_t>(e) * h_sz;
-    if ((hidden % 512) == 0) {
+    if ((hidden % (128 * kSplitK)) == 0) {
       for (int c = k_begin; c + 128 <= k_end; c += 128) {
         esimd::simd<sycl::half, 128> wh =
             esimd::block_load<sycl::half, 128>(w_row + c, kScaleProps);
         const esimd::simd<float, 32> w0 = wh.select<32, 1>(0), w1 = wh.select<32, 1>(32),
                                      w2 = wh.select<32, 1>(64), w3 = wh.select<32, 1>(96);
-        for (int r = 0; r < active_m; ++r) {
+        for (int r = 0; r < rows; ++r) {
           esimd::simd<sycl::half, 128> xh = esimd::block_load<sycl::half, 128>(
-              x + static_cast<size_t>(tok_base + r) * h_sz + static_cast<size_t>(c), kActProps);
+              x + static_cast<size_t>(tok_base + ((start + r < active_m) ? start + r : 0)) * h_sz +
+                  static_cast<size_t>(c),
+              kActProps);
           acc[r] += w0 * esimd::simd<float, 32>(xh.select<32, 1>(0)) +
                     w1 * esimd::simd<float, 32>(xh.select<32, 1>(32)) +
                     w2 * esimd::simd<float, 32>(xh.select<32, 1>(64)) +
@@ -1520,17 +1529,19 @@ ESIMD_INLINE void moe_router_stage1_gemv_wg(int wg_e, int lid, int tok_base, int
     } else {
       for (int c = s * 32; c < hidden; c += kSplitK * 32) {
         const esimd::simd<float, 32> wv = esimd::block_load<sycl::half, 32>(w_row + c, kScaleProps);
-        for (int r = 0; r < active_m; ++r) {
+        for (int r = 0; r < rows; ++r) {
           const esimd::simd<float, 32> xv = esimd::block_load<sycl::half, 32>(
-              x + static_cast<size_t>(tok_base + r) * h_sz + static_cast<size_t>(c), kActProps);
+              x + static_cast<size_t>(tok_base + ((start + r < active_m) ? start + r : 0)) * h_sz +
+                  static_cast<size_t>(c),
+              kActProps);
           acc[r] += xv * wv;
         }
       }
     }
   }
 
-  for (int r = 0; r < active_m; ++r) {
-    esimd::slm_scalar_store<float>(static_cast<uint32_t>((r * kLocal + lid) * 4),
+  for (int r = 0; r < rows; ++r) {
+    esimd::slm_scalar_store<float>(static_cast<uint32_t>(((start + r) * kLocal + lane) * 4),
                                    esimd::reduce<float>(acc[r], std::plus<>{}));
   }
   esimd::barrier();
@@ -1538,10 +1549,10 @@ ESIMD_INLINE void moe_router_stage1_gemv_wg(int wg_e, int lid, int tok_base, int
   if (lid < active_m) {
     esimd::simd<float, kLocal> parts =
         esimd::slm_block_load<float, kLocal>(static_cast<uint32_t>(lid * kLocal * 4));
-    esimd::simd<float, kExpertsPerWg> logits =
-        parts.template select<kExpertsPerWg, 4>(0) + parts.template select<kExpertsPerWg, 4>(1) +
-        parts.template select<kExpertsPerWg, 4>(2) + parts.template select<kExpertsPerWg, 4>(3);
-
+    esimd::simd<float, kExpertsPerWg> logits = parts.template select<kExpertsPerWg, kSplitK>(0);
+#pragma unroll
+    for (int part = 1; part < kSplitK; ++part)
+      logits += parts.template select<kExpertsPerWg, kSplitK>(part);
     const int e_base = wg_e * kExpertsPerWg;
     float* dst = logits_scratch +
                  static_cast<size_t>(tok_base + lid) * static_cast<size_t>(num_experts) +
@@ -2066,7 +2077,7 @@ sycl::event launch_moe_router_stage1_with_shared_gu_impl(
   static_assert(M_TILE >= 1 && M_TILE <= 4, "M_TILE must be in 1..4");
   constexpr int kLocal = 16;
   constexpr int kExpertsPerWg = 4;
-  constexpr int kRouterSplitK = 4;
+  constexpr int kRouterSplitK = M_TILE == 1 ? 4 : 2;
   constexpr int kTileN = 16;
   constexpr int kGroup = 128;
   constexpr int kSharedSplitK = 16;

@@ -1277,9 +1277,9 @@ fn qwen4_verify_router_matches_the_single_token_kernel() {
     const E: usize = 256;
     const I: usize = 512;
     let (ctx, catalog, mut rt) = try_open_l0().expect("Qwen4 router requires a live A770");
-    let values = |n: usize, offset: f32| {
+    let values = |n: usize, offset: f32, scale: f32| {
         (0..n)
-            .map(|i| ((i as f32 + offset) * 0.0317).sin())
+            .map(|i| ((i as f32 + offset) * 0.0317).sin() * scale)
             .collect::<Vec<_>>()
     };
     let halves = |v: Vec<f32>| {
@@ -1287,9 +1287,9 @@ fn qwen4_verify_router_matches_the_single_token_kernel() {
             .map(|x| f16::from_f32(x).to_bits())
             .collect::<Vec<_>>()
     };
-    let x = upload_slice(&ctx, &mut rt, &halves(values(H, 17.)).repeat(4));
-    let router = upload_slice(&ctx, &mut rt, &halves(values(E * H, 101.)));
-    let gate = upload_slice(&ctx, &mut rt, &halves(values(H, 66.)));
+    let x = upload_slice(&ctx, &mut rt, &halves(values(H, 17., 1.)).repeat(4));
+    let router = upload_slice(&ctx, &mut rt, &halves(values(E * H, 101., 0.003)));
+    let gate = upload_slice(&ctx, &mut rt, &halves(values(H, 67., 0.1)));
     let post = upload_slice(&ctx, &mut rt, &[0.2f32, 0.6, 0.8, 0.5].repeat(4));
     let weights: Vec<_> = (0..2 * I * H)
         .map(|i| (((i + 509) as f32) * 0.0213 - 0.19).cos() * 0.35)
@@ -1343,8 +1343,11 @@ fn qwen4_verify_router_matches_the_single_token_kernel() {
         gu,
     )
     .unwrap();
-    let read = |rt: &mut L0Runtime, m| download_bytes(&ctx, rt, &mid, m * 2 * I);
-    let single = read(&mut rt, 1);
+    let outputs = [
+        (&mid, 2 * I, "shared GU"),
+        (&logits, 4 * E, "router logits"),
+    ];
+    let reference = outputs.map(|(buf, len, _)| download_bytes(&ctx, &mut rt, buf, len));
     let mut check = |m: usize| {
         moe_router_512_topk_mb_with_batch_meta(
             &catalog,
@@ -1374,15 +1377,17 @@ fn qwen4_verify_router_matches_the_single_token_kernel() {
             m as i32,
         )
         .unwrap();
-        let actual = read(&mut rt, m);
-        assert_eq!(
-            actual
+        let mut check_output = |i: usize| {
+            let (buf, len, label) = outputs[i];
+            let actual = download_bytes(&ctx, &mut rt, buf, m * len);
+            let first = actual
                 .iter()
-                .zip(single.iter().cycle())
-                .position(|(a, b)| a != b),
-            None,
-            "shared GU M={m}"
-        );
+                .zip(reference[i].iter().cycle())
+                .position(|(a, b)| a != b);
+            assert_eq!(first, None, "{label} M={m}");
+        };
+        check_output(0);
+        check_output(1);
     };
     check(2);
     check(3);
