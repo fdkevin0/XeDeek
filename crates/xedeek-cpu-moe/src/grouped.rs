@@ -153,8 +153,11 @@ pub(crate) fn eval_grouped_core(
         y_out_f16[..total_elems].fill(0);
         return Ok(());
     }
-    let single_tok_per_group = num_tokens == 1 && total_slots == sc.active_groups.len();
-    if !single_tok_per_group {
+    let shares_expert = total_slots > sc.active_groups.len();
+    let single_tok_per_group = num_tokens == 1 && !shares_expert;
+    // Verification must sum in caller order. A rejected row can change
+    // group sizes, so only reorder the independent gate/up tasks below.
+    if matches!(groups, GroupList::Prefill(_)) {
         sc.active_groups.sort_unstable_by(|&a, &b| {
             groups
                 .get(b)
@@ -186,18 +189,13 @@ pub(crate) fn eval_grouped_core(
         .iter()
         .map(|&g_idx| groups.get(g_idx).1.len().div_ceil(8) * mid_grps)
         .sum();
-    let max_bn: usize = sc
-        .active_groups
-        .first()
-        .map_or(1, |&g_idx| groups.get(g_idx).1.len().min(8));
     // Sub-split each `mid_grp` when coarse `mid_grps` tasks would starve threads on high-core CPUs
-    // (e.g. 4 cold experts x 5 `mid_grps` = 20 tasks on 16T-26T EPYC) or when the heaviest `ag = 0`
-    // (`bn >= 2`) has fewer `mid_grps` than half the pool, ensuring `ag = 0` finishes first in Wave 1
-    // so sequential Pass 2 stays both stall-free and bit-identical across thread counts.
+    // (e.g. 4 cold experts x 5 `mid_grps` = 20 tasks on 16T-26T EPYC) or when an expert
+    // serving multiple rows has fewer `mid_grps` than half the pool.
     let sub_splits = if nt > 1 && tiles_per_mid_grp >= 4 {
         if tiles_per_mid_grp >= 8 && raw_mid_tasks < nt {
             4
-        } else if raw_mid_tasks < 2 * nt || (max_bn >= 2 && nt >= 2 * mid_grps) {
+        } else if raw_mid_tasks < 2 * nt || (shares_expert && nt >= 2 * mid_grps) {
             2
         } else {
             1

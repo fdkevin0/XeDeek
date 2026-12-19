@@ -221,19 +221,24 @@ fn assert_decode_rows(isa: CpuMoeIsa, gu: MoeWeightFormat, dn: MoeWeightFormat, 
         .unwrap();
         y
     });
-    let verify = |m: usize| {
-        let groups = make_batch_groups(&views, &[m; 3], [0, 1, 2, 3, 0, 0, 0, 0], wts);
+    // A discarded suffix can hit just the last expert. Its higher visit
+    // count must not move it ahead of the others for the accepted rows.
+    let verify = |m: usize, kept: usize| {
+        let groups = make_batch_groups(&views, &[kept, kept, m], [0, 1, 2, 3, 0, 0, 0, 0], wts);
         let mut y = vec![0u16; m * H];
         eng.eval_cold_experts_batch_f16(gu, dn, &x[..m * H], m, &groups, H, I, &mut y)
             .unwrap();
         assert!(
-            y == expected[..m].as_flattened(),
-            "{isa:?} {gu:?}/{dn:?} M={m}"
+            y[..kept * H] == *expected[..kept].as_flattened(),
+            "{isa:?} {gu:?}/{dn:?} M={m} kept={kept}"
         );
     };
-    verify(2);
-    verify(3);
-    verify(4);
+    verify(2, 2);
+    verify(3, 3);
+    verify(4, 4);
+    verify(2, 1);
+    verify(3, 2);
+    verify(4, 2);
 }
 
 #[test]
@@ -244,6 +249,7 @@ fn verify_rows_match_decode_when_drafts_share_experts() {
     assert_decode_rows(CpuMoeIsa::Avx512, W3, W3, 38);
     assert_decode_rows(CpuMoeIsa::Avx512, W3, W4, 32);
     assert_decode_rows(CpuMoeIsa::Avx2, W3, W4, 61);
+    assert_decode_rows(CpuMoeIsa::Scalar, W3, W4, 42);
 }
 
 fn cosine_sim_f64(a: &[f32], b: &[f64]) -> f64 {

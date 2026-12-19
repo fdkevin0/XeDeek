@@ -344,7 +344,9 @@ impl CpuExpertView<'_> {
     }
 }
 
-/// One unique cold expert grouped across `1..=8` tokens for microbatch / verify.
+/// One cold expert grouped across `1..=8` tokens for microbatch / verify.
+/// Each row accumulates in group order. Split an expert into separate
+/// groups when two rows require conflicting route orders.
 #[derive(Debug, Clone, Copy)]
 pub struct CpuExpertBatchGroup<'a> {
     /// Borrowed quantized expert weights.
