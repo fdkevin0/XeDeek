@@ -194,13 +194,8 @@ fn qwen4_cached_greedy_matches_cold_prefill_and_resumes_drafting() {
         full.prefill_last_logits.len(),
         cold.prefill_last_logits.len()
     );
-    let hints = PromptCachePlan {
-        sys_prefix_len: 512,
-        allow_nvme_spill: true,
-        ..plan
-    };
     let _ = runner
-        .forward_greedy_parity_cached(&long[..600], &hints, 1)
+        .forward_greedy_parity_cached(&long[..600], &plan, 1)
         .unwrap();
     runner.flush_nvme_cache().unwrap();
     drop(runner);

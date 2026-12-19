@@ -68,7 +68,7 @@ The library checks cover Q8 scores, first-token sampling, draft KV exhaustion, p
 
 The fixed test pins 237 experts per layer and disables EPLB. The default-placement test interleaves greedy and MTP requests with EPLB enabled. Both retain the original four ID sequences and two tokenizer-generated prompts. Each checks every ID and length, then repeats ordinary greedy in reverse order. The bilingual test exercises K=1, 2, 3 and adaptive K under EPLB across five English, Rust and Chinese prompts. A first difference fails the test.
 
-The prefix test uses an isolated temporary directory for the NVMe store. It checks every logit for a partial L1 hit, verifies exact L2 and L1 hits with drafting resumed, then reloads the runner. A 674-token prompt must reuse the 512-token snapshot even when a longer 600-token match exists.
+The prefix test uses an isolated temporary directory for the NVMe store. It checks every logit for a partial L1 hit, verifies exact L2 and L1 hits with drafting resumed, then reloads the runner. The first 600 tokens are saved without any prefix hints. A 674-token follow-up must reuse the automatic 512-token snapshot even when the longer 600-token match exists.
 
 Use the paired kernel pack and enough system RAM for the default in-memory expert plan. The mixed Qwen4 path runs W3 gate/up and W4 down on the GPU across both host and device slots. A stale pack fails at load time. Disk-backed expert banks and CPU-only layers retain CPU offload, and these placement checks do not establish parity for that configuration.
 

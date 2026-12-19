@@ -33,11 +33,15 @@ pub use store::{build_checkpoints, compute_model_fingerprint, MIN_EXACT_PREFIX_L
 const MAX_RECENT_PROMPTS: usize = 8;
 
 impl PrefillPlan {
+    fn last_chunk_boundary(self, len: usize) -> usize {
+        len - len % self.chunk_size()
+    }
+
     // Earlier pages are rounded by wide kernels. Only a whole chunk can be
     // restored before the final page without changing its reduction widths.
     fn checkpoint(self, len: usize, total: usize) -> usize {
         match self.wide_end(total) {
-            Some(end) if len < end => len / self.chunk_size() * self.chunk_size(),
+            Some(end) if len < end => self.last_chunk_boundary(len),
             _ => len,
         }
     }
@@ -53,11 +57,19 @@ impl PrefillPlan {
         restored: usize,
         prior_lcp: usize,
         plan: &PromptCachePlan,
+        allow_nvme: bool,
     ) -> Vec<usize> {
         let mut cuts = build_checkpoints(total, restored, prior_lcp, plan);
         if self == Self::PageTail {
             for len in &mut cuts {
                 *len = self.checkpoint(*len, total);
+            }
+            // A first turn has no LCP hint. Its exact snapshot stops being
+            // reusable once the next turn crosses the open page.
+            let boundary = self.last_chunk_boundary(total);
+            if allow_nvme && boundary > restored && boundary < total {
+                let at = cuts.partition_point(|&len| len < boundary);
+                cuts.insert(at, boundary);
             }
             cuts.retain(|&len| len > restored);
             cuts.dedup();
@@ -483,13 +495,27 @@ mod tests {
             ..Default::default()
         };
         let plan = PrefillPlan::PageTail;
-        assert_eq!(plan.checkpoints(674, 0, 592, &hints), [512, 640, 672]);
-        assert_eq!(plan.checkpoints(674, 512, 592, &hints), [640, 672]);
-        assert_eq!(plan.checkpoints(27, 0, 26, &hints), [26]);
+        assert_eq!(plan.checkpoints(674, 0, 592, &hints, true), [512, 640, 672]);
+        assert_eq!(plan.checkpoints(674, 512, 592, &hints, true), [640, 672]);
+        assert_eq!(plan.checkpoints(27, 0, 26, &hints, true), [26]);
         assert_eq!(
-            PrefillPlan::Chunked(512).checkpoints(674, 0, 592, &hints),
+            PrefillPlan::Chunked(512).checkpoints(674, 0, 592, &hints, true),
             [96, 512, 592, 600, 640, 672]
         );
+    }
+
+    #[test]
+    fn first_turn_without_hints_keeps_a_reusable_chunk() {
+        let hints = PromptCachePlan {
+            allow_nvme_spill: true,
+            ..Default::default()
+        };
+        let plan = PrefillPlan::PageTail;
+        let none: [usize; 0] = [];
+        assert_eq!(plan.checkpoints(6863, 0, 0, &hints, true), [6656]);
+        assert_eq!(plan.checkpoints(6863, 0, 0, &hints, false), none);
+        assert_eq!(plan.checkpoints(6656, 0, 0, &hints, true), none);
+        assert_eq!(plan.checkpoints(6863, 6656, 0, &hints, true), none);
     }
 
     #[test]

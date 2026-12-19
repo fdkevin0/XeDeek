@@ -808,6 +808,7 @@ impl StandardDecodeOps for FlashStandardOps<'_> {
                 cached_tokens,
                 self.prior_lcp,
                 plan,
+                self.allow_nvme,
             )
         }
     }
@@ -875,9 +876,10 @@ fn execute_forward_greedy_parity_cached(
     let t_pre = Instant::now();
     let outcome = cache.lookup_and_restore(model, prompt_ids, true, None)?;
     let mut off = outcome.cached_tokens;
-    for cp in model
-        .prefill_plan
-        .checkpoints(prompt_ids.len(), off, prior_lcp, cache_plan)
+    for cp in
+        model
+            .prefill_plan
+            .checkpoints(prompt_ids.len(), off, prior_lcp, cache_plan, allow_nvme)
     {
         prefill_tokens(model, &prompt_ids[off..cp], off, false, false)?;
         cache.save_checkpoint(model, &prompt_ids[..cp], None, None, allow_nvme)?;
