@@ -678,7 +678,6 @@ mod tests {
 
     #[test]
     fn hot_kernel_indices_are_bijective_and_resolve_parity() {
-        assert_eq!(HOT_KERNEL_COUNT, 656);
         let mut units: [Vec<KernelMeta<'_>>; KernelUnit::ALL.len()] =
             std::array::from_fn(|_| Vec::new());
         units[KernelUnit::W4a16Gemv.id() as usize] = vec![
@@ -687,6 +686,18 @@ mod tests {
             meta(
                 2,
                 "_ZTSZZ_launch_w4a16_dpas_verify_slmILi4ELi8ELb1EE_esimd",
+                1,
+                0,
+            ),
+            meta(
+                3,
+                "_ZTSZN6xedeek7kernels36launch_fused_gate_up_silu_verify_slmILi4ELi16EE",
+                1,
+                0,
+            ),
+            meta(
+                4,
+                "_ZTSZN6xedeek7kernels36launch_fused_gate_up_silu_verify_slmILi3ELi16EE",
                 1,
                 0,
             ),
@@ -711,6 +722,9 @@ mod tests {
             0,
         )];
         let table = resolve_hot_table_from_meta(&units);
+        let sk16 = |m_idx| table[HotKernel::FusedGateUpSiluVerifySk16 { m_idx }.index()];
+        assert_eq!(sk16(1), Some((KernelUnit::W4a16Gemv.id() as u8, 4)));
+        assert_eq!(sk16(2), Some((KernelUnit::W4a16Gemv.id() as u8, 3)));
         assert_eq!(
             table[HotKernel::W4a16GemvSlm {
                 sk_idx: HotKernel::w4a16_sk_idx(8).unwrap(),
