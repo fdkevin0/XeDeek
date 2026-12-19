@@ -1268,3 +1268,123 @@ fn q8_lm_head_fp32_breaks_sub_fp16_ulp_margin_without_lower_id_tie() {
         "FP32 single-stage argmax must break exact tie to lower ID 3"
     );
 }
+
+#[test]
+fn qwen4_verify_router_matches_the_single_token_kernel() {
+    use xedeek_core::quant::w4a16::quantize_pack_w4a16_g128;
+
+    const H: usize = 2048;
+    const E: usize = 256;
+    const I: usize = 512;
+    let (ctx, catalog, mut rt) = try_open_l0().expect("Qwen4 router requires a live A770");
+    let values = |n: usize, offset: f32| {
+        (0..n)
+            .map(|i| ((i as f32 + offset) * 0.0317).sin())
+            .collect::<Vec<_>>()
+    };
+    let halves = |v: Vec<f32>| {
+        v.into_iter()
+            .map(|x| f16::from_f32(x).to_bits())
+            .collect::<Vec<_>>()
+    };
+    let x = upload_slice(&ctx, &mut rt, &halves(values(H, 17.)).repeat(4));
+    let router = upload_slice(&ctx, &mut rt, &halves(values(E * H, 101.)));
+    let gate = upload_slice(&ctx, &mut rt, &halves(values(H, 66.)));
+    let post = upload_slice(&ctx, &mut rt, &[0.2f32, 0.6, 0.8, 0.5].repeat(4));
+    let weights: Vec<_> = (0..2 * I * H)
+        .map(|i| (((i + 509) as f32) * 0.0213 - 0.19).cos() * 0.35)
+        .collect();
+    let (qw, sc) = quantize_pack_w4a16_g128(&weights, 2 * I, H).unwrap();
+    let qw = upload_slice(&ctx, &mut rt, &qw);
+    let sc = upload_slice(&ctx, &mut rt, &sc);
+    let slots = upload_slice(&ctx, &mut rt, &[-1i16; E]);
+    let meta = alloc_dev(&ctx, 16 * 1024);
+    let [logits, ids, wts, shared, mid] =
+        [4 * E, 32, 32, 16, 2 * I].map(|row| alloc_dev(&ctx, 4 * row));
+    let [l, id, w, sh, out] = [&logits, &ids, &wts, &shared, &mid].map(DeviceBuffer::device_addr);
+    let gu = Some(SharedGuFusedArgs {
+        qw: qw.device_addr(),
+        sc: sc.device_addr(),
+        out_mid: out,
+        sh_inter: I as i32,
+    });
+    let (x_addr, r, g, p) = (
+        x.device_addr(),
+        router.device_addr(),
+        Some(gate.device_addr()),
+        Some(post.device_addr()),
+    );
+    moe_router_512_topk_with_hot_pack(
+        &catalog,
+        rt.compute().unwrap(),
+        x_addr,
+        r,
+        None,
+        l,
+        id,
+        w,
+        None,
+        E as i32,
+        H as i32,
+        8,
+        false,
+        true,
+        1.,
+        1.,
+        0,
+        g,
+        p,
+        Some(sh),
+        1,
+        false,
+        None,
+        None,
+        None,
+        gu,
+    )
+    .unwrap();
+    let read = |rt: &mut L0Runtime, m| download_bytes(&ctx, rt, &mid, m * 2 * I);
+    let single = read(&mut rt, 1);
+    let mut check = |m: usize| {
+        moe_router_512_topk_mb_with_batch_meta(
+            &catalog,
+            rt.compute().unwrap(),
+            x_addr,
+            r,
+            None,
+            l,
+            id,
+            w,
+            None,
+            E as i32,
+            H as i32,
+            8,
+            false,
+            true,
+            1.,
+            1.,
+            0,
+            g,
+            p,
+            Some(sh),
+            false,
+            slots.device_addr(),
+            meta.device_addr(),
+            gu,
+            m as i32,
+        )
+        .unwrap();
+        let actual = read(&mut rt, m);
+        assert_eq!(
+            actual
+                .iter()
+                .zip(single.iter().cycle())
+                .position(|(a, b)| a != b),
+            None,
+            "shared GU M={m}"
+        );
+    };
+    check(2);
+    check(3);
+    check(4);
+}

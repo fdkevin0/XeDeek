@@ -6,6 +6,7 @@
 #include <sycl/sycl.hpp>
 
 #include "kernels/esimd_abi_types.hpp"
+#include "kernels/esimd_moe_common.hpp"
 #include "kernels/esimd_quant_primitives.hpp"
 
 namespace xedeek {
@@ -79,32 +80,6 @@ ESIMD_INLINE void w4_accum_m1(esimd::simd<uint32_t, 64>& w64, const esimd::simd<
   w4_accum_m<1>(w64, xs, r0, r1);
   a0 = r0[0];
   a1 = r1[0];
-}
-
-template <int M_TILE>
-ESIMD_INLINE void w4_accum_mtile_f16x(esimd::simd<uint32_t, 64>& w64,
-                                      const esimd::simd<sycl::half, 32> (&x_h)[M_TILE],
-                                      esimd::simd<float, 16> (&a)[M_TILE]) {
-  static constexpr uint32_t kMask[4] = {0x0000000Fu, 0x000000F0u, 0x00000F00u, 0x0000F000u};
-  static constexpr uint32_t kExp[4] = {0x4B000000u, 0x49000000u, 0x47000000u, 0x45000000u};
-  static constexpr float kBias[4] = {8388616.0f, 524296.0f, 32776.0f, 2056.0f};
-#pragma unroll
-  for (int sub = 0; sub < 4; ++sub) {
-    esimd::simd<uint32_t, 16> p = w64.select<16, 1>(sub * 16);
-    esimd::simd<uint32_t, 16> p_hi = p >> 16;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      esimd::simd<uint32_t, 16> b0 = (p & kMask[j]) | kExp[j];
-      esimd::simd<uint32_t, 16> b4 = (p_hi & kMask[j]) | kExp[j];
-      const esimd::simd<float, 16> f0 = b0.bit_cast_view<float>() - kBias[j];
-      const esimd::simd<float, 16> f4 = b4.bit_cast_view<float>() - kBias[j];
-#pragma unroll
-      for (int r = 0; r < M_TILE; ++r) {
-        a[r] += f0 * static_cast<float>(x_h[r][sub * 8 + j]) +
-                f4 * static_cast<float>(x_h[r][sub * 8 + j + 4]);
-      }
-    }
-  }
 }
 
 template <int M>
@@ -2126,50 +2101,6 @@ sycl::event launch_moe_router_stage1_with_shared_gu_impl(
         if constexpr (M_TILE == 1) {
           moe_shared_gu_m1_wg(nt, s, num_k_groups, num_sh_tiles, x, shared_gu_qw, shared_gu_sc,
                               shared_mid);
-        } else if constexpr (M_TILE == 2) {
-          const int kg_begin = (s * num_k_groups) / kSharedSplitK;
-          const int kg_end = ((s + 1) * num_k_groups) / kSharedSplitK;
-          const size_t gate_w_base = static_cast<size_t>(2 * nt) * num_k_groups * 256u;
-          const size_t up_w_base = static_cast<size_t>(2 * nt + 1) * num_k_groups * 256u;
-          const size_t gate_s_base = static_cast<size_t>(2 * nt) * num_k_groups * kTileN;
-          const size_t up_s_base = static_cast<size_t>(2 * nt + 1) * num_k_groups * kTileN;
-          esimd::simd<float, kTileN> g_acc0 = 0.0f, g_acc1 = 0.0f, u_acc0 = 0.0f, u_acc1 = 0.0f;
-
-          if (nt < num_sh_tiles && kg_begin < kg_end) {
-            for (int kg = kg_begin; kg < kg_end; ++kg) {
-              const uint32_t* gw_ptr = shared_gu_qw + gate_w_base + static_cast<size_t>(kg) * 256u;
-              const uint32_t* uw_ptr = shared_gu_qw + up_w_base + static_cast<size_t>(kg) * 256u;
-              esimd::simd<float, kTileN> gg_t0 = 0.0f, gg_t1 = 0.0f, gu_t0 = 0.0f, gu_t1 = 0.0f;
-              for (int chunk = 0; chunk < 4; ++chunk) {
-                esimd::simd<uint32_t, 64> gw64 =
-                    esimd::block_load<uint32_t, 64>(gw_ptr + chunk * 64, kWeightProps);
-                esimd::simd<uint32_t, 64> uw64 =
-                    esimd::block_load<uint32_t, 64>(uw_ptr + chunk * 64, kWeightProps);
-                const size_t k_off = static_cast<size_t>(kg) * kGroup + chunk * 32;
-                const esimd::simd<float, 32> x0_f =
-                    esimd::block_load<sycl::half, 32>(x + k_off, kActProps);
-                const esimd::simd<float, 32> x1_f = esimd::block_load<sycl::half, 32>(
-                    x + static_cast<size_t>(hidden) + k_off, kActProps);
-                w4a16_accum_m2_fused(gw64, x0_f, x1_f, gg_t0, gg_t1);
-                w4a16_accum_m2_fused(uw64, x0_f, x1_f, gu_t0, gu_t1);
-              }
-              const esimd::simd<float, kTileN> gs = esimd::block_load<sycl::half, kTileN>(
-                  shared_gu_sc + gate_s_base + static_cast<size_t>(kg) * kTileN, kScaleProps);
-              const esimd::simd<float, kTileN> us = esimd::block_load<sycl::half, kTileN>(
-                  shared_gu_sc + up_s_base + static_cast<size_t>(kg) * kTileN, kScaleProps);
-              g_acc0 += gg_t0 * gs;
-              g_acc1 += gg_t1 * gs;
-              u_acc0 += gu_t0 * us;
-              u_acc1 += gu_t1 * us;
-            }
-          }
-          const uint32_t my_base = static_cast<uint32_t>(s) * kThreadSlmBytes;
-          esimd::slm_block_store<float, kTileN>(my_base, g_acc0);
-          esimd::slm_block_store<float, kTileN>(my_base + kRowBytes, g_acc1);
-          esimd::slm_block_store<float, kTileN>(my_base + kBranchBytes, u_acc0);
-          esimd::slm_block_store<float, kTileN>(my_base + kBranchBytes + kRowBytes, u_acc1);
-          moe_shared_gu_reduce_silu<2>(s, nt, num_sh_tiles, kRowBytes, kBranchBytes,
-                                       kThreadSlmBytes, shared_mid, sh_inter);
         } else {
           const int kg_begin = (s * num_k_groups) / kSharedSplitK;
           const int kg_end = ((s + 1) * num_k_groups) / kSharedSplitK;
@@ -2185,26 +2116,12 @@ sycl::event launch_moe_router_stage1_with_shared_gu_impl(
             if (nt < num_sh_tiles && kg_begin < kg_end) {
               for (int kg = kg_begin; kg < kg_end; ++kg) {
                 const uint32_t* w_ptr = shared_gu_qw + w_base + static_cast<size_t>(kg) * 256u;
-                esimd::simd<float, kTileN> grp[M_TILE];
+                esimd::simd<float, kTileN> rows[M_TILE];
+                kernels::moe_detail::w4a16_mtile_kgroup_dot<M_TILE>(
+                    x, h_sz, static_cast<size_t>(kg) * kGroup, w_ptr,
+                    shared_gu_sc + s_base + static_cast<size_t>(kg) * kTileN, kScaleProps, rows);
 #pragma unroll
-                for (int r = 0; r < M_TILE; ++r) grp[r] = 0.0f;
-#pragma nounroll
-                for (int chunk = 0; chunk < 4; ++chunk) {
-                  const size_t k_off = static_cast<size_t>(kg) * kGroup + chunk * 32;
-                  esimd::simd<sycl::half, 32> x_h[M_TILE];
-#pragma unroll
-                  for (int r = 0; r < M_TILE; ++r) {
-                    x_h[r] = esimd::block_load<sycl::half, 32>(
-                        x + static_cast<size_t>(r) * h_sz + k_off, kActProps);
-                  }
-                  esimd::simd<uint32_t, 64> w64 =
-                      esimd::block_load<uint32_t, 64>(w_ptr + chunk * 64, kWeightProps);
-                  w4_accum_mtile_f16x<M_TILE>(w64, x_h, grp);
-                }
-                const esimd::simd<float, kTileN> sc = esimd::block_load<sycl::half, kTileN>(
-                    shared_gu_sc + s_base + static_cast<size_t>(kg) * kTileN, kScaleProps);
-#pragma unroll
-                for (int r = 0; r < M_TILE; ++r) acc[r] += grp[r] * sc;
+                for (int r = 0; r < M_TILE; ++r) acc[r] += rows[r];
               }
             }
             const uint32_t branch_off = (branch == 0) ? 0u : kBranchBytes;
