@@ -1270,6 +1270,7 @@ fn q8_lm_head_fp32_breaks_sub_fp16_ulp_margin_without_lower_id_tie() {
 }
 
 #[test]
+#[ignore = "requires live Intel Arc A770 and compiled kernel objects"]
 fn qwen4_verify_router_matches_the_single_token_kernel() {
     use xedeek_core::quant::w4a16::quantize_pack_w4a16_g128;
 
