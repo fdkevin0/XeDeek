@@ -384,7 +384,9 @@ pub(super) fn run_moe_prefill(
     {
         let (a, l, ws) = (&model.workspace_arena, model.runtime.compute()?, model.ws);
         model.ev_route.reset()?;
-        d2h_slice(a, l, ws.norm, &mut model.h_x_norm, 0, m * h * 2)?;
+        if model.expert_banks[layer].host().is_some() {
+            d2h_slice(a, l, ws.norm, &mut model.h_x_norm, 0, m * h * 2)?;
+        }
         let (hp, dp, ev) = (
             &mut model.h_prefill_routed_pack,
             &model.d_prefill_routed_pack,

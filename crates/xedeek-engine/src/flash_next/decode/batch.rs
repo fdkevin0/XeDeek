@@ -396,15 +396,17 @@ where
     {
         let list = model.runtime.compute()?;
         model.ev_route.reset()?;
-        model.ws.norm.copy_d2h(
-            &model.workspace_arena,
-            list,
-            &mut model.h_x_norm,
-            0,
-            m * hidden * 2,
-            None,
-            &[],
-        )?;
+        if model.expert_banks[layer].host().is_some() {
+            model.ws.norm.copy_d2h(
+                &model.workspace_arena,
+                list,
+                &mut model.h_x_norm,
+                0,
+                m * hidden * 2,
+                None,
+                &[],
+            )?;
+        }
         list.copy_d2h(
             &mut scratch.h_batch_routed_pack,
             &scratch.d_batch_routed_pack,
@@ -452,7 +454,7 @@ where
         cold.visits(),
         model.step_bytes.expert_bytes,
     );
-    eval_and_upload_cold_moe_batch(
+    let has_cpu = eval_and_upload_cold_moe_batch(
         model,
         layer,
         m,
@@ -463,7 +465,7 @@ where
     )?;
 
     if fuse_hc_inject {
-        if !cold.is_empty() {
+        if has_cpu {
             let (mlp_dhc_active, mlp_hc_post) = (
                 model.layers[layer].mlp_dhc.active,
                 model.layers[layer].mlp_hc_post,
@@ -472,7 +474,7 @@ where
         }
         return Ok(());
     }
-    inject_moe_residual(model, layer, m, lcap > 0, !cold.is_empty())
+    inject_moe_residual(model, layer, m, lcap > 0, has_cpu)
 }
 
 fn run_moe_batch_slots(

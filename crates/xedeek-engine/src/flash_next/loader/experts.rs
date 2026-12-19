@@ -6,9 +6,10 @@ use xedeek_hf::PackedExpertBank;
 use xedeek_l0::{DeviceArena, Event, EventPool, ImmediateList, L0Context, PinnedHostBuffer};
 
 use crate::causal_target::{split_expert_bank, ExpertByteLens};
-use crate::flash_next::model_types::{DevSlice, HostLayerColdExperts, LoadedModel};
+use crate::flash_next::model_types::{DevSlice, HostLayerColdExperts, LoadedModel, RoutedExperts};
 use crate::flash_next::moe_exec::{
-    stage_and_copy_expert_swap, ExpertSwapBuffers, ExpertSwapPayload,
+    stage_and_copy_expert_swap, ExpertSwapBuffers, ExpertSwapPayload, HotExpertSlices,
+    INDIRECT_SLOT,
 };
 pub(crate) use crate::flash_next::prep::hot_order::{
     seed_layer_hot_order, try_load_persisted_hot_order, PersistedHotOrder,
@@ -31,6 +32,42 @@ pub(super) fn cold_experts_from_banks(
         None => HostLayerColdExperts::from_heap(gq, gs, gn, dq, ds, dn),
     };
     Ok((cold, ggs, dgs))
+}
+
+/// The address table is immutable. Promotions exchange the contents of two physical slots.
+pub(super) fn map_cold_slots(
+    ctx: &L0Context,
+    src: &HostLayerColdExperts,
+    row: &mut [i16],
+    hot: HotExpertSlices,
+    lens: ExpertByteLens,
+    hot_slots: usize,
+) -> Result<(PinnedHostBuffer, Vec<u64>), EngineError> {
+    let n = row.len();
+    let mut host = PinnedHostBuffer::alloc_aligned(ctx, (n - hot_slots) * lens.total_bytes())?;
+    let mut planes = vec![0u64; 4 * n];
+    let mut next = hot_slots;
+    let sizes = lens.as_bytes_array();
+    for (eid, slot) in row.iter_mut().enumerate() {
+        if *slot >= 0 {
+            let i = *slot as usize;
+            for (k, bytes) in sizes.into_iter().enumerate() {
+                planes[k * n + i] = hot.as_swap_array()[k].addr + (i * bytes) as u64;
+            }
+        } else {
+            let mut offset = (next - hot_slots) * lens.total_bytes();
+            for (k, bytes) in src.view_raw_bytes(eid, lens)?.into_iter().enumerate() {
+                planes[k * n + next] =
+                    crate::flash_next::runtime_ops::pinned_addr(&host) + offset as u64;
+                host.as_bytes_mut()[offset..offset + bytes.len()].copy_from_slice(bytes);
+                offset += bytes.len();
+            }
+            *slot = next as i16;
+            next += 1;
+        }
+        *slot += INDIRECT_SLOT;
+    }
+    Ok((host, planes))
 }
 
 /// Double-buffered pinned staging + sync events for async per-layer hot expert H2D upload.
@@ -111,18 +148,35 @@ pub(crate) fn execute_expert_swap(
     }
     let swap = model.residency.prepare_swap(dec)?;
     let (l, eid) = (dec.layer_idx as usize, dec.promote_expert as usize);
-    let hot = model.layers[l].hot_slices();
-    let raws = model.host_layers[l].view_raw_bytes(eid, model.expert_lens)?;
-    let gu_gs = (hot.gu_gs.addr != 0).then(|| {
-        let s = &model.layer_experts_gu_gs[l][2 * eid..2 * eid + 2];
-        [s[0], s[1]]
-    });
-    let dn_gs = (hot.dn_gs.addr != 0).then(|| {
-        model.layer_experts_dn_gs[l]
-            .get(eid)
-            .copied()
-            .unwrap_or(0.0)
-    });
+    let (hot, payload) = match &mut model.expert_banks[l] {
+        RoutedExperts::Hybrid(cpu) => {
+            let hot = model.layers[l].hot_slices();
+            let raws = cpu.view_raw_bytes(eid, model.expert_lens)?;
+            let gu_gs = (hot.gu_gs.addr != 0).then(|| {
+                let s = &model.layer_experts_gu_gs[l][2 * eid..2 * eid + 2];
+                [s[0], s[1]]
+            });
+            let dn_gs = (hot.dn_gs.addr != 0).then(|| {
+                model.layer_experts_dn_gs[l]
+                    .get(eid)
+                    .copied()
+                    .unwrap_or(0.0)
+            });
+            (hot, ExpertSwapPayload::Packed { raws, gu_gs, dn_gs })
+        }
+        RoutedExperts::Direct {
+            hot,
+            cold,
+            hot_slots,
+        } => (
+            *hot,
+            ExpertSwapPayload::Exchange {
+                cold,
+                hot_slots: *hot_slots,
+                lens: model.expert_lens,
+            },
+        ),
+    };
     let list = if mode == ExpertSwapMode::VerifyCopy {
         model.runtime.copy()?
     } else {
@@ -131,7 +185,7 @@ pub(crate) fn execute_expert_swap(
     stage_and_copy_expert_swap(
         &swap,
         hot,
-        ExpertSwapPayload { raws, gu_gs, dn_gs },
+        payload,
         &mut ExpertSwapBuffers {
             weight_arena: &mut model.weight_arena,
             list,

@@ -469,7 +469,7 @@ impl PreparedSwap<'_> {
     }
 
     /// Project the post-transfer mapping without changing the active routing table.
-    pub(crate) fn slot_row<'a>(&self, scratch: &'a mut [i16; MAX_EXPERTS]) -> &'a [i16] {
+    pub(crate) fn slot_row<'a>(&self, scratch: &'a mut [i16; MAX_EXPERTS]) -> &'a mut [i16] {
         let row = &mut scratch[..self.layer.slot_table.len()];
         row.copy_from_slice(&self.layer.slot_table);
         row[self.decision.evict_expert as usize] = -1;

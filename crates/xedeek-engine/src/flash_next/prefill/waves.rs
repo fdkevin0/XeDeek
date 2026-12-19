@@ -267,11 +267,10 @@ pub(super) fn run_cold_waves(
         &mut model.workspace_arena,
         model.ws,
     );
-    let (host, sc, stg) = (
-        &model.host_layers[layer],
-        &model.moe_scratch,
-        &mut model.h_pcie_stage,
-    );
+    let Some(host) = model.expert_banks[layer].host() else {
+        return Ok((false, false));
+    };
+    let (sc, stg) = (&model.moe_scratch, &mut model.h_pcie_stage);
     let (ev_dma, ev_wc, ev_wm) = (&model.ev_dma, &model.ev_wave_compute, &model.ev_wave_meta);
     let lgs = (
         &model.layer_experts_gu_gs[layer][..],

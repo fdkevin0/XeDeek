@@ -7,7 +7,7 @@ use xedeek_cpu_moe::{
 use xedeek_l0::{DeviceArena, DeviceBuffer, Event, ImmediateList, PinnedHostBuffer};
 
 use crate::causal_target::{
-    eval_cold_nvfp4_experts_f16, expert_quant_cpu_moe_fmt, DevSlice, ExpertQuant,
+    eval_cold_nvfp4_experts_f16, expert_quant_cpu_moe_fmt, DevSlice, ExpertByteLens, ExpertQuant,
     Nvfp4ColdExpertGroup, Nvfp4ColdExpertView, MAX_VERIFY_M,
 };
 use crate::flash_next::prep::moe_packs::MAX_ROUTED_EXPERTS_CAP;
@@ -140,12 +140,20 @@ impl HotExpertSlices {
     }
 }
 
-/// Host payload slices for promoting one expert into a hot VRAM slot.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ExpertSwapPayload<'a> {
-    pub(crate) raws: [&'a [u8]; 4],
-    pub(crate) gu_gs: Option<[f32; 2]>,
-    pub(crate) dn_gs: Option<f32>,
+/// Marks a GPU-visible slot in an address table. Shared with `expert_plane` in ESIMD.
+pub(crate) const INDIRECT_SLOT: i16 = 0x4000;
+
+pub(crate) enum ExpertSwapPayload<'a> {
+    Packed {
+        raws: [&'a [u8]; 4],
+        gu_gs: Option<[f32; 2]>,
+        dn_gs: Option<f32>,
+    },
+    Exchange {
+        cold: &'a mut PinnedHostBuffer,
+        hot_slots: usize,
+        lens: ExpertByteLens,
+    },
 }
 
 /// Mutable staging + slot-table buffers shared by [`stage_and_copy_expert_swap`].
@@ -265,24 +273,59 @@ pub(crate) fn stage_and_copy_expert_swap(
         .h_slot_table
         .get_mut(row_base..row_end)
         .ok_or_else(|| EngineError::Runtime("expert swap host slot table is too small".into()))?;
-    let row_data: &[u8] = bytemuck::cast_slice(row);
     if row_end * 2 > bufs.d_slot_table.len() {
         return Err(EngineError::Runtime(
             "expert swap device slot table is too small".into(),
         ));
     }
-    let gu_gs = (hot.gu_gs.addr != 0).then_some(payload.gu_gs).flatten();
-    let dn_gs = (hot.dn_gs.addr != 0).then_some(payload.dn_gs).flatten();
-    let layout = stage_expert_swap_payload(
-        bufs.h_promo_stage.as_bytes_mut(),
-        payload.raws,
-        gu_gs,
-        dn_gs,
-    )?;
-
+    let mut exchange = None;
+    let layout = match payload {
+        ExpertSwapPayload::Packed { raws, gu_gs, dn_gs } => stage_expert_swap_payload(
+            bufs.h_promo_stage.as_bytes_mut(),
+            raws,
+            (hot.gu_gs.addr != 0).then_some(gu_gs).flatten(),
+            (hot.dn_gs.addr != 0).then_some(dn_gs).flatten(),
+        )?,
+        ExpertSwapPayload::Exchange {
+            cold,
+            hot_slots,
+            lens,
+        } => {
+            let promote = dec.promote_expert as usize;
+            let off =
+                ((host_row[promote] - INDIRECT_SLOT) as usize - hot_slots) * lens.total_bytes();
+            let mut src = &cold.as_bytes()[off..off + lens.total_bytes()];
+            let raws = lens
+                .as_bytes_array()
+                .map(|n| src.split_off(..n).expect("packed expert plane"));
+            let layout =
+                stage_expert_swap_payload(bufs.h_promo_stage.as_bytes_mut(), raws, None, None)?;
+            row.copy_from_slice(host_row);
+            row.swap(promote, dec.evict_expert as usize);
+            exchange = Some((cold, off));
+            layout
+        }
+    };
+    let row_data: &[u8] = bytemuck::cast_slice(row);
     let row_stage = slot_row_stage_offset(bufs.h_promo_stage.len(), layout.used, row_data.len())?;
     bufs.ev_promo.reset()?;
     let mut wait = first_copy_wait;
+    // Snapshot the evicted planes before the in-order H2D and publish both slots together.
+    if let Some((cold, base)) = exchange {
+        for (i, src) in hot.as_swap_array().into_iter().take(4).enumerate() {
+            let len = layout.lens[i];
+            src.offset_bytes(slot * len).copy_d2h(
+                bufs.weight_arena,
+                bufs.list,
+                cold,
+                base + layout.offs[i],
+                len,
+                None,
+                wait,
+            )?;
+            wait = &[];
+        }
+    }
     for (i, dst) in hot.as_swap_array().into_iter().enumerate() {
         let len = layout.lens[i];
         if len > 0 {

@@ -1000,7 +1000,7 @@ impl HybridMoeExec {
         stage_and_copy_expert_swap(
             &swap,
             hot,
-            ExpertSwapPayload { raws, gu_gs, dn_gs },
+            ExpertSwapPayload::Packed { raws, gu_gs, dn_gs },
             &mut ExpertSwapBuffers {
                 weight_arena,
                 list: copy,

@@ -354,15 +354,17 @@ fn run_moe_m1_hybrid(
         let list = model.runtime.compute()?;
         let ev_route = &model.ev_route;
         ev_route.reset()?;
-        model.ws.norm.copy_d2h(
-            &model.workspace_arena,
-            list,
-            &mut model.h_x_norm,
-            0,
-            (hidden as usize) * 2,
-            None,
-            &[],
-        )?;
+        if model.expert_banks[layer].host().is_some() {
+            model.ws.norm.copy_d2h(
+                &model.workspace_arena,
+                list,
+                &mut model.h_x_norm,
+                0,
+                (hidden as usize) * 2,
+                None,
+                &[],
+            )?;
+        }
         model.ws.routed_pack.copy_d2h(
             &model.workspace_arena,
             list,
@@ -451,7 +453,10 @@ fn run_moe_m1_hybrid(
         }
     }
 
-    let has_cold = !cold_eids.is_empty();
+    let cpu = model.expert_banks[layer]
+        .host()
+        .filter(|_| !cold_eids.is_empty());
+    let has_cold = cpu.is_some();
     model.step_tracker.record_moe_step(
         !is_prefill,
         is_verify,
@@ -460,11 +465,11 @@ fn run_moe_m1_hybrid(
         cold_eids.len() as u64,
         model.step_bytes.expert_bytes,
     );
-    if has_cold {
+    if let Some(host) = cpu {
         let t_cold = std::time::Instant::now();
         let spec = model.cold_moe_spec();
         let source = HostColdLayerSource::new(
-            &model.host_layers[layer],
+            host,
             model.expert_lens,
             &model.layer_experts_gu_gs[layer],
             &model.layer_experts_dn_gs[layer],
@@ -876,13 +881,16 @@ pub(crate) fn eval_and_upload_cold_moe_batch(
     record_metrics: bool,
     gpu_wrote_moe_out: bool,
     has_shared: bool,
-) -> Result<(), EngineError> {
+) -> Result<bool, EngineError> {
     let hidden = model.config.hidden_size as usize;
-    if !cold.is_empty() {
+    let cpu = model.expert_banks[layer]
+        .host()
+        .filter(|_| !cold.is_empty());
+    if let Some(host) = cpu {
         let t_cold = std::time::Instant::now();
         let spec = model.cold_moe_spec();
         let source = HostColdLayerSource::new(
-            &model.host_layers[layer],
+            host,
             model.expert_lens,
             &model.layer_experts_gu_gs[layer],
             &model.layer_experts_dn_gs[layer],
@@ -934,7 +942,7 @@ pub(crate) fn eval_and_upload_cold_moe_batch(
             &[],
         )?;
     }
-    Ok(())
+    Ok(cpu.is_some())
 }
 
 /// Injects batched (`M = 1..=8`) MoE + optional shared-expert + optional CPU cold residual into `ws.x_hc`.

@@ -19,7 +19,7 @@ use crate::flash_next::loader::experts::{
 };
 use crate::flash_next::loader::ple::load_dhc_pass;
 use crate::flash_next::model_types::{
-    DevSlice, DynamicHcDeviceWeights, GlobalScale, HostLayerColdExperts, LayerDeviceWeights,
+    DevSlice, DynamicHcDeviceWeights, GlobalScale, LayerDeviceWeights, RoutedExperts,
 };
 use crate::flash_next::prep::dhc::DEFAULT_HC_PARAMS;
 use crate::linear_dispatch::WeightQuant;
@@ -42,11 +42,13 @@ pub(crate) struct LayerUploadCtx<'a> {
     pub(crate) gdn: (DevSlice, usize, DevSlice, usize),
     pub(crate) persisted_hot_order: Option<&'a PersistedHotOrder>,
     pub(crate) cold_spill: Option<&'a Path>,
+    pub(crate) indirect: bool,
 }
 
 pub(crate) struct UploadedLayers {
     pub(crate) layers: Vec<LayerDeviceWeights>,
-    pub(crate) host_layers: Vec<HostLayerColdExperts>,
+    pub(crate) expert_banks: Vec<RoutedExperts>,
+    pub(crate) slots: Vec<i16>,
     pub(crate) gu_gs: Vec<Vec<f32>>,
     pub(crate) dn_gs: Vec<Vec<f32>>,
 }
@@ -77,7 +79,8 @@ pub(crate) fn load_all_layers_pass(
     };
 
     let default_hc: &[u8] = cast_slice(&DEFAULT_HC_PARAMS);
-    let (mut layers, mut host_layers, mut gu_gs, mut dn_gs) = (
+    let mut slots = Vec::with_capacity(nl * num_e);
+    let (mut layers, mut expert_banks, mut gu_gs, mut dn_gs) = (
         Vec::with_capacity(nl),
         Vec::with_capacity(nl),
         Vec::with_capacity(nl),
@@ -184,6 +187,8 @@ pub(crate) fn load_all_layers_pass(
             p.alloc_slice(lcap * u.lens.dn_sc)?,
         ];
         [dl.hot_gu_qw, dl.hot_gu_sc, dl.hot_dn_qw, dl.hot_dn_sc] = hs;
+        let indirect = u.indirect && lcap < num_e;
+        let addr_table = p.step_alloc(if indirect { 4 * num_e * 8 } else { 0 })?;
         let a_gu_gs = p.step_alloc(if lcap > 0 && u.nvfp4.0 { lcap * 8 } else { 0 })?;
         let a_dn_gs = p.step_alloc(if lcap > 0 && u.nvfp4.1 { lcap * 4 } else { 0 })?;
 
@@ -232,7 +237,25 @@ pub(crate) fn load_all_layers_pass(
             }
             gu_gs.push(gu_gs_v);
             dn_gs.push(dn_gs_v);
-            host_layers.push(cold);
+            for eid in 0..num_e {
+                slots.push(residency.slot_of(l as u32, eid as u32)?);
+            }
+            if indirect {
+                let row = &mut slots[l * num_e..];
+                let hot = dl.hot_slices();
+                let (cold, planes) =
+                    super::experts::map_cold_slots(u.ctx, &cold, row, hot, u.lens, lcap)?;
+                let table = p.upload_alloc(addr_table, cast_slice(&planes))?;
+                [dl.hot_gu_qw, dl.hot_gu_sc, dl.hot_dn_qw, dl.hot_dn_sc] =
+                    std::array::from_fn(|plane| table.offset_bytes(plane * num_e * 8));
+                expert_banks.push(RoutedExperts::Direct {
+                    hot,
+                    cold,
+                    hot_slots: lcap,
+                });
+            } else {
+                expert_banks.push(RoutedExperts::Hybrid(cold));
+            }
         }
         layers.push(dl);
     }
@@ -246,7 +269,8 @@ pub(crate) fn load_all_layers_pass(
     }
     Ok(UploadedLayers {
         layers,
-        host_layers,
+        expert_banks,
+        slots,
         gu_gs,
         dn_gs,
     })

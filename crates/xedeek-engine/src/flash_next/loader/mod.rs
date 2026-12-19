@@ -292,6 +292,16 @@ pub fn load_flash_next_model(
     }
     let cold_spill =
         (host_plan.cold_backing == ColdExpertBacking::TmpFileMmap).then_some(spill_dir.as_path());
+    // Embedded MTP and ordinary decode can visit different expert layouts for the same prefix.
+    let indirect = manifest.has_embedded_mtp
+        && gu_q == ExpertQuant::W3A16G64
+        && dn_q == ExpertQuant::W4A16G128
+        && cold_spill.is_none()
+        && !layer_hot_caps.contains(&0)
+        && layer_hot_caps.iter().any(|&c| c < cfg.num_experts);
+    if indirect {
+        catalog.require_indirect_moe()?;
+    }
     let u_ctx = LayerUploadCtx {
         manifest: &manifest,
         ctx: &ctx,
@@ -302,6 +312,7 @@ pub fn load_flash_next_model(
         gdn: (s_gc[0], gdn_conv_b, s_gr[0], gdn_rec_b),
         persisted_hot_order: persisted_hot_order.as_ref(),
         cold_spill,
+        indirect,
     };
     let (ple_hist0, extra_ple_hist) = (s_ph[0], s_ph.split_off(1));
     let avoc = cfg.active_lm_head_vocab as usize;
@@ -372,7 +383,7 @@ pub fn load_flash_next_model(
     let state_kv_vram_bytes =
         (state_arena.total_allocated_bytes() + kv_b + kv.d_kv_page_table.len() + ept_b + bs_b)
             as u64;
-    let pcie_miss_cap = if layer_hot_caps.iter().all(|&c| (c as usize) >= num_e) {
+    let pcie_miss_cap = if indirect || layer_hot_caps.iter().all(|&c| (c as usize) >= num_e) {
         0
     } else {
         opts.pcie_miss_cap
@@ -384,12 +395,7 @@ pub fn load_flash_next_model(
     let workspace_vram_bytes = workspace_arena.total_allocated_bytes() as u64;
 
     let mut d_slot_table = DeviceBuffer::alloc_aligned(&ctx, (nl * num_e * 2).max(64))?;
-    let mut h_slot_table = vec![-1i16; nl * num_e];
-    for (l, row) in h_slot_table.chunks_exact_mut(num_e).enumerate() {
-        for (e, dst) in row.iter_mut().enumerate() {
-            *dst = residency.slot_of(l as u32, e as u32)?;
-        }
-    }
+    let h_slot_table = uploaded.slots;
     let st_b: &[u8] = bytemuck::cast_slice(&h_slot_table);
     let mut st_stage = PinnedHostBuffer::alloc_aligned(&ctx, st_b.len().max(64))?;
     st_stage.write_bytes(st_b)?;
@@ -464,7 +470,7 @@ pub fn load_flash_next_model(
         mean_hc_weights,
         final_dhc,
         layers: uploaded.layers.into(),
-        host_layers: uploaded.host_layers,
+        expert_banks: uploaded.expert_banks,
         residency,
         d_slot_table,
         h_slot_table,

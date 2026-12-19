@@ -424,10 +424,19 @@ pub fn compute_model_fingerprint(
     );
     let moe_pruning = format_moe_pruning_fingerprint(model.moe_top_p, model.moe_min_k);
     let draft = draft_layout_suffix(aux_layers);
+    let arith = if model
+        .expert_banks
+        .iter()
+        .any(|layer| layer.host().is_none())
+    {
+        4
+    } else {
+        3
+    };
     // CPU and GPU reductions affect both recurrent state and the next token.
     // Bump this tag only for incompatible arithmetic changes.
     format!(
-        "xedeek-hf-fp32|dir={dir_fp}|gu={:?}|dn={:?}|kv={:?}|ple={ple_tag}|prec={prec_hash:016x}{moe_pruning}|ctx={}|vcap={}|l={}|h={}|layers=0..{}{draft}|arith=3",
+        "xedeek-hf-fp32|dir={dir_fp}|gu={:?}|dn={:?}|kv={:?}|ple={ple_tag}|prec={prec_hash:016x}{moe_pruning}|ctx={}|vcap={}|l={}|h={}|layers=0..{}{draft}|arith={arith}",
         model.gu_quant,
         model.dn_quant,
         model.kv_quant,
