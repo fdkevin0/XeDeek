@@ -197,6 +197,55 @@ fn make_batch_groups<'a>(
         .collect()
 }
 
+fn assert_decode_rows(isa: CpuMoeIsa, gu: MoeWeightFormat, dn: MoeWeightFormat, seed: u64) {
+    const H: usize = 256;
+    const I: usize = 128;
+    let mut rng = Rng(seed);
+    let experts = std::array::from_fn::<_, 3, _>(|_| make_expert(&mut rng, gu, dn, H, I));
+    let views = experts.each_ref().map(OwnedExpert::view);
+    let x = rng.f16_vec(4 * H);
+    let wts = [0.13, 0.15, 0.17, 0.12, 0.0, 0.0, 0.0, 0.0];
+    let eng = CpuMoeEngine::with_isa(2, isa);
+    let expected = std::array::from_fn::<_, 4, _>(|row| {
+        let mut y = [0u16; H];
+        eng.eval_cold_experts_f16(
+            gu,
+            dn,
+            &x[row * H..][..H],
+            &views,
+            &[wts[row]; 3],
+            H,
+            I,
+            &mut y,
+        )
+        .unwrap();
+        y
+    });
+    let verify = |m: usize| {
+        let groups = make_batch_groups(&views, &[m; 3], [0, 1, 2, 3, 0, 0, 0, 0], wts);
+        let mut y = vec![0u16; m * H];
+        eng.eval_cold_experts_batch_f16(gu, dn, &x[..m * H], m, &groups, H, I, &mut y)
+            .unwrap();
+        assert!(
+            y == expected[..m].as_flattened(),
+            "{isa:?} {gu:?}/{dn:?} M={m}"
+        );
+    };
+    verify(2);
+    verify(3);
+    verify(4);
+}
+
+#[test]
+fn verify_rows_match_decode_when_drafts_share_experts() {
+    use MoeWeightFormat::{W3A16G64 as W3, W4A16G128 as W4};
+    let _gate = BENCH_GATE.read().unwrap();
+    assert_decode_rows(CpuMoeIsa::Avx512, W4, W4, 32);
+    assert_decode_rows(CpuMoeIsa::Avx512, W3, W3, 38);
+    assert_decode_rows(CpuMoeIsa::Avx512, W3, W4, 32);
+    assert_decode_rows(CpuMoeIsa::Avx2, W3, W4, 61);
+}
+
 fn cosine_sim_f64(a: &[f32], b: &[f64]) -> f64 {
     let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
     for (&x, &y) in a.iter().zip(b.iter()) {

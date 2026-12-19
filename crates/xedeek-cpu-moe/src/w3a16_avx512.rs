@@ -159,8 +159,8 @@ unsafe fn w3_prefetch_tiles(qw_tiles: &[*const u32], next_off: usize) {
     }
 }
 
-/// Evaluates `N_TILES` tiles across `CNT` tokens (`CNT == 1` uses dual accumulators `acc`/`acc1`
-/// for full FMA/add throughput; `CNT > 1` dead-code-eliminates `acc1` at compile time).
+/// Keep the same pairwise sums per token for single and shared experts.
+/// Changing this reduction tree can flip FP16 rounding after the projection.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
 #[inline]
@@ -186,7 +186,7 @@ unsafe fn gemv_w3a16_g64_ntiles_avx512<const N_TILES: usize, const CNT: usize>(
         let mut acc: [[__m512; CNT]; N_TILES] = std::array::from_fn(|_| {
             std::array::from_fn(|t| _mm512_set1_ps(*x_bias_ptrs[t].add(kg)))
         });
-        let mut acc1 = [_mm512_setzero_ps(); N_TILES];
+        let mut acc1 = [[_mm512_setzero_ps(); CNT]; N_TILES];
         let (mut lo, mut hi) = (
             [_mm512_setzero_si512(); N_TILES],
             [_mm512_setzero_si512(); N_TILES],
@@ -196,38 +196,28 @@ unsafe fn gemv_w3a16_g64_ntiles_avx512<const N_TILES: usize, const CNT: usize>(
                 lo[tl] = _mm512_loadu_si512(qw_tiles[tl].add(grp_off + p * 16).cast::<__m512i>());
             }
             let k_off = k_grp_off + p * 16;
-            for n in 0..8 {
-                if CNT == 1 {
-                    let lut = w3_lo_lut_avx512(
+            for n in (0..8).step_by(2) {
+                for t in 0..CNT {
+                    let even = w3_lo_lut_avx512(
                         &c,
-                        *x_ptrs[0].add(k_off + 2 * n),
-                        *x_ptrs[0].add(k_off + 2 * n + 1),
+                        *x_ptrs[t].add(k_off + 2 * n),
+                        *x_ptrs[t].add(k_off + 2 * n + 1),
+                    );
+                    let odd = w3_lo_lut_avx512(
+                        &c,
+                        *x_ptrs[t].add(k_off + 2 * n + 2),
+                        *x_ptrs[t].add(k_off + 2 * n + 3),
                     );
                     for tl in 0..N_TILES {
-                        let v = _mm512_permutexvar_ps(lo[tl], lut);
-                        if (n & 1) == 0 {
-                            acc[tl][0] = _mm512_add_ps(acc[tl][0], v);
-                        } else {
-                            acc1[tl] = _mm512_add_ps(acc1[tl], v);
-                        }
-                    }
-                } else {
-                    for t in 0..CNT {
-                        let lut = w3_lo_lut_avx512(
-                            &c,
-                            *x_ptrs[t].add(k_off + 2 * n),
-                            *x_ptrs[t].add(k_off + 2 * n + 1),
+                        acc[tl][t] = _mm512_add_ps(acc[tl][t], _mm512_permutexvar_ps(lo[tl], even));
+                        acc1[tl][t] = _mm512_add_ps(
+                            acc1[tl][t],
+                            _mm512_permutexvar_ps(_mm512_srli_epi32(lo[tl], 4), odd),
                         );
-                        for tl in 0..N_TILES {
-                            acc[tl][t] =
-                                _mm512_add_ps(acc[tl][t], _mm512_permutexvar_ps(lo[tl], lut));
-                        }
                     }
                 }
-                if n < 7 {
-                    for v in &mut lo {
-                        *v = _mm512_srli_epi32(*v, 4);
-                    }
+                for v in &mut lo {
+                    *v = _mm512_srli_epi32(*v, 8);
                 }
             }
         }
@@ -237,30 +227,20 @@ unsafe fn gemv_w3a16_g64_ntiles_avx512<const N_TILES: usize, const CNT: usize>(
                     _mm512_loadu_si512(qw_tiles[tl].add(grp_off + 64 + q * 16).cast::<__m512i>());
             }
             let k_off = k_grp_off + q * 32;
-            for n in 0..8 {
-                if CNT == 1 {
-                    let lut_hi = w3_hi_lut_avx512(&c, x_ptrs[0].add(k_off + 4 * n));
+            for n in (0..8).step_by(2) {
+                for t in 0..CNT {
+                    let even = w3_hi_lut_avx512(&c, x_ptrs[t].add(k_off + 4 * n));
+                    let odd = w3_hi_lut_avx512(&c, x_ptrs[t].add(k_off + 4 * n + 4));
                     for tl in 0..N_TILES {
-                        let v = _mm512_permutexvar_ps(hi[tl], lut_hi);
-                        if (n & 1) == 0 {
-                            acc[tl][0] = _mm512_add_ps(acc[tl][0], v);
-                        } else {
-                            acc1[tl] = _mm512_add_ps(acc1[tl], v);
-                        }
-                    }
-                } else {
-                    for t in 0..CNT {
-                        let lut_hi = w3_hi_lut_avx512(&c, x_ptrs[t].add(k_off + 4 * n));
-                        for tl in 0..N_TILES {
-                            acc[tl][t] =
-                                _mm512_add_ps(acc[tl][t], _mm512_permutexvar_ps(hi[tl], lut_hi));
-                        }
+                        acc[tl][t] = _mm512_add_ps(acc[tl][t], _mm512_permutexvar_ps(hi[tl], even));
+                        acc1[tl][t] = _mm512_add_ps(
+                            acc1[tl][t],
+                            _mm512_permutexvar_ps(_mm512_srli_epi32(hi[tl], 4), odd),
+                        );
                     }
                 }
-                if n < 7 {
-                    for v in &mut hi {
-                        *v = _mm512_srli_epi32(*v, 4);
-                    }
+                for v in &mut hi {
+                    *v = _mm512_srli_epi32(*v, 8);
                 }
             }
         }
@@ -268,22 +248,16 @@ unsafe fn gemv_w3a16_g64_ntiles_avx512<const N_TILES: usize, const CNT: usize>(
             let sc_f = _mm512_cvtph_ps(_mm256_loadu_si256(
                 sc_tiles[tl].add(kg * 16).cast::<__m256i>(),
             ));
-            if CNT == 1 {
-                totals[tl][0] =
-                    _mm512_fmadd_ps(_mm512_add_ps(acc[tl][0], acc1[tl]), sc_f, totals[tl][0]);
-            } else {
-                for t in 0..CNT {
-                    totals[tl][t] = _mm512_fmadd_ps(acc[tl][t], sc_f, totals[tl][t]);
-                }
+            for t in 0..CNT {
+                totals[tl][t] =
+                    _mm512_fmadd_ps(_mm512_add_ps(acc[tl][t], acc1[tl][t]), sc_f, totals[tl][t]);
             }
         }
     }
     totals
 }
 
-/// Evaluates one `kg` group (`64` K-elements) for one 8-row half across `CNT` (`1..=4`) tokens
-/// with `0` inner-loop YMM spills on 16-register AVX2 (`CNT <= 3` dual accumulators; `CNT == 4`
-/// uses 4 single accumulators = `11` live YMMs <= 16).
+/// Each token uses separate even/odd sums, including full four-token chunks.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,f16c,fma")]
 #[inline(never)]
@@ -312,40 +286,35 @@ unsafe fn accum_w3a16_g64_half_kg_avx2<const CNT: usize>(
                 _mm256_srli_epi32(hi_raw, 14)
             };
             let k_sub = p * 16;
-            for n in 0..16 {
-                let w_f = _mm256_cvtepi32_ps(_mm256_or_si256(
+            for n in (0..16).step_by(2) {
+                let even = _mm256_cvtepi32_ps(_mm256_or_si256(
                     _mm256_and_si256(lo, mask_3),
                     _mm256_and_si256(hi, mask_4),
                 ));
-                if CNT <= 3 && (n & 1) == 1 {
-                    for t in 0..CNT {
-                        acc1[t] = _mm256_fmadd_ps(
-                            w_f,
-                            _mm256_set1_ps(*x_grp_ptrs[t].add(k_sub + n)),
-                            acc1[t],
-                        );
-                    }
-                } else {
-                    for t in 0..CNT {
-                        acc0[t] = _mm256_fmadd_ps(
-                            w_f,
-                            _mm256_set1_ps(*x_grp_ptrs[t].add(k_sub + n)),
-                            acc0[t],
-                        );
-                    }
+                for t in 0..CNT {
+                    acc0[t] = _mm256_fmadd_ps(
+                        even,
+                        _mm256_set1_ps(*x_grp_ptrs[t].add(k_sub + n)),
+                        acc0[t],
+                    );
                 }
-                if n < 15 {
-                    lo = _mm256_srli_epi32(lo, 2);
-                    hi = _mm256_srli_epi32(hi, 1);
+                let odd = _mm256_cvtepi32_ps(_mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi32(lo, 2), mask_3),
+                    _mm256_and_si256(_mm256_srli_epi32(hi, 1), mask_4),
+                ));
+                for t in 0..CNT {
+                    acc1[t] = _mm256_fmadd_ps(
+                        odd,
+                        _mm256_set1_ps(*x_grp_ptrs[t].add(k_sub + n + 1)),
+                        acc1[t],
+                    );
                 }
+                lo = _mm256_srli_epi32(lo, 4);
+                hi = _mm256_srli_epi32(hi, 2);
             }
         }
     }
-    if CNT <= 3 {
-        std::array::from_fn(|t| _mm256_add_ps(acc0[t], acc1[t]))
-    } else {
-        acc0
-    }
+    std::array::from_fn(|t| _mm256_add_ps(acc0[t], acc1[t]))
 }
 
 #[cfg(test)]

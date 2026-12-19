@@ -101,8 +101,8 @@ impl QuantKernel for W4A16Kernel {
     }
 }
 
-/// Evaluates one 16-row tile across `CNT` tokens (`CNT == 1` uses dual accumulators `acc`/`acc1`;
-/// `CNT > 1` dead-code-eliminates `acc1` at compile time).
+/// Split even and odd nibbles for every token so sharing an expert with a
+/// speculative suffix preserves the single-token FMA order.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
 #[inline]
@@ -123,7 +123,7 @@ unsafe fn gemv_w4a16_g128_tile_avx512<const CNT: usize>(
     for kg in 0..num_kg {
         let qw_grp = qw_tile.add(kg * U32_PER_GRP);
         let mut acc: [_; CNT] = std::array::from_fn(|j| _mm512_set1_ps(*x_bias_ptrs[j].add(kg)));
-        let mut acc1 = _mm512_setzero_ps();
+        let mut acc1 = [_mm512_setzero_ps(); CNT];
         if kg + 1 < num_kg {
             _mm_prefetch::<_MM_HINT_T0>(qw_grp.add(256).cast::<i8>());
             _mm_prefetch::<_MM_HINT_T0>(qw_grp.add(272).cast::<i8>());
@@ -136,37 +136,21 @@ unsafe fn gemv_w4a16_g128_tile_avx512<const CNT: usize>(
             let k_off = kg * GRP + sub * 8;
             for nib in 0..7 {
                 let f = _mm512_cvtepi32_ps(_mm512_and_si512(p, mask_0f));
-                if CNT == 1 {
-                    let xv = _mm512_set1_ps(*x_ptrs[0].add(k_off + nib));
-                    if (nib & 1) == 0 {
-                        acc[0] = _mm512_fmadd_ps(f, xv, acc[0]);
-                    } else {
-                        acc1 = _mm512_fmadd_ps(f, xv, acc1);
-                    }
-                } else {
-                    for j in 0..CNT {
-                        acc[j] =
-                            _mm512_fmadd_ps(f, _mm512_set1_ps(*x_ptrs[j].add(k_off + nib)), acc[j]);
-                    }
+                let sums = if nib & 1 == 0 { &mut acc } else { &mut acc1 };
+                for j in 0..CNT {
+                    sums[j] =
+                        _mm512_fmadd_ps(f, _mm512_set1_ps(*x_ptrs[j].add(k_off + nib)), sums[j]);
                 }
                 p = _mm512_srli_epi32(p, 4);
             }
             let f7 = _mm512_cvtepi32_ps(p);
-            if CNT == 1 {
-                acc1 = _mm512_fmadd_ps(f7, _mm512_set1_ps(*x_ptrs[0].add(k_off + 7)), acc1);
-            } else {
-                for j in 0..CNT {
-                    acc[j] = _mm512_fmadd_ps(f7, _mm512_set1_ps(*x_ptrs[j].add(k_off + 7)), acc[j]);
-                }
+            for j in 0..CNT {
+                acc1[j] = _mm512_fmadd_ps(f7, _mm512_set1_ps(*x_ptrs[j].add(k_off + 7)), acc1[j]);
             }
         }
         let sc_f = _mm512_cvtph_ps(_mm256_loadu_si256(sc_tile.add(kg * 16).cast::<__m256i>()));
-        if CNT == 1 {
-            totals[0] = _mm512_fmadd_ps(_mm512_add_ps(acc[0], acc1), sc_f, totals[0]);
-        } else {
-            for j in 0..CNT {
-                totals[j] = _mm512_fmadd_ps(acc[j], sc_f, totals[j]);
-            }
+        for j in 0..CNT {
+            totals[j] = _mm512_fmadd_ps(_mm512_add_ps(acc[j], acc1[j]), sc_f, totals[j]);
         }
     }
     totals

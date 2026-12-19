@@ -104,9 +104,12 @@ macro_rules! dispatch_batch {
 macro_rules! dispatch_isa_chunks {
     ($isa:expr, $len:expr, $avx512:ident, $avx2:ident, $k:ty, |$off:ident, $end:ident| ($($arg:expr),+ $(,)?)) => {
         if $isa != CpuMoeIsa::Scalar {
+            // Larger AVX-512 groups spill the dual sums for gate/up. AVX2 already
+            // splits each tile into subgroups of at most four tokens internally.
+            let width = if $isa == CpuMoeIsa::Avx512 { 4 } else { 8 };
             let mut $off = 0usize;
             while $off < $len {
-                let take = ($len - $off).min(8);
+                let take = ($len - $off).min(width);
                 let $end = $off + take;
                 // SAFETY: `isa.clamp_to_supported()` verified the target SIMD ISA, `take` is in `1..=8`,
                 // and all slice lengths and token offsets were asserted above.
