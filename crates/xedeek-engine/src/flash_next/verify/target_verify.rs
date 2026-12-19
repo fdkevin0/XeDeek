@@ -23,20 +23,25 @@ use crate::flash_next::sparse_qsa::{
 };
 use crate::EngineError;
 
-fn prefill_prompt_chunked<F>(
+/// Prefills `prompt_ids` in `M <= 8` chunks while capturing 5-layer aux hidden states into `dflash2`.
+/// For prompts `> 128` tokens, fast-prefills the prefix via `prefill_tokens` and captures aux over the final 64 tokens.
+pub fn prefill_prompt_with_aux(
     model: &mut LoadedModel,
     vws: &mut VerifyWorkspace,
+    dflash2: &mut DFlash2Runner,
     prompt_ids: &[i32],
     pos_start: usize,
-    capture_aux: bool,
-    mut on_chunk: F,
-) -> Result<i32, EngineError>
-where
-    F: FnMut(&mut LoadedModel, &VerifyWorkspace, usize, usize) -> Result<(), EngineError>,
-{
+) -> Result<i32, EngineError> {
+    if prompt_ids.is_empty() {
+        return Err(EngineError::Runtime(
+            "prefill_prompt_with_aux requires non-empty prompt".into(),
+        ));
+    }
+    let aux_ids = dflash2.aux_layer_ids();
+    vws.ensure_allocated(model, &aux_ids)?;
     let (mut off, mut first_tok) = (0usize, 0i32);
-    if prompt_ids.len() > 128 {
-        let prefix_len = prompt_ids.len() - 64;
+    let prefix_len = prompt_ids.len() - crate::spec_driver::prefill_tail_len(prompt_ids.len());
+    if prefix_len > 0 {
         crate::flash_next::prefill::prefill_tokens(
             model,
             &prompt_ids[..prefix_len],
@@ -59,13 +64,21 @@ where
             &prompt_ids[off..off + take],
             pos_start + off,
             is_last,
-            capture_aux,
+            true,
             false,
             is_last.then_some(&mut topk_vals[..take * GPU_VERIFY_TOPK]),
             is_last.then_some(&mut topk_ids[..take * GPU_VERIFY_TOPK]),
             None,
         )?;
-        on_chunk(model, vws, off, take)?;
+        let list = model.runtime.compute()?;
+        dflash2.append_context_aux(
+            &model.catalog,
+            list,
+            vws.d_aux_hidden_addr(),
+            take,
+            pos_start + off,
+        )?;
+        list.synchronize()?;
         if is_last {
             first_tok = topk_ids[(take - 1) * GPU_VERIFY_TOPK];
         }
@@ -75,74 +88,35 @@ where
     Ok(first_tok)
 }
 
-/// Prefills `prompt_ids` in `M <= 8` chunks while capturing 5-layer aux hidden states into `dflash2`.
-/// For prompts `> 128` tokens, fast-prefills the prefix via `prefill_tokens` and captures aux over the final 64 tokens.
-pub fn prefill_prompt_with_aux(
-    model: &mut LoadedModel,
-    vws: &mut VerifyWorkspace,
-    dflash2: &mut DFlash2Runner,
-    prompt_ids: &[i32],
-    pos_start: usize,
-) -> Result<i32, EngineError> {
-    if prompt_ids.is_empty() {
-        return Err(EngineError::Runtime(
-            "prefill_prompt_with_aux requires non-empty prompt".into(),
-        ));
-    }
-    let aux_ids = dflash2.aux_layer_ids();
-    vws.ensure_allocated(model, &aux_ids)?;
-    prefill_prompt_chunked(
-        model,
-        vws,
-        prompt_ids,
-        pos_start,
-        true,
-        |model, vws, off, take| {
-            let aux_addr = vws.d_aux_hidden_addr();
-            let list = model.runtime.compute()?;
-            dflash2.append_context_aux(&model.catalog, list, aux_addr, take, pos_start + off)?;
-            list.synchronize()?;
-            Ok(())
-        },
-    )
-}
-
 /// Prefills `prompt_ids` while feeding shifted `(tok[i+1], target_hc_hidden[i])` pairs into
 /// [`Qwen4MtpRunner`]'s 1-layer QSA KV cache and saving `target_hc_hidden[last]` for the first draft.
-pub fn prefill_prompt_with_mtp(
+pub(crate) fn prefill_prompt_with_mtp(
     model: &mut LoadedModel,
-    vws: &mut VerifyWorkspace,
     mtp: &mut Qwen4MtpRunner,
     prompt_ids: &[i32],
     pos_start: usize,
-) -> Result<i32, EngineError> {
-    if prompt_ids.is_empty() {
-        return Err(EngineError::Runtime(
-            "prefill_prompt_with_mtp requires non-empty prompt".into(),
-        ));
-    }
-    vws.ensure_allocated(model, &[])?;
-    if prompt_ids.len() > 128 {
-        mtp.reset_context(pos_start + prompt_ids.len() - 64);
-    } else if pos_start == 0 || mtp.remaining_ctx() < prompt_ids.len() {
-        mtp.reset_context(pos_start);
-    }
-    prefill_prompt_chunked(
+    want_logits: bool,
+) -> Result<(i32, Option<Vec<f32>>), EngineError> {
+    let end = pos_start + prompt_ids.len();
+    let start = end - crate::spec_driver::prefill_tail_len(prompt_ids.len());
+    mtp.reset_context(start);
+    // The draft context is bounded, but the target must keep its ordinary chunking and arithmetic.
+    crate::flash_next::prefill::prefill_with_hc(
         model,
-        vws,
         prompt_ids,
         pos_start,
-        false,
-        |model, _, off, take| {
-            if mtp.has_pending_hc() {
-                mtp.feed_pending_hc(model, prompt_ids[off])?;
+        true,
+        want_logits,
+        |model, pos, tokens| {
+            let skip = start.saturating_sub(pos);
+            if skip >= tokens.len() {
+                return Ok(());
             }
-            if take > 1 {
-                let hc_addr = model.ws.x_hc.addr;
-                mtp.prefill_context(model, &prompt_ids[off + 1..off + take], hc_addr)?;
-            }
-            mtp.save_last_target_hc(model, take - 1)?;
-            model.runtime.compute()?.synchronize()?;
+            mtp.feed_pending_hc(model, tokens[skip])?;
+            let row_bytes = 8 * model.config.hidden_size as usize;
+            let hc = model.ws.x_hc.offset_bytes(skip * row_bytes);
+            mtp.prefill_context(model, &tokens[skip + 1..], hc.addr)?;
+            mtp.save_last_target_hc(model, tokens.len() - 1)?;
             Ok(())
         },
     )

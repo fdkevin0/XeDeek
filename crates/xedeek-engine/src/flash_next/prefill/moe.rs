@@ -477,6 +477,7 @@ pub(super) fn run_lbl_window(
     pos_start: usize,
     compute_logits: bool,
     want_logits: bool,
+    on_hc: &mut impl FnMut(&mut LoadedModel, usize, &[i32]) -> Result<(), EngineError>,
 ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
     ensure_kv_backing_for_range(model, pos_start, toks.len())?;
     let cap = model.prefill_chunk_m.clamp(1, PREFILL_CHUNK_M);
@@ -581,7 +582,9 @@ pub(super) fn run_lbl_window(
                 let (has_moe, yc_add) =
                     stage_cpu_moe_residual(model, yc, xoff, xlen, has_cpu, gw, false)?;
                 inject_moe_residual(model, l, cm, has_moe, yc_add)?;
-                if !is_last {
+                if is_last {
+                    on_hc(model, pos_start + co, &toks[co..co + cm])?;
+                } else {
                     if c == 0 && l + 1 == ple_l {
                         model.tok_hist = win_hist;
                     }

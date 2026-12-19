@@ -33,20 +33,6 @@ use crate::spec_driver::{
 };
 use crate::EngineError;
 
-pub(crate) fn sample_tail_from_vws(
-    vws: &VerifyWorkspace,
-    tail_len: usize,
-    sampler: &mut TokenSampler,
-    recent_tokens: &mut Vec<i32>,
-) -> Result<i32, EngineError> {
-    let mut vals = [0.0f32; GPU_VERIFY_TOPK];
-    let mut ids = [0i32; GPU_VERIFY_TOPK];
-    vws.read_tail_topk64(tail_len, &mut vals, &mut ids)?;
-    let tok = sampler.sample_from_topk(&vals, &ids, recent_tokens);
-    recent_tokens.push(tok);
-    Ok(tok)
-}
-
 /// Concrete speculative draft backend owned by [`SpeculativeDecoder`].
 pub(crate) enum SpeculativeBackend {
     /// Block-diffusion DFlash2 drafter (`k=1..7`).
@@ -181,6 +167,45 @@ impl SpeculativeDecoder {
         }
     }
 
+    /// Return both the emitted token and the target argmax retained for prefix checkpoints.
+    pub(crate) fn prefill_prompt(
+        &mut self,
+        model: &mut LoadedModel,
+        prompt: &[i32],
+        pos: usize,
+        mut sampler: Option<&mut TokenSampler>,
+        recent: &mut Vec<i32>,
+    ) -> Result<(i32, i32), EngineError> {
+        let (token, argmax) = match &mut self.backend {
+            SpeculativeBackend::DFlash2(d) => {
+                let argmax = prefill_prompt_with_aux(model, &mut self.vws, d, prompt, pos)?;
+                let token = if let Some(s) = sampler.as_deref_mut() {
+                    let mut vals = [0.0f32; GPU_VERIFY_TOPK];
+                    let mut ids = [0i32; GPU_VERIFY_TOPK];
+                    self.vws.read_tail_topk64(
+                        prefill_tail_len(prompt.len()),
+                        &mut vals,
+                        &mut ids,
+                    )?;
+                    s.sample_from_topk(&vals, &ids, recent)
+                } else {
+                    argmax
+                };
+                (token, argmax)
+            }
+            SpeculativeBackend::Qwen4Mtp(mtp, _) => {
+                let (argmax, logits) =
+                    prefill_prompt_with_mtp(model, mtp, prompt, pos, sampler.is_some())?;
+                let token = sample_or_argmax(sampler.as_deref_mut(), argmax, logits, recent);
+                (token, argmax)
+            }
+        };
+        if sampler.is_some() {
+            recent.push(token);
+        }
+        Ok((token, argmax))
+    }
+
     /// Generates up to `max_new_tokens` tokens using lossless speculative decoding.
     pub fn generate<'a>(
         &mut self,
@@ -229,23 +254,8 @@ impl SpeculativeDecoder {
             return Ok((vec![tok], stats));
         }
 
-        let mut cur = match &mut self.backend {
-            SpeculativeBackend::DFlash2(d) => {
-                prefill_prompt_with_aux(model, &mut self.vws, d, prompt_ids, 0)?
-            }
-            SpeculativeBackend::Qwen4Mtp(m, _) => {
-                prefill_prompt_with_mtp(model, &mut self.vws, m, prompt_ids, 0)?
-            }
-        };
+        let (cur, _) = self.prefill_prompt(model, prompt_ids, 0, smp.as_mut(), &mut recent)?;
         stats.prefill_ms = ms_since(tp0);
-        if let Some(s) = smp.as_mut() {
-            cur = sample_tail_from_vws(
-                &self.vws,
-                prefill_tail_len(prompt_ids.len()),
-                s,
-                &mut recent,
-            )?;
-        }
 
         let mut gen = Vec::with_capacity(max_new_tokens);
         SpecIndexes::new(&mut self.lookup, &mut self.chain_lookup, &self.cfg)
