@@ -179,32 +179,19 @@ inline sycl::event launch_w4a16_dpas_verify_slm(sycl::queue& q, const sycl::half
           for (int kg = kg_begin; kg < kg_end; ++kg) {
             const uint32_t* w_ptr = qweight + tile_w_base + static_cast<size_t>(kg) * 256u;
 
-            if constexpr (M_TILE == 2) {
-              esimd::simd<float, kTileN> r0, r1;
-              w4a16_m2_kgroup_dot(x, static_cast<size_t>(k), static_cast<size_t>(kg) * kGroup,
-                                  w_ptr, scales + tile_s_base + static_cast<size_t>(kg) * kTileN,
-                                  kWeightProps, r0, r1);
-              accum_m2_row16_split(acc0, acc1, r0, r1);
-            } else if constexpr (M_TILE == 3 || M_TILE == 4) {
-              esimd::simd<float, kTileN> g_acc[M_TILE];
-#pragma unroll
-              for (int r = 0; r < M_TILE; ++r) g_acc[r] = 0.0f;
-              // Capture `x` before `k` to preserve the L0 ABI arg order across all M_TILE branches.
+            if constexpr (M_TILE <= 4) {
+              // Keep the L0 argument order x, k, scales.
               const sycl::half* x_base = x;
               const size_t k_sz = static_cast<size_t>(k);
-              for (int chunk = 0; chunk < 4; ++chunk) {
-                const size_t k_off = static_cast<size_t>(kg) * kGroup + chunk * 32;
-                esimd::simd<float, 32> x_f[M_TILE];
+              esimd::simd<float, kTileN> rows[M_TILE];
+              w4a16_mtile_kgroup_dot<M_TILE>(
+                  x_base, k_sz, static_cast<size_t>(kg) * kGroup, w_ptr,
+                  scales + tile_s_base + static_cast<size_t>(kg) * kTileN, kWeightProps, rows);
 #pragma unroll
-                for (int r = 0; r < M_TILE; ++r) {
-                  x_f[r] = esimd::block_load<sycl::half, 32>(
-                      x_base + static_cast<size_t>(r) * k_sz + k_off, kActProps);
-                }
-                w4a16_accum_w64_mrows<M_TILE>(w_ptr + chunk * 64, kWeightProps, x_f, g_acc);
+              for (int r = 0; r < M_TILE; ++r) {
+                acc0.template select<8, 1>(r * 8) += rows[r].template select<8, 1>(0);
+                acc1.template select<8, 1>(r * 8) += rows[r].template select<8, 1>(8);
               }
-              accum_mrows_scaled_split<M_TILE>(
-                  acc0, acc1, g_acc, scales + tile_s_base + static_cast<size_t>(kg) * kTileN,
-                  kWeightProps);
             } else {
               esimd::simd<float, M_TILE * 8> grp0 = 0.0f;
               esimd::simd<float, M_TILE * 8> grp1 = 0.0f;

@@ -447,51 +447,29 @@ XEDEEK_ESIMD_INLINE void w4a16_accum_w64_ntok_half(esimd::simd<uint32_t, 64>& w6
   }
 }
 
-template <int M_TILE>
-XEDEEK_ESIMD_INLINE void w4a16_accum_w64_mrows_f32(esimd::simd<uint32_t, 64>& w64,
-                                                   const esimd::simd<float, 32> (&x_f)[M_TILE],
-                                                   esimd::simd<float, 16> (&acc)[M_TILE]) {
-  w4a16_for_each_nibble_pair(w64, [&](int sub, int i0, int i1, const esimd::simd<float, 16>& f0,
-                                      const esimd::simd<float, 16>& f1) XEDEEK_ESIMD_LAMBDA {
+// Keep the same even/odd reduction as single-row GEMV while sharing each weight load.
+template <int M_TILE, typename SProps>
+XEDEEK_ESIMD_INLINE void w4a16_mtile_kgroup_dot(const sycl::half* x, size_t k_stride, size_t kg_off,
+                                                const uint32_t* w_ptr, const sycl::half* s_ptr,
+                                                SProps s_props,
+                                                esimd::simd<float, 16> (&out)[M_TILE]) {
+  esimd::simd<float, 16> even[M_TILE], odd[M_TILE];
 #pragma unroll
-    for (int r = 0; r < M_TILE; ++r) {
-      acc[r] += f0 * static_cast<float>(x_f[r][sub * 8 + i0]) +
-                f1 * static_cast<float>(x_f[r][sub * 8 + i1]);
-    }
-  });
-}
-
-XEDEEK_ESIMD_INLINE void w4a16_accum_w64_2tok_split(
-    esimd::simd<uint32_t, 64>& w64, const esimd::simd<float, 32>& x0_f,
-    const esimd::simd<float, 32>& x1_f, esimd::simd<float, 16>& g0_t0,
-    esimd::simd<float, 16>& g1_t0, esimd::simd<float, 16>& g0_t1, esimd::simd<float, 16>& g1_t1) {
-  w4a16_for_each_nibble_pair(w64, [&](int sub, int i0, int i1, const esimd::simd<float, 16>& f0,
-                                      const esimd::simd<float, 16>& f1) XEDEEK_ESIMD_LAMBDA {
-    g0_t0 += f0 * static_cast<float>(x0_f[sub * 8 + i0]);
-    g1_t0 += f1 * static_cast<float>(x0_f[sub * 8 + i1]);
-    g0_t1 += f0 * static_cast<float>(x1_f[sub * 8 + i0]);
-    g1_t1 += f1 * static_cast<float>(x1_f[sub * 8 + i1]);
-  });
-}
-
-template <typename SProps>
-XEDEEK_ESIMD_INLINE void w4a16_m2_kgroup_dot(const sycl::half* x, size_t k_stride, size_t kg_off,
-                                             const uint32_t* w_ptr, const sycl::half* s_ptr,
-                                             SProps s_props, esimd::simd<float, 16>& r0,
-                                             esimd::simd<float, 16>& r1) {
-  esimd::simd<float, 16> g0_t0 = 0.0f, g1_t0 = 0.0f, g0_t1 = 0.0f, g1_t1 = 0.0f;
+  for (int r = 0; r < M_TILE; ++r) even[r] = odd[r] = 0.0f;
   for (int chunk = 0; chunk < 4; ++chunk) {
     esimd::simd<uint32_t, 64> w64 =
         esimd::block_load<uint32_t, 64>(w_ptr + chunk * 64, kWeightProps);
     const size_t k_off = kg_off + chunk * 32;
-    const esimd::simd<float, 32> x0_f = esimd::block_load<sycl::half, 32>(x + k_off, kActProps);
-    const esimd::simd<float, 32> x1_f =
-        esimd::block_load<sycl::half, 32>(x + k_stride + k_off, kActProps);
-    w4a16_accum_w64_2tok_split(w64, x0_f, x1_f, g0_t0, g1_t0, g0_t1, g1_t1);
+#pragma unroll
+    for (int r = 0; r < M_TILE; ++r) {
+      esimd::simd<float, 32> xf = esimd::block_load<sycl::half, 32>(
+          x + static_cast<size_t>(r) * k_stride + k_off, kActProps);
+      w4a16_accum_w64_1tok(w64, xf, even[r], odd[r]);
+    }
   }
   const esimd::simd<float, 16> sf = esimd::block_load<sycl::half, 16>(s_ptr, s_props);
-  r0 = (g0_t0 + g1_t0) * sf;
-  r1 = (g0_t1 + g1_t1) * sf;
+#pragma unroll
+  for (int r = 0; r < M_TILE; ++r) out[r] = (even[r] + odd[r]) * sf;
 }
 
 // ---------------------------------------------------------------------------
@@ -2215,34 +2193,12 @@ XEDEEK_ESIMD_INLINE void w4a16_mtile_hc_inject_kernel(sycl::nd_item<1> item, int
     const size_t k_sz = static_cast<size_t>(k);
     for (int kg = kg_begin; kg < kg_end; ++kg) {
       const uint32_t* w_ptr = qweight + tile_w_base + static_cast<size_t>(kg) * 256u;
-      if constexpr (M_TILE == 2) {
-        esimd::simd<float, 16> r0, r1;
-        w4a16_m2_kgroup_dot(x, k_sz, static_cast<size_t>(kg) * 128u, w_ptr,
-                            scales + tile_s_base + static_cast<size_t>(kg) * 16u, kScaleProps, r0,
-                            r1);
-        acc[0] += r0;
-        acc[1] += r1;
-      } else {
-        esimd::simd<float, 16> g_acc[M_TILE];
+      esimd::simd<float, 16> rows[M_TILE];
+      w4a16_mtile_kgroup_dot<M_TILE>(x, k_sz, static_cast<size_t>(kg) * 128u, w_ptr,
+                                     scales + tile_s_base + static_cast<size_t>(kg) * 16u,
+                                     kScaleProps, rows);
 #pragma unroll
-        for (int r = 0; r < M_TILE; ++r) g_acc[r] = 0.0f;
-        for (int chunk = 0; chunk < 4; ++chunk) {
-          esimd::simd<uint32_t, 64> w64 =
-              esimd::block_load<uint32_t, 64>(w_ptr + chunk * 64, kWeightProps);
-          const size_t k_off = static_cast<size_t>(kg) * 128u + chunk * 32;
-          esimd::simd<float, 32> x_f[M_TILE];
-#pragma unroll
-          for (int r = 0; r < M_TILE; ++r) {
-            x_f[r] = esimd::block_load<sycl::half, 32>(x + static_cast<size_t>(r) * k_sz + k_off,
-                                                       kActProps);
-          }
-          w4a16_accum_w64_mrows_f32<M_TILE>(w64, x_f, g_acc);
-        }
-        const esimd::simd<float, 16> sf = esimd::block_load<sycl::half, 16>(
-            scales + tile_s_base + static_cast<size_t>(kg) * 16u, kScaleProps);
-#pragma unroll
-        for (int r = 0; r < M_TILE; ++r) acc[r] += g_acc[r] * sf;
-      }
+      for (int r = 0; r < M_TILE; ++r) acc[r] += rows[r];
     }
   }
 

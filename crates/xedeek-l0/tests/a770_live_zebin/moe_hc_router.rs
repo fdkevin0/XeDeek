@@ -881,3 +881,80 @@ fn live_a770_router_m1_512_and_m2_meta_parity() {
     }
     g.finish();
 }
+
+#[test]
+#[ignore = "requires live Intel Arc A770 GPU and compiled .zebin_pack"]
+fn live_a770_w4_verify_rows_match_single_token_reductions() {
+    let mut g = GpuTestCtx::new();
+    let (n, k) = (2048, 2048);
+    let (qw, sc) = quantize_pack_w4a16_g128(&f32_vec(n * k, 5000, 0.04, 0.0), n, k);
+    let (weights, scales) = (g.upload(&qw), g.upload(&sc));
+    let x = g.upload(&f16_vec(k, 1000, 0.2).repeat(4));
+    let post = g.upload(&f32_vec(4, 300000, 0.6, 0.5));
+    let (y, hc) = (g.alloc(4 * n * 2), g.alloc(4 * 4 * n * 2));
+    let initial = f16_vec(4 * n, 200000, 0.3).repeat(4);
+    let mut project = |m: usize| {
+        g.write(hc, &initial);
+        let (w4, list) = (W4a16Kernels::new(&g.catalog), g.rt.compute().unwrap());
+        w4.w4a16_linear(
+            list,
+            x.addr,
+            weights.addr,
+            scales.addr,
+            y.addr,
+            m as i32,
+            n as i32,
+            k as i32,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        w4.w4a16_linear_hc_inject(
+            list,
+            &W4a16HcInjectArgs {
+                x: x.addr,
+                qweight: weights.addr,
+                scales: scales.addr,
+                x_hc: hc.addr,
+                hc_post: post.addr,
+                hc_post_stride: 0,
+                m: m as i32,
+                n: n as i32,
+                k: k as i32,
+            },
+            None,
+            &[],
+        )
+        .unwrap();
+        g.sync();
+        (
+            g.download::<u16>(y, m * n),
+            g.download::<u16>(hc, m * 4 * n),
+        )
+    };
+    let single = project(1);
+    let mut check = |m| {
+        let (linear, injected) = project(m);
+        assert_eq!(
+            linear
+                .iter()
+                .zip(single.0.iter().cycle())
+                .position(|(a, b)| a != b),
+            None,
+            "linear M={m}"
+        );
+        assert_eq!(
+            injected
+                .iter()
+                .zip(single.1.iter().cycle())
+                .position(|(a, b)| a != b),
+            None,
+            "HC inject M={m}"
+        );
+    };
+    check(2);
+    check(3);
+    check(4);
+    g.finish();
+}
