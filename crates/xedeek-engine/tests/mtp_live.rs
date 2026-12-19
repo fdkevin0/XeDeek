@@ -6,14 +6,14 @@ use std::path::Path;
 use std::time::Instant;
 
 use common::{
-    kernels_dir, test_model_path, tok_s, QWEN38_REASONING_PROMPT as REASONING_MATH_PROMPT,
+    QWEN38_REASONING_PROMPT as REASONING_MATH_PROMPT, kernels_dir, test_model_path, tok_s,
 };
 use xedeek_engine::spec_decode::{AdaptiveKMode, SpecDecodeConfig, SpeculativeDecoder};
 use xedeek_engine::{
-    forward_single_token, load_flash_next_model, prefill_tokens, reset_states, FlashNextLoadOptions,
+    FlashNextLoadOptions, forward_single_token, load_flash_next_model, prefill_tokens, reset_states,
 };
 use xedeek_hf::resolve_tokenizer_path;
-use xedeek_hf::tokenizer::{encode_chat_messages, BpeTokenizer, ChatMessage, ChatTemplateStyle};
+use xedeek_hf::tokenizer::{BpeTokenizer, ChatMessage, ChatTemplateStyle, encode_chat_messages};
 use xedeek_runtime::sampler::SamplingParams;
 
 // The former prose_en and code_rs inputs decode to garbled text. Keep their exact IDs for regression.
@@ -151,7 +151,8 @@ fn qwen4_mtp_live_parity_and_acceptance() {
         )
         .expect("warmup");
 
-    for (name, prompt_ids, max_new) in parity_cases(&english) {
+    let cases = parity_cases(&english);
+    let lengths = cases.map(|(name, prompt_ids, max_new)| {
         let (base_out, _ms, base_tps) = run_m1_greedy!(model, prompt_ids, max_new);
         let (mtp_out, stats) = dec
             .generate(
@@ -163,7 +164,9 @@ fn qwen4_mtp_live_parity_and_acceptance() {
             )
             .expect("mtp generate");
         log_mtp_row!("MTP dynamic", name, &base_out, base_tps, &mtp_out, &stats);
-    }
+        (base_out.len(), mtp_out.len())
+    });
+    assert_eq!(lengths, cases.map(|(_, _, n)| (n, n)));
 }
 
 #[test]
@@ -218,12 +221,11 @@ fn qwen4_mtp_fixed_layout_parity() {
     check("MTP dynamic", SpecDecodeConfig::default(), 1..=3);
 
     // Replay in reverse order to catch state left behind by speculative requests.
-    baselines
-        .into_iter()
-        .rev()
-        .for_each(|(name, prompt, base, _)| {
-            assert_eq!(run_m1_greedy!(model, prompt, base.len()).0, base, "{name}");
-        });
+    let mut cases = parity_cases(&english);
+    cases.reverse();
+    let mut replay = cases.map(|(_, prompt, n)| run_m1_greedy!(model, prompt, n).0);
+    replay.reverse();
+    assert_eq!(replay.each_ref(), expected, "greedy replay");
 }
 
 #[test]
