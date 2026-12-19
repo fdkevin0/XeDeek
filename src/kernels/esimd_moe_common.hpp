@@ -28,6 +28,16 @@ struct EmptyPlanarSplit {};
 // Shared device activation / epilogue / addressing / SLM / DPAS primitives
 // ---------------------------------------------------------------------------
 
+// Tagged slots index an immutable array of per-plane USM addresses.
+template <typename T>
+XEDEEK_ESIMD_INLINE const T* expert_plane(const T* bank, int32_t slot, size_t stride) {
+  constexpr int32_t kIndirect = 0x4000;
+  if (slot >= kIndirect) {
+    return reinterpret_cast<const T*>(reinterpret_cast<const uint64_t*>(bank)[slot - kIndirect]);
+  }
+  return bank + static_cast<size_t>(slot) * stride;
+}
+
 XEDEEK_ESIMD_INLINE esimd::simd<float, 16> esimd_softcap16(esimd::simd<float, 16> v, float cap) {
   const esimd::simd<float, 16> z = v * (1.0f / cap);
   const esimd::simd<float, 16> e = esimd::exp(-2.0f * esimd::abs(z));
@@ -1224,9 +1234,8 @@ XEDEEK_ESIMD_INLINE void moe_gate_up_swiglu_kernel(
 
   esimd::simd<float, 16> gate_acc = 0.0f, up_acc = 0.0f;
   if (valid_tile && slot >= 0 && kg_begin < kg_end) {
-    const uint32_t* slot_qw = experts_qw + static_cast<size_t>(slot) * expert_qw_stride;
-    const typename Trait::ScaleT* slot_sc =
-        experts_sc + static_cast<size_t>(slot) * expert_sc_stride;
+    const uint32_t* slot_qw = expert_plane(experts_qw, slot, expert_qw_stride);
+    const typename Trait::ScaleT* slot_sc = expert_plane(experts_sc, slot, expert_sc_stride);
     const size_t gate_w_base = static_cast<size_t>(2 * nt) * num_k_groups * kU32PerBlk;
     const size_t up_w_base = static_cast<size_t>(2 * nt + 1) * num_k_groups * kU32PerBlk;
     const size_t gate_s_base = static_cast<size_t>(2 * nt) * num_k_groups * kScalesPerBlk;
@@ -1304,9 +1313,8 @@ XEDEEK_ESIMD_INLINE esimd::simd<float, 16> moe_down_m1_accum_loop(
               ? (active_expert_weights[e] * experts_global_scales[static_cast<size_t>(slot)])
               : active_expert_weights[e];
       const sycl::half* x_e = x_mid + static_cast<size_t>(e) * inter;
-      const uint32_t* slot_qw = experts_qw + static_cast<size_t>(slot) * expert_qw_stride;
-      const typename Trait::ScaleT* slot_sc =
-          experts_sc + static_cast<size_t>(slot) * expert_sc_stride;
+      const uint32_t* slot_qw = expert_plane(experts_qw, slot, expert_qw_stride);
+      const typename Trait::ScaleT* slot_sc = expert_plane(experts_sc, slot, expert_sc_stride);
       esimd::simd<float, 16> exp_acc = 0.0f;
       for (int kg = kg_begin; kg < kg_end; ++kg) {
         exp_acc +=
@@ -1635,10 +1643,10 @@ XEDEEK_ESIMD_INLINE void moe_gate_up_swiglu_grouped_kernel(
     }
     if (n_grp >= 2) {
       run_moe_gate_up_xmx_bundle<Trait, SOFTCAP>(
-          x, experts_qw + static_cast<size_t>(slot) * expert_qw_stride,
-          experts_sc + static_cast<size_t>(slot) * expert_sc_stride, group_tok_ids, group_pair_ids,
-          out_mid, bundle_g, bundle_pref, n_grp, total_toks, 0, 8, lid, wg_in_g, num_tiles,
-          num_k_groups, inter, hidden, gate_cap, up_cap);
+          x, expert_plane(experts_qw, slot, expert_qw_stride),
+          expert_plane(experts_sc, slot, expert_sc_stride), group_tok_ids, group_pair_ids, out_mid,
+          bundle_g, bundle_pref, n_grp, total_toks, 0, 8, lid, wg_in_g, num_tiles, num_k_groups,
+          inter, hidden, gate_cap, up_cap);
       return;
     }
   } else {
@@ -1649,8 +1657,8 @@ XEDEEK_ESIMD_INLINE void moe_gate_up_swiglu_grouped_kernel(
   const int s = lid % SPLIT_K;
   const int nt = wg_in_g * kWgTiles + local_t;
   const bool valid_tile = (nt < num_tiles);
-  const uint32_t* slot_qw = experts_qw + static_cast<size_t>(slot) * expert_qw_stride;
-  const sycl::half* slot_sc = experts_sc + static_cast<size_t>(slot) * expert_sc_stride;
+  const uint32_t* slot_qw = expert_plane(experts_qw, slot, expert_qw_stride);
+  const sycl::half* slot_sc = expert_plane(experts_sc, slot, expert_sc_stride);
   const size_t gate_w_base = static_cast<size_t>(2 * nt) * num_k_groups * kU32PerBlk;
   const size_t up_w_base = static_cast<size_t>(2 * nt + 1) * num_k_groups * kU32PerBlk;
   const size_t gate_s_base = static_cast<size_t>(2 * nt) * num_k_groups * 16u;
@@ -1717,10 +1725,10 @@ XEDEEK_ESIMD_INLINE void moe_gate_up_swiglu_xmx_kernel(
     return;
   }
   run_moe_gate_up_xmx_bundle<Trait, SOFTCAP>(
-      x, experts_qw + static_cast<size_t>(slot) * expert_qw_stride,
-      experts_sc + static_cast<size_t>(slot) * expert_sc_stride, group_tok_ids, group_pair_ids,
-      out_mid, bundle_g, bundle_pref, n_grp, total_toks, base_in_g, group_stride, lid, wg_in_b,
-      num_tiles, num_k_groups, inter, hidden, gate_cap, up_cap);
+      x, expert_plane(experts_qw, slot, expert_qw_stride),
+      expert_plane(experts_sc, slot, expert_sc_stride), group_tok_ids, group_pair_ids, out_mid,
+      bundle_g, bundle_pref, n_grp, total_toks, base_in_g, group_stride, lid, wg_in_b, num_tiles,
+      num_k_groups, inter, hidden, gate_cap, up_cap);
 }
 
 template <typename Trait, int SPLIT_K>
@@ -1748,8 +1756,8 @@ XEDEEK_ESIMD_INLINE void moe_down_grouped_stage1_kernel(
   const int s = lid % SPLIT_K;
   const int nt = wg_in_g * kWgTiles + local_t;
   const bool valid_tile = (nt < num_n_tiles);
-  const uint32_t* slot_qw = experts_qw + static_cast<size_t>(slot) * expert_qw_stride;
-  const sycl::half* slot_sc = experts_sc + static_cast<size_t>(slot) * expert_sc_stride;
+  const uint32_t* slot_qw = expert_plane(experts_qw, slot, expert_qw_stride);
+  const sycl::half* slot_sc = expert_plane(experts_sc, slot, expert_sc_stride);
   const size_t tile_w_base = static_cast<size_t>(nt) * num_k_groups * kU32PerBlk;
   const size_t tile_s_base = static_cast<size_t>(nt) * num_k_groups * 16u;
   const int32_t* g_pairs = group_pair_ids + static_cast<size_t>(g) * 8u;
@@ -1817,8 +1825,8 @@ XEDEEK_ESIMD_INLINE void moe_down_grouped_xmx_stage1_kernel(
   const uint32_t r1_off = lookup_pair_off(lid * 2 + 1);
   const bool need_a_load = (lid * 2 < total_toks);
   const uint32_t a_slm_rel = static_cast<uint32_t>(lid) * 64u;
-  const uint32_t* slot_qw = experts_qw + static_cast<size_t>(slot) * expert_qw_stride;
-  const sycl::half* slot_sc = experts_sc + static_cast<size_t>(slot) * expert_sc_stride;
+  const uint32_t* slot_qw = expert_plane(experts_qw, slot, expert_qw_stride);
+  const sycl::half* slot_sc = expert_plane(experts_sc, slot, expert_sc_stride);
   const size_t u_w_base = static_cast<size_t>(safe_nt) * num_k_groups * kU32PerBlk;
   const size_t u_s_base = static_cast<size_t>(safe_nt) * num_k_groups * 16u;
 
@@ -2111,8 +2119,8 @@ XEDEEK_ESIMD_INLINE void moe_w4a16_down_mtile_hc_inject_kernel(
       const int32_t slot = group_slots[g];
       const int cnt = group_tok_cnt[g];
       if (slot < 0 || cnt <= 0) continue;
-      const uint32_t* slot_qw = experts_qw + static_cast<size_t>(slot) * expert_qw_stride;
-      const sycl::half* slot_sc = experts_sc + static_cast<size_t>(slot) * expert_sc_stride;
+      const uint32_t* slot_qw = expert_plane(experts_qw, slot, expert_qw_stride);
+      const sycl::half* slot_sc = expert_plane(experts_sc, slot, expert_sc_stride);
       const size_t g_off = static_cast<size_t>(g) * 8u;
       const int32_t pid0 = group_pair_ids[g_off + 0];
       if (cnt == 1) {
