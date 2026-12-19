@@ -6,10 +6,12 @@ use std::sync::Arc;
 use xedeek_l0::PinnedHostBuffer;
 
 use crate::flash_next::model_types::{align64, LoadedModel, PleBackend, WeightQuant};
+use crate::flash_next::prefill::PrefillPlan;
 use crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
 use crate::kv::paged::kv_page_byte_strides;
 pub use crate::kv::{build_checkpoints, MIN_EXACT_PREFIX_LEN};
 use crate::kv::{DiskCheckpointMeta, NvmePrefixStore};
+use crate::models::nvme_cache::NvmeStateCache;
 
 /// Number of top routed experts captured per layer in a snapshot's TinyLFU sketch.
 pub(crate) const SKETCH_TOP_K: usize = 16;
@@ -229,25 +231,28 @@ pub(crate) fn layout_from_disk_meta(
 }
 
 pub(crate) fn match_nvme_meta(
-    nvme: &NvmePrefixStore,
-    fingerprint: &str,
+    nvme: &NvmeStateCache,
+    plan: PrefillPlan,
     prompt_ids: &[i32],
     need_logits: bool,
     is_dflash2: bool,
     min_len: usize,
 ) -> Option<DiskCheckpointMeta> {
-    if prompt_ids.len() < MIN_EXACT_PREFIX_LEN {
-        return None;
-    }
-    let mut meta = nvme.find_longest_prefix(fingerprint, prompt_ids, need_logits, false, 0, 0)?;
-    if meta.token_count as usize == prompt_ids.len() && is_dflash2 && !meta.has_aux {
-        if prompt_ids.len() <= MIN_EXACT_PREFIX_LEN {
-            return None;
+    let total = prompt_ids.len();
+    let mut cap = total;
+    while cap > min_len {
+        let meta = nvme.find_longest(prompt_ids, cap, need_logits)?;
+        let n = meta.token_count as usize;
+        if n == total && is_dflash2 && !meta.has_aux {
+            cap = n - 1;
+            continue;
         }
-        // `need_logits = true` skips exact `elen == prompt_ids.len()` while permitting `len - 1`.
-        meta = nvme.find_longest_prefix(fingerprint, prompt_ids, true, false, 0, 0)?;
+        cap = plan.checkpoint(n, total);
+        if cap == n {
+            return (n > min_len).then_some(meta);
+        }
     }
-    ((meta.token_count as usize) > min_len).then_some(meta)
+    None
 }
 
 pub(crate) fn load_nvme_snapshot(
@@ -424,7 +429,11 @@ pub fn compute_model_fingerprint(
     );
     let moe_pruning = format_moe_pruning_fingerprint(model.moe_top_p, model.moe_min_k);
     let draft = draft_layout_suffix(aux_layers);
-    let arith = if model.has_indirect_experts() { 4 } else { 3 };
+    let arith = match model.prefill_plan {
+        PrefillPlan::PageTail => 5,
+        PrefillPlan::Chunked(_) if model.has_indirect_experts() => 4,
+        PrefillPlan::Chunked(_) => 3,
+    };
     // CPU and GPU reductions affect both recurrent state and the next token.
     // Bump this tag only for incompatible arithmetic changes.
     format!(

@@ -26,12 +26,14 @@ use crate::flash_next::loader::experts::try_load_persisted_hot_order;
 use crate::flash_next::loader::layers::{load_all_layers_pass, LayerUploadCtx};
 use crate::flash_next::loader::ple::{load_dhc_pass, load_ple_table_pass};
 use crate::flash_next::model_types::{
-    DevSlice, DynamicHcDeviceWeights, FlashNextLoadOptions, LoadedModel, PleBackend, WeightQuant,
-    MAX_FLASH_NEXT_BATCH_SIZE,
+    BatchDecodeScratch, DevSlice, DynamicHcDeviceWeights, FlashNextLoadOptions, LoadedModel,
+    PleBackend, WeightQuant, MAX_FLASH_NEXT_BATCH_SIZE,
 };
 use crate::flash_next::moe_packs::{
-    PrefillMoeScratch, RoutedPack, SIZEOF_PREFILL_MOE_META, SIZEOF_PREFILL_ROUTED_PACK,
+    PrefillMoeScratch, RoutedPack, GPU_VERIFY_TOPK, SIZEOF_PREFILL_MOE_META,
+    SIZEOF_PREFILL_ROUTED_PACK,
 };
+use crate::flash_next::prefill::PrefillPlan;
 use crate::flash_next::prep::budget::{
     compute_auto_vram_cap_bytes, estimate_vram_budget_slots, host_sparse_kv_vram_cap_for_layers,
     plan_nonuniform_hot_caps, summarize_manifest_dhc, ColdExpertBacking, HostMemoryInput,
@@ -370,7 +372,13 @@ pub fn load_flash_next_model(
         .then(|| DenseNvfp4SeqBuf::allocate(&ctx, list, PREFILL_CHUNK_M.max(MAX_VERIFY_M)))
         .transpose()?;
 
-    let kv = alloc_kv_buffers(&cfg, num_qsa, &ctx, list, max_ctx, &spill_dir, opts)?;
+    let mut kv = alloc_kv_buffers(&cfg, num_qsa, &ctx, list, max_ctx, &spill_dir, opts)?;
+    let prefill_plan = if indirect && max_batch_size == 1 && prefill_chunk_m == PREFILL_CHUNK_M {
+        kv.batch_scratch = Some(BatchDecodeScratch::alloc(&ctx, GPU_VERIFY_TOPK * 4)?);
+        PrefillPlan::PageTail
+    } else {
+        PrefillPlan::Chunked(prefill_chunk_m)
+    };
     let kv_b: usize = kv
         .kv_layers
         .iter()
@@ -508,7 +516,7 @@ pub fn load_flash_next_model(
         h_pcie_stage: pin((pcie_miss_cap * (exp_b + 12)).max(64))?,
         h_wave_meta: [pin(msz)?, pin(msz)?],
         tok_hist: [0, 0],
-        prefill_chunk_m,
+        prefill_plan,
         pcie_miss_cap,
         enable_eplb: opts.enable_eplb,
         moe_top_p: if !opts.moe_top_p.is_finite() || opts.moe_top_p >= 1.0 {

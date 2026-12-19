@@ -419,7 +419,7 @@ pub fn stage_token_embeddings(
     pos_start: usize,
 ) -> Result<(), EngineError> {
     let m = toks.len();
-    if m == 0 || m > model.prefill_chunk_m {
+    if m == 0 || m > model.prefill_plan.chunk_size() {
         return Err(EngineError::Runtime(format!(
             "stage_token_embeddings invalid batch size {m}"
         )));

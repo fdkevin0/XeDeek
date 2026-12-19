@@ -378,7 +378,6 @@ fn run_pre_moe_attn_or_gdn(
     fuse_hc: (bool, u64, i32),
 ) -> Result<(), EngineError> {
     let m_i32 = m as i32;
-    let gate_type = model.config.attn_gate_type;
     if dl.is_gdn {
         let gdn_mode = if replay_row.is_some() {
             vws.gdn_verify_mode()
@@ -420,9 +419,24 @@ fn run_pre_moe_attn_or_gdn(
         );
     }
 
-    let sparse_budget = sparse_budget_for(model);
     let qi = dl.qsa_idx as usize;
     let idx_qk_dst = vws.qsa_idx_qk_dst(model, qi, dl.idx_qk_w.addr != 0, replay_row)?;
+    run_target_qsa(model, dl, idx_qk_dst, m, pos_start, vram_prefix_m, fuse_hc)
+}
+
+pub(crate) fn run_target_qsa(
+    model: &mut LoadedModel,
+    dl: &LayerDeviceWeights,
+    idx_qk_dst: u64,
+    m: usize,
+    pos_start: usize,
+    vram_prefix_m: usize,
+    fuse_hc: (bool, u64, i32),
+) -> Result<(), EngineError> {
+    let m_i32 = m as i32;
+    let gate_type = model.config.attn_gate_type;
+    let sparse_budget = sparse_budget_for(model);
+    let qi = dl.qsa_idx as usize;
     let (has_gate, has_idx) = run_qsa_qkv_proj(model, dl, idx_qk_dst, m_i32, false)?;
     let host_migrated = model.host_sparse_kv.as_ref().is_some_and(|h| h.migrated);
     let vram_m = if host_migrated {

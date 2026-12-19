@@ -485,7 +485,7 @@ pub(super) fn run_lbl_window(
     on_hc: &mut impl FnMut(&mut LoadedModel, usize, &[i32]) -> Result<(), EngineError>,
 ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
     ensure_kv_backing_for_range(model, pos_start, toks.len())?;
-    let cap = model.prefill_chunk_m.clamp(1, PREFILL_CHUNK_M);
+    let cap = model.prefill_plan.chunk_size();
     let want = toks
         .len()
         .div_ceil(cap)

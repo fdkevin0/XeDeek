@@ -170,6 +170,34 @@ impl Default for VerifyWorkspace {
     }
 }
 
+impl BatchDecodeScratch {
+    pub(crate) fn run_target_moe(
+        &mut self,
+        model: &mut LoadedModel,
+        layer: usize,
+        m: usize,
+        promo_pending: &mut bool,
+        mut routes: Option<&mut [VerifyRouteEntry]>,
+    ) -> Result<(), EngineError> {
+        let top_k = model.config.num_experts_per_tok;
+        let opts = BatchMoeStepOpts {
+            layer,
+            m,
+            allow_fused_verify: true,
+            fuse_hc_inject: model.dn_quant == ExpertQuant::W4A16G128 && model.config.hc_count == 4,
+            record_metrics: routes.is_some(),
+        };
+        run_batched_moe_step(model, self, opts, promo_pending, |t, row_ids, residency| {
+            if let Some(rows) = routes.as_mut() {
+                rows[t].capture(row_ids);
+            } else {
+                residency.record_prefill_token(layer as u32, row_ids, top_k)?;
+            }
+            Ok(())
+        })
+    }
+}
+
 impl VerifyWorkspace {
     /// Creates an empty `VerifyWorkspace` consuming `0 B` VRAM.
     #[must_use]
@@ -631,29 +659,12 @@ impl VerifyWorkspace {
             };
             return run_single_moe_step(model, layer, routes);
         }
-        let top_k = model.config.num_experts_per_tok;
-        let opts = BatchMoeStepOpts {
-            layer,
-            m,
-            allow_fused_verify: true,
-            fuse_hc_inject: model.dn_quant == ExpertQuant::W4A16G128 && model.config.hc_count == 4,
-            record_metrics: replay_row.is_some(),
-        };
-        let routes = &mut self.last_verify_routes;
-        run_batched_moe_step(
-            model,
-            &mut gpu.batch_moe,
-            opts,
-            &mut self.promo_ev_pending,
-            |t, row_ids, residency| {
-                if let Some(row) = replay_row {
-                    routes[layer * MAX_VERIFY_M + row + t].capture(row_ids);
-                } else {
-                    residency.record_prefill_token(layer as u32, row_ids, top_k)?;
-                }
-                Ok(())
-            },
-        )
+        let routes = replay_row.map(|row| {
+            let start = layer * MAX_VERIFY_M + row;
+            &mut self.last_verify_routes[start..start + m]
+        });
+        gpu.batch_moe
+            .run_target_moe(model, layer, m, &mut self.promo_ev_pending, routes)
     }
 
     pub(crate) fn wait_pending_promo(

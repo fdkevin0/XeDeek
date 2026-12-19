@@ -977,7 +977,7 @@ pub struct LoadedModel {
     pub(crate) h_pcie_stage: PinnedHostBuffer,
     pub(crate) h_wave_meta: [PinnedHostBuffer; 2],
     pub(crate) tok_hist: [i32; 2],
-    pub(crate) prefill_chunk_m: usize,
+    pub(crate) prefill_plan: super::prefill::PrefillPlan,
     pub(crate) pcie_miss_cap: usize,
     pub(crate) enable_eplb: bool,
     pub(crate) moe_top_p: f32,
@@ -1008,6 +1008,19 @@ pub struct LoadedModel {
 const HOT_ORDER_CHECKPOINT_ROUTES: u64 = 4096;
 
 impl LoadedModel {
+    pub(crate) fn with_batch_scratch(
+        &mut self,
+        op: impl FnOnce(&mut Self, &mut BatchDecodeScratch) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        let mut scratch = self
+            .batch_scratch
+            .take()
+            .ok_or_else(|| EngineError::Runtime("batch_scratch not initialized".into()))?;
+        let result = op(self, &mut scratch);
+        self.batch_scratch = Some(scratch);
+        result
+    }
+
     pub(crate) fn has_indirect_experts(&self) -> bool {
         self.expert_banks
             .iter()

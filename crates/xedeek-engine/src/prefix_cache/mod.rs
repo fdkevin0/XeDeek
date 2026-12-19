@@ -14,6 +14,7 @@ use xedeek_runtime::api::PromptCachePlan;
 
 use crate::dflash2::DFlash2Runner;
 use crate::flash_next::model_types::{FlashNextLoadOptions, LoadedModel};
+use crate::flash_next::prefill::PrefillPlan;
 use crate::flash_next::runtime_ops::{reset_slot_state, reset_states};
 use crate::flash_next::verify::VerifyWorkspace;
 use crate::models::nvme_cache::NvmeStateCache;
@@ -30,6 +31,40 @@ pub use crate::causal_target::PrefixRestore as CacheLookupOutcome;
 pub use store::{build_checkpoints, compute_model_fingerprint, MIN_EXACT_PREFIX_LEN};
 
 const MAX_RECENT_PROMPTS: usize = 8;
+
+impl PrefillPlan {
+    // Earlier pages are rounded by wide kernels. Only a whole chunk can be
+    // restored before the final page without changing its reduction widths.
+    fn checkpoint(self, len: usize, total: usize) -> usize {
+        match self.wide_end(total) {
+            Some(end) if len < end => len / self.chunk_size() * self.chunk_size(),
+            _ => len,
+        }
+    }
+
+    fn accepts_resident(self, prompt: usize, stored: usize, total: usize) -> bool {
+        self.wide_end(prompt) == self.wide_end(total)
+            || (stored == prompt && self.checkpoint(stored, total) == stored)
+    }
+
+    pub(crate) fn checkpoints(
+        self,
+        total: usize,
+        restored: usize,
+        prior_lcp: usize,
+        plan: &PromptCachePlan,
+    ) -> Vec<usize> {
+        let mut cuts = build_checkpoints(total, restored, prior_lcp, plan);
+        if self == Self::PageTail {
+            for len in &mut cuts {
+                *len = self.checkpoint(*len, total);
+            }
+            cuts.retain(|&len| len > restored);
+            cuts.dedup();
+        }
+        cuts
+    }
+}
 
 /// Runtime telemetry counters for [`PrefixCacheManager`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -57,6 +92,8 @@ pub struct PrefixCacheManager {
     nvme: NvmeStateCache,
     stage: Option<PinnedHostBuffer>,
     l1_resident_tokens: Vec<i32>,
+    // The remaining resident tokens entered the cache through decode.
+    l1_prompt_len: usize,
     l1_next_argmax: Option<i32>,
     l1_dflash2_synced: bool,
     recent_prompts: VecDeque<Vec<i32>>,
@@ -98,6 +135,7 @@ impl PrefixCacheManager {
             nvme,
             stage,
             l1_resident_tokens: Vec::new(),
+            l1_prompt_len: 0,
             l1_next_argmax: None,
             l1_dflash2_synced: false,
             recent_prompts: VecDeque::with_capacity(MAX_RECENT_PROMPTS),
@@ -135,6 +173,7 @@ impl PrefixCacheManager {
     /// Invalidates L1 resident sequence tracking (called whenever `reset_states` runs directly).
     pub fn invalidate_l1(&mut self) {
         self.l1_resident_tokens.clear();
+        self.l1_prompt_len = 0;
         self.l1_next_argmax = None;
         self.l1_dflash2_synced = false;
     }
@@ -173,6 +212,7 @@ impl PrefixCacheManager {
         draft_ctx_len: Option<usize>,
     ) {
         self.l1_resident_tokens.clear();
+        self.l1_prompt_len = prompt_ids.len();
         self.l1_resident_tokens.extend_from_slice(prompt_ids);
         if generated.len() > 1 {
             self.l1_resident_tokens
@@ -252,7 +292,17 @@ impl PrefixCacheManager {
     ) -> Result<CacheLookupOutcome, EngineError> {
         let is_dflash2 = dflash2_ctx.is_some();
         let draft_synced = self.l1_dflash2_synced;
-        let l1 = self.take_l1_match(prompt_ids, need_logits, is_dflash2, allow_l1 && slot == 0);
+        let compatible = model.prefill_plan.accepts_resident(
+            self.l1_prompt_len,
+            self.l1_resident_tokens.len(),
+            prompt_ids.len(),
+        );
+        let l1 = self.take_l1_match(
+            prompt_ids,
+            need_logits,
+            is_dflash2,
+            allow_l1 && slot == 0 && compatible,
+        );
         let l1_len = l1.cached_tokens;
         if let Some((df2, _)) = dflash2_ctx
             .as_mut()
@@ -262,16 +312,14 @@ impl PrefixCacheManager {
         }
 
         if prompt_ids.len() > l1_len && prompt_ids.len() >= MIN_EXACT_PREFIX_LEN {
-            let nvme_meta = self.nvme.store().and_then(|n| {
-                match_nvme_meta(
-                    n,
-                    self.nvme.fingerprint(),
-                    prompt_ids,
-                    need_logits,
-                    is_dflash2,
-                    l1_len,
-                )
-            });
+            let nvme_meta = match_nvme_meta(
+                &self.nvme,
+                model.prefill_plan,
+                prompt_ids,
+                need_logits,
+                is_dflash2,
+                l1_len,
+            );
             if let Some(meta) = nvme_meta {
                 let t0 = Instant::now();
                 if let Some(snap) = self
@@ -417,12 +465,43 @@ mod tests {
             nvme: NvmeStateCache::open(None, 0.0, 0.0, String::new()).unwrap(),
             stage: None,
             l1_resident_tokens: Vec::new(),
+            l1_prompt_len: 0,
             l1_next_argmax: None,
             l1_dflash2_synced: false,
             recent_prompts: VecDeque::new(),
             l1_hits: 0,
             l2_hits: 0,
         }
+    }
+
+    #[test]
+    fn prefill_hints_keep_complete_chunks_and_cuts_in_the_open_page() {
+        let hints = PromptCachePlan {
+            sys_prefix_len: 96,
+            turn_prefix_len: 512,
+            explicit_breakpoints: vec![600, 640, 672],
+            ..Default::default()
+        };
+        let plan = PrefillPlan::PageTail;
+        assert_eq!(plan.checkpoints(674, 0, 592, &hints), [512, 640, 672]);
+        assert_eq!(plan.checkpoints(674, 512, 592, &hints), [640, 672]);
+        assert_eq!(plan.checkpoints(27, 0, 26, &hints), [26]);
+        assert_eq!(
+            PrefillPlan::Chunked(512).checkpoints(674, 0, 592, &hints),
+            [96, 512, 592, 600, 640, 672]
+        );
+    }
+
+    #[test]
+    fn decoded_suffix_must_not_cross_a_wide_prefill_boundary() {
+        let plan = PrefillPlan::PageTail;
+        assert!(plan.accepts_resident(23, 24, 50));
+        assert!(!plan.accepts_resident(63, 64, 64));
+        assert!(!plan.accepts_resident(448, 512, 674));
+        assert!(plan.accepts_resident(512, 512, 674));
+        assert!(plan.accepts_resident(640, 652, 674));
+        assert!(!plan.accepts_resident(600, 600, 674));
+        assert!(PrefillPlan::Chunked(512).accepts_resident(448, 512, 674));
     }
 
     #[test]

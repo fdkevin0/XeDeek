@@ -47,7 +47,7 @@ use crate::prefix_cache::spec_runner::{
     run_speculative_with_cache, run_speculative_with_cache_interruptible, SpecRunOutcome,
     SpecRunOutput,
 };
-use crate::prefix_cache::{build_checkpoints, PrefixCacheManager, PrefixCacheStats};
+use crate::prefix_cache::{PrefixCacheManager, PrefixCacheStats};
 use crate::spec_driver::SpecContinuation;
 use crate::EngineError;
 
@@ -253,7 +253,7 @@ impl BatchSlotBackend for RunnerState {
         self.model.max_ctx
     }
     fn max_prefill_chunk_m(&self) -> usize {
-        self.model.prefill_chunk_m.clamp(1, PREFILL_CHUNK_M)
+        self.model.prefill_plan.chunk_size()
     }
     fn can_fit_slot(&self, slot: usize, total_tokens: usize) -> bool {
         self.model.can_fit_kv_slot(slot, total_tokens)
@@ -803,7 +803,12 @@ impl StandardDecodeOps for FlashStandardOps<'_> {
         if self.is_multimodal {
             Vec::new()
         } else {
-            build_checkpoints(prompt_ids.len(), cached_tokens, self.prior_lcp, plan)
+            self.model.prefill_plan.checkpoints(
+                prompt_ids.len(),
+                cached_tokens,
+                self.prior_lcp,
+                plan,
+            )
         }
     }
     fn prefill(
@@ -870,7 +875,10 @@ fn execute_forward_greedy_parity_cached(
     let t_pre = Instant::now();
     let outcome = cache.lookup_and_restore(model, prompt_ids, true, None)?;
     let mut off = outcome.cached_tokens;
-    for cp in build_checkpoints(prompt_ids.len(), off, prior_lcp, cache_plan) {
+    for cp in model
+        .prefill_plan
+        .checkpoints(prompt_ids.len(), off, prior_lcp, cache_plan)
+    {
         prefill_tokens(model, &prompt_ids[off..cp], off, false, false)?;
         cache.save_checkpoint(model, &prompt_ids[..cp], None, None, allow_nvme)?;
         off = cp;

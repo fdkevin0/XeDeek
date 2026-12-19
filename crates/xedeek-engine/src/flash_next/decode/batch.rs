@@ -48,7 +48,7 @@ pub fn forward_batch_decode_slots(
             "forward_batch_decode_slots output TopK64 slice too small".into(),
         ));
     }
-    if model.batch_scratch.is_none() {
+    if model.max_batch_size <= 1 {
         return Err(EngineError::Runtime(
             "forward_batch_decode_slots requires model loaded with max_batch_size > 1".into(),
         ));
@@ -483,10 +483,6 @@ fn run_moe_batch_slots(
     b: usize,
     promo_ev_pending: &mut bool,
 ) -> Result<(), EngineError> {
-    let mut scratch = model
-        .batch_scratch
-        .take()
-        .ok_or_else(|| EngineError::Runtime("batch_scratch not initialized".into()))?;
     let top_k = model.config.num_experts_per_tok as usize;
     let mut flat_ids = Vec::with_capacity(b * top_k);
     let opts = BatchMoeStepOpts {
@@ -496,19 +492,13 @@ fn run_moe_batch_slots(
         fuse_hc_inject: false,
         record_metrics: true,
     };
-    let res = run_batched_moe_step(
-        model,
-        &mut scratch,
-        opts,
-        promo_ev_pending,
-        |_, row_ids, _| {
+    model.with_batch_scratch(|model, scratch| {
+        run_batched_moe_step(model, scratch, opts, promo_ev_pending, |_, row_ids, _| {
             flat_ids.extend_from_slice(row_ids);
             flat_ids.resize(flat_ids.len() + top_k - row_ids.len(), -1);
             Ok(())
-        },
-    );
-    model.batch_scratch = Some(scratch);
-    res?;
+        })
+    })?;
     if !flat_ids.is_empty() {
         model
             .residency
