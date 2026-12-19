@@ -164,15 +164,11 @@ pub(crate) fn execute_expert_swap(
             });
             (hot, ExpertSwapPayload::Packed { raws, gu_gs, dn_gs })
         }
-        RoutedExperts::Direct {
-            hot,
-            cold,
-            hot_slots,
-        } => (
+        RoutedExperts::Direct { hot, cold } => (
             *hot,
             ExpertSwapPayload::Exchange {
                 cold,
-                hot_slots: *hot_slots,
+                hot_slots: model.layer_hot_caps[l] as usize,
                 lens: model.expert_lens,
             },
         ),
@@ -238,4 +234,93 @@ pub(crate) fn apply_prompt_hot_fill(
         model.ev_promo.wait()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flash_next::moe_packs::RoutedPack;
+    use crate::{
+        forward_single_token, load_flash_next_model, prefill_tokens, reset_states,
+        FlashNextLoadOptions,
+    };
+    use std::path::PathBuf;
+
+    #[test]
+    #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model"]
+    fn moving_an_active_expert_preserves_every_target_logit() -> Result<(), EngineError> {
+        let dir = PathBuf::from(std::env::var_os("XEDEEK_TEST_MODEL_DIR").expect("model root"));
+        let opts = FlashNextLoadOptions {
+            hot_experts_per_layer: Some(237),
+            enable_eplb: false,
+            ..FlashNextLoadOptions::default()
+        };
+        let mut model = load_flash_next_model(dir.join("qwen4-35b-a3b"), &opts)?;
+        let layer = model.config.num_hidden_layers - 1;
+        let replay = |model: &mut LoadedModel| -> Result<Vec<u32>, EngineError> {
+            reset_states(model)?;
+            let prompt = [100, 101, 102, 103, 104, 105, 106, 107];
+            let (tok, _) = prefill_tokens(model, &prompt, 0, true, false)?;
+            let (_, logits) =
+                forward_single_token(model, tok, prompt.len(), true, true, false, false)?;
+            let logits = logits.unwrap();
+            assert_eq!(logits.len(), model.config.active_lm_head_vocab as usize);
+            Ok(logits.into_iter().map(f32::to_bits).collect())
+        };
+        let baseline = replay(&mut model)?;
+        let pack: &RoutedPack = bytemuck::from_bytes(
+            &model.h_routed_pack.as_bytes()[..std::mem::size_of::<RoutedPack>()],
+        );
+        let hot = pack.ids[..pack.k_eff as usize]
+            .iter()
+            .copied()
+            .map(|e| e as u32)
+            .find(|&e| model.residency.slot_of(layer, e).unwrap() >= 0)
+            .expect("selected resident expert");
+        let cold = (0..model.config.num_experts)
+            .find(|&e| model.residency.slot_of(layer, e).unwrap() < 0)
+            .expect("host expert");
+        let slot = model.residency.slot_of(layer, hot)?;
+        let swap = SwapDecision {
+            layer_idx: layer,
+            evict_expert: hot,
+            promote_expert: cold,
+            vram_slot: slot,
+            promote_freq: 10,
+            evict_freq: 0,
+        };
+        let mut pending = false;
+        execute_expert_swap(&mut model, &swap, ExpertSwapMode::VerifyCopy, &mut pending)?;
+        model.ev_promo.wait()?;
+        assert_eq!(model.residency.slot_of(layer, hot)?, -1);
+        assert_eq!(model.residency.slot_of(layer, cold)?, slot);
+        assert_eq!(
+            replay(&mut model)?
+                .iter()
+                .zip(&baseline)
+                .position(|(a, b)| a != b),
+            None
+        );
+        let restore = SwapDecision {
+            evict_expert: cold,
+            promote_expert: hot,
+            ..swap
+        };
+        execute_expert_swap(
+            &mut model,
+            &restore,
+            ExpertSwapMode::DecodeCompute,
+            &mut pending,
+        )?;
+        model.ev_promo.wait()?;
+        assert_eq!(model.residency.slot_of(layer, hot)?, slot);
+        assert_eq!(
+            replay(&mut model)?
+                .iter()
+                .zip(&baseline)
+                .position(|(a, b)| a != b),
+            None
+        );
+        Ok(())
+    }
 }

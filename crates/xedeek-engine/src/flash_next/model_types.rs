@@ -129,7 +129,6 @@ pub(crate) enum RoutedExperts {
     Direct {
         hot: HotExpertSlices,
         cold: PinnedHostBuffer,
-        hot_slots: usize,
     },
 }
 
@@ -1009,6 +1008,12 @@ pub struct LoadedModel {
 const HOT_ORDER_CHECKPOINT_ROUTES: u64 = 4096;
 
 impl LoadedModel {
+    pub(crate) fn has_indirect_experts(&self) -> bool {
+        self.expert_banks
+            .iter()
+            .any(|bank| matches!(bank, RoutedExperts::Direct { .. }))
+    }
+
     #[inline]
     #[must_use]
     pub(crate) fn cold_moe_spec(&self) -> ColdMoeSpec {

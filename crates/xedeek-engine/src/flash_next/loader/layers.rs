@@ -248,11 +248,7 @@ pub(crate) fn load_all_layers_pass(
                 let table = p.upload_alloc(addr_table, cast_slice(&planes))?;
                 [dl.hot_gu_qw, dl.hot_gu_sc, dl.hot_dn_qw, dl.hot_dn_sc] =
                     std::array::from_fn(|plane| table.offset_bytes(plane * num_e * 8));
-                expert_banks.push(RoutedExperts::Direct {
-                    hot,
-                    cold,
-                    hot_slots: lcap,
-                });
+                expert_banks.push(RoutedExperts::Direct { hot, cold });
             } else {
                 expert_banks.push(RoutedExperts::Hybrid(cold));
             }

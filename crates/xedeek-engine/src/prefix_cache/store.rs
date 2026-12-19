@@ -424,15 +424,7 @@ pub fn compute_model_fingerprint(
     );
     let moe_pruning = format_moe_pruning_fingerprint(model.moe_top_p, model.moe_min_k);
     let draft = draft_layout_suffix(aux_layers);
-    let arith = if model
-        .expert_banks
-        .iter()
-        .any(|layer| layer.host().is_none())
-    {
-        4
-    } else {
-        3
-    };
+    let arith = if model.has_indirect_experts() { 4 } else { 3 };
     // CPU and GPU reductions affect both recurrent state and the next token.
     // Bump this tag only for incompatible arithmetic changes.
     format!(
