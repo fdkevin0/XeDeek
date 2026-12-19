@@ -504,47 +504,54 @@ mod tests {
         load_flash_next_model(dir.join("qwen4-35b-a3b"), &opts)
     }
 
-    fn check_boundary(model: &mut LoadedModel, pos: usize) -> Result<(), EngineError> {
+    #[test]
+    #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model"]
+    fn verify_across_sparse_budget_matches_decode() -> Result<(), EngineError> {
+        let mut model = load_verify_model(16_384)?;
+        let pos = sparse_budget_for(&model) - 1;
         let mut ws = VerifyWorkspace::new();
-        ws.ensure_allocated(model, &[])?;
+        ws.ensure_allocated(&mut model, &[])?;
         let prompt = [100, 101, 102, 103, 104, 105, 106, 107].repeat(pos.div_ceil(8));
-        let (tok, _) = prefill_tokens(model, &prompt[..pos], 0, true, false)?;
-        let (next, first) = forward_single_token(model, tok, pos, true, true, false, false)?;
-        let (last, second) = forward_single_token(model, next, pos + 1, true, true, false, false)?;
+        let (tok, _) = prefill_tokens(&mut model, &prompt[..pos], 0, true, false)?;
+        let (next, first) = forward_single_token(&mut model, tok, pos, true, true, false, false)?;
+        let (last, second) =
+            forward_single_token(&mut model, next, pos + 1, true, true, false, false)?;
+        let (_, third) = forward_single_token(&mut model, last, pos + 2, true, true, false, false)?;
 
-        crate::reset_states(model)?;
-        prefill_tokens(model, &prompt[..pos], 0, false, false)?;
-        let mut vals = [0.0; 2 * GPU_VERIFY_TOPK];
-        let mut ids = [0; 2 * GPU_VERIFY_TOPK];
-        verify_batch_topk64(model, &mut ws, &[tok, next], pos, &mut vals, &mut ids)?;
-        assert_eq!(ids[0], next);
-        assert_eq!(ids[GPU_VERIFY_TOPK], last);
+        crate::reset_states(&mut model)?;
+        prefill_tokens(&mut model, &prompt[..pos], 0, false, false)?;
+        let mut vals = [0.0; 3 * GPU_VERIFY_TOPK];
+        let mut ids = [0; 3 * GPU_VERIFY_TOPK];
+        // Reject the second sparse row and resume inside the same compressed block.
+        verify_batch_topk64(
+            &mut model,
+            &mut ws,
+            &[tok, next, last ^ 1],
+            pos,
+            &mut vals,
+            &mut ids,
+        )?;
+        assert_eq!([ids[0], ids[GPU_VERIFY_TOPK]], [next, last]);
         assert_eq!(vals[0].to_bits(), first.unwrap()[next as usize].to_bits());
-        let second = second.unwrap();
         assert_eq!(
             vals[GPU_VERIFY_TOPK].to_bits(),
-            second[last as usize].to_bits()
+            second.unwrap()[last as usize].to_bits()
         );
-        commit_verify(model, &mut ws, 1)?;
-        let (_, replay) = forward_single_token(model, next, pos + 1, true, true, false, false)?;
-        let replay = replay.unwrap();
-        assert_eq!(second.len(), replay.len());
+        commit_verify(&mut model, &mut ws, 2)?;
+        assert_eq!(model.kv_alloc.allocated_tokens(), pos + 2);
+        assert_eq!(model.tok_hist, [tok, next]);
+        let (_, replay) =
+            forward_single_token(&mut model, last, pos + 2, true, true, false, false)?;
+        let (third, replay) = (third.unwrap(), replay.unwrap());
+        assert_eq!(third.len(), replay.len());
         assert_eq!(
-            second
+            third
                 .iter()
                 .zip(replay)
                 .position(|(x, y)| x.to_bits() != y.to_bits()),
             None
         );
         Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model"]
-    fn verify_across_sparse_budget_matches_decode() -> Result<(), EngineError> {
-        let mut model = load_verify_model(4096)?;
-        let pos = sparse_budget_for(&model) - 1;
-        check_boundary(&mut model, pos)
     }
 
     #[test]
@@ -617,8 +624,11 @@ mod tests {
         assert_eq!(model.residency.stats(0)?.decode_routed, 2 * top_k);
 
         verify_batch_argmax(&mut model, &mut ws, &[ids[0], 42], pos + 2, &mut [0; 2])?;
+        let swapped = model.gdn_rec_swapped;
         assert!(commit_verify(&mut model, &mut ws, 0).is_err());
+        assert_eq!(model.gdn_rec_swapped, swapped);
         commit_verify(&mut model, &mut ws, 2)?;
+        assert_ne!(model.gdn_rec_swapped, swapped);
         assert_eq!(model.residency.stats(0)?.decode_routed, 4 * top_k);
         Ok(())
     }
