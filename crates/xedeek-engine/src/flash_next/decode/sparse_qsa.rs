@@ -117,26 +117,26 @@ fn launch_qknorm_prope_kvwrite(
     Ok(())
 }
 
-/// Copies newly written dense VRAM KV pages `[pos_start..pos_start + m_dense)` to host DDR5 on straddle batches.
+/// Copies newly written VRAM KV pages `[pos_start..pos_start + vram_m)` to host DDR5 on straddle batches.
 pub(crate) fn mirror_vram_kv_pages_to_host(
     model: &mut LoadedModel,
     qi: usize,
     pos_start: usize,
-    m_dense: usize,
+    vram_m: usize,
 ) -> Result<(), EngineError> {
-    if m_dense == 0 {
+    if vram_m == 0 {
         return Ok(());
     }
     let strides = kv_page_byte_strides(model);
     let (p0, p1) = (
         pos_start / KV_PAGE_TOKENS,
-        (pos_start + m_dense - 1) / KV_PAGE_TOKENS,
+        (pos_start + vram_m - 1) / KV_PAGE_TOKENS,
     );
     let need_sync = model
         .host_sparse_kv
         .as_ref()
         .and_then(|h| h.cold_pool.as_ref())
-        .is_some_and(|p| p.needs_sync_before_write(pos_start, m_dense));
+        .is_some_and(|p| p.needs_sync_before_write(pos_start, vram_m));
     if need_sync {
         model.runtime.synchronize_active()?;
     }
@@ -145,7 +145,7 @@ pub(crate) fn mirror_vram_kv_pages_to_host(
         .as_mut()
         .filter(|h| h.is_nvme_streaming())
     {
-        h.prepare_cold_write_range(pos_start, m_dense)?;
+        h.prepare_cold_write_range(pos_start, vram_m)?;
     }
     let list = model.runtime.compute()?;
     let kv = &model.kv_layers[qi];
@@ -324,16 +324,16 @@ fn run_in_vram_sparse_qsa_impl(
     Ok(())
 }
 
-/// Runs zero-sync USM host-sparse QSA attention for `m - m_dense` rows (`1 <= m - m_dense <= 8`) when `hsk.migrated` is true.
+/// Runs zero-sync USM host-sparse QSA attention for `m - vram_m` rows (`1 <= m - vram_m <= 8`) when `hsk.migrated` is true.
 pub(crate) fn run_host_sparse_qsa_rows(
     model: &mut LoadedModel,
     dl: &LayerDeviceWeights,
     idx_qk_src: u64,
     pos_start: usize,
     m: usize,
-    m_dense: usize,
+    vram_m: usize,
 ) -> Result<(), EngineError> {
-    let m_sparse = m.saturating_sub(m_dense);
+    let m_sparse = m.saturating_sub(vram_m);
     if m_sparse == 0 {
         return Ok(());
     }
@@ -342,7 +342,7 @@ pub(crate) fn run_host_sparse_qsa_rows(
             "run_host_sparse_qsa_rows m_sparse={m_sparse} > {MAX_VERIFY_M}"
         )));
     }
-    let call = projected_rows(model, dl, idx_qk_src, pos_start, m_dense..m);
+    let call = projected_rows(model, dl, idx_qk_src, pos_start, vram_m..m);
     run_host_sparse_qsa_impl(model, dl, call, true)
 }
 

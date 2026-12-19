@@ -11,7 +11,6 @@ use crate::flash_next::decode::{
     run_dense_qsa_kvwrite, run_gdn_layer_contiguous, run_hc_input_norm, run_layer_attn_norm,
     run_layer_post_attn, run_ple_at_layer_slot, run_qsa_qkv_proj, GdnRecurrentMode,
 };
-use crate::flash_next::kernels::qsa_indexer_prep_qk;
 use crate::flash_next::loader::experts::apply_prompt_hot_fill;
 use crate::flash_next::model_types::{LayerDeviceWeights, LoadedModel};
 use crate::flash_next::prep::budget::MAX_VERIFY_M;
@@ -211,7 +210,7 @@ fn run_batch_verify_core(
     } else {
         MAX_VERIFY_M
     };
-    let dense_prefix = vws.prepare_kv_backing(model, pos_start, toks.len(), record_replay)?;
+    let vram_prefix = vws.prepare_kv_backing(model, pos_start, toks.len(), record_replay)?;
     model.ensure_mrope_pos(pos_start + toks.len())?;
     let mut clamped = [0; MAX_VERIFY_M];
     let vmax = model.config.vocab_size.saturating_sub(1) as i32;
@@ -234,7 +233,7 @@ fn run_batch_verify_core(
             pos,
             capture_aux,
             replay_row,
-            dense_prefix.saturating_sub(row),
+            vram_prefix.saturating_sub(row),
         )?;
         model.advance_tok_hist_slot(0, rows);
         finish_verify_rows(model, vws, rows.len(), replay_row, &mut output)?;
@@ -312,7 +311,7 @@ fn run_verify_layers(
     pos_start: usize,
     capture_aux: bool,
     replay_row: Option<usize>,
-    dense_prefix_m: usize,
+    vram_prefix_m: usize,
 ) -> Result<(), EngineError> {
     let (m, m_i32) = (clamped.len(), clamped.len() as i32);
     if model.ple.is_real() {
@@ -350,7 +349,7 @@ fn run_verify_layers(
             m,
             pos_start,
             replay_row,
-            dense_prefix_m,
+            vram_prefix_m,
             fuse_hc,
         )?;
         run_layer_post_attn(model, dl, m, fuse_hc.0)?;
@@ -374,10 +373,10 @@ fn run_pre_moe_attn_or_gdn(
     m: usize,
     pos_start: usize,
     replay_row: Option<usize>,
-    dense_prefix_m: usize,
+    vram_prefix_m: usize,
     fuse_hc: (bool, u64, i32),
 ) -> Result<(), EngineError> {
-    let (m_i32, eps) = (m as i32, model.config.rms_norm_eps);
+    let m_i32 = m as i32;
     let gate_type = model.config.attn_gate_type;
     if dl.is_gdn {
         let gdn_mode = if replay_row.is_some() {
@@ -425,100 +424,54 @@ fn run_pre_moe_attn_or_gdn(
     let idx_qk_dst = vws.qsa_idx_qk_dst(model, qi, dl.idx_qk_w.addr != 0, replay_row)?;
     let (has_gate, has_idx) = run_qsa_qkv_proj(model, dl, idx_qk_dst, m_i32, false)?;
     let host_migrated = model.host_sparse_kv.as_ref().is_some_and(|h| h.migrated);
-    if host_migrated {
-        let m_dense = dense_prefix_m.min(m);
-        if m_dense > 0 {
-            model.kv_alloc.ensure_tokens(pos_start + m_dense)?;
-            let pt = model.d_kv_page_table.device_addr();
-            run_dense_qsa_kvwrite(
-                model,
-                dl,
-                model.ws.qkv.addr,
-                model.ws.q_rot.addr,
-                idx_qk_dst,
-                dl.qsa_k_idx_cache,
-                pt,
-                m_dense as i32,
-                pos_start as i32,
-                false,
-                sparse_budget,
-            )?;
-            mirror_vram_kv_pages_to_host(model, qi, pos_start, m_dense)?;
-            if has_idx
-                && dl.qsa_k_idx_cache.addr != 0
-                && model.max_ctx > sparse_budget
-                && model.config.qsa_compress > 0
-            {
-                let list = model.runtime.compute()?;
-                qsa_indexer_prep_qk(
-                    &model.catalog,
-                    list,
-                    idx_qk_dst,
-                    dl.idx_q_norm.opt_addr(),
-                    dl.idx_k_norm.opt_addr(),
-                    None,
-                    dl.qsa_k_idx_cache.opt_addr(),
-                    m_dense as i32,
-                    pos_start as i32,
-                    None,
-                    model.config.qsa_compress as i32,
-                    eps,
-                )?;
-            }
-            let kv = model.kv_layers[qi].paged_bufs(pt);
-            dispatch_gqa_decode_256(
-                model,
-                kv,
-                model.ws.q_rot.addr,
-                has_gate.then_some(model.ws.attn_gate.addr),
-                model.ws.attn_out.addr,
-                m_dense as i32,
-                pos_start as i32,
-                gate_type,
-                true,
-            )?;
-        }
-        if m_dense < m {
-            run_host_sparse_qsa_rows(model, dl, idx_qk_dst, pos_start, m, m_dense)?;
-        }
+    let vram_m = if host_migrated {
+        vram_prefix_m.min(m)
     } else {
-        // The last dense query and the first sparse query can share one verify batch.
-        let dense_m = if has_idx && dl.qsa_k_idx_cache.addr != 0 {
-            sparse_budget.saturating_sub(pos_start).min(m)
-        } else {
-            m
-        };
-        if dense_m > 0 {
-            let pt = model.d_kv_page_table.device_addr();
-            run_dense_qsa_kvwrite(
-                model,
-                dl,
-                model.ws.qkv.addr,
-                model.ws.q_rot.addr,
-                idx_qk_dst,
-                dl.qsa_k_idx_cache,
-                pt,
-                dense_m as i32,
-                pos_start as i32,
-                has_idx,
-                sparse_budget,
-            )?;
-            let kv = model.kv_layers[qi].paged_bufs(pt);
-            dispatch_gqa_decode_256(
-                model,
-                kv,
-                model.ws.q_rot.addr,
-                has_gate.then_some(model.ws.attn_gate.addr),
-                model.ws.attn_out.addr,
-                dense_m as i32,
-                pos_start as i32,
-                gate_type,
-                true,
-            )?;
-        }
-        if dense_m < m {
-            run_in_vram_sparse_qsa(model, dl, idx_qk_dst, pos_start, dense_m..m)?;
-        }
+        m
+    };
+    if host_migrated && vram_m > 0 {
+        model.kv_alloc.ensure_tokens(pos_start + vram_m)?;
+    }
+    // KV location and the attention budget are independent row boundaries.
+    let dense_m = if has_idx && dl.qsa_k_idx_cache.addr != 0 {
+        sparse_budget.saturating_sub(pos_start).min(vram_m)
+    } else {
+        vram_m
+    };
+    if dense_m > 0 {
+        let pt = model.d_kv_page_table.device_addr();
+        run_dense_qsa_kvwrite(
+            model,
+            dl,
+            model.ws.qkv.addr,
+            model.ws.q_rot.addr,
+            idx_qk_dst,
+            dl.qsa_k_idx_cache,
+            pt,
+            dense_m as i32,
+            pos_start as i32,
+            has_idx,
+            sparse_budget,
+        )?;
+        let kv = model.kv_layers[qi].paged_bufs(pt);
+        dispatch_gqa_decode_256(
+            model,
+            kv,
+            model.ws.q_rot.addr,
+            has_gate.then_some(model.ws.attn_gate.addr),
+            model.ws.attn_out.addr,
+            dense_m as i32,
+            pos_start as i32,
+            gate_type,
+            true,
+        )?;
+    }
+    if dense_m < vram_m {
+        run_in_vram_sparse_qsa(model, dl, idx_qk_dst, pos_start, dense_m..vram_m)?;
+    }
+    if host_migrated {
+        mirror_vram_kv_pages_to_host(model, qi, pos_start, vram_m)?;
+        run_host_sparse_qsa_rows(model, dl, idx_qk_dst, pos_start, m, vram_m)?;
     }
     launch_linear_or_hc_inject(
         model,
@@ -539,9 +492,10 @@ mod tests {
     };
     use std::path::PathBuf;
 
-    fn load_verify_model() -> Result<LoadedModel, EngineError> {
+    fn load_verify_model(max_ctx: usize) -> Result<LoadedModel, EngineError> {
         let dir = PathBuf::from(std::env::var_os("XEDEEK_TEST_MODEL_DIR").expect("model root"));
         let opts = FlashNextLoadOptions {
+            max_ctx,
             hot_experts_per_layer: Some(128),
             enable_eplb: false,
             ..FlashNextLoadOptions::default()
@@ -587,16 +541,54 @@ mod tests {
     #[test]
     #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model"]
     fn verify_across_sparse_budget_matches_decode() -> Result<(), EngineError> {
-        let mut model = load_verify_model()?;
+        let mut model = load_verify_model(4096)?;
         let pos = sparse_budget_for(&model) - 1;
         check_boundary(&mut model, pos)
     }
 
     #[test]
     #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model"]
+    fn verify_across_kv_migration_matches_decode() -> Result<(), EngineError> {
+        let mut model = load_verify_model(32768)?;
+        let mut ws = VerifyWorkspace::new();
+        ws.ensure_allocated(&mut model, &[])?;
+        let pos = model.qsa_vram_cap_tokens - 1;
+        assert!(pos > sparse_budget_for(&model));
+        let prompt = [100, 101, 102, 103, 104, 105, 106, 107].repeat(pos.div_ceil(8));
+        let (tok, _) = prefill_tokens(&mut model, &prompt[..pos], 0, true, false)?;
+        let mut vals = [0.0; 3 * GPU_VERIFY_TOPK];
+        let mut ids = [0; 3 * GPU_VERIFY_TOPK];
+
+        verify_batch_topk64(
+            &mut model,
+            &mut ws,
+            &[tok, 42, 123],
+            pos,
+            &mut vals,
+            &mut ids,
+        )?;
+        assert!(model.host_sparse_kv.as_ref().unwrap().migrated);
+        commit_verify(&mut model, &mut ws, 0)?;
+        assert!(!model.host_sparse_kv.as_ref().unwrap().migrated);
+        assert_eq!(model.kv_alloc.allocated_tokens(), pos);
+        let (next, first) = forward_single_token(&mut model, tok, pos, true, true, false, false)?;
+        let (last, second) =
+            forward_single_token(&mut model, 42, pos + 1, true, true, false, false)?;
+        assert_eq!(ids[0], next);
+        assert_eq!(vals[0].to_bits(), first.unwrap()[next as usize].to_bits());
+        assert_eq!(ids[GPU_VERIFY_TOPK], last);
+        assert_eq!(
+            vals[GPU_VERIFY_TOPK].to_bits(),
+            second.unwrap()[last as usize].to_bits()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model"]
     fn single_row_verify_matches_decode_and_only_counts_accepted_routes() -> Result<(), EngineError>
     {
-        let mut model = load_verify_model()?;
+        let mut model = load_verify_model(4096)?;
         let mut ws = VerifyWorkspace::new();
         ws.ensure_allocated(&mut model, &[])?;
         let prompt = [100, 101, 102, 103, 104, 105, 106, 107];
@@ -629,7 +621,7 @@ mod tests {
     #[test]
     #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model"]
     fn wide_verify_gdn_state_matches_replay() -> Result<(), EngineError> {
-        let mut model = load_verify_model()?;
+        let mut model = load_verify_model(4096)?;
         let mut ws = VerifyWorkspace::new();
         ws.ensure_allocated(&mut model, &[])?;
         let prompt = [100, 101, 102, 103, 104, 105, 106, 107];
@@ -665,7 +657,7 @@ mod tests {
     #[test]
     #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model"]
     fn wide_verify_preserves_aux_logits_and_partial_commit() -> Result<(), EngineError> {
-        let mut model = load_verify_model()?;
+        let mut model = load_verify_model(4096)?;
         let mut ws = VerifyWorkspace::new();
         let layers = [1, 9, 17, 25, 39];
         ws.ensure_allocated(&mut model, &layers)?;
