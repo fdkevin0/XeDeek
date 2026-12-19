@@ -198,11 +198,11 @@ hot_kernels! {
 
     // HcQsaPle
     Dhc4FusedNormDownSilu { m_idx: usize, st10: bool } @ HcQsaPle [16] => m_idx * 2 + st10 as usize ;
-        |t, u| t.for_range_bool(u, 1..=8, |m_idx, st10| H::Dhc4FusedNormDownSilu { m_idx, st10 }, |m, st10| format!("launch_dhc4_fused_norm_down_silu_implILi{m}ELi{}EE", if st10 { 10 } else { 8 })),
+        |t, u| t.for_range_bool(u, 1..=8, |m_idx, st10| H::Dhc4FusedNormDownSilu { m_idx, st10 }, |m, st10| format!("launch_dhc4_fused_norm_down_silu_rowsILi{m}ELi{}EE", if st10 { 10 } else { 8 })),
     Dhc4FusedUpGatedMix { m_idx: usize, sk_idx: usize } @ HcQsaPle [24] => m_idx * 3 + sk_idx ;
         |t, u| t.for_range_sk(u, 1..=8, &[1, 2, 3], |m_idx, sk_idx| H::Dhc4FusedUpGatedMix { m_idx, sk_idx }, |m, sk| format!("launch_dhc4_fused_up_gated_mix_implILi{m}ELi{sk}EE")),
     Dhc4Q8FusedNormDownSilu { m_idx: usize, st10: bool } @ HcQsaPle [16] => m_idx * 2 + st10 as usize ;
-        |t, u| t.for_range_bool(u, 1..=8, |m_idx, st10| H::Dhc4Q8FusedNormDownSilu { m_idx, st10 }, |m, st10| format!("launch_dhc4_q8_fused_norm_down_silu_implILi{m}ELi{}EE", if st10 { 10 } else { 8 })),
+        |t, u| t.for_range_bool(u, 1..=8, |m_idx, st10| H::Dhc4Q8FusedNormDownSilu { m_idx, st10 }, |m, st10| format!("launch_dhc4_q8_fused_norm_down_silu_rowsILi{m}ELi{}EE", if st10 { 10 } else { 8 })),
     Dhc4Q8FusedUpGatedMix { m_idx: usize, sk_idx: usize } @ HcQsaPle [24] => m_idx * 3 + sk_idx ;
         |t, u| t.for_range_sk(u, 1..=8, &[1, 2, 3], |m_idx, sk_idx| H::Dhc4Q8FusedUpGatedMix { m_idx, sk_idx }, |m, sk| format!("launch_dhc4_q8_fused_up_gated_mix_implILi{m}ELi{sk}EE")),
     HcInputMix @ HcQsaPle ; sub1!(H::HcInputMix, "launch_hc_input_mix_implILi32ELi16EE"),

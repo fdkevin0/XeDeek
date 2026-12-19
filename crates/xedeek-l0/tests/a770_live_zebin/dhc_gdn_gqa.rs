@@ -949,3 +949,43 @@ fn live_a770_gdn_ping_pong_and_replay_match_sequential_state() {
     replay(3, &s3);
     g.finish();
 }
+
+#[test]
+#[ignore = "requires live Intel Arc A770 and compiled kernel objects"]
+fn live_a770_qwen4_dhc_verify_rows_match_decode() {
+    let mut g = GpuTestCtx::new();
+    const H: usize = 2048;
+    let dhc = Dhc4Fixture::new(&mut g, DhcWeightFormat::W4A16, 4, H, 256, 256, 1e-6);
+    let input = f16_vec(4 * H, 8951, 0.7);
+    g.write(dhc.d_x_hc, &input.repeat(4));
+    let mut run = |m: usize| {
+        MiscKernels::new(&g.catalog)
+            .dhc4_fused_2k(g.rt.compute().unwrap(), &dhc.args(m), None, &[])
+            .unwrap();
+        g.sync();
+        [
+            g.download::<u16>(dhc.d_normed, m * 4 * H),
+            g.download::<u16>(dhc.d_out_post, m * 8),
+            g.download::<u16>(dhc.d_mid_pad, m * 256),
+            g.download::<u16>(dhc.d_out_mixed, m * H),
+        ]
+    };
+    let single = run(1);
+    let mut compare = |m| {
+        let results = run(m);
+        let check = |i: usize, name: &str| {
+            let n = results[i]
+                .iter()
+                .zip(single[i].iter().cycle())
+                .filter(|(x, y)| x != y)
+                .count();
+            assert_eq!(n, 0, "DHC M={m}, {name}");
+        };
+        check(0, "RMSNorm");
+        check(1, "inject weights");
+        check(2, "down");
+        check(3, "mixed");
+    };
+    compare(2);
+    g.finish();
+}
