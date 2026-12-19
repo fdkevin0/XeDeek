@@ -2077,34 +2077,9 @@ sycl::event launch_moe_router_stage1_with_shared_gu_impl(
           moe_shared_gu_m1_wg(nt, s, num_k_groups, num_sh_tiles, x, shared_gu_qw, shared_gu_sc,
                               shared_mid);
         } else {
-          const int kg_begin = (s * num_k_groups) / kSharedSplitK;
-          const int kg_end = ((s + 1) * num_k_groups) / kSharedSplitK;
-          const uint32_t my_base = static_cast<uint32_t>(s) * kThreadSlmBytes;
-          const size_t h_sz = static_cast<size_t>(hidden);
-#pragma nounroll
-          for (int branch = 0; branch < 2; ++branch) {
-            const size_t w_base = static_cast<size_t>(2 * nt + branch) * num_k_groups * 256u;
-            const size_t s_base = static_cast<size_t>(2 * nt + branch) * num_k_groups * kTileN;
-            esimd::simd<float, kTileN> acc[M_TILE];
-#pragma unroll
-            for (int r = 0; r < M_TILE; ++r) acc[r] = 0.0f;
-            if (nt < num_sh_tiles && kg_begin < kg_end) {
-              for (int kg = kg_begin; kg < kg_end; ++kg) {
-                const uint32_t* w_ptr = shared_gu_qw + w_base + static_cast<size_t>(kg) * 256u;
-                kernels::moe_detail::w4a16_mtile_accumulate<M_TILE>(
-                    x, h_sz, static_cast<size_t>(kg) * kGroup, w_ptr,
-                    shared_gu_sc + s_base + static_cast<size_t>(kg) * kTileN, kScaleProps, acc);
-              }
-            }
-            const uint32_t branch_off = (branch == 0) ? 0u : kBranchBytes;
-#pragma unroll
-            for (int r = 0; r < M_TILE; ++r) {
-              esimd::slm_block_store<float, kTileN>(
-                  my_base + branch_off + static_cast<uint32_t>(r) * kRowBytes, acc[r]);
-            }
-          }
-          moe_shared_gu_reduce_silu<M_TILE>(s, nt, num_sh_tiles, kRowBytes, kBranchBytes,
-                                            kThreadSlmBytes, shared_mid, sh_inter);
+          kernels::moe_detail::w4a16_shared_gu_rows<M_TILE, kSharedSplitK>(
+              lid, 0, s, nt, num_k_groups, num_sh_tiles, shared_gu_qw, x, hidden, shared_gu_sc,
+              shared_mid, sh_inter, kScaleProps);
         }
       });
 }

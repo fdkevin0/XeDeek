@@ -476,6 +476,44 @@ XEDEEK_ESIMD_INLINE void w4a16_mtile_accumulate(const sycl::half* x, size_t k_st
   }
 }
 
+// Store one branch at a time so gate and up partial sums never compete for registers.
+template <int M_TILE, int SPLIT_K, typename SProps>
+XEDEEK_ESIMD_INLINE void w4a16_shared_gu_rows(
+    int lid, int local_nt, int s, int nt, int num_k_groups, int num_tiles, const uint32_t* qw,
+    const sycl::half* x, int hidden, const sycl::half* sc, sycl::half* mid, int inter, SProps props) {
+  static_assert(M_TILE <= SPLIT_K);
+  constexpr uint32_t kRowBytes = 16u * sizeof(float);
+  constexpr uint32_t kBranchBytes = M_TILE * kRowBytes;
+  constexpr uint32_t kThreadBytes = 2u * kBranchBytes;
+  if (nt < num_tiles) {
+    const int begin = (s * num_k_groups) / SPLIT_K;
+    const int end = ((s + 1) * num_k_groups) / SPLIT_K;
+#pragma nounroll
+    for (int branch = 0; branch < 2; ++branch) {
+      const size_t base = static_cast<size_t>(2 * nt + branch) * num_k_groups;
+      esimd::simd<float, 16> acc[M_TILE];
+#pragma unroll
+      for (int r = 0; r < M_TILE; ++r) acc[r] = 0.0f;
+      for (int kg = begin; kg < end; ++kg) {
+        w4a16_mtile_accumulate<M_TILE>(x, hidden, static_cast<size_t>(kg) * 128u,
+                                      qw + (base + kg) * 256u, sc + (base + kg) * 16u, props, acc);
+      }
+      const uint32_t off = lid * kThreadBytes + branch * kBranchBytes;
+#pragma unroll
+      for (int r = 0; r < M_TILE; ++r)
+        esimd::slm_block_store<float, 16>(off + r * kRowBytes, acc[r]);
+    }
+  }
+  esimd::barrier();
+  if (s < M_TILE && nt < num_tiles) {
+    const uint32_t off = local_nt * SPLIT_K * kThreadBytes + s * kRowBytes;
+    const auto gate = slm_reduce_splitk_vec16<SPLIT_K>(off, kThreadBytes);
+    const auto up = slm_reduce_splitk_vec16<SPLIT_K>(off + kBranchBytes, kThreadBytes);
+    esimd::block_store<sycl::half, 16>(
+        mid + static_cast<size_t>(s) * inter + nt * 16, eval_swiglu16<false>(gate, up, 0.0f, 0.0f));
+  }
+}
+
 // ---------------------------------------------------------------------------
 // W3A16_G64 (2+1 Split-Plane) Decode & VNNI Unpack Primitives
 // ---------------------------------------------------------------------------

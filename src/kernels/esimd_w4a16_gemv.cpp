@@ -653,9 +653,12 @@ inline sycl::event launch_fused_gate_up_silu_verify_slm(sycl::queue& q, const sy
         splitk_tile_bounds<SPLIT_K, kWgTiles>(item, num_k_groups, lid, local_nt, s, nt, kg_begin,
                                               kg_end);
 
-        esimd::simd<float, kTileN> gate[M_TILE], up[M_TILE];
-#pragma unroll
-        for (int r = 0; r < M_TILE; ++r) gate[r] = up[r] = 0.0f;
+        if constexpr (M_TILE <= 4) {
+          w4a16_shared_gu_rows<M_TILE, SPLIT_K>(lid, local_nt, s, nt, num_k_groups, num_tiles,
+                                                qw_interleaved, x, hidden, sc_interleaved, out_mid,
+                                                inter, kWeightProps);
+          return;
+        }
         esimd::simd<float, M_TILE * 8> g0 = 0.0f, g1 = 0.0f;
         esimd::simd<float, M_TILE * 8> u0 = 0.0f, u1 = 0.0f;
 
@@ -669,20 +672,6 @@ inline sycl::event launch_fused_gate_up_silu_verify_slm(sycl::queue& q, const sy
           for (int kg = kg_begin; kg < kg_end; ++kg) {
             const uint32_t* gw_ptr = qw_interleaved + gate_w_base + static_cast<size_t>(kg) * 256u;
             const uint32_t* uw_ptr = qw_interleaved + up_w_base + static_cast<size_t>(kg) * 256u;
-
-            if constexpr (M_TILE <= 4) {
-              // Keep x before hidden in the Level Zero argument list.
-              const sycl::half* x_base = x;
-              const size_t stride = static_cast<size_t>(hidden);
-              const size_t k_off = static_cast<size_t>(kg) * kGroup;
-              const size_t s_off = static_cast<size_t>(kg) * kTileN;
-              w4a16_mtile_accumulate<M_TILE>(x_base, stride, k_off, gw_ptr,
-                                             sc_interleaved + gate_s_base + s_off, kWeightProps,
-                                             gate);
-              w4a16_mtile_accumulate<M_TILE>(x_base, stride, k_off, uw_ptr,
-                                             sc_interleaved + up_s_base + s_off, kWeightProps, up);
-              continue;
-            }
 
             esimd::simd<float, M_TILE * 8> gg0 = 0.0f, gg1 = 0.0f;
             esimd::simd<float, M_TILE * 8> gu0 = 0.0f, gu1 = 0.0f;
@@ -726,13 +715,8 @@ inline sycl::event launch_fused_gate_up_silu_verify_slm(sycl::queue& q, const sy
         slm_reduce_pair_rows_splitk<M_TILE, SPLIT_K>(
             lid, local_nt, s, nt < num_tiles, M_TILE, false,
             [&](int r, esimd::simd<float, 16>& gv, esimd::simd<float, 16>& uv) XEDEEK_ESIMD_LAMBDA {
-              if constexpr (M_TILE <= 4) {
-                gv = gate[r];
-                uv = up[r];
-              } else {
-                gv = join_dpas_row16(g0, g1, r);
-                uv = join_dpas_row16(u0, u1, r);
-              }
+              gv = join_dpas_row16(g0, g1, r);
+              uv = join_dpas_row16(u0, u1, r);
             },
             [&](int r, esimd::simd<float, 16> gv, esimd::simd<float, 16> uv) XEDEEK_ESIMD_LAMBDA {
               esimd::block_store<sycl::half, 16>(
