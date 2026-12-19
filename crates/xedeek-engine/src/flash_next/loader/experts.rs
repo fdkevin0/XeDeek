@@ -248,6 +248,50 @@ mod tests {
 
     #[test]
     #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model"]
+    fn waterfilled_layers_preserve_prefill_logits() -> Result<(), EngineError> {
+        let dir = PathBuf::from(std::env::var_os("XEDEEK_TEST_MODEL_DIR").expect("model root"))
+            .join("qwen4-35b-a3b");
+        let cache = tempfile::tempdir().unwrap();
+        let opts = FlashNextLoadOptions {
+            hot_experts_per_layer: Some(237),
+            enable_eplb: false,
+            kv_cache_dir: Some(cache.path().to_owned()),
+            ..FlashNextLoadOptions::default()
+        };
+        let prompt: [i32; 512] = std::array::from_fn(|i| 100 + i as i32);
+        let prefill = |model: &mut LoadedModel| -> Result<Vec<u32>, EngineError> {
+            let (_, logits) = prefill_tokens(model, &prompt, 0, true, true)?;
+            let logits = logits.unwrap();
+            assert_eq!(logits.len(), model.config.active_lm_head_vocab as usize);
+            Ok(logits.into_iter().map(f32::to_bits).collect())
+        };
+        let mut model = load_flash_next_model(&dir, &opts)?;
+        let reference = prefill(&mut model)?;
+        let ne = model.config.num_experts;
+        let mut counts = vec![1; (ne * model.config.num_hidden_layers) as usize];
+        counts[..ne as usize].fill(2);
+        model.residency.seed_lifetime_counts(&counts, 0);
+        crate::policy::hot_order::save_persisted_hot_order(
+            model.hot_order_path.as_deref().unwrap(),
+            &model.residency,
+        )?;
+        drop(model);
+
+        let mut reloaded = load_flash_next_model(&dir, &opts)?;
+        assert_eq!(reloaded.layer_hot_caps[0], ne);
+        assert!(reloaded.has_indirect_experts());
+        assert_eq!(
+            prefill(&mut reloaded)?
+                .iter()
+                .zip(reference)
+                .position(|(a, b)| *a != b),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model"]
     fn moving_an_active_expert_preserves_every_target_logit() -> Result<(), EngineError> {
         let dir = PathBuf::from(std::env::var_os("XEDEEK_TEST_MODEL_DIR").expect("model root"));
         let opts = FlashNextLoadOptions {
