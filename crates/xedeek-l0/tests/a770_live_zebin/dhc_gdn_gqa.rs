@@ -815,7 +815,7 @@ fn live_a770_gdn_ping_pong_and_replay_match_sequential_state() {
     let ring = g.upload(&f16_vec(4 * C, 31, 0.5));
     let a_log = g.upload(&f32_vec(NV, 0, 0.3, -0.5));
     let dt = g.upload(&f32_vec(NV, 4, 0.1, 0.0));
-    let norm = g.upload(&f16_vec(128, 5, 0.3));
+    let norm = g.upload(&f32_vec(128, 5, 0.3, 0.9));
     let s0 = f32_vec(S, 7, 0.7, 0.0);
 
     let state = g.upload(&s0);
