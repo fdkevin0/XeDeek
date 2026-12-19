@@ -401,8 +401,9 @@ impl MoeKernels<'_> {
             p.hidden,
             p.inter
         );
+        // Splitting a dot product into more partial sums than decode changes FP16 residuals.
         let (num_kg, sk, sk_idx, wg_tiles, num_n_tiles) =
-            w4_down_geom(p.hidden, p.inter, p.split_k, 4);
+            w4_down_geom(p.hidden, p.inter, p.split_k, 2);
         let key = if p.m == 2 {
             HotKernel::MoeW4a16DownM2HcInject { sk_idx }
         } else {
