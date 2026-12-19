@@ -1,4 +1,4 @@
-//! `M=2..8` speculative target verification (`verify_batch_topk64`),
+//! `M=1..8` speculative target verification (`verify_batch_topk64`),
 //! 1-launch GDN + QSA/PLE/KV rollback (`commit_verify`), and chunked prompt aux capture.
 
 use super::mtp_runner::Qwen4MtpRunner;
@@ -491,4 +491,53 @@ fn run_pre_moe_attn_or_gdn(
         fuse_hc.1,
         fuse_hc.2,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        forward_single_token, load_flash_next_model, prefill_tokens, FlashNextLoadOptions,
+    };
+    use std::path::PathBuf;
+
+    #[test]
+    #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model"]
+    fn single_row_verify_matches_decode_and_only_counts_accepted_routes() -> Result<(), EngineError>
+    {
+        let dir = PathBuf::from(std::env::var_os("XEDEEK_TEST_MODEL_DIR").expect("model root"));
+        let opts = FlashNextLoadOptions {
+            hot_experts_per_layer: Some(128),
+            enable_eplb: false,
+            ..FlashNextLoadOptions::default()
+        };
+        let mut model = load_flash_next_model(dir.join("qwen4-35b-a3b"), &opts)?;
+        let mut ws = VerifyWorkspace::new();
+        ws.ensure_allocated(&mut model, &[])?;
+        let prompt = [100, 101, 102, 103, 104, 105, 106, 107];
+        let (tok, _) = prefill_tokens(&mut model, &prompt, 0, true, false)?;
+        let pos = prompt.len();
+        let history = model.tok_hist;
+        let routed = model.residency.stats(0)?.total_routed;
+        let top_k = u64::from(model.config.num_experts_per_tok);
+        let mut vals = [0.0; GPU_VERIFY_TOPK];
+        let mut ids = [0; GPU_VERIFY_TOPK];
+
+        verify_batch_topk64(&mut model, &mut ws, &[tok], pos, &mut vals, &mut ids)?;
+        assert_eq!(model.residency.stats(0)?.total_routed, routed);
+        commit_verify(&mut model, &mut ws, 0)?;
+        assert_eq!(model.residency.stats(0)?.total_routed, routed);
+        assert_eq!(model.tok_hist, history);
+        assert_eq!(model.kv_alloc.allocated_tokens(), pos);
+
+        let (next, logits) = forward_single_token(&mut model, tok, pos, true, true, false, false)?;
+        assert_eq!(ids[0], next);
+        assert_eq!(vals[0].to_bits(), logits.unwrap()[next as usize].to_bits());
+
+        verify_batch_argmax(&mut model, &mut ws, &[next], pos + 1, &mut ids)?;
+        assert_eq!(model.residency.stats(0)?.decode_routed, top_k);
+        commit_verify(&mut model, &mut ws, 1)?;
+        assert_eq!(model.residency.stats(0)?.decode_routed, 2 * top_k);
+        Ok(())
+    }
 }

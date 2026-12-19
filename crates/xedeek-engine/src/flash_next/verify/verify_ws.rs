@@ -1,4 +1,4 @@
-//! Standalone lazy `VerifyWorkspace` (`0 B` VRAM when unused) for `M=2..8`
+//! Standalone lazy `VerifyWorkspace` (`0 B` VRAM when unused) for `M=1..8`
 //! speculative verification, device-side hot MoE batch grouping, and GDN/QSA/PLE rollback.
 
 use crate::policy::{eplb::EplbRounds, SwapDecision};
@@ -6,6 +6,7 @@ use xedeek_l0::{DeviceBuffer, Event, EventPool, GdnKernels, PinnedHostBuffer};
 
 use crate::causal_target::{capture_aux_slice, ExpertQuant};
 use crate::dflash2::runner::DFlash2Runner;
+use crate::flash_next::decode::moe::{run_single_moe_step, SingleMoeRoutes};
 use crate::flash_next::decode::{run_batched_moe_step, BatchMoeStepOpts};
 use crate::flash_next::kernels::qsa_indexer_prep_qk;
 use crate::flash_next::loader::experts::{execute_expert_swap, ExpertSwapMode};
@@ -606,6 +607,24 @@ impl VerifyWorkspace {
         m: usize,
         record_replay: bool,
     ) -> Result<(), EngineError> {
+        let gpu = self
+            .gpu
+            .as_mut()
+            .ok_or_else(|| EngineError::Runtime("VerifyWorkspace uninitialized".into()))?;
+        // The grouped down projection rounds intermediate results differently at M=1.
+        if m == 1 {
+            // Order slot reads after the previous round's copy-queue promotion.
+            if self.promo_ev_pending {
+                model.runtime.compute()?.barrier(None, &[&model.ev_promo])?;
+                self.promo_ev_pending = false;
+            }
+            let routes = if record_replay {
+                SingleMoeRoutes::Verify(&mut self.last_verify_routes[layer * MAX_VERIFY_M])
+            } else {
+                SingleMoeRoutes::Prefill
+            };
+            return run_single_moe_step(model, layer, routes);
+        }
         let top_k = model.config.num_experts_per_tok;
         let opts = BatchMoeStepOpts {
             layer,
@@ -614,10 +633,6 @@ impl VerifyWorkspace {
             fuse_hc_inject: model.dn_quant == ExpertQuant::W4A16G128 && model.config.hc_count == 4,
             record_metrics: record_replay,
         };
-        let gpu = self
-            .gpu
-            .as_mut()
-            .ok_or_else(|| EngineError::Runtime("VerifyWorkspace uninitialized".into()))?;
         let routes = &mut self.last_verify_routes;
         run_batched_moe_step(
             model,

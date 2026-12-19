@@ -19,10 +19,10 @@ use crate::flash_next::model_types::{
 pub(crate) use crate::flash_next::moe_exec::MAX_COLD_GROUPS;
 use crate::flash_next::moe_exec::{eval_cold_experts_batch, eval_cold_experts_m1};
 use crate::flash_next::moe_packs::{
-    RoutedPack, BATCH_ROUTED_KEFF_OFF, BATCH_ROUTED_WTS_OFF, DEV_HOT_META_GROUP_CNT_OFF,
-    DEV_HOT_META_GROUP_PAIRS_OFF, DEV_HOT_META_GROUP_SLOTS_OFF, DEV_HOT_META_GROUP_TOKS_OFF,
-    DEV_HOT_META_GROUP_WTS_OFF, DEV_HOT_META_TOK_CNT_OFF, DEV_HOT_META_TOK_PAIRS_OFF,
-    MAX_ROUTED_EXPERTS_CAP, SIZEOF_BATCH_ROUTED_PACK,
+    RoutedPack, VerifyRouteEntry, BATCH_ROUTED_KEFF_OFF, BATCH_ROUTED_WTS_OFF,
+    DEV_HOT_META_GROUP_CNT_OFF, DEV_HOT_META_GROUP_PAIRS_OFF, DEV_HOT_META_GROUP_SLOTS_OFF,
+    DEV_HOT_META_GROUP_TOKS_OFF, DEV_HOT_META_GROUP_WTS_OFF, DEV_HOT_META_TOK_CNT_OFF,
+    DEV_HOT_META_TOK_PAIRS_OFF, MAX_ROUTED_EXPERTS_CAP, SIZEOF_BATCH_ROUTED_PACK,
 };
 use crate::linear_dispatch::{
     dispatch_moe_dn_grouped, dispatch_moe_dn_m1, dispatch_moe_gu_grouped, dispatch_moe_gu_m1,
@@ -254,12 +254,34 @@ pub(super) fn run_moe_m1(
     is_prefill: bool,
     promo_ev_pending: &mut bool,
 ) -> Result<(), EngineError> {
+    let routes = if is_prefill {
+        SingleMoeRoutes::Prefill
+    } else {
+        SingleMoeRoutes::Decode {
+            promo_pending: (allow_eplb && model.enable_eplb).then_some(promo_ev_pending),
+        }
+    };
+    run_single_moe_step(model, layer, routes)
+}
+
+/// Only ordinary decode can promote immediately. A verified row can still be rejected.
+pub(crate) enum SingleMoeRoutes<'a> {
+    Prefill,
+    Decode { promo_pending: Option<&'a mut bool> },
+    Verify(&'a mut VerifyRouteEntry),
+}
+
+pub(crate) fn run_single_moe_step(
+    model: &mut LoadedModel,
+    layer: usize,
+    routes: SingleMoeRoutes<'_>,
+) -> Result<(), EngineError> {
     let lcap = model.layer_hot_caps[layer] as usize;
     match MoeLayerMode::for_layer(lcap, model.config.num_experts as usize) {
-        MoeLayerMode::ResidentGpu => run_moe_m1_resident(model, layer, is_prefill),
-        MoeLayerMode::HybridOffload => {
-            run_moe_m1_hybrid(model, layer, allow_eplb, is_prefill, promo_ev_pending)
+        MoeLayerMode::ResidentGpu => {
+            run_moe_m1_resident(model, layer, matches!(routes, SingleMoeRoutes::Prefill))
         }
+        MoeLayerMode::HybridOffload => run_moe_m1_hybrid(model, layer, routes),
     }
 }
 
@@ -318,10 +340,10 @@ fn run_moe_m1_resident(
 fn run_moe_m1_hybrid(
     model: &mut LoadedModel,
     layer: usize,
-    allow_eplb: bool,
-    is_prefill: bool,
-    promo_ev_pending: &mut bool,
+    mut routes: SingleMoeRoutes<'_>,
 ) -> Result<(), EngineError> {
+    let is_prefill = matches!(routes, SingleMoeRoutes::Prefill);
+    let is_verify = matches!(routes, SingleMoeRoutes::Verify(_));
     let hidden = model.config.hidden_size as i32;
     let top_k = model.config.num_experts_per_tok as i32;
     let num_e = model.config.num_experts as i32;
@@ -398,16 +420,21 @@ fn run_moe_m1_hybrid(
 
     let (mut cold_eids, mut cold_wts, mut hot_cnt) =
         (Vec::with_capacity(k_eff), Vec::with_capacity(k_eff), 0u64);
-    if is_prefill {
-        model
-            .residency
-            .record_prefill_token(layer as u32, &rp.ids[..k_eff], top_k as u32)?;
-    } else {
-        model
-            .residency
-            .record_decode_round(layer as u32, &rp.ids[..k_eff], 1, top_k as usize)?;
+    let ids = &rp.ids[..k_eff];
+    match &mut routes {
+        SingleMoeRoutes::Prefill => {
+            model
+                .residency
+                .record_prefill_token(layer as u32, ids, top_k as u32)?;
+        }
+        SingleMoeRoutes::Decode { .. } => {
+            model
+                .residency
+                .record_decode_round(layer as u32, ids, 1, top_k as usize)?;
+        }
+        SingleMoeRoutes::Verify(entry) => entry.capture(ids),
     }
-    for (&eid, &wt) in rp.ids[..k_eff].iter().zip(rp.wts[..k_eff].iter()) {
+    for (&eid, &wt) in ids.iter().zip(rp.wts[..k_eff].iter()) {
         if eid >= num_e {
             return Err(EngineError::Runtime(format!(
                 "router returned out-of-range expert id {eid} (num_e={num_e}) at layer={layer} k_eff={k_eff} ids={:?} wts={:?}",
@@ -428,7 +455,7 @@ fn run_moe_m1_hybrid(
     let has_cold = !cold_eids.is_empty();
     model.step_tracker.record_moe_step(
         !is_prefill,
-        false,
+        is_verify,
         hot_cnt,
         cold_eids.len() as u64,
         cold_eids.len() as u64,
@@ -496,7 +523,10 @@ fn run_moe_m1_hybrid(
         inject_moe_residual(model, layer, 1, true, has_cold)?;
     }
 
-    if allow_eplb && !is_prefill && model.enable_eplb {
+    if let SingleMoeRoutes::Decode {
+        promo_pending: Some(promo_ev_pending),
+    } = routes
+    {
         maybe_apply_eplb_swap(model, layer, promo_ev_pending)?;
     }
     Ok(())
