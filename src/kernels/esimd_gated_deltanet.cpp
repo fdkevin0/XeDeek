@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/esimd/math.hpp>
 #include <sycl/sycl.hpp>
 
 #include "kernels/esimd_abi_types.hpp"
@@ -89,9 +90,15 @@ ESIMD_INLINE void gdn_state_row_update(esimd::simd<float, 64>& s0, esimd::simd<f
                                        const esimd::simd<float, 64>& k0,
                                        const esimd::simd<float, 64>& k1, float g, float beta,
                                        float v_val) {
+  using sycl::ext::intel::experimental::esimd::fma;
+  const esimd::simd<float, 64> decay = g;
+  const esimd::simd<float, 64> zero = 0.0f;
+  // Match the hoisted M=1 decay. Explicit FMA fixes where K*g rounds in verify and replay.
+  const auto kg0 = fma(k0, decay, zero);
+  const auto kg1 = fma(k1, decay, zero);
+  const float kv_mem = esimd::reduce<float>(fma(s1, kg1, s0 * kg0), std::plus<>{});
   s0 *= g;
   s1 *= g;
-  const float kv_mem = esimd::reduce<float>(s0 * k0 + s1 * k1, std::plus<>{});
   const float delta = (v_val - kv_mem) * beta;
   s0 += delta * k0;
   s1 += delta * k1;

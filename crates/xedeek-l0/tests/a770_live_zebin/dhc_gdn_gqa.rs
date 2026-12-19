@@ -800,3 +800,141 @@ fn live_a770_gqa_sparse_split_parity() {
     }
     g.finish();
 }
+
+#[test]
+#[ignore = "requires live Intel Arc A770 and compiled kernel objects"]
+fn live_a770_gdn_ping_pong_and_replay_match_sequential_state() {
+    let mut g = GpuTestCtx::new();
+    const NK: usize = 4;
+    const NV: usize = 12;
+    const V: usize = NV * 128;
+    const C: usize = (2 * NK + NV) * 128;
+    const S: usize = V * 128;
+    let conv_w = g.upload(&f32_vec(4 * C, 3, 0.4, 0.0));
+    let snap = g.upload(&f16_vec(4 * C, 31, 0.5));
+    let ring = g.upload(&f16_vec(4 * C, 31, 0.5));
+    let a_log = g.upload(&f32_vec(NV, 0, 0.3, -0.5));
+    let dt = g.upload(&f32_vec(NV, 4, 0.1, 0.0));
+    let norm = g.upload(&f16_vec(128, 5, 0.3));
+    let s0 = f32_vec(S, 7, 0.7, 0.0);
+
+    let state = g.upload(&s0);
+    let temp = g.alloc(4 * S);
+    let inp = g.upload(&f16_vec(4 * C, 2000, 0.8));
+    let q = g.alloc(4 * C * 2);
+    let z = g.upload(&f16_vec(4 * V, 200, 1.0));
+    let a = g.upload(&f16_vec(4 * NV, 300, 0.6));
+    let b = g.upload(&f16_vec(4 * NV, 400, 0.6));
+    let out = g.alloc(4 * V * 2);
+    let ptrs = g.upload(
+        &[
+            conv_w.addr.to_le_bytes(),
+            a_log.addr.to_le_bytes(),
+            dt.addr.to_le_bytes(),
+        ]
+        .concat(),
+    );
+    let params = |t: usize, m: i32| GdnRecurrentArgs {
+        qkv_conv: q.addr + (t * C * 2) as u64,
+        z: Some(z.addr + (t * V * 2) as u64),
+        a: a.addr + (t * NV * 2) as u64,
+        b: b.addr + (t * NV * 2) as u64,
+        a_log: a_log.addr,
+        dt_bias: dt.addr,
+        norm_w: norm.addr,
+        rec_state: state.addr,
+        out: out.addr + (t * V * 2) as u64,
+        m,
+        num_k_heads: NK as i32,
+        num_v_heads: NV as i32,
+        eps: 1e-6,
+        q_scale: 0.088_388_35,
+        gate_type: AttnGateType::Sigmoid,
+    };
+    let cat = Rc::clone(&g.catalog);
+    let gdn = GdnKernels::new(&cat);
+    gdn.gdn_conv1d_silu(
+        g.rt.compute().unwrap(),
+        &GdnConv1dArgs {
+            qkv_in: inp.addr,
+            conv_w: conv_w.addr,
+            conv_bias: None,
+            conv_state: ring.addr,
+            qkv_out: q.addr,
+            m: 4,
+            channels: C as i32,
+            ring_pos_imm: 2,
+            ring_pos_dev: None,
+        },
+        None,
+        &[],
+    )
+    .unwrap();
+    let mut step = |t| {
+        gdn.gdn_recurrent_step(g.rt.compute().unwrap(), &params(t, 1), None, &[])
+            .unwrap();
+        g.sync();
+        g.download::<f32>(state, S)
+    };
+    let s1 = step(0);
+    let s2 = step(1);
+    let s3 = step(2);
+    let s4 = step(3);
+    let check = |label: &str, expected: &[f32], got: Vec<f32>| {
+        let first = got
+            .iter()
+            .zip(expected)
+            .position(|(x, y)| x.to_bits() != y.to_bits());
+        assert_eq!(first, None, "{label} first state mismatch");
+    };
+    g.write(state, &s0);
+    gdn.gdn_recurrent_m2_pingpong(g.rt.compute().unwrap(), &params(0, 2), temp.addr, None, &[])
+        .unwrap();
+    g.sync();
+    check("M2 S1", &s1, g.download(state, S));
+    check("M2 S2", &s2, g.download(temp, S));
+
+    g.write(state, &s0);
+    gdn.gdn_recurrent_batched_pingpong(
+        g.rt.compute().unwrap(),
+        &params(0, 4),
+        temp.addr,
+        None,
+        &[],
+    )
+    .unwrap();
+    g.sync();
+    check("M4 S4", &s4, g.download(temp, S));
+    check("M4 source", &s0, g.download(state, S));
+
+    // Start two slots before the ring wraps, then reject the last one to three rows.
+    let mut replay = |n, expected: &[f32]| {
+        gdn.gdn_restore_and_replay_36l(
+            g.rt.compute().unwrap(),
+            snap.addr,
+            state.addr,
+            ring.addr,
+            temp.addr,
+            inp.addr,
+            a.addr,
+            b.addr,
+            ptrs.addr,
+            1,
+            n,
+            4,
+            2,
+            NK as i32,
+            NV as i32,
+            1e-6,
+            None,
+            &[],
+        )
+        .unwrap();
+        g.sync();
+        check(&format!("replay S{n}"), expected, g.download(temp, S));
+    };
+    replay(1, &s1);
+    replay(2, &s2);
+    replay(3, &s3);
+    g.finish();
+}
