@@ -30,6 +30,7 @@ rand_chacha.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros"] }
+xedeek-hf = { workspace = true, features = ["tokenizer"] }
 
 [lints]
 workspace = true

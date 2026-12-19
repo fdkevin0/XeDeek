@@ -6,8 +6,8 @@ use crate::flash_next::model_types::{BatchDecodeScratch, LoadedModel, MoeLayerMo
 use crate::flash_next::moe_packs::{GPU_VERIFY_TOPK, SIZEOF_BATCH_ROUTED_PACK};
 use crate::flash_next::runtime_ops::{ensure_kv_backing_for_range_slot, stage_token_embeddings};
 use crate::flash_next::runtime_ple_lm::{
-    begin_ple_prefetch_batch, launch_ple_gpu_batch, run_ple_batch_slots, stage_ple_host_batch,
-    PleSlotInput,
+    begin_ple_prefetch_batch, launch_ple_gpu_batch, run_ple_batch_slots, run_target_lm_head,
+    stage_ple_host_batch, PleSlotInput, TargetReadout,
 };
 use crate::flash_next::sparse_qsa::sparse_budget_for;
 use crate::policy::ExpertResidencyTracker;
@@ -27,7 +27,7 @@ use super::{
 /// writing Top-64 logits (`[B, 64]`) into `out_topk_vals` and `out_topk_ids`.
 ///
 /// Reuses `M = B` batched projections, HC/DHC, GPU Hot-MoE grouped kernels, CPU Cold-MoE, and LM
-/// Head `gpu_topk64_logits_f16` while dispatching single-sequence GDN and QSA state kernels via an
+/// Head Top-64 while dispatching single-sequence GDN and QSA state kernels via an
 /// async `for bi in 0..B` loop (`m = 1`, USM byte offsets).
 pub fn forward_batch_decode_slots(
     model: &mut LoadedModel,
@@ -272,7 +272,7 @@ pub fn forward_batch_decode_slots(
         true,
     )?;
 
-    let vocab = model.config.active_lm_head_vocab as i32;
+    run_target_lm_head(model, b_i32, TargetReadout::TopK64)?;
     let n_bytes = b * GPU_VERIFY_TOPK * 4;
     {
         let bs = model
@@ -280,17 +280,6 @@ pub fn forward_batch_decode_slots(
             .as_mut()
             .ok_or_else(|| EngineError::Runtime("batch_scratch not initialized".into()))?;
         let list = model.runtime.compute()?;
-        crate::lm_head::dispatch_lm_head_topk64_f16(
-            &model.catalog,
-            list,
-            &model.lm_head,
-            model.ws.norm.addr,
-            model.ws.logits_f16.addr,
-            model.ws.argmax_vals.addr,
-            model.ws.argmax_idxs.addr,
-            b_i32,
-            vocab,
-        )?;
         model.ws.argmax_vals.copy_d2h(
             &model.workspace_arena,
             list,

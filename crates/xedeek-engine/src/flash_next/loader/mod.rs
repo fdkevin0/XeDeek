@@ -377,7 +377,7 @@ pub fn load_flash_next_model(
     } else {
         opts.pcie_miss_cap
     };
-    let dims = (max_ctx, max_batch_size, dhc_lr, dhc_upk, pcie_miss_cap);
+    let dims = (max_ctx, dhc_lr, dhc_upk, pcie_miss_cap);
     let ep = lens.as_bytes_array();
     let fl = (tp.need_qkv_planar, nvfp4.0, nvfp4.1);
     let (workspace_arena, ws) = alloc_workspace(&cfg, &ctx, list, dims, ep, fl)?;

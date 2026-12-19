@@ -251,6 +251,72 @@ fn read_dev_i32(
     Ok(i32::from_le_bytes(b))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum TargetReadout {
+    Argmax,
+    TopK64,
+    Logits,
+}
+
+/// Preserve Q8 output precision across single-token, batch and speculative readouts.
+pub(crate) fn run_target_lm_head(
+    model: &mut LoadedModel,
+    m: i32,
+    readout: TargetReadout,
+) -> Result<(), EngineError> {
+    let (lm, ws, cat, list) = (
+        model.lm_head,
+        model.ws,
+        &model.catalog,
+        model.runtime.compute()?,
+    );
+    let (v, x, f32_out, f16_out) = (
+        lm.out_features,
+        ws.norm.addr,
+        ws.logits_f32.addr,
+        ws.logits_f16.addr,
+    );
+    let (out, vals, ids) = (ws.out_token.addr, ws.argmax_vals.addr, ws.argmax_idxs.addr);
+    list.set_profile_tag(OP_TAG_LM_HEAD_ARGMAX);
+    if lm.quant == WeightQuant::Q8G128 {
+        q8_lm_head(
+            cat,
+            list,
+            x,
+            lm.w.addr,
+            lm.s.addr,
+            f32_out,
+            m,
+            v,
+            lm.in_features,
+        )?;
+        let misc = xedeek_l0::MiscKernels::new(cat);
+        match readout {
+            TargetReadout::Argmax if v >= 32_768 => misc
+                .gpu_argmax_f32_2stage(list, f32_out, out, None, vals, ids, m, v, None, NO_WAIT)?,
+            TargetReadout::Argmax => {
+                misc.gpu_argmax_f32_single(list, f32_out, out, None, m, v, None, NO_WAIT)?;
+            }
+            TargetReadout::TopK64 => {
+                crate::lm_head::gpu_topk64_logits_f32(cat, list, f32_out, vals, ids, m, v)?;
+            }
+            TargetReadout::Logits => {}
+        }
+    } else if matches!(readout, TargetReadout::TopK64) {
+        crate::lm_head::dispatch_lm_head_topk64_f16(cat, list, &lm, x, f16_out, vals, ids, m, v)?;
+    } else {
+        lm.linear_f16(cat, list, x, f16_out, m)?;
+        if matches!(readout, TargetReadout::Argmax) {
+            crate::lm_head::dispatch_f16_argmax(
+                cat, list, f16_out, out, None, vals, ids, m, v, false,
+            )?;
+        } else {
+            f16_to_f32(cat, list, f16_out, f32_out, m as u64 * v as u64)?;
+        }
+    }
+    Ok(())
+}
+
 /// Runs Final 4-stream collapse (`final_dhc` or mean `[0.25; 4]`) -> FinalNorm -> LM Head -> Argmax/Logits.
 ///
 /// `Q8_0` LM heads emit exact FP32 logits directly into `ws.logits_f32` (avoiding FP16 rounding ties),
@@ -282,65 +348,22 @@ pub fn run_last_token_lm_head(
         xedeek_l0::MiscKernels::new(cat).rmsnorm(l, xin, fnw, nrm, 1, h, eps, None, NO_WAIT)?;
     }
 
-    let lm = model.lm_head;
-    let (cat, arena, l) = (
-        &model.catalog,
-        &model.workspace_arena,
-        model.runtime.compute()?,
-    );
-    l.set_profile_tag(OP_TAG_LM_HEAD_ARGMAX);
-    if lm.quant == WeightQuant::Q8G128 {
-        q8_lm_head(
-            cat,
-            l,
-            ws.norm.addr,
-            lm.w.addr,
-            lm.s.addr,
-            ws.logits_f32.addr,
-            1,
-            lm.out_features,
-            lm.in_features,
-        )?;
-        if !want_logits {
-            let misc = xedeek_l0::MiscKernels::new(cat);
-            let (lf32, out, av, ai) = (
-                ws.logits_f32.addr,
-                ws.out_token.addr,
-                ws.argmax_vals.addr,
-                ws.argmax_idxs.addr,
-            );
-            if v >= 32_768 && lf32.is_multiple_of(64) {
-                misc.gpu_argmax_f32_2stage(l, lf32, out, None, av, ai, 1, v, None, NO_WAIT)?;
-            } else {
-                misc.gpu_argmax_f32_single(l, lf32, out, None, 1, v, None, NO_WAIT)?;
-            }
-            return read_dev_i32(arena, l, ws.out_token, &mut model.h_out_tok).map(|t| (t, None));
-        }
+    let readout = if want_logits {
+        TargetReadout::Logits
     } else {
-        lm.linear_f16(cat, l, ws.norm.addr, ws.logits_f16.addr, 1)?;
-        if !want_logits {
-            crate::lm_head::dispatch_f16_argmax(
-                cat,
-                l,
-                ws.logits_f16.addr,
-                ws.out_token.addr,
-                None,
-                ws.argmax_vals.addr,
-                ws.argmax_idxs.addr,
-                1,
-                v,
-                false,
-            )?;
-            return read_dev_i32(arena, l, ws.out_token, &mut model.h_out_tok).map(|t| (t, None));
-        }
-        f16_to_f32(cat, l, ws.logits_f16.addr, ws.logits_f32.addr, v as u64)?;
+        TargetReadout::Argmax
+    };
+    run_target_lm_head(model, 1, readout)?;
+    let (arena, l) = (&model.workspace_arena, model.runtime.compute()?);
+    if !want_logits {
+        return read_dev_i32(arena, l, ws.out_token, &mut model.h_out_tok).map(|t| (t, None));
     }
     let (nb, h_log) = ((v as usize) * 4, &mut model.h_logits);
     ws.logits_f32
         .copy_d2h(arena, l, h_log, 0, nb, None, NO_WAIT)?;
     l.synchronize()?;
     let logits: Vec<f32> = bytemuck::cast_slice(&h_log.as_bytes()[..nb]).to_vec();
-    Ok((argmax_tie_smallest(&logits), want_logits.then_some(logits)))
+    Ok((argmax_tie_smallest(&logits), Some(logits)))
 }
 
 pub(crate) use crate::causal_target::argmax_tie_smallest;

@@ -210,11 +210,11 @@ pub(crate) fn alloc_workspace(
     cfg: &ModelConfig,
     ctx: &L0Context,
     list: &mut ImmediateList,
-    dims: (usize, usize, usize, usize, usize),
+    dims: (usize, usize, usize, usize),
     ep: [usize; 4],
     flags: (bool, bool, bool),
 ) -> Result<(DeviceArena, WorkspaceSlices), EngineError> {
-    let ((max_ctx, max_batch, dhc_lr, dhc_upk, cap), (need_planar, gn, dn)) = (dims, flags);
+    let ((max_ctx, dhc_lr, dhc_upk, cap), (need_planar, gn, dn)) = (dims, flags);
     let nz = |v: u32, d: usize| if v > 0 { v as usize } else { d };
     let (h, top_k, m, vocab) = (
         cfg.hidden_size as usize,
@@ -248,21 +248,19 @@ pub(crate) fn alloc_workspace(
         m * (cfg.qkv_dim() as usize) * 2,
         m * (cfg.q_dim() as usize) * 2,
     );
+    // LM projection follows the final mixer, so logits can reuse layer scratch.
+    let lf32 = MAX_VERIFY_M * vocab * 4;
     let phase_b = (3 * align64(h_b) + 2 * align64(hc_b))
         .max(2 * align64(hc_b) + align64(m * lr * 2) + align64(m * upk * 2))
         .max(align64(h_b) + 2 * align64(gqkv_b) + 2 * align64(gv_b) + 2 * align64(gvh_b))
         .max(align64(h_b) + align64(qkv_b) + 3 * align64(q_b) + align64(m * idx_d * 2))
-        .max(align64(m * top_k * h * 4));
+        .max(align64(m * top_k * h * 4))
+        .max(align64(lf32) + align64(MAX_VERIFY_M * vocab * 2));
     let gqa_b = xedeek_l0::AttnKernels::gqa_decode_256_split_scratch_bytes(
         MAX_VERIFY_M,
         cfg.num_attention_heads as usize,
     );
-    let (rp, lf16, lf32, m16) = (
-        max_ctx * half_rot * 4,
-        max_batch.clamp(1, MAX_VERIFY_M) * vocab * 2,
-        vocab * 4,
-        m * 16,
-    );
+    let (rp, m16) = (max_ctx * half_rot * 4, m * 16);
     let (mm, rl, sm) = (
         m * top_k * (cfg.moe_intermediate_size as usize) * 2,
         m * (cfg.num_experts as usize) * 4,
@@ -284,7 +282,7 @@ pub(crate) fn alloc_workspace(
     let opt_sz = |c: bool, n: usize| if c { n } else { 0 };
     let (
         mut a,
-        [rope_cos, rope_sin, x_hc, x_in, norm, hc_post, phase, gqa_split_scratch, qsa_q_idx, qsa_k_idx_causal, qsa_scores, qsa_indices, qsa_count, shared_mid, shared_out, shared_hc_post, moe_mid, moe_out, y_cpu, router_logits, routed_pack, hot_pack, logits_f32, logits_f16, out_token, argmax_vals, argmax_idxs, pcie_gu_qw, pcie_gu_sc, pcie_gu_gs, pcie_dn_qw, pcie_dn_sc, pcie_dn_gs, qkv_planar],
+        [rope_cos, rope_sin, x_hc, x_in, norm, hc_post, phase, gqa_split_scratch, qsa_q_idx, qsa_k_idx_causal, qsa_scores, qsa_indices, qsa_count, shared_mid, shared_out, shared_hc_post, moe_mid, moe_out, y_cpu, router_logits, routed_pack, hot_pack, out_token, argmax_vals, argmax_idxs, pcie_gu_qw, pcie_gu_sc, pcie_gu_gs, pcie_dn_qw, pcie_dn_sc, pcie_dn_gs, qkv_planar],
     ) = alloc_arena_slices(
         ctx,
         DeviceArena::for_device(ctx),
@@ -311,9 +309,7 @@ pub(crate) fn alloc_workspace(
             rl,
             rpk,
             hpk,
-            lf32,
-            lf16,
-            4,
+            MAX_VERIFY_M * 4,
             am,
             am,
             opt_sz(hp, cap * ep[0]),
@@ -338,6 +334,7 @@ pub(crate) fn alloc_workspace(
         phase_slices(phase, [h_b, gqkv_b, gqkv_b, gv_b, gvh_b, gvh_b, 0]);
     let [_, qkv, q_rot, attn_gate, attn_out, qsa_idx_qk_f16] =
         phase_slices(phase, [h_b, qkv_b, q_b, q_b, q_b, 0]);
+    let [logits_f32, logits_f16] = phase_slices(phase, [lf32, 0]);
     let ws = WorkspaceSlices {
         rope_cos,
         rope_sin,

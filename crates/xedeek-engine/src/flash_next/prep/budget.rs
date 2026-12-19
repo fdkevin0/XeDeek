@@ -413,6 +413,7 @@ pub fn estimate_vram_budget_slots(
         a_mh + 2 * (a(m * gdn_qkv * 2) + a(m * gdn_v * 2) + a(m * gdn_vh * 2)),
         a_mh + a(m * qkv_dim * 2) + 3 * a(m * q_dim * 2) + a(m * iqk_ws * 2),
         a(m * top_k * h * 4),
+        a(vm * vocab * 4) + a(vm * vocab * 2),
     ]
     .into_iter()
     .max()
@@ -428,9 +429,6 @@ pub fn estimate_vram_budget_slots(
             m * sh_ws * 2,
             m * top_k * inter * 2,
             m * num_e * 4,
-            vocab * 4,
-            vocab * 2,
-            vm * vocab * 2,
             vm * EAGLE3_MAX_AUX_LAYERS * h * 2,
         ]);
     if n_gdn > 0 {

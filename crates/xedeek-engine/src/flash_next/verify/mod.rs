@@ -14,7 +14,6 @@ use crate::dflash2::DFlash2Runner;
 use crate::flash_next::model_types::LoadedModel;
 use crate::EngineError;
 
-pub use target_verify::{prefill_prompt_with_aux, prefill_prompt_with_mtp};
 pub use verify_ws::VerifyWorkspace;
 
 /// Loads a [`DFlash2Runner`] HuggingFace directory into `model`'s `L0Context` (zero extra context).

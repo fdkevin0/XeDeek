@@ -28,6 +28,19 @@ xedeek bench serve --model qwen4-35b-a3b --base-url http://127.0.0.1:8080 --conc
 xedeek qualify --base-url http://127.0.0.1:8080 --model qwen4-35b-a3b --needle-ctx 16384
 ```
 
+### Qwen4 MTP checks
+
+Set `XEDEEK_TEST_MODEL_DIR` to the directory containing `qwen4-35b-a3b` and `XEDEEK_KERNELS_DIR` to the matching A770 pack. Run the GPU checks serially.
+
+```bash
+cargo test --release -p xedeek-engine --lib q8_verify_rows -- --ignored
+cargo test --release -p xedeek-engine --lib mtp_streams -- --ignored
+cargo test --release -p xedeek-engine --lib mtp_resumes -- --ignored
+cargo test --release -p xedeek-engine --test mtp_live qwen4_mtp_live_parity_and_acceptance -- --ignored --nocapture
+```
+
+The first three checks cover Q8 scores, first-token sampling with prefix caching, and recovery after draft KV exhaustion. The last run reports the first differing token and the actual K histogram under adaptive placement. It keeps the four original ID sequences and adds two prompts encoded with the model tokenizer. Read the parity column separately from the test exit status.
+
 ## Optional Python (`tools/`)
 
 ```bash
