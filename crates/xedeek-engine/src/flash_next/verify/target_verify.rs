@@ -371,7 +371,7 @@ fn run_pre_moe_attn_or_gdn(
                 let (s_cur, s_spec) = model.gdn_rec_pingpong_addrs(gl)?;
                 GdnRecurrentMode::PingPongBatched(s_cur, s_spec)
             }
-            GdnVerifyMode::Standard if m > 1 => GdnRecurrentMode::Chunked,
+            GdnVerifyMode::Standard if m > 1 && !record_replay => GdnRecurrentMode::Chunked,
             GdnVerifyMode::Standard => GdnRecurrentMode::Standard,
         };
         let rec_state_addr = model.layer_gdn_rec_addr(layer, 0);
@@ -538,6 +538,48 @@ mod tests {
         assert_eq!(model.residency.stats(0)?.decode_routed, top_k);
         commit_verify(&mut model, &mut ws, 1)?;
         assert_eq!(model.residency.stats(0)?.decode_routed, 2 * top_k);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model"]
+    fn wide_verify_gdn_state_matches_replay() -> Result<(), EngineError> {
+        let dir = PathBuf::from(std::env::var_os("XEDEEK_TEST_MODEL_DIR").expect("model root"));
+        let opts = FlashNextLoadOptions {
+            hot_experts_per_layer: Some(128),
+            enable_eplb: false,
+            ..FlashNextLoadOptions::default()
+        };
+        let mut model = load_flash_next_model(dir.join("qwen4-35b-a3b"), &opts)?;
+        let mut ws = VerifyWorkspace::new();
+        ws.ensure_allocated(&mut model, &[])?;
+        let prompt = [100, 101, 102, 103, 104, 105, 106, 107];
+        prefill_tokens(&mut model, &prompt, 0, false, false)?;
+        let tokens = [119, 120, 98, 102, 511, 72, 88, 109];
+        verify_batch_argmax(&mut model, &mut ws, &tokens, prompt.len(), &mut [0; 8])?;
+        let n = model.num_gdn_layers * model.gdn_rec_layer_bytes;
+        let mut states =
+            xedeek_l0::PinnedHostBuffer::alloc_aligned(model.runtime.context(), 2 * n)?;
+        let mut read = |model: &mut LoadedModel, offset| -> Result<(), EngineError> {
+            let list = model.runtime.compute()?;
+            model.gdn_rec_all.copy_d2h(
+                &model.state_arena,
+                list,
+                &mut states,
+                offset,
+                n,
+                None,
+                &[],
+            )?;
+            list.synchronize()?;
+            Ok(())
+        };
+        read(&mut model, 0)?;
+        // Replay exactly the projections that the forward pass consumed.
+        ws.restore_states(&mut model, tokens.len(), false)?;
+        read(&mut model, n)?;
+        let (forward, replay) = states.as_bytes()[..2 * n].split_at(n);
+        assert_eq!(forward.iter().zip(replay).position(|(x, y)| x != y), None);
         Ok(())
     }
 }
