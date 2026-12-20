@@ -102,6 +102,17 @@ impl<'a> SseEmitter<'a> {
         }
     }
 
+    fn decode_batch(
+        &mut self,
+        detok: &mut xedeek_hf::tokenizer::IncrementalDetokenizer<'_>,
+        ids: &[i32],
+    ) -> Result<String, xedeek_hf::tokenizer::TokenizerError> {
+        match &mut self.mode {
+            EmitterMode::Chat(c) => c.parser.decode(detok, ids),
+            EmitterMode::Text { .. } => detok.push(ids),
+        }
+    }
+
     fn emit_batch(
         &mut self,
         text: &str,
@@ -431,7 +442,7 @@ async fn drain_token_stream(
     cancel: &CancellationToken,
     mut sink: DrainSink<'_, '_>,
 ) -> DrainOutcome {
-    let mut detok = session.new_detokenizer();
+    let mut detok = session.new_detokenizer(matches!(req.format, ResponseFormat::Chat(_)));
     let mut holdback = StopHoldback::new(req.stop_sequences.clone());
     let mut t_first: Option<Instant> = None;
 
@@ -474,7 +485,7 @@ async fn drain_token_stream(
 
         match &mut sink {
             DrainSink::Sse { tx, emitter } => {
-                if let Ok(delta) = detok.push(&batch.tokens) {
+                if let Ok(delta) = emitter.decode_batch(&mut detok, &batch.tokens) {
                     let safe = holdback.push(&delta);
                     let lp = if holdback.hit_stop() {
                         &[][..]
@@ -594,7 +605,6 @@ pub(crate) fn spawn_sse_response(
                                 &final_metrics.generated,
                                 req.effective_eos_id,
                                 &req.effective_stop_token_ids,
-                                req.initially_in_think,
                             );
                         }
                     }
@@ -783,7 +793,24 @@ pub(crate) async fn finish_non_streaming(
         };
     }
 
-    let mut raw_content = session.decode_tokens(&m.generated);
+    let mut parser = match req.format {
+        ResponseFormat::Chat(style) => Some(ChatStreamParser::new(
+            style,
+            req.initially_in_think,
+            req.has_tools,
+        )),
+        ResponseFormat::TextCompletion => None,
+    };
+    let mut raw_content = if let Some(parser) = &mut parser {
+        let mut decoder = session.new_detokenizer(true);
+        let mut text = parser
+            .decode(&mut decoder, &m.generated)
+            .unwrap_or_default();
+        text.push_str(&decoder.flush().unwrap_or_default());
+        text
+    } else {
+        session.decode_tokens(&m.generated, false)
+    };
     let mut truncated_by_stop = false;
     if let Some(pos) = (!req.stop_sequences.is_empty())
         .then(|| find_earliest_stop(&raw_content, &req.stop_sequences))
@@ -820,8 +847,8 @@ pub(crate) async fn finish_non_streaming(
     let (object, choice, finish_reason, logged_content, logged_reasoning, logged_tc) = match req
         .format
     {
-        ResponseFormat::Chat(style) => {
-            let mut parser = ChatStreamParser::new(style, req.initially_in_think, req.has_tools);
+        ResponseFormat::Chat(_) => {
+            let mut parser = parser.expect("chat decoder created for chat response");
             let (a, b) = (parser.push(&raw_content), parser.flush());
             let reasoning = format!("{}{}", a.reasoning, b.reasoning);
             let raw_cached = format!("{}{}", a.raw_content, b.raw_content);
@@ -839,7 +866,6 @@ pub(crate) async fn finish_non_streaming(
                     &m.generated,
                     req.effective_eos_id,
                     &req.effective_stop_token_ids,
-                    req.initially_in_think,
                 );
             }
 

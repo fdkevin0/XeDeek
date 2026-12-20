@@ -23,3 +23,5 @@ xedeek use qwen4-35b-a3b && xedeek chat "Hello"   # or: xedeek tui
 [Models & Benchmarks](docs/BENCHMARKS.md) · [Workflows](docs/WORKFLOWS.md) · [Architecture](docs/ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [models.schema.json](schemas/models.schema.json) · [daemon.schema.json](schemas/daemon.schema.json)
 
 Dual-licensed: [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT).
+
+Download the unmodified sources for [colored 3.1.1](https://static.crates.io/crates/colored/colored-3.1.1.crate) ([MPL-2.0](https://www.mozilla.org/en-US/MPL/2.0/)) and [xxhash-rust 0.8.21](https://static.crates.io/crates/xxhash-rust/xxhash-rust-0.8.21.crate) ([BSL-1.0](https://www.boost.org/LICENSE_1_0.txt)).

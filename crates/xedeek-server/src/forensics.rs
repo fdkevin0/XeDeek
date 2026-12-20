@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use serde_json::{json, Value};
-use xedeek_hf::tokenizer::ChatTemplateStyle;
+use xedeek_hf::tokenizer::ChatProtocol;
 use xedeek_runtime::telemetry::{
     cache_tier_name, format_telemetry_diag, round_metric, timestamp_iso8601_utc,
     CompletedRequestRecord, ServerMetrics, SessionLogger, SessionRecord,
@@ -17,7 +17,7 @@ use crate::timings::{effective_submit_gap_ms, make_usage_json};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResponseFormat {
     /// `/v1/chat/completions` (`chat.completion` / `chat.completion.chunk`).
-    Chat(ChatTemplateStyle),
+    Chat(ChatProtocol),
     /// `/v1/completions` (`text_completion`, raw decoded text).
     TextCompletion,
 }

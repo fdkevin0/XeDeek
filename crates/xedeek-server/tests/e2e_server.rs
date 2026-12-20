@@ -60,7 +60,7 @@ fn rich_mock_metrics() -> GenMetrics {
 fn recording_engine(
     model: &str,
     reply: &str,
-) -> (Arc<xedeek_hf::tokenizer::BpeTokenizer>, Arc<StubEngine>) {
+) -> (Arc<xedeek_hf::tokenizer::ModelTokenizer>, Arc<StubEngine>) {
     let tok = qwen_tokenizer();
     let engine = StubEngine::text(Arc::clone(&tok), model, reply)
         .text_opts(Some(302), 2)
@@ -180,7 +180,8 @@ async fn end_to_end_http_and_sse_with_mock_engine() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tool_calls_sse_and_non_streaming() {
     let reply = "Checking.\n<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Tokyo\"}}\n</tool_call>";
-    let srv = LoadedTestServer::start_text("qwen", "mock-tools", 4096, reply).await;
+    let srv =
+        LoadedTestServer::start_text(common::qwen_tokenizer(), "mock-tools", 4096, reply).await;
 
     let ns_body = r#"{"model":"mock-tools","messages":[{"role":"user","content":"Weather?"}],"tools":[{"type":"function","function":{"name":"get_weather"}}],"stream":false}"#;
     assert_json_subset(
@@ -265,6 +266,21 @@ async fn ready_endpoint_and_503_fail_fast_overflow() {
     release.notify_waiters();
     assert_eq!(req1.await.unwrap().status, 200);
     assert_eq!(req2.await.unwrap().status, 200);
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn plain_bpe_supports_completions_but_rejects_chat() {
+    let tok = common::plain_tokenizer();
+    let engine = StubEngine::text(Arc::clone(&tok), "plain", "世界").build();
+    let srv = LoadedTestServer::start("plain", engine, tok, SessionConfig::default()).await;
+    let chat = srv
+        .post_chat(r#"{"messages":[{"role":"user","content":"hi"}]}"#)
+        .await;
+    assert_eq!(chat.status, 400);
+    assert_eq!(chat.json()["error"]["code"], "unsupported_chat_template");
+    let text = srv.post_cmpl(r#"{"prompt":"hi"}"#).await.ok_json();
+    assert_eq!(text["choices"][0]["text"], "世界");
     srv.shutdown().await;
 }
 
@@ -475,7 +491,7 @@ async fn completions_non_streaming_and_streaming_raw_prompt_without_chat_templat
     .await;
 
     let raw_prompt = "Question: 2 + 2 =\nAnswer:";
-    let expected_ids = tok.encode(raw_prompt).unwrap();
+    let expected_ids = tok.bpe().encode(raw_prompt).unwrap();
 
     let ns_req = json!({"model": "mock-raw", "prompt": raw_prompt, "temperature": 0.0, "max_tokens": 64, "stream": false}).to_string();
     let ns = srv.post_cmpl(&ns_req).await.ok_json();
@@ -544,7 +560,7 @@ async fn completions_non_streaming_and_streaming_raw_prompt_without_chat_templat
         seen,
         vec![
             expected_ids.clone(),
-            tok.encode("Hello").unwrap(),
+            tok.bpe().encode("Hello").unwrap(),
             expected_ids
         ]
     );

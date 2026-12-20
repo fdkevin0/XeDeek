@@ -29,7 +29,7 @@ use xedeek_engine::{
     ManagedCausalEngine,
 };
 use xedeek_hf::sniffer::ModelSniffer;
-use xedeek_hf::tokenizer::BpeTokenizer;
+use xedeek_hf::tokenizer::ModelTokenizer;
 use xedeek_hf::{
     build_byte_level_vocab, detect_draft_family, estimate_draft_vram_reserve_bytes,
     has_available_draft, inspect_hf_dir, resolve_tokenizer_path, HfDraftFamily, PleRamQuant,
@@ -572,7 +572,8 @@ fn finalize_loaded_engine(
     engine: Arc<dyn ManagedEngine>,
 ) -> Arc<dyn ManagedEngine> {
     if let Some(tok_path) = resolve_tokenizer_path(&spec.model, spec.tokenizer.as_deref()) {
-        match BpeTokenizer::from_file(&tok_path).map(|tok| tok.vocab_pieces()) {
+        match xedeek_hf::tokenizer::BpeTokenizer::from_file(&tok_path).map(|tok| tok.vocab_pieces())
+        {
             Ok(pieces) if !pieces.is_empty() => {
                 if let Err(err) = engine.set_vocab_pieces(Arc::new(pieces)) {
                     tracing::warn!(model = %model_id, error = %err, "failed to attach tokenizer vocab pieces for json_object grammar masking");
@@ -600,9 +601,9 @@ fn finalize_loaded_engine(
 
 /// Builds an in-memory byte-level BPE tokenizer used when `--mock-engine` runs
 /// without an external tokenizer file.
-pub fn build_mock_tokenizer() -> Result<Arc<BpeTokenizer>> {
+pub fn build_mock_tokenizer() -> Result<Arc<ModelTokenizer>> {
     let spec: Value = json!({
-        "model": { "type": "BPE", "vocab": build_byte_level_vocab(), "merges": [] },
+        "version": "2.0", "model": { "type": "BPE", "byte_level": true, "vocab": build_byte_level_vocab(), "merges": [] },
         "added_tokens": [
             {"id": 300, "content": "<|endoftext|>", "special": true},
             {"id": 301, "content": "<|im_start|>", "special": true},
@@ -612,18 +613,24 @@ pub fn build_mock_tokenizer() -> Result<Arc<BpeTokenizer>> {
         ]
     });
     Ok(Arc::new(
-        BpeTokenizer::from_json_value(spec).context("failed to build mock tokenizer")?,
+        ModelTokenizer::with_metadata(
+            spec,
+            &json!({"eos_token":"<|im_end|>", "chat_template": include_str!("mock.jinja")}),
+            None,
+        )
+        .context("failed to build mock tokenizer")?,
     ))
 }
 
 /// Loads the tokenizer configured on `spec` (auto-probing `<model>/tokenizer.json` and
 /// `<model>/tokenizer-compat/tokenizer.json`), or synthesizes a mock tokenizer when
 /// `mock_engine` is `true` and no tokenizer file is present.
-pub fn load_tokenizer_for_spec(spec: &ModelSpec, mock_engine: bool) -> Result<Arc<BpeTokenizer>> {
+pub fn load_tokenizer_for_spec(spec: &ModelSpec, mock_engine: bool) -> Result<Arc<ModelTokenizer>> {
     if let Some(path) = resolve_tokenizer_path(&spec.model, spec.tokenizer.as_deref()) {
-        return Ok(Arc::new(BpeTokenizer::from_file(&path).with_context(
-            || format!("failed to load tokenizer from {}", path.display()),
-        )?));
+        return Ok(Arc::new(
+            ModelTokenizer::from_checkpoint(&path, &spec.model, spec.chat_protocol)
+                .with_context(|| format!("failed to load tokenizer from {}", path.display()))?,
+        ));
     }
     if mock_engine {
         return build_mock_tokenizer();

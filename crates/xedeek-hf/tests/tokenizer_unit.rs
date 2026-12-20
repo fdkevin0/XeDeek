@@ -2,143 +2,34 @@
 
 mod common;
 
-use common::{added_tok, added_toks, make_synthetic_tokenizer_json, tok_with_sibling};
+use common::{
+    added_tok, added_toks, byte_level, checkpoint, encode_chat, jinja_model, render,
+    run_chat_stream, synthetic_tokenizer, synthetic_with_tokens, user_request,
+};
 use serde_json::{json, Value};
 use xedeek_hf::tokenizer::{
-    apply_chat_template, encode_chat_messages, hash_chat_turn_fnv1a, parse_chat_messages,
-    AssistantTokenEntry, BpeTokenizer, ChatMessage, ChatStreamOutput, ChatStreamParser,
-    ChatTemplateStyle, IncrementalDetokenizer, ParsedToolCall,
+    BpeTokenizer, ChatProtocol, ChatStreamOutput, ChatStreamParser, IncrementalDetokenizer,
+    ModelTokenizer,
 };
 
 fn tok_from(v: Value) -> BpeTokenizer {
     BpeTokenizer::from_json_value(v).unwrap()
 }
 
-fn tok_with_jinja(tok_json: &Value, jinja: &str) -> BpeTokenizer {
-    tok_with_sibling(tok_json, Some(("chat_template.jinja", jinja)))
-}
-
-fn assert_stream(
-    out: &ChatStreamOutput,
-    reasoning: &str,
-    content: &str,
-    calls: &[(&str, &str, &str)],
-) {
+fn assert_stream(out: &ChatStreamOutput, reasoning: &str, content: &str, calls: &[(&str, &str)]) {
     assert_eq!(out.reasoning, reasoning);
     assert_eq!(out.content, content);
-    assert_eq!(out.tool_calls.len(), calls.len());
-    for (got, &(id, name, args)) in out.tool_calls.iter().zip(calls) {
-        if !id.is_empty() {
-            assert_eq!(got.id, id);
-        }
-        assert_eq!(got.name, name);
-        assert_eq!(got.arguments, args);
-    }
-}
-
-fn run_chat_stream(
-    style: ChatTemplateStyle,
-    parse_tools: bool,
-    id_prefix: Option<&str>,
-    chunks: &[&str],
-) -> (ChatStreamOutput, Vec<ParsedToolCall>) {
-    let mut sp = ChatStreamParser::new(style, false, parse_tools);
-    if let Some(p) = id_prefix {
-        sp = sp.with_id_prefix(p);
-    }
-    let mut out = ChatStreamOutput::default();
-    for c in chunks {
-        let o = sp.push(c);
-        out.reasoning.push_str(&o.reasoning);
-        out.content.push_str(&o.content);
-        out.tool_calls.extend(o.tool_calls);
-    }
-    let f = sp.flush();
-    out.reasoning.push_str(&f.reasoning);
-    out.content.push_str(&f.content);
-    let flush_calls = f.tool_calls.clone();
-    out.tool_calls.extend(f.tool_calls);
-    (out, flush_calls)
-}
-
-fn run_detok_stream(tok: &BpeTokenizer, ids: &[i32]) -> (String, Vec<i32>) {
-    let mut detok = IncrementalDetokenizer::new(tok);
-    let mut streamed = String::new();
-    for &id in ids {
-        streamed.push_str(&detok.push(&[id]).unwrap());
-    }
-    streamed.push_str(&detok.flush().unwrap());
-    (streamed, detok.token_ids().to_vec())
-}
-
-fn assert_assistant_splice(
-    tok: &BpeTokenizer,
-    style: ChatTemplateStyle,
-    gen1_no_eos: &[i32],
-    eos_id: i32,
-    check_bp: bool,
-) {
-    let (prompt1, _) =
-        encode_chat_messages(tok, &[ChatMessage::new("user", "Hi")], style, false, None).unwrap();
-    let mut gen1_with_eos = gen1_no_eos.to_vec();
-    gen1_with_eos.push(eos_id);
-    let mut turn2 = vec![
-        ChatMessage::new("user", "Hi"),
-        ChatMessage::new("assistant", "hello world"),
-        ChatMessage::new("user", "Again"),
-    ];
-    turn2[1].cache_breakpoint = check_bp;
-    let prev_hash = hash_chat_turn_fnv1a("user", "Hi");
-    let mut lookup = |h: u64, c: &str, r: &str| -> Option<AssistantTokenEntry> {
-        (h == prev_hash && c == "hello world" && r.is_empty()).then(|| AssistantTokenEntry {
-            tokens: gen1_with_eos.clone(),
-            had_open_think_prefix: false,
-        })
-    };
-    let (spliced, bps) =
-        encode_chat_messages(tok, &turn2, style, false, Some(&mut lookup)).unwrap();
-    let mut expected_prefix = prompt1;
-    expected_prefix.extend_from_slice(gen1_no_eos);
-    assert!(spliced.starts_with(&expected_prefix));
-    assert_eq!(spliced[expected_prefix.len()], eos_id);
-    if check_bp {
-        assert_eq!(bps, vec![expected_prefix.len() + 1]);
-    }
-}
-
-fn make_llama3_tokenizer_json(extra_added: &[(i64, &str, bool)]) -> Value {
-    let mut j = make_synthetic_tokenizer_json();
-    // Llama-3 uses cl100k/tiktoken `\p{N}{1,3}` regex; must NOT misclassify as Inkling.
-    j["pre_tokenizer"] = json!({
-        "type": "Sequence",
-        "pretokenizers": [{
-            "type": "Split",
-            "pattern": {"Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}
-        }]
-    });
-    let mut specs = vec![
-        (128000, "<|begin_of_text|>", true),
-        (128001, "<|end_of_text|>", true),
-        (128006, "<|start_header_id|>", true),
-        (128007, "<|end_header_id|>", true),
-    ];
-    specs.extend_from_slice(extra_added);
-    j["added_tokens"] = added_toks(&specs);
-    j
-}
-
-fn make_mistral_tokenizer_json(extra_added: &[(i64, &str, bool)]) -> Value {
-    let mut j = make_synthetic_tokenizer_json();
-    let mut specs = vec![(300, "<s>", true), (301, "</s>", true)];
-    specs.extend_from_slice(extra_added);
-    j["added_tokens"] = added_toks(&specs);
-    j
+    let actual: Vec<_> = out
+        .tool_calls
+        .iter()
+        .map(|call| (call.name.as_str(), call.arguments.as_str()))
+        .collect();
+    assert_eq!(actual, calls);
 }
 
 #[test]
 fn bpe_encode_decode_and_added_tokens() {
-    let tok = tok_from(make_synthetic_tokenizer_json());
-    assert_eq!(tok.eos_token_id(), 302);
+    let tok = tok_from(synthetic_tokenizer());
     assert_eq!(tok.vocab_size(), 305);
 
     let ids_hw = tok.encode("hello world").unwrap();
@@ -159,7 +50,7 @@ fn bpe_encode_decode_and_added_tokens() {
 
 #[test]
 fn incremental_detokenizer_holds_incomplete_utf8() {
-    let tok = tok_from(make_synthetic_tokenizer_json());
+    let tok = tok_from(synthetic_tokenizer());
     let mut detok = IncrementalDetokenizer::new(&tok);
     assert_eq!(detok.push(&[0xE4]).unwrap(), "");
     assert_eq!(detok.push(&[0xB8]).unwrap(), "");
@@ -172,110 +63,185 @@ fn incremental_detokenizer_holds_incomplete_utf8() {
 }
 
 #[test]
-fn o200k_and_qwen38_detection_and_digit_splitting() {
-    let mut j = make_synthetic_tokenizer_json();
-    j["pre_tokenizer"] = json!({"type": "Sequence", "pretokenizers": [{"type": "Split", "pattern": {"Regex": "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}"}}]});
-    j["model"]["vocab"]["12"] = json!(266);
-    j["model"]["vocab"]["123"] = json!(267);
-    j["model"]["merges"]
-        .as_array_mut()
-        .unwrap()
-        .extend([json!(["1", "2"]), json!(["12", "3"])]);
-    let tok_o200k = tok_from(j);
-    assert_eq!(tok_o200k.chat_template_style(), ChatTemplateStyle::Inkling);
-    assert_eq!(tok_o200k.encode("123").unwrap(), vec![267]);
+fn deepseek_markers_keep_the_declared_id_range() {
+    let tok = tok_from(json!({
+        "model": {"type": "BPE", "vocab": {"a": 0}, "merges": []},
+        "added_tokens": added_toks(&[
+            (1, "<｜User｜>", true),
+            (2, "<｜Assistant｜>", true),
+            (3, "<｜end▁of▁sentence｜>", true),
+        ])
+    }));
+    assert_eq!(tok.vocab_size(), 4);
+    assert_eq!(tok.vocab_pieces().len(), 4);
+    assert_eq!(tok.encode("<｜User｜>a<｜Assistant｜>").unwrap(), [1, 0, 2]);
+}
 
-    let mut j38 = make_synthetic_tokenizer_json();
-    j38["added_tokens"]
-        .as_array_mut()
-        .unwrap()
-        .push(added_tok(248076, "<|qwen38_end|>", true));
-    let tok38 = tok_from(j38);
-    assert_eq!(tok38.vocab_size(), 248_077);
-    assert_eq!(tok38.chat_template_style(), ChatTemplateStyle::Qwen38);
-
-    let mut j_ink = make_synthetic_tokenizer_json();
-    j_ink["added_tokens"]
-        .as_array_mut()
-        .unwrap()
-        .push(added_tok(200018, "<|inkling_end|>", true));
-    assert_eq!(
-        tok_from(j_ink).chat_template_style(),
-        ChatTemplateStyle::Inkling
-    );
-
-    // Qwen4 `tokenizer-compat/tokenizer.json` marks `<think>`/`<tool_call>` as `"special": true`.
-    let mut jq4 = make_synthetic_tokenizer_json();
-    let added = jq4["added_tokens"].as_array_mut().unwrap();
-    added.retain(|t| {
-        !matches!(
-            t.get("content").and_then(Value::as_str),
-            Some("<think>" | "</think>" | "<tool_call>" | "</tool_call>")
-        )
+#[test]
+fn canonical_eos_role_supplements_checkpoint_stop_ids() {
+    let j = json!({
+        "version": "2.0",
+        "model": {"type": "BPE", "byte_level": true, "vocab": {"a": 0}, "merges": []},
+        "added_tokens": added_toks(&[(7, "<stop>", true), (9, "<done>", true)]),
+        "role_to_token": {"eos_token": "<stop>"}
     });
-    added.extend([
-        added_tok(248058, "<tool_call>", true),
-        added_tok(248059, "</tool_call>", true),
-        added_tok(248068, "<think>", true),
-        added_tok(248069, "</think>", true),
-    ]);
-    let tok_q4 = tok_from(jq4);
-    assert_eq!(tok_q4.chat_template_style(), ChatTemplateStyle::Qwen4);
+    let tok = ModelTokenizer::from_json_value(j.clone()).unwrap();
+    assert_eq!(tok.generation().primary(), 7);
+    assert_eq!(tok.generation().eos_token_ids, [7]);
+    assert_eq!(tok.bpe().encode("a<stop>").unwrap(), [0, 7]);
+
+    let configured = checkpoint(&j, &[("generation_config.json", r#"{"eos_token_id":9}"#)]);
+    assert_eq!(configured.generation().primary(), 9);
+    assert_eq!(configured.generation().eos_token_ids, [9, 7]);
+
+    let nested = checkpoint(
+        &j,
+        &[(
+            "config.json",
+            r#"{"text_config":{"model_type":"llama","eos_token_id":[9,7]}}"#,
+        )],
+    );
+    assert!(nested.chat().is_none());
+    assert_eq!(nested.generation().eos_token_ids, [9, 7]);
+}
+
+#[test]
+fn plain_bpe_preserves_merges_and_utf8_bytes_with_explicit_nulls() {
+    let tok = tok_from(json!({
+        "version": "1.0",
+        "pre_tokenizer": null,
+        "decoder": null,
+        "model": {"type": "BPE", "vocab": {"1": 0, "2": 1, "12": 2, "é": 3}, "merges": [["1", "2"]]}
+    }));
+    assert_eq!(tok.encode("12").unwrap(), [2]);
+    assert_eq!(tok.vocab_pieces()[3], "é".as_bytes());
+}
+
+#[test]
+fn byte_level_decoder_sequence_applies_replacements_after_utf8_assembly() {
+    let mut j = synthetic_tokenizer();
+    j["decoder"] = json!({
+        "type": "Sequence",
+        "decoders": [
+            byte_level(),
+            {"type": "Replace", "pattern": {"String": " 中"}, "content": "!"}
+        ]
+    });
+    let tok = tok_from(j);
     assert_eq!(
-        tok_q4
-            .decode(&[248068, 248069, 248058, 248059], true)
-            .unwrap(),
-        "<think></think><tool_call></tool_call>"
+        tok.decode(&[259, 32, 0xE4, 0xB8, 0xAD, 302], true).unwrap(),
+        "hello!"
     );
 }
 
 #[test]
-fn chat_templates_and_think_stream_parser() {
-    let msgs = vec![
-        ChatMessage::new("system", "Be concise."),
-        ChatMessage::new("user", "Hi"),
-    ];
-    let pfx = "<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n";
-    assert_eq!(
-        apply_chat_template(&msgs, ChatTemplateStyle::Qwen3, false),
-        format!("{pfx}<think>\n\n</think>\n\n")
-    );
-    assert_eq!(
-        apply_chat_template(&msgs, ChatTemplateStyle::Qwen3, true),
-        pfx
-    );
-    assert_eq!(
-        apply_chat_template(&msgs, ChatTemplateStyle::Qwen38, true),
-        format!("{pfx}<think>\n")
-    );
-    assert_eq!(
-        apply_chat_template(&msgs, ChatTemplateStyle::Qwen4, true),
-        format!("{pfx}<think>")
-    );
-    assert_eq!(
-        apply_chat_template(&msgs, ChatTemplateStyle::Qwen4, false),
-        format!("{pfx}<think></think>")
-    );
+fn omitted_stages_preserve_plain_bpe_even_with_sparse_ids() {
+    let mut j = json!({
+        "version": "1.0",
+        "model": {"type":"BPE", "vocab":{"1":0,"2":1,"12":2,"é":3},"merges":[["1","2"]]}
+    });
+    let plain = tok_from(j.clone());
+    assert_eq!(plain.encode("12é").unwrap(), [2, 3]);
 
-    let q4_parsed = parse_chat_messages(
-        &json!({"messages": [{"role": "user", "content": "check"}, {"role": "tool", "content": "{\"ok\":true}"}]}),
-        ChatTemplateStyle::Qwen4,
+    j["added_tokens"] = added_toks(&[(200018, "<unrelated>", true)]);
+    let sparse = tok_from(j);
+    assert_eq!(sparse.encode("12é").unwrap(), [2, 3]);
+    // Without a decoder the backend separates token strings with a space.
+    assert_eq!(sparse.decode(&[2, 3], false).unwrap(), "12 é");
+}
+
+#[test]
+fn digit_split_changes_merges_without_changing_chat_protocol() {
+    let mut j = synthetic_tokenizer();
+    j["model"]["vocab"]["12"] = json!(266);
+    j["model"]["vocab"]["123"] = json!(267);
+    j["model"]["vocab"]["1234"] = json!(268);
+    j["model"]["merges"].as_array_mut().unwrap().extend([
+        json!(["1", "2"]),
+        json!(["12", "3"]),
+        json!(["123", "4"]),
+    ]);
+    let template = &[("chat_template.jinja", "{{ messages[0].content }}")];
+    let plain = checkpoint(&j, template);
+    assert_eq!(plain.bpe().encode("1234").unwrap(), [268]);
+    assert_eq!(plain.chat().unwrap().protocol(), ChatProtocol::Jinja);
+    j["pre_tokenizer"] = json!({
+        "type":"Sequence", "pretokenizers":[
+            {"type":"Split","pattern":{"Regex":r"\p{N}{1,3}"},"behavior":"Isolated","invert":false},
+            byte_level()
+        ]
+    });
+    let canonical = tk_convert::canonicalize_str(&j.to_string()).unwrap();
+    let assert_split = |spec: &Value| {
+        let split = checkpoint(spec, template);
+        let ids = [267, 52, 228, 184, 173, 32];
+        assert_eq!(split.bpe().encode("1234中 ").unwrap(), ids);
+        assert_eq!(split.bpe().decode(&ids, false).unwrap(), "1234中 ");
+        assert_eq!(split.chat().unwrap().protocol(), ChatProtocol::Jinja);
+    };
+    assert_split(&j);
+    assert_split(&serde_json::from_str(&canonical).unwrap());
+}
+
+#[test]
+fn qwen_protocol_depends_on_checkpoint_metadata_not_vocab_extent() {
+    let mut j = synthetic_tokenizer();
+    let q38 = checkpoint(
+        &j,
+        &[(
+            "config.json",
+            r#"{"text_config":{"model_type":"qwen4_exp_text"}}"#,
+        )],
     );
-    assert_eq!(q4_parsed[1].role, "tool");
-    assert_eq!(q4_parsed[1].content, "{\"ok\":true}\n");
+    assert!(q38.chat().is_none());
+    j["added_tokens"]
+        .as_array_mut()
+        .unwrap()
+        .push(added_tok(248076, "<unrelated>", true));
+    let sparse = ModelTokenizer::from_json_value(j).unwrap();
+    assert_eq!(sparse.bpe().vocab_size(), 248077);
+    assert!(sparse.chat().is_none());
+
+    // Qwen4 `tokenizer-compat/tokenizer.json` marks `<think>`/`<tool_call>` as `"special": true`.
+    let model = qwen4_model(synthetic_with_tokens(&[
+        (300, "<|endoftext|>", true),
+        (301, "<|im_start|>", true),
+        (302, "<|im_end|>", true),
+        (248058, "<tool_call>", true),
+        (248059, "</tool_call>", true),
+        (248068, "<think>", true),
+        (248069, "</think>", true),
+    ]));
+    let ids = [248068, 248069, 248058, 248059];
+    assert_eq!(model.bpe().decode(&ids, true).unwrap(), "");
+    assert_eq!(model.bpe().vocab_pieces()[248068], Vec::<u8>::new());
     assert_eq!(
-        apply_chat_template(&msgs, ChatTemplateStyle::Inkling, false),
-        "<|message_system|><|content_text|>Be concise.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Hi<|end_message|>"
+        model.decode_output(&ids, true).unwrap(),
+        "<think></think><tool_call></tool_call>"
     );
+    let prompt = encode_chat(&model, user_request("<think>"), true);
     assert_eq!(
-        apply_chat_template(&msgs, ChatTemplateStyle::Inkling, true),
-        "<|message_system|><|content_text|>Be concise.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hi<|end_message|>"
+        prompt.token_ids.iter().filter(|&&id| id == 248068).count(),
+        1
+    );
+    assert_eq!(prompt.token_ids.last(), Some(&248068));
+}
+
+#[test]
+fn chat_templates_and_think_stream_parser() {
+    let model = jinja_model(
+        r"{% for m in messages %}{{ '<|im_start|>' ~ m.role ~ '\n' ~ m.content ~ '<|im_end|>\n' }}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% if not enable_thinking %}{{ '<think>\n\n</think>\n\n' }}{% endif %}{% endif %}",
+    );
+    let body = json!({"messages":[{"role":"system","content":"Be concise."},{"role":"user","content":"Hi"}]});
+    let pfx="<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n";
+    assert_eq!(render(&model, body.clone(), true), pfx);
+    assert_eq!(
+        render(&model, body, false),
+        format!("{pfx}<think>\n\n</think>\n\n")
     );
 
     let (o, _) = run_chat_stream(
-        ChatTemplateStyle::Qwen3,
-        false,
-        None,
+        ChatStreamParser::new(ChatProtocol::Jinja, false, false),
         &[
             "<thi",
             "nk>\n",
@@ -293,36 +259,30 @@ fn chat_templates_and_think_stream_parser() {
 
 #[test]
 fn tool_calls_xml_json_key_order_and_streaming() {
+    let transcript = "<tool_call>\n<function=search>\n<parameter=zebra>\nfirst\n</parameter>\n\
+        <parameter=alpha>\n2\n</parameter>\n<parameter=middle>\ntrue\n</parameter>\n\
+        </function>\n</tool_call>\n\
+        <tool_call>\n{\"name\":\"ping\",\"arguments\":{\"host\":\"localhost\"}}\n</tool_call>";
     let (batch, _) = run_chat_stream(
-        ChatTemplateStyle::Qwen3,
-        true,
-        None,
-        &[
-            "<tool_call>\n<function=search>\n<parameter=zebra>\nfirst\n</parameter>\n\
-            <parameter=alpha>\n2\n</parameter>\n<parameter=middle>\ntrue\n</parameter>\n\
-            </function>\n</tool_call>\n\
-            <tool_call>\n{\"name\":\"ping\",\"arguments\":{\"host\":\"localhost\"}}\n</tool_call>",
-        ],
+        ChatStreamParser::new(ChatProtocol::Jinja, false, true),
+        &[transcript],
     );
-    assert_eq!(batch.content.trim(), "");
+    assert_eq!(batch.raw_content, transcript);
     assert_stream(
         &batch,
         "",
-        &batch.content,
+        "\n",
         &[
             (
-                "",
                 "search",
                 "{\"zebra\":\"first\",\"alpha\":2,\"middle\":true}",
             ),
-            ("", "ping", "{\"host\":\"localhost\"}"),
+            ("ping", "{\"host\":\"localhost\"}"),
         ],
     );
 
     let (out, _) = run_chat_stream(
-        ChatTemplateStyle::Qwen3,
-        true,
-        None,
+        ChatStreamParser::new(ChatProtocol::Jinja, false, true),
         &[
             "Wait ",
             "<tool_",
@@ -336,81 +296,63 @@ fn tool_calls_xml_json_key_order_and_streaming() {
         &out,
         "",
         "Wait ",
-        &[
-            ("", "get_weather", "{\"city\":\"Tokyo\"}"),
-            ("", "time", "{}"),
-        ],
+        &[("get_weather", "{\"city\":\"Tokyo\"}"), ("time", "{}")],
     );
 }
 
 #[test]
-fn assistant_turn_splice_and_cache_breakpoints() {
-    let tok = tok_from(make_synthetic_tokenizer_json());
-    let gen1 = [
-        i32::from(b'\n'),
-        256,
-        257,
-        i32::from(b'o'),
-        260,
-        i32::from(b'o'),
-        i32::from(b'r'),
-        i32::from(b'l'),
-        i32::from(b'd'),
-    ];
-    assert_assistant_splice(
-        &tok,
-        ChatTemplateStyle::Qwen38,
-        &gen1,
-        tok.eos_token_id(),
-        false,
+fn cache_breakpoints_are_verified_against_complete_template_output() {
+    let tok = jinja_model(
+        "{% for m in messages %}{{ m.content if m.content is string else \
+        m.content|map(attribute='text')|join }}<|im_end|>{% endfor %}",
     );
-
     let req = json!({"messages": [
         {"role": "system", "content": "Be concise.", "cache_control": {"type": "ephemeral"}},
         {"role": "user", "content": [{"type": "text", "text": "hello"}, {"type": "text", "text": " world", "cache_control": {"type": "ephemeral"}}]},
         {"role": "assistant", "content": "ok", "cache_control": {"type": "persistent"}},
         {"role": "user", "content": "follow up"}
     ]});
-    let parsed = parse_chat_messages(&req, ChatTemplateStyle::Qwen38);
-    assert!(
-        parsed[0].cache_breakpoint && parsed[1].cache_breakpoint && !parsed[2].cache_breakpoint
-    );
-    let (ids, bps) =
-        encode_chat_messages(&tok, &parsed, ChatTemplateStyle::Qwen38, false, None).unwrap();
+    let prompt = encode_chat(&tok, req, false);
+    let bps = prompt.cache_breakpoints;
     assert_eq!(bps.len(), 2);
-    assert_eq!(ids[bps[0] - 1], tok.eos_token_id());
-    assert_eq!(ids[bps[1] - 1], tok.eos_token_id());
+    assert_eq!(prompt.token_ids[bps[0] - 1], 302);
+    assert_eq!(prompt.token_ids[bps[1] - 1], 302);
+    assert_eq!(prompt.system_end, bps[0]);
 }
 
 #[test]
-fn qwen3_non_thinking_assistant_splice_preserves_prefix_parity() {
-    let tok = tok_from(make_synthetic_tokenizer_json());
-    assert_assistant_splice(
+fn jinja_does_not_split_bpe_at_a_noncanonical_cache_boundary() {
+    let tok = jinja_model("{% for m in messages %}{{m.content}}{% endfor %}");
+    let prompt = encode_chat(
         &tok,
-        ChatTemplateStyle::Qwen3,
-        &[259, 264],
-        tok.eos_token_id(),
+        json!({"messages":[{"role":"user","content":"he","cache_control":{"type":"ephemeral"}},{"role":"assistant","content":"llo"}]}),
         false,
     );
+    assert_eq!(prompt.token_ids, [259]);
+    assert_eq!(prompt.cache_breakpoints, Vec::<usize>::new());
 }
 
 #[test]
 fn sliding_window_incremental_detokenizer_matches_full_decode_over_long_stream() {
-    let tok = tok_from(make_synthetic_tokenizer_json());
+    let tok = tok_from(synthetic_tokenizer());
     let unit: &[i32] = &[
         259, 264, 0x20, 0xE4, 0xB8, 0xAD, 0xE6, 0x96, 0x87, 0xF0, 0x9F, 0x9A, 0x80, 303, 259, 304,
         302, 0x0A,
     ];
     let all_ids: Vec<i32> = unit.repeat(100);
-    let (streamed, recorded) = run_detok_stream(&tok, &all_ids);
-    assert_eq!(recorded, all_ids);
+    let mut detok = IncrementalDetokenizer::new(&tok);
+    let mut streamed: String = all_ids
+        .iter()
+        .map(|&id| detok.push(&[id]).unwrap())
+        .collect();
+    streamed.push_str(&detok.flush().unwrap());
+    assert_eq!(detok.token_ids(), all_ids);
     assert_eq!(streamed, tok.decode(&all_ids, true).unwrap());
 }
 
 #[test]
 fn chat_stream_parser_supports_deterministic_tool_call_ids() {
-    let mut det =
-        ChatStreamParser::new(ChatTemplateStyle::Qwen3, false, true).with_id_prefix("det");
+    let mut det = ChatStreamParser::new(ChatProtocol::Jinja, false, true).with_id_prefix("det");
     let c1 = det.push("<tool_call>{\"name\":\"ping\",\"arguments\":{}}</tool_call>");
     let c2 = det.push("<tool_call>{\"name\":\"pong\",\"arguments\":{}}</tool_call>");
     assert_eq!(c1.tool_calls[0].id, "det_1");
@@ -419,8 +361,7 @@ fn chat_stream_parser_supports_deterministic_tool_call_ids() {
 
 #[test]
 fn inkling_native_eos_structural_tags_template_and_stream_parser() {
-    let mut j_ink = make_synthetic_tokenizer_json();
-    j_ink["added_tokens"] = added_toks(&[
+    let j_ink = synthetic_with_tokens(&[
         (199999, "<|endoftext|>", true),
         (200000, "<|message_user|>", true),
         (200001, "<|message_model|>", true),
@@ -433,14 +374,10 @@ fn inkling_native_eos_structural_tags_template_and_stream_parser() {
         (200024, "<|content_xml|>", true),
         (200049, "<|content_invoke_tool_json|>", true),
     ]);
-    let tok = tok_from(j_ink);
-    assert_eq!(tok.chat_template_style(), ChatTemplateStyle::Inkling);
-    assert_eq!(tok.eos_token_id(), 200_006);
-    assert_eq!(
-        tok.decode(&[200_001, 200_008, 200_010, 200_001, 200_004, 200_010, 200_006], true).unwrap(),
-        "<|message_model|><|content_thinking|><|end_message|><|message_model|><|content_text|><|end_message|>"
-    );
-
+    let tok=ModelTokenizer::with_metadata(j_ink,&json!({"eos_token":"<|content_model_end_sampling|>","chat_template":"{%- generation -%}{{ messages[2].tool_calls[0].function.arguments|tojson(sort_keys=true,separators=(',',':')) }}{%- endgeneration -%}"}),None).unwrap();
+    assert_eq!(tok.chat().unwrap().protocol(), ChatProtocol::Inkling);
+    assert_eq!(tok.generation().primary(), 200006);
+    assert_eq!(tok.decode_output(&[200001,200008,200010,200001,200004,200010,200006],true).unwrap(),"<|message_model|><|content_thinking|><|end_message|><|message_model|><|content_text|><|end_message|>");
     let req = json!({
         "tools": [{"type": "function", "function": {"name": "lookup_vault", "description": "Look up secret", "parameters": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}}}],
         "messages": [
@@ -450,27 +387,9 @@ fn inkling_native_eos_structural_tags_template_and_stream_parser() {
             {"role": "tool", "tool_call_id": "call_1", "content": "{\"code\":\"VLT-9482\"}"}
         ]
     });
-    let parsed = parse_chat_messages(&req, ChatTemplateStyle::Inkling);
-    assert_eq!(
-        apply_chat_template(&parsed, ChatTemplateStyle::Inkling, false),
-        concat!(
-            "<|message_system|>tool_declare<|content_xml|>",
-            "[{\"description\":\"Look up secret\",\"name\":\"lookup_vault\",\"parameters\":{\"properties\":{\"key\":{\"type\":\"string\"}},\"required\":[\"key\"],\"type\":\"object\"},\"type\":\"function\"}]",
-            "<|end_message|>",
-            "<|message_system|><|content_text|>Be helpful.<|end_message|>",
-            "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>",
-            "<|message_user|><|content_text|>Get vault-1<|end_message|>",
-            "<|message_model|><|content_thinking|>Need lookup<|end_message|>",
-            "<|message_model|>lookup_vault<|content_invoke_tool_json|>{\"name\":\"lookup_vault\",\"args\":{\"a\":1,\"z\":2}}<|end_message|>",
-            "<|content_model_end_sampling|>",
-            "<|message_tool|>lookup_vault<|content_text|>{\"code\":\"VLT-9482\"}<|end_message|>"
-        )
-    );
-
+    assert_eq!(render(&tok, req, false), r#"{"a":1,"z":2}"#);
     let (out, flush_calls) = run_chat_stream(
-        ChatTemplateStyle::Inkling,
-        true,
-        Some("ink"),
+        ChatStreamParser::new(ChatProtocol::Inkling, false, true).with_id_prefix("ink"),
         &[
             "<|message_mo", "del|><|content_think", "ing|>17*56=952<|end_mes",
             "sage|><|message_model|><|content_te", "xt|>955<|end_message|><|message_model|>lookup_va",
@@ -478,17 +397,20 @@ fn inkling_native_eos_structural_tags_template_and_stream_parser() {
         ],
     );
     assert_eq!(flush_calls, []);
+    assert_eq!(out.tool_calls[0].id, "ink_1");
     assert_stream(
         &out,
         "17*56=952",
         "955",
-        &[("ink_1", "lookup_vault", "{\"key\":\"vault-1\"}")],
+        &[("lookup_vault", "{\"key\":\"vault-1\"}")],
     );
 }
 
 #[test]
 fn bpe_tokenizer_vocab_pieces_decodes_bytes_and_clears_special_tokens() {
     let tok_json = json!({
+        "pre_tokenizer": byte_level(),
+        "decoder": byte_level(),
         "model": {"type": "BPE", "vocab": {"{": 0, "Ġhi": 1, "<|endoftext|>": 2}, "merges": []},
         "added_tokens": added_toks(&[(2, "<|endoftext|>", true), (3, "</think>", false)])
     });
@@ -501,114 +423,83 @@ fn bpe_tokenizer_vocab_pieces_decodes_bytes_and_clears_special_tokens() {
 }
 
 #[test]
-fn qwen3_instruct_template_detected_from_sibling_jinja_and_omits_empty_think_tags() {
-    let j = make_synthetic_tokenizer_json();
+fn tokenizer_metadata_and_jinja_are_independent() {
+    let bare = checkpoint(&synthetic_tokenizer(), &[]);
+    assert!(bare.chat().is_none());
+    let inst = jinja_model("{# enable_thinking <think> #}{{messages[0].content.upper()}}");
+    let think = jinja_model("{{messages[0].content}}{% if enable_thinking %}<think>{% endif %}");
+    let req = user_request("hi");
+    assert_eq!(render(&inst, req.clone(), true), "HI");
+    assert_eq!(render(&think, req, true), "hi<think>");
     assert_eq!(
-        tok_with_sibling(&j, None).chat_template_style(),
-        ChatTemplateStyle::Qwen3
+        inst.bpe().encode("<think>hi</think>").unwrap(),
+        [303, 104, 105, 304]
     );
-    let inst = tok_with_jinja(
+    assert_eq!(
+        think.bpe().encode("<think>hi</think>").unwrap(),
+        [303, 104, 105, 304]
+    );
+}
+
+#[test]
+fn llama_markers_do_not_supply_a_template() {
+    let mut j = synthetic_with_tokens(&[
+        (128000, "<|begin_of_text|>", true),
+        (128001, "<|end_of_text|>", true),
+        (128006, "<|start_header_id|>", true),
+        (128007, "<|end_header_id|>", true),
+        (128009, "<|eot_id|>", true),
+    ]);
+    // Llama-3 uses cl100k/tiktoken `\p{N}{1,3}` regex; must NOT misclassify as Inkling.
+    j["pre_tokenizer"] = json!({
+        "type": "Sequence",
+        "pretokenizers": [{
+            "type": "Split",
+            "pattern": {"Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}
+        }, byte_level()]
+    });
+    let base = ModelTokenizer::from_json_value(j.clone()).unwrap();
+    assert!(base.chat().is_none());
+    let model = checkpoint(
         &j,
-        "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}{%- endif %}",
+        &[(
+            "tokenizer_config.json",
+            r#"{"eos_token":"<|eot_id|>","chat_template":"<|begin_of_text|>{% for m in messages %}<|start_header_id|>{{m.role}}<|end_header_id|>\n\n{{m.content}}<|eot_id|>{% endfor %}<|start_header_id|>assistant<|end_header_id|>\n\n{{''}}"}"#,
+        )],
     );
-    assert_eq!(inst.chat_template_style(), ChatTemplateStyle::Qwen3Instruct);
+    assert_eq!(model.generation().primary(), 128009);
     assert_eq!(
-        apply_chat_template(
-            &[ChatMessage::new("user", "Hi")],
-            ChatTemplateStyle::Qwen3Instruct,
-            false
-        ),
-        "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+        render(&model, user_request("Hi"), false),
+        "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|>\
+         <|start_header_id|>assistant<|end_header_id|>\n\n"
     );
-    let think = tok_with_jinja(&j, "{%- if enable_thinking is defined and enable_thinking is false %}<think>\\n\\n</think>\\n\\n{%- endif %}");
-    assert_eq!(think.chat_template_style(), ChatTemplateStyle::Qwen3);
 }
 
 #[test]
-fn llama3_tokenizer_detection_with_tiktoken_regex_eos_and_chat_template() {
-    let tok = tok_from(make_llama3_tokenizer_json(&[(128009, "<|eot_id|>", true)]));
-    assert_eq!(tok.chat_template_style(), ChatTemplateStyle::Llama3);
-    assert_eq!(tok.eos_token_id(), 128_009);
-    assert_eq!(
-        tok_from(make_llama3_tokenizer_json(&[])).eos_token_id(),
-        128_001
-    );
-
-    let msgs = vec![
-        ChatMessage::new("system", "Be concise."),
-        ChatMessage::new("user", "Hi"),
-    ];
-    let rendered = apply_chat_template(&msgs, ChatTemplateStyle::Llama3, false);
-    assert_eq!(
-        rendered,
-        "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nBe concise.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
-    );
-    let (encoded, bps) =
-        encode_chat_messages(&tok, &msgs, ChatTemplateStyle::Llama3, false, None).unwrap();
-    assert_eq!(encoded, tok.encode(&rendered).unwrap());
-    assert_eq!(bps, Vec::<usize>::new());
-    assert_assistant_splice(&tok, ChatTemplateStyle::Llama3, &[259, 264], 128_009, true);
-
-    let (out, _) = run_chat_stream(ChatTemplateStyle::Llama3, false, None, &["hello world"]);
-    assert_stream(&out, "", "hello world", &[]);
-}
-
-#[test]
-fn mistral_tokenizer_detection_from_tokens_and_sibling_config_and_chat_template() {
-    let tok = tok_from(make_mistral_tokenizer_json(&[
+fn mistral_template_uses_declared_bos_and_eos() {
+    let j = synthetic_with_tokens(&[
+        (300, "<s>", true),
+        (301, "</s>", true),
         (302, "[INST]", true),
         (303, "[/INST]", true),
-    ]));
-    assert_eq!(tok.chat_template_style(), ChatTemplateStyle::Mistral);
-    assert_eq!(tok.eos_token_id(), 301);
-
-    let base_j = make_mistral_tokenizer_json(&[]);
-    let tok_jinja = tok_with_sibling(
-        &base_j,
-        Some((
+    ]);
+    let model = checkpoint(
+        &j,
+        &[(
             "tokenizer_config.json",
-            r#"{"chat_template":"{{ bos_token }}{% for m in messages %}[INST] {{ m['content'] }} [/INST]{% endfor %}"}"#,
-        )),
+            r#"{"bos_token":"<s>","eos_token":"</s>","chat_template":"{{ bos_token }}{% for m in messages %}[INST] {{m.content}} [/INST]{% endfor %}"}"#,
+        )],
     );
-    assert_eq!(tok_jinja.chat_template_style(), ChatTemplateStyle::Mistral);
-    assert_eq!(tok_jinja.eos_token_id(), 301);
-    let tok_cfg = tok_with_sibling(
-        &base_j,
-        Some(("config.json", r#"{"model_type":"mistral"}"#)),
-    );
-    assert_eq!(tok_cfg.chat_template_style(), ChatTemplateStyle::Mistral);
-
+    assert_eq!(model.generation().primary(), 301);
     assert_eq!(
-        apply_chat_template(
-            &[ChatMessage::new("user", "Hi")],
-            ChatTemplateStyle::Mistral,
-            false
-        ),
+        render(&model, user_request("Hi"), false),
         "<s>[INST] Hi [/INST]"
     );
-    let msgs = vec![
-        ChatMessage::new("system", "Be concise."),
-        ChatMessage::new("user", "Hi"),
-        ChatMessage::new("assistant", "hello world"),
-        ChatMessage::new("user", "Again"),
-    ];
-    let rendered = apply_chat_template(&msgs, ChatTemplateStyle::Mistral, false);
-    assert_eq!(
-        rendered,
-        "<s>[INST] Be concise.\n\nHi [/INST]hello world</s>[INST] Again [/INST]"
-    );
-    let (encoded, _) =
-        encode_chat_messages(&tok, &msgs, ChatTemplateStyle::Mistral, false, None).unwrap();
-    assert_eq!(encoded, tok.encode(&rendered).unwrap());
-    assert_assistant_splice(&tok, ChatTemplateStyle::Mistral, &[259, 264], 301, true);
-
-    let (out, _) = run_chat_stream(ChatTemplateStyle::Mistral, false, None, &["hello world"]);
-    assert_eq!(out.content, "hello world");
 }
 
 #[test]
 fn tokenizer_clears_baked_in_truncation_and_padding() {
-    let mut j = make_synthetic_tokenizer_json();
+    let mut j = synthetic_tokenizer();
     j["truncation"] =
         json!({"direction": "Right", "max_length": 2048, "strategy": "LongestFirst", "stride": 0});
     j["padding"] = json!({"strategy": {"Fixed": 16}, "direction": "Right", "pad_to_multiple_of": null, "pad_id": 0, "pad_type_id": 0, "pad_token": "<|endoftext|>"});
@@ -618,61 +509,8 @@ fn tokenizer_clears_baked_in_truncation_and_padding() {
 }
 
 #[test]
-fn qwen3_instruct_strips_untrained_think_added_tokens_while_thinking_preserves_them() {
-    let j = make_synthetic_tokenizer_json();
-    let tok_inst = tok_with_jinja(
-        &j,
-        "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}{%- endif %}",
-    );
-    assert_eq!(
-        tok_inst.chat_template_style(),
-        ChatTemplateStyle::Qwen3Instruct
-    );
-    assert_eq!(tok_inst.vocab_size(), 305);
-    let inst_ids = tok_inst.encode("<think>hi</think>").unwrap();
-    assert!(!inst_ids.contains(&303) && !inst_ids.contains(&304));
-    assert_eq!(
-        tok_inst.decode(&inst_ids, true).unwrap(),
-        "<think>hi</think>"
-    );
-
-    let tok_think = tok_with_jinja(&j, "{%- if enable_thinking is defined and enable_thinking is false %}<think>\\n\\n</think>\\n\\n{%- endif %}");
-    assert_eq!(tok_think.chat_template_style(), ChatTemplateStyle::Qwen3);
-    let think_ids = tok_think.encode("<think>hi</think>").unwrap();
-    assert!(think_ids.contains(&303) && think_ids.contains(&304));
-}
-
-#[test]
-fn qwen3_instruct_history_think_branch_strips_untrained_tokens_while_always_thinking_keeps_them() {
-    let j = make_synthetic_tokenizer_json();
-    let tok_inst = tok_with_jinja(
-        &j,
-        "{%- if '</think>' in content %}{%- set reasoning_content = content.split('</think>')[0].split('<think>')[-1] %}{%- endif %}{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}{%- endif %}",
-    );
-    assert_eq!(
-        tok_inst.chat_template_style(),
-        ChatTemplateStyle::Qwen3Instruct
-    );
-    assert_eq!(tok_inst.vocab_size(), 305);
-    let inst_ids = tok_inst.encode("<think>hi</think>").unwrap();
-    assert!(!inst_ids.contains(&303) && !inst_ids.contains(&304));
-    assert_eq!(
-        tok_inst.decode(&inst_ids, true).unwrap(),
-        "<think>hi</think>"
-    );
-
-    let tok_always = tok_with_jinja(
-        &j,
-        "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n<think>\\n' }}{%- endif %}",
-    );
-    let always_ids = tok_always.encode("<think>hi</think>").unwrap();
-    assert!(always_ids.contains(&303) && always_ids.contains(&304));
-}
-
-#[test]
 fn harmony_tokenizer_detection_template_and_stream_parser() {
-    let mut j = make_synthetic_tokenizer_json();
-    j["added_tokens"] = added_toks(&[
+    let j = synthetic_with_tokens(&[
         (199998, "<|startoftext|>", true),
         (199999, "<|endoftext|>", true),
         (200002, "<|return|>", true),
@@ -683,26 +521,25 @@ fn harmony_tokenizer_detection_template_and_stream_parser() {
         (200008, "<|message|>", true),
         (200012, "<|call|>", true),
     ]);
-    let tok = tok_from(j);
-    assert_eq!(tok.chat_template_style(), ChatTemplateStyle::Harmony);
-    assert_eq!(tok.eos_token_id(), 200002);
+    let tok = ModelTokenizer::with_metadata(j, &json!({"eos_token":"<|return|>"}), None).unwrap();
+    assert_eq!(tok.generation().primary(), 200002);
+    let stops = tok.chat().unwrap().stop_ids();
+    let (_, extra) = tok.generation().resolve(-1, false, stops);
+    assert!(extra.contains(&tok.bpe().token_to_id("<|call|>").unwrap()));
+    assert_eq!(tok.generation().resolve(-1, true, stops), (-1, vec![]));
     let ids = tok
+        .bpe()
         .encode("<|channel|>final<|message|>hi<|return|>")
         .unwrap();
     assert_eq!(
-        tok.decode(&ids, true).unwrap(),
+        tok.decode_output(&ids, true).unwrap(),
         "<|channel|>final<|message|>hi"
     );
-
     let body = json!({
         "messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Weather in Tokyo?"}],
         "tools": [{"type": "function", "function": {"name": "get_weather", "description": "Fetch weather", "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City name"}}, "required": ["city"]}}}]
     });
-    let rendered = apply_chat_template(
-        &parse_chat_messages(&body, ChatTemplateStyle::Harmony),
-        ChatTemplateStyle::Harmony,
-        true,
-    );
+    let rendered = render(&tok, body, true);
     assert!(rendered.contains("Reasoning: medium"));
     assert!(
         rendered.contains("Calls to these tools must go to the commentary channel: 'functions'.")
@@ -716,9 +553,7 @@ fn harmony_tokenizer_detection_template_and_stream_parser() {
     );
 
     let (o1, _) = run_chat_stream(
-        ChatTemplateStyle::Harmony,
-        true,
-        None,
+        ChatStreamParser::new(ChatProtocol::Harmony, false, true),
         &[
             "<|channel|>analysis<|message|>Thinking",
             " hard.<|end|><|start|>assistant<|channel|>final<|message|>42",
@@ -726,23 +561,148 @@ fn harmony_tokenizer_detection_template_and_stream_parser() {
     );
     assert_stream(&o1, "Thinking hard.", "42", &[]);
 
-    let (o2, flush2) = run_chat_stream(ChatTemplateStyle::Harmony, true, Some("h"), &["<|channel|>analysis<|message|>Need weather.<|end|>", "<|start|>assistant to=functions.get_weather<|channel|>commentary <|constrain|>json<|message|>{\"city\":\"Tokyo\"}"]);
+    let (o2, flush2) = run_chat_stream(
+        ChatStreamParser::new(ChatProtocol::Harmony, false, true).with_id_prefix("h"),
+        &[
+            "<|channel|>analysis<|message|>Need weather.<|end|>",
+            "<|start|>assistant to=functions.get_weather<|channel|>commentary \
+             <|constrain|>json<|message|>{\"city\":\"Tokyo\"}",
+        ],
+    );
     assert_eq!(flush2.len(), 1);
+    assert_eq!(o2.tool_calls[0].id, "h_1");
     assert_stream(
         &o2,
         "Need weather.",
         "",
-        &[("h_1", "get_weather", "{\"city\":\"Tokyo\"}")],
+        &[("get_weather", "{\"city\":\"Tokyo\"}")],
     );
 
     let (o3, _) = run_chat_stream(
-        ChatTemplateStyle::Harmony,
-        true,
-        Some("r"),
+        ChatStreamParser::new(ChatProtocol::Harmony, false, true).with_id_prefix("r"),
         &["<|channel|>commentary to=functions.ping <|constrain|>json<|message|>{}<|call|>"],
     );
-    assert_stream(&o3, "", "", &[("r_1", "ping", "{}")]);
+    assert_eq!(o3.tool_calls[0].id, "r_1");
+    assert_stream(&o3, "", "", &[("ping", "{}")]);
 
-    let (o4, _) = run_chat_stream(ChatTemplateStyle::Harmony, true, None, &["<|channel|>analysis<|message|>step<|end|><|start|>assistant<|channel|>commentary to=commentary <|constrain|>response<|message|>955"]);
+    let (o4, _) = run_chat_stream(
+        ChatStreamParser::new(ChatProtocol::Harmony, false, true),
+        &[
+            "<|channel|>analysis<|message|>step<|end|><|start|>assistant<|channel|>commentary \
+           to=commentary <|constrain|>response<|message|>955",
+        ],
+    );
     assert_stream(&o4, "step", "955", &[]);
+}
+
+fn qwen4_spec() -> Value {
+    synthetic_with_tokens(&[
+        (301, "<|im_start|>", true),
+        (302, "<|im_end|>", true),
+        (303, "<think>", true),
+        (304, "</think>", true),
+        (305, "<tool_call>", true),
+        (306, "</tool_call>", true),
+    ])
+}
+
+fn qwen4_model(spec: Value) -> ModelTokenizer {
+    ModelTokenizer::with_metadata(spec, &json!({"tokenizer_class":"Qwen4Tokenizer"}), None).unwrap()
+}
+
+#[test]
+fn native_cache_preserves_the_canonical_prompt() {
+    use xedeek_hf::tokenizer::AssistantTokenEntry;
+    let model = qwen4_model(qwen4_spec());
+    let chat = model.chat().unwrap();
+    let mut body = json!({"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello world"},{"role":"user","content":"again"}]});
+    let messages = chat.parse_messages(&mut body).unwrap();
+    let tok = model.bpe();
+    assert!(
+        AssistantTokenEntry::from_generated(tok, "hello world", &[256, 257, 111, 264]).is_none()
+    );
+    let entry = AssistantTokenEntry::from_generated(tok, "hello world", &[259, 264]).unwrap();
+    let mut lookup = |_: u64, _: &str, _: &str| Some(entry.clone());
+    let cached = chat
+        .encode(tok, &messages, false, Some(&mut lookup))
+        .unwrap();
+    assert_eq!(cached.splice_hits, 1);
+    assert_eq!(cached.token_ids, encode_chat(&model, body, false).token_ids);
+}
+
+#[test]
+fn qwen4_reorders_parallel_results_by_call_id() {
+    let model = qwen4_model(qwen4_spec());
+    let mut body = json!({"messages":[{"role":"assistant","content":"","tool_calls":[{"id":"a","function":{"name":"time","arguments":{}}},{"id":"b","function":{"name":"time","arguments":{}}}]},{"role":"tool","tool_call_id":"b","content":"second"},{"role":"tool","tool_call_id":"a","content":"first"}]});
+    let messages = model.chat().unwrap().parse_messages(&mut body).unwrap();
+    assert_eq!(messages.messages()[1].text(), "first");
+    assert_eq!(body["messages"][2]["content"], "second");
+}
+
+#[test]
+fn rejects_non_object_tool_arguments_before_rendering() {
+    let model = jinja_model("{{ messages[0].content }}");
+    let mut body = json!({"messages":[{"role":"assistant","tool_calls":[{"function":{"name":"time","arguments":"[1]"}}]}]});
+    let err = model
+        .prepare_chat(&mut body, &mut Vec::new(), false)
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "chat encoding: tool arguments must be a JSON object"
+    );
+}
+
+#[test]
+fn malformed_added_token_reports_missing_content() {
+    let mut spec = synthetic_tokenizer();
+    spec["added_tokens"] = json!([{"id":300,"special":true}]);
+    assert!(BpeTokenizer::from_json_value(spec)
+        .unwrap_err()
+        .to_string()
+        .contains("content"));
+}
+
+#[test]
+fn qwen4_refuses_control_words_that_are_ordinary_tokens() {
+    let mut spec = qwen4_spec();
+    spec["added_tokens"][4]["special"] = json!(false);
+    let error =
+        ModelTokenizer::with_metadata(spec, &Value::Null, Some(ChatProtocol::Qwen4)).unwrap_err();
+    assert!(error.to_string().contains("<tool_call>"));
+}
+
+#[test]
+fn qwen4_history_preserves_assistant_segments_and_image_order() {
+    let mut spec = qwen4_spec();
+    spec["added_tokens"].as_array_mut().unwrap().extend([
+        added_tok(307, "<|vision_start|>", true),
+        added_tok(308, "<|image_pad|>", true),
+        added_tok(309, "<|vision_end|>", true),
+    ]);
+    let model =
+        ModelTokenizer::with_metadata(spec, &Value::Null, Some(ChatProtocol::Qwen4)).unwrap();
+    let body = json!({"messages":[{"role":"assistant","reasoning":[{"type":"text","text":"hello"}],"content":[{"type":"text","text":" he"},{"type":"text","text":"llo"},{"type":"image_url","image_url":{"url":"data:image/png;base64,YQ=="}},{"type":"text","text":"hello "}]}]});
+    let prompt = encode_chat(&model, body, false);
+    let expected = [303, 259, 304, 256, 257, 111, 307, 308, 309, 259, 302];
+    assert!(prompt
+        .token_ids
+        .windows(expected.len())
+        .any(|w| w == expected));
+}
+
+#[test]
+fn jinja_bounds_checkpoint_replays_without_changing_prompt() {
+    let tok = jinja_model("{% for m in messages %}{{m.content}}<|im_end|>{% endfor %}");
+    let body = json!({"messages":vec![json!({"role":"user","content":"hello","cache_control":{"type":"ephemeral"}});128]});
+    let prompt = encode_chat(&tok, body, false);
+    assert_eq!(prompt.cache_breakpoints, [254, 256]);
+    assert_eq!(prompt.token_ids, [259, 302].repeat(128));
+}
+
+#[test]
+fn jinja_preserves_reasoning_alias_and_converts_content_at_the_protocol_boundary() {
+    let model =
+        jinja_model("{% for m in messages %}{{m.reasoning_content}}[{{m.content}}]{% endfor %}");
+    let body = json!({"messages":[{"role":"user","content":[{"type":"text","text":"he"},{"type":"text","text":"llo"}]},{"role":"assistant","reasoning":"why","content":null}]});
+    assert_eq!(render(&model, body, false), "[hello]why[]");
 }

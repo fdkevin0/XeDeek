@@ -13,7 +13,7 @@ use xedeek_engine::{
     forward_single_token, load_flash_next_model, prefill_tokens, reset_states, FlashNextLoadOptions,
 };
 use xedeek_hf::resolve_tokenizer_path;
-use xedeek_hf::tokenizer::{encode_chat_messages, BpeTokenizer, ChatMessage, ChatTemplateStyle};
+use xedeek_hf::tokenizer::ModelTokenizer;
 use xedeek_runtime::sampler::SamplingParams;
 
 // The former prose_en and code_rs inputs decode to garbled text. Keep their exact IDs for regression.
@@ -46,17 +46,21 @@ const ZH_CODE_PROMPT: [i32; 42] = [
 
 fn english_prompts(model_path: &Path) -> [Vec<i32>; 2] {
     let path = resolve_tokenizer_path(model_path, None).expect("locate Qwen4 tokenizer");
-    let tokenizer = BpeTokenizer::from_file(path).expect("load Qwen4 tokenizer");
+    let tokenizer =
+        ModelTokenizer::from_checkpoint(&path, model_path, None).expect("load Qwen4 tokenizer");
     [
         "Explain how speculative decoding uses a draft model and a target model in one paragraph.",
         "Write a Rust function that finds the first repeated integer in a slice. Include a test.",
     ]
     .map(|text| {
-        let messages = [ChatMessage::new("user", text)];
-        let (ids, _) =
-            encode_chat_messages(&tokenizer, &messages, ChatTemplateStyle::Qwen4, false, None)
-                .expect("encode Qwen4 chat prompt");
-        ids
+        let mut body = serde_json::json!({"messages":[{"role":"user","content":text}]});
+        let messages = tokenizer
+            .prepare_chat(&mut body, &mut Vec::new(), false)
+            .unwrap();
+        tokenizer
+            .encode_chat(&messages, false, None)
+            .expect("encode Qwen4 chat prompt")
+            .token_ids
     })
 }
 

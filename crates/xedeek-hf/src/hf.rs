@@ -38,6 +38,7 @@ pub const DEFAULT_REPO_INCLUDE_PATTERNS: &[&str] = &[
     "tekken.json",
     "tokenizer_config.json",
     "tokenizer-compat/tokenizer.json",
+    "tokenizer-compat/chat_template.jinja",
     "special_tokens_map.json",
     "vocab.json",
     "merges.txt",

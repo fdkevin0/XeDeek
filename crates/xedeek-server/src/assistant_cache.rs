@@ -7,28 +7,11 @@ use xedeek_hf::tokenizer::{trim_ws, AssistantTokenEntry};
 #[derive(Debug, Clone)]
 struct CacheEntry {
     prev_turn_fnv1a: u64,
-    content: String,
     reasoning: String,
-    tokens: Vec<i32>,
-    had_open_think_prefix: bool,
+    segment: AssistantTokenEntry,
 }
 
-/// 32-entry LRU cache mapping `(prev_turn_fnv1a, norm_content, norm_reasoning)` of
-/// clean EOS-terminated assistant turns to their exact generated token IDs.
-///
-/// Prevents BPE round-trip re-merge or leading-newline trimming from invalidating
-/// multi-turn KV/GDN prefix cache hits on Turn 2+.
-///
-/// # Example
-///
-/// ```
-/// use xedeek_server::AssistantTokenCache;
-///
-/// let mut cache = AssistantTokenCache::new();
-/// cache.put(42, " hello ", "", &[10, 20, 30], false);
-/// let hit = cache.find(42, "hello", "").unwrap();
-/// assert_eq!(hit.tokens, vec![10, 20, 30]);
-/// ```
+/// Per-session LRU of validated assistant text segments for native chat protocols.
 #[derive(Debug, Default)]
 pub struct AssistantTokenCache {
     entries: VecDeque<CacheEntry>,
@@ -38,68 +21,42 @@ impl AssistantTokenCache {
     /// Maximum cached assistant turns retained.
     pub const MAX_ENTRIES: usize = 32;
 
-    /// Creates an empty [`AssistantTokenCache`].
+    /// Creates an empty assistant cache.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Inserts or refreshes an EOS-terminated assistant turn entry.
-    pub fn put(
+    /// Insert a segment already verified against the session tokenizer.
+    pub fn put(&mut self, prev_turn_fnv1a: u64, reasoning: &str, segment: AssistantTokenEntry) {
+        let reasoning = trim_ws(reasoning).to_owned();
+        self.entries.retain(|e| {
+            e.prev_turn_fnv1a != prev_turn_fnv1a
+                || e.segment.text() != segment.text()
+                || e.reasoning != reasoning
+        });
+        self.entries.push_front(CacheEntry {
+            prev_turn_fnv1a,
+            reasoning,
+            segment,
+        });
+        self.entries.truncate(Self::MAX_ENTRIES);
+    }
+
+    /// Look up a segment with an exact text match.
+    pub fn find(
         &mut self,
         prev_turn_fnv1a: u64,
         content: &str,
         reasoning: &str,
-        tokens: &[i32],
-        had_open_think_prefix: bool,
-    ) {
-        let norm_c = trim_ws(content);
-        let norm_r = trim_ws(reasoning);
-        if (norm_c.is_empty() && norm_r.is_empty()) || tokens.is_empty() {
-            return;
-        }
-        if let Some(pos) = self.entries.iter().position(|e| {
-            e.prev_turn_fnv1a == prev_turn_fnv1a && e.content == norm_c && e.reasoning == norm_r
-        }) {
-            let mut entry = self.entries.remove(pos).expect("valid index");
-            entry.tokens = tokens.to_vec();
-            entry.had_open_think_prefix = had_open_think_prefix;
-            self.entries.push_front(entry);
-            return;
-        }
-        if self.entries.len() >= Self::MAX_ENTRIES {
-            self.entries.pop_back();
-        }
-        self.entries.push_front(CacheEntry {
-            prev_turn_fnv1a,
-            content: norm_c.to_owned(),
-            reasoning: norm_r.to_owned(),
-            tokens: tokens.to_vec(),
-            had_open_think_prefix,
-        });
-    }
-
-    /// Looks up exact tokens for a normalized `(prev_turn_fnv1a, norm_content, norm_reasoning)` key.
-    #[must_use]
-    pub fn find(
-        &mut self,
-        prev_turn_fnv1a: u64,
-        norm_content: &str,
-        norm_reasoning: &str,
     ) -> Option<AssistantTokenEntry> {
-        if norm_content.is_empty() && norm_reasoning.is_empty() {
-            return None;
-        }
         let pos = self.entries.iter().position(|e| {
             e.prev_turn_fnv1a == prev_turn_fnv1a
-                && e.content == norm_content
-                && e.reasoning == norm_reasoning
+                && e.segment.text() == content
+                && e.reasoning == reasoning
         })?;
         let entry = self.entries.remove(pos)?;
-        let out = AssistantTokenEntry {
-            tokens: entry.tokens.clone(),
-            had_open_think_prefix: entry.had_open_think_prefix,
-        };
+        let out = entry.segment.clone();
         self.entries.push_front(entry);
         Some(out)
     }

@@ -14,7 +14,7 @@ use tempfile::TempDir;
 use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
 use xedeek_core::{ModelFamily, TensorDType};
 #[cfg(feature = "tokenizer")]
-use xedeek_hf::tokenizer::{apply_chat_template, ChatMessage, ChatStreamParser, ChatTemplateStyle};
+use xedeek_hf::tokenizer::{ChatProtocol, ChatStreamParser};
 use xedeek_hf::{
     detect_model_family, inspect_hf_dir, load_mla_kv_b_proj, pack_w_uk_t_q8_g64, quant_ext,
     PackedLinear, SafetensorsLoader,
@@ -305,53 +305,33 @@ fn mla_kv_b_proj_split_and_absorbed_attention_matches_expanded_reference() {
 #[cfg(feature = "tokenizer")]
 #[test]
 fn glm4_and_deepseek_v3_chat_templates_and_arg_key_tool_parsing() {
-    let msgs = vec![
-        ChatMessage::new("system", "Be brief."),
-        ChatMessage::new("user", "Check Tokyo weather."),
-    ];
-    let glm_prompt = apply_chat_template(&msgs, ChatTemplateStyle::Glm4, false);
-    assert!(glm_prompt.starts_with("[gMASK]<sop><|system|>Be brief."));
-    assert!(glm_prompt.contains("<|user|>Check Tokyo weather."));
-    assert!(glm_prompt.ends_with("<|assistant|></think>"));
-    assert!(
-        apply_chat_template(&msgs, ChatTemplateStyle::Glm4, true).ends_with("<|assistant|><think>")
+    let body = serde_json::json!({"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Check Tokyo weather."}]});
+    let glm = common::jinja_model(
+        r"[gMASK]<sop>{% for m in messages %}<|{{m.role}}|>{{m.content}}{% endfor %}<|assistant|>{{ '<think>' if enable_thinking else '</think>' }}",
     );
-
-    let msgs_with_tool = vec![
-        ChatMessage::new("user", "Check Tokyo weather."),
-        ChatMessage::new(
-            "assistant",
-            "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value></tool_call>",
-        ),
-        ChatMessage::new("tool", "{\"temp_c\": 18}"),
-    ];
-    assert!(
-        apply_chat_template(&msgs_with_tool, ChatTemplateStyle::Glm4, false)
-            .contains("<|observation|><tool_response>{\"temp_c\": 18}</tool_response>")
-    );
-
-    let ds_prompt = apply_chat_template(&msgs, ChatTemplateStyle::DeepSeekV3, true);
-    assert!(
-        ds_prompt.starts_with("<｜begin▁of▁sentence｜>Be brief.")
-            && ds_prompt.contains("<｜User｜>Check Tokyo weather.")
-            && ds_prompt.ends_with("<｜Assistant｜><think>\n")
-    );
-
-    let mut parser = ChatStreamParser::new(ChatTemplateStyle::Glm4, false, true);
-    let out1 = parser.push("<think>Checking</think>");
-    let out2 = parser.push("Let me check.\n<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value><arg_key>days</arg_key><arg_value>3</arg_value></tool_call>");
-    let out3 = parser.flush();
-    assert!(format!("{}{}{}", out1.reasoning, out2.reasoning, out3.reasoning).contains("Checking"));
     assert_eq!(
-        format!("{}{}{}", out1.content, out2.content, out3.content).trim(),
-        "Let me check."
+        common::render(&glm, body.clone(), false),
+        "[gMASK]<sop><|system|>Be brief.<|user|>Check Tokyo weather.<|assistant|></think>"
     );
-    let all_calls: Vec<_> = out1
-        .tool_calls
-        .into_iter()
-        .chain(out2.tool_calls)
-        .chain(out3.tool_calls)
-        .collect();
+    assert!(common::encode_chat(&glm, body.clone(), true).initially_in_think);
+    let ds = common::jinja_model(
+        r"<｜begin▁of▁sentence｜>{{messages[0].content}}<｜User｜>{{messages[1].content}}<｜Assistant｜>{{ '<think>\n' }}",
+    );
+    assert_eq!(
+        common::render(&ds, body, true),
+        "<｜begin▁of▁sentence｜>Be brief.<｜User｜>Check Tokyo weather.<｜Assistant｜><think>\n"
+    );
+
+    let (stream, _) = common::run_chat_stream(
+        ChatStreamParser::new(ChatProtocol::Jinja, false, true),
+        &[
+            "<think>Checking</think>",
+            "Let me check.\n<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value><arg_key>days</arg_key><arg_value>3</arg_value></tool_call>",
+        ],
+    );
+    assert!(stream.reasoning.contains("Checking"));
+    assert_eq!(stream.content.trim(), "Let me check.");
+    let all_calls = stream.tool_calls;
     assert_eq!(all_calls.len(), 1);
     assert_eq!(all_calls[0].name, "get_weather");
     let parsed_args: serde_json::Value =
@@ -375,14 +355,14 @@ fn glm4_multi_eos_token_ids_loaded_from_config_and_added_tokens() {
         ]),
         "model": {"type": "BPE", "vocab": {"a": 0, "b": 1}, "merges": []}
     });
-    let tok = common::tok_with_sibling(
+    let tok = common::checkpoint(
         &tok_json,
-        Some((
+        &[(
             "config.json",
             r#"{"model_type": "glm4_moe_lite", "eos_token_id": [12, 13, 15]}"#,
-        )),
+        )],
     );
-    assert_eq!(tok.chat_template_style(), ChatTemplateStyle::Glm4);
-    assert_eq!(tok.eos_token_id(), 12);
-    assert_eq!(tok.eos_token_ids(), &[12, 13, 15]);
+    assert!(tok.chat().is_none());
+    assert_eq!(tok.generation().primary(), 12);
+    assert_eq!(tok.generation().eos_token_ids, &[12, 13, 15]);
 }

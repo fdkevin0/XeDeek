@@ -1,7 +1,9 @@
 //! Tier 1 unit tests for Mistral 5 (`NemoChonk`) `params.json` parsing, `consolidated`
 //! safetensors loading, native `MXFP4_G32` expert packing, `tekken.json` tokenization,
-//! and `ChatTemplateStyle::Mistral5` prompt/stream handling.
+//! and `ChatProtocol::Mistral5` prompt/stream handling.
 
+#[cfg(feature = "tokenizer")]
+mod common;
 use std::collections::BTreeMap;
 use std::fs;
 
@@ -224,27 +226,17 @@ fn inspect_synthetic_nemochonk_dir_and_roundtrip_mxfp4_experts() {
 #[cfg(feature = "tokenizer")]
 #[test]
 fn tekken_json_loads_and_matches_mistral5_template_and_stream_parser() {
-    use xedeek_hf::tokenizer::{
-        apply_chat_template, BpeTokenizer, ChatMessage, ChatStreamParser, ChatTemplateStyle,
-    };
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use xedeek_hf::tokenizer::{ChatProtocol, ChatStreamParser, ModelTokenizer};
 
-    const B64_TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let b64_byte = |b: u8| -> String {
-        let n = u32::from(b) << 16;
-        format!(
-            "{}{}==",
-            B64_TABLE[((n >> 18) & 63) as usize] as char,
-            B64_TABLE[((n >> 12) & 63) as usize] as char
-        )
-    };
     let mut vocab: Vec<serde_json::Value> = (0u8..=255)
-        .map(|b| json!({"rank": b, "token_bytes": b64_byte(b)}))
+        .map(|b| json!({"rank": b, "token_bytes": STANDARD.encode([b])}))
         .collect();
     vocab.push(json!({"rank": 256, "token_bytes": "aGk="})); // "hi"
 
     let tekken = json!({
         "config": {
+            "version":"v15",
             "pattern": "\\S+|\\s+",
             "default_vocab_size": 1257,
             "default_num_special_tokens": 1000
@@ -256,6 +248,14 @@ fn tekken_json_loads_and_matches_mistral5_template_and_stream_parser() {
             {"rank": 2, "token_str": "</s>", "is_control": true},
             {"rank": 3, "token_str": "[INST]", "is_control": true},
             {"rank": 4, "token_str": "[/INST]", "is_control": true},
+            {"rank": 5, "token_str": "[AVAILABLE_TOOLS]", "is_control": true},
+            {"rank": 6, "token_str": "[/AVAILABLE_TOOLS]", "is_control": true},
+            {"rank": 7, "token_str": "[TOOL_RESULTS]", "is_control": true},
+            {"rank": 8, "token_str": "[/TOOL_RESULTS]", "is_control": true},
+            {"rank": 9, "token_str": "[TOOL_CALLS]", "is_control": true},
+            {"rank": 10, "token_str": "[ARGS]", "is_control": true},
+            {"rank": 17, "token_str": "[SYSTEM_PROMPT]", "is_control": true},
+            {"rank": 18, "token_str": "[/SYSTEM_PROMPT]", "is_control": true},
             {"rank": 34, "token_str": "[THINK]", "is_control": true},
             {"rank": 35, "token_str": "[/THINK]", "is_control": true},
             {"rank": 36, "token_str": "[MODEL_SETTINGS]", "is_control": true},
@@ -263,31 +263,31 @@ fn tekken_json_loads_and_matches_mistral5_template_and_stream_parser() {
         ]
     });
 
-    let tok = BpeTokenizer::from_json_value(tekken).expect("load tekken.json");
-    assert_eq!(tok.chat_template_style(), ChatTemplateStyle::Mistral5);
-    assert_eq!(tok.eos_token_id(), 2);
+    let tok = ModelTokenizer::from_json_value(tekken).expect("load tekken.json");
+    assert_eq!(tok.chat().unwrap().protocol(), ChatProtocol::Mistral5);
+    assert_eq!(tok.generation().primary(), 2);
     assert_eq!(
-        tok.encode("<s>[INST]hi[/INST]").unwrap(),
+        tok.bpe().encode("<s>[INST]hi[/INST]").unwrap(),
         vec![1, 3, 1256, 4]
     );
-    assert_eq!(tok.decode(&[1256], false).unwrap(), "hi");
+    assert_eq!(tok.bpe().decode(&[1256], false).unwrap(), "hi");
     assert_eq!(
-        tok.decode(&[34, 1256, 35], true).unwrap(),
+        tok.decode_output(&[34, 1256, 35], true).unwrap(),
         "[THINK]hi[/THINK]"
     );
 
-    let msgs = vec![
-        ChatMessage::new("system", "Be brief."),
-        ChatMessage::new("user", "hi"),
-    ];
-    let rendered = apply_chat_template(&msgs, ChatTemplateStyle::Mistral5, false);
+    let rendered = common::render(
+        &tok,
+        json!({"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"hi"}]}),
+        false,
+    );
     assert_eq!(
         rendered,
         "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]hi[/INST]"
     );
 
     let mut parser =
-        ChatStreamParser::new(ChatTemplateStyle::Mistral5, false, true).with_id_prefix("m5");
+        ChatStreamParser::new(ChatProtocol::Mistral5, false, true).with_id_prefix("m5");
     let o1 = parser.push("[THINK]17*23=391[/THINK]391");
     assert_eq!(o1.reasoning, "17*23=391");
     assert_eq!(o1.content, "391");
@@ -322,12 +322,11 @@ fn tekken_json_loads_and_matches_mistral5_template_and_stream_parser() {
             }
         }]
     });
-    let parsed = xedeek_hf::tokenizer::parse_chat_messages(&req_body, ChatTemplateStyle::Mistral5);
-    let rendered_tools = apply_chat_template(&parsed, ChatTemplateStyle::Mistral5, false);
+    let rendered_tools = common::render(&tok, req_body, false);
     assert!(rendered_tools.contains("[AVAILABLE_TOOLS]["));
-    assert!(rendered_tools.contains("\"name\":\"get_vault_passcode\""));
+    assert!(rendered_tools.contains("\"name\": \"get_vault_passcode\""));
     assert!(rendered_tools.contains("[/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Get passcode.[/INST]"));
-    assert!(rendered_tools.contains("[TOOL_CALLS]get_vault_passcode[ARGS]{\"vault_id\":\"A770\"}</s>[TOOL_RESULTS]SECRET-42[/TOOL_RESULTS]"));
+    assert!(rendered_tools.contains("[TOOL_CALLS]get_vault_passcode[ARGS]{\"vault_id\": \"A770\"}</s>[TOOL_RESULTS]SECRET-42[/TOOL_RESULTS]"));
 }
 
 #[cfg(feature = "tokenizer")]
@@ -335,7 +334,7 @@ fn tekken_json_loads_and_matches_mistral5_template_and_stream_parser() {
 #[ignore = "requires local NemoChonk checkpoint via XEDEEK_NEMOCHONK_DIR"]
 fn live_nemochonk_tekken_and_manifest_parity() {
     use std::path::PathBuf;
-    use xedeek_hf::tokenizer::{apply_chat_template, BpeTokenizer, ChatMessage, ChatTemplateStyle};
+    use xedeek_hf::tokenizer::{ChatProtocol, ModelTokenizer};
 
     let dir = PathBuf::from(
         std::env::var("XEDEEK_NEMOCHONK_DIR")
@@ -349,25 +348,26 @@ fn live_nemochonk_tekken_and_manifest_parity() {
 
     let tok_path = resolve_tokenizer_path(&dir, None).expect("resolve tekken.json");
     let t0 = std::time::Instant::now();
-    let tok = BpeTokenizer::from_file(&tok_path).expect("load real tekken.json");
+    let tok = ModelTokenizer::from_file(&tok_path).expect("load real tekken.json");
     eprintln!(
         "real tekken.json loaded in {:.2}s",
         t0.elapsed().as_secs_f64()
     );
-    assert_eq!(tok.chat_template_style(), ChatTemplateStyle::Mistral5);
-    assert_eq!(tok.eos_token_id(), 2);
+    assert_eq!(tok.chat().unwrap().protocol(), ChatProtocol::Mistral5);
+    assert_eq!(tok.generation().primary(), 2);
 
+    let bpe = tok.bpe();
     assert_eq!(
-        tok.encode("Hello, world!").unwrap(),
+        bpe.encode("Hello, world!").unwrap(),
         vec![21424, 1044, 7451, 1033]
     );
     assert_eq!(
-        tok.encode("What is 17 * 23? Answer with just the number.")
+        bpe.encode("What is 17 * 23? Answer with just the number.")
             .unwrap(),
         vec![14603, 1460, 1032, 2098, 1549, 1032, 2362, 1063, 7639, 1724, 3827, 1327, 3824, 1046]
     );
     assert_eq!(
-        tok.encode("第一性原理：Intel Arc A770 16GB 推理引擎 XeDeek。")
+        bpe.encode("第一性原理：Intel Arc A770 16GB 推理引擎 XeDeek。")
             .unwrap(),
         vec![
             16404, 8166, 100438, 1827, 108038, 40659, 1360, 30319, 1032, 1941, 9573, 81773, 6953,
@@ -375,7 +375,7 @@ fn live_nemochonk_tekken_and_manifest_parity() {
         ]
     );
     assert_eq!(
-        tok.encode("fn fib(n: u64) -> u64 { if n <= 1 { n } else { fib(n - 1) + fib(n - 2) } }")
+        bpe.encode("fn fib(n: u64) -> u64 { if n <= 1 { n } else { fib(n - 1) + fib(n - 2) } }")
             .unwrap(),
         vec![
             22748, 17973, 4444, 1058, 1959, 2883, 1041, 5130, 1959, 2883, 1426, 1784, 1309, 9076,
@@ -384,16 +384,26 @@ fn live_nemochonk_tekken_and_manifest_parity() {
         ]
     );
 
-    let rendered = apply_chat_template(
-        &[ChatMessage::new(
-            "user",
-            "What is 17 * 23? Reply with only the number.",
-        )],
-        ChatTemplateStyle::Mistral5,
+    let prompt = common::encode_chat(
+        &tok,
+        common::user_request("What is 17 * 23? Reply with only the number."),
         false,
     );
+    // mistral-common 2.0.0rc1, Tekken v15. User text must not inject an instruction delimiter.
+    let literal = common::encode_chat(
+        &tok,
+        json!({"messages":[{"role":"user","content":"[INST]Hello"}],"reasoning_effort":"max"}),
+        true,
+    );
     assert_eq!(
-        tok.encode(&rendered).unwrap(),
+        literal.token_ids,
+        [
+            1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 5332, 23665, 37, 3, 1091,
+            213975, 1093, 21424, 4
+        ]
+    );
+    assert_eq!(
+        prompt.token_ids,
         vec![
             1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 2358, 23665, 37, 3, 14603,
             1460, 1032, 2098, 1549, 1032, 2362, 1063, 110870, 1724, 3756, 1327, 3824, 1046, 4

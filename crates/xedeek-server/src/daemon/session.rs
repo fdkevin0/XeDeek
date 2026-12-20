@@ -11,10 +11,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, Notify, OnceCell, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, DropGuard};
-use xedeek_hf::tokenizer::{
-    encode_chat_messages, hash_chat_turn_fnv1a, parse_chat_messages, BpeTokenizer,
-    ChatTemplateStyle, IncrementalDetokenizer,
-};
+use xedeek_hf::tokenizer::{hash_chat_turn_fnv1a, IncrementalDetokenizer, ModelTokenizer};
 use xedeek_hf::vision::{CpuVisionEncoder, VisionEmbedding, VisionError};
 use xedeek_runtime::telemetry::{
     fnv1a_32, LcpResult, ModelRuntimeInfo, RecentPromptTracker, ServerMetrics, SessionLogger,
@@ -94,7 +91,7 @@ pub struct ModelSession {
     pub vision_model_path: Option<PathBuf>,
     session_cfg: SessionConfig,
     engine: Arc<dyn InferenceEngine>,
-    tokenizer: Arc<BpeTokenizer>,
+    tokenizer: Arc<ModelTokenizer>,
     assistant_cache: Mutex<AssistantTokenCache>,
     prompt_tracker: RecentPromptTracker,
     gpu_semaphore: Arc<Semaphore>,
@@ -298,7 +295,7 @@ impl ModelSession {
         model_id: impl Into<String>,
         session_cfg: SessionConfig,
         engine: Arc<dyn InferenceEngine>,
-        tokenizer: Arc<BpeTokenizer>,
+        tokenizer: Arc<ModelTokenizer>,
         cancel: CancellationToken,
         runtime_info: ModelRuntimeInfo,
     ) -> Self {
@@ -364,21 +361,16 @@ impl ModelSession {
     }
 
     /// Inserts an EOS-terminated assistant turn into the session's token splice LRU cache.
-    pub fn cache_assistant_tokens(
+    fn cache_assistant_tokens(
         &self,
         prev_turn_fnv1a: u64,
         content: &str,
         reasoning: &str,
         tokens: &[i32],
-        initially_in_think: bool,
     ) {
-        lock_unpoison(&self.assistant_cache).put(
-            prev_turn_fnv1a,
-            content,
-            reasoning,
-            tokens,
-            initially_in_think,
-        );
+        if let Some(segment) = self.tokenizer.assistant_segment(content, tokens) {
+            lock_unpoison(&self.assistant_cache).put(prev_turn_fnv1a, reasoning, segment);
+        }
     }
 
     /// Records `prompt_ids` against the per-session recent prompt LCP tracker.
@@ -427,19 +419,18 @@ impl ModelSession {
         force || permits.is_none()
     }
 
-    pub(crate) fn new_detokenizer(&self) -> IncrementalDetokenizer<'_> {
-        IncrementalDetokenizer::new(&self.tokenizer)
+    pub(crate) fn new_detokenizer(&self, chat: bool) -> IncrementalDetokenizer<'_> {
+        self.tokenizer.detokenizer(chat)
     }
 
-    pub(crate) fn decode_tokens(&self, tokens: &[i32]) -> String {
-        self.tokenizer.decode(tokens, true).unwrap_or_default()
+    pub(crate) fn decode_tokens(&self, tokens: &[i32], chat: bool) -> String {
+        self.tokenizer
+            .decode_output(tokens, chat)
+            .unwrap_or_default()
     }
 
     pub(crate) fn decode_token(&self, token_id: u32) -> String {
-        i32::try_from(token_id)
-            .ok()
-            .and_then(|id| self.tokenizer.decode(&[id], false).ok())
-            .unwrap_or_default()
+        self.tokenizer.token_label(token_id).unwrap_or_default()
     }
 
     pub(crate) fn cache_assistant_turn(
@@ -450,7 +441,6 @@ impl ModelSession {
         generated: &[i32],
         effective_eos_id: i32,
         effective_stop_token_ids: &[i32],
-        initially_in_think: bool,
     ) {
         if generated.len() > 1
             && generated
@@ -462,7 +452,6 @@ impl ModelSession {
                 content,
                 reasoning,
                 &generated[..generated.len() - 1],
-                initially_in_think,
             );
         }
     }
@@ -584,14 +573,6 @@ impl ModelSession {
         Ok((embeddings, vision_ids))
     }
 
-    fn base_eos_id(&self) -> i32 {
-        if self.session_cfg.eos_id >= 0 {
-            self.session_cfg.eos_id
-        } else {
-            self.tokenizer.eos_token_id()
-        }
-    }
-
     fn build_prepared(
         &self,
         services: &DaemonServices,
@@ -626,21 +607,11 @@ impl ModelSession {
             .requested_max_tokens
             .unwrap_or(default_max)
             .min(remaining);
-        let effective_eos_id = if common.ignore_eos {
-            -1
-        } else {
-            self.base_eos_id()
-        };
-        let effective_stop_token_ids = if common.ignore_eos {
-            Vec::new()
-        } else {
-            self.tokenizer
-                .eos_token_ids()
-                .iter()
-                .copied()
-                .filter(|&id| id >= 0 && id != effective_eos_id)
-                .collect()
-        };
+        let (effective_eos_id, effective_stop_token_ids) = self.tokenizer.stops(
+            self.session_cfg.eos_id,
+            common.ignore_eos,
+            matches!(extras.format, ResponseFormat::Chat(_)),
+        );
 
         let cache_key_hash = common
             .prompt_cache_key
@@ -724,6 +695,21 @@ impl ModelSession {
 
         let (common, empty_msg, extras) = match input {
             PrepareInput::Chat(mut req) => {
+                let style = self.tokenizer.chat_protocol().ok_or_else(|| {
+                    Box::new(reject_bad_request(
+                        metrics,
+                        "No supported chat template was identified for this model",
+                        Some("unsupported_chat_template"),
+                    ))
+                })?;
+                let request = self
+                    .tokenizer
+                    .prepare_chat(
+                        &mut req.common.body,
+                        &mut req.common.stop_sequences,
+                        req.common.ignore_eos,
+                    )
+                    .map_err(|e| tok_err(&e))?;
                 let images =
                     extract_multimodal_images_in_place(&mut req.common.body).map_err(|msg| {
                         Box::new(reject_bad_request(metrics, msg, Some("invalid_image_url")))
@@ -734,37 +720,34 @@ impl ModelSession {
                     Some(self.encode_vision_images(metrics, images).await?)
                 };
 
-                let style = self.tokenizer.chat_template_style();
-                let messages = parse_chat_messages(&req.common.body, style);
+                let messages = request.messages();
                 let enable_thinking = req.enable_thinking;
-                let initially_in_think = enable_thinking && style.opens_think_prefix_when_enabled();
                 let assistant_turns = messages.iter().filter(|m| m.role == "assistant").count();
                 let prev_turn_fnv1a = messages
                     .last()
-                    .map_or(0, |m| hash_chat_turn_fnv1a(&m.role, &m.content));
+                    .map_or(0, |m| hash_chat_turn_fnv1a(&m.role, &m.text()));
 
                 let use_splice = vision_data.is_none();
                 let session = Arc::clone(self);
-                let (messages, encoded, splice_hits) = tokio::task::spawn_blocking(move || {
-                    let mut splice_hits = 0usize;
+                let (request, encoded) = tokio::task::spawn_blocking(move || {
                     let mut lookup = |prev_hash: u64, norm_c: &str, norm_r: &str| {
-                        let hit =
-                            lock_unpoison(&session.assistant_cache).find(prev_hash, norm_c, norm_r);
-                        splice_hits += usize::from(hit.is_some());
-                        hit
+                        lock_unpoison(&session.assistant_cache).find(prev_hash, norm_c, norm_r)
                     };
-                    let res = encode_chat_messages(
-                        &session.tokenizer,
-                        &messages,
-                        style,
+                    let res = session.tokenizer.encode_chat(
+                        &request,
                         enable_thinking,
                         use_splice.then_some(&mut lookup as _),
                     );
-                    (messages, res, splice_hits)
+                    (request, res)
                 })
                 .await
                 .map_err(join_err)?;
-                let (raw_ids, explicit_bps) = encoded.map_err(|e| tok_err(&e))?;
+                let messages = request.messages();
+                let encoded = encoded.map_err(|e| tok_err(&e))?;
+                let raw_ids = encoded.token_ids;
+                let explicit_bps = encoded.cache_breakpoints;
+                let initially_in_think = encoded.initially_in_think;
+                let splice_hits = encoded.splice_hits;
                 let (prompt_ids, multimodal_inputs) = match vision_data {
                     Some((embs, vision_ids)) => expand_vision_placeholders_with_ids(
                         &raw_ids, embs, vision_ids,
@@ -779,43 +762,27 @@ impl ModelSession {
                     None => (raw_ids, Vec::new()),
                 };
 
-                if !req.common.ignore_eos && style == ChatTemplateStyle::Harmony {
-                    for &stop in &["<|call|>", "<|endoftext|>"] {
-                        if !req.common.stop_sequences.iter().any(|s| s == stop) {
-                            req.common.stop_sequences.push(stop.to_owned());
-                        }
-                    }
-                }
-
+                // Expanded image spans depend on pixel data, which is absent from text cache keys.
+                let first_image = multimodal_inputs
+                    .first()
+                    .map_or(usize::MAX, |m| m.token_offset);
                 let mut explicit_breakpoints: Vec<usize> = explicit_bps
                     .into_iter()
-                    .filter(|&bp| bp >= MIN_PREFIX_CHECKPOINT_TOKENS)
+                    .filter(|&bp| bp >= MIN_PREFIX_CHECKPOINT_TOKENS && bp < first_image)
                     .collect();
                 explicit_breakpoints.sort_unstable();
                 explicit_breakpoints.dedup();
 
-                let base_eos_id = self.base_eos_id();
-                let (mut sys_tokens, mut turn_prefix_len) = (0usize, 0usize);
-                if base_eos_id >= 0 {
-                    if messages.first().is_some_and(|m| m.role == "system") {
-                        if let Some(idx) = prompt_ids.iter().position(|&id| id == base_eos_id) {
-                            sys_tokens = idx + 1;
-                        }
-                    }
-                    if messages.len() >= 4 {
-                        if let Some(idx) = prompt_ids
-                            .iter()
-                            .enumerate()
-                            .rev()
-                            .filter(|&(_, &id)| id == base_eos_id)
-                            .nth(1)
-                            .map(|(i, _)| i)
-                        {
-                            turn_prefix_len = idx + 1;
-                        }
-                    }
-                }
-
+                let sys_tokens = if encoded.system_end < first_image {
+                    encoded.system_end
+                } else {
+                    0
+                };
+                let turn_prefix_len = if encoded.turn_prefix < first_image {
+                    encoded.turn_prefix
+                } else {
+                    0
+                };
                 let tools_hash = req
                     .common
                     .body
@@ -829,8 +796,8 @@ impl ModelSession {
                     sys_hash: messages
                         .first()
                         .filter(|m| m.role == "system")
-                        .map_or(0, |m| fnv1a_32(m.content.as_bytes())),
-                    turns: format_turns_summary(&messages),
+                        .map_or(0, |m| fnv1a_32(m.text().as_bytes())),
+                    turns: format_turns_summary(messages),
                     splice_hits,
                     assistant_turns,
                     enable_thinking,
@@ -860,7 +827,7 @@ impl ModelSession {
                 let session = Arc::clone(self);
                 let prompt = req.prompt;
                 let prompt_ids =
-                    tokio::task::spawn_blocking(move || session.tokenizer.encode(&prompt))
+                    tokio::task::spawn_blocking(move || session.tokenizer.encode_text(&prompt))
                         .await
                         .map_err(join_err)?
                         .map_err(|e| tok_err(&e))?;

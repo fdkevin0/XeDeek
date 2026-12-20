@@ -118,7 +118,6 @@ async fn lifecycle_state_machine_switch_unload_and_cache_reset() {
 
     let session_a = daemon.active_session().expect("session A active");
     assert_eq!(session_a.generation, 1);
-    session_a.cache_assistant_tokens(12345, "hello from A", "", &[1, 2, 3], false);
     assert_eq!(session_a.record_prompt_lcp(&[10, 20, 30], 0).best_lcp, 0);
     assert_eq!(session_a.record_prompt_lcp(&[10, 20, 30], 0).best_lcp, 3);
     drop(session_a);

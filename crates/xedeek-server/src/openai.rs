@@ -9,7 +9,7 @@ use axum::Json;
 use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use xedeek_hf::tokenizer::{trim_ws, BpeTokenizer, ChatMessage, ParsedToolCall};
+use xedeek_hf::tokenizer::{trim_ws, ChatMessage, ModelTokenizer, ParsedToolCall};
 use xedeek_hf::vision::VisionEmbedding;
 use xedeek_runtime::sampler::{
     validate_json_schema, ResponseFormatMode, SamplingParams, TokenLogprob, MAX_TOP_LOGPROBS,
@@ -62,10 +62,10 @@ impl Default for VisionTokenIds {
 }
 
 /// Resolves `<|vision_start|>`, `<|image_pad|>`, and `<|vision_end|>` token IDs from `tokenizer`.
-pub fn resolve_vision_token_ids(tokenizer: &BpeTokenizer) -> Result<VisionTokenIds, String> {
+pub fn resolve_vision_token_ids(tokenizer: &ModelTokenizer) -> Result<VisionTokenIds, String> {
     let single_id = |literal: &str| -> Result<i32, String> {
         let ids = tokenizer
-            .encode(literal)
+            .encode_text(literal)
             .map_err(|e| format!("Failed to resolve vision token `{literal}`: {e}"))?;
         if ids.len() == 1 {
             Ok(ids[0])
@@ -665,7 +665,7 @@ fn decode_data_image_url(url: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Extracts base64 `image_url` parts from `body["messages"]` **in place**, replacing each
-/// image part with the text vision placeholder without cloning the full request body.
+/// image part with a typed vision placeholder without cloning the full request body.
 pub fn extract_multimodal_images_in_place(body: &mut Value) -> Result<Vec<Vec<u8>>, String> {
     let mut images = Vec::new();
     let Some(msgs) = body.get_mut("messages").and_then(Value::as_array_mut) else {
@@ -693,7 +693,7 @@ pub fn extract_multimodal_images_in_place(body: &mut Value) -> Result<Vec<Vec<u8
             let bytes = decode_data_image_url(url)?;
             images.push(bytes);
             *part = json!({
-                "type": "text",
+                "type": "image",
                 "text": IMAGE_PLACEHOLDER_TEXT,
             });
         }

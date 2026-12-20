@@ -10,7 +10,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 use xedeek_core::{DaemonConfig, ModelRegistry, ModelSpec};
-use xedeek_hf::tokenizer::BpeTokenizer;
+use xedeek_hf::tokenizer::ModelTokenizer;
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 use xedeek_server::{
     serve_daemon_tcp, DaemonState, GenMetrics, GenerateRequest, InferenceEngine, InferenceError,
@@ -18,18 +18,18 @@ use xedeek_server::{
     RunnerSpawnRequest, SessionConfig, SpawnedRunner, TokenBatch,
 };
 
-use super::{http_tcp, load_req, make_test_tokenizer, start_daemon, HttpReply, ParsedSse};
+use super::{http_tcp, load_req, start_daemon, HttpReply, ParsedSse};
 
 enum StubMode {
     Text {
-        tok: Arc<BpeTokenizer>,
+        tok: Arc<ModelTokenizer>,
         reply: String,
         fixed_eos: Option<i32>,
         chunk: usize,
     },
     Batches(Vec<Vec<i32>>),
     Fail(String),
-    FormatLogprobs(Arc<BpeTokenizer>),
+    FormatLogprobs(Arc<ModelTokenizer>),
     Empty,
 }
 
@@ -72,7 +72,7 @@ impl StubEngine {
         }
     }
 
-    pub fn text(tok: Arc<BpeTokenizer>, model: &str, reply: &str) -> Self {
+    pub fn text(tok: Arc<ModelTokenizer>, model: &str, reply: &str) -> Self {
         Self::base(
             model,
             StubMode::Text {
@@ -92,7 +92,7 @@ impl StubEngine {
         Self::base(model, StubMode::Fail(err.into()))
     }
 
-    pub fn format_logprobs(tok: Arc<BpeTokenizer>, model: &str) -> Self {
+    pub fn format_logprobs(tok: Arc<ModelTokenizer>, model: &str) -> Self {
         Self::base(model, StubMode::FormatLogprobs(tok)).with(|s| {
             s.info.max_ctx = 2048;
             s.metrics = GenMetrics {
@@ -242,6 +242,7 @@ impl InferenceEngine for StubEngine {
                 chunk,
             } => {
                 let mut ids = tok
+                    .bpe()
                     .encode(reply)
                     .map_err(|e| InferenceError::Execution(e.to_string()))?;
                 if let Some(eos) = fixed_eos.or((req.eos_id >= 0).then_some(req.eos_id)) {
@@ -273,6 +274,7 @@ impl InferenceEngine for StubEngine {
                     ResponseFormatMode::Text => "Hi",
                 };
                 let ids = tok
+                    .bpe()
                     .encode(reply)
                     .map_err(|e| InferenceError::Execution(e.to_string()))?;
                 let top_k = req.sampling.logprobs.map(usize::from);
@@ -407,7 +409,7 @@ impl SpawnPlan {
 type PlanFn = Box<dyn Fn(&RunnerSpawnRequest) -> SpawnPlan + Send + Sync>;
 
 pub struct ScriptedBackend {
-    tok: Arc<BpeTokenizer>,
+    tok: Arc<ModelTokenizer>,
     cfg: SessionConfig,
     plans: Option<Mutex<VecDeque<SpawnPlan>>>,
     factory: Option<PlanFn>,
@@ -415,7 +417,7 @@ pub struct ScriptedBackend {
 }
 
 impl ScriptedBackend {
-    pub fn queued(tok: Arc<BpeTokenizer>, plans: Vec<SpawnPlan>) -> Arc<Self> {
+    pub fn queued(tok: Arc<ModelTokenizer>, plans: Vec<SpawnPlan>) -> Arc<Self> {
         let cfg = SessionConfig {
             default_max_tokens: 64,
             eos_id: 302,
@@ -431,7 +433,7 @@ impl ScriptedBackend {
     }
 
     pub fn dynamic(
-        tok: Arc<BpeTokenizer>,
+        tok: Arc<ModelTokenizer>,
         cfg: SessionConfig,
         f: impl Fn(&RunnerSpawnRequest) -> SpawnPlan + Send + Sync + 'static,
     ) -> Arc<Self> {
@@ -508,7 +510,7 @@ impl LoadedTestServer {
     pub async fn start(
         model_id: &str,
         engine: Arc<dyn InferenceEngine>,
-        tok: Arc<BpeTokenizer>,
+        tok: Arc<ModelTokenizer>,
         cfg: SessionConfig,
     ) -> Self {
         let daemon_cfg = DaemonConfig {
@@ -548,8 +550,12 @@ impl LoadedTestServer {
         }
     }
 
-    pub async fn start_text(style: &str, model_id: &str, max_ctx: usize, reply: &str) -> Self {
-        let tok = make_test_tokenizer(style);
+    pub async fn start_text(
+        tok: Arc<ModelTokenizer>,
+        model_id: &str,
+        max_ctx: usize,
+        reply: &str,
+    ) -> Self {
         let engine = StubEngine::text(Arc::clone(&tok), model_id, reply)
             .with(|e| e.info.max_ctx = max_ctx as i32)
             .build();

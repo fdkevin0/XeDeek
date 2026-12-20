@@ -22,15 +22,19 @@ use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::mpsc;
 use xedeek_core::{DaemonConfig, ModelRegistry};
 use xedeek_hf::build_byte_level_vocab;
-use xedeek_hf::tokenizer::BpeTokenizer;
+use xedeek_hf::tokenizer::ModelTokenizer;
 use xedeek_runtime::telemetry::{DaemonLifecycleSnapshot, DaemonStateKind};
 use xedeek_server::{
     ConfigLoader, DaemonState, LifecycleProgressEvent, LoadRequest, RunnerBackend,
 };
 
-pub fn make_test_tokenizer(style: &str) -> Arc<BpeTokenizer> {
-    let specs: &[(&str, u32, bool)] = match style {
-        "harmony" => &[
+pub fn plain_tokenizer() -> Arc<ModelTokenizer> {
+    make_test_tokenizer(&[], &Value::Null)
+}
+
+pub fn harmony_tokenizer() -> Arc<ModelTokenizer> {
+    make_test_tokenizer(
+        &[
             ("<|startoftext|>", 199_998, true),
             ("<|endoftext|>", 199_999, true),
             ("<|return|>", 200_002, true),
@@ -41,7 +45,13 @@ pub fn make_test_tokenizer(style: &str) -> Arc<BpeTokenizer> {
             ("<|message|>", 200_008, true),
             ("<|call|>", 200_012, true),
         ],
-        "inkling" => &[
+        &json!({"eos_token":"<|return|>"}),
+    )
+}
+
+pub fn inkling_tokenizer() -> Arc<ModelTokenizer> {
+    make_test_tokenizer(
+        &[
             ("<|endoftext|>", 199_999, true),
             ("<|message_user|>", 200_000, true),
             ("<|message_model|>", 200_001, true),
@@ -54,29 +64,48 @@ pub fn make_test_tokenizer(style: &str) -> Arc<BpeTokenizer> {
             ("<|content_xml|>", 200_024, true),
             ("<|content_invoke_tool_json|>", 200_049, true),
         ],
-        _ => &[
+        &json!({"eos_token":"<|content_model_end_sampling|>","chat_template":"{% for m in messages %}<|message_user|><|content_text|>{{ m.content }}<|end_message|>{% endfor %}"}),
+    )
+}
+
+pub fn qwen_tokenizer() -> Arc<ModelTokenizer> {
+    make_test_tokenizer(
+        &[
             ("<|endoftext|>", 300, true),
             ("<|im_start|>", 301, true),
             ("<|im_end|>", 302, true),
             ("<think>", 303, false),
             ("</think>", 304, false),
         ],
-    };
+        &json!({"eos_token":"<|im_end|>","chat_template":include_str!("../../../xedeek-cli/src/engine/mock.jinja")}),
+    )
+}
+
+pub fn qwen4_tokenizer() -> Arc<ModelTokenizer> {
+    make_test_tokenizer(
+        &[
+            ("<|im_start|>", 301, true),
+            ("<|im_end|>", 302, true),
+            ("<think>", 303, true),
+            ("</think>", 304, true),
+            ("<tool_call>", 305, true),
+            ("</tool_call>", 306, true),
+        ],
+        &json!({"tokenizer_class":"Qwen4Tokenizer","eos_token":"<|im_end|>"}),
+    )
+}
+fn make_test_tokenizer(specs: &[(&str, u32, bool)], metadata: &Value) -> Arc<ModelTokenizer> {
     let added: Vec<Value> = specs
         .iter()
         .map(|&(c, id, sp)| json!({"id": id, "content": c, "special": sp}))
         .collect();
     Arc::new(
-        BpeTokenizer::from_json_value(json!({
-            "model": { "type": "BPE", "vocab": build_byte_level_vocab(), "merges": [] },
+        ModelTokenizer::with_metadata(json!({
+            "version": "2.0", "model": { "type": "BPE", "byte_level": true, "vocab": build_byte_level_vocab(), "merges": [] },
             "added_tokens": added
-        }))
+        }),metadata,None)
         .expect("build test tokenizer"),
     )
-}
-
-pub fn qwen_tokenizer() -> Arc<BpeTokenizer> {
-    make_test_tokenizer("qwen")
 }
 
 pub struct HttpReply {

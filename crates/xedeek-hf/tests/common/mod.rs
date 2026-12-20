@@ -9,7 +9,7 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 #[cfg(feature = "tokenizer")]
-use xedeek_hf::tokenizer::BpeTokenizer;
+use xedeek_hf::tokenizer::{ChatStreamOutput, ChatStreamParser, ModelTokenizer, ParsedToolCall};
 use xedeek_hf::{
     build_byte_level_vocab, byte_level_char, write_safetensors, SafetensorsOutputTensor,
 };
@@ -65,52 +65,103 @@ pub fn added_toks(specs: &[(i64, &str, bool)]) -> Value {
     )
 }
 
-pub fn make_synthetic_tokenizer_json() -> Value {
-    let mut vocab = build_byte_level_vocab();
-    let g = byte_level_char(0x20);
-    for (k, id) in [
-        ("he".to_owned(), 256),
-        ("ll".to_owned(), 257),
-        ("hell".to_owned(), 258),
-        ("hello".to_owned(), 259),
-        (format!("{g}w"), 260),
-        (format!("{g}wo"), 261),
-        (format!("{g}wor"), 262),
-        (format!("{g}worl"), 263),
-        (format!("{g}world"), 264),
-        (format!("{g}{g}"), 265),
-    ] {
-        vocab.insert(k, json!(id));
-    }
-    let merges = json!([
-        ["h", "e"],
-        ["l", "l"],
-        ["he", "ll"],
-        ["hell", "o"],
-        [g, "w"],
-        [format!("{g}w"), "o"],
-        [format!("{g}wo"), "r"],
-        [format!("{g}wor"), "l"],
-        [format!("{g}worl"), "d"],
-        [g, g]
-    ]);
-    let added = added_toks(&[
+pub fn byte_level() -> Value {
+    json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false})
+}
+
+pub fn synthetic_tokenizer() -> Value {
+    synthetic_with_tokens(&[
         (300, "<|endoftext|>", true),
         (301, "<|im_start|>", true),
         (302, "<|im_end|>", true),
         (303, "<think>", false),
         (304, "</think>", false),
-    ]);
-    json!({"model": {"type": "BPE", "vocab": vocab, "merges": merges}, "added_tokens": added})
+    ])
+}
+
+pub fn synthetic_with_tokens(tokens: &[(i64, &str, bool)]) -> Value {
+    let mut vocab = build_byte_level_vocab();
+    let g = byte_level_char(0x20).to_string();
+    let merges: &[[&str; 2]] = &[
+        ["h", "e"],
+        ["l", "l"],
+        ["he", "ll"],
+        ["hell", "o"],
+        [&g, "w"],
+        [&format!("{g}w"), "o"],
+        [&format!("{g}wo"), "r"],
+        [&format!("{g}wor"), "l"],
+        [&format!("{g}worl"), "d"],
+        [&g, &g],
+    ];
+    // Each merge adds one token after the 256 byte symbols, in merge order.
+    vocab.extend(
+        merges
+            .iter()
+            .enumerate()
+            .map(|(rank, [left, right])| (format!("{left}{right}"), json!(256 + rank))),
+    );
+    json!({
+        "pre_tokenizer": byte_level(),
+        "decoder": {"type":"ByteLevel"},
+        "model": {"type": "BPE", "vocab": vocab, "merges": merges},
+        "added_tokens": added_toks(tokens)
+    })
 }
 
 #[cfg(feature = "tokenizer")]
-pub fn tok_with_sibling(tok_json: &Value, sibling: Option<(&str, &str)>) -> BpeTokenizer {
+pub fn checkpoint(tok_json: &Value, siblings: &[(&str, &str)]) -> ModelTokenizer {
     let dir = tempfile::tempdir().unwrap();
     let tok_path = dir.path().join("tokenizer.json");
     std::fs::write(&tok_path, serde_json::to_string(tok_json).unwrap()).unwrap();
-    if let Some((name, content)) = sibling {
-        std::fs::write(dir.path().join(name), content).unwrap();
-    }
-    BpeTokenizer::from_file(&tok_path).unwrap()
+    siblings
+        .iter()
+        .try_for_each(|(name, content)| std::fs::write(dir.path().join(name), content))
+        .unwrap();
+    ModelTokenizer::from_file(&tok_path).unwrap()
+}
+
+#[cfg(feature = "tokenizer")]
+pub fn jinja_model(template: &str) -> ModelTokenizer {
+    checkpoint(&synthetic_tokenizer(), &[("chat_template.jinja", template)])
+}
+
+pub fn user_request(text: &str) -> Value {
+    json!({"messages":[{"role":"user","content":text}]})
+}
+
+#[cfg(feature = "tokenizer")]
+pub fn encode_chat(
+    model: &ModelTokenizer,
+    mut body: Value,
+    thinking: bool,
+) -> xedeek_hf::tokenizer::EncodedPrompt {
+    let messages = model
+        .prepare_chat(&mut body, &mut Vec::new(), false)
+        .unwrap();
+    model.encode_chat(&messages, thinking, None).unwrap()
+}
+
+#[cfg(feature = "tokenizer")]
+pub fn render(model: &ModelTokenizer, body: Value, thinking: bool) -> String {
+    let prompt = encode_chat(model, body, thinking);
+    model.bpe().decode(&prompt.token_ids, false).unwrap()
+}
+
+#[cfg(feature = "tokenizer")]
+pub fn run_chat_stream(
+    mut parser: ChatStreamParser,
+    chunks: &[&str],
+) -> (ChatStreamOutput, Vec<ParsedToolCall>) {
+    let mut parts: Vec<_> = chunks.iter().map(|chunk| parser.push(chunk)).collect();
+    let tail = parser.flush();
+    let flush_calls = tail.tool_calls.clone();
+    parts.push(tail);
+    let output = ChatStreamOutput {
+        reasoning: parts.iter().map(|p| p.reasoning.as_str()).collect(),
+        content: parts.iter().map(|p| p.content.as_str()).collect(),
+        raw_content: parts.iter().map(|p| p.raw_content.as_str()).collect(),
+        tool_calls: parts.into_iter().flat_map(|p| p.tool_calls).collect(),
+    };
+    (output, flush_calls)
 }

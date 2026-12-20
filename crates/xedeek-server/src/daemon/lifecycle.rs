@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant as TokioInstant;
 use tokio_util::sync::CancellationToken;
 use xedeek_core::{CoreError, DaemonConfig, ModelRegistry, ModelSpec, XdgPaths};
-use xedeek_hf::tokenizer::BpeTokenizer;
+use xedeek_hf::tokenizer::ModelTokenizer;
 use xedeek_runtime::telemetry::{
     DaemonLifecycleSnapshot, DaemonStateKind, ModelRuntimeInfo, RuntimeStatus, ServerMetrics,
     SessionLogger, TelemetryProbePaths,
@@ -215,7 +215,7 @@ pub struct SpawnedRunner {
     /// Inference engine handle (local or UDS client).
     pub engine: Arc<dyn InferenceEngine>,
     /// Loaded BPE tokenizer for this model.
-    pub tokenizer: Arc<BpeTokenizer>,
+    pub tokenizer: Arc<ModelTokenizer>,
     /// Static model and VRAM capacity metadata.
     pub runtime_info: ModelRuntimeInfo,
     /// Effective per-session inference limits.

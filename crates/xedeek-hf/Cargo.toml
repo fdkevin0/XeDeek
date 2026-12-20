@@ -11,9 +11,30 @@ description = "Pure safe-Rust streaming HuggingFace Safetensors loader, lossless
 default = []
 hub = ["dep:rustls", "dep:rustls-native-certs", "dep:ureq"]
 vision = ["dep:image"]
-tokenizer = ["dep:base64", "dep:tokenizers", "serde_json/preserve_order"]
+tokenizer = [
+  "dep:base64",
+  "dep:minijinja",
+  "dep:minijinja-contrib",
+  "dep:tk-convert",
+  "dep:tokenizers",
+  "serde_json/preserve_order",
+]
 
 [dependencies]
+minijinja = { version = "3.1", default-features = false, features = [
+  "builtins",
+  "macros",
+  "loop_controls",
+  "json",
+  "serde",
+  "preserve_order",
+  "unstable_machinery",
+  "adjacent_loop_items",
+  "std_collections",
+], optional = true }
+minijinja-contrib = { version = "3.1", default-features = false, features = [
+  "pycompat",
+], optional = true }
 base64 = { workspace = true, optional = true }
 bytemuck.workspace = true
 half.workspace = true
@@ -29,8 +50,11 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tokenizers = { version = "0.22", default-features = false, features = [
-  "fancy-regex",
+tk-convert = { version = "0.1", default-features = false, optional = true }
+tokenizers = { version = "1.0", default-features = false, features = [
+  "bpe",
+  "normalizers",
+  "regex",
 ], optional = true }
 ureq = { workspace = true, optional = true }
 xedeek-core.workspace = true
