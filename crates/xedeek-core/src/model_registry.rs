@@ -11,6 +11,27 @@ use serde::{Deserialize, Serialize};
 use crate::util::{ensure_valid, impl_btree_store};
 use crate::{lexically_normalize, CoreError};
 
+/// Explicit chat encoder and output protocol selected for a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ChatProtocol {
+    /// Execute the checkpoint's Jinja template.
+    Jinja,
+    /// Jinja with structured content parts.
+    JinjaParts,
+    /// DeepSeek V3 Jinja with nullable assistant content and JSON string arguments.
+    DeepseekV3,
+    /// Inkling template with its native output channels.
+    Inkling,
+    /// OpenAI Harmony.
+    Harmony,
+    /// Qwen4 token-level encoding.
+    Qwen4,
+    /// Mistral 5 Instruct over Tekken v15.
+    Mistral5,
+}
+
 /// Per-model configuration entry stored in `models.json`.
 ///
 /// Optional fields override daemon defaults when present.
@@ -32,6 +53,9 @@ pub struct ModelSpec {
     /// Optional tokenizer JSON path override (auto-probes `<model>/tokenizer.json` when omitted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokenizer: Option<PathBuf>,
+    /// Override the chat protocol declared by the checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_protocol: Option<ChatProtocol>,
     /// Optional maximum context length in tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(range(min = 1)))]

@@ -43,6 +43,17 @@
             "null"
           ]
         },
+        "chat_protocol": {
+          "description": "Override the chat protocol declared by the checkpoint.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChatProtocol"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "max_ctx": {
           "description": "Optional maximum context length in tokens.",
           "type": [
@@ -180,6 +191,46 @@
       "additionalProperties": false,
       "required": [
         "model"
+      ]
+    },
+    "ChatProtocol": {
+      "description": "Explicit chat encoder and output protocol selected for a model.",
+      "oneOf": [
+        {
+          "description": "Execute the checkpoint's Jinja template.",
+          "type": "string",
+          "const": "jinja"
+        },
+        {
+          "description": "Jinja with structured content parts.",
+          "type": "string",
+          "const": "jinja_parts"
+        },
+        {
+          "description": "DeepSeek V3 Jinja with nullable assistant content and JSON string arguments.",
+          "type": "string",
+          "const": "deepseek_v3"
+        },
+        {
+          "description": "Inkling template with its native output channels.",
+          "type": "string",
+          "const": "inkling"
+        },
+        {
+          "description": "OpenAI Harmony.",
+          "type": "string",
+          "const": "harmony"
+        },
+        {
+          "description": "Qwen4 token-level encoding.",
+          "type": "string",
+          "const": "qwen4"
+        },
+        {
+          "description": "Mistral 5 Instruct over Tekken v15.",
+          "type": "string",
+          "const": "mistral5"
+        }
       ]
     }
   }
