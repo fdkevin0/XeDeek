@@ -1,0 +1,99 @@
+[
+  {
+    "messages": [
+      {
+        "role": "user",
+        "content": "Write a Python function to merge two sorted linked lists. <think>"
+      }
+    ]
+  },
+  {
+    "messages": [
+      {
+        "role": "system",
+        "content": "Be brief."
+      },
+      {
+        "role": "user",
+        "content": "Hello 世界!"
+      },
+      {
+        "role": "assistant",
+        "content": "Hi!"
+      },
+      {
+        "role": "user",
+        "content": "Again"
+      }
+    ]
+  },
+  {
+    "messages": [
+      {
+        "role": "user",
+        "content": "time?"
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "time",
+          "description": "Now",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    ]
+  },
+  {
+    "messages": [
+      {
+        "role": "user",
+        "content": "time?"
+      },
+      {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "abc123456",
+            "type": "function",
+            "function": {
+              "name": "time",
+              "arguments": "{\"city\":\"London\"}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "abc123456",
+        "content": "noon"
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "time",
+          "description": "Now",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    ]
+  }
+]

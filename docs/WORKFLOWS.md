@@ -6,6 +6,21 @@
 
 Relative path order: `XEDEEK_MODELS_DIR` → `daemon.json.models_dir` → `$XDG_DATA_HOME/xedeek/models` (`~/.local/share/xedeek/models`).
 
+## Chat encoding
+
+The model directory supplies generation defaults and chat metadata even when the registry overrides the tokenizer path. For Jinja, the loader reads `chat_template.jinja`, then the string in `tokenizer_config.json`, then `tokenizer-compat/chat_template.jinja`. MiniJinja renders the complete prompt before tokenization. Prefix checkpoints require an exact token match. To bound rendering work, Jinja probes only the system prefix, the history before the last turn and the newest explicit cache breakpoint.
+
+The optional model registry field `chat_protocol` accepts `jinja`, `jinja_parts`, `deepseek_v3`, `inkling`, `qwen4`, `mistral5` or `harmony`. Without an override, Qwen4Tokenizer, Tekken v15 and Harmony's declared return token select native encoders. Inkling's declared sampling delimiter selects Jinja with Inkling output parsing. Qwen3VLProcessor selects structured Jinja content. Other templates receive concatenated text by default. Set `"chat_protocol": "jinja_parts"` for templates that expect lists of text and image parts. Set `"chat_protocol": "deepseek_v3"` for DeepSeek-V3 templates that concatenate raw JSON argument strings and require null assistant content for tool calls. A checkpoint without a recognized protocol or template supports text completions only.
+
+Use `reasoning_effort` for native encoding. With thinking disabled/enabled and no explicit effort, Qwen4 uses off/high, Mistral5 low/high and Harmony low/medium. Only native encoders reuse verified assistant segments.
+
+For tokenizer parity, put each checkpoint's tokenizer and metadata under `$XEDEEK_TEST_MODEL_DIR/<model key>` using keys from `benchmarks/matrix.json`. The fixtures in `crates/xedeek-hf/tests/fixtures/chat` record IDs from Jinja2 with Hugging Face tokenizers 0.22.2, Qwen4's encoding script with tiktoken, mistral-common 2.0.0rc1 and openai-harmony 0.0.8. Place the DeepSeek-V3 tokenizer files under `deepseek/` for the additional tool history check. No weights are required.
+
+```bash
+cargo test --locked -p xedeek-hf --features tokenizer --test chat_live -- --ignored --test-threads=3
+cargo test --locked -p xedeek-server --test chat_protocols_e2e -- --include-ignored
+```
+
 ## Daemon & HTTP API
 
 `xedeek status` shows progress during a load or drain. Each shutdown request has a three-second deadline. After the request returns, the supervisor allows up to ten seconds for the process to exit. A timeout during graceful shutdown triggers one forced attempt with the same limits. A new model can load only after the supervisor confirms the previous runner has exited.
