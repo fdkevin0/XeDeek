@@ -930,6 +930,9 @@ impl FlashNextRunner {
         draft_dir: Option<&Path>,
         spec_cfg: SpecDecodeConfig,
     ) -> Result<Self, EngineError> {
+        if draft_dir.is_some() {
+            xedeek_hf::precision::require_w4_draft(opts.weight_precision)?;
+        }
         let hf_buf = hf_dir.as_ref().to_path_buf();
         let opts_owned = opts.clone();
         let draft_buf = draft_dir.map(Path::to_path_buf);

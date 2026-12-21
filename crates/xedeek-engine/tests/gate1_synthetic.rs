@@ -39,6 +39,7 @@ fn verify_mode_and_streaming(moe_quant: &str, hot_cap: usize, chunk_m: usize) {
         serde_json::from_slice(&std::fs::read(&golden_path).expect("read golden"))
             .expect("parse golden json");
     let opts = FlashNextLoadOptions {
+        weight_precision: xedeek_core::model_registry::WeightPrecision::W4,
         kernels_dir: kernels_dir(),
         max_ctx: 256,
         hot_experts_per_layer: Some(hot_cap),

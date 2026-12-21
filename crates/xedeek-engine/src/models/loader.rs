@@ -11,14 +11,13 @@ use xedeek_l0::{
     PinnedHostBuffer,
 };
 
-use crate::arena_upload::{reserve_if, ArenaUploader, LinearAlloc, WeightPass};
+use crate::arena_upload::{check_packed_shape, reserve_if, ArenaUploader, LinearAlloc, WeightPass};
 use crate::causal_target::{
     qkv_scales_equal, upload_buf, upload_bytes_arena, with_upload_ring, DenseNvfp4SeqBuf, DevSlice,
 };
-use crate::kernels::fused_w4a16_gate_up_silu;
 use crate::linear_dispatch::{
-    dispatch_dense_gate_up_swiglu_nvfp4, dispatch_linear_f16, dispatch_qkv_nvfp4_arena,
-    LinearWeight, WeightQuant,
+    dispatch_linear_f16, dispatch_qkv_nvfp4_arena, dispatch_shared_gu_silu, LinearWeight,
+    WeightQuant,
 };
 use crate::lm_head::LmHeadDevice;
 use crate::EngineError;
@@ -105,6 +104,28 @@ pub(crate) fn stage_embed_to_dev(
     Ok(())
 }
 
+pub(crate) fn embed_and_lm_keys(
+    loader: &SafetensorsLoader,
+    cfg: &ModelConfig,
+) -> Result<(&'static str, Option<&'static str>), EngineError> {
+    let embed_key = loader
+        .find_first(&[
+            "model.embed_tokens.weight",
+            "model.language_model.embed_tokens.weight",
+        ])
+        .ok_or_else(|| {
+            EngineError::Runtime("missing model.embed_tokens.weight in HF directory".into())
+        })?;
+
+    let has_lm_head = loader.has("lm_head.weight")
+        || loader_has_nvfp4(loader, "lm_head")
+        || loader_has_prequant(loader, "lm_head");
+    Ok((
+        embed_key,
+        (!cfg.tie_word_embeddings && has_lm_head).then_some("lm_head.weight"),
+    ))
+}
+
 /// Loads FP16 host embeddings (`0 B` VRAM) and GPU `LmHeadDevice` (resolving tied vs untied
 /// `lm_head` across standard `model.*` and `model.language_model.*` prefixes).
 pub(crate) fn load_embed_and_lm_head(
@@ -115,26 +136,9 @@ pub(crate) fn load_embed_and_lm_head(
     cfg: &ModelConfig,
     max_lm_batch: usize,
 ) -> Result<(Vec<u8>, LmHeadDevice), EngineError> {
-    let embed_key = loader
-        .find_first(&[
-            "model.embed_tokens.weight",
-            "model.language_model.embed_tokens.weight",
-        ])
-        .ok_or_else(|| {
-            EngineError::Runtime("missing model.embed_tokens.weight in HF directory".into())
-        })?;
+    let (embed_key, lm_key) = embed_and_lm_keys(loader, cfg)?;
     let (_, embed_tokens_f16) = load_tensor_f16_bytes(loader, embed_key)?;
-
-    let has_lm_head = loader.has("lm_head.weight")
-        || loader_has_nvfp4(loader, "lm_head")
-        || loader_has_prequant(loader, "lm_head");
-    let lm_prefix = if cfg.tie_word_embeddings || !has_lm_head {
-        embed_key
-            .strip_suffix(".weight")
-            .unwrap_or("model.embed_tokens")
-    } else {
-        "lm_head"
-    };
+    let lm_prefix = lm_key.unwrap_or(embed_key).trim_end_matches(".weight");
     let lm_packed = load_linear(
         loader,
         lm_prefix,
@@ -145,7 +149,27 @@ pub(crate) fn load_embed_and_lm_head(
     Ok((embed_tokens_f16, lm_head))
 }
 
-/// Device-resident fused QKV weight supporting `W4A16G128`, `Q8G128`, and 3-scale `Nvfp4G16`.
+/// Compact telemetry/fingerprint label summarizing dense head and projection weight formats.
+pub(crate) fn dense_weight_label(
+    head: WeightQuant,
+    mut projections: impl Iterator<Item = WeightQuant>,
+) -> &'static str {
+    let body = projections
+        .next()
+        .filter(|first| projections.all(|q| q == *first));
+    use WeightQuant::{Nvfp4G16 as Nv, F16, Q8G128 as Q8, W4A16G128 as W4};
+    match (head, body) {
+        (F16, Some(F16)) => "dense_f16",
+        (Q8, Some(Q8)) => "dense_q8",
+        (W4, Some(W4)) => "dense_w4a16",
+        (Nv, Some(Nv)) => "dense_nvfp4",
+        (Q8, Some(W4)) => "dense_w4a16_head_q8",
+        (F16, Some(W4)) => "dense_w4a16_head_f16",
+        _ => "dense_mixed",
+    }
+}
+
+/// Device-resident fused QKV weight with up to three independent global scales.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct QkvWeight {
     pub(crate) quant: WeightQuant,
@@ -172,6 +196,7 @@ impl QkvWeight {
         lp: &str,
         qkv_dim: usize,
         hidden: usize,
+        fallback: TensorDType,
     ) -> Result<Self, EngineError> {
         let (qp, kp, vp) = (
             format!("{lp}.self_attn.q_proj"),
@@ -186,7 +211,7 @@ impl QkvWeight {
                 &qp,
                 &kp,
                 &vp,
-                TensorDType::W4A16G128,
+                fallback,
             ))?;
             (
                 p.step_alloc(q.qweight_bytes(qkv_dim, hidden))?,
@@ -196,19 +221,14 @@ impl QkvWeight {
         if !p.is_upload() {
             return Ok(Self::default());
         }
-        let qkv = load_fused_qkv(
-            p.loader()?,
-            &qp,
-            &kp,
-            &vp,
-            TensorDType::W4A16G128,
-            p.fp8_block(),
-        )?;
+        let qkv = load_fused_qkv(p.loader()?, &qp, &kp, &vp, fallback, p.fp8_block())?;
+        check_packed_shape(&format!("{lp}.self_attn.qkv"), &qkv, qkv_dim, hidden)?;
         let w = p.upload_alloc(aw, qkv.qweight_bytes())?;
         let s = p.upload_alloc(as_, qkv.scale_bytes())?;
         let quant = WeightQuant::from_tensor_dtype(qkv.dtype())?;
         let gs = qkv.qkv_global_scales();
         p.need_qkv_planar |= quant == WeightQuant::Nvfp4G16 && !qkv_scales_equal(gs);
+        p.need_f16_dense |= quant == WeightQuant::F16;
         Ok(Self { quant, w, s, gs })
     }
 
@@ -295,7 +315,7 @@ pub(crate) struct DenseMlpAlloc {
     pub(crate) down: LinearAlloc,
 }
 
-/// Device-resident dense SwiGLU MLP weights (`gate_up` + `down`) supporting `W4A16G128` and `Nvfp4G16`.
+/// Device-resident dense SwiGLU MLP weights (`gate_up` + `down`).
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct DenseMlpWeights {
     gate_up_quant: WeightQuant,
@@ -312,6 +332,7 @@ impl DenseMlpWeights {
         lp: &str,
         inter: usize,
         hidden: usize,
+        fallback: TensorDType,
     ) -> Result<Self, EngineError> {
         let (gp, up_p, dp) = (
             format!("{lp}.mlp.gate_proj"),
@@ -325,7 +346,7 @@ impl DenseMlpWeights {
                 p.loader()?,
                 &gp,
                 &up_p,
-                TensorDType::W4A16G128,
+                fallback,
             ))?;
             (
                 p.step_alloc(q.qweight_bytes(2 * inter, hidden))?,
@@ -334,18 +355,14 @@ impl DenseMlpWeights {
             )
         };
         let (gate_up_quant, gate_up_w, gate_up_s, gate_up_gs) = if p.is_upload() {
-            let gu = load_fused_gate_up(
-                p.loader()?,
-                &gp,
-                &up_p,
-                TensorDType::W4A16G128,
-                p.fp8_block(),
-            )?;
+            let gu = load_fused_gate_up(p.loader()?, &gp, &up_p, fallback, p.fp8_block())?;
+            check_packed_shape(&format!("{lp}.mlp.gate_up"), &gu, 2 * inter, hidden)?;
             let w = p.upload_alloc(aw, gu.qweight_bytes())?;
             let s = p.upload_alloc(as_, gu.scale_bytes())?;
             let q = WeightQuant::from_tensor_dtype(gu.dtype())?;
             let gs = p.upload_alloc(alloc_gs, bytemuck::cast_slice(&gu.gate_up_global_scales()))?;
             p.need_nvfp4_seq |= q == WeightQuant::Nvfp4G16;
+            p.need_f16_dense |= q == WeightQuant::F16;
             (q, w, s, gs)
         } else {
             (
@@ -355,7 +372,7 @@ impl DenseMlpWeights {
                 DevSlice::null(),
             )
         };
-        let down = p.linear_w4(&dp, hidden, inter)?;
+        let down = p.linear_probed(&dp, fallback, hidden, inter)?;
         Ok(Self {
             gate_up_quant,
             gate_up_w,
@@ -475,42 +492,26 @@ impl DenseMlpWeights {
         hidden: i32,
         inter: i32,
     ) -> Result<(), EngineError> {
-        if self.gate_up_quant == WeightQuant::Nvfp4G16 {
-            let seq =
-                nvfp4_seq.ok_or_else(|| EngineError::Runtime("missing DenseNvfp4SeqBuf".into()))?;
-            dispatch_dense_gate_up_swiglu_nvfp4(
-                catalog,
-                list,
-                d_norm,
-                self.gate_up_w.addr,
-                self.gate_up_s.addr,
-                self.gate_up_gs.addr,
-                seq,
-                d_mlp_mid,
-                m,
-                inter,
-                hidden,
-            )?;
-        } else {
-            fused_w4a16_gate_up_silu(
-                catalog,
-                list,
-                d_norm,
-                self.gate_up_w.addr,
-                self.gate_up_s.addr,
-                d_mlp_mid,
-                m,
-                inter,
-                hidden,
-            )?;
-        }
+        dispatch_shared_gu_silu(
+            catalog,
+            list,
+            self.gate_up_quant,
+            d_norm,
+            self.gate_up_w.addr,
+            self.gate_up_s.addr,
+            self.gate_up_gs.addr,
+            nvfp4_seq,
+            d_mlp_mid,
+            m,
+            inter,
+            hidden,
+        )?;
         self.down
             .linear_f16_residual(catalog, list, d_mlp_mid, d_out, m, Some(d_res_add))?;
         Ok(())
     }
 
-    #[must_use]
-    pub(crate) fn is_nvfp4(&self) -> bool {
-        self.gate_up_quant == WeightQuant::Nvfp4G16 || self.down.quant == WeightQuant::Nvfp4G16
+    pub(crate) fn formats(&self) -> [WeightQuant; 2] {
+        [self.gate_up_quant, self.down.quant]
     }
 }

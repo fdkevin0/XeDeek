@@ -147,6 +147,7 @@ impl Qwen3DenseRunner {
         opts: &Qwen3DenseOptions,
         spec_cfg: SpecDecodeConfig,
     ) -> Result<Self, EngineError> {
+        xedeek_hf::precision::require_w4_draft(opts.weight_precision)?;
         let mut target = DenseLoaded::load(hf_dir.as_ref(), opts)?;
         let dflash2 = target.load_dflash2(draft_dir.as_ref(), hf_dir.as_ref())?;
         Self::with_dflash2(
@@ -173,6 +174,7 @@ impl Qwen3DenseRunner {
                 spec_cfg.draft_k
             )));
         }
+        xedeek_hf::precision::require_w4_draft(opts.weight_precision)?;
         let mut target = DenseLoaded::load(hf_dir.as_ref(), opts)?;
         let eagle3 = target.load_eagle3(draft_dir.as_ref(), opts)?;
         Ok(Self::new(Qwen3DenseTarget {

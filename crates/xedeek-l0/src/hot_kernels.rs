@@ -318,6 +318,7 @@ hot_kernels! {
     Eagle3DualRmsnormConcatGeneric @ NormsRope ; sub1!(H::Eagle3DualRmsnormConcatGeneric, "launch_eagle3_dual_rmsnorm_concatERN"),
 
     // EmbedSample
+    DenseF16 @ EmbedSample ; sub1!(H::DenseF16, "launch_dense_f16ERN"),
     EmbedLookup @ EmbedSample ; pred1!(H::EmbedLookup, |k| k.name == "_ZTSZN6xedeek7kernels19launch_embed_lookupERN4sycl3_V15queueEPKNS2_6detail9half_impl4halfEPKiPS7_iiEUlNS2_7nd_itemILi1EEEE_"),
     GpuArgmaxF16Single @ EmbedSample ; pred1!(H::GpuArgmaxF16Single, |k| is_esimd_sub(k, "launch_gpu_argmax_f16") && k.name.contains("nd_itemILi2EEEE0_")),
     GpuArgmaxF16Stage1 @ EmbedSample ; pred1!(H::GpuArgmaxF16Stage1, |k| is_esimd_sub(k, "launch_gpu_argmax_f16") && k.name.ends_with("nd_itemILi2EEEE_")),

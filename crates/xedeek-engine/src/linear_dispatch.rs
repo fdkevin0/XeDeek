@@ -12,14 +12,14 @@ use crate::causal_target::{
 };
 use crate::EngineError;
 
-/// Device-resident quantized linear projection weight `[out_features, in_features]`.
+/// Device-resident linear projection weight `[out_features, in_features]`.
 #[derive(Debug, Clone, Copy)]
 pub struct LinearWeight {
-    /// Quantization format (`W4A16G128`, `Q8G128`, or `Nvfp4G16`).
+    /// Weight storage format.
     pub quant: WeightQuant,
-    /// Packed quantized weight device slice.
+    /// Weight device slice.
     pub w: DevSlice,
-    /// Group scale device slice (FP16 for W4A16/Q8, FP8 E4M3FN for NVFP4).
+    /// Group scale device slice (null for raw FP16).
     pub s: DevSlice,
     /// Per-tensor FP32 global scale (`weight_scale_2`) for `Nvfp4G16` (`1.0` otherwise).
     pub global_scale: f32,
@@ -149,7 +149,7 @@ pub(crate) fn dispatch_gdn_qkv_z<S: ComputeSink + ?Sized>(
     Ok(())
 }
 
-/// Unified linear dispatch (`W4A16G128`, `Q8G128`, `Nvfp4G16`) without residual add.
+/// Unified linear dispatch without residual add.
 #[expect(
     clippy::too_many_arguments,
     reason = "mirrors flat linear projection operands across quantization formats"
@@ -183,7 +183,7 @@ pub(crate) fn dispatch_linear_f16<S: ComputeSink + ?Sized>(
     )
 }
 
-/// Unified linear dispatch (`W4A16G128`, `Q8G128`, `Nvfp4G16`) with optional residual add.
+/// Unified linear dispatch with optional residual add.
 #[expect(
     clippy::too_many_arguments,
     reason = "mirrors flat linear projection operands across quantization formats"
@@ -203,6 +203,22 @@ pub(crate) fn dispatch_linear_residual<S: ComputeSink + ?Sized>(
     residual_add: Option<u64>,
 ) -> L0Result<()> {
     match quant {
+        WeightQuant::F16 => xedeek_l0::W4a16Kernels::new(catalog).f16_linear(
+            sink,
+            &xedeek_l0::F16LinearArgs {
+                x,
+                weight: w,
+                out: y,
+                m,
+                n,
+                k,
+                epilogue: xedeek_l0::F16Epilogue::Linear {
+                    residual: residual_add,
+                },
+            },
+            None,
+            &[],
+        ),
         WeightQuant::W4A16G128 => xedeek_l0::W4a16Kernels::new(catalog).w4a16_linear(
             sink,
             x,
@@ -488,7 +504,7 @@ pub(crate) fn dispatch_dense_gate_up_swiglu_nvfp4<S: ComputeSink + ?Sized>(
     )
 }
 
-/// Dispatches Flash-Next shared-expert Gate+Up+SwiGLU for either `W4A16G128` or `Nvfp4G16`.
+/// Dispatches Gate+Up+SwiGLU for dense MLPs and shared experts.
 #[expect(
     clippy::too_many_arguments,
     reason = "mirrors flat shared-expert Gate+Up+SwiGLU operands"
@@ -507,17 +523,54 @@ pub(crate) fn dispatch_shared_gu_silu<S: ComputeSink + ?Sized>(
     inter: i32,
     hidden: i32,
 ) -> Result<(), EngineError> {
-    if quant == WeightQuant::Nvfp4G16 {
-        let seq = seq_buf.ok_or_else(|| {
-            EngineError::Runtime("missing DenseNvfp4SeqBuf for NVFP4 shared Gate+Up".into())
-        })?;
-        dispatch_dense_gate_up_swiglu_nvfp4(
-            catalog, sink, x, w, s, gs_pair, seq, out_mid, m, inter, hidden,
-        )?;
-    } else {
-        crate::kernels::fused_w4a16_gate_up_silu(
-            catalog, sink, x, w, s, out_mid, m, inter, hidden,
-        )?;
+    match quant {
+        WeightQuant::Nvfp4G16 => {
+            let seq =
+                seq_buf.ok_or_else(|| EngineError::Runtime("missing DenseNvfp4SeqBuf".into()))?;
+            dispatch_dense_gate_up_swiglu_nvfp4(
+                catalog, sink, x, w, s, gs_pair, seq, out_mid, m, inter, hidden,
+            )?;
+        }
+        WeightQuant::F16 => xedeek_l0::W4a16Kernels::new(catalog).f16_linear(
+            sink,
+            &xedeek_l0::F16LinearArgs {
+                x,
+                weight: w,
+                out: out_mid,
+                m,
+                n: inter,
+                k: hidden,
+                epilogue: xedeek_l0::F16Epilogue::GateUpSilu,
+            },
+            None,
+            &[],
+        )?,
+        WeightQuant::Q8G128 => {
+            // Q8 and FP16 store complete gate rows followed by complete up rows.
+
+            let (n, k) = (inter as usize, hidden as usize);
+            xedeek_l0::W4a16Kernels::new(catalog).q8_g128_gate_up_silu_f16(
+                sink,
+                &xedeek_l0::Q8GateUpSiluArgs {
+                    x,
+                    gate_qw: w,
+                    gate_sc: s,
+                    up_qw: w + quant.qweight_bytes(n, k) as u64,
+                    up_sc: s + quant.scale_bytes(n, k) as u64,
+                    out: out_mid,
+                    m,
+                    inter_features: inter,
+                    in_features: hidden,
+                },
+                None,
+                &[],
+            )?;
+        }
+        WeightQuant::W4A16G128 => {
+            crate::kernels::fused_w4a16_gate_up_silu(
+                catalog, sink, x, w, s, out_mid, m, inter, hidden,
+            )?;
+        }
     }
     Ok(())
 }
@@ -872,7 +925,13 @@ mod tests {
             WeightQuant::try_from(TensorDType::Nvfp4G16).unwrap(),
             WeightQuant::Nvfp4G16
         );
-        assert!(WeightQuant::from_tensor_dtype(TensorDType::F16).is_err());
+        assert_eq!(
+            WeightQuant::from_tensor_dtype(TensorDType::F16)
+                .unwrap()
+                .total_weight_bytes(n, k),
+            2 * n * k
+        );
+        assert!(WeightQuant::from_tensor_dtype(TensorDType::F32).is_err());
     }
 
     #[test]

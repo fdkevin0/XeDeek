@@ -3,6 +3,7 @@
 //! Performs **Pass 1** inspection in `< 5 ms` without reading weight payload bytes.
 
 pub(crate) mod draft_parse;
+pub mod precision;
 pub mod sniffer;
 
 use std::path::{Path, PathBuf};
@@ -175,19 +176,6 @@ pub fn dir_has_vision_weights(hf_dir: &Path) -> bool {
             .iter()
             .any(|k| k.starts_with(VISUAL_PREFIX) || k.starts_with("visual."))
     })
-}
-
-fn probe_linear_out_rows(
-    loader: &SafetensorsLoader,
-    prefix: &str,
-) -> Result<Option<usize>, HfError> {
-    for (suffix, axis) in [(".weight", 0), (".weight_packed", 0), (".qweight", 1)] {
-        let key = format!("{prefix}{suffix}");
-        if loader.has(&key) {
-            return Ok(loader.tensor_info(&key)?.2.shape.get(axis).copied());
-        }
-    }
-    Ok(None)
 }
 
 fn has_proj_tensor(loader: &SafetensorsLoader, prefix: &str) -> bool {
@@ -512,7 +500,7 @@ fn probe_dhc_meta(
     check_inject: bool,
 ) -> Result<Option<HfDynamicHcMeta>, HfError> {
     let down_prefix = format!("{hc_prefix}.input_mix_weight_down");
-    let Some(lr_raw) = probe_linear_out_rows(loader, &down_prefix)? else {
+    let Some((lr_raw, _)) = crate::load::probe_linear_dims(loader, &down_prefix)? else {
         return Ok(None);
     };
     let lowrank = if lr_raw > 0 { lr_raw } else { default_lowrank };

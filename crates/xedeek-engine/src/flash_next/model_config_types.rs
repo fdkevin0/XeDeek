@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use xedeek_core::model_registry::WeightPrecision;
 pub use xedeek_hf::PleRamQuant;
 use xedeek_l0::{ComputeSink, KernelCatalog, L0Result};
 
@@ -69,6 +70,8 @@ pub const OP_TAG_LM_HEAD_ARGMAX: u8 = 13;
 /// Options controlling model loading and heterogeneous execution.
 #[derive(Debug, Clone)]
 pub struct FlashNextLoadOptions {
+    /// Keep packed checkpoint matrices and execute floating projections as FP16 by default.
+    pub weight_precision: WeightPrecision,
     /// Directory holding compiled `*.cpp.o` `.zebin` bundles.
     pub kernels_dir: PathBuf,
     /// Layer-1 PLE N-gram table backing mode (`Bf16Direct` zero-copy HF mmap by default, or `Q8_0`/`W4a16` in RAM).
@@ -118,6 +121,7 @@ pub struct FlashNextLoadOptions {
 impl Default for FlashNextLoadOptions {
     fn default() -> Self {
         Self {
+            weight_precision: WeightPrecision::Native,
             kernels_dir: xedeek_l0::resolve_kernels_path(),
             ple_quant: PleRamQuant::Bf16Direct,
             max_ctx: 4096,
@@ -143,7 +147,7 @@ impl Default for FlashNextLoadOptions {
     }
 }
 
-/// Device slices for one `DHC1` (`W4A16_G128`) or `DHC2` (`Q8_0_G128`) block.
+/// Device slices for one dynamic hyper-connection block.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DynamicHcDeviceWeights {
     pub(crate) active: bool,
@@ -189,7 +193,7 @@ impl DynamicHcDeviceWeights {
         let format = match self.quant {
             WeightQuant::W4A16G128 => xedeek_l0::DhcWeightFormat::W4A16,
             WeightQuant::Q8G128 => xedeek_l0::DhcWeightFormat::Q8_0,
-            other @ WeightQuant::Nvfp4G16 => {
+            other @ (WeightQuant::F16 | WeightQuant::Nvfp4G16) => {
                 return Err(xedeek_l0::L0Error::InvalidArgument(format!(
                     "DHC fused_2k supports only W4A16G128 or Q8G128 (got {other:?})"
                 )));

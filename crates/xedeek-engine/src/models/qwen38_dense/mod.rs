@@ -12,6 +12,7 @@ use crate::causal_actor::ManagedCausalEngine;
 use crate::causal_target::{CausalTarget, DFlashTargetRef, SpecDecodeConfig};
 use crate::linear_dispatch::WeightQuant;
 use crate::models::causal::make_dflash_target_ref;
+use crate::models::loader::dense_weight_label;
 use crate::EngineError;
 
 use loader::GdnSpecRollback;
@@ -25,23 +26,25 @@ impl CausalTarget for Qwen38DenseTarget {
             .spec_rollback
             .as_ref()
             .map_or(0, GdnSpecRollback::vram_bytes);
-        let has_nvfp4 = self.layers.iter().any(|lw| {
-            lw.mlp.is_nvfp4()
-                || lw.gdn_qkv.quant == WeightQuant::Nvfp4G16
-                || lw.gdn_out.quant == WeightQuant::Nvfp4G16
-                || lw.qkv.quant == WeightQuant::Nvfp4G16
-                || lw.o_proj.quant == WeightQuant::Nvfp4G16
-        });
+        let head =
+            WeightQuant::from_tensor_dtype(self.lm_head.dtype()).unwrap_or(WeightQuant::W4A16G128);
+        let moe_quant = dense_weight_label(
+            head,
+            self.layers.iter().flat_map(|lw| {
+                let [gu, dn] = lw.mlp.formats();
+                if lw.is_gdn {
+                    [lw.gdn_qkv.quant, lw.gdn_z.quant, lw.gdn_out.quant, gu, dn]
+                } else {
+                    [lw.qkv.quant, lw.attn_gate.quant, lw.o_proj.quant, gu, dn]
+                }
+            }),
+        );
         ModelRuntimeInfo {
             model_name: self.model_name.clone(),
             max_ctx: self.max_ctx as i32,
             hot_cap: 0,
             num_experts: 0,
-            moe_quant: if has_nvfp4 {
-                "dense_nvfp4".into()
-            } else {
-                "dense_w4a16".into()
-            },
+            moe_quant: moe_quant.into(),
             vram_used_bytes: self.vram_used_bytes + self.aux.vram_bytes() + spec_vram,
             vram_cap_bytes: 0,
             dflash2_enabled: false,
@@ -106,6 +109,7 @@ impl Qwen38DenseRunner {
         opts: &Qwen38DenseOptions,
         spec_cfg: SpecDecodeConfig,
     ) -> Result<Self, EngineError> {
+        xedeek_hf::precision::require_w4_draft(opts.weight_precision)?;
         let mut target = Qwen38DenseTarget::load(hf_dir.as_ref(), opts)?;
         let dflash2 = target.load_dflash2(draft_dir.as_ref(), hf_dir.as_ref())?;
         Self::with_dflash2(target, dflash2, spec_cfg)

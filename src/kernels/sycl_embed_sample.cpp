@@ -575,7 +575,49 @@ void anchor_q8_verify_all(void (**&out)()) {
 
 }  // namespace
 
+// FP16 reference path. Each work-item reuses one output channel's weights across up to
+// eight tokens. Capture order is the Level Zero ABI used by W4a16Kernels::f16_linear.
+sycl::event launch_dense_f16(sycl::queue& q, const sycl::half* x, const sycl::half* weight,
+                             const sycl::half* up, const sycl::half* residual, sycl::half* out,
+                             float* logits, int m, int n, int k) {
+  constexpr int kRows = 8;
+  return q.parallel_for(
+      sycl::nd_range<2>(sycl::range<2>((m + kRows - 1) / kRows, n), sycl::range<2>(1, 16)),
+      [x, weight, up, residual, out, logits, m, n, k](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+        const size_t col = item.get_global_id(1);
+        const int base = static_cast<int>(item.get_group(0)) * kRows;
+        const int rows = (m - base < kRows) ? m - base : kRows;
+        constexpr auto props = xedeek::esimd_lsc::kLoadCached64;
+        esimd::simd<float, kRows> acc = 0.0f, up_acc = 0.0f;
+        for (int c = 0; c < k; c += 64) {
+          const size_t off = col * k + c;
+          const esimd::simd<float, 64> w = esimd::block_load<sycl::half, 64>(weight + off, props);
+          esimd::simd<float, 64> u;
+          if (up != nullptr) u = esimd::block_load<sycl::half, 64>(up + off, props);
+          for (int t = 0; t < rows; ++t) {
+            const esimd::simd<float, 64> a =
+                esimd::block_load<sycl::half, 64>(x + static_cast<size_t>(base + t) * k + c, props);
+            acc[t] = acc[t] + esimd::reduce<float>(a * w, std::plus<>{});
+            if (up != nullptr) {
+              up_acc[t] = up_acc[t] + esimd::reduce<float>(a * u, std::plus<>{});
+            }
+          }
+        }
+        if (up != nullptr) acc = acc * up_acc / (1.0f + esimd::exp(-acc));
+        for (int t = 0; t < rows; ++t) {
+          const size_t dst = static_cast<size_t>(base + t) * n + col;
+          const float y = acc[t];
+          if (logits != nullptr) {
+            logits[dst] = y;
+          } else {
+            out[dst] = sycl::half(y + (residual ? static_cast<float>(residual[dst]) : 0.0f));
+          }
+        }
+      });
+}
+
 void anchor_embed_sample_kernels(void (**out)()) {
+  *out++ = reinterpret_cast<void (*)()>(&launch_dense_f16);
   *out++ = reinterpret_cast<void (*)()>(&launch_q8_lm_head_slm<2>);
   *out++ = reinterpret_cast<void (*)()>(&launch_q8_lm_head_slm<4>);
   *out++ = reinterpret_cast<void (*)()>(&launch_q8_g128_dpas_prefill_slm);

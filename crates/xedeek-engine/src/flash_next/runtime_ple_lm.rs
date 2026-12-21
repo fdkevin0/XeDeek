@@ -3,7 +3,7 @@
 use xedeek_core::WeightQuant;
 use xedeek_l0::{DeviceArena, Event, ImmediateList, PinnedHostBuffer};
 
-use crate::flash_next::kernels::{f16_to_f32, hc_input_mix, q8_lm_head, real_ple_gate_conv_add};
+use crate::flash_next::kernels::{f16_to_f32, hc_input_mix, real_ple_gate_conv_add};
 use crate::flash_next::model_config_types::{OP_TAG_LM_HEAD_ARGMAX, OP_TAG_PLE_EMBED};
 use crate::flash_next::model_types::{DevSlice, LoadedModel, MAX_FLASH_NEXT_BATCH_SIZE};
 use crate::flash_next::prep::ple_table::PleNgramWindow;
@@ -258,7 +258,7 @@ pub(crate) enum TargetReadout {
     Logits,
 }
 
-/// Preserve Q8 output precision across single-token, batch and speculative readouts.
+/// Preserve Q8 and FP16 output precision across single-token, batch and speculative readouts.
 pub(crate) fn run_target_lm_head(
     model: &mut LoadedModel,
     m: i32,
@@ -278,17 +278,16 @@ pub(crate) fn run_target_lm_head(
     );
     let (out, vals, ids) = (ws.out_token.addr, ws.argmax_vals.addr, ws.argmax_idxs.addr);
     list.set_profile_tag(OP_TAG_LM_HEAD_ARGMAX);
-    if lm.quant == WeightQuant::Q8G128 {
-        q8_lm_head(
+    if matches!(lm.quant, WeightQuant::F16 | WeightQuant::Q8G128) {
+        crate::lm_head::dispatch_lm_head_f32(
             cat,
             list,
+            lm.quant,
             x,
             lm.w.addr,
             lm.s.addr,
             f32_out,
-            m,
-            v,
-            lm.in_features,
+            (m, v, lm.in_features),
         )?;
         let misc = xedeek_l0::MiscKernels::new(cat);
         match readout {
@@ -319,7 +318,7 @@ pub(crate) fn run_target_lm_head(
 
 /// Runs Final 4-stream collapse (`final_dhc` or mean `[0.25; 4]`) -> FinalNorm -> LM Head -> Argmax/Logits.
 ///
-/// `Q8_0` LM heads emit exact FP32 logits directly into `ws.logits_f32` (avoiding FP16 rounding ties),
+/// FP16 and Q8 LM heads emit FP32 logits directly into `ws.logits_f32` (avoiding FP16 rounding ties),
 /// matching [`crate::lm_head::LmHeadDevice::forward_last_token`].
 pub fn run_last_token_lm_head(
     model: &mut LoadedModel,

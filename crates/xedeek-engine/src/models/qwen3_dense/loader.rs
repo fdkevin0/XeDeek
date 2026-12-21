@@ -6,21 +6,21 @@ use std::time::Instant;
 
 use xedeek_core::arch::{ModelPlan, TensorNamingSpec};
 use xedeek_core::quant::kv_q4::KvQuantMode;
-use xedeek_core::ModelConfig;
+use xedeek_core::{model_registry::WeightPrecision, ModelConfig};
 use xedeek_hf::{inspect_hf_dir, load_linear, load_tensor_f16_bytes, SafetensorsLoader};
 use xedeek_l0::{
-    DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, KernelUnit, L0Context, L0Runtime,
+    DeviceArena, DeviceBuffer, HotKernel, KernelCatalog, KernelUnit, L0Context, L0Runtime,
     PinnedHostBuffer,
 };
 
-use crate::arena_upload::{alloc_arena_slices, run_two_pass};
+use crate::arena_upload::{alloc_arena_slices, check_packed_shape, run_two_pass};
 use crate::causal_target::{AuxCaptureBuf, DenseNvfp4SeqBuf, DevSlice, MAX_VERIFY_M};
 use crate::composable::plan_to_dense_config;
 use crate::kv::paged::PagedKvDevice;
-use crate::linear_dispatch::LinearWeight;
+use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::lm_head::LmHeadDevice;
 use crate::models::loader::{
-    load_embed_and_lm_head, upload_rope_tables_buf, DenseMlpWeights, QkvWeight,
+    dense_weight_label, embed_and_lm_keys, upload_rope_tables_buf, DenseMlpWeights, QkvWeight,
 };
 use crate::models::nvme_cache::{
     NvmeStateCache, DEFAULT_NVME_CACHE_DISK_GB, DEFAULT_NVME_CACHE_TTL_HOURS, NVME_STAGE_CAP_BYTES,
@@ -38,6 +38,8 @@ pub struct Qwen3DenseOptions {
     pub max_ctx: usize,
     /// Maximum prompt tokens processed per prefill chunk (`1..=512`).
     pub prefill_chunk_m: usize,
+    /// Dense projection and language head weight precision.
+    pub weight_precision: WeightPrecision,
     /// KV cache quantization format (`Q8_0` or `Q4_0`).
     pub kv_quant: KvQuantMode,
     /// Optional L2 NVMe SSD persistent prefix cache directory (`None` disables L2 NVMe).
@@ -56,6 +58,7 @@ impl Default for Qwen3DenseOptions {
             kernels_dir: xedeek_l0::resolve_kernels_path(),
             max_ctx: 4096,
             prefill_chunk_m: 512,
+            weight_precision: WeightPrecision::Native,
             kv_quant: KvQuantMode::Q8_0,
             kv_cache_dir: None,
             kv_cache_disk_gb: DEFAULT_NVME_CACHE_DISK_GB,
@@ -93,6 +96,7 @@ pub(crate) struct DenseWorkspace {
 
 pub(crate) struct DenseLoaded {
     pub(crate) model_name: String,
+    pub(crate) weight_label: &'static str,
     pub(crate) hf_fingerprint: String,
     pub(crate) cfg: ModelConfig,
     pub(crate) runtime: L0Runtime,
@@ -147,15 +151,17 @@ impl DenseLoaded {
                 EngineError::Runtime("missing model.norm.weight in HF directory".into())
             })?
             .to_owned();
+        let (embed_key, lm_head_key) = embed_and_lm_keys(&loader, &cfg)?;
         let naming = TensorNamingSpec {
+            embed_key: embed_key.to_owned(),
+            lm_head_key: lm_head_key.map(str::to_owned),
             layer_prefix: manifest.layer_prefix.clone(),
             final_norm_key,
-            ..TensorNamingSpec::default()
         };
         let layer_specs =
             vec![(has_qk_norm, cfg.intermediate_size as usize); cfg.num_hidden_layers as usize];
         let fp8_block = manifest.fp8_block_size;
-        let fingerprint = manifest.fingerprint.clone();
+
         Self::load_with_parts(
             hf_dir,
             &loader,
@@ -163,11 +169,8 @@ impl DenseLoaded {
             &naming,
             &layer_specs,
             fp8_block,
-            fingerprint,
+            &manifest.fingerprint,
             opts,
-            |ctx, list, cfg| {
-                load_embed_and_lm_head(&loader, ctx, list, &manifest, cfg, MAX_VERIFY_M)
-            },
         )
     }
 
@@ -190,25 +193,8 @@ impl DenseLoaded {
             &plan.tensor_map,
             &layer_specs,
             fp8_block,
-            fingerprint.unwrap_or_default().to_owned(),
+            fingerprint.unwrap_or_default(),
             opts,
-            |ctx, list, _| {
-                let (_, embed_tokens_f16) =
-                    load_tensor_f16_bytes(&loader, &plan.tensor_map.embed_key)?;
-                let lm_key = plan
-                    .tensor_map
-                    .lm_head_key
-                    .as_deref()
-                    .unwrap_or(&plan.tensor_map.embed_key);
-                let lm_packed = load_linear(
-                    &loader,
-                    lm_key.strip_suffix(".weight").unwrap_or(lm_key),
-                    plan.quant.lm_head,
-                    fp8_block,
-                )?;
-                let lm_head = LmHeadDevice::load_from_packed(ctx, list, &lm_packed, MAX_VERIFY_M)?;
-                Ok((embed_tokens_f16, lm_head))
-            },
         )
     }
 
@@ -223,14 +209,22 @@ impl DenseLoaded {
         naming: &TensorNamingSpec,
         layer_specs: &[(bool, usize)],
         fp8_block: (usize, usize),
-        hf_fingerprint: String,
+        hf_fingerprint: &str,
         opts: &Qwen3DenseOptions,
-        load_embed_lm: impl FnOnce(
-            &L0Context,
-            &mut ImmediateList,
-            &ModelConfig,
-        ) -> Result<(Vec<u8>, LmHeadDevice), EngineError>,
     ) -> Result<Self, EngineError> {
+        let weight_precision = opts.weight_precision;
+        let lm_prefix = naming
+            .lm_head_key
+            .as_deref()
+            .unwrap_or(&naming.embed_key)
+            .trim_end_matches(".weight");
+        let (hidden, max_inter, q_dim, qkv_dim) = (
+            cfg.hidden_size as usize,
+            cfg.intermediate_size as usize,
+            cfg.q_dim() as usize,
+            cfg.qkv_dim() as usize,
+        );
+        let (proj, head) = xedeek_hf::precision::dense_targets(weight_precision);
         let t0 = Instant::now();
         let max_ctx = opts.max_ctx.clamp(1, cfg.max_position_embeddings as usize);
         let prefill_chunk_m = opts.prefill_chunk_m.clamp(1, 512);
@@ -250,7 +244,18 @@ impl DenseLoaded {
         )?;
         let list = runtime.compute()?;
 
-        let (embed_tokens_f16, lm_head) = load_embed_lm(&ctx, list, cfg)?;
+        let (_, embed_tokens_f16) = load_tensor_f16_bytes(loader, &naming.embed_key)?;
+        if embed_tokens_f16.len() != cfg.vocab_size as usize * hidden * 2 {
+            return Err(EngineError::InvalidInput(format!(
+                "{} byte len {} does not match [{}, {hidden}] FP16",
+                naming.embed_key,
+                embed_tokens_f16.len(),
+                cfg.vocab_size
+            )));
+        }
+        let lm_packed = load_linear(loader, lm_prefix, head, fp8_block)?;
+        check_packed_shape(lm_prefix, &lm_packed, cfg.vocab_size as usize, hidden)?;
+        let lm_head = LmHeadDevice::load_from_packed(&ctx, list, &lm_packed, MAX_VERIFY_M)?;
         let max_slots = opts.max_batch_size.clamp(1, MAX_VERIFY_M);
         let kv = PagedKvDevice::from_qwen3_config_with_slots(
             cfg,
@@ -259,13 +264,6 @@ impl DenseLoaded {
             opts.kv_quant,
             max_slots,
         )?;
-
-        let (hidden, max_inter, q_dim, qkv_dim) = (
-            cfg.hidden_size as usize,
-            cfg.intermediate_size as usize,
-            cfg.q_dim() as usize,
-            cfg.qkv_dim() as usize,
-        );
 
         let tp = run_two_pass(
             &ctx,
@@ -284,7 +282,7 @@ impl DenseLoaded {
                             false,
                             hidden,
                         )?,
-                        qkv: QkvWeight::load_pass(p, &lp, qkv_dim, hidden)?,
+                        qkv: QkvWeight::load_pass(p, &lp, qkv_dim, hidden, proj)?,
                         q_norm: p.norm_if(
                             has_qk_norm,
                             &format!("{lp}.self_attn.q_norm.weight"),
@@ -297,13 +295,18 @@ impl DenseLoaded {
                             false,
                             DENSE_HD,
                         )?,
-                        o_proj: p.linear_w4(&format!("{lp}.self_attn.o_proj"), hidden, q_dim)?,
+                        o_proj: p.linear_probed(
+                            &format!("{lp}.self_attn.o_proj"),
+                            proj,
+                            hidden,
+                            q_dim,
+                        )?,
                         mlp_norm: p.norm(
                             &format!("{lp}.post_attention_layernorm.weight"),
                             false,
                             hidden,
                         )?,
-                        mlp: DenseMlpWeights::load_pass(p, &lp, l_inter, hidden)?,
+                        mlp: DenseMlpWeights::load_pass(p, &lp, l_inter, hidden, proj)?,
                         inter: l_inter as i32,
                     });
                 }
@@ -311,6 +314,17 @@ impl DenseLoaded {
             },
         )?;
         let (weight_arena, (final_norm, layers)) = (tp.arena, tp.value);
+        let head_format = WeightQuant::from_tensor_dtype(lm_head.dtype())?;
+        if tp.need_f16_dense || head_format == WeightQuant::F16 {
+            catalog.hot_kernel(HotKernel::DenseF16)?;
+        }
+        let weight_label = dense_weight_label(
+            head_format,
+            layers.iter().flat_map(|l| {
+                let [gate_up, down] = l.mlp.formats();
+                [l.qkv.quant, l.o_proj.quant, gate_up, down]
+            }),
+        );
 
         let (ws_arena, [d_residual, d_norm, d_qkv, d_q_rot, d_attn_out, d_mlp_mid, d_qkv_planar]) =
             alloc_arena_slices(
@@ -363,6 +377,10 @@ impl DenseLoaded {
             |s| s.to_string_lossy().into_owned(),
         );
 
+        let hf_fingerprint = format!(
+            "{hf_fingerprint}|weights={weight_precision}|actual={weight_label}|head={}",
+            head_format.label()
+        );
         let fp = format!(
             "qwen3-dense|fp={hf_fingerprint}|paged-kv-v2={:?}|ctx={max_ctx}|l={}|h={}",
             opts.kv_quant, cfg.num_hidden_layers, cfg.hidden_size
@@ -380,6 +398,7 @@ impl DenseLoaded {
 
         Ok(Self {
             model_name,
+            weight_label,
             hf_fingerprint,
             cfg: *cfg,
             runtime,

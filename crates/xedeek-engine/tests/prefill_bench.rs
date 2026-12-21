@@ -65,6 +65,7 @@ fn prefill_bench_r60_pp512_pp4096_live() {
         return;
     };
     let opts = FlashNextLoadOptions {
+        weight_precision: xedeek_core::model_registry::WeightPrecision::W4,
         kernels_dir: kernels_dir(),
         max_ctx: 4608,
         hot_experts_per_layer: Some(123),

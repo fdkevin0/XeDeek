@@ -431,6 +431,7 @@ mod tests {
     fn load_verify_model(max_ctx: usize) -> Result<LoadedModel, EngineError> {
         let dir = PathBuf::from(std::env::var_os("XEDEEK_TEST_MODEL_DIR").expect("model root"));
         let opts = FlashNextLoadOptions {
+            weight_precision: xedeek_core::model_registry::WeightPrecision::W4,
             max_ctx,
             hot_experts_per_layer: Some(128),
             enable_eplb: false,

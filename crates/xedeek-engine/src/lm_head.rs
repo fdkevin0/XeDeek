@@ -1,4 +1,4 @@
-//! Shared LM head (`W4A16G128`, `Q8_0`, `NVFP4_G16`) execution for single-token decode and `M<=16` Top-64 verify.
+//! Shared LM head (`F16`, `W4A16G128`, `Q8_0`, `NVFP4_G16`) execution for single-token decode and `M<=16` Top-64 verify.
 
 use xedeek_core::TensorDType;
 use xedeek_hf::PackedLinear;
@@ -14,7 +14,7 @@ use crate::EngineError;
 /// Top-K candidates returned per verified token by [`LmHeadDevice::forward_verify_topk64`].
 pub const LM_VERIFY_TOPK: usize = 64;
 
-/// Shared GPU LM head supporting `W4A16G128`, `Q8_0`, and `NVFP4_G16` weights, single-token
+/// Shared GPU LM head supporting `F16`, `W4A16G128`, `Q8_0`, and `NVFP4_G16` weights, single-token
 /// argmax/logits, and batched `M=1..=16` Top-64 verification extraction.
 pub struct LmHeadDevice {
     dtype: TensorDType,
@@ -23,7 +23,7 @@ pub struct LmHeadDevice {
     hidden: usize,
     max_batch: usize,
     d_w: DeviceBuffer,
-    d_s: DeviceBuffer,
+    d_s: Option<DeviceBuffer>,
     d_logits_f16: Option<DeviceBuffer>,
     d_logits_f32: DeviceBuffer,
     d_out_token: DeviceBuffer,
@@ -45,67 +45,28 @@ impl LmHeadDevice {
         max_batch: usize,
     ) -> Result<Self, EngineError> {
         let dtype = packed.dtype();
-        if !matches!(
-            dtype,
-            TensorDType::W4A16G128 | TensorDType::Q8_0 | TensorDType::Nvfp4G16
-        ) {
-            return Err(EngineError::Runtime(format!(
-                "unsupported LM head dtype {dtype:?}"
-            )));
-        }
         let global_scale = packed.global_scale();
         let vocab = packed.rows();
         let hidden = packed.cols();
         let qw_bytes = packed.qweight_bytes();
         let sc_bytes = packed.scale_bytes();
 
-        let mut d_w = DeviceBuffer::alloc_aligned(ctx, qw_bytes.len())?;
-        let mut d_s = DeviceBuffer::alloc_aligned(ctx, sc_bytes.len())?;
-        with_upload_ring(ctx, list, |ring, list| {
-            ring.enqueue_device_buffer(list, &mut d_w, qw_bytes)?;
-            ring.enqueue_device_buffer(list, &mut d_s, sc_bytes)?;
-            Ok(())
-        })?;
-        Self::from_device_weights_with_scale(
-            ctx,
-            dtype,
-            d_w,
-            d_s,
-            global_scale,
-            vocab,
-            hidden,
-            max_batch,
-        )
-    }
-
-    /// Constructs [`LmHeadDevice`] around pre-uploaded `d_w`/`d_s` buffers with explicit FP32 `global_scale`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors device buffer handles and validated dimensions"
-    )]
-    pub fn from_device_weights_with_scale(
-        ctx: &L0Context,
-        dtype: TensorDType,
-        d_w: DeviceBuffer,
-        d_s: DeviceBuffer,
-        global_scale: f32,
-        vocab: usize,
-        hidden: usize,
-        max_batch: usize,
-    ) -> Result<Self, EngineError> {
-        if !matches!(
-            dtype,
-            TensorDType::W4A16G128 | TensorDType::Q8_0 | TensorDType::Nvfp4G16
-        ) {
-            return Err(EngineError::Runtime(format!(
-                "LmHeadDevice requires W4A16G128, Q8_0, or Nvfp4G16 (got {dtype:?})"
-            )));
-        }
         if vocab == 0 || hidden == 0 || max_batch == 0 {
             return Err(EngineError::Runtime(
                 "LmHeadDevice dimensions must be > 0".into(),
             ));
         }
+        let mut d_w = DeviceBuffer::alloc_aligned(ctx, qw_bytes.len())?;
+        let mut d_s = (!sc_bytes.is_empty())
+            .then(|| DeviceBuffer::alloc_aligned(ctx, sc_bytes.len()))
+            .transpose()?;
+        with_upload_ring(ctx, list, |ring, list| {
+            ring.enqueue_device_buffer(list, &mut d_w, qw_bytes)?;
+            if let Some(scales) = &mut d_s {
+                ring.enqueue_device_buffer(list, scales, sc_bytes)?;
+            }
+            Ok(())
+        })?;
         let d_logits_f16 = matches!(dtype, TensorDType::W4A16G128 | TensorDType::Nvfp4G16)
             .then(|| DeviceBuffer::alloc_aligned(ctx, max_batch * vocab * 2))
             .transpose()?;
@@ -115,7 +76,7 @@ impl LmHeadDevice {
         let d_topk_vals = DeviceBuffer::alloc_aligned(ctx, topk_bytes)?;
         let d_topk_ids = DeviceBuffer::alloc_aligned(ctx, topk_bytes)?;
         let vram_bytes = (d_w.len()
-            + d_s.len()
+            + d_s.as_ref().map_or(0, DeviceBuffer::len)
             + d_logits_f16.as_ref().map_or(0, DeviceBuffer::len)
             + d_logits_f32.len()
             + d_out_token.len()
@@ -142,7 +103,7 @@ impl LmHeadDevice {
         })
     }
 
-    /// Quantization format (`W4A16G128`, `Q8_0`, or `Nvfp4G16`).
+    /// Weight format (`F16`, `W4A16G128`, `Q8_0`, or `Nvfp4G16`).
     #[inline]
     #[must_use]
     pub const fn dtype(&self) -> TensorDType {
@@ -160,11 +121,11 @@ impl LmHeadDevice {
     pub fn weight_addr(&self) -> u64 {
         self.d_w.device_addr()
     }
-    /// Device address of LM head group scales.
+    /// Device address of LM head group scales, zero for FP16.
     #[inline]
     #[must_use]
     pub fn scale_addr(&self) -> u64 {
-        self.d_s.device_addr()
+        self.d_s.as_ref().map_or(0, DeviceBuffer::device_addr)
     }
     /// Device address of FP32 logits scratch buffer (`max_batch * vocab * 4` bytes).
     #[inline]
@@ -200,7 +161,7 @@ impl LmHeadDevice {
                     WeightQuant::from_tensor_dtype(self.dtype)?,
                     norm_hidden_dev,
                     self.d_w.device_addr(),
-                    self.d_s.device_addr(),
+                    self.scale_addr(),
                     self.global_scale,
                     f16_addr,
                     m,
@@ -209,17 +170,16 @@ impl LmHeadDevice {
                 )?;
                 Ok(Some(f16_addr))
             }
-            TensorDType::Q8_0 => {
-                q8_lm_head(
+            TensorDType::F16 | TensorDType::Q8_0 => {
+                dispatch_lm_head_f32(
                     catalog,
                     list,
+                    WeightQuant::from_tensor_dtype(self.dtype)?,
                     norm_hidden_dev,
                     self.d_w.device_addr(),
-                    self.d_s.device_addr(),
+                    self.scale_addr(),
                     self.d_logits_f32.device_addr(),
-                    m,
-                    v_i32,
-                    h_i32,
+                    (m, v_i32, h_i32),
                 )?;
                 Ok(None)
             }
@@ -441,6 +401,37 @@ pub(crate) fn gpu_topk64_logits_f32<S: ComputeSink + ?Sized>(
         catalog, sink, hot: HotKernel::GpuTopk64LogitsF32, 2d((64, 1), (1, m as u32)),
         [ptr: d_logits_f32, i32: vocab, ptr: d_topk_vals, ptr: d_topk_ids]
     )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors flat LM head projection operands across F16 and Q8G128 formats"
+)]
+pub(crate) fn dispatch_lm_head_f32<S: ComputeSink + ?Sized>(
+    catalog: &KernelCatalog,
+    sink: &mut S,
+    quant: WeightQuant,
+    x: u64,
+    weight: u64,
+    scales: u64,
+    out: u64,
+    (m, n, k): (i32, i32, i32),
+) -> L0Result<()> {
+    if quant == WeightQuant::F16 {
+        let epilogue = xedeek_l0::F16Epilogue::Logits;
+        let args = xedeek_l0::F16LinearArgs {
+            x,
+            weight,
+            out,
+            m,
+            n,
+            k,
+            epilogue,
+        };
+        xedeek_l0::W4a16Kernels::new(catalog).f16_linear(sink, &args, None, &[])
+    } else {
+        q8_lm_head(catalog, sink, x, weight, scales, out, m, n, k)
+    }
 }
 
 /// `Q8_0` (`g128`) SLM Split-K LM head outputting FP32 logits `[m, vocab]`.

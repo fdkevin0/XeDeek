@@ -2,9 +2,31 @@
 
 ## Pull & XDG Precedence
 
-`xedeek pull <hf-repo> [--name <alias> | --no-register]` honors `HF_ENDPOINT`, `HF_TOKEN`/`HUGGING_FACE_HUB_TOKEN`, `--modelscope`, and registers `$XDG_CONFIG_HOME/xedeek/models.json` ([example](../examples/models.json.example), [schema](../schemas/models.schema.json); global `--json` on all subcommands; tokenizer, CPU ViT, and embedded MTP auto-detect, `--no-spec` disables).
+`xedeek pull <hf-repo> [--name <alias> | --no-register]` honors `HF_ENDPOINT`, `HF_TOKEN`/`HUGGING_FACE_HUB_TOKEN`, `--modelscope`, and registers `$XDG_CONFIG_HOME/xedeek/models.json` ([example](../examples/models.json.example), [schema](../schemas/models.schema.json); global `--json` on all subcommands; tokenizer, CPU ViT, and compatible embedded MTP auto-detect, `--no-spec` disables).
 
 Relative path order: `XEDEEK_MODELS_DIR` → `daemon.json.models_dir` → `$XDG_DATA_HOME/xedeek/models` (`~/.local/share/xedeek/models`).
+
+## Weight precision
+
+Omitting `weight_precision` selects `native` (`auto` and `f16` also alias to `native`). XeDeek repacks supported prequantized projections without requantizing and runs remaining floating projections (including BF16) in FP16 using the updated kernel pack. Pass `--weight-precision` to `use` (with optional `--save` to persist in [models.json](../examples/models.json.example)) or `bench`. KV cache (`kv_quant`) and PLE table storage (`ple_quant`) are independent; prefix caches distinguish weight policies.
+
+| Backend | Supported policies | Notes |
+| --- | --- | --- |
+| Qwen3 dense and compatible GQA-128 | `native`, `q8`, `w4` | Integer profiles use a Q8 output head. |
+| Qwen3.5 dense GDN | `native`, `w4` | `w4` includes the output head. |
+| Qwen3 hybrid MoE, Qwen4 and Flash-Next | `native`, `w4` | `native` requires packed routed experts; `w4` uses Q8 floating head and DHC. |
+| GPT-OSS, NemoChonk and MLA | `q8` | Explicit `q8` required. |
+| Inkling | `w4` | Explicit `w4` required. |
+
+Unsupported policies are rejected at load time. DFlash2, EAGLE-3 and Qwen4 MTP require explicit `weight_precision: w4`; automatic draft activation is disabled under `native` (remove `spec_enabled: true` or pass `--no-spec` to run the target alone).
+
+```bash
+xedeek use qwen4-35b-a3b --weight-precision w4 --spec --save
+xedeek bench qwen3-0.6b --weight-precision q8 --pp 512 --tg 64 --depth 0 --repetitions 6
+xedeek qualify --model qwen3-0.6b --needle-ctx 16384 --json-out result.json
+```
+
+For reproducible A/B runs, copy `bench/prompts.json`, set integer `needle_config.run_id`, and pass `--prompts` with independent caches.
 
 ## Chat encoding
 

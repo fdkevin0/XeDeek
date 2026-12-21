@@ -339,6 +339,7 @@ const fn weight_quant_tag(q: WeightQuant) -> u8 {
         WeightQuant::W4A16G128 => 1,
         WeightQuant::Q8G128 => 2,
         WeightQuant::Nvfp4G16 => 3,
+        WeightQuant::F16 => 4,
     }
 }
 

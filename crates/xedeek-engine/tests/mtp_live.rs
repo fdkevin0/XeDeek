@@ -77,6 +77,7 @@ fn parity_cases([prose, code]: &[Vec<i32>; 2]) -> [(&'static str, &[i32], usize)
 
 fn parity_options() -> FlashNextLoadOptions {
     FlashNextLoadOptions {
+        weight_precision: xedeek_core::model_registry::WeightPrecision::W4,
         kernels_dir: kernels_dir(),
         max_ctx: 16384,
         vram_extra_reserve_bytes: 460 * 1024 * 1024,
@@ -277,6 +278,7 @@ fn qwen4_mtp_fixed_layout_parity() {
     let model_path = test_model_path("qwen4-35b-a3b");
     let english = english_prompts(&model_path);
     let opts = FlashNextLoadOptions {
+        weight_precision: xedeek_core::model_registry::WeightPrecision::W4,
         enable_eplb: false,
         hot_experts_per_layer: Some(237),
         cpu_threads: 6,
@@ -378,6 +380,7 @@ fn qwen4_moe_top_p_ab() {
     );
     let [prose, code] = english_prompts(&model_path);
     let opts = FlashNextLoadOptions {
+        weight_precision: xedeek_core::model_registry::WeightPrecision::W4,
         kernels_dir: kernels_dir(),
         max_ctx: 16384,
         vram_extra_reserve_bytes: 520 * 1024 * 1024,

@@ -1049,6 +1049,25 @@ mod tests {
     #[test]
     #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model"]
     fn q8_verify_rows_preserve_target_scores() -> Result<(), EngineError> {
+        check_target_scores(
+            xedeek_core::model_registry::WeightPrecision::W4,
+            crate::linear_dispatch::WeightQuant::Q8G128,
+        )
+    }
+
+    #[test]
+    #[ignore = "requires live Arc A770 GPU and Qwen4-35B-A3B model"]
+    fn native_verify_rows_preserve_target_scores() -> Result<(), EngineError> {
+        check_target_scores(
+            xedeek_core::model_registry::WeightPrecision::Native,
+            crate::linear_dispatch::WeightQuant::F16,
+        )
+    }
+
+    fn check_target_scores(
+        weight_precision: xedeek_core::model_registry::WeightPrecision,
+        expected: crate::linear_dispatch::WeightQuant,
+    ) -> Result<(), EngineError> {
         use crate::flash_next::prefill::prefill_tokens;
         use crate::{load_flash_next_model, FlashNextLoadOptions};
         use std::{path::PathBuf, time::Instant};
@@ -1056,11 +1075,13 @@ mod tests {
         let dir = PathBuf::from(std::env::var_os("XEDEEK_TEST_MODEL_DIR").expect("model root"))
             .join("qwen4-35b-a3b");
         let opts = FlashNextLoadOptions {
+            weight_precision,
             hot_experts_per_layer: Some(128),
             enable_eplb: false,
             ..FlashNextLoadOptions::default()
         };
         let mut model = load_flash_next_model(&dir, &opts)?;
+        assert_eq!(model.lm_head.quant, expected);
         let mut vws = VerifyWorkspace::new();
         vws.ensure_allocated(&mut model, &[])?;
         let prompt = [100, 101, 102, 103, 104, 105, 106, 107];

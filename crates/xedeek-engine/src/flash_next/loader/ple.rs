@@ -1,9 +1,8 @@
 //! Declarative two-pass arena builders for Dynamic HC-4 and Real Layer-1 PLE weights.
 
-use xedeek_core::{ModelConfig, TensorDType};
+use xedeek_core::ModelConfig;
 use xedeek_hf::{
-    load_dynamic_hc, load_ple_meta, load_ple_proj, DynamicHcPacked, HfDynamicHcMeta, HfPleMeta,
-    PleRamQuant,
+    load_dynamic_hc, load_ple_meta, DynamicHcPacked, HfDynamicHcMeta, HfPleMeta, PleRamQuant,
 };
 
 use crate::arena_upload::WeightPass;
@@ -55,6 +54,38 @@ pub(super) fn load_dhc_pass(
     hidden: usize,
 ) -> Result<DynamicHcDeviceWeights, EngineError> {
     let (quant, hc_h) = (WeightQuant::from_tensor_dtype(meta.dtype)?, 4 * hidden);
+    if quant == WeightQuant::F16 {
+        if !meta.lowrank.is_multiple_of(64) {
+            return Err(EngineError::InvalidInput(format!(
+                "native DHC requires a multiple of 64 channels (got {})",
+                meta.lowrank
+            )));
+        }
+        return Ok(DynamicHcDeviceWeights {
+            active: true,
+            quant,
+            lowrank: meta.lowrank as i32,
+            up_k_pad: meta.up_k_pad as i32,
+            hc_norm,
+            down: p.linear_probed(
+                &format!("{rel}.input_mix_weight_down"),
+                meta.dtype,
+                meta.lowrank,
+                hc_h,
+            )?,
+            up: p.linear_probed(
+                &format!("{rel}.input_mix_weight_up"),
+                meta.dtype,
+                hc_h,
+                meta.lowrank,
+            )?,
+            inject_w: p.f16_if(
+                meta.has_inject,
+                &format!("{rel}.block_inject_weight.weight"),
+                4 * hc_h,
+            )?,
+        });
+    }
     let a_dw = p.step_alloc(quant.qweight_bytes(meta.lowrank, hc_h))?;
     let a_ds = p.step_alloc(quant.scale_bytes(meta.lowrank, hc_h))?;
     let a_uw = p.step_alloc(quant.qweight_bytes(hc_h, meta.up_k_pad))?;
@@ -113,12 +144,10 @@ pub(super) fn load_ple_table_pass(
     conv_hist: DevSlice,
 ) -> Result<Option<PleTableState>, EngineError> {
     let h = cfg.hidden_size as usize;
-    let q = WeightQuant::from_tensor_dtype(hf_ple.proj_dtype)?;
     let (hc, c4) = (4 * h, 16 * h);
-    let a_kw = p.step_alloc(q.qweight_bytes(hc, h))?;
-    let a_ks = p.step_alloc(q.scale_bytes(hc, h))?;
-    let a_vw = p.step_alloc(q.qweight_bytes(h, h))?;
-    let a_vs = p.step_alloc(q.scale_bytes(h, h))?;
+    let base = format!("{lp}{}.ple", cfg.ple_layer);
+    let key_proj = p.linear_probed(&format!("{base}.key_proj"), hf_ple.proj_dtype, hc, h)?;
+    let val_proj = p.linear_probed(&format!("{base}.value_proj"), hf_ple.proj_dtype, h, h)?;
     let a_nk = p.step_alloc(c4)?;
     let a_nq = p.step_alloc(c4)?;
     let a_nc = p.step_alloc(c4)?;
@@ -128,34 +157,7 @@ pub(super) fn load_ple_table_pass(
     }
 
     let (ple_quant, host_plan) = plan;
-    let proj = load_ple_proj(
-        p.loader()?,
-        lp,
-        cfg.ple_layer,
-        hf_ple.proj_dtype == TensorDType::Q8_0,
-    )?;
-    if WeightQuant::from_tensor_dtype(proj.dtype)? != q {
-        return Err(EngineError::InvalidPle(
-            "PLE projection quant mismatch between reserve and upload",
-        ));
-    }
     let meta = load_ple_meta(p.loader()?, lp, cfg.ple_layer, hf_ple.eos_token_id)?;
-    let key_proj = LinearWeight {
-        quant: q,
-        w: p.upload_alloc(a_kw, &proj.key_qw)?,
-        s: p.upload_alloc(a_ks, &proj.key_sc)?,
-        global_scale: 1.0,
-        out_features: hc as i32,
-        in_features: h as i32,
-    };
-    let val_proj = LinearWeight {
-        quant: q,
-        w: p.upload_alloc(a_vw, &proj.val_qw)?,
-        s: p.upload_alloc(a_vs, &proj.val_sc)?,
-        global_scale: 1.0,
-        out_features: h as i32,
-        in_features: h as i32,
-    };
     let norm_key_w = p.upload_alloc(a_nk, bytemuck::cast_slice(&meta.norm_key_w))?;
     let norm_query_w = p.upload_alloc(a_nq, bytemuck::cast_slice(&meta.norm_query_w))?;
     let norm_conv_w = p.upload_alloc(a_nc, bytemuck::cast_slice(&meta.norm_conv_w))?;

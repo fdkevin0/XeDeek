@@ -97,13 +97,29 @@ pub(crate) fn alloc_arena_vec(
     Ok((arena, slices))
 }
 
+pub(crate) fn check_packed_shape(
+    key: &str,
+    packed: &PackedLinear,
+    rows: usize,
+    cols: usize,
+) -> Result<(), EngineError> {
+    let got = [packed.rows(), packed.cols()];
+    if got != [rows, cols] {
+        return Err(EngineError::InvalidInput(format!(
+            "{key}.weight expected [{rows}, {cols}], got {got:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Output of [`run_two_pass`]: materialized `DeviceArena`, constructed loader output, and
-/// tracked NVFP4 scratch flags.
+/// tracked NVFP4/FP16 flags.
 pub(crate) struct TwoPassResult<T> {
     pub(crate) arena: DeviceArena,
     pub(crate) value: T,
     pub(crate) need_qkv_planar: bool,
     pub(crate) need_nvfp4_seq: bool,
+    pub(crate) need_f16_dense: bool,
 }
 
 /// Runs a single declarative loader closure twice:
@@ -130,11 +146,12 @@ pub(crate) fn run_two_pass<T>(
             upload: None,
             need_qkv_planar: false,
             need_nvfp4_seq: false,
+            need_f16_dense: false,
         };
         let _ = build(&mut p1)?;
     }
     arena.materialize(ctx)?;
-    let (value, need_qkv_planar, need_nvfp4_seq) = with_upload_ring(ctx, list, |ring, list| {
+    let (value, flags) = with_upload_ring(ctx, list, |ring, list| {
         let mut p2 = WeightPass {
             arena: &mut arena,
             loader,
@@ -145,6 +162,7 @@ pub(crate) fn run_two_pass<T>(
             upload: Some((list, ring)),
             need_qkv_planar: false,
             need_nvfp4_seq: false,
+            need_f16_dense: false,
         };
         let value = build(&mut p2)?;
         if p2.cursor != p2.tape.len() {
@@ -154,13 +172,17 @@ pub(crate) fn run_two_pass<T>(
                 p2.tape.len()
             )));
         }
-        Ok((value, p2.need_qkv_planar, p2.need_nvfp4_seq))
+        Ok((
+            value,
+            (p2.need_qkv_planar, p2.need_nvfp4_seq, p2.need_f16_dense),
+        ))
     })?;
     Ok(TwoPassResult {
         arena,
         value,
-        need_qkv_planar,
-        need_nvfp4_seq,
+        need_qkv_planar: flags.0,
+        need_nvfp4_seq: flags.1,
+        need_f16_dense: flags.2,
     })
 }
 
@@ -180,6 +202,7 @@ pub(crate) struct WeightPass<'a> {
     upload: Option<(&'a mut ImmediateList, &'a mut UploadStagingRing)>,
     pub(crate) need_qkv_planar: bool,
     pub(crate) need_nvfp4_seq: bool,
+    pub(crate) need_f16_dense: bool,
 }
 
 impl<'a> WeightPass<'a> {
@@ -443,7 +466,9 @@ impl<'a> WeightPass<'a> {
     ) -> Result<LinearWeight, EngineError> {
         let [w, s] = slices_from(self.arena, [aw, as_])?;
         let (list, ring) = self.upload.as_mut().expect("upload mode");
-        upload_packed_linear_arena(self.arena, list, ring, packed, w, s)
+        let lw = upload_packed_linear_arena(self.arena, list, ring, packed, w, s)?;
+        self.need_f16_dense |= lw.quant == WeightQuant::F16;
+        Ok(lw)
     }
 
     /// Probes dtype in Pass 1, loads and uploads a quantized linear layer in Pass 2.
@@ -470,17 +495,8 @@ impl<'a> WeightPass<'a> {
         }
         let key = self.key(rel);
         let packed = load_linear(self.loader()?, &key, fallback, self.fp8_block)?;
+        check_packed_shape(&key, &packed, rows, cols)?;
         self.upload_packed_allocs(aw, as_, &packed)
-    }
-
-    /// Probed linear defaulting to `W4A16G128`.
-    pub(crate) fn linear_w4(
-        &mut self,
-        rel: &str,
-        rows: usize,
-        cols: usize,
-    ) -> Result<LinearWeight, EngineError> {
-        self.linear_probed(rel, TensorDType::W4A16G128, rows, cols)
     }
 
     /// Reserves for an explicit [`WeightQuant`] in Pass 1 and loads via `load_linear` in Pass 2.
@@ -499,6 +515,7 @@ impl<'a> WeightPass<'a> {
         }
         let key = self.key(rel);
         let packed = load_linear(self.loader()?, &key, fallback, self.fp8_block)?;
+        check_packed_shape(&key, &packed, rows, cols)?;
         self.upload_packed_allocs(aw, as_, &packed)
     }
 
@@ -578,6 +595,7 @@ impl<'a> WeightPass<'a> {
     ) -> Result<LinearWeight, EngineError> {
         let w = self.bytes(w_bytes)?;
         let s = self.bytes(s_bytes)?;
+        self.need_f16_dense |= quant == WeightQuant::F16;
         Ok(LinearWeight {
             quant,
             w,
@@ -599,6 +617,7 @@ impl<'a> WeightPass<'a> {
         if !concat {
             let fw = self.bytes(first.qweight_bytes())?;
             let fs = self.bytes(first.scale_bytes())?;
+            self.need_f16_dense |= first.dtype() == TensorDType::F16;
             let sec = self.packed(second)?;
             return Ok((fw, fs, sec));
         }
@@ -614,6 +633,7 @@ impl<'a> WeightPass<'a> {
         let ss = fs.offset_bytes(fs_b.len());
         let (list, ring) = self.upload.as_mut().expect("upload mode");
         let sec = upload_packed_linear_arena(self.arena, list, ring, second, sw, ss)?;
+        self.need_f16_dense |= first.dtype() == TensorDType::F16 || sec.quant == WeightQuant::F16;
         Ok((fw, fs, sec))
     }
 
@@ -628,21 +648,9 @@ impl<'a> WeightPass<'a> {
             upload_bytes_arena(self.arena, list, ring, w, packed.qweight_bytes())?;
             upload_bytes_arena(self.arena, list, ring, s, packed.scale_bytes())?;
         }
-        Ok((
-            WeightQuant::from_tensor_dtype(packed.dtype())?,
-            packed.global_scale(),
-        ))
-    }
-
-    /// Loads a [`PackedLinear`] via the pass's `SafetensorsLoader` with `W4A16G128` fallback.
-    pub(crate) fn load_lin(&self, rel: &str) -> Result<PackedLinear, EngineError> {
-        let key = self.key(rel);
-        Ok(load_linear(
-            self.loader()?,
-            &key,
-            TensorDType::W4A16G128,
-            self.fp8_block,
-        )?)
+        let quant = WeightQuant::from_tensor_dtype(packed.dtype())?;
+        self.need_f16_dense |= quant == WeightQuant::F16;
+        Ok((quant, packed.global_scale()))
     }
 }
 

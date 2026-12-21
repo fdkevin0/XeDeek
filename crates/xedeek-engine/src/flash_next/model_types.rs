@@ -909,6 +909,7 @@ pub struct LoadedModel {
     pub(crate) embed_tokens_f16: Vec<u8>,
     pub(crate) model_dir: PathBuf,
     pub(crate) hf_fingerprint: String,
+    pub(crate) weight_precision: xedeek_core::model_registry::WeightPrecision,
     pub(crate) gu_quant: ExpertQuant,
     pub(crate) dn_quant: ExpertQuant,
     pub(crate) expert_lens: ExpertByteLens,

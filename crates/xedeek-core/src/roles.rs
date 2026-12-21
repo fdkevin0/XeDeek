@@ -120,9 +120,11 @@ pub enum AttnGateType {
 
 impl_try_from_u32!(AttnGateType, "AttnGateType", { 0 => None, 1 => Swish, 2 => Sigmoid });
 
-/// Weight quantization format for dense/linear projections (`W4A16_G128`, `Q8_0_G128`, or `NVFP4_G16`).
+/// Device weight format for dense projections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum WeightQuant {
+    /// Row-major FP16 weights without group scales.
+    F16,
     /// 4-bit symmetric group-128 weights with FP16 group scales (`W4A16_G128`).
     #[default]
     W4A16G128,
@@ -138,6 +140,7 @@ impl WeightQuant {
     #[must_use]
     pub const fn qweight_bytes(self, out_features: usize, in_features: usize) -> usize {
         match self {
+            Self::F16 => out_features * in_features * 2,
             Self::W4A16G128 => W4A16G128Spec::qweight_u32_count(out_features, in_features) * 4,
             Self::Q8G128 => Q8G128Spec::qweight_u32_count(out_features, in_features) * 4,
             Self::Nvfp4G16 => Nvfp4G16Spec::qweight_u32_count(out_features, in_features) * 4,
@@ -149,6 +152,7 @@ impl WeightQuant {
     #[must_use]
     pub const fn scale_bytes(self, out_features: usize, in_features: usize) -> usize {
         match self {
+            Self::F16 => 0,
             Self::W4A16G128 => W4A16G128Spec::scale_f16_count(out_features, in_features) * 2,
             Self::Q8G128 => Q8G128Spec::scale_f16_count(out_features, in_features) * 2,
             Self::Nvfp4G16 => Nvfp4G16Spec::scale_u8_count(out_features, in_features),
@@ -156,7 +160,8 @@ impl WeightQuant {
     }
 }
 
-impl_quant_conversions!(WeightQuant, "linear weight", "W4A16G128, Q8_0, or Nvfp4G16", {
+impl_quant_conversions!(WeightQuant, "linear weight", "F16, W4A16G128, Q8_0, or Nvfp4G16", {
+    F16 => (F16, "f16"),
     W4A16G128 => (W4A16G128, "w4a16_g128"),
     Q8G128 => (Q8_0, "q8_g128"),
     Nvfp4G16 => (Nvfp4G16, "nvfp4_g16"),

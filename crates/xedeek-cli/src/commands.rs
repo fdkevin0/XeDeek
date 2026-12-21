@@ -309,6 +309,7 @@ fn persist_use_overrides(
     if let Some(v) = args.spec_enabled_override() {
         spec.spec_enabled = Some(v);
     }
+    spec.weight_precision = args.weight_precision.or(spec.weight_precision);
     if let Some(v) = args.max_ctx {
         spec.max_ctx = Some(v);
     }
@@ -368,6 +369,7 @@ pub async fn cmd_use(args: &UseArgs, xdg: &XdgPaths) -> Result<()> {
         force: args.force,
         drain_timeout_secs: None,
         spec_enabled: args.spec_enabled_override(),
+        weight_precision: args.weight_precision,
         max_ctx: args.max_ctx,
         max_batch_size: args.max_batch_size.map(usize::from),
         keep_alive_secs,
@@ -489,25 +491,7 @@ pub async fn cmd_bench(args: &BenchArgs, json: bool, xdg: &XdgPaths) -> Result<(
         );
     };
     apply_spec_override(model_arg, &mut spec, None)?;
-
-    let max_pp = args.effective_prefill().into_iter().max().unwrap_or(4096);
-    let max_depth = args.effective_depth().iter().copied().max().unwrap_or(0);
-    let max_tg = args.effective_gen().into_iter().max().unwrap_or(128);
-    let min_ctx = (max_pp + 256).max(max_depth + max_tg + 64).max(4096);
-    if let Some(c) = args.max_ctx {
-        spec.max_ctx = Some(c);
-    } else if spec.max_ctx.is_none() {
-        spec.max_ctx = Some(min_ctx);
-    }
-    if let Some(q) = args.ple_quant {
-        spec.ple_quant = Some(q.as_str().to_owned());
-    }
-    if let Some(b) = args.max_batch_size {
-        spec.max_batch_size = Some(b.into());
-    }
-    if let Some(v) = args.vram_cap_gb {
-        spec.vram_cap_gb = Some(v);
-    }
+    args.apply_model_overrides(&mut spec);
 
     let d2d_bandwidth = if args.profile_ops && !args.mock_engine {
         Some(
@@ -727,6 +711,7 @@ mod tests {
             force: false,
             spec: true,
             no_spec: false,
+            weight_precision: None,
             max_ctx: None,
             max_batch_size: None,
             keep_alive: None,

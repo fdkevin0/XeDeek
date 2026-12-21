@@ -4,10 +4,7 @@
 use std::path::PathBuf;
 
 use xedeek_core::quant::kv_q4::KvQuantMode;
-use xedeek_core::quant::nvfp4::Nvfp4G16Spec;
-use xedeek_core::quant::q8::Q8G128Spec;
-use xedeek_core::quant::w4a16::W4A16G128Spec;
-use xedeek_core::{ModelConfig, TensorDType};
+use xedeek_core::{model_registry::WeightPrecision, ModelConfig, TensorDType, WeightQuant};
 
 use crate::causal_target::{DevSlice, MAX_VERIFY_M};
 use crate::flash_next::prep::budget::{compute_auto_vram_cap_bytes, DEFAULT_VRAM_HEADROOM_BYTES};
@@ -41,6 +38,8 @@ pub struct HybridMoeOptions {
     pub vram_headroom_bytes: usize,
     /// Extra VRAM reserve subtracted from the budget (e.g. `350 MiB` for DFlash2 drafter).
     pub vram_extra_reserve_bytes: u64,
+    /// Native packed experts with floating-point fallback for non-expert projections, or explicit W4.
+    pub weight_precision: WeightPrecision,
     /// KV cache quantization (`Q8_0` or `Q4_0`).
     pub kv_quant: KvQuantMode,
     /// Enable async BCS TinyLFU hot/cold expert swaps during decode.
@@ -70,6 +69,7 @@ impl Default for HybridMoeOptions {
             vram_cap_bytes: None,
             vram_headroom_bytes: DEFAULT_VRAM_HEADROOM_BYTES,
             vram_extra_reserve_bytes: 0,
+            weight_precision: WeightPrecision::Native,
             kv_quant: KvQuantMode::Q8_0,
             enable_eplb: true,
             moe_top_p: 1.0,
@@ -140,13 +140,31 @@ pub(crate) struct HybridMoeBudgetPlan {
     pub(crate) shared_kv_pages: usize,
 }
 
+/// Sum actual per-layer formats before allocating hot expert slots. Native checkpoints
+/// can mix packed projections and FP16 matrices even within one attention block.
+pub(crate) fn projection_bytes(
+    cfg: &ModelConfig,
+    lm_dtype: TensorDType,
+    layers: impl IntoIterator<Item = (TensorDType, TensorDType)>,
+) -> Result<usize, EngineError> {
+    let hidden = cfg.hidden_size as usize;
+    let mut bytes = WeightQuant::from_tensor_dtype(lm_dtype)?
+        .total_weight_bytes(cfg.vocab_size as usize, hidden);
+    for (qkv, out) in layers {
+        bytes += WeightQuant::from_tensor_dtype(qkv)?
+            .total_weight_bytes(cfg.qkv_dim() as usize, hidden)
+            + WeightQuant::from_tensor_dtype(out)?.total_weight_bytes(hidden, cfg.q_dim() as usize);
+    }
+    Ok(bytes)
+}
+
 /// Computes `(vram_cap_bytes, hot_cap, shared_kv_pages)` using a shared physical paged KV pool
 /// across `max_batch_size` slots so multi-slot serving preserves full `hot_cap == num_experts`
 /// residency whenever `>= 1 × max_ctx` shared KV tokens fit alongside the experts.
 pub(crate) fn resolve_vram_budget(
     cfg: &ModelConfig,
     opts: &HybridMoeOptions,
-    lm_dtype: TensorDType,
+    projection_bytes: usize,
     expert_bytes: usize,
     max_ctx: usize,
     device_total_vram_bytes: u64,
@@ -165,17 +183,7 @@ pub(crate) fn resolve_vram_budget(
     let eff_cap_usize = eff_cap as usize;
     let total_e = cfg.num_experts as usize;
     let (n_layers, hidden) = (cfg.num_hidden_layers as usize, cfg.hidden_size as usize);
-    let (q_dim, qkv_dim) = (cfg.q_dim() as usize, cfg.qkv_dim() as usize);
-    let vocab = cfg.active_lm_head_vocab as usize;
-    let lm_bytes = match lm_dtype {
-        TensorDType::Q8_0 => Q8G128Spec::total_weight_bytes(vocab, hidden),
-        TensorDType::Nvfp4G16 => Nvfp4G16Spec::total_weight_bytes(vocab, hidden),
-        _ => W4A16G128Spec::total_weight_bytes(vocab, hidden),
-    };
-    let per_layer_non_exp = W4A16G128Spec::total_weight_bytes(qkv_dim, hidden)
-        + W4A16G128Spec::total_weight_bytes(hidden, q_dim)
-        + total_e * hidden * 2
-        + (2 * hidden + 2 * (cfg.head_dim as usize)) * 4;
+    let per_layer_non_exp = total_e * hidden * 2 + (2 * hidden + 2 * (cfg.head_dim as usize)) * 4;
     let max_slots = opts.max_batch_size.clamp(1, MAX_HYBRID_MOE_BATCH_SIZE);
     let (per_slot_pages, pd, ps) =
         PagedKvConfig::from_qwen3_config(cfg, max_ctx, opts.kv_quant)?.validate()?;
@@ -184,7 +192,7 @@ pub(crate) fn resolve_vram_budget(
     let page_bytes = n_layers * 2 * (pd + ps);
     let pt_bytes = max_slots * per_slot_pages * 4;
     let non_kv_fixed =
-        lm_bytes + n_layers * per_layer_non_exp + pt_bytes + WORKSPACE_BUDGET_MARGIN_BYTES;
+        projection_bytes + n_layers * per_layer_non_exp + pt_bytes + WORKSPACE_BUDGET_MARGIN_BYTES;
     let slot_all = n_layers * expert_bytes;
 
     let hot_cap = if let Some(explicit) = opts.hot_experts_per_layer {

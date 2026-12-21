@@ -226,7 +226,7 @@ pub fn is_hf_model_dir(path: &Path) -> bool {
 }
 
 fn resolve_effective_draft_path(spec: &ModelSpec) -> Option<&Path> {
-    if spec.spec_enabled == Some(false) {
+    if !spec.speculation_enabled(true) {
         return None;
     }
     normalize_optional_path(spec.draft_model.as_deref())
@@ -374,6 +374,7 @@ impl DefaultEngineBuilder {
         }
         let kernels_dir = xedeek_l0::resolve_kernels_path();
         let max_ctx = spec.max_ctx.unwrap_or(4096);
+        let weight_precision = spec.weight_precision.unwrap_or_default();
         let kv_quant_str = spec.kv_quant.as_deref().unwrap_or("q8");
         let kv_quant = KvQuantMode::from_str(kv_quant_str)
             .map_err(|e| anyhow::anyhow!("invalid kv_quant `{kv_quant_str}`: {e}"))?;
@@ -389,6 +390,7 @@ impl DefaultEngineBuilder {
                     kernels_dir,
                     max_ctx,
                     prefill_chunk_m: 512,
+                    weight_precision,
                     kv_quant,
                     kv_cache_dir,
                     kv_cache_disk_gb,
@@ -420,7 +422,7 @@ impl DefaultEngineBuilder {
             .unwrap_or(daemon_cfg.max_batch_size)
             .clamp(1, family.capabilities().max_batch_size);
         let cpu_threads = effective_moe_cpu_threads(daemon_cfg.moe_cpu_threads, dispatch_policy);
-        let draft_reserve = if spec.spec_enabled == Some(false) {
+        let draft_reserve = if effective_draft.is_none() {
             0
         } else {
             estimate_draft_vram_reserve_bytes(
@@ -430,10 +432,11 @@ impl DefaultEngineBuilder {
         };
 
         warn_ignored_spec_options(model_id, family, spec);
+        xedeek_hf::precision::validate_precision(family, weight_precision)?;
 
         let engine: Arc<dyn ManagedEngine> = match family {
             ModelFamily::FlashNextMoe => {
-                let opts = FlashNextLoadOptions {
+                let opts = FlashNextLoadOptions { weight_precision,
                     kernels_dir, ple_quant, max_ctx,
                     vram_cap_bytes: resolve_vram_cap_bytes(spec, xdg),
                     cpu_threads, vram_extra_reserve_bytes: draft_reserve,
@@ -450,7 +453,7 @@ impl DefaultEngineBuilder {
                     .with_context(|| format!("failed to load {} model from {}", family.as_str(), model_path.display()))?)
             }
             ModelFamily::Qwen38Dense => {
-                let opts = Qwen38DenseOptions { kernels_dir, max_ctx, prefill_chunk_m: 256, kv_cache_dir, kv_cache_disk_gb, kv_cache_ttl_hours, max_batch_size };
+                let opts = Qwen38DenseOptions { weight_precision, kernels_dir, max_ctx, prefill_chunk_m: 256, kv_cache_dir, kv_cache_disk_gb, kv_cache_ttl_hours, max_batch_size };
                 match effective_draft {
                     Some(dp) => Arc::new(Qwen38DenseRunner::load_with_dflash2(model_path, dp, &opts, spec_cfg)?),
                     None => Arc::new(Qwen38DenseRunner::load(model_path, &opts)?),
@@ -466,7 +469,7 @@ impl DefaultEngineBuilder {
                 Arc::new(ManagedCausalEngine::new(InklingRunner::load(model_path, &opts)?))
             }
             ModelFamily::HybridMoe => {
-                let opts = HybridMoeOptions {
+                let opts = HybridMoeOptions { weight_precision,
                     kernels_dir, max_ctx, max_chunk_m: 256, hot_experts_per_layer: None,
                     cpu_threads, vram_cap_bytes: resolve_vram_cap_bytes(spec, xdg),
                     vram_headroom_bytes: spec.vram_headroom_mb.unwrap_or(512) * 1024 * 1024,
@@ -480,7 +483,7 @@ impl DefaultEngineBuilder {
                 }
             }
             ModelFamily::Qwen3Dense => {
-                let opts = Qwen3DenseOptions { kernels_dir, max_ctx, prefill_chunk_m: 512, kv_quant, kv_cache_dir, kv_cache_disk_gb, kv_cache_ttl_hours, max_batch_size };
+                let opts = Qwen3DenseOptions { kernels_dir, max_ctx, prefill_chunk_m: 512, weight_precision, kv_quant, kv_cache_dir, kv_cache_disk_gb, kv_cache_ttl_hours, max_batch_size };
                 match effective_draft {
                     Some(dp) => match detect_draft_family(dp).with_context(|| format!("failed to inspect HuggingFace draft directory at {}", dp.display()))? {
                         HfDraftFamily::Eagle3 => Arc::new(Qwen3DenseRunner::load_with_eagle3(model_path, dp, &opts, spec_cfg)?),
@@ -512,7 +515,7 @@ impl DefaultEngineBuilder {
                     cpu_threads: nemochonk_threads, vram_cap_bytes: resolve_vram_cap_bytes(spec, xdg),
                     vram_headroom_bytes: spec.vram_headroom_mb.unwrap_or(512) * 1024 * 1024,
                     enable_eplb: true,
-                    load_mtp: spec.spec_enabled != Some(false),
+                    load_mtp: spec.speculation_enabled(true),
                     mtp_draft_k: spec.draft_k.map_or(3, |k| k.clamp(1, 3)),
                     mtp_adaptive_k: spec_cfg.adaptive_k,
                     kv_cache_dir,

@@ -32,6 +32,47 @@ pub enum ChatProtocol {
     Mistral5,
 }
 
+/// Model weight policy. Supported targets depend on the engine family. KV precision is configured separately.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum WeightPrecision {
+    /// Retain packed formats and run floating projections in floating point. No implicit integer quantization.
+    #[default]
+    #[serde(alias = "auto", alias = "f16")]
+    Native,
+    /// W4 projections with a Q8 output head.
+    W4,
+    /// Q8 attention, MLP and output head.
+    Q8,
+}
+
+impl WeightPrecision {
+    /// Stable registry spelling used by reports and cache keys.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::W4 => "w4",
+            Self::Q8 => "q8",
+        }
+    }
+}
+
+impl std::str::FromStr for WeightPrecision {
+    type Err = serde::de::value::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::deserialize(serde::de::value::StrDeserializer::new(s))
+    }
+}
+
+impl std::fmt::Display for WeightPrecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Per-model configuration entry stored in `models.json`.
 ///
 /// Optional fields override daemon defaults when present.
@@ -44,7 +85,7 @@ pub struct ModelSpec {
     /// Optional standalone HuggingFace speculative draft model directory (`DFlash2` / `EAGLE-3`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_model: Option<PathBuf>,
-    /// Optional default speculative decoding toggle (`None` = enabled when `draft_model` or embedded MTP is present).
+    /// Optional default speculative decoding toggle (automatic activation requires a compatible explicit quantization profile).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec_enabled: Option<bool>,
     /// Optional PLE N-gram table mode (`"bf16"` default zero-copy mmap, or `"q8"` / `"w4"` in-RAM compression).
@@ -60,6 +101,9 @@ pub struct ModelSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
     pub max_ctx: Option<usize>,
+    /// Weight conversion policy. Defaults to native. Quantized targets require explicit selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_precision: Option<WeightPrecision>,
     /// Optional KV cache quantization mode (`"q8"` or `"q4"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_quant: Option<String>,
@@ -112,6 +156,18 @@ pub struct ModelSpec {
 }
 
 impl ModelSpec {
+    /// Draft loaders require an explicit conversion profile before automatic activation.
+    /// Explicit requests are validated against the actual draft by its loader.
+    #[must_use]
+    pub fn speculation_enabled(&self, available: bool) -> bool {
+        self.spec_enabled.unwrap_or(
+            available
+                && (self.weight_precision == Some(WeightPrecision::W4)
+                    || (self.weight_precision == Some(WeightPrecision::Q8)
+                        && self.draft_model.is_none())),
+        )
+    }
+
     /// Creates a minimal [`ModelSpec`] pointing at `model`.
     #[must_use]
     pub fn new(model: impl Into<PathBuf>) -> Self {

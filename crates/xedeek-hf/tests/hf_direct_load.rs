@@ -15,9 +15,9 @@ use xedeek_hf::{
     dir_has_embedded_mtp, dir_has_vision_weights, has_available_draft, inspect_hf_dir,
     inspect_hf_draft_dir, load_deinterleaved_q_gate, load_dspark_mtp_weights, load_dynamic_hc,
     load_fused_gate_up, load_fused_qkv, load_inkling_experts_layer, load_inkling_f32, load_linear,
-    load_moe_experts_layer, load_norm_f32, load_ple_meta, load_ple_proj, load_tensor_f16_bytes,
-    pack_f32_linear, pack_ple_ram_table, resolve_tokenizer_path, HfDraftFamily, HfPleDtype,
-    HfPleMeta, HfPleShardSpan, MoeQuantMode, PackedExpertBank, PleRamQuant, SafetensorsLoader,
+    load_moe_experts_layer, load_norm_f32, load_ple_meta, load_tensor_f16_bytes, pack_f32_linear,
+    pack_ple_ram_table, resolve_tokenizer_path, HfDraftFamily, HfPleDtype, HfPleMeta,
+    HfPleShardSpan, MoeQuantMode, PackedExpertBank, PleRamQuant, SafetensorsLoader,
     EXPECTED_MTP_TENSORS, MTP_TENSORS_FILENAME,
 };
 
@@ -443,6 +443,89 @@ fn inspect_hf_dir_detects_inkling_dspark_and_dflash2_draft() {
 }
 
 #[test]
+fn dense_gate_up_uses_planar_q8_and_fp16_but_interleaved_w4_tiles() {
+    let dir = write_hf_dir(
+        None,
+        &[
+            bf16_fill("gate.weight", &[32, 128], 127.0),
+            f32_fill("up.weight", &[32, 128], -254.0),
+        ],
+    );
+    let loader = SafetensorsLoader::open(dir.path()).unwrap();
+    let load = |dt| load_fused_gate_up(&loader, "gate", "up", dt, (128, 128)).unwrap();
+
+    let q8 = load(TensorDType::Q8_0);
+    let (gate, up) = q8.qweight_bytes().split_at(32 * 128);
+    assert_eq!((gate, up), (&[127u8; 32 * 128][..], &[129u8; 32 * 128][..]));
+    assert_approx(f16_at(q8.scale_bytes(), 31), 1.0, 1e-6);
+    assert_approx(f16_at(q8.scale_bytes(), 32), 2.0, 1e-6);
+
+    let fp16 = load(TensorDType::F16);
+    assert_approx(f16_at(fp16.qweight_bytes(), 32 * 128 - 1), 127.0, 1e-6);
+    assert_approx(f16_at(fp16.qweight_bytes(), 32 * 128), -254.0, 1e-6);
+
+    let w4 = load(TensorDType::W4A16G128);
+    let vals = unpack_w4(w4.qweight_bytes(), w4.scale_bytes(), 64, 128);
+    assert_approx(vals[16 * 128], -254.0, 0.1);
+    assert_approx(vals[32 * 128], 127.0, 0.1);
+}
+
+#[test]
+fn dense_q8_qkv_preserves_unequal_projection_rows_and_scales() {
+    let dir = write_hf_dir(
+        None,
+        &[
+            bf16_fill("q.weight", &[32, 128], 127.0),
+            bf16_fill("k.weight", &[16, 128], -254.0),
+            bf16_fill("v.weight", &[16, 128], 508.0),
+        ],
+    );
+    let loader = SafetensorsLoader::open(dir.path()).unwrap();
+    let qkv = load_fused_qkv(&loader, "q", "k", "v", TensorDType::Q8_0, (128, 128)).unwrap();
+    let vals = xedeek_core::quant::q8::dequantize_unpack_q8_g128(
+        bytemuck::cast_slice(qkv.qweight_bytes()),
+        bytemuck::cast_slice(qkv.scale_bytes()),
+        qkv.rows(),
+        qkv.cols(),
+    )
+    .unwrap();
+    assert_eq!(&vals[..32 * 128], &[127.0; 32 * 128]);
+    assert_eq!(&vals[32 * 128..48 * 128], &[-254.0; 16 * 128]);
+    assert_eq!(&vals[48 * 128..], &[508.0; 16 * 128]);
+}
+
+#[test]
+fn native_experts_check_every_projection_and_prefer_fused_sources() {
+    let mut entries = ar_batch(&[
+        ("model.layers.0.mlp.experts.0.gate_proj", 128, 128, 10, 0.25),
+        ("model.layers.0.mlp.experts.0.up_proj", 128, 128, 10, 0.25),
+        ("model.layers.0.mlp.experts.0.down_proj", 128, 128, 10, 0.25),
+        ("model.layers.0.mlp.experts.1.gate_proj", 128, 128, 10, 0.25),
+        ("model.layers.0.mlp.experts.1.up_proj", 128, 128, 10, 0.25),
+    ]);
+    entries.push(bf16_0(
+        "model.layers.0.mlp.experts.1.down_proj.weight",
+        &[128, 128],
+    ));
+    let dir = write_hf_dir(None, &entries);
+    let loader = SafetensorsLoader::open(dir.path()).unwrap();
+    xedeek_hf::require_packed_experts(&loader, "model.layers.", 1, 1).unwrap();
+    let err = xedeek_hf::require_packed_experts(&loader, "model.layers.", 1, 2).unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("model.layers.0.mlp.experts.1.down_proj"));
+
+    entries.extend([
+        bf16_0("model.layers.0.mlp.experts.gate_up_proj", &[1, 256, 128]),
+        bf16_0("model.layers.0.mlp.experts.down_proj", &[1, 128, 128]),
+    ]);
+    let fused = write_hf_dir(None, &entries);
+    let loader = SafetensorsLoader::open(fused.path()).unwrap();
+    let err = xedeek_hf::require_packed_experts(&loader, "model.layers.", 1, 1).unwrap_err();
+    assert!(matches!(err, xedeek_hf::HfError::UnsupportedDtype(_)));
+}
+
+#[test]
 fn load_linear_fusions_moe_dhc_and_ple_roundtrip_end_to_end() {
     let (gate_mat, up_mat, dn_mat) = (
         det_mat(128, 128, 0.4),
@@ -561,8 +644,6 @@ fn load_linear_fusions_moe_dhc_and_ple_roundtrip_end_to_end() {
         (dhc.lowrank, dhc.up_k_pad, dhc.inject_f16.is_some()),
         (32, 128, true)
     );
-    let ple_proj = load_ple_proj(&loader, "model.layers.", 1, false).unwrap();
-    assert_eq!((ple_proj.key_rows, ple_proj.val_rows), (256, 128));
     let ple_meta = load_ple_meta(&loader, "model.layers.", 1, 151645).unwrap();
     assert_eq!(
         (ple_meta.ngram_size, ple_meta.n_heads, ple_meta.conv_k),
@@ -832,12 +913,6 @@ fn dhc_and_ple_support_fp8_scales_and_prequant_autoround() {
         0.05,
     );
     assert_approx(f16_at(&dhc_fp8.inject_f16.unwrap(), 0), 0.75, 1e-3);
-    let ple_fp8 = load_ple_proj(&fp8_loader, "model.layers.", 1, false).unwrap();
-    assert_approx(
-        unpack_w4(&ple_fp8.key_qw, &ple_fp8.key_sc, 512, 128)[0],
-        0.5,
-        0.05,
-    );
 
     // 2. Pre-quantized AutoRound DHC + PLE projections.
     let cfg = r#"{
@@ -885,12 +960,6 @@ fn dhc_and_ple_support_fp8_scales_and_prequant_autoround() {
     assert_approx(
         unpack_w4(&ar_dhc.down_qw, &ar_dhc.down_sc, 128, 512)[0],
         0.5,
-        1e-4,
-    );
-    let ar_ple = load_ple_proj(&ar_loader, "model.layers.", 1, false).unwrap();
-    assert_approx(
-        unpack_w4(&ar_ple.val_qw, &ar_ple.val_sc, 128, 128)[0],
-        1.0,
         1e-4,
     );
 
@@ -1255,5 +1324,25 @@ fn inspect_qwen35_35b_a3b_and_qwen3_coder_next_manifests_without_dhc_ple_indexer
             "\"linear_key_head_dim\": 64",
         ),
         "",
+    );
+}
+
+#[test]
+fn explicit_float_precision_preserves_packed_autoround_matrix() {
+    let prefix = "model.layers.0.self_attn.o_proj";
+    let mut entries = ar_batch(&[(prefix, 128, 256, 10, 0.25)]);
+    entries.push(bf16_0("lm_head.weight", &[128, 256]));
+    let dir = write_hf_dir(None, &entries);
+    let loader = SafetensorsLoader::open(dir.path()).unwrap();
+    let proj = load_linear(&loader, prefix, TensorDType::Q8_0, (128, 128)).unwrap();
+    let head = load_linear(&loader, "lm_head", TensorDType::Q8_0, (128, 128)).unwrap();
+    assert_eq!(
+        (proj.dtype(), head.dtype()),
+        (TensorDType::W4A16G128, TensorDType::Q8_0)
+    );
+    assert_approx(
+        unpack_w4(proj.qweight_bytes(), proj.scale_bytes(), 128, 256)[0],
+        0.5,
+        1e-4,
     );
 }

@@ -131,6 +131,7 @@ impl Qwen4MtpRunner {
         mtp_dir: impl AsRef<Path>,
         max_ctx: usize,
     ) -> Result<Self, EngineError> {
+        xedeek_hf::precision::require_w4_draft(model.weight_precision)?;
         let ctx = model.runtime.context().clone();
         let target_cfg = model.config;
         let target_dir = model.model_dir.clone();

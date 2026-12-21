@@ -149,19 +149,19 @@ pub fn compute_auto_vram_cap_bytes(
 pub struct VramBudgetParams {
     /// Maximum context length in tokens.
     pub max_ctx: usize,
-    /// LM head quantization format (`W4A16G128` or `Q8G128`).
+    /// LM head weight format.
     pub lm_head_quant: WeightQuant,
     /// True when `DHC1`/`DHC2` dynamic Hyper-Connections weights are active.
     pub has_dynamic_hc: bool,
-    /// Dynamic Hyper-Connections weight quantization format (`W4A16G128` for `DHC1`, `Q8G128` for `DHC2`).
+    /// Dynamic Hyper-Connections projection format.
     pub dhc_quant: WeightQuant,
     /// DHC low-rank projection dimension (typically `320`).
     pub dhc_lowrank: usize,
-    /// Padded DHC up-projection K dimension (`>= dhc_lowrank`, multiple of `128`).
+    /// Padded DHC up-projection K dimension (`dhc_lowrank` for FP16, aligned to 128 for W4/Q8).
     pub dhc_up_k_pad: usize,
     /// True when real Layer-1 PLE N-gram lookup is active.
     pub ple_mode: bool,
-    /// Real Layer-1 PLE projection quantization format (`W4A16G128` for `PLE1`, `Q8G128` for `PLE2`).
+    /// Real Layer-1 PLE projection format.
     pub ple_proj_quant: WeightQuant,
     /// True when 12-layer QSA KV cache spills to pinned host DDR5 beyond 16K VRAM slots.
     pub host_sparse_kv: bool,
@@ -218,7 +218,7 @@ pub fn dhc_block_weight_bytes(
 pub struct ManifestDhcSummary {
     /// `true` when at least one per-layer or final DHC block is present.
     pub has_dynamic_hc: bool,
-    /// Representative DHC quantization (`Q8G128` if any block is Q8, otherwise `W4A16G128`).
+    /// DHC fallback format, or W4 when all blocks are packed.
     pub representative_quant: WeightQuant,
     /// Maximum `lowrank` across all discovered DHC blocks.
     pub max_lowrank: usize,
@@ -236,8 +236,8 @@ pub fn summarize_manifest_dhc(manifest: &HfDirManifest) -> Result<ManifestDhcSum
     let mut add_block = |dm: HfDynamicHcMeta| -> Result<(), EngineError> {
         let q = WeightQuant::from_tensor_dtype(dm.dtype)?;
         out.has_dynamic_hc = true;
-        if q == WeightQuant::Q8G128 {
-            out.representative_quant = WeightQuant::Q8G128;
+        if q != WeightQuant::W4A16G128 {
+            out.representative_quant = q;
         }
         out.max_lowrank = out.max_lowrank.max(dm.lowrank);
         out.max_up_k_pad = out.max_up_k_pad.max(dm.up_k_pad);
@@ -308,26 +308,26 @@ fn expert_proj_parts_bytes(
     }
 }
 
-/// Estimates fixed VRAM footprint and recommended per-layer hot expert capacity.
+/// Estimates fixed VRAM and per-layer hot expert capacity with W4 attention and shared experts.
 pub fn estimate_vram_budget(
     cfg: &ModelConfig,
     params: &VramBudgetParams,
 ) -> Result<VramBudgetEstimate, EngineError> {
-    estimate_vram_budget_slots(cfg, params, 1)
+    estimate_vram_budget_slots(cfg, params, 1, WeightQuant::W4A16G128)
 }
 
-/// Estimates fixed VRAM footprint and recommended per-layer hot expert capacity for
-/// `max_batch_size` (`1..=8`) concurrent continuous-batching slots.
-pub fn estimate_vram_budget_slots(
+/// Estimates fixed VRAM and per-layer hot expert capacity for `max_batch_size` (`1..=8`)
+/// continuous-batching slots with `projection` format for attention and shared experts.
+pub(crate) fn estimate_vram_budget_slots(
     cfg: &ModelConfig,
     params: &VramBudgetParams,
     max_batch_size: usize,
+    projection: WeightQuant,
 ) -> Result<VramBudgetEstimate, EngineError> {
     cfg.validate()?;
-    let (w4, slots) = (
-        W4A16G128Spec::total_weight_bytes,
-        max_batch_size.clamp(1, MAX_FLASH_NEXT_BATCH_SIZE),
-    );
+    // Conservatively budget native projections at FP16 even when some are packed.
+    let linear = |n, k| projection.total_weight_bytes(n, k);
+    let slots = max_batch_size.clamp(1, MAX_FLASH_NEXT_BATCH_SIZE);
     let dn_dt = if params.dn_dtype == TensorDType::F16 {
         params.gu_dtype
     } else {
@@ -363,17 +363,21 @@ pub fn estimate_vram_budget_slots(
     );
     let hc_h = 4 * h;
 
-    let gdn_w = w4(gdn_qkv, h)
-        + w4(gdn_v, h)
-        + w4(h, gdn_v)
+    let gdn_w = linear(gdn_qkv, h)
+        + linear(gdn_v, h)
+        + linear(h, gdn_v)
         + 4 * gdn_vh * h
         + (4 * gdn_qkv + 2 * gdn_vh + gdn_hd + 2 * h + 48) * 4;
-    let qsa_w = w4(qkv_dim, h)
-        + w4(q_dim, h)
-        + w4(h, q_dim)
-        + usize::from(idx_qk > 0) * w4(idx_qk, h)
+    let qsa_w = linear(qkv_dim, h)
+        + linear(q_dim, h)
+        + linear(h, q_dim)
+        + usize::from(idx_qk > 0) * linear(idx_qk, h)
         + (2 * hd + 2 * h + 300) * 4;
-    let shared_w = if si > 0 { w4(2 * si, h) + w4(h, si) } else { 0 };
+    let shared_w = if si > 0 {
+        linear(2 * si, h) + linear(h, si)
+    } else {
+        0
+    };
     let router_w = num_e * (2 * h + 4) + 2 * h;
     let dhc_w = if let Some(exact) = params.dhc_weights_bytes_override {
         exact
@@ -761,7 +765,7 @@ mod tests {
     const GIB: u64 = 1024 * 1024 * 1024;
 
     fn est(cfg: &ModelConfig, p: &VramBudgetParams, n: usize) -> VramBudgetEstimate {
-        estimate_vram_budget_slots(cfg, p, n).unwrap()
+        estimate_vram_budget_slots(cfg, p, n, WeightQuant::W4A16G128).unwrap()
     }
 
     fn assert_scales(b1: &VramBudgetEstimate, bn: &VramBudgetEstimate, n: usize, cap: usize) {
@@ -898,6 +902,28 @@ mod tests {
             mtp,
         );
         assert_eq!(got, cap);
+    }
+
+    #[test]
+    fn native_qwen4_reserves_space_for_fp16_projections_before_hot_experts() {
+        let mut cfg = ModelConfig::qwen4_35b_a3b();
+        cfg.normalize_active_vocab();
+        let cap = 15_744 * VRAM_MIB;
+        let p = VramBudgetParams {
+            max_ctx: 8192,
+            lm_head_quant: WeightQuant::F16,
+            dhc_quant: WeightQuant::F16,
+            dhc_lowrank: 256,
+            dhc_up_k_pad: 256,
+            ple_proj_quant: WeightQuant::F16,
+            ..VramBudgetParams::mixed_w3_gu_w4_dn(cap)
+        };
+        let native = estimate_vram_budget_slots(&cfg, &p, 1, WeightQuant::F16).unwrap();
+        let packed = est(&cfg, &p, 1);
+        let slot = native.expert_slot_bytes_all_layers;
+        assert!(native.recommended_hot_cap < packed.recommended_hot_cap);
+        assert!(native.fixed_vram_bytes + native.recommended_hot_cap * slot <= cap);
+        assert!(native.fixed_vram_bytes + packed.recommended_hot_cap * slot > cap);
     }
 
     #[test]

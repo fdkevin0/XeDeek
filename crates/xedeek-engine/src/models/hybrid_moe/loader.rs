@@ -3,8 +3,11 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use xedeek_core::ModelConfig;
-use xedeek_hf::{inspect_hf_dir, load_moe_experts_layer, probe_expert_dtypes, SafetensorsLoader};
+use xedeek_core::{model_registry::WeightPrecision, ModelConfig, TensorDType};
+use xedeek_hf::{
+    inspect_hf_dir, load_moe_experts_layer, probe_expert_dtypes, probe_linear_dtype,
+    probe_qkv_dtype, SafetensorsLoader,
+};
 use xedeek_l0::{DeviceArena, KernelCatalog, KernelUnit, L0Context, L0Runtime, PinnedHostBuffer};
 
 use crate::arena_upload::run_two_pass;
@@ -23,7 +26,7 @@ use crate::models::hybrid_moe_exec::{
     upload_initial_hot_experts, HotExpertSlices, HybridMoeExec, HybridMoeExecConfig,
     OwnedExpertStore, OwnedLayerExperts,
 };
-use crate::models::loader::{load_embed_and_lm_head, QkvWeight};
+use crate::models::loader::{embed_and_lm_keys, load_embed_and_lm_head, QkvWeight};
 use crate::models::nvme_cache::{NvmeStateCache, NVME_STAGE_CAP_BYTES};
 use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
 use crate::EngineError;
@@ -70,7 +73,11 @@ pub(crate) fn load_state(
             "invalid HybridMoeOptions bounds".into(),
         ));
     }
-    let manifest = inspect_hf_dir(hf_dir)?;
+    xedeek_hf::precision::validate_precision(
+        xedeek_core::ModelFamily::HybridMoe,
+        opts.weight_precision,
+    )?;
+    let mut manifest = inspect_hf_dir(hf_dir)?;
     let loader = SafetensorsLoader::open(hf_dir)?;
     let mut cfg = manifest.config;
     cfg.validate()?;
@@ -101,6 +108,30 @@ pub(crate) fn load_state(
     let max_ctx = opts.max_ctx.clamp(1, cfg.max_position_embeddings as usize);
     let max_chunk_m = opts.max_chunk_m.clamp(1, PREFILL_CHUNK_M);
 
+    if opts.weight_precision == WeightPrecision::Native {
+        xedeek_hf::require_packed_experts(&loader, layer_prefix, n_layers, num_experts)?;
+    }
+    let (attn, head) = xedeek_hf::precision::dense_targets(opts.weight_precision);
+    let (embed, lm) = embed_and_lm_keys(&loader, &cfg)?;
+    let lm_prefix = lm.unwrap_or(embed).trim_end_matches(".weight");
+    manifest.lm_head_dtype = probe_linear_dtype(&loader, lm_prefix, head);
+    let projections = super::types::projection_bytes(
+        &cfg,
+        manifest.lm_head_dtype,
+        (0..n_layers).map(|layer| {
+            let att = format!("{layer_prefix}{layer}.self_attn");
+            let qkv = probe_qkv_dtype(
+                &loader,
+                &format!("{att}.q_proj"),
+                &format!("{att}.k_proj"),
+                &format!("{att}.v_proj"),
+                attn,
+            );
+            let out = probe_linear_dtype(&loader, &format!("{att}.o_proj"), attn);
+            (qkv, out)
+        }),
+    )?;
+
     let (gu_dt, dn_dt) = probe_expert_dtypes(&loader, layer_prefix, 0, manifest.moe_quant);
     let gu_quant = ExpertQuant::from_tensor_dtype(gu_dt)?;
     let dn_quant = ExpertQuant::from_tensor_dtype(dn_dt)?;
@@ -113,7 +144,7 @@ pub(crate) fn load_state(
     let budget = resolve_vram_budget(
         &cfg,
         opts,
-        manifest.lm_head_dtype,
+        projections,
         expert_bytes + expert_gs_bytes,
         max_ctx,
         ctx.device_info().total_vram_bytes,
@@ -123,11 +154,12 @@ pub(crate) fn load_state(
         budget.hot_cap,
         budget.shared_kv_pages,
     );
+    let fingerprint = format!("{}|weights={}", manifest.fingerprint, opts.weight_precision);
     let hot_order_path = opts
         .kv_cache_dir
         .as_deref()
         .filter(|_| hot_cap < num_experts)
-        .map(|d| hot_order_cache_path(d, &manifest.fingerprint));
+        .map(|d| hot_order_cache_path(d, &fingerprint));
     let persisted = hot_order_path
         .as_deref()
         .and_then(|p| try_load_persisted_hot_order(p, n_layers, num_experts));
@@ -184,7 +216,7 @@ pub(crate) fn load_state(
             for l in 0..n_layers {
                 let lp = format!("{layer_prefix}{l}");
                 let attn_norm = p.norm(&format!("{lp}.input_layernorm.weight"), false, hidden)?;
-                let qkv = QkvWeight::load_pass(p, &lp, qkv_dim, hidden)?;
+                let qkv = QkvWeight::load_pass(p, &lp, qkv_dim, hidden, attn)?;
                 let q_norm = p.norm_if(
                     has_qk_norm,
                     &format!("{lp}.self_attn.q_norm.weight"),
@@ -197,7 +229,8 @@ pub(crate) fn load_state(
                     false,
                     head_dim,
                 )?;
-                let o_proj = p.linear_w4(&format!("{lp}.self_attn.o_proj"), hidden, q_dim)?;
+                let o_proj =
+                    p.linear_probed(&format!("{lp}.self_attn.o_proj"), attn, hidden, q_dim)?;
                 let mlp_norm = p.norm(
                     &format!("{lp}.post_attention_layernorm.weight"),
                     false,
@@ -307,7 +340,7 @@ pub(crate) fn load_state(
     )?;
     let fp = format!(
         "hybrid-moe|fp={}|paged-kv-v2={:?}|ctx={max_ctx}|l={}|h={}",
-        manifest.fingerprint, opts.kv_quant, cfg.num_hidden_layers, cfg.hidden_size
+        fingerprint, opts.kv_quant, cfg.num_hidden_layers, cfg.hidden_size
     );
     let (nvme_cache, nvme_stage) = NvmeStateCache::open_staged(
         (
@@ -321,6 +354,9 @@ pub(crate) fn load_state(
     )?;
     let (embed_tokens_f16, lm_head) =
         load_embed_and_lm_head(&loader, &ctx, list, &manifest, &cfg, MAX_VERIFY_M)?;
+    if tp.need_f16_dense || lm_head.dtype() == TensorDType::F16 {
+        catalog.hot_kernel(xedeek_l0::HotKernel::DenseF16)?;
+    }
     let ws = HybridMoeWorkspace::allocate(&ctx, list, &cfg, max_ctx, max_chunk_m, need_qkv_planar)?;
     let moe_exec = HybridMoeExec::new(
         &ctx,

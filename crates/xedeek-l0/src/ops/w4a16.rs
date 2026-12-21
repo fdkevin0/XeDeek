@@ -8,7 +8,32 @@ use crate::launch_args;
 use crate::ops_common::{ceil_div, wg_tiles_slm, SplitKPolicy};
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
+/// FP16 dense projection output mode.
+#[derive(Debug, Clone, Copy)]
+pub enum F16Epilogue {
+    /// FP16 output with optional residual addition.
+    Linear {
+        /// FP16 `[m, n]` residual, which can alias the output.
+        residual: Option<u64>,
+    },
+    /// Two consecutive projection matrices (gate then up), fused into FP16 SwiGLU.
+    GateUpSilu,
+    /// FP32 output for the language model head.
+    Logits,
+}
+
 define_args! {
+    /// Typed arguments for [`W4a16Kernels::f16_linear`].
+    pub struct F16LinearArgs {
+        "Input activations `[m, k]` FP16." x: u64,
+        "Row-major FP16 weights `[n, k]` or `[2*n, k]` for SwiGLU." weight: u64,
+        "Output `[m, n]` in the epilogue's precision." out: u64,
+        "Token count." m: i32,
+        "Output width, multiple of 16." n: i32,
+        "Input width, multiple of 64." k: i32,
+        "Projection output mode." epilogue: F16Epilogue,
+    }
+
     /// 40-byte by-value split output descriptor matching C++ `PlanarSplit3` (`esimd_w4a16_gemv.cpp`).
     #[repr(C)]
     #[derive(PartialEq, Eq)]
@@ -125,6 +150,38 @@ define_kernel_facade!(
 );
 
 impl W4a16Kernels<'_> {
+    /// Launch a row-major FP16 reference projection with FP32 accumulation.
+    pub fn f16_linear<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        p: &F16LinearArgs,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        let (m, n, k) = (p.m, p.n, p.k);
+        ensure_l0_arg!(
+            m > 0 && n > 0 && k > 0 && n % 16 == 0 && k % 64 == 0,
+            "FP16 linear requires positive dims, n%16==0 and k%64==0 (got m={m}, n={n}, k={k})"
+        );
+        let (up, residual, out, logits) = match p.epilogue {
+            F16Epilogue::Linear { residual } => (None, residual, Some(p.out), None),
+            F16Epilogue::GateUpSilu => (
+                Some(p.weight + n as u64 * k as u64 * 2),
+                None,
+                Some(p.out),
+                None,
+            ),
+            F16Epilogue::Logits => (None, None, None, Some(p.out)),
+        };
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::DenseF16,
+            2d((16, 1), ((n / 16) as u32, ceil_div(m, 8) as u32)),
+            [ptr: p.x, ptr: p.weight, opt: up, opt: residual, opt: out, opt: logits,
+             i32: m, i32: n, i32: k],
+            signal, wait
+        )
+    }
+
     /// Launch unified W4A16_G128 linear projection `Y[M, N] = X[M, K] * W^T + residual_add`.
     #[expect(clippy::too_many_arguments, reason = "hot 8-arg linear kernel")]
     pub fn w4a16_linear<S: ComputeSink + ?Sized>(

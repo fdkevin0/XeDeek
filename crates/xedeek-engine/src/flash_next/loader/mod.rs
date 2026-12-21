@@ -11,9 +11,13 @@ use std::path::Path;
 use std::time::Instant;
 
 use xedeek_core::quant::kv_q4::KvQuantMode;
-use xedeek_core::ModelConfig;
+use xedeek_core::{model_registry::WeightPrecision, ModelConfig, TensorDType};
 use xedeek_cpu_moe::{fs_available_bytes, host_mem_available_bytes, CpuMoeEngine};
-use xedeek_hf::{inspect_hf_dir, load_tensor_f16_bytes, SafetensorsLoader};
+use xedeek_hf::{
+    inspect_hf_dir, load_tensor_f16_bytes,
+    precision::{dense_targets, validate_precision},
+    require_packed_experts, SafetensorsLoader,
+};
 use xedeek_l0::{
     DeviceArena, DeviceBuffer, Event, EventPool, KernelCatalog, KernelUnit, L0Context, L0Runtime,
     PinnedHostBuffer,
@@ -95,7 +99,15 @@ pub fn load_flash_next_model(
     opts: &FlashNextLoadOptions,
 ) -> Result<LoadedModel, EngineError> {
     let (t0, hf_dir) = (Instant::now(), hf_dir.as_ref());
-    let manifest = inspect_hf_dir(hf_dir)?;
+    let mut manifest = inspect_hf_dir(hf_dir)?;
+    if manifest.family != xedeek_core::ModelFamily::FlashNextMoe {
+        return Err(EngineError::InvalidInput(format!(
+            "FlashNext loader cannot load {}",
+            manifest.family.as_str()
+        )));
+    }
+    validate_precision(manifest.family, opts.weight_precision)?;
+    let (fallback, head) = dense_targets(opts.weight_precision);
     let loader = SafetensorsLoader::open(hf_dir)?;
     let mut cfg = manifest.config;
     cfg.validate()?;
@@ -107,6 +119,31 @@ pub fn load_flash_next_model(
         cfg.num_experts as usize,
         cfg.moe_intermediate_size as usize,
     );
+    if opts.weight_precision == WeightPrecision::Native {
+        require_packed_experts(&loader, &manifest.layer_prefix, nl, num_e)?;
+        // Replace legacy Q8 manifest fallbacks with native FP16 while preserving packed dtypes.
+        if manifest.lm_head_dtype == TensorDType::Q8_0 {
+            manifest.lm_head_dtype = head;
+        }
+        for m in manifest
+            .layer_dhc
+            .iter_mut()
+            .chain(&mut manifest.layer_mlp_dhc)
+            .flatten()
+            .chain(&mut manifest.final_dhc)
+            .filter(|m| m.dtype == TensorDType::Q8_0)
+        {
+            (m.dtype, m.up_k_pad) = (TensorDType::F16, m.lowrank);
+        }
+        if let Some(ple) = manifest.ple_meta.as_mut() {
+            ple.proj_dtype = resolve_native_ple_proj_dtype(
+                &loader,
+                &manifest.layer_prefix,
+                cfg.ple_layer,
+                fallback,
+            );
+        }
+    }
     let max_ctx = opts
         .max_ctx
         .min(cfg.max_position_embeddings as usize)
@@ -159,7 +196,8 @@ pub fn load_flash_next_model(
             effective_vram_cap_bytes: vram_cap_bytes as usize,
             dhc_weights_bytes_override: Some(dhc_summary.total_weight_bytes),
         };
-        estimate_vram_budget_slots(&cfg, &bp, max_batch_size)?.recommended_hot_cap
+        let proj_q = WeightQuant::from_tensor_dtype(fallback)?;
+        estimate_vram_budget_slots(&cfg, &bp, max_batch_size, proj_q)?.recommended_hot_cap
     };
     let (hot_order_path, persisted_hot_order) =
         opts.kv_cache_dir.as_deref().map_or((None, None), |d| {
@@ -305,6 +343,7 @@ pub fn load_flash_next_model(
         catalog.require_indirect_moe()?;
     }
     let u_ctx = LayerUploadCtx {
+        fallback,
         manifest: &manifest,
         ctx: &ctx,
         kidx: &s_kidx[0],
@@ -357,6 +396,9 @@ pub fn load_flash_next_model(
         },
     )?;
     let weight_arena = tp.arena;
+    if tp.need_f16_dense || lm_q == WeightQuant::F16 {
+        catalog.hot_kernel(xedeek_l0::HotKernel::DenseF16)?;
+    }
     let weight_vram_bytes = weight_arena.total_allocated_bytes() as u64;
     let (final_norm, lm_head, mean_hc_weights, final_dhc, uploaded, ple_st) = tp.value;
     let embed_tokens_f16 = load_tensor_f16_bytes(&loader, &format!("{root}embed_tokens.weight"))?.1;
@@ -455,7 +497,8 @@ pub fn load_flash_next_model(
         cpu_engine,
         embed_tokens_f16,
         model_dir: hf_dir.to_path_buf(),
-        hf_fingerprint: manifest.fingerprint,
+        hf_fingerprint: format!("{}|weights={}", manifest.fingerprint, opts.weight_precision),
+        weight_precision: opts.weight_precision,
         gu_quant: gu_q,
         dn_quant: dn_q,
         expert_lens: lens,
@@ -557,4 +600,86 @@ pub fn load_flash_next_model(
         active_multimodal: None,
         load_ms: t0.elapsed().as_secs_f64() * 1000.0,
     })
+}
+
+fn resolve_native_ple_proj_dtype(
+    loader: &SafetensorsLoader,
+    layer_prefix: &str,
+    ple_layer: u32,
+    fallback: TensorDType,
+) -> TensorDType {
+    let base = format!("{layer_prefix}{ple_layer}.ple");
+    let k_dt = xedeek_hf::probe_linear_dtype(loader, &format!("{base}.key_proj"), fallback);
+    let v_dt = xedeek_hf::probe_linear_dtype(loader, &format!("{base}.value_proj"), fallback);
+    if k_dt == fallback || v_dt == fallback {
+        fallback
+    } else {
+        k_dt
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_st(path: &Path, header: &serde_json::Value, data_len: usize) {
+        let hdr = serde_json::to_vec(header).unwrap();
+        let mut out = vec![0u8; 8 + hdr.len() + data_len];
+        out[..8].copy_from_slice(&(hdr.len() as u64).to_le_bytes());
+        out[8..8 + hdr.len()].copy_from_slice(&hdr);
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn native_ple_dtype_preserves_packed_and_uses_f16_for_floating_autoround() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = dir.path().join("model.safetensors");
+        // Both BF16 (as on AutoRound checkpoints with unquantized PLE) -> F16.
+        write_st(
+            &st,
+            &serde_json::json!({
+                "model.layers.1.ple.key_proj.weight": {"dtype": "BF16", "shape": [16, 128], "data_offsets": [0, 4096]},
+                "model.layers.1.ple.value_proj.weight": {"dtype": "BF16", "shape": [16, 128], "data_offsets": [4096, 8192]},
+            }),
+            8192,
+        );
+        let ld = SafetensorsLoader::open(dir.path()).unwrap();
+        assert_eq!(
+            resolve_native_ple_proj_dtype(&ld, "model.layers.", 1, TensorDType::F16),
+            TensorDType::F16
+        );
+
+        // Mixed packed key_proj + floating value_proj -> F16 fallback (budget upper bound; key stays packed).
+        write_st(
+            &st,
+            &serde_json::json!({
+                "model.layers.1.ple.key_proj.qweight": {"dtype": "I32", "shape": [16, 16], "data_offsets": [0, 1024]},
+                "model.layers.1.ple.key_proj.scales": {"dtype": "F16", "shape": [1, 16], "data_offsets": [1024, 1056]},
+                "model.layers.1.ple.value_proj.weight": {"dtype": "BF16", "shape": [16, 128], "data_offsets": [1056, 5152]},
+            }),
+            5152,
+        );
+        let ld = SafetensorsLoader::open(dir.path()).unwrap();
+        assert_eq!(
+            resolve_native_ple_proj_dtype(&ld, "model.layers.", 1, TensorDType::F16),
+            TensorDType::F16
+        );
+
+        // Both prequantized W4 -> W4A16G128 (avoids 4x FP16 VRAM over-budgeting).
+        write_st(
+            &st,
+            &serde_json::json!({
+                "model.layers.1.ple.key_proj.qweight": {"dtype": "I32", "shape": [16, 16], "data_offsets": [0, 1024]},
+                "model.layers.1.ple.key_proj.scales": {"dtype": "F16", "shape": [1, 16], "data_offsets": [1024, 1056]},
+                "model.layers.1.ple.value_proj.qweight": {"dtype": "I32", "shape": [16, 16], "data_offsets": [1056, 2080]},
+                "model.layers.1.ple.value_proj.scales": {"dtype": "F16", "shape": [1, 16], "data_offsets": [2080, 2112]},
+            }),
+            2112,
+        );
+        let ld = SafetensorsLoader::open(dir.path()).unwrap();
+        assert_eq!(
+            resolve_native_ple_proj_dtype(&ld, "model.layers.", 1, TensorDType::F16),
+            TensorDType::W4A16G128
+        );
+    }
 }

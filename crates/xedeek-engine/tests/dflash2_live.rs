@@ -24,6 +24,7 @@ fn qwen4_dflash2_keeps_the_auxiliary_tail_with_disk_caching() {
     let prompt: [i32; 520] = std::array::from_fn(|i| 100 + i as i32);
     let run = |kv_cache_dir| {
         let opts = FlashNextLoadOptions {
+            weight_precision: xedeek_core::model_registry::WeightPrecision::W4,
             max_ctx: 4096,
             hot_experts_per_layer: Some(128),
             enable_eplb: false,
@@ -72,6 +73,7 @@ fn dflash2_r60_180b_greedy_parity_and_throughput_live() {
 
     // 1. Lossless greedy parity gate (`enable_eplb: false`).
     let mut parity_opts = FlashNextLoadOptions {
+        weight_precision: xedeek_core::model_registry::WeightPrecision::W4,
         max_ctx: 2048,
         vram_cap_bytes: Some((14.35_f64 * 1024.0 * 1024.0 * 1024.0) as u64),
         vram_extra_reserve_bytes: 640 * 1024 * 1024,

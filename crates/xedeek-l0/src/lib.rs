@@ -136,8 +136,8 @@ pub use unit::{
     BMG_G21_PACK_FILENAME, DEFAULT_PACK_FILENAME,
 };
 pub use w4a16_ops::{
-    PlanarSplit3, Q8GateUpSiluArgs, Q8LinearArgs, W4a16HcInjectArgs, W4a16Kernels,
-    W4a16LinearSplitArgs,
+    F16Epilogue, F16LinearArgs, PlanarSplit3, Q8GateUpSiluArgs, Q8LinearArgs, W4a16HcInjectArgs,
+    W4a16Kernels, W4a16LinearSplitArgs,
 };
 pub use zebin::{
     parse_ze_info, parse_ze_info_from_zebin, parse_zebin_blob, ZeArgKind, ZeArgSchema,

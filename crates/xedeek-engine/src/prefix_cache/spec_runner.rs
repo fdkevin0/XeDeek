@@ -367,6 +367,7 @@ mod tests {
         let dir = PathBuf::from(std::env::var_os("XEDEEK_TEST_MODEL_DIR").expect("model root"))
             .join("qwen4-35b-a3b");
         let opts = FlashNextLoadOptions {
+            weight_precision: xedeek_core::model_registry::WeightPrecision::W4,
             hot_experts_per_layer: Some(128),
             enable_eplb: false,
             ..FlashNextLoadOptions::default()

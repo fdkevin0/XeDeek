@@ -57,20 +57,10 @@ pub struct DFlash2Runner {
 }
 
 impl DFlash2Runner {
-    /// Loads a DFlash2 HuggingFace Safetensors directory using an explicit `L0Context` and `ImmediateList`.
-    pub fn load_with_ctx(
-        ctx: &L0Context,
-        list: &mut ImmediateList,
-        hf_dir: impl AsRef<Path>,
-        max_ctx: usize,
-    ) -> Result<Self, EngineError> {
-        Self::load_with_ctx_and_target(ctx, list, hf_dir, None, max_ctx)
-    }
-
     /// Loads a DFlash2 HuggingFace Safetensors directory using an explicit `L0Context` and
     /// `ImmediateList`, optionally synthesizing a pruned `32K` `W4A16_G128` draft LM head from
     /// `target_lm_source` when the drafter omits its own `lm_head.weight` and Target uses `Q8_0`.
-    pub fn load_with_ctx_and_target(
+    pub(crate) fn load_with_ctx_and_target(
         ctx: &L0Context,
         list: &mut ImmediateList,
         hf_dir: impl AsRef<Path>,
@@ -411,7 +401,7 @@ impl DFlash2Runner {
         self.run_drafter_layers(cat, list, b, steps, eff_swa)?;
 
         let (is_f16, logits_addr, vmap) = match lm_dtype {
-            TensorDType::W4A16G128 | TensorDType::Nvfp4G16 => {
+            TensorDType::F16 | TensorDType::W4A16G128 | TensorDType::Nvfp4G16 => {
                 let quant = WeightQuant::from_tensor_dtype(lm_dtype)?;
                 dispatch_linear_f16(
                     cat,

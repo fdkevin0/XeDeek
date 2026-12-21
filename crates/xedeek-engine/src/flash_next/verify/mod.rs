@@ -22,6 +22,7 @@ pub(crate) fn load_dflash2_for_model(
     hf_dir: impl AsRef<Path>,
     max_ctx: usize,
 ) -> Result<DFlash2Runner, EngineError> {
+    xedeek_hf::precision::require_w4_draft(model.weight_precision)?;
     let ctx = model.runtime.context().clone();
     let target_dir = model.model_dir.clone();
     let lm_dtype = model.lm_head.quant.to_tensor_dtype();

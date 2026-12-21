@@ -82,6 +82,9 @@ pub struct LoadRequest {
     /// Optional speculative decoding override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec_enabled: Option<bool>,
+    /// Optional weight conversion policy for this load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_precision: Option<xedeek_core::model_registry::WeightPrecision>,
     /// Optional context length override for this load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_ctx: Option<usize>,
@@ -800,6 +803,7 @@ impl LifecycleActor {
             return Err(err);
         };
 
+        resolved_spec.weight_precision = req.weight_precision.or(resolved_spec.weight_precision);
         if let Some(ctx) = req.max_ctx {
             if ctx == 0 {
                 return Self::fail_load(progress_tx, req.model_id, "max_ctx must be >= 1".into())
@@ -832,7 +836,8 @@ impl LifecycleActor {
             return Self::fail_load(progress_tx, req.model_id, reason).await;
         }
 
-        let desired_spec = effective_spec_override.unwrap_or(has_available_draft);
+        resolved_spec.spec_enabled = effective_spec_override;
+        let desired_spec = resolved_spec.speculation_enabled(has_available_draft);
         let desired_ctx = resolved_spec.max_ctx.unwrap_or(4096);
         let desired_batch = resolved_spec
             .max_batch_size
@@ -844,6 +849,7 @@ impl LifecycleActor {
         // any reloaded ModelSpec change triggers reload.
         let mut canonical_spec = resolved_spec.clone();
         canonical_spec.spec_enabled = Some(desired_spec);
+        canonical_spec.weight_precision = Some(resolved_spec.weight_precision.unwrap_or_default());
         canonical_spec.max_ctx = Some(desired_ctx);
         canonical_spec.max_batch_size = Some(desired_batch);
 
@@ -893,7 +899,6 @@ impl LifecycleActor {
             .send(LifecycleProgressEvent::spawning(req.model_id.clone(), None))
             .await;
 
-        resolved_spec.spec_enabled = effective_spec_override;
         let vision_model_path =
             xedeek_hf::vision::CpuVisionEncoder::dir_has_vision_weights(&resolved_spec.model)
                 .then(|| resolved_spec.model.clone());

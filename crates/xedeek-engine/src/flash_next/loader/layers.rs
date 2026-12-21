@@ -7,7 +7,7 @@ use bytemuck::cast_slice;
 use xedeek_core::TensorDType;
 use xedeek_hf::{
     concat_packed_linears, load_conv1d_tap_major_f32, load_deinterleaved_q_gate,
-    load_fused_gate_up, load_fused_qkv, load_moe_experts_layer, probe_gate_up_dtype,
+    load_fused_gate_up, load_fused_qkv, load_linear, load_moe_experts_layer, probe_gate_up_dtype,
     probe_linear_dtype, probe_qkv_dtype, HfDirManifest, HfDynamicHcMeta, SafetensorsLoader,
 };
 use xedeek_l0::L0Context;
@@ -33,6 +33,7 @@ fn has_proj(l: &SafetensorsLoader, p: &str) -> bool {
 }
 
 pub(crate) struct LayerUploadCtx<'a> {
+    pub(crate) fallback: TensorDType,
     pub(crate) manifest: &'a HfDirManifest,
     pub(crate) ctx: &'a L0Context,
     pub(crate) kidx: &'a [DevSlice],
@@ -60,11 +61,7 @@ pub(crate) fn load_all_layers_pass(
     residency: &mut ExpertResidencyTracker,
 ) -> Result<UploadedLayers, EngineError> {
     let loader = p.loader()?;
-    let (cfg, fp8, w4) = (
-        &u.manifest.config,
-        u.manifest.fp8_block_size,
-        TensorDType::W4A16G128,
-    );
+    let (cfg, fp8, fallback) = (&u.manifest.config, u.manifest.fp8_block_size, u.fallback);
     let (nl, h, num_e, moe_i) = (
         cfg.num_hidden_layers as usize,
         cfg.hidden_size as usize,
@@ -151,13 +148,13 @@ pub(crate) fn load_all_layers_pass(
             );
             if has_proj(loader, &sh_g) && has_proj(loader, &sh_u) {
                 let si = cfg.shared_inter.max(128) as usize;
-                let gu_dt = probe_gate_up_dtype(loader, &sh_g, &sh_u, w4);
+                let gu_dt = probe_gate_up_dtype(loader, &sh_g, &sh_u, fallback);
                 let gu_q = WeightQuant::from_tensor_dtype(gu_dt)?;
                 dl.shared_gu_w = p.alloc_slice(gu_q.qweight_bytes(2 * si, h))?;
                 dl.shared_gu_s = p.alloc_slice(gu_q.scale_bytes(2 * si, h))?;
                 let a_gs = p.step_alloc(if gu_dt == TensorDType::Nvfp4G16 { 8 } else { 0 })?;
                 if p.is_upload() {
-                    let sh_gu = load_fused_gate_up(loader, &sh_g, &sh_u, w4, fp8)?;
+                    let sh_gu = load_fused_gate_up(loader, &sh_g, &sh_u, fallback, fp8)?;
                     (dl.shared_gu_quant, _) =
                         p.packed_at(dl.shared_gu_w, dl.shared_gu_s, &sh_gu)?;
                     if gu_dt == TensorDType::Nvfp4G16 {
@@ -166,7 +163,7 @@ pub(crate) fn load_all_layers_pass(
                             p.upload_alloc(a_gs, cast_slice(&sh_gu.gate_up_global_scales()))?;
                     }
                 }
-                dl.shared_dn = p.linear_w4("mlp.shared_expert.down_proj", h, si)?;
+                dl.shared_dn = p.linear_probed("mlp.shared_expert.down_proj", fallback, h, si)?;
                 let has_sgw = loader.has(&p.key("mlp.shared_expert_gate.weight"));
                 dl.shared_gate_w = p.f16_if(has_sgw, "mlp.shared_expert_gate.weight", h)?;
             }
@@ -279,7 +276,7 @@ fn load_gdn_branch(
     gdn_seq: &mut i32,
 ) -> Result<(), EngineError> {
     let loader = p.loader()?;
-    let (cfg, w4) = (&u.manifest.config, TensorDType::W4A16G128);
+    let (cfg, fallback) = (&u.manifest.config, u.fallback);
     let h = cfg.hidden_size as usize;
     let (qd, vd) = (cfg.gdn_qkv_dim() as usize, cfg.gdn_v_dim() as usize);
     let (vh, hd, ck) = (
@@ -294,10 +291,10 @@ fn load_gdn_branch(
 
     let qkv_k = p.key("linear_attn.in_proj_qkv").into_owned();
     let z_k = p.key("linear_attn.in_proj_z").into_owned();
-    let qq = WeightQuant::from_tensor_dtype(probe_linear_dtype(loader, &qkv_k, w4))?;
+    let qq = WeightQuant::from_tensor_dtype(probe_linear_dtype(loader, &qkv_k, fallback))?;
     let (qw, qs) = (qq.qweight_bytes(qd, h), qq.scale_bytes(qd, h));
     let (has_z, zw, zs) = if has_proj(loader, &z_k) {
-        let zq = WeightQuant::from_tensor_dtype(probe_linear_dtype(loader, &z_k, w4))?;
+        let zq = WeightQuant::from_tensor_dtype(probe_linear_dtype(loader, &z_k, fallback))?;
         (true, zq.qweight_bytes(vd, h), zq.scale_bytes(vd, h))
     } else {
         (false, 0, 0)
@@ -305,11 +302,11 @@ fn load_gdn_branch(
     dl.gdn_qkv_w = p.alloc_slice(qw + zw)?;
     dl.gdn_qkv_s = p.alloc_slice(qs + zs)?;
     if p.is_upload() {
-        let qp = p.load_lin("linear_attn.in_proj_qkv")?;
+        let qp = load_linear(loader, &qkv_k, fallback, p.fp8_block())?;
         let (q, gs) = p.packed_at(dl.gdn_qkv_w, dl.gdn_qkv_s, &qp)?;
         (dl.gdn_qkv_quant, dl.gdn_qkv_gs) = (q, GlobalScale(gs));
         if has_z {
-            let zp = p.load_lin("linear_attn.in_proj_z")?;
+            let zp = load_linear(loader, &z_k, fallback, p.fp8_block())?;
             (dl.gdn_z_w, dl.gdn_z_s) =
                 (dl.gdn_qkv_w.offset_bytes(qw), dl.gdn_qkv_s.offset_bytes(qs));
             let (q, gs) = p.packed_at(dl.gdn_z_w, dl.gdn_z_s, &zp)?;
@@ -327,7 +324,7 @@ fn load_gdn_branch(
     dl.gdn_dt_bias = p.f32("linear_attn.dt_bias", vh)?;
     // `linear_attn.norm.weight` is unshifted in Qwen3.8/Qwen4 (no +1.0 offset).
     dl.gdn_norm_w = p.norm("linear_attn.norm.weight", false, hd)?;
-    dl.gdn_out = p.linear_w4("linear_attn.out_proj", h, vd)?;
+    dl.gdn_out = p.linear_probed("linear_attn.out_proj", fallback, h, vd)?;
     Ok(())
 }
 
@@ -339,11 +336,7 @@ fn load_qsa_branch(
     qsa_seq: &mut i32,
 ) -> Result<(), EngineError> {
     let loader = p.loader()?;
-    let (cfg, fp8, w4) = (
-        &u.manifest.config,
-        u.manifest.fp8_block_size,
-        TensorDType::W4A16G128,
-    );
+    let (cfg, fp8, fallback) = (&u.manifest.config, u.manifest.fp8_block_size, u.fallback);
     let h = cfg.hidden_size as usize;
     let q_dim = (cfg.num_attention_heads * cfg.head_dim) as usize;
     let qkv_dim = q_dim + 2 * ((cfg.num_key_value_heads * cfg.head_dim) as usize);
@@ -354,7 +347,7 @@ fn load_qsa_branch(
     );
     (dl.qsa_idx, *qsa_seq) = (*qsa_seq, *qsa_seq + 1);
 
-    let qkv_dt = probe_qkv_dtype(loader, &qp, &kp, &vp, w4);
+    let qkv_dt = probe_qkv_dtype(loader, &qp, &kp, &vp, fallback);
     let qkv_q = WeightQuant::from_tensor_dtype(qkv_dt)?;
     let (mut cw, mut cs) = (
         qkv_q.qweight_bytes(qkv_dim, h),
@@ -363,9 +356,9 @@ fn load_qsa_branch(
 
     let has_gate = cfg.attn_gate_type != xedeek_core::AttnGateType::None;
     let (gate_concat, gate_off, gate_sep) = if has_gate {
-        let dt = probe_linear_dtype(loader, &qp, w4);
+        let dt = probe_linear_dtype(loader, &qp, fallback);
         let q = WeightQuant::from_tensor_dtype(dt)?;
-        if qkv_dt == w4 && dt == qkv_dt {
+        if qkv_dt == TensorDType::W4A16G128 && dt == qkv_dt {
             let off = (cw, cs);
             (cw, cs) = (cw + q.qweight_bytes(q_dim, h), cs + q.scale_bytes(q_dim, h));
             (true, off, (DevSlice::null(), DevSlice::null()))
@@ -388,9 +381,9 @@ fn load_qsa_branch(
             cfg.qsa_indexer_heads as usize,
         );
         let rows = (ih + 1) * ihd;
-        let dt = probe_linear_dtype(loader, &idx_p, w4);
+        let dt = probe_linear_dtype(loader, &idx_p, fallback);
         let q = WeightQuant::from_tensor_dtype(dt)?;
-        if qkv_dt == w4 && (!has_gate || gate_concat) && dt == qkv_dt {
+        if qkv_dt == TensorDType::W4A16G128 && (!has_gate || gate_concat) && dt == qkv_dt {
             let off = (cw, cs);
             (cw, cs) = (cw + q.qweight_bytes(rows, h), cs + q.scale_bytes(rows, h));
             (true, off, (DevSlice::null(), DevSlice::null()))
@@ -413,14 +406,14 @@ fn load_qsa_branch(
     if p.is_upload() {
         let (qkv_p, gate_p) = if has_gate {
             let (nh, hd) = (cfg.num_attention_heads as usize, cfg.head_dim as usize);
-            let (qo, g) = load_deinterleaved_q_gate(loader, &qp, nh, hd, w4, fp8)?;
+            let (qo, g) = load_deinterleaved_q_gate(loader, &qp, nh, hd, fallback, fp8)?;
             let (kl, vl) = (
-                p.load_lin("self_attn.k_proj")?,
-                p.load_lin("self_attn.v_proj")?,
+                load_linear(loader, &kp, fallback, p.fp8_block())?,
+                load_linear(loader, &vp, fallback, p.fp8_block())?,
             );
             (concat_packed_linears(&[qo, kl, vl])?, Some(g))
         } else {
-            (load_fused_qkv(loader, &qp, &kp, &vp, w4, fp8)?, None)
+            (load_fused_qkv(loader, &qp, &kp, &vp, fallback, fp8)?, None)
         };
         (dl.qkv_quant, _) = p.packed_at(dl.qkv_w, dl.qkv_s, &qkv_p)?;
         let qkv_gs = qkv_p.qkv_global_scales();
@@ -445,7 +438,7 @@ fn load_qsa_branch(
             cfg.qsa_indexer_heads as usize,
         );
         if p.is_upload() {
-            let ip = p.load_lin("self_attn.indexer.index_qk_proj")?;
+            let ip = load_linear(loader, &idx_p, fallback, p.fp8_block())?;
             (dl.idx_qk_w, dl.idx_qk_s) = if idx_concat {
                 (
                     dl.qkv_w.offset_bytes(idx_off.0),
@@ -474,7 +467,7 @@ fn load_qsa_branch(
         true,
         hd,
     )?;
-    dl.o_proj = p.linear_w4("self_attn.o_proj", h, q_dim)?;
+    dl.o_proj = p.linear_probed("self_attn.o_proj", fallback, h, q_dim)?;
     dl.qsa_k_idx_cache = u.kidx[l];
     Ok(())
 }

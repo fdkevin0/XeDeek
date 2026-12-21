@@ -235,6 +235,9 @@ pub struct UseArgs {
     /// Disable speculative decoding even if `draft_model` or embedded MTP is present.
     #[arg(long, conflicts_with = "spec")]
     pub no_spec: bool,
+    /// Override the checkpoint policy (`native`, `w4`, `q8`).
+    #[arg(long)]
+    pub weight_precision: Option<xedeek_core::model_registry::WeightPrecision>,
     /// Optional context length override.
     #[arg(long)]
     pub max_ctx: Option<usize>,
@@ -247,7 +250,7 @@ pub struct UseArgs {
     /// Immediately cancel in-flight requests instead of waiting for graceful drain.
     #[arg(long)]
     pub force: bool,
-    /// Persist overrides (`--spec`/`--no-spec`, `--max-ctx`, `--max-batch-size`, `--keep-alive`)
+    /// Persist overrides (`--weight-precision`, `--spec`/`--no-spec`, `--max-ctx`, `--max-batch-size`, `--keep-alive`)
     /// into `models.json` (and `daemon.json` for `--keep-alive`).
     #[arg(long)]
     pub save: bool,
@@ -309,6 +312,9 @@ pub struct BenchArgs {
     pub subcommand: Option<BenchSubcommand>,
     /// Registered model ID from `models.json` or direct path to a HuggingFace Safetensors directory.
     pub model: Option<String>,
+    /// Model weight policy (`native`, `w4`, `q8`).
+    #[arg(long)]
+    pub weight_precision: Option<xedeek_core::model_registry::WeightPrecision>,
     /// Comma-separated prefill prompt lengths (default: `512,4096`).
     #[arg(long = "pp", visible_alias = "prefill", value_delimiter = ',')]
     pub prefill: Vec<usize>,
@@ -371,6 +377,21 @@ pub(crate) const fn resolve_bench_format(
 }
 
 impl BenchArgs {
+    pub(crate) fn apply_model_overrides(&self, spec: &mut xedeek_core::ModelSpec) {
+        spec.max_ctx = self.max_ctx.or(spec.max_ctx).or_else(|| {
+            let max_pp = self.effective_prefill().into_iter().max().unwrap_or(4096);
+            let max_depth = self.effective_depth().iter().copied().max().unwrap_or(0);
+            let max_tg = self.effective_gen().into_iter().max().unwrap_or(128);
+            Some((max_pp + 256).max(max_depth + max_tg + 64).max(4096))
+        });
+        spec.weight_precision = self.weight_precision.or(spec.weight_precision);
+        if let Some(q) = self.ple_quant {
+            spec.ple_quant = Some(q.as_str().to_owned());
+        }
+        spec.max_batch_size = self.max_batch_size.map(usize::from).or(spec.max_batch_size);
+        spec.vram_cap_gb = self.vram_cap_gb.or(spec.vram_cap_gb);
+    }
+
     /// Effective prefill lengths to sweep (defaults to `[512, 4096]`).
     #[must_use]
     pub fn effective_prefill(&self) -> Vec<usize> {

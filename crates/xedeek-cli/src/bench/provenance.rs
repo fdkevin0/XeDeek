@@ -47,6 +47,8 @@ pub struct BenchProvenance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_quant: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_precision: Option<xedeek_core::model_registry::WeightPrecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_model: Option<String>,
     pub spec_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -187,14 +189,16 @@ pub fn collect_bench_provenance(
         model_layers,
         max_ctx,
         kv_quant: spec.kv_quant.clone(),
+        weight_precision: spec.weight_precision,
         draft_model: spec
             .draft_model
             .as_deref()
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| p.display().to_string()),
-        spec_enabled: spec
-            .spec_enabled
-            .unwrap_or_else(|| has_available_draft(&spec.model, spec.draft_model.as_deref())),
+        spec_enabled: spec.speculation_enabled(has_available_draft(
+            &spec.model,
+            spec.draft_model.as_deref(),
+        )),
         spec_k: spec.draft_k,
         cache_mode,
     }
@@ -229,6 +233,11 @@ mod tests {
         fs::write(model_dir.join("mtp.safetensors"), bytes).expect("write valid mtp.safetensors");
 
         let mut spec = ModelSpec::new(&model_dir);
+        assert!(
+            !collect_bench_provenance("inkling-2-mini", &spec, &xdg, 8192, CacheMode::Cold, true)
+                .spec_enabled
+        );
+        spec.weight_precision = Some(xedeek_core::model_registry::WeightPrecision::W4);
         assert!(
             collect_bench_provenance("inkling-2-mini", &spec, &xdg, 8192, CacheMode::Cold, true)
                 .spec_enabled

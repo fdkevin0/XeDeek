@@ -4,7 +4,6 @@
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
 use crate::causal_target::{PrefixRestore, MAX_VERIFY_M};
-use crate::linear_dispatch::WeightQuant;
 use crate::models::causal::{
     commit_paged_verify, dispatch_paged_gqa_128_block, run_paged_batch_decode,
     run_paged_chunk_slot, run_paged_verify_batch, run_prefill_chunks, Gqa128Layer, Gqa128Scratch,
@@ -48,21 +47,12 @@ impl PagedForwardTarget for DenseLoaded {
 
 impl DenseLoaded {
     pub(crate) fn runtime_info(&self) -> ModelRuntimeInfo {
-        let has_nvfp4 = self.layers.iter().any(|lw| {
-            lw.qkv.quant == WeightQuant::Nvfp4G16
-                || lw.o_proj.quant == WeightQuant::Nvfp4G16
-                || lw.mlp.is_nvfp4()
-        });
         ModelRuntimeInfo {
             model_name: self.model_name.clone(),
             max_ctx: self.max_ctx as i32,
             hot_cap: 0,
             num_experts: 0,
-            moe_quant: if has_nvfp4 {
-                "dense_nvfp4".into()
-            } else {
-                "dense_w4a16".into()
-            },
+            moe_quant: self.weight_label.into(),
             vram_used_bytes: self.vram_used_bytes + self.aux.vram_bytes(),
             vram_cap_bytes: 0,
             dflash2_enabled: false,

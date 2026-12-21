@@ -492,3 +492,69 @@ fn live_a770_q8_g128_gate_up_silu_parity() {
     }
     g.finish();
 }
+
+#[test]
+#[ignore = "requires an A770 and the FP16 dense kernel pack"]
+fn dense_f16_epilogues_live() {
+    use xedeek_l0::{F16Epilogue, F16LinearArgs};
+
+    let mut g = GpuTestCtx::new();
+    let mut x = [f16::ONE; 9 * 128];
+    x[8 * 128..].fill(f16::NEG_ONE);
+    let mut w = [f16::from_f32(1.0 / 128.0); 32 * 128];
+    w[127] = f16::from_f32(1.0 / 128.0 + 1.0 / 4096.0);
+    w[16 * 128..].fill(f16::from_f32(2.0 / 128.0));
+    let residual = g.upload(&[f16::ONE; 9 * 16]);
+    let logits = g.alloc(16 * 4);
+    let gate = g.alloc(9 * 16 * 2);
+    let args = F16LinearArgs {
+        x: g.upload(&x).addr,
+        weight: g.upload(&w).addr,
+        m: 9,
+        n: 16,
+        k: 128,
+        out: residual.addr,
+        epilogue: F16Epilogue::Linear {
+            residual: Some(residual.addr),
+        },
+    };
+    let kernel = W4a16Kernels::new(&g.catalog);
+    let list = g.rt.compute().unwrap();
+    kernel.f16_linear(list, &args, None, &[]).unwrap();
+    kernel
+        .f16_linear(
+            list,
+            &F16LinearArgs {
+                out: gate.addr,
+                epilogue: F16Epilogue::GateUpSilu,
+                ..args
+            },
+            None,
+            &[],
+        )
+        .unwrap();
+    kernel
+        .f16_linear(
+            list,
+            &F16LinearArgs {
+                m: 1,
+                out: logits.addr,
+                epilogue: F16Epilogue::Logits,
+                ..args
+            },
+            None,
+            &[],
+        )
+        .unwrap();
+    g.sync();
+    let sum = g.download_f16(residual, 9 * 16);
+    assert_eq!(sum[0], 2.0);
+    assert_eq!(sum[143], 0.0);
+    let swiglu = g.download_f16(gate, 9 * 16);
+    assert!((swiglu[15] - 1.462_117_2).abs() < 0.001);
+    assert!((swiglu[143] - 0.537_882_86).abs() < 0.001);
+    let head = g.download::<f32>(logits, 16);
+    assert_eq!(head[0], 1.0 + 1.0 / 4096.0);
+    assert_eq!(head[15], 1.0);
+    g.finish();
+}

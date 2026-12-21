@@ -4,7 +4,6 @@
 //! codecs (`FP8_E4M3FN`, `UE8M0`, `NVFP4`, `MXFP8`, AutoRound symmetric repack, 15-point MSE
 //! `W3A16_G64`, gate/up interleave, W4 row gather, and typed Dynamic HC / Layer-1 PLE packers).
 
-use bytemuck::cast_slice;
 use rayon::prelude::*;
 pub use xedeek_core::quant::mxfp4::ue8m0_lut;
 pub use xedeek_core::quant::nvfp4::fp8_e4m3fn_lut;
@@ -41,27 +40,6 @@ pub struct DynamicHcPacked {
     pub up_sc: Vec<u8>,
     /// Optional `[4, 4*H]` block-inject weights converted directly to IEEE-754 FP16 LE bytes.
     pub inject_f16: Option<Vec<u8>>,
-}
-
-/// Typed packed Layer-1 PLE key/value projections (zero magic-byte blobs).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PleProjPacked {
-    /// Weight quantization format (`TensorDType::W4A16G128` or `TensorDType::Q8_0`).
-    pub dtype: TensorDType,
-    /// `key_proj` output rows (`4 * hidden_size`).
-    pub key_rows: usize,
-    /// `val_proj` output rows (`hidden_size`).
-    pub val_rows: usize,
-    /// Shared input width (`hidden_size`).
-    pub in_cols: usize,
-    /// `key_proj` packed qweight LE bytes.
-    pub key_qw: Vec<u8>,
-    /// `key_proj` FP16 group scale LE bytes.
-    pub key_sc: Vec<u8>,
-    /// `val_proj` packed qweight LE bytes.
-    pub val_qw: Vec<u8>,
-    /// `val_proj` FP16 group scale LE bytes.
-    pub val_sc: Vec<u8>,
 }
 
 /// Typed Layer-1 PLE N-gram hash parameters, RMSNorm `(1+w)` vectors, and causal conv1d weights.
@@ -882,53 +860,6 @@ pub fn gather_w4a16_rows(
         }
     }
     Ok((out_qw, out_sc))
-}
-
-/// Packs dynamic Hyper-Connections (`hc = 4`, `W4A16_G128` or `Q8_0`) into a typed [`DynamicHcPacked`].
-pub fn pack_dynamic_hc(
-    down_f32: &[f32],
-    up_f32: &[f32],
-    inject_f32: Option<&[f32]>,
-    hc_lowrank: usize,
-    hc_hidden: usize,
-    use_q8: bool,
-) -> Result<DynamicHcPacked, HfError> {
-    check_len("DHC down", hc_lowrank * hc_hidden, down_f32.len())?;
-    check_len("DHC up", hc_hidden * hc_lowrank, up_f32.len())?;
-    let up_k_pad = align_up_u64(hc_lowrank as u64, W4A16G128Spec::GROUP_SIZE as u64) as usize;
-    let mut up_padded = vec![0.0f32; hc_hidden * up_k_pad];
-    for r in 0..hc_hidden {
-        up_padded[r * up_k_pad..r * up_k_pad + hc_lowrank]
-            .copy_from_slice(&up_f32[r * hc_lowrank..(r + 1) * hc_lowrank]);
-    }
-    let (dtype, (dq, dsc), (uq, usc)) = if use_q8 {
-        (
-            TensorDType::Q8_0,
-            quantize_pack_q8_g128(down_f32, hc_lowrank, hc_hidden)?,
-            quantize_pack_q8_g128(&up_padded, hc_hidden, up_k_pad)?,
-        )
-    } else {
-        (
-            TensorDType::W4A16G128,
-            quantize_pack_w4a16_g128(down_f32, hc_lowrank, hc_hidden)?,
-            quantize_pack_w4a16_g128(&up_padded, hc_hidden, up_k_pad)?,
-        )
-    };
-    let inject_f16 = inject_f32.map(|inj| {
-        inj.iter()
-            .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
-            .collect()
-    });
-    Ok(DynamicHcPacked {
-        dtype,
-        lowrank: hc_lowrank,
-        up_k_pad,
-        down_qw: cast_slice::<u32, u8>(&dq).to_vec(),
-        down_sc: cast_slice::<u16, u8>(&dsc).to_vec(),
-        up_qw: cast_slice::<u32, u8>(&uq).to_vec(),
-        up_sc: cast_slice::<u16, u8>(&usc).to_vec(),
-        inject_f16,
-    })
 }
 
 /// Packs Layer-1 PLE hash metadata + 3 `RMSNorm(1+w)` vectors + dilated conv1d weights into [`PleMetaPacked`].

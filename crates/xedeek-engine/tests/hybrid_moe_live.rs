@@ -5,6 +5,7 @@ mod common;
 use std::time::Instant;
 
 use common::{assert_zero_gtt_spill, require_hf_pair, run_generate_greedy, tok_s};
+use xedeek_core::model_registry::WeightPrecision;
 use xedeek_engine::hybrid_moe::{HybridMoeOptions, HybridMoeRunner};
 use xedeek_engine::policy::AdaptiveKMode;
 use xedeek_engine::spec_decode::SpecDecodeConfig;
@@ -34,6 +35,7 @@ fn hybrid_moe_qwen3_30b_a3b_hot128_and_hot96_dflash2_parity_live() {
 
     // 1. Pure 100% GPU-hot (`hot_cap = 128`) + DFlash2.
     let opts_128 = HybridMoeOptions {
+        weight_precision: WeightPrecision::W4,
         max_ctx: 1024,
         max_chunk_m: 128,
         hot_experts_per_layer: Some(128),
@@ -74,6 +76,7 @@ fn hybrid_moe_qwen3_30b_a3b_hot128_and_hot96_dflash2_parity_live() {
     let cache_dir =
         std::env::temp_dir().join(format!("xedeek_hybrid_moe_live_{}", std::process::id()));
     let opts_96 = HybridMoeOptions {
+        weight_precision: WeightPrecision::W4,
         max_ctx: 2048,
         max_chunk_m: 128,
         hot_experts_per_layer: Some(96),

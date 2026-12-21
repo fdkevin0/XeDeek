@@ -23,7 +23,7 @@
           ]
         },
         "spec_enabled": {
-          "description": "Optional default speculative decoding toggle (`None` = enabled when `draft_model` or embedded MTP is present).",
+          "description": "Optional default speculative decoding toggle (automatic activation requires a compatible explicit quantization profile).",
           "type": [
             "boolean",
             "null"
@@ -186,6 +186,17 @@
           ],
           "format": "uint32",
           "minimum": 0
+        },
+        "weight_precision": {
+          "description": "Weight conversion policy. Defaults to native. Quantized targets require explicit selection.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WeightPrecision"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -230,6 +241,26 @@
           "description": "Mistral 5 Instruct over Tekken v15.",
           "type": "string",
           "const": "mistral5"
+        }
+      ]
+    },
+    "WeightPrecision": {
+      "description": "Model weight policy. Supported targets depend on the engine family. KV precision is configured separately.",
+      "oneOf": [
+        {
+          "description": "Retain packed formats and run floating projections in floating point. No implicit integer quantization.",
+          "type": "string",
+          "const": "native"
+        },
+        {
+          "description": "W4 projections with a Q8 output head.",
+          "type": "string",
+          "const": "w4"
+        },
+        {
+          "description": "Q8 attention, MLP and output head.",
+          "type": "string",
+          "const": "q8"
         }
       ]
     }

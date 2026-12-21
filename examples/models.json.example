@@ -22,6 +22,12 @@
     "max_ctx": 16384,
     "max_batch_size": 2
   },
+  "qwen3-0.6b": {
+    "model": "qwen3-0.6b",
+    "weight_precision": "native",
+    "kv_quant": "q8",
+    "max_ctx": 18432
+  },
   "qwen3-8b": {
     "model": "qwen3-8b-int4-autoround",
     "draft_model": "qwen3-8b-dflash-b16",
@@ -31,6 +37,7 @@
   },
   "inkling-2-mini": {
     "model": "inkling-2-mini",
+    "weight_precision": "w4",
     "max_ctx": 16384
   }
 }

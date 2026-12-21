@@ -79,6 +79,7 @@ impl HybridMoeRunner {
         draft_dir: impl AsRef<Path>,
         spec_cfg: SpecDecodeConfig,
     ) -> Result<Self, EngineError> {
+        xedeek_hf::precision::require_w4_draft(opts.weight_precision)?;
         let mut target = HybridMoeTarget::load(hf_dir.as_ref(), opts)?;
         let dflash2 = load_dflash2_for_target(
             &mut target.state.runtime,
@@ -280,10 +281,16 @@ mod tests {
             ..Default::default()
         };
         let device_vram = 16 * 1024 * 1024 * 1024u64;
+        let proj = |lm, qkv, o| types::projection_bytes(&cfg, lm, [(qkv, o); 48]).unwrap();
+        let projections = proj(
+            TensorDType::Q8_0,
+            TensorDType::W4A16G128,
+            TensorDType::W4A16G128,
+        );
         let full = types::resolve_vram_budget(
             &cfg,
             &opts_full,
-            TensorDType::Q8_0,
+            projections,
             expert_bytes,
             2048,
             device_vram,
@@ -292,6 +299,13 @@ mod tests {
         assert_eq!(full.hot_cap, 128);
         assert_eq!(full.shared_kv_pages, 32);
 
+        let mixed = proj(TensorDType::F16, TensorDType::F16, TensorDType::W4A16G128);
+        assert_eq!(mixed, 1_836_580_864);
+        let native =
+            types::resolve_vram_budget(&cfg, &opts_full, mixed, expert_bytes, 2048, device_vram)
+                .unwrap();
+        assert!(native.hot_cap < full.hot_cap);
+
         let opts_draft = HybridMoeOptions {
             vram_extra_reserve_bytes: 350 * 1024 * 1024,
             ..opts_full
@@ -299,7 +313,7 @@ mod tests {
         let draft = types::resolve_vram_budget(
             &cfg,
             &opts_draft,
-            TensorDType::Q8_0,
+            projections,
             expert_bytes,
             2048,
             device_vram,
@@ -342,10 +356,16 @@ mod tests {
             max_batch_size: 4,
             ..opts_b1.clone()
         };
+        let projections = types::projection_bytes(
+            &cfg,
+            TensorDType::W4A16G128,
+            [(TensorDType::W4A16G128, TensorDType::W4A16G128); 48],
+        )
+        .unwrap();
         let b1 = types::resolve_vram_budget(
             &cfg,
             &opts_b1,
-            TensorDType::W4A16G128,
+            projections,
             expert_bytes,
             8192,
             device_vram,
@@ -354,7 +374,7 @@ mod tests {
         let b4 = types::resolve_vram_budget(
             &cfg,
             &opts_b4,
-            TensorDType::W4A16G128,
+            projections,
             expert_bytes,
             8192,
             device_vram,
