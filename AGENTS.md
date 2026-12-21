@@ -1,13 +1,17 @@
-# XeDeek Agent Guide
+# XeDeek
 
-Pure Safe Rust (`6/8` `#![forbid(unsafe_code)]`) + zero-SYCL Level Zero ESIMD LLM engine.
+XeDeek runs LLM inference on Intel GPUs using Rust and Level Zero ESIMD kernels without a SYCL runtime.
 
-- Docs: `docs/{ARCHITECTURE,WORKFLOWS,BENCHMARKS}.md`, `CONTRIBUTING.md`
-- Verify freely: `just check`, `./scripts/check.sh --strict all`, `just bench-check`
+## Project boundaries
 
-## Invariants
+- See [Architecture](docs/ARCHITECTURE.md) for crate ownership and kernel invariants. Keep `#![forbid(unsafe_code)]` in `xedeek-{core,runtime,hf,server,engine,cli}`. Confine Rust `unsafe` to `xedeek-l0` and `xedeek-cpu-moe` and explain each use with `// SAFETY:`.
+- Never add entries to `.deslop-allow` or commit secrets, `.env`, `xedeek.json`, `.zebin_pack`, personal paths or hostnames.
+- Ask before destructive Git operations, pushing or modifying `xedeek.service`.
 
-- Keep `xedeek-{core,runtime,hf,server,engine,cli}` `#![forbid(unsafe_code)]`; confine `unsafe` to `xedeek-l0` & `xedeek-cpu-moe` with `// SAFETY:`.
-- Never add `.deslop-allow` entries or commit `.env`, `xedeek.json`, `.zebin_pack`, or personal paths/hostnames.
-- Never hand-edit generated tables in `docs/BENCHMARKS.md`; update `benchmarks/` and run `just bench-render`.
-- Ask before destructive git, pushing, or modifying `xedeek.service`.
+## Verification
+
+Run relevant local checks without approval. Fix failures caused by your changes and rerun affected checks. If a check is blocked, complete the others and report what remains unverified and why.
+
+- **Offline** — Use `just check` for every PR. Use `./scripts/check.sh --strict all` to fail on missing optional tools.
+- **Kernels, engine or serving** — Run the relevant `#[ignore]` GPU tests and `xedeek qualify`. See [CLI workflows](docs/WORKFLOWS.md#bench--qualify) for commands and include results in the PR per [Contributing](CONTRIBUTING.md).
+- **Benchmarks** — Edit `benchmarks/` and run `just bench-render` to regenerate the [benchmark tables](docs/BENCHMARKS.md). Never edit generated tables by hand. Verify with `just bench-check`.
