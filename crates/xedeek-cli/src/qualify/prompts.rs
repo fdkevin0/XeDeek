@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use rand::Rng as _;
@@ -75,6 +76,8 @@ pub struct PromptSpec {
 /// Configuration for synthetic long-context needle-in-a-haystack generation.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct NeedleConfig {
+    /// Fix the document header across precision comparisons with independent caches.
+    pub run_id: Option<u64>,
     /// Base deterministic seed combined with `target_ctx`.
     #[serde(default = "default_needle_seed")]
     pub seed: u64,
@@ -118,6 +121,7 @@ const fn default_approx_tokens_per_sentence() -> usize {
 impl Default for NeedleConfig {
     fn default() -> Self {
         Self {
+            run_id: None,
             seed: default_needle_seed(),
             depths: default_needle_depths(),
             passkey_prefix: default_passkey_prefix(),
@@ -170,6 +174,19 @@ impl PromptPanel {
             .iter()
             .find(|item| item.id == id)
             .ok_or_else(|| anyhow::anyhow!("prompt id '{id}' not found in panel"))
+    }
+
+    pub(super) fn needle_run_tag(&self) -> String {
+        let fallback = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        };
+        self.needle_config
+            .run_id
+            .map_or_else(fallback, u128::from)
+            .to_string()
     }
 
     /// Synthesizes a deterministic needle-in-a-haystack document using this panel's needle config.

@@ -265,7 +265,8 @@ fn cli_parses_qualify_flags_and_aliases() {
 #[tokio::test]
 async fn all_five_gates_pass_json_and_concurrent_modes() {
     let server = start_server(ServerBehavior::HealthyJson).await;
-    let panel = PromptPanel::embedded().unwrap();
+    let mut panel = PromptPanel::embedded().unwrap();
+    panel.needle_config.run_id = Some(42);
     let client = make_client(&server.base_url(), None);
 
     let report = run_qualify(
@@ -293,9 +294,9 @@ async fn all_five_gates_pass_json_and_concurrent_modes() {
             "gates": {
                 "load": {"passed": true},
                 "chat": {"passed": true},
-                "reasoning": {"passed": true},
+                "reasoning": {"passed": true, "finish_reason": "stop", "completion_tokens": 20},
                 "tools": {"passed": true},
-                "needle": {"passed": true}
+                "needle": {"passed": true, "run_id": "42"}
             }
         }),
     );
@@ -346,6 +347,29 @@ async fn chat_gate_fails_on_degenerate_repetition() {
     assert!(r.gates.tools.passed && r.gates.needle.passed);
     assert_eq!(r.flags, vec!["FAIL_CHAT"]);
     assert_eq!(r.gates.chat.detail_bool("looping"), Some(true));
+}
+
+#[tokio::test]
+async fn chat_gate_rejects_only_reasoning_delimiters() {
+    let server = LoopbackHttpServer::start(|_| async {
+        Ok(reply_chat(
+            false,
+            "</think>\n\n</think>\n\n</think>",
+            None,
+            54,
+            7,
+            None,
+        ))
+    })
+    .await;
+    let gate = xedeek_cli::qualify::gate_chat(
+        &make_client(&server.base_url(), None),
+        "qwen4-test",
+        ResponseMode::Json,
+        &PromptPanel::embedded().unwrap(),
+    )
+    .await;
+    assert!(!gate.passed && gate.detail_bool("has_answer") == Some(false));
 }
 
 #[tokio::test]

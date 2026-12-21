@@ -1,8 +1,6 @@
 //! Functional correctness gates (`load`, `chat`, `reasoning`, `tools`, `needle`) for
 //! `xedeek qualify`.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
@@ -202,7 +200,7 @@ fn gate_result(res: anyhow::Result<GateResult>) -> GateResult {
     res.unwrap_or_else(|err| GateResult::err(format!("{err:#}"), Map::new()))
 }
 
-/// Runs Gate 2 (`chat`): short completion with `finish_reason == "stop"`, zero `U+FFFD`, non-looping.
+/// Runs Gate 2 (`chat`) on a completed, non-empty answer without corruption or loops.
 pub async fn gate_chat(
     client: &HttpDaemonClient,
     model: &str,
@@ -222,17 +220,23 @@ pub async fn gate_chat(
             let resp = client.chat_completion(model, mode, &req).await?;
             let (fffd, looping) = text_quality(&resp.content);
             let trimmed = resp.content.trim();
+            // Short runs of bare reasoning delimiters evade the n-gram loop detector.
+            let has_answer = trimmed.rsplit("</think>").next().is_some_and(|tail| {
+                !tail.trim().is_empty() && !tail.trim_start().starts_with("<think>")
+            });
             let passed = resp.finish_reason.as_deref() == Some("stop")
-                && !trimmed.is_empty()
+                && has_answer
                 && fffd == 0
                 && !looping;
             Ok(GateResult::with_details(
                 passed,
                 [
+                    ("has_answer", json!(has_answer)),
                     ("finish_reason", json!(resp.finish_reason)),
                     ("fffd_count", json!(fffd)),
                     ("looping", json!(looping)),
                     ("completion_tokens", json!(resp.completion_tokens)),
+                    ("wall_s", json!(round_3(resp.wall_s))),
                     ("preview", json!(truncate_chars(trimmed, 160))),
                 ],
             ))
@@ -277,6 +281,13 @@ pub async fn gate_reasoning(
             GateResult::with_details(
                 parsed.has_separation && exact && fffd == 0 && !looping,
                 [
+                    ("finish_reason", json!(resp.finish_reason)),
+                    ("completion_tokens", json!(resp.completion_tokens)),
+                    ("wall_s", json!(round_3(resp.wall_s))),
+                    (
+                        "decode_tok_s",
+                        json!(resp.timings.as_ref().and_then(|t| t.get("decode_tok_s"))),
+                    ),
                     ("has_think_separation", json!(parsed.has_separation)),
                     ("expected_answer", json!(expected)),
                     ("exact_match", json!(exact)),
@@ -398,10 +409,7 @@ pub async fn gate_needle(
             Map::from_iter([("target_ctx".into(), json!(needle_ctx))]),
         )
     };
-    let run_tag = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos())
-        .to_string();
+    let run_tag = panel.needle_run_tag();
     let (doc, needles) = match panel.build_needle_haystack(needle_ctx, &run_tag) {
         Ok(res) => res,
         Err(err) => return ctx_err(format!("{err:#}")),
@@ -476,6 +484,10 @@ pub async fn gate_needle(
         passed,
         [
             ("target_ctx", json!(needle_ctx)),
+            ("run_id", json!(run_tag)),
+            ("turn2_passkey", json!(shallow.passkey)),
+            ("turn1_completion_tokens", json!(turn1.completion_tokens)),
+            ("turn2_completion_tokens", json!(turn2.completion_tokens)),
             ("prompt_tokens_turn1", json!(turn1.prompt_tokens)),
             ("prompt_tokens_turn2", json!(turn2.prompt_tokens)),
             ("target_depth", json!(target.depth)),
