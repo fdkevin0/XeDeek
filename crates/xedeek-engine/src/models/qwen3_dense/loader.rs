@@ -364,7 +364,7 @@ impl DenseLoaded {
         );
 
         let fp = format!(
-            "qwen3-dense|fp={hf_fingerprint}|kv={:?}|ctx={max_ctx}|l={}|h={}",
+            "qwen3-dense|fp={hf_fingerprint}|paged-kv-v2={:?}|ctx={max_ctx}|l={}|h={}",
             opts.kv_quant, cfg.num_hidden_layers, cfg.hidden_size
         );
         let (nvme_cache, nvme_stage) = NvmeStateCache::open_staged(

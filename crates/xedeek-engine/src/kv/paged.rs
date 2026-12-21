@@ -681,18 +681,15 @@ pub fn fused_qknorm_rope_kvwrite<S: ComputeSink + ?Sized>(
         n_heads * DENSE_HEAD_DIM,
         n_kv_heads * DENSE_HEAD_DIM,
     );
-    // `Q8_0` (`!is_q4`) ODR-captures `k_scales`/`v_scales` before `k_pages`/`v_pages`,
-    // whereas `Q4_0` passes `(k_pages, k_scales, v_pages, v_scales)` to `quantize_store_kv_q4_head128`.
-    let (k0, k1, v0, v1) = if is_q4 {
-        (k_pages, k_scales, v_pages, v_scales)
-    } else {
-        (k_scales, k_pages, v_scales, v_pages)
-    };
+    // The ESIMD lambda captures pointers in first-use order. Q8 binds the scale
+    // before calling quantize_store_paged_kv_head128, even before the page table.
     let args = xedeek_l0::launch_args![
         i32: total_heads, opt: pos_start_dev, i32: pos_start_imm, ptr: qkv, i32: q_dim + 2 * kv_dim,
         i32: n_heads, if has_qk_norm => { opt: q_norm }, ptr: rope_cos, ptr: rope_sin,
         if has_qk_norm => { f32: eps }, ptr: q_out, i32: q_dim, i32: n_kv_heads,
-        if has_qk_norm => { opt: k_norm }, ptr: page_table, ptr: k0, ptr: k1, i32: kv_dim, ptr: v0, ptr: v1,
+        if has_qk_norm => { opt: k_norm },
+        if is_q4 => { ptr: page_table, ptr: k_pages, ptr: k_scales, i32: kv_dim, ptr: v_pages, ptr: v_scales },
+        if !is_q4 => { ptr: k_scales, ptr: page_table, ptr: k_pages, i32: kv_dim, ptr: v_scales, ptr: v_pages },
     ];
     sink.exec_2d(
         kernel,
@@ -705,6 +702,66 @@ pub fn fused_qknorm_rope_kvwrite<S: ComputeSink + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an Intel GPU and the XeDeek kernel pack"]
+    fn q8_kv_page_table_and_key_scale_live() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::causal_target::upload_buf;
+        use crate::models::loader::upload_rope_tables_buf;
+        use half::f16;
+
+        let ctx = L0Context::new()?;
+        let catalog = KernelCatalog::load_from_dir(&ctx, xedeek_l0::resolve_kernels_path())?;
+        let mut rt = xedeek_l0::L0Runtime::new(ctx.clone());
+        let list = rt.compute()?;
+        let mut kv = PagedKvDevice::new(
+            &ctx,
+            PagedKvConfig {
+                num_kv_layers: 1,
+                num_kv_heads: 1,
+                head_dim: 128,
+                max_ctx: KV_PAGE_TOKENS,
+                kv_quant: KvQuantMode::Q8_0,
+            },
+        )?;
+        kv.ensure_tokens(list, 1)?;
+        let layer = kv.layer(0)?;
+        // At position zero RoPE is identity. Unit inputs and norm weight 127 give K scale 1.
+        let qkv = upload_buf(&ctx, list, bytemuck::cast_slice(&[f16::ONE; 3 * 128]))?;
+        let norm = upload_buf(&ctx, list, bytemuck::cast_slice(&[127.0f32; 128]))?;
+        let (cos, sin) = upload_rope_tables_buf(&ctx, list, 1, 128, 1e6)?;
+        let out = DeviceBuffer::alloc_aligned(&ctx, 256)?;
+        fused_qknorm_rope_kvwrite(
+            &catalog,
+            list,
+            qkv.device_addr(),
+            Some(norm.device_addr()),
+            Some(norm.device_addr()),
+            cos.device_addr(),
+            sin.device_addr(),
+            out.device_addr(),
+            layer.k_pages_addr(),
+            layer.k_scales_addr(),
+            layer.v_pages_addr(),
+            layer.v_scales_addr(),
+            kv.page_table_addr(),
+            1,
+            0,
+            None,
+            1,
+            1,
+            1e-6,
+            false,
+        )?;
+        let mut stage = PinnedHostBuffer::alloc_aligned(&ctx, kv.bytes_per_page())?;
+        let page = kv.capture_slot_pages_d2h(0, list, &mut stage, 1)?;
+        assert_eq!(&page[kv.pd..kv.pd + 2], &f16::ONE.to_le_bytes());
+        assert_eq!(&page[..128], &[127; 128]);
+        list.copy_d2h(&mut stage, &kv.page_tables[0].0, 4, None, &[])?;
+        list.synchronize()?;
+        assert_eq!(&stage.as_bytes()[..4], &0i32.to_le_bytes());
+        Ok(())
+    }
 
     #[test]
     fn paged_kv_config_validates_hd128_q8_q4_and_hd256_q8() {

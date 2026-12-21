@@ -306,7 +306,7 @@ pub(crate) fn load_state(
         shared_kv_pages,
     )?;
     let fp = format!(
-        "hybrid-moe|fp={}|kv={:?}|ctx={max_ctx}|l={}|h={}",
+        "hybrid-moe|fp={}|paged-kv-v2={:?}|ctx={max_ctx}|l={}|h={}",
         manifest.fingerprint, opts.kv_quant, cfg.num_hidden_layers, cfg.hidden_size
     );
     let (nvme_cache, nvme_stage) = NvmeStateCache::open_staged(
