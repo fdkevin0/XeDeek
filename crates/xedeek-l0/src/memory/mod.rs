@@ -1,10 +1,15 @@
 //! Safe RAII USM device buffers, 2-pass `DeviceArena`, and `PinnedHostPool`.
 
+pub mod typed_buf;
+
 use std::ffi::c_void;
 use std::fmt;
 use std::ptr;
 use std::sync::Mutex;
 
+use self::typed_buf::{
+    full_region_elem_count, sub_region_addr, ArenaId, DevBufMut, DevBufRef, TypedArenaSlice,
+};
 use crate::context::L0Context;
 use crate::error::{ze_check, L0Error, L0Result};
 use crate::ffi::{
@@ -26,6 +31,7 @@ pub struct DeviceBuffer {
     ctx: L0Context,
     ptr: *mut c_void,
     len: usize,
+    arena_id: ArenaId,
     resident: Mutex<bool>,
 }
 
@@ -39,6 +45,7 @@ impl fmt::Debug for DeviceBuffer {
         f.debug_struct("DeviceBuffer")
             .field("ptr", &self.ptr)
             .field("len", &self.len)
+            .field("arena_id", &self.arena_id)
             .field("resident", &self.resident)
             .finish_non_exhaustive()
     }
@@ -71,6 +78,7 @@ impl DeviceBuffer {
             ctx: ctx.clone(),
             ptr: raw,
             len,
+            arena_id: ArenaId::next(),
             resident: Mutex::new(false),
         })
     }
@@ -144,10 +152,50 @@ impl DeviceBuffer {
         self.len == 0
     }
 
+    /// Unique ownership identifier assigned to this device allocation.
+    #[inline]
+    pub const fn arena_id(&self) -> ArenaId {
+        self.arena_id
+    }
+
     /// Raw GPU virtual address as `u64` (useful for kernel pointer arguments).
     #[inline]
     pub fn device_addr(&self) -> u64 {
         self.ptr as u64
+    }
+
+    /// Borrow the entire device buffer as a bounds-checked read-only [`DevBufRef`].
+    pub fn as_typed_ref<T>(&self) -> L0Result<DevBufRef<'_, T>> {
+        let addr = self.device_addr();
+        let len_elems = full_region_elem_count::<T>(addr, self.len)?;
+        DevBufRef::new_checked(addr, len_elems, self.arena_id)
+    }
+
+    /// Mutably borrow the entire device buffer as an exclusive [`DevBufMut`].
+    pub fn as_typed_mut<T>(&mut self) -> L0Result<DevBufMut<'_, T>> {
+        let addr = self.device_addr();
+        let len_elems = full_region_elem_count::<T>(addr, self.len)?;
+        DevBufMut::new_checked(addr, len_elems, self.arena_id)
+    }
+
+    /// Borrow a byte-offset sub-region of this device buffer as a read-only [`DevBufRef`].
+    pub fn typed_subslice_ref<T>(
+        &self,
+        byte_offset: usize,
+        len_elems: usize,
+    ) -> L0Result<DevBufRef<'_, T>> {
+        let addr = sub_region_addr::<T>(self.device_addr(), self.len, byte_offset, len_elems)?;
+        DevBufRef::new_checked(addr, len_elems, self.arena_id)
+    }
+
+    /// Mutably borrow a byte-offset sub-region of this device buffer as an exclusive [`DevBufMut`].
+    pub fn typed_subslice_mut<T>(
+        &mut self,
+        byte_offset: usize,
+        len_elems: usize,
+    ) -> L0Result<DevBufMut<'_, T>> {
+        let addr = sub_region_addr::<T>(self.device_addr(), self.len, byte_offset, len_elems)?;
+        DevBufMut::new_checked(addr, len_elems, self.arena_id)
     }
 
     #[inline]
@@ -320,14 +368,21 @@ pub struct ArenaAlloc {
 
 /// 2-Pass Slabbed Device VRAM Arena (`<= 2 GiB` 256B-aligned resident slabs).
 ///
-/// Pass 1 ([`DeviceArena::reserve`] / [`DeviceArena::reserve_aligned`]) packs arbitrary
-/// tensor reservations into `<= max_slab_bytes` slabs offline with zero driver calls.
+/// Pass 1 ([`DeviceArena::reserve`] / [`DeviceArena::reserve_aligned`] /
+/// [`DeviceArena::reserve_typed`]) packs arbitrary tensor reservations into `<= max_slab_bytes`
+/// slabs offline with zero driver calls.
 /// Pass 2 ([`DeviceArena::materialize`]) allocates each slab via `zeMemAllocDevice` and
 /// pins it via `zeContextMakeMemoryResident`.
+///
+/// Each arena owns a monotonic [`ArenaId`] that rotates on [`DeviceArena::reset`], so
+/// [`TypedArenaSlice`] handles from another arena or from before a reset are deterministically
+/// rejected by [`DeviceArena::resolve_ref`] and [`DeviceArena::resolve_mut`].
 pub struct DeviceArena {
+    arena_id: ArenaId,
     max_slab_bytes: usize,
     slab_sizes: Vec<usize>,
     slabs: Vec<DeviceBuffer>,
+    synthetic_slab_bases: Vec<u64>,
 }
 
 impl Default for DeviceArena {
@@ -339,20 +394,24 @@ impl Default for DeviceArena {
 impl fmt::Debug for DeviceArena {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DeviceArena")
+            .field("arena_id", &self.arena_id)
             .field("max_slab_bytes", &self.max_slab_bytes)
             .field("slab_count", &self.slab_sizes.len())
             .field("materialized_slabs", &self.slabs.len())
+            .field("synthetic_slabs", &self.synthetic_slab_bases.len())
             .field("total_reserved_bytes", &self.total_reserved_bytes())
             .finish_non_exhaustive()
     }
 }
 
 impl DeviceArena {
-    const fn from_cap(max_slab_bytes: usize) -> Self {
+    fn from_cap(max_slab_bytes: usize) -> Self {
         Self {
+            arena_id: ArenaId::next(),
             max_slab_bytes,
             slab_sizes: Vec::new(),
             slabs: Vec::new(),
+            synthetic_slab_bases: Vec::new(),
         }
     }
 
@@ -382,6 +441,18 @@ impl DeviceArena {
         Ok(Self::from_cap(max_slab_bytes))
     }
 
+    /// Current monotonic ownership/generation identifier of this arena (rotates on [`Self::reset`]).
+    #[inline]
+    pub const fn arena_id(&self) -> ArenaId {
+        self.arena_id
+    }
+
+    /// Returns `true` if Pass-2 slabs have been materialized (live GPU or offline synthetic).
+    #[inline]
+    pub fn is_materialized(&self) -> bool {
+        !self.slabs.is_empty() || !self.synthetic_slab_bases.is_empty()
+    }
+
     /// Pass 1: reserve `bytes` with [`DEFAULT_ARENA_ALIGNMENT`] (256B) alignment.
     pub fn reserve(&mut self, bytes: usize) -> L0Result<ArenaAlloc> {
         self.reserve_aligned(bytes, DEFAULT_ARENA_ALIGNMENT)
@@ -389,7 +460,7 @@ impl DeviceArena {
 
     /// Pass 1: reserve `bytes` with `max(align, 256)` alignment (must be power of two).
     pub fn reserve_aligned(&mut self, bytes: usize, align: usize) -> L0Result<ArenaAlloc> {
-        if !self.slabs.is_empty() {
+        if self.is_materialized() {
             return Err(L0Error::InvalidArgument(
                 "cannot reserve into an already materialized DeviceArena".into(),
             ));
@@ -422,9 +493,48 @@ impl DeviceArena {
         })
     }
 
+    /// Pass 1: reserve `len_elems` elements of `T` with `max(align_of::<T>(), 256)` alignment,
+    /// returning a [`TypedArenaSlice<T>`] bound to this arena's current [`ArenaId`].
+    pub fn reserve_typed<T>(&mut self, len_elems: usize) -> L0Result<TypedArenaSlice<T>> {
+        self.reserve_typed_aligned(len_elems, DEFAULT_ARENA_ALIGNMENT)
+    }
+
+    /// Pass 1: reserve `len_elems` elements of `T` with explicit power-of-two `align`
+    /// (`max(align, align_of::<T>(), 256)`), returning a [`TypedArenaSlice<T>`].
+    pub fn reserve_typed_aligned<T>(
+        &mut self,
+        len_elems: usize,
+        align: usize,
+    ) -> L0Result<TypedArenaSlice<T>> {
+        let elem_size = std::mem::size_of::<T>();
+        if elem_size == 0 {
+            return Err(L0Error::InvalidArgument(
+                "cannot reserve zero-sized element type in DeviceArena".into(),
+            ));
+        }
+        if len_elems == 0 {
+            return Err(L0Error::InvalidArgument(
+                "typed arena reservation len_elems must be > 0".into(),
+            ));
+        }
+        if align == 0 || !align.is_power_of_two() {
+            return Err(L0Error::InvalidArgument(format!(
+                "alignment {align} must be a non-zero power of two"
+            )));
+        }
+        let bytes = len_elems.checked_mul(elem_size).ok_or_else(|| {
+            L0Error::InvalidArgument(format!(
+                "typed arena reservation byte overflow ({len_elems} * {elem_size})"
+            ))
+        })?;
+        let eff_align = align.max(std::mem::align_of::<T>());
+        let alloc = self.reserve_aligned(bytes, eff_align)?;
+        Ok(TypedArenaSlice::new(alloc, self.arena_id, len_elems))
+    }
+
     /// Pass 2: allocate all reserved slabs on the GPU and make them memory-resident.
     pub fn materialize(&mut self, ctx: &L0Context) -> L0Result<()> {
-        if !self.slabs.is_empty() {
+        if self.is_materialized() {
             return Err(L0Error::InvalidArgument(
                 "DeviceArena is already materialized".into(),
             ));
@@ -436,6 +546,46 @@ impl DeviceArena {
             slabs.push(buf);
         }
         self.slabs = slabs;
+        Ok(())
+    }
+
+    /// Offline Pass 2: assign synthetic 256B-aligned virtual slab bases starting at `base_addr`
+    /// for CPU-only testing of [`Self::device_addr`], [`Self::resolve_ref`], and
+    /// [`Self::resolve_mut`] without `libze_loader.so.1` or an Intel Arc GPU.
+    ///
+    /// Synthetic slabs never produce [`DeviceBuffer`] handles, so [`Self::slab`] / [`Self::slab_mut`]
+    /// continue to reject GPU copy/command-list operations on an offline arena.
+    pub fn materialize_synthetic(&mut self, base_addr: u64) -> L0Result<()> {
+        if self.is_materialized() {
+            return Err(L0Error::InvalidArgument(
+                "DeviceArena is already materialized".into(),
+            ));
+        }
+        if base_addr == 0 {
+            return Err(L0Error::InvalidArgument(
+                "synthetic arena base_addr must be non-zero".into(),
+            ));
+        }
+        let align = DEFAULT_ARENA_ALIGNMENT as u64;
+        if !base_addr.is_multiple_of(align) {
+            return Err(L0Error::InvalidArgument(format!(
+                "synthetic arena base_addr 0x{base_addr:x} must be {DEFAULT_ARENA_ALIGNMENT}-byte aligned"
+            )));
+        }
+        let mut bases = Vec::with_capacity(self.slab_sizes.len());
+        let mut cursor = base_addr;
+        for &sz in &self.slab_sizes {
+            let sz_u64 = u64::try_from(sz)
+                .map_err(|_| L0Error::InvalidArgument("slab size exceeds u64".into()))?;
+            let end = cursor.checked_add(sz_u64).ok_or_else(|| {
+                L0Error::InvalidArgument(format!(
+                    "synthetic arena address overflow at 0x{cursor:x} + {sz}"
+                ))
+            })?;
+            bases.push(cursor);
+            cursor = end;
+        }
+        self.synthetic_slab_bases = bases;
         Ok(())
     }
 
@@ -457,20 +607,71 @@ impl DeviceArena {
 
     /// Resolve a sub-allocation handle to its absolute 64-bit GPU USM virtual address.
     pub fn device_addr(&self, alloc: ArenaAlloc) -> L0Result<u64> {
-        let slab = self.slab(alloc.slab_idx)?;
+        let (base_addr, slab_len) = if let Some(slab) = self.slabs.get(alloc.slab_idx) {
+            (slab.device_addr(), slab.len())
+        } else if let Some(&base) = self.synthetic_slab_bases.get(alloc.slab_idx) {
+            let len = self.slab_sizes.get(alloc.slab_idx).copied().unwrap_or(0);
+            (base, len)
+        } else {
+            let len = self.slabs.len().max(self.synthetic_slab_bases.len());
+            return Err(bounds_err(
+                "slab index",
+                alloc.slab_idx,
+                "materialized",
+                len,
+            ));
+        };
         let end = alloc
             .offset
             .checked_add(alloc.size)
             .ok_or_else(|| L0Error::InvalidArgument("arena offset overflow".into()))?;
-        if end > slab.len() {
+        if end > slab_len {
             return Err(L0Error::InvalidArgument(format!(
-                "arena slice [{}, {end}) exceeds slab {} length {}",
-                alloc.offset,
-                alloc.slab_idx,
-                slab.len()
+                "arena slice [{}, {end}) exceeds slab {} length {slab_len}",
+                alloc.offset, alloc.slab_idx
             )));
         }
-        Ok(slab.device_addr() + alloc.offset as u64)
+        let off_u64 = u64::try_from(alloc.offset)
+            .map_err(|_| L0Error::InvalidArgument("arena offset exceeds u64".into()))?;
+        base_addr
+            .checked_add(off_u64)
+            .ok_or_else(|| L0Error::InvalidArgument("arena device address overflow".into()))
+    }
+
+    fn resolve_slice_addr<T>(&self, slice: TypedArenaSlice<T>) -> L0Result<u64> {
+        if slice.arena_id() != self.arena_id {
+            return Err(L0Error::InvalidArgument(format!(
+                "TypedArenaSlice belongs to {}, but DeviceArena is {} (wrong arena or stale after reset)",
+                slice.arena_id(),
+                self.arena_id
+            )));
+        }
+        if slice.byte_len() > slice.alloc().size {
+            return Err(L0Error::InvalidArgument(format!(
+                "TypedArenaSlice byte_len ({}) exceeds reservation size ({})",
+                slice.byte_len(),
+                slice.alloc().size
+            )));
+        }
+        self.device_addr(slice.alloc())
+    }
+
+    /// Resolve a [`TypedArenaSlice<T>`] into a bounds-checked read-only [`DevBufRef<'_, T>`].
+    ///
+    /// Rejects handles from another arena, stale handles after [`Self::reset`], unmaterialized
+    /// arenas, and misaligned or out-of-bounds slices.
+    pub fn resolve_ref<T>(&self, slice: TypedArenaSlice<T>) -> L0Result<DevBufRef<'_, T>> {
+        let addr = self.resolve_slice_addr(slice)?;
+        DevBufRef::new_checked(addr, slice.len(), self.arena_id)
+    }
+
+    /// Resolve a [`TypedArenaSlice<T>`] into an exclusive mutable [`DevBufMut<'_, T>`].
+    ///
+    /// Rejects handles from another arena, stale handles after [`Self::reset`], unmaterialized
+    /// arenas, and misaligned or out-of-bounds slices.
+    pub fn resolve_mut<T>(&mut self, slice: TypedArenaSlice<T>) -> L0Result<DevBufMut<'_, T>> {
+        let addr = self.resolve_slice_addr(slice)?;
+        DevBufMut::new_checked(addr, slice.len(), self.arena_id)
     }
 
     /// Borrow an allocated slab by index.
@@ -500,10 +701,13 @@ impl DeviceArena {
         Ok(())
     }
 
-    /// Evict and free all materialized slabs and clear all Pass 1 reservations.
+    /// Evict and free all materialized slabs, clear all Pass 1 reservations, and rotate
+    /// [`Self::arena_id`] so any previously captured [`TypedArenaSlice`] handles become stale.
     pub fn reset(&mut self) {
         self.slabs.clear();
+        self.synthetic_slab_bases.clear();
         self.slab_sizes.clear();
+        self.arena_id = ArenaId::next();
     }
 }
 
