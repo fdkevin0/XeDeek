@@ -97,7 +97,7 @@ impl CausalTarget for Qwen38DenseTarget {
 pub type Qwen38DenseRunner = ManagedCausalEngine<Qwen38DenseTarget>;
 
 impl Qwen38DenseRunner {
-    /// Loads a `Qwen3.8-27B` HuggingFace Safetensors directory without speculative decoding.
+    /// Loads a `Qwen3.5` / `Qwen3.8` Safetensors or GGUF checkpoint without speculative decoding.
     pub fn load(hf_dir: impl AsRef<Path>, opts: &Qwen38DenseOptions) -> Result<Self, EngineError> {
         Ok(Self::new(Qwen38DenseTarget::load(hf_dir.as_ref(), opts)?))
     }

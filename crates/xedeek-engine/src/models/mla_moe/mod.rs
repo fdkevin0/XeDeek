@@ -43,7 +43,7 @@ pub struct MlaMoeTarget {
 }
 
 impl MlaMoeTarget {
-    /// Loads a Unified MLA (`glm4_moe_lite` or `deepseek_v3`) HuggingFace Safetensors directory.
+    /// Loads a Unified MLA (`glm4_moe_lite` or `deepseek_v3`) Safetensors or GGUF checkpoint.
     pub fn load(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<Self, EngineError> {
         Ok(Self {
             state: loader::load_state(hf_dir, opts)?,
@@ -176,7 +176,7 @@ impl CausalTarget for MlaMoeTarget {
 pub type MlaMoeRunner = ManagedCausalEngine<MlaMoeTarget>;
 
 impl MlaMoeRunner {
-    /// Loads a `ModelFamily::MlaMoe` HuggingFace Safetensors directory.
+    /// Loads a `ModelFamily::MlaMoe` Safetensors or GGUF checkpoint.
     pub fn load(hf_dir: impl AsRef<Path>, opts: &MlaLoadOptions) -> Result<Self, EngineError> {
         Ok(Self::new(MlaMoeTarget::load(hf_dir.as_ref(), opts)?))
     }

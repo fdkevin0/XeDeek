@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
+use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{
     CalibrationStore, DaemonConfig, DispatchPolicy, HardwareProfileStore, ModelConfig, ModelFamily,
@@ -399,6 +400,17 @@ fn spec_decode_config(spec: &ModelSpec, has_draft: bool) -> SpecDecodeConfig {
     }
 }
 
+fn effective_weight_precision(
+    spec: &ModelSpec,
+    family: ModelFamily,
+    is_gguf: bool,
+) -> WeightPrecision {
+    spec.weight_precision.unwrap_or(match family {
+        ModelFamily::MlaMoe | ModelFamily::GptOssMoe if is_gguf => WeightPrecision::Q8,
+        _ => WeightPrecision::Native,
+    })
+}
+
 /// Default production/mock engine builder for `xedeek-cli`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DefaultEngineBuilder;
@@ -440,7 +452,7 @@ impl DefaultEngineBuilder {
         }
         let kernels_dir = xedeek_l0::resolve_kernels_path();
         let max_ctx = spec.max_ctx.unwrap_or(4096);
-        let weight_precision = spec.weight_precision.unwrap_or_default();
+        let is_gguf = is_gguf_model_path(model_path);
         let kv_quant_str = spec.kv_quant.as_deref().unwrap_or("q8");
         let kv_quant = KvQuantMode::from_str(kv_quant_str)
             .map_err(|e| anyhow::anyhow!("invalid kv_quant `{kv_quant_str}`: {e}"))?;
@@ -451,7 +463,7 @@ impl DefaultEngineBuilder {
 
         let manifest = match inspect_model_path(model_path) {
             Ok(m) => m,
-            Err(inspect_err) if is_gguf_model_path(model_path) => {
+            Err(inspect_err) if is_gguf => {
                 return Err(anyhow::Error::new(inspect_err).context(format!(
                     "failed to inspect GGUF checkpoint at {}",
                     model_path.display()
@@ -462,7 +474,7 @@ impl DefaultEngineBuilder {
                     kernels_dir,
                     max_ctx,
                     prefill_chunk_m: 512,
-                    weight_precision,
+                    weight_precision: spec.weight_precision.unwrap_or_default(),
                     kv_quant,
                     kv_cache_dir,
                     kv_cache_disk_gb,
@@ -518,6 +530,7 @@ impl DefaultEngineBuilder {
         let cpu_threads = effective_moe_cpu_threads(daemon_cfg.moe_cpu_threads, dispatch_policy);
 
         warn_ignored_spec_options(model_id, family, spec);
+        let weight_precision = effective_weight_precision(spec, family, is_gguf);
         xedeek_hf::precision::validate_precision(family, weight_precision)?;
 
         let engine: Arc<dyn ManagedEngine> = match family {
@@ -1157,5 +1170,37 @@ mod tests {
             15 * 1024 * 1024 * 1024,
         );
         assert_eq!(embedded_out, Some(model_dir));
+    }
+
+    #[test]
+    fn effective_weight_precision_defaults_gguf_mla_and_gpt_oss_to_q8() {
+        let unset = ModelSpec::new("/models/m.gguf");
+        assert_eq!(
+            effective_weight_precision(&unset, ModelFamily::MlaMoe, true),
+            WeightPrecision::Q8
+        );
+        assert_eq!(
+            effective_weight_precision(&unset, ModelFamily::GptOssMoe, true),
+            WeightPrecision::Q8
+        );
+        assert_eq!(
+            effective_weight_precision(&unset, ModelFamily::MlaMoe, false),
+            WeightPrecision::Native
+        );
+        assert_eq!(
+            effective_weight_precision(&unset, ModelFamily::GptOssMoe, false),
+            WeightPrecision::Native
+        );
+        assert_eq!(
+            effective_weight_precision(&unset, ModelFamily::Qwen38Dense, true),
+            WeightPrecision::Native
+        );
+
+        let mut explicit_w4 = unset;
+        explicit_w4.weight_precision = Some(WeightPrecision::W4);
+        assert_eq!(
+            effective_weight_precision(&explicit_w4, ModelFamily::MlaMoe, true),
+            WeightPrecision::W4
+        );
     }
 }
