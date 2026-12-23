@@ -406,31 +406,49 @@ impl ModelPlan {
 
     /// Validates all global, schedule, residual, per-layer, and PLE invariants.
     pub fn validate(&self) -> Result<(), CoreError> {
-        let req =
-            |cond: bool, msg: &'static str| cond.then_some(()).ok_or(CoreError::InvalidConfig(msg));
+        self.validate_global()?;
+        for (idx, layer) in self.layers.iter().enumerate() {
+            ensure_plan(
+                layer.layer_idx as usize == idx,
+                "layer_idx must match contiguous 0..num_layers ordering",
+            )?;
+            self.validate_token_mixer(idx, &layer.token_mixer)?;
+            self.validate_channel_mixer(idx, &layer.channel_mixer)?;
+        }
+        let mut seen_ple = BTreeSet::new();
+        for &l in &self.ple_layers {
+            ensure_plan(
+                (l as usize) < self.layers.len() && seen_ple.insert(l),
+                "PLE layer index out of range or duplicate",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn validate_global(&self) -> Result<(), CoreError> {
         let (d, r) = (&self.dims, &self.rope);
-        req(
+        ensure_plan(
             !self.layers.is_empty(),
             "ModelPlan must have at least one layer",
         )?;
-        req(
+        ensure_plan(
             d.hidden_size > 0 && d.hidden_size.is_multiple_of(64),
             "hidden_size must be positive and a multiple of 64",
         )?;
-        req(
+        ensure_plan(
             d.vocab_size > 0 && d.active_vocab_size > 0 && d.active_vocab_size <= d.vocab_size,
             "active_vocab_size must be in 1..=vocab_size",
         )?;
-        req(
+        ensure_plan(
             d.max_position_embeddings > 0 && d.rms_norm_eps.is_finite() && d.rms_norm_eps >= 0.0,
             "invalid max_position_embeddings or rms_norm_eps",
         )?;
-        req(
+        ensure_plan(
             r.theta.is_finite() && r.theta >= 0.0 && r.partial_rotary_dim.is_multiple_of(2),
             "invalid rope theta or partial_rotary_dim",
         )?;
         if let Some(cap) = self.logit_softcap {
-            req(
+            ensure_plan(
                 cap.is_finite() && cap > 0.0,
                 "logit_softcap must be finite and positive",
             )?;
@@ -439,12 +457,12 @@ impl ModelPlan {
             ResidualSpec::Standard => {}
             ResidualSpec::DynamicHc {
                 streams, lowrank, ..
-            } => req(
+            } => ensure_plan(
                 streams > 0 && lowrank > 0,
                 "DynamicHc requires positive streams and lowrank",
             )?,
             ResidualSpec::AttnRes { block_size } => {
-                req(block_size > 0, "AttnRes requires positive block_size")?;
+                ensure_plan(block_size > 0, "AttnRes requires positive block_size")?;
             }
         }
         if let ScheduleSpec::Looped {
@@ -453,137 +471,141 @@ impl ModelPlan {
             repeats,
         } = self.schedule
         {
-            req(
+            ensure_plan(
                 start < end && (end as usize) <= self.layers.len() && repeats > 0,
                 "Looped schedule requires start < end <= num_layers and repeats > 0",
             )?;
         }
-        for (idx, layer) in self.layers.iter().enumerate() {
-            req(
-                layer.layer_idx as usize == idx,
-                "layer_idx must match contiguous 0..num_layers ordering",
-            )?;
-            match &layer.token_mixer {
-                TokenMixerSpec::Gqa {
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    window,
-                    kv_source_layer,
-                    ..
-                } => {
-                    req(
-                        *n_heads > 0
-                            && *n_kv_heads > 0
-                            && *head_dim > 0
-                            && n_heads.is_multiple_of(*n_kv_heads)
-                            && n_heads.checked_mul(*head_dim).is_some()
-                            && r.partial_rotary_dim <= *head_dim,
-                        "invalid GQA dimensions",
-                    )?;
-                    if let AttnWindow::Sliding(w) = window {
-                        req(*w > 0, "Sliding attention window must be positive")?;
-                    }
-                    if let Some(src) = *kv_source_layer {
-                        let ok = (src as usize) < idx
-                            && matches!(
-                                self.layers[src as usize].token_mixer,
-                                TokenMixerSpec::Gqa {
-                                    n_kv_heads: s_kv,
-                                    head_dim: s_hd,
-                                    ..
-                                } if s_kv == *n_kv_heads && s_hd == *head_dim
-                            );
-                        req(
-                            ok,
-                            "kv_source_layer must reference an earlier GQA layer with matching KV dims",
-                        )?;
-                    }
-                }
-                TokenMixerSpec::Gdn {
-                    n_k_heads,
-                    n_v_heads,
-                    head_dim,
-                    conv_k,
-                    ..
-                } => req(
-                    *n_k_heads > 0
-                        && *n_v_heads > 0
-                        && *head_dim > 0
-                        && *conv_k > 0
-                        && n_v_heads.is_multiple_of(*n_k_heads),
-                    "invalid GDN dimensions",
-                )?,
-                TokenMixerSpec::Mla {
-                    n_heads,
-                    q_lora_rank,
-                    kv_lora_rank,
-                    qk_nope_head_dim,
-                    qk_rope_head_dim,
-                    v_head_dim,
-                } => req(
+        Ok(())
+    }
+
+    fn validate_token_mixer(&self, idx: usize, mixer: &TokenMixerSpec) -> Result<(), CoreError> {
+        match mixer {
+            TokenMixerSpec::Gqa {
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                window,
+                kv_source_layer,
+                ..
+            } => {
+                ensure_plan(
                     *n_heads > 0
-                        && *q_lora_rank > 0
-                        && *kv_lora_rank > 0
-                        && *qk_nope_head_dim > 0
-                        && *qk_rope_head_dim > 0
-                        && qk_rope_head_dim.is_multiple_of(2)
-                        && *v_head_dim > 0,
-                    "invalid MLA dimensions",
-                )?,
-            }
-            match &layer.channel_mixer {
-                ChannelMixerSpec::DenseMlp {
-                    intermediate_size, ..
-                } => req(
-                    *intermediate_size > 0,
-                    "DenseMlp intermediate_size must be positive",
-                )?,
-                ChannelMixerSpec::SparseMoe {
-                    num_experts,
-                    top_k,
-                    moe_intermediate_size,
-                    gu_dtype,
-                    dn_dtype,
-                    tied_expert_layer,
-                } => {
-                    req(
-                        *num_experts > 0
-                            && *top_k > 0
-                            && *top_k <= *num_experts
-                            && *moe_intermediate_size > 0,
-                        "invalid SparseMoe dimensions",
+                        && *n_kv_heads > 0
+                        && *head_dim > 0
+                        && n_heads.is_multiple_of(*n_kv_heads)
+                        && n_heads.checked_mul(*head_dim).is_some()
+                        && self.rope.partial_rotary_dim <= *head_dim,
+                    "invalid GQA dimensions",
+                )?;
+                if let AttnWindow::Sliding(w) = window {
+                    ensure_plan(*w > 0, "Sliding attention window must be positive")?;
+                }
+                if let Some(src) = *kv_source_layer {
+                    let ok = (src as usize) < idx
+                        && matches!(
+                            self.layers[src as usize].token_mixer,
+                            TokenMixerSpec::Gqa {
+                                n_kv_heads: s_kv,
+                                head_dim: s_hd,
+                                ..
+                            } if s_kv == *n_kv_heads && s_hd == *head_dim
+                        );
+                    ensure_plan(
+                        ok,
+                        "kv_source_layer must reference an earlier GQA layer with matching KV dims",
                     )?;
-                    if let Some(src) = *tied_expert_layer {
-                        let ok = (src as usize) < idx
-                            && matches!(
-                                self.layers[src as usize].channel_mixer,
-                                ChannelMixerSpec::SparseMoe {
-                                    num_experts: s_ne,
-                                    moe_intermediate_size: s_mi,
-                                    gu_dtype: s_gu,
-                                    dn_dtype: s_dn,
-                                    ..
-                                } if s_ne == *num_experts
-                                    && s_mi == *moe_intermediate_size
-                                    && s_gu == *gu_dtype
-                                    && s_dn == *dn_dtype
-                            );
-                        req(
-                            ok,
-                            "tied_expert_layer must reference an earlier SparseMoe layer with matching expert shape/quant",
-                        )?;
-                    }
                 }
             }
-        }
-        let mut seen_ple = BTreeSet::new();
-        for &l in &self.ple_layers {
-            req(
-                (l as usize) < self.layers.len() && seen_ple.insert(l),
-                "PLE layer index out of range or duplicate",
-            )?;
+            TokenMixerSpec::Gdn {
+                n_k_heads,
+                n_v_heads,
+                head_dim,
+                conv_k,
+                ..
+            } => ensure_plan(
+                *n_k_heads > 0
+                    && *n_v_heads > 0
+                    && *head_dim > 0
+                    && *conv_k > 0
+                    && n_v_heads.is_multiple_of(*n_k_heads),
+                "invalid GDN dimensions",
+            )?,
+            TokenMixerSpec::Mla {
+                n_heads,
+                q_lora_rank,
+                kv_lora_rank,
+                qk_nope_head_dim,
+                qk_rope_head_dim,
+                v_head_dim,
+            } => ensure_plan(
+                *n_heads > 0
+                    && *q_lora_rank > 0
+                    && *kv_lora_rank > 0
+                    && *qk_nope_head_dim > 0
+                    && *qk_rope_head_dim > 0
+                    && qk_rope_head_dim.is_multiple_of(2)
+                    && *v_head_dim > 0,
+                "invalid MLA dimensions",
+            )?,
         }
         Ok(())
     }
+
+    fn validate_channel_mixer(
+        &self,
+        idx: usize,
+        mixer: &ChannelMixerSpec,
+    ) -> Result<(), CoreError> {
+        match mixer {
+            ChannelMixerSpec::DenseMlp {
+                intermediate_size, ..
+            } => ensure_plan(
+                *intermediate_size > 0,
+                "DenseMlp intermediate_size must be positive",
+            ),
+            ChannelMixerSpec::SparseMoe {
+                num_experts,
+                top_k,
+                moe_intermediate_size,
+                gu_dtype,
+                dn_dtype,
+                tied_expert_layer,
+            } => {
+                ensure_plan(
+                    *num_experts > 0
+                        && *top_k > 0
+                        && *top_k <= *num_experts
+                        && *moe_intermediate_size > 0,
+                    "invalid SparseMoe dimensions",
+                )?;
+                if let Some(src) = *tied_expert_layer {
+                    let ok = (src as usize) < idx
+                        && matches!(
+                            self.layers[src as usize].channel_mixer,
+                            ChannelMixerSpec::SparseMoe {
+                                num_experts: s_ne,
+                                moe_intermediate_size: s_mi,
+                                gu_dtype: s_gu,
+                                dn_dtype: s_dn,
+                                ..
+                            } if s_ne == *num_experts
+                                && s_mi == *moe_intermediate_size
+                                && s_gu == *gu_dtype
+                                && s_dn == *dn_dtype
+                        );
+                    ensure_plan(
+                        ok,
+                        "tied_expert_layer must reference an earlier SparseMoe layer with matching expert shape/quant",
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[inline]
+fn ensure_plan(cond: bool, msg: &'static str) -> Result<(), CoreError> {
+    cond.then_some(()).ok_or(CoreError::InvalidConfig(msg))
 }

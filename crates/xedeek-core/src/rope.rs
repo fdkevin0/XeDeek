@@ -310,29 +310,23 @@ pub fn compute_rope_inv_freq(
 }
 
 fn build_rope_cos_sin_bytes(
+    inv_freq: &[f64],
+    mscale: f64,
     max_ctx: usize,
-    rot_dim: usize,
-    rope_theta: f32,
-    yarn: Option<RopeYarnParams>,
-    llama3: Option<RopeLlama3Params>,
-    rope_freqs: Option<&[f32]>,
     elem_bytes: usize,
     mut push_elem: impl FnMut(&mut Vec<u8>, f32),
-) -> Result<(Vec<u8>, Vec<u8>), CoreError> {
-    let half = rot_dim / 2;
-    let (inv_freq, mscale) =
-        compute_rope_inv_freq_with_freqs(rot_dim, rope_theta, yarn, llama3, rope_freqs)?;
-    let mut cos_b = Vec::with_capacity(max_ctx * half * elem_bytes);
-    let mut sin_b = Vec::with_capacity(max_ctx * half * elem_bytes);
+) -> (Vec<u8>, Vec<u8>) {
+    let mut cos_b = Vec::with_capacity(max_ctx * inv_freq.len() * elem_bytes);
+    let mut sin_b = Vec::with_capacity(max_ctx * inv_freq.len() * elem_bytes);
     for pos in 0..max_ctx {
         let p = pos as f64;
-        for &freq in &inv_freq {
+        for &freq in inv_freq {
             let ang = p * freq;
             push_elem(&mut cos_b, (ang.cos() * mscale) as f32);
             push_elem(&mut sin_b, (ang.sin() * mscale) as f32);
         }
     }
-    Ok((cos_b, sin_b))
+    (cos_b, sin_b)
 }
 
 /// Builds precomputed FP32 `(cos_bytes, sin_bytes)` tables `[max_ctx, rot_dim / 2]` with optional
@@ -345,18 +339,17 @@ pub fn build_rope_cos_sin_f32_with_freqs(
     llama3: Option<RopeLlama3Params>,
     rope_freqs: Option<&[f32]>,
 ) -> Result<(Vec<u8>, Vec<u8>), CoreError> {
-    build_rope_cos_sin_bytes(
+    let (inv_freq, mscale) =
+        compute_rope_inv_freq_with_freqs(rot_dim, rope_theta, yarn, llama3, rope_freqs)?;
+    Ok(build_rope_cos_sin_bytes(
+        &inv_freq,
+        mscale,
         max_ctx,
-        rot_dim,
-        rope_theta,
-        yarn,
-        llama3,
-        rope_freqs,
         4,
         |buf, v| {
             buf.extend_from_slice(&v.to_le_bytes());
         },
-    )
+    ))
 }
 
 /// Builds precomputed FP32 `(cos_bytes, sin_bytes)` tables `[max_ctx, rot_dim / 2]` with `YaRN` or Llama-3.1 scaling.
@@ -393,18 +386,17 @@ pub fn build_rope_cos_sin_f16_with_freqs(
     llama3: Option<RopeLlama3Params>,
     rope_freqs: Option<&[f32]>,
 ) -> Result<(Vec<u8>, Vec<u8>), CoreError> {
-    build_rope_cos_sin_bytes(
+    let (inv_freq, mscale) =
+        compute_rope_inv_freq_with_freqs(rot_dim, rope_theta, yarn, llama3, rope_freqs)?;
+    Ok(build_rope_cos_sin_bytes(
+        &inv_freq,
+        mscale,
         max_ctx,
-        rot_dim,
-        rope_theta,
-        yarn,
-        llama3,
-        rope_freqs,
         2,
         |buf, v| {
             buf.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
         },
-    )
+    ))
 }
 
 /// Builds precomputed FP16 `(cos_bytes, sin_bytes)` tables `[max_ctx, rot_dim / 2]` with `YaRN` or Llama-3.1 scaling.

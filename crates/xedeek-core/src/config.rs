@@ -205,6 +205,10 @@ impl DFlash2Config {
 }
 
 /// Declarative runtime capability profile for a [`ModelFamily`].
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "declarative per-family capability feature flags"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelFamilyCapabilities {
     /// Whether the engine supports PLE N-gram RAM quantization (`ple_quant`).
