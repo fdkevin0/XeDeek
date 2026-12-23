@@ -4,7 +4,7 @@
 #include <sycl/sycl.hpp>
 
 #include "kernels/esimd_abi_types.hpp"
-#include "kernels/esimd_moe_common.hpp"
+#include "kernels/esimd_moe_dispatch.hpp"
 
 namespace xedeek::kernels::moe_slots_v1_abi {
 

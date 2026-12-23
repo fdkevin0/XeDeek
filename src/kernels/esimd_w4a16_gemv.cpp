@@ -5,7 +5,7 @@
 #include <type_traits>
 
 #include "kernels/esimd_abi_types.hpp"
-#include "kernels/esimd_moe_common.hpp"
+#include "kernels/esimd_moe_gemv.hpp"
 #include "kernels/esimd_quant_primitives.hpp"
 
 namespace xedeek::kernels {
