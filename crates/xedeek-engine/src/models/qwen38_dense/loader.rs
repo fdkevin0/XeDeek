@@ -15,7 +15,7 @@ use xedeek_l0::{
     KernelUnit, L0Context, L0Runtime, PinnedHostBuffer,
 };
 
-use crate::arena_upload::{alloc_arena_slices, run_two_pass, WeightPass};
+use crate::arena_upload::{run_two_pass, WeightPass};
 use crate::causal_target::{
     qkv_scales_equal, upload_buf, AuxCaptureBuf, DenseNvfp4SeqBuf, DevSlice, MAX_VERIFY_M,
 };
@@ -28,7 +28,32 @@ use crate::models::loader::{
 use crate::models::nvme_cache::{
     NvmeStateCache, DEFAULT_NVME_CACHE_DISK_GB, DEFAULT_NVME_CACHE_TTL_HOURS, NVME_STAGE_CAP_BYTES,
 };
+use crate::workspace_layout::{define_arena_workspace, ArenaLayout};
 use crate::EngineError;
+
+define_arena_workspace! {
+    /// Named GPU scratch slices for [`Q38Workspace`] (exact reservation order).
+    struct Q38WsSlices {
+        spec: Q38WsSpec,
+        plan: Q38WsPlan,
+        fields: {
+            d_residual,
+            d_norm,
+            d_gdn_qkv,
+            d_gdn_qkv_conv,
+            d_gdn_z,
+            d_gdn_a,
+            d_gdn_b,
+            d_gdn_out,
+            d_qkv,
+            d_attn_gate,
+            d_q_rot,
+            d_attn_out,
+            d_mlp_mid,
+            d_qkv_planar,
+        }
+    }
+}
 
 /// Maximum concurrent continuous-batching slots supported by [`Qwen38DenseTarget`] (`4`).
 pub const MAX_QWEN38_DENSE_BATCH_SIZE: usize = 4;
@@ -426,30 +451,45 @@ impl Qwen38DenseTarget {
 
         let (
             ws_arena,
-            [d_residual, d_norm, d_gdn_qkv, d_gdn_qkv_conv, d_gdn_z, d_gdn_a, d_gdn_b, d_gdn_out, d_qkv, d_attn_gate, d_q_rot, d_attn_out, d_mlp_mid, d_qkv_planar],
-        ) = alloc_arena_slices(
+            Q38WsSlices {
+                d_residual,
+                d_norm,
+                d_gdn_qkv,
+                d_gdn_qkv_conv,
+                d_gdn_z,
+                d_gdn_a,
+                d_gdn_b,
+                d_gdn_out,
+                d_qkv,
+                d_attn_gate,
+                d_q_rot,
+                d_attn_out,
+                d_mlp_mid,
+                d_qkv_planar,
+            },
+        ) = Q38WsSlices::allocate(
             &ctx,
             DeviceArena::new(),
-            [
-                prefill_chunk_m * hidden * 2,
-                prefill_chunk_m * hidden * 2,
-                prefill_chunk_m * gdn_qkv * 2,
-                prefill_chunk_m * gdn_qkv * 2,
-                prefill_chunk_m * gdn_v * 2,
-                prefill_chunk_m * gdn_vh * 2,
-                prefill_chunk_m * gdn_vh * 2,
-                prefill_chunk_m * gdn_v * 2,
-                prefill_chunk_m * qkv_dim * 2,
-                prefill_chunk_m * q_dim * 2,
-                prefill_chunk_m * q_dim * 2,
-                prefill_chunk_m * q_dim * 2,
-                prefill_chunk_m * inter * 2,
-                if tp.need_qkv_planar {
+            Q38WsSpec {
+                d_residual: prefill_chunk_m * hidden * 2,
+                d_norm: prefill_chunk_m * hidden * 2,
+                d_gdn_qkv: prefill_chunk_m * gdn_qkv * 2,
+                d_gdn_qkv_conv: prefill_chunk_m * gdn_qkv * 2,
+                d_gdn_z: prefill_chunk_m * gdn_v * 2,
+                d_gdn_a: prefill_chunk_m * gdn_vh * 2,
+                d_gdn_b: prefill_chunk_m * gdn_vh * 2,
+                d_gdn_out: prefill_chunk_m * gdn_v * 2,
+                d_qkv: prefill_chunk_m * qkv_dim * 2,
+                d_attn_gate: prefill_chunk_m * q_dim * 2,
+                d_q_rot: prefill_chunk_m * q_dim * 2,
+                d_attn_out: prefill_chunk_m * q_dim * 2,
+                d_mlp_mid: prefill_chunk_m * inter * 2,
+                d_qkv_planar: if tp.need_qkv_planar {
                     prefill_chunk_m * qkv_dim * 2
                 } else {
                     0
                 },
-            ],
+            },
         )?;
 
         let rot_dim = if cfg.partial_rotary_dim > 0 {

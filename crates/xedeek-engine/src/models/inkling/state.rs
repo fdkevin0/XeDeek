@@ -4,16 +4,16 @@ use std::path::PathBuf;
 
 use xedeek_core::{ModelConfig, TensorDType};
 use xedeek_l0::{
-    ArenaAlloc, DeviceArena, KernelCatalog, L0Context, L0Runtime, PinnedHostBuffer,
-    INKLING_ATTNRES_MAX_BLOCKS, INKLING_CROSS_PASS_RANK, INKLING_SCONV_RING_SLOTS,
+    DeviceArena, KernelCatalog, L0Context, L0Runtime, PinnedHostBuffer, INKLING_ATTNRES_MAX_BLOCKS,
+    INKLING_CROSS_PASS_RANK, INKLING_SCONV_RING_SLOTS,
 };
 
-use crate::arena_upload::{opt_slice, reserve_if};
 use crate::causal_target::{DevSlice, MAX_VERIFY_M};
 use crate::flash_next::moe_packs::{
     DEV_HOT_META_SIZE_BYTES, MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE,
 };
 use crate::linear_dispatch::LinearWeight;
+use crate::workspace_layout::{define_arena_workspace, ArenaPlanner};
 use crate::EngineError;
 
 pub(crate) const INKLING_UNPADDED_VOCAB: usize = 200_058;
@@ -111,43 +111,76 @@ pub(crate) struct InklingVisit {
     pub(crate) v_sconv_ring: DevSlice,
 }
 
-/// Unified scratch workspace for `M=1` decode, `M=2..=8` speculative verify, and `M<=256` prefill.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct InklingWorkspace {
-    pub(crate) d_tokens: DevSlice,
-    pub(crate) d_out_tokens: DevSlice,
-    pub(crate) d_residual: DevSlice,
-    pub(crate) d_res_post_attn: DevSlice,
-    pub(crate) d_prelude: DevSlice,
-    pub(crate) d_saved: DevSlice,
-    pub(crate) d_prior_last: DevSlice,
-    pub(crate) d_attn_in_0: DevSlice,
-    pub(crate) d_attn_in_1: DevSlice,
-    pub(crate) d_attn_in_2: DevSlice,
-    pub(crate) d_norm: DevSlice,
-    pub(crate) d_conv_out: DevSlice,
-    pub(crate) d_qrgs: DevSlice,
-    pub(crate) d_k_proj: DevSlice,
-    pub(crate) d_v_proj: DevSlice,
-    pub(crate) d_attn_out: DevSlice,
-    pub(crate) d_block_states: DevSlice,
-    pub(crate) d_expert_ids: DevSlice,
-    pub(crate) d_expert_weights: DevSlice,
-    pub(crate) d_moe_mid: DevSlice,
-    pub(crate) d_moe_pair_out: DevSlice,
-    pub(crate) d_ctrl_msg: DevSlice,
-    pub(crate) d_ctrl_cat: DevSlice,
-    pub(crate) d_ctrl_d: DevSlice,
-    pub(crate) d_router_logits: DevSlice,
-    pub(crate) d_logits: DevSlice,
-    pub(crate) d_logits_f16: DevSlice,
-    pub(crate) d_argmax_vals: DevSlice,
-    pub(crate) d_argmax_idxs: DevSlice,
-    pub(crate) d_moe_k_eff_accum: DevSlice,
-    pub(crate) d_slot_table_id: DevSlice,
-    pub(crate) d_dev_hot_batch_meta: DevSlice,
-    pub(crate) d_prefill_moe_meta: DevSlice,
-    pub(crate) d_swa_kv_backup: DevSlice,
+define_arena_workspace! {
+    /// Per-visit Q8_0 KV cache slices inside `kv_arena`.
+    struct InklingKvLayerSlices {
+        spec: InklingKvLayerSpec,
+        plan: InklingKvLayerPlan,
+        fields: {
+            k_cache,
+            k_scales,
+            v_cache,
+            v_scales,
+        }
+    }
+}
+
+define_arena_workspace! {
+    /// Per-visit short-convolution ring slices inside `workspace_arena`.
+    struct InklingVisitRingSlices {
+        spec: InklingVisitRingSpec,
+        plan: InklingVisitRingPlan,
+        fields: {
+            sconv_ring,
+            mlp_sconv_ring,
+            k_sconv_ring,
+            v_sconv_ring,
+        }
+    }
+}
+
+define_arena_workspace! {
+    /// Unified scratch workspace for `M=1` decode, `M=2..=8` speculative verify, and `M<=256` prefill.
+    pub(crate) struct InklingWorkspace {
+        spec: InklingWorkspaceSpec,
+        plan: InklingWorkspacePlan,
+        fields: {
+            d_tokens,
+            d_out_tokens,
+            d_residual,
+            d_res_post_attn,
+            d_prelude,
+            d_saved,
+            d_prior_last,
+            d_attn_in_0,
+            d_attn_in_1,
+            d_attn_in_2,
+            d_norm,
+            d_conv_out,
+            d_qrgs,
+            d_k_proj,
+            d_v_proj,
+            d_attn_out,
+            d_block_states,
+            d_expert_ids,
+            d_expert_weights,
+            d_moe_mid,
+            d_moe_pair_out,
+            d_ctrl_msg,
+            d_ctrl_cat,
+            d_ctrl_d,
+            d_router_logits,
+            d_logits,
+            d_logits_f16,
+            d_argmax_vals,
+            d_argmax_idxs,
+            d_moe_k_eff_accum,
+            d_slot_table_id,
+            d_dev_hot_batch_meta,
+            d_prefill_moe_meta,
+            d_swa_kv_backup,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -293,9 +326,9 @@ pub(crate) fn alloc_visits(
     }
     schedule.extend((loop_e..n_layers).map(|l| (l, 0)));
 
-    let mut kv_arena = DeviceArena::for_device(ctx);
+    let mut planner = ArenaPlanner::for_device(ctx);
     let (kv_dim, n_kv_heads) = (cfg.kv_dim() as usize, cfg.num_key_value_heads as usize);
-    let mut kv_allocs = Vec::with_capacity(schedule.len());
+    let mut kv_plans = Vec::with_capacity(schedule.len());
     let (mut kv_bytes, mut num_local) = (0u64, 0usize);
     for &(l, _) in &schedule {
         let g = is_glob(l);
@@ -303,36 +336,35 @@ pub(crate) fn alloc_visits(
         let slots = if g { max_ctx } else { swa_win };
         // Per-head Q8_0: int8[slots, num_kv_heads, 128] + f32[slots, num_kv_heads].
         let (data_b, scale_b) = (slots * kv_dim, slots * n_kv_heads * 4);
-        kv_allocs.push((
-            g,
-            slots,
-            kv_arena.reserve(data_b)?,
-            kv_arena.reserve(scale_b)?,
-            kv_arena.reserve(data_b)?,
-            kv_arena.reserve(scale_b)?,
-        ));
+        let plan = planner.reserve_layout::<InklingKvLayerSlices>(InklingKvLayerSpec {
+            k_cache: data_b,
+            k_scales: scale_b,
+            v_cache: data_b,
+            v_scales: scale_b,
+        })?;
+        kv_plans.push((g, slots, plan));
         kv_bytes += (2 * (data_b + scale_b)) as u64;
     }
-    kv_arena.materialize(ctx)?;
-    let s = |a: ArenaAlloc| DevSlice::from_alloc(&kv_arena, a);
+    let materialized = planner.materialize(ctx)?;
     let mut visits = Vec::with_capacity(schedule.len());
-    for ((l, p), (g, slots, ka, ksa, va, vsa)) in schedule.into_iter().zip(kv_allocs) {
+    for ((l, p), (g, slots, plan)) in schedule.into_iter().zip(kv_plans) {
+        let kv = materialized.resolve_layout::<InklingKvLayerSlices>(plan)?;
         visits.push(InklingVisit {
             phys_layer: l,
             pass_idx: p,
             is_global: g,
             max_kv_slots: slots,
-            k_cache: s(ka)?,
-            k_scales: s(ksa)?,
-            v_cache: s(va)?,
-            v_scales: s(vsa)?,
+            k_cache: kv.k_cache,
+            k_scales: kv.k_scales,
+            v_cache: kv.v_cache,
+            v_scales: kv.v_scales,
             sconv_ring: DevSlice::null(),
             mlp_sconv_ring: DevSlice::null(),
             k_sconv_ring: DevSlice::null(),
             v_sconv_ring: DevSlice::null(),
         });
     }
-    Ok((kv_arena, visits, kv_bytes, num_local))
+    Ok((materialized.into_arena(), visits, kv_bytes, num_local))
 }
 
 pub(crate) fn alloc_workspace(
@@ -342,7 +374,7 @@ pub(crate) fn alloc_workspace(
     num_local: usize,
     max_qrgs: usize,
 ) -> Result<(DeviceArena, InklingWorkspace, Vec<InklingVisit>, u64), EngineError> {
-    let mut arena = DeviceArena::for_device(ctx);
+    let mut planner = ArenaPlanner::for_device(ctx);
     let (h, q, kv, tk, inter, vocab, ne) = (
         cfg.hidden_size as usize,
         cfg.q_dim() as usize,
@@ -358,123 +390,74 @@ pub(crate) fn alloc_workspace(
         cfg.swa_window_size as usize,
     );
     let (m, pairs) = (INKLING_BATCH_M, INKLING_BATCH_M * tk);
-
-    let (a_tok, a_ot, a_res, a_rpa) = (
-        arena.reserve(m * 4)?,
-        arena.reserve(MAX_VERIFY_M * 4)?,
-        arena.reserve(m * h * 2)?,
-        arena.reserve(m * h * 2)?,
-    );
-    let (a_pre, a_sav, a_pri) = (
-        arena.reserve(m * h * 2)?,
-        arena.reserve(m * h * 2)?,
-        arena.reserve(m * h * 2)?,
-    );
-    let (a_in0, a_in1, a_in2) = (
-        arena.reserve(m * h * 2)?,
-        arena.reserve(m * h * 2)?,
-        arena.reserve(m * h * 2)?,
-    );
-    let (a_nrm, a_co, a_qrgs) = (
-        arena.reserve(m * h * 2)?,
-        arena.reserve(m * h * 2)?,
-        arena.reserve(m * qrgs * 2)?,
-    );
-    let (a_kp, a_vp, a_ao) = (
-        arena.reserve(m * kv * 2)?,
-        arena.reserve(m * kv * 2)?,
-        arena.reserve(m * q * 2)?,
-    );
-    let (a_bs, a_eid, a_ewt, a_mm, a_pair_out) = (
-        arena.reserve(INKLING_ATTNRES_MAX_BLOCKS * m * h * 2)?,
-        arena.reserve(pairs * 4)?,
-        arena.reserve(pairs * 4)?,
-        arena.reserve(pairs * inter * 2)?,
-        arena.reserve(pairs * h * 2)?,
-    );
-    let (a_cm, a_cc, a_cd) = (
-        arena.reserve(m * 3 * h * 2)?,
-        arena.reserve(m * 3 * 2 * h * 2)?,
-        arena.reserve(m * 3 * rank * 4)?,
-    );
-    let (a_rl, a_lg, a_lg16, a_av, a_ai, a_ke) = (
-        arena.reserve(m * ne * 4)?,
-        arena.reserve(vocab * 4)?,
-        arena.reserve(MAX_VERIFY_M * vocab * 2)?,
-        arena.reserve(64 * 4)?,
-        arena.reserve(64 * 4)?,
-        arena.reserve(4)?,
-    );
-    let (a_slot_id, a_hot_meta, a_pre_meta) = (
-        arena.reserve(ne * 2)?,
-        arena.reserve(DEV_HOT_META_SIZE_BYTES)?,
-        arena.reserve(INKLING_PREFILL_MOE_META_BYTES)?,
-    );
     let swa_slot_bytes = kv + (cfg.num_key_value_heads as usize) * 4;
-    let a_swa_bk = reserve_if(
-        &mut arena,
-        num_local > 0 && swa > 0,
-        num_local * (MAX_VERIFY_M - 1) * 2 * swa_slot_bytes,
-    )?;
+
+    let ws_plan = planner.reserve_layout::<InklingWorkspace>(InklingWorkspaceSpec {
+        d_tokens: m * 4,
+        d_out_tokens: MAX_VERIFY_M * 4,
+        d_residual: m * h * 2,
+        d_res_post_attn: m * h * 2,
+        d_prelude: m * h * 2,
+        d_saved: m * h * 2,
+        d_prior_last: m * h * 2,
+        d_attn_in_0: m * h * 2,
+        d_attn_in_1: m * h * 2,
+        d_attn_in_2: m * h * 2,
+        d_norm: m * h * 2,
+        d_conv_out: m * h * 2,
+        d_qrgs: m * qrgs * 2,
+        d_k_proj: m * kv * 2,
+        d_v_proj: m * kv * 2,
+        d_attn_out: m * q * 2,
+        d_block_states: INKLING_ATTNRES_MAX_BLOCKS * m * h * 2,
+        d_expert_ids: pairs * 4,
+        d_expert_weights: pairs * 4,
+        d_moe_mid: pairs * inter * 2,
+        d_moe_pair_out: pairs * h * 2,
+        d_ctrl_msg: m * 3 * h * 2,
+        d_ctrl_cat: m * 3 * 2 * h * 2,
+        d_ctrl_d: m * 3 * rank * 4,
+        d_router_logits: m * ne * 4,
+        d_logits: vocab * 4,
+        d_logits_f16: MAX_VERIFY_M * vocab * 2,
+        d_argmax_vals: 64 * 4,
+        d_argmax_idxs: 64 * 4,
+        d_moe_k_eff_accum: 4,
+        d_slot_table_id: ne * 2,
+        d_dev_hot_batch_meta: DEV_HOT_META_SIZE_BYTES,
+        d_prefill_moe_meta: INKLING_PREFILL_MOE_META_BYTES,
+        d_swa_kv_backup: if num_local > 0 && swa > 0 {
+            num_local * (MAX_VERIFY_M - 1) * 2 * swa_slot_bytes
+        } else {
+            0
+        },
+    })?;
 
     let (rb, kv_rb) = (
         INKLING_SCONV_RING_SLOTS * h * 2,
         INKLING_SCONV_RING_SLOTS * kv * 2,
     );
-    let mut ring_allocs = Vec::with_capacity(visits.len());
+    let ring_spec = InklingVisitRingSpec {
+        sconv_ring: rb,
+        mlp_sconv_ring: rb,
+        k_sconv_ring: kv_rb,
+        v_sconv_ring: kv_rb,
+    };
+    let mut ring_plans = Vec::with_capacity(visits.len());
     for _ in 0..visits.len() {
-        ring_allocs.push((
-            arena.reserve(rb)?,
-            arena.reserve(rb)?,
-            arena.reserve(kv_rb)?,
-            arena.reserve(kv_rb)?,
-        ));
+        ring_plans.push(planner.reserve_layout::<InklingVisitRingSlices>(ring_spec)?);
     }
 
-    arena.materialize(ctx)?;
-    let ws_bytes = arena.total_allocated_bytes() as u64;
-    let s = |a: ArenaAlloc| DevSlice::from_alloc(&arena, a);
-    for (v, (r0, r1, r2, r3)) in visits.iter_mut().zip(ring_allocs) {
-        v.sconv_ring = s(r0)?;
-        v.mlp_sconv_ring = s(r1)?;
-        v.k_sconv_ring = s(r2)?;
-        v.v_sconv_ring = s(r3)?;
+    let materialized = planner.materialize(ctx)?;
+    let ws = materialized.resolve_layout::<InklingWorkspace>(ws_plan)?;
+    let rings = materialized.resolve_vec::<InklingVisitRingSlices>(ring_plans)?;
+    for (v, r) in visits.iter_mut().zip(rings) {
+        v.sconv_ring = r.sconv_ring;
+        v.mlp_sconv_ring = r.mlp_sconv_ring;
+        v.k_sconv_ring = r.k_sconv_ring;
+        v.v_sconv_ring = r.v_sconv_ring;
     }
-    let ws = InklingWorkspace {
-        d_tokens: s(a_tok)?,
-        d_out_tokens: s(a_ot)?,
-        d_residual: s(a_res)?,
-        d_res_post_attn: s(a_rpa)?,
-        d_prelude: s(a_pre)?,
-        d_saved: s(a_sav)?,
-        d_prior_last: s(a_pri)?,
-        d_attn_in_0: s(a_in0)?,
-        d_attn_in_1: s(a_in1)?,
-        d_attn_in_2: s(a_in2)?,
-        d_norm: s(a_nrm)?,
-        d_conv_out: s(a_co)?,
-        d_qrgs: s(a_qrgs)?,
-        d_k_proj: s(a_kp)?,
-        d_v_proj: s(a_vp)?,
-        d_attn_out: s(a_ao)?,
-        d_block_states: s(a_bs)?,
-        d_expert_ids: s(a_eid)?,
-        d_expert_weights: s(a_ewt)?,
-        d_moe_mid: s(a_mm)?,
-        d_moe_pair_out: s(a_pair_out)?,
-        d_ctrl_msg: s(a_cm)?,
-        d_ctrl_cat: s(a_cc)?,
-        d_ctrl_d: s(a_cd)?,
-        d_router_logits: s(a_rl)?,
-        d_logits: s(a_lg)?,
-        d_logits_f16: s(a_lg16)?,
-        d_argmax_vals: s(a_av)?,
-        d_argmax_idxs: s(a_ai)?,
-        d_moe_k_eff_accum: s(a_ke)?,
-        d_slot_table_id: s(a_slot_id)?,
-        d_dev_hot_batch_meta: s(a_hot_meta)?,
-        d_prefill_moe_meta: s(a_pre_meta)?,
-        d_swa_kv_backup: opt_slice(&arena, a_swa_bk)?,
-    };
+    let arena = materialized.into_arena();
+    let ws_bytes = arena.total_allocated_bytes() as u64;
     Ok((arena, ws, visits, ws_bytes))
 }

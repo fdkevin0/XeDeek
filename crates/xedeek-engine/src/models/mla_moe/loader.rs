@@ -12,7 +12,7 @@ use xedeek_hf::{
 };
 use xedeek_l0::{DeviceArena, KernelCatalog, KernelUnit, L0Context, L0Runtime, PinnedHostBuffer};
 
-use crate::arena_upload::{alloc_arena_slices, alloc_arena_vec, run_two_pass, WeightPass};
+use crate::arena_upload::{run_two_pass, WeightPass};
 use crate::causal_target::{upload_buf, DevSlice, ExpertByteLens, ExpertQuant};
 use crate::flash_next::moe_packs::SIZEOF_PREFILL_MOE_META;
 use crate::flash_next::prep::budget::{
@@ -26,12 +26,60 @@ use crate::models::hybrid_moe_exec::{
 use crate::models::loader::load_embed_and_lm_head;
 use crate::models::nvme_cache::{NvmeStateCache, NVME_STAGE_CAP_BYTES};
 use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
+use crate::workspace_layout::{define_arena_workspace, ArenaLayout, ArenaPlanner};
 use crate::EngineError;
 
 use super::state::{
     MlaLayerWeights, MlaLoadOptions, MlaMlpWeights, MlaMoeState, MlaWorkspace,
     MLA_KV_BYTES_PER_TOK_LAYER, MLA_KV_GROUPS, MLA_KV_LORA_RANK, MLA_MAX_SPLITS, MLA_ROPE_DIM,
 };
+
+define_arena_workspace! {
+    /// Per-layer latent KV cache slices inside `kv_arena`.
+    struct MlaKvLayerSlices {
+        spec: MlaKvLayerSpec,
+        plan: MlaKvLayerPlan,
+        fields: {
+            kv_c_i8,
+            kv_c_sc,
+            kv_k_pe,
+        }
+    }
+}
+
+define_arena_workspace! {
+    /// Named GPU scratch slices for [`MlaWorkspace`] (exact reservation order).
+    struct MlaWsSlices {
+        spec: MlaWsSpec,
+        plan: MlaWsPlan,
+        fields: {
+            d_residual,
+            d_norm,
+            d_q_a,
+            d_q_a_norm,
+            d_q_b,
+            d_kv_a,
+            d_q_abs,
+            d_o_latent,
+            d_o_h,
+            d_proj_tmp,
+            d_mlp_gate,
+            d_mlp_up,
+            d_part_o,
+            d_part_m,
+            d_part_l,
+            d_router_ids,
+            d_router_wts,
+            d_router_keff,
+            d_hot_slots,
+            d_hot_wts,
+            d_hot_cnt,
+            d_moe_mid,
+            d_moe_pair_out,
+            d_y_cpu,
+        }
+    }
+}
 
 fn align_up(v: usize) -> usize {
     (v + VRAM_ARENA_ALIGN - 1) & !(VRAM_ARENA_ALIGN - 1)
@@ -297,48 +345,79 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
     };
 
     // 2. Allocate KV arena & workspace arena & RoPE buffers.
-    let mut kv_sizes = Vec::with_capacity(num_layers * 3);
-    for _ in 0..num_layers {
-        kv_sizes.extend_from_slice(&[
-            max_ctx * MLA_KV_LORA_RANK,
-            max_ctx * MLA_KV_GROUPS * 2,
-            max_ctx * MLA_ROPE_DIM * 2,
-        ]);
-    }
-    let (kv_arena, kv_slices) = alloc_arena_vec(&ctx, DeviceArena::new(), &kv_sizes)?;
+    let (kv_arena, kv_layers) = {
+        let mut planner = ArenaPlanner::default_arena();
+        let kv_spec = MlaKvLayerSpec {
+            kv_c_i8: max_ctx * MLA_KV_LORA_RANK,
+            kv_c_sc: max_ctx * MLA_KV_GROUPS * 2,
+            kv_k_pe: max_ctx * MLA_ROPE_DIM * 2,
+        };
+        let mut plans = Vec::with_capacity(num_layers);
+        for _ in 0..num_layers {
+            plans.push(planner.reserve_layout::<MlaKvLayerSlices>(kv_spec)?);
+        }
+        let materialized = planner.materialize(&ctx)?;
+        let layers = materialized.resolve_vec::<MlaKvLayerSlices>(plans)?;
+        (materialized.into_arena(), layers)
+    };
 
     let (
         ws_arena,
-        [d_residual, d_norm, d_q_a, d_q_a_norm, d_q_b, d_kv_a, d_q_abs, d_o_latent, d_o_h, d_proj_tmp, d_mlp_gate, d_mlp_up, d_part_o, d_part_m, d_part_l, d_router_ids, d_router_wts, d_router_keff, d_hot_slots, d_hot_wts, d_hot_cnt, d_moe_mid, d_moe_pair_out, d_y_cpu],
-    ) = alloc_arena_slices(
+        MlaWsSlices {
+            d_residual,
+            d_norm,
+            d_q_a,
+            d_q_a_norm,
+            d_q_b,
+            d_kv_a,
+            d_q_abs,
+            d_o_latent,
+            d_o_h,
+            d_proj_tmp,
+            d_mlp_gate,
+            d_mlp_up,
+            d_part_o,
+            d_part_m,
+            d_part_l,
+            d_router_ids,
+            d_router_wts,
+            d_router_keff,
+            d_hot_slots,
+            d_hot_wts,
+            d_hot_cnt,
+            d_moe_mid,
+            d_moe_pair_out,
+            d_y_cpu,
+        },
+    ) = MlaWsSlices::allocate(
         &ctx,
         DeviceArena::new(),
-        [
-            prefill_chunk_m * hidden * 2,
-            prefill_chunk_m * hidden * 2,
-            prefill_chunk_m * q_lora * 2,
-            prefill_chunk_m * q_lora * 2,
-            prefill_chunk_m * n_heads * d_qk * 2,
-            prefill_chunk_m * (kv_lora + MLA_ROPE_DIM) * 2,
-            prefill_chunk_m * n_heads * kv_lora * 2,
-            prefill_chunk_m * n_heads * kv_lora * 2,
-            prefill_chunk_m * n_heads * d_v * 2,
-            prefill_chunk_m * hidden * 2,
-            prefill_chunk_m * max_mlp_inter * 2,
-            prefill_chunk_m * max_mlp_inter * 2,
-            n_heads * MLA_MAX_SPLITS * kv_lora * 4,
-            n_heads * MLA_MAX_SPLITS * 4,
-            n_heads * MLA_MAX_SPLITS * 4,
-            prefill_chunk_m * top_k * 4,
-            prefill_chunk_m * top_k * 4,
-            prefill_chunk_m * 4,
-            top_k.max(16) * 4,
-            top_k.max(16) * 4,
-            16,
-            prefill_chunk_m * top_k * moe_inter * 2,
-            prefill_chunk_m * top_k * hidden * 2,
-            prefill_chunk_m * hidden * 2,
-        ],
+        MlaWsSpec {
+            d_residual: prefill_chunk_m * hidden * 2,
+            d_norm: prefill_chunk_m * hidden * 2,
+            d_q_a: prefill_chunk_m * q_lora * 2,
+            d_q_a_norm: prefill_chunk_m * q_lora * 2,
+            d_q_b: prefill_chunk_m * n_heads * d_qk * 2,
+            d_kv_a: prefill_chunk_m * (kv_lora + MLA_ROPE_DIM) * 2,
+            d_q_abs: prefill_chunk_m * n_heads * kv_lora * 2,
+            d_o_latent: prefill_chunk_m * n_heads * kv_lora * 2,
+            d_o_h: prefill_chunk_m * n_heads * d_v * 2,
+            d_proj_tmp: prefill_chunk_m * hidden * 2,
+            d_mlp_gate: prefill_chunk_m * max_mlp_inter * 2,
+            d_mlp_up: prefill_chunk_m * max_mlp_inter * 2,
+            d_part_o: n_heads * MLA_MAX_SPLITS * kv_lora * 4,
+            d_part_m: n_heads * MLA_MAX_SPLITS * 4,
+            d_part_l: n_heads * MLA_MAX_SPLITS * 4,
+            d_router_ids: prefill_chunk_m * top_k * 4,
+            d_router_wts: prefill_chunk_m * top_k * 4,
+            d_router_keff: prefill_chunk_m * 4,
+            d_hot_slots: top_k.max(16) * 4,
+            d_hot_wts: top_k.max(16) * 4,
+            d_hot_cnt: 16,
+            d_moe_mid: prefill_chunk_m * top_k * moe_inter * 2,
+            d_moe_pair_out: prefill_chunk_m * top_k * hidden * 2,
+            d_y_cpu: prefill_chunk_m * hidden * 2,
+        },
     )?;
 
     let (rope_cos_b, rope_sin_b) =
@@ -588,7 +667,7 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
                         && kv_a_proj.quant == WeightQuant::W4A16G128
                         && q_a_proj.w.addr + (qa_wb as u64) == kv_a_proj.w.addr
                         && q_a_proj.s.addr + (qa_sb as u64) == kv_a_proj.s.addr;
-                    let ks = &kv_slices[l * 3..l * 3 + 3];
+                    let kv = kv_layers[l];
                     layers.push(MlaLayerWeights {
                         in_norm,
                         q_a_proj,
@@ -602,9 +681,9 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
                         w_uk_t_sc,
                         o_proj,
                         post_norm,
-                        kv_c_i8: ks[0],
-                        kv_c_sc: ks[1],
-                        kv_k_pe: ks[2],
+                        kv_c_i8: kv.kv_c_i8,
+                        kv_c_sc: kv.kv_c_sc,
+                        kv_k_pe: kv.kv_k_pe,
                         dense_mlp,
                         shared_mlp,
                         router_w,

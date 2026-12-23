@@ -17,12 +17,45 @@ use crate::causal_target::{
 };
 use crate::flash_next::runtime_ops::pinned_addr;
 use crate::models::loader::upload_rope_tables_arena;
+use crate::workspace_layout::{define_arena_workspace, ArenaLayout};
 use crate::EngineError;
 
 use super::state::{
     DsparkLayerWeights, DsparkState, InklingRunner, INKLING_BATCH_M, INKLING_DSPARK_DRAFT_VOCAB,
     INKLING_UNPADDED_VOCAB,
 };
+
+define_arena_workspace! {
+    /// Named GPU scratch slices for [`DsparkState`] (exact reservation order).
+    struct DsparkWsSlices {
+        spec: DsparkWsSpec,
+        plan: DsparkWsPlan,
+        fields: {
+            d_rope_cos,
+            d_rope_sin,
+            d_taps,
+            d_mix,
+            d_kv_tmp,
+            d_f_ring,
+            d_block_x,
+            d_normed,
+            d_qkv,
+            d_attn_out,
+            d_gu,
+            d_swiglu,
+            d_c_f,
+            d_c_h,
+            d_state,
+            d_raw_rnn,
+            d_delta_h,
+            d_cand_val,
+            d_cand_tok_raw,
+            d_cand_tok,
+            d_cand_scores,
+            d_draft_toks,
+        }
+    }
+}
 
 impl InklingRunner {
     /// Loads the built-in 3-layer DSpark MTP drafter directly from `mtp.safetensors`
@@ -175,43 +208,41 @@ impl InklingRunner {
         // DSpark rotates the entire block even when only a short draft fits after the anchor.
         let rope_rows = self.max_ctx + b_sz - 1;
         let rope_bytes = rope_rows * half_d * 4;
-        let mut ws_arena = DeviceArena::for_device(&self.ctx);
-        let ws_allocs = reserve_array(
-            &mut ws_arena,
-            [
-                rope_bytes,
-                rope_bytes,
-                4 * INKLING_BATCH_M * hidden * 2,
-                3 * DSPARK_RING_SLOTS * hidden * 2,
-                DSPARK_RING_SLOTS * 2 * kv_dim * 2,
-                DSPARK_RING_SLOTS * hidden * 2,
-                b_sz * hidden * 2,
-                b_sz * hidden * 2,
-                b_sz * (q_dim + 2 * kv_dim) * 2,
-                b_sz * q_dim * 2,
-                b_sz * 2 * inter * 2,
-                b_sz * inter * 2,
-                3 * rank * 4,
-                k_max * 3 * rank * 4,
-                rank * 4,
-                3 * rank * 4,
-                hidden * 2,
-                k_max * DSPARK_CANDS * 4,
-                k_max * DSPARK_CANDS * 4,
-                k_max * DSPARK_CANDS * 4,
-                DSPARK_CANDS * 4,
-                b_sz * 4,
-            ],
+        let (mut ws_arena, w) = DsparkWsSlices::allocate(
+            &self.ctx,
+            DeviceArena::for_device(&self.ctx),
+            DsparkWsSpec {
+                d_rope_cos: rope_bytes,
+                d_rope_sin: rope_bytes,
+                d_taps: 4 * INKLING_BATCH_M * hidden * 2,
+                d_mix: 3 * DSPARK_RING_SLOTS * hidden * 2,
+                d_kv_tmp: DSPARK_RING_SLOTS * 2 * kv_dim * 2,
+                d_f_ring: DSPARK_RING_SLOTS * hidden * 2,
+                d_block_x: b_sz * hidden * 2,
+                d_normed: b_sz * hidden * 2,
+                d_qkv: b_sz * (q_dim + 2 * kv_dim) * 2,
+                d_attn_out: b_sz * q_dim * 2,
+                d_gu: b_sz * 2 * inter * 2,
+                d_swiglu: b_sz * inter * 2,
+                d_c_f: 3 * rank * 4,
+                d_c_h: k_max * 3 * rank * 4,
+                d_state: rank * 4,
+                d_raw_rnn: 3 * rank * 4,
+                d_delta_h: hidden * 2,
+                d_cand_val: k_max * DSPARK_CANDS * 4,
+                d_cand_tok_raw: k_max * DSPARK_CANDS * 4,
+                d_cand_tok: k_max * DSPARK_CANDS * 4,
+                d_cand_scores: DSPARK_CANDS * 4,
+                d_draft_toks: b_sz * 4,
+            },
         )?;
-        ws_arena.materialize(&self.ctx)?;
         let ws_vram_bytes = ws_arena.total_allocated_bytes() as u64;
-        let w = slices_array(&ws_arena, ws_allocs)?;
         upload_rope_tables_arena(
             &self.ctx,
             &mut ws_arena,
             list,
-            w[0],
-            w[1],
+            w.d_rope_cos,
+            w.d_rope_sin,
             rope_rows,
             self.cfg.head_dim as usize,
             dcfg.rope_theta,
@@ -219,10 +250,10 @@ impl InklingRunner {
             dcfg.rope_llama3,
             dcfg.rope_freqs.as_deref(),
         )?;
-        let fr_slab = ws_arena.slab_mut(w[5].alloc.slab_idx)?;
+        let fr_slab = ws_arena.slab_mut(w.d_f_ring.alloc.slab_idx)?;
         list.fill_zero_at(
             fr_slab,
-            w[5].alloc.offset + w[5].inner_off,
+            w.d_f_ring.alloc.offset + w.d_f_ring.inner_off,
             DSPARK_RING_SLOTS * hidden * 2,
             None,
             &[],
@@ -251,28 +282,28 @@ impl InklingRunner {
             d_rnn_bias: g_slices[7],
             d_hidden_out_w: g_slices[8],
             d_hidden_out_b: g_slices[9],
-            d_rope_cos: w[0],
-            d_rope_sin: w[1],
-            d_taps: w[2],
-            d_mix: w[3],
-            d_kv_tmp: w[4],
-            d_f_ring: w[5],
-            d_block_x: w[6],
-            d_normed: w[7],
-            d_qkv: w[8],
-            d_attn_out: w[9],
-            d_gu: w[10],
-            d_swiglu: w[11],
-            d_c_f: w[12],
-            d_c_h: w[13],
-            d_state: w[14],
-            d_raw_rnn: w[15],
-            d_delta_h: w[16],
-            d_cand_val: w[17],
-            d_cand_tok_raw: w[18],
-            d_cand_tok: w[19],
-            d_cand_scores: w[20],
-            d_draft_toks: w[21],
+            d_rope_cos: w.d_rope_cos,
+            d_rope_sin: w.d_rope_sin,
+            d_taps: w.d_taps,
+            d_mix: w.d_mix,
+            d_kv_tmp: w.d_kv_tmp,
+            d_f_ring: w.d_f_ring,
+            d_block_x: w.d_block_x,
+            d_normed: w.d_normed,
+            d_qkv: w.d_qkv,
+            d_attn_out: w.d_attn_out,
+            d_gu: w.d_gu,
+            d_swiglu: w.d_swiglu,
+            d_c_f: w.d_c_f,
+            d_c_h: w.d_c_h,
+            d_state: w.d_state,
+            d_raw_rnn: w.d_raw_rnn,
+            d_delta_h: w.d_delta_h,
+            d_cand_val: w.d_cand_val,
+            d_cand_tok_raw: w.d_cand_tok_raw,
+            d_cand_tok: w.d_cand_tok,
+            d_cand_scores: w.d_cand_scores,
+            d_draft_toks: w.d_draft_toks,
             draft_vocab,
             d_draft_lm_w,
             d_draft_lm_s,
