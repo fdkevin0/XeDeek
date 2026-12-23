@@ -850,10 +850,21 @@ fn eagle3_dual_rmsnorm_concat<S: ComputeSink + ?Sized>(
         (32, hidden / 32, HotKernel::Eagle3DualRmsnormConcatGeneric)
     };
     let kernel = catalog.hot_kernel(hot)?;
-    let args = xedeek_l0::launch_args![
-        ptr: h_state, ptr: embed, i32: hidden, ptr: hidden_ln_w, ptr: input_ln_w, ptr: qkv_in_2h,
-        opt: residual_out, i32: chunks, f32: 1.0f32 / (hidden as f32), f32: eps, bool: norm_before_residual,
-    ];
+    let params = xedeek_l0::Eagle3DualRmsnormConcatParams {
+        h_state,
+        embed,
+        hidden_ln_w,
+        input_ln_w,
+        qkv_in_2h,
+        residual_out: residual_out.unwrap_or(0),
+        hidden,
+        chunks,
+        inv_hidden: 1.0f32 / (hidden as f32),
+        eps,
+        norm_before_residual: u32::from(norm_before_residual),
+        pad: 0,
+    };
+    let args = xedeek_l0::launch_args![pod: &params.to_le_bytes()];
     sink.launch_kernel(
         kernel,
         GroupSize::d1(threads),

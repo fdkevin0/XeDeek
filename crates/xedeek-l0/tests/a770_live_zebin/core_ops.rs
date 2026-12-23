@@ -654,28 +654,29 @@ fn check_fused_qknorm_rope_kvwrite_case(
     let total_heads = (N_HEADS + 2 * N_KV_HEADS) as i32;
     let pos_imm = if use_dev_pos { 0 } else { POS_START as i32 };
     let pos_dev = use_dev_pos.then_some(d_pos.addr);
-    let args = xedeek_l0::launch_args![
-        i32: total_heads,
-        opt: pos_dev,
-        i32: pos_imm,
-        ptr: d_qkv.addr,
-        i32: QKV_DIM as i32,
-        i32: N_HEADS as i32,
-        if has_qk_norm => { opt: Some(d_q_norm.addr) },
-        ptr: d_cos.addr,
-        ptr: d_sin.addr,
-        if has_qk_norm => { f32: EPS },
-        ptr: d_q_out.addr,
-        i32: Q_DIM as i32,
-        i32: N_KV_HEADS as i32,
-        if has_qk_norm => { opt: Some(d_k_norm.addr) },
-        ptr: d_pt.addr,
-        ptr: d_k_pages.addr,
-        ptr: d_k_scales.addr,
-        i32: KV_DIM as i32,
-        ptr: d_v_pages.addr,
-        ptr: d_v_scales.addr,
-    ];
+    let params = xedeek_l0::FusedQknormRopeKvwriteParams {
+        qkv: d_qkv.addr,
+        q_norm: if has_qk_norm { d_q_norm.addr } else { 0 },
+        k_norm: if has_qk_norm { d_k_norm.addr } else { 0 },
+        rope_cos: d_cos.addr,
+        rope_sin: d_sin.addr,
+        q_out: d_q_out.addr,
+        page_table: d_pt.addr,
+        k_pages: d_k_pages.addr,
+        k_scales: d_k_scales.addr,
+        v_pages: d_v_pages.addr,
+        v_scales: d_v_scales.addr,
+        pos_start_dev: pos_dev.unwrap_or(0),
+        total_heads,
+        pos_start_imm: pos_imm,
+        qkv_dim: QKV_DIM as i32,
+        n_heads: N_HEADS as i32,
+        q_dim: Q_DIM as i32,
+        n_kv_heads: N_KV_HEADS as i32,
+        kv_dim: KV_DIM as i32,
+        eps: if has_qk_norm { EPS } else { 0.0 },
+    };
+    let args = xedeek_l0::launch_args![pod: &params.to_le_bytes()];
     let kernel = g
         .catalog
         .hot_kernel(HotKernel::FusedQknormRopeKvwrite { has_qk_norm, is_q4 })

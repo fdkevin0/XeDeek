@@ -274,55 +274,36 @@ inline sycl::event launch_fused_qknorm_rope_kvwrite_impl(
   const sycl::nd_range<2> grid(sycl::range<2>(static_cast<size_t>(m), global_h),
                                sycl::range<2>(1u, kLocal));
 
-  // Explicit capture lists lock all 4 variants' `.ze_info` payload_arguments order to canonical
-  // `(page_table, k_pages, k_scales, kv_dim, v_pages, v_scales)` matching `paged.rs`.
-  if constexpr (kHasQkNorm && !kIsQ4) {
-    return q.parallel_for(grid, [total_heads, pos_start_dev, pos_start_imm, qkv, qkv_dim, n_heads,
-                                 q_norm, rope_cos, rope_sin, eps, q_out, q_dim, n_kv_heads, k_norm,
-                                 page_table, k_pages, k_scales, kv_dim, v_pages,
-                                 v_scales](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-      fused_qknorm_rope_kvwrite_head<true, false>(item, total_heads, pos_start_dev, pos_start_imm,
-                                                  qkv, qkv_dim, n_heads, q_norm, rope_cos, rope_sin,
-                                                  eps, q_out, q_dim, n_kv_heads, k_norm, page_table,
-                                                  k_pages, k_scales, kv_dim, v_pages, v_scales);
-    });
-  } else if constexpr (!kHasQkNorm && !kIsQ4) {
-    (void)q_norm;
-    (void)k_norm;
-    (void)eps;
-    return q.parallel_for(
-        grid, [total_heads, pos_start_dev, pos_start_imm, qkv, qkv_dim, n_heads, rope_cos, rope_sin,
-               q_out, q_dim, n_kv_heads, page_table, k_pages, k_scales, kv_dim, v_pages,
-               v_scales](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-          fused_qknorm_rope_kvwrite_head<false, false>(
-              item, total_heads, pos_start_dev, pos_start_imm, qkv, qkv_dim, n_heads, nullptr,
-              rope_cos, rope_sin, 0.0f, q_out, q_dim, n_kv_heads, nullptr, page_table, k_pages,
-              k_scales, kv_dim, v_pages, v_scales);
-        });
-  } else if constexpr (kHasQkNorm && kIsQ4) {
-    return q.parallel_for(grid, [total_heads, pos_start_dev, pos_start_imm, qkv, qkv_dim, n_heads,
-                                 q_norm, rope_cos, rope_sin, eps, q_out, q_dim, n_kv_heads, k_norm,
-                                 page_table, k_pages, k_scales, kv_dim, v_pages,
-                                 v_scales](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-      fused_qknorm_rope_kvwrite_head<true, true>(item, total_heads, pos_start_dev, pos_start_imm,
-                                                 qkv, qkv_dim, n_heads, q_norm, rope_cos, rope_sin,
-                                                 eps, q_out, q_dim, n_kv_heads, k_norm, page_table,
-                                                 k_pages, k_scales, kv_dim, v_pages, v_scales);
-    });
-  } else {
-    (void)q_norm;
-    (void)k_norm;
-    (void)eps;
-    return q.parallel_for(
-        grid, [total_heads, pos_start_dev, pos_start_imm, qkv, qkv_dim, n_heads, rope_cos, rope_sin,
-               q_out, q_dim, n_kv_heads, page_table, k_pages, k_scales, kv_dim, v_pages,
-               v_scales](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-          fused_qknorm_rope_kvwrite_head<false, true>(
-              item, total_heads, pos_start_dev, pos_start_imm, qkv, qkv_dim, n_heads, nullptr,
-              rope_cos, rope_sin, 0.0f, q_out, q_dim, n_kv_heads, nullptr, page_table, k_pages,
-              k_scales, kv_dim, v_pages, v_scales);
-        });
-  }
+  const ::xedeek::FusedQknormRopeKvwriteParams p{
+      qkv,
+      kHasQkNorm ? q_norm : nullptr,
+      kHasQkNorm ? k_norm : nullptr,
+      rope_cos,
+      rope_sin,
+      q_out,
+      page_table,
+      k_pages,
+      k_scales,
+      v_pages,
+      v_scales,
+      pos_start_dev,
+      total_heads,
+      pos_start_imm,
+      qkv_dim,
+      n_heads,
+      q_dim,
+      n_kv_heads,
+      kv_dim,
+      kHasQkNorm ? eps : 0.0f,
+  };
+  return q.parallel_for(grid, [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+    fused_qknorm_rope_kvwrite_head<kHasQkNorm, kIsQ4>(
+        item, p.total_heads, p.pos_start_dev, p.pos_start_imm,
+        static_cast<const sycl::half*>(p.qkv), p.qkv_dim, p.n_heads, p.q_norm, p.rope_cos,
+        p.rope_sin, p.eps, static_cast<sycl::half*>(p.q_out), p.q_dim, p.n_kv_heads, p.k_norm,
+        p.page_table, p.k_pages, static_cast<sycl::half*>(p.k_scales), p.kv_dim, p.v_pages,
+        static_cast<sycl::half*>(p.v_scales));
+  });
 }
 
 template <int kThreadsPerRow, int kMaxChunks>
@@ -331,26 +312,40 @@ inline sycl::event launch_eagle3_dual_rmsnorm_concat_fast(
     const float* hidden_ln_w, sycl::half* qkv_in_2h, sycl::half* residual_out, int m, int hidden,
     float eps, bool norm_before_residual) {
   static_assert(kMaxChunks == 1 || kMaxChunks == 2);
-  const int chunks = hidden / 64;
-  const float inv_hidden = 1.0f / static_cast<float>(hidden);
+  const ::xedeek::Eagle3DualRmsnormConcatParams p{
+      h_state,
+      embed,
+      hidden_ln_w,
+      input_ln_w,
+      qkv_in_2h,
+      residual_out,
+      hidden,
+      hidden / 64,
+      1.0f / static_cast<float>(hidden),
+      eps,
+      norm_before_residual ? 1u : 0u,
+      0u,
+  };
   return q.parallel_for(
       sycl::nd_range<3>(sycl::range<3>(static_cast<size_t>(m), 2u, kThreadsPerRow),
                         sycl::range<3>(1u, 1u, kThreadsPerRow)),
-      [h_state, embed, hidden, hidden_ln_w, input_ln_w, qkv_in_2h, residual_out, chunks, inv_hidden,
-       eps, norm_before_residual](sycl::nd_item<3> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<3> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kThreadsPerRow * sizeof(float)>();
         const int tok = static_cast<int>(item.get_group(0));
         const int half_id = static_cast<int>(item.get_group(1));
         const int lid = static_cast<int>(item.get_local_id(2));
         const bool is_h = (half_id != 0);
-        const sycl::half* x_row = (is_h ? h_state : embed) + static_cast<size_t>(tok) * hidden;
-        const float* w_ptr = is_h ? hidden_ln_w : input_ln_w;
+        const sycl::half* x_row = static_cast<const sycl::half*>(is_h ? p.h_state : p.embed) +
+                                  static_cast<size_t>(tok) * p.hidden;
+        const float* w_ptr = is_h ? p.hidden_ln_w : p.input_ln_w;
         sycl::half* o_row =
-            qkv_in_2h + (static_cast<size_t>(tok) * 2u + static_cast<size_t>(half_id)) * hidden;
-        sycl::half* r_row = residual_out + static_cast<size_t>(tok) * hidden;
+            static_cast<sycl::half*>(p.qkv_in_2h) +
+            (static_cast<size_t>(tok) * 2u + static_cast<size_t>(half_id)) * p.hidden;
+        sycl::half* r_row =
+            static_cast<sycl::half*>(p.residual_out) + static_cast<size_t>(tok) * p.hidden;
         rmsnorm_fast_row<kThreadsPerRow, kMaxChunks, true>(
-            x_row, w_ptr, o_row, r_row, chunks, inv_hidden, eps, lid,
-            is_h && residual_out != nullptr, norm_before_residual);
+            x_row, w_ptr, o_row, r_row, p.chunks, p.inv_hidden, p.eps, lid,
+            is_h && p.residual_out != nullptr, p.norm_before_residual != 0u);
       });
 }
 
@@ -467,24 +462,40 @@ sycl::event launch_eagle3_dual_rmsnorm_concat(sycl::queue& q, const sycl::half* 
   constexpr int kThreadsPerRow = 32;
   const int chunks = hidden / 32;
   const float inv_hidden = 1.0f / static_cast<float>(hidden);
+  const ::xedeek::Eagle3DualRmsnormConcatParams p{
+      h_state,
+      embed,
+      hidden_ln_w,
+      input_ln_w,
+      qkv_in_2h,
+      residual_out,
+      hidden,
+      chunks,
+      inv_hidden,
+      eps,
+      norm_before_residual ? 1u : 0u,
+      0u,
+  };
   return q.parallel_for(
       sycl::nd_range<3>(sycl::range<3>(static_cast<size_t>(m), 2u, kThreadsPerRow),
                         sycl::range<3>(1u, 1u, kThreadsPerRow)),
-      [h_state, embed, hidden, hidden_ln_w, input_ln_w, qkv_in_2h, residual_out, chunks, inv_hidden,
-       eps, norm_before_residual](sycl::nd_item<3> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<3> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kThreadsPerRow * sizeof(float)>();
         const int tok = static_cast<int>(item.get_group(0));
         const int half_id = static_cast<int>(item.get_group(1));
         const int lid = static_cast<int>(item.get_local_id(2));
         const bool is_h = (half_id != 0);
-        const sycl::half* x_row = (is_h ? h_state : embed) + static_cast<size_t>(tok) * hidden;
-        const float* w_ptr = is_h ? hidden_ln_w : input_ln_w;
+        const sycl::half* x_row = static_cast<const sycl::half*>(is_h ? p.h_state : p.embed) +
+                                  static_cast<size_t>(tok) * p.hidden;
+        const float* w_ptr = is_h ? p.hidden_ln_w : p.input_ln_w;
         sycl::half* o_row =
-            qkv_in_2h + (static_cast<size_t>(tok) * 2u + static_cast<size_t>(half_id)) * hidden;
-        sycl::half* r_row = residual_out + static_cast<size_t>(tok) * hidden;
-        detail::rmsnorm_fallback_row<true, true>(x_row, w_ptr, o_row, r_row, chunks, inv_hidden,
-                                                 eps, lid, is_h && residual_out != nullptr,
-                                                 norm_before_residual);
+            static_cast<sycl::half*>(p.qkv_in_2h) +
+            (static_cast<size_t>(tok) * 2u + static_cast<size_t>(half_id)) * p.hidden;
+        sycl::half* r_row =
+            static_cast<sycl::half*>(p.residual_out) + static_cast<size_t>(tok) * p.hidden;
+        detail::rmsnorm_fallback_row<true, true>(x_row, w_ptr, o_row, r_row, p.chunks, p.inv_hidden,
+                                                 p.eps, lid, is_h && p.residual_out != nullptr,
+                                                 p.norm_before_residual != 0u);
       });
 }
 

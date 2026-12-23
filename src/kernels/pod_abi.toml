@@ -1,0 +1,130 @@
+# Single source of truth for host <-> device #[repr(C)] POD kernel ABI structs.
+# Regenerate C++ (`src/kernels/esimd_pod_abi_gen.hpp`) and Rust
+# (`crates/xedeek-l0/src/pack/pod_abi.rs`) via:
+#   python3 scripts/gen_kernel_pod_abi.py
+# Verified in offline CI by `scripts/check_kernel_abi.py`.
+
+[[structs]]
+name = "PlanarSplit3"
+doc = "40-byte by-value 3-way planar split output descriptor for W4A16_G128 linear kernels."
+by_value = true
+fields = [
+  { name = "y0", rust_name = "y0_addr", ty = "ptr", doc = "Base USM device address for split output 0." },
+  { name = "y1", rust_name = "y1_addr", ty = "ptr", doc = "Base USM device address for split output 1 (0 if unused)." },
+  { name = "y2", rust_name = "y2_addr", ty = "ptr", doc = "Base USM device address for split output 2 (0 if unused)." },
+  { name = "n0", ty = "i32", doc = "Output columns written to `y0`." },
+  { name = "n1", ty = "i32", doc = "Output columns written to `y1`." },
+  { name = "n2", ty = "i32", doc = "Output columns written to `y2`." },
+  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
+]
+
+[[structs]]
+name = "DeviceHotBatchMeta"
+doc = "13,860-byte device-side POD metadata for M=1..8 grouped hot-expert MoE dispatch."
+by_value = false
+cpp_consts = [
+  { name = "kMaxM", value = 8 },
+  { name = "kMaxTopK", value = 16 },
+  { name = "kMaxGroups", value = 128 },
+]
+fields = [
+  { name = "group_slots", ty = "i32", count = 128, doc = "Hot-bank slot index per active expert group." },
+  { name = "group_tok_cnt", ty = "i32", count = 128, doc = "Active token count per expert group." },
+  { name = "group_tok_ids", ty = "i32", count = 1024, doc = "Flattened token IDs `[group, local_idx]`." },
+  { name = "group_pair_ids", ty = "i32", count = 1024, doc = "Flattened `(token, topk)` pair IDs `[group, local_idx]`." },
+  { name = "group_tok_wts", ty = "f32", count = 1024, doc = "Flattened routing weights `[group, local_idx]`." },
+  { name = "tok_hot_cnt", ty = "i32", count = 8, doc = "Number of hot expert pairs per token." },
+  { name = "tok_hot_pair_ids", ty = "i32", count = 128, doc = "Flattened hot pair IDs `[tok, k]`." },
+  { name = "num_groups", ty = "i32", doc = "Total populated expert groups." },
+]
+
+[[structs]]
+name = "GdnReplayLayerPtrs"
+doc = "24-byte per-layer device pointer table entry for fused multi-layer GDN replay."
+by_value = true
+fields = [
+  { name = "conv_w", ty = "const_f32_ptr", doc = "Device pointer to `[4, channels]` FP32 conv weights." },
+  { name = "a_log", ty = "const_f32_ptr", doc = "Device pointer to `[num_v_heads]` FP32 log-decay." },
+  { name = "dt_bias", ty = "const_f32_ptr", doc = "Device pointer to `[num_v_heads]` FP32 dt bias." },
+]
+
+[[structs]]
+name = "QsaStepBuffer"
+doc = "16-byte device step buffer for QSA graph-captured indexer & sparse gather attention."
+by_value = true
+fields = [
+  { name = "pos", ty = "i32", doc = "Current token position (0-based)." },
+  { name = "n_kv", ty = "i32", doc = "Total KV tokens available (`pos + 1`)." },
+  { name = "n_bid", ty = "i32", doc = "Compressed indexer blocks (`ceil(n_kv / compress)`)." },
+  { name = "width", ty = "i32", doc = "Selected sparse KV token count written by indexer (`<= budget`)." },
+]
+
+[[structs]]
+name = "FusedQknormRopeKvwriteParams"
+doc = "128-byte by-value parameter block for `launch_fused_qknorm_rope_kvwrite_impl` (all 4 QK-norm/Q4 variants)."
+by_value = true
+fields = [
+  { name = "qkv", ty = "const_ptr", doc = "Input FP16 packed QKV buffer `[m, qkv_dim]`." },
+  { name = "q_norm", ty = "const_f32_ptr", doc = "Optional FP32 Q RMSNorm weights `[head_dim]` (0 if disabled)." },
+  { name = "k_norm", ty = "const_f32_ptr", doc = "Optional FP32 K RMSNorm weights `[head_dim]` (0 if disabled)." },
+  { name = "rope_cos", ty = "const_f32_ptr", doc = "FP32 RoPE cosine table `[max_ctx, half_dim]`." },
+  { name = "rope_sin", ty = "const_f32_ptr", doc = "FP32 RoPE sine table `[max_ctx, half_dim]`." },
+  { name = "q_out", ty = "ptr", doc = "Output FP16 rotated/normalized Q buffer `[m, q_dim]`." },
+  { name = "page_table", ty = "const_i32_ptr", doc = "Logical-to-physical KV page table (`int32_t[]`)." },
+  { name = "k_pages", ty = "i8_ptr", doc = "Quantized K paged cache storage (`int8_t[]`)." },
+  { name = "k_scales", ty = "ptr", doc = "FP16 K per-head quantization scales." },
+  { name = "v_pages", ty = "i8_ptr", doc = "Quantized V paged cache storage (`int8_t[]`)." },
+  { name = "v_scales", ty = "ptr", doc = "FP16 V per-head quantization scales." },
+  { name = "pos_start_dev", ty = "const_i32_ptr", doc = "Optional device pointer holding `pos_start` (`0` uses `pos_start_imm`)." },
+  { name = "total_heads", ty = "i32", doc = "Total heads processed per token (`n_heads + 2 * n_kv_heads`)." },
+  { name = "pos_start_imm", ty = "i32", doc = "Immediate starting token position when `pos_start_dev == 0`." },
+  { name = "qkv_dim", ty = "i32", doc = "Packed QKV row stride in FP16 elements (`q_dim + 2 * kv_dim`)." },
+  { name = "n_heads", ty = "i32", doc = "Number of query attention heads." },
+  { name = "q_dim", ty = "i32", doc = "Query output row stride in FP16 elements (`n_heads * 128`)." },
+  { name = "n_kv_heads", ty = "i32", doc = "Number of KV attention heads." },
+  { name = "kv_dim", ty = "i32", doc = "KV slice width in FP16 elements (`n_kv_heads * 128`)." },
+  { name = "eps", ty = "f32", doc = "RMSNorm epsilon." },
+]
+
+[[structs]]
+name = "Eagle3DualRmsnormConcatParams"
+doc = "72-byte by-value parameter block for `launch_eagle3_dual_rmsnorm_concat` (fast & generic variants)."
+by_value = true
+fields = [
+  { name = "h_state", ty = "const_ptr", doc = "Input FP16 target hidden state `[m, hidden]`." },
+  { name = "embed", ty = "const_ptr", doc = "Input FP16 token embedding `[m, hidden]`." },
+  { name = "hidden_ln_w", ty = "const_f32_ptr", doc = "FP32 hidden-state RMSNorm weights `[hidden]`." },
+  { name = "input_ln_w", ty = "const_f32_ptr", doc = "FP32 embedding RMSNorm weights `[hidden]`." },
+  { name = "qkv_in_2h", ty = "ptr", doc = "Output FP16 concatenated buffer `[m, 2 * hidden]`." },
+  { name = "residual_out", ty = "ptr", doc = "Optional FP16 residual output `[m, hidden]` (0 if unused)." },
+  { name = "hidden", ty = "i32", doc = "Hidden dimension per stream." },
+  { name = "chunks", ty = "i32", doc = "Vectorized chunks per row (`hidden / 64` fast or `hidden / 32` generic)." },
+  { name = "inv_hidden", ty = "f32", doc = "Precomputed `1.0f / hidden`." },
+  { name = "eps", ty = "f32", doc = "RMSNorm epsilon." },
+  { name = "norm_before_residual", ty = "u32", doc = "Non-zero to write post-norm hidden into `residual_out`." },
+  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
+]
+
+[[structs]]
+name = "RealPleGateConvAddParams"
+doc = "104-byte by-value parameter block for Layer-1 `launch_real_ple_gate_conv_add`."
+by_value = true
+fields = [
+  { name = "ple_key", ty = "const_ptr", doc = "Input FP16 PLE key tensor `[4, hidden]`." },
+  { name = "ple_val", ty = "const_ptr", doc = "Input FP16 PLE value tensor `[4, hidden]`." },
+  { name = "x_hc_inout", ty = "ptr", doc = "In-place FP16 4-stream HC tensor `[4, hidden]`." },
+  { name = "norm_key_w", ty = "const_f32_ptr", doc = "FP32 key RMSNorm weights `[4, hidden]`." },
+  { name = "norm_query_w", ty = "const_f32_ptr", doc = "FP32 query RMSNorm weights `[4, hidden]`." },
+  { name = "norm_conv_w", ty = "const_f32_ptr", doc = "FP32 conv RMSNorm weights `[4, hidden]`." },
+  { name = "conv_w", ty = "const_f32_ptr", doc = "FP32 dilated-3 Conv1D weights `[4, 4 * hidden]`." },
+  { name = "conv_hist", ty = "f32_ptr", doc = "FP32 10-slot conv history ring `[10, 4 * hidden]`." },
+  { name = "hc_h", ty = "u64", doc = "Total HC elements per ring slot (`4 * hidden`)." },
+  { name = "hidden", ty = "i32", doc = "Per-stream hidden size." },
+  { name = "slot_cur", ty = "i32", doc = "Current ring slot (`pos % 10`)." },
+  { name = "slot_m3", ty = "i32", doc = "Delayed ring slot `pos - 3` (`-1` if `< 0`)." },
+  { name = "slot_m6", ty = "i32", doc = "Delayed ring slot `pos - 6` (`-1` if `< 0`)." },
+  { name = "slot_m9", ty = "i32", doc = "Delayed ring slot `pos - 9` (`-1` if `< 0`)." },
+  { name = "inv_h", ty = "f32", doc = "Precomputed `1.0f / hidden`." },
+  { name = "eps", ty = "f32", doc = "RMSNorm epsilon." },
+  { name = "pad", ty = "u32", doc = "Explicit trailing alignment padding (must be 0)." },
+]

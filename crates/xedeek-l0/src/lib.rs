@@ -135,6 +135,10 @@ pub use nvfp4_ops::{
     MoeNvfp4GateUpArgs, MoeNvfp4GateUpGroupedArgs, Nvfp4Kernels,
 };
 pub use ops_common::clamp_split_k_pow2;
+pub use pack::pod_abi::{
+    Eagle3DualRmsnormConcatParams, FusedQknormRopeKvwriteParams, GdnReplayLayerPtrs, QsaStepBuffer,
+    RealPleGateConvAddParams, DEVICE_HOT_BATCH_META_BYTES,
+};
 pub use unit::{
     pack_filename_for_arch, resolve_kernels_path, resolve_kernels_path_for_arch, KernelUnit,
     BMG_G21_PACK_FILENAME, DEFAULT_PACK_FILENAME,

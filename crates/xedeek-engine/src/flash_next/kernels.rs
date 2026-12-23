@@ -230,11 +230,28 @@ pub fn real_ple_gate_conv_add<S: ComputeSink + ?Sized>(
         "real_ple_gate_conv_add invalid dims: hidden={hidden}, pos={pos}"
     );
     let sl = |d: i32| if pos >= d { (pos - d) % 10 } else { -1 };
+    let params = xedeek_l0::RealPleGateConvAddParams {
+        ple_key,
+        ple_val,
+        x_hc_inout,
+        norm_key_w,
+        norm_query_w,
+        norm_conv_w,
+        conv_w,
+        conv_hist,
+        hc_h: 4u64 * (hidden as u64),
+        hidden,
+        slot_cur: pos % 10,
+        slot_m3: sl(3),
+        slot_m6: sl(6),
+        slot_m9: sl(9),
+        inv_h: 1.0 / (hidden as f32),
+        eps,
+        pad: 0,
+    };
     dispatch_kernel!(
         catalog, sink, hot: HotKernel::RealPleGateConvAdd, 2d((16, 1), (1, 4)),
-        [i32: hidden, ptr: ple_key, ptr: x_hc_inout, ptr: norm_key_w, ptr: norm_query_w,
-         ptr: norm_conv_w, f32: 1.0 / (hidden as f32), f32: eps, ptr: ple_val, ptr: conv_hist,
-         i32: pos % 10, u64: 4u64 * (hidden as u64), i32: sl(3), i32: sl(6), i32: sl(9), ptr: conv_w]
+        [pod: &params.to_le_bytes()]
     )
 }
 

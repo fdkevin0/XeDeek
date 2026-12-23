@@ -681,13 +681,29 @@ pub fn fused_qknorm_rope_kvwrite<S: ComputeSink + ?Sized>(
         n_heads * DENSE_HEAD_DIM,
         n_kv_heads * DENSE_HEAD_DIM,
     );
-    let args = xedeek_l0::launch_args![
-        i32: total_heads, opt: pos_start_dev, i32: pos_start_imm, ptr: qkv, i32: q_dim + 2 * kv_dim,
-        i32: n_heads, if has_qk_norm => { opt: q_norm }, ptr: rope_cos, ptr: rope_sin,
-        if has_qk_norm => { f32: eps }, ptr: q_out, i32: q_dim, i32: n_kv_heads,
-        if has_qk_norm => { opt: k_norm },
-        ptr: page_table, ptr: k_pages, ptr: k_scales, i32: kv_dim, ptr: v_pages, ptr: v_scales,
-    ];
+    let params = xedeek_l0::FusedQknormRopeKvwriteParams {
+        qkv,
+        q_norm: if has_qk_norm { q_norm.unwrap_or(0) } else { 0 },
+        k_norm: if has_qk_norm { k_norm.unwrap_or(0) } else { 0 },
+        rope_cos,
+        rope_sin,
+        q_out,
+        page_table,
+        k_pages,
+        k_scales,
+        v_pages,
+        v_scales,
+        pos_start_dev: pos_start_dev.unwrap_or(0),
+        total_heads,
+        pos_start_imm,
+        qkv_dim: q_dim + 2 * kv_dim,
+        n_heads,
+        q_dim,
+        n_kv_heads,
+        kv_dim,
+        eps: if has_qk_norm { eps } else { 0.0 },
+    };
+    let args = xedeek_l0::launch_args![pod: &params.to_le_bytes()];
     sink.exec_2d(
         kernel,
         (8, 1),

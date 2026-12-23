@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 import sys
 
 ENUM_CHECKS = (
@@ -67,25 +68,6 @@ SPEC_CHECKS = (
         ),
     ),
 )
-POD_LAYOUTS = {
-    "PlanarSplit3": (40, 8, {"y0": 0, "y1": 8, "y2": 16, "n0": 24, "n1": 28, "n2": 32, "pad": 36}),
-    "DeviceHotBatchMeta": (
-        13860,
-        4,
-        {
-            "group_slots": 0,
-            "group_tok_cnt": 512,
-            "group_tok_ids": 1024,
-            "group_pair_ids": 5120,
-            "group_tok_wts": 9216,
-            "tok_hot_cnt": 13312,
-            "tok_hot_pair_ids": 13344,
-            "num_groups": 13856,
-        },
-    ),
-    "GdnReplayLayerPtrs": (24, 8, {"conv_w": 0, "a_log": 8, "dt_bias": 16}),
-    "QsaStepBuffer": (16, 4, {"pos": 0, "n_kv": 4, "n_bid": 8, "width": 12}),
-}
 
 
 def _read(root: str, rel: str) -> str:
@@ -151,38 +133,17 @@ def main() -> int:
                 f"W3A16G64Spec drift: C++ kZeroPoint={cpp_s.get('kZeroPoint')} vs Rust ZERO_POINT={rs_s.get('ZERO_POINT')}"
             )
 
-    for sname, (exp_sz, exp_al, exp_offs) in POD_LAYOUTS.items():
-        esc = re.escape(sname)
-        sz_m = re.search(rf"static_assert\s*\(\s*sizeof\s*\(\s*{esc}\s*\)\s*==\s*(\d+)\s*\)", abi)
-        al_m = re.search(rf"static_assert\s*\(\s*alignof\s*\(\s*{esc}\s*\)\s*==\s*(\d+)\s*\)", abi)
-        if not re.search(
-            rf"static_assert\s*\(\s*std::is_trivially_copyable_v\s*<\s*{esc}\s*>\s*\)", abi
-        ):
-            errors.append(
-                f"esimd_abi_types.hpp missing std::is_trivially_copyable_v<{sname}> static_assert"
-            )
-        got_sa = (int(sz_m.group(1)) if sz_m else None, int(al_m.group(1)) if al_m else None)
-        if got_sa != (exp_sz, exp_al):
-            errors.append(
-                f"esimd_abi_types.hpp {sname} size/align mismatch: got {got_sa}, expected ({exp_sz}, {exp_al})"
-            )
-        offs = {
-            m.group(1): int(m.group(2))
-            for m in re.finditer(
-                rf"static_assert\s*\(\s*offsetof\s*\(\s*{esc}\s*,\s*(\w+)\s*\)\s*==\s*(\d+)\s*\)",
-                abi,
-            )
-        }
-        if offs != exp_offs:
-            errors.append(
-                f"esimd_abi_types.hpp {sname} offsetof mismatch: got {offs}, expected {exp_offs}"
-            )
-
-    if "pub fn to_le_bytes(&self) -> [u8; 40]" not in _read(
-        root, "crates/xedeek-l0/src/ops/w4a16.rs"
-    ):
+    pod_check = subprocess.run(
+        [sys.executable, os.path.join(root, "scripts/gen_kernel_pod_abi.py"), "--check"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if pod_check.returncode != 0:
+        errors.append(pod_check.stderr.strip() or pod_check.stdout.strip())
+    if '#include "kernels/esimd_pod_abi_gen.hpp"' not in abi:
         errors.append(
-            "crates/xedeek-l0/src/ops/w4a16.rs PlanarSplit3::to_le_bytes must return [u8; 40]"
+            'src/kernels/esimd_abi_types.hpp must include "kernels/esimd_pod_abi_gen.hpp"'
         )
 
     sh_tus: set[str] = set()
@@ -213,7 +174,7 @@ def main() -> int:
         )
         return 1
     print(
-        f"Kernel ABI parity check PASSED (enums, W4/W3/Q8/NVFP4/MXFP4 quant specs, {len(POD_LAYOUTS)} POD layouts, {len(sh_tus)}-TU manifest)."
+        f"Kernel ABI parity check PASSED (enums, W4/W3/Q8/NVFP4/MXFP4/W4G32 quant specs, generated POD ABI, {len(sh_tus)}-TU manifest)."
     )
     return 0
 

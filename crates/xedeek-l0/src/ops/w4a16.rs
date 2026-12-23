@@ -34,19 +34,6 @@ define_args! {
         "Projection output mode." epilogue: F16Epilogue,
     }
 
-    /// 40-byte by-value split output descriptor matching C++ `PlanarSplit3` (`esimd_w4a16_gemv.cpp`).
-    #[repr(C)]
-    #[derive(PartialEq, Eq)]
-    pub struct PlanarSplit3 {
-        "Device address of the first planar output buffer." y0_addr: u64,
-        "Device address of the second planar output buffer." y1_addr: u64,
-        "Device address of the third planar output buffer." y2_addr: u64,
-        "Output width for `y0`." n0: i32,
-        "Output width for `y1`." n1: i32,
-        "Output width for `y2`." n2: i32,
-        "Trailing 4-byte C ABI alignment padding (always zero)." pad: u32,
-    }
-
     /// Typed arguments for [`W4a16Kernels::w4a16_linear_split`].
     pub struct W4a16LinearSplitArgs {
         "Input activations `[m, k]` FP16." x: u64,
@@ -102,6 +89,8 @@ define_args! {
     }
 }
 
+pub use crate::pack::pod_abi::PlanarSplit3;
+
 impl PlanarSplit3 {
     /// Construct a 3-way planar split output descriptor.
     #[inline]
@@ -116,33 +105,7 @@ impl PlanarSplit3 {
             pad: 0,
         }
     }
-
-    /// Serialize to the exact 40-byte C ABI representation expected by Level Zero.
-    pub fn to_le_bytes(&self) -> [u8; 40] {
-        let mut out = [0u8; 40];
-        out[0..8].copy_from_slice(&self.y0_addr.to_le_bytes());
-        out[8..16].copy_from_slice(&self.y1_addr.to_le_bytes());
-        out[16..24].copy_from_slice(&self.y2_addr.to_le_bytes());
-        out[24..28].copy_from_slice(&self.n0.to_le_bytes());
-        out[28..32].copy_from_slice(&self.n1.to_le_bytes());
-        out[32..36].copy_from_slice(&self.n2.to_le_bytes());
-        out[36..40].copy_from_slice(&self.pad.to_le_bytes());
-        out
-    }
 }
-
-// Compile-time ABI layout assertions matching `src/kernels/esimd_abi_types.hpp::PlanarSplit3`.
-const _: () = {
-    assert!(core::mem::size_of::<PlanarSplit3>() == 40);
-    assert!(core::mem::align_of::<PlanarSplit3>() == 8);
-    assert!(core::mem::offset_of!(PlanarSplit3, y0_addr) == 0);
-    assert!(core::mem::offset_of!(PlanarSplit3, y1_addr) == 8);
-    assert!(core::mem::offset_of!(PlanarSplit3, y2_addr) == 16);
-    assert!(core::mem::offset_of!(PlanarSplit3, n0) == 24);
-    assert!(core::mem::offset_of!(PlanarSplit3, n1) == 28);
-    assert!(core::mem::offset_of!(PlanarSplit3, n2) == 32);
-    assert!(core::mem::offset_of!(PlanarSplit3, pad) == 36);
-};
 
 define_kernel_facade!(
     /// Zero-cost borrowed facade for W4A16_G128 linear and planar-split GEMV/DPAS kernels.
