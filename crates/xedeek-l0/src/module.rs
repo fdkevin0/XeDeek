@@ -75,13 +75,73 @@ impl GroupCount {
 
 /// Type-erased kernel argument payload stored inline for `zeKernelSetArgumentValue`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum KernelArg {
+pub enum KernelArg {
     /// 64-bit USM device pointer (`void*`, 8 bytes; `0` for `nullptr`).
     DevicePtr(u64),
     /// Shared local memory (SLM) dynamic argument (`pArgValue == nullptr`, `argSize == bytes`).
     LocalMem(usize),
     /// Arbitrary POD scalar or by-value struct bytes.
     Scalar(Vec<u8>),
+}
+
+impl KernelArg {
+    /// Return the 64-bit USM device address if this argument is [`Self::DevicePtr`].
+    #[inline]
+    pub const fn as_device_ptr(&self) -> Option<u64> {
+        match *self {
+            Self::DevicePtr(addr) => Some(addr),
+            _ => None,
+        }
+    }
+
+    /// Return the dynamic SLM size in bytes if this argument is [`Self::LocalMem`].
+    #[inline]
+    pub const fn as_local_mem(&self) -> Option<usize> {
+        match *self {
+            Self::LocalMem(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    /// Return the raw by-value bytes if this argument is [`Self::Scalar`].
+    #[inline]
+    pub fn as_scalar_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Scalar(bytes) => Some(bytes.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Decode a native-endian 32-bit signed integer if this is a 4-byte [`Self::Scalar`].
+    #[inline]
+    pub fn as_i32(&self) -> Option<i32> {
+        let bytes: [u8; 4] = self.as_scalar_bytes()?.try_into().ok()?;
+        Some(i32::from_ne_bytes(bytes))
+    }
+
+    /// Decode a native-endian 64-bit unsigned integer if this is an 8-byte [`Self::Scalar`].
+    #[inline]
+    pub fn as_u64(&self) -> Option<u64> {
+        let bytes: [u8; 8] = self.as_scalar_bytes()?.try_into().ok()?;
+        Some(u64::from_ne_bytes(bytes))
+    }
+
+    /// Decode a native-endian 32-bit IEEE float if this is a 4-byte [`Self::Scalar`].
+    #[inline]
+    pub fn as_f32(&self) -> Option<f32> {
+        let bytes: [u8; 4] = self.as_scalar_bytes()?.try_into().ok()?;
+        Some(f32::from_ne_bytes(bytes))
+    }
+
+    /// Decode a boolean scalar if this is a 1-byte [`Self::Scalar`] containing `0` or `1`.
+    #[inline]
+    pub fn as_bool(&self) -> Option<bool> {
+        match self.as_scalar_bytes()? {
+            [0] => Some(false),
+            [1] => Some(true),
+            _ => None,
+        }
+    }
 }
 
 /// Ordered argument list for a Level Zero kernel dispatch.
@@ -191,9 +251,15 @@ impl LaunchArgs {
         self.args.is_empty()
     }
 
+    /// Borrow the ordered slice of bound [`KernelArg`] values.
+    #[inline]
+    pub fn args(&self) -> &[KernelArg] {
+        &self.args
+    }
+
     #[inline]
     pub(crate) fn as_slice(&self) -> &[KernelArg] {
-        &self.args
+        self.args()
     }
 }
 
@@ -390,11 +456,12 @@ impl Module {
         }
 
         Ok(Kernel {
-            module: Arc::clone(&self.inner),
+            module: Some(Arc::clone(&self.inner)),
             handle,
             name: name.to_owned(),
             execution_env: kinfo.execution_env.clone(),
             arg_schemas,
+            has_arg_schema: true,
         })
     }
 }
@@ -436,13 +503,15 @@ fn read_and_destroy_build_log(ctx: &L0Context, build_log: ze_module_build_log_ha
     text
 }
 
-/// RAII handle for a compiled Level Zero kernel (`ze_kernel_handle_t`).
+/// RAII handle for a compiled Level Zero kernel (`ze_kernel_handle_t`), or an offline
+/// synthetic kernel created for CPU-only mock dispatch verification.
 pub struct Kernel {
-    module: Arc<ModuleInner>,
+    module: Option<Arc<ModuleInner>>,
     handle: ze_kernel_handle_t,
     name: String,
     execution_env: ZeExecutionEnv,
     arg_schemas: Vec<ZeArgSchema>,
+    has_arg_schema: bool,
 }
 
 // SAFETY: Level Zero kernel handles are opaque driver objects safe to send across threads.
@@ -455,13 +524,96 @@ impl fmt::Debug for Kernel {
         f.debug_struct("Kernel")
             .field("name", &self.name)
             .field("handle", &self.handle)
+            .field("synthetic", &self.is_synthetic())
             .field("execution_env", &self.execution_env)
             .field("arg_count", &self.arg_schemas.len())
+            .field("has_arg_schema", &self.has_arg_schema)
             .finish_non_exhaustive()
     }
 }
 
 impl Kernel {
+    /// Construct an offline synthetic kernel without an explicit `.ze_info` argument schema.
+    ///
+    /// Synthetic kernels can be dispatched into [`crate::RecordingComputeSink`] for offline
+    /// testing and are rejected with [`L0Error::InvalidArgument`] if passed to a live
+    /// [`crate::ImmediateList`].
+    pub fn synthetic_untyped(name: impl Into<String>, execution_env: ZeExecutionEnv) -> Self {
+        Self {
+            module: None,
+            handle: ptr::null_mut(),
+            name: name.into(),
+            execution_env,
+            arg_schemas: Vec::new(),
+            has_arg_schema: false,
+        }
+    }
+
+    /// Construct an offline synthetic ESIMD (`simd_size == 1`) kernel without an argument schema.
+    pub fn synthetic_esimd(name: impl Into<String>) -> Self {
+        Self::synthetic_untyped(
+            name,
+            ZeExecutionEnv {
+                simd_size: 1,
+                ..ZeExecutionEnv::default()
+            },
+        )
+    }
+
+    /// Construct an offline synthetic kernel carrying an explicit `.ze_info` argument schema.
+    ///
+    /// Verifies that `arg_schemas` uses contiguous `0..N` `arg_index` values.
+    pub fn synthetic_with_schema(
+        name: impl Into<String>,
+        execution_env: ZeExecutionEnv,
+        arg_schemas: Vec<ZeArgSchema>,
+    ) -> L0Result<Self> {
+        let name = name.into();
+        for (expected, schema) in arg_schemas.iter().enumerate() {
+            let expected_idx = u32::try_from(expected)
+                .map_err(|_| L0Error::InvalidArgument("too many kernel arg schemas".into()))?;
+            if schema.arg_index != expected_idx {
+                return Err(L0Error::InvalidArgument(format!(
+                    "synthetic kernel `{name}` has non-contiguous arg_index {} (expected {expected_idx})",
+                    schema.arg_index
+                )));
+            }
+        }
+        Ok(Self {
+            module: None,
+            handle: ptr::null_mut(),
+            name,
+            execution_env,
+            arg_schemas,
+            has_arg_schema: true,
+        })
+    }
+
+    /// Construct an offline synthetic kernel directly from parsed `.ze_info` [`ZeKernelInfo`].
+    pub fn from_ze_kernel_info(info: &ZeKernelInfo) -> L0Result<Self> {
+        let arg_schemas = info.arg_schemas()?;
+        Ok(Self {
+            module: None,
+            handle: ptr::null_mut(),
+            name: info.name.clone(),
+            execution_env: info.execution_env.clone(),
+            arg_schemas,
+            has_arg_schema: true,
+        })
+    }
+
+    /// Returns `true` if this kernel is an offline synthetic handle (not backed by a live GPU driver).
+    #[inline]
+    pub const fn is_synthetic(&self) -> bool {
+        self.module.is_none()
+    }
+
+    /// Returns `true` if this kernel carries an explicit `.ze_info` argument schema to enforce.
+    #[inline]
+    pub const fn has_arg_schema(&self) -> bool {
+        self.has_arg_schema
+    }
+
     /// Kernel symbol name inside the `.zebin` module.
     #[inline]
     pub fn name(&self) -> &str {
@@ -486,8 +638,20 @@ impl Kernel {
                 "group size dimensions must be > 0, got {group_size:?}"
             )));
         }
+        let Some(module) = self.module.as_ref() else {
+            return Err(L0Error::InvalidArgument(format!(
+                "cannot launch synthetic kernel `{}` on a live Level Zero command list",
+                self.name
+            )));
+        };
+        if self.handle.is_null() {
+            return Err(L0Error::InvalidArgument(format!(
+                "kernel `{}` has a null Level Zero handle",
+                self.name
+            )));
+        }
         validate_launch_args(&self.name, &self.arg_schemas, args.as_slice())?;
-        let lib = &self.module.ctx.inner.lib;
+        let lib = &module.ctx.inner.lib;
         // SAFETY: `self.handle` is a live kernel handle and `group_size` dimensions are non-zero.
         let rc = unsafe {
             (lib.ze_kernel_set_group_size)(self.handle, group_size.x, group_size.y, group_size.z)
@@ -533,10 +697,12 @@ impl Kernel {
 
 impl Drop for Kernel {
     fn drop(&mut self) {
-        if !self.handle.is_null() {
-            // SAFETY: `self.module` keeps the parent `Module` alive until after destroy.
-            unsafe {
-                let _ = (self.module.ctx.inner.lib.ze_kernel_destroy)(self.handle);
+        if let Some(module) = self.module.as_ref() {
+            if !self.handle.is_null() {
+                // SAFETY: `module` keeps the parent `Module` alive until after destroy.
+                unsafe {
+                    let _ = (module.ctx.inner.lib.ze_kernel_destroy)(self.handle);
+                }
             }
         }
     }

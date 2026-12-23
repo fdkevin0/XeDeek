@@ -1,16 +1,21 @@
 //! Core [`KernelCatalog`] storage, `.zebin_pack` / `.o` loading, and dispatch sink traits.
 
+pub mod mock;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use self::mock::loop_ops_mock_kernels;
 use crate::cmdlist::{ImmediateList, L0Runtime};
 use crate::context::L0Context;
 use crate::error::{L0Error, L0Result};
 use crate::event::Event;
-use crate::hot_kernels::{build_hot_kernel_table, HotKernel, HOT_KERNEL_COUNT};
+use crate::hot_kernels::{
+    build_hot_kernel_table, synthesize_hot_mock_units, HotKernel, HOT_KERNEL_COUNT,
+};
 use crate::module::{GroupCount, GroupSize, Kernel, LaunchArgs, Module};
 use crate::unit::KernelUnit;
 use crate::zebin::ZebinBundle;
@@ -154,10 +159,12 @@ fn supports_indirect_slots<'a>(family: &str, names: impl IntoIterator<Item = &'a
 
 /// Native `.zebin` catalog over compiled ESIMD/SYCL kernel units.
 ///
-/// Supports eager full-catalog loading ([`Self::load_from_dir`] / [`Self::load_from_pack`])
-/// and selective per-family loading ([`Self::load_units_from_dir`]) with lazy on-demand init.
+/// Supports eager full-catalog loading ([`Self::load_from_dir`] / [`Self::load_from_pack`]),
+/// selective per-family loading ([`Self::load_units_from_dir`]) with lazy on-demand init, and
+/// offline CPU-only construction ([`Self::mock_all`], [`Self::from_mock_units`],
+/// [`Self::from_zebin_pack_offline`]) for testing without `libze_loader.so.1`.
 pub struct KernelCatalog {
-    ctx: L0Context,
+    ctx: Option<L0Context>,
     source: Option<LazyCatalogSource>,
     pub(crate) units: [OnceLock<UnitEntry>; KernelUnit::ALL.len()],
     unit_locks: [Mutex<()>; KernelUnit::ALL.len()],
@@ -168,6 +175,7 @@ impl fmt::Debug for KernelCatalog {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let loaded_units = self.units.iter().filter(|u| u.get().is_some()).count();
         f.debug_struct("KernelCatalog")
+            .field("offline", &self.is_offline())
             .field("loaded_units", &loaded_units)
             .field("total_kernels", &self.total_kernel_count())
             .finish_non_exhaustive()
@@ -175,6 +183,74 @@ impl fmt::Debug for KernelCatalog {
 }
 
 impl KernelCatalog {
+    /// Construct an offline catalog containing synthetic kernels for every [`HotKernel`] slot
+    /// across all [`KernelUnit`]s plus the non-hot `LoopOps` / `dspark` ESIMD kernels.
+    ///
+    /// Intended for CPU-only tests paired with [`crate::RecordingComputeSink`]. Requires no
+    /// `libze_loader.so.1` or Intel Arc GPU.
+    pub fn mock_all() -> Self {
+        let mut synth = synthesize_hot_mock_units();
+        synth[KernelUnit::LoopOps.id() as usize].extend(loop_ops_mock_kernels());
+        Self::from_mock_units(KernelUnit::ALL.into_iter().zip(synth))
+    }
+
+    /// Construct an offline catalog from caller-supplied synthetic [`Kernel`] lists per [`KernelUnit`].
+    ///
+    /// If the same [`KernelUnit`] appears multiple times in `units`, its kernels are concatenated
+    /// in iteration order. Pre-resolved [`HotKernel`] lookup slots are populated immediately.
+    pub fn from_mock_units(units: impl IntoIterator<Item = (KernelUnit, Vec<Kernel>)>) -> Self {
+        let mut grouped: [Option<Vec<Kernel>>; KernelUnit::ALL.len()] =
+            std::array::from_fn(|_| None);
+        for (unit, kernels) in units {
+            let slot = &mut grouped[unit.id() as usize];
+            match slot {
+                Some(existing) => existing.extend(kernels),
+                None => *slot = Some(kernels),
+            }
+        }
+        let catalog = Self::empty(None, None);
+        for (uid, kernels) in grouped.into_iter().enumerate() {
+            if let Some(kernels) = kernels {
+                let _ = catalog.units[uid].set(UnitEntry {
+                    _modules: Vec::new(),
+                    kernels,
+                });
+            }
+        }
+        catalog.populate_hot_kernels(None);
+        catalog
+    }
+
+    /// Construct an offline schema-enforced catalog directly from a parsed [`ZebinPack`]
+    /// without invoking `libze_loader.so.1` or creating GPU modules.
+    ///
+    /// Every resulting [`Kernel`] carries its parsed `.ze_info` execution environment and
+    /// [`crate::ZeArgSchema`] list so [`crate::RecordingComputeSink`] enforces full ABI parity.
+    pub fn from_zebin_pack_offline(pack: &ZebinPack) -> L0Result<Self> {
+        let catalog = Self::empty(None, None);
+        for (unit, bundle) in pack.iter_bundles() {
+            let entry = Self::build_unit_entry_offline(bundle)?;
+            let _ = catalog.units[unit.id() as usize].set(entry);
+        }
+        catalog.populate_hot_kernels(None);
+        Ok(catalog)
+    }
+
+    /// Construct an offline schema-enforced catalog containing a single [`ZebinBundle`] for `unit`.
+    pub fn from_zebin_bundle_offline(unit: KernelUnit, bundle: &ZebinBundle) -> L0Result<Self> {
+        let catalog = Self::empty(None, None);
+        let entry = Self::build_unit_entry_offline(bundle)?;
+        let _ = catalog.units[unit.id() as usize].set(entry);
+        catalog.populate_hot_kernels(None);
+        Ok(catalog)
+    }
+
+    /// Returns `true` if this catalog was constructed offline without a live [`L0Context`].
+    #[inline]
+    pub fn is_offline(&self) -> bool {
+        self.ctx.is_none()
+    }
+
     /// Load all units directly from a standalone `.zebin_pack` (`XZBP` v1) file.
     pub fn load_from_pack<C: AsL0Context + ?Sized>(
         runtime: &C,
@@ -226,7 +302,7 @@ impl KernelCatalog {
         }
         let eager_all = initial_units.len() == KernelUnit::ALL.len();
         let catalog = Self::empty(
-            ctx.clone(),
+            Some(ctx.clone()),
             (!eager_all).then(|| LazyCatalogSource::Pack(pack.clone())),
         );
         if eager_all {
@@ -244,7 +320,7 @@ impl KernelCatalog {
         Ok(catalog)
     }
 
-    fn empty(ctx: L0Context, source: Option<LazyCatalogSource>) -> Self {
+    fn empty(ctx: Option<L0Context>, source: Option<LazyCatalogSource>) -> Self {
         let hot_kernels = (0..HOT_KERNEL_COUNT)
             .map(|_| AtomicU32::new(HOT_UNSET))
             .collect::<Vec<_>>()
@@ -265,7 +341,7 @@ impl KernelCatalog {
     ) -> L0Result<Self> {
         let source = (initial_units != KernelUnit::ALL)
             .then(|| LazyCatalogSource::ObjectDir(dir.to_path_buf()));
-        let catalog = Self::empty(ctx.clone(), source);
+        let catalog = Self::empty(Some(ctx.clone()), source);
         for &unit in initial_units {
             let path = dir.join(unit.file_name());
             if KernelUnit::REQUIRED.contains(&unit) || path.try_exists()? {
@@ -308,12 +384,45 @@ impl KernelCatalog {
         })
     }
 
+    fn build_unit_entry_offline(bundle: &ZebinBundle) -> L0Result<UnitEntry> {
+        let mut kernels: Vec<Kernel> = Vec::new();
+        let mut by_name: HashMap<String, usize> = HashMap::new();
+
+        for blob in &bundle.blobs {
+            for kinfo in &blob.ze_info.kernels {
+                let is_esimd = kinfo.execution_env.simd_size == 1;
+                match by_name.get(&kinfo.name).copied() {
+                    None => {
+                        let kernel = Kernel::from_ze_kernel_info(kinfo)?;
+                        let idx = kernels.len();
+                        kernels.push(kernel);
+                        by_name.insert(kinfo.name.clone(), idx);
+                    }
+                    Some(idx) if kernels[idx].execution_env().simd_size != 1 && is_esimd => {
+                        kernels[idx] = Kernel::from_ze_kernel_info(kinfo)?;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+
+        Ok(UnitEntry {
+            _modules: Vec::new(),
+            kernels,
+        })
+    }
+
     fn install_unit_from_bundle(&self, unit: KernelUnit, bundle: &ZebinBundle) -> L0Result<()> {
         let uid = unit.id() as usize;
         if self.units[uid].get().is_some() {
             return Ok(());
         }
-        let entry = Self::build_unit_entry(&self.ctx, bundle)?;
+        let ctx = self.ctx.as_ref().ok_or_else(|| {
+            L0Error::InvalidArgument(
+                "cannot load live Level Zero module in an offline mock catalog".into(),
+            )
+        })?;
+        let entry = Self::build_unit_entry(ctx, bundle)?;
         let _ = self.units[uid].set(entry);
         Ok(())
     }
@@ -390,12 +499,17 @@ impl KernelCatalog {
         let Some(source) = self.source.as_ref() else {
             return Err(L0Error::Zebin(format!("kernel unit {unit:?} not loaded")));
         };
+        let ctx = self.ctx.as_ref().ok_or_else(|| {
+            L0Error::InvalidArgument(
+                "cannot lazily load live Level Zero module in an offline mock catalog".into(),
+            )
+        })?;
         match source {
             LazyCatalogSource::Pack(pack) => {
                 let bundle = pack.bundle_for(unit).ok_or_else(|| {
                     L0Error::Zebin(format!("kernel unit {unit:?} missing from zebin_pack"))
                 })?;
-                let entry = Self::build_unit_entry(&self.ctx, bundle)?;
+                let entry = Self::build_unit_entry(ctx, bundle)?;
                 let _ = self.units[uid].set(entry);
             }
             LazyCatalogSource::ObjectDir(dir) => {
@@ -404,7 +518,7 @@ impl KernelCatalog {
                     return Err(L0Error::Zebin(format!("kernel unit {unit:?} not loaded")));
                 }
                 let bundle = ZebinBundle::from_object_file(&path)?;
-                let entry = Self::build_unit_entry(&self.ctx, &bundle)?;
+                let entry = Self::build_unit_entry(ctx, &bundle)?;
                 let _ = self.units[uid].set(entry);
             }
         }

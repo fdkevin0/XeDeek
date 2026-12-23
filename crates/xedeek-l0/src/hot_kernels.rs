@@ -3,6 +3,7 @@
 
 use crate::module::Kernel;
 use crate::unit::KernelUnit as U;
+use crate::zebin::ZeExecutionEnv;
 
 const SK_W4A16: [i32; 5] = [1, 2, 4, 8, 16];
 const SK_MOE_GU: [i32; 3] = [1, 4, 8];
@@ -105,8 +106,11 @@ macro_rules! sub1 {
 }
 
 macro_rules! pred1 {
-    ($key:expr, $f:expr) => {
-        |t, u| t.pred($key, u, $f)
+    ($key:expr, env($mock:expr, $simd:expr, $slm:expr), $f:expr) => {
+        |t, u| t.pred_env($key, u, $mock, $simd, $slm, $f)
+    };
+    ($key:expr, $mock:expr, $f:expr) => {
+        |t, u| t.pred_esimd($key, u, $mock, $f)
     };
 }
 
@@ -160,7 +164,12 @@ hot_kernels! {
         |t, u| t.for_sk(u, &SK_MOE_DN, |sk_idx| H::MoeW3a16DownGroupedStage1 { sk_idx }, |sk| format!("launch_moe_w3a16_down_grouped_stage1ILi{sk}EE")),
     MoeW3a16DownReduceStage2 { vec64: bool } @ MoeW3a16 [2] => vec64 as usize ; |t, u| {
         for vec64 in [false, true] {
-            t.pred(H::MoeW3a16DownReduceStage2 { vec64 }, u, |k| is_esimd_sub(k, "launch_moe_w3a16_down_reduce_stage2ERN") && (k.name.ends_with("0_") != vec64));
+            let mock = if vec64 {
+                "_ZTS_mock_moe_slots_v1_abi_launch_moe_w3a16_down_reduce_stage2ERN_E_"
+            } else {
+                "_ZTS_mock_moe_slots_v1_abi_launch_moe_w3a16_down_reduce_stage2ERN_E0_"
+            };
+            t.pred_esimd(H::MoeW3a16DownReduceStage2 { vec64 }, u, mock, |k| is_esimd_sub(k, "launch_moe_w3a16_down_reduce_stage2ERN") && (k.name.ends_with("0_") != vec64));
         }
     },
 
@@ -183,7 +192,12 @@ hot_kernels! {
         |t, u| t.for_sk(u, &SK_MOE_DN_GRP, |sk_idx| H::MoeW4a16DownGroupedStage1 { sk_idx }, |sk| format!("launch_moe_w4a16_down_grouped_stage1ILi{sk}EE")),
     MoeW4a16DownReduceStage2 { vec64: bool } @ MoeW4a16 [2] => vec64 as usize ; |t, u| {
         for vec64 in [false, true] {
-            t.pred(H::MoeW4a16DownReduceStage2 { vec64 }, u, |k| is_esimd_sub(k, "launch_moe_w4a16_down_reduce_stage2ERN") && (k.name.ends_with("0_") != vec64));
+            let mock = if vec64 {
+                "_ZTS_mock_moe_slots_v1_abi_launch_moe_w4a16_down_reduce_stage2ERN_E_"
+            } else {
+                "_ZTS_mock_moe_slots_v1_abi_launch_moe_w4a16_down_reduce_stage2ERN_E0_"
+            };
+            t.pred_esimd(H::MoeW4a16DownReduceStage2 { vec64 }, u, mock, |k| is_esimd_sub(k, "launch_moe_w4a16_down_reduce_stage2ERN") && (k.name.ends_with("0_") != vec64));
         }
     },
     MoeW4a16DownReduceStage2HcInject { vec64: bool } @ MoeW4a16 [2] => vec64 as usize ; |t, u| {
@@ -223,20 +237,22 @@ hot_kernels! {
     MoeRouter512TopkStage1 { m_idx: usize } @ HcQsaPle [8] => m_idx ; |t, u| {
         for m_idx in 0..8 {
             let pat = format!("launch_moe_router_512_topk_implILi{}EE", m_idx + 1);
-            t.pred(H::MoeRouter512TopkStage1 { m_idx }, u, |k| is_esimd_sub(k, &pat) && k.name.ends_with("nd_itemILi1EEEE_"));
+            let mock = format!("_ZTS_mock_{pat}_nd_itemILi1EEEE_");
+            t.pred_esimd(H::MoeRouter512TopkStage1 { m_idx }, u, &mock, |k| is_esimd_sub(k, &pat) && k.name.ends_with("nd_itemILi1EEEE_"));
         }
     },
     MoeRouter512TopkStage2 { m_idx: usize } @ HcQsaPle [8] => m_idx ; |t, u| {
         for m_idx in 0..8 {
             let pat = format!("launch_moe_router_512_topk_implILi{}EE", m_idx + 1);
-            t.pred(H::MoeRouter512TopkStage2 { m_idx }, u, |k| is_esimd_sub(k, &pat) && k.name.ends_with("nd_itemILi1EEEE0_"));
+            let mock = format!("_ZTS_mock_{pat}_nd_itemILi1EEEE0_");
+            t.pred_esimd(H::MoeRouter512TopkStage2 { m_idx }, u, &mock, |k| is_esimd_sub(k, &pat) && k.name.ends_with("nd_itemILi1EEEE0_"));
         }
     },
     MoeRouter512TopkM2Stage2Meta @ HcQsaPle ; sub1!(H::MoeRouter512TopkM2Stage2Meta, "launch_moe_router_512_topk_m2_stage2_metaERN"),
     MoeRouter512TopkMbStage2Meta { m_idx: usize } @ HcQsaPle [2] => m_idx ;
         |t, u| t.for_range(u, 3..=4, |m_idx| H::MoeRouter512TopkMbStage2Meta { m_idx }, |m| format!("launch_moe_router_512_topk_mb_stage2_meta_implILi{m}EE")),
-    MoeRouter512TopkPrefillStage1 @ HcQsaPle ; pred1!(H::MoeRouter512TopkPrefillStage1, |k| is_esimd_sub(k, "launch_moe_router_512_topk_prefill") && k.name.contains("nd_itemILi2E")),
-    MoeRouter512TopkPrefillStage2 @ HcQsaPle ; pred1!(H::MoeRouter512TopkPrefillStage2, |k| is_esimd_sub(k, "launch_moe_router_512_topk_prefill") && k.name.contains("nd_itemILi1E")),
+    MoeRouter512TopkPrefillStage1 @ HcQsaPle ; pred1!(H::MoeRouter512TopkPrefillStage1, "_ZTS_mock_launch_moe_router_512_topk_prefill_nd_itemILi2EEEE_", |k| is_esimd_sub(k, "launch_moe_router_512_topk_prefill") && k.name.contains("nd_itemILi2E")),
+    MoeRouter512TopkPrefillStage2 @ HcQsaPle ; pred1!(H::MoeRouter512TopkPrefillStage2, "_ZTS_mock_launch_moe_router_512_topk_prefill_nd_itemILi1EEEE_", |k| is_esimd_sub(k, "launch_moe_router_512_topk_prefill") && k.name.contains("nd_itemILi1E")),
     MoeRouterStage1WithSharedGu { m_idx: usize } @ HcQsaPle [4] => m_idx ;
         |t, u| t.for_range(u, 1..=4, |m_idx| H::MoeRouterStage1WithSharedGu { m_idx }, |m| format!("launch_moe_router_stage1_with_shared_gu_implILi{m}EE")),
     MoeRouterStage1SharedGuGateM1 @ HcQsaPle ; sub1!(H::MoeRouterStage1SharedGuGateM1, "launch_moe_router_stage1_shared_gu_gate_m1ERN"),
@@ -245,10 +261,10 @@ hot_kernels! {
     RealPleGateConvAdd @ HcQsaPle ; sub1!(H::RealPleGateConvAdd, "launch_real_ple_gate_conv_addERN"),
     QsaIndexerPrepQk @ HcQsaPle ; sub1!(H::QsaIndexerPrepQk, "launch_qsa_indexer_prep_qkERN"),
     QsaIndexerPrepQkBatched @ HcQsaPle ; sub1!(H::QsaIndexerPrepQkBatched, "launch_qsa_indexer_prep_qk_batchedERN"),
-    QsaIndexerScoreTopkStage1 @ HcQsaPle ; pred1!(H::QsaIndexerScoreTopkStage1, |k| k.simd_size == 1 && k.slm_size == 0 && k.name.contains("launch_qsa_indexer_score_topkER")),
-    QsaIndexerScoreTopkStage2 @ HcQsaPle ; pred1!(H::QsaIndexerScoreTopkStage2, |k| k.simd_size == 1 && k.slm_size > 0 && k.name.contains("launch_qsa_indexer_score_topkER")),
-    QsaIndexerScoreTopkBatchedStage1 @ HcQsaPle ; pred1!(H::QsaIndexerScoreTopkBatchedStage1, |k| k.simd_size == 1 && k.slm_size == 0 && k.name.contains("launch_qsa_indexer_score_topk_batchedER")),
-    QsaIndexerScoreTopkBatchedStage2 @ HcQsaPle ; pred1!(H::QsaIndexerScoreTopkBatchedStage2, |k| k.simd_size == 1 && k.slm_size > 0 && k.name.contains("launch_qsa_indexer_score_topk_batchedER")),
+    QsaIndexerScoreTopkStage1 @ HcQsaPle ; pred1!(H::QsaIndexerScoreTopkStage1, env("_ZTS_mock_launch_qsa_indexer_score_topkERN_s1_", 1, 0), |k| k.simd_size == 1 && k.slm_size == 0 && k.name.contains("launch_qsa_indexer_score_topkER")),
+    QsaIndexerScoreTopkStage2 @ HcQsaPle ; pred1!(H::QsaIndexerScoreTopkStage2, env("_ZTS_mock_launch_qsa_indexer_score_topkERN_s2_", 1, 1024), |k| k.simd_size == 1 && k.slm_size > 0 && k.name.contains("launch_qsa_indexer_score_topkER")),
+    QsaIndexerScoreTopkBatchedStage1 @ HcQsaPle ; pred1!(H::QsaIndexerScoreTopkBatchedStage1, env("_ZTS_mock_launch_qsa_indexer_score_topk_batchedERN_s1_", 1, 0), |k| k.simd_size == 1 && k.slm_size == 0 && k.name.contains("launch_qsa_indexer_score_topk_batchedER")),
+    QsaIndexerScoreTopkBatchedStage2 @ HcQsaPle ; pred1!(H::QsaIndexerScoreTopkBatchedStage2, env("_ZTS_mock_launch_qsa_indexer_score_topk_batchedERN_s2_", 1, 1024), |k| k.simd_size == 1 && k.slm_size > 0 && k.name.contains("launch_qsa_indexer_score_topk_batchedER")),
 
     // GatedDeltanet
     GdnConv1dSilu { has_bias: bool } @ GatedDeltanet [2] => has_bias as usize ;
@@ -267,13 +283,15 @@ hot_kernels! {
     GdnChunkedPrefillStageA { gate_idx: usize } @ GatedDeltanet [3] => gate_idx ; |t, u| {
         for (gate_idx, (gc, gf)) in GATES.into_iter().enumerate() {
             let pat = format!("launch_gdn_chunked_prefill_implILNS_12AttnGateTypeE{gc}ELb{gf}EE");
-            t.pred(H::GdnChunkedPrefillStageA { gate_idx }, u, |k| is_esimd_sub(k, &pat) && k.name.contains("nd_itemILi2E"));
+            let mock = format!("_ZTS_mock_{pat}_nd_itemILi2EEEE_");
+            t.pred_esimd(H::GdnChunkedPrefillStageA { gate_idx }, u, &mock, |k| is_esimd_sub(k, &pat) && k.name.contains("nd_itemILi2E"));
         }
     },
     GdnChunkedPrefillStageB { gate_idx: usize } @ GatedDeltanet [3] => gate_idx ; |t, u| {
         for (gate_idx, (gc, gf)) in GATES.into_iter().enumerate() {
             let pat = format!("launch_gdn_chunked_prefill_implILNS_12AttnGateTypeE{gc}ELb{gf}EE");
-            t.pred(H::GdnChunkedPrefillStageB { gate_idx }, u, |k| is_esimd_sub(k, &pat) && k.name.contains("nd_itemILi1E"));
+            let mock = format!("_ZTS_mock_{pat}_nd_itemILi1EEEE_");
+            t.pred_esimd(H::GdnChunkedPrefillStageB { gate_idx }, u, &mock, |k| is_esimd_sub(k, &pat) && k.name.contains("nd_itemILi1E"));
         }
     },
     GdnRestoreAndReplay36l @ GatedDeltanet ; sub1!(H::GdnRestoreAndReplay36l, "launch_gdn_restore_and_replay_36l_implILb1EE"),
@@ -304,7 +322,7 @@ hot_kernels! {
     RmsnormFast { idx: usize } @ NormsRope [4] => idx ;
         |t, u| t.for_pairs(u, &RMS_FAST, |idx| H::RmsnormFast { idx }, |th, mc| format!("launch_rmsnorm_fastILi{th}ELi{mc}EE")),
     RmsnormGeneric @ NormsRope ; sub1!(H::RmsnormGeneric, "launch_rmsnormERN"),
-    ResidualAddF16 @ NormsRope ; pred1!(H::ResidualAddF16, |k| is_esimd_sub(k, "launch_residual_add_f16") && k.name.contains("nd_itemILi1EEEE_")),
+    ResidualAddF16 @ NormsRope ; pred1!(H::ResidualAddF16, "_ZTS_mock_launch_residual_add_f16_nd_itemILi1EEEE_", |k| is_esimd_sub(k, "launch_residual_add_f16") && k.name.contains("nd_itemILi1EEEE_")),
     FusedQknormRopeKvwrite { has_qk_norm: bool, is_q4: bool } @ NormsRope [4] => (has_qk_norm as usize) * 2 + is_q4 as usize ; |t, u| {
         for has_qk_norm in [false, true] {
             for is_q4 in [false, true] {
@@ -312,22 +330,22 @@ hot_kernels! {
             }
         }
     },
-    CaptureAuxSlice @ NormsRope ; pred1!(H::CaptureAuxSlice, |k| is_esimd_sub(k, "launch_capture_aux_slice") && k.name.contains("nd_itemILi2EEEE_")),
+    CaptureAuxSlice @ NormsRope ; pred1!(H::CaptureAuxSlice, "_ZTS_mock_launch_capture_aux_slice_nd_itemILi2EEEE_", |k| is_esimd_sub(k, "launch_capture_aux_slice") && k.name.contains("nd_itemILi2EEEE_")),
     Eagle3DualRmsnormConcatFast { idx: usize } @ NormsRope [4] => idx ;
         |t, u| t.for_pairs(u, &RMS_FAST, |idx| H::Eagle3DualRmsnormConcatFast { idx }, |th, mc| format!("launch_eagle3_dual_rmsnorm_concat_fastILi{th}ELi{mc}EE")),
     Eagle3DualRmsnormConcatGeneric @ NormsRope ; sub1!(H::Eagle3DualRmsnormConcatGeneric, "launch_eagle3_dual_rmsnorm_concatERN"),
 
     // EmbedSample
     DenseF16 @ EmbedSample ; sub1!(H::DenseF16, "launch_dense_f16ERN"),
-    EmbedLookup @ EmbedSample ; pred1!(H::EmbedLookup, |k| k.name == "_ZTSZN6xedeek7kernels19launch_embed_lookupERN4sycl3_V15queueEPKNS2_6detail9half_impl4halfEPKiPS7_iiEUlNS2_7nd_itemILi1EEEE_"),
-    GpuArgmaxF16Single @ EmbedSample ; pred1!(H::GpuArgmaxF16Single, |k| is_esimd_sub(k, "launch_gpu_argmax_f16") && k.name.contains("nd_itemILi2EEEE0_")),
-    GpuArgmaxF16Stage1 @ EmbedSample ; pred1!(H::GpuArgmaxF16Stage1, |k| is_esimd_sub(k, "launch_gpu_argmax_f16") && k.name.ends_with("nd_itemILi2EEEE_")),
-    GpuArgmaxF16Stage2 @ EmbedSample ; pred1!(H::GpuArgmaxF16Stage2, |k| is_esimd_sub(k, "launch_gpu_argmax_f16") && k.name.ends_with("nd_itemILi1EEEE_")),
-    GpuArgmaxF32Single @ EmbedSample ; pred1!(H::GpuArgmaxF32Single, |k| is_esimd_sub(k, "launch_gpu_argmax_f32") && k.name.contains("nd_itemILi2EEEE0_")),
-    GpuArgmaxF32Stage1 @ EmbedSample ; pred1!(H::GpuArgmaxF32Stage1, |k| is_esimd_sub(k, "launch_gpu_argmax_f32") && k.name.ends_with("nd_itemILi2EEEE_")),
-    GpuArgmaxF32Stage2 @ EmbedSample ; pred1!(H::GpuArgmaxF32Stage2, |k| is_esimd_sub(k, "launch_gpu_argmax_f32") && k.name.ends_with("nd_itemILi1EEEE_")),
-    F16ToF32Vec8 @ EmbedSample ; pred1!(H::F16ToF32Vec8, |k| k.name.contains("launch_f16_to_f32") && k.name.contains("nd_item")),
-    F16ToF32Scalar @ EmbedSample ; pred1!(H::F16ToF32Scalar, |k| k.name.contains("launch_f16_to_f32") && !k.name.contains("nd_item") && !k.name.contains("Rounded")),
+    EmbedLookup @ EmbedSample ; pred1!(H::EmbedLookup, env("_ZTSZN6xedeek7kernels19launch_embed_lookupERN4sycl3_V15queueEPKNS2_6detail9half_impl4halfEPKiPS7_iiEUlNS2_7nd_itemILi1EEEE_", 16, 0), |k| k.name == "_ZTSZN6xedeek7kernels19launch_embed_lookupERN4sycl3_V15queueEPKNS2_6detail9half_impl4halfEPKiPS7_iiEUlNS2_7nd_itemILi1EEEE_"),
+    GpuArgmaxF16Single @ EmbedSample ; pred1!(H::GpuArgmaxF16Single, "_ZTS_mock_launch_gpu_argmax_f16_nd_itemILi2EEEE0_", |k| is_esimd_sub(k, "launch_gpu_argmax_f16") && k.name.contains("nd_itemILi2EEEE0_")),
+    GpuArgmaxF16Stage1 @ EmbedSample ; pred1!(H::GpuArgmaxF16Stage1, "_ZTS_mock_launch_gpu_argmax_f16_nd_itemILi2EEEE_", |k| is_esimd_sub(k, "launch_gpu_argmax_f16") && k.name.ends_with("nd_itemILi2EEEE_")),
+    GpuArgmaxF16Stage2 @ EmbedSample ; pred1!(H::GpuArgmaxF16Stage2, "_ZTS_mock_launch_gpu_argmax_f16_nd_itemILi1EEEE_", |k| is_esimd_sub(k, "launch_gpu_argmax_f16") && k.name.ends_with("nd_itemILi1EEEE_")),
+    GpuArgmaxF32Single @ EmbedSample ; pred1!(H::GpuArgmaxF32Single, "_ZTS_mock_launch_gpu_argmax_f32_nd_itemILi2EEEE0_", |k| is_esimd_sub(k, "launch_gpu_argmax_f32") && k.name.contains("nd_itemILi2EEEE0_")),
+    GpuArgmaxF32Stage1 @ EmbedSample ; pred1!(H::GpuArgmaxF32Stage1, "_ZTS_mock_launch_gpu_argmax_f32_nd_itemILi2EEEE_", |k| is_esimd_sub(k, "launch_gpu_argmax_f32") && k.name.ends_with("nd_itemILi2EEEE_")),
+    GpuArgmaxF32Stage2 @ EmbedSample ; pred1!(H::GpuArgmaxF32Stage2, "_ZTS_mock_launch_gpu_argmax_f32_nd_itemILi1EEEE_", |k| is_esimd_sub(k, "launch_gpu_argmax_f32") && k.name.ends_with("nd_itemILi1EEEE_")),
+    F16ToF32Vec8 @ EmbedSample ; pred1!(H::F16ToF32Vec8, env("_ZTS_mock_launch_f16_to_f32_nd_itemILi1EEEE_", 16, 0), |k| k.name.contains("launch_f16_to_f32") && k.name.contains("nd_item")),
+    F16ToF32Scalar @ EmbedSample ; pred1!(H::F16ToF32Scalar, env("_ZTS_mock_launch_f16_to_f32_scalar_", 16, 0), |k| k.name.contains("launch_f16_to_f32") && !k.name.contains("nd_item") && !k.name.contains("Rounded")),
     Q8LmHeadVerify { m_idx: usize, sk4: bool } @ EmbedSample [14] => m_idx * 2 + sk4 as usize ;
         |t, u| t.for_range_bool(u, 2..=8, |m_idx, sk4| H::Q8LmHeadVerify { m_idx, sk4 }, |m, sk4| format!("launch_q8_lm_head_verify_slmILi{m}ELi{}EE", if sk4 { 4 } else { 2 })),
     Q8LmHeadSlm { sk4: bool } @ EmbedSample [2] => sk4 as usize ;
@@ -341,7 +359,7 @@ hot_kernels! {
         |t, u| t.for_sk(u, &SK_Q8_LINEAR, |split_k_idx| H::Q8G128GateUpSiluF16 { split_k_idx }, |sk| format!("launch_q8_g128_gate_up_silu_f16_slmILi{sk}EE")),
 
     // Dflash2
-    GpuTopk64LogitsF16 @ Dflash2 ; pred1!(H::GpuTopk64LogitsF16, |k| is_esimd_sub(k, "launch_gpu_topk64_logits_impl") && k.name.contains("half")),
+    GpuTopk64LogitsF16 @ Dflash2 ; pred1!(H::GpuTopk64LogitsF16, "_ZTS_mock_launch_gpu_topk64_logits_implIhalfE", |k| is_esimd_sub(k, "launch_gpu_topk64_logits_impl") && k.name.contains("half")),
     GpuTopk64LogitsF32 @ Dflash2 ; sub1!(H::GpuTopk64LogitsF32, "launch_gpu_topk64_logits_implIfE"),
     Dflash2KvAppend @ Dflash2 ; sub1!(H::Dflash2KvAppend, "launch_dflash2_kv_appendERN"),
     Dflash2RmsnormF32ToF16 { idx: usize } @ Dflash2 [3] => idx ;
@@ -360,12 +378,14 @@ hot_kernels! {
     },
     Dflash2TopkCandidatesStage1 { is_f16: bool } @ Dflash2 [2] => is_f16 as usize ; |t, u| {
         for (is_f16, pat) in [(false, "launch_dflash2_topk_candidatesERN"), (true, "launch_dflash2_topk_candidates_f16ERN")] {
-            t.pred(H::Dflash2TopkCandidatesStage1 { is_f16 }, u, |k| is_esimd_sub(k, pat) && !k.name.ends_with("0_"));
+            let mock = format!("_ZTS_mock_{pat}_E_");
+            t.pred_esimd(H::Dflash2TopkCandidatesStage1 { is_f16 }, u, &mock, |k| is_esimd_sub(k, pat) && !k.name.ends_with("0_"));
         }
     },
     Dflash2TopkCandidatesStage2 { is_f16: bool } @ Dflash2 [2] => is_f16 as usize ; |t, u| {
         for (is_f16, pat) in [(false, "launch_dflash2_topk_candidatesERN"), (true, "launch_dflash2_topk_candidates_f16ERN")] {
-            t.pred(H::Dflash2TopkCandidatesStage2 { is_f16 }, u, |k| is_esimd_sub(k, pat) && k.name.ends_with("0_"));
+            let mock = format!("_ZTS_mock_{pat}_E0_");
+            t.pred_esimd(H::Dflash2TopkCandidatesStage2 { is_f16 }, u, &mock, |k| is_esimd_sub(k, pat) && k.name.ends_with("0_"));
         }
     },
     Dflash2SelectorGates @ Dflash2 ; sub1!(H::Dflash2SelectorGates, "launch_dflash2_selector_gatesERN"),
@@ -531,39 +551,112 @@ fn is_esimd_sub(m: KernelMeta<'_>, sub: &str) -> bool {
     m.simd_size == 1 && m.name.contains(sub)
 }
 
-struct HotTable<'a> {
-    units: &'a [Vec<KernelMeta<'a>>; U::ALL.len()],
-    slots: Vec<Option<(u8, u16)>>,
-    #[cfg(test)]
-    touched: Vec<u32>,
+enum HotTableTarget<'a> {
+    Resolve {
+        units: &'a [Vec<KernelMeta<'a>>; U::ALL.len()],
+        slots: Vec<Option<(u8, u16)>>,
+        #[cfg(test)]
+        touched: Vec<u32>,
+    },
+    Synthesize {
+        units: Box<[Vec<Kernel>; U::ALL.len()]>,
+    },
 }
+
+struct HotTable<'a>(HotTableTarget<'a>);
 
 impl<'a> HotTable<'a> {
     fn new(units: &'a [Vec<KernelMeta<'a>>; U::ALL.len()]) -> Self {
-        Self {
+        Self(HotTableTarget::Resolve {
             units,
             slots: vec![None; HOT_KERNEL_COUNT],
             #[cfg(test)]
             touched: vec![0; HOT_KERNEL_COUNT],
+        })
+    }
+
+    fn synthesizer() -> Self {
+        Self(HotTableTarget::Synthesize {
+            units: Box::new(std::array::from_fn(|_| Vec::new())),
+        })
+    }
+
+    fn pred_env(
+        &mut self,
+        key: HotKernel,
+        unit: U,
+        mock_name: &str,
+        mock_simd: u32,
+        mock_slm: u32,
+        mut f: impl FnMut(KernelMeta<'_>) -> bool,
+    ) {
+        let uid = unit.id() as usize;
+        match &mut self.0 {
+            HotTableTarget::Resolve {
+                units,
+                slots,
+                #[cfg(test)]
+                touched,
+            } => {
+                let idx = key.index();
+                #[cfg(test)]
+                {
+                    touched[idx] += 1;
+                }
+                slots[idx] = units[uid]
+                    .iter()
+                    .copied()
+                    .find(|&m| f(m))
+                    .map(|m| (uid as u8, m.idx as u16));
+            }
+            HotTableTarget::Synthesize { units } => {
+                let idx = units[uid].len();
+                debug_assert!(
+                    f(KernelMeta {
+                        idx,
+                        name: mock_name,
+                        simd_size: mock_simd,
+                        slm_size: mock_slm,
+                    }),
+                    "synthetic mock kernel `{mock_name}` for {key:?} did not match its own predicate"
+                );
+                units[uid].push(Kernel::synthetic_untyped(
+                    mock_name,
+                    ZeExecutionEnv {
+                        simd_size: mock_simd,
+                        slm_size: mock_slm,
+                        ..ZeExecutionEnv::default()
+                    },
+                ));
+            }
         }
     }
 
-    fn pred(&mut self, key: HotKernel, unit: U, mut f: impl FnMut(KernelMeta<'_>) -> bool) {
-        let idx = key.index();
-        #[cfg(test)]
-        {
-            self.touched[idx] += 1;
-        }
-        let uid = unit.id() as usize;
-        self.slots[idx] = self.units[uid]
-            .iter()
-            .copied()
-            .find(|&m| f(m))
-            .map(|m| (uid as u8, m.idx as u16));
+    fn pred_esimd(
+        &mut self,
+        key: HotKernel,
+        unit: U,
+        mock_name: &str,
+        f: impl FnMut(KernelMeta<'_>) -> bool,
+    ) {
+        self.pred_env(key, unit, mock_name, 1, 0, f);
     }
 
     fn sub(&mut self, key: HotKernel, unit: U, pat: &str) {
-        self.pred(key, unit, |k| is_esimd_sub(k, pat));
+        match &mut self.0 {
+            HotTableTarget::Resolve { .. } => {
+                self.pred_env(key, unit, "", 1, 0, |k| is_esimd_sub(k, pat));
+            }
+            HotTableTarget::Synthesize { .. } => {
+                let prefix = if matches!(unit, U::MoeW3a16 | U::MoeW4a16) {
+                    "moe_slots_v1_abi_"
+                } else {
+                    ""
+                };
+                let mock_name = format!("_ZTS_mock_{prefix}{pat}");
+                self.pred_env(key, unit, &mock_name, 1, 0, |k| is_esimd_sub(k, pat));
+            }
+        }
     }
 
     fn for_sk(&mut self, u: U, sks: &[i32], key: impl Fn(usize) -> H, pat: impl Fn(i32) -> String) {
@@ -653,12 +746,29 @@ impl<'a> HotTable<'a> {
     }
 
     fn finish(self) -> Vec<Option<(u8, u16)>> {
-        #[cfg(test)]
-        assert!(
-            self.touched.iter().all(|&c| c == 1),
-            "HotKernel table must resolve every slot exactly once"
-        );
-        self.slots
+        match self.0 {
+            HotTableTarget::Resolve {
+                slots,
+                #[cfg(test)]
+                touched,
+                ..
+            } => {
+                #[cfg(test)]
+                assert!(
+                    touched.iter().all(|&c| c == 1),
+                    "HotKernel table must resolve every slot exactly once"
+                );
+                slots
+            }
+            HotTableTarget::Synthesize { .. } => Vec::new(),
+        }
+    }
+
+    fn finish_synthesized(self) -> [Vec<Kernel>; U::ALL.len()] {
+        match self.0 {
+            HotTableTarget::Synthesize { units } => *units,
+            HotTableTarget::Resolve { .. } => std::array::from_fn(|_| Vec::new()),
+        }
     }
 }
 
@@ -676,6 +786,13 @@ pub(crate) fn build_hot_kernel_table(units: &[&[Kernel]; U::ALL.len()]) -> Vec<O
             .collect()
     });
     resolve_hot_table_from_meta(&meta)
+}
+
+/// Synthesize one untyped offline [`Kernel`] per [`HotKernel`] slot across all compilation units.
+pub(crate) fn synthesize_hot_mock_units() -> [Vec<Kernel>; U::ALL.len()] {
+    let mut t = HotTable::synthesizer();
+    resolve_all(&mut t);
+    t.finish_synthesized()
 }
 
 fn resolve_hot_table_from_meta(
@@ -798,5 +915,29 @@ mod tests {
             KernelUnit::W4a16Gemv
         );
         assert_eq!(HotKernel::MlaRopeKvWrite.unit(), KernelUnit::Mla);
+    }
+
+    #[test]
+    fn synthesize_hot_mock_units_resolves_every_slot_uniquely() {
+        use std::collections::HashSet;
+
+        let synth = synthesize_hot_mock_units();
+        let unit_slices: [&[Kernel]; KernelUnit::ALL.len()] =
+            std::array::from_fn(|uid| synth[uid].as_slice());
+        let table = build_hot_kernel_table(&unit_slices);
+        assert_eq!(table.len(), HOT_KERNEL_COUNT);
+
+        let mut seen = HashSet::with_capacity(HOT_KERNEL_COUNT);
+        for (slot_idx, entry) in table.iter().enumerate() {
+            let pair = entry.unwrap_or_else(|| {
+                panic!("HotKernel slot {slot_idx} failed to resolve against synthesized mock units")
+            });
+            assert!(
+                seen.insert(pair),
+                "HotKernel slot {slot_idx} collided on mock kernel {pair:?} (`{}`)",
+                synth[usize::from(pair.0)][usize::from(pair.1)].name()
+            );
+        }
+        assert_eq!(seen.len(), HOT_KERNEL_COUNT);
     }
 }
