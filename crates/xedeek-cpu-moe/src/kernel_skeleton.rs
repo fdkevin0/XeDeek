@@ -25,6 +25,22 @@ pub(crate) struct TileRange {
     pub(crate) k: usize,
 }
 
+/// Batched FP32 input activations and group biases for one projection call.
+#[derive(Clone, Copy)]
+pub(crate) struct BatchX<'a> {
+    pub(crate) rows: &'a [&'a [f32]],
+    pub(crate) bias: &'a [&'a [f32]],
+}
+
+/// Output accumulation target for `down_proj` micro-kernels.
+pub(crate) struct DownAccum<'a> {
+    pub(crate) token_indices: &'a [usize],
+    pub(crate) route_weights: &'a [f32],
+    pub(crate) y: &'a mut [f32],
+    pub(crate) hidden: usize,
+    pub(crate) acc: bool,
+}
+
 /// Decode and verification share a reduction tree. Prompt evaluation keeps
 /// the historical grouping so cache contents and greedy baselines remain stable.
 #[derive(Clone, Copy)]
@@ -158,36 +174,43 @@ pub(crate) fn run_gu(
     fmt: MoeWeightFormat,
     x: &[f32],
     xb: &[f32],
-    qw: &[u32],
-    sc: &[u16],
+    w: TileWeights<'_>,
     mid: &mut [f32],
-    tb: usize,
-    te: usize,
-    hidden: usize,
+    r: TileRange,
 ) {
-    let fmt = Projection::Decode(fmt);
-    run_gu_batch_slices(isa, fmt, &[x], &[xb], qw, sc, &mut [mid], tb, te, hidden);
+    let x_rows = [x];
+    let xb_rows = [xb];
+    run_gu_batch_slices(
+        isa,
+        Projection::Decode(fmt),
+        BatchX {
+            rows: &x_rows,
+            bias: &xb_rows,
+        },
+        w,
+        &mut [mid],
+        r,
+    );
 }
 
 pub(crate) fn run_gu_batch_slices(
     isa: CpuMoeIsa,
     fmt: Projection,
-    x: &[&[f32]],
-    xb: &[&[f32]],
-    qw: &[u32],
-    sc: &[u16],
+    x: BatchX<'_>,
+    w: TileWeights<'_>,
     mid_slices: &mut [&mut [f32]],
-    tb: usize,
-    te: usize,
-    hidden: usize,
+    r: TileRange,
 ) {
-    let w = TileWeights { qw, sc };
-    let r = TileRange {
-        begin: tb,
-        end: te,
-        k: hidden,
-    };
-    by_fmt!(fmt, eval_gu_batch_slices, isa, x, xb, w, mid_slices, r);
+    by_fmt!(
+        fmt,
+        eval_gu_batch_slices,
+        isa,
+        x.rows,
+        x.bias,
+        w,
+        mid_slices,
+        r
+    );
 }
 
 pub(crate) fn run_dn(
@@ -195,57 +218,34 @@ pub(crate) fn run_dn(
     fmt: MoeWeightFormat,
     m: &[f32],
     mb: &[f32],
-    qw: &[u32],
-    sc: &[u16],
-    y: &mut [f32],
-    rw: f32,
-    acc: bool,
-    tb: usize,
-    te: usize,
-    inter: usize,
+    w: TileWeights<'_>,
+    out: DownAccum<'_>,
+    r: TileRange,
 ) {
-    let h = y.len();
+    let m_rows = [m];
+    let mb_rows = [mb];
     run_dn_batch(
         isa,
         Projection::Decode(fmt),
-        &[m],
-        &[mb],
-        &[0],
-        &[rw],
-        qw,
-        sc,
-        y,
-        h,
-        acc,
-        tb,
-        te,
-        inter,
+        BatchX {
+            rows: &m_rows,
+            bias: &mb_rows,
+        },
+        w,
+        out,
+        r,
     );
 }
 
 pub(crate) fn run_dn_batch(
     isa: CpuMoeIsa,
     fmt: Projection,
-    m: &[&[f32]],
-    mb: &[&[f32]],
-    toks: &[usize],
-    rws: &[f32],
-    qw: &[u32],
-    sc: &[u16],
-    y: &mut [f32],
-    h: usize,
-    acc: bool,
-    tb: usize,
-    te: usize,
-    inter: usize,
+    m: BatchX<'_>,
+    w: TileWeights<'_>,
+    out: DownAccum<'_>,
+    r: TileRange,
 ) {
-    let w = TileWeights { qw, sc };
-    let r = TileRange {
-        begin: tb,
-        end: te,
-        k: inter,
-    };
-    by_fmt!(fmt, eval_dn_batch, isa, m, mb, toks, rws, w, y, h, acc, r);
+    by_fmt!(fmt, eval_dn_batch, isa, m, w, out, r);
 }
 
 #[inline]
@@ -311,16 +311,19 @@ pub(crate) fn eval_gu_batch_slices<K: QuantKernel>(
 
 pub(crate) fn eval_dn_batch<K: QuantKernel>(
     isa: CpuMoeIsa,
-    mid_ptrs: &[&[f32]],
-    midb_ptrs: &[&[f32]],
-    token_indices: &[usize],
-    route_weights: &[f32],
+    m: BatchX<'_>,
     w: TileWeights<'_>,
-    y_accum_batch: &mut [f32],
-    hidden: usize,
-    acc: bool,
+    out: DownAccum<'_>,
     r: TileRange,
 ) {
+    let (mid_ptrs, midb_ptrs) = (m.rows, m.bias);
+    let (token_indices, route_weights, y_accum_batch, hidden, acc) = (
+        out.token_indices,
+        out.route_weights,
+        out.y,
+        out.hidden,
+        out.acc,
+    );
     let (num_kg, qw_s, sc_s) = tile_strides::<K>(r.k);
     assert!(r.k.is_multiple_of(K::GRP) && r.begin <= r.end);
     if r.begin == r.end || mid_ptrs.is_empty() {
@@ -342,14 +345,18 @@ pub(crate) fn eval_dn_batch<K: QuantKernel>(
     let isa = isa.clamp_to_supported();
     #[cfg(target_arch = "x86_64")]
     dispatch_isa_chunks!(isa, mid_ptrs.len(), dn_avx512, dn_avx2, K, |off, end| (
-        &mid_ptrs[off..end],
-        &midb_ptrs[off..end],
-        &token_indices[off..end],
-        &route_weights[off..end],
+        BatchX {
+            rows: &mid_ptrs[off..end],
+            bias: &midb_ptrs[off..end],
+        },
         w,
-        y_accum_batch,
-        hidden,
-        acc,
+        DownAccum {
+            token_indices: &token_indices[off..end],
+            route_weights: &route_weights[off..end],
+            y: y_accum_batch,
+            hidden,
+            acc,
+        },
         r,
     ));
     let _ = isa;
@@ -450,17 +457,20 @@ unsafe fn store_dn_avx512(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
 unsafe fn dn_avx512<K: QuantKernel, const CNT: usize>(
-    mid_ptrs: &[&[f32]],
-    midb_ptrs: &[&[f32]],
-    token_indices: &[usize],
-    route_weights: &[f32],
+    m: BatchX<'_>,
     w: TileWeights<'_>,
-    y_accum: &mut [f32],
-    hidden: usize,
-    acc: bool,
+    out: DownAccum<'_>,
     r: TileRange,
 ) {
     use core::arch::x86_64::_mm512_set1_ps;
+    let (mid_ptrs, midb_ptrs) = (m.rows, m.bias);
+    let (token_indices, route_weights, y_accum, hidden, acc) = (
+        out.token_indices,
+        out.route_weights,
+        out.y,
+        out.hidden,
+        out.acc,
+    );
     let mp: [*const f32; CNT] = std::array::from_fn(|j| mid_ptrs[j].as_ptr());
     let mbp: [*const f32; CNT] = std::array::from_fn(|j| midb_ptrs[j].as_ptr());
     let rws: [_; CNT] = std::array::from_fn(|j| _mm512_set1_ps(route_weights[j]));
@@ -645,19 +655,22 @@ unsafe fn gu_avx2<K: QuantKernel, const CNT: usize>(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,f16c,fma")]
 unsafe fn dn_avx2<K: QuantKernel, const CNT: usize>(
-    mid_ptrs: &[&[f32]],
-    midb_ptrs: &[&[f32]],
-    token_indices: &[usize],
-    route_weights: &[f32],
+    m: BatchX<'_>,
     w: TileWeights<'_>,
-    y_accum: &mut [f32],
-    hidden: usize,
-    acc: bool,
+    out: DownAccum<'_>,
     r: TileRange,
 ) {
     use core::arch::x86_64::{
         _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_storeu_ps,
     };
+    let (mid_ptrs, midb_ptrs) = (m.rows, m.bias);
+    let (token_indices, route_weights, y_accum, hidden, acc) = (
+        out.token_indices,
+        out.route_weights,
+        out.y,
+        out.hidden,
+        out.acc,
+    );
     let (num_kg, qw_s, sc_s) = tile_strides::<K>(r.k);
     let mp: [*const f32; CNT] = std::array::from_fn(|j| mid_ptrs[j].as_ptr());
     let mbp: [*const f32; CNT] = std::array::from_fn(|j| midb_ptrs[j].as_ptr());
@@ -724,7 +737,22 @@ pub(crate) fn assert_batch_len_1_and_9_parity<K: QuantKernel>(qw_fill: u32, bias
     };
     let run_dn = |isa, ms: &[&[f32]], mbs: &[&[f32]], toks: &[usize], wts: &[f32]| {
         let mut out = vec![0.0f32; ms.len() * dim];
-        eval_dn_batch::<K>(isa, ms, mbs, toks, wts, dn_w, &mut out, dim, true, r);
+        eval_dn_batch::<K>(
+            isa,
+            BatchX {
+                rows: ms,
+                bias: mbs,
+            },
+            dn_w,
+            DownAccum {
+                token_indices: toks,
+                route_weights: wts,
+                y: &mut out,
+                hidden: dim,
+                acc: true,
+            },
+            r,
+        );
         out
     };
 

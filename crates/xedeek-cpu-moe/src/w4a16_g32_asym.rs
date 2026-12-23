@@ -349,7 +349,9 @@ unsafe fn accum_w4a16_g32_asym_half_kg_avx2<const CNT: usize>(
 #[cfg(test)]
 mod tests {
     use super::W4A16G32AsymKernel;
-    use crate::kernel_skeleton::{assert_batch_len_1_and_9_parity, run_dn};
+    use crate::kernel_skeleton::{
+        assert_batch_len_1_and_9_parity, run_dn, DownAccum, TileRange, TileWeights,
+    };
     use crate::simd_util::prepare_x_f32;
     use crate::types::{CpuMoeIsa, MoeWeightFormat};
     use xedeek_core::quant::f32_to_f16_bits;
@@ -385,14 +387,19 @@ mod tests {
                 fmt,
                 &x_f32,
                 &x_sum,
-                &qw,
-                &sm,
-                &mut y,
-                1.0,
-                false,
-                0,
-                n / 16,
-                k,
+                TileWeights { qw: &qw, sc: &sm },
+                DownAccum {
+                    token_indices: &[0],
+                    route_weights: &[1.0],
+                    y: &mut y,
+                    hidden: n,
+                    acc: false,
+                },
+                TileRange {
+                    begin: 0,
+                    end: n / 16,
+                    k,
+                },
             );
             y
         };

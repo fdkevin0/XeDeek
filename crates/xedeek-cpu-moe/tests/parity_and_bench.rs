@@ -128,13 +128,11 @@ fn ref_linear_m1(
 }
 
 fn ref_expert_accum(
-    gu_fmt: MoeWeightFormat,
-    dn_fmt: MoeWeightFormat,
+    (gu_fmt, dn_fmt): (MoeWeightFormat, MoeWeightFormat),
     x_f16: &[u16],
     ex: &OwnedExpert,
     rw: f32,
-    hidden: usize,
-    inter: usize,
+    (hidden, inter): (usize, usize),
     y_accum: &mut [f64],
 ) {
     let gu_out = ref_linear_m1(gu_fmt, x_f16, &ex.gu_qw, &ex.gu_sc, 2 * inter, hidden);
@@ -155,27 +153,23 @@ fn ref_expert_accum(
 }
 
 fn ref_batch_groups(
-    gu_fmt: MoeWeightFormat,
-    dn_fmt: MoeWeightFormat,
+    fmts: (MoeWeightFormat, MoeWeightFormat),
     x_f16: &[u16],
     m: usize,
     experts: &[OwnedExpert],
     groups: &[CpuExpertBatchGroup<'_>],
-    hidden: usize,
-    inter: usize,
+    (hidden, inter): (usize, usize),
 ) -> Vec<f64> {
     let mut ref_y = vec![0.0f64; m * hidden];
     for (g_idx, grp) in groups.iter().enumerate() {
         for j in 0..grp.num_tokens {
             let tok = grp.token_indices[j];
             ref_expert_accum(
-                gu_fmt,
-                dn_fmt,
+                fmts,
                 &x_f16[tok * hidden..(tok + 1) * hidden],
                 &experts[g_idx],
                 grp.route_weights[j],
-                hidden,
-                inter,
+                (hidden, inter),
                 &mut ref_y[tok * hidden..(tok + 1) * hidden],
             );
         }
@@ -314,7 +308,7 @@ fn run_parity_suite(gu_fmt: MoeWeightFormat, dn_fmt: MoeWeightFormat, seed: u64)
 
     let mut ref_m1 = vec![0.0f64; H];
     for (ex, &w) in experts.iter().zip(wts.iter()) {
-        ref_expert_accum(gu_fmt, dn_fmt, &x_m1, ex, w, H, I, &mut ref_m1);
+        ref_expert_accum((gu_fmt, dn_fmt), &x_m1, ex, w, (H, I), &mut ref_m1);
     }
     let (eng_6t, eng_1t) = (CpuMoeEngine::new(6), CpuMoeEngine::new(1));
     let (mut y_6t, mut y_1t) = (vec![0u16; H], vec![0u16; H]);
@@ -349,7 +343,7 @@ fn run_parity_suite(gu_fmt: MoeWeightFormat, dn_fmt: MoeWeightFormat, seed: u64)
             route_weights: [0.5, 0., 0., 0., 0., 0., 0., 0.],
         },
     ];
-    let ref_m4 = ref_batch_groups(gu_fmt, dn_fmt, &x_m4, 4, &experts, &groups, H, I);
+    let ref_m4 = ref_batch_groups((gu_fmt, dn_fmt), &x_m4, 4, &experts, &groups, (H, I));
     let mut y_b_f16 = vec![0u16; 4 * H];
     eng_6t
         .eval_cold_experts_batch_f16(gu_fmt, dn_fmt, &x_m4, 4, &groups, H, I, &mut y_b_f16)
@@ -376,13 +370,11 @@ fn run_parity_suite(gu_fmt: MoeWeightFormat, dn_fmt: MoeWeightFormat, seed: u64)
     for (g_idx, grp) in p_groups.iter().enumerate() {
         for (&tok, &rw) in grp.token_indices.iter().zip(grp.route_weights.iter()) {
             ref_expert_accum(
-                gu_fmt,
-                dn_fmt,
+                (gu_fmt, dn_fmt),
                 &x_m12[tok * H..(tok + 1) * H],
                 &experts[g_idx],
                 rw,
-                H,
-                I,
+                (H, I),
                 &mut ref_m12[tok * H..(tok + 1) * H],
             );
         }
@@ -451,8 +443,8 @@ fn run_w4a16_g32_asym_isa_equivalence() {
     let wts = [0.62f32, 0.38];
 
     let mut ref_m1 = vec![0.0f64; H];
-    ref_expert_accum(fmt, fmt, &x_m1, &experts[0], wts[0], H, I, &mut ref_m1);
-    ref_expert_accum(fmt, fmt, &x_m1, &experts[1], wts[1], H, I, &mut ref_m1);
+    ref_expert_accum((fmt, fmt), &x_m1, &experts[0], wts[0], (H, I), &mut ref_m1);
+    ref_expert_accum((fmt, fmt), &x_m1, &experts[1], wts[1], (H, I), &mut ref_m1);
 
     let eval_u16 = |isa: CpuMoeIsa, threads: usize| -> Vec<u16> {
         let mut y_f16 = vec![0u16; H];
@@ -592,7 +584,7 @@ fn check_fused_parity_for_isa(isa: CpuMoeIsa) {
     let wts_m1 = [0.22f32, 0.18, 0.14, 0.12, 0.10, 0.09, 0.08, 0.07];
     let mut ref_m1 = vec![0.0f64; H];
     for (ex, &w) in experts[..8].iter().zip(wts_m1.iter()) {
-        ref_expert_accum(gu_fmt, dn_fmt, &x_m1, ex, w, H, I, &mut ref_m1);
+        ref_expert_accum((gu_fmt, dn_fmt), &x_m1, ex, w, (H, I), &mut ref_m1);
     }
     let (mut y_m1, mut y_m1_1t) = (vec![0u16; H], vec![0u16; H]);
     eng_6t
@@ -632,7 +624,7 @@ fn check_fused_parity_for_isa(isa: CpuMoeIsa) {
     ] {
         let x_m = rng.f16_vec(m * H);
         let groups = make_batch_groups(&views, &cnts, toks, wts);
-        let ref_m = ref_batch_groups(gu_fmt, dn_fmt, &x_m, m, &experts, &groups, H, I);
+        let ref_m = ref_batch_groups((gu_fmt, dn_fmt), &x_m, m, &experts, &groups, (H, I));
         let (mut y_6t, mut y_1t) = (vec![0u16; m * H], vec![0u16; m * H]);
         eng_6t
             .eval_cold_experts_batch_f16(gu_fmt, dn_fmt, &x_m, m, &groups, H, I, &mut y_6t)
@@ -733,7 +725,7 @@ fn w3gu_w4dn_grouped_9exp_m6_parity_h2560_i640() {
         [0, 1, 2, 3, 4, 5, 0, 0],
         [0.35, 0.25, 0.2, 0.15, 0.3, 0.4, 0.0, 0.0],
     );
-    let ref_m6 = ref_batch_groups(gu_fmt, dn_fmt, &x_m6, 6, &experts, &groups, H, I);
+    let ref_m6 = ref_batch_groups((gu_fmt, dn_fmt), &x_m6, 6, &experts, &groups, (H, I));
     let eng_6t = CpuMoeEngine::new(6);
     let mut y_f16 = vec![0u16; 6 * H];
     eng_6t

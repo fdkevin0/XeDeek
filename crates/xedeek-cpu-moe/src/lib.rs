@@ -10,6 +10,12 @@
     reason = "Quarantined AVX2/AVX-512 SIMD intrinsic and mmap boundary"
 )]
 #![cfg_attr(not(test), warn(clippy::unwrap_used))]
+#![warn(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::struct_excessive_bools,
+    clippy::fn_params_excessive_bools
+)]
 
 pub mod doctor_probe;
 pub mod engine;

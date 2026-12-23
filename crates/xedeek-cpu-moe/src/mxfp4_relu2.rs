@@ -324,50 +324,31 @@ fn dispatch_mxfp4_tile(
     }
 }
 
-/// Evaluates grouped cold `MXFP4_G32` non-gated clamped squared-ReLU experts over `SpinPool`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal SpinPool kernel entry matching eval_grouped_core signature"
-)]
-pub(crate) fn eval_mxfp4_relu2_core(
-    pool: &mut SpinPool,
+/// Parameters for grouped cold `MXFP4_G32` non-gated clamped squared-ReLU evaluation.
+#[derive(Clone, Copy)]
+pub(crate) struct Mxfp4EvalReq<'a> {
+    pub(crate) x_f16: &'a [u16],
+    pub(crate) num_tokens: usize,
+    pub(crate) groups: &'a [Mxfp4Relu2Group<'a>],
+    pub(crate) latent: usize,
+    pub(crate) inter: usize,
+    pub(crate) clamp_scale: f32,
+}
+
+fn validate_and_collect_mxfp4_groups(
     sc: &mut ScratchBuffers,
-    isa: CpuMoeIsa,
-    x_f16: &[u16],
-    num_tokens: usize,
-    groups: &[Mxfp4Relu2Group<'_>],
-    latent: usize,
-    inter: usize,
-    clamp_scale: f32,
-    y_out_f16: &mut [u16],
-) -> Result<(), CpuMoeError> {
-    let total_elems = num_tokens
-        .checked_mul(latent)
-        .ok_or(CpuMoeError::InvalidArgument("num_tokens * latent overflow"))?;
-    if y_out_f16.len() < total_elems {
-        return Err(CpuMoeError::BufferLengthMismatch {
-            what: "y_out_f16",
-            expected: total_elems,
-            actual: y_out_f16.len(),
-        });
-    }
-    if x_f16.len() < total_elems {
-        return Err(CpuMoeError::BufferLengthMismatch {
-            what: "x_f16",
-            expected: total_elems,
-            actual: x_f16.len(),
-        });
-    }
-    if groups.is_empty() || num_tokens == 0 {
-        y_out_f16[..total_elems].fill(0);
-        return Ok(());
-    }
-    if !clamp_scale.is_finite() || clamp_scale <= 0.0 {
+    req: &Mxfp4EvalReq<'_>,
+) -> Result<usize, CpuMoeError> {
+    if !req.clamp_scale.is_finite() || req.clamp_scale <= 0.0 {
         return Err(CpuMoeError::InvalidArgument(
             "clamp_scale must be finite and > 0",
         ));
     }
-    if latent == 0 || inter == 0 || !latent.is_multiple_of(K_BLK) || !inter.is_multiple_of(K_BLK) {
+    if req.latent == 0
+        || req.inter == 0
+        || !req.latent.is_multiple_of(K_BLK)
+        || !req.inter.is_multiple_of(K_BLK)
+    {
         return Err(CpuMoeError::InvalidArgument(
             "MXFP4_G32 latent and inter must be non-zero multiples of 64",
         ));
@@ -376,7 +357,7 @@ pub(crate) fn eval_mxfp4_relu2_core(
     sc.active_groups.clear();
     sc.group_slot_off.clear();
     let mut total_slots = 0usize;
-    for (idx, g) in groups.iter().enumerate() {
+    for (idx, g) in req.groups.iter().enumerate() {
         if g.token_indices.is_empty() {
             continue;
         }
@@ -387,57 +368,31 @@ pub(crate) fn eval_mxfp4_relu2_core(
                 actual: g.route_weights.len(),
             });
         }
-        if g.token_indices.iter().any(|&tok| tok >= num_tokens) {
+        if g.token_indices.iter().any(|&tok| tok >= req.num_tokens) {
             return Err(CpuMoeError::InvalidArgument("token index out of bounds"));
         }
-        g.expert.validate(latent, inter)?;
+        g.expert.validate(req.latent, req.inter)?;
         sc.active_groups.push(idx);
         sc.group_slot_off.push(total_slots);
         total_slots = total_slots
             .checked_add(g.token_indices.len())
             .ok_or(CpuMoeError::InvalidArgument("total_slots overflow"))?;
     }
-    if sc.active_groups.is_empty() {
-        y_out_f16[..total_elems].fill(0);
-        return Ok(());
-    }
+    Ok(total_slots)
+}
 
-    let _guard = InferenceActiveGuard::acquire();
-    let nt = pool.num_threads();
-    let mid_elems = total_slots
-        .checked_mul(inter)
-        .ok_or(CpuMoeError::InvalidArgument("mid_f32 size overflow"))?;
-    let tls_elems = nt
-        .checked_mul(total_elems)
-        .ok_or(CpuMoeError::InvalidArgument("tls_y_tile size overflow"))?;
-    ensure_zeroed(&mut sc.x_f32, total_elems);
-    ensure_zeroed(&mut sc.mid_f32, mid_elems);
-    ensure_zeroed(&mut sc.tls_y_tile, tls_elems);
-    sc.tls_y_tile[..tls_elems].fill(0.0);
-
-    for (dst, &src) in sc.x_f32[..total_elems]
-        .iter_mut()
-        .zip(x_f16[..total_elems].iter())
-    {
-        *dst = f16_bits_to_f32(src);
-    }
-
-    let w1_kblks = latent / K_BLK;
-    let w2_kblks = inter / K_BLK;
-    let w1_tiles = inter / Mxfp4G32Spec::TILE_N;
-    let w2_tiles = latent / Mxfp4G32Spec::TILE_N;
-    let w1_tile_qw = w1_kblks * U32_PER_KBLK;
-    let w1_tile_sc = w1_kblks * SC_PER_KBLK;
-    let w2_tile_qw = w2_kblks * U32_PER_KBLK;
-    let w2_tile_sc = w2_kblks * SC_PER_KBLK;
-
-    let active_groups = &sc.active_groups;
-    let slot_offs = &sc.group_slot_off;
-    let x_f32 = &sc.x_f32[..total_elems];
-    let mid_ptr = SyncMutPtr::new(sc.mid_f32.as_mut_ptr());
-    let tls_ptr = SyncMutPtr::new(sc.tls_y_tile.as_mut_ptr());
-
-    // Phase 1: W1 GEMV [inter, latent] + clamped_relu2 -> mid_f32[slot, inter]
+fn run_mxfp4_w1_phase(
+    pool: &mut SpinPool,
+    isa: CpuMoeIsa,
+    req: &Mxfp4EvalReq<'_>,
+    active_groups: &[usize],
+    slot_offs: &[usize],
+    x_f32: &[f32],
+    mid_ptr: SyncMutPtr<f32>,
+) {
+    let w1_kblks = req.latent / K_BLK;
+    let w1_tiles = req.inter / Mxfp4G32Spec::TILE_N;
+    let (w1_tile_qw, w1_tile_sc) = (w1_kblks * U32_PER_KBLK, w1_kblks * SC_PER_KBLK);
     let num_w1_tasks = active_groups.len() * w1_tiles;
     pool.run(|tid, num_threads| {
         let start = (num_w1_tasks * tid) / num_threads;
@@ -445,9 +400,8 @@ pub(crate) fn eval_mxfp4_relu2_core(
         let mut x_offs = [0usize; 4];
         let mut tile_out = [[0.0f32; 16]; 4];
         for task_id in start..end {
-            let ag = task_id / w1_tiles;
-            let tile = task_id % w1_tiles;
-            let g = &groups[active_groups[ag]];
+            let (ag, tile) = (task_id / w1_tiles, task_id % w1_tiles);
+            let g = &req.groups[active_groups[ag]];
             let slot_base = slot_offs[ag];
             let qw = &g.expert.w1_qw[tile * w1_tile_qw..(tile + 1) * w1_tile_qw];
             let sc_b = &g.expert.w1_sc[tile * w1_tile_sc..(tile + 1) * w1_tile_sc];
@@ -457,7 +411,7 @@ pub(crate) fn eval_mxfp4_relu2_core(
             while i < toks.len() {
                 let cnt = (toks.len() - i).min(4);
                 for j in 0..cnt {
-                    x_offs[j] = toks[i + j] * latent;
+                    x_offs[j] = toks[i + j] * req.latent;
                 }
                 dispatch_mxfp4_tile(
                     isa,
@@ -469,12 +423,12 @@ pub(crate) fn eval_mxfp4_relu2_core(
                     &mut tile_out[..cnt],
                 );
                 for (j, row) in tile_out.iter().enumerate().take(cnt) {
-                    let dst_off = (slot_base + i + j) * inter + tile * 16;
+                    let dst_off = (slot_base + i + j) * req.inter + tile * 16;
                     for (lane, &val) in row.iter().enumerate() {
                         // SAFETY: `(slot_base + i + j, tile)` is unique across Phase 1 tasks.
                         unsafe {
                             *mid_ptr.ptr().add(dst_off + lane) =
-                                clamped_relu2_scalar(val, clamp_scale);
+                                clamped_relu2_scalar(val, req.clamp_scale);
                         }
                     }
                 }
@@ -482,9 +436,21 @@ pub(crate) fn eval_mxfp4_relu2_core(
             }
         }
     });
+}
 
-    // Phase 2: W2 GEMV [latent, inter] * route_weight -> thread-local accumulation
-    let mid_slice = &sc.mid_f32[..total_slots * inter];
+fn run_mxfp4_w2_phase(
+    pool: &mut SpinPool,
+    isa: CpuMoeIsa,
+    req: &Mxfp4EvalReq<'_>,
+    active_groups: &[usize],
+    slot_offs: &[usize],
+    mid_slice: &[f32],
+    tls_ptr: SyncMutPtr<f32>,
+) {
+    let total_elems = req.num_tokens * req.latent;
+    let w2_kblks = req.inter / K_BLK;
+    let w2_tiles = req.latent / Mxfp4G32Spec::TILE_N;
+    let (w2_tile_qw, w2_tile_sc) = (w2_kblks * U32_PER_KBLK, w2_kblks * SC_PER_KBLK);
     let num_w2_tasks = active_groups.len() * w2_tiles;
     pool.run(|tid, num_threads| {
         let start = (num_w2_tasks * tid) / num_threads;
@@ -492,20 +458,18 @@ pub(crate) fn eval_mxfp4_relu2_core(
         let mut m_offs = [0usize; 4];
         let mut tile_out = [[0.0f32; 16]; 4];
         for task_id in start..end {
-            let ag = task_id / w2_tiles;
-            let tile = task_id % w2_tiles;
-            let g = &groups[active_groups[ag]];
+            let (ag, tile) = (task_id / w2_tiles, task_id % w2_tiles);
+            let g = &req.groups[active_groups[ag]];
             let slot_base = slot_offs[ag];
             let qw = &g.expert.w2_qw[tile * w2_tile_qw..(tile + 1) * w2_tile_qw];
             let sc_b = &g.expert.w2_sc[tile * w2_tile_sc..(tile + 1) * w2_tile_sc];
 
             let mut i = 0;
-            let toks = g.token_indices;
-            let wts = g.route_weights;
+            let (toks, wts) = (g.token_indices, g.route_weights);
             while i < toks.len() {
                 let cnt = (toks.len() - i).min(4);
                 for (j, off) in m_offs.iter_mut().enumerate().take(cnt) {
-                    *off = (slot_base + i + j) * inter;
+                    *off = (slot_base + i + j) * req.inter;
                 }
                 dispatch_mxfp4_tile(
                     isa,
@@ -517,9 +481,8 @@ pub(crate) fn eval_mxfp4_relu2_core(
                     &mut tile_out[..cnt],
                 );
                 for (j, row) in tile_out.iter().enumerate().take(cnt) {
-                    let tok = toks[i + j];
-                    let wt = wts[i + j];
-                    let dst_off = tid * total_elems + tok * latent + tile * 16;
+                    let (tok, wt) = (toks[i + j], wts[i + j]);
+                    let dst_off = tid * total_elems + tok * req.latent + tile * 16;
                     for (lane, &val) in row.iter().enumerate() {
                         // SAFETY: `tid` owns `tls_y_tile[tid * total_elems..(tid + 1) * total_elems]`.
                         unsafe {
@@ -531,6 +494,84 @@ pub(crate) fn eval_mxfp4_relu2_core(
             }
         }
     });
+}
+
+/// Evaluates grouped cold `MXFP4_G32` non-gated clamped squared-ReLU experts over `SpinPool`.
+pub(crate) fn eval_mxfp4_relu2_core(
+    pool: &mut SpinPool,
+    sc: &mut ScratchBuffers,
+    isa: CpuMoeIsa,
+    req: Mxfp4EvalReq<'_>,
+    y_out_f16: &mut [u16],
+) -> Result<(), CpuMoeError> {
+    let total_elems = req
+        .num_tokens
+        .checked_mul(req.latent)
+        .ok_or(CpuMoeError::InvalidArgument("num_tokens * latent overflow"))?;
+    if y_out_f16.len() < total_elems {
+        return Err(CpuMoeError::BufferLengthMismatch {
+            what: "y_out_f16",
+            expected: total_elems,
+            actual: y_out_f16.len(),
+        });
+    }
+    if req.x_f16.len() < total_elems {
+        return Err(CpuMoeError::BufferLengthMismatch {
+            what: "x_f16",
+            expected: total_elems,
+            actual: req.x_f16.len(),
+        });
+    }
+    if req.groups.is_empty() || req.num_tokens == 0 {
+        y_out_f16[..total_elems].fill(0);
+        return Ok(());
+    }
+    let total_slots = validate_and_collect_mxfp4_groups(sc, &req)?;
+    if sc.active_groups.is_empty() {
+        y_out_f16[..total_elems].fill(0);
+        return Ok(());
+    }
+
+    let _guard = InferenceActiveGuard::acquire();
+    let nt = pool.num_threads();
+    let mid_elems = total_slots
+        .checked_mul(req.inter)
+        .ok_or(CpuMoeError::InvalidArgument("mid_f32 size overflow"))?;
+    let tls_elems = nt
+        .checked_mul(total_elems)
+        .ok_or(CpuMoeError::InvalidArgument("tls_y_tile size overflow"))?;
+    ensure_zeroed(&mut sc.x_f32, total_elems);
+    ensure_zeroed(&mut sc.mid_f32, mid_elems);
+    ensure_zeroed(&mut sc.tls_y_tile, tls_elems);
+    sc.tls_y_tile[..tls_elems].fill(0.0);
+
+    for (dst, &src) in sc.x_f32[..total_elems]
+        .iter_mut()
+        .zip(req.x_f16[..total_elems].iter())
+    {
+        *dst = f16_bits_to_f32(src);
+    }
+
+    let mid_ptr = SyncMutPtr::new(sc.mid_f32.as_mut_ptr());
+    let tls_ptr = SyncMutPtr::new(sc.tls_y_tile.as_mut_ptr());
+    run_mxfp4_w1_phase(
+        pool,
+        isa,
+        &req,
+        &sc.active_groups,
+        &sc.group_slot_off,
+        &sc.x_f32[..total_elems],
+        mid_ptr,
+    );
+    run_mxfp4_w2_phase(
+        pool,
+        isa,
+        &req,
+        &sc.active_groups,
+        &sc.group_slot_off,
+        &sc.mid_f32[..total_slots * req.inter],
+        tls_ptr,
+    );
 
     // Deterministic reduction across threads -> FP16 output
     let tls = &mut sc.tls_y_tile[..nt * total_elems];
@@ -546,20 +587,13 @@ pub(crate) fn eval_mxfp4_relu2_core(
 }
 
 /// Convenience wrapper validating single-token (`M=1`) expert list and delegating to [`eval_mxfp4_relu2_core`].
-#[allow(
-    clippy::too_many_arguments,
-    reason = "single-token convenience entry forwarding to eval_mxfp4_relu2_core"
-)]
 pub(crate) fn eval_mxfp4_relu2_single(
     pool: &mut SpinPool,
     sc: &mut ScratchBuffers,
     isa: CpuMoeIsa,
     x_f16: &[u16],
-    experts: &[Mxfp4Relu2ExpertView<'_>],
-    route_weights: &[f32],
-    latent: usize,
-    inter: usize,
-    clamp_scale: f32,
+    (experts, route_weights): (&[Mxfp4Relu2ExpertView<'_>], &[f32]),
+    (latent, inter, clamp_scale): (usize, usize, f32),
     y_out_f16: &mut [u16],
 ) -> Result<(), CpuMoeError> {
     if route_weights.len() < experts.len() {
@@ -583,12 +617,14 @@ pub(crate) fn eval_mxfp4_relu2_single(
         pool,
         sc,
         isa,
-        x_f16,
-        1,
-        &groups,
-        latent,
-        inter,
-        clamp_scale,
+        Mxfp4EvalReq {
+            x_f16,
+            num_tokens: 1,
+            groups: &groups,
+            latent,
+            inter,
+            clamp_scale,
+        },
         y_out_f16,
     )
 }

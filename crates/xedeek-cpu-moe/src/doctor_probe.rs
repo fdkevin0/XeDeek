@@ -10,7 +10,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use crate::kernel_skeleton::{run_dn, run_gu};
+use crate::kernel_skeleton::{run_dn, run_gu, DownAccum, TileRange, TileWeights};
 use crate::mmap::{open_unlinked_temp_file, ReadOnlyMmap};
 use crate::simd_util::{prepare_x_bias_from_f32, prepare_x_f32, sum_u64_stream};
 use crate::spin_pool::{detect_cpu_topology, read_cpu_sysfs, CpuTopology, SpinPool};
@@ -55,6 +55,10 @@ fn gb_per_sec(bytes: usize, us: f64) -> f64 {
 }
 
 /// Detected x86-64 SIMD instruction-set feature flags.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public x86-64 CPUID feature flag snapshot"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CpuIsaFlags {
     /// AVX-512 Foundation (`avx512f`).
@@ -550,27 +554,42 @@ impl ColdL3MoeFixture {
                     spec.fmt,
                     &self.x_f32,
                     &self.x_bias,
-                    &slot_qw[2 * tb * qw_s..],
-                    &slot_sc[2 * tb * sc_s..],
+                    TileWeights {
+                        qw: &slot_qw[2 * tb * qw_s..],
+                        sc: &slot_sc[2 * tb * sc_s..],
+                    },
                     chunk,
-                    0,
-                    ntiles,
-                    spec.hidden,
+                    TileRange {
+                        begin: 0,
+                        end: ntiles,
+                        k: spec.hidden,
+                    },
                 ),
-                MoeOpKind::Down => run_dn(
-                    isa,
-                    spec.fmt,
-                    &self.x_f32,
-                    &self.x_bias,
-                    &slot_qw[tb * qw_s..],
-                    &slot_sc[tb * sc_s..],
-                    chunk,
-                    0.5,
-                    false,
-                    0,
-                    ntiles,
-                    spec.inter,
-                ),
+                MoeOpKind::Down => {
+                    let h = chunk.len();
+                    run_dn(
+                        isa,
+                        spec.fmt,
+                        &self.x_f32,
+                        &self.x_bias,
+                        TileWeights {
+                            qw: &slot_qw[tb * qw_s..],
+                            sc: &slot_sc[tb * sc_s..],
+                        },
+                        DownAccum {
+                            token_indices: &[0],
+                            route_weights: &[0.5],
+                            y: chunk,
+                            hidden: h,
+                            acc: false,
+                        },
+                        TileRange {
+                            begin: 0,
+                            end: ntiles,
+                            k: spec.inter,
+                        },
+                    );
+                }
             }
         });
     }

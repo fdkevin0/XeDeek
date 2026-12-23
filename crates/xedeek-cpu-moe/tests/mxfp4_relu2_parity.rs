@@ -31,17 +31,14 @@ fn ref_gemm_mxfp4_f32_in(
 
 fn ref_expert_mxfp4_relu2(
     x_f16: &[u16],
-    w1_qw: &[u32],
-    w1_sc: &[u8],
-    w2_qw: &[u32],
-    w2_sc: &[u8],
+    expert: Mxfp4Relu2ExpertView<'_>,
     m: usize,
     latent: usize,
     inter: usize,
     clamp_scale: f32,
 ) -> Vec<f32> {
     let x_f32: Vec<f32> = x_f16.iter().map(|&h| f16_bits_to_f32(h)).collect();
-    let mid_raw = ref_gemm_mxfp4_f32_in(&x_f32, w1_qw, w1_sc, m, inter, latent);
+    let mid_raw = ref_gemm_mxfp4_f32_in(&x_f32, expert.w1_qw, expert.w1_sc, m, inter, latent);
     let mid_f32: Vec<f32> = mid_raw
         .into_iter()
         .map(|v| {
@@ -49,7 +46,7 @@ fn ref_expert_mxfp4_relu2(
             y * y
         })
         .collect();
-    ref_gemm_mxfp4_f32_in(&mid_f32, w2_qw, w2_sc, m, latent, inter)
+    ref_gemm_mxfp4_f32_in(&mid_f32, expert.w2_qw, expert.w2_sc, m, latent, inter)
 }
 
 fn make_deterministic_expert(
@@ -79,9 +76,59 @@ fn make_deterministic_expert(
     (w1_qw, w1_sc, w2_qw, w2_sc)
 }
 
+fn make_test_inputs(m: usize, latent: usize) -> Vec<u16> {
+    (0..m * latent)
+        .map(|i| f32_to_f16_bits((((i * 37) % 23) as f32 - 11.0) * 0.08))
+        .collect()
+}
+
+fn eval_m1_isa(
+    isa: CpuMoeIsa,
+    x_f16: &[u16],
+    experts: &[Mxfp4Relu2ExpertView<'_>],
+    weights: &[f32],
+    (latent, inter, clamp_scale): (usize, usize, f32),
+) -> Vec<u16> {
+    let eng = CpuMoeEngine::with_isa(2, isa);
+    let mut y = vec![0u16; latent];
+    eng.eval_mxfp4_relu2_experts_f16(x_f16, experts, weights, latent, inter, clamp_scale, &mut y)
+        .unwrap();
+    y
+}
+
+fn eval_grouped_isa(
+    isa: CpuMoeIsa,
+    x_f16: &[u16],
+    m: usize,
+    groups: &[Mxfp4Relu2Group<'_>],
+    (latent, inter, clamp_scale): (usize, usize, f32),
+) -> Vec<u16> {
+    let eng = CpuMoeEngine::with_isa(2, isa);
+    let mut y = vec![0u16; m * latent];
+    eng.eval_mxfp4_relu2_grouped_f16(x_f16, m, groups, latent, inter, clamp_scale, &mut y)
+        .unwrap();
+    y
+}
+
+fn max_rel_err(got: &[u16], want: &[f32]) -> f32 {
+    got.iter()
+        .zip(want.iter())
+        .map(|(&g, &w)| (f16_bits_to_f32(g) - w).abs() / w.abs().max(1.0))
+        .fold(0.0f32, f32::max)
+}
+
+fn max_ulp(a: &[u16], b: &[u16]) -> u16 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| x.abs_diff(y))
+        .max()
+        .unwrap_or(0)
+}
+
 #[test]
 fn mxfp4_relu2_m1_and_grouped_match_reference_across_scalar_avx2_avx512() {
     let (latent, inter, clamp_scale) = (64usize, 128usize, 16.0f32);
+    let params = (latent, inter, clamp_scale);
     let (e0_w1q, e0_w1s, e0_w2q, e0_w2s) = make_deterministic_expert(1, latent, inter);
     let (e1_w1q, e1_w1s, e1_w2q, e1_w2s) = make_deterministic_expert(2, latent, inter);
     let e0 = Mxfp4Relu2ExpertView {
@@ -98,86 +145,39 @@ fn mxfp4_relu2_m1_and_grouped_match_reference_across_scalar_avx2_avx512() {
     };
 
     let m = 5usize;
-    let x_f16: Vec<u16> = (0..m * latent)
-        .map(|i| f32_to_f16_bits((((i * 37) % 23) as f32 - 11.0) * 0.08))
-        .collect();
+    let x_f16 = make_test_inputs(m, latent);
 
     // Reference M=1 on token 0 with experts [e0, e1], weights [0.6, 0.4]
-    let ref_e0_m1 = ref_expert_mxfp4_relu2(
-        &x_f16[..latent],
-        &e0_w1q,
-        &e0_w1s,
-        &e0_w2q,
-        &e0_w2s,
-        1,
-        latent,
-        inter,
-        clamp_scale,
-    );
-    let ref_e1_m1 = ref_expert_mxfp4_relu2(
-        &x_f16[..latent],
-        &e1_w1q,
-        &e1_w1s,
-        &e1_w2q,
-        &e1_w2s,
-        1,
-        latent,
-        inter,
-        clamp_scale,
-    );
+    let ref_e0_m1 = ref_expert_mxfp4_relu2(&x_f16[..latent], e0, 1, latent, inter, clamp_scale);
+    let ref_e1_m1 = ref_expert_mxfp4_relu2(&x_f16[..latent], e1, 1, latent, inter, clamp_scale);
     let expected_m1: Vec<f32> = ref_e0_m1
         .iter()
         .zip(ref_e1_m1.iter())
         .map(|(&a, &b)| 0.6 * a + 0.4 * b)
         .collect();
 
-    let eng_scalar = CpuMoeEngine::with_isa(2, CpuMoeIsa::Scalar);
-    let eng_avx2 = CpuMoeEngine::with_isa(2, CpuMoeIsa::Avx2);
-    let eng_avx512 = CpuMoeEngine::with_isa(2, CpuMoeIsa::Avx512);
+    let y_scalar = eval_m1_isa(
+        CpuMoeIsa::Scalar,
+        &x_f16[..latent],
+        &[e0, e1],
+        &[0.6, 0.4],
+        params,
+    );
+    let y_avx2 = eval_m1_isa(
+        CpuMoeIsa::Avx2,
+        &x_f16[..latent],
+        &[e0, e1],
+        &[0.6, 0.4],
+        params,
+    );
+    let y_avx512 = eval_m1_isa(
+        CpuMoeIsa::Avx512,
+        &x_f16[..latent],
+        &[e0, e1],
+        &[0.6, 0.4],
+        params,
+    );
 
-    let mut y_scalar = vec![0u16; latent];
-    let mut y_avx2 = vec![0u16; latent];
-    let mut y_avx512 = vec![0u16; latent];
-    eng_scalar
-        .eval_mxfp4_relu2_experts_f16(
-            &x_f16[..latent],
-            &[e0, e1],
-            &[0.6, 0.4],
-            latent,
-            inter,
-            clamp_scale,
-            &mut y_scalar,
-        )
-        .unwrap();
-    eng_avx2
-        .eval_mxfp4_relu2_experts_f16(
-            &x_f16[..latent],
-            &[e0, e1],
-            &[0.6, 0.4],
-            latent,
-            inter,
-            clamp_scale,
-            &mut y_avx2,
-        )
-        .unwrap();
-    eng_avx512
-        .eval_mxfp4_relu2_experts_f16(
-            &x_f16[..latent],
-            &[e0, e1],
-            &[0.6, 0.4],
-            latent,
-            inter,
-            clamp_scale,
-            &mut y_avx512,
-        )
-        .unwrap();
-
-    let max_rel_err = |got: &[u16], want: &[f32]| -> f32 {
-        got.iter()
-            .zip(want.iter())
-            .map(|(&g, &w)| (f16_bits_to_f32(g) - w).abs() / w.abs().max(1.0))
-            .fold(0.0f32, f32::max)
-    };
     assert!(
         max_rel_err(&y_scalar, &expected_m1) < 1e-3,
         "scalar M=1 rel_err={}",
@@ -212,42 +212,10 @@ fn mxfp4_relu2_m1_and_grouped_match_reference_across_scalar_avx2_avx512() {
             route_weights: &[0.3, 0.1, 0.8],
         },
     ];
-    let mut yg_scalar = vec![0u16; m * latent];
-    let mut yg_avx2 = vec![0u16; m * latent];
-    let mut yg_avx512 = vec![0u16; m * latent];
-    eng_scalar
-        .eval_mxfp4_relu2_grouped_f16(
-            &x_f16,
-            m,
-            &groups,
-            latent,
-            inter,
-            clamp_scale,
-            &mut yg_scalar,
-        )
-        .unwrap();
-    eng_avx2
-        .eval_mxfp4_relu2_grouped_f16(&x_f16, m, &groups, latent, inter, clamp_scale, &mut yg_avx2)
-        .unwrap();
-    eng_avx512
-        .eval_mxfp4_relu2_grouped_f16(
-            &x_f16,
-            m,
-            &groups,
-            latent,
-            inter,
-            clamp_scale,
-            &mut yg_avx512,
-        )
-        .unwrap();
+    let yg_scalar = eval_grouped_isa(CpuMoeIsa::Scalar, &x_f16, m, &groups, params);
+    let yg_avx2 = eval_grouped_isa(CpuMoeIsa::Avx2, &x_f16, m, &groups, params);
+    let yg_avx512 = eval_grouped_isa(CpuMoeIsa::Avx512, &x_f16, m, &groups, params);
 
-    let max_ulp = |a: &[u16], b: &[u16]| -> u16 {
-        a.iter()
-            .zip(b.iter())
-            .map(|(&x, &y)| x.abs_diff(y))
-            .max()
-            .unwrap_or(0)
-    };
     assert!(
         max_ulp(&yg_scalar, &yg_avx2) <= 1,
         "Grouped AVX2 ULP diff={}",

@@ -170,6 +170,10 @@ unsafe fn w3_prefetch_tiles(qw_tiles: &[*const u32], next_off: usize) {
 /// Changing this reduction tree can flip FP16 rounding after the projection.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "hot AVX-512 microkernel kept monolithic to preserve ZMM register allocation"
+)]
 #[inline]
 unsafe fn gemv_w3a16_g64_ntiles_avx512<
     const N_TILES: usize,

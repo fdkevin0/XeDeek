@@ -3,8 +3,8 @@
 use std::sync::{Mutex, PoisonError};
 
 use crate::error::CpuMoeError;
-use crate::grouped::{eval_grouped_core, GroupList};
-use crate::mxfp4_relu2::{eval_mxfp4_relu2_core, eval_mxfp4_relu2_single};
+use crate::grouped::{eval_grouped_core, GroupList, GroupedEvalReq};
+use crate::mxfp4_relu2::{eval_mxfp4_relu2_core, eval_mxfp4_relu2_single, Mxfp4EvalReq};
 use crate::scratch::{check_y_out_f16, ScratchBuffers};
 use crate::spin_pool::SpinPool;
 use crate::types::{
@@ -116,6 +116,10 @@ impl CpuMoeEngine {
     }
 
     /// Evaluates `M=1` cold experts and converts output to IEEE-754 FP16 bits.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public zero-allocation slice ABI for M=1 cold experts"
+    )]
     pub fn eval_cold_experts_f16(
         &self,
         gu_fmt: MoeWeightFormat,
@@ -128,18 +132,24 @@ impl CpuMoeEngine {
         y_out_f16: &mut [u16],
     ) -> Result<(), CpuMoeError> {
         self.eval_grouped_checked(
-            gu_fmt,
-            dn_fmt,
-            x_f16,
-            1,
-            GroupList::Single(experts, route_weights),
-            hidden,
-            inter,
+            GroupedEvalReq {
+                gu_fmt,
+                dn_fmt,
+                x_f16,
+                num_tokens: 1,
+                groups: GroupList::Single(experts, route_weights),
+                hidden,
+                inter,
+            },
             y_out_f16,
         )
     }
 
     /// Grouped multi-token (`1 <= num_tokens <= 8`) cold-expert evaluation into FP16 `y_out_f16`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public zero-allocation slice ABI for batched cold experts"
+    )]
     pub fn eval_cold_experts_batch_f16(
         &self,
         gu_fmt: MoeWeightFormat,
@@ -152,18 +162,24 @@ impl CpuMoeEngine {
         y_out_f16: &mut [u16],
     ) -> Result<(), CpuMoeError> {
         self.eval_grouped_checked(
-            gu_fmt,
-            dn_fmt,
-            x_f16,
-            num_tokens,
-            GroupList::Batch(groups),
-            hidden,
-            inter,
+            GroupedEvalReq {
+                gu_fmt,
+                dn_fmt,
+                x_f16,
+                num_tokens,
+                groups: GroupList::Batch(groups),
+                hidden,
+                inter,
+            },
             y_out_f16,
         )
     }
 
     /// Grouped arbitrary-`M` prefill cold-expert evaluation into FP16 `y_out_f16`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public zero-allocation slice ABI for prefill cold experts"
+    )]
     pub fn eval_cold_experts_prefill_f16(
         &self,
         gu_fmt: MoeWeightFormat,
@@ -176,21 +192,23 @@ impl CpuMoeEngine {
         y_out_f16: &mut [u16],
     ) -> Result<(), CpuMoeError> {
         self.eval_grouped_checked(
-            gu_fmt,
-            dn_fmt,
-            x_f16,
-            num_tokens,
-            GroupList::Prefill(groups),
-            hidden,
-            inter,
+            GroupedEvalReq {
+                gu_fmt,
+                dn_fmt,
+                x_f16,
+                num_tokens,
+                groups: GroupList::Prefill(groups),
+                hidden,
+                inter,
+            },
             y_out_f16,
         )
     }
 
     /// Evaluates `M=1` cold `MXFP4_G32` non-gated clamped squared-ReLU experts into FP16 `y_out_f16`.
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors explicit zero-allocation slice ABI for M=1 MXFP4 cold experts"
+        reason = "public zero-allocation slice ABI for M=1 MXFP4 cold experts"
     )]
     pub fn eval_mxfp4_relu2_experts_f16(
         &self,
@@ -209,19 +227,16 @@ impl CpuMoeEngine {
             scratch,
             self.active_isa(),
             x_f16,
-            experts,
-            route_weights,
-            latent,
-            inter,
-            clamp_scale,
+            (experts, route_weights),
+            (latent, inter, clamp_scale),
             y_out_f16,
         )
     }
 
     /// Evaluates grouped arbitrary-`M` cold `MXFP4_G32` non-gated clamped squared-ReLU experts into FP16 `y_out_f16`.
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors explicit zero-allocation slice ABI for grouped MXFP4 cold experts"
+        reason = "public zero-allocation slice ABI for grouped MXFP4 cold experts"
     )]
     pub fn eval_mxfp4_relu2_grouped_f16(
         &self,
@@ -239,37 +254,34 @@ impl CpuMoeEngine {
             pool,
             scratch,
             self.active_isa(),
-            x_f16,
-            num_tokens,
-            groups,
-            latent,
-            inter,
-            clamp_scale,
+            Mxfp4EvalReq {
+                x_f16,
+                num_tokens,
+                groups,
+                latent,
+                inter,
+                clamp_scale,
+            },
             y_out_f16,
         )
     }
 
     fn eval_grouped_checked(
         &self,
-        gu_fmt: MoeWeightFormat,
-        dn_fmt: MoeWeightFormat,
-        x_f16: &[u16],
-        num_tokens: usize,
-        groups: GroupList<'_>,
-        hidden: usize,
-        inter: usize,
+        req: GroupedEvalReq<'_>,
         y_out_f16: &mut [u16],
     ) -> Result<(), CpuMoeError> {
-        if num_tokens == 0 {
+        if req.num_tokens == 0 {
             return Ok(());
         }
-        if matches!(groups, GroupList::Batch(_)) && num_tokens > 8 {
+        if matches!(req.groups, GroupList::Batch(_)) && req.num_tokens > 8 {
             return Err(CpuMoeError::InvalidArgument(
                 "eval_cold_experts_batch supports num_tokens <= 8",
             ));
         }
-        let total = num_tokens
-            .checked_mul(hidden)
+        let total = req
+            .num_tokens
+            .checked_mul(req.hidden)
             .ok_or(CpuMoeError::InvalidArgument("num_tokens * hidden overflow"))?;
         check_y_out_f16(y_out_f16, total)?;
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -277,15 +289,11 @@ impl CpuMoeEngine {
         eval_grouped_core(
             pool,
             scratch,
-            self.active_isa_for(gu_fmt),
-            self.active_isa_for(dn_fmt),
-            gu_fmt,
-            dn_fmt,
-            x_f16,
-            num_tokens,
-            groups,
-            hidden,
-            inter,
+            (
+                self.active_isa_for(req.gu_fmt),
+                self.active_isa_for(req.dn_fmt),
+            ),
+            req,
             y_out_f16,
         )
     }
