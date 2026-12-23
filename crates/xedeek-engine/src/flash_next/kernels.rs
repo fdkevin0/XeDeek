@@ -531,7 +531,7 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
                 h,
             )?;
         }
-        WeightQuant::F16 | WeightQuant::Q8G128 => {
+        WeightQuant::F16 | WeightQuant::Q8G128 | WeightQuant::W4A16G32Asym => {
             dispatch_linear_f16(
                 cat,
                 sink,

@@ -7,8 +7,8 @@ use std::time::Instant;
 use bytemuck::cast_slice;
 use xedeek_core::{build_rope_cos_sin_f16, ModelFamily, TensorDType};
 use xedeek_hf::{
-    f32_slice_to_f16_bits, inspect_hf_dir, load_mla_kv_b_proj, load_moe_experts_layer,
-    load_norm_f32, probe_linear_dtype, SafetensorsLoader,
+    f32_slice_to_f16_bits, inspect_model_path, load_mla_kv_b_proj, load_moe_experts_layer,
+    load_norm_f32, probe_linear_dtype, CheckpointSource, SafetensorsLoader,
 };
 use xedeek_l0::{DeviceArena, KernelCatalog, KernelUnit, L0Context, L0Runtime, PinnedHostBuffer};
 
@@ -98,7 +98,7 @@ fn load_mlp_pass(
 /// Loads a Unified MLA (`glm4_moe_lite` or `deepseek_v3`) HuggingFace Safetensors directory.
 pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeState, EngineError> {
     let t_start = Instant::now();
-    let manifest = inspect_hf_dir(hf_dir)?;
+    let manifest = inspect_model_path(hf_dir)?;
     let mut cfg = manifest.config;
     cfg.validate()?;
     if cfg.family != ModelFamily::MlaMoe {
@@ -157,7 +157,13 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
             KernelUnit::Mla,
         ],
     )?;
-    let loader = SafetensorsLoader::open(hf_dir)?;
+    let source = CheckpointSource::open(hf_dir)?;
+    let loader = source.as_safetensors().ok_or_else(|| {
+        EngineError::Runtime(
+            "MlaMoeTarget GGUF loading is deferred to Milestone 2 (Safetensors directory required)"
+                .into(),
+        )
+    })?;
 
     // Pass 1: Probe exact per-layer projection dtypes (0 weight bytes read) & size VRAM budget.
     let mut layer_dtypes = Vec::with_capacity(num_layers);
@@ -169,30 +175,26 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
     for l in 0..num_layers {
         let lp = format!("{layer_prefix}{l}");
         let qa = probe_linear_dtype(
-            &loader,
+            loader,
             &format!("{lp}.self_attn.q_a_proj"),
             TensorDType::Q8_0,
         );
         let qb = probe_linear_dtype(
-            &loader,
+            loader,
             &format!("{lp}.self_attn.q_b_proj"),
             TensorDType::Q8_0,
         );
         let kva = probe_linear_dtype(
-            &loader,
+            loader,
             &format!("{lp}.self_attn.kv_a_proj_with_mqa"),
             TensorDType::Q8_0,
         );
         let kvb = probe_linear_dtype(
-            &loader,
+            loader,
             &format!("{lp}.self_attn.kv_b_proj"),
             TensorDType::Q8_0,
         );
-        let o = probe_linear_dtype(
-            &loader,
-            &format!("{lp}.self_attn.o_proj"),
-            TensorDType::Q8_0,
-        );
+        let o = probe_linear_dtype(loader, &format!("{lp}.self_attn.o_proj"), TensorDType::Q8_0);
 
         add_lin(&mut backbone_bytes, qa, q_lora, hidden);
         add_lin(&mut backbone_bytes, qb, n_heads * d_qk, q_lora);
@@ -206,7 +208,7 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
             + align_up(kv_lora * 2);
 
         let (dense, shared, has_ebias) = if l < first_dense {
-            let md = probe_mlp_dtypes(&loader, &format!("{lp}.mlp"));
+            let md = probe_mlp_dtypes(loader, &format!("{lp}.mlp"));
             add_lin(&mut backbone_bytes, md.gate, dense_inter, hidden);
             add_lin(&mut backbone_bytes, md.up, dense_inter, hidden);
             add_lin(&mut backbone_bytes, md.down, hidden, dense_inter);
@@ -219,7 +221,7 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
                     || loader.has(&format!("{sh_pfx}.gate_proj.qweight"))
                     || loader.has(&format!("{sh_pfx}.gate_proj.weight_packed")));
             let sh = has_sh.then(|| {
-                let md = probe_mlp_dtypes(&loader, &sh_pfx);
+                let md = probe_mlp_dtypes(loader, &sh_pfx);
                 add_lin(&mut backbone_bytes, md.gate, shared_inter, hidden);
                 add_lin(&mut backbone_bytes, md.up, shared_inter, hidden);
                 add_lin(&mut backbone_bytes, md.down, hidden, shared_inter);
@@ -291,7 +293,7 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
     // 1. Embeddings (Host RAM) + LM head (GPU).
     let (embed_tokens_f16, lm_head) = {
         let list = runtime.compute()?;
-        load_embed_and_lm_head(&loader, &ctx, list, &manifest, &cfg, 1)?
+        load_embed_and_lm_head(&source, &ctx, list, &manifest, &cfg, 1)?
     };
 
     // 2. Allocate KV arena & workspace arena & RoPE buffers.
@@ -378,7 +380,7 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
             &ctx,
             list,
             DeviceArena::new(),
-            Some(&loader),
+            Some(&source),
             fp8_block,
             |p| {
                 let mut layers = Vec::with_capacity(num_layers);
@@ -402,13 +404,13 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
                         );
                         if p.is_upload() {
                             let qp = xedeek_hf::load_linear(
-                                &loader,
+                                loader,
                                 &format!("{lp}.self_attn.q_a_proj"),
                                 dt.qa,
                                 fp8_block,
                             )?;
                             let kp = xedeek_hf::load_linear(
-                                &loader,
+                                loader,
                                 &format!("{lp}.self_attn.kv_a_proj_with_mqa"),
                                 dt.kva,
                                 fp8_block,
@@ -464,7 +466,7 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
                     )?;
                     let kv_a_norm = p.custom_bytes(kv_lora * 2, || {
                         let f16 = f32_slice_to_f16_bits(&load_norm_f32(
-                            &loader,
+                            loader,
                             &format!("{lp}.self_attn.kv_a_layernorm.weight"),
                             false,
                         )?);
@@ -478,7 +480,7 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
                     let a_wuk_sc = p.step_alloc(n_heads * kv_lora * (d_nope / 64) * 2)?;
                     let (kv_b_proj, w_uk_t_q8, w_uk_t_sc) = if p.is_upload() {
                         let packed = load_mla_kv_b_proj(
-                            &loader,
+                            loader,
                             &format!("{lp}.self_attn.kv_b_proj"),
                             dt.kvb,
                             fp8_block,
@@ -555,7 +557,7 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
                     };
                     if p.is_upload() && dense_mlp.is_none() {
                         let (gu_bank, dn_bank) = load_moe_experts_layer(
-                            &loader,
+                            loader,
                             layer_prefix,
                             l,
                             num_experts,

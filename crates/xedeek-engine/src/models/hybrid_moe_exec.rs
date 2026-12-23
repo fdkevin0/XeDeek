@@ -182,6 +182,7 @@ pub(crate) fn upload_initial_hot_experts(
     }
     let bank_experts = match gu_bank {
         PackedExpertBank::W4a16 { num_experts, .. }
+        | PackedExpertBank::W4a16G32Asym { num_experts, .. }
         | PackedExpertBank::W3a16 { num_experts, .. }
         | PackedExpertBank::Nvfp4 { num_experts, .. } => *num_experts,
     };

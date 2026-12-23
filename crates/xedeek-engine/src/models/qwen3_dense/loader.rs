@@ -1,13 +1,13 @@
-//! Direct HuggingFace Safetensors 2-pass weight loading and workspace allocation for dense Qwen3
-//! (`0.6B` / `8B` / `14B`, `head_dim == 128`).
+//! Direct [`CheckpointSource`] (HuggingFace Safetensors & GGUF) 2-pass weight loading and
+//! workspace allocation for dense GQA-128 models (`Qwen3`, `Qwen2/2.5`, `Llama-3/Mistral`).
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use xedeek_core::arch::{ModelPlan, TensorNamingSpec};
 use xedeek_core::quant::kv_q4::KvQuantMode;
-use xedeek_core::{model_registry::WeightPrecision, ModelConfig};
-use xedeek_hf::{inspect_hf_dir, load_linear, load_tensor_f16_bytes, SafetensorsLoader};
+use xedeek_core::{model_registry::WeightPrecision, ModelConfig, TensorDType};
+use xedeek_hf::{inspect_model_path, CheckpointSource};
 use xedeek_l0::{
     DeviceArena, DeviceBuffer, HotKernel, KernelCatalog, KernelUnit, L0Context, L0Runtime,
     PinnedHostBuffer,
@@ -90,6 +90,7 @@ pub(crate) struct DenseWorkspace {
     pub(crate) d_q_rot: DevSlice,
     pub(crate) d_attn_out: DevSlice,
     pub(crate) d_mlp_mid: DevSlice,
+    pub(crate) d_mlp_up: DevSlice,
     pub(crate) nvfp4_seq: Option<DenseNvfp4SeqBuf>,
     pub(crate) h_embed_stage: PinnedHostBuffer,
 }
@@ -126,35 +127,47 @@ pub(crate) struct DenseLoaded {
 
 impl DenseLoaded {
     pub(crate) fn load(hf_dir: &Path, opts: &Qwen3DenseOptions) -> Result<Self, EngineError> {
-        let manifest = inspect_hf_dir(hf_dir)?;
-        let loader = SafetensorsLoader::open(hf_dir)?;
+        let manifest = inspect_model_path(hf_dir)?;
+        let source = CheckpointSource::open(hf_dir)?;
         let mut cfg = manifest.config;
         cfg.validate()?;
         if cfg.family != xedeek_core::ModelFamily::Qwen3Dense || cfg.head_dim as usize != DENSE_HD {
             return Err(EngineError::Runtime(
-                "Qwen3DenseRunner requires a dense Qwen3 HF directory with head_dim=128".into(),
+                "Qwen3DenseRunner requires a dense GQA model with head_dim=128".into(),
             ));
+        }
+        if cfg.partial_rotary_dim != 0 && cfg.partial_rotary_dim as usize != DENSE_HD {
+            return Err(EngineError::Runtime(format!(
+                "Qwen3DenseRunner requires full rotary head_dim={DENSE_HD}, got partial_rotary_dim={}",
+                cfg.partial_rotary_dim
+            )));
         }
         cfg.normalize_active_vocab();
 
-        let has_qk_norm = loader.has(&format!(
+        let has_qk_norm = source.has(&format!(
             "{}0.self_attn.q_norm.weight",
             manifest.layer_prefix
-        )) && loader.has(&format!(
+        )) && source.has(&format!(
             "{}0.self_attn.k_norm.weight",
             manifest.layer_prefix
         ));
         cfg.has_qk_norm = has_qk_norm;
-        let final_norm_key = loader
+        let final_norm_key = source
             .find_first(&["model.norm.weight", "model.language_model.norm.weight"])
-            .ok_or_else(|| {
-                EngineError::Runtime("missing model.norm.weight in HF directory".into())
-            })?
+            .ok_or_else(|| EngineError::Runtime("missing model.norm.weight in checkpoint".into()))?
             .to_owned();
-        let (embed_key, lm_head_key) = embed_and_lm_keys(&loader, &cfg)?;
+        let (embed_key, lm_head_key) = if let Some(loader) = source.as_safetensors() {
+            let (e, l) = embed_and_lm_keys(loader, &cfg)?;
+            (e.to_owned(), l.map(str::to_owned))
+        } else {
+            (
+                "token_embd.weight".to_owned(),
+                (!cfg.tie_word_embeddings).then(|| "output.weight".to_owned()),
+            )
+        };
         let naming = TensorNamingSpec {
-            embed_key: embed_key.to_owned(),
-            lm_head_key: lm_head_key.map(str::to_owned),
+            embed_key,
+            lm_head_key,
             layer_prefix: manifest.layer_prefix.clone(),
             final_norm_key,
         };
@@ -164,10 +177,11 @@ impl DenseLoaded {
 
         Self::load_with_parts(
             hf_dir,
-            &loader,
+            &source,
             &cfg,
             &naming,
             &layer_specs,
+            manifest.lm_head_dtype,
             fp8_block,
             &manifest.fingerprint,
             opts,
@@ -181,17 +195,18 @@ impl DenseLoaded {
         opts: &Qwen3DenseOptions,
     ) -> Result<Self, EngineError> {
         let (cfg, layer_specs) = plan_to_dense_config(plan)?;
-        let loader = SafetensorsLoader::open(hf_dir)?;
+        let source = CheckpointSource::open(hf_dir)?;
         let fp8_block = plan
             .quant
             .fp8_block_size
             .map_or((128, 128), |b| (b as usize, b as usize));
         Self::load_with_parts(
             hf_dir,
-            &loader,
+            &source,
             &cfg,
             &plan.tensor_map,
             &layer_specs,
+            plan.quant.lm_head,
             fp8_block,
             fingerprint.unwrap_or_default(),
             opts,
@@ -204,10 +219,11 @@ impl DenseLoaded {
     )]
     fn load_with_parts(
         hf_dir: &Path,
-        loader: &SafetensorsLoader,
+        source: &CheckpointSource,
         cfg: &ModelConfig,
         naming: &TensorNamingSpec,
         layer_specs: &[(bool, usize)],
+        lm_head_dtype: TensorDType,
         fp8_block: (usize, usize),
         hf_fingerprint: &str,
         opts: &Qwen3DenseOptions,
@@ -229,22 +245,59 @@ impl DenseLoaded {
         let max_ctx = opts.max_ctx.clamp(1, cfg.max_position_embeddings as usize);
         let prefill_chunk_m = opts.prefill_chunk_m.clamp(1, 512);
 
+        let eff_lm_dt = if source.is_gguf() {
+            lm_head_dtype
+        } else {
+            source.probe_linear_dtype(lm_prefix, head)?
+        };
+        let mut need_w4_g32 = eff_lm_dt == TensorDType::W4A16G32Asym;
+        let mut need_q8_mlp = false;
+        for l in 0..layer_specs.len() {
+            let lp = format!("{}{l}", naming.layer_prefix);
+            let qkv_dt = source.probe_qkv_dtype(
+                &format!("{lp}.self_attn.q_proj"),
+                &format!("{lp}.self_attn.k_proj"),
+                &format!("{lp}.self_attn.v_proj"),
+                proj,
+            )?;
+            let o_dt = source.probe_linear_dtype(&format!("{lp}.self_attn.o_proj"), proj)?;
+            let gu_dt = source.probe_gate_up_dtype(
+                &format!("{lp}.mlp.gate_proj"),
+                &format!("{lp}.mlp.up_proj"),
+                proj,
+            )?;
+            let dn_dt = source.probe_linear_dtype(&format!("{lp}.mlp.down_proj"), proj)?;
+            need_w4_g32 |= [qkv_dt, o_dt, gu_dt, dn_dt].contains(&TensorDType::W4A16G32Asym);
+            need_q8_mlp |= gu_dt == TensorDType::Q8_0;
+        }
+
+        let mut units = vec![
+            KernelUnit::W4a16Gemv,
+            KernelUnit::NormsRope,
+            KernelUnit::EmbedSample,
+            KernelUnit::FlashAttn,
+            KernelUnit::Nvfp4,
+        ];
+        if need_w4_g32 {
+            units.push(KernelUnit::W4a16G32Asym);
+        }
+        if need_q8_mlp {
+            units.push(KernelUnit::Mla);
+        }
+        if matches!(eff_lm_dt, TensorDType::F16 | TensorDType::Q8_0) || opts.max_batch_size > 1 {
+            units.push(KernelUnit::Dflash2);
+        }
+
         let ctx = L0Context::new()?;
         let mut runtime = L0Runtime::new(ctx.clone());
-        let catalog = KernelCatalog::load_units_from_dir(
-            &ctx,
-            &opts.kernels_dir,
-            &[
-                KernelUnit::W4a16Gemv,
-                KernelUnit::NormsRope,
-                KernelUnit::EmbedSample,
-                KernelUnit::FlashAttn,
-                KernelUnit::Nvfp4,
-            ],
-        )?;
+        let catalog = KernelCatalog::load_units_from_dir(&ctx, &opts.kernels_dir, &units)?;
         let list = runtime.compute()?;
 
-        let (_, embed_tokens_f16) = load_tensor_f16_bytes(loader, &naming.embed_key)?;
+        let (_, embed_tokens_f16) = if source.is_gguf() {
+            source.load_embed_tokens_f16()?
+        } else {
+            source.load_tensor_f16_bytes(&naming.embed_key)?
+        };
         if embed_tokens_f16.len() != cfg.vocab_size as usize * hidden * 2 {
             return Err(EngineError::InvalidInput(format!(
                 "{} byte len {} does not match [{}, {hidden}] FP16",
@@ -253,9 +306,26 @@ impl DenseLoaded {
                 cfg.vocab_size
             )));
         }
-        let lm_packed = load_linear(loader, lm_prefix, head, fp8_block)?;
-        check_packed_shape(lm_prefix, &lm_packed, cfg.vocab_size as usize, hidden)?;
-        let lm_head = LmHeadDevice::load_from_packed(&ctx, list, &lm_packed, MAX_VERIFY_M)?;
+        let (lm_packed, expected_lm_rows) = if source.is_gguf() {
+            (
+                source.load_lm_head(cfg.tie_word_embeddings, head, fp8_block, None)?,
+                (cfg.vocab_size as usize).next_multiple_of(64),
+            )
+        } else {
+            (
+                source.load_linear(lm_prefix, head, fp8_block)?,
+                cfg.vocab_size as usize,
+            )
+        };
+        check_packed_shape(lm_prefix, &lm_packed, expected_lm_rows, hidden)?;
+        let active_vocab = (cfg.active_lm_head_vocab as usize).min(lm_packed.rows());
+        let lm_head = LmHeadDevice::load_from_packed_with_active_vocab(
+            &ctx,
+            list,
+            &lm_packed,
+            active_vocab,
+            MAX_VERIFY_M,
+        )?;
         let max_slots = opts.max_batch_size.clamp(1, MAX_VERIFY_M);
         let kv = PagedKvDevice::from_qwen3_config_with_slots(
             cfg,
@@ -269,7 +339,7 @@ impl DenseLoaded {
             &ctx,
             list,
             DeviceArena::new(),
-            Some(loader),
+            Some(source),
             fp8_block,
             |p| {
                 let final_norm = p.norm(&naming.final_norm_key, false, hidden)?;
@@ -326,26 +396,41 @@ impl DenseLoaded {
             }),
         );
 
-        let (ws_arena, [d_residual, d_norm, d_qkv, d_q_rot, d_attn_out, d_mlp_mid, d_qkv_planar]) =
-            alloc_arena_slices(
-                &ctx,
-                DeviceArena::new(),
-                [
-                    prefill_chunk_m * hidden * 2,
-                    prefill_chunk_m * hidden * 2,
-                    prefill_chunk_m * qkv_dim * 2,
-                    prefill_chunk_m * q_dim * 2,
-                    prefill_chunk_m * q_dim * 2,
-                    prefill_chunk_m * max_inter * 2,
-                    if tp.need_qkv_planar {
-                        prefill_chunk_m * qkv_dim * 2
-                    } else {
-                        0
-                    },
-                ],
-            )?;
-        let (d_rope_cos, d_rope_sin) =
-            upload_rope_tables_buf(&ctx, list, max_ctx, DENSE_HD, cfg.rope_theta)?;
+        let (
+            ws_arena,
+            [d_residual, d_norm, d_qkv, d_q_rot, d_attn_out, d_mlp_mid, d_mlp_up, d_qkv_planar],
+        ) = alloc_arena_slices(
+            &ctx,
+            DeviceArena::new(),
+            [
+                prefill_chunk_m * hidden * 2,
+                prefill_chunk_m * hidden * 2,
+                prefill_chunk_m * qkv_dim * 2,
+                prefill_chunk_m * q_dim * 2,
+                prefill_chunk_m * q_dim * 2,
+                prefill_chunk_m * max_inter * 2,
+                if tp.need_mlp_up {
+                    prefill_chunk_m * max_inter * 2
+                } else {
+                    0
+                },
+                if tp.need_qkv_planar {
+                    prefill_chunk_m * qkv_dim * 2
+                } else {
+                    0
+                },
+            ],
+        )?;
+        let (d_rope_cos, d_rope_sin) = upload_rope_tables_buf(
+            &ctx,
+            list,
+            max_ctx,
+            DENSE_HD,
+            cfg.rope_theta,
+            cfg.rope_yarn,
+            cfg.rope_llama3,
+            cfg.rope_freqs.as_deref(),
+        )?;
         let nvfp4_seq = tp
             .need_nvfp4_seq
             .then(|| DenseNvfp4SeqBuf::allocate(&ctx, list, prefill_chunk_m.max(MAX_VERIFY_M)))
@@ -361,6 +446,7 @@ impl DenseLoaded {
             d_q_rot,
             d_attn_out,
             d_mlp_mid,
+            d_mlp_up,
             nvfp4_seq,
             h_embed_stage: PinnedHostBuffer::alloc_aligned(&ctx, prefill_chunk_m * hidden * 2)?,
         };

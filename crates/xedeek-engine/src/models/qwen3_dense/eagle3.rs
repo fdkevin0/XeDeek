@@ -259,8 +259,16 @@ impl Eagle3Drafter {
         );
         ws_arena.materialize(ctx)?;
 
-        let (d_rope_cos, d_rope_sin) =
-            upload_rope_tables_buf(ctx, list, max_ctx, 128, cfg.rope_theta)?;
+        let (d_rope_cos, d_rope_sin) = upload_rope_tables_buf(
+            ctx,
+            list,
+            max_ctx,
+            128,
+            cfg.rope_theta,
+            cfg.rope_yarn,
+            cfg.rope_llama3,
+            cfg.rope_freqs.as_deref(),
+        )?;
         let d_aux_queue = DeviceBuffer::alloc_aligned(ctx, EAGLE_AUX_QUEUE_CAP * fc_in * 2)?;
         let d_boundary_aux = DeviceBuffer::alloc_aligned(ctx, fc_in * 2)?;
         let h_boundary_aux = PinnedHostBuffer::alloc_aligned(ctx, fc_in * 2)?;
@@ -512,6 +520,7 @@ impl Eagle3Drafter {
                 list,
                 self.d_norm.addr,
                 self.d_mlp_mid.addr,
+                None,
                 self.d_residual.addr,
                 self.d_eagle_h_state.addr,
                 None,
@@ -526,6 +535,7 @@ impl Eagle3Drafter {
                 list,
                 self.d_norm.addr,
                 self.d_mlp_mid.addr,
+                None,
                 self.d_residual.addr,
                 self.d_residual.addr,
                 None,

@@ -193,7 +193,7 @@ impl DynamicHcDeviceWeights {
         let format = match self.quant {
             WeightQuant::W4A16G128 => xedeek_l0::DhcWeightFormat::W4A16,
             WeightQuant::Q8G128 => xedeek_l0::DhcWeightFormat::Q8_0,
-            other @ (WeightQuant::F16 | WeightQuant::Nvfp4G16) => {
+            other @ (WeightQuant::F16 | WeightQuant::Nvfp4G16 | WeightQuant::W4A16G32Asym) => {
                 return Err(xedeek_l0::L0Error::InvalidArgument(format!(
                     "DHC fused_2k supports only W4A16G128 or Q8G128 (got {other:?})"
                 )));

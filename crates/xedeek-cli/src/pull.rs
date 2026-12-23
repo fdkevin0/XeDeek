@@ -1,16 +1,21 @@
-//! CLI handler for `xedeek pull <repo_id>`: downloads a standard HuggingFace (or opt-in
-//! ModelScope) repository into `<effective_models_dir>/<name>/` and registers a portable
-//! relative-path entry in `$XDG_CONFIG_HOME/xedeek/models.json`.
+//! CLI handler for `xedeek pull <repo_id[:quant]>`: downloads a HuggingFace (or opt-in
+//! ModelScope) Safetensors or GGUF repository into `<effective_models_dir>/<name>/` and registers
+//! a portable relative-path entry in `$XDG_CONFIG_HOME/xedeek/models.json`.
 
-use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::fmt::{self, Write as _};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use xedeek_core::{DaemonConfig, ModelRegistry, ModelSpec, XdgPaths};
-use xedeek_hf::{resolve_tokenizer_path, HfClient, RepoDownloadOptions, RepoDownloadProgress};
+use xedeek_hf::{
+    has_gguf_extension, is_mmproj_filename, parse_split_gguf_name, resolve_tokenizer_path,
+    select_gguf_repo_files, HfClient, RepoDownloadOptions, RepoDownloadProgress, RepoFileEntry,
+    SplitGgufName,
+};
 
 use crate::cli::PullArgs;
 
@@ -70,20 +75,222 @@ pub fn sanitize_model_dir_name(raw: &str) -> Option<String> {
     }
 }
 
-/// Resolves the sanitized model alias for a `xedeek pull` invocation.
+/// Single available GGUF quantization group reported when a multi-quant repo is pulled without a selector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GgufQuantListing {
+    /// Display label (e.g. `"Qwen3-0.6B-Q4_K_M.gguf"` or `"Q4_K_M/Model-00001-of-00003.gguf (3 shards)"`).
+    pub label: String,
+    /// Ordered repository-relative files belonging to this quantization.
+    pub files: Vec<String>,
+    /// Total known remote byte size across all shards, if reported by Hub metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+}
+
+/// Structured error returned when a GGUF repository has multiple quantizations and no selector was provided.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultipleGgufQuantsError {
+    /// Error code for machine-readable `--json` diagnostics.
+    pub error: String,
+    /// Source repository ID.
+    pub repo_id: String,
+    /// Human-readable guidance message.
+    pub message: String,
+    /// Available GGUF quantizations and their byte sizes.
+    pub available_quants: Vec<GgufQuantListing>,
+}
+
+impl fmt::Display for MultipleGgufQuantsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "{}", self.message)?;
+        for q in &self.available_quants {
+            match q.total_bytes {
+                Some(b) => writeln!(
+                    f,
+                    "  - {} ({:.2} MiB)",
+                    q.label,
+                    (b as f64) / (1024.0 * 1024.0)
+                )?,
+                None => writeln!(f, "  - {}", q.label)?,
+            }
+        }
+        write!(
+            f,
+            "Hint: pass `xedeek pull {}:Q4_K_M` (or `--quant <TAG>` / `--file <GLOB>`)",
+            self.repo_id
+        )
+    }
+}
+
+impl std::error::Error for MultipleGgufQuantsError {}
+
+/// Splits `<org>/<repo>[:<QUANT>]` and `--quant` / `--file` into `(base_repo_id, optional_selector)`.
+pub fn split_pull_repo_and_selector<'a>(
+    repo_arg: &'a str,
+    quant: Option<&'a str>,
+    file: Option<&'a str>,
+) -> Result<(&'a str, Option<&'a str>)> {
+    let trimmed = repo_arg.trim();
+    if trimmed.contains("://") {
+        bail!("expected <org>/<repo>[:<QUANT>], not a full URL: {repo_arg:?}");
+    }
+    let flag_sel = quant.or(file).map(str::trim).filter(|s| !s.is_empty());
+    if let Some((base, inline_raw)) = trimmed.split_once(':') {
+        let inline = inline_raw.trim();
+        if inline.is_empty() {
+            bail!("empty GGUF quantization selector after ':' in {repo_arg:?}");
+        }
+        if flag_sel.is_some() {
+            bail!(
+                "cannot combine `<repo>:<QUANT>` suffix in {repo_arg:?} with `--quant` or `--file`"
+            );
+        }
+        Ok((base, Some(inline)))
+    } else {
+        Ok((trimmed, flag_sel))
+    }
+}
+
+fn hyphen_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches('-').to_owned()
+}
+
+/// Normalizes a GGUF selector (`:Q4_K_M`, `:UD-Q4_K_XL`, `*Q4_K_M*.gguf`, or shard filename)
+/// into a hyphen-separated lowercase suffix (`"q4-k-m"`, `"ud-q4-k-xl"`).
+#[must_use]
+pub fn normalize_gguf_quant_suffix(raw_selector: &str, repo_alias_base: &str) -> Option<String> {
+    let s = raw_selector.trim().trim_start_matches(':').trim();
+    let without_shard = match parse_split_gguf_name(s) {
+        Some(Ok(SplitGgufName { base, .. })) => base,
+        _ if s.len() > 5 && s[s.len() - 5..].eq_ignore_ascii_case(".gguf") => &s[..s.len() - 5],
+        _ => s,
+    };
+    let leaf = without_shard
+        .rsplit('/')
+        .find(|p| !p.trim().is_empty())
+        .unwrap_or(without_shard);
+    let slug = hyphen_slug(leaf);
+    if slug.is_empty() {
+        return None;
+    }
+    let repo_stem = repo_alias_base
+        .strip_suffix("-gguf")
+        .unwrap_or(repo_alias_base);
+    let repo_slug = hyphen_slug(repo_stem);
+    if !repo_slug.is_empty() {
+        if let Some(stripped) = slug
+            .strip_prefix(&format!("{repo_slug}-"))
+            .filter(|r| !r.is_empty())
+        {
+            return Some(stripped.to_owned());
+        }
+    }
+    Some(slug)
+}
+
+/// Resolves the sanitized model alias and download subdirectory name for `xedeek pull`.
 ///
 /// Prefers explicit `name` when provided; otherwise derives a lowercase, traversal-safe alias
-/// from the `repo_id` basename (the segment after `/`).
-///
-/// # Errors
-///
-/// Returns an error if neither `name` nor `repo_id` yields a valid directory name.
-pub fn resolve_pull_model_name(repo_id: &str, name: Option<&str>) -> Result<String> {
-    let raw = name.unwrap_or(repo_id);
-    let Some(sanitized) = sanitize_model_dir_name(raw) else {
-        bail!("invalid model name derived from {raw:?}; pass a valid --name <ALIAS>");
+/// from `base_repo_id` and appends the normalized GGUF quantization suffix (e.g.
+/// `qwen3-0.6b-gguf-q4-k-m`) when `selector` is set.
+pub fn resolve_pull_model_name(
+    base_repo_id: &str,
+    selector: Option<&str>,
+    name: Option<&str>,
+) -> Result<String> {
+    if let Some(explicit) = name {
+        let Some(sanitized) = sanitize_model_dir_name(explicit) else {
+            bail!("invalid model name derived from {explicit:?}; pass a valid --name <ALIAS>");
+        };
+        return Ok(sanitized);
+    }
+    let Some(base) = sanitize_model_dir_name(base_repo_id) else {
+        bail!("invalid model name derived from {base_repo_id:?}; pass a valid --name <ALIAS>");
     };
-    Ok(sanitized)
+    if let Some(sel) = selector {
+        let Some(suffix) = normalize_gguf_quant_suffix(sel, &base) else {
+            bail!("invalid GGUF selector {sel:?}; pass a valid --name <ALIAS>");
+        };
+        Ok(format!("{base}-{suffix}"))
+    } else {
+        Ok(base)
+    }
+}
+
+struct QuantGroupAcc<'a> {
+    label: String,
+    items: Vec<(u32, &'a RepoFileEntry)>,
+}
+
+fn collect_gguf_quant_listings(repo_files: &[RepoFileEntry]) -> Vec<GgufQuantListing> {
+    let mut grouped: BTreeMap<String, QuantGroupAcc<'_>> = BTreeMap::new();
+    for entry in repo_files {
+        let rfile = entry.rfilename.as_str();
+        if !has_gguf_extension(Path::new(rfile)) || is_mmproj_filename(rfile) {
+            continue;
+        }
+        if let Some(Ok(SplitGgufName {
+            base,
+            index,
+            count,
+            ext,
+        })) = parse_split_gguf_name(rfile)
+        {
+            let label = format!("{base}-00001-of-{count:05}{ext} ({count} shards)");
+            grouped
+                .entry(base.to_owned())
+                .or_insert_with(|| QuantGroupAcc {
+                    label,
+                    items: Vec::new(),
+                })
+                .items
+                .push((index, entry));
+        } else {
+            let stem = &rfile[..rfile.len().saturating_sub(5)];
+            grouped
+                .entry(stem.to_owned())
+                .or_insert_with(|| QuantGroupAcc {
+                    label: rfile.to_owned(),
+                    items: Vec::new(),
+                })
+                .items
+                .push((1, entry));
+        }
+    }
+    grouped
+        .into_values()
+        .map(|mut acc| {
+            acc.items.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.rfilename.cmp(&b.1.rfilename))
+            });
+            let total_bytes = acc
+                .items
+                .iter()
+                .try_fold(0u64, |sum, (_, e)| e.size.map(|s| sum.saturating_add(s)));
+            let files = acc
+                .items
+                .into_iter()
+                .map(|(_, e)| e.rfilename.clone())
+                .collect();
+            GgufQuantListing {
+                label: acc.label,
+                files,
+                total_bytes,
+            }
+        })
+        .collect()
 }
 
 /// Formats a [`PullReport`] as a concise human-readable terminal summary.
@@ -140,7 +347,9 @@ pub(crate) fn run_pull_with_progress(
     xdg: &XdgPaths,
     progress_cb: Option<xedeek_hf::RepoProgressCallback>,
 ) -> Result<PullReport> {
-    let model_name = resolve_pull_model_name(&args.repo_id, args.name.as_deref())?;
+    let (base_repo_id, selector) =
+        split_pull_repo_and_selector(&args.repo_id, args.quant.as_deref(), args.file.as_deref())?;
+    let model_name = resolve_pull_model_name(base_repo_id, selector, args.name.as_deref())?;
     let daemon_cfg_path = xdg.daemon_config_path();
     let daemon_cfg = DaemonConfig::load_or_default(&daemon_cfg_path)
         .with_context(|| format!("failed to load {}", daemon_cfg_path.display()))?;
@@ -151,19 +360,53 @@ pub(crate) fn run_pull_with_progress(
         format!("xedeek/{}", env!("CARGO_PKG_VERSION")),
         Duration::from_secs(args.timeout.max(1)),
     );
+    let repo_files = client
+        .list_repo_files(base_repo_id, args.hf_endpoint.as_deref(), args.modelscope)
+        .with_context(|| format!("failed to list files in repository '{base_repo_id}'"))?;
+
+    let has_safetensors = repo_files
+        .iter()
+        .any(|f| f.rfilename.ends_with(".safetensors"));
+    let has_gguf = repo_files
+        .iter()
+        .any(|f| has_gguf_extension(Path::new(&f.rfilename)) && !is_mmproj_filename(&f.rfilename));
+    let is_gguf_pull = selector.is_some() || (!has_safetensors && has_gguf);
+
+    let (include_patterns, gguf_entry_rel) = if is_gguf_pull {
+        let listings = collect_gguf_quant_listings(&repo_files);
+        if selector.is_none() && listings.len() > 1 {
+            return Err(anyhow::Error::new(MultipleGgufQuantsError {
+                error: "multiple_gguf_quantizations".to_owned(),
+                repo_id: base_repo_id.to_owned(),
+                message: format!(
+                    "repository '{base_repo_id}' contains {} GGUF quantizations; specify <repo>:<QUANT> or --quant:",
+                    listings.len()
+                ),
+                available_quants: listings,
+            }));
+        }
+        let selected = select_gguf_repo_files(&repo_files, selector).with_context(|| {
+            format!("failed to select GGUF files in repository '{base_repo_id}'")
+        })?;
+        let entry_rel = selected[0].rfilename.clone();
+        let patterns = selected.into_iter().map(|e| e.rfilename).collect();
+        (patterns, Some(entry_rel))
+    } else {
+        (Vec::new(), None)
+    };
+
     let download_opts = RepoDownloadOptions {
-        include_patterns: Vec::new(),
+        include_patterns,
         skip_existing: !args.force,
         hf_endpoint: args.hf_endpoint.clone(),
         modelscope: args.modelscope,
         progress_cb,
     };
     let dl = client
-        .download_repo(&args.repo_id, &dest_dir, &download_opts)
+        .download_repo(base_repo_id, &dest_dir, &download_opts)
         .with_context(|| {
             format!(
-                "failed to pull repository '{}' into {}",
-                args.repo_id,
+                "failed to pull repository '{base_repo_id}' into {}",
                 dest_dir.display()
             )
         })?;
@@ -178,10 +421,15 @@ pub(crate) fn run_pull_with_progress(
             .get(&model_name)
             .cloned()
             .unwrap_or_else(|| ModelSpec::new(&model_name));
-        spec.model = PathBuf::from(&model_name);
-        if let Some(tok_abs) = resolve_tokenizer_path(&dest_dir, None) {
-            if let Ok(rel) = tok_abs.strip_prefix(&models_dir) {
-                spec.tokenizer = Some(rel.to_path_buf());
+        if let Some(ref entry_rel) = gguf_entry_rel {
+            spec.model = PathBuf::from(&model_name).join(entry_rel);
+            spec.tokenizer = None;
+        } else {
+            spec.model = PathBuf::from(&model_name);
+            if let Some(tok_abs) = resolve_tokenizer_path(&dest_dir, None) {
+                if let Ok(rel) = tok_abs.strip_prefix(&models_dir) {
+                    spec.tokenizer = Some(rel.to_path_buf());
+                }
             }
         }
         reg.insert(model_name.clone(), spec)
@@ -203,19 +451,30 @@ pub(crate) fn run_pull_with_progress(
     })
 }
 
-/// CLI entrypoint for `xedeek pull <repo_id>`.
+/// CLI entrypoint for `xedeek pull <repo_id[:quant]>`.
 #[expect(
     clippy::print_stdout,
     reason = "CLI pull command writes JSON or summary report to stdout"
 )]
 pub fn cmd_pull(args: &PullArgs, json: bool, xdg: &XdgPaths) -> Result<()> {
-    let report = run_pull(args, xdg)?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print!("{}", format_pull_report(&report));
+    match run_pull(args, xdg) {
+        Ok(report) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", format_pull_report(&report));
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if json {
+                if let Some(multi) = err.downcast_ref::<MultipleGgufQuantsError>() {
+                    println!("{}", serde_json::to_string_pretty(multi)?);
+                }
+            }
+            Err(err)
+        }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -245,15 +504,66 @@ mod tests {
     #[test]
     fn resolve_pull_model_name_handles_explicit_alias_repo_basename_and_rejects_traversal() {
         assert_eq!(
-            resolve_pull_model_name("Qwen/Qwen4-35B-A3B", None).expect("from repo"),
+            resolve_pull_model_name("Qwen/Qwen4-35B-A3B", None, None).expect("from repo"),
             "qwen4-35b-a3b"
         );
         assert_eq!(
-            resolve_pull_model_name("Qwen/Qwen4-35B-A3B", Some("My-Custom_Alias"))
+            resolve_pull_model_name("Qwen/Qwen4-35B-A3B", None, Some("My-Custom_Alias"))
                 .expect("from alias"),
             "my-custom_alias"
         );
-        assert!(resolve_pull_model_name("Qwen/Qwen4-35B-A3B", Some("..")).is_err());
-        assert!(resolve_pull_model_name("///", None).is_err());
+        assert!(resolve_pull_model_name("Qwen/Qwen4-35B-A3B", None, Some("..")).is_err());
+        assert!(resolve_pull_model_name("///", None, None).is_err());
+    }
+
+    #[test]
+    fn gguf_selector_alias_isolation_and_colon_splitting() {
+        assert_eq!(
+            split_pull_repo_and_selector("unsloth/Qwen3-0.6B-GGUF:Q4_K_M", None, None).unwrap(),
+            ("unsloth/Qwen3-0.6B-GGUF", Some("Q4_K_M"))
+        );
+        assert!(
+            split_pull_repo_and_selector("unsloth/Qwen3-0.6B-GGUF:Q4_K_M", Some("Q8_0"), None)
+                .is_err()
+        );
+        assert!(
+            split_pull_repo_and_selector("https://huggingface.co/org/repo", None, None).is_err()
+        );
+
+        assert_eq!(
+            resolve_pull_model_name("unsloth/Qwen3-0.6B-GGUF", Some("Q4_K_M"), None).unwrap(),
+            "qwen3-0.6b-gguf-q4-k-m"
+        );
+        assert_eq!(
+            resolve_pull_model_name("unsloth/Qwen3-0.6B-GGUF", Some("Q8_0"), None).unwrap(),
+            "qwen3-0.6b-gguf-q8-0"
+        );
+        assert_eq!(
+            resolve_pull_model_name("unsloth/Qwen3-0.6B-GGUF", Some("UD-Q4_K_XL"), None).unwrap(),
+            "qwen3-0.6b-gguf-ud-q4-k-xl"
+        );
+        assert_eq!(
+            resolve_pull_model_name("unsloth/Qwen3-0.6B-GGUF", Some("*Q4_K_M*.gguf"), None)
+                .unwrap(),
+            "qwen3-0.6b-gguf-q4-k-m"
+        );
+        assert_eq!(
+            resolve_pull_model_name(
+                "unsloth/Qwen3-0.6B-GGUF",
+                Some("Qwen3-0.6B-Q4_K_M.gguf"),
+                None
+            )
+            .unwrap(),
+            "qwen3-0.6b-gguf-q4-k-m"
+        );
+        assert_eq!(
+            resolve_pull_model_name(
+                "unsloth/Qwen3-0.6B-GGUF",
+                Some("Q4_K_M"),
+                Some("qwen3-custom")
+            )
+            .unwrap(),
+            "qwen3-custom"
+        );
     }
 }

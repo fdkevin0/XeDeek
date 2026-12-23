@@ -720,7 +720,7 @@ impl InklingRunner {
             *block_count += 1;
         }
         let res_addr = (!is_boundary).then_some(self.ws.d_residual.addr);
-        if m == 1 && lw.o_proj.quant != WeightQuant::Nvfp4G16 {
+        if m == 1 && lw.o_proj.quant == WeightQuant::W4A16G128 {
             LoopKernels::new(&self.catalog).inkling_o_proj_sconv_res(
                 list,
                 self.ws.d_attn_out.addr,

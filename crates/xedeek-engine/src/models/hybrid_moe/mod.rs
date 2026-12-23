@@ -281,7 +281,9 @@ mod tests {
             ..Default::default()
         };
         let device_vram = 16 * 1024 * 1024 * 1024u64;
-        let proj = |lm, qkv, o| types::projection_bytes(&cfg, lm, [(qkv, o); 48]).unwrap();
+        let proj = |lm, qkv, o| {
+            types::projection_bytes(&cfg, cfg.vocab_size as usize, lm, [(qkv, o); 48]).unwrap()
+        };
         let projections = proj(
             TensorDType::Q8_0,
             TensorDType::W4A16G128,
@@ -358,6 +360,7 @@ mod tests {
         };
         let projections = types::projection_bytes(
             &cfg,
+            cfg.vocab_size as usize,
             TensorDType::W4A16G128,
             [(TensorDType::W4A16G128, TensorDType::W4A16G128); 48],
         )
@@ -387,5 +390,75 @@ mod tests {
             "shared KV pool pages={} must hold >= max_ctx (128 pages) and <= B*max_ctx (512)",
             b4.shared_kv_pages
         );
+    }
+
+    #[test]
+    fn resolve_vram_budget_accounts_for_gguf_w4a16_g32_asym_and_q8_non_expert_weights() {
+        let cfg = ModelConfig {
+            num_hidden_layers: 48,
+            hidden_size: 2048,
+            intermediate_size: 768,
+            num_attention_heads: 32,
+            num_key_value_heads: 4,
+            head_dim: 128,
+            vocab_size: 151_901, // exercises GGUF 64-row padding -> 151_936
+            active_lm_head_vocab: 151_901,
+            family: xedeek_core::ModelFamily::HybridMoe,
+            num_experts: 128,
+            num_experts_per_tok: 8,
+            moe_intermediate_size: 768,
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+
+        // `W4A16G32Asym` (`5.00 bpw`): per expert `(2*768*2048 + 2048*768) * 5 / 8 = 2,949,120` B.
+        let expert_bytes = 2_949_120;
+        let under_est_w4_g128 = types::projection_bytes(
+            &cfg,
+            cfg.vocab_size as usize,
+            TensorDType::W4A16G32Asym,
+            [(TensorDType::W4A16G128, TensorDType::W4A16G128); 48],
+        )
+        .unwrap();
+        let exact_gguf_q8_qkv = types::projection_bytes(
+            &cfg,
+            (cfg.vocab_size as usize).next_multiple_of(64),
+            TensorDType::Q8_0,
+            [(TensorDType::Q8_0, TensorDType::Q8_0); 48],
+        )
+        .unwrap();
+        assert!(exact_gguf_q8_qkv > under_est_w4_g128 + 300 * 1024 * 1024);
+
+        let opts = HybridMoeOptions {
+            max_ctx: 4096,
+            vram_cap_bytes: Some(15_932_313_600),
+            ..Default::default()
+        };
+        let device_vram = 16 * 1024 * 1024 * 1024u64;
+        let old_plan = types::resolve_vram_budget(
+            &cfg,
+            &opts,
+            under_est_w4_g128,
+            expert_bytes,
+            4096,
+            device_vram,
+        )
+        .unwrap();
+        let exact_plan = types::resolve_vram_budget(
+            &cfg,
+            &opts,
+            exact_gguf_q8_qkv,
+            expert_bytes,
+            4096,
+            device_vram,
+        )
+        .unwrap();
+        assert!(exact_plan.hot_cap < old_plan.hot_cap);
+        let kv_bytes = exact_plan.shared_kv_pages * 48 * 2 * (4 * 64 * 128 + 4 * 64 * 2);
+        let total_budgeted = exact_gguf_q8_qkv
+            + exact_plan.hot_cap * 48 * expert_bytes
+            + kv_bytes
+            + 32 * 1024 * 1024;
+        assert!((total_budgeted as u64) <= exact_plan.vram_cap_bytes);
     }
 }

@@ -1,5 +1,5 @@
-//! Cross-quantization (`W4A16G128`, `Q8G128`, `NVFP4_G16`, `W3A16G64`) linear, QKV,
-//! Gate+Up+SwiGLU, and MoE kernel dispatch helpers and [`LinearWeight`] arena upload.
+//! Cross-quantization (`W4A16G128`, `W4A16G32Asym`, `Q8G128`, `NVFP4_G16`, `W3A16G64`) linear,
+//! QKV, Gate+Up+SwiGLU, and MoE kernel dispatch helpers and [`LinearWeight`] arena upload.
 
 pub use xedeek_core::WeightQuant;
 
@@ -232,6 +232,8 @@ pub(crate) fn dispatch_linear_residual<S: ComputeSink + ?Sized>(
             None,
             &[],
         ),
+        WeightQuant::W4A16G32Asym => xedeek_l0::W4a16G32AsymKernels::new(catalog)
+            .w4a16_g32_asym_linear(sink, x, w, s, y, m, n, k, residual_add, None, &[]),
         WeightQuant::Q8G128 => xedeek_l0::W4a16Kernels::new(catalog)
             .q8_g128_linear_f16_bias_residual(
                 sink,
@@ -547,7 +549,6 @@ pub(crate) fn dispatch_shared_gu_silu<S: ComputeSink + ?Sized>(
         )?,
         WeightQuant::Q8G128 => {
             // Q8 and FP16 store complete gate rows followed by complete up rows.
-
             let (n, k) = (inter as usize, hidden as usize);
             xedeek_l0::W4a16Kernels::new(catalog).q8_g128_gate_up_silu_f16(
                 sink,
@@ -566,6 +567,20 @@ pub(crate) fn dispatch_shared_gu_silu<S: ComputeSink + ?Sized>(
                 &[],
             )?;
         }
+        WeightQuant::W4A16G32Asym => {
+            xedeek_l0::W4a16G32AsymKernels::new(catalog).w4a16_g32_asym_fused_gate_up_silu(
+                sink,
+                x,
+                w,
+                s,
+                out_mid,
+                m,
+                inter,
+                hidden,
+                None,
+                &[],
+            )?;
+        }
         WeightQuant::W4A16G128 => {
             crate::kernels::fused_w4a16_gate_up_silu(
                 catalog, sink, x, w, s, out_mid, m, inter, hidden,
@@ -575,7 +590,7 @@ pub(crate) fn dispatch_shared_gu_silu<S: ComputeSink + ?Sized>(
     Ok(())
 }
 
-/// Dispatches `M=1` MoE Gate+Up+SwiGLU (`W3A16G64`, `W4A16G128`, or `Nvfp4G16`).
+/// Dispatches `M=1` MoE Gate+Up+SwiGLU (`W3A16G64`, `W4A16G128`, `W4A16G32Asym`, or `Nvfp4G16`).
 #[expect(
     clippy::too_many_arguments,
     reason = "mirrors flat M=1 MoE Gate+Up kernel operands"
@@ -619,6 +634,25 @@ pub(crate) fn dispatch_moe_gu_m1<S: ComputeSink + ?Sized>(
             catalog, sink, x, qw, sc, active_ids, out_mid, num_active, inter, hidden, gate_cap,
             up_cap, 0,
         ),
+        ExpertQuant::W4A16G32Asym => xedeek_l0::MoeKernels::new(catalog)
+            .moe_w4a16_g32_asym_gate_up_swiglu(
+                sink,
+                &xedeek_l0::MoeW4a16G32AsymGateUpArgs {
+                    x,
+                    experts_qw: qw,
+                    experts_sm: sc,
+                    active_expert_ids: active_ids,
+                    out_mid,
+                    num_active,
+                    inter,
+                    hidden,
+                    gate_cap,
+                    up_cap,
+                    split_k: 0,
+                },
+                None,
+                &[],
+            ),
         ExpertQuant::Nvfp4G16 => xedeek_l0::Nvfp4Kernels::new(catalog).moe_nvfp4_gate_up_swiglu(
             sink,
             &xedeek_l0::MoeNvfp4GateUpArgs {
@@ -641,7 +675,7 @@ pub(crate) fn dispatch_moe_gu_m1<S: ComputeSink + ?Sized>(
     }
 }
 
-/// Dispatches `M=1` MoE Down+Accum (`W3A16G64`, `W4A16G128`, or `Nvfp4G16`).
+/// Dispatches `M=1` MoE Down+Accum (`W3A16G64`, `W4A16G128`, `W4A16G32Asym`, or `Nvfp4G16`).
 #[expect(
     clippy::too_many_arguments,
     reason = "mirrors flat M=1 MoE Down+Accum kernel operands"
@@ -697,6 +731,25 @@ pub(crate) fn dispatch_moe_dn_m1<S: ComputeSink + ?Sized>(
             None,
             &[],
         ),
+        ExpertQuant::W4A16G32Asym => xedeek_l0::MoeKernels::new(catalog)
+            .moe_w4a16_g32_asym_down_accum(
+                sink,
+                &xedeek_l0::MoeW4a16G32AsymDownAccumArgs {
+                    x_mid,
+                    experts_qw: qw,
+                    experts_sm: sc,
+                    active_expert_ids: active_ids,
+                    active_expert_weights: active_wts,
+                    y,
+                    num_active,
+                    hidden,
+                    inter,
+                    residual_add,
+                    split_k: w4_split_k,
+                },
+                None,
+                &[],
+            ),
         ExpertQuant::Nvfp4G16 => xedeek_l0::Nvfp4Kernels::new(catalog).moe_nvfp4_down_accum(
             sink,
             &xedeek_l0::MoeNvfp4DownAccumArgs {
@@ -719,7 +772,7 @@ pub(crate) fn dispatch_moe_dn_m1<S: ComputeSink + ?Sized>(
     }
 }
 
-/// Dispatches grouped MoE Gate+Up+SwiGLU (`W3A16G64`, `W4A16G128`, or `Nvfp4G16`) with `group_stride = 8`.
+/// Dispatches grouped MoE Gate+Up+SwiGLU (`W3A16G64`, `W4A16G128`, `W4A16G32Asym`, or `Nvfp4G16`) with `group_stride = 8`.
 #[expect(
     clippy::too_many_arguments,
     reason = "mirrors flat grouped MoE Gate+Up+SwiGLU kernel operands"
@@ -770,6 +823,31 @@ pub(crate) fn dispatch_moe_gu_grouped<S: ComputeSink + ?Sized>(
                 None,
                 &[],
             ),
+        ExpertQuant::W4A16G32Asym => xedeek_l0::MoeKernels::new(catalog)
+            .moe_w4a16_g32_asym_gate_up_swiglu_grouped(
+                sink,
+                &xedeek_l0::MoeW4a16G32AsymGateUpGroupedArgs {
+                    x,
+                    experts_qw: qw,
+                    experts_sm: sc,
+                    groups: xedeek_l0::MoeGroupBufs {
+                        slots,
+                        tok_cnt: cnt,
+                        tok_ids: tids,
+                        pair_ids: pids,
+                        tok_wts: 0,
+                    },
+                    out_mid,
+                    num_groups,
+                    group_stride: 8,
+                    inter,
+                    hidden,
+                    gate_cap,
+                    up_cap,
+                },
+                None,
+                &[],
+            ),
         ExpertQuant::W3A16G64 | ExpertQuant::W4A16G128 => {
             crate::kernels::moe_gate_up_swiglu_grouped(
                 catalog,
@@ -793,7 +871,7 @@ pub(crate) fn dispatch_moe_gu_grouped<S: ComputeSink + ?Sized>(
     }
 }
 
-/// Dispatches grouped MoE Down+Accum (`W3A16G64`, `W4A16G128`, or `Nvfp4G16`) with `group_stride = 8`.
+/// Dispatches grouped MoE Down+Accum (`W3A16G64`, `W4A16G128`, `W4A16G32Asym`, or `Nvfp4G16`) with `group_stride = 8`.
 #[expect(
     clippy::too_many_arguments,
     reason = "mirrors flat grouped MoE Down+Accum kernel operands"
@@ -856,6 +934,39 @@ pub(crate) fn dispatch_moe_dn_grouped<S: ComputeSink + ?Sized>(
                 None,
                 &[],
             ),
+        ExpertQuant::W4A16G32Asym => xedeek_l0::MoeKernels::new(catalog)
+            .moe_w4a16_g32_asym_down_grouped_accum(
+                sink,
+                &xedeek_l0::MoeW4a16G32AsymDownGroupedStage1Args {
+                    x_mid,
+                    experts_qw: qw,
+                    experts_sm: sc,
+                    groups: xedeek_l0::MoeGroupBufs {
+                        slots,
+                        tok_cnt: cnt,
+                        tok_ids: 0,
+                        pair_ids: pids,
+                        tok_wts: wts,
+                    },
+                    pair_out_half: pair_out,
+                    num_groups,
+                    group_stride: 8,
+                    hidden,
+                    inter,
+                },
+                &xedeek_l0::MoeDownReduceArgs {
+                    pair_out_half: pair_out,
+                    tok_hot_cnt: hcnt,
+                    tok_hot_pair_ids: hpids,
+                    y,
+                    m,
+                    top_k,
+                    hidden,
+                    residual_add,
+                },
+                None,
+                &[],
+            ),
         ExpertQuant::W3A16G64 | ExpertQuant::W4A16G128 => crate::kernels::moe_down_grouped_accum(
             catalog,
             sink,
@@ -887,11 +998,28 @@ mod tests {
     use xedeek_core::quant::nvfp4::Nvfp4G16Spec;
     use xedeek_core::quant::q8::Q8G128Spec;
     use xedeek_core::quant::w4a16::W4A16G128Spec;
+    use xedeek_core::quant::w4a16_g32_asym::W4A16G32AsymSpec;
     use xedeek_core::TensorDType;
 
     #[test]
     fn weight_quant_nvfp4_sizing_and_dtype_roundtrip() {
         let (n, k) = (4096usize, 2048usize);
+        assert_eq!(
+            WeightQuant::W4A16G32Asym.total_weight_bytes(n, k),
+            W4A16G32AsymSpec::total_weight_bytes(n, k)
+        );
+        assert_eq!(
+            ExpertQuant::W4A16G32Asym.total_weight_bytes(n, k),
+            W4A16G32AsymSpec::total_weight_bytes(n, k)
+        );
+        assert_eq!(
+            WeightQuant::from_tensor_dtype(TensorDType::W4A16G32Asym).unwrap(),
+            WeightQuant::W4A16G32Asym
+        );
+        assert_eq!(
+            ExpertQuant::from_tensor_dtype(TensorDType::W4A16G32Asym).unwrap(),
+            ExpertQuant::W4A16G32Asym
+        );
         assert_eq!(
             WeightQuant::Nvfp4G16.qweight_bytes(n, k),
             Nvfp4G16Spec::qweight_u32_count(n, k) * 4

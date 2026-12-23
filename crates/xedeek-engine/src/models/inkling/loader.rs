@@ -9,8 +9,9 @@ use xedeek_core::quant::w4a16::W4A16G128Spec;
 use xedeek_core::TensorDType;
 use xedeek_hf::quant_ext::quantize_pack_w4a16_g128_bf16;
 use xedeek_hf::{
-    f32_slice_to_f16_bits, inspect_hf_dir, load_inkling_experts_layer, load_inkling_f32,
-    load_inkling_linear, loader_has_nvfp4, pack_f32_linear, PackedLinear, SafetensorsLoader,
+    f32_slice_to_f16_bits, inspect_model_path, load_inkling_experts_layer, load_inkling_f32,
+    load_inkling_linear, loader_has_nvfp4, pack_f32_linear, CheckpointSource, PackedLinear,
+    SafetensorsLoader,
 };
 use xedeek_l0::{DeviceArena, KernelCatalog, KernelUnit, L0Context, L0Runtime, PinnedHostBuffer};
 
@@ -36,8 +37,14 @@ impl InklingRunner {
             .unwrap_or("inkling-2-mini")
             .to_string();
 
-        let manifest = inspect_hf_dir(hf_dir)?;
-        let loader = SafetensorsLoader::open(hf_dir)?;
+        let manifest = inspect_model_path(hf_dir)?;
+        let source = CheckpointSource::open(hf_dir)?;
+        let loader = source.as_safetensors().ok_or_else(|| {
+            EngineError::Runtime(
+                "InklingRunner does not support GGUF checkpoints (Safetensors directory required)"
+                    .into(),
+            )
+        })?;
         let mut cfg = manifest.config;
         cfg.validate()?;
 
@@ -86,7 +93,7 @@ impl InklingRunner {
                 EngineError::Runtime("InklingRunner missing embed.weight in HF directory".into())
             })?
             .to_owned();
-        let (_, emb_f32) = load_inkling_f32(&loader, &embed_key)?;
+        let (_, emb_f32) = load_inkling_f32(loader, &embed_key)?;
         let emb_f16 = f32_slice_to_f16_bits(&emb_f32);
         drop(emb_f32);
         let emb_bytes: &[u8] = cast_slice(&emb_f16);
@@ -108,7 +115,7 @@ impl InklingRunner {
             .clone();
         let lm_prefix = lm_key.strip_suffix(".weight").unwrap_or(&lm_key);
         let lm_is_nvfp4 =
-            loader_has_nvfp4(&loader, lm_prefix) && cfg.active_lm_head_vocab == cfg.vocab_size;
+            loader_has_nvfp4(loader, lm_prefix) && cfg.active_lm_head_vocab == cfg.vocab_size;
         let lm_head_quant = if lm_is_nvfp4 {
             WeightQuant::Nvfp4G16
         } else {
@@ -127,8 +134,8 @@ impl InklingRunner {
 
         let cp_q_key = format!("{llm_prefix}.middle_cycle_cross_pass_queries");
         let cp_kv_q_key = format!("{llm_prefix}.middle_cycle_cross_pass_kv_queries");
-        let cp_q_n = tensor_numel(&loader, &cp_q_key)?;
-        let cp_kv_q_n = tensor_numel(&loader, &cp_kv_q_key)?;
+        let cp_q_n = tensor_numel(loader, &cp_q_key)?;
+        let cp_kv_q_n = tensor_numel(loader, &cp_kv_q_key)?;
         let mut max_qrgs_rows = 0usize;
         let list = runtime.compute()?;
 
@@ -137,7 +144,7 @@ impl InklingRunner {
             &ctx,
             list,
             DeviceArena::for_device(&ctx),
-            Some(&loader),
+            Some(&source),
             (0, 0),
             |p| {
                 let d_embed_norm = p.f32(&format!("{llm_prefix}.embed_norm.weight"), hidden)?;
@@ -147,7 +154,7 @@ impl InklingRunner {
                 let d_cross_pass_kv_q = p.f32(&cp_kv_q_key, cp_kv_q_n)?;
                 let d_final_norm = p.f32(&format!("{llm_prefix}.norm.weight"), hidden)?;
                 let lm_head = p.custom_packed(lm_head_quant, active_vocab, hidden, || {
-                    load_inkling_lm_head(&loader, &lm_key, lm_prefix, lm_is_nvfp4, active_vocab)
+                    load_inkling_lm_head(loader, &lm_key, lm_prefix, lm_is_nvfp4, active_vocab)
                 })?;
 
                 let mut layers = Vec::with_capacity(n_layers);
@@ -156,11 +163,11 @@ impl InklingRunner {
                     let is_global =
                         attnres_block_size > 0 && (l + 1).is_multiple_of(attnres_block_size);
                     let has_controllers = l >= loop_start && l < loop_end;
-                    let qrgs_rows = tensor_rows(&loader, &format!("{lp}.attn.wq_du.weight"))?
-                        + tensor_rows(&loader, &format!("{lp}.attn.wr_du.weight"))?
-                        + tensor_rows(&loader, &format!("{lp}.attn.gate_attn.weight"))?
+                    let qrgs_rows = tensor_rows(loader, &format!("{lp}.attn.wq_du.weight"))?
+                        + tensor_rows(loader, &format!("{lp}.attn.wr_du.weight"))?
+                        + tensor_rows(loader, &format!("{lp}.attn.gate_attn.weight"))?
                         + align_up(
-                            tensor_rows(&loader, &format!("{lp}.attn.attn_sink_proj.weight"))?,
+                            tensor_rows(loader, &format!("{lp}.attn.attn_sink_proj.weight"))?,
                             W4A16G128Spec::TILE_N,
                         );
                     max_qrgs_rows = max_qrgs_rows.max(qrgs_rows);
@@ -170,7 +177,7 @@ impl InklingRunner {
                         || (loader.has(&format!("{exp_base}.w13_weight_amax"))
                             && loader
                                 .has(&format!("{exp_base}.w13_weight_outer_scale_denominator")))
-                        || loader_has_nvfp4(&loader, &format!("{exp_base}.0.gate_proj"));
+                        || loader_has_nvfp4(loader, &format!("{exp_base}.0.gate_proj"));
                     let exp_dtype = if exp_is_nvfp4 {
                         TensorDType::Nvfp4G16
                     } else {
@@ -204,7 +211,7 @@ impl InklingRunner {
                         )
                     };
                     let qkv = p.custom_packed(WeightQuant::W4A16G128, qrgs_rows, hidden, || {
-                        load_fused_qrgs(&loader, &lp, qrgs_rows)
+                        load_fused_qrgs(loader, &lp, qrgs_rows)
                     })?;
                     let wk_k = format!("{lp}.attn.wk_dv");
                     let wk = p.custom_packed_probed(
@@ -212,7 +219,7 @@ impl InklingRunner {
                         TensorDType::W4A16G128,
                         kv_dim,
                         hidden,
-                        || Ok(load_inkling_linear(&loader, &wk_k, TensorDType::W4A16G128)?),
+                        || Ok(load_inkling_linear(loader, &wk_k, TensorDType::W4A16G128)?),
                     )?;
                     let wv_k = format!("{lp}.attn.wv_dv");
                     let wv = p.custom_packed_probed(
@@ -220,12 +227,12 @@ impl InklingRunner {
                         TensorDType::W4A16G128,
                         kv_dim,
                         hidden,
-                        || Ok(load_inkling_linear(&loader, &wv_k, TensorDType::W4A16G128)?),
+                        || Ok(load_inkling_linear(loader, &wv_k, TensorDType::W4A16G128)?),
                     )?;
                     let q_clip_k = format!("{lp}.attn.q_l2_clip.scale");
-                    let q_clip_scale = p.f32(&q_clip_k, tensor_numel(&loader, &q_clip_k)?)?;
+                    let q_clip_scale = p.f32(&q_clip_k, tensor_numel(loader, &q_clip_k)?)?;
                     let rel_clip_k = format!("{lp}.attn.rel_l2_clip.scale");
-                    let rel_clip_scale = p.f32(&rel_clip_k, tensor_numel(&loader, &rel_clip_k)?)?;
+                    let rel_clip_scale = p.f32(&rel_clip_k, tensor_numel(loader, &rel_clip_k)?)?;
                     let rel_bias =
                         p.f16(&format!("{lp}.attn.rel_logits_proj.proj"), rel_r * rel_c)?;
 
@@ -272,7 +279,7 @@ impl InklingRunner {
                         TensorDType::W4A16G128,
                         hidden,
                         cfg.q_dim() as usize,
-                        || Ok(load_inkling_linear(&loader, &o_k, TensorDType::W4A16G128)?),
+                        || Ok(load_inkling_linear(loader, &o_k, TensorDType::W4A16G128)?),
                     )?;
                     let mlp_norm = p.f32(&format!("{lp}.mlp_norm.weight"), hidden)?;
                     let router_w = p.f16(&format!("{lp}.mlp.gate.weight"), num_experts * hidden)?;
@@ -297,7 +304,7 @@ impl InklingRunner {
                         experts_dn_gs,
                     ) = if p.is_upload() {
                         let (gu_bank, dn_bank) = load_inkling_experts_layer(
-                            &loader,
+                            loader,
                             &manifest.layer_prefix,
                             l,
                             num_experts,
@@ -318,15 +325,15 @@ impl InklingRunner {
 
                     let attnres_q = if l > 0 {
                         let k = format!("{llm_prefix}.attn_res.attn_queries.{}", l - 1);
-                        p.f32(&k, tensor_numel(&loader, &k)?)?
+                        p.f32(&k, tensor_numel(loader, &k)?)?
                     } else {
                         DevSlice::null()
                     };
                     let mq_k = format!("{llm_prefix}.attn_res.mlp_queries.{l}");
-                    let mlp_query = p.f32(&mq_k, tensor_numel(&loader, &mq_k)?)?;
+                    let mlp_query = p.f32(&mq_k, tensor_numel(loader, &mq_k)?)?;
 
                     let (ctrl_w_down, ctrl_w_up_forget, ctrl_w_up_gain) = if has_controllers {
-                        load_controllers_pass(p, &loader, &lp)?
+                        load_controllers_pass(p, loader, &lp)?
                     } else {
                         (DevSlice::null(), DevSlice::null(), DevSlice::null())
                     };

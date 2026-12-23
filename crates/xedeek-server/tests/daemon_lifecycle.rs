@@ -827,3 +827,65 @@ async fn lifecycle_resolves_relative_model_paths_against_xdg_and_daemon_models_d
     daemon.trigger_shutdown();
     actor.await.unwrap();
 }
+
+#[tokio::test]
+async fn lifecycle_handles_gguf_model_spec_without_vision_or_draft_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let xdg = XdgPaths {
+        config_dir: tmp.path().join("config"),
+        data_dir: tmp.path().join("data"),
+        state_dir: tmp.path().join("state"),
+        cache_dir: tmp.path().join("cache"),
+        runtime_dir: tmp.path().join("run"),
+    };
+    let gguf_rel = PathBuf::from("qwen3-gguf-q4-k-m/Qwen3-0.6B-Q4_K_M.gguf");
+    let gguf_abs = xdg.models_dir().join(&gguf_rel);
+    std::fs::create_dir_all(gguf_abs.parent().unwrap()).unwrap();
+    std::fs::write(&gguf_abs, b"GGUF\x03\x00\x00\x00").unwrap();
+
+    let tok = qwen_tokenizer();
+    let tok_cb = Arc::clone(&tok);
+    let backend = ScriptedBackend::dynamic(tok, SessionConfig::default(), move |req| {
+        let (tx, rx) = oneshot::channel();
+        SpawnPlan::Succeed {
+            pid: None,
+            engine: StubEngine::text(Arc::clone(&tok_cb), &req.model_id, "ok").build(),
+            control: StubControl::with(None, Some(tx)),
+            exit_rx: rx,
+            gate: None,
+        }
+    });
+
+    let mut reg = ModelRegistry::new();
+    reg.insert("qwen3-gguf-q4-k-m", ModelSpec::new(&gguf_rel))
+        .unwrap();
+    let loader = static_config_loader(DaemonConfig::default(), reg.clone());
+    let dyn_be: Arc<dyn RunnerBackend> = Arc::clone(&backend) as _;
+    let (daemon, actor) =
+        DaemonState::start_with_xdg(DaemonConfig::default(), reg, xdg.clone(), dyn_be, loader);
+
+    let (ptx, _prx) = tokio::sync::mpsc::channel(8);
+    let spec_err = daemon
+        .lifecycle()
+        .load(
+            xedeek_server::LoadRequest {
+                model_id: "qwen3-gguf-q4-k-m".into(),
+                spec_enabled: Some(true),
+                ..xedeek_server::LoadRequest::default()
+            },
+            ptx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(spec_err.contains("draft_model"), "{spec_err}");
+
+    load_ok(&daemon, "qwen3-gguf-q4-k-m").await;
+    let spawned = backend.spawns.lock().unwrap()[0].spec.clone();
+    assert_eq!(spawned.model, gguf_abs);
+    assert_eq!(spawned.tokenizer, None);
+    assert_eq!(spawned.spec_enabled, None);
+
+    daemon.trigger_shutdown();
+    actor.await.unwrap();
+}

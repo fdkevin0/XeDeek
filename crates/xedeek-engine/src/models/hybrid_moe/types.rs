@@ -140,16 +140,16 @@ pub(crate) struct HybridMoeBudgetPlan {
     pub(crate) shared_kv_pages: usize,
 }
 
-/// Sum actual per-layer formats before allocating hot expert slots. Native checkpoints
-/// can mix packed projections and FP16 matrices even within one attention block.
+/// Sum actual per-layer formats before allocating hot expert slots. Native and GGUF checkpoints
+/// can mix packed projections, `Q8_0`, and FP16 matrices even within one attention block.
 pub(crate) fn projection_bytes(
     cfg: &ModelConfig,
+    lm_rows: usize,
     lm_dtype: TensorDType,
     layers: impl IntoIterator<Item = (TensorDType, TensorDType)>,
 ) -> Result<usize, EngineError> {
     let hidden = cfg.hidden_size as usize;
-    let mut bytes = WeightQuant::from_tensor_dtype(lm_dtype)?
-        .total_weight_bytes(cfg.vocab_size as usize, hidden);
+    let mut bytes = WeightQuant::from_tensor_dtype(lm_dtype)?.total_weight_bytes(lm_rows, hidden);
     for (qkv, out) in layers {
         bytes += WeightQuant::from_tensor_dtype(qkv)?
             .total_weight_bytes(cfg.qkv_dim() as usize, hidden)
@@ -191,8 +191,10 @@ pub(crate) fn resolve_vram_budget(
     let max_shared_pages = per_slot_pages.saturating_mul(max_slots);
     let page_bytes = n_layers * 2 * (pd + ps);
     let pt_bytes = max_slots * per_slot_pages * 4;
-    let non_kv_fixed =
-        projection_bytes + n_layers * per_layer_non_exp + pt_bytes + WORKSPACE_BUDGET_MARGIN_BYTES;
+    let non_kv_fixed = projection_bytes
+        .saturating_add(n_layers * per_layer_non_exp)
+        .saturating_add(pt_bytes)
+        .saturating_add(WORKSPACE_BUDGET_MARGIN_BYTES);
     let slot_all = n_layers * expert_bytes;
 
     let hot_cap = if let Some(explicit) = opts.hot_experts_per_layer {

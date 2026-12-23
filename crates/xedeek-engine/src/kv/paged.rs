@@ -726,7 +726,7 @@ mod tests {
         // At position zero RoPE is identity. Unit inputs and norm weight 127 give K scale 1.
         let qkv = upload_buf(&ctx, list, bytemuck::cast_slice(&[f16::ONE; 3 * 128]))?;
         let norm = upload_buf(&ctx, list, bytemuck::cast_slice(&[127.0f32; 128]))?;
-        let (cos, sin) = upload_rope_tables_buf(&ctx, list, 1, 128, 1e6)?;
+        let (cos, sin) = upload_rope_tables_buf(&ctx, list, 1, 128, 1e6, None, None, None)?;
         let out = DeviceBuffer::alloc_aligned(&ctx, 256)?;
         fused_qknorm_rope_kvwrite(
             &catalog,

@@ -340,6 +340,7 @@ const fn weight_quant_tag(q: WeightQuant) -> u8 {
         WeightQuant::Q8G128 => 2,
         WeightQuant::Nvfp4G16 => 3,
         WeightQuant::F16 => 4,
+        WeightQuant::W4A16G32Asym => 5,
     }
 }
 
@@ -508,10 +509,18 @@ mod tests {
         let d_final_off = compute_precision_digest(q8, (false, w4), Some((w4, w4)), base_layers);
         let d_ple_val_q8 = compute_precision_digest(q8, (true, w4), Some((w4, q8)), base_layers);
         let d_lm_w4 = compute_precision_digest(w4, (true, w4), Some((w4, w4)), base_layers);
+        let d_lm_w4g32 = compute_precision_digest(
+            WeightQuant::W4A16G32Asym,
+            (true, w4),
+            Some((w4, w4)),
+            base_layers,
+        );
         assert_ne!(d_final_q8, d_base);
         assert_ne!(d_final_off, d_base);
         assert_ne!(d_ple_val_q8, d_base);
         assert_ne!(d_lm_w4, d_base);
+        assert_ne!(d_lm_w4g32, d_base);
+        assert_ne!(d_lm_w4g32, d_lm_w4);
     }
 
     #[test]

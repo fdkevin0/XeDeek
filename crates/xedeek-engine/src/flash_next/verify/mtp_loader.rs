@@ -99,6 +99,12 @@ fn take_bank(bank: PackedExpertBank) -> Result<(Vec<u32>, Vec<u16>, usize, usize
             sc,
             ..
         }
+        | PackedExpertBank::W4a16G32Asym {
+            num_experts: n,
+            qw,
+            sc,
+            ..
+        }
         | PackedExpertBank::W3a16 {
             num_experts: n,
             qw,

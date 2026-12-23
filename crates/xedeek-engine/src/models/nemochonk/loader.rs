@@ -9,8 +9,9 @@ use xedeek_core::quant::mxfp4::Mxfp4G32Spec;
 use xedeek_core::{ModelFamily, NemoChonkFfnKind, NemoChonkMixerKind, TensorDType};
 use xedeek_cpu_moe::CpuMoeEngine;
 use xedeek_hf::{
-    inspect_hf_dir, load_conv1d_tap_major_f32, load_fused_qkv_q8_padded_k, load_linear,
-    load_nemochonk_mxfp4_experts_layer, load_tensor_f16_bytes, pack_f32_linear, SafetensorsLoader,
+    inspect_model_path, load_conv1d_tap_major_f32, load_fused_qkv_q8_padded_k, load_linear,
+    load_nemochonk_mxfp4_experts_layer, load_tensor_f16_bytes, pack_f32_linear, CheckpointSource,
+    SafetensorsLoader,
 };
 use xedeek_l0::{
     DeviceArena, EventPool, KernelCatalog, KernelUnit, L0Context, L0Runtime, PinnedHostBuffer,
@@ -427,8 +428,14 @@ impl NemoChonkTarget {
             .unwrap_or("nemochonk-nano")
             .to_string();
 
-        let manifest = inspect_hf_dir(hf_dir)?;
-        let loader = SafetensorsLoader::open(hf_dir)?;
+        let manifest = inspect_model_path(hf_dir)?;
+        let source = CheckpointSource::open(hf_dir)?;
+        let loader = source.as_safetensors().ok_or_else(|| {
+            EngineError::Runtime(
+                "NemoChonkRunner does not support GGUF checkpoints (Safetensors directory required)"
+                    .into(),
+            )
+        })?;
         let mut cfg = manifest.config;
         cfg.validate()?;
         if cfg.family != ModelFamily::NemoChonk {
@@ -484,10 +491,10 @@ impl NemoChonkTarget {
         )?;
 
         // 1. Embeddings stay in host RAM (`1.50 GiB`, `0 B` VRAM).
-        let (_, embed_tokens_f16) = load_tensor_f16_bytes(&loader, "tok_embeddings.weight")?;
+        let (_, embed_tokens_f16) = load_tensor_f16_bytes(loader, "tok_embeddings.weight")?;
 
         // 2. LM head (`output.weight` -> Q8_0 with FP32 logits; `max_batch=4` when MTP enabled).
-        let lm_packed = load_linear(&loader, "output", TensorDType::Q8_0, (1, 1))?;
+        let lm_packed = load_linear(loader, "output", TensorDType::Q8_0, (1, 1))?;
         let lm_max_batch = if has_mtp { NEMOCHONK_MTP_MAX_K + 1 } else { 1 };
         let lm_head = {
             let list = runtime.compute()?;
@@ -728,9 +735,9 @@ impl NemoChonkTarget {
 
         let tp = {
             let list = runtime.compute()?;
-            run_two_pass(&ctx, list, DeviceArena::new(), Some(&loader), (1, 1), |p| {
+            run_two_pass(&ctx, list, DeviceArena::new(), Some(&source), (1, 1), |p| {
                 let readout_w = p.custom_bytes(12, || {
-                    let v = load_static_read_w(&loader, "wide_residual_readout.read_logit")?;
+                    let v = load_static_read_w(loader, "wide_residual_readout.read_logit")?;
                     Ok(cast_slice(&v).to_vec())
                 })?;
                 let final_norm = p.norm("norm.weight", false, dim)?;
@@ -747,7 +754,7 @@ impl NemoChonkTarget {
 
                     let attn_conn = load_wide_conn(
                         p,
-                        &loader,
+                        loader,
                         &format!("{mp}.attention_connection"),
                         nc.wide_residual_max_forget,
                     )?;
@@ -759,7 +766,7 @@ impl NemoChonkTarget {
                             let wqkv =
                                 p.custom_packed(WeightQuant::Q8G128, gdp_heads * 704, dim, || {
                                     Ok(load_fused_qkv_q8_padded_k(
-                                        &loader,
+                                        loader,
                                         &format!("{ap}.wq"),
                                         &format!("{ap}.wk"),
                                         &format!("{ap}.wv"),
@@ -769,7 +776,7 @@ impl NemoChonkTarget {
                             let w_dbg =
                                 p.custom_packed(WeightQuant::Q8G128, gdp_heads * 68, dim, || {
                                     Ok(load_fused_qkv_q8_padded_k(
-                                        &loader,
+                                        loader,
                                         &format!("{ap}.w_decay"),
                                         &format!("{ap}.w_beta"),
                                         &format!("{ap}.wo_gate"),
@@ -777,7 +784,7 @@ impl NemoChonkTarget {
                                     )?)
                                 })?;
                             let qkv_conv_w = p.custom_bytes(4 * gdp_heads * 704 * 4, || {
-                                load_fused_gdp_conv_w(&loader, &ap)
+                                load_fused_gdp_conv_w(loader, &ap)
                             })?;
                             let a_log = p.f32(&format!("{ap}.decay.A_log"), gdp_heads)?;
                             let dt_bias = p.f32(&format!("{ap}.decay.dt_bias"), gdp_heads)?;
@@ -813,7 +820,7 @@ impl NemoChonkTarget {
                             dsa_idx += 1;
                             let dsa_w = load_dsa_weights(
                                 p,
-                                &loader,
+                                loader,
                                 &format!("{mp}.attention"),
                                 dim,
                                 n_heads,
@@ -833,7 +840,7 @@ impl NemoChonkTarget {
                         NemoChonkFfnKind::Dense => {
                             let fc = load_wide_conn(
                                 p,
-                                &loader,
+                                loader,
                                 &format!("{fp}.ffn_connection"),
                                 nc.wide_residual_max_forget,
                             )?;
@@ -857,7 +864,7 @@ impl NemoChonkTarget {
                         NemoChonkFfnKind::Moe => {
                             let fc = load_wide_conn(
                                 p,
-                                &loader,
+                                loader,
                                 &format!("{fp}.ffn_connection"),
                                 nc.wide_residual_max_forget,
                             )?;
@@ -866,7 +873,7 @@ impl NemoChonkTarget {
                             moe_idx += 1;
                             let mw = load_moe_weights(
                                 p,
-                                &loader,
+                                loader,
                                 &fp,
                                 true,
                                 cur_moe,
@@ -938,7 +945,7 @@ impl NemoChonkTarget {
                     let base = num_gdp * 2 + num_dsa * 3;
                     let dsa_w = load_dsa_weights(
                         p,
-                        &loader,
+                        loader,
                         "mtp_layers.0.attention",
                         dim,
                         n_heads,
@@ -952,7 +959,7 @@ impl NemoChonkTarget {
                     let ffn_norm = p.norm("mtp_layers.0.ffn_norm.weight", false, dim)?;
                     let moe_w = load_moe_weights(
                         p,
-                        &loader,
+                        loader,
                         "mtp_layers.0",
                         false,
                         usize::MAX,

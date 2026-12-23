@@ -12,7 +12,7 @@
       "type": "object",
       "properties": {
         "model": {
-          "description": "Target HuggingFace Safetensors model directory path (relative to `models_dir` or absolute).",
+          "description": "Target HuggingFace Safetensors directory or GGUF checkpoint file/directory path (relative to `models_dir` or absolute).",
           "type": "string"
         },
         "draft_model": {
@@ -37,7 +37,7 @@
           ]
         },
         "tokenizer": {
-          "description": "Optional tokenizer JSON path override (auto-probes `<model>/tokenizer.json` when omitted).",
+          "description": "Optional `tokenizer.json` path override (auto-probes `<model>/tokenizer.json` or embedded GGUF tokenizer metadata when omitted).",
           "type": [
             "string",
             "null"

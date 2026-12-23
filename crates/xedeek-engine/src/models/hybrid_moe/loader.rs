@@ -1,13 +1,11 @@
-//! Direct HuggingFace Safetensors 2-pass Sparse MoE loader for [`HybridMoeState`].
+//! Direct [`CheckpointSource`] (HuggingFace Safetensors & GGUF) 2-pass Sparse MoE loader
+//! for [`HybridMoeState`].
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use xedeek_core::{model_registry::WeightPrecision, ModelConfig, TensorDType};
-use xedeek_hf::{
-    inspect_hf_dir, load_moe_experts_layer, probe_expert_dtypes, probe_linear_dtype,
-    probe_qkv_dtype, SafetensorsLoader,
-};
+use xedeek_hf::{inspect_model_path, CheckpointSource};
 use xedeek_l0::{DeviceArena, KernelCatalog, KernelUnit, L0Context, L0Runtime, PinnedHostBuffer};
 
 use crate::arena_upload::run_two_pass;
@@ -77,8 +75,8 @@ pub(crate) fn load_state(
         xedeek_core::ModelFamily::HybridMoe,
         opts.weight_precision,
     )?;
-    let mut manifest = inspect_hf_dir(hf_dir)?;
-    let loader = SafetensorsLoader::open(hf_dir)?;
+    let mut manifest = inspect_model_path(hf_dir)?;
+    let source = CheckpointSource::open(hf_dir)?;
     let mut cfg = manifest.config;
     cfg.validate()?;
     if cfg.family != xedeek_core::ModelFamily::HybridMoe || cfg.head_dim != 128 {
@@ -86,12 +84,18 @@ pub(crate) fn load_state(
             "HybridMoeTarget requires non-looped dense-attn Sparse MoE (head_dim=128)".into(),
         ));
     }
+    if cfg.partial_rotary_dim != 0 && cfg.partial_rotary_dim != 128 {
+        return Err(EngineError::Runtime(format!(
+            "HybridMoeTarget requires full rotary head_dim=128, got partial_rotary_dim={}",
+            cfg.partial_rotary_dim
+        )));
+    }
     cfg.normalize_active_vocab();
 
     let layer_prefix = &manifest.layer_prefix;
     let fp8_block = manifest.fp8_block_size;
-    let has_qk_norm = loader.has(&format!("{layer_prefix}0.self_attn.q_norm.weight"))
-        && loader.has(&format!("{layer_prefix}0.self_attn.k_norm.weight"));
+    let has_qk_norm = source.has(&format!("{layer_prefix}0.self_attn.q_norm.weight"))
+        && source.has(&format!("{layer_prefix}0.self_attn.k_norm.weight"));
     cfg.has_qk_norm = has_qk_norm;
 
     let (n_layers, hidden, num_experts, inter) = (
@@ -108,37 +112,55 @@ pub(crate) fn load_state(
     let max_ctx = opts.max_ctx.clamp(1, cfg.max_position_embeddings as usize);
     let max_chunk_m = opts.max_chunk_m.clamp(1, PREFILL_CHUNK_M);
 
-    if opts.weight_precision == WeightPrecision::Native {
-        xedeek_hf::require_packed_experts(&loader, layer_prefix, n_layers, num_experts)?;
-    }
     let (attn, head) = xedeek_hf::precision::dense_targets(opts.weight_precision);
-    let (embed, lm) = embed_and_lm_keys(&loader, &cfg)?;
-    let lm_prefix = lm.unwrap_or(embed).trim_end_matches(".weight");
-    manifest.lm_head_dtype = probe_linear_dtype(&loader, lm_prefix, head);
-    let projections = super::types::projection_bytes(
-        &cfg,
-        manifest.lm_head_dtype,
-        (0..n_layers).map(|layer| {
-            let att = format!("{layer_prefix}{layer}.self_attn");
-            let qkv = probe_qkv_dtype(
-                &loader,
-                &format!("{att}.q_proj"),
-                &format!("{att}.k_proj"),
-                &format!("{att}.v_proj"),
-                attn,
-            );
-            let out = probe_linear_dtype(&loader, &format!("{att}.o_proj"), attn);
-            (qkv, out)
-        }),
-    )?;
+    if let Some(loader) = source.as_safetensors() {
+        if opts.weight_precision == WeightPrecision::Native {
+            xedeek_hf::require_packed_experts(loader, layer_prefix, n_layers, num_experts)?;
+        }
+        let (embed, lm) = embed_and_lm_keys(loader, &cfg)?;
+        let lm_prefix = lm.unwrap_or(embed).trim_end_matches(".weight");
+        manifest.lm_head_dtype = source.probe_linear_dtype(lm_prefix, head)?;
+    }
 
-    let (gu_dt, dn_dt) = probe_expert_dtypes(&loader, layer_prefix, 0, manifest.moe_quant);
+    let (gu_dt, dn_dt) = source.probe_expert_dtypes(layer_prefix, 0, manifest.moe_quant)?;
     let gu_quant = ExpertQuant::from_tensor_dtype(gu_dt)?;
     let dn_quant = ExpertQuant::from_tensor_dtype(dn_dt)?;
     let lens = ExpertByteLens::compute(gu_quant, dn_quant, hidden, inter);
     let expert_gs_bytes = usize::from(gu_quant == ExpertQuant::Nvfp4G16) * 8
         + usize::from(dn_quant == ExpertQuant::Nvfp4G16) * 4;
     let expert_bytes = lens.total_bytes();
+
+    // Probe exact per-layer projection dtypes + optional QKV/router bias + padded `lm_head` rows
+    // up-front so `resolve_vram_budget` never over-allocates `hot_cap` on `native` FP16 or GGUFs.
+    let lm_rows = if source.is_gguf() {
+        (cfg.vocab_size as usize).next_multiple_of(64)
+    } else {
+        cfg.vocab_size as usize
+    };
+    let mut layer_proj_dtypes = Vec::with_capacity(n_layers);
+    let mut extra_bias_bytes = 0usize;
+    let mut need_w4_g32 = manifest.lm_head_dtype == TensorDType::W4A16G32Asym;
+    for l in 0..n_layers {
+        let lp = format!("{layer_prefix}{l}");
+        let (qp, kp, vp) = (
+            format!("{lp}.self_attn.q_proj"),
+            format!("{lp}.self_attn.k_proj"),
+            format!("{lp}.self_attn.v_proj"),
+        );
+        let qkv_dt = source.probe_qkv_dtype(&qp, &kp, &vp, attn)?;
+        let o_dt = source.probe_linear_dtype(&format!("{lp}.self_attn.o_proj"), attn)?;
+        need_w4_g32 |= qkv_dt == TensorDType::W4A16G32Asym || o_dt == TensorDType::W4A16G32Asym;
+        let has_qkv_bias = source.has(&format!("{qp}.bias"))
+            || source.has(&format!("{kp}.bias"))
+            || source.has(&format!("{vp}.bias"));
+        let has_router_bias = source.has(&format!("{lp}.mlp.gate.bias"));
+        extra_bias_bytes += usize::from(has_qkv_bias) * qkv_dim * 2
+            + usize::from(has_router_bias) * num_experts * 4;
+        layer_proj_dtypes.push((qkv_dt, o_dt));
+    }
+    let projections =
+        super::types::projection_bytes(&cfg, lm_rows, manifest.lm_head_dtype, layer_proj_dtypes)?
+            + extra_bias_bytes;
 
     let ctx = L0Context::new()?;
     let budget = resolve_vram_budget(
@@ -180,25 +202,38 @@ pub(crate) fn load_state(
         residency.seed_lifetime_counts(counts, 10_000_000);
     }
 
+    let mut units = vec![
+        KernelUnit::HcQsaPle,
+        KernelUnit::W4a16Gemv,
+        KernelUnit::MoeW4a16,
+        KernelUnit::NormsRope,
+        KernelUnit::EmbedSample,
+        KernelUnit::FlashAttn,
+        KernelUnit::Nvfp4,
+    ];
+    if need_w4_g32 {
+        units.push(KernelUnit::W4a16G32Asym);
+    }
+    if gu_quant == ExpertQuant::W4A16G32Asym || dn_quant == ExpertQuant::W4A16G32Asym {
+        units.push(KernelUnit::MoeW4a16G32Asym);
+    }
+    if gu_quant == ExpertQuant::W3A16G64 || dn_quant == ExpertQuant::W3A16G64 {
+        units.push(KernelUnit::MoeW3a16);
+    }
+    if matches!(manifest.lm_head_dtype, TensorDType::F16 | TensorDType::Q8_0)
+        || opts.max_batch_size > 1
+    {
+        units.push(KernelUnit::Dflash2);
+    }
+
     let mut runtime = L0Runtime::new(ctx.clone());
-    let catalog = KernelCatalog::load_units_from_dir(
-        &ctx,
-        &opts.kernels_dir,
-        &[
-            KernelUnit::HcQsaPle,
-            KernelUnit::W4a16Gemv,
-            KernelUnit::MoeW4a16,
-            KernelUnit::NormsRope,
-            KernelUnit::EmbedSample,
-            KernelUnit::FlashAttn,
-            KernelUnit::Nvfp4,
-        ],
-    )?;
+    let catalog = KernelCatalog::load_units_from_dir(&ctx, &opts.kernels_dir, &units)?;
 
     let list = runtime.compute()?;
-    let final_norm_key = loader
+    let final_norm_key = source
         .find_first(&["model.norm.weight", "model.language_model.norm.weight"])
-        .ok_or_else(|| EngineError::Runtime("missing model.norm.weight in MoE HF dir".into()))?;
+        .ok_or_else(|| EngineError::Runtime("missing model.norm.weight in MoE checkpoint".into()))?
+        .to_owned();
     let identity_order: Vec<u32> = (0..num_experts as u32).collect();
     let keep_cold_on_host = hot_cap < num_experts;
     let has_hot = hot_cap > 0;
@@ -208,10 +243,10 @@ pub(crate) fn load_state(
         &ctx,
         list,
         DeviceArena::for_device(&ctx),
-        Some(&loader),
+        Some(&source),
         fp8_block,
         |p| {
-            let d_fn = p.norm(final_norm_key, false, hidden)?;
+            let d_fn = p.norm(&final_norm_key, false, hidden)?;
             let mut layers = Vec::with_capacity(n_layers);
             for l in 0..n_layers {
                 let lp = format!("{layer_prefix}{l}");
@@ -239,7 +274,7 @@ pub(crate) fn load_state(
                 let (router_w, rw_f16) =
                     p.f16_and_keep(&format!("{lp}.mlp.gate.weight"), num_experts * hidden)?;
                 let (router_bias, rb_vals) = p.f32_and_keep_if(
-                    loader.has(&format!("{lp}.mlp.gate.bias")),
+                    source.has(&format!("{lp}.mlp.gate.bias")),
                     &format!("{lp}.mlp.gate.bias"),
                     num_experts,
                 )?;
@@ -274,8 +309,7 @@ pub(crate) fn load_state(
                         )?;
                     }
                     drop((rw_f16, rb_vals));
-                    let (gu_bank, dn_bank) = load_moe_experts_layer(
-                        &loader,
+                    let (gu_bank, dn_bank) = source.load_moe_experts_layer(
                         layer_prefix,
                         l,
                         num_experts,
@@ -353,7 +387,7 @@ pub(crate) fn load_state(
         kv.bytes_per_page().max(NVME_STAGE_CAP_BYTES),
     )?;
     let (embed_tokens_f16, lm_head) =
-        load_embed_and_lm_head(&loader, &ctx, list, &manifest, &cfg, MAX_VERIFY_M)?;
+        load_embed_and_lm_head(&source, &ctx, list, &manifest, &cfg, MAX_VERIFY_M)?;
     if tp.need_f16_dense || lm_head.dtype() == TensorDType::F16 {
         catalog.hot_kernel(xedeek_l0::HotKernel::DenseF16)?;
     }

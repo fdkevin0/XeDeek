@@ -1,14 +1,16 @@
-//! Shared HuggingFace Safetensors -> Level Zero arena loading, RoPE table synthesis,
-//! embedding staging, and QKV/MLP projection dispatch helpers across all model runners.
+//! Shared [`CheckpointSource`] (HuggingFace Safetensors & GGUF) -> Level Zero arena loading,
+//! RoPE table synthesis, embedding staging, and QKV/MLP projection dispatch helpers across runners.
 
-use xedeek_core::{build_rope_cos_sin_f32, ModelConfig, TensorDType};
+use xedeek_core::{
+    build_rope_cos_sin_f32_with_freqs, ModelConfig, RopeLlama3Params, RopeYarnParams, TensorDType,
+};
 use xedeek_hf::{
-    load_fused_gate_up, load_fused_qkv, load_linear, load_tensor_f16_bytes, loader_has_nvfp4,
-    loader_has_prequant, probe_gate_up_dtype, probe_qkv_dtype, HfDirManifest, SafetensorsLoader,
+    load_fused_gate_up, load_fused_qkv, loader_has_nvfp4, loader_has_prequant, probe_gate_up_dtype,
+    CheckpointSource, HfDirManifest, SafetensorsLoader,
 };
 use xedeek_l0::{
     ArenaAlloc, DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, L0Context, MiscKernels,
-    PinnedHostBuffer,
+    MlaKernels, PinnedHostBuffer, W4a16Kernels,
 };
 
 use crate::arena_upload::{check_packed_shape, reserve_if, ArenaUploader, LinearAlloc, WeightPass};
@@ -22,22 +24,32 @@ use crate::linear_dispatch::{
 use crate::lm_head::LmHeadDevice;
 use crate::EngineError;
 
-/// Builds and uploads FP32 Neox RoPE `(d_rope_cos, d_rope_sin)` standalone device buffers.
+/// Builds and uploads FP32 Neox RoPE `(d_rope_cos, d_rope_sin)` standalone device buffers
+/// with optional `YaRN`, Llama-3.1 smooth wavelength scaling, or pre-baked `rope_freqs`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "uploads synthesized Neox RoPE cos/sin standalone device buffers"
+)]
 pub(crate) fn upload_rope_tables_buf(
     ctx: &L0Context,
     list: &mut ImmediateList,
     max_ctx: usize,
     rot_dim: usize,
     theta: f32,
+    yarn: Option<RopeYarnParams>,
+    llama3: Option<RopeLlama3Params>,
+    rope_freqs: Option<&[f32]>,
 ) -> Result<(DeviceBuffer, DeviceBuffer), EngineError> {
-    let (cos_b, sin_b) = build_rope_cos_sin_f32(max_ctx, rot_dim, theta, None);
+    let (cos_b, sin_b) =
+        build_rope_cos_sin_f32_with_freqs(max_ctx, rot_dim, theta, yarn, llama3, rope_freqs)?;
     Ok((
         upload_buf(ctx, list, &cos_b)?,
         upload_buf(ctx, list, &sin_b)?,
     ))
 }
 
-/// Builds and uploads FP32 Neox RoPE `(d_rope_cos, d_rope_sin)` into pre-reserved arena slices.
+/// Builds and uploads FP32 Neox RoPE `(d_rope_cos, d_rope_sin)` into pre-reserved arena slices
+/// with optional `YaRN`, Llama-3.1 smooth wavelength scaling, or pre-baked `rope_freqs`.
 #[expect(
     clippy::too_many_arguments,
     reason = "uploads synthesized Neox RoPE cos/sin tables into device arena slices"
@@ -51,8 +63,12 @@ pub(crate) fn upload_rope_tables_arena(
     max_ctx: usize,
     rot_dim: usize,
     theta: f32,
+    yarn: Option<RopeYarnParams>,
+    llama3: Option<RopeLlama3Params>,
+    rope_freqs: Option<&[f32]>,
 ) -> Result<(), EngineError> {
-    let (cos_b, sin_b) = build_rope_cos_sin_f32(max_ctx, rot_dim, theta, None);
+    let (cos_b, sin_b) =
+        build_rope_cos_sin_f32_with_freqs(max_ctx, rot_dim, theta, yarn, llama3, rope_freqs)?;
     with_upload_ring(ctx, list, |ring, list| {
         upload_bytes_arena(arena, list, ring, d_cos, &cos_b)?;
         upload_bytes_arena(arena, list, ring, d_sin, &sin_b)?;
@@ -127,25 +143,30 @@ pub(crate) fn embed_and_lm_keys(
 }
 
 /// Loads FP16 host embeddings (`0 B` VRAM) and GPU `LmHeadDevice` (resolving tied vs untied
-/// `lm_head` across standard `model.*` and `model.language_model.*` prefixes).
+/// `lm_head` across Safetensors and GGUF checkpoints while locking `active_vocab` to `real_vocab`).
 pub(crate) fn load_embed_and_lm_head(
-    loader: &SafetensorsLoader,
+    source: &CheckpointSource,
     ctx: &L0Context,
     list: &mut ImmediateList,
     manifest: &HfDirManifest,
     cfg: &ModelConfig,
     max_lm_batch: usize,
 ) -> Result<(Vec<u8>, LmHeadDevice), EngineError> {
-    let (embed_key, lm_key) = embed_and_lm_keys(loader, cfg)?;
-    let (_, embed_tokens_f16) = load_tensor_f16_bytes(loader, embed_key)?;
-    let lm_prefix = lm_key.unwrap_or(embed_key).trim_end_matches(".weight");
-    let lm_packed = load_linear(
-        loader,
-        lm_prefix,
+    let (_, embed_tokens_f16) = source.load_embed_tokens_f16()?;
+    let lm_packed = source.load_lm_head(
+        cfg.tie_word_embeddings,
         manifest.lm_head_dtype,
         manifest.fp8_block_size,
+        None,
     )?;
-    let lm_head = LmHeadDevice::load_from_packed(ctx, list, &lm_packed, max_lm_batch)?;
+    let active_vocab = (cfg.active_lm_head_vocab as usize).min(lm_packed.rows());
+    let lm_head = LmHeadDevice::load_from_packed_with_active_vocab(
+        ctx,
+        list,
+        &lm_packed,
+        active_vocab,
+        max_lm_batch,
+    )?;
     Ok((embed_tokens_f16, lm_head))
 }
 
@@ -157,11 +178,13 @@ pub(crate) fn dense_weight_label(
     let body = projections
         .next()
         .filter(|first| projections.all(|q| q == *first));
-    use WeightQuant::{Nvfp4G16 as Nv, F16, Q8G128 as Q8, W4A16G128 as W4};
+    use WeightQuant::{Nvfp4G16 as Nv, W4A16G32Asym as W4G32, F16, Q8G128 as Q8, W4A16G128 as W4};
     match (head, body) {
         (F16, Some(F16)) => "dense_f16",
         (Q8, Some(Q8)) => "dense_q8",
         (W4, Some(W4)) => "dense_w4a16",
+        (W4G32, Some(W4G32)) => "dense_w4a16_g32_asym",
+        (Q8, Some(W4G32)) => "dense_w4a16_g32_asym_head_q8",
         (Nv, Some(Nv)) => "dense_nvfp4",
         (Q8, Some(W4)) => "dense_w4a16_head_q8",
         (F16, Some(W4)) => "dense_w4a16_head_f16",
@@ -169,12 +192,13 @@ pub(crate) fn dense_weight_label(
     }
 }
 
-/// Device-resident fused QKV weight with up to three independent global scales.
+/// Device-resident fused QKV weight with optional FP16 bias and up to three global scales.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct QkvWeight {
     pub(crate) quant: WeightQuant,
     pub(crate) w: DevSlice,
     pub(crate) s: DevSlice,
+    pub(crate) bias: DevSlice,
     pub(crate) gs: [f32; 3],
 }
 
@@ -184,13 +208,14 @@ impl Default for QkvWeight {
             quant: WeightQuant::W4A16G128,
             w: DevSlice::null(),
             s: DevSlice::null(),
+            bias: DevSlice::null(),
             gs: [1.0; 3],
         }
     }
 }
 
 impl QkvWeight {
-    /// Declarative two-pass reserve/upload for fused QKV (`q_proj` + `k_proj` + `v_proj`).
+    /// Declarative two-pass reserve/upload for fused QKV (`q_proj` + `k_proj` + `v_proj`) and optional bias.
     pub(crate) fn load_pass(
         p: &mut WeightPass<'_>,
         lp: &str,
@@ -203,33 +228,46 @@ impl QkvWeight {
             format!("{lp}.self_attn.k_proj"),
             format!("{lp}.self_attn.v_proj"),
         );
-        let (aw, as_) = if p.is_upload() {
-            (p.step_alloc(0)?, p.step_alloc(0)?)
+        let src = p.source()?;
+        let has_bias = src.has(&format!("{qp}.bias"))
+            || src.has(&format!("{kp}.bias"))
+            || src.has(&format!("{vp}.bias"));
+        let (aw, as_, ab) = if p.is_upload() {
+            (p.step_alloc(0)?, p.step_alloc(0)?, p.step_alloc(0)?)
         } else {
-            let q = WeightQuant::from_tensor_dtype(probe_qkv_dtype(
-                p.loader()?,
-                &qp,
-                &kp,
-                &vp,
-                fallback,
-            ))?;
+            let q = WeightQuant::from_tensor_dtype(src.probe_qkv_dtype(&qp, &kp, &vp, fallback)?)?;
             (
                 p.step_alloc(q.qweight_bytes(qkv_dim, hidden))?,
                 p.step_alloc(q.scale_bytes(qkv_dim, hidden))?,
+                p.step_alloc(if has_bias { qkv_dim * 2 } else { 0 })?,
             )
         };
         if !p.is_upload() {
             return Ok(Self::default());
         }
-        let qkv = load_fused_qkv(p.loader()?, &qp, &kp, &vp, fallback, p.fp8_block())?;
+        let qkv = src.load_fused_qkv(&qp, &kp, &vp, fallback, p.fp8_block())?;
         check_packed_shape(&format!("{lp}.self_attn.qkv"), &qkv, qkv_dim, hidden)?;
         let w = p.upload_alloc(aw, qkv.qweight_bytes())?;
         let s = p.upload_alloc(as_, qkv.scale_bytes())?;
+        let bias = if has_bias {
+            let b_bytes = src
+                .load_fused_qkv_bias_f16(&qp, &kp, &vp)?
+                .ok_or_else(|| EngineError::Runtime(format!("missing fused QKV bias for {lp}")))?;
+            p.upload_alloc(ab, &b_bytes)?
+        } else {
+            DevSlice::null()
+        };
         let quant = WeightQuant::from_tensor_dtype(qkv.dtype())?;
         let gs = qkv.qkv_global_scales();
         p.need_qkv_planar |= quant == WeightQuant::Nvfp4G16 && !qkv_scales_equal(gs);
         p.need_f16_dense |= quant == WeightQuant::F16;
-        Ok(Self { quant, w, s, gs })
+        Ok(Self {
+            quant,
+            w,
+            s,
+            bias,
+            gs,
+        })
     }
 
     /// Loads and uploads fused QKV into `alloc` (retained for `eagle3.rs`).
@@ -251,13 +289,22 @@ impl QkvWeight {
         let quant = WeightQuant::from_tensor_dtype(qkv.dtype())?;
         let gs = qkv.qkv_global_scales();
         let needs_planar = quant == WeightQuant::Nvfp4G16 && !qkv_scales_equal(gs);
-        Ok((Self { quant, w, s, gs }, needs_planar))
+        Ok((
+            Self {
+                quant,
+                w,
+                s,
+                bias: DevSlice::null(),
+                gs,
+            },
+            needs_planar,
+        ))
     }
 
-    /// Dispatches fused QKV projection (`m >= 1`) with optional planar NVFP4 scratch for `m > 8`.
+    /// Dispatches fused QKV projection (`m >= 1`) with optional fused `Q8_0` FP16 bias or planar NVFP4 scratch.
     #[expect(
         clippy::too_many_arguments,
-        reason = "dispatches W4A16/Q8/NVFP4 QKV projection with optional planar arena scratch"
+        reason = "dispatches W4A16/W4A16G32Asym/Q8/NVFP4 QKV projection with optional bias or planar scratch"
     )]
     pub(crate) fn dispatch_arena(
         &self,
@@ -272,7 +319,30 @@ impl QkvWeight {
         kv_dim: i32,
         hidden: i32,
     ) -> Result<(), EngineError> {
-        if self.quant == WeightQuant::Nvfp4G16 {
+        if let Some(bias_addr) = self.bias.opt_addr() {
+            if self.quant != WeightQuant::Q8G128 {
+                return Err(EngineError::Runtime(format!(
+                    "QKV bias requires WeightQuant::Q8G128 (got {:?})",
+                    self.quant
+                )));
+            }
+            W4a16Kernels::new(catalog).q8_g128_linear_f16_bias_residual(
+                list,
+                &xedeek_l0::Q8LinearArgs {
+                    x: d_norm,
+                    qweight: self.w.addr,
+                    scales: self.s.addr,
+                    out: d_qkv.addr,
+                    m,
+                    out_features: q_dim + 2 * kv_dim,
+                    in_features: hidden,
+                    bias: Some(bias_addr),
+                    residual_add: None,
+                },
+                None,
+                &[],
+            )?;
+        } else if self.quant == WeightQuant::Nvfp4G16 {
             dispatch_qkv_nvfp4_arena(
                 catalog,
                 ws_arena,
@@ -339,15 +409,12 @@ impl DenseMlpWeights {
             format!("{lp}.mlp.up_proj"),
             format!("{lp}.mlp.down_proj"),
         );
+        let src = p.source()?;
         let (aw, as_, alloc_gs) = if p.is_upload() {
             (p.step_alloc(0)?, p.step_alloc(0)?, p.step_alloc(0)?)
         } else {
-            let q = WeightQuant::from_tensor_dtype(probe_gate_up_dtype(
-                p.loader()?,
-                &gp,
-                &up_p,
-                fallback,
-            ))?;
+            let q = WeightQuant::from_tensor_dtype(src.probe_gate_up_dtype(&gp, &up_p, fallback)?)?;
+            p.need_mlp_up |= q == WeightQuant::Q8G128;
             (
                 p.step_alloc(q.qweight_bytes(2 * inter, hidden))?,
                 p.step_alloc(q.scale_bytes(2 * inter, hidden))?,
@@ -355,7 +422,7 @@ impl DenseMlpWeights {
             )
         };
         let (gate_up_quant, gate_up_w, gate_up_s, gate_up_gs) = if p.is_upload() {
-            let gu = load_fused_gate_up(p.loader()?, &gp, &up_p, fallback, p.fp8_block())?;
+            let gu = src.load_fused_gate_up(&gp, &up_p, fallback, p.fp8_block())?;
             check_packed_shape(&format!("{lp}.mlp.gate_up"), &gu, 2 * inter, hidden)?;
             let w = p.upload_alloc(aw, gu.qweight_bytes())?;
             let s = p.upload_alloc(as_, gu.scale_bytes())?;
@@ -363,6 +430,7 @@ impl DenseMlpWeights {
             let gs = p.upload_alloc(alloc_gs, bytemuck::cast_slice(&gu.gate_up_global_scales()))?;
             p.need_nvfp4_seq |= q == WeightQuant::Nvfp4G16;
             p.need_f16_dense |= q == WeightQuant::F16;
+            p.need_mlp_up |= q == WeightQuant::Q8G128;
             (q, w, s, gs)
         } else {
             (
@@ -442,7 +510,7 @@ impl DenseMlpWeights {
     /// Runs `rmsnorm(d_residual, mlp_norm) -> gate_up+SwiGLU -> down + d_residual`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "dispatches complete dense MLP block with optional NVFP4 sequence buffer"
+        reason = "dispatches complete dense MLP block with optional Q8 up scratch and NVFP4 sequence buffer"
     )]
     pub(crate) fn dispatch(
         &self,
@@ -452,6 +520,7 @@ impl DenseMlpWeights {
         mlp_norm: u64,
         d_norm: u64,
         d_mlp_mid: u64,
+        d_mlp_up: Option<u64>,
         nvfp4_seq: Option<&DenseNvfp4SeqBuf>,
         m: i32,
         hidden: i32,
@@ -470,14 +539,15 @@ impl DenseMlpWeights {
             &[],
         )?;
         self.dispatch_from_norm(
-            catalog, list, d_norm, d_mlp_mid, d_residual, d_residual, nvfp4_seq, m, hidden, inter,
+            catalog, list, d_norm, d_mlp_mid, d_mlp_up, d_residual, d_residual, nvfp4_seq, m,
+            hidden, inter,
         )
     }
 
     /// Runs `gate_up+SwiGLU -> down(d_mlp_mid) + d_res_add -> d_out` from pre-normalized `d_norm`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "dispatches dense MLP gate_up+SwiGLU and down projection with explicit residual output"
+        reason = "dispatches dense MLP gate_up+SwiGLU and down projection across all 4 quant formats"
     )]
     pub(crate) fn dispatch_from_norm(
         &self,
@@ -485,6 +555,7 @@ impl DenseMlpWeights {
         list: &mut ImmediateList,
         d_norm: u64,
         d_mlp_mid: u64,
+        d_mlp_up: Option<u64>,
         d_res_add: u64,
         d_out: u64,
         nvfp4_seq: Option<&DenseNvfp4SeqBuf>,
@@ -492,20 +563,80 @@ impl DenseMlpWeights {
         hidden: i32,
         inter: i32,
     ) -> Result<(), EngineError> {
-        dispatch_shared_gu_silu(
-            catalog,
-            list,
-            self.gate_up_quant,
-            d_norm,
-            self.gate_up_w.addr,
-            self.gate_up_s.addr,
-            self.gate_up_gs.addr,
-            nvfp4_seq,
-            d_mlp_mid,
-            m,
-            inter,
-            hidden,
-        )?;
+        if self.gate_up_quant == WeightQuant::Q8G128 && m > 8 {
+            if let Some(up_addr) = d_mlp_up.filter(|&a| a != 0) {
+                let half_qw =
+                    WeightQuant::Q8G128.qweight_bytes(inter as usize, hidden as usize) as u64;
+                let half_sc =
+                    WeightQuant::Q8G128.scale_bytes(inter as usize, hidden as usize) as u64;
+                dispatch_linear_f16(
+                    catalog,
+                    list,
+                    WeightQuant::Q8G128,
+                    d_norm,
+                    self.gate_up_w.addr,
+                    self.gate_up_s.addr,
+                    1.0,
+                    d_mlp_mid,
+                    m,
+                    inter,
+                    hidden,
+                )?;
+                dispatch_linear_f16(
+                    catalog,
+                    list,
+                    WeightQuant::Q8G128,
+                    d_norm,
+                    self.gate_up_w.addr + half_qw,
+                    self.gate_up_s.addr + half_sc,
+                    1.0,
+                    up_addr,
+                    m,
+                    inter,
+                    hidden,
+                )?;
+                MlaKernels::new(catalog).silu_mul_f16(
+                    list,
+                    d_mlp_mid,
+                    up_addr,
+                    d_mlp_mid,
+                    m,
+                    inter,
+                    None,
+                    &[],
+                )?;
+            } else {
+                dispatch_shared_gu_silu(
+                    catalog,
+                    list,
+                    self.gate_up_quant,
+                    d_norm,
+                    self.gate_up_w.addr,
+                    self.gate_up_s.addr,
+                    self.gate_up_gs.addr,
+                    nvfp4_seq,
+                    d_mlp_mid,
+                    m,
+                    inter,
+                    hidden,
+                )?;
+            }
+        } else {
+            dispatch_shared_gu_silu(
+                catalog,
+                list,
+                self.gate_up_quant,
+                d_norm,
+                self.gate_up_w.addr,
+                self.gate_up_s.addr,
+                self.gate_up_gs.addr,
+                nvfp4_seq,
+                d_mlp_mid,
+                m,
+                inter,
+                hidden,
+            )?;
+        }
         self.down
             .linear_f16_residual(catalog, list, d_mlp_mid, d_out, m, Some(d_res_add))?;
         Ok(())

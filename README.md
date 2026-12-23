@@ -2,7 +2,7 @@
 
 Pure Safe Rust (`6/8` `#![forbid(unsafe_code)]`) + zero-SYCL Intel Level Zero ESIMD LLM engine for **Intel Arc A770 16GB** (`acm-g10`) and **AVX-512/AVX2 CPU MoE**.
 
-Direct HF Safetensors loading (`0 B` cache): AutoRound (`W3_GU_W4_DN`, `W4A16_G128`), `MXFP4_G32`, `NVFP4_G16`, GPTQ/`compressed-tensors`, FP8/BF16, `DFlash`/`DFlash2`/`EAGLE-3`, zero `libsycl`/Python runtime deps.
+Direct HF Safetensors & GGUF v2/v3 loading (`0 B` cache): AutoRound (`W3_GU_W4_DN`, `W4A16_G128`), GGUF (`Q4_K`/`Q4_0`/`Q4_1`/`IQ4_NL`/`IQ4_XS` → `W4A16_G32_ASYM`, `Q5`/`Q6_K`/`Q8_0`/`F16`/`BF16` → `Q8_0`, `MXFP4`, embedded tokenizers), `MXFP4_G32`, `NVFP4_G16`, GPTQ/`compressed-tensors`, FP8/BF16, `DFlash`/`DFlash2`/`EAGLE-3`, zero `libsycl`/Python runtime deps.
 
 ## Quick Start
 

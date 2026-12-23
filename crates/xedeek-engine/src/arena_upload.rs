@@ -1,12 +1,12 @@
-//! Declarative two-pass `DeviceArena` reservation (Pass 1) and scoped Safetensors → device upload
-//! (Pass 2) shared by every model, `flash_next`, `DFlash2`, and `MTP` loader.
+//! Declarative two-pass `DeviceArena` reservation (Pass 1) and scoped [`CheckpointSource`] → device
+//! upload (Pass 2) shared by every model, `flash_next`, `DFlash2`, and `MTP` loader.
 
 use std::borrow::Cow;
 
 use bytemuck::Pod;
 use xedeek_core::TensorDType;
 use xedeek_hf::{
-    load_linear, load_norm_f32, load_tensor_f16_bytes, probe_linear_dtype, PackedLinear,
+    load_linear, load_norm_f32, probe_linear_dtype, CheckpointSource, PackedLinear,
     SafetensorsLoader,
 };
 use xedeek_l0::{ArenaAlloc, DeviceArena, ImmediateList, L0Context};
@@ -113,13 +113,14 @@ pub(crate) fn check_packed_shape(
 }
 
 /// Output of [`run_two_pass`]: materialized `DeviceArena`, constructed loader output, and
-/// tracked NVFP4/FP16 flags.
+/// tracked NVFP4 / FP16 / `Q8_0` scratch flags.
 pub(crate) struct TwoPassResult<T> {
     pub(crate) arena: DeviceArena,
     pub(crate) value: T,
     pub(crate) need_qkv_planar: bool,
     pub(crate) need_nvfp4_seq: bool,
     pub(crate) need_f16_dense: bool,
+    pub(crate) need_mlp_up: bool,
 }
 
 /// Runs a single declarative loader closure twice:
@@ -130,7 +131,7 @@ pub(crate) fn run_two_pass<T>(
     ctx: &L0Context,
     list: &mut ImmediateList,
     mut arena: DeviceArena,
-    loader: Option<&SafetensorsLoader>,
+    source: Option<&CheckpointSource>,
     fp8_block: (usize, usize),
     mut build: impl FnMut(&mut WeightPass<'_>) -> Result<T, EngineError>,
 ) -> Result<TwoPassResult<T>, EngineError> {
@@ -138,7 +139,7 @@ pub(crate) fn run_two_pass<T>(
     {
         let mut p1 = WeightPass {
             arena: &mut arena,
-            loader,
+            source,
             fp8_block,
             prefix: String::new(),
             tape: &mut tape,
@@ -147,6 +148,7 @@ pub(crate) fn run_two_pass<T>(
             need_qkv_planar: false,
             need_nvfp4_seq: false,
             need_f16_dense: false,
+            need_mlp_up: false,
         };
         let _ = build(&mut p1)?;
     }
@@ -154,7 +156,7 @@ pub(crate) fn run_two_pass<T>(
     let (value, flags) = with_upload_ring(ctx, list, |ring, list| {
         let mut p2 = WeightPass {
             arena: &mut arena,
-            loader,
+            source,
             fp8_block,
             prefix: String::new(),
             tape: &mut tape,
@@ -163,6 +165,7 @@ pub(crate) fn run_two_pass<T>(
             need_qkv_planar: false,
             need_nvfp4_seq: false,
             need_f16_dense: false,
+            need_mlp_up: false,
         };
         let value = build(&mut p2)?;
         if p2.cursor != p2.tape.len() {
@@ -174,7 +177,12 @@ pub(crate) fn run_two_pass<T>(
         }
         Ok((
             value,
-            (p2.need_qkv_planar, p2.need_nvfp4_seq, p2.need_f16_dense),
+            (
+                p2.need_qkv_planar,
+                p2.need_nvfp4_seq,
+                p2.need_f16_dense,
+                p2.need_mlp_up,
+            ),
         ))
     })?;
     Ok(TwoPassResult {
@@ -183,6 +191,7 @@ pub(crate) fn run_two_pass<T>(
         need_qkv_planar: flags.0,
         need_nvfp4_seq: flags.1,
         need_f16_dense: flags.2,
+        need_mlp_up: flags.3,
     })
 }
 
@@ -194,7 +203,7 @@ pub(crate) fn run_two_pass<T>(
 /// streams weights to VRAM via [`UploadStagingRing`].
 pub(crate) struct WeightPass<'a> {
     arena: &'a mut DeviceArena,
-    loader: Option<&'a SafetensorsLoader>,
+    source: Option<&'a CheckpointSource>,
     fp8_block: (usize, usize),
     prefix: String,
     tape: &'a mut Vec<ArenaAlloc>,
@@ -203,6 +212,7 @@ pub(crate) struct WeightPass<'a> {
     pub(crate) need_qkv_planar: bool,
     pub(crate) need_nvfp4_seq: bool,
     pub(crate) need_f16_dense: bool,
+    pub(crate) need_mlp_up: bool,
 }
 
 impl<'a> WeightPass<'a> {
@@ -212,9 +222,16 @@ impl<'a> WeightPass<'a> {
     }
 
     #[inline]
+    pub(crate) fn source(&self) -> Result<&'a CheckpointSource, EngineError> {
+        self.source
+            .ok_or_else(|| EngineError::Runtime("WeightPass has no CheckpointSource".into()))
+    }
+
+    #[inline]
     pub(crate) fn loader(&self) -> Result<&'a SafetensorsLoader, EngineError> {
-        self.loader
-            .ok_or_else(|| EngineError::Runtime("WeightPass has no SafetensorsLoader".into()))
+        self.source()?.as_safetensors().ok_or_else(|| {
+            EngineError::Runtime("Safetensors checkpoint required for this model family".into())
+        })
     }
 
     #[inline]
@@ -364,7 +381,7 @@ impl<'a> WeightPass<'a> {
             return Ok(DevSlice::null());
         }
         let key = self.key(rel);
-        let w = load_norm_f32(self.loader()?, &key, zero_centered)?;
+        let w = self.source()?.load_norm_f32(&key, zero_centered)?;
         self.upload_alloc(a, bytemuck::cast_slice(&w))
     }
 
@@ -386,7 +403,7 @@ impl<'a> WeightPass<'a> {
             return Ok(DevSlice::null());
         }
         let key = self.key(rel);
-        let (_, w) = self.loader()?.load_f32(&key)?;
+        let (_, w) = self.source()?.load_f32(&key)?;
         let dst = DevSlice::from_alloc(self.arena, a)?;
         let (list, ring) = self.upload.as_mut().expect("upload mode");
         upload_f32_arena(self.arena, list, ring, dst, &w)?;
@@ -410,7 +427,7 @@ impl<'a> WeightPass<'a> {
             return Ok(DevSlice::null());
         }
         let key = self.key(rel);
-        let (_, bytes) = load_tensor_f16_bytes(self.loader()?, &key)?;
+        let (_, bytes) = self.source()?.load_tensor_f16_bytes(&key)?;
         self.upload_alloc(a, &bytes)
     }
 
@@ -435,7 +452,7 @@ impl<'a> WeightPass<'a> {
             return Ok((DevSlice::null(), Vec::new()));
         }
         let key = self.key(rel);
-        let (_, bytes) = load_tensor_f16_bytes(self.loader()?, &key)?;
+        let (_, bytes) = self.source()?.load_tensor_f16_bytes(&key)?;
         let ds = self.upload_alloc(a, &bytes)?;
         Ok((ds, bytes))
     }
@@ -452,7 +469,7 @@ impl<'a> WeightPass<'a> {
             return Ok((DevSlice::null(), None));
         }
         let key = self.key(rel);
-        let (_, v) = self.loader()?.load_f32(&key)?;
+        let (_, v) = self.source()?.load_f32(&key)?;
         let ds = self.upload_alloc(a, bytemuck::cast_slice(&v))?;
         Ok((ds, Some(v)))
     }
@@ -482,7 +499,7 @@ impl<'a> WeightPass<'a> {
         let (aw, as_) = if self.upload.is_none() {
             let key = self.key(rel);
             let q =
-                WeightQuant::from_tensor_dtype(probe_linear_dtype(self.loader()?, &key, fallback))?;
+                WeightQuant::from_tensor_dtype(self.source()?.probe_linear_dtype(&key, fallback)?)?;
             (
                 self.step_alloc(q.qweight_bytes(rows, cols))?,
                 self.step_alloc(q.scale_bytes(rows, cols))?,
@@ -494,7 +511,7 @@ impl<'a> WeightPass<'a> {
             return Ok(LinearWeight::default());
         }
         let key = self.key(rel);
-        let packed = load_linear(self.loader()?, &key, fallback, self.fp8_block)?;
+        let packed = self.source()?.load_linear(&key, fallback, self.fp8_block)?;
         check_packed_shape(&key, &packed, rows, cols)?;
         self.upload_packed_allocs(aw, as_, &packed)
     }
@@ -514,7 +531,7 @@ impl<'a> WeightPass<'a> {
             return Ok(LinearWeight::default());
         }
         let key = self.key(rel);
-        let packed = load_linear(self.loader()?, &key, fallback, self.fp8_block)?;
+        let packed = self.source()?.load_linear(&key, fallback, self.fp8_block)?;
         check_packed_shape(&key, &packed, rows, cols)?;
         self.upload_packed_allocs(aw, as_, &packed)
     }
@@ -569,7 +586,7 @@ impl<'a> WeightPass<'a> {
         let (aw, as_) = if self.upload.is_none() {
             let key = self.key(rel);
             let q =
-                WeightQuant::from_tensor_dtype(probe_linear_dtype(self.loader()?, &key, fallback))?;
+                WeightQuant::from_tensor_dtype(self.source()?.probe_linear_dtype(&key, fallback)?)?;
             (
                 self.step_alloc(q.qweight_bytes(rows, cols))?,
                 self.step_alloc(q.scale_bytes(rows, cols))?,

@@ -7,8 +7,8 @@ use std::time::Instant;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{ModelConfig, TensorDType};
 use xedeek_hf::{
-    concat_packed_linears, inspect_hf_dir, load_conv1d_tap_major_f32, load_deinterleaved_q_gate,
-    load_linear, probe_linear_dtype, probe_qkv_dtype, SafetensorsLoader,
+    concat_packed_linears, inspect_model_path, load_conv1d_tap_major_f32,
+    load_deinterleaved_q_gate, load_linear, probe_linear_dtype, probe_qkv_dtype, CheckpointSource,
 };
 use xedeek_l0::{
     AttnGateType, DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, KernelUnit, L0Context,
@@ -225,7 +225,14 @@ impl Qwen38DenseTarget {
             opts.weight_precision,
         )?;
         let t0 = Instant::now();
-        let mut manifest = inspect_hf_dir(hf_dir)?;
+        let mut manifest = inspect_model_path(hf_dir)?;
+        let source = CheckpointSource::open(hf_dir)?;
+        let loader = source.as_safetensors().ok_or_else(|| {
+            EngineError::Runtime(
+                "Qwen38DenseRunner GGUF loading is deferred to Milestone 2 (Safetensors directory required)"
+                    .into(),
+            )
+        })?;
         let fallback = if opts.weight_precision == xedeek_core::model_registry::WeightPrecision::W4
         {
             TensorDType::W4A16G128
@@ -233,7 +240,6 @@ impl Qwen38DenseTarget {
             TensorDType::F16
         };
         manifest.lm_head_dtype = fallback;
-        let loader = SafetensorsLoader::open(hf_dir)?;
         let mut cfg = manifest.config;
         cfg.validate()?;
         if cfg.family != xedeek_core::ModelFamily::Qwen38Dense
@@ -271,7 +277,7 @@ impl Qwen38DenseTarget {
         let list = runtime.compute()?;
 
         let (embed_tokens_f16, lm_head) =
-            load_embed_and_lm_head(&loader, &ctx, list, &manifest, &cfg, MAX_VERIFY_M)?;
+            load_embed_and_lm_head(&source, &ctx, list, &manifest, &cfg, MAX_VERIFY_M)?;
         let max_slots = opts.max_batch_size.clamp(1, MAX_QWEN38_DENSE_BATCH_SIZE);
         let kv = PagedKvDevice::from_qwen3_config_with_slots(
             &cfg,
@@ -314,7 +320,7 @@ impl Qwen38DenseTarget {
             &ctx,
             list,
             DeviceArena::new(),
-            Some(&loader),
+            Some(&source),
             fp8_block,
             |p| {
                 let final_norm = p.norm(final_norm_key, true, hidden)?;
@@ -340,10 +346,10 @@ impl Qwen38DenseTarget {
                         let qkv_k = format!("{lp}.linear_attn.in_proj_qkv");
                         let z_k = format!("{lp}.linear_attn.in_proj_z");
                         let qkv_q = WeightQuant::from_tensor_dtype(probe_linear_dtype(
-                            &loader, &qkv_k, fallback,
+                            loader, &qkv_k, fallback,
                         ))?;
                         let z_q = WeightQuant::from_tensor_dtype(probe_linear_dtype(
-                            &loader, &z_k, fallback,
+                            loader, &z_k, fallback,
                         ))?;
                         let (qkv_wb, qkv_sb) = (
                             qkv_q.qweight_bytes(gdn_qkv, hidden),
@@ -359,8 +365,8 @@ impl Qwen38DenseTarget {
                             let (aw, as_) =
                                 (p.step_alloc(qkv_wb + z_wb)?, p.step_alloc(qkv_sb + z_sb)?);
                             if p.is_upload() {
-                                let gq = load_linear(&loader, &qkv_k, fallback, fp8_block)?;
-                                let gz = load_linear(&loader, &z_k, fallback, fp8_block)?;
+                                let gq = load_linear(loader, &qkv_k, fallback, fp8_block)?;
+                                let gz = load_linear(loader, &z_k, fallback, fp8_block)?;
                                 p.upload_with(|arena, list, ring| {
                                     let w = DevSlice::from_alloc(arena, aw)?;
                                     let s = DevSlice::from_alloc(arena, as_)?;
@@ -392,7 +398,7 @@ impl Qwen38DenseTarget {
                         )?;
                         lw.gdn_conv_w = p.custom_f32s(gdn_conv_k * gdn_qkv, || {
                             Ok(load_conv1d_tap_major_f32(
-                                &loader,
+                                loader,
                                 &format!("{lp}.linear_attn.conv1d.weight"),
                             )?
                             .2)
@@ -425,10 +431,10 @@ impl Qwen38DenseTarget {
                             )
                         } else {
                             let qkv_q = WeightQuant::from_tensor_dtype(probe_qkv_dtype(
-                                &loader, &qp, &kp, &vp, fallback,
+                                loader, &qp, &kp, &vp, fallback,
                             ))?;
                             let gate_q = WeightQuant::from_tensor_dtype(probe_linear_dtype(
-                                &loader, &qp, fallback,
+                                loader, &qp, fallback,
                             ))?;
                             (
                                 p.step_alloc(qkv_q.qweight_bytes(qkv_dim, hidden))?,
@@ -439,10 +445,10 @@ impl Qwen38DenseTarget {
                         };
                         if p.is_upload() {
                             let (q_p, gate_p) = load_deinterleaved_q_gate(
-                                &loader, &qp, n_heads, head_dim, fallback, fp8_block,
+                                loader, &qp, n_heads, head_dim, fallback, fp8_block,
                             )?;
-                            let k_p = load_linear(&loader, &kp, fallback, fp8_block)?;
-                            let v_p = load_linear(&loader, &vp, fallback, fp8_block)?;
+                            let k_p = load_linear(loader, &kp, fallback, fp8_block)?;
+                            let v_p = load_linear(loader, &vp, fallback, fp8_block)?;
                             let qkv_p = concat_packed_linears(&[q_p, k_p, v_p])?;
                             let qkv_w = p.upload_alloc(aw, qkv_p.qweight_bytes())?;
                             let qkv_s = p.upload_alloc(as_, qkv_p.scale_bytes())?;
@@ -456,6 +462,7 @@ impl Qwen38DenseTarget {
                                 quant: qkv_quant,
                                 w: qkv_w,
                                 s: qkv_s,
+                                bias: DevSlice::null(),
                                 gs: qkv_gs,
                             };
                             p.upload_with(|arena, list, ring| {
@@ -534,8 +541,16 @@ impl Qwen38DenseTarget {
         } else {
             64
         };
-        let (d_rope_cos, d_rope_sin) =
-            upload_rope_tables_buf(&ctx, list, max_ctx, rot_dim, cfg.rope_theta)?;
+        let (d_rope_cos, d_rope_sin) = upload_rope_tables_buf(
+            &ctx,
+            list,
+            max_ctx,
+            rot_dim,
+            cfg.rope_theta,
+            cfg.rope_yarn,
+            cfg.rope_llama3,
+            cfg.rope_freqs.as_deref(),
+        )?;
         let nvfp4_seq = tp
             .need_nvfp4_seq
             .then(|| DenseNvfp4SeqBuf::allocate(&ctx, list, prefill_chunk_m.max(MAX_VERIFY_M)))
@@ -583,8 +598,12 @@ impl Qwen38DenseTarget {
         );
 
         let fp = format!(
-            "qwen38-dense|weights={}|fp={}|ctx={max_ctx}|l={}|h={}",
-            opts.weight_precision, manifest.fingerprint, cfg.num_hidden_layers, cfg.hidden_size
+            "qwen38-dense|weights={}|fp={}|paged-kv-v2={:?}|ctx={max_ctx}|l={}|h={}",
+            opts.weight_precision,
+            manifest.fingerprint,
+            KvQuantMode::Q8_0,
+            cfg.num_hidden_layers,
+            cfg.hidden_size
         );
         let (nvme_cache, nvme_stage) = NvmeStateCache::open_staged(
             (

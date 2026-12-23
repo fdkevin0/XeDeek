@@ -74,6 +74,9 @@ impl HybridMoeWorkspace {
             max_ctx,
             cfg.head_dim as usize,
             cfg.rope_theta,
+            cfg.rope_yarn,
+            cfg.rope_llama3,
+            cfg.rope_freqs.as_deref(),
         )?;
 
         let vram_bytes = arena.total_allocated_bytes() as u64;

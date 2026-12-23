@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use xedeek_core::{DaemonConfig, ModelRegistry, ModelSpec, XdgPaths};
-use xedeek_hf::{has_available_draft, inspect_hf_dir};
+use xedeek_hf::{has_available_draft, inspect_model_path};
 use xedeek_runtime::telemetry::DaemonStateKind;
 use xedeek_server::{DaemonStatusResponse, LoadRequest, UnloadRequest};
 
@@ -22,7 +22,7 @@ use crate::cli::{
 };
 use crate::client::{send_chat_completion, ChatOutcome, DaemonControlClient, HttpDaemonClient};
 use crate::doctor::{format_doctor_report, run_doctor};
-use crate::engine::{apply_spec_override, is_hf_model_dir, DefaultEngineBuilder};
+use crate::engine::{apply_spec_override, is_supported_model_path, DefaultEngineBuilder};
 #[cfg(feature = "hub")]
 pub use crate::pull::cmd_pull;
 use crate::qualify::{
@@ -121,7 +121,7 @@ fn format_vram(used_bytes: u64, cap_bytes: u64) -> String {
 
 fn build_model_row(id: String, active: bool, spec: &ModelSpec, models_dir: &Path) -> ModelListRow {
     let resolved = spec.resolve_paths(models_dir);
-    let (size_gib, arch) = inspect_hf_dir(&resolved.model).map_or_else(
+    let (size_gib, arch) = inspect_model_path(&resolved.model).map_or_else(
         |_| (None, "-".to_owned()),
         |m| {
             let gib = (m.total_safetensors_bytes > 0)
@@ -482,11 +482,11 @@ pub async fn cmd_bench(args: &BenchArgs, json: bool, xdg: &XdgPaths) -> Result<(
 
     let mut spec = if let Some(registered) = registry.get(model_arg) {
         registered.resolve_paths(&models_dir)
-    } else if is_hf_model_dir(Path::new(model_arg)) || args.mock_engine {
+    } else if is_supported_model_path(Path::new(model_arg)) || args.mock_engine {
         ModelSpec::new(model_arg)
     } else {
         bail!(
-            "model '{model_arg}' not found in {} and is not an existing HuggingFace Safetensors directory",
+            "model '{model_arg}' not found in {} and is not an existing HuggingFace Safetensors directory or GGUF checkpoint",
             xdg.models_registry_path().display()
         );
     };

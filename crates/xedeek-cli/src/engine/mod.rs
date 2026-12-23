@@ -28,11 +28,13 @@ use xedeek_engine::{
     CausalTarget, ColdExpertBackingOverride, FlashNextLoadOptions, FlashNextRunner,
     ManagedCausalEngine,
 };
+pub use xedeek_hf::is_supported_model_path;
 use xedeek_hf::sniffer::ModelSniffer;
 use xedeek_hf::tokenizer::ModelTokenizer;
 use xedeek_hf::{
     build_byte_level_vocab, detect_draft_family, estimate_draft_vram_reserve_bytes,
-    has_available_draft, inspect_hf_dir, resolve_tokenizer_path, HfDraftFamily, PleRamQuant,
+    has_available_draft, inspect_model_path, is_gguf_model_path, resolve_tokenizer_path,
+    GgufLoader, HfDraftFamily, PleRamQuant,
 };
 use xedeek_server::{InferenceEngine, InferenceError, SessionConfig};
 
@@ -219,18 +221,12 @@ fn normalize_optional_path(path: Option<&Path>) -> Option<&Path> {
     path.filter(|p| !p.as_os_str().is_empty())
 }
 
-/// Returns `true` when `path` is a local HuggingFace checkpoint directory containing `config.json` or Mistral `params.json`.
-#[must_use]
-pub fn is_hf_model_dir(path: &Path) -> bool {
-    path.is_dir() && (path.join("config.json").is_file() || path.join("params.json").is_file())
-}
-
 fn resolve_effective_draft_path(spec: &ModelSpec) -> Option<&Path> {
-    if !spec.speculation_enabled(true) {
+    let available = has_available_draft(&spec.model, spec.draft_model.as_deref());
+    if !available || !spec.speculation_enabled(available) {
         return None;
     }
-    normalize_optional_path(spec.draft_model.as_deref())
-        .or_else(|| has_available_draft(&spec.model, None).then_some(spec.model.as_path()))
+    normalize_optional_path(spec.draft_model.as_deref()).or(Some(spec.model.as_path()))
 }
 
 /// Applies a per-load speculative decoding override to `spec`.
@@ -383,8 +379,14 @@ impl DefaultEngineBuilder {
         let (kv_cache_disk_gb, kv_cache_ttl_hours) =
             (daemon_cfg.kv_cache_disk_gb, daemon_cfg.kv_cache_ttl_hours);
 
-        let manifest = match inspect_hf_dir(model_path) {
+        let manifest = match inspect_model_path(model_path) {
             Ok(m) => m,
+            Err(inspect_err) if is_gguf_model_path(model_path) => {
+                return Err(anyhow::Error::new(inspect_err).context(format!(
+                    "failed to inspect GGUF checkpoint at {}",
+                    model_path.display()
+                )));
+            }
             Err(legacy_err) => {
                 let opts = Qwen3DenseOptions {
                     kernels_dir,
@@ -568,29 +570,50 @@ fn load_sniffed_fallback(
     }
 }
 
+fn extract_vocab_pieces_for_spec(model_id: &str, spec: &ModelSpec) -> Option<Vec<Vec<u8>>> {
+    let explicit_tok = normalize_optional_path(spec.tokenizer.as_deref());
+    if explicit_tok.is_none() && is_gguf_model_path(&spec.model) {
+        match GgufLoader::open(&spec.model)
+            .map_err(anyhow::Error::new)
+            .and_then(|g| {
+                ModelTokenizer::from_gguf(&g, spec.chat_protocol).map_err(anyhow::Error::new)
+            }) {
+            Ok(tok) => return Some(tok.vocab_pieces()),
+            Err(err) => {
+                tracing::warn!(
+                    model = %model_id,
+                    path = %spec.model.display(),
+                    error = %err,
+                    "failed to extract vocab pieces from embedded GGUF tokenizer"
+                );
+                return None;
+            }
+        }
+    }
+    let tok_path = resolve_tokenizer_path(&spec.model, explicit_tok)?;
+    match xedeek_hf::tokenizer::BpeTokenizer::from_file(&tok_path).map(|tok| tok.vocab_pieces()) {
+        Ok(pieces) => Some(pieces),
+        Err(err) => {
+            tracing::warn!(
+                model = %model_id,
+                path = %tok_path.display(),
+                error = %err,
+                "failed to extract vocab pieces from tokenizer.json"
+            );
+            None
+        }
+    }
+}
+
 fn finalize_loaded_engine(
     model_id: &str,
     model_path: &Path,
     spec: &ModelSpec,
     engine: Arc<dyn ManagedEngine>,
 ) -> Arc<dyn ManagedEngine> {
-    if let Some(tok_path) = resolve_tokenizer_path(&spec.model, spec.tokenizer.as_deref()) {
-        match xedeek_hf::tokenizer::BpeTokenizer::from_file(&tok_path).map(|tok| tok.vocab_pieces())
-        {
-            Ok(pieces) if !pieces.is_empty() => {
-                if let Err(err) = engine.set_vocab_pieces(Arc::new(pieces)) {
-                    tracing::warn!(model = %model_id, error = %err, "failed to attach tokenizer vocab pieces for json_object grammar masking");
-                }
-            }
-            Ok(_) => {}
-            Err(err) => {
-                tracing::warn!(
-                    model = %model_id,
-                    path = %tok_path.display(),
-                    error = %err,
-                    "failed to extract vocab pieces from tokenizer.json"
-                );
-            }
+    if let Some(pieces) = extract_vocab_pieces_for_spec(model_id, spec).filter(|p| !p.is_empty()) {
+        if let Err(err) = engine.set_vocab_pieces(Arc::new(pieces)) {
+            tracing::warn!(model = %model_id, error = %err, "failed to attach tokenizer vocab pieces for json_object grammar masking");
         }
     }
     let info = engine.runtime_info();
@@ -625,13 +648,32 @@ pub fn build_mock_tokenizer() -> Result<Arc<ModelTokenizer>> {
     ))
 }
 
-/// Loads the tokenizer configured on `spec` (auto-probing `<model>/tokenizer.json` and
-/// `<model>/tokenizer-compat/tokenizer.json`), or synthesizes a mock tokenizer when
-/// `mock_engine` is `true` and no tokenizer file is present.
+/// Loads the tokenizer configured on `spec` (using embedded GGUF metadata when `spec.tokenizer`
+/// is omitted on a `.gguf` target, or auto-probing `<model>/tokenizer.json`), or synthesizes a
+/// mock tokenizer when `mock_engine` is `true` and no tokenizer is present.
 pub fn load_tokenizer_for_spec(spec: &ModelSpec, mock_engine: bool) -> Result<Arc<ModelTokenizer>> {
-    if let Some(path) = resolve_tokenizer_path(&spec.model, spec.tokenizer.as_deref()) {
+    let explicit_tok = normalize_optional_path(spec.tokenizer.as_deref());
+    if explicit_tok.is_none() && is_gguf_model_path(&spec.model) {
+        let gguf = GgufLoader::open(&spec.model).with_context(|| {
+            format!("failed to open GGUF checkpoint at {}", spec.model.display())
+        })?;
         return Ok(Arc::new(
-            ModelTokenizer::from_checkpoint(&path, &spec.model, spec.chat_protocol)
+            ModelTokenizer::from_gguf(&gguf, spec.chat_protocol).with_context(|| {
+                format!(
+                    "failed to load embedded GGUF tokenizer from {}",
+                    spec.model.display()
+                )
+            })?,
+        ));
+    }
+    if let Some(path) = resolve_tokenizer_path(&spec.model, explicit_tok) {
+        let meta_dir = if spec.model.is_dir() {
+            spec.model.as_path()
+        } else {
+            path.parent().unwrap_or(&path)
+        };
+        return Ok(Arc::new(
+            ModelTokenizer::from_checkpoint(&path, meta_dir, spec.chat_protocol)
                 .with_context(|| format!("failed to load tokenizer from {}", path.display()))?,
         ));
     }
@@ -833,5 +875,153 @@ mod tests {
             resolve_vram_cap_bytes_for(&spec, &store, None),
             Some(12 * 1024 * 1024 * 1024)
         );
+    }
+
+    fn push_gguf_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn build_minimal_gguf_with_arch_and_tokenizer(arch: &str) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes()); // 0 tensors
+        buf.extend_from_slice(&6u64.to_le_bytes()); // 6 KV pairs
+
+        push_gguf_str(&mut buf, "general.architecture");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_gguf_str(&mut buf, arch);
+
+        push_gguf_str(&mut buf, "tokenizer.ggml.model");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_gguf_str(&mut buf, "gpt2");
+
+        push_gguf_str(&mut buf, "tokenizer.ggml.pre");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_gguf_str(&mut buf, "qwen2");
+
+        push_gguf_str(&mut buf, "tokenizer.ggml.tokens");
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&3u64.to_le_bytes());
+        push_gguf_str(&mut buf, "a");
+        push_gguf_str(&mut buf, "b");
+        push_gguf_str(&mut buf, "<|im_end|>");
+
+        push_gguf_str(&mut buf, "tokenizer.ggml.token_type");
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&5u32.to_le_bytes());
+        buf.extend_from_slice(&3u64.to_le_bytes());
+        buf.extend_from_slice(&1i32.to_le_bytes());
+        buf.extend_from_slice(&1i32.to_le_bytes());
+        buf.extend_from_slice(&3i32.to_le_bytes());
+
+        push_gguf_str(&mut buf, "tokenizer.ggml.eos_token_id");
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn default_engine_builder_short_circuits_sniffer_for_gguf_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let xdg = XdgPaths {
+            config_dir: dir.path().join("cfg"),
+            state_dir: dir.path().join("state"),
+            cache_dir: dir.path().join("cache"),
+            data_dir: dir.path().join("data"),
+            runtime_dir: dir.path().join("run"),
+        };
+        let bad_file = dir.path().join("deferred.gguf");
+        std::fs::write(
+            &bad_file,
+            build_minimal_gguf_with_arch_and_tokenizer("deepseek2"),
+        )
+        .expect("write gguf");
+
+        let file_err = DefaultEngineBuilder::build(
+            "m-file",
+            &ModelSpec::new(&bad_file),
+            &DaemonConfig::default(),
+            &xdg,
+            false,
+        )
+        .err()
+        .expect("must fail")
+        .to_string();
+        let file_chain = format!(
+            "{:#}",
+            DefaultEngineBuilder::build(
+                "m-file",
+                &ModelSpec::new(&bad_file),
+                &DaemonConfig::default(),
+                &xdg,
+                false,
+            )
+            .err()
+            .expect("must fail")
+        );
+        assert!(file_err.contains("GGUF"), "{file_err}");
+        assert!(file_chain.contains("deepseek2"), "{file_chain}");
+        assert!(!file_chain.to_ascii_lowercase().contains("safetensors"));
+
+        let gguf_dir = dir.path().join("single_quant_dir");
+        std::fs::create_dir_all(&gguf_dir).expect("mkdir");
+        std::fs::write(
+            gguf_dir.join("model.gguf"),
+            build_minimal_gguf_with_arch_and_tokenizer("glm4moe"),
+        )
+        .expect("write dir gguf");
+        let dir_chain = format!(
+            "{:#}",
+            DefaultEngineBuilder::build(
+                "m-dir",
+                &ModelSpec::new(&gguf_dir),
+                &DaemonConfig::default(),
+                &xdg,
+                false,
+            )
+            .err()
+            .expect("must fail")
+        );
+        assert!(dir_chain.contains("glm4moe"), "{dir_chain}");
+        assert!(!dir_chain.to_ascii_lowercase().contains("safetensors"));
+    }
+
+    #[test]
+    fn load_tokenizer_for_spec_supports_embedded_gguf_and_explicit_override() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gguf_path = dir.path().join("tok.gguf");
+        std::fs::write(
+            &gguf_path,
+            build_minimal_gguf_with_arch_and_tokenizer("qwen3"),
+        )
+        .expect("write gguf");
+
+        let spec = ModelSpec::new(&gguf_path);
+        let tok = load_tokenizer_for_spec(&spec, false).expect("embedded gguf tokenizer");
+        assert_eq!(tok.vocab_size(), 3);
+        let pieces = extract_vocab_pieces_for_spec("tok", &spec).expect("vocab pieces");
+        assert_eq!(pieces.len(), 3);
+
+        let override_tok = dir.path().join("custom_tok.json");
+        std::fs::write(
+            &override_tok,
+            serde_json::to_vec(&json!({
+                "model": {
+                    "type": "BPE",
+                    "vocab": { "x": 0, "y": 1, "z": 2, "w": 3 },
+                    "merges": []
+                }
+            }))
+            .expect("json"),
+        )
+        .expect("write override tokenizer");
+        let mut override_spec = ModelSpec::new(&gguf_path);
+        override_spec.tokenizer = Some(override_tok);
+        let loaded_override =
+            load_tokenizer_for_spec(&override_spec, false).expect("explicit override tokenizer");
+        assert_eq!(loaded_override.vocab_size(), 4);
     }
 }

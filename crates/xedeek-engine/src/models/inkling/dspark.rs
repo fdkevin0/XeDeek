@@ -215,6 +215,9 @@ impl InklingRunner {
             rope_rows,
             self.cfg.head_dim as usize,
             dcfg.rope_theta,
+            dcfg.rope_yarn,
+            dcfg.rope_llama3,
+            dcfg.rope_freqs.as_deref(),
         )?;
         let fr_slab = ws_arena.slab_mut(w[5].alloc.slab_idx)?;
         list.fill_zero_at(

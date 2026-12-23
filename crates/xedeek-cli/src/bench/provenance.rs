@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use xedeek_core::{CalibrationStore, HardwareProfileStore, ModelSpec, XdgPaths};
 use xedeek_cpu_moe::{detect_cpu_topology, read_cpu_model, CpuIsaFlags};
-use xedeek_hf::{has_available_draft, inspect_hf_dir};
+use xedeek_hf::{has_available_draft, inspect_model_path};
 use xedeek_l0::resolve_kernels_path;
 use xedeek_runtime::telemetry::{
     round_metric, timestamp_iso8601_utc, HostProber, TelemetryProbePaths,
@@ -163,7 +163,7 @@ pub fn collect_bench_provenance(
         gpu_name = Some("mock-engine".to_owned());
     }
 
-    let (model_family, model_layers) = inspect_hf_dir(&spec.model).map_or((None, None), |m| {
+    let (model_family, model_layers) = inspect_model_path(&spec.model).map_or((None, None), |m| {
         (
             Some(m.family.as_str().to_owned()),
             Some(m.config.num_hidden_layers),

@@ -10,7 +10,7 @@ use xedeek_l0::{AttnGateType, Dflash2Kernels, ImmediateList, KernelCatalog, MoeK
 use crate::dflash2::loader::DFLASH2_TOPK;
 use crate::flash_next::kernels::{
     fused_w4a16_gate_up_silu, hc_block_inject, hc_dual_block_inject_with_residual,
-    moe_down_grouped_accum, moe_gate_up_swiglu_grouped, moe_router_512_topk_with_hot_pack,
+    moe_router_512_topk_with_hot_pack,
 };
 use crate::flash_next::model_types::{DevSlice, DynamicHcDeviceWeights, LoadedModel};
 use crate::flash_next::moe_exec::{
@@ -765,8 +765,12 @@ impl Qwen4MtpRunner {
         if let MtpRoutedExperts::GpuResident([gu_qw, gu_sc, dn_qw, dn_sc, st]) = self.w.experts {
             let (gc, uc) = (self.cfg.swiglu_gate_cap, self.cfg.swiglu_up_cap);
             let (gq, gs, dq, ds) = (gu_qw.addr, gu_sc.addr, dn_qw.addr, dn_sc.addr);
-            let w3_gu = self.w.gu_fmt == MoeWeightFormat::W3A16G64;
-            let w3_dn = self.w.dn_fmt == MoeWeightFormat::W3A16G64;
+            let q_of = |fmt| match fmt {
+                MoeWeightFormat::W3A16G64 => crate::causal_target::ExpertQuant::W3A16G64,
+                MoeWeightFormat::W4A16G128 => crate::causal_target::ExpertQuant::W4A16G128,
+                MoeWeightFormat::W4A16G32Asym => crate::causal_target::ExpertQuant::W4A16G32Asym,
+            };
+            let (gu_q, dn_q) = (q_of(self.w.gu_fmt), q_of(self.w.dn_fmt));
             if m == 1 {
                 let hs = model.ws.hot_pack.addr;
                 let hw = model
@@ -778,45 +782,11 @@ impl Qwen4MtpRunner {
                 self.launch_mtp_shared_expert(model, 1, h)?;
                 let (cat, ws, list) = (&model.catalog, &model.ws, model.runtime.compute()?);
                 let (n, mid, out) = (ws.norm.addr, ws.moe_mid.addr, ws.moe_out.addr);
-                let q_of = |w3| {
-                    if w3 {
-                        crate::causal_target::ExpertQuant::W3A16G64
-                    } else {
-                        crate::causal_target::ExpertQuant::W4A16G128
-                    }
-                };
                 crate::linear_dispatch::dispatch_moe_gu_m1(
-                    cat,
-                    list,
-                    q_of(w3_gu),
-                    n,
-                    gq,
-                    gs,
-                    0,
-                    hs,
-                    mid,
-                    tk,
-                    inter,
-                    h,
-                    gc,
-                    uc,
+                    cat, list, gu_q, n, gq, gs, 0, hs, mid, tk, inter, h, gc, uc,
                 )?;
                 crate::linear_dispatch::dispatch_moe_dn_m1(
-                    cat,
-                    list,
-                    q_of(w3_dn),
-                    mid,
-                    dq,
-                    ds,
-                    0,
-                    hs,
-                    hw,
-                    out,
-                    tk,
-                    h,
-                    inter,
-                    None,
-                    0,
+                    cat, list, dn_q, mid, dq, ds, 0, hs, hw, out, tk, h, inter, None, 0,
                 )?;
             } else {
                 let (pack, wts, keff) = self.launch_mtp_router(model, m, mlp_post, has_sh, None)?;
@@ -852,12 +822,12 @@ impl Qwen4MtpRunner {
                     None,
                     &[],
                 )?;
-                moe_gate_up_swiglu_grouped(
-                    cat, list, w3_gu, n, gq, gs, gs_, gc_, gt_, gp_, mid, ng, inter, h, gc, uc,
+                crate::linear_dispatch::dispatch_moe_gu_grouped(
+                    cat, list, gu_q, n, gq, gs, 0, gs_, gc_, gt_, gp_, mid, ng, inter, h, gc, uc,
                 )?;
-                moe_down_grouped_accum(
-                    cat, list, w3_dn, mid, dq, ds, gs_, gc_, gp_, gw_, tc_, tp_, pair, out, mi, tk,
-                    ng, h, inter, None,
+                crate::linear_dispatch::dispatch_moe_dn_grouped(
+                    cat, list, dn_q, mid, dq, ds, 0, gs_, gc_, gp_, gw_, tc_, tp_, pair, out, mi,
+                    tk, ng, h, inter, None,
                 )?;
             }
         } else {

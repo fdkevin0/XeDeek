@@ -199,12 +199,19 @@ pub struct DaemonRunArgs {
     pub mock_engine: bool,
 }
 
-/// Arguments for `xedeek pull <REPO_ID>`.
+/// Arguments for `xedeek pull <REPO_ID[:QUANT]>`.
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub struct PullArgs {
-    /// HuggingFace (or opt-in ModelScope) repository ID (e.g. `Qwen/Qwen3-8B`).
+    /// HuggingFace (or opt-in ModelScope) repository ID, with optional `:QUANT` GGUF selector
+    /// (e.g. `Qwen/Qwen3-8B` or `unsloth/Qwen3-8B-GGUF:Q4_K_M`).
     pub repo_id: String,
-    /// Optional logical model alias and subdirectory name under `models_dir` (defaults to lowercased repo basename).
+    /// Optional GGUF quantization tag selector (e.g. `Q4_K_M`, `UD-Q4_K_XL`, `Q8_0`).
+    #[arg(long, conflicts_with = "file")]
+    pub quant: Option<String>,
+    /// Optional GGUF filename or glob selector (e.g. `*Q4_K_M*.gguf`).
+    #[arg(long, conflicts_with = "quant")]
+    pub file: Option<String>,
+    /// Optional logical model alias and subdirectory name under `models_dir` (defaults to lowercased repo basename, plus `-<quant>` for GGUF selectors).
     #[arg(long)]
     pub name: Option<String>,
     /// Optional explicit HuggingFace Hub endpoint override (defaults to `HF_ENDPOINT` / `https://huggingface.co`).
@@ -310,7 +317,7 @@ pub struct BenchArgs {
     /// Optional subcommand (e.g. `xedeek bench serve` for online HTTP/SSE benchmarking).
     #[command(subcommand)]
     pub subcommand: Option<BenchSubcommand>,
-    /// Registered model ID from `models.json` or direct path to a HuggingFace Safetensors directory.
+    /// Registered model ID from `models.json` or direct path to a HuggingFace Safetensors directory / `.gguf` checkpoint.
     pub model: Option<String>,
     /// Model weight policy (`native`, `w4`, `q8`).
     #[arg(long)]

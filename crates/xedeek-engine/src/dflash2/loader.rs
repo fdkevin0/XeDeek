@@ -7,7 +7,7 @@ use bytemuck::cast_slice;
 use xedeek_core::{DFlash2Config, ModelConfig, TensorDType, EAGLE3_MAX_AUX_LAYERS};
 use xedeek_hf::{
     f32_slice_to_f16_bits, inspect_hf_draft_dir, load_fused_gate_up, load_fused_qkv,
-    load_pruned_draft_lm_head_for_dirs, HfDraftFamily, SafetensorsLoader,
+    load_pruned_draft_lm_head_for_dirs, CheckpointSource, HfDraftFamily, SafetensorsLoader,
 };
 use xedeek_l0::{DeviceArena, ImmediateList, L0Context, PinnedHostBuffer};
 
@@ -365,12 +365,15 @@ pub(crate) fn load_dflash2_state(
         ));
     }
 
-    let ld = SafetensorsLoader::open(hf_dir)?;
+    let source = CheckpointSource::open(hf_dir)?;
+    let ld = source.as_safetensors().ok_or_else(|| {
+        EngineError::Runtime("DFlash2 requires a Safetensors draft directory".into())
+    })?;
     let find_opt = |names: &[&str]| ld.find_first(names).map(str::to_owned);
-    let fc_key = find_pfx(&ld, "fc.weight")
+    let fc_key = find_pfx(ld, "fc.weight")
         .ok_or_else(|| EngineError::Runtime("DFlash2 missing fc.weight".into()))?;
-    let hnorm_key = find_pfx(&ld, "hidden_norm.weight");
-    let fnorm_key = find_pfx(&ld, "norm.weight")
+    let hnorm_key = find_pfx(ld, "hidden_norm.weight");
+    let fnorm_key = find_pfx(ld, "norm.weight")
         .ok_or_else(|| EngineError::Runtime("DFlash2 missing norm.weight".into()))?;
     let lm_key = find_opt(&["lm_head.weight", "draft_model.lm_head.weight"]);
     let pruned_lm = match (lm_key.as_ref(), target_lm_source) {
@@ -453,7 +456,7 @@ pub(crate) fn load_dflash2_state(
         ctx,
         list,
         DeviceArena::for_device(ctx),
-        Some(&ld),
+        Some(&source),
         manifest.fp8_block_size,
         |p| {
             let d_fc = p.linear_fixed(strip_w(&fc_key), W4, TensorDType::W4A16G128, fc_r, fc_c)?;
@@ -481,7 +484,7 @@ pub(crate) fn load_dflash2_state(
                     let (_, raw_d2t) = ld.load_i64(dk)?;
                     let t2d_nz = t2d_key
                         .as_deref()
-                        .map(|tk| load_nonzero_indices_i64(&ld, tk))
+                        .map(|tk| load_nonzero_indices_i64(ld, tk))
                         .transpose()?;
                     let vmap = resolve_d2t_vocab_map(
                         &raw_d2t,
@@ -510,7 +513,7 @@ pub(crate) fn load_dflash2_state(
             };
             let layers = (0..n_layers)
                 .map(|l| {
-                    load_dflash2_layer_pass(p, &ld, l, (hidden, inter, q_dim, qkv_dim, head_dim))
+                    load_dflash2_layer_pass(p, ld, l, (hidden, inter, q_dim, qkv_dim, head_dim))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             Ok((

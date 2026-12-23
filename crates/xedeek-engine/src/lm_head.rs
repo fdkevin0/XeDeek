@@ -1,4 +1,5 @@
-//! Shared LM head (`F16`, `W4A16G128`, `Q8_0`, `NVFP4_G16`) execution for single-token decode and `M<=16` Top-64 verify.
+//! Shared LM head (`F16`, `W4A16G128`, `W4A16G32Asym`, `Q8_0`, `NVFP4_G16`) execution for
+//! single-token decode and `M<=16` Top-64 verify, with `-inf` masking for 64-padded vocabularies.
 
 use xedeek_core::TensorDType;
 use xedeek_hf::PackedLinear;
@@ -7,23 +8,44 @@ use xedeek_l0::{
     L0Result, PinnedHostBuffer,
 };
 
-use crate::causal_target::{argmax_tie_smallest, with_upload_ring};
+use crate::causal_target::{argmax_tie_smallest, upload_buf, with_upload_ring};
 use crate::linear_dispatch::{dispatch_linear_f16, LinearWeight, WeightQuant};
 use crate::EngineError;
 
 /// Top-K candidates returned per verified token by [`LmHeadDevice::forward_verify_topk64`].
 pub const LM_VERIFY_TOPK: usize = 64;
+const F16_NEG_INF_BITS: u16 = 0xFC00;
 
-/// Shared GPU LM head supporting `F16`, `W4A16G128`, `Q8_0`, and `NVFP4_G16` weights, single-token
-/// argmax/logits, and batched `M=1..=16` Top-64 verification extraction.
+const fn is_supported_lm_head_dtype(dtype: TensorDType) -> bool {
+    matches!(
+        dtype,
+        TensorDType::F16
+            | TensorDType::W4A16G128
+            | TensorDType::W4A16G32Asym
+            | TensorDType::Q8_0
+            | TensorDType::Nvfp4G16
+    )
+}
+
+const fn is_f16_logits_dtype(dtype: TensorDType) -> bool {
+    matches!(
+        dtype,
+        TensorDType::W4A16G128 | TensorDType::W4A16G32Asym | TensorDType::Nvfp4G16
+    )
+}
+
+/// Shared GPU LM head supporting `F16`, `W4A16G128`, `W4A16G32Asym`, `Q8_0`, and `NVFP4_G16`
+/// weights, single-token argmax/logits, and batched `M=1..=16` Top-64 verification extraction.
 pub struct LmHeadDevice {
     dtype: TensorDType,
     global_scale: f32,
     vocab: usize,
+    active_vocab: usize,
     hidden: usize,
     max_batch: usize,
     d_w: DeviceBuffer,
     d_s: Option<DeviceBuffer>,
+    d_pad_neg_inf: Option<DeviceBuffer>,
     d_logits_f16: Option<DeviceBuffer>,
     d_logits_f32: DeviceBuffer,
     d_out_token: DeviceBuffer,
@@ -44,17 +66,36 @@ impl LmHeadDevice {
         packed: &PackedLinear,
         max_batch: usize,
     ) -> Result<Self, EngineError> {
+        Self::load_from_packed_with_active_vocab(ctx, list, packed, packed.rows(), max_batch)
+    }
+
+    /// Loads packed LM head weights into GPU VRAM while locking `active_vocab <= packed.rows()`
+    /// so `0.0` padded rows (e.g. GGUF `lm_head` padded to a multiple of `64`) are masked to `-inf`
+    /// and can never win greedy argmax or enter Top-64.
+    pub fn load_from_packed_with_active_vocab(
+        ctx: &L0Context,
+        list: &mut ImmediateList,
+        packed: &PackedLinear,
+        active_vocab: usize,
+        max_batch: usize,
+    ) -> Result<Self, EngineError> {
         let dtype = packed.dtype();
+        if !is_supported_lm_head_dtype(dtype) {
+            return Err(EngineError::Runtime(format!(
+                "unsupported LM head dtype {dtype:?}"
+            )));
+        }
         let global_scale = packed.global_scale();
         let vocab = packed.rows();
         let hidden = packed.cols();
         let qw_bytes = packed.qweight_bytes();
         let sc_bytes = packed.scale_bytes();
 
-        if vocab == 0 || hidden == 0 || max_batch == 0 {
-            return Err(EngineError::Runtime(
-                "LmHeadDevice dimensions must be > 0".into(),
-            ));
+        if vocab == 0 || active_vocab == 0 || active_vocab > vocab || hidden == 0 || max_batch == 0
+        {
+            return Err(EngineError::Runtime(format!(
+                "LmHeadDevice invalid dims: vocab={vocab}, active_vocab={active_vocab}, hidden={hidden}, max_batch={max_batch}"
+            )));
         }
         let mut d_w = DeviceBuffer::alloc_aligned(ctx, qw_bytes.len())?;
         let mut d_s = (!sc_bytes.is_empty())
@@ -67,7 +108,19 @@ impl LmHeadDevice {
             }
             Ok(())
         })?;
-        let d_logits_f16 = matches!(dtype, TensorDType::W4A16G128 | TensorDType::Nvfp4G16)
+        let d_pad_neg_inf = if active_vocab < vocab {
+            let pad_cols = vocab - active_vocab;
+            Some(if is_f16_logits_dtype(dtype) {
+                let words = vec![F16_NEG_INF_BITS; pad_cols];
+                upload_buf(ctx, list, bytemuck::cast_slice(&words))?
+            } else {
+                let vals = vec![f32::NEG_INFINITY; pad_cols];
+                upload_buf(ctx, list, bytemuck::cast_slice(&vals))?
+            })
+        } else {
+            None
+        };
+        let d_logits_f16 = is_f16_logits_dtype(dtype)
             .then(|| DeviceBuffer::alloc_aligned(ctx, max_batch * vocab * 2))
             .transpose()?;
         let d_logits_f32 = DeviceBuffer::alloc_aligned(ctx, max_batch * vocab * 4)?;
@@ -77,6 +130,7 @@ impl LmHeadDevice {
         let d_topk_ids = DeviceBuffer::alloc_aligned(ctx, topk_bytes)?;
         let vram_bytes = (d_w.len()
             + d_s.as_ref().map_or(0, DeviceBuffer::len)
+            + d_pad_neg_inf.as_ref().map_or(0, DeviceBuffer::len)
             + d_logits_f16.as_ref().map_or(0, DeviceBuffer::len)
             + d_logits_f32.len()
             + d_out_token.len()
@@ -86,10 +140,12 @@ impl LmHeadDevice {
             dtype,
             global_scale,
             vocab,
+            active_vocab,
             hidden,
             max_batch,
             d_w,
             d_s,
+            d_pad_neg_inf,
             d_logits_f16,
             d_logits_f32,
             d_out_token,
@@ -141,33 +197,42 @@ impl LmHeadDevice {
     }
 
     fn dispatch_logits(
-        &self,
+        &mut self,
         catalog: &KernelCatalog,
         list: &mut ImmediateList,
         norm_hidden_dev: u64,
         m: i32,
     ) -> Result<Option<u64>, EngineError> {
-        let (v_i32, h_i32) = (self.vocab as i32, self.hidden as i32);
+        debug_assert!(self.active_vocab == self.vocab || self.d_pad_neg_inf.is_some());
+        let (v_i32, h_i32, m_u) = (self.vocab as i32, self.hidden as i32, m as usize);
+        let sc_addr = self.scale_addr();
         match self.dtype {
-            TensorDType::W4A16G128 | TensorDType::Nvfp4G16 => {
-                let f16_addr = self
+            TensorDType::W4A16G128 | TensorDType::W4A16G32Asym | TensorDType::Nvfp4G16 => {
+                let logits_f16 = self
                     .d_logits_f16
-                    .as_ref()
-                    .ok_or_else(|| EngineError::Runtime("missing d_logits_f16".into()))?
-                    .device_addr();
+                    .as_mut()
+                    .ok_or_else(|| EngineError::Runtime("missing d_logits_f16".into()))?;
+                let f16_addr = logits_f16.device_addr();
                 dispatch_linear_f16(
                     catalog,
                     list,
                     WeightQuant::from_tensor_dtype(self.dtype)?,
                     norm_hidden_dev,
                     self.d_w.device_addr(),
-                    self.scale_addr(),
+                    sc_addr,
                     self.global_scale,
                     f16_addr,
                     m,
                     v_i32,
                     h_i32,
                 )?;
+                if let Some(pad_buf) = self.d_pad_neg_inf.as_ref() {
+                    let pad_bytes = (self.vocab - self.active_vocab) * 2;
+                    for r in 0..m_u {
+                        let dst_off = (r * self.vocab + self.active_vocab) * 2;
+                        list.copy_d2d_at(logits_f16, dst_off, pad_buf, 0, pad_bytes, None, &[])?;
+                    }
+                }
                 Ok(Some(f16_addr))
             }
             TensorDType::F16 | TensorDType::Q8_0 => {
@@ -181,6 +246,21 @@ impl LmHeadDevice {
                     self.d_logits_f32.device_addr(),
                     (m, v_i32, h_i32),
                 )?;
+                if let Some(pad_buf) = self.d_pad_neg_inf.as_ref() {
+                    let pad_bytes = (self.vocab - self.active_vocab) * 4;
+                    for r in 0..m_u {
+                        let dst_off = (r * self.vocab + self.active_vocab) * 4;
+                        list.copy_d2d_at(
+                            &mut self.d_logits_f32,
+                            dst_off,
+                            pad_buf,
+                            0,
+                            pad_bytes,
+                            None,
+                            &[],
+                        )?;
+                    }
+                }
                 Ok(None)
             }
             other => Err(EngineError::Runtime(format!(
@@ -198,8 +278,11 @@ impl LmHeadDevice {
         want_logits: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
         let v_i32 = self.vocab as i32;
+        let gpu_fast_ok = !want_logits
+            && (self.active_vocab == self.vocab || self.d_pad_neg_inf.is_some())
+            && self.vocab >= 64;
         if let Some(f16_addr) = self.dispatch_logits(catalog, list, norm_hidden_dev, 1)? {
-            if !want_logits && self.vocab >= 64 && self.vocab.is_multiple_of(64) {
+            if gpu_fast_ok && self.vocab.is_multiple_of(64) {
                 xedeek_l0::MiscKernels::new(catalog).gpu_argmax_f16_single(
                     list,
                     f16_addr,
@@ -211,16 +294,16 @@ impl LmHeadDevice {
                     &[],
                 )?;
                 return read_single_i32(list, &self.d_out_token, &mut self.h_out_token)
-                    .map(|t| (t, None));
+                    .map(|t| (t.min(self.active_vocab.saturating_sub(1) as i32), None));
             }
             f16_to_f32(
                 catalog,
                 list,
                 f16_addr,
                 self.d_logits_f32.device_addr(),
-                self.vocab as u64,
+                self.active_vocab as u64,
             )?;
-        } else if !want_logits && self.vocab >= 64 {
+        } else if gpu_fast_ok {
             gpu_topk64_logits_f32(
                 catalog,
                 list,
@@ -231,9 +314,9 @@ impl LmHeadDevice {
                 v_i32,
             )?;
             return read_single_i32(list, &self.d_topk_ids, &mut self.h_out_token)
-                .map(|t| (t, None));
+                .map(|t| (t.min(self.active_vocab.saturating_sub(1) as i32), None));
         }
-        let n_bytes = self.vocab * 4;
+        let n_bytes = self.active_vocab * 4;
         list.copy_d2h(
             &mut self.h_logits_f32,
             &self.d_logits_f32,
@@ -298,6 +381,15 @@ impl LmHeadDevice {
         ));
         out_ids[..need]
             .copy_from_slice(bytemuck::cast_slice(&self.h_topk_ids.as_bytes()[..n_bytes]));
+        if self.active_vocab < self.vocab {
+            let limit = self.active_vocab as i32;
+            for (val, id) in out_vals[..need].iter_mut().zip(&mut out_ids[..need]) {
+                if *id >= limit {
+                    *val = f32::NEG_INFINITY;
+                    *id = 0;
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -494,4 +586,32 @@ pub fn f16_to_f32<S: ComputeSink + ?Sized>(
         catalog, sink, hot: HotKernel::F16ToF32Scalar, 1d(1, n_elems),
         [ptr: dst, ptr: src]
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mask_padded_row_f32(row: &mut [f32], active_vocab: usize) {
+        row[active_vocab..].fill(f32::NEG_INFINITY);
+    }
+
+    #[test]
+    fn padded_vocab_32001_to_32064_with_all_negative_real_logits_never_selects_pad_rows() {
+        let (real_vocab, padded_vocab) = (32_001usize, 32_064usize);
+        let mut padded_logits = vec![-5.0f32; padded_vocab];
+        // Padded rows `[32001..32064)` come out of zero-padded matmul as `0.0` (> `-0.125`!).
+        padded_logits[real_vocab..].fill(0.0);
+        padded_logits[32_000] = -0.125;
+
+        // Without masking or active_vocab truncation, `0.0` at 32001 would wrongly beat `-0.125`.
+        assert_eq!(argmax_tie_smallest(&padded_logits), 32_001);
+
+        // Host D2H slice `[..active_vocab]` and GPU `-inf` tail mask both lock winner to `32000`.
+        assert_eq!(argmax_tie_smallest(&padded_logits[..real_vocab]), 32_000);
+        mask_padded_row_f32(&mut padded_logits, real_vocab);
+        assert_eq!(argmax_tie_smallest(&padded_logits), 32_000);
+        assert!(is_supported_lm_head_dtype(TensorDType::W4A16G32Asym));
+        assert!(is_f16_logits_dtype(TensorDType::W4A16G32Asym));
+    }
 }

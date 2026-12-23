@@ -393,6 +393,7 @@ impl ColdMoeSpec {
             match fmt {
                 MoeWeightFormat::W3A16G64 => ExpertQuant::W3A16G64,
                 MoeWeightFormat::W4A16G128 => ExpertQuant::W4A16G128,
+                MoeWeightFormat::W4A16G32Asym => ExpertQuant::W4A16G32Asym,
             }
         }
         Self {

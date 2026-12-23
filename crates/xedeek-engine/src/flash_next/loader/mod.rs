@@ -14,9 +14,9 @@ use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{model_registry::WeightPrecision, ModelConfig, TensorDType};
 use xedeek_cpu_moe::{fs_available_bytes, host_mem_available_bytes, CpuMoeEngine};
 use xedeek_hf::{
-    inspect_hf_dir, load_tensor_f16_bytes,
+    inspect_model_path, load_tensor_f16_bytes,
     precision::{dense_targets, validate_precision},
-    require_packed_experts, SafetensorsLoader,
+    require_packed_experts, CheckpointSource, SafetensorsLoader,
 };
 use xedeek_l0::{
     DeviceArena, DeviceBuffer, Event, EventPool, KernelCatalog, KernelUnit, L0Context, L0Runtime,
@@ -99,7 +99,14 @@ pub fn load_flash_next_model(
     opts: &FlashNextLoadOptions,
 ) -> Result<LoadedModel, EngineError> {
     let (t0, hf_dir) = (Instant::now(), hf_dir.as_ref());
-    let mut manifest = inspect_hf_dir(hf_dir)?;
+    let mut manifest = inspect_model_path(hf_dir)?;
+    let source = CheckpointSource::open(hf_dir)?;
+    let loader = source.as_safetensors().ok_or_else(|| {
+        EngineError::Runtime(
+            "FlashNextRunner GGUF loading is deferred to Milestone 2 (Safetensors directory required)"
+                .into(),
+        )
+    })?;
     if manifest.family != xedeek_core::ModelFamily::FlashNextMoe {
         return Err(EngineError::InvalidInput(format!(
             "FlashNext loader cannot load {}",
@@ -108,7 +115,6 @@ pub fn load_flash_next_model(
     }
     validate_precision(manifest.family, opts.weight_precision)?;
     let (fallback, head) = dense_targets(opts.weight_precision);
-    let loader = SafetensorsLoader::open(hf_dir)?;
     let mut cfg = manifest.config;
     cfg.validate()?;
     cfg.normalize_active_vocab();
@@ -120,7 +126,7 @@ pub fn load_flash_next_model(
         cfg.moe_intermediate_size as usize,
     );
     if opts.weight_precision == WeightPrecision::Native {
-        require_packed_experts(&loader, &manifest.layer_prefix, nl, num_e)?;
+        require_packed_experts(loader, &manifest.layer_prefix, nl, num_e)?;
         // Replace legacy Q8 manifest fallbacks with native FP16 while preserving packed dtypes.
         if manifest.lm_head_dtype == TensorDType::Q8_0 {
             manifest.lm_head_dtype = head;
@@ -137,7 +143,7 @@ pub fn load_flash_next_model(
         }
         if let Some(ple) = manifest.ple_meta.as_mut() {
             ple.proj_dtype = resolve_native_ple_proj_dtype(
-                &loader,
+                loader,
                 &manifest.layer_prefix,
                 cfg.ple_layer,
                 fallback,
@@ -368,7 +374,7 @@ pub fn load_flash_next_model(
         &ctx,
         list,
         DeviceArena::for_device(&ctx),
-        Some(&loader),
+        Some(&source),
         manifest.fp8_block_size,
         |p| {
             let fn_s = p.norm(&final_norm_key, true, fn_elems)?;
@@ -401,7 +407,7 @@ pub fn load_flash_next_model(
     }
     let weight_vram_bytes = weight_arena.total_allocated_bytes() as u64;
     let (final_norm, lm_head, mean_hc_weights, final_dhc, uploaded, ple_st) = tp.value;
-    let embed_tokens_f16 = load_tensor_f16_bytes(&loader, &format!("{root}embed_tokens.weight"))?.1;
+    let embed_tokens_f16 = load_tensor_f16_bytes(loader, &format!("{root}embed_tokens.weight"))?.1;
     let ple = match ple_st {
         Some(st) => PleBackend::Real {
             state: Box::new(st),

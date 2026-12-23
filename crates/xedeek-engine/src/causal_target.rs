@@ -1145,7 +1145,7 @@ pub fn capture_aux_slice<S: ComputeSink + ?Sized>(
     sink.exec_2d(kernel, (8, 1), (((chunks + 7) / 8) as u32, m as u32), &args)
 }
 
-/// Returns the matching `xedeek-cpu-moe` [`MoeWeightFormat`] for `W3A16G64`/`W4A16G128`
+/// Returns the matching `xedeek-cpu-moe` [`MoeWeightFormat`] for `W3A16G64`/`W4A16G128`/`W4A16G32Asym`
 /// (`None` for `Nvfp4G16`, which uses the native NVFP4 CPU fallback).
 #[inline]
 #[must_use]
@@ -1153,11 +1153,12 @@ pub(crate) const fn expert_quant_cpu_moe_fmt(quant: ExpertQuant) -> Option<MoeWe
     match quant {
         ExpertQuant::W3A16G64 => Some(MoeWeightFormat::W3A16G64),
         ExpertQuant::W4A16G128 => Some(MoeWeightFormat::W4A16G128),
+        ExpertQuant::W4A16G32Asym => Some(MoeWeightFormat::W4A16G32Asym),
         ExpertQuant::Nvfp4G16 => None,
     }
 }
 
-/// Converts a `W3A16G64`/`W4A16G128` [`TensorDType`] into [`MoeWeightFormat`].
+/// Converts a `W3A16G64`/`W4A16G128`/`W4A16G32Asym` [`TensorDType`] into [`MoeWeightFormat`].
 pub(crate) fn tensor_dtype_cpu_moe_fmt(dt: TensorDType) -> Result<MoeWeightFormat, EngineError> {
     ExpertQuant::from_tensor_dtype(dt)
         .ok()
@@ -1171,6 +1172,7 @@ pub(crate) fn split_expert_bank(
 ) -> (Vec<u32>, Vec<u16>, Vec<u8>, Vec<f32>) {
     match bank {
         xedeek_hf::PackedExpertBank::W4a16 { qw, sc, .. }
+        | xedeek_hf::PackedExpertBank::W4a16G32Asym { qw, sc, .. }
         | xedeek_hf::PackedExpertBank::W3a16 { qw, sc, .. } => (qw, sc, Vec::new(), Vec::new()),
         xedeek_hf::PackedExpertBank::Nvfp4 {
             qw,

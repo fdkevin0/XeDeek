@@ -704,6 +704,7 @@ impl Qwen38DenseTarget {
                 lw.mlp_norm.addr,
                 self.ws.d_norm.addr,
                 self.ws.d_mlp_mid.addr,
+                None,
                 self.ws.nvfp4_seq.as_ref(),
                 m_i32,
                 hidden,

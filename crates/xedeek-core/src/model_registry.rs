@@ -80,7 +80,7 @@ impl std::fmt::Display for WeightPrecision {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ModelSpec {
-    /// Target HuggingFace Safetensors model directory path (relative to `models_dir` or absolute).
+    /// Target HuggingFace Safetensors directory or GGUF checkpoint file/directory path (relative to `models_dir` or absolute).
     pub model: PathBuf,
     /// Optional standalone HuggingFace speculative draft model directory (`DFlash2` / `EAGLE-3`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,7 +91,7 @@ pub struct ModelSpec {
     /// Optional PLE N-gram table mode (`"bf16"` default zero-copy mmap, or `"q8"` / `"w4"` in-RAM compression).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ple_quant: Option<String>,
-    /// Optional tokenizer JSON path override (auto-probes `<model>/tokenizer.json` when omitted).
+    /// Optional `tokenizer.json` path override (auto-probes `<model>/tokenizer.json` or embedded GGUF tokenizer metadata when omitted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokenizer: Option<PathBuf>,
     /// Override the chat protocol declared by the checkpoint.

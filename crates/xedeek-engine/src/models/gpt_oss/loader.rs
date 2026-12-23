@@ -1,16 +1,14 @@
-//! Direct HuggingFace Safetensors 2-pass loader for 100%-VRAM-resident `GptOssMoe` (`MXFP4_G32`).
+//! Direct [`CheckpointSource`] (HuggingFace Safetensors & GGUF) 2-pass loader for
+//! 100%-VRAM-resident `GptOssMoe` (`MXFP4_G32`).
 
 use std::path::Path;
 use std::time::Instant;
 
 use bytemuck::cast_slice;
 use xedeek_core::quant::mxfp4::Mxfp4G32Spec;
-use xedeek_core::rope::build_rope_cos_sin_f16;
+use xedeek_core::rope::build_rope_cos_sin_f16_with_freqs;
 use xedeek_core::{ModelFamily, TensorDType};
-use xedeek_hf::{
-    inspect_hf_dir, load_fused_qkv_bias_f16, load_fused_qkv_q8_padded_k, load_linear_q8_padded_k,
-    load_mxfp4_experts_layer, load_tensor_f16_bytes, SafetensorsLoader,
-};
+use xedeek_hf::{inspect_model_path, CheckpointSource};
 use xedeek_l0::{DeviceArena, KernelCatalog, KernelUnit, L0Context, L0Runtime, PinnedHostBuffer};
 
 use crate::arena_upload::{alloc_arena_slices, alloc_arena_vec, run_two_pass};
@@ -36,8 +34,8 @@ impl GptOssTarget {
             .unwrap_or("gpt-oss-20b")
             .to_string();
 
-        let manifest = inspect_hf_dir(hf_dir)?;
-        let loader = SafetensorsLoader::open(hf_dir)?;
+        let manifest = inspect_model_path(hf_dir)?;
+        let source = CheckpointSource::open(hf_dir)?;
         let mut cfg = manifest.config;
         cfg.validate()?;
         if cfg.family != ModelFamily::GptOssMoe || cfg.head_dim as usize != GPT_OSS_HEAD_DIM {
@@ -81,18 +79,25 @@ impl GptOssTarget {
         let model_prefix = layer_prefix.strip_suffix("layers.").unwrap_or("model.");
 
         // 1. Embeddings remain in Host RAM (0 B VRAM).
-        let embed_key = format!("{model_prefix}embed_tokens.weight");
-        let (_, embed_tokens_f16) = load_tensor_f16_bytes(&loader, &embed_key)?;
+        let (_, embed_tokens_f16) = source.load_embed_tokens_f16()?;
 
         // 2. LM head (`Q8_0` with K padded to 128-multiple) uploaded via `LmHeadDevice`.
-        let lm_packed = if loader.has("lm_head.weight") {
-            load_linear_q8_padded_k(&loader, "lm_head", pad_k)?
-        } else {
-            load_linear_q8_padded_k(&loader, &format!("{model_prefix}embed_tokens"), pad_k)?
-        };
+        let lm_packed = source.load_lm_head(
+            cfg.tie_word_embeddings,
+            TensorDType::Q8_0,
+            (1, 1),
+            Some(pad_k),
+        )?;
+        let active_vocab = (cfg.active_lm_head_vocab as usize).min(lm_packed.rows());
         let lm_head = {
             let list = runtime.compute()?;
-            LmHeadDevice::load_from_packed(&ctx, list, &lm_packed, 1)?
+            LmHeadDevice::load_from_packed_with_active_vocab(
+                &ctx,
+                list,
+                &lm_packed,
+                active_vocab,
+                1,
+            )?
         };
         drop(lm_packed);
 
@@ -130,7 +135,7 @@ impl GptOssTarget {
 
         let tp = {
             let list = runtime.compute()?;
-            run_two_pass(&ctx, list, DeviceArena::new(), Some(&loader), (1, 1), |p| {
+            run_two_pass(&ctx, list, DeviceArena::new(), Some(&source), (1, 1), |p| {
                 let final_norm = p.norm(&format!("{model_prefix}norm.weight"), false, hidden)?;
                 let mut layers = Vec::with_capacity(n_layers);
                 for l in 0..n_layers {
@@ -148,37 +153,35 @@ impl GptOssTarget {
                         format!("{lp}.self_attn.v_proj"),
                     );
                     let qkv = p.custom_packed(WeightQuant::Q8G128, qkv_dim, pad_k, || {
-                        Ok(load_fused_qkv_q8_padded_k(&loader, &qp, &kp, &vp, pad_k)?)
+                        Ok(source.load_fused_qkv_q8_padded_k(&qp, &kp, &vp, pad_k)?)
                     })?;
-                    let has_qkv_b = loader.has(&format!("{lp}.self_attn.q_proj.bias"));
+                    let has_qkv_b = source.has(&format!("{qp}.bias"))
+                        || source.has(&format!("{kp}.bias"))
+                        || source.has(&format!("{vp}.bias"));
                     let qkv_bias =
                         p.custom_bytes(if has_qkv_b { qkv_dim * 2 } else { 0 }, || {
-                            Ok(
-                                load_fused_qkv_bias_f16(&loader, &qp, &kp, &vp)?
-                                    .unwrap_or_default(),
-                            )
+                            Ok(source
+                                .load_fused_qkv_bias_f16(&qp, &kp, &vp)?
+                                .unwrap_or_default())
                         })?;
-                    let o_proj = p.linear_fixed(
-                        &format!("{lp}.self_attn.o_proj"),
-                        WeightQuant::Q8G128,
-                        TensorDType::Q8_0,
-                        hidden,
-                        q_dim,
-                    )?;
+                    let o_key = format!("{lp}.self_attn.o_proj");
+                    let o_proj = p.custom_packed(WeightQuant::Q8G128, hidden, q_dim, || {
+                        Ok(source.load_linear_q8_padded_k(&o_key, q_dim)?)
+                    })?;
                     let o_bias = p.f16_if(
-                        loader.has(&format!("{lp}.self_attn.o_proj.bias")),
+                        source.has(&format!("{lp}.self_attn.o_proj.bias")),
                         &format!("{lp}.self_attn.o_proj.bias"),
                         hidden,
                     )?;
                     let sinks = p.f32_if(
-                        loader.has(&format!("{lp}.self_attn.sinks")),
+                        source.has(&format!("{lp}.self_attn.sinks")),
                         &format!("{lp}.self_attn.sinks"),
                         n_heads,
                     )?;
                     let router_w =
                         p.f16(&format!("{lp}.mlp.router.weight"), num_experts * hidden)?;
                     let router_bias = p.f16_if(
-                        loader.has(&format!("{lp}.mlp.router.bias")),
+                        source.has(&format!("{lp}.mlp.router.bias")),
                         &format!("{lp}.mlp.router.bias"),
                         num_experts,
                     )?;
@@ -186,7 +189,7 @@ impl GptOssTarget {
                     let a_gu_qw = p.step_alloc(gu_qw_bytes)?;
                     let a_gu_sc = p.step_alloc(gu_sc_bytes)?;
                     let a_gu_b = p.step_alloc(
-                        if loader.has(&format!("{lp}.mlp.experts.gate_up_proj_bias")) {
+                        if source.has(&format!("{lp}.mlp.experts.gate_up_proj_bias")) {
                             gu_bias_bytes
                         } else {
                             0
@@ -195,7 +198,7 @@ impl GptOssTarget {
                     let a_dn_qw = p.step_alloc(dn_qw_bytes)?;
                     let a_dn_sc = p.step_alloc(dn_sc_bytes)?;
                     let a_dn_b =
-                        p.step_alloc(if loader.has(&format!("{lp}.mlp.experts.down_proj_bias")) {
+                        p.step_alloc(if source.has(&format!("{lp}.mlp.experts.down_proj_bias")) {
                             dn_bias_bytes
                         } else {
                             0
@@ -208,8 +211,7 @@ impl GptOssTarget {
                         experts_dn_sc,
                         experts_dn_bias,
                     ) = if p.is_upload() {
-                        let ex = load_mxfp4_experts_layer(
-                            &loader,
+                        let ex = source.load_mxfp4_experts_layer(
                             layer_prefix,
                             l,
                             num_experts,
@@ -273,9 +275,15 @@ impl GptOssTarget {
         };
         let (weight_arena, (final_norm, layers)) = (tp.arena, tp.value);
 
-        // 5. YaRN RoPE FP16 tables + identity page/slot tables + zero-tailed m=1 pad buffer.
-        let (rope_cos, rope_sin) =
-            build_rope_cos_sin_f16(max_ctx, GPT_OSS_HEAD_DIM, cfg.rope_theta, cfg.rope_yarn);
+        // 5. YaRN / Llama-3 / pre-baked rope_freqs RoPE FP16 tables + identity page/slot tables + zero-tailed m=1 pad buffer.
+        let (rope_cos, rope_sin) = build_rope_cos_sin_f16_with_freqs(
+            max_ctx,
+            GPT_OSS_HEAD_DIM,
+            cfg.rope_theta,
+            cfg.rope_yarn,
+            cfg.rope_llama3,
+            cfg.rope_freqs.as_deref(),
+        )?;
         let page_table: Vec<i32> = (0..full_pages as i32).collect();
         let slot_table_identity: Vec<i16> = (0..num_experts as i16).collect();
         let zero_pad_m1 = vec![0u8; pad_k * 2];
