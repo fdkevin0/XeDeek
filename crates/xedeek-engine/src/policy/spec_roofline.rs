@@ -1,0 +1,297 @@
+//! First-principles bandwidth & latency roofline cost gate for speculative decoding.
+//!
+//! Predicts expected decode speedup `S = expected_tokens * T_target(1) / (T_draft + T_verify)`
+//! from target active bytes per token, MoE sparsity / cold-expert amplification, draft VRAM
+//! eviction overhead, and drafter strategy. Used to gate negative-ROI (`< 1.0x`) speculative
+//! paths in automatic mode while still allowing explicit `--spec` overrides.
+
+use xedeek_core::{ModelConfig, ModelFamily};
+
+/// Default sustained VRAM bandwidth assumed for Intel Arc A770 (`GB/s`).
+pub const DEFAULT_VRAM_BANDWIDTH_GB_S: f64 = 380.0;
+
+/// Speculative drafter architecture evaluated by [`evaluate_spec_roofline`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecStrategy {
+    /// Target-embedded 1..3-layer MTP head reusing target hot-expert state.
+    EmbeddedMtp,
+    /// External 5-layer DFlash2 block-diffusion drafter with auxiliary hidden capture.
+    DFlash2,
+    /// External 1-layer EAGLE-3 autoregressive draft head.
+    Eagle3,
+    /// Built-in 3-layer DSpark MTP + Markov rerank drafter for looped-depth MoE.
+    DSpark,
+}
+
+impl SpecStrategy {
+    /// Short lowercase label for logs and telemetry.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EmbeddedMtp => "embedded_mtp",
+            Self::DFlash2 => "dflash2",
+            Self::Eagle3 => "eagle3",
+            Self::DSpark => "dspark",
+        }
+    }
+}
+
+/// Physical and architectural parameters for speculative roofline cost estimation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpecRooflineInput {
+    /// Target model family.
+    pub family: ModelFamily,
+    /// Speculative drafter strategy under evaluation.
+    pub strategy: SpecStrategy,
+    /// Estimated active target weight bytes touched per single-token decode step.
+    pub active_weight_bytes: u64,
+    /// Total checkpoint weight bytes across all layers (including cold MoE experts).
+    pub total_weight_bytes: u64,
+    /// Number of target decoder layers (`L`).
+    pub num_layers: usize,
+    /// Configured speculative burst length (`k`, clamped to `1..=7`).
+    pub draft_k: usize,
+    /// Additional VRAM reserved by an external draft model (reduces MoE hot-expert capacity).
+    pub draft_vram_reserve_bytes: u64,
+    /// Effective VRAM budget available to the target runner.
+    pub vram_cap_bytes: u64,
+    /// Effective sustained device memory bandwidth (`GB/s`).
+    pub vram_bandwidth_gb_s: f64,
+}
+
+impl SpecRooflineInput {
+    /// Derives roofline cost inputs directly from a parsed [`ModelConfig`].
+    #[must_use]
+    pub fn from_model_config(
+        cfg: &ModelConfig,
+        strategy: SpecStrategy,
+        draft_k: usize,
+        draft_vram_reserve_bytes: u64,
+        vram_cap_bytes: u64,
+    ) -> Self {
+        let (active_weight_bytes, total_weight_bytes) = estimate_active_and_total_bytes(cfg);
+        Self {
+            family: cfg.family,
+            strategy,
+            active_weight_bytes,
+            total_weight_bytes,
+            num_layers: cfg.num_hidden_layers.max(1) as usize,
+            draft_k: draft_k.clamp(1, 7),
+            draft_vram_reserve_bytes,
+            vram_cap_bytes,
+            vram_bandwidth_gb_s: DEFAULT_VRAM_BANDWIDTH_GB_S,
+        }
+    }
+}
+
+/// Outcome of [`evaluate_spec_roofline`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SpecRooflineVerdict {
+    /// Speculative decoding is predicted to achieve `>= 1.0x` decode speedup.
+    Allow {
+        /// Predicted steady-state decode speedup vs pure autoregressive decode (`>= 1.0`).
+        predicted_speedup: f64,
+        /// Estimated pure single-token target latency (`ms`).
+        target_step_ms: f64,
+        /// Estimated speculative round latency (`T_draft + T_verify`, `ms`).
+        spec_round_ms: f64,
+        /// Expected committed tokens per speculative round.
+        expected_tokens: f64,
+    },
+    /// Speculative decoding is predicted to regress decode speed (`< 1.0x`) and should be gated
+    /// unless explicitly forced by the user.
+    Skip {
+        /// Predicted steady-state decode speedup vs pure autoregressive decode (`< 1.0`).
+        predicted_speedup: f64,
+        /// Estimated pure single-token target latency (`ms`).
+        target_step_ms: f64,
+        /// Estimated speculative round latency (`T_draft + T_verify`, `ms`).
+        spec_round_ms: f64,
+        /// Expected committed tokens per speculative round.
+        expected_tokens: f64,
+        /// Concise physics-based explanation for skipping automatic speculation.
+        reason: &'static str,
+    },
+}
+
+impl SpecRooflineVerdict {
+    /// Returns `true` when the roofline check predicts net speedup (`>= 1.0x`).
+    #[must_use]
+    pub const fn is_allow(self) -> bool {
+        matches!(self, Self::Allow { .. })
+    }
+
+    /// Returns the predicted decode speedup ratio (`> 0.0`).
+    #[must_use]
+    pub const fn predicted_speedup(self) -> f64 {
+        match self {
+            Self::Allow {
+                predicted_speedup, ..
+            }
+            | Self::Skip {
+                predicted_speedup, ..
+            } => predicted_speedup,
+        }
+    }
+}
+
+/// Estimates active per-token bytes and total checkpoint bytes from `cfg` using quantized
+/// W4A16/FP4 (~0.56 B/param) effective density.
+#[must_use]
+pub fn estimate_active_and_total_bytes(cfg: &ModelConfig) -> (u64, u64) {
+    let h = u64::from(cfg.hidden_size.max(1));
+    let l = u64::from(cfg.num_hidden_layers.max(1));
+    let q_dim = u64::from(cfg.num_attention_heads.max(1)) * u64::from(cfg.head_dim.max(1));
+    let kv_dim = u64::from(cfg.num_key_value_heads.max(1)) * u64::from(cfg.head_dim.max(1));
+    let attn_params_per_layer = h.saturating_mul(q_dim + 2 * kv_dim + q_dim);
+
+    let (mlp_active_per_layer, mlp_total_per_layer) = if cfg.family.is_moe() {
+        let inter = u64::from(cfg.moe_intermediate_size.max(cfg.intermediate_size).max(1));
+        let expert_params = 3u64.saturating_mul(h).saturating_mul(inter);
+        let active_experts =
+            u64::from(cfg.num_experts_per_tok.max(1)) + u64::from(cfg.num_shared_experts);
+        let total_experts = u64::from(cfg.num_experts.max(cfg.num_experts_per_tok).max(1))
+            + u64::from(cfg.num_shared_experts);
+        (
+            expert_params.saturating_mul(active_experts),
+            expert_params.saturating_mul(total_experts),
+        )
+    } else {
+        let inter = u64::from(cfg.intermediate_size.max(1));
+        let dense_params = 3u64.saturating_mul(h).saturating_mul(inter);
+        (dense_params, dense_params)
+    };
+
+    let lm_head_params = u64::from(cfg.vocab_size.max(1)).saturating_mul(h);
+    // ~0.5625 bytes/param covers packed 4-bit weights + FP16 group scales.
+    let to_bytes = |params: u64| params.saturating_mul(9) / 16;
+
+    let active_params = l
+        .saturating_mul(attn_params_per_layer.saturating_add(mlp_active_per_layer))
+        .saturating_add(lm_head_params);
+    let total_params = l
+        .saturating_mul(attn_params_per_layer.saturating_add(mlp_total_per_layer))
+        .saturating_add(lm_head_params.saturating_mul(2));
+
+    (to_bytes(active_params), to_bytes(total_params))
+}
+
+/// Evaluates whether speculative decoding is predicted to achieve net speedup (`>= 1.0x`).
+#[must_use]
+pub fn evaluate_spec_roofline(input: &SpecRooflineInput) -> SpecRooflineVerdict {
+    let bw = input.vram_bandwidth_gb_s.max(1.0);
+    let active_gb = (input.active_weight_bytes as f64) / 1e9;
+    let total_gb = (input.total_weight_bytes.max(input.active_weight_bytes) as f64) / 1e9;
+    let vram_gb = (input.vram_cap_bytes as f64) / 1e9;
+    let draft_vram_gb = (input.draft_vram_reserve_bytes as f64) / 1e9;
+    let k = input.draft_k.clamp(1, 7) as f64;
+    let is_moe = input.family.is_moe();
+    let is_looped = matches!(input.family, ModelFamily::InklingLoopedMoe);
+
+    // Cold expert fraction spilled to host RAM/CPU when total MoE weights exceed VRAM cap.
+    let effective_vram_gb = (vram_gb - draft_vram_gb).max(1.0);
+    let cold_fraction = if is_moe && vram_gb > 0.0 && total_gb > effective_vram_gb {
+        ((total_gb - effective_vram_gb) / total_gb).clamp(0.0, 0.90)
+    } else {
+        0.0
+    };
+
+    // Pure single-token decode latency: VRAM weight sweep + CPU cold-expert sweep + launch floor.
+    let vram_ms = (active_gb * (1.0 - cold_fraction)) / bw * 1000.0;
+    // Host DDR5 CPU MoE throughput is ~10x slower than Arc A770 GDDR6 per active byte.
+    let cpu_cold_ms = (active_gb * cold_fraction) / (bw * 0.10) * 1000.0;
+    let launch_floor_ms = 0.04 * (input.num_layers as f64);
+    let target_step_ms = (vram_ms + cpu_cold_ms + launch_floor_ms).max(0.5);
+
+    let (expected_tokens, spec_round_ms, skip_reason) = match input.strategy {
+        SpecStrategy::EmbeddedMtp => {
+            // Embedded MTP shares hot-expert VRAM (zero eviction) and drafts 1..3 lightweight layers.
+            let expected = 1.0 + 0.42 * k.min(3.0);
+            let draft_ms = 0.10 * target_step_ms + 0.6;
+            let verify_mult = if is_moe {
+                1.0 + 0.14 * k.min(3.0)
+            } else {
+                1.08
+            };
+            let verify_ms = target_step_ms * verify_mult;
+            (
+                expected,
+                draft_ms + verify_ms,
+                "embedded MTP overhead exceeds single-token decode latency",
+            )
+        }
+        SpecStrategy::DFlash2 => {
+            // External 5-layer DFlash2 incurs ~11.5 ms fixed draft + aux capture + verify head cost.
+            let draft_ms = 11.5 + 0.35 * k;
+            if is_moe {
+                // Sparse MoE verify activates distinct expert sets per verify row AND loses hot-bank
+                // VRAM to the external draft model, amplifying cold-CPU sweeps across the burst.
+                let eviction_penalty = if vram_gb > 0.0 {
+                    1.0 + (draft_vram_gb / vram_gb).clamp(0.0, 0.5)
+                } else {
+                    1.15
+                };
+                let expected = 1.90;
+                let verify_mult = (1.0 + 0.45 * k.min(4.0)) * eviction_penalty;
+                (
+                    expected,
+                    draft_ms + target_step_ms * verify_mult,
+                    "external DFlash2 on sparse MoE amplifies unique expert sweeps and evicts hot VRAM",
+                )
+            } else {
+                // Dense target amortizes weight loads across the verify burst via XMX DPAS.
+                let expected = 2.35;
+                let verify_ms = target_step_ms * 1.18 + 6.0;
+                (
+                    expected,
+                    draft_ms + verify_ms,
+                    "external DFlash2 fixed draft/verify overhead exceeds dense target step savings",
+                )
+            }
+        }
+        SpecStrategy::Eagle3 => {
+            // Lightweight 1-layer EAGLE-3 draft head on dense targets.
+            let expected = 1.0 + 0.35 * k.min(4.0);
+            let draft_ms = 1.1 * k.min(4.0) + 0.8;
+            let verify_ms = target_step_ms * 1.12;
+            (
+                expected,
+                draft_ms + verify_ms,
+                "EAGLE-3 draft overhead exceeds single-token target latency",
+            )
+        }
+        SpecStrategy::DSpark => {
+            // 3-layer DSpark + Markov top-256 rerank on looped-depth MoE scales verify linearly.
+            let expected = 1.75;
+            let draft_ms = 15.0 + 0.5 * k.min(3.0);
+            let verify_mult = if is_looped {
+                1.0 + 0.45 * k.min(3.0)
+            } else {
+                1.35
+            };
+            (
+                expected,
+                draft_ms + target_step_ms * verify_mult,
+                "DSpark draft + looped verify overhead regresses decode speed (< 1.0x)",
+            )
+        }
+    };
+
+    let predicted_speedup = (expected_tokens * target_step_ms) / spec_round_ms.max(1e-6);
+    if predicted_speedup >= 1.0 {
+        SpecRooflineVerdict::Allow {
+            predicted_speedup,
+            target_step_ms,
+            spec_round_ms,
+            expected_tokens,
+        }
+    } else {
+        SpecRooflineVerdict::Skip {
+            predicted_speedup,
+            target_step_ms,
+            spec_round_ms,
+            expected_tokens,
+            reason: skip_reason,
+        }
+    }
+}

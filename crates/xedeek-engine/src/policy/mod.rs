@@ -36,6 +36,7 @@ pub(crate) mod eplb;
 pub(crate) mod hot_order;
 pub mod makespan;
 pub mod residency;
+pub mod spec_roofline;
 
 pub use adaptive_k::{AdaptiveKConfig, AdaptiveKController, AdaptiveKMode, MedianRing};
 pub use dflash2::{
@@ -52,6 +53,10 @@ pub use makespan::{
 pub use residency::{
     compute_greedy_waterfill_caps, compute_nonuniform_layer_caps, ExpertResidencyConfig,
     ExpertResidencyTracker, LayerResidencyStats, SwapDecision,
+};
+pub use spec_roofline::{
+    estimate_active_and_total_bytes, evaluate_spec_roofline, SpecRooflineInput,
+    SpecRooflineVerdict, SpecStrategy, DEFAULT_VRAM_BANDWIDTH_GB_S,
 };
 
 /// Errors returned by policy validation, DFlash2 selection, makespan planning,

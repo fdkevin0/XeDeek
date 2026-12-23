@@ -12,8 +12,8 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{
-    CalibrationStore, DaemonConfig, DispatchPolicy, HardwareProfileStore, ModelFamily, ModelSpec,
-    VramCalibrationLookupStatus, XdgPaths,
+    CalibrationStore, DaemonConfig, DispatchPolicy, HardwareProfileStore, ModelConfig, ModelFamily,
+    ModelSpec, VramCalibrationLookupStatus, XdgPaths,
 };
 use xedeek_engine::composable::EngineRoute;
 use xedeek_engine::gpt_oss::{GptOssLoadOptions, GptOssRunner};
@@ -21,6 +21,9 @@ use xedeek_engine::hybrid_moe::{HybridMoeOptions, HybridMoeRunner};
 use xedeek_engine::inkling::{InklingLoadOptions, InklingRunner};
 use xedeek_engine::mla_moe::{MlaLoadOptions, MlaMoeRunner};
 use xedeek_engine::nemochonk::{NemoChonkLoadOptions, NemoChonkRunner};
+use xedeek_engine::policy::{
+    evaluate_spec_roofline, SpecRooflineInput, SpecRooflineVerdict, SpecStrategy,
+};
 use xedeek_engine::qwen38_dense::{Qwen38DenseOptions, Qwen38DenseRunner};
 use xedeek_engine::qwen3_dense::{Qwen3DenseOptions, Qwen3DenseRunner};
 use xedeek_engine::spec_decode::{parse_adaptive_k_mode, SpecDecodeConfig};
@@ -229,6 +232,73 @@ fn resolve_effective_draft_path(spec: &ModelSpec) -> Option<&Path> {
     normalize_optional_path(spec.draft_model.as_deref()).or(Some(spec.model.as_path()))
 }
 
+fn infer_spec_strategy(family: ModelFamily, model_path: &Path, draft_path: &Path) -> SpecStrategy {
+    if matches!(family, ModelFamily::InklingLoopedMoe) {
+        return SpecStrategy::DSpark;
+    }
+    if draft_path == model_path {
+        return SpecStrategy::EmbeddedMtp;
+    }
+    match detect_draft_family(draft_path) {
+        Ok(HfDraftFamily::Eagle3) => SpecStrategy::Eagle3,
+        Ok(HfDraftFamily::DsparkMtp) => SpecStrategy::DSpark,
+        Ok(HfDraftFamily::Qwen4Mtp | HfDraftFamily::NemoChonkMtp) => SpecStrategy::EmbeddedMtp,
+        Ok(HfDraftFamily::DFlash2) | Err(_) => SpecStrategy::DFlash2,
+    }
+}
+
+fn gate_draft_by_roofline<'a>(
+    model_id: &str,
+    cfg: &ModelConfig,
+    spec: &ModelSpec,
+    effective_draft: Option<&'a Path>,
+    draft_reserve_bytes: u64,
+    vram_cap_bytes: u64,
+) -> Option<&'a Path> {
+    let draft_path = effective_draft?;
+    let strategy = infer_spec_strategy(cfg.family, &spec.model, draft_path);
+    let draft_k = spec.draft_k.unwrap_or(match strategy {
+        SpecStrategy::EmbeddedMtp => 2,
+        SpecStrategy::DSpark | SpecStrategy::Eagle3 => 3,
+        SpecStrategy::DFlash2 => 4,
+    });
+    let verdict = evaluate_spec_roofline(&SpecRooflineInput::from_model_config(
+        cfg,
+        strategy,
+        draft_k,
+        draft_reserve_bytes,
+        vram_cap_bytes,
+    ));
+    match verdict {
+        SpecRooflineVerdict::Allow { .. } => Some(draft_path),
+        SpecRooflineVerdict::Skip {
+            predicted_speedup,
+            reason,
+            ..
+        } => {
+            if spec.spec_enabled == Some(true) {
+                tracing::warn!(
+                    model = %model_id,
+                    strategy = strategy.as_str(),
+                    predicted_speedup = format_args!("{predicted_speedup:.2}x"),
+                    reason,
+                    "speculative decoding explicitly forced despite negative roofline prediction"
+                );
+                Some(draft_path)
+            } else {
+                tracing::info!(
+                    model = %model_id,
+                    strategy = strategy.as_str(),
+                    predicted_speedup = format_args!("{predicted_speedup:.2}x"),
+                    reason,
+                    "gating negative-speedup speculative path in auto mode (pass --spec to force)"
+                );
+                None
+            }
+        }
+    }
+}
+
 /// Applies a per-load speculative decoding override to `spec`.
 pub fn apply_spec_override(
     model_id: &str,
@@ -417,14 +487,9 @@ impl DefaultEngineBuilder {
             )
         })?;
 
-        let spec_cfg = spec_decode_config(spec, effective_draft.is_some());
         let family = manifest.family;
-        let max_batch_size = spec
-            .max_batch_size
-            .unwrap_or(daemon_cfg.max_batch_size)
-            .clamp(1, family.capabilities().max_batch_size);
-        let cpu_threads = effective_moe_cpu_threads(daemon_cfg.moe_cpu_threads, dispatch_policy);
-        let draft_reserve = if effective_draft.is_none() {
+        let vram_cap_bytes = resolve_vram_cap_bytes(spec, xdg);
+        let raw_draft_reserve = if effective_draft.is_none() {
             0
         } else {
             estimate_draft_vram_reserve_bytes(
@@ -432,6 +497,25 @@ impl DefaultEngineBuilder {
                 normalize_optional_path(spec.draft_model.as_deref()),
             )
         };
+        let effective_draft = gate_draft_by_roofline(
+            model_id,
+            &manifest.config,
+            spec,
+            effective_draft,
+            raw_draft_reserve,
+            vram_cap_bytes.unwrap_or(15 * 1024 * 1024 * 1024),
+        );
+        let draft_reserve = if effective_draft.is_some() {
+            raw_draft_reserve
+        } else {
+            0
+        };
+        let spec_cfg = spec_decode_config(spec, effective_draft.is_some());
+        let max_batch_size = spec
+            .max_batch_size
+            .unwrap_or(daemon_cfg.max_batch_size)
+            .clamp(1, family.capabilities().max_batch_size);
+        let cpu_threads = effective_moe_cpu_threads(daemon_cfg.moe_cpu_threads, dispatch_policy);
 
         warn_ignored_spec_options(model_id, family, spec);
         xedeek_hf::precision::validate_precision(family, weight_precision)?;
@@ -1023,5 +1107,55 @@ mod tests {
         let loaded_override =
             load_tokenizer_for_spec(&override_spec, false).expect("explicit override tokenizer");
         assert_eq!(loaded_override.vocab_size(), 4);
+    }
+
+    #[test]
+    fn roofline_gate_skips_negative_auto_spec_and_honors_explicit_force() {
+        let model_dir = Path::new("/tmp/model");
+        let draft_dir = Path::new("/tmp/dflash2-draft");
+        let qwen3_8b = ModelConfig {
+            family: ModelFamily::Qwen3Dense,
+            num_hidden_layers: 36,
+            hidden_size: 4096,
+            intermediate_size: 12_288,
+            num_attention_heads: 32,
+            num_key_value_heads: 8,
+            head_dim: 128,
+            vocab_size: 151_936,
+            ..ModelConfig::default()
+        };
+        let mut auto_spec = ModelSpec::new(model_dir);
+        auto_spec.draft_model = Some(draft_dir.to_path_buf());
+        let auto_out = gate_draft_by_roofline(
+            "qwen3-8b",
+            &qwen3_8b,
+            &auto_spec,
+            Some(draft_dir),
+            2 * 1024 * 1024 * 1024,
+            15 * 1024 * 1024 * 1024,
+        );
+        assert!(auto_out.is_none());
+
+        let mut forced_spec = auto_spec;
+        forced_spec.spec_enabled = Some(true);
+        let forced_out = gate_draft_by_roofline(
+            "qwen3-8b",
+            &qwen3_8b,
+            &forced_spec,
+            Some(draft_dir),
+            2 * 1024 * 1024 * 1024,
+            15 * 1024 * 1024 * 1024,
+        );
+        assert_eq!(forced_out, Some(draft_dir));
+
+        let embedded_out = gate_draft_by_roofline(
+            "flash-next",
+            &ModelConfig::qwen38_flash_next(),
+            &ModelSpec::new(model_dir),
+            Some(model_dir),
+            0,
+            15 * 1024 * 1024 * 1024,
+        );
+        assert_eq!(embedded_out, Some(model_dir));
     }
 }
