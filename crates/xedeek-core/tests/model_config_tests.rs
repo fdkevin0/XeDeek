@@ -2,7 +2,7 @@
 
 use xedeek_core::{
     AttnGateType, DFlash2Config, ExpertQuant, ModelConfig, ModelFamily, ModelFamilyCapabilities,
-    RopeYarnParams, TensorDType, WeightQuant, XdgPaths,
+    RopeLlama3Params, RopeYarnParams, TensorDType, WeightQuant, XdgPaths,
 };
 
 fn assert_invalid(mut cfg: ModelConfig, mutate: impl FnOnce(&mut ModelConfig)) {
@@ -137,6 +137,8 @@ fn flash_next_qwen4_looped_swa_and_role_ids() {
     assert_eq!(TensorDType::W3A16G64 as u32, 5);
     assert_eq!(TensorDType::Nvfp4G16 as u32, 6);
     assert_eq!(TensorDType::Mxfp4G32 as u32, 8);
+    assert_eq!(TensorDType::W4A16G32Asym as u32, 9);
+    assert_eq!(TensorDType::try_from(9).unwrap(), TensorDType::W4A16G32Asym);
     assert!(TensorDType::try_from(99).is_err() && AttnGateType::try_from(99).is_err());
 }
 
@@ -162,6 +164,15 @@ fn model_family_strings_capabilities_quant_and_xdg_serde() {
         WeightQuant::try_from(TensorDType::W4A16G128).unwrap(),
         WeightQuant::W4A16G128
     );
+    assert_eq!(
+        WeightQuant::try_from(TensorDType::W4A16G32Asym).unwrap(),
+        WeightQuant::W4A16G32Asym
+    );
+    assert_eq!(WeightQuant::W4A16G32Asym.label(), "w4a16_g32_asym");
+    assert_eq!(
+        WeightQuant::W4A16G32Asym.total_weight_bytes(16, 64),
+        16 * 64 * 5 / 8
+    );
     assert_eq!(TensorDType::from(WeightQuant::Q8G128), TensorDType::Q8_0);
     assert!(WeightQuant::from_tensor_dtype(TensorDType::W3A16G64).is_err());
     assert_eq!(
@@ -169,10 +180,26 @@ fn model_family_strings_capabilities_quant_and_xdg_serde() {
         ExpertQuant::W3A16G64
     );
     assert_eq!(
+        ExpertQuant::try_from(TensorDType::W4A16G32Asym).unwrap(),
+        ExpertQuant::W4A16G32Asym
+    );
+    assert_eq!(
+        ExpertQuant::W4A16G32Asym.total_weight_bytes(16, 64),
+        16 * 64 * 5 / 8
+    );
+    assert_eq!(
         TensorDType::from(ExpertQuant::Nvfp4G16),
         TensorDType::Nvfp4G16
     );
     assert!(ExpertQuant::from_tensor_dtype(TensorDType::Q8_0).is_err());
+
+    let cfg_def = ModelConfig::default();
+    assert!(!cfg_def.has_qkv_bias && cfg_def.rope_llama3.is_none());
+    let l3 = RopeLlama3Params {
+        factor: 8.0,
+        ..RopeLlama3Params::default()
+    };
+    assert!(l3.is_active());
 
     let paths = XdgPaths::resolve_with(|_| None, Some(1000));
     let decoded: XdgPaths = serde_json::from_str(&serde_json::to_string(&paths).unwrap()).unwrap();

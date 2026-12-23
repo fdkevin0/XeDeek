@@ -59,6 +59,8 @@ pub mod nvfp4_ops;
 mod ops_common;
 mod pack;
 pub mod unit;
+#[path = "ops/w4a16_g32_asym.rs"]
+pub mod w4a16_g32_asym_ops;
 #[path = "ops/w4a16.rs"]
 pub mod w4a16_ops;
 
@@ -115,7 +117,9 @@ pub use module::{GroupCount, GroupSize, Kernel, LaunchArgs, Module};
 pub use moe_ops::{
     MoeBuildPrefillHotMetaArgs, MoeDownAccumHcInjectArgs, MoeDownMbHcInjectArgs, MoeDownReduceArgs,
     MoeDownReduceHcInjectArgs, MoeDownReduceHcInjectSharedDnArgs, MoeGroupBufs, MoeKernels,
-    MoeW3a16GateUpArgs, MoeW4a16DownAccumArgs,
+    MoeW3a16GateUpArgs, MoeW4a16DownAccumArgs, MoeW4a16G32AsymDownAccumArgs,
+    MoeW4a16G32AsymDownGroupedStage1Args, MoeW4a16G32AsymGateUpArgs,
+    MoeW4a16G32AsymGateUpGroupedArgs,
 };
 pub use mxfp4_ops::{
     GptOssRouterArgs, MoeMxfp4DownAccumArgs, MoeMxfp4DownGroupedStage1Args, MoeMxfp4GateUpArgs,
@@ -135,6 +139,7 @@ pub use unit::{
     pack_filename_for_arch, resolve_kernels_path, resolve_kernels_path_for_arch, KernelUnit,
     BMG_G21_PACK_FILENAME, DEFAULT_PACK_FILENAME,
 };
+pub use w4a16_g32_asym_ops::W4a16G32AsymKernels;
 pub use w4a16_ops::{
     F16Epilogue, F16LinearArgs, PlanarSplit3, Q8GateUpSiluArgs, Q8LinearArgs, W4a16HcInjectArgs,
     W4a16Kernels, W4a16LinearSplitArgs,

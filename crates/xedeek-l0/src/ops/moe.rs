@@ -4,7 +4,9 @@ use crate::catalog::ComputeSink;
 use crate::error::{L0Error, L0Result};
 use crate::event::Event;
 use crate::hot_kernels::HotKernel;
-use crate::ops_common::{ceil_div, check_moe_dims, wg_tiles_slm, SplitKPolicy};
+use crate::ops_common::{
+    ceil_div, check_moe_dims, check_moe_grouped_dims, wg_tiles_slm, SplitKPolicy,
+};
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
 define_args! {
@@ -147,6 +149,64 @@ define_args! {
         "Total experts (`1..=512`)." num_experts: i32,
         "Active experts per token (`1..=16`)." top_k: i32,
         "Upper bound on active groups (`> 0`)." max_groups_bound: i32,
+    }
+
+    /// Typed arguments for [`MoeKernels::moe_w4a16_g32_asym_gate_up_swiglu`].
+    pub struct MoeW4a16G32AsymGateUpArgs {
+        "Input activations `[hidden]` FP16." x: u64,
+        "Packed expert gate+up `W4A16_G32_ASYM` weights." experts_qw: u64,
+        "Expert FP16 `(scale, min)` pairs." experts_sm: u64,
+        "Active expert slot IDs `[num_active]`." active_expert_ids: u64,
+        "Output intermediate activations `[num_active, inter]` FP16." out_mid: u64,
+        "Active expert count (`> 0`)." num_active: i32,
+        "Intermediate width (`> 0`, `% 16 == 0`)." inter: i32,
+        "Hidden width (`> 0`, `% 32 == 0`)." hidden: i32,
+        "Optional gate softcap (`0.0` = disabled)." gate_cap: f32,
+        "Optional up softcap (`0.0` = disabled)." up_cap: f32,
+        "Split-K override (`<= 0` = auto)." split_k: i32,
+    }
+
+    /// Typed arguments for [`MoeKernels::moe_w4a16_g32_asym_down_accum`].
+    pub struct MoeW4a16G32AsymDownAccumArgs {
+        "Input intermediate activations `[num_active, inter]` FP16." x_mid: u64,
+        "Packed expert down `W4A16_G32_ASYM` weights." experts_qw: u64,
+        "Expert FP16 `(scale, min)` pairs." experts_sm: u64,
+        "Active expert slot IDs `[num_active]`." active_expert_ids: u64,
+        "Active expert routing weights `[num_active]` FP32." active_expert_weights: u64,
+        "Output hidden states `[hidden]` FP16." y: u64,
+        "Active expert count (`> 0`)." num_active: i32,
+        "Hidden width (`> 0`, `% 16 == 0`)." hidden: i32,
+        "Intermediate width (`> 0`, `% 32 == 0`)." inter: i32,
+        "Optional residual add `[hidden]` FP16." residual_add: Option<u64>,
+        "Split-K override (`<= 0` = auto)." split_k: i32,
+    }
+
+    /// Typed arguments for [`MoeKernels::moe_w4a16_g32_asym_gate_up_swiglu_grouped`].
+    pub struct MoeW4a16G32AsymGateUpGroupedArgs {
+        "Input activations `[m, hidden]` FP16." x: u64,
+        "Packed expert gate+up `W4A16_G32_ASYM` weights." experts_qw: u64,
+        "Expert FP16 `(scale, min)` pairs." experts_sm: u64,
+        "Grouped-batch metadata pointers." groups: MoeGroupBufs,
+        "Output intermediate activations FP16." out_mid: u64,
+        "Active expert group count (`> 0`)." num_groups: i32,
+        "Group token list stride (`> 0`)." group_stride: i32,
+        "Intermediate width (`> 0`, `% 16 == 0`)." inter: i32,
+        "Hidden width (`> 0`, `% 32 == 0`)." hidden: i32,
+        "Optional gate softcap (`0.0` = disabled)." gate_cap: f32,
+        "Optional up softcap (`0.0` = disabled)." up_cap: f32,
+    }
+
+    /// Typed arguments for [`MoeKernels::moe_w4a16_g32_asym_down_grouped_stage1`].
+    pub struct MoeW4a16G32AsymDownGroupedStage1Args {
+        "Input intermediate activations FP16." x_mid: u64,
+        "Packed expert down `W4A16_G32_ASYM` weights." experts_qw: u64,
+        "Expert FP16 `(scale, min)` pairs." experts_sm: u64,
+        "Grouped-batch metadata pointers." groups: MoeGroupBufs,
+        "Output per-pair partial buffer FP16." pair_out_half: u64,
+        "Active expert group count (`> 0`)." num_groups: i32,
+        "Group token list stride (`> 0`)." group_stride: i32,
+        "Hidden width (`> 0`, `% 16 == 0`)." hidden: i32,
+        "Intermediate width (`> 0`, `% 32 == 0`)." inter: i32,
     }
 }
 
@@ -481,6 +541,177 @@ impl MoeKernels<'_> {
              ptr: d_slot_table_layer, ptr: d_out_meta],
             signal, wait
         )
+    }
+
+    /// Launch active-expert `W4A16_G32_ASYM` fused Gate + Up + (Softcapped) SwiGLU (`M = 1`).
+    pub fn moe_w4a16_g32_asym_gate_up_swiglu<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        p: &MoeW4a16G32AsymGateUpArgs,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        check_moe_dims(
+            "moe_w4a16_g32_asym_gate_up_swiglu",
+            p.num_active,
+            p.inter,
+            p.hidden,
+            32,
+        )?;
+        let active_kg = p.hidden / 32;
+        let padded_kg = ceil_div(p.hidden, 64) * 2;
+        let sk = SplitKPolicy::moe_gu_nvfp4(active_kg, p.split_k);
+        let softcap = p.gate_cap > 0.0 || p.up_cap > 0.0;
+        let sk_idx = HotKernel::moe_gu_sk_idx(sk).unwrap_or(0);
+        let wg_tiles = if sk == 1 { 32 } else { 16 / sk };
+        let (num_tiles, total_tiles) = (p.inter / 16, p.num_active * (p.inter / 16));
+        let qw_stride = (2 * num_tiles as u64) * (padded_kg as u64) * 64;
+        let sm_stride = (2 * num_tiles as u64) * (padded_kg as u64) * 32;
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeW4a16G32AsymGateUpSwiglu { sk_idx, softcap },
+            1d((wg_tiles * sk) as u32, ceil_div(total_tiles, wg_tiles) as u32),
+            [
+                i32: num_tiles, i32: total_tiles, ptr: p.active_expert_ids, i32: active_kg,
+                i32: padded_kg, ptr: p.experts_qw, u64: qw_stride, ptr: p.experts_sm,
+                u64: sm_stride, ptr: p.x,
+                if softcap => { f32: p.gate_cap, f32: p.up_cap },
+                ptr: p.out_mid, i32: p.inter,
+            ],
+            signal, wait
+        )
+    }
+
+    /// Launch active-expert `W4A16_G32_ASYM` down-projection with weighted SLM reduction (`M = 1`).
+    pub fn moe_w4a16_g32_asym_down_accum<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        p: &MoeW4a16G32AsymDownAccumArgs,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        check_moe_dims(
+            "moe_w4a16_g32_asym_down_accum",
+            p.num_active,
+            p.hidden,
+            p.inter,
+            32,
+        )?;
+        let active_kg = p.inter / 32;
+        let padded_kg = ceil_div(p.inter, 64) * 2;
+        let sk = SplitKPolicy::moe(active_kg, p.split_k, 2, 4);
+        let sk_idx = HotKernel::moe_dn_sk_idx(sk).ok_or_else(|| {
+            L0Error::InvalidArgument(format!(
+                "W4A16_G32_ASYM MoE down has no kernel for split_k={sk}"
+            ))
+        })?;
+        let wg_tiles = if sk == 1 { 2 } else { 1 };
+        let num_n_tiles = p.hidden / 16;
+        let qw_stride = (num_n_tiles as u64) * (padded_kg as u64) * 64;
+        let sm_stride = (num_n_tiles as u64) * (padded_kg as u64) * 32;
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeW4a16G32AsymDownAccum { sk_idx },
+            1d((wg_tiles * 8 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
+            [
+                i32: active_kg, i32: padded_kg, i32: num_n_tiles, i32: p.num_active,
+                ptr: p.active_expert_ids, ptr: p.active_expert_weights, ptr: p.x_mid, i32: p.inter,
+                ptr: p.experts_qw, u64: qw_stride, ptr: p.experts_sm, u64: sm_stride,
+                opt: p.residual_add, ptr: p.y,
+            ],
+            signal, wait
+        )
+    }
+
+    /// Launch grouped multi-token `W4A16_G32_ASYM` fused Gate + Up + (Softcapped) SwiGLU via XMX DPAS.
+    pub fn moe_w4a16_g32_asym_gate_up_swiglu_grouped<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        p: &MoeW4a16G32AsymGateUpGroupedArgs,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        check_moe_grouped_dims(
+            "moe_w4a16_g32_asym_gate_up_swiglu_grouped",
+            p.num_groups,
+            p.group_stride,
+            p.inter,
+            p.hidden,
+            32,
+        )?;
+        let softcap = p.gate_cap > 0.0 || p.up_cap > 0.0;
+        let num_tiles = p.inter / 16;
+        let wgs_per_group = ceil_div(num_tiles, 16);
+        let active_kg = p.hidden / 32;
+        let padded_kg = ceil_div(p.hidden, 64) * 2;
+        let qw_stride = (2 * num_tiles as u64) * (padded_kg as u64) * 64;
+        let sm_stride = (2 * num_tiles as u64) * (padded_kg as u64) * 32;
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeW4a16G32AsymGateUpSwigluGrouped { softcap },
+            1d(16, (p.num_groups * wgs_per_group) as u32),
+            [
+                i32: wgs_per_group, ptr: p.groups.slots, ptr: p.groups.tok_cnt, i32: num_tiles,
+                ptr: p.experts_qw, u64: qw_stride, ptr: p.experts_sm, u64: sm_stride,
+                i32: active_kg, i32: padded_kg, ptr: p.groups.tok_ids, i32: p.group_stride,
+                ptr: p.groups.pair_ids, i32: p.hidden, ptr: p.x,
+                if softcap => { f32: p.gate_cap, f32: p.up_cap },
+                ptr: p.out_mid, i32: p.inter,
+            ],
+            signal, wait
+        )
+    }
+
+    /// Launch grouped multi-token `W4A16_G32_ASYM` down-projection Stage 1 via XMX DPAS.
+    pub fn moe_w4a16_g32_asym_down_grouped_stage1<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        p: &MoeW4a16G32AsymDownGroupedStage1Args,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        check_moe_grouped_dims(
+            "moe_w4a16_g32_asym_down_grouped_stage1",
+            p.num_groups,
+            p.group_stride,
+            p.hidden,
+            p.inter,
+            32,
+        )?;
+        let num_n_tiles = p.hidden / 16;
+        let wgs_per_group = ceil_div(num_n_tiles, 16);
+        let active_kg = p.inter / 32;
+        let padded_kg = ceil_div(p.inter, 64) * 2;
+        let qw_stride = (num_n_tiles as u64) * (padded_kg as u64) * 64;
+        let sm_stride = (num_n_tiles as u64) * (padded_kg as u64) * 32;
+        dispatch_kernel!(
+            self.0, sink, hot: HotKernel::MoeW4a16G32AsymDownGroupedStage1,
+            1d(16, (p.num_groups * wgs_per_group) as u32),
+            [
+                i32: wgs_per_group, ptr: p.groups.slots, ptr: p.groups.tok_cnt, i32: num_n_tiles,
+                ptr: p.experts_qw, u64: qw_stride, ptr: p.experts_sm, u64: sm_stride,
+                i32: active_kg, i32: padded_kg, ptr: p.groups.pair_ids, i32: p.group_stride,
+                ptr: p.groups.tok_wts, i32: p.inter, ptr: p.x_mid, ptr: p.pair_out_half,
+                i32: p.hidden,
+            ],
+            signal, wait
+        )
+    }
+
+    /// Launch complete 2-stage grouped multi-token `W4A16_G32_ASYM` down-projection + FP32 reduction.
+    pub fn moe_w4a16_g32_asym_down_grouped_accum<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        s1: &MoeW4a16G32AsymDownGroupedStage1Args,
+        s2: &MoeDownReduceArgs,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        ensure_l0_arg!(
+            s2.m > 0 && s2.top_k > 0,
+            "moe_w4a16_g32_asym_down_grouped_accum invalid dims: m={}, top_k={}",
+            s2.m,
+            s2.top_k
+        );
+        self.moe_w4a16_g32_asym_down_grouped_stage1(sink, s1, None, wait)?;
+        self.moe_w4a16_down_reduce_stage2(sink, s2, signal, &[])
     }
 }
 

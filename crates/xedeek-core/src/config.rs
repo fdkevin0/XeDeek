@@ -1,6 +1,6 @@
 //! Validated runtime model configuration (`ModelConfig`) and built-in architecture presets.
 
-use crate::rope::RopeYarnParams;
+use crate::rope::{RopeFreqs, RopeLlama3Params, RopeYarnParams};
 use crate::util::define_config_with_defaults;
 use crate::{AttnGateType, CoreError};
 
@@ -461,13 +461,19 @@ define_config_with_defaults! {
         /// PLE per-head dimension.
         pub ple_dim: u32 = 0,
 
-        // GptOss extensions
+        // GptOss / Qwen2 / Llama-3.1 extensions
         /// Whether `self_attn.{q,k,v,o}_proj` carry additive FP16 biases (`gpt-oss`).
         pub has_attention_bias: bool = false,
+        /// Whether `self_attn.{q,k,v}_proj` carry additive FP16 biases without `o_proj` bias (`Qwen2/2.5`).
+        pub has_qkv_bias: bool = false,
         /// Clamped SwiGLU limit (`7.0` for `gpt-oss`; `0.0` disables clamping).
         pub swiglu_limit: f32 = 0.0,
         /// Optional YaRN long-context RoPE parameters (`None` = standard RoPE).
         pub rope_yarn: Option<RopeYarnParams> = None,
+        /// Optional Llama-3.1 smooth wavelength RoPE scaling parameters (`None` = disabled).
+        pub rope_llama3: Option<RopeLlama3Params> = None,
+        /// Optional pre-baked per-dimension RoPE wavelength divisors (`rope_freqs.weight` in GGUF).
+        pub rope_freqs: Option<RopeFreqs> = None,
 
         // Unified MLA (`GLM-4.7-Flash` / `DeepSeek-V3`) extensions
         /// Query LoRA compression rank (`768` GLM-4.7-Flash, `1536` DeepSeek-V3).
@@ -743,6 +749,20 @@ impl ModelConfig {
                     .all(|v| v.is_finite() && v > 0.0),
             "Invalid softcap, norm/rope parameter, or routing scale in ModelConfig",
         )?;
+
+        if let Some(ref rf) = self.rope_freqs {
+            let eff_rot_dim = if self.family.is_mla() {
+                self.qk_rope_head_dim
+            } else if self.partial_rotary_dim > 0 {
+                self.partial_rotary_dim
+            } else {
+                self.head_dim
+            } as usize;
+            ensure_cfg(
+                rf.is_valid_for_rot_dim(eff_rot_dim),
+                "Invalid rope_freqs in ModelConfig",
+            )?;
+        }
 
         self.validate_family_extensions()
     }

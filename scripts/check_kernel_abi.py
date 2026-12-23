@@ -55,6 +55,17 @@ SPEC_CHECKS = (
     ),
     ("Nvfp4G16Spec", "crates/xedeek-core/src/quant/nvfp4.rs", _FP4_PAIRS),
     ("Mxfp4G32Spec", "crates/xedeek-core/src/quant/mxfp4.rs", _FP4_PAIRS),
+    (
+        "W4A16G32AsymSpec",
+        "crates/xedeek-core/src/quant/w4a16_g32_asym.rs",
+        (
+            *_FP4_PAIRS,
+            ("kU32PerTileGroup", "U32_PER_TILE_GROUP"),
+            ("kU32PerTileKBlock", "U32_PER_TILE_KBLOCK"),
+            ("kScaleMinF16PerTileGroup", "SCALE_MIN_F16_PER_TILE_GROUP"),
+            ("kScaleMinF16PerTileKBlock", "SCALE_MIN_F16_PER_TILE_KBLOCK"),
+        ),
+    ),
 )
 POD_LAYOUTS = {
     "PlanarSplit3": (40, 8, {"y0": 0, "y1": 8, "y2": 16, "n0": 24, "n1": 28, "n2": 32, "pad": 36}),

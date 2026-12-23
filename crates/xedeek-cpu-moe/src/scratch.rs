@@ -43,8 +43,11 @@ pub(crate) struct GuTask {
 #[derive(Default)]
 pub(crate) struct ScratchBuffers {
     pub(crate) x_f32: Vec<f32>,
+    /// Per-group precomputed activation sum (`-8 * sum(x_g128)` for `W4A16G128`,
+    /// `-4 * sum(x_g64)` for `W3A16G64`, `+1.0 * sum(x_g32)` `x_sum` for `W4A16G32Asym`).
     pub(crate) x_bias: Vec<f32>,
     pub(crate) mid_f32: Vec<f32>,
+    /// Per-group precomputed intermediate activation sum (`+1.0 * sum(mid_g32)` for `W4A16G32Asym`).
     pub(crate) mid_bias: Vec<f32>,
     pub(crate) tls_y_tile: Vec<f32>,
     pub(crate) active_groups: Vec<usize>,

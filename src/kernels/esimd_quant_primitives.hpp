@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/esimd/math.hpp>
 #include <sycl/sycl.hpp>
 
 #include "kernels/esimd_lsc_props.hpp"
@@ -109,6 +111,108 @@ SYCL_ESIMD_FUNCTION inline void unpack_w4_ksub_scaled_vnni(
   unpack_w4_ksub_vnni<true>(p32, kBias0, scale_h, B0_half, B1_half);
 }
 
+// ---------------------------------------------------------------------------
+// W4A16_G32_ASYM (unsigned INT4 u in 0..15, w = u * d + m) FP32 & VNNI-2 helpers.
+// ---------------------------------------------------------------------------
+
+SYCL_ESIMD_FUNCTION inline esimd::simd<float, 16> u32_unib_mask_to_f32(
+    const esimd::simd<uint32_t, 16>& w, uint32_t mask, uint32_t exp_bits, float bias) {
+  esimd::simd<uint32_t, 16> b = (w & mask) | exp_bits;
+  return b.bit_cast_view<float>() - bias;
+}
+
+SYCL_ESIMD_FUNCTION inline esimd::simd<float, 16> w4_g32_asym_unscaled_dot16(
+    esimd::simd<uint32_t, 64> w64, const esimd::simd<float, 32>& x_f) {
+  esimd::simd<float, 16> acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll
+  for (int sub = 0; sub < 4; ++sub) {
+    const esimd::simd<uint32_t, 16> p = w64.select<16, 1>(sub * 16);
+    const esimd::simd<uint32_t, 16> p_hi = p >> 16;
+    const int xb = sub * 8;
+    acc0 += u32_unib_mask_to_f32(p, 0x0000000Fu, 0x4B000000u, 8388608.0f) *
+            static_cast<float>(x_f[xb + 0]);
+    acc1 += u32_unib_mask_to_f32(p_hi, 0x0000000Fu, 0x4B000000u, 8388608.0f) *
+            static_cast<float>(x_f[xb + 4]);
+    acc0 += u32_unib_mask_to_f32(p, 0x000000F0u, 0x49000000u, 524288.0f) *
+            static_cast<float>(x_f[xb + 1]);
+    acc1 += u32_unib_mask_to_f32(p_hi, 0x000000F0u, 0x49000000u, 524288.0f) *
+            static_cast<float>(x_f[xb + 5]);
+    acc0 += u32_unib_mask_to_f32(p, 0x00000F00u, 0x47000000u, 32768.0f) *
+            static_cast<float>(x_f[xb + 2]);
+    acc1 += u32_unib_mask_to_f32(p_hi, 0x00000F00u, 0x47000000u, 32768.0f) *
+            static_cast<float>(x_f[xb + 6]);
+    acc0 += u32_unib_mask_to_f32(p, 0x0000F000u, 0x45000000u, 2048.0f) *
+            static_cast<float>(x_f[xb + 3]);
+    acc1 += u32_unib_mask_to_f32(p_hi, 0x0000F000u, 0x45000000u, 2048.0f) *
+            static_cast<float>(x_f[xb + 7]);
+  }
+  return acc0 + acc1;
+}
+
+template <typename WProps, typename SProps>
+SYCL_ESIMD_FUNCTION inline esimd::simd<float, 16> w4_g32_asym_kgroup_dot16(const sycl::half* x_ptr,
+                                                                           const uint32_t* w_ptr,
+                                                                           const sycl::half* sm_ptr,
+                                                                           WProps w_props,
+                                                                           SProps s_props) {
+  auto w64 = esimd::block_load<uint32_t, 64>(w_ptr, w_props);
+  const esimd::simd<float, 32> x_f = esimd::block_load<sycl::half, 32>(x_ptr, kActProps);
+  esimd::simd<sycl::half, 32> sm32 = esimd::block_load<sycl::half, 32>(sm_ptr, s_props);
+  const float x_sum = esimd::reduce<float>(x_f, std::plus<>{});
+  const esimd::simd<float, 16> d_f = sm32.select<16, 1>(0);
+  const esimd::simd<float, 16> m_f = sm32.select<16, 1>(16);
+  return w4_g32_asym_unscaled_dot16(w64, x_f) * d_f + m_f * x_sum;
+}
+
+SYCL_ESIMD_FUNCTION inline void unpack_w4_g32_asym_ksub_vnni(esimd::simd<uint32_t, 16> p32,
+                                                             const esimd::simd<sycl::half, 16>& d_h,
+                                                             const esimd::simd<sycl::half, 16>& m_h,
+                                                             esimd::simd<uint32_t, 32>& B0_half,
+                                                             esimd::simd<uint32_t, 32>& B1_half) {
+  using sycl::ext::intel::experimental::esimd::fma;
+  esimd::simd<uint16_t, 32> p16 = p32.bit_cast_view<uint16_t>();
+  esimd::simd<uint16_t, 16> lo = p16.select<16, 2>(0);
+  esimd::simd<uint16_t, 16> hi = p16.select<16, 2>(1);
+
+#pragma unroll
+  for (int k2 = 0; k2 < 2; ++k2) {
+    esimd::simd<uint16_t, 16> src = (k2 == 0) ? lo : hi;
+    const int d0 = k2 * 2;
+#pragma unroll
+    for (int byte = 0; byte < 2; ++byte) {
+      const esimd::simd<uint16_t, 16> s = (byte == 0) ? src : esimd::simd<uint16_t, 16>(src >> 8);
+      esimd::simd<uint16_t, 16> b0 = (s & uint16_t(0x000Fu)) | uint16_t(0x6400u);
+      esimd::simd<uint16_t, 16> b1 = (s & uint16_t(0x00F0u)) | uint16_t(0x5400u);
+      esimd::simd<sycl::half, 16> u0 = b0.bit_cast_view<sycl::half>() + sycl::half(-1024.0f);
+      esimd::simd<sycl::half, 16> u1 = b1.bit_cast_view<sycl::half>() + sycl::half(-64.0f);
+      esimd::simd<sycl::half, 16> h0 = fma(u0, d_h, m_h);
+      esimd::simd<sycl::half, 16> h1 = fma(u1, d_h, m_h);
+      esimd::simd<sycl::half, 32> pair;
+      pair.select<16, 2>(0) = h0;
+      pair.select<16, 2>(1) = h1;
+      auto p_u32 = pair.bit_cast_view<uint32_t>();
+      B0_half.select<8, 1>((d0 + byte) * 8) = p_u32.select<8, 1>(0);
+      B1_half.select<8, 1>((d0 + byte) * 8) = p_u32.select<8, 1>(8);
+    }
+  }
+}
+
+SYCL_ESIMD_FUNCTION inline void unpack_w4_g32_asym_k16_to_vnni(
+    esimd::simd<uint32_t, 32> w32, const esimd::simd<sycl::half, 16>& d_h,
+    const esimd::simd<sycl::half, 16>& m_h, esimd::simd<sycl::half, 128>& B0,
+    esimd::simd<sycl::half, 128>& B1) {
+  esimd::simd<uint32_t, 64> B0_u32, B1_u32;
+#pragma unroll
+  for (int half_sub = 0; half_sub < 2; ++half_sub) {
+    esimd::simd<uint32_t, 32> b0_h, b1_h;
+    unpack_w4_g32_asym_ksub_vnni(w32.select<16, 1>(half_sub * 16), d_h, m_h, b0_h, b1_h);
+    B0_u32.select<32, 1>(half_sub * 32) = b0_h;
+    B1_u32.select<32, 1>(half_sub * 32) = b1_h;
+  }
+  B0 = B0_u32.bit_cast_view<sycl::half>();
+  B1 = B1_u32.bit_cast_view<sycl::half>();
+}
+
 // Unpack 2 Q8_0_G128 k_subs (32 uint32_t = 8 K x 16 N) scaled by FP16 scale_h into
 // 4 VNNI-2 depths for B0 (N 0..7, 32 u32 = 128B) and B1 (N 8..15, 32 u32 = 128B)
 // for SLM XMX DPAS prefill. Uses unit-stride sign-extending shifts matching Q8 GEMV.
@@ -181,19 +285,26 @@ SYCL_ESIMD_FUNCTION inline void unpack_q8_k16_to_vnni(esimd::simd<uint32_t, 64> 
 
 // ---------------------------------------------------------------------------
 // Shared GM-Swizzled Double-Buffered 128x128 SLM XMX DPAS Prefill Skeleton
-// (shared by W4A16_G128 in esimd_w4a16_gemv.cpp & Q8_G128 in sycl_embed_sample.cpp)
+// (shared by W4A16_G128, Q8_G128, and W4A16_G32_ASYM)
 // ---------------------------------------------------------------------------
 
 struct W4PrefillSlmTrait {
   static constexpr size_t kU32PerGroup = 256u;
   static constexpr size_t kSubU32 = 16u;
   static constexpr size_t kStepU32 = 64u;
+  static constexpr size_t kScaleHalvesPerGroup = 16u;
   using PackVec = esimd::simd<uint32_t, 16>;
+  using ScaleVec = esimd::simd<sycl::half, 16>;
 
   ESIMD_INLINE static PackVec load_pack(const uint32_t* ptr) {
     return esimd::block_load<uint32_t, 16>(ptr, kWeightProps);
   }
-  ESIMD_INLINE static void unpack_vnni(PackVec p, const esimd::simd<sycl::half, 16>& sc_h,
+  ESIMD_INLINE static ScaleVec load_scale(const sycl::half* scales, size_t u_s_base,
+                                          uint32_t step) {
+    return esimd::block_load<sycl::half, 16>(
+        scales + u_s_base + static_cast<size_t>(step >> 2) * kScaleHalvesPerGroup, kActProps);
+  }
+  ESIMD_INLINE static void unpack_vnni(PackVec p, const ScaleVec& sc_h,
                                        esimd::simd<uint32_t, 32>& b0_h,
                                        esimd::simd<uint32_t, 32>& b1_h) {
     const esimd::simd<sycl::half, 16> kBias = sycl::half(-1032.0f);
@@ -205,15 +316,44 @@ struct Q8PrefillSlmTrait {
   static constexpr size_t kU32PerGroup = 512u;
   static constexpr size_t kSubU32 = 32u;
   static constexpr size_t kStepU32 = 128u;
+  static constexpr size_t kScaleHalvesPerGroup = 16u;
   using PackVec = esimd::simd<uint32_t, 32>;
+  using ScaleVec = esimd::simd<sycl::half, 16>;
 
   ESIMD_INLINE static PackVec load_pack(const uint32_t* ptr) {
     return esimd::block_load<uint32_t, 32>(ptr, kWeightProps);
   }
-  ESIMD_INLINE static void unpack_vnni(PackVec p, const esimd::simd<sycl::half, 16>& sc_h,
+  ESIMD_INLINE static ScaleVec load_scale(const sycl::half* scales, size_t u_s_base,
+                                          uint32_t step) {
+    return esimd::block_load<sycl::half, 16>(
+        scales + u_s_base + static_cast<size_t>(step >> 2) * kScaleHalvesPerGroup, kActProps);
+  }
+  ESIMD_INLINE static void unpack_vnni(PackVec p, const ScaleVec& sc_h,
                                        esimd::simd<uint32_t, 32>& b0_h,
                                        esimd::simd<uint32_t, 32>& b1_h) {
     unpack_q8_ksub_scaled_vnni(p, sc_h, b0_h, b1_h);
+  }
+};
+
+struct W4G32AsymPrefillSlmTrait {
+  static constexpr size_t kU32PerGroup = 64u;
+  static constexpr size_t kSubU32 = 16u;
+  static constexpr size_t kStepU32 = 64u;
+  static constexpr size_t kScaleHalvesPerGroup = 32u;
+  using PackVec = esimd::simd<uint32_t, 16>;
+  using ScaleVec = esimd::simd<sycl::half, 32>;
+
+  ESIMD_INLINE static PackVec load_pack(const uint32_t* ptr) {
+    return esimd::block_load<uint32_t, 16>(ptr, kWeightProps);
+  }
+  ESIMD_INLINE static ScaleVec load_scale(const sycl::half* scales, size_t u_s_base,
+                                          uint32_t step) {
+    return esimd::block_load<sycl::half, 32>(
+        scales + u_s_base + static_cast<size_t>(step) * kScaleHalvesPerGroup, kActProps);
+  }
+  ESIMD_INLINE static void unpack_vnni(PackVec p, ScaleVec sm_h, esimd::simd<uint32_t, 32>& b0_h,
+                                       esimd::simd<uint32_t, 32>& b1_h) {
+    unpack_w4_g32_asym_ksub_vnni(p, sm_h.select<16, 1>(0), sm_h.select<16, 1>(16), b0_h, b1_h);
   }
 };
 
@@ -224,7 +364,7 @@ ESIMD_INLINE void dpas_prefill_slm_128x128_kernel(sycl::nd_item<1> item, int num
                                                   const sycl::half* x, const uint32_t* qweight,
                                                   const sycl::half* scales, EmitRowFn&& emit_row) {
   namespace xmx = sycl::ext::intel::esimd::xmx;
-  constexpr int kTileN = 16, kBM = 128, kBNTiles = 8, kGM = 8;
+  constexpr int kBM = 128, kBNTiles = 8, kGM = 8;
   constexpr uint32_t kASlmBytes = kBM * 32u * sizeof(sycl::half);
   constexpr uint32_t kStageBytes = kASlmBytes + kBNTiles * 16u * 32u * sizeof(sycl::half);
   esimd::slm_init<2u * kStageBytes>();
@@ -266,7 +406,8 @@ ESIMD_INLINE void dpas_prefill_slm_128x128_kernel(sycl::nd_item<1> item, int num
 
   const size_t u_w_base =
       static_cast<size_t>(safe_u_nt) * num_k_groups * Trait::kU32PerGroup + u_sub * Trait::kSubU32;
-  const size_t u_s_base = static_cast<size_t>(safe_u_nt) * num_k_groups * kTileN;
+  const size_t u_s_base =
+      static_cast<size_t>(safe_u_nt) * num_k_groups * Trait::kScaleHalvesPerGroup;
   const uint32_t u_b0_rel =
       kASlmBytes + static_cast<uint32_t>(((u_nt * 2 + u_ks) * 2 + 0) * 256 + u_hd * 128);
   const uint32_t u_b1_rel = u_b0_rel + 256u;
@@ -280,7 +421,7 @@ ESIMD_INLINE void dpas_prefill_slm_128x128_kernel(sycl::nd_item<1> item, int num
   };
   auto store_stage_slm = [&](uint32_t stage_off, esimd::simd<sycl::half, 32>(&xr)[4],
                              typename Trait::PackVec p,
-                             const esimd::simd<sycl::half, 16>& sc_h) SYCL_ESIMD_FUNCTION {
+                             typename Trait::ScaleVec sc_h) SYCL_ESIMD_FUNCTION {
     esimd::simd<uint32_t, 32> b0_h, b1_h;
     Trait::unpack_vnni(p, sc_h, b0_h, b1_h);
     esimd::slm_block_store<uint32_t, 32>(stage_off + u_b0_rel, b0_h);
@@ -317,7 +458,7 @@ ESIMD_INLINE void dpas_prefill_slm_128x128_kernel(sycl::nd_item<1> item, int num
   };
 
   {
-    const auto s0 = esimd::block_load<sycl::half, 16>(scales + u_s_base, kActProps);
+    const auto s0 = Trait::load_scale(scales, u_s_base, 0u);
     const auto p0 = Trait::load_pack(qweight + u_w_base);
     esimd::simd<sycl::half, 32> xr[4];
     load_x4(0u, xr);
@@ -330,8 +471,7 @@ ESIMD_INLINE void dpas_prefill_slm_128x128_kernel(sycl::nd_item<1> item, int num
     const uint32_t nxt_step = static_cast<uint32_t>(step + 1);
     const auto nxt_p =
         Trait::load_pack(qweight + u_w_base + static_cast<size_t>(nxt_step) * Trait::kStepU32);
-    const auto nxt_scale = esimd::block_load<sycl::half, 16>(
-        scales + u_s_base + static_cast<size_t>(nxt_step >> 2) * kTileN, kActProps);
+    const auto nxt_scale = Trait::load_scale(scales, u_s_base, nxt_step);
     esimd::simd<sycl::half, 32> xr[4];
     load_x4(nxt_step * 32u, xr);
     compute_stage_dpas(static_cast<uint32_t>(step & 1) * kStageBytes);

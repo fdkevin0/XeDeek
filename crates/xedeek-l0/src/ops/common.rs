@@ -31,6 +31,12 @@ impl SplitKPolicy {
         Self::linear_tiled(n, k, k / 64, 192, max_sk)
     }
 
+    /// W4A16_G32_ASYM linear split-K (`1 | 2 | 4 | 8 | 16`, capped by `max_sk`).
+    #[inline]
+    pub(crate) fn linear_w4a16_g32_asym(n: i32, k: i32, max_sk: i32) -> i32 {
+        Self::linear_tiled(n, k, k / 32, 384, max_sk)
+    }
+
     #[inline]
     fn linear_tiled(n: i32, k: i32, num_k: i32, mid_k_thresh: i32, max_sk: i32) -> i32 {
         let num_n_tiles = n / 16;

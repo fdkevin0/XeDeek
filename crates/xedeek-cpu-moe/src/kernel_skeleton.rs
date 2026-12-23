@@ -8,6 +8,7 @@ use crate::simd_util::swiglu_f16_round_scalar;
 use crate::types::{CpuMoeIsa, MoeWeightFormat};
 use crate::w3a16_avx512::W3A16Kernel;
 use crate::w4a16_avx512::W4A16Kernel;
+use crate::w4a16_g32_asym::W4A16G32AsymKernel;
 
 /// Quantized tile-major weights and FP16 scales for one projection matrix.
 #[derive(Clone, Copy)]
@@ -37,10 +38,22 @@ pub(crate) trait QuantKernel: Sized {
     const PREFILL: bool;
     const GRP: usize;
     const U32_PER_GRP: usize;
+    /// `u16` (`f16`) scale elements per `(n_tile, k_group)` (`16` for symmetric, `32` for `W4A16G32Asym`).
+    const SC_U16_PER_GRP: usize = 16;
     /// M=1 AVX-512 tile unroll width (`4` for W3A16 4-tile LUT reuse, `1` for W4A16).
     const AVX512_M1_UNROLL: usize;
     /// Batched `down_proj` AVX-512 tile unroll width (`2` for W3A16, `1` for W4A16).
     const AVX512_BATCH_DN_UNROLL: usize;
+
+    #[inline]
+    fn qw_tile_stride(k: usize) -> usize {
+        (k / Self::GRP) * Self::U32_PER_GRP
+    }
+
+    #[inline]
+    fn sc_tile_stride(k: usize) -> usize {
+        (k / Self::GRP) * Self::SC_U16_PER_GRP
+    }
 
     fn gemv_tile_scalar(
         x_f32: &[f32],
@@ -90,6 +103,8 @@ macro_rules! by_fmt {
             Projection::Prefill(MoeWeightFormat::W3A16G64) => $f::<W3A16Kernel<true>>($($arg),+),
             Projection::Decode(MoeWeightFormat::W4A16G128) => $f::<W4A16Kernel<false>>($($arg),+),
             Projection::Prefill(MoeWeightFormat::W4A16G128) => $f::<W4A16Kernel<true>>($($arg),+),
+            Projection::Decode(MoeWeightFormat::W4A16G32Asym) => $f::<W4A16G32AsymKernel<false>>($($arg),+),
+            Projection::Prefill(MoeWeightFormat::W4A16G32Asym) => $f::<W4A16G32AsymKernel<true>>($($arg),+),
         }
     };
 }
@@ -236,7 +251,7 @@ pub(crate) fn run_dn_batch(
 #[inline]
 fn tile_strides<K: QuantKernel>(k: usize) -> (usize, usize, usize) {
     let num_kg = k / K::GRP;
-    (num_kg, num_kg * K::U32_PER_GRP, num_kg * 16)
+    (num_kg, K::qw_tile_stride(k), K::sc_tile_stride(k))
 }
 
 pub(crate) fn eval_gu_batch_slices<K: QuantKernel>(
@@ -541,7 +556,10 @@ unsafe fn gemv_tile_avx2<K: QuantKernel, const CNT: usize>(
     use core::arch::x86_64::_mm256_setzero_ps;
     let mut totals = [[_mm256_setzero_ps(); 2]; CNT];
     for kg in 0..num_kg {
-        let (qw_grp, sc_grp) = (qw_tile.add(kg * K::U32_PER_GRP), sc_tile.add(kg * 16));
+        let (qw_grp, sc_grp) = (
+            qw_tile.add(kg * K::U32_PER_GRP),
+            sc_tile.add(kg * K::SC_U16_PER_GRP),
+        );
         if kg + 1 < num_kg {
             K::prefetch_next_kg_avx2(qw_grp);
         }
@@ -679,12 +697,12 @@ pub(crate) fn assert_batch_len_1_and_9_parity<K: QuantKernel>(qw_fill: u32, bias
         k: dim,
     };
     let (gu_qw, gu_sc) = (
-        vec![qw_fill; 2 * tiles * K::U32_PER_GRP],
-        vec![0x3C00u16; 2 * tiles * 16],
+        vec![qw_fill; 2 * tiles * K::qw_tile_stride(dim)],
+        vec![0x3C00u16; 2 * tiles * K::sc_tile_stride(dim)],
     );
     let (dn_qw, dn_sc) = (
-        vec![qw_fill; tiles * K::U32_PER_GRP],
-        vec![0x3C00u16; tiles * 16],
+        vec![qw_fill; tiles * K::qw_tile_stride(dim)],
+        vec![0x3C00u16; tiles * K::sc_tile_stride(dim)],
     );
     let (gu_w, dn_w) = (
         TileWeights {

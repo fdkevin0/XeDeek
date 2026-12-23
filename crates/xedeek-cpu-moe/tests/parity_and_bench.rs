@@ -9,6 +9,7 @@ static BENCH_GATE: RwLock<()> = RwLock::new(());
 
 use xedeek_core::quant::w3a16::{quantize_pack_w3a16_g64, ref_gemv_w3a16_g64_f16, W3A16G64Spec};
 use xedeek_core::quant::w4a16::{quantize_pack_w4a16_g128, ref_gemm_w4a16_g128};
+use xedeek_core::quant::w4a16_g32_asym::{quantize_pack_w4a16_g32_asym, ref_gemm_w4a16_g32_asym};
 use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
 use xedeek_cpu_moe::mmap::merge_page_ranges_with_len;
 use xedeek_cpu_moe::{
@@ -80,6 +81,7 @@ fn quantize_matrix(fmt: MoeWeightFormat, w: &[f32], n: usize, k: usize) -> (Vec<
             (qw, sc)
         }
         MoeWeightFormat::W4A16G128 => quantize_pack_w4a16_g128(w, n, k).unwrap(),
+        MoeWeightFormat::W4A16G32Asym => quantize_pack_w4a16_g32_asym(w, n, k).unwrap(),
     }
 }
 
@@ -121,6 +123,7 @@ fn ref_linear_m1(
             out
         }
         MoeWeightFormat::W4A16G128 => ref_gemm_w4a16_g128(x, qw, sc, 1, n, k).unwrap(),
+        MoeWeightFormat::W4A16G32Asym => ref_gemm_w4a16_g32_asym(x, qw, sc, 1, n, k).unwrap(),
     }
 }
 
@@ -243,13 +246,16 @@ fn assert_decode_rows(isa: CpuMoeIsa, gu: MoeWeightFormat, dn: MoeWeightFormat, 
 
 #[test]
 fn verify_rows_match_decode_when_drafts_share_experts() {
-    use MoeWeightFormat::{W3A16G64 as W3, W4A16G128 as W4};
+    use MoeWeightFormat::{W4A16G32Asym as W4G32, W3A16G64 as W3, W4A16G128 as W4};
     let _gate = BENCH_GATE.read().unwrap();
     assert_decode_rows(CpuMoeIsa::Avx512, W4, W4, 32);
     assert_decode_rows(CpuMoeIsa::Avx512, W3, W3, 38);
     assert_decode_rows(CpuMoeIsa::Avx512, W3, W4, 32);
     assert_decode_rows(CpuMoeIsa::Avx2, W3, W4, 61);
     assert_decode_rows(CpuMoeIsa::Scalar, W3, W4, 42);
+    assert_decode_rows(CpuMoeIsa::Avx512, W4G32, W4G32, 32);
+    assert_decode_rows(CpuMoeIsa::Avx2, W4G32, W4G32, 61);
+    assert_decode_rows(CpuMoeIsa::Scalar, W4G32, W4G32, 42);
 }
 
 #[test]
@@ -409,6 +415,84 @@ fn mixed_w3_gu_w4_dn_parity_h2560_i640() {
         MoeWeightFormat::W4A16G128,
         202641,
     );
+}
+
+fn rel_err_f64(got: &[f32], want: &[f64]) -> f64 {
+    let norm_want = want.iter().map(|&v| v * v).sum::<f64>().sqrt();
+    let norm_diff = got
+        .iter()
+        .zip(want.iter())
+        .map(|(&g, &w)| (f64::from(g) - w).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    norm_diff / norm_want
+}
+
+fn max_f16_ulp_diff(a: &[u16], b: &[u16]) -> u16 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| x.abs_diff(y))
+        .max()
+        .unwrap_or(0)
+}
+
+fn run_w4a16_g32_asym_isa_equivalence() {
+    let fmt = MoeWeightFormat::W4A16G32Asym;
+    let _gate = BENCH_GATE.read().unwrap();
+    const H: usize = 2880;
+    const I: usize = 96;
+    let mut rng = Rng(202652);
+    let x_m1 = rng.f16_vec(H);
+    let experts = [
+        make_expert(&mut rng, fmt, fmt, H, I),
+        make_expert(&mut rng, fmt, fmt, H, I),
+    ];
+    let views = experts.each_ref().map(OwnedExpert::view);
+    let wts = [0.62f32, 0.38];
+
+    let mut ref_m1 = vec![0.0f64; H];
+    ref_expert_accum(fmt, fmt, &x_m1, &experts[0], wts[0], H, I, &mut ref_m1);
+    ref_expert_accum(fmt, fmt, &x_m1, &experts[1], wts[1], H, I, &mut ref_m1);
+
+    let eval_u16 = |isa: CpuMoeIsa, threads: usize| -> Vec<u16> {
+        let mut y_f16 = vec![0u16; H];
+        CpuMoeEngine::with_isa(threads, isa)
+            .eval_cold_experts_f16(fmt, fmt, &x_m1, &views, &wts, H, I, &mut y_f16)
+            .unwrap();
+        y_f16
+    };
+    let y_scalar = eval_u16(CpuMoeIsa::Scalar, 1);
+    let y_avx2_1t = eval_u16(CpuMoeIsa::Avx2, 1);
+    let y_avx2_4t = eval_u16(CpuMoeIsa::Avx2, 4);
+    let y_avx512_1t = eval_u16(CpuMoeIsa::Avx512, 1);
+    let y_avx512_6t = eval_u16(CpuMoeIsa::Avx512, 6);
+
+    assert_eq!(y_avx2_4t, y_avx2_1t);
+    assert_eq!(y_avx512_6t, y_avx512_1t);
+    assert!(max_f16_ulp_diff(&y_scalar, &y_avx2_4t) <= 1);
+    assert!(max_f16_ulp_diff(&y_scalar, &y_avx512_6t) <= 1);
+
+    let ref_m1_f16: Vec<u16> = ref_m1.iter().map(|&v| f32_to_f16_bits(v as f32)).collect();
+    let ref_m1_f16_f64: Vec<f64> = ref_m1_f16
+        .iter()
+        .map(|&h| f64::from(f16_bits_to_f32(h)))
+        .collect();
+    for y in [&y_scalar, &y_avx2_4t, &y_avx512_6t] {
+        assert!(max_f16_ulp_diff(y, &ref_m1_f16) <= 1);
+        let yf = f16_vec_to_f32(y);
+        assert!(rel_err_f64(&yf, &ref_m1_f16_f64) < 1e-4);
+        assert!(cosine_sim_f64(&yf, &ref_m1) >= 0.999999);
+    }
+}
+
+#[test]
+fn w4a16_g32_asym_parity_and_isa_equivalence_h2880_i640() {
+    run_parity_suite(
+        MoeWeightFormat::W4A16G32Asym,
+        MoeWeightFormat::W4A16G32Asym,
+        202651,
+    );
+    run_w4a16_g32_asym_isa_equivalence();
 }
 
 #[test]

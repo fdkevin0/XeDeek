@@ -102,6 +102,44 @@ struct Mxfp4G32Spec {
   }
 };
 
+struct W4A16G32AsymSpec {
+  static constexpr int kGroupSize = 32;
+  static constexpr int kKBlock = 64;
+  static constexpr int kGroupsPerKBlock = kKBlock / kGroupSize;
+  static constexpr int kPackPerU32 = 8;
+  static constexpr int kTileN = 16;
+  static constexpr int kSubsPerGroup = kGroupSize / kPackPerU32;
+  static constexpr int kSubsPerKBlock = kKBlock / kPackPerU32;
+  static constexpr int kU32PerTileGroup = 64;
+  static constexpr int kU32PerTileKBlock = 128;
+  static constexpr int kScaleMinF16PerTileGroup = 32;
+  static constexpr int kScaleMinF16PerTileKBlock = 64;
+
+  [[nodiscard]] static constexpr size_t num_k_blocks(int k) noexcept {
+    return static_cast<size_t>((k + kKBlock - 1) / kKBlock);
+  }
+
+  [[nodiscard]] static constexpr size_t padded_k_groups(int k) noexcept {
+    return num_k_blocks(k) * static_cast<size_t>(kGroupsPerKBlock);
+  }
+
+  [[nodiscard]] static constexpr size_t qweight_tile_u32_stride(int k) noexcept {
+    return num_k_blocks(k) * static_cast<size_t>(kU32PerTileKBlock);
+  }
+
+  [[nodiscard]] static constexpr size_t scale_min_tile_f16_stride(int k) noexcept {
+    return padded_k_groups(k) * static_cast<size_t>(kScaleMinF16PerTileGroup);
+  }
+
+  [[nodiscard]] static constexpr size_t qweight_u32_count(int n, int k) noexcept {
+    return static_cast<size_t>(n / kTileN) * qweight_tile_u32_stride(k);
+  }
+
+  [[nodiscard]] static constexpr size_t scale_min_f16_count(int n, int k) noexcept {
+    return static_cast<size_t>(n / kTileN) * scale_min_tile_f16_stride(k);
+  }
+};
+
 // ---------------------------------------------------------------------------
 // Host-device POD ABI structs shared with Rust (`xedeek-l0`, `xedeek-engine`).
 // All padding fields are explicit and layouts are enforced via static_assert.

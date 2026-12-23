@@ -174,8 +174,14 @@ pub(crate) fn eval_grouped_core(
     let _inference_guard = InferenceActiveGuard::acquire();
     let (x_grps, dn_grp) = (hidden / gu_fmt.group_size(), dn_fmt.group_size());
     let (mid_grps, tiles_per_mid_grp, dn_tiles) = (inter / dn_grp, dn_grp / 16, hidden / 16);
-    let (gu_qw_s, gu_sc_s) = (x_grps * gu_fmt.u32_per_tile_group(), x_grps * 16);
-    let (dn_qw_s, dn_sc_s) = (mid_grps * dn_fmt.u32_per_tile_group(), mid_grps * 16);
+    let (gu_qw_s, gu_sc_s) = (
+        gu_fmt.qweight_tile_u32_stride(hidden),
+        gu_fmt.scale_tile_f16_stride(hidden),
+    );
+    let (dn_qw_s, dn_sc_s) = (
+        dn_fmt.qweight_tile_u32_stride(inter),
+        dn_fmt.scale_tile_f16_stride(inter),
+    );
 
     let nt = pool.num_threads();
     let num_active = sc.active_groups.len();

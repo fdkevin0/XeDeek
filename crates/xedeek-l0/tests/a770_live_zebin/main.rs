@@ -12,3 +12,4 @@ mod moe_hc_router;
 mod nemochonk;
 mod nvfp4_swa_mla;
 mod refs;
+mod w4a16_g32_asym;

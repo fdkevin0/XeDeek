@@ -87,6 +87,10 @@ define_kernel_units! {
     Mla = 15 => "esimd_mla.cpp.o",
     /// Mistral 5 (`NemoChonk`) Wide Residual, GDP Householder=3 recurrence, DSA indexer/MQA-1, and router.
     NemoChonk = 16 => "esimd_nemochonk.cpp.o",
+    /// Native `W4A16_G32_ASYM` (`5.00 bpw`) dense linear and fused gate+up SwiGLU kernels.
+    W4a16G32Asym = 17 => "esimd_w4a16_g32_asym.cpp.o",
+    /// Native `W4A16_G32_ASYM` (`5.00 bpw`) MoE expert gate+up and down-projection kernels.
+    MoeW4a16G32Asym = 18 => "esimd_moe_w4a16_g32_asym.cpp.o",
 }
 
 impl KernelUnit {

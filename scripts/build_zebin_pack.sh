@@ -63,7 +63,9 @@ trap cleanup EXIT INT TERM
 
 TUS=(
   esimd_w4a16_gemv.cpp
+  esimd_w4a16_g32_asym.cpp
   esimd_moe_w4a16.cpp
+  esimd_moe_w4a16_g32_asym.cpp
   esimd_moe_w3a16.cpp
   esimd_nvfp4.cpp
   esimd_mxfp4.cpp

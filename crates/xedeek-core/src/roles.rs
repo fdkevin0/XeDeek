@@ -4,6 +4,7 @@ use crate::quant::nvfp4::Nvfp4G16Spec;
 use crate::quant::q8::Q8G128Spec;
 use crate::quant::w3a16::W3A16G64Spec;
 use crate::quant::w4a16::W4A16G128Spec;
+use crate::quant::w4a16_g32_asym::W4A16G32AsymSpec;
 use crate::CoreError;
 
 /// Packed tensor storage data type used by `xedeek-hf` and GPU/CPU kernels.
@@ -28,6 +29,8 @@ pub enum TensorDType {
     Fp8E4M3 = 7,
     /// Lossless MXFP4 (`E2M1` 4-bit nibbles, `UE8M0` group-32 scales, `4.25 bpp`).
     Mxfp4G32 = 8,
+    /// Asymmetric unsigned INT4 (`0..=15`) per-group-32 tiled layout with FP16 `(scale, min)` (`5.00 bpw`).
+    W4A16G32Asym = 9,
 }
 
 macro_rules! impl_try_from_u32 {
@@ -102,7 +105,7 @@ macro_rules! impl_quant_conversions {
 
 impl_try_from_u32!(TensorDType, "TensorDType", {
     0 => F16, 1 => F32, 2 => W4A16G128, 3 => Q8_0, 4 => U32,
-    5 => W3A16G64, 6 => Nvfp4G16, 7 => Fp8E4M3, 8 => Mxfp4G32,
+    5 => W3A16G64, 6 => Nvfp4G16, 7 => Fp8E4M3, 8 => Mxfp4G32, 9 => W4A16G32Asym,
 });
 
 /// Attention output gating activation used by Qwen3.8 models.
@@ -128,6 +131,8 @@ pub enum WeightQuant {
     /// 4-bit symmetric group-128 weights with FP16 group scales (`W4A16_G128`).
     #[default]
     W4A16G128,
+    /// 4-bit asymmetric unsigned group-32 weights with FP16 `(scale, min)` pairs (`W4A16_G32_ASYM`).
+    W4A16G32Asym,
     /// 8-bit symmetric group-128 weights with FP16 group scales (`Q8_0_G128`).
     Q8G128,
     /// 4-bit E2M1 group-16 weights with FP8 E4M3FN group scales and FP32 global scale (`NVFP4_G16`).
@@ -142,6 +147,7 @@ impl WeightQuant {
         match self {
             Self::F16 => out_features * in_features * 2,
             Self::W4A16G128 => W4A16G128Spec::qweight_u32_count(out_features, in_features) * 4,
+            Self::W4A16G32Asym => W4A16G32AsymSpec::qweight_bytes(out_features, in_features),
             Self::Q8G128 => Q8G128Spec::qweight_u32_count(out_features, in_features) * 4,
             Self::Nvfp4G16 => Nvfp4G16Spec::qweight_u32_count(out_features, in_features) * 4,
         }
@@ -154,20 +160,22 @@ impl WeightQuant {
         match self {
             Self::F16 => 0,
             Self::W4A16G128 => W4A16G128Spec::scale_f16_count(out_features, in_features) * 2,
+            Self::W4A16G32Asym => W4A16G32AsymSpec::scale_min_bytes(out_features, in_features),
             Self::Q8G128 => Q8G128Spec::scale_f16_count(out_features, in_features) * 2,
             Self::Nvfp4G16 => Nvfp4G16Spec::scale_u8_count(out_features, in_features),
         }
     }
 }
 
-impl_quant_conversions!(WeightQuant, "linear weight", "F16, W4A16G128, Q8_0, or Nvfp4G16", {
+impl_quant_conversions!(WeightQuant, "linear weight", "F16, W4A16G128, W4A16G32Asym, Q8_0, or Nvfp4G16", {
     F16 => (F16, "f16"),
     W4A16G128 => (W4A16G128, "w4a16_g128"),
+    W4A16G32Asym => (W4A16G32Asym, "w4a16_g32_asym"),
     Q8G128 => (Q8_0, "q8_g128"),
     Nvfp4G16 => (Nvfp4G16, "nvfp4_g16"),
 });
 
-/// Routed MoE expert quantization format across all engines (`W3A16G64`, `W4A16G128`, `Nvfp4G16`).
+/// Routed MoE expert quantization format across all engines (`W3A16G64`, `W4A16G128`, `W4A16G32Asym`, `Nvfp4G16`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ExpertQuant {
     /// 3-bit asymmetric group-64 (`W3A16_G64`).
@@ -175,6 +183,8 @@ pub enum ExpertQuant {
     /// 4-bit symmetric group-128 (`W4A16_G128`).
     #[default]
     W4A16G128,
+    /// 4-bit asymmetric unsigned group-32 with FP16 `(scale, min)` (`W4A16_G32_ASYM`).
+    W4A16G32Asym,
     /// 4-bit E2M1 group-16 + FP8 E4M3FN scales + FP32 global scale (`NVFP4_G16`).
     Nvfp4G16,
 }
@@ -187,6 +197,7 @@ impl ExpertQuant {
         match self {
             Self::W3A16G64 => W3A16G64Spec::qweights_bytes(out_features, in_features) / 4,
             Self::W4A16G128 => W4A16G128Spec::qweight_u32_count(out_features, in_features),
+            Self::W4A16G32Asym => W4A16G32AsymSpec::qweight_u32_count(out_features, in_features),
             Self::Nvfp4G16 => Nvfp4G16Spec::qweight_u32_count(out_features, in_features),
         }
     }
@@ -205,13 +216,15 @@ impl ExpertQuant {
         match self {
             Self::W3A16G64 => W3A16G64Spec::scales_bytes(out_features, in_features),
             Self::W4A16G128 => W4A16G128Spec::scale_f16_count(out_features, in_features) * 2,
+            Self::W4A16G32Asym => W4A16G32AsymSpec::scale_min_bytes(out_features, in_features),
             Self::Nvfp4G16 => Nvfp4G16Spec::scale_u8_count(out_features, in_features),
         }
     }
 }
 
-impl_quant_conversions!(ExpertQuant, "MoE expert", "W3A16G64, W4A16G128, or Nvfp4G16", {
+impl_quant_conversions!(ExpertQuant, "MoE expert", "W3A16G64, W4A16G128, W4A16G32Asym, or Nvfp4G16", {
     W3A16G64 => (W3A16G64, "w3a16_g64"),
     W4A16G128 => (W4A16G128, "w4a16_g128"),
+    W4A16G32Asym => (W4A16G32Asym, "w4a16_g32_asym"),
     Nvfp4G16 => (Nvfp4G16, "nvfp4_g16"),
 });

@@ -1,8 +1,8 @@
 //! Quarantined pure-Rust AVX-512/AVX2/Scalar cold-expert execution engine (`xedeek-cpu-moe`).
 //!
-//! Provides zero-copy `ReadOnlyMmap` over large HuggingFace `.safetensors` weight files,
+//! Provides zero-copy `ReadOnlyMmap` over Safetensors and GGUF weight files,
 //! physical-first `SpinPool` core pinning (`200_000` `spin_loop()` cycles before park), and
-//! `W3A16_G64` / `W4A16_G128` / mixed `W3_GU`+`W4_DN` kernels matching Intel Arc ESIMD.
+//! `W3A16_G64`, `W4A16_G128`, `W4A16_G32_ASYM`, `MXFP4_G32`, and mixed `W3_GU`+`W4_DN` kernels matching Intel Arc ESIMD.
 
 // Quarantined Zen 4 AVX-512 / AVX2 SIMD & read-only mmap boundary.
 #![allow(
@@ -24,6 +24,7 @@ pub mod spin_pool;
 pub mod types;
 mod w3a16_avx512;
 mod w4a16_avx512;
+mod w4a16_g32_asym;
 
 pub use doctor_probe::{
     read_cpu_model, run_cpu_doctor_probe, CpuDoctorReport, CpuHostInfo, CpuIsaFlags,

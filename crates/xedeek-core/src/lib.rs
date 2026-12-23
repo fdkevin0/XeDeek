@@ -45,7 +45,12 @@ pub use probe::{
     splitmix64, OpCorrectnessResult,
 };
 pub use roles::{AttnGateType, ExpertQuant, TensorDType, WeightQuant};
-pub use rope::{build_rope_cos_sin_f16, build_rope_cos_sin_f32, yarn_get_mscale, RopeYarnParams};
+pub use rope::{
+    build_rope_cos_sin_f16, build_rope_cos_sin_f16_scaled, build_rope_cos_sin_f16_with_freqs,
+    build_rope_cos_sin_f32, build_rope_cos_sin_f32_scaled, build_rope_cos_sin_f32_with_freqs,
+    compute_rope_inv_freq_scaled, compute_rope_inv_freq_with_freqs, yarn_get_mscale, RopeFreqs,
+    RopeLlama3Params, RopeYarnParams, MAX_ROPE_FREQ_LEN,
+};
 pub use util::{
     fnv1a_32, fnv1a_64, fnv1a_64_update, hex_decode, hex_decode_to_slice, hex_encode,
     hex_encode_to_slice, lexically_normalize, write_atomic, AtomicTempFile,

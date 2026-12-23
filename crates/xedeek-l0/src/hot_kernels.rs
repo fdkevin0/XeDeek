@@ -455,6 +455,29 @@ hot_kernels! {
     NemoChonkDsaRadixTopk @ NemoChonk ; sub1!(H::NemoChonkDsaRadixTopk, "launch_dsa_radix_topkE"),
     NemoChonkDsaMqa256Fwd @ NemoChonk ; sub1!(H::NemoChonkDsaMqa256Fwd, "launch_dsa_mqa256_fwdE"),
     NemoChonkDsaMqa256SplitReduce @ NemoChonk ; sub1!(H::NemoChonkDsaMqa256SplitReduce, "launch_dsa_mqa256_split_reduceE"),
+
+    // W4a16G32Asym
+    W4a16G32AsymGemvSlm { sk_idx: usize } @ W4a16G32Asym [5] => sk_idx ;
+        |t, u| t.for_sk(u, &SK_W4A16, |sk_idx| H::W4a16G32AsymGemvSlm { sk_idx }, |sk| format!("launch_w4a16_g32_asym_gemv_slmILi{sk}EE")),
+    W4a16G32AsymDpasVerify { m_idx: usize, sk_idx: usize } @ W4a16G32Asym [28] => m_idx * 4 + sk_idx ;
+        |t, u| t.for_range_sk(u, 2..=8, &SK_Q8_LINEAR, |m_idx, sk_idx| H::W4a16G32AsymDpasVerify { m_idx, sk_idx }, |m, sk| format!("launch_w4a16_g32_asym_dpas_verify_slmILi{m}ELi{sk}EE")),
+    W4a16G32AsymDpasPrefillSmall @ W4a16G32Asym ; sub1!(H::W4a16G32AsymDpasPrefillSmall, "launch_w4a16_g32_asym_dpas_prefill_smallE"),
+    W4a16G32AsymDpasPrefillSlm @ W4a16G32Asym ; sub1!(H::W4a16G32AsymDpasPrefillSlm, "launch_w4a16_g32_asym_dpas_prefill_slmE"),
+    W4a16G32AsymGateUpSiluM1 { sk_idx: usize } @ W4a16G32Asym [5] => sk_idx ;
+        |t, u| t.for_sk(u, &SK_SILU_M1, |sk_idx| H::W4a16G32AsymGateUpSiluM1 { sk_idx }, |sk| format!("launch_w4a16_g32_asym_gate_up_silu_m1ILi{sk}EE")),
+    W4a16G32AsymGateUpSiluVerify { m_idx: usize, sk_idx: usize } @ W4a16G32Asym [28] => m_idx * 4 + sk_idx ;
+        |t, u| t.for_range_sk(u, 2..=8, &SK_Q8_LINEAR, |m_idx, sk_idx| H::W4a16G32AsymGateUpSiluVerify { m_idx, sk_idx }, |m, sk| format!("launch_w4a16_g32_asym_gate_up_silu_verify_slmILi{m}ELi{sk}EE")),
+    W4a16G32AsymGateUpSiluPrefillSmall @ W4a16G32Asym ; sub1!(H::W4a16G32AsymGateUpSiluPrefillSmall, "launch_w4a16_g32_asym_gate_up_silu_prefill_smallE"),
+    W4a16G32AsymGateUpSiluPrefillSlm @ W4a16G32Asym ; sub1!(H::W4a16G32AsymGateUpSiluPrefillSlm, "launch_w4a16_g32_asym_gate_up_silu_prefill_slmE"),
+
+    // MoeW4a16G32Asym
+    MoeW4a16G32AsymGateUpSwiglu { sk_idx: usize, softcap: bool } @ MoeW4a16G32Asym [6] => sk_idx * 2 + softcap as usize ;
+        |t, u| t.for_sk_bool(u, &SK_MOE_GU, |sk_idx, softcap| H::MoeW4a16G32AsymGateUpSwiglu { sk_idx, softcap }, |sk, b| format!("launch_moe_w4a16_g32_asym_gate_up_swiglu_implILi{sk}ELb{b}EE")),
+    MoeW4a16G32AsymDownAccum { sk_idx: usize } @ MoeW4a16G32Asym [3] => sk_idx ;
+        |t, u| t.for_sk(u, &SK_MOE_DN, |sk_idx| H::MoeW4a16G32AsymDownAccum { sk_idx }, |sk| format!("launch_moe_w4a16_g32_asym_down_accum_implILi{sk}EE")),
+    MoeW4a16G32AsymGateUpSwigluGrouped { softcap: bool } @ MoeW4a16G32Asym [2] => softcap as usize ;
+        |t, u| t.for_bool(u, |softcap| H::MoeW4a16G32AsymGateUpSwigluGrouped { softcap }, |b| format!("launch_moe_w4a16_g32_asym_gate_up_swiglu_grouped_xmxILb{b}EE")),
+    MoeW4a16G32AsymDownGroupedStage1 @ MoeW4a16G32Asym ; sub1!(H::MoeW4a16G32AsymDownGroupedStage1, "launch_moe_w4a16_g32_asym_down_grouped_xmx_stage1E"),
 }
 
 impl HotKernel {

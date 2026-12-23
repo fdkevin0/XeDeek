@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use xedeek_core::quant::w3a16::W3A16G64Spec;
 use xedeek_core::quant::w4a16::W4A16G128Spec;
+use xedeek_core::quant::w4a16_g32_asym::W4A16G32AsymSpec;
 pub use xedeek_core::CpuIsaChoice;
 
 use crate::error::CpuMoeError;
@@ -13,35 +14,70 @@ use crate::error::CpuMoeError;
 pub enum MoeWeightFormat {
     /// 4-bit symmetric per-group-128 tiled layout (`W4A16_G128`).
     W4A16G128,
+    /// 4-bit asymmetric unsigned per-group-32 tiled layout (`W4A16_G32_ASYM`).
+    W4A16G32Asym,
     /// 3-bit 2+1 split-plane per-group-64 tiled layout (`W3A16_G64`).
     W3A16G64,
 }
 
 impl MoeWeightFormat {
-    /// Group size along `K` (`128` for W4A16, `64` for W3A16).
+    /// Group size along `K` (`128` for W4A16_G128, `32` for W4A16_G32_ASYM, `64` for W3A16_G64).
     #[must_use]
     pub const fn group_size(self) -> usize {
         match self {
             Self::W4A16G128 => W4A16G128Spec::GROUP_SIZE,
+            Self::W4A16G32Asym => W4A16G32AsymSpec::GROUP_SIZE,
             Self::W3A16G64 => W3A16G64Spec::GROUP_SIZE,
         }
     }
 
-    /// Quantized zero-point bias multiplier (`-8.0` for W4A16, `-4.0` for W3A16).
+    /// Precomputed per-group activation sum multiplier (`-8.0` for W4A16_G128, `+1.0` for
+    /// `W4A16_G32_ASYM` `x_sum`, `-4.0` for W3A16_G64).
     #[must_use]
     pub const fn bias_scale(self) -> f32 {
         match self {
             Self::W4A16G128 => -8.0,
+            Self::W4A16G32Asym => 1.0,
             Self::W3A16G64 => -4.0,
         }
     }
 
-    /// `u32` words per `(n_tile, k_group)` block (`256` for W4A16, `96` for W3A16).
+    /// `u32` words per `(n_tile, k_group)` block (`256` for W4A16_G128, `64` for W4A16_G32_ASYM, `96` for W3A16_G64).
     #[must_use]
     pub const fn u32_per_tile_group(self) -> usize {
         match self {
             Self::W4A16G128 => W4A16G128Spec::SUBS_PER_GROUP * W4A16G128Spec::TILE_N,
+            Self::W4A16G32Asym => W4A16G32AsymSpec::U32_PER_TILE_GROUP,
             Self::W3A16G64 => W3A16G64Spec::U32_PER_TILE_GROUP,
+        }
+    }
+
+    /// `u16` (`f16`) scale elements per `(n_tile, k_group)` (`16` for symmetric formats, `32` for `W4A16_G32_ASYM`).
+    #[must_use]
+    pub const fn sc_u16_per_tile_group(self) -> usize {
+        match self {
+            Self::W4A16G128 | Self::W3A16G64 => 16,
+            Self::W4A16G32Asym => W4A16G32AsymSpec::SCALE_MIN_F16_PER_TILE_GROUP,
+        }
+    }
+
+    /// Per-`N`-tile `u32` stride in `qweight` for reduction width `k`.
+    #[must_use]
+    pub const fn qweight_tile_u32_stride(self, k: usize) -> usize {
+        match self {
+            Self::W4A16G32Asym => W4A16G32AsymSpec::qweight_tile_u32_stride(k),
+            Self::W4A16G128 | Self::W3A16G64 => (k / self.group_size()) * self.u32_per_tile_group(),
+        }
+    }
+
+    /// Per-`N`-tile `u16` (`f16`) stride in `scales`/`scale_min` for reduction width `k`.
+    #[must_use]
+    pub const fn scale_tile_f16_stride(self, k: usize) -> usize {
+        match self {
+            Self::W4A16G32Asym => W4A16G32AsymSpec::scale_min_tile_f16_stride(k),
+            Self::W4A16G128 | Self::W3A16G64 => {
+                (k / self.group_size()) * self.sc_u16_per_tile_group()
+            }
         }
     }
 
@@ -49,6 +85,9 @@ impl MoeWeightFormat {
     pub fn validate_shape(self, n: usize, k: usize) -> Result<(), CpuMoeError> {
         match self {
             Self::W4A16G128 => xedeek_core::quant::w4a16::validate_w4a16_shape(n, k)?,
+            Self::W4A16G32Asym => {
+                xedeek_core::quant::w4a16_g32_asym::validate_w4a16_g32_asym_shape(n, k)?;
+            }
             Self::W3A16G64 => xedeek_core::quant::w3a16::validate_w3a16_shape(n, k)?,
         }
         Ok(())
@@ -59,6 +98,7 @@ impl MoeWeightFormat {
     pub const fn qweight_u32_count(self, n: usize, k: usize) -> usize {
         match self {
             Self::W4A16G128 => W4A16G128Spec::qweight_u32_count(n, k),
+            Self::W4A16G32Asym => W4A16G32AsymSpec::qweight_u32_count(n, k),
             Self::W3A16G64 => W3A16G64Spec::qweights_u32_count(n, k),
         }
     }
@@ -68,6 +108,7 @@ impl MoeWeightFormat {
     pub const fn scale_f16_count(self, n: usize, k: usize) -> usize {
         match self {
             Self::W4A16G128 => W4A16G128Spec::scale_f16_count(n, k),
+            Self::W4A16G32Asym => W4A16G32AsymSpec::scale_min_f16_count(n, k),
             Self::W3A16G64 => W3A16G64Spec::scales_f16_count(n, k),
         }
     }
@@ -262,7 +303,7 @@ pub fn resolve_cpu_moe_isa_for(fmt: MoeWeightFormat) -> CpuMoeIsa {
     }
     let policy = cpu_moe_isa_policy();
     let choice = match fmt {
-        MoeWeightFormat::W4A16G128 => policy.w4a16,
+        MoeWeightFormat::W4A16G128 | MoeWeightFormat::W4A16G32Asym => policy.w4a16,
         MoeWeightFormat::W3A16G64 => policy.w3a16,
     };
     resolve_isa_choice(choice, cpu_supports_avx512_moe(), cpu_supports_avx2_moe())
