@@ -681,15 +681,12 @@ pub fn fused_qknorm_rope_kvwrite<S: ComputeSink + ?Sized>(
         n_heads * DENSE_HEAD_DIM,
         n_kv_heads * DENSE_HEAD_DIM,
     );
-    // The ESIMD lambda captures pointers in first-use order. Q8 binds the scale
-    // before calling quantize_store_paged_kv_head128, even before the page table.
     let args = xedeek_l0::launch_args![
         i32: total_heads, opt: pos_start_dev, i32: pos_start_imm, ptr: qkv, i32: q_dim + 2 * kv_dim,
         i32: n_heads, if has_qk_norm => { opt: q_norm }, ptr: rope_cos, ptr: rope_sin,
         if has_qk_norm => { f32: eps }, ptr: q_out, i32: q_dim, i32: n_kv_heads,
         if has_qk_norm => { opt: k_norm },
-        if is_q4 => { ptr: page_table, ptr: k_pages, ptr: k_scales, i32: kv_dim, ptr: v_pages, ptr: v_scales },
-        if !is_q4 => { ptr: k_scales, ptr: page_table, ptr: k_pages, i32: kv_dim, ptr: v_scales, ptr: v_pages },
+        ptr: page_table, ptr: k_pages, ptr: k_scales, i32: kv_dim, ptr: v_pages, ptr: v_scales,
     ];
     sink.exec_2d(
         kernel,

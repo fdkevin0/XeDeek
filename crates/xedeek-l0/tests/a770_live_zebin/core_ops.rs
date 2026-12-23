@@ -1,8 +1,8 @@
 use half::f16;
 use xedeek_l0::{
-    DeviceArena, GroupCount, GroupSize, KernelCatalog, KernelUnit, L0Context, L0Runtime,
-    LaunchArgs, MiscKernels, Module, PinnedHostPool, Q8GateUpSiluArgs, Q8LinearArgs, W4a16Kernels,
-    W4a16LinearSplitArgs,
+    ComputeSink, DeviceArena, GroupCount, GroupSize, HotKernel, KernelCatalog, KernelUnit,
+    L0Context, L0Runtime, LaunchArgs, MiscKernels, Module, PinnedHostPool, Q8GateUpSiluArgs,
+    Q8LinearArgs, W4a16Kernels, W4a16LinearSplitArgs,
 };
 
 use crate::harness::{
@@ -556,5 +556,245 @@ fn dense_f16_epilogues_live() {
     let head = g.download::<f32>(logits, 16);
     assert_eq!(head[0], 1.0 + 1.0 / 4096.0);
     assert_eq!(head[15], 1.0);
+    g.finish();
+}
+
+fn ref_neox_rope_head128(
+    head_f16: &[f16],
+    norm_w: Option<&[f32]>,
+    cos_64: &[f32],
+    sin_64: &[f32],
+    eps: f32,
+) -> Vec<f32> {
+    let mut v: Vec<f32> = match norm_w {
+        Some(w) => rmsnorm_f16_to_f32(head_f16, w, eps),
+        None => head_f16.iter().map(|h| h.to_f32()).collect(),
+    };
+    let (v0, v1) = v.split_at_mut(64);
+    for d in 0..64 {
+        let (x0, x1, c, s) = (v0[d], v1[d], cos_64[d], sin_64[d]);
+        v0[d] = x0 * c - x1 * s;
+        v1[d] = x1 * c + x0 * s;
+    }
+    v
+}
+
+fn dequant_kv_q8_slot128(pages_i8: &[i8], scales_f16: &[f16], slot_off: usize) -> Vec<f32> {
+    let sc = scales_f16[slot_off].to_f32();
+    pages_i8[slot_off * 128..(slot_off + 1) * 128]
+        .iter()
+        .map(|&q| f32::from(q) * sc)
+        .collect()
+}
+
+fn dequant_kv_q4_slot128(pages_u8: &[u8], scales_f16: &[f16], slot_off: usize) -> Vec<f32> {
+    let sz: Vec<f32> = scales_f16[slot_off * 8..(slot_off + 1) * 8]
+        .iter()
+        .map(|h| h.to_f32())
+        .collect();
+    let packed = &pages_u8[slot_off * 64..(slot_off + 1) * 64];
+    let mut out = vec![0.0f32; 128];
+    for i in 0..32 {
+        let b02 = packed[i];
+        let b13 = packed[32 + i];
+        out[i] = f32::from(b02 & 0x0F) * sz[0] + sz[4];
+        out[32 + i] = f32::from(b13 & 0x0F) * sz[1] + sz[5];
+        out[64 + i] = f32::from((b02 >> 4) & 0x0F) * sz[2] + sz[6];
+        out[96 + i] = f32::from((b13 >> 4) & 0x0F) * sz[3] + sz[7];
+    }
+    out
+}
+
+fn check_fused_qknorm_rope_kvwrite_case(
+    g: &mut GpuTestCtx,
+    has_qk_norm: bool,
+    is_q4: bool,
+    use_dev_pos: bool,
+) {
+    const M: usize = 2;
+    const N_HEADS: usize = 4;
+    const N_KV_HEADS: usize = 2;
+    const HD: usize = 128;
+    const Q_DIM: usize = N_HEADS * HD;
+    const KV_DIM: usize = N_KV_HEADS * HD;
+    const QKV_DIM: usize = Q_DIM + 2 * KV_DIM;
+    const NUM_PAGES: usize = 3;
+    const POS_START: usize = 66; // logical page 1 (`66 / 64 == 1`), slots 2 and 3
+    const EPS: f32 = 1e-6;
+
+    let qkv = f16_vec(M * QKV_DIM, 23 + usize::from(has_qk_norm) * 7, 1.3);
+    let q_norm = f32_vec(HD, 101, 0.35, 0.85);
+    let k_norm = f32_vec(HD, 211, 0.35, 0.90);
+    let max_pos = POS_START + M + 2;
+    let rope_cos: Vec<f32> = (0..(max_pos * 64))
+        .map(|i| ((i as f32) * 0.017).cos())
+        .collect();
+    let rope_sin: Vec<f32> = (0..(max_pos * 64))
+        .map(|i| ((i as f32) * 0.017).sin())
+        .collect();
+    let page_table = [2i32, 1i32]; // logical page 1 -> physical page 1
+
+    let total_slots = NUM_PAGES * N_KV_HEADS * 64;
+    let page_data_bytes = total_slots * if is_q4 { 64 } else { 128 };
+    let page_scale_bytes = total_slots * if is_q4 { 16 } else { 2 };
+
+    let d_qkv = g.upload(&qkv);
+    let d_q_norm = g.upload(&q_norm);
+    let d_k_norm = g.upload(&k_norm);
+    let d_cos = g.upload(&rope_cos);
+    let d_sin = g.upload(&rope_sin);
+    let d_q_out = g.alloc_zeroed(M * Q_DIM * 2);
+    let d_k_pages = g.alloc_zeroed(page_data_bytes);
+    let d_k_scales = g.alloc_zeroed(page_scale_bytes);
+    let d_v_pages = g.alloc_zeroed(page_data_bytes);
+    let d_v_scales = g.alloc_zeroed(page_scale_bytes);
+    let d_pt = g.upload(&page_table);
+    let d_pos = g.upload(&[POS_START as i32]);
+
+    let total_heads = (N_HEADS + 2 * N_KV_HEADS) as i32;
+    let pos_imm = if use_dev_pos { 0 } else { POS_START as i32 };
+    let pos_dev = use_dev_pos.then_some(d_pos.addr);
+    let args = xedeek_l0::launch_args![
+        i32: total_heads,
+        opt: pos_dev,
+        i32: pos_imm,
+        ptr: d_qkv.addr,
+        i32: QKV_DIM as i32,
+        i32: N_HEADS as i32,
+        if has_qk_norm => { opt: Some(d_q_norm.addr) },
+        ptr: d_cos.addr,
+        ptr: d_sin.addr,
+        if has_qk_norm => { f32: EPS },
+        ptr: d_q_out.addr,
+        i32: Q_DIM as i32,
+        i32: N_KV_HEADS as i32,
+        if has_qk_norm => { opt: Some(d_k_norm.addr) },
+        ptr: d_pt.addr,
+        ptr: d_k_pages.addr,
+        ptr: d_k_scales.addr,
+        i32: KV_DIM as i32,
+        ptr: d_v_pages.addr,
+        ptr: d_v_scales.addr,
+    ];
+    let kernel = g
+        .catalog
+        .hot_kernel(HotKernel::FusedQknormRopeKvwrite { has_qk_norm, is_q4 })
+        .expect("FusedQknormRopeKvwrite");
+    g.rt.compute()
+        .unwrap()
+        .exec_2d(
+            kernel,
+            (8, 1),
+            (((total_heads + 7) / 8) as u32, M as u32),
+            &args,
+        )
+        .unwrap();
+    g.sync();
+
+    // Crucial invariant: `page_table` must NEVER be overwritten by `k_scales`.
+    assert_eq!(
+        g.download::<i32>(d_pt, page_table.len()),
+        page_table,
+        "page_table corrupted (qknorm={has_qk_norm}, is_q4={is_q4})"
+    );
+
+    let mut q_exp = Vec::with_capacity(M * Q_DIM);
+    for tok in 0..M {
+        let pos = POS_START + tok;
+        let row = &qkv[tok * QKV_DIM..(tok + 1) * QKV_DIM];
+        let (c, s) = (
+            &rope_cos[pos * 64..(pos + 1) * 64],
+            &rope_sin[pos * 64..(pos + 1) * 64],
+        );
+        for h in 0..N_HEADS {
+            let q_ref = ref_neox_rope_head128(
+                &row[h * HD..(h + 1) * HD],
+                has_qk_norm.then_some(q_norm.as_slice()),
+                c,
+                s,
+                EPS,
+            );
+            q_exp.extend(q_ref.into_iter().map(|v| f16::from_f32(v).to_f32()));
+        }
+    }
+    g.sync_assert_f16(
+        &format!("fused_q_out qknorm={has_qk_norm} q4={is_q4}"),
+        d_q_out,
+        &q_exp,
+        3e-3,
+        0.99999,
+    );
+
+    let k_sc_dl = g.download::<f16>(d_k_scales, page_scale_bytes / 2);
+    let v_sc_dl = g.download::<f16>(d_v_scales, page_scale_bytes / 2);
+    let k_pg_u8 = g.download_bytes(d_k_pages, page_data_bytes);
+    let v_pg_u8 = g.download_bytes(d_v_pages, page_data_bytes);
+    let k_pg_i8: Vec<i8> = k_pg_u8.iter().map(|&b| b as i8).collect();
+    let v_pg_i8: Vec<i8> = v_pg_u8.iter().map(|&b| b as i8).collect();
+
+    // Physical page 0 must remain completely untouched.
+    let page0_bytes = (N_KV_HEADS * 64) * if is_q4 { 64 } else { 128 };
+    assert!(k_pg_u8[..page0_bytes].iter().all(|&b| b == 0));
+    assert!(v_pg_u8[..page0_bytes].iter().all(|&b| b == 0));
+
+    let (tol, min_cos) = if is_q4 { (0.22, 0.996) } else { (0.03, 0.9999) };
+    for tok in 0..M {
+        let pos = POS_START + tok;
+        let slot = pos % 64;
+        let row = &qkv[tok * QKV_DIM..(tok + 1) * QKV_DIM];
+        let (c, s) = (
+            &rope_cos[pos * 64..(pos + 1) * 64],
+            &rope_sin[pos * 64..(pos + 1) * 64],
+        );
+        for kvh in 0..N_KV_HEADS {
+            let slot_off = (N_KV_HEADS + kvh) * 64 + slot; // physical page 1
+            let k_ref = ref_neox_rope_head128(
+                &row[Q_DIM + kvh * HD..Q_DIM + (kvh + 1) * HD],
+                has_qk_norm.then_some(k_norm.as_slice()),
+                c,
+                s,
+                EPS,
+            );
+            let v_ref: Vec<f32> = row[Q_DIM + KV_DIM + kvh * HD..Q_DIM + KV_DIM + (kvh + 1) * HD]
+                .iter()
+                .map(|h| h.to_f32())
+                .collect();
+            let (k_got, v_got) = if is_q4 {
+                (
+                    dequant_kv_q4_slot128(&k_pg_u8, &k_sc_dl, slot_off),
+                    dequant_kv_q4_slot128(&v_pg_u8, &v_sc_dl, slot_off),
+                )
+            } else {
+                (
+                    dequant_kv_q8_slot128(&k_pg_i8, &k_sc_dl, slot_off),
+                    dequant_kv_q8_slot128(&v_pg_i8, &v_sc_dl, slot_off),
+                )
+            };
+            assert_parity(
+                &format!("fused_k_kv qknorm={has_qk_norm} q4={is_q4} tok={tok} kvh={kvh}"),
+                &k_got,
+                &k_ref,
+                tol,
+                min_cos,
+            );
+            assert_parity(
+                &format!("fused_v_kv qknorm={has_qk_norm} q4={is_q4} tok={tok} kvh={kvh}"),
+                &v_got,
+                &v_ref,
+                tol,
+                min_cos,
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires live Intel Arc A770 GPU"]
+fn live_a770_fused_qknorm_rope_kvwrite_all_4_variants_preserve_page_table() {
+    let mut g = GpuTestCtx::new();
+    check_fused_qknorm_rope_kvwrite_case(&mut g, false, false, false);
+    check_fused_qknorm_rope_kvwrite_case(&mut g, true, false, true);
+    check_fused_qknorm_rope_kvwrite_case(&mut g, false, true, true);
+    check_fused_qknorm_rope_kvwrite_case(&mut g, true, true, false);
     g.finish();
 }
