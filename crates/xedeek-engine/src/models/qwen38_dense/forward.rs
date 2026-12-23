@@ -13,7 +13,10 @@ use crate::models::causal::{
 use crate::models::nvme_cache::{restore_paged_kv_with_buffers, save_device_segments, SegmentSrc};
 use crate::EngineError;
 
-use super::loader::{GdnSpecRollback, Qwen38DenseTarget};
+use super::loader::{
+    GdnSpecRollback, Q38FullAttnLayerWeights, Q38GdnLayerWeights, Q38TokenMixer, Q38Workspace,
+    Qwen38DenseTarget,
+};
 
 impl PagedForwardTarget for Qwen38DenseTarget {
     fn paged_io(&mut self) -> PagedIo<'_> {
@@ -343,36 +346,11 @@ impl Qwen38DenseTarget {
     }
 
     fn run_layers(&mut self, m: usize, mode: Q38ExecMode<'_>) -> Result<(), EngineError> {
-        let (m_i32, hidden, inter) = (
+        let (m_i32, hidden, inter, eps) = (
             m as i32,
             self.cfg.hidden_size as i32,
             self.cfg.intermediate_size as i32,
-        );
-        let (n_heads, n_kv, eps) = (
-            self.cfg.num_attention_heads as i32,
-            self.cfg.num_key_value_heads as i32,
             self.cfg.rms_norm_eps,
-        );
-        let (q_dim_u, kv_dim_u, qkv_dim_u) = (
-            self.cfg.q_dim() as usize,
-            self.cfg.kv_dim() as usize,
-            self.cfg.qkv_dim() as usize,
-        );
-        let (q_dim, kv_dim) = (q_dim_u as i32, kv_dim_u as i32);
-        let (gdn_kh, gdn_vh_u, gdn_qkv_u, gdn_v_u, gdn_hd) = (
-            self.cfg.gdn_num_k_heads as i32,
-            self.cfg.gdn_num_v_heads as usize,
-            self.cfg.gdn_qkv_dim() as usize,
-            self.cfg.gdn_v_dim() as usize,
-            self.cfg.gdn_head_dim as i32,
-        );
-        let (gdn_vh, gdn_qkv) = (gdn_vh_u as i32, gdn_qkv_u as i32);
-        let q_scale = 1.0f32 / (gdn_hd as f32).sqrt();
-        let conv_stride = 4u64 * (gdn_qkv_u as u64) * 2;
-        let rec_stride = (gdn_vh_u as u64) * (gdn_hd as u64) * (gdn_hd as u64) * 4;
-        let (cos_addr, sin_addr) = (
-            self.ws.d_rope_cos.device_addr(),
-            self.ws.d_rope_sin.device_addr(),
         );
         let capture_aux = matches!(
             mode,
@@ -399,302 +377,31 @@ impl Qwen38DenseTarget {
                 eps,
             )?;
 
-            if lw.is_gdn {
-                let gl = lw.gdn_layer_idx;
-                let record_replay = matches!(
+            match &lw.mixer {
+                Q38TokenMixer::Gdn(gdn) => dispatch_gdn_mixer(
+                    &self.catalog,
+                    list,
+                    &self.cfg,
+                    &self.ws,
+                    &self.d_gdn_conv_states,
+                    &self.d_gdn_rec_states,
+                    self.spec_rollback.as_ref(),
+                    gdn,
+                    m,
                     mode,
-                    Q38ExecMode::Single {
-                        record_replay: true,
-                        ..
-                    }
-                );
-                let (qkv_dst, a_dst, b_dst) = match (record_replay, self.spec_rollback.as_ref()) {
-                    (true, Some(rb)) => (
-                        rb.d_replay_qkv.device_addr() + (gl * MAX_VERIFY_M * gdn_qkv_u * 2) as u64,
-                        rb.d_replay_a.device_addr() + (gl * MAX_VERIFY_M * gdn_vh_u * 2) as u64,
-                        rb.d_replay_b.device_addr() + (gl * MAX_VERIFY_M * gdn_vh_u * 2) as u64,
-                    ),
-                    _ => (
-                        self.ws.d_gdn_qkv.addr,
-                        self.ws.d_gdn_a.addr,
-                        self.ws.d_gdn_b.addr,
-                    ),
-                };
-                dispatch_gdn_qkv_z(
-                    &self.catalog,
-                    list,
-                    &lw.gdn_qkv,
-                    Some(&lw.gdn_z),
-                    self.ws.d_norm.addr,
-                    qkv_dst,
-                    self.ws.d_gdn_z.addr,
-                    m_i32,
-                )?;
-                gdn_ab_proj_f16(
-                    &self.catalog,
-                    list,
-                    self.ws.d_norm.addr,
-                    lw.gdn_a_w.addr,
-                    lw.gdn_b_w.addr,
-                    a_dst,
-                    b_dst,
-                    gdn_vh,
-                    hidden,
-                    m_i32,
-                )?;
-
-                let gdn = GdnKernels::new(&self.catalog);
-                let mut run_gdn = |slot: usize,
-                                   pos: i32,
-                                   cnt: i32,
-                                   qkv_a: u64,
-                                   conv_a: u64,
-                                   z_a: u64,
-                                   a_a: u64,
-                                   b_a: u64,
-                                   out_a: u64|
-                 -> Result<(), EngineError> {
-                    let conv_st =
-                        self.d_gdn_conv_states[slot].device_addr() + (gl as u64) * conv_stride;
-                    let rec_st =
-                        self.d_gdn_rec_states[slot].device_addr() + (gl as u64) * rec_stride;
-                    gdn.gdn_conv1d_silu(
-                        list,
-                        &xedeek_l0::GdnConv1dArgs {
-                            qkv_in: qkv_a,
-                            conv_w: lw.gdn_conv_w.addr,
-                            conv_bias: None,
-                            conv_state: conv_st,
-                            qkv_out: conv_a,
-                            m: cnt,
-                            channels: gdn_qkv,
-                            ring_pos_imm: pos,
-                            ring_pos_dev: None,
-                        },
-                        None,
-                        &[],
-                    )?;
-                    if cnt > 1 {
-                        gdn_chunked_prefill(
-                            &self.catalog,
-                            list,
-                            conv_a,
-                            Some(z_a),
-                            a_a,
-                            b_a,
-                            lw.gdn_a_log.addr,
-                            lw.gdn_dt_bias.addr,
-                            lw.gdn_norm_w.addr,
-                            rec_st,
-                            out_a,
-                            cnt,
-                            gdn_kh,
-                            gdn_vh,
-                            eps,
-                            q_scale,
-                            AttnGateType::Swish,
-                        )?;
-                    } else {
-                        gdn.gdn_recurrent_step(
-                            list,
-                            &xedeek_l0::GdnRecurrentArgs {
-                                qkv_conv: conv_a,
-                                z: Some(z_a),
-                                a: a_a,
-                                b: b_a,
-                                a_log: lw.gdn_a_log.addr,
-                                dt_bias: lw.gdn_dt_bias.addr,
-                                norm_w: lw.gdn_norm_w.addr,
-                                rec_state: rec_st,
-                                out: out_a,
-                                m: cnt,
-                                num_k_heads: gdn_kh,
-                                num_v_heads: gdn_vh,
-                                eps,
-                                q_scale,
-                                gate_type: AttnGateType::Swish,
-                            },
-                            None,
-                            &[],
-                        )?;
-                    }
-                    Ok(())
-                };
-                match mode {
-                    Q38ExecMode::Single {
-                        slot, pos_start, ..
-                    } => run_gdn(
-                        slot,
-                        pos_start as i32,
-                        m_i32,
-                        qkv_dst,
-                        self.ws.d_gdn_qkv_conv.addr,
-                        self.ws.d_gdn_z.addr,
-                        a_dst,
-                        b_dst,
-                        self.ws.d_gdn_out.addr,
-                    )?,
-                    Q38ExecMode::Multi { slots, positions } => {
-                        for i in 0..m {
-                            run_gdn(
-                                slots[i],
-                                positions[i] as i32,
-                                1,
-                                self.ws.d_gdn_qkv.offset_bytes(i * gdn_qkv_u * 2).addr,
-                                self.ws.d_gdn_qkv_conv.offset_bytes(i * gdn_qkv_u * 2).addr,
-                                self.ws.d_gdn_z.offset_bytes(i * gdn_v_u * 2).addr,
-                                self.ws.d_gdn_a.offset_bytes(i * gdn_vh_u * 2).addr,
-                                self.ws.d_gdn_b.offset_bytes(i * gdn_vh_u * 2).addr,
-                                self.ws.d_gdn_out.offset_bytes(i * gdn_v_u * 2).addr,
-                            )?;
-                        }
-                    }
-                }
-                lw.gdn_out.linear_f16_residual(
-                    &self.catalog,
-                    list,
-                    self.ws.d_gdn_out.addr,
-                    self.ws.d_residual.addr,
-                    m_i32,
-                    Some(self.ws.d_residual.addr),
-                )?;
-            } else {
-                let kv_l = self.kv.layer(lw.kv_layer_idx)?;
-                let (kp, ks, vp, vs) = (
-                    kv_l.k_pages_addr(),
-                    kv_l.k_scales_addr(),
-                    kv_l.v_pages_addr(),
-                    kv_l.v_scales_addr(),
-                );
-                lw.qkv.dispatch_arena(
+                )?,
+                Q38TokenMixer::FullAttn(attn) => dispatch_full_attn_mixer(
                     &self.catalog,
                     &mut self.ws_arena,
                     list,
-                    self.ws.d_norm.addr,
-                    self.ws.d_qkv,
-                    self.ws.d_qkv_planar,
-                    m_i32,
-                    q_dim,
-                    kv_dim,
-                    hidden,
-                )?;
-                lw.attn_gate.linear_f16(
-                    &self.catalog,
-                    list,
-                    self.ws.d_norm.addr,
-                    self.ws.d_attn_gate.addr,
-                    m_i32,
-                )?;
-                let attn = AttnKernels::new(&self.catalog);
-                let mut run_full = |slot: usize,
-                                    pos: i32,
-                                    cnt: i32,
-                                    qkv_a: u64,
-                                    qrot_a: u64,
-                                    gate_a: u64,
-                                    out_a: u64|
-                 -> Result<(), EngineError> {
-                    let pt = self.kv.page_table_addr_slot(slot);
-                    let kv = xedeek_l0::PagedKvBufs {
-                        k_pages: kp,
-                        k_scales: ks,
-                        v_pages: vp,
-                        v_scales: vs,
-                        page_table: pt,
-                    };
-                    attn.qknorm_prope_kvwrite(
-                        list,
-                        &xedeek_l0::QknormPropeKvwriteArgs {
-                            qkv: qkv_a,
-                            q_norm: Some(lw.q_norm.addr),
-                            k_norm: Some(lw.k_norm.addr),
-                            rope_cos: cos_addr,
-                            rope_sin: sin_addr,
-                            q_out: qrot_a,
-                            kv,
-                            m: cnt,
-                            pos_start_imm: pos,
-                            pos_start_dev: None,
-                            n_heads,
-                            n_kv_heads: n_kv,
-                            eps,
-                        },
-                        None,
-                        &[],
-                    )?;
-                    if cnt > 8 {
-                        gqa_prefill_256(
-                            &self.catalog,
-                            list,
-                            qrot_a,
-                            Some(gate_a),
-                            kp,
-                            ks,
-                            vp,
-                            vs,
-                            pt,
-                            out_a,
-                            cnt,
-                            pos,
-                            n_heads,
-                            n_kv,
-                            self.full_gate_type,
-                        )?;
-                    } else {
-                        attn.gqa_decode_256(
-                            list,
-                            &xedeek_l0::GqaDecode256Args {
-                                q_rot: qrot_a,
-                                attn_gate: Some(gate_a),
-                                kv,
-                                attn_out: out_a,
-                                m: cnt,
-                                pos_start_imm: pos,
-                                pos_start_dev: None,
-                                n_heads,
-                                n_kv_heads: n_kv,
-                                gate_type: self.full_gate_type,
-                            },
-                            None,
-                            &[],
-                        )?;
-                    }
-                    Ok(())
-                };
-                match mode {
-                    Q38ExecMode::Single {
-                        slot, pos_start, ..
-                    } => run_full(
-                        slot,
-                        pos_start as i32,
-                        m_i32,
-                        self.ws.d_qkv.addr,
-                        self.ws.d_q_rot.addr,
-                        self.ws.d_attn_gate.addr,
-                        self.ws.d_attn_out.addr,
-                    )?,
-                    Q38ExecMode::Multi { slots, positions } => {
-                        for i in 0..m {
-                            run_full(
-                                slots[i],
-                                positions[i] as i32,
-                                1,
-                                self.ws.d_qkv.offset_bytes(i * qkv_dim_u * 2).addr,
-                                self.ws.d_q_rot.offset_bytes(i * q_dim_u * 2).addr,
-                                self.ws.d_attn_gate.offset_bytes(i * q_dim_u * 2).addr,
-                                self.ws.d_attn_out.offset_bytes(i * q_dim_u * 2).addr,
-                            )?;
-                        }
-                    }
-                }
-                lw.o_proj.linear_f16_residual(
-                    &self.catalog,
-                    list,
-                    self.ws.d_attn_out.addr,
-                    self.ws.d_residual.addr,
-                    m_i32,
-                    Some(self.ws.d_residual.addr),
-                )?;
+                    &self.cfg,
+                    &self.kv,
+                    &self.ws,
+                    self.full_gate_type,
+                    attn,
+                    m,
+                    mode,
+                )?,
             }
 
             lw.mlp.dispatch(
@@ -723,4 +430,346 @@ impl Qwen38DenseTarget {
         }
         Ok(())
     }
+}
+
+fn dispatch_gdn_mixer(
+    catalog: &xedeek_l0::KernelCatalog,
+    list: &mut xedeek_l0::ImmediateList,
+    cfg: &xedeek_core::ModelConfig,
+    ws: &Q38Workspace,
+    d_gdn_conv_states: &[xedeek_l0::DeviceBuffer],
+    d_gdn_rec_states: &[xedeek_l0::DeviceBuffer],
+    spec_rollback: Option<&GdnSpecRollback>,
+    gdn_w: &Q38GdnLayerWeights,
+    m: usize,
+    mode: Q38ExecMode<'_>,
+) -> Result<(), EngineError> {
+    let (m_i32, hidden, eps) = (m as i32, cfg.hidden_size as i32, cfg.rms_norm_eps);
+    let (gdn_kh, gdn_vh_u, gdn_qkv_u, gdn_v_u, gdn_hd) = (
+        cfg.gdn_num_k_heads as i32,
+        cfg.gdn_num_v_heads as usize,
+        cfg.gdn_qkv_dim() as usize,
+        cfg.gdn_v_dim() as usize,
+        cfg.gdn_head_dim as i32,
+    );
+    let (gdn_vh, gdn_qkv) = (gdn_vh_u as i32, gdn_qkv_u as i32);
+    let q_scale = 1.0f32 / (gdn_hd as f32).sqrt();
+    let conv_stride = 4u64 * (gdn_qkv_u as u64) * 2;
+    let rec_stride = (gdn_vh_u as u64) * (gdn_hd as u64) * (gdn_hd as u64) * 4;
+    let gl = gdn_w.gdn_layer_idx;
+    let record_replay = matches!(
+        mode,
+        Q38ExecMode::Single {
+            record_replay: true,
+            ..
+        }
+    );
+    let (qkv_dst, a_dst, b_dst) = match (record_replay, spec_rollback) {
+        (true, Some(rb)) => (
+            rb.d_replay_qkv.device_addr() + (gl * MAX_VERIFY_M * gdn_qkv_u * 2) as u64,
+            rb.d_replay_a.device_addr() + (gl * MAX_VERIFY_M * gdn_vh_u * 2) as u64,
+            rb.d_replay_b.device_addr() + (gl * MAX_VERIFY_M * gdn_vh_u * 2) as u64,
+        ),
+        _ => (ws.d_gdn_qkv.addr, ws.d_gdn_a.addr, ws.d_gdn_b.addr),
+    };
+    dispatch_gdn_qkv_z(
+        catalog,
+        list,
+        &gdn_w.qkv,
+        Some(&gdn_w.z),
+        ws.d_norm.addr,
+        qkv_dst,
+        ws.d_gdn_z.addr,
+        m_i32,
+    )?;
+    gdn_ab_proj_f16(
+        catalog,
+        list,
+        ws.d_norm.addr,
+        gdn_w.a_w.addr,
+        gdn_w.b_w.addr,
+        a_dst,
+        b_dst,
+        gdn_vh,
+        hidden,
+        m_i32,
+    )?;
+
+    let gdn = GdnKernels::new(catalog);
+    let mut run_gdn = |slot: usize,
+                       pos: i32,
+                       cnt: i32,
+                       qkv_a: u64,
+                       conv_a: u64,
+                       z_a: u64,
+                       a_a: u64,
+                       b_a: u64,
+                       out_a: u64|
+     -> Result<(), EngineError> {
+        let conv_st = d_gdn_conv_states[slot].device_addr() + (gl as u64) * conv_stride;
+        let rec_st = d_gdn_rec_states[slot].device_addr() + (gl as u64) * rec_stride;
+        gdn.gdn_conv1d_silu(
+            list,
+            &xedeek_l0::GdnConv1dArgs {
+                qkv_in: qkv_a,
+                conv_w: gdn_w.conv_w.addr,
+                conv_bias: None,
+                conv_state: conv_st,
+                qkv_out: conv_a,
+                m: cnt,
+                channels: gdn_qkv,
+                ring_pos_imm: pos,
+                ring_pos_dev: None,
+            },
+            None,
+            &[],
+        )?;
+        if cnt > 1 {
+            gdn_chunked_prefill(
+                catalog,
+                list,
+                conv_a,
+                Some(z_a),
+                a_a,
+                b_a,
+                gdn_w.a_log.addr,
+                gdn_w.dt_bias.addr,
+                gdn_w.norm_w.addr,
+                rec_st,
+                out_a,
+                cnt,
+                gdn_kh,
+                gdn_vh,
+                eps,
+                q_scale,
+                AttnGateType::Swish,
+            )?;
+        } else {
+            gdn.gdn_recurrent_step(
+                list,
+                &xedeek_l0::GdnRecurrentArgs {
+                    qkv_conv: conv_a,
+                    z: Some(z_a),
+                    a: a_a,
+                    b: b_a,
+                    a_log: gdn_w.a_log.addr,
+                    dt_bias: gdn_w.dt_bias.addr,
+                    norm_w: gdn_w.norm_w.addr,
+                    rec_state: rec_st,
+                    out: out_a,
+                    m: cnt,
+                    num_k_heads: gdn_kh,
+                    num_v_heads: gdn_vh,
+                    eps,
+                    q_scale,
+                    gate_type: AttnGateType::Swish,
+                },
+                None,
+                &[],
+            )?;
+        }
+        Ok(())
+    };
+    match mode {
+        Q38ExecMode::Single {
+            slot, pos_start, ..
+        } => run_gdn(
+            slot,
+            pos_start as i32,
+            m_i32,
+            qkv_dst,
+            ws.d_gdn_qkv_conv.addr,
+            ws.d_gdn_z.addr,
+            a_dst,
+            b_dst,
+            ws.d_gdn_out.addr,
+        )?,
+        Q38ExecMode::Multi { slots, positions } => {
+            for i in 0..m {
+                run_gdn(
+                    slots[i],
+                    positions[i] as i32,
+                    1,
+                    ws.d_gdn_qkv.offset_bytes(i * gdn_qkv_u * 2).addr,
+                    ws.d_gdn_qkv_conv.offset_bytes(i * gdn_qkv_u * 2).addr,
+                    ws.d_gdn_z.offset_bytes(i * gdn_v_u * 2).addr,
+                    ws.d_gdn_a.offset_bytes(i * gdn_vh_u * 2).addr,
+                    ws.d_gdn_b.offset_bytes(i * gdn_vh_u * 2).addr,
+                    ws.d_gdn_out.offset_bytes(i * gdn_v_u * 2).addr,
+                )?;
+            }
+        }
+    }
+    gdn_w
+        .out
+        .linear_f16_residual(
+            catalog,
+            list,
+            ws.d_gdn_out.addr,
+            ws.d_residual.addr,
+            m_i32,
+            Some(ws.d_residual.addr),
+        )
+        .map_err(EngineError::from)
+}
+
+fn dispatch_full_attn_mixer(
+    catalog: &xedeek_l0::KernelCatalog,
+    ws_arena: &mut xedeek_l0::DeviceArena,
+    list: &mut xedeek_l0::ImmediateList,
+    cfg: &xedeek_core::ModelConfig,
+    kv_cache: &crate::kv::paged::PagedKvDevice,
+    ws: &Q38Workspace,
+    full_gate_type: AttnGateType,
+    attn_w: &Q38FullAttnLayerWeights,
+    m: usize,
+    mode: Q38ExecMode<'_>,
+) -> Result<(), EngineError> {
+    let (m_i32, hidden, eps) = (m as i32, cfg.hidden_size as i32, cfg.rms_norm_eps);
+    let (n_heads, n_kv) = (
+        cfg.num_attention_heads as i32,
+        cfg.num_key_value_heads as i32,
+    );
+    let (q_dim_u, kv_dim_u, qkv_dim_u) = (
+        cfg.q_dim() as usize,
+        cfg.kv_dim() as usize,
+        cfg.qkv_dim() as usize,
+    );
+    let (q_dim, kv_dim) = (q_dim_u as i32, kv_dim_u as i32);
+    let (cos_addr, sin_addr) = (ws.d_rope_cos.device_addr(), ws.d_rope_sin.device_addr());
+    let kv_l = kv_cache.layer(attn_w.kv_layer_idx)?;
+    let (kp, ks, vp, vs) = (
+        kv_l.k_pages_addr(),
+        kv_l.k_scales_addr(),
+        kv_l.v_pages_addr(),
+        kv_l.v_scales_addr(),
+    );
+    attn_w.qkv.dispatch_arena(
+        catalog,
+        ws_arena,
+        list,
+        ws.d_norm.addr,
+        ws.d_qkv,
+        ws.d_qkv_planar,
+        m_i32,
+        q_dim,
+        kv_dim,
+        hidden,
+    )?;
+    attn_w
+        .attn_gate
+        .linear_f16(catalog, list, ws.d_norm.addr, ws.d_attn_gate.addr, m_i32)?;
+    let attn = AttnKernels::new(catalog);
+    let mut run_full = |slot: usize,
+                        pos: i32,
+                        cnt: i32,
+                        qkv_a: u64,
+                        qrot_a: u64,
+                        gate_a: u64,
+                        out_a: u64|
+     -> Result<(), EngineError> {
+        let pt = kv_cache.page_table_addr_slot(slot);
+        let kv = xedeek_l0::PagedKvBufs {
+            k_pages: kp,
+            k_scales: ks,
+            v_pages: vp,
+            v_scales: vs,
+            page_table: pt,
+        };
+        attn.qknorm_prope_kvwrite(
+            list,
+            &xedeek_l0::QknormPropeKvwriteArgs {
+                qkv: qkv_a,
+                q_norm: Some(attn_w.q_norm.addr),
+                k_norm: Some(attn_w.k_norm.addr),
+                rope_cos: cos_addr,
+                rope_sin: sin_addr,
+                q_out: qrot_a,
+                kv,
+                m: cnt,
+                pos_start_imm: pos,
+                pos_start_dev: None,
+                n_heads,
+                n_kv_heads: n_kv,
+                eps,
+            },
+            None,
+            &[],
+        )?;
+        if cnt > 8 {
+            gqa_prefill_256(
+                catalog,
+                list,
+                qrot_a,
+                Some(gate_a),
+                kp,
+                ks,
+                vp,
+                vs,
+                pt,
+                out_a,
+                cnt,
+                pos,
+                n_heads,
+                n_kv,
+                full_gate_type,
+            )?;
+        } else {
+            attn.gqa_decode_256(
+                list,
+                &xedeek_l0::GqaDecode256Args {
+                    q_rot: qrot_a,
+                    attn_gate: Some(gate_a),
+                    kv,
+                    attn_out: out_a,
+                    m: cnt,
+                    pos_start_imm: pos,
+                    pos_start_dev: None,
+                    n_heads,
+                    n_kv_heads: n_kv,
+                    gate_type: full_gate_type,
+                },
+                None,
+                &[],
+            )?;
+        }
+        Ok(())
+    };
+    match mode {
+        Q38ExecMode::Single {
+            slot, pos_start, ..
+        } => run_full(
+            slot,
+            pos_start as i32,
+            m_i32,
+            ws.d_qkv.addr,
+            ws.d_q_rot.addr,
+            ws.d_attn_gate.addr,
+            ws.d_attn_out.addr,
+        )?,
+        Q38ExecMode::Multi { slots, positions } => {
+            for i in 0..m {
+                run_full(
+                    slots[i],
+                    positions[i] as i32,
+                    1,
+                    ws.d_qkv.offset_bytes(i * qkv_dim_u * 2).addr,
+                    ws.d_q_rot.offset_bytes(i * q_dim_u * 2).addr,
+                    ws.d_attn_gate.offset_bytes(i * q_dim_u * 2).addr,
+                    ws.d_attn_out.offset_bytes(i * q_dim_u * 2).addr,
+                )?;
+            }
+        }
+    }
+    attn_w
+        .o_proj
+        .linear_f16_residual(
+            catalog,
+            list,
+            ws.d_attn_out.addr,
+            ws.d_residual.addr,
+            m_i32,
+            Some(ws.d_residual.addr),
+        )
+        .map_err(EngineError::from)
 }

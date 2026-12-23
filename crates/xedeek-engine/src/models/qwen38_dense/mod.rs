@@ -31,12 +31,9 @@ impl CausalTarget for Qwen38DenseTarget {
         let moe_quant = dense_weight_label(
             head,
             self.layers.iter().flat_map(|lw| {
+                let [p0, p1, p2] = lw.mixer.projection_quants();
                 let [gu, dn] = lw.mlp.formats();
-                if lw.is_gdn {
-                    [lw.gdn_qkv.quant, lw.gdn_z.quant, lw.gdn_out.quant, gu, dn]
-                } else {
-                    [lw.qkv.quant, lw.attn_gate.quant, lw.o_proj.quant, gu, dn]
-                }
+                [p0, p1, p2, gu, dn]
             }),
         );
         ModelRuntimeInfo {
@@ -131,5 +128,91 @@ mod tests {
         assert_eq!(rec_b, 48 * 48 * 128 * 128 * 4);
         assert_eq!(conv_b * MAX_QWEN38_DENSE_BATCH_SIZE, 15_728_640);
         assert_eq!(rec_b * MAX_QWEN38_DENSE_BATCH_SIZE, 603_979_776);
+    }
+
+    #[test]
+    fn qwen38_token_mixer_enum_quants_and_replay_table_encode() {
+        use loader::{
+            encode_gdn_replay_layer_ptrs, Q38FullAttnLayerWeights, Q38GdnLayerWeights,
+            Q38LayerWeights, Q38TokenMixer,
+        };
+        use xedeek_l0::GdnReplayLayerPtrs;
+
+        use crate::causal_target::DevSlice;
+        use crate::linear_dispatch::LinearWeight;
+        use crate::models::loader::{DenseMlpWeights, QkvWeight};
+
+        let make_lin = |quant| LinearWeight {
+            quant,
+            ..LinearWeight::default()
+        };
+        let gdn_layer = Q38LayerWeights {
+            attn_norm: DevSlice::null(),
+            mlp_norm: DevSlice::null(),
+            mlp: DenseMlpWeights::default(),
+            mixer: Q38TokenMixer::Gdn(Q38GdnLayerWeights {
+                gdn_layer_idx: 0,
+                qkv: make_lin(WeightQuant::W4A16G128),
+                z: make_lin(WeightQuant::W4A16G128),
+                a_w: DevSlice::null(),
+                b_w: DevSlice::null(),
+                conv_w: DevSlice {
+                    addr: 0x1111_0000,
+                    ..DevSlice::null()
+                },
+                a_log: DevSlice {
+                    addr: 0x2222_0000,
+                    ..DevSlice::null()
+                },
+                dt_bias: DevSlice {
+                    addr: 0x3333_0000,
+                    ..DevSlice::null()
+                },
+                norm_w: DevSlice::null(),
+                out: make_lin(WeightQuant::Nvfp4G16),
+            }),
+        };
+        let full_layer = Q38LayerWeights {
+            attn_norm: DevSlice::null(),
+            mlp_norm: DevSlice::null(),
+            mlp: DenseMlpWeights::default(),
+            mixer: Q38TokenMixer::FullAttn(Q38FullAttnLayerWeights {
+                kv_layer_idx: 0,
+                qkv: QkvWeight {
+                    quant: WeightQuant::F16,
+                    ..QkvWeight::default()
+                },
+                attn_gate: make_lin(WeightQuant::W4A16G128),
+                q_norm: DevSlice::null(),
+                k_norm: DevSlice::null(),
+                o_proj: make_lin(WeightQuant::W4A16G128),
+            }),
+        };
+
+        assert_eq!(
+            gdn_layer.mixer.projection_quants(),
+            [
+                WeightQuant::W4A16G128,
+                WeightQuant::W4A16G128,
+                WeightQuant::Nvfp4G16,
+            ]
+        );
+        assert_eq!(
+            full_layer.mixer.projection_quants(),
+            [
+                WeightQuant::F16,
+                WeightQuant::W4A16G128,
+                WeightQuant::W4A16G128,
+            ]
+        );
+
+        let encoded = encode_gdn_replay_layer_ptrs(&[gdn_layer, full_layer], 1);
+        let expected = GdnReplayLayerPtrs {
+            conv_w: 0x1111_0000,
+            a_log: 0x2222_0000,
+            dt_bias: 0x3333_0000,
+        }
+        .to_le_bytes();
+        assert_eq!(encoded.as_slice(), expected.as_slice());
     }
 }
