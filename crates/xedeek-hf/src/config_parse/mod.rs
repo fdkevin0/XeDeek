@@ -3,6 +3,7 @@
 //! Performs **Pass 1** inspection in `< 5 ms` without reading weight payload bytes.
 
 pub(crate) mod draft_parse;
+mod manifest;
 pub mod precision;
 pub mod sniffer;
 
@@ -15,12 +16,12 @@ use xedeek_core::{
     NemoChonkMixerKind, TensorDType, NEMOCHONK_MAX_BLOCKS,
 };
 
-pub use crate::manifest::{
+pub use self::manifest::{
     compute_hf_dir_fingerprint, parse_fp8_block_size, HfDirManifest, HfDraftFamily,
     HfDynamicHcMeta, HfPleDtype, HfPleMeta, HfPleShardSpan, PleRamQuant, EXPECTED_MTP_TENSORS,
     VISUAL_PREFIX,
 };
-use crate::manifest::{
+use self::manifest::{
     parse_raw_hf_config, raw_fp8_block_size, raw_model_type, raw_partial_rotary_dim,
     raw_rope_theta, raw_rope_yarn, raw_text, read_config_json, req_u32, sum_safetensors_bytes,
     BoolOrU32, EosTokenId, RawHfConfig,
@@ -171,6 +172,9 @@ pub fn detect_draft_family(hf_dir: &Path) -> Result<HfDraftFamily, HfError> {
 /// Returns `true` if `hf_dir` contains Qwen3-VL / Qwen4 `model.visual.*` tensors.
 #[must_use]
 pub fn dir_has_vision_weights(hf_dir: &Path) -> bool {
+    if crate::gguf::is_gguf_model_path(hf_dir) {
+        return false;
+    }
     SafetensorsLoader::open_path(hf_dir).is_ok_and(|l| {
         l.tensor_names()
             .iter()
@@ -208,12 +212,16 @@ fn loader_has_embedded_mtp(loader: &SafetensorsLoader) -> bool {
 /// Returns `true` if `hf_dir` contains Qwen4 Native `mtp.*` weights.
 #[must_use]
 pub fn dir_has_embedded_mtp(hf_dir: &Path) -> bool {
-    SafetensorsLoader::open(hf_dir).is_ok_and(|l| loader_has_embedded_mtp(&l))
+    !crate::gguf::is_gguf_model_path(hf_dir)
+        && SafetensorsLoader::open(hf_dir).is_ok_and(|l| loader_has_embedded_mtp(&l))
 }
 
 /// Returns `true` if `path` contains Inkling-2-Mini 3-layer DSpark MTP weights.
 #[must_use]
 pub fn dir_has_dspark_mtp(path: &Path) -> bool {
+    if crate::gguf::is_gguf_model_path(path) {
+        return false;
+    }
     let st_path = if path.is_dir() {
         path.join(MTP_TENSORS_FILENAME)
     } else {
@@ -227,6 +235,11 @@ pub fn dir_has_dspark_mtp(path: &Path) -> bool {
 /// Returns `true` if a standalone `draft_model` is configured or `model_dir` has embedded MTP.
 #[must_use]
 pub fn has_available_draft(model_dir: &Path, draft_model: Option<&Path>) -> bool {
+    if crate::gguf::is_gguf_model_path(model_dir)
+        || draft_model.is_some_and(crate::gguf::is_gguf_model_path)
+    {
+        return false;
+    }
     draft_model.is_some_and(|p| !p.as_os_str().is_empty())
         || dir_has_embedded_mtp(model_dir)
         || dir_has_dspark_mtp(model_dir)
@@ -237,6 +250,9 @@ pub fn has_available_draft(model_dir: &Path, draft_model: Option<&Path>) -> bool
 pub fn resolve_tokenizer_path(model_dir: &Path, override_path: Option<&Path>) -> Option<PathBuf> {
     if let Some(path) = override_path.filter(|p| !p.as_os_str().is_empty()) {
         return Some(path.to_path_buf());
+    }
+    if !model_dir.is_dir() {
+        return None;
     }
     [
         model_dir.join("tokenizer.json"),
@@ -250,6 +266,11 @@ pub fn resolve_tokenizer_path(model_dir: &Path, override_path: Option<&Path>) ->
 /// Estimates the conservative GPU VRAM reserve (bytes) required for a speculative drafter.
 #[must_use]
 pub fn estimate_draft_vram_reserve_bytes(target_dir: &Path, draft_dir: Option<&Path>) -> u64 {
+    if crate::gguf::is_gguf_model_path(target_dir)
+        || draft_dir.is_some_and(crate::gguf::is_gguf_model_path)
+    {
+        return 0;
+    }
     let dir = match draft_dir {
         Some(d) => d,
         None if dir_has_embedded_mtp(target_dir) || dir_has_dspark_mtp(target_dir) => target_dir,

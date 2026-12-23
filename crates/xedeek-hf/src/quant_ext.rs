@@ -4,6 +4,8 @@
 //! codecs (`FP8_E4M3FN`, `UE8M0`, `NVFP4`, `MXFP8`, AutoRound symmetric repack, 15-point MSE
 //! `W3A16_G64`, gate/up interleave, W4 row gather, and typed Dynamic HC / Layer-1 PLE packers).
 
+use std::path::PathBuf;
+
 use rayon::prelude::*;
 pub use xedeek_core::quant::mxfp4::ue8m0_lut;
 pub use xedeek_core::quant::nvfp4::fp8_e4m3fn_lut;
@@ -69,6 +71,112 @@ pub struct PleMetaPacked {
     pub norm_conv_w: Vec<f32>,
     /// Tap-major causal conv1d weights `[conv_k * hc_hidden]`.
     pub conv_w: Vec<f32>,
+}
+
+/// Raw storage dtype of HuggingFace PLE N-gram table shard tensors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HfPleDtype {
+    /// IEEE bfloat16 (`2 * ple_dim` bytes/row).
+    Bf16,
+    /// IEEE binary16 (`2 * ple_dim` bytes/row).
+    F16,
+    /// OCP FP8 E4M3FN (`ple_dim` bytes/row, scaled by scalar `weight_scale`).
+    Fp8E4M3,
+}
+
+impl HfPleDtype {
+    /// Byte length of one raw row for `ple_dim`.
+    #[must_use]
+    pub const fn row_bytes(self, ple_dim: usize) -> usize {
+        match self {
+            Self::Bf16 | Self::F16 => ple_dim * 2,
+            Self::Fp8E4M3 => ple_dim,
+        }
+    }
+}
+
+/// Optional PLE N-gram table backing mode (`bf16` default zero-copy mmap vs in-RAM `q8`/`w4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PleRamQuant {
+    /// Direct zero-copy mmap over HF `.safetensors` PLE shards (BF16/F16/FP8, 0 B extra disk).
+    #[default]
+    Bf16Direct,
+    /// Pack HF PLE shards into an in-RAM per-row symmetric `Q8_0` buffer (`ple_dim + 2` B/row).
+    Q8_0,
+    /// Pack HF PLE shards into an in-RAM per-row symmetric `W4A16` buffer (`ple_dim / 2 + 2` B/row).
+    W4a16,
+}
+
+impl PleRamQuant {
+    /// Parses a configuration string (`"bf16"`, `"q8"`, `"w4"`).
+    pub fn parse(s: &str) -> Result<Self, HfError> {
+        match s {
+            "bf16" => Ok(Self::Bf16Direct),
+            "q8" => Ok(Self::Q8_0),
+            "w4" => Ok(Self::W4a16),
+            other => Err(HfError::InvalidInput(format!(
+                "unknown ple_quant mode '{other}' (expected bf16, q8, or w4)"
+            ))),
+        }
+    }
+}
+
+/// Exact file byte span for one HuggingFace PLE N-gram shard (`ngram_embedding.shard_<i>.weight`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HfPleShardSpan {
+    /// Shard ordinal `i` from `ngram_embedding.shard_<i>.weight`.
+    pub shard_index: usize,
+    /// Local `.safetensors` file path containing this shard.
+    pub path: PathBuf,
+    /// Absolute byte offset where row 0 of this shard begins inside `path`.
+    pub byte_offset: u64,
+    /// Exact payload byte length of this shard.
+    pub byte_len: u64,
+    /// Starting global row index covered by this shard.
+    pub row_start: u64,
+    /// Number of rows stored in this shard.
+    pub row_count: u64,
+    /// Raw safetensors element dtype.
+    pub dtype: HfPleDtype,
+}
+
+/// Metadata for real Layer-1 PLE weights and zero-copy N-gram shards discovered in an HF directory.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HfPleMeta {
+    /// Packed projection dtype (`W4A16G128` or `Q8_0`) for `key_proj` / `val_proj`.
+    pub proj_dtype: TensorDType,
+    /// Causal dilated conv1d kernel tap count (`conv_k`, e.g. `4`).
+    pub conv_k: usize,
+    /// Embedding dimension per N-gram row (`ple_dim`).
+    pub ple_dim: usize,
+    /// Total rows across all discovered N-gram shards.
+    pub total_rows: u64,
+    /// Ordered shard byte spans covering `0..total_rows`.
+    pub shards: Vec<HfPleShardSpan>,
+    /// Optional scalar FP8 dequantization scale (`ngram_embedding.weight_scale`).
+    pub weight_scale: Option<f32>,
+    /// EOS / padding token ID from `config.json` (defaults to `248_044` for Qwen4).
+    pub eos_token_id: i64,
+}
+
+/// Parses blockwise FP8 scale block shape `(block_rows, block_cols)` from `config.json`.
+#[must_use]
+pub fn parse_fp8_block_size(cfg_raw: &serde_json::Value) -> (usize, usize) {
+    let qcfg = cfg_raw
+        .get("quantization_config")
+        .or_else(|| cfg_raw.get("text_config")?.get("quantization_config"));
+    if let Some([r, c]) = qcfg
+        .and_then(|q| q.get("weight_block_size"))
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+    {
+        if let (Some(r), Some(c)) = (r.as_u64(), c.as_u64()) {
+            if let (Ok(r), Ok(c)) = (usize::try_from(r), usize::try_from(c)) {
+                return (r, c);
+            }
+        }
+    }
+    (128, 128)
 }
 
 #[must_use]

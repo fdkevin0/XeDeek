@@ -32,6 +32,18 @@ pub enum HfError {
     #[error("unsupported dtype: {0}")]
     UnsupportedDtype(String),
 
+    /// Unsupported GGML block quantization format (e.g. 1–3 bit IQ/K/TQ types in Milestone 1).
+    #[error(
+        "unsupported GGML tensor type {ggml_type} for tensor `{tensor}` \
+         (Milestone 1 supports F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, MXFP4)"
+    )]
+    UnsupportedGgmlType {
+        /// Tensor name in the GGUF container.
+        tensor: String,
+        /// GGML type name.
+        ggml_type: String,
+    },
+
     /// Non-finite floating-point value or FP16 overflow encountered during streaming pack.
     #[error("non-finite value: {0}")]
     NonFinite(String),

@@ -13,7 +13,7 @@ use xedeek_core::arch::{
 };
 use xedeek_core::{AttnGateType, TensorDType, WeightQuant};
 
-use crate::manifest::{
+use super::manifest::{
     compute_hf_dir_fingerprint, parse_raw_hf_config, raw_fp8_block_size, raw_partial_rotary_dim,
     raw_rope_theta, raw_rope_yarn, raw_text, read_config_json, RawHfConfig,
 };

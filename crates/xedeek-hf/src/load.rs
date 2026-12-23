@@ -12,9 +12,9 @@ use xedeek_core::quant::nvfp4::{
     dequantize_unpack_nvfp4_g16, interleave_nvfp4_gate_up, Nvfp4G16Spec,
 };
 use xedeek_core::quant::w4a16::{dequantize_unpack_w4a16_g128, W4A16G128Spec};
+use xedeek_core::quant::w4a16_g32_asym::dequantize_unpack_w4a16_g32_asym;
 use xedeek_core::TensorDType;
 
-use crate::config_parse::{HfPleDtype, HfPleMeta, PleRamQuant};
 use crate::prequant::{
     deinterleave_nvfp4_q_gate, deinterleave_w4a16_q_gate, load_linear_as_w4a16, load_nvfp4_matrix,
     load_prequant_matrix, loader_has_nvfp4, loader_has_prequant, MoeQuantMode, PackedMatrix,
@@ -24,8 +24,9 @@ use crate::quant_ext::{
     align_up_u64, bf16_bytes_to_f16_bytes, bf16_bytes_to_f32, dequant_fp8_block_generic,
     fp8_e4m3fn_lut, gather_w4a16_rows, interleave_gate_up, interleave_w3a16_gate_up,
     interleave_w4a16_gate_up, pack_ple_q8_table, pack_ple_w4a16_table, pack_real_ple_meta,
-    quantize_pack_q8_g128, quantize_pack_q8_g128_bf16, quantize_pack_w3a16_g64_mse15,
-    quantize_pack_w4a16_g128, quantize_pack_w4a16_g128_bf16, unpack_q8_g128,
+    parse_fp8_block_size, quantize_pack_q8_g128, quantize_pack_q8_g128_bf16,
+    quantize_pack_w3a16_g64_mse15, quantize_pack_w4a16_g128, quantize_pack_w4a16_g128_bf16,
+    unpack_q8_g128, HfPleDtype, HfPleMeta, PleRamQuant,
 };
 use crate::safetensors::{read_exact_at_file, SafetensorsLoader};
 use crate::HfError;
@@ -53,6 +54,17 @@ pub enum PackedLinear {
         /// Packed tiled `u32` weights.
         qw: Vec<u32>,
         /// FP16 group scales.
+        sc: Vec<u16>,
+    },
+    /// Asymmetric `W4A16_G32_ASYM` (`5.00 bpw`, `w = u * d + m`) tiled weights + FP16 `[d, m]` pairs.
+    W4a16G32Asym {
+        /// Output rows (`N`).
+        rows: usize,
+        /// Input width (`K`).
+        cols: usize,
+        /// Packed tiled `u32` unsigned nibbles.
+        qw: Vec<u32>,
+        /// FP16 `[d[0..16], m[0..16]]` group-32 scale+min words.
         sc: Vec<u16>,
     },
     /// Symmetric `Q8_0` group-128 tiled weights + FP16 group-128 scales.
@@ -107,6 +119,7 @@ impl PackedLinear {
         match self {
             Self::F16 { .. } => TensorDType::F16,
             Self::W4a16 { .. } => TensorDType::W4A16G128,
+            Self::W4a16G32Asym { .. } => TensorDType::W4A16G32Asym,
             Self::Q8 { .. } => TensorDType::Q8_0,
             Self::Nvfp4 { .. } => TensorDType::Nvfp4G16,
         }
@@ -118,6 +131,7 @@ impl PackedLinear {
         match self {
             Self::F16 { rows, .. }
             | Self::W4a16 { rows, .. }
+            | Self::W4a16G32Asym { rows, .. }
             | Self::Q8 { rows, .. }
             | Self::Nvfp4 { rows, .. } => *rows,
         }
@@ -129,6 +143,7 @@ impl PackedLinear {
         match self {
             Self::F16 { cols, .. }
             | Self::W4a16 { cols, .. }
+            | Self::W4a16G32Asym { cols, .. }
             | Self::Q8 { cols, .. }
             | Self::Nvfp4 { cols, .. } => *cols,
         }
@@ -139,16 +154,21 @@ impl PackedLinear {
     pub fn qweight_bytes(&self) -> &[u8] {
         match self {
             Self::F16 { weights, .. } => weights,
-            Self::W4a16 { qw, .. } | Self::Q8 { qw, .. } | Self::Nvfp4 { qw, .. } => cast_slice(qw),
+            Self::W4a16 { qw, .. }
+            | Self::W4a16G32Asym { qw, .. }
+            | Self::Q8 { qw, .. }
+            | Self::Nvfp4 { qw, .. } => cast_slice(qw),
         }
     }
 
-    /// Raw little-endian group scale bytes.
+    /// Raw little-endian group scale (or `scale_min`) bytes.
     #[must_use]
     pub fn scale_bytes(&self) -> &[u8] {
         match self {
             Self::F16 { .. } => &[],
-            Self::W4a16 { sc, .. } | Self::Q8 { sc, .. } => cast_slice(sc),
+            Self::W4a16 { sc, .. } | Self::W4a16G32Asym { sc, .. } | Self::Q8 { sc, .. } => {
+                cast_slice(sc)
+            }
             Self::Nvfp4 { sc, .. } => sc,
         }
     }
@@ -201,6 +221,19 @@ pub enum PackedExpertBank {
         /// FP16 group-128 scales (`E * sc_f16_per_expert`).
         sc: Vec<u16>,
     },
+    /// Asymmetric `W4A16_G32_ASYM` (`5.00 bpw`, `w = u * d + m`) expert weights (`[E, rows_per_expert, cols]`).
+    W4a16G32Asym {
+        /// Number of experts (`E`).
+        num_experts: usize,
+        /// Output rows per expert (`2*I` for gate_up, `H` for down).
+        rows_per_expert: usize,
+        /// Input width (`H` for gate_up, `I` for down).
+        cols: usize,
+        /// Packed tiled `u32` unsigned nibbles (`E * qw_u32_per_expert`).
+        qw: Vec<u32>,
+        /// FP16 `[d[16], m[16]]` group-32 scale+min words (`E * sm_f16_per_expert`).
+        sc: Vec<u16>,
+    },
     /// Symmetric `W3A16_G64` split-plane expert weights (`[E, rows_per_expert, cols]`).
     W3a16 {
         /// Number of experts (`E`).
@@ -237,8 +270,20 @@ impl PackedExpertBank {
     pub const fn dtype(&self) -> TensorDType {
         match self {
             Self::W4a16 { .. } => TensorDType::W4A16G128,
+            Self::W4a16G32Asym { .. } => TensorDType::W4A16G32Asym,
             Self::W3a16 { .. } => TensorDType::W3A16G64,
             Self::Nvfp4 { .. } => TensorDType::Nvfp4G16,
+        }
+    }
+
+    /// Number of routed experts (`E`) stored in this bank.
+    #[must_use]
+    pub const fn num_experts(&self) -> usize {
+        match self {
+            Self::W4a16 { num_experts, .. }
+            | Self::W4a16G32Asym { num_experts, .. }
+            | Self::W3a16 { num_experts, .. }
+            | Self::Nvfp4 { num_experts, .. } => *num_experts,
         }
     }
 
@@ -246,17 +291,20 @@ impl PackedExpertBank {
     #[must_use]
     pub fn qweight_bytes(&self) -> &[u8] {
         match self {
-            Self::W4a16 { qw, .. } | Self::W3a16 { qw, .. } | Self::Nvfp4 { qw, .. } => {
-                cast_slice(qw)
-            }
+            Self::W4a16 { qw, .. }
+            | Self::W4a16G32Asym { qw, .. }
+            | Self::W3a16 { qw, .. }
+            | Self::Nvfp4 { qw, .. } => cast_slice(qw),
         }
     }
 
-    /// Raw little-endian group scale bytes across all experts.
+    /// Raw little-endian group scale (or `scale_min`) bytes across all experts.
     #[must_use]
     pub fn scale_bytes(&self) -> &[u8] {
         match self {
-            Self::W4a16 { sc, .. } | Self::W3a16 { sc, .. } => cast_slice(sc),
+            Self::W4a16 { sc, .. } | Self::W4a16G32Asym { sc, .. } | Self::W3a16 { sc, .. } => {
+                cast_slice(sc)
+            }
             Self::Nvfp4 { sc, .. } => sc,
         }
     }
@@ -656,6 +704,13 @@ pub fn concat_packed_linears(parts: &[PackedLinear]) -> Result<PackedLinear, HfE
                 p.cols()
             )));
         }
+        if dtype != TensorDType::F16 && !p.rows().is_multiple_of(W4A16G128Spec::TILE_N) {
+            return Err(HfError::InvalidShape(format!(
+                "concat_packed_linears row count {} must be a multiple of {}",
+                p.rows(),
+                W4A16G128Spec::TILE_N
+            )));
+        }
     }
     let rows: usize = parts.iter().map(PackedLinear::rows).sum();
     match first {
@@ -670,20 +725,23 @@ pub fn concat_packed_linears(parts: &[PackedLinear]) -> Result<PackedLinear, HfE
                 weights,
             })
         }
-        PackedLinear::W4a16 { .. } | PackedLinear::Q8 { .. } => {
+        PackedLinear::W4a16 { .. }
+        | PackedLinear::W4a16G32Asym { .. }
+        | PackedLinear::Q8 { .. } => {
             let (mut qw, mut sc) = (Vec::new(), Vec::new());
             for p in parts {
                 if let PackedLinear::W4a16 { qw: q, sc: s, .. }
+                | PackedLinear::W4a16G32Asym { qw: q, sc: s, .. }
                 | PackedLinear::Q8 { qw: q, sc: s, .. } = p
                 {
                     qw.extend_from_slice(q);
                     sc.extend_from_slice(s);
                 }
             }
-            Ok(if dtype == TensorDType::Q8_0 {
-                PackedLinear::Q8 { rows, cols, qw, sc }
-            } else {
-                PackedLinear::W4a16 { rows, cols, qw, sc }
+            Ok(match dtype {
+                TensorDType::Q8_0 => PackedLinear::Q8 { rows, cols, qw, sc },
+                TensorDType::W4A16G32Asym => PackedLinear::W4a16G32Asym { rows, cols, qw, sc },
+                _ => PackedLinear::W4a16 { rows, cols, qw, sc },
             })
         }
         PackedLinear::Nvfp4 { .. } => {
@@ -1486,9 +1544,7 @@ pub fn load_pruned_draft_lm_head_for_dirs(
     let fp8_block = std::fs::read_to_string(target_dir.join("config.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .map_or((128, 128), |v| {
-            crate::config_parse::parse_fp8_block_size(&v)
-        });
+        .map_or((128, 128), |v| parse_fp8_block_size(&v));
     let (qw, sc) = extract_pruned_lm_head_from_hf(target_dir, &draft_to_target, fp8_block)?;
     Ok(Some(PrunedDraftLmHead {
         qw,
@@ -1593,6 +1649,9 @@ pub fn load_mla_kv_b_proj(
         )?,
         PackedLinear::W4a16 { qw, sc, rows, cols } => {
             dequantize_unpack_w4a16_g128(qw, sc, *rows, *cols)?
+        }
+        PackedLinear::W4a16G32Asym { qw, sc, rows, cols } => {
+            dequantize_unpack_w4a16_g32_asym(qw, sc, *rows, *cols)?
         }
         PackedLinear::Q8 { qw, sc, rows, cols } => unpack_q8_g128(qw, sc, *rows, *cols)?,
         PackedLinear::Nvfp4 {

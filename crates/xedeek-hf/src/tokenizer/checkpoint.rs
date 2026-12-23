@@ -105,6 +105,17 @@ impl ModelTokenizer {
         Self::load(spec, cfg, &Value::Null, &Value::Null, protocol)
     }
 
+    /// Builds a [`ModelTokenizer`] directly from embedded GGUF `tokenizer.ggml.*` and
+    /// `tokenizer.chat_template` KV metadata (zero JSON files on disk).
+    pub fn from_gguf(
+        gguf: &crate::gguf::GgufLoader,
+        protocol_override: Option<ChatProtocol>,
+    ) -> Result<Self, TokenizerError> {
+        let (spec, cfg, generation, protocol) =
+            super::gguf::build_gguf_tokenizer_parts(gguf, protocol_override)?;
+        Self::load(spec, &cfg, &generation, &Value::Null, protocol)
+    }
+
     fn load(
         spec: Value,
         cfg: &Value,
@@ -157,6 +168,18 @@ impl ModelTokenizer {
     /// Encode a completion prompt or a control marker as written.
     pub fn encode_text(&self, text: &str) -> Result<Vec<i32>, TokenizerError> {
         self.tokenizer.encode(text)
+    }
+
+    /// Returns the effective vocabulary size (`max_id + 1`).
+    #[must_use]
+    pub const fn vocab_size(&self) -> usize {
+        self.tokenizer.vocab_size()
+    }
+
+    /// Extracts per-token raw byte pieces (`vocab_pieces[token_id]`) for grammar-constrained sampling.
+    #[must_use]
+    pub fn vocab_pieces(&self) -> Vec<Vec<u8>> {
+        self.tokenizer.vocab_pieces()
     }
 
     /// Preserve control markers when presenting individual token log probabilities.

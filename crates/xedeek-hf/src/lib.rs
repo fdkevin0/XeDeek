@@ -10,16 +10,17 @@
 
 pub mod config_parse;
 pub mod error;
+pub mod gguf;
 #[cfg(feature = "hub")]
 pub mod hf;
 pub mod inkling;
 pub mod load;
-mod manifest;
 pub mod mxfp4;
 pub use config_parse::precision;
 pub mod prequant;
 pub mod quant_ext;
 pub mod safetensors;
+pub mod source;
 #[cfg(feature = "tokenizer")]
 pub mod tokenizer;
 #[cfg(feature = "vision")]
@@ -36,8 +37,16 @@ pub use config_parse::{
     HfPleShardSpan, PleRamQuant, EXPECTED_MTP_TENSORS,
 };
 pub use error::HfError;
+pub use gguf::{
+    compute_gguf_fingerprint, has_gguf_extension, is_gguf_model_path, is_mmproj_filename,
+    parse_split_gguf_name, resolve_gguf_shards, GgmlType, GgufArray, GgufLoader, GgufTensorInfo,
+    GgufValue, SplitGgufName,
+};
 #[cfg(feature = "hub")]
-pub use hf::{HfClient, RepoDownloadOptions, RepoDownloadProgress, RepoProgressCallback};
+pub use hf::{
+    select_gguf_repo_files, HfClient, RepoDownloadOptions, RepoDownloadProgress, RepoFileEntry,
+    RepoProgressCallback,
+};
 pub use inkling::{
     extract_inkling_pruned_lm_head, load_dspark_mtp_weights, load_inkling_experts_layer,
     load_inkling_f32, load_inkling_linear, DsparkLayerPacked,
@@ -61,4 +70,5 @@ pub use quant_ext::{dequantize_ple_q8_row, fp8_e4m3fn_lut};
 pub use safetensors::{
     write_safetensors, SafetensorsLoader, SafetensorsOutputTensor, MTP_TENSORS_FILENAME,
 };
+pub use source::{inspect_gguf, inspect_model_path, is_supported_model_path, CheckpointSource};
 pub use vocab::{build_byte_level_vocab, byte_level_char, load_split_bpe_pruned_vocab_map};

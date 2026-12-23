@@ -367,16 +367,17 @@ impl LoadedShard {
     }
 }
 
-fn hf_snapshot_blobs_dir(canonical_model_dir: &Path) -> Option<PathBuf> {
-    let snapshots = canonical_model_dir.parent()?;
-    if snapshots.file_name().and_then(|s| s.to_str()) != Some("snapshots") {
-        return None;
+pub(crate) fn hf_snapshot_blobs_dir(canonical_model_dir: &Path) -> Option<PathBuf> {
+    for ancestor in canonical_model_dir.ancestors().skip(1).take(3) {
+        if ancestor.file_name().and_then(|s| s.to_str()) == Some("snapshots") {
+            let blobs = ancestor.parent()?.join("blobs");
+            return blobs.is_dir().then(|| fs::canonicalize(&blobs).ok())?;
+        }
     }
-    let blobs = snapshots.parent()?.join("blobs");
-    blobs.is_dir().then(|| fs::canonicalize(&blobs).ok())?
+    None
 }
 
-fn resolve_contained_shard_path(
+pub(crate) fn resolve_contained_shard_path(
     model_dir: &Path,
     canonical_model_dir: &Path,
     hf_blobs_dir: Option<&Path>,
@@ -390,7 +391,7 @@ fn resolve_contained_shard_path(
             || hf_blobs_dir.is_some_and(|blobs| canonical.starts_with(blobs));
         if !allowed {
             return Err(HfError::InvalidInput(format!(
-                "safetensors shard path {rel:?} escapes model directory {}",
+                "shard path {rel:?} escapes model directory {}",
                 model_dir.display()
             )));
         }

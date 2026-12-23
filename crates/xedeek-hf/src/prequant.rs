@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use xedeek_core::quant::nvfp4::{repack_row_major_nvfp4_g16, Nvfp4G16Spec};
 use xedeek_core::quant::w3a16::W3A16G64Spec;
 use xedeek_core::quant::w4a16::W4A16G128Spec;
+use xedeek_core::quant::w4a16_g32_asym::W4A16G32AsymSpec;
 use xedeek_core::TensorDType;
 
 use crate::quant_ext::{
@@ -20,12 +21,14 @@ use crate::quant_ext::{
 use crate::safetensors::{decode_safetensors_f32, SafetensorInfo, SafetensorsLoader};
 use crate::HfError;
 
-/// Routed MoE expert quantization mode for Qwen3.8/Qwen4 Flash-Next conversion.
+/// Routed MoE expert quantization mode for Safetensors and GGUF checkpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MoeQuantMode {
     /// Both gate/up and down projections in `W4A16_G128`.
     #[default]
     W4a16G128,
+    /// Both gate/up and down projections in `W4A16_G32_ASYM` (`5.00 bpw`, GGUF `Q4_K`/`IQ4_XS`/...).
+    W4a16G32Asym,
     /// Both gate/up and down projections in `W3A16_G64`.
     W3a16G64,
     /// Mixed: `W3A16_G64` gate/up + `W4A16_G128` down.
@@ -38,6 +41,7 @@ impl MoeQuantMode {
     pub const fn gate_up_dtype(self) -> TensorDType {
         match self {
             Self::W4a16G128 => TensorDType::W4A16G128,
+            Self::W4a16G32Asym => TensorDType::W4A16G32Asym,
             Self::W3a16G64 | Self::W3GuW4Dn => TensorDType::W3A16G64,
         }
     }
@@ -47,6 +51,7 @@ impl MoeQuantMode {
     pub const fn gate_up_group_size(self) -> usize {
         match self {
             Self::W4a16G128 => W4A16G128Spec::GROUP_SIZE,
+            Self::W4a16G32Asym => W4A16G32AsymSpec::GROUP_SIZE,
             Self::W3a16G64 | Self::W3GuW4Dn => W3A16G64Spec::GROUP_SIZE,
         }
     }
@@ -56,6 +61,7 @@ impl MoeQuantMode {
     pub const fn down_dtype(self) -> TensorDType {
         match self {
             Self::W4a16G128 | Self::W3GuW4Dn => TensorDType::W4A16G128,
+            Self::W4a16G32Asym => TensorDType::W4A16G32Asym,
             Self::W3a16G64 => TensorDType::W3A16G64,
         }
     }
@@ -65,6 +71,7 @@ impl MoeQuantMode {
     pub const fn down_group_size(self) -> usize {
         match self {
             Self::W4a16G128 | Self::W3GuW4Dn => W4A16G128Spec::GROUP_SIZE,
+            Self::W4a16G32Asym => W4A16G32AsymSpec::GROUP_SIZE,
             Self::W3a16G64 => W3A16G64Spec::GROUP_SIZE,
         }
     }

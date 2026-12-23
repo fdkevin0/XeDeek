@@ -1,10 +1,11 @@
 //! Checkpoint loading, BPE, generation policy and chat protocols.
-mod bpe;
+pub(crate) mod bpe;
 mod bpe_json;
 pub mod chat;
 mod checkpoint;
 mod detokenizer;
 mod generation;
+mod gguf;
 mod tekken;
 
 pub use bpe::{BpeTokenizer, TokenizerError};

@@ -550,6 +550,222 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+struct GgufRepoGroup {
+    /// Repository-relative logical group key (`"Q4_K_M/Model-Q4_K_M"` or `"Qwen3-8B-Q4_K_M"`).
+    key: String,
+    /// Display label used in multi-quant diagnostics.
+    label: String,
+    /// Ordered files belonging to this single-file or split-shard GGUF quantization.
+    files: Vec<RepoFileEntry>,
+}
+
+/// Selects all repository `.gguf` files (including multi-shard `*-XXXXX-of-YYYYY.gguf` and nested
+/// shard folders) matching an optional `:QUANT` / `--quant` / `--file` `selector`.
+///
+/// Excludes `mmproj*.gguf` vision projectors unless `selector` explicitly mentions `mmproj` or
+/// matches the projector filename directly.
+pub fn select_gguf_repo_files(
+    repo_files: &[RepoFileEntry],
+    selector: Option<&str>,
+) -> Result<Vec<RepoFileEntry>, HfError> {
+    let clean_sel = selector
+        .map(|s| s.trim().trim_start_matches(':').trim())
+        .filter(|s| !s.is_empty());
+    let allow_mmproj = clean_sel.is_some_and(|s| s.to_ascii_lowercase().contains("mmproj"));
+
+    let mut grouped: std::collections::BTreeMap<String, (String, Vec<(u32, RepoFileEntry)>)> =
+        std::collections::BTreeMap::new();
+    for entry in repo_files {
+        validate_safe_rel_path(&entry.rfilename)?;
+        let rfile = entry.rfilename.as_str();
+        if rfile.len() < 5 || !rfile[rfile.len() - 5..].eq_ignore_ascii_case(".gguf") {
+            continue;
+        }
+        if !allow_mmproj && crate::gguf::is_mmproj_filename(rfile) {
+            continue;
+        }
+        match crate::gguf::parse_split_gguf_name(rfile) {
+            Some(Ok(crate::gguf::SplitGgufName {
+                base,
+                index,
+                count,
+                ext,
+            })) => {
+                let label = format!("{base}-00001-of-{count:05}{ext} ({count} shards)");
+                grouped
+                    .entry(base.to_owned())
+                    .or_insert_with(|| (label, Vec::new()))
+                    .1
+                    .push((index, entry.clone()));
+            }
+            Some(Err(e)) => return Err(e),
+            None => {
+                let stem = &rfile[..rfile.len() - 5];
+                grouped
+                    .entry(stem.to_owned())
+                    .or_insert_with(|| (rfile.to_owned(), Vec::new()))
+                    .1
+                    .push((1, entry.clone()));
+            }
+        }
+    }
+
+    let mut groups: Vec<GgufRepoGroup> = grouped
+        .into_iter()
+        .map(|(key, (label, mut items))| {
+            items.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.rfilename.cmp(&b.1.rfilename))
+            });
+            GgufRepoGroup {
+                key,
+                label,
+                files: items.into_iter().map(|(_, f)| f).collect(),
+            }
+        })
+        .collect();
+
+    if groups.is_empty() {
+        return Err(HfError::MissingAsset(
+            "no LLM .gguf files found in repository".into(),
+        ));
+    }
+
+    let available_labels = |gs: &[GgufRepoGroup]| -> String {
+        gs.iter()
+            .map(|g| g.label.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let Some(sel) = clean_sel else {
+        if groups.len() == 1 {
+            return Ok(groups.remove(0).files);
+        }
+        return Err(HfError::InvalidInput(format!(
+            "repository contains {} GGUF quantizations; specify <repo>:<QUANT> or --quant (available: {})",
+            groups.len(),
+            available_labels(&groups)
+        )));
+    };
+
+    let sel_lower = sel.to_ascii_lowercase();
+    let sel_is_ud = sel_lower.starts_with("ud-") || sel_lower.starts_with("ud_");
+
+    let pick_unique =
+        |matches: Vec<usize>, groups: &mut Vec<GgufRepoGroup>| match matches.as_slice() {
+            [] => None,
+            &[idx] => Some(Ok(groups.swap_remove(idx).files)),
+            many => {
+                let matched: Vec<_> = many.iter().map(|&i| groups[i].label.as_str()).collect();
+                Some(Err(HfError::InvalidInput(format!(
+                    "ambiguous GGUF selector {sel:?} matched multiple quantizations: {}",
+                    matched.join(", ")
+                ))))
+            }
+        };
+
+    // Tier 1: Exact rfilename, basename, group key, or immediate parent folder match.
+    let tier1: Vec<usize> = groups
+        .iter()
+        .enumerate()
+        .filter_map(|(i, g)| {
+            let key_lower = g.key.to_ascii_lowercase();
+            let folder_match = key_lower
+                .rsplit_once('/')
+                .is_some_and(|(dir, base)| dir == sel_lower || base == sel_lower);
+            let file_match = g.files.iter().any(|f| {
+                let rf = f.rfilename.to_ascii_lowercase();
+                let base = rf.rsplit('/').next().unwrap_or(&rf);
+                rf == sel_lower || base == sel_lower
+            });
+            (key_lower == sel_lower || folder_match || file_match).then_some(i)
+        })
+        .collect();
+    if let Some(res) = pick_unique(tier1, &mut groups) {
+        return res;
+    }
+
+    // Tier 2: Glob pattern if `sel` contains `*` or `?`.
+    if sel_lower.contains(['*', '?']) {
+        let glob_hits: Vec<usize> = groups
+            .iter()
+            .enumerate()
+            .filter_map(|(i, g)| {
+                g.files
+                    .iter()
+                    .any(|f| {
+                        let rf = f.rfilename.to_ascii_lowercase();
+                        let base = rf.rsplit('/').next().unwrap_or(&rf);
+                        glob_match(&sel_lower, &rf) || glob_match(&sel_lower, base)
+                    })
+                    .then_some(i)
+            })
+            .collect();
+        if let Some(res) = pick_unique(glob_hits, &mut groups) {
+            return res;
+        }
+    }
+
+    // Tier 3: Exact delimiter-bounded stem suffix (`<model>-<QUANT>`), preferring non-`UD-` when
+    // the user did not ask for `UD-*` so `:Q4_K_M` doesn't collide with `:UD-Q4_K_M`.
+    let has_suffix = |g: &GgufRepoGroup, require_non_ud: bool| -> bool {
+        let base = g
+            .key
+            .rsplit('/')
+            .next()
+            .unwrap_or(&g.key)
+            .to_ascii_lowercase();
+        for sep in ['-', '_', '.'] {
+            let pat = format!("{sep}{sel_lower}");
+            if let Some(prefix) = base.strip_suffix(&pat) {
+                if require_non_ud && (prefix.ends_with("-ud") || prefix.ends_with("_ud")) {
+                    return false;
+                }
+                return true;
+            }
+        }
+        false
+    };
+    if !sel_is_ud {
+        let non_ud: Vec<usize> = groups
+            .iter()
+            .enumerate()
+            .filter_map(|(i, g)| has_suffix(g, true).then_some(i))
+            .collect();
+        if let Some(res) = pick_unique(non_ud, &mut groups) {
+            return res;
+        }
+    }
+    let any_suffix: Vec<usize> = groups
+        .iter()
+        .enumerate()
+        .filter_map(|(i, g)| has_suffix(g, false).then_some(i))
+        .collect();
+    if let Some(res) = pick_unique(any_suffix, &mut groups) {
+        return res;
+    }
+
+    // Tier 4: Delimiter-bounded token anywhere in key (e.g. `Model.Q4_K_M.v2` or `Q4_K_M-split/...`).
+    let token_hits: Vec<usize> = groups
+        .iter()
+        .enumerate()
+        .filter_map(|(i, g)| {
+            let kl = g.key.to_ascii_lowercase();
+            let hit = kl.split(['/', '-', '_', '.']).any(|tok| tok == sel_lower);
+            hit.then_some(i)
+        })
+        .collect();
+    if let Some(res) = pick_unique(token_hits, &mut groups) {
+        return res;
+    }
+
+    Err(HfError::MissingAsset(format!(
+        "no GGUF quantization matching {sel:?} found (available: {})",
+        available_labels(&groups)
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

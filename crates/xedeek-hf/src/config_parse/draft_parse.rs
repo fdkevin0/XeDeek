@@ -7,12 +7,12 @@ use xedeek_core::quant::w3a16::W3A16G64Spec;
 use xedeek_core::quant::w4a16::W4A16G128Spec;
 use xedeek_core::{AttnGateType, DFlash2Config, ModelConfig, ModelFamily, EAGLE3_MAX_AUX_LAYERS};
 
-use crate::error::HfError;
-use crate::load::load_pruned_vocab_from_dirs;
-use crate::manifest::{
+use super::manifest::{
     parse_raw_hf_config, raw_fp8_block_size, raw_partial_rotary_dim, raw_rope_theta, raw_text,
     read_config_json, req_u32, HfDirManifest, HfDraftFamily, RawHfConfig,
 };
+use crate::error::HfError;
+use crate::load::load_pruned_vocab_from_dirs;
 use crate::safetensors::SafetensorsLoader;
 
 const DEFAULT_QWEN4_MTP_PRUNED_VOCAB: u32 = 32_768;

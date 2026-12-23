@@ -70,5 +70,9 @@ required-features = ["vision"]
 name = "tokenizer_unit"
 required-features = ["tokenizer"]
 
+[[test]]
+name = "gguf_tokenizer_and_hub"
+required-features = ["tokenizer", "hub"]
+
 [lints]
 workspace = true
