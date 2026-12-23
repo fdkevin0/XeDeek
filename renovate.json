@@ -43,6 +43,18 @@
       "automerge": false
     },
     {
+      "description": "Keep ratatui and crossterm updates grouped to avoid duplicate crossterm versions",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "ratatui",
+        "crossterm"
+      ],
+      "groupName": "ratatui-crossterm",
+      "automerge": false
+    },
+    {
       "description": "Group and automerge non-major and digest GitHub Actions updates weekly",
       "matchManagers": [
         "github-actions"

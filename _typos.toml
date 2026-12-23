@@ -23,6 +23,7 @@ aout = "aout"
 acount = "acount"
 cpy = "cpy"
 aks = "aks"
+ratatui = "ratatui"
 
 [type.cpp.extend-words]
 # ESIMD C++ comments and constants refer to `sycl::half` elements as "halfs" (kScaleHalfs, 32 halfs).
