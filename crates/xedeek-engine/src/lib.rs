@@ -37,11 +37,14 @@ pub(crate) mod prefix_cache;
 pub(crate) mod spec_driver;
 
 pub use models::{
-    composable, gpt_oss, hybrid_moe, inkling, mla_moe, nemochonk, qwen38_dense, qwen3_dense,
+    composable, cpu_ref, gpt_oss, hybrid_moe, inkling, mla_moe, nemochonk, qwen38_dense,
+    qwen3_dense,
 };
 
 pub use causal_actor::ManagedCausalEngine;
-pub use causal_target::{CausalTarget, ParityOutput};
+pub use causal_target::{
+    CausalTarget, CustomSpecOutput, ParityOutput, PrefixRestore, SpeculativeStats,
+};
 pub use flash_next::decode::forward_single_token;
 pub use flash_next::kernels as kernels_ext;
 pub use flash_next::loader::load_flash_next_model;
