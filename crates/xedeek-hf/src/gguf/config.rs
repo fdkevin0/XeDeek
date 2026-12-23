@@ -1,21 +1,13 @@
 //! GGUF `general.architecture` metadata inspection, role-level precision rules, unsupported-bias
 //! guards, multi-layer MoE quantization scanning, and virtual HF -> GGUF tensor resolution.
 
-use bytemuck::cast_slice;
-use rayon::prelude::*;
-use xedeek_core::quant::f32_to_f16_bits;
-use xedeek_core::quant::w4a16_g32_asym::interleave_w4a16_g32_asym_gate_up;
 use xedeek_core::{
-    ModelConfig, ModelFamily, RopeFreqs, RopeLlama3Params, RopeYarnParams, TensorDType,
+    AttnGateType, ModelConfig, ModelFamily, RopeFreqs, RopeLlama3Params, RopeYarnParams,
+    TensorDType,
 };
 
-use super::dequant::{
-    dequantize_ggml_rows_to_f32, stream_gguf_linear_to_q8_g128,
-    stream_gguf_linear_to_w4a16_g32_asym, stream_gguf_tensor_to_f16_bytes, unpermute_rope_1d,
-    RopeRowUnpermute,
-};
+use super::dequant::{GdnVHeadUntile, RopeRowUnpermute};
 use super::{GgmlType, GgufLoader};
-use crate::load::{concat_packed_linears, PackedLinear};
 use crate::prequant::MoeQuantMode;
 use crate::HfError;
 
@@ -30,7 +22,7 @@ pub const MAX_GGUF_EXPERT_COUNT: u32 = 4096;
 /// Architectural and RoPE permutation metadata derived from a GGUF header.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GgufArchMeta {
-    /// Upstream `general.architecture` string (`"qwen3"`, `"qwen2"`, `"qwen3moe"`, `"llama"`, `"gpt-oss"`).
+    /// Upstream `general.architecture` string (`"qwen3"`, `"qwen2"`, `"qwen3moe"`, `"llama"`, `"gpt-oss"`, `"qwen35"`, `"qwen3next"`, `"deepseek2"`, `"glm4moelite"`).
     pub arch: String,
     /// Validated XeDeek runtime model configuration.
     pub config: ModelConfig,
@@ -63,6 +55,27 @@ impl GgufArchMeta {
             head_dim: self.config.head_dim as usize,
             rot_dim: self.rot_dim,
         })
+    }
+
+    /// Returns [`GdnVHeadUntile`] when `family.is_qwen38()` and `gdn_num_v_heads > gdn_num_k_heads`
+    /// with `gdn_num_k_heads >= 2` (undoing `llama.cpp` `_reorder_v_heads` `[kv_ratio, nk, D]` tiling).
+    #[must_use]
+    pub const fn gdn_v_untile(&self) -> Option<GdnVHeadUntile> {
+        if !self.config.family.is_qwen38() {
+            return None;
+        }
+        let nk = self.config.gdn_num_k_heads as usize;
+        let nv = self.config.gdn_num_v_heads as usize;
+        let hd = self.config.gdn_head_dim as usize;
+        if nk >= 2 && nv > nk && nv.is_multiple_of(nk) && hd > 0 {
+            Some(GdnVHeadUntile {
+                num_k_heads: nk,
+                num_v_heads: nv,
+                head_dim: hd,
+            })
+        } else {
+            None
+        }
     }
 }
 
@@ -129,6 +142,63 @@ fn req_arch_u32(gguf: &GgufLoader, arch: &str, suffix: &str) -> Result<u32, HfEr
         .ok_or_else(|| HfError::InvalidInput(format!("GGUF missing required key `{key}`")))
 }
 
+/// Reads an optional `u32` scalar or per-layer integer array where `0` entries (e.g. GDN layers
+/// omitting KV heads) are ignored and all non-zero entries across `0..num_layers` must agree.
+fn kv_u32_or_nonzero_uniform_array(
+    gguf: &GgufLoader,
+    key: &str,
+    num_layers: u32,
+    require_full_attn_stride: Option<u32>,
+) -> Result<Option<u32>, HfError> {
+    let Some(val) = gguf.kv_val(key) else {
+        return Ok(None);
+    };
+    if let Some(u) = val.as_u32() {
+        return Ok(Some(u));
+    }
+    if let Some(arr) = val.to_i32_vec() {
+        if arr.is_empty() {
+            return Ok(None);
+        }
+        let n = num_layers as usize;
+        if arr.len() < n {
+            return Err(HfError::InvalidInput(format!(
+                "GGUF per-layer metadata array `{key}` len {} < active block_count {n}",
+                arr.len()
+            )));
+        }
+        let active = &arr[..n];
+        if active.iter().any(|&v| v < 0) {
+            return Err(HfError::InvalidInput(format!(
+                "GGUF per-layer metadata array `{key}` contains negative entries"
+            )));
+        }
+        let Some(&nz) = active.iter().find(|&&v| v > 0) else {
+            return Err(HfError::InvalidInput(format!(
+                "GGUF per-layer metadata array `{key}` has no positive entries"
+            )));
+        };
+        if active.iter().any(|&v| v != 0 && v != nz) {
+            return Err(HfError::InvalidInput(format!(
+                "non-uniform non-zero entries in GGUF per-layer metadata array `{key}`"
+            )));
+        }
+        if let Some(stride) = require_full_attn_stride.filter(|&s| s > 0) {
+            for (idx, &v) in active.iter().enumerate() {
+                if ((idx as u32) + 1).is_multiple_of(stride) && v != nz {
+                    return Err(HfError::InvalidInput(format!(
+                        "GGUF `{key}[{idx}]`={v} on Full-Attn layer (expected {nz})"
+                    )));
+                }
+            }
+        }
+        return Ok(Some(nz as u32));
+    }
+    Err(HfError::InvalidInput(format!(
+        "GGUF metadata `{key}` has unexpected non-integer type"
+    )))
+}
+
 fn parse_gguf_rope_scaling(
     gguf: &GgufLoader,
     arch: &str,
@@ -157,6 +227,11 @@ fn parse_gguf_rope_scaling(
                 .kv_f32(&format!("{arch}.rope.scaling.yarn_log_multiplier"))
                 .filter(|&v| v > 0.0)
                 .unwrap_or(1.0);
+            let mscale_all_dim = if family == ModelFamily::MlaMoe {
+                mscale
+            } else {
+                0.0
+            };
             Ok((
                 Some(RopeYarnParams {
                     factor: f,
@@ -165,7 +240,7 @@ fn parse_gguf_rope_scaling(
                     beta_slow,
                     truncate: family != ModelFamily::GptOssMoe,
                     mscale,
-                    mscale_all_dim: 0.0,
+                    mscale_all_dim,
                 }),
                 None,
             ))
@@ -228,6 +303,11 @@ fn validate_layer_biases(
             format!("blk.{l}.attn_norm.bias"),
             format!("blk.{l}.ffn_norm.bias"),
             format!("blk.{l}.post_attention_norm.bias"),
+            format!("blk.{l}.attn_q_norm.bias"),
+            format!("blk.{l}.attn_k_norm.bias"),
+            format!("blk.{l}.attn_q_a_norm.bias"),
+            format!("blk.{l}.attn_kv_a_norm.bias"),
+            format!("blk.{l}.ssm_norm.bias"),
         ] {
             if gguf.has_tensor(&norm_bad) {
                 return Err(HfError::InvalidInput(format!(
@@ -238,10 +318,25 @@ fn validate_layer_biases(
         if family != ModelFamily::GptOssMoe {
             for bad_suffix in [
                 "attn_output.bias",
+                "attn_gate.bias",
+                "attn_q_a.bias",
+                "attn_q_b.bias",
+                "attn_kv_a_mqa.bias",
+                "attn_k_b.bias",
+                "attn_v_b.bias",
+                "attn_kv_b.bias",
+                "ssm_alpha.bias",
+                "ssm_beta.bias",
+                "ssm_conv1d.bias",
+                "ssm_out.bias",
                 "ffn_gate.bias",
                 "ffn_up.bias",
                 "ffn_down.bias",
                 "ffn_gate_up.bias",
+                "ffn_gate_shexp.bias",
+                "ffn_up_shexp.bias",
+                "ffn_down_shexp.bias",
+                "ffn_gate_inp.bias",
                 "ffn_gate_exps.bias",
                 "ffn_up_exps.bias",
                 "ffn_gate_up_exps.bias",
@@ -259,6 +354,11 @@ fn validate_layer_biases(
             || gguf.has_tensor(&format!("blk.{l}.attn_k.bias"))
             || gguf.has_tensor(&format!("blk.{l}.attn_v.bias"))
             || gguf.has_tensor(&format!("blk.{l}.attn_qkv.bias"));
+        if layer_qkv_b && matches!(family, ModelFamily::Qwen38Dense | ModelFamily::MlaMoe) {
+            return Err(HfError::InvalidInput(format!(
+                "unsupported QKV bias on `blk.{l}` in {arch:?} ({family:?}) GGUF checkpoint"
+            )));
+        }
         has_qkv_bias |= layer_qkv_b;
     }
     Ok(has_qkv_bias)
@@ -267,6 +367,7 @@ fn validate_layer_biases(
 fn scan_all_moe_layers_expert_dtypes(
     gguf: &GgufLoader,
     family: ModelFamily,
+    first_moe_layer: u32,
     num_layers: u32,
     num_experts: u32,
 ) -> Result<(MoeQuantMode, TensorDType, TensorDType), HfError> {
@@ -287,7 +388,7 @@ fn scan_all_moe_layers_expert_dtypes(
         Ok(())
     };
 
-    for l in 0..num_layers {
+    for l in first_moe_layer..num_layers {
         let pfx = format!("blk.{l}");
         let (ge, ue, gue, de) = (
             format!("{pfx}.ffn_gate_exps.weight"),
@@ -354,16 +455,15 @@ pub fn parse_gguf_arch_meta(gguf: &GgufLoader) -> Result<GgufArchMeta, HfError> 
                     .into(),
             ));
         }
-        "deepseek2" | "glm4moelite" => {
-            return Err(HfError::InvalidInput(format!(
-                "GGUF MLA architecture {arch:?} is deferred to Milestone 2"
-            )));
+        "qwen35moe" => {
+            return Err(HfError::InvalidInput(
+                "GGUF MoE hybrid GDN architecture \"qwen35moe\" is unsupported by `Qwen38Dense` \
+                 (dense `qwen35`/`qwen3next` checkpoints only)"
+                    .into(),
+            ));
         }
-        "qwen3next" | "qwen35" | "qwen35moe" => {
-            return Err(HfError::InvalidInput(format!(
-                "GGUF hybrid GDN architecture {arch:?} is deferred to Milestone 2"
-            )));
-        }
+        "deepseek2" | "glm4moelite" => (ModelFamily::MlaMoe, false, 163_840, 1e-5, 10_000.0),
+        "qwen35" | "qwen3next" => (ModelFamily::Qwen38Dense, false, 262_144, 1e-6, 10_000_000.0),
         other => {
             return Err(HfError::InvalidInput(format!(
                 "unsupported GGUF `general.architecture` {other:?}"
@@ -371,35 +471,179 @@ pub fn parse_gguf_arch_meta(gguf: &GgufLoader) -> Result<GgufArchMeta, HfError> 
         }
     };
 
-    let num_hidden_layers = req_arch_u32(gguf, arch, "block_count")?;
-    if num_hidden_layers == 0 || num_hidden_layers > MAX_GGUF_BLOCK_COUNT {
+    let raw_block_count = req_arch_u32(gguf, arch, "block_count")?;
+    if raw_block_count == 0 || raw_block_count > MAX_GGUF_BLOCK_COUNT.saturating_add(16) {
         return Err(HfError::InvalidInput(format!(
-            "GGUF `{arch}.block_count`={num_hidden_layers} out of supported range 1..={MAX_GGUF_BLOCK_COUNT}"
+            "GGUF `{arch}.block_count`={raw_block_count} out of supported range 1..={MAX_GGUF_BLOCK_COUNT}"
         )));
     }
-    if let Some(expert_count) = kv_u32_or_uniform_array(gguf, &format!("{arch}.expert_count"))? {
+    let nextn_layers = gguf
+        .kv_u32(&format!("{arch}.nextn_predict_layers"))
+        .unwrap_or(0);
+    if nextn_layers >= raw_block_count {
+        return Err(HfError::InvalidInput(format!(
+            "GGUF `{arch}.nextn_predict_layers`={nextn_layers} >= `{arch}.block_count`={raw_block_count}"
+        )));
+    }
+    let num_hidden_layers = raw_block_count - nextn_layers;
+    if num_hidden_layers == 0 || num_hidden_layers > MAX_GGUF_BLOCK_COUNT {
+        return Err(HfError::InvalidInput(format!(
+            "GGUF active `{arch}.block_count`={num_hidden_layers} (raw={raw_block_count}, nextn={nextn_layers}) out of supported range 1..={MAX_GGUF_BLOCK_COUNT}"
+        )));
+    }
+    let opt_expert_count = kv_u32_or_uniform_array(gguf, &format!("{arch}.expert_count"))?;
+    if let Some(expert_count) = opt_expert_count {
         if expert_count > MAX_GGUF_EXPERT_COUNT {
             return Err(HfError::InvalidInput(format!(
                 "GGUF `{arch}.expert_count`={expert_count} exceeds maximum supported {MAX_GGUF_EXPERT_COUNT}"
             )));
         }
     }
-    let hidden_size = req_arch_u32(gguf, arch, "embedding_length")?;
-    let num_attention_heads = req_arch_u32(gguf, arch, "attention.head_count")?;
-    let num_key_value_heads =
-        kv_u32_or_uniform_array(gguf, &format!("{arch}.attention.head_count_kv"))?
-            .unwrap_or(num_attention_heads);
-
-    let head_dim = kv_u32_or_uniform_array(gguf, &format!("{arch}.attention.key_length"))?
-        .unwrap_or(hidden_size / num_attention_heads.max(1));
-    if let Some(val_hd) = kv_u32_or_uniform_array(gguf, &format!("{arch}.attention.value_length"))?
+    if family == ModelFamily::Qwen38Dense
+        && (opt_expert_count.unwrap_or(0) > 0
+            || gguf.has_tensor("blk.0.ffn_gate_exps.weight")
+            || gguf.has_tensor("blk.0.ffn_gate_inp.weight"))
     {
-        if val_hd != head_dim {
+        return Err(HfError::InvalidInput(format!(
+            "GGUF {arch:?} has MoE routed experts (`expert_count`={:?}), unsupported by dense `Qwen38Dense`",
+            opt_expert_count.unwrap_or(0)
+        )));
+    }
+
+    let full_attn_stride = if family == ModelFamily::Qwen38Dense {
+        let s = gguf
+            .kv_u32(&format!("{arch}.full_attention_interval"))
+            .unwrap_or(4);
+        if s == 0 || s > num_hidden_layers {
             return Err(HfError::InvalidInput(format!(
-                "GGUF `{arch}.attention.value_length` ({val_hd}) != `key_length` ({head_dim})"
+                "GGUF `{arch}.full_attention_interval`={s} invalid for active block_count={num_hidden_layers}"
             )));
         }
-    }
+        s
+    } else {
+        0
+    };
+
+    let hidden_size = req_arch_u32(gguf, arch, "embedding_length")?;
+    let num_attention_heads = if family == ModelFamily::Qwen38Dense {
+        let key = format!("{arch}.attention.head_count");
+        kv_u32_or_nonzero_uniform_array(gguf, &key, num_hidden_layers, Some(full_attn_stride))?
+            .ok_or_else(|| HfError::InvalidInput(format!("GGUF missing required key `{key}`")))?
+    } else {
+        req_arch_u32(gguf, arch, "attention.head_count")?
+    };
+
+    let num_key_value_heads = match family {
+        ModelFamily::MlaMoe => num_attention_heads,
+        ModelFamily::Qwen38Dense => kv_u32_or_nonzero_uniform_array(
+            gguf,
+            &format!("{arch}.attention.head_count_kv"),
+            num_hidden_layers,
+            Some(full_attn_stride),
+        )?
+        .unwrap_or(num_attention_heads),
+        _ => kv_u32_or_uniform_array(gguf, &format!("{arch}.attention.head_count_kv"))?
+            .unwrap_or(num_attention_heads),
+    };
+
+    let (mla_q_lora, mla_kv_lora, mla_qk_nope, mla_qk_rope, mla_v_hd, head_dim) = if family
+        == ModelFamily::MlaMoe
+    {
+        let q_lora =
+            kv_u32_or_uniform_array(gguf, &format!("{arch}.attention.q_lora_rank"))?.unwrap_or(0);
+        if q_lora == 0 {
+            return Err(HfError::InvalidInput(format!(
+                    "GGUF {arch:?} has `{arch}.attention.q_lora_rank` = 0; legacy un-compressed query MLA \
+                     (e.g. DeepSeek-V2-Lite) is unsupported by `MlaMoeTarget` (requires q_lora_rank > 0)"
+                )));
+        }
+        if !q_lora.is_multiple_of(128) {
+            return Err(HfError::InvalidInput(format!(
+                "GGUF `{arch}.attention.q_lora_rank`={q_lora} must be a multiple of 128"
+            )));
+        }
+        let kv_lora = req_arch_u32(gguf, arch, "attention.kv_lora_rank")?;
+        if kv_lora != 512 {
+            return Err(HfError::InvalidInput(format!(
+                    "GGUF `{arch}.attention.kv_lora_rank`={kv_lora}; `MlaMoeTarget` requires kv_lora_rank=512"
+                )));
+        }
+        let qk_rope = gguf
+            .kv_u32(&format!("{arch}.rope.dimension_count"))
+            .unwrap_or(64);
+        if qk_rope != 64 {
+            return Err(HfError::InvalidInput(format!(
+                    "GGUF `{arch}.rope.dimension_count`={qk_rope}; `MlaMoeTarget` requires qk_rope_head_dim=64"
+                )));
+        }
+        let key_len_mla =
+            kv_u32_or_uniform_array(gguf, &format!("{arch}.attention.key_length_mla"))?
+                .or(kv_u32_or_uniform_array(
+                    gguf,
+                    &format!("{arch}.attention.key_length"),
+                )?)
+                .ok_or_else(|| {
+                    HfError::InvalidInput(format!(
+                        "GGUF {arch:?} missing `{arch}.attention.key_length_mla` / `key_length`"
+                    ))
+                })?;
+        if key_len_mla <= qk_rope || !(key_len_mla - qk_rope).is_multiple_of(64) {
+            return Err(HfError::InvalidInput(format!(
+                    "GGUF {arch:?} invalid MLA key_length={key_len_mla} for rope_dim={qk_rope} (qk_nope_head_dim must be a positive multiple of 64)"
+                )));
+        }
+        let qk_nope = key_len_mla - qk_rope;
+        let v_hd = kv_u32_or_uniform_array(gguf, &format!("{arch}.attention.value_length_mla"))?
+            .or(kv_u32_or_uniform_array(
+                gguf,
+                &format!("{arch}.attention.value_length"),
+            )?)
+            .ok_or_else(|| {
+                HfError::InvalidInput(format!(
+                    "GGUF {arch:?} missing `{arch}.attention.value_length_mla` / `value_length`"
+                ))
+            })?;
+        if v_hd == 0 || !v_hd.is_multiple_of(16) {
+            return Err(HfError::InvalidInput(format!(
+                "GGUF {arch:?} invalid MLA value_length={v_hd} (must be a positive multiple of 16)"
+            )));
+        }
+        (q_lora, kv_lora, qk_nope, qk_rope, v_hd, qk_nope + qk_rope)
+    } else if family == ModelFamily::Qwen38Dense {
+        let hd = kv_u32_or_nonzero_uniform_array(
+            gguf,
+            &format!("{arch}.attention.key_length"),
+            num_hidden_layers,
+            Some(full_attn_stride),
+        )?
+        .unwrap_or(256);
+        if let Some(val_hd) = kv_u32_or_nonzero_uniform_array(
+            gguf,
+            &format!("{arch}.attention.value_length"),
+            num_hidden_layers,
+            Some(full_attn_stride),
+        )? {
+            if val_hd != hd {
+                return Err(HfError::InvalidInput(format!(
+                    "GGUF `{arch}.attention.value_length` ({val_hd}) != `key_length` ({hd})"
+                )));
+            }
+        }
+        (0, 0, 0, 0, 0, hd)
+    } else {
+        let hd = kv_u32_or_uniform_array(gguf, &format!("{arch}.attention.key_length"))?
+            .unwrap_or(hidden_size / num_attention_heads.max(1));
+        if let Some(val_hd) =
+            kv_u32_or_uniform_array(gguf, &format!("{arch}.attention.value_length"))?
+        {
+            if val_hd != hd {
+                return Err(HfError::InvalidInput(format!(
+                    "GGUF `{arch}.attention.value_length` ({val_hd}) != `key_length` ({hd})"
+                )));
+            }
+        }
+        (0, 0, 0, 0, 0, hd)
+    };
 
     match family {
         ModelFamily::Qwen3Dense | ModelFamily::HybridMoe if head_dim != 128 => {
@@ -410,6 +654,11 @@ pub fn parse_gguf_arch_meta(gguf: &GgufLoader) -> Result<GgufArchMeta, HfError> 
         ModelFamily::GptOssMoe if head_dim != 64 => {
             return Err(HfError::InvalidInput(format!(
                 "GGUF `gpt-oss` requires head_dim=64, got {head_dim}"
+            )));
+        }
+        ModelFamily::Qwen38Dense if head_dim != 256 => {
+            return Err(HfError::InvalidInput(format!(
+                "GGUF {arch:?} has head_dim={head_dim}; `Qwen38Dense` requires head_dim=256"
             )));
         }
         _ => {}
@@ -441,8 +690,18 @@ pub fn parse_gguf_arch_meta(gguf: &GgufLoader) -> Result<GgufArchMeta, HfError> 
         ));
     };
 
-    let has_qk_norm =
-        gguf.has_tensor("blk.0.attn_q_norm.weight") && gguf.has_tensor("blk.0.attn_k_norm.weight");
+    let has_qk_norm = match family {
+        ModelFamily::MlaMoe => false,
+        ModelFamily::Qwen38Dense => {
+            let first_full = full_attn_stride.saturating_sub(1);
+            gguf.has_tensor(&format!("blk.{first_full}.attn_q_norm.weight"))
+                && gguf.has_tensor(&format!("blk.{first_full}.attn_k_norm.weight"))
+        }
+        _ => {
+            gguf.has_tensor("blk.0.attn_q_norm.weight")
+                && gguf.has_tensor("blk.0.attn_k_norm.weight")
+        }
+    };
     if needs_rope_unpermute && has_qk_norm {
         return Err(HfError::InvalidInput(
             "GGUF checkpoint combines interleaved RoPE (`llama`) with `attn_q_norm`/`attn_k_norm`, which is unsupported"
@@ -454,19 +713,28 @@ pub fn parse_gguf_arch_meta(gguf: &GgufLoader) -> Result<GgufArchMeta, HfError> 
     let has_qkv_bias = validate_layer_biases(gguf, arch, family, num_hidden_layers)?;
     let tie_word_embeddings = !gguf.has_tensor("output.weight");
 
-    let raw_rot_dim = gguf
-        .kv_u32(&format!("{arch}.rope.dimension_count"))
-        .unwrap_or(head_dim);
+    let raw_rot_dim = if family == ModelFamily::MlaMoe {
+        mla_qk_rope
+    } else {
+        gguf.kv_u32(&format!("{arch}.rope.dimension_count"))
+            .unwrap_or(head_dim)
+    };
     if raw_rot_dim == 0 || raw_rot_dim > head_dim || !raw_rot_dim.is_multiple_of(2) {
         return Err(HfError::InvalidInput(format!(
             "invalid GGUF `{arch}.rope.dimension_count`={raw_rot_dim} for head_dim={head_dim}"
         )));
     }
-    let partial_rotary_dim = if raw_rot_dim < head_dim {
+    let partial_rotary_dim = if family != ModelFamily::MlaMoe && raw_rot_dim < head_dim {
         raw_rot_dim
     } else {
         0
     };
+    if family == ModelFamily::Qwen38Dense && partial_rotary_dim != 64 {
+        return Err(HfError::InvalidInput(format!(
+            "GGUF {arch:?} has `{arch}.rope.dimension_count`={raw_rot_dim} (partial_rotary_dim={partial_rotary_dim}); \
+             `Qwen38Dense` requires partial_rotary_dim=64"
+        )));
+    }
     let (rope_yarn, rope_llama3) = parse_gguf_rope_scaling(gguf, arch, family)?;
     let rope_freqs =
         if gguf.has_tensor("rope_freqs.weight") {
@@ -571,7 +839,7 @@ pub fn parse_gguf_arch_meta(gguf: &GgufLoader) -> Result<GgufArchMeta, HfError> 
                     "GGUF {arch:?} has shared experts (`ffn_*_shexp`), unsupported by HybridMoeTarget"
                 )));
             }
-            scan_all_moe_layers_expert_dtypes(gguf, family, num_hidden_layers, cfg.num_experts)?
+            scan_all_moe_layers_expert_dtypes(gguf, family, 0, num_hidden_layers, cfg.num_experts)?
         }
         ModelFamily::GptOssMoe => {
             let moe_inter =
@@ -606,10 +874,145 @@ pub fn parse_gguf_arch_meta(gguf: &GgufLoader) -> Result<GgufArchMeta, HfError> 
                 .kv_f32(&format!("{arch}.swiglu_clamp_exp"))
                 .or_else(|| gguf.kv_f32(&format!("{arch}.swiglu_limit")))
                 .unwrap_or(7.0);
-            scan_all_moe_layers_expert_dtypes(gguf, family, num_hidden_layers, cfg.num_experts)?
+            scan_all_moe_layers_expert_dtypes(gguf, family, 0, num_hidden_layers, cfg.num_experts)?
+        }
+        ModelFamily::Qwen38Dense => {
+            cfg.intermediate_size = req_arch_u32(gguf, arch, "feed_forward_length")?;
+            cfg.full_attn_stride = full_attn_stride;
+            cfg.gdn_conv_k = req_arch_u32(gguf, arch, "ssm.conv_kernel")?;
+            cfg.gdn_num_k_heads = req_arch_u32(gguf, arch, "ssm.group_count")?;
+            cfg.gdn_head_dim = req_arch_u32(gguf, arch, "ssm.state_size")?;
+            cfg.gdn_num_v_heads = req_arch_u32(gguf, arch, "ssm.time_step_rank")?;
+            if cfg.gdn_head_dim != 128 {
+                return Err(HfError::InvalidInput(format!(
+                    "GGUF `{arch}.ssm.state_size`={}; `Qwen38Dense` requires gdn_head_dim=128",
+                    cfg.gdn_head_dim
+                )));
+            }
+            if cfg.gdn_conv_k != 4 {
+                return Err(HfError::InvalidInput(format!(
+                    "GGUF `{arch}.ssm.conv_kernel`={}; `Qwen38Dense` requires gdn_conv_k=4",
+                    cfg.gdn_conv_k
+                )));
+            }
+            if let Some(inner) = gguf.kv_u32(&format!("{arch}.ssm.inner_size")) {
+                let exp_inner = cfg.gdn_num_v_heads.saturating_mul(cfg.gdn_head_dim);
+                if inner != exp_inner {
+                    return Err(HfError::InvalidInput(format!(
+                        "GGUF `{arch}.ssm.inner_size`={inner} != time_step_rank * state_size ({exp_inner})"
+                    )));
+                }
+            }
+            cfg.attn_gate_type = AttnGateType::Sigmoid;
+            cfg.gdn_gate_type = AttnGateType::Swish;
+            (
+                MoeQuantMode::W4a16G32Asym,
+                TensorDType::W4A16G32Asym,
+                TensorDType::W4A16G32Asym,
+            )
+        }
+        ModelFamily::MlaMoe => {
+            let first_dense = gguf
+                .kv_u32(&format!("{arch}.leading_dense_block_count"))
+                .unwrap_or(1);
+            if first_dense > num_hidden_layers {
+                return Err(HfError::InvalidInput(format!(
+                    "GGUF `{arch}.leading_dense_block_count`={first_dense} > block_count={num_hidden_layers}"
+                )));
+            }
+            let moe_inter = req_arch_u32(gguf, arch, "expert_feed_forward_length")?;
+            cfg.intermediate_size = if first_dense > 0 {
+                req_arch_u32(gguf, arch, "feed_forward_length")?
+            } else {
+                kv_u32_or_uniform_array(gguf, &format!("{arch}.feed_forward_length"))?
+                    .unwrap_or(moe_inter)
+            };
+            cfg.moe_intermediate_size = moe_inter;
+            cfg.num_experts = req_arch_u32(gguf, arch, "expert_count")?;
+            if cfg.num_experts == 0 || cfg.num_experts > MAX_GGUF_EXPERT_COUNT {
+                return Err(HfError::InvalidInput(format!(
+                    "GGUF `{arch}.expert_count`={} out of supported range 1..={MAX_GGUF_EXPERT_COUNT}",
+                    cfg.num_experts
+                )));
+            }
+            cfg.num_experts_per_tok = req_arch_u32(gguf, arch, "expert_used_count")?;
+            cfg.norm_topk_prob = gguf
+                .kv_bool(&format!("{arch}.expert_weights_norm"))
+                .unwrap_or(true);
+            cfg.decoder_sparse_step = 1;
+            cfg.first_k_dense_replace = first_dense;
+            cfg.n_group = gguf
+                .kv_u32(&format!("{arch}.expert_group_count"))
+                .unwrap_or(1)
+                .max(1);
+            cfg.topk_group = gguf
+                .kv_u32(&format!("{arch}.expert_group_used_count"))
+                .unwrap_or(1)
+                .max(1);
+            cfg.routed_scaling_factor = gguf
+                .kv_f32(&format!("{arch}.expert_weights_scale"))
+                .unwrap_or(1.0);
+
+            let has_exp_bias = first_dense < num_hidden_layers
+                && gguf.has_tensor(&format!("blk.{first_dense}.exp_probs_b.bias"));
+            let gating_func = gguf.kv_u32(&format!("{arch}.expert_gating_func"));
+            let is_sigmoid = match gating_func {
+                Some(2) => true,
+                None => has_exp_bias,
+                Some(_) => false,
+            };
+            if !is_sigmoid {
+                return Err(HfError::InvalidInput(format!(
+                    "GGUF {arch:?} uses unsupported router gating (`{arch}.expert_gating_func`={gating_func:?}, \
+                     `exp_probs_b.bias`={has_exp_bias}); `MlaMoeTarget` requires sigmoid `noaux_tc` routing"
+                )));
+            }
+            cfg.router_use_sigmoid = true;
+
+            let shexp_gate = format!("blk.{first_dense}.ffn_gate_shexp.weight");
+            let n_shared_kv = gguf.kv_u32(&format!("{arch}.expert_shared_count"));
+            if first_dense < num_hidden_layers && gguf.has_tensor(&shexp_gate) {
+                let shexp_rows = u32::try_from(gguf.tensor_info(&shexp_gate)?.total_rows)
+                    .map_err(|_| HfError::InvalidShape("ffn_gate_shexp rows > u32".into()))?;
+                cfg.shared_inter = shexp_rows;
+                cfg.num_shared_experts = n_shared_kv.unwrap_or(1).max(1);
+            } else {
+                let n_sh = n_shared_kv.unwrap_or(0);
+                cfg.num_shared_experts = n_sh;
+                cfg.shared_inter = if n_sh > 0 {
+                    moe_inter.saturating_mul(n_sh)
+                } else {
+                    0
+                };
+            }
+
+            cfg.q_lora_rank = mla_q_lora;
+            cfg.kv_lora_rank = mla_kv_lora;
+            cfg.qk_nope_head_dim = mla_qk_nope;
+            cfg.qk_rope_head_dim = mla_qk_rope;
+            cfg.v_head_dim = mla_v_hd;
+            cfg.rope_interleave = true;
+            cfg.mscale_all_dim = cfg.rope_yarn.map_or(0.0, |y| y.mscale_all_dim);
+
+            scan_all_moe_layers_expert_dtypes(
+                gguf,
+                family,
+                first_dense,
+                num_hidden_layers,
+                cfg.num_experts,
+            )?
         }
         _ => unreachable!(),
     };
+
+    if let Ok(emb) = gguf.tensor_info("token_embd.weight") {
+        if !emb.ggml_type.is_supported_m1() {
+            return Err(HfError::UnsupportedGgmlType {
+                tensor: "token_embd.weight".into(),
+                ggml_type: emb.ggml_type.name().to_owned(),
+            });
+        }
+    }
 
     // Check every dense layer's GGML types up-front in Pass 1 so unsupported 1–3 bit quants fail in `< 5 ms`.
     for l in 0..num_hidden_layers {
@@ -619,11 +1022,25 @@ pub fn parse_gguf_arch_meta(gguf: &GgufLoader) -> Result<GgufArchMeta, HfError> 
             "attn_k.weight",
             "attn_v.weight",
             "attn_qkv.weight",
+            "attn_gate.weight",
             "attn_output.weight",
+            "attn_q_a.weight",
+            "attn_q_b.weight",
+            "attn_kv_a_mqa.weight",
+            "attn_k_b.weight",
+            "attn_v_b.weight",
+            "attn_kv_b.weight",
+            "ssm_alpha.weight",
+            "ssm_beta.weight",
+            "ssm_conv1d.weight",
+            "ssm_out.weight",
             "ffn_gate.weight",
             "ffn_up.weight",
             "ffn_gate_up.weight",
             "ffn_down.weight",
+            "ffn_gate_shexp.weight",
+            "ffn_up_shexp.weight",
+            "ffn_down_shexp.weight",
         ] {
             let tname = format!("{pfx}.{suffix}");
             if gguf.has_tensor(&tname) {
@@ -660,686 +1077,4 @@ pub fn parse_gguf_arch_meta(gguf: &GgufLoader) -> Result<GgufArchMeta, HfError> 
         gu_dtype,
         dn_dtype,
     })
-}
-
-/// Parsed layer index and relative HF/GGUF suffix from a checkpoint key.
-fn split_layer_key(key: &str) -> Option<(usize, &str)> {
-    for pfx in [
-        "model.layers.",
-        "model.language_model.layers.",
-        "layers.",
-        "blk.",
-    ] {
-        if let Some(rest) = key.strip_prefix(pfx) {
-            let (idx_s, tail) = rest.split_once('.')?;
-            let idx = idx_s.parse::<usize>().ok()?;
-            return Some((idx, tail));
-        }
-    }
-    None
-}
-
-/// Translates a direct GGUF tensor name or canonical HF tensor name into `(gguf_name, row_offset, rows)`.
-fn resolve_gguf_tensor_slice(
-    gguf: &GgufLoader,
-    meta: &GgufArchMeta,
-    key_or_prefix: &str,
-) -> Result<Option<(String, usize, usize, bool)>, HfError> {
-    let clean = key_or_prefix
-        .strip_suffix(".weight")
-        .unwrap_or(key_or_prefix);
-    let direct_w = format!("{clean}.weight");
-    if gguf.has_tensor(key_or_prefix) {
-        let info = gguf.tensor_info(key_or_prefix)?;
-        let is_qk =
-            key_or_prefix.ends_with(".attn_q.weight") || key_or_prefix.ends_with(".attn_k.weight");
-        return Ok(Some((key_or_prefix.to_owned(), 0, info.total_rows, is_qk)));
-    }
-    if gguf.has_tensor(&direct_w) {
-        let info = gguf.tensor_info(&direct_w)?;
-        let is_qk = clean.ends_with(".attn_q") || clean.ends_with(".attn_k");
-        return Ok(Some((direct_w, 0, info.total_rows, is_qk)));
-    }
-
-    match clean {
-        "lm_head" | "output" => {
-            let target = if gguf.has_tensor("output.weight") {
-                "output.weight"
-            } else {
-                "token_embd.weight"
-            };
-            if gguf.has_tensor(target) {
-                let info = gguf.tensor_info(target)?;
-                return Ok(Some((target.to_owned(), 0, info.total_rows, false)));
-            }
-            return Ok(None);
-        }
-        "model.embed_tokens"
-        | "model.language_model.embed_tokens"
-        | "embed_tokens"
-        | "token_embd" => {
-            if gguf.has_tensor("token_embd.weight") {
-                let info = gguf.tensor_info("token_embd.weight")?;
-                return Ok(Some((
-                    "token_embd.weight".to_owned(),
-                    0,
-                    info.total_rows,
-                    false,
-                )));
-            }
-            return Ok(None);
-        }
-        "model.norm" | "model.language_model.norm" | "norm" | "output_norm" => {
-            if gguf.has_tensor("output_norm.weight") {
-                let info = gguf.tensor_info("output_norm.weight")?;
-                return Ok(Some((
-                    "output_norm.weight".to_owned(),
-                    0,
-                    info.total_rows,
-                    false,
-                )));
-            }
-            return Ok(None);
-        }
-        _ => {}
-    }
-
-    let Some((l, tail)) = split_layer_key(key_or_prefix) else {
-        return Ok(None);
-    };
-    let tail_clean = tail.strip_suffix(".weight").unwrap_or(tail);
-    let q_dim = meta.config.q_dim() as usize;
-    let kv_dim = meta.config.kv_dim() as usize;
-    let inter = meta.config.intermediate_size as usize;
-
-    match tail_clean {
-        "input_layernorm" | "attn_norm" => {
-            let k = format!("blk.{l}.attn_norm.weight");
-            Ok(gguf.has_tensor(&k).then(|| {
-                (
-                    k.clone(),
-                    0,
-                    gguf.tensor_info(&k).map_or(0, |i| i.total_rows),
-                    false,
-                )
-            }))
-        }
-        "post_attention_layernorm" | "ffn_norm" | "post_attention_norm" => {
-            let ffn = format!("blk.{l}.ffn_norm.weight");
-            let post = format!("blk.{l}.post_attention_norm.weight");
-            let found = if gguf.has_tensor(&ffn) {
-                Some(ffn)
-            } else if gguf.has_tensor(&post) {
-                Some(post)
-            } else {
-                None
-            };
-            Ok(found.map(|k| {
-                let rows = gguf.tensor_info(&k).map_or(0, |i| i.total_rows);
-                (k, 0, rows, false)
-            }))
-        }
-        "self_attn.q_norm" | "attn_q_norm" => {
-            let k = format!("blk.{l}.attn_q_norm.weight");
-            Ok(gguf.has_tensor(&k).then(|| {
-                (
-                    k.clone(),
-                    0,
-                    gguf.tensor_info(&k).map_or(0, |i| i.total_rows),
-                    false,
-                )
-            }))
-        }
-        "self_attn.k_norm" | "attn_k_norm" => {
-            let k = format!("blk.{l}.attn_k_norm.weight");
-            Ok(gguf.has_tensor(&k).then(|| {
-                (
-                    k.clone(),
-                    0,
-                    gguf.tensor_info(&k).map_or(0, |i| i.total_rows),
-                    false,
-                )
-            }))
-        }
-        "self_attn.q_proj" | "attn_q" => {
-            let k = format!("blk.{l}.attn_q.weight");
-            if gguf.has_tensor(&k) {
-                return Ok(Some((k.clone(), 0, gguf.tensor_info(&k)?.total_rows, true)));
-            }
-            let fk = format!("blk.{l}.attn_qkv.weight");
-            if gguf.has_tensor(&fk) {
-                return Ok(Some((fk, 0, q_dim, true)));
-            }
-            Ok(None)
-        }
-        "self_attn.k_proj" | "attn_k" => {
-            let k = format!("blk.{l}.attn_k.weight");
-            if gguf.has_tensor(&k) {
-                return Ok(Some((k.clone(), 0, gguf.tensor_info(&k)?.total_rows, true)));
-            }
-            let fk = format!("blk.{l}.attn_qkv.weight");
-            if gguf.has_tensor(&fk) {
-                return Ok(Some((fk, q_dim, kv_dim, true)));
-            }
-            Ok(None)
-        }
-        "self_attn.v_proj" | "attn_v" => {
-            let k = format!("blk.{l}.attn_v.weight");
-            if gguf.has_tensor(&k) {
-                return Ok(Some((
-                    k.clone(),
-                    0,
-                    gguf.tensor_info(&k)?.total_rows,
-                    false,
-                )));
-            }
-            let fk = format!("blk.{l}.attn_qkv.weight");
-            if gguf.has_tensor(&fk) {
-                return Ok(Some((fk, q_dim + kv_dim, kv_dim, false)));
-            }
-            Ok(None)
-        }
-        "self_attn.o_proj" | "attn_output" => {
-            let k = format!("blk.{l}.attn_output.weight");
-            Ok(gguf.has_tensor(&k).then(|| {
-                (
-                    k.clone(),
-                    0,
-                    gguf.tensor_info(&k).map_or(0, |i| i.total_rows),
-                    false,
-                )
-            }))
-        }
-        "self_attn.o_proj.bias" | "attn_output.bias" => {
-            let k = format!("blk.{l}.attn_output.bias");
-            Ok(gguf.has_tensor(&k).then(|| {
-                (
-                    k.clone(),
-                    0,
-                    gguf.tensor_info(&k).map_or(0, |i| i.total_rows),
-                    false,
-                )
-            }))
-        }
-        "self_attn.sinks" | "attn_sinks" => {
-            let k = format!("blk.{l}.attn_sinks.weight");
-            Ok(gguf.has_tensor(&k).then(|| {
-                (
-                    k.clone(),
-                    0,
-                    gguf.tensor_info(&k).map_or(0, |i| i.total_rows),
-                    false,
-                )
-            }))
-        }
-        "mlp.gate_proj" | "ffn_gate" => {
-            let k = format!("blk.{l}.ffn_gate.weight");
-            if gguf.has_tensor(&k) {
-                return Ok(Some((
-                    k.clone(),
-                    0,
-                    gguf.tensor_info(&k)?.total_rows,
-                    false,
-                )));
-            }
-            let fk = format!("blk.{l}.ffn_gate_up.weight");
-            if gguf.has_tensor(&fk) {
-                return Ok(Some((fk, 0, inter, false)));
-            }
-            Ok(None)
-        }
-        "mlp.up_proj" | "ffn_up" => {
-            let k = format!("blk.{l}.ffn_up.weight");
-            if gguf.has_tensor(&k) {
-                return Ok(Some((
-                    k.clone(),
-                    0,
-                    gguf.tensor_info(&k)?.total_rows,
-                    false,
-                )));
-            }
-            let fk = format!("blk.{l}.ffn_gate_up.weight");
-            if gguf.has_tensor(&fk) {
-                return Ok(Some((fk, inter, inter, false)));
-            }
-            Ok(None)
-        }
-        "mlp.down_proj" | "ffn_down" => {
-            let k = format!("blk.{l}.ffn_down.weight");
-            Ok(gguf.has_tensor(&k).then(|| {
-                (
-                    k.clone(),
-                    0,
-                    gguf.tensor_info(&k).map_or(0, |i| i.total_rows),
-                    false,
-                )
-            }))
-        }
-        "mlp.gate" | "mlp.router" | "ffn_gate_inp" => {
-            let k = format!("blk.{l}.ffn_gate_inp.weight");
-            Ok(gguf.has_tensor(&k).then(|| {
-                (
-                    k.clone(),
-                    0,
-                    gguf.tensor_info(&k).map_or(0, |i| i.total_rows),
-                    false,
-                )
-            }))
-        }
-        "mlp.gate.bias" | "mlp.router.bias" | "ffn_gate_inp.bias" => {
-            let k = format!("blk.{l}.ffn_gate_inp.bias");
-            Ok(gguf.has_tensor(&k).then(|| {
-                (
-                    k.clone(),
-                    0,
-                    gguf.tensor_info(&k).map_or(0, |i| i.total_rows),
-                    false,
-                )
-            }))
-        }
-        _ => Ok(None),
-    }
-}
-
-/// Returns `true` if `key` (canonical HF key or raw GGUF key) is present in `gguf`.
-#[must_use]
-pub fn gguf_has_virtual_key(gguf: &GgufLoader, meta: &GgufArchMeta, key: &str) -> bool {
-    if gguf.has_tensor(key) {
-        return true;
-    }
-    if let Some((l, tail)) = split_layer_key(key) {
-        match tail {
-            "self_attn.q_proj.bias" | "self_attn.k_proj.bias" | "self_attn.v_proj.bias" => {
-                return gguf.has_tensor(&format!("blk.{l}.attn_q.bias"))
-                    || gguf.has_tensor(&format!("blk.{l}.attn_k.bias"))
-                    || gguf.has_tensor(&format!("blk.{l}.attn_v.bias"))
-                    || gguf.has_tensor(&format!("blk.{l}.attn_qkv.bias"));
-            }
-            "mlp.experts.gate_up_proj_bias" => {
-                return (gguf.has_tensor(&format!("blk.{l}.ffn_gate_exps.bias"))
-                    && gguf.has_tensor(&format!("blk.{l}.ffn_up_exps.bias")))
-                    || gguf.has_tensor(&format!("blk.{l}.ffn_gate_up_exps.bias"));
-            }
-            "mlp.experts.down_proj_bias" => {
-                return gguf.has_tensor(&format!("blk.{l}.ffn_down_exps.bias"));
-            }
-            _ => {}
-        }
-    }
-    resolve_gguf_tensor_slice(gguf, meta, key)
-        .ok()
-        .flatten()
-        .is_some()
-}
-
-/// Probes the target [`TensorDType`] of a single dense linear projection in `gguf` (zero payload read).
-pub fn probe_gguf_linear_dtype(
-    gguf: &GgufLoader,
-    meta: &GgufArchMeta,
-    prefix: &str,
-) -> Result<TensorDType, HfError> {
-    let (gname, _, _, _) = resolve_gguf_tensor_slice(gguf, meta, prefix)?.ok_or_else(|| {
-        HfError::MissingAsset(format!("missing GGUF linear tensor for `{prefix}`"))
-    })?;
-    let info = gguf.tensor_info(&gname)?;
-    dense_ggml_target_dtype(info.ggml_type, &gname)
-}
-
-/// Probes the target [`TensorDType`] of a fused `(Q, K, V)` projection in `gguf`, joining mixed
-/// dtypes (e.g. `Q4_K` Q/K + `Q6_K` V) to `Q8_0` and promoting layers with QKV bias to `Q8_0`.
-pub fn probe_gguf_qkv_dtype(
-    gguf: &GgufLoader,
-    meta: &GgufArchMeta,
-    q_prefix: &str,
-    k_prefix: &str,
-    v_prefix: &str,
-) -> Result<TensorDType, HfError> {
-    if let Some((l, _)) = split_layer_key(q_prefix) {
-        let has_b = gguf.has_tensor(&format!("blk.{l}.attn_q.bias"))
-            || gguf.has_tensor(&format!("blk.{l}.attn_k.bias"))
-            || gguf.has_tensor(&format!("blk.{l}.attn_v.bias"))
-            || gguf.has_tensor(&format!("blk.{l}.attn_qkv.bias"));
-        if has_b {
-            return Ok(TensorDType::Q8_0);
-        }
-    } else if meta.config.has_qkv_bias {
-        return Ok(TensorDType::Q8_0);
-    }
-    let dq = probe_gguf_linear_dtype(gguf, meta, q_prefix)?;
-    let dk = probe_gguf_linear_dtype(gguf, meta, k_prefix)?;
-    let dv = probe_gguf_linear_dtype(gguf, meta, v_prefix)?;
-    Ok(join_dense_dtype(join_dense_dtype(dq, dk), dv))
-}
-
-/// Probes the target [`TensorDType`] of a fused `(gate, up)` projection in `gguf`, joining mixed
-/// dtypes to `Q8_0`.
-pub fn probe_gguf_gate_up_dtype(
-    gguf: &GgufLoader,
-    meta: &GgufArchMeta,
-    gate_prefix: &str,
-    up_prefix: &str,
-) -> Result<TensorDType, HfError> {
-    let dg = probe_gguf_linear_dtype(gguf, meta, gate_prefix)?;
-    let du = probe_gguf_linear_dtype(gguf, meta, up_prefix)?;
-    Ok(join_dense_dtype(dg, du))
-}
-
-fn stream_resolved_slice(
-    gguf: &GgufLoader,
-    meta: &GgufArchMeta,
-    gname: &str,
-    row_off: usize,
-    rows: usize,
-    pad_n: usize,
-    pad_k_opt: Option<usize>,
-    is_qk: bool,
-    target_dtype: TensorDType,
-) -> Result<PackedLinear, HfError> {
-    let unperm = if is_qk { meta.rope_unpermute() } else { None };
-    match target_dtype {
-        TensorDType::W4A16G32Asym => {
-            stream_gguf_linear_to_w4a16_g32_asym(gguf, gname, row_off, rows, pad_n, unperm)
-        }
-        TensorDType::Q8_0 => {
-            let cols = gguf.tensor_info(gname)?.cols;
-            let pad_k = pad_k_opt.unwrap_or(cols);
-            stream_gguf_linear_to_q8_g128(gguf, gname, row_off, rows, pad_n, pad_k, unperm)
-        }
-        other => Err(HfError::UnsupportedDtype(format!(
-            "unsupported GGUF dense target dtype {other:?} for `{gname}`"
-        ))),
-    }
-}
-
-/// Streams and packs a single dense linear projection from `gguf`.
-///
-/// Automatically pads `lm_head` (`"lm_head"` / `"output"`) output rows `N` up to a multiple of `64`
-/// while `meta.config.active_lm_head_vocab` stays locked to `real_vocab`.
-pub fn load_gguf_linear(
-    gguf: &GgufLoader,
-    meta: &GgufArchMeta,
-    prefix: &str,
-    pad_k_opt: Option<usize>,
-) -> Result<PackedLinear, HfError> {
-    let (gname, row_off, rows, is_qk) =
-        resolve_gguf_tensor_slice(gguf, meta, prefix)?.ok_or_else(|| {
-            HfError::MissingAsset(format!("missing GGUF linear tensor for `{prefix}`"))
-        })?;
-    let clean = prefix.strip_suffix(".weight").unwrap_or(prefix);
-    let is_lm_head = matches!(
-        clean,
-        "lm_head"
-            | "output"
-            | "token_embd"
-            | "embed_tokens"
-            | "model.embed_tokens"
-            | "model.language_model.embed_tokens"
-    );
-    let pad_n = if is_lm_head {
-        rows.next_multiple_of(64)
-    } else {
-        rows
-    };
-    let target_dtype = if pad_k_opt.is_some() {
-        TensorDType::Q8_0
-    } else {
-        dense_ggml_target_dtype(gguf.tensor_info(&gname)?.ggml_type, &gname)?
-    };
-    stream_resolved_slice(
-        gguf,
-        meta,
-        &gname,
-        row_off,
-        rows,
-        pad_n,
-        pad_k_opt,
-        is_qk,
-        target_dtype,
-    )
-}
-
-/// Streams, RoPE-unpermutes (on Q and K only, never V), joins precision, and fuses `(Q, K, V)`
-/// from `gguf` into one [`PackedLinear`].
-pub fn load_gguf_fused_qkv(
-    gguf: &GgufLoader,
-    meta: &GgufArchMeta,
-    q_prefix: &str,
-    k_prefix: &str,
-    v_prefix: &str,
-    pad_k_opt: Option<usize>,
-) -> Result<PackedLinear, HfError> {
-    let target_dtype = if pad_k_opt.is_some() {
-        TensorDType::Q8_0
-    } else {
-        probe_gguf_qkv_dtype(gguf, meta, q_prefix, k_prefix, v_prefix)?
-    };
-    let (qn, qo, qr, _) = resolve_gguf_tensor_slice(gguf, meta, q_prefix)?
-        .ok_or_else(|| HfError::MissingAsset(format!("missing GGUF Q tensor `{q_prefix}`")))?;
-    let (kn, ko, kr, _) = resolve_gguf_tensor_slice(gguf, meta, k_prefix)?
-        .ok_or_else(|| HfError::MissingAsset(format!("missing GGUF K tensor `{k_prefix}`")))?;
-    let (vn, vo, vr, _) = resolve_gguf_tensor_slice(gguf, meta, v_prefix)?
-        .ok_or_else(|| HfError::MissingAsset(format!("missing GGUF V tensor `{v_prefix}`")))?;
-
-    let (q, (k, v)) = rayon::join(
-        || stream_resolved_slice(gguf, meta, &qn, qo, qr, qr, pad_k_opt, true, target_dtype),
-        || {
-            rayon::join(
-                || {
-                    stream_resolved_slice(
-                        gguf,
-                        meta,
-                        &kn,
-                        ko,
-                        kr,
-                        kr,
-                        pad_k_opt,
-                        true,
-                        target_dtype,
-                    )
-                },
-                || {
-                    stream_resolved_slice(
-                        gguf,
-                        meta,
-                        &vn,
-                        vo,
-                        vr,
-                        vr,
-                        pad_k_opt,
-                        false,
-                        target_dtype,
-                    )
-                },
-            )
-        },
-    );
-    concat_packed_linears(&[q?, k?, v?])
-}
-
-/// Loads and concatenates `(q_bias, k_bias, v_bias)` from `gguf` as packed FP16 LE bytes,
-/// applying RoPE 1D un-permutation on `q_bias` and `k_bias` when `needs_rope_unpermute == true`.
-pub fn load_gguf_fused_qkv_bias_f16(
-    gguf: &GgufLoader,
-    meta: &GgufArchMeta,
-    q_prefix: &str,
-) -> Result<Option<Vec<u8>>, HfError> {
-    let Some((l, _)) = split_layer_key(q_prefix) else {
-        return Ok(None);
-    };
-    let qb_key = format!("blk.{l}.attn_q.bias");
-    let kb_key = format!("blk.{l}.attn_k.bias");
-    let vb_key = format!("blk.{l}.attn_v.bias");
-    let qkvb_key = format!("blk.{l}.attn_qkv.bias");
-
-    let q_dim = meta.config.q_dim() as usize;
-    let kv_dim = meta.config.kv_dim() as usize;
-
-    let (mut q_b, mut k_b, v_b) = if gguf.has_tensor(&qkvb_key) {
-        let all = load_gguf_1d_f32_raw(gguf, &qkvb_key)?;
-        if all.len() != q_dim + 2 * kv_dim {
-            return Err(HfError::InvalidShape(format!(
-                "`{qkvb_key}` len {} != {}",
-                all.len(),
-                q_dim + 2 * kv_dim
-            )));
-        }
-        (
-            all[..q_dim].to_vec(),
-            all[q_dim..q_dim + kv_dim].to_vec(),
-            all[q_dim + kv_dim..].to_vec(),
-        )
-    } else if gguf.has_tensor(&qb_key) || gguf.has_tensor(&kb_key) || gguf.has_tensor(&vb_key) {
-        let load_or_zero = |k: &str, len: usize| -> Result<Vec<f32>, HfError> {
-            if gguf.has_tensor(k) {
-                let v = load_gguf_1d_f32_raw(gguf, k)?;
-                if v.len() != len {
-                    return Err(HfError::InvalidShape(format!(
-                        "`{k}` len {} != expected {len}",
-                        v.len()
-                    )));
-                }
-                Ok(v)
-            } else {
-                Ok(vec![0.0f32; len])
-            }
-        };
-        (
-            load_or_zero(&qb_key, q_dim)?,
-            load_or_zero(&kb_key, kv_dim)?,
-            load_or_zero(&vb_key, kv_dim)?,
-        )
-    } else {
-        return Ok(None);
-    };
-
-    if let Some(unperm) = meta.rope_unpermute() {
-        q_b = unpermute_rope_1d(&q_b, unperm)?;
-        k_b = unpermute_rope_1d(&k_b, unperm)?;
-    }
-
-    let mut out_u16 = Vec::with_capacity(q_dim + 2 * kv_dim);
-    for v in q_b.into_iter().chain(k_b).chain(v_b) {
-        out_u16.push(f32_to_f16_bits(v));
-    }
-    Ok(Some(cast_slice::<u16, u8>(&out_u16).to_vec()))
-}
-
-/// Streams, joins precision, and packs `(gate_proj, up_proj)` from `gguf`:
-/// - `W4A16G32Asym`: tile-interleaved `[gate_t0, up_t0, ...]` (`TILE_N = 16`).
-/// - `Q8_0`: sequential `[gate (0..inter), up (inter..2*inter)]` matching `q8_g128_gate_up_silu_f16`.
-pub fn load_gguf_fused_gate_up(
-    gguf: &GgufLoader,
-    meta: &GgufArchMeta,
-    gate_prefix: &str,
-    up_prefix: &str,
-) -> Result<PackedLinear, HfError> {
-    let target_dtype = probe_gguf_gate_up_dtype(gguf, meta, gate_prefix, up_prefix)?;
-    let (gn, go, gr, _) = resolve_gguf_tensor_slice(gguf, meta, gate_prefix)?.ok_or_else(|| {
-        HfError::MissingAsset(format!("missing GGUF gate tensor `{gate_prefix}`"))
-    })?;
-    let (un, uo, ur, _) = resolve_gguf_tensor_slice(gguf, meta, up_prefix)?
-        .ok_or_else(|| HfError::MissingAsset(format!("missing GGUF up tensor `{up_prefix}`")))?;
-    if gr != ur {
-        return Err(HfError::InvalidShape(format!(
-            "GGUF gate rows ({gr}) != up rows ({ur}) for `{gate_prefix}`"
-        )));
-    }
-
-    let (g_res, u_res) = rayon::join(
-        || stream_resolved_slice(gguf, meta, &gn, go, gr, gr, None, false, target_dtype),
-        || stream_resolved_slice(gguf, meta, &un, uo, ur, ur, None, false, target_dtype),
-    );
-    let (g, u) = (g_res?, u_res?);
-    if g.cols() != u.cols() {
-        return Err(HfError::InvalidShape(format!(
-            "GGUF gate cols ({}) != up cols ({})",
-            g.cols(),
-            u.cols()
-        )));
-    }
-
-    match (&g, &u) {
-        (
-            PackedLinear::W4a16G32Asym {
-                rows,
-                cols,
-                qw: g_qw,
-                sc: g_sm,
-            },
-            PackedLinear::W4a16G32Asym {
-                qw: u_qw, sc: u_sm, ..
-            },
-        ) => {
-            let (qw, sc) = interleave_w4a16_g32_asym_gate_up(g_qw, g_sm, u_qw, u_sm, *rows, *cols)?;
-            Ok(PackedLinear::W4a16G32Asym {
-                rows: 2 * *rows,
-                cols: *cols,
-                qw,
-                sc,
-            })
-        }
-        (PackedLinear::Q8 { .. }, PackedLinear::Q8 { .. }) => concat_packed_linears(&[g, u]),
-        _ => unreachable!(),
-    }
-}
-
-fn load_gguf_1d_f32_raw(gguf: &GgufLoader, gname: &str) -> Result<Vec<f32>, HfError> {
-    let info = gguf.tensor_info(gname)?;
-    let raw = gguf.read_tensor_bytes(gname)?;
-    dequantize_ggml_rows_to_f32(info.ggml_type, &raw, info.total_rows, info.cols, gname)
-}
-
-/// Loads a tensor from `gguf` (via canonical HF key or raw GGUF key) as `Vec<f32>` along with its shape.
-///
-/// Note: GGUF `convert_hf_to_gguf.py` already folds `+1.0` into zero-centered RMSNorm weights, so
-/// `load_gguf_norm_f32` intentionally ignores `hf_zero_centered`.
-pub fn load_gguf_f32(
-    gguf: &GgufLoader,
-    meta: &GgufArchMeta,
-    key: &str,
-) -> Result<(Vec<usize>, Vec<f32>), HfError> {
-    let (gname, row_off, rows, _) = resolve_gguf_tensor_slice(gguf, meta, key)?
-        .ok_or_else(|| HfError::MissingAsset(format!("missing GGUF tensor for `{key}`")))?;
-    let info = gguf.tensor_info(&gname)?;
-    let raw = gguf.read_tensor_rows_bytes(&gname, row_off, rows)?;
-    let vals = dequantize_ggml_rows_to_f32(info.ggml_type, &raw, rows, info.cols, &gname)?;
-    let shape = if info.dims.len() == 1 {
-        vec![info.cols]
-    } else {
-        vec![rows, info.cols]
-    };
-    Ok((shape, vals))
-}
-
-/// Loads an RMSNorm weight vector from `gguf` as `Vec<f32>` (`+1.0` is already folded in GGUF).
-pub fn load_gguf_norm_f32(
-    gguf: &GgufLoader,
-    meta: &GgufArchMeta,
-    key: &str,
-) -> Result<Vec<f32>, HfError> {
-    Ok(load_gguf_f32(gguf, meta, key)?.1)
-}
-
-/// Streams a float/quantized tensor from `gguf` (via canonical HF key or raw GGUF key) into packed
-/// IEEE-754 FP16 little-endian bytes (`< 4 MiB` scratch).
-pub fn load_gguf_tensor_f16_bytes(
-    gguf: &GgufLoader,
-    meta: &GgufArchMeta,
-    key: &str,
-) -> Result<(Vec<usize>, Vec<u8>), HfError> {
-    let (gname, row_off, rows, _) = resolve_gguf_tensor_slice(gguf, meta, key)?
-        .ok_or_else(|| HfError::MissingAsset(format!("missing GGUF tensor for `{key}`")))?;
-    let info = gguf.tensor_info(&gname)?;
-    if row_off == 0 && rows == info.total_rows {
-        return stream_gguf_tensor_to_f16_bytes(gguf, &gname);
-    }
-    let raw = gguf.read_tensor_rows_bytes(&gname, row_off, rows)?;
-    let vals = dequantize_ggml_rows_to_f32(info.ggml_type, &raw, rows, info.cols, &gname)?;
-    let u16s: Vec<u16> = vals.into_par_iter().map(f32_to_f16_bits).collect();
-    let shape = if info.dims.len() == 1 {
-        vec![info.cols]
-    } else {
-        vec![rows, info.cols]
-    };
-    Ok((shape, cast_slice::<u16, u8>(&u16s).to_vec()))
 }

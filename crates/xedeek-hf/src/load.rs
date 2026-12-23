@@ -775,22 +775,62 @@ pub fn load_deinterleaved_q_gate(
     fallback_dtype: TensorDType,
     fp8_block: (usize, usize),
 ) -> Result<(PackedLinear, PackedLinear), HfError> {
-    if loader_has_nvfp4(loader, q_prefix) {
-        let (q, g) =
-            deinterleave_nvfp4_q_gate(&load_nvfp4_matrix(loader, q_prefix)?, n_heads, head_dim)?;
+    load_deinterleaved_q_gate_inner(
+        loader,
+        q_prefix,
+        n_heads,
+        head_dim,
+        None,
+        fallback_dtype,
+        fallback_dtype,
+        Some(fp8_block),
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Internal Safetensors Q/Gate de-interleaver supporting distinct Q and Gate target dtypes"
+)]
+pub(crate) fn load_deinterleaved_q_gate_inner(
+    loader: &SafetensorsLoader,
+    q_prefix: &str,
+    n_heads: usize,
+    head_dim: usize,
+    expected_hidden: Option<usize>,
+    target_q: TensorDType,
+    target_gate: TensorDType,
+    explicit_fp8_block: Option<(usize, usize)>,
+) -> Result<(PackedLinear, PackedLinear), HfError> {
+    let prefix = q_prefix.strip_suffix(".weight").unwrap_or(q_prefix);
+    if loader_has_nvfp4(loader, prefix) {
+        let nv = load_nvfp4_matrix(loader, prefix)?;
+        if let Some(exp_h) = expected_hidden.filter(|&h| h != nv.cols) {
+            return Err(HfError::InvalidShape(format!(
+                "q_proj {prefix} cols {} != expected hidden {exp_h}",
+                nv.cols
+            )));
+        }
+        let (q, g) = deinterleave_nvfp4_q_gate(&nv, n_heads, head_dim)?;
         return Ok((PackedLinear::from_nvfp4(q), PackedLinear::from_nvfp4(g)));
     }
-    if loader_has_prequant(loader, q_prefix) {
-        let (q, g) =
-            deinterleave_w4a16_q_gate(&load_linear_as_w4a16(loader, q_prefix)?, n_heads, head_dim)?;
+    if loader_has_prequant(loader, prefix) {
+        let m = load_linear_as_w4a16(loader, prefix)?;
+        if let Some(exp_h) = expected_hidden.filter(|&h| h != m.cols) {
+            return Err(HfError::InvalidShape(format!(
+                "q_proj {prefix} cols {} != expected hidden {exp_h}",
+                m.cols
+            )));
+        }
+        let (q, g) = deinterleave_w4a16_q_gate(&m, n_heads, head_dim)?;
         return Ok((PackedLinear::from_w4(q), PackedLinear::from_w4(g)));
     }
-    let (shape, q_f32) = load_f32_or_fp8(loader, q_prefix, Some(fp8_block))?;
+    let (shape, q_f32) = load_f32_or_fp8(loader, prefix, explicit_fp8_block)?;
     let q_dim = n_heads * head_dim;
-    if shape.len() != 2 || shape[0] != 2 * q_dim {
+    if shape.len() != 2 || shape[0] != 2 * q_dim || expected_hidden.is_some_and(|h| shape[1] != h) {
         return Err(HfError::InvalidShape(format!(
-            "q_proj {q_prefix} shape {shape:?} expected [{}, hidden]",
-            2 * q_dim
+            "q_proj {prefix} shape {shape:?} expected [{}, {:?}]",
+            2 * q_dim,
+            expected_hidden
         )));
     }
     let (hidden, head_elems) = (shape[1], head_dim * shape[1]);
@@ -803,10 +843,11 @@ pub fn load_deinterleaved_q_gate(
         w_q.extend_from_slice(&q_f32[base..base + head_elems]);
         w_g.extend_from_slice(&q_f32[base + head_elems..base + 2 * head_elems]);
     }
-    Ok((
-        pack_f32_linear(&w_q, q_dim, hidden, fallback_dtype)?,
-        pack_f32_linear(&w_g, q_dim, hidden, fallback_dtype)?,
-    ))
+    let (qp, gp) = rayon::join(
+        || pack_f32_linear(&w_q, q_dim, hidden, target_q),
+        || pack_f32_linear(&w_g, q_dim, hidden, target_gate),
+    );
+    Ok((qp?, gp?))
 }
 
 /// W4 and NVFP4 kernels read interleaved gate/up tiles. Q8 and FP16 kernels
@@ -1564,6 +1605,19 @@ pub struct MlaKvBProjPacked {
     pub w_uk_t_sc: Vec<u16>,
 }
 
+/// Quantizes one 64-element FP32 group into `Q8_0_G64` (`i8` weights + FP16 group scale bits).
+#[inline]
+pub(crate) fn quantize_q8_g64_block(vals: &[f32; 64], dst: &mut [i8; 64]) -> u16 {
+    let amax = vals.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+    let sc_h = xedeek_core::quant::f32_to_f16_bits(if amax > 1e-12 { amax / 127.0 } else { 0.0 });
+    let q_sc = xedeek_core::quant::f16_bits_to_f32(sc_h);
+    let inv_sc = if q_sc > 0.0 { 1.0 / q_sc } else { 0.0 };
+    for (d, &v) in dst.iter_mut().zip(vals) {
+        *d = ((v * inv_sc).round_ties_even() as i32).clamp(-127, 127) as i8;
+    }
+    sc_h
+}
+
 /// Extracts `W_uk[h]` (`[d_nope, kv_lora_rank]`) per head from row-major FP32 `kv_b_proj`,
 /// transposes each head to `W_uk_T[h, kv_lora_rank, d_nope]`, and quantizes in `Q8_0_G64` blocks.
 pub fn pack_w_uk_t_q8_g64(
@@ -1601,19 +1655,11 @@ pub fn pack_w_uk_t_q8_g64(
                     let vals = std::array::from_fn::<f32, 64, _>(|j| {
                         w_kv_b_f32[(row_base + g * 64 + j) * kv_lora_rank + r]
                     });
-                    let amax = vals.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
-                    let sc_h = xedeek_core::quant::f32_to_f16_bits(if amax > 1e-12 {
-                        amax / 127.0
-                    } else {
-                        0.0
-                    });
-                    let q_sc = xedeek_core::quant::f16_bits_to_f32(sc_h);
-                    let inv_sc = if q_sc > 0.0 { 1.0 / q_sc } else { 0.0 };
-                    h_sc[r * num_g + g] = sc_h;
-                    let dst = &mut h_q8[r * d_nope + g * 64..r * d_nope + (g + 1) * 64];
-                    for (d, &v) in dst.iter_mut().zip(&vals) {
-                        *d = ((v * inv_sc).round_ties_even() as i32).clamp(-127, 127) as i8;
-                    }
+                    let dst: &mut [i8; 64] = (&mut h_q8
+                        [r * d_nope + g * 64..r * d_nope + (g + 1) * 64])
+                        .try_into()
+                        .expect("64-element slice");
+                    h_sc[r * num_g + g] = quantize_q8_g64_block(&vals, dst);
                 }
             }
         });

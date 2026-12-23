@@ -108,6 +108,7 @@ fn gpt2_bpe_presets_unknown_pre_rejection_control_eog_and_jinja_bos_injection() 
         "deepseek-llm",
         "deepseek-r1-qwen",
         "chatglm-bpe",
+        "glm4",
         "tekken",
         "smollm",
         "gpt-2",
@@ -301,6 +302,109 @@ fn harmony_gguf_excludes_intra_turn_end_delimiter_from_eos_while_phi3_retains_it
         phi_tok.generation().eos_token_ids,
         vec![phi_endoftext_id, phi_end_id]
     );
+}
+
+#[test]
+fn glm4_gguf_preset_and_gmask_sop_register_user_and_observation_eog_stops() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let glm_controls = [
+        "<|endoftext|>",
+        "[MASK]",
+        "[gMASK]",
+        "<sop>",
+        "<|system|>",
+        "<|user|>",
+        "<|assistant|>",
+        "<|observation|>",
+    ];
+    let glm_tokens: Vec<String> = (0..=255u8)
+        .map(|b| byte_level_char(b).to_string())
+        .chain(glm_controls.iter().map(|&s| s.to_owned()))
+        .collect();
+    let glm_types: Vec<i32> = std::iter::repeat_n(1i32, 256)
+        .chain(std::iter::repeat_n(3i32, glm_controls.len()))
+        .collect();
+    let endoftext_id = 256i32;
+    let gmask_id = 258u32;
+    let user_id = 261i32;
+    let assistant_id = 262i32;
+    let observation_id = 263i32;
+
+    let glm_path = dir.path().join("glm47_flash_tok.gguf");
+    GgufBuilder::v3()
+        .kv_str("general.architecture", "deepseek2")
+        .kv_str("tokenizer.ggml.model", "gpt2")
+        .kv_str("tokenizer.ggml.pre", "glm4")
+        .kv(
+            "tokenizer.ggml.tokens",
+            GgufValue::Array(GgufArray::String(glm_tokens)),
+        )
+        .kv(
+            "tokenizer.ggml.merges",
+            GgufValue::Array(GgufArray::String(Vec::new())),
+        )
+        .kv(
+            "tokenizer.ggml.token_type",
+            GgufValue::Array(GgufArray::I32(glm_types)),
+        )
+        .kv_u32("tokenizer.ggml.bos_token_id", gmask_id)
+        .kv_u32("tokenizer.ggml.eos_token_id", endoftext_id as u32)
+        .kv_str(
+            "tokenizer.chat_template",
+            "[gMASK]<sop>{% for m in messages %}<|{{ m.role }}|>{{ m.content }}{% endfor %}<|assistant|></think>",
+        )
+        .write_to(&glm_path);
+
+    let glm_gguf = GgufLoader::open(&glm_path).unwrap();
+    let glm_tok = ModelTokenizer::from_gguf(&glm_gguf, None).unwrap();
+    assert_eq!(glm_tok.chat_protocol(), Some(ChatProtocol::Jinja));
+    assert_eq!(glm_tok.generation().primary(), endoftext_id);
+    assert_eq!(
+        glm_tok.generation().eos_token_ids,
+        vec![endoftext_id, user_id, observation_id]
+    );
+    assert!(!glm_tok.generation().eos_token_ids.contains(&assistant_id));
+
+    let mut body = json!({ "messages": [{ "role": "user", "content": "Hi" }] });
+    let req = glm_tok
+        .prepare_chat(&mut body, &mut Vec::new(), false)
+        .unwrap();
+    let prompt = glm_tok.encode_chat(&req, false, None).unwrap();
+    assert_eq!(prompt.token_ids[0], gmask_id as i32);
+
+    // Without `[gMASK]` + `<sop>`, `<|user|>` and `<|observation|>` must NOT become EOG stops.
+    let non_glm_controls = ["<|endoftext|>", "<|user|>", "<|observation|>"];
+    let non_glm_tokens: Vec<String> = (0..=255u8)
+        .map(|b| byte_level_char(b).to_string())
+        .chain(non_glm_controls.iter().map(|&s| s.to_owned()))
+        .collect();
+    let non_glm_types: Vec<i32> = std::iter::repeat_n(1i32, 256)
+        .chain(std::iter::repeat_n(3i32, non_glm_controls.len()))
+        .collect();
+    let non_glm_path = dir.path().join("non_glm_user_tok.gguf");
+    GgufBuilder::v3()
+        .kv_str("general.architecture", "qwen3")
+        .kv_str("tokenizer.ggml.model", "gpt2")
+        .kv_str("tokenizer.ggml.pre", "qwen2")
+        .kv(
+            "tokenizer.ggml.tokens",
+            GgufValue::Array(GgufArray::String(non_glm_tokens)),
+        )
+        .kv(
+            "tokenizer.ggml.merges",
+            GgufValue::Array(GgufArray::String(Vec::new())),
+        )
+        .kv(
+            "tokenizer.ggml.token_type",
+            GgufValue::Array(GgufArray::I32(non_glm_types)),
+        )
+        .kv_u32("tokenizer.ggml.eos_token_id", 256)
+        .write_to(&non_glm_path);
+
+    let non_glm_gguf = GgufLoader::open(&non_glm_path).unwrap();
+    let non_glm_tok = ModelTokenizer::from_gguf(&non_glm_gguf, None).unwrap();
+    assert_eq!(non_glm_tok.generation().eos_token_ids, vec![256]);
 }
 
 #[test]

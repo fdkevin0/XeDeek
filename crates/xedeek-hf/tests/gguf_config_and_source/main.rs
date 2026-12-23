@@ -2,7 +2,9 @@
 //! join rules, QKV bias promotion, unsupported bias rejection, RoPE un-permutation, multi-layer
 //! MoE `ExpertQuant` scanning, `gpt-oss` non-interleaved `MXFP4` + `K`-padding, and N-padded `lm_head`.
 
+#[path = "../gguf_synth/mod.rs"]
 mod gguf_synth;
+mod m2_qwen35_and_mla;
 
 use gguf_synth::{
     encode_f32_bytes, encode_mxfp4_block, encode_q4_0_block, encode_q4_k_block, encode_q6_k_block,
@@ -607,8 +609,8 @@ fn gpt_oss_deinterleaved_mxfp4_experts_k_padding_and_unsupported_arch_guards() {
     assert_eq!(b0, 1.5);
     assert_eq!(b16, -0.5);
 
-    // `"glm4moe"` (non-MLA) and deferred Milestone-2 architectures must fail cleanly.
-    for bad_arch in ["glm4moe", "deepseek2", "qwen35", "qwen3next"] {
+    // `"glm4moe"` (non-MLA), `"qwen35moe"` (MoE GDN), and empty-metadata M2 headers must fail cleanly.
+    for bad_arch in ["glm4moe", "qwen35moe", "deepseek2", "qwen35", "qwen3next"] {
         let p = dir.path().join(format!("{bad_arch}.gguf"));
         GgufBuilder::v3()
             .kv_str("general.architecture", bad_arch)

@@ -6,21 +6,27 @@ use std::path::Path;
 use xedeek_core::TensorDType;
 
 use crate::config_parse::{inspect_hf_dir, HfDirManifest};
-use crate::gguf::config::{
-    gguf_has_virtual_key, load_gguf_f32, load_gguf_fused_gate_up, load_gguf_fused_qkv,
-    load_gguf_fused_qkv_bias_f16, load_gguf_linear, load_gguf_norm_f32, load_gguf_tensor_f16_bytes,
-    parse_gguf_arch_meta, probe_gguf_gate_up_dtype, probe_gguf_linear_dtype, probe_gguf_qkv_dtype,
-    GgufArchMeta, GGUF_VIRTUAL_LAYER_PREFIX,
-};
+use crate::gguf::config::{parse_gguf_arch_meta, GgufArchMeta, GGUF_VIRTUAL_LAYER_PREFIX};
 use crate::gguf::dequant::{
     stream_gguf_moe_experts_w4a16_g32_asym, stream_gguf_mxfp4_experts_layer,
     stream_gguf_tensor_to_f16_bytes,
 };
+use crate::gguf::mla_gdn::{
+    load_gguf_conv1d_tap_major_f32, load_gguf_deinterleaved_q_gate, load_gguf_gdn_a_log_f32,
+    load_gguf_mla_kv_b_proj, probe_gguf_mla_kv_b_dtype,
+};
+use crate::gguf::resolve::{
+    gguf_has_virtual_key, load_gguf_f32, load_gguf_fused_gate_up, load_gguf_fused_qkv,
+    load_gguf_fused_qkv_bias_f16, load_gguf_linear, load_gguf_linear_with_target,
+    load_gguf_norm_f32, load_gguf_tensor_f16_bytes, probe_gguf_gate_up_dtype,
+    probe_gguf_linear_dtype, probe_gguf_qkv_dtype,
+};
 use crate::gguf::{compute_gguf_fingerprint, is_gguf_model_path, resolve_gguf_shards, GgufLoader};
 use crate::load::{
-    load_fused_gate_up, load_fused_qkv, load_linear, load_moe_experts_layer, load_norm_f32,
-    load_tensor_f16_bytes, probe_expert_dtypes, probe_gate_up_dtype, probe_linear_dtype,
-    probe_qkv_dtype, PackedExpertBank, PackedLinear,
+    load_conv1d_tap_major_f32, load_deinterleaved_q_gate_inner, load_fused_gate_up, load_fused_qkv,
+    load_linear, load_mla_kv_b_proj, load_moe_experts_layer, load_norm_f32, load_tensor_f16_bytes,
+    probe_expert_dtypes, probe_gate_up_dtype, probe_linear_dtype, probe_qkv_dtype,
+    MlaKvBProjPacked, PackedExpertBank, PackedLinear,
 };
 use crate::mxfp4::{
     load_fused_qkv_bias_f16, load_fused_qkv_q8_padded_k, load_linear_q8_padded_k,
@@ -238,6 +244,20 @@ impl CheckpointSource {
         }
     }
 
+    /// Loads one dense linear projection explicitly packed to `target_dtype` (promoting GGUF `Q4_K`
+    /// to `Q8_0` when joining mixed-dtype QKV projections).
+    pub fn load_linear_with_target_dtype(
+        &self,
+        prefix: &str,
+        target_dtype: TensorDType,
+        fp8_block: (usize, usize),
+    ) -> Result<PackedLinear, HfError> {
+        match self {
+            Self::Safetensors(l) => load_linear(l, prefix, target_dtype, fp8_block),
+            Self::Gguf(g, meta) => load_gguf_linear_with_target(g, meta, prefix, target_dtype),
+        }
+    }
+
     /// Loads one dense linear projection into `PackedLinear::Q8` with input columns zero-padded to `pad_k`.
     pub fn load_linear_q8_padded_k(
         &self,
@@ -452,6 +472,126 @@ impl CheckpointSource {
             }
             Self::Gguf(g, _) => {
                 stream_gguf_mxfp4_experts_layer(g, layer, num_experts, inter, hidden)
+            }
+        }
+    }
+
+    /// Loads per-head interleaved `[n_heads, 2, head_dim, hidden]` Q+Gate projection (`Qwen38Dense`
+    /// Full-Attn `q_proj` / `attn_q`) and splits it into `(Q, AttnOutGate)` at `(target_q, target_gate)`.
+    pub fn load_deinterleaved_q_gate(
+        &self,
+        name: &str,
+        n_heads: usize,
+        head_dim: usize,
+        hidden: usize,
+        target_q: TensorDType,
+        target_gate: TensorDType,
+    ) -> Result<(PackedLinear, PackedLinear), HfError> {
+        match self {
+            Self::Safetensors(l) => load_deinterleaved_q_gate_inner(
+                l,
+                name,
+                n_heads,
+                head_dim,
+                Some(hidden),
+                target_q,
+                target_gate,
+                None,
+            ),
+            Self::Gguf(g, meta) => load_gguf_deinterleaved_q_gate(
+                g,
+                meta,
+                name,
+                n_heads,
+                head_dim,
+                hidden,
+                target_q,
+                target_gate,
+            ),
+        }
+    }
+
+    /// Loads a GDN causal conv1d weight tensor into tap-major `[conv_k, qkv_dim]` FP32 order,
+    /// validating exact `(qkv_dim, conv_k)` dimensions.
+    pub fn load_conv1d_tap_major_f32(
+        &self,
+        name: &str,
+        qkv_dim: usize,
+        conv_k: usize,
+    ) -> Result<Vec<f32>, HfError> {
+        match self {
+            Self::Safetensors(l) => {
+                let (got_k, got_c, out) = load_conv1d_tap_major_f32(l, name)?;
+                if got_c != qkv_dim || got_k != conv_k {
+                    return Err(HfError::InvalidShape(format!(
+                        "conv1d `{name}` dims ({got_c}, {got_k}) != expected ({qkv_dim}, {conv_k})"
+                    )));
+                }
+                Ok(out)
+            }
+            Self::Gguf(g, meta) => load_gguf_conv1d_tap_major_f32(g, meta, name, qkv_dim, conv_k),
+        }
+    }
+
+    /// Loads GDN `A_log` (`[n_v_heads]` FP32). On GGUF where `blk.{l}.ssm_a` stores pre-negated
+    /// `-exp(A_log) < 0.0`, validates finite negative entries and inverts `a_log = ln(-ssm_a)`.
+    pub fn load_gdn_a_log_f32(&self, name: &str, n_v_heads: usize) -> Result<Vec<f32>, HfError> {
+        match self {
+            Self::Safetensors(l) => {
+                let (shape, vals) = l.load_f32(name)?;
+                if shape.as_slice() != [n_v_heads] || vals.len() != n_v_heads {
+                    return Err(HfError::InvalidShape(format!(
+                        "GDN A_log `{name}` shape {shape:?} != expected [{n_v_heads}]"
+                    )));
+                }
+                if let Some((vh, &bad)) = vals.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+                    return Err(HfError::InvalidInput(format!(
+                        "GDN A_log `{name}[{vh}]` = {bad} is non-finite"
+                    )));
+                }
+                Ok(vals)
+            }
+            Self::Gguf(g, meta) => load_gguf_gdn_a_log_f32(g, meta, name, n_v_heads),
+        }
+    }
+
+    /// Pass-1 probe for MLA `kv_b_proj` dtype (`TensorDType::Q8_0` on GGUF as required by
+    /// `launch_mla_expand_v_impl<true>`).
+    pub fn probe_mla_kv_b_dtype(
+        &self,
+        key_prefix: &str,
+        fallback: TensorDType,
+    ) -> Result<TensorDType, HfError> {
+        match self {
+            Self::Safetensors(l) => Ok(probe_linear_dtype(l, key_prefix, fallback)),
+            Self::Gguf(g, _) => probe_gguf_mla_kv_b_dtype(g, key_prefix),
+        }
+    }
+
+    /// Loads MLA `kv_b_proj` (`[n_heads * (d_nope + d_v), kv_lora_rank]`) and pre-transposed
+    /// `Q8_0_G64` `W_uk_T` (`[n_heads, kv_lora_rank, d_nope]`).
+    pub fn load_mla_kv_b_proj(
+        &self,
+        key_prefix: &str,
+        n_heads: usize,
+        d_nope: usize,
+        d_v: usize,
+        kv_lora_rank: usize,
+        fallback: TensorDType,
+    ) -> Result<MlaKvBProjPacked, HfError> {
+        match self {
+            Self::Safetensors(l) => load_mla_kv_b_proj(
+                l,
+                key_prefix,
+                fallback,
+                (128, 128),
+                n_heads,
+                d_nope,
+                d_v,
+                kv_lora_rank,
+            ),
+            Self::Gguf(g, _) => {
+                load_gguf_mla_kv_b_proj(g, key_prefix, n_heads, d_nope, d_v, kv_lora_rank)
             }
         }
     }

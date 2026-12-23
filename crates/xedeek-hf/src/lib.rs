@@ -58,8 +58,8 @@ pub use load::{
     load_ple_meta, load_pruned_draft_lm_head_for_dirs, load_pruned_draft_vocab_map,
     load_tensor_f16_bytes, pack_f32_linear, pack_ple_ram_table, pack_w_uk_t_q8_g64,
     probe_expert_dtypes, probe_gate_up_dtype, probe_linear_dtype, probe_qkv_dtype,
-    require_packed_experts, DynamicHcPacked, PackedExpertBank, PackedLinear, PleMetaPacked,
-    PrunedDraftLmHead,
+    require_packed_experts, DynamicHcPacked, MlaKvBProjPacked, PackedExpertBank, PackedLinear,
+    PleMetaPacked, PrunedDraftLmHead,
 };
 pub use mxfp4::{
     load_fused_qkv_bias_f16, load_fused_qkv_q8_padded_k, load_linear_q8_padded_k,

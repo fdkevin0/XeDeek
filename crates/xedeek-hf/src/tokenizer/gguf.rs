@@ -74,7 +74,7 @@ fn resolve_bpe_pre_tokenizer(
             Ok((json!({ "type": "NFC" }), seq(&[QWEN2_PRE_REGEX])))
         }
         "qwen35" => Ok((Value::Null, seq(&[QWEN35_PRE_REGEX]))),
-        "llama3" | "llama-bpe" | "llama-v3" | "chatglm-bpe" | "chatglm4" => {
+        "llama3" | "llama-bpe" | "llama-v3" | "chatglm-bpe" | "chatglm4" | "glm4" | "glm-4" => {
             Ok((Value::Null, seq(&[LLAMA3_PRE_REGEX])))
         }
         "gpt-4o" | "gpt4o" | "o200k" | "o200k_base" | "gpt-oss" => {
@@ -227,7 +227,7 @@ fn build_gpt2_bpe_spec(
             "end_of_word_suffix": Value::Null,
             "fuse_unk": false,
             "byte_fallback": false,
-            "ignore_merges": false,
+            "ignore_merges": gguf.kv_bool("tokenizer.ggml.ignore_merges").unwrap_or(false),
             "vocab": Value::Object(part.vocab_map),
             "merges": merges,
         }
@@ -533,6 +533,15 @@ pub(super) fn build_gguf_tokenizer_parts(
         }
         if let Some(&id) = control_by_text.get(marker) {
             push_eos(id);
+        }
+    }
+    // GLM-4 chat templates (`[gMASK]<sop><|user|>...<|assistant|>...`) omit an assistant turn-end
+    // delimiter; generation stops when the next `<|user|>` or `<|observation|>` turn header arrives.
+    if control_by_text.contains_key("[gMASK]") && control_by_text.contains_key("<sop>") {
+        for glm_stop in ["<|user|>", "<|observation|>"] {
+            if let Some(&id) = control_by_text.get(glm_stop) {
+                push_eos(id);
+            }
         }
     }
 

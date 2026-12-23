@@ -11,6 +11,7 @@ use xedeek_core::quant::w4a16_g32_asym::{
     quantize_w4a16_g32_asym_group_into_tile, validate_w4a16_g32_asym_shape, W4A16G32AsymSpec,
 };
 use xedeek_core::quant::{f16_bits_to_f32, f32_to_f16_bits};
+use xedeek_core::TensorDType;
 
 use super::{GgmlType, GgufLoader};
 use crate::load::{concat_u32_and, par_collect_experts, PackedExpertBank, PackedLinear};
@@ -1158,4 +1159,292 @@ pub fn stream_gguf_mxfp4_experts_layer(
         dn_sc,
         dn_bias_f16,
     })
+}
+
+/// Inverse V-head untiling descriptor for `qwen35`/`qwen3next` GGUF checkpoints where
+/// `gdn_num_v_heads > gdn_num_k_heads`.
+///
+/// `llama.cpp` (`conversion/qwen.py:_reorder_v_heads`) tiles all 8 GDN V-head tensors as
+/// `[kv_ratio, num_k_heads, D]` (`gguf_vh = r * num_k_heads + kh`), whereas HuggingFace and
+/// XeDeek's ESIMD GDN kernels index `kh = vh / kv_ratio` (grouped `[num_k_heads, kv_ratio, D]`,
+/// `hf_vh = kh * kv_ratio + r`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GdnVHeadUntile {
+    /// Number of GDN key/query heads (`ssm.group_count`, e.g. `16`).
+    pub num_k_heads: usize,
+    /// Number of GDN value heads (`ssm.time_step_rank`, e.g. `32`).
+    pub num_v_heads: usize,
+    /// Per-head GDN channel width (`ssm.state_size`, `128`).
+    pub head_dim: usize,
+}
+
+impl GdnVHeadUntile {
+    /// Combined Q+K row/channel count (`2 * num_k_heads * head_dim`) preceding V in `attn_qkv`/`ssm_conv1d`.
+    #[must_use]
+    #[inline]
+    pub const fn qk_rows(self) -> usize {
+        2 * self.num_k_heads * self.head_dim
+    }
+
+    /// Total V row/channel/column count (`num_v_heads * head_dim`).
+    #[must_use]
+    #[inline]
+    pub const fn v_rows(self) -> usize {
+        self.num_v_heads * self.head_dim
+    }
+
+    /// Maps destination HF grouped V-head index `hf_vh` (`kh * kv_ratio + r`) to its GGUF tiled
+    /// source V-head index `gguf_vh` (`r * num_k_heads + kh`).
+    #[must_use]
+    #[inline]
+    pub const fn gguf_vh_for_hf(self, hf_vh: usize) -> usize {
+        let kv_ratio = self.num_v_heads / self.num_k_heads;
+        let kh = hf_vh / kv_ratio;
+        let r = hf_vh % kv_ratio;
+        r * self.num_k_heads + kh
+    }
+
+    /// Preserves `src[..prefix_elems]` and untiles `num_v_heads` contiguous blocks of `block_elems`
+    /// elements from `[kv_ratio, num_k_heads, block_elems]` into `[num_k_heads, kv_ratio, block_elems]`.
+    pub fn untile_v_blocks<T: Copy>(
+        self,
+        src: &[T],
+        prefix_elems: usize,
+        block_elems: usize,
+    ) -> Result<Vec<T>, HfError> {
+        let expected = prefix_elems
+            .checked_add(
+                self.num_v_heads
+                    .checked_mul(block_elems)
+                    .ok_or_else(|| HfError::InvalidShape("GDN untile block overflow".into()))?,
+            )
+            .ok_or_else(|| HfError::InvalidShape("GDN untile total overflow".into()))?;
+        if src.len() != expected {
+            return Err(HfError::InvalidShape(format!(
+                "GDN V-head untile slice len {} != expected {expected}",
+                src.len()
+            )));
+        }
+        let mut out = src.to_vec();
+        for hf_vh in 0..self.num_v_heads {
+            let gguf_vh = self.gguf_vh_for_hf(hf_vh);
+            let s0 = prefix_elems + gguf_vh * block_elems;
+            let d0 = prefix_elems + hf_vh * block_elems;
+            out[d0..d0 + block_elems].copy_from_slice(&src[s0..s0 + block_elems]);
+        }
+        Ok(out)
+    }
+
+    /// Untiles `num_v_heads` `head_dim * elem_width`-wide column blocks inside each of `rows` rows.
+    pub fn untile_row_cols<T: Copy>(
+        self,
+        src: &[T],
+        rows: usize,
+        elem_width: usize,
+    ) -> Result<Vec<T>, HfError> {
+        let head_span = self.head_dim * elem_width;
+        let row_span = self.num_v_heads * head_span;
+        if src.len() != rows.saturating_mul(row_span) {
+            return Err(HfError::InvalidShape(format!(
+                "GDN V-head column untile len {} != expected {}",
+                src.len(),
+                rows * row_span
+            )));
+        }
+        let mut out = src.to_vec();
+        for r in 0..rows {
+            let s_row = &src[r * row_span..(r + 1) * row_span];
+            let d_row = &mut out[r * row_span..(r + 1) * row_span];
+            for hf_vh in 0..self.num_v_heads {
+                let gguf_vh = self.gguf_vh_for_hf(hf_vh);
+                d_row[hf_vh * head_span..(hf_vh + 1) * head_span]
+                    .copy_from_slice(&s_row[gguf_vh * head_span..(gguf_vh + 1) * head_span]);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Streams GGUF GDN `blk.{l}.ssm_out.weight` (`[hidden, num_v_heads * head_dim]`), untiling input
+/// columns `K` from `[kv_ratio, num_k_heads, head_dim]` to `[num_k_heads, kv_ratio, head_dim]`
+/// before packing into `W4A16G32Asym` (losslessly on `Q4_K`/`Q4_0`/`Q4_1` across 256-col super-block
+/// halves) or `Q8_0_G128`.
+pub fn stream_gguf_ssm_out_untiled_cols(
+    gguf: &GgufLoader,
+    name: &str,
+    rows: usize,
+    pad_n: usize,
+    pad_k_opt: Option<usize>,
+    target_dtype: TensorDType,
+    untile: GdnVHeadUntile,
+) -> Result<PackedLinear, HfError> {
+    let info = gguf.tensor_info(name)?;
+    if !info.ggml_type.is_supported_m1() {
+        return Err(HfError::UnsupportedGgmlType {
+            tensor: name.to_owned(),
+            ggml_type: info.ggml_type.name().to_owned(),
+        });
+    }
+    let cols = info.cols;
+    let hd = untile.head_dim;
+    if rows != info.total_rows || cols != untile.v_rows() || !hd.is_multiple_of(32) {
+        return Err(HfError::InvalidShape(format!(
+            "GDN `{name}` shape [{}, {cols}] incompatible with rows={rows}, v_dim={}, head_dim={hd}",
+            info.total_rows,
+            untile.v_rows()
+        )));
+    }
+    let row_bytes = info.row_bytes;
+    let ggml_type = info.ggml_type;
+
+    match target_dtype {
+        TensorDType::W4A16G32Asym => {
+            validate_w4a16_g32_asym_shape(pad_n, cols)?;
+            if pad_n < rows {
+                return Err(HfError::InvalidShape(format!(
+                    "pad_n={pad_n} < rows={rows} for `{name}`"
+                )));
+            }
+            let active_kg = W4A16G32AsymSpec::active_k_groups(cols);
+            let groups_per_vh = hd / 32;
+            let qw_per_tile = W4A16G32AsymSpec::qweight_tile_u32_stride(cols);
+            let sm_per_tile = W4A16G32AsymSpec::scale_min_tile_f16_stride(cols);
+            let mut qw = vec![0u32; W4A16G32AsymSpec::qweight_u32_count(pad_n, cols)];
+            let mut sm = vec![0u16; W4A16G32AsymSpec::scale_min_f16_count(pad_n, cols)];
+            let is_direct_q4 =
+                matches!(ggml_type, GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q4_K);
+
+            qw.par_chunks_mut(qw_per_tile)
+                .zip(sm.par_chunks_mut(sm_per_tile))
+                .enumerate()
+                .try_for_each(|(nt, (qw_tile, sm_tile))| -> Result<(), HfError> {
+                    let tile_row0 = nt * W4A16G32AsymSpec::TILE_N;
+                    if tile_row0 >= rows {
+                        return Ok(());
+                    }
+                    let valid = (rows - tile_row0).min(W4A16G32AsymSpec::TILE_N);
+                    let contiguous_tile = gguf.read_tensor_rows_bytes(name, tile_row0, valid)?;
+                    let mut f32_src = if is_direct_q4 {
+                        Vec::new()
+                    } else {
+                        vec![0.0f32; cols]
+                    };
+                    let mut f32_dst = if is_direct_q4 {
+                        Vec::new()
+                    } else {
+                        vec![0.0f32; cols]
+                    };
+
+                    for lane in 0..valid {
+                        let raw_row = &contiguous_tile[lane * row_bytes..(lane + 1) * row_bytes];
+                        if is_direct_q4 {
+                            for dst_kg in 0..active_kg {
+                                let hf_vh = dst_kg / groups_per_vh;
+                                let sub_g = dst_kg % groups_per_vh;
+                                let src_kg = untile.gguf_vh_for_hf(hf_vh) * groups_per_vh + sub_g;
+                                let (d_h, m_h, words) =
+                                    extract_lossless_q4_group32(ggml_type, raw_row, src_kg)
+                                        .expect("direct Q4_0/Q4_1/Q4_K group32 extraction");
+                                pack_w4a16_g32_asym_words_into_tile(
+                                    words, d_h, m_h, qw_tile, sm_tile, dst_kg, lane,
+                                );
+                            }
+                        } else {
+                            dequantize_ggml_row_to_f32(
+                                ggml_type,
+                                raw_row,
+                                cols,
+                                &mut f32_src,
+                                name,
+                            )?;
+                            for hf_vh in 0..untile.num_v_heads {
+                                let src_vh = untile.gguf_vh_for_hf(hf_vh);
+                                f32_dst[hf_vh * hd..(hf_vh + 1) * hd]
+                                    .copy_from_slice(&f32_src[src_vh * hd..(src_vh + 1) * hd]);
+                            }
+                            for dst_kg in 0..active_kg {
+                                quantize_w4a16_g32_asym_group_into_tile(
+                                    &f32_dst[dst_kg * 32..(dst_kg + 1) * 32],
+                                    qw_tile,
+                                    sm_tile,
+                                    dst_kg,
+                                    lane,
+                                );
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+
+            Ok(PackedLinear::W4a16G32Asym {
+                rows: pad_n,
+                cols,
+                qw,
+                sc: sm,
+            })
+        }
+        TensorDType::Q8_0 => {
+            let pad_k = pad_k_opt.unwrap_or(cols);
+            if pad_n < rows
+                || !pad_n.is_multiple_of(Q8G128Spec::TILE_N)
+                || pad_k < cols
+                || !pad_k.is_multiple_of(Q8G128Spec::GROUP_SIZE)
+            {
+                return Err(HfError::InvalidShape(format!(
+                    "invalid Q8_0_G128 padded dims ({pad_n}, {pad_k}) for `{name}` ({rows}, {cols})"
+                )));
+            }
+            let num_kg = pad_k / Q8G128Spec::GROUP_SIZE;
+            let qw_per_tile = num_kg * Q8G128Spec::SUBS_PER_GROUP * Q8G128Spec::TILE_N;
+            let sc_per_tile = num_kg * Q8G128Spec::TILE_N;
+            let mut qw = vec![0u32; Q8G128Spec::qweight_u32_count(pad_n, pad_k)];
+            let mut sc = vec![0u16; Q8G128Spec::scale_f16_count(pad_n, pad_k)];
+
+            qw.par_chunks_mut(qw_per_tile)
+                .zip(sc.par_chunks_mut(sc_per_tile))
+                .enumerate()
+                .try_for_each(|(nt, (qw_tile, sc_tile))| -> Result<(), HfError> {
+                    let tile_row0 = nt * Q8G128Spec::TILE_N;
+                    if tile_row0 >= rows {
+                        return Ok(());
+                    }
+                    let valid = (rows - tile_row0).min(Q8G128Spec::TILE_N);
+                    let contiguous_tile = gguf.read_tensor_rows_bytes(name, tile_row0, valid)?;
+                    let mut f32_src = vec![0.0f32; cols];
+                    let mut f32_dst = vec![0.0f32; pad_k];
+
+                    for lane in 0..valid {
+                        f32_dst[cols..].fill(0.0);
+                        let raw_row = &contiguous_tile[lane * row_bytes..(lane + 1) * row_bytes];
+                        dequantize_ggml_row_to_f32(ggml_type, raw_row, cols, &mut f32_src, name)?;
+                        for hf_vh in 0..untile.num_v_heads {
+                            let src_vh = untile.gguf_vh_for_hf(hf_vh);
+                            f32_dst[hf_vh * hd..(hf_vh + 1) * hd]
+                                .copy_from_slice(&f32_src[src_vh * hd..(src_vh + 1) * hd]);
+                        }
+                        for kg in 0..num_kg {
+                            quantize_q8_group_into_tile(
+                                &f32_dst[kg * Q8G128Spec::GROUP_SIZE
+                                    ..(kg + 1) * Q8G128Spec::GROUP_SIZE],
+                                qw_tile,
+                                sc_tile,
+                                kg,
+                                lane,
+                            );
+                        }
+                    }
+                    Ok(())
+                })?;
+
+            Ok(PackedLinear::Q8 {
+                rows: pad_n,
+                cols: pad_k,
+                qw,
+                sc,
+            })
+        }
+        other => Err(HfError::UnsupportedDtype(format!(
+            "unsupported GGUF dense target dtype {other:?} for `{name}`"
+        ))),
+    }
 }
