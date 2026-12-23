@@ -3,6 +3,7 @@
 //! Performs **Pass 1** inspection in `< 5 ms` without reading weight payload bytes.
 
 pub(crate) mod draft_parse;
+mod family;
 mod manifest;
 pub mod precision;
 pub mod sniffer;
@@ -40,90 +41,8 @@ use draft_parse::{
 pub use draft_parse::{
     load_qwen4_mtp_manifest_and_vocab, parse_qwen4_mtp_config, Qwen4MtpManifest,
 };
-
-/// Auto-detects the XeDeek [`ModelFamily`] from a HuggingFace `config.json` or Mistral `params.json` value.
-pub fn detect_model_family(hf_cfg: &Value) -> Result<ModelFamily, HfError> {
-    if is_nemochonk_params(hf_cfg) {
-        return Ok(ModelFamily::NemoChonk);
-    }
-    detect_model_family_raw(&parse_raw_hf_config(hf_cfg)?)
-}
-
-fn is_nemochonk_params(cfg: &Value) -> bool {
-    cfg.get("hybrid_layer_pattern")
-        .and_then(Value::as_str)
-        .is_some()
-        && cfg.get("gdp").is_some()
-        && cfg.get("dsa").is_some()
-        && cfg.get("moe").is_some()
-}
-
-fn detect_model_family_raw(raw: &RawHfConfig) -> Result<ModelFamily, HfError> {
-    let tcfg = raw_text(raw);
-    let mut explicit_dense_only = false;
-    if let Some(mtype) = raw_model_type(tcfg, raw) {
-        let lower = mtype.to_ascii_lowercase();
-        if lower.starts_with("inkling") {
-            return Ok(ModelFamily::InklingLoopedMoe);
-        }
-        if lower.starts_with("gpt_oss") {
-            return Ok(ModelFamily::GptOssMoe);
-        }
-        if matches!(
-            lower.as_str(),
-            "glm4_moe_lite" | "deepseek_v3" | "deepseek_v2"
-        ) {
-            return Ok(ModelFamily::MlaMoe);
-        }
-        if matches!(lower.as_str(), "llama" | "mistral") {
-            explicit_dense_only = true;
-        } else if !lower.starts_with("qwen")
-            && !lower.contains("eagle")
-            && !lower.contains("dflash")
-        {
-            return Err(HfError::InvalidInput(format!(
-                "unsupported HuggingFace model_type {mtype:?}"
-            )));
-        }
-    }
-    if tcfg.loop_config.is_some() || raw.loop_config.is_some() || tcfg.loop_repeats.unwrap_or(1) > 1
-    {
-        return Ok(ModelFamily::InklingLoopedMoe);
-    }
-
-    let has_gdn = tcfg.linear_num_key_heads.is_some();
-    let has_experts = tcfg.num_experts.unwrap_or(0) > 0;
-    let has_flash_markers =
-        tcfg.hc_count.is_some() || tcfg.ple_layer_ids.is_some() || tcfg.indexer_n_heads.is_some();
-
-    if explicit_dense_only {
-        if has_gdn || has_experts {
-            return Err(HfError::InvalidInput(
-                "llama/mistral checkpoints with MoE experts or linear attention are unsupported"
-                    .into(),
-            ));
-        }
-    } else if has_gdn && (has_experts || has_flash_markers) {
-        return Ok(ModelFamily::FlashNextMoe);
-    } else if has_gdn {
-        return Ok(ModelFamily::Qwen38Dense);
-    } else if has_experts {
-        return Ok(ModelFamily::HybridMoe);
-    }
-
-    if tcfg.num_hidden_layers.is_some()
-        && tcfg.hidden_size.is_some()
-        && tcfg.intermediate_size.is_some()
-        && tcfg.num_attention_heads.is_some()
-        && tcfg.num_key_value_heads.is_some()
-        && tcfg.vocab_size.is_some()
-    {
-        return Ok(ModelFamily::Qwen3Dense);
-    }
-    Err(HfError::InvalidInput(
-        "could not detect supported XeDeek model family from config.json".into(),
-    ))
-}
+pub use family::detect_model_family;
+use family::{detect_model_family_raw, is_nemochonk_params};
 
 /// Auto-detects the speculative drafter family ([`HfDraftFamily`]) from a local HF directory.
 pub fn detect_draft_family(hf_dir: &Path) -> Result<HfDraftFamily, HfError> {

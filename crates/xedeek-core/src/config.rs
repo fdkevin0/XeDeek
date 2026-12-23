@@ -7,8 +7,10 @@ use crate::{AttnGateType, CoreError};
 /// Maximum number of EAGLE-3 / DFlash auxiliary hidden-state layers (`8`).
 pub const EAGLE3_MAX_AUX_LAYERS: usize = 8;
 
-/// Default multimodal image-placeholder token ID (`<|image_pad|>`) shared across PLE zeroing
-/// and OpenAI vision prompt expansion.
+/// Default Qwen4-VL image-placeholder token ID (`<|image_pad|>`) used for Flash-Next PLE zeroing.
+///
+/// OpenAI server multimodal prompt expansion resolves vision special token IDs dynamically from
+/// the active tokenizer rather than relying on this constant.
 pub const IMAGE_PAD_TOKEN_ID: i32 = 248_056;
 
 /// Maximum number of fused decoder blocks supported in [`NemoChonkConfig`] (`64`).

@@ -94,6 +94,23 @@ pub fn qwen4_tokenizer() -> Arc<ModelTokenizer> {
         &json!({"tokenizer_class":"Qwen4Tokenizer","eos_token":"<|im_end|>"}),
     )
 }
+
+pub fn qwen4_vision_tokenizer() -> Arc<ModelTokenizer> {
+    make_test_tokenizer(
+        &[
+            ("<|im_start|>", 301, true),
+            ("<|im_end|>", 302, true),
+            ("<think>", 303, true),
+            ("</think>", 304, true),
+            ("<tool_call>", 305, true),
+            ("</tool_call>", 306, true),
+            ("<|vision_start|>", 307, true),
+            ("<|image_pad|>", 308, true),
+            ("<|vision_end|>", 309, true),
+        ],
+        &json!({"tokenizer_class":"Qwen4Tokenizer","eos_token":"<|im_end|>"}),
+    )
+}
 fn make_test_tokenizer(specs: &[(&str, u32, bool)], metadata: &Value) -> Arc<ModelTokenizer> {
     let added: Vec<Value> = specs
         .iter()

@@ -170,6 +170,12 @@ impl ModelTokenizer {
         self.tokenizer.encode(text)
     }
 
+    /// Look up the exact token ID for a single vocabulary entry or special token.
+    #[must_use]
+    pub fn token_to_id(&self, token: &str) -> Option<i32> {
+        self.tokenizer.token_to_id(token)
+    }
+
     /// Returns the effective vocabulary size (`max_id + 1`).
     #[must_use]
     pub const fn vocab_size(&self) -> usize {

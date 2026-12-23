@@ -285,6 +285,39 @@ async fn plain_bpe_supports_completions_but_rejects_chat() {
 }
 
 #[tokio::test]
+async fn multimodal_image_request_requires_tokenizer_vision_tokens() {
+    let img_req = r#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AQID"}},{"type":"text","text":"Describe"}]}]}"#;
+
+    let text_tok = common::qwen4_tokenizer();
+    let text_engine = StubEngine::text(Arc::clone(&text_tok), "qwen4-text", "ok").build();
+    let text_srv = LoadedTestServer::start(
+        "qwen4-text",
+        text_engine,
+        text_tok,
+        SessionConfig::default(),
+    )
+    .await;
+    let missing = text_srv.post_chat(img_req).await;
+    assert_eq!(missing.status, 400);
+    let missing_json = missing.json();
+    assert_eq!(missing_json["error"]["code"], "vision_not_supported");
+    assert!(missing_json["error"]["message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("<|vision_start|>"));
+    text_srv.shutdown().await;
+
+    let vis_tok = common::qwen4_vision_tokenizer();
+    let vis_engine = StubEngine::text(Arc::clone(&vis_tok), "qwen4-vl", "ok").build();
+    let vis_srv =
+        LoadedTestServer::start("qwen4-vl", vis_engine, vis_tok, SessionConfig::default()).await;
+    let no_weights = vis_srv.post_chat(img_req).await;
+    assert_eq!(no_weights.status, 400);
+    assert_eq!(no_weights.json()["error"]["code"], "vision_not_configured");
+    vis_srv.shutdown().await;
+}
+
+#[tokio::test]
 async fn session_shutdown_sends_an_error_and_done_to_an_open_sse_client() {
     let started = Arc::new(Notify::new());
     let engine = StubEngine::empty("shutdown")

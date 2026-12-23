@@ -18,12 +18,6 @@ use xedeek_runtime::telemetry::LcpResult;
 
 use crate::engine_trait::{MultimodalEmbedding, PromptCachePlan, MIN_PREFIX_CHECKPOINT_TOKENS};
 
-/// Fallback Qwen4-VL `<|vision_start|>` special token ID.
-pub const VISION_START_TOKEN_ID: i32 = 248_053;
-/// Fallback Qwen4-VL `<|vision_end|>` special token ID.
-pub const VISION_END_TOKEN_ID: i32 = 248_054;
-/// Fallback Qwen4-VL `<|image_pad|>` special token ID (re-exported from `xedeek-core`).
-pub use xedeek_core::IMAGE_PAD_TOKEN_ID;
 /// Maximum number of `image_url` parts accepted per chat completion request.
 pub const MAX_IMAGES_PER_REQUEST: usize = 8;
 /// Maximum decoded byte size per `image_url` payload (`16 MiB`).
@@ -41,6 +35,9 @@ const VISION_END_TOKEN: &str = "<|vision_end|>";
 const IMAGE_PLACEHOLDER_TEXT: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
 /// Resolved special token IDs delimiting vision placeholder spans in the active tokenizer.
+///
+/// Always obtained dynamically via [`resolve_vision_token_ids`] rather than hardcoded model-specific
+/// defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VisionTokenIds {
     /// `<|vision_start|>` token ID.
@@ -51,34 +48,41 @@ pub struct VisionTokenIds {
     pub end: i32,
 }
 
-impl Default for VisionTokenIds {
-    fn default() -> Self {
-        Self {
-            start: VISION_START_TOKEN_ID,
-            image_pad: IMAGE_PAD_TOKEN_ID,
-            end: VISION_END_TOKEN_ID,
-        }
-    }
-}
-
 /// Resolves `<|vision_start|>`, `<|image_pad|>`, and `<|vision_end|>` token IDs from `tokenizer`.
+///
+/// Returns an error if the active tokenizer does not define all three special tokens as distinct
+/// single-token entries.
 pub fn resolve_vision_token_ids(tokenizer: &ModelTokenizer) -> Result<VisionTokenIds, String> {
     let single_id = |literal: &str| -> Result<i32, String> {
+        let Some(declared_id) = tokenizer.token_to_id(literal) else {
+            return Err(format!(
+                "Active tokenizer does not define single special token `{literal}`"
+            ));
+        };
         let ids = tokenizer
             .encode_text(literal)
             .map_err(|e| format!("Failed to resolve vision token `{literal}`: {e}"))?;
-        if ids.len() == 1 {
-            Ok(ids[0])
+        if ids.as_slice() == [declared_id] {
+            Ok(declared_id)
         } else {
             Err(format!(
                 "Active tokenizer does not define single special token `{literal}`"
             ))
         }
     };
+    let start = single_id(VISION_START_TOKEN)?;
+    let image_pad = single_id(IMAGE_PAD_TOKEN)?;
+    let end = single_id(VISION_END_TOKEN)?;
+    if start == image_pad || start == end || image_pad == end {
+        return Err(
+            "Active tokenizer must define distinct vision start, image pad, and vision end tokens"
+                .to_owned(),
+        );
+    }
     Ok(VisionTokenIds {
-        start: single_id(VISION_START_TOKEN)?,
-        image_pad: single_id(IMAGE_PAD_TOKEN)?,
-        end: single_id(VISION_END_TOKEN)?,
+        start,
+        image_pad,
+        end,
     })
 }
 
@@ -1147,6 +1151,88 @@ mod tests {
         assert_eq!(done["choices"][0]["finish_reason"], "stop");
     }
 
+    const TEST_VISION_IDS: VisionTokenIds = VisionTokenIds {
+        start: 1_001,
+        image_pad: 1_002,
+        end: 1_003,
+    };
+
+    fn make_vision_test_tokenizer(added_tokens: &[(&str, u32)]) -> ModelTokenizer {
+        let added: Vec<Value> = added_tokens
+            .iter()
+            .map(|&(content, id)| json!({ "id": id, "content": content, "special": true }))
+            .collect();
+        ModelTokenizer::from_json_value(json!({
+            "version": "2.0",
+            "model": {
+                "type": "BPE",
+                "byte_level": true,
+                "vocab": xedeek_hf::build_byte_level_vocab(),
+                "merges": []
+            },
+            "added_tokens": added
+        }))
+        .expect("build unit test tokenizer")
+    }
+
+    #[test]
+    fn resolve_vision_token_ids_uses_tokenizer_metadata_and_rejects_missing_tokens() {
+        let tok = make_vision_test_tokenizer(&[
+            (VISION_START_TOKEN, 307),
+            (IMAGE_PAD_TOKEN, 308),
+            (VISION_END_TOKEN, 309),
+        ]);
+        let resolved = resolve_vision_token_ids(&tok).expect("resolve custom vision token IDs");
+        assert_eq!(
+            resolved,
+            VisionTokenIds {
+                start: 307,
+                image_pad: 308,
+                end: 309,
+            }
+        );
+
+        let encoded = tok
+            .encode_text(&format!("a{IMAGE_PLACEHOLDER_TEXT}b"))
+            .expect("encode placeholder text");
+        let emb = VisionEmbedding {
+            embeddings_f16: vec![1, 2],
+            num_tokens: 2,
+            grid_thw: [1, 2, 2],
+            encode_ms: 0.5,
+        };
+        let (expanded, mm) =
+            expand_vision_placeholders_with_ids(&encoded, vec![emb], resolved).unwrap();
+        assert_eq!(expanded.len(), encoded.len() + 1);
+        assert_eq!(mm.len(), 1);
+        assert_eq!(
+            &expanded[mm[0].token_offset - 1..=mm[0].token_offset + 2],
+            &[307, 308, 308, 309]
+        );
+
+        for (missing, specs) in [
+            (
+                VISION_START_TOKEN,
+                vec![(IMAGE_PAD_TOKEN, 308), (VISION_END_TOKEN, 309)],
+            ),
+            (
+                IMAGE_PAD_TOKEN,
+                vec![(VISION_START_TOKEN, 307), (VISION_END_TOKEN, 309)],
+            ),
+            (
+                VISION_END_TOKEN,
+                vec![(VISION_START_TOKEN, 307), (IMAGE_PAD_TOKEN, 308)],
+            ),
+            (VISION_START_TOKEN, Vec::new()),
+        ] {
+            let err = resolve_vision_token_ids(&make_vision_test_tokenizer(&specs)).unwrap_err();
+            assert!(
+                err.contains(missing),
+                "expected error mentioning `{missing}`, got: {err}"
+            );
+        }
+    }
+
     #[test]
     fn multimodal_image_extraction_and_placeholder_expansion() {
         let mut text_only =
@@ -1171,33 +1257,25 @@ mod tests {
         );
         img_url_err("https://example.com/a.png");
 
-        let ids = [
-            10,
-            VISION_START_TOKEN_ID,
-            IMAGE_PAD_TOKEN_ID,
-            VISION_END_TOKEN_ID,
-            20,
-        ];
+        let v = TEST_VISION_IDS;
+        let ids = [10, v.start, v.image_pad, v.end, 20];
         let emb = VisionEmbedding {
             embeddings_f16: vec![1, 2, 3, 4],
             num_tokens: 4,
             grid_thw: [1, 4, 4],
             encode_ms: 1.5,
         };
-        let (expanded, mm) =
-            expand_vision_placeholders_with_ids(&ids, vec![emb], VisionTokenIds::default())
-                .unwrap();
-        let pad = IMAGE_PAD_TOKEN_ID;
+        let (expanded, mm) = expand_vision_placeholders_with_ids(&ids, vec![emb], v).unwrap();
         assert_eq!(
             expanded,
             vec![
                 10,
-                VISION_START_TOKEN_ID,
-                pad,
-                pad,
-                pad,
-                pad,
-                VISION_END_TOKEN_ID,
+                v.start,
+                v.image_pad,
+                v.image_pad,
+                v.image_pad,
+                v.image_pad,
+                v.end,
                 20
             ]
         );
@@ -1232,23 +1310,24 @@ mod tests {
         let big = base64::engine::general_purpose::STANDARD.encode(vec![0u8; MAX_IMAGE_BYTES + 1]);
         img_url_err(&format!("data:image/png;base64,{big}"));
 
-        let (s, p, e) = (
-            VISION_START_TOKEN_ID,
-            IMAGE_PAD_TOKEN_ID,
-            VISION_END_TOKEN_ID,
-        );
-        let spoofed = [10, s, p, e, 11, s, p, e, 20];
+        let v = TEST_VISION_IDS;
+        let spoofed = [
+            10,
+            v.start,
+            v.image_pad,
+            v.end,
+            11,
+            v.start,
+            v.image_pad,
+            v.end,
+            20,
+        ];
         let emb = VisionEmbedding {
             embeddings_f16: vec![1, 2, 3, 4],
             num_tokens: 4,
             grid_thw: [1, 4, 4],
             encode_ms: 1.0,
         };
-        assert!(expand_vision_placeholders_with_ids(
-            &spoofed,
-            vec![emb],
-            VisionTokenIds::default()
-        )
-        .is_err());
+        assert!(expand_vision_placeholders_with_ids(&spoofed, vec![emb], v).is_err());
     }
 }
