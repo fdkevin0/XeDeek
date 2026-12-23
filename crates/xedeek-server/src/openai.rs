@@ -816,7 +816,7 @@ pub fn openai_error_response(
     (status, Json(body)).into_response()
 }
 
-fn sanitize_logprob(lp: f32) -> f32 {
+pub(crate) fn sanitize_logprob(lp: f32) -> f32 {
     if lp.is_finite() {
         lp
     } else {

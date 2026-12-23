@@ -19,6 +19,7 @@ use crate::engine_trait::{
     GenMetrics, GenerateRequest, InferenceEngine, InferenceError, TokenBatch,
 };
 use crate::lifecycle::RunnerControl;
+use crate::openai::sanitize_logprob;
 use crate::session::SessionConfig;
 use crate::{read_unpoison, write_unpoison};
 
@@ -77,6 +78,16 @@ async fn write_ndjson_line<W: AsyncWriteExt + Unpin, T: Serialize>(
     bytes.push(b'\n');
     writer.write_all(&bytes).await?;
     writer.flush().await
+}
+
+fn sanitize_batch_logprobs(mut batch: TokenBatch) -> TokenBatch {
+    for entry in &mut batch.logprobs {
+        entry.logprob = sanitize_logprob(entry.logprob);
+        for (_, alt_lp) in &mut entry.top_logprobs {
+            *alt_lp = sanitize_logprob(*alt_lp);
+        }
+    }
+    batch
 }
 
 // --- Runner Server Side ---
@@ -282,7 +293,9 @@ impl InternalRunnerState {
                     } => true,
                     result = async {
                         while let Some(batch) = token_rx.recv().await {
-                            write_ndjson_line(&mut writer, &GenerateStreamFrame::Tokens(batch)).await?;
+                            let frame =
+                                GenerateStreamFrame::Tokens(sanitize_batch_logprobs(batch));
+                            write_ndjson_line(&mut writer, &frame).await?;
                         }
                         Ok::<_, std::io::Error>(())
                     } => result.is_err(),
@@ -313,6 +326,14 @@ pub async fn serve_internal_runner_uds(
     state: Arc<InternalRunnerState>,
 ) -> std::io::Result<()> {
     let listener = bind_control_uds(socket_path)?;
+    serve_internal_runner_listener(listener, socket_path, state).await
+}
+
+async fn serve_internal_runner_listener(
+    listener: tokio::net::UnixListener,
+    socket_path: &Path,
+    state: Arc<InternalRunnerState>,
+) -> std::io::Result<()> {
     loop {
         tokio::select! {
             biased;
@@ -550,5 +571,107 @@ mod tests {
         assert_eq!(result, Poll::Ready((true, vec![12])));
         assert_eq!(rx.try_recv().unwrap().tokens, [12]);
         assert!(rx.is_closed());
+    }
+
+    struct NonFiniteLogprobEngine;
+
+    #[async_trait]
+    impl InferenceEngine for NonFiniteLogprobEngine {
+        fn runtime_info(&self) -> ModelRuntimeInfo {
+            ModelRuntimeInfo::default()
+        }
+
+        async fn generate(
+            &self,
+            _req: GenerateRequest,
+            tx: mpsc::Sender<TokenBatch>,
+            _cancel: CancellationToken,
+        ) -> Result<GenMetrics, InferenceError> {
+            use crate::engine_trait::TokenLogprob;
+
+            tx.send(TokenBatch {
+                tokens: vec![7, 8],
+                logprobs: vec![
+                    TokenLogprob {
+                        token_id: 7,
+                        logprob: f32::NAN,
+                        top_logprobs: vec![(7, f32::NEG_INFINITY), (9, -0.5)],
+                    },
+                    TokenLogprob {
+                        token_id: 8,
+                        logprob: f32::INFINITY,
+                        top_logprobs: vec![(8, -1.25)],
+                    },
+                ],
+            })
+            .await
+            .expect("send batch");
+            Ok(GenMetrics {
+                generated: vec![7, 8],
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn non_finite_logprobs_round_trip_over_uds_ndjson_without_null_error() {
+        use crate::engine_trait::{PromptCachePlan, TokenLogprob};
+        use xedeek_runtime::sampler::SamplingParams;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("runner-nan-lp.sock");
+        let state = Arc::new(InternalRunnerState::new(
+            "nan-lp-test",
+            Arc::new(NonFiniteLogprobEngine),
+            SessionConfig::default(),
+        ));
+        let srv_sock = sock_path.clone();
+        let srv_state = Arc::clone(&state);
+        let listener = bind_control_uds(&sock_path).expect("bind runner UDS");
+        let server_task = tokio::spawn(async move {
+            serve_internal_runner_listener(listener, &srv_sock, srv_state).await
+        });
+
+        let client = UdsRunnerClient::new(&sock_path);
+        let ready = client.ready().await.expect("runner ready");
+        assert_eq!(ready.model_id, "nan-lp-test");
+        let req = GenerateRequest {
+            prompt_ids: vec![1, 2],
+            cache_plan: PromptCachePlan::default(),
+            max_tokens: 2,
+            eos_id: -1,
+            stop_token_ids: Vec::new(),
+            sampling: SamplingParams {
+                logprobs: Some(2),
+                ..SamplingParams::greedy()
+            },
+            multimodal_inputs: Vec::new(),
+        };
+        let (tx, mut rx) = mpsc::channel(4);
+        let metrics = client
+            .generate(req, tx, CancellationToken::new())
+            .await
+            .expect("UDS generate must not fail on non-finite logprobs");
+        let batch = rx.recv().await.expect("token batch");
+        assert_eq!(metrics.generated, vec![7, 8]);
+        assert_eq!(batch.tokens, vec![7, 8]);
+        assert_eq!(
+            batch.logprobs,
+            vec![
+                TokenLogprob {
+                    token_id: 7,
+                    logprob: -9999.0,
+                    top_logprobs: vec![(7, -9999.0), (9, -0.5)],
+                },
+                TokenLogprob {
+                    token_id: 8,
+                    logprob: -9999.0,
+                    top_logprobs: vec![(8, -1.25)],
+                },
+            ]
+        );
+
+        client.shutdown(true).await.expect("shutdown");
+        server_task.await.expect("join").expect("serve");
     }
 }
