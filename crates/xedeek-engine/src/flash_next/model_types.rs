@@ -39,45 +39,89 @@ impl Default for GlobalScale {
     }
 }
 
-/// Device weight and recurrent state slices for one transformer layer.
+/// Pre-sublayer norm, static Hyper-Connections vectors, and optional Dynamic HC-4 weights.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HcLayerWeights {
+    pub(crate) norm: DevSlice,
+    pub(crate) hc_pre: DevSlice,
+    pub(crate) hc_post: DevSlice,
+    pub(crate) hc_res: DevSlice,
+    pub(crate) dhc: DynamicHcDeviceWeights,
+}
+
+impl HcLayerWeights {
+    /// Returns `true` when Dynamic Hyper-Connections (`DHC`) is active for this sublayer.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_dhc_active(&self) -> bool {
+        self.dhc.active
+    }
+
+    /// Returns the active post-injection scale address (`ws_hc_post` for DHC, static `hc_post` otherwise).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn post_addr(&self, ws_hc_post: DevSlice) -> u64 {
+        if self.dhc.active {
+            ws_hc_post.addr
+        } else {
+            self.hc_post.addr
+        }
+    }
+
+    /// Returns the per-token FP32 stride for the active post-injection vector (`4` for DHC, `0` for broadcast static).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn post_stride(&self) -> i32 {
+        if self.dhc.active {
+            4
+        } else {
+            0
+        }
+    }
+}
+
+/// Device weight and recurrent state slices for a Gated DeltaNet (`GDN`) token-mixer layer.
 #[derive(Debug, Clone, Default)]
-pub struct LayerDeviceWeights {
-    pub(crate) is_gdn: bool,
-    pub(crate) gdn_idx: i32,
-    pub(crate) qsa_idx: i32,
-    pub(crate) attn_norm: DevSlice,
-    pub(crate) mlp_norm: DevSlice,
-    pub(crate) attn_hc_pre: DevSlice,
-    pub(crate) attn_hc_post: DevSlice,
-    pub(crate) attn_hc_res: DevSlice,
-    pub(crate) mlp_hc_pre: DevSlice,
-    pub(crate) mlp_hc_post: DevSlice,
-    pub(crate) mlp_hc_res: DevSlice,
-    pub(crate) attn_dhc: DynamicHcDeviceWeights,
-    pub(crate) mlp_dhc: DynamicHcDeviceWeights,
-    pub(crate) gdn_qkv_quant: WeightQuant,
-    pub(crate) gdn_qkv_w: DevSlice,
-    pub(crate) gdn_qkv_s: DevSlice,
-    pub(crate) gdn_qkv_gs: GlobalScale,
-    pub(crate) gdn_z_quant: WeightQuant,
-    pub(crate) gdn_z_w: DevSlice,
-    pub(crate) gdn_z_s: DevSlice,
-    pub(crate) gdn_z_gs: GlobalScale,
-    pub(crate) gdn_a_w: DevSlice,
-    pub(crate) gdn_b_w: DevSlice,
-    pub(crate) gdn_conv_w: DevSlice,
-    pub(crate) gdn_a_log: DevSlice,
-    pub(crate) gdn_dt_bias: DevSlice,
-    pub(crate) gdn_norm_w: DevSlice,
-    pub(crate) gdn_out: LinearWeight,
-    pub(crate) gdn_conv_state: DevSlice,
-    pub(crate) gdn_rec_state: DevSlice,
+pub struct GdnLayerDeviceWeights {
+    pub(crate) gdn_idx: usize,
+    pub(crate) qkv_quant: WeightQuant,
+    pub(crate) qkv_w: DevSlice,
+    pub(crate) qkv_s: DevSlice,
+    pub(crate) qkv_gs: GlobalScale,
+    pub(crate) z_quant: WeightQuant,
+    pub(crate) z_w: DevSlice,
+    pub(crate) z_s: DevSlice,
+    pub(crate) z_gs: GlobalScale,
+    pub(crate) a_w: DevSlice,
+    pub(crate) b_w: DevSlice,
+    pub(crate) conv_w: DevSlice,
+    pub(crate) a_log: DevSlice,
+    pub(crate) dt_bias: DevSlice,
+    pub(crate) norm_w: DevSlice,
+    pub(crate) out: LinearWeight,
+    pub(crate) conv_state: DevSlice,
+    pub(crate) rec_state: DevSlice,
+}
+
+impl GdnLayerDeviceWeights {
+    /// Returns `true` when this GDN layer has a device-resident `in_proj_z` gate projection.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_z_proj(&self) -> bool {
+        self.z_w.addr != 0
+    }
+}
+
+/// Device weight and indexer state slices for a Quadratic Sparse Attention (`QSA`) token-mixer layer.
+#[derive(Debug, Clone, Default)]
+pub struct QsaLayerDeviceWeights {
+    pub(crate) qsa_idx: usize,
     pub(crate) qkv_quant: WeightQuant,
     pub(crate) qkv_w: DevSlice,
     pub(crate) qkv_s: DevSlice,
     pub(crate) qkv_gs: [GlobalScale; 3],
-    pub(crate) qsa_gate_concat: bool,
-    pub(crate) qsa_idx_concat: bool,
+    pub(crate) gate_concat: bool,
+    pub(crate) idx_concat: bool,
     pub(crate) gate_quant: WeightQuant,
     pub(crate) gate_w: DevSlice,
     pub(crate) gate_s: DevSlice,
@@ -92,35 +136,173 @@ pub struct LayerDeviceWeights {
     pub(crate) idx_q_norm: DevSlice,
     pub(crate) idx_k_norm: DevSlice,
     pub(crate) idx_wt: DevSlice,
-    pub(crate) qsa_k_idx_cache: DevSlice,
-    pub(crate) shared_gu_quant: WeightQuant,
-    pub(crate) shared_gu_w: DevSlice,
-    pub(crate) shared_gu_s: DevSlice,
-    pub(crate) shared_gu_gs: DevSlice,
-    pub(crate) shared_dn: LinearWeight,
-    pub(crate) shared_gate_w: DevSlice,
+    pub(crate) k_idx_cache: DevSlice,
+}
+
+impl QsaLayerDeviceWeights {
+    /// Returns `true` when this QSA layer has an attention output gate weight slice.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_gate_proj(&self) -> bool {
+        self.gate_w.addr != 0
+    }
+
+    /// Returns `true` when this QSA layer has a sparse indexer QK projection slice.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_indexer(&self) -> bool {
+        self.idx_qk_w.addr != 0
+    }
+
+    /// Returns `true` when this QSA layer has a compressed indexer key cache slice in VRAM.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_k_idx_cache(&self) -> bool {
+        self.k_idx_cache.addr != 0
+    }
+}
+
+/// Orthogonal token-mixer device weights for one transformer layer (`GDN` or `QSA`).
+///
+/// Enforces at compile time that a layer owns either GDN recurrent weights/state or QSA
+/// attention/indexer weights/state — eliminating `is_gdn` flag gating, `-1` index
+/// sentinels, and dead null `DevSlice` fields on the inactive branch.
+#[derive(Debug, Clone)]
+pub enum TokenMixerDeviceWeights {
+    /// Gated DeltaNet linear-attention / recurrent layer.
+    Gdn(GdnLayerDeviceWeights),
+    /// Quadratic Sparse Attention (`QSA` / GQA) layer.
+    Qsa(QsaLayerDeviceWeights),
+}
+
+impl TokenMixerDeviceWeights {
+    /// Borrows the GDN weights if this layer is a GDN layer.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn as_gdn(&self) -> Option<&GdnLayerDeviceWeights> {
+        match self {
+            Self::Gdn(gdn) => Some(gdn),
+            Self::Qsa(_) => None,
+        }
+    }
+
+    /// Borrows the QSA weights if this layer is a QSA layer.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn as_qsa(&self) -> Option<&QsaLayerDeviceWeights> {
+        match self {
+            Self::Qsa(qsa) => Some(qsa),
+            Self::Gdn(_) => None,
+        }
+    }
+
+    /// Returns the mixer output projection [`LinearWeight`] (`gdn.out` or `qsa.o_proj`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn out_proj(&self) -> &LinearWeight {
+        match self {
+            Self::Gdn(gdn) => &gdn.out,
+            Self::Qsa(qsa) => &qsa.o_proj,
+        }
+    }
+}
+
+/// Device weight slices for an optional MoE shared expert.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SharedExpertWeights {
+    pub(crate) gu_quant: WeightQuant,
+    pub(crate) gu_w: DevSlice,
+    pub(crate) gu_s: DevSlice,
+    pub(crate) gu_gs: DevSlice,
+    pub(crate) dn: LinearWeight,
+    pub(crate) gate_w: DevSlice,
+}
+
+impl SharedExpertWeights {
+    /// Returns `true` when the shared expert gate+up weight slice is populated (`gu_w.addr != 0`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_present(&self) -> bool {
+        self.gu_w.addr != 0
+    }
+
+    /// Returns `true` when a scalar sigmoid shared-expert gate weight slice is populated.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_gate(&self) -> bool {
+        self.gate_w.addr != 0
+    }
+}
+
+/// Device weight and recurrent state slices for one transformer layer.
+#[derive(Debug, Clone)]
+pub struct LayerDeviceWeights {
+    pub(crate) attn_hc: HcLayerWeights,
+    pub(crate) mlp_hc: HcLayerWeights,
+    pub(crate) mixer: TokenMixerDeviceWeights,
+    pub(crate) shared_expert: Option<SharedExpertWeights>,
     pub(crate) router_w: DevSlice,
     pub(crate) router_bias: DevSlice,
-    pub(crate) hot_gu_qw: DevSlice,
-    pub(crate) hot_gu_sc: DevSlice,
-    pub(crate) hot_gu_gs: DevSlice,
-    pub(crate) hot_dn_qw: DevSlice,
-    pub(crate) hot_dn_sc: DevSlice,
-    pub(crate) hot_dn_gs: DevSlice,
+    pub(crate) hot_experts: HotExpertSlices,
 }
 
 impl LayerDeviceWeights {
+    /// Constructs a GDN layer with default HC/MoE slices and the supplied GDN mixer weights.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn new_gdn(gdn: GdnLayerDeviceWeights) -> Self {
+        Self {
+            attn_hc: HcLayerWeights::default(),
+            mlp_hc: HcLayerWeights::default(),
+            mixer: TokenMixerDeviceWeights::Gdn(gdn),
+            shared_expert: None,
+            router_w: DevSlice::null(),
+            router_bias: DevSlice::null(),
+            hot_experts: HotExpertSlices::default(),
+        }
+    }
+
+    /// Constructs a QSA layer with default HC/MoE slices and the supplied QSA mixer weights.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn new_qsa(qsa: QsaLayerDeviceWeights) -> Self {
+        Self {
+            attn_hc: HcLayerWeights::default(),
+            mlp_hc: HcLayerWeights::default(),
+            mixer: TokenMixerDeviceWeights::Qsa(qsa),
+            shared_expert: None,
+            router_w: DevSlice::null(),
+            router_bias: DevSlice::null(),
+            hot_experts: HotExpertSlices::default(),
+        }
+    }
+
+    /// Borrows the GDN mixer weights if this is a GDN layer.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn gdn(&self) -> Option<&GdnLayerDeviceWeights> {
+        self.mixer.as_gdn()
+    }
+
+    /// Borrows the QSA mixer weights if this is a QSA layer.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn qsa(&self) -> Option<&QsaLayerDeviceWeights> {
+        self.mixer.as_qsa()
+    }
+
+    /// Borrows the active shared expert weights if configured and non-null.
+    #[inline]
+    #[must_use]
+    pub(crate) fn shared_expert(&self) -> Option<&SharedExpertWeights> {
+        self.shared_expert.as_ref().filter(|sh| sh.is_present())
+    }
+
+    /// Returns the 6 device-resident hot-expert slices for this layer.
     #[inline]
     #[must_use]
     pub(crate) const fn hot_slices(&self) -> HotExpertSlices {
-        HotExpertSlices {
-            gu_qw: self.hot_gu_qw,
-            gu_sc: self.hot_gu_sc,
-            gu_gs: self.hot_gu_gs,
-            dn_qw: self.hot_dn_qw,
-            dn_sc: self.hot_dn_sc,
-            dn_gs: self.hot_dn_gs,
-        }
+        self.hot_experts
     }
 }
 
@@ -1137,7 +1319,10 @@ impl LoadedModel {
 
     pub(crate) fn ple_overlap_active(&self) -> bool {
         let l = self.config.ple_layer as usize;
-        l >= 1 && l < self.layers.len() && self.ple.is_real() && self.layers[l].attn_dhc.active
+        l >= 1
+            && l < self.layers.len()
+            && self.ple.is_real()
+            && self.layers[l].attn_hc.is_dhc_active()
     }
 
     /// Ensures the active M-RoPE device table covers positions up to `end_pos` (no-op for text-only).
@@ -1172,12 +1357,11 @@ impl LoadedModel {
         }
     }
 
-    pub(crate) fn layer_gdn_conv_slot(&self, layer: usize, slot: usize) -> DevSlice {
+    pub(crate) fn gdn_conv_slot(&self, gdn: &GdnLayerDeviceWeights, slot: usize) -> DevSlice {
         if slot == 0 {
-            self.layers[layer].gdn_conv_state
+            gdn.conv_state
         } else {
-            let gdn_idx = self.layers[layer].gdn_idx as usize;
-            self.extra_gdn_conv_all[slot - 1].offset_bytes(gdn_idx * self.gdn_conv_layer_bytes)
+            self.extra_gdn_conv_all[slot - 1].offset_bytes(gdn.gdn_idx * self.gdn_conv_layer_bytes)
         }
     }
 
@@ -1233,25 +1417,29 @@ impl LoadedModel {
     }
 
     /// Per-layer authoritative GDN recurrent state device address for `slot`.
-    pub(crate) fn layer_gdn_rec_addr(&self, layer: usize, slot: usize) -> u64 {
-        let gdn_idx = self.layers[layer].gdn_idx as usize;
+    pub(crate) fn gdn_rec_addr(&self, gdn: &GdnLayerDeviceWeights, slot: usize) -> u64 {
         if slot == 0 {
             if self.gdn_rec_swapped {
                 if let Some(alt) = self.gdn_rec_alt.as_ref() {
-                    return alt.device_addr() + (gdn_idx * self.gdn_rec_layer_bytes) as u64;
+                    return alt.device_addr() + (gdn.gdn_idx * self.gdn_rec_layer_bytes) as u64;
                 }
             }
-            self.layers[layer].gdn_rec_state.addr
+            gdn.rec_state.addr
         } else {
             self.extra_gdn_rec_all[slot - 1]
-                .offset_bytes(gdn_idx * self.gdn_rec_layer_bytes)
+                .offset_bytes(gdn.gdn_idx * self.gdn_rec_layer_bytes)
                 .addr
         }
     }
 
-    pub(crate) fn layer_qsa_k_idx_slot(&self, layer: usize, slot: usize) -> DevSlice {
+    pub(crate) fn qsa_k_idx_slot(
+        &self,
+        layer: usize,
+        qsa: &QsaLayerDeviceWeights,
+        slot: usize,
+    ) -> DevSlice {
         if slot == 0 {
-            self.layers[layer].qsa_k_idx_cache
+            qsa.k_idx_cache
         } else {
             self.extra_qsa_k_idx[slot - 1][layer]
         }
@@ -1413,5 +1601,113 @@ mod tests {
 
         drop(cold);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    fn fake_slice(addr: u64) -> DevSlice {
+        DevSlice {
+            addr,
+            ..DevSlice::null()
+        }
+    }
+
+    #[test]
+    fn token_mixer_enum_enforces_orthogonality_and_reduces_footprint() {
+        let gdn_out = LinearWeight {
+            quant: WeightQuant::Q8G128,
+            w: fake_slice(0x1000),
+            ..LinearWeight::default()
+        };
+        let gdn_layer = LayerDeviceWeights::new_gdn(GdnLayerDeviceWeights {
+            gdn_idx: 3,
+            z_w: fake_slice(0x2000),
+            out: gdn_out,
+            ..GdnLayerDeviceWeights::default()
+        });
+        assert!(gdn_layer.qsa().is_none());
+        let gdn = gdn_layer.gdn().expect("GDN variant");
+        assert_eq!(gdn.gdn_idx, 3);
+        assert!(gdn.has_z_proj());
+        assert_eq!(gdn_layer.mixer.out_proj().quant, WeightQuant::Q8G128);
+        assert_eq!(gdn_layer.mixer.out_proj().w.addr, 0x1000);
+
+        let qsa_out = LinearWeight {
+            quant: WeightQuant::Nvfp4G16,
+            w: fake_slice(0x3000),
+            ..LinearWeight::default()
+        };
+        let qsa_layer = LayerDeviceWeights::new_qsa(QsaLayerDeviceWeights {
+            qsa_idx: 2,
+            gate_w: fake_slice(0x4000),
+            idx_qk_w: fake_slice(0x5000),
+            k_idx_cache: fake_slice(0x6000),
+            o_proj: qsa_out,
+            ..QsaLayerDeviceWeights::default()
+        });
+        assert!(qsa_layer.gdn().is_none());
+        let qsa = qsa_layer.qsa().expect("QSA variant");
+        assert_eq!(qsa.qsa_idx, 2);
+        assert!(qsa.has_gate_proj());
+        assert!(qsa.has_indexer());
+        assert!(qsa.has_k_idx_cache());
+        assert_eq!(qsa_layer.mixer.out_proj().quant, WeightQuant::Nvfp4G16);
+        assert_eq!(qsa_layer.mixer.out_proj().w.addr, 0x3000);
+
+        // Enum stores only the active branch (zero dead fields from the inactive mixer).
+        assert!(
+            std::mem::size_of::<TokenMixerDeviceWeights>()
+                < std::mem::size_of::<GdnLayerDeviceWeights>()
+                    + std::mem::size_of::<QsaLayerDeviceWeights>()
+        );
+    }
+
+    #[test]
+    fn hc_shared_expert_and_hot_slices_helpers_preserve_invariants() {
+        let static_hc = HcLayerWeights {
+            hc_post: fake_slice(0x1100),
+            ..HcLayerWeights::default()
+        };
+        let ws_post = fake_slice(0x9900);
+        assert!(!static_hc.is_dhc_active());
+        assert_eq!(static_hc.post_addr(ws_post), 0x1100);
+        assert_eq!(static_hc.post_stride(), 0);
+
+        let dynamic_hc = HcLayerWeights {
+            hc_post: fake_slice(0x1100),
+            dhc: DynamicHcDeviceWeights {
+                active: true,
+                ..DynamicHcDeviceWeights::default()
+            },
+            ..HcLayerWeights::default()
+        };
+        assert!(dynamic_hc.is_dhc_active());
+        assert_eq!(dynamic_hc.post_addr(ws_post), 0x9900);
+        assert_eq!(dynamic_hc.post_stride(), 4);
+
+        let mut layer = LayerDeviceWeights::new_gdn(GdnLayerDeviceWeights::default());
+        assert!(layer.shared_expert().is_none());
+
+        // A default/null shared expert is treated as absent by `shared_expert()`.
+        layer.shared_expert = Some(SharedExpertWeights::default());
+        assert!(layer.shared_expert().is_none());
+
+        layer.shared_expert = Some(SharedExpertWeights {
+            gu_w: fake_slice(0x2200),
+            gate_w: fake_slice(0x2300),
+            ..SharedExpertWeights::default()
+        });
+        let sh = layer.shared_expert().expect("populated shared expert");
+        assert!(sh.is_present());
+        assert!(sh.has_gate());
+
+        layer.hot_experts = HotExpertSlices {
+            gu_qw: fake_slice(0x10),
+            gu_sc: fake_slice(0x20),
+            gu_gs: fake_slice(0x30),
+            dn_qw: fake_slice(0x40),
+            dn_sc: fake_slice(0x50),
+            dn_gs: fake_slice(0x60),
+        };
+        let swap = layer.hot_slices().as_swap_array().map(|s| s.addr);
+        assert_eq!(swap, [0x10, 0x20, 0x40, 0x50, 0x30, 0x60]);
     }
 }

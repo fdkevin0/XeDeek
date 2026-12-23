@@ -3,7 +3,9 @@
 use crate::causal_target::ExpertQuant;
 use crate::flash_next::kernels::gdn_ab_proj_f16;
 use crate::flash_next::model_config_types::MAX_FLASH_NEXT_BATCH_SIZE;
-use crate::flash_next::model_types::{BatchDecodeScratch, LoadedModel, MoeLayerMode};
+use crate::flash_next::model_types::{
+    BatchDecodeScratch, LoadedModel, MoeLayerMode, TokenMixerDeviceWeights,
+};
 use crate::flash_next::moe_exec::ColdBatchRoutes;
 use crate::flash_next::moe_packs::{VerifyRouteEntry, GPU_VERIFY_TOPK, SIZEOF_BATCH_ROUTED_PACK};
 use crate::flash_next::runtime_ops::{ensure_kv_backing_for_range_slot, stage_token_embeddings};
@@ -120,7 +122,7 @@ pub fn forward_batch_decode_slots(
         }
 
         for (l, dl) in layers.iter().enumerate() {
-            if model.ple.is_real() && dl.attn_dhc.active && l == ple_layer {
+            if model.ple.is_real() && dl.attn_hc.is_dhc_active() && l == ple_layer {
                 if ple_overlap {
                     launch_ple_gpu_batch(model, &ple_inputs)?;
                 } else {
@@ -130,117 +132,121 @@ pub fn forward_batch_decode_slots(
 
             run_layer_attn_norm(model, dl, b)?;
 
-            if dl.is_gdn {
-                let mut conv_states = [0u64; MAX_FLASH_NEXT_BATCH_SIZE];
-                let mut rec_states = [0u64; MAX_FLASH_NEXT_BATCH_SIZE];
-                for (bi, inp) in slots.iter().enumerate() {
-                    conv_states[bi] = model.layer_gdn_conv_slot(l, inp.slot_id).addr;
-                    rec_states[bi] = model.layer_gdn_rec_addr(l, inp.slot_id);
-                }
-                let has_z = run_gdn_qkv_z_proj(model, dl, model.ws.gdn_qkv.addr, b_i32)?;
-                let list = model.runtime.compute()?;
-                gdn_ab_proj_f16(
-                    &model.catalog,
-                    list,
-                    model.ws.norm.addr,
-                    dl.gdn_a_w.addr,
-                    dl.gdn_b_w.addr,
-                    model.ws.gdn_a.addr,
-                    model.ws.gdn_b.addr,
-                    gdn_vh as i32,
-                    hidden_i32,
-                    b_i32,
-                )?;
-                for (bi, inp) in slots.iter().enumerate() {
-                    let qkv_bi = model.ws.gdn_qkv.offset_bytes(bi * gdn_qkv_dim * 2).addr;
-                    let qkv_conv_bi = model
-                        .ws
-                        .gdn_qkv_conv
-                        .offset_bytes(bi * gdn_qkv_dim * 2)
-                        .addr;
-                    let z_bi =
-                        has_z.then_some(model.ws.gdn_z.offset_bytes(bi * gdn_v_dim * 2).addr);
-                    let a_bi = model.ws.gdn_a.offset_bytes(bi * gdn_vh * 2).addr;
-                    let b_bi = model.ws.gdn_b.offset_bytes(bi * gdn_vh * 2).addr;
-                    let out_bi = model.ws.gdn_out.offset_bytes(bi * gdn_v_dim * 2).addr;
-                    xedeek_l0::GdnKernels::new(&model.catalog).gdn_conv1d_silu(
+            match &dl.mixer {
+                TokenMixerDeviceWeights::Gdn(gdn) => {
+                    let mut conv_states = [0u64; MAX_FLASH_NEXT_BATCH_SIZE];
+                    let mut rec_states = [0u64; MAX_FLASH_NEXT_BATCH_SIZE];
+                    for (bi, inp) in slots.iter().enumerate() {
+                        conv_states[bi] = model.gdn_conv_slot(gdn, inp.slot_id).addr;
+                        rec_states[bi] = model.gdn_rec_addr(gdn, inp.slot_id);
+                    }
+                    let has_z = run_gdn_qkv_z_proj(model, gdn, model.ws.gdn_qkv.addr, b_i32)?;
+                    let list = model.runtime.compute()?;
+                    gdn_ab_proj_f16(
+                        &model.catalog,
                         list,
-                        &xedeek_l0::GdnConv1dArgs {
-                            qkv_in: qkv_bi,
-                            conv_w: dl.gdn_conv_w.addr,
-                            conv_bias: None,
-                            conv_state: conv_states[bi],
-                            qkv_out: qkv_conv_bi,
-                            m: 1,
-                            channels: gdn_qkv_dim as i32,
-                            ring_pos_imm: inp.pos as i32,
-                            ring_pos_dev: None,
-                        },
-                        None,
-                        &[],
+                        model.ws.norm.addr,
+                        gdn.a_w.addr,
+                        gdn.b_w.addr,
+                        model.ws.gdn_a.addr,
+                        model.ws.gdn_b.addr,
+                        gdn_vh as i32,
+                        hidden_i32,
+                        b_i32,
                     )?;
-                    xedeek_l0::GdnKernels::new(&model.catalog).gdn_recurrent_step(
-                        list,
-                        &xedeek_l0::GdnRecurrentArgs {
-                            qkv_conv: qkv_conv_bi,
-                            z: z_bi,
-                            a: a_bi,
-                            b: b_bi,
-                            a_log: dl.gdn_a_log.addr,
-                            dt_bias: dl.gdn_dt_bias.addr,
-                            norm_w: dl.gdn_norm_w.addr,
-                            rec_state: rec_states[bi],
-                            out: out_bi,
-                            m: 1,
-                            num_k_heads: gdn_kh,
-                            num_v_heads: gdn_vh as i32,
-                            eps,
-                            q_scale: gdn_q_scale,
-                            gate_type: gdn_gate_type,
-                        },
-                        None,
-                        &[],
-                    )?;
-                }
-                dl.gdn_out.linear_f16(
-                    &model.catalog,
-                    list,
-                    model.ws.gdn_out.addr,
-                    model.ws.attn_proj.addr,
-                    b_i32,
-                )?;
-            } else {
-                let (has_gate, has_idx) =
-                    run_qsa_qkv_proj(model, dl, model.ws.qsa_idx_qk_f16.addr, b_i32, false)?;
-                for (bi, inp) in slots.iter().enumerate() {
-                    run_qsa_row_slot(
-                        model,
-                        l,
-                        inp.slot_id,
-                        dl,
-                        model.ws.qkv.offset_bytes(bi * qkv_dim * 2).addr,
-                        model.ws.q_rot.offset_bytes(bi * q_dim * 2).addr,
-                        has_gate.then_some(model.ws.attn_gate.offset_bytes(bi * q_dim * 2).addr),
-                        model.ws.attn_out.offset_bytes(bi * q_dim * 2).addr,
-                        model
+                    for (bi, inp) in slots.iter().enumerate() {
+                        let qkv_bi = model.ws.gdn_qkv.offset_bytes(bi * gdn_qkv_dim * 2).addr;
+                        let qkv_conv_bi = model
                             .ws
-                            .qsa_idx_qk_f16
-                            .offset_bytes(bi * idx_qk_dim * 2)
-                            .addr,
-                        inp.pos,
-                        has_idx,
-                        sparse_budget,
-                        gate_type,
+                            .gdn_qkv_conv
+                            .offset_bytes(bi * gdn_qkv_dim * 2)
+                            .addr;
+                        let z_bi =
+                            has_z.then_some(model.ws.gdn_z.offset_bytes(bi * gdn_v_dim * 2).addr);
+                        let a_bi = model.ws.gdn_a.offset_bytes(bi * gdn_vh * 2).addr;
+                        let b_bi = model.ws.gdn_b.offset_bytes(bi * gdn_vh * 2).addr;
+                        let out_bi = model.ws.gdn_out.offset_bytes(bi * gdn_v_dim * 2).addr;
+                        xedeek_l0::GdnKernels::new(&model.catalog).gdn_conv1d_silu(
+                            list,
+                            &xedeek_l0::GdnConv1dArgs {
+                                qkv_in: qkv_bi,
+                                conv_w: gdn.conv_w.addr,
+                                conv_bias: None,
+                                conv_state: conv_states[bi],
+                                qkv_out: qkv_conv_bi,
+                                m: 1,
+                                channels: gdn_qkv_dim as i32,
+                                ring_pos_imm: inp.pos as i32,
+                                ring_pos_dev: None,
+                            },
+                            None,
+                            &[],
+                        )?;
+                        xedeek_l0::GdnKernels::new(&model.catalog).gdn_recurrent_step(
+                            list,
+                            &xedeek_l0::GdnRecurrentArgs {
+                                qkv_conv: qkv_conv_bi,
+                                z: z_bi,
+                                a: a_bi,
+                                b: b_bi,
+                                a_log: gdn.a_log.addr,
+                                dt_bias: gdn.dt_bias.addr,
+                                norm_w: gdn.norm_w.addr,
+                                rec_state: rec_states[bi],
+                                out: out_bi,
+                                m: 1,
+                                num_k_heads: gdn_kh,
+                                num_v_heads: gdn_vh as i32,
+                                eps,
+                                q_scale: gdn_q_scale,
+                                gate_type: gdn_gate_type,
+                            },
+                            None,
+                            &[],
+                        )?;
+                    }
+                    gdn.out.linear_f16(
+                        &model.catalog,
+                        list,
+                        model.ws.gdn_out.addr,
+                        model.ws.attn_proj.addr,
+                        b_i32,
                     )?;
                 }
-                let list = model.runtime.compute()?;
-                dl.o_proj.linear_f16(
-                    &model.catalog,
-                    list,
-                    model.ws.attn_out.addr,
-                    model.ws.attn_proj.addr,
-                    b_i32,
-                )?;
+                TokenMixerDeviceWeights::Qsa(qsa) => {
+                    let (has_gate, has_idx) =
+                        run_qsa_qkv_proj(model, qsa, model.ws.qsa_idx_qk_f16.addr, b_i32, false)?;
+                    for (bi, inp) in slots.iter().enumerate() {
+                        run_qsa_row_slot(
+                            model,
+                            l,
+                            inp.slot_id,
+                            qsa,
+                            model.ws.qkv.offset_bytes(bi * qkv_dim * 2).addr,
+                            model.ws.q_rot.offset_bytes(bi * q_dim * 2).addr,
+                            has_gate
+                                .then_some(model.ws.attn_gate.offset_bytes(bi * q_dim * 2).addr),
+                            model.ws.attn_out.offset_bytes(bi * q_dim * 2).addr,
+                            model
+                                .ws
+                                .qsa_idx_qk_f16
+                                .offset_bytes(bi * idx_qk_dim * 2)
+                                .addr,
+                            inp.pos,
+                            has_idx,
+                            sparse_budget,
+                            gate_type,
+                        )?;
+                    }
+                    let list = model.runtime.compute()?;
+                    qsa.o_proj.linear_f16(
+                        &model.catalog,
+                        list,
+                        model.ws.attn_out.addr,
+                        model.ws.attn_proj.addr,
+                        b_i32,
+                    )?;
+                }
             }
 
             run_layer_post_attn(model, dl, b, false)?;
@@ -410,7 +416,7 @@ where
     }
 
     let hidden = model.config.hidden_size as usize;
-    let has_shared = model.layers[layer].shared_gu_w.addr != 0;
+    let has_shared = model.layers[layer].shared_expert().is_some();
     let fuse_hc_inject = lcap > 0 && opts.fuse_hc_inject;
     let fuse_meta = opts.allow_fused_verify && supports_fused_verify_mb(m) && lcap > 0;
     // Consume the previous promotion before ev_route lets the host reuse ev_promo.
@@ -499,11 +505,14 @@ where
 
     if fuse_hc_inject {
         if has_cpu {
-            let (mlp_dhc_active, mlp_hc_post) = (
-                model.layers[layer].mlp_dhc.active,
-                model.layers[layer].mlp_hc_post,
-            );
-            inject_hc_block(model, mlp_dhc_active, model.ws.y_cpu, mlp_hc_post, m)?;
+            let mlp_hc = model.layers[layer].mlp_hc;
+            inject_hc_block(
+                model,
+                mlp_hc.is_dhc_active(),
+                model.ws.y_cpu,
+                mlp_hc.hc_post,
+                m,
+            )?;
         }
         return Ok(());
     }

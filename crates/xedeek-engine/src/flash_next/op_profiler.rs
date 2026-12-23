@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use xedeek_l0::StepGpuTimestamps;
 
 use crate::flash_next::decode::forward_single_token;
-use crate::flash_next::model_types::{DevSlice, DynamicHcDeviceWeights, LoadedModel};
+use crate::flash_next::model_types::{
+    DevSlice, DynamicHcDeviceWeights, LoadedModel, TokenMixerDeviceWeights,
+};
 use crate::flash_next::prefill::prefill_tokens;
 use crate::flash_next::runtime_ops::reset_states;
 #[cfg(test)]
@@ -233,31 +235,35 @@ pub fn compute_op_bytes_per_tok(model: &LoadedModel, pos: usize) -> [u64; NUM_OP
     let dn_b = model.expert_lens.dn_bytes() as u64;
 
     for dl in model.layers.iter() {
-        add_dhc(&dl.attn_dhc, &mut b);
-        add_dhc(&dl.mlp_dhc, &mut b);
-        let sh = dl.shared_gu_w.addr != 0;
-        b[HcInject as usize] += (18 + 2 * u64::from(sh)) * h;
-        if dl.is_gdn {
-            b[GdnQkvZ as usize] += sbytes(&[dl.gdn_qkv_w, dl.gdn_qkv_s]);
-            b[GdnAbConv as usize] += sbytes(&[dl.gdn_a_w, dl.gdn_b_w, dl.gdn_conv_w]);
-            b[GdnRecurrent as usize] += sbytes(&[dl.gdn_a_log, dl.gdn_dt_bias, dl.gdn_norm_w]);
-            b[GdnOut as usize] += lw_bytes(&dl.gdn_out);
-        } else {
-            let mut q = sbytes(&[dl.qkv_w, dl.qkv_s, dl.q_norm, dl.k_norm]) + lw_bytes(&dl.o_proj);
-            if !dl.qsa_gate_concat {
-                q += sbytes(&[dl.gate_w, dl.gate_s]);
+        add_dhc(&dl.attn_hc.dhc, &mut b);
+        add_dhc(&dl.mlp_hc.dhc, &mut b);
+        let sh = dl.shared_expert();
+        b[HcInject as usize] += (18 + 2 * u64::from(sh.is_some())) * h;
+        match &dl.mixer {
+            TokenMixerDeviceWeights::Gdn(gdn) => {
+                b[GdnQkvZ as usize] += sbytes(&[gdn.qkv_w, gdn.qkv_s]);
+                b[GdnAbConv as usize] += sbytes(&[gdn.a_w, gdn.b_w, gdn.conv_w]);
+                b[GdnRecurrent as usize] += sbytes(&[gdn.a_log, gdn.dt_bias, gdn.norm_w]);
+                b[GdnOut as usize] += lw_bytes(&gdn.out);
             }
-            if !dl.qsa_idx_concat {
-                q += sbytes(&[dl.idx_qk_w, dl.idx_qk_s]);
+            TokenMixerDeviceWeights::Qsa(qsa) => {
+                let mut q =
+                    sbytes(&[qsa.qkv_w, qsa.qkv_s, qsa.q_norm, qsa.k_norm]) + lw_bytes(&qsa.o_proj);
+                if !qsa.gate_concat {
+                    q += sbytes(&[qsa.gate_w, qsa.gate_s]);
+                }
+                if !qsa.idx_concat {
+                    q += sbytes(&[qsa.idx_qk_w, qsa.idx_qk_s]);
+                }
+                b[QsaAll as usize] += q;
             }
-            b[QsaAll as usize] += q;
         }
-        b[MoeRouterPack as usize] += sbytes(&[dl.router_w, dl.router_bias, dl.shared_gate_w]);
+        let sh_gate = sh.map_or(DevSlice::null(), |s| s.gate_w);
+        b[MoeRouterPack as usize] += sbytes(&[dl.router_w, dl.router_bias, sh_gate]);
         b[MoeW3Gu as usize] += tk * gu_b;
         b[MoeW4Dn as usize] += tk * dn_b;
-        if sh {
-            b[SharedExpert as usize] +=
-                sbytes(&[dl.shared_gu_w, dl.shared_gu_s]) + lw_bytes(&dl.shared_dn);
+        if let Some(sh) = sh {
+            b[SharedExpert as usize] += sbytes(&[sh.gu_w, sh.gu_s]) + lw_bytes(&sh.dn);
         }
     }
 

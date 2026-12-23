@@ -19,8 +19,11 @@ use crate::flash_next::loader::experts::{
 };
 use crate::flash_next::loader::ple::load_dhc_pass;
 use crate::flash_next::model_types::{
-    DevSlice, DynamicHcDeviceWeights, GlobalScale, LayerDeviceWeights, RoutedExperts,
+    DevSlice, DynamicHcDeviceWeights, GdnLayerDeviceWeights, GlobalScale, HcLayerWeights,
+    LayerDeviceWeights, QsaLayerDeviceWeights, RoutedExperts, SharedExpertWeights,
+    TokenMixerDeviceWeights,
 };
+use crate::flash_next::moe_exec::HotExpertSlices;
 use crate::flash_next::prep::dhc::DEFAULT_HC_PARAMS;
 use crate::linear_dispatch::WeightQuant;
 use crate::policy::ExpertResidencyTracker;
@@ -83,7 +86,7 @@ pub(crate) fn load_all_layers_pass(
         Vec::with_capacity(nl),
         Vec::with_capacity(nl),
     );
-    let (mut gdn_seq, mut qsa_seq) = (0i32, 0i32);
+    let (mut gdn_seq, mut qsa_seq) = (0usize, 0usize);
 
     for (l, &cap) in u.caps.iter().enumerate() {
         let (lcap, lp) = (cap as usize, format!("{}{l}", u.manifest.layer_prefix));
@@ -96,86 +99,74 @@ pub(crate) fn load_all_layers_pass(
             .copied()
             .flatten()
             .or(attn_dhc_m);
-        let mut dl = LayerDeviceWeights {
-            is_gdn,
-            ..Default::default()
-        };
 
-        let (rw, rb) = p.with_prefix(&lp, |p| {
-            let attn_norm_elems = if attn_dhc_m.is_some() { 4 * h } else { h };
-            let mlp_norm_elems = if mlp_dhc_m.is_some() { 4 * h } else { h };
-            let ak = if attn_dhc_m.is_some() {
-                "attn_hyper_connection.hc_norm.weight"
-            } else {
-                "input_layernorm.weight"
-            };
-            let mk = if mlp_dhc_m.is_some() {
-                "mlp_hyper_connection.hc_norm.weight"
-            } else {
-                "post_attention_layernorm.weight"
-            };
-            dl.attn_norm = p.norm(ak, true, attn_norm_elems)?;
-            dl.mlp_norm = p.norm(mk, true, mlp_norm_elems)?;
-            let mut load_hc = |rel: &str,
-                               norm: DevSlice,
-                               dm: Option<HfDynamicHcMeta>|
-             -> Result<_, EngineError> {
-                let hc = if dm.is_some() {
-                    p.alloc_slice(96)?
+        let (attn_hc, mlp_hc, mixer, shared_expert, router_w, router_bias, rw, rb) = p
+            .with_prefix(&lp, |p| {
+                let attn_norm_elems = if attn_dhc_m.is_some() { 4 * h } else { h };
+                let mlp_norm_elems = if mlp_dhc_m.is_some() { 4 * h } else { h };
+                let ak = if attn_dhc_m.is_some() {
+                    "attn_hyper_connection.hc_norm.weight"
                 } else {
-                    p.bytes(default_hc)?
+                    "input_layernorm.weight"
                 };
-                let dhc = match dm {
-                    Some(dm) => load_dhc_pass(p, rel, dm, norm, h)?,
-                    None => DynamicHcDeviceWeights::default(),
+                let mk = if mlp_dhc_m.is_some() {
+                    "mlp_hyper_connection.hc_norm.weight"
+                } else {
+                    "post_attention_layernorm.weight"
                 };
-                Ok((hc, hc.offset_bytes(16), hc.offset_bytes(32), dhc))
-            };
-            (dl.attn_hc_pre, dl.attn_hc_post, dl.attn_hc_res, dl.attn_dhc) =
-                load_hc("attn_hyper_connection", dl.attn_norm, attn_dhc_m)?;
-            (dl.mlp_hc_pre, dl.mlp_hc_post, dl.mlp_hc_res, dl.mlp_dhc) =
-                load_hc("mlp_hyper_connection", dl.mlp_norm, mlp_dhc_m)?;
+                let attn_norm = p.norm(ak, true, attn_norm_elems)?;
+                let mlp_norm = p.norm(mk, true, mlp_norm_elems)?;
+                let mut load_hc = |rel: &str,
+                                   norm: DevSlice,
+                                   dm: Option<HfDynamicHcMeta>|
+                 -> Result<HcLayerWeights, EngineError> {
+                    let hc = if dm.is_some() {
+                        p.alloc_slice(96)?
+                    } else {
+                        p.bytes(default_hc)?
+                    };
+                    let dhc = match dm {
+                        Some(dm) => load_dhc_pass(p, rel, dm, norm, h)?,
+                        None => DynamicHcDeviceWeights::default(),
+                    };
+                    Ok(HcLayerWeights {
+                        norm,
+                        hc_pre: hc,
+                        hc_post: hc.offset_bytes(16),
+                        hc_res: hc.offset_bytes(32),
+                        dhc,
+                    })
+                };
+                let attn_hc = load_hc("attn_hyper_connection", attn_norm, attn_dhc_m)?;
+                let mlp_hc = load_hc("mlp_hyper_connection", mlp_norm, mlp_dhc_m)?;
 
-            if is_gdn {
-                load_gdn_branch(p, u, &mut dl, &mut gdn_seq)?;
-            } else {
-                load_qsa_branch(p, u, l, &mut dl, &mut qsa_seq)?;
-            }
+                let mixer = if is_gdn {
+                    let gdn_idx = gdn_seq;
+                    gdn_seq += 1;
+                    TokenMixerDeviceWeights::Gdn(load_gdn_branch(p, u, gdn_idx)?)
+                } else {
+                    let qsa_idx = qsa_seq;
+                    qsa_seq += 1;
+                    TokenMixerDeviceWeights::Qsa(load_qsa_branch(p, u, l, qsa_idx)?)
+                };
 
-            let (sh_g, sh_u) = (
-                p.key("mlp.shared_expert.gate_proj").into_owned(),
-                p.key("mlp.shared_expert.up_proj").into_owned(),
-            );
-            if has_proj(loader, &sh_g) && has_proj(loader, &sh_u) {
-                let si = cfg.shared_inter.max(128) as usize;
-                let gu_dt = probe_gate_up_dtype(loader, &sh_g, &sh_u, fallback);
-                let gu_q = WeightQuant::from_tensor_dtype(gu_dt)?;
-                dl.shared_gu_w = p.alloc_slice(gu_q.qweight_bytes(2 * si, h))?;
-                dl.shared_gu_s = p.alloc_slice(gu_q.scale_bytes(2 * si, h))?;
-                let a_gs = p.step_alloc(if gu_dt == TensorDType::Nvfp4G16 { 8 } else { 0 })?;
-                if p.is_upload() {
-                    let sh_gu = load_fused_gate_up(loader, &sh_g, &sh_u, fallback, fp8)?;
-                    (dl.shared_gu_quant, _) =
-                        p.packed_at(dl.shared_gu_w, dl.shared_gu_s, &sh_gu)?;
-                    if gu_dt == TensorDType::Nvfp4G16 {
-                        p.need_nvfp4_seq = true;
-                        dl.shared_gu_gs =
-                            p.upload_alloc(a_gs, cast_slice(&sh_gu.gate_up_global_scales()))?;
-                    }
-                }
-                dl.shared_dn = p.linear_probed("mlp.shared_expert.down_proj", fallback, h, si)?;
-                let has_sgw = loader.has(&p.key("mlp.shared_expert_gate.weight"));
-                dl.shared_gate_w = p.f16_if(has_sgw, "mlp.shared_expert_gate.weight", h)?;
-            }
+                let shared_expert = load_shared_expert_pass(p, cfg, fp8, fallback)?;
 
-            let (rw_s, rw) = p.f16_and_keep("mlp.gate.weight", num_e * h)?;
-            dl.router_w = rw_s;
-            let has_rb = loader.has(&p.key("mlp.gate.e_score_correction_bias"));
-            let (rb_s, rb) =
-                p.f32_and_keep_if(has_rb, "mlp.gate.e_score_correction_bias", num_e)?;
-            dl.router_bias = rb_s;
-            Ok((rw, rb))
-        })?;
+                let (router_w, rw) = p.f16_and_keep("mlp.gate.weight", num_e * h)?;
+                let has_rb = loader.has(&p.key("mlp.gate.e_score_correction_bias"));
+                let (router_bias, rb) =
+                    p.f32_and_keep_if(has_rb, "mlp.gate.e_score_correction_bias", num_e)?;
+                Ok((
+                    attn_hc,
+                    mlp_hc,
+                    mixer,
+                    shared_expert,
+                    router_w,
+                    router_bias,
+                    rw,
+                    rb,
+                ))
+            })?;
 
         let hs = [
             p.alloc_slice(lcap * u.lens.gu_qw)?,
@@ -183,7 +174,14 @@ pub(crate) fn load_all_layers_pass(
             p.alloc_slice(lcap * u.lens.dn_qw)?,
             p.alloc_slice(lcap * u.lens.dn_sc)?,
         ];
-        [dl.hot_gu_qw, dl.hot_gu_sc, dl.hot_dn_qw, dl.hot_dn_sc] = hs;
+        let mut hot_experts = HotExpertSlices {
+            gu_qw: hs[0],
+            gu_sc: hs[1],
+            gu_gs: DevSlice::null(),
+            dn_qw: hs[2],
+            dn_sc: hs[3],
+            dn_gs: DevSlice::null(),
+        };
         let indirect = u.indirect && lcap < num_e;
         let addr_table = p.step_alloc(if indirect { 4 * num_e * 8 } else { 0 })?;
         let a_gu_gs = p.step_alloc(if lcap > 0 && u.nvfp4.0 { lcap * 8 } else { 0 })?;
@@ -213,7 +211,7 @@ pub(crate) fn load_all_layers_pass(
                     p.upload_with(|arena, list, ring| {
                         let d = DevSlice::from_alloc(arena, a_gu_gs)?;
                         upload_f32_arena(arena, list, ring, d, &gs)?;
-                        dl.hot_gu_gs = d;
+                        hot_experts.gu_gs = d;
                         Ok(())
                     })?;
                 }
@@ -222,7 +220,7 @@ pub(crate) fn load_all_layers_pass(
                     p.upload_with(|arena, list, ring| {
                         let d = DevSlice::from_alloc(arena, a_dn_gs)?;
                         upload_f32_arena(arena, list, ring, d, &gs)?;
-                        dl.hot_dn_gs = d;
+                        hot_experts.dn_gs = d;
                         Ok(())
                     })?;
                 }
@@ -239,18 +237,30 @@ pub(crate) fn load_all_layers_pass(
             }
             if indirect {
                 let row = &mut slots[l * num_e..];
-                let hot = dl.hot_slices();
+                let hot = hot_experts;
                 let (cold, planes) =
                     super::experts::map_cold_slots(u.ctx, &cold, row, hot, u.lens, lcap)?;
                 let table = p.upload_alloc(addr_table, cast_slice(&planes))?;
-                [dl.hot_gu_qw, dl.hot_gu_sc, dl.hot_dn_qw, dl.hot_dn_sc] =
-                    std::array::from_fn(|plane| table.offset_bytes(plane * num_e * 8));
+                [
+                    hot_experts.gu_qw,
+                    hot_experts.gu_sc,
+                    hot_experts.dn_qw,
+                    hot_experts.dn_sc,
+                ] = std::array::from_fn(|plane| table.offset_bytes(plane * num_e * 8));
                 expert_banks.push(RoutedExperts::Direct { hot, cold });
             } else {
                 expert_banks.push(RoutedExperts::Hybrid(cold));
             }
         }
-        layers.push(dl);
+        layers.push(LayerDeviceWeights {
+            attn_hc,
+            mlp_hc,
+            mixer,
+            shared_expert,
+            router_w,
+            router_bias,
+            hot_experts,
+        });
     }
 
     if p.is_upload() {
@@ -269,12 +279,55 @@ pub(crate) fn load_all_layers_pass(
     })
 }
 
+fn load_shared_expert_pass(
+    p: &mut WeightPass<'_>,
+    cfg: &xedeek_core::ModelConfig,
+    fp8: (usize, usize),
+    fallback: TensorDType,
+) -> Result<Option<SharedExpertWeights>, EngineError> {
+    let loader = p.loader()?;
+    let h = cfg.hidden_size as usize;
+    let (sh_g, sh_u) = (
+        p.key("mlp.shared_expert.gate_proj").into_owned(),
+        p.key("mlp.shared_expert.up_proj").into_owned(),
+    );
+    if !has_proj(loader, &sh_g) || !has_proj(loader, &sh_u) {
+        return Ok(None);
+    }
+    let si = cfg.shared_inter.max(128) as usize;
+    let gu_dt = probe_gate_up_dtype(loader, &sh_g, &sh_u, fallback);
+    let gu_q = WeightQuant::from_tensor_dtype(gu_dt)?;
+    let gu_w = p.alloc_slice(gu_q.qweight_bytes(2 * si, h))?;
+    let gu_s = p.alloc_slice(gu_q.scale_bytes(2 * si, h))?;
+    let a_gs = p.step_alloc(if gu_dt == TensorDType::Nvfp4G16 { 8 } else { 0 })?;
+    let mut gu_quant = WeightQuant::default();
+    let mut gu_gs = DevSlice::null();
+    if p.is_upload() {
+        let sh_gu = load_fused_gate_up(loader, &sh_g, &sh_u, fallback, fp8)?;
+        (gu_quant, _) = p.packed_at(gu_w, gu_s, &sh_gu)?;
+        if gu_dt == TensorDType::Nvfp4G16 {
+            p.need_nvfp4_seq = true;
+            gu_gs = p.upload_alloc(a_gs, cast_slice(&sh_gu.gate_up_global_scales()))?;
+        }
+    }
+    let dn = p.linear_probed("mlp.shared_expert.down_proj", fallback, h, si)?;
+    let has_sgw = loader.has(&p.key("mlp.shared_expert_gate.weight"));
+    let gate_w = p.f16_if(has_sgw, "mlp.shared_expert_gate.weight", h)?;
+    Ok(Some(SharedExpertWeights {
+        gu_quant,
+        gu_w,
+        gu_s,
+        gu_gs,
+        dn,
+        gate_w,
+    }))
+}
+
 fn load_gdn_branch(
     p: &mut WeightPass<'_>,
     u: &LayerUploadCtx<'_>,
-    dl: &mut LayerDeviceWeights,
-    gdn_seq: &mut i32,
-) -> Result<(), EngineError> {
+    gdn_idx: usize,
+) -> Result<GdnLayerDeviceWeights, EngineError> {
     let loader = p.loader()?;
     let (cfg, fallback) = (&u.manifest.config, u.fallback);
     let h = cfg.hidden_size as usize;
@@ -284,10 +337,8 @@ fn load_gdn_branch(
         cfg.gdn_head_dim as usize,
         cfg.gdn_conv_k as usize,
     );
-    (dl.gdn_idx, *gdn_seq) = (*gdn_seq, *gdn_seq + 1);
-    let gi = dl.gdn_idx as usize;
-    dl.gdn_conv_state = u.gdn.0.offset_bytes(gi * u.gdn.1);
-    dl.gdn_rec_state = u.gdn.2.offset_bytes(gi * u.gdn.3);
+    let conv_state = u.gdn.0.offset_bytes(gdn_idx * u.gdn.1);
+    let rec_state = u.gdn.2.offset_bytes(gdn_idx * u.gdn.3);
 
     let qkv_k = p.key("linear_attn.in_proj_qkv").into_owned();
     let z_k = p.key("linear_attn.in_proj_z").into_owned();
@@ -299,42 +350,65 @@ fn load_gdn_branch(
     } else {
         (false, 0, 0)
     };
-    dl.gdn_qkv_w = p.alloc_slice(qw + zw)?;
-    dl.gdn_qkv_s = p.alloc_slice(qs + zs)?;
+    let qkv_w = p.alloc_slice(qw + zw)?;
+    let qkv_s = p.alloc_slice(qs + zs)?;
+    let mut qkv_quant = WeightQuant::default();
+    let mut qkv_gs = GlobalScale::default();
+    let mut z_quant = WeightQuant::default();
+    let mut z_w = DevSlice::null();
+    let mut z_s = DevSlice::null();
+    let mut z_gs = GlobalScale::default();
     if p.is_upload() {
         let qp = load_linear(loader, &qkv_k, fallback, p.fp8_block())?;
-        let (q, gs) = p.packed_at(dl.gdn_qkv_w, dl.gdn_qkv_s, &qp)?;
-        (dl.gdn_qkv_quant, dl.gdn_qkv_gs) = (q, GlobalScale(gs));
+        let (q, gs) = p.packed_at(qkv_w, qkv_s, &qp)?;
+        (qkv_quant, qkv_gs) = (q, GlobalScale(gs));
         if has_z {
             let zp = load_linear(loader, &z_k, fallback, p.fp8_block())?;
-            (dl.gdn_z_w, dl.gdn_z_s) =
-                (dl.gdn_qkv_w.offset_bytes(qw), dl.gdn_qkv_s.offset_bytes(qs));
-            let (q, gs) = p.packed_at(dl.gdn_z_w, dl.gdn_z_s, &zp)?;
-            (dl.gdn_z_quant, dl.gdn_z_gs) = (q, GlobalScale(gs));
+            (z_w, z_s) = (qkv_w.offset_bytes(qw), qkv_s.offset_bytes(qs));
+            let (q, gs) = p.packed_at(z_w, z_s, &zp)?;
+            (z_quant, z_gs) = (q, GlobalScale(gs));
         }
     }
-    dl.gdn_a_w = p.f16("linear_attn.in_proj_a.weight", vh * h)?;
-    dl.gdn_b_w = p.f16("linear_attn.in_proj_b.weight", vh * h)?;
+    let a_w = p.f16("linear_attn.in_proj_a.weight", vh * h)?;
+    let b_w = p.f16("linear_attn.in_proj_b.weight", vh * h)?;
     let conv_k = p.key("linear_attn.conv1d.weight").into_owned();
-    dl.gdn_conv_w = p.custom_f32s(
+    let conv_w = p.custom_f32s(
         ck * qd,
         || Ok(load_conv1d_tap_major_f32(loader, &conv_k)?.2),
     )?;
-    dl.gdn_a_log = p.f32("linear_attn.A_log", vh)?;
-    dl.gdn_dt_bias = p.f32("linear_attn.dt_bias", vh)?;
+    let a_log = p.f32("linear_attn.A_log", vh)?;
+    let dt_bias = p.f32("linear_attn.dt_bias", vh)?;
     // `linear_attn.norm.weight` is unshifted in Qwen3.8/Qwen4 (no +1.0 offset).
-    dl.gdn_norm_w = p.norm("linear_attn.norm.weight", false, hd)?;
-    dl.gdn_out = p.linear_probed("linear_attn.out_proj", fallback, h, vd)?;
-    Ok(())
+    let norm_w = p.norm("linear_attn.norm.weight", false, hd)?;
+    let out = p.linear_probed("linear_attn.out_proj", fallback, h, vd)?;
+    Ok(GdnLayerDeviceWeights {
+        gdn_idx,
+        qkv_quant,
+        qkv_w,
+        qkv_s,
+        qkv_gs,
+        z_quant,
+        z_w,
+        z_s,
+        z_gs,
+        a_w,
+        b_w,
+        conv_w,
+        a_log,
+        dt_bias,
+        norm_w,
+        out,
+        conv_state,
+        rec_state,
+    })
 }
 
 fn load_qsa_branch(
     p: &mut WeightPass<'_>,
     u: &LayerUploadCtx<'_>,
     l: usize,
-    dl: &mut LayerDeviceWeights,
-    qsa_seq: &mut i32,
-) -> Result<(), EngineError> {
+    qsa_idx: usize,
+) -> Result<QsaLayerDeviceWeights, EngineError> {
     let loader = p.loader()?;
     let (cfg, fp8, fallback) = (&u.manifest.config, u.manifest.fp8_block_size, u.fallback);
     let h = cfg.hidden_size as usize;
@@ -345,7 +419,6 @@ fn load_qsa_branch(
         p.key("self_attn.k_proj").into_owned(),
         p.key("self_attn.v_proj").into_owned(),
     );
-    (dl.qsa_idx, *qsa_seq) = (*qsa_seq, *qsa_seq + 1);
 
     let qkv_dt = probe_qkv_dtype(loader, &qp, &kp, &vp, fallback);
     let qkv_q = WeightQuant::from_tensor_dtype(qkv_dt)?;
@@ -398,10 +471,14 @@ fn load_qsa_branch(
         (false, (0, 0), (DevSlice::null(), DevSlice::null()))
     };
 
-    dl.qsa_gate_concat = gate_concat;
-    dl.qsa_idx_concat = idx_concat;
-    dl.qkv_w = p.alloc_slice(cw)?;
-    dl.qkv_s = p.alloc_slice(cs)?;
+    let qkv_w = p.alloc_slice(cw)?;
+    let qkv_s = p.alloc_slice(cs)?;
+    let mut qkv_quant = WeightQuant::default();
+    let mut qkv_gs = [GlobalScale::default(); 3];
+    let mut gate_quant = WeightQuant::default();
+    let mut gate_w = DevSlice::null();
+    let mut gate_s = DevSlice::null();
+    let mut gate_gs = GlobalScale::default();
 
     if p.is_upload() {
         let (qkv_p, gate_p) = if has_gate {
@@ -415,23 +492,31 @@ fn load_qsa_branch(
         } else {
             (load_fused_qkv(loader, &qp, &kp, &vp, fallback, fp8)?, None)
         };
-        (dl.qkv_quant, _) = p.packed_at(dl.qkv_w, dl.qkv_s, &qkv_p)?;
-        let qkv_gs = qkv_p.qkv_global_scales();
-        dl.qkv_gs = qkv_gs.map(GlobalScale);
-        p.need_qkv_planar |= dl.qkv_quant == WeightQuant::Nvfp4G16 && !qkv_scales_equal(qkv_gs);
+        (qkv_quant, _) = p.packed_at(qkv_w, qkv_s, &qkv_p)?;
+        let qkv_gs_raw = qkv_p.qkv_global_scales();
+        qkv_gs = qkv_gs_raw.map(GlobalScale);
+        p.need_qkv_planar |= qkv_quant == WeightQuant::Nvfp4G16 && !qkv_scales_equal(qkv_gs_raw);
         if let Some(gp) = gate_p {
-            (dl.gate_w, dl.gate_s) = if gate_concat {
+            (gate_w, gate_s) = if gate_concat {
                 (
-                    dl.qkv_w.offset_bytes(gate_off.0),
-                    dl.qkv_s.offset_bytes(gate_off.1),
+                    qkv_w.offset_bytes(gate_off.0),
+                    qkv_s.offset_bytes(gate_off.1),
                 )
             } else {
                 gate_sep
             };
-            let (q, g) = p.packed_at(dl.gate_w, dl.gate_s, &gp)?;
-            (dl.gate_quant, dl.gate_gs) = (q, GlobalScale(g));
+            let (q, g) = p.packed_at(gate_w, gate_s, &gp)?;
+            (gate_quant, gate_gs) = (q, GlobalScale(g));
         }
     }
+
+    let mut idx_qk_quant = WeightQuant::default();
+    let mut idx_qk_w = DevSlice::null();
+    let mut idx_qk_s = DevSlice::null();
+    let mut idx_qk_gs = GlobalScale::default();
+    let mut idx_q_norm = DevSlice::null();
+    let mut idx_k_norm = DevSlice::null();
+    let mut idx_wt = DevSlice::null();
     if has_idx {
         let (ihd, ih) = (
             cfg.qsa_indexer_head_dim as usize,
@@ -439,35 +524,54 @@ fn load_qsa_branch(
         );
         if p.is_upload() {
             let ip = load_linear(loader, &idx_p, fallback, p.fp8_block())?;
-            (dl.idx_qk_w, dl.idx_qk_s) = if idx_concat {
-                (
-                    dl.qkv_w.offset_bytes(idx_off.0),
-                    dl.qkv_s.offset_bytes(idx_off.1),
-                )
+            (idx_qk_w, idx_qk_s) = if idx_concat {
+                (qkv_w.offset_bytes(idx_off.0), qkv_s.offset_bytes(idx_off.1))
             } else {
                 idx_sep
             };
-            let (q, g) = p.packed_at(dl.idx_qk_w, dl.idx_qk_s, &ip)?;
-            (dl.idx_qk_quant, dl.idx_qk_gs) = (q, GlobalScale(g));
+            let (q, g) = p.packed_at(idx_qk_w, idx_qk_s, &ip)?;
+            (idx_qk_quant, idx_qk_gs) = (q, GlobalScale(g));
         }
-        dl.idx_q_norm = p.norm("self_attn.indexer.q_layernorm.weight", true, ihd)?;
-        dl.idx_k_norm = p.norm("self_attn.indexer.k_layernorm.weight", true, ihd)?;
-        dl.idx_wt = p.slice(&vec![1.0f32; ih])?;
+        idx_q_norm = p.norm("self_attn.indexer.q_layernorm.weight", true, ihd)?;
+        idx_k_norm = p.norm("self_attn.indexer.k_layernorm.weight", true, ihd)?;
+        idx_wt = p.slice(&vec![1.0f32; ih])?;
     }
     let hd = cfg.head_dim as usize;
-    dl.q_norm = p.norm_if(
+    let q_norm = p.norm_if(
         loader.has(&p.key("self_attn.q_norm.weight")),
         "self_attn.q_norm.weight",
         true,
         hd,
     )?;
-    dl.k_norm = p.norm_if(
+    let k_norm = p.norm_if(
         loader.has(&p.key("self_attn.k_norm.weight")),
         "self_attn.k_norm.weight",
         true,
         hd,
     )?;
-    dl.o_proj = p.linear_probed("self_attn.o_proj", fallback, h, q_dim)?;
-    dl.qsa_k_idx_cache = u.kidx[l];
-    Ok(())
+    let o_proj = p.linear_probed("self_attn.o_proj", fallback, h, q_dim)?;
+    Ok(QsaLayerDeviceWeights {
+        qsa_idx,
+        qkv_quant,
+        qkv_w,
+        qkv_s,
+        qkv_gs,
+        gate_concat,
+        idx_concat,
+        gate_quant,
+        gate_w,
+        gate_s,
+        gate_gs,
+        q_norm,
+        k_norm,
+        o_proj,
+        idx_qk_quant,
+        idx_qk_w,
+        idx_qk_s,
+        idx_qk_gs,
+        idx_q_norm,
+        idx_k_norm,
+        idx_wt,
+        k_idx_cache: u.kidx[l],
+    })
 }

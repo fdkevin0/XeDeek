@@ -6,7 +6,7 @@ use xedeek_l0::{
 };
 
 use crate::causal_target::DevSlice;
-use crate::flash_next::model_types::LayerDeviceWeights;
+use crate::flash_next::model_types::{GdnLayerDeviceWeights, QsaLayerDeviceWeights};
 pub use crate::kernels::{
     fused_w4a16_gate_up_silu, gdn_ab_proj_f16, gdn_chunked_prefill, gqa_prefill_256,
     moe_down_grouped_accum, moe_gate_up_swiglu_grouped, moe_router_512_topk_mb_with_batch_meta,
@@ -400,7 +400,7 @@ pub fn qsa_indexer_score_topk_batched<S: ComputeSink + ?Sized>(
 pub(crate) fn dispatch_gdn_qkv_z<S: ComputeSink + ?Sized>(
     cat: &KernelCatalog,
     sink: &mut S,
-    dl: &LayerDeviceWeights,
+    gdn: &GdnLayerDeviceWeights,
     x: u64,
     y_qkv: u64,
     gdn_qkv_dim: i32,
@@ -419,57 +419,49 @@ pub(crate) fn dispatch_gdn_qkv_z<S: ComputeSink + ?Sized>(
         in_features: h,
     };
     let qkv = lw(
-        dl.gdn_qkv_quant,
-        dl.gdn_qkv_w,
-        dl.gdn_qkv_s,
-        dl.gdn_qkv_gs.0,
+        gdn.qkv_quant,
+        gdn.qkv_w,
+        gdn.qkv_s,
+        gdn.qkv_gs.0,
         gdn_qkv_dim,
     );
-    let z = has_z.then(|| {
-        lw(
-            dl.gdn_z_quant,
-            dl.gdn_z_w,
-            dl.gdn_z_s,
-            dl.gdn_z_gs.0,
-            gdn_v_dim,
-        )
-    });
+    let z = has_z.then(|| lw(gdn.z_quant, gdn.z_w, gdn.z_s, gdn.z_gs.0, gdn_v_dim));
     crate::linear_dispatch::dispatch_gdn_qkv_z(cat, sink, &qkv, z.as_ref(), x, y_qkv, y_z, m)
 }
 
 fn dispatch_qsa_tail<S: ComputeSink + ?Sized>(
     cat: &KernelCatalog,
     sink: &mut S,
-    dl: &LayerDeviceWeights,
+    qsa: &QsaLayerDeviceWeights,
     x: u64,
     [yg, yi]: [u64; 2],
     [hg, hi]: [bool; 2],
     [m, qd, id, h]: [i32; 4],
 ) -> L0Result<()> {
-    if hg && !dl.qsa_gate_concat {
+    if hg && !qsa.gate_concat {
         dispatch_linear_f16(
             cat,
             sink,
-            dl.gate_quant,
+            qsa.gate_quant,
             x,
-            dl.gate_w.addr,
-            dl.gate_s.addr,
-            dl.gate_gs.0,
+            qsa.gate_w.addr,
+            qsa.gate_s.addr,
+            qsa.gate_gs.0,
             yg,
             m,
             qd,
             h,
         )?;
     }
-    if hi && !dl.qsa_idx_concat {
+    if hi && !qsa.idx_concat {
         dispatch_linear_f16(
             cat,
             sink,
-            dl.idx_qk_quant,
+            qsa.idx_qk_quant,
             x,
-            dl.idx_qk_w.addr,
-            dl.idx_qk_s.addr,
-            dl.idx_qk_gs.0,
+            qsa.idx_qk_w.addr,
+            qsa.idx_qk_s.addr,
+            qsa.idx_qk_gs.0,
             yi,
             m,
             id,
@@ -487,7 +479,7 @@ fn dispatch_qsa_tail<S: ComputeSink + ?Sized>(
 pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
     cat: &KernelCatalog,
     sink: &mut S,
-    dl: &LayerDeviceWeights,
+    qsa: &QsaLayerDeviceWeights,
     x: u64,
     y_qkv: u64,
     y_gate: u64,
@@ -501,14 +493,14 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
     h: i32,
 ) -> L0Result<()> {
     let qkv_dim = q_dim + 2 * kv_dim;
-    match dl.qkv_quant {
+    match qsa.qkv_quant {
         WeightQuant::W4A16G128 => {
-            let (y1, n1) = if dl.qsa_gate_concat && has_gate {
+            let (y1, n1) = if qsa.gate_concat && has_gate {
                 (y_gate, q_dim)
             } else {
                 (0, 0)
             };
-            let (y2, n2) = if dl.qsa_idx_concat && has_idx {
+            let (y2, n2) = if qsa.idx_concat && has_idx {
                 (y_idx, idx_dim)
             } else {
                 (0, 0)
@@ -517,8 +509,8 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
                 sink,
                 &xedeek_l0::W4a16LinearSplitArgs {
                     x,
-                    qweight: dl.qkv_w.addr,
-                    scales: dl.qkv_s.addr,
+                    qweight: qsa.qkv_w.addr,
+                    scales: qsa.qkv_s.addr,
                     y0: y_qkv,
                     n0: qkv_dim,
                     y1,
@@ -533,13 +525,13 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
             )?;
         }
         WeightQuant::Nvfp4G16 => {
-            let gs = dl.qkv_gs.map(|g| g.0);
+            let gs = qsa.qkv_gs.map(|g| g.0);
             dispatch_qkv_nvfp4(
                 cat,
                 sink,
                 x,
-                dl.qkv_w.addr,
-                dl.qkv_s.addr,
+                qsa.qkv_w.addr,
+                qsa.qkv_s.addr,
                 gs,
                 y_qkv,
                 m,
@@ -552,11 +544,11 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
             dispatch_linear_f16(
                 cat,
                 sink,
-                dl.qkv_quant,
+                qsa.qkv_quant,
                 x,
-                dl.qkv_w.addr,
-                dl.qkv_s.addr,
-                dl.qkv_gs[0].0,
+                qsa.qkv_w.addr,
+                qsa.qkv_s.addr,
+                qsa.qkv_gs[0].0,
                 y_qkv,
                 m,
                 qkv_dim,
@@ -567,7 +559,7 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx<S: ComputeSink + ?Sized>(
     dispatch_qsa_tail(
         cat,
         sink,
-        dl,
+        qsa,
         x,
         [y_gate, y_idx],
         [has_gate, has_idx],
@@ -584,7 +576,7 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx_arena(
     cat: &KernelCatalog,
     arena: &mut DeviceArena,
     list: &mut ImmediateList,
-    dl: &LayerDeviceWeights,
+    qsa: &QsaLayerDeviceWeights,
     x: u64,
     d_qkv: DevSlice,
     planar: Option<DevSlice>,
@@ -598,15 +590,15 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx_arena(
     idx_dim: i32,
     h: i32,
 ) -> L0Result<()> {
-    if dl.qkv_quant == WeightQuant::Nvfp4G16 {
-        let gs = dl.qkv_gs.map(|g| g.0);
+    if qsa.qkv_quant == WeightQuant::Nvfp4G16 {
+        let gs = qsa.qkv_gs.map(|g| g.0);
         dispatch_qkv_nvfp4_arena(
             cat,
             arena,
             list,
             x,
-            dl.qkv_w.addr,
-            dl.qkv_s.addr,
+            qsa.qkv_w.addr,
+            qsa.qkv_s.addr,
             gs,
             d_qkv,
             planar,
@@ -618,7 +610,7 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx_arena(
         return dispatch_qsa_tail(
             cat,
             list,
-            dl,
+            qsa,
             x,
             [y_gate, y_idx],
             [has_gate, has_idx],
@@ -626,7 +618,7 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx_arena(
         );
     }
     dispatch_qsa_qkv_gate_idx(
-        cat, list, dl, x, d_qkv.addr, y_gate, y_idx, has_gate, has_idx, m, q_dim, kv_dim, idx_dim,
+        cat, list, qsa, x, d_qkv.addr, y_gate, y_idx, has_gate, has_idx, m, q_dim, kv_dim, idx_dim,
         h,
     )
 }
@@ -634,33 +626,49 @@ pub(crate) fn dispatch_qsa_qkv_gate_idx_arena(
 #[cfg(test)]
 mod tests {
     use crate::causal_target::qkv_scales_equal;
-    use crate::flash_next::model_types::{GlobalScale, LayerDeviceWeights};
+    use crate::flash_next::model_types::{
+        GdnLayerDeviceWeights, GlobalScale, LayerDeviceWeights, QsaLayerDeviceWeights,
+        SharedExpertWeights,
+    };
     use crate::linear_dispatch::WeightQuant;
 
     #[test]
     fn mixed_layer_quant_defaults_and_selection() {
-        let dl = LayerDeviceWeights::default();
+        let gdn = GdnLayerDeviceWeights::default();
+        let qsa = QsaLayerDeviceWeights::default();
+        let shared = SharedExpertWeights::default();
         let one = 1.0f32.to_bits();
-        assert_eq!(dl.gdn_qkv_quant, WeightQuant::W4A16G128);
-        assert_eq!(dl.gdn_qkv_gs.0.to_bits(), one);
-        assert_eq!(dl.gdn_z_quant, WeightQuant::W4A16G128);
-        assert_eq!(dl.gdn_z_gs.0.to_bits(), one);
-        assert_eq!(dl.qkv_quant, WeightQuant::W4A16G128);
-        assert_eq!(dl.qkv_gs.map(|g| g.0), [1.0, 1.0, 1.0]);
-        assert_eq!(dl.gate_quant, WeightQuant::W4A16G128);
-        assert_eq!(dl.gate_gs.0.to_bits(), one);
-        assert_eq!(dl.shared_gu_quant, WeightQuant::W4A16G128);
-        assert_eq!(dl.o_proj.global_scale.to_bits(), one);
-        assert_eq!(dl.shared_dn.global_scale.to_bits(), one);
+        assert_eq!(gdn.qkv_quant, WeightQuant::W4A16G128);
+        assert_eq!(gdn.qkv_gs.0.to_bits(), one);
+        assert_eq!(gdn.z_quant, WeightQuant::W4A16G128);
+        assert_eq!(gdn.z_gs.0.to_bits(), one);
+        assert_eq!(gdn.out.global_scale.to_bits(), one);
+        assert_eq!(qsa.qkv_quant, WeightQuant::W4A16G128);
+        assert_eq!(qsa.qkv_gs.map(|g| g.0), [1.0, 1.0, 1.0]);
+        assert_eq!(qsa.gate_quant, WeightQuant::W4A16G128);
+        assert_eq!(qsa.gate_gs.0.to_bits(), one);
+        assert_eq!(qsa.o_proj.global_scale.to_bits(), one);
+        assert_eq!(shared.gu_quant, WeightQuant::W4A16G128);
+        assert_eq!(shared.dn.global_scale.to_bits(), one);
 
-        let nv = LayerDeviceWeights {
+        let nv_qsa = QsaLayerDeviceWeights {
             qkv_quant: WeightQuant::Nvfp4G16,
             qkv_gs: [0.25, 0.5, 0.75].map(GlobalScale),
-            shared_gu_quant: WeightQuant::Nvfp4G16,
-            ..LayerDeviceWeights::default()
+            ..QsaLayerDeviceWeights::default()
         };
-        assert_ne!(nv.qkv_quant, dl.qkv_quant);
-        assert!(!qkv_scales_equal(nv.qkv_gs.map(|g| g.0)));
-        assert_eq!(nv.shared_gu_quant, WeightQuant::Nvfp4G16);
+        let nv_shared = SharedExpertWeights {
+            gu_quant: WeightQuant::Nvfp4G16,
+            ..SharedExpertWeights::default()
+        };
+        let mut nv = LayerDeviceWeights::new_qsa(nv_qsa);
+        nv.shared_expert = Some(nv_shared);
+        assert!(nv.gdn().is_none());
+        let nv_q = nv.qsa().expect("QSA variant");
+        assert_ne!(nv_q.qkv_quant, qsa.qkv_quant);
+        assert!(!qkv_scales_equal(nv_q.qkv_gs.map(|g| g.0)));
+        assert_eq!(
+            nv.shared_expert.as_ref().map(|s| s.gu_quant),
+            Some(WeightQuant::Nvfp4G16)
+        );
     }
 }

@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use xedeek_l0::PinnedHostBuffer;
 
-use crate::flash_next::model_types::{align64, LoadedModel, PleBackend, WeightQuant};
+use crate::flash_next::model_types::{
+    align64, LayerDeviceWeights, LoadedModel, PleBackend, QsaLayerDeviceWeights, WeightQuant,
+};
 use crate::flash_next::prep::budget::PrefillPlan;
 use crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
 use crate::kv::paged::kv_page_byte_strides;
@@ -147,8 +149,8 @@ pub(crate) fn compute_state_layout(model: &LoadedModel, n_tok: usize) -> StateLa
     let has_idx = model
         .layers
         .iter()
-        .filter(|dl| !dl.is_gdn)
-        .map(|dl| dl.qsa_k_idx_cache.addr != 0);
+        .filter_map(LayerDeviceWeights::qsa)
+        .map(QsaLayerDeviceWeights::has_k_idx_cache);
     layout.total_bytes = layout.offsets(has_idx).total;
     layout
 }
@@ -424,8 +426,8 @@ pub fn compute_model_fingerprint(
         ple_quants,
         model.layers.iter().map(|dl| {
             (
-                (dl.attn_dhc.active, dl.attn_dhc.quant),
-                (dl.mlp_dhc.active, dl.mlp_dhc.quant),
+                (dl.attn_hc.dhc.active, dl.attn_hc.dhc.quant),
+                (dl.mlp_hc.dhc.active, dl.mlp_hc.dhc.quant),
             )
         }),
     );

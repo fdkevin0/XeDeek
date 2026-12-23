@@ -50,16 +50,16 @@ fn launch_hot_moe_chunk(
     m: usize,
     ng: usize,
 ) -> Result<(), EngineError> {
-    let (dl, ws) = (&model.layers[layer], model.ws);
+    let (hot, ws) = (model.layers[layer].hot_experts, model.ws);
     let q = (model.gu_quant, model.dn_quant);
     let ctx = MoeLaunchCtx::new(&model.catalog, &model.config, q, ws.moe_mid.addr);
     let w = [
-        dl.hot_gu_qw.addr,
-        dl.hot_gu_sc.addr,
-        dl.hot_gu_gs.addr,
-        dl.hot_dn_qw.addr,
-        dl.hot_dn_sc.addr,
-        dl.hot_dn_gs.addr,
+        hot.gu_qw.addr,
+        hot.gu_sc.addr,
+        hot.gu_gs.addr,
+        hot.dn_qw.addr,
+        hot.dn_sc.addr,
+        hot.dn_gs.addr,
     ];
     let io = [ws.norm.addr, ws.moe_pair_out.addr, ws.moe_out.addr];
     let md = model.d_prefill_moe_meta.device_addr();
@@ -243,12 +243,9 @@ fn launch_router_only(model: &mut LoadedModel, layer: usize, m: usize) -> Result
         cfg.num_experts_per_tok as i32,
         cfg.num_experts as i32,
     );
-    let (has_sh, dhc) = (dl.shared_gu_w.addr != 0, dl.mlp_dhc.active);
-    let mlp_post = if dhc {
-        ws.hc_post.addr
-    } else {
-        dl.mlp_hc_post.addr
-    };
+    let shared = dl.shared_expert();
+    let (has_sh, dhc) = (shared.is_some(), dl.mlp_hc.is_dhc_active());
+    let mlp_post = dl.mlp_hc.post_addr(ws.hc_post);
     let (b_ids, b_wts, b_keff) = routed_pack_addrs(model);
     let (cat, list) = (&model.catalog, model.runtime.compute()?);
     let prefill = m > 8 && m <= PREFILL_CHUNK_M;
@@ -257,7 +254,7 @@ fn launch_router_only(model: &mut LoadedModel, layer: usize, m: usize) -> Result
         dl.router_w.addr,
         dl.router_bias.opt_addr(),
         ws.router_logits.addr,
-        dl.shared_gate_w.opt_addr(),
+        shared.and_then(|sh| sh.gate_w.opt_addr()),
         cfg.router_use_sigmoid,
         cfg.norm_topk_prob,
         cfg.route_scale,
@@ -564,7 +561,7 @@ pub(super) fn run_lbl_window(
             }
             for c in 0..win.chunks {
                 let (dl, (co, cm), ws) = (&model.layers[l], win.slice(c), model.ws);
-                let (has_sh, mlp_dhc) = (dl.shared_gu_w.addr != 0, dl.mlp_dhc.active);
+                let (has_sh, mlp_dhc) = (dl.shared_expert().is_some(), dl.mlp_hc.is_dhc_active());
                 let gw = gpu_wrote || lbl_ws.chunk_has_hot[c];
                 {
                     let (a, li) = (&mut model.workspace_arena, model.runtime.compute()?);
@@ -622,7 +619,7 @@ fn lbl_phase_a(
     upload_xhc: bool,
 ) -> Result<(), EngineError> {
     let dl = &model.layers[layer];
-    let (has_sh, mlp_dhc) = (dl.shared_gu_w.addr != 0, dl.mlp_dhc.active);
+    let (has_sh, mlp_dhc) = (dl.shared_expert().is_some(), dl.mlp_hc.is_dhc_active());
     let (h, tk, (co, cm), ws) = (
         model.config.hidden_size as usize,
         model.config.num_experts_per_tok as usize,
@@ -684,7 +681,7 @@ fn lbl_phase_b(
         model.config.num_experts as usize,
         model.layer_hot_caps[layer],
     );
-    let can_hot = lcap > 0 && model.layers[layer].hot_gu_qw.addr != 0;
+    let can_hot = lcap > 0 && model.layers[layer].hot_experts.gu_qw.addr != 0;
     let (mut any_hot, mut hm_used, mut hm_cur) = (false, [false, false], 0usize);
 
     model.moe_scratch.cold_cnt[..num_e].fill(0);

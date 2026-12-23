@@ -361,7 +361,13 @@ pub fn reset_slot_state(model: &mut LoadedModel, slot: usize) -> Result<(), Engi
         model.gdn_rec_all_slot(slot),
         model.ple.real_conv_hist_slot(slot),
     ];
-    slices.extend((0..model.layers.len()).map(|l| model.layer_qsa_k_idx_slot(l, slot)));
+    slices.extend(
+        model
+            .layers
+            .iter()
+            .enumerate()
+            .filter_map(|(l, dl)| dl.qsa().map(|qsa| model.qsa_k_idx_slot(l, qsa, slot))),
+    );
     let list = model.runtime.compute()?;
     for s in slices {
         if s.addr != 0 && s.alloc.size > 0 {

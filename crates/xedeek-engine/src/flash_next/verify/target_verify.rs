@@ -11,7 +11,7 @@ use crate::flash_next::decode::{
     run_layer_post_attn, run_ple_at_layer_slot, run_target_qsa, GdnRecurrentMode,
 };
 use crate::flash_next::loader::experts::apply_prompt_hot_fill;
-use crate::flash_next::model_types::{LayerDeviceWeights, LoadedModel};
+use crate::flash_next::model_types::{LayerDeviceWeights, LoadedModel, TokenMixerDeviceWeights};
 use crate::flash_next::prep::budget::{MAX_FUSED_VERIFY_M, MAX_VERIFY_M};
 use crate::flash_next::runtime_ops::stage_token_embeddings;
 use crate::flash_next::runtime_ple_lm::{begin_ple_prefetch_slot, stage_ple_host_slot};
@@ -322,7 +322,7 @@ fn run_verify_layers(
         // Capture previous layer's HC-4 logical output right after this layer's `hc_input_mix`.
         if capture_aux {
             if let Some(slot) = vws.aux_slot_for_layer_input(l) {
-                let mixed_addr = if dl.attn_dhc.active {
+                let mixed_addr = if dl.attn_hc.is_dhc_active() {
                     model.ws.norm.addr
                 } else {
                     model.ws.x_in.addr
@@ -340,7 +340,6 @@ fn run_verify_layers(
         run_pre_moe_attn_or_gdn(
             model,
             vws,
-            l,
             dl,
             m,
             pos_start,
@@ -364,7 +363,6 @@ fn run_verify_layers(
 fn run_pre_moe_attn_or_gdn(
     model: &mut LoadedModel,
     vws: &mut VerifyWorkspace,
-    layer: usize,
     dl: &LayerDeviceWeights,
     m: usize,
     pos_start: usize,
@@ -373,50 +371,55 @@ fn run_pre_moe_attn_or_gdn(
     fuse_hc: (bool, u64, i32),
 ) -> Result<(), EngineError> {
     let m_i32 = m as i32;
-    if dl.is_gdn {
-        let gdn_mode = if replay_row.is_some() {
-            vws.gdn_verify_mode()
-        } else {
-            GdnVerifyMode::Standard
-        };
-        if gdn_mode != GdnVerifyMode::PingPongM2 {
-            vws.wait_gdn_snapshot_for_layer(model, dl.gdn_idx)?;
+    match &dl.mixer {
+        TokenMixerDeviceWeights::Gdn(gdn) => {
+            let gdn_mode = if replay_row.is_some() {
+                vws.gdn_verify_mode()
+            } else {
+                GdnVerifyMode::Standard
+            };
+            let gl = gdn.gdn_idx;
+            if gdn_mode != GdnVerifyMode::PingPongM2 {
+                vws.wait_gdn_snapshot_for_layer(model, gl)?;
+            }
+            let replay = replay_row.filter(|_| gdn_mode != GdnVerifyMode::PingPongM2);
+            let (qkv_dst, a_dst, b_dst) = vws.gdn_replay_addrs(model, gl, replay)?;
+            let rec_mode = match gdn_mode {
+                GdnVerifyMode::PingPongM2 => {
+                    let (s_cur, s_spec) = model.gdn_rec_pingpong_addrs(gl)?;
+                    GdnRecurrentMode::PingPongM2(s_cur, s_spec)
+                }
+                GdnVerifyMode::PingPongBatched => {
+                    let (s_cur, s_spec) = model.gdn_rec_pingpong_addrs(gl)?;
+                    GdnRecurrentMode::PingPongBatched(s_cur, s_spec)
+                }
+                GdnVerifyMode::Standard if m > 1 && replay_row.is_none() => {
+                    GdnRecurrentMode::Chunked
+                }
+                GdnVerifyMode::Standard => GdnRecurrentMode::Standard,
+            };
+            let rec_state_addr = model.gdn_rec_addr(gdn, 0);
+            run_gdn_layer_contiguous(
+                model,
+                gdn,
+                qkv_dst,
+                a_dst,
+                b_dst,
+                gdn.conv_state.addr,
+                rec_state_addr,
+                m_i32,
+                pos_start as i32,
+                supports_fused_verify_m1_4(m),
+                rec_mode,
+                fuse_hc,
+            )
         }
-        let gl = dl.gdn_idx as usize;
-        let replay = replay_row.filter(|_| gdn_mode != GdnVerifyMode::PingPongM2);
-        let (qkv_dst, a_dst, b_dst) = vws.gdn_replay_addrs(model, gl, replay)?;
-        let rec_mode = match gdn_mode {
-            GdnVerifyMode::PingPongM2 => {
-                let (s_cur, s_spec) = model.gdn_rec_pingpong_addrs(gl)?;
-                GdnRecurrentMode::PingPongM2(s_cur, s_spec)
-            }
-            GdnVerifyMode::PingPongBatched => {
-                let (s_cur, s_spec) = model.gdn_rec_pingpong_addrs(gl)?;
-                GdnRecurrentMode::PingPongBatched(s_cur, s_spec)
-            }
-            GdnVerifyMode::Standard if m > 1 && replay_row.is_none() => GdnRecurrentMode::Chunked,
-            GdnVerifyMode::Standard => GdnRecurrentMode::Standard,
-        };
-        let rec_state_addr = model.layer_gdn_rec_addr(layer, 0);
-        return run_gdn_layer_contiguous(
-            model,
-            dl,
-            qkv_dst,
-            a_dst,
-            b_dst,
-            dl.gdn_conv_state.addr,
-            rec_state_addr,
-            m_i32,
-            pos_start as i32,
-            supports_fused_verify_m1_4(m),
-            rec_mode,
-            fuse_hc,
-        );
+        TokenMixerDeviceWeights::Qsa(qsa) => {
+            let idx_qk_dst =
+                vws.qsa_idx_qk_dst(model, qsa.qsa_idx, qsa.has_indexer(), replay_row)?;
+            run_target_qsa(model, qsa, idx_qk_dst, m, pos_start, vram_prefix_m, fuse_hc)
+        }
     }
-
-    let qi = dl.qsa_idx as usize;
-    let idx_qk_dst = vws.qsa_idx_qk_dst(model, qi, dl.idx_qk_w.addr != 0, replay_row)?;
-    run_target_qsa(model, dl, idx_qk_dst, m, pos_start, vram_prefix_m, fuse_hc)
 }
 
 #[cfg(test)]

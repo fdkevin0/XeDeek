@@ -5,7 +5,7 @@ use xedeek_l0::AttnGateType;
 use crate::flash_next::kernels::{
     qsa_indexer_prep_qk_batched, qsa_indexer_score_topk_batched, QsaIndexerLaunchParams,
 };
-use crate::flash_next::model_types::{DevSlice, LayerDeviceWeights, LoadedModel};
+use crate::flash_next::model_types::{DevSlice, LoadedModel, QsaLayerDeviceWeights};
 use crate::flash_next::prep::budget::MAX_VERIFY_M;
 use crate::flash_next::prep::kv_paged::KV_PAGE_TOKENS;
 use crate::flash_next::prep::qsa_cold_pool::QsaColdBlockPool;
@@ -32,7 +32,7 @@ pub(crate) fn sparse_budget_for(model: &LoadedModel) -> usize {
 
 fn run_qsa_indexer_batched(
     model: &mut LoadedModel,
-    dl: &LayerDeviceWeights,
+    qsa: &QsaLayerDeviceWeights,
     call: QsaCall,
     budget: usize,
 ) -> Result<(), EngineError> {
@@ -45,8 +45,8 @@ fn run_qsa_indexer_batched(
         &model.catalog,
         list,
         call.idx_qk,
-        dl.idx_q_norm.opt_addr(),
-        dl.idx_k_norm.opt_addr(),
+        qsa.idx_q_norm.opt_addr(),
+        qsa.idx_k_norm.opt_addr(),
         Some(ws.qsa_q_idx.addr),
         call.k_idx_cache.opt_addr(),
         Some(ws.qsa_k_idx_causal.addr),
@@ -67,7 +67,7 @@ fn run_qsa_indexer_batched(
         ws.qsa_q_idx.addr,
         call.k_idx_cache.addr,
         Some(ws.qsa_k_idx_causal.addr),
-        dl.idx_wt.opt_addr(),
+        qsa.idx_wt.opt_addr(),
         ws.qsa_scores.addr,
         ws.qsa_indices.addr,
         ws.qsa_count.addr,
@@ -83,7 +83,7 @@ fn run_qsa_indexer_batched(
 
 fn launch_qknorm_prope_kvwrite(
     model: &mut LoadedModel,
-    dl: &LayerDeviceWeights,
+    qsa: &QsaLayerDeviceWeights,
     call: QsaCall,
     dst: KvPlaneAddrs,
 ) -> Result<(), EngineError> {
@@ -98,8 +98,8 @@ fn launch_qknorm_prope_kvwrite(
         list,
         &xedeek_l0::QknormPropeKvwriteArgs {
             qkv: call.qkv,
-            q_norm: dl.q_norm.opt_addr(),
-            k_norm: dl.k_norm.opt_addr(),
+            q_norm: qsa.q_norm.opt_addr(),
+            k_norm: qsa.k_norm.opt_addr(),
             rope_cos: rc,
             rope_sin: rs,
             q_out: call.target.q_rot,
@@ -206,20 +206,19 @@ pub(crate) fn restore_vram_kv_prefix_from_host(
 
 fn projected_rows(
     model: &LoadedModel,
-    dl: &LayerDeviceWeights,
+    qsa: &QsaLayerDeviceWeights,
     idx_qk_src: u64,
     pos_start: usize,
     rows: std::ops::Range<usize>,
 ) -> QsaCall {
-    let has_idx =
-        model.config.qsa_indexer_heads > 0 && dl.idx_qk_w.addr != 0 && dl.qsa_k_idx_cache.addr != 0;
+    let has_idx = model.config.qsa_indexer_heads > 0 && qsa.has_indexer() && qsa.has_k_idx_cache();
     let idx_dim = if has_idx {
         ((model.config.qsa_indexer_heads + 1) * model.config.qsa_indexer_head_dim) as usize
     } else {
         0
     };
     let gate_type = model.config.attn_gate_type;
-    let has_gate = dl.gate_w.addr != 0 && gate_type != AttnGateType::None;
+    let has_gate = qsa.has_gate_proj() && gate_type != AttnGateType::None;
     let row_off = rows.start * (model.config.q_dim() as usize) * 2;
     let q_rot = model.ws.q_rot.offset_bytes(row_off).addr;
     let gate = has_gate.then_some(model.ws.attn_gate.offset_bytes(row_off).addr);
@@ -234,7 +233,7 @@ fn projected_rows(
             .addr,
         target,
         idx_qk: idx_qk_src + (rows.start * idx_dim * 2) as u64,
-        k_idx_cache: dl.qsa_k_idx_cache,
+        k_idx_cache: qsa.k_idx_cache,
         pos_start: pos_start + rows.start,
         m: rows.len(),
     }
@@ -242,13 +241,13 @@ fn projected_rows(
 
 pub(crate) fn run_in_vram_sparse_qsa(
     model: &mut LoadedModel,
-    dl: &LayerDeviceWeights,
+    qsa: &QsaLayerDeviceWeights,
     idx_qk_src: u64,
     pos_start: usize,
     rows: std::ops::Range<usize>,
 ) -> Result<(), EngineError> {
-    let call = projected_rows(model, dl, idx_qk_src, pos_start, rows);
-    run_in_vram_sparse_qsa_impl(model, dl, call)
+    let call = projected_rows(model, qsa, idx_qk_src, pos_start, rows);
+    run_in_vram_sparse_qsa_impl(model, qsa, call)
 }
 
 /// Runs `m = 1` sparse QSA (host-migrated or in-VRAM) for one row of a decode/prefill batch on `slot`.
@@ -259,7 +258,7 @@ pub(crate) fn run_in_vram_sparse_qsa(
 pub(crate) fn run_sparse_qsa_row_slot(
     model: &mut LoadedModel,
     slot: usize,
-    dl: &LayerDeviceWeights,
+    qsa: &QsaLayerDeviceWeights,
     qkv_addr: u64,
     q_rot_addr: u64,
     gate_addr: Option<u64>,
@@ -286,21 +285,21 @@ pub(crate) fn run_sparse_qsa_row_slot(
         m: 1,
     };
     if host_migrated {
-        run_host_sparse_qsa_impl(model, dl, call, false)
+        run_host_sparse_qsa_impl(model, qsa, call, false)
     } else {
-        run_in_vram_sparse_qsa_impl(model, dl, call)
+        run_in_vram_sparse_qsa_impl(model, qsa, call)
     }
 }
 
 fn run_in_vram_sparse_qsa_impl(
     model: &mut LoadedModel,
-    dl: &LayerDeviceWeights,
+    qsa: &QsaLayerDeviceWeights,
     call: QsaCall,
 ) -> Result<(), EngineError> {
-    let (qi, budget, t) = (dl.qsa_idx as usize, sparse_budget_for(model), call.target);
+    let (qi, budget, t) = (qsa.qsa_idx, sparse_budget_for(model), call.target);
     let vram = KvPlaneAddrs::vram(model, qi, call.slot);
-    launch_qknorm_prope_kvwrite(model, dl, call, vram)?;
-    run_qsa_indexer_batched(model, dl, call, budget)?;
+    launch_qknorm_prope_kvwrite(model, qsa, call, vram)?;
+    run_qsa_indexer_batched(model, qsa, call, budget)?;
     let list = model.runtime.compute()?;
     xedeek_l0::AttnKernels::new(&model.catalog).gqa_sparse_decode_256_split(
         list,
@@ -327,7 +326,7 @@ fn run_in_vram_sparse_qsa_impl(
 /// Runs zero-sync USM host-sparse QSA attention for `m - vram_m` rows (`1 <= m - vram_m <= 8`) when `hsk.migrated` is true.
 pub(crate) fn run_host_sparse_qsa_rows(
     model: &mut LoadedModel,
-    dl: &LayerDeviceWeights,
+    qsa: &QsaLayerDeviceWeights,
     idx_qk_src: u64,
     pos_start: usize,
     m: usize,
@@ -342,24 +341,24 @@ pub(crate) fn run_host_sparse_qsa_rows(
             "run_host_sparse_qsa_rows m_sparse={m_sparse} > {MAX_VERIFY_M}"
         )));
     }
-    let call = projected_rows(model, dl, idx_qk_src, pos_start, vram_m..m);
-    run_host_sparse_qsa_impl(model, dl, call, true)
+    let call = projected_rows(model, qsa, idx_qk_src, pos_start, vram_m..m);
+    run_host_sparse_qsa_impl(model, qsa, call, true)
 }
 
 fn run_host_sparse_qsa_impl(
     model: &mut LoadedModel,
-    dl: &LayerDeviceWeights,
+    qsa: &QsaLayerDeviceWeights,
     call: QsaCall,
     use_vram_prefix: bool,
 ) -> Result<(), EngineError> {
-    let (qi, budget, t) = (dl.qsa_idx as usize, sparse_budget_for(model), call.target);
+    let (qi, budget, t) = (qsa.qsa_idx, sparse_budget_for(model), call.target);
     let has_idx =
-        model.config.qsa_indexer_heads > 0 && dl.idx_qk_w.addr != 0 && call.k_idx_cache.addr != 0;
+        model.config.qsa_indexer_heads > 0 && qsa.has_indexer() && call.k_idx_cache.addr != 0;
     let (host, is_nvme) = {
         let h = hsk_ref(model, call.slot)?;
         (KvPlaneAddrs::host(h, qi), h.is_nvme_streaming())
     };
-    launch_qknorm_prope_kvwrite(model, dl, call, host)?;
+    launch_qknorm_prope_kvwrite(model, qsa, call, host)?;
 
     let vram_cap = if use_vram_prefix {
         ensure_vram_prefix_resident(model, qi, call.pos_start, is_nvme)?
@@ -376,7 +375,7 @@ fn run_host_sparse_qsa_impl(
     };
 
     if has_idx {
-        run_qsa_indexer_batched(model, dl, call, budget)?;
+        run_qsa_indexer_batched(model, qsa, call, budget)?;
         return if is_nvme {
             dispatch_nvme_streamed_sparse_decode(model, &ctx, call.m)
         } else {

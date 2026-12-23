@@ -10,7 +10,7 @@ use crate::flash_next::decode::moe::{run_single_moe_step, SingleMoeRoutes};
 use crate::flash_next::decode::run_target_moe;
 use crate::flash_next::kernels::qsa_indexer_prep_qk;
 use crate::flash_next::loader::experts::{execute_expert_swap, ExpertSwapMode};
-use crate::flash_next::model_types::{BatchDecodeScratch, LoadedModel};
+use crate::flash_next::model_types::{BatchDecodeScratch, LayerDeviceWeights, LoadedModel};
 pub use crate::flash_next::moe_packs::GPU_VERIFY_TOPK;
 pub(crate) use crate::flash_next::moe_packs::{
     VerifyRouteEntry, DEV_HOT_META_GROUP_CNT_OFF, DEV_HOT_META_GROUP_PAIRS_OFF,
@@ -239,10 +239,10 @@ impl VerifyWorkspace {
             let replay_a = alloc(num_gdn * MAX_VERIFY_M * gdn_vh * 2)?;
             let replay_b = alloc(num_gdn * MAX_VERIFY_M * gdn_vh * 2)?;
             let mut ptr_bytes = Vec::with_capacity(num_gdn * 24);
-            for dl in model.layers.iter().filter(|dl| dl.is_gdn) {
-                ptr_bytes.extend_from_slice(&dl.gdn_conv_w.addr.to_le_bytes());
-                ptr_bytes.extend_from_slice(&dl.gdn_a_log.addr.to_le_bytes());
-                ptr_bytes.extend_from_slice(&dl.gdn_dt_bias.addr.to_le_bytes());
+            for gdn in model.layers.iter().filter_map(LayerDeviceWeights::gdn) {
+                ptr_bytes.extend_from_slice(&gdn.conv_w.addr.to_le_bytes());
+                ptr_bytes.extend_from_slice(&gdn.a_log.addr.to_le_bytes());
+                ptr_bytes.extend_from_slice(&gdn.dt_bias.addr.to_le_bytes());
             }
             let mut replay_ptrs = alloc(ptr_bytes.len())?;
             let mut h_stage = PinnedHostBuffer::alloc_aligned(&ctx, ptr_bytes.len())?;
@@ -710,13 +710,12 @@ impl VerifyWorkspace {
     pub fn wait_gdn_snapshot_for_layer(
         &mut self,
         model: &mut LoadedModel,
-        gdn_idx: i32,
+        gdn_idx: usize,
     ) -> Result<(), EngineError> {
         let Some(g) = self.gpu.as_ref() else {
             return Ok(());
         };
-        let idx = gdn_idx.max(0) as usize;
-        let stages = [true, idx >= 1, idx >= self.gdn_snap_mid_layer];
+        let stages = [true, gdn_idx >= 1, gdn_idx >= self.gdn_snap_mid_layer];
         for (s, need) in stages.into_iter().enumerate() {
             if need && self.gdn_snap_stage_pending[s] {
                 self.gdn_snap_stage_pending[s] = false;
@@ -877,17 +876,18 @@ impl VerifyWorkspace {
                 (self.qsa_first_blk, self.qsa_num_blks) = (fb, nb);
                 let hd = model.config.qsa_indexer_head_dim as usize;
                 let (ss, cb) = (MAX_VERIFY_M * hd * 4, nb * hd * 4);
-                for dl in model
+                for qsa in model
                     .layers
                     .iter()
-                    .filter(|dl| !dl.is_gdn && dl.qsa_k_idx_cache.addr != 0)
+                    .filter_map(LayerDeviceWeights::qsa)
+                    .filter(|q| q.has_k_idx_cache())
                 {
-                    let src = dl.qsa_k_idx_cache.offset_bytes(fb * hd * 4);
+                    let src = qsa.k_idx_cache.offset_bytes(fb * hd * 4);
                     src.copy_d2d_to_buf(
                         &model.state_arena,
                         list,
                         ks,
-                        (dl.qsa_idx as usize) * ss,
+                        qsa.qsa_idx * ss,
                         cb,
                         None,
                         &[],
@@ -954,10 +954,7 @@ impl VerifyWorkspace {
         skip_gdn: bool,
     ) -> Result<(), EngineError> {
         if !skip_gdn && model.num_gdn_layers > 0 {
-            self.wait_gdn_snapshot_for_layer(
-                model,
-                (model.num_gdn_layers as i32).saturating_sub(1),
-            )?;
+            self.wait_gdn_snapshot_for_layer(model, model.num_gdn_layers.saturating_sub(1))?;
             if let Some(rec_snap) = model.gdn_rec_alt.as_ref().map(DeviceBuffer::device_addr) {
                 let rec_dst = model.gdn_rec_all.addr;
                 self.replay_gdn_layers(model, rec_snap, rec_dst, n_valid)?;
@@ -972,13 +969,14 @@ impl VerifyWorkspace {
                 let (ss, cb) = (MAX_VERIFY_M * hd * 4, self.qsa_num_blks * hd * 4);
                 let qkd = ((model.config.qsa_indexer_heads + 1) * model.config.qsa_indexer_head_dim)
                     as usize;
-                for dl in model
+                for qsa in model
                     .layers
                     .iter()
-                    .filter(|dl| !dl.is_gdn && dl.qsa_k_idx_cache.addr != 0)
+                    .filter_map(LayerDeviceWeights::qsa)
+                    .filter(|q| q.has_k_idx_cache())
                 {
-                    let qi = dl.qsa_idx as usize;
-                    let dst = dl.qsa_k_idx_cache.offset_bytes(self.qsa_first_blk * hd * 4);
+                    let qi = qsa.qsa_idx;
+                    let dst = qsa.k_idx_cache.offset_bytes(self.qsa_first_blk * hd * 4);
                     dst.copy_d2d_from_buf(
                         &mut model.state_arena,
                         list,
@@ -994,10 +992,10 @@ impl VerifyWorkspace {
                                 &model.catalog,
                                 list,
                                 rqk.device_addr() + (qi * MAX_VERIFY_M * qkd * 2) as u64,
-                                dl.idx_q_norm.opt_addr(),
-                                dl.idx_k_norm.opt_addr(),
+                                qsa.idx_q_norm.opt_addr(),
+                                qsa.idx_k_norm.opt_addr(),
                                 None,
-                                dl.qsa_k_idx_cache.opt_addr(),
+                                qsa.k_idx_cache.opt_addr(),
                                 n_valid as i32,
                                 pos_start as i32,
                                 None,
