@@ -800,6 +800,17 @@ impl ArenaPlanner {
         self.arena.materialize(ctx)?;
         Ok(MaterializedArena { arena: self.arena })
     }
+
+    /// Pass 2 (offline tests): materializes reserved slabs synthetically at `base_addr`.
+    #[inline]
+    #[cfg(test)]
+    pub(crate) fn materialize_synthetic(
+        mut self,
+        base_addr: u64,
+    ) -> Result<MaterializedArena, EngineError> {
+        self.arena.materialize_synthetic(base_addr)?;
+        Ok(MaterializedArena { arena: self.arena })
+    }
 }
 
 /// Pass-2 materialized [`DeviceArena`] ready to resolve Pass-1 plans into named [`DevSlice`]s.

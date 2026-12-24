@@ -22,6 +22,8 @@ pub(crate) use executor::{
     MoeDeviceScratch, MoeExecConfig, MoeExecMode, MoeExecutor, MoeGpuCtx, MoePass,
     OwnedLayerExperts, RouteProbe, RoutedStep, SplitMoeScratch, SplitRoutedStep, VerifyRouteBuffer,
 };
+#[cfg(test)]
+pub(crate) use executor::{dispatch_resident_moe_step, ResidentMoeBufs};
 pub(crate) use kernels::{
     dispatch_grouped_moe_pair, dispatch_m1_moe_pair, dispatch_moe_dn_grouped, dispatch_moe_dn_m1,
     dispatch_moe_gu_grouped, dispatch_moe_gu_m1, dispatch_router_512_topk, GroupedMoeDispatch,

@@ -10,6 +10,7 @@ use crate::catalog::ComputeSink;
 use crate::error::{L0Error, L0Result};
 use crate::event::Event;
 use crate::memory::typed_buf::SyntheticDeviceRegion;
+use crate::memory::{ArenaAlloc, DeviceArena};
 use crate::module::{validate_launch_args, GroupCount, GroupSize, Kernel, KernelArg, LaunchArgs};
 
 /// Default base address for synthetic bump allocations made by [`RecordingComputeSink::alloc`].
@@ -577,6 +578,58 @@ impl ComputeSink for RecordingComputeSink {
             has_signal_event: signal.is_some(),
             wait_event_count: wait.len(),
         });
+        Ok(())
+    }
+
+    fn copy_d2d_arena(
+        &mut self,
+        arena: &mut DeviceArena,
+        dst: ArenaAlloc,
+        dst_offset: usize,
+        src: ArenaAlloc,
+        src_offset: usize,
+        len: usize,
+        _signal: Option<&Event>,
+        _wait: &[&Event],
+    ) -> L0Result<()> {
+        let dst_end = dst_offset
+            .checked_add(len)
+            .ok_or_else(|| L0Error::InvalidArgument("mock copy_d2d_arena dst overflow".into()))?;
+        let src_end = src_offset
+            .checked_add(len)
+            .ok_or_else(|| L0Error::InvalidArgument("mock copy_d2d_arena src overflow".into()))?;
+        if dst_end > dst.size || src_end > src.size {
+            return Err(L0Error::InvalidArgument(format!(
+                "mock copy_d2d_arena out of slice bounds: dst=[{dst_offset}..{dst_end})/{}, src=[{src_offset}..{src_end})/{}",
+                dst.size, src.size
+            )));
+        }
+        if dst.slab_idx == src.slab_idx {
+            let d0 = dst.offset.checked_add(dst_offset).ok_or_else(|| {
+                L0Error::InvalidArgument("mock copy_d2d_arena dst slab offset overflow".into())
+            })?;
+            let s0 = src.offset.checked_add(src_offset).ok_or_else(|| {
+                L0Error::InvalidArgument("mock copy_d2d_arena src slab offset overflow".into())
+            })?;
+            if d0 < s0.saturating_add(len) && s0 < d0.saturating_add(len) {
+                return Err(L0Error::InvalidArgument(
+                    "mock copy_d2d_arena overlapping dst and src ranges".into(),
+                ));
+            }
+        }
+        let dst_addr = arena.device_addr(dst)? + dst_offset as u64;
+        let src_addr = arena.device_addr(src)? + src_offset as u64;
+        if len > 0 && (self.strict_bounds || !self.ranges.is_empty()) {
+            let last = (len - 1) as u64;
+            for (label, base) in [("dst", dst_addr), ("src", src_addr)] {
+                if self.find_range(base).is_none() || self.find_range(base + last).is_none() {
+                    return Err(L0Error::InvalidArgument(format!(
+                        "mock copy_d2d_arena {label} [0x{base:x}..0x{:x}) outside registered ranges",
+                        base + len as u64
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 }

@@ -230,3 +230,6 @@ impl PagedCausalRunner {
         }))
     }
 }
+
+#[cfg(test)]
+mod offline_tests;

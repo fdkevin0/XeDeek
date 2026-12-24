@@ -539,10 +539,10 @@ pub(crate) fn dispatch_qkv_nvfp4<S: ComputeSink + ?Sized>(
     clippy::too_many_arguments,
     reason = "mirrors flat QKV prefill dispatch with arena-backed planar scratch"
 )]
-pub(crate) fn dispatch_qkv_nvfp4_arena(
+pub(crate) fn dispatch_qkv_nvfp4_arena<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     arena: &mut DeviceArena,
-    list: &mut ImmediateList,
+    sink: &mut S,
     x: u64,
     qkv_w: u64,
     qkv_s: u64,
@@ -560,7 +560,7 @@ pub(crate) fn dispatch_qkv_nvfp4_arena(
         .filter(|s| s.addr != 0)
     else {
         return dispatch_qkv_nvfp4(
-            catalog, list, x, qkv_w, qkv_s, qkv_gs, d_qkv.addr, m, q_dim, kv_dim, hidden,
+            catalog, sink, x, qkv_w, qkv_s, qkv_gs, d_qkv.addr, m, q_dim, kv_dim, hidden,
         );
     };
     let (m_u, q_u, kv_u) = (m as usize, q_dim as usize, kv_dim as usize);
@@ -592,7 +592,7 @@ pub(crate) fn dispatch_qkv_nvfp4_arena(
     ];
     for (plane, qw_o, sc_o, gs, n, _, _) in planes {
         nv.nvfp4_linear(
-            list,
+            sink,
             x,
             qkv_w + qw_o,
             qkv_s + sc_o,
@@ -610,7 +610,7 @@ pub(crate) fn dispatch_qkv_nvfp4_arena(
         let dst_row = d_qkv.offset_bytes(t * qkv_row_b);
         for (plane, _, _, _, _, row_b, dst_off) in planes {
             let (dst, src) = (dst_row.offset_bytes(dst_off), plane.offset_bytes(t * row_b));
-            list.copy_d2d_arena(
+            sink.copy_d2d_arena(
                 arena,
                 dst.alloc,
                 dst.inner_off,

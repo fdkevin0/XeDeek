@@ -5,13 +5,14 @@ use std::path::Path;
 
 use xedeek_core::ModelConfig;
 use xedeek_l0::{
-    AttnKernels, DeviceArena, ImmediateList, KernelCatalog, L0Runtime, PinnedHostBuffer,
+    AttnKernels, ComputeSink, DeviceArena, ImmediateList, KernelCatalog, L0Runtime,
+    PinnedHostBuffer,
 };
 
 pub(crate) use crate::causal_target::rmsnorm_f16_typed;
 use crate::causal_target::{AuxCaptureBuf, DFlashTargetRef, DevSlice, MAX_VERIFY_M};
 use crate::dflash2::DFlash2Runner;
-use crate::kv::paged::PagedKvDevice;
+use crate::kv::paged::{PagedKvDevice, PagedKvView};
 use crate::linear_dispatch::LinearWeight;
 use crate::lm_head::LmHeadDevice;
 use crate::models::loader::{stage_embed_to_dev, QkvWeight};
@@ -263,20 +264,20 @@ struct Gqa128KvCtx {
     is_q4: bool,
 }
 
-fn dispatch_paged_gqa_128_slot(
+fn dispatch_paged_gqa_128_slot<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
-    list: &mut ImmediateList,
-    kv: &PagedKvDevice,
+    sink: &mut S,
+    kv: PagedKvView<'_>,
     ctx: &Gqa128KvCtx,
     slot_pos_count: (usize, i32, i32),
     addrs: (u64, u64, u64),
 ) -> Result<(), EngineError> {
     let (slot, pos, count) = slot_pos_count;
     let (qkv_a, qrot_a, out_a) = addrs;
-    let pt = kv.page_table_addr_slot(slot);
+    let pt = kv.page_table_addr_slot(slot)?;
     let attn = AttnKernels::new(catalog);
     attn.fused_qknorm_rope_kvwrite(
-        list,
+        sink,
         qkv_a,
         ctx.q_norm,
         ctx.k_norm,
@@ -306,7 +307,7 @@ fn dispatch_paged_gqa_128_slot(
     let attn = AttnKernels::new(catalog);
     if count <= 8 {
         attn.gqa_flash_decoding(
-            list,
+            sink,
             &xedeek_l0::GqaFlashDecodeArgs {
                 q_rot: qrot_a,
                 kv: kv_bufs,
@@ -324,7 +325,7 @@ fn dispatch_paged_gqa_128_slot(
         )?;
     } else {
         attn.gqa_xmx_prefill_128(
-            list,
+            sink,
             &xedeek_l0::GqaXmxPrefill128Args {
                 q_rot: qrot_a,
                 kv: kv_bufs,
@@ -348,12 +349,12 @@ fn dispatch_paged_gqa_128_slot(
     clippy::too_many_arguments,
     reason = "shared GQA-128 attention block across Qwen3 dense and hybrid MoE"
 )]
-pub(crate) fn dispatch_paged_gqa_128_block(
+pub(crate) fn dispatch_paged_gqa_128_block<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     weight_arena: &DeviceArena,
     ws_arena: &mut DeviceArena,
-    list: &mut ImmediateList,
-    kv: &PagedKvDevice,
+    sink: &mut S,
+    kv: PagedKvView<'_>,
     layer: usize,
     cfg: &ModelConfig,
     lw: Gqa128Layer<'_>,
@@ -365,7 +366,7 @@ pub(crate) fn dispatch_paged_gqa_128_block(
     let hidden = cfg.hidden_size as i32;
     rmsnorm_f16_typed(
         catalog,
-        list,
+        sink,
         ws_arena,
         weight_arena,
         ws.d_residual,
@@ -379,7 +380,7 @@ pub(crate) fn dispatch_paged_gqa_128_block(
         catalog,
         weight_arena,
         ws_arena,
-        list,
+        sink,
         ws.d_norm,
         ws.d_qkv,
         ws.d_qkv_planar,
@@ -406,7 +407,7 @@ pub(crate) fn dispatch_paged_gqa_128_block(
     match slots {
         PagedAttnSlots::Single { slot, pos_start } => dispatch_paged_gqa_128_slot(
             catalog,
-            list,
+            sink,
             kv,
             &ctx,
             (slot, pos_start as i32, m_i32),
@@ -417,7 +418,7 @@ pub(crate) fn dispatch_paged_gqa_128_block(
             for i in 0..m {
                 dispatch_paged_gqa_128_slot(
                     catalog,
-                    list,
+                    sink,
                     kv,
                     &ctx,
                     (slots[i], positions[i] as i32, 1),
@@ -433,7 +434,7 @@ pub(crate) fn dispatch_paged_gqa_128_block(
     lw.o_proj
         .linear_f16_residual(
             catalog,
-            list,
+            sink,
             weight_arena,
             ws_arena,
             (ws.d_attn_out, ws.d_residual, Some(ws.d_residual)),

@@ -7,7 +7,7 @@ use xedeek_core::{
 };
 use xedeek_hf::{loader_has_nvfp4, loader_has_prequant, CheckpointSource, SafetensorsLoader};
 use xedeek_l0::{
-    DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, L0Context, MlaKernels,
+    ComputeSink, DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, L0Context, MlaKernels,
     PinnedHostBuffer, TypedQ8LinearArgs, TypedResidual, W4a16Kernels,
 };
 
@@ -310,12 +310,12 @@ impl QkvWeight {
         clippy::too_many_arguments,
         reason = "dispatches W4A16/W4A16G32Asym/Q8/NVFP4 QKV projection with optional bias or planar scratch"
     )]
-    pub(crate) fn dispatch_arena(
+    pub(crate) fn dispatch_arena<S: ComputeSink + ?Sized>(
         &self,
         catalog: &KernelCatalog,
         weight_arena: &DeviceArena,
         ws_arena: &mut DeviceArena,
-        list: &mut ImmediateList,
+        sink: &mut S,
         d_norm: DevSlice,
         d_qkv: DevSlice,
         d_qkv_planar: DevSlice,
@@ -344,7 +344,7 @@ impl QkvWeight {
                 .as_typed_ref::<u16>(weight_arena, qkv_u * (h_u / 128))?;
             let bias = self.bias.as_typed_ref::<u16>(weight_arena, qkv_u)?;
             W4a16Kernels::new(catalog).q8_g128_linear_f16(
-                list,
+                sink,
                 TypedQ8LinearArgs {
                     x,
                     qweight,
@@ -363,7 +363,7 @@ impl QkvWeight {
             dispatch_qkv_nvfp4_arena(
                 catalog,
                 ws_arena,
-                list,
+                sink,
                 d_norm.addr,
                 self.w.addr,
                 self.s.addr,
@@ -388,7 +388,7 @@ impl QkvWeight {
                 qkv_dim,
                 hidden,
             )?
-            .dispatch(catalog, list, x, out, TypedResidual::None, m)?;
+            .dispatch(catalog, sink, x, out, TypedResidual::None, m)?;
         }
         Ok(())
     }
@@ -397,11 +397,11 @@ impl QkvWeight {
 /// Device-resident dense SwiGLU MLP weights (`gate_up` + `down`).
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct DenseMlpWeights {
-    gate_up_quant: WeightQuant,
-    gate_up_w: DevSlice,
-    gate_up_s: DevSlice,
-    gate_up_gs: DevSlice,
-    down: LinearWeight,
+    pub(crate) gate_up_quant: WeightQuant,
+    pub(crate) gate_up_w: DevSlice,
+    pub(crate) gate_up_s: DevSlice,
+    pub(crate) gate_up_gs: DevSlice,
+    pub(crate) down: LinearWeight,
 }
 
 impl DenseMlpWeights {
@@ -464,12 +464,12 @@ impl DenseMlpWeights {
         clippy::too_many_arguments,
         reason = "dispatches dense MLP gate_up+SwiGLU and down projection across all 4 quant formats"
     )]
-    pub(crate) fn dispatch_from_norm(
+    pub(crate) fn dispatch_from_norm<S: ComputeSink + ?Sized>(
         &self,
         catalog: &KernelCatalog,
         weight_arena: &DeviceArena,
         ws_arena: &mut DeviceArena,
-        list: &mut ImmediateList,
+        sink: &mut S,
         d_norm: DevSlice,
         d_mlp_mid: DevSlice,
         d_mlp_up: Option<DevSlice>,
@@ -500,7 +500,7 @@ impl DenseMlpWeights {
                     )?
                     .dispatch(
                         catalog,
-                        list,
+                        sink,
                         x,
                         gate_out,
                         TypedResidual::None,
@@ -522,7 +522,7 @@ impl DenseMlpWeights {
                     )?
                     .dispatch(
                         catalog,
-                        list,
+                        sink,
                         x,
                         up_out,
                         TypedResidual::None,
@@ -530,7 +530,7 @@ impl DenseMlpWeights {
                     )?;
                 }
                 MlaKernels::new(catalog).silu_mul_f16(
-                    list,
+                    sink,
                     d_mlp_mid.addr,
                     up_slice.addr,
                     d_mlp_mid.addr,
@@ -542,7 +542,7 @@ impl DenseMlpWeights {
             } else {
                 dispatch_shared_gu_silu(
                     catalog,
-                    list,
+                    sink,
                     self.gate_up_quant,
                     d_norm.addr,
                     self.gate_up_w.addr,
@@ -558,7 +558,7 @@ impl DenseMlpWeights {
         } else {
             dispatch_shared_gu_silu(
                 catalog,
-                list,
+                sink,
                 self.gate_up_quant,
                 d_norm.addr,
                 self.gate_up_w.addr,
@@ -573,7 +573,7 @@ impl DenseMlpWeights {
         }
         self.down.linear_f16_residual(
             catalog,
-            list,
+            sink,
             weight_arena,
             ws_arena,
             (d_mlp_mid, d_out, Some(d_res_add)),

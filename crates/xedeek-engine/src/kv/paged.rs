@@ -387,6 +387,9 @@ impl KvSlotAllocator {
 pub struct PagedKvLayer([DevSlice; 4]);
 
 impl PagedKvLayer {
+    pub const fn from_slices(slices: [DevSlice; 4]) -> Self {
+        Self(slices)
+    }
     pub const fn k_pages_addr(&self) -> u64 {
         self.0[0].addr
     }
@@ -398,6 +401,48 @@ impl PagedKvLayer {
     }
     pub const fn v_scales_addr(&self) -> u64 {
         self.0[3].addr
+    }
+}
+
+/// Borrowed read-only view of paged KV layers and per-slot page-table device addresses,
+/// shared by live [`PagedKvDevice`] and synthetic offline arena tests.
+#[derive(Clone, Copy)]
+pub struct PagedKvView<'a> {
+    layers: &'a [PagedKvLayer],
+    page_table_addrs: &'a [u64],
+    is_q4: bool,
+}
+
+impl<'a> PagedKvView<'a> {
+    #[must_use]
+    pub const fn from_parts(
+        layers: &'a [PagedKvLayer],
+        page_table_addrs: &'a [u64],
+        is_q4: bool,
+    ) -> Self {
+        Self {
+            layers,
+            page_table_addrs,
+            is_q4,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_q4(&self) -> bool {
+        self.is_q4
+    }
+
+    pub fn layer(&self, idx: usize) -> Result<&'a PagedKvLayer, KvError> {
+        self.layers
+            .get(idx)
+            .ok_or(KvError::InvalidPlan("kv_layer_idx out of bounds"))
+    }
+
+    pub fn page_table_addr_slot(&self, slot: usize) -> Result<u64, KvError> {
+        self.page_table_addrs
+            .get(slot)
+            .copied()
+            .ok_or(KvError::InvalidPlan("KV slot index out of bounds"))
     }
 }
 
@@ -430,6 +475,7 @@ pub struct PagedKvDevice {
     kv_arena: DeviceArena,
     layers: Vec<PagedKvLayer>,
     page_tables: Vec<(DeviceBuffer, PinnedHostBuffer)>,
+    page_table_addrs: Vec<u64>,
     pool: MultiSlotPagePool,
     vram_bytes: u64,
 }
@@ -469,7 +515,7 @@ impl PagedKvDevice {
         kv_arena.materialize(ctx)?;
         let mut layers = Vec::with_capacity(cfg.num_kv_layers);
         for [kp, ks, vp, vs] in allocs {
-            layers.push(PagedKvLayer([
+            layers.push(PagedKvLayer::from_slices([
                 DevSlice::from_alloc(&kv_arena, kp)?,
                 DevSlice::from_alloc(&kv_arena, ks)?,
                 DevSlice::from_alloc(&kv_arena, vp)?,
@@ -478,11 +524,11 @@ impl PagedKvDevice {
         }
         let pt_bytes = per_slot * 4;
         let mut page_tables = Vec::with_capacity(slots);
+        let mut page_table_addrs = Vec::with_capacity(slots);
         for _ in 0..slots {
-            page_tables.push((
-                DeviceBuffer::alloc_aligned(ctx, pt_bytes)?,
-                PinnedHostBuffer::alloc_aligned(ctx, pt_bytes)?,
-            ));
+            let d_pt = DeviceBuffer::alloc_aligned(ctx, pt_bytes)?;
+            page_table_addrs.push(d_pt.device_addr());
+            page_tables.push((d_pt, PinnedHostBuffer::alloc_aligned(ctx, pt_bytes)?));
         }
         let vram_bytes = (kv_arena.total_allocated_bytes() + pt_bytes * slots) as u64;
         let pool = MultiSlotPagePool::new(total_pages, per_slot, slots)?;
@@ -493,9 +539,15 @@ impl PagedKvDevice {
             kv_arena,
             layers,
             page_tables,
+            page_table_addrs,
             pool,
             vram_bytes,
         })
+    }
+
+    #[must_use]
+    pub fn view(&self) -> PagedKvView<'_> {
+        PagedKvView::from_parts(&self.layers, &self.page_table_addrs, self.is_q4())
     }
 
     pub const fn is_q4(&self) -> bool {

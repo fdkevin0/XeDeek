@@ -9,21 +9,21 @@ use xedeek_core::arch::{
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{model_registry::WeightPrecision, AttnGateType, ModelConfig, ModelFamily};
 use xedeek_l0::{
-    DeviceArena, DeviceBuffer, GdnReplayLayerPtrs, ImmediateList, KernelCatalog, L0Context,
-    L0Runtime, PinnedHostBuffer,
+    ComputeSink, DeviceArena, DeviceBuffer, GdnReplayLayerPtrs, ImmediateList, KernelCatalog,
+    L0Context, L0Runtime, PinnedHostBuffer,
 };
 
 use crate::arena_upload::{define_arena_workspace, ArenaLayout};
 use crate::causal_target::{upload_buf, AuxCaptureBuf, DenseNvfp4SeqBuf, DevSlice, MAX_VERIFY_M};
 use crate::flash_next::prep::budget::DEFAULT_VRAM_HEADROOM_BYTES;
-use crate::kv::paged::PagedKvDevice;
+use crate::kv::paged::{PagedKvDevice, PagedKvView};
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::lm_head::LmHeadDevice;
 use crate::models::loader::{upload_rope_tables_buf, DenseMlpWeights, QkvWeight};
 use crate::models::nvme_cache::{
     NvmeStateCache, DEFAULT_NVME_CACHE_DISK_GB, DEFAULT_NVME_CACHE_TTL_HOURS,
 };
-use crate::moe::{HotExpertSlices, MoeDeviceScratch, MoeExecutor};
+use crate::moe::{HotExpertSlices, MoeDeviceScratch, MoeExecutor, RoutedStep};
 use crate::EngineError;
 
 /// Maximum concurrent continuous-batching slots for GQA-128 dense and HybridMoE targets (`8`).
@@ -317,6 +317,126 @@ define_arena_workspace! {
     }
 }
 
+/// Projects MoE device scratch slices out of [`PagedCausalWsSlices`].
+#[must_use]
+pub(crate) const fn paged_moe_scratch(s: &PagedCausalWsSlices) -> MoeDeviceScratch {
+    MoeDeviceScratch {
+        d_moe_mid: s.d_moe_mid,
+        d_moe_pair_out: s.d_moe_pair_out,
+        d_y_cpu: s.d_y_cpu,
+        d_router_ids: s.d_router_ids,
+        d_router_wts: s.d_router_wts,
+        d_router_keff: s.d_router_keff,
+        d_hot_slots: s.d_hot_slots,
+        d_hot_wts: s.d_hot_wts,
+        d_hot_cnt: s.d_hot_cnt,
+    }
+}
+
+/// Computes exact [`PagedCausalWsSpec`] byte sizes from `(cfg, meta, max_m, flags)`.
+#[must_use]
+pub(crate) fn paged_causal_ws_spec(
+    cfg: &ModelConfig,
+    meta: &PagedPlanMeta,
+    m: usize,
+    flags: PagedWsFlags,
+) -> PagedCausalWsSpec {
+    let (h, q, qkv) = (
+        cfg.hidden_size as usize,
+        cfg.q_dim() as usize,
+        cfg.qkv_dim() as usize,
+    );
+    let (gdn, moe) = (meta.num_gdn_layers > 0, meta.num_moe_layers > 0);
+    let (gq, gv, gvh) = if gdn {
+        (
+            cfg.gdn_qkv_dim() as usize,
+            cfg.gdn_v_dim() as usize,
+            cfg.gdn_num_v_heads as usize,
+        )
+    } else {
+        (0, 0, 0)
+    };
+    let di = usize::from(meta.has_dense_mlp) * cfg.intermediate_size as usize;
+    let (mi, tk, ne) = if moe {
+        (
+            cfg.moe_intermediate_size as usize,
+            cfg.num_experts_per_tok as usize,
+            cfg.num_experts as usize,
+        )
+    } else {
+        (0, 0, 0)
+    };
+    PagedCausalWsSpec {
+        d_residual: m * h * 2,
+        d_norm: m * h * 2,
+        d_qkv: m * qkv * 2,
+        d_qkv_planar: usize::from(flags.need_qkv_planar) * m * qkv * 2,
+        d_attn_gate: usize::from(meta.has_gqa256_gate) * m * q * 2,
+        d_q_rot: m * q * 2,
+        d_attn_out: m * q * 2,
+        d_gdn_qkv: m * gq * 2,
+        d_gdn_qkv_conv: m * gq * 2,
+        d_gdn_z: m * gv * 2,
+        d_gdn_a: m * gvh * 2,
+        d_gdn_b: m * gvh * 2,
+        d_gdn_out: m * gv * 2,
+        d_mlp_mid: m * di * 2,
+        d_mlp_up: usize::from(flags.need_mlp_up) * m * di * 2,
+        d_moe_mid: m * tk * mi * 2,
+        d_moe_pair_out: m * tk * h * 2,
+        d_y_cpu: usize::from(moe) * m * h * 2,
+        d_router_logits: m * ne * 4,
+        d_router_ids: m * tk * 4,
+        d_router_wts: m * tk * 4,
+        d_router_keff: usize::from(moe) * m * 4,
+        d_hot_slots: tk * 4,
+        d_hot_wts: tk * 4,
+        d_hot_cnt: usize::from(moe) * 4,
+    }
+}
+
+/// Borrowed execution context shared by production [`PagedCausalState::run_layers`] and offline
+/// [`xedeek_l0::RecordingComputeSink`] layer dispatch tests.
+pub(crate) struct PagedDispatchCtx<'a> {
+    pub(crate) catalog: &'a KernelCatalog,
+    pub(crate) cfg: &'a ModelConfig,
+    pub(crate) weight_arena: &'a mut DeviceArena,
+    pub(crate) ws_arena: &'a mut DeviceArena,
+    pub(crate) ws: &'a PagedCausalWsSlices,
+    pub(crate) nvfp4_seq: Option<&'a DenseNvfp4SeqBuf>,
+    pub(crate) rope_addrs: (u64, u64),
+    pub(crate) kv: PagedKvView<'a>,
+    pub(crate) gdn_conv_addrs: &'a [u64],
+    pub(crate) gdn_rec_addrs: &'a [u64],
+    pub(crate) spec_rollback: Option<&'a mut GdnSpecRollback>,
+    pub(crate) moe_sc: MoeDeviceScratch,
+    pub(crate) moe_top_p: f32,
+    pub(crate) moe_min_k: i32,
+}
+
+/// Static monomorphized backend for [`super::forward::dispatch_paged_layers`].
+pub(crate) trait PagedLayerBackend {
+    type Sink: ComputeSink + ?Sized;
+
+    fn compute_sink(&mut self) -> Result<&mut Self::Sink, EngineError>;
+
+    fn capture_aux(
+        &mut self,
+        _catalog: &KernelCatalog,
+        _layer: usize,
+        _residual_addr: u64,
+        _m: i32,
+    ) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn exec_moe_layer(
+        &mut self,
+        ctx: &mut PagedDispatchCtx<'_>,
+        step: &RoutedStep<'_>,
+    ) -> Result<(), EngineError>;
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PagedWsFlags {
     pub(crate) need_mlp_up: bool,
@@ -342,61 +462,12 @@ impl PagedCausalWorkspace {
         (max_ctx, m): (usize, usize),
         flags: PagedWsFlags,
     ) -> Result<(DeviceArena, Self), EngineError> {
-        let (h, q, qkv) = (
-            cfg.hidden_size as usize,
-            cfg.q_dim() as usize,
-            cfg.qkv_dim() as usize,
-        );
-        let (gdn, moe) = (meta.num_gdn_layers > 0, meta.num_moe_layers > 0);
-        let (gq, gv, gvh) = if gdn {
-            (
-                cfg.gdn_qkv_dim() as usize,
-                cfg.gdn_v_dim() as usize,
-                cfg.gdn_num_v_heads as usize,
-            )
-        } else {
-            (0, 0, 0)
-        };
-        let di = usize::from(meta.has_dense_mlp) * cfg.intermediate_size as usize;
-        let (mi, tk, ne) = if moe {
-            (
-                cfg.moe_intermediate_size as usize,
-                cfg.num_experts_per_tok as usize,
-                cfg.num_experts as usize,
-            )
-        } else {
-            (0, 0, 0)
-        };
+        let h = cfg.hidden_size as usize;
+        let gdn = meta.num_gdn_layers > 0;
         let (ws_arena, s) = PagedCausalWsSlices::allocate(
             ctx,
             DeviceArena::for_device(ctx),
-            PagedCausalWsSpec {
-                d_residual: m * h * 2,
-                d_norm: m * h * 2,
-                d_qkv: m * qkv * 2,
-                d_qkv_planar: usize::from(flags.need_qkv_planar) * m * qkv * 2,
-                d_attn_gate: usize::from(meta.has_gqa256_gate) * m * q * 2,
-                d_q_rot: m * q * 2,
-                d_attn_out: m * q * 2,
-                d_gdn_qkv: m * gq * 2,
-                d_gdn_qkv_conv: m * gq * 2,
-                d_gdn_z: m * gv * 2,
-                d_gdn_a: m * gvh * 2,
-                d_gdn_b: m * gvh * 2,
-                d_gdn_out: m * gv * 2,
-                d_mlp_mid: m * di * 2,
-                d_mlp_up: usize::from(flags.need_mlp_up) * m * di * 2,
-                d_moe_mid: m * tk * mi * 2,
-                d_moe_pair_out: m * tk * h * 2,
-                d_y_cpu: usize::from(moe) * m * h * 2,
-                d_router_logits: m * ne * 4,
-                d_router_ids: m * tk * 4,
-                d_router_wts: m * tk * 4,
-                d_router_keff: usize::from(moe) * m * 4,
-                d_hot_slots: tk * 4,
-                d_hot_wts: tk * 4,
-                d_hot_cnt: usize::from(moe) * 4,
-            },
+            paged_causal_ws_spec(cfg, meta, m, flags),
         )?;
         let rot_dim = if cfg.partial_rotary_dim > 0 {
             cfg.partial_rotary_dim as usize
@@ -419,17 +490,7 @@ impl PagedCausalWorkspace {
             .need_nvfp4_seq
             .then(|| DenseNvfp4SeqBuf::allocate(ctx, list, m.max(MAX_VERIFY_M)))
             .transpose()?;
-        let moe_sc = MoeDeviceScratch {
-            d_moe_mid: s.d_moe_mid,
-            d_moe_pair_out: s.d_moe_pair_out,
-            d_y_cpu: s.d_y_cpu,
-            d_router_ids: s.d_router_ids,
-            d_router_wts: s.d_router_wts,
-            d_router_keff: s.d_router_keff,
-            d_hot_slots: s.d_hot_slots,
-            d_hot_wts: s.d_hot_wts,
-            d_hot_cnt: s.d_hot_cnt,
-        };
+        let moe_sc = paged_moe_scratch(&s);
         Ok((
             ws_arena,
             Self {

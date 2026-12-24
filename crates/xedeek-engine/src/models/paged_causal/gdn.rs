@@ -6,7 +6,7 @@ use xedeek_hf::{
     concat_packed_linears, load_conv1d_tap_major_f32, load_deinterleaved_q_gate, load_linear,
     probe_linear_dtype, probe_qkv_dtype, SafetensorsLoader,
 };
-use xedeek_l0::{AttnKernels, GdnKernels, GdnRestoreReplay36lArgs};
+use xedeek_l0::{AttnKernels, ComputeSink, GdnKernels, GdnRestoreReplay36lArgs, KernelCatalog};
 
 use crate::arena_upload::{opt_slice, WeightPass};
 use crate::causal_target::{qkv_scales_equal, DevSlice, MAX_VERIFY_M};
@@ -16,7 +16,9 @@ use crate::linear_dispatch::{
 use crate::models::loader::QkvWeight;
 use crate::EngineError;
 
-use super::types::{GdnLayerWeights, PagedCausalState, PagedExecMode, PagedTokenMixer};
+use super::types::{
+    GdnLayerWeights, PagedCausalState, PagedDispatchCtx, PagedExecMode, PagedTokenMixer,
+};
 
 /// Two-pass weight reserve/upload for a Gated DeltaNet (`linear_attn`) layer.
 pub(crate) fn load_gdn_mixer_pass(
@@ -214,259 +216,472 @@ pub(crate) fn load_gqa256_mixer_pass(
     })
 }
 
-impl PagedCausalState {
-    fn dispatch_gdn_qkv_z_proj(
-        &mut self,
-        gdn_w: &GdnLayerWeights,
-        m: usize,
-        record: bool,
-    ) -> Result<(u64, u64, u64), EngineError> {
-        let (hidden_u, gdn_vh_u, gdn_qkv_u, gdn_v_u) = (
-            self.cfg.hidden_size as usize,
-            self.cfg.gdn_num_v_heads as usize,
-            self.cfg.gdn_qkv_dim() as usize,
-            self.cfg.gdn_v_dim() as usize,
-        );
-        let list = self.runtime.compute()?;
-        let mut scope = self.ws_arena.disjoint_scope();
-        let x_buf = self
-            .ws
-            .s
-            .d_norm
-            .borrow_ref::<u16>(&mut scope, m * hidden_u)?;
-        let y_z = self
-            .ws
-            .s
-            .d_gdn_z
-            .borrow_mut::<u16>(&mut scope, m * gdn_v_u)?;
-        let (y_qkv, a_dst, b_dst) = if let (true, Some(rb)) = (record, self.spec_rollback.as_mut())
-        {
-            let qkv_off = gdn_w.gdn_layer_idx * MAX_VERIFY_M * gdn_qkv_u * 2;
-            let ab_off = (gdn_w.gdn_layer_idx * MAX_VERIFY_M * gdn_vh_u * 2) as u64;
-            (
-                rb.d_replay_qkv
-                    .typed_subslice_mut::<u16>(qkv_off, m * gdn_qkv_u)?,
-                rb.d_replay_a.device_addr() + ab_off,
-                rb.d_replay_b.device_addr() + ab_off,
-            )
-        } else {
-            (
-                self.ws
-                    .s
-                    .d_gdn_qkv
-                    .borrow_mut::<u16>(&mut scope, m * gdn_qkv_u)?,
-                self.ws.s.d_gdn_a.addr,
-                self.ws.s.d_gdn_b.addr,
-            )
-        };
-        let qkv_dst = y_qkv.device_addr();
-        dispatch_gdn_qkv_z(
-            &self.catalog,
-            list,
-            &self.weight_arena,
-            &gdn_w.qkv,
-            Some(&gdn_w.z),
-            x_buf,
-            y_qkv,
-            Some(y_z),
-            m as i32,
-        )?;
-        Ok((qkv_dst, a_dst, b_dst))
-    }
+fn dispatch_gdn_qkv_z_proj<S: ComputeSink + ?Sized>(
+    ctx: &mut PagedDispatchCtx<'_>,
+    sink: &mut S,
+    gdn_w: &GdnLayerWeights,
+    m: usize,
+    record: bool,
+) -> Result<(u64, u64, u64), EngineError> {
+    let (hidden_u, gdn_vh_u, gdn_qkv_u, gdn_v_u) = (
+        ctx.cfg.hidden_size as usize,
+        ctx.cfg.gdn_num_v_heads as usize,
+        ctx.cfg.gdn_qkv_dim() as usize,
+        ctx.cfg.gdn_v_dim() as usize,
+    );
+    let mut scope = ctx.ws_arena.disjoint_scope();
+    let x_buf = ctx.ws.d_norm.borrow_ref::<u16>(&mut scope, m * hidden_u)?;
+    let y_z = ctx.ws.d_gdn_z.borrow_mut::<u16>(&mut scope, m * gdn_v_u)?;
+    let (y_qkv, a_dst, b_dst) = if let (true, Some(rb)) = (record, ctx.spec_rollback.as_deref_mut())
+    {
+        let qkv_off = gdn_w.gdn_layer_idx * MAX_VERIFY_M * gdn_qkv_u * 2;
+        let ab_off = (gdn_w.gdn_layer_idx * MAX_VERIFY_M * gdn_vh_u * 2) as u64;
+        (
+            rb.d_replay_qkv
+                .typed_subslice_mut::<u16>(qkv_off, m * gdn_qkv_u)?,
+            rb.d_replay_a.device_addr() + ab_off,
+            rb.d_replay_b.device_addr() + ab_off,
+        )
+    } else {
+        (
+            ctx.ws
+                .d_gdn_qkv
+                .borrow_mut::<u16>(&mut scope, m * gdn_qkv_u)?,
+            ctx.ws.d_gdn_a.addr,
+            ctx.ws.d_gdn_b.addr,
+        )
+    };
+    let qkv_dst = y_qkv.device_addr();
+    dispatch_gdn_qkv_z(
+        ctx.catalog,
+        sink,
+        ctx.weight_arena,
+        &gdn_w.qkv,
+        Some(&gdn_w.z),
+        x_buf,
+        y_qkv,
+        Some(y_z),
+        m as i32,
+    )?;
+    Ok((qkv_dst, a_dst, b_dst))
+}
 
-    pub(crate) fn dispatch_gdn_mixer(
-        &mut self,
-        gdn_w: &GdnLayerWeights,
-        m: usize,
-        mode: PagedExecMode<'_>,
-    ) -> Result<(), EngineError> {
-        let (m_i32, hidden) = (m as i32, self.cfg.hidden_size as i32);
-        let (gdn_vh_u, gdn_qkv_u, gdn_v_u) = (
-            self.cfg.gdn_num_v_heads as usize,
-            self.cfg.gdn_qkv_dim() as usize,
-            self.cfg.gdn_v_dim() as usize,
-        );
-        let record = matches!(
-            mode,
-            PagedExecMode::Single {
-                record_replay: true,
-                ..
-            }
-        );
-        let (qkv_dst, a_dst, b_dst) = self.dispatch_gdn_qkv_z_proj(gdn_w, m, record)?;
-        let list = self.runtime.compute()?;
-        GdnKernels::new(&self.catalog).gdn_ab_proj_f16(
-            list,
-            self.ws.s.d_norm.addr,
-            gdn_w.a_w.addr,
-            gdn_w.b_w.addr,
-            a_dst,
-            b_dst,
-            gdn_vh_u as i32,
-            hidden,
-            m_i32,
-        )?;
-        match mode {
-            PagedExecMode::Single {
-                slot, pos_start, ..
-            } => self.run_gdn_step(
-                gdn_w,
-                (slot, pos_start as i32, m_i32),
-                [
-                    qkv_dst,
-                    self.ws.s.d_gdn_qkv_conv.addr,
-                    self.ws.s.d_gdn_z.addr,
-                    a_dst,
-                    b_dst,
-                    self.ws.s.d_gdn_out.addr,
-                ],
-            )?,
-            PagedExecMode::Multi { slots, positions } => {
-                for i in 0..m {
-                    self.run_gdn_step(
-                        gdn_w,
-                        (slots[i], positions[i] as i32, 1),
-                        [
-                            self.ws.s.d_gdn_qkv.offset_bytes(i * gdn_qkv_u * 2).addr,
-                            self.ws
-                                .s
-                                .d_gdn_qkv_conv
-                                .offset_bytes(i * gdn_qkv_u * 2)
-                                .addr,
-                            self.ws.s.d_gdn_z.offset_bytes(i * gdn_v_u * 2).addr,
-                            self.ws.s.d_gdn_a.offset_bytes(i * gdn_vh_u * 2).addr,
-                            self.ws.s.d_gdn_b.offset_bytes(i * gdn_vh_u * 2).addr,
-                            self.ws.s.d_gdn_out.offset_bytes(i * gdn_v_u * 2).addr,
-                        ],
-                    )?;
-                }
+pub(crate) fn dispatch_gdn_mixer<S: ComputeSink + ?Sized>(
+    ctx: &mut PagedDispatchCtx<'_>,
+    sink: &mut S,
+    gdn_w: &GdnLayerWeights,
+    m: usize,
+    mode: PagedExecMode<'_>,
+) -> Result<(), EngineError> {
+    let (m_i32, hidden) = (m as i32, ctx.cfg.hidden_size as i32);
+    let (gdn_vh_u, gdn_qkv_u, gdn_v_u) = (
+        ctx.cfg.gdn_num_v_heads as usize,
+        ctx.cfg.gdn_qkv_dim() as usize,
+        ctx.cfg.gdn_v_dim() as usize,
+    );
+    let record = matches!(
+        mode,
+        PagedExecMode::Single {
+            record_replay: true,
+            ..
+        }
+    );
+    let (qkv_dst, a_dst, b_dst) = dispatch_gdn_qkv_z_proj(ctx, sink, gdn_w, m, record)?;
+    GdnKernels::new(ctx.catalog).gdn_ab_proj_f16(
+        sink,
+        ctx.ws.d_norm.addr,
+        gdn_w.a_w.addr,
+        gdn_w.b_w.addr,
+        a_dst,
+        b_dst,
+        gdn_vh_u as i32,
+        hidden,
+        m_i32,
+    )?;
+    match mode {
+        PagedExecMode::Single {
+            slot, pos_start, ..
+        } => run_gdn_step(
+            ctx,
+            sink,
+            gdn_w,
+            (slot, pos_start as i32, m_i32),
+            [
+                qkv_dst,
+                ctx.ws.d_gdn_qkv_conv.addr,
+                ctx.ws.d_gdn_z.addr,
+                a_dst,
+                b_dst,
+                ctx.ws.d_gdn_out.addr,
+            ],
+        )?,
+        PagedExecMode::Multi { slots, positions } => {
+            for i in 0..m {
+                run_gdn_step(
+                    ctx,
+                    sink,
+                    gdn_w,
+                    (slots[i], positions[i] as i32, 1),
+                    [
+                        ctx.ws.d_gdn_qkv.offset_bytes(i * gdn_qkv_u * 2).addr,
+                        ctx.ws.d_gdn_qkv_conv.offset_bytes(i * gdn_qkv_u * 2).addr,
+                        ctx.ws.d_gdn_z.offset_bytes(i * gdn_v_u * 2).addr,
+                        ctx.ws.d_gdn_a.offset_bytes(i * gdn_vh_u * 2).addr,
+                        ctx.ws.d_gdn_b.offset_bytes(i * gdn_vh_u * 2).addr,
+                        ctx.ws.d_gdn_out.offset_bytes(i * gdn_v_u * 2).addr,
+                    ],
+                )?;
             }
         }
-        let list = self.runtime.compute()?;
-        gdn_w
-            .out
-            .linear_f16_residual(
-                &self.catalog,
-                list,
-                &self.weight_arena,
-                &mut self.ws_arena,
-                (
-                    self.ws.s.d_gdn_out,
-                    self.ws.s.d_residual,
-                    Some(self.ws.s.d_residual),
-                ),
-                m_i32,
-            )
-            .map_err(EngineError::from)
     }
+    gdn_w
+        .out
+        .linear_f16_residual(
+            ctx.catalog,
+            sink,
+            ctx.weight_arena,
+            ctx.ws_arena,
+            (ctx.ws.d_gdn_out, ctx.ws.d_residual, Some(ctx.ws.d_residual)),
+            m_i32,
+        )
+        .map_err(EngineError::from)
+}
 
-    fn run_gdn_step(
-        &mut self,
-        gdn_w: &GdnLayerWeights,
-        (slot, pos, cnt): (usize, i32, i32),
-        [qkv, conv, z, a, b, out]: [u64; 6],
-    ) -> Result<(), EngineError> {
-        let (gdn_kh, gdn_vh_u, gdn_qkv_u, gdn_hd) = (
-            self.cfg.gdn_num_k_heads as i32,
-            self.cfg.gdn_num_v_heads as usize,
-            self.cfg.gdn_qkv_dim() as usize,
-            self.cfg.gdn_head_dim as i32,
-        );
-        let q_scale = 1.0f32 / (gdn_hd as f32).sqrt();
-        let gl = gdn_w.gdn_layer_idx as u64;
-        let conv_st =
-            self.d_gdn_conv_states[slot].device_addr() + gl * (4u64 * (gdn_qkv_u as u64) * 2);
-        let rec_st = self.d_gdn_rec_states[slot].device_addr()
-            + gl * ((gdn_vh_u as u64) * (gdn_hd as u64) * (gdn_hd as u64) * 4);
-        let gate_type = if gdn_w.gate_type == AttnGateType::None {
-            AttnGateType::Swish
-        } else {
-            gdn_w.gate_type
-        };
-        let list = self.runtime.compute()?;
-        let gdn = GdnKernels::new(&self.catalog);
-        gdn.gdn_conv1d_silu(
-            list,
-            &xedeek_l0::GdnConv1dArgs {
-                qkv_in: qkv,
-                conv_w: gdn_w.conv_w.addr,
-                conv_bias: None,
-                conv_state: conv_st,
-                qkv_out: conv,
+fn run_gdn_step<S: ComputeSink + ?Sized>(
+    ctx: &PagedDispatchCtx<'_>,
+    sink: &mut S,
+    gdn_w: &GdnLayerWeights,
+    (slot, pos, cnt): (usize, i32, i32),
+    [qkv, conv, z, a, b, out]: [u64; 6],
+) -> Result<(), EngineError> {
+    let (gdn_kh, gdn_vh_u, gdn_qkv_u, gdn_hd) = (
+        ctx.cfg.gdn_num_k_heads as i32,
+        ctx.cfg.gdn_num_v_heads as usize,
+        ctx.cfg.gdn_qkv_dim() as usize,
+        ctx.cfg.gdn_head_dim as i32,
+    );
+    let q_scale = 1.0f32 / (gdn_hd as f32).sqrt();
+    let gl = gdn_w.gdn_layer_idx as u64;
+    let conv_base = *ctx
+        .gdn_conv_addrs
+        .get(slot)
+        .ok_or_else(|| EngineError::Runtime(format!("GDN conv state slot {slot} out of bounds")))?;
+    let rec_base = *ctx
+        .gdn_rec_addrs
+        .get(slot)
+        .ok_or_else(|| EngineError::Runtime(format!("GDN rec state slot {slot} out of bounds")))?;
+    let conv_st = conv_base + gl * (4u64 * (gdn_qkv_u as u64) * 2);
+    let rec_st = rec_base + gl * ((gdn_vh_u as u64) * (gdn_hd as u64) * (gdn_hd as u64) * 4);
+    let gate_type = if gdn_w.gate_type == AttnGateType::None {
+        AttnGateType::Swish
+    } else {
+        gdn_w.gate_type
+    };
+    let gdn = GdnKernels::new(ctx.catalog);
+    gdn.gdn_conv1d_silu(
+        sink,
+        &xedeek_l0::GdnConv1dArgs {
+            qkv_in: qkv,
+            conv_w: gdn_w.conv_w.addr,
+            conv_bias: None,
+            conv_state: conv_st,
+            qkv_out: conv,
+            m: cnt,
+            channels: gdn_qkv_u as i32,
+            ring_pos_imm: pos,
+            ring_pos_dev: None,
+        },
+        None,
+        &[],
+    )?;
+    if cnt > 1 {
+        gdn.gdn_chunked_prefill(
+            sink,
+            conv,
+            Some(z),
+            a,
+            b,
+            gdn_w.a_log.addr,
+            gdn_w.dt_bias.addr,
+            gdn_w.norm_w.addr,
+            rec_st,
+            out,
+            cnt,
+            gdn_kh,
+            gdn_vh_u as i32,
+            ctx.cfg.rms_norm_eps,
+            q_scale,
+            gate_type,
+        )?;
+    } else {
+        gdn.gdn_recurrent_step(
+            sink,
+            &xedeek_l0::GdnRecurrentArgs {
+                qkv_conv: conv,
+                z: Some(z),
+                a,
+                b,
+                a_log: gdn_w.a_log.addr,
+                dt_bias: gdn_w.dt_bias.addr,
+                norm_w: gdn_w.norm_w.addr,
+                rec_state: rec_st,
+                out,
                 m: cnt,
-                channels: gdn_qkv_u as i32,
-                ring_pos_imm: pos,
-                ring_pos_dev: None,
+                num_k_heads: gdn_kh,
+                num_v_heads: gdn_vh_u as i32,
+                eps: ctx.cfg.rms_norm_eps,
+                q_scale,
+                gate_type,
             },
             None,
             &[],
         )?;
-        if cnt > 1 {
-            gdn.gdn_chunked_prefill(
-                list,
-                conv,
-                Some(z),
-                a,
-                b,
-                gdn_w.a_log.addr,
-                gdn_w.dt_bias.addr,
-                gdn_w.norm_w.addr,
-                rec_st,
-                out,
-                cnt,
-                gdn_kh,
-                gdn_vh_u as i32,
-                self.cfg.rms_norm_eps,
-                q_scale,
-                gate_type,
-            )?;
-        } else {
-            gdn.gdn_recurrent_step(
-                list,
-                &xedeek_l0::GdnRecurrentArgs {
-                    qkv_conv: conv,
-                    z: Some(z),
-                    a,
-                    b,
-                    a_log: gdn_w.a_log.addr,
-                    dt_bias: gdn_w.dt_bias.addr,
-                    norm_w: gdn_w.norm_w.addr,
-                    rec_state: rec_st,
-                    out,
-                    m: cnt,
-                    num_k_heads: gdn_kh,
-                    num_v_heads: gdn_vh_u as i32,
-                    eps: self.cfg.rms_norm_eps,
-                    q_scale,
-                    gate_type,
-                },
-                None,
-                &[],
-            )?;
-        }
-        Ok(())
     }
+    Ok(())
+}
 
+pub(crate) fn dispatch_snapshot_gdn_slot0<S: ComputeSink + ?Sized>(
+    catalog: &KernelCatalog,
+    sink: &mut S,
+    cfg: &ModelConfig,
+    num_gdn_layers: usize,
+    (conv_src, rec_src): (u64, u64),
+    (conv_snap, rec_snap): (u64, u64),
+) -> Result<(), EngineError> {
+    let nl = num_gdn_layers as i32;
+    GdnKernels::new(catalog)
+        .gdn_state_copy(
+            sink,
+            Some(conv_src),
+            Some(rec_src),
+            Some(conv_snap),
+            Some(rec_snap),
+            nl * (cfg.gdn_qkv_dim() as i32),
+            nl * (cfg.gdn_num_v_heads as i32),
+            cfg.gdn_head_dim as i32,
+            None,
+            &[],
+        )
+        .map_err(EngineError::from)
+}
+
+pub(crate) fn dispatch_replay_gdn_slot0<S: ComputeSink + ?Sized>(
+    catalog: &KernelCatalog,
+    sink: &mut S,
+    args: &GdnRestoreReplay36lArgs,
+) -> Result<(), EngineError> {
+    GdnKernels::new(catalog)
+        .gdn_restore_and_replay_36l(sink, args, None, &[])
+        .map_err(EngineError::from)
+}
+
+pub(crate) fn dispatch_gqa256_mixer<S: ComputeSink + ?Sized>(
+    ctx: &mut PagedDispatchCtx<'_>,
+    sink: &mut S,
+    mixer: &PagedTokenMixer,
+    m: usize,
+    mode: PagedExecMode<'_>,
+) -> Result<(), EngineError> {
+    let PagedTokenMixer::Gqa256Gated {
+        kv_layer_idx,
+        qkv,
+        gate,
+        q_norm,
+        k_norm,
+        o_proj,
+        gate_type,
+    } = *mixer
+    else {
+        return Ok(());
+    };
+    let (m_i32, hidden) = (m as i32, ctx.cfg.hidden_size as i32);
+    let (q_dim, kv_dim, qkv_dim) = (
+        ctx.cfg.q_dim() as usize,
+        ctx.cfg.kv_dim() as usize,
+        ctx.cfg.qkv_dim() as usize,
+    );
+    qkv.dispatch_arena(
+        ctx.catalog,
+        ctx.weight_arena,
+        ctx.ws_arena,
+        sink,
+        ctx.ws.d_norm,
+        ctx.ws.d_qkv,
+        ctx.ws.d_qkv_planar,
+        m_i32,
+        q_dim as i32,
+        kv_dim as i32,
+        hidden,
+    )?;
+    let has_gate = if let Some(g) = gate {
+        g.linear_f16(
+            ctx.catalog,
+            sink,
+            ctx.weight_arena,
+            ctx.ws_arena,
+            (ctx.ws.d_norm, ctx.ws.d_attn_gate),
+            m_i32,
+        )?;
+        true
+    } else {
+        false
+    };
+    let eff_gate = if has_gate {
+        gate_type
+    } else {
+        AttnGateType::None
+    };
+    match mode {
+        PagedExecMode::Single {
+            slot, pos_start, ..
+        } => run_gqa256_step(
+            ctx,
+            sink,
+            kv_layer_idx,
+            (q_norm.opt_addr(), k_norm.opt_addr()),
+            eff_gate,
+            (slot, pos_start as i32, m_i32),
+            (
+                ctx.ws.d_qkv.addr,
+                ctx.ws.d_q_rot.addr,
+                has_gate.then_some(ctx.ws.d_attn_gate.addr),
+                ctx.ws.d_attn_out.addr,
+            ),
+        )?,
+        PagedExecMode::Multi { slots, positions } => {
+            for i in 0..m {
+                run_gqa256_step(
+                    ctx,
+                    sink,
+                    kv_layer_idx,
+                    (q_norm.opt_addr(), k_norm.opt_addr()),
+                    eff_gate,
+                    (slots[i], positions[i] as i32, 1),
+                    (
+                        ctx.ws.d_qkv.offset_bytes(i * qkv_dim * 2).addr,
+                        ctx.ws.d_q_rot.offset_bytes(i * q_dim * 2).addr,
+                        has_gate.then(|| ctx.ws.d_attn_gate.offset_bytes(i * q_dim * 2).addr),
+                        ctx.ws.d_attn_out.offset_bytes(i * q_dim * 2).addr,
+                    ),
+                )?;
+            }
+        }
+    }
+    o_proj
+        .linear_f16_residual(
+            ctx.catalog,
+            sink,
+            ctx.weight_arena,
+            ctx.ws_arena,
+            (
+                ctx.ws.d_attn_out,
+                ctx.ws.d_residual,
+                Some(ctx.ws.d_residual),
+            ),
+            m_i32,
+        )
+        .map_err(EngineError::from)
+}
+
+fn run_gqa256_step<S: ComputeSink + ?Sized>(
+    ctx: &PagedDispatchCtx<'_>,
+    sink: &mut S,
+    kv_layer_idx: usize,
+    (q_norm, k_norm): (Option<u64>, Option<u64>),
+    gate_type: AttnGateType,
+    (slot, pos, cnt): (usize, i32, i32),
+    (qkv_addr, q_rot, gate, out): (u64, u64, Option<u64>, u64),
+) -> Result<(), EngineError> {
+    let (n_heads, n_kv, eps) = (
+        ctx.cfg.num_attention_heads as i32,
+        ctx.cfg.num_key_value_heads as i32,
+        ctx.cfg.rms_norm_eps,
+    );
+    let kv_l = ctx.kv.layer(kv_layer_idx)?;
+    let kv = xedeek_l0::PagedKvBufs {
+        k_pages: kv_l.k_pages_addr(),
+        k_scales: kv_l.k_scales_addr(),
+        v_pages: kv_l.v_pages_addr(),
+        v_scales: kv_l.v_scales_addr(),
+        page_table: ctx.kv.page_table_addr_slot(slot)?,
+    };
+    let attn = AttnKernels::new(ctx.catalog);
+    attn.qknorm_prope_kvwrite(
+        sink,
+        &xedeek_l0::QknormPropeKvwriteArgs {
+            qkv: qkv_addr,
+            q_norm,
+            k_norm,
+            rope_cos: ctx.rope_addrs.0,
+            rope_sin: ctx.rope_addrs.1,
+            q_out: q_rot,
+            kv,
+            m: cnt,
+            pos_start_imm: pos,
+            pos_start_dev: None,
+            n_heads,
+            n_kv_heads: n_kv,
+            eps,
+        },
+        None,
+        &[],
+    )?;
+    if cnt > 8 {
+        attn.gqa_prefill_256(
+            sink,
+            q_rot,
+            gate,
+            kv.k_pages,
+            kv.k_scales,
+            kv.v_pages,
+            kv.v_scales,
+            kv.page_table,
+            out,
+            cnt,
+            pos,
+            n_heads,
+            n_kv,
+            gate_type,
+        )?;
+    } else {
+        attn.gqa_decode_256(
+            sink,
+            &xedeek_l0::GqaDecode256Args {
+                q_rot,
+                attn_gate: gate,
+                kv,
+                attn_out: out,
+                m: cnt,
+                pos_start_imm: pos,
+                pos_start_dev: None,
+                n_heads,
+                n_kv_heads: n_kv,
+                gate_type,
+            },
+            None,
+            &[],
+        )?;
+    }
+    Ok(())
+}
+
+impl PagedCausalState {
     pub(crate) fn snapshot_gdn_slot0(&mut self) -> Result<(), EngineError> {
         let Some(rb) = self.spec_rollback.as_ref() else {
             return Ok(());
         };
         let list = self.runtime.compute()?;
-        let nl = self.num_gdn_layers as i32;
-        GdnKernels::new(&self.catalog)
-            .gdn_state_copy(
-                list,
-                Some(self.d_gdn_conv_states[0].device_addr()),
-                Some(self.d_gdn_rec_states[0].device_addr()),
-                Some(rb.d_conv_snap.device_addr()),
-                Some(rb.d_rec_snap.device_addr()),
-                nl * (self.cfg.gdn_qkv_dim() as i32),
-                nl * (self.cfg.gdn_num_v_heads as i32),
-                self.cfg.gdn_head_dim as i32,
-                None,
-                &[],
-            )
-            .map_err(EngineError::from)
+        dispatch_snapshot_gdn_slot0(
+            &self.catalog,
+            list,
+            &self.cfg,
+            self.num_gdn_layers,
+            (
+                self.d_gdn_conv_states[0].device_addr(),
+                self.d_gdn_rec_states[0].device_addr(),
+            ),
+            (rb.d_conv_snap.device_addr(), rb.d_rec_snap.device_addr()),
+        )
     }
 
     pub(crate) fn replay_gdn_slot0(&mut self, n_valid: usize) -> Result<(), EngineError> {
@@ -475,217 +690,26 @@ impl PagedCausalState {
             .as_ref()
             .ok_or_else(|| EngineError::Runtime("missing GdnSpecRollback".into()))?;
         let list = self.runtime.compute()?;
-        GdnKernels::new(&self.catalog)
-            .gdn_restore_and_replay_36l(
-                list,
-                &GdnRestoreReplay36lArgs {
-                    conv_snap: rb.d_conv_snap.device_addr(),
-                    rec_snap: rb.d_rec_snap.device_addr(),
-                    conv_base: self.d_gdn_conv_states[0].device_addr(),
-                    rec_base: self.d_gdn_rec_states[0].device_addr(),
-                    replay_qkv: rb.d_replay_qkv.device_addr(),
-                    replay_a: rb.d_replay_a.device_addr(),
-                    replay_b: rb.d_replay_b.device_addr(),
-                    d_layer_weights: rb.d_layer_ptrs.device_addr(),
-                    num_layers: self.num_gdn_layers as i32,
-                    n_valid: n_valid as i32,
-                    replay_max_m: MAX_VERIFY_M as i32,
-                    pos_start: self.last_verify_pos_start as i32,
-                    num_k_heads: self.cfg.gdn_num_k_heads as i32,
-                    num_v_heads: self.cfg.gdn_num_v_heads as i32,
-                    eps: self.cfg.rms_norm_eps,
-                },
-                None,
-                &[],
-            )
-            .map_err(EngineError::from)
-    }
-
-    pub(crate) fn dispatch_gqa256_mixer(
-        &mut self,
-        mixer: &PagedTokenMixer,
-        m: usize,
-        mode: PagedExecMode<'_>,
-    ) -> Result<(), EngineError> {
-        let PagedTokenMixer::Gqa256Gated {
-            kv_layer_idx,
-            qkv,
-            gate,
-            q_norm,
-            k_norm,
-            o_proj,
-            gate_type,
-        } = *mixer
-        else {
-            return Ok(());
-        };
-        let (m_i32, hidden) = (m as i32, self.cfg.hidden_size as i32);
-        let (q_dim, kv_dim, qkv_dim) = (
-            self.cfg.q_dim() as usize,
-            self.cfg.kv_dim() as usize,
-            self.cfg.qkv_dim() as usize,
-        );
-        let list = self.runtime.compute()?;
-        qkv.dispatch_arena(
+        dispatch_replay_gdn_slot0(
             &self.catalog,
-            &self.weight_arena,
-            &mut self.ws_arena,
             list,
-            self.ws.s.d_norm,
-            self.ws.s.d_qkv,
-            self.ws.s.d_qkv_planar,
-            m_i32,
-            q_dim as i32,
-            kv_dim as i32,
-            hidden,
-        )?;
-        let has_gate = if let Some(g) = gate {
-            g.linear_f16(
-                &self.catalog,
-                list,
-                &self.weight_arena,
-                &mut self.ws_arena,
-                (self.ws.s.d_norm, self.ws.s.d_attn_gate),
-                m_i32,
-            )?;
-            true
-        } else {
-            false
-        };
-        let eff_gate = if has_gate {
-            gate_type
-        } else {
-            AttnGateType::None
-        };
-        match mode {
-            PagedExecMode::Single {
-                slot, pos_start, ..
-            } => self.run_gqa256_step(
-                kv_layer_idx,
-                (q_norm.opt_addr(), k_norm.opt_addr()),
-                eff_gate,
-                (slot, pos_start as i32, m_i32),
-                (
-                    self.ws.s.d_qkv.addr,
-                    self.ws.s.d_q_rot.addr,
-                    has_gate.then_some(self.ws.s.d_attn_gate.addr),
-                    self.ws.s.d_attn_out.addr,
-                ),
-            )?,
-            PagedExecMode::Multi { slots, positions } => {
-                for i in 0..m {
-                    self.run_gqa256_step(
-                        kv_layer_idx,
-                        (q_norm.opt_addr(), k_norm.opt_addr()),
-                        eff_gate,
-                        (slots[i], positions[i] as i32, 1),
-                        (
-                            self.ws.s.d_qkv.offset_bytes(i * qkv_dim * 2).addr,
-                            self.ws.s.d_q_rot.offset_bytes(i * q_dim * 2).addr,
-                            has_gate
-                                .then(|| self.ws.s.d_attn_gate.offset_bytes(i * q_dim * 2).addr),
-                            self.ws.s.d_attn_out.offset_bytes(i * q_dim * 2).addr,
-                        ),
-                    )?;
-                }
-            }
-        }
-        let list = self.runtime.compute()?;
-        o_proj
-            .linear_f16_residual(
-                &self.catalog,
-                list,
-                &self.weight_arena,
-                &mut self.ws_arena,
-                (
-                    self.ws.s.d_attn_out,
-                    self.ws.s.d_residual,
-                    Some(self.ws.s.d_residual),
-                ),
-                m_i32,
-            )
-            .map_err(EngineError::from)
-    }
-
-    fn run_gqa256_step(
-        &mut self,
-        kv_layer_idx: usize,
-        (q_norm, k_norm): (Option<u64>, Option<u64>),
-        gate_type: AttnGateType,
-        (slot, pos, cnt): (usize, i32, i32),
-        (qkv_addr, q_rot, gate, out): (u64, u64, Option<u64>, u64),
-    ) -> Result<(), EngineError> {
-        let (n_heads, n_kv, eps) = (
-            self.cfg.num_attention_heads as i32,
-            self.cfg.num_key_value_heads as i32,
-            self.cfg.rms_norm_eps,
-        );
-        let kv_l = self.kv.layer(kv_layer_idx)?;
-        let kv = xedeek_l0::PagedKvBufs {
-            k_pages: kv_l.k_pages_addr(),
-            k_scales: kv_l.k_scales_addr(),
-            v_pages: kv_l.v_pages_addr(),
-            v_scales: kv_l.v_scales_addr(),
-            page_table: self.kv.page_table_addr_slot(slot),
-        };
-        let list = self.runtime.compute()?;
-        let attn = AttnKernels::new(&self.catalog);
-        attn.qknorm_prope_kvwrite(
-            list,
-            &xedeek_l0::QknormPropeKvwriteArgs {
-                qkv: qkv_addr,
-                q_norm,
-                k_norm,
-                rope_cos: self.ws.d_rope_cos.device_addr(),
-                rope_sin: self.ws.d_rope_sin.device_addr(),
-                q_out: q_rot,
-                kv,
-                m: cnt,
-                pos_start_imm: pos,
-                pos_start_dev: None,
-                n_heads,
-                n_kv_heads: n_kv,
-                eps,
+            &GdnRestoreReplay36lArgs {
+                conv_snap: rb.d_conv_snap.device_addr(),
+                rec_snap: rb.d_rec_snap.device_addr(),
+                conv_base: self.d_gdn_conv_states[0].device_addr(),
+                rec_base: self.d_gdn_rec_states[0].device_addr(),
+                replay_qkv: rb.d_replay_qkv.device_addr(),
+                replay_a: rb.d_replay_a.device_addr(),
+                replay_b: rb.d_replay_b.device_addr(),
+                d_layer_weights: rb.d_layer_ptrs.device_addr(),
+                num_layers: self.num_gdn_layers as i32,
+                n_valid: n_valid as i32,
+                replay_max_m: MAX_VERIFY_M as i32,
+                pos_start: self.last_verify_pos_start as i32,
+                num_k_heads: self.cfg.gdn_num_k_heads as i32,
+                num_v_heads: self.cfg.gdn_num_v_heads as i32,
+                eps: self.cfg.rms_norm_eps,
             },
-            None,
-            &[],
-        )?;
-        if cnt > 8 {
-            attn.gqa_prefill_256(
-                list,
-                q_rot,
-                gate,
-                kv.k_pages,
-                kv.k_scales,
-                kv.v_pages,
-                kv.v_scales,
-                kv.page_table,
-                out,
-                cnt,
-                pos,
-                n_heads,
-                n_kv,
-                gate_type,
-            )?;
-        } else {
-            attn.gqa_decode_256(
-                list,
-                &xedeek_l0::GqaDecode256Args {
-                    q_rot,
-                    attn_gate: gate,
-                    kv,
-                    attn_out: out,
-                    m: cnt,
-                    pos_start_imm: pos,
-                    pos_start_dev: None,
-                    n_heads,
-                    n_kv_heads: n_kv,
-                    gate_type,
-                },
-                None,
-                &[],
-            )?;
-        }
-        Ok(())
+        )
     }
 }

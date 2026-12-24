@@ -12,8 +12,8 @@ use xedeek_cpu_moe::CpuMoeEngine;
 use xedeek_hf::PackedExpertBank;
 use xedeek_l0::event::ROUTE_SPIN_BUDGET_US;
 use xedeek_l0::{
-    DeviceArena, DeviceBuffer, Event, EventPool, ImmediateList, KernelCatalog, L0Context,
-    L0Runtime, MiscKernels, MoeKernels, PinnedHostBuffer,
+    ComputeSink, DeviceArena, DeviceBuffer, Event, EventPool, ImmediateList, KernelCatalog,
+    L0Context, L0Runtime, MiscKernels, MoeKernels, PinnedHostBuffer,
 };
 
 use crate::arena_upload::WeightPass;
@@ -621,6 +621,88 @@ fn dev_addr(opt: Option<&DeviceBuffer>, name: &str) -> Result<u64, EngineError> 
         .ok_or_else(|| EngineError::Runtime(format!("missing {name}")))
 }
 
+/// Device metadata addresses for fully GPU-resident MoE dispatch (`hot_cap == num_experts`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ResidentMoeBufs {
+    pub(crate) d_slot_row: u64,
+    pub(crate) d_batch_meta: Option<u64>,
+    pub(crate) d_prefill_meta: u64,
+}
+
+/// Dispatches a GPU-resident routed MoE step (`m == 1`, `2..=8` batch meta, or `m > 8` device
+/// prefill meta) on any [`ComputeSink`]. Shared by live [`MoeExecutor::exec_routed`] (when
+/// `hot_cap == num_experts`) and offline [`xedeek_l0::RecordingComputeSink`] tests.
+///
+/// Returns `Ok(false)` only when `m > 1` exceeds device prefill metadata bounds and requires
+/// host CSR fallback.
+pub(crate) fn dispatch_resident_moe_step<S: ComputeSink + ?Sized>(
+    catalog: &KernelCatalog,
+    sink: &mut S,
+    cfg: &MoeExecConfig,
+    step: &RoutedStep<'_>,
+    bufs: ResidentMoeBufs,
+) -> Result<bool, EngineError> {
+    if step.m == 1 {
+        let d = M1MoeDispatch {
+            quants: (cfg.gu_quant, cfg.dn_quant),
+            activation: cfg.activation,
+            weights: step.hot.addrs(),
+            x: step.d_norm.addr,
+            mid: step.sc.d_moe_mid.addr,
+            y: step.d_res.addr,
+            active_ids: step.sc.d_router_ids.addr,
+            active_wts: step.sc.d_router_wts.addr,
+            num_active: cfg.top_k as i32,
+            hidden: cfg.hidden as i32,
+            inter: cfg.inter as i32,
+            residual_add: Some(step.d_res.addr),
+            w4_split_k: cfg.dn_split_k,
+            ..Default::default()
+        };
+        dispatch_m1_moe_pair(catalog, sink, &d, None)?;
+        return Ok(true);
+    }
+    let routed = (
+        step.sc.d_router_ids.addr,
+        step.sc.d_router_wts.addr,
+        Some(step.sc.d_router_keff.addr),
+    );
+    let meta = if let (true, Some(dm)) = (step.m <= MAX_VERIFY_M, bufs.d_batch_meta) {
+        build_batch_hot_meta_dev(
+            catalog,
+            sink,
+            routed,
+            bufs.d_slot_row,
+            dm,
+            (step.m, cfg.top_k),
+        )?
+    } else if let Some(meta) = try_build_resident_prefill_meta_dev(
+        catalog,
+        sink,
+        routed,
+        bufs.d_slot_row,
+        bufs.d_prefill_meta,
+        (step.m, cfg.num_experts, cfg.top_k),
+    )? {
+        meta
+    } else {
+        return Ok(false);
+    };
+    let d = GroupedMoeDispatch {
+        quants: (cfg.gu_quant, cfg.dn_quant),
+        activation: cfg.activation,
+        weights: step.hot.addrs(),
+        meta,
+        io: step.grouped_io(),
+        m: step.m as i32,
+        hidden: cfg.hidden as i32,
+        inter: cfg.inter as i32,
+        ..Default::default()
+    };
+    dispatch_grouped_moe_pair(catalog, sink, &d, None)?;
+    Ok(true)
+}
+
 /// Unified hybrid GPU-hot + CPU-cold Sparse MoE residency & execution engine.
 pub(crate) struct MoeExecutor {
     cfg: MoeExecConfig,
@@ -790,9 +872,6 @@ impl MoeExecutor {
         gpu: &mut MoeGpuCtx<'_>,
     ) -> Result<(), EngineError> {
         self.finish_pending_promotion(Some(s.moe_idx))?;
-        if s.pass == MoePass::Verify && self.cfg.hot_cap < self.cfg.num_experts {
-            self.verify_routes.mark_pending();
-        }
         let vb = matches!(
             self.cfg.mode,
             MoeExecMode::Standard {
@@ -800,6 +879,22 @@ impl MoeExecutor {
                 ..
             }
         );
+        if self.cfg.hot_cap == self.cfg.num_experts {
+            let bufs = ResidentMoeBufs {
+                d_slot_row: self.slot_row_addr(s.moe_idx)?,
+                d_batch_meta: vb
+                    .then(|| dev_addr(self.d_dev_hot_batch_meta.as_ref(), "batch_meta"))
+                    .transpose()?,
+                d_prefill_meta: dev_addr(self.d_prefill_moe_meta.as_ref(), "prefill_meta")?,
+            };
+            let list = gpu.runtime.compute()?;
+            if dispatch_resident_moe_step(gpu.catalog, list, &self.cfg, s, bufs)? {
+                return Ok(());
+            }
+        }
+        if s.pass == MoePass::Verify && self.cfg.hot_cap < self.cfg.num_experts {
+            self.verify_routes.mark_pending();
+        }
         if s.m == 1 {
             self.exec_routed_m1(s, gpu)
         } else if s.m <= MAX_VERIFY_M && vb {
@@ -961,11 +1056,6 @@ impl MoeExecutor {
             s.d_res.addr,
             Some(s.d_res.addr),
         );
-        if self.cfg.hot_cap == num_e {
-            let list = gpu.runtime.compute()?;
-            let act = (sc.d_router_ids.addr, sc.d_router_wts.addr, tk as i32);
-            return self.launch_m1_hot(gpu.catalog, list, s.hot, io, act, None);
-        }
         self.enqueue_std_d2h(gpu, s, true)?;
         if self.cfg.hot_cap > 0 {
             let (sr, list) = (self.slot_row_addr(s.moe_idx)?, gpu.runtime.compute()?);
@@ -1023,9 +1113,6 @@ impl MoeExecutor {
         gpu: &mut MoeGpuCtx<'_>,
     ) -> Result<(), EngineError> {
         let (num_e, tk) = (self.cfg.num_experts, self.cfg.top_k);
-        if self.cfg.hot_cap == num_e {
-            return self.launch_batch_hot_experts(s, gpu);
-        }
         self.enqueue_std_d2h(gpu, s, true)?;
         if self.cfg.hot_cap > 0 {
             self.launch_batch_hot_experts(s, gpu)?;
@@ -1067,24 +1154,6 @@ impl MoeExecutor {
         );
         let d_pref_addr = dev_addr(self.d_prefill_moe_meta.as_ref(), "prefill_meta")?;
         let io = s.grouped_io();
-        if !is_hybrid {
-            let (sr, list) = (self.slot_row_addr(s.moe_idx)?, gpu.runtime.compute()?);
-            let routed = (
-                s.sc.d_router_ids.addr,
-                s.sc.d_router_wts.addr,
-                Some(s.sc.d_router_keff.addr),
-            );
-            if let Some(meta) = try_build_resident_prefill_meta_dev(
-                gpu.catalog,
-                list,
-                routed,
-                sr,
-                d_pref_addr,
-                (s.m, num_e, tk),
-            )? {
-                return self.launch_grouped_hot(gpu.catalog, list, s.hot, (meta, io, s.m), None);
-            }
-        }
         self.enqueue_std_d2h(gpu, s, is_hybrid)?;
         self.ev_route.wait()?;
         let (ids, wts) = route_slices(&self.h_router_ids, &self.h_router_wts, s.m * tk);

@@ -1,9 +1,10 @@
 //! Unified batched forward execution (`prefill`, `decode_one`, `verify_batch_topk64`,
 //! `forward_batch_decode`, `commit_verify`, NVMe state checkpointing) for [`PagedCausalState`].
 
+use xedeek_l0::{ComputeSink, ImmediateList, KernelCatalog, L0Runtime};
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
-use crate::causal_target::{DFlashTargetRef, PrefixRestore, MAX_VERIFY_M};
+use crate::causal_target::{AuxCaptureBuf, DFlashTargetRef, DevSlice, PrefixRestore, MAX_VERIFY_M};
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::models::causal::{
     commit_paged_verify, dispatch_paged_gqa_128_block, make_dflash_target_ref, rmsnorm_f16_typed,
@@ -19,9 +20,10 @@ use crate::moe::{
 };
 use crate::EngineError;
 
+use super::gdn::{dispatch_gdn_mixer, dispatch_gqa256_mixer};
 use super::types::{
-    GdnSpecRollback, PagedCausalMoeStats, PagedCausalState, PagedChannelMixer, PagedExecMode,
-    PagedLayerWeights, PagedTokenMixer,
+    GdnSpecRollback, PagedCausalMoeStats, PagedCausalState, PagedChannelMixer, PagedDispatchCtx,
+    PagedExecMode, PagedLayerBackend, PagedLayerWeights, PagedTokenMixer, MAX_GDN_BATCH_SIZE,
 };
 
 impl PagedForwardTarget for PagedCausalState {
@@ -506,196 +508,266 @@ impl PagedCausalState {
         mode: PagedExecMode<'_>,
         pass: MoePass,
     ) -> Result<(), EngineError> {
-        let (m_i32, hidden, eps) = (m as i32, self.cfg.hidden_size as i32, self.cfg.rms_norm_eps);
-        let (capture_aux, attn_slots) = match mode {
-            PagedExecMode::Single {
-                slot,
-                pos_start,
-                capture_aux,
-                ..
-            } => (capture_aux, PagedAttnSlots::Single { slot, pos_start }),
-            PagedExecMode::Multi { slots, positions } => {
-                (false, PagedAttnSlots::Multi { slots, positions })
-            }
-        };
-        let gqa_ws = Gqa128Scratch {
-            d_residual: self.ws.s.d_residual,
-            d_norm: self.ws.s.d_norm,
-            d_qkv: self.ws.s.d_qkv,
-            d_qkv_planar: self.ws.s.d_qkv_planar,
-            d_q_rot: self.ws.s.d_q_rot,
-            d_attn_out: self.ws.s.d_attn_out,
-            cos_addr: self.ws.d_rope_cos.device_addr(),
-            sin_addr: self.ws.d_rope_sin.device_addr(),
-        };
-        for l in 0..self.layers.len() {
-            let lw = self.layers[l];
-            if capture_aux {
-                let list = self.runtime.compute()?;
-                self.aux
-                    .capture_layer(&self.catalog, list, l, self.ws.s.d_residual.addr, m_i32)?;
-            }
-            self.dispatch_token_mixer(&lw, &gqa_ws, m, mode, attn_slots)?;
-            self.dispatch_channel_mixer(&lw, m, (m_i32, hidden, eps), pass)?;
+        let n_gdn_slots = self.d_gdn_conv_states.len().min(MAX_GDN_BATCH_SIZE);
+        let mut gdn_conv_addrs = [0u64; MAX_GDN_BATCH_SIZE];
+        let mut gdn_rec_addrs = [0u64; MAX_GDN_BATCH_SIZE];
+        for i in 0..n_gdn_slots {
+            gdn_conv_addrs[i] = self.d_gdn_conv_states[i].device_addr();
+            gdn_rec_addrs[i] = self.d_gdn_rec_states[i].device_addr();
         }
-        if capture_aux {
-            let list = self.runtime.compute()?;
-            self.aux.capture_layer(
-                &self.catalog,
-                list,
-                self.layers.len(),
-                self.ws.s.d_residual.addr,
-                m_i32,
-            )?;
-        }
-        Ok(())
+        let mut ctx = PagedDispatchCtx {
+            catalog: &self.catalog,
+            cfg: &self.cfg,
+            weight_arena: &mut self.weight_arena,
+            ws_arena: &mut self.ws_arena,
+            ws: &self.ws.s,
+            nvfp4_seq: self.ws.nvfp4_seq.as_ref(),
+            rope_addrs: (
+                self.ws.d_rope_cos.device_addr(),
+                self.ws.d_rope_sin.device_addr(),
+            ),
+            kv: self.kv.view(),
+            gdn_conv_addrs: &gdn_conv_addrs[..n_gdn_slots],
+            gdn_rec_addrs: &gdn_rec_addrs[..n_gdn_slots],
+            spec_rollback: self.spec_rollback.as_mut(),
+            moe_sc: self.ws.moe,
+            moe_top_p: self.moe_top_p,
+            moe_min_k: self.moe_min_k,
+        };
+        let mut backend = LivePagedBackend {
+            runtime: &mut self.runtime,
+            aux: &mut self.aux,
+            moe_exec: self.moe_exec.as_mut(),
+            total_layer_tokens: &mut self.total_layer_tokens,
+        };
+        dispatch_paged_layers(&self.layers, &mut ctx, &mut backend, m, mode, pass)
+    }
+}
+
+struct LivePagedBackend<'a> {
+    runtime: &'a mut L0Runtime,
+    aux: &'a mut AuxCaptureBuf,
+    moe_exec: Option<&'a mut MoeExecutor>,
+    total_layer_tokens: &'a mut u64,
+}
+
+impl PagedLayerBackend for LivePagedBackend<'_> {
+    type Sink = ImmediateList;
+
+    fn compute_sink(&mut self) -> Result<&mut ImmediateList, EngineError> {
+        self.runtime.compute().map_err(EngineError::from)
     }
 
-    fn rmsnorm_residual(
+    fn capture_aux(
         &mut self,
-        norm_w: crate::causal_target::DevSlice,
+        catalog: &KernelCatalog,
+        layer: usize,
+        residual_addr: u64,
         m: i32,
     ) -> Result<(), EngineError> {
         let list = self.runtime.compute()?;
-        rmsnorm_f16_typed(
-            &self.catalog,
-            list,
-            &mut self.ws_arena,
-            &self.weight_arena,
-            self.ws.s.d_residual,
-            norm_w,
-            self.ws.s.d_norm,
-            m,
-            self.cfg.hidden_size as i32,
-            self.cfg.rms_norm_eps,
-        )
+        self.aux
+            .capture_layer(catalog, list, layer, residual_addr, m)
     }
 
-    fn dispatch_token_mixer(
+    fn exec_moe_layer(
         &mut self,
-        lw: &PagedLayerWeights,
-        gqa_ws: &Gqa128Scratch,
-        m: usize,
-        mode: PagedExecMode<'_>,
-        attn_slots: PagedAttnSlots<'_>,
+        ctx: &mut PagedDispatchCtx<'_>,
+        step: &RoutedStep<'_>,
     ) -> Result<(), EngineError> {
-        match &lw.token {
-            PagedTokenMixer::Gqa128 {
-                kv_layer_idx,
+        *self.total_layer_tokens += step.m as u64;
+        let moe_exec = self
+            .moe_exec
+            .as_deref_mut()
+            .ok_or_else(|| EngineError::Runtime("missing MoeExecutor".into()))?;
+        let mut gpu = MoeGpuCtx {
+            weight_arena: ctx.weight_arena,
+            ws_arena: ctx.ws_arena,
+            runtime: self.runtime,
+            catalog: ctx.catalog,
+        };
+        moe_exec.exec_routed(step, &mut gpu)
+    }
+}
+
+/// Unified [`ComputeSink`]-generic layer loop shared by live [`PagedCausalState::run_layers`]
+/// and offline [`xedeek_l0::RecordingComputeSink`] tests.
+pub(crate) fn dispatch_paged_layers<B: PagedLayerBackend>(
+    layers: &[PagedLayerWeights],
+    ctx: &mut PagedDispatchCtx<'_>,
+    backend: &mut B,
+    m: usize,
+    mode: PagedExecMode<'_>,
+    pass: MoePass,
+) -> Result<(), EngineError> {
+    let (m_i32, hidden) = (m as i32, ctx.cfg.hidden_size as i32);
+    let (capture_aux, attn_slots) = match mode {
+        PagedExecMode::Single {
+            slot,
+            pos_start,
+            capture_aux,
+            ..
+        } => (capture_aux, PagedAttnSlots::Single { slot, pos_start }),
+        PagedExecMode::Multi { slots, positions } => {
+            (false, PagedAttnSlots::Multi { slots, positions })
+        }
+    };
+    let gqa_ws = Gqa128Scratch {
+        d_residual: ctx.ws.d_residual,
+        d_norm: ctx.ws.d_norm,
+        d_qkv: ctx.ws.d_qkv,
+        d_qkv_planar: ctx.ws.d_qkv_planar,
+        d_q_rot: ctx.ws.d_q_rot,
+        d_attn_out: ctx.ws.d_attn_out,
+        cos_addr: ctx.rope_addrs.0,
+        sin_addr: ctx.rope_addrs.1,
+    };
+    for (l, lw) in layers.iter().enumerate() {
+        if capture_aux {
+            backend.capture_aux(ctx.catalog, l, ctx.ws.d_residual.addr, m_i32)?;
+        }
+        {
+            let sink = backend.compute_sink()?;
+            dispatch_token_mixer(ctx, sink, lw, &gqa_ws, m, mode, attn_slots)?;
+        }
+        dispatch_channel_mixer(ctx, backend, lw, m, (m_i32, hidden), pass)?;
+    }
+    if capture_aux {
+        backend.capture_aux(ctx.catalog, layers.len(), ctx.ws.d_residual.addr, m_i32)?;
+    }
+    Ok(())
+}
+
+fn rmsnorm_residual<S: ComputeSink + ?Sized>(
+    ctx: &mut PagedDispatchCtx<'_>,
+    sink: &mut S,
+    norm_w: DevSlice,
+    m: i32,
+) -> Result<(), EngineError> {
+    rmsnorm_f16_typed(
+        ctx.catalog,
+        sink,
+        ctx.ws_arena,
+        ctx.weight_arena,
+        ctx.ws.d_residual,
+        norm_w,
+        ctx.ws.d_norm,
+        m,
+        ctx.cfg.hidden_size as i32,
+        ctx.cfg.rms_norm_eps,
+    )
+}
+
+fn dispatch_token_mixer<S: ComputeSink + ?Sized>(
+    ctx: &mut PagedDispatchCtx<'_>,
+    sink: &mut S,
+    lw: &PagedLayerWeights,
+    gqa_ws: &Gqa128Scratch,
+    m: usize,
+    mode: PagedExecMode<'_>,
+    attn_slots: PagedAttnSlots<'_>,
+) -> Result<(), EngineError> {
+    match &lw.token {
+        PagedTokenMixer::Gqa128 {
+            kv_layer_idx,
+            qkv,
+            q_norm,
+            k_norm,
+            o_proj,
+        } => dispatch_paged_gqa_128_block(
+            ctx.catalog,
+            ctx.weight_arena,
+            ctx.ws_arena,
+            sink,
+            ctx.kv,
+            *kv_layer_idx,
+            ctx.cfg,
+            Gqa128Layer {
+                attn_norm: lw.attn_norm,
                 qkv,
-                q_norm,
-                k_norm,
+                q_norm: q_norm.opt_addr(),
+                k_norm: k_norm.opt_addr(),
                 o_proj,
-            } => {
-                let list = self.runtime.compute()?;
-                dispatch_paged_gqa_128_block(
-                    &self.catalog,
-                    &self.weight_arena,
-                    &mut self.ws_arena,
-                    list,
-                    &self.kv,
-                    *kv_layer_idx,
-                    &self.cfg,
-                    Gqa128Layer {
-                        attn_norm: lw.attn_norm,
-                        qkv,
-                        q_norm: q_norm.opt_addr(),
-                        k_norm: k_norm.opt_addr(),
-                        o_proj,
-                    },
-                    gqa_ws,
-                    m,
-                    attn_slots,
-                )
-            }
-            PagedTokenMixer::Gqa256Gated { .. } => {
-                self.rmsnorm_residual(lw.attn_norm, m as i32)?;
-                self.dispatch_gqa256_mixer(&lw.token, m, mode)
-            }
-            PagedTokenMixer::Gdn(gdn) => {
-                self.rmsnorm_residual(lw.attn_norm, m as i32)?;
-                self.dispatch_gdn_mixer(gdn, m, mode)
-            }
+            },
+            gqa_ws,
+            m,
+            attn_slots,
+        ),
+        PagedTokenMixer::Gqa256Gated { .. } => {
+            rmsnorm_residual(ctx, sink, lw.attn_norm, m as i32)?;
+            dispatch_gqa256_mixer(ctx, sink, &lw.token, m, mode)
+        }
+        PagedTokenMixer::Gdn(gdn) => {
+            rmsnorm_residual(ctx, sink, lw.attn_norm, m as i32)?;
+            dispatch_gdn_mixer(ctx, sink, gdn, m, mode)
         }
     }
+}
 
-    fn dispatch_channel_mixer(
-        &mut self,
-        lw: &PagedLayerWeights,
-        m: usize,
-        (m_i32, hidden, eps): (i32, i32, f32),
-        pass: MoePass,
-    ) -> Result<(), EngineError> {
-        match lw.channel {
-            PagedChannelMixer::Dense { mlp, inter } => {
-                let _ = eps;
-                self.rmsnorm_residual(lw.mlp_norm, m_i32)?;
-                let list = self.runtime.compute()?;
-                mlp.dispatch_from_norm(
-                    &self.catalog,
-                    &self.weight_arena,
-                    &mut self.ws_arena,
-                    list,
-                    self.ws.s.d_norm,
-                    self.ws.s.d_mlp_mid,
-                    (self.ws.s.d_mlp_up.addr != 0).then_some(self.ws.s.d_mlp_up),
-                    self.ws.s.d_residual,
-                    self.ws.s.d_residual,
-                    self.ws.nvfp4_seq.as_ref(),
-                    m_i32,
-                    hidden,
-                    inter,
-                )
-            }
-            PagedChannelMixer::HybridMoe {
-                moe_layer_idx,
-                router_w,
-                router_bias,
-                hot_experts,
-            } => {
-                self.rmsnorm_residual(lw.mlp_norm, m_i32)?;
-                {
-                    let list = self.runtime.compute()?;
-                    let sc = self.ws.moe;
-                    let router = Router512Dispatch {
-                        x: self.ws.s.d_norm.addr,
-                        router_w: router_w.addr,
-                        router_bias: router_bias.opt_addr(),
-                        router_logits: self.ws.s.d_router_logits.addr,
-                        out_ids: sc.d_router_ids.addr,
-                        out_wts: sc.d_router_wts.addr,
-                        out_keff: Some(sc.d_router_keff.addr),
-                        m,
-                        top_p: self.moe_top_p,
-                        min_k: self.moe_min_k,
-                        ..Router512Dispatch::from_config(&self.cfg)
-                    };
-                    dispatch_router_512_topk(&self.catalog, list, &router)?;
-                }
-                self.total_layer_tokens += m as u64;
-                let moe_exec = self
-                    .moe_exec
-                    .as_mut()
-                    .ok_or_else(|| EngineError::Runtime("missing MoeExecutor".into()))?;
-                let mut gpu = MoeGpuCtx {
-                    weight_arena: &mut self.weight_arena,
-                    ws_arena: &mut self.ws_arena,
-                    runtime: &mut self.runtime,
-                    catalog: &self.catalog,
+fn dispatch_channel_mixer<B: PagedLayerBackend>(
+    ctx: &mut PagedDispatchCtx<'_>,
+    backend: &mut B,
+    lw: &PagedLayerWeights,
+    m: usize,
+    (m_i32, hidden): (i32, i32),
+    pass: MoePass,
+) -> Result<(), EngineError> {
+    match lw.channel {
+        PagedChannelMixer::Dense { mlp, inter } => {
+            let sink = backend.compute_sink()?;
+            rmsnorm_residual(ctx, sink, lw.mlp_norm, m_i32)?;
+            mlp.dispatch_from_norm(
+                ctx.catalog,
+                ctx.weight_arena,
+                ctx.ws_arena,
+                sink,
+                ctx.ws.d_norm,
+                ctx.ws.d_mlp_mid,
+                (ctx.ws.d_mlp_up.addr != 0).then_some(ctx.ws.d_mlp_up),
+                ctx.ws.d_residual,
+                ctx.ws.d_residual,
+                ctx.nvfp4_seq,
+                m_i32,
+                hidden,
+                inter,
+            )
+        }
+        PagedChannelMixer::HybridMoe {
+            moe_layer_idx,
+            router_w,
+            router_bias,
+            hot_experts,
+        } => {
+            {
+                let sink = backend.compute_sink()?;
+                rmsnorm_residual(ctx, sink, lw.mlp_norm, m_i32)?;
+                let sc = ctx.moe_sc;
+                let router = Router512Dispatch {
+                    x: ctx.ws.d_norm.addr,
+                    router_w: router_w.addr,
+                    router_bias: router_bias.opt_addr(),
+                    router_logits: ctx.ws.d_router_logits.addr,
+                    out_ids: sc.d_router_ids.addr,
+                    out_wts: sc.d_router_wts.addr,
+                    out_keff: Some(sc.d_router_keff.addr),
+                    m,
+                    top_p: ctx.moe_top_p,
+                    min_k: ctx.moe_min_k,
+                    ..Router512Dispatch::from_config(ctx.cfg)
                 };
-                moe_exec.exec_routed(
-                    &RoutedStep {
-                        moe_idx: moe_layer_idx,
-                        m,
-                        hot: &hot_experts,
-                        sc: &self.ws.moe,
-                        d_norm: self.ws.s.d_norm,
-                        d_res: self.ws.s.d_residual,
-                        pass,
-                    },
-                    &mut gpu,
-                )
+                dispatch_router_512_topk(ctx.catalog, sink, &router)?;
             }
+            let sc = ctx.moe_sc;
+            let step = RoutedStep {
+                moe_idx: moe_layer_idx,
+                m,
+                hot: &hot_experts,
+                sc: &sc,
+                d_norm: ctx.ws.d_norm,
+                d_res: ctx.ws.d_residual,
+                pass,
+            };
+            backend.exec_moe_layer(ctx, &step)
         }
     }
 }

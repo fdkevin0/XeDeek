@@ -17,6 +17,7 @@ use crate::event::Event;
 use crate::hot_kernels::{
     build_hot_kernel_table, synthesize_hot_mock_units, HotKernel, HOT_KERNEL_COUNT,
 };
+use crate::memory::{ArenaAlloc, DeviceArena};
 use crate::module::{GroupCount, GroupSize, Kernel, LaunchArgs, Module};
 use crate::unit::KernelUnit;
 use crate::zebin::ZebinBundle;
@@ -129,6 +130,27 @@ pub trait ComputeSink {
     ) -> L0Result<()> {
         self.launch_2d(kernel, local, groups, args, None, &[])
     }
+
+    /// Enqueue an asynchronous device-to-device copy between two [`ArenaAlloc`] slices.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors ImmediateList::copy_d2d_arena operands"
+    )]
+    fn copy_d2d_arena(
+        &mut self,
+        _arena: &mut DeviceArena,
+        _dst: ArenaAlloc,
+        _dst_offset: usize,
+        _src: ArenaAlloc,
+        _src_offset: usize,
+        _len: usize,
+        _signal: Option<&Event>,
+        _wait: &[&Event],
+    ) -> L0Result<()> {
+        Err(L0Error::InvalidArgument(
+            "copy_d2d_arena is not supported by this ComputeSink".into(),
+        ))
+    }
 }
 
 impl ComputeSink for ImmediateList {
@@ -143,6 +165,23 @@ impl ComputeSink for ImmediateList {
         wait: &[&Event],
     ) -> L0Result<()> {
         self.launch(kernel, group_size, group_count, args, signal, wait)
+    }
+
+    #[inline]
+    fn copy_d2d_arena(
+        &mut self,
+        arena: &mut DeviceArena,
+        dst: ArenaAlloc,
+        dst_offset: usize,
+        src: ArenaAlloc,
+        src_offset: usize,
+        len: usize,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        ImmediateList::copy_d2d_arena(
+            self, arena, dst, dst_offset, src, src_offset, len, signal, wait,
+        )
     }
 }
 
