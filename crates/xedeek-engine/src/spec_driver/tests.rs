@@ -231,36 +231,7 @@ impl SpecDrafter for MockDrafter {
 }
 
 #[test]
-fn greedy_verify_and_round_stats_match_expected_semantics() {
-    assert_eq!(count_greedy_accepted(&[10, 20, 30], &[10, 20, 99]), 2);
-    assert_eq!(count_greedy_accepted(&[10, 20], &[10, 20]), 2);
-    assert_eq!(count_greedy_accepted(&[10, 20], &[5, 20]), 0);
-
-    let mut lookup = PromptLookupIndex::new();
-    let mut idx = SpecIndexes::prompt_lookup_only(&mut lookup, true);
-    let mut generated = Vec::new();
-    idx.begin(&[1, 2, 3, 4], &mut generated, 5);
-    assert_eq!(generated, vec![5]);
-
-    let mut cur_pos = 4;
-    let v = emit_greedy_verified(
-        &mut idx,
-        &[10, 20, 99, 100],
-        2,
-        &mut generated,
-        &mut cur_pos,
-        10,
-        64,
-        99.into(),
-        5,
-    );
-    assert_eq!(v.accepted, 2);
-    assert!(!v.all_accepted);
-    assert!(v.hit_eos);
-    assert_eq!(v.cur_tok, 99);
-    assert_eq!(generated, vec![5, 10, 20, 99]);
-    assert_eq!(cur_pos, 7);
-
+fn round_stats_match_expected_semantics() {
     let mut stats = SpeculativeStats::default();
     record_draft_round_stats(&mut stats, true, 4, 3);
     record_draft_round_stats(&mut stats, false, 5, 2);
@@ -322,22 +293,6 @@ fn secondary_stop_cuts_a_verified_burst_before_the_bonus_and_kv_commit() {
         (v.cur_tok, v.accepted, v.all_accepted, v.hit_eos),
         (20, 2, false, true)
     );
-
-    let mut dspark = vec![5];
-    let mut pos = 4;
-    let v = emit_greedy_verified(
-        &mut idx,
-        &[10, 20, 30, 40],
-        3,
-        &mut dspark,
-        &mut pos,
-        8,
-        64,
-        stops,
-        5,
-    );
-    assert_eq!(dspark, [5, 10, 20]);
-    assert_eq!((pos, v.accepted, v.hit_eos), (6, 2, true));
 }
 
 #[test]

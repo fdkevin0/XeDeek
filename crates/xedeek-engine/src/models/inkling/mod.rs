@@ -12,9 +12,13 @@ use xedeek_core::ModelConfig;
 use xedeek_runtime::api::{GenerateRequest, StopTokens};
 use xedeek_runtime::telemetry::ModelRuntimeInfo;
 
+use xedeek_runtime::sampler::TokenSampler;
+
 use crate::causal_target::{CausalTarget, CustomSpecOutput, SpeculativeStats, MAX_VERIFY_M};
+use crate::lm_head::LM_VERIFY_TOPK;
 use crate::spec_driver::{
-    count_greedy_accepted, emit_greedy_verified, ms_since, record_draft_round_stats, SpecIndexes,
+    ms_since, record_draft_round_stats, run_spec_loop, CommitAccounting, DraftRoundCtx,
+    DraftedBurst, SpecIndexes, SpecLoopState, SpecRoundSummary, SpecSession, VerifyCommit,
 };
 use crate::EngineError;
 
@@ -96,6 +100,12 @@ impl InklingRunner {
         res.map(|gen| (gen, stats))
     }
 
+    fn set_dspark_capture_taps(&mut self, enable: bool) {
+        if let Some(ds) = self.dspark.as_mut() {
+            ds.capture_taps = enable;
+        }
+    }
+
     fn run_dspark_loop(
         &mut self,
         prompt_ids: &[i32],
@@ -107,7 +117,7 @@ impl InklingRunner {
         on_batch: &mut dyn FnMut(&[i32]) -> bool,
     ) -> Result<Vec<i32>, EngineError> {
         let t_pre0 = Instant::now();
-        let (mut next_tok, _) = self.prefill_tokens(prompt_ids, 0, true, false)?;
+        let (next_tok, _) = self.prefill_tokens(prompt_ids, 0, true, false)?;
         stats.prefill_ms = ms_since(t_pre0);
 
         let mut lookup = PromptLookupIndex::new();
@@ -119,79 +129,109 @@ impl InklingRunner {
             return Ok(generated);
         }
 
-        let mut cur_pos = prompt_ids.len();
         let t_dec0 = Instant::now();
-        let (mut batch, mut verify_out) = ([0i32; MAX_VERIFY_M], [0i32; MAX_VERIFY_M]);
-
-        while generated.len() < max_new_tokens && cur_pos < self.max_ctx {
-            if stops.contains(next_tok) {
-                break;
-            }
-            let remaining = max_new_tokens - generated.len();
-            let max_k = (MAX_VERIFY_M - 1)
-                .min(remaining.saturating_sub(1))
-                .min(self.max_ctx.saturating_sub(cur_pos + 1));
-            if max_k < 1 {
-                if let Some(ds) = self.dspark.as_mut() {
-                    ds.capture_taps = false;
-                }
-                let (tok, _) = self.decode_one_token(next_tok, cur_pos, false)?;
-                generated.push(tok);
-                stats.total_emitted += 1;
-                if !on_batch(&[tok]) {
-                    stats.cancelled = true;
-                }
-                break;
-            }
-
-            let td0 = Instant::now();
-            let mut k = idx.lookup_draft_greedy(clamped_k.min(max_k), max_k, next_tok, &mut batch);
-            let from_lookup = k > 0;
-            if k == 0 {
-                k = clamped_k.min(max_k);
-                batch[0] = next_tok;
-                self.draft_dspark_block(next_tok, cur_pos, k, &mut batch[1..])?;
-            }
-            stats.draft_ms += ms_since(td0);
-
-            let m = k + 1;
-            let tv0 = Instant::now();
-            self.verify_batch(&batch[..m], cur_pos, &mut verify_out[..m])?;
-            let accepted = count_greedy_accepted(&batch[1..m], &verify_out[..k]);
-            let verified_pos = cur_pos;
-            let emit_start = generated.len();
-            let v = emit_greedy_verified(
-                &mut idx,
-                &verify_out[..m],
-                accepted,
-                &mut generated,
-                &mut cur_pos,
-                max_new_tokens,
-                self.max_ctx,
+        if !stops.contains(next_tok) {
+            let mut recent = Vec::new();
+            let mut state = SpecLoopState {
+                cur_tok: next_tok,
+                cur_pos: prompt_ids.len(),
+                max_gen: max_new_tokens,
                 stops,
-                next_tok,
-            );
-            let emitted = generated.len() - emit_start;
-            if emitted < m {
-                self.restore_swa_kv(cur_pos, m - emitted)?;
-            }
-            self.commit_dspark_ctx(emitted, INKLING_BATCH_M, verified_pos)?;
-            stats.verify_ms += ms_since(tv0);
-            next_tok = v.cur_tok;
-            stats.verify_rounds += 1;
-            stats.total_emitted += emitted;
-            record_draft_round_stats(stats, from_lookup, k, v.accepted);
-
-            if !on_batch(&generated[emit_start..]) {
-                stats.cancelled = true;
-                break;
-            }
-            if v.hit_eos {
-                break;
-            }
+                sampler: None,
+                recent: &mut recent,
+                generated: &mut generated,
+                stats,
+            };
+            let mut session = (self, DsparkSpecState { clamped_k });
+            let _ = run_spec_loop(&mut session, &mut idx, &mut state, None, on_batch, || false)?;
         }
         stats.decode_ms = ms_since(t_dec0);
         Ok(generated)
+    }
+}
+
+struct DsparkSpecState {
+    clamped_k: usize,
+}
+
+impl SpecSession for (&mut InklingRunner, DsparkSpecState) {
+    fn max_ctx(&self) -> usize {
+        self.0.max_ctx()
+    }
+
+    fn draft_round(
+        &mut self,
+        ctx: &mut DraftRoundCtx<'_, '_, '_>,
+    ) -> Result<Option<DraftedBurst>, EngineError> {
+        let max_k = (MAX_VERIFY_M - 1)
+            .min(ctx.rem_gen.saturating_sub(1))
+            .min(self.0.max_ctx().saturating_sub(ctx.cur_pos + 1));
+        if max_k < 1 {
+            return Ok(None);
+        }
+        let planned_k = self.1.clamped_k.min(max_k);
+        let mut k = ctx
+            .idx
+            .lookup_draft_greedy(planned_k, max_k, ctx.cur_tok, ctx.batch);
+        let used_lookup = k > 0;
+        if k == 0 {
+            k = planned_k;
+            ctx.batch[0] = ctx.cur_tok;
+            self.0
+                .draft_dspark_block(ctx.cur_tok, ctx.cur_pos, k, &mut ctx.batch[1..])?;
+        }
+        Ok(Some(DraftedBurst {
+            k,
+            planned_k,
+            used_lookup,
+        }))
+    }
+
+    fn verify_batch(
+        &mut self,
+        batch: &[i32],
+        pos: usize,
+        _greedy: bool,
+        _vvals: &mut [f32],
+        vids: &mut [i32],
+    ) -> Result<(), EngineError> {
+        let mut out = [0i32; MAX_VERIFY_M];
+        self.0.verify_batch(batch, pos, &mut out[..batch.len()])?;
+        for (row, &tok) in out[..batch.len()].iter().enumerate() {
+            vids[row * LM_VERIFY_TOPK] = tok;
+        }
+        Ok(())
+    }
+
+    fn commit_or_rollback(
+        &mut self,
+        commit: &VerifyCommit<'_>,
+    ) -> Result<CommitAccounting, EngineError> {
+        let emitted = commit.emitted_tokens.len();
+        let m = commit.k + 1;
+        if emitted < m {
+            self.0
+                .restore_swa_kv(commit.pos_before + emitted, m - emitted)?;
+        }
+        self.0
+            .commit_dspark_ctx(emitted, INKLING_BATCH_M, commit.pos_before)?;
+        Ok(CommitAccounting::VerifyAll)
+    }
+
+    fn decode_target_only_step(
+        &mut self,
+        cur_tok: i32,
+        pos: usize,
+        _sampler: Option<&mut TokenSampler>,
+        _recent: &[i32],
+    ) -> Result<i32, EngineError> {
+        self.0.set_dspark_capture_taps(false);
+        let (tok, _) = self.0.decode_one_token(cur_tok, pos, false)?;
+        Ok(tok)
+    }
+
+    fn on_spec_round_complete(&mut self, summary: &SpecRoundSummary, stats: &mut SpeculativeStats) {
+        record_draft_round_stats(stats, summary.used_lookup, summary.k, summary.accepted);
     }
 }
 

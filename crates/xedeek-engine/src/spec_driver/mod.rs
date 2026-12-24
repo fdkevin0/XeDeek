@@ -317,16 +317,6 @@ pub(crate) struct Verified {
     pub cur_tok: i32,
 }
 
-/// Counts the leading greedy-accepted draft tokens (`verify_argmax[i] == draft_tokens[i]`).
-#[inline]
-pub(crate) fn count_greedy_accepted(draft_tokens: &[i32], verify_argmax: &[i32]) -> usize {
-    draft_tokens
-        .iter()
-        .zip(verify_argmax.iter())
-        .take_while(|(d, v)| d == v)
-        .count()
-}
-
 /// Records draft and prompt-lookup round counters on `stats`.
 #[inline]
 pub(crate) fn record_draft_round_stats(
@@ -341,43 +331,6 @@ pub(crate) fn record_draft_round_stats(
     }
     stats.total_draft_proposed += k;
     stats.total_draft_accepted += accepted;
-}
-
-/// Emits greedy-verified argmax tokens `verify_argmax[..=accepted]` into `generated` and `idx`,
-/// advancing `cur_pos` and stopping at any terminal token, `max_new_tokens`, or `max_ctx`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors greedy verify_round state transitions"
-)]
-pub(crate) fn emit_greedy_verified(
-    idx: &mut SpecIndexes<'_>,
-    verify_argmax: &[i32],
-    accepted: usize,
-    generated: &mut Vec<i32>,
-    cur_pos: &mut usize,
-    max_new_tokens: usize,
-    max_ctx: usize,
-    stops: StopTokens<'_>,
-    mut cur_tok: i32,
-) -> Verified {
-    let start = generated.len();
-    let mut hit_eos = false;
-    for &tok in &verify_argmax[..=accepted] {
-        generated.push(tok);
-        idx.push(tok);
-        cur_tok = tok;
-        *cur_pos += 1;
-        hit_eos = stops.contains(tok);
-        if hit_eos || generated.len() >= max_new_tokens || *cur_pos >= max_ctx {
-            break;
-        }
-    }
-    Verified {
-        accepted: accepted.min(generated.len() - start),
-        all_accepted: generated.len() - start == verify_argmax.len(),
-        hit_eos,
-        cur_tok,
-    }
 }
 
 /// Greedy or Leviathan verification of `batch[1..=k]` against Target top-k rows
