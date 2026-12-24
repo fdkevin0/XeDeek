@@ -816,6 +816,29 @@ pub fn moe_router_512_topk_with_hot_pack<S: ComputeSink + ?Sized>(
         shared_gu,
         m,
     )?;
+    let params = xedeek_l0::MoeRouter512Stage2Params {
+        x,
+        logits_scratch,
+        out_ids,
+        out_wts,
+        out_k_eff: out_k_eff.unwrap_or(0),
+        shared_gate_w: shared_gate_w.unwrap_or(0),
+        mlp_hc_post: mlp_hc_post.unwrap_or(0),
+        out_shared_hc_post: out_shared_hc_post.unwrap_or(0),
+        slot_table_layer: slot_table_layer.unwrap_or(0),
+        out_hot_slots: out_hot_slots.unwrap_or(0),
+        out_hot_wts: out_hot_wts.unwrap_or(0),
+        num_experts,
+        hidden,
+        num_c32,
+        top_k,
+        moe_min_k,
+        use_sigmoid: u32::from(use_sigmoid),
+        norm_topk_prob: u32::from(norm_topk_prob),
+        broadcast_mlp_post: u32::from(m > 1 && broadcast_mlp_post),
+        route_scale,
+        moe_top_p,
+    };
     if m == 1 {
         let key = if num_experts <= 256 {
             HotKernel::MoeRouterStage2Fast256M1
@@ -825,20 +848,13 @@ pub fn moe_router_512_topk_with_hot_pack<S: ComputeSink + ?Sized>(
         return dispatch_kernel!(
             catalog, sink, hot: key,
             1d(16, 1 + i32::from(do_shared)),
-            [opt: shared_gate_w, opt: out_shared_hc_post, opt: mlp_hc_post, i32: num_c32, ptr: x,
-             i32: num_experts, ptr: logits_scratch, bool: use_sigmoid, i32: top_k, f32: moe_top_p,
-             i32: moe_min_k, bool: norm_topk_prob, f32: route_scale, ptr: out_ids, ptr: out_wts,
-             opt: out_k_eff, opt: slot_table_layer, opt: out_hot_slots, opt: out_hot_wts]
+            [pod: &params.to_le_bytes()]
         );
     }
     dispatch_kernel!(
         catalog, sink, hot: HotKernel::MoeRouter512TopkStage2 { m_idx: (m - 1) as usize },
         1d(16, m + i32::from(do_shared)),
-        [opt: shared_gate_w, bool: broadcast_mlp_post, opt: mlp_hc_post, opt: out_shared_hc_post,
-         i32: num_c32, i32: hidden, ptr: x, ptr: logits_scratch, i32: num_experts, ptr: out_ids,
-         i32: top_k, ptr: out_wts, bool: use_sigmoid, f32: moe_top_p, i32: moe_min_k,
-         bool: norm_topk_prob, f32: route_scale, opt: out_k_eff, opt: slot_table_layer,
-         opt: out_hot_slots, opt: out_hot_wts]
+        [pod: &params.to_le_bytes()]
     )
 }
 
@@ -906,14 +922,32 @@ pub fn moe_router_512_topk_mb_with_batch_meta<S: ComputeSink + ?Sized>(
         }
     };
     let do_shared = out_shared_hc_post.is_some() && mlp_hc_post.is_some();
+    let params = xedeek_l0::MoeRouter512Stage2MetaParams {
+        x,
+        logits_scratch,
+        out_ids,
+        out_wts,
+        out_k_eff: out_k_eff.unwrap_or(0),
+        shared_gate_w: shared_gate_w.unwrap_or(0),
+        mlp_hc_post: mlp_hc_post.unwrap_or(0),
+        out_shared_hc_post: out_shared_hc_post.unwrap_or(0),
+        slot_table_layer,
+        out_batch_meta,
+        num_experts,
+        hidden,
+        top_k,
+        moe_min_k,
+        use_sigmoid: u32::from(use_sigmoid),
+        norm_topk_prob: u32::from(norm_topk_prob),
+        broadcast_mlp_post: u32::from(broadcast_mlp_post),
+        route_scale,
+        moe_top_p,
+        pad: 0,
+    };
     dispatch_kernel!(
         catalog, sink, hot: key,
         1d(if m == 2 { 32 } else { 64 }, 1 + i32::from(do_shared)),
-        [opt: shared_gate_w, bool: broadcast_mlp_post, opt: mlp_hc_post, opt: out_shared_hc_post,
-         i32: hidden, ptr: x, ptr: logits_scratch, i32: num_experts,
-         if m == 2 => { ptr: out_ids, i32: top_k, ptr: out_wts, bool: use_sigmoid, f32: moe_top_p, i32: moe_min_k, bool: norm_topk_prob, f32: route_scale },
-         if m != 2 => { bool: use_sigmoid, i32: top_k, f32: moe_top_p, i32: moe_min_k, bool: norm_topk_prob, f32: route_scale, ptr: out_ids, ptr: out_wts },
-         opt: out_k_eff, ptr: slot_table_layer, ptr: out_batch_meta]
+        [pod: &params.to_le_bytes()]
     )
 }
 

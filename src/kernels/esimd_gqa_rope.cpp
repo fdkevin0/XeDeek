@@ -141,38 +141,44 @@ inline sycl::event launch_qwen38_qknorm_prope_kvwrite_impl(
   constexpr size_t kLocal = 8u;
   const size_t global_h = ((static_cast<size_t>(total_heads) + kLocal - 1u) / kLocal) * kLocal;
 
-  // Explicit capture order preserves baseline Level Zero payload_arguments ABI verbatim.
-  if constexpr (kHasQkNorm) {
-    return q.parallel_for(
-        sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(m), global_h),
-                          sycl::range<2>(1u, kLocal)),
-        [total_heads, pos_start_dev, pos_start_imm, qkv, qkv_dim, n_heads, eps, q_norm, rope_cos,
-         rope_sin, q_out, q_dim, n_kv_heads, k_norm, k_pages, k_scales, page_table, kv_dim, v_pages,
-         v_scales](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-          const int h = static_cast<int>(item.get_global_id(1));
-          if (h >= total_heads) return;
-          const int tok = static_cast<int>(item.get_group(0));
-          const int pos = ((pos_start_dev != nullptr) ? pos_start_dev[0] : pos_start_imm) + tok;
-          qknorm_prope_kvwrite_head<true>(tok, h, pos, n_heads, n_kv_heads, q_dim, kv_dim, qkv_dim,
-                                          eps, qkv, q_norm, k_norm, rope_cos, rope_sin, q_out,
-                                          k_pages, k_scales, v_pages, v_scales, page_table);
-        });
-  } else {
-    return q.parallel_for(
-        sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(m), global_h),
-                          sycl::range<2>(1u, kLocal)),
-        [total_heads, pos_start_dev, pos_start_imm, qkv, qkv_dim, n_heads, rope_cos, rope_sin,
-         q_out, q_dim, n_kv_heads, k_pages, k_scales, page_table, kv_dim, v_pages,
-         v_scales](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-          const int h = static_cast<int>(item.get_global_id(1));
-          if (h >= total_heads) return;
-          const int tok = static_cast<int>(item.get_group(0));
-          const int pos = ((pos_start_dev != nullptr) ? pos_start_dev[0] : pos_start_imm) + tok;
-          qknorm_prope_kvwrite_head<false>(tok, h, pos, n_heads, n_kv_heads, q_dim, kv_dim, qkv_dim,
-                                           0.0f, qkv, nullptr, nullptr, rope_cos, rope_sin, q_out,
-                                           k_pages, k_scales, v_pages, v_scales, page_table);
-        });
-  }
+  const ::xedeek::QknormPropeKvwriteParams p{
+      qkv,
+      kHasQkNorm ? q_norm : nullptr,
+      kHasQkNorm ? k_norm : nullptr,
+      rope_cos,
+      rope_sin,
+      q_out,
+      k_pages,
+      k_scales,
+      v_pages,
+      v_scales,
+      page_table,
+      pos_start_dev,
+      total_heads,
+      pos_start_imm,
+      qkv_dim,
+      n_heads,
+      q_dim,
+      n_kv_heads,
+      kv_dim,
+      kHasQkNorm ? eps : 0.0f,
+  };
+  return q.parallel_for(
+      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(m), global_h),
+                        sycl::range<2>(1u, kLocal)),
+      [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+        const int h = static_cast<int>(item.get_global_id(1));
+        if (h >= p.total_heads) return;
+        const int tok = static_cast<int>(item.get_group(0));
+        const int pos = ((p.pos_start_dev != nullptr) ? p.pos_start_dev[0] : p.pos_start_imm) + tok;
+        qknorm_prope_kvwrite_head<kHasQkNorm>(
+            tok, h, pos, p.n_heads, p.n_kv_heads, p.q_dim, p.kv_dim, p.qkv_dim,
+            kHasQkNorm ? p.eps : 0.0f, static_cast<const sycl::half*>(p.qkv),
+            kHasQkNorm ? p.q_norm : nullptr, kHasQkNorm ? p.k_norm : nullptr, p.rope_cos,
+            p.rope_sin, static_cast<sycl::half*>(p.q_out), p.k_pages,
+            static_cast<sycl::half*>(p.k_scales), p.v_pages, static_cast<sycl::half*>(p.v_scales),
+            p.page_table);
+      });
 }
 
 ESIMD_INLINE void qsa_indexer_prep_wg(int lid, int pos_base, int m, int idx_compress,
@@ -251,54 +257,62 @@ inline sycl::event launch_qwen38_qknorm_prope_kvwrite_with_idx_impl(
   const int qkv_wgs = m * head_wgs;
   const float inv_compress = 1.0f / static_cast<float>(idx_compress);
 
-  if constexpr (kHasQkNorm) {
-    return q.parallel_for(
-        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(qkv_wgs + 1) * kLocal),
-                          sycl::range<1>(static_cast<size_t>(kLocal))),
-        [pos_start_dev, pos_start_imm, qkv_wgs, q_idx_out, idx_qk_f16, m, idx_q_norm, eps,
-         k_idx_cache, idx_compress, idx_k_norm, inv_compress, head_wgs, total_heads, qkv, qkv_dim,
-         n_heads, q_norm, rope_cos, rope_sin, q_out, q_dim, n_kv_heads, k_norm, k_pages, k_scales,
-         page_table, kv_dim, v_pages, v_scales](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-          const int wg = static_cast<int>(item.get_group(0));
-          const int lid = static_cast<int>(item.get_local_id(0));
-          const int pos_base = (pos_start_dev != nullptr) ? pos_start_dev[0] : pos_start_imm;
-          if (wg == qkv_wgs) {
-            qsa_indexer_prep_wg(lid, pos_base, m, idx_compress, inv_compress, eps, idx_qk_f16,
-                                idx_q_norm, idx_k_norm, q_idx_out, k_idx_cache);
-            return;
-          }
-          const int tok = wg / head_wgs;
-          const int h = (wg % head_wgs) * kLocal + lid;
-          if (h >= total_heads) return;
-          qknorm_prope_kvwrite_head<true>(
-              tok, h, pos_base + tok, n_heads, n_kv_heads, q_dim, kv_dim, qkv_dim, eps, qkv, q_norm,
-              k_norm, rope_cos, rope_sin, q_out, k_pages, k_scales, v_pages, v_scales, page_table);
-        });
-  } else {
-    return q.parallel_for(
-        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(qkv_wgs + 1) * kLocal),
-                          sycl::range<1>(static_cast<size_t>(kLocal))),
-        [pos_start_dev, pos_start_imm, qkv_wgs, q_idx_out, idx_qk_f16, m, idx_q_norm, eps,
-         k_idx_cache, idx_compress, idx_k_norm, inv_compress, head_wgs, total_heads, qkv, qkv_dim,
-         n_heads, rope_cos, rope_sin, q_out, q_dim, n_kv_heads, k_pages, k_scales, page_table,
-         kv_dim, v_pages, v_scales](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-          const int wg = static_cast<int>(item.get_group(0));
-          const int lid = static_cast<int>(item.get_local_id(0));
-          const int pos_base = (pos_start_dev != nullptr) ? pos_start_dev[0] : pos_start_imm;
-          if (wg == qkv_wgs) {
-            qsa_indexer_prep_wg(lid, pos_base, m, idx_compress, inv_compress, eps, idx_qk_f16,
-                                idx_q_norm, idx_k_norm, q_idx_out, k_idx_cache);
-            return;
-          }
-          const int tok = wg / head_wgs;
-          const int h = (wg % head_wgs) * kLocal + lid;
-          if (h >= total_heads) return;
-          qknorm_prope_kvwrite_head<false>(tok, h, pos_base + tok, n_heads, n_kv_heads, q_dim,
-                                           kv_dim, qkv_dim, eps, qkv, nullptr, nullptr, rope_cos,
-                                           rope_sin, q_out, k_pages, k_scales, v_pages, v_scales,
-                                           page_table);
-        });
-  }
+  const ::xedeek::QknormPropeKvwriteWithIdxParams p{
+      qkv,
+      kHasQkNorm ? q_norm : nullptr,
+      kHasQkNorm ? k_norm : nullptr,
+      rope_cos,
+      rope_sin,
+      q_out,
+      k_pages,
+      k_scales,
+      v_pages,
+      v_scales,
+      page_table,
+      pos_start_dev,
+      idx_qk_f16,
+      idx_q_norm,
+      idx_k_norm,
+      q_idx_out,
+      k_idx_cache,
+      total_heads,
+      pos_start_imm,
+      qkv_dim,
+      n_heads,
+      q_dim,
+      n_kv_heads,
+      kv_dim,
+      head_wgs,
+      qkv_wgs,
+      m,
+      idx_compress,
+      inv_compress,
+      eps,
+      0u,
+  };
+  return q.parallel_for(
+      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(qkv_wgs + 1) * kLocal),
+                        sycl::range<1>(static_cast<size_t>(kLocal))),
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        const int wg = static_cast<int>(item.get_group(0));
+        const int lid = static_cast<int>(item.get_local_id(0));
+        const int pos_base = (p.pos_start_dev != nullptr) ? p.pos_start_dev[0] : p.pos_start_imm;
+        if (wg == p.qkv_wgs) {
+          qsa_indexer_prep_wg(lid, pos_base, p.m, p.idx_compress, p.inv_compress, p.eps,
+                              static_cast<const sycl::half*>(p.idx_qk_f16), p.idx_q_norm,
+                              p.idx_k_norm, p.q_idx_out, p.k_idx_cache);
+          return;
+        }
+        const int tok = wg / p.head_wgs;
+        const int h = (wg % p.head_wgs) * kLocal + lid;
+        if (h >= p.total_heads) return;
+        qknorm_prope_kvwrite_head<kHasQkNorm>(
+            tok, h, pos_base + tok, p.n_heads, p.n_kv_heads, p.q_dim, p.kv_dim, p.qkv_dim, p.eps,
+            static_cast<const sycl::half*>(p.qkv), kHasQkNorm ? p.q_norm : nullptr,
+            kHasQkNorm ? p.k_norm : nullptr, p.rope_cos, p.rope_sin,
+            static_cast<sycl::half*>(p.q_out), p.k_pages, static_cast<sycl::half*>(p.k_scales),
+            p.v_pages, static_cast<sycl::half*>(p.v_scales), p.page_table);
+      });
 }
 
 ESIMD_INLINE float dot_k_from_raw_256(const esimd::simd<float, 64>& qf0,
@@ -1043,31 +1057,43 @@ inline sycl::event launch_qwen38_gqa_usm_sparse_decode_256_impl(
   const int gqa_ratio = n_heads / n_kv_heads, q_dim = n_heads * 256;
   const auto range = sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(m) * n_heads * kSplitKv),
                                        sycl::range<1>(kSplitKv));
-  if constexpr (kHasGate) {
-    return q.parallel_for(
-        range, [n_heads, gqa_ratio, row_counts, q_rot, q_dim, row_slots, row_slot_stride,
-                n_kv_heads, vram_cap_tokens, page_table_v, k_pages_v, k_scales_v, v_pages_v,
-                v_scales_v, page_table_h, k_pages_h, k_scales_h, v_pages_h, v_scales_h, attn_gate,
-                attn_out](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-          gqa_sparse_decode_256_run<kGateType, true, true, kSplitKv>(
-              static_cast<int>(item.get_group(0)), static_cast<int>(item.get_local_id(0)), n_heads,
-              gqa_ratio, row_counts, q_rot, q_dim, row_slots, row_slot_stride, n_kv_heads,
-              vram_cap_tokens, page_table_v, k_pages_v, k_scales_v, v_pages_v, v_scales_v,
-              page_table_h, k_pages_h, k_scales_h, v_pages_h, v_scales_h, attn_gate, attn_out);
-        });
-  } else {
-    return q.parallel_for(
-        range, [n_heads, gqa_ratio, row_counts, q_rot, q_dim, row_slots, row_slot_stride,
-                n_kv_heads, vram_cap_tokens, page_table_v, k_pages_v, k_scales_v, v_pages_v,
-                v_scales_v, page_table_h, k_pages_h, k_scales_h, v_pages_h, v_scales_h,
-                attn_out](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-          gqa_sparse_decode_256_run<kGateType, false, true, kSplitKv>(
-              static_cast<int>(item.get_group(0)), static_cast<int>(item.get_local_id(0)), n_heads,
-              gqa_ratio, row_counts, q_rot, q_dim, row_slots, row_slot_stride, n_kv_heads,
-              vram_cap_tokens, page_table_v, k_pages_v, k_scales_v, v_pages_v, v_scales_v,
-              page_table_h, k_pages_h, k_scales_h, v_pages_h, v_scales_h, nullptr, attn_out);
-        });
-  }
+  const ::xedeek::GqaUsmSparseDecode256Params p{
+      q_rot,
+      kHasGate ? attn_gate : nullptr,
+      k_pages_v,
+      k_scales_v,
+      v_pages_v,
+      v_scales_v,
+      page_table_v,
+      k_pages_h,
+      k_scales_h,
+      v_pages_h,
+      v_scales_h,
+      page_table_h,
+      row_slots,
+      row_counts,
+      attn_out,
+      m,
+      n_heads,
+      n_kv_heads,
+      gqa_ratio,
+      q_dim,
+      row_slot_stride,
+      vram_cap_tokens,
+      0u,
+  };
+  return q.parallel_for(range, [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+    gqa_sparse_decode_256_run<kGateType, kHasGate, true, kSplitKv>(
+        static_cast<int>(item.get_group(0)), static_cast<int>(item.get_local_id(0)), p.n_heads,
+        p.gqa_ratio, p.row_counts, static_cast<const sycl::half*>(p.q_rot), p.q_dim, p.row_slots,
+        p.row_slot_stride, p.n_kv_heads, p.vram_cap_tokens, p.page_table_v, p.k_pages_v,
+        static_cast<const sycl::half*>(p.k_scales_v), p.v_pages_v,
+        static_cast<const sycl::half*>(p.v_scales_v), p.page_table_h, p.k_pages_h,
+        static_cast<const sycl::half*>(p.k_scales_h), p.v_pages_h,
+        static_cast<const sycl::half*>(p.v_scales_h),
+        kHasGate ? static_cast<const sycl::half*>(p.attn_gate) : nullptr,
+        static_cast<sycl::half*>(p.out));
+  });
 }
 
 template <int kSplitKv, int kSubSplits>
@@ -1104,18 +1130,25 @@ inline sycl::event launch_qwen38_gqa_usm_sparse_decode_256_split_s1_impl(
   const int gqa_ratio = n_heads / n_kv_heads, q_dim = n_heads * 256;
   const int local_size = gqa_ratio * kSubSplits;
   const size_t num_wgs = static_cast<size_t>(m) * n_kv_heads * kSplitKv;
+  const ::xedeek::GqaUsmSparseDecode256Params p{
+      q_rot,           nullptr,    k_pages_v, k_scales_v, v_pages_v,    v_scales_v, page_table_v,
+      k_pages_h,       k_scales_h, v_pages_h, v_scales_h, page_table_h, row_slots,  row_counts,
+      split_scratch,   m,          n_heads,   n_kv_heads, gqa_ratio,    q_dim,      row_slot_stride,
+      vram_cap_tokens, 0u,
+  };
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(num_wgs * static_cast<size_t>(local_size)),
                         sycl::range<1>(static_cast<size_t>(local_size))),
-      [gqa_ratio, n_kv_heads, row_counts, q_rot, q_dim, row_slots, row_slot_stride, vram_cap_tokens,
-       page_table_v, page_table_h, k_pages_v, k_pages_h, k_scales_v, k_scales_h, v_pages_v,
-       v_pages_h, v_scales_v, v_scales_h, m, n_heads,
-       split_scratch](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
         gqa_sparse_split_s1_run<kSplitKv, kSubSplits, true>(
-            static_cast<int>(item.get_group(0)), static_cast<int>(item.get_local_id(0)), gqa_ratio,
-            n_kv_heads, row_counts, q_rot, q_dim, row_slots, row_slot_stride, vram_cap_tokens,
-            page_table_v, k_pages_v, k_scales_v, v_pages_v, v_scales_v, page_table_h, k_pages_h,
-            k_scales_h, v_pages_h, v_scales_h, m, n_heads, split_scratch);
+            static_cast<int>(item.get_group(0)), static_cast<int>(item.get_local_id(0)),
+            p.gqa_ratio, p.n_kv_heads, p.row_counts, static_cast<const sycl::half*>(p.q_rot),
+            p.q_dim, p.row_slots, p.row_slot_stride, p.vram_cap_tokens, p.page_table_v, p.k_pages_v,
+            static_cast<const sycl::half*>(p.k_scales_v), p.v_pages_v,
+            static_cast<const sycl::half*>(p.v_scales_v), p.page_table_h, p.k_pages_h,
+            static_cast<const sycl::half*>(p.k_scales_h), p.v_pages_h,
+            static_cast<const sycl::half*>(p.v_scales_h), p.m, p.n_heads,
+            static_cast<float*>(p.out));
       });
 }
 

@@ -99,7 +99,12 @@ fn run_extended_attn_ops(catalog: &KernelCatalog, require_schema: bool) {
     assert!(idx_with_norm
         .kernel_name
         .contains("qknorm_prope_kvwrite_with_idx_implILb1EE"));
-    assert_eq!(idx_with_norm.args.len(), idx_no_norm.args.len() + 2);
+    assert_eq!(idx_no_norm.args.len(), 1);
+    assert_eq!(idx_with_norm.args.len(), 1);
+    assert_eq!(
+        idx_with_norm.args[0].as_scalar_bytes().unwrap().len(),
+        xedeek_l0::QknormPropeKvwriteWithIdxParams::BYTE_SIZE
+    );
 
     idx_args.idx_compress = 0;
     assert!(attn

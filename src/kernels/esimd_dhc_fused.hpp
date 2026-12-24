@@ -626,34 +626,62 @@ SYCL_ESIMD_FUNCTION inline void dhc4_fused_norm_down_silu_body(
   }
 }
 
-#define XEDEEK_DHC4_LAUNCH_DOWN(FN_NAME, SPEC, IS_Q8)                                            \
-  template <int M_TILE, int STREAM_THREADS>                                                      \
-  sycl::event FN_NAME(sycl::queue& q, const sycl::half* x_hc, const float* hc_norm_w,            \
-                      const sycl::half* inject_w_f16, const uint32_t* down_w,                    \
-                      const sycl::half* down_s, sycl::half* out_normed, sycl::half* out_mid_pad, \
-                      float* out_post, int hidden, int lowrank, int up_k_pad, float eps,         \
-                      const sycl::half* prev_block_out, const float* prev_h_post,                \
-                      sycl::half* x_hc_injected_out) {                                           \
-    constexpr int kLocal = 4 * STREAM_THREADS;                                                   \
-    const int hc_h = 4 * hidden;                                                                 \
-    const int num_down_tiles = lowrank / SPEC::kTileN;                                           \
-    const int num_k_groups = hc_h / SPEC::kGroupSize;                                            \
-    const bool do_inject = (inject_w_f16 != nullptr && out_post != nullptr);                     \
-    const bool has_prev = (prev_block_out != nullptr && prev_h_post != nullptr);                 \
-    const bool write_prev = (has_prev && x_hc_injected_out != nullptr);                          \
-    const int role2_wgs = (M_TILE == 1 && do_inject) ? 4 : M_TILE;                               \
-    const int total_wgs = num_down_tiles + role2_wgs;                                            \
-    const float inv_h = 1.0f / static_cast<float>(hidden);                                       \
-    return q.parallel_for(                                                                       \
-        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(total_wgs) * kLocal),               \
-                          sycl::range<1>(kLocal)),                                               \
-        [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                                           \
-          dhc4_fused_norm_down_silu_body<M_TILE, STREAM_THREADS, IS_Q8>(                         \
-              item, hidden, num_down_tiles, up_k_pad, lowrank, out_mid_pad, x_hc, hc_norm_w,     \
-              out_normed, has_prev, prev_h_post, prev_block_out, write_prev, do_inject,          \
-              x_hc_injected_out, inv_h, eps, hc_h, inject_w_f16, out_post, num_k_groups, down_w, \
-              down_s);                                                                           \
-        });                                                                                      \
+#define XEDEEK_DHC4_LAUNCH_DOWN(FN_NAME, SPEC, IS_Q8)                                              \
+  template <int M_TILE, int STREAM_THREADS>                                                        \
+  sycl::event FN_NAME(sycl::queue& q, const sycl::half* x_hc, const float* hc_norm_w,              \
+                      const sycl::half* inject_w_f16, const uint32_t* down_w,                      \
+                      const sycl::half* down_s, sycl::half* out_normed, sycl::half* out_mid_pad,   \
+                      float* out_post, int hidden, int lowrank, int up_k_pad, float eps,           \
+                      const sycl::half* prev_block_out, const float* prev_h_post,                  \
+                      sycl::half* x_hc_injected_out) {                                             \
+    constexpr int kLocal = 4 * STREAM_THREADS;                                                     \
+    const int hc_h = 4 * hidden;                                                                   \
+    const int num_down_tiles = lowrank / SPEC::kTileN;                                             \
+    const int num_k_groups = hc_h / SPEC::kGroupSize;                                              \
+    const bool do_inject = (inject_w_f16 != nullptr && out_post != nullptr);                       \
+    const bool has_prev = (prev_block_out != nullptr && prev_h_post != nullptr);                   \
+    const bool write_prev = (has_prev && x_hc_injected_out != nullptr);                            \
+    const int role2_wgs = (M_TILE == 1 && do_inject) ? 4 : M_TILE;                                 \
+    const int total_wgs = num_down_tiles + role2_wgs;                                              \
+    const float inv_h = 1.0f / static_cast<float>(hidden);                                         \
+    const ::xedeek::Dhc4NormDownSiluParams p{                                                      \
+        x_hc,                                                                                      \
+        hc_norm_w,                                                                                 \
+        inject_w_f16,                                                                              \
+        down_w,                                                                                    \
+        down_s,                                                                                    \
+        out_normed,                                                                                \
+        out_mid_pad,                                                                               \
+        out_post,                                                                                  \
+        prev_block_out,                                                                            \
+        prev_h_post,                                                                               \
+        x_hc_injected_out,                                                                         \
+        hidden,                                                                                    \
+        num_down_tiles,                                                                            \
+        up_k_pad,                                                                                  \
+        lowrank,                                                                                   \
+        hc_h,                                                                                      \
+        num_k_groups,                                                                              \
+        has_prev ? 1u : 0u,                                                                        \
+        write_prev ? 1u : 0u,                                                                      \
+        do_inject ? 1u : 0u,                                                                       \
+        inv_h,                                                                                     \
+        eps,                                                                                       \
+        0u,                                                                                        \
+    };                                                                                             \
+    return q.parallel_for(                                                                         \
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(total_wgs) * kLocal),                 \
+                          sycl::range<1>(kLocal)),                                                 \
+        [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                                             \
+          dhc4_fused_norm_down_silu_body<M_TILE, STREAM_THREADS, IS_Q8>(                           \
+              item, p.hidden, p.num_down_tiles, p.up_k_pad, p.lowrank,                             \
+              static_cast<sycl::half*>(p.out_mid_pad), static_cast<const sycl::half*>(p.x_hc),     \
+              p.hc_norm_w, static_cast<sycl::half*>(p.out_normed), p.has_prev != 0u,               \
+              p.prev_h_post, static_cast<const sycl::half*>(p.prev_block_out), p.write_prev != 0u, \
+              p.do_inject != 0u, static_cast<sycl::half*>(p.x_hc_injected_out), p.inv_h, p.eps,    \
+              p.hc_h, static_cast<const sycl::half*>(p.inject_w_f16), p.out_post, p.num_k_groups,  \
+              p.down_w, static_cast<const sycl::half*>(p.down_s));                                 \
+        });                                                                                        \
   }
 
 XEDEEK_DHC4_LAUNCH_DOWN(launch_dhc4_fused_norm_down_silu_rows, W4A16G128Spec, false)

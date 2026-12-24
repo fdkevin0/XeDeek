@@ -610,17 +610,6 @@ ESIMD_INLINE void gdn_recurrent_batched_body(
   }
 }
 
-#define GDN_LAUNCH_BATCHED_SHELL(HAS_GATE, Z_ARG, SRC, DST, ...)                                   \
-  return q.parallel_for(                                                                           \
-      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(num_v_heads), kThreads),                \
-                        sycl::range<2>(1u, kThreads)),                                             \
-      [__VA_ARGS__](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {                                     \
-        gdn_recurrent_batched_body<kGateType, HAS_GATE>(                                           \
-            static_cast<int>(item.get_group(0)), static_cast<int>(item.get_local_id(1)), kv_ratio, \
-            m, q_dim, v_dim, qkv_stride, num_v_heads, eps, q_scale, qkv_conv, Z_ARG, a, b, a_log,  \
-            dt_bias, norm_w, SRC, DST, out);                                                       \
-      })
-
 template <AttnGateType kGateType, bool kHasGate>
 inline sycl::event launch_gdn_recurrent_batched(sycl::queue& q, const sycl::half* qkv_conv,
                                                 const sycl::half* z, const sycl::half* a,
@@ -631,19 +620,33 @@ inline sycl::event launch_gdn_recurrent_batched(sycl::queue& q, const sycl::half
                                                 float q_scale) {
   constexpr int kHeadDim = 128, kThreads = 32;
   const int kv_ratio = num_v_heads / num_k_heads;
-  const size_t q_dim = static_cast<size_t>(num_k_heads) * kHeadDim;
-  const size_t v_dim = static_cast<size_t>(num_v_heads) * kHeadDim;
-  const size_t qkv_stride = 2u * q_dim + v_dim;
-
-  if constexpr (kHasGate) {
-    GDN_LAUNCH_BATCHED_SHELL(true, z, rec_state, rec_state, kv_ratio, m, qkv_conv, qkv_stride,
-                             q_dim, eps, q_scale, a, num_v_heads, b, a_log, dt_bias, rec_state,
-                             norm_w, z, v_dim, out);
-  } else {
-    GDN_LAUNCH_BATCHED_SHELL(false, nullptr, rec_state, rec_state, kv_ratio, m, qkv_conv,
-                             qkv_stride, q_dim, eps, q_scale, a, num_v_heads, b, a_log, dt_bias,
-                             rec_state, norm_w, out, v_dim);
-  }
+  const uint64_t q_dim = static_cast<uint64_t>(num_k_heads) * kHeadDim;
+  const uint64_t v_dim = static_cast<uint64_t>(num_v_heads) * kHeadDim;
+  const uint64_t qkv_stride = 2u * q_dim + v_dim;
+  const ::xedeek::GdnRecurrentBatchedParams p{
+      qkv_conv,   kHasGate ? z : nullptr,
+      a,          b,
+      a_log,      dt_bias,
+      norm_w,     rec_state,
+      rec_state,  out,
+      q_dim,      v_dim,
+      qkv_stride, kv_ratio,
+      m,          num_v_heads,
+      eps,        q_scale,
+      0u,
+  };
+  return q.parallel_for(
+      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(num_v_heads), kThreads),
+                        sycl::range<2>(1u, kThreads)),
+      [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+        gdn_recurrent_batched_body<kGateType, kHasGate>(
+            static_cast<int>(item.get_group(0)), static_cast<int>(item.get_local_id(1)), p.kv_ratio,
+            p.m, p.q_dim, p.v_dim, p.qkv_stride, p.num_v_heads, p.eps, p.q_scale,
+            static_cast<const sycl::half*>(p.qkv_conv),
+            kHasGate ? static_cast<const sycl::half*>(p.z) : nullptr,
+            static_cast<const sycl::half*>(p.a), static_cast<const sycl::half*>(p.b), p.a_log,
+            p.dt_bias, p.norm_w, p.rec_src, p.rec_dst, static_cast<sycl::half*>(p.out));
+      });
 }
 
 template <AttnGateType kGateType, bool kHasGate>
@@ -654,21 +657,34 @@ inline sycl::event launch_gdn_recurrent_batched_pingpong(
     float eps, float q_scale) {
   constexpr int kHeadDim = 128, kThreads = 32;
   const int kv_ratio = num_v_heads / num_k_heads;
-  const size_t q_dim = static_cast<size_t>(num_k_heads) * kHeadDim;
-  const size_t v_dim = static_cast<size_t>(num_v_heads) * kHeadDim;
-  const size_t qkv_stride = 2u * q_dim + v_dim;
-
-  if constexpr (kHasGate) {
-    GDN_LAUNCH_BATCHED_SHELL(true, z, rec_cur, rec_spec, kv_ratio, m, qkv_conv, qkv_stride, q_dim,
-                             eps, q_scale, a, num_v_heads, b, a_log, dt_bias, rec_cur, rec_spec,
-                             norm_w, z, v_dim, out);
-  } else {
-    GDN_LAUNCH_BATCHED_SHELL(false, nullptr, rec_cur, rec_spec, kv_ratio, m, qkv_conv, qkv_stride,
-                             q_dim, eps, q_scale, a, num_v_heads, b, a_log, dt_bias, rec_cur,
-                             rec_spec, norm_w, out, v_dim);
-  }
+  const uint64_t q_dim = static_cast<uint64_t>(num_k_heads) * kHeadDim;
+  const uint64_t v_dim = static_cast<uint64_t>(num_v_heads) * kHeadDim;
+  const uint64_t qkv_stride = 2u * q_dim + v_dim;
+  const ::xedeek::GdnRecurrentBatchedParams p{
+      qkv_conv,   kHasGate ? z : nullptr,
+      a,          b,
+      a_log,      dt_bias,
+      norm_w,     rec_cur,
+      rec_spec,   out,
+      q_dim,      v_dim,
+      qkv_stride, kv_ratio,
+      m,          num_v_heads,
+      eps,        q_scale,
+      0u,
+  };
+  return q.parallel_for(
+      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(num_v_heads), kThreads),
+                        sycl::range<2>(1u, kThreads)),
+      [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+        gdn_recurrent_batched_body<kGateType, kHasGate>(
+            static_cast<int>(item.get_group(0)), static_cast<int>(item.get_local_id(1)), p.kv_ratio,
+            p.m, p.q_dim, p.v_dim, p.qkv_stride, p.num_v_heads, p.eps, p.q_scale,
+            static_cast<const sycl::half*>(p.qkv_conv),
+            kHasGate ? static_cast<const sycl::half*>(p.z) : nullptr,
+            static_cast<const sycl::half*>(p.a), static_cast<const sycl::half*>(p.b), p.a_log,
+            p.dt_bias, p.norm_w, p.rec_src, p.rec_dst, static_cast<sycl::half*>(p.out));
+      });
 }
-#undef GDN_LAUNCH_BATCHED_SHELL
 
 // 16-Token WY-Form Chunked GDN Prefill (0-spill 96-WG FP32 SIMD64 + 19.6 KiB SLM):
 //   Stage A: 2 WGs per V-head (96 WGs = 3.0 WGs/Xe-core on A770), 32 threads/WG.

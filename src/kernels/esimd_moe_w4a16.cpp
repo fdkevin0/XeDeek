@@ -256,15 +256,46 @@ inline sycl::event launch_moe_w4a16_down_mb_hc_inject_ordered(
   const size_t expert_qw_stride = W4A16MoeTrait::qweight_u32_count(hidden, inter);
   const size_t expert_sc_stride = W4A16MoeTrait::scale_f16_count(hidden, inter);
 
+  const ::xedeek::MoeW4a16DownMbHcInjectParams p{
+      x_mid,
+      experts_qw,
+      experts_sc,
+      group_slots,
+      group_tok_cnt,
+      tok_hot_cnt,
+      group_pair_ids,
+      group_tok_wts,
+      x_hc,
+      mlp_post,
+      shared_out,
+      sh_post,
+      shared_mid,
+      shared_dn_qw,
+      shared_dn_sc,
+      expert_qw_stride,
+      expert_sc_stride,
+      num_k_groups,
+      num_n_tiles,
+      num_groups,
+      inter,
+      hidden,
+      mlp_post_stride,
+      sh_post_stride,
+      0u,
+  };
   return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
                                           sycl::range<1>(kLocal)),
-                        [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+                        [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
                           moe_w4a16_down_mtile_hc_inject_kernel<M_TILE, SPLIT_K>(
-                              item, num_k_groups, num_n_tiles, num_groups, group_slots,
-                              group_tok_cnt, experts_qw, expert_qw_stride, experts_sc,
-                              expert_sc_stride, group_pair_ids, tok_hot_cnt, group_tok_wts, x_mid,
-                              inter, shared_mid, shared_dn_qw, shared_dn_sc, sh_post, mlp_post,
-                              mlp_post_stride, shared_out, sh_post_stride, hidden, x_hc);
+                              item, p.num_k_groups, p.num_n_tiles, p.num_groups, p.group_slots,
+                              p.group_tok_cnt, p.experts_qw, p.expert_qw_stride,
+                              static_cast<const sycl::half*>(p.experts_sc), p.expert_sc_stride,
+                              p.group_pair_ids, p.tok_hot_cnt, p.group_tok_wts,
+                              static_cast<const sycl::half*>(p.x_mid), p.inter,
+                              static_cast<const sycl::half*>(p.shared_mid), p.shared_dn_qw,
+                              static_cast<const sycl::half*>(p.shared_dn_sc), p.sh_post, p.mlp_post,
+                              p.mlp_post_stride, static_cast<const sycl::half*>(p.shared_out),
+                              p.sh_post_stride, p.hidden, static_cast<sycl::half*>(p.x_hc));
                         });
 }
 

@@ -469,18 +469,37 @@ impl MoeKernels<'_> {
             sk_idx,
         };
         let (sh_mid, sh_qw, sh_sc) = p.shared_dn.unwrap_or((0, 0, 0));
+        let params = crate::pack::pod_abi::MoeW4a16DownMbHcInjectParams {
+            x_mid: p.x_mid,
+            experts_qw: p.experts_qw,
+            experts_sc: p.experts_sc,
+            group_slots: p.groups.slots,
+            group_tok_cnt: p.groups.tok_cnt,
+            tok_hot_cnt: p.tok_hot_cnt,
+            group_pair_ids: p.groups.pair_ids,
+            group_tok_wts: p.groups.tok_wts,
+            x_hc: p.x_hc,
+            mlp_post: p.mlp_post,
+            shared_out: p.shared_out.unwrap_or(0),
+            sh_post: p.sh_post.unwrap_or(0),
+            shared_mid: sh_mid,
+            shared_dn_qw: sh_qw,
+            shared_dn_sc: sh_sc,
+            expert_qw_stride: (p.hidden as u64) * (p.inter as u64) / 8,
+            expert_sc_stride: (p.hidden as u64) * (num_kg as u64),
+            num_k_groups: num_kg,
+            num_n_tiles,
+            num_groups: p.num_groups,
+            inter: p.inter,
+            hidden: p.hidden,
+            mlp_post_stride: p.mlp_post_stride,
+            sh_post_stride: p.sh_post_stride,
+            pad: 0,
+        };
         dispatch_kernel!(
             self.0, sink, hot: key,
             1d((wg_tiles * 8 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
-            [
-                i32: num_kg, i32: num_n_tiles, i32: p.num_groups, ptr: p.groups.slots,
-                ptr: p.groups.tok_cnt, ptr: p.experts_qw, u64: (p.hidden as u64) * (p.inter as u64) / 8,
-                ptr: p.experts_sc, u64: (p.hidden as u64) * (num_kg as u64), ptr: p.groups.pair_ids,
-                ptr: p.tok_hot_cnt, ptr: p.groups.tok_wts, ptr: p.x_mid, i32: p.inter,
-                ptr: sh_mid, ptr: sh_qw, ptr: sh_sc, opt: p.sh_post, ptr: p.mlp_post,
-                i32: p.mlp_post_stride, opt: p.shared_out, i32: p.sh_post_stride, i32: p.hidden,
-                ptr: p.x_hc,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }

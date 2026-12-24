@@ -731,23 +731,63 @@ fn live_a770_rank6_dhc_and_moe_router_v2_parity_and_timing() {
         ptr: rrw.addr, ptr: rx.addr, ptr: r_logits_b.addr, ptr: rrb.addr,
         i32: (HIDDEN / 128) as i32, i32: (SH_INTER / 16) as i32, ptr: rsh_qw.addr, ptr: rsh_sc.addr, ptr: r_mid_b.addr,
     ];
-    let args_s2_b = largs![
-        ptr: rsgw.addr, bool: false, ptr: rmp.addr, ptr: r_sp_b.addr, i32: (HIDDEN / 32) as i32,
-        i32: HIDDEN as i32, ptr: rx.addr, ptr: r_logits_b.addr, i32: E as i32, ptr: r_ids_b.addr,
-        i32: TOP_K as i32, ptr: r_wts_b.addr, bool: false, f32: 1.0, i32: 0, bool: true, f32: 1.0,
-        ptr: 0, ptr: rsl.addr, ptr: r_hs_b.addr, ptr: r_hw_b.addr,
-    ];
+    let args_s2_b = LaunchArgs::new().pod_bytes(
+        &xedeek_l0::MoeRouter512Stage2Params {
+            x: rx.addr,
+            logits_scratch: r_logits_b.addr,
+            out_ids: r_ids_b.addr,
+            out_wts: r_wts_b.addr,
+            out_k_eff: 0,
+            shared_gate_w: rsgw.addr,
+            mlp_hc_post: rmp.addr,
+            out_shared_hc_post: r_sp_b.addr,
+            slot_table_layer: rsl.addr,
+            out_hot_slots: r_hs_b.addr,
+            out_hot_wts: r_hw_b.addr,
+            num_experts: E as i32,
+            hidden: HIDDEN as i32,
+            num_c32: (HIDDEN / 32) as i32,
+            top_k: TOP_K as i32,
+            moe_min_k: 0,
+            use_sigmoid: 0,
+            norm_topk_prob: 1,
+            broadcast_mlp_post: 0,
+            route_scale: 1.0,
+            moe_top_p: 1.0,
+        }
+        .to_le_bytes(),
+    );
     let args_s1_n = largs![
         i32: (E / 8) as i32, i32: (HIDDEN / 32) as i32, i32: E as i32, ptr: rrw.addr,
         i32: HIDDEN as i32, ptr: rx.addr, ptr: r_logits_n.addr, ptr: rrb.addr,
         i32: (HIDDEN / 128) as i32, i32: (SH_INTER / 16) as i32, ptr: rsh_qw.addr, ptr: rsh_sc.addr, ptr: r_mid_n.addr,
     ];
-    let args_s2_n = largs![
-        ptr: rsgw.addr, ptr: r_sp_n.addr, ptr: rmp.addr, i32: (HIDDEN / 32) as i32, ptr: rx.addr,
-        i32: E as i32, ptr: r_logits_n.addr, bool: false, i32: TOP_K as i32, f32: 1.0, i32: 0,
-        bool: true, f32: 1.0, ptr: r_ids_n.addr, ptr: r_wts_n.addr, ptr: 0, ptr: rsl.addr,
-        ptr: r_hs_n.addr, ptr: r_hw_n.addr,
-    ];
+    let args_s2_n = LaunchArgs::new().pod_bytes(
+        &xedeek_l0::MoeRouter512Stage2Params {
+            x: rx.addr,
+            logits_scratch: r_logits_n.addr,
+            out_ids: r_ids_n.addr,
+            out_wts: r_wts_n.addr,
+            out_k_eff: 0,
+            shared_gate_w: rsgw.addr,
+            mlp_hc_post: rmp.addr,
+            out_shared_hc_post: r_sp_n.addr,
+            slot_table_layer: rsl.addr,
+            out_hot_slots: r_hs_n.addr,
+            out_hot_wts: r_hw_n.addr,
+            num_experts: E as i32,
+            hidden: HIDDEN as i32,
+            num_c32: (HIDDEN / 32) as i32,
+            top_k: TOP_K as i32,
+            moe_min_k: 0,
+            use_sigmoid: 0,
+            norm_topk_prob: 1,
+            broadcast_mlp_post: 0,
+            route_scale: 1.0,
+            moe_top_p: 1.0,
+        }
+        .to_le_bytes(),
+    );
 
     let evs = [0, 1, 2, 3].map(|i| ts_pool.event(i).unwrap());
     let dev_info = g.ctx.device_info();
@@ -858,18 +898,58 @@ fn live_a770_router_m1_512_and_m2_meta_parity() {
                 (tok * k * 4) as u64,
                 (tok * 16) as u64,
             );
-            let args_base = largs![
-                ptr: d_sh_w.addr, bool: false, ptr: ma, ptr: d_sh_ref.addr + so, i32: (h / 32) as i32,
-                i32: h as i32, ptr: xa, ptr: la, i32: e as i32, ptr: d_ids_ref.addr + ko, i32: k as i32,
-                ptr: d_wts_ref.addr + ko, bool: use_sigmoid, f32: 1.0, i32: k as i32, bool: true,
-                f32: 1.0, ptr: d_keff_ref.addr, ptr: d_slot_tbl.addr, ptr: d_hs_ref.addr, ptr: d_hw_ref.addr,
-            ];
-            let args_512 = largs![
-                ptr: d_sh_w.addr, ptr: d_sh_new.addr + so, ptr: ma, i32: (h / 32) as i32, ptr: xa,
-                i32: e as i32, ptr: la, bool: use_sigmoid, i32: k as i32, f32: 1.0, i32: k as i32,
-                bool: true, f32: 1.0, ptr: d_ids_new.addr + ko, ptr: d_wts_new.addr + ko,
-                ptr: d_keff_new.addr, ptr: d_slot_tbl.addr, ptr: d_hs_new.addr, ptr: d_hw_new.addr,
-            ];
+            let args_base = LaunchArgs::new().pod_bytes(
+                &xedeek_l0::MoeRouter512Stage2Params {
+                    x: xa,
+                    logits_scratch: la,
+                    out_ids: d_ids_ref.addr + ko,
+                    out_wts: d_wts_ref.addr + ko,
+                    out_k_eff: d_keff_ref.addr,
+                    shared_gate_w: d_sh_w.addr,
+                    mlp_hc_post: ma,
+                    out_shared_hc_post: d_sh_ref.addr + so,
+                    slot_table_layer: d_slot_tbl.addr,
+                    out_hot_slots: d_hs_ref.addr,
+                    out_hot_wts: d_hw_ref.addr,
+                    num_experts: e as i32,
+                    hidden: h as i32,
+                    num_c32: (h / 32) as i32,
+                    top_k: k as i32,
+                    moe_min_k: k as i32,
+                    use_sigmoid: u32::from(use_sigmoid),
+                    norm_topk_prob: 1,
+                    broadcast_mlp_post: 0,
+                    route_scale: 1.0,
+                    moe_top_p: 1.0,
+                }
+                .to_le_bytes(),
+            );
+            let args_512 = LaunchArgs::new().pod_bytes(
+                &xedeek_l0::MoeRouter512Stage2Params {
+                    x: xa,
+                    logits_scratch: la,
+                    out_ids: d_ids_new.addr + ko,
+                    out_wts: d_wts_new.addr + ko,
+                    out_k_eff: d_keff_new.addr,
+                    shared_gate_w: d_sh_w.addr,
+                    mlp_hc_post: ma,
+                    out_shared_hc_post: d_sh_new.addr + so,
+                    slot_table_layer: d_slot_tbl.addr,
+                    out_hot_slots: d_hs_new.addr,
+                    out_hot_wts: d_hw_new.addr,
+                    num_experts: e as i32,
+                    hidden: h as i32,
+                    num_c32: (h / 32) as i32,
+                    top_k: k as i32,
+                    moe_min_k: k as i32,
+                    use_sigmoid: u32::from(use_sigmoid),
+                    norm_topk_prob: 1,
+                    broadcast_mlp_post: 0,
+                    route_scale: 1.0,
+                    moe_top_p: 1.0,
+                }
+                .to_le_bytes(),
+            );
             g.launch(k_s2_base, (16, 1), (2, 1), &args_base);
             g.launch(k_s2_512, (16, 1), (2, 1), &args_512);
         }
@@ -890,12 +970,31 @@ fn live_a770_router_m1_512_and_m2_meta_parity() {
                 && max_abs_err_f32(&sh_ref, &sh_512) <= 1e-6
         );
 
-        let args_m2 = largs![
-            ptr: d_sh_w.addr, bool: false, ptr: d_mlp_post.addr, ptr: d_sh_new.addr, i32: h as i32,
-            ptr: d_x.addr, ptr: d_logits.addr, i32: e as i32, ptr: d_ids_new.addr, i32: k as i32,
-            ptr: d_wts_new.addr, bool: use_sigmoid, f32: 1.0, i32: k as i32, bool: true, f32: 1.0,
-            ptr: d_keff_new.addr, ptr: d_slot_tbl.addr, ptr: d_meta.addr,
-        ];
+        let args_m2 = LaunchArgs::new().pod_bytes(
+            &xedeek_l0::MoeRouter512Stage2MetaParams {
+                x: d_x.addr,
+                logits_scratch: d_logits.addr,
+                out_ids: d_ids_new.addr,
+                out_wts: d_wts_new.addr,
+                out_k_eff: d_keff_new.addr,
+                shared_gate_w: d_sh_w.addr,
+                mlp_hc_post: d_mlp_post.addr,
+                out_shared_hc_post: d_sh_new.addr,
+                slot_table_layer: d_slot_tbl.addr,
+                out_batch_meta: d_meta.addr,
+                num_experts: e as i32,
+                hidden: h as i32,
+                top_k: k as i32,
+                moe_min_k: k as i32,
+                use_sigmoid: u32::from(use_sigmoid),
+                norm_topk_prob: 1,
+                broadcast_mlp_post: 0,
+                route_scale: 1.0,
+                moe_top_p: 1.0,
+                pad: 0,
+            }
+            .to_le_bytes(),
+        );
         g.launch(k_s2_m2, (32, 1), (2, 1), &args_m2);
         g.sync();
 

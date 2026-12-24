@@ -907,8 +907,20 @@ fn moe_router_512_topk_mb_with_batch_meta_dispatches_and_rejects_bad_dims() {
         .contains("moe_router_512_topk_m2_stage2_metaERN"));
     assert_eq!(launches[1].group_size, GroupSize::new(32, 1, 1));
     assert_eq!(launches[1].group_count, GroupCount::new(2, 1, 1));
-    assert_eq!(launches[1].device_ptr(8), Some(b.meta0));
-    assert_eq!(launches[1].device_ptr(18), Some(b.meta4));
+    assert_eq!(launches[1].args.len(), 1);
+    let pod_m2 = launches[1].args[0].as_scalar_bytes().unwrap();
+    assert_eq!(
+        pod_m2.len(),
+        xedeek_l0::MoeRouter512Stage2MetaParams::BYTE_SIZE
+    );
+    assert_eq!(
+        u64::from_le_bytes(pod_m2[16..24].try_into().unwrap()),
+        b.meta0
+    );
+    assert_eq!(
+        u64::from_le_bytes(pod_m2[72..80].try_into().unwrap()),
+        b.meta4
+    );
 
     // M=3 without shared_gu
     moe_router_512_topk_mb_with_batch_meta(
@@ -926,8 +938,17 @@ fn moe_router_512_topk_mb_with_batch_meta_dispatches_and_rejects_bad_dims() {
         .contains("moe_router_512_topk_mb_stage2_meta_implILi3EE"));
     assert_eq!(launches[1].group_size, GroupSize::new(64, 1, 1));
     assert_eq!(launches[1].group_count, GroupCount::new(1, 1, 1));
-    assert_eq!(launches[1].scalar_bool(8), Some(false));
-    assert_eq!(launches[1].device_ptr(14), Some(b.meta0));
+    assert_eq!(launches[1].args.len(), 1);
+    let pod_m3 = launches[1].args[0].as_scalar_bytes().unwrap();
+    assert_eq!(
+        pod_m3.len(),
+        xedeek_l0::MoeRouter512Stage2MetaParams::BYTE_SIZE
+    );
+    assert_eq!(u32::from_le_bytes(pod_m3[96..100].try_into().unwrap()), 0);
+    assert_eq!(
+        u64::from_le_bytes(pod_m3[16..24].try_into().unwrap()),
+        b.meta0
+    );
 
     // Invalid dimensions (m=1, m=5, hidden%32 != 0)
     assert_invalid_arg(moe_router_512_topk_mb_with_batch_meta(

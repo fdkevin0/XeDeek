@@ -110,15 +110,34 @@ impl MiscKernels<'_> {
         let has_prev = p.prev_block_out.is_some() && p.prev_h_post.is_some();
         let write_prev = has_prev && p.x_hc_injected_out.is_some();
         let role2_wgs = if m == 1 && do_inject { 4 } else { m };
+        let params = crate::pack::pod_abi::Dhc4NormDownSiluParams {
+            x_hc: p.x_hc,
+            hc_norm_w: p.hc_norm_w,
+            inject_w_f16: p.inject_w_f16.unwrap_or(0),
+            down_w: p.down_w,
+            down_s: p.down_s,
+            out_normed: p.out_normed,
+            out_mid_pad: p.out_mid_pad,
+            out_post: p.out_post.unwrap_or(0),
+            prev_block_out: p.prev_block_out.unwrap_or(0),
+            prev_h_post: p.prev_h_post.unwrap_or(0),
+            x_hc_injected_out: p.x_hc_injected_out.unwrap_or(0),
+            hidden,
+            num_down_tiles,
+            up_k_pad,
+            lowrank,
+            hc_h,
+            num_k_groups: hc_h / 128,
+            has_prev: u32::from(has_prev),
+            write_prev: u32::from(write_prev),
+            do_inject: u32::from(do_inject),
+            inv_h: 1.0f32 / (hidden as f32),
+            eps: p.eps,
+            pad: 0,
+        };
         dispatch_kernel!(
             self.0, sink, hot: key, 1d((4 * st) as u32, (num_down_tiles + role2_wgs) as u32),
-            [
-                i32: hidden, i32: num_down_tiles, i32: up_k_pad, i32: lowrank, ptr: p.out_mid_pad,
-                ptr: p.x_hc, ptr: p.hc_norm_w, ptr: p.out_normed, bool: has_prev, opt: p.prev_h_post,
-                opt: p.prev_block_out, bool: write_prev, bool: do_inject, opt: p.x_hc_injected_out,
-                f32: 1.0f32 / (hidden as f32), f32: p.eps, i32: hc_h, opt: p.inject_w_f16,
-                opt: p.out_post, i32: hc_h / 128, ptr: p.down_w, ptr: p.down_s,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }

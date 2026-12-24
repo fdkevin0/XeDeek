@@ -149,18 +149,40 @@ impl AttnKernels<'_> {
             p.n_heads * 256,
             p.n_kv_heads * 256,
         );
+        let params = crate::pack::pod_abi::QknormPropeKvwriteParams {
+            qkv: p.qkv,
+            q_norm: if has_qk_norm {
+                p.q_norm.unwrap_or(0)
+            } else {
+                0
+            },
+            k_norm: if has_qk_norm {
+                p.k_norm.unwrap_or(0)
+            } else {
+                0
+            },
+            rope_cos: p.rope_cos,
+            rope_sin: p.rope_sin,
+            q_out: p.q_out,
+            k_pages: p.kv.k_pages,
+            k_scales: p.kv.k_scales,
+            v_pages: p.kv.v_pages,
+            v_scales: p.kv.v_scales,
+            page_table: p.kv.page_table,
+            pos_start_dev: p.pos_start_dev.unwrap_or(0),
+            total_heads,
+            pos_start_imm: p.pos_start_imm,
+            qkv_dim: q_dim + 2 * kv_dim,
+            n_heads: p.n_heads,
+            q_dim,
+            n_kv_heads: p.n_kv_heads,
+            kv_dim,
+            eps: if has_qk_norm { p.eps } else { 0.0 },
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::PropeKvwrite { has_qk_norm },
             2d((8, 1), (ceil_div(total_heads, 8) as u32, p.m as u32)),
-            [
-                i32: total_heads, opt: p.pos_start_dev, i32: p.pos_start_imm, ptr: p.qkv,
-                i32: q_dim + 2 * kv_dim, i32: p.n_heads,
-                if has_qk_norm => { f32: p.eps, opt: p.q_norm },
-                ptr: p.rope_cos, ptr: p.rope_sin, ptr: p.q_out, i32: q_dim, i32: p.n_kv_heads,
-                if has_qk_norm => { opt: p.k_norm },
-                ptr: p.kv.k_pages, ptr: p.kv.k_scales, ptr: p.kv.page_table, i32: kv_dim,
-                ptr: p.kv.v_pages, ptr: p.kv.v_scales,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -187,20 +209,51 @@ impl AttnKernels<'_> {
         );
         let head_wgs = ceil_div(total_heads, 8);
         let qkv_wgs = p.m * head_wgs;
+        let params = crate::pack::pod_abi::QknormPropeKvwriteWithIdxParams {
+            qkv: p.qkv,
+            q_norm: if has_qk_norm {
+                p.q_norm.unwrap_or(0)
+            } else {
+                0
+            },
+            k_norm: if has_qk_norm {
+                p.k_norm.unwrap_or(0)
+            } else {
+                0
+            },
+            rope_cos: p.rope_cos,
+            rope_sin: p.rope_sin,
+            q_out: p.q_out,
+            k_pages: p.kv.k_pages,
+            k_scales: p.kv.k_scales,
+            v_pages: p.kv.v_pages,
+            v_scales: p.kv.v_scales,
+            page_table: p.kv.page_table,
+            pos_start_dev: p.pos_start_dev.unwrap_or(0),
+            idx_qk_f16: idx.idx_qk_f16,
+            idx_q_norm: idx.idx_q_norm.unwrap_or(0),
+            idx_k_norm: idx.idx_k_norm.unwrap_or(0),
+            q_idx_out: idx.q_idx_out.unwrap_or(0),
+            k_idx_cache: idx.k_idx_cache.unwrap_or(0),
+            total_heads,
+            pos_start_imm: p.pos_start_imm,
+            qkv_dim: q_dim + 2 * kv_dim,
+            n_heads: p.n_heads,
+            q_dim,
+            n_kv_heads: p.n_kv_heads,
+            kv_dim,
+            head_wgs,
+            qkv_wgs,
+            m: p.m,
+            idx_compress: idx.idx_compress,
+            inv_compress: 1.0f32 / (idx.idx_compress as f32),
+            eps: p.eps,
+            pad: 0,
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::PropeKvwriteWithIdx { has_qk_norm },
             1d(8, (qkv_wgs + 1) as u32),
-            [
-                opt: p.pos_start_dev, i32: p.pos_start_imm, i32: qkv_wgs, opt: idx.q_idx_out,
-                ptr: idx.idx_qk_f16, i32: p.m, opt: idx.idx_q_norm, f32: p.eps, opt: idx.k_idx_cache,
-                i32: idx.idx_compress, opt: idx.idx_k_norm, f32: 1.0f32 / (idx.idx_compress as f32),
-                i32: head_wgs, i32: total_heads, ptr: p.qkv, i32: q_dim + 2 * kv_dim, i32: p.n_heads,
-                if has_qk_norm => { opt: p.q_norm },
-                ptr: p.rope_cos, ptr: p.rope_sin, ptr: p.q_out, i32: q_dim, i32: p.n_kv_heads,
-                if has_qk_norm => { opt: p.k_norm },
-                ptr: p.kv.k_pages, ptr: p.kv.k_scales, ptr: p.kv.page_table, i32: kv_dim,
-                ptr: p.kv.v_pages, ptr: p.kv.v_scales,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -392,14 +445,32 @@ impl AttnKernels<'_> {
         if gqa_ratio > 16 {
             return self.gqa_usm_sparse_decode_256(sink, p, signal, wait);
         }
-        let args_s1 = launch_args![
-            i32: gqa_ratio, i32: p.n_kv_heads, ptr: p.row_counts, ptr: p.q_rot, i32: p.n_heads * 256,
-            ptr: p.row_slots, i32: p.row_slot_stride, i32: p.vram_cap_tokens,
-            ptr: p.kv_vram.page_table, ptr: p.kv_host.page_table, ptr: p.kv_vram.k_pages,
-            ptr: p.kv_host.k_pages, ptr: p.kv_vram.k_scales, ptr: p.kv_host.k_scales,
-            ptr: p.kv_vram.v_pages, ptr: p.kv_host.v_pages, ptr: p.kv_vram.v_scales,
-            ptr: p.kv_host.v_scales, i32: p.m, i32: p.n_heads, ptr: split_scratch,
-        ];
+        let params_s1 = crate::pack::pod_abi::GqaUsmSparseDecode256Params {
+            q_rot: p.q_rot,
+            attn_gate: 0,
+            k_pages_v: p.kv_vram.k_pages,
+            k_scales_v: p.kv_vram.k_scales,
+            v_pages_v: p.kv_vram.v_pages,
+            v_scales_v: p.kv_vram.v_scales,
+            page_table_v: p.kv_vram.page_table,
+            k_pages_h: p.kv_host.k_pages,
+            k_scales_h: p.kv_host.k_scales,
+            v_pages_h: p.kv_host.v_pages,
+            v_scales_h: p.kv_host.v_scales,
+            page_table_h: p.kv_host.page_table,
+            row_slots: p.row_slots,
+            row_counts: p.row_counts,
+            out: split_scratch,
+            m: p.m,
+            n_heads: p.n_heads,
+            n_kv_heads: p.n_kv_heads,
+            gqa_ratio,
+            q_dim: p.n_heads * 256,
+            row_slot_stride: p.row_slot_stride,
+            vram_cap_tokens: p.vram_cap_tokens,
+            pad: 0,
+        };
+        let args_s1 = launch_args![pod: &params_s1.to_le_bytes()];
         self.launch_split_s1_s2(
             sink,
             p.m,
@@ -464,18 +535,39 @@ impl AttnKernels<'_> {
             p.vram_cap_tokens
         );
         let (has_gate, gate_idx) = resolve_gate(p.attn_gate, p.gate_type);
+        let params = crate::pack::pod_abi::GqaUsmSparseDecode256Params {
+            q_rot: p.q_rot,
+            attn_gate: if has_gate {
+                p.attn_gate.unwrap_or(0)
+            } else {
+                0
+            },
+            k_pages_v: p.kv_vram.k_pages,
+            k_scales_v: p.kv_vram.k_scales,
+            v_pages_v: p.kv_vram.v_pages,
+            v_scales_v: p.kv_vram.v_scales,
+            page_table_v: p.kv_vram.page_table,
+            k_pages_h: p.kv_host.k_pages,
+            k_scales_h: p.kv_host.k_scales,
+            v_pages_h: p.kv_host.v_pages,
+            v_scales_h: p.kv_host.v_scales,
+            page_table_h: p.kv_host.page_table,
+            row_slots: p.row_slots,
+            row_counts: p.row_counts,
+            out: p.attn_out,
+            m: p.m,
+            n_heads: p.n_heads,
+            n_kv_heads: p.n_kv_heads,
+            gqa_ratio: p.n_heads / p.n_kv_heads,
+            q_dim: p.n_heads * 256,
+            row_slot_stride: p.row_slot_stride,
+            vram_cap_tokens: p.vram_cap_tokens,
+            pad: 0,
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Gqa256UsmSparseDecode { gate_idx },
             1d(GQA256_SPLITS, (p.m * p.n_heads) as u32),
-            [
-                i32: p.n_heads, i32: p.n_heads / p.n_kv_heads, ptr: p.row_counts, ptr: p.q_rot,
-                i32: p.n_heads * 256, ptr: p.row_slots, i32: p.row_slot_stride, i32: p.n_kv_heads,
-                i32: p.vram_cap_tokens, ptr: p.kv_vram.page_table, ptr: p.kv_vram.k_pages,
-                ptr: p.kv_vram.k_scales, ptr: p.kv_vram.v_pages, ptr: p.kv_vram.v_scales,
-                ptr: p.kv_host.page_table, ptr: p.kv_host.k_pages, ptr: p.kv_host.k_scales,
-                ptr: p.kv_host.v_pages, ptr: p.kv_host.v_scales,
-                if has_gate => { opt: p.attn_gate }, ptr: p.attn_out,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }

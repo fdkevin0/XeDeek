@@ -809,7 +809,15 @@ fn attn_ops_prope_gqa256_split_and_flash() {
         &[],
     )
     .unwrap();
-    assert_eq!(sink.last_launch().unwrap().args.len(), no_norm_len + 3);
+    assert_eq!(no_norm_len, 1);
+    assert_eq!(sink.last_launch().unwrap().args.len(), 1);
+    assert_eq!(
+        sink.last_launch().unwrap().args[0]
+            .as_scalar_bytes()
+            .unwrap()
+            .len(),
+        xedeek_l0::QknormPropeKvwriteParams::BYTE_SIZE
+    );
     assert!(sink
         .last_launch()
         .unwrap()
