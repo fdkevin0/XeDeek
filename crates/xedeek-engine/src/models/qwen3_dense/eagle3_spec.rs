@@ -11,17 +11,307 @@ use crate::policy::{
     AdaptiveKController, ChainLookupIndex, PromptLookupIndex,
 };
 use xedeek_runtime::api::GenerateRequest;
-use xedeek_runtime::sampler::DraftDist;
 
-use crate::causal_target::{CustomSpecOutput, SpecDecodeConfig, SpeculativeStats, MAX_VERIFY_M};
+use crate::causal_target::{CustomSpecOutput, SpecDecodeConfig, SpeculativeStats};
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::qwen3_dense::eagle3::{Eagle3Drafter, EAGLE_AUX_QUEUE_CAP, EAGLE_CHUNK_M};
 use crate::qwen3_dense::loader::DenseLoaded;
 use crate::spec_driver::{
-    copy_recent_window, initial_recent, new_sampler, verify_round, RoundPolicy, RoundReport,
-    SpecIndexes,
+    copy_recent_window, initial_recent, new_sampler, run_spec_loop, sample_or_argmax,
+    CommitAccounting, DraftRoundCtx, DraftedBurst, RoundPolicy, RoundReport, SpecIndexes,
+    SpecLoopState, SpecRoundSummary, SpecSession, VerifyCommit,
 };
 use crate::EngineError;
+
+struct Eagle3SpecState<'a> {
+    eagle: &'a mut Eagle3Drafter,
+    aux_layers: &'a [u32],
+    max_ctx: usize,
+    max_draft_k: usize,
+    penalty_window: usize,
+    adaptive: AdaptiveKController,
+    policy: RoundPolicy,
+    eagle_kv_pos: usize,
+    aux_in_queue: usize,
+    history: Vec<i32>,
+    dvals: [f32; LM_VERIFY_TOPK],
+    dids: [i32; LM_VERIFY_TOPK],
+    draft_recent: Vec<i32>,
+    last_aux_addr: u64,
+}
+
+impl<'a> Eagle3SpecState<'a> {
+    fn new(
+        eagle: &'a mut Eagle3Drafter,
+        aux_layers: &'a [u32],
+        cfg: &SpecDecodeConfig,
+        (max_ctx, penalty_window, eagle_kv_pos): (usize, usize, usize),
+        history: Vec<i32>,
+    ) -> Self {
+        Self {
+            eagle,
+            aux_layers,
+            max_ctx,
+            max_draft_k: cfg.draft_k.min(7),
+            penalty_window,
+            adaptive: AdaptiveKController::new(AdaptiveKConfig::for_draft_k(
+                cfg.adaptive_k,
+                cfg.draft_k,
+                8,
+            )),
+            policy: RoundPolicy::new(cfg.draft_conf.clamp(0.0, 1.0)),
+            eagle_kv_pos,
+            aux_in_queue: 1,
+            history,
+            dvals: [0.0f32; LM_VERIFY_TOPK],
+            dids: [0i32; LM_VERIFY_TOPK],
+            draft_recent: Vec::new(),
+            last_aux_addr: 0,
+        }
+    }
+
+    fn k_choice_counts(&self) -> [u64; 9] {
+        *self.adaptive.k_choice_counts()
+    }
+}
+
+impl DenseLoaded {
+    fn eagle3_draft_round(
+        &mut self,
+        st: &mut Eagle3SpecState<'_>,
+        ctx: &mut DraftRoundCtx<'_, '_, '_>,
+    ) -> Result<Option<DraftedBurst>, EngineError> {
+        let max_k = 7.min(st.max_ctx.saturating_sub(ctx.cur_pos + 1));
+        if max_k < 1 {
+            return Ok(None);
+        }
+        let greedy = ctx.sampler.is_none();
+        let max_rem = ctx.rem_gen.min(max_k);
+        let mut k = 0usize;
+        if st.policy.lookup_ready() {
+            k = ctx.idx.lookup_draft(
+                st.max_draft_k,
+                max_rem,
+                ctx.cur_tok,
+                ctx.batch,
+                ctx.ddists,
+                greedy,
+            );
+        }
+        if k > 0 {
+            return Ok(Some(DraftedBurst {
+                k,
+                planned_k: k,
+                used_lookup: true,
+            }));
+        }
+
+        if st.aux_in_queue > 8 {
+            let flush_n = st.aux_in_queue - 1;
+            let embed_mmap = &self.embed_tokens_f16;
+            let list = self.runtime.compute()?;
+            st.eagle.flush_aux_queue(
+                embed_mmap,
+                &self.catalog,
+                list,
+                &st.history[st.eagle_kv_pos + 1..st.eagle_kv_pos + 1 + flush_n],
+                st.eagle_kv_pos,
+                true,
+            )?;
+            st.eagle_kv_pos += flush_n;
+            st.aux_in_queue = 1;
+        }
+        let n_pending = ctx.cur_pos - st.eagle_kv_pos;
+        let k_plan = st.adaptive.select_k(max_rem);
+        ctx.batch[0] = ctx.cur_tok;
+        let (win, cutoff) = (st.penalty_window, st.policy.cutoff());
+        copy_recent_window(&mut st.draft_recent, ctx.recent, win);
+        let (mut survival, mut actual_k) = (1.0f32, 0usize);
+        for s in 0..k_plan {
+            let embed_mmap = &self.embed_tokens_f16;
+            let list = self.runtime.compute()?;
+            if s == 0 {
+                st.eagle.draft_step_from_queue(
+                    embed_mmap,
+                    &self.catalog,
+                    list,
+                    &st.history[st.eagle_kv_pos + 1..st.eagle_kv_pos + 1 + n_pending],
+                    st.eagle_kv_pos,
+                    n_pending,
+                    k_plan > 1,
+                    &mut st.dvals,
+                    &mut st.dids,
+                )?;
+                st.eagle_kv_pos += n_pending;
+                st.aux_in_queue = 0;
+            } else {
+                st.eagle.draft_step_next(
+                    embed_mmap,
+                    &self.catalog,
+                    list,
+                    ctx.batch[s],
+                    ctx.cur_pos + s - 1,
+                    s + 1 < k_plan,
+                    &mut st.dvals,
+                    &mut st.dids,
+                )?;
+            }
+            if let Some(smp) = ctx.sampler.as_deref_mut() {
+                let dist = smp.build_draft_dist_from_topk(&st.dvals, &st.dids, &st.draft_recent);
+                if s >= 1
+                    && cutoff > 0.0
+                    && survival * dflash2_step_concentration(&st.dvals, &st.dids, &dist) < cutoff
+                {
+                    break;
+                }
+                let d_tok = smp.sample_from_draft_dist(&dist);
+                ctx.ddists[s] = dist;
+                ctx.batch[s + 1] = d_tok;
+                if win > 0 {
+                    st.draft_recent.push(d_tok);
+                }
+                if cutoff > 0.0 {
+                    survival *= topk_token_unary_prob(&st.dvals, &st.dids, d_tok).clamp(0.0, 1.0);
+                }
+            } else {
+                if s >= 1 && cutoff > 0.0 {
+                    let p0 = topk_softmax_prob(&st.dvals, 0);
+                    if survival * p0 < cutoff {
+                        break;
+                    }
+                    survival *= p0;
+                } else if cutoff > 0.0 {
+                    survival *= topk_softmax_prob(&st.dvals, 0);
+                }
+                ctx.batch[s + 1] = st.dids[0];
+            }
+            actual_k = s + 1;
+        }
+        let final_k = ctx
+            .idx
+            .extend_chain(actual_k, max_rem, ctx.batch, ctx.ddists, greedy);
+        Ok(Some(DraftedBurst {
+            k: final_k,
+            planned_k: final_k,
+            used_lookup: false,
+        }))
+    }
+
+    fn eagle3_commit_or_rollback(
+        &mut self,
+        st: &mut Eagle3SpecState<'_>,
+        commit: &VerifyCommit<'_>,
+    ) -> Result<CommitAccounting, EngineError> {
+        st.history.extend_from_slice(commit.emitted_tokens);
+        let emitted = commit.emitted_tokens.len();
+        if emitted > 0 {
+            self.kv.truncate_to_tokens(commit.pos_before + emitted);
+            if !commit.used_lookup {
+                st.eagle.truncate_kv(commit.pos_before);
+                st.eagle_kv_pos = commit.pos_before;
+                st.aux_in_queue = 0;
+            }
+            if st.aux_in_queue + emitted > EAGLE_AUX_QUEUE_CAP {
+                let embed_mmap = &self.embed_tokens_f16;
+                let list = self.runtime.compute()?;
+                st.eagle.flush_aux_queue(
+                    embed_mmap,
+                    &self.catalog,
+                    list,
+                    &st.history[st.eagle_kv_pos + 1..st.eagle_kv_pos + 1 + st.aux_in_queue],
+                    st.eagle_kv_pos,
+                    false,
+                )?;
+                st.eagle_kv_pos += st.aux_in_queue;
+                st.aux_in_queue = 0;
+            }
+            let list = self.runtime.compute()?;
+            st.eagle.push_aux_to_queue(
+                &self.catalog,
+                list,
+                st.last_aux_addr,
+                emitted,
+                st.aux_in_queue,
+            )?;
+            st.aux_in_queue += emitted;
+        }
+        Ok(CommitAccounting::VerifyAll)
+    }
+}
+
+impl SpecSession for (&mut DenseLoaded, Eagle3SpecState<'_>) {
+    #[inline]
+    fn max_ctx(&self) -> usize {
+        self.1.max_ctx
+    }
+
+    fn draft_round(
+        &mut self,
+        ctx: &mut DraftRoundCtx<'_, '_, '_>,
+    ) -> Result<Option<DraftedBurst>, EngineError> {
+        self.0.eagle3_draft_round(&mut self.1, ctx)
+    }
+
+    fn verify_batch(
+        &mut self,
+        batch: &[i32],
+        pos: usize,
+        _greedy: bool,
+        vvals: &mut [f32],
+        vids: &mut [i32],
+    ) -> Result<(), EngineError> {
+        self.1.last_aux_addr =
+            self.0
+                .verify_batch_topk64(batch, pos, self.1.aux_layers, true, vvals, vids)?;
+        Ok(())
+    }
+
+    fn commit_or_rollback(
+        &mut self,
+        commit: &VerifyCommit<'_>,
+    ) -> Result<CommitAccounting, EngineError> {
+        self.0.eagle3_commit_or_rollback(&mut self.1, commit)
+    }
+
+    fn decode_target_only_step(
+        &mut self,
+        cur_tok: i32,
+        pos: usize,
+        sampler: Option<&mut xedeek_runtime::sampler::TokenSampler>,
+        recent: &[i32],
+    ) -> Result<i32, EngineError> {
+        let (nt, nl) = self
+            .0
+            .forward_chunk(&[cur_tok], pos, true, sampler.is_some(), false)?;
+        Ok(sample_or_argmax(sampler, nt, nl, recent))
+    }
+
+    fn on_spec_round_complete(&mut self, summary: &SpecRoundSummary, stats: &mut SpeculativeStats) {
+        self.1.policy.observe(
+            &mut self.1.adaptive,
+            stats,
+            &RoundReport {
+                used_lookup: summary.used_lookup,
+                planned_k: summary.planned_k,
+                k: summary.k,
+                accepted: summary.accepted,
+                all_accepted: summary.all_accepted,
+                draft_ms: summary.draft_ms,
+                verify_ms: summary.verify_ms,
+            },
+        );
+    }
+
+    fn on_target_only_step(
+        &mut self,
+        _step_ms: f64,
+        emitted_tok: i32,
+        _pos_after: usize,
+        _stats: &mut SpeculativeStats,
+    ) {
+        self.1.history.push(emitted_tok);
+    }
+}
 
 impl DenseLoaded {
     pub(crate) fn load_eagle3(
@@ -41,6 +331,65 @@ impl DenseLoaded {
             opts.kv_quant,
             &self.nvme_cache,
         )
+    }
+
+    fn restore_eagle_nvme(
+        &mut self,
+        eagle: &mut Eagle3Drafter,
+        prompt_ids: &[i32],
+    ) -> Result<(usize, usize, f64), EngineError> {
+        let reset = |t: &mut Self, e: &mut Eagle3Drafter| {
+            t.kv.reset();
+            e.reset_kv();
+            Ok((0, 0, 0.0))
+        };
+        let Some(stage) = self.nvme_stage.as_mut() else {
+            return reset(self, eagle);
+        };
+        let Some(loaded) = eagle.load_nvme_checkpoint(prompt_ids, self.kv.bytes_per_page()) else {
+            return reset(self, eagle);
+        };
+        let Some(segs) = loaded.segments() else {
+            return reset(self, eagle);
+        };
+        let cached_tokens = loaded.token_count();
+        let blocks = cached_tokens / KV_PAGE_TOKENS;
+        let list = self.runtime.compute()?;
+        self.kv
+            .restore_slot_pages_h2d(0, list, stage, cached_tokens, segs[0])?;
+        let embed_mmap = &self.embed_tokens_f16;
+        if !eagle.restore_nvme_with_boundary(
+            embed_mmap,
+            &self.catalog,
+            list,
+            stage,
+            cached_tokens,
+            segs[1],
+            segs[2],
+            prompt_ids[cached_tokens],
+        )? {
+            self.kv.reset();
+            return Ok((0, 0, 0.0));
+        }
+        Ok((cached_tokens, blocks, loaded.elapsed_ms()))
+    }
+
+    fn save_eagle_nvme(
+        &mut self,
+        eagle: &mut Eagle3Drafter,
+        prompt_ids: &[i32],
+        cached_blocks: usize,
+        full_blocks: usize,
+        final_b_aux: &[u8],
+    ) -> Result<(), EngineError> {
+        if full_blocks <= cached_blocks {
+            return Ok(());
+        }
+        let prefix = &prompt_ids[..full_blocks * KV_PAGE_TOKENS];
+        let Some(stage) = self.nvme_stage.as_mut() else {
+            return Ok(());
+        };
+        eagle.save_nvme_checkpoint(&self.kv, &mut self.runtime, stage, prefix, final_b_aux)
     }
 
     pub(crate) fn run_eagle3_speculative(
@@ -154,229 +503,39 @@ impl DenseLoaded {
             });
         }
 
-        let mut adaptive =
-            AdaptiveKController::new(AdaptiveKConfig::for_draft_k(cfg.adaptive_k, cfg.draft_k, 8));
-        let (mut cur_pos, mut eagle_kv_pos, mut aux_in_queue) =
-            (prompt_ids.len(), prompt_ids.len() - 1, 1usize);
-        let mut policy = RoundPolicy::new(cfg.draft_conf.clamp(0.0, 1.0));
         let mut history = prompt_ids.clone();
         history.push(cur_tok);
-        let (mut batch, mut ddists) = ([0i32; 8], [DraftDist::default(); 8]);
-        let (mut vvals, mut vids) = (
-            [0.0f32; MAX_VERIFY_M * LM_VERIFY_TOPK],
-            [0i32; MAX_VERIFY_M * LM_VERIFY_TOPK],
-        );
-        let (mut dvals, mut dids) = ([0.0f32; LM_VERIFY_TOPK], [0i32; LM_VERIFY_TOPK]);
-        let mut draft_recent = Vec::new();
         let t_dec = Instant::now();
-
-        while generated.len() < max_gen {
-            let max_k = 7.min(max_ctx.saturating_sub(cur_pos + 1));
-            if max_k < 1 {
-                let (nt, mut nl) = self.forward_chunk(&[cur_tok], cur_pos, true, !greedy, false)?;
-                let tok = if let (Some(smp), Some(logits)) = (sampler.as_mut(), nl.as_mut()) {
-                    smp.sample(logits, &recent)
-                } else {
-                    nt
-                };
-                idx.emit(&mut generated, &mut recent, !greedy, tok);
-                history.push(tok);
-                (cur_tok, cur_pos, stats.verify_rounds, stats.total_emitted) = (
-                    tok,
-                    cur_pos + 1,
-                    stats.verify_rounds + 1,
-                    stats.total_emitted + 1,
-                );
-                if !on_batch(&[tok]) {
-                    stats.cancelled = true;
-                    break;
-                }
-                if req.is_eos_token(tok) {
-                    break;
-                }
-                continue;
-            }
-            let max_rem = (max_gen - generated.len()).min(max_k);
-            let mut k = 0usize;
-            if policy.lookup_ready() {
-                k = idx.lookup_draft(
-                    cfg.draft_k.min(7),
-                    max_rem,
-                    cur_tok,
-                    &mut batch,
-                    &mut ddists,
-                    greedy,
-                );
-            }
-            let used_lookup = k > 0;
-            let td0 = Instant::now();
-            if !used_lookup {
-                if aux_in_queue > 8 {
-                    let flush_n = aux_in_queue - 1;
-                    let embed_mmap = &self.embed_tokens_f16;
-                    let list = self.runtime.compute()?;
-                    eagle.flush_aux_queue(
-                        embed_mmap,
-                        &self.catalog,
-                        list,
-                        &history[eagle_kv_pos + 1..eagle_kv_pos + 1 + flush_n],
-                        eagle_kv_pos,
-                        true,
-                    )?;
-                    eagle_kv_pos += flush_n;
-                    aux_in_queue = 1;
-                }
-                let n_pending = cur_pos - eagle_kv_pos;
-                let k_plan = adaptive.select_k(max_rem);
-                batch[0] = cur_tok;
-                let (win, cutoff) = (req.sampling.penalty_window, policy.cutoff());
-                copy_recent_window(&mut draft_recent, &recent, win);
-                let (mut survival, mut actual_k) = (1.0f32, 0usize);
-                for s in 0..k_plan {
-                    let embed_mmap = &self.embed_tokens_f16;
-                    let list = self.runtime.compute()?;
-                    if s == 0 {
-                        eagle.draft_step_from_queue(
-                            embed_mmap,
-                            &self.catalog,
-                            list,
-                            &history[eagle_kv_pos + 1..eagle_kv_pos + 1 + n_pending],
-                            eagle_kv_pos,
-                            n_pending,
-                            k_plan > 1,
-                            &mut dvals,
-                            &mut dids,
-                        )?;
-                        eagle_kv_pos += n_pending;
-                        aux_in_queue = 0;
-                    } else {
-                        eagle.draft_step_next(
-                            embed_mmap,
-                            &self.catalog,
-                            list,
-                            batch[s],
-                            cur_pos + s - 1,
-                            s + 1 < k_plan,
-                            &mut dvals,
-                            &mut dids,
-                        )?;
-                    }
-                    if let Some(smp) = sampler.as_mut() {
-                        let dist = smp.build_draft_dist_from_topk(&dvals, &dids, &draft_recent);
-                        if s >= 1
-                            && cutoff > 0.0
-                            && survival * dflash2_step_concentration(&dvals, &dids, &dist) < cutoff
-                        {
-                            break;
-                        }
-                        let d_tok = smp.sample_from_draft_dist(&dist);
-                        ddists[s] = dist;
-                        batch[s + 1] = d_tok;
-                        if win > 0 {
-                            draft_recent.push(d_tok);
-                        }
-                        if cutoff > 0.0 {
-                            survival *= topk_token_unary_prob(&dvals, &dids, d_tok).clamp(0.0, 1.0);
-                        }
-                    } else {
-                        if s >= 1 && cutoff > 0.0 {
-                            let p0 = topk_softmax_prob(&dvals, 0);
-                            if survival * p0 < cutoff {
-                                break;
-                            }
-                            survival *= p0;
-                        } else if cutoff > 0.0 {
-                            survival *= topk_softmax_prob(&dvals, 0);
-                        }
-                        batch[s + 1] = dids[0];
-                    }
-                    actual_k = s + 1;
-                }
-                k = idx.extend_chain(actual_k, max_rem, &mut batch, &mut ddists, greedy);
-            }
-            let round_draft_ms = td0.elapsed().as_secs_f64() * 1000.0;
-            stats.draft_ms += round_draft_ms;
-
-            let tv0 = Instant::now();
-            let aux_addr = self.verify_batch_topk64(
-                &batch[..=k],
-                cur_pos,
+        let mut session = (
+            self,
+            Eagle3SpecState::new(
+                eagle,
                 &aux_layers,
-                true,
-                &mut vvals,
-                &mut vids,
-            )?;
-            let (gen_before, pos_before) = (generated.len(), cur_pos);
-            let v = verify_round(
-                &mut idx,
-                k,
-                &batch,
-                &vvals,
-                &vids,
-                &ddists,
-                sampler.as_mut(),
-                &mut recent,
-                &mut generated,
-                max_gen,
-                req.stop_tokens(),
-                cur_tok,
-            );
-            cur_tok = v.cur_tok;
-            history.extend_from_slice(&generated[gen_before..]);
-            let emitted = generated.len() - gen_before;
-            cur_pos += emitted;
-            if emitted > 0 {
-                self.kv.truncate_to_tokens(pos_before + emitted);
-                if !used_lookup {
-                    eagle.truncate_kv(pos_before);
-                    eagle_kv_pos = pos_before;
-                    aux_in_queue = 0;
-                }
-                if aux_in_queue + emitted > EAGLE_AUX_QUEUE_CAP {
-                    let embed_mmap = &self.embed_tokens_f16;
-                    let list = self.runtime.compute()?;
-                    eagle.flush_aux_queue(
-                        embed_mmap,
-                        &self.catalog,
-                        list,
-                        &history[eagle_kv_pos + 1..eagle_kv_pos + 1 + aux_in_queue],
-                        eagle_kv_pos,
-                        false,
-                    )?;
-                    eagle_kv_pos += aux_in_queue;
-                    aux_in_queue = 0;
-                }
-                let list = self.runtime.compute()?;
-                eagle.push_aux_to_queue(&self.catalog, list, aux_addr, emitted, aux_in_queue)?;
-                aux_in_queue += emitted;
-            }
-            let round_verify_ms = tv0.elapsed().as_secs_f64() * 1000.0;
-            stats.verify_ms += round_verify_ms;
-            policy.observe(
-                &mut adaptive,
-                &mut stats,
-                &RoundReport {
-                    used_lookup,
-                    planned_k: k,
-                    k,
-                    accepted: v.accepted,
-                    all_accepted: v.all_accepted,
-                    draft_ms: round_draft_ms,
-                    verify_ms: round_verify_ms,
-                },
-            );
-            stats.verify_rounds += 1;
-            stats.total_emitted += emitted;
-            if emitted > 0 && !on_batch(&generated[gen_before..]) {
-                stats.cancelled = true;
-                break;
-            }
-            if v.hit_eos {
-                break;
-            }
-        }
+                &cfg,
+                (max_ctx, req.sampling.penalty_window, prompt_ids.len() - 1),
+                history,
+            ),
+        );
+        let mut loop_state = SpecLoopState {
+            cur_tok,
+            cur_pos: prompt_ids.len(),
+            max_gen,
+            stops: req.stop_tokens(),
+            sampler: sampler.as_mut(),
+            recent: &mut recent,
+            generated: &mut generated,
+            stats: &mut stats,
+        };
+        let _ = run_spec_loop(
+            &mut session,
+            &mut idx,
+            &mut loop_state,
+            None,
+            on_batch,
+            || false,
+        )?;
         stats.decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
-        stats.k_choice_counts = *adaptive.k_choice_counts();
+        stats.k_choice_counts = session.1.k_choice_counts();
         Ok(CustomSpecOutput {
             generated,
             stats,
@@ -384,64 +543,5 @@ impl DenseLoaded {
             cached_tokens,
             restore_ms,
         })
-    }
-
-    fn restore_eagle_nvme(
-        &mut self,
-        eagle: &mut Eagle3Drafter,
-        prompt_ids: &[i32],
-    ) -> Result<(usize, usize, f64), EngineError> {
-        let reset = |t: &mut Self, e: &mut Eagle3Drafter| {
-            t.kv.reset();
-            e.reset_kv();
-            Ok((0, 0, 0.0))
-        };
-        let Some(stage) = self.nvme_stage.as_mut() else {
-            return reset(self, eagle);
-        };
-        let Some(loaded) = eagle.load_nvme_checkpoint(prompt_ids, self.kv.bytes_per_page()) else {
-            return reset(self, eagle);
-        };
-        let Some(segs) = loaded.segments() else {
-            return reset(self, eagle);
-        };
-        let cached_tokens = loaded.token_count();
-        let blocks = cached_tokens / KV_PAGE_TOKENS;
-        let list = self.runtime.compute()?;
-        self.kv
-            .restore_slot_pages_h2d(0, list, stage, cached_tokens, segs[0])?;
-        let embed_mmap = &self.embed_tokens_f16;
-        if !eagle.restore_nvme_with_boundary(
-            embed_mmap,
-            &self.catalog,
-            list,
-            stage,
-            cached_tokens,
-            segs[1],
-            segs[2],
-            prompt_ids[cached_tokens],
-        )? {
-            self.kv.reset();
-            return Ok((0, 0, 0.0));
-        }
-        Ok((cached_tokens, blocks, loaded.elapsed_ms()))
-    }
-
-    fn save_eagle_nvme(
-        &mut self,
-        eagle: &mut Eagle3Drafter,
-        prompt_ids: &[i32],
-        cached_blocks: usize,
-        full_blocks: usize,
-        final_b_aux: &[u8],
-    ) -> Result<(), EngineError> {
-        if full_blocks <= cached_blocks {
-            return Ok(());
-        }
-        let prefix = &prompt_ids[..full_blocks * KV_PAGE_TOKENS];
-        let Some(stage) = self.nvme_stage.as_mut() else {
-            return Ok(());
-        };
-        eagle.save_nvme_checkpoint(&self.kv, &mut self.runtime, stage, prefix, final_b_aux)
     }
 }

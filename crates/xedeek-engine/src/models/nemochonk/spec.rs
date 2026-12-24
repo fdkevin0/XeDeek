@@ -15,7 +15,6 @@ use xedeek_l0::{
     DsaKvScatterArgs, LayerNormF16Args, MiscKernels, NemoChonkKernels, NemoChonkRouterArgs,
 };
 use xedeek_runtime::api::GenerateRequest;
-use xedeek_runtime::sampler::DraftDist;
 
 use crate::causal_target::{CustomSpecOutput, PrefixRestore, SpeculativeStats, MAX_VERIFY_M};
 use crate::flash_next::verify::mtp_k::{DraftStepDecision, MtpDraftSession};
@@ -24,7 +23,9 @@ use crate::models::causal::rmsnorm_f16;
 use crate::models::loader::stage_embed_to_dev;
 use crate::policy::PromptLookupIndex;
 use crate::spec_driver::{
-    copy_recent_window, initial_recent, ms_since, new_sampler, verify_round, SpecIndexes,
+    copy_recent_window, initial_recent, ms_since, new_sampler, run_spec_loop, CommitAccounting,
+    DraftRoundCtx, DraftedBurst, SpecIndexes, SpecLoopState, SpecRoundSummary, SpecSession,
+    VerifyCommit,
 };
 use crate::EngineError;
 
@@ -793,10 +794,8 @@ impl NemoChonkTarget {
         }
 
         self.mtp_ctrl.reset_for_request();
-        let greedy = req.sampling.is_pure_greedy();
         let mut sampler = new_sampler(req);
         let mut recent = initial_recent(prompt_ids, &req.sampling, max_gen);
-        let mut draft_rec = Vec::new();
         let mut stats = SpeculativeStats::default();
 
         // 1. L1 prefix restore (GDP + MTP) or clean reset + chunked trunk & MTP prefill.
@@ -816,7 +815,7 @@ impl NemoChonkTarget {
             self.mtp_checkpoint_h_last.clone_from(&last_prompt_h);
         }
 
-        let mut cur_tok = match sampler.as_mut() {
+        let cur_tok = match sampler.as_mut() {
             Some(smp) => {
                 let t = smp.sample_from_topk(&first_vals, &first_ids, &recent);
                 recent.push(t);
@@ -844,237 +843,39 @@ impl NemoChonkTarget {
             });
         }
 
-        // 2. Main Depth-3 MoE MTP speculative decode loop.
+        // 2. Main Depth-3 MoE MTP speculative decode loop via unified `run_spec_loop`.
         let t_dec = Instant::now();
-        let mut cur_pos = prompt_ids.len();
-        let mut pending = PendingMtpSync::OnHost {
-            pos_start: prompt_ids.len() - 1,
-            tokens: vec![cur_tok],
-            h_f16: last_prompt_h,
-        };
-        let mut batch = [0i32; MAX_VERIFY_M];
-        let mut ddists = [DraftDist::default(); MAX_VERIFY_M];
-        let mut d_vals = [0.0f32; LM_VERIFY_TOPK];
-        let mut d_ids = [0i32; LM_VERIFY_TOPK];
-        let mut v_vals = [0.0f32; (NEMOCHONK_MTP_MAX_K + 1) * LM_VERIFY_TOPK];
-        let mut v_ids = [0i32; (NEMOCHONK_MTP_MAX_K + 1) * LM_VERIFY_TOPK];
-        let mut round_probs = [0.0f32; NEMOCHONK_MTP_MAX_K];
         let mtp_dynamic = self.mtp_ctrl.is_enabled();
-
-        while generated.len() < max_gen && cur_pos < self.max_ctx {
-            let rem = max_gen - generated.len();
-            let ctx_k = self.max_ctx.saturating_sub(cur_pos + 1);
-            let avail_k = if rem >= 2 && ctx_k >= 1 {
-                self.mtp_draft_k.min(rem - 1).min(ctx_k)
-            } else {
-                0
-            };
-            let (budget_k, is_probe) = if avail_k > 0 {
-                self.mtp_ctrl.plan_max_k(avail_k)
-            } else {
-                (0, false)
-            };
-
-            // Bypass / final-token M=1 decode path.
-            if budget_k == 0 {
-                let tb0 = Instant::now();
-                // Preserve any un-synced GPU hidden state before `forward_verify_topk64` overwrites `d_last_h`.
-                if let PendingMtpSync::OnDeviceLastH {
-                    pos_start,
-                    tokens,
-                    len,
-                } = pending
-                {
-                    let h = self.copy_last_h_slice_d2h(0, len)?;
-                    pending = PendingMtpSync::OnHost {
-                        pos_start,
-                        tokens: tokens[..len].to_vec(),
-                        h_f16: h,
-                    };
-                }
-                self.forward_verify_topk64(
-                    &[cur_tok],
-                    cur_pos,
-                    &mut v_vals[..LM_VERIFY_TOPK],
-                    &mut v_ids[..LM_VERIFY_TOPK],
-                )?;
-                let next_tok = match sampler.as_mut() {
-                    Some(smp) => {
-                        let t = smp.sample_from_topk(
-                            &v_vals[..LM_VERIFY_TOPK],
-                            &v_ids[..LM_VERIFY_TOPK],
-                            &recent,
-                        );
-                        recent.push(t);
-                        t
-                    }
-                    None => v_ids[0],
-                };
-                let step_ms = ms_since(tb0);
-                stats.verify_ms += step_ms;
-                stats.verify_rounds += 1;
-                stats.k_choice_counts[0] += 1;
-                stats.total_emitted += 1;
-                self.mtp_ctrl.observe_bypass_round(step_ms, avail_k > 0);
-
-                generated.push(next_tok);
-                let hit_eos = req.is_eos_token(next_tok);
-                if !on_batch(&[next_tok]) {
-                    stats.cancelled = true;
-                    break;
-                }
-                cur_tok = next_tok;
-                cur_pos += 1;
-                if hit_eos || generated.len() >= max_gen || cur_pos >= self.max_ctx {
-                    break;
-                }
-                let h_new = self.copy_last_h_slice_d2h(0, 1)?;
-                if let PendingMtpSync::OnHost { tokens, h_f16, .. } = &mut pending {
-                    tokens.push(next_tok);
-                    h_f16.extend_from_slice(&h_new);
-                }
-                continue;
-            }
-
-            // Draft 1..=budget_k tokens with embedded Depth-3 MoE MTP.
-            let td0 = Instant::now();
-            if !greedy {
-                copy_recent_window(&mut draft_rec, &recent, req.sampling.penalty_window);
-            }
-            let h1_dev = self.sync_pending_mtp_and_draft_first(pending, &mut d_vals, &mut d_ids)?;
-            let d1_ms = ms_since(td0);
-            let committed_mtp_pos = self.mtp_seq_pos;
-
-            batch[0] = cur_tok;
-            let mut k = 0usize;
-            let mut d_self_ms = 0.0f64;
-            let mut d_self_steps = 0usize;
-            let mut session = MtpDraftSession::new();
-            let mut cur_h_dev = h1_dev;
-            let mut write_to_b = true;
-
-            for step in 0..budget_k {
-                if step > 0 {
-                    let prev_tok = batch[step];
-                    if req.is_eos_token(prev_tok) {
-                        break;
-                    }
-                    let ts0 = Instant::now();
-                    let out_h_dev = if write_to_b {
-                        self.ws.d_mtp_h_b.addr
-                    } else {
-                        self.ws.d_mtp_h_a.addr
-                    };
-                    let _ = self.forward_mtp_device(
-                        &[prev_tok],
-                        cur_h_dev,
-                        out_h_dev,
-                        committed_mtp_pos + step - 1,
-                        Some((&mut d_vals, &mut d_ids)),
-                    )?;
-                    d_self_ms += ms_since(ts0);
-                    d_self_steps += 1;
-                    cur_h_dev = out_h_dev;
-                    write_to_b = !write_to_b;
-                }
-
-                let (tok, prob) = match sampler.as_mut() {
-                    Some(smp) => {
-                        let dist = smp.build_draft_dist_from_topk(&d_vals, &d_ids, &draft_rec);
-                        let t = smp.sample_from_draft_dist(&dist);
-                        let p = dist.prob_of(t) as f32;
-                        ddists[step] = dist;
-                        if req.sampling.penalty_window > 0 {
-                            draft_rec.push(t);
-                        }
-                        (t, p)
-                    }
-                    None => (d_ids[0], topk_top1_prob(&d_vals)),
-                };
-
-                let decision = if mtp_dynamic {
-                    self.mtp_ctrl.evaluate_step(&mut session, prob, budget_k)
-                } else {
-                    DraftStepDecision::Continue
-                };
-                if decision == DraftStepDecision::StopDrop {
-                    break;
-                }
-                batch[step + 1] = tok;
-                round_probs[step] = prob;
-                k = step + 1;
-                if decision == DraftStepDecision::StopKeep {
-                    break;
-                }
-            }
-            self.mtp_seq_pos = committed_mtp_pos;
-            stats.draft_ms += ms_since(td0);
-
-            // Trunk batched verification (`M = k + 1 <= 4`) + exact GDP rollback if `accepted < k`.
-            let m = k + 1;
-            let tv0 = Instant::now();
-            self.forward_verify_topk64(
-                &batch[..m],
-                cur_pos,
-                &mut v_vals[..m * LM_VERIFY_TOPK],
-                &mut v_ids[..m * LM_VERIFY_TOPK],
-            )?;
-
-            let emit_start = generated.len();
-            let verified = verify_round(
-                &mut idx,
-                k,
-                &batch,
-                &v_vals[..m * LM_VERIFY_TOPK],
-                &v_ids[..m * LM_VERIFY_TOPK],
-                &ddists,
-                sampler.as_mut(),
-                &mut recent,
-                &mut generated,
-                max_gen,
-                req.stop_tokens(),
-                cur_tok,
-            );
-            let emitted = &generated[emit_start..];
-            // The last token is the next input, even when it was an accepted stop.
-            self.rollback_gdp_after_verify(cur_pos, emitted.len() - 1, k)?;
-            self.seq_pos = cur_pos + emitted.len();
-            self.cached_tokens.truncate(self.seq_pos);
-
-            let verify_ms = ms_since(tv0);
-            stats.verify_ms += verify_ms;
-            stats.verify_rounds += 1;
-            stats.total_draft_proposed += k;
-            stats.total_draft_accepted += verified.accepted;
-            stats.total_emitted += emitted.len();
-            stats.k_choice_counts[k.min(8)] += 1;
-            self.mtp_ctrl.observe_spec_round(
-                &round_probs[..k],
-                verified.accepted,
-                d1_ms,
-                d_self_ms,
-                d_self_steps,
-                verify_ms,
-                is_probe,
-            );
-
-            if !on_batch(emitted) {
-                stats.cancelled = true;
-                break;
-            }
-            if verified.hit_eos {
-                break;
-            }
-            let mut tokens = [0i32; MAX_VERIFY_M];
-            tokens[..emitted.len()].copy_from_slice(emitted);
-            pending = PendingMtpSync::OnDeviceLastH {
-                pos_start: cur_pos,
-                tokens,
-                len: emitted.len(),
-            };
-            cur_tok = verified.cur_tok;
-            cur_pos = self.seq_pos;
-        }
+        let mut session = (
+            self,
+            NemoChonkMtpState::new(
+                req.sampling.penalty_window,
+                mtp_dynamic,
+                PendingMtpSync::OnHost {
+                    pos_start: prompt_ids.len() - 1,
+                    tokens: vec![cur_tok],
+                    h_f16: last_prompt_h,
+                },
+            ),
+        );
+        let mut loop_state = SpecLoopState {
+            cur_tok,
+            cur_pos: prompt_ids.len(),
+            max_gen,
+            stops: req.stop_tokens(),
+            sampler: sampler.as_mut(),
+            recent: &mut recent,
+            generated: &mut generated,
+            stats: &mut stats,
+        };
+        let _ = run_spec_loop(
+            &mut session,
+            &mut idx,
+            &mut loop_state,
+            None,
+            on_batch,
+            || false,
+        )?;
 
         stats.decode_ms = ms_since(t_dec);
         Ok(CustomSpecOutput {
@@ -1084,5 +885,286 @@ impl NemoChonkTarget {
             cached_tokens: restore.cached_tokens,
             restore_ms: restore.restore_ms,
         })
+    }
+}
+
+struct NemoChonkMtpState {
+    penalty_window: usize,
+    mtp_dynamic: bool,
+    pending: Option<PendingMtpSync>,
+    draft_rec: Vec<i32>,
+    d_vals: [f32; LM_VERIFY_TOPK],
+    d_ids: [i32; LM_VERIFY_TOPK],
+    round_probs: [f32; NEMOCHONK_MTP_MAX_K],
+    last_avail_k: usize,
+    last_is_probe: bool,
+    last_d1_ms: f64,
+    last_d_self_ms: f64,
+    last_d_self_steps: usize,
+}
+
+impl NemoChonkMtpState {
+    fn new(penalty_window: usize, mtp_dynamic: bool, pending: PendingMtpSync) -> Self {
+        Self {
+            penalty_window,
+            mtp_dynamic,
+            pending: Some(pending),
+            draft_rec: Vec::new(),
+            d_vals: [0.0f32; LM_VERIFY_TOPK],
+            d_ids: [0i32; LM_VERIFY_TOPK],
+            round_probs: [0.0f32; NEMOCHONK_MTP_MAX_K],
+            last_avail_k: 0,
+            last_is_probe: false,
+            last_d1_ms: 0.0,
+            last_d_self_ms: 0.0,
+            last_d_self_steps: 0,
+        }
+    }
+}
+
+impl NemoChonkTarget {
+    fn mtp_draft_round(
+        &mut self,
+        st: &mut NemoChonkMtpState,
+        ctx: &mut DraftRoundCtx<'_, '_, '_>,
+    ) -> Result<Option<DraftedBurst>, EngineError> {
+        let ctx_k = self.max_ctx.saturating_sub(ctx.cur_pos + 1);
+        let avail_k = if ctx.rem_gen >= 2 && ctx_k >= 1 {
+            self.mtp_draft_k.min(ctx.rem_gen - 1).min(ctx_k)
+        } else {
+            0
+        };
+        let (budget_k, is_probe) = if avail_k > 0 {
+            self.mtp_ctrl.plan_max_k(avail_k)
+        } else {
+            (0, false)
+        };
+        st.last_avail_k = avail_k;
+        st.last_is_probe = is_probe;
+        if budget_k == 0 {
+            return Ok(None);
+        }
+
+        let td0 = Instant::now();
+        if ctx.sampler.is_some() {
+            copy_recent_window(&mut st.draft_rec, ctx.recent, st.penalty_window);
+        }
+        let pending = st
+            .pending
+            .take()
+            .ok_or_else(|| EngineError::Runtime("missing pending MTP sync state".into()))?;
+        let h1_dev =
+            self.sync_pending_mtp_and_draft_first(pending, &mut st.d_vals, &mut st.d_ids)?;
+        st.last_d1_ms = ms_since(td0);
+        let committed_mtp_pos = self.mtp_seq_pos;
+
+        ctx.batch[0] = ctx.cur_tok;
+        let mut k = 0usize;
+        let mut d_self_ms = 0.0f64;
+        let mut d_self_steps = 0usize;
+        let mut session = MtpDraftSession::new();
+        let mut cur_h_dev = h1_dev;
+        let mut write_to_b = true;
+
+        for step in 0..budget_k {
+            if step > 0 {
+                let prev_tok = ctx.batch[step];
+                if ctx.stops.contains(prev_tok) {
+                    break;
+                }
+                let ts0 = Instant::now();
+                let out_h_dev = if write_to_b {
+                    self.ws.d_mtp_h_b.addr
+                } else {
+                    self.ws.d_mtp_h_a.addr
+                };
+                let _ = self.forward_mtp_device(
+                    &[prev_tok],
+                    cur_h_dev,
+                    out_h_dev,
+                    committed_mtp_pos + step - 1,
+                    Some((&mut st.d_vals, &mut st.d_ids)),
+                )?;
+                d_self_ms += ms_since(ts0);
+                d_self_steps += 1;
+                cur_h_dev = out_h_dev;
+                write_to_b = !write_to_b;
+            }
+
+            let (tok, prob) = match ctx.sampler.as_deref_mut() {
+                Some(smp) => {
+                    let dist = smp.build_draft_dist_from_topk(&st.d_vals, &st.d_ids, &st.draft_rec);
+                    let t = smp.sample_from_draft_dist(&dist);
+                    let p = dist.prob_of(t) as f32;
+                    ctx.ddists[step] = dist;
+                    if st.penalty_window > 0 {
+                        st.draft_rec.push(t);
+                    }
+                    (t, p)
+                }
+                None => (st.d_ids[0], topk_top1_prob(&st.d_vals)),
+            };
+
+            let decision = if st.mtp_dynamic {
+                self.mtp_ctrl.evaluate_step(&mut session, prob, budget_k)
+            } else {
+                DraftStepDecision::Continue
+            };
+            if decision == DraftStepDecision::StopDrop {
+                break;
+            }
+            ctx.batch[step + 1] = tok;
+            st.round_probs[step] = prob;
+            k = step + 1;
+            if decision == DraftStepDecision::StopKeep {
+                break;
+            }
+        }
+        self.mtp_seq_pos = committed_mtp_pos;
+        st.last_d_self_ms = d_self_ms;
+        st.last_d_self_steps = d_self_steps;
+
+        Ok(Some(DraftedBurst {
+            k,
+            planned_k: budget_k,
+            used_lookup: false,
+        }))
+    }
+
+    fn mtp_commit_or_rollback(
+        &mut self,
+        st: &mut NemoChonkMtpState,
+        commit: &VerifyCommit<'_>,
+    ) -> Result<CommitAccounting, EngineError> {
+        let emitted = commit.emitted_tokens;
+        // The last token is the next input, even when it was an accepted stop.
+        self.rollback_gdp_after_verify(commit.pos_before, emitted.len() - 1, commit.k)?;
+        self.seq_pos = commit.pos_before + emitted.len();
+        self.cached_tokens.truncate(self.seq_pos);
+        let mut tokens = [0i32; MAX_VERIFY_M];
+        tokens[..emitted.len()].copy_from_slice(emitted);
+        st.pending = Some(PendingMtpSync::OnDeviceLastH {
+            pos_start: commit.pos_before,
+            tokens,
+            len: emitted.len(),
+        });
+        Ok(CommitAccounting::VerifyAll)
+    }
+
+    fn mtp_on_spec_round_complete(
+        &mut self,
+        st: &NemoChonkMtpState,
+        summary: &SpecRoundSummary,
+        stats: &mut SpeculativeStats,
+    ) {
+        stats.total_draft_proposed += summary.k;
+        stats.total_draft_accepted += summary.accepted;
+        stats.k_choice_counts[summary.k.min(8)] += 1;
+        self.mtp_ctrl.observe_spec_round(
+            &st.round_probs[..summary.k],
+            summary.accepted,
+            st.last_d1_ms,
+            st.last_d_self_ms,
+            st.last_d_self_steps,
+            summary.verify_ms,
+            st.last_is_probe,
+        );
+    }
+
+    fn mtp_on_target_only_step(
+        &mut self,
+        st: &NemoChonkMtpState,
+        step_ms: f64,
+        stats: &mut SpeculativeStats,
+    ) {
+        stats.k_choice_counts[0] += 1;
+        self.mtp_ctrl
+            .observe_bypass_round(step_ms, st.last_avail_k > 0);
+    }
+}
+
+impl SpecSession for (&mut NemoChonkTarget, NemoChonkMtpState) {
+    #[inline]
+    fn max_ctx(&self) -> usize {
+        self.0.max_ctx
+    }
+
+    fn draft_round(
+        &mut self,
+        ctx: &mut DraftRoundCtx<'_, '_, '_>,
+    ) -> Result<Option<DraftedBurst>, EngineError> {
+        self.0.mtp_draft_round(&mut self.1, ctx)
+    }
+
+    fn verify_batch(
+        &mut self,
+        batch: &[i32],
+        pos: usize,
+        _greedy: bool,
+        vvals: &mut [f32],
+        vids: &mut [i32],
+    ) -> Result<(), EngineError> {
+        self.0.forward_verify_topk64(batch, pos, vvals, vids)
+    }
+
+    fn commit_or_rollback(
+        &mut self,
+        commit: &VerifyCommit<'_>,
+    ) -> Result<CommitAccounting, EngineError> {
+        self.0.mtp_commit_or_rollback(&mut self.1, commit)
+    }
+
+    fn decode_target_only_step(
+        &mut self,
+        cur_tok: i32,
+        pos: usize,
+        sampler: Option<&mut xedeek_runtime::sampler::TokenSampler>,
+        recent: &[i32],
+    ) -> Result<i32, EngineError> {
+        let (target, st) = (&mut *self.0, &mut self.1);
+        // Preserve any un-synced GPU hidden state before `forward_verify_topk64` overwrites `d_last_h`.
+        if let Some(PendingMtpSync::OnDeviceLastH {
+            pos_start,
+            tokens,
+            len,
+        }) = st.pending.take()
+        {
+            let h = target.copy_last_h_slice_d2h(0, len)?;
+            st.pending = Some(PendingMtpSync::OnHost {
+                pos_start,
+                tokens: tokens[..len].to_vec(),
+                h_f16: h,
+            });
+        } else if let Some(existing) = st.pending.take() {
+            st.pending = Some(existing);
+        }
+        target.forward_verify_topk64(&[cur_tok], pos, &mut st.d_vals, &mut st.d_ids)?;
+        Ok(match sampler {
+            Some(smp) => smp.sample_from_topk(&st.d_vals, &st.d_ids, recent),
+            None => st.d_ids[0],
+        })
+    }
+
+    fn on_spec_round_complete(&mut self, summary: &SpecRoundSummary, stats: &mut SpeculativeStats) {
+        self.0.mtp_on_spec_round_complete(&self.1, summary, stats);
+    }
+
+    fn on_target_only_step(
+        &mut self,
+        step_ms: f64,
+        _emitted_tok: i32,
+        _pos_after: usize,
+        stats: &mut SpeculativeStats,
+    ) {
+        self.0.mtp_on_target_only_step(&self.1, step_ms, stats);
+    }
+
+    fn on_target_only_continue(&mut self, emitted_tok: i32) -> Result<(), EngineError> {
+        let h_new = self.0.copy_last_h_slice_d2h(0, 1)?;
+        if let Some(PendingMtpSync::OnHost { tokens, h_f16, .. }) = self.1.pending.as_mut() {
+            tokens.push(emitted_tok);
+            h_f16.extend_from_slice(&h_new);
+        }
+        Ok(())
     }
 }

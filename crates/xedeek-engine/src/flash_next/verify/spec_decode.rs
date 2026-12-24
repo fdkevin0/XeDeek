@@ -8,7 +8,7 @@ use std::time::Instant;
 use crate::policy::{AdaptiveKConfig, AdaptiveKController, ChainLookupIndex, PromptLookupIndex};
 use xedeek_hf::dir_has_embedded_mtp;
 use xedeek_runtime::api::StopTokens;
-use xedeek_runtime::sampler::{DraftDist, SamplingParams, TokenSampler};
+use xedeek_runtime::sampler::{SamplingParams, TokenSampler};
 
 use super::mtp_k::{DraftStepDecision, MtpAdaptiveKController, MtpDraftSession};
 use super::mtp_runner::{MtpDraftOutput, MtpReadoutMode, Qwen4MtpRunner, MTP_MAX_DRAFT_K};
@@ -29,8 +29,9 @@ use crate::flash_next::verify::verify_ws::{VerifyWorkspace, GPU_VERIFY_TOPK};
 use crate::flash_next::verify::{draft_step_for_model, load_dflash2_for_model};
 use crate::spec_driver::{
     clamp_spec_max_k, copy_recent_window, decode_target_only, finish_dflash2_draft, initial_recent,
-    ms_since, new_sampler_from_params, prefill_tail_len, sample_or_argmax, verify_round,
-    RoundPolicy, RoundReport, SpecIndexes,
+    ms_since, new_sampler_from_params, prefill_tail_len, run_spec_loop, sample_or_argmax,
+    CommitAccounting, DraftRoundCtx, DraftedBurst, RoundPolicy, RoundReport, SpecIndexes,
+    SpecLoopOutcome, SpecLoopState, SpecRoundSummary, SpecSession, VerifyCommit,
 };
 use crate::EngineError;
 
@@ -328,12 +329,12 @@ impl SpeculativeDecoder {
     pub(crate) fn run_decode_loop_interruptible<F, Y>(
         &mut self,
         model: &mut LoadedModel,
-        mut cur_tok: i32,
+        cur_tok: i32,
         start_pos: usize,
         max_new_tokens: usize,
         stops: StopTokens<'_>,
         sampling: &SamplingParams,
-        mut sampler: Option<&mut TokenSampler>,
+        sampler: Option<&mut TokenSampler>,
         generated: &mut Vec<i32>,
         recent: &mut Vec<i32>,
         track_metrics: bool,
@@ -366,341 +367,52 @@ impl SpeculativeDecoder {
             MtpReadoutMode::GreedyArgmax
         };
 
-        let mut pos = start_pos;
-        let mut yielded = None;
-        let mut pend_toks = [0i32; 8];
-        let mut pend_len = 0usize;
-        let mut policy = RoundPolicy::new(self.cfg.draft_conf);
-        let mut batch = [0i32; 8];
-        let mut step_probs = [0.0f32; 8];
-        let mut ddists = [DraftDist::default(); 8];
-        let mut v_vals = [0.0f32; 8 * GPU_VERIFY_TOPK];
-        let mut v_ids = [0i32; 8 * GPU_VERIFY_TOPK];
-        let mut draft_rec = Vec::new();
         let t_dec0 = Instant::now();
-
-        while generated.len() < max_new_tokens {
-            if should_yield() {
-                self.reset_draft_context(pos);
-                if let Some(pool) = model.kv_pool.as_mut() {
-                    pool.pool.truncate_to_tokens(0, pos);
-                }
-                yielded = Some((cur_tok, pos));
-                break;
-            }
-
-            let mut idx = SpecIndexes::new(&mut self.lookup, &mut self.chain_lookup, &self.cfg);
-            let rem = max_new_tokens - generated.len();
-            let mut mtp_ctrl_bypass = false;
-            let mut mtp_round_probs = [0.0f32; MTP_MAX_DRAFT_K];
-            let mut mtp_d1_ms = 0.0f64;
-            let mut mtp_d_self_ms = 0.0f64;
-            let mut mtp_d_self_steps = 0usize;
-            let mut mtp_is_probe = false;
-            let draft_round = match &mut self.backend {
-                SpeculativeBackend::Qwen4Mtp(mtp, mtp_ctrl) => {
-                    let s0 = pend_len.max(1);
-                    let ctx_k = model.max_ctx.saturating_sub(pos + 1);
-                    let m_rem = mtp.remaining_ctx();
-                    let avail_k = if m_rem >= s0 && rem >= 2 && ctx_k >= 1 {
-                        MTP_MAX_DRAFT_K.min(rem - 1).min(ctx_k).min(m_rem - s0 + 1)
-                    } else {
-                        0
-                    };
-                    if avail_k == 0 || (pend_len == 0 && !mtp.has_pending_hc()) {
-                        None
-                    } else {
-                        let (budget_k, is_probe) = mtp_ctrl.plan_max_k(avail_k);
-                        mtp_is_probe = is_probe;
-                        if budget_k == 0 {
-                            mtp_ctrl_bypass = true;
-                            None
-                        } else {
-                            let td0 = Instant::now();
-                            if !greedy {
-                                copy_recent_window(&mut draft_rec, recent, sampling.penalty_window);
-                            }
-                            let mut first = Some(if pend_len > 0 {
-                                let hc = model.ws.x_hc.addr;
-                                mtp.draft_from_verify_hc(
-                                    model,
-                                    &pend_toks[..pend_len],
-                                    hc,
-                                    mtp_readout,
-                                )?
-                            } else {
-                                mtp.draft_from_pending_hc(model, cur_tok, mtp_readout)?
-                            });
-                            mtp_d1_ms = ms_since(td0);
-                            pend_len = 0;
-                            let committed_kv = mtp.kv_len();
-                            batch[0] = cur_tok;
-                            let mut ak = 0usize;
-                            let mut session = MtpDraftSession::new();
-                            for step in 0..budget_k {
-                                let out = if let Some(o0) = first.take() {
-                                    o0
-                                } else {
-                                    let prev = batch[step];
-                                    if !mtp.is_valid_draft_token(prev) || stops.contains(prev) {
-                                        break;
-                                    }
-                                    let ts0 = Instant::now();
-                                    let o =
-                                        mtp.draft_step_from_self_hc(model, prev, mtp_readout)?;
-                                    mtp_d_self_ms += ms_since(ts0);
-                                    mtp_d_self_steps += 1;
-                                    o
-                                };
-                                let (tok, prob) = match out {
-                                    MtpDraftOutput::Greedy { tok, prob } => (tok, prob),
-                                    MtpDraftOutput::TopK64(topk) => {
-                                        let (vals, ids) = *topk;
-                                        let s = sampler.as_deref_mut().ok_or_else(|| {
-                                            EngineError::Runtime(
-                                                "TopK64 draft without sampler".into(),
-                                            )
-                                        })?;
-                                        let dist =
-                                            s.build_draft_dist_from_topk(&vals, &ids, &draft_rec);
-                                        let tok = s.sample_from_draft_dist(&dist);
-                                        let prob = dist.prob_of(tok) as f32;
-                                        ddists[step] = dist;
-                                        if sampling.penalty_window > 0 {
-                                            draft_rec.push(tok);
-                                        }
-                                        (tok, prob)
-                                    }
-                                };
-                                let decision = if mtp_dynamic {
-                                    mtp_ctrl.evaluate_step(&mut session, prob, budget_k)
-                                } else {
-                                    DraftStepDecision::Continue
-                                };
-                                if decision == DraftStepDecision::StopDrop {
-                                    break;
-                                }
-                                batch[step + 1] = tok;
-                                mtp_round_probs[step] = prob;
-                                ak = step + 1;
-                                if decision == DraftStepDecision::StopKeep {
-                                    break;
-                                }
-                            }
-                            mtp.truncate_kv(committed_kv);
-                            let dt = ms_since(td0);
-                            stats.draft_ms += dt;
-                            if track_metrics {
-                                model.step_tracker.record_draft_pass();
-                            }
-                            Some((ak, 0usize, false, dt))
-                        }
-                    }
-                }
-                SpeculativeBackend::DFlash2(df2) => {
-                    let ctx_k =
-                        clamp_spec_max_k(model.max_ctx, df2.max_ctx(), df2.block_size(), pos);
-                    if ctx_k < 1 {
-                        None
-                    } else {
-                        let max_rem = rem.min(ctx_k);
-                        let max_dk = self.cfg.draft_k.min(df2.block_size() - 1);
-                        let mut k_lu = 0;
-                        if policy.lookup_ready() {
-                            let tl0 = Instant::now();
-                            k_lu = idx.lookup_draft(
-                                max_dk,
-                                max_rem,
-                                cur_tok,
-                                &mut batch,
-                                &mut ddists,
-                                greedy,
-                            );
-                            stats.draft_ms += ms_since(tl0);
-                        }
-                        if k_lu > 0 {
-                            Some((k_lu, 0usize, true, 0.0))
-                        } else {
-                            let pk = self.adaptive_ctrl.select_k(max_rem);
-                            batch[0] = cur_tok;
-                            let td0 = Instant::now();
-                            let p =
-                                (greedy && policy.cutoff() > 0.0).then_some(&mut step_probs[..pk]);
-                            draft_step_for_model(
-                                df2,
-                                model,
-                                cur_tok,
-                                pos,
-                                pk,
-                                &mut batch[1..],
-                                p,
-                                greedy,
-                            )?;
-                            if track_metrics {
-                                model.step_tracker.record_draft_pass();
-                            }
-                            let k = finish_dflash2_draft(
-                                df2,
-                                &mut idx,
-                                sampler.as_deref_mut(),
-                                cur_tok,
-                                pk,
-                                max_rem,
-                                policy.cutoff(),
-                                sampling.penalty_window,
-                                recent,
-                                &mut draft_rec,
-                                &step_probs,
-                                &mut batch,
-                                &mut ddists,
-                            );
-                            let dt = ms_since(td0);
-                            stats.draft_ms += dt;
-                            Some((k, pk, false, dt))
-                        }
-                    }
-                }
+        let mut idx = SpecIndexes::new(&mut self.lookup, &mut self.chain_lookup, &self.cfg);
+        let (outcome, final_tok, final_pos) = {
+            let mut session = FlashNextSpecSession {
+                backend: &mut self.backend,
+                vws: &mut self.vws,
+                cfg: self.cfg,
+                adaptive_ctrl: &mut self.adaptive_ctrl,
+                model,
+                penalty_window: sampling.penalty_window,
+                track_metrics,
+                is_mtp,
+                mtp_dynamic,
+                mtp_readout,
+                policy: RoundPolicy::new(self.cfg.draft_conf),
+                pend_toks: [0i32; 8],
+                pend_len: 0,
+                step_probs: [0.0f32; 8],
+                draft_rec: Vec::new(),
+                mtp_ctrl_bypass: false,
+                mtp_round_probs: [0.0f32; MTP_MAX_DRAFT_K],
+                mtp_d1_ms: 0.0,
+                mtp_d_self_ms: 0.0,
+                mtp_d_self_steps: 0,
+                mtp_is_probe: false,
             };
-
-            let gen0 = generated.len();
-            let (accepted, hit_eos) = if let Some((k, pk, used_lu, mut d_ms)) = draft_round {
-                let vm = k + 1;
-                let tv0 = Instant::now();
-                if is_mtp && greedy {
-                    let mut am = [0i32; 8];
-                    verify_batch_argmax(model, &mut self.vws, &batch[..vm], pos, &mut am[..vm])?;
-                    for (i, &id) in am[..vm].iter().enumerate() {
-                        v_ids[i * GPU_VERIFY_TOPK] = id;
-                    }
-                } else {
-                    let vws = &mut self.vws;
-                    verify_batch_topk64(model, vws, &batch[..vm], pos, &mut v_vals, &mut v_ids)?;
-                }
-                let mut v_ms = ms_since(tv0);
-                stats.verify_ms += v_ms;
-
-                let pos0 = pos;
-                let v = verify_round(
-                    &mut idx,
-                    k,
-                    &batch,
-                    &v_vals,
-                    &v_ids,
-                    &ddists,
-                    sampler.as_deref_mut(),
-                    recent,
-                    generated,
-                    max_new_tokens,
-                    stops,
-                    cur_tok,
-                );
-                let (acc, hit_eos) = (v.accepted, v.hit_eos);
-                cur_tok = v.cur_tok;
-                let emitted = generated.len() - gen0;
-                pos += emitted;
-                if emitted > 0 {
-                    let tc0 = Instant::now();
-                    commit_verify(model, &mut self.vws, emitted)?;
-                    let el = tc0.elapsed();
-                    if track_metrics {
-                        model.step_tracker.record_commit(el);
-                    }
-                    let cms = el.as_secs_f64() * 1000.0;
-                    v_ms += cms;
-                    stats.verify_ms += cms;
-                }
-                match &mut self.backend {
-                    SpeculativeBackend::Qwen4Mtp(mtp, mtp_ctrl) => {
-                        mtp.observe_target_tokens(&generated[gen0..]);
-                        if emitted > 0 {
-                            pend_len = emitted.min(pend_toks.len());
-                            pend_toks[..pend_len]
-                                .copy_from_slice(&generated[gen0..gen0 + pend_len]);
-                        }
-                        mtp_ctrl.observe_spec_round(
-                            &mtp_round_probs[..k.min(MTP_MAX_DRAFT_K)],
-                            acc,
-                            mtp_d1_ms,
-                            mtp_d_self_ms,
-                            mtp_d_self_steps,
-                            v_ms,
-                            mtp_is_probe,
-                        );
-                        stats.k_choice_counts[k.min(stats.k_choice_counts.len() - 1)] += 1;
-                        stats.total_draft_proposed += k;
-                        stats.total_draft_accepted += acc;
-                    }
-                    SpeculativeBackend::DFlash2(df2) => {
-                        if emitted > 0 {
-                            let td0 = Instant::now();
-                            let list = model.runtime.compute()?;
-                            let aux = self.vws.d_aux_hidden_addr();
-                            df2.append_context_aux(&model.catalog, list, aux, emitted, pos0)?;
-                            let ams = ms_since(td0);
-                            d_ms += ams;
-                            stats.draft_ms += ams;
-                        }
-                        policy.observe(
-                            &mut self.adaptive_ctrl,
-                            stats,
-                            &RoundReport {
-                                used_lookup: used_lu,
-                                planned_k: pk,
-                                k,
-                                accepted: acc,
-                                all_accepted: v.all_accepted,
-                                draft_ms: d_ms,
-                                verify_ms: v_ms,
-                            },
-                        );
-                    }
-                }
-                (acc, hit_eos)
-            } else {
-                let tv0 = Instant::now();
-                // Drain any in-flight VerifyCopy EPLB promotion before M=1 decode touches slot tables or staging.
-                self.vws.wait_pending_promo(model)?;
-                let next = decode_target_only(sampler.as_deref_mut(), recent, |want_logits| {
-                    forward_single_token(model, cur_tok, pos, true, want_logits, true, false)
-                })?;
-                if let SpeculativeBackend::Qwen4Mtp(mtp, mtp_ctrl) = &mut self.backend {
-                    // A target-only step discards the pending rows even when the draft KV filled.
-                    mtp.reset_kv_for_bypass(pos);
-                    mtp.save_last_target_hc(model, 0)?;
-                    pend_len = 0;
-                    mtp.observe_target_tokens(&[next]);
-                    let step_ms = ms_since(tv0);
-                    stats.verify_ms += step_ms;
-                    mtp_ctrl.observe_bypass_round(step_ms, mtp_ctrl_bypass);
-                    stats.k_choice_counts[0] += 1;
-                } else {
-                    stats.verify_ms += ms_since(tv0);
-                }
-                idx.emit(generated, recent, !greedy, next);
-                cur_tok = next;
-                pos += 1;
-                (0, stops.contains(next))
+            let mut loop_state = SpecLoopState {
+                cur_tok,
+                cur_pos: start_pos,
+                max_gen: max_new_tokens,
+                stops,
+                sampler,
+                recent,
+                generated,
+                stats,
             };
-
-            let emitted = generated.len() - gen0;
-            stats.verify_rounds += 1;
-            stats.total_emitted += emitted;
-            if track_metrics {
-                model.step_tracker.record_accept_len(accepted);
-            }
-            if emitted > 0 {
-                if !on_batch(&generated[gen0..]) {
-                    stats.cancelled = true;
-                    break;
-                }
-                if track_metrics {
-                    model.step_tracker.mark_step_emitted();
-                }
-            }
-            if hit_eos {
-                break;
-            }
-        }
+            let out = run_spec_loop(
+                &mut session,
+                &mut idx,
+                &mut loop_state,
+                None,
+                on_batch,
+                should_yield,
+            )?;
+            (out, loop_state.cur_tok, loop_state.cur_pos)
+        };
 
         self.vws.wait_pending_promo(model)?;
         stats.decode_ms += ms_since(t_dec0);
@@ -710,7 +422,383 @@ impl SpeculativeDecoder {
                 *dst += s;
             }
         }
-        Ok(yielded)
+        Ok((outcome == SpecLoopOutcome::Yielded).then_some((final_tok, final_pos)))
+    }
+}
+
+struct FlashNextSpecSession<'a> {
+    backend: &'a mut SpeculativeBackend,
+    vws: &'a mut VerifyWorkspace,
+    cfg: SpecDecodeConfig,
+    adaptive_ctrl: &'a mut AdaptiveKController,
+    model: &'a mut LoadedModel,
+    penalty_window: usize,
+    track_metrics: bool,
+    is_mtp: bool,
+    mtp_dynamic: bool,
+    mtp_readout: MtpReadoutMode,
+    policy: RoundPolicy,
+    pend_toks: [i32; 8],
+    pend_len: usize,
+    step_probs: [f32; 8],
+    draft_rec: Vec<i32>,
+    mtp_ctrl_bypass: bool,
+    mtp_round_probs: [f32; MTP_MAX_DRAFT_K],
+    mtp_d1_ms: f64,
+    mtp_d_self_ms: f64,
+    mtp_d_self_steps: usize,
+    mtp_is_probe: bool,
+}
+
+impl SpecSession for FlashNextSpecSession<'_> {
+    #[inline]
+    fn max_ctx(&self) -> usize {
+        self.model.max_ctx
+    }
+
+    fn draft_round(
+        &mut self,
+        ctx: &mut DraftRoundCtx<'_, '_, '_>,
+    ) -> Result<Option<DraftedBurst>, EngineError> {
+        let greedy = ctx.sampler.is_none();
+        self.mtp_ctrl_bypass = false;
+        self.mtp_round_probs = [0.0f32; MTP_MAX_DRAFT_K];
+        self.mtp_d1_ms = 0.0;
+        self.mtp_d_self_ms = 0.0;
+        self.mtp_d_self_steps = 0;
+        self.mtp_is_probe = false;
+
+        match self.backend {
+            SpeculativeBackend::Qwen4Mtp(mtp, mtp_ctrl) => {
+                let s0 = self.pend_len.max(1);
+                let ctx_k = self.model.max_ctx.saturating_sub(ctx.cur_pos + 1);
+                let m_rem = mtp.remaining_ctx();
+                let avail_k = if m_rem >= s0 && ctx.rem_gen >= 2 && ctx_k >= 1 {
+                    MTP_MAX_DRAFT_K
+                        .min(ctx.rem_gen - 1)
+                        .min(ctx_k)
+                        .min(m_rem - s0 + 1)
+                } else {
+                    0
+                };
+                if avail_k == 0 || (self.pend_len == 0 && !mtp.has_pending_hc()) {
+                    return Ok(None);
+                }
+                let (budget_k, is_probe) = mtp_ctrl.plan_max_k(avail_k);
+                self.mtp_is_probe = is_probe;
+                if budget_k == 0 {
+                    self.mtp_ctrl_bypass = true;
+                    return Ok(None);
+                }
+                let td0 = Instant::now();
+                if !greedy {
+                    copy_recent_window(&mut self.draft_rec, ctx.recent, self.penalty_window);
+                }
+                let mut first = Some(if self.pend_len > 0 {
+                    let hc = self.model.ws.x_hc.addr;
+                    mtp.draft_from_verify_hc(
+                        self.model,
+                        &self.pend_toks[..self.pend_len],
+                        hc,
+                        self.mtp_readout,
+                    )?
+                } else {
+                    mtp.draft_from_pending_hc(self.model, ctx.cur_tok, self.mtp_readout)?
+                });
+                self.mtp_d1_ms = ms_since(td0);
+                self.pend_len = 0;
+                let committed_kv = mtp.kv_len();
+                ctx.batch[0] = ctx.cur_tok;
+                let mut ak = 0usize;
+                let mut session = MtpDraftSession::new();
+                for step in 0..budget_k {
+                    let out = if let Some(o0) = first.take() {
+                        o0
+                    } else {
+                        let prev = ctx.batch[step];
+                        if !mtp.is_valid_draft_token(prev) || ctx.stops.contains(prev) {
+                            break;
+                        }
+                        let ts0 = Instant::now();
+                        let o = mtp.draft_step_from_self_hc(self.model, prev, self.mtp_readout)?;
+                        self.mtp_d_self_ms += ms_since(ts0);
+                        self.mtp_d_self_steps += 1;
+                        o
+                    };
+                    let (tok, prob) = match out {
+                        MtpDraftOutput::Greedy { tok, prob } => (tok, prob),
+                        MtpDraftOutput::TopK64(topk) => {
+                            let (vals, ids) = *topk;
+                            let s = ctx.sampler.as_deref_mut().ok_or_else(|| {
+                                EngineError::Runtime("TopK64 draft without sampler".into())
+                            })?;
+                            let dist = s.build_draft_dist_from_topk(&vals, &ids, &self.draft_rec);
+                            let tok = s.sample_from_draft_dist(&dist);
+                            let prob = dist.prob_of(tok) as f32;
+                            ctx.ddists[step] = dist;
+                            if self.penalty_window > 0 {
+                                self.draft_rec.push(tok);
+                            }
+                            (tok, prob)
+                        }
+                    };
+                    let decision = if self.mtp_dynamic {
+                        mtp_ctrl.evaluate_step(&mut session, prob, budget_k)
+                    } else {
+                        DraftStepDecision::Continue
+                    };
+                    if decision == DraftStepDecision::StopDrop {
+                        break;
+                    }
+                    ctx.batch[step + 1] = tok;
+                    self.mtp_round_probs[step] = prob;
+                    ak = step + 1;
+                    if decision == DraftStepDecision::StopKeep {
+                        break;
+                    }
+                }
+                mtp.truncate_kv(committed_kv);
+                if self.track_metrics {
+                    self.model.step_tracker.record_draft_pass();
+                }
+                Ok(Some(DraftedBurst {
+                    k: ak,
+                    planned_k: 0,
+                    used_lookup: false,
+                }))
+            }
+            SpeculativeBackend::DFlash2(df2) => {
+                let ctx_k = clamp_spec_max_k(
+                    self.model.max_ctx,
+                    df2.max_ctx(),
+                    df2.block_size(),
+                    ctx.cur_pos,
+                );
+                if ctx_k < 1 {
+                    return Ok(None);
+                }
+                let max_rem = ctx.rem_gen.min(ctx_k);
+                let max_dk = self.cfg.draft_k.min(df2.block_size() - 1);
+                let mut k_lu = 0;
+                if self.policy.lookup_ready() {
+                    k_lu = ctx.idx.lookup_draft(
+                        max_dk,
+                        max_rem,
+                        ctx.cur_tok,
+                        ctx.batch,
+                        ctx.ddists,
+                        greedy,
+                    );
+                }
+                if k_lu > 0 {
+                    return Ok(Some(DraftedBurst {
+                        k: k_lu,
+                        planned_k: 0,
+                        used_lookup: true,
+                    }));
+                }
+                let pk = self.adaptive_ctrl.select_k(max_rem);
+                ctx.batch[0] = ctx.cur_tok;
+                let p =
+                    (greedy && self.policy.cutoff() > 0.0).then_some(&mut self.step_probs[..pk]);
+                draft_step_for_model(
+                    df2,
+                    self.model,
+                    ctx.cur_tok,
+                    ctx.cur_pos,
+                    pk,
+                    &mut ctx.batch[1..],
+                    p,
+                    greedy,
+                )?;
+                if self.track_metrics {
+                    self.model.step_tracker.record_draft_pass();
+                }
+                let k = finish_dflash2_draft(
+                    df2,
+                    ctx.idx,
+                    ctx.sampler.as_deref_mut(),
+                    ctx.cur_tok,
+                    pk,
+                    max_rem,
+                    self.policy.cutoff(),
+                    self.penalty_window,
+                    ctx.recent,
+                    &mut self.draft_rec,
+                    &self.step_probs,
+                    ctx.batch,
+                    ctx.ddists,
+                );
+                Ok(Some(DraftedBurst {
+                    k,
+                    planned_k: pk,
+                    used_lookup: false,
+                }))
+            }
+        }
+    }
+
+    fn verify_batch(
+        &mut self,
+        batch: &[i32],
+        pos: usize,
+        greedy: bool,
+        vvals: &mut [f32],
+        vids: &mut [i32],
+    ) -> Result<(), EngineError> {
+        let vm = batch.len();
+        if self.is_mtp && greedy {
+            let mut am = [0i32; 8];
+            verify_batch_argmax(self.model, self.vws, batch, pos, &mut am[..vm])?;
+            for (i, &id) in am[..vm].iter().enumerate() {
+                vids[i * GPU_VERIFY_TOPK] = id;
+            }
+            Ok(())
+        } else {
+            verify_batch_topk64(self.model, self.vws, batch, pos, vvals, vids)
+        }
+    }
+
+    fn commit_or_rollback(
+        &mut self,
+        commit: &VerifyCommit<'_>,
+    ) -> Result<CommitAccounting, EngineError> {
+        let emitted = commit.emitted_tokens.len();
+        let mut commit_ms = 0.0f64;
+        if emitted > 0 {
+            let tc0 = Instant::now();
+            commit_verify(self.model, self.vws, emitted)?;
+            let el = tc0.elapsed();
+            if self.track_metrics {
+                self.model.step_tracker.record_commit(el);
+            }
+            commit_ms = el.as_secs_f64() * 1000.0;
+        }
+        match self.backend {
+            SpeculativeBackend::Qwen4Mtp(mtp, _) => {
+                mtp.observe_target_tokens(commit.emitted_tokens);
+                if emitted > 0 {
+                    self.pend_len = emitted.min(self.pend_toks.len());
+                    self.pend_toks[..self.pend_len]
+                        .copy_from_slice(&commit.emitted_tokens[..self.pend_len]);
+                }
+                Ok(CommitAccounting::Split {
+                    draft_ms: 0.0,
+                    verify_ms: commit_ms,
+                })
+            }
+            SpeculativeBackend::DFlash2(df2) => {
+                let mut aux_ms = 0.0f64;
+                if emitted > 0 {
+                    let td0 = Instant::now();
+                    let list = self.model.runtime.compute()?;
+                    let aux = self.vws.d_aux_hidden_addr();
+                    df2.append_context_aux(
+                        &self.model.catalog,
+                        list,
+                        aux,
+                        emitted,
+                        commit.pos_before,
+                    )?;
+                    aux_ms = ms_since(td0);
+                }
+                Ok(CommitAccounting::Split {
+                    draft_ms: aux_ms,
+                    verify_ms: commit_ms,
+                })
+            }
+        }
+    }
+
+    fn decode_target_only_step(
+        &mut self,
+        cur_tok: i32,
+        pos: usize,
+        sampler: Option<&mut TokenSampler>,
+        recent: &[i32],
+    ) -> Result<i32, EngineError> {
+        // Drain any in-flight VerifyCopy EPLB promotion before M=1 decode touches slot tables or staging.
+        self.vws.wait_pending_promo(self.model)?;
+        let next = decode_target_only(sampler, recent, |want_logits| {
+            forward_single_token(self.model, cur_tok, pos, true, want_logits, true, false)
+        })?;
+        if let SpeculativeBackend::Qwen4Mtp(mtp, _) = self.backend {
+            // A target-only step discards the pending rows even when the draft KV filled.
+            mtp.reset_kv_for_bypass(pos);
+            mtp.save_last_target_hc(self.model, 0)?;
+            self.pend_len = 0;
+            mtp.observe_target_tokens(&[next]);
+        }
+        Ok(next)
+    }
+
+    fn on_spec_round_complete(&mut self, summary: &SpecRoundSummary, stats: &mut SpeculativeStats) {
+        match self.backend {
+            SpeculativeBackend::Qwen4Mtp(_, mtp_ctrl) => {
+                mtp_ctrl.observe_spec_round(
+                    &self.mtp_round_probs[..summary.k.min(MTP_MAX_DRAFT_K)],
+                    summary.accepted,
+                    self.mtp_d1_ms,
+                    self.mtp_d_self_ms,
+                    self.mtp_d_self_steps,
+                    summary.verify_ms,
+                    self.mtp_is_probe,
+                );
+                stats.k_choice_counts[summary.k.min(stats.k_choice_counts.len() - 1)] += 1;
+                stats.total_draft_proposed += summary.k;
+                stats.total_draft_accepted += summary.accepted;
+            }
+            SpeculativeBackend::DFlash2(_) => {
+                self.policy.observe(
+                    self.adaptive_ctrl,
+                    stats,
+                    &RoundReport {
+                        used_lookup: summary.used_lookup,
+                        planned_k: summary.planned_k,
+                        k: summary.k,
+                        accepted: summary.accepted,
+                        all_accepted: summary.all_accepted,
+                        draft_ms: summary.draft_ms,
+                        verify_ms: summary.verify_ms,
+                    },
+                );
+            }
+        }
+        if self.track_metrics {
+            self.model.step_tracker.record_accept_len(summary.accepted);
+        }
+    }
+
+    fn on_target_only_step(
+        &mut self,
+        step_ms: f64,
+        _emitted_tok: i32,
+        _pos_after: usize,
+        stats: &mut SpeculativeStats,
+    ) {
+        if let SpeculativeBackend::Qwen4Mtp(_, mtp_ctrl) = self.backend {
+            mtp_ctrl.observe_bypass_round(step_ms, self.mtp_ctrl_bypass);
+            stats.k_choice_counts[0] += 1;
+        }
+        if self.track_metrics {
+            self.model.step_tracker.record_accept_len(0);
+        }
+    }
+
+    fn on_batch_emitted(&mut self, _emitted: usize) {
+        if self.track_metrics {
+            self.model.step_tracker.mark_step_emitted();
+        }
+    }
+
+    fn on_yield(&mut self, cur_pos: usize) {
+        match self.backend {
+            SpeculativeBackend::DFlash2(d) => d.reset_context(),
+            SpeculativeBackend::Qwen4Mtp(m, _) => m.reset_context(cur_pos),
+        }
+        if let Some(pool) = self.model.kv_pool.as_mut() {
+            pool.pool.truncate_to_tokens(0, cur_pos);
+        }
     }
 }
 
