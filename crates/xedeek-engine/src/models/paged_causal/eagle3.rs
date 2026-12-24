@@ -322,18 +322,19 @@ impl Eagle3Drafter {
         )?;
         xedeek_l0::MiscKernels::new(exec.catalog).eagle3_dual_rmsnorm_concat(
             exec.list,
-            &xedeek_l0::DualRmsnormConcatArgs {
+            &xedeek_l0::Eagle3DualRmsnormConcatParams {
                 embed: self.d_eagle_emb.addr,
                 h_state: self.d_eagle_h_state.addr,
                 input_ln_w: self.w.attn_norm.addr,
                 hidden_ln_w: self.w.hidden_norm.addr,
                 qkv_in_2h: self.d_eagle_qkv_in.addr,
-                residual_out: Some(self.d_residual.addr),
-                m: m_i32,
+                residual_out: self.d_residual.addr,
                 hidden,
                 eps: self.cfg.rms_norm_eps,
-                norm_before_residual: self.cfg.norm_before_residual,
+                norm_before_residual: u32::from(self.cfg.norm_before_residual),
+                ..Default::default()
             },
+            m_i32,
             None,
             &[],
         )?;
@@ -396,23 +397,25 @@ impl Eagle3Drafter {
         let attn = AttnKernels::new(exec.catalog);
         attn.fused_qknorm_rope_kvwrite(
             exec.list,
-            self.d_qkv.addr,
-            self.w.q_norm.opt_addr(),
-            self.w.k_norm.opt_addr(),
-            self.d_rope_cos.device_addr(),
-            self.d_rope_sin.device_addr(),
-            self.d_q_rot.addr,
-            kp,
-            ks,
-            vp,
-            vs,
-            pt_addr,
+            &xedeek_l0::FusedQknormRopeKvwriteParams {
+                qkv: self.d_qkv.addr,
+                q_norm: self.w.q_norm.opt_addr().unwrap_or(0),
+                k_norm: self.w.k_norm.opt_addr().unwrap_or(0),
+                rope_cos: self.d_rope_cos.device_addr(),
+                rope_sin: self.d_rope_sin.device_addr(),
+                q_out: self.d_q_rot.addr,
+                page_table: pt_addr,
+                k_pages: kp,
+                k_scales: ks,
+                v_pages: vp,
+                v_scales: vs,
+                pos_start_imm: pos_start,
+                n_heads,
+                n_kv_heads: n_kv,
+                eps,
+                ..Default::default()
+            },
             m_i32,
-            pos_start,
-            None,
-            n_heads,
-            n_kv,
-            eps,
             is_q4,
         )?;
         let kv_bufs = xedeek_l0::PagedKvBufs {
@@ -425,18 +428,21 @@ impl Eagle3Drafter {
         if m_i32 <= 8 {
             attn.gqa_flash_decoding(
                 exec.list,
-                &xedeek_l0::GqaFlashDecodeArgs {
+                &xedeek_l0::GqaFlashDecodeParams {
                     q_rot: self.d_q_rot.addr,
-                    kv: kv_bufs,
+                    k_pages: kp,
+                    k_scales: ks,
+                    v_pages: vp,
+                    v_scales: vs,
+                    page_table: pt_addr,
                     attn_out: self.d_attn_out.addr,
                     m: m_i32,
                     pos_start_imm: pos_start,
-                    pos_start_dev: None,
                     n_heads,
                     n_kv_heads: n_kv,
-                    kv_cap: 0,
-                    is_q4,
+                    ..Default::default()
                 },
+                is_q4,
                 None,
                 &[],
             )?;

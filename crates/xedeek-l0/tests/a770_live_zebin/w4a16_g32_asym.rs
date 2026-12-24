@@ -6,9 +6,8 @@ use xedeek_core::quant::w4a16_g32_asym::{
     interleave_w4a16_g32_asym_gate_up, quantize_pack_w4a16_g32_asym, ref_gemm_w4a16_g32_asym,
 };
 use xedeek_l0::{
-    MoeDownReduceArgs, MoeKernels, MoeW4a16G32AsymDownAccumArgs,
-    MoeW4a16G32AsymDownGroupedStage1Args, MoeW4a16G32AsymGateUpArgs,
-    MoeW4a16G32AsymGateUpGroupedArgs, PinnedHostBuffer, W4a16G32AsymKernels,
+    MoeDownReduceArgs, MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeKernels,
+    MoeM1DownAccumParams, MoeM1GateUpParams, PinnedHostBuffer, W4a16G32AsymKernels,
 };
 
 use crate::harness::{cpu_softcap, f16_bits, f16_vec, f32_vec, sigmoid, silu, GpuTestCtx};
@@ -210,38 +209,39 @@ fn run_moe_m1_and_grouped_suite(g: &mut GpuTestCtx) {
         let c = g.rt.compute().unwrap();
         moe.moe_w4a16_g32_asym_gate_up_swiglu(
             c,
-            &MoeW4a16G32AsymGateUpArgs {
+            &MoeM1GateUpParams {
                 x: d_x.addr,
                 experts_qw: d_gu_qw.addr,
-                experts_sm: d_gu_sm.addr,
+                experts_sc: d_gu_sm.addr,
                 active_expert_ids: d_slots.addr,
                 out_mid: d_mid.addr,
-                num_active: TOP_K as i32,
                 inter: INTER as i32,
-                hidden: HIDDEN as i32,
-                gate_cap,
-                up_cap,
-                split_k: 0,
+                act_p0: gate_cap,
+                act_p1: up_cap,
+                ..Default::default()
             },
+            (TOP_K as i32, HIDDEN as i32),
+            0,
             None,
             &[],
         )
         .unwrap();
         moe.moe_w4a16_g32_asym_down_accum(
             c,
-            &MoeW4a16G32AsymDownAccumArgs {
+            &MoeM1DownAccumParams {
                 x_mid: d_mid.addr,
                 experts_qw: d_dn_qw.addr,
-                experts_sm: d_dn_sm.addr,
+                experts_sc: d_dn_sm.addr,
                 active_expert_ids: d_slots.addr,
                 active_expert_weights: d_wts.addr,
+                residual_add: d_res.addr,
                 y: d_y.addr,
                 num_active: TOP_K as i32,
                 hidden: HIDDEN as i32,
                 inter: INTER as i32,
-                residual_add: Some(d_res.addr),
-                split_k: 0,
+                ..Default::default()
             },
+            0,
             None,
             &[],
         )
@@ -276,38 +276,39 @@ fn run_moe_m1_and_grouped_suite(g: &mut GpuTestCtx) {
         let c = g.rt.compute().unwrap();
         moe.moe_w4a16_g32_asym_gate_up_swiglu(
             c,
-            &MoeW4a16G32AsymGateUpArgs {
+            &MoeM1GateUpParams {
                 x: d_x.addr,
                 experts_qw: ind_gu_qw,
-                experts_sm: ind_gu_sm,
+                experts_sc: ind_gu_sm,
                 active_expert_ids: d_ind_slots.addr,
                 out_mid: d_ind_mid.addr,
-                num_active: TOP_K as i32,
                 inter: INTER as i32,
-                hidden: HIDDEN as i32,
-                gate_cap,
-                up_cap,
-                split_k: 0,
+                act_p0: gate_cap,
+                act_p1: up_cap,
+                ..Default::default()
             },
+            (TOP_K as i32, HIDDEN as i32),
+            0,
             None,
             &[],
         )
         .unwrap();
         moe.moe_w4a16_g32_asym_down_accum(
             c,
-            &MoeW4a16G32AsymDownAccumArgs {
+            &MoeM1DownAccumParams {
                 x_mid: d_ind_mid.addr,
                 experts_qw: ind_dn_qw,
-                experts_sm: ind_dn_sm,
+                experts_sc: ind_dn_sm,
                 active_expert_ids: d_ind_slots.addr,
                 active_expert_weights: d_wts.addr,
+                residual_add: d_res.addr,
                 y: d_ind_y.addr,
                 num_active: TOP_K as i32,
                 hidden: HIDDEN as i32,
                 inter: INTER as i32,
-                residual_add: Some(d_res.addr),
-                split_k: 0,
+                ..Default::default()
             },
+            0,
             None,
             &[],
         )
@@ -362,18 +363,22 @@ fn run_moe_m1_and_grouped_suite(g: &mut GpuTestCtx) {
         let c = g.rt.compute().unwrap();
         moe.moe_w4a16_g32_asym_gate_up_swiglu_grouped(
             c,
-            &MoeW4a16G32AsymGateUpGroupedArgs {
+            &MoeGroupedGateUpParams {
                 x: d_xm.addr,
                 experts_qw: d_gu_qw.addr,
-                experts_sm: d_gu_sm.addr,
-                groups: group_bufs,
+                experts_sc: d_gu_sm.addr,
+                group_slots: group_bufs.slots,
+                group_tok_cnt: group_bufs.tok_cnt,
+                group_tok_ids: group_bufs.tok_ids,
+                group_pair_ids: group_bufs.pair_ids,
                 out_mid: d_mid_grp.addr,
                 num_groups: meta.slots.len() as i32,
                 group_stride: M as i32,
                 inter: INTER as i32,
                 hidden: HIDDEN as i32,
-                gate_cap,
-                up_cap,
+                act_p0: gate_cap,
+                act_p1: up_cap,
+                ..Default::default()
             },
             None,
             &[],
@@ -381,16 +386,20 @@ fn run_moe_m1_and_grouped_suite(g: &mut GpuTestCtx) {
         .unwrap();
         moe.moe_w4a16_g32_asym_down_grouped_accum(
             c,
-            &MoeW4a16G32AsymDownGroupedStage1Args {
+            &MoeGroupedDownStage1Params {
                 x_mid: d_mid_grp.addr,
                 experts_qw: d_dn_qw.addr,
-                experts_sm: d_dn_sm.addr,
-                groups: group_bufs,
+                experts_sc: d_dn_sm.addr,
+                group_slots: group_bufs.slots,
+                group_tok_cnt: group_bufs.tok_cnt,
+                group_pair_ids: group_bufs.pair_ids,
+                group_tok_wts: group_bufs.tok_wts,
                 pair_out_half: d_pair_out.addr,
                 num_groups: meta.slots.len() as i32,
                 group_stride: M as i32,
                 hidden: HIDDEN as i32,
                 inter: INTER as i32,
+                ..Default::default()
             },
             &MoeDownReduceArgs {
                 pair_out_half: d_pair_out.addr,

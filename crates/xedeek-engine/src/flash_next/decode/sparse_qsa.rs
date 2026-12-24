@@ -1,6 +1,9 @@
 //! Native `> qsa_vram_cap_tokens` zero-sync USM sparse QSA execution and straddle migration helpers.
 
-use xedeek_l0::{AttnGateType, AttnKernels, QsaIndexerLaunchParams};
+use xedeek_l0::{
+    AttnGateType, AttnKernels, GqaSparseDecode256Params, QknormPropeKvwriteParams,
+    QsaIndexerScoreTopkParams,
+};
 
 use crate::flash_next::model_types::{DevSlice, LoadedModel, QsaLayerDeviceWeights};
 use crate::flash_next::prep::budget::MAX_VERIFY_M;
@@ -53,26 +56,27 @@ fn run_qsa_indexer_batched(
         compress,
         eps,
     )?;
-    let lp = QsaIndexerLaunchParams {
-        compress,
-        budget: budget as i32,
-        ..Default::default()
-    };
     attn.qsa_indexer_score_topk_batched(
         list,
-        ws.qsa_q_idx.addr,
-        call.k_idx_cache.addr,
-        Some(ws.qsa_k_idx_causal.addr),
-        qsa.idx_wt.opt_addr(),
-        ws.qsa_scores.addr,
-        ws.qsa_indices.addr,
-        ws.qsa_count.addr,
-        m,
-        max_blocks,
-        budget as i32,
-        pos,
-        None,
-        lp,
+        &QsaIndexerScoreTopkParams {
+            q_idx: ws.qsa_q_idx.addr,
+            k_idx: call.k_idx_cache.addr,
+            k_idx_causal: ws.qsa_k_idx_causal.addr,
+            head_weights: qsa.idx_wt.opt_addr().unwrap_or(0),
+            scores_scratch: ws.qsa_scores.addr,
+            out_indices: ws.qsa_indices.addr,
+            out_count: ws.qsa_count.addr,
+            m,
+            pos_start_imm: pos,
+            compress,
+            budget: budget as i32,
+            score_stride: max_blocks,
+            out_stride: budget as i32,
+            use_relu: 1,
+            scale: 1.0 / (128.0_f32).sqrt(),
+            ..Default::default()
+        },
+        0,
     )?;
     Ok(())
 }
@@ -90,23 +94,27 @@ fn launch_qknorm_prope_kvwrite(
     );
     let (rc, rs) = model.rope_addrs();
     let list = model.runtime.compute()?;
-    xedeek_l0::AttnKernels::new(&model.catalog).qknorm_prope_kvwrite(
+    AttnKernels::new(&model.catalog).qknorm_prope_kvwrite(
         list,
-        &xedeek_l0::QknormPropeKvwriteArgs {
+        &QknormPropeKvwriteParams {
             qkv: call.qkv,
-            q_norm: qsa.q_norm.opt_addr(),
-            k_norm: qsa.k_norm.opt_addr(),
+            q_norm: qsa.q_norm.opt_addr().unwrap_or(0),
+            k_norm: qsa.k_norm.opt_addr().unwrap_or(0),
             rope_cos: rc,
             rope_sin: rs,
             q_out: call.target.q_rot,
-            kv: dst.to_paged_kv_bufs(),
-            m: call.m as i32,
+            k_pages: dst.p[0],
+            k_scales: dst.p[1],
+            v_pages: dst.p[2],
+            v_scales: dst.p[3],
+            page_table: dst.pt,
             pos_start_imm: call.pos_start as i32,
-            pos_start_dev: None,
             n_heads,
             n_kv_heads: n_kv,
             eps,
+            ..Default::default()
         },
+        call.m as i32,
         None,
         &[],
     )?;
@@ -297,21 +305,26 @@ fn run_in_vram_sparse_qsa_impl(
     launch_qknorm_prope_kvwrite(model, qsa, call, vram)?;
     run_qsa_indexer_batched(model, qsa, call, budget)?;
     let list = model.runtime.compute()?;
-    xedeek_l0::AttnKernels::new(&model.catalog).gqa_sparse_decode_256_split(
+    AttnKernels::new(&model.catalog).gqa_sparse_decode_256_split(
         list,
-        &xedeek_l0::GqaSparseDecode256Args {
+        &GqaSparseDecode256Params {
             q_rot: t.q_rot,
-            attn_gate: t.gate,
-            kv: vram.to_paged_kv_bufs(),
+            attn_gate: t.gate.unwrap_or(0),
+            k_pages: vram.p[0],
+            k_scales: vram.p[1],
+            v_pages: vram.p[2],
+            v_scales: vram.p[3],
+            page_table: vram.pt,
             row_slots: model.ws.qsa_indices.addr,
             row_counts: model.ws.qsa_count.addr,
-            row_slot_stride: budget as i32,
-            attn_out: t.attn_out,
+            out: t.attn_out,
             m: call.m as i32,
             n_heads: t.n_heads,
             n_kv_heads: t.n_kv,
-            gate_type: t.gate_type,
+            row_slot_stride: budget as i32,
+            ..Default::default()
         },
+        t.gate_type,
         model.ws.gqa_split_scratch.addr,
         None,
         &[],

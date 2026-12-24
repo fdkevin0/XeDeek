@@ -504,21 +504,25 @@ impl Qwen4MtpRunner {
         let pl = pos_local as i32;
         attn.qknorm_prope_kvwrite(
             list,
-            &xedeek_l0::QknormPropeKvwriteArgs {
+            &xedeek_l0::QknormPropeKvwriteParams {
                 qkv,
-                q_norm: w.q_norm.opt_addr(),
-                k_norm: w.k_norm.opt_addr(),
+                q_norm: w.q_norm.opt_addr().unwrap_or(0),
+                k_norm: w.k_norm.opt_addr().unwrap_or(0),
                 rope_cos: ws.rope_cos.addr,
                 rope_sin: ws.rope_sin.addr,
                 q_out: qr,
-                kv,
-                m: mi,
+                k_pages: kv.k_pages,
+                k_scales: kv.k_scales,
+                v_pages: kv.v_pages,
+                v_scales: kv.v_scales,
+                page_table: kv.page_table,
                 pos_start_imm: pl,
-                pos_start_dev: None,
                 n_heads: nh,
                 n_kv_heads: nkv,
                 eps,
+                ..Default::default()
             },
+            mi,
             None,
             ev,
         )?;

@@ -278,52 +278,56 @@ fn dispatch_paged_gqa_128_slot<S: ComputeSink + ?Sized>(
     let attn = AttnKernels::new(catalog);
     attn.fused_qknorm_rope_kvwrite(
         sink,
-        qkv_a,
-        ctx.q_norm,
-        ctx.k_norm,
-        ctx.cos_addr,
-        ctx.sin_addr,
-        qrot_a,
-        ctx.kp,
-        ctx.ks,
-        ctx.vp,
-        ctx.vs,
-        pt,
+        &xedeek_l0::FusedQknormRopeKvwriteParams {
+            qkv: qkv_a,
+            q_norm: ctx.q_norm.unwrap_or(0),
+            k_norm: ctx.k_norm.unwrap_or(0),
+            rope_cos: ctx.cos_addr,
+            rope_sin: ctx.sin_addr,
+            q_out: qrot_a,
+            page_table: pt,
+            k_pages: ctx.kp,
+            k_scales: ctx.ks,
+            v_pages: ctx.vp,
+            v_scales: ctx.vs,
+            pos_start_imm: pos,
+            n_heads: ctx.n_heads,
+            n_kv_heads: ctx.n_kv,
+            eps: ctx.eps,
+            ..Default::default()
+        },
         count,
-        pos,
-        None,
-        ctx.n_heads,
-        ctx.n_kv,
-        ctx.eps,
         ctx.is_q4,
     )?;
-    let kv_bufs = xedeek_l0::PagedKvBufs {
-        k_pages: ctx.kp,
-        k_scales: ctx.ks,
-        v_pages: ctx.vp,
-        v_scales: ctx.vs,
-        page_table: pt,
-    };
-    let attn = AttnKernels::new(catalog);
     if count <= 8 {
         attn.gqa_flash_decoding(
             sink,
-            &xedeek_l0::GqaFlashDecodeArgs {
+            &xedeek_l0::GqaFlashDecodeParams {
                 q_rot: qrot_a,
-                kv: kv_bufs,
+                k_pages: ctx.kp,
+                k_scales: ctx.ks,
+                v_pages: ctx.vp,
+                v_scales: ctx.vs,
+                page_table: pt,
                 attn_out: out_a,
                 m: count,
                 pos_start_imm: pos,
-                pos_start_dev: None,
                 n_heads: ctx.n_heads,
                 n_kv_heads: ctx.n_kv,
-                kv_cap: 0,
-                is_q4: ctx.is_q4,
+                ..Default::default()
             },
+            ctx.is_q4,
             None,
             &[],
         )?;
     } else {
+        let kv_bufs = xedeek_l0::PagedKvBufs {
+            k_pages: ctx.kp,
+            k_scales: ctx.ks,
+            v_pages: ctx.vp,
+            v_scales: ctx.vs,
+            page_table: pt,
+        };
         attn.gqa_xmx_prefill_128(
             sink,
             &xedeek_l0::GqaXmxPrefill128Args {

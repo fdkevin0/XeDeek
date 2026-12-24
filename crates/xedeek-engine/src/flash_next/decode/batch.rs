@@ -84,23 +84,24 @@ fn run_batch_gdn_mixer(
         )?;
         xedeek_l0::GdnKernels::new(&model.catalog).gdn_recurrent_step(
             list,
-            &xedeek_l0::GdnRecurrentArgs {
+            &xedeek_l0::GdnRecurrentBatchedParams {
                 qkv_conv: qkv_conv_bi,
-                z: z_bi,
+                z: z_bi.unwrap_or(0),
                 a: a_bi,
                 b: b_bi,
                 a_log: gdn.a_log.addr,
                 dt_bias: gdn.dt_bias.addr,
                 norm_w: gdn.norm_w.addr,
-                rec_state: rec_states[bi],
+                rec_src: rec_states[bi],
                 out: out_bi,
                 m: 1,
-                num_k_heads: gdn_kh,
                 num_v_heads: gdn_vh as i32,
                 eps,
                 q_scale: gdn_q_scale,
-                gate_type: gdn_gate_type,
+                ..Default::default()
             },
+            gdn_kh,
+            gdn_gate_type,
             None,
             &[],
         )?;

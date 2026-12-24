@@ -629,32 +629,28 @@ fn moe_ops_w3_w4_down_reduce_and_meta() {
     let sh_out = sink.alloc("sh_out", 16_384).unwrap();
     let sh_post = sink.alloc("sh_post", 1_024).unwrap();
     let slot_tbl = sink.alloc("slot_tbl", 4_096).unwrap();
-    let groups = MoeGroupBufs {
-        slots: sink.alloc("g_slots", 4_096).unwrap(),
-        tok_cnt: sink.alloc("g_cnt", 4_096).unwrap(),
-        tok_ids: sink.alloc("g_ids", 4_096).unwrap(),
-        pair_ids: sink.alloc("g_pairs", 4_096).unwrap(),
-        tok_wts: sink.alloc("g_wts", 4_096).unwrap(),
-    };
+    let g_slots = sink.alloc("g_slots", 4_096).unwrap();
+    let g_cnt = sink.alloc("g_cnt", 4_096).unwrap();
+    let g_ids = sink.alloc("g_ids", 4_096).unwrap();
+    let g_pairs = sink.alloc("g_pairs", 4_096).unwrap();
+    let g_wts = sink.alloc("g_wts", 4_096).unwrap();
     let tok_hot_cnt = sink.alloc("tok_hot_cnt", 1_024).unwrap();
     let tok_hot_pair_ids = sink.alloc("tok_hot_pair_ids", 4_096).unwrap();
 
     // W3A16 gate-up without softcap vs with softcap (+2 f32 args).
     moe.moe_w3a16_gate_up_swiglu(
         &mut sink,
-        &MoeW3a16GateUpArgs {
+        &MoeM1GateUpParams {
             x,
             experts_qw: qw,
             experts_sc: sc,
             active_expert_ids: ids,
             out_mid: mid,
-            num_active: 8,
             inter: 1024,
-            hidden: 2048,
-            gate_cap: 0.0,
-            up_cap: 0.0,
-            split_k: 0,
+            ..Default::default()
         },
+        (8, 2048),
+        0,
         None,
         &[],
     )
@@ -671,19 +667,19 @@ fn moe_ops_w3_w4_down_reduce_and_meta() {
 
     moe.moe_w3a16_gate_up_swiglu(
         &mut sink,
-        &MoeW3a16GateUpArgs {
+        &MoeM1GateUpParams {
             x,
             experts_qw: qw,
             experts_sc: sc,
             active_expert_ids: ids,
             out_mid: mid,
-            num_active: 8,
             inter: 1024,
-            hidden: 2048,
-            gate_cap: 7.0,
-            up_cap: 7.0,
-            split_k: 4,
+            act_p0: 7.0,
+            act_p1: 7.0,
+            ..Default::default()
         },
+        (8, 2048),
+        4,
         None,
         &[],
     )
@@ -707,49 +703,27 @@ fn moe_ops_w3_w4_down_reduce_and_meta() {
     );
 
     // W4A16 down accum valid split_k=4 and invalid split_k=3.
-    moe.moe_w4a16_down_accum(
-        &mut sink,
-        &MoeW4a16DownAccumArgs {
-            x_mid: mid,
-            experts_qw: qw,
-            experts_sc: sc,
-            active_expert_ids: ids,
-            active_expert_weights: wts,
-            y,
-            num_active: 8,
-            hidden: 2048,
-            inter: 1024,
-            residual_add: None,
-            split_k: 4,
-        },
-        None,
-        &[],
-    )
-    .unwrap();
+    let w4_dn = MoeM1DownAccumParams {
+        x_mid: mid,
+        experts_qw: qw,
+        experts_sc: sc,
+        active_expert_ids: ids,
+        active_expert_weights: wts,
+        y,
+        num_active: 8,
+        hidden: 2048,
+        inter: 1024,
+        ..Default::default()
+    };
+    moe.moe_w4a16_down_accum(&mut sink, &w4_dn, 4, None, &[])
+        .unwrap();
     assert!(sink
         .last_launch()
         .unwrap()
         .kernel_name
         .contains("launch_moe_down_accum_implILi4EE"));
     assert!(moe
-        .moe_w4a16_down_accum(
-            &mut sink,
-            &MoeW4a16DownAccumArgs {
-                x_mid: mid,
-                experts_qw: qw,
-                experts_sc: sc,
-                active_expert_ids: ids,
-                active_expert_weights: wts,
-                y,
-                num_active: 8,
-                hidden: 2048,
-                inter: 1024,
-                residual_add: None,
-                split_k: 3,
-            },
-            None,
-            &[],
-        )
+        .moe_w4a16_down_accum(&mut sink, &w4_dn, 3, None, &[])
         .is_err());
 
     // Stage 2 reduce switches between vec64 (hidden % 64 == 0, local=8) and vec16 (local=16).
@@ -797,7 +771,7 @@ fn moe_ops_w3_w4_down_reduce_and_meta() {
     // HC inject + prefill hot meta builder.
     moe.moe_w4a16_down_accum_hc_inject(
         &mut sink,
-        &MoeDownAccumHcInjectArgs {
+        &MoeW4a16DownAccumHcInjectParams {
             x_mid: mid,
             experts_qw: qw,
             experts_sc: sc,
@@ -805,14 +779,14 @@ fn moe_ops_w3_w4_down_reduce_and_meta() {
             active_expert_weights: wts,
             x_hc,
             mlp_post,
-            shared_out: Some(sh_out),
-            sh_post: Some(sh_post),
-            shared_dn: None,
+            shared_out: sh_out,
+            sh_post,
             num_active: 8,
             hidden: 2048,
             inter: 1024,
-            split_k: 2,
+            ..Default::default()
         },
+        2,
         None,
         &[],
     )
@@ -825,12 +799,16 @@ fn moe_ops_w3_w4_down_reduce_and_meta() {
 
     moe.moe_build_prefill_hot_meta_dev(
         &mut sink,
-        &MoeBuildPrefillHotMetaArgs {
+        &MoeBuildPrefillHotMetaParams {
             d_routed_ids: ids,
             d_routed_wts: wts,
-            d_k_eff: None,
+            d_k_eff: 0,
             d_slot_table_layer: slot_tbl,
-            groups,
+            group_slots: g_slots,
+            group_tok_cnt: g_cnt,
+            group_tok_ids: g_ids,
+            group_pair_ids: g_pairs,
+            group_tok_wts: g_wts,
             tok_hot_cnt,
             tok_hot_pair_ids,
             m: 16,
@@ -871,28 +849,25 @@ fn attn_ops_prope_gqa256_split_and_flash() {
         )
         .unwrap();
 
-    // QK-norm + Partial RoPE + KV write (with vs without QK-norm changes arg count by 3).
-    attn.qknorm_prope_kvwrite(
-        &mut sink,
-        &QknormPropeKvwriteArgs {
-            qkv,
-            q_norm: None,
-            k_norm: None,
-            rope_cos: cos,
-            rope_sin: sin,
-            q_out,
-            kv,
-            m: 2,
-            pos_start_imm: 32,
-            pos_start_dev: None,
-            n_heads: 16,
-            n_kv_heads: 2,
-            eps: 1e-6,
-        },
-        None,
-        &[],
-    )
-    .unwrap();
+    // QK-norm + Partial RoPE + KV write (with vs without QK-norm).
+    let mut prope = QknormPropeKvwriteParams {
+        qkv,
+        rope_cos: cos,
+        rope_sin: sin,
+        q_out,
+        k_pages: kv.k_pages,
+        k_scales: kv.k_scales,
+        v_pages: kv.v_pages,
+        v_scales: kv.v_scales,
+        page_table: kv.page_table,
+        pos_start_imm: 32,
+        n_heads: 16,
+        n_kv_heads: 2,
+        eps: 1e-6,
+        ..Default::default()
+    };
+    attn.qknorm_prope_kvwrite(&mut sink, &prope, 2, None, &[])
+        .unwrap();
     let no_norm_len = sink.last_launch().unwrap().args.len();
     assert!(sink
         .last_launch()
@@ -900,27 +875,10 @@ fn attn_ops_prope_gqa256_split_and_flash() {
         .kernel_name
         .contains("prope_kvwrite_implILb0EE"));
 
-    attn.qknorm_prope_kvwrite(
-        &mut sink,
-        &QknormPropeKvwriteArgs {
-            qkv,
-            q_norm: Some(q_norm),
-            k_norm: Some(k_norm),
-            rope_cos: cos,
-            rope_sin: sin,
-            q_out,
-            kv,
-            m: 2,
-            pos_start_imm: 32,
-            pos_start_dev: None,
-            n_heads: 16,
-            n_kv_heads: 2,
-            eps: 1e-6,
-        },
-        None,
-        &[],
-    )
-    .unwrap();
+    prope.q_norm = q_norm;
+    prope.k_norm = k_norm;
+    attn.qknorm_prope_kvwrite(&mut sink, &prope, 2, None, &[])
+        .unwrap();
     assert_eq!(no_norm_len, 1);
     assert_eq!(sink.last_launch().unwrap().args.len(), 1);
     assert_eq!(
@@ -998,18 +956,21 @@ fn attn_ops_prope_gqa256_split_and_flash() {
     // Dense FlashDecoding (Q8 vs Q4) and XMX prefill 128.
     attn.gqa_flash_decoding(
         &mut sink,
-        &GqaFlashDecodeArgs {
+        &GqaFlashDecodeParams {
             q_rot: q_out,
-            kv,
+            k_pages: kv.k_pages,
+            k_scales: kv.k_scales,
+            v_pages: kv.v_pages,
+            v_scales: kv.v_scales,
+            page_table: kv.page_table,
             attn_out,
             m: 1,
             pos_start_imm: 128,
-            pos_start_dev: None,
             n_heads: 16,
             n_kv_heads: 4,
-            kv_cap: 0,
-            is_q4: true,
+            ..Default::default()
         },
+        true,
         None,
         &[],
     )

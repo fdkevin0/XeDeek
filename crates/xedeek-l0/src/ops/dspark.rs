@@ -57,18 +57,6 @@ define_args! {
         "Starting sequence position (`>= 0`)." pos_start: i32,
     }
 
-    /// Typed arguments for [`LoopKernels::inkling_dspark_init_block`].
-    pub struct DsparkInitBlockArgs {
-        "Pinned host/device token embedding table." h_embed_tokens: u64,
-        "Embedding RMSNorm weights." embed_norm: u64,
-        "Learned mask embedding vector." mask_embed: u64,
-        "Anchor token ID (`>= 0`)." anchor_tok: i32,
-        "Output block activation buffer `[block_size, hidden]` FP16." block_x: u64,
-        "Block size (`1..=8`)." block_size: i32,
-        "Hidden dimension (`> 0`, `% 16 == 0`)." hidden: i32,
-        "RMSNorm epsilon." eps: f32,
-    }
-
     /// Typed arguments for [`LoopKernels::inkling_dspark_block_qk_rope`].
     pub struct DsparkBlockQkRopeArgs {
         "In-place block QKV buffer `[block_size, q_dim + 2 * kv_dim]` FP16." qkv: u64,
@@ -81,21 +69,6 @@ define_args! {
         "Number of KV heads (`> 0`, divides `n_heads`)." n_kv: i32,
         "Per-head dimension (`128`)." head_dim: i32,
         "RMSNorm epsilon." eps: f32,
-        "Starting sequence position (`>= 0`)." pos_start: i32,
-    }
-
-    /// Typed arguments for [`LoopKernels::inkling_dspark_attn`].
-    pub struct DsparkAttnArgs {
-        "Prepared block QKV buffer `[block_size, q_dim + 2 * kv_dim]` FP16." qkv: u64,
-        "Cached context K buffer." k_cache: u64,
-        "Cached context V buffer." v_cache: u64,
-        "Output attention buffer `[block_size, q_dim]` FP16." attn_out: u64,
-        "Block size (`1..=8`)." block_size: i32,
-        "Number of query heads (`> 0`)." n_heads: i32,
-        "Number of KV heads (`> 0`, divides `n_heads`)." n_kv: i32,
-        "Per-head dimension (`128`)." head_dim: i32,
-        "KV cache slot capacity (`> 0`)." cap: i32,
-        "Maximum context window (`>= 0`)." max_win: i32,
         "Starting sequence position (`>= 0`)." pos_start: i32,
     }
 
@@ -112,16 +85,6 @@ define_args! {
         "Hidden dimension (`> 0`, `% 64 == 0`)." hidden: i32,
         "Markov RNN rank (`256`)." rank: i32,
         "Starting sequence position (`>= 0`)." pos_start: i32,
-    }
-
-    /// Typed arguments for [`LoopKernels::inkling_dspark_topk256_f16`].
-    pub struct DsparkTopk256F16Args {
-        "Input FP16 base logits `[num_drafts, vocab_stride]`." base_logits_f16: u64,
-        "Output candidate logit values `[num_drafts, 256]` FP32." cand_val: u64,
-        "Output candidate token IDs `[num_drafts, 256]` i32." cand_tok: u64,
-        "Number of draft tokens (`1..=7`)." num_drafts: i32,
-        "Row stride of `base_logits_f16`." vocab_stride: i32,
-        "Active vocabulary range (`1..=vocab_stride`)." argmax_vocab: i32,
     }
 
     /// Typed arguments for [`LoopKernels::inkling_dspark_markov_step`].
@@ -256,31 +219,23 @@ impl LoopKernels<'_> {
     pub fn inkling_dspark_init_block<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &DsparkInitBlockArgs,
+        p: &DsparkInitBlockParams,
+        block_size: i32,
     ) -> L0Result<()> {
         ensure_l0_arg!(
             p.anchor_tok >= 0
-                && (1..=DSPARK_BLOCK_SIZE as i32).contains(&p.block_size)
+                && (1..=DSPARK_BLOCK_SIZE as i32).contains(&block_size)
                 && p.hidden > 0
                 && p.hidden % 16 == 0,
-            "inkling_dspark_init_block invalid: anchor={}, B={}, hidden={}",
+            "inkling_dspark_init_block invalid: anchor={}, B={block_size}, hidden={}",
             p.anchor_tok,
-            p.block_size,
             p.hidden
         );
-        let params = DsparkInitBlockParams {
-            h_embed_tokens: p.h_embed_tokens,
-            embed_norm: p.embed_norm,
-            mask_embed: p.mask_embed,
-            block_x: p.block_x,
-            anchor_tok: p.anchor_tok,
-            hidden: p.hidden,
-            eps: p.eps,
-            pad: 0,
-        };
+        let mut params = *p;
+        params.pad = 0;
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_dspark_init_block"]),
-            1d(16, p.block_size),
+            1d(16, block_size),
             [pod: &params.to_le_bytes()]
         )
     }
@@ -306,7 +261,7 @@ impl LoopKernels<'_> {
     pub fn inkling_dspark_attn<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &DsparkAttnArgs,
+        p: &DsparkAttnParams,
     ) -> L0Result<()> {
         let (q_dim, kv_dim) = block_dims(p.block_size, p.n_heads, p.n_kv, p.head_dim, p.pos_start)?;
         ensure_l0_arg!(
@@ -316,24 +271,12 @@ impl LoopKernels<'_> {
             p.max_win,
             p.pos_start
         );
-        let params = DsparkAttnParams {
-            qkv: p.qkv,
-            k_cache: p.k_cache,
-            v_cache: p.v_cache,
-            attn_out: p.attn_out,
-            block_size: p.block_size,
-            n_heads: p.n_heads,
-            n_kv: p.n_kv,
-            gqa_ratio: p.n_heads / p.n_kv,
-            head_dim: p.head_dim,
-            q_dim,
-            kv_dim,
-            qkv_stride: q_dim + 2 * kv_dim,
-            cap: p.cap,
-            max_win: p.max_win,
-            pos_start: p.pos_start,
-            pad: 0,
-        };
+        let mut params = *p;
+        params.gqa_ratio = p.n_heads / p.n_kv;
+        params.q_dim = q_dim;
+        params.kv_dim = kv_dim;
+        params.qkv_stride = q_dim + 2 * kv_dim;
+        params.pad = 0;
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_dspark_attn"]),
             1d(1, p.block_size * p.n_heads),
@@ -383,27 +326,20 @@ impl LoopKernels<'_> {
     pub fn inkling_dspark_topk256_f16<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &DsparkTopk256F16Args,
+        p: &DsparkTopk256F16Params,
+        num_drafts: i32,
     ) -> L0Result<()> {
         ensure_l0_arg!(
-            (1..=DSPARK_MAX_DRAFTS as i32).contains(&p.num_drafts)
+            (1..=DSPARK_MAX_DRAFTS as i32).contains(&num_drafts)
                 && (1..=p.vocab_stride).contains(&p.argmax_vocab),
-            "inkling_dspark_topk256 invalid: drafts={}, stride={}, vocab={}",
-            p.num_drafts,
+            "inkling_dspark_topk256 invalid: drafts={num_drafts}, stride={}, vocab={}",
             p.vocab_stride,
             p.argmax_vocab
         );
-        let params = DsparkTopk256F16Params {
-            base_logits_f16: p.base_logits_f16,
-            cand_val: p.cand_val,
-            cand_tok: p.cand_tok,
-            vocab_stride: p.vocab_stride,
-            argmax_vocab: p.argmax_vocab,
-        };
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_dspark_topk256_f16"]),
-            1d(1, p.num_drafts * 32),
-            [pod: &params.to_le_bytes()]
+            1d(1, num_drafts * 32),
+            [pod: &p.to_le_bytes()]
         )
     }
 

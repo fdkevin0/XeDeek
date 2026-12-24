@@ -134,8 +134,23 @@ fn launch_ple_gpu_common(
             hist_at(i),
             pos_at(i),
         );
-        MiscKernels::new(cat)
-            .real_ple_gate_conv_add(l, ka, va, xa, nk, nq, nc, cw, ha, h_i, pa, eps)?;
+        MiscKernels::new(cat).real_ple_gate_conv_add(
+            l,
+            &xedeek_l0::RealPleGateConvAddParams {
+                ple_key: ka,
+                ple_val: va,
+                x_hc_inout: xa,
+                norm_key_w: nk,
+                norm_query_w: nq,
+                norm_conv_w: nc,
+                conv_w: cw,
+                conv_hist: ha,
+                hidden: h_i,
+                eps,
+                ..Default::default()
+            },
+            pa,
+        )?;
     }
     Ok(())
 }

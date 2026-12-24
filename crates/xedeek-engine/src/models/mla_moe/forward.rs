@@ -1,8 +1,8 @@
 //! GPU forward pass (decode `M=1` and chunked prefill `M<=256`) for [`MlaMoeState`].
 
 use xedeek_l0::{
-    DeviceArena, ImmediateList, KernelCatalog, MlaAbsorbedDecodeArgs, MlaFlashPrefillArgs,
-    MlaKernels, MlaRopeKvWriteArgs, MlaRouterArgs, MlaUnabsorbedPrefillSlabArgs, W4a16Kernels,
+    DeviceArena, ImmediateList, KernelCatalog, MlaAbsorbedDecodeParams, MlaFlashPrefillParams,
+    MlaKernels, MlaRopeKvWriteParams, MlaRouterArgs, W4a16Kernels,
 };
 
 use crate::linear_dispatch::WeightQuant;
@@ -308,7 +308,7 @@ fn run_mla_qkv_rope(
     )?;
     MlaKernels::new(&st.catalog).rope_kv_write(
         list,
-        &MlaRopeKvWriteArgs {
+        &MlaRopeKvWriteParams {
             kv_a: st.ws.d_kv_a.addr,
             kv_a_norm_w: lw.kv_a_norm.addr,
             q_b: st.ws.d_q_b.addr,
@@ -317,13 +317,14 @@ fn run_mla_qkv_rope(
             c_kv_i8: lw.kv_c_i8.addr,
             c_kv_sc: lw.kv_c_sc.addr,
             k_pe_f16: lw.kv_k_pe.addr,
-            m: m_i32,
             pos_start: pos_start as i32,
             n_heads,
             d_nope,
+            rope_interleave: i32::from(st.cfg.rope_interleave),
             eps,
-            rope_interleave: st.cfg.rope_interleave,
+            ..Default::default()
         },
+        m_i32,
         None,
         &[],
     )?;
@@ -385,24 +386,25 @@ fn run_mla_unabsorbed_prefill(
         )?;
         mla.unabsorbed_flash_prefill_slab(
             list,
-            &MlaUnabsorbedPrefillSlabArgs {
+            &MlaFlashPrefillParams {
                 q_b: st.ws.d_q_b.addr,
                 kv_b: d_kv_b_addr,
                 k_pe_f16: lw.kv_k_pe.addr,
                 state_o: d_state_o_addr,
                 state_m: d_state_m_addr,
                 state_l: d_state_l_addr,
-                o_h: st.ws.d_o_h.addr,
+                out: st.ws.d_o_h.addr,
                 m: m as i32,
                 pos_start: pos_start as i32,
-                kv_slab_start: kv_slab_start as i32,
-                slab_len: slab_len as i32,
                 n_heads,
                 d_nope,
-                d_v,
+                kv_slab_start: kv_slab_start as i32,
+                slab_len: slab_len as i32,
+                is_last_slab: i32::from(is_last_slab),
                 softmax_scale,
-                is_last_slab,
+                ..Default::default()
             },
+            d_v,
             None,
             &[],
         )?;
@@ -441,7 +443,7 @@ fn run_mla_absorbed_attn(
         let num_splits = MlaKernels::choose_num_splits(pos_start + m, m);
         mla.absorbed_decode(
             list,
-            &MlaAbsorbedDecodeArgs {
+            &MlaAbsorbedDecodeParams {
                 q_abs: st.ws.d_q_abs.addr,
                 q_b: st.ws.d_q_b.addr,
                 c_kv_i8: lw.kv_c_i8.addr,
@@ -451,31 +453,33 @@ fn run_mla_absorbed_attn(
                 part_o: st.ws.d_part_o.addr,
                 part_m: st.ws.d_part_m.addr,
                 part_l: st.ws.d_part_l.addr,
-                m: m_i32,
-                pos_start: pos_start as i32,
                 n_heads,
+                pos_start: pos_start as i32,
+                num_splits,
                 d_nope,
                 softmax_scale,
-                num_splits,
+                ..Default::default()
             },
+            m_i32,
             None,
             &[],
         )?;
     } else {
         mla.flash_prefill(
             list,
-            &MlaFlashPrefillArgs {
+            &MlaFlashPrefillParams {
                 q_abs: st.ws.d_q_abs.addr,
                 q_b: st.ws.d_q_b.addr,
                 c_kv_i8: lw.kv_c_i8.addr,
                 c_kv_sc: lw.kv_c_sc.addr,
                 k_pe_f16: lw.kv_k_pe.addr,
-                o_latent: st.ws.d_o_latent.addr,
+                out: st.ws.d_o_latent.addr,
                 m: m_i32,
                 pos_start: pos_start as i32,
                 n_heads,
                 d_nope,
                 softmax_scale,
+                ..Default::default()
             },
             None,
             &[],

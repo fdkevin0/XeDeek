@@ -50,19 +50,26 @@ fn gdn_ops_conv1d_fused_recurrent_and_pingpong() {
     );
 
     // Heterogeneous WG-fused a/b proj + conv1d (m=2).
-    conv_args.m = 2;
     gdn.gdn_ab_conv1d_silu_fused(
         &mut sink,
-        &GdnAbProjArgs {
+        &GdnAbConv1dSiluParams {
             x,
             wa,
             wb,
             out_a: a,
             out_b: b,
+            qkv_in,
+            conv_w,
+            conv_bias,
+            conv_state,
+            qkv_out,
             num_v_heads: 32,
             hidden: 2048,
+            channels: 2048,
+            ring_pos_imm: 3,
+            ..Default::default()
         },
-        &conv_args,
+        2,
         None,
         &[],
     )
@@ -74,24 +81,25 @@ fn gdn_ops_conv1d_fused_recurrent_and_pingpong() {
     assert_eq!(fused.group_count, GroupCount::d1(32 + 2));
 
     // Recurrent step M=1 (local 16) vs batched M=4 (local 32), plus M=2 ping-pong and state copy.
-    let mut rec = GdnRecurrentArgs {
+    let mut rec = GdnRecurrentBatchedParams {
         qkv_conv: qkv_out,
-        z: Some(z),
+        z,
         a,
         b,
         a_log,
         dt_bias,
         norm_w,
-        rec_state,
+        rec_src: rec_state,
+        rec_dst: rec_spec,
         out,
         m: 1,
-        num_k_heads: 16,
         num_v_heads: 32,
         eps: 1e-6,
         q_scale: 0.088_388_35,
-        gate_type: AttnGateType::Swish,
+        ..Default::default()
     };
-    gdn.gdn_recurrent_step(&mut sink, &rec, None, &[]).unwrap();
+    gdn.gdn_recurrent_step(&mut sink, &rec, 16, AttnGateType::Swish, None, &[])
+        .unwrap();
     assert_eq!(
         sink.last_launch().unwrap().group_size,
         GroupSize::new(16, 1, 1)
@@ -103,7 +111,8 @@ fn gdn_ops_conv1d_fused_recurrent_and_pingpong() {
         .contains("launch_gdn_recurrent_m1"));
 
     rec.m = 4;
-    gdn.gdn_recurrent_step(&mut sink, &rec, None, &[]).unwrap();
+    gdn.gdn_recurrent_step(&mut sink, &rec, 16, AttnGateType::Swish, None, &[])
+        .unwrap();
     assert_eq!(
         sink.last_launch().unwrap().group_size,
         GroupSize::new(32, 1, 1)
@@ -114,7 +123,7 @@ fn gdn_ops_conv1d_fused_recurrent_and_pingpong() {
         .kernel_name
         .contains("launch_gdn_recurrent_batched"));
 
-    gdn.gdn_recurrent_m2_pingpong(&mut sink, &rec, rec_spec, None, &[])
+    gdn.gdn_recurrent_m2_pingpong(&mut sink, &rec, 16, AttnGateType::Swish, None, &[])
         .unwrap();
     assert!(sink
         .last_launch()
@@ -143,7 +152,9 @@ fn gdn_ops_conv1d_fused_recurrent_and_pingpong() {
 
     // Error paths: invalid m=9 and misaligned channels.
     rec.m = 9;
-    assert!(gdn.gdn_recurrent_step(&mut sink, &rec, None, &[]).is_err());
+    assert!(gdn
+        .gdn_recurrent_step(&mut sink, &rec, 16, AttnGateType::Swish, None, &[])
+        .is_err());
     conv_args.channels = 96;
     assert!(gdn
         .gdn_conv1d_silu(&mut sink, &conv_args, None, &[])
@@ -181,7 +192,7 @@ fn mla_ops_rope_absorb_split_decode_slab_and_router() {
 
     mla.rope_kv_write(
         &mut sink,
-        &MlaRopeKvWriteArgs {
+        &MlaRopeKvWriteParams {
             kv_a,
             kv_a_norm_w: kv_a_norm,
             q_b,
@@ -190,13 +201,14 @@ fn mla_ops_rope_absorb_split_decode_slab_and_router() {
             c_kv_i8,
             c_kv_sc,
             k_pe_f16: k_pe,
-            m: 3,
             pos_start: 10,
             n_heads: 16,
             d_nope: 128,
+            rope_interleave: 1,
             eps: 1e-6,
-            rope_interleave: true,
+            ..Default::default()
         },
+        3,
         None,
         &[],
     )
@@ -226,7 +238,7 @@ fn mla_ops_rope_absorb_split_decode_slab_and_router() {
 
     // Single-split decode emits 1 kernel; multi-split (num_splits=4) emits absorbed_decode + split_reduce.
     sink.clear_launches();
-    let mut dec = MlaAbsorbedDecodeArgs {
+    let mut dec = MlaAbsorbedDecodeParams {
         q_abs,
         q_b,
         c_kv_i8,
@@ -236,14 +248,14 @@ fn mla_ops_rope_absorb_split_decode_slab_and_router() {
         part_o,
         part_m,
         part_l,
-        m: 1,
-        pos_start: 128,
         n_heads: 16,
+        pos_start: 128,
+        num_splits: 1,
         d_nope: 128,
         softmax_scale: 0.072,
-        num_splits: 1,
+        ..Default::default()
     };
-    mla.absorbed_decode(&mut sink, &dec, None, &[]).unwrap();
+    mla.absorbed_decode(&mut sink, &dec, 1, None, &[]).unwrap();
     assert_eq!(sink.launch_count(), 1);
     assert!(sink.launches()[0]
         .kernel_name
@@ -251,7 +263,7 @@ fn mla_ops_rope_absorb_split_decode_slab_and_router() {
 
     sink.clear_launches();
     dec.num_splits = 4;
-    mla.absorbed_decode(&mut sink, &dec, None, &[]).unwrap();
+    mla.absorbed_decode(&mut sink, &dec, 1, None, &[]).unwrap();
     assert_eq!(sink.launch_count(), 2);
     assert!(sink.launches()[0]
         .kernel_name
@@ -261,34 +273,33 @@ fn mla_ops_rope_absorb_split_decode_slab_and_router() {
         .contains("launch_mla_split_reduceE"));
 
     // Unabsorbed prefill slab: (128, 128) and (192, 256) valid; (128, 256) rejected.
-    let mut slab = MlaUnabsorbedPrefillSlabArgs {
+    let slab = MlaFlashPrefillParams {
         q_b,
         kv_b,
         k_pe_f16: k_pe,
         state_o: part_o,
         state_m: part_m,
         state_l: part_l,
-        o_h,
+        out: o_h,
         m: 16,
         pos_start: 0,
-        kv_slab_start: 0,
-        slab_len: 32,
         n_heads: 16,
         d_nope: 128,
-        d_v: 128,
+        kv_slab_start: 0,
+        slab_len: 32,
+        is_last_slab: 1,
         softmax_scale: 0.072,
-        is_last_slab: true,
+        ..Default::default()
     };
-    mla.unabsorbed_flash_prefill_slab(&mut sink, &slab, None, &[])
+    mla.unabsorbed_flash_prefill_slab(&mut sink, &slab, 128, None, &[])
         .unwrap();
     assert!(sink
         .last_launch()
         .unwrap()
         .kernel_name
         .contains("ILi128ELi128EE"));
-    slab.d_v = 256;
     assert!(mla
-        .unabsorbed_flash_prefill_slab(&mut sink, &slab, None, &[])
+        .unabsorbed_flash_prefill_slab(&mut sink, &slab, 256, None, &[])
         .is_err());
 
     // Router noaux_tc valid + invalid n_group divisibility error.
@@ -670,38 +681,25 @@ fn loop_and_dspark_ops_multi_kernel_sequences() {
     let b9 = sink.alloc("b9", 65_536).unwrap();
     let b10 = sink.alloc("b10", 65_536).unwrap();
 
-    // SWA attention decode (Q8 KV, win_len=512 -> sk=8).
-    let swa_bufs = SwaAttnBufs {
+    // SWA attention decode (Q8 KV, win_len=512 -> sk=16 auto, sk=8 forced).
+    let swa = SwaAttnDecodeParams {
         q_in: b0,
-        r_in: Some(b1),
-        gate_in: Some(b2),
-        sinks: Some(b3),
-        q_clip_scale: None,
-        rel_clip_scale: None,
-        rel_logits_proj: None,
+        r_in: b1,
+        gate_in: b2,
+        sinks: b3,
         k_cache: b4,
         v_cache: b5,
-        q8_scales: Some((b6, b7)),
+        k_scales: b6,
+        v_scales: b7,
         out: b8,
-    };
-    let swa_params = SwaAttnParams {
-        num_heads: 16,
-        num_kv_heads: 4,
-        head_dim: 128,
-        pos: 511,
-        kv_len: 512,
-        swa_window: 0,
+        pos_imm: 511,
         max_kv_slots: 4096,
         d_rel: 16,
-        is_global: true,
-        qk_clip: 0.0,
-        rel_clip: 0.0,
-        log_scale_floor: 1.0,
-        log_scale_alpha: 0.0,
-        rel_extent: 0,
+        is_global: 1,
+        ..Default::default()
     };
     loops
-        .swa_attn_decode(&mut sink, &swa_bufs, &swa_params, None, 0, None, &[])
+        .swa_attn_decode(&mut sink, &swa, (16, 4), 0, None, &[])
         .unwrap();
     assert!(sink
         .last_launch()
@@ -709,7 +707,7 @@ fn loop_and_dspark_ops_multi_kernel_sequences() {
         .kernel_name
         .contains("inkling_attn_decode_q8_implILi16ELb0EE"));
     loops
-        .swa_attn_decode(&mut sink, &swa_bufs, &swa_params, None, 8, None, &[])
+        .swa_attn_decode(&mut sink, &swa, (16, 4), 8, None, &[])
         .unwrap();
     assert!(sink
         .last_launch()
@@ -721,16 +719,16 @@ fn loop_and_dspark_ops_multi_kernel_sequences() {
     loops
         .inkling_depth_norm(
             &mut sink,
-            &DepthNormArgs {
+            &InklingDepthNormParams {
                 x: b0,
-                out0: Some(b1),
-                norm0: Some(b2),
+                out0: b1,
+                norm0: b2,
                 hidden: INKLING_HIDDEN,
                 n_out: 1,
-                batch_m: 1,
                 eps: 1e-6,
                 ..Default::default()
             },
+            1,
         )
         .unwrap();
     assert!(sink
@@ -744,7 +742,7 @@ fn loop_and_dspark_ops_multi_kernel_sequences() {
     loops
         .inkling_controller_v2(
             &mut sink,
-            &ControllerV2Args {
+            &InklingControllerV2Params {
                 x0: b0,
                 cp_q0: b1,
                 out0: b2,
@@ -758,11 +756,11 @@ fn loop_and_dspark_ops_multi_kernel_sequences() {
                 cat_scratch: b10,
                 d_scratch: b10 + 16_384,
                 n_streams: 1,
-                batch_m: 1,
                 hidden: INKLING_HIDDEN,
                 eps: 1e-6,
                 ..Default::default()
             },
+            1,
         )
         .unwrap();
     assert_eq!(sink.launch_count(), 4);
@@ -784,10 +782,10 @@ fn loop_and_dspark_ops_multi_kernel_sequences() {
     loops
         .inkling_moe_router_topk(
             &mut sink,
-            &InklingMoeRouterTopkArgs {
+            &InklingMoeRouterTopkParams {
                 x: b0,
                 router_weight: b1,
-                router_bias: Some(b2),
+                router_bias: b2,
                 out_expert_ids: b3,
                 out_expert_weights: b4,
                 num_experts: 128,
@@ -795,11 +793,10 @@ fn loop_and_dspark_ops_multi_kernel_sequences() {
                 top_k: 8,
                 route_scale: 1.0,
                 logits_scratch: b5,
-                batch_m: 2,
-                top_p: 0.0,
                 min_k: 8,
-                k_eff_accum: None,
+                ..Default::default()
             },
+            2,
         )
         .unwrap();
     assert_eq!(sink.launch_count(), 2);
@@ -807,18 +804,19 @@ fn loop_and_dspark_ops_multi_kernel_sequences() {
     loops
         .inkling_moe_gate_up_swiglu(
             &mut sink,
-            &InklingMoeGateUpSwigluArgs {
+            &MoeM1GateUpParams {
                 x: b0,
                 experts_qw: b1,
                 experts_sc: b2,
                 active_expert_ids: b3,
                 out_mid: b4,
-                num_active: 8,
                 inter: 1024,
-                hidden: 2048,
-                gate_cap: 7.0,
-                up_cap: 7.0,
+                act_p0: 7.0,
+                act_p1: 7.0,
+                ..Default::default()
             },
+            8,
+            2048,
         )
         .unwrap();
     assert!(matches!(
@@ -914,19 +912,20 @@ fn mxfp4_nvfp4_gqa64_and_dflash2_ops_coverage() {
     mxfp4
         .moe_mxfp4_gate_up_swiglu(
             &mut sink,
-            &MoeMxfp4GateUpArgs {
+            &MoeM1GateUpParams {
                 x: b0,
                 experts_qw: b1,
                 experts_sc: b2,
-                experts_bias: Some(b3),
+                experts_bias: b3,
                 active_expert_ids: b4,
                 out_mid: b5,
-                num_active: 4,
                 inter: 1024,
-                hidden: 2048,
-                alpha: 1.702,
-                limit: 7.0,
+                act_p0: 1.702,
+                act_p1: 7.0,
+                ..Default::default()
             },
+            4,
+            2048,
             None,
             &[],
         )
@@ -940,18 +939,18 @@ fn mxfp4_nvfp4_gqa64_and_dflash2_ops_coverage() {
     mxfp4
         .moe_mxfp4_down_accum(
             &mut sink,
-            &MoeMxfp4DownAccumArgs {
+            &MoeM1DownAccumParams {
                 x_mid: b5,
                 experts_qw: b1,
                 experts_sc: b2,
-                experts_bias: None,
                 active_expert_ids: b4,
                 active_expert_weights: b6,
+                residual_add: b0,
                 y: b7,
                 num_active: 4,
                 hidden: 2048,
                 inter: 1024,
-                residual_add: Some(b0),
+                ..Default::default()
             },
             None,
             &[],
@@ -1004,20 +1003,18 @@ fn mxfp4_nvfp4_gqa64_and_dflash2_ops_coverage() {
     nvfp4
         .moe_nvfp4_gate_up_swiglu(
             &mut sink,
-            &MoeNvfp4GateUpArgs {
+            &MoeM1GateUpParams {
                 x: b0,
                 experts_qw: b1,
                 experts_sc: b2,
                 experts_global_scales: b3,
                 active_expert_ids: b4,
                 out_mid: b5,
-                num_active: 8,
                 inter: 1024,
-                hidden: 2048,
-                gate_cap: 0.0,
-                up_cap: 0.0,
-                split_k: 0,
+                ..Default::default()
             },
+            (8, 2048),
+            0,
             None,
             &[],
         )
@@ -1025,7 +1022,7 @@ fn mxfp4_nvfp4_gqa64_and_dflash2_ops_coverage() {
     nvfp4
         .moe_nvfp4_down_accum(
             &mut sink,
-            &MoeNvfp4DownAccumArgs {
+            &MoeM1DownAccumParams {
                 x_mid: b5,
                 experts_qw: b1,
                 experts_sc: b2,
@@ -1036,9 +1033,9 @@ fn mxfp4_nvfp4_gqa64_and_dflash2_ops_coverage() {
                 num_active: 8,
                 hidden: 2048,
                 inter: 1024,
-                residual_add: None,
-                split_k: 0,
+                ..Default::default()
             },
+            0,
             None,
             &[],
         )
@@ -1049,19 +1046,24 @@ fn mxfp4_nvfp4_gqa64_and_dflash2_ops_coverage() {
     gqa64
         .qkv_bias_rope_kvwrite_64(
             &mut sink,
-            &QkvBiasRopeKvwrite64Args {
+            &QkvBiasRopeKvwrite64Params {
                 qkv: b0,
-                qkv_bias: Some(b1),
+                qkv_bias: b1,
                 rope_cos: b2,
                 rope_sin: b3,
                 q_out: b4,
-                kv,
-                m: 2,
+                k_pages: kv.k_pages,
+                k_scales: kv.k_scales,
+                v_pages: kv.v_pages,
+                v_scales: kv.v_scales,
+                page_table: kv.page_table,
                 pos_start: 0,
                 n_heads: 32,
                 n_kv: 8,
                 swa_ring_cap: 128,
+                ..Default::default()
             },
+            2,
             None,
             &[],
         )
@@ -1070,17 +1072,20 @@ fn mxfp4_nvfp4_gqa64_and_dflash2_ops_coverage() {
         gqa64
             .gqa64_sink_decode(
                 &mut sink,
-                &Gqa64SinkArgs {
+                &Gqa64SinkParams {
                     q_rot: b4,
-                    kv,
-                    sinks: Some(b5),
+                    k_pages: kv.k_pages,
+                    k_scales: kv.k_scales,
+                    v_pages: kv.v_pages,
+                    v_scales: kv.v_scales,
+                    page_table: kv.page_table,
+                    sinks: b5,
                     out: b6,
                     m: 1,
-                    pos,
+                    pos_start: pos,
                     n_heads: 32,
                     n_kv: 8,
-                    swa_window: 0,
-                    swa_ring_cap: 0,
+                    ..Default::default()
                 },
                 None,
                 &[],
@@ -1095,17 +1100,21 @@ fn mxfp4_nvfp4_gqa64_and_dflash2_ops_coverage() {
     gqa64
         .gqa64_sink_prefill(
             &mut sink,
-            &Gqa64SinkArgs {
+            &Gqa64SinkParams {
                 q_rot: b4,
-                kv,
-                sinks: None,
+                k_pages: kv.k_pages,
+                k_scales: kv.k_scales,
+                v_pages: kv.v_pages,
+                v_scales: kv.v_scales,
+                page_table: kv.page_table,
                 out: b6,
                 m: 128,
-                pos: 0,
+                pos_start: 0,
                 n_heads: 32,
                 n_kv: 8,
                 swa_window: 128,
                 swa_ring_cap: 128,
+                ..Default::default()
             },
             None,
             &[],
@@ -1136,20 +1145,19 @@ fn mxfp4_nvfp4_gqa64_and_dflash2_ops_coverage() {
     .unwrap();
 
     sink.clear_launches();
-    let mut prep_args = Dflash2FusedRmsnormConvPrepArgs {
+    let mut prep_args = Dflash2FusedRmsnormConvPrepParams {
         residual_f32: b0,
         norm_w: b1,
-        conv_base: Some(b2),
-        conv_proj_w: Some(b3),
-        conv_proj_s: Some(b4),
+        conv_base: b2,
+        conv_proj_w: b3,
+        conv_proj_s: b4,
         out_delta_kernels: b5,
         out_conv_f16: b6,
-        block_size: 4,
         hidden: 2048,
         eps: 1e-6,
-        out_norm_f16: None,
+        ..Default::default()
     };
-    df2.dflash2_fused_rmsnorm_conv_prep(&mut sink, &prep_args)
+    df2.dflash2_fused_rmsnorm_conv_prep(&mut sink, &prep_args, 4)
         .unwrap();
     assert_eq!(sink.launch_count(), 1);
     assert!(sink.launches()[0]
@@ -1158,8 +1166,8 @@ fn mxfp4_nvfp4_gqa64_and_dflash2_ops_coverage() {
 
     // Distinct out_norm_f16 != out_conv_f16 splits into 2 kernels (rmsnorm + conv_proj_prep).
     sink.clear_launches();
-    prep_args.out_norm_f16 = Some(b7);
-    df2.dflash2_fused_rmsnorm_conv_prep(&mut sink, &prep_args)
+    prep_args.out_norm_f16 = b7;
+    df2.dflash2_fused_rmsnorm_conv_prep(&mut sink, &prep_args, 4)
         .unwrap();
     assert_eq!(sink.launch_count(), 2);
     assert!(sink.launches()[0]

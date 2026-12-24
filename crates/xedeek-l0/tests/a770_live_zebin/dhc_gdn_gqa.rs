@@ -2,9 +2,10 @@ use std::rc::Rc;
 
 use half::f16;
 use xedeek_l0::{
-    AttnGateType, AttnKernels, DhcWeightFormat, GdnAbProjArgs, GdnConv1dArgs, GdnKernels,
-    GdnRecurrentArgs, GdnRestoreReplay36lArgs, GqaDecode256Args, GqaSparseDecode256Args,
-    GqaUsmSparseDecode256Args, MiscKernels, QknormPropeKvwriteArgs, QsaIdxPrepArgs,
+    AttnGateType, AttnKernels, DhcWeightFormat, GdnAbConv1dSiluParams, GdnConv1dArgs, GdnKernels,
+    GdnRecurrentBatchedParams, GdnRestoreReplay36lParams, GqaDecode256Args,
+    GqaSparseDecode256Params, GqaUsmSparseDecode256Params, MiscKernels, QknormPropeKvwriteParams,
+    QknormPropeKvwriteWithIdxParams,
 };
 
 use crate::harness::{
@@ -99,23 +100,25 @@ fn live_a770_family4_gdn_conv1d_and_recurrent() {
         .unwrap();
         gdn.gdn_recurrent_step(
             c,
-            &GdnRecurrentArgs {
+            &GdnRecurrentBatchedParams {
                 qkv_conv: d_qkv_conv.addr,
-                z: Some(d_z.addr),
+                z: d_z.addr,
                 a: d_a.addr,
                 b: d_b.addr,
                 a_log: d_a_log.addr,
                 dt_bias: d_dt_bias.addr,
                 norm_w: d_norm_w.addr,
-                rec_state: d_rec_st.addr,
+                rec_src: d_rec_st.addr,
+                rec_dst: d_rec_st.addr,
                 out: d_out.addr,
                 m: m as i32,
-                num_k_heads: NK as i32,
                 num_v_heads: NV as i32,
                 eps: EPS,
                 q_scale: Q_SCALE,
-                gate_type: AttnGateType::Sigmoid,
+                ..Default::default()
             },
+            NK as i32,
+            AttnGateType::Sigmoid,
             None,
             &[],
         )
@@ -193,21 +196,25 @@ fn live_a770_family5_qwen38_qknorm_prope_and_gqa_decode() {
     for (pos_start, m) in [(0usize, PREFILL_M), (PREFILL_M, 1)] {
         attn.qknorm_prope_kvwrite(
             c,
-            &QknormPropeKvwriteArgs {
+            &QknormPropeKvwriteParams {
                 qkv: d_qkv.addr + (pos_start * QKV_DIM * 2) as u64,
-                q_norm: Some(d_qn.addr),
-                k_norm: Some(d_kn.addr),
+                q_norm: d_qn.addr,
+                k_norm: d_kn.addr,
                 rope_cos: d_cos.addr,
                 rope_sin: d_sin.addr,
                 q_out: d_q_rot.addr,
-                kv,
-                m: m as i32,
+                k_pages: d_kp.addr,
+                k_scales: d_ks.addr,
+                v_pages: d_vp.addr,
+                v_scales: d_vs.addr,
+                page_table: d_pt.addr,
                 pos_start_imm: pos_start as i32,
-                pos_start_dev: None,
                 n_heads: N_HEADS as i32,
                 n_kv_heads: N_KV as i32,
                 eps: EPS,
+                ..Default::default()
             },
+            m as i32,
             None,
             &[],
         )
@@ -367,16 +374,23 @@ fn live_a770_gdn_ab_conv1d_silu_fused_parity() {
         let c = g.rt.compute().unwrap();
         gdn.gdn_ab_conv1d_silu_fused(
             c,
-            &GdnAbProjArgs {
+            &GdnAbConv1dSiluParams {
                 x: d_x.addr,
                 wa: d_wa.addr,
                 wb: d_wb.addr,
                 out_a: d_a_f.addr,
                 out_b: d_b_f.addr,
+                qkv_in: d_qkv_in.addr,
+                conv_w: d_conv_w.addr,
+                conv_state: d_st_f.addr,
+                qkv_out: d_qkv_f.addr,
                 num_v_heads: nv as i32,
                 hidden: hidden as i32,
+                channels: channels as i32,
+                ring_pos_imm: ring_pos,
+                ..Default::default()
             },
-            &conv_f,
+            m as i32,
             None,
             &[],
         )
@@ -519,43 +533,39 @@ fn live_qwen38_qknorm_prope_kvwrite_with_idx_parity() {
         }
         g.write(d_ki_f, &k_idx_init);
         g.write(d_ki_u, &k_idx_init);
-        let (qn_opt, kn_opt) = (
-            has_qk_norm.then_some(d_qn.addr),
-            has_qk_norm.then_some(d_kn.addr),
-        );
+        let (qn_addr, kn_addr) = if has_qk_norm {
+            (d_qn.addr, d_kn.addr)
+        } else {
+            (0, 0)
+        };
         {
             let (attn, c) = (AttnKernels::new(&g.catalog), g.rt.compute().unwrap());
-            let base = QknormPropeKvwriteArgs {
-                qkv: d_qkv.addr,
-                q_norm: qn_opt,
-                k_norm: kn_opt,
-                rope_cos: d_cos.addr,
-                rope_sin: d_sin.addr,
-                q_out: d_qr_f.addr,
-                kv: paged_kv(
-                    d_kp_f.addr,
-                    d_ks_f.addr,
-                    d_vp_f.addr,
-                    d_vs_f.addr,
-                    d_pt.addr,
-                ),
-                m,
-                pos_start_imm: pos_start,
-                pos_start_dev: None,
-                n_heads: N_HEADS as i32,
-                n_kv_heads: N_KV as i32,
-                eps: EPS,
-            };
             attn.qknorm_prope_kvwrite_with_idx(
                 c,
-                &base,
-                &QsaIdxPrepArgs {
+                &QknormPropeKvwriteWithIdxParams {
+                    qkv: d_qkv.addr,
+                    q_norm: qn_addr,
+                    k_norm: kn_addr,
+                    rope_cos: d_cos.addr,
+                    rope_sin: d_sin.addr,
+                    q_out: d_qr_f.addr,
+                    k_pages: d_kp_f.addr,
+                    k_scales: d_ks_f.addr,
+                    v_pages: d_vp_f.addr,
+                    v_scales: d_vs_f.addr,
+                    page_table: d_pt.addr,
                     idx_qk_f16: d_idx_qk.addr,
-                    idx_q_norm: Some(d_idx_qn.addr),
-                    idx_k_norm: Some(d_idx_kn.addr),
-                    q_idx_out: write_q_idx.then_some(d_qi_f.addr),
-                    k_idx_cache: Some(d_ki_f.addr),
+                    idx_q_norm: d_idx_qn.addr,
+                    idx_k_norm: d_idx_kn.addr,
+                    q_idx_out: if write_q_idx { d_qi_f.addr } else { 0 },
+                    k_idx_cache: d_ki_f.addr,
+                    pos_start_imm: pos_start,
+                    n_heads: N_HEADS as i32,
+                    n_kv_heads: N_KV as i32,
+                    m,
                     idx_compress: COMPRESS,
+                    eps: EPS,
+                    ..Default::default()
                 },
                 None,
                 &[],
@@ -563,17 +573,25 @@ fn live_qwen38_qknorm_prope_kvwrite_with_idx_parity() {
             .unwrap();
             attn.qknorm_prope_kvwrite(
                 c,
-                &QknormPropeKvwriteArgs {
+                &QknormPropeKvwriteParams {
+                    qkv: d_qkv.addr,
+                    q_norm: qn_addr,
+                    k_norm: kn_addr,
+                    rope_cos: d_cos.addr,
+                    rope_sin: d_sin.addr,
                     q_out: d_qr_u.addr,
-                    kv: paged_kv(
-                        d_kp_u.addr,
-                        d_ks_u.addr,
-                        d_vp_u.addr,
-                        d_vs_u.addr,
-                        d_pt.addr,
-                    ),
-                    ..base
+                    k_pages: d_kp_u.addr,
+                    k_scales: d_ks_u.addr,
+                    v_pages: d_vp_u.addr,
+                    v_scales: d_vs_u.addr,
+                    page_table: d_pt.addr,
+                    pos_start_imm: pos_start,
+                    n_heads: N_HEADS as i32,
+                    n_kv_heads: N_KV as i32,
+                    eps: EPS,
+                    ..Default::default()
                 },
+                m,
                 None,
                 &[],
             )
@@ -707,58 +725,75 @@ fn live_a770_gqa_sparse_split_parity() {
         let d_scratch = g.alloc(AttnKernels::gqa_decode_256_split_scratch_bytes(M, n_heads));
         let (d_out_ref, d_out_spl) = g.alloc_pair(M * q_dim * 2);
         let (d_u_ref, d_u_spl) = g.alloc_pair(M * q_dim * 2);
-        let gate_opt = (gate != AttnGateType::None).then_some(d_gate.addr);
-
-        let kv_v = paged_kv(d_k.addr, d_ks.addr, d_v.addr, d_vs.addr, d_pt.addr);
-        let kv_h = paged_kv(hk_a, hks_a, hv_a, hvs_a, hpt_a);
-        let sp = GqaSparseDecode256Args {
-            q_rot: d_q.addr,
-            attn_gate: gate_opt,
-            kv: kv_v,
-            row_slots: d_slots.addr,
-            row_counts: d_counts.addr,
-            row_slot_stride: STRIDE as i32,
-            attn_out: d_out_ref.addr,
-            m: M as i32,
-            n_heads: n_heads as i32,
-            n_kv_heads: N_KV as i32,
-            gate_type: gate,
+        let gate_addr = if gate == AttnGateType::None {
+            0
+        } else {
+            d_gate.addr
         };
-        let usm = GqaUsmSparseDecode256Args {
+
+        let sp = GqaSparseDecode256Params {
             q_rot: d_q.addr,
-            attn_gate: gate_opt,
-            kv_vram: kv_v,
-            vram_cap_tokens: 2048,
-            kv_host: kv_h,
+            attn_gate: gate_addr,
+            k_pages: d_k.addr,
+            k_scales: d_ks.addr,
+            v_pages: d_v.addr,
+            v_scales: d_vs.addr,
+            page_table: d_pt.addr,
             row_slots: d_slots.addr,
             row_counts: d_counts.addr,
-            row_slot_stride: STRIDE as i32,
-            attn_out: d_u_ref.addr,
+            out: d_out_ref.addr,
             m: M as i32,
             n_heads: n_heads as i32,
             n_kv_heads: N_KV as i32,
-            gate_type: gate,
+            row_slot_stride: STRIDE as i32,
+            ..Default::default()
+        };
+        let usm = GqaUsmSparseDecode256Params {
+            q_rot: d_q.addr,
+            attn_gate: gate_addr,
+            k_pages_v: d_k.addr,
+            k_scales_v: d_ks.addr,
+            v_pages_v: d_v.addr,
+            v_scales_v: d_vs.addr,
+            page_table_v: d_pt.addr,
+            k_pages_h: hk_a,
+            k_scales_h: hks_a,
+            v_pages_h: hv_a,
+            v_scales_h: hvs_a,
+            page_table_h: hpt_a,
+            row_slots: d_slots.addr,
+            row_counts: d_counts.addr,
+            out: d_u_ref.addr,
+            m: M as i32,
+            n_heads: n_heads as i32,
+            n_kv_heads: N_KV as i32,
+            row_slot_stride: STRIDE as i32,
+            vram_cap_tokens: 2048,
+            ..Default::default()
         };
         let (attn, s) = (AttnKernels::new(&g.catalog), g.rt.compute().unwrap());
-        attn.gqa_sparse_decode_256(s, &sp, None, &[]).unwrap();
+        attn.gqa_sparse_decode_256(s, &sp, gate, None, &[]).unwrap();
         attn.gqa_sparse_decode_256_split(
             s,
-            &GqaSparseDecode256Args {
-                attn_out: d_out_spl.addr,
+            &GqaSparseDecode256Params {
+                out: d_out_spl.addr,
                 ..sp
             },
+            gate,
             d_scratch.addr,
             None,
             &[],
         )
         .unwrap();
-        attn.gqa_usm_sparse_decode_256(s, &usm, None, &[]).unwrap();
+        attn.gqa_usm_sparse_decode_256(s, &usm, gate, None, &[])
+            .unwrap();
         attn.gqa_usm_sparse_decode_256_split(
             s,
-            &GqaUsmSparseDecode256Args {
-                attn_out: d_u_spl.addr,
+            &GqaUsmSparseDecode256Params {
+                out: d_u_spl.addr,
                 ..usm
             },
+            gate,
             d_scratch.addr,
             None,
             &[],
@@ -813,22 +848,22 @@ fn live_a770_gdn_ping_pong_and_replay_match_sequential_state() {
         ]
         .concat(),
     );
-    let params = |t: usize, m: i32| GdnRecurrentArgs {
+    let params = |t: usize, m: i32, rec_dst: u64| GdnRecurrentBatchedParams {
         qkv_conv: q.addr + (t * C * 2) as u64,
-        z: Some(z.addr + (t * V * 2) as u64),
+        z: z.addr + (t * V * 2) as u64,
         a: a.addr + (t * NV * 2) as u64,
         b: b.addr + (t * NV * 2) as u64,
         a_log: a_log.addr,
         dt_bias: dt.addr,
         norm_w: norm.addr,
-        rec_state: state.addr,
+        rec_src: state.addr,
+        rec_dst,
         out: out.addr + (t * V * 2) as u64,
         m,
-        num_k_heads: NK as i32,
         num_v_heads: NV as i32,
         eps: 1e-6,
         q_scale: 0.088_388_35,
-        gate_type: AttnGateType::Sigmoid,
+        ..Default::default()
     };
     let cat = Rc::clone(&g.catalog);
     let gdn = GdnKernels::new(&cat);
@@ -850,8 +885,15 @@ fn live_a770_gdn_ping_pong_and_replay_match_sequential_state() {
     )
     .unwrap();
     let mut step = |t| {
-        gdn.gdn_recurrent_step(g.rt.compute().unwrap(), &params(t, 1), None, &[])
-            .unwrap();
+        gdn.gdn_recurrent_step(
+            g.rt.compute().unwrap(),
+            &params(t, 1, state.addr),
+            NK as i32,
+            AttnGateType::Sigmoid,
+            None,
+            &[],
+        )
+        .unwrap();
         g.sync();
         g.download::<f32>(state, S)
     };
@@ -872,8 +914,15 @@ fn live_a770_gdn_ping_pong_and_replay_match_sequential_state() {
         assert_eq!(first, None, "{label} first state mismatch");
     };
     g.write(state, &s0);
-    gdn.gdn_recurrent_m2_pingpong(g.rt.compute().unwrap(), &params(0, 2), temp.addr, None, &[])
-        .unwrap();
+    gdn.gdn_recurrent_m2_pingpong(
+        g.rt.compute().unwrap(),
+        &params(0, 2, temp.addr),
+        NK as i32,
+        AttnGateType::Sigmoid,
+        None,
+        &[],
+    )
+    .unwrap();
     g.sync();
     check("M2 S1", &s1, g.download(state, S));
     check("M2 S2", &s2, g.download(temp, S));
@@ -883,8 +932,9 @@ fn live_a770_gdn_ping_pong_and_replay_match_sequential_state() {
         g.write(state, &s0);
         gdn.gdn_recurrent_batched_pingpong(
             g.rt.compute().unwrap(),
-            &params(0, m as i32),
-            temp.addr,
+            &params(0, m as i32, temp.addr),
+            NK as i32,
+            AttnGateType::Sigmoid,
             None,
             &[],
         )
@@ -901,7 +951,7 @@ fn live_a770_gdn_ping_pong_and_replay_match_sequential_state() {
     let mut replay = |n, expected: &[f32]| {
         gdn.gdn_restore_and_replay_36l(
             g.rt.compute().unwrap(),
-            &GdnRestoreReplay36lArgs {
+            &GdnRestoreReplay36lParams {
                 conv_snap: snap.addr,
                 rec_snap: state.addr,
                 conv_base: ring.addr,
@@ -910,14 +960,15 @@ fn live_a770_gdn_ping_pong_and_replay_match_sequential_state() {
                 replay_a: a.addr,
                 replay_b: b.addr,
                 d_layer_weights: ptrs.addr,
-                num_layers: 1,
                 n_valid: n,
                 replay_max_m: 4,
                 pos_start: 2,
-                num_k_heads: NK as i32,
                 num_v_heads: NV as i32,
                 eps: 1e-6,
+                ..Default::default()
             },
+            1,
+            NK as i32,
             None,
             &[],
         )
@@ -931,27 +982,47 @@ fn live_a770_gdn_ping_pong_and_replay_match_sequential_state() {
 
     // Use a batch width different from the V/K head ratio.
     g.write(state, &s0);
-    gdn.gdn_recurrent_step(g.rt.compute().unwrap(), &params(0, 4), None, &[])
-        .unwrap();
+    gdn.gdn_recurrent_step(
+        g.rt.compute().unwrap(),
+        &params(0, 4, state.addr),
+        NK as i32,
+        AttnGateType::Sigmoid,
+        None,
+        &[],
+    )
+    .unwrap();
     g.sync();
     check("in-place M4 S4", &s4, g.download(state, S));
     check_output(g.download(out, 4 * V));
 
-    let ungated = |row, width| GdnRecurrentArgs {
-        z: None,
-        gate_type: AttnGateType::None,
-        ..params(row, width)
+    let ungated = |row, width| GdnRecurrentBatchedParams {
+        z: 0,
+        ..params(row, width, state.addr)
     };
     g.write(state, &s0);
-    gdn.gdn_recurrent_step(g.rt.compute().unwrap(), &ungated(0, 3), None, &[])
-        .unwrap();
+    gdn.gdn_recurrent_step(
+        g.rt.compute().unwrap(),
+        &ungated(0, 3),
+        NK as i32,
+        AttnGateType::None,
+        None,
+        &[],
+    )
+    .unwrap();
     g.sync();
     check("ungated M3 S3", &s3, g.download(state, S));
     let batch_output = g.download::<u16>(out, 3 * V);
     g.write(state, &s0);
     let mut ungated_step = |row| {
-        gdn.gdn_recurrent_step(g.rt.compute().unwrap(), &ungated(row, 1), None, &[])
-            .unwrap();
+        gdn.gdn_recurrent_step(
+            g.rt.compute().unwrap(),
+            &ungated(row, 1),
+            NK as i32,
+            AttnGateType::None,
+            None,
+            &[],
+        )
+        .unwrap();
     };
     ungated_step(0);
     ungated_step(1);

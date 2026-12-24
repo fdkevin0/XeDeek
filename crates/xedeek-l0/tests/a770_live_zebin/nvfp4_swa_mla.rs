@@ -1,15 +1,13 @@
 use half::f16;
 use xedeek_core::quant::nvfp4::{ref_gemm_nvfp4_g16, Nvfp4G16Spec};
 use xedeek_l0::{
-    Gqa64SinkArgs, Gqa64SinkKernels, KernelUnit, LoopKernels, MlaAbsorbedDecodeArgs, MlaKernels,
-    MlaRouterArgs, MlaUnabsorbedPrefillSlabArgs, MoeDownReduceArgs, MoeNvfp4DownAccumArgs,
-    MoeNvfp4DownGroupedStage1Args, MoeNvfp4DownSconvResArgs, MoeNvfp4GateUpArgs,
-    MoeNvfp4GateUpGroupedArgs, Nvfp4Kernels, SwaAttnBufs, SwaAttnParams, SwaAttnVerifyArgs,
+    Gqa64SinkKernels, Gqa64SinkParams, KernelUnit, LoopKernels, MlaAbsorbedDecodeParams,
+    MlaFlashPrefillParams, MlaKernels, MlaRouterArgs, MoeDownReduceArgs, MoeDownSconvResParams,
+    MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeM1DownAccumParams, MoeM1GateUpParams,
+    Nvfp4Kernels, SwaAttnDecodeParams, SwaAttnVerifyParams,
 };
 
-use crate::harness::{
-    cosine_sim_f32, f16_bits, f16_vec, f32_vec, make_nvfp4_matrix, paged_kv, GpuTestCtx,
-};
+use crate::harness::{cosine_sim_f32, f16_bits, f16_vec, f32_vec, make_nvfp4_matrix, GpuTestCtx};
 use crate::refs::{quant_i8_row, softmax_attn_f16, GroupedMoeMeta, Nvfp4MoeBank};
 
 fn bench_nvfp4_cold_l2(
@@ -163,40 +161,41 @@ fn nvfp4_g16_moe_gate_up_and_down_parity_live() {
             let (nv, c) = (Nvfp4Kernels::new(&g.catalog), g.rt.compute().unwrap());
             nv.moe_nvfp4_gate_up_swiglu(
                 c,
-                &MoeNvfp4GateUpArgs {
+                &MoeM1GateUpParams {
                     x: d_x.addr,
                     experts_qw: d_gu_qw.addr,
                     experts_sc: d_gu_sc.addr,
                     experts_global_scales: d_gu_gs.addr,
                     active_expert_ids: d_act_ids.addr,
                     out_mid: d_mid.addr,
-                    num_active: TOP_K as i32,
                     inter: INTER as i32,
-                    hidden: HIDDEN as i32,
-                    gate_cap,
-                    up_cap,
-                    split_k: 0,
+                    act_p0: gate_cap,
+                    act_p1: up_cap,
+                    ..Default::default()
                 },
+                (TOP_K as i32, HIDDEN as i32),
+                0,
                 None,
                 &[],
             )
             .unwrap();
             nv.moe_nvfp4_down_accum(
                 c,
-                &MoeNvfp4DownAccumArgs {
+                &MoeM1DownAccumParams {
                     x_mid: d_mid.addr,
                     experts_qw: d_dn_qw.addr,
                     experts_sc: d_dn_sc.addr,
                     experts_global_scales: d_dn_gs.addr,
                     active_expert_ids: d_act_ids.addr,
                     active_expert_weights: d_act_wts.addr,
+                    residual_add: d_res.addr,
                     y: d_y.addr,
                     num_active: TOP_K as i32,
                     hidden: HIDDEN as i32,
                     inter: INTER as i32,
-                    residual_add: Some(d_res.addr),
-                    split_k: 0,
+                    ..Default::default()
                 },
+                0,
                 None,
                 &[],
             )
@@ -258,26 +257,24 @@ fn nvfp4_g16_moe_gate_up_and_down_parity_live() {
             Nvfp4Kernels::new(&g.catalog)
                 .moe_nvfp4_down_sconv_res(
                     g.rt.compute().unwrap(),
-                    &MoeNvfp4DownSconvResArgs {
-                        down: MoeNvfp4DownAccumArgs {
-                            x_mid: d_mid.addr,
-                            experts_qw: d_dn_qw.addr,
-                            experts_sc: d_dn_sc.addr,
-                            experts_global_scales: d_dn_gs.addr,
-                            active_expert_ids: d_act_ids.addr,
-                            active_expert_weights: d_act_wts.addr,
-                            y: d_out.addr,
-                            num_active: TOP_K as i32,
-                            hidden: HIDDEN as i32,
-                            inter: INTER as i32,
-                            residual_add: Some(d_res.addr),
-                            split_k: 0,
-                        },
+                    &MoeDownSconvResParams {
+                        x_mid: d_mid.addr,
+                        experts_qw: d_dn_qw.addr,
+                        experts_sc: d_dn_sc.addr,
+                        experts_global_scales: d_dn_gs.addr,
+                        active_expert_ids: d_act_ids.addr,
+                        active_expert_weights: d_act_wts.addr,
                         w_static: d_w_static.addr,
                         ring: d_ring.addr,
+                        res_in: d_res.addr,
+                        out: d_out.addr,
+                        num_active: TOP_K as i32,
+                        hidden: HIDDEN as i32,
+                        inter: INTER as i32,
                         pos_imm: pos,
-                        pos_dev: None,
+                        ..Default::default()
                     },
+                    0,
                     None,
                     &[],
                 )
@@ -340,19 +337,23 @@ fn nvfp4_g16_moe_gate_up_and_down_parity_live() {
             let (nv, c) = (Nvfp4Kernels::new(&g.catalog), g.rt.compute().unwrap());
             nv.moe_nvfp4_gate_up_swiglu_grouped(
                 c,
-                &MoeNvfp4GateUpGroupedArgs {
+                &MoeGroupedGateUpParams {
                     x: d_x.addr,
                     experts_qw: d_gu_qw.addr,
                     experts_sc: d_gu_sc.addr,
                     experts_global_scales: d_gu_gs.addr,
-                    groups,
+                    group_slots: groups.slots,
+                    group_tok_cnt: groups.tok_cnt,
+                    group_tok_ids: groups.tok_ids,
+                    group_pair_ids: groups.pair_ids,
                     out_mid: d_mid.addr,
                     num_groups: meta.slots.len() as i32,
                     group_stride: stride as i32,
                     inter: INTER as i32,
                     hidden: HIDDEN as i32,
-                    gate_cap,
-                    up_cap,
+                    act_p0: gate_cap,
+                    act_p1: up_cap,
+                    ..Default::default()
                 },
                 None,
                 &[],
@@ -360,17 +361,21 @@ fn nvfp4_g16_moe_gate_up_and_down_parity_live() {
             .unwrap();
             nv.moe_nvfp4_down_grouped_accum(
                 c,
-                &MoeNvfp4DownGroupedStage1Args {
+                &MoeGroupedDownStage1Params {
                     x_mid: d_mid.addr,
                     experts_qw: d_dn_qw.addr,
                     experts_sc: d_dn_sc.addr,
                     experts_global_scales: d_dn_gs.addr,
-                    groups,
+                    group_slots: groups.slots,
+                    group_tok_cnt: groups.tok_cnt,
+                    group_pair_ids: groups.pair_ids,
+                    group_tok_wts: groups.tok_wts,
                     pair_out_half: d_pair_out.addr,
                     num_groups: meta.slots.len() as i32,
                     group_stride: stride as i32,
                     hidden: HIDDEN as i32,
                     inter: INTER as i32,
+                    ..Default::default()
                 },
                 &MoeDownReduceArgs {
                     pair_out_half: d_pair_out.addr,
@@ -461,47 +466,39 @@ fn live_a770_inkling_swa_attn_q8_vs_fp16_parity() {
     let (d_out16, d_out8) = g.alloc_pair(M_VER * NH * HD * 2);
 
     for is_global in [false, true] {
-        let p = SwaAttnParams {
-            num_heads: NH as i32,
-            num_kv_heads: NKV as i32,
-            head_dim: HD as i32,
-            d_rel: D_REL as i32,
-            swa_window: if is_global { 0 } else { SWA_WIN as i32 },
-            max_kv_slots: SWA_WIN as i32,
-            kv_len: KV_LEN as i32,
-            pos: (KV_LEN - 1) as i32,
-            qk_clip: 0.0,
-            rel_clip: 16.0,
-            log_scale_floor: 512.0,
-            log_scale_alpha: 1.0,
-            is_global,
-            rel_extent: SWA_WIN as i32,
-        };
-        let bufs16 = SwaAttnBufs {
+        let inv_log_floor = 1.0f32 / 512.0f32.ln();
+        let dec16 = SwaAttnDecodeParams {
             q_in: d_q.addr,
-            r_in: Some(d_r.addr),
-            gate_in: Some(d_gate.addr),
+            r_in: d_r.addr,
+            gate_in: d_gate.addr,
             k_cache: d_k16.addr,
             v_cache: d_v16.addr,
-            q8_scales: None,
-            q_clip_scale: None,
-            rel_logits_proj: Some(d_rel.addr),
-            rel_clip_scale: None,
-            sinks: Some(d_sinks.addr),
+            rel_logits_proj: d_rel.addr,
+            sinks: d_sinks.addr,
             out: d_out16.addr,
+            pos_imm: (KV_LEN - 1) as i32,
+            swa_window: if is_global { 0 } else { SWA_WIN as i32 },
+            d_rel: D_REL as i32,
+            max_kv_slots: SWA_WIN as i32,
+            rel_ext: SWA_WIN as i32,
+            is_global: u32::from(is_global),
+            inv_log_floor,
+            rel_clip: 16.0,
+            ..Default::default()
         };
-        let bufs8 = SwaAttnBufs {
+        let dec8 = SwaAttnDecodeParams {
             k_cache: d_kq8.addr,
             v_cache: d_vq8.addr,
-            q8_scales: Some((d_ksc.addr, d_vsc.addr)),
+            k_scales: d_ksc.addr,
+            v_scales: d_vsc.addr,
             out: d_out8.addr,
-            ..bufs16
+            ..dec16
         };
         {
             let (lk, c) = (LoopKernels::new(&g.catalog), g.rt.compute().unwrap());
-            lk.swa_attn_decode(c, &bufs16, &p, None, 0, None, &[])
+            lk.swa_attn_decode(c, &dec16, (NH as i32, NKV as i32), 0, None, &[])
                 .unwrap();
-            lk.swa_attn_decode(c, &bufs8, &p, None, 0, None, &[])
+            lk.swa_attn_decode(c, &dec8, (NH as i32, NKV as i32), 0, None, &[])
                 .unwrap();
         }
         g.sync();
@@ -511,10 +508,6 @@ fn live_a770_inkling_swa_attn_q8_vs_fp16_parity() {
             "SWA decode Q8 global={is_global}"
         );
 
-        let pv = SwaAttnParams {
-            pos: (KV_LEN - M_VER) as i32,
-            ..p
-        };
         {
             let (lk, c, qh, rh) = (
                 LoopKernels::new(&g.catalog),
@@ -522,18 +515,41 @@ fn live_a770_inkling_swa_attn_q8_vs_fp16_parity() {
                 (NH * HD) as i32,
                 (NH * D_REL) as i32,
             );
-            let va = SwaAttnVerifyArgs {
-                bufs: bufs16,
-                params: pv,
-                m: M_VER as i32,
+            let ver16 = SwaAttnVerifyParams {
+                q_in: d_q.addr,
+                r_in: d_r.addr,
+                gate_in: d_gate.addr,
+                k_cache: d_k16.addr,
+                v_cache: d_v16.addr,
+                rel_logits_proj: d_rel.addr,
+                sinks: d_sinks.addr,
+                out: d_out16.addr,
+                num_heads: NH as i32,
+                pos_start: (KV_LEN - M_VER) as i32,
+                swa_window: if is_global { 0 } else { SWA_WIN as i32 },
                 q_stride: qh,
                 r_stride: rh,
                 gate_stride: qh,
                 sinks_stride: NH as i32,
-                force_split_kv: 0,
+                d_rel: D_REL as i32,
+                max_kv_slots: SWA_WIN as i32,
+                rel_ext: SWA_WIN as i32,
+                is_global: u32::from(is_global),
+                inv_log_floor,
+                rel_clip: 16.0,
+                ..Default::default()
             };
-            lk.swa_attn_verify(c, &va, None, &[]).unwrap();
-            lk.swa_attn_verify(c, &SwaAttnVerifyArgs { bufs: bufs8, ..va }, None, &[])
+            let ver8 = SwaAttnVerifyParams {
+                k_cache: d_kq8.addr,
+                v_cache: d_vq8.addr,
+                k_scales: d_ksc.addr,
+                v_scales: d_vsc.addr,
+                out: d_out8.addr,
+                ..ver16
+            };
+            lk.swa_attn_verify(c, &ver16, (M_VER as i32, NKV as i32), 0, None, &[])
+                .unwrap();
+            lk.swa_attn_verify(c, &ver8, (M_VER as i32, NKV as i32), 0, None, &[])
                 .unwrap();
         }
         g.sync();
@@ -589,17 +605,22 @@ fn live_a770_gqa64_sink_xmx_prefill_parity() {
         Gqa64SinkKernels::new(&g.catalog)
             .gqa64_sink_prefill(
                 g.rt.compute().unwrap(),
-                &Gqa64SinkArgs {
+                &Gqa64SinkParams {
                     q_rot: d_q.addr,
-                    kv: paged_kv(d_kp.addr, d_ks.addr, d_vp.addr, d_vs.addr, d_pt.addr),
-                    sinks: Some(d_sinks.addr),
+                    k_pages: d_kp.addr,
+                    k_scales: d_ks.addr,
+                    v_pages: d_vp.addr,
+                    v_scales: d_vs.addr,
+                    page_table: d_pt.addr,
+                    sinks: d_sinks.addr,
                     out: d_out.addr,
                     m: m as i32,
-                    pos: pos_start as i32,
+                    pos_start: pos_start as i32,
                     n_heads: NH as i32,
                     n_kv: NKV as i32,
                     swa_window: swa_win as i32,
                     swa_ring_cap: ring_cap as i32,
+                    ..Default::default()
                 },
                 None,
                 &[],
@@ -678,24 +699,25 @@ fn live_a770_mla_unabsorbed_prefill_slab_parity() {
             MlaKernels::new(&g.catalog)
                 .unabsorbed_flash_prefill_slab(
                     g.rt.compute().unwrap(),
-                    &MlaUnabsorbedPrefillSlabArgs {
+                    &MlaFlashPrefillParams {
                         q_b: d_qb.addr,
                         kv_b: a_kvb.addr,
                         k_pe_f16: d_kpe.addr,
                         state_o: d_so.addr,
                         state_m: d_sm.addr,
                         state_l: d_sl.addr,
-                        o_h: d_oh.addr,
+                        out: d_oh.addr,
                         m: M as i32,
                         pos_start: pos_start as i32,
-                        kv_slab_start: kv_start as i32,
-                        slab_len: slab_len as i32,
                         n_heads: NH as i32,
                         d_nope: d_nope as i32,
-                        d_v: d_v as i32,
+                        kv_slab_start: kv_start as i32,
+                        slab_len: slab_len as i32,
+                        is_last_slab: i32::from(kv_start + slab_len >= kv_total),
                         softmax_scale: scale,
-                        is_last_slab: kv_start + slab_len >= kv_total,
+                        ..Default::default()
                     },
+                    d_v as i32,
                     None,
                     &[],
                 )
@@ -780,7 +802,7 @@ fn live_a770_mla_absorbed_decode_split64_parity() {
         MlaKernels::new(&g.catalog)
             .absorbed_decode(
                 g.rt.compute().unwrap(),
-                &MlaAbsorbedDecodeArgs {
+                &MlaAbsorbedDecodeParams {
                     q_abs: d_qa.addr,
                     q_b: d_qb.addr,
                     c_kv_i8: d_ci.addr,
@@ -790,13 +812,14 @@ fn live_a770_mla_absorbed_decode_split64_parity() {
                     part_o: d_po.addr,
                     part_m: d_pm.addr,
                     part_l: d_pl.addr,
-                    m: 1,
-                    pos_start: (kv_len - 1) as i32,
                     n_heads: nh as i32,
+                    pos_start: (kv_len - 1) as i32,
+                    num_splits,
                     d_nope: d_nope as i32,
                     softmax_scale: scale,
-                    num_splits,
+                    ..Default::default()
                 },
+                1,
                 None,
                 &[],
             )

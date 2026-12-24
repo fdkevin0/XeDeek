@@ -3,7 +3,9 @@
 use crate::catalog::ComputeSink;
 use crate::error::L0Result;
 use crate::hot_kernels::HotKernel;
-use crate::pack::pod_abi::{Dflash2FusedRmsnormConvPrepParams, Dflash2RmsnormF32ToF16Params};
+use crate::pack::pod_abi::{
+    Dflash2FusedQkvBidirAttnParams, Dflash2FusedRmsnormConvPrepParams, Dflash2RmsnormF32ToF16Params,
+};
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
 const DFLASH2_HEAD_DIM: i32 = 128;
@@ -27,16 +29,6 @@ define_args! {
         "RMSNorm epsilon." rms_eps: f32,
     }
 
-    /// Typed arguments for [`Dflash2Kernels::dflash2_rmsnorm_f32_to_f16`].
-    pub struct Dflash2RmsnormF32ToF16Args {
-        "FP32 input residual buffer `[m, hidden]`." x_f32: u64,
-        "RMSNorm weight vector `[hidden]`." weight: u64,
-        "FP16 normalized output buffer `[m, hidden]`." out_f16: u64,
-        "Row count (`m > 0`)." m: i32,
-        "Hidden width (`64..=8192`, `% 64 == 0`)." hidden: i32,
-        "RMSNorm epsilon." eps: f32,
-    }
-
     /// Typed arguments for [`Dflash2Kernels::dflash2_fused_conv_proj_prep`].
     pub struct Dflash2FusedConvProjPrepArgs {
         "Normalized input activations `[block_size, hidden]` FP16." norm_x: u64,
@@ -47,41 +39,6 @@ define_args! {
         "Output prepared conv activations `[block_size, hidden]` FP16." out_conv_f16: u64,
         "Block size (`1..=8`)." block_size: i32,
         "Hidden width (`>= 256`, `% 256 == 0`)." hidden: i32,
-    }
-
-    /// Typed arguments for [`Dflash2Kernels::dflash2_fused_rmsnorm_conv_prep`].
-    pub struct Dflash2FusedRmsnormConvPrepArgs {
-        "FP32 input residual buffer `[block_size, hidden]`." residual_f32: u64,
-        "RMSNorm weight vector `[hidden]`." norm_w: u64,
-        "Optional base dynamic conv kernel weights." conv_base: Option<u64>,
-        "Optional dynamic conv projection weights." conv_proj_w: Option<u64>,
-        "Optional dynamic conv projection scales." conv_proj_s: Option<u64>,
-        "Output delta conv kernel buffer." out_delta_kernels: u64,
-        "Output prepared conv activations `[block_size, hidden]` FP16." out_conv_f16: u64,
-        "Block size (`1..=8`)." block_size: i32,
-        "Hidden width (`>= 256`, `% 256 == 0`)." hidden: i32,
-        "RMSNorm epsilon." eps: f32,
-        "Optional separate FP16 RMSNorm output buffer." out_norm_f16: Option<u64>,
-    }
-
-    /// Typed arguments for [`Dflash2Kernels::dflash2_fused_qkv_bidir_attn_dev`].
-    pub struct Dflash2FusedQkvBidirAttnArgs {
-        "Interleaved block QKV buffer `[block_size, q_dim + 2 * kv_dim]` FP16." qkv: u64,
-        "Optional per-head Q RMSNorm weight." q_norm: Option<u64>,
-        "Optional per-head K RMSNorm weight." k_norm: Option<u64>,
-        "Optional 2D factored RoPE low-frequency table." rope_lo: Option<u64>,
-        "Optional 2D factored RoPE high-frequency table." rope_hi: Option<u64>,
-        "Optional cached context K buffer." k_ctx: Option<u64>,
-        "Optional cached context V buffer." v_ctx: Option<u64>,
-        "Output attention tensor `[block_size, q_dim]` FP16." attn_out: u64,
-        "Device-side `[pos_start, ctx_len]` control buffer." pos_ctx_dev: u64,
-        "Block size (`1..=16`)." block_size: i32,
-        "Number of query heads (`> 0`)." n_heads: i32,
-        "Number of KV heads (`> 0`, divides `n_heads`)." n_kv_heads: i32,
-        "Effective sliding-window size (`<= 0` = unbounded)." sliding_window: i32,
-        "Whether intra-block attention is causal instead of bidirectional." causal_block: bool,
-        "Circular KV ring capacity (`0` = linear)." kv_ring_cap: i32,
-        "RMSNorm epsilon." rms_eps: f32,
     }
 
     /// Typed arguments for [`Dflash2Kernels::dflash2_fused_conv_finish_rmsnorm`].
@@ -181,26 +138,20 @@ impl Dflash2Kernels<'_> {
     pub fn dflash2_rmsnorm_f32_to_f16<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &Dflash2RmsnormF32ToF16Args,
+        p: &Dflash2RmsnormF32ToF16Params,
+        m: i32,
     ) -> L0Result<()> {
         ensure_l0_arg!(
-            p.m > 0 && (64..=8192).contains(&p.hidden) && (p.hidden % 64) == 0,
-            "dflash2_rmsnorm_f32_to_f16 invalid: m={}, hidden={}",
-            p.m,
+            m > 0 && (64..=8192).contains(&p.hidden) && (p.hidden % 64) == 0,
+            "dflash2_rmsnorm_f32_to_f16 invalid: m={m}, hidden={}",
             p.hidden
         );
         let (idx, threads) = dflash2_rms_tier(p.hidden);
-        let params = Dflash2RmsnormF32ToF16Params {
-            x_f32: p.x_f32,
-            weight: p.weight,
-            out_f16: p.out_f16,
-            hidden: p.hidden,
-            chunks: p.hidden / 64,
-            inv_hidden: 1.0 / (p.hidden as f32),
-            eps: p.eps,
-        };
+        let mut params = *p;
+        params.chunks = p.hidden / 64;
+        params.inv_hidden = 1.0 / (p.hidden as f32);
         dispatch_kernel!(
-            self.0, sink, hot: HotKernel::Dflash2RmsnormF32ToF16 { idx }, 2d((threads, 1), (1, p.m as u32)),
+            self.0, sink, hot: HotKernel::Dflash2RmsnormF32ToF16 { idx }, 2d((threads, 1), (1, m as u32)),
             [pod: &params.to_le_bytes()]
         )
     }
@@ -226,70 +177,62 @@ impl Dflash2Kernels<'_> {
     pub fn dflash2_fused_rmsnorm_conv_prep<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &Dflash2FusedRmsnormConvPrepArgs,
+        p: &Dflash2FusedRmsnormConvPrepParams,
+        block_size: i32,
     ) -> L0Result<()> {
-        let (Some(cb), Some(cpw), Some(cps)) = (p.conv_base, p.conv_proj_w, p.conv_proj_s) else {
+        if p.conv_base == 0 || p.conv_proj_w == 0 || p.conv_proj_s == 0 {
             return self.dflash2_rmsnorm_f32_to_f16(
                 sink,
-                &Dflash2RmsnormF32ToF16Args {
+                &Dflash2RmsnormF32ToF16Params {
                     x_f32: p.residual_f32,
                     weight: p.norm_w,
                     out_f16: p.out_conv_f16,
-                    m: p.block_size,
                     hidden: p.hidden,
                     eps: p.eps,
+                    ..Default::default()
                 },
+                block_size,
             );
-        };
-        if let Some(norm_out) = p.out_norm_f16.filter(|&ptr| ptr != p.out_conv_f16) {
+        }
+        if p.out_norm_f16 != 0 && p.out_norm_f16 != p.out_conv_f16 {
             self.dflash2_rmsnorm_f32_to_f16(
                 sink,
-                &Dflash2RmsnormF32ToF16Args {
+                &Dflash2RmsnormF32ToF16Params {
                     x_f32: p.residual_f32,
                     weight: p.norm_w,
-                    out_f16: norm_out,
-                    m: p.block_size,
+                    out_f16: p.out_norm_f16,
                     hidden: p.hidden,
                     eps: p.eps,
+                    ..Default::default()
                 },
+                block_size,
             )?;
             return self.dflash2_fused_conv_proj_prep(
                 sink,
                 &Dflash2FusedConvProjPrepArgs {
-                    norm_x: norm_out,
-                    conv_base: cb,
-                    conv_proj_w: cpw,
-                    conv_proj_s: cps,
+                    norm_x: p.out_norm_f16,
+                    conv_base: p.conv_base,
+                    conv_proj_w: p.conv_proj_w,
+                    conv_proj_s: p.conv_proj_s,
                     out_delta_kernels: p.out_delta_kernels,
                     out_conv_f16: p.out_conv_f16,
-                    block_size: p.block_size,
+                    block_size,
                     hidden: p.hidden,
                 },
             );
         }
         let (num_groups, ng_tiles) =
-            conv_grid(p.block_size, p.hidden, "dflash2_fused_rmsnorm_conv_prep")?;
-        let params = Dflash2FusedRmsnormConvPrepParams {
-            residual_f32: p.residual_f32,
-            norm_w: p.norm_w,
-            conv_base: cb,
-            conv_proj_w: cpw,
-            conv_proj_s: cps,
-            out_delta_kernels: p.out_delta_kernels,
-            out_conv_f16: p.out_conv_f16,
-            out_norm_f16: p.out_norm_f16.unwrap_or(0),
-            ng_tiles,
-            hidden: p.hidden,
-            chunks64: p.hidden / 64,
-            num_k_groups: p.hidden / 128,
-            num_groups,
-            write_norm: u32::from(p.out_norm_f16.is_some()),
-            inv_hidden: 1.0 / (p.hidden as f32),
-            eps: p.eps,
-        };
+            conv_grid(block_size, p.hidden, "dflash2_fused_rmsnorm_conv_prep")?;
+        let mut params = *p;
+        params.ng_tiles = ng_tiles;
+        params.chunks64 = p.hidden / 64;
+        params.num_k_groups = p.hidden / 128;
+        params.num_groups = num_groups;
+        params.write_norm = u32::from(p.out_norm_f16 != 0);
+        params.inv_hidden = 1.0 / (p.hidden as f32);
         dispatch_kernel!(
             self.0, sink,
-            hot: HotKernel::Dflash2FusedRmsnormConvPrep { b_idx: (p.block_size - 1) as usize },
+            hot: HotKernel::Dflash2FusedRmsnormConvPrep { b_idx: (block_size - 1) as usize },
             1d(32, 3 * ng_tiles),
             [pod: &params.to_le_bytes()]
         )
@@ -299,7 +242,7 @@ impl Dflash2Kernels<'_> {
     pub fn dflash2_fused_qkv_bidir_attn_dev<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &Dflash2FusedQkvBidirAttnArgs,
+        p: &Dflash2FusedQkvBidirAttnParams,
     ) -> L0Result<()> {
         ensure_l0_arg!(
             (1..=16).contains(&p.block_size)
@@ -313,37 +256,21 @@ impl Dflash2Kernels<'_> {
             p.n_heads * DFLASH2_HEAD_DIM,
             p.n_kv_heads * DFLASH2_HEAD_DIM,
         );
-        let eff_window =
-            if p.kv_ring_cap > 0 && (p.sliding_window <= 0 || p.sliding_window >= p.kv_ring_cap) {
+        let mut params = *p;
+        params.gqa_ratio = p.n_heads / p.n_kv_heads;
+        params.q_dim = q_dim;
+        params.kv_dim = kv_dim;
+        params.qkv_dim = q_dim + 2 * kv_dim;
+        params.eff_window =
+            if p.kv_ring_cap > 0 && (p.eff_window <= 0 || p.eff_window >= p.kv_ring_cap) {
                 p.kv_ring_cap
             } else {
-                p.sliding_window
+                p.eff_window
             };
-        let params = crate::pack::pod_abi::Dflash2FusedQkvBidirAttnParams {
-            qkv: p.qkv,
-            q_norm: p.q_norm.unwrap_or(0),
-            k_norm: p.k_norm.unwrap_or(0),
-            rope_lo: p.rope_lo.unwrap_or(0),
-            rope_hi: p.rope_hi.unwrap_or(0),
-            k_ctx: p.k_ctx.unwrap_or(0),
-            v_ctx: p.v_ctx.unwrap_or(0),
-            attn_out: p.attn_out,
-            pos_ctx_dev: p.pos_ctx_dev,
-            block_size: p.block_size,
-            n_heads: p.n_heads,
-            n_kv_heads: p.n_kv_heads,
-            gqa_ratio: p.n_heads / p.n_kv_heads,
-            q_dim,
-            kv_dim,
-            qkv_dim: q_dim + 2 * kv_dim,
-            eff_window,
-            kv_ring_cap: p.kv_ring_cap,
-            ring_mask: power_of_two_mask(p.kv_ring_cap),
-            causal_block: u32::from(p.causal_block),
-            rms_eps: p.rms_eps,
-            inv_sqrt_d: 1.0f32 / (DFLASH2_HEAD_DIM as f32).sqrt(),
-            pad: 0,
-        };
+        params.ring_mask = power_of_two_mask(p.kv_ring_cap);
+        params.causal_block = u32::from(p.causal_block != 0);
+        params.inv_sqrt_d = 1.0f32 / (DFLASH2_HEAD_DIM as f32).sqrt();
+        params.pad = 0;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Dflash2FusedQkvBidirAttnDev,
             2d((16, 1), (p.block_size as u32, p.n_heads as u32)),

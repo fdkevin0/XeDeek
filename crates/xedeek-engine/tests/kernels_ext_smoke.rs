@@ -2,10 +2,12 @@
 
 use half::f16;
 use xedeek_l0::{
-    AttnGateType, AttnKernels, DeviceBuffer, GdnKernels, GqaDecode256Args, GqaSparseDecode256Args,
-    GqaUsmSparseDecode256Args, KernelCatalog, L0Context, L0Runtime, MiscKernels, MoeKernels,
-    PagedKvBufs, PinnedHostBuffer, QsaIndexerLaunchParams, SharedGuFusedArgs, TypedQ8LinearArgs,
-    TypedResidual, W4a16Kernels, W4a16LinearSplitArgs,
+    AttnGateType, AttnKernels, DeviceBuffer, GdnChunkedPrefillParams, GdnKernels, GqaDecode256Args,
+    GqaSparseDecode256Params, GqaUsmSparseDecode256Params, KernelCatalog, L0Context, L0Runtime,
+    MiscKernels, MoeDownReduceArgs, MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeKernels,
+    MoeM1GateUpParams, MoeRouter512Stage2MetaParams, MoeRouter512Stage2Params, PagedKvBufs,
+    PinnedHostBuffer, QsaIndexerScoreTopkParams, RealPleGateConvAddParams, SharedGuFusedArgs,
+    TypedQ8LinearArgs, TypedResidual, W4a16Kernels, W4a16LinearSplitArgs,
 };
 
 fn try_open_l0() -> Option<(L0Context, KernelCatalog, L0Runtime)> {
@@ -96,34 +98,49 @@ fn kernels_ext_a770_smoke() {
     MoeKernels::new(&catalog)
         .moe_router_512_topk_with_hot_pack(
             sink,
-            pa,
             pb,
             Some(pc),
-            pc,
-            pb,
-            pc,
-            Some(pc),
-            512,
-            2560,
-            10,
-            false,
-            true,
-            1.0,
-            1.0,
-            10,
-            Some(pb),
-            Some(pc),
-            Some(pc),
+            &MoeRouter512Stage2Params {
+                x: pa,
+                logits_scratch: pc,
+                out_ids: pb,
+                out_wts: pc,
+                out_k_eff: pc,
+                shared_gate_w: pb,
+                mlp_hc_post: pc,
+                out_shared_hc_post: pc,
+                num_experts: 512,
+                hidden: 2560,
+                top_k: 10,
+                moe_min_k: 10,
+                norm_topk_prob: 1,
+                broadcast_mlp_post: 1,
+                route_scale: 1.0,
+                moe_top_p: 1.0,
+                ..Default::default()
+            },
             1,
-            true,
-            None,
-            None,
-            None,
             None,
         )
         .unwrap();
     MiscKernels::new(&catalog)
-        .real_ple_gate_conv_add(sink, pa, pb, pb, pc, pc, pc, pc, pc, 2560, 0, 1e-6)
+        .real_ple_gate_conv_add(
+            sink,
+            &RealPleGateConvAddParams {
+                ple_key: pa,
+                ple_val: pb,
+                x_hc_inout: pb,
+                norm_key_w: pc,
+                norm_query_w: pc,
+                norm_conv_w: pc,
+                conv_w: pc,
+                conv_hist: pc,
+                hidden: 2560,
+                eps: 1e-6,
+                ..Default::default()
+            },
+            0,
+        )
         .unwrap();
     AttnKernels::new(&catalog)
         .qsa_indexer_prep_qk(
@@ -156,88 +173,103 @@ fn kernels_ext_a770_smoke() {
             1e-6,
         )
         .unwrap();
+    let idx_scale = 1.0 / (128.0_f32).sqrt();
     AttnKernels::new(&catalog)
         .qsa_indexer_score_topk(
             sink,
-            pa,
-            pb,
-            Some(pc),
-            pc,
-            pb,
-            Some(pc),
-            QsaIndexerLaunchParams {
-                kv_len: 16,
+            &QsaIndexerScoreTopkParams {
+                q_idx: pa,
+                k_idx: pb,
+                head_weights: pc,
+                scores_scratch: pc,
+                out_indices: pb,
+                out_count: pc,
+                kv_len_imm: 16,
+                compress: 4,
+                budget: 2048,
+                use_relu: 1,
+                scale: idx_scale,
                 ..Default::default()
             },
-            None,
+            0,
         )
         .unwrap();
     AttnKernels::new(&catalog)
         .qsa_indexer_score_topk_batched(
             sink,
-            pa,
-            pb,
-            Some(pc),
-            Some(pc),
-            pc,
-            pb,
-            pc,
-            4,
-            64,
-            2048,
-            16,
-            None,
-            QsaIndexerLaunchParams {
+            &QsaIndexerScoreTopkParams {
+                q_idx: pa,
+                k_idx: pb,
+                k_idx_causal: pc,
+                head_weights: pc,
+                scores_scratch: pc,
+                out_indices: pb,
+                out_count: pc,
+                m: 4,
+                pos_start_imm: 16,
+                compress: 4,
                 budget: 2048,
+                score_stride: 64,
+                out_stride: 2048,
+                use_relu: 1,
+                scale: idx_scale,
                 ..Default::default()
             },
+            0,
         )
         .unwrap();
 
     let attn = AttnKernels::new(&catalog);
-    let dummy_kv = PagedKvBufs {
-        k_pages: pb,
-        k_scales: pc,
-        v_pages: pb,
-        v_scales: pc,
-        page_table: pc,
-    };
     attn.gqa_sparse_decode_256(
         sink,
-        &GqaSparseDecode256Args {
+        &GqaSparseDecode256Params {
             q_rot: pa,
-            attn_gate: Some(pb),
-            kv: dummy_kv,
+            attn_gate: pb,
+            k_pages: pb,
+            k_scales: pc,
+            v_pages: pb,
+            v_scales: pc,
+            page_table: pc,
             row_slots: pc,
             row_counts: pc,
-            row_slot_stride: 2048,
-            attn_out: pa,
+            out: pa,
             m: 1,
             n_heads: 24,
             n_kv_heads: 2,
-            gate_type: AttnGateType::Sigmoid,
+            row_slot_stride: 2048,
+            ..Default::default()
         },
+        AttnGateType::Sigmoid,
         None,
         &[],
     )
     .unwrap();
     attn.gqa_usm_sparse_decode_256(
         sink,
-        &GqaUsmSparseDecode256Args {
+        &GqaUsmSparseDecode256Params {
             q_rot: pa,
-            attn_gate: Some(pb),
-            kv_vram: dummy_kv,
-            vram_cap_tokens: 2048,
-            kv_host: dummy_kv,
+            attn_gate: pb,
+            k_pages_v: pb,
+            k_scales_v: pc,
+            v_pages_v: pb,
+            v_scales_v: pc,
+            page_table_v: pc,
+            k_pages_h: pb,
+            k_scales_h: pc,
+            v_pages_h: pb,
+            v_scales_h: pc,
+            page_table_h: pc,
             row_slots: pc,
             row_counts: pc,
-            row_slot_stride: 2048,
-            attn_out: pa,
+            out: pa,
             m: 1,
             n_heads: 24,
             n_kv_heads: 2,
-            gate_type: AttnGateType::Sigmoid,
+            row_slot_stride: 2048,
+            vram_cap_tokens: 2048,
+            ..Default::default()
         },
+        AttnGateType::Sigmoid,
         None,
         &[],
     )
@@ -273,20 +305,23 @@ fn kernels_ext_a770_smoke() {
     GdnKernels::new(&catalog)
         .gdn_chunked_prefill(
             sink,
-            pa,
-            Some(pb),
-            pc,
-            pc,
-            pb,
-            pb,
-            pb,
-            pb,
-            pb,
-            32,
+            &GdnChunkedPrefillParams {
+                qkv_conv: pa,
+                z: pb,
+                a: pc,
+                b: pc,
+                a_log: pb,
+                dt_bias: pb,
+                norm_w: pb,
+                rec_state: pb,
+                out: pb,
+                m: 32,
+                num_v_heads: 32,
+                eps: 1e-6,
+                q_scale: 1.0 / (128.0_f32).sqrt(),
+                ..Default::default()
+            },
             16,
-            32,
-            1e-6,
-            1.0 / (128.0_f32).sqrt(),
             AttnGateType::Sigmoid,
         )
         .unwrap();
@@ -312,9 +347,23 @@ fn kernels_ext_a770_smoke() {
         .f16_to_f32(sink, pa, pb, 4096, None, &[])
         .unwrap();
     MoeKernels::new(&catalog)
-        .moe_w4a16_gate_up_swiglu(sink, pa, pb, pc, pc, pc, 1, 128, 256, 0.0, 0.0, 0)
+        .moe_w4a16_gate_up_swiglu(
+            sink,
+            &MoeM1GateUpParams {
+                x: pa,
+                experts_qw: pb,
+                experts_sc: pc,
+                active_expert_ids: pc,
+                out_mid: pc,
+                inter: 128,
+                ..Default::default()
+            },
+            1,
+            256,
+            0,
+        )
         .unwrap();
-    for (is_w4, ng, inter, hidden) in [
+    for (is_w3a16, ng, inter, hidden) in [
         (true, 4, 640, 2560),
         (true, 160, 640, 2560),
         (false, 4, 128, 256),
@@ -322,11 +371,26 @@ fn kernels_ext_a770_smoke() {
     ] {
         MoeKernels::new(&catalog)
             .moe_gate_up_swiglu_grouped(
-                sink, is_w4, pa, pb, pc, pc, pc, pc, pc, pb, ng, inter, hidden, 0.0, 0.0,
+                sink,
+                is_w3a16,
+                &MoeGroupedGateUpParams {
+                    x: pa,
+                    experts_qw: pb,
+                    experts_sc: pc,
+                    group_slots: pc,
+                    group_tok_cnt: pc,
+                    group_tok_ids: pc,
+                    group_pair_ids: pc,
+                    out_mid: pb,
+                    num_groups: ng,
+                    inter,
+                    hidden,
+                    ..Default::default()
+                },
             )
             .unwrap();
     }
-    for (is_w4, m, top_k, ng, hidden, inter) in [
+    for (is_w3a16, m, top_k, ng, hidden, inter) in [
         (true, 4, 10, 4, 2560, 640),
         (true, 32, 10, 160, 2560, 640),
         (false, 4, 4, 4, 256, 128),
@@ -334,8 +398,32 @@ fn kernels_ext_a770_smoke() {
     ] {
         MoeKernels::new(&catalog)
             .moe_down_grouped_accum(
-                sink, is_w4, pa, pb, pc, pc, pc, pc, pc, pc, pc, pb, pc, m, top_k, ng, hidden,
-                inter, None,
+                sink,
+                is_w3a16,
+                &MoeGroupedDownStage1Params {
+                    x_mid: pa,
+                    experts_qw: pb,
+                    experts_sc: pc,
+                    group_slots: pc,
+                    group_tok_cnt: pc,
+                    group_pair_ids: pc,
+                    group_tok_wts: pc,
+                    pair_out_half: pc,
+                    num_groups: ng,
+                    hidden,
+                    inter,
+                    ..Default::default()
+                },
+                &MoeDownReduceArgs {
+                    pair_out_half: pc,
+                    tok_hot_cnt: pc,
+                    tok_hot_pair_ids: pb,
+                    y: pc,
+                    m,
+                    top_k,
+                    hidden,
+                    residual_add: None,
+                },
             )
             .unwrap();
     }
@@ -467,7 +555,11 @@ fn check_sparse_decode_zero_ulp(
         upload_slice(ctx, rt, &cnts),
     );
     let (d_out_sparse, d_out_ref) = (alloc_dev(ctx, m * Q_DIM * 2), alloc_dev(ctx, m * Q_DIM * 2));
-    let gate_opt = (gate_type != AttnGateType::None).then_some(d_gate.device_addr());
+    let gate_addr = if gate_type == AttnGateType::None {
+        0
+    } else {
+        d_gate.device_addr()
+    };
 
     let (mut kv_ref, pt_ref) = if let Some(vram_cap_tokens) = usm_vram_cap {
         let vp = (vram_cap_tokens / 64).max(1);
@@ -497,33 +589,30 @@ fn check_sparse_decode_zero_ulp(
         AttnKernels::new(catalog)
             .gqa_usm_sparse_decode_256(
                 rt.compute().unwrap(),
-                &GqaUsmSparseDecode256Args {
+                &GqaUsmSparseDecode256Params {
                     q_rot: d_q.device_addr(),
-                    attn_gate: gate_opt,
-                    kv_vram: PagedKvBufs {
-                        k_pages: k_v.device_addr(),
-                        k_scales: ks_v.device_addr(),
-                        v_pages: v_v.device_addr(),
-                        v_scales: vs_v.device_addr(),
-                        page_table: pt_v.device_addr(),
-                    },
-                    vram_cap_tokens: vram_cap_tokens as i32,
-                    kv_host: PagedKvBufs {
-                        k_pages: h_k.as_bytes().as_ptr() as u64,
-                        k_scales: h_ks.as_bytes().as_ptr() as u64,
-                        v_pages: h_v.as_bytes().as_ptr() as u64,
-                        v_scales: h_vs.as_bytes().as_ptr() as u64,
-                        page_table: pt_h.device_addr(),
-                    },
+                    attn_gate: gate_addr,
+                    k_pages_v: k_v.device_addr(),
+                    k_scales_v: ks_v.device_addr(),
+                    v_pages_v: v_v.device_addr(),
+                    v_scales_v: vs_v.device_addr(),
+                    page_table_v: pt_v.device_addr(),
+                    k_pages_h: h_k.as_bytes().as_ptr() as u64,
+                    k_scales_h: h_ks.as_bytes().as_ptr() as u64,
+                    v_pages_h: h_v.as_bytes().as_ptr() as u64,
+                    v_scales_h: h_vs.as_bytes().as_ptr() as u64,
+                    page_table_h: pt_h.device_addr(),
                     row_slots: d_slots.device_addr(),
                     row_counts: d_cnts.device_addr(),
-                    row_slot_stride: STRIDE as i32,
-                    attn_out: d_out_sparse.device_addr(),
+                    out: d_out_sparse.device_addr(),
                     m: m as i32,
                     n_heads: N_HEADS as i32,
                     n_kv_heads: N_KV_HEADS as i32,
-                    gate_type,
+                    row_slot_stride: STRIDE as i32,
+                    vram_cap_tokens: vram_cap_tokens as i32,
+                    ..Default::default()
                 },
+                gate_type,
                 None,
                 &[],
             )
@@ -549,25 +638,24 @@ fn check_sparse_decode_zero_ulp(
         AttnKernels::new(catalog)
             .gqa_sparse_decode_256(
                 rt.compute().unwrap(),
-                &GqaSparseDecode256Args {
+                &GqaSparseDecode256Params {
                     q_rot: d_q.device_addr(),
-                    attn_gate: gate_opt,
-                    kv: PagedKvBufs {
-                        k_pages: d_k.device_addr(),
-                        k_scales: d_ks.device_addr(),
-                        v_pages: d_v.device_addr(),
-                        v_scales: d_vs.device_addr(),
-                        page_table: d_pt.device_addr(),
-                    },
+                    attn_gate: gate_addr,
+                    k_pages: d_k.device_addr(),
+                    k_scales: d_ks.device_addr(),
+                    v_pages: d_v.device_addr(),
+                    v_scales: d_vs.device_addr(),
+                    page_table: d_pt.device_addr(),
                     row_slots: d_slots.device_addr(),
                     row_counts: d_cnts.device_addr(),
-                    row_slot_stride: STRIDE as i32,
-                    attn_out: d_out_sparse.device_addr(),
+                    out: d_out_sparse.device_addr(),
                     m: m as i32,
                     n_heads: N_HEADS as i32,
                     n_kv_heads: N_KV_HEADS as i32,
-                    gate_type,
+                    row_slot_stride: STRIDE as i32,
+                    ..Default::default()
                 },
+                gate_type,
                 None,
                 &[],
             )
@@ -761,23 +849,25 @@ fn batched_qsa_indexer_matches_single_row_bit_exact() {
             AttnKernels::new(&catalog)
                 .qsa_indexer_score_topk_batched(
                     sink,
-                    d_q_bat.device_addr(),
-                    d_k_bat.device_addr(),
-                    Some(d_k_causal.device_addr()),
-                    Some(d_hw.device_addr()),
-                    d_sc_bat.device_addr(),
-                    d_idx_bat.device_addr(),
-                    d_cnt_bat.device_addr(),
-                    m as i32,
-                    max_blocks as i32,
-                    budget as i32,
-                    pos_start as i32,
-                    None,
-                    QsaIndexerLaunchParams {
+                    &QsaIndexerScoreTopkParams {
+                        q_idx: d_q_bat.device_addr(),
+                        k_idx: d_k_bat.device_addr(),
+                        k_idx_causal: d_k_causal.device_addr(),
+                        head_weights: d_hw.device_addr(),
+                        scores_scratch: d_sc_bat.device_addr(),
+                        out_indices: d_idx_bat.device_addr(),
+                        out_count: d_cnt_bat.device_addr(),
+                        m: m as i32,
+                        pos_start_imm: pos_start as i32,
                         compress: COMPRESS as i32,
                         budget: budget as i32,
+                        score_stride: max_blocks as i32,
+                        out_stride: budget as i32,
+                        use_relu: 1,
+                        scale: 1.0 / (128.0_f32).sqrt(),
                         ..Default::default()
                     },
+                    0,
                 )
                 .unwrap();
         }
@@ -819,19 +909,21 @@ fn batched_qsa_indexer_matches_single_row_bit_exact() {
                 AttnKernels::new(&catalog)
                     .qsa_indexer_score_topk(
                         sink,
-                        d_q_ref.device_addr(),
-                        d_k_ref.device_addr(),
-                        Some(d_hw.device_addr()),
-                        d_sc_ref.device_addr(),
-                        d_idx_ref.device_addr(),
-                        Some(d_cnt_ref.device_addr()),
-                        QsaIndexerLaunchParams {
+                        &QsaIndexerScoreTopkParams {
+                            q_idx: d_q_ref.device_addr(),
+                            k_idx: d_k_ref.device_addr(),
+                            head_weights: d_hw.device_addr(),
+                            scores_scratch: d_sc_ref.device_addr(),
+                            out_indices: d_idx_ref.device_addr(),
+                            out_count: d_cnt_ref.device_addr(),
+                            kv_len_imm: (pos_r + 1) as i32,
                             compress: COMPRESS as i32,
                             budget: budget as i32,
-                            kv_len: (pos_r + 1) as i32,
+                            use_relu: 1,
+                            scale: 1.0 / (128.0_f32).sqrt(),
                             ..Default::default()
                         },
-                        None,
+                        0,
                     )
                     .unwrap();
             }
@@ -970,19 +1062,20 @@ fn eval_w4_gu_grouped_splitk1_bn4_errors(
             .moe_gate_up_swiglu_grouped(
                 sink,
                 false,
-                d_x.device_addr(),
-                d_qw.device_addr(),
-                d_sc.device_addr(),
-                d_slots.device_addr(),
-                d_cnt.device_addr(),
-                d_tok_ids.device_addr(),
-                d_pair_ids.device_addr(),
-                d_out_mid.device_addr(),
-                1,
-                INTER as i32,
-                HIDDEN as i32,
-                0.0,
-                0.0,
+                &MoeGroupedGateUpParams {
+                    x: d_x.device_addr(),
+                    experts_qw: d_qw.device_addr(),
+                    experts_sc: d_sc.device_addr(),
+                    group_slots: d_slots.device_addr(),
+                    group_tok_cnt: d_cnt.device_addr(),
+                    group_tok_ids: d_tok_ids.device_addr(),
+                    group_pair_ids: d_pair_ids.device_addr(),
+                    out_mid: d_out_mid.device_addr(),
+                    num_groups: 1,
+                    inter: INTER as i32,
+                    hidden: HIDDEN as i32,
+                    ..Default::default()
+                },
             )
             .unwrap();
         sink.synchronize().unwrap();
@@ -1031,19 +1124,22 @@ fn inkling_w4_grouped_and_xmx_use_raw_gate_for_sigmoid() {
             .moe_gate_up_swiglu_grouped(
                 rt.compute().unwrap(),
                 false,
-                x.device_addr(),
-                qw.device_addr(),
-                sc.device_addr(),
-                slots.device_addr(),
-                counts.device_addr(),
-                ids.device_addr(),
-                ids.device_addr(),
-                out.device_addr(),
-                groups,
-                INTER as i32,
-                HIDDEN as i32,
-                4.0,
-                25.0,
+                &MoeGroupedGateUpParams {
+                    x: x.device_addr(),
+                    experts_qw: qw.device_addr(),
+                    experts_sc: sc.device_addr(),
+                    group_slots: slots.device_addr(),
+                    group_tok_cnt: counts.device_addr(),
+                    group_tok_ids: ids.device_addr(),
+                    group_pair_ids: ids.device_addr(),
+                    out_mid: out.device_addr(),
+                    num_groups: groups,
+                    inter: INTER as i32,
+                    hidden: HIDDEN as i32,
+                    act_p0: 4.0,
+                    act_p1: 25.0,
+                    ..Default::default()
+                },
             )
             .unwrap();
         let raw = download_bytes(&ctx, &mut rt, &out, 4 * INTER);
@@ -1327,36 +1423,32 @@ fn qwen4_verify_router_matches_the_single_token_kernel() {
     let (x_addr, r, g, p) = (
         x.device_addr(),
         router.device_addr(),
-        Some(gate.device_addr()),
-        Some(post.device_addr()),
+        gate.device_addr(),
+        post.device_addr(),
     );
     let run = |rt: &mut L0Runtime, m: i32| {
         MoeKernels::new(&catalog)
             .moe_router_512_topk_with_hot_pack(
                 rt.compute().unwrap(),
-                x_addr,
                 r,
                 None,
-                l,
-                id,
-                w,
-                None,
-                E as i32,
-                H as i32,
-                8,
-                false,
-                true,
-                1.,
-                1.,
-                0,
-                g,
-                p,
-                Some(sh),
+                &MoeRouter512Stage2Params {
+                    x: x_addr,
+                    logits_scratch: l,
+                    out_ids: id,
+                    out_wts: w,
+                    shared_gate_w: g,
+                    mlp_hc_post: p,
+                    out_shared_hc_post: sh,
+                    num_experts: E as i32,
+                    hidden: H as i32,
+                    top_k: 8,
+                    norm_topk_prob: 1,
+                    route_scale: 1.,
+                    moe_top_p: 1.,
+                    ..Default::default()
+                },
                 m,
-                false,
-                None,
-                None,
-                None,
                 gu,
             )
             .unwrap();
@@ -1390,29 +1482,28 @@ fn qwen4_verify_router_matches_the_single_token_kernel() {
         MoeKernels::new(&catalog)
             .moe_router_512_topk_mb_with_batch_meta(
                 rt.compute().unwrap(),
-                x_addr,
                 r,
                 None,
-                l,
-                id,
-                w,
-                None,
-                E as i32,
-                H as i32,
-                8,
-                false,
-                true,
-                1.,
-                1.,
-                0,
-                g,
-                p,
-                Some(sh),
-                false,
-                slots.device_addr(),
-                meta.device_addr(),
-                gu,
+                &MoeRouter512Stage2MetaParams {
+                    x: x_addr,
+                    logits_scratch: l,
+                    out_ids: id,
+                    out_wts: w,
+                    shared_gate_w: g,
+                    mlp_hc_post: p,
+                    out_shared_hc_post: sh,
+                    slot_table_layer: slots.device_addr(),
+                    out_batch_meta: meta.device_addr(),
+                    num_experts: E as i32,
+                    hidden: H as i32,
+                    top_k: 8,
+                    norm_topk_prob: 1,
+                    route_scale: 1.,
+                    moe_top_p: 1.,
+                    ..Default::default()
+                },
                 m as i32,
+                gu,
             )
             .unwrap();
         verify(&mut rt, m);

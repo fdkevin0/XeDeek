@@ -13,78 +13,6 @@ const MLA_KV_LORA_RANK: i32 = 512;
 const MLA_ROPE_DIM: i32 = 64;
 
 define_args! {
-    /// Arguments for [`MlaKernels::rope_kv_write`].
-    pub struct MlaRopeKvWriteArgs {
-        "Device pointer to `kv_a[m, 576]` FP16 (`c_kv_raw[512]` + `k_pe_raw[64]`)." kv_a: u64,
-        "Device pointer to `kv_a_layernorm.weight[512]` FP16." kv_a_norm_w: u64,
-        "Device pointer to `q_b[m, n_heads * (d_nope + 64)]` FP16 (in-place RoPE on `q_pe`)." q_b: u64,
-        "Device pointer to RoPE `cos[max_ctx, 32]` FP16." rope_cos: u64,
-        "Device pointer to RoPE `sin[max_ctx, 32]` FP16." rope_sin: u64,
-        "Device pointer to planar compressed KV `c_kv_i8[max_ctx, 512]` (`int8_t`)." c_kv_i8: u64,
-        "Device pointer to planar `Q8_0_G32` scales `c_kv_sc[max_ctx, 16]` FP16." c_kv_sc: u64,
-        "Device pointer to planar rotated `k_pe_f16[max_ctx, 64]` FP16." k_pe_f16: u64,
-        "Batch token count (`m >= 1`)." m: i32,
-        "Starting token position (`pos_start >= 0`)." pos_start: i32,
-        "Query head count (`n_heads % 4 == 0`)." n_heads: i32,
-        "Non-RoPE query head dimension (`d_nope % 64 == 0`, e.g. `128` or `192`)." d_nope: i32,
-        "RMSNorm epsilon." eps: f32,
-        "`true` for interleaved RoPE pairing (`GLM-4.7-Flash`, `DeepSeek-V3`), `false` for half-split." rope_interleave: bool,
-    }
-
-    /// Arguments for [`MlaKernels::absorbed_decode`].
-    pub struct MlaAbsorbedDecodeArgs {
-        "Device pointer to absorbed query `q_abs[m, n_heads, 512]` FP16." q_abs: u64,
-        "Device pointer to `q_b[m, n_heads, d_nope + 64]` FP16 (`q_pe` at `+d_nope`)." q_b: u64,
-        "Device pointer to planar `c_kv_i8[max_ctx, 512]`." c_kv_i8: u64,
-        "Device pointer to planar `c_kv_sc[max_ctx, 16]` FP16." c_kv_sc: u64,
-        "Device pointer to planar `k_pe_f16[max_ctx, 64]` FP16." k_pe_f16: u64,
-        "Device pointer to `o_latent[m, n_heads, 512]` FP16." o_latent: u64,
-        "Device pointer to Split-KV partial output `part_o[m, n_heads, num_splits, 512]` FP32." part_o: u64,
-        "Device pointer to Split-KV partial max `part_m[m, n_heads, num_splits]` FP32." part_m: u64,
-        "Device pointer to Split-KV partial sum `part_l[m, n_heads, num_splits]` FP32." part_l: u64,
-        "Token count (`m >= 1`)." m: i32,
-        "Starting token position (`pos_start >= 0`)." pos_start: i32,
-        "Query head count (`n_heads % 4 == 0`)." n_heads: i32,
-        "Non-RoPE query head dimension (`d_nope % 64 == 0`)." d_nope: i32,
-        "Attention softmax scale (`(d_nope + 64)^(-0.5) * mscale_attn^2`)." softmax_scale: f32,
-        "Number of KV splits (`1` writes directly to `o_latent`; `> 1` requires `split_reduce`)." num_splits: i32,
-    }
-
-    /// Arguments for [`MlaKernels::flash_prefill`].
-    pub struct MlaFlashPrefillArgs {
-        "Device pointer to absorbed query `q_abs[m, n_heads, 512]` FP16." q_abs: u64,
-        "Device pointer to `q_b[m, n_heads, d_nope + 64]` FP16 (`q_pe` at `+d_nope`)." q_b: u64,
-        "Device pointer to planar `c_kv_i8[max_ctx, 512]`." c_kv_i8: u64,
-        "Device pointer to planar `c_kv_sc[max_ctx, 16]` FP16." c_kv_sc: u64,
-        "Device pointer to planar `k_pe_f16[max_ctx, 64]` FP16." k_pe_f16: u64,
-        "Device pointer to `o_latent[m, n_heads, 512]` FP16." o_latent: u64,
-        "Prompt chunk token count (`m >= 1`)." m: i32,
-        "Starting token position (`pos_start >= 0`)." pos_start: i32,
-        "Query head count." n_heads: i32,
-        "Non-RoPE query head dimension (`d_nope % 64 == 0`)." d_nope: i32,
-        "Attention softmax scale." softmax_scale: f32,
-    }
-
-    /// Arguments for [`MlaKernels::unabsorbed_flash_prefill_slab`].
-    pub struct MlaUnabsorbedPrefillSlabArgs {
-        "Device pointer to `q_b[m, n_heads, d_nope + 64]` FP16 (post-RoPE)." q_b: u64,
-        "Device pointer to expanded `kv_b[slab_len, n_heads, d_nope + d_v]` FP16." kv_b: u64,
-        "Device pointer to planar rotated `k_pe_f16[max_ctx, 64]` FP16." k_pe_f16: u64,
-        "Device pointer to running FP32 accumulator `state_o[m, n_heads, d_v]`." state_o: u64,
-        "Device pointer to running FP32 max `state_m[m, n_heads]`." state_m: u64,
-        "Device pointer to running FP32 denom `state_l[m, n_heads]`." state_l: u64,
-        "Device pointer to final normalized FP16 output `o_h[m, n_heads, d_v]` (written when `is_last_slab`)." o_h: u64,
-        "Query chunk token count (`m >= 1`)." m: i32,
-        "Starting global token position of queries (`pos_start >= 0`)." pos_start: i32,
-        "Starting global KV token position of this slab (`kv_slab_start >= 0`)." kv_slab_start: i32,
-        "Number of valid KV tokens in this slab (`slab_len >= 1`)." slab_len: i32,
-        "Query head count." n_heads: i32,
-        "Non-RoPE query head dimension (`192` for GLM-4.7-Flash or `128` for DeepSeek-V3)." d_nope: i32,
-        "Value head dimension (`256` for GLM-4.7-Flash or `128` for DeepSeek-V3)." d_v: i32,
-        "Attention softmax scale." softmax_scale: f32,
-        "Whether this is the final KV slab (triggers normalization + FP16 write to `o_h`)." is_last_slab: bool,
-    }
-
     /// Arguments for [`MlaKernels::router_noaux_tc`].
     pub struct MlaRouterArgs {
         "Device pointer to normalized hidden states `x[m, hidden]` FP16." x: u64,
@@ -136,36 +64,23 @@ impl MlaKernels<'_> {
     pub fn rope_kv_write<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &MlaRopeKvWriteArgs,
+        p: &MlaRopeKvWriteParams,
+        m: i32,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
         ensure_l0_arg!(
-            p.m > 0 && p.pos_start >= 0 && p.n_heads > 0 && p.d_nope > 0 && (p.d_nope % 64) == 0,
-            "mla_rope_kv_write invalid dims: m={}, pos={}, heads={}, d_nope={}",
-            p.m,
+            m > 0 && p.pos_start >= 0 && p.n_heads > 0 && p.d_nope > 0 && (p.d_nope % 64) == 0,
+            "mla_rope_kv_write invalid dims: m={m}, pos={}, heads={}, d_nope={}",
             p.pos_start,
             p.n_heads,
             p.d_nope
         );
-        let params = MlaRopeKvWriteParams {
-            kv_a: p.kv_a,
-            kv_a_norm_w: p.kv_a_norm_w,
-            q_b: p.q_b,
-            rope_cos: p.rope_cos,
-            rope_sin: p.rope_sin,
-            c_kv_i8: p.c_kv_i8,
-            c_kv_sc: p.c_kv_sc,
-            k_pe_f16: p.k_pe_f16,
-            pos_start: p.pos_start,
-            n_heads: p.n_heads,
-            d_qk: p.d_nope + MLA_ROPE_DIM,
-            d_nope: p.d_nope,
-            rope_interleave: i32::from(p.rope_interleave),
-            eps: p.eps,
-        };
+        let mut params = *p;
+        params.d_qk = p.d_nope + MLA_ROPE_DIM;
+        params.rope_interleave = i32::from(p.rope_interleave != 0);
         dispatch_kernel!(
-            self.0, sink, hot: HotKernel::MlaRopeKvWrite, 2d((16, 1), (1, p.m as u32)),
+            self.0, sink, hot: HotKernel::MlaRopeKvWrite, 2d((16, 1), (1, m as u32)),
             [pod: &params.to_le_bytes()],
             signal, wait
         )
@@ -210,20 +125,20 @@ impl MlaKernels<'_> {
     pub fn absorbed_decode<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &MlaAbsorbedDecodeArgs,
+        p: &MlaAbsorbedDecodeParams,
+        m: i32,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
         ensure_l0_arg!(
-            p.m > 0
+            m > 0
                 && p.pos_start >= 0
                 && p.n_heads > 0
                 && (p.n_heads % 4) == 0
                 && p.d_nope > 0
                 && (p.d_nope % 64) == 0
                 && p.num_splits > 0,
-            "mla_absorbed_decode invalid args: m={}, pos={}, heads={}, d_nope={}, splits={}",
-            p.m,
+            "mla_absorbed_decode invalid args: m={m}, pos={}, heads={}, d_nope={}, splits={}",
             p.pos_start,
             p.n_heads,
             p.d_nope,
@@ -236,28 +151,20 @@ impl MlaKernels<'_> {
             p.n_heads.clamp(16, 32)
         };
         let num_h_wgs = ceil_div(p.n_heads, wg_h);
-        let params = MlaAbsorbedDecodeParams {
-            q_abs: p.q_abs,
-            q_b: p.q_b,
-            c_kv_i8: p.c_kv_i8,
-            c_kv_sc: p.c_kv_sc,
-            k_pe_f16: p.k_pe_f16,
-            o_latent: if single_split { p.o_latent } else { 0 },
-            part_o: if single_split { 0 } else { p.part_o },
-            part_m: if single_split { 0 } else { p.part_m },
-            part_l: if single_split { 0 } else { p.part_l },
-            num_h_wgs,
-            wg_h,
-            n_heads: p.n_heads,
-            pos_start: p.pos_start,
-            num_splits: p.num_splits,
-            d_qk: p.d_nope + MLA_ROPE_DIM,
-            d_nope: p.d_nope,
-            softmax_scale: p.softmax_scale,
-        };
+        let mut params = *p;
+        if single_split {
+            params.part_o = 0;
+            params.part_m = 0;
+            params.part_l = 0;
+        } else {
+            params.o_latent = 0;
+        }
+        params.num_h_wgs = num_h_wgs;
+        params.wg_h = wg_h;
+        params.d_qk = p.d_nope + MLA_ROPE_DIM;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MlaAbsorbedDecode { single_split },
-            3d(GroupSize::d1((wg_h * 2) as u32), GroupCount::new(1, p.num_splits as u32, (p.m * num_h_wgs) as u32)),
+            3d(GroupSize::d1((wg_h * 2) as u32), GroupCount::new(1, p.num_splits as u32, (m * num_h_wgs) as u32)),
             [pod: &params.to_le_bytes()],
             if single_split { signal } else { None }, wait
         )?;
@@ -268,7 +175,7 @@ impl MlaKernels<'_> {
                 p.part_m,
                 p.part_l,
                 p.o_latent,
-                p.m,
+                m,
                 p.n_heads,
                 p.num_splits,
                 signal,
@@ -348,7 +255,7 @@ impl MlaKernels<'_> {
     pub fn flash_prefill<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &MlaFlashPrefillArgs,
+        p: &MlaFlashPrefillParams,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
@@ -360,21 +267,16 @@ impl MlaKernels<'_> {
             p.n_heads,
             p.d_nope
         );
-        let params = MlaFlashPrefillParams {
-            q_abs: p.q_abs,
-            q_b: p.q_b,
-            c_kv_i8: p.c_kv_i8,
-            c_kv_sc: p.c_kv_sc,
-            k_pe_f16: p.k_pe_f16,
-            out: p.o_latent,
-            m: p.m,
-            pos_start: p.pos_start,
-            n_heads: p.n_heads,
-            d_qk: p.d_nope + MLA_ROPE_DIM,
-            d_nope: p.d_nope,
-            softmax_scale: p.softmax_scale,
-            ..Default::default()
-        };
+        let mut params = *p;
+        params.kv_b = 0;
+        params.state_o = 0;
+        params.state_m = 0;
+        params.state_l = 0;
+        params.d_qk = p.d_nope + MLA_ROPE_DIM;
+        params.kv_slab_start = 0;
+        params.slab_len = 0;
+        params.is_last_slab = 0;
+        params.pad = 0;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MlaFlashPrefill,
             3d(GroupSize::d1(16), GroupCount::new(1, ceil_div(p.m, 16) as u32, p.n_heads as u32)),
@@ -491,17 +393,18 @@ impl MlaKernels<'_> {
     pub fn unabsorbed_flash_prefill_slab<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &MlaUnabsorbedPrefillSlabArgs,
+        p: &MlaFlashPrefillParams,
+        d_v: i32,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        let is_d128 = match (p.d_nope, p.d_v) {
+        let is_d128 = match (p.d_nope, d_v) {
             (192, 256) => false,
             (128, 128) => true,
             _ => {
                 return Err(L0Error::InvalidArgument(format!(
-                    "mla_unabsorbed_flash_prefill_slab unsupported dims: d_nope={}, d_v={}",
-                    p.d_nope, p.d_v
+                    "mla_unabsorbed_flash_prefill_slab unsupported dims: d_nope={}, d_v={d_v}",
+                    p.d_nope
                 )));
             }
         };
@@ -510,23 +413,14 @@ impl MlaKernels<'_> {
             "mla_unabsorbed_flash_prefill_slab invalid args: m={}, pos={}, kv_start={}, slab_len={}, heads={}",
             p.m, p.pos_start, p.kv_slab_start, p.slab_len, p.n_heads
         );
-        let params = MlaFlashPrefillParams {
-            q_b: p.q_b,
-            kv_b: p.kv_b,
-            k_pe_f16: p.k_pe_f16,
-            state_o: p.state_o,
-            state_m: p.state_m,
-            state_l: p.state_l,
-            out: p.o_h,
-            m: p.m,
-            pos_start: p.pos_start,
-            n_heads: p.n_heads,
-            kv_slab_start: p.kv_slab_start,
-            slab_len: p.slab_len,
-            is_last_slab: i32::from(p.is_last_slab),
-            softmax_scale: p.softmax_scale,
-            ..Default::default()
-        };
+        let mut params = *p;
+        params.q_abs = 0;
+        params.c_kv_i8 = 0;
+        params.c_kv_sc = 0;
+        params.d_qk = 0;
+        params.d_nope = 0;
+        params.is_last_slab = i32::from(p.is_last_slab != 0);
+        params.pad = 0;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MlaUnabsorbedFlashPrefillSlab { is_d128 },
             3d(GroupSize::d1(if is_d128 { 16 } else { 32 }), GroupCount::new(1, ceil_div(p.m, 64) as u32, p.n_heads as u32)),

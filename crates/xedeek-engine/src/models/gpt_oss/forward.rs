@@ -227,44 +227,48 @@ impl GptOssTarget {
         let gqa = Gqa64SinkKernels::new(&self.catalog);
         let list = self.runtime.compute()?;
 
-        let kv = xedeek_l0::PagedKvBufs {
-            k_pages: lw.k_pages.addr,
-            k_scales: lw.k_scales.addr,
-            v_pages: lw.v_pages.addr,
-            v_scales: lw.v_scales.addr,
-            page_table: self.ws.d_page_table.device_addr(),
-        };
+        let page_table = self.ws.d_page_table.device_addr();
         let (swa_window, swa_ring_cap) = lw.window.kernel_args();
         gqa.qkv_bias_rope_kvwrite_64(
             list,
-            &xedeek_l0::QkvBiasRopeKvwrite64Args {
+            &xedeek_l0::QkvBiasRopeKvwrite64Params {
                 qkv: self.ws.d_qkv.addr,
-                qkv_bias: lw.qkv_bias.opt_addr(),
+                qkv_bias: lw.qkv_bias.opt_addr().unwrap_or(0),
                 rope_cos: self.ws.d_rope_cos.device_addr(),
                 rope_sin: self.ws.d_rope_sin.device_addr(),
                 q_out: self.ws.d_q_rot.addr,
-                kv,
-                m: m_i32,
+                k_pages: lw.k_pages.addr,
+                k_scales: lw.k_scales.addr,
+                v_pages: lw.v_pages.addr,
+                v_scales: lw.v_scales.addr,
+                page_table,
                 pos_start: pos_start as i32,
                 n_heads,
                 n_kv,
                 swa_ring_cap,
+                ..Default::default()
             },
+            m_i32,
             None,
             &[],
         )?;
 
-        let gqa_args = xedeek_l0::Gqa64SinkArgs {
+        let gqa_args = xedeek_l0::Gqa64SinkParams {
             q_rot: self.ws.d_q_rot.addr,
-            kv,
-            sinks: lw.sinks.opt_addr(),
+            k_pages: lw.k_pages.addr,
+            k_scales: lw.k_scales.addr,
+            v_pages: lw.v_pages.addr,
+            v_scales: lw.v_scales.addr,
+            page_table,
+            sinks: lw.sinks.opt_addr().unwrap_or(0),
             out: self.ws.d_attn_out.addr,
             m: m_i32,
-            pos: pos_start as i32,
+            pos_start: pos_start as i32,
             n_heads,
             n_kv,
             swa_window,
             swa_ring_cap,
+            ..Default::default()
         };
         if m == 1 {
             gqa.gqa64_sink_decode(list, &gqa_args, None, &[])?;

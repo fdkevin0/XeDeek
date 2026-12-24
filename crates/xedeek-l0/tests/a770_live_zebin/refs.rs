@@ -3,9 +3,7 @@
 use half::f16;
 use xedeek_core::quant::nvfp4::{dequantize_unpack_nvfp4_g16, interleave_nvfp4_gate_up};
 use xedeek_core::quant::w4a16::ref_gemm_w4a16_g128;
-use xedeek_l0::{
-    DhcFused2kArgs, DhcWeightFormat, HotKernel, Kernel, KernelCatalog, MiscKernels, MoeGroupBufs,
-};
+use xedeek_l0::{DhcFused2kArgs, DhcWeightFormat, HotKernel, Kernel, KernelCatalog, MiscKernels};
 
 use crate::harness::{
     assert_parity, cpu_softcap, f16_bits, f16_vec, f32_vec, make_nvfp4_matrix, max_abs_err_f32,
@@ -42,6 +40,15 @@ pub(crate) struct GroupedMoeMeta {
     pub(crate) tok_wts: Vec<f32>,
     pub(crate) tok_hot_cnt: Vec<i32>,
     pub(crate) tok_hot_pair_ids: Vec<i32>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct UploadedGroupBufs {
+    pub(crate) slots: u64,
+    pub(crate) tok_cnt: u64,
+    pub(crate) tok_ids: u64,
+    pub(crate) pair_ids: u64,
+    pub(crate) tok_wts: u64,
 }
 
 impl GroupedMoeMeta {
@@ -94,8 +101,8 @@ impl GroupedMoeMeta {
         meta
     }
 
-    pub(crate) fn upload_bufs(&self, g: &mut GpuTestCtx) -> MoeGroupBufs {
-        MoeGroupBufs {
+    pub(crate) fn upload_bufs(&self, g: &mut GpuTestCtx) -> UploadedGroupBufs {
+        UploadedGroupBufs {
             slots: g.upload(&self.slots).addr,
             tok_cnt: g.upload(&self.cnt).addr,
             tok_ids: g.upload(&self.tok_ids).addr,

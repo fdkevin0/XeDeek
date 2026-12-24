@@ -1,7 +1,7 @@
 //! Unified grouped hot-MoE dispatch metadata, pigeonhole group bounds, device meta builders,
 //! and host prefill hot/cold CSR packing shared across all MoE runners.
 
-use xedeek_l0::{ComputeSink, KernelCatalog, MoeBuildPrefillHotMetaArgs, MoeGroupBufs, MoeKernels};
+use xedeek_l0::{ComputeSink, KernelCatalog, MoeBuildPrefillHotMetaParams, MoeKernels};
 
 use crate::policy::ExpertResidencyTracker;
 use crate::EngineError;
@@ -56,19 +56,6 @@ pub(crate) struct GroupedHotMeta {
 }
 
 impl GroupedHotMeta {
-    /// Returns the 5-pointer [`MoeGroupBufs`] view for grouped MoE kernels.
-    #[inline]
-    #[must_use]
-    pub(super) const fn group_bufs(self) -> MoeGroupBufs {
-        MoeGroupBufs {
-            slots: self.slots,
-            tok_cnt: self.cnt,
-            tok_ids: self.tids,
-            pair_ids: self.pids,
-            tok_wts: self.wts,
-        }
-    }
-
     /// Derives [`GroupedHotMeta`] from a device `DeviceHotBatchMeta` base address (`M <= 8`).
     #[inline]
     #[must_use]
@@ -167,12 +154,16 @@ pub(crate) fn build_prefill_hot_meta_dev<S: ComputeSink + ?Sized>(
     let meta = GroupedHotMeta::from_prefill_addrs(target.resolve(), max_groups);
     MoeKernels::new(catalog).moe_build_prefill_hot_meta_dev(
         sink,
-        &MoeBuildPrefillHotMetaArgs {
+        &MoeBuildPrefillHotMetaParams {
             d_routed_ids: routed.0,
             d_routed_wts: routed.1,
-            d_k_eff: routed.2,
+            d_k_eff: routed.2.unwrap_or(0),
             d_slot_table_layer,
-            groups: meta.group_bufs(),
+            group_slots: meta.slots,
+            group_tok_cnt: meta.cnt,
+            group_tok_ids: meta.tids,
+            group_pair_ids: meta.pids,
+            group_tok_wts: meta.wts,
             tok_hot_cnt: meta.hcnt,
             tok_hot_pair_ids: meta.hpids,
             m: m as i32,

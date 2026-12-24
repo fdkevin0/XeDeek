@@ -653,20 +653,18 @@ pub(crate) fn dispatch_dense_gate_up_swiglu_nvfp4<S: ComputeSink + ?Sized>(
     if m == 1 {
         return nv.moe_nvfp4_gate_up_swiglu(
             sink,
-            &xedeek_l0::MoeNvfp4GateUpArgs {
+            &xedeek_l0::MoeM1GateUpParams {
                 x,
                 experts_qw: gu_w,
                 experts_sc: gu_s,
                 experts_global_scales: gu_gs_pair,
                 active_expert_ids: seq_buf.seq_addr(),
                 out_mid,
-                num_active: 1,
                 inter,
-                hidden,
-                gate_cap: 0.0,
-                up_cap: 0.0,
-                split_k: 0,
+                ..Default::default()
             },
+            (1, hidden),
+            0,
             None,
             &[],
         );
@@ -674,25 +672,21 @@ pub(crate) fn dispatch_dense_gate_up_swiglu_nvfp4<S: ComputeSink + ?Sized>(
     let cnt_addr = seq_buf.count_addr(m as usize)?;
     nv.moe_nvfp4_gate_up_swiglu_grouped(
         sink,
-        &xedeek_l0::MoeNvfp4GateUpGroupedArgs {
+        &xedeek_l0::MoeGroupedGateUpParams {
             x,
             experts_qw: gu_w,
             experts_sc: gu_s,
             experts_global_scales: gu_gs_pair,
-            groups: xedeek_l0::MoeGroupBufs {
-                slots: seq_buf.seq_addr(),
-                tok_cnt: cnt_addr,
-                tok_ids: seq_buf.seq_addr(),
-                pair_ids: seq_buf.seq_addr(),
-                tok_wts: 0,
-            },
+            group_slots: seq_buf.seq_addr(),
+            group_tok_cnt: cnt_addr,
+            group_tok_ids: seq_buf.seq_addr(),
+            group_pair_ids: seq_buf.seq_addr(),
             out_mid,
             num_groups: 1,
             group_stride: m,
             inter,
             hidden,
-            gate_cap: 0.0,
-            up_cap: 0.0,
+            ..Default::default()
         },
         None,
         &[],

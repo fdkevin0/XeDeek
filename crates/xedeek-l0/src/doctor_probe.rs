@@ -17,12 +17,15 @@ use crate::cmdlist::{measure_d2d_copy_bandwidth_gb_s, ImmediateList, L0Runtime};
 use crate::context::L0Context;
 use crate::error::L0Result;
 use crate::event::{ticks_delta, ticks_to_ns, Event, TimestampEventPool};
-use crate::gdn_ops::{GdnKernels, GdnRecurrentArgs};
+use crate::gdn_ops::GdnKernels;
 use crate::hot_kernels::HotKernel;
 use crate::launch_args;
 use crate::memory::DeviceBuffer;
 use crate::misc_ops::MiscKernels;
-use crate::moe_ops::{MoeKernels, MoeW3a16GateUpArgs, MoeW4a16DownAccumArgs};
+use crate::moe_ops::MoeKernels;
+use crate::pack::pod_abi::{
+    Dhc4NormDownSiluParams, GdnRecurrentBatchedParams, MoeM1DownAccumParams, MoeM1GateUpParams,
+};
 use crate::unit::resolve_kernels_path_for_arch;
 use crate::w4a16_ops::{TypedResidual, TypedW4a16LinearArgs, W4a16Kernels, W4a16LinearSplitArgs};
 
@@ -506,25 +509,23 @@ impl ProbeRunner<'_> {
             let b = pool.slot_addr(slot);
             misc.dhc4_fused_norm_down_silu(
                 l,
-                &crate::DhcNormDownSiluArgs {
-                    format: crate::DhcWeightFormat::W4A16,
+                crate::DhcWeightFormat::W4A16,
+                &Dhc4NormDownSiluParams {
                     x_hc: x_hc.device_addr(),
                     hc_norm_w: b + off_norm,
-                    inject_w_f16: Some(b + off_inj),
+                    inject_w_f16: b + off_inj,
                     down_w: b + off_w,
                     down_s: b + off_s,
                     out_normed: out_normed.device_addr(),
                     out_mid_pad: out_mid.device_addr(),
-                    out_post: Some(out_post.device_addr()),
+                    out_post: out_post.device_addr(),
                     hidden,
                     lowrank,
                     up_k_pad,
                     eps: 1e-6,
-                    m: 1,
-                    prev_block_out: None,
-                    prev_h_post: None,
-                    x_hc_injected_out: None,
+                    ..Default::default()
                 },
+                1,
                 ev,
                 &[],
             )
@@ -693,23 +694,24 @@ impl ProbeRunner<'_> {
         let mut sample = self.time_op(meta, |l, slot, ev| {
             gdn.gdn_recurrent_step(
                 l,
-                &GdnRecurrentArgs {
+                &GdnRecurrentBatchedParams {
                     qkv_conv: qc.device_addr(),
-                    z: Some(z.device_addr()),
+                    z: z.device_addr(),
                     a: a.device_addr(),
                     b: b.device_addr(),
                     a_log: al.device_addr(),
                     dt_bias: db.device_addr(),
                     norm_w: nw.device_addr(),
-                    rec_state: pool.slot_addr(slot),
+                    rec_src: pool.slot_addr(slot),
                     out: out.device_addr(),
                     m: 1,
-                    num_k_heads: nk,
                     num_v_heads: nv,
                     eps: 1e-6,
                     q_scale: 0.088_388_35,
-                    gate_type: AttnGateType::Swish,
+                    ..Default::default()
                 },
+                nk,
+                AttnGateType::Swish,
                 ev,
                 &[],
             )
@@ -774,19 +776,17 @@ impl ProbeRunner<'_> {
         self.probe_moe_experts("moe_w3_gu", qw_b, sc_b, |l, moe, qw, sc, ids, ev| {
             moe.moe_w3a16_gate_up_swiglu(
                 l,
-                &MoeW3a16GateUpArgs {
+                &MoeM1GateUpParams {
                     x: x.device_addr(),
                     experts_qw: qw,
                     experts_sc: sc,
                     active_expert_ids: ids,
                     out_mid: out_mid.device_addr(),
-                    num_active,
                     inter,
-                    hidden,
-                    gate_cap: 0.0,
-                    up_cap: 0.0,
-                    split_k: 0,
+                    ..Default::default()
                 },
+                (num_active, hidden),
+                0,
                 ev,
                 &[],
             )
@@ -810,7 +810,7 @@ impl ProbeRunner<'_> {
         self.probe_moe_experts("moe_w4_dn", qw_b, sc_b, |l, moe, qw, sc, ids, ev| {
             moe.moe_w4a16_down_accum(
                 l,
-                &MoeW4a16DownAccumArgs {
+                &MoeM1DownAccumParams {
                     x_mid: x_mid.device_addr(),
                     experts_qw: qw,
                     experts_sc: sc,
@@ -820,9 +820,9 @@ impl ProbeRunner<'_> {
                     num_active,
                     hidden,
                     inter,
-                    residual_add: None,
-                    split_k: 0,
+                    ..Default::default()
                 },
+                0,
                 ev,
                 &[],
             )
@@ -996,22 +996,22 @@ pub fn verify_gdn_recurrent_m2_pingpong(
         upload_slice(rt, &vec![f32::NAN; state_elems])?,
         upload_slice(rt, &vec![F16_CANARY_NAN; 2 * v_dim])?,
     );
-    let base = GdnRecurrentArgs {
+    let base = GdnRecurrentBatchedParams {
         qkv_conv: qkv_dev.device_addr(),
-        z: Some(z_dev.device_addr()),
+        z: z_dev.device_addr(),
         a: a_dev.device_addr(),
         b: b_dev.device_addr(),
         a_log: a_log_dev.device_addr(),
         dt_bias: dt_bias_dev.device_addr(),
         norm_w: norm_w_dev.device_addr(),
-        rec_state: ping_cur.device_addr(),
+        rec_src: ping_cur.device_addr(),
+        rec_dst: ping_spec.device_addr(),
         out: fast_out.device_addr(),
         m: 2,
-        num_k_heads: nk,
         num_v_heads: nv,
         eps: 1e-6,
         q_scale: 0.088_388_35,
-        gate_type: AttnGateType::Swish,
+        ..Default::default()
     };
     let gdn = GdnKernels::new(cat);
     {
@@ -1019,21 +1019,23 @@ pub fn verify_gdn_recurrent_m2_pingpong(
         for step in 0..2u64 {
             gdn.gdn_recurrent_step(
                 list,
-                &GdnRecurrentArgs {
+                &GdnRecurrentBatchedParams {
                     qkv_conv: base.qkv_conv + step * (qkv_stride * 2) as u64,
-                    z: Some(z_dev.device_addr() + step * (v_dim * 2) as u64),
+                    z: z_dev.device_addr() + step * (v_dim * 2) as u64,
                     a: base.a + step * (nv as usize * 2) as u64,
                     b: base.b + step * (nv as usize * 2) as u64,
-                    rec_state: ref_state.device_addr(),
+                    rec_src: ref_state.device_addr(),
                     out: ref_out.device_addr() + step * (v_dim * 2) as u64,
                     m: 1,
                     ..base
                 },
+                nk,
+                AttnGateType::Swish,
                 None,
                 &[],
             )?;
         }
-        gdn.gdn_recurrent_m2_pingpong(list, &base, ping_spec.device_addr(), None, &[])?;
+        gdn.gdn_recurrent_m2_pingpong(list, &base, nk, AttnGateType::Swish, None, &[])?;
         list.synchronize()?;
     }
 

@@ -228,7 +228,8 @@ fn launch_moe_m1_hot(
     if !fuse_hc {
         return Ok(dispatch_moe_dn_m1(&model.catalog, list, &d, None)?);
     }
-    let a = xedeek_l0::MoeDownAccumHcInjectArgs {
+    let (shared_mid, shared_dn_qw, shared_dn_sc) = sh_dn.unwrap_or((0, 0, 0));
+    let a = xedeek_l0::MoeW4a16DownAccumHcInjectParams {
         x_mid: ws.moe_mid.addr,
         experts_qw: d.weights.dn_qw,
         experts_sc: d.weights.dn_sc,
@@ -236,18 +237,21 @@ fn launch_moe_m1_hot(
         active_expert_weights: d.active_wts,
         x_hc: ws.x_hc.addr,
         mlp_post,
-        shared_out: sh_out,
-        sh_post,
-        shared_dn: sh_dn,
+        shared_out: sh_out.unwrap_or(0),
+        sh_post: sh_post.unwrap_or(0),
+        shared_mid,
+        shared_dn_qw,
+        shared_dn_sc,
         num_active: d.num_active,
         hidden: d.hidden,
         inter: d.inter,
-        split_k: 0,
+        ..Default::default()
     };
     Ok(
         xedeek_l0::MoeKernels::new(&model.catalog).moe_w4a16_down_accum_hc_inject(
             list,
             &a,
+            0,
             None,
             &[],
         )?,
@@ -323,34 +327,41 @@ fn launch_moe_grouped_hot(
     if !fuse_hc {
         return Ok(dispatch_moe_dn_grouped(&model.catalog, list, &d, None)?);
     }
-    Ok(
-        MoeKernels::new(&model.catalog).moe_w4a16_down_grouped_accum_hc_inject(
-            list,
-            ws.moe_mid.addr,
-            d.weights.dn_qw,
-            d.weights.dn_sc,
-            meta.slots,
-            meta.cnt,
-            meta.tids,
-            meta.pids,
-            meta.wts,
-            meta.hcnt,
-            meta.hpids,
-            ws.moe_pair_out.addr,
-            ws.x_hc.addr,
-            mlp_post,
-            p_st,
-            sh_out,
-            sh_post,
-            sh_st,
-            sh_dn,
-            m as i32,
-            meta.tok_pair_stride,
-            meta.num_groups,
-            cfg.hidden_size as i32,
-            cfg.moe_intermediate_size as i32,
-        )?,
-    )
+    let (shared_mid, shared_dn_qw, shared_dn_sc) = sh_dn.unwrap_or((0, 0, 0));
+    let s1 = xedeek_l0::MoeGroupedDownStage1Params {
+        x_mid: ws.moe_mid.addr,
+        experts_qw: d.weights.dn_qw,
+        experts_sc: d.weights.dn_sc,
+        group_slots: meta.slots,
+        group_tok_cnt: meta.cnt,
+        group_pair_ids: meta.pids,
+        group_tok_wts: meta.wts,
+        pair_out_half: ws.moe_pair_out.addr,
+        num_groups: meta.num_groups,
+        hidden: cfg.hidden_size as i32,
+        inter: cfg.moe_intermediate_size as i32,
+        ..Default::default()
+    };
+    let s2 = xedeek_l0::MoeDownReduceHcInjectParams {
+        pair_out_half: ws.moe_pair_out.addr,
+        tok_hot_cnt: meta.hcnt,
+        tok_hot_pair_ids: meta.hpids,
+        x_hc: ws.x_hc.addr,
+        mlp_post,
+        shared_out: sh_out.unwrap_or(0),
+        sh_post: sh_post.unwrap_or(0),
+        shared_mid,
+        shared_dn_qw,
+        shared_dn_sc,
+        m: m as i32,
+        top_k: meta.tok_pair_stride,
+        hidden: cfg.hidden_size as i32,
+        inter: cfg.moe_intermediate_size as i32,
+        mlp_post_stride: p_st,
+        sh_post_stride: sh_st,
+        ..Default::default()
+    };
+    Ok(MoeKernels::new(&model.catalog).moe_w4a16_down_grouped_accum_hc_inject(list, &s1, &s2)?)
 }
 
 /// Only ordinary decode can promote immediately. A verified row can still be rejected.

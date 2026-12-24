@@ -7,8 +7,8 @@ use xedeek_core::quant::w4a16::W4A16G128Spec;
 use xedeek_core::{DFlash2Config, ModelConfig, TensorDType};
 use xedeek_l0::{
     DevBufRef, Dflash2FusedConvFinishRmsnormArgs, Dflash2FusedConvProjPrepArgs,
-    Dflash2FusedQkvBidirAttnArgs, Dflash2FusedRmsnormConvPrepArgs, Dflash2Kernels,
-    Dflash2KvAppendArgs, Dflash2RmsnormF32ToF16Args, Dflash2SelectorGatesArgs,
+    Dflash2FusedQkvBidirAttnParams, Dflash2FusedRmsnormConvPrepParams, Dflash2Kernels,
+    Dflash2KvAppendArgs, Dflash2RmsnormF32ToF16Params, Dflash2SelectorGatesArgs,
     Dflash2TopkCandidatesArgs, ImmediateList, KernelCatalog, L0Context, MiscKernels,
     PinnedHostBuffer, TypedResidual, W4a16Kernels,
 };
@@ -736,14 +736,15 @@ impl DFlash2Runner {
             return Dflash2Kernels::new(cat)
                 .dflash2_rmsnorm_f32_to_f16(
                     list,
-                    &Dflash2RmsnormF32ToF16Args {
+                    &Dflash2RmsnormF32ToF16Params {
                         x_f32: res_off,
                         weight: self.st.d_final_norm.addr,
                         out_f16: ws.norm.addr,
-                        m: steps as i32,
                         hidden: h,
                         eps,
+                        ..Default::default()
                     },
+                    steps as i32,
                 )
                 .map_err(EngineError::from);
         }
@@ -796,23 +797,24 @@ impl DFlash2Runner {
         )?;
         Dflash2Kernels::new(cat).dflash2_fused_qkv_bidir_attn_dev(
             list,
-            &Dflash2FusedQkvBidirAttnArgs {
+            &Dflash2FusedQkvBidirAttnParams {
                 qkv: ws.qkv.addr,
-                q_norm: lw.q_norm.opt_addr(),
-                k_norm: lw.k_norm.opt_addr(),
-                rope_lo: Some(ws.rope_lo.addr),
-                rope_hi: Some(ws.rope_hi.addr),
-                k_ctx: Some(self.st.d_k_ctx[l].addr),
-                v_ctx: Some(self.st.d_v_ctx[l].addr),
+                q_norm: lw.q_norm.opt_addr().unwrap_or(0),
+                k_norm: lw.k_norm.opt_addr().unwrap_or(0),
+                rope_lo: ws.rope_lo.addr,
+                rope_hi: ws.rope_hi.addr,
+                k_ctx: self.st.d_k_ctx[l].addr,
+                v_ctx: self.st.d_v_ctx[l].addr,
                 attn_out: ws.attn_out.addr,
                 pos_ctx_dev: ws.ctrl.addr,
                 block_size: b_i32,
                 n_heads,
                 n_kv_heads: n_kv,
-                sliding_window: eff_swa_i32,
-                causal_block: causal_blk,
+                eff_window: eff_swa_i32,
                 kv_ring_cap: self.st.kv_ring_cap as i32,
+                causal_block: u32::from(causal_blk),
                 rms_eps: eps,
+                ..Default::default()
             },
         )?;
         lw.o.linear_f16(
@@ -864,23 +866,24 @@ impl DFlash2Runner {
         let ws = self.st.ws;
         Dflash2Kernels::new(cat).dflash2_fused_rmsnorm_conv_prep(
             list,
-            &Dflash2FusedRmsnormConvPrepArgs {
+            &Dflash2FusedRmsnormConvPrepParams {
                 residual_f32: ws.residual.addr,
                 norm_w: attn_norm,
-                conv_base: ac0.map(|c| c.base.addr),
-                conv_proj_w: ac0.map(|c| c.proj.w.addr),
-                conv_proj_s: ac0.map(|c| c.proj.s.addr),
+                conv_base: ac0.map_or(0, |c| c.base.addr),
+                conv_proj_w: ac0.map_or(0, |c| c.proj.w.addr),
+                conv_proj_s: ac0.map_or(0, |c| c.proj.s.addr),
                 out_delta_kernels: ws.conv_delta.addr,
                 out_conv_f16: if ac0.is_some() {
                     ws.conv_tmp.addr
                 } else {
                     ws.norm.addr
                 },
-                block_size: b_i32,
+                out_norm_f16: if ac0.is_some() { ws.norm.addr } else { 0 },
                 hidden: self.st.cfg.hidden_size as i32,
                 eps: self.st.cfg.rms_norm_eps,
-                out_norm_f16: ac0.map(|_| ws.norm.addr),
+                ..Default::default()
             },
+            b_i32,
         )?;
         Ok(())
     }

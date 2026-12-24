@@ -4,13 +4,10 @@
 
 use super::KernelCatalog;
 use xedeek_l0::{
-    F16Epilogue, F16LinearArgs, GroupCount, GroupSize, MlaFlashPrefillArgs, MlaKernels,
-    MlaRouterArgs, MoeDownMbHcInjectArgs, MoeDownReduceArgs, MoeDownReduceHcInjectArgs,
-    MoeDownReduceHcInjectSharedDnArgs, MoeKernels, MoeMxfp4DownGroupedStage1Args,
-    MoeMxfp4GateUpGroupedArgs, MoeMxfp4UpRelu2Args, MoeMxfp4UpRelu2GroupedArgs,
-    MoeNvfp4DownAccumArgs, MoeNvfp4DownGroupedStage1Args, MoeNvfp4DownSconvResArgs,
-    MoeNvfp4GateUpGroupedArgs, MoeW4a16G32AsymDownAccumArgs, MoeW4a16G32AsymDownGroupedStage1Args,
-    MoeW4a16G32AsymGateUpArgs, MoeW4a16G32AsymGateUpGroupedArgs, Mxfp4Kernels, Nvfp4Kernels,
+    F16Epilogue, F16LinearArgs, GroupCount, GroupSize, MlaFlashPrefillParams, MlaKernels,
+    MlaRouterArgs, MoeDownReduceArgs, MoeDownReduceHcInjectParams, MoeDownSconvResParams,
+    MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeKernels, MoeM1DownAccumParams,
+    MoeM1GateUpParams, MoeW4a16DownMbHcInjectParams, Mxfp4Kernels, Nvfp4Kernels,
     W4a16G32AsymKernels, W4a16Kernels,
 };
 
@@ -61,18 +58,19 @@ fn run_extended_mla_ops(catalog: &KernelCatalog, require_schema: bool) {
     // flash_prefill
     mla.flash_prefill(
         &mut sink,
-        &MlaFlashPrefillArgs {
+        &MlaFlashPrefillParams {
             q_abs: b0,
             q_b: b1,
             c_kv_i8: b2,
             c_kv_sc: b3,
             k_pe_f16: b4,
-            o_latent: b5,
+            out: b5,
             m: 32,
             pos_start: 0,
             n_heads: 16,
             d_nope: 128,
             softmax_scale: 0.072,
+            ..Default::default()
         },
         None,
         &[],
@@ -161,19 +159,20 @@ fn run_extended_moe_w4a16_ops(catalog: &KernelCatalog, require_schema: bool) {
     let groups = alloc_moe_groups(&mut sink, "moe_w4");
 
     // moe_w4a16_down_reduce_stage2_hc_inject (vec64 and vec16)
-    let mut hc_red = MoeDownReduceHcInjectArgs {
-        pair_out_scratch: b0,
+    let mut hc_red = MoeDownReduceHcInjectParams {
+        pair_out_half: b0,
         tok_hot_cnt: b1,
         tok_hot_pair_ids: b2,
         x_hc: b3,
         mlp_post: b4,
-        mlp_post_stride: 4,
-        shared_out: Some(b5),
-        sh_post: Some(b6),
-        sh_post_stride: 4,
+        shared_out: b5,
+        sh_post: b6,
         m: 2,
         top_k: 8,
         hidden: 2048,
+        mlp_post_stride: 4,
+        sh_post_stride: 4,
+        ..Default::default()
     };
     moe.moe_w4a16_down_reduce_stage2_hc_inject(&mut sink, &hc_red, None, &[])
         .unwrap();
@@ -185,8 +184,8 @@ fn run_extended_moe_w4a16_ops(catalog: &KernelCatalog, require_schema: bool) {
     assert_eq!(r64.group_count, GroupCount::new(4, 2, 1));
 
     hc_red.hidden = 2064;
-    hc_red.shared_out = None;
-    hc_red.sh_post = None;
+    hc_red.shared_out = 0;
+    hc_red.sh_post = 0;
     moe.moe_w4a16_down_reduce_stage2_hc_inject(&mut sink, &hc_red, None, &[])
         .unwrap();
     assert!(sink
@@ -195,31 +194,31 @@ fn run_extended_moe_w4a16_ops(catalog: &KernelCatalog, require_schema: bool) {
         .kernel_name
         .contains("launch_moe_w4a16_down_reduce_stage2_hc_inject_implILi16ELi16EE"));
 
-    hc_red.shared_out = Some(b5);
+    hc_red.shared_out = b5;
     assert!(moe
         .moe_w4a16_down_reduce_stage2_hc_inject(&mut sink, &hc_red, None, &[])
         .is_err());
 
     // moe_w4a16_down_reduce_stage2_hc_inject_shared_dn
-    let mut sh_dn = MoeDownReduceHcInjectSharedDnArgs {
-        pair_out_scratch: b0,
+    let mut sh_dn = MoeDownReduceHcInjectParams {
+        pair_out_half: b0,
         tok_hot_cnt: b1,
         tok_hot_pair_ids: b2,
+        x_hc: b6,
+        mlp_post: b7,
+        sh_post: b8,
         shared_mid: b3,
         shared_dn_qw: b4,
         shared_dn_sc: b5,
-        x_hc: b6,
-        mlp_post: b7,
-        mlp_post_stride: 4,
-        sh_post: b8,
-        sh_post_stride: 4,
         m: 2,
         top_k: 8,
         hidden: 2048,
         inter: 1024,
-        split_k: 4,
+        mlp_post_stride: 4,
+        sh_post_stride: 4,
+        ..Default::default()
     };
-    moe.moe_w4a16_down_reduce_stage2_hc_inject_shared_dn(&mut sink, &sh_dn, None, &[])
+    moe.moe_w4a16_down_reduce_stage2_hc_inject_shared_dn(&mut sink, &sh_dn, 4, None, &[])
         .unwrap();
     let sdn = sink.last_launch().unwrap();
     assert!(sdn
@@ -229,7 +228,7 @@ fn run_extended_moe_w4a16_ops(catalog: &KernelCatalog, require_schema: bool) {
     assert_eq!(sdn.group_count, GroupCount::d1(32));
     sh_dn.m = 5;
     assert!(moe
-        .moe_w4a16_down_reduce_stage2_hc_inject_shared_dn(&mut sink, &sh_dn, None, &[])
+        .moe_w4a16_down_reduce_stage2_hc_inject_shared_dn(&mut sink, &sh_dn, 4, None, &[])
         .is_err());
 
     // moe_build_hot_pack_dev & moe_build_batch_hot_meta_dev
@@ -267,26 +266,29 @@ fn run_extended_moe_w4a16_ops(catalog: &KernelCatalog, require_schema: bool) {
         .is_err());
 
     // moe_w4a16_down_mb_hc_inject (m=2 with shared_dn and m=4 without shared)
-    let mut mb = MoeDownMbHcInjectArgs {
+    let mut mb = MoeW4a16DownMbHcInjectParams {
         x_mid: b0,
         experts_qw: b1,
         experts_sc: b2,
-        groups,
+        group_slots: groups[0],
+        group_tok_cnt: groups[1],
         tok_hot_cnt: b3,
+        group_pair_ids: groups[3],
+        group_tok_wts: groups[4],
         x_hc: b4,
         mlp_post: b5,
-        mlp_post_stride: 4,
-        shared_out: None,
-        sh_post: Some(b6),
-        sh_post_stride: 4,
-        shared_dn: Some((b7, b8, b0)),
-        m: 2,
+        sh_post: b6,
+        shared_mid: b7,
+        shared_dn_qw: b8,
+        shared_dn_sc: b0,
         num_groups: 8,
-        hidden: 2048,
         inter: 1024,
-        split_k: 2,
+        hidden: 2048,
+        mlp_post_stride: 4,
+        sh_post_stride: 4,
+        ..Default::default()
     };
-    moe.moe_w4a16_down_mb_hc_inject(&mut sink, &mb, None, &[])
+    moe.moe_w4a16_down_mb_hc_inject(&mut sink, &mb, 2, 2, None, &[])
         .unwrap();
     assert!(sink
         .last_launch()
@@ -294,11 +296,11 @@ fn run_extended_moe_w4a16_ops(catalog: &KernelCatalog, require_schema: bool) {
         .kernel_name
         .contains("launch_moe_w4a16_down_mb_hc_inject_orderedILi2ELi2EE"));
 
-    mb.m = 4;
-    mb.split_k = 1;
-    mb.shared_dn = None;
-    mb.sh_post = None;
-    moe.moe_w4a16_down_mb_hc_inject(&mut sink, &mb, None, &[])
+    mb.shared_mid = 0;
+    mb.shared_dn_qw = 0;
+    mb.shared_dn_sc = 0;
+    mb.sh_post = 0;
+    moe.moe_w4a16_down_mb_hc_inject(&mut sink, &mb, 4, 1, None, &[])
         .unwrap();
     assert!(sink
         .last_launch()
@@ -306,9 +308,8 @@ fn run_extended_moe_w4a16_ops(catalog: &KernelCatalog, require_schema: bool) {
         .kernel_name
         .contains("launch_moe_w4a16_down_mb_hc_inject_orderedILi4ELi1EE"));
 
-    mb.m = 1;
     assert!(moe
-        .moe_w4a16_down_mb_hc_inject(&mut sink, &mb, None, &[])
+        .moe_w4a16_down_mb_hc_inject(&mut sink, &mb, 1, 1, None, &[])
         .is_err());
 }
 
@@ -325,30 +326,25 @@ fn run_extended_moe_g32_asym_ops(catalog: &KernelCatalog, require_schema: bool) 
     let b6 = sink.alloc("b6", 65_536).unwrap();
     let groups = alloc_moe_groups(&mut sink, "g32");
 
-    let mut gu = MoeW4a16G32AsymGateUpArgs {
+    let mut gu = MoeM1GateUpParams {
         x: b0,
         experts_qw: b1,
-        experts_sm: b2,
+        experts_sc: b2,
         active_expert_ids: b3,
         out_mid: b4,
-        num_active: 8,
         inter: 1024,
-        hidden: 2048,
-        gate_cap: 0.0,
-        up_cap: 0.0,
-        split_k: 0,
+        ..Default::default()
     };
-    moe.moe_w4a16_g32_asym_gate_up_swiglu(&mut sink, &gu, None, &[])
+    moe.moe_w4a16_g32_asym_gate_up_swiglu(&mut sink, &gu, (8, 2048), 0, None, &[])
         .unwrap();
     let gu0 = sink.last_launch().unwrap().clone();
     assert!(gu0
         .kernel_name
         .contains("launch_moe_w4a16_g32_asym_gate_up_swiglu_implILi8ELb0EE"));
 
-    gu.gate_cap = 7.0;
-    gu.up_cap = 7.0;
-    gu.split_k = 4;
-    moe.moe_w4a16_g32_asym_gate_up_swiglu(&mut sink, &gu, None, &[])
+    gu.act_p0 = 7.0;
+    gu.act_p1 = 7.0;
+    moe.moe_w4a16_g32_asym_gate_up_swiglu(&mut sink, &gu, (8, 2048), 4, None, &[])
         .unwrap();
     let gu1 = sink.last_launch().unwrap();
     assert!(gu1
@@ -361,43 +357,44 @@ fn run_extended_moe_g32_asym_ops(catalog: &KernelCatalog, require_schema: bool) 
         xedeek_l0::MoeM1GateUpParams::BYTE_SIZE
     );
 
-    let mut dn = MoeW4a16G32AsymDownAccumArgs {
+    let dn = MoeM1DownAccumParams {
         x_mid: b4,
         experts_qw: b1,
-        experts_sm: b2,
+        experts_sc: b2,
         active_expert_ids: b3,
         active_expert_weights: b5,
+        residual_add: b0,
         y: b6,
         num_active: 8,
         hidden: 2048,
         inter: 1024,
-        residual_add: Some(b0),
-        split_k: 2,
+        ..Default::default()
     };
-    moe.moe_w4a16_g32_asym_down_accum(&mut sink, &dn, None, &[])
+    moe.moe_w4a16_g32_asym_down_accum(&mut sink, &dn, 2, None, &[])
         .unwrap();
     assert!(sink
         .last_launch()
         .unwrap()
         .kernel_name
         .contains("launch_moe_w4a16_g32_asym_down_accum_implILi2EE"));
-    dn.split_k = 3;
     assert!(moe
-        .moe_w4a16_g32_asym_down_accum(&mut sink, &dn, None, &[])
+        .moe_w4a16_g32_asym_down_accum(&mut sink, &dn, 3, None, &[])
         .is_err());
 
-    let mut gug = MoeW4a16G32AsymGateUpGroupedArgs {
+    let mut gug = MoeGroupedGateUpParams {
         x: b0,
         experts_qw: b1,
-        experts_sm: b2,
-        groups,
+        experts_sc: b2,
+        group_slots: groups[0],
+        group_tok_cnt: groups[1],
+        group_tok_ids: groups[2],
+        group_pair_ids: groups[3],
         out_mid: b4,
         num_groups: 6,
         group_stride: 4,
         inter: 1024,
         hidden: 2048,
-        gate_cap: 0.0,
-        up_cap: 0.0,
+        ..Default::default()
     };
     moe.moe_w4a16_g32_asym_gate_up_swiglu_grouped(&mut sink, &gug, None, &[])
         .unwrap();
@@ -408,7 +405,7 @@ fn run_extended_moe_g32_asym_ops(catalog: &KernelCatalog, require_schema: bool) 
         .contains("launch_moe_w4a16_g32_asym_gate_up_swiglu_grouped_xmxILb0EE"));
     assert_eq!(sink.last_launch().unwrap().group_count, GroupCount::d1(24));
 
-    gug.gate_cap = 7.0;
+    gug.act_p0 = 7.0;
     moe.moe_w4a16_g32_asym_gate_up_swiglu_grouped(&mut sink, &gug, None, &[])
         .unwrap();
     assert!(sink
@@ -417,16 +414,20 @@ fn run_extended_moe_g32_asym_ops(catalog: &KernelCatalog, require_schema: bool) 
         .kernel_name
         .contains("launch_moe_w4a16_g32_asym_gate_up_swiglu_grouped_xmxILb1EE"));
 
-    let s1 = MoeW4a16G32AsymDownGroupedStage1Args {
+    let s1 = MoeGroupedDownStage1Params {
         x_mid: b4,
         experts_qw: b1,
-        experts_sm: b2,
-        groups,
+        experts_sc: b2,
+        group_slots: groups[0],
+        group_tok_cnt: groups[1],
+        group_pair_ids: groups[3],
+        group_tok_wts: groups[4],
         pair_out_half: b5,
         num_groups: 6,
         group_stride: 4,
         hidden: 2048,
         inter: 1024,
+        ..Default::default()
     };
     moe.moe_w4a16_g32_asym_down_grouped_stage1(&mut sink, &s1, None, &[])
         .unwrap();
@@ -483,19 +484,23 @@ fn run_extended_mxfp4_nvfp4_ops(catalog: &KernelCatalog, require_schema: bool) {
     mxfp4
         .moe_mxfp4_gate_up_swiglu_grouped(
             &mut sink,
-            &MoeMxfp4GateUpGroupedArgs {
+            &MoeGroupedGateUpParams {
                 x: b0,
                 experts_qw: b1,
                 experts_sc: b2,
-                experts_bias: Some(b3),
-                groups,
+                experts_bias: b3,
+                group_slots: groups[0],
+                group_tok_cnt: groups[1],
+                group_tok_ids: groups[2],
+                group_pair_ids: groups[3],
                 out_mid: b4,
                 num_groups: 6,
                 group_stride: 4,
                 inter: 1024,
                 hidden: 2048,
-                alpha: 1.702,
-                limit: 7.0,
+                act_p0: 1.702,
+                act_p1: 7.0,
+                ..Default::default()
             },
             None,
             &[],
@@ -508,17 +513,21 @@ fn run_extended_mxfp4_nvfp4_ops(catalog: &KernelCatalog, require_schema: bool) {
         .contains("launch_moe_mxfp4_gate_up_swiglu_grouped_xmxE"));
     assert_eq!(sink.last_launch().unwrap().group_count, GroupCount::d1(24));
 
-    let mx_s1 = MoeMxfp4DownGroupedStage1Args {
+    let mx_s1 = MoeGroupedDownStage1Params {
         x_mid: b4,
         experts_qw: b1,
         experts_sc: b2,
-        experts_bias: Some(b3),
-        groups,
+        experts_bias: b3,
+        group_slots: groups[0],
+        group_tok_cnt: groups[1],
+        group_pair_ids: groups[3],
+        group_tok_wts: groups[4],
         pair_out_half: b5,
         num_groups: 6,
         group_stride: 4,
         hidden: 2048,
         inter: 1024,
+        ..Default::default()
     };
     mxfp4
         .moe_mxfp4_down_grouped_stage1(&mut sink, &mx_s1, None, &[])
@@ -555,17 +564,18 @@ fn run_extended_mxfp4_nvfp4_ops(catalog: &KernelCatalog, require_schema: bool) {
     mxfp4
         .moe_mxfp4_up_relu2(
             &mut sink,
-            &MoeMxfp4UpRelu2Args {
+            &MoeM1GateUpParams {
                 x: b0,
                 experts_qw: b1,
                 experts_sc: b2,
                 active_expert_ids: b3,
                 out_mid: b4,
-                num_active: 8,
                 inter: 1024,
-                hidden: 2048,
-                clamp_scale: 16.0,
+                act_p0: 16.0,
+                ..Default::default()
             },
+            8,
+            2048,
             None,
             &[],
         )
@@ -579,17 +589,21 @@ fn run_extended_mxfp4_nvfp4_ops(catalog: &KernelCatalog, require_schema: bool) {
     mxfp4
         .moe_mxfp4_up_relu2_grouped(
             &mut sink,
-            &MoeMxfp4UpRelu2GroupedArgs {
+            &MoeGroupedGateUpParams {
                 x: b0,
                 experts_qw: b1,
                 experts_sc: b2,
-                groups,
+                group_slots: groups[0],
+                group_tok_cnt: groups[1],
+                group_tok_ids: groups[2],
+                group_pair_ids: groups[3],
                 out_mid: b4,
                 num_groups: 6,
                 group_stride: 4,
                 inter: 1024,
                 hidden: 2048,
-                clamp_scale: 16.0,
+                act_p0: 16.0,
+                ..Default::default()
             },
             None,
             &[],
@@ -605,26 +619,24 @@ fn run_extended_mxfp4_nvfp4_ops(catalog: &KernelCatalog, require_schema: bool) {
     nvfp4
         .moe_nvfp4_down_sconv_res(
             &mut sink,
-            &MoeNvfp4DownSconvResArgs {
-                down: MoeNvfp4DownAccumArgs {
-                    x_mid: b4,
-                    experts_qw: b1,
-                    experts_sc: b2,
-                    experts_global_scales: b3,
-                    active_expert_ids: b6,
-                    active_expert_weights: b7,
-                    y: b0,
-                    num_active: 8,
-                    hidden: 2048,
-                    inter: 1024,
-                    residual_add: Some(b5),
-                    split_k: 2,
-                },
+            &MoeDownSconvResParams {
+                x_mid: b4,
+                experts_qw: b1,
+                experts_sc: b2,
+                experts_global_scales: b3,
+                active_expert_ids: b6,
+                active_expert_weights: b7,
                 w_static: b1,
                 ring: b2,
+                res_in: b5,
+                out: b0,
+                num_active: 8,
+                hidden: 2048,
+                inter: 1024,
                 pos_imm: 5,
-                pos_dev: None,
+                ..Default::default()
             },
+            2,
             None,
             &[],
         )
@@ -635,19 +647,21 @@ fn run_extended_mxfp4_nvfp4_ops(catalog: &KernelCatalog, require_schema: bool) {
         .kernel_name
         .contains("launch_moe_nvfp4_down_sconv_res_implILi2EE"));
 
-    let mut nv_gu = MoeNvfp4GateUpGroupedArgs {
+    let mut nv_gu = MoeGroupedGateUpParams {
         x: b0,
         experts_qw: b1,
         experts_sc: b2,
         experts_global_scales: b3,
-        groups,
+        group_slots: groups[0],
+        group_tok_cnt: groups[1],
+        group_tok_ids: groups[2],
+        group_pair_ids: groups[3],
         out_mid: b4,
         num_groups: 6,
         group_stride: 4,
         inter: 1024,
         hidden: 2048,
-        gate_cap: 0.0,
-        up_cap: 0.0,
+        ..Default::default()
     };
     nvfp4
         .moe_nvfp4_gate_up_swiglu_grouped(&mut sink, &nv_gu, None, &[])
@@ -658,7 +672,7 @@ fn run_extended_mxfp4_nvfp4_ops(catalog: &KernelCatalog, require_schema: bool) {
         .kernel_name
         .contains("launch_moe_nvfp4_gate_up_swiglu_grouped_xmxILb0EE"));
 
-    nv_gu.gate_cap = 7.0;
+    nv_gu.act_p0 = 7.0;
     nvfp4
         .moe_nvfp4_gate_up_swiglu_grouped(&mut sink, &nv_gu, None, &[])
         .unwrap();
@@ -668,17 +682,21 @@ fn run_extended_mxfp4_nvfp4_ops(catalog: &KernelCatalog, require_schema: bool) {
         .kernel_name
         .contains("launch_moe_nvfp4_gate_up_swiglu_grouped_xmxILb1EE"));
 
-    let nv_s1 = MoeNvfp4DownGroupedStage1Args {
+    let nv_s1 = MoeGroupedDownStage1Params {
         x_mid: b4,
         experts_qw: b1,
         experts_sc: b2,
         experts_global_scales: b3,
-        groups,
+        group_slots: groups[0],
+        group_tok_cnt: groups[1],
+        group_pair_ids: groups[3],
+        group_tok_wts: groups[4],
         pair_out_half: b5,
         num_groups: 6,
         group_stride: 4,
         hidden: 2048,
         inter: 1024,
+        ..Default::default()
     };
     nvfp4
         .moe_nvfp4_down_grouped_stage1(&mut sink, &nv_s1, None, &[])

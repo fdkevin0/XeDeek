@@ -11,9 +11,9 @@ use xedeek_hf::{
     PrunedDraftLmHead,
 };
 use xedeek_l0::{
-    ArenaAlloc, DeviceArena, DsparkAttnArgs, DsparkBlockQkRopeArgs, DsparkInitBlockArgs,
+    ArenaAlloc, DeviceArena, DsparkAttnParams, DsparkBlockQkRopeArgs, DsparkInitBlockParams,
     DsparkMarkovPreArgs, DsparkMarkovRerankArgmaxArgs, DsparkMarkovStepArgs, DsparkMixArgs,
-    DsparkStoreCtxKvArgs, DsparkTopk256F16Args, ImmediateList, KernelCatalog, L0Context,
+    DsparkStoreCtxKvArgs, DsparkTopk256F16Params, ImmediateList, KernelCatalog, L0Context,
     LoopKernels, MiscKernels, PinnedHostBuffer, TypedResidual, TypedW4a16LinearArgs, W4a16Kernels,
     DSPARK_BLOCK_SIZE, DSPARK_CANDS, DSPARK_MARKOV_RANK, DSPARK_MAX_DRAFTS, DSPARK_RING_SLOTS,
 };
@@ -252,16 +252,17 @@ impl InklingRunner {
             .copy_h2d(&mut ds.ws_arena, list, &ds.h_draft_toks, 0, 4, None, &[])?;
         LoopKernels::new(&self.catalog).inkling_dspark_init_block(
             list,
-            &DsparkInitBlockArgs {
+            &DsparkInitBlockParams {
                 h_embed_tokens: pinned_addr(&self.h_embed_tokens),
                 embed_norm: self.d_embed_norm.addr,
                 mask_embed: ds.d_mask_embed.addr,
-                anchor_tok,
                 block_x: ds.d_block_x.addr,
-                block_size: b_sz,
+                anchor_tok,
                 hidden: h,
                 eps: self.cfg.rms_norm_eps,
+                ..Default::default()
             },
+            b_sz,
         )?;
         for l in 0..3 {
             run_dspark_layer(&self.catalog, list, &self.cfg, ds, l, pos_start as i32)?;
@@ -667,7 +668,7 @@ fn run_dspark_layer(
     let max_win = if dl.is_local { swa } else { dl.kv_cap as i32 };
     lk.inkling_dspark_attn(
         list,
-        &DsparkAttnArgs {
+        &DsparkAttnParams {
             qkv: ds.d_qkv.addr,
             k_cache: dl.k_cache.addr,
             v_cache: dl.v_cache.addr,
@@ -679,6 +680,7 @@ fn run_dspark_layer(
             cap: dl.kv_cap as i32,
             max_win,
             pos_start,
+            ..Default::default()
         },
     )?;
     dspark_w4a16_linear(
@@ -842,14 +844,14 @@ fn run_dspark_candidates(
     }
     lk.inkling_dspark_topk256_f16(
         list,
-        &DsparkTopk256F16Args {
+        &DsparkTopk256F16Params {
             base_logits_f16: args.d_logits_f16.addr,
             cand_val: ds.d_cand_val.addr,
             cand_tok: cand_dst,
-            num_drafts: args.num_drafts,
             vocab_stride: lm_v,
             argmax_vocab: lm_av,
         },
+        args.num_drafts,
     )?;
     if ds.draft_vocab > 0 {
         // Remap pruned candidate IDs [0..draft_vocab) -> target token IDs on GPU.

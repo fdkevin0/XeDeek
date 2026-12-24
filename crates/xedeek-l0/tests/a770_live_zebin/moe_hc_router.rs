@@ -2,10 +2,10 @@ use std::rc::Rc;
 
 use xedeek_l0::{
     ticks_delta, ticks_to_ns, ComputeSink, DhcWeightFormat, Event, GroupCount, GroupSize,
-    HotKernel, KernelUnit, LaunchArgs, MiscKernels, MoeDownAccumHcInjectArgs,
-    MoeDownMbHcInjectArgs, MoeDownReduceHcInjectArgs, MoeDownReduceHcInjectSharedDnArgs,
-    MoeKernels, MoeW3a16GateUpArgs, MoeW4a16DownAccumArgs, PinnedHostBuffer, TimestampEventPool,
-    W4a16HcInjectArgs, W4a16Kernels,
+    HotKernel, KernelUnit, LaunchArgs, MiscKernels, MoeDownReduceHcInjectParams, MoeKernels,
+    MoeM1DownAccumParams, MoeM1GateUpParams, MoeW4a16DownAccumHcInjectParams,
+    MoeW4a16DownMbHcInjectParams, PinnedHostBuffer, TimestampEventPool, W4a16HcInjectArgs,
+    W4a16Kernels,
 };
 
 use crate::harness::{
@@ -80,38 +80,37 @@ fn live_a770_family2_moe_w3a16_gate_up_and_w4a16_down() {
         .unwrap();
         moe.moe_w3a16_gate_up_swiglu(
             c,
-            &MoeW3a16GateUpArgs {
+            &MoeM1GateUpParams {
                 x: d_x.addr,
                 experts_qw: gu_qw,
                 experts_sc: gu_sc,
                 active_expert_ids: d_hot_slots.addr,
                 out_mid: d_out_mid.addr,
-                num_active: TOP_K as i32,
                 inter: INTER as i32,
-                hidden: HIDDEN as i32,
-                gate_cap: 0.0,
-                up_cap: 0.0,
-                split_k: 0,
+                ..Default::default()
             },
+            (TOP_K as i32, HIDDEN as i32),
+            0,
             None,
             &[],
         )
         .unwrap();
         moe.moe_w4a16_down_accum(
             c,
-            &MoeW4a16DownAccumArgs {
+            &MoeM1DownAccumParams {
                 x_mid: d_out_mid.addr,
                 experts_qw: dn_qw,
                 experts_sc: dn_sc,
                 active_expert_ids: d_hot_slots.addr,
                 active_expert_weights: d_hot_wts.addr,
+                residual_add: d_res.addr,
                 y: d_y.addr,
                 num_active: TOP_K as i32,
                 hidden: HIDDEN as i32,
                 inter: INTER as i32,
-                residual_add: Some(d_res.addr),
-                split_k: 0,
+                ..Default::default()
             },
+            0,
             None,
             &[],
         )
@@ -209,25 +208,30 @@ fn live_a770_moe_w4a16_down_m2_hc_inject_parity() {
     MoeKernels::new(&g.catalog)
         .moe_w4a16_down_mb_hc_inject(
             g.rt.compute().unwrap(),
-            &MoeDownMbHcInjectArgs {
+            &MoeW4a16DownMbHcInjectParams {
                 x_mid: d_x_mid.addr,
                 experts_qw: d_qw.addr,
                 experts_sc: d_sc.addr,
-                groups,
+                group_slots: groups.slots,
+                group_tok_cnt: groups.tok_cnt,
                 tok_hot_cnt,
+                group_pair_ids: groups.pair_ids,
+                group_tok_wts: groups.tok_wts,
                 x_hc: d_xhc.addr,
                 mlp_post: d_mlp_post.addr,
-                mlp_post_stride: 4,
-                shared_out: None,
-                sh_post: Some(d_sh_post.addr),
-                sh_post_stride: 4,
-                shared_dn: Some((d_sh_mid.addr, d_sh_qw.addr, d_sh_sc.addr)),
-                m: 2,
+                sh_post: d_sh_post.addr,
+                shared_mid: d_sh_mid.addr,
+                shared_dn_qw: d_sh_qw.addr,
+                shared_dn_sc: d_sh_sc.addr,
                 num_groups: meta.slots.len() as i32,
-                hidden: hidden as i32,
                 inter: inter as i32,
-                split_k: 0,
+                hidden: hidden as i32,
+                mlp_post_stride: 4,
+                sh_post_stride: 4,
+                ..Default::default()
             },
+            2,
+            0,
             None,
             &[],
         )
@@ -417,14 +421,14 @@ fn live_a770_moe_w4a16_down_accum_hc_inject_parity() {
         {
             let (moe, c) = (MoeKernels::new(&g.catalog), g.rt.compute().unwrap());
             if m == 1 {
-                let (so, sdn) = if folded_sh {
-                    (None, Some((d_sh_mid.addr, d_sh_qw.addr, d_sh_sc.addr)))
+                let (so, sm, sqw, ssc) = if folded_sh {
+                    (0, d_sh_mid.addr, d_sh_qw.addr, d_sh_sc.addr)
                 } else {
-                    (Some(d_sh_out.addr), None)
+                    (d_sh_out.addr, 0, 0, 0)
                 };
                 moe.moe_w4a16_down_accum_hc_inject(
                     c,
-                    &MoeDownAccumHcInjectArgs {
+                    &MoeW4a16DownAccumHcInjectParams {
                         x_mid: d_x_mid.addr,
                         experts_qw: d_qw.addr,
                         experts_sc: d_sc.addr,
@@ -433,20 +437,23 @@ fn live_a770_moe_w4a16_down_accum_hc_inject_parity() {
                         x_hc: d_xhc_f.addr,
                         mlp_post: d_mlp_post.addr,
                         shared_out: so,
-                        sh_post: Some(d_sh_post.addr),
-                        shared_dn: sdn,
+                        sh_post: d_sh_post.addr,
+                        shared_mid: sm,
+                        shared_dn_qw: sqw,
+                        shared_dn_sc: ssc,
                         num_active: top_k as i32,
-                        hidden: hidden as i32,
                         inter: inter as i32,
-                        split_k: 0,
+                        hidden: hidden as i32,
+                        ..Default::default()
                     },
+                    0,
                     None,
                     &[],
                 )
                 .unwrap();
                 moe.moe_w4a16_down_accum(
                     c,
-                    &MoeW4a16DownAccumArgs {
+                    &MoeM1DownAccumParams {
                         x_mid: d_x_mid.addr,
                         experts_qw: d_qw.addr,
                         experts_sc: d_sc.addr,
@@ -456,9 +463,9 @@ fn live_a770_moe_w4a16_down_accum_hc_inject_parity() {
                         num_active: top_k as i32,
                         hidden: hidden as i32,
                         inter: inter as i32,
-                        residual_add: None,
-                        split_k: 0,
+                        ..Default::default()
                     },
+                    0,
                     None,
                     &[],
                 )
@@ -466,24 +473,25 @@ fn live_a770_moe_w4a16_down_accum_hc_inject_parity() {
             } else if folded_sh {
                 moe.moe_w4a16_down_reduce_stage2_hc_inject_shared_dn(
                     c,
-                    &MoeDownReduceHcInjectSharedDnArgs {
-                        pair_out_scratch: d_pair_out.addr,
+                    &MoeDownReduceHcInjectParams {
+                        pair_out_half: d_pair_out.addr,
                         tok_hot_cnt: d_tok_cnt.addr,
                         tok_hot_pair_ids: d_tok_pairs.addr,
+                        x_hc: d_xhc_f.addr,
+                        mlp_post: d_mlp_post.addr,
+                        sh_post: d_sh_post.addr,
                         shared_mid: d_sh_mid.addr,
                         shared_dn_qw: d_sh_qw.addr,
                         shared_dn_sc: d_sh_sc.addr,
-                        x_hc: d_xhc_f.addr,
-                        mlp_post: d_mlp_post.addr,
-                        mlp_post_stride: 4,
-                        sh_post: d_sh_post.addr,
-                        sh_post_stride: 4,
                         m: m as i32,
                         top_k: top_k as i32,
                         hidden: hidden as i32,
                         inter: inter as i32,
-                        split_k: 0,
+                        mlp_post_stride: 4,
+                        sh_post_stride: 4,
+                        ..Default::default()
                     },
+                    0,
                     None,
                     &[],
                 )
@@ -491,19 +499,20 @@ fn live_a770_moe_w4a16_down_accum_hc_inject_parity() {
             } else {
                 moe.moe_w4a16_down_reduce_stage2_hc_inject(
                     c,
-                    &MoeDownReduceHcInjectArgs {
-                        pair_out_scratch: d_pair_out.addr,
+                    &MoeDownReduceHcInjectParams {
+                        pair_out_half: d_pair_out.addr,
                         tok_hot_cnt: d_tok_cnt.addr,
                         tok_hot_pair_ids: d_tok_pairs.addr,
                         x_hc: d_xhc_f.addr,
                         mlp_post: d_mlp_post.addr,
-                        mlp_post_stride: 4,
-                        shared_out: Some(d_sh_out.addr),
-                        sh_post: Some(d_sh_post.addr),
-                        sh_post_stride: 4,
+                        shared_out: d_sh_out.addr,
+                        sh_post: d_sh_post.addr,
                         m: m as i32,
                         top_k: top_k as i32,
                         hidden: hidden as i32,
+                        mlp_post_stride: 4,
+                        sh_post_stride: 4,
+                        ..Default::default()
                     },
                     None,
                     &[],
@@ -1076,7 +1085,7 @@ fn live_a770_qwen4_routed_down_matches_decode() {
         let mut step = |row: u64| {
             moe.moe_w4a16_down_accum_hc_inject(
                 g.rt.compute().unwrap(),
-                &MoeDownAccumHcInjectArgs {
+                &MoeW4a16DownAccumHcInjectParams {
                     x_mid: x_mid + row * (I * 4) as u64,
                     experts_qw,
                     experts_sc,
@@ -1084,14 +1093,12 @@ fn live_a770_qwen4_routed_down_matches_decode() {
                     active_expert_weights: weights.addr + row * 8,
                     x_hc: x_hc.addr + row * (8 * H) as u64,
                     mlp_post: mlp_post + row * 16,
-                    shared_out: None,
-                    sh_post: None,
-                    shared_dn: None,
                     num_active: 2,
-                    hidden: H as i32,
                     inter: I as i32,
-                    split_k: 0,
+                    hidden: H as i32,
+                    ..Default::default()
                 },
+                0,
                 None,
                 &[],
             )
@@ -1110,25 +1117,25 @@ fn live_a770_qwen4_routed_down_matches_decode() {
         let groups = meta.upload_bufs(&mut g);
         moe.moe_w4a16_down_mb_hc_inject(
             g.rt.compute().unwrap(),
-            &MoeDownMbHcInjectArgs {
+            &MoeW4a16DownMbHcInjectParams {
                 x_mid,
                 experts_qw,
                 experts_sc,
-                groups,
+                group_slots: groups.slots,
+                group_tok_cnt: groups.tok_cnt,
                 tok_hot_cnt,
+                group_pair_ids: groups.pair_ids,
+                group_tok_wts: groups.tok_wts,
                 x_hc: x_hc.addr,
                 mlp_post,
-                mlp_post_stride: 4,
-                shared_out: None,
-                sh_post: None,
-                sh_post_stride: 0,
-                shared_dn: None,
-                m: 2,
                 num_groups: meta.slots.len() as i32,
-                hidden: H as i32,
                 inter: I as i32,
-                split_k: 0,
+                hidden: H as i32,
+                mlp_post_stride: 4,
+                ..Default::default()
             },
+            2,
+            0,
             None,
             &[],
         )

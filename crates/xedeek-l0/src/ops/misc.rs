@@ -7,6 +7,9 @@ use crate::hot_kernels::HotKernel;
 use crate::memory::typed_buf::{DevBufMut, DevBufRef};
 use crate::module::{GroupCount, GroupSize};
 use crate::ops_common::{ceil_div, check_grid_u32};
+use crate::pack::pod_abi::{
+    Dhc4NormDownSiluParams, Eagle3DualRmsnormConcatParams, RealPleGateConvAddParams,
+};
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
 /// Weight quantization format for Dynamic Hyper-Connections (`dhc4_fused_*`) projections.
@@ -19,27 +22,6 @@ pub enum DhcWeightFormat {
 }
 
 define_args! {
-    /// Typed launch arguments for [`MiscKernels::dhc4_fused_norm_down_silu`].
-    pub struct DhcNormDownSiluArgs {
-        "Weight quantization format (`W4A16_G128` or `Q8_0_G128`)." format: DhcWeightFormat,
-        "Input 4-stream hidden state `[m, 4, hidden]` (FP16)." x_hc: u64,
-        "4-stream RMSNorm weights `[4, hidden]` (FP32)." hc_norm_w: u64,
-        "Optional post-block injection weights `[4, 4, hidden]` (FP16)." inject_w_f16: Option<u64>,
-        "Down-projection quantized weights." down_w: u64,
-        "Down-projection FP16 group scales." down_s: u64,
-        "Output normalized 4-stream state `[m, 4, hidden]` (FP16)." out_normed: u64,
-        "Output SiLU-activated zero-padded bottleneck `[m, up_k_pad]` (FP16)." out_mid_pad: u64,
-        "Optional output post-injection weights `[m, 4]` (FP32)." out_post: Option<u64>,
-        "Model hidden dimension (`hidden % 32 == 0`)." hidden: i32,
-        "Bottleneck low-rank dimension (`lowrank % 16 == 0`)." lowrank: i32,
-        "Padded up-projection K dimension (`up_k_pad >= lowrank`, `% 16 == 0`)." up_k_pad: i32,
-        "RMSNorm epsilon." eps: f32,
-        "Batch size (`1..=8`)." m: i32,
-        "Optional fused previous block output `[m, hidden]` (FP16)." prev_block_out: Option<u64>,
-        "Optional fused previous `h_post` weights `[m, 4]` (FP32)." prev_h_post: Option<u64>,
-        "Optional output buffer for fused injected `x_hc` `[m, 4, hidden]` (FP16)." x_hc_injected_out: Option<u64>,
-    }
-
     /// Typed launch arguments for [`MiscKernels::dhc4_fused_up_gated_mix`].
     pub struct DhcUpGatedMixArgs {
         "Weight quantization format (`W4A16_G128` or `Q8_0_G128`)." format: DhcWeightFormat,
@@ -76,20 +58,6 @@ define_args! {
         "Optional fused previous `h_post` weights `[m, 4]` (FP32)." prev_h_post: Option<u64>,
         "Optional output buffer for fused injected `x_hc` `[m, 4, hidden]` (FP16)." x_hc_injected_out: Option<u64>,
     }
-
-    /// Typed launch arguments for [`MiscKernels::eagle3_dual_rmsnorm_concat`].
-    pub struct DualRmsnormConcatArgs {
-        "Input token embeddings `[m, hidden]` (FP16)." embed: u64,
-        "Input target hidden states `[m, hidden]` (FP16)." h_state: u64,
-        "Embedding RMSNorm weights `[hidden]` (FP32)." input_ln_w: u64,
-        "Hidden-state RMSNorm weights `[hidden]` (FP32)." hidden_ln_w: u64,
-        "Concatenated QKV input output `[m, 2 * hidden]` (FP16)." qkv_in_2h: u64,
-        "Optional selected residual output `[m, hidden]` (FP16)." residual_out: Option<u64>,
-        "Token count (`m > 0`)." m: i32,
-        "Hidden dimension (`hidden > 0 && hidden % 32 == 0`)." hidden: i32,
-        "RMSNorm epsilon." eps: f32,
-        "Select normalized hidden state before residual when `true`." norm_before_residual: bool,
-    }
 }
 
 #[inline]
@@ -120,11 +88,13 @@ impl MiscKernels<'_> {
     pub fn dhc4_fused_norm_down_silu<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &DhcNormDownSiluArgs,
+        format: DhcWeightFormat,
+        p: &Dhc4NormDownSiluParams,
+        m: i32,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        let (m, hidden, lowrank, up_k_pad) = (p.m, p.hidden, p.lowrank, p.up_k_pad);
+        let (hidden, lowrank, up_k_pad) = (p.hidden, p.lowrank, p.up_k_pad);
         ensure_l0_arg!(
             (1..=8).contains(&m) && hidden > 0 && (hidden % 32) == 0
                 && lowrank > 0 && (lowrank % 16) == 0 && up_k_pad >= lowrank && (up_k_pad % 16) == 0,
@@ -132,41 +102,25 @@ impl MiscKernels<'_> {
         );
         let st = if (hidden % 1280) == 0 { 10 } else { 8 };
         let (m_idx, st10) = ((m - 1) as usize, st == 10);
-        let key = if p.format == DhcWeightFormat::Q8_0 {
+        let key = if format == DhcWeightFormat::Q8_0 {
             HotKernel::Dhc4Q8FusedNormDownSilu { m_idx, st10 }
         } else {
             HotKernel::Dhc4FusedNormDownSilu { m_idx, st10 }
         };
         let (hc_h, num_down_tiles) = (4 * hidden, lowrank / 16);
-        let do_inject = p.inject_w_f16.is_some() && p.out_post.is_some();
-        let has_prev = p.prev_block_out.is_some() && p.prev_h_post.is_some();
-        let write_prev = has_prev && p.x_hc_injected_out.is_some();
+        let do_inject = p.inject_w_f16 != 0 && p.out_post != 0;
+        let has_prev = p.prev_block_out != 0 && p.prev_h_post != 0;
+        let write_prev = has_prev && p.x_hc_injected_out != 0;
         let role2_wgs = if m == 1 && do_inject { 4 } else { m };
-        let params = crate::pack::pod_abi::Dhc4NormDownSiluParams {
-            x_hc: p.x_hc,
-            hc_norm_w: p.hc_norm_w,
-            inject_w_f16: p.inject_w_f16.unwrap_or(0),
-            down_w: p.down_w,
-            down_s: p.down_s,
-            out_normed: p.out_normed,
-            out_mid_pad: p.out_mid_pad,
-            out_post: p.out_post.unwrap_or(0),
-            prev_block_out: p.prev_block_out.unwrap_or(0),
-            prev_h_post: p.prev_h_post.unwrap_or(0),
-            x_hc_injected_out: p.x_hc_injected_out.unwrap_or(0),
-            hidden,
-            num_down_tiles,
-            up_k_pad,
-            lowrank,
-            hc_h,
-            num_k_groups: hc_h / 128,
-            has_prev: u32::from(has_prev),
-            write_prev: u32::from(write_prev),
-            do_inject: u32::from(do_inject),
-            inv_h: 1.0f32 / (hidden as f32),
-            eps: p.eps,
-            pad: 0,
-        };
+        let mut params = *p;
+        params.num_down_tiles = num_down_tiles;
+        params.hc_h = hc_h;
+        params.num_k_groups = hc_h / 128;
+        params.has_prev = u32::from(has_prev);
+        params.write_prev = u32::from(write_prev);
+        params.do_inject = u32::from(do_inject);
+        params.inv_h = 1.0f32 / (hidden as f32);
+        params.pad = 0;
         dispatch_kernel!(
             self.0, sink, hot: key, 1d((4 * st) as u32, (num_down_tiles + role2_wgs) as u32),
             [pod: &params.to_le_bytes()],
@@ -231,24 +185,23 @@ impl MiscKernels<'_> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        let k1 = DhcNormDownSiluArgs {
-            format: p.format,
+        let k1 = Dhc4NormDownSiluParams {
             x_hc: p.x_hc,
             hc_norm_w: p.hc_norm_w,
-            inject_w_f16: p.inject_w_f16,
+            inject_w_f16: p.inject_w_f16.unwrap_or(0),
             down_w: p.down_w,
             down_s: p.down_s,
             out_normed: p.hc_normed_scratch,
             out_mid_pad: p.hc_mid_pad_scratch,
-            out_post: p.out_post,
+            out_post: p.out_post.unwrap_or(0),
+            prev_block_out: p.prev_block_out.unwrap_or(0),
+            prev_h_post: p.prev_h_post.unwrap_or(0),
+            x_hc_injected_out: p.x_hc_injected_out.unwrap_or(0),
             hidden: p.hidden,
-            lowrank: p.lowrank,
             up_k_pad: p.up_k_pad,
+            lowrank: p.lowrank,
             eps: p.eps,
-            m: p.m,
-            prev_block_out: p.prev_block_out,
-            prev_h_post: p.prev_h_post,
-            x_hc_injected_out: p.x_hc_injected_out,
+            ..Default::default()
         };
         let k2 = DhcUpGatedMixArgs {
             format: p.format,
@@ -261,7 +214,7 @@ impl MiscKernels<'_> {
             up_k_pad: p.up_k_pad,
             m: p.m,
         };
-        self.dhc4_fused_norm_down_silu(sink, &k1, None, wait)?;
+        self.dhc4_fused_norm_down_silu(sink, p.format, &k1, p.m, None, wait)?;
         self.dhc4_fused_up_gated_mix(sink, &k2, signal, &[])
     }
 
@@ -695,11 +648,12 @@ impl MiscKernels<'_> {
     pub fn eagle3_dual_rmsnorm_concat<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        spec: &DualRmsnormConcatArgs,
+        p: &Eagle3DualRmsnormConcatParams,
+        m: i32,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        let (m, hidden) = (spec.m, spec.hidden);
+        let hidden = p.hidden;
         ensure_l0_arg!(
             m > 0 && hidden > 0 && (hidden % 32) == 0,
             "eagle3_dual_rmsnorm_concat invalid dims: m={m}, hidden={hidden}"
@@ -719,20 +673,11 @@ impl MiscKernels<'_> {
         } else {
             (32, hidden / 32, HotKernel::Eagle3DualRmsnormConcatGeneric)
         };
-        let params = crate::pack::pod_abi::Eagle3DualRmsnormConcatParams {
-            h_state: spec.h_state,
-            embed: spec.embed,
-            hidden_ln_w: spec.hidden_ln_w,
-            input_ln_w: spec.input_ln_w,
-            qkv_in_2h: spec.qkv_in_2h,
-            residual_out: spec.residual_out.unwrap_or(0),
-            hidden,
-            chunks,
-            inv_hidden: 1.0f32 / (hidden as f32),
-            eps: spec.eps,
-            norm_before_residual: u32::from(spec.norm_before_residual),
-            pad: 0,
-        };
+        let mut params = *p;
+        params.chunks = chunks;
+        params.inv_hidden = 1.0f32 / (hidden as f32);
+        params.norm_before_residual = u32::from(p.norm_before_residual != 0);
+        params.pad = 0;
         dispatch_kernel!(
             self.0, sink, hot: hot,
             3d(GroupSize::d1(threads), GroupCount::new(1, 2, m as u32)),
@@ -896,49 +841,26 @@ impl MiscKernels<'_> {
     }
 
     /// Real Layer-1 PLE gate + grouped RMSNorm + dilated-3 Conv1D + HC residual add.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors flat RealPleGateConvAddParams device kernel operands"
-    )]
     pub fn real_ple_gate_conv_add<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        ple_key: u64,
-        ple_val: u64,
-        x_hc_inout: u64,
-        norm_key_w: u64,
-        norm_query_w: u64,
-        norm_conv_w: u64,
-        conv_w: u64,
-        conv_hist: u64,
-        hidden: i32,
+        p: &RealPleGateConvAddParams,
         pos: i32,
-        eps: f32,
     ) -> L0Result<()> {
         ensure_l0_arg!(
-            hidden > 0 && (hidden % 32) == 0 && pos >= 0,
-            "real_ple_gate_conv_add invalid dims: hidden={hidden}, pos={pos}"
+            p.hidden > 0 && (p.hidden % 32) == 0 && pos >= 0,
+            "real_ple_gate_conv_add invalid dims: hidden={}, pos={pos}",
+            p.hidden
         );
         let sl = |d: i32| if pos >= d { (pos - d) % 10 } else { -1 };
-        let params = crate::pack::pod_abi::RealPleGateConvAddParams {
-            ple_key,
-            ple_val,
-            x_hc_inout,
-            norm_key_w,
-            norm_query_w,
-            norm_conv_w,
-            conv_w,
-            conv_hist,
-            hc_h: 4u64 * (hidden as u64),
-            hidden,
-            slot_cur: pos % 10,
-            slot_m3: sl(3),
-            slot_m6: sl(6),
-            slot_m9: sl(9),
-            inv_h: 1.0 / (hidden as f32),
-            eps,
-            pad: 0,
-        };
+        let mut params = *p;
+        params.hc_h = 4u64 * (p.hidden as u64);
+        params.slot_cur = pos % 10;
+        params.slot_m3 = sl(3);
+        params.slot_m6 = sl(6);
+        params.slot_m9 = sl(9);
+        params.inv_h = 1.0 / (p.hidden as f32);
+        params.pad = 0;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::RealPleGateConvAdd, 2d((16, 1), (1, 4)),
             [pod: &params.to_le_bytes()]

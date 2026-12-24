@@ -4,31 +4,31 @@
 
 use super::{alloc_paged_kv, KernelCatalog, RecordingComputeSink};
 use xedeek_l0::{
-    resolve_kernels_path, resolve_pack_path, AttnGateType, AttnKernels, AttnPrepStoreQ8Args,
-    Dflash2FusedConvFinishRmsnormArgs, Dflash2FusedConvProjPrepArgs, Dflash2FusedQkvBidirAttnArgs,
-    Dflash2Kernels, Dflash2RmsnormF32ToF16Args, Dflash2SelectorGatesArgs,
-    Dflash2TopkCandidatesArgs, DhcNormDownSiluArgs, DhcUpGatedMixArgs, DhcWeightFormat,
-    DsparkAttnArgs, DsparkBlockQkRopeArgs, DsparkInitBlockArgs, DsparkMarkovPreArgs, DsparkMixArgs,
-    DsparkStoreCtxKvArgs, DsparkTopk256F16Args, GdnKernels, GdnRecurrentArgs,
-    GdnRestoreReplay36lArgs, GqaSparseDecode256Args, GqaUsmSparseDecode256Args, GroupCount,
-    GroupSize, InklingMoeDownSconvResArgs, InklingOProjSconvResArgs, InklingQrgsKvW4a16Args,
-    InklingSconvResBatchedArgs, LoopKernels, MiscKernels, MoeGroupBufs, NemoChonkKernels,
-    QknormPropeKvwriteArgs, QsaIdxPrepArgs, SwaAttnBufs, SwaAttnParams, SwaAttnVerifyArgs,
-    ZebinPack, DSPARK_MARKOV_RANK, INKLING_HIDDEN,
+    resolve_kernels_path, resolve_pack_path, AttnGateType, AttnKernels,
+    Dflash2FusedConvFinishRmsnormArgs, Dflash2FusedConvProjPrepArgs,
+    Dflash2FusedQkvBidirAttnParams, Dflash2Kernels, Dflash2RmsnormF32ToF16Params,
+    Dflash2SelectorGatesArgs, Dflash2TopkCandidatesArgs, Dhc4NormDownSiluParams, DhcUpGatedMixArgs,
+    DhcWeightFormat, DsparkAttnParams, DsparkBlockQkRopeArgs, DsparkInitBlockParams,
+    DsparkMarkovPreArgs, DsparkMixArgs, DsparkStoreCtxKvArgs, DsparkTopk256F16Params, GdnKernels,
+    GdnRecurrentBatchedParams, GdnRestoreReplay36lParams, GqaSparseDecode256Params,
+    GqaUsmSparseDecode256Params, GroupCount, GroupSize, InklingAttnPrepStoreQ8Params,
+    InklingOProjSconvResArgs, InklingQrgsKvW4a16Params, InklingSconvResBatchedArgs, LoopKernels,
+    MiscKernels, MoeDownSconvResParams, NemoChonkKernels, QknormPropeKvwriteWithIdxParams,
+    SwaAttnVerifyParams, ZebinPack, DSPARK_MARKOV_RANK, INKLING_HIDDEN,
 };
 
 pub(crate) fn make_sink(require_schema: bool) -> RecordingComputeSink {
     RecordingComputeSink::strict().with_require_schema(require_schema)
 }
 
-pub(crate) fn alloc_moe_groups(sink: &mut RecordingComputeSink, tag: &str) -> MoeGroupBufs {
-    MoeGroupBufs {
-        slots: sink.alloc(format!("{tag}_slots"), 4_096).unwrap(),
-        tok_cnt: sink.alloc(format!("{tag}_cnt"), 4_096).unwrap(),
-        tok_ids: sink.alloc(format!("{tag}_ids"), 4_096).unwrap(),
-        pair_ids: sink.alloc(format!("{tag}_pairs"), 4_096).unwrap(),
-        tok_wts: sink.alloc(format!("{tag}_wts"), 4_096).unwrap(),
-    }
+pub(crate) fn alloc_moe_groups(sink: &mut RecordingComputeSink, tag: &str) -> [u64; 5] {
+    [
+        sink.alloc(format!("{tag}_slots"), 4_096).unwrap(),
+        sink.alloc(format!("{tag}_cnt"), 4_096).unwrap(),
+        sink.alloc(format!("{tag}_ids"), 4_096).unwrap(),
+        sink.alloc(format!("{tag}_pairs"), 4_096).unwrap(),
+        sink.alloc(format!("{tag}_wts"), 4_096).unwrap(),
+    ]
 }
 
 fn run_extended_attn_ops(catalog: &KernelCatalog, require_schema: bool) {
@@ -59,30 +59,30 @@ fn run_extended_attn_ops(catalog: &KernelCatalog, require_schema: bool) {
         )
         .unwrap();
 
-    let mut base_kv = QknormPropeKvwriteArgs {
+    let mut idx_p = QknormPropeKvwriteWithIdxParams {
         qkv,
-        q_norm: None,
-        k_norm: None,
         rope_cos: cos,
         rope_sin: sin,
         q_out,
-        kv: kv_vram,
-        m: 2,
+        k_pages: kv_vram.k_pages,
+        k_scales: kv_vram.k_scales,
+        v_pages: kv_vram.v_pages,
+        v_scales: kv_vram.v_scales,
+        page_table: kv_vram.page_table,
+        idx_qk_f16: idx_qk,
+        idx_q_norm: idx_qn,
+        idx_k_norm: idx_kn,
+        q_idx_out: q_idx,
+        k_idx_cache: k_idx,
         pos_start_imm: 32,
-        pos_start_dev: None,
         n_heads: 16,
         n_kv_heads: 2,
-        eps: 1e-6,
-    };
-    let mut idx_args = QsaIdxPrepArgs {
-        idx_qk_f16: idx_qk,
-        idx_q_norm: Some(idx_qn),
-        idx_k_norm: Some(idx_kn),
-        q_idx_out: Some(q_idx),
-        k_idx_cache: Some(k_idx),
+        m: 2,
         idx_compress: 4,
+        eps: 1e-6,
+        ..Default::default()
     };
-    attn.qknorm_prope_kvwrite_with_idx(&mut sink, &base_kv, &idx_args, None, &[])
+    attn.qknorm_prope_kvwrite_with_idx(&mut sink, &idx_p, None, &[])
         .unwrap();
     let idx_no_norm = sink.last_launch().unwrap().clone();
     assert!(idx_no_norm
@@ -91,9 +91,9 @@ fn run_extended_attn_ops(catalog: &KernelCatalog, require_schema: bool) {
     assert_eq!(idx_no_norm.group_size, GroupSize::d1(8));
     assert_eq!(idx_no_norm.group_count, GroupCount::d1(7));
 
-    base_kv.q_norm = Some(q_norm);
-    base_kv.k_norm = Some(k_norm);
-    attn.qknorm_prope_kvwrite_with_idx(&mut sink, &base_kv, &idx_args, None, &[])
+    idx_p.q_norm = q_norm;
+    idx_p.k_norm = k_norm;
+    attn.qknorm_prope_kvwrite_with_idx(&mut sink, &idx_p, None, &[])
         .unwrap();
     let idx_with_norm = sink.last_launch().unwrap();
     assert!(idx_with_norm
@@ -106,25 +106,29 @@ fn run_extended_attn_ops(catalog: &KernelCatalog, require_schema: bool) {
         xedeek_l0::QknormPropeKvwriteWithIdxParams::BYTE_SIZE
     );
 
-    idx_args.idx_compress = 0;
+    idx_p.idx_compress = 0;
     assert!(attn
-        .qknorm_prope_kvwrite_with_idx(&mut sink, &base_kv, &idx_args, None, &[])
+        .qknorm_prope_kvwrite_with_idx(&mut sink, &idx_p, None, &[])
         .is_err());
 
-    let mut sparse = GqaSparseDecode256Args {
+    let mut sparse = GqaSparseDecode256Params {
         q_rot: q_out,
-        attn_gate: Some(gate),
-        kv: kv_vram,
+        attn_gate: gate,
+        k_pages: kv_vram.k_pages,
+        k_scales: kv_vram.k_scales,
+        v_pages: kv_vram.v_pages,
+        v_scales: kv_vram.v_scales,
+        page_table: kv_vram.page_table,
         row_slots,
         row_counts,
-        row_slot_stride: 64,
-        attn_out,
+        out: attn_out,
         m: 2,
         n_heads: 16,
         n_kv_heads: 2,
-        gate_type: AttnGateType::Sigmoid,
+        row_slot_stride: 64,
+        ..Default::default()
     };
-    attn.gqa_sparse_decode_256(&mut sink, &sparse, None, &[])
+    attn.gqa_sparse_decode_256(&mut sink, &sparse, AttnGateType::Sigmoid, None, &[])
         .unwrap();
     let sp_rec = sink.last_launch().unwrap();
     assert!(sp_rec
@@ -134,8 +138,15 @@ fn run_extended_attn_ops(catalog: &KernelCatalog, require_schema: bool) {
     assert_eq!(sp_rec.group_count, GroupCount::d1(32));
 
     sink.clear_launches();
-    attn.gqa_sparse_decode_256_split(&mut sink, &sparse, scratch, None, &[])
-        .unwrap();
+    attn.gqa_sparse_decode_256_split(
+        &mut sink,
+        &sparse,
+        AttnGateType::Sigmoid,
+        scratch,
+        None,
+        &[],
+    )
+    .unwrap();
     assert_eq!(sink.launch_count(), 2);
     assert!(sink.launches()[0]
         .kernel_name
@@ -148,9 +159,8 @@ fn run_extended_attn_ops(catalog: &KernelCatalog, require_schema: bool) {
 
     sink.clear_launches();
     sparse.n_heads = 24;
-    sparse.attn_gate = None;
-    sparse.gate_type = AttnGateType::None;
-    attn.gqa_sparse_decode_256_split(&mut sink, &sparse, scratch, None, &[])
+    sparse.attn_gate = 0;
+    attn.gqa_sparse_decode_256_split(&mut sink, &sparse, AttnGateType::None, scratch, None, &[])
         .unwrap();
     assert_eq!(sink.launch_count(), 2);
     assert!(sink.launches()[0]
@@ -160,7 +170,7 @@ fn run_extended_attn_ops(catalog: &KernelCatalog, require_schema: bool) {
     sink.clear_launches();
     sparse.n_heads = 20;
     sparse.n_kv_heads = 1;
-    attn.gqa_sparse_decode_256_split(&mut sink, &sparse, scratch, None, &[])
+    attn.gqa_sparse_decode_256_split(&mut sink, &sparse, AttnGateType::None, scratch, None, &[])
         .unwrap();
     assert_eq!(sink.launch_count(), 1);
     assert!(sink.launches()[0]
@@ -169,28 +179,36 @@ fn run_extended_attn_ops(catalog: &KernelCatalog, require_schema: bool) {
 
     sparse.row_slot_stride = 0;
     assert!(attn
-        .gqa_sparse_decode_256(&mut sink, &sparse, None, &[])
+        .gqa_sparse_decode_256(&mut sink, &sparse, AttnGateType::None, None, &[])
         .is_err());
     assert!(attn
-        .gqa_sparse_decode_256_split(&mut sink, &sparse, scratch, None, &[])
+        .gqa_sparse_decode_256_split(&mut sink, &sparse, AttnGateType::None, scratch, None, &[])
         .is_err());
 
-    let mut usm = GqaUsmSparseDecode256Args {
+    let mut usm = GqaUsmSparseDecode256Params {
         q_rot: q_out,
-        attn_gate: Some(gate),
-        kv_vram,
-        vram_cap_tokens: 1024,
-        kv_host,
+        attn_gate: gate,
+        k_pages_v: kv_vram.k_pages,
+        k_scales_v: kv_vram.k_scales,
+        v_pages_v: kv_vram.v_pages,
+        v_scales_v: kv_vram.v_scales,
+        page_table_v: kv_vram.page_table,
+        k_pages_h: kv_host.k_pages,
+        k_scales_h: kv_host.k_scales,
+        v_pages_h: kv_host.v_pages,
+        v_scales_h: kv_host.v_scales,
+        page_table_h: kv_host.page_table,
         row_slots,
         row_counts,
-        row_slot_stride: 64,
-        attn_out,
+        out: attn_out,
         m: 2,
         n_heads: 16,
         n_kv_heads: 2,
-        gate_type: AttnGateType::Swish,
+        row_slot_stride: 64,
+        vram_cap_tokens: 1024,
+        ..Default::default()
     };
-    attn.gqa_usm_sparse_decode_256(&mut sink, &usm, None, &[])
+    attn.gqa_usm_sparse_decode_256(&mut sink, &usm, AttnGateType::Swish, None, &[])
         .unwrap();
     let usm_rec = sink.last_launch().unwrap();
     assert!(usm_rec
@@ -200,7 +218,7 @@ fn run_extended_attn_ops(catalog: &KernelCatalog, require_schema: bool) {
     assert_eq!(usm_rec.group_count, GroupCount::d1(32));
 
     sink.clear_launches();
-    attn.gqa_usm_sparse_decode_256_split(&mut sink, &usm, scratch, None, &[])
+    attn.gqa_usm_sparse_decode_256_split(&mut sink, &usm, AttnGateType::Swish, scratch, None, &[])
         .unwrap();
     assert_eq!(sink.launch_count(), 2);
     assert!(sink.launches()[0]
@@ -212,9 +230,8 @@ fn run_extended_attn_ops(catalog: &KernelCatalog, require_schema: bool) {
 
     sink.clear_launches();
     usm.n_heads = 24;
-    usm.attn_gate = None;
-    usm.gate_type = AttnGateType::None;
-    attn.gqa_usm_sparse_decode_256_split(&mut sink, &usm, scratch, None, &[])
+    usm.attn_gate = 0;
+    attn.gqa_usm_sparse_decode_256_split(&mut sink, &usm, AttnGateType::None, scratch, None, &[])
         .unwrap();
     assert_eq!(sink.launch_count(), 2);
     assert!(sink.launches()[0]
@@ -224,7 +241,7 @@ fn run_extended_attn_ops(catalog: &KernelCatalog, require_schema: bool) {
     sink.clear_launches();
     usm.n_heads = 20;
     usm.n_kv_heads = 1;
-    attn.gqa_usm_sparse_decode_256_split(&mut sink, &usm, scratch, None, &[])
+    attn.gqa_usm_sparse_decode_256_split(&mut sink, &usm, AttnGateType::None, scratch, None, &[])
         .unwrap();
     assert_eq!(sink.launch_count(), 1);
     assert!(sink.launches()[0]
@@ -233,10 +250,10 @@ fn run_extended_attn_ops(catalog: &KernelCatalog, require_schema: bool) {
 
     usm.vram_cap_tokens = -1;
     assert!(attn
-        .gqa_usm_sparse_decode_256(&mut sink, &usm, None, &[])
+        .gqa_usm_sparse_decode_256(&mut sink, &usm, AttnGateType::None, None, &[])
         .is_err());
     assert!(attn
-        .gqa_usm_sparse_decode_256_split(&mut sink, &usm, scratch, None, &[])
+        .gqa_usm_sparse_decode_256_split(&mut sink, &usm, AttnGateType::None, scratch, None, &[])
         .is_err());
 }
 
@@ -258,24 +275,24 @@ fn run_extended_gdn_ops(catalog: &KernelCatalog, require_schema: bool) {
     let conv_base = sink.alloc("conv_base", 65_536).unwrap();
     let layer_w = sink.alloc("layer_w", 16_384).unwrap();
 
-    let mut rec = GdnRecurrentArgs {
+    let mut rec = GdnRecurrentBatchedParams {
         qkv_conv: qkv,
-        z: Some(z),
+        z,
         a,
         b,
         a_log,
         dt_bias,
         norm_w,
-        rec_state,
+        rec_src: rec_state,
+        rec_dst: rec_spec,
         out,
         m: 4,
-        num_k_heads: 16,
         num_v_heads: 32,
         eps: 1e-6,
         q_scale: 0.088_388_35,
-        gate_type: AttnGateType::Swish,
+        ..Default::default()
     };
-    gdn.gdn_recurrent_batched_pingpong(&mut sink, &rec, rec_spec, None, &[])
+    gdn.gdn_recurrent_batched_pingpong(&mut sink, &rec, 16, AttnGateType::Swish, None, &[])
         .unwrap();
     let gated = sink.last_launch().unwrap();
     assert!(gated
@@ -284,9 +301,8 @@ fn run_extended_gdn_ops(catalog: &KernelCatalog, require_schema: bool) {
     assert_eq!(gated.group_size, GroupSize::new(32, 1, 1));
     assert_eq!(gated.group_count, GroupCount::new(1, 32, 1));
 
-    rec.z = None;
-    rec.gate_type = AttnGateType::None;
-    gdn.gdn_recurrent_batched_pingpong(&mut sink, &rec, rec_spec, None, &[])
+    rec.z = 0;
+    gdn.gdn_recurrent_batched_pingpong(&mut sink, &rec, 16, AttnGateType::None, None, &[])
         .unwrap();
     assert!(sink
         .last_launch()
@@ -296,10 +312,10 @@ fn run_extended_gdn_ops(catalog: &KernelCatalog, require_schema: bool) {
 
     rec.m = 1;
     assert!(gdn
-        .gdn_recurrent_batched_pingpong(&mut sink, &rec, rec_spec, None, &[])
+        .gdn_recurrent_batched_pingpong(&mut sink, &rec, 16, AttnGateType::None, None, &[])
         .is_err());
 
-    let mut replay = GdnRestoreReplay36lArgs {
+    let mut replay = GdnRestoreReplay36lParams {
         conv_snap,
         rec_snap: rec_state,
         conv_base,
@@ -308,15 +324,14 @@ fn run_extended_gdn_ops(catalog: &KernelCatalog, require_schema: bool) {
         replay_a: a,
         replay_b: b,
         d_layer_weights: layer_w,
-        num_layers: 36,
         n_valid: 4,
         replay_max_m: 4,
         pos_start: 10,
-        num_k_heads: 16,
         num_v_heads: 32,
         eps: 1e-6,
+        ..Default::default()
     };
-    gdn.gdn_restore_and_replay_36l(&mut sink, &replay, None, &[])
+    gdn.gdn_restore_and_replay_36l(&mut sink, &replay, 36, 16, None, &[])
         .unwrap();
     let rep_rec = sink.last_launch().unwrap();
     assert!(rep_rec
@@ -327,7 +342,7 @@ fn run_extended_gdn_ops(catalog: &KernelCatalog, require_schema: bool) {
 
     // n_valid == 0 falls back to state copy.
     replay.n_valid = 0;
-    gdn.gdn_restore_and_replay_36l(&mut sink, &replay, None, &[])
+    gdn.gdn_restore_and_replay_36l(&mut sink, &replay, 36, 16, None, &[])
         .unwrap();
     assert!(sink
         .last_launch()
@@ -337,7 +352,7 @@ fn run_extended_gdn_ops(catalog: &KernelCatalog, require_schema: bool) {
 
     replay.n_valid = 9;
     assert!(gdn
-        .gdn_restore_and_replay_36l(&mut sink, &replay, None, &[])
+        .gdn_restore_and_replay_36l(&mut sink, &replay, 36, 16, None, &[])
         .is_err());
 }
 
@@ -369,26 +384,22 @@ fn run_extended_misc_and_nemochonk_ops(catalog: &KernelCatalog, require_schema: 
     let topk_ids = sink.alloc("topk_ids", 8_192).unwrap();
 
     // dhc4_fused_norm_down_silu: W4A16 (m=1, st=8, do_inject -> role2_wgs=4) and Q8_0 (m=2, st=10).
-    let mut norm_down = DhcNormDownSiluArgs {
-        format: DhcWeightFormat::W4A16,
+    let mut norm_down = Dhc4NormDownSiluParams {
         x_hc,
         hc_norm_w: hc_norm,
-        inject_w_f16: Some(inject_w),
+        inject_w_f16: inject_w,
         down_w,
         down_s,
         out_normed: normed,
         out_mid_pad: mid_pad,
-        out_post: Some(out_post),
+        out_post,
         hidden: 2048,
         lowrank: 128,
         up_k_pad: 256,
         eps: 1e-6,
-        m: 1,
-        prev_block_out: None,
-        prev_h_post: None,
-        x_hc_injected_out: None,
+        ..Default::default()
     };
-    misc.dhc4_fused_norm_down_silu(&mut sink, &norm_down, None, &[])
+    misc.dhc4_fused_norm_down_silu(&mut sink, DhcWeightFormat::W4A16, &norm_down, 1, None, &[])
         .unwrap();
     let nd1 = sink.last_launch().unwrap();
     assert!(nd1
@@ -397,13 +408,11 @@ fn run_extended_misc_and_nemochonk_ops(catalog: &KernelCatalog, require_schema: 
     assert_eq!(nd1.group_size, GroupSize::d1(32));
     assert_eq!(nd1.group_count, GroupCount::d1(8 + 4));
 
-    norm_down.format = DhcWeightFormat::Q8_0;
     norm_down.hidden = 2560;
-    norm_down.m = 2;
-    norm_down.prev_block_out = Some(prev_out);
-    norm_down.prev_h_post = Some(prev_post);
-    norm_down.x_hc_injected_out = Some(injected);
-    misc.dhc4_fused_norm_down_silu(&mut sink, &norm_down, None, &[])
+    norm_down.prev_block_out = prev_out;
+    norm_down.prev_h_post = prev_post;
+    norm_down.x_hc_injected_out = injected;
+    misc.dhc4_fused_norm_down_silu(&mut sink, DhcWeightFormat::Q8_0, &norm_down, 2, None, &[])
         .unwrap();
     let nd2 = sink.last_launch().unwrap();
     assert!(nd2
@@ -414,7 +423,7 @@ fn run_extended_misc_and_nemochonk_ops(catalog: &KernelCatalog, require_schema: 
 
     norm_down.up_k_pad = 64;
     assert!(misc
-        .dhc4_fused_norm_down_silu(&mut sink, &norm_down, None, &[])
+        .dhc4_fused_norm_down_silu(&mut sink, DhcWeightFormat::Q8_0, &norm_down, 2, None, &[])
         .is_err());
 
     // dhc4_fused_up_gated_mix: W4A16 (m=1, sk=2) and Q8_0 (m=2, sk=3).
@@ -588,18 +597,16 @@ fn run_extended_dflash2_ops(catalog: &KernelCatalog, require_schema: bool) {
     let b7 = sink.alloc("b7", 65_536).unwrap();
 
     // dflash2_rmsnorm_f32_to_f16 across all 3 hidden width tiers.
-    df2.dflash2_rmsnorm_f32_to_f16(
-        &mut sink,
-        &Dflash2RmsnormF32ToF16Args {
-            x_f32: b0,
-            weight: b1,
-            out_f16: b2,
-            m: 4,
-            hidden: 2048,
-            eps: 1e-6,
-        },
-    )
-    .unwrap();
+    let rms_p = |hidden| Dflash2RmsnormF32ToF16Params {
+        x_f32: b0,
+        weight: b1,
+        out_f16: b2,
+        hidden,
+        eps: 1e-6,
+        ..Default::default()
+    };
+    df2.dflash2_rmsnorm_f32_to_f16(&mut sink, &rms_p(2048), 4)
+        .unwrap();
     assert!(sink
         .last_launch()
         .unwrap()
@@ -610,36 +617,16 @@ fn run_extended_dflash2_ops(catalog: &KernelCatalog, require_schema: bool) {
         GroupSize::new(32, 1, 1)
     );
 
-    df2.dflash2_rmsnorm_f32_to_f16(
-        &mut sink,
-        &Dflash2RmsnormF32ToF16Args {
-            x_f32: b0,
-            weight: b1,
-            out_f16: b2,
-            m: 4,
-            hidden: 4096,
-            eps: 1e-6,
-        },
-    )
-    .unwrap();
+    df2.dflash2_rmsnorm_f32_to_f16(&mut sink, &rms_p(4096), 4)
+        .unwrap();
     assert!(sink
         .last_launch()
         .unwrap()
         .kernel_name
         .contains("launch_dflash2_rmsnorm_f32_to_f16_fastILi64ELi1EE"));
 
-    df2.dflash2_rmsnorm_f32_to_f16(
-        &mut sink,
-        &Dflash2RmsnormF32ToF16Args {
-            x_f32: b0,
-            weight: b1,
-            out_f16: b2,
-            m: 4,
-            hidden: 6144,
-            eps: 1e-6,
-        },
-    )
-    .unwrap();
+    df2.dflash2_rmsnorm_f32_to_f16(&mut sink, &rms_p(6144), 4)
+        .unwrap();
     assert!(sink
         .last_launch()
         .unwrap()
@@ -647,17 +634,7 @@ fn run_extended_dflash2_ops(catalog: &KernelCatalog, require_schema: bool) {
         .contains("launch_dflash2_rmsnorm_f32_to_f16_fastILi64ELi2EE"));
 
     assert!(df2
-        .dflash2_rmsnorm_f32_to_f16(
-            &mut sink,
-            &Dflash2RmsnormF32ToF16Args {
-                x_f32: b0,
-                weight: b1,
-                out_f16: b2,
-                m: 4,
-                hidden: 32,
-                eps: 1e-6,
-            },
-        )
+        .dflash2_rmsnorm_f32_to_f16(&mut sink, &rms_p(32), 4)
         .is_err());
 
     // dflash2_fused_conv_proj_prep
@@ -700,23 +677,23 @@ fn run_extended_dflash2_ops(catalog: &KernelCatalog, require_schema: bool) {
     // dflash2_fused_qkv_bidir_attn_dev
     df2.dflash2_fused_qkv_bidir_attn_dev(
         &mut sink,
-        &Dflash2FusedQkvBidirAttnArgs {
+        &Dflash2FusedQkvBidirAttnParams {
             qkv: b0,
-            q_norm: Some(b1),
-            k_norm: Some(b2),
-            rope_lo: Some(b3),
-            rope_hi: Some(b4),
-            k_ctx: Some(b5),
-            v_ctx: Some(b6),
+            q_norm: b1,
+            k_norm: b2,
+            rope_lo: b3,
+            rope_hi: b4,
+            k_ctx: b5,
+            v_ctx: b6,
             attn_out: b7,
             pos_ctx_dev: b0,
             block_size: 8,
             n_heads: 16,
             n_kv_heads: 4,
-            sliding_window: 256,
-            causal_block: false,
+            eff_window: 256,
             kv_ring_cap: 1024,
             rms_eps: 1e-6,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -920,16 +897,17 @@ fn run_extended_dspark_ops(catalog: &KernelCatalog, require_schema: bool) {
     loops
         .inkling_dspark_init_block(
             &mut sink,
-            &DsparkInitBlockArgs {
+            &DsparkInitBlockParams {
                 h_embed_tokens: b0,
                 embed_norm: b1,
                 mask_embed: b2,
-                anchor_tok: 42,
                 block_x: b3,
-                block_size: 8,
+                anchor_tok: 42,
                 hidden: 2048,
                 eps: 1e-6,
+                ..Default::default()
             },
+            8,
         )
         .unwrap();
     assert!(sink
@@ -970,7 +948,7 @@ fn run_extended_dspark_ops(catalog: &KernelCatalog, require_schema: bool) {
     loops
         .inkling_dspark_attn(
             &mut sink,
-            &DsparkAttnArgs {
+            &DsparkAttnParams {
                 qkv: b0,
                 k_cache: b1,
                 v_cache: b2,
@@ -982,6 +960,7 @@ fn run_extended_dspark_ops(catalog: &KernelCatalog, require_schema: bool) {
                 cap: 512,
                 max_win: 256,
                 pos_start: 32,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1042,14 +1021,14 @@ fn run_extended_dspark_ops(catalog: &KernelCatalog, require_schema: bool) {
     loops
         .inkling_dspark_topk256_f16(
             &mut sink,
-            &DsparkTopk256F16Args {
+            &DsparkTopk256F16Params {
                 base_logits_f16: b0,
                 cand_val: b1,
                 cand_tok: b2,
-                num_drafts: 7,
                 vocab_stride: 65_536,
                 argmax_vocab: 65_000,
             },
+            7,
         )
         .unwrap();
     assert!(sink
@@ -1064,14 +1043,14 @@ fn run_extended_dspark_ops(catalog: &KernelCatalog, require_schema: bool) {
     assert!(loops
         .inkling_dspark_topk256_f16(
             &mut sink,
-            &DsparkTopk256F16Args {
+            &DsparkTopk256F16Params {
                 base_logits_f16: b0,
                 cand_val: b1,
                 cand_tok: b2,
-                num_drafts: 7,
                 vocab_stride: 65_000,
                 argmax_vocab: 65_536,
             },
+            7,
         )
         .is_err());
 }
@@ -1094,45 +1073,28 @@ fn run_extended_loop_ops(catalog: &KernelCatalog, require_schema: bool) {
     let b11 = sink.alloc("b11", 65_536).unwrap();
 
     // swa_attn_verify (FP16 no-proj and Q8 with rel_logits_proj)
-    let mut verify = SwaAttnVerifyArgs {
-        bufs: SwaAttnBufs {
-            q_in: b0,
-            r_in: Some(b1),
-            gate_in: Some(b2),
-            k_cache: b3,
-            v_cache: b4,
-            q8_scales: None,
-            q_clip_scale: None,
-            rel_logits_proj: None,
-            rel_clip_scale: None,
-            sinks: Some(b5),
-            out: b6,
-        },
-        params: SwaAttnParams {
-            num_heads: 16,
-            num_kv_heads: 4,
-            head_dim: 128,
-            d_rel: 16,
-            swa_window: 256,
-            max_kv_slots: 4096,
-            kv_len: 512,
-            pos: 508,
-            qk_clip: 0.0,
-            rel_clip: 0.0,
-            log_scale_floor: 1.0,
-            log_scale_alpha: 0.0,
-            is_global: false,
-            rel_extent: 16,
-        },
-        m: 4,
+    let mut verify = SwaAttnVerifyParams {
+        q_in: b0,
+        r_in: b1,
+        gate_in: b2,
+        k_cache: b3,
+        v_cache: b4,
+        sinks: b5,
+        out: b6,
+        num_heads: 16,
+        pos_start: 508,
+        swa_window: 256,
         q_stride: 2048,
         r_stride: 256,
         gate_stride: 2048,
         sinks_stride: 16,
-        force_split_kv: 4,
+        d_rel: 16,
+        max_kv_slots: 4096,
+        rel_ext: 16,
+        ..Default::default()
     };
     loops
-        .swa_attn_verify(&mut sink, &verify, None, &[])
+        .swa_attn_verify(&mut sink, &verify, (4, 4), 4, None, &[])
         .unwrap();
     let sv0 = sink.last_launch().unwrap();
     assert!(sv0
@@ -1141,11 +1103,11 @@ fn run_extended_loop_ops(catalog: &KernelCatalog, require_schema: bool) {
     assert_eq!(sv0.group_size, GroupSize::new(4, 1, 1));
     assert_eq!(sv0.group_count, GroupCount::new(1, 64, 1));
 
-    verify.bufs.q8_scales = Some((b7, b8));
-    verify.bufs.rel_logits_proj = Some(b9);
-    verify.force_split_kv = 8;
+    verify.k_scales = b7;
+    verify.v_scales = b8;
+    verify.rel_logits_proj = b9;
     loops
-        .swa_attn_verify(&mut sink, &verify, None, &[])
+        .swa_attn_verify(&mut sink, &verify, (4, 4), 8, None, &[])
         .unwrap();
     assert!(sink
         .last_launch()
@@ -1157,16 +1119,15 @@ fn run_extended_loop_ops(catalog: &KernelCatalog, require_schema: bool) {
         GroupSize::new(8, 1, 1)
     );
 
-    verify.m = 0;
     assert!(loops
-        .swa_attn_verify(&mut sink, &verify, None, &[])
+        .swa_attn_verify(&mut sink, &verify, (0, 4), 8, None, &[])
         .is_err());
 
     // inkling_qrgs_kv_w4a16
     loops
         .inkling_qrgs_kv_w4a16(
             &mut sink,
-            &InklingQrgsKvW4a16Args {
+            &InklingQrgsKvW4a16Params {
                 in_q: b0,
                 in_k: b1,
                 in_v: b2,
@@ -1179,10 +1140,11 @@ fn run_extended_loop_ops(catalog: &KernelCatalog, require_schema: bool) {
                 qrgs_out: b9,
                 k_out: b10,
                 v_out: b11,
-                qrgs_rows: 2048,
-                kv_dim: 512,
-                hidden: INKLING_HIDDEN,
+                ..Default::default()
             },
+            2048,
+            512,
+            INKLING_HIDDEN,
         )
         .unwrap();
     let qkv_rec = sink.last_launch().unwrap();
@@ -1191,16 +1153,12 @@ fn run_extended_loop_ops(catalog: &KernelCatalog, require_schema: bool) {
     assert_eq!(qkv_rec.group_count, GroupCount::d1(48));
 
     // inkling_attn_prep_store_q8 (local vs global)
-    let mut prep = AttnPrepStoreQ8Args {
+    let mut prep = InklingAttnPrepStoreQ8Params {
         qrgs: b0,
         k_proj: b1,
         v_proj: b2,
-        in_k: None,
-        in_v: None,
         k_sconv_w: b3,
         v_sconv_w: b4,
-        k_sconv_proj: None,
-        v_sconv_proj: None,
         k_ring: b5,
         v_ring: b6,
         q_clip_scale: b7,
@@ -1215,14 +1173,13 @@ fn run_extended_loop_ops(catalog: &KernelCatalog, require_schema: bool) {
         d_rel: 16,
         hidden: INKLING_HIDDEN,
         max_kv_slots: 4096,
-        is_global: false,
-        qk_clip: 0.0,
-        rel_clip: 0.0,
-        eps: 1e-6,
         pos_imm: 12,
-        pos_dev: None,
+        eps: 1e-6,
+        ..Default::default()
     };
-    loops.inkling_attn_prep_store_q8(&mut sink, &prep).unwrap();
+    loops
+        .inkling_attn_prep_store_q8(&mut sink, &prep, false)
+        .unwrap();
     let p_loc = sink.last_launch().unwrap().clone();
     assert!(p_loc
         .kernel_name
@@ -1230,12 +1187,13 @@ fn run_extended_loop_ops(catalog: &KernelCatalog, require_schema: bool) {
     assert_eq!(p_loc.group_size, GroupSize::new(4, 1, 1));
     assert_eq!(p_loc.group_count, GroupCount::new(1, 28, 1));
 
-    prep.is_global = true;
-    prep.in_k = Some(b0);
-    prep.in_v = Some(b1);
-    prep.k_sconv_proj = Some(b2);
-    prep.v_sconv_proj = Some(b3);
-    loops.inkling_attn_prep_store_q8(&mut sink, &prep).unwrap();
+    prep.in_k = b0;
+    prep.in_v = b1;
+    prep.k_sconv_proj = b2;
+    prep.v_sconv_proj = b3;
+    loops
+        .inkling_attn_prep_store_q8(&mut sink, &prep, true)
+        .unwrap();
     let p_glob = sink.last_launch().unwrap();
     assert!(p_glob
         .kernel_name
@@ -1275,7 +1233,7 @@ fn run_extended_loop_ops(catalog: &KernelCatalog, require_schema: bool) {
     loops
         .inkling_moe_down_sconv_res(
             &mut sink,
-            &InklingMoeDownSconvResArgs {
+            &MoeDownSconvResParams {
                 x_mid: b0,
                 experts_qw: b1,
                 experts_sc: b2,
@@ -1283,13 +1241,13 @@ fn run_extended_loop_ops(catalog: &KernelCatalog, require_schema: bool) {
                 active_expert_weights: b4,
                 w_static: b5,
                 ring: b6,
-                res_in: Some(b7),
+                res_in: b7,
                 out: b8,
                 num_active: 8,
                 hidden: INKLING_HIDDEN,
                 inter: 1024,
                 pos_imm: 12,
-                pos_dev: None,
+                ..Default::default()
             },
         )
         .unwrap();

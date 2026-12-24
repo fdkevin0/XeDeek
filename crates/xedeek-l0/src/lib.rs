@@ -75,9 +75,7 @@ pub use catalog::hot_kernels;
 pub use pack::{unit, zebin, zebin_pack};
 
 pub use attn_ops::{
-    AttnGateType, AttnKernels, GqaDecode256Args, GqaFlashDecodeArgs, GqaSparseDecode256Args,
-    GqaUsmSparseDecode256Args, GqaXmxPrefill128Args, PagedKvBufs, QknormPropeKvwriteArgs,
-    QsaIdxPrepArgs, QsaIndexerLaunchParams,
+    AttnGateType, AttnKernels, GqaDecode256Args, GqaXmxPrefill128Args, PagedKvBufs,
 };
 pub use catalog::{mock, AsL0Context, ComputeSink, KernelCatalog};
 pub use cmdlist::{
@@ -86,9 +84,8 @@ pub use cmdlist::{
 };
 pub use context::{DeviceInfo, L0Context, QueueOrdinals};
 pub use dflash2_ops::{
-    Dflash2FusedConvFinishRmsnormArgs, Dflash2FusedConvProjPrepArgs, Dflash2FusedQkvBidirAttnArgs,
-    Dflash2FusedRmsnormConvPrepArgs, Dflash2Kernels, Dflash2KvAppendArgs,
-    Dflash2RmsnormF32ToF16Args, Dflash2SelectorGatesArgs, Dflash2TopkCandidatesArgs,
+    Dflash2FusedConvFinishRmsnormArgs, Dflash2FusedConvProjPrepArgs, Dflash2Kernels,
+    Dflash2KvAppendArgs, Dflash2SelectorGatesArgs, Dflash2TopkCandidatesArgs,
 };
 pub use doctor_probe::{
     evaluate_f16_differential, evaluate_f32_differential, f16_bits_to_f32, f32_to_f16_bits,
@@ -99,66 +96,42 @@ pub use doctor_probe::{
     GPU_DIFF_MAX_ABS_TOL, GPU_DIFF_MIN_COS_SIM, PCIE_PROBE_BYTES,
 };
 pub use dspark_ops::{
-    DsparkAttnArgs, DsparkBlockQkRopeArgs, DsparkInitBlockArgs, DsparkMarkovPreArgs,
-    DsparkMarkovRerankArgmaxArgs, DsparkMarkovStepArgs, DsparkMixArgs, DsparkStoreCtxKvArgs,
-    DsparkTopk256F16Args, DSPARK_BLOCK_SIZE, DSPARK_CANDS, DSPARK_MARKOV_RANK, DSPARK_MAX_DRAFTS,
-    DSPARK_RING_SLOTS,
+    DsparkBlockQkRopeArgs, DsparkMarkovPreArgs, DsparkMarkovRerankArgmaxArgs, DsparkMarkovStepArgs,
+    DsparkMixArgs, DsparkStoreCtxKvArgs, DSPARK_BLOCK_SIZE, DSPARK_CANDS, DSPARK_MARKOV_RANK,
+    DSPARK_MAX_DRAFTS, DSPARK_RING_SLOTS,
 };
 pub use error::{L0Error, L0Result};
 pub use event::{
     ticks_delta, ticks_to_ns, valid_bits_mask, Event, EventPool, TimestampEventPool,
     DEFAULT_SPIN_BUDGET,
 };
-pub use gdn_ops::{
-    GdnAbProjArgs, GdnConv1dArgs, GdnKernels, GdnRecurrentArgs, GdnRestoreReplay36lArgs,
-};
-pub use gqa64_sink_ops::{Gqa64SinkArgs, Gqa64SinkKernels, QkvBiasRopeKvwrite64Args};
+pub use gdn_ops::{GdnConv1dArgs, GdnKernels};
+pub use gqa64_sink_ops::Gqa64SinkKernels;
 pub use hot_kernels::HotKernel;
 pub use loop_ops::{
-    AttnPrepStoreQ8Args, ControllerV2Args, DepthNormArgs, InklingF16SoftcapArgmaxArgs,
-    InklingMoeDownSconvResArgs, InklingMoeGateUpSwigluArgs, InklingMoeRouterTopkArgs,
-    InklingOProjSconvResArgs, InklingQrgsKvW4a16Args, InklingSconvResBatchedArgs, LoopKernels,
-    SwaAttnBufs, SwaAttnParams, SwaAttnVerifyArgs, INKLING_ATTNRES_MAX_BLOCKS,
-    INKLING_CROSS_PASS_RANK, INKLING_HIDDEN, INKLING_SCONV_RING_SLOTS,
+    InklingF16SoftcapArgmaxArgs, InklingOProjSconvResArgs, InklingSconvResBatchedArgs, LoopKernels,
+    INKLING_ATTNRES_MAX_BLOCKS, INKLING_CROSS_PASS_RANK, INKLING_HIDDEN, INKLING_SCONV_RING_SLOTS,
 };
 pub use memory::typed_buf;
 pub use memory::{
     ArenaAlloc, DeviceArena, DeviceBuffer, PinnedHostBuffer, PinnedHostPool,
     DEFAULT_ARENA_ALIGNMENT, DEFAULT_MAX_SLAB_BYTES, DEFAULT_USM_ALIGNMENT,
 };
-pub use misc_ops::{
-    DhcFused2kArgs, DhcNormDownSiluArgs, DhcUpGatedMixArgs, DhcWeightFormat, DualRmsnormConcatArgs,
-    MiscKernels,
-};
-pub use mla_ops::{
-    MlaAbsorbedDecodeArgs, MlaFlashPrefillArgs, MlaKernels, MlaRopeKvWriteArgs, MlaRouterArgs,
-    MlaUnabsorbedPrefillSlabArgs,
-};
+pub use misc_ops::{DhcFused2kArgs, DhcUpGatedMixArgs, DhcWeightFormat, MiscKernels};
+pub use mla_ops::{MlaKernels, MlaRouterArgs};
 pub use mock::{
     MockMemoryRange, RecordedLaunch, RecordingComputeSink, DEFAULT_MOCK_ALLOC_ALIGN,
     DEFAULT_MOCK_BASE_ADDR,
 };
 pub use module::{GroupCount, GroupSize, Kernel, KernelArg, LaunchArgs, Module};
-pub use moe_ops::{
-    MoeBuildPrefillHotMetaArgs, MoeDownAccumHcInjectArgs, MoeDownMbHcInjectArgs, MoeDownReduceArgs,
-    MoeDownReduceHcInjectArgs, MoeDownReduceHcInjectSharedDnArgs, MoeGroupBufs, MoeKernels,
-    MoeW3a16GateUpArgs, MoeW4a16DownAccumArgs, MoeW4a16G32AsymDownAccumArgs,
-    MoeW4a16G32AsymDownGroupedStage1Args, MoeW4a16G32AsymGateUpArgs,
-    MoeW4a16G32AsymGateUpGroupedArgs, SharedGuFusedArgs,
-};
-pub use mxfp4_ops::{
-    GptOssRouterArgs, MoeMxfp4DownAccumArgs, MoeMxfp4DownGroupedStage1Args, MoeMxfp4GateUpArgs,
-    MoeMxfp4GateUpGroupedArgs, MoeMxfp4UpRelu2Args, MoeMxfp4UpRelu2GroupedArgs, Mxfp4Kernels,
-};
+pub use moe_ops::{MoeDownReduceArgs, MoeKernels, SharedGuFusedArgs};
+pub use mxfp4_ops::{GptOssRouterArgs, Mxfp4Kernels};
 pub use nemochonk_ops::{
     DsaIndexerScoresArgs, DsaKvScatterArgs, DsaMqa256FwdArgs, LayerNormF16Args,
     NemoChonkGdpStepArgs, NemoChonkKernels, NemoChonkRouterArgs, WideResReadRmsNormArgs,
     WideResWriteArgs,
 };
-pub use nvfp4_ops::{
-    MoeNvfp4DownAccumArgs, MoeNvfp4DownGroupedStage1Args, MoeNvfp4DownSconvResArgs,
-    MoeNvfp4GateUpArgs, MoeNvfp4GateUpGroupedArgs, Nvfp4Kernels,
-};
+pub use nvfp4_ops::Nvfp4Kernels;
 pub use ops_common::clamp_split_k_pow2;
 pub use pack::pod_abi::{
     Dflash2FusedQkvBidirAttnParams, Dflash2FusedRmsnormConvPrepParams,

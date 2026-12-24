@@ -6,7 +6,10 @@ use xedeek_hf::{
     concat_packed_linears, load_conv1d_tap_major_f32, load_deinterleaved_q_gate, load_linear,
     probe_linear_dtype, probe_qkv_dtype, SafetensorsLoader,
 };
-use xedeek_l0::{AttnKernels, ComputeSink, GdnKernels, GdnRestoreReplay36lArgs, KernelCatalog};
+use xedeek_l0::{
+    AttnKernels, ComputeSink, GdnChunkedPrefillParams, GdnKernels, GdnRecurrentBatchedParams,
+    GdnRestoreReplay36lParams, KernelCatalog, QknormPropeKvwriteParams,
+};
 
 use crate::arena_upload::{opt_slice, WeightPass};
 use crate::causal_target::{qkv_scales_equal, DevSlice, MAX_VERIFY_M};
@@ -397,28 +400,9 @@ fn run_gdn_step<S: ComputeSink + ?Sized>(
     if cnt > 1 {
         gdn.gdn_chunked_prefill(
             sink,
-            conv,
-            Some(z),
-            a,
-            b,
-            gdn_w.a_log.addr,
-            gdn_w.dt_bias.addr,
-            gdn_w.norm_w.addr,
-            rec_st,
-            out,
-            cnt,
-            gdn_kh,
-            gdn_vh_u as i32,
-            ctx.cfg.rms_norm_eps,
-            q_scale,
-            gate_type,
-        )?;
-    } else {
-        gdn.gdn_recurrent_step(
-            sink,
-            &xedeek_l0::GdnRecurrentArgs {
+            &GdnChunkedPrefillParams {
                 qkv_conv: conv,
-                z: Some(z),
+                z,
                 a,
                 b,
                 a_log: gdn_w.a_log.addr,
@@ -427,12 +411,35 @@ fn run_gdn_step<S: ComputeSink + ?Sized>(
                 rec_state: rec_st,
                 out,
                 m: cnt,
-                num_k_heads: gdn_kh,
                 num_v_heads: gdn_vh_u as i32,
                 eps: ctx.cfg.rms_norm_eps,
                 q_scale,
-                gate_type,
+                ..Default::default()
             },
+            gdn_kh,
+            gate_type,
+        )?;
+    } else {
+        gdn.gdn_recurrent_step(
+            sink,
+            &GdnRecurrentBatchedParams {
+                qkv_conv: conv,
+                z,
+                a,
+                b,
+                a_log: gdn_w.a_log.addr,
+                dt_bias: gdn_w.dt_bias.addr,
+                norm_w: gdn_w.norm_w.addr,
+                rec_src: rec_st,
+                out,
+                m: cnt,
+                num_v_heads: gdn_vh_u as i32,
+                eps: ctx.cfg.rms_norm_eps,
+                q_scale,
+                ..Default::default()
+            },
+            gdn_kh,
+            gate_type,
             None,
             &[],
         )?;
@@ -468,10 +475,12 @@ pub(crate) fn dispatch_snapshot_gdn_slot0<S: ComputeSink + ?Sized>(
 pub(crate) fn dispatch_replay_gdn_slot0<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
-    args: &GdnRestoreReplay36lArgs,
+    args: &GdnRestoreReplay36lParams,
+    num_layers: i32,
+    num_k_heads: i32,
 ) -> Result<(), EngineError> {
     GdnKernels::new(catalog)
-        .gdn_restore_and_replay_36l(sink, args, None, &[])
+        .gdn_restore_and_replay_36l(sink, args, num_layers, num_k_heads, None, &[])
         .map_err(EngineError::from)
 }
 
@@ -608,21 +617,25 @@ fn run_gqa256_step<S: ComputeSink + ?Sized>(
     let attn = AttnKernels::new(ctx.catalog);
     attn.qknorm_prope_kvwrite(
         sink,
-        &xedeek_l0::QknormPropeKvwriteArgs {
+        &QknormPropeKvwriteParams {
             qkv: qkv_addr,
-            q_norm,
-            k_norm,
+            q_norm: q_norm.unwrap_or(0),
+            k_norm: k_norm.unwrap_or(0),
             rope_cos: ctx.rope_addrs.0,
             rope_sin: ctx.rope_addrs.1,
             q_out: q_rot,
-            kv,
-            m: cnt,
+            k_pages: kv.k_pages,
+            k_scales: kv.k_scales,
+            v_pages: kv.v_pages,
+            v_scales: kv.v_scales,
+            page_table: kv.page_table,
             pos_start_imm: pos,
-            pos_start_dev: None,
             n_heads,
             n_kv_heads: n_kv,
             eps,
+            ..Default::default()
         },
+        cnt,
         None,
         &[],
     )?;
@@ -693,7 +706,7 @@ impl PagedCausalState {
         dispatch_replay_gdn_slot0(
             &self.catalog,
             list,
-            &GdnRestoreReplay36lArgs {
+            &GdnRestoreReplay36lParams {
                 conv_snap: rb.d_conv_snap.device_addr(),
                 rec_snap: rb.d_rec_snap.device_addr(),
                 conv_base: self.d_gdn_conv_states[0].device_addr(),
@@ -702,14 +715,15 @@ impl PagedCausalState {
                 replay_a: rb.d_replay_a.device_addr(),
                 replay_b: rb.d_replay_b.device_addr(),
                 d_layer_weights: rb.d_layer_ptrs.device_addr(),
-                num_layers: self.num_gdn_layers as i32,
                 n_valid: n_valid as i32,
                 replay_max_m: MAX_VERIFY_M as i32,
                 pos_start: self.last_verify_pos_start as i32,
-                num_k_heads: self.cfg.gdn_num_k_heads as i32,
                 num_v_heads: self.cfg.gdn_num_v_heads as i32,
                 eps: self.cfg.rms_norm_eps,
+                ..Default::default()
             },
+            self.num_gdn_layers as i32,
+            self.cfg.gdn_num_k_heads as i32,
         )
     }
 }

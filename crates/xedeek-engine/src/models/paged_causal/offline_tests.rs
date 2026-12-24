@@ -8,7 +8,7 @@ use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{AttnGateType, ModelConfig, ModelFamily};
 use xedeek_l0::{
     resolve_kernels_path, resolve_pack_path, ArenaAlloc, ComputeSink, DeviceArena,
-    GdnReplayLayerPtrs, GdnRestoreReplay36lArgs, KernelCatalog, RecordingComputeSink, ZebinPack,
+    GdnReplayLayerPtrs, GdnRestoreReplay36lParams, KernelCatalog, RecordingComputeSink, ZebinPack,
 };
 
 use crate::arena_upload::{ArenaLayout, ArenaPlanner};
@@ -1052,7 +1052,7 @@ fn qwen38_dense_gdn_snapshot_and_replay_strict() {
     dispatch_replay_gdn_slot0(
         &cat,
         &mut sink,
-        &GdnRestoreReplay36lArgs {
+        &GdnRestoreReplay36lParams {
             conv_snap,
             rec_snap,
             conv_base: h.gdn_conv_addrs[0],
@@ -1061,14 +1061,15 @@ fn qwen38_dense_gdn_snapshot_and_replay_strict() {
             replay_a,
             replay_b,
             d_layer_weights: layer_ptrs,
-            num_layers: h.meta.num_gdn_layers as i32,
             n_valid: 3,
             replay_max_m: MAX_VERIFY_M as i32,
             pos_start: 10,
-            num_k_heads: h.cfg.gdn_num_k_heads as i32,
             num_v_heads: h.cfg.gdn_num_v_heads as i32,
             eps: h.cfg.rms_norm_eps,
+            ..Default::default()
         },
+        h.meta.num_gdn_layers as i32,
+        h.cfg.gdn_num_k_heads as i32,
     )
     .unwrap();
 

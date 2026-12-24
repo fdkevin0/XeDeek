@@ -318,6 +318,10 @@ pub(crate) fn run_gdn_layer_contiguous(
         use_fused_ab_conv,
     )?;
     let rec_args = make_gdn_recurrent_args(model, gdn, a_dst, b_dst, rec_state, m, has_z);
+    let (gdn_kh, gate_type) = (
+        model.config.gdn_num_k_heads as i32,
+        model.config.effective_gdn_gate_type(),
+    );
     match rec_mode {
         GdnRecurrentMode::Standard => run_gdn_recurrent(model, &rec_args, false)?,
         GdnRecurrentMode::Chunked => run_gdn_recurrent(model, &rec_args, true)?,
@@ -326,11 +330,13 @@ pub(crate) fn run_gdn_layer_contiguous(
             list.set_profile_tag(OP_TAG_GDN_RECURRENT);
             xedeek_l0::GdnKernels::new(&model.catalog).gdn_recurrent_m2_pingpong(
                 list,
-                &xedeek_l0::GdnRecurrentArgs {
-                    rec_state: s_cur,
+                &xedeek_l0::GdnRecurrentBatchedParams {
+                    rec_src: s_cur,
+                    rec_dst: s_spec,
                     ..rec_args
                 },
-                s_spec,
+                gdn_kh,
+                gate_type,
                 None,
                 &[],
             )?;
@@ -340,11 +346,13 @@ pub(crate) fn run_gdn_layer_contiguous(
             list.set_profile_tag(OP_TAG_GDN_RECURRENT);
             xedeek_l0::GdnKernels::new(&model.catalog).gdn_recurrent_batched_pingpong(
                 list,
-                &xedeek_l0::GdnRecurrentArgs {
-                    rec_state: s_cur,
+                &xedeek_l0::GdnRecurrentBatchedParams {
+                    rec_src: s_cur,
+                    rec_dst: s_spec,
                     ..rec_args
                 },
-                s_spec,
+                gdn_kh,
+                gate_type,
                 None,
                 &[],
             )?;
@@ -472,16 +480,23 @@ pub(crate) fn run_gdn_ab_conv(
     if use_fused {
         xedeek_l0::GdnKernels::new(&model.catalog).gdn_ab_conv1d_silu_fused(
             list,
-            &xedeek_l0::GdnAbProjArgs {
+            &xedeek_l0::GdnAbConv1dSiluParams {
                 x: model.ws.norm.addr,
                 wa: gdn.a_w.addr,
                 wb: gdn.b_w.addr,
                 out_a: a_out,
                 out_b: b_out,
+                qkv_in,
+                conv_w: gdn.conv_w.addr,
+                conv_state,
+                qkv_out: model.ws.gdn_qkv_conv.addr,
                 num_v_heads: gdn_vh,
                 hidden,
+                channels: gdn_qkv,
+                ring_pos_imm: pos_start,
+                ..Default::default()
             },
-            &conv_args,
+            m,
             None,
             &[],
         )?;
@@ -503,7 +518,7 @@ pub(crate) fn run_gdn_ab_conv(
     Ok(())
 }
 
-/// Builds standard [`xedeek_l0::GdnRecurrentArgs`] for `gdn` with caller-chosen `a`, `b`, `rec_state`, and `m`.
+/// Builds standard [`xedeek_l0::GdnRecurrentBatchedParams`] for `gdn` with caller-chosen `a`, `b`, `rec_state`, and `m`.
 pub(crate) fn make_gdn_recurrent_args(
     model: &LoadedModel,
     gdn: &GdnLayerDeviceWeights,
@@ -512,57 +527,64 @@ pub(crate) fn make_gdn_recurrent_args(
     rec_state: u64,
     m: i32,
     has_z: bool,
-) -> xedeek_l0::GdnRecurrentArgs {
+) -> xedeek_l0::GdnRecurrentBatchedParams {
     let cfg = &model.config;
-    xedeek_l0::GdnRecurrentArgs {
+    xedeek_l0::GdnRecurrentBatchedParams {
         qkv_conv: model.ws.gdn_qkv_conv.addr,
-        z: has_z.then_some(model.ws.gdn_z.addr),
+        z: if has_z { model.ws.gdn_z.addr } else { 0 },
         a,
         b,
         a_log: gdn.a_log.addr,
         dt_bias: gdn.dt_bias.addr,
         norm_w: gdn.norm_w.addr,
-        rec_state,
+        rec_src: rec_state,
+        rec_dst: rec_state,
         out: model.ws.gdn_out.addr,
         m,
-        num_k_heads: cfg.gdn_num_k_heads as i32,
         num_v_heads: cfg.gdn_num_v_heads as i32,
         eps: cfg.rms_norm_eps,
         q_scale: 1.0f32 / (cfg.gdn_head_dim as f32).sqrt(),
-        gate_type: cfg.effective_gdn_gate_type(),
+        ..Default::default()
     }
 }
 
-/// Runs `gdn_chunked_prefill` (`use_chunked`) or `gdn_recurrent_step` from a [`xedeek_l0::GdnRecurrentArgs`].
+/// Runs `gdn_chunked_prefill` (`use_chunked`) or `gdn_recurrent_step` from a [`xedeek_l0::GdnRecurrentBatchedParams`].
 pub(crate) fn run_gdn_recurrent(
     model: &mut LoadedModel,
-    args: &xedeek_l0::GdnRecurrentArgs,
+    args: &xedeek_l0::GdnRecurrentBatchedParams,
     use_chunked: bool,
 ) -> Result<(), EngineError> {
+    let (num_k_heads, gate_type) = (
+        model.config.gdn_num_k_heads as i32,
+        model.config.effective_gdn_gate_type(),
+    );
     let (cat, list) = (&model.catalog, model.runtime.compute()?);
     list.set_profile_tag(OP_TAG_GDN_RECURRENT);
     let gdn_k = xedeek_l0::GdnKernels::new(cat);
     if use_chunked {
         gdn_k.gdn_chunked_prefill(
             list,
-            args.qkv_conv,
-            args.z,
-            args.a,
-            args.b,
-            args.a_log,
-            args.dt_bias,
-            args.norm_w,
-            args.rec_state,
-            args.out,
-            args.m,
-            args.num_k_heads,
-            args.num_v_heads,
-            args.eps,
-            args.q_scale,
-            args.gate_type,
+            &xedeek_l0::GdnChunkedPrefillParams {
+                qkv_conv: args.qkv_conv,
+                z: args.z,
+                a: args.a,
+                b: args.b,
+                a_log: args.a_log,
+                dt_bias: args.dt_bias,
+                norm_w: args.norm_w,
+                rec_state: args.rec_src,
+                out: args.out,
+                m: args.m,
+                num_v_heads: args.num_v_heads,
+                eps: args.eps,
+                q_scale: args.q_scale,
+                ..Default::default()
+            },
+            num_k_heads,
+            gate_type,
         )?;
     } else {
-        gdn_k.gdn_recurrent_step(list, args, None, &[])?;
+        gdn_k.gdn_recurrent_step(list, args, num_k_heads, gate_type, None, &[])?;
     }
     Ok(())
 }
@@ -836,38 +858,61 @@ pub(crate) fn run_dense_qsa_kvwrite(
         && model.max_ctx > sparse_budget
         && model.config.qsa_compress > 0;
     let list = model.runtime.compute()?;
-    let base = xedeek_l0::QknormPropeKvwriteArgs {
-        qkv: qkv_addr,
-        q_norm: qsa.q_norm.opt_addr(),
-        k_norm: qsa.k_norm.opt_addr(),
-        rope_cos,
-        rope_sin,
-        q_out: q_rot_addr,
-        kv,
-        m,
-        pos_start_imm: pos_start,
-        pos_start_dev: None,
-        n_heads,
-        n_kv_heads: n_kv,
-        eps,
-    };
     if need_idx_cache {
         xedeek_l0::AttnKernels::new(&model.catalog).qknorm_prope_kvwrite_with_idx(
             list,
-            &base,
-            &xedeek_l0::QsaIdxPrepArgs {
+            &xedeek_l0::QknormPropeKvwriteWithIdxParams {
+                qkv: qkv_addr,
+                q_norm: qsa.q_norm.opt_addr().unwrap_or(0),
+                k_norm: qsa.k_norm.opt_addr().unwrap_or(0),
+                rope_cos,
+                rope_sin,
+                q_out: q_rot_addr,
+                k_pages: kv.k_pages,
+                k_scales: kv.k_scales,
+                v_pages: kv.v_pages,
+                v_scales: kv.v_scales,
+                page_table: kv.page_table,
                 idx_qk_f16: idx_qk_addr,
-                idx_q_norm: qsa.idx_q_norm.opt_addr(),
-                idx_k_norm: qsa.idx_k_norm.opt_addr(),
-                q_idx_out: None,
-                k_idx_cache: k_idx_cache.opt_addr(),
+                idx_q_norm: qsa.idx_q_norm.opt_addr().unwrap_or(0),
+                idx_k_norm: qsa.idx_k_norm.opt_addr().unwrap_or(0),
+                k_idx_cache: k_idx_cache.opt_addr().unwrap_or(0),
+                pos_start_imm: pos_start,
+                n_heads,
+                n_kv_heads: n_kv,
+                m,
                 idx_compress: model.config.qsa_compress as i32,
+                eps,
+                ..Default::default()
             },
             None,
             &[],
         )?;
     } else {
-        xedeek_l0::AttnKernels::new(&model.catalog).qknorm_prope_kvwrite(list, &base, None, &[])?;
+        xedeek_l0::AttnKernels::new(&model.catalog).qknorm_prope_kvwrite(
+            list,
+            &xedeek_l0::QknormPropeKvwriteParams {
+                qkv: qkv_addr,
+                q_norm: qsa.q_norm.opt_addr().unwrap_or(0),
+                k_norm: qsa.k_norm.opt_addr().unwrap_or(0),
+                rope_cos,
+                rope_sin,
+                q_out: q_rot_addr,
+                k_pages: kv.k_pages,
+                k_scales: kv.k_scales,
+                v_pages: kv.v_pages,
+                v_scales: kv.v_scales,
+                page_table: kv.page_table,
+                pos_start_imm: pos_start,
+                n_heads,
+                n_kv_heads: n_kv,
+                eps,
+                ..Default::default()
+            },
+            m,
+            None,
+            &[],
+        )?;
     }
     Ok(())
 }

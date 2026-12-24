@@ -4,8 +4,10 @@
 
 use xedeek_core::ModelConfig;
 use xedeek_l0::{
-    ComputeSink, Event, KernelCatalog, L0Error, L0Result, MoeDownReduceArgs, MoeKernels,
-    Mxfp4Kernels, Nvfp4Kernels, SharedGuFusedArgs,
+    ComputeSink, Event, KernelCatalog, L0Error, L0Result, MoeDownReduceArgs,
+    MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeKernels, MoeM1DownAccumParams,
+    MoeM1GateUpParams, MoeRouter512PrefillParams, MoeRouter512Stage2MetaParams,
+    MoeRouter512Stage2Params, Mxfp4Kernels, Nvfp4Kernels, SharedGuFusedArgs,
 };
 
 use crate::causal_target::ExpertQuant;
@@ -75,90 +77,137 @@ impl Router512Dispatch {
 }
 
 /// Dispatches 512-expert top-K routing across prefill (`8 < m <= 512`), `M=2..=4` fused batch-meta,
+impl Router512Dispatch {
+    fn prefill_params(&self, sm: i32) -> MoeRouter512PrefillParams {
+        MoeRouter512PrefillParams {
+            x: self.x,
+            logits_scratch: self.router_logits,
+            out_ids: self.out_ids,
+            out_wts: self.out_wts,
+            out_k_eff: self.out_keff.unwrap_or(0),
+            shared_gate_w: self.shared_gate_w.unwrap_or(0),
+            mlp_hc_post: self.hc_post.map_or(0, |(b, _)| b),
+            out_shared_hc_post: self.shared_hc_post.unwrap_or(0),
+            m: sm,
+            num_experts: self.num_experts,
+            hidden: self.hidden,
+            top_k: self.top_k,
+            moe_min_k: self.min_k,
+            use_sigmoid: u32::from(self.use_sigmoid),
+            norm_topk_prob: u32::from(self.norm_topk_prob),
+            broadcast_mlp_post: u32::from(self.hc_post.is_some_and(|(_, dhc)| !dhc)),
+            route_scale: self.route_scale,
+            moe_top_p: self.top_p,
+        }
+    }
+
+    fn meta_params(&self, d_slot_row: u64, dm: u64) -> MoeRouter512Stage2MetaParams {
+        let b = self.prefill_params(self.m as i32);
+        MoeRouter512Stage2MetaParams {
+            x: b.x,
+            logits_scratch: b.logits_scratch,
+            out_ids: b.out_ids,
+            out_wts: b.out_wts,
+            out_k_eff: b.out_k_eff,
+            shared_gate_w: b.shared_gate_w,
+            mlp_hc_post: b.mlp_hc_post,
+            out_shared_hc_post: b.out_shared_hc_post,
+            slot_table_layer: d_slot_row,
+            out_batch_meta: dm,
+            num_experts: b.num_experts,
+            hidden: b.hidden,
+            top_k: b.top_k,
+            moe_min_k: b.moe_min_k,
+            use_sigmoid: b.use_sigmoid,
+            norm_topk_prob: b.norm_topk_prob,
+            broadcast_mlp_post: b.broadcast_mlp_post,
+            route_scale: b.route_scale,
+            moe_top_p: b.moe_top_p,
+            pad: 0,
+        }
+    }
+
+    fn stage2_params(
+        &self,
+        off: usize,
+        slot_row: u64,
+        hot_slots: u64,
+        hot_wts: u64,
+    ) -> MoeRouter512Stage2Params {
+        let b = self.prefill_params(0);
+        MoeRouter512Stage2Params {
+            x: self.x + (off * (self.hidden as usize) * 2) as u64,
+            logits_scratch: b.logits_scratch,
+            out_ids: self.out_ids + (off * (self.top_k as usize) * 4) as u64,
+            out_wts: self.out_wts + (off * (self.top_k as usize) * 4) as u64,
+            out_k_eff: self.out_keff.map_or(0, |a| a + (off * 4) as u64),
+            shared_gate_w: b.shared_gate_w,
+            mlp_hc_post: self
+                .hc_post
+                .map_or(0, |(a, dhc)| if dhc { a + (off * 16) as u64 } else { a }),
+            out_shared_hc_post: self.shared_hc_post.map_or(0, |a| a + (off * 16) as u64),
+            slot_table_layer: slot_row,
+            out_hot_slots: hot_slots,
+            out_hot_wts: hot_wts,
+            num_experts: b.num_experts,
+            hidden: b.hidden,
+            top_k: b.top_k,
+            moe_min_k: b.moe_min_k,
+            use_sigmoid: b.use_sigmoid,
+            norm_topk_prob: b.norm_topk_prob,
+            broadcast_mlp_post: b.broadcast_mlp_post,
+            route_scale: b.route_scale,
+            moe_top_p: b.moe_top_p,
+            ..Default::default()
+        }
+    }
+}
+
 /// `M=1` fused hot-pack, and 8-token chunked paths.
 pub(crate) fn dispatch_router_512_topk<S: ComputeSink + ?Sized>(
     cat: &KernelCatalog,
     sink: &mut S,
     d: &Router512Dispatch,
 ) -> L0Result<()> {
-    let bcast = d.hc_post.is_some_and(|(_, dhc)| !dhc);
     let moe = MoeKernels::new(cat);
-    macro_rules! call_router {
-        ($fn:ident, $x:expr, $oi:expr, $ow:expr, $ok:expr, $po:expr, $sp:expr, $($tail:expr),+) => {
-            moe.$fn(
-                sink, $x, d.router_w, d.router_bias, d.router_logits, $oi, $ow, $ok,
-                d.num_experts, d.hidden, d.top_k, d.use_sigmoid, d.norm_topk_prob, d.route_scale,
-                d.top_p, d.min_k, d.shared_gate_w, $po, $sp, $($tail),+
-            )
-        };
-    }
     if let Router512Mode::BatchMeta { d_slot_row, dm } = d.mode {
         if (2..=4).contains(&d.m) {
-            return call_router!(
-                moe_router_512_topk_mb_with_batch_meta,
-                d.x,
-                d.out_ids,
-                d.out_wts,
-                d.out_keff,
-                d.hc_post.map(|(b, _)| b),
-                d.shared_hc_post,
-                bcast,
-                d_slot_row,
-                dm,
+            return moe.moe_router_512_topk_mb_with_batch_meta(
+                sink,
+                d.router_w,
+                d.router_bias,
+                &d.meta_params(d_slot_row, dm),
+                d.m as i32,
                 d.shared_gu,
-                d.m as i32
             );
         }
     }
-    let prefill = matches!(d.mode, Router512Mode::Chunked) && d.m > 8 && d.m <= PREFILL_CHUNK_M;
-    let step = if prefill { d.m } else { 8 };
+    if matches!(d.mode, Router512Mode::Chunked) && d.m > 8 && d.m <= PREFILL_CHUNK_M {
+        return moe.moe_router_512_topk_prefill(
+            sink,
+            d.router_w,
+            d.router_bias,
+            &d.prefill_params(d.m as i32),
+        );
+    }
     let (slot_row, hot_slots, hot_wts) = match d.mode {
         Router512Mode::M1HotPack {
             d_slot_row,
             hot_slots,
             hot_wts,
-        } => (Some(d_slot_row), Some(hot_slots), Some(hot_wts)),
-        Router512Mode::Chunked | Router512Mode::BatchMeta { .. } => (None, None, None),
+        } => (d_slot_row, hot_slots, hot_wts),
+        Router512Mode::Chunked | Router512Mode::BatchMeta { .. } => (0, 0, 0),
     };
-    for off in (0..d.m).step_by(step) {
-        let sm = (d.m - off).min(step) as i32;
-        let x = d.x + (off * (d.hidden as usize) * 2) as u64;
-        let oi = d.out_ids + (off * (d.top_k as usize) * 4) as u64;
-        let ow = d.out_wts + (off * (d.top_k as usize) * 4) as u64;
-        let ok = d.out_keff.map(|b| b + (off * 4) as u64);
-        let po = d
-            .hc_post
-            .map(|(b, dhc)| if dhc { b + (off * 16) as u64 } else { b });
-        let sp = d.shared_hc_post.map(|b| b + (off * 16) as u64);
-        if prefill {
-            call_router!(
-                moe_router_512_topk_prefill,
-                x,
-                oi,
-                ow,
-                ok,
-                po,
-                sp,
-                sm,
-                bcast
-            )?;
-        } else {
-            call_router!(
-                moe_router_512_topk_with_hot_pack,
-                x,
-                oi,
-                ow,
-                ok,
-                po,
-                sp,
-                sm,
-                bcast,
-                slot_row,
-                hot_slots,
-                hot_wts,
-                d.shared_gu
-            )?;
-        }
+    for off in (0..d.m).step_by(8) {
+        let sm = (d.m - off).min(8) as i32;
+        moe.moe_router_512_topk_with_hot_pack(
+            sink,
+            d.router_w,
+            d.router_bias,
+            &d.stage2_params(off, slot_row, hot_slots, hot_wts),
+            sm,
+            d.shared_gu,
+        )?;
     }
     Ok(())
 }
@@ -244,159 +293,91 @@ pub(crate) struct GroupedMoeDispatch {
     pub(crate) inter: i32,
 }
 
-macro_rules! m1_args {
-    (gu $ty:ident, $d:expr, $($f:tt)*) => {
-        xedeek_l0::$ty { x: $d.x, experts_qw: $d.weights.gu_qw, active_expert_ids: $d.active_ids, out_mid: $d.mid, num_active: $d.num_active, inter: $d.inter, hidden: $d.hidden, $($f)* }
-    };
-    (dn $ty:ident, $d:expr, $($f:tt)*) => {
-        xedeek_l0::$ty { x_mid: $d.mid, experts_qw: $d.weights.dn_qw, active_expert_ids: $d.active_ids, active_expert_weights: $d.active_wts, y: $d.y, num_active: $d.num_active, hidden: $d.hidden, inter: $d.inter, residual_add: $d.residual_add, $($f)* }
-    };
-}
-
-macro_rules! grp_args {
-    (gu $ty:ident, $d:expr, $($f:tt)*) => {
-        xedeek_l0::$ty { x: $d.io.x, experts_qw: $d.weights.gu_qw, groups: $d.meta.group_bufs(), out_mid: $d.io.mid, num_groups: $d.meta.num_groups, group_stride: $d.meta.group_stride, inter: $d.inter, hidden: $d.hidden, $($f)* }
-    };
-    (dn $ty:ident, $d:expr, $($f:tt)*) => {
-        xedeek_l0::$ty { x_mid: $d.io.mid, experts_qw: $d.weights.dn_qw, groups: $d.meta.group_bufs(), pair_out_half: $d.io.pair_out, num_groups: $d.meta.num_groups, group_stride: $d.meta.group_stride, hidden: $d.hidden, inter: $d.inter, $($f)* }
-    };
-}
-
 fn unsupported(quant: ExpertQuant, act: MoeActivation) -> L0Error {
     L0Error::InvalidArgument(format!("unsupported MoE activation {act:?} for {quant:?}"))
 }
 
 impl M1MoeDispatch {
-    fn mxfp4_gu<S: ComputeSink + ?Sized>(&self, cat: &KernelCatalog, sink: &mut S) -> L0Result<()> {
-        let k = Mxfp4Kernels::new(cat);
-        match self.activation {
-            MoeActivation::GptOssSwiGlu { alpha, limit } => {
-                let a = m1_args!(gu MoeMxfp4GateUpArgs, self, experts_sc: self.weights.gu_sc, experts_bias: self.biases.gu, alpha, limit);
-                k.moe_mxfp4_gate_up_swiglu(sink, &a, None, &[])
-            }
-            MoeActivation::ClampedRelu2 { clamp_scale } => {
-                let a = m1_args!(gu MoeMxfp4UpRelu2Args, self, experts_sc: self.weights.gu_sc, clamp_scale);
-                k.moe_mxfp4_up_relu2(sink, &a, None, &[])
-            }
-            act @ MoeActivation::SwiGlu { .. } => Err(unsupported(ExpertQuant::Mxfp4G32, act)),
+    #[inline]
+    fn gu_params(&self, act_p0: f32, act_p1: f32) -> MoeM1GateUpParams {
+        MoeM1GateUpParams {
+            x: self.x,
+            experts_qw: self.weights.gu_qw,
+            experts_sc: self.weights.gu_sc,
+            experts_global_scales: self.weights.gu_gs,
+            experts_bias: self.biases.gu.unwrap_or(0),
+            active_expert_ids: self.active_ids,
+            out_mid: self.mid,
+            inter: self.inter,
+            act_p0,
+            act_p1,
+            ..Default::default()
         }
     }
 
-    fn nvfp4_gu<S: ComputeSink + ?Sized>(
-        &self,
-        cat: &KernelCatalog,
-        sink: &mut S,
-        (gate_cap, up_cap): (f32, f32),
-    ) -> L0Result<()> {
-        let a = m1_args!(gu MoeNvfp4GateUpArgs, self, experts_sc: self.weights.gu_sc, experts_global_scales: self.weights.gu_gs, gate_cap, up_cap, split_k: 0);
-        Nvfp4Kernels::new(cat).moe_nvfp4_gate_up_swiglu(sink, &a, None, &[])
-    }
-
-    fn w4_dn<S: ComputeSink + ?Sized>(
-        &self,
-        cat: &KernelCatalog,
-        sink: &mut S,
-        asym: bool,
-        sig: Option<&Event>,
-    ) -> L0Result<()> {
-        let k = MoeKernels::new(cat);
-        if asym {
-            let a = m1_args!(dn MoeW4a16G32AsymDownAccumArgs, self, experts_sm: self.weights.dn_sc, split_k: self.w4_split_k);
-            k.moe_w4a16_g32_asym_down_accum(sink, &a, sig, &[])
-        } else {
-            let a = m1_args!(dn MoeW4a16DownAccumArgs, self, experts_sc: self.weights.dn_sc, split_k: self.w4_split_k);
-            k.moe_w4a16_down_accum(sink, &a, sig, &[])
+    #[inline]
+    fn dn_params(&self) -> MoeM1DownAccumParams {
+        MoeM1DownAccumParams {
+            x_mid: self.mid,
+            experts_qw: self.weights.dn_qw,
+            experts_sc: self.weights.dn_sc,
+            experts_global_scales: self.weights.dn_gs,
+            experts_bias: self.biases.dn.unwrap_or(0),
+            active_expert_ids: self.active_ids,
+            active_expert_weights: self.active_wts,
+            residual_add: self.residual_add.unwrap_or(0),
+            y: self.y,
+            num_active: self.num_active,
+            hidden: self.hidden,
+            inter: self.inter,
+            ..Default::default()
         }
-    }
-
-    fn nvfp4_dn<S: ComputeSink + ?Sized>(
-        &self,
-        cat: &KernelCatalog,
-        sink: &mut S,
-        sig: Option<&Event>,
-    ) -> L0Result<()> {
-        let a = m1_args!(dn MoeNvfp4DownAccumArgs, self, experts_sc: self.weights.dn_sc, experts_global_scales: self.weights.dn_gs, split_k: 0);
-        Nvfp4Kernels::new(cat).moe_nvfp4_down_accum(sink, &a, sig, &[])
-    }
-
-    fn mxfp4_dn<S: ComputeSink + ?Sized>(
-        &self,
-        cat: &KernelCatalog,
-        sink: &mut S,
-        sig: Option<&Event>,
-    ) -> L0Result<()> {
-        let a = m1_args!(dn MoeMxfp4DownAccumArgs, self, experts_sc: self.weights.dn_sc, experts_bias: self.biases.dn);
-        Mxfp4Kernels::new(cat).moe_mxfp4_down_accum(sink, &a, sig, &[])
     }
 }
 
 impl GroupedMoeDispatch {
-    fn mxfp4_gu<S: ComputeSink + ?Sized>(&self, cat: &KernelCatalog, sink: &mut S) -> L0Result<()> {
-        let k = Mxfp4Kernels::new(cat);
-        match self.activation {
-            MoeActivation::GptOssSwiGlu { alpha, limit } => {
-                let a = grp_args!(gu MoeMxfp4GateUpGroupedArgs, self, experts_sc: self.weights.gu_sc, experts_bias: self.biases.gu, alpha, limit);
-                k.moe_mxfp4_gate_up_swiglu_grouped(sink, &a, None, &[])
-            }
-            MoeActivation::ClampedRelu2 { clamp_scale } => {
-                let a = grp_args!(gu MoeMxfp4UpRelu2GroupedArgs, self, experts_sc: self.weights.gu_sc, clamp_scale);
-                k.moe_mxfp4_up_relu2_grouped(sink, &a, None, &[])
-            }
-            act @ MoeActivation::SwiGlu { .. } => Err(unsupported(ExpertQuant::Mxfp4G32, act)),
+    #[inline]
+    fn gu_params(&self, act_p0: f32, act_p1: f32) -> MoeGroupedGateUpParams {
+        MoeGroupedGateUpParams {
+            x: self.io.x,
+            experts_qw: self.weights.gu_qw,
+            experts_sc: self.weights.gu_sc,
+            experts_global_scales: self.weights.gu_gs,
+            experts_bias: self.biases.gu.unwrap_or(0),
+            group_slots: self.meta.slots,
+            group_tok_cnt: self.meta.cnt,
+            group_tok_ids: self.meta.tids,
+            group_pair_ids: self.meta.pids,
+            out_mid: self.io.mid,
+            num_groups: self.meta.num_groups,
+            group_stride: self.meta.group_stride,
+            inter: self.inter,
+            hidden: self.hidden,
+            act_p0,
+            act_p1,
+            ..Default::default()
         }
     }
 
-    fn nvfp4_gu<S: ComputeSink + ?Sized>(
-        &self,
-        cat: &KernelCatalog,
-        sink: &mut S,
-        (gate_cap, up_cap): (f32, f32),
-    ) -> L0Result<()> {
-        let a = grp_args!(gu MoeNvfp4GateUpGroupedArgs, self, experts_sc: self.weights.gu_sc, experts_global_scales: self.weights.gu_gs, gate_cap, up_cap);
-        Nvfp4Kernels::new(cat).moe_nvfp4_gate_up_swiglu_grouped(sink, &a, None, &[])
-    }
-
-    fn w4_asym_gu<S: ComputeSink + ?Sized>(
-        &self,
-        cat: &KernelCatalog,
-        sink: &mut S,
-        (gate_cap, up_cap): (f32, f32),
-    ) -> L0Result<()> {
-        let a = grp_args!(gu MoeW4a16G32AsymGateUpGroupedArgs, self, experts_sm: self.weights.gu_sc, gate_cap, up_cap);
-        MoeKernels::new(cat).moe_w4a16_g32_asym_gate_up_swiglu_grouped(sink, &a, None, &[])
-    }
-
-    fn nvfp4_dn<S: ComputeSink + ?Sized>(
-        &self,
-        cat: &KernelCatalog,
-        sink: &mut S,
-        r: &MoeDownReduceArgs,
-        sig: Option<&Event>,
-    ) -> L0Result<()> {
-        let s1 = grp_args!(dn MoeNvfp4DownGroupedStage1Args, self, experts_sc: self.weights.dn_sc, experts_global_scales: self.weights.dn_gs);
-        Nvfp4Kernels::new(cat).moe_nvfp4_down_grouped_accum(sink, &s1, r, sig, &[])
-    }
-
-    fn w4_asym_dn<S: ComputeSink + ?Sized>(
-        &self,
-        cat: &KernelCatalog,
-        sink: &mut S,
-        r: &MoeDownReduceArgs,
-        sig: Option<&Event>,
-    ) -> L0Result<()> {
-        let s1 = grp_args!(dn MoeW4a16G32AsymDownGroupedStage1Args, self, experts_sm: self.weights.dn_sc);
-        MoeKernels::new(cat).moe_w4a16_g32_asym_down_grouped_accum(sink, &s1, r, sig, &[])
-    }
-
-    fn mxfp4_dn<S: ComputeSink + ?Sized>(
-        &self,
-        cat: &KernelCatalog,
-        sink: &mut S,
-        r: &MoeDownReduceArgs,
-        sig: Option<&Event>,
-    ) -> L0Result<()> {
-        let s1 = grp_args!(dn MoeMxfp4DownGroupedStage1Args, self, experts_sc: self.weights.dn_sc, experts_bias: self.biases.dn);
-        Mxfp4Kernels::new(cat).moe_mxfp4_down_grouped_accum(sink, &s1, r, sig, &[])
+    #[inline]
+    fn dn_params(&self) -> MoeGroupedDownStage1Params {
+        MoeGroupedDownStage1Params {
+            x_mid: self.io.mid,
+            experts_qw: self.weights.dn_qw,
+            experts_sc: self.weights.dn_sc,
+            experts_global_scales: self.weights.dn_gs,
+            experts_bias: self.biases.dn.unwrap_or(0),
+            group_slots: self.meta.slots,
+            group_tok_cnt: self.meta.cnt,
+            group_pair_ids: self.meta.pids,
+            group_tok_wts: self.meta.wts,
+            pair_out_half: self.io.pair_out,
+            num_groups: self.meta.num_groups,
+            group_stride: self.meta.group_stride,
+            hidden: self.hidden,
+            inter: self.inter,
+            ..Default::default()
+        }
     }
 }
 
@@ -406,36 +387,65 @@ pub(crate) fn dispatch_moe_gu_m1<S: ComputeSink + ?Sized>(
     sink: &mut S,
     d: &M1MoeDispatch,
 ) -> L0Result<()> {
-    let w = d.weights;
     match (d.quants.0, d.activation) {
-        (ExpertQuant::W3A16G64, MoeActivation::SwiGlu { gate_cap, up_cap }) => {
-            let a = m1_args!(gu MoeW3a16GateUpArgs, d, experts_sc: w.gu_sc, gate_cap, up_cap, split_k: 0);
-            MoeKernels::new(cat).moe_w3a16_gate_up_swiglu(sink, &a, None, &[])
-        }
+        (ExpertQuant::W3A16G64, MoeActivation::SwiGlu { gate_cap, up_cap }) => MoeKernels::new(cat)
+            .moe_w3a16_gate_up_swiglu(
+                sink,
+                &d.gu_params(gate_cap, up_cap),
+                (d.num_active, d.hidden),
+                0,
+                None,
+                &[],
+            ),
         (ExpertQuant::W4A16G128, MoeActivation::SwiGlu { gate_cap, up_cap }) => {
             MoeKernels::new(cat).moe_w4a16_gate_up_swiglu(
                 sink,
-                d.x,
-                w.gu_qw,
-                w.gu_sc,
-                d.active_ids,
-                d.mid,
+                &d.gu_params(gate_cap, up_cap),
                 d.num_active,
-                d.inter,
                 d.hidden,
-                gate_cap,
-                up_cap,
                 0,
             )
         }
         (ExpertQuant::W4A16G32Asym, MoeActivation::SwiGlu { gate_cap, up_cap }) => {
-            let a = m1_args!(gu MoeW4a16G32AsymGateUpArgs, d, experts_sm: w.gu_sc, gate_cap, up_cap, split_k: 0);
-            MoeKernels::new(cat).moe_w4a16_g32_asym_gate_up_swiglu(sink, &a, None, &[])
+            MoeKernels::new(cat).moe_w4a16_g32_asym_gate_up_swiglu(
+                sink,
+                &d.gu_params(gate_cap, up_cap),
+                (d.num_active, d.hidden),
+                0,
+                None,
+                &[],
+            )
         }
         (ExpertQuant::Nvfp4G16, MoeActivation::SwiGlu { gate_cap, up_cap }) => {
-            d.nvfp4_gu(cat, sink, (gate_cap, up_cap))
+            Nvfp4Kernels::new(cat).moe_nvfp4_gate_up_swiglu(
+                sink,
+                &d.gu_params(gate_cap, up_cap),
+                (d.num_active, d.hidden),
+                0,
+                None,
+                &[],
+            )
         }
-        (ExpertQuant::Mxfp4G32, _) => d.mxfp4_gu(cat, sink),
+        (ExpertQuant::Mxfp4G32, MoeActivation::GptOssSwiGlu { alpha, limit }) => {
+            Mxfp4Kernels::new(cat).moe_mxfp4_gate_up_swiglu(
+                sink,
+                &d.gu_params(alpha, limit),
+                d.num_active,
+                d.hidden,
+                None,
+                &[],
+            )
+        }
+        (ExpertQuant::Mxfp4G32, MoeActivation::ClampedRelu2 { clamp_scale }) => {
+            Mxfp4Kernels::new(cat).moe_mxfp4_up_relu2(
+                sink,
+                &d.gu_params(clamp_scale, 0.0),
+                d.num_active,
+                d.hidden,
+                None,
+                &[],
+            )
+        }
         (q, act) => Err(unsupported(q, act)),
     }
 }
@@ -447,6 +457,7 @@ pub(crate) fn dispatch_moe_dn_m1<S: ComputeSink + ?Sized>(
     d: &M1MoeDispatch,
     signal: Option<&Event>,
 ) -> L0Result<()> {
+    let p = d.dn_params();
     match d.quants.1 {
         ExpertQuant::W3A16G64 => {
             if signal.is_some() {
@@ -454,26 +465,18 @@ pub(crate) fn dispatch_moe_dn_m1<S: ComputeSink + ?Sized>(
                     "moe_w3a16_down_accum does not support signal events".into(),
                 ));
             }
-            MoeKernels::new(cat).moe_w3a16_down_accum(
-                sink,
-                d.mid,
-                d.weights.dn_qw,
-                d.weights.dn_sc,
-                d.active_ids,
-                d.active_wts,
-                d.y,
-                d.num_active,
-                d.hidden,
-                d.inter,
-                d.residual_add,
-                0,
-            )
+            MoeKernels::new(cat).moe_w3a16_down_accum(sink, &p, 0)
         }
-        ExpertQuant::W4A16G128 | ExpertQuant::W4A16G32Asym => {
-            d.w4_dn(cat, sink, d.quants.1 == ExpertQuant::W4A16G32Asym, signal)
+        ExpertQuant::W4A16G128 => {
+            MoeKernels::new(cat).moe_w4a16_down_accum(sink, &p, d.w4_split_k, signal, &[])
         }
-        ExpertQuant::Nvfp4G16 => d.nvfp4_dn(cat, sink, signal),
-        ExpertQuant::Mxfp4G32 => d.mxfp4_dn(cat, sink, signal),
+        ExpertQuant::W4A16G32Asym => {
+            MoeKernels::new(cat).moe_w4a16_g32_asym_down_accum(sink, &p, d.w4_split_k, signal, &[])
+        }
+        ExpertQuant::Nvfp4G16 => {
+            Nvfp4Kernels::new(cat).moe_nvfp4_down_accum(sink, &p, 0, signal, &[])
+        }
+        ExpertQuant::Mxfp4G32 => Mxfp4Kernels::new(cat).moe_mxfp4_down_accum(sink, &p, signal, &[]),
     }
 }
 
@@ -483,35 +486,31 @@ pub(crate) fn dispatch_moe_gu_grouped<S: ComputeSink + ?Sized>(
     sink: &mut S,
     d: &GroupedMoeDispatch,
 ) -> L0Result<()> {
-    let (w, m) = (d.weights, d.meta);
     match (d.quants.0, d.activation) {
-        (ExpertQuant::Nvfp4G16, MoeActivation::SwiGlu { gate_cap, up_cap }) => {
-            d.nvfp4_gu(cat, sink, (gate_cap, up_cap))
-        }
-        (ExpertQuant::W4A16G32Asym, MoeActivation::SwiGlu { gate_cap, up_cap }) => {
-            d.w4_asym_gu(cat, sink, (gate_cap, up_cap))
-        }
+        (ExpertQuant::Nvfp4G16, MoeActivation::SwiGlu { gate_cap, up_cap }) => Nvfp4Kernels::new(
+            cat,
+        )
+        .moe_nvfp4_gate_up_swiglu_grouped(sink, &d.gu_params(gate_cap, up_cap), None, &[]),
+        (ExpertQuant::W4A16G32Asym, MoeActivation::SwiGlu { gate_cap, up_cap }) => MoeKernels::new(
+            cat,
+        )
+        .moe_w4a16_g32_asym_gate_up_swiglu_grouped(sink, &d.gu_params(gate_cap, up_cap), None, &[]),
         (
             ExpertQuant::W3A16G64 | ExpertQuant::W4A16G128,
             MoeActivation::SwiGlu { gate_cap, up_cap },
         ) => MoeKernels::new(cat).moe_gate_up_swiglu_grouped(
             sink,
             d.quants.0 == ExpertQuant::W3A16G64,
-            d.io.x,
-            w.gu_qw,
-            w.gu_sc,
-            m.slots,
-            m.cnt,
-            m.tids,
-            m.pids,
-            d.io.mid,
-            m.num_groups,
-            d.inter,
-            d.hidden,
-            gate_cap,
-            up_cap,
+            &d.gu_params(gate_cap, up_cap),
         ),
-        (ExpertQuant::Mxfp4G32, _) => d.mxfp4_gu(cat, sink),
+        (ExpertQuant::Mxfp4G32, MoeActivation::GptOssSwiGlu { alpha, limit }) => Mxfp4Kernels::new(
+            cat,
+        )
+        .moe_mxfp4_gate_up_swiglu_grouped(sink, &d.gu_params(alpha, limit), None, &[]),
+        (ExpertQuant::Mxfp4G32, MoeActivation::ClampedRelu2 { clamp_scale }) => Mxfp4Kernels::new(
+            cat,
+        )
+        .moe_mxfp4_up_relu2_grouped(sink, &d.gu_params(clamp_scale, 0.0), None, &[]),
         (q, act) => Err(unsupported(q, act)),
     }
 }
@@ -523,20 +522,24 @@ pub(crate) fn dispatch_moe_dn_grouped<S: ComputeSink + ?Sized>(
     d: &GroupedMoeDispatch,
     signal: Option<&Event>,
 ) -> L0Result<()> {
-    let (w, m) = (d.weights, d.meta);
+    let s1 = d.dn_params();
     let r = MoeDownReduceArgs {
         pair_out_half: d.io.pair_out,
-        tok_hot_cnt: m.hcnt,
-        tok_hot_pair_ids: m.hpids,
+        tok_hot_cnt: d.meta.hcnt,
+        tok_hot_pair_ids: d.meta.hpids,
         y: d.io.y,
         m: d.m,
-        top_k: m.tok_pair_stride,
+        top_k: d.meta.tok_pair_stride,
         hidden: d.hidden,
         residual_add: d.io.residual_add,
     };
     match d.quants.1 {
-        ExpertQuant::Nvfp4G16 => d.nvfp4_dn(cat, sink, &r, signal),
-        ExpertQuant::W4A16G32Asym => d.w4_asym_dn(cat, sink, &r, signal),
+        ExpertQuant::Nvfp4G16 => {
+            Nvfp4Kernels::new(cat).moe_nvfp4_down_grouped_accum(sink, &s1, &r, signal, &[])
+        }
+        ExpertQuant::W4A16G32Asym => {
+            MoeKernels::new(cat).moe_w4a16_g32_asym_down_grouped_accum(sink, &s1, &r, signal, &[])
+        }
         ExpertQuant::W3A16G64 | ExpertQuant::W4A16G128 => {
             if signal.is_some() {
                 return Err(L0Error::InvalidArgument(
@@ -546,26 +549,13 @@ pub(crate) fn dispatch_moe_dn_grouped<S: ComputeSink + ?Sized>(
             MoeKernels::new(cat).moe_down_grouped_accum(
                 sink,
                 d.quants.1 == ExpertQuant::W3A16G64,
-                d.io.mid,
-                w.dn_qw,
-                w.dn_sc,
-                m.slots,
-                m.cnt,
-                m.pids,
-                m.wts,
-                m.hcnt,
-                m.hpids,
-                d.io.pair_out,
-                d.io.y,
-                d.m,
-                m.tok_pair_stride,
-                m.num_groups,
-                d.hidden,
-                d.inter,
-                d.io.residual_add,
+                &s1,
+                &r,
             )
         }
-        ExpertQuant::Mxfp4G32 => d.mxfp4_dn(cat, sink, &r, signal),
+        ExpertQuant::Mxfp4G32 => {
+            Mxfp4Kernels::new(cat).moe_mxfp4_down_grouped_accum(sink, &s1, &r, signal, &[])
+        }
     }
 }
 

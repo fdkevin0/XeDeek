@@ -4,7 +4,7 @@ use crate::catalog::ComputeSink;
 use crate::error::L0Result;
 use crate::event::Event;
 use crate::hot_kernels::HotKernel;
-use crate::moe_ops::{MoeDownReduceArgs, MoeGroupBufs, MoeKernels};
+use crate::moe_ops::{MoeDownReduceArgs, MoeKernels};
 use crate::ops_common::{
     ceil_div, check_moe_dims, check_moe_grouped_dims, wg_tiles_slm, SplitKPolicy,
 };
@@ -12,80 +12,7 @@ use crate::pack::pod_abi::{
     MoeDownSconvResParams, MoeGroupedDownStage1Params, MoeGroupedGateUpParams,
     MoeM1DownAccumParams, MoeM1GateUpParams,
 };
-use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
-
-define_args! {
-    /// Typed arguments for [`Nvfp4Kernels::moe_nvfp4_gate_up_swiglu`].
-    pub struct MoeNvfp4GateUpArgs {
-        "Input activations `[hidden]` FP16." x: u64,
-        "Packed expert gate+up NVFP4 weights." experts_qw: u64,
-        "Expert FP8 block scales." experts_sc: u64,
-        "Per-expert global FP32 scales." experts_global_scales: u64,
-        "Active expert slot IDs `[num_active]`." active_expert_ids: u64,
-        "Output intermediate activations `[num_active, inter]` FP16." out_mid: u64,
-        "Active expert count (`> 0`)." num_active: i32,
-        "Intermediate width (`> 0`, `% 16 == 0`)." inter: i32,
-        "Hidden width (`> 0`, `% 64 == 0`)." hidden: i32,
-        "Optional gate softcap (`0.0` = disabled)." gate_cap: f32,
-        "Optional up softcap (`0.0` = disabled)." up_cap: f32,
-        "Split-K override (`<= 0` = auto)." split_k: i32,
-    }
-
-    /// Typed arguments for [`Nvfp4Kernels::moe_nvfp4_down_accum`].
-    pub struct MoeNvfp4DownAccumArgs {
-        "Input intermediate activations `[num_active, inter]` FP16." x_mid: u64,
-        "Packed expert down NVFP4 weights." experts_qw: u64,
-        "Expert FP8 block scales." experts_sc: u64,
-        "Per-expert global FP32 scales." experts_global_scales: u64,
-        "Active expert slot IDs `[num_active]`." active_expert_ids: u64,
-        "Active expert routing weights `[num_active]` FP32." active_expert_weights: u64,
-        "Output hidden states `[hidden]` FP16." y: u64,
-        "Active expert count (`> 0`)." num_active: i32,
-        "Hidden width (`> 0`, `% 16 == 0`)." hidden: i32,
-        "Intermediate width (`> 0`, `% 64 == 0`)." inter: i32,
-        "Optional residual add `[hidden]` FP16." residual_add: Option<u64>,
-        "Split-K override (`<= 0` = auto)." split_k: i32,
-    }
-
-    /// Typed arguments for [`Nvfp4Kernels::moe_nvfp4_down_sconv_res`].
-    pub struct MoeNvfp4DownSconvResArgs {
-        "Base down-projection arguments (`y` is `out`, `residual_add` is `res_in`)." down: MoeNvfp4DownAccumArgs,
-        "Static 4-tap convolution weights `[4, hidden]` FP16." w_static: u64,
-        "4-slot static-conv ring buffer `[4, hidden]` FP16." ring: u64,
-        "Immediate ring position." pos_imm: i32,
-        "Optional device-side position override." pos_dev: Option<u64>,
-    }
-
-    /// Typed arguments for [`Nvfp4Kernels::moe_nvfp4_gate_up_swiglu_grouped`].
-    pub struct MoeNvfp4GateUpGroupedArgs {
-        "Input activations `[m, hidden]` FP16." x: u64,
-        "Packed expert gate+up NVFP4 weights." experts_qw: u64,
-        "Expert FP8 block scales." experts_sc: u64,
-        "Per-expert global FP32 scales." experts_global_scales: u64,
-        "Grouped-batch metadata pointers." groups: MoeGroupBufs,
-        "Output intermediate activations FP16." out_mid: u64,
-        "Active expert group count (`> 0`)." num_groups: i32,
-        "Group token list stride (`> 0`)." group_stride: i32,
-        "Intermediate width (`> 0`, `% 16 == 0`)." inter: i32,
-        "Hidden width (`> 0`, `% 64 == 0`)." hidden: i32,
-        "Optional gate softcap (`0.0` = disabled)." gate_cap: f32,
-        "Optional up softcap (`0.0` = disabled)." up_cap: f32,
-    }
-
-    /// Typed arguments for [`Nvfp4Kernels::moe_nvfp4_down_grouped_stage1`].
-    pub struct MoeNvfp4DownGroupedStage1Args {
-        "Input intermediate activations FP16." x_mid: u64,
-        "Packed expert down NVFP4 weights." experts_qw: u64,
-        "Expert FP8 block scales." experts_sc: u64,
-        "Per-expert global FP32 scales." experts_global_scales: u64,
-        "Grouped-batch metadata pointers." groups: MoeGroupBufs,
-        "Output per-pair partial buffer FP16." pair_out_half: u64,
-        "Active expert group count (`> 0`)." num_groups: i32,
-        "Group token list stride (`> 0`)." group_stride: i32,
-        "Hidden width (`> 0`, `% 16 == 0`)." hidden: i32,
-        "Intermediate width (`> 0`, `% 64 == 0`)." inter: i32,
-    }
-}
+use crate::{define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
 define_kernel_facade!(
     /// Zero-cost borrowed facade for native `NVFP4_G16` dense linear and MoE expert kernels.
@@ -159,40 +86,34 @@ impl Nvfp4Kernels<'_> {
     pub fn moe_nvfp4_gate_up_swiglu<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &MoeNvfp4GateUpArgs,
+        p: &MoeM1GateUpParams,
+        dims: (i32, i32),
+        split_k: i32,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        check_moe_dims(
-            "moe_nvfp4_gate_up_swiglu",
-            p.num_active,
-            p.inter,
-            p.hidden,
-            64,
-        )?;
-        let num_kb = p.hidden / 64;
-        let sk = SplitKPolicy::moe_gu_nvfp4(num_kb, p.split_k);
-        let softcap = p.gate_cap > 0.0 || p.up_cap > 0.0;
+        let (num_active, hidden) = dims;
+        check_moe_dims("moe_nvfp4_gate_up_swiglu", num_active, p.inter, hidden, 64)?;
+        let num_kb = hidden / 64;
+        let sk = SplitKPolicy::moe_gu_nvfp4(num_kb, split_k);
+        let softcap = p.act_p0 > 0.0 || p.act_p1 > 0.0;
         let sk_idx = HotKernel::moe_gu_sk_idx(sk).unwrap_or(0);
         let wg_tiles = if sk == 1 { 32 } else { 16 / sk };
-        let (num_tiles, total_tiles) = (p.inter / 16, p.num_active * (p.inter / 16));
-        let params = MoeM1GateUpParams {
-            x: p.x,
-            experts_qw: p.experts_qw,
-            experts_sc: p.experts_sc,
-            experts_global_scales: p.experts_global_scales,
-            active_expert_ids: p.active_expert_ids,
-            out_mid: p.out_mid,
-            expert_qw_stride: ((2 * p.inter) as u64) * (p.hidden as u64) / 8,
-            expert_sc_stride: ((2 * p.inter) as u64) * ((p.hidden / 16) as u64),
-            num_tiles,
-            total_tiles,
-            num_k_groups: num_kb,
-            inter: p.inter,
-            act_p0: if softcap { p.gate_cap } else { 0.0 },
-            act_p1: if softcap { p.up_cap } else { 0.0 },
-            ..Default::default()
-        };
+        let (num_tiles, total_tiles) = (p.inter / 16, num_active * (p.inter / 16));
+        let mut params = *p;
+        params.experts_bias = 0;
+        params.expert_bias_stride = 0;
+        params.expert_qw_stride = ((2 * p.inter) as u64) * (hidden as u64) / 8;
+        params.expert_sc_stride = ((2 * p.inter) as u64) * ((hidden / 16) as u64);
+        params.num_tiles = num_tiles;
+        params.total_tiles = total_tiles;
+        params.num_k_groups = num_kb;
+        params.padded_k_groups = 0;
+        if !softcap {
+            params.act_p0 = 0.0;
+            params.act_p1 = 0.0;
+        }
+        params.pad = 0;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeNvfp4GateUpSwiglu { sk_idx, softcap },
             1d((wg_tiles * sk) as u32, ceil_div(total_tiles, wg_tiles) as u32),
@@ -205,31 +126,21 @@ impl Nvfp4Kernels<'_> {
     pub fn moe_nvfp4_down_accum<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &MoeNvfp4DownAccumArgs,
+        p: &MoeM1DownAccumParams,
+        split_k: i32,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
         check_moe_dims("moe_nvfp4_down_accum", p.num_active, p.hidden, p.inter, 64)?;
         let (num_kb, sk, sk_idx, wg_tiles, num_n_tiles) =
-            nvfp4_down_geometry(p.hidden, p.inter, p.split_k);
-        let params = MoeM1DownAccumParams {
-            x_mid: p.x_mid,
-            experts_qw: p.experts_qw,
-            experts_sc: p.experts_sc,
-            experts_global_scales: p.experts_global_scales,
-            active_expert_ids: p.active_expert_ids,
-            active_expert_weights: p.active_expert_weights,
-            residual_add: p.residual_add.unwrap_or(0),
-            y: p.y,
-            expert_qw_stride: (p.hidden as u64) * (p.inter as u64) / 8,
-            expert_sc_stride: (p.hidden as u64) * ((p.inter / 16) as u64),
-            num_k_groups: num_kb,
-            num_n_tiles,
-            num_active: p.num_active,
-            hidden: p.hidden,
-            inter: p.inter,
-            ..Default::default()
-        };
+            nvfp4_down_geometry(p.hidden, p.inter, split_k);
+        let mut params = *p;
+        params.experts_bias = 0;
+        params.expert_qw_stride = (p.hidden as u64) * (p.inter as u64) / 8;
+        params.expert_sc_stride = (p.hidden as u64) * ((p.inter / 16) as u64);
+        params.num_k_groups = num_kb;
+        params.padded_k_groups = 0;
+        params.num_n_tiles = num_n_tiles;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeNvfp4DownAccum { sk_idx },
             1d((wg_tiles * 8 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
@@ -242,11 +153,11 @@ impl Nvfp4Kernels<'_> {
     pub fn moe_nvfp4_down_sconv_res<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        a: &MoeNvfp4DownSconvResArgs,
+        p: &MoeDownSconvResParams,
+        split_k: i32,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
-        let p = &a.down;
         check_moe_dims(
             "moe_nvfp4_down_sconv_res",
             p.num_active,
@@ -255,28 +166,12 @@ impl Nvfp4Kernels<'_> {
             64,
         )?;
         let (num_kb, sk, sk_idx, wg_tiles, num_n_tiles) =
-            nvfp4_down_geometry(p.hidden, p.inter, p.split_k);
-        let params = MoeDownSconvResParams {
-            x_mid: p.x_mid,
-            experts_qw: p.experts_qw,
-            experts_sc: p.experts_sc,
-            experts_global_scales: p.experts_global_scales,
-            active_expert_ids: p.active_expert_ids,
-            active_expert_weights: p.active_expert_weights,
-            w_static: a.w_static,
-            ring: a.ring,
-            res_in: p.residual_add.unwrap_or(0),
-            out: p.y,
-            pos_dev: a.pos_dev.unwrap_or(0),
-            expert_qw_stride: (p.hidden as u64) * (p.inter as u64) / 8,
-            expert_sc_stride: (p.hidden as u64) * ((p.inter / 16) as u64),
-            num_k_groups: num_kb,
-            num_n_tiles,
-            num_active: p.num_active,
-            hidden: p.hidden,
-            inter: p.inter,
-            pos_imm: a.pos_imm,
-        };
+            nvfp4_down_geometry(p.hidden, p.inter, split_k);
+        let mut params = *p;
+        params.expert_qw_stride = (p.hidden as u64) * (p.inter as u64) / 8;
+        params.expert_sc_stride = (p.hidden as u64) * ((p.inter / 16) as u64);
+        params.num_k_groups = num_kb;
+        params.num_n_tiles = num_n_tiles;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeNvfp4DownSconvRes { sk_idx },
             1d((wg_tiles * 8 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
@@ -289,7 +184,7 @@ impl Nvfp4Kernels<'_> {
     pub fn moe_nvfp4_gate_up_swiglu_grouped<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &MoeNvfp4GateUpGroupedArgs,
+        p: &MoeGroupedGateUpParams,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
@@ -301,33 +196,24 @@ impl Nvfp4Kernels<'_> {
             p.hidden,
             64,
         )?;
-        let softcap = p.gate_cap > 0.0 || p.up_cap > 0.0;
+        let softcap = p.act_p0 > 0.0 || p.act_p1 > 0.0;
         let num_tiles = p.inter / 16;
         let wgs_per_group = ceil_div(num_tiles, 16);
-        let params = MoeGroupedGateUpParams {
-            x: p.x,
-            experts_qw: p.experts_qw,
-            experts_sc: p.experts_sc,
-            experts_global_scales: p.experts_global_scales,
-            group_slots: p.groups.slots,
-            group_tok_cnt: p.groups.tok_cnt,
-            group_tok_ids: p.groups.tok_ids,
-            group_pair_ids: p.groups.pair_ids,
-            out_mid: p.out_mid,
-            expert_qw_stride: ((2 * p.inter) as u64) * (p.hidden as u64) / 8,
-            expert_sc_stride: ((2 * p.inter) as u64) * ((p.hidden / 16) as u64),
-            wgs_per_group,
-            m_chunks: 1,
-            num_groups: p.num_groups,
-            group_stride: p.group_stride,
-            num_tiles,
-            num_k_groups: p.hidden / 64,
-            inter: p.inter,
-            hidden: p.hidden,
-            act_p0: if softcap { p.gate_cap } else { 0.0 },
-            act_p1: if softcap { p.up_cap } else { 0.0 },
-            ..Default::default()
-        };
+        let mut params = *p;
+        params.experts_bias = 0;
+        params.expert_bias_stride = 0;
+        params.expert_qw_stride = ((2 * p.inter) as u64) * (p.hidden as u64) / 8;
+        params.expert_sc_stride = ((2 * p.inter) as u64) * ((p.hidden / 16) as u64);
+        params.wgs_per_group = wgs_per_group;
+        params.m_chunks = 1;
+        params.k_merge = 0;
+        params.num_tiles = num_tiles;
+        params.num_k_groups = p.hidden / 64;
+        params.padded_k_groups = 0;
+        if !softcap {
+            params.act_p0 = 0.0;
+            params.act_p1 = 0.0;
+        }
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeNvfp4GateUpSwigluGrouped { softcap },
             1d(16, (p.num_groups * wgs_per_group) as u32),
@@ -340,7 +226,7 @@ impl Nvfp4Kernels<'_> {
     pub fn moe_nvfp4_down_grouped_stage1<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        p: &MoeNvfp4DownGroupedStage1Args,
+        p: &MoeGroupedDownStage1Params,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
@@ -354,28 +240,16 @@ impl Nvfp4Kernels<'_> {
         )?;
         let num_n_tiles = p.hidden / 16;
         let wgs_per_group = ceil_div(num_n_tiles, 16);
-        let params = MoeGroupedDownStage1Params {
-            x_mid: p.x_mid,
-            experts_qw: p.experts_qw,
-            experts_sc: p.experts_sc,
-            experts_global_scales: p.experts_global_scales,
-            group_slots: p.groups.slots,
-            group_tok_cnt: p.groups.tok_cnt,
-            group_pair_ids: p.groups.pair_ids,
-            group_tok_wts: p.groups.tok_wts,
-            pair_out_half: p.pair_out_half,
-            expert_qw_stride: (p.hidden as u64) * (p.inter as u64) / 8,
-            expert_sc_stride: (p.hidden as u64) * ((p.inter / 16) as u64),
-            wgs_per_group,
-            m_chunks: 1,
-            num_groups: p.num_groups,
-            group_stride: p.group_stride,
-            num_n_tiles,
-            num_k_groups: p.inter / 64,
-            hidden: p.hidden,
-            inter: p.inter,
-            ..Default::default()
-        };
+        let mut params = *p;
+        params.experts_bias = 0;
+        params.expert_qw_stride = (p.hidden as u64) * (p.inter as u64) / 8;
+        params.expert_sc_stride = (p.hidden as u64) * ((p.inter / 16) as u64);
+        params.wgs_per_group = wgs_per_group;
+        params.m_chunks = 1;
+        params.k_merge = 0;
+        params.num_n_tiles = num_n_tiles;
+        params.num_k_groups = p.inter / 64;
+        params.padded_k_groups = 0;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeNvfp4DownGroupedStage1,
             1d(16, (p.num_groups * wgs_per_group) as u32),
@@ -388,7 +262,7 @@ impl Nvfp4Kernels<'_> {
     pub fn moe_nvfp4_down_grouped_accum<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        s1: &MoeNvfp4DownGroupedStage1Args,
+        s1: &MoeGroupedDownStage1Params,
         s2: &MoeDownReduceArgs,
         signal: Option<&Event>,
         wait: &[&Event],

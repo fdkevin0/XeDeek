@@ -3,11 +3,11 @@
 
 use xedeek_core::TensorDType;
 use xedeek_l0::{
-    AttnPrepStoreQ8Args, ControllerV2Args, DepthNormArgs, DeviceArena, ImmediateList,
-    InklingF16SoftcapArgmaxArgs, InklingMoeDownSconvResArgs, InklingMoeGateUpSwigluArgs,
-    InklingMoeRouterTopkArgs, InklingOProjSconvResArgs, InklingQrgsKvW4a16Args,
-    InklingSconvResBatchedArgs, LoopKernels, SwaAttnParams, INKLING_CROSS_PASS_RANK,
-    INKLING_SCONV_RING_SLOTS,
+    DeviceArena, ImmediateList, InklingAttnPrepStoreQ8Params, InklingControllerV2Params,
+    InklingDepthNormParams, InklingF16SoftcapArgmaxArgs, InklingMoeRouterTopkParams,
+    InklingOProjSconvResArgs, InklingQrgsKvW4a16Params, InklingSconvResBatchedArgs, LoopKernels,
+    MoeDownSconvResParams, MoeM1GateUpParams, SwaAttnDecodeParams, SwaAttnVerifyParams,
+    INKLING_CROSS_PASS_RANK, INKLING_SCONV_RING_SLOTS,
 };
 
 use crate::causal_target::{DevSlice, ExpertQuant, MAX_VERIFY_M};
@@ -481,15 +481,15 @@ impl InklingRunner {
         )?;
         LoopKernels::new(&self.catalog).inkling_depth_norm(
             list,
-            &DepthNormArgs {
+            &InklingDepthNormParams {
                 x: self.ws.d_residual.addr,
-                out0: Some(self.ws.d_prior_last.addr),
+                out0: self.ws.d_prior_last.addr,
                 n_out: 1,
                 hidden: hidden as i32,
                 eps: self.cfg.rms_norm_eps,
-                batch_m: m as i32,
                 ..Default::default()
             },
+            m as i32,
         )?;
         copy_ws_d2d(
             &mut self.workspace_arena,
@@ -533,23 +533,24 @@ impl InklingRunner {
         let list = self.runtime.compute()?;
         LoopKernels::new(&self.catalog).inkling_depth_norm(
             list,
-            &DepthNormArgs {
+            &InklingDepthNormParams {
                 x: self.ws.d_residual.addr,
-                blocks: Some(self.ws.d_block_states.addr),
+                blocks: self.ws.d_block_states.addr,
                 n_blocks: block_count as i32,
-                queries: (phys_l > 0).then_some(lw.attnres_q.addr),
-                norm0: stream.norm0,
-                norm1: stream.norm1,
-                norm2: stream.norm2,
-                out0: stream.out0,
-                out1: stream.out1,
-                out2: stream.out2,
-                partial_out,
+                queries: if phys_l > 0 { lw.attnres_q.addr } else { 0 },
+                norm0: stream.norm0.unwrap_or(0),
+                norm1: stream.norm1.unwrap_or(0),
+                norm2: stream.norm2.unwrap_or(0),
+                out0: stream.out0.unwrap_or(0),
+                out1: stream.out1.unwrap_or(0),
+                out2: stream.out2.unwrap_or(0),
+                partial_out: partial_out.unwrap_or(0),
                 n_out: stream.n_out,
                 hidden: hidden as i32,
                 eps: self.cfg.rms_norm_eps,
-                batch_m: step.m as i32,
+                ..Default::default()
             },
+            step.m as i32,
         )?;
         Ok(())
     }
@@ -576,48 +577,47 @@ impl InklingRunner {
         let list = self.runtime.compute()?;
         LoopKernels::new(&self.catalog).inkling_controller_v2(
             list,
-            &ControllerV2Args {
+            &InklingControllerV2Params {
                 x0,
-                x1: Some(x1),
-                x2: Some(x2),
+                x1,
+                x2,
                 saved: self.ws.d_saved.addr,
                 prior_last: self.ws.d_prior_last.addr,
                 cp_q0: self.d_cross_pass_q.offset_bytes(2 * loc * hidden * 4).addr,
-                cp_q1: Some(
-                    self.d_cross_pass_kv_q
-                        .offset_bytes(2 * loc * hidden * 4)
-                        .addr,
-                ),
-                cp_q2: Some(
-                    self.d_cross_pass_kv_q
-                        .offset_bytes((2 * loc + 1) * hidden * 4)
-                        .addr,
-                ),
+                cp_q1: self
+                    .d_cross_pass_kv_q
+                    .offset_bytes(2 * loc * hidden * 4)
+                    .addr,
+                cp_q2: self
+                    .d_cross_pass_kv_q
+                    .offset_bytes((2 * loc + 1) * hidden * 4)
+                    .addr,
                 w_down: lw.ctrl_w_down.addr,
                 w_up_forget: lw.ctrl_w_up_forget.addr,
                 w_up_gain: lw.ctrl_w_up_gain.addr,
                 norm0: lw.attn_norm.addr,
-                norm1: Some(if is_global {
+                norm1: if is_global {
                     lw.k_in_norm.addr
                 } else {
                     lw.attn_norm.addr
-                }),
-                norm2: Some(if is_global {
+                },
+                norm2: if is_global {
                     lw.v_in_norm.addr
                 } else {
                     lw.attn_norm.addr
-                }),
+                },
                 out0: self.ws.d_attn_in_0.addr,
-                out1: Some(self.ws.d_attn_in_1.addr),
-                out2: Some(self.ws.d_attn_in_2.addr),
+                out1: self.ws.d_attn_in_1.addr,
+                out2: self.ws.d_attn_in_2.addr,
                 msg_scratch: self.ws.d_ctrl_msg.addr,
                 cat_scratch: self.ws.d_ctrl_cat.addr,
                 d_scratch: self.ws.d_ctrl_d.addr,
                 n_streams: 3,
                 hidden: hidden as i32,
                 eps: self.cfg.rms_norm_eps,
-                batch_m: step.m as i32,
+                ..Default::default()
             },
+            step.m as i32,
         )?;
         Ok(())
     }
@@ -651,7 +651,7 @@ impl InklingRunner {
         {
             LoopKernels::new(&self.catalog).inkling_qrgs_kv_w4a16(
                 list,
-                &InklingQrgsKvW4a16Args {
+                &InklingQrgsKvW4a16Params {
                     in_q: in_q.addr,
                     in_k: in_k.addr,
                     in_v: in_v.addr,
@@ -664,10 +664,11 @@ impl InklingRunner {
                     qrgs_out: self.ws.d_qrgs.addr,
                     k_out: self.ws.d_k_proj.addr,
                     v_out: self.ws.d_v_proj.addr,
-                    qrgs_rows,
-                    kv_dim,
-                    hidden: h_i32,
+                    ..Default::default()
                 },
+                qrgs_rows,
+                kv_dim,
+                h_i32,
             )?;
         } else {
             lw.qkv.linear_f16(
@@ -729,16 +730,24 @@ impl InklingRunner {
         for i in 0..step.m {
             loop_k.inkling_attn_prep_store_q8(
                 list,
-                &AttnPrepStoreQ8Args {
+                &InklingAttnPrepStoreQ8Params {
                     qrgs: self.ws.d_qrgs.offset_bytes(i * qrgs_rows * 2).addr,
                     k_proj: self.ws.d_k_proj.offset_bytes(i * kv_dim * 2).addr,
                     v_proj: self.ws.d_v_proj.offset_bytes(i * kv_dim * 2).addr,
-                    in_k: is_global.then_some(in_k + (i * hidden * 2) as u64),
-                    in_v: is_global.then_some(in_v + (i * hidden * 2) as u64),
+                    in_k: if is_global {
+                        in_k + (i * hidden * 2) as u64
+                    } else {
+                        0
+                    },
+                    in_v: if is_global {
+                        in_v + (i * hidden * 2) as u64
+                    } else {
+                        0
+                    },
                     k_sconv_w: lw.k_sconv_w.addr,
                     v_sconv_w: lw.v_sconv_w.addr,
-                    k_sconv_proj: is_global.then_some(lw.k_sconv_proj.addr),
-                    v_sconv_proj: is_global.then_some(lw.v_sconv_proj.addr),
+                    k_sconv_proj: if is_global { lw.k_sconv_proj.addr } else { 0 },
+                    v_sconv_proj: if is_global { lw.v_sconv_proj.addr } else { 0 },
                     k_ring: k_sconv_ring.addr,
                     v_ring: v_sconv_ring.addr,
                     q_clip_scale: lw.q_clip_scale.addr,
@@ -753,23 +762,22 @@ impl InklingRunner {
                     d_rel,
                     hidden: hidden as i32,
                     max_kv_slots,
-                    is_global,
+                    pos_imm: (step.pos_start + i) as i32,
                     qk_clip: self.cfg.qk_clip,
                     rel_clip: self.cfg.rel_pos_clip,
                     eps: self.cfg.rms_norm_eps,
-                    pos_imm: (step.pos_start + i) as i32,
-                    pos_dev: None,
+                    ..Default::default()
                 },
+                is_global,
             )?;
         }
         Ok(())
     }
 
     fn run_visit_swa_attn(&mut self, step: VisitStepCtx) -> Result<(), EngineError> {
-        let (n_heads, n_kv, head_dim) = (
+        let (n_heads, n_kv) = (
             self.cfg.num_attention_heads as i32,
             self.cfg.num_key_value_heads as i32,
-            self.cfg.head_dim as i32,
         );
         let q_dim = self.cfg.q_dim() as i32;
         let swa_window = self.cfg.swa_window_size as i32;
@@ -779,53 +787,71 @@ impl InklingRunner {
         let d_rel = if lw.d_rel_proj > 0 { lw.d_rel_proj } else { 16 };
         let r_dim = n_heads * d_rel;
         let qrgs_a = self.ws.d_qrgs.addr;
-
-        let ap = SwaAttnParams {
-            num_heads: n_heads,
-            num_kv_heads: n_kv,
-            head_dim,
-            d_rel,
-            swa_window: if v.is_global { 0 } else { swa_window },
-            max_kv_slots: v.max_kv_slots as i32,
-            kv_len: (step.pos_start + step.m) as i32,
-            pos: step.pos_start as i32,
-            qk_clip: 0.0,
-            rel_clip: 0.0,
-            log_scale_floor: 0.0,
-            log_scale_alpha: 0.0,
-            is_global: v.is_global,
-            rel_extent: lw.rel_buckets,
-        };
-        let swa_bufs = xedeek_l0::SwaAttnBufs {
-            q_in: qrgs_a,
-            r_in: Some(qrgs_a + (q_dim * 2) as u64),
-            gate_in: Some(qrgs_a + ((q_dim + r_dim) * 2) as u64),
-            k_cache: v.k_cache.addr,
-            v_cache: v.v_cache.addr,
-            q8_scales: Some((v.k_scales.addr, v.v_scales.addr)),
-            q_clip_scale: None,
-            rel_logits_proj: lw.rel_bias.opt_addr(),
-            rel_clip_scale: None,
-            sinks: Some(qrgs_a + ((q_dim + r_dim + q_dim) * 2) as u64),
-            out: self.ws.d_attn_out.addr,
-        };
+        let (r_in, gate_in, sinks) = (
+            qrgs_a + (q_dim * 2) as u64,
+            qrgs_a + ((q_dim + r_dim) * 2) as u64,
+            qrgs_a + ((q_dim + r_dim + q_dim) * 2) as u64,
+        );
+        let eff_swa = if v.is_global { 0 } else { swa_window };
+        let rel_proj = lw.rel_bias.opt_addr().unwrap_or(0);
         let list = self.runtime.compute()?;
         let loop_k = LoopKernels::new(&self.catalog);
         if step.m == 1 {
-            loop_k.swa_attn_decode(list, &swa_bufs, &ap, None, 0, None, &[])?;
+            loop_k.swa_attn_decode(
+                list,
+                &SwaAttnDecodeParams {
+                    q_in: qrgs_a,
+                    r_in,
+                    gate_in,
+                    k_cache: v.k_cache.addr,
+                    v_cache: v.v_cache.addr,
+                    k_scales: v.k_scales.addr,
+                    v_scales: v.v_scales.addr,
+                    rel_logits_proj: rel_proj,
+                    sinks,
+                    out: self.ws.d_attn_out.addr,
+                    pos_imm: step.pos_start as i32,
+                    swa_window: eff_swa,
+                    d_rel,
+                    max_kv_slots: v.max_kv_slots as i32,
+                    rel_ext: lw.rel_buckets,
+                    is_global: u32::from(v.is_global),
+                    ..Default::default()
+                },
+                (n_heads, n_kv),
+                0,
+                None,
+                &[],
+            )?;
         } else {
             loop_k.swa_attn_verify(
                 list,
-                &xedeek_l0::SwaAttnVerifyArgs {
-                    bufs: swa_bufs,
-                    params: ap,
-                    m: step.m as i32,
+                &SwaAttnVerifyParams {
+                    q_in: qrgs_a,
+                    r_in,
+                    gate_in,
+                    k_cache: v.k_cache.addr,
+                    v_cache: v.v_cache.addr,
+                    k_scales: v.k_scales.addr,
+                    v_scales: v.v_scales.addr,
+                    rel_logits_proj: rel_proj,
+                    sinks,
+                    out: self.ws.d_attn_out.addr,
+                    num_heads: n_heads,
+                    pos_start: step.pos_start as i32,
+                    swa_window: eff_swa,
                     q_stride: qrgs_rows,
                     r_stride: qrgs_rows,
                     gate_stride: qrgs_rows,
                     sinks_stride: qrgs_rows,
-                    force_split_kv: 0,
+                    d_rel,
+                    max_kv_slots: v.max_kv_slots as i32,
+                    rel_ext: lw.rel_buckets,
+                    is_global: u32::from(v.is_global),
+                    ..Default::default()
                 },
+                (step.m as i32, n_kv),
+                0,
                 None,
                 &[],
             )?;
@@ -911,22 +937,27 @@ impl InklingRunner {
             let list = self.runtime.compute()?;
             LoopKernels::new(&self.catalog).inkling_moe_router_topk(
                 list,
-                &InklingMoeRouterTopkArgs {
+                &InklingMoeRouterTopkParams {
                     x: self.ws.d_norm.addr,
                     router_weight: lw.router_w.addr,
-                    router_bias: lw.router_bias.opt_addr(),
+                    router_bias: lw.router_bias.opt_addr().unwrap_or(0),
+                    logits_scratch: self.ws.d_router_logits.addr,
                     out_expert_ids: self.ws.d_expert_ids.addr,
                     out_expert_weights: self.ws.d_expert_weights.addr,
+                    k_eff_accum: if track_keff {
+                        self.ws.d_moe_k_eff_accum.addr
+                    } else {
+                        0
+                    },
                     num_experts: self.cfg.num_experts as i32,
                     hidden: self.cfg.hidden_size as i32,
                     top_k: self.cfg.num_experts_per_tok as i32,
-                    route_scale: self.cfg.route_scale,
-                    logits_scratch: self.ws.d_router_logits.addr,
-                    batch_m: m as i32,
-                    top_p: self.moe_top_p,
                     min_k: self.moe_min_k as i32,
-                    k_eff_accum: track_keff.then_some(self.ws.d_moe_k_eff_accum.addr),
+                    top_p: self.moe_top_p,
+                    route_scale: self.cfg.route_scale,
+                    ..Default::default()
                 },
+                m as i32,
             )?;
         }
         if m == 1 {
@@ -957,29 +988,29 @@ impl InklingRunner {
 
         loop_k.inkling_depth_norm(
             list,
-            &DepthNormArgs {
+            &InklingDepthNormParams {
                 x: self.ws.d_res_post_attn.addr,
-                blocks: Some(self.ws.d_block_states.addr),
+                blocks: self.ws.d_block_states.addr,
                 n_blocks: block_count as i32,
-                queries: lw.mlp_query.opt_addr(),
-                norm0: (!use_prior).then_some(lw.mlp_norm.addr),
-                out0: Some(if use_prior {
+                queries: lw.mlp_query.opt_addr().unwrap_or(0),
+                norm0: if use_prior { 0 } else { lw.mlp_norm.addr },
+                out0: if use_prior {
                     self.ws.d_conv_out.addr
                 } else {
                     self.ws.d_norm.addr
-                }),
+                },
                 n_out: 1,
                 hidden: h_i32,
                 eps,
-                batch_m: m_i32,
                 ..Default::default()
             },
+            m_i32,
         )?;
         if use_prior {
             let loc = phys_l - loop_start;
             loop_k.inkling_controller_v2(
                 list,
-                &ControllerV2Args {
+                &InklingControllerV2Params {
                     x0: self.ws.d_conv_out.addr,
                     saved: self.ws.d_saved.addr,
                     prior_last: self.ws.d_prior_last.addr,
@@ -1001,9 +1032,9 @@ impl InklingRunner {
                     n_streams: 1,
                     hidden: h_i32,
                     eps,
-                    batch_m: m_i32,
                     ..Default::default()
                 },
+                m_i32,
             )?;
         }
         Ok(())
@@ -1015,43 +1046,30 @@ impl InklingRunner {
         let moe_inter = self.cfg.moe_intermediate_size as i32;
         let lw = &self.layers[self.visits[step.visit_idx].phys_layer];
         let list = self.runtime.compute()?;
-
+        let params = MoeM1GateUpParams {
+            x: self.ws.d_norm.addr,
+            experts_qw: lw.experts_gate_up_w.addr,
+            experts_sc: lw.experts_gate_up_s.addr,
+            experts_global_scales: lw.experts_gu_gs.addr,
+            active_expert_ids: self.ws.d_expert_ids.addr,
+            out_mid: self.ws.d_moe_mid.addr,
+            inter: moe_inter,
+            act_p0: self.cfg.swiglu_gate_cap,
+            act_p1: self.cfg.swiglu_up_cap,
+            ..Default::default()
+        };
         if lw.experts_gu_quant == TensorDType::Nvfp4G16 {
             xedeek_l0::Nvfp4Kernels::new(&self.catalog).moe_nvfp4_gate_up_swiglu(
                 list,
-                &xedeek_l0::MoeNvfp4GateUpArgs {
-                    x: self.ws.d_norm.addr,
-                    experts_qw: lw.experts_gate_up_w.addr,
-                    experts_sc: lw.experts_gate_up_s.addr,
-                    experts_global_scales: lw.experts_gu_gs.addr,
-                    active_expert_ids: self.ws.d_expert_ids.addr,
-                    out_mid: self.ws.d_moe_mid.addr,
-                    num_active: top_k,
-                    inter: moe_inter,
-                    hidden: h_i32,
-                    gate_cap: self.cfg.swiglu_gate_cap,
-                    up_cap: self.cfg.swiglu_up_cap,
-                    split_k: 0,
-                },
+                &params,
+                (top_k, h_i32),
+                0,
                 None,
                 &[],
             )?;
         } else {
-            LoopKernels::new(&self.catalog).inkling_moe_gate_up_swiglu(
-                list,
-                &InklingMoeGateUpSwigluArgs {
-                    x: self.ws.d_norm.addr,
-                    experts_qw: lw.experts_gate_up_w.addr,
-                    experts_sc: lw.experts_gate_up_s.addr,
-                    active_expert_ids: self.ws.d_expert_ids.addr,
-                    out_mid: self.ws.d_moe_mid.addr,
-                    num_active: top_k,
-                    inter: moe_inter,
-                    hidden: h_i32,
-                    gate_cap: self.cfg.swiglu_gate_cap,
-                    up_cap: self.cfg.swiglu_up_cap,
-                },
-            )?;
+            LoopKernels::new(&self.catalog)
+                .inkling_moe_gate_up_swiglu(list, &params, top_k, h_i32)?;
         }
         Ok(())
     }
@@ -1064,53 +1082,33 @@ impl InklingRunner {
         let mlp_sconv_ring = v.mlp_sconv_ring;
         let lw = &self.layers[v.phys_layer];
         let list = self.runtime.compute()?;
-
+        let params = MoeDownSconvResParams {
+            x_mid: self.ws.d_moe_mid.addr,
+            experts_qw: lw.experts_down_w.addr,
+            experts_sc: lw.experts_down_s.addr,
+            experts_global_scales: lw.experts_dn_gs.addr,
+            active_expert_ids: self.ws.d_expert_ids.addr,
+            active_expert_weights: self.ws.d_expert_weights.addr,
+            w_static: lw.mlp_sconv_w.addr,
+            ring: mlp_sconv_ring.addr,
+            res_in: self.ws.d_res_post_attn.addr,
+            out: self.ws.d_residual.addr,
+            num_active: top_k,
+            hidden: h_i32,
+            inter: moe_inter,
+            pos_imm: step.pos_start as i32,
+            ..Default::default()
+        };
         if lw.experts_dn_quant == TensorDType::Nvfp4G16 {
             xedeek_l0::Nvfp4Kernels::new(&self.catalog).moe_nvfp4_down_sconv_res(
                 list,
-                &xedeek_l0::MoeNvfp4DownSconvResArgs {
-                    down: xedeek_l0::MoeNvfp4DownAccumArgs {
-                        x_mid: self.ws.d_moe_mid.addr,
-                        experts_qw: lw.experts_down_w.addr,
-                        experts_sc: lw.experts_down_s.addr,
-                        experts_global_scales: lw.experts_dn_gs.addr,
-                        active_expert_ids: self.ws.d_expert_ids.addr,
-                        active_expert_weights: self.ws.d_expert_weights.addr,
-                        y: self.ws.d_residual.addr,
-                        num_active: top_k,
-                        hidden: h_i32,
-                        inter: moe_inter,
-                        residual_add: Some(self.ws.d_res_post_attn.addr),
-                        split_k: 0,
-                    },
-                    w_static: lw.mlp_sconv_w.addr,
-                    ring: mlp_sconv_ring.addr,
-                    pos_imm: step.pos_start as i32,
-                    pos_dev: None,
-                },
+                &params,
+                0,
                 None,
                 &[],
             )?;
         } else {
-            LoopKernels::new(&self.catalog).inkling_moe_down_sconv_res(
-                list,
-                &InklingMoeDownSconvResArgs {
-                    x_mid: self.ws.d_moe_mid.addr,
-                    experts_qw: lw.experts_down_w.addr,
-                    experts_sc: lw.experts_down_s.addr,
-                    active_expert_ids: self.ws.d_expert_ids.addr,
-                    active_expert_weights: self.ws.d_expert_weights.addr,
-                    w_static: lw.mlp_sconv_w.addr,
-                    ring: mlp_sconv_ring.addr,
-                    res_in: Some(self.ws.d_res_post_attn.addr),
-                    out: self.ws.d_residual.addr,
-                    num_active: top_k,
-                    hidden: h_i32,
-                    inter: moe_inter,
-                    pos_imm: step.pos_start as i32,
-                    pos_dev: None,
-                },
-            )?;
+            LoopKernels::new(&self.catalog).inkling_moe_down_sconv_res(list, &params)?;
         }
         Ok(())
     }
@@ -1232,19 +1230,19 @@ impl InklingRunner {
             let list = self.runtime.compute()?;
             LoopKernels::new(&self.catalog).inkling_depth_norm(
                 list,
-                &DepthNormArgs {
+                &InklingDepthNormParams {
                     x: self.ws.d_residual.addr,
-                    blocks: Some(self.ws.d_block_states.addr),
+                    blocks: self.ws.d_block_states.addr,
                     n_blocks: block_count as i32,
-                    queries: Some(self.d_output_query.addr),
-                    norm0: Some(self.d_final_norm.addr),
-                    out0: Some(self.ws.d_norm.addr),
+                    queries: self.d_output_query.addr,
+                    norm0: self.d_final_norm.addr,
+                    out0: self.ws.d_norm.addr,
                     n_out: 1,
                     hidden: h_i32,
                     eps: self.cfg.rms_norm_eps,
-                    batch_m: m_i32,
                     ..Default::default()
                 },
+                m_i32,
             )?;
             if capture_taps {
                 copy_tap_to_dspark(

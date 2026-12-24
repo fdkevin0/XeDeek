@@ -5,9 +5,8 @@ use half::f16;
 use xedeek_core::quant::mxfp4::{dequantize_unpack_mxfp4_g32, pack_mxfp4_from_hf_blocks};
 use xedeek_l0::{
     DsaIndexerScoresArgs, DsaKvScatterArgs, DsaMqa256FwdArgs, KernelUnit, LayerNormF16Args,
-    MoeGroupBufs, MoeMxfp4UpRelu2Args, MoeMxfp4UpRelu2GroupedArgs, Mxfp4Kernels,
-    NemoChonkGdpStepArgs, NemoChonkKernels, NemoChonkRouterArgs, WideResReadRmsNormArgs,
-    WideResWriteArgs,
+    MoeGroupedGateUpParams, MoeM1GateUpParams, Mxfp4Kernels, NemoChonkGdpStepArgs,
+    NemoChonkKernels, NemoChonkRouterArgs, WideResReadRmsNormArgs, WideResWriteArgs,
 };
 
 use crate::harness::{assert_parity, f16_vec, f32_vec, GpuTestCtx};
@@ -657,17 +656,18 @@ fn nemochonk_gdp_dsa_and_mxfp4_relu2_live() {
     mxfp4
         .moe_mxfp4_up_relu2(
             g.rt.compute().unwrap(),
-            &MoeMxfp4UpRelu2Args {
+            &MoeM1GateUpParams {
                 x: d_x.addr,
                 experts_qw: d_qw.addr,
                 experts_sc: d_sc.addr,
                 active_expert_ids: d_act_ids.addr,
                 out_mid: d_out_m1.addr,
-                num_active: 2,
                 inter: inter as i32,
-                hidden: latent as i32,
-                clamp_scale: 16.0,
+                act_p0: 16.0,
+                ..Default::default()
             },
+            2,
+            latent as i32,
             None,
             &[],
         )
@@ -689,28 +689,25 @@ fn nemochonk_gdp_dsa_and_mxfp4_relu2_live() {
     let d_g_cnt = g.upload(&[2i32, 1i32]);
     let d_g_tids = g.upload(&[0i32, 2i32, 1i32, 0i32]);
     let d_g_pids = g.upload(&[0i32, 1i32, 2i32, 0i32]);
-    let d_g_wts = g.upload(&[1.0f32, 1.0, 1.0, 0.0]);
     let d_out_grp = g.alloc(3 * inter * 2);
     mxfp4
         .moe_mxfp4_up_relu2_grouped(
             g.rt.compute().unwrap(),
-            &MoeMxfp4UpRelu2GroupedArgs {
+            &MoeGroupedGateUpParams {
                 x: d_x.addr,
                 experts_qw: d_qw.addr,
                 experts_sc: d_sc.addr,
-                groups: MoeGroupBufs {
-                    slots: d_g_slots.addr,
-                    tok_cnt: d_g_cnt.addr,
-                    tok_ids: d_g_tids.addr,
-                    pair_ids: d_g_pids.addr,
-                    tok_wts: d_g_wts.addr,
-                },
+                group_slots: d_g_slots.addr,
+                group_tok_cnt: d_g_cnt.addr,
+                group_tok_ids: d_g_tids.addr,
+                group_pair_ids: d_g_pids.addr,
                 out_mid: d_out_grp.addr,
                 num_groups: 2,
                 group_stride: 2,
                 inter: inter as i32,
                 hidden: latent as i32,
-                clamp_scale: 16.0,
+                act_p0: 16.0,
+                ..Default::default()
             },
             None,
             &[],
