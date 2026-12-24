@@ -281,36 +281,37 @@ inline sycl::event launch_moe_nvfp4_gate_up_swiglu_impl(
   const int num_tiles = inter / Nvfp4G16Spec::kTileN;
   const int total_tiles = num_active * num_tiles;
   const int num_wgs = (total_tiles + kWgTiles - 1) / kWgTiles;
-  const int num_k_blocks = hidden / Nvfp4G16Spec::kKBlock;
-  const size_t expert_qw_stride = Nvfp4G16Spec::qweight_u32_count(2 * inter, hidden);
-  const size_t expert_sc_stride = Nvfp4G16Spec::scale_u8_count(2 * inter, hidden);
+  const ::xedeek::MoeM1GateUpParams p{
+      x,
+      experts_qw,
+      experts_sc,
+      experts_global_scales,
+      nullptr,
+      active_expert_ids,
+      out_mid,
+      Nvfp4G16Spec::qweight_u32_count(2 * inter, hidden),
+      Nvfp4G16Spec::scale_u8_count(2 * inter, hidden),
+      0u,
+      num_tiles,
+      total_tiles,
+      hidden / Nvfp4G16Spec::kKBlock,
+      0,
+      inter,
+      SOFTCAP ? gate_cap : 0.0f,
+      SOFTCAP ? up_cap : 0.0f,
+      0u,
+  };
 
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
                         sycl::range<1>(kLocal)),
-      [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-        const int nt_arg = num_tiles;
-        const int tt_arg = total_tiles;
-        const int32_t* ids_arg = active_expert_ids;
-        const int nkb_arg = num_k_blocks;
-        const uint32_t* qw_arg = experts_qw;
-        const size_t qw_s = expert_qw_stride;
-        const uint8_t* sc_arg = experts_sc;
-        const size_t sc_s = expert_sc_stride;
-        const sycl::half* x_arg = x;
-        const float* gs_arg = experts_global_scales;
-        if constexpr (SOFTCAP) {
-          const float gc = gate_cap, uc = up_cap;
-          sycl::half* om = out_mid;
-          moe_detail::moe_gate_up_swiglu_kernel<Nvfp4Trait, SPLIT_K, true, kWgTiles>(
-              item, nt_arg, tt_arg, ids_arg, nkb_arg, qw_arg, qw_s, sc_arg, sc_s, x_arg, gc, uc, om,
-              inter, gs_arg);
-        } else {
-          sycl::half* om = out_mid;
-          moe_detail::moe_gate_up_swiglu_kernel<Nvfp4Trait, SPLIT_K, false, kWgTiles>(
-              item, nt_arg, tt_arg, ids_arg, nkb_arg, qw_arg, qw_s, sc_arg, sc_s, x_arg, 0.0f, 0.0f,
-              om, inter, gs_arg);
-        }
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        moe_detail::moe_gate_up_swiglu_kernel<Nvfp4Trait, SPLIT_K, SOFTCAP, kWgTiles>(
+            item, p.num_tiles, p.total_tiles, p.active_expert_ids, p.num_k_groups, p.experts_qw,
+            p.expert_qw_stride, static_cast<const uint8_t*>(p.experts_sc), p.expert_sc_stride,
+            static_cast<const sycl::half*>(p.x), SOFTCAP ? p.act_p0 : 0.0f,
+            SOFTCAP ? p.act_p1 : 0.0f, static_cast<sycl::half*>(p.out_mid), p.inter,
+            p.experts_global_scales);
       });
 }
 
@@ -326,21 +327,37 @@ inline sycl::event launch_moe_nvfp4_down_accum_impl(
   constexpr int kLocal = kWgTiles * 8 * SPLIT_K;
   const int num_n_tiles = hidden / kTileN;
   const int num_wgs = (num_n_tiles + kWgTiles - 1) / kWgTiles;
-  const int num_k_blocks = inter / Nvfp4G16Spec::kKBlock;
-  const size_t expert_qw_stride = Nvfp4G16Spec::qweight_u32_count(hidden, inter);
-  const size_t expert_sc_stride = Nvfp4G16Spec::scale_u8_count(hidden, inter);
+  const ::xedeek::MoeM1DownAccumParams p{
+      x_mid,
+      experts_qw,
+      experts_sc,
+      experts_global_scales,
+      nullptr,
+      active_expert_ids,
+      active_expert_weights,
+      residual_add,
+      y,
+      Nvfp4G16Spec::qweight_u32_count(hidden, inter),
+      Nvfp4G16Spec::scale_u8_count(hidden, inter),
+      inter / Nvfp4G16Spec::kKBlock,
+      0,
+      num_n_tiles,
+      num_active,
+      hidden,
+      inter,
+  };
 
-  return q.parallel_for(
-      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
-                        sycl::range<1>(kLocal)),
-      [num_k_blocks, num_n_tiles, num_active, active_expert_ids, active_expert_weights,
-       experts_global_scales, x_mid, inter, experts_qw, expert_qw_stride, experts_sc,
-       expert_sc_stride, residual_add, y](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-        moe_detail::moe_down_accum_kernel<Nvfp4Trait, SPLIT_K, 8, kWgTiles>(
-            item, num_k_blocks, num_n_tiles, num_active, active_expert_ids, active_expert_weights,
-            x_mid, inter, experts_qw, expert_qw_stride, experts_sc, expert_sc_stride, residual_add,
-            y, experts_global_scales);
-      });
+  return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
+                                          sycl::range<1>(kLocal)),
+                        [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+                          moe_detail::moe_down_accum_kernel<Nvfp4Trait, SPLIT_K, 8, kWgTiles>(
+                              item, p.num_k_groups, p.num_n_tiles, p.num_active,
+                              p.active_expert_ids, p.active_expert_weights,
+                              static_cast<const sycl::half*>(p.x_mid), p.inter, p.experts_qw,
+                              p.expert_qw_stride, static_cast<const uint8_t*>(p.experts_sc),
+                              p.expert_sc_stride, static_cast<const sycl::half*>(p.residual_add),
+                              static_cast<sycl::half*>(p.y), p.experts_global_scales);
+                        });
 }
 
 template <int SPLIT_K>

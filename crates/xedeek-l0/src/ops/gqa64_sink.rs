@@ -6,6 +6,7 @@ use crate::error::L0Result;
 use crate::event::Event;
 use crate::hot_kernels::HotKernel;
 use crate::ops_common::{ceil_div, check_gqa_dims, SplitKPolicy};
+use crate::pack::pod_abi::{Gqa64SinkParams, QkvBiasRopeKvwrite64Params};
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
 define_args! {
@@ -60,15 +61,30 @@ impl Gqa64SinkKernels<'_> {
             p.pos_start
         );
         let (q_dim, total_heads) = (p.n_heads * 64, p.n_heads + 2 * p.n_kv);
+        let params = QkvBiasRopeKvwrite64Params {
+            qkv: p.qkv,
+            qkv_bias: p.qkv_bias.unwrap_or(0),
+            rope_cos: p.rope_cos,
+            rope_sin: p.rope_sin,
+            q_out: p.q_out,
+            k_pages: p.kv.k_pages,
+            k_scales: p.kv.k_scales,
+            v_pages: p.kv.v_pages,
+            v_scales: p.kv.v_scales,
+            page_table: p.kv.page_table,
+            total_heads,
+            pos_start: p.pos_start,
+            qkv_dim: q_dim + 2 * p.n_kv * 64,
+            n_heads: p.n_heads,
+            q_dim,
+            n_kv: p.n_kv,
+            swa_ring_cap: p.swa_ring_cap,
+            pad: 0,
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::QkvBiasRopeKvwrite64,
             2d((16, 1), (ceil_div(total_heads, 16) as u32, p.m as u32)),
-            [
-                i32: total_heads, i32: p.pos_start, i32: q_dim + 2 * p.n_kv * 64, ptr: p.qkv,
-                opt: p.qkv_bias, i32: p.n_heads, ptr: p.rope_cos, ptr: p.rope_sin, ptr: p.q_out,
-                i32: q_dim, i32: p.swa_ring_cap, ptr: p.kv.page_table, i32: p.n_kv,
-                ptr: p.kv.k_pages, ptr: p.kv.k_scales, ptr: p.kv.v_pages, ptr: p.kv.v_scales,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -92,14 +108,32 @@ impl Gqa64SinkKernels<'_> {
         let win_len = kv_len - kv_start;
         let sk = SplitKPolicy::attn_window_sk(win_len);
         let sk_idx = HotKernel::inkling_sk_idx(sk).unwrap_or(0);
+        let params = Gqa64SinkParams {
+            q_rot: p.q_rot,
+            k_pages: p.kv.k_pages,
+            k_scales: p.kv.k_scales,
+            v_pages: p.kv.v_pages,
+            v_scales: p.kv.v_scales,
+            page_table: p.kv.page_table,
+            sinks: p.sinks.unwrap_or(0),
+            out: p.out,
+            m: 1,
+            pos_start: p.pos,
+            n_heads: p.n_heads,
+            n_kv: p.n_kv,
+            gqa_ratio: p.n_heads / p.n_kv,
+            q_dim: p.n_heads * 64,
+            q_wg_tiles: 0,
+            kv_start,
+            kv_len,
+            win_len,
+            swa_window: p.swa_window,
+            swa_ring_cap: p.swa_ring_cap,
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Gqa64SinkDecode { sk_idx },
             2d((sk as u32, 1), (1, p.n_heads as u32)),
-            [
-                i32: p.n_heads / p.n_kv, ptr: p.q_rot, i32: win_len, i32: kv_start, i32: kv_len,
-                ptr: p.kv.k_pages, ptr: p.kv.k_scales, ptr: p.kv.v_pages, ptr: p.kv.v_scales,
-                ptr: p.kv.page_table, i32: p.n_kv, i32: p.swa_ring_cap, opt: p.sinks, ptr: p.out,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -115,15 +149,32 @@ impl Gqa64SinkKernels<'_> {
         check_gqa_dims("gqa64_sink_prefill", p.m, p.n_heads, p.n_kv)?;
         ensure_l0_arg!(p.pos >= 0, "gqa64_sink_prefill invalid pos={}", p.pos);
         let q_wg_tiles = ceil_div(p.m, 64);
+        let params = Gqa64SinkParams {
+            q_rot: p.q_rot,
+            k_pages: p.kv.k_pages,
+            k_scales: p.kv.k_scales,
+            v_pages: p.kv.v_pages,
+            v_scales: p.kv.v_scales,
+            page_table: p.kv.page_table,
+            sinks: p.sinks.unwrap_or(0),
+            out: p.out,
+            m: p.m,
+            pos_start: p.pos,
+            n_heads: p.n_heads,
+            n_kv: p.n_kv,
+            gqa_ratio: p.n_heads / p.n_kv,
+            q_dim: p.n_heads * 64,
+            q_wg_tiles,
+            kv_start: 0,
+            kv_len: 0,
+            win_len: 0,
+            swa_window: p.swa_window,
+            swa_ring_cap: p.swa_ring_cap,
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Gqa64SinkPrefill,
             1d(16, (p.n_heads * q_wg_tiles) as u32),
-            [
-                i32: q_wg_tiles, i32: p.n_heads / p.n_kv, i32: p.m, i32: p.pos, i32: p.swa_window,
-                ptr: p.q_rot, i32: p.n_heads * 64, i32: p.swa_ring_cap, ptr: p.kv.page_table,
-                i32: p.n_kv, ptr: p.kv.k_pages, ptr: p.kv.k_scales, ptr: p.kv.v_pages,
-                ptr: p.kv.v_scales, opt: p.sinks, ptr: p.out,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }

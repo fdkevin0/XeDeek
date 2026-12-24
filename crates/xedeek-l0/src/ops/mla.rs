@@ -6,6 +6,7 @@ use crate::event::Event;
 use crate::hot_kernels::HotKernel;
 use crate::module::{GroupCount, GroupSize};
 use crate::ops_common::ceil_div;
+use crate::pack::pod_abi::{MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaRopeKvWriteParams};
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
 const MLA_KV_LORA_RANK: i32 = 512;
@@ -147,14 +148,25 @@ impl MlaKernels<'_> {
             p.n_heads,
             p.d_nope
         );
+        let params = MlaRopeKvWriteParams {
+            kv_a: p.kv_a,
+            kv_a_norm_w: p.kv_a_norm_w,
+            q_b: p.q_b,
+            rope_cos: p.rope_cos,
+            rope_sin: p.rope_sin,
+            c_kv_i8: p.c_kv_i8,
+            c_kv_sc: p.c_kv_sc,
+            k_pe_f16: p.k_pe_f16,
+            pos_start: p.pos_start,
+            n_heads: p.n_heads,
+            d_qk: p.d_nope + MLA_ROPE_DIM,
+            d_nope: p.d_nope,
+            rope_interleave: i32::from(p.rope_interleave),
+            eps: p.eps,
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MlaRopeKvWrite, 2d((16, 1), (1, p.m as u32)),
-            [
-                i32: p.pos_start, ptr: p.kv_a, f32: p.eps, ptr: p.kv_a_norm_w,
-                ptr: p.c_kv_i8, ptr: p.c_kv_sc, ptr: p.rope_cos, ptr: p.rope_sin,
-                i32: i32::from(p.rope_interleave), ptr: p.k_pe_f16, i32: p.n_heads,
-                ptr: p.q_b, i32: p.d_nope + MLA_ROPE_DIM, i32: p.d_nope,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -224,17 +236,29 @@ impl MlaKernels<'_> {
             p.n_heads.clamp(16, 32)
         };
         let num_h_wgs = ceil_div(p.n_heads, wg_h);
+        let params = MlaAbsorbedDecodeParams {
+            q_abs: p.q_abs,
+            q_b: p.q_b,
+            c_kv_i8: p.c_kv_i8,
+            c_kv_sc: p.c_kv_sc,
+            k_pe_f16: p.k_pe_f16,
+            o_latent: if single_split { p.o_latent } else { 0 },
+            part_o: if single_split { 0 } else { p.part_o },
+            part_m: if single_split { 0 } else { p.part_m },
+            part_l: if single_split { 0 } else { p.part_l },
+            num_h_wgs,
+            wg_h,
+            n_heads: p.n_heads,
+            pos_start: p.pos_start,
+            num_splits: p.num_splits,
+            d_qk: p.d_nope + MLA_ROPE_DIM,
+            d_nope: p.d_nope,
+            softmax_scale: p.softmax_scale,
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MlaAbsorbedDecode { single_split },
             3d(GroupSize::d1((wg_h * 2) as u32), GroupCount::new(1, p.num_splits as u32, (p.m * num_h_wgs) as u32)),
-            [
-                i32: num_h_wgs, i32: wg_h, i32: p.n_heads, i32: p.pos_start,
-                if !single_split => { i32: p.num_splits },
-                ptr: p.q_abs, ptr: p.q_b, i32: p.d_nope + MLA_ROPE_DIM, i32: p.d_nope,
-                ptr: p.c_kv_i8, ptr: p.c_kv_sc, ptr: p.k_pe_f16, f32: p.softmax_scale,
-                if single_split => { ptr: p.o_latent },
-                if !single_split => { ptr: p.part_o, ptr: p.part_m, ptr: p.part_l },
-            ],
+            [pod: &params.to_le_bytes()],
             if single_split { signal } else { None }, wait
         )?;
         if !single_split {
@@ -336,14 +360,25 @@ impl MlaKernels<'_> {
             p.n_heads,
             p.d_nope
         );
+        let params = MlaFlashPrefillParams {
+            q_abs: p.q_abs,
+            q_b: p.q_b,
+            c_kv_i8: p.c_kv_i8,
+            c_kv_sc: p.c_kv_sc,
+            k_pe_f16: p.k_pe_f16,
+            out: p.o_latent,
+            m: p.m,
+            pos_start: p.pos_start,
+            n_heads: p.n_heads,
+            d_qk: p.d_nope + MLA_ROPE_DIM,
+            d_nope: p.d_nope,
+            softmax_scale: p.softmax_scale,
+            ..Default::default()
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MlaFlashPrefill,
             3d(GroupSize::d1(16), GroupCount::new(1, ceil_div(p.m, 16) as u32, p.n_heads as u32)),
-            [
-                i32: p.m, i32: p.pos_start, ptr: p.c_kv_i8, ptr: p.c_kv_sc, ptr: p.k_pe_f16,
-                i32: p.n_heads, ptr: p.q_abs, i32: p.d_nope + MLA_ROPE_DIM, i32: p.d_nope,
-                ptr: p.q_b, f32: p.softmax_scale, ptr: p.o_latent,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -475,14 +510,27 @@ impl MlaKernels<'_> {
             "mla_unabsorbed_flash_prefill_slab invalid args: m={}, pos={}, kv_start={}, slab_len={}, heads={}",
             p.m, p.pos_start, p.kv_slab_start, p.slab_len, p.n_heads
         );
+        let params = MlaFlashPrefillParams {
+            q_b: p.q_b,
+            kv_b: p.kv_b,
+            k_pe_f16: p.k_pe_f16,
+            state_o: p.state_o,
+            state_m: p.state_m,
+            state_l: p.state_l,
+            out: p.o_h,
+            m: p.m,
+            pos_start: p.pos_start,
+            n_heads: p.n_heads,
+            kv_slab_start: p.kv_slab_start,
+            slab_len: p.slab_len,
+            is_last_slab: i32::from(p.is_last_slab),
+            softmax_scale: p.softmax_scale,
+            ..Default::default()
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MlaUnabsorbedFlashPrefillSlab { is_d128 },
             3d(GroupSize::d1(if is_d128 { 16 } else { 32 }), GroupCount::new(1, ceil_div(p.m, 64) as u32, p.n_heads as u32)),
-            [
-                i32: p.m, i32: p.pos_start, i32: p.kv_slab_start, i32: i32::from(p.is_last_slab),
-                i32: p.n_heads, ptr: p.state_l, ptr: p.state_o, ptr: p.o_h, ptr: p.state_m,
-                i32: p.slab_len, ptr: p.kv_b, ptr: p.k_pe_f16, ptr: p.q_b, f32: p.softmax_scale,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }

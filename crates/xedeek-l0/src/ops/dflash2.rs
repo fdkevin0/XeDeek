@@ -3,6 +3,7 @@
 use crate::catalog::ComputeSink;
 use crate::error::L0Result;
 use crate::hot_kernels::HotKernel;
+use crate::pack::pod_abi::{Dflash2FusedRmsnormConvPrepParams, Dflash2RmsnormF32ToF16Params};
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
 const DFLASH2_HEAD_DIM: i32 = 128;
@@ -189,10 +190,18 @@ impl Dflash2Kernels<'_> {
             p.hidden
         );
         let (idx, threads) = dflash2_rms_tier(p.hidden);
+        let params = Dflash2RmsnormF32ToF16Params {
+            x_f32: p.x_f32,
+            weight: p.weight,
+            out_f16: p.out_f16,
+            hidden: p.hidden,
+            chunks: p.hidden / 64,
+            inv_hidden: 1.0 / (p.hidden as f32),
+            eps: p.eps,
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Dflash2RmsnormF32ToF16 { idx }, 2d((threads, 1), (1, p.m as u32)),
-            [ptr: p.x_f32, i32: p.hidden, ptr: p.out_f16, i32: p.hidden / 64, ptr: p.weight,
-             f32: 1.0 / (p.hidden as f32), f32: p.eps]
+            [pod: &params.to_le_bytes()]
         )
     }
 
@@ -260,13 +269,29 @@ impl Dflash2Kernels<'_> {
         }
         let (num_groups, ng_tiles) =
             conv_grid(p.block_size, p.hidden, "dflash2_fused_rmsnorm_conv_prep")?;
+        let params = Dflash2FusedRmsnormConvPrepParams {
+            residual_f32: p.residual_f32,
+            norm_w: p.norm_w,
+            conv_base: cb,
+            conv_proj_w: cpw,
+            conv_proj_s: cps,
+            out_delta_kernels: p.out_delta_kernels,
+            out_conv_f16: p.out_conv_f16,
+            out_norm_f16: p.out_norm_f16.unwrap_or(0),
+            ng_tiles,
+            hidden: p.hidden,
+            chunks64: p.hidden / 64,
+            num_k_groups: p.hidden / 128,
+            num_groups,
+            write_norm: u32::from(p.out_norm_f16.is_some()),
+            inv_hidden: 1.0 / (p.hidden as f32),
+            eps: p.eps,
+        };
         dispatch_kernel!(
             self.0, sink,
             hot: HotKernel::Dflash2FusedRmsnormConvPrep { b_idx: (p.block_size - 1) as usize },
             1d(32, 3 * ng_tiles),
-            [i32: ng_tiles, i32: p.hidden, i32: p.hidden / 64, ptr: p.residual_f32, f32: 1.0 / (p.hidden as f32),
-             f32: p.eps, i32: p.hidden / 128, ptr: cpw, ptr: p.norm_w, ptr: cps, i32: num_groups,
-             ptr: p.out_delta_kernels, ptr: cb, bool: p.out_norm_f16.is_some(), opt: p.out_norm_f16, ptr: p.out_conv_f16]
+            [pod: &params.to_le_bytes()]
         )
     }
 

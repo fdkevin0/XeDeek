@@ -6,6 +6,9 @@ use crate::error::L0Result;
 use crate::event::Event;
 use crate::hot_kernels::HotKernel;
 use crate::ops_common::{ceil_div, check_gqa_dims, check_grid_u32, resolve_gate};
+use crate::pack::pod_abi::{
+    GdnAbConv1dSiluParams, GdnChunkedPrefillParams, GdnRestoreReplay36lParams,
+};
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
 define_args! {
@@ -172,15 +175,33 @@ impl GdnKernels<'_> {
         );
         let (has_bias, num_chunks) = (c.conv_bias.is_some(), c.channels / 64);
         let conv_wgs = ceil_div(num_chunks, 16);
+        let params = GdnAbConv1dSiluParams {
+            x: ab.x,
+            wa: ab.wa,
+            wb: ab.wb,
+            out_a: ab.out_a,
+            out_b: ab.out_b,
+            qkv_in: c.qkv_in,
+            conv_w: c.conv_w,
+            conv_bias: if has_bias {
+                c.conv_bias.unwrap_or(0)
+            } else {
+                0
+            },
+            conv_state: c.conv_state,
+            qkv_out: c.qkv_out,
+            ring_pos_dev: c.ring_pos_dev.unwrap_or(0),
+            num_v_heads: ab.num_v_heads,
+            hidden: ab.hidden,
+            num_chunks,
+            channels: c.channels,
+            ring_pos_imm: c.ring_pos_imm,
+            pad: 0,
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GdnAbConv1dSiluFused { m_idx: (c.m - 1) as usize, has_bias },
             1d(16, (ab.num_v_heads + conv_wgs) as u32),
-            [
-                i32: ab.num_v_heads, i32: ab.hidden, ptr: ab.wa, ptr: ab.wb, ptr: ab.x,
-                ptr: ab.out_a, ptr: ab.out_b, i32: num_chunks, i32: c.channels,
-                opt: c.ring_pos_dev, i32: c.ring_pos_imm, ptr: c.conv_w,
-                if has_bias => { opt: c.conv_bias }, ptr: c.conv_state, ptr: c.qkv_in, ptr: c.qkv_out,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -350,14 +371,34 @@ impl GdnKernels<'_> {
         for tok in (p.n_valid - 4).max(0)..p.n_valid {
             slot_src[((p.pos_start + tok) & 3) as usize] = tok;
         }
+        let params = GdnRestoreReplay36lParams {
+            d_layer_weights: p.d_layer_weights,
+            conv_snap: p.conv_snap,
+            conv_base: p.conv_base,
+            rec_snap: p.rec_snap,
+            rec_base: p.rec_base,
+            replay_qkv: p.replay_qkv,
+            replay_a: p.replay_a,
+            replay_b: p.replay_b,
+            channels,
+            q_dim,
+            num_v_heads: p.num_v_heads,
+            kv_ratio,
+            replay_max_m: p.replay_max_m,
+            n_valid: p.n_valid,
+            num_conv_chunks: (channels / 64) as i32,
+            pos_start: p.pos_start,
+            slot_src0: slot_src[0],
+            slot_src1: slot_src[1],
+            slot_src2: slot_src[2],
+            slot_src3: slot_src[3],
+            eps: p.eps,
+            pad: 0,
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GdnRestoreAndReplay36l,
             2d((16, 1), (1, (p.num_layers * p.num_v_heads) as u32)),
-            [i32: p.num_v_heads, i32: kv_ratio, u64: channels, i32: p.replay_max_m,
-             i32: p.n_valid, ptr: p.d_layer_weights, ptr: p.conv_snap, ptr: p.conv_base, ptr: p.replay_qkv,
-             i32: slot_src[0], i32: slot_src[1], i32: slot_src[2], i32: slot_src[3],
-             i32: (channels / 64) as i32, u64: q_dim, i32: p.pos_start, f32: p.eps,
-             ptr: p.replay_a, ptr: p.replay_b, ptr: p.rec_snap, ptr: p.rec_base],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -389,19 +430,39 @@ impl GdnKernels<'_> {
         let (kv_ratio, q_dim, v_dim) =
             gdn_dims("gdn_chunked_prefill", m, num_v_heads, num_k_heads)?;
         let (has_gate, gate_idx) = resolve_gate(z, gate_type);
+        let total_heads = (m as u64) * (num_v_heads as u64);
+        let params = GdnChunkedPrefillParams {
+            qkv_conv,
+            z: if has_gate { z.unwrap_or(0) } else { 0 },
+            a,
+            b,
+            a_log,
+            dt_bias,
+            norm_w,
+            rec_state,
+            out,
+            q_dim,
+            v_dim,
+            qkv_stride: 2 * q_dim + v_dim,
+            total_heads,
+            kv_ratio,
+            m,
+            num_v_heads,
+            eps,
+            q_scale,
+            pad: 0,
+        };
+        let pod = params.to_le_bytes();
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GdnChunkedPrefillStageA { gate_idx },
             2d((32, 1), (1, (num_v_heads * 2) as u32)),
-            [i32: kv_ratio, ptr: a_log, ptr: dt_bias, ptr: rec_state, i32: m,
-             ptr: qkv_conv, u64: 2 * q_dim + v_dim, u64: q_dim, f32: eps, ptr: a, i32: num_v_heads,
-             ptr: b, f32: q_scale, ptr: out, u64: v_dim]
+            [pod: &pod]
         )?;
-        let total_heads = (m as u64) * (num_v_heads as u64);
         let num_wgs = check_grid_u32("gdn_chunked_prefill", total_heads.div_ceil(16))?;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GdnChunkedPrefillStageB { gate_idx },
             1d(16, num_wgs),
-            [u64: total_heads, ptr: out, f32: eps, ptr: norm_w, if has_gate => { opt: z }]
+            [pod: &pod]
         )
     }
 

@@ -351,26 +351,43 @@ sycl::event launch_qsa_indexer_score_topk(sycl::queue& q, const float* q_idx, co
   const int n_kv_imm = p.kv_len;
   const int n_bid_imm = (n_kv_imm + p.compress - 1) / p.compress;
   const int launch_blocks = (p.max_blocks > 0) ? p.max_blocks : n_bid_imm;
-
-  const float scale = p.scale;
-  const bool use_relu = p.use_relu;
-  const int compress = p.compress;
-  const int budget = p.budget;
+  const ::xedeek::QsaIndexerScoreTopkParams prm{
+      q_idx,
+      k_idx,
+      nullptr,
+      head_weights,
+      scores_scratch,
+      out_indices,
+      out_count,
+      step_buf,
+      nullptr,
+      1,
+      0,
+      n_kv_imm,
+      n_bid_imm,
+      p.compress,
+      p.budget,
+      0,
+      0,
+      p.use_relu ? 1u : 0u,
+      p.scale,
+  };
 
   // Stage 1: Score all compressed FP32 indexer keys [0 .. n_bid - 1].
   constexpr int kScoreLocal = 16;
   const int score_wgs = (launch_blocks + kScoreLocal - 1) / kScoreLocal;
-  sycl::event score_ev = q.parallel_for(
-      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(score_wgs) * kScoreLocal),
-                        sycl::range<1>(kScoreLocal)),
-      [step_buf, n_bid_imm, k_idx, q_idx, scale, use_relu, head_weights,
-       scores_scratch](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-        const int n_bid = (step_buf != nullptr) ? step_buf->n_bid : n_bid_imm;
-        const int b = static_cast<int>(item.get_global_linear_id());
-        if (b >= n_bid) return;
-        const float* k_row = k_idx + static_cast<size_t>(b) * kQsaIdxHeadDim;
-        scores_scratch[b] = qsa_score_block(q_idx, k_row, head_weights, scale, use_relu);
-      });
+  sycl::event score_ev =
+      q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(score_wgs) * kScoreLocal),
+                                       sycl::range<1>(kScoreLocal)),
+                     [prm](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+                       const auto* sb = static_cast<const QsaStepBuffer*>(prm.step_buf);
+                       const int n_bid = (sb != nullptr) ? sb->n_bid : prm.n_bid_imm;
+                       const int b = static_cast<int>(item.get_global_linear_id());
+                       if (b >= n_bid) return;
+                       const float* k_row = prm.k_idx + static_cast<size_t>(b) * kQsaIdxHeadDim;
+                       prm.scores_scratch[b] = qsa_score_block(prm.q_idx, k_row, prm.head_weights,
+                                                               prm.scale, prm.use_relu != 0u);
+                     });
 
   // Stage 2: Exact 4-pass 8-bit FP32 Radix-Select + Ascending Compact & Expand.
   constexpr int kRadixThreads = 32;
@@ -379,25 +396,17 @@ sycl::event launch_qsa_indexer_score_topk(sycl::queue& q, const float* q_idx, co
 
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(kRadixThreads), sycl::range<1>(kRadixThreads)), score_ev,
-      [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+      [prm](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmBytes>();
         const int tid = static_cast<int>(item.get_local_id(0));
-
-        const int n_kv = (step_buf != nullptr) ? step_buf->n_kv : n_kv_imm;
-        const int n_bid = (step_buf != nullptr) ? step_buf->n_bid : n_bid_imm;
-        // Preserve exact Clang AST capture order for kernels.rs ABI:
-        // [0] step_buf, [1] n_kv_imm, [2] n_bid_imm, [3] budget, [4] out_indices,
-        // [5] out_count, [6] compress, [7] scores_scratch.
-        const int cap_budget = budget;
-        int32_t* const cap_out = out_indices;
-        int32_t* const cap_cnt = out_count;
-        const int cap_compress = compress;
-        const float* const cap_scores = scores_scratch;
-        const int total_toks = qsa_radix_select_row<false>(tid, n_kv, n_bid, cap_compress,
-                                                           cap_budget, cap_scores, cap_out);
+        auto* sb = static_cast<QsaStepBuffer*>(prm.step_buf);
+        const int n_kv = (sb != nullptr) ? sb->n_kv : prm.kv_len_imm;
+        const int n_bid = (sb != nullptr) ? sb->n_bid : prm.n_bid_imm;
+        const int total_toks = qsa_radix_select_row<false>(
+            tid, n_kv, n_bid, prm.compress, prm.budget, prm.scores_scratch, prm.out_indices);
         if (tid == 0) {
-          if (cap_cnt != nullptr) cap_cnt[0] = total_toks;
-          if (step_buf != nullptr) step_buf->width = total_toks;
+          if (prm.out_count != nullptr) prm.out_count[0] = total_toks;
+          if (sb != nullptr) sb->width = total_toks;
         }
       });
 }
@@ -412,58 +421,76 @@ sycl::event launch_qsa_indexer_score_topk_batched(sycl::queue& q, const float* q
   const int max_kv_imm = pos_start_imm + m;
   const int max_bid_imm = (max_kv_imm + p.compress - 1) / p.compress;
   const int launch_blocks = (p.max_blocks > 0) ? p.max_blocks : max_bid_imm;
-
-  const float scale = p.scale;
-  const bool use_relu = p.use_relu;
-  const int compress = p.compress;
-  const int budget = p.budget;
+  const ::xedeek::QsaIndexerScoreTopkParams prm{
+      q_idx,
+      k_idx,
+      k_idx_causal,
+      head_weights,
+      scores_scratch,
+      out_indices,
+      out_count,
+      nullptr,
+      pos_start_dev,
+      m,
+      pos_start_imm,
+      0,
+      0,
+      p.compress,
+      p.budget,
+      score_stride,
+      out_stride,
+      p.use_relu ? 1u : 0u,
+      p.scale,
+  };
 
   constexpr int kScoreLocal = 16;
   const int score_wgs = (launch_blocks + kScoreLocal - 1) / kScoreLocal;
   sycl::event score_ev = q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(score_wgs) * kScoreLocal),
                         sycl::range<1>(kScoreLocal)),
-      [pos_start_dev, pos_start_imm, m, compress, q_idx, k_idx_causal, k_idx, scores_scratch,
-       score_stride, head_weights, scale, use_relu](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+      [prm](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
         const int b = static_cast<int>(item.get_global_linear_id());
-        const int pos_base = (pos_start_dev != nullptr) ? pos_start_dev[0] : pos_start_imm;
-        const int n_bid_max = (pos_base + m + compress - 1) / compress;
+        const int pos_base =
+            (prm.pos_start_dev != nullptr) ? prm.pos_start_dev[0] : prm.pos_start_imm;
+        const int n_bid_max = (pos_base + prm.m + prm.compress - 1) / prm.compress;
         if (b >= n_bid_max) return;
 
         constexpr auto kLoadProps = xedeek::esimd_lsc::kLoadCached32;
         constexpr auto kHwProps = xedeek::esimd_lsc::kLoadCached4;
-        const bool has_hw = (head_weights != nullptr);
-        const esimd::simd<float, 4> hw = has_hw
-                                             ? esimd::block_load<float, 4>(head_weights, kHwProps)
-                                             : esimd::simd<float, 4>(1.0f);
+        const bool has_hw = (prm.head_weights != nullptr);
+        const esimd::simd<float, 4> hw =
+            has_hw ? esimd::block_load<float, 4>(prm.head_weights, kHwProps)
+                   : esimd::simd<float, 4>(1.0f);
 
         esimd::simd<float, kQsaIdxChunk> k0 = 0.0f, k1 = 0.0f, k2 = 0.0f, k3 = 0.0f;
-        if (k_idx_causal == nullptr || b < n_bid_max - 1) {
-          const float* k_row = k_idx + static_cast<size_t>(b) * kQsaIdxHeadDim;
+        if (prm.k_idx_causal == nullptr || b < n_bid_max - 1) {
+          const float* k_row = prm.k_idx + static_cast<size_t>(b) * kQsaIdxHeadDim;
           k0 = esimd::block_load<float, kQsaIdxChunk>(k_row + 0, kLoadProps);
           k1 = esimd::block_load<float, kQsaIdxChunk>(k_row + 32, kLoadProps);
           k2 = esimd::block_load<float, kQsaIdxChunk>(k_row + 64, kLoadProps);
           k3 = esimd::block_load<float, kQsaIdxChunk>(k_row + 96, kLoadProps);
         }
 
-        for (int row = 0; row < m; ++row) {
+        const bool use_relu = (prm.use_relu != 0u);
+        for (int row = 0; row < prm.m; ++row) {
           const int n_kv = pos_base + row + 1;
-          const int n_bid = (n_kv + compress - 1) / compress;
+          const int n_bid = (n_kv + prm.compress - 1) / prm.compress;
           if (b >= n_bid) continue;
-          const float* q_row = q_idx + static_cast<size_t>(row) * kQsaIdxQHeads * kQsaIdxHeadDim;
+          const float* q_row =
+              prm.q_idx + static_cast<size_t>(row) * kQsaIdxQHeads * kQsaIdxHeadDim;
           float score = 0.0f;
-          if (k_idx_causal != nullptr && b == n_bid - 1) {
-            const float* kc = k_idx_causal + static_cast<size_t>(row) * kQsaIdxHeadDim;
+          if (prm.k_idx_causal != nullptr && b == n_bid - 1) {
+            const float* kc = prm.k_idx_causal + static_cast<size_t>(row) * kQsaIdxHeadDim;
             score = qsa_score_block_kvecs(
                 q_row, esimd::block_load<float, kQsaIdxChunk>(kc + 0, kLoadProps),
                 esimd::block_load<float, kQsaIdxChunk>(kc + 32, kLoadProps),
                 esimd::block_load<float, kQsaIdxChunk>(kc + 64, kLoadProps),
-                esimd::block_load<float, kQsaIdxChunk>(kc + 96, kLoadProps), hw, has_hw, scale,
+                esimd::block_load<float, kQsaIdxChunk>(kc + 96, kLoadProps), hw, has_hw, prm.scale,
                 use_relu);
           } else {
-            score = qsa_score_block_kvecs(q_row, k0, k1, k2, k3, hw, has_hw, scale, use_relu);
+            score = qsa_score_block_kvecs(q_row, k0, k1, k2, k3, hw, has_hw, prm.scale, use_relu);
           }
-          scores_scratch[static_cast<size_t>(row) * score_stride + b] = score;
+          prm.scores_scratch[static_cast<size_t>(row) * prm.score_stride + b] = score;
         }
       });
 
@@ -474,19 +501,20 @@ sycl::event launch_qsa_indexer_score_topk_batched(sycl::queue& q, const float* q
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(m) * kRadixThreads),
                         sycl::range<1>(kRadixThreads)),
-      score_ev, [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+      score_ev, [prm](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmBytes>();
         const int row = static_cast<int>(item.get_group(0));
         const int tid = static_cast<int>(item.get_local_id(0));
-        const int pos_base = (pos_start_dev != nullptr) ? pos_start_dev[0] : pos_start_imm;
+        const int pos_base =
+            (prm.pos_start_dev != nullptr) ? prm.pos_start_dev[0] : prm.pos_start_imm;
         const int n_kv = pos_base + row + 1;
-        const int n_bid = (n_kv + compress - 1) / compress;
-        const float* row_scores = scores_scratch + static_cast<size_t>(row) * score_stride;
-        int32_t* row_out = out_indices + static_cast<size_t>(row) * out_stride;
-        const int total_toks =
-            qsa_radix_select_row<true>(tid, n_kv, n_bid, compress, budget, row_scores, row_out);
-        if (tid == 0 && out_count != nullptr) {
-          out_count[row] = total_toks;
+        const int n_bid = (n_kv + prm.compress - 1) / prm.compress;
+        const float* row_scores = prm.scores_scratch + static_cast<size_t>(row) * prm.score_stride;
+        int32_t* row_out = prm.out_indices + static_cast<size_t>(row) * prm.out_stride;
+        const int total_toks = qsa_radix_select_row<true>(tid, n_kv, n_bid, prm.compress,
+                                                          prm.budget, row_scores, row_out);
+        if (tid == 0 && prm.out_count != nullptr) {
+          prm.out_count[row] = total_toks;
         }
       });
 }

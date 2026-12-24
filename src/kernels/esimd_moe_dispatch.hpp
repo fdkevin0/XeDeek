@@ -996,24 +996,36 @@ XEDEEK_ESIMD_INLINE void moe_w4a16_down_mtile_hc_inject_kernel(
     constexpr int kLocal = kWgTiles * SPLIT_K;                                                     \
     const int num_tiles = inter / kTileN, total_tiles = num_active * num_tiles;                    \
     const int num_wgs = (total_tiles + kWgTiles - 1) / kWgTiles;                                   \
-    const int num_k_groups = hidden / kGroup;                                                      \
-    const size_t expert_qw_stride = TRAIT::qweight_u32_count(2 * inter, hidden);                   \
-    const size_t expert_sc_stride = TRAIT::scale_f16_count(2 * inter, hidden);                     \
-    return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal), \
-                                            sycl::range<1>(kLocal)),                               \
-                          [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                           \
-                            if constexpr (SOFTCAP) {                                               \
-                              moe_gate_up_swiglu_kernel<TRAIT, SPLIT_K, true>(                     \
-                                  item, num_tiles, total_tiles, active_expert_ids, num_k_groups,   \
-                                  experts_qw, expert_qw_stride, experts_sc, expert_sc_stride, x,   \
-                                  gate_cap, up_cap, out_mid, inter);                               \
-                            } else {                                                               \
-                              moe_gate_up_swiglu_kernel<TRAIT, SPLIT_K, false>(                    \
-                                  item, num_tiles, total_tiles, active_expert_ids, num_k_groups,   \
-                                  experts_qw, expert_qw_stride, experts_sc, expert_sc_stride, x,   \
-                                  0.0f, 0.0f, out_mid, inter);                                     \
-                            }                                                                      \
-                          });                                                                      \
+    const ::xedeek::MoeM1GateUpParams p{                                                           \
+        x,                                                                                         \
+        experts_qw,                                                                                \
+        experts_sc,                                                                                \
+        nullptr,                                                                                   \
+        nullptr,                                                                                   \
+        active_expert_ids,                                                                         \
+        out_mid,                                                                                   \
+        TRAIT::qweight_u32_count(2 * inter, hidden),                                               \
+        TRAIT::scale_f16_count(2 * inter, hidden),                                                 \
+        0u,                                                                                        \
+        num_tiles,                                                                                 \
+        total_tiles,                                                                               \
+        hidden / kGroup,                                                                           \
+        0,                                                                                         \
+        inter,                                                                                     \
+        SOFTCAP ? gate_cap : 0.0f,                                                                 \
+        SOFTCAP ? up_cap : 0.0f,                                                                   \
+        0u,                                                                                        \
+    };                                                                                             \
+    return q.parallel_for(                                                                         \
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),                   \
+                          sycl::range<1>(kLocal)),                                                 \
+        [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                                             \
+          moe_gate_up_swiglu_kernel<TRAIT, SPLIT_K, SOFTCAP>(                                      \
+              item, p.num_tiles, p.total_tiles, p.active_expert_ids, p.num_k_groups, p.experts_qw, \
+              p.expert_qw_stride, static_cast<const sycl::half*>(p.experts_sc),                    \
+              p.expert_sc_stride, static_cast<const sycl::half*>(p.x), SOFTCAP ? p.act_p0 : 0.0f,  \
+              SOFTCAP ? p.act_p1 : 0.0f, static_cast<sycl::half*>(p.out_mid), p.inter);            \
+        });                                                                                        \
   }                                                                                                \
   template <int SPLIT_K>                                                                           \
   inline sycl::event DN_FN(sycl::queue& q, const sycl::half* x_mid, const uint32_t* experts_qw,    \
@@ -1025,17 +1037,36 @@ XEDEEK_ESIMD_INLINE void moe_w4a16_down_mtile_hc_inject_kernel(
     constexpr int kWgTiles = (SPLIT_K == 1) ? 2 : 1, kLocal = kWgTiles * 8 * SPLIT_K;              \
     const int num_n_tiles = hidden / kTileN;                                                       \
     const int num_wgs = (num_n_tiles + kWgTiles - 1) / kWgTiles;                                   \
-    const int num_k_groups = inter / kGroup;                                                       \
-    const size_t expert_qw_stride = TRAIT::qweight_u32_count(hidden, inter);                       \
-    const size_t expert_sc_stride = TRAIT::scale_f16_count(hidden, inter);                         \
-    return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal), \
-                                            sycl::range<1>(kLocal)),                               \
-                          [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                           \
-                            moe_down_accum_kernel<TRAIT, SPLIT_K>(                                 \
-                                item, num_k_groups, num_n_tiles, num_active, active_expert_ids,    \
-                                active_expert_weights, x_mid, inter, experts_qw, expert_qw_stride, \
-                                experts_sc, expert_sc_stride, residual_add, y);                    \
-                          });                                                                      \
+    const ::xedeek::MoeM1DownAccumParams p{                                                        \
+        x_mid,                                                                                     \
+        experts_qw,                                                                                \
+        experts_sc,                                                                                \
+        nullptr,                                                                                   \
+        nullptr,                                                                                   \
+        active_expert_ids,                                                                         \
+        active_expert_weights,                                                                     \
+        residual_add,                                                                              \
+        y,                                                                                         \
+        TRAIT::qweight_u32_count(hidden, inter),                                                   \
+        TRAIT::scale_f16_count(hidden, inter),                                                     \
+        inter / kGroup,                                                                            \
+        0,                                                                                         \
+        num_n_tiles,                                                                               \
+        num_active,                                                                                \
+        hidden,                                                                                    \
+        inter,                                                                                     \
+    };                                                                                             \
+    return q.parallel_for(                                                                         \
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),                   \
+                          sycl::range<1>(kLocal)),                                                 \
+        [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                                             \
+          moe_down_accum_kernel<TRAIT, SPLIT_K>(                                                   \
+              item, p.num_k_groups, p.num_n_tiles, p.num_active, p.active_expert_ids,              \
+              p.active_expert_weights, static_cast<const sycl::half*>(p.x_mid), p.inter,           \
+              p.experts_qw, p.expert_qw_stride, static_cast<const sycl::half*>(p.experts_sc),      \
+              p.expert_sc_stride, static_cast<const sycl::half*>(p.residual_add),                  \
+              static_cast<sycl::half*>(p.y));                                                      \
+        });                                                                                        \
   }
 
 #define XEDEEK_DEFINE_MOE_GROUPED_LAUNCHERS(TRAIT, GU_GRP_FN, XMX_GU_FN, DN_S1_FN, XMX_DN_FN,      \

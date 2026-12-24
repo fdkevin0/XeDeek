@@ -7,6 +7,9 @@ use crate::hot_kernels::{HotKernel, GQA256_SPLITS};
 use crate::launch_args;
 use crate::module::LaunchArgs;
 use crate::ops_common::{ceil_div, check_gqa_dims, check_grid_u32, resolve_gate};
+use crate::pack::pod_abi::{
+    GqaFlashDecodeParams, GqaSparseDecode256Params, QsaIndexerScoreTopkParams,
+};
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
 /// Attention/GDN output gate activation re-exported from [`xedeek_core::AttnGateType`].
@@ -481,12 +484,25 @@ impl AttnKernels<'_> {
         if gqa_ratio > 16 {
             return self.gqa_sparse_decode_256(sink, p, signal, wait);
         }
-        let args_s1 = launch_args![
-            i32: gqa_ratio, i32: p.n_kv_heads, ptr: p.row_counts, ptr: p.q_rot, i32: p.n_heads * 256,
-            ptr: p.row_slots, i32: p.row_slot_stride, ptr: p.kv.page_table, ptr: p.kv.k_scales,
-            ptr: p.kv.v_scales, ptr: p.kv.k_pages, ptr: p.kv.v_pages, i32: p.m, i32: p.n_heads,
-            ptr: split_scratch,
-        ];
+        let params_s1 = GqaSparseDecode256Params {
+            q_rot: p.q_rot,
+            attn_gate: 0,
+            k_pages: p.kv.k_pages,
+            k_scales: p.kv.k_scales,
+            v_pages: p.kv.v_pages,
+            v_scales: p.kv.v_scales,
+            page_table: p.kv.page_table,
+            row_slots: p.row_slots,
+            row_counts: p.row_counts,
+            out: split_scratch,
+            m: p.m,
+            n_heads: p.n_heads,
+            n_kv_heads: p.n_kv_heads,
+            gqa_ratio,
+            q_dim: p.n_heads * 256,
+            row_slot_stride: p.row_slot_stride,
+        };
+        let args_s1 = launch_args![pod: &params_s1.to_le_bytes()];
         self.launch_split_s1_s2(
             sink,
             p.m,
@@ -569,15 +585,32 @@ impl AttnKernels<'_> {
             p.row_slot_stride
         );
         let (has_gate, gate_idx) = resolve_gate(p.attn_gate, p.gate_type);
+        let params = GqaSparseDecode256Params {
+            q_rot: p.q_rot,
+            attn_gate: if has_gate {
+                p.attn_gate.unwrap_or(0)
+            } else {
+                0
+            },
+            k_pages: p.kv.k_pages,
+            k_scales: p.kv.k_scales,
+            v_pages: p.kv.v_pages,
+            v_scales: p.kv.v_scales,
+            page_table: p.kv.page_table,
+            row_slots: p.row_slots,
+            row_counts: p.row_counts,
+            out: p.attn_out,
+            m: p.m,
+            n_heads: p.n_heads,
+            n_kv_heads: p.n_kv_heads,
+            gqa_ratio: p.n_heads / p.n_kv_heads,
+            q_dim: p.n_heads * 256,
+            row_slot_stride: p.row_slot_stride,
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Gqa256SparseDecode { gate_idx },
             1d(GQA256_SPLITS, (p.m * p.n_heads) as u32),
-            [
-                i32: p.n_heads, i32: p.n_heads / p.n_kv_heads, ptr: p.row_counts, ptr: p.q_rot,
-                i32: p.n_heads * 256, ptr: p.row_slots, i32: p.row_slot_stride, i32: p.n_kv_heads,
-                ptr: p.kv.page_table, ptr: p.kv.k_scales, ptr: p.kv.v_scales, ptr: p.kv.k_pages,
-                ptr: p.kv.v_pages, if has_gate => { opt: p.attn_gate }, ptr: p.attn_out,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -670,16 +703,28 @@ impl AttnKernels<'_> {
                 (p.m * p.n_heads) as u32,
             )
         };
+        let params = GqaFlashDecodeParams {
+            q_rot: p.q_rot,
+            k_pages: p.kv.k_pages,
+            k_scales: p.kv.k_scales,
+            v_pages: p.kv.v_pages,
+            v_scales: p.kv.v_scales,
+            page_table: p.kv.page_table,
+            attn_out: p.attn_out,
+            pos_start_dev: p.pos_start_dev.unwrap_or(0),
+            total_items,
+            m: p.m,
+            pos_start_imm: p.pos_start_imm,
+            n_heads: p.n_heads,
+            n_kv_heads: p.n_kv_heads,
+            gqa_ratio,
+            q_dim,
+            kv_cap: p.kv_cap,
+            inv_sqrt_d,
+        };
         dispatch_kernel!(
             self.0, sink, hot: key, 1d(local, groups),
-            [
-                if use_split1 => { u64: total_items, i32: p.m, i32: gqa_ratio },
-                if use_group => { i32: p.m },
-                if !use_split1 && !use_group => { i32: p.n_heads, i32: gqa_ratio },
-                opt: p.pos_start_dev, i32: p.pos_start_imm, i32: p.kv_cap, ptr: p.q_rot, i32: q_dim,
-                f32: inv_sqrt_d, ptr: p.kv.k_pages, ptr: p.kv.k_scales, ptr: p.kv.v_pages,
-                ptr: p.kv.v_scales, ptr: p.kv.page_table, i32: p.n_kv_heads, ptr: p.attn_out,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -886,15 +931,31 @@ impl AttnKernels<'_> {
             launch_blocks > 0 || step_buf.is_some(),
             "qsa_indexer_score_topk: kv_len <= 0"
         );
+        let pod_params = QsaIndexerScoreTopkParams {
+            q_idx,
+            k_idx,
+            head_weights: head_weights.unwrap_or(0),
+            scores_scratch,
+            out_indices,
+            out_count: out_count.unwrap_or(0),
+            step_buf: step_buf.unwrap_or(0),
+            m: 1,
+            kv_len_imm: params.kv_len,
+            n_bid_imm: n_bid,
+            compress: params.compress,
+            budget: params.budget,
+            use_relu: u32::from(params.use_relu),
+            scale: params.scale,
+            ..Default::default()
+        };
+        let pod = pod_params.to_le_bytes();
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::QsaIndexerScoreTopkStage1, 1d(16, ceil_div(launch_blocks, 16)),
-            [opt: step_buf, i32: n_bid, ptr: k_idx, ptr: q_idx, f32: params.scale,
-             bool: params.use_relu, opt: head_weights, ptr: scores_scratch]
+            [pod: &pod]
         )?;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::QsaIndexerScoreTopkStage2, 1d(32, 1),
-            [opt: step_buf, i32: params.kv_len, i32: n_bid, i32: params.budget, ptr: out_indices,
-             opt: out_count, i32: params.compress, ptr: scores_scratch]
+            [pod: &pod]
         )
     }
 
@@ -925,16 +986,33 @@ impl AttnKernels<'_> {
             m > 0 && out_stride >= params.budget && lb > 0 && score_stride >= lb,
             "qsa_indexer_score_topk_batched invalid params"
         );
+        let pod_params = QsaIndexerScoreTopkParams {
+            q_idx,
+            k_idx,
+            k_idx_causal: k_idx_causal.unwrap_or(0),
+            head_weights: head_weights.unwrap_or(0),
+            scores_scratch,
+            out_indices,
+            out_count,
+            pos_start_dev: pos_start_dev.unwrap_or(0),
+            m,
+            pos_start_imm,
+            compress: params.compress,
+            budget: params.budget,
+            score_stride,
+            out_stride,
+            use_relu: u32::from(params.use_relu),
+            scale: params.scale,
+            ..Default::default()
+        };
+        let pod = pod_params.to_le_bytes();
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::QsaIndexerScoreTopkBatchedStage1, 1d(16, ceil_div(lb, 16)),
-            [opt: pos_start_dev, i32: pos_start_imm, i32: m, i32: params.compress, ptr: q_idx,
-             opt: k_idx_causal, ptr: k_idx, ptr: scores_scratch, i32: score_stride,
-             opt: head_weights, f32: params.scale, bool: params.use_relu]
+            [pod: &pod]
         )?;
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::QsaIndexerScoreTopkBatchedStage2, 1d(32, m),
-            [opt: pos_start_dev, i32: pos_start_imm, i32: params.compress, ptr: scores_scratch,
-             i32: score_stride, ptr: out_indices, i32: out_stride, i32: params.budget, ptr: out_count]
+            [pod: &pod]
         )
     }
 }

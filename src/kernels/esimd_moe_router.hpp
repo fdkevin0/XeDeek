@@ -929,23 +929,41 @@ sycl::event launch_moe_router_512_topk_prefill(
   constexpr uint32_t kStage2Slm = 512u;
   const bool do_shared = (out_shared_hc_post != nullptr && mlp_hc_post != nullptr);
   const int n_stage2_wgs = m + (do_shared ? n_m_tiles : 0);
+  const ::xedeek::MoeRouter512PrefillParams p{
+      x,
+      logits_scratch,
+      out_ids,
+      out_wts,
+      out_k_eff,
+      shared_gate_w,
+      mlp_hc_post,
+      out_shared_hc_post,
+      m,
+      num_experts,
+      hidden,
+      top_k,
+      moe_min_k,
+      use_sigmoid ? 1u : 0u,
+      norm_topk_prob ? 1u : 0u,
+      broadcast_mlp_post ? 1u : 0u,
+      route_scale,
+      moe_top_p,
+  };
 
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(n_stage2_wgs) * kStage2Local),
                         sycl::range<1>(kStage2Local)),
-      stage1_ev,
-      [m, shared_gate_w, broadcast_mlp_post, mlp_hc_post, out_shared_hc_post, hidden, x,
-       logits_scratch, num_experts, out_ids, top_k, out_wts, use_sigmoid, moe_top_p, moe_min_k,
-       norm_topk_prob, route_scale, out_k_eff](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+      stage1_ev, [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kStage2Slm>();
         const int wg = static_cast<int>(item.get_group(0));
         const int tid = static_cast<int>(item.get_local_id(0));
-        if (wg >= m) {
-          const int tok_base = (wg - m) * kTileM;
-          const int valid_m = ((m - tok_base) < kTileM) ? (m - tok_base) : kTileM;
+        if (wg >= p.m) {
+          const int tok_base = (wg - p.m) * kTileM;
+          const int valid_m = ((p.m - tok_base) < kTileM) ? (p.m - tok_base) : kTileM;
           moe_router_shared_gate_wg<kTileM, kStage2Local, true>(
-              tid, tok_base, valid_m, hidden, 0, x, shared_gate_w, mlp_hc_post, out_shared_hc_post,
-              broadcast_mlp_post);
+              tid, tok_base, valid_m, p.hidden, 0, static_cast<const sycl::half*>(p.x),
+              static_cast<const sycl::half*>(p.shared_gate_w), p.mlp_hc_post, p.out_shared_hc_post,
+              p.broadcast_mlp_post != 0u);
           return;
         }
         const int tok = wg;
@@ -953,13 +971,15 @@ sycl::event launch_moe_router_512_topk_prefill(
         esimd::simd<float, 16> sel_wts;
         float topk_sum = 0.0f;
         moe_router_pingpong_topk_16t(
-            tid, 0u, logits_scratch + static_cast<size_t>(tok) * static_cast<size_t>(num_experts),
-            num_experts, use_sigmoid, top_k, sel_ids, sel_wts, topk_sum);
+            tid, 0u,
+            p.logits_scratch + static_cast<size_t>(tok) * static_cast<size_t>(p.num_experts),
+            p.num_experts, p.use_sigmoid != 0u, p.top_k, sel_ids, sel_wts, topk_sum);
         if (tid == 0) {
           moe_router_finalize_topk(
-              sel_ids, sel_wts, topk_sum, top_k, moe_top_p, moe_min_k, norm_topk_prob, route_scale,
-              out_ids + static_cast<size_t>(tok) * static_cast<size_t>(top_k),
-              out_wts + static_cast<size_t>(tok) * static_cast<size_t>(top_k), out_k_eff, tok);
+              sel_ids, sel_wts, topk_sum, p.top_k, p.moe_top_p, p.moe_min_k, p.norm_topk_prob != 0u,
+              p.route_scale, p.out_ids + static_cast<size_t>(tok) * static_cast<size_t>(p.top_k),
+              p.out_wts + static_cast<size_t>(tok) * static_cast<size_t>(p.top_k), p.out_k_eff,
+              tok);
         }
       });
 }

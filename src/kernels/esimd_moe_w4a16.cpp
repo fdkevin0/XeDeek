@@ -620,38 +620,45 @@ sycl::event launch_moe_build_prefill_hot_meta_dev(
   constexpr uint32_t kSlmTokPairBaseOff = kSlmExpCurOff + kMaxExperts * sizeof(int32_t);
   constexpr uint32_t kSlmBytes = kSlmTokPairBaseOff + kMaxM * sizeof(int32_t);
 
+  const ::xedeek::MoeBuildPrefillHotMetaParams p{
+      d_routed_ids,  d_routed_wts,  d_k_eff,          d_slot_table_layer,
+      group_slots,   group_tok_cnt, group_tok_ids,    group_pair_ids,
+      group_tok_wts, tok_hot_cnt,   tok_hot_pair_ids, m,
+      num_experts,   top_k,         max_groups_bound,
+  };
+
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(kWg), sycl::range<1>(kWg)),
-      [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmBytes>();
         const int lid = static_cast<int>(item.get_local_id(0));
-        const int eff_m = (m < 0) ? 0 : ((m > kMaxM) ? kMaxM : m);
+        const int eff_m = (p.m < 0) ? 0 : ((p.m > kMaxM) ? kMaxM : p.m);
         const int eff_e =
-            (num_experts < 0) ? 0 : ((num_experts > kMaxExperts) ? kMaxExperts : num_experts);
-        const int eff_top_k = (top_k < 0) ? 0 : ((top_k > kMaxTopK) ? kMaxTopK : top_k);
+            (p.num_experts < 0) ? 0 : ((p.num_experts > kMaxExperts) ? kMaxExperts : p.num_experts);
+        const int eff_top_k = (p.top_k < 0) ? 0 : ((p.top_k > kMaxTopK) ? kMaxTopK : p.top_k);
 
         const uint32_t off16 = static_cast<uint32_t>(lid * 16) * sizeof(int32_t);
         esimd::slm_block_store<int32_t, 16>(kSlmExpCntOff + off16, esimd::simd<int32_t, 16>(0));
         esimd::slm_block_store<int32_t, 16>(kSlmExpCurOff + off16, esimd::simd<int32_t, 16>(0));
         esimd::slm_block_store<int32_t, 16>(kSlmTokPairBaseOff + off16,
                                             esimd::simd<int32_t, 16>(0));
-        for (int g = lid; g < max_groups_bound; g += kWg) {
-          group_slots[g] = -1;
-          group_tok_cnt[g] = 0;
+        for (int g = lid; g < p.max_groups_bound; g += kWg) {
+          p.group_slots[g] = -1;
+          p.group_tok_cnt[g] = 0;
         }
         esimd::barrier();
 
         const esimd::simd_mask<1> m1(1);
         for (int t = lid; t < eff_m; t += kWg) {
-          int k_eff = (d_k_eff != nullptr) ? d_k_eff[t] : eff_top_k;
+          int k_eff = (p.d_k_eff != nullptr) ? p.d_k_eff[t] : eff_top_k;
           if (k_eff < 0) k_eff = 0;
           if (k_eff > eff_top_k) k_eff = eff_top_k;
           int32_t hot_cnt = 0;
           const int row = t * eff_top_k;
           for (int j = 0; j < k_eff; ++j) {
-            const int32_t eid = d_routed_ids[row + j];
+            const int32_t eid = p.d_routed_ids[row + j];
             if (eid >= 0 && eid < eff_e) {
-              const int32_t slot = static_cast<int32_t>(d_slot_table_layer[eid]);
+              const int32_t slot = static_cast<int32_t>(p.d_slot_table_layer[eid]);
               if (slot >= 0) {
                 ++hot_cnt;
                 esimd::slm_atomic_update<esimd::atomic_op::inc, int32_t, 1>(
@@ -659,7 +666,7 @@ sycl::event launch_moe_build_prefill_hot_meta_dev(
               }
             }
           }
-          tok_hot_cnt[t] = hot_cnt;
+          p.tok_hot_cnt[t] = hot_cnt;
           esimd::slm_scalar_store<int32_t>(kSlmTokPairBaseOff + static_cast<uint32_t>(t) * 4u,
                                            hot_cnt);
         }
@@ -690,15 +697,15 @@ sycl::event launch_moe_build_prefill_hot_meta_dev(
           const uint32_t e_off = static_cast<uint32_t>(e) * 4u;
           const int32_t c = esimd::slm_scalar_load<int32_t>(kSlmExpCntOff + e_off);
           if (c > 0) {
-            const int32_t slot = static_cast<int32_t>(d_slot_table_layer[e]);
+            const int32_t slot = static_cast<int32_t>(p.d_slot_table_layer[e]);
             const int32_t gb = esimd::slm_scalar_load<int32_t>(kSlmExpGrpBaseOff + e_off);
             const int32_t ng = (c + 7) >> 3;
             for (int32_t gi = 0; gi < ng; ++gi) {
               const int32_t g = gb + gi;
-              if (g < max_groups_bound) {
+              if (g < p.max_groups_bound) {
                 const int32_t rem = c - gi * 8;
-                group_slots[g] = slot;
-                group_tok_cnt[g] = (rem < 8) ? rem : 8;
+                p.group_slots[g] = slot;
+                p.group_tok_cnt[g] = (rem < 8) ? rem : 8;
               }
             }
           }
@@ -707,29 +714,29 @@ sycl::event launch_moe_build_prefill_hot_meta_dev(
         for (int t = lid; t < eff_m; t += kWg) {
           int32_t pid =
               esimd::slm_scalar_load<int32_t>(kSlmTokPairBaseOff + static_cast<uint32_t>(t) * 4u);
-          int k_eff = (d_k_eff != nullptr) ? d_k_eff[t] : eff_top_k;
+          int k_eff = (p.d_k_eff != nullptr) ? p.d_k_eff[t] : eff_top_k;
           if (k_eff < 0) k_eff = 0;
           if (k_eff > eff_top_k) k_eff = eff_top_k;
           int32_t hc = 0;
           const int row = t * eff_top_k;
           for (int j = 0; j < k_eff; ++j) {
-            const int32_t eid = d_routed_ids[row + j];
+            const int32_t eid = p.d_routed_ids[row + j];
             if (eid < 0 || eid >= eff_e) continue;
-            const int32_t slot = static_cast<int32_t>(d_slot_table_layer[eid]);
+            const int32_t slot = static_cast<int32_t>(p.d_slot_table_layer[eid]);
             if (slot < 0) continue;
-            const float wt = d_routed_wts[row + j];
+            const float wt = p.d_routed_wts[row + j];
             const uint32_t e_off = static_cast<uint32_t>(eid) * 4u;
             const int32_t pos_in_e = esimd::slm_atomic_update<esimd::atomic_op::inc, int32_t, 1>(
                 esimd::simd<uint32_t, 1>(kSlmExpCurOff + e_off), m1)[0];
             const int32_t g =
                 esimd::slm_scalar_load<int32_t>(kSlmExpGrpBaseOff + e_off) + (pos_in_e >> 3);
             const int32_t in_g = pos_in_e & 7;
-            if (g < max_groups_bound) {
+            if (g < p.max_groups_bound) {
               const size_t goff = static_cast<size_t>(g) * 8u + static_cast<size_t>(in_g);
-              group_tok_ids[goff] = t;
-              group_pair_ids[goff] = pid;
-              group_tok_wts[goff] = wt;
-              tok_hot_pair_ids[t * kMaxTopK + hc] = pid;
+              p.group_tok_ids[goff] = t;
+              p.group_pair_ids[goff] = pid;
+              p.group_tok_wts[goff] = wt;
+              p.tok_hot_pair_ids[t * kMaxTopK + hc] = pid;
               ++hc;
               ++pid;
             }

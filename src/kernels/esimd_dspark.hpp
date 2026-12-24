@@ -99,24 +99,29 @@ sycl::event launch_inkling_dspark_init_block(sycl::queue& q, const sycl::half* h
                                              int block_size, int hidden, float eps) {
   constexpr int kLocal = 16;
   constexpr uint32_t kSlmBytes = kLocal * sizeof(float);
+  const ::xedeek::DsparkInitBlockParams p{
+      h_embed_tokens, embed_norm, mask_embed, block_x, anchor_tok, hidden, eps, 0u,
+  };
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(block_size) * kLocal),
                         sycl::range<1>(kLocal)),
-      [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmBytes>();
         const int r = static_cast<int>(item.get_group(0));
         const int lid = static_cast<int>(item.get_local_id(0));
-        sycl::half* dst = block_x + static_cast<size_t>(r) * hidden;
+        sycl::half* dst = static_cast<sycl::half*>(p.block_x) + static_cast<size_t>(r) * p.hidden;
         if (r == 0) {
-          const sycl::half* emb = h_embed_tokens + static_cast<size_t>(anchor_tok) * hidden;
-          dspark_rmsnorm16_store(lid, hidden, eps, embed_norm, dst,
+          const sycl::half* emb = static_cast<const sycl::half*>(p.h_embed_tokens) +
+                                  static_cast<size_t>(p.anchor_tok) * p.hidden;
+          dspark_rmsnorm16_store(lid, p.hidden, p.eps, p.embed_norm, dst,
                                  [&](int c) SYCL_ESIMD_FUNCTION -> esimd::simd<float, 16> {
                                    return esimd::block_load<sycl::half, 16>(emb + c);
                                  });
         } else {
-          for (int c = lid * 16; c < hidden; c += kLocal * 16) {
+          const sycl::half* mask_p = static_cast<const sycl::half*>(p.mask_embed);
+          for (int c = lid * 16; c < p.hidden; c += kLocal * 16) {
             esimd::block_store<sycl::half, 16>(dst + c,
-                                               esimd::block_load<sycl::half, 16>(mask_embed + c));
+                                               esimd::block_load<sycl::half, 16>(mask_p + c));
           }
         }
       });
@@ -151,14 +156,21 @@ sycl::event launch_inkling_dspark_attn(sycl::queue& q, const sycl::half* qkv,
   const int q_dim = n_heads * head_dim, kv_dim = n_kv * head_dim;
   const int qkv_stride = q_dim + 2 * kv_dim, gqa_ratio = n_heads / n_kv;
   constexpr float kScale = 0.08838834764831845f;
+  const ::xedeek::DsparkAttnParams p{
+      qkv,      k_cache, v_cache, attn_out,   block_size, n_heads, n_kv,      gqa_ratio,
+      head_dim, q_dim,   kv_dim,  qkv_stride, cap,        max_win, pos_start, 0u,
+  };
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(block_size) * n_heads),
                         sycl::range<1>(1)),
-      [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
         const int idx = static_cast<int>(item.get_group(0));
-        const int r = idx / n_heads, h = idx - r * n_heads, kvh = h / gqa_ratio;
+        const int r = idx / p.n_heads, h = idx - r * p.n_heads, kvh = h / p.gqa_ratio;
+        const sycl::half* qkv_p = static_cast<const sycl::half*>(p.qkv);
+        const sycl::half* k_cache_p = static_cast<const sycl::half*>(p.k_cache);
+        const sycl::half* v_cache_p = static_cast<const sycl::half*>(p.v_cache);
 
-        const sycl::half* qp = qkv + static_cast<size_t>(r) * qkv_stride + h * head_dim;
+        const sycl::half* qp = qkv_p + static_cast<size_t>(r) * p.qkv_stride + h * p.head_dim;
         const esimd::simd<float, 64> q0 =
             esimd::simd<float, 64>(esimd::block_load<sycl::half, 64>(qp)) * kScale;
         const esimd::simd<float, 64> q1 =
@@ -179,18 +191,20 @@ sycl::event launch_inkling_dspark_attn(sycl::queue& q, const sycl::half* qkv,
           o1 = o1 * alpha + esimd::simd<float, 64>(esimd::block_load<sycl::half, 64>(vp + 64)) * w;
         };
 
-        const int first = (pos_start > max_win) ? (pos_start - max_win) : 0;
-        for (int t = first; t < pos_start; ++t) {
-          const size_t off = (static_cast<size_t>(t % cap) * n_kv + kvh) * head_dim;
-          attend_kv(k_cache + off, v_cache + off);
+        const int first = (p.pos_start > p.max_win) ? (p.pos_start - p.max_win) : 0;
+        for (int t = first; t < p.pos_start; ++t) {
+          const size_t off = (static_cast<size_t>(t % p.cap) * p.n_kv + kvh) * p.head_dim;
+          attend_kv(k_cache_p + off, v_cache_p + off);
         }
-        for (int w = 0; w < block_size; ++w) {
-          const sycl::half* kp = qkv + static_cast<size_t>(w) * qkv_stride + q_dim + kvh * head_dim;
-          attend_kv(kp, kp + kv_dim);
+        for (int w = 0; w < p.block_size; ++w) {
+          const sycl::half* kp =
+              qkv_p + static_cast<size_t>(w) * p.qkv_stride + p.q_dim + kvh * p.head_dim;
+          attend_kv(kp, kp + p.kv_dim);
         }
 
         const float inv_d = (d_val > 0.0f) ? (1.0f / d_val) : 0.0f;
-        sycl::half* out_p = attn_out + static_cast<size_t>(r) * q_dim + h * head_dim;
+        sycl::half* out_p = static_cast<sycl::half*>(p.attn_out) +
+                            static_cast<size_t>(r) * p.q_dim + h * p.head_dim;
         esimd::block_store<sycl::half, 64>(out_p, esimd::simd<sycl::half, 64>(o0 * inv_d));
         esimd::block_store<sycl::half, 64>(out_p + 64, esimd::simd<sycl::half, 64>(o1 * inv_d));
       });
@@ -247,13 +261,17 @@ sycl::event launch_inkling_dspark_topk256_f16(sycl::queue& q, const sycl::half* 
                                               float* cand_val, int32_t* cand_tok, int num_drafts,
                                               int vocab_stride, int argmax_vocab) {
   constexpr int kSlices = 32, kPerSlice = 8;
+  const ::xedeek::DsparkTopk256F16Params p{
+      base_logits_f16, cand_val, cand_tok, vocab_stride, argmax_vocab,
+  };
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_drafts) * kSlices),
                         sycl::range<1>(1)),
-      [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
         const int wg = static_cast<int>(item.get_group(0));
         const int d = wg / kSlices, s = wg - d * kSlices;
-        const sycl::half* row = base_logits_f16 + static_cast<size_t>(d) * vocab_stride;
+        const sycl::half* row = static_cast<const sycl::half*>(p.base_logits_f16) +
+                                static_cast<size_t>(d) * p.vocab_stride;
 
         float best_v[kPerSlice];
         int32_t best_i[kPerSlice];
@@ -265,7 +283,7 @@ sycl::event launch_inkling_dspark_topk256_f16(sycl::queue& q, const sycl::half* 
         float min_v = -1e30f;
         int min_pos = 0;
 
-        for (int idx = s; idx < argmax_vocab; idx += kSlices) {
+        for (int idx = s; idx < p.argmax_vocab; idx += kSlices) {
           const float v = static_cast<float>(row[idx]);
           if (v > min_v) {
             best_v[min_pos] = v;
@@ -285,8 +303,8 @@ sycl::event launch_inkling_dspark_topk256_f16(sycl::queue& q, const sycl::half* 
         const size_t base_out = static_cast<size_t>(d) * kInklingDsparkCands + s * kPerSlice;
 #pragma unroll
         for (int k = 0; k < kPerSlice; ++k) {
-          cand_val[base_out + k] = best_v[k];
-          cand_tok[base_out + k] = best_i[k];
+          p.cand_val[base_out + k] = best_v[k];
+          p.cand_tok[base_out + k] = best_i[k];
         }
       });
 }

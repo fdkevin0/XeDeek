@@ -5,6 +5,7 @@ use crate::catalog::ComputeSink;
 use crate::error::L0Result;
 use crate::loop_ops::LoopKernels;
 use crate::ops_common::check_gqa_dims;
+use crate::pack::pod_abi::{DsparkAttnParams, DsparkInitBlockParams, DsparkTopk256F16Params};
 use crate::unit::KernelUnit;
 use crate::{define_args, dispatch_kernel, ensure_l0_arg};
 
@@ -267,11 +268,20 @@ impl LoopKernels<'_> {
             p.block_size,
             p.hidden
         );
+        let params = DsparkInitBlockParams {
+            h_embed_tokens: p.h_embed_tokens,
+            embed_norm: p.embed_norm,
+            mask_embed: p.mask_embed,
+            block_x: p.block_x,
+            anchor_tok: p.anchor_tok,
+            hidden: p.hidden,
+            eps: p.eps,
+            pad: 0,
+        };
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_dspark_init_block"]),
             1d(16, p.block_size),
-            [ptr: p.block_x, i32: p.hidden, ptr: p.h_embed_tokens, i32: p.anchor_tok, f32: p.eps,
-             ptr: p.embed_norm, ptr: p.mask_embed]
+            [pod: &params.to_le_bytes()]
         )
     }
 
@@ -306,12 +316,28 @@ impl LoopKernels<'_> {
             p.max_win,
             p.pos_start
         );
+        let params = DsparkAttnParams {
+            qkv: p.qkv,
+            k_cache: p.k_cache,
+            v_cache: p.v_cache,
+            attn_out: p.attn_out,
+            block_size: p.block_size,
+            n_heads: p.n_heads,
+            n_kv: p.n_kv,
+            gqa_ratio: p.n_heads / p.n_kv,
+            head_dim: p.head_dim,
+            q_dim,
+            kv_dim,
+            qkv_stride: q_dim + 2 * kv_dim,
+            cap: p.cap,
+            max_win: p.max_win,
+            pos_start: p.pos_start,
+            pad: 0,
+        };
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_dspark_attn"]),
             1d(1, p.block_size * p.n_heads),
-            [i32: p.n_heads, i32: p.n_heads / p.n_kv, ptr: p.qkv, i32: q_dim + 2 * kv_dim, i32: p.head_dim,
-             i32: p.pos_start, i32: p.max_win, i32: p.cap, i32: p.n_kv, ptr: p.k_cache, ptr: p.v_cache,
-             i32: p.block_size, i32: q_dim, i32: kv_dim, ptr: p.attn_out]
+            [pod: &params.to_le_bytes()]
         )
     }
 
@@ -367,10 +393,17 @@ impl LoopKernels<'_> {
             p.vocab_stride,
             p.argmax_vocab
         );
+        let params = DsparkTopk256F16Params {
+            base_logits_f16: p.base_logits_f16,
+            cand_val: p.cand_val,
+            cand_tok: p.cand_tok,
+            vocab_stride: p.vocab_stride,
+            argmax_vocab: p.argmax_vocab,
+        };
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_dspark_topk256_f16"]),
             1d(1, p.num_drafts * 32),
-            [ptr: p.base_logits_f16, i32: p.vocab_stride, i32: p.argmax_vocab, ptr: p.cand_val, ptr: p.cand_tok]
+            [pod: &params.to_le_bytes()]
         )
     }
 

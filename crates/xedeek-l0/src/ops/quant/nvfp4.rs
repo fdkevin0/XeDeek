@@ -10,6 +10,7 @@ use crate::ops_common::{
 };
 use crate::pack::pod_abi::{
     MoeDownSconvResParams, MoeGroupedDownStage1Params, MoeGroupedGateUpParams,
+    MoeM1DownAccumParams, MoeM1GateUpParams,
 };
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
@@ -175,17 +176,27 @@ impl Nvfp4Kernels<'_> {
         let sk_idx = HotKernel::moe_gu_sk_idx(sk).unwrap_or(0);
         let wg_tiles = if sk == 1 { 32 } else { 16 / sk };
         let (num_tiles, total_tiles) = (p.inter / 16, p.num_active * (p.inter / 16));
+        let params = MoeM1GateUpParams {
+            x: p.x,
+            experts_qw: p.experts_qw,
+            experts_sc: p.experts_sc,
+            experts_global_scales: p.experts_global_scales,
+            active_expert_ids: p.active_expert_ids,
+            out_mid: p.out_mid,
+            expert_qw_stride: ((2 * p.inter) as u64) * (p.hidden as u64) / 8,
+            expert_sc_stride: ((2 * p.inter) as u64) * ((p.hidden / 16) as u64),
+            num_tiles,
+            total_tiles,
+            num_k_groups: num_kb,
+            inter: p.inter,
+            act_p0: if softcap { p.gate_cap } else { 0.0 },
+            act_p1: if softcap { p.up_cap } else { 0.0 },
+            ..Default::default()
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeNvfp4GateUpSwiglu { sk_idx, softcap },
             1d((wg_tiles * sk) as u32, ceil_div(total_tiles, wg_tiles) as u32),
-            [
-                i32: num_tiles, i32: total_tiles, ptr: p.active_expert_ids, i32: num_kb,
-                ptr: p.experts_qw, u64: ((2 * p.inter) as u64) * (p.hidden as u64) / 8,
-                ptr: p.experts_sc, u64: ((2 * p.inter) as u64) * ((p.hidden / 16) as u64),
-                ptr: p.x, ptr: p.experts_global_scales,
-                if softcap => { f32: p.gate_cap, f32: p.up_cap },
-                ptr: p.out_mid, i32: p.inter,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -201,16 +212,28 @@ impl Nvfp4Kernels<'_> {
         check_moe_dims("moe_nvfp4_down_accum", p.num_active, p.hidden, p.inter, 64)?;
         let (num_kb, sk, sk_idx, wg_tiles, num_n_tiles) =
             nvfp4_down_geometry(p.hidden, p.inter, p.split_k);
+        let params = MoeM1DownAccumParams {
+            x_mid: p.x_mid,
+            experts_qw: p.experts_qw,
+            experts_sc: p.experts_sc,
+            experts_global_scales: p.experts_global_scales,
+            active_expert_ids: p.active_expert_ids,
+            active_expert_weights: p.active_expert_weights,
+            residual_add: p.residual_add.unwrap_or(0),
+            y: p.y,
+            expert_qw_stride: (p.hidden as u64) * (p.inter as u64) / 8,
+            expert_sc_stride: (p.hidden as u64) * ((p.inter / 16) as u64),
+            num_k_groups: num_kb,
+            num_n_tiles,
+            num_active: p.num_active,
+            hidden: p.hidden,
+            inter: p.inter,
+            ..Default::default()
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeNvfp4DownAccum { sk_idx },
             1d((wg_tiles * 8 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
-            [
-                i32: num_kb, i32: num_n_tiles, i32: p.num_active, ptr: p.active_expert_ids,
-                ptr: p.active_expert_weights, ptr: p.experts_global_scales, ptr: p.x_mid, i32: p.inter,
-                ptr: p.experts_qw, u64: (p.hidden as u64) * (p.inter as u64) / 8,
-                ptr: p.experts_sc, u64: (p.hidden as u64) * ((p.inter / 16) as u64),
-                opt: p.residual_add, ptr: p.y,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }

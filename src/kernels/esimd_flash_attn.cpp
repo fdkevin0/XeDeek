@@ -330,35 +330,43 @@ inline sycl::event launch_gqa_flash_decoding_slm(sycl::queue& q, const sycl::hal
   const int gqa_ratio = n_heads / n_kv_heads;
   const int q_dim = n_heads * kHeadDim;
   const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
+  const size_t total_items = static_cast<size_t>(m) * n_heads;
+  const ::xedeek::GqaFlashDecodeParams p{
+      q_rot,      k_pages,       k_scales,    v_pages, v_scales,      page_table,
+      attn_out,   pos_start_dev, total_items, m,       pos_start_imm, n_heads,
+      n_kv_heads, gqa_ratio,     q_dim,       kv_cap,  inv_sqrt_d,
+  };
 
   if constexpr (SPLIT_KV == 1) {
-    const size_t total_items = static_cast<size_t>(m) * n_heads;
     constexpr size_t kLocal = 16;
     const size_t global = ((total_items + kLocal - 1) / kLocal) * kLocal;
 
     return q.parallel_for(
         sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kLocal)),
-        [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
           const size_t tid = item.get_global_linear_id();
-          if (tid >= total_items) return;
+          if (tid >= p.total_items) return;
 
-          const int head = static_cast<int>(tid / static_cast<size_t>(m));
-          const int tok = static_cast<int>(tid % static_cast<size_t>(m));
-          const int kvh = head / gqa_ratio;
-          const int pos_base = (pos_start_dev != nullptr) ? pos_start_dev[0] : pos_start_imm;
+          const int head = static_cast<int>(tid / static_cast<size_t>(p.m));
+          const int tok = static_cast<int>(tid % static_cast<size_t>(p.m));
+          const int kvh = head / p.gqa_ratio;
+          const int pos_base = (p.pos_start_dev != nullptr) ? p.pos_start_dev[0] : p.pos_start_imm;
           const int raw_seq = pos_base + tok + 1;
-          const int seq_len = (kv_cap > 0 && raw_seq > kv_cap) ? kv_cap : raw_seq;
+          const int seq_len = (p.kv_cap > 0 && raw_seq > p.kv_cap) ? p.kv_cap : raw_seq;
 
           float m_max = -1e30f;
           float l_sum = 0.0f;
           esimd::simd<float, kHalfDim> o0 = 0.0f;
           esimd::simd<float, kHalfDim> o1 = 0.0f;
 
-          detail::load_q_and_accum_range<kIsQ4>(q_rot, tok, head, q_dim, inv_sqrt_d, k_pages,
-                                                k_scales, v_pages, v_scales, page_table, n_kv_heads,
-                                                kvh, 0, seq_len, m_max, l_sum, o0, o1);
+          detail::load_q_and_accum_range<kIsQ4>(
+              static_cast<const sycl::half*>(p.q_rot), tok, head, p.q_dim, p.inv_sqrt_d, p.k_pages,
+              static_cast<const sycl::half*>(p.k_scales), p.v_pages,
+              static_cast<const sycl::half*>(p.v_scales), p.page_table, p.n_kv_heads, kvh, 0,
+              seq_len, m_max, l_sum, o0, o1);
 
-          detail::store_head128_norm(attn_out + static_cast<size_t>(tok) * q_dim + head * kHeadDim,
+          detail::store_head128_norm(static_cast<sycl::half*>(p.attn_out) +
+                                         static_cast<size_t>(tok) * p.q_dim + head * kHeadDim,
                                      l_sum, o0, o1);
         });
   } else {
@@ -366,16 +374,19 @@ inline sycl::event launch_gqa_flash_decoding_slm(sycl::queue& q, const sycl::hal
 
     return q.parallel_for(
         sycl::nd_range<1>(sycl::range<1>(num_wgs * SPLIT_KV), sycl::range<1>(SPLIT_KV)),
-        [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
           esimd::slm_init<kHeadSlmBytes>();
           const int wg = static_cast<int>(item.get_group(0));
           const int s = static_cast<int>(item.get_local_id(0));
-          const int tok = wg / n_heads;
-          const int head = wg % n_heads;
-          const int kvh = head / gqa_ratio;
+          const int tok = wg / p.n_heads;
+          const int head = wg % p.n_heads;
+          const int kvh = head / p.gqa_ratio;
           detail::gqa_flash_split_body<SPLIT_KV, kIsQ4>(
-              tok, head, kvh, s, 0u, pos_start_dev, pos_start_imm, kv_cap, q_rot, q_dim, inv_sqrt_d,
-              k_pages, k_scales, v_pages, v_scales, page_table, n_kv_heads, attn_out);
+              tok, head, kvh, s, 0u, p.pos_start_dev, p.pos_start_imm, p.kv_cap,
+              static_cast<const sycl::half*>(p.q_rot), p.q_dim, p.inv_sqrt_d, p.k_pages,
+              static_cast<const sycl::half*>(p.k_scales), p.v_pages,
+              static_cast<const sycl::half*>(p.v_scales), p.page_table, p.n_kv_heads,
+              static_cast<sycl::half*>(p.attn_out));
         });
   }
 }
@@ -396,22 +407,32 @@ inline sycl::event launch_gqa_group_flash_decoding(
   const int q_dim = n_heads * kHeadDim;
   const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
   const size_t num_wgs = static_cast<size_t>(m) * n_kv_heads;
+  const ::xedeek::GqaFlashDecodeParams p{
+      q_rot,      k_pages,       k_scales,
+      v_pages,    v_scales,      page_table,
+      attn_out,   pos_start_dev, static_cast<uint64_t>(m) * static_cast<uint64_t>(n_heads),
+      m,          pos_start_imm, n_heads,
+      n_kv_heads, GQA_RATIO,     q_dim,
+      kv_cap,     inv_sqrt_d,
+  };
 
   return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(num_wgs * kLocal), sycl::range<1>(kLocal)),
-                        [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+                        [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
                           esimd::slm_init<kTotalSlmBytes>();
                           const int wg = static_cast<int>(item.get_group(0));
                           const int lid = static_cast<int>(item.get_local_id(0));
-                          const int kvh = wg / m;
-                          const int tok = wg % m;
+                          const int kvh = wg / p.m;
+                          const int tok = wg % p.m;
                           const int head_local = lid / SPLIT_KV;
                           const int s = lid % SPLIT_KV;
                           const int head = kvh * GQA_RATIO + head_local;
                           const uint32_t h_slm = static_cast<uint32_t>(head_local) * kHeadSlmBytes;
                           detail::gqa_flash_split_body<SPLIT_KV, kIsQ4>(
-                              tok, head, kvh, s, h_slm, pos_start_dev, pos_start_imm, kv_cap, q_rot,
-                              q_dim, inv_sqrt_d, k_pages, k_scales, v_pages, v_scales, page_table,
-                              n_kv_heads, attn_out);
+                              tok, head, kvh, s, h_slm, p.pos_start_dev, p.pos_start_imm, p.kv_cap,
+                              static_cast<const sycl::half*>(p.q_rot), p.q_dim, p.inv_sqrt_d,
+                              p.k_pages, static_cast<const sycl::half*>(p.k_scales), p.v_pages,
+                              static_cast<const sycl::half*>(p.v_scales), p.page_table,
+                              p.n_kv_heads, static_cast<sycl::half*>(p.attn_out));
                         });
 }
 

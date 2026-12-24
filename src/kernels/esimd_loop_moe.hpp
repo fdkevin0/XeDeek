@@ -91,76 +91,83 @@ sycl::event launch_inkling_moe_router_topk(sycl::queue& q, const sycl::half* x,
                                            int top_k, float route_scale, float* logits_scratch,
                                            int batch_m, float top_p, int min_k,
                                            int32_t* k_eff_accum) {
+  constexpr int kExpertsPerWg = 4, kSplitK = 4, kLocal = kExpertsPerWg * kSplitK;
+  const int num_wgs = (num_experts + kExpertsPerWg - 1) / kExpertsPerWg;
+  const ::xedeek::InklingMoeRouterTopkParams p{
+      x,           router_weight, router_bias, logits_scratch, out_expert_ids,   out_expert_weights,
+      k_eff_accum, num_wgs,       num_experts, hidden,         hidden / kSplitK, top_k,
+      min_k,       top_p,         route_scale,
+  };
+
   if ((hidden % 256) == 0) {
-    constexpr int kExpertsPerWg = 4, kSplitK = 4, kLocal = kExpertsPerWg * kSplitK;
     constexpr uint32_t kSlmBytes = kLocal * sizeof(float);
-    const int num_wgs = (num_experts + kExpertsPerWg - 1) / kExpertsPerWg;
-    const int k_slice = hidden / kSplitK;
 
     auto run_k1 = [&](auto batched_tag) {
       constexpr bool kBatched = decltype(batched_tag)::value;
-      q.parallel_for(
-          sycl::nd_range<1>(
-              sycl::range<1>(static_cast<size_t>(batch_m) * static_cast<size_t>(num_wgs) * kLocal),
-              sycl::range<1>(kLocal)),
-          [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-            esimd::slm_init<kSlmBytes>();
-            const int wg_flat = static_cast<int>(item.get_group(0));
-            const int tok = kBatched ? (wg_flat / num_wgs) : 0;
-            const int wg = kBatched ? (wg_flat - tok * num_wgs) : wg_flat;
-            const int lid = static_cast<int>(item.get_local_id(0));
-            const int local_e = lid / kSplitK;
-            const int ks = lid % kSplitK;
-            const int e = wg * kExpertsPerWg + local_e;
-            const sycl::half* x_tok =
-                kBatched ? (x + static_cast<size_t>(tok) * static_cast<size_t>(hidden)) : x;
+      q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(batch_m) *
+                                                      static_cast<size_t>(num_wgs) * kLocal),
+                                       sycl::range<1>(kLocal)),
+                     [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+                       esimd::slm_init<kSlmBytes>();
+                       const int wg_flat = static_cast<int>(item.get_group(0));
+                       const int tok = kBatched ? (wg_flat / p.num_wgs) : 0;
+                       const int wg = kBatched ? (wg_flat - tok * p.num_wgs) : wg_flat;
+                       const int lid = static_cast<int>(item.get_local_id(0));
+                       const int local_e = lid / kSplitK;
+                       const int ks = lid % kSplitK;
+                       const int e = wg * kExpertsPerWg + local_e;
+                       const sycl::half* x_base = static_cast<const sycl::half*>(p.x);
+                       const sycl::half* x_tok =
+                           kBatched
+                               ? (x_base + static_cast<size_t>(tok) * static_cast<size_t>(p.hidden))
+                               : x_base;
 
-            float part = 0.0f;
-            if (e < num_experts) {
-              const sycl::half* w_row = router_weight + static_cast<size_t>(e) * hidden;
-              const int k_begin = ks * k_slice;
-              part = dot_f16_vec64<true>(x_tok, w_row, k_begin, k_begin + k_slice,
-                                         xedeek::esimd_lsc::kLoadCached64,
-                                         xedeek::esimd_lsc::kLoadStream64);
-            }
-            slm_put_f32(static_cast<uint32_t>(lid) * sizeof(float), part);
-            esimd::barrier();
+                       float part = 0.0f;
+                       if (e < p.num_experts) {
+                         const sycl::half* w_row = static_cast<const sycl::half*>(p.router_weight) +
+                                                   static_cast<size_t>(e) * p.hidden;
+                         const int k_begin = ks * p.k_slice;
+                         part = dot_f16_vec64<true>(x_tok, w_row, k_begin, k_begin + p.k_slice,
+                                                    xedeek::esimd_lsc::kLoadCached64,
+                                                    xedeek::esimd_lsc::kLoadStream64);
+                       }
+                       slm_put_f32(static_cast<uint32_t>(lid) * sizeof(float), part);
+                       esimd::barrier();
 
-            if (ks == 0 && e < num_experts) {
-              const auto p4 = esimd::slm_block_load<float, kSplitK>(
-                  static_cast<uint32_t>(local_e * kSplitK) * sizeof(float));
-              esimd::block_store<float, 1>(
-                  logits_scratch + static_cast<size_t>(tok) * num_experts + e,
-                  esimd::simd<float, 1>(esimd::reduce<float>(p4, std::plus<>{})));
-            }
-          });
+                       if (ks == 0 && e < p.num_experts) {
+                         const auto p4 = esimd::slm_block_load<float, kSplitK>(
+                             static_cast<uint32_t>(local_e * kSplitK) * sizeof(float));
+                         esimd::block_store<float, 1>(
+                             p.logits_scratch + static_cast<size_t>(tok) * p.num_experts + e,
+                             esimd::simd<float, 1>(esimd::reduce<float>(p4, std::plus<>{})));
+                       }
+                     });
     };
     if (batch_m == 1)
       run_k1(std::false_type{});
     else
       run_k1(std::true_type{});
   } else {
-    constexpr int kExpertsPerWg = 4;
-    const int num_wgs = (num_experts + kExpertsPerWg - 1) / kExpertsPerWg;
     q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kExpertsPerWg),
                                      sycl::range<1>(kExpertsPerWg)),
-                   [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+                   [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
                      const int e = static_cast<int>(item.get_global_linear_id());
-                     if (e >= num_experts) return;
-                     const sycl::half* w_row = router_weight + static_cast<size_t>(e) * hidden;
-                     const float dot =
-                         dot_f16_vec64<false>(x, w_row, 0, hidden, xedeek::esimd_lsc::kLoadCached64,
-                                              xedeek::esimd_lsc::kLoadStream64);
-                     esimd::block_store<float, 1>(logits_scratch + e, esimd::simd<float, 1>(dot));
+                     if (e >= p.num_experts) return;
+                     const sycl::half* w_row = static_cast<const sycl::half*>(p.router_weight) +
+                                               static_cast<size_t>(e) * p.hidden;
+                     const float dot = dot_f16_vec64<false>(
+                         static_cast<const sycl::half*>(p.x), w_row, 0, p.hidden,
+                         xedeek::esimd_lsc::kLoadCached64, xedeek::esimd_lsc::kLoadStream64);
+                     esimd::block_store<float, 1>(p.logits_scratch + e, esimd::simd<float, 1>(dot));
                    });
   }
 
   if (num_experts == 128 && top_k == 8) {
     return q.parallel_for(
         sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(batch_m)), sycl::range<1>(1)),
-        [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
           const int tok = static_cast<int>(item.get_group(0));
-          const float* logits_tok = logits_scratch + static_cast<size_t>(tok) * 128u;
+          const float* logits_tok = p.logits_scratch + static_cast<size_t>(tok) * 128u;
           constexpr auto kLoadProps = xedeek::esimd_lsc::kLoadCached32;
 
           esimd::simd<float, 32> raw[4], bi[4];
@@ -169,8 +176,8 @@ sycl::event launch_inkling_moe_router_topk(sycl::queue& q, const sycl::half* x,
             const esimd::simd<float, 32> lg =
                 esimd::block_load<float, 32>(logits_tok + b * 32, kLoadProps);
             const esimd::simd<float, 32> rb =
-                (router_bias != nullptr)
-                    ? esimd::block_load<float, 32>(router_bias + b * 32, kLoadProps)
+                (p.router_bias != nullptr)
+                    ? esimd::block_load<float, 32>(p.router_bias + b * 32, kLoadProps)
                     : esimd::simd<float, 32>(0.0f);
             raw[b] = esimd_sigmoid60(lg);
             bi[b] = raw[b] + rb;
@@ -218,9 +225,9 @@ sycl::event launch_inkling_moe_router_topk(sycl::queue& q, const sycl::half* x,
 
           int32_t k_eff = 8;
           float kept_sum = topk_sum;
-          if (top_p < 1.0f && min_k < 8) {
-            const int eff_min = (min_k < 1) ? 1 : min_k;
-            const float thresh = top_p * topk_sum;
+          if (p.top_p < 1.0f && p.min_k < 8) {
+            const int eff_min = (p.min_k < 1) ? 1 : p.min_k;
+            const float thresh = p.top_p * topk_sum;
             float cum = 0.0f;
             for (int k = 0; k < 8; ++k) {
               cum += static_cast<float>(sel_raw[k]);
@@ -235,12 +242,12 @@ sycl::event launch_inkling_moe_router_topk(sycl::queue& q, const sycl::half* x,
               sel_raw[k] = 0.0f;
             }
           }
-          const float inv = route_scale / (kept_sum + 1e-20f);
-          esimd::block_store<int32_t, 8>(out_expert_ids + static_cast<size_t>(tok) * 8u, sel_ids);
-          esimd::block_store<float, 8>(out_expert_weights + static_cast<size_t>(tok) * 8u,
+          const float inv = p.route_scale / (kept_sum + 1e-20f);
+          esimd::block_store<int32_t, 8>(p.out_expert_ids + static_cast<size_t>(tok) * 8u, sel_ids);
+          esimd::block_store<float, 8>(p.out_expert_weights + static_cast<size_t>(tok) * 8u,
                                        sel_raw * inv);
-          if (k_eff_accum != nullptr) {
-            esimd::atomic_update<esimd::atomic_op::add>(k_eff_accum, esimd::simd<uint32_t, 1>(0u),
+          if (p.k_eff_accum != nullptr) {
+            esimd::atomic_update<esimd::atomic_op::add>(p.k_eff_accum, esimd::simd<uint32_t, 1>(0u),
                                                         esimd::simd<int32_t, 1>(k_eff),
                                                         esimd::simd_mask<1>(1));
           }
@@ -255,26 +262,26 @@ sycl::event launch_inkling_moe_router_topk(sycl::queue& q, const sycl::half* x,
 
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(1), sycl::range<1>(1)),
-      [=](sycl::nd_item<1>) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<1>) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmBytes>();
-        const int num_chunks = (num_experts + 31) / 32;
+        const int num_chunks = (p.num_experts + 31) / 32;
 
         for (int c = 0; c < num_chunks; ++c) {
           const int base = c * 32;
           esimd::simd<float, 32> lg = -60.0f, rb = 0.0f;
-          if (base + 32 <= num_experts) {
-            lg = esimd::block_load<float, 32>(logits_scratch + base);
-            if (router_bias != nullptr) rb = esimd::block_load<float, 32>(router_bias + base);
+          if (base + 32 <= p.num_experts) {
+            lg = esimd::block_load<float, 32>(p.logits_scratch + base);
+            if (p.router_bias != nullptr) rb = esimd::block_load<float, 32>(p.router_bias + base);
           } else {
-            for (int i = 0; i < num_experts - base; ++i) {
-              lg[i] = logits_scratch[base + i];
-              if (router_bias != nullptr) rb[i] = router_bias[base + i];
+            for (int i = 0; i < p.num_experts - base; ++i) {
+              lg[i] = p.logits_scratch[base + i];
+              if (p.router_bias != nullptr) rb[i] = p.router_bias[base + i];
             }
           }
           esimd::simd<float, 32> raw = esimd_sigmoid60(lg);
           esimd::simd<float, 32> bi = raw + rb;
-          if (base + 32 > num_experts) {
-            bi.merge(-1e30f, esimd::simd<int32_t, 32>(base, 1) >= num_experts);
+          if (base + 32 > p.num_experts) {
+            bi.merge(-1e30f, esimd::simd<int32_t, 32>(base, 1) >= p.num_experts);
           }
           esimd::slm_block_store<float, 32>(kOffRaw + static_cast<uint32_t>(base) * sizeof(float),
                                             raw);
@@ -283,7 +290,7 @@ sycl::event launch_inkling_moe_router_topk(sycl::queue& q, const sycl::half* x,
         }
 
         float topk_sum = 0.0f;
-        for (int k = 0; k < top_k; ++k) {
+        for (int k = 0; k < p.top_k; ++k) {
           int32_t best_e = 0;
           float best_bi = -1e30f;
           for (int c = 0; c < num_chunks; ++c) {
@@ -304,13 +311,13 @@ sycl::event launch_inkling_moe_router_topk(sycl::queue& q, const sycl::half* x,
           topk_sum += raw_val;
         }
 
-        const float inv = route_scale / (topk_sum + 1e-20f);
-        for (int k = 0; k < top_k; ++k) {
-          out_expert_ids[k] = esimd::slm_block_load<int32_t, 1>(kOffIds + static_cast<uint32_t>(k) *
-                                                                              sizeof(int32_t))[0];
-          out_expert_weights[k] = esimd::slm_block_load<float, 1>(
-                                      kOffWts + static_cast<uint32_t>(k) * sizeof(float))[0] *
-                                  inv;
+        const float inv = p.route_scale / (topk_sum + 1e-20f);
+        for (int k = 0; k < p.top_k; ++k) {
+          p.out_expert_ids[k] = esimd::slm_block_load<int32_t, 1>(
+              kOffIds + static_cast<uint32_t>(k) * sizeof(int32_t))[0];
+          p.out_expert_weights[k] = esimd::slm_block_load<float, 1>(
+                                        kOffWts + static_cast<uint32_t>(k) * sizeof(float))[0] *
+                                    inv;
         }
       });
 }

@@ -6,7 +6,9 @@ use crate::event::Event;
 use crate::hot_kernels::HotKernel;
 use crate::moe_ops::{MoeDownReduceArgs, MoeGroupBufs, MoeKernels};
 use crate::ops_common::{ceil_div, check_moe_dims, check_moe_grouped_dims};
-use crate::pack::pod_abi::{MoeGroupedDownStage1Params, MoeGroupedGateUpParams};
+use crate::pack::pod_abi::{
+    MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeM1DownAccumParams, MoeM1GateUpParams,
+};
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
 define_args! {
@@ -143,16 +145,28 @@ impl Mxfp4Kernels<'_> {
         let sk_idx = HotKernel::moe_dn_sk_idx(sk).unwrap_or(0);
         let (wg_tiles, num_tiles) = (16 / sk, p.inter / 16);
         let total_tiles = p.num_active * num_tiles;
+        let params = MoeM1GateUpParams {
+            x: p.x,
+            experts_qw: p.experts_qw,
+            experts_sc: p.experts_sc,
+            experts_bias: p.experts_bias.unwrap_or(0),
+            active_expert_ids: p.active_expert_ids,
+            out_mid: p.out_mid,
+            expert_qw_stride: ((2 * p.inter) as u64) * (p.hidden as u64) / 8,
+            expert_sc_stride: ((2 * p.inter) as u64) * ((p.hidden / 32) as u64),
+            expert_bias_stride: (2 * p.inter) as u64,
+            num_tiles,
+            total_tiles,
+            num_k_groups: num_k_blocks,
+            inter: p.inter,
+            act_p0: p.alpha,
+            act_p1: p.limit,
+            ..Default::default()
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeMxfp4GateUpSwiglu { sk_idx },
             1d((wg_tiles * sk) as u32, ceil_div(total_tiles, wg_tiles) as u32),
-            [
-                i32: total_tiles, i32: num_tiles, ptr: p.active_expert_ids, i32: num_k_blocks,
-                ptr: p.experts_qw, u64: ((2 * p.inter) as u64) * (p.hidden as u64) / 8,
-                ptr: p.experts_sc, u64: ((2 * p.inter) as u64) * ((p.hidden / 32) as u64),
-                ptr: p.x, opt: p.experts_bias, u64: (2 * p.inter) as u64, f32: p.alpha, f32: p.limit,
-                ptr: p.out_mid, i32: p.inter,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -176,16 +190,28 @@ impl Mxfp4Kernels<'_> {
         };
         let sk_idx = HotKernel::moe_dn_sk_idx(sk).unwrap_or(0);
         let (wg_tiles, num_n_tiles) = (if sk <= 2 { 2 } else { 1 }, p.hidden / 16);
+        let params = MoeM1DownAccumParams {
+            x_mid: p.x_mid,
+            experts_qw: p.experts_qw,
+            experts_sc: p.experts_sc,
+            experts_bias: p.experts_bias.unwrap_or(0),
+            active_expert_ids: p.active_expert_ids,
+            active_expert_weights: p.active_expert_weights,
+            residual_add: p.residual_add.unwrap_or(0),
+            y: p.y,
+            expert_qw_stride: (p.hidden as u64) * (p.inter as u64) / 8,
+            expert_sc_stride: (p.hidden as u64) * ((p.inter / 32) as u64),
+            num_k_groups: num_k_blocks,
+            num_n_tiles,
+            num_active: p.num_active,
+            hidden: p.hidden,
+            inter: p.inter,
+            ..Default::default()
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeMxfp4DownAccum { sk_idx },
             1d((wg_tiles * 4 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
-            [
-                i32: num_k_blocks, i32: num_n_tiles, i32: p.num_active, ptr: p.active_expert_ids,
-                ptr: p.active_expert_weights, ptr: p.x_mid, i32: p.inter, ptr: p.experts_qw,
-                u64: (p.hidden as u64) * (p.inter as u64) / 8, ptr: p.experts_sc,
-                u64: (p.hidden as u64) * ((p.inter / 32) as u64), opt: p.experts_bias, i32: p.hidden,
-                opt: p.residual_add, ptr: p.y,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -359,15 +385,25 @@ impl Mxfp4Kernels<'_> {
         let sk_idx = HotKernel::moe_dn_sk_idx(sk).unwrap_or(0);
         let (wg_tiles, num_tiles) = (16 / sk, p.inter / 16);
         let total_tiles = p.num_active * num_tiles;
+        let params = MoeM1GateUpParams {
+            x: p.x,
+            experts_qw: p.experts_qw,
+            experts_sc: p.experts_sc,
+            active_expert_ids: p.active_expert_ids,
+            out_mid: p.out_mid,
+            expert_qw_stride: (p.inter as u64) * (p.hidden as u64) / 8,
+            expert_sc_stride: (p.inter as u64) * ((p.hidden / 32) as u64),
+            num_tiles,
+            total_tiles,
+            num_k_groups: num_k_blocks,
+            inter: p.inter,
+            act_p0: p.clamp_scale,
+            ..Default::default()
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeMxfp4UpRelu2 { sk_idx },
             1d((wg_tiles * sk) as u32, ceil_div(total_tiles, wg_tiles) as u32),
-            [
-                i32: total_tiles, i32: num_tiles, ptr: p.active_expert_ids, i32: num_k_blocks,
-                ptr: p.experts_qw, u64: (p.inter as u64) * (p.hidden as u64) / 8,
-                ptr: p.experts_sc, u64: (p.inter as u64) * ((p.hidden / 32) as u64),
-                ptr: p.x, f32: p.clamp_scale, ptr: p.out_mid, i32: p.inter,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }

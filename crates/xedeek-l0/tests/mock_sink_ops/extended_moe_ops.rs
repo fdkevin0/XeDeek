@@ -354,7 +354,12 @@ fn run_extended_moe_g32_asym_ops(catalog: &KernelCatalog, require_schema: bool) 
     assert!(gu1
         .kernel_name
         .contains("launch_moe_w4a16_g32_asym_gate_up_swiglu_implILi4ELb1EE"));
-    assert_eq!(gu1.args.len(), gu0.args.len() + 2);
+    assert_eq!(gu0.args.len(), 1);
+    assert_eq!(gu1.args.len(), 1);
+    assert_eq!(
+        gu1.args[0].as_scalar_bytes().unwrap().len(),
+        xedeek_l0::MoeM1GateUpParams::BYTE_SIZE
+    );
 
     let mut dn = MoeW4a16G32AsymDownAccumArgs {
         x_mid: b4,

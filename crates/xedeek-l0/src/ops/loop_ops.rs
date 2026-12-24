@@ -9,7 +9,8 @@ use crate::event::Event;
 use crate::hot_kernels::HotKernel;
 use crate::pack::pod_abi::{
     InklingAttnPrepStoreQ8Params, InklingControllerV2Params, InklingDepthNormParams,
-    InklingQrgsKvW4a16Params, MoeDownSconvResParams, SwaAttnDecodeParams, SwaAttnVerifyParams,
+    InklingMoeRouterTopkParams, InklingQrgsKvW4a16Params, MoeDownSconvResParams,
+    SwaAttnDecodeParams, SwaAttnVerifyParams,
 };
 use crate::unit::KernelUnit;
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
@@ -790,18 +791,34 @@ impl LoopKernels<'_> {
         } else {
             "integral_constantIbLb0EEE"
         };
+        let params = InklingMoeRouterTopkParams {
+            x: p.x,
+            router_weight: p.router_weight,
+            router_bias: p.router_bias.unwrap_or(0),
+            logits_scratch: p.logits_scratch,
+            out_expert_ids: p.out_expert_ids,
+            out_expert_weights: p.out_expert_weights,
+            k_eff_accum: p.k_eff_accum.unwrap_or(0),
+            num_wgs,
+            num_experts: p.num_experts,
+            hidden: p.hidden,
+            k_slice: p.hidden / 4,
+            top_k: p.top_k,
+            min_k: p.min_k,
+            top_p: p.top_p,
+            route_scale: p.route_scale,
+        };
+        let pod = params.to_le_bytes();
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_moe_router_topk", k1_tag]),
             1d(16, p.batch_m * num_wgs),
-            [if batched => { i32: num_wgs }, ptr: p.x, i32: p.hidden, i32: p.num_experts,
-             ptr: p.router_weight, i32: p.hidden / 4, ptr: p.logits_scratch]
+            [pod: &pod]
         )?;
         dispatch_kernel!(
             self.0, sink,
             esimd(KernelUnit::LoopOps, &["launch_inkling_moe_router_topk", "nd_itemILi1EEEE0_"]),
             1d(1, p.batch_m),
-            [ptr: p.logits_scratch, opt: p.router_bias, f32: p.top_p, i32: p.min_k, f32: p.route_scale,
-             ptr: p.out_expert_ids, ptr: p.out_expert_weights, opt: p.k_eff_accum]
+            [pod: &pod]
         )
     }
 

@@ -161,13 +161,19 @@ pub use nvfp4_ops::{
 };
 pub use ops_common::clamp_split_k_pow2;
 pub use pack::pod_abi::{
-    Dflash2FusedQkvBidirAttnParams, Dhc4NormDownSiluParams, Eagle3DualRmsnormConcatParams,
-    FusedQknormRopeKvwriteParams, GdnRecurrentBatchedParams, GdnReplayLayerPtrs,
+    Dflash2FusedQkvBidirAttnParams, Dflash2FusedRmsnormConvPrepParams,
+    Dflash2RmsnormF32ToF16Params, Dhc4NormDownSiluParams, DsparkAttnParams, DsparkInitBlockParams,
+    DsparkTopk256F16Params, Eagle3DualRmsnormConcatParams, FusedQknormRopeKvwriteParams,
+    GdnAbConv1dSiluParams, GdnChunkedPrefillParams, GdnRecurrentBatchedParams, GdnReplayLayerPtrs,
+    GdnRestoreReplay36lParams, Gqa64SinkParams, GqaFlashDecodeParams, GqaSparseDecode256Params,
     GqaUsmSparseDecode256Params, InklingAttnPrepStoreQ8Params, InklingControllerV2Params,
-    InklingDepthNormParams, InklingQrgsKvW4a16Params, MoeDownReduceHcInjectParams,
-    MoeDownSconvResParams, MoeGroupedDownStage1Params, MoeGroupedGateUpParams,
-    MoeRouter512Stage2MetaParams, MoeRouter512Stage2Params, MoeW4a16DownAccumHcInjectParams,
-    MoeW4a16DownMbHcInjectParams, QknormPropeKvwriteParams, QknormPropeKvwriteWithIdxParams,
+    InklingDepthNormParams, InklingMoeRouterTopkParams, InklingQrgsKvW4a16Params,
+    MlaAbsorbedDecodeParams, MlaFlashPrefillParams, MlaRopeKvWriteParams,
+    MoeBuildPrefillHotMetaParams, MoeDownReduceHcInjectParams, MoeDownSconvResParams,
+    MoeGroupedDownStage1Params, MoeGroupedGateUpParams, MoeM1DownAccumParams, MoeM1GateUpParams,
+    MoeRouter512PrefillParams, MoeRouter512Stage2MetaParams, MoeRouter512Stage2Params,
+    MoeW4a16DownAccumHcInjectParams, MoeW4a16DownMbHcInjectParams, QknormPropeKvwriteParams,
+    QknormPropeKvwriteWithIdxParams, QkvBiasRopeKvwrite64Params, QsaIndexerScoreTopkParams,
     QsaStepBuffer, RealPleGateConvAddParams, SwaAttnDecodeParams, SwaAttnVerifyParams,
     DEVICE_HOT_BATCH_META_BYTES,
 };

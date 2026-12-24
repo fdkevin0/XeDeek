@@ -588,7 +588,11 @@ fn moe_ops_w3_w4_down_reduce_and_meta() {
     assert!(no_cap
         .kernel_name
         .contains("launch_moe_w3a16_gate_up_swiglu_implILi8ELb0E"));
-    assert_eq!(no_cap.args.len(), 11);
+    assert_eq!(no_cap.args.len(), 1);
+    assert_eq!(
+        no_cap.args[0].as_scalar_bytes().unwrap().len(),
+        xedeek_l0::MoeM1GateUpParams::BYTE_SIZE
+    );
 
     moe.moe_w3a16_gate_up_swiglu(
         &mut sink,
@@ -613,9 +617,19 @@ fn moe_ops_w3_w4_down_reduce_and_meta() {
     assert!(with_cap
         .kernel_name
         .contains("launch_moe_w3a16_gate_up_swiglu_implILi4ELb1E"));
-    assert_eq!(with_cap.args.len(), 13);
-    assert_eq!(with_cap.scalar_f32(9), Some(7.0));
-    assert_eq!(with_cap.scalar_f32(10), Some(7.0));
+    assert_eq!(with_cap.args.len(), 1);
+    let cap_pod = with_cap.args[0].as_scalar_bytes().unwrap();
+    assert_eq!(cap_pod.len(), xedeek_l0::MoeM1GateUpParams::BYTE_SIZE);
+    let p0_off = core::mem::offset_of!(xedeek_l0::MoeM1GateUpParams, act_p0);
+    let p1_off = core::mem::offset_of!(xedeek_l0::MoeM1GateUpParams, act_p1);
+    assert_eq!(
+        f32::from_le_bytes(cap_pod[p0_off..p0_off + 4].try_into().unwrap()),
+        7.0
+    );
+    assert_eq!(
+        f32::from_le_bytes(cap_pod[p1_off..p1_off + 4].try_into().unwrap()),
+        7.0
+    );
 
     // W4A16 down accum valid split_k=4 and invalid split_k=3.
     moe.moe_w4a16_down_accum(

@@ -315,13 +315,29 @@ fn gdn_chunked_prefill_dispatches_gate_modes_and_rejects_bad_dims() {
     assert!(launches[0].kernel_name.contains("AttnGateTypeE1ELb1"));
     assert_eq!(launches[0].group_size, GroupSize::new(32, 1, 1));
     assert_eq!(launches[0].group_count, GroupCount::new(1, 16, 1));
-    assert_eq!(launches[0].scalar_i32(0), Some(2));
-    assert_eq!(launches[0].scalar_u64(6), Some(2048));
+    assert_eq!(launches[0].args.len(), 1);
+    let pod0 = launches[0].args[0].as_scalar_bytes().unwrap();
+    assert_eq!(pod0.len(), xedeek_l0::GdnChunkedPrefillParams::BYTE_SIZE);
+    let kv_ratio_off = core::mem::offset_of!(xedeek_l0::GdnChunkedPrefillParams, kv_ratio);
+    let stride_off = core::mem::offset_of!(xedeek_l0::GdnChunkedPrefillParams, qkv_stride);
+    let z_off = core::mem::offset_of!(xedeek_l0::GdnChunkedPrefillParams, z);
+    assert_eq!(
+        i32::from_le_bytes(pod0[kv_ratio_off..kv_ratio_off + 4].try_into().unwrap()),
+        2
+    );
+    assert_eq!(
+        u64::from_le_bytes(pod0[stride_off..stride_off + 8].try_into().unwrap()),
+        2048
+    );
     assert!(launches[1].kernel_name.contains("AttnGateTypeE1ELb1"));
     assert_eq!(launches[1].group_size, GroupSize::new(16, 1, 1));
     assert_eq!(launches[1].group_count, GroupCount::new(8, 1, 1));
-    assert_eq!(launches[1].args.len(), 5);
-    assert_eq!(launches[1].device_ptr(4), Some(b.aux0));
+    assert_eq!(launches[1].args.len(), 1);
+    let pod1 = launches[1].args[0].as_scalar_bytes().unwrap();
+    assert_eq!(
+        u64::from_le_bytes(pod1[z_off..z_off + 8].try_into().unwrap()),
+        b.aux0
+    );
 
     // Sigmoid with z = Some
     b.gdn_prefill(
@@ -335,7 +351,7 @@ fn gdn_chunked_prefill_dispatches_gate_modes_and_rejects_bad_dims() {
     let launches = sink.take_launches();
     assert_eq!(launches.len(), 2);
     assert!(launches[0].kernel_name.contains("AttnGateTypeE2ELb1"));
-    assert_eq!(launches[1].args.len(), 5);
+    assert_eq!(launches[1].args.len(), 1);
 
     // z = None disables gate even when gate_type != None
     b.gdn_prefill(&cat, &mut sink, None, (16, 4, 8), AttnGateType::Swish)
@@ -343,7 +359,12 @@ fn gdn_chunked_prefill_dispatches_gate_modes_and_rejects_bad_dims() {
     let launches = sink.take_launches();
     assert_eq!(launches.len(), 2);
     assert!(launches[0].kernel_name.contains("AttnGateTypeE0ELb0"));
-    assert_eq!(launches[1].args.len(), 4);
+    assert_eq!(launches[1].args.len(), 1);
+    let pod_ungated = launches[1].args[0].as_scalar_bytes().unwrap();
+    assert_eq!(
+        u64::from_le_bytes(pod_ungated[z_off..z_off + 8].try_into().unwrap()),
+        0
+    );
 
     // Invalid dimensions
     assert_invalid_arg(b.gdn_prefill(&cat, &mut sink, None, (0, 4, 8), AttnGateType::None));
@@ -466,7 +487,11 @@ fn moe_w4a16_gate_up_swiglu_dispatches_sk_softcap_and_rejects_bad_dims() {
     assert!(l0.kernel_name.contains("moe_gate_up_swiglu_implILi8ELb0EE"));
     assert_eq!(l0.group_size, GroupSize::new(16, 1, 1));
     assert_eq!(l0.group_count, GroupCount::new(32, 1, 1));
-    assert_eq!(l0.args.len(), 11);
+    assert_eq!(l0.args.len(), 1);
+    assert_eq!(
+        l0.args[0].as_scalar_bytes().unwrap().len(),
+        xedeek_l0::MoeM1GateUpParams::BYTE_SIZE
+    );
 
     // Explicit sk=4, with softcap
     MoeKernels::new(&cat)
@@ -478,8 +503,13 @@ fn moe_w4a16_gate_up_swiglu_dispatches_sk_softcap_and_rejects_bad_dims() {
     assert!(l1.kernel_name.contains("moe_gate_up_swiglu_implILi4ELb1EE"));
     assert_eq!(l1.group_size, GroupSize::new(16, 1, 1));
     assert_eq!(l1.group_count, GroupCount::new(8, 1, 1));
-    assert_eq!(l1.args.len(), 13);
-    assert_eq!(l1.scalar_f32(9), Some(7.0));
+    assert_eq!(l1.args.len(), 1);
+    let pod1 = l1.args[0].as_scalar_bytes().unwrap();
+    let p0_off = core::mem::offset_of!(xedeek_l0::MoeM1GateUpParams, act_p0);
+    assert_eq!(
+        f32::from_le_bytes(pod1[p0_off..p0_off + 4].try_into().unwrap()),
+        7.0
+    );
 
     // Auto sk=1 (num_kg=3)
     MoeKernels::new(&cat)
@@ -1120,7 +1150,14 @@ fn moe_w3a16_down_accum_dispatches_sk_tiers_and_rejects_bad_dims() {
     assert!(l0.kernel_name.contains("moe_w3a16_down_accum_implILi2EE"));
     assert_eq!(l0.group_size, GroupSize::new(16, 1, 1));
     assert_eq!(l0.group_count, GroupCount::new(128, 1, 1));
-    assert_eq!(l0.device_ptr(11), Some(b.aux0));
+    assert_eq!(l0.args.len(), 1);
+    let pod0 = l0.args[0].as_scalar_bytes().unwrap();
+    assert_eq!(pod0.len(), xedeek_l0::MoeM1DownAccumParams::BYTE_SIZE);
+    let res_off = core::mem::offset_of!(xedeek_l0::MoeM1DownAccumParams, residual_add);
+    assert_eq!(
+        u64::from_le_bytes(pod0[res_off..res_off + 8].try_into().unwrap()),
+        b.aux0
+    );
 
     // Auto sk=1 (inter=192 -> num_kg=3), residual_add=None
     MoeKernels::new(&cat)
@@ -1132,7 +1169,12 @@ fn moe_w3a16_down_accum_dispatches_sk_tiers_and_rejects_bad_dims() {
     assert!(l1.kernel_name.contains("moe_w3a16_down_accum_implILi1EE"));
     assert_eq!(l1.group_size, GroupSize::new(16, 1, 1));
     assert_eq!(l1.group_count, GroupCount::new(64, 1, 1));
-    assert_eq!(l1.device_ptr(11), Some(0));
+    assert_eq!(l1.args.len(), 1);
+    let pod1 = l1.args[0].as_scalar_bytes().unwrap();
+    assert_eq!(
+        u64::from_le_bytes(pod1[res_off..res_off + 8].try_into().unwrap()),
+        0
+    );
 
     // Explicit sk=4
     MoeKernels::new(&cat)

@@ -123,21 +123,37 @@ inline sycl::event launch_moe_mxfp4_gate_up_swiglu_impl(
   const int num_tiles = inter / Mxfp4G32Spec::kTileN;
   const int total_tiles = num_active * num_tiles;
   const int num_wgs = (total_tiles + kWgTiles - 1) / kWgTiles;
-  const int num_k_blocks = hidden / Mxfp4G32Spec::kKBlock;
-  const size_t expert_qw_stride = Mxfp4G32Spec::qweight_u32_count(2 * inter, hidden);
-  const size_t expert_sc_stride = Mxfp4G32Spec::scale_u8_count(2 * inter, hidden);
-  const size_t expert_bias_stride = static_cast<size_t>(2 * inter);
+  const ::xedeek::MoeM1GateUpParams p{
+      x,
+      experts_qw,
+      experts_sc,
+      nullptr,
+      experts_bias,
+      active_expert_ids,
+      out_mid,
+      Mxfp4G32Spec::qweight_u32_count(2 * inter, hidden),
+      Mxfp4G32Spec::scale_u8_count(2 * inter, hidden),
+      static_cast<uint64_t>(2 * inter),
+      num_tiles,
+      total_tiles,
+      hidden / Mxfp4G32Spec::kKBlock,
+      0,
+      inter,
+      alpha,
+      limit,
+      0u,
+  };
 
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
                         sycl::range<1>(kLocal)),
-      [total_tiles, num_tiles, active_expert_ids, num_k_blocks, experts_qw, expert_qw_stride,
-       experts_sc, expert_sc_stride, x, experts_bias, expert_bias_stride, alpha, limit, out_mid,
-       inter](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
         moe_detail::moe_gate_up_swiglu_kernel<Mxfp4Trait, SPLIT_K, false, kWgTiles>(
-            item, num_tiles, total_tiles, active_expert_ids, num_k_blocks, experts_qw,
-            expert_qw_stride, experts_sc, expert_sc_stride, x, alpha, limit, out_mid, inter,
-            nullptr, experts_bias, expert_bias_stride);
+            item, p.num_tiles, p.total_tiles, p.active_expert_ids, p.num_k_groups, p.experts_qw,
+            p.expert_qw_stride, static_cast<const uint8_t*>(p.experts_sc), p.expert_sc_stride,
+            static_cast<const sycl::half*>(p.x), p.act_p0, p.act_p1,
+            static_cast<sycl::half*>(p.out_mid), p.inter, nullptr,
+            static_cast<const sycl::half*>(p.experts_bias), p.expert_bias_stride);
       });
 }
 
@@ -153,20 +169,36 @@ inline sycl::event launch_moe_mxfp4_down_accum_impl(
   constexpr int kLocal = kWgTiles * 4 * SPLIT_K;
   const int num_n_tiles = hidden / kTileN;
   const int num_wgs = (num_n_tiles + kWgTiles - 1) / kWgTiles;
-  const int num_k_blocks = inter / Mxfp4G32Spec::kKBlock;
-  const size_t expert_qw_stride = Mxfp4G32Spec::qweight_u32_count(hidden, inter);
-  const size_t expert_sc_stride = Mxfp4G32Spec::scale_u8_count(hidden, inter);
+  const ::xedeek::MoeM1DownAccumParams p{
+      x_mid,
+      experts_qw,
+      experts_sc,
+      nullptr,
+      experts_bias,
+      active_expert_ids,
+      active_expert_weights,
+      residual_add,
+      y,
+      Mxfp4G32Spec::qweight_u32_count(hidden, inter),
+      Mxfp4G32Spec::scale_u8_count(hidden, inter),
+      inter / Mxfp4G32Spec::kKBlock,
+      0,
+      num_n_tiles,
+      num_active,
+      hidden,
+      inter,
+  };
 
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
                         sycl::range<1>(kLocal)),
-      [num_k_blocks, num_n_tiles, num_active, active_expert_ids, active_expert_weights, x_mid,
-       inter, experts_qw, expert_qw_stride, experts_sc, expert_sc_stride, experts_bias, hidden,
-       residual_add, y](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
         moe_detail::moe_down_accum_kernel<Mxfp4Trait, SPLIT_K, 4, kWgTiles>(
-            item, num_k_blocks, num_n_tiles, num_active, active_expert_ids, active_expert_weights,
-            x_mid, inter, experts_qw, expert_qw_stride, experts_sc, expert_sc_stride, residual_add,
-            y, nullptr, experts_bias, hidden);
+            item, p.num_k_groups, p.num_n_tiles, p.num_active, p.active_expert_ids,
+            p.active_expert_weights, static_cast<const sycl::half*>(p.x_mid), p.inter, p.experts_qw,
+            p.expert_qw_stride, static_cast<const uint8_t*>(p.experts_sc), p.expert_sc_stride,
+            static_cast<const sycl::half*>(p.residual_add), static_cast<sycl::half*>(p.y), nullptr,
+            static_cast<const sycl::half*>(p.experts_bias), p.hidden);
       });
 }
 
@@ -282,59 +314,76 @@ inline sycl::event launch_moe_mxfp4_up_relu2_impl(sycl::queue& q, const sycl::ha
   const int num_tiles = inter / Mxfp4G32Spec::kTileN;
   const int total_tiles = num_active * num_tiles;
   const int num_wgs = (total_tiles + kWgTiles - 1) / kWgTiles;
-  const int num_k_blocks = hidden / Mxfp4G32Spec::kKBlock;
-  const size_t expert_qw_stride = Mxfp4G32Spec::qweight_u32_count(inter, hidden);
-  const size_t expert_sc_stride = Mxfp4G32Spec::scale_u8_count(inter, hidden);
+  const ::xedeek::MoeM1GateUpParams p{
+      x,
+      experts_qw,
+      experts_sc,
+      nullptr,
+      nullptr,
+      active_expert_ids,
+      out_mid,
+      Mxfp4G32Spec::qweight_u32_count(inter, hidden),
+      Mxfp4G32Spec::scale_u8_count(inter, hidden),
+      0u,
+      num_tiles,
+      total_tiles,
+      hidden / Mxfp4G32Spec::kKBlock,
+      0,
+      inter,
+      clamp_scale,
+      0.0f,
+      0u,
+  };
 
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
                         sycl::range<1>(kLocal)),
-      [total_tiles, num_tiles, active_expert_ids, num_k_blocks, experts_qw, expert_qw_stride,
-       experts_sc, expert_sc_stride, x, clamp_scale, out_mid, inter](sycl::nd_item<1> item)
-          SYCL_ESIMD_KERNEL {
-            if constexpr (SPLIT_K > 1) {
-              esimd::slm_init<static_cast<uint32_t>(kWgTiles * SPLIT_K) * 64u>();
-            }
-            const int wg_id = static_cast<int>(item.get_group(0));
-            const int lid = static_cast<int>(item.get_local_id(0));
-            const int tile_in_wg = lid / SPLIT_K;
-            const int sk_lane = lid - tile_in_wg * SPLIT_K;
-            const int g_tile = wg_id * kWgTiles + tile_in_wg;
-            const bool valid = (g_tile < total_tiles);
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        if constexpr (SPLIT_K > 1) {
+          esimd::slm_init<static_cast<uint32_t>(kWgTiles * SPLIT_K) * 64u>();
+        }
+        const int wg_id = static_cast<int>(item.get_group(0));
+        const int lid = static_cast<int>(item.get_local_id(0));
+        const int tile_in_wg = lid / SPLIT_K;
+        const int sk_lane = lid - tile_in_wg * SPLIT_K;
+        const int g_tile = wg_id * kWgTiles + tile_in_wg;
+        const bool valid = (g_tile < p.total_tiles);
 
-            esimd::simd<float, 16> acc = 0.0f;
-            if (valid) {
-              const int a = g_tile / num_tiles;
-              const int nt = g_tile - a * num_tiles;
-              const int32_t slot = active_expert_ids[a];
-              if (slot >= 0) {
-                const int kb_per = (num_k_blocks + SPLIT_K - 1) / SPLIT_K;
-                const int kb_start = sk_lane * kb_per;
-                const int kb_end =
-                    (kb_start + kb_per < num_k_blocks) ? (kb_start + kb_per) : num_k_blocks;
-                const uint32_t* w_base =
-                    experts_qw + static_cast<size_t>(slot) * expert_qw_stride +
-                    static_cast<size_t>(nt) * static_cast<size_t>(num_k_blocks) * 128u;
-                const uint8_t* s_base =
-                    experts_sc + static_cast<size_t>(slot) * expert_sc_stride +
-                    static_cast<size_t>(nt) * static_cast<size_t>(num_k_blocks) * 32u;
-                for (int kb = kb_start; kb < kb_end; ++kb) {
-                  acc += Mxfp4Trait::kgroup_dot16(x + static_cast<size_t>(kb) * 64u,
-                                                  w_base + static_cast<size_t>(kb) * 128u,
-                                                  s_base + static_cast<size_t>(kb) * 32u);
-                }
-              }
+        esimd::simd<float, 16> acc = 0.0f;
+        if (valid) {
+          const int a = g_tile / p.num_tiles;
+          const int nt = g_tile - a * p.num_tiles;
+          const int32_t slot = p.active_expert_ids[a];
+          if (slot >= 0) {
+            const int kb_per = (p.num_k_groups + SPLIT_K - 1) / SPLIT_K;
+            const int kb_start = sk_lane * kb_per;
+            const int kb_end =
+                (kb_start + kb_per < p.num_k_groups) ? (kb_start + kb_per) : p.num_k_groups;
+            const uint32_t* w_base =
+                p.experts_qw + static_cast<size_t>(slot) * p.expert_qw_stride +
+                static_cast<size_t>(nt) * static_cast<size_t>(p.num_k_groups) * 128u;
+            const uint8_t* s_base =
+                static_cast<const uint8_t*>(p.experts_sc) +
+                static_cast<size_t>(slot) * p.expert_sc_stride +
+                static_cast<size_t>(nt) * static_cast<size_t>(p.num_k_groups) * 32u;
+            const sycl::half* x_ptr = static_cast<const sycl::half*>(p.x);
+            for (int kb = kb_start; kb < kb_end; ++kb) {
+              acc += Mxfp4Trait::kgroup_dot16(x_ptr + static_cast<size_t>(kb) * 64u,
+                                              w_base + static_cast<size_t>(kb) * 128u,
+                                              s_base + static_cast<size_t>(kb) * 32u);
             }
-            if constexpr (SPLIT_K > 1) {
-              if (!fp4::slm_reduce_tile16<SPLIT_K>(lid, tile_in_wg * SPLIT_K, sk_lane, acc)) return;
-            }
-            if (!valid) return;
-            const int a = g_tile / num_tiles;
-            const int nt = g_tile - a * num_tiles;
-            esimd::block_store<sycl::half, 16>(
-                out_mid + static_cast<size_t>(a) * inter + nt * 16,
-                esimd::simd<sycl::half, 16>(clamped_relu2_16(acc, clamp_scale)), fp4::kStoreProps);
-          });
+          }
+        }
+        if constexpr (SPLIT_K > 1) {
+          if (!fp4::slm_reduce_tile16<SPLIT_K>(lid, tile_in_wg * SPLIT_K, sk_lane, acc)) return;
+        }
+        if (!valid) return;
+        const int a = g_tile / p.num_tiles;
+        const int nt = g_tile - a * p.num_tiles;
+        esimd::block_store<sycl::half, 16>(
+            static_cast<sycl::half*>(p.out_mid) + static_cast<size_t>(a) * p.inter + nt * 16,
+            esimd::simd<sycl::half, 16>(clamped_relu2_16(acc, p.act_p0)), fp4::kStoreProps);
+      });
 }
 
 inline sycl::event launch_moe_mxfp4_up_relu2_grouped_xmx(
