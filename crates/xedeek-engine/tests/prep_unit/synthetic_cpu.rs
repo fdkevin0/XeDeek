@@ -252,3 +252,152 @@ async fn multi_slot_concurrent_batch_matches_single_stream_greedy() {
     assert_eq!(out_1.generated, ref_1.generated);
     assert_eq!(stream_1, ref_1.generated);
 }
+
+#[tokio::test]
+async fn l2_nvme_prefix_cache_reopen_matches_cold_prefill() {
+    let model_dir = tempdir().expect("model dir");
+    let cache_dir = tempdir().expect("cache dir");
+    write_synthetic_hf_dir(model_dir.path(), &TinyRefConfig::default(), 0x6001)
+        .expect("write fixture");
+
+    let shared_prefix: Vec<i32> = (0..64).map(|i| (i * 11 + 3) % 256).collect();
+    let mut prompt_a = shared_prefix.clone();
+    prompt_a.extend((0..16).map(|i| (i * 5 + 100) % 256));
+    let mut prompt_b = shared_prefix;
+    prompt_b.extend((0..20).map(|i| (i * 7 + 40) % 256));
+
+    // Cold reference output for prompt_a and prompt_b with no L2 cache.
+    let cold_engine = ManagedCausalEngine::new(
+        CpuRefCausalTarget::from_hf_dir(model_dir.path(), 256, 1).expect("load cold"),
+    );
+    let (cold_a, _) = run_engine_req(&cold_engine, greedy_req(prompt_a.clone(), 10, -1)).await;
+    cold_engine.clear_prefix_cache().expect("clear");
+    let (cold_b, _) = run_engine_req(&cold_engine, greedy_req(prompt_b.clone(), 10, -1)).await;
+
+    // Warm L2 NVMe store with prompt_a and drop the engine so Drop flushes + persists index.
+    {
+        let warm_target = CpuRefCausalTarget::from_hf_dir(model_dir.path(), 256, 1)
+            .expect("load warm")
+            .with_l2_nvme_dir(cache_dir.path())
+            .expect("open l2");
+        let warm_engine = ManagedCausalEngine::new(warm_target);
+        let (warm_a, _) = run_engine_req(&warm_engine, greedy_req(prompt_a.clone(), 10, -1)).await;
+        assert_eq!(warm_a.cache_tier, 0);
+        assert_eq!(warm_a.generated, cold_a.generated);
+    }
+
+    // Reopen fresh target pointing at the same L2 directory (empty L1, populated L2 on disk).
+    let reopened = ManagedCausalEngine::new(
+        CpuRefCausalTarget::from_hf_dir(model_dir.path(), 256, 1)
+            .expect("load reopened")
+            .with_l2_nvme_dir(cache_dir.path())
+            .expect("reopen l2"),
+    );
+    let (l2_partial_b, stream_b) = run_engine_req(&reopened, greedy_req(prompt_b, 10, -1)).await;
+    assert_eq!(l2_partial_b.cache_tier, 2);
+    assert_eq!(l2_partial_b.cached_tokens, 64);
+    assert_eq!(l2_partial_b.generated, cold_b.generated);
+    assert_eq!(stream_b, cold_b.generated);
+
+    // Second fresh reopen confirms L2 exact full-prompt hit on prompt_a.
+    let reopened_exact = ManagedCausalEngine::new(
+        CpuRefCausalTarget::from_hf_dir(model_dir.path(), 256, 1)
+            .expect("load reopened exact")
+            .with_l2_nvme_dir(cache_dir.path())
+            .expect("reopen l2 exact"),
+    );
+    let (l2_exact_a, stream_a) =
+        run_engine_req(&reopened_exact, greedy_req(prompt_a.clone(), 10, -1)).await;
+    assert_eq!(l2_exact_a.cache_tier, 2);
+    assert_eq!(l2_exact_a.cached_tokens, prompt_a.len() as i32);
+    assert_eq!(l2_exact_a.generated, cold_a.generated);
+    assert_eq!(stream_a, cold_a.generated);
+}
+
+#[tokio::test]
+async fn speculative_stochastic_leviathan_deterministic_and_rollback_safe() {
+    let dir = tempdir().expect("tempdir");
+    write_synthetic_hf_dir(dir.path(), &TinyRefConfig::default(), 0x7001).expect("write fixture");
+
+    let prompt: Vec<i32> = (0..40).map(|i| (i * 17 + 9) % 256).collect();
+    let sampling = SamplingParams {
+        temperature: 0.85,
+        top_p: 0.9,
+        top_k: 32,
+        repetition_penalty: 1.15,
+        seed: 4242,
+        ..SamplingParams::default()
+    };
+    let req = GenerateRequest {
+        prompt_ids: prompt,
+        cache_plan: PromptCachePlan::default(),
+        max_tokens: 16,
+        eos_id: -1,
+        stop_token_ids: Vec::new(),
+        sampling,
+        multimodal_inputs: Vec::new(),
+    };
+
+    let make_spec_engine = || {
+        ManagedCausalEngine::new(
+            CpuRefCausalTarget::from_hf_dir(dir.path(), 256, 1)
+                .expect("load spec")
+                .with_spec_mode(CpuRefSpecMode::ShadowDrafter {
+                    draft_k: 4,
+                    corrupt_period: 1,
+                    corrupt_slot: 1,
+                }),
+        )
+    };
+    let (m1, s1) = run_engine_req(&make_spec_engine(), req.clone()).await;
+    let (m2, s2) = run_engine_req(&make_spec_engine(), req).await;
+
+    assert_eq!(m1.generated.len(), 16);
+    assert_eq!(m1.generated, s1);
+    assert_eq!(m1.generated, m2.generated);
+    assert_eq!(s1, s2);
+    assert!(m1.spec_proposed_tokens > 0);
+    assert!(m1.spec_proposed_tokens > m1.spec_accepted_tokens);
+}
+
+#[tokio::test]
+async fn managed_engine_cancellation_logprobs_and_idle() {
+    let dir = tempdir().expect("tempdir");
+    write_synthetic_hf_dir(dir.path(), &TinyRefConfig::default(), 0x8001).expect("write fixture");
+
+    let prompt: Vec<i32> = (0..24).map(|i| (i * 13 + 2) % 256).collect();
+    let engine = ManagedCausalEngine::new(
+        CpuRefCausalTarget::from_hf_dir(dir.path(), 256, 2).expect("load engine"),
+    );
+
+    // 1. Pre-cancelled token aborts cleanly and allows subsequent requests to succeed.
+    let (tx_c, _rx_c) = mpsc::channel::<TokenBatch>(8);
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let cancelled = engine
+        .generate(greedy_req(prompt.clone(), 20, -1), tx_c, cancel)
+        .await
+        .expect("cancelled generate returns Ok");
+    assert!(cancelled.cancelled);
+    assert!(cancelled.generated.len() < 20);
+
+    // 2. Follow-up request with logprobs enabled returns populated top-k logprobs per emitted token.
+    let mut lp_req = greedy_req(prompt, 6, -1);
+    lp_req.sampling.logprobs = Some(4);
+    let (tx_lp, mut rx_lp) = mpsc::channel::<TokenBatch>(16);
+    let lp_metrics = engine
+        .generate(lp_req, tx_lp, CancellationToken::new())
+        .await
+        .expect("logprobs generate ok");
+    assert!(!lp_metrics.cancelled);
+    assert_eq!(lp_metrics.generated.len(), 6);
+    let first_batch = rx_lp.recv().await.expect("at least one batch");
+    let first_lp = first_batch
+        .logprobs
+        .first()
+        .expect("at least one token logprob");
+    assert_eq!(first_lp.top_logprobs.len(), 4);
+
+    // 3. enter_idle succeeds cleanly.
+    engine.enter_idle().expect("enter_idle ok");
+}

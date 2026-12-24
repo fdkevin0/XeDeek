@@ -23,6 +23,7 @@ use crate::causal_target::{
 };
 use crate::kv::{build_checkpoints, KV_PAGE_TOKENS};
 use crate::lm_head::LM_VERIFY_TOPK;
+use crate::models::nvme_cache::NvmeStateCache;
 use crate::policy::PromptLookupIndex;
 use crate::spec_driver::{
     initial_recent, ms_since, new_sampler, record_draft_round_stats, verify_round, SpecIndexes,
@@ -332,6 +333,46 @@ impl SlotKvState {
             len: keep,
         }
     }
+
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for layer in &self.k {
+            out.extend_from_slice(bytemuck::cast_slice(layer));
+        }
+        for layer in &self.v {
+            out.extend_from_slice(bytemuck::cast_slice(layer));
+        }
+        out
+    }
+
+    fn from_bytes(blob: &[u8], num_layers: usize, tokens: usize, kv_dim: usize) -> Option<Self> {
+        let floats_per_layer = tokens.checked_mul(kv_dim)?;
+        let bytes_per_layer = floats_per_layer.checked_mul(4)?;
+        let expected = bytes_per_layer.checked_mul(num_layers)?.checked_mul(2)?;
+        if blob.len() != expected {
+            return None;
+        }
+        let read_vec = |off: usize| -> Vec<f32> {
+            blob[off..off + bytes_per_layer]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect()
+        };
+        let mut k = Vec::with_capacity(num_layers);
+        let mut v = Vec::with_capacity(num_layers);
+        let mut off = 0usize;
+        for _ in 0..num_layers {
+            k.push(read_vec(off));
+            off += bytes_per_layer;
+        }
+        for _ in 0..num_layers {
+            v.push(read_vec(off));
+            off += bytes_per_layer;
+        }
+        Some(Self { k, v, len: tokens })
+    }
 }
 
 #[derive(Clone)]
@@ -353,6 +394,7 @@ pub struct CpuRefCausalTarget {
     lm_head: Vec<f32>,
     slots: Vec<SlotKvState>,
     prefix_cache: HashMap<Vec<i32>, PrefixEntry>,
+    nvme_cache: Option<NvmeStateCache>,
     last_slot0_argmax: Option<i32>,
     pending_verify_start: Option<usize>,
     pending_verify_len: usize,
@@ -460,6 +502,7 @@ impl CpuRefCausalTarget {
             lm_head,
             slots,
             prefix_cache: HashMap::new(),
+            nvme_cache: None,
             last_slot0_argmax: None,
             pending_verify_start: None,
             pending_verify_len: 0,
@@ -473,6 +516,20 @@ impl CpuRefCausalTarget {
     pub const fn with_spec_mode(mut self, mode: CpuRefSpecMode) -> Self {
         self.spec_mode = mode;
         self
+    }
+
+    /// Enables L2 `NvmeStateCache` persistence backed by `dir` for offline L2 prefix-cache parity tests.
+    pub fn with_l2_nvme_dir(mut self, dir: &Path) -> Result<Self, EngineError> {
+        let fp = format!(
+            "cpu-ref|l={}|h={}|kv={}|hd={}|v={}",
+            self.cfg.num_hidden_layers,
+            self.cfg.hidden_size,
+            self.cfg.num_key_value_heads,
+            self.cfg.head_dim,
+            self.cfg.vocab_size
+        );
+        self.nvme_cache = Some(NvmeStateCache::open(Some(dir), 0.1, 0.0, fp)?);
+        Ok(self)
     }
 
     /// Returns the parsed [`ModelConfig`] loaded from `config.json`.
@@ -810,6 +867,9 @@ impl CausalTarget for CpuRefCausalTarget {
 
     fn clear_prefix_cache(&mut self) {
         self.prefix_cache.clear();
+        if let Some(nvme) = self.nvme_cache.as_ref() {
+            nvme.flush();
+        }
     }
 
     fn verify_batch_topk64(
@@ -1112,6 +1172,31 @@ impl CausalTarget for CpuRefCausalTarget {
                 exact_next_token: None,
             });
         }
+        if let Some(nvme) = self.nvme_cache.as_ref() {
+            let n_layers = self.layers.len();
+            let kv_dim = self.kv_dim();
+            if let Some(loaded) =
+                nvme.find_and_load_segments(prompt_ids, limit, need_logits, |n_tok| {
+                    let bytes = n_tok.checked_mul(kv_dim)?.checked_mul(4)?.checked_mul(2)?;
+                    Some(vec![bytes.checked_mul(n_layers)?])
+                })
+            {
+                let n_tok = loaded.token_count();
+                if let Some(segs) = loaded.segments() {
+                    if let Some(kv) = SlotKvState::from_bytes(segs[0], n_layers, n_tok, kv_dim) {
+                        self.slots[slot] = kv;
+                        return Ok(PrefixRestore {
+                            cache_tier: 2,
+                            cached_tokens: n_tok,
+                            restore_ms: loaded.elapsed_ms(),
+                            exact_next_token: loaded
+                                .exact_next_token_meta()
+                                .filter(|_| !need_logits && n_tok == prompt_ids.len()),
+                        });
+                    }
+                }
+            }
+        }
         Ok(PrefixRestore::default())
     }
 
@@ -1132,6 +1217,11 @@ impl CausalTarget for CpuRefCausalTarget {
         while block <= avail {
             let key = tokens[..block].to_vec();
             let snap = self.slots[slot].snapshot_prefix(block, kv_dim);
+            if let Some(nvme) = self.nvme_cache.as_ref() {
+                if nvme.can_store_exact(&key, false) {
+                    nvme.store_bytes(&key, snap.to_bytes(), None);
+                }
+            }
             self.prefix_cache.entry(key).or_insert(PrefixEntry {
                 kv: snap,
                 exact_next_token: None,
@@ -1145,6 +1235,11 @@ impl CausalTarget for CpuRefCausalTarget {
                 None
             };
             let snap = self.slots[slot].snapshot_prefix(avail, kv_dim);
+            if let Some(nvme) = self.nvme_cache.as_ref() {
+                if nvme.can_store_exact(&tokens[..avail], exact_next.is_some()) {
+                    nvme.store_bytes(&tokens[..avail], snap.to_bytes(), exact_next);
+                }
+            }
             self.prefix_cache.insert(
                 tokens[..avail].to_vec(),
                 PrefixEntry {
