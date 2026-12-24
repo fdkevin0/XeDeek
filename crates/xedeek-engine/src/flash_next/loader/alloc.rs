@@ -5,7 +5,6 @@ use std::path::Path;
 use xedeek_core::{build_rope_cos_sin_f32, ModelConfig};
 use xedeek_l0::{DeviceArena, DeviceBuffer, ImmediateList, L0Context, PinnedHostBuffer};
 
-use crate::arena_upload::alloc_arena_slices;
 use crate::causal_target::{upload_buf, upload_bytes_arena, with_upload_ring};
 use crate::flash_next::model_config_types::{FlashNextLoadOptions, MAX_FLASH_NEXT_BATCH_SIZE};
 use crate::flash_next::model_types::{
@@ -22,6 +21,7 @@ use crate::flash_next::prep::qsa_cold_pool::{
     DEFAULT_QSA_COLD_WRITE_RING_PAGES, DEFAULT_QSA_NVME_THRESHOLD_TOKENS,
 };
 use crate::flash_next::prep::sparse_slot_cache::HostSparseKvSlotCache;
+use crate::workspace_layout::{define_arena_workspace, ArenaLayout};
 use crate::EngineError;
 
 /// Output bundle returned by [`alloc_kv_buffers`].
@@ -205,6 +205,48 @@ fn phase_slices<const N: usize>(base: DevSlice, sizes: [usize; N]) -> [DevSlice;
     out
 }
 
+define_arena_workspace! {
+    /// Named GPU workspace slices for `flash_next` (exact Pass-1 reservation order).
+    struct FlashNextWsSlices {
+        spec: FlashNextWsSpec,
+        plan: FlashNextWsPlan,
+        fields: {
+            rope_cos,
+            rope_sin,
+            x_hc,
+            x_in,
+            norm,
+            hc_post,
+            phase,
+            gqa_split_scratch,
+            qsa_q_idx,
+            qsa_k_idx_causal,
+            qsa_scores,
+            qsa_indices,
+            qsa_count,
+            shared_mid,
+            shared_out,
+            shared_hc_post,
+            moe_mid,
+            moe_out,
+            y_cpu,
+            router_logits,
+            routed_pack,
+            hot_pack,
+            out_token,
+            argmax_vals,
+            argmax_idxs,
+            pcie_gu_qw,
+            pcie_gu_sc,
+            pcie_gu_gs,
+            pcie_dn_qw,
+            pcie_dn_sc,
+            pcie_dn_gs,
+            qkv_planar,
+        }
+    }
+}
+
 /// Reserves, materializes, and populates `workspace_arena` (including precomputed Partial RoPE).
 pub(crate) fn alloc_workspace(
     cfg: &ModelConfig,
@@ -280,68 +322,65 @@ pub(crate) fn alloc_workspace(
     );
     let hp = cap >= 2;
     let opt_sz = |c: bool, n: usize| if c { n } else { 0 };
-    let (
-        mut a,
-        [rope_cos, rope_sin, x_hc, x_in, norm, hc_post, phase, gqa_split_scratch, qsa_q_idx, qsa_k_idx_causal, qsa_scores, qsa_indices, qsa_count, shared_mid, shared_out, shared_hc_post, moe_mid, moe_out, y_cpu, router_logits, routed_pack, hot_pack, out_token, argmax_vals, argmax_idxs, pcie_gu_qw, pcie_gu_sc, pcie_gu_gs, pcie_dn_qw, pcie_dn_sc, pcie_dn_gs, qkv_planar],
-    ) = alloc_arena_slices(
+    let (mut a, w) = FlashNextWsSlices::allocate(
         ctx,
         DeviceArena::for_device(ctx),
-        [
-            rp,
-            rp,
-            hc_b,
-            h_b,
-            h_b,
-            m16,
-            phase_b,
-            gqa_b,
-            iq,
-            ik,
-            isc,
-            ii,
-            ic,
-            sm,
-            h_b,
-            m16,
-            mm,
-            h_b,
-            h_b,
-            rl,
-            rpk,
-            hpk,
-            MAX_VERIFY_M * 4,
-            am,
-            am,
-            opt_sz(hp, cap * ep[0]),
-            opt_sz(hp, cap * ep[1]),
-            opt_sz(hp && gn, cap * 8),
-            opt_sz(hp, cap * ep[2]),
-            opt_sz(hp, cap * ep[3]),
-            opt_sz(hp && dn, cap * 4),
-            opt_sz(need_planar, qkv_b),
-        ],
+        FlashNextWsSpec {
+            rope_cos: rp,
+            rope_sin: rp,
+            x_hc: hc_b,
+            x_in: h_b,
+            norm: h_b,
+            hc_post: m16,
+            phase: phase_b,
+            gqa_split_scratch: gqa_b,
+            qsa_q_idx: iq,
+            qsa_k_idx_causal: ik,
+            qsa_scores: isc,
+            qsa_indices: ii,
+            qsa_count: ic,
+            shared_mid: sm,
+            shared_out: h_b,
+            shared_hc_post: m16,
+            moe_mid: mm,
+            moe_out: h_b,
+            y_cpu: h_b,
+            router_logits: rl,
+            routed_pack: rpk,
+            hot_pack: hpk,
+            out_token: MAX_VERIFY_M * 4,
+            argmax_vals: am,
+            argmax_idxs: am,
+            pcie_gu_qw: opt_sz(hp, cap * ep[0]),
+            pcie_gu_sc: opt_sz(hp, cap * ep[1]),
+            pcie_gu_gs: opt_sz(hp && gn, cap * 8),
+            pcie_dn_qw: opt_sz(hp, cap * ep[2]),
+            pcie_dn_sc: opt_sz(hp, cap * ep[3]),
+            pcie_dn_gs: opt_sz(hp && dn, cap * 4),
+            qkv_planar: opt_sz(need_planar, qkv_b),
+        },
     )?;
     let (cos_b, sin_b) = build_rope_cos_sin_f32(max_ctx, half_rot * 2, cfg.rope_theta, None);
     with_upload_ring(ctx, list, |ring, list| {
-        upload_bytes_arena(&mut a, list, ring, rope_cos, &cos_b)?;
-        upload_bytes_arena(&mut a, list, ring, rope_sin, &sin_b)
+        upload_bytes_arena(&mut a, list, ring, w.rope_cos, &cos_b)?;
+        upload_bytes_arena(&mut a, list, ring, w.rope_sin, &sin_b)
     })?;
 
-    let [ple_emb, ple_key, ple_val] = phase_slices(phase, [h_b, hc_b, 0]);
+    let [ple_emb, ple_key, ple_val] = phase_slices(w.phase, [h_b, hc_b, 0]);
     let [hc_normed, hc_mid, hc_mid_pad, hc_gate] =
-        phase_slices(phase, [hc_b, m * lr * 2, m * upk * 2, 0]);
+        phase_slices(w.phase, [hc_b, m * lr * 2, m * upk * 2, 0]);
     let [attn_proj, gdn_qkv, gdn_qkv_conv, gdn_z, gdn_a, gdn_b, gdn_out] =
-        phase_slices(phase, [h_b, gqkv_b, gqkv_b, gv_b, gvh_b, gvh_b, 0]);
+        phase_slices(w.phase, [h_b, gqkv_b, gqkv_b, gv_b, gvh_b, gvh_b, 0]);
     let [_, qkv, q_rot, attn_gate, attn_out, qsa_idx_qk_f16] =
-        phase_slices(phase, [h_b, qkv_b, q_b, q_b, q_b, 0]);
-    let [logits_f32, logits_f16] = phase_slices(phase, [lf32, 0]);
+        phase_slices(w.phase, [h_b, qkv_b, q_b, q_b, q_b, 0]);
+    let [logits_f32, logits_f16] = phase_slices(w.phase, [lf32, 0]);
     let ws = WorkspaceSlices {
-        rope_cos,
-        rope_sin,
-        x_hc,
-        x_in,
-        norm,
-        hc_post,
+        rope_cos: w.rope_cos,
+        rope_sin: w.rope_sin,
+        x_hc: w.x_hc,
+        x_in: w.x_in,
+        norm: w.norm,
+        hc_post: w.hc_post,
         ple_emb,
         ple_key,
         ple_val,
@@ -361,34 +400,34 @@ pub(crate) fn alloc_workspace(
         attn_gate,
         attn_out,
         qsa_idx_qk_f16,
-        gqa_split_scratch,
-        moe_pair_out: phase,
-        qsa_q_idx,
-        qsa_k_idx_causal,
-        qsa_scores,
-        qsa_indices,
-        qsa_count,
-        shared_mid,
-        shared_out,
-        shared_hc_post,
-        moe_mid,
-        moe_out,
-        y_cpu,
-        router_logits,
-        routed_pack,
-        hot_pack,
+        gqa_split_scratch: w.gqa_split_scratch,
+        moe_pair_out: w.phase,
+        qsa_q_idx: w.qsa_q_idx,
+        qsa_k_idx_causal: w.qsa_k_idx_causal,
+        qsa_scores: w.qsa_scores,
+        qsa_indices: w.qsa_indices,
+        qsa_count: w.qsa_count,
+        shared_mid: w.shared_mid,
+        shared_out: w.shared_out,
+        shared_hc_post: w.shared_hc_post,
+        moe_mid: w.moe_mid,
+        moe_out: w.moe_out,
+        y_cpu: w.y_cpu,
+        router_logits: w.router_logits,
+        routed_pack: w.routed_pack,
+        hot_pack: w.hot_pack,
         logits_f32,
         logits_f16,
-        out_token,
-        argmax_vals,
-        argmax_idxs,
-        pcie_gu_qw,
-        pcie_gu_sc,
-        pcie_gu_gs,
-        pcie_dn_qw,
-        pcie_dn_sc,
-        pcie_dn_gs,
-        qkv_planar,
+        out_token: w.out_token,
+        argmax_vals: w.argmax_vals,
+        argmax_idxs: w.argmax_idxs,
+        pcie_gu_qw: w.pcie_gu_qw,
+        pcie_gu_sc: w.pcie_gu_sc,
+        pcie_gu_gs: w.pcie_gu_gs,
+        pcie_dn_qw: w.pcie_dn_qw,
+        pcie_dn_sc: w.pcie_dn_sc,
+        pcie_dn_gs: w.pcie_dn_gs,
+        qkv_planar: w.qkv_planar,
     };
     Ok((a, ws))
 }

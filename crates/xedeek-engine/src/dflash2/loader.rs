@@ -11,37 +11,45 @@ use xedeek_hf::{
 };
 use xedeek_l0::{DeviceArena, ImmediateList, L0Context, PinnedHostBuffer};
 
-use crate::arena_upload::{alloc_arena_slices, alloc_arena_vec, run_two_pass, WeightPass};
+use crate::arena_upload::{run_two_pass, WeightPass};
 use crate::causal_target::{upload_bytes_arena, with_upload_ring, DevSlice};
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::policy::{DFlash2FactoredRope, DFlash2PathSelector, DFlash2RingKvLayout};
+use crate::workspace_layout::{define_arena_workspace, ArenaLayout, ArenaPlanner, SliceResolver};
 use crate::EngineError;
 
 pub(crate) const DFLASH2_TOPK: usize = 16;
 pub(crate) const DFLASH2_TOPK_BLOCKS: usize = 32;
 pub(crate) const DFLASH2_MAX_CTX_CHUNK: usize = 512;
 
-/// Workspace slice indices inside [`DFlash2LoadedState::ws`].
-pub(crate) const WS_ROPE_LO: usize = 0;
-pub(crate) const WS_ROPE_HI: usize = 1;
-pub(crate) const WS_CTRL: usize = 2;
-pub(crate) const WS_RESIDUAL: usize = 3;
-pub(crate) const WS_NORM: usize = 4;
-pub(crate) const WS_CONV_TMP: usize = 5;
-pub(crate) const WS_CONV_DELTA: usize = 6;
-pub(crate) const WS_QKV: usize = 7;
-pub(crate) const WS_ATTN_OUT: usize = 8;
-pub(crate) const WS_MLP_MID: usize = 9;
-pub(crate) const WS_CTX_FC_TMP: usize = 10;
-pub(crate) const WS_CTX_FC_OUT: usize = 11;
-pub(crate) const WS_CTX_KV_TMP: usize = 12;
-pub(crate) const WS_LOGITS_F16: usize = 13;
-pub(crate) const WS_TOPK_VALS: usize = 14;
-pub(crate) const WS_TOPK_IDS: usize = 15;
-pub(crate) const WS_TOPK_SVALS: usize = 16;
-pub(crate) const WS_TOPK_SIDS: usize = 17;
-pub(crate) const WS_SEL_GATES: usize = 18;
-pub(crate) const WS_COUNT: usize = 19;
+define_arena_workspace! {
+    /// Named GPU workspace slices for [`DFlash2LoadedState`] (exact Pass-1 reservation order).
+    pub(crate) struct DFlash2WsSlices {
+        spec: DFlash2WsSpec,
+        plan: DFlash2WsPlan,
+        fields: {
+            rope_lo,
+            rope_hi,
+            ctrl,
+            residual,
+            norm,
+            conv_tmp,
+            conv_delta,
+            qkv,
+            attn_out,
+            mlp_mid,
+            ctx_fc_tmp,
+            ctx_fc_out,
+            ctx_kv_tmp,
+            logits_f16,
+            topk_vals,
+            topk_ids,
+            topk_svals,
+            topk_sids,
+            sel_gates,
+        }
+    }
+}
 
 /// Default pruned `W4A16_G128` draft LM head row count (`32,768`, 64-aligned) synthesized from
 /// Target's `lm_head` when a DFlash / DFlash2 checkpoint omits its own `lm_head.weight` and
@@ -131,7 +139,7 @@ pub(crate) struct DFlash2LoadedState {
     pub(crate) layers: Vec<DFlash2LayerWeights>,
     pub(crate) d_k_ctx: Vec<DevSlice>,
     pub(crate) d_v_ctx: Vec<DevSlice>,
-    pub(crate) ws: [DevSlice; WS_COUNT],
+    pub(crate) ws: DFlash2WsSlices,
     pub(crate) h_draft_ctrl: PinnedHostBuffer,
     pub(crate) h_embed_block: PinnedHostBuffer,
     pub(crate) h_topk_vals: PinnedHostBuffer,
@@ -562,14 +570,27 @@ pub(crate) fn load_dflash2_state(
     };
 
     let kv_ring_cap = DFlash2RingKvLayout::create(max_ctx, ext.sliding_window)?.kv_ring_cap;
-    let (kv_arena, mut kv_slices) = alloc_arena_vec(
-        ctx,
-        DeviceArena::for_device(ctx),
-        &vec![kv_ring_cap * kv_dim * 2; 2 * n_layers],
-    )?;
+    let kv_bytes = kv_ring_cap * kv_dim * 2;
+    let mut kv_planner = ArenaPlanner::for_device(ctx);
+    let mut k_slots = Vec::with_capacity(n_layers);
+    for _ in 0..n_layers {
+        k_slots.push(kv_planner.reserve(kv_bytes)?);
+    }
+    let mut v_slots = Vec::with_capacity(n_layers);
+    for _ in 0..n_layers {
+        v_slots.push(kv_planner.reserve(kv_bytes)?);
+    }
+    let kv_mat = kv_planner.materialize(ctx)?;
+    let d_k_ctx = k_slots
+        .into_iter()
+        .map(|s| kv_mat.resolve_slot(s))
+        .collect::<Result<Vec<_>, _>>()?;
+    let d_v_ctx = v_slots
+        .into_iter()
+        .map(|s| kv_mat.resolve_slot(s))
+        .collect::<Result<Vec<_>, _>>()?;
+    let kv_arena = kv_mat.into_arena();
     let kv_vram = kv_arena.total_allocated_bytes() as u64;
-    let d_v_ctx = kv_slices.split_off(n_layers);
-    let d_k_ctx = kv_slices;
 
     let vocab = if has_own_lm_head {
         cfg.active_lm_head_vocab as usize
@@ -583,48 +604,36 @@ pub(crate) fn load_dflash2_state(
         0
     };
     let sel_rank = selector.as_ref().map_or(1, DFlash2PathSelector::rank);
-    let (mut ws_arena, ws): (DeviceArena, [DevSlice; WS_COUNT]) = alloc_arena_slices(
+    let (mut ws_arena, ws) = DFlash2WsSlices::allocate(
         ctx,
         DeviceArena::for_device(ctx),
-        [
-            DFlash2FactoredRope::lo_elems(max_ctx, head_dim) * 4,
-            DFlash2FactoredRope::hi_elems(max_ctx, head_dim) * 4,
-            8,
-            b * hidden * 4,
-            b * hidden * 2,
-            b * hidden * 2,
-            b * 4 * num_groups * 2,
-            b * qkv_dim * 2,
-            b * q_dim * 2,
-            b * inter * 2,
-            DFLASH2_MAX_CTX_CHUNK * hidden * 2,
-            DFLASH2_MAX_CTX_CHUNK * hidden * 2,
-            DFLASH2_MAX_CTX_CHUNK * 2 * kv_dim * 2,
-            b * vocab * 2,
-            b * DFLASH2_TOPK * 4,
-            b * DFLASH2_TOPK * 4,
-            b * DFLASH2_TOPK_BLOCKS * DFLASH2_TOPK * 4,
-            b * DFLASH2_TOPK_BLOCKS * DFLASH2_TOPK * 4,
-            b * sel_rank * 4,
-        ],
+        DFlash2WsSpec {
+            rope_lo: DFlash2FactoredRope::lo_elems(max_ctx, head_dim) * 4,
+            rope_hi: DFlash2FactoredRope::hi_elems(max_ctx, head_dim) * 4,
+            ctrl: 8,
+            residual: b * hidden * 4,
+            norm: b * hidden * 2,
+            conv_tmp: b * hidden * 2,
+            conv_delta: b * 4 * num_groups * 2,
+            qkv: b * qkv_dim * 2,
+            attn_out: b * q_dim * 2,
+            mlp_mid: b * inter * 2,
+            ctx_fc_tmp: DFLASH2_MAX_CTX_CHUNK * hidden * 2,
+            ctx_fc_out: DFLASH2_MAX_CTX_CHUNK * hidden * 2,
+            ctx_kv_tmp: DFLASH2_MAX_CTX_CHUNK * 2 * kv_dim * 2,
+            logits_f16: b * vocab * 2,
+            topk_vals: b * DFLASH2_TOPK * 4,
+            topk_ids: b * DFLASH2_TOPK * 4,
+            topk_svals: b * DFLASH2_TOPK_BLOCKS * DFLASH2_TOPK * 4,
+            topk_sids: b * DFLASH2_TOPK_BLOCKS * DFLASH2_TOPK * 4,
+            sel_gates: b * sel_rank * 4,
+        },
     )?;
     let ws_vram = ws_arena.total_allocated_bytes() as u64;
     let rope = DFlash2FactoredRope::build(max_ctx, cfg.rope_theta, head_dim)?;
     with_upload_ring(ctx, list, |ring, list| {
-        upload_bytes_arena(
-            &mut ws_arena,
-            list,
-            ring,
-            ws[WS_ROPE_LO],
-            cast_slice(&rope.lo),
-        )?;
-        upload_bytes_arena(
-            &mut ws_arena,
-            list,
-            ring,
-            ws[WS_ROPE_HI],
-            cast_slice(&rope.hi),
-        )
+        upload_bytes_arena(&mut ws_arena, list, ring, ws.rope_lo, cast_slice(&rope.lo))?;
+        upload_bytes_arena(&mut ws_arena, list, ring, ws.rope_hi, cast_slice(&rope.hi))
     })?;
 
     Ok(DFlash2LoadedState {

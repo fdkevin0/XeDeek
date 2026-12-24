@@ -10,9 +10,6 @@ use xedeek_l0::{Dflash2Kernels, ImmediateList, KernelCatalog, L0Context, PinnedH
 pub use crate::causal_target::DFlashTargetRef;
 use crate::dflash2::loader::{
     load_dflash2_state, ConvSlices, DFlash2LoadedState, DFLASH2_MAX_CTX_CHUNK, DFLASH2_TOPK,
-    WS_ATTN_OUT, WS_CONV_DELTA, WS_CONV_TMP, WS_CTRL, WS_CTX_FC_OUT, WS_CTX_FC_TMP, WS_CTX_KV_TMP,
-    WS_LOGITS_F16, WS_MLP_MID, WS_NORM, WS_QKV, WS_RESIDUAL, WS_ROPE_HI, WS_ROPE_LO, WS_SEL_GATES,
-    WS_TOPK_IDS, WS_TOPK_SIDS, WS_TOPK_SVALS, WS_TOPK_VALS,
 };
 use crate::kernels::fused_w4a16_gate_up_silu;
 use crate::linear_dispatch::{dispatch_linear_f16, WeightQuant};
@@ -184,7 +181,11 @@ impl DFlash2Runner {
         }
         let st = &self.st;
         let has_hn = st.d_hidden_norm.addr != 0;
-        let lin_out = st.ws[if has_hn { WS_CTX_FC_TMP } else { WS_CTX_FC_OUT }].addr;
+        let lin_out = if has_hn {
+            st.ws.ctx_fc_tmp.addr
+        } else {
+            st.ws.ctx_fc_out.addr
+        };
         st.d_fc
             .linear_f16(catalog, list, aux_hidden_dev, lin_out, m as i32)?;
         if has_hn {
@@ -192,7 +193,7 @@ impl DFlash2Runner {
                 list,
                 lin_out,
                 st.d_hidden_norm.addr,
-                st.ws[WS_CTX_FC_OUT].addr,
+                st.ws.ctx_fc_out.addr,
                 m as i32,
                 st.cfg.hidden_size as i32,
                 st.cfg.rms_norm_eps,
@@ -200,7 +201,7 @@ impl DFlash2Runner {
                 &[],
             )?;
         }
-        Ok(st.ws[WS_CTX_FC_OUT].addr)
+        Ok(st.ws.ctx_fc_out.addr)
     }
 
     /// Projects `m` Target aux hidden states and appends K/V into DFlash2 circular context KV.
@@ -270,17 +271,17 @@ impl DFlash2Runner {
                 lw.qkv.w.offset_bytes(kv_w_off).addr,
                 lw.qkv.s.offset_bytes(kv_s_off).addr,
                 1.0,
-                st.ws[WS_CTX_KV_TMP].addr,
+                st.ws.ctx_kv_tmp.addr,
                 cm as i32,
                 (2 * kv_dim) as i32,
                 h as i32,
             )?;
             Dflash2Kernels::new(cat).dflash2_kv_append(
                 list,
-                st.ws[WS_CTX_KV_TMP].addr,
+                st.ws.ctx_kv_tmp.addr,
                 lw.k_norm.opt_addr(),
-                Some(st.ws[WS_ROPE_LO].addr),
-                Some(st.ws[WS_ROPE_HI].addr),
+                Some(st.ws.rope_lo.addr),
+                Some(st.ws.rope_hi.addr),
                 st.d_k_ctx[l].addr,
                 st.d_v_ctx[l].addr,
                 cm as i32,
@@ -381,8 +382,9 @@ impl DFlash2Runner {
         let list = target.runtime.compute()?;
         let ws = self.st.ws;
         let arena = &mut self.st.workspace_arena;
-        ws[WS_CTRL].copy_h2d(arena, list, &self.st.h_draft_ctrl, 0, 8, None, &[])?;
-        ws[WS_NORM].copy_h2d(
+        ws.ctrl
+            .copy_h2d(arena, list, &self.st.h_draft_ctrl, 0, 8, None, &[])?;
+        ws.norm.copy_h2d(
             arena,
             list,
             &self.st.h_embed_block,
@@ -391,13 +393,7 @@ impl DFlash2Runner {
             None,
             &[],
         )?;
-        f16_to_f32(
-            cat,
-            list,
-            ws[WS_NORM].addr,
-            ws[WS_RESIDUAL].addr,
-            (b * h) as u64,
-        )?;
+        f16_to_f32(cat, list, ws.norm.addr, ws.residual.addr, (b * h) as u64)?;
         self.run_drafter_layers(cat, list, b, steps, eff_swa)?;
 
         let (is_f16, logits_addr, vmap) = match lm_dtype {
@@ -407,20 +403,20 @@ impl DFlash2Runner {
                     cat,
                     list,
                     quant,
-                    ws[WS_NORM].addr,
+                    ws.norm.addr,
                     lm_w,
                     lm_s,
                     lm_gs,
-                    ws[WS_LOGITS_F16].addr,
+                    ws.logits_f16.addr,
                     steps as i32,
                     vocab,
                     h as i32,
                 )?;
-                (true, ws[WS_LOGITS_F16].addr, vmap)
+                (true, ws.logits_f16.addr, vmap)
             }
             TensorDType::Q8_0 => {
                 let out = f32_scratch
-                    .or_else(|| (steps * 2 <= b).then_some(ws[WS_LOGITS_F16].addr))
+                    .or_else(|| (steps * 2 <= b).then_some(ws.logits_f16.addr))
                     .ok_or_else(|| {
                         EngineError::Runtime(
                             "DFlash2 shared Q8_0 LM head requires logits_f32_scratch".into(),
@@ -429,7 +425,7 @@ impl DFlash2Runner {
                 q8_lm_head(
                     cat,
                     list,
-                    ws[WS_NORM].addr,
+                    ws.norm.addr,
                     lm_w,
                     lm_s,
                     out,
@@ -449,38 +445,54 @@ impl DFlash2Runner {
             list,
             is_f16,
             logits_addr,
-            ws[WS_TOPK_VALS].addr,
-            ws[WS_TOPK_IDS].addr,
+            ws.topk_vals.addr,
+            ws.topk_ids.addr,
             vmap,
-            ws[WS_TOPK_SVALS].addr,
-            ws[WS_TOPK_SIDS].addr,
+            ws.topk_svals.addr,
+            ws.topk_sids.addr,
             steps as i32,
             vocab,
         )?;
 
         let topk_n = steps * DFLASH2_TOPK;
         let st = &mut self.st;
-        let d2h = |list: &mut ImmediateList, idx: usize, dst: &mut PinnedHostBuffer, bytes| {
-            ws[idx].copy_d2h(&st.workspace_arena, list, dst, 0, bytes, None, &[])
-        };
-        d2h(list, WS_TOPK_VALS, &mut st.h_topk_vals, topk_n * 4)?;
-        d2h(list, WS_TOPK_IDS, &mut st.h_topk_ids, topk_n * 4)?;
+        ws.topk_vals.copy_d2h(
+            &st.workspace_arena,
+            list,
+            &mut st.h_topk_vals,
+            0,
+            topk_n * 4,
+            None,
+            &[],
+        )?;
+        ws.topk_ids.copy_d2h(
+            &st.workspace_arena,
+            list,
+            &mut st.h_topk_ids,
+            0,
+            topk_n * 4,
+            None,
+            &[],
+        )?;
         let rank = st.selector.as_ref().map_or(0, DFlash2PathSelector::rank);
         if rank > 0 {
             Dflash2Kernels::new(cat).dflash2_selector_gates(
                 list,
-                ws[WS_NORM].addr,
+                ws.norm.addr,
                 st.d_selector_h_proj.addr,
-                ws[WS_SEL_GATES].addr,
+                ws.sel_gates.addr,
                 steps as i32,
                 rank as i32,
                 h as i32,
             )?;
-            d2h(
+            ws.sel_gates.copy_d2h(
+                &st.workspace_arena,
                 list,
-                WS_SEL_GATES,
                 &mut st.h_selector_gates,
+                0,
                 steps * rank * 4,
+                None,
+                &[],
             )?;
         }
         list.synchronize()?;
@@ -542,22 +554,22 @@ impl DFlash2Runner {
     ) -> Result<u64, EngineError> {
         let ws = self.st.ws;
         let Some(c) = conv else {
-            return Ok(ws[WS_NORM].addr);
+            return Ok(ws.norm.addr);
         };
         if run {
             Dflash2Kernels::new(cat).dflash2_fused_conv_proj_prep(
                 list,
-                ws[WS_NORM].addr,
+                ws.norm.addr,
                 c.base.addr,
                 c.proj.w.addr,
                 c.proj.s.addr,
-                ws[WS_CONV_DELTA].addr,
-                ws[WS_CONV_TMP].addr,
+                ws.conv_delta.addr,
+                ws.conv_tmp.addr,
                 self.st.ext.block_size as i32,
                 self.st.cfg.hidden_size as i32,
             )?;
         }
-        Ok(ws[WS_CONV_TMP].addr)
+        Ok(ws.conv_tmp.addr)
     }
 
     fn finish_conv(
@@ -572,12 +584,12 @@ impl DFlash2Runner {
         let h = st.cfg.hidden_size as i32;
         Dflash2Kernels::new(cat).dflash2_fused_conv_finish_rmsnorm(
             list,
-            ws[WS_CONV_TMP].addr,
+            ws.conv_tmp.addr,
             conv.map(|c| c.base.offset_bytes((h as usize) * 4).addr),
-            conv.map(|_| ws[WS_CONV_DELTA].addr),
-            ws[WS_RESIDUAL].addr,
+            conv.map(|_| ws.conv_delta.addr),
+            ws.residual.addr,
             next_norm,
-            ws[WS_NORM].addr,
+            ws.norm.addr,
             st.ext.block_size as i32,
             h,
             st.cfg.rms_norm_eps,
@@ -612,13 +624,13 @@ impl DFlash2Runner {
             b as i32,
         );
         if n_layers == 0 {
-            let res_off = ws[WS_RESIDUAL].offset_bytes((h as usize) * 4).addr;
+            let res_off = ws.residual.offset_bytes((h as usize) * 4).addr;
             return Dflash2Kernels::new(cat)
                 .dflash2_rmsnorm_f32_to_f16(
                     list,
                     res_off,
                     st.d_final_norm.addr,
-                    ws[WS_NORM].addr,
+                    ws.norm.addr,
                     steps as i32,
                     h,
                     eps,
@@ -630,35 +642,38 @@ impl DFlash2Runner {
         let ac0 = (gated_conv && lw0.attn_conv.is_active()).then_some(lw0.attn_conv);
         Dflash2Kernels::new(cat).dflash2_fused_rmsnorm_conv_prep(
             list,
-            ws[WS_RESIDUAL].addr,
+            ws.residual.addr,
             lw0.attn_norm.addr,
             ac0.map(|c| c.base.addr),
             ac0.map(|c| c.proj.w.addr),
             ac0.map(|c| c.proj.s.addr),
-            ws[WS_CONV_DELTA].addr,
-            ws[if ac0.is_some() { WS_CONV_TMP } else { WS_NORM }].addr,
+            ws.conv_delta.addr,
+            if ac0.is_some() {
+                ws.conv_tmp.addr
+            } else {
+                ws.norm.addr
+            },
             b_i32,
             h,
             eps,
-            ac0.map(|_| ws[WS_NORM].addr),
+            ac0.map(|_| ws.norm.addr),
         )?;
 
         for (l, lw) in st.layers.iter().enumerate() {
             let ac = (gated_conv && lw.attn_conv.is_active()).then_some(lw.attn_conv);
             let attn_in = self.conv_prep(cat, list, ac, l > 0)?;
-            lw.qkv
-                .linear_f16(cat, list, attn_in, ws[WS_QKV].addr, b_i32)?;
+            lw.qkv.linear_f16(cat, list, attn_in, ws.qkv.addr, b_i32)?;
             Dflash2Kernels::new(cat).dflash2_fused_qkv_bidir_attn_dev(
                 list,
-                ws[WS_QKV].addr,
+                ws.qkv.addr,
                 lw.q_norm.opt_addr(),
                 lw.k_norm.opt_addr(),
-                Some(ws[WS_ROPE_LO].addr),
-                Some(ws[WS_ROPE_HI].addr),
+                Some(ws.rope_lo.addr),
+                Some(ws.rope_hi.addr),
                 Some(st.d_k_ctx[l].addr),
                 Some(st.d_v_ctx[l].addr),
-                ws[WS_ATTN_OUT].addr,
-                ws[WS_CTRL].addr,
+                ws.attn_out.addr,
+                ws.ctrl.addr,
                 b_i32,
                 n_heads,
                 n_kv,
@@ -667,7 +682,7 @@ impl DFlash2Runner {
                 st.kv_ring_cap as i32,
                 eps,
             )?;
-            lw.o.linear_f16(cat, list, ws[WS_ATTN_OUT].addr, ws[WS_CONV_TMP].addr, b_i32)?;
+            lw.o.linear_f16(cat, list, ws.attn_out.addr, ws.conv_tmp.addr, b_i32)?;
             self.finish_conv(cat, list, ac, lw.mlp_norm.addr, (0, b_i32))?;
 
             let mc = (gated_conv && lw.mlp_conv.is_active()).then_some(lw.mlp_conv);
@@ -678,13 +693,13 @@ impl DFlash2Runner {
                 mlp_in,
                 lw.gate_up.w.addr,
                 lw.gate_up.s.addr,
-                ws[WS_MLP_MID].addr,
+                ws.mlp_mid.addr,
                 b_i32,
                 inter,
                 h,
             )?;
             lw.down
-                .linear_f16(cat, list, ws[WS_MLP_MID].addr, ws[WS_CONV_TMP].addr, b_i32)?;
+                .linear_f16(cat, list, ws.mlp_mid.addr, ws.conv_tmp.addr, b_i32)?;
             let (next_norm, rows) = if l + 1 < n_layers {
                 (st.layers[l + 1].attn_norm.addr, (0, b_i32))
             } else {
