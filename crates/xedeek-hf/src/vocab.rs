@@ -190,6 +190,85 @@ fn fill_prefix_ids(
     Ok(tid)
 }
 
+fn fill_bilingual_vocab(
+    selected: &mut BTreeSet<u32>,
+    tokenizer_json: &Value,
+    vocab_size: usize,
+    pruned_vocab_size: usize,
+    remaining: usize,
+    cjk_ratio: f64,
+) -> Result<usize, HfError> {
+    let cjk_quota = ((remaining as f64) * cjk_ratio).round_ties_even() as usize;
+    let next_tid = fill_prefix_ids(
+        selected,
+        remaining.saturating_sub(cjk_quota),
+        0,
+        vocab_size,
+        pruned_vocab_size,
+    )?;
+    let mut cjk_added = 0;
+    if cjk_quota > 0 {
+        if let Some(id_to_tok) = sorted_vocab_entries(tokenizer_json, vocab_size) {
+            let c2b = build_bpe_char_to_byte();
+            cjk_added = select_matching(selected, &id_to_tok, cjk_quota, |tok| {
+                is_cjk_text(&decode_bpe_token(tok, &c2b))
+            });
+        }
+    }
+    let shortfall = pruned_vocab_size.saturating_sub(selected.len());
+    if shortfall > 0 {
+        fill_prefix_ids(selected, shortfall, next_tid, vocab_size, pruned_vocab_size)?;
+    }
+    Ok(cjk_added)
+}
+
+fn fill_split_bpe_vocab(
+    selected: &mut BTreeSet<u32>,
+    tokenizer_json: &Value,
+    vocab_size: usize,
+    pruned_vocab_size: usize,
+    remaining: usize,
+) -> Result<Option<usize>, HfError> {
+    let id_to_tok = sorted_vocab_entries(tokenizer_json, vocab_size);
+    let hi_space: Vec<u32> = id_to_tok
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|&&(tid, tok)| tid >= 10_000 && tok.starts_with('Ġ'))
+        .map(|&(tid, _)| tid)
+        .collect();
+    if hi_space.len() < 4_096 {
+        return Ok(None);
+    }
+    let entries = id_to_tok.as_deref().unwrap_or(&[]);
+    let (space_quota, cjk_quota) = ((remaining * 55) / 100, (remaining * 25) / 100);
+    let subword_quota = remaining.saturating_sub(space_quota + cjk_quota);
+    let add_space = |sel: &mut BTreeSet<u32>, limit: usize| {
+        let mut added = 0;
+        for &tid in &hi_space {
+            if added >= limit {
+                break;
+            }
+            added += usize::from(sel.insert(tid));
+        }
+    };
+    add_space(selected, space_quota);
+    let c2b = build_bpe_char_to_byte();
+    select_matching(selected, entries, subword_quota, |tok| {
+        !tok.starts_with('Ġ') && decode_bpe_token(tok, &c2b).is_ascii()
+    });
+    let cjk_added = select_matching(selected, entries, cjk_quota, |tok| {
+        is_common_bmp_cjk(&decode_bpe_token(tok, &c2b))
+    });
+    let rem = pruned_vocab_size.saturating_sub(selected.len());
+    add_space(selected, rem);
+    let shortfall = pruned_vocab_size.saturating_sub(selected.len());
+    if shortfall > 0 {
+        fill_prefix_ids(selected, shortfall, 0, vocab_size, pruned_vocab_size)?;
+    }
+    Ok(Some(cjk_added))
+}
+
 fn prune_vocab_inner(
     tokenizer_json: &Value,
     pruned_vocab_size: usize,
@@ -236,87 +315,42 @@ fn prune_vocab_inner(
     }
     let mut selected = pinned.clone();
     let remaining = pruned_vocab_size - selected.len();
-    let mut cjk_added = 0usize;
 
-    match plan {
+    let cjk_added = match plan {
         PrunePlan::Prefix => {
             fill_prefix_ids(&mut selected, remaining, 0, vocab_size, pruned_vocab_size)?;
+            0
         }
-        PrunePlan::Bilingual { cjk_ratio } => {
-            let cjk_quota = ((remaining as f64) * cjk_ratio).round_ties_even() as usize;
-            let next_tid = fill_prefix_ids(
+        PrunePlan::Bilingual { cjk_ratio } => fill_bilingual_vocab(
+            &mut selected,
+            tokenizer_json,
+            vocab_size,
+            pruned_vocab_size,
+            remaining,
+            cjk_ratio,
+        )?,
+        PrunePlan::SplitBpe => {
+            match fill_split_bpe_vocab(
                 &mut selected,
-                remaining.saturating_sub(cjk_quota),
-                0,
+                tokenizer_json,
                 vocab_size,
                 pruned_vocab_size,
-            )?;
-            if cjk_quota > 0 {
-                if let Some(id_to_tok) = sorted_vocab_entries(tokenizer_json, vocab_size) {
-                    let c2b = build_bpe_char_to_byte();
-                    cjk_added = select_matching(&mut selected, &id_to_tok, cjk_quota, |tok| {
-                        is_cjk_text(&decode_bpe_token(tok, &c2b))
-                    });
+                remaining,
+            )? {
+                Some(cjk) => cjk,
+                None => {
+                    return prune_vocab_inner(
+                        tokenizer_json,
+                        pruned_vocab_size,
+                        vocab_size,
+                        PrunePlan::Bilingual { cjk_ratio: 0.25 },
+                        true,
+                        &[],
+                    );
                 }
             }
-            let shortfall = pruned_vocab_size.saturating_sub(selected.len());
-            if shortfall > 0 {
-                fill_prefix_ids(
-                    &mut selected,
-                    shortfall,
-                    next_tid,
-                    vocab_size,
-                    pruned_vocab_size,
-                )?;
-            }
         }
-        PrunePlan::SplitBpe => {
-            let id_to_tok = sorted_vocab_entries(tokenizer_json, vocab_size);
-            let hi_space: Vec<u32> = id_to_tok
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .filter(|&&(tid, tok)| tid >= 10_000 && tok.starts_with('Ġ'))
-                .map(|&(tid, _)| tid)
-                .collect();
-            if hi_space.len() < 4_096 {
-                return prune_vocab_inner(
-                    tokenizer_json,
-                    pruned_vocab_size,
-                    vocab_size,
-                    PrunePlan::Bilingual { cjk_ratio: 0.25 },
-                    true,
-                    &[],
-                );
-            }
-            let entries = id_to_tok.as_deref().unwrap_or(&[]);
-            let (space_quota, cjk_quota) = ((remaining * 55) / 100, (remaining * 25) / 100);
-            let subword_quota = remaining.saturating_sub(space_quota + cjk_quota);
-            let add_space = |sel: &mut BTreeSet<u32>, limit: usize| {
-                let mut added = 0;
-                for &tid in &hi_space {
-                    if added >= limit {
-                        break;
-                    }
-                    added += usize::from(sel.insert(tid));
-                }
-            };
-            add_space(&mut selected, space_quota);
-            let c2b = build_bpe_char_to_byte();
-            select_matching(&mut selected, entries, subword_quota, |tok| {
-                !tok.starts_with('Ġ') && decode_bpe_token(tok, &c2b).is_ascii()
-            });
-            cjk_added = select_matching(&mut selected, entries, cjk_quota, |tok| {
-                is_common_bmp_cjk(&decode_bpe_token(tok, &c2b))
-            });
-            let rem = pruned_vocab_size.saturating_sub(selected.len());
-            add_space(&mut selected, rem);
-            let shortfall = pruned_vocab_size.saturating_sub(selected.len());
-            if shortfall > 0 {
-                fill_prefix_ids(&mut selected, shortfall, 0, vocab_size, pruned_vocab_size)?;
-            }
-        }
-    }
+    };
 
     Ok((
         selected.into_iter().collect(),

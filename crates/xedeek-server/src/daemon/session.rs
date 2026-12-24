@@ -11,7 +11,9 @@ use serde_json::Value;
 use tokio::sync::{mpsc, Notify, OnceCell, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, DropGuard};
-use xedeek_hf::tokenizer::{hash_chat_turn_fnv1a, IncrementalDetokenizer, ModelTokenizer};
+use xedeek_hf::tokenizer::{
+    hash_chat_turn_fnv1a, ChatMessage, EncodedPrompt, IncrementalDetokenizer, ModelTokenizer,
+};
 use xedeek_hf::vision::{CpuVisionEncoder, VisionEmbedding, VisionError};
 use xedeek_runtime::telemetry::{
     fnv1a_32, LcpResult, ModelRuntimeInfo, RecentPromptTracker, ServerMetrics, SessionLogger,
@@ -33,6 +35,68 @@ use crate::openai::{
     ValidatedCompletionRequest, VisionTokenIds,
 };
 use crate::timings::is_eos_token_id;
+
+fn tok_err_resp(metrics: &ServerMetrics, err: impl std::fmt::Display) -> Response {
+    reject_bad_request(
+        metrics,
+        format!("Tokenization error: {err}"),
+        Some("tokenization_error"),
+    )
+}
+
+fn join_err_resp(err: &tokio::task::JoinError) -> Response {
+    tracing::error!(error = %err, "tokenization blocking task failed");
+    server_error_resp("Internal tokenization error", "tokenization_error")
+}
+
+fn summarize_chat_prefix_and_forensics(
+    req: &ValidatedChatRequest,
+    messages: &[ChatMessage],
+    encoded: &EncodedPrompt,
+    first_image: usize,
+    assistant_turns: usize,
+) -> (usize, usize, Vec<usize>, RequestForensics) {
+    let mut explicit_breakpoints: Vec<usize> = encoded
+        .cache_breakpoints
+        .iter()
+        .copied()
+        .filter(|&bp| bp >= MIN_PREFIX_CHECKPOINT_TOKENS && bp < first_image)
+        .collect();
+    explicit_breakpoints.sort_unstable();
+    explicit_breakpoints.dedup();
+
+    let sys_tokens = if encoded.system_end < first_image {
+        encoded.system_end
+    } else {
+        0
+    };
+    let turn_prefix_len = if encoded.turn_prefix < first_image {
+        encoded.turn_prefix
+    } else {
+        0
+    };
+    let tools_hash = req
+        .common
+        .body
+        .get("tools")
+        .filter(|t| t.is_array())
+        .map_or(0, |t| fnv1a_32(t.to_string().as_bytes()));
+    let forensics = RequestForensics {
+        tool_count: req.tool_count,
+        tools_hash,
+        sys_tokens,
+        sys_hash: messages
+            .first()
+            .filter(|m| m.role == "system")
+            .map_or(0, |m| fnv1a_32(m.text().as_bytes())),
+        turns: format_turns_summary(messages),
+        splice_hits: encoded.splice_hits,
+        assistant_turns,
+        enable_thinking: req.enable_thinking,
+        ..RequestForensics::default()
+    };
+    (sys_tokens, turn_prefix_len, explicit_breakpoints, forensics)
+}
 
 /// Long-lived daemon telemetry, logging, and activity handles passed into session execution.
 #[derive(Clone)]
@@ -669,6 +733,106 @@ impl ModelSession {
         Ok((prepared, gen_req))
     }
 
+    async fn prepare_chat_extras(
+        self: &Arc<Self>,
+        metrics: &ServerMetrics,
+        mut req: ValidatedChatRequest,
+        cmpl_id: String,
+        client_ip: String,
+        t_arrival: Instant,
+    ) -> Result<(ValidatedCommonParams, PreparedExtras), Box<Response>> {
+        let style = self.tokenizer.chat_protocol().ok_or_else(|| {
+            Box::new(reject_bad_request(
+                metrics,
+                "No supported chat template was identified for this model",
+                Some("unsupported_chat_template"),
+            ))
+        })?;
+        let request = self
+            .tokenizer
+            .prepare_chat(
+                &mut req.common.body,
+                &mut req.common.stop_sequences,
+                req.common.ignore_eos,
+            )
+            .map_err(|e| Box::new(tok_err_resp(metrics, e)))?;
+        let images = extract_multimodal_images_in_place(&mut req.common.body)
+            .map_err(|msg| Box::new(reject_bad_request(metrics, msg, Some("invalid_image_url"))))?;
+        let vision_data = if images.is_empty() {
+            None
+        } else {
+            Some(self.encode_vision_images(metrics, images).await?)
+        };
+
+        let messages = request.messages();
+        let enable_thinking = req.enable_thinking;
+        let assistant_turns = messages.iter().filter(|m| m.role == "assistant").count();
+        let prev_turn_fnv1a = messages
+            .last()
+            .map_or(0, |m| hash_chat_turn_fnv1a(&m.role, &m.text()));
+
+        let use_splice = vision_data.is_none();
+        let session = Arc::clone(self);
+        let (request, encoded) = tokio::task::spawn_blocking(move || {
+            let mut lookup = |prev_hash: u64, norm_c: &str, norm_r: &str| {
+                lock_unpoison(&session.assistant_cache).find(prev_hash, norm_c, norm_r)
+            };
+            let res = session.tokenizer.encode_chat(
+                &request,
+                enable_thinking,
+                use_splice.then_some(&mut lookup as _),
+            );
+            (request, res)
+        })
+        .await
+        .map_err(|e| Box::new(join_err_resp(&e)))?;
+        let messages = request.messages();
+        let mut encoded = encoded.map_err(|e| Box::new(tok_err_resp(metrics, e)))?;
+        let raw_ids = std::mem::take(&mut encoded.token_ids);
+        let (prompt_ids, multimodal_inputs) = match vision_data {
+            Some((embs, vision_ids)) => {
+                expand_vision_placeholders_with_ids(&raw_ids, embs, vision_ids).map_err(|msg| {
+                    Box::new(reject_bad_request(
+                        metrics,
+                        msg,
+                        Some("vision_tokenization_error"),
+                    ))
+                })?
+            }
+            None => (raw_ids, Vec::new()),
+        };
+
+        let first_image = multimodal_inputs
+            .first()
+            .map_or(usize::MAX, |m| m.token_offset);
+        let (sys_tokens, turn_prefix_len, explicit_breakpoints, forensics) =
+            summarize_chat_prefix_and_forensics(
+                &req,
+                messages,
+                &encoded,
+                first_image,
+                assistant_turns,
+            );
+        Ok((
+            req.common,
+            PreparedExtras {
+                format: ResponseFormat::Chat(style),
+                cmpl_id,
+                client_ip,
+                t_arrival,
+                prompt_ids,
+                multimodal_inputs,
+                sys_tokens,
+                turn_prefix_len,
+                explicit_breakpoints,
+                initially_in_think: encoded.initially_in_think,
+                prev_turn_fnv1a,
+                has_tools: req.has_tools,
+                forensics,
+            },
+        ))
+    }
+
     pub(crate) async fn prepare_request(
         self: &Arc<Self>,
         services: &DaemonServices,
@@ -678,150 +842,12 @@ impl ModelSession {
         t_arrival: Instant,
     ) -> Result<(PreparedRequest, GenerateRequest), Box<Response>> {
         let metrics = &services.metrics;
-        let tok_err = |e: &dyn std::fmt::Display| {
-            Box::new(reject_bad_request(
-                metrics,
-                format!("Tokenization error: {e}"),
-                Some("tokenization_error"),
-            ))
-        };
-        let join_err = |e: tokio::task::JoinError| {
-            tracing::error!(error = %e, "tokenization blocking task failed");
-            Box::new(server_error_resp(
-                "Internal tokenization error",
-                "tokenization_error",
-            ))
-        };
-
         let (common, empty_msg, extras) = match input {
-            PrepareInput::Chat(mut req) => {
-                let style = self.tokenizer.chat_protocol().ok_or_else(|| {
-                    Box::new(reject_bad_request(
-                        metrics,
-                        "No supported chat template was identified for this model",
-                        Some("unsupported_chat_template"),
-                    ))
-                })?;
-                let request = self
-                    .tokenizer
-                    .prepare_chat(
-                        &mut req.common.body,
-                        &mut req.common.stop_sequences,
-                        req.common.ignore_eos,
-                    )
-                    .map_err(|e| tok_err(&e))?;
-                let images =
-                    extract_multimodal_images_in_place(&mut req.common.body).map_err(|msg| {
-                        Box::new(reject_bad_request(metrics, msg, Some("invalid_image_url")))
-                    })?;
-                let vision_data = if images.is_empty() {
-                    None
-                } else {
-                    Some(self.encode_vision_images(metrics, images).await?)
-                };
-
-                let messages = request.messages();
-                let enable_thinking = req.enable_thinking;
-                let assistant_turns = messages.iter().filter(|m| m.role == "assistant").count();
-                let prev_turn_fnv1a = messages
-                    .last()
-                    .map_or(0, |m| hash_chat_turn_fnv1a(&m.role, &m.text()));
-
-                let use_splice = vision_data.is_none();
-                let session = Arc::clone(self);
-                let (request, encoded) = tokio::task::spawn_blocking(move || {
-                    let mut lookup = |prev_hash: u64, norm_c: &str, norm_r: &str| {
-                        lock_unpoison(&session.assistant_cache).find(prev_hash, norm_c, norm_r)
-                    };
-                    let res = session.tokenizer.encode_chat(
-                        &request,
-                        enable_thinking,
-                        use_splice.then_some(&mut lookup as _),
-                    );
-                    (request, res)
-                })
-                .await
-                .map_err(join_err)?;
-                let messages = request.messages();
-                let encoded = encoded.map_err(|e| tok_err(&e))?;
-                let raw_ids = encoded.token_ids;
-                let explicit_bps = encoded.cache_breakpoints;
-                let initially_in_think = encoded.initially_in_think;
-                let splice_hits = encoded.splice_hits;
-                let (prompt_ids, multimodal_inputs) = match vision_data {
-                    Some((embs, vision_ids)) => expand_vision_placeholders_with_ids(
-                        &raw_ids, embs, vision_ids,
-                    )
-                    .map_err(|msg| {
-                        Box::new(reject_bad_request(
-                            metrics,
-                            msg,
-                            Some("vision_tokenization_error"),
-                        ))
-                    })?,
-                    None => (raw_ids, Vec::new()),
-                };
-
-                // Expanded image spans depend on pixel data, which is absent from text cache keys.
-                let first_image = multimodal_inputs
-                    .first()
-                    .map_or(usize::MAX, |m| m.token_offset);
-                let mut explicit_breakpoints: Vec<usize> = explicit_bps
-                    .into_iter()
-                    .filter(|&bp| bp >= MIN_PREFIX_CHECKPOINT_TOKENS && bp < first_image)
-                    .collect();
-                explicit_breakpoints.sort_unstable();
-                explicit_breakpoints.dedup();
-
-                let sys_tokens = if encoded.system_end < first_image {
-                    encoded.system_end
-                } else {
-                    0
-                };
-                let turn_prefix_len = if encoded.turn_prefix < first_image {
-                    encoded.turn_prefix
-                } else {
-                    0
-                };
-                let tools_hash = req
-                    .common
-                    .body
-                    .get("tools")
-                    .filter(|t| t.is_array())
-                    .map_or(0, |t| fnv1a_32(t.to_string().as_bytes()));
-                let forensics = RequestForensics {
-                    tool_count: req.tool_count,
-                    tools_hash,
-                    sys_tokens,
-                    sys_hash: messages
-                        .first()
-                        .filter(|m| m.role == "system")
-                        .map_or(0, |m| fnv1a_32(m.text().as_bytes())),
-                    turns: format_turns_summary(messages),
-                    splice_hits,
-                    assistant_turns,
-                    enable_thinking,
-                    ..RequestForensics::default()
-                };
-                (
-                    req.common,
-                    "Empty prompt after chat formatting",
-                    PreparedExtras {
-                        format: ResponseFormat::Chat(style),
-                        cmpl_id,
-                        client_ip,
-                        t_arrival,
-                        prompt_ids,
-                        multimodal_inputs,
-                        sys_tokens,
-                        turn_prefix_len,
-                        explicit_breakpoints,
-                        initially_in_think,
-                        prev_turn_fnv1a,
-                        has_tools: req.has_tools,
-                        forensics,
-                    },
-                )
+            PrepareInput::Chat(req) => {
+                let (common, extras) = self
+                    .prepare_chat_extras(metrics, req, cmpl_id, client_ip, t_arrival)
+                    .await?;
+                (common, "Empty prompt after chat formatting", extras)
             }
             PrepareInput::Completion(req) => {
                 let session = Arc::clone(self);
@@ -829,8 +855,8 @@ impl ModelSession {
                 let prompt_ids =
                     tokio::task::spawn_blocking(move || session.tokenizer.encode_text(&prompt))
                         .await
-                        .map_err(join_err)?
-                        .map_err(|e| tok_err(&e))?;
+                        .map_err(|e| Box::new(join_err_resp(&e)))?
+                        .map_err(|e| Box::new(tok_err_resp(metrics, e)))?;
                 (
                     req.common,
                     "Prompt tokenized to zero tokens",

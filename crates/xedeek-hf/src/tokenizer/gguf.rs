@@ -417,6 +417,44 @@ fn token_str_at(tokens: &[String], id: Option<u32>) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+fn collect_gguf_eos_ids(
+    gguf: &GgufLoader,
+    vocab_len: usize,
+    eos_id: Option<u32>,
+    control_by_text: &HashMap<&str, i32>,
+    inferred_protocol: Option<ChatProtocol>,
+) -> Vec<i32> {
+    // Collect primary EOS + optional `eos_token_ids` array + `CONTROL (3)` standard EOG scan.
+    // In OpenAI Harmony, `<|end|>` is the intra-turn channel delimiter (`analysis` -> `final`),
+    // never an end-of-generation stop (`<|return|>`, `<|call|>`, and `<|endoftext|>` end generation).
+    let mut eos_ids: Vec<i32> = Vec::new();
+    let mut push_eos = |id: i32| {
+        if id >= 0 && (id as usize) < vocab_len && !eos_ids.contains(&id) {
+            eos_ids.push(id);
+        }
+    };
+    if let Some(id) = eos_id.and_then(|u| i32::try_from(u).ok()) {
+        push_eos(id);
+    }
+    if let Some(arr) = gguf
+        .kv_val("tokenizer.ggml.eos_token_ids")
+        .and_then(GgufValue::to_i32_vec)
+    {
+        for id in arr {
+            push_eos(id);
+        }
+    }
+    for &marker in STANDARD_EOG_MARKERS {
+        if inferred_protocol == Some(ChatProtocol::Harmony) && marker == "<|end|>" {
+            continue;
+        }
+        if let Some(&id) = control_by_text.get(marker) {
+            push_eos(id);
+        }
+    }
+    eos_ids
+}
+
 /// Builds `(tokenizer_spec, synthetic_tokenizer_config, generation_config, inferred_protocol)`
 /// from embedded GGUF metadata.
 pub(super) fn build_gguf_tokenizer_parts(
@@ -507,35 +545,13 @@ pub(super) fn build_gguf_tokenizer_parts(
         }
     });
 
-    // Collect primary EOS + optional `eos_token_ids` array + `CONTROL (3)` standard EOG scan.
-    // In OpenAI Harmony, `<|end|>` is the intra-turn channel delimiter (`analysis` -> `final`),
-    // never an end-of-generation stop (`<|return|>`, `<|call|>`, and `<|endoftext|>` end generation).
-    let mut eos_ids: Vec<i32> = Vec::new();
-    let mut push_eos = |id: i32| {
-        if id >= 0 && (id as usize) < tokens.len() && !eos_ids.contains(&id) {
-            eos_ids.push(id);
-        }
-    };
-    if let Some(id) = eos_id.and_then(|u| i32::try_from(u).ok()) {
-        push_eos(id);
-    }
-    if let Some(arr) = gguf
-        .kv_val("tokenizer.ggml.eos_token_ids")
-        .and_then(GgufValue::to_i32_vec)
-    {
-        for id in arr {
-            push_eos(id);
-        }
-    }
-    for &marker in STANDARD_EOG_MARKERS {
-        if inferred_protocol == Some(ChatProtocol::Harmony) && marker == "<|end|>" {
-            continue;
-        }
-        if let Some(&id) = control_by_text.get(marker) {
-            push_eos(id);
-        }
-    }
-
+    let eos_ids = collect_gguf_eos_ids(
+        gguf,
+        tokens.len(),
+        eos_id,
+        &control_by_text,
+        inferred_protocol,
+    );
     let generation_json = if eos_ids.is_empty() {
         Value::Null
     } else {

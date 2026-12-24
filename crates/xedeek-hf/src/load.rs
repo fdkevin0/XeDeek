@@ -976,6 +976,10 @@ pub(crate) fn par_collect_experts<T: Send>(
 }
 
 /// Loads and packs all `num_experts` routed MoE experts for one layer in parallel via `rayon`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public MoE expert loader signature used by downstream engine loaders"
+)]
 pub fn load_moe_experts_layer(
     loader: &SafetensorsLoader,
     layer_prefix: &str,
@@ -1621,6 +1625,10 @@ pub fn pack_w_uk_t_q8_g64(
 }
 
 /// Loads `kv_b_proj` and builds the pre-transposed `Q8_0_G64` `W_uk_T` matrix for `MlaAbsorbQ`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public MLA projection loader signature used by downstream engine loaders"
+)]
 pub fn load_mla_kv_b_proj(
     loader: &SafetensorsLoader,
     prefix: &str,

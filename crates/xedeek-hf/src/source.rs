@@ -410,6 +410,10 @@ impl CheckpointSource {
     }
 
     /// Loads all `num_experts` routed MoE experts for `layer` into `(gate_up_bank, down_bank)`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public CheckpointSource MoE loader signature used by downstream engine loaders"
+    )]
     pub fn load_moe_experts_layer(
         &self,
         layer_prefix: &str,

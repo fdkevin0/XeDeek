@@ -98,6 +98,185 @@ fn read_f16_f32(b: &[u8]) -> f32 {
     f16::from_le_bytes([b[0], b[1]]).to_f32()
 }
 
+#[inline]
+fn dequant_q5_0_row(raw_row: &[u8], dst: &mut [f32]) {
+    for (blk, out) in raw_row
+        .as_chunks::<22>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<32>().0)
+    {
+        let d = read_f16_f32(&blk[0..2]);
+        let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+        for (j, &byte) in blk[6..22].iter().enumerate() {
+            let xh0 = (((qh >> j) & 1) << 4) as i32;
+            let xh1 = (((qh >> (j + 16)) & 1) << 4) as i32;
+            out[j] = ((i32::from(byte & 0x0F) | xh0) - 16) as f32 * d;
+            out[j + 16] = ((i32::from(byte >> 4) | xh1) - 16) as f32 * d;
+        }
+    }
+}
+
+#[inline]
+fn dequant_q5_1_row(raw_row: &[u8], dst: &mut [f32]) {
+    for (blk, out) in raw_row
+        .as_chunks::<24>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<32>().0)
+    {
+        let d = read_f16_f32(&blk[0..2]);
+        let m = read_f16_f32(&blk[2..4]);
+        let qh = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+        for (j, &byte) in blk[8..24].iter().enumerate() {
+            let xh0 = (((qh >> j) & 1) << 4) as u8;
+            let xh1 = (((qh >> (j + 16)) & 1) << 4) as u8;
+            out[j] = f32::from((byte & 0x0F) | xh0) * d + m;
+            out[j + 16] = f32::from((byte >> 4) | xh1) * d + m;
+        }
+    }
+}
+
+#[inline]
+fn dequant_q4_k_row(raw_row: &[u8], dst: &mut [f32]) {
+    for (blk, out) in raw_row
+        .as_chunks::<144>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<256>().0)
+    {
+        let d = read_f16_f32(&blk[0..2]);
+        let dmin = read_f16_f32(&blk[2..4]);
+        let scales: &[u8; 12] = blk[4..16].try_into().expect("12-byte Q4_K scales");
+        let qs = &blk[16..144];
+        for chunk64 in 0..4 {
+            let (sc0, m0) = get_scale_min_k4(2 * chunk64, scales);
+            let (sc1, m1) = get_scale_min_k4(2 * chunk64 + 1, scales);
+            let (d1, min1) = (d * f32::from(sc0), dmin * f32::from(m0));
+            let (d2, min2) = (d * f32::from(sc1), dmin * f32::from(m1));
+            let q = &qs[chunk64 * 32..(chunk64 + 1) * 32];
+            let y = &mut out[chunk64 * 64..(chunk64 + 1) * 64];
+            for l in 0..32 {
+                y[l] = d1 * f32::from(q[l] & 0x0F) - min1;
+                y[l + 32] = d2 * f32::from(q[l] >> 4) - min2;
+            }
+        }
+    }
+}
+
+#[inline]
+fn dequant_q5_k_row(raw_row: &[u8], dst: &mut [f32]) {
+    for (blk, out) in raw_row
+        .as_chunks::<176>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<256>().0)
+    {
+        let d = read_f16_f32(&blk[0..2]);
+        let dmin = read_f16_f32(&blk[2..4]);
+        let scales: &[u8; 12] = blk[4..16].try_into().expect("12-byte Q5_K scales");
+        let qh = &blk[16..48];
+        let ql = &blk[48..176];
+        for chunk64 in 0..4 {
+            let (sc0, m0) = get_scale_min_k4(2 * chunk64, scales);
+            let (sc1, m1) = get_scale_min_k4(2 * chunk64 + 1, scales);
+            let (d1, min1) = (d * f32::from(sc0), dmin * f32::from(m0));
+            let (d2, min2) = (d * f32::from(sc1), dmin * f32::from(m1));
+            let u1 = 1u8 << (2 * chunk64);
+            let u2 = 2u8 << (2 * chunk64);
+            let q = &ql[chunk64 * 32..(chunk64 + 1) * 32];
+            let y = &mut out[chunk64 * 64..(chunk64 + 1) * 64];
+            for l in 0..32 {
+                let h0 = if (qh[l] & u1) != 0 { 16u8 } else { 0u8 };
+                let h1 = if (qh[l] & u2) != 0 { 16u8 } else { 0u8 };
+                y[l] = d1 * f32::from((q[l] & 0x0F) + h0) - min1;
+                y[l + 32] = d2 * f32::from((q[l] >> 4) + h1) - min2;
+            }
+        }
+    }
+}
+
+#[inline]
+fn dequant_q6_k_row(raw_row: &[u8], dst: &mut [f32]) {
+    for (blk, out) in raw_row
+        .as_chunks::<210>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<256>().0)
+    {
+        let ql_all = &blk[0..128];
+        let qh_all = &blk[128..192];
+        let sc_all = &blk[192..208];
+        let d = read_f16_f32(&blk[208..210]);
+        for half in 0..2 {
+            let ql = &ql_all[half * 64..(half + 1) * 64];
+            let qh = &qh_all[half * 32..(half + 1) * 32];
+            let sc = &sc_all[half * 8..(half + 1) * 8];
+            let y = &mut out[half * 128..(half + 1) * 128];
+            for l in 0..32 {
+                let is = l / 16;
+                let q1 = i32::from((ql[l] & 0x0F) | ((qh[l] & 3) << 4)) - 32;
+                let q2 = i32::from((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                let q3 = i32::from((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                let q4 = i32::from((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                y[l] = d * f32::from(sc[is] as i8) * (q1 as f32);
+                y[l + 32] = d * f32::from(sc[is + 2] as i8) * (q2 as f32);
+                y[l + 64] = d * f32::from(sc[is + 4] as i8) * (q3 as f32);
+                y[l + 96] = d * f32::from(sc[is + 6] as i8) * (q4 as f32);
+            }
+        }
+    }
+}
+
+#[inline]
+fn dequant_iq4_xs_row(raw_row: &[u8], dst: &mut [f32]) {
+    for (blk, out) in raw_row
+        .as_chunks::<136>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<256>().0)
+    {
+        let d = read_f16_f32(&blk[0..2]);
+        let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
+        let scales_l = &blk[4..8];
+        let qs = &blk[8..136];
+        for ib in 0..8 {
+            let lo = (scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F;
+            let hi = (((scales_h >> (2 * ib)) & 3) as u8) << 4;
+            let dl = d * (i32::from(lo | hi) - 32) as f32;
+            let q = &qs[ib * 16..(ib + 1) * 16];
+            let y = &mut out[ib * 32..(ib + 1) * 32];
+            for j in 0..16 {
+                y[j] = dl * f32::from(KVALUES_IQ4NL[usize::from(q[j] & 0x0F)]);
+                y[j + 16] = dl * f32::from(KVALUES_IQ4NL[usize::from(q[j] >> 4)]);
+            }
+        }
+    }
+}
+
+#[inline]
+fn dequant_mxfp4_row(raw_row: &[u8], dst: &mut [f32], tensor_name: &str) -> Result<(), HfError> {
+    for (blk, out) in raw_row
+        .as_chunks::<17>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<32>().0)
+    {
+        let e = blk[0];
+        if e == 0xFF {
+            return Err(HfError::UnsupportedDtype(format!(
+                "GGML MXFP4 block in `{tensor_name}` uses exponent e=0xFF (2^127), incompatible with OCP MX UE8M0"
+            )));
+        }
+        let scale = decode_ue8m0_to_f32(e);
+        for (j, &byte) in blk[1..17].iter().enumerate() {
+            out[j] = OCP_E2M1_LUT[usize::from(byte & 0x0F)] * scale;
+            out[j + 16] = OCP_E2M1_LUT[usize::from(byte >> 4)] * scale;
+        }
+    }
+    Ok(())
+}
+
 /// Dequantizes a single raw GGML row (`cols` elements) into `dst` (`len == cols`).
 ///
 /// Supports the 12 Milestone-1 core GGML types (`F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q4_K, Q5_K,
@@ -179,126 +358,11 @@ pub fn dequantize_ggml_row_to_f32(
                 }
             }
         }
-        GgmlType::Q5_0 => {
-            for (blk, out) in raw_row
-                .as_chunks::<22>()
-                .0
-                .iter()
-                .zip(dst.as_chunks_mut::<32>().0)
-            {
-                let d = read_f16_f32(&blk[0..2]);
-                let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
-                for (j, &byte) in blk[6..22].iter().enumerate() {
-                    let xh0 = (((qh >> j) & 1) << 4) as i32;
-                    let xh1 = (((qh >> (j + 16)) & 1) << 4) as i32;
-                    out[j] = ((i32::from(byte & 0x0F) | xh0) - 16) as f32 * d;
-                    out[j + 16] = ((i32::from(byte >> 4) | xh1) - 16) as f32 * d;
-                }
-            }
-        }
-        GgmlType::Q5_1 => {
-            for (blk, out) in raw_row
-                .as_chunks::<24>()
-                .0
-                .iter()
-                .zip(dst.as_chunks_mut::<32>().0)
-            {
-                let d = read_f16_f32(&blk[0..2]);
-                let m = read_f16_f32(&blk[2..4]);
-                let qh = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
-                for (j, &byte) in blk[8..24].iter().enumerate() {
-                    let xh0 = (((qh >> j) & 1) << 4) as u8;
-                    let xh1 = (((qh >> (j + 16)) & 1) << 4) as u8;
-                    out[j] = f32::from((byte & 0x0F) | xh0) * d + m;
-                    out[j + 16] = f32::from((byte >> 4) | xh1) * d + m;
-                }
-            }
-        }
-        GgmlType::Q4_K => {
-            for (blk, out) in raw_row
-                .as_chunks::<144>()
-                .0
-                .iter()
-                .zip(dst.as_chunks_mut::<256>().0)
-            {
-                let d = read_f16_f32(&blk[0..2]);
-                let dmin = read_f16_f32(&blk[2..4]);
-                let scales: &[u8; 12] = blk[4..16].try_into().expect("12-byte Q4_K scales");
-                let qs = &blk[16..144];
-                for chunk64 in 0..4 {
-                    let (sc0, m0) = get_scale_min_k4(2 * chunk64, scales);
-                    let (sc1, m1) = get_scale_min_k4(2 * chunk64 + 1, scales);
-                    let (d1, min1) = (d * f32::from(sc0), dmin * f32::from(m0));
-                    let (d2, min2) = (d * f32::from(sc1), dmin * f32::from(m1));
-                    let q = &qs[chunk64 * 32..(chunk64 + 1) * 32];
-                    let y = &mut out[chunk64 * 64..(chunk64 + 1) * 64];
-                    for l in 0..32 {
-                        y[l] = d1 * f32::from(q[l] & 0x0F) - min1;
-                        y[l + 32] = d2 * f32::from(q[l] >> 4) - min2;
-                    }
-                }
-            }
-        }
-        GgmlType::Q5_K => {
-            for (blk, out) in raw_row
-                .as_chunks::<176>()
-                .0
-                .iter()
-                .zip(dst.as_chunks_mut::<256>().0)
-            {
-                let d = read_f16_f32(&blk[0..2]);
-                let dmin = read_f16_f32(&blk[2..4]);
-                let scales: &[u8; 12] = blk[4..16].try_into().expect("12-byte Q5_K scales");
-                let qh = &blk[16..48];
-                let ql = &blk[48..176];
-                for chunk64 in 0..4 {
-                    let (sc0, m0) = get_scale_min_k4(2 * chunk64, scales);
-                    let (sc1, m1) = get_scale_min_k4(2 * chunk64 + 1, scales);
-                    let (d1, min1) = (d * f32::from(sc0), dmin * f32::from(m0));
-                    let (d2, min2) = (d * f32::from(sc1), dmin * f32::from(m1));
-                    let u1 = 1u8 << (2 * chunk64);
-                    let u2 = 2u8 << (2 * chunk64);
-                    let q = &ql[chunk64 * 32..(chunk64 + 1) * 32];
-                    let y = &mut out[chunk64 * 64..(chunk64 + 1) * 64];
-                    for l in 0..32 {
-                        let h0 = if (qh[l] & u1) != 0 { 16u8 } else { 0u8 };
-                        let h1 = if (qh[l] & u2) != 0 { 16u8 } else { 0u8 };
-                        y[l] = d1 * f32::from((q[l] & 0x0F) + h0) - min1;
-                        y[l + 32] = d2 * f32::from((q[l] >> 4) + h1) - min2;
-                    }
-                }
-            }
-        }
-        GgmlType::Q6_K => {
-            for (blk, out) in raw_row
-                .as_chunks::<210>()
-                .0
-                .iter()
-                .zip(dst.as_chunks_mut::<256>().0)
-            {
-                let ql_all = &blk[0..128];
-                let qh_all = &blk[128..192];
-                let sc_all = &blk[192..208];
-                let d = read_f16_f32(&blk[208..210]);
-                for half in 0..2 {
-                    let ql = &ql_all[half * 64..(half + 1) * 64];
-                    let qh = &qh_all[half * 32..(half + 1) * 32];
-                    let sc = &sc_all[half * 8..(half + 1) * 8];
-                    let y = &mut out[half * 128..(half + 1) * 128];
-                    for l in 0..32 {
-                        let is = l / 16;
-                        let q1 = i32::from((ql[l] & 0x0F) | ((qh[l] & 3) << 4)) - 32;
-                        let q2 = i32::from((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) - 32;
-                        let q3 = i32::from((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
-                        let q4 = i32::from((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
-                        y[l] = d * f32::from(sc[is] as i8) * (q1 as f32);
-                        y[l + 32] = d * f32::from(sc[is + 2] as i8) * (q2 as f32);
-                        y[l + 64] = d * f32::from(sc[is + 4] as i8) * (q3 as f32);
-                        y[l + 96] = d * f32::from(sc[is + 6] as i8) * (q4 as f32);
-                    }
-                }
-            }
-        }
+        GgmlType::Q5_0 => dequant_q5_0_row(raw_row, dst),
+        GgmlType::Q5_1 => dequant_q5_1_row(raw_row, dst),
+        GgmlType::Q4_K => dequant_q4_k_row(raw_row, dst),
+        GgmlType::Q5_K => dequant_q5_k_row(raw_row, dst),
+        GgmlType::Q6_K => dequant_q6_k_row(raw_row, dst),
         GgmlType::IQ4_NL => {
             for (blk, out) in raw_row
                 .as_chunks::<18>()
@@ -313,50 +377,8 @@ pub fn dequantize_ggml_row_to_f32(
                 }
             }
         }
-        GgmlType::IQ4_XS => {
-            for (blk, out) in raw_row
-                .as_chunks::<136>()
-                .0
-                .iter()
-                .zip(dst.as_chunks_mut::<256>().0)
-            {
-                let d = read_f16_f32(&blk[0..2]);
-                let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
-                let scales_l = &blk[4..8];
-                let qs = &blk[8..136];
-                for ib in 0..8 {
-                    let lo = (scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F;
-                    let hi = (((scales_h >> (2 * ib)) & 3) as u8) << 4;
-                    let dl = d * (i32::from(lo | hi) - 32) as f32;
-                    let q = &qs[ib * 16..(ib + 1) * 16];
-                    let y = &mut out[ib * 32..(ib + 1) * 32];
-                    for j in 0..16 {
-                        y[j] = dl * f32::from(KVALUES_IQ4NL[usize::from(q[j] & 0x0F)]);
-                        y[j + 16] = dl * f32::from(KVALUES_IQ4NL[usize::from(q[j] >> 4)]);
-                    }
-                }
-            }
-        }
-        GgmlType::MXFP4 => {
-            for (blk, out) in raw_row
-                .as_chunks::<17>()
-                .0
-                .iter()
-                .zip(dst.as_chunks_mut::<32>().0)
-            {
-                let e = blk[0];
-                if e == 0xFF {
-                    return Err(HfError::UnsupportedDtype(format!(
-                        "GGML MXFP4 block in `{tensor_name}` uses exponent e=0xFF (2^127), incompatible with OCP MX UE8M0"
-                    )));
-                }
-                let scale = decode_ue8m0_to_f32(e);
-                for (j, &byte) in blk[1..17].iter().enumerate() {
-                    out[j] = OCP_E2M1_LUT[usize::from(byte & 0x0F)] * scale;
-                    out[j + 16] = OCP_E2M1_LUT[usize::from(byte >> 4)] * scale;
-                }
-            }
-        }
+        GgmlType::IQ4_XS => dequant_iq4_xs_row(raw_row, dst),
+        GgmlType::MXFP4 => dequant_mxfp4_row(raw_row, dst, tensor_name)?,
         other => {
             return Err(HfError::UnsupportedGgmlType {
                 tensor: tensor_name.to_owned(),
@@ -862,97 +884,48 @@ pub fn stream_gguf_linear_to_w4a16_g32_asym(
     })
 }
 
-/// Streams and packs all `num_experts` routed MoE experts for layer `layer` into unified
-/// `PackedExpertBank::W4a16G32Asym` `(gate_up_bank, down_bank)` across CPU cores via `rayon`.
-///
-/// Supports stacked 3D `blk.{l}.ffn_{gate,up,down}_exps.weight`, stacked 3D fused-contiguous
-/// `blk.{l}.ffn_gate_up_exps.weight`, and split 2D `blk.{l}.ffn_{gate,up,down}.{e}.weight`.
-pub fn stream_gguf_moe_experts_w4a16_g32_asym(
+type PackedW4G32 = (Vec<u32>, Vec<u16>);
+
+fn pack_gguf_expert_gate_up_pair(
     gguf: &GgufLoader,
+    gate_slice: (&str, usize),
+    up_slice: (&str, usize),
+    moe_inter: usize,
+    hidden: usize,
+    err_ctx: &str,
+) -> Result<PackedW4G32, HfError> {
+    let (g_qw, g_sm, g_k) = pack_gguf_slice_w4a16_g32_asym(
+        gguf,
+        gate_slice.0,
+        gate_slice.1,
+        moe_inter,
+        moe_inter,
+        None,
+        false,
+    )?;
+    let (u_qw, u_sm, u_k) = pack_gguf_slice_w4a16_g32_asym(
+        gguf, up_slice.0, up_slice.1, moe_inter, moe_inter, None, false,
+    )?;
+    if g_k != hidden || u_k != hidden {
+        return Err(HfError::InvalidShape(format!(
+            "{err_ctx} gate/up cols ({g_k}, {u_k}) != hidden={hidden}"
+        )));
+    }
+    Ok(interleave_w4a16_g32_asym_gate_up(
+        &g_qw, &g_sm, &u_qw, &u_sm, moe_inter, hidden,
+    )?)
+}
+
+fn stream_gguf_moe_down_w4a16_g32_asym(
+    gguf: &GgufLoader,
+    pfx: &str,
     layer: usize,
     num_experts: usize,
     moe_inter: usize,
     hidden: usize,
-) -> Result<(PackedExpertBank, PackedExpertBank), HfError> {
-    let pfx = format!("blk.{layer}");
-    let gate_exps = format!("{pfx}.ffn_gate_exps.weight");
-    let up_exps = format!("{pfx}.ffn_up_exps.weight");
-    let gu_exps = format!("{pfx}.ffn_gate_up_exps.weight");
+) -> Result<Vec<PackedW4G32>, HfError> {
     let dn_exps = format!("{pfx}.ffn_down_exps.weight");
-
-    let gu_parts = if gguf.has_tensor(&gate_exps) && gguf.has_tensor(&up_exps) {
-        par_collect_experts(num_experts, |e| {
-            let (g_qw, g_sm, g_k) = pack_gguf_slice_w4a16_g32_asym(
-                gguf,
-                &gate_exps,
-                e * moe_inter,
-                moe_inter,
-                moe_inter,
-                None,
-                false,
-            )?;
-            let (u_qw, u_sm, u_k) = pack_gguf_slice_w4a16_g32_asym(
-                gguf,
-                &up_exps,
-                e * moe_inter,
-                moe_inter,
-                moe_inter,
-                None,
-                false,
-            )?;
-            if g_k != hidden || u_k != hidden {
-                return Err(HfError::InvalidShape(format!(
-                    "MoE layer {layer} gate/up cols ({g_k}, {u_k}) != hidden={hidden}"
-                )));
-            }
-            Ok(interleave_w4a16_g32_asym_gate_up(
-                &g_qw, &g_sm, &u_qw, &u_sm, moe_inter, hidden,
-            )?)
-        })?
-    } else if gguf.has_tensor(&gu_exps) {
-        par_collect_experts(num_experts, |e| {
-            let base = e * 2 * moe_inter;
-            let (g_qw, g_sm, g_k) = pack_gguf_slice_w4a16_g32_asym(
-                gguf, &gu_exps, base, moe_inter, moe_inter, None, false,
-            )?;
-            let (u_qw, u_sm, _) = pack_gguf_slice_w4a16_g32_asym(
-                gguf,
-                &gu_exps,
-                base + moe_inter,
-                moe_inter,
-                moe_inter,
-                None,
-                false,
-            )?;
-            if g_k != hidden {
-                return Err(HfError::InvalidShape(format!(
-                    "MoE layer {layer} gate_up cols {g_k} != hidden={hidden}"
-                )));
-            }
-            Ok(interleave_w4a16_g32_asym_gate_up(
-                &g_qw, &g_sm, &u_qw, &u_sm, moe_inter, hidden,
-            )?)
-        })?
-    } else {
-        par_collect_experts(num_experts, |e| {
-            let gk = format!("{pfx}.ffn_gate.{e}.weight");
-            let uk = format!("{pfx}.ffn_up.{e}.weight");
-            let (g_qw, g_sm, g_k) =
-                pack_gguf_slice_w4a16_g32_asym(gguf, &gk, 0, moe_inter, moe_inter, None, false)?;
-            let (u_qw, u_sm, u_k) =
-                pack_gguf_slice_w4a16_g32_asym(gguf, &uk, 0, moe_inter, moe_inter, None, false)?;
-            if g_k != hidden || u_k != hidden {
-                return Err(HfError::InvalidShape(format!(
-                    "MoE layer {layer} expert {e} gate/up cols ({g_k}, {u_k}) != hidden={hidden}"
-                )));
-            }
-            Ok(interleave_w4a16_g32_asym_gate_up(
-                &g_qw, &g_sm, &u_qw, &u_sm, moe_inter, hidden,
-            )?)
-        })?
-    };
-
-    let dn_parts = if gguf.has_tensor(&dn_exps) {
+    if gguf.has_tensor(&dn_exps) {
         par_collect_experts(num_experts, |e| {
             let (qw, sm, k) = pack_gguf_slice_w4a16_g32_asym(
                 gguf,
@@ -969,7 +942,7 @@ pub fn stream_gguf_moe_experts_w4a16_g32_asym(
                 )));
             }
             Ok((qw, sm))
-        })?
+        })
     } else {
         par_collect_experts(num_experts, |e| {
             let dk = format!("{pfx}.ffn_down.{e}.weight");
@@ -981,9 +954,67 @@ pub fn stream_gguf_moe_experts_w4a16_g32_asym(
                 )));
             }
             Ok((qw, sm))
+        })
+    }
+}
+
+/// Streams and packs all `num_experts` routed MoE experts for layer `layer` into unified
+/// `PackedExpertBank::W4a16G32Asym` `(gate_up_bank, down_bank)` across CPU cores via `rayon`.
+///
+/// Supports stacked 3D `blk.{l}.ffn_{gate,up,down}_exps.weight`, stacked 3D fused-contiguous
+/// `blk.{l}.ffn_gate_up_exps.weight`, and split 2D `blk.{l}.ffn_{gate,up,down}.{e}.weight`.
+pub fn stream_gguf_moe_experts_w4a16_g32_asym(
+    gguf: &GgufLoader,
+    layer: usize,
+    num_experts: usize,
+    moe_inter: usize,
+    hidden: usize,
+) -> Result<(PackedExpertBank, PackedExpertBank), HfError> {
+    let pfx = format!("blk.{layer}");
+    let gate_exps = format!("{pfx}.ffn_gate_exps.weight");
+    let up_exps = format!("{pfx}.ffn_up_exps.weight");
+    let gu_exps = format!("{pfx}.ffn_gate_up_exps.weight");
+
+    let gu_parts = if gguf.has_tensor(&gate_exps) && gguf.has_tensor(&up_exps) {
+        par_collect_experts(num_experts, |e| {
+            pack_gguf_expert_gate_up_pair(
+                gguf,
+                (&gate_exps, e * moe_inter),
+                (&up_exps, e * moe_inter),
+                moe_inter,
+                hidden,
+                &format!("MoE layer {layer}"),
+            )
+        })?
+    } else if gguf.has_tensor(&gu_exps) {
+        par_collect_experts(num_experts, |e| {
+            let base = e * 2 * moe_inter;
+            pack_gguf_expert_gate_up_pair(
+                gguf,
+                (&gu_exps, base),
+                (&gu_exps, base + moe_inter),
+                moe_inter,
+                hidden,
+                &format!("MoE layer {layer}"),
+            )
+        })?
+    } else {
+        par_collect_experts(num_experts, |e| {
+            let gk = format!("{pfx}.ffn_gate.{e}.weight");
+            let uk = format!("{pfx}.ffn_up.{e}.weight");
+            pack_gguf_expert_gate_up_pair(
+                gguf,
+                (&gk, 0),
+                (&uk, 0),
+                moe_inter,
+                hidden,
+                &format!("MoE layer {layer} expert {e}"),
+            )
         })?
     };
 
+    let dn_parts =
+        stream_gguf_moe_down_w4a16_g32_asym(gguf, &pfx, layer, num_experts, moe_inter, hidden)?;
     let (gu_qw, gu_sc) = concat_u32_and(gu_parts);
     let (dn_qw, dn_sc) = concat_u32_and(dn_parts);
     Ok((

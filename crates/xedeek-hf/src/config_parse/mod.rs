@@ -465,6 +465,52 @@ fn probe_dhc_meta(
     }))
 }
 
+type FlashNextDhcTables = (
+    Vec<Option<HfDynamicHcMeta>>,
+    Vec<Option<HfDynamicHcMeta>>,
+    Option<HfDynamicHcMeta>,
+);
+
+fn probe_flash_next_dhc(
+    loader: &SafetensorsLoader,
+    layer_prefix: &str,
+    num_hidden_layers: u32,
+    hc_lowrank: usize,
+) -> Result<FlashNextDhcTables, HfError> {
+    let mut layer_dhc = Vec::with_capacity(num_hidden_layers as usize);
+    let mut layer_mlp_dhc = Vec::with_capacity(num_hidden_layers as usize);
+    for l in 0..num_hidden_layers {
+        let attn_pfx = format!("{layer_prefix}{l}.attn_hyper_connection");
+        let mlp_pfx = format!("{layer_prefix}{l}.mlp_hyper_connection");
+        layer_dhc.push(probe_dhc_meta(loader, &attn_pfx, hc_lowrank, true)?);
+        layer_mlp_dhc.push(probe_dhc_meta(loader, &mlp_pfx, hc_lowrank, true)?);
+    }
+    let final_hc = if layer_prefix.starts_with("model.language_model.") {
+        "model.language_model.hyper_connection_mixer"
+    } else {
+        "model.hyper_connection_mixer"
+    };
+    let final_dhc = probe_dhc_meta(loader, final_hc, hc_lowrank, false)?;
+    Ok((layer_dhc, layer_mlp_dhc, final_dhc))
+}
+
+fn resolve_flash_next_ple_dims(tcfg: &RawHfConfig, hidden_size: u32) -> (u32, u32, u32, u32) {
+    let ple_layer_ids = tcfg.ple_layer_ids.as_deref().unwrap_or(&[2]);
+    let ple_layer = ple_layer_ids.first().map_or(0, |&id| id.saturating_sub(1));
+    let ngram_size = tcfg.ngram_size.unwrap_or(3);
+    let ple_heads = if ple_layer_ids.is_empty() {
+        0
+    } else {
+        ngram_size.saturating_sub(1) * tcfg.heads_per_ngram.unwrap_or(8)
+    };
+    let ple_dim = tcfg
+        .ple_embed_dim
+        .unwrap_or(hidden_size)
+        .checked_div(ple_heads)
+        .unwrap_or(0);
+    (ple_layer, ngram_size, ple_heads, ple_dim)
+}
+
 fn parse_flash_next_manifest(
     raw: &RawHfConfig,
     hf_cfg: &Value,
@@ -487,20 +533,8 @@ fn parse_flash_next_manifest(
         )));
     }
 
-    let ple_layer_ids = tcfg.ple_layer_ids.as_deref().unwrap_or(&[2]);
-    let ple_layer = ple_layer_ids.first().map_or(0, |&id| id.saturating_sub(1));
-    let ngram_size = tcfg.ngram_size.unwrap_or(3);
-    let ple_heads = if ple_layer_ids.is_empty() {
-        0
-    } else {
-        ngram_size.saturating_sub(1) * tcfg.heads_per_ngram.unwrap_or(8)
-    };
-    let ple_dim = tcfg
-        .ple_embed_dim
-        .unwrap_or(cfg.hidden_size)
-        .checked_div(ple_heads)
-        .unwrap_or(0);
-
+    let (ple_layer, ngram_size, ple_heads, ple_dim) =
+        resolve_flash_next_ple_dims(tcfg, cfg.hidden_size);
     let layer_prefix = detect_lang_layer_prefix(
         loader,
         &[
@@ -548,34 +582,14 @@ fn parse_flash_next_manifest(
     cfg.validate()?;
 
     let moe_quant = infer_prequant_moe_mode(hf_cfg).unwrap_or(MoeQuantMode::W4a16G128);
-    let is_autoround = prequant == PreQuantFormat::AutoRound;
     let (gu_dtype, dn_dtype) =
         crate::load::probe_expert_dtypes(loader, &layer_prefix, 0, moe_quant);
-
-    let mut layer_dhc = Vec::with_capacity(cfg.num_hidden_layers as usize);
-    let mut layer_mlp_dhc = Vec::with_capacity(cfg.num_hidden_layers as usize);
-    for l in 0..cfg.num_hidden_layers {
-        let attn_pfx = format!("{layer_prefix}{l}.attn_hyper_connection");
-        let mlp_pfx = format!("{layer_prefix}{l}.mlp_hyper_connection");
-        layer_dhc.push(probe_dhc_meta(
-            loader,
-            &attn_pfx,
-            cfg.hc_lowrank as usize,
-            true,
-        )?);
-        layer_mlp_dhc.push(probe_dhc_meta(
-            loader,
-            &mlp_pfx,
-            cfg.hc_lowrank as usize,
-            true,
-        )?);
-    }
-    let final_hc = if layer_prefix.starts_with("model.language_model.") {
-        "model.language_model.hyper_connection_mixer"
-    } else {
-        "model.hyper_connection_mixer"
-    };
-    let final_dhc = probe_dhc_meta(loader, final_hc, cfg.hc_lowrank as usize, false)?;
+    let (layer_dhc, layer_mlp_dhc, final_dhc) = probe_flash_next_dhc(
+        loader,
+        &layer_prefix,
+        cfg.num_hidden_layers,
+        cfg.hc_lowrank as usize,
+    )?;
 
     let eos_token_id = tcfg
         .eos_token_id
@@ -588,7 +602,7 @@ fn parse_flash_next_manifest(
         &layer_prefix,
         ple_layer,
         ple_dim as usize,
-        is_autoround,
+        prequant == PreQuantFormat::AutoRound,
         eos_token_id,
     )?;
     if ple_meta.is_none() && tcfg.ple_layer_ids.is_none() {
@@ -1090,17 +1104,11 @@ pub fn parse_nemochonk_hybrid_pattern(
     Ok((num_blocks as u32, bytes.len() as u32, blocks))
 }
 
-fn parse_nemochonk_manifest(
-    params: &Value,
-    loader: &SafetensorsLoader,
-) -> Result<ParsedFamily, HfError> {
+fn parse_nemochonk_subconfig(params: &Value, moe: &Value) -> Result<NemoChonkConfig, HfError> {
     let pattern = params
         .get("hybrid_layer_pattern")
         .and_then(Value::as_str)
         .ok_or_else(|| HfError::InvalidInput("params.json missing hybrid_layer_pattern".into()))?;
-    let moe = params
-        .get("moe")
-        .ok_or_else(|| HfError::InvalidInput("params.json missing moe".into()))?;
     let gdp = params
         .get("gdp")
         .ok_or_else(|| HfError::InvalidInput("params.json missing gdp".into()))?;
@@ -1120,14 +1128,6 @@ fn parse_nemochonk_manifest(
         .unwrap_or(true);
     let (num_blocks, num_sublayers, blocks) =
         parse_nemochonk_hybrid_pattern(pattern, shortcut_fused)?;
-
-    let dim = json_u32(params, "dim")?;
-    let vocab_size = json_u32(params, "vocab_size")?;
-    let expert_inter = json_u32(moe, "expert_hidden_dim")?;
-    let n_shared = moe
-        .get("num_shared_experts")
-        .and_then(Value::as_u64)
-        .unwrap_or(1) as u32;
     let router_bias_space = moe
         .get("router_bias_space")
         .and_then(Value::as_str)
@@ -1138,7 +1138,7 @@ fn parse_nemochonk_manifest(
         .and_then(Value::as_u64)
         .unwrap_or(0) as u32;
 
-    let nc = NemoChonkConfig {
+    Ok(NemoChonkConfig {
         num_blocks,
         num_sublayers,
         blocks,
@@ -1159,7 +1159,25 @@ fn parse_nemochonk_manifest(
         relu2_clamp_scale: json_f32(params, "squared_relu_tanh_clamp_scale", 16.0),
         router_bias_on_logits: router_bias_space == "logit",
         mtp_depth,
-    };
+    })
+}
+
+fn parse_nemochonk_manifest(
+    params: &Value,
+    loader: &SafetensorsLoader,
+) -> Result<ParsedFamily, HfError> {
+    let moe = params
+        .get("moe")
+        .ok_or_else(|| HfError::InvalidInput("params.json missing moe".into()))?;
+    let nc = parse_nemochonk_subconfig(params, moe)?;
+    let num_blocks = nc.num_blocks;
+    let dim = json_u32(params, "dim")?;
+    let vocab_size = json_u32(params, "vocab_size")?;
+    let expert_inter = json_u32(moe, "expert_hidden_dim")?;
+    let n_shared = moe
+        .get("num_shared_experts")
+        .and_then(Value::as_u64)
+        .unwrap_or(1) as u32;
 
     let cfg = ModelConfig {
         family: ModelFamily::NemoChonk,

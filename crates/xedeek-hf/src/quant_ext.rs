@@ -971,6 +971,10 @@ pub fn gather_w4a16_rows(
 }
 
 /// Packs Layer-1 PLE hash metadata + 3 `RMSNorm(1+w)` vectors + dilated conv1d weights into [`PleMetaPacked`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public PLE metadata packer signature taking explicit flat weight slices"
+)]
 pub fn pack_real_ple_meta(
     eos_token_id: i64,
     layer_multipliers: &[i64],

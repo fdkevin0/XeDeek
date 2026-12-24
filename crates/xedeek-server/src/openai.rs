@@ -268,6 +268,10 @@ pub struct RequestValidationError {
 /// Validated generation, sampling, streaming, and cache parameters shared by
 /// [`ValidatedChatRequest`] and [`ValidatedCompletionRequest`].
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public OpenAI request parameters mirroring independent JSON boolean options"
+)]
 pub struct ValidatedCommonParams {
     /// Raw JSON body retained for tokenizer normalization and optional session logging.
     pub body: Value,

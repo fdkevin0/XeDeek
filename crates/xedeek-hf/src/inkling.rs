@@ -154,6 +154,112 @@ pub fn load_inkling_linear(
     })
 }
 
+fn load_inkling_nvfp4_experts(
+    loader: &SafetensorsLoader,
+    base: &str,
+    num_experts: usize,
+    moe_inter: usize,
+    hidden: usize,
+) -> Result<(PackedExpertBank, PackedExpertBank), HfError> {
+    let (w13_key, w2_key) = (format!("{base}.w13_weight"), format!("{base}.w2_weight"));
+    let (_, w13_raw) = loader.load_u8(&w13_key)?;
+    let (_, w13_sc) = loader.load_u8(&format!("{base}.w13_weight_scale"))?;
+    let w13_gs = load_inkling_nvfp4_global_scales(loader, &w13_key, num_experts)?;
+    let (_, w2_raw) = loader.load_u8(&w2_key)?;
+    let (_, w2_sc) = loader.load_u8(&format!("{base}.w2_weight_scale"))?;
+    let w2_gs = load_inkling_nvfp4_global_scales(loader, &w2_key, num_experts)?;
+    let (w13_e, s13_e) = (
+        2 * moe_inter * (hidden / 2),
+        2 * moe_inter * (hidden / Nvfp4G16Spec::GROUP_SIZE),
+    );
+    let (w2_e, s2_e) = (
+        hidden * (moe_inter / 2),
+        hidden * (moe_inter / Nvfp4G16Spec::GROUP_SIZE),
+    );
+    let gu_parts = par_collect_experts(num_experts, |e| {
+        let (gw, gs_u8, uw, us_u8) = deinterleave_nvfp4_w13_rows(
+            &w13_raw[e * w13_e..(e + 1) * w13_e],
+            &w13_sc[e * s13_e..(e + 1) * s13_e],
+            moe_inter,
+            hidden,
+        );
+        let (g_qw, g_sc) = repack_row_major_nvfp4_g16(&gw, &gs_u8, moe_inter, hidden)?;
+        let (u_qw, u_sc) = repack_row_major_nvfp4_g16(&uw, &us_u8, moe_inter, hidden)?;
+        let (qw, sc) = interleave_nvfp4_gate_up(&g_qw, &g_sc, &u_qw, &u_sc, moe_inter, hidden)?;
+        let gs = w13_gs.get(e).copied().unwrap_or(w13_gs[0]);
+        Ok((qw, sc, vec![gs, gs]))
+    })?;
+    let dn_parts = par_collect_experts(num_experts, |e| {
+        let (qw, sc) = repack_row_major_nvfp4_g16(
+            &w2_raw[e * w2_e..(e + 1) * w2_e],
+            &w2_sc[e * s2_e..(e + 1) * s2_e],
+            hidden,
+            moe_inter,
+        )?;
+        Ok((qw, sc, vec![w2_gs.get(e).copied().unwrap_or(w2_gs[0])]))
+    })?;
+    Ok((
+        assemble_expert_bank_nvfp4(gu_parts, num_experts, 2 * moe_inter, hidden),
+        assemble_expert_bank_nvfp4(dn_parts, num_experts, hidden, moe_inter),
+    ))
+}
+
+type W4ExpertPair = (Vec<(Vec<u32>, Vec<u16>)>, Vec<(Vec<u32>, Vec<u16>)>);
+
+fn try_load_inkling_mxfp8_experts(
+    loader: &SafetensorsLoader,
+    base: &str,
+    num_experts: usize,
+    moe_inter: usize,
+    hidden: usize,
+) -> Result<Option<W4ExpertPair>, HfError> {
+    let (w13_key, w2_key) = (format!("{base}.w13_weight"), format!("{base}.w2_weight"));
+    let (w13_sc_key, w2_sc_key) = (
+        format!("{base}.w13_weight_scale"),
+        format!("{base}.w2_weight_scale"),
+    );
+    if !loader.has(&w13_sc_key) || !loader.has(&w2_sc_key) {
+        return Ok(None);
+    }
+    let ((_, _, w13_i), (_, _, s13_i), (_, _, w2_i), (_, _, s2_i)) = (
+        loader.tensor_info(&w13_key)?,
+        loader.tensor_info(&w13_sc_key)?,
+        loader.tensor_info(&w2_key)?,
+        loader.tensor_info(&w2_sc_key)?,
+    );
+    if !(w13_i.dtype == "F8_E4M3"
+        && w2_i.dtype == "F8_E4M3"
+        && w13_i.shape.last().copied() == s13_i.shape.last().map(|s| s * 32)
+        && w2_i.shape.last().copied() == s2_i.shape.last().map(|s| s * 32))
+    {
+        return Ok(None);
+    }
+    let (w13_r, s13_r) = rayon::join(|| loader.load_u8(&w13_key), || loader.load_u8(&w13_sc_key));
+    let ((_, w13_raw), (_, s13_raw)) = (w13_r?, s13_r?);
+    let (gu_w, gu_s) = (2 * moe_inter * hidden, 2 * moe_inter * (hidden / 32));
+    let gu_parts = par_collect_experts(num_experts, |e| {
+        quantize_pack_w4a16_g128_mxfp8_w13(
+            &w13_raw[e * gu_w..(e + 1) * gu_w],
+            &s13_raw[e * gu_s..(e + 1) * gu_s],
+            moe_inter,
+            hidden,
+        )
+    })?;
+    drop((w13_raw, s13_raw));
+    let (w2_r, s2_r) = rayon::join(|| loader.load_u8(&w2_key), || loader.load_u8(&w2_sc_key));
+    let ((_, w2_raw), (_, s2_raw)) = (w2_r?, s2_r?);
+    let (dn_w, dn_s) = (hidden * moe_inter, hidden * (moe_inter / 32));
+    let dn_parts = par_collect_experts(num_experts, |e| {
+        quantize_pack_w4a16_g128_mxfp8(
+            &w2_raw[e * dn_w..(e + 1) * dn_w],
+            &s2_raw[e * dn_s..(e + 1) * dn_s],
+            hidden,
+            moe_inter,
+        )
+    })?;
+    Ok(Some((gu_parts, dn_parts)))
+}
+
 /// Loads one Inkling-2-Mini fused MoE expert layer (`w13_weight` + `w2_weight` in NVFP4, MXFP8,
 /// or BF16, or standard per-expert HF layout) into `(gate_up_bank, down_bank)`.
 pub fn load_inkling_experts_layer(
@@ -183,46 +289,7 @@ pub fn load_inkling_experts_layer(
         || (loader.has(&format!("{base}.w13_weight_amax"))
             && loader.has(&format!("{base}.w13_weight_outer_scale_denominator")));
     if has_nvfp4 {
-        let (_, w13_raw) = loader.load_u8(&w13_key)?;
-        let (_, w13_sc) = loader.load_u8(&format!("{base}.w13_weight_scale"))?;
-        let w13_gs = load_inkling_nvfp4_global_scales(loader, &w13_key, num_experts)?;
-        let (_, w2_raw) = loader.load_u8(&w2_key)?;
-        let (_, w2_sc) = loader.load_u8(&format!("{base}.w2_weight_scale"))?;
-        let w2_gs = load_inkling_nvfp4_global_scales(loader, &w2_key, num_experts)?;
-        let (w13_e, s13_e) = (
-            2 * moe_inter * (hidden / 2),
-            2 * moe_inter * (hidden / Nvfp4G16Spec::GROUP_SIZE),
-        );
-        let (w2_e, s2_e) = (
-            hidden * (moe_inter / 2),
-            hidden * (moe_inter / Nvfp4G16Spec::GROUP_SIZE),
-        );
-        let gu_parts = par_collect_experts(num_experts, |e| {
-            let (gw, gs_u8, uw, us_u8) = deinterleave_nvfp4_w13_rows(
-                &w13_raw[e * w13_e..(e + 1) * w13_e],
-                &w13_sc[e * s13_e..(e + 1) * s13_e],
-                moe_inter,
-                hidden,
-            );
-            let (g_qw, g_sc) = repack_row_major_nvfp4_g16(&gw, &gs_u8, moe_inter, hidden)?;
-            let (u_qw, u_sc) = repack_row_major_nvfp4_g16(&uw, &us_u8, moe_inter, hidden)?;
-            let (qw, sc) = interleave_nvfp4_gate_up(&g_qw, &g_sc, &u_qw, &u_sc, moe_inter, hidden)?;
-            let gs = w13_gs.get(e).copied().unwrap_or(w13_gs[0]);
-            Ok((qw, sc, vec![gs, gs]))
-        })?;
-        let dn_parts = par_collect_experts(num_experts, |e| {
-            let (qw, sc) = repack_row_major_nvfp4_g16(
-                &w2_raw[e * w2_e..(e + 1) * w2_e],
-                &w2_sc[e * s2_e..(e + 1) * s2_e],
-                hidden,
-                moe_inter,
-            )?;
-            Ok((qw, sc, vec![w2_gs.get(e).copied().unwrap_or(w2_gs[0])]))
-        })?;
-        return Ok((
-            assemble_expert_bank_nvfp4(gu_parts, num_experts, 2 * moe_inter, hidden),
-            assemble_expert_bank_nvfp4(dn_parts, num_experts, hidden, moe_inter),
-        ));
+        return load_inkling_nvfp4_experts(loader, &base, num_experts, moe_inter, hidden);
     }
 
     let assemble_w4 = |gu, dn| {
@@ -245,49 +312,10 @@ pub fn load_inkling_experts_layer(
     };
 
     // Direct zero-Vec<f32> MXFP8 fused w13 / w2 -> W4A16_G128 fast path.
-    let (w13_sc_key, w2_sc_key) = (
-        format!("{base}.w13_weight_scale"),
-        format!("{base}.w2_weight_scale"),
-    );
-    if loader.has(&w13_sc_key) && loader.has(&w2_sc_key) {
-        let ((_, _, w13_i), (_, _, s13_i), (_, _, w2_i), (_, _, s2_i)) = (
-            loader.tensor_info(&w13_key)?,
-            loader.tensor_info(&w13_sc_key)?,
-            loader.tensor_info(&w2_key)?,
-            loader.tensor_info(&w2_sc_key)?,
-        );
-        if w13_i.dtype == "F8_E4M3"
-            && w2_i.dtype == "F8_E4M3"
-            && w13_i.shape.last().copied() == s13_i.shape.last().map(|s| s * 32)
-            && w2_i.shape.last().copied() == s2_i.shape.last().map(|s| s * 32)
-        {
-            let (w13_r, s13_r) =
-                rayon::join(|| loader.load_u8(&w13_key), || loader.load_u8(&w13_sc_key));
-            let ((_, w13_raw), (_, s13_raw)) = (w13_r?, s13_r?);
-            let (gu_w, gu_s) = (2 * moe_inter * hidden, 2 * moe_inter * (hidden / 32));
-            let gu_parts = par_collect_experts(num_experts, |e| {
-                quantize_pack_w4a16_g128_mxfp8_w13(
-                    &w13_raw[e * gu_w..(e + 1) * gu_w],
-                    &s13_raw[e * gu_s..(e + 1) * gu_s],
-                    moe_inter,
-                    hidden,
-                )
-            })?;
-            drop((w13_raw, s13_raw));
-            let (w2_r, s2_r) =
-                rayon::join(|| loader.load_u8(&w2_key), || loader.load_u8(&w2_sc_key));
-            let ((_, w2_raw), (_, s2_raw)) = (w2_r?, s2_r?);
-            let (dn_w, dn_s) = (hidden * moe_inter, hidden * (moe_inter / 32));
-            let dn_parts = par_collect_experts(num_experts, |e| {
-                quantize_pack_w4a16_g128_mxfp8(
-                    &w2_raw[e * dn_w..(e + 1) * dn_w],
-                    &s2_raw[e * dn_s..(e + 1) * dn_s],
-                    hidden,
-                    moe_inter,
-                )
-            })?;
-            return Ok(assemble_w4(gu_parts, dn_parts));
-        }
+    if let Some((gu_parts, dn_parts)) =
+        try_load_inkling_mxfp8_experts(loader, &base, num_experts, moe_inter, hidden)?
+    {
+        return Ok(assemble_w4(gu_parts, dn_parts));
     }
 
     let ((_, w13_f32), (_, w2_f32)) = (
@@ -371,20 +399,7 @@ fn deinterleave_nvfp4_w13_rows(
     (gw, gs, uw, us)
 }
 
-/// Loads Inkling-2-Mini's built-in 3-layer DSpark MTP drafter directly from `mtp.safetensors`.
-pub fn load_dspark_mtp_weights(
-    path: impl AsRef<Path>,
-    target_cfg: &ModelConfig,
-) -> Result<DsparkMtpPacked, HfError> {
-    let path = path.as_ref();
-    let st_path = if path.is_dir() {
-        path.join(MTP_TENSORS_FILENAME)
-    } else {
-        path.to_path_buf()
-    };
-    let loader = SafetensorsLoader::open_single_file(&st_path)?;
-    let hidden = target_cfg.hidden_size as usize;
-
+fn load_dspark_fuse_alpha(loader: &SafetensorsLoader) -> Result<Vec<f32>, HfError> {
     let (fw_sh, fw_raw) = loader.load_f32("fuse_weight")?;
     if fw_sh != [4, 4] {
         return Err(HfError::InvalidShape(format!(
@@ -408,7 +423,63 @@ pub fn load_dspark_mtp_weights(
             *v /= sum;
         }
     }
+    Ok(fuse_alpha)
+}
 
+fn load_dspark_layer(
+    loader: &SafetensorsLoader,
+    layer_idx: usize,
+) -> Result<(DsparkLayerPacked, u32), HfError> {
+    let load_w4 = |pfx: String| load_linear(loader, &pfx, TensorDType::W4A16G128, (128, 128));
+    let lp = format!("layers.{layer_idx}");
+    let gate = load_w4(format!("{lp}.mlp.gate_proj"))?;
+    let inter_size = gate.rows() as u32;
+    let up = load_w4(format!("{lp}.mlp.up_proj"))?;
+    let k_ctx = load_w4(format!("{lp}.self_attn.k_proj_ctx"))?;
+    let v_ctx = load_w4(format!("{lp}.self_attn.v_proj_ctx"))?;
+    let packed = DsparkLayerPacked {
+        attn_norm: loader.load_f32(&format!("{lp}.input_layernorm.weight"))?.1,
+        dflare_norm: loader.load_f32(&format!("{lp}.dflare_norm.weight"))?.1,
+        q_norm: loader.load_f32(&format!("{lp}.self_attn.q_norm.weight"))?.1,
+        k_norm: loader.load_f32(&format!("{lp}.self_attn.k_norm.weight"))?.1,
+        k_norm_ctx: loader
+            .load_f32(&format!("{lp}.self_attn.k_norm_ctx.weight"))?
+            .1,
+        mlp_norm: loader
+            .load_f32(&format!("{lp}.post_attention_layernorm.weight"))?
+            .1,
+        qkv: load_fused_qkv(
+            loader,
+            &format!("{lp}.self_attn.q_proj"),
+            &format!("{lp}.self_attn.k_proj"),
+            &format!("{lp}.self_attn.v_proj"),
+            TensorDType::W4A16G128,
+            (128, 128),
+        )?,
+        kv_ctx: concat_packed_linears(&[k_ctx, v_ctx])?,
+        o_proj: load_w4(format!("{lp}.self_attn.o_proj"))?,
+        // `launch_inkling_dspark_swiglu` expects contiguous `[gate; up]` rows, not TILE_N=16 interleaved.
+        gate_up: concat_packed_linears(&[gate, up])?,
+        down: load_w4(format!("{lp}.mlp.down_proj"))?,
+    };
+    Ok((packed, inter_size))
+}
+
+/// Loads Inkling-2-Mini's built-in 3-layer DSpark MTP drafter directly from `mtp.safetensors`.
+pub fn load_dspark_mtp_weights(
+    path: impl AsRef<Path>,
+    target_cfg: &ModelConfig,
+) -> Result<DsparkMtpPacked, HfError> {
+    let path = path.as_ref();
+    let st_path = if path.is_dir() {
+        path.join(MTP_TENSORS_FILENAME)
+    } else {
+        path.to_path_buf()
+    };
+    let loader = SafetensorsLoader::open_single_file(&st_path)?;
+    let hidden = target_cfg.hidden_size as usize;
+
+    let fuse_alpha = load_dspark_fuse_alpha(&loader)?;
     let (_, mask_embed_f16) = load_tensor_f16_bytes(&loader, "mask_embed")?;
     let (_, final_norm) = loader.load_f32("norm.weight")?;
     let (_, markov_dflare_norm) = loader.load_f32("markov_head.dflare_norm.weight")?;
@@ -443,41 +514,12 @@ pub fn load_dspark_mtp_weights(
     let (_, hidden_out_w_f16) = load_tensor_f16_bytes(&loader, "markov_head.hidden_out.weight")?;
     let (_, hidden_out_b) = loader.load_f32("markov_head.hidden_out.bias")?;
 
-    let load_w4 = |pfx: String| load_linear(&loader, &pfx, TensorDType::W4A16G128, (128, 128));
     let mut layers = Vec::with_capacity(3);
     let mut inter_size = 0u32;
     for l in 0..3 {
-        let lp = format!("layers.{l}");
-        let gate = load_w4(format!("{lp}.mlp.gate_proj"))?;
-        inter_size = gate.rows() as u32;
-        let up = load_w4(format!("{lp}.mlp.up_proj"))?;
-        let k_ctx = load_w4(format!("{lp}.self_attn.k_proj_ctx"))?;
-        let v_ctx = load_w4(format!("{lp}.self_attn.v_proj_ctx"))?;
-        layers.push(DsparkLayerPacked {
-            attn_norm: loader.load_f32(&format!("{lp}.input_layernorm.weight"))?.1,
-            dflare_norm: loader.load_f32(&format!("{lp}.dflare_norm.weight"))?.1,
-            q_norm: loader.load_f32(&format!("{lp}.self_attn.q_norm.weight"))?.1,
-            k_norm: loader.load_f32(&format!("{lp}.self_attn.k_norm.weight"))?.1,
-            k_norm_ctx: loader
-                .load_f32(&format!("{lp}.self_attn.k_norm_ctx.weight"))?
-                .1,
-            mlp_norm: loader
-                .load_f32(&format!("{lp}.post_attention_layernorm.weight"))?
-                .1,
-            qkv: load_fused_qkv(
-                &loader,
-                &format!("{lp}.self_attn.q_proj"),
-                &format!("{lp}.self_attn.k_proj"),
-                &format!("{lp}.self_attn.v_proj"),
-                TensorDType::W4A16G128,
-                (128, 128),
-            )?,
-            kv_ctx: concat_packed_linears(&[k_ctx, v_ctx])?,
-            o_proj: load_w4(format!("{lp}.self_attn.o_proj"))?,
-            // `launch_inkling_dspark_swiglu` expects contiguous `[gate; up]` rows, not TILE_N=16 interleaved.
-            gate_up: concat_packed_linears(&[gate, up])?,
-            down: load_w4(format!("{lp}.mlp.down_proj"))?,
-        });
+        let (layer, inter) = load_dspark_layer(&loader, l)?;
+        inter_size = inter;
+        layers.push(layer);
     }
 
     let mut config = *target_cfg;

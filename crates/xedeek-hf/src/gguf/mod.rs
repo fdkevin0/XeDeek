@@ -668,6 +668,20 @@ impl<R: Read> CountingReader<R> {
             .map_err(|_| HfError::InvalidInput("GGUF array length exceeds usize".into()))
     }
 
+    fn read_typed_array<T>(
+        &mut self,
+        count: u64,
+        elem_bytes: u64,
+        mut read_one: impl FnMut(&mut Self) -> Result<T, HfError>,
+    ) -> Result<Vec<T>, HfError> {
+        let n = self.ensure_array_budget(count, elem_bytes)?;
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            v.push(read_one(self)?);
+        }
+        Ok(v)
+    }
+
     fn read_array(&mut self) -> Result<GgufArray, HfError> {
         let elem_type = self.read_u32()?;
         let count = self.read_u64()?;
@@ -684,89 +698,55 @@ impl<R: Read> CountingReader<R> {
                 self.read_exact(&mut raw)?;
                 Ok(GgufArray::I8(raw.into_iter().map(|b| b as i8).collect()))
             }
-            2 => {
-                let n = self.ensure_array_budget(count, 2)?;
-                let mut v = Vec::with_capacity(n);
-                for _ in 0..n {
-                    v.push(self.read_u16()?);
-                }
-                Ok(GgufArray::U16(v))
-            }
+            2 => Ok(GgufArray::U16(self.read_typed_array(
+                count,
+                2,
+                Self::read_u16,
+            )?)),
             3 => {
-                let n = self.ensure_array_budget(count, 2)?;
-                let mut v = Vec::with_capacity(n);
-                for _ in 0..n {
-                    v.push(self.read_u16()? as i16);
-                }
-                Ok(GgufArray::I16(v))
+                Ok(GgufArray::I16(self.read_typed_array(count, 2, |r| {
+                    Ok(r.read_u16()? as i16)
+                })?))
             }
-            4 => {
-                let n = self.ensure_array_budget(count, 4)?;
-                let mut v = Vec::with_capacity(n);
-                for _ in 0..n {
-                    v.push(self.read_u32()?);
-                }
-                Ok(GgufArray::U32(v))
-            }
+            4 => Ok(GgufArray::U32(self.read_typed_array(
+                count,
+                4,
+                Self::read_u32,
+            )?)),
             5 => {
-                let n = self.ensure_array_budget(count, 4)?;
-                let mut v = Vec::with_capacity(n);
-                for _ in 0..n {
-                    v.push(self.read_u32()? as i32);
-                }
-                Ok(GgufArray::I32(v))
+                Ok(GgufArray::I32(self.read_typed_array(count, 4, |r| {
+                    Ok(r.read_u32()? as i32)
+                })?))
             }
-            6 => {
-                let n = self.ensure_array_budget(count, 4)?;
-                let mut v = Vec::with_capacity(n);
-                for _ in 0..n {
-                    v.push(f32::from_bits(self.read_u32()?));
-                }
-                Ok(GgufArray::F32(v))
-            }
-            7 => {
-                let n = self.ensure_array_budget(count, 1)?;
-                let mut v = Vec::with_capacity(n);
-                for _ in 0..n {
-                    v.push(self.read_bool()?);
-                }
-                Ok(GgufArray::Bool(v))
-            }
-            8 => {
-                let n = self.ensure_array_budget(count, 8)?;
-                let mut v = Vec::with_capacity(n);
-                for _ in 0..n {
-                    v.push(self.read_string()?);
-                }
-                Ok(GgufArray::String(v))
-            }
+            6 => Ok(GgufArray::F32(self.read_typed_array(count, 4, |r| {
+                Ok(f32::from_bits(r.read_u32()?))
+            })?)),
+            7 => Ok(GgufArray::Bool(self.read_typed_array(
+                count,
+                1,
+                Self::read_bool,
+            )?)),
+            8 => Ok(GgufArray::String(self.read_typed_array(
+                count,
+                8,
+                Self::read_string,
+            )?)),
             9 => Err(HfError::InvalidInput(
                 "nested GGUF_TYPE_ARRAY inside GGUF_TYPE_ARRAY is unsupported".into(),
             )),
-            10 => {
-                let n = self.ensure_array_budget(count, 8)?;
-                let mut v = Vec::with_capacity(n);
-                for _ in 0..n {
-                    v.push(self.read_u64()?);
-                }
-                Ok(GgufArray::U64(v))
-            }
+            10 => Ok(GgufArray::U64(self.read_typed_array(
+                count,
+                8,
+                Self::read_u64,
+            )?)),
             11 => {
-                let n = self.ensure_array_budget(count, 8)?;
-                let mut v = Vec::with_capacity(n);
-                for _ in 0..n {
-                    v.push(self.read_u64()? as i64);
-                }
-                Ok(GgufArray::I64(v))
+                Ok(GgufArray::I64(self.read_typed_array(count, 8, |r| {
+                    Ok(r.read_u64()? as i64)
+                })?))
             }
-            12 => {
-                let n = self.ensure_array_budget(count, 8)?;
-                let mut v = Vec::with_capacity(n);
-                for _ in 0..n {
-                    v.push(f64::from_bits(self.read_u64()?));
-                }
-                Ok(GgufArray::F64(v))
-            }
+            12 => Ok(GgufArray::F64(self.read_typed_array(count, 8, |r| {
+                Ok(f64::from_bits(r.read_u64()?))
+            })?)),
             other => Err(HfError::InvalidInput(format!(
                 "unknown GGUF array element type {other}"
             ))),
@@ -774,11 +754,10 @@ impl<R: Read> CountingReader<R> {
     }
 }
 
-fn open_gguf_shard(path: &Path) -> Result<GgufShard, HfError> {
-    let file = File::open(path)?;
-    let file_len = file.metadata()?.len();
-    let mut rdr = CountingReader::new(BufReader::with_capacity(64 * 1024, &file), file_len);
-
+fn read_gguf_header<R: Read>(
+    rdr: &mut CountingReader<R>,
+    path: &Path,
+) -> Result<(u32, u64, u64), HfError> {
     let mut magic = [0u8; 4];
     rdr.read_exact(&mut magic)?;
     if magic != GGUF_MAGIC {
@@ -821,7 +800,14 @@ fn open_gguf_shard(path: &Path) -> Result<GgufShard, HfError> {
             path.display()
         )));
     }
+    Ok((version, tensor_count, kv_count))
+}
 
+fn read_gguf_metadata_and_alignment<R: Read>(
+    rdr: &mut CountingReader<R>,
+    kv_count: u64,
+    path: &Path,
+) -> Result<(BTreeMap<String, GgufValue>, u64), HfError> {
     let mut metadata = BTreeMap::new();
     for _ in 0..kv_count {
         let key = rdr.read_string()?;
@@ -852,7 +838,16 @@ fn open_gguf_shard(path: &Path) -> Result<GgufShard, HfError> {
         }
         None => DEFAULT_GGUF_ALIGNMENT,
     };
+    Ok((metadata, alignment))
+}
 
+type RawGgufTensorEntry = (String, Vec<u64>, GgmlType, u64);
+
+fn read_gguf_tensor_entries<R: Read>(
+    rdr: &mut CountingReader<R>,
+    tensor_count: u64,
+    path: &Path,
+) -> Result<Vec<RawGgufTensorEntry>, HfError> {
     // Each tensor descriptor requires at least 8 (name len) + 4 (n_dims) + 8 (ne0) + 4 (type) + 8 (off) = 32 B.
     if tensor_count.saturating_mul(32) > rdr.remaining() {
         return Err(HfError::InvalidInput(format!(
@@ -887,16 +882,15 @@ fn open_gguf_shard(path: &Path) -> Result<GgufShard, HfError> {
         let offset = rdr.read_u64()?;
         raw_tensors.push((name, dims, ggml_type, offset));
     }
+    Ok(raw_tensors)
+}
 
-    let header_end = rdr.pos;
-    let data_base = align_up_u64(header_end, alignment);
-    if !raw_tensors.is_empty() && data_base > file_len {
-        return Err(HfError::InvalidInput(format!(
-            "GGUF data_base {data_base} exceeds file length {file_len} in {}",
-            path.display()
-        )));
-    }
-
+fn validate_gguf_tensor_map(
+    raw_tensors: Vec<RawGgufTensorEntry>,
+    data_base: u64,
+    file_len: u64,
+    path: &Path,
+) -> Result<HashMap<String, GgufTensorInfo>, HfError> {
     let mut tensors = HashMap::with_capacity(raw_tensors.len());
     for (name, dims, ggml_type, offset) in raw_tensors {
         let row_b_u64 = ggml_type.row_bytes(dims[0], &name)?;
@@ -943,7 +937,28 @@ fn open_gguf_shard(path: &Path) -> Result<GgufShard, HfError> {
             )));
         }
     }
+    Ok(tensors)
+}
 
+fn open_gguf_shard(path: &Path) -> Result<GgufShard, HfError> {
+    let file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let mut rdr = CountingReader::new(BufReader::with_capacity(64 * 1024, &file), file_len);
+
+    let (version, tensor_count, kv_count) = read_gguf_header(&mut rdr, path)?;
+    let (metadata, alignment) = read_gguf_metadata_and_alignment(&mut rdr, kv_count, path)?;
+    let raw_tensors = read_gguf_tensor_entries(&mut rdr, tensor_count, path)?;
+
+    let header_end = rdr.pos;
+    let data_base = align_up_u64(header_end, alignment);
+    if !raw_tensors.is_empty() && data_base > file_len {
+        return Err(HfError::InvalidInput(format!(
+            "GGUF data_base {data_base} exceeds file length {file_len} in {}",
+            path.display()
+        )));
+    }
+
+    let tensors = validate_gguf_tensor_map(raw_tensors, data_base, file_len, path)?;
     Ok(GgufShard {
         file,
         file_len,

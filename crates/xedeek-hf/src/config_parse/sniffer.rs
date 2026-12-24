@@ -398,6 +398,88 @@ fn sniff_from_catalog(
     })
 }
 
+fn probe_gdn_mixer(
+    catalog: &TensorCatalog,
+    lp: &str,
+    tcfg: &RawHfConfig,
+) -> Option<TokenMixerSpec> {
+    let gdn_qkvz = format!("{lp}linear_attn.in_proj_qkvz");
+    let gdn_conv = format!("{lp}linear_attn.conv1d.weight");
+    let gdn_out = format!("{lp}linear_attn.out_proj");
+    if !(catalog.has_linear(&format!("{lp}linear_attn.in_proj_qkv"))
+        || catalog.has_linear(&gdn_qkvz)
+        || catalog.has_key(&gdn_conv)
+        || catalog.has_linear(&gdn_out))
+    {
+        return None;
+    }
+    let head_dim = tcfg
+        .linear_key_head_dim
+        .or(tcfg.linear_value_head_dim)
+        .unwrap_or(128);
+    let n_v_heads = tcfg.linear_num_value_heads.unwrap_or_else(|| {
+        catalog
+            .linear_dims(&gdn_out)
+            .map_or(32, |(_, in_f)| (in_f / head_dim.max(1)).max(1))
+    });
+    let has_z =
+        catalog.has_linear(&format!("{lp}linear_attn.in_proj_z")) || catalog.has_linear(&gdn_qkvz);
+    Some(TokenMixerSpec::Gdn {
+        n_k_heads: tcfg.linear_num_key_heads.unwrap_or(n_v_heads),
+        n_v_heads,
+        head_dim,
+        conv_k: catalog
+            .get(&gdn_conv)
+            .and_then(|i| i.shape.last().copied())
+            .map(|v| v as u32)
+            .or(tcfg.linear_conv_kernel_dim)
+            .unwrap_or(4),
+        gate_type: if !has_z {
+            AttnGateType::None
+        } else if tcfg.hc_count.is_some() || tcfg.num_experts.unwrap_or(0) > 0 {
+            AttnGateType::Sigmoid
+        } else {
+            AttnGateType::Swish
+        },
+    })
+}
+
+fn probe_mla_mixer(
+    catalog: &TensorCatalog,
+    lp: &str,
+    tcfg: &RawHfConfig,
+) -> Result<Option<TokenMixerSpec>, HfError> {
+    let mla_qa = format!("{lp}self_attn.q_a_proj");
+    if !(catalog.has_linear(&mla_qa)
+        || catalog.has_linear(&format!("{lp}self_attn.kv_a_proj_with_mqa"))
+        || catalog.has_linear(&format!("{lp}self_attn.kv_b_proj")))
+    {
+        return Ok(None);
+    }
+    let n_heads = tcfg.num_attention_heads.ok_or_else(|| {
+        HfError::InvalidInput("MLA layer missing num_attention_heads in config.json".into())
+    })?;
+    let q_lora_rank = catalog
+        .linear_dims(&mla_qa)
+        .map(|(o, _)| o)
+        .or(tcfg.q_lora_rank)
+        .ok_or_else(|| HfError::InvalidInput("MLA layer missing q_lora_rank".into()))?;
+    let kv_lora_rank = catalog
+        .get(&format!("{lp}self_attn.kv_a_layernorm.weight"))
+        .and_then(|i| i.shape.first().copied())
+        .map(|v| v as u32)
+        .or(tcfg.kv_lora_rank)
+        .unwrap_or(512);
+    Ok(Some(TokenMixerSpec::Mla {
+        n_heads,
+        q_lora_rank,
+        kv_lora_rank,
+        qk_nope_head_dim: tcfg.qk_nope_head_dim.unwrap_or(128),
+        qk_rope_head_dim: tcfg.qk_rope_head_dim.unwrap_or(64),
+        v_head_dim: tcfg.v_head_dim.unwrap_or(128),
+    }))
+}
+
 fn probe_token_mixer(
     catalog: &TensorCatalog,
     lp: &str,
@@ -405,72 +487,11 @@ fn probe_token_mixer(
     tcfg: &RawHfConfig,
     hidden_size: u32,
 ) -> Result<TokenMixerSpec, HfError> {
-    let gdn_qkvz = format!("{lp}linear_attn.in_proj_qkvz");
-    let gdn_conv = format!("{lp}linear_attn.conv1d.weight");
-    let gdn_out = format!("{lp}linear_attn.out_proj");
-    if catalog.has_linear(&format!("{lp}linear_attn.in_proj_qkv"))
-        || catalog.has_linear(&gdn_qkvz)
-        || catalog.has_key(&gdn_conv)
-        || catalog.has_linear(&gdn_out)
-    {
-        let head_dim = tcfg
-            .linear_key_head_dim
-            .or(tcfg.linear_value_head_dim)
-            .unwrap_or(128);
-        let n_v_heads = tcfg.linear_num_value_heads.unwrap_or_else(|| {
-            catalog
-                .linear_dims(&gdn_out)
-                .map_or(32, |(_, in_f)| (in_f / head_dim.max(1)).max(1))
-        });
-        let has_z = catalog.has_linear(&format!("{lp}linear_attn.in_proj_z"))
-            || catalog.has_linear(&gdn_qkvz);
-        return Ok(TokenMixerSpec::Gdn {
-            n_k_heads: tcfg.linear_num_key_heads.unwrap_or(n_v_heads),
-            n_v_heads,
-            head_dim,
-            conv_k: catalog
-                .get(&gdn_conv)
-                .and_then(|i| i.shape.last().copied())
-                .map(|v| v as u32)
-                .or(tcfg.linear_conv_kernel_dim)
-                .unwrap_or(4),
-            gate_type: if !has_z {
-                AttnGateType::None
-            } else if tcfg.hc_count.is_some() || tcfg.num_experts.unwrap_or(0) > 0 {
-                AttnGateType::Sigmoid
-            } else {
-                AttnGateType::Swish
-            },
-        });
+    if let Some(gdn) = probe_gdn_mixer(catalog, lp, tcfg) {
+        return Ok(gdn);
     }
-
-    let mla_qa = format!("{lp}self_attn.q_a_proj");
-    if catalog.has_linear(&mla_qa)
-        || catalog.has_linear(&format!("{lp}self_attn.kv_a_proj_with_mqa"))
-        || catalog.has_linear(&format!("{lp}self_attn.kv_b_proj"))
-    {
-        let n_heads = tcfg.num_attention_heads.ok_or_else(|| {
-            HfError::InvalidInput("MLA layer missing num_attention_heads in config.json".into())
-        })?;
-        let q_lora_rank = catalog
-            .linear_dims(&mla_qa)
-            .map(|(o, _)| o)
-            .or(tcfg.q_lora_rank)
-            .ok_or_else(|| HfError::InvalidInput("MLA layer missing q_lora_rank".into()))?;
-        let kv_lora_rank = catalog
-            .get(&format!("{lp}self_attn.kv_a_layernorm.weight"))
-            .and_then(|i| i.shape.first().copied())
-            .map(|v| v as u32)
-            .or(tcfg.kv_lora_rank)
-            .unwrap_or(512);
-        return Ok(TokenMixerSpec::Mla {
-            n_heads,
-            q_lora_rank,
-            kv_lora_rank,
-            qk_nope_head_dim: tcfg.qk_nope_head_dim.unwrap_or(128),
-            qk_rope_head_dim: tcfg.qk_rope_head_dim.unwrap_or(64),
-            v_head_dim: tcfg.v_head_dim.unwrap_or(128),
-        });
+    if let Some(mla) = probe_mla_mixer(catalog, lp, tcfg)? {
+        return Ok(mla);
     }
 
     let (q_base, k_base, o_base) = (

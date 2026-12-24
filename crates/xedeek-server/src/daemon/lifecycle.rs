@@ -778,12 +778,11 @@ impl LifecycleActor {
         Ok(snap)
     }
 
-    async fn handle_load(
-        &mut self,
-        req: LoadRequest,
+    async fn resolve_load_plan(
+        &self,
+        req: &LoadRequest,
         progress_tx: &mpsc::Sender<LifecycleProgressEvent>,
-    ) -> Result<DaemonLifecycleSnapshot, LifecycleError> {
-        // Validate model exists in registry BEFORE disturbing any currently loaded model.
+    ) -> Result<(DaemonConfig, ModelSpec, ModelSpec, bool, usize, usize, u64), LifecycleError> {
         let lookup = {
             let cfg = read_unpoison(&self.shared.daemon_cfg).clone();
             let models_dir = cfg.effective_models_dir(&self.shared.xdg);
@@ -796,7 +795,7 @@ impl LifecycleActor {
             let _ = progress_tx
                 .send(LifecycleProgressEvent::stage(
                     "error",
-                    Some(req.model_id),
+                    Some(req.model_id.clone()),
                     err.to_string(),
                 ))
                 .await;
@@ -806,8 +805,13 @@ impl LifecycleActor {
         resolved_spec.weight_precision = req.weight_precision.or(resolved_spec.weight_precision);
         if let Some(ctx) = req.max_ctx {
             if ctx == 0 {
-                return Self::fail_load(progress_tx, req.model_id, "max_ctx must be >= 1".into())
-                    .await;
+                return Self::fail_load(
+                    progress_tx,
+                    req.model_id.clone(),
+                    "max_ctx must be >= 1".into(),
+                )
+                .await
+                .map(|_| unreachable!());
             }
             resolved_spec.max_ctx = Some(ctx);
         }
@@ -815,10 +819,11 @@ impl LifecycleActor {
             if bs == 0 || bs > 8 {
                 return Self::fail_load(
                     progress_tx,
-                    req.model_id,
+                    req.model_id.clone(),
                     "max_batch_size must be in 1..=8".into(),
                 )
-                .await;
+                .await
+                .map(|_| unreachable!());
             }
             resolved_spec.max_batch_size = Some(bs);
         }
@@ -833,7 +838,9 @@ impl LifecycleActor {
                 "speculative decoding requested for '{}', but no `draft_model` or embedded MTP weights are present",
                 req.model_id
             );
-            return Self::fail_load(progress_tx, req.model_id, reason).await;
+            return Self::fail_load(progress_tx, req.model_id.clone(), reason)
+                .await
+                .map(|_| unreachable!());
         }
 
         resolved_spec.spec_enabled = effective_spec_override;
@@ -845,13 +852,126 @@ impl LifecycleActor {
             .clamp(1, 8);
         let desired_keep_alive = daemon_cfg.effective_keep_alive_secs(req.keep_alive_secs);
 
-        // Canonicalize effective values so explicit defaults match implicit defaults while
-        // any reloaded ModelSpec change triggers reload.
         let mut canonical_spec = resolved_spec.clone();
         canonical_spec.spec_enabled = Some(desired_spec);
         canonical_spec.weight_precision = Some(resolved_spec.weight_precision.unwrap_or_default());
         canonical_spec.max_ctx = Some(desired_ctx);
         canonical_spec.max_batch_size = Some(desired_batch);
+
+        Ok((
+            daemon_cfg,
+            resolved_spec,
+            canonical_spec,
+            desired_spec,
+            desired_ctx,
+            desired_batch,
+            desired_keep_alive,
+        ))
+    }
+
+    async fn install_spawned_runner(
+        &mut self,
+        req: LoadRequest,
+        spawned: SpawnedRunner,
+        canonical_spec: ModelSpec,
+        vision_model_path: Option<std::path::PathBuf>,
+        desired_keep_alive: u64,
+        progress_tx: &mpsc::Sender<LifecycleProgressEvent>,
+    ) -> Result<DaemonLifecycleSnapshot, LifecycleError> {
+        let session = Arc::new(
+            ModelSession::new(
+                self.generation,
+                req.model_id.clone(),
+                spawned.session_cfg,
+                Arc::clone(&spawned.engine),
+                spawned.tokenizer,
+                self.shared.shutdown.child_token(),
+                spawned.runtime_info.clone(),
+            )
+            .with_vision_model_path(vision_model_path),
+        );
+        let prewarm_engine = Arc::clone(&spawned.engine);
+        let prewarm_probe: Arc<dyn Fn() -> bool + Send + Sync> =
+            Arc::new(move || prewarm_engine.is_prewarm_complete());
+
+        let kv_cap_tokens = session.kv_cache_capacity_tokens();
+        *write_unpoison(&self.shared.active_session) = Some(Arc::clone(&session));
+        self.shared.metrics.on_session_started(
+            spawned.runtime_info,
+            spawned.runner_pid,
+            Some(prewarm_probe),
+        );
+        self.shared
+            .metrics
+            .set_kv_cache_capacity_tokens(kv_cap_tokens);
+        self.shared.activity.mark_activity();
+
+        self.runner = RunnerSlot::Live(Box::new(LiveRunner {
+            model_id: req.model_id.clone(),
+            resolved_spec: canonical_spec,
+            runner_pid: spawned.runner_pid,
+            session,
+            control: spawned.control,
+            exit_rx: spawned.exit_rx,
+            idle_entered_at: None,
+            keep_alive_override: req.keep_alive_secs,
+            effective_keep_alive_secs: desired_keep_alive,
+        }));
+
+        let snap = Self::ready_snapshot(req.model_id.clone(), spawned.runner_pid, false, None);
+        self.shared.metrics.set_daemon_lifecycle(snap.clone());
+        let _ = progress_tx
+            .send(LifecycleProgressEvent::ready(
+                req.model_id,
+                spawned.load_ms,
+                spawned.runner_pid,
+            ))
+            .await;
+        Ok(snap)
+    }
+
+    async fn spawn_runner_with_progress(
+        &self,
+        spawn_req: RunnerSpawnRequest,
+        progress_tx: &mpsc::Sender<LifecycleProgressEvent>,
+    ) -> Result<SpawnedRunner, InferenceError> {
+        let (backend_tx, mut backend_rx) = mpsc::channel::<LifecycleProgressEvent>(16);
+        let (fwd_metrics, fwd_model_id, fwd_caller) = (
+            Arc::clone(&self.shared.metrics),
+            spawn_req.model_id.clone(),
+            progress_tx.clone(),
+        );
+        let forwarder = tokio::spawn(async move {
+            while let Some(ev) = backend_rx.recv().await {
+                fwd_metrics.set_daemon_lifecycle(phase_snapshot(
+                    DaemonStateKind::Loading,
+                    None,
+                    Some(fwd_model_id.clone()),
+                    Some(ev.stage.clone()),
+                    ev.runner_pid,
+                ));
+                let _ = fwd_caller.send(ev).await;
+            }
+        });
+        let spawn_res = self.backend.spawn_runner(spawn_req, backend_tx).await;
+        let _ = forwarder.await;
+        spawn_res
+    }
+
+    async fn handle_load(
+        &mut self,
+        req: LoadRequest,
+        progress_tx: &mpsc::Sender<LifecycleProgressEvent>,
+    ) -> Result<DaemonLifecycleSnapshot, LifecycleError> {
+        let (
+            daemon_cfg,
+            resolved_spec,
+            canonical_spec,
+            desired_spec,
+            desired_ctx,
+            desired_batch,
+            desired_keep_alive,
+        ) = self.resolve_load_plan(&req, progress_tx).await?;
 
         if !req.force {
             if let RunnerSlot::Live(ref live) = self.runner {
@@ -910,81 +1030,20 @@ impl LifecycleActor {
             cancel: self.shared.shutdown.child_token(),
         };
 
-        let (backend_tx, mut backend_rx) = mpsc::channel::<LifecycleProgressEvent>(16);
-        let (fwd_metrics, fwd_model_id, fwd_caller) = (
-            Arc::clone(&self.shared.metrics),
-            req.model_id.clone(),
-            progress_tx.clone(),
-        );
-        let forwarder = tokio::spawn(async move {
-            while let Some(ev) = backend_rx.recv().await {
-                fwd_metrics.set_daemon_lifecycle(phase_snapshot(
-                    DaemonStateKind::Loading,
-                    None,
-                    Some(fwd_model_id.clone()),
-                    Some(ev.stage.clone()),
-                    ev.runner_pid,
-                ));
-                let _ = fwd_caller.send(ev).await;
-            }
-        });
-
-        let spawn_res = self.backend.spawn_runner(spawn_req, backend_tx).await;
-        let _ = forwarder.await;
-
-        match spawn_res {
+        match self
+            .spawn_runner_with_progress(spawn_req, progress_tx)
+            .await
+        {
             Ok(spawned) => {
-                let session = Arc::new(
-                    ModelSession::new(
-                        generation,
-                        req.model_id.clone(),
-                        spawned.session_cfg,
-                        Arc::clone(&spawned.engine),
-                        spawned.tokenizer,
-                        self.shared.shutdown.child_token(),
-                        spawned.runtime_info.clone(),
-                    )
-                    .with_vision_model_path(vision_model_path),
-                );
-                let prewarm_engine = Arc::clone(&spawned.engine);
-                let prewarm_probe: Arc<dyn Fn() -> bool + Send + Sync> =
-                    Arc::new(move || prewarm_engine.is_prewarm_complete());
-
-                let kv_cap_tokens = session.kv_cache_capacity_tokens();
-                *write_unpoison(&self.shared.active_session) = Some(Arc::clone(&session));
-                self.shared.metrics.on_session_started(
-                    spawned.runtime_info,
-                    spawned.runner_pid,
-                    Some(prewarm_probe),
-                );
-                self.shared
-                    .metrics
-                    .set_kv_cache_capacity_tokens(kv_cap_tokens);
-                self.shared.activity.mark_activity();
-
-                self.runner = RunnerSlot::Live(Box::new(LiveRunner {
-                    model_id: req.model_id.clone(),
-                    resolved_spec: canonical_spec,
-                    runner_pid: spawned.runner_pid,
-                    session,
-                    control: spawned.control,
-                    exit_rx: spawned.exit_rx,
-                    idle_entered_at: None,
-                    keep_alive_override: req.keep_alive_secs,
-                    effective_keep_alive_secs: desired_keep_alive,
-                }));
-
-                let snap =
-                    Self::ready_snapshot(req.model_id.clone(), spawned.runner_pid, false, None);
-                self.shared.metrics.set_daemon_lifecycle(snap.clone());
-                let _ = progress_tx
-                    .send(LifecycleProgressEvent::ready(
-                        req.model_id,
-                        spawned.load_ms,
-                        spawned.runner_pid,
-                    ))
-                    .await;
-                Ok(snap)
+                self.install_spawned_runner(
+                    req,
+                    spawned,
+                    canonical_spec,
+                    vision_model_path,
+                    desired_keep_alive,
+                    progress_tx,
+                )
+                .await
             }
             Err(err) => {
                 let reason = err.to_string();

@@ -372,6 +372,124 @@ pub fn loader_has_prequant(loader: &SafetensorsLoader, prefix: &str) -> bool {
     loader.has(&format!("{prefix}.qweight")) || loader.has(&format!("{prefix}.weight_packed"))
 }
 
+fn load_autoround_prequant_matrix(
+    loader: &SafetensorsLoader,
+    prefix: &str,
+    qw_name: &str,
+    target_dtype: TensorDType,
+) -> Result<PackedMatrix, HfError> {
+    let (qw_info, qw_in) = loader.load_u32_words(qw_name)?;
+    let (sc_info, sc_in) = load_scales_f16_direct(loader, &format!("{prefix}.scales"))?;
+    let qz_name = format!("{prefix}.qzeros");
+    let qz_in = loader
+        .has(&qz_name)
+        .then(|| loader.load_u32_words(&qz_name).map(|(_, v)| v))
+        .transpose()?;
+    if qw_info.shape.len() != 2 || sc_info.shape.len() != 2 {
+        return Err(HfError::InvalidShape(format!(
+            "pre-quantized {prefix} expects 2D qweight/scales, got {:?}/{:?}",
+            qw_info.shape, sc_info.shape
+        )));
+    }
+    let n = qw_info.shape[1];
+    let (k, qw, sc) = match target_dtype {
+        TensorDType::W4A16G128 => {
+            let k = qw_info.shape[0] * W4A16G128Spec::PACK_PER_U32;
+            let expected_groups = k / W4A16G128Spec::GROUP_SIZE;
+            if sc_info.shape != [expected_groups, n] {
+                return Err(HfError::InvalidShape(format!(
+                    "4-bit {prefix} scales shape {:?} != [{expected_groups}, {n}]",
+                    sc_info.shape
+                )));
+            }
+            let (qw, sc) = repack_autoround_w4a16_g128(&qw_in, &sc_in, qz_in.as_deref(), k, n)?;
+            (k, qw, sc)
+        }
+        TensorDType::W3A16G64 => {
+            if !qw_info.shape[0].is_multiple_of(3) {
+                return Err(HfError::InvalidShape(format!(
+                    "AutoRound 3-bit {prefix} qweight.shape[0] ({}) not divisible by 3",
+                    qw_info.shape[0]
+                )));
+            }
+            let k = (qw_info.shape[0] / 3) * 32;
+            let expected_groups = k / W3A16G64Spec::GROUP_SIZE;
+            if sc_info.shape != [expected_groups, n] {
+                return Err(HfError::InvalidShape(format!(
+                    "3-bit {prefix} scales shape {:?} != [{expected_groups}, {n}]",
+                    sc_info.shape
+                )));
+            }
+            let (qw, sc) = repack_autoround_w3a16_g64(&qw_in, &sc_in, qz_in.as_deref(), k, n)?;
+            (k, qw, sc)
+        }
+        other => {
+            return Err(HfError::UnsupportedDtype(format!(
+                "unsupported pre-quantized repack target dtype {other:?} for {prefix}"
+            )));
+        }
+    };
+    Ok(PackedMatrix {
+        rows: n,
+        cols: k,
+        qw,
+        sc,
+    })
+}
+
+fn load_compressed_tensors_prequant_matrix(
+    loader: &SafetensorsLoader,
+    prefix: &str,
+    wp_name: &str,
+    target_dtype: TensorDType,
+) -> Result<PackedMatrix, HfError> {
+    if target_dtype != TensorDType::W4A16G128 {
+        return Err(HfError::UnsupportedDtype(format!(
+            "compressed-tensors {prefix} only supports W4A16_G128 repack, requested {target_dtype:?}"
+        )));
+    }
+    let wzp_name = format!("{prefix}.weight_zero_point");
+    if loader.has(&wzp_name) {
+        return Err(HfError::InvalidInput(format!(
+            "compressed-tensors {wzp_name} has weight_zero_point; only symmetric=true supported"
+        )));
+    }
+    let (wp_info, wp_in) = loader.load_u32_words(wp_name)?;
+    let (ws_info, ws_in) = load_scales_f16_direct(loader, &format!("{prefix}.weight_scale"))?;
+    if wp_info.shape.len() != 2 || ws_info.shape.len() != 2 {
+        return Err(HfError::InvalidShape(format!(
+            "compressed-tensors {prefix} expects 2D weight_packed/weight_scale"
+        )));
+    }
+    let (n, k) = (
+        wp_info.shape[0],
+        wp_info.shape[1] * W4A16G128Spec::PACK_PER_U32,
+    );
+    let wsh_name = format!("{prefix}.weight_shape");
+    if loader.has(&wsh_name) {
+        let (_, vals) = loader.load_i64(&wsh_name)?;
+        if vals.len() != 2 || vals[0] != n as i64 || vals[1] != k as i64 {
+            return Err(HfError::InvalidShape(format!(
+                "compressed-tensors {prefix} weight_shape {vals:?} != [{n}, {k}]"
+            )));
+        }
+    }
+    if ws_info.shape != [n, k / W4A16G128Spec::GROUP_SIZE] {
+        return Err(HfError::InvalidShape(format!(
+            "compressed-tensors {prefix} weight_scale shape {:?} != [{n}, {}]",
+            ws_info.shape,
+            k / W4A16G128Spec::GROUP_SIZE
+        )));
+    }
+    let (qw, sc) = repack_compressed_tensors_w4a16_g128(&wp_in, &ws_in, n, k)?;
+    Ok(PackedMatrix {
+        rows: n,
+        cols: k,
+        qw,
+        sc,
+    })
+}
+
 /// Loads one pre-quantized linear projection (`qweight` / `weight_packed`) losslessly into
 /// `target_dtype` (`W4A16G128` or `W3A16G64`).
 pub fn load_prequant_matrix(
@@ -381,112 +499,12 @@ pub fn load_prequant_matrix(
 ) -> Result<PackedMatrix, HfError> {
     let qw_name = format!("{prefix}.qweight");
     if loader.has(&qw_name) {
-        let (qw_info, qw_in) = loader.load_u32_words(&qw_name)?;
-        let (sc_info, sc_in) = load_scales_f16_direct(loader, &format!("{prefix}.scales"))?;
-        let qz_name = format!("{prefix}.qzeros");
-        let qz_in = loader
-            .has(&qz_name)
-            .then(|| loader.load_u32_words(&qz_name).map(|(_, v)| v))
-            .transpose()?;
-        if qw_info.shape.len() != 2 || sc_info.shape.len() != 2 {
-            return Err(HfError::InvalidShape(format!(
-                "pre-quantized {prefix} expects 2D qweight/scales, got {:?}/{:?}",
-                qw_info.shape, sc_info.shape
-            )));
-        }
-        let n = qw_info.shape[1];
-        let (k, qw, sc) = match target_dtype {
-            TensorDType::W4A16G128 => {
-                let k = qw_info.shape[0] * W4A16G128Spec::PACK_PER_U32;
-                let expected_groups = k / W4A16G128Spec::GROUP_SIZE;
-                if sc_info.shape != [expected_groups, n] {
-                    return Err(HfError::InvalidShape(format!(
-                        "4-bit {prefix} scales shape {:?} != [{expected_groups}, {n}]",
-                        sc_info.shape
-                    )));
-                }
-                let (qw, sc) = repack_autoround_w4a16_g128(&qw_in, &sc_in, qz_in.as_deref(), k, n)?;
-                (k, qw, sc)
-            }
-            TensorDType::W3A16G64 => {
-                if !qw_info.shape[0].is_multiple_of(3) {
-                    return Err(HfError::InvalidShape(format!(
-                        "AutoRound 3-bit {prefix} qweight.shape[0] ({}) not divisible by 3",
-                        qw_info.shape[0]
-                    )));
-                }
-                let k = (qw_info.shape[0] / 3) * 32;
-                let expected_groups = k / W3A16G64Spec::GROUP_SIZE;
-                if sc_info.shape != [expected_groups, n] {
-                    return Err(HfError::InvalidShape(format!(
-                        "3-bit {prefix} scales shape {:?} != [{expected_groups}, {n}]",
-                        sc_info.shape
-                    )));
-                }
-                let (qw, sc) = repack_autoround_w3a16_g64(&qw_in, &sc_in, qz_in.as_deref(), k, n)?;
-                (k, qw, sc)
-            }
-            other => {
-                return Err(HfError::UnsupportedDtype(format!(
-                    "unsupported pre-quantized repack target dtype {other:?} for {prefix}"
-                )));
-            }
-        };
-        return Ok(PackedMatrix {
-            rows: n,
-            cols: k,
-            qw,
-            sc,
-        });
+        return load_autoround_prequant_matrix(loader, prefix, &qw_name, target_dtype);
     }
 
     let wp_name = format!("{prefix}.weight_packed");
     if loader.has(&wp_name) {
-        if target_dtype != TensorDType::W4A16G128 {
-            return Err(HfError::UnsupportedDtype(format!(
-                "compressed-tensors {prefix} only supports W4A16_G128 repack, requested {target_dtype:?}"
-            )));
-        }
-        let wzp_name = format!("{prefix}.weight_zero_point");
-        if loader.has(&wzp_name) {
-            return Err(HfError::InvalidInput(format!(
-                "compressed-tensors {wzp_name} has weight_zero_point; only symmetric=true supported"
-            )));
-        }
-        let (wp_info, wp_in) = loader.load_u32_words(&wp_name)?;
-        let (ws_info, ws_in) = load_scales_f16_direct(loader, &format!("{prefix}.weight_scale"))?;
-        if wp_info.shape.len() != 2 || ws_info.shape.len() != 2 {
-            return Err(HfError::InvalidShape(format!(
-                "compressed-tensors {prefix} expects 2D weight_packed/weight_scale"
-            )));
-        }
-        let (n, k) = (
-            wp_info.shape[0],
-            wp_info.shape[1] * W4A16G128Spec::PACK_PER_U32,
-        );
-        let wsh_name = format!("{prefix}.weight_shape");
-        if loader.has(&wsh_name) {
-            let (_, vals) = loader.load_i64(&wsh_name)?;
-            if vals.len() != 2 || vals[0] != n as i64 || vals[1] != k as i64 {
-                return Err(HfError::InvalidShape(format!(
-                    "compressed-tensors {prefix} weight_shape {vals:?} != [{n}, {k}]"
-                )));
-            }
-        }
-        if ws_info.shape != [n, k / W4A16G128Spec::GROUP_SIZE] {
-            return Err(HfError::InvalidShape(format!(
-                "compressed-tensors {prefix} weight_scale shape {:?} != [{n}, {}]",
-                ws_info.shape,
-                k / W4A16G128Spec::GROUP_SIZE
-            )));
-        }
-        let (qw, sc) = repack_compressed_tensors_w4a16_g128(&wp_in, &ws_in, n, k)?;
-        return Ok(PackedMatrix {
-            rows: n,
-            cols: k,
-            qw,
-            sc,
-        });
+        return load_compressed_tensors_prequant_matrix(loader, prefix, &wp_name, target_dtype);
     }
 
     Err(HfError::MissingAsset(format!(
@@ -556,38 +574,44 @@ pub fn load_linear_as_w4a16(
 
 type SplitTiled<S> = (Vec<u32>, Vec<S>, Vec<u32>, Vec<S>);
 
-fn deinterleave_tiled_q_gate<S: Copy>(
-    label: &str,
+#[derive(Clone, Copy)]
+struct TiledQGateLayout {
     rows: usize,
-    qw: &[u32],
-    sc: &[S],
     n_heads: usize,
     head_dim: usize,
     tile_n: usize,
     qw_head_block: usize,
     sc_head_block: usize,
+}
+
+fn deinterleave_tiled_q_gate<S: Copy>(
+    label: &str,
+    qw: &[u32],
+    sc: &[S],
+    layout: TiledQGateLayout,
 ) -> Result<SplitTiled<S>, HfError> {
-    let expected_rows = n_heads * 2 * head_dim;
-    if rows != expected_rows || !head_dim.is_multiple_of(tile_n) {
+    let expected_rows = layout.n_heads * 2 * layout.head_dim;
+    if layout.rows != expected_rows || !layout.head_dim.is_multiple_of(layout.tile_n) {
         return Err(HfError::InvalidShape(format!(
-            "{label} invalid dims: rows={rows} expected={expected_rows} head_dim={head_dim}"
+            "{label} invalid dims: rows={} expected={expected_rows} head_dim={}",
+            layout.rows, layout.head_dim
         )));
     }
     let (mut q_qw, mut g_qw) = (
-        Vec::with_capacity(n_heads * qw_head_block),
-        Vec::with_capacity(n_heads * qw_head_block),
+        Vec::with_capacity(layout.n_heads * layout.qw_head_block),
+        Vec::with_capacity(layout.n_heads * layout.qw_head_block),
     );
     let (mut q_sc, mut g_sc) = (
-        Vec::with_capacity(n_heads * sc_head_block),
-        Vec::with_capacity(n_heads * sc_head_block),
+        Vec::with_capacity(layout.n_heads * layout.sc_head_block),
+        Vec::with_capacity(layout.n_heads * layout.sc_head_block),
     );
-    for h in 0..n_heads {
-        let qb = h * 2 * qw_head_block;
-        q_qw.extend_from_slice(&qw[qb..qb + qw_head_block]);
-        g_qw.extend_from_slice(&qw[qb + qw_head_block..qb + 2 * qw_head_block]);
-        let sb = h * 2 * sc_head_block;
-        q_sc.extend_from_slice(&sc[sb..sb + sc_head_block]);
-        g_sc.extend_from_slice(&sc[sb + sc_head_block..sb + 2 * sc_head_block]);
+    for h in 0..layout.n_heads {
+        let qb = h * 2 * layout.qw_head_block;
+        q_qw.extend_from_slice(&qw[qb..qb + layout.qw_head_block]);
+        g_qw.extend_from_slice(&qw[qb + layout.qw_head_block..qb + 2 * layout.qw_head_block]);
+        let sb = h * 2 * layout.sc_head_block;
+        q_sc.extend_from_slice(&sc[sb..sb + layout.sc_head_block]);
+        g_sc.extend_from_slice(&sc[sb + layout.sc_head_block..sb + 2 * layout.sc_head_block]);
     }
     Ok((q_qw, q_sc, g_qw, g_sc))
 }
@@ -601,14 +625,16 @@ pub fn deinterleave_w4a16_q_gate(
 ) -> Result<(PackedMatrix, PackedMatrix), HfError> {
     let (q_qw, q_sc, g_qw, g_sc) = deinterleave_tiled_q_gate(
         "deinterleave_w4a16_q_gate",
-        packed.rows,
         &packed.qw,
         &packed.sc,
-        n_heads,
-        head_dim,
-        W4A16G128Spec::TILE_N,
-        W4A16G128Spec::qweight_u32_count(head_dim, packed.cols),
-        W4A16G128Spec::scale_f16_count(head_dim, packed.cols),
+        TiledQGateLayout {
+            rows: packed.rows,
+            n_heads,
+            head_dim,
+            tile_n: W4A16G128Spec::TILE_N,
+            qw_head_block: W4A16G128Spec::qweight_u32_count(head_dim, packed.cols),
+            sc_head_block: W4A16G128Spec::scale_f16_count(head_dim, packed.cols),
+        },
     )?;
     let q_rows = n_heads * head_dim;
     Ok((
@@ -697,14 +723,16 @@ pub fn deinterleave_nvfp4_q_gate(
 ) -> Result<(PackedNvfp4Matrix, PackedNvfp4Matrix), HfError> {
     let (q_qw, q_sc, g_qw, g_sc) = deinterleave_tiled_q_gate(
         "deinterleave_nvfp4_q_gate",
-        packed.rows,
         &packed.qw,
         &packed.sc,
-        n_heads,
-        head_dim,
-        Nvfp4G16Spec::TILE_N,
-        Nvfp4G16Spec::qweight_u32_count(head_dim, packed.cols),
-        Nvfp4G16Spec::scale_u8_count(head_dim, packed.cols),
+        TiledQGateLayout {
+            rows: packed.rows,
+            n_heads,
+            head_dim,
+            tile_n: Nvfp4G16Spec::TILE_N,
+            qw_head_block: Nvfp4G16Spec::qweight_u32_count(head_dim, packed.cols),
+            sc_head_block: Nvfp4G16Spec::scale_u8_count(head_dim, packed.cols),
+        },
     )?;
     let q_rows = n_heads * head_dim;
     Ok((

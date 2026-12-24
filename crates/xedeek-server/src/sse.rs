@@ -13,7 +13,7 @@ use axum::Json;
 use futures_core::Stream;
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use xedeek_hf::tokenizer::{trim_ws, ChatStreamOutput, ChatStreamParser};
 
 struct EventStream {
@@ -44,7 +44,9 @@ use crate::openai::{
     format_chat_logprob_entries, format_text_logprobs, make_sse_chunk, openai_error_response,
     tool_calls_to_json, unix_epoch_sec, SseChunkBody,
 };
-use crate::session::{await_engine_task, DaemonServices, EngineTaskHandle, ModelSession};
+use crate::session::{
+    await_engine_task, ActiveRequestGuard, DaemonServices, EngineTaskHandle, ModelSession,
+};
 use crate::timings::{
     compute_finish_reason_with_stops, compute_tpot_ms, compute_ttft_ms, filter_non_eos_logprobs,
     make_timings_json, make_usage_json,
@@ -533,6 +535,79 @@ async fn drain_token_stream(
     }
 }
 
+fn finalize_sse_ok_stream(
+    session: &ModelSession,
+    req: &PreparedRequest,
+    drain: &DrainOutcome,
+    final_metrics: &GenMetrics,
+    timings_ms: (f64, f64),
+    emitter: &mut SseEmitter,
+    sse_tx: SseQueue,
+) -> (&'static str, f64) {
+    let (queue_wait_ms, ttft_ms) = timings_ms;
+    let hit_stop = drain.end == DrainEnd::MatchedStop;
+    if session.is_cancelled() {
+        sse_tx.finish_error(
+            "Server shutting down or model unloading",
+            "server_error",
+            Some("server_shutting_down"),
+        );
+        return ("shutdown", 0.0);
+    }
+    if drain.end == DrainEnd::Closed || (final_metrics.cancelled && !hit_stop) {
+        return ("disconnect", 0.0);
+    }
+    let mut events = Vec::new();
+    if !hit_stop {
+        emitter.emit_batch(&drain.tail, &[], |_| String::new(), &mut events);
+    }
+    emitter.flush_and_finish(|id| session.decode_token(id), &mut events);
+    if !hit_stop {
+        if let Some((cached_content, cached_reasoning)) = emitter.cached_chat_texts() {
+            session.cache_assistant_turn(
+                req.prev_turn_fnv1a,
+                cached_content,
+                cached_reasoning,
+                &final_metrics.generated,
+                req.effective_eos_id,
+                &req.effective_stop_token_ids,
+            );
+        }
+    }
+    let t_end = Instant::now();
+    let wall_s = t_end.saturating_duration_since(req.t_arrival).as_secs_f64();
+    let effective_decode_ms = if final_metrics.decode_ms > 0.0 {
+        final_metrics.decode_ms
+    } else {
+        drain.t_first.map_or(0.0, |tf| {
+            t_end.saturating_duration_since(tf).as_secs_f64() * 1000.0
+        })
+    };
+    let tpot_ms = compute_tpot_ms(final_metrics.generated.len(), effective_decode_ms);
+    let finish_reason = if emitter.emitted_tool_calls() {
+        "tool_calls"
+    } else if hit_stop {
+        "stop"
+    } else {
+        compute_finish_reason_with_stops(
+            &final_metrics.generated,
+            req.effective_eos_id,
+            &req.effective_stop_token_ids,
+        )
+    };
+    let usage = req.include_usage.then(|| {
+        make_usage_json(
+            req.prompt_len,
+            final_metrics.generated.len(),
+            final_metrics.cached_tokens,
+        )
+    });
+    let timings = make_timings_json(wall_s, queue_wait_ms, ttft_ms, tpot_ms, final_metrics);
+    emitter.push_final_chunks(finish_reason, usage, timings, &mut events);
+    sse_tx.finish(events);
+    (finish_reason, effective_decode_ms)
+}
+
 pub(crate) fn spawn_sse_response(
     services: DaemonServices,
     session: Arc<ModelSession>,
@@ -561,88 +636,30 @@ pub(crate) fn spawn_sse_response(
 
         let (queue_wait_ms, gen_res, mut active_guard) =
             await_engine_task(engine_task, req.t_enqueue).await;
-        let (mut finish_reason, mut final_metrics, mut effective_decode_ms) =
-            ("error", GenMetrics::default(), 0.0);
         let ttft_ms = gen_res.as_ref().map_or(0.0, |m| {
             compute_ttft_ms(req.t_arrival, drain.t_first, queue_wait_ms, m.prefill_ms)
         });
 
-        let hit_stop = drain.end == DrainEnd::MatchedStop;
-        match (drain.end, gen_res) {
+        let (finish_reason, final_metrics, mut effective_decode_ms) = match (drain.end, gen_res) {
             (DrainEnd::Overflow, Ok(m)) => {
-                final_metrics = m;
                 sse_tx.finish_error(
                     "Client did not consume the event stream fast enough",
                     "server_error",
                     Some("stream_capacity_exceeded"),
                 );
+                ("error", m, 0.0)
             }
             (_, Ok(m)) => {
-                final_metrics = m;
-                if session.is_cancelled() {
-                    finish_reason = "shutdown";
-                    sse_tx.finish_error(
-                        "Server shutting down or model unloading",
-                        "server_error",
-                        Some("server_shutting_down"),
-                    );
-                } else if drain.end == DrainEnd::Closed || (final_metrics.cancelled && !hit_stop) {
-                    finish_reason = "disconnect";
-                } else {
-                    let mut events = Vec::new();
-                    if !hit_stop {
-                        emitter.emit_batch(&drain.tail, &[], |_| String::new(), &mut events);
-                    }
-                    emitter.flush_and_finish(|id| session.decode_token(id), &mut events);
-                    if !hit_stop {
-                        if let Some((cached_content, cached_reasoning)) =
-                            emitter.cached_chat_texts()
-                        {
-                            session.cache_assistant_turn(
-                                req.prev_turn_fnv1a,
-                                cached_content,
-                                cached_reasoning,
-                                &final_metrics.generated,
-                                req.effective_eos_id,
-                                &req.effective_stop_token_ids,
-                            );
-                        }
-                    }
-
-                    let t_end = Instant::now();
-                    let wall_s = t_end.saturating_duration_since(req.t_arrival).as_secs_f64();
-                    effective_decode_ms = if final_metrics.decode_ms > 0.0 {
-                        final_metrics.decode_ms
-                    } else {
-                        drain.t_first.map_or(0.0, |tf| {
-                            t_end.saturating_duration_since(tf).as_secs_f64() * 1000.0
-                        })
-                    };
-                    let tpot_ms =
-                        compute_tpot_ms(final_metrics.generated.len(), effective_decode_ms);
-                    finish_reason = if emitter.emitted_tool_calls() {
-                        "tool_calls"
-                    } else if hit_stop {
-                        "stop"
-                    } else {
-                        compute_finish_reason_with_stops(
-                            &final_metrics.generated,
-                            req.effective_eos_id,
-                            &req.effective_stop_token_ids,
-                        )
-                    };
-                    let usage = req.include_usage.then(|| {
-                        make_usage_json(
-                            req.prompt_len,
-                            final_metrics.generated.len(),
-                            final_metrics.cached_tokens,
-                        )
-                    });
-                    let timings =
-                        make_timings_json(wall_s, queue_wait_ms, ttft_ms, tpot_ms, &final_metrics);
-                    emitter.push_final_chunks(finish_reason, usage, timings, &mut events);
-                    sse_tx.finish(events);
-                }
+                let (reason, dec_ms) = finalize_sse_ok_stream(
+                    &session,
+                    &req,
+                    &drain,
+                    &m,
+                    (queue_wait_ms, ttft_ms),
+                    &mut emitter,
+                    sse_tx,
+                );
+                (reason, m, dec_ms)
             }
             (_, Err(err)) => {
                 let (err_msg, err_type) = match &err {
@@ -653,8 +670,9 @@ pub(crate) fn spawn_sse_response(
                     }
                 };
                 sse_tx.finish_error(err_msg, err_type, None);
+                ("error", GenMetrics::default(), 0.0)
             }
-        }
+        };
 
         let wall_s = req.t_arrival.elapsed().as_secs_f64();
         if effective_decode_ms <= 0.0 {
@@ -689,6 +707,240 @@ pub(crate) fn spawn_sse_response(
         .into_response()
 }
 
+struct NonStreamingChoice {
+    object: &'static str,
+    choice: Value,
+    finish_reason: &'static str,
+    logged_content: String,
+    logged_reasoning: String,
+    logged_tc: Value,
+}
+
+fn decode_non_streaming_text(
+    session: &ModelSession,
+    req: &PreparedRequest,
+    generated: &[i32],
+    logprobs: &mut Vec<TokenLogprob>,
+) -> (Option<ChatStreamParser>, String, bool) {
+    let mut parser = match req.format {
+        ResponseFormat::Chat(style) => Some(ChatStreamParser::new(
+            style,
+            req.initially_in_think,
+            req.has_tools,
+        )),
+        ResponseFormat::TextCompletion => None,
+    };
+    let mut raw_content = if let Some(parser) = &mut parser {
+        let mut decoder = session.new_detokenizer(true);
+        let mut text = parser.decode(&mut decoder, generated).unwrap_or_default();
+        text.push_str(&decoder.flush().unwrap_or_default());
+        text
+    } else {
+        session.decode_tokens(generated, false)
+    };
+    let mut truncated_by_stop = false;
+    if let Some(pos) = (!req.stop_sequences.is_empty())
+        .then(|| find_earliest_stop(&raw_content, &req.stop_sequences))
+        .flatten()
+    {
+        raw_content.truncate(pos);
+        truncated_by_stop = true;
+    }
+    if req.logprobs_enabled && truncated_by_stop {
+        let mut kept_bytes = 0usize;
+        let keep_n = logprobs
+            .iter()
+            .take_while(|lp| {
+                kept_bytes += session.decode_token(lp.token_id).len();
+                kept_bytes <= raw_content.len()
+            })
+            .count();
+        logprobs.truncate(keep_n);
+    }
+    (parser, raw_content, truncated_by_stop)
+}
+
+fn build_non_streaming_choice(
+    session: &ModelSession,
+    req: &PreparedRequest,
+    parser: Option<ChatStreamParser>,
+    raw_content: String,
+    logprobs: &[TokenLogprob],
+    generated: &[i32],
+    finish: (bool, &'static str),
+) -> NonStreamingChoice {
+    let (cache_assistant, base_finish) = finish;
+    match req.format {
+        ResponseFormat::Chat(_) => {
+            let mut parser = parser.expect("chat decoder created for chat response");
+            let (a, b) = (parser.push(&raw_content), parser.flush());
+            let reasoning = format!("{}{}", a.reasoning, b.reasoning);
+            let raw_cached = format!("{}{}", a.raw_content, b.raw_content);
+            let mut content = format!("{}{}", a.content, b.content);
+            let mut tool_calls = a.tool_calls;
+            tool_calls.extend(b.tool_calls);
+            if !tool_calls.is_empty() {
+                content = trim_ws(&content).to_string();
+            }
+            if cache_assistant {
+                session.cache_assistant_turn(
+                    req.prev_turn_fnv1a,
+                    &raw_cached,
+                    &reasoning,
+                    generated,
+                    req.effective_eos_id,
+                    &req.effective_stop_token_ids,
+                );
+            }
+            let finish_reason = if tool_calls.is_empty() {
+                base_finish
+            } else {
+                "tool_calls"
+            };
+            let mut msg_obj = Map::from_iter([("role".into(), json!("assistant"))]);
+            if !reasoning.is_empty() {
+                msg_obj.insert("reasoning_content".into(), json!(reasoning));
+            }
+            let logged_tc = if tool_calls.is_empty() {
+                msg_obj.insert("content".into(), json!(content));
+                json!([])
+            } else {
+                let tc_arr = tool_calls_to_json(&tool_calls);
+                msg_obj.insert(
+                    "content".into(),
+                    if content.is_empty() {
+                        Value::Null
+                    } else {
+                        json!(content)
+                    },
+                );
+                msg_obj.insert("tool_calls".into(), tc_arr.clone());
+                tc_arr
+            };
+            let lp_val = if req.logprobs_enabled {
+                json!({"content": format_chat_logprob_entries(logprobs, |id| session.decode_token(id))})
+            } else {
+                Value::Null
+            };
+            let choice = json!({
+                "index": 0, "message": Value::Object(msg_obj),
+                "logprobs": lp_val, "finish_reason": finish_reason,
+            });
+            NonStreamingChoice {
+                object: "chat.completion",
+                choice,
+                finish_reason,
+                logged_content: content,
+                logged_reasoning: reasoning,
+                logged_tc,
+            }
+        }
+        ResponseFormat::TextCompletion => {
+            let lp_val = if req.logprobs_enabled {
+                let mut offset = 0usize;
+                format_text_logprobs(logprobs, &mut offset, |id| session.decode_token(id))
+            } else {
+                Value::Null
+            };
+            let choice = json!({
+                "text": raw_content, "index": 0,
+                "logprobs": lp_val, "finish_reason": base_finish,
+            });
+            NonStreamingChoice {
+                object: "text_completion",
+                choice,
+                finish_reason: base_finish,
+                logged_content: raw_content,
+                logged_reasoning: String::new(),
+                logged_tc: json!([]),
+            }
+        }
+    }
+}
+
+fn abort_non_streaming_error(
+    services: &DaemonServices,
+    session: &ModelSession,
+    req: &PreparedRequest,
+    timings: (f64, f64),
+    err: InferenceError,
+    guards: (&mut Option<ActiveRequestGuard>, DropGuard),
+) -> Response {
+    let (queue_wait_ms, wall_s) = timings;
+    let (active_guard, drop_guard) = guards;
+    let (empty, empty_tc) = (GenMetrics::default(), json!([]));
+    session.finalize_completion(
+        services,
+        req,
+        &CompletionOutcome::aborted("error", queue_wait_ms, 0.0, 0.0, wall_s, &empty, &empty_tc),
+        active_guard,
+        drop_guard,
+    );
+    match err {
+        InferenceError::InvalidRequest(msg) => openai_error_response(
+            StatusCode::BAD_REQUEST,
+            msg,
+            "invalid_request_error",
+            Some("invalid_request"),
+        ),
+        InferenceError::Execution(msg) => {
+            tracing::error!(cmpl_id = %req.cmpl_id, error = %msg, "inference execution failed");
+            openai_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal inference error",
+                "server_error",
+                None,
+            )
+        }
+    }
+}
+
+fn abort_non_streaming_cancelled(
+    services: &DaemonServices,
+    session: &ModelSession,
+    req: &PreparedRequest,
+    m: &GenMetrics,
+    timings: (f64, f64, f64, f64),
+    guards: (&mut Option<ActiveRequestGuard>, DropGuard),
+) -> Response {
+    let (queue_wait_ms, ttft_ms, tpot_ms, wall_s) = timings;
+    let (active_guard, drop_guard) = guards;
+    let shutting_down = session.is_cancelled();
+    let empty_tc = json!([]);
+    let reason = if shutting_down {
+        "shutdown"
+    } else {
+        "disconnect"
+    };
+    session.finalize_completion(
+        services,
+        req,
+        &CompletionOutcome::aborted(
+            reason,
+            queue_wait_ms,
+            ttft_ms,
+            tpot_ms,
+            wall_s,
+            m,
+            &empty_tc,
+        ),
+        active_guard,
+        drop_guard,
+    );
+    if shutting_down {
+        openai_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Server shutting down or model unloading",
+            "server_error",
+            Some("server_shutting_down"),
+        )
+    } else {
+        StatusCode::from_u16(499)
+            .unwrap_or(StatusCode::BAD_REQUEST)
+            .into_response()
+    }
+}
+
 pub(crate) async fn finish_non_streaming(
     services: DaemonServices,
     session: Arc<ModelSession>,
@@ -716,39 +968,14 @@ pub(crate) async fn finish_non_streaming(
     let m = match gen_res {
         Ok(m) => m,
         Err(err) => {
-            let (empty, empty_tc) = (GenMetrics::default(), json!([]));
-            session.finalize_completion(
+            return abort_non_streaming_error(
                 &services,
+                &session,
                 &req,
-                &CompletionOutcome::aborted(
-                    "error",
-                    queue_wait_ms,
-                    0.0,
-                    0.0,
-                    wall_s,
-                    &empty,
-                    &empty_tc,
-                ),
-                &mut active_guard,
-                drop_guard,
+                (queue_wait_ms, wall_s),
+                err,
+                (&mut active_guard, drop_guard),
             );
-            return match err {
-                InferenceError::InvalidRequest(msg) => openai_error_response(
-                    StatusCode::BAD_REQUEST,
-                    msg,
-                    "invalid_request_error",
-                    Some("invalid_request"),
-                ),
-                InferenceError::Execution(msg) => {
-                    tracing::error!(cmpl_id = %req.cmpl_id, error = %msg, "inference execution failed");
-                    openai_error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Internal inference error",
-                        "server_error",
-                        None,
-                    )
-                }
-            };
         }
     };
 
@@ -757,81 +984,18 @@ pub(crate) async fn finish_non_streaming(
 
     let hit_stop = drain.end == DrainEnd::MatchedStop;
     if m.cancelled && !hit_stop {
-        let shutting_down = session.is_cancelled();
-        let empty_tc = json!([]);
-        let reason = if shutting_down {
-            "shutdown"
-        } else {
-            "disconnect"
-        };
-        session.finalize_completion(
+        return abort_non_streaming_cancelled(
             &services,
+            &session,
             &req,
-            &CompletionOutcome::aborted(
-                reason,
-                queue_wait_ms,
-                ttft_ms,
-                tpot_ms,
-                wall_s,
-                &m,
-                &empty_tc,
-            ),
-            &mut active_guard,
-            drop_guard,
+            &m,
+            (queue_wait_ms, ttft_ms, tpot_ms, wall_s),
+            (&mut active_guard, drop_guard),
         );
-        return if shutting_down {
-            openai_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Server shutting down or model unloading",
-                "server_error",
-                Some("server_shutting_down"),
-            )
-        } else {
-            StatusCode::from_u16(499)
-                .unwrap_or(StatusCode::BAD_REQUEST)
-                .into_response()
-        };
     }
 
-    let mut parser = match req.format {
-        ResponseFormat::Chat(style) => Some(ChatStreamParser::new(
-            style,
-            req.initially_in_think,
-            req.has_tools,
-        )),
-        ResponseFormat::TextCompletion => None,
-    };
-    let mut raw_content = if let Some(parser) = &mut parser {
-        let mut decoder = session.new_detokenizer(true);
-        let mut text = parser
-            .decode(&mut decoder, &m.generated)
-            .unwrap_or_default();
-        text.push_str(&decoder.flush().unwrap_or_default());
-        text
-    } else {
-        session.decode_tokens(&m.generated, false)
-    };
-    let mut truncated_by_stop = false;
-    if let Some(pos) = (!req.stop_sequences.is_empty())
-        .then(|| find_earliest_stop(&raw_content, &req.stop_sequences))
-        .flatten()
-    {
-        raw_content.truncate(pos);
-        truncated_by_stop = true;
-    }
-    if req.logprobs_enabled && truncated_by_stop {
-        let mut kept_bytes = 0usize;
-        let keep_n = drain
-            .logprobs
-            .iter()
-            .take_while(|lp| {
-                kept_bytes += session.decode_token(lp.token_id).len();
-                kept_bytes <= raw_content.len()
-            })
-            .count();
-        drain.logprobs.truncate(keep_n);
-    }
-
+    let (parser, raw_content, truncated_by_stop) =
+        decode_non_streaming_text(&session, &req, &m.generated, &mut drain.logprobs);
     let usage = make_usage_json(req.prompt_len, m.generated.len(), m.cached_tokens);
     let timings = make_timings_json(wall_s, queue_wait_ms, ttft_ms, tpot_ms, &m);
     let base_finish = if hit_stop || truncated_by_stop {
@@ -843,115 +1007,33 @@ pub(crate) async fn finish_non_streaming(
             &req.effective_stop_token_ids,
         )
     };
-
-    let (object, choice, finish_reason, logged_content, logged_reasoning, logged_tc) = match req
-        .format
-    {
-        ResponseFormat::Chat(_) => {
-            let mut parser = parser.expect("chat decoder created for chat response");
-            let (a, b) = (parser.push(&raw_content), parser.flush());
-            let reasoning = format!("{}{}", a.reasoning, b.reasoning);
-            let raw_cached = format!("{}{}", a.raw_content, b.raw_content);
-            let mut content = format!("{}{}", a.content, b.content);
-            let mut tool_calls = a.tool_calls;
-            tool_calls.extend(b.tool_calls);
-            if !tool_calls.is_empty() {
-                content = trim_ws(&content).to_string();
-            }
-            if !hit_stop && !truncated_by_stop {
-                session.cache_assistant_turn(
-                    req.prev_turn_fnv1a,
-                    &raw_cached,
-                    &reasoning,
-                    &m.generated,
-                    req.effective_eos_id,
-                    &req.effective_stop_token_ids,
-                );
-            }
-
-            let finish_reason = if tool_calls.is_empty() {
-                base_finish
-            } else {
-                "tool_calls"
-            };
-            let mut msg_obj = Map::from_iter([("role".into(), json!("assistant"))]);
-            if !reasoning.is_empty() {
-                msg_obj.insert("reasoning_content".into(), json!(reasoning));
-            }
-            let logged_tc = if tool_calls.is_empty() {
-                msg_obj.insert("content".into(), json!(content));
-                json!([])
-            } else {
-                let tc_arr = tool_calls_to_json(&tool_calls);
-                msg_obj.insert(
-                    "content".into(),
-                    if content.is_empty() {
-                        Value::Null
-                    } else {
-                        json!(content)
-                    },
-                );
-                msg_obj.insert("tool_calls".into(), tc_arr.clone());
-                tc_arr
-            };
-            let logprobs = if req.logprobs_enabled {
-                json!({"content": format_chat_logprob_entries(&drain.logprobs, |id| session.decode_token(id))})
-            } else {
-                Value::Null
-            };
-            let choice = json!({
-                "index": 0, "message": Value::Object(msg_obj),
-                "logprobs": logprobs, "finish_reason": finish_reason,
-            });
-            (
-                "chat.completion",
-                choice,
-                finish_reason,
-                content,
-                reasoning,
-                logged_tc,
-            )
-        }
-        ResponseFormat::TextCompletion => {
-            let logprobs = if req.logprobs_enabled {
-                let mut offset = 0usize;
-                format_text_logprobs(&drain.logprobs, &mut offset, |id| session.decode_token(id))
-            } else {
-                Value::Null
-            };
-            let choice = json!({
-                "text": raw_content, "index": 0,
-                "logprobs": logprobs, "finish_reason": base_finish,
-            });
-            (
-                "text_completion",
-                choice,
-                base_finish,
-                raw_content,
-                String::new(),
-                json!([]),
-            )
-        }
-    };
-
+    let built = build_non_streaming_choice(
+        &session,
+        &req,
+        parser,
+        raw_content,
+        &drain.logprobs,
+        &m.generated,
+        (!hit_stop && !truncated_by_stop, base_finish),
+    );
     let payload = json!({
-        "id": req.cmpl_id, "object": object, "created": unix_epoch_sec(),
-        "model": req.model_name, "choices": [choice], "usage": usage, "timings": timings,
+        "id": req.cmpl_id, "object": built.object, "created": unix_epoch_sec(),
+        "model": req.model_name, "choices": [built.choice], "usage": usage, "timings": timings,
     });
     session.finalize_completion(
         &services,
         &req,
         &CompletionOutcome {
             stream: false,
-            finish_reason,
+            finish_reason: built.finish_reason,
             queue_wait_ms,
             ttft_ms,
             decode_ms: m.decode_ms,
             tpot_ms,
             wall_s,
-            content: &logged_content,
-            reasoning: &logged_reasoning,
-            tool_calls: &logged_tc,
+            content: &built.logged_content,
+            reasoning: &built.logged_reasoning,
+            tool_calls: &built.logged_tc,
             gen: &m,
         },
         &mut active_guard,

@@ -559,20 +559,10 @@ struct GgufRepoGroup {
     files: Vec<RepoFileEntry>,
 }
 
-/// Selects all repository `.gguf` files (including multi-shard `*-XXXXX-of-YYYYY.gguf` and nested
-/// shard folders) matching an optional `:QUANT` / `--quant` / `--file` `selector`.
-///
-/// Excludes `mmproj*.gguf` vision projectors unless `selector` explicitly mentions `mmproj` or
-/// matches the projector filename directly.
-pub fn select_gguf_repo_files(
+fn group_gguf_repo_files(
     repo_files: &[RepoFileEntry],
-    selector: Option<&str>,
-) -> Result<Vec<RepoFileEntry>, HfError> {
-    let clean_sel = selector
-        .map(|s| s.trim().trim_start_matches(':').trim())
-        .filter(|s| !s.is_empty());
-    let allow_mmproj = clean_sel.is_some_and(|s| s.to_ascii_lowercase().contains("mmproj"));
-
+    allow_mmproj: bool,
+) -> Result<Vec<GgufRepoGroup>, HfError> {
     let mut grouped: std::collections::BTreeMap<String, (String, Vec<(u32, RepoFileEntry)>)> =
         std::collections::BTreeMap::new();
     for entry in repo_files {
@@ -610,7 +600,7 @@ pub fn select_gguf_repo_files(
         }
     }
 
-    let mut groups: Vec<GgufRepoGroup> = grouped
+    Ok(grouped
         .into_iter()
         .map(|(key, (label, mut items))| {
             items.sort_by(|a, b| {
@@ -623,47 +613,60 @@ pub fn select_gguf_repo_files(
                 files: items.into_iter().map(|(_, f)| f).collect(),
             }
         })
-        .collect();
+        .collect())
+}
 
-    if groups.is_empty() {
-        return Err(HfError::MissingAsset(
-            "no LLM .gguf files found in repository".into(),
-        ));
-    }
+fn gguf_group_labels(groups: &[GgufRepoGroup]) -> String {
+    groups
+        .iter()
+        .map(|g| g.label.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
-    let available_labels = |gs: &[GgufRepoGroup]| -> String {
-        gs.iter()
-            .map(|g| g.label.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-
-    let Some(sel) = clean_sel else {
-        if groups.len() == 1 {
-            return Ok(groups.remove(0).files);
+fn pick_unique_gguf_group(
+    matches: &[usize],
+    groups: &mut Vec<GgufRepoGroup>,
+    sel: &str,
+) -> Option<Result<Vec<RepoFileEntry>, HfError>> {
+    match matches {
+        [] => None,
+        &[idx] => Some(Ok(groups.swap_remove(idx).files)),
+        many => {
+            let matched: Vec<_> = many.iter().map(|&i| groups[i].label.as_str()).collect();
+            Some(Err(HfError::InvalidInput(format!(
+                "ambiguous GGUF selector {sel:?} matched multiple quantizations: {}",
+                matched.join(", ")
+            ))))
         }
-        return Err(HfError::InvalidInput(format!(
-            "repository contains {} GGUF quantizations; specify <repo>:<QUANT> or --quant (available: {})",
-            groups.len(),
-            available_labels(&groups)
-        )));
-    };
+    }
+}
 
+fn gguf_group_has_suffix(group: &GgufRepoGroup, sel_lower: &str, require_non_ud: bool) -> bool {
+    let base = group
+        .key
+        .rsplit('/')
+        .next()
+        .unwrap_or(&group.key)
+        .to_ascii_lowercase();
+    for sep in ['-', '_', '.'] {
+        let pat = format!("{sep}{sel_lower}");
+        if let Some(prefix) = base.strip_suffix(&pat) {
+            if require_non_ud && (prefix.ends_with("-ud") || prefix.ends_with("_ud")) {
+                return false;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn select_gguf_group_by_selector(
+    groups: &mut Vec<GgufRepoGroup>,
+    sel: &str,
+) -> Result<Vec<RepoFileEntry>, HfError> {
     let sel_lower = sel.to_ascii_lowercase();
     let sel_is_ud = sel_lower.starts_with("ud-") || sel_lower.starts_with("ud_");
-
-    let pick_unique =
-        |matches: Vec<usize>, groups: &mut Vec<GgufRepoGroup>| match matches.as_slice() {
-            [] => None,
-            &[idx] => Some(Ok(groups.swap_remove(idx).files)),
-            many => {
-                let matched: Vec<_> = many.iter().map(|&i| groups[i].label.as_str()).collect();
-                Some(Err(HfError::InvalidInput(format!(
-                    "ambiguous GGUF selector {sel:?} matched multiple quantizations: {}",
-                    matched.join(", ")
-                ))))
-            }
-        };
 
     // Tier 1: Exact rfilename, basename, group key, or immediate parent folder match.
     let tier1: Vec<usize> = groups
@@ -682,7 +685,7 @@ pub fn select_gguf_repo_files(
             (key_lower == sel_lower || folder_match || file_match).then_some(i)
         })
         .collect();
-    if let Some(res) = pick_unique(tier1, &mut groups) {
+    if let Some(res) = pick_unique_gguf_group(&tier1, groups, sel) {
         return res;
     }
 
@@ -702,47 +705,29 @@ pub fn select_gguf_repo_files(
                     .then_some(i)
             })
             .collect();
-        if let Some(res) = pick_unique(glob_hits, &mut groups) {
+        if let Some(res) = pick_unique_gguf_group(&glob_hits, groups, sel) {
             return res;
         }
     }
 
     // Tier 3: Exact delimiter-bounded stem suffix (`<model>-<QUANT>`), preferring non-`UD-` when
     // the user did not ask for `UD-*` so `:Q4_K_M` doesn't collide with `:UD-Q4_K_M`.
-    let has_suffix = |g: &GgufRepoGroup, require_non_ud: bool| -> bool {
-        let base = g
-            .key
-            .rsplit('/')
-            .next()
-            .unwrap_or(&g.key)
-            .to_ascii_lowercase();
-        for sep in ['-', '_', '.'] {
-            let pat = format!("{sep}{sel_lower}");
-            if let Some(prefix) = base.strip_suffix(&pat) {
-                if require_non_ud && (prefix.ends_with("-ud") || prefix.ends_with("_ud")) {
-                    return false;
-                }
-                return true;
-            }
-        }
-        false
-    };
     if !sel_is_ud {
         let non_ud: Vec<usize> = groups
             .iter()
             .enumerate()
-            .filter_map(|(i, g)| has_suffix(g, true).then_some(i))
+            .filter_map(|(i, g)| gguf_group_has_suffix(g, &sel_lower, true).then_some(i))
             .collect();
-        if let Some(res) = pick_unique(non_ud, &mut groups) {
+        if let Some(res) = pick_unique_gguf_group(&non_ud, groups, sel) {
             return res;
         }
     }
     let any_suffix: Vec<usize> = groups
         .iter()
         .enumerate()
-        .filter_map(|(i, g)| has_suffix(g, false).then_some(i))
+        .filter_map(|(i, g)| gguf_group_has_suffix(g, &sel_lower, false).then_some(i))
         .collect();
-    if let Some(res) = pick_unique(any_suffix, &mut groups) {
+    if let Some(res) = pick_unique_gguf_group(&any_suffix, groups, sel) {
         return res;
     }
 
@@ -752,18 +737,54 @@ pub fn select_gguf_repo_files(
         .enumerate()
         .filter_map(|(i, g)| {
             let kl = g.key.to_ascii_lowercase();
-            let hit = kl.split(['/', '-', '_', '.']).any(|tok| tok == sel_lower);
-            hit.then_some(i)
+            kl.split(['/', '-', '_', '.'])
+                .any(|tok| tok == sel_lower)
+                .then_some(i)
         })
         .collect();
-    if let Some(res) = pick_unique(token_hits, &mut groups) {
+    if let Some(res) = pick_unique_gguf_group(&token_hits, groups, sel) {
         return res;
     }
 
     Err(HfError::MissingAsset(format!(
         "no GGUF quantization matching {sel:?} found (available: {})",
-        available_labels(&groups)
+        gguf_group_labels(groups)
     )))
+}
+
+/// Selects all repository `.gguf` files (including multi-shard `*-XXXXX-of-YYYYY.gguf` and nested
+/// shard folders) matching an optional `:QUANT` / `--quant` / `--file` `selector`.
+///
+/// Excludes `mmproj*.gguf` vision projectors unless `selector` explicitly mentions `mmproj` or
+/// matches the projector filename directly.
+pub fn select_gguf_repo_files(
+    repo_files: &[RepoFileEntry],
+    selector: Option<&str>,
+) -> Result<Vec<RepoFileEntry>, HfError> {
+    let clean_sel = selector
+        .map(|s| s.trim().trim_start_matches(':').trim())
+        .filter(|s| !s.is_empty());
+    let allow_mmproj = clean_sel.is_some_and(|s| s.to_ascii_lowercase().contains("mmproj"));
+
+    let mut groups = group_gguf_repo_files(repo_files, allow_mmproj)?;
+    if groups.is_empty() {
+        return Err(HfError::MissingAsset(
+            "no LLM .gguf files found in repository".into(),
+        ));
+    }
+
+    let Some(sel) = clean_sel else {
+        if groups.len() == 1 {
+            return Ok(groups.remove(0).files);
+        }
+        return Err(HfError::InvalidInput(format!(
+            "repository contains {} GGUF quantizations; specify <repo>:<QUANT> or --quant (available: {})",
+            groups.len(),
+            gguf_group_labels(&groups)
+        )));
+    };
+
+    select_gguf_group_by_selector(&mut groups, sel)
 }
 
 #[cfg(test)]

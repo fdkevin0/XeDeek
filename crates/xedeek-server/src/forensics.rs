@@ -23,6 +23,10 @@ pub(crate) enum ResponseFormat {
 }
 
 /// Prepared request metadata shared across dispatch, streaming, non-streaming, and forensics.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "internal flattened request flags shared across HTTP, SSE, and forensics paths"
+)]
 pub(crate) struct PreparedRequest {
     pub(crate) format: ResponseFormat,
     pub(crate) cmpl_id: String,
@@ -84,21 +88,14 @@ impl<'a> CompletionOutcome<'a> {
     }
 }
 
-pub(crate) fn log_and_record_completion(
-    metrics: &ServerMetrics,
-    session_logger: &SessionLogger,
-    model_name: &str,
+fn build_completed_request_record(
+    client: &str,
     req: &PreparedRequest,
     outcome: &CompletionOutcome<'_>,
-) {
+    submit_gap_ms: f64,
+) -> CompletedRequestRecord {
     let g = outcome.gen;
-    let client = if req.client_ip.is_empty() {
-        "-"
-    } else {
-        req.client_ip.as_str()
-    };
-    let submit_gap_ms = effective_submit_gap_ms(outcome.decode_ms, g);
-    let rec = CompletedRequestRecord {
+    CompletedRequestRecord {
         timestamp: timestamp_iso8601_utc(),
         client: client.to_owned(),
         stream: outcome.stream,
@@ -139,33 +136,18 @@ pub(crate) fn log_and_record_completion(
         l3_prefetch_recall: g.l3_prefetch_recall,
         k_hist: g.k_hist,
         hw: g.hw,
-    };
-    let diag = format_telemetry_diag(&rec);
-    metrics.end_request_with_id(&req.cmpl_id, rec);
-    tracing::info!(
-        client,
-        cmpl_id = req.cmpl_id.as_str(),
-        stream = outcome.stream,
-        cached = g.cached_tokens,
-        prompt_tokens = req.prompt_len,
-        gen = g.generated.len(),
-        ttft_ms = round_metric(outcome.ttft_ms, 1),
-        decode_tok_s = round_metric(g.tok_s, 1),
-        accept_pct = round_metric(g.accept_rate * 100.0, 1),
-        temp = round_metric(f64::from(req.temperature), 2),
-        finish = outcome.finish_reason,
-        wall_s = round_metric(outcome.wall_s, 2),
-        qwait_ms = round_metric(outcome.queue_wait_ms, 1),
-        tier = cache_tier_name(g.cache_tier),
-        splice_hits = req.forensics.splice_hits,
-        assistant_turns = req.forensics.assistant_turns,
-        diag,
-        "completion"
-    );
-
-    if !session_logger.enabled() {
-        return;
     }
+}
+
+fn log_session_forensics(
+    session_logger: &SessionLogger,
+    client: &str,
+    model_name: &str,
+    req: &PreparedRequest,
+    outcome: &CompletionOutcome<'_>,
+    submit_gap_ms: f64,
+) {
+    let g = outcome.gen;
     let f = &req.forensics;
     let mut cache_debug = json!({
         "cached_tokens": g.cached_tokens, "prompt_tokens": req.prompt_len,
@@ -217,4 +199,54 @@ pub(crate) fn log_and_record_completion(
         }),
     };
     let _ = session_logger.log_value(&record);
+}
+
+pub(crate) fn log_and_record_completion(
+    metrics: &ServerMetrics,
+    session_logger: &SessionLogger,
+    model_name: &str,
+    req: &PreparedRequest,
+    outcome: &CompletionOutcome<'_>,
+) {
+    let g = outcome.gen;
+    let client = if req.client_ip.is_empty() {
+        "-"
+    } else {
+        req.client_ip.as_str()
+    };
+    let submit_gap_ms = effective_submit_gap_ms(outcome.decode_ms, g);
+    let rec = build_completed_request_record(client, req, outcome, submit_gap_ms);
+    let diag = format_telemetry_diag(&rec);
+    metrics.end_request_with_id(&req.cmpl_id, rec);
+    tracing::info!(
+        client,
+        cmpl_id = req.cmpl_id.as_str(),
+        stream = outcome.stream,
+        cached = g.cached_tokens,
+        prompt_tokens = req.prompt_len,
+        gen = g.generated.len(),
+        ttft_ms = round_metric(outcome.ttft_ms, 1),
+        decode_tok_s = round_metric(g.tok_s, 1),
+        accept_pct = round_metric(g.accept_rate * 100.0, 1),
+        temp = round_metric(f64::from(req.temperature), 2),
+        finish = outcome.finish_reason,
+        wall_s = round_metric(outcome.wall_s, 2),
+        qwait_ms = round_metric(outcome.queue_wait_ms, 1),
+        tier = cache_tier_name(g.cache_tier),
+        splice_hits = req.forensics.splice_hits,
+        assistant_turns = req.forensics.assistant_turns,
+        diag,
+        "completion"
+    );
+
+    if session_logger.enabled() {
+        log_session_forensics(
+            session_logger,
+            client,
+            model_name,
+            req,
+            outcome,
+            submit_gap_ms,
+        );
+    }
 }

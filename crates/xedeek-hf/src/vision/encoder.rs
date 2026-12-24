@@ -33,19 +33,10 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[inline]
-fn sgemm_nt_4x4(
-    a0: &[f32],
-    a1: &[f32],
-    a2: &[f32],
-    a3: &[f32],
-    b0: &[f32],
-    b1: &[f32],
-    b2: &[f32],
-    b3: &[f32],
-) -> [[f32; 4]; 4] {
-    let k = a0.len();
-    let (a0, a1, a2, a3) = (&a0[..k], &a1[..k], &a2[..k], &a3[..k]);
-    let (b0, b1, b2, b3) = (&b0[..k], &b1[..k], &b2[..k], &b3[..k]);
+fn sgemm_nt_4x4(a: [&[f32]; 4], b: [&[f32]; 4]) -> [[f32; 4]; 4] {
+    let k = a[0].len();
+    let (a0, a1, a2, a3) = (&a[0][..k], &a[1][..k], &a[2][..k], &a[3][..k]);
+    let (b0, b1, b2, b3) = (&b[0][..k], &b[1][..k], &b[2][..k], &b[3][..k]);
     let mut c = [[0.0_f32; 4]; 4];
     for p in 0..k {
         let va = [a0[p], a1[p], a2[p], a3[p]];
@@ -59,36 +50,44 @@ fn sgemm_nt_4x4(
     c
 }
 
-/// Computes a row-block of `out = [out +] scale * (a @ b_t^T) [+ bias]`.
-/// `a` is `[rows, k]` row-major, `b_t` is `[n, k]` row-major, `out` is `[rows, n]` row-major.
-fn sgemm_nt_block(
-    a: &[f32],
-    b_t: &[f32],
+#[derive(Clone, Copy)]
+struct SgemmNtParams<'a> {
     k: usize,
     n: usize,
     scale: f32,
-    bias: Option<&[f32]>,
+    bias: Option<&'a [f32]>,
     accum: MatmulAccum,
-    out: &mut [f32],
-) {
+}
+
+/// Computes a row-block of `out = [out +] scale * (a @ b_t^T) [+ bias]`.
+/// `a` is `[rows, k]` row-major, `b_t` is `[n, k]` row-major, `out` is `[rows, n]` row-major.
+fn sgemm_nt_block(a: &[f32], b_t: &[f32], params: SgemmNtParams<'_>, out: &mut [f32]) {
+    let SgemmNtParams {
+        k,
+        n,
+        scale,
+        bias,
+        accum,
+    } = params;
     let rows = out.len() / n;
     let mut r = 0;
     while r + 4 <= rows {
-        let a0 = &a[r * k..(r + 1) * k];
-        let a1 = &a[(r + 1) * k..(r + 2) * k];
-        let a2 = &a[(r + 2) * k..(r + 3) * k];
-        let a3 = &a[(r + 3) * k..(r + 4) * k];
+        let a_rows = [
+            &a[r * k..(r + 1) * k],
+            &a[(r + 1) * k..(r + 2) * k],
+            &a[(r + 2) * k..(r + 3) * k],
+            &a[(r + 3) * k..(r + 4) * k],
+        ];
         let mut j = 0;
         while j + 4 <= n {
             let tile = sgemm_nt_4x4(
-                a0,
-                a1,
-                a2,
-                a3,
-                &b_t[j * k..(j + 1) * k],
-                &b_t[(j + 1) * k..(j + 2) * k],
-                &b_t[(j + 2) * k..(j + 3) * k],
-                &b_t[(j + 3) * k..(j + 4) * k],
+                a_rows,
+                [
+                    &b_t[j * k..(j + 1) * k],
+                    &b_t[(j + 1) * k..(j + 2) * k],
+                    &b_t[(j + 2) * k..(j + 3) * k],
+                    &b_t[(j + 3) * k..(j + 4) * k],
+                ],
             );
             for (dr, tile_row) in tile.iter().enumerate() {
                 let dst = &mut out[(r + dr) * n + j..(r + dr) * n + j + 4];
@@ -217,11 +216,13 @@ impl LinearLayer {
                 sgemm_nt_block(
                     a_chunk,
                     &self.weight,
-                    k,
-                    n,
-                    1.0_f32,
-                    Some(&self.bias),
-                    accum,
+                    SgemmNtParams {
+                        k,
+                        n,
+                        scale: 1.0_f32,
+                        bias: Some(&self.bias),
+                        accum,
+                    },
                     out_chunk,
                 );
             });
@@ -397,6 +398,73 @@ impl CpuVisionEncoder {
         Ok(emb)
     }
 
+    fn compute_vit_attention_head(
+        &self,
+        qkv_buf: &[f32],
+        rope_cos: &[f32],
+        rope_sin: &[f32],
+        head: usize,
+        seq_len: usize,
+        attn_scale: f32,
+    ) -> Vec<f32> {
+        let h = self.config.hidden_size;
+        let head_dim = self.config.head_dim();
+        let mut q_h = vec![0.0_f32; seq_len * head_dim];
+        let mut k_h = vec![0.0_f32; seq_len * head_dim];
+        let mut v_h = vec![0.0_f32; seq_len * head_dim];
+        let q_off = head * head_dim;
+        for tok in 0..seq_len {
+            let base = tok * 3 * h + q_off;
+            let r = tok * head_dim..(tok + 1) * head_dim;
+            apply_rope_half(
+                &qkv_buf[base..base + head_dim],
+                &rope_cos[r.clone()],
+                &rope_sin[r.clone()],
+                &mut q_h[r.clone()],
+            );
+            apply_rope_half(
+                &qkv_buf[base + h..base + h + head_dim],
+                &rope_cos[r.clone()],
+                &rope_sin[r.clone()],
+                &mut k_h[r.clone()],
+            );
+            v_h[r].copy_from_slice(&qkv_buf[base + 2 * h..base + 2 * h + head_dim]);
+        }
+
+        // scores = Q_h @ K_h^T * scale -> [seq_len, seq_len]
+        let mut scores = vec![0.0_f32; seq_len * seq_len];
+        sgemm_nt_block(
+            &q_h,
+            &k_h,
+            SgemmNtParams {
+                k: head_dim,
+                n: seq_len,
+                scale: attn_scale,
+                bias: None,
+                accum: MatmulAccum::Replace,
+            },
+            &mut scores,
+        );
+
+        for row in scores.chunks_exact_mut(seq_len) {
+            let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0_f32;
+            for v in row.iter_mut() {
+                *v = (*v - max_v).exp();
+                sum += *v;
+            }
+            let inv_sum = 1.0_f32 / sum;
+            for v in row.iter_mut() {
+                *v *= inv_sum;
+            }
+        }
+
+        // out_h = probs @ V_h -> [seq_len, head_dim]
+        let mut out_h = vec![0.0_f32; seq_len * head_dim];
+        sgemm_nn_seq(&scores, &v_h, seq_len, seq_len, head_dim, &mut out_h);
+        out_h
+    }
+
     /// Encodes a pre-resized contiguous RGB `u8` buffer (`[height, width, 3]`) directly without re-resizing.
     ///
     /// Both `height` and `width` must be positive multiples of `config.resize_factor()` (32).
@@ -464,58 +532,9 @@ impl CpuVisionEncoder {
             let head_outputs: Vec<Vec<f32>> = (0..num_heads)
                 .into_par_iter()
                 .map(|head| {
-                    let mut q_h = vec![0.0_f32; seq_len * head_dim];
-                    let mut k_h = vec![0.0_f32; seq_len * head_dim];
-                    let mut v_h = vec![0.0_f32; seq_len * head_dim];
-                    let q_off = head * head_dim;
-                    for tok in 0..seq_len {
-                        let base = tok * 3 * h + q_off;
-                        let r = tok * head_dim..(tok + 1) * head_dim;
-                        apply_rope_half(
-                            &qkv_buf[base..base + head_dim],
-                            &rope_cos[r.clone()],
-                            &rope_sin[r.clone()],
-                            &mut q_h[r.clone()],
-                        );
-                        apply_rope_half(
-                            &qkv_buf[base + h..base + h + head_dim],
-                            &rope_cos[r.clone()],
-                            &rope_sin[r.clone()],
-                            &mut k_h[r.clone()],
-                        );
-                        v_h[r].copy_from_slice(&qkv_buf[base + 2 * h..base + 2 * h + head_dim]);
-                    }
-
-                    // scores = Q_h @ K_h^T * scale -> [seq_len, seq_len]
-                    let mut scores = vec![0.0_f32; seq_len * seq_len];
-                    sgemm_nt_block(
-                        &q_h,
-                        &k_h,
-                        head_dim,
-                        seq_len,
-                        attn_scale,
-                        None,
-                        MatmulAccum::Replace,
-                        &mut scores,
-                    );
-
-                    for row in scores.chunks_exact_mut(seq_len) {
-                        let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                        let mut sum = 0.0_f32;
-                        for v in row.iter_mut() {
-                            *v = (*v - max_v).exp();
-                            sum += *v;
-                        }
-                        let inv_sum = 1.0_f32 / sum;
-                        for v in row.iter_mut() {
-                            *v *= inv_sum;
-                        }
-                    }
-
-                    // out_h = probs @ V_h -> [seq_len, head_dim]
-                    let mut out_h = vec![0.0_f32; seq_len * head_dim];
-                    sgemm_nn_seq(&scores, &v_h, seq_len, seq_len, head_dim, &mut out_h);
-                    out_h
+                    self.compute_vit_attention_head(
+                        &qkv_buf, &rope_cos, &rope_sin, head, seq_len, attn_scale,
+                    )
                 })
                 .collect();
 
@@ -839,11 +858,13 @@ mod tests {
         sgemm_nt_block(
             &a,
             &b_t,
-            2,
-            5,
-            0.5,
-            Some(&bias),
-            MatmulAccum::Replace,
+            SgemmNtParams {
+                k: 2,
+                n: 5,
+                scale: 0.5,
+                bias: Some(&bias),
+                accum: MatmulAccum::Replace,
+            },
             &mut out,
         );
         // Row 0 ([1, 2]): dot = [1, 2, 3, 0, 3] -> *0.5 + bias = [1.0, 0.5, 2.5, 0.0, 3.5]
@@ -851,7 +872,18 @@ mod tests {
         // Row 4 ([9, 10]): dot = [9, 10, 19, 8, 11] -> *0.5 + bias = [5.0, 4.5, 10.5, 4.0, 7.5]
         assert_eq!(&out[20..25], &[5.0, 4.5, 10.5, 4.0, 7.5]);
 
-        sgemm_nt_block(&a, &b_t, 2, 5, 1.0, None, MatmulAccum::Add, &mut out);
+        sgemm_nt_block(
+            &a,
+            &b_t,
+            SgemmNtParams {
+                k: 2,
+                n: 5,
+                scale: 1.0,
+                bias: None,
+                accum: MatmulAccum::Add,
+            },
+            &mut out,
+        );
         assert_eq!(&out[0..5], &[2.0, 2.5, 5.5, 0.0, 6.5]);
         assert_eq!(&out[20..25], &[14.0, 14.5, 29.5, 12.0, 18.5]);
 

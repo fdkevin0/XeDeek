@@ -50,51 +50,17 @@ pub(crate) fn is_tekken_json(val: &Value) -> bool {
         && val.get("model").is_none()
 }
 
-/// Converts a Mistral `tekken.json` [`Value`] into a canonical HuggingFace `tokenizer.json` [`Value`].
-pub(crate) fn tekken_to_hf_tokenizer_json(val: Value) -> Result<Value, String> {
-    let root: TekkenRoot = serde_json::from_value(val).map_err(|e| e.to_string())?;
-    let max_special_rank = root
-        .special_tokens
-        .iter()
-        .map(|s| s.rank.saturating_add(1))
-        .max()
-        .unwrap_or(0);
-    let num_special = root
-        .config
-        .default_num_special_tokens
-        .max(root.special_tokens.len())
-        .max(max_special_rank);
-    let max_bpe_tokens = if root.config.default_vocab_size > num_special {
-        root.config.default_vocab_size - num_special
-    } else {
-        root.vocab.len()
-    };
-    let n_bpe = root.vocab.len().min(max_bpe_tokens);
-
-    let mut rank_bytes: Vec<Vec<u8>> = vec![Vec::new(); n_bpe];
-    for entry in root.vocab {
-        if entry.rank < n_bpe {
-            rank_bytes[entry.rank] = base64::engine::general_purpose::STANDARD
-                .decode(entry.token_bytes.trim())
-                .map_err(|e| format!("invalid base64 in tekken.json rank {}: {e}", entry.rank))?;
-        }
-    }
-
+fn reconstruct_tekken_vocab_and_merges(
+    rank_bytes: &[Vec<u8>],
+    rank_unicode: &[String],
+    num_special: usize,
+) -> (Map<String, Value>, Vec<Value>) {
+    let n_bpe = rank_bytes.len();
     let mut bytes_to_rank: HashMap<&[u8], usize> = HashMap::with_capacity(n_bpe);
     for (rank, bytes) in rank_bytes.iter().enumerate() {
         if !bytes.is_empty() {
             bytes_to_rank.insert(bytes.as_slice(), rank);
         }
-    }
-
-    let b2u = byte_to_unicode_table();
-    let mut rank_unicode: Vec<String> = Vec::with_capacity(n_bpe);
-    for bytes in &rank_bytes {
-        let mut s = String::with_capacity(bytes.len() * 2);
-        for &b in bytes {
-            s.push(b2u[usize::from(b)]);
-        }
-        rank_unicode.push(s);
     }
 
     let mut vocab_map = Map::with_capacity(n_bpe);
@@ -141,6 +107,51 @@ pub(crate) fn tekken_to_hf_tokenizer_json(val: Value) -> Result<Value, String> {
             }
         }
     }
+    (vocab_map, merges)
+}
+
+/// Converts a Mistral `tekken.json` [`Value`] into a canonical HuggingFace `tokenizer.json` [`Value`].
+pub(crate) fn tekken_to_hf_tokenizer_json(val: Value) -> Result<Value, String> {
+    let root: TekkenRoot = serde_json::from_value(val).map_err(|e| e.to_string())?;
+    let max_special_rank = root
+        .special_tokens
+        .iter()
+        .map(|s| s.rank.saturating_add(1))
+        .max()
+        .unwrap_or(0);
+    let num_special = root
+        .config
+        .default_num_special_tokens
+        .max(root.special_tokens.len())
+        .max(max_special_rank);
+    let max_bpe_tokens = if root.config.default_vocab_size > num_special {
+        root.config.default_vocab_size - num_special
+    } else {
+        root.vocab.len()
+    };
+    let n_bpe = root.vocab.len().min(max_bpe_tokens);
+
+    let mut rank_bytes: Vec<Vec<u8>> = vec![Vec::new(); n_bpe];
+    for entry in root.vocab {
+        if entry.rank < n_bpe {
+            rank_bytes[entry.rank] = base64::engine::general_purpose::STANDARD
+                .decode(entry.token_bytes.trim())
+                .map_err(|e| format!("invalid base64 in tekken.json rank {}: {e}", entry.rank))?;
+        }
+    }
+
+    let b2u = byte_to_unicode_table();
+    let mut rank_unicode: Vec<String> = Vec::with_capacity(n_bpe);
+    for bytes in &rank_bytes {
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            s.push(b2u[usize::from(b)]);
+        }
+        rank_unicode.push(s);
+    }
+
+    let (vocab_map, merges) =
+        reconstruct_tekken_vocab_and_merges(&rank_bytes, &rank_unicode, num_special);
 
     let mut added_tokens: Vec<Value> = Vec::with_capacity(root.special_tokens.len());
     for sp in root.special_tokens {

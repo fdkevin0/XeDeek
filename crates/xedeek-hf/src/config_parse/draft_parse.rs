@@ -39,6 +39,78 @@ fn parse_draft_core_dims(
     Ok((hidden, inter, n_heads, n_kv, head_dim, vocab))
 }
 
+fn parse_dflash2_aux_layers(
+    dcfg: &RawHfConfig,
+    raw: &RawHfConfig,
+) -> Result<(u32, [u32; EAGLE3_MAX_AUX_LAYERS]), HfError> {
+    let mut aux_layer_ids = [0u32; EAGLE3_MAX_AUX_LAYERS];
+    let Some(arr) = dcfg
+        .target_layer_ids
+        .as_deref()
+        .or(raw.target_layer_ids.as_deref())
+    else {
+        return Ok((0, aux_layer_ids));
+    };
+    if arr.len() > EAGLE3_MAX_AUX_LAYERS {
+        return Err(HfError::InvalidInput(format!(
+            "DFlash config.json has {} target_layer_ids, exceeding max {EAGLE3_MAX_AUX_LAYERS}",
+            arr.len()
+        )));
+    }
+    aux_layer_ids[..arr.len()].copy_from_slice(arr);
+    Ok((arr.len() as u32, aux_layer_ids))
+}
+
+fn build_dflash2_config(
+    loader: &SafetensorsLoader,
+    scopes: &[&RawHfConfig],
+    dcfg: &RawHfConfig,
+    raw: &RawHfConfig,
+) -> Result<DFlash2Config, HfError> {
+    let sel_a = loader.find_first(&[
+        "candidate_selector.predecessor_codebook",
+        "candidate_selector.codebook_a.weight",
+        "candidate_selector.A.weight",
+        "selector.A.weight",
+    ]);
+    let has_selector = sel_a.is_some()
+        && loader
+            .find_first(&[
+                "candidate_selector.successor_codebook",
+                "candidate_selector.codebook_b.weight",
+                "candidate_selector.B.weight",
+                "selector.B.weight",
+            ])
+            .is_some();
+    let selector_rank = match sel_a.filter(|_| has_selector) {
+        Some(k) => loader.tensor_info(k)?.2.shape.get(1).copied().unwrap_or(0) as u32,
+        None => 0,
+    };
+    let has_gated_conv = loader
+        .tensor_names()
+        .iter()
+        .any(|k| k.contains("attention_conv.") || k.contains("mlp_conv."));
+    Ok(DFlash2Config {
+        block_size: first_in(scopes, |s| s.block_size).unwrap_or(16),
+        conv_group_size: if has_gated_conv {
+            first_in(scopes, |s| s.conv_group_size).unwrap_or(16)
+        } else {
+            0
+        },
+        sliding_window: first_in(scopes, |s| s.sliding_window).unwrap_or(2048),
+        selector_rank,
+        selector_top_k: if has_selector {
+            first_in(scopes, |s| s.selector_top_k).unwrap_or(16)
+        } else {
+            0
+        },
+        has_selector,
+        mask_token_id: first_in(scopes, |s| s.mask_token_id).unwrap_or(151_669),
+        has_gated_conv,
+        causal_block_mask: dcfg.causal_block.or(raw.causal_block).unwrap_or(false),
+    })
+}
+
 pub(crate) fn inspect_dflash2_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
     let raw = parse_raw_hf_config(&read_config_json(hf_dir)?)?;
     let loader = SafetensorsLoader::open(hf_dir)?;
@@ -74,46 +146,8 @@ pub(crate) fn inspect_dflash2_dir(hf_dir: &Path) -> Result<HfDirManifest, HfErro
         None => vocab_size,
     };
 
-    let mut aux_layer_ids = [0u32; EAGLE3_MAX_AUX_LAYERS];
-    let mut num_aux_layers = 0u32;
-    if let Some(arr) = dcfg
-        .target_layer_ids
-        .as_deref()
-        .or(raw.target_layer_ids.as_deref())
-    {
-        if arr.len() > EAGLE3_MAX_AUX_LAYERS {
-            return Err(HfError::InvalidInput(format!(
-                "DFlash config.json has {} target_layer_ids, exceeding max {EAGLE3_MAX_AUX_LAYERS}",
-                arr.len()
-            )));
-        }
-        aux_layer_ids[..arr.len()].copy_from_slice(arr);
-        num_aux_layers = arr.len() as u32;
-    }
-
-    let sel_a = loader.find_first(&[
-        "candidate_selector.predecessor_codebook",
-        "candidate_selector.codebook_a.weight",
-        "candidate_selector.A.weight",
-        "selector.A.weight",
-    ]);
-    let has_selector = sel_a.is_some()
-        && loader
-            .find_first(&[
-                "candidate_selector.successor_codebook",
-                "candidate_selector.codebook_b.weight",
-                "candidate_selector.B.weight",
-                "selector.B.weight",
-            ])
-            .is_some();
-    let selector_rank = match sel_a.filter(|_| has_selector) {
-        Some(k) => loader.tensor_info(k)?.2.shape.get(1).copied().unwrap_or(0) as u32,
-        None => 0,
-    };
-    let has_gated_conv = loader
-        .tensor_names()
-        .iter()
-        .any(|k| k.contains("attention_conv.") || k.contains("mlp_conv."));
+    let (num_aux_layers, aux_layer_ids) = parse_dflash2_aux_layers(dcfg, &raw)?;
+    let dflash2 = build_dflash2_config(&loader, &scopes, dcfg, &raw)?;
 
     let rope_theta = first_in(&scopes, |s| s.rope_theta)
         .or_else(|| first_in(&scopes, |s| s.rope_parameters.as_ref()?.rope_theta))
@@ -137,25 +171,6 @@ pub(crate) fn inspect_dflash2_dir(hf_dir: &Path) -> Result<HfDirManifest, HfErro
         num_aux_layers,
         aux_layer_ids,
         ..ModelConfig::default()
-    };
-    let dflash2 = DFlash2Config {
-        block_size: first_in(&scopes, |s| s.block_size).unwrap_or(16),
-        conv_group_size: if has_gated_conv {
-            first_in(&scopes, |s| s.conv_group_size).unwrap_or(16)
-        } else {
-            0
-        },
-        sliding_window: first_in(&scopes, |s| s.sliding_window).unwrap_or(2048),
-        selector_rank,
-        selector_top_k: if has_selector {
-            first_in(&scopes, |s| s.selector_top_k).unwrap_or(16)
-        } else {
-            0
-        },
-        has_selector,
-        mask_token_id: first_in(&scopes, |s| s.mask_token_id).unwrap_or(151_669),
-        has_gated_conv,
-        causal_block_mask: dcfg.causal_block.or(raw.causal_block).unwrap_or(false),
     };
     let layer_prefix = ["layers.", "model.layers.", "draft_model.layers."]
         .into_iter()

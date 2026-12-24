@@ -82,6 +82,10 @@ pub struct HfDynamicHcMeta {
 }
 
 /// Complete Pass-1 metadata manifest for a local HuggingFace Safetensors directory.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public manifest struct with independent checkpoint capability flags"
+)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct HfDirManifest {
     /// Canonical or supplied HuggingFace checkpoint directory path.
