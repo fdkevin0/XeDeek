@@ -229,7 +229,7 @@ impl DevSlice {
     }
 
     /// Enqueues a device-to-device copy from `self` (`src_arena`) into `dst` (`dst_arena`).
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "mirrors Level Zero arena-to-arena D2D copy operands and event sync"
     )]

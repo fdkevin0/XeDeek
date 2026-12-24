@@ -8,7 +8,8 @@ use common::{require_hf_pair, tok_s, QWEN38_REASONING_PROMPT};
 use xedeek_engine::policy::AdaptiveKMode;
 use xedeek_engine::spec_decode::{SpecDecodeConfig, SpeculativeDecoder};
 use xedeek_engine::{
-    forward_single_token, load_flash_next_model, prefill_tokens, reset_states, FlashNextLoadOptions,
+    forward_single_token, load_flash_next_model, prefill_tokens, reset_states,
+    FlashNextLoadOptions, SingleTokenDecodeOpts,
 };
 use xedeek_runtime::sampler::SamplingParams;
 
@@ -96,8 +97,9 @@ fn dflash2_r60_180b_greedy_parity_and_throughput_live() {
     baseline.push(cur);
     let mut pos = prompt_ids.len();
     while baseline.len() < gen_steps && cur != eos_id {
-        let (next, _) = forward_single_token(&mut model, cur, pos, true, false, true, false)
-            .expect("forward_single_token baseline");
+        let (next, _) =
+            forward_single_token(&mut model, cur, pos, SingleTokenDecodeOpts::decode_greedy())
+                .expect("forward_single_token baseline");
         baseline.push(next);
         cur = next;
         pos += 1;

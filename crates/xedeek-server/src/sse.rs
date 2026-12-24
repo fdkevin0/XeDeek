@@ -535,16 +535,44 @@ async fn drain_token_stream(
     }
 }
 
+#[derive(Clone, Copy)]
+struct StreamTimingsMs {
+    queue_wait_ms: f64,
+    ttft_ms: f64,
+}
+
+#[derive(Clone, Copy)]
+struct AbortTimings {
+    queue_wait_ms: f64,
+    ttft_ms: f64,
+    tpot_ms: f64,
+    wall_s: f64,
+}
+
+#[derive(Clone, Copy)]
+struct NonStreamingFinish {
+    cache_assistant: bool,
+    base_finish: &'static str,
+}
+
+struct RequestGuards<'a> {
+    active: &'a mut Option<ActiveRequestGuard>,
+    drop_guard: DropGuard,
+}
+
 fn finalize_sse_ok_stream(
     session: &ModelSession,
     req: &PreparedRequest,
     drain: &DrainOutcome,
     final_metrics: &GenMetrics,
-    timings_ms: (f64, f64),
+    timings: StreamTimingsMs,
     emitter: &mut SseEmitter,
     sse_tx: SseQueue,
 ) -> (&'static str, f64) {
-    let (queue_wait_ms, ttft_ms) = timings_ms;
+    let StreamTimingsMs {
+        queue_wait_ms,
+        ttft_ms,
+    } = timings;
     let hit_stop = drain.end == DrainEnd::MatchedStop;
     if session.is_cancelled() {
         sse_tx.finish_error(
@@ -655,7 +683,10 @@ pub(crate) fn spawn_sse_response(
                     &req,
                     &drain,
                     &m,
-                    (queue_wait_ms, ttft_ms),
+                    StreamTimingsMs {
+                        queue_wait_ms,
+                        ttft_ms,
+                    },
                     &mut emitter,
                     sse_tx,
                 );
@@ -767,9 +798,12 @@ fn build_non_streaming_choice(
     raw_content: String,
     logprobs: &[TokenLogprob],
     generated: &[i32],
-    finish: (bool, &'static str),
+    finish: NonStreamingFinish,
 ) -> NonStreamingChoice {
-    let (cache_assistant, base_finish) = finish;
+    let NonStreamingFinish {
+        cache_assistant,
+        base_finish,
+    } = finish;
     match req.format {
         ResponseFormat::Chat(_) => {
             let mut parser = parser.expect("chat decoder created for chat response");
@@ -862,19 +896,25 @@ fn abort_non_streaming_error(
     services: &DaemonServices,
     session: &ModelSession,
     req: &PreparedRequest,
-    timings: (f64, f64),
+    timings: AbortTimings,
     err: InferenceError,
-    guards: (&mut Option<ActiveRequestGuard>, DropGuard),
+    guards: RequestGuards<'_>,
 ) -> Response {
-    let (queue_wait_ms, wall_s) = timings;
-    let (active_guard, drop_guard) = guards;
     let (empty, empty_tc) = (GenMetrics::default(), json!([]));
     session.finalize_completion(
         services,
         req,
-        &CompletionOutcome::aborted("error", queue_wait_ms, 0.0, 0.0, wall_s, &empty, &empty_tc),
-        active_guard,
-        drop_guard,
+        &CompletionOutcome::aborted(
+            "error",
+            timings.queue_wait_ms,
+            0.0,
+            0.0,
+            timings.wall_s,
+            &empty,
+            &empty_tc,
+        ),
+        guards.active,
+        guards.drop_guard,
     );
     match err {
         InferenceError::InvalidRequest(msg) => openai_error_response(
@@ -900,11 +940,9 @@ fn abort_non_streaming_cancelled(
     session: &ModelSession,
     req: &PreparedRequest,
     m: &GenMetrics,
-    timings: (f64, f64, f64, f64),
-    guards: (&mut Option<ActiveRequestGuard>, DropGuard),
+    timings: AbortTimings,
+    guards: RequestGuards<'_>,
 ) -> Response {
-    let (queue_wait_ms, ttft_ms, tpot_ms, wall_s) = timings;
-    let (active_guard, drop_guard) = guards;
     let shutting_down = session.is_cancelled();
     let empty_tc = json!([]);
     let reason = if shutting_down {
@@ -917,15 +955,15 @@ fn abort_non_streaming_cancelled(
         req,
         &CompletionOutcome::aborted(
             reason,
-            queue_wait_ms,
-            ttft_ms,
-            tpot_ms,
-            wall_s,
+            timings.queue_wait_ms,
+            timings.ttft_ms,
+            timings.tpot_ms,
+            timings.wall_s,
             m,
             &empty_tc,
         ),
-        active_guard,
-        drop_guard,
+        guards.active,
+        guards.drop_guard,
     );
     if shutting_down {
         openai_error_response(
@@ -968,14 +1006,17 @@ pub(crate) async fn finish_non_streaming(
     let m = match gen_res {
         Ok(m) => m,
         Err(err) => {
-            return abort_non_streaming_error(
-                &services,
-                &session,
-                &req,
-                (queue_wait_ms, wall_s),
-                err,
-                (&mut active_guard, drop_guard),
-            );
+            let timings = AbortTimings {
+                queue_wait_ms,
+                ttft_ms: 0.0,
+                tpot_ms: 0.0,
+                wall_s,
+            };
+            let guards = RequestGuards {
+                active: &mut active_guard,
+                drop_guard,
+            };
+            return abort_non_streaming_error(&services, &session, &req, timings, err, guards);
         }
     };
 
@@ -984,14 +1025,17 @@ pub(crate) async fn finish_non_streaming(
 
     let hit_stop = drain.end == DrainEnd::MatchedStop;
     if m.cancelled && !hit_stop {
-        return abort_non_streaming_cancelled(
-            &services,
-            &session,
-            &req,
-            &m,
-            (queue_wait_ms, ttft_ms, tpot_ms, wall_s),
-            (&mut active_guard, drop_guard),
-        );
+        let timings = AbortTimings {
+            queue_wait_ms,
+            ttft_ms,
+            tpot_ms,
+            wall_s,
+        };
+        let guards = RequestGuards {
+            active: &mut active_guard,
+            drop_guard,
+        };
+        return abort_non_streaming_cancelled(&services, &session, &req, &m, timings, guards);
     }
 
     let (parser, raw_content, truncated_by_stop) =
@@ -1014,7 +1058,10 @@ pub(crate) async fn finish_non_streaming(
         raw_content,
         &drain.logprobs,
         &m.generated,
-        (!hit_stop && !truncated_by_stop, base_finish),
+        NonStreamingFinish {
+            cache_assistant: !hit_stop && !truncated_by_stop,
+            base_finish,
+        },
     );
     let payload = json!({
         "id": req.cmpl_id, "object": built.object, "created": unix_epoch_sec(),

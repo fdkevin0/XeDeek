@@ -345,20 +345,33 @@ fn compute_workspace_phase_sizes(
     }
 }
 
+/// Named dimensions and feature flags for [`alloc_workspace`].
+#[derive(Clone, Copy)]
+pub(crate) struct WorkspaceAllocConfig {
+    pub(crate) max_ctx: usize,
+    pub(crate) dhc_lowrank: usize,
+    pub(crate) dhc_up_k: usize,
+    pub(crate) pcie_miss_cap: usize,
+    pub(crate) expert_bytes: [usize; 4],
+    pub(crate) need_qkv_planar: bool,
+    pub(crate) nvfp4_gu: bool,
+    pub(crate) nvfp4_dn: bool,
+}
+
 fn build_workspace_spec(
     cfg: &ModelConfig,
-    dims: (usize, usize, usize, usize),
-    ep: [usize; 4],
-    flags: (bool, bool, bool),
+    ws_cfg: WorkspaceAllocConfig,
 ) -> (FlashNextWsSpec, WorkspacePhaseSizes) {
-    let ((max_ctx, dhc_lr, dhc_upk, cap), (need_planar, gn, dn)) = (dims, flags);
-    let s = compute_workspace_phase_sizes(cfg, (max_ctx, dhc_lr, dhc_upk));
+    let s =
+        compute_workspace_phase_sizes(cfg, (ws_cfg.max_ctx, ws_cfg.dhc_lowrank, ws_cfg.dhc_up_k));
     let top_k = cfg.num_experts_per_tok as usize;
     let gqa_b = xedeek_l0::AttnKernels::gqa_decode_256_split_scratch_bytes(
         MAX_VERIFY_M,
         cfg.num_attention_heads as usize,
     );
-    let (rp, m16) = (max_ctx * s.half_rot * 4, s.m * 16);
+    let (rp, m16) = (ws_cfg.max_ctx * s.half_rot * 4, s.m * 16);
+    let cap = ws_cfg.pcie_miss_cap;
+    let ep = ws_cfg.expert_bytes;
     let hp = cap >= 2;
     let opt_sz = |c: bool, n: usize| if c { n } else { 0 };
     let spec = FlashNextWsSpec {
@@ -389,11 +402,11 @@ fn build_workspace_spec(
         argmax_idxs: 2048,
         pcie_gu_qw: opt_sz(hp, cap * ep[0]),
         pcie_gu_sc: opt_sz(hp, cap * ep[1]),
-        pcie_gu_gs: opt_sz(hp && gn, cap * 8),
+        pcie_gu_gs: opt_sz(hp && ws_cfg.nvfp4_gu, cap * 8),
         pcie_dn_qw: opt_sz(hp, cap * ep[2]),
         pcie_dn_sc: opt_sz(hp, cap * ep[3]),
-        pcie_dn_gs: opt_sz(hp && dn, cap * 4),
-        qkv_planar: opt_sz(need_planar, s.qkv_b),
+        pcie_dn_gs: opt_sz(hp && ws_cfg.nvfp4_dn, cap * 4),
+        qkv_planar: opt_sz(ws_cfg.need_qkv_planar, s.qkv_b),
     };
     (spec, s)
 }
@@ -471,13 +484,12 @@ pub(crate) fn alloc_workspace(
     cfg: &ModelConfig,
     ctx: &L0Context,
     list: &mut ImmediateList,
-    dims: (usize, usize, usize, usize),
-    ep: [usize; 4],
-    flags: (bool, bool, bool),
+    ws_cfg: WorkspaceAllocConfig,
 ) -> Result<(DeviceArena, WorkspaceSlices), EngineError> {
-    let (spec, sizes) = build_workspace_spec(cfg, dims, ep, flags);
+    let (spec, sizes) = build_workspace_spec(cfg, ws_cfg);
     let (mut a, w) = FlashNextWsSlices::allocate(ctx, DeviceArena::for_device(ctx), spec)?;
-    let (cos_b, sin_b) = build_rope_cos_sin_f32(dims.0, sizes.half_rot * 2, cfg.rope_theta, None);
+    let (cos_b, sin_b) =
+        build_rope_cos_sin_f32(ws_cfg.max_ctx, sizes.half_rot * 2, cfg.rope_theta, None);
     with_upload_ring(ctx, list, |ring, list| {
         upload_bytes_arena(&mut a, list, ring, w.rope_cos, &cos_b)?;
         upload_bytes_arena(&mut a, list, ring, w.rope_sin, &sin_b)

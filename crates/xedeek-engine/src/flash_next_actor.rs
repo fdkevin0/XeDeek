@@ -28,6 +28,7 @@ use crate::causal_target::{
 };
 use crate::flash_next::decode::{
     forward_batch_decode_slots, forward_single_token, forward_single_token_slot, DecodeSlotInput,
+    SingleTokenDecodeOpts,
 };
 use crate::flash_next::loader::load_flash_next_model;
 use crate::flash_next::model_config_types::MAX_FLASH_NEXT_BATCH_SIZE;
@@ -355,10 +356,7 @@ impl BatchSlotBackend for RunnerState {
                 inp.slot_id,
                 inp.tok_id,
                 inp.pos,
-                true,
-                false,
-                true,
-                false,
+                SingleTokenDecodeOpts::decode_greedy(),
             )
         })
         .map(|(tok, _)| tok)
@@ -490,7 +488,9 @@ impl ServingActorBackend for RunnerState {
             prompt_ids.len(),
             gen_steps,
             |m| prefill_tokens(m, prompt_ids, 0, true, true),
-            |m, tok, pos| Ok(forward_single_token(m, tok, pos, true, false, true, false)?.0),
+            |m, tok, pos| {
+                Ok(forward_single_token(m, tok, pos, SingleTokenDecodeOpts::decode_greedy())?.0)
+            },
         )?;
         let _ = self.model.runtime.enter_idle();
         Ok(out)
@@ -834,7 +834,12 @@ impl StandardDecodeOps for FlashStandardOps<'_> {
         pos: usize,
         want_logits: bool,
     ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
-        forward_single_token(self.model, token_id, pos, true, want_logits, true, false)
+        forward_single_token(
+            self.model,
+            token_id,
+            pos,
+            SingleTokenDecodeOpts::decode(want_logits),
+        )
     }
     fn on_prefill_done(&mut self, cached_tokens: usize, new_tokens: usize) {
         self.model.step_tracker.account_prefill_untracked(
@@ -891,7 +896,7 @@ fn execute_forward_greedy_parity_cached(
 
     let (generated_ids, decode_ms) =
         run_greedy_decode_steps(prompt_ids.len(), first_tok, gen_steps, |tok, pos| {
-            Ok(forward_single_token(model, tok, pos, true, false, true, false)?.0)
+            Ok(forward_single_token(model, tok, pos, SingleTokenDecodeOpts::decode_greedy())?.0)
         })?;
     cache.record_l1_resident(
         prompt_ids,

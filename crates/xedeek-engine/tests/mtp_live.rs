@@ -10,7 +10,8 @@ use common::{
 };
 use xedeek_engine::spec_decode::{AdaptiveKMode, SpecDecodeConfig, SpeculativeDecoder};
 use xedeek_engine::{
-    forward_single_token, load_flash_next_model, prefill_tokens, reset_states, FlashNextLoadOptions,
+    forward_single_token, load_flash_next_model, prefill_tokens, reset_states,
+    FlashNextLoadOptions, SingleTokenDecodeOpts,
 };
 use xedeek_hf::resolve_tokenizer_path;
 use xedeek_hf::tokenizer::ModelTokenizer;
@@ -102,10 +103,7 @@ macro_rules! run_m1_greedy {
                 &mut $model,
                 cur,
                 $prompt.len() + i - 1,
-                true,
-                false,
-                true,
-                false,
+                SingleTokenDecodeOpts::decode_greedy(),
             )
             .expect("decode base");
             cur = nxt;

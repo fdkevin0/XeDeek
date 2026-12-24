@@ -18,8 +18,7 @@ use crate::lm_head::LM_VERIFY_TOPK;
 use crate::spec_driver::{
     clamp_spec_max_k, decode_target_only, finish_dflash2_draft, initial_recent, new_sampler,
     run_spec_loop, CommitAccounting, DraftRoundCtx, DraftedBurst, RoundPolicy, RoundReport,
-    SpecContinuation, SpecIndexes, SpecLoopOutcome, SpecLoopState, SpecRoundSummary, SpecSession,
-    VerifyCommit,
+    SpecContinuation, SpecIndexes, SpecLoopOutcome, SpecLoopState, SpecSession, VerifyCommit,
 };
 use crate::EngineError;
 
@@ -188,20 +187,8 @@ impl<T: CausalTarget> SpecSession for CausalDFlashSession<'_, T> {
         })
     }
 
-    fn on_spec_round_complete(&mut self, summary: &SpecRoundSummary, stats: &mut SpeculativeStats) {
-        self.policy.observe(
-            self.adaptive,
-            stats,
-            &RoundReport {
-                used_lookup: summary.used_lookup,
-                planned_k: summary.planned_k,
-                k: summary.k,
-                accepted: summary.accepted,
-                all_accepted: summary.all_accepted,
-                draft_ms: summary.draft_ms,
-                verify_ms: summary.verify_ms,
-            },
-        );
+    fn on_spec_round_complete(&mut self, report: &RoundReport, stats: &mut SpeculativeStats) {
+        self.policy.observe(self.adaptive, stats, report);
     }
 
     fn on_yield(&mut self, _cur_pos: usize) {

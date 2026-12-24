@@ -160,7 +160,7 @@ impl MlaKernels<'_> {
     }
 
     /// Launch per-head batched Q absorption GEMV (`W_uk_T` in `Q8_0_G64` `[H, 512, d_nope]`).
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "mirrors Level Zero ESIMD kernel ABI arguments directly"
     )]
@@ -255,7 +255,7 @@ impl MlaKernels<'_> {
     }
 
     /// Launch Split-KV online-softmax reduction (`[m, n_heads, num_splits, 512]` FP32 -> FP16).
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "mirrors Level Zero ESIMD kernel ABI arguments directly"
     )]
@@ -285,7 +285,7 @@ impl MlaKernels<'_> {
     }
 
     /// Launch per-head batched V expansion GEMV reading `W_uv` directly from tiled `kv_b_proj`.
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "mirrors Level Zero ESIMD kernel ABI arguments directly"
     )]
@@ -396,7 +396,7 @@ impl MlaKernels<'_> {
     }
 
     /// Launch elementwise FP16 SwiGLU (`out = silu(gate) * up`) for Q8 dense/shared MLPs.
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "mirrors Level Zero ESIMD kernel ABI arguments directly"
     )]
@@ -425,7 +425,7 @@ impl MlaKernels<'_> {
     }
 
     /// Launch Q8_0_G32 `c_kv[kv_start..kv_start+n_tokens, 512]` -> FP16 `[n_tokens, 512]` dequantization.
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "mirrors Level Zero ESIMD kernel ABI arguments directly"
     )]

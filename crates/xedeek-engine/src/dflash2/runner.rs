@@ -46,6 +46,25 @@ fn embed_row<'a>(
         .ok_or_else(|| EngineError::Runtime(err.into()))
 }
 
+#[derive(Clone, Copy)]
+struct DraftLmHead {
+    weight: u64,
+    scales: u64,
+    dtype: TensorDType,
+    global_scale: f32,
+    vocab_map: Option<u64>,
+    vocab: i32,
+    f32_scratch: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+struct DraftLogitsOut {
+    is_f16: bool,
+    addr: u64,
+    vocab_map: Option<u64>,
+    vocab: i32,
+}
+
 /// 1-pass `M=B` parallel block-diffusion drafter sharing Target's `L0Context`,
 /// `embed_tokens` mmap, and `lm_head` weights.
 pub struct DFlash2Runner {
@@ -393,33 +412,38 @@ impl DFlash2Runner {
         &self,
         cat: &KernelCatalog,
         list: &mut ImmediateList,
-        lm: (u64, u64, TensorDType, f32, Option<u64>, i32, Option<u64>),
+        lm: DraftLmHead,
         b: usize,
         steps: usize,
-    ) -> Result<(bool, u64, Option<u64>, i32), EngineError> {
+    ) -> Result<DraftLogitsOut, EngineError> {
         let h = self.st.cfg.hidden_size as usize;
         let ws = self.st.ws;
-        let (lm_w, lm_s, lm_dtype, lm_gs, vmap, vocab, f32_scratch) = lm;
-        match lm_dtype {
+        match lm.dtype {
             TensorDType::F16 | TensorDType::W4A16G128 | TensorDType::Nvfp4G16 => {
-                let quant = WeightQuant::from_tensor_dtype(lm_dtype)?;
+                let quant = WeightQuant::from_tensor_dtype(lm.dtype)?;
                 dispatch_linear_f16(
                     cat,
                     list,
                     quant,
                     ws.norm.addr,
-                    lm_w,
-                    lm_s,
-                    lm_gs,
+                    lm.weight,
+                    lm.scales,
+                    lm.global_scale,
                     ws.logits_f16.addr,
                     steps as i32,
-                    vocab,
+                    lm.vocab,
                     h as i32,
                 )?;
-                Ok((true, ws.logits_f16.addr, vmap, vocab))
+                Ok(DraftLogitsOut {
+                    is_f16: true,
+                    addr: ws.logits_f16.addr,
+                    vocab_map: lm.vocab_map,
+                    vocab: lm.vocab,
+                })
             }
             TensorDType::Q8_0 => {
-                let out = f32_scratch
+                let out = lm
+                    .f32_scratch
                     .or_else(|| (steps * 2 <= b).then_some(ws.logits_f16.addr))
                     .ok_or_else(|| {
                         EngineError::Runtime(
@@ -430,14 +454,19 @@ impl DFlash2Runner {
                     cat,
                     list,
                     ws.norm.addr,
-                    lm_w,
-                    lm_s,
+                    lm.weight,
+                    lm.scales,
                     out,
                     steps as i32,
-                    vocab,
+                    lm.vocab,
                     h as i32,
                 )?;
-                Ok((false, out, None, vocab))
+                Ok(DraftLogitsOut {
+                    is_f16: false,
+                    addr: out,
+                    vocab_map: None,
+                    vocab: lm.vocab,
+                })
             }
             other => Err(EngineError::Runtime(format!(
                 "DFlash2 unsupported LM head dtype {other:?}"
@@ -510,25 +539,25 @@ impl DFlash2Runner {
         let h = self.st.cfg.hidden_size as usize;
         let emb_bytes = h * 2;
         let lm = if self.st.has_own_lm_head {
-            (
-                self.st.d_lm_head.w.addr,
-                self.st.d_lm_head.s.addr,
-                TensorDType::W4A16G128,
-                1.0f32,
-                self.st.d_draft_vocab_map.opt_addr(),
-                self.st.cfg.active_lm_head_vocab as i32,
-                target.logits_f32_scratch,
-            )
+            DraftLmHead {
+                weight: self.st.d_lm_head.w.addr,
+                scales: self.st.d_lm_head.s.addr,
+                dtype: TensorDType::W4A16G128,
+                global_scale: 1.0,
+                vocab_map: self.st.d_draft_vocab_map.opt_addr(),
+                vocab: self.st.cfg.active_lm_head_vocab as i32,
+                f32_scratch: target.logits_f32_scratch,
+            }
         } else {
-            (
-                target.lm_head_w,
-                target.lm_head_s,
-                target.lm_head_dtype,
-                target.lm_head_global_scale,
-                None,
-                target.active_vocab as i32,
-                target.logits_f32_scratch,
-            )
+            DraftLmHead {
+                weight: target.lm_head_w,
+                scales: target.lm_head_s,
+                dtype: target.lm_head_dtype,
+                global_scale: target.lm_head_global_scale,
+                vocab_map: None,
+                vocab: target.active_vocab as i32,
+                f32_scratch: target.logits_f32_scratch,
+            }
         };
         let cat = target.catalog;
         let list = target.runtime.compute()?;
@@ -548,20 +577,19 @@ impl DFlash2Runner {
         f16_to_f32(cat, list, ws.norm.addr, ws.residual.addr, (b * h) as u64)?;
         self.run_drafter_layers(cat, list, b, steps, eff_swa)?;
 
-        let (is_f16, logits_addr, vmap, vocab) =
-            self.dispatch_draft_lm_head(cat, list, lm, b, steps)?;
+        let logits = self.dispatch_draft_lm_head(cat, list, lm, b, steps)?;
         Dflash2Kernels::new(cat).dflash2_topk_candidates(
             list,
             &Dflash2TopkCandidatesArgs {
-                is_f16,
-                logits: logits_addr,
+                is_f16: logits.is_f16,
+                logits: logits.addr,
                 out_vals: ws.topk_vals.addr,
                 out_ids: ws.topk_ids.addr,
-                draft_vocab_map: vmap,
+                draft_vocab_map: logits.vocab_map,
                 scratch_vals: ws.topk_svals.addr,
                 scratch_ids: ws.topk_sids.addr,
                 block_size: steps as i32,
-                vocab,
+                vocab: logits.vocab,
             },
         )?;
         self.copy_draft_outputs_d2h(cat, list, steps)

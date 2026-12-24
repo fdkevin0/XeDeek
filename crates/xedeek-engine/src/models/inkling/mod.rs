@@ -18,7 +18,7 @@ use crate::causal_target::{CausalTarget, CustomSpecOutput, SpeculativeStats, MAX
 use crate::lm_head::LM_VERIFY_TOPK;
 use crate::spec_driver::{
     ms_since, record_draft_round_stats, run_spec_loop, CommitAccounting, DraftRoundCtx,
-    DraftedBurst, SpecIndexes, SpecLoopState, SpecRoundSummary, SpecSession, VerifyCommit,
+    DraftedBurst, RoundReport, SpecIndexes, SpecLoopState, SpecSession, VerifyCommit,
 };
 use crate::EngineError;
 
@@ -242,7 +242,7 @@ impl SpecSession for (&mut InklingRunner, DsparkSpecState) {
         Ok(tok)
     }
 
-    fn on_spec_round_complete(&mut self, summary: &SpecRoundSummary, stats: &mut SpeculativeStats) {
+    fn on_spec_round_complete(&mut self, summary: &RoundReport, stats: &mut SpeculativeStats) {
         record_draft_round_stats(stats, summary.used_lookup, summary.k, summary.accepted);
     }
 }
