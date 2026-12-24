@@ -4,10 +4,14 @@ use crate::catalog::ComputeSink;
 use crate::error::{L0Error, L0Result};
 use crate::event::Event;
 use crate::hot_kernels::HotKernel;
-use crate::launch_args;
 use crate::ops_common::{
     ceil_div, check_moe_dims, check_moe_grouped_dims, clamp_split_k_pow2, wg_tiles_slm,
     SplitKPolicy,
+};
+use crate::pack::pod_abi::{
+    MoeDownReduceHcInjectParams, MoeGroupedDownStage1Params, MoeGroupedGateUpParams,
+    MoeRouter512Stage2MetaParams, MoeRouter512Stage2Params, MoeW4a16DownAccumHcInjectParams,
+    MoeW4a16DownMbHcInjectParams,
 };
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
@@ -371,16 +375,32 @@ impl MoeKernels<'_> {
         let (num_kg, sk, sk_idx, wg_tiles, num_n_tiles) =
             w4_down_geom(p.hidden, p.inter, p.split_k, 2)?;
         let (sh_mid, sh_qw, sh_sc) = p.shared_dn.unwrap_or((0, 0, 0));
+        let params = MoeW4a16DownAccumHcInjectParams {
+            x_mid: p.x_mid,
+            experts_qw: p.experts_qw,
+            experts_sc: p.experts_sc,
+            active_expert_ids: p.active_expert_ids,
+            active_expert_weights: p.active_expert_weights,
+            x_hc: p.x_hc,
+            mlp_post: p.mlp_post,
+            shared_out: p.shared_out.unwrap_or(0),
+            sh_post: p.sh_post.unwrap_or(0),
+            shared_mid: sh_mid,
+            shared_dn_qw: sh_qw,
+            shared_dn_sc: sh_sc,
+            expert_qw_stride: (p.hidden as u64) * (p.inter as u64) / 8,
+            expert_sc_stride: (p.hidden as u64) * (num_kg as u64),
+            num_k_groups: num_kg,
+            num_n_tiles,
+            num_active: p.num_active,
+            inter: p.inter,
+            hidden: p.hidden,
+            pad: 0,
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeW4a16DownAccumHcInject { sk_idx },
             1d((wg_tiles * 8 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
-            [
-                i32: num_kg, i32: num_n_tiles, i32: p.num_active, ptr: p.active_expert_ids,
-                ptr: p.active_expert_weights, ptr: p.x_mid, i32: p.inter, ptr: p.experts_qw,
-                u64: (p.hidden as u64) * (p.inter as u64) / 8, ptr: p.experts_sc,
-                u64: (p.hidden as u64) * (num_kg as u64), ptr: sh_mid, ptr: sh_qw, ptr: sh_sc,
-                opt: p.sh_post, ptr: p.mlp_post, opt: p.shared_out, i32: p.hidden, ptr: p.x_hc,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -405,14 +425,26 @@ impl MoeKernels<'_> {
             p.hidden
         );
         let (vec64, num_vec_tiles, local_w) = reduce_stage2_geom(p.hidden);
+        let params = MoeDownReduceHcInjectParams {
+            pair_out_half: p.pair_out_scratch,
+            tok_hot_cnt: p.tok_hot_cnt,
+            tok_hot_pair_ids: p.tok_hot_pair_ids,
+            x_hc: p.x_hc,
+            mlp_post: p.mlp_post,
+            shared_out: p.shared_out.unwrap_or(0),
+            sh_post: p.sh_post.unwrap_or(0),
+            num_tiles: num_vec_tiles,
+            m: p.m,
+            top_k: p.top_k,
+            hidden: p.hidden,
+            mlp_post_stride: p.mlp_post_stride,
+            sh_post_stride: p.sh_post_stride,
+            ..Default::default()
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeW4a16DownReduceStage2HcInject { vec64 },
             2d((local_w as u32, 1), (ceil_div(num_vec_tiles, local_w) as u32, p.m as u32)),
-            [
-                i32: num_vec_tiles, ptr: p.tok_hot_cnt, ptr: p.tok_hot_pair_ids, i32: p.top_k,
-                ptr: p.pair_out_scratch, i32: p.hidden, ptr: p.mlp_post, i32: p.mlp_post_stride,
-                opt: p.shared_out, opt: p.sh_post, i32: p.sh_post_stride, ptr: p.x_hc,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -432,15 +464,30 @@ impl MoeKernels<'_> {
         );
         let (num_kg, sk, sk_idx, _, num_n_tiles) = w4_down_geom(p.hidden, p.inter, p.split_k, 4)?;
         let wg_tiles = 16 / sk;
+        let params = MoeDownReduceHcInjectParams {
+            pair_out_half: p.pair_out_scratch,
+            tok_hot_cnt: p.tok_hot_cnt,
+            tok_hot_pair_ids: p.tok_hot_pair_ids,
+            x_hc: p.x_hc,
+            mlp_post: p.mlp_post,
+            shared_out: 0,
+            sh_post: p.sh_post,
+            shared_mid: p.shared_mid,
+            shared_dn_qw: p.shared_dn_qw,
+            shared_dn_sc: p.shared_dn_sc,
+            num_tiles: num_n_tiles,
+            num_k_groups: num_kg,
+            m: p.m,
+            top_k: p.top_k,
+            hidden: p.hidden,
+            inter: p.inter,
+            mlp_post_stride: p.mlp_post_stride,
+            sh_post_stride: p.sh_post_stride,
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeW4a16DownReduceStage2HcInjectSharedDn { sk_idx },
             1d((wg_tiles * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
-            [
-                i32: num_n_tiles, i32: num_kg, i32: p.m, ptr: p.shared_mid, i32: p.inter,
-                ptr: p.shared_dn_qw, ptr: p.shared_dn_sc, ptr: p.tok_hot_cnt, ptr: p.tok_hot_pair_ids,
-                i32: p.top_k, ptr: p.pair_out_scratch, i32: p.hidden, ptr: p.mlp_post,
-                i32: p.mlp_post_stride, ptr: p.sh_post, i32: p.sh_post_stride, ptr: p.x_hc,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -501,7 +548,7 @@ impl MoeKernels<'_> {
             sk_idx,
         };
         let (sh_mid, sh_qw, sh_sc) = p.shared_dn.unwrap_or((0, 0, 0));
-        let params = crate::pack::pod_abi::MoeW4a16DownMbHcInjectParams {
+        let params = MoeW4a16DownMbHcInjectParams {
             x_mid: p.x_mid,
             experts_qw: p.experts_qw,
             experts_sc: p.experts_sc,
@@ -697,19 +744,34 @@ impl MoeKernels<'_> {
         let wgs_per_group = ceil_div(num_tiles, 16);
         let active_kg = p.hidden / 32;
         let padded_kg = ceil_div(p.hidden, 64) * 2;
-        let qw_stride = (2 * num_tiles as u64) * (padded_kg as u64) * 64;
-        let sm_stride = (2 * num_tiles as u64) * (padded_kg as u64) * 32;
+        let params = MoeGroupedGateUpParams {
+            x: p.x,
+            experts_qw: p.experts_qw,
+            experts_sc: p.experts_sm,
+            group_slots: p.groups.slots,
+            group_tok_cnt: p.groups.tok_cnt,
+            group_tok_ids: p.groups.tok_ids,
+            group_pair_ids: p.groups.pair_ids,
+            out_mid: p.out_mid,
+            expert_qw_stride: (2 * num_tiles as u64) * (padded_kg as u64) * 64,
+            expert_sc_stride: (2 * num_tiles as u64) * (padded_kg as u64) * 32,
+            wgs_per_group,
+            m_chunks: 1,
+            num_groups: p.num_groups,
+            group_stride: p.group_stride,
+            num_tiles,
+            num_k_groups: active_kg,
+            padded_k_groups: padded_kg,
+            inter: p.inter,
+            hidden: p.hidden,
+            act_p0: if softcap { p.gate_cap } else { 0.0 },
+            act_p1: if softcap { p.up_cap } else { 0.0 },
+            ..Default::default()
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeW4a16G32AsymGateUpSwigluGrouped { softcap },
             1d(16, (p.num_groups * wgs_per_group) as u32),
-            [
-                i32: wgs_per_group, ptr: p.groups.slots, ptr: p.groups.tok_cnt, i32: num_tiles,
-                ptr: p.experts_qw, u64: qw_stride, ptr: p.experts_sm, u64: sm_stride,
-                i32: active_kg, i32: padded_kg, ptr: p.groups.tok_ids, i32: p.group_stride,
-                ptr: p.groups.pair_ids, i32: p.hidden, ptr: p.x,
-                if softcap => { f32: p.gate_cap, f32: p.up_cap },
-                ptr: p.out_mid, i32: p.inter,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -734,18 +796,32 @@ impl MoeKernels<'_> {
         let wgs_per_group = ceil_div(num_n_tiles, 16);
         let active_kg = p.inter / 32;
         let padded_kg = ceil_div(p.inter, 64) * 2;
-        let qw_stride = (num_n_tiles as u64) * (padded_kg as u64) * 64;
-        let sm_stride = (num_n_tiles as u64) * (padded_kg as u64) * 32;
+        let params = MoeGroupedDownStage1Params {
+            x_mid: p.x_mid,
+            experts_qw: p.experts_qw,
+            experts_sc: p.experts_sm,
+            group_slots: p.groups.slots,
+            group_tok_cnt: p.groups.tok_cnt,
+            group_pair_ids: p.groups.pair_ids,
+            group_tok_wts: p.groups.tok_wts,
+            pair_out_half: p.pair_out_half,
+            expert_qw_stride: (num_n_tiles as u64) * (padded_kg as u64) * 64,
+            expert_sc_stride: (num_n_tiles as u64) * (padded_kg as u64) * 32,
+            wgs_per_group,
+            m_chunks: 1,
+            num_groups: p.num_groups,
+            group_stride: p.group_stride,
+            num_n_tiles,
+            num_k_groups: active_kg,
+            padded_k_groups: padded_kg,
+            hidden: p.hidden,
+            inter: p.inter,
+            ..Default::default()
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeW4a16G32AsymDownGroupedStage1,
             1d(16, (p.num_groups * wgs_per_group) as u32),
-            [
-                i32: wgs_per_group, ptr: p.groups.slots, ptr: p.groups.tok_cnt, i32: num_n_tiles,
-                ptr: p.experts_qw, u64: qw_stride, ptr: p.experts_sm, u64: sm_stride,
-                i32: active_kg, i32: padded_kg, ptr: p.groups.pair_ids, i32: p.group_stride,
-                ptr: p.groups.tok_wts, i32: p.inter, ptr: p.x_mid, ptr: p.pair_out_half,
-                i32: p.hidden,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -809,11 +885,10 @@ impl MoeKernels<'_> {
         dispatch_kernel!(
             self.0, sink,
             hot: HotKernel::MoeW4a16GateUpSwiglu { sk_idx: HotKernel::moe_gu_sk_idx(sk).unwrap_or(0), softcap },
-            schemas(schemas),
             1d(wg_tiles * sk, ceil_div(total_tiles, wg_tiles)),
             [i32: num_tiles, i32: total_tiles, ptr: active_expert_ids, i32: num_kg, ptr: experts_qw,
-             u64s(schemas): ((2 * inter) as u64 / 16) * (num_kg as u64) * 256,
-             ptr: experts_sc, u64s(schemas): ((2 * inter) as u64) * (num_kg as u64), ptr: x,
+             u64: ((2 * inter) as u64 / 16) * (num_kg as u64) * 256,
+             ptr: experts_sc, u64: ((2 * inter) as u64) * (num_kg as u64), ptr: x,
              if softcap => { f32: gate_cap, f32: up_cap }, ptr: out_mid, i32: inter]
         )
     }
@@ -851,69 +926,61 @@ impl MoeKernels<'_> {
         );
         let softcap = gate_cap > 0.0 || up_cap > 0.0;
         let (num_kg, num_tiles) = (hidden / group_size, inter / 16);
-        let qw_stride =
-            ((2 * inter) as u64 / 16) * (num_kg as u64) * if is_w3a16 { 96 } else { 256 };
-        let sc_stride = ((2 * inter) as u64) * (num_kg as u64);
-
-        if num_groups > 128 {
+        let (key, wgs_per_group, k_merge) = if num_groups > 128 {
             let key = if is_w3a16 {
                 HotKernel::MoeW3a16GateUpSwigluXmx { softcap }
             } else {
                 HotKernel::MoeW4a16GateUpSwigluXmx { softcap }
             };
-            let wgs_per_bundle = ceil_div(num_tiles, 4);
-            return dispatch_kernel!(
-                self.0, sink, hot: key, schemas(schemas),
-                1d(16, num_groups * wgs_per_bundle),
-                [i32: wgs_per_bundle, i32: 1, ptr: group_slots, ptr: group_tok_cnt, i32: 8, i32: num_groups,
-                 ptr: x, ptr: experts_qw, u64s(schemas): qw_stride, ptr: experts_sc, u64s(schemas): sc_stride,
-                 ptr: group_tok_ids, ptr: group_pair_ids, ptr: out_mid, i32: 8, i32: num_tiles, i32: num_kg,
-                 i32: inter, i32: hidden, if softcap => { f32: gate_cap, f32: up_cap }]
-            );
-        }
-
-        let sk = if (num_kg % 8) == 0 {
-            8
-        } else if (num_kg % 4) == 0 {
-            4
+            (key, ceil_div(num_tiles, 4), 8)
         } else {
-            1
+            let sk = if (num_kg % 8) == 0 {
+                8
+            } else if (num_kg % 4) == 0 {
+                4
+            } else {
+                1
+            };
+            let sk_idx = HotKernel::moe_gu_sk_idx(sk).unwrap_or(0);
+            let key = if is_w3a16 {
+                HotKernel::MoeW3a16GateUpSwigluGrouped { sk_idx, softcap }
+            } else {
+                HotKernel::MoeW4a16GateUpSwigluGrouped { sk_idx, softcap }
+            };
+            let wg_tiles = if sk == 1 { 16 } else { 16 / sk };
+            (key, ceil_div(num_tiles, wg_tiles), 0)
         };
-        let sk_idx = HotKernel::moe_gu_sk_idx(sk).unwrap_or(0);
-        let key = if is_w3a16 {
-            HotKernel::MoeW3a16GateUpSwigluGrouped { sk_idx, softcap }
-        } else {
-            HotKernel::MoeW4a16GateUpSwigluGrouped { sk_idx, softcap }
+        let params = MoeGroupedGateUpParams {
+            x,
+            experts_qw,
+            experts_sc,
+            group_slots,
+            group_tok_cnt,
+            group_tok_ids,
+            group_pair_ids,
+            out_mid,
+            expert_qw_stride: ((2 * inter) as u64 / 16)
+                * (num_kg as u64)
+                * if is_w3a16 { 96 } else { 256 },
+            expert_sc_stride: ((2 * inter) as u64) * (num_kg as u64),
+            wgs_per_group,
+            m_chunks: 1,
+            k_merge,
+            num_groups,
+            group_stride: 8,
+            num_tiles,
+            num_k_groups: num_kg,
+            inter,
+            hidden,
+            act_p0: if softcap { gate_cap } else { 0.0 },
+            act_p1: if softcap { up_cap } else { 0.0 },
+            ..Default::default()
         };
-        let kernel = self.0.hot_kernel(key)?;
-        let schemas = kernel.arg_schemas();
-        let wg_tiles = if sk == 1 { 16 } else { 16 / sk };
-        let wgs_per_group = ceil_div(num_tiles, wg_tiles);
-        let has_num_groups = schemas.len() == 16 + 2 * usize::from(softcap);
-        let args = if has_num_groups {
-            launch_args![
-                i32: wgs_per_group, ptr: group_slots, ptr: group_tok_cnt, i32: num_groups, ptr: x,
-                ptr: experts_qw, u64s(schemas): qw_stride, ptr: experts_sc, u64s(schemas): sc_stride,
-                ptr: group_tok_ids, ptr: group_pair_ids, ptr: out_mid, i32: num_tiles, i32: num_kg,
-                i32: inter, i32: hidden, if softcap => { f32: gate_cap, f32: up_cap },
-            ]
-        } else if !is_w3a16 {
-            launch_args![
-                i32: wgs_per_group, ptr: group_slots, ptr: group_tok_cnt, i32: num_tiles,
-                ptr: experts_qw, u64s(schemas): qw_stride, ptr: experts_sc, u64s(schemas): sc_stride,
-                i32: num_kg, ptr: group_tok_ids, ptr: group_pair_ids,
-                if softcap => { f32: gate_cap, f32: up_cap },
-                ptr: out_mid, i32: inter, ptr: x, i32: hidden,
-            ]
-        } else {
-            launch_args![
-                i32: wgs_per_group, ptr: group_slots, ptr: group_tok_cnt, i32: num_tiles,
-                ptr: experts_qw, u64s(schemas): qw_stride, ptr: experts_sc, u64s(schemas): sc_stride,
-                i32: num_kg, ptr: group_tok_ids, ptr: group_pair_ids, ptr: x, i32: hidden,
-                if softcap => { f32: gate_cap, f32: up_cap }, ptr: out_mid, i32: inter,
-            ]
-        };
-        sink.exec_1d(kernel, 16, (num_groups * wgs_per_group) as u32, &args)
+        dispatch_kernel!(
+            self.0, sink, hot: key,
+            1d(16, num_groups * wgs_per_group),
+            [pod: &params.to_le_bytes()]
+        )
     }
 
     #[expect(
@@ -941,53 +1008,63 @@ impl MoeKernels<'_> {
             return Ok(());
         }
         let (num_n_tiles, num_kg) = (hidden / 16, inter / if is_w3a16 { 64 } else { 128 });
-        let qw_stride = (num_n_tiles as u64) * (num_kg as u64) * if is_w3a16 { 96 } else { 256 };
-        let sc_stride = (hidden as u64) * (num_kg as u64);
-
-        if m > 8 {
+        let (key, local_x, wgs_per_group, k_merge) = if m > 8 {
             let key = if is_w3a16 {
                 HotKernel::MoeW3a16DownGroupedXmxStage1
             } else {
                 HotKernel::MoeW4a16DownGroupedXmxStage1
             };
-            let wgs_per_bundle = ceil_div(num_n_tiles, 16);
-            return dispatch_kernel!(
-                self.0, sink, hot: key, schemas(schemas),
-                1d(16, num_groups * wgs_per_bundle),
-                [i32: wgs_per_bundle, i32: 1, ptr: group_slots, ptr: group_tok_cnt, i32: 4,
-                 i32: num_groups, i32: num_n_tiles, ptr: group_pair_ids, i32: 8, i32: inter,
-                 ptr: experts_qw, u64s(schemas): qw_stride, ptr: experts_sc, u64s(schemas): sc_stride,
-                 i32: num_kg, ptr: x_mid, ptr: group_tok_wts, ptr: pair_out_scratch, i32: hidden]
-            );
-        }
-
-        let sk = if (num_kg % 4) == 0 && num_kg >= 8 {
-            4
-        } else if !is_w3a16 && (num_kg % 5) == 0 {
-            5
-        } else if num_kg >= 4 {
-            2
+            (key, 16, ceil_div(num_n_tiles, 16), 4)
         } else {
-            1
+            let sk = if (num_kg % 4) == 0 && num_kg >= 8 {
+                4
+            } else if !is_w3a16 && (num_kg % 5) == 0 {
+                5
+            } else if num_kg >= 4 {
+                2
+            } else {
+                1
+            };
+            let key = if is_w3a16 {
+                HotKernel::MoeW3a16DownGroupedStage1 {
+                    sk_idx: HotKernel::moe_dn_sk_idx(sk).unwrap_or(0),
+                }
+            } else {
+                HotKernel::MoeW4a16DownGroupedStage1 {
+                    sk_idx: HotKernel::moe_dn_grp_sk_idx(sk).unwrap_or(0),
+                }
+            };
+            let wg_tiles = if sk == 5 { 4 } else { 16 / sk };
+            (key, wg_tiles * sk, ceil_div(num_n_tiles, wg_tiles), 0)
         };
-        let key = if is_w3a16 {
-            HotKernel::MoeW3a16DownGroupedStage1 {
-                sk_idx: HotKernel::moe_dn_sk_idx(sk).unwrap_or(0),
-            }
-        } else {
-            HotKernel::MoeW4a16DownGroupedStage1 {
-                sk_idx: HotKernel::moe_dn_grp_sk_idx(sk).unwrap_or(0),
-            }
+        let params = MoeGroupedDownStage1Params {
+            x_mid,
+            experts_qw,
+            experts_sc,
+            group_slots,
+            group_tok_cnt,
+            group_pair_ids,
+            group_tok_wts,
+            pair_out_half: pair_out_scratch,
+            expert_qw_stride: (num_n_tiles as u64)
+                * (num_kg as u64)
+                * if is_w3a16 { 96 } else { 256 },
+            expert_sc_stride: (hidden as u64) * (num_kg as u64),
+            wgs_per_group,
+            m_chunks: 1,
+            k_merge,
+            num_groups,
+            group_stride: 8,
+            num_n_tiles,
+            num_k_groups: num_kg,
+            hidden,
+            inter,
+            ..Default::default()
         };
-        let wg_tiles = if sk == 5 { 4 } else { 16 / sk };
-        let wgs_per_group = ceil_div(num_n_tiles, wg_tiles);
         dispatch_kernel!(
-            self.0, sink, hot: key, schemas(schemas),
-            1d(wg_tiles * sk, num_groups * wgs_per_group),
-            [i32: wgs_per_group, ptr: group_slots, ptr: group_tok_cnt, i32: num_n_tiles,
-             ptr: experts_qw, u64s(schemas): qw_stride, ptr: experts_sc, u64s(schemas): sc_stride,
-             i32: num_kg, ptr: group_pair_ids, ptr: group_tok_wts, ptr: x_mid, i32: inter,
-             ptr: pair_out_scratch, i32: hidden]
+            self.0, sink, hot: key,
+            1d(local_x, num_groups * wgs_per_group),
+            [pod: &params.to_le_bytes()]
         )
     }
 
@@ -1336,7 +1413,7 @@ impl MoeKernels<'_> {
             shared_gu,
             m,
         )?;
-        let params = crate::pack::pod_abi::MoeRouter512Stage2Params {
+        let params = MoeRouter512Stage2Params {
             x,
             logits_scratch,
             out_ids,
@@ -1441,7 +1518,7 @@ impl MoeKernels<'_> {
             }
         };
         let do_shared = out_shared_hc_post.is_some() && mlp_hc_post.is_some();
-        let params = crate::pack::pod_abi::MoeRouter512Stage2MetaParams {
+        let params = MoeRouter512Stage2MetaParams {
             x,
             logits_scratch,
             out_ids,
@@ -1561,12 +1638,11 @@ impl MoeKernels<'_> {
         dispatch_kernel!(
             self.0, sink,
             hot: HotKernel::MoeW3a16DownAccum { sk_idx: HotKernel::moe_dn_sk_idx(sk).unwrap_or(0) },
-            schemas(schemas),
             1d(wg_tiles * 8 * sk, ceil_div(num_n_tiles, wg_tiles)),
             [i32: num_kg, i32: num_n_tiles, i32: num_active, ptr: active_expert_ids,
              ptr: active_expert_weights, ptr: x_mid, i32: inter, ptr: experts_qw,
-             u64s(schemas): ((hidden as u64) / 16) * (num_kg as u64) * 96,
-             ptr: experts_sc, u64s(schemas): (hidden as u64) * (num_kg as u64), opt: residual_add, ptr: y]
+             u64: ((hidden as u64) / 16) * (num_kg as u64) * 96,
+             ptr: experts_sc, u64: (hidden as u64) * (num_kg as u64), opt: residual_add, ptr: y]
         )
     }
 }

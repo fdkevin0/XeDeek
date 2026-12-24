@@ -41,14 +41,33 @@ inline sycl::event launch_moe_down_accum_hc_inject_impl(
 
   const int num_n_tiles = hidden / kTileN;
   const int num_wgs = (num_n_tiles + kWgTiles - 1) / kWgTiles;
-  const int num_k_groups = inter / kGroup;
-  const size_t expert_qw_stride = W4A16MoeTrait::qweight_u32_count(hidden, inter);
-  const size_t expert_sc_stride = W4A16MoeTrait::scale_f16_count(hidden, inter);
+  const ::xedeek::MoeW4a16DownAccumHcInjectParams p{
+      x_mid,
+      experts_qw,
+      experts_sc,
+      active_expert_ids,
+      active_expert_weights,
+      x_hc,
+      mlp_post,
+      shared_out,
+      sh_post,
+      shared_mid,
+      shared_dn_qw,
+      shared_dn_sc,
+      W4A16MoeTrait::qweight_u32_count(hidden, inter),
+      W4A16MoeTrait::scale_f16_count(hidden, inter),
+      inter / kGroup,
+      num_n_tiles,
+      num_active,
+      inter,
+      hidden,
+      0u,
+  };
 
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
                         sycl::range<1>(kLocal)),
-      [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmBytes>();
 
         const int wg_id = static_cast<int>(item.get_group(0));
@@ -60,87 +79,23 @@ inline sycl::event launch_moe_down_accum_hc_inject_impl(
         const int nt = wg_id * kWgTiles + local_nt;
 
         esimd::simd<float, kTileN> acc[1] = {moe_down_m1_accum_loop<W4A16MoeTrait, SPLIT_K>(
-            nt, e_tid, s, num_k_groups, num_n_tiles, num_active, active_expert_ids,
-            active_expert_weights, x_mid, inter, experts_qw, expert_qw_stride, experts_sc,
-            expert_sc_stride)};
+            nt, e_tid, s, p.num_k_groups, p.num_n_tiles, p.num_active, p.active_expert_ids,
+            p.active_expert_weights, static_cast<const sycl::half*>(p.x_mid), p.inter, p.experts_qw,
+            p.expert_qw_stride, static_cast<const sycl::half*>(p.experts_sc), p.expert_sc_stride)};
 
         moe_w4a16_folded_shared_dn_hc_epilogue<1, SPLIT_K>(
-            lid, local_nt, rem, nt, num_n_tiles, num_k_groups, inter, acc, shared_mid, shared_dn_qw,
-            shared_dn_sc, sh_post, mlp_post, 0, shared_out, 0, hidden, x_hc);
+            lid, local_nt, rem, nt, p.num_n_tiles, p.num_k_groups, p.inter, acc,
+            static_cast<const sycl::half*>(p.shared_mid), p.shared_dn_qw,
+            static_cast<const sycl::half*>(p.shared_dn_sc), p.sh_post, p.mlp_post, 0,
+            static_cast<const sycl::half*>(p.shared_out), 0, p.hidden,
+            static_cast<sycl::half*>(p.x_hc));
       });
 }
 
 }  // namespace
 
-template <int SPLIT_K, bool SOFTCAP>
-inline sycl::event launch_moe_gate_up_swiglu_grouped_impl(
-    sycl::queue& q, const sycl::half* x, const uint32_t* experts_qw, const sycl::half* experts_sc,
-    const int32_t* group_slots, const int32_t* group_tok_cnt, const int32_t* group_tok_ids,
-    const int32_t* group_pair_ids, sycl::half* out_mid, int num_groups, int inter, int hidden,
-    float gate_cap, float up_cap) {
-  static_assert(SPLIT_K == 1 || SPLIT_K == 4 || SPLIT_K == 8,
-                "Grouped W4A16 gate_up SPLIT_K must be 1, 4, or 8");
-  constexpr int kTileN = W4A16MoeTrait::kTileN;
-  constexpr int kGroup = W4A16MoeTrait::kGroup;
-  constexpr int kWgTiles = (SPLIT_K == 1) ? 16 : (16 / SPLIT_K);
-  constexpr int kLocal = kWgTiles * SPLIT_K;
-
-  const int num_tiles = inter / kTileN;
-  const int wgs_per_group = (num_tiles + kWgTiles - 1) / kWgTiles;
-  const int num_wgs = num_groups * wgs_per_group;
-  const int num_k_groups = hidden / kGroup;
-  const size_t expert_qw_stride = W4A16MoeTrait::qweight_u32_count(2 * inter, hidden);
-  const size_t expert_sc_stride = W4A16MoeTrait::scale_f16_count(2 * inter, hidden);
-
-  return q.parallel_for(
-      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
-                        sycl::range<1>(kLocal)),
-      [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-        if constexpr (SPLIT_K >= 4) {
-          if constexpr (SOFTCAP) {
-            moe_gate_up_swiglu_grouped_kernel<W4A16MoeTrait, SPLIT_K, true>(
-                item, wgs_per_group, group_slots, group_tok_cnt, num_groups, x, experts_qw,
-                expert_qw_stride, experts_sc, expert_sc_stride, group_tok_ids, group_pair_ids,
-                out_mid, num_tiles, num_k_groups, inter, hidden, gate_cap, up_cap);
-          } else {
-            moe_gate_up_swiglu_grouped_kernel<W4A16MoeTrait, SPLIT_K, false>(
-                item, wgs_per_group, group_slots, group_tok_cnt, num_groups, x, experts_qw,
-                expert_qw_stride, experts_sc, expert_sc_stride, group_tok_ids, group_pair_ids,
-                out_mid, num_tiles, num_k_groups, inter, hidden, 0.0f, 0.0f);
-          }
-        } else {
-          // Preserve exact baseline capture order for SPLIT_K == 1 (no num_groups capture).
-          const int wpg = wgs_per_group;
-          const int32_t* gs = group_slots;
-          const int32_t* gtc = group_tok_cnt;
-          const int nt = num_tiles;
-          const uint32_t* eqw = experts_qw;
-          const size_t eqs = expert_qw_stride;
-          const sycl::half* esc = experts_sc;
-          const size_t ess = expert_sc_stride;
-          const int nkg = num_k_groups;
-          const int32_t* gt_ids = group_tok_ids;
-          const int32_t* gpi = group_pair_ids;
-          if constexpr (SOFTCAP) {
-            const float gc = gate_cap;
-            const float uc = up_cap;
-            sycl::half* om = out_mid;
-            const int it = inter;
-            moe_gate_up_swiglu_grouped_kernel<W4A16MoeTrait, SPLIT_K, true>(
-                item, wpg, gs, gtc, 0, x, eqw, eqs, esc, ess, gt_ids, gpi, om, nt, nkg, it, hidden,
-                gc, uc);
-          } else {
-            sycl::half* om = out_mid;
-            const int it = inter;
-            moe_gate_up_swiglu_grouped_kernel<W4A16MoeTrait, SPLIT_K, false>(
-                item, wpg, gs, gtc, 0, x, eqw, eqs, esc, ess, gt_ids, gpi, om, nt, nkg, it, hidden,
-                0.0f, 0.0f);
-          }
-        }
-      });
-}
-
-XEDEEK_DEFINE_MOE_GROUPED_LAUNCHERS(W4A16MoeTrait, launch_moe_w4a16_gate_up_swiglu_xmx_impl,
+XEDEEK_DEFINE_MOE_GROUPED_LAUNCHERS(W4A16MoeTrait, launch_moe_gate_up_swiglu_grouped_impl,
+                                    launch_moe_w4a16_gate_up_swiglu_xmx_impl,
                                     launch_moe_w4a16_down_grouped_stage1,
                                     launch_moe_w4a16_down_grouped_xmx_stage1,
                                     launch_moe_w4a16_down_reduce_stage2)
@@ -153,15 +108,21 @@ inline sycl::event launch_moe_w4a16_down_reduce_stage2_hc_inject_impl(
     int hidden) {
   const int num_vec_tiles = hidden / VEC_W;
   const int red_wgs = (num_vec_tiles + LOCAL_W - 1) / LOCAL_W;
-  return q.parallel_for(
-      sycl::nd_range<2>(
-          sycl::range<2>(static_cast<size_t>(m), static_cast<size_t>(red_wgs) * LOCAL_W),
-          sycl::range<2>(1, LOCAL_W)),
-      [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
-        moe_down_reduce_stage2_hc_inject_kernel<VEC_W>(
-            item, num_vec_tiles, tok_hot_cnt, tok_hot_pair_ids, top_k, pair_out_half, hidden,
-            mlp_post, mlp_post_stride, shared_out, sh_post, sh_post_stride, x_hc);
-      });
+  const ::xedeek::MoeDownReduceHcInjectParams p{
+      pair_out_half, tok_hot_cnt, tok_hot_pair_ids, x_hc,           mlp_post, shared_out, sh_post,
+      nullptr,       nullptr,     nullptr,          num_vec_tiles,  0,        m,          top_k,
+      hidden,        0,           mlp_post_stride,  sh_post_stride,
+  };
+  return q.parallel_for(sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(m),
+                                                         static_cast<size_t>(red_wgs) * LOCAL_W),
+                                          sycl::range<2>(1, LOCAL_W)),
+                        [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+                          moe_down_reduce_stage2_hc_inject_kernel<VEC_W>(
+                              item, p.num_tiles, p.tok_hot_cnt, p.tok_hot_pair_ids, p.top_k,
+                              static_cast<const sycl::half*>(p.pair_out_half), p.hidden, p.mlp_post,
+                              p.mlp_post_stride, static_cast<const sycl::half*>(p.shared_out),
+                              p.sh_post, p.sh_post_stride, static_cast<sycl::half*>(p.x_hc));
+                        });
 }
 
 template <int SPLIT_K>
@@ -180,53 +141,71 @@ inline sycl::event launch_moe_w4a16_down_reduce_stage2_hc_inject_shared_dn_impl(
 
   const int num_n_tiles = hidden / kTileN;
   const int num_wgs = (num_n_tiles + kWgTiles - 1) / kWgTiles;
-  const int num_k_groups = inter / kGroup;
+  const ::xedeek::MoeDownReduceHcInjectParams p{
+      pair_out_half,
+      tok_hot_cnt,
+      tok_hot_pair_ids,
+      x_hc,
+      mlp_post,
+      nullptr,
+      sh_post,
+      shared_mid,
+      shared_dn_qw,
+      shared_dn_sc,
+      num_n_tiles,
+      inter / kGroup,
+      m,
+      top_k,
+      hidden,
+      inter,
+      mlp_post_stride,
+      sh_post_stride,
+  };
 
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
                         sycl::range<1>(kLocal)),
-      [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
         if constexpr (SPLIT_K > 1) {
           esimd::slm_init<kSlmBytes>();
         }
-        // Capture num_n_tiles before num_k_groups to match L0 ABI.
-        const int nnt = num_n_tiles;
         int lid = 0, local_nt = 0, s = 0, nt = 0, kg_begin = 0, kg_end = 0;
-        splitk_tile_bounds<SPLIT_K, kWgTiles>(item, num_k_groups, lid, local_nt, s, nt, kg_begin,
+        splitk_tile_bounds<SPLIT_K, kWgTiles>(item, p.num_k_groups, lid, local_nt, s, nt, kg_begin,
                                               kg_end);
-        const bool valid_tile = (nt < nnt);
+        const bool valid_tile = (nt < p.num_tiles);
 
         esimd::simd<float, 4 * kTileN> sp = 0.0f;
         if (valid_tile && kg_begin < kg_end) {
-          const size_t tile_w_base = static_cast<size_t>(nt) * num_k_groups * 256u;
-          const size_t tile_s_base = static_cast<size_t>(nt) * num_k_groups * kTileN;
-          const int eff_m = (m >= 4) ? 4 : m;
-          dispatch_down_range_bn<W4A16MoeTrait>(
-              eff_m, shared_mid, inter, 0, (m > 1) ? 1 : 0, (m > 2) ? 2 : 0, (m > 3) ? 3 : 0,
-              shared_dn_qw, shared_dn_sc, tile_w_base, tile_s_base, kg_begin, kg_end, sp);
+          const size_t tile_w_base = static_cast<size_t>(nt) * p.num_k_groups * 256u;
+          const size_t tile_s_base = static_cast<size_t>(nt) * p.num_k_groups * kTileN;
+          const int eff_m = (p.m >= 4) ? 4 : p.m;
+          dispatch_down_range_bn<W4A16MoeTrait>(eff_m, static_cast<const sycl::half*>(p.shared_mid),
+                                                p.inter, 0, (p.m > 1) ? 1 : 0, (p.m > 2) ? 2 : 0,
+                                                (p.m > 3) ? 3 : 0, p.shared_dn_qw,
+                                                static_cast<const sycl::half*>(p.shared_dn_sc),
+                                                tile_w_base, tile_s_base, kg_begin, kg_end, sp);
         }
 
         auto reduce_and_inject_tok =
             [&](int r, const esimd::simd<float, kTileN>& sh_v) SYCL_ESIMD_FUNCTION {
               const int col = nt * kTileN;
-              const int32_t* thc = tok_hot_cnt;
-              const int32_t* thp = tok_hot_pair_ids;
-              const int tk = top_k;
-              const esimd::simd<float, kTileN> moe_sum =
-                  reduce_tok_hot_pairs<kTileN, true>(pair_out_half, thc, thp, r, tk, hidden, col);
-              const size_t h_stride = static_cast<size_t>(hidden);
+              const esimd::simd<float, kTileN> moe_sum = reduce_tok_hot_pairs<kTileN, true>(
+                  static_cast<const sycl::half*>(p.pair_out_half), p.tok_hot_cnt,
+                  p.tok_hot_pair_ids, r, p.top_k, p.hidden, col);
+              const size_t h_stride = static_cast<size_t>(p.hidden);
               const esimd::simd<float, 4> mp = esimd::block_load<float, 4>(
-                  mlp_post + static_cast<size_t>(r) * static_cast<size_t>(mlp_post_stride),
+                  p.mlp_post + static_cast<size_t>(r) * static_cast<size_t>(p.mlp_post_stride),
                   kMetaProps);
               const esimd::simd<float, 4> sp_w = esimd::block_load<float, 4>(
-                  sh_post + static_cast<size_t>(r) * static_cast<size_t>(sh_post_stride),
+                  p.sh_post + static_cast<size_t>(r) * static_cast<size_t>(p.sh_post_stride),
                   kMetaProps);
-              hc4_dual_inject_vec<kTileN>(x_hc + static_cast<size_t>(r) * h_stride * 4u + col,
-                                          h_stride, mp, moe_sum, true, sp_w, sh_v);
+              hc4_dual_inject_vec<kTileN>(
+                  static_cast<sycl::half*>(p.x_hc) + static_cast<size_t>(r) * h_stride * 4u + col,
+                  h_stride, mp, moe_sum, true, sp_w, sh_v);
             };
 
         slm_reduce_rows_splitk<4, SPLIT_K>(
-            lid, local_nt, s, valid_tile, m, false,
+            lid, local_nt, s, valid_tile, p.m, false,
             [&](int r) XEDEEK_ESIMD_LAMBDA { return sp.select<kTileN, 1>(r * kTileN); },
             reduce_and_inject_tok);
       });

@@ -8,6 +8,9 @@ use crate::moe_ops::{MoeDownReduceArgs, MoeGroupBufs, MoeKernels};
 use crate::ops_common::{
     ceil_div, check_moe_dims, check_moe_grouped_dims, wg_tiles_slm, SplitKPolicy,
 };
+use crate::pack::pod_abi::{
+    MoeDownSconvResParams, MoeGroupedDownStage1Params, MoeGroupedGateUpParams,
+};
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
 define_args! {
@@ -230,17 +233,31 @@ impl Nvfp4Kernels<'_> {
         )?;
         let (num_kb, sk, sk_idx, wg_tiles, num_n_tiles) =
             nvfp4_down_geometry(p.hidden, p.inter, p.split_k);
+        let params = MoeDownSconvResParams {
+            x_mid: p.x_mid,
+            experts_qw: p.experts_qw,
+            experts_sc: p.experts_sc,
+            experts_global_scales: p.experts_global_scales,
+            active_expert_ids: p.active_expert_ids,
+            active_expert_weights: p.active_expert_weights,
+            w_static: a.w_static,
+            ring: a.ring,
+            res_in: p.residual_add.unwrap_or(0),
+            out: p.y,
+            pos_dev: a.pos_dev.unwrap_or(0),
+            expert_qw_stride: (p.hidden as u64) * (p.inter as u64) / 8,
+            expert_sc_stride: (p.hidden as u64) * ((p.inter / 16) as u64),
+            num_k_groups: num_kb,
+            num_n_tiles,
+            num_active: p.num_active,
+            hidden: p.hidden,
+            inter: p.inter,
+            pos_imm: a.pos_imm,
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeNvfp4DownSconvRes { sk_idx },
             1d((wg_tiles * 8 * sk) as u32, ceil_div(num_n_tiles, wg_tiles) as u32),
-            [
-                i32: num_kb, i32: num_n_tiles, i32: p.num_active, ptr: p.active_expert_ids,
-                ptr: p.active_expert_weights, ptr: p.experts_global_scales, ptr: p.x_mid, i32: p.inter,
-                ptr: p.experts_qw, u64: (p.hidden as u64) * (p.inter as u64) / 8,
-                ptr: p.experts_sc, u64: (p.hidden as u64) * ((p.inter / 16) as u64),
-                opt: a.pos_dev, i32: a.pos_imm, ptr: a.ring, i32: p.hidden, ptr: a.w_static,
-                opt: p.residual_add, ptr: p.y,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -264,18 +281,34 @@ impl Nvfp4Kernels<'_> {
         let softcap = p.gate_cap > 0.0 || p.up_cap > 0.0;
         let num_tiles = p.inter / 16;
         let wgs_per_group = ceil_div(num_tiles, 16);
+        let params = MoeGroupedGateUpParams {
+            x: p.x,
+            experts_qw: p.experts_qw,
+            experts_sc: p.experts_sc,
+            experts_global_scales: p.experts_global_scales,
+            group_slots: p.groups.slots,
+            group_tok_cnt: p.groups.tok_cnt,
+            group_tok_ids: p.groups.tok_ids,
+            group_pair_ids: p.groups.pair_ids,
+            out_mid: p.out_mid,
+            expert_qw_stride: ((2 * p.inter) as u64) * (p.hidden as u64) / 8,
+            expert_sc_stride: ((2 * p.inter) as u64) * ((p.hidden / 16) as u64),
+            wgs_per_group,
+            m_chunks: 1,
+            num_groups: p.num_groups,
+            group_stride: p.group_stride,
+            num_tiles,
+            num_k_groups: p.hidden / 64,
+            inter: p.inter,
+            hidden: p.hidden,
+            act_p0: if softcap { p.gate_cap } else { 0.0 },
+            act_p1: if softcap { p.up_cap } else { 0.0 },
+            ..Default::default()
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeNvfp4GateUpSwigluGrouped { softcap },
             1d(16, (p.num_groups * wgs_per_group) as u32),
-            [
-                i32: wgs_per_group, ptr: p.groups.slots, ptr: p.groups.tok_cnt, i32: num_tiles,
-                ptr: p.experts_qw, u64: ((2 * p.inter) as u64) * (p.hidden as u64) / 8,
-                ptr: p.experts_sc, u64: ((2 * p.inter) as u64) * ((p.hidden / 16) as u64),
-                ptr: p.experts_global_scales, i32: p.hidden / 64, ptr: p.groups.tok_ids,
-                i32: p.group_stride, ptr: p.groups.pair_ids, i32: p.hidden, ptr: p.x,
-                if softcap => { f32: p.gate_cap, f32: p.up_cap },
-                ptr: p.out_mid, i32: p.inter,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -298,17 +331,32 @@ impl Nvfp4Kernels<'_> {
         )?;
         let num_n_tiles = p.hidden / 16;
         let wgs_per_group = ceil_div(num_n_tiles, 16);
+        let params = MoeGroupedDownStage1Params {
+            x_mid: p.x_mid,
+            experts_qw: p.experts_qw,
+            experts_sc: p.experts_sc,
+            experts_global_scales: p.experts_global_scales,
+            group_slots: p.groups.slots,
+            group_tok_cnt: p.groups.tok_cnt,
+            group_pair_ids: p.groups.pair_ids,
+            group_tok_wts: p.groups.tok_wts,
+            pair_out_half: p.pair_out_half,
+            expert_qw_stride: (p.hidden as u64) * (p.inter as u64) / 8,
+            expert_sc_stride: (p.hidden as u64) * ((p.inter / 16) as u64),
+            wgs_per_group,
+            m_chunks: 1,
+            num_groups: p.num_groups,
+            group_stride: p.group_stride,
+            num_n_tiles,
+            num_k_groups: p.inter / 64,
+            hidden: p.hidden,
+            inter: p.inter,
+            ..Default::default()
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::MoeNvfp4DownGroupedStage1,
             1d(16, (p.num_groups * wgs_per_group) as u32),
-            [
-                i32: wgs_per_group, ptr: p.groups.slots, ptr: p.groups.tok_cnt, i32: num_n_tiles,
-                ptr: p.experts_qw, u64: (p.hidden as u64) * (p.inter as u64) / 8,
-                ptr: p.experts_sc, u64: (p.hidden as u64) * ((p.inter / 16) as u64),
-                ptr: p.experts_global_scales, i32: p.inter / 64, ptr: p.groups.pair_ids,
-                i32: p.group_stride, ptr: p.groups.tok_wts, i32: p.inter, ptr: p.x_mid,
-                ptr: p.pair_out_half, i32: p.hidden,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }

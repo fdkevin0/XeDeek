@@ -12,19 +12,39 @@ sycl::event launch_inkling_depth_norm(sycl::queue& q, const sycl::half* x, const
                                       const float* norm1, const float* norm2, sycl::half* out0,
                                       sycl::half* out1, sycl::half* out2, sycl::half* partial_out,
                                       int n_out, int hidden, float eps, int batch_m) {
-  if (hidden == 2304 && n_blocks >= 0 && n_blocks <= 4) {
-    constexpr int kThreads = 36;
-    constexpr int kVec = 64;
-    constexpr int kMaxCand = 5;
-    constexpr int kSlmStride = 40;
-    constexpr uint32_t kOffSq = 0u;
-    constexpr uint32_t kOffDot = kSlmStride * sizeof(float);
-    constexpr uint32_t kOffAlpha = kOffDot + kMaxCand * kSlmStride * sizeof(float);
-    constexpr uint32_t kSlmBytes = kOffAlpha + 8u * sizeof(float);
+  const float inv_hidden = 1.0f / static_cast<float>(hidden);
+  const float inv_sqrt_hidden = 1.0f / std::sqrt(static_cast<float>(hidden));
+  const ::xedeek::InklingDepthNormParams p{
+      x,
+      blocks,
+      queries,
+      norm0,
+      norm1,
+      norm2,
+      out0,
+      out1,
+      out2,
+      partial_out,
+      static_cast<uint64_t>(batch_m) * static_cast<uint64_t>(hidden),
+      n_blocks,
+      n_out,
+      hidden,
+      hidden / 32,
+      inv_hidden,
+      inv_sqrt_hidden,
+      eps,
+      0u,
+  };
 
-    const float inv_hidden = 1.0f / static_cast<float>(hidden);
-    const float inv_sqrt_hidden = 1.0f / std::sqrt(static_cast<float>(hidden));
-    const size_t blk_stride = static_cast<size_t>(batch_m) * static_cast<size_t>(hidden);
+  if (hidden == 2304 && n_blocks >= 0 && n_blocks <= 4) {
+    static constexpr int kThreads = 36;
+    static constexpr int kVec = 64;
+    static constexpr int kMaxCand = 5;
+    static constexpr int kSlmStride = 40;
+    static constexpr uint32_t kOffSq = 0u;
+    static constexpr uint32_t kOffDot = kSlmStride * sizeof(float);
+    static constexpr uint32_t kOffAlpha = kOffDot + kMaxCand * kSlmStride * sizeof(float);
+    static constexpr uint32_t kSlmBytes = kOffAlpha + 8u * sizeof(float);
 
     auto run_fast = [&](auto batched_tag) -> sycl::event {
       constexpr bool kBatched = decltype(batched_tag)::value;
@@ -32,30 +52,30 @@ sycl::event launch_inkling_depth_norm(sycl::queue& q, const sycl::half* x, const
           sycl::nd_range<2>(
               sycl::range<2>(static_cast<size_t>(batch_m) * static_cast<size_t>(n_out), kThreads),
               sycl::range<2>(1, kThreads)),
-          [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+          [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
             esimd::slm_init<kSlmBytes>();
             const int wg = static_cast<int>(item.get_group(0));
-            if constexpr (!kBatched) {
-              // Keep n_out live in payload_arguments matching Rust launch ABI.
-              if (n_out <= 0) return;
-            }
-            const int tok = kBatched ? (wg / n_out) : 0;
-            const int s = kBatched ? (wg - tok * n_out) : wg;
+            const int tok = kBatched ? (wg / p.n_out) : 0;
+            const int s = kBatched ? (wg - tok * p.n_out) : wg;
             const int lid = static_cast<int>(item.get_local_id(1));
             const int c = lid * kVec;
             const size_t tok_off =
-                kBatched ? (static_cast<size_t>(tok) * static_cast<size_t>(hidden)) : 0u;
+                kBatched ? (static_cast<size_t>(tok) * static_cast<size_t>(p.hidden)) : 0u;
 
             constexpr auto kLoadProps = xedeek::esimd_lsc::kLoadCached64;
             constexpr auto kStoreProps = xedeek::esimd_lsc::kStoreStream64;
-            const float* nw = select3(s, norm0, norm1, norm2);
-            sycl::half* dst_base = select3(s, out0, out1, out2);
+            const float* nw = select3(s, p.norm0, p.norm1, p.norm2);
+            sycl::half* dst_base = static_cast<sycl::half*>(select3(s, p.out0, p.out1, p.out2));
             sycl::half* dst = (dst_base != nullptr) ? (dst_base + tok_off) : nullptr;
-            const sycl::half* x_tok = x + tok_off;
-            const sycl::half* blocks_tok = (blocks != nullptr) ? (blocks + tok_off) : nullptr;
-            sycl::half* partial_tok = (partial_out != nullptr) ? (partial_out + tok_off) : nullptr;
+            const sycl::half* x_tok = static_cast<const sycl::half*>(p.x) + tok_off;
+            const sycl::half* blocks_tok =
+                (p.blocks != nullptr) ? (static_cast<const sycl::half*>(p.blocks) + tok_off)
+                                      : nullptr;
+            sycl::half* partial_tok = (p.partial_out != nullptr)
+                                          ? (static_cast<sycl::half*>(p.partial_out) + tok_off)
+                                          : nullptr;
             const float* q_ptr =
-                (queries != nullptr) ? (queries + static_cast<size_t>(s) * hidden) : nullptr;
+                (p.queries != nullptr) ? (p.queries + static_cast<size_t>(s) * p.hidden) : nullptr;
 
             const esimd::simd<float, kVec> xv =
                 esimd::block_load<sycl::half, kVec>(x_tok + c, kLoadProps);
@@ -67,13 +87,13 @@ sycl::event launch_inkling_depth_norm(sycl::queue& q, const sycl::half* x, const
               const esimd::simd<float, kVec> qv =
                   esimd::block_load<float, kVec>(q_ptr + c, kLoadProps);
               slm_put_f32(
-                  kOffDot + static_cast<uint32_t>(n_blocks * kSlmStride + lid) * sizeof(float),
+                  kOffDot + static_cast<uint32_t>(p.n_blocks * kSlmStride + lid) * sizeof(float),
                   esimd::reduce<float>(qv * xv, std::plus<>{}));
 #pragma unroll
               for (int b = 0; b < 4; ++b) {
-                if (n_blocks >= b + 1) {
+                if (p.n_blocks >= b + 1) {
                   bh[b] = esimd::block_load<sycl::half, kVec>(
-                      blocks_tok + static_cast<size_t>(b) * blk_stride + c, kLoadProps);
+                      blocks_tok + static_cast<size_t>(b) * p.blk_stride + c, kLoadProps);
                   slm_put_f32(
                       kOffDot + static_cast<uint32_t>(b * kSlmStride + lid) * sizeof(float),
                       esimd::reduce<float>(qv * esimd::simd<float, kVec>(bh[b]), std::plus<>{}));
@@ -82,7 +102,7 @@ sycl::event launch_inkling_depth_norm(sycl::queue& q, const sycl::half* x, const
             }
             esimd::barrier();
 
-            const float inv_rms = rsqrt_nr(reduce_slm_sum<kThreads>(kOffSq) * inv_hidden + eps);
+            const float inv_rms = rsqrt_nr(reduce_slm_sum<kThreads>(kOffSq) * p.inv_hidden + p.eps);
             if (s == 0 && partial_tok != nullptr) {
               esimd::block_store<sycl::half, kVec>(
                   partial_tok + c, esimd::simd<sycl::half, kVec>(xv * inv_rms), kStoreProps);
@@ -96,13 +116,13 @@ sycl::event launch_inkling_depth_norm(sycl::queue& q, const sycl::half* x, const
             }
 
             depth_norm_softmax_slm<kThreads, kSlmStride, kMaxCand>(
-                lid, n_blocks, kOffDot, kOffAlpha, inv_rms, inv_sqrt_hidden);
+                lid, p.n_blocks, kOffDot, kOffAlpha, inv_rms, p.inv_sqrt_hidden);
 
             const auto alpha = esimd::slm_block_load<float, 8>(kOffAlpha);
-            esimd::simd<float, kVec> v = xv * (inv_rms * static_cast<float>(alpha[n_blocks]));
+            esimd::simd<float, kVec> v = xv * (inv_rms * static_cast<float>(alpha[p.n_blocks]));
 #pragma unroll
             for (int b = 0; b < 4; ++b) {
-              if (n_blocks >= b + 1) {
+              if (p.n_blocks >= b + 1) {
                 v += static_cast<float>(alpha[b]) * esimd::simd<float, kVec>(bh[b]);
               }
             }
@@ -114,7 +134,7 @@ sycl::event launch_inkling_depth_norm(sycl::queue& q, const sycl::half* x, const
             }
 
             const float inv_orms = slm_rmsnorm_inv<kThreads>(
-                lid, esimd::reduce<float>(v * v, std::plus<>{}), kOffSq, inv_hidden, eps);
+                lid, esimd::reduce<float>(v * v, std::plus<>{}), kOffSq, p.inv_hidden, p.eps);
             esimd::block_store<sycl::half, kVec>(
                 dst + c,
                 esimd::simd<sycl::half, kVec>((v * inv_orms) *
@@ -125,87 +145,87 @@ sycl::event launch_inkling_depth_norm(sycl::queue& q, const sycl::half* x, const
     return (batch_m == 1) ? run_fast(std::false_type{}) : run_fast(std::true_type{});
   }
 
-  constexpr int kThreads = 32;
-  constexpr int kVec = 32;
-  constexpr int kMaxCand = 6;
-  constexpr uint32_t kOffSq = 0u;
-  constexpr uint32_t kOffDot = kThreads * sizeof(float);
-  constexpr uint32_t kOffAlpha = kOffDot + kMaxCand * kThreads * sizeof(float);
-  constexpr uint32_t kSlmBytes = kOffAlpha + 8u * sizeof(float);
-
-  const int chunks = hidden / kVec;
-  const float inv_hidden = 1.0f / static_cast<float>(hidden);
-  const float inv_sqrt_hidden = 1.0f / std::sqrt(static_cast<float>(hidden));
+  static constexpr int kThreads = 32;
+  static constexpr int kVec = 32;
+  static constexpr int kMaxCand = 6;
+  static constexpr uint32_t kOffSq = 0u;
+  static constexpr uint32_t kOffDot = kThreads * sizeof(float);
+  static constexpr uint32_t kOffAlpha = kOffDot + kMaxCand * kThreads * sizeof(float);
+  static constexpr uint32_t kSlmBytes = kOffAlpha + 8u * sizeof(float);
 
   return q.parallel_for(
       sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(n_out), kThreads),
                         sycl::range<2>(1, kThreads)),
-      [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmBytes>();
         const int s = static_cast<int>(item.get_group(0));
         const int lid = static_cast<int>(item.get_local_id(1));
 
         constexpr auto kLoadProps = xedeek::esimd_lsc::kLoadCached32;
         constexpr auto kStoreProps = xedeek::esimd_lsc::kStoreStream32;
-        const float* nw = select3(s, norm0, norm1, norm2);
-        sycl::half* dst = select3(s, out0, out1, out2);
+        const float* nw = select3(s, p.norm0, p.norm1, p.norm2);
+        sycl::half* dst = static_cast<sycl::half*>(select3(s, p.out0, p.out1, p.out2));
+        const sycl::half* xp = static_cast<const sycl::half*>(p.x);
+        const sycl::half* bp = static_cast<const sycl::half*>(p.blocks);
+        sycl::half* part_out = static_cast<sycl::half*>(p.partial_out);
 
         constexpr int kMaxRegChunks = 3;
         esimd::simd<float, kVec> x_reg[kMaxRegChunks];
         float sq = 0.0f;
         float dots[kMaxCand] = {};
         const float* q_ptr =
-            (queries != nullptr) ? (queries + static_cast<size_t>(s) * hidden) : nullptr;
+            (p.queries != nullptr) ? (p.queries + static_cast<size_t>(s) * p.hidden) : nullptr;
 
         int reg_i = 0;
-        for (int chunk = lid; chunk < chunks; chunk += kThreads, ++reg_i) {
+        for (int chunk = lid; chunk < p.chunks; chunk += kThreads, ++reg_i) {
           const int c = chunk * kVec;
           const esimd::simd<float, kVec> xv =
-              esimd::block_load<sycl::half, kVec>(x + c, kLoadProps);
+              esimd::block_load<sycl::half, kVec>(xp + c, kLoadProps);
           if (reg_i < kMaxRegChunks) x_reg[reg_i] = xv;
           sq += esimd::reduce<float>(xv * xv, std::plus<>{});
           if (q_ptr != nullptr) {
             const esimd::simd<float, kVec> qv =
                 esimd::block_load<float, kVec>(q_ptr + c, kLoadProps);
-            dots[n_blocks] += esimd::reduce<float>(qv * xv, std::plus<>{});
-            for (int b = 0; b < n_blocks; ++b) {
+            dots[p.n_blocks] += esimd::reduce<float>(qv * xv, std::plus<>{});
+            for (int b = 0; b < p.n_blocks; ++b) {
               const esimd::simd<float, kVec> bv = esimd::block_load<sycl::half, kVec>(
-                  blocks + static_cast<size_t>(b) * hidden + c, kLoadProps);
+                  bp + static_cast<size_t>(b) * p.hidden + c, kLoadProps);
               dots[b] += esimd::reduce<float>(qv * bv, std::plus<>{});
             }
           }
         }
 
         auto load_x_cached = [&](int ri, int c) SYCL_ESIMD_FUNCTION -> esimd::simd<float, kVec> {
-          return (ri < kMaxRegChunks) ? x_reg[ri]
-                                      : esimd::simd<float, kVec>(
-                                            esimd::block_load<sycl::half, kVec>(x + c, kLoadProps));
+          return (ri < kMaxRegChunks)
+                     ? x_reg[ri]
+                     : esimd::simd<float, kVec>(
+                           esimd::block_load<sycl::half, kVec>(xp + c, kLoadProps));
         };
 
         slm_put_f32(kOffSq + static_cast<uint32_t>(lid) * sizeof(float), sq);
         if (q_ptr != nullptr) {
-          for (int b = 0; b <= n_blocks; ++b) {
+          for (int b = 0; b <= p.n_blocks; ++b) {
             slm_put_f32(kOffDot + static_cast<uint32_t>(b * kThreads + lid) * sizeof(float),
                         dots[b]);
           }
         }
         esimd::barrier();
 
-        const float inv_rms = rsqrt_nr(reduce_slm_sum<kThreads>(kOffSq) * inv_hidden + eps);
+        const float inv_rms = rsqrt_nr(reduce_slm_sum<kThreads>(kOffSq) * p.inv_hidden + p.eps);
 
-        if (s == 0 && partial_out != nullptr) {
+        if (s == 0 && part_out != nullptr) {
           int ri = 0;
-          for (int chunk = lid; chunk < chunks; chunk += kThreads, ++ri) {
+          for (int chunk = lid; chunk < p.chunks; chunk += kThreads, ++ri) {
             const int c = chunk * kVec;
             esimd::block_store<sycl::half, kVec>(
-                partial_out + c, esimd::simd<sycl::half, kVec>(load_x_cached(ri, c) * inv_rms),
+                part_out + c, esimd::simd<sycl::half, kVec>(load_x_cached(ri, c) * inv_rms),
                 kStoreProps);
           }
         }
 
         if (q_ptr == nullptr) {
           int ri = 0;
-          for (int chunk = lid; chunk < chunks; chunk += kThreads, ++ri) {
+          for (int chunk = lid; chunk < p.chunks; chunk += kThreads, ++ri) {
             const int c = chunk * kVec;
             esimd::simd<float, kVec> v = load_x_cached(ri, c) * inv_rms;
             if (nw != nullptr) v *= esimd::block_load<float, kVec>(nw + c, kLoadProps);
@@ -215,21 +235,21 @@ sycl::event launch_inkling_depth_norm(sycl::queue& q, const sycl::half* x, const
           return;
         }
 
-        depth_norm_softmax_slm<kThreads, kThreads, kMaxCand>(lid, n_blocks, kOffDot, kOffAlpha,
-                                                             inv_rms, inv_sqrt_hidden);
+        depth_norm_softmax_slm<kThreads, kThreads, kMaxCand>(lid, p.n_blocks, kOffDot, kOffAlpha,
+                                                             inv_rms, p.inv_sqrt_hidden);
 
         const auto alpha = esimd::slm_block_load<float, 8>(kOffAlpha);
-        const float w_last = alpha[n_blocks];
+        const float w_last = alpha[p.n_blocks];
 
         float out_sq = 0.0f;
         int ri = 0;
-        for (int chunk = lid; chunk < chunks; chunk += kThreads, ++ri) {
+        for (int chunk = lid; chunk < p.chunks; chunk += kThreads, ++ri) {
           const int c = chunk * kVec;
           esimd::simd<float, kVec> v = load_x_cached(ri, c) * (inv_rms * w_last);
-          for (int b = 0; b < n_blocks; ++b) {
+          for (int b = 0; b < p.n_blocks; ++b) {
             v += static_cast<float>(alpha[b]) *
                  esimd::simd<float, kVec>(esimd::block_load<sycl::half, kVec>(
-                     blocks + static_cast<size_t>(b) * hidden + c, kLoadProps));
+                     bp + static_cast<size_t>(b) * p.hidden + c, kLoadProps));
           }
           if (nw == nullptr) {
             esimd::block_store<sycl::half, kVec>(dst + c, esimd::simd<sycl::half, kVec>(v),
@@ -246,10 +266,10 @@ sycl::event launch_inkling_depth_norm(sycl::queue& q, const sycl::half* x, const
         }
         if (nw == nullptr) return;
 
-        const float inv_orms = slm_rmsnorm_inv<kThreads>(lid, out_sq, kOffSq, inv_hidden, eps);
+        const float inv_orms = slm_rmsnorm_inv<kThreads>(lid, out_sq, kOffSq, p.inv_hidden, p.eps);
 
         ri = 0;
-        for (int chunk = lid; chunk < chunks; chunk += kThreads, ++ri) {
+        for (int chunk = lid; chunk < p.chunks; chunk += kThreads, ++ri) {
           const int c = chunk * kVec;
           const esimd::simd<float, kVec> v =
               (ri < kMaxRegChunks) ? x_reg[ri]
@@ -411,30 +431,59 @@ sycl::event launch_inkling_attn_prep_store_q8_impl(
   constexpr uint32_t kSlmBytes = kIsGlobal ? (12u * sizeof(float)) : (8u * sizeof(float));
   const int r_wgs = (num_heads + kThreads - 1) / kThreads;
   const int total_wgs = num_heads + r_wgs + 2 * num_kv_heads;
-  const int q_dim = num_heads * head_dim;
-  const int kv_dim = num_kv_heads * head_dim;
+  const ::xedeek::InklingAttnPrepStoreQ8Params p{
+      qrgs,
+      k_proj,
+      v_proj,
+      in_k,
+      in_v,
+      k_sconv_w,
+      v_sconv_w,
+      k_sconv_proj,
+      v_sconv_proj,
+      k_ring,
+      v_ring,
+      q_clip_scale,
+      rel_clip_scale,
+      k_cache,
+      k_scales,
+      v_cache,
+      v_scales,
+      pos_dev,
+      num_heads,
+      num_kv_heads,
+      head_dim,
+      d_rel,
+      r_wgs,
+      num_heads * head_dim,
+      num_kv_heads * head_dim,
+      hidden,
+      max_kv_slots,
+      pos_imm,
+      qk_clip,
+      rel_clip,
+      eps,
+      0u,
+  };
 
   return q.parallel_for(
       sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(total_wgs), kThreads),
                         sycl::range<2>(1, kThreads)),
-      [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmBytes>();
         const int kind_id = static_cast<int>(item.get_group(0));
         const int lid = static_cast<int>(item.get_local_id(1));
-        const int p = (pos_dev != nullptr) ? pos_dev[0] : pos_imm;
-        if constexpr (!kIsGlobal) {
-          inkling_attn_prep_store_body<false, true>(
-              kind_id, lid, p, num_heads, head_dim, qrgs, q_clip_scale, qk_clip, r_wgs, d_rel,
-              q_dim, rel_clip_scale, rel_clip, num_kv_heads, k_proj, v_proj, k_sconv_w, v_sconv_w,
-              k_sconv_proj, v_sconv_proj, in_k, in_v, k_ring, v_ring, k_cache, v_cache, k_scales,
-              v_scales, 0, kv_dim, eps, max_kv_slots);
-        } else {
-          inkling_attn_prep_store_body<true, true>(
-              kind_id, lid, p, num_heads, head_dim, qrgs, q_clip_scale, qk_clip, r_wgs, d_rel,
-              q_dim, rel_clip_scale, rel_clip, num_kv_heads, k_proj, v_proj, k_sconv_w, v_sconv_w,
-              k_sconv_proj, v_sconv_proj, in_k, in_v, k_ring, v_ring, k_cache, v_cache, k_scales,
-              v_scales, hidden, kv_dim, eps, max_kv_slots);
-        }
+        const int pos = (p.pos_dev != nullptr) ? p.pos_dev[0] : p.pos_imm;
+        inkling_attn_prep_store_body<kIsGlobal, true>(
+            kind_id, lid, pos, p.num_heads, p.head_dim, static_cast<sycl::half*>(p.qrgs),
+            p.q_clip_scale, p.qk_clip, p.r_wgs, p.d_rel, p.q_dim, p.rel_clip_scale, p.rel_clip,
+            p.num_kv_heads, static_cast<const sycl::half*>(p.k_proj),
+            static_cast<const sycl::half*>(p.v_proj), p.k_sconv_w, p.v_sconv_w,
+            static_cast<const sycl::half*>(p.k_sconv_proj),
+            static_cast<const sycl::half*>(p.v_sconv_proj), static_cast<const sycl::half*>(p.in_k),
+            static_cast<const sycl::half*>(p.in_v), static_cast<sycl::half*>(p.k_ring),
+            static_cast<sycl::half*>(p.v_ring), p.k_cache, p.v_cache, p.k_scales, p.v_scales,
+            kIsGlobal ? p.hidden : 0, p.kv_dim, p.eps, p.max_kv_slots);
       });
 }
 
@@ -531,43 +580,39 @@ LOOP_INLINE void controller_v2_rmsnorm_inplace(sycl::half* dst, const float* nw,
 }
 
 template <bool kBatched>
-sycl::event launch_controller_v2_tail_2304(
-    sycl::queue& q, const sycl::half* x0, const sycl::half* x1, const sycl::half* x2,
-    const sycl::half* w_down, const sycl::half* w_up_forget, const sycl::half* w_up_gain,
-    const float* norm0, const float* norm1, const float* norm2, sycl::half* out0, sycl::half* out1,
-    sycl::half* out2, const sycl::half* msg_scratch, const sycl::half* cat_scratch,
-    float* d_scratch, int n_streams, int hidden, float eps, int batch_m) {
+sycl::event launch_controller_v2_tail_2304(sycl::queue& q,
+                                           const ::xedeek::InklingControllerV2Params& p,
+                                           int batch_m) {
   constexpr int kRank = kInklingCrossPassRank;
-  const int cat_dim = 2 * hidden;
-  const float inv_hidden = 1.0f / static_cast<float>(hidden);
-  const size_t total_groups = kBatched
-                                  ? (static_cast<size_t>(batch_m) * static_cast<size_t>(n_streams))
-                                  : static_cast<size_t>(n_streams);
+  const size_t total_groups =
+      kBatched ? (static_cast<size_t>(batch_m) * static_cast<size_t>(p.n_streams))
+               : static_cast<size_t>(p.n_streams);
 
   // Kernel 2: Split-K=8 down-proj d[tok, s, r] = w_down[s, r, :] @ cat[tok, s, :]
   {
     constexpr int kSplitK = 8, kRanksPerWg = 2, kLocal = kRanksPerWg * kSplitK, kVec = 32;
     constexpr uint32_t kSlmBytes = kLocal * sizeof(float);
-    const int k_slice = cat_dim / kSplitK;
 
     q.parallel_for(
         sycl::nd_range<2>(
             sycl::range<2>(total_groups, static_cast<size_t>((kRank / kRanksPerWg) * kLocal)),
             sycl::range<2>(1, kLocal)),
-        [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+        [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
           esimd::slm_init<kSlmBytes>();
           const int grp = static_cast<int>(item.get_group(0));
-          const int tok = kBatched ? (grp / n_streams) : 0;
-          const int s = kBatched ? (grp - tok * n_streams) : grp;
+          const int tok = kBatched ? (grp / p.n_streams) : 0;
+          const int s = kBatched ? (grp - tok * p.n_streams) : grp;
           const int lid = static_cast<int>(item.get_local_id(1));
           const int local_r = lid / kSplitK;
           const int ks = lid % kSplitK;
           const int r = static_cast<int>(item.get_group(1)) * kRanksPerWg + local_r;
 
-          const sycl::half* cat_s = cat_scratch + static_cast<size_t>(grp) * cat_dim;
-          const sycl::half* wd_row = w_down + static_cast<size_t>(s * kRank + r) * cat_dim;
+          const sycl::half* cat_s =
+              static_cast<const sycl::half*>(p.cat_scratch) + static_cast<size_t>(grp) * p.cat_dim;
+          const sycl::half* wd_row = static_cast<const sycl::half*>(p.w_down) +
+                                     static_cast<size_t>(s * kRank + r) * p.cat_dim;
           slm_put_f32(static_cast<uint32_t>(lid) * sizeof(float),
-                      dot_f16_dual<kVec>(cat_s, wd_row, ks * k_slice, (ks + 1) * k_slice,
+                      dot_f16_dual<kVec>(cat_s, wd_row, ks * p.k_slice, (ks + 1) * p.k_slice,
                                          xedeek::esimd_lsc::kLoadCached64,
                                          xedeek::esimd_lsc::kLoadStream64));
           esimd::barrier();
@@ -576,7 +621,7 @@ sycl::event launch_controller_v2_tail_2304(
             const auto p8 = esimd::slm_block_load<float, kSplitK>(
                 static_cast<uint32_t>(local_r * kSplitK) * sizeof(float));
             esimd::block_store<float, 1>(
-                d_scratch + grp * kRank + r,
+                p.d_scratch + grp * kRank + r,
                 esimd::simd<float, 1>(esimd::reduce<float>(p8, std::plus<>{})));
           }
         });
@@ -585,42 +630,43 @@ sycl::event launch_controller_v2_tail_2304(
   // Kernel 3a: Split-R=4 up-project + (1 - tanh(af))*x + tanh(ag)*msg
   {
     constexpr int kSplitR = 4, kVec = 32;
-    const int chunks = hidden / kVec;
+    const int chunks = p.hidden / kVec;
     constexpr uint32_t kSlmBytes = static_cast<uint32_t>(kSplitR * 2 * kVec) * sizeof(float);
 
     q.parallel_for(
         sycl::nd_range<2>(sycl::range<2>(total_groups, static_cast<size_t>(chunks * kSplitR)),
                           sycl::range<2>(1, kSplitR)),
-        [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+        [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
           esimd::slm_init<kSlmBytes>();
           const int grp = static_cast<int>(item.get_group(0));
-          if constexpr (!kBatched) {
-            // Keep n_streams live in payload_arguments matching Rust launch ABI.
-            if (n_streams <= 0) return;
-          }
-          const int tok = kBatched ? (grp / n_streams) : 0;
-          const int s = kBatched ? (grp - tok * n_streams) : grp;
+          const int tok = kBatched ? (grp / p.n_streams) : 0;
+          const int s = kBatched ? (grp - tok * p.n_streams) : grp;
           const int c = static_cast<int>(item.get_group(1)) * kVec;
           const int ks = static_cast<int>(item.get_local_id(1));
           const size_t tok_off =
-              kBatched ? (static_cast<size_t>(tok) * static_cast<size_t>(hidden)) : 0u;
+              kBatched ? (static_cast<size_t>(tok) * static_cast<size_t>(p.hidden)) : 0u;
 
           constexpr auto kActProps = xedeek::esimd_lsc::kLoadCached32;
-          const sycl::half* wuf = w_up_forget + static_cast<size_t>(s * kRank) * hidden;
-          const sycl::half* wug = w_up_gain + static_cast<size_t>(s * kRank) * hidden;
+          const sycl::half* wuf = static_cast<const sycl::half*>(p.w_up_forget) +
+                                  static_cast<size_t>(s * kRank) * p.hidden;
+          const sycl::half* wug = static_cast<const sycl::half*>(p.w_up_gain) +
+                                  static_cast<size_t>(s * kRank) * p.hidden;
 
           const int r_begin = ks * (kRank / kSplitR);
           const esimd::simd<float, 16> dv =
-              esimd::block_load<float, 16>(d_scratch + grp * kRank + r_begin, kActProps);
+              esimd::block_load<float, 16>(p.d_scratch + grp * kRank + r_begin, kActProps);
           esimd::simd<float, kVec> af = 0.0f, ag = 0.0f;
-          controller_v2_up_accum<kVec, 16, true>(wuf, wug, dv, r_begin, hidden, c, af, ag);
+          controller_v2_up_accum<kVec, 16, true>(wuf, wug, dv, r_begin, p.hidden, c, af, ag);
 
           slm_store_reduce2<kSplitR, kVec>(ks, 0, ks, af, ag);
 
           if (ks == 0) {
-            const sycl::half* xs = select3(s, x0, x1, x2) + tok_off;
-            sycl::half* dst = select3(s, out0, out1, out2) + tok_off;
-            const sycl::half* msg_s = msg_scratch + static_cast<size_t>(grp) * hidden;
+            const sycl::half* xs =
+                static_cast<const sycl::half*>(select3(s, p.x0, p.x1, p.x2)) + tok_off;
+            sycl::half* dst =
+                static_cast<sycl::half*>(select3(s, p.out0, p.out1, p.out2)) + tok_off;
+            const sycl::half* msg_s =
+                static_cast<const sycl::half*>(p.msg_scratch) + static_cast<size_t>(grp) * p.hidden;
             controller_v2_store_tanh_blend<kVec>(xs + c, msg_s + c, dst + c, af, ag);
           }
         });
@@ -631,19 +677,19 @@ sycl::event launch_controller_v2_tail_2304(
   constexpr uint32_t kSlmSqBytes = 40u * sizeof(float);
   return q.parallel_for(
       sycl::nd_range<2>(sycl::range<2>(total_groups, kThreads), sycl::range<2>(1, kThreads)),
-      [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmSqBytes>();
         const int grp = static_cast<int>(item.get_group(0));
-        const int tok = kBatched ? (grp / n_streams) : 0;
-        const int s = kBatched ? (grp - tok * n_streams) : grp;
+        const int tok = kBatched ? (grp / p.n_streams) : 0;
+        const int s = kBatched ? (grp - tok * p.n_streams) : grp;
         const int lid = static_cast<int>(item.get_local_id(1));
         const size_t tok_off =
-            kBatched ? (static_cast<size_t>(tok) * static_cast<size_t>(hidden)) : 0u;
+            kBatched ? (static_cast<size_t>(tok) * static_cast<size_t>(p.hidden)) : 0u;
 
-        const float* nw = select3(s, norm0, norm1, norm2);
+        const float* nw = select3(s, p.norm0, p.norm1, p.norm2);
         if (nw == nullptr) return;
-        sycl::half* dst = select3(s, out0, out1, out2) + tok_off;
-        controller_v2_rmsnorm_inplace<kThreads, kVec, true>(dst, nw, lid, 0, inv_hidden, eps);
+        sycl::half* dst = static_cast<sycl::half*>(select3(s, p.out0, p.out1, p.out2)) + tok_off;
+        controller_v2_rmsnorm_inplace<kThreads, kVec, true>(dst, nw, lid, 0, p.inv_hidden, p.eps);
       });
 }
 
@@ -658,8 +704,15 @@ sycl::event launch_inkling_controller_v2(
     sycl::half* cat_scratch, float* d_scratch, int n_streams, int hidden, float eps, int batch_m) {
   constexpr int kRank = kInklingCrossPassRank;
   const int cat_dim = 2 * hidden;
+  const int chunks = hidden / 32;
   const float inv_hidden = 1.0f / static_cast<float>(hidden);
   const float inv_sqrt_hidden = 1.0f / std::sqrt(static_cast<float>(hidden));
+  const ::xedeek::InklingControllerV2Params p{
+      x0,     x1,      x2,          saved,       prior_last,  cp_q0,           cp_q1,
+      cp_q2,  w_down,  w_up_forget, w_up_gain,   norm0,       norm1,           norm2,
+      out0,   out1,    out2,        msg_scratch, cat_scratch, d_scratch,       n_streams,
+      hidden, cat_dim, cat_dim / 8, chunks,      inv_hidden,  inv_sqrt_hidden, eps,
+  };
 
   if (hidden == 2304) {
     {
@@ -668,25 +721,26 @@ sycl::event launch_inkling_controller_v2(
       const size_t total_groups = static_cast<size_t>(batch_m) * static_cast<size_t>(n_streams);
       q.parallel_for(
           sycl::nd_range<2>(sycl::range<2>(total_groups, kThreads), sycl::range<2>(1, kThreads)),
-          [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+          [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
             esimd::slm_init<kSlmBytes>();
             const int grp = static_cast<int>(item.get_group(0));
-            const int tok = grp / n_streams;
-            const int s = grp - tok * n_streams;
+            const int tok = grp / p.n_streams;
+            const int s = grp - tok * p.n_streams;
             const int lid = static_cast<int>(item.get_local_id(1));
             const int c = lid * kVec;
-            const size_t tok_off = static_cast<size_t>(tok) * static_cast<size_t>(hidden);
+            const size_t tok_off = static_cast<size_t>(tok) * static_cast<size_t>(p.hidden);
 
             constexpr auto kLoadProps = xedeek::esimd_lsc::kLoadCached64;
             constexpr auto kStoreProps = xedeek::esimd_lsc::kStoreStream64;
-            const sycl::half* xs = select3(s, x0, x1, x2) + tok_off;
-            const float* qp = select3(s, cp_q0, cp_q1, cp_q2);
+            const sycl::half* xs =
+                static_cast<const sycl::half*>(select3(s, p.x0, p.x1, p.x2)) + tok_off;
+            const float* qp = select3(s, p.cp_q0, p.cp_q1, p.cp_q2);
 
             const esimd::simd<float, kVec> qv = esimd::block_load<float, kVec>(qp + c, kLoadProps);
-            const esimd::simd<float, kVec> sv =
-                esimd::block_load<sycl::half, kVec>(saved + tok_off + c, kLoadProps);
-            const esimd::simd<float, kVec> pv =
-                esimd::block_load<sycl::half, kVec>(prior_last + tok_off + c, kLoadProps);
+            const esimd::simd<float, kVec> sv = esimd::block_load<sycl::half, kVec>(
+                static_cast<const sycl::half*>(p.saved) + tok_off + c, kLoadProps);
+            const esimd::simd<float, kVec> pv = esimd::block_load<sycl::half, kVec>(
+                static_cast<const sycl::half*>(p.prior_last) + tok_off + c, kLoadProps);
             const esimd::simd<float, kVec> xv =
                 esimd::block_load<sycl::half, kVec>(xs + c, kLoadProps);
 
@@ -701,58 +755,56 @@ sycl::event launch_inkling_controller_v2(
             float w0, w1;
             controller_v2_depth2_weights(reduce_slm_sum<kThreads>(0u),
                                          reduce_slm_sum<kThreads>(kSlmStride * sizeof(float)),
-                                         inv_sqrt_hidden, w0, w1);
+                                         p.inv_sqrt_hidden, w0, w1);
             const float inv_x = rsqrt_nr(
-                reduce_slm_sum<kThreads>(2u * kSlmStride * sizeof(float)) * inv_hidden + eps);
+                reduce_slm_sum<kThreads>(2u * kSlmStride * sizeof(float)) * p.inv_hidden + p.eps);
 
-            sycl::half* msg_s = msg_scratch + static_cast<size_t>(grp) * hidden;
-            sycl::half* cat_s = cat_scratch + static_cast<size_t>(grp) * cat_dim;
+            sycl::half* msg_s =
+                static_cast<sycl::half*>(p.msg_scratch) + static_cast<size_t>(grp) * p.hidden;
+            sycl::half* cat_s =
+                static_cast<sycl::half*>(p.cat_scratch) + static_cast<size_t>(grp) * p.cat_dim;
             const esimd::simd<float, kVec> mv = w0 * sv + w1 * pv;
             esimd::block_store<sycl::half, kVec>(msg_s + c, esimd::simd<sycl::half, kVec>(mv),
                                                  kStoreProps);
             esimd::block_store<sycl::half, kVec>(
                 cat_s + c, esimd::simd<sycl::half, kVec>(xv * inv_x), kStoreProps);
             const float inv_m = slm_rmsnorm_inv<kThreads>(
-                lid, esimd::reduce<float>(mv * mv, std::plus<>{}), 0u, inv_hidden, eps);
+                lid, esimd::reduce<float>(mv * mv, std::plus<>{}), 0u, p.inv_hidden, p.eps);
             esimd::block_store<sycl::half, kVec>(
-                cat_s + hidden + c, esimd::simd<sycl::half, kVec>(mv * inv_m), kStoreProps);
+                cat_s + p.hidden + c, esimd::simd<sycl::half, kVec>(mv * inv_m), kStoreProps);
           });
     }
 
-    return (batch_m == 1)
-               ? launch_controller_v2_tail_2304<false>(
-                     q, x0, x1, x2, w_down, w_up_forget, w_up_gain, norm0, norm1, norm2, out0, out1,
-                     out2, msg_scratch, cat_scratch, d_scratch, n_streams, hidden, eps, 1)
-               : launch_controller_v2_tail_2304<true>(
-                     q, x0, x1, x2, w_down, w_up_forget, w_up_gain, norm0, norm1, norm2, out0, out1,
-                     out2, msg_scratch, cat_scratch, d_scratch, n_streams, hidden, eps, batch_m);
+    return (batch_m == 1) ? launch_controller_v2_tail_2304<false>(q, p, 1)
+                          : launch_controller_v2_tail_2304<true>(q, p, batch_m);
   }
 
   constexpr int kThreads = 32, kVec = 32;
-  const int chunks = hidden / kVec;
 
   {
     constexpr uint32_t kSlmBytes = 3u * kThreads * sizeof(float);
     q.parallel_for(
         sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(n_streams), kThreads),
                           sycl::range<2>(1, kThreads)),
-        [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+        [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
           esimd::slm_init<kSlmBytes>();
           const int s = static_cast<int>(item.get_group(0));
           const int lid = static_cast<int>(item.get_local_id(1));
           constexpr auto kLoadProps = xedeek::esimd_lsc::kLoadCached32;
           constexpr auto kStoreProps = xedeek::esimd_lsc::kStoreStream32;
-          const sycl::half* xs = select3(s, x0, x1, x2);
-          const float* qp = select3(s, cp_q0, cp_q1, cp_q2);
+          const sycl::half* xs = static_cast<const sycl::half*>(select3(s, p.x0, p.x1, p.x2));
+          const float* qp = select3(s, p.cp_q0, p.cp_q1, p.cp_q2);
+          const sycl::half* saved_p = static_cast<const sycl::half*>(p.saved);
+          const sycl::half* prior_p = static_cast<const sycl::half*>(p.prior_last);
 
           float d0 = 0.0f, d1 = 0.0f, xsq = 0.0f;
-          for (int chunk = lid; chunk < chunks; chunk += kThreads) {
+          for (int chunk = lid; chunk < p.chunks; chunk += kThreads) {
             const int c = chunk * kVec;
             const esimd::simd<float, kVec> qv = esimd::block_load<float, kVec>(qp + c, kLoadProps);
             const esimd::simd<float, kVec> sv =
-                esimd::block_load<sycl::half, kVec>(saved + c, kLoadProps);
+                esimd::block_load<sycl::half, kVec>(saved_p + c, kLoadProps);
             const esimd::simd<float, kVec> pv =
-                esimd::block_load<sycl::half, kVec>(prior_last + c, kLoadProps);
+                esimd::block_load<sycl::half, kVec>(prior_p + c, kLoadProps);
             const esimd::simd<float, kVec> xv =
                 esimd::block_load<sycl::half, kVec>(xs + c, kLoadProps);
             d0 += esimd::reduce<float>(qv * sv, std::plus<>{});
@@ -767,19 +819,21 @@ sycl::event launch_inkling_controller_v2(
           float w0, w1;
           controller_v2_depth2_weights(reduce_slm_sum<kThreads>(0u),
                                        reduce_slm_sum<kThreads>(kThreads * sizeof(float)),
-                                       inv_sqrt_hidden, w0, w1);
-          const float inv_x =
-              rsqrt_nr(reduce_slm_sum<kThreads>(2u * kThreads * sizeof(float)) * inv_hidden + eps);
+                                       p.inv_sqrt_hidden, w0, w1);
+          const float inv_x = rsqrt_nr(
+              reduce_slm_sum<kThreads>(2u * kThreads * sizeof(float)) * p.inv_hidden + p.eps);
 
-          sycl::half* msg_s = msg_scratch + static_cast<size_t>(s) * hidden;
-          sycl::half* cat_s = cat_scratch + static_cast<size_t>(s) * cat_dim;
+          sycl::half* msg_s =
+              static_cast<sycl::half*>(p.msg_scratch) + static_cast<size_t>(s) * p.hidden;
+          sycl::half* cat_s =
+              static_cast<sycl::half*>(p.cat_scratch) + static_cast<size_t>(s) * p.cat_dim;
           float msq = 0.0f;
-          for (int chunk = lid; chunk < chunks; chunk += kThreads) {
+          for (int chunk = lid; chunk < p.chunks; chunk += kThreads) {
             const int c = chunk * kVec;
             const esimd::simd<float, kVec> sv =
-                esimd::block_load<sycl::half, kVec>(saved + c, kLoadProps);
+                esimd::block_load<sycl::half, kVec>(saved_p + c, kLoadProps);
             const esimd::simd<float, kVec> pv =
-                esimd::block_load<sycl::half, kVec>(prior_last + c, kLoadProps);
+                esimd::block_load<sycl::half, kVec>(prior_p + c, kLoadProps);
             const esimd::simd<float, kVec> xv =
                 esimd::block_load<sycl::half, kVec>(xs + c, kLoadProps);
             const esimd::simd<float, kVec> mv = w0 * sv + w1 * pv;
@@ -789,13 +843,13 @@ sycl::event launch_inkling_controller_v2(
             esimd::block_store<sycl::half, kVec>(
                 cat_s + c, esimd::simd<sycl::half, kVec>(xv * inv_x), kStoreProps);
           }
-          const float inv_m = slm_rmsnorm_inv<kThreads>(lid, msq, 0u, inv_hidden, eps);
-          for (int chunk = lid; chunk < chunks; chunk += kThreads) {
+          const float inv_m = slm_rmsnorm_inv<kThreads>(lid, msq, 0u, p.inv_hidden, p.eps);
+          for (int chunk = lid; chunk < p.chunks; chunk += kThreads) {
             const int c = chunk * kVec;
             const esimd::simd<float, kVec> mv =
                 esimd::block_load<sycl::half, kVec>(msg_s + c, kLoadProps);
             esimd::block_store<sycl::half, kVec>(
-                cat_s + hidden + c, esimd::simd<sycl::half, kVec>(mv * inv_m), kStoreProps);
+                cat_s + p.hidden + c, esimd::simd<sycl::half, kVec>(mv * inv_m), kStoreProps);
           }
         });
   }
@@ -803,14 +857,16 @@ sycl::event launch_inkling_controller_v2(
   q.parallel_for(
       sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(n_streams), static_cast<size_t>(kRank)),
                         sycl::range<2>(1, 2)),
-      [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
         const int s = static_cast<int>(item.get_group(0));
         const int r = static_cast<int>(item.get_global_id(1));
-        const sycl::half* cat_s = cat_scratch + static_cast<size_t>(s) * cat_dim;
-        const sycl::half* wd_row = w_down + static_cast<size_t>(s * kRank + r) * cat_dim;
+        const sycl::half* cat_s =
+            static_cast<const sycl::half*>(p.cat_scratch) + static_cast<size_t>(s) * p.cat_dim;
+        const sycl::half* wd_row = static_cast<const sycl::half*>(p.w_down) +
+                                   static_cast<size_t>(s * kRank + r) * p.cat_dim;
         esimd::block_store<float, 1>(
-            d_scratch + s * kRank + r,
-            esimd::simd<float, 1>(dot_f16_dual<kVec>(cat_s, wd_row, 0, cat_dim,
+            p.d_scratch + s * kRank + r,
+            esimd::simd<float, 1>(dot_f16_dual<kVec>(cat_s, wd_row, 0, p.cat_dim,
                                                      xedeek::esimd_lsc::kLoadCached32,
                                                      xedeek::esimd_lsc::kLoadStream32)));
       });
@@ -818,36 +874,40 @@ sycl::event launch_inkling_controller_v2(
   q.parallel_for(
       sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(n_streams), static_cast<size_t>(chunks)),
                         sycl::range<2>(1, 1)),
-      [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
         const int s = static_cast<int>(item.get_group(0));
         const int c = static_cast<int>(item.get_group(1)) * kVec;
         constexpr auto kActProps = xedeek::esimd_lsc::kLoadCached32;
 
-        const sycl::half* xs = select3(s, x0, x1, x2);
-        sycl::half* dst = select3(s, out0, out1, out2);
-        const sycl::half* msg_s = msg_scratch + static_cast<size_t>(s) * hidden;
-        const sycl::half* wuf = w_up_forget + static_cast<size_t>(s * kRank) * hidden;
-        const sycl::half* wug = w_up_gain + static_cast<size_t>(s * kRank) * hidden;
+        const sycl::half* xs = static_cast<const sycl::half*>(select3(s, p.x0, p.x1, p.x2));
+        sycl::half* dst = static_cast<sycl::half*>(select3(s, p.out0, p.out1, p.out2));
+        const sycl::half* msg_s =
+            static_cast<const sycl::half*>(p.msg_scratch) + static_cast<size_t>(s) * p.hidden;
+        const sycl::half* wuf = static_cast<const sycl::half*>(p.w_up_forget) +
+                                static_cast<size_t>(s * kRank) * p.hidden;
+        const sycl::half* wug =
+            static_cast<const sycl::half*>(p.w_up_gain) + static_cast<size_t>(s * kRank) * p.hidden;
         const esimd::simd<float, kRank> dv =
-            esimd::block_load<float, kRank>(d_scratch + s * kRank, kActProps);
+            esimd::block_load<float, kRank>(p.d_scratch + s * kRank, kActProps);
 
         esimd::simd<float, kVec> af = 0.0f, ag = 0.0f;
-        controller_v2_up_accum<kVec, kRank, false>(wuf, wug, dv, 0, hidden, c, af, ag);
+        controller_v2_up_accum<kVec, kRank, false>(wuf, wug, dv, 0, p.hidden, c, af, ag);
         controller_v2_store_tanh_blend<kVec>(xs + c, msg_s + c, dst + c, af, ag);
       });
 
   constexpr uint32_t kSlmSqBytes = kThreads * sizeof(float);
   return q.parallel_for(sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(n_streams), kThreads),
                                           sycl::range<2>(1, kThreads)),
-                        [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+                        [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
                           esimd::slm_init<kSlmSqBytes>();
                           const int s = static_cast<int>(item.get_group(0));
                           const int lid = static_cast<int>(item.get_local_id(1));
-                          const float* nw = select3(s, norm0, norm1, norm2);
+                          const float* nw = select3(s, p.norm0, p.norm1, p.norm2);
                           if (nw == nullptr) return;
-                          sycl::half* dst = select3(s, out0, out1, out2);
-                          controller_v2_rmsnorm_inplace<kThreads, kVec, false>(dst, nw, lid, chunks,
-                                                                               inv_hidden, eps);
+                          sycl::half* dst =
+                              static_cast<sycl::half*>(select3(s, p.out0, p.out1, p.out2));
+                          controller_v2_rmsnorm_inplace<kThreads, kVec, false>(
+                              dst, nw, lid, p.chunks, p.inv_hidden, p.eps);
                         });
 }
 

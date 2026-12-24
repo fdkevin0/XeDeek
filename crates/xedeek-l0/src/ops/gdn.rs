@@ -87,6 +87,39 @@ fn gdn_dims(name: &str, m: i32, v_heads: i32, k_heads: i32) -> L0Result<(i32, u6
     ))
 }
 
+#[inline]
+fn gdn_recurrent_params(
+    p: &GdnRecurrentArgs,
+    rec_dst: u64,
+    m: i32,
+    has_gate: bool,
+    kv_ratio: i32,
+    q_dim: u64,
+    v_dim: u64,
+) -> crate::pack::pod_abi::GdnRecurrentBatchedParams {
+    crate::pack::pod_abi::GdnRecurrentBatchedParams {
+        qkv_conv: p.qkv_conv,
+        z: if has_gate { p.z.unwrap_or(0) } else { 0 },
+        a: p.a,
+        b: p.b,
+        a_log: p.a_log,
+        dt_bias: p.dt_bias,
+        norm_w: p.norm_w,
+        rec_src: p.rec_state,
+        rec_dst,
+        out: p.out,
+        q_dim,
+        v_dim,
+        qkv_stride: 2 * q_dim + v_dim,
+        kv_ratio,
+        m,
+        num_v_heads: p.num_v_heads,
+        eps: p.eps,
+        q_scale: p.q_scale,
+        pad: 0,
+    }
+}
+
 impl GdnKernels<'_> {
     /// Launch causal depthwise conv1d (`k=4`) + SiLU + 4-slot ring state update.
     pub fn gdn_conv1d_silu<S: ComputeSink + ?Sized>(
@@ -168,46 +201,18 @@ impl GdnKernels<'_> {
         let (kv_ratio, q_dim, v_dim) =
             gdn_dims("gdn_recurrent_step", p.m, p.num_v_heads, p.num_k_heads)?;
         let (has_gate, gate_idx) = resolve_gate(p.z, p.gate_type);
-        if p.m == 1 {
-            dispatch_kernel!(
-                self.0, sink, hot: HotKernel::GdnRecurrentM1 { gate_idx },
-                2d((16, 1), (1, p.num_v_heads as u32)),
-                [
-                    i32: kv_ratio, ptr: p.qkv_conv, u64: q_dim, f32: p.eps, f32: p.q_scale,
-                    ptr: p.a, ptr: p.b, ptr: p.a_log, ptr: p.dt_bias, u64: 2 * q_dim,
-                    ptr: p.rec_state, ptr: p.norm_w, if has_gate => { opt: p.z }, ptr: p.out,
-                ],
-                signal, wait
-            )
+        let params = gdn_recurrent_params(p, p.rec_state, p.m, has_gate, kv_ratio, q_dim, v_dim);
+        let (key, local_x) = if p.m == 1 {
+            (HotKernel::GdnRecurrentM1 { gate_idx }, 16u32)
         } else {
-            let params = crate::pack::pod_abi::GdnRecurrentBatchedParams {
-                qkv_conv: p.qkv_conv,
-                z: if has_gate { p.z.unwrap_or(0) } else { 0 },
-                a: p.a,
-                b: p.b,
-                a_log: p.a_log,
-                dt_bias: p.dt_bias,
-                norm_w: p.norm_w,
-                rec_src: p.rec_state,
-                rec_dst: p.rec_state,
-                out: p.out,
-                q_dim,
-                v_dim,
-                qkv_stride: 2 * q_dim + v_dim,
-                kv_ratio,
-                m: p.m,
-                num_v_heads: p.num_v_heads,
-                eps: p.eps,
-                q_scale: p.q_scale,
-                pad: 0,
-            };
-            dispatch_kernel!(
-                self.0, sink, hot: HotKernel::GdnRecurrentBatched { gate_idx },
-                2d((32, 1), (1, p.num_v_heads as u32)),
-                [pod: &params.to_le_bytes()],
-                signal, wait
-            )
-        }
+            (HotKernel::GdnRecurrentBatched { gate_idx }, 32u32)
+        };
+        dispatch_kernel!(
+            self.0, sink, hot: key,
+            2d((local_x, 1), (1, p.num_v_heads as u32)),
+            [pod: &params.to_le_bytes()],
+            signal, wait
+        )
     }
 
     /// Launch fused `M=2` zero-copy ping-pong GDN recurrent step (`p.rec_state` -> `S_1`, `rec_spec` -> `S_2`).
@@ -222,15 +227,11 @@ impl GdnKernels<'_> {
         let (kv_ratio, q_dim, v_dim) =
             gdn_dims("gdn_recurrent_m2_pingpong", 1, p.num_v_heads, p.num_k_heads)?;
         let (has_gate, gate_idx) = resolve_gate(p.z, p.gate_type);
+        let params = gdn_recurrent_params(p, rec_spec, 2, has_gate, kv_ratio, q_dim, v_dim);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GdnRecurrentM2PingPong { gate_idx },
             2d((32, 1), (1, p.num_v_heads as u32)),
-            [
-                i32: kv_ratio, ptr: p.qkv_conv, u64: 2 * q_dim + v_dim, u64: q_dim, f32: p.eps,
-                f32: p.q_scale, ptr: p.a_log, ptr: p.dt_bias, ptr: p.a, ptr: p.b, i32: p.num_v_heads,
-                u64: 2 * q_dim, ptr: p.rec_state, ptr: rec_spec, ptr: p.norm_w, u64: v_dim,
-                if has_gate => { opt: p.z }, ptr: p.out,
-            ],
+            [pod: &params.to_le_bytes()],
             signal, wait
         )
     }
@@ -256,27 +257,7 @@ impl GdnKernels<'_> {
             p.num_k_heads,
         )?;
         let (has_gate, gate_idx) = resolve_gate(p.z, p.gate_type);
-        let params = crate::pack::pod_abi::GdnRecurrentBatchedParams {
-            qkv_conv: p.qkv_conv,
-            z: if has_gate { p.z.unwrap_or(0) } else { 0 },
-            a: p.a,
-            b: p.b,
-            a_log: p.a_log,
-            dt_bias: p.dt_bias,
-            norm_w: p.norm_w,
-            rec_src: p.rec_state,
-            rec_dst: rec_spec,
-            out: p.out,
-            q_dim,
-            v_dim,
-            qkv_stride: 2 * q_dim + v_dim,
-            kv_ratio,
-            m: p.m,
-            num_v_heads: p.num_v_heads,
-            eps: p.eps,
-            q_scale: p.q_scale,
-            pad: 0,
-        };
+        let params = gdn_recurrent_params(p, rec_spec, p.m, has_gate, kv_ratio, q_dim, v_dim);
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GdnRecurrentBatchedPingPong { gate_idx },
             2d((32, 1), (1, p.num_v_heads as u32)),

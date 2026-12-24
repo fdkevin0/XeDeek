@@ -567,17 +567,36 @@ fn moe_gate_up_swiglu_grouped_dispatches_w4_w3_sk_xmx_and_rejects_bad_dims() {
         .kernel_name
         .contains("moe_w4a16_gate_up_swiglu_xmx_implILb0EE"));
 
-    // W3A16 sk=8 (softcap arg order: gate_cap, up_cap precede out_mid, inter), sk=4, and XMX
+    // W3A16 sk=8 (unified MoeGroupedGateUpParams POD payload), sk=4, and XMX
     b.moe_gu_grp(&cat, &mut sink, true, (4, 256, 1024), 7.0)
         .unwrap();
     let w3_cap = sink.last_launch().unwrap();
     assert!(w3_cap
         .kernel_name
         .contains("moe_w3a16_gate_up_swiglu_grouped_implILi8ELb1EE"));
-    assert_eq!(w3_cap.scalar_f32(13), Some(7.0));
-    assert_eq!(w3_cap.scalar_f32(14), Some(7.0));
-    assert_eq!(w3_cap.device_ptr(15), Some(b.out));
-    assert_eq!(w3_cap.scalar_i32(16), Some(256));
+    assert_eq!(w3_cap.args.len(), 1);
+    let pod = w3_cap.args[0].as_scalar_bytes().unwrap();
+    assert_eq!(pod.len(), xedeek_l0::MoeGroupedGateUpParams::BYTE_SIZE);
+    let out_off = core::mem::offset_of!(xedeek_l0::MoeGroupedGateUpParams, out_mid);
+    let inter_off = core::mem::offset_of!(xedeek_l0::MoeGroupedGateUpParams, inter);
+    let p0_off = core::mem::offset_of!(xedeek_l0::MoeGroupedGateUpParams, act_p0);
+    let p1_off = core::mem::offset_of!(xedeek_l0::MoeGroupedGateUpParams, act_p1);
+    assert_eq!(
+        u64::from_le_bytes(pod[out_off..out_off + 8].try_into().unwrap()),
+        b.out
+    );
+    assert_eq!(
+        i32::from_le_bytes(pod[inter_off..inter_off + 4].try_into().unwrap()),
+        256
+    );
+    assert_eq!(
+        f32::from_le_bytes(pod[p0_off..p0_off + 4].try_into().unwrap()),
+        7.0
+    );
+    assert_eq!(
+        f32::from_le_bytes(pod[p1_off..p1_off + 4].try_into().unwrap()),
+        7.0
+    );
 
     b.moe_gu_grp(&cat, &mut sink, true, (4, 256, 256), 0.0)
         .unwrap();

@@ -152,6 +152,44 @@ def render_rust(layouts: list[StructLayout]) -> str:
         "//! `@generated` by `scripts/gen_kernel_pod_abi.py` from `src/kernels/pod_abi.toml`.",
         "//! Do not edit by hand; run `python3 scripts/gen_kernel_pod_abi.py`.",
         "",
+        "macro_rules! pod_abi_struct {",
+        "    (",
+        "        $(#[$meta:meta])*",
+        "        pub struct $name:ident (size = $size:literal, align = $align:literal) {",
+        "            $($off:literal..$end:literal => $(#[$fmeta:meta])* $field:ident: $ty:ty),* $(,)?",
+        "        }",
+        "    ) => {",
+        "        $(#[$meta])*",
+        "        #[repr(C)]",
+        "        #[derive(Debug, Clone, Copy, Default, PartialEq)]",
+        "        pub struct $name {",
+        "            $(",
+        "                $(#[$fmeta])*",
+        "                pub $field: $ty,",
+        "            )*",
+        "        }",
+        "",
+        "        impl $name {",
+        "            /// Exact C++ ABI byte size.",
+        "            pub const BYTE_SIZE: usize = $size;",
+        "",
+        "            /// Serializes into little-endian bytes for `LaunchArgs::pod_bytes`.",
+        "            #[must_use]",
+        "            pub fn to_le_bytes(&self) -> [u8; $size] {",
+        "                let mut out = [0u8; $size];",
+        "                $(out[$off..$end].copy_from_slice(&self.$field.to_le_bytes());)*",
+        "                out",
+        "            }",
+        "        }",
+        "",
+        "        const _: () = {",
+        "            assert!(core::mem::size_of::<$name>() == $size);",
+        "            assert!(core::mem::align_of::<$name>() == $align);",
+        "            $(assert!(core::mem::offset_of!($name, $field) == $off);)*",
+        "        };",
+        "    };",
+        "}",
+        "",
     ]
     for st in layouts:
         if not st.by_value:
@@ -159,46 +197,22 @@ def render_rust(layouts: list[StructLayout]) -> str:
             lines.append(f"pub const {to_upper_snake(st.name)}_BYTES: usize = {st.size};")
             lines.append("")
             continue
-        lines.append(f"/// {st.doc}")
-        lines.append("#[repr(C)]")
-        lines.append("#[derive(Debug, Clone, Copy, Default, PartialEq)]")
-        lines.append(f"pub struct {st.name} {{")
+        lines.append("pod_abi_struct! {")
+        lines.append(f"    /// {st.doc}")
+        lines.append(f"    pub struct {st.name} (size = {st.size}, align = {st.align}) {{")
         for f in st.fields:
             _, _, rs_ty, _, _ = TYPE_MAP[f.ty]
-            lines.append(f"    /// {f.doc}")
             if f.count is not None:
-                lines.append(f"    pub {f.rust_name}: [{rs_ty}; {f.count}],")
-            else:
-                lines.append(f"    pub {f.rust_name}: {rs_ty},")
-        lines.append("}")
-        lines.append("")
-        lines.append(f"impl {st.name} {{")
-        lines.append(f"    /// Exact C++ ABI byte size of `{st.name}`.")
-        lines.append(f"    pub const BYTE_SIZE: usize = {st.size};")
-        lines.append("")
-        lines.append(
-            f"    /// Serializes `{st.name}` into little-endian bytes for `LaunchArgs::pod_bytes`."
-        )
-        lines.append("    #[must_use]")
-        lines.append(f"    pub fn to_le_bytes(&self) -> [u8; {st.size}] {{")
-        lines.append(f"        let mut out = [0u8; {st.size}];")
-        for f in st.fields:
+                raise ValueError(
+                    f"{st.name}.{f.cpp_name}: array fields unsupported in by_value POD"
+                )
             end = f.offset + f.byte_size
+            doc_esc = f.doc.replace("\\", "\\\\").replace('"', '\\"')
             lines.append(
-                f"        out[{f.offset}..{end}].copy_from_slice(&self.{f.rust_name}.to_le_bytes());"
+                f'        {f.offset}..{end} => #[doc = "{doc_esc}"] {f.rust_name}: {rs_ty},'
             )
-        lines.append("        out")
         lines.append("    }")
         lines.append("}")
-        lines.append("")
-        lines.append("const _: () = {")
-        lines.append(f"    assert!(core::mem::size_of::<{st.name}>() == {st.size});")
-        lines.append(f"    assert!(core::mem::align_of::<{st.name}>() == {st.align});")
-        for f in st.fields:
-            lines.append(
-                f"    assert!(core::mem::offset_of!({st.name}, {f.rust_name}) == {f.offset});"
-            )
-        lines.append("};")
         lines.append("")
     return "\n".join(lines)
 

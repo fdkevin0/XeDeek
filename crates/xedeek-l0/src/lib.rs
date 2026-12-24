@@ -161,11 +161,14 @@ pub use nvfp4_ops::{
 };
 pub use ops_common::clamp_split_k_pow2;
 pub use pack::pod_abi::{
-    Dhc4NormDownSiluParams, Eagle3DualRmsnormConcatParams, FusedQknormRopeKvwriteParams,
-    GdnRecurrentBatchedParams, GdnReplayLayerPtrs, GqaUsmSparseDecode256Params,
-    MoeRouter512Stage2MetaParams, MoeRouter512Stage2Params, MoeW4a16DownMbHcInjectParams,
-    QknormPropeKvwriteParams, QknormPropeKvwriteWithIdxParams, QsaStepBuffer,
-    RealPleGateConvAddParams, SwaAttnDecodeParams, SwaAttnVerifyParams,
+    Dflash2FusedQkvBidirAttnParams, Dhc4NormDownSiluParams, Eagle3DualRmsnormConcatParams,
+    FusedQknormRopeKvwriteParams, GdnRecurrentBatchedParams, GdnReplayLayerPtrs,
+    GqaUsmSparseDecode256Params, InklingAttnPrepStoreQ8Params, InklingControllerV2Params,
+    InklingDepthNormParams, InklingQrgsKvW4a16Params, MoeDownReduceHcInjectParams,
+    MoeDownSconvResParams, MoeGroupedDownStage1Params, MoeGroupedGateUpParams,
+    MoeRouter512Stage2MetaParams, MoeRouter512Stage2Params, MoeW4a16DownAccumHcInjectParams,
+    MoeW4a16DownMbHcInjectParams, QknormPropeKvwriteParams, QknormPropeKvwriteWithIdxParams,
+    QsaStepBuffer, RealPleGateConvAddParams, SwaAttnDecodeParams, SwaAttnVerifyParams,
     DEVICE_HOT_BATCH_META_BYTES,
 };
 pub use typed_buf::{

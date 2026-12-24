@@ -291,15 +291,6 @@ impl LaunchArgs {
         self
     }
 
-    /// Append a `u64` argument matching `schemas[self.len()]` (`DevicePtr` or scalar `u64`).
-    #[inline]
-    pub(crate) fn u64_for_schema(self, schemas: &[ZeArgSchema], v: u64) -> Self {
-        match schemas.get(self.args.len()).map(|s| s.kind) {
-            Some(ZeArgKind::DevicePtr { .. }) => self.device_addr(v),
-            _ => self.scalar_u64(v),
-        }
-    }
-
     /// Number of bound kernel arguments.
     #[inline]
     pub fn len(&self) -> usize {
@@ -326,7 +317,7 @@ impl LaunchArgs {
 
 /// Builds a [`LaunchArgs`] list from typed kernel ABI arguments in exact Clang capture order.
 ///
-/// Crate-internal so raw `ptr:`/`opt:`/`u64s:` tags cannot escape `xedeek-l0`.
+/// Crate-internal so raw `ptr:`/`opt:` tags cannot escape `xedeek-l0`.
 macro_rules! launch_args {
     (@push $args:ident $(,)?) => {};
     (@push $args:ident, i32: $v:expr $(, $($rest:tt)*)?) => { $args = $args.scalar_i32($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
@@ -342,7 +333,6 @@ macro_rules! launch_args {
     (@push $args:ident, pod: $v:expr $(, $($rest:tt)*)?) => { $args = $args.pod_bytes($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, slm: $v:expr $(, $($rest:tt)*)?) => { $args = $args.local_mem($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, synthetic: $v:expr $(, $($rest:tt)*)?) => { $args = $args.with_synthetic($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
-    (@push $args:ident, u64s($schemas:expr): $v:expr $(, $($rest:tt)*)?) => { $args = $args.u64_for_schema($schemas, $v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, if $cond:expr => { $($inner:tt)* } $(, $($rest:tt)*)?) => {
         if $cond { $crate::launch_args!(@push $args, $($inner)*); }
         $crate::launch_args!(@push $args $(, $($rest)*)?);

@@ -1073,17 +1073,39 @@ sycl::event launch_dflash2_fused_qkv_bidir_attn_dev(
     sycl::half* attn_out, const int32_t* pos_ctx_dev, int block_size, int n_heads, int n_kv_heads,
     int head_dim, int sliding_window, bool causal_block, int kv_ring_cap, float rms_eps) {
   (void)head_dim;
-  const int gqa_ratio = n_heads / n_kv_heads;
   const int q_dim = n_heads * kHeadDim;
   const int kv_dim = n_kv_heads * kHeadDim;
-  const int qkv_dim = q_dim + 2 * kv_dim;
-  const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
   const int eff_window =
       (kv_ring_cap > 0)
           ? ((sliding_window > 0 && sliding_window < kv_ring_cap) ? sliding_window : kv_ring_cap)
           : sliding_window;
   const int ring_mask =
       (kv_ring_cap > 0 && (kv_ring_cap & (kv_ring_cap - 1)) == 0) ? (kv_ring_cap - 1) : 0;
+  const ::xedeek::Dflash2FusedQkvBidirAttnParams p{
+      qkv,
+      q_norm,
+      k_norm,
+      rope_lo,
+      rope_hi,
+      k_ctx,
+      v_ctx,
+      attn_out,
+      pos_ctx_dev,
+      block_size,
+      n_heads,
+      n_kv_heads,
+      n_heads / n_kv_heads,
+      q_dim,
+      kv_dim,
+      q_dim + 2 * kv_dim,
+      eff_window,
+      kv_ring_cap,
+      ring_mask,
+      causal_block ? 1u : 0u,
+      rms_eps,
+      1.0f / std::sqrt(static_cast<float>(kHeadDim)),
+      0u,
+  };
 
   constexpr int kSplits = 16;
   constexpr uint32_t kOffM = 0u;
@@ -1095,26 +1117,32 @@ sycl::event launch_dflash2_fused_qkv_bidir_attn_dev(
       sycl::nd_range<2>(
           sycl::range<2>(static_cast<size_t>(n_heads), static_cast<size_t>(block_size) * kSplits),
           sycl::range<2>(1, kSplits)),
-      [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmBytes>();
         const int h = static_cast<int>(item.get_group(0));
         const int qb = static_cast<int>(item.get_group(1));
         const int lid = static_cast<int>(item.get_local_id(1));
-        const int kvh = h / gqa_ratio;
+        const int kvh = h / p.gqa_ratio;
 
-        const int pos_start = pos_ctx_dev[0];
-        const int ctx_len = pos_ctx_dev[1];
-        const int ctx_begin = (eff_window > 0 && ctx_len > eff_window) ? (ctx_len - eff_window) : 0;
+        const int pos_start = p.pos_ctx_dev[0];
+        const int ctx_len = p.pos_ctx_dev[1];
+        const int ctx_begin =
+            (p.eff_window > 0 && ctx_len > p.eff_window) ? (ctx_len - p.eff_window) : 0;
         const int ctx_eff = ctx_len - ctx_begin;
-        const int total_kv = ctx_eff + (causal_block ? (qb + 1) : block_size);
+        const int total_kv = ctx_eff + ((p.causal_block != 0u) ? (qb + 1) : p.block_size);
+
+        const sycl::half* qkv_p = static_cast<const sycl::half*>(p.qkv);
+        const sycl::half* k_ctx_p = static_cast<const sycl::half*>(p.k_ctx);
+        const sycl::half* v_ctx_p = static_cast<const sycl::half*>(p.v_ctx);
 
         esimd::simd<float, kHalfDim> q0, q1;
         load_head128_f32(
-            qkv + static_cast<size_t>(qb) * qkv_dim + static_cast<size_t>(h) * kHeadDim, q0, q1);
-        apply_optional_rmsnorm_rope_factored(q0, q1, q_norm, rope_lo, rope_hi, pos_start + qb,
-                                             rms_eps);
-        q0 = esimd::simd<float, kHalfDim>(esimd::simd<sycl::half, kHalfDim>(q0)) * inv_sqrt_d;
-        q1 = esimd::simd<float, kHalfDim>(esimd::simd<sycl::half, kHalfDim>(q1)) * inv_sqrt_d;
+            qkv_p + static_cast<size_t>(qb) * p.qkv_dim + static_cast<size_t>(h) * kHeadDim, q0,
+            q1);
+        apply_optional_rmsnorm_rope_factored(q0, q1, p.q_norm, p.rope_lo, p.rope_hi, pos_start + qb,
+                                             p.rms_eps);
+        q0 = esimd::simd<float, kHalfDim>(esimd::simd<sycl::half, kHalfDim>(q0)) * p.inv_sqrt_d;
+        q1 = esimd::simd<float, kHalfDim>(esimd::simd<sycl::half, kHalfDim>(q1)) * p.inv_sqrt_d;
 
         float m_max = -1e30f;
         float l_sum = 0.0f;
@@ -1123,18 +1151,18 @@ sycl::event launch_dflash2_fused_qkv_bidir_attn_dev(
         for (int idx = lid; idx < total_kv; idx += kSplits) {
           esimd::simd<float, kHalfDim> k0, k1, v0, v1;
           if (idx < ctx_eff) {
-            const int phys_pos = ring_wrap_pos(ctx_begin + idx, ring_mask, kv_ring_cap);
-            const size_t kv_off = (static_cast<size_t>(phys_pos) * n_kv_heads + kvh) * kHeadDim;
-            load_head128_f32(k_ctx + kv_off, k0, k1);
-            load_head128_f32(v_ctx + kv_off, v0, v1);
+            const int phys_pos = ring_wrap_pos(ctx_begin + idx, p.ring_mask, p.kv_ring_cap);
+            const size_t kv_off = (static_cast<size_t>(phys_pos) * p.n_kv_heads + kvh) * kHeadDim;
+            load_head128_f32(k_ctx_p + kv_off, k0, k1);
+            load_head128_f32(v_ctx_p + kv_off, v0, v1);
           } else {
             const int kb = idx - ctx_eff;
-            const sycl::half* kb_row = qkv + static_cast<size_t>(kb) * qkv_dim;
-            const size_t k_off = static_cast<size_t>(q_dim) + static_cast<size_t>(kvh) * kHeadDim;
-            const size_t v_off = k_off + static_cast<size_t>(kv_dim);
+            const sycl::half* kb_row = qkv_p + static_cast<size_t>(kb) * p.qkv_dim;
+            const size_t k_off = static_cast<size_t>(p.q_dim) + static_cast<size_t>(kvh) * kHeadDim;
+            const size_t v_off = k_off + static_cast<size_t>(p.kv_dim);
             load_head128_f32(kb_row + k_off, k0, k1);
-            apply_optional_rmsnorm_rope_factored(k0, k1, k_norm, rope_lo, rope_hi, pos_start + kb,
-                                                 rms_eps);
+            apply_optional_rmsnorm_rope_factored(k0, k1, p.k_norm, p.rope_lo, p.rope_hi,
+                                                 pos_start + kb, p.rms_eps);
             k0 = esimd::simd<float, kHalfDim>(esimd::simd<sycl::half, kHalfDim>(k0));
             k1 = esimd::simd<float, kHalfDim>(esimd::simd<sycl::half, kHalfDim>(k1));
             load_head128_f32(kb_row + v_off, v0, v1);
@@ -1142,10 +1170,10 @@ sycl::event launch_dflash2_fused_qkv_bidir_attn_dev(
           const float score = esimd::reduce<float>(q0 * k0 + q1 * k1, std::plus<>{});
           const float new_max = (score > m_max) ? score : m_max;
           const float exp_old = (l_sum > 0.0f) ? esimd::exp(m_max - new_max) : 0.0f;
-          const float p = esimd::exp(score - new_max);
-          o0 = o0 * exp_old + v0 * p;
-          o1 = o1 * exp_old + v1 * p;
-          l_sum = l_sum * exp_old + p;
+          const float prob = esimd::exp(score - new_max);
+          o0 = o0 * exp_old + v0 * prob;
+          o1 = o1 * exp_old + v1 * prob;
+          l_sum = l_sum * exp_old + prob;
           m_max = new_max;
         }
 
@@ -1177,10 +1205,10 @@ sycl::event launch_dflash2_fused_qkv_bidir_attn_dev(
                        w;
           }
         }
-        const size_t q_out_off = (static_cast<size_t>(qb) * n_heads + h) * kHeadDim;
-        esimd::block_store<sycl::half, kSlice>(attn_out + q_out_off + lid * kSlice,
-                                               esimd::simd<sycl::half, kSlice>(out_acc * inv_l),
-                                               xedeek::esimd_lsc::kStoreStream16);
+        const size_t q_out_off = (static_cast<size_t>(qb) * p.n_heads + h) * kHeadDim;
+        esimd::block_store<sycl::half, kSlice>(
+            static_cast<sycl::half*>(p.attn_out) + q_out_off + lid * kSlice,
+            esimd::simd<sycl::half, kSlice>(out_acc * inv_l), xedeek::esimd_lsc::kStoreStream16);
       });
 }
 

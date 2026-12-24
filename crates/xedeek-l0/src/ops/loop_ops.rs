@@ -7,6 +7,10 @@ use crate::catalog::ComputeSink;
 use crate::error::L0Result;
 use crate::event::Event;
 use crate::hot_kernels::HotKernel;
+use crate::pack::pod_abi::{
+    InklingAttnPrepStoreQ8Params, InklingControllerV2Params, InklingDepthNormParams,
+    InklingQrgsKvW4a16Params, MoeDownSconvResParams, SwaAttnDecodeParams, SwaAttnVerifyParams,
+};
 use crate::unit::KernelUnit;
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
@@ -445,7 +449,7 @@ impl LoopKernels<'_> {
                 use_proj,
             }
         };
-        let params = crate::pack::pod_abi::SwaAttnDecodeParams {
+        let params = SwaAttnDecodeParams {
             q_in: b.q_in,
             r_in: b.r_in.unwrap_or(0),
             gate_in: b.gate_in.unwrap_or(0),
@@ -516,7 +520,7 @@ impl LoopKernels<'_> {
                 use_proj,
             }
         };
-        let params = crate::pack::pod_abi::SwaAttnVerifyParams {
+        let params = SwaAttnVerifyParams {
             q_in: b.q_in,
             r_in: b.r_in.unwrap_or(0),
             gate_in: b.gate_in.unwrap_or(0),
@@ -570,13 +574,31 @@ impl LoopKernels<'_> {
         } else {
             "integral_constantIbLb1EEE"
         };
+        let params = InklingDepthNormParams {
+            x: a.x,
+            blocks: a.blocks.unwrap_or(0),
+            queries: a.queries.unwrap_or(0),
+            norm0: a.norm0.unwrap_or(0),
+            norm1: a.norm1.unwrap_or(0),
+            norm2: a.norm2.unwrap_or(0),
+            out0: a.out0.unwrap_or(0),
+            out1: a.out1.unwrap_or(0),
+            out2: a.out2.unwrap_or(0),
+            partial_out: a.partial_out.unwrap_or(0),
+            blk_stride: (a.batch_m as u64) * (a.hidden as u64),
+            n_blocks: a.n_blocks,
+            n_out: a.n_out,
+            hidden: a.hidden,
+            chunks: a.hidden / 32,
+            inv_hidden: 1.0f32 / (a.hidden as f32),
+            inv_sqrt_hidden: 1.0f32 / (a.hidden as f32).sqrt(),
+            eps: a.eps,
+            pad: 0,
+        };
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_depth_norm", tag]),
             2d((36, 1), (1, groups)),
-            [i32: a.n_out, i32: a.hidden, opt: a.norm0, opt: a.norm1, opt: a.norm2,
-             opt: a.out0, opt: a.out1, opt: a.out2, ptr: a.x, opt: a.blocks, opt: a.partial_out,
-             opt: a.queries, i32: a.n_blocks, u64: (a.batch_m as u64) * (a.hidden as u64),
-             f32: 1.0f32 / (a.hidden as f32), f32: a.eps, f32: 1.0f32 / (a.hidden as f32).sqrt()]
+            [pod: &params.to_le_bytes()]
         )
     }
 
@@ -588,17 +610,44 @@ impl LoopKernels<'_> {
     ) -> L0Result<()> {
         let total_groups = a.groups()?;
         let cat_dim = 2 * a.hidden;
-        let inv_hidden = 1.0f32 / (a.hidden as f32);
+        let params = InklingControllerV2Params {
+            x0: a.x0,
+            x1: a.x1.unwrap_or(0),
+            x2: a.x2.unwrap_or(0),
+            saved: a.saved,
+            prior_last: a.prior_last,
+            cp_q0: a.cp_q0,
+            cp_q1: a.cp_q1.unwrap_or(0),
+            cp_q2: a.cp_q2.unwrap_or(0),
+            w_down: a.w_down,
+            w_up_forget: a.w_up_forget,
+            w_up_gain: a.w_up_gain,
+            norm0: a.norm0,
+            norm1: a.norm1.unwrap_or(0),
+            norm2: a.norm2.unwrap_or(0),
+            out0: a.out0,
+            out1: a.out1.unwrap_or(0),
+            out2: a.out2.unwrap_or(0),
+            msg_scratch: a.msg_scratch,
+            cat_scratch: a.cat_scratch,
+            d_scratch: a.d_scratch,
+            n_streams: a.n_streams,
+            hidden: a.hidden,
+            cat_dim,
+            k_slice: cat_dim / 8,
+            chunks: a.hidden / 32,
+            inv_hidden: 1.0f32 / (a.hidden as f32),
+            inv_sqrt_hidden: 1.0f32 / (a.hidden as f32).sqrt(),
+            eps: a.eps,
+        };
+        let bytes = params.to_le_bytes();
         dispatch_kernel!(
             self.0, sink,
             esimd(KernelUnit::LoopOps, &["launch_inkling_controller_v2", "nd_itemILi2EEEE_"]),
             2d((36, 1), (1, total_groups)),
-            [i32: a.n_streams, i32: a.hidden, ptr: a.x0, opt: a.x1, opt: a.x2, ptr: a.cp_q0, opt: a.cp_q1,
-             opt: a.cp_q2, ptr: a.saved, ptr: a.prior_last, f32: 1.0f32 / (a.hidden as f32).sqrt(),
-             f32: inv_hidden, f32: a.eps, ptr: a.msg_scratch, ptr: a.cat_scratch, i32: cat_dim]
+            [pod: &bytes]
         )?;
-        let batched = a.batch_m > 1;
-        let tail = if batched {
+        let tail = if a.batch_m > 1 {
             "launch_controller_v2_tail_2304ILb1EE"
         } else {
             "launch_controller_v2_tail_2304ILb0EE"
@@ -606,20 +655,17 @@ impl LoopKernels<'_> {
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &[tail, "nd_itemILi2EEEE_"]),
             2d((16, 1), (32, total_groups)),
-            [if batched => { i32: a.n_streams }, ptr: a.cat_scratch, i32: cat_dim, ptr: a.w_down,
-             i32: cat_dim / 8, ptr: a.d_scratch]
+            [pod: &bytes]
         )?;
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &[tail, "nd_itemILi2EEEE0_"]),
             2d((4, 1), ((a.hidden / 32) as u32, total_groups)),
-            [i32: a.n_streams, i32: a.hidden, ptr: a.w_up_forget, ptr: a.w_up_gain, ptr: a.d_scratch,
-             ptr: a.x0, opt: a.x1, opt: a.x2, ptr: a.out0, opt: a.out1, opt: a.out2, ptr: a.msg_scratch]
+            [pod: &bytes]
         )?;
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &[tail, "nd_itemILi2EEEE1_"]),
             2d((36, 1), (1, total_groups)),
-            [if batched => { i32: a.n_streams, i32: a.hidden }, ptr: a.norm0, opt: a.norm1, opt: a.norm2,
-             ptr: a.out0, opt: a.out1, opt: a.out2, f32: inv_hidden, f32: a.eps]
+            [pod: &bytes]
         )
     }
 
@@ -631,12 +677,28 @@ impl LoopKernels<'_> {
     ) -> L0Result<()> {
         let (qrgs_tiles, kv_tiles) = (p.qrgs_rows / 16, p.kv_dim / 16);
         let total_tiles = qrgs_tiles + 2 * kv_tiles;
+        let params = InklingQrgsKvW4a16Params {
+            in_q: p.in_q,
+            in_k: p.in_k,
+            in_v: p.in_v,
+            qrgs_w: p.qrgs_w,
+            qrgs_s: p.qrgs_s,
+            wk_w: p.wk_w,
+            wk_s: p.wk_s,
+            wv_w: p.wv_w,
+            wv_s: p.wv_s,
+            qrgs_out: p.qrgs_out,
+            k_out: p.k_out,
+            v_out: p.v_out,
+            qrgs_tiles,
+            kv_tiles,
+            total_tiles,
+            num_k_groups: p.hidden / 128,
+        };
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_qrgs_kv_w4a16"]),
             1d(12, (total_tiles + 3) / 4),
-            [i32: total_tiles, ptr: p.in_q, ptr: p.qrgs_w, ptr: p.qrgs_s, ptr: p.qrgs_out, i32: qrgs_tiles,
-             i32: kv_tiles, ptr: p.in_k, ptr: p.wk_w, ptr: p.wk_s, ptr: p.k_out, ptr: p.in_v, ptr: p.wv_w,
-             ptr: p.wv_s, ptr: p.v_out, i32: p.hidden / 128]
+            [pod: &params.to_le_bytes()]
         )
     }
 
@@ -653,15 +715,43 @@ impl LoopKernels<'_> {
         };
         let r_wgs = (a.num_heads + 3) / 4;
         let total_wgs = (a.num_heads + r_wgs + 2 * a.num_kv_heads) as u32;
+        let params = InklingAttnPrepStoreQ8Params {
+            qrgs: a.qrgs,
+            k_proj: a.k_proj,
+            v_proj: a.v_proj,
+            in_k: a.in_k.unwrap_or(0),
+            in_v: a.in_v.unwrap_or(0),
+            k_sconv_w: a.k_sconv_w,
+            v_sconv_w: a.v_sconv_w,
+            k_sconv_proj: a.k_sconv_proj.unwrap_or(0),
+            v_sconv_proj: a.v_sconv_proj.unwrap_or(0),
+            k_ring: a.k_ring,
+            v_ring: a.v_ring,
+            q_clip_scale: a.q_clip_scale,
+            rel_clip_scale: a.rel_clip_scale,
+            k_cache: a.k_cache,
+            k_scales: a.k_scales,
+            v_cache: a.v_cache,
+            v_scales: a.v_scales,
+            pos_dev: a.pos_dev.unwrap_or(0),
+            num_heads: a.num_heads,
+            num_kv_heads: a.num_kv_heads,
+            head_dim: a.head_dim,
+            d_rel: a.d_rel,
+            r_wgs,
+            q_dim: a.num_heads * a.head_dim,
+            kv_dim: a.num_kv_heads * a.head_dim,
+            hidden: a.hidden,
+            max_kv_slots: a.max_kv_slots,
+            pos_imm: a.pos_imm,
+            qk_clip: a.qk_clip,
+            rel_clip: a.rel_clip,
+            eps: a.eps,
+            pad: 0,
+        };
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &[tag]), 2d((4, 1), (1, total_wgs)),
-            [opt: a.pos_dev, i32: a.pos_imm, i32: a.num_heads, i32: a.head_dim, ptr: a.qrgs,
-             ptr: a.q_clip_scale, f32: a.qk_clip, i32: r_wgs, i32: a.d_rel, i32: a.num_heads * a.head_dim,
-             ptr: a.rel_clip_scale, f32: a.rel_clip, i32: a.num_kv_heads, ptr: a.k_proj, ptr: a.v_proj,
-             ptr: a.k_sconv_w, ptr: a.v_sconv_w, opt: a.k_sconv_proj, opt: a.v_sconv_proj, opt: a.in_k,
-             opt: a.in_v, ptr: a.k_ring, ptr: a.v_ring, ptr: a.k_cache, ptr: a.v_cache, ptr: a.k_scales,
-             ptr: a.v_scales, if a.is_global => { i32: a.hidden },
-             i32: a.num_kv_heads * a.head_dim, f32: a.eps, i32: a.max_kv_slots]
+            [pod: &params.to_le_bytes()]
         )
     }
 
@@ -730,12 +820,12 @@ impl LoopKernels<'_> {
         };
         let sym = format!("launch_inkling_moe_gate_up_swiglu_implILi{split_k}EE");
         dispatch_kernel!(
-            self.0, sink, esimd(KernelUnit::LoopOps, &[&sym]), schemas(schemas),
+            self.0, sink, esimd(KernelUnit::LoopOps, &[&sym]),
             1d(8 * split_k, (total_tiles + 7) / 8),
             [i32: num_tiles, i32: total_tiles, ptr: p.active_expert_ids, i32: num_k_groups, ptr: p.experts_qw,
-             u64s(schemas): W4A16G128Spec::qweight_u32_count((2 * p.inter) as usize, p.hidden as usize) as u64,
+             u64: W4A16G128Spec::qweight_u32_count((2 * p.inter) as usize, p.hidden as usize) as u64,
              ptr: p.experts_sc,
-             u64s(schemas): W4A16G128Spec::scale_f16_count((2 * p.inter) as usize, p.hidden as usize) as u64,
+             u64: W4A16G128Spec::scale_f16_count((2 * p.inter) as usize, p.hidden as usize) as u64,
              ptr: p.x, f32: p.gate_cap, f32: p.up_cap, ptr: p.out_mid, i32: p.inter]
         )
     }
@@ -747,15 +837,33 @@ impl LoopKernels<'_> {
         p: &InklingMoeDownSconvResArgs,
     ) -> L0Result<()> {
         let num_n_tiles = p.hidden / 16;
+        let params = MoeDownSconvResParams {
+            x_mid: p.x_mid,
+            experts_qw: p.experts_qw,
+            experts_sc: p.experts_sc,
+            experts_global_scales: 0,
+            active_expert_ids: p.active_expert_ids,
+            active_expert_weights: p.active_expert_weights,
+            w_static: p.w_static,
+            ring: p.ring,
+            res_in: p.res_in.unwrap_or(0),
+            out: p.out,
+            pos_dev: p.pos_dev.unwrap_or(0),
+            expert_qw_stride: W4A16G128Spec::qweight_u32_count(p.hidden as usize, p.inter as usize)
+                as u64,
+            expert_sc_stride: W4A16G128Spec::scale_f16_count(p.hidden as usize, p.inter as usize)
+                as u64,
+            num_k_groups: p.inter / 128,
+            num_n_tiles,
+            num_active: p.num_active,
+            hidden: p.hidden,
+            inter: p.inter,
+            pos_imm: p.pos_imm,
+        };
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_moe_down_sconv_res"]),
-            schemas(schemas), 1d(16, (num_n_tiles + 1) / 2),
-            [i32: num_n_tiles, i32: p.inter / 128, i32: p.num_active, ptr: p.active_expert_ids,
-             ptr: p.active_expert_weights, ptr: p.x_mid, i32: p.inter, ptr: p.experts_qw,
-             u64s(schemas): W4A16G128Spec::qweight_u32_count(p.hidden as usize, p.inter as usize) as u64,
-             ptr: p.experts_sc,
-             u64s(schemas): W4A16G128Spec::scale_f16_count(p.hidden as usize, p.inter as usize) as u64,
-             opt: p.pos_dev, i32: p.pos_imm, ptr: p.ring, i32: p.hidden, ptr: p.w_static, opt: p.res_in, ptr: p.out]
+            1d(16, (num_n_tiles + 1) / 2),
+            [pod: &params.to_le_bytes()]
         )
     }
 

@@ -320,23 +320,45 @@ inline sycl::event launch_moe_w4a16_g32_asym_gate_up_swiglu_grouped_xmx(
   const int num_tiles = inter / W4A16G32AsymSpec::kTileN;
   const int wgs_per_group = (num_tiles + kLocal - 1) / kLocal;
   const int num_wgs = num_groups * wgs_per_group;
-  const int active_kg = hidden / W4A16G32AsymSpec::kGroupSize;
-  const int padded_kg = static_cast<int>(W4A16G32AsymSpec::padded_k_groups(hidden));
-  const size_t expert_qw_stride = W4A16G32AsymSpec::qweight_u32_count(2 * inter, hidden);
-  const size_t expert_sm_stride = W4A16G32AsymSpec::scale_min_f16_count(2 * inter, hidden);
+  const ::xedeek::MoeGroupedGateUpParams p{
+      x,
+      experts_qw,
+      experts_sm,
+      nullptr,
+      nullptr,
+      group_slots,
+      group_tok_cnt,
+      group_tok_ids,
+      group_pair_ids,
+      out_mid,
+      W4A16G32AsymSpec::qweight_u32_count(2 * inter, hidden),
+      W4A16G32AsymSpec::scale_min_f16_count(2 * inter, hidden),
+      0u,
+      wgs_per_group,
+      1,
+      0,
+      num_groups,
+      group_stride,
+      num_tiles,
+      hidden / W4A16G32AsymSpec::kGroupSize,
+      static_cast<int>(W4A16G32AsymSpec::padded_k_groups(hidden)),
+      inter,
+      hidden,
+      SOFTCAP ? gate_cap : 0.0f,
+      SOFTCAP ? up_cap : 0.0f,
+  };
 
   return q.parallel_for(
       sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
                         sycl::range<1>(kLocal)),
-      [wgs_per_group, group_slots, group_tok_cnt, num_tiles, experts_qw, expert_qw_stride,
-       experts_sm, expert_sm_stride, active_kg, padded_kg, group_tok_ids, group_stride,
-       group_pair_ids, hidden, x, gate_cap, up_cap, out_mid, inter](sycl::nd_item<1> item)
-          SYCL_ESIMD_KERNEL {
-            moe_w4_g32_asym_grouped_xmx_body<true, SOFTCAP>(
-                item, wgs_per_group, group_slots, group_tok_cnt, num_tiles, experts_qw,
-                expert_qw_stride, experts_sm, expert_sm_stride, active_kg, padded_kg, group_tok_ids,
-                group_stride, group_pair_ids, nullptr, hidden, x, gate_cap, up_cap, out_mid, inter);
-          });
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        moe_w4_g32_asym_grouped_xmx_body<true, SOFTCAP>(
+            item, p.wgs_per_group, p.group_slots, p.group_tok_cnt, p.num_tiles, p.experts_qw,
+            p.expert_qw_stride, static_cast<const sycl::half*>(p.experts_sc), p.expert_sc_stride,
+            p.num_k_groups, p.padded_k_groups, p.group_tok_ids, p.group_stride, p.group_pair_ids,
+            nullptr, p.hidden, static_cast<const sycl::half*>(p.x), SOFTCAP ? p.act_p0 : 0.0f,
+            SOFTCAP ? p.act_p1 : 0.0f, static_cast<sycl::half*>(p.out_mid), p.inter);
+      });
 }
 
 inline sycl::event launch_moe_w4a16_g32_asym_down_grouped_xmx_stage1(
@@ -348,23 +370,42 @@ inline sycl::event launch_moe_w4a16_g32_asym_down_grouped_xmx_stage1(
   const int num_n_tiles = hidden / W4A16G32AsymSpec::kTileN;
   const int wgs_per_group = (num_n_tiles + kLocal - 1) / kLocal;
   const int num_wgs = num_groups * wgs_per_group;
-  const int active_kg = inter / W4A16G32AsymSpec::kGroupSize;
-  const int padded_kg = static_cast<int>(W4A16G32AsymSpec::padded_k_groups(inter));
-  const size_t expert_qw_stride = W4A16G32AsymSpec::qweight_u32_count(hidden, inter);
-  const size_t expert_sm_stride = W4A16G32AsymSpec::scale_min_f16_count(hidden, inter);
+  const ::xedeek::MoeGroupedDownStage1Params p{
+      x_mid,
+      experts_qw,
+      experts_sm,
+      nullptr,
+      nullptr,
+      group_slots,
+      group_tok_cnt,
+      group_pair_ids,
+      group_tok_wts,
+      pair_out_half,
+      W4A16G32AsymSpec::qweight_u32_count(hidden, inter),
+      W4A16G32AsymSpec::scale_min_f16_count(hidden, inter),
+      wgs_per_group,
+      1,
+      0,
+      num_groups,
+      group_stride,
+      num_n_tiles,
+      inter / W4A16G32AsymSpec::kGroupSize,
+      static_cast<int>(W4A16G32AsymSpec::padded_k_groups(inter)),
+      hidden,
+      inter,
+  };
 
-  return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
-                                          sycl::range<1>(kLocal)),
-                        [wgs_per_group, group_slots, group_tok_cnt, num_n_tiles, experts_qw,
-                         expert_qw_stride, experts_sm, expert_sm_stride, active_kg, padded_kg,
-                         group_pair_ids, group_stride, group_tok_wts, inter, x_mid, pair_out_half,
-                         hidden](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-                          moe_w4_g32_asym_grouped_xmx_body<false, false>(
-                              item, wgs_per_group, group_slots, group_tok_cnt, num_n_tiles,
-                              experts_qw, expert_qw_stride, experts_sm, expert_sm_stride, active_kg,
-                              padded_kg, group_pair_ids, group_stride, group_pair_ids,
-                              group_tok_wts, inter, x_mid, 0.0f, 0.0f, pair_out_half, hidden);
-                        });
+  return q.parallel_for(
+      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),
+                        sycl::range<1>(kLocal)),
+      [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+        moe_w4_g32_asym_grouped_xmx_body<false, false>(
+            item, p.wgs_per_group, p.group_slots, p.group_tok_cnt, p.num_n_tiles, p.experts_qw,
+            p.expert_qw_stride, static_cast<const sycl::half*>(p.experts_sc), p.expert_sc_stride,
+            p.num_k_groups, p.padded_k_groups, p.group_pair_ids, p.group_stride, p.group_pair_ids,
+            p.group_tok_wts, p.inter, static_cast<const sycl::half*>(p.x_mid), 0.0f, 0.0f,
+            static_cast<sycl::half*>(p.pair_out_half), p.hidden);
+      });
 }
 
 void anchor_moe_w4a16_g32_asym_kernels(void (**out)()) {

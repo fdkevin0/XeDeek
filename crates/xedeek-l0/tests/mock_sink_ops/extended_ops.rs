@@ -1240,7 +1240,12 @@ fn run_extended_loop_ops(catalog: &KernelCatalog, require_schema: bool) {
     assert!(p_glob
         .kernel_name
         .contains("launch_inkling_attn_prep_store_q8_implILb1EE"));
-    assert_eq!(p_glob.args.len(), p_loc.args.len() + 1);
+    assert_eq!(p_loc.args.len(), 1);
+    assert_eq!(p_glob.args.len(), 1);
+    assert_eq!(
+        p_glob.args[0].as_scalar_bytes().unwrap().len(),
+        xedeek_l0::InklingAttnPrepStoreQ8Params::BYTE_SIZE
+    );
 
     // inkling_o_proj_sconv_res
     loops

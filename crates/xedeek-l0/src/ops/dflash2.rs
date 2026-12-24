@@ -294,14 +294,35 @@ impl Dflash2Kernels<'_> {
             } else {
                 p.sliding_window
             };
+        let params = crate::pack::pod_abi::Dflash2FusedQkvBidirAttnParams {
+            qkv: p.qkv,
+            q_norm: p.q_norm.unwrap_or(0),
+            k_norm: p.k_norm.unwrap_or(0),
+            rope_lo: p.rope_lo.unwrap_or(0),
+            rope_hi: p.rope_hi.unwrap_or(0),
+            k_ctx: p.k_ctx.unwrap_or(0),
+            v_ctx: p.v_ctx.unwrap_or(0),
+            attn_out: p.attn_out,
+            pos_ctx_dev: p.pos_ctx_dev,
+            block_size: p.block_size,
+            n_heads: p.n_heads,
+            n_kv_heads: p.n_kv_heads,
+            gqa_ratio: p.n_heads / p.n_kv_heads,
+            q_dim,
+            kv_dim,
+            qkv_dim: q_dim + 2 * kv_dim,
+            eff_window,
+            kv_ring_cap: p.kv_ring_cap,
+            ring_mask: power_of_two_mask(p.kv_ring_cap),
+            causal_block: u32::from(p.causal_block),
+            rms_eps: p.rms_eps,
+            inv_sqrt_d: 1.0f32 / (DFLASH2_HEAD_DIM as f32).sqrt(),
+            pad: 0,
+        };
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::Dflash2FusedQkvBidirAttnDev,
             2d((16, 1), (p.block_size as u32, p.n_heads as u32)),
-            [i32: p.n_heads / p.n_kv_heads, ptr: p.pos_ctx_dev, i32: eff_window, bool: p.causal_block,
-             i32: p.block_size, ptr: p.qkv, i32: q_dim + 2 * kv_dim, opt: p.q_norm, opt: p.rope_lo, opt: p.rope_hi,
-             f32: p.rms_eps, f32: 1.0f32 / (DFLASH2_HEAD_DIM as f32).sqrt(), i32: power_of_two_mask(p.kv_ring_cap),
-             i32: p.kv_ring_cap, i32: p.n_kv_heads, opt: p.k_ctx, opt: p.v_ctx, i32: q_dim, i32: kv_dim,
-             opt: p.k_norm, i32: p.n_heads, ptr: p.attn_out]
+            [pod: &params.to_le_bytes()]
         )
     }
 

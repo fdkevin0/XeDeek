@@ -298,20 +298,8 @@ macro_rules! dispatch_kernel {
         let __a = $crate::launch_args![$($args)*];
         $crate::dispatch_kernel!(@submit $sink, __k, $dim($l, $g), __a $(, $sig, $wait)?)
     }};
-    ($cat:expr, $sink:expr, hot: $key:expr, schemas($s:ident), $dim:tt($l:expr, $g:expr), [$($args:tt)*] $(, $sig:expr, $wait:expr)?) => {{
-        let __k = $cat.hot_kernel($key)?;
-        let $s = __k.arg_schemas();
-        let __a = $crate::launch_args![$($args)*];
-        $crate::dispatch_kernel!(@submit $sink, __k, $dim($l, $g), __a $(, $sig, $wait)?)
-    }};
     ($cat:expr, $sink:expr, esimd($unit:expr, $pats:expr), $dim:tt($l:expr, $g:expr), [$($args:tt)*] $(, $sig:expr, $wait:expr)?) => {{
         let __k = $cat.esimd_kernel($unit, $pats)?;
-        let __a = $crate::launch_args![$($args)*];
-        $crate::dispatch_kernel!(@submit $sink, __k, $dim($l, $g), __a $(, $sig, $wait)?)
-    }};
-    ($cat:expr, $sink:expr, esimd($unit:expr, $pats:expr), schemas($s:ident), $dim:tt($l:expr, $g:expr), [$($args:tt)*] $(, $sig:expr, $wait:expr)?) => {{
-        let __k = $cat.esimd_kernel($unit, $pats)?;
-        let $s = __k.arg_schemas();
         let __a = $crate::launch_args![$($args)*];
         $crate::dispatch_kernel!(@submit $sink, __k, $dim($l, $g), __a $(, $sig, $wait)?)
     }};

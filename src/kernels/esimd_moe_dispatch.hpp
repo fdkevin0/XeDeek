@@ -1038,7 +1038,60 @@ XEDEEK_ESIMD_INLINE void moe_w4a16_down_mtile_hc_inject_kernel(
                           });                                                                      \
   }
 
-#define XEDEEK_DEFINE_MOE_GROUPED_LAUNCHERS(TRAIT, XMX_GU_FN, DN_S1_FN, XMX_DN_FN, RED_S2_FN)      \
+#define XEDEEK_DEFINE_MOE_GROUPED_LAUNCHERS(TRAIT, GU_GRP_FN, XMX_GU_FN, DN_S1_FN, XMX_DN_FN,      \
+                                            RED_S2_FN)                                             \
+  template <int SPLIT_K, bool SOFTCAP>                                                             \
+  inline sycl::event GU_GRP_FN(sycl::queue& q, const sycl::half* x, const uint32_t* experts_qw,    \
+                               const sycl::half* experts_sc, const int32_t* group_slots,           \
+                               const int32_t* group_tok_cnt, const int32_t* group_tok_ids,         \
+                               const int32_t* group_pair_ids, sycl::half* out_mid, int num_groups, \
+                               int inter, int hidden, float gate_cap, float up_cap) {              \
+    static_assert(SPLIT_K == 1 || SPLIT_K == 4 || SPLIT_K == 8,                                    \
+                  "Grouped MoE gate_up SPLIT_K must be 1, 4, or 8");                               \
+    constexpr int kTileN = TRAIT::kTileN, kGroup = TRAIT::kGroup;                                  \
+    constexpr int kWgTiles = (SPLIT_K == 1) ? 16 : (16 / SPLIT_K), kLocal = kWgTiles * SPLIT_K;    \
+    const int num_tiles = inter / kTileN;                                                          \
+    const int wgs_per_group = (num_tiles + kWgTiles - 1) / kWgTiles;                               \
+    const int num_wgs = num_groups * wgs_per_group;                                                \
+    const ::xedeek::MoeGroupedGateUpParams p{                                                      \
+        x,                                                                                         \
+        experts_qw,                                                                                \
+        experts_sc,                                                                                \
+        nullptr,                                                                                   \
+        nullptr,                                                                                   \
+        group_slots,                                                                               \
+        group_tok_cnt,                                                                             \
+        group_tok_ids,                                                                             \
+        group_pair_ids,                                                                            \
+        out_mid,                                                                                   \
+        TRAIT::qweight_u32_count(2 * inter, hidden),                                               \
+        TRAIT::scale_f16_count(2 * inter, hidden),                                                 \
+        0u,                                                                                        \
+        wgs_per_group,                                                                             \
+        1,                                                                                         \
+        0,                                                                                         \
+        num_groups,                                                                                \
+        8,                                                                                         \
+        num_tiles,                                                                                 \
+        hidden / kGroup,                                                                           \
+        0,                                                                                         \
+        inter,                                                                                     \
+        hidden,                                                                                    \
+        SOFTCAP ? gate_cap : 0.0f,                                                                 \
+        SOFTCAP ? up_cap : 0.0f,                                                                   \
+    };                                                                                             \
+    return q.parallel_for(                                                                         \
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),                   \
+                          sycl::range<1>(kLocal)),                                                 \
+        [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                                             \
+          moe_gate_up_swiglu_grouped_kernel<TRAIT, SPLIT_K, SOFTCAP>(                              \
+              item, p.wgs_per_group, p.group_slots, p.group_tok_cnt, p.num_groups,                 \
+              static_cast<const sycl::half*>(p.x), p.experts_qw, p.expert_qw_stride,               \
+              static_cast<const sycl::half*>(p.experts_sc), p.expert_sc_stride, p.group_tok_ids,   \
+              p.group_pair_ids, static_cast<sycl::half*>(p.out_mid), p.num_tiles, p.num_k_groups,  \
+              p.inter, p.hidden, SOFTCAP ? p.act_p0 : 0.0f, SOFTCAP ? p.act_p1 : 0.0f);            \
+        });                                                                                        \
+  }                                                                                                \
   template <bool SOFTCAP>                                                                          \
   inline sycl::event XMX_GU_FN(                                                                    \
       sycl::queue& q, const sycl::half* x, const uint32_t* experts_qw,                             \
@@ -1051,26 +1104,44 @@ XEDEEK_ESIMD_INLINE void moe_w4a16_down_mtile_hc_inject_kernel(
     const int m_chunks = (group_stride > 64) ? ((group_stride + 63) / 64) : 1;                     \
     const int k_merge = moe_xmx_k_merge(group_stride);                                             \
     const int num_wgs = num_groups * m_chunks * wgs_per_bundle;                                    \
-    const int num_k_groups = hidden / kGroup;                                                      \
-    const size_t expert_qw_stride = TRAIT::qweight_u32_count(2 * inter, hidden);                   \
-    const size_t expert_sc_stride = TRAIT::scale_f16_count(2 * inter, hidden);                     \
+    const ::xedeek::MoeGroupedGateUpParams p{                                                      \
+        x,                                                                                         \
+        experts_qw,                                                                                \
+        experts_sc,                                                                                \
+        nullptr,                                                                                   \
+        nullptr,                                                                                   \
+        group_slots,                                                                               \
+        group_tok_cnt,                                                                             \
+        group_tok_ids,                                                                             \
+        group_pair_ids,                                                                            \
+        out_mid,                                                                                   \
+        TRAIT::qweight_u32_count(2 * inter, hidden),                                               \
+        TRAIT::scale_f16_count(2 * inter, hidden),                                                 \
+        0u,                                                                                        \
+        wgs_per_bundle,                                                                            \
+        m_chunks,                                                                                  \
+        k_merge,                                                                                   \
+        num_groups,                                                                                \
+        group_stride,                                                                              \
+        num_tiles,                                                                                 \
+        hidden / kGroup,                                                                           \
+        0,                                                                                         \
+        inter,                                                                                     \
+        hidden,                                                                                    \
+        SOFTCAP ? gate_cap : 0.0f,                                                                 \
+        SOFTCAP ? up_cap : 0.0f,                                                                   \
+    };                                                                                             \
     return q.parallel_for(                                                                         \
         sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),                   \
                           sycl::range<1>(kLocal)),                                                 \
-        [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                                             \
-          if constexpr (SOFTCAP) {                                                                 \
-            moe_gate_up_swiglu_xmx_kernel<TRAIT, true>(                                            \
-                item, wgs_per_bundle, m_chunks, group_slots, group_tok_cnt, k_merge, num_groups,   \
-                x, experts_qw, expert_qw_stride, experts_sc, expert_sc_stride, group_tok_ids,      \
-                group_pair_ids, out_mid, group_stride, num_tiles, num_k_groups, inter, hidden,     \
-                gate_cap, up_cap);                                                                 \
-          } else {                                                                                 \
-            moe_gate_up_swiglu_xmx_kernel<TRAIT, false>(                                           \
-                item, wgs_per_bundle, m_chunks, group_slots, group_tok_cnt, k_merge, num_groups,   \
-                x, experts_qw, expert_qw_stride, experts_sc, expert_sc_stride, group_tok_ids,      \
-                group_pair_ids, out_mid, group_stride, num_tiles, num_k_groups, inter, hidden,     \
-                0.0f, 0.0f);                                                                       \
-          }                                                                                        \
+        [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                                             \
+          moe_gate_up_swiglu_xmx_kernel<TRAIT, SOFTCAP>(                                           \
+              item, p.wgs_per_group, p.m_chunks, p.group_slots, p.group_tok_cnt, p.k_merge,        \
+              p.num_groups, static_cast<const sycl::half*>(p.x), p.experts_qw, p.expert_qw_stride, \
+              static_cast<const sycl::half*>(p.experts_sc), p.expert_sc_stride, p.group_tok_ids,   \
+              p.group_pair_ids, static_cast<sycl::half*>(p.out_mid), p.group_stride, p.num_tiles,  \
+              p.num_k_groups, p.inter, p.hidden, SOFTCAP ? p.act_p0 : 0.0f,                        \
+              SOFTCAP ? p.act_p1 : 0.0f);                                                          \
         });                                                                                        \
   }                                                                                                \
   template <int SPLIT_K>                                                                           \
@@ -1085,16 +1156,40 @@ XEDEEK_ESIMD_INLINE void moe_w4a16_down_mtile_hc_inject_kernel(
     const int num_n_tiles = hidden / kTileN;                                                       \
     const int wgs_per_group = (num_n_tiles + kWgTiles - 1) / kWgTiles;                             \
     const int num_wgs = num_groups * wgs_per_group;                                                \
-    const int num_k_groups = inter / kGroup;                                                       \
-    const size_t expert_qw_stride = TRAIT::qweight_u32_count(hidden, inter);                       \
-    const size_t expert_sc_stride = TRAIT::scale_f16_count(hidden, inter);                         \
+    const ::xedeek::MoeGroupedDownStage1Params p{                                                  \
+        x_mid,                                                                                     \
+        experts_qw,                                                                                \
+        experts_sc,                                                                                \
+        nullptr,                                                                                   \
+        nullptr,                                                                                   \
+        group_slots,                                                                               \
+        group_tok_cnt,                                                                             \
+        group_pair_ids,                                                                            \
+        group_tok_wts,                                                                             \
+        pair_out_half,                                                                             \
+        TRAIT::qweight_u32_count(hidden, inter),                                                   \
+        TRAIT::scale_f16_count(hidden, inter),                                                     \
+        wgs_per_group,                                                                             \
+        1,                                                                                         \
+        0,                                                                                         \
+        num_groups,                                                                                \
+        8,                                                                                         \
+        num_n_tiles,                                                                               \
+        inter / kGroup,                                                                            \
+        0,                                                                                         \
+        hidden,                                                                                    \
+        inter,                                                                                     \
+    };                                                                                             \
     q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),        \
                                      sycl::range<1>(kLocal)),                                      \
-                   [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                                  \
+                   [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                                  \
                      moe_down_grouped_stage1_kernel<TRAIT, SPLIT_K>(                               \
-                         item, wgs_per_group, group_slots, group_tok_cnt, num_n_tiles, experts_qw, \
-                         expert_qw_stride, experts_sc, expert_sc_stride, num_k_groups,             \
-                         group_pair_ids, group_tok_wts, x_mid, inter, pair_out_half, hidden);      \
+                         item, p.wgs_per_group, p.group_slots, p.group_tok_cnt, p.num_n_tiles,     \
+                         p.experts_qw, p.expert_qw_stride,                                         \
+                         static_cast<const sycl::half*>(p.experts_sc), p.expert_sc_stride,         \
+                         p.num_k_groups, p.group_pair_ids, p.group_tok_wts,                        \
+                         static_cast<const sycl::half*>(p.x_mid), p.inter,                         \
+                         static_cast<sycl::half*>(p.pair_out_half), p.hidden);                     \
                    });                                                                             \
   }                                                                                                \
   inline void XMX_DN_FN(sycl::queue& q, const sycl::half* x_mid, const uint32_t* experts_qw,       \
@@ -1108,17 +1203,40 @@ XEDEEK_ESIMD_INLINE void moe_w4a16_down_mtile_hc_inject_kernel(
     const int m_chunks = (group_stride > 32) ? ((group_stride + 31) / 32) : 1;                     \
     const int k_merge = (group_stride > 16) ? 1 : (group_stride > 8) ? 2 : 4;                      \
     const int num_wgs = num_groups * m_chunks * wgs_per_bundle;                                    \
-    const int num_k_groups = inter / kGroup;                                                       \
-    const size_t expert_qw_stride = TRAIT::qweight_u32_count(hidden, inter);                       \
-    const size_t expert_sc_stride = TRAIT::scale_f16_count(hidden, inter);                         \
+    const ::xedeek::MoeGroupedDownStage1Params p{                                                  \
+        x_mid,                                                                                     \
+        experts_qw,                                                                                \
+        experts_sc,                                                                                \
+        nullptr,                                                                                   \
+        nullptr,                                                                                   \
+        group_slots,                                                                               \
+        group_tok_cnt,                                                                             \
+        group_pair_ids,                                                                            \
+        group_tok_wts,                                                                             \
+        pair_out_half,                                                                             \
+        TRAIT::qweight_u32_count(hidden, inter),                                                   \
+        TRAIT::scale_f16_count(hidden, inter),                                                     \
+        wgs_per_bundle,                                                                            \
+        m_chunks,                                                                                  \
+        k_merge,                                                                                   \
+        num_groups,                                                                                \
+        group_stride,                                                                              \
+        num_n_tiles,                                                                               \
+        inter / kGroup,                                                                            \
+        0,                                                                                         \
+        hidden,                                                                                    \
+        inter,                                                                                     \
+    };                                                                                             \
     q.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_wgs) * kLocal),        \
                                      sycl::range<1>(kLocal)),                                      \
-                   [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                                  \
+                   [p](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {                                  \
                      moe_down_grouped_xmx_stage1_kernel<TRAIT>(                                    \
-                         item, wgs_per_bundle, m_chunks, group_slots, group_tok_cnt, k_merge,      \
-                         num_groups, num_n_tiles, group_pair_ids, group_stride, inter, experts_qw, \
-                         expert_qw_stride, experts_sc, expert_sc_stride, num_k_groups, x_mid,      \
-                         group_tok_wts, pair_out_half, hidden);                                    \
+                         item, p.wgs_per_group, p.m_chunks, p.group_slots, p.group_tok_cnt,        \
+                         p.k_merge, p.num_groups, p.num_n_tiles, p.group_pair_ids, p.group_stride, \
+                         p.inter, p.experts_qw, p.expert_qw_stride,                                \
+                         static_cast<const sycl::half*>(p.experts_sc), p.expert_sc_stride,         \
+                         p.num_k_groups, static_cast<const sycl::half*>(p.x_mid), p.group_tok_wts, \
+                         static_cast<sycl::half*>(p.pair_out_half), p.hidden);                     \
                    });                                                                             \
   }                                                                                                \
   inline sycl::event RED_S2_FN(sycl::queue& q, const sycl::half* pair_out_half,                    \

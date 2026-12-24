@@ -354,34 +354,57 @@ inline sycl::event launch_gdn_recurrent_m1(sycl::queue& q, const sycl::half* qkv
   constexpr uint32_t kSlmBytes = kThreads * sizeof(float);
 
   const int kv_ratio = num_v_heads / num_k_heads;
-  const size_t q_dim = static_cast<size_t>(num_k_heads) * kHeadDim;
-  const size_t k_off_base = q_dim;
-  const size_t v_off_base = 2u * q_dim;
+  const uint64_t q_dim = static_cast<uint64_t>(num_k_heads) * kHeadDim;
+  const uint64_t v_dim = static_cast<uint64_t>(num_v_heads) * kHeadDim;
+  const ::xedeek::GdnRecurrentBatchedParams p{
+      qkv_conv,
+      kHasGate ? z : nullptr,
+      a,
+      b,
+      a_log,
+      dt_bias,
+      norm_w,
+      rec_state,
+      rec_state,
+      out,
+      q_dim,
+      v_dim,
+      2u * q_dim + v_dim,
+      kv_ratio,
+      1,
+      num_v_heads,
+      eps,
+      q_scale,
+      0u,
+  };
 
   return q.parallel_for(
       sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(num_v_heads), kThreads),
                         sycl::range<2>(1u, kThreads)),
-      [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmBytes>();
         const int vh = static_cast<int>(item.get_group(0));
         const int lid = static_cast<int>(item.get_local_id(1));
-        const int kh = vh / kv_ratio;
+        const int kh = vh / p.kv_ratio;
 
-        const sycl::half* q_ptr = qkv_conv + static_cast<size_t>(kh) * kHeadDim;
-        const sycl::half* k_ptr = qkv_conv + k_off_base + static_cast<size_t>(kh) * kHeadDim;
+        const sycl::half* qkv_p = static_cast<const sycl::half*>(p.qkv_conv);
+        const sycl::half* a_p = static_cast<const sycl::half*>(p.a);
+        const sycl::half* b_p = static_cast<const sycl::half*>(p.b);
+        const sycl::half* q_ptr = qkv_p + static_cast<size_t>(kh) * kHeadDim;
+        const sycl::half* k_ptr = qkv_p + p.q_dim + static_cast<size_t>(kh) * kHeadDim;
         esimd::simd<float, kHalfDim> q0, q1, k0, k1;
-        load_l2_norm_128_f32(q_ptr, eps, q_scale, q0, q1);
-        load_l2_norm_128_f32(k_ptr, eps, 1.0f, k0, k1);
+        load_l2_norm_128_f32(q_ptr, p.eps, p.q_scale, q0, q1);
+        load_l2_norm_128_f32(k_ptr, p.eps, 1.0f, k0, k1);
 
         float g = 0.0f, beta = 0.0f;
-        gdn_compute_g_beta(static_cast<float>(a[vh]), static_cast<float>(b[vh]),
-                           -esimd::exp(a_log[vh]), dt_bias[vh], g, beta);
+        gdn_compute_g_beta(static_cast<float>(a_p[vh]), static_cast<float>(b_p[vh]),
+                           -esimd::exp(p.a_log[vh]), p.dt_bias[vh], g, beta);
 
         const int row0 = lid * kRowsPerThr;
         const esimd::simd<float, kRowsPerThr> v_loc = esimd::block_load<sycl::half, kRowsPerThr>(
-            qkv_conv + v_off_base + static_cast<size_t>(vh) * kHeadDim + row0);
+            qkv_p + 2u * p.q_dim + static_cast<size_t>(vh) * kHeadDim + row0);
 
-        float* s_base = rec_state + static_cast<size_t>(vh) * kHeadDim * kHeadDim;
+        float* s_base = p.rec_dst + static_cast<size_t>(vh) * kHeadDim * kHeadDim;
         esimd::simd<float, kRowsPerThr> o_loc = 0.0f;
 
         for (int r = 0; r < kRowsPerThr; ++r) {
@@ -396,14 +419,15 @@ inline sycl::event launch_gdn_recurrent_m1(sycl::queue& q, const sycl::half* qkv
                                        esimd::reduce<float>(o_loc * o_loc, std::plus<>{}));
         esimd::barrier();
 
-        const float inv_rms = slm_rmsnorm_inv128<kThreads>(0u, eps);
+        const float inv_rms = slm_rmsnorm_inv128<kThreads>(0u, p.eps);
         const esimd::simd<float, kRowsPerThr> nw =
-            esimd::block_load<float, kRowsPerThr>(norm_w + row0);
+            esimd::block_load<float, kRowsPerThr>(p.norm_w + row0);
         const size_t out_off = static_cast<size_t>(vh) * kHeadDim + row0;
         const sycl::half* z_p = nullptr;
-        if constexpr (kHasGate) z_p = z + out_off;
+        if constexpr (kHasGate) z_p = static_cast<const sycl::half*>(p.z) + out_off;
         gdn_norm_gate_store<kRowsPerThr, kGateType, kHasGate>(
-            o_loc, inv_rms, nw, z_p, out + out_off, esimd::properties{}, esimd::properties{});
+            o_loc, inv_rms, nw, z_p, static_cast<sycl::half*>(p.out) + out_off, esimd::properties{},
+            esimd::properties{});
       });
 }
 
@@ -419,64 +443,84 @@ inline sycl::event launch_gdn_recurrent_m2_pingpong(sycl::queue& q, const sycl::
                                                     float* rec_cur, float* rec_spec,
                                                     sycl::half* out, int num_k_heads,
                                                     int num_v_heads, float eps, float q_scale) {
-  constexpr int kHeadDim = 128;
-  constexpr int kHalfDim = 64;
-  constexpr int kThreads = 32;
-  constexpr int kRowsPerThr = kHeadDim / kThreads;  // 4
-  constexpr uint32_t kRowBytes = kHeadDim * sizeof(float);
-  constexpr uint32_t kSqSlmOff = 2u * kRowBytes;
-  constexpr uint32_t kSlmBytes = kSqSlmOff + 2u * kNormStride;
+  static constexpr int kHeadDim = 128;
+  static constexpr int kHalfDim = 64;
+  static constexpr int kThreads = 32;
+  static constexpr int kRowsPerThr = kHeadDim / kThreads;  // 4
+  static constexpr uint32_t kRowBytes = kHeadDim * sizeof(float);
+  static constexpr uint32_t kSqSlmOff = 2u * kRowBytes;
+  static constexpr uint32_t kSlmBytes = kSqSlmOff + 2u * kNormStride;
 
   const int kv_ratio = num_v_heads / num_k_heads;
-  const size_t q_dim = static_cast<size_t>(num_k_heads) * kHeadDim;
-  const size_t v_dim = static_cast<size_t>(num_v_heads) * kHeadDim;
-  const size_t qkv_stride = 2u * q_dim + v_dim;
-  const size_t k_off_base = q_dim;
-  const size_t v_off_base = 2u * q_dim;
+  const uint64_t q_dim = static_cast<uint64_t>(num_k_heads) * kHeadDim;
+  const uint64_t v_dim = static_cast<uint64_t>(num_v_heads) * kHeadDim;
+  const ::xedeek::GdnRecurrentBatchedParams p{
+      qkv_conv,
+      kHasGate ? z : nullptr,
+      a,
+      b,
+      a_log,
+      dt_bias,
+      norm_w,
+      rec_cur,
+      rec_spec,
+      out,
+      q_dim,
+      v_dim,
+      2u * q_dim + v_dim,
+      kv_ratio,
+      2,
+      num_v_heads,
+      eps,
+      q_scale,
+      0u,
+  };
 
   return q.parallel_for(
       sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(num_v_heads), kThreads),
                         sycl::range<2>(1u, kThreads)),
-      [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+      [p](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmBytes>();
         const int vh = static_cast<int>(item.get_group(0));
         const int lid = static_cast<int>(item.get_local_id(1));
-        const int kh = vh / kv_ratio;
+        const int kh = vh / p.kv_ratio;
 
         // kRowsPerThr = 4 halfs = 8 B; odd threads are 8 B (not 16 B OWORD) aligned.
         constexpr auto kRowLoadProps = xedeek::esimd_lsc::kAlign8;
         constexpr auto kRowStoreProps = xedeek::esimd_lsc::kStoreStream8;
 
-        const sycl::half* qkv0 = qkv_conv;
-        const sycl::half* qkv1 = qkv_conv + qkv_stride;
+        const sycl::half* qkv0 = static_cast<const sycl::half*>(p.qkv_conv);
+        const sycl::half* qkv1 = qkv0 + p.qkv_stride;
         const size_t kh_off = static_cast<size_t>(kh) * kHeadDim;
-        const sycl::half* k0_ptr = qkv0 + k_off_base + kh_off;
+        const sycl::half* k0_ptr = qkv0 + p.q_dim + kh_off;
 
         esimd::simd<float, kHalfDim> q0_t0, q1_t0, k0_t0, k1_t0;
         esimd::simd<float, kHalfDim> q0_t1, q1_t1, k0_t1, k1_t1;
-        load_l2_norm_128_f32(qkv0 + kh_off, eps, q_scale, q0_t0, q1_t0);
-        load_l2_norm_128_f32(k0_ptr, eps, 1.0f, k0_t0, k1_t0);
-        load_l2_norm_128_f32(qkv1 + kh_off, eps, q_scale, q0_t1, q1_t1);
-        load_l2_norm_128_f32(qkv1 + k_off_base + kh_off, eps, 1.0f, k0_t1, k1_t1);
+        load_l2_norm_128_f32(qkv0 + kh_off, p.eps, p.q_scale, q0_t0, q1_t0);
+        load_l2_norm_128_f32(k0_ptr, p.eps, 1.0f, k0_t0, k1_t0);
+        load_l2_norm_128_f32(qkv1 + kh_off, p.eps, p.q_scale, q0_t1, q1_t1);
+        load_l2_norm_128_f32(qkv1 + p.q_dim + kh_off, p.eps, 1.0f, k0_t1, k1_t1);
 
-        const float neg_exp_a = -esimd::exp(a_log[vh]);
-        const float dtb = dt_bias[vh];
+        const sycl::half* a_p = static_cast<const sycl::half*>(p.a);
+        const sycl::half* b_p = static_cast<const sycl::half*>(p.b);
+        const float neg_exp_a = -esimd::exp(p.a_log[vh]);
+        const float dtb = p.dt_bias[vh];
         float g0 = 0.0f, beta0 = 0.0f, g1 = 0.0f, beta1 = 0.0f;
-        gdn_compute_g_beta(static_cast<float>(a[vh]), static_cast<float>(b[vh]), neg_exp_a, dtb, g0,
-                           beta0);
-        gdn_compute_g_beta(static_cast<float>(a[num_v_heads + vh]),
-                           static_cast<float>(b[num_v_heads + vh]), neg_exp_a, dtb, g1, beta1);
+        gdn_compute_g_beta(static_cast<float>(a_p[vh]), static_cast<float>(b_p[vh]), neg_exp_a, dtb,
+                           g0, beta0);
+        gdn_compute_g_beta(static_cast<float>(a_p[p.num_v_heads + vh]),
+                           static_cast<float>(b_p[p.num_v_heads + vh]), neg_exp_a, dtb, g1, beta1);
 
         const int row0 = lid * kRowsPerThr;
-        const size_t v_row_off = v_off_base + static_cast<size_t>(vh) * kHeadDim + row0;
+        const size_t v_row_off = 2u * p.q_dim + static_cast<size_t>(vh) * kHeadDim + row0;
         const esimd::simd<float, kRowsPerThr> v_loc0 =
             esimd::block_load<sycl::half, kRowsPerThr>(qkv0 + v_row_off, kRowLoadProps);
         const esimd::simd<float, kRowsPerThr> v_loc1 =
             esimd::block_load<sycl::half, kRowsPerThr>(qkv1 + v_row_off, kRowLoadProps);
 
         const size_t head_s_off = static_cast<size_t>(vh) * kHeadDim * kHeadDim;
-        float* s_cur_base = rec_cur + head_s_off;
-        float* s_spec_base = rec_spec + head_s_off;
+        float* s_cur_base = const_cast<float*>(p.rec_src) + head_s_off;
+        float* s_spec_base = p.rec_dst + head_s_off;
         esimd::simd<float, kRowsPerThr> o_loc0 = 0.0f;
         esimd::simd<float, kRowsPerThr> o_loc1 = 0.0f;
 
@@ -496,22 +540,24 @@ inline sycl::event launch_gdn_recurrent_m2_pingpong(sycl::queue& q, const sycl::
         esimd::slm_block_store<float, kRowsPerThr>(kRowBytes + static_cast<uint32_t>(row0) * 4u,
                                                    o_loc1);
         gdn_norm_partials(lid, 2, 0u, kSqSlmOff);
-        const float inv_rms0 = slm_rmsnorm_inv128<kNormThreads>(kSqSlmOff, eps);
-        const float inv_rms1 = slm_rmsnorm_inv128<kNormThreads>(kSqSlmOff + kNormStride, eps);
+        const float inv_rms0 = slm_rmsnorm_inv128<kNormThreads>(kSqSlmOff, p.eps);
+        const float inv_rms1 = slm_rmsnorm_inv128<kNormThreads>(kSqSlmOff + kNormStride, p.eps);
         const esimd::simd<float, kRowsPerThr> nw =
-            esimd::block_load<float, kRowsPerThr>(norm_w + row0);
+            esimd::block_load<float, kRowsPerThr>(p.norm_w + row0);
         const size_t out_row_off = static_cast<size_t>(vh) * kHeadDim + row0;
-        const size_t out_row1_off = v_dim + out_row_off;
+        const size_t out_row1_off = p.v_dim + out_row_off;
         const sycl::half* z0_p = nullptr;
         const sycl::half* z1_p = nullptr;
         if constexpr (kHasGate) {
-          z0_p = z + out_row_off;
-          z1_p = z + out_row1_off;
+          const sycl::half* z_base = static_cast<const sycl::half*>(p.z);
+          z0_p = z_base + out_row_off;
+          z1_p = z_base + out_row1_off;
         }
+        sycl::half* out_base = static_cast<sycl::half*>(p.out);
         gdn_norm_gate_store<kRowsPerThr, kGateType, kHasGate>(
-            o_loc0, inv_rms0, nw, z0_p, out + out_row_off, kRowLoadProps, kRowStoreProps);
+            o_loc0, inv_rms0, nw, z0_p, out_base + out_row_off, kRowLoadProps, kRowStoreProps);
         gdn_norm_gate_store<kRowsPerThr, kGateType, kHasGate>(
-            o_loc1, inv_rms1, nw, z1_p, out + out_row1_off, kRowLoadProps, kRowStoreProps);
+            o_loc1, inv_rms1, nw, z1_p, out_base + out_row1_off, kRowLoadProps, kRowStoreProps);
       });
 }
 
