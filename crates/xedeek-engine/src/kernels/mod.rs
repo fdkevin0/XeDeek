@@ -369,7 +369,7 @@ pub fn moe_gate_up_swiglu_grouped<S: ComputeSink + ?Sized>(
             i32: wgs_per_group, ptr: group_slots, ptr: group_tok_cnt, i32: num_tiles,
             ptr: experts_qw, u64s(schemas): qw_stride, ptr: experts_sc, u64s(schemas): sc_stride,
             i32: num_kg, ptr: group_tok_ids, ptr: group_pair_ids, ptr: x, i32: hidden,
-            ptr: out_mid, i32: inter, if softcap => { f32: gate_cap, f32: up_cap },
+            if softcap => { f32: gate_cap, f32: up_cap }, ptr: out_mid, i32: inter,
         ]
     };
     sink.exec_1d(kernel, 16, (num_groups * wgs_per_group) as u32, &args)
@@ -1019,3 +1019,6 @@ pub fn moe_w3a16_down_accum<S: ComputeSink + ?Sized>(
          ptr: experts_sc, u64s(schemas): (hidden as u64) * (num_kg as u64), opt: residual_add, ptr: y]
     )
 }
+
+#[cfg(test)]
+mod tests;

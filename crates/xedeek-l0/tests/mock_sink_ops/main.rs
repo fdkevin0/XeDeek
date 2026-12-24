@@ -24,6 +24,8 @@ use xedeek_l0::{
 };
 
 mod core_ops;
+mod extended_moe_ops;
+mod extended_ops;
 mod model_ops;
 
 pub(crate) fn alloc_paged_kv(sink: &mut RecordingComputeSink, tag: &str) -> PagedKvBufs {
