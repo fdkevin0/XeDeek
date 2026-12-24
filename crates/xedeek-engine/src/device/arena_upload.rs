@@ -782,7 +782,6 @@ impl ArenaPlanner {
 
     /// Total bytes reserved across all slabs in Pass 1.
     #[inline]
-    #[cfg(test)]
     pub(crate) fn total_reserved_bytes(&self) -> usize {
         self.arena.total_reserved_bytes()
     }

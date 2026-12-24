@@ -16,7 +16,7 @@ use crate::flash_next::runtime_ops::ensure_kv_backing_for_range;
 use crate::flash_next::runtime_ple_lm::run_last_token_lm_head;
 use crate::moe::{
     dispatch_grouped_moe_pair, pack_prefill_hot_and_cold_groups, route_prefill_tokens,
-    try_build_resident_prefill_meta_dev, ChunkHotHit, GroupedHotMeta, MoeMetaMut,
+    try_build_resident_prefill_meta_dev, ChunkHotHit, GroupedHotMeta, MoeMetaMut, MoeMetaTarget,
     PrefillMoeScratch, Router512Mode, LBL_WINDOW_TOKENS, MAX_ROUTED_EXPERTS_CAP, PREFILL_CHUNK_M,
     PREFILL_META_GROUP_STRIDE, PREFILL_META_MAX_GROUPS, SIZEOF_LBL_MOE_WAVE_META,
     SIZEOF_PREFILL_MOE_META, SIZEOF_PREFILL_ROUTED_PACK,
@@ -96,7 +96,7 @@ pub(super) fn run_moe_prefill(
             model.runtime.compute()?,
             (bi, bw, Some(bk)),
             sr,
-            base,
+            MoeMetaTarget::flat_prefill(base),
             (m, num_e, top_k),
         )? {
             launch_shared_expert(model, layer, m as i32, false, false)?;

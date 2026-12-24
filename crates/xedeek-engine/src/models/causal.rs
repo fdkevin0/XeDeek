@@ -667,6 +667,29 @@ pub(crate) fn load_dflash2_for_target(
     Ok(dflash2)
 }
 
+/// Opens a real offline `.zebin_pack` [`KernelCatalog`] + schema-enforced strict
+/// [`xedeek_l0::RecordingComputeSink`] when `xedeek_acm_g10.zebin_pack` is present,
+/// or falls back to `KernelCatalog::mock_all()` + `RecordingComputeSink::strict()` in CI.
+#[cfg(test)]
+pub(crate) fn open_offline_catalog_and_sink(
+) -> (KernelCatalog, xedeek_l0::RecordingComputeSink, bool) {
+    if let Some(pack_path) =
+        xedeek_l0::resolve_pack_path(&xedeek_l0::resolve_kernels_path()).filter(|p| p.is_file())
+    {
+        let pack = xedeek_l0::ZebinPack::from_file(&pack_path).expect("load real .zebin_pack");
+        let cat = KernelCatalog::from_zebin_pack_offline(&pack)
+            .expect("build offline catalog from .zebin_pack");
+        let sink = xedeek_l0::RecordingComputeSink::strict().with_require_schema(true);
+        (cat, sink, true)
+    } else {
+        (
+            KernelCatalog::mock_all(),
+            xedeek_l0::RecordingComputeSink::strict(),
+            false,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -100,7 +100,7 @@ pub const LBL_WINDOW_TOKENS: usize = 4096;
 /// Maximum groups inside `LblMoeWaveMeta` (`4096`).
 pub const LBL_META_MAX_GROUPS: usize = 4096;
 
-const fn moe_meta_bytes(max_groups: usize, max_m: usize) -> usize {
+pub(crate) const fn moe_meta_bytes(max_groups: usize, max_m: usize) -> usize {
     max_groups * (8 + PREFILL_META_GROUP_STRIDE * 12) + max_m * (4 + MAX_ROUTED_EXPERTS_CAP * 4)
 }
 

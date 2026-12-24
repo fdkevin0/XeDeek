@@ -1,14 +1,19 @@
 //! Shared [`CheckpointSource`] (HuggingFace Safetensors & GGUF) -> Level Zero arena loading,
 //! RoPE table synthesis, embedding staging, and QKV/MLP projection dispatch helpers across runners.
 
-use xedeek_core::arch::TensorNamingSpec;
+use std::path::Path;
+
+use xedeek_core::arch::{EngineRoute, ModelPlan, TensorNamingSpec};
 use xedeek_core::{
     build_rope_cos_sin_f32_with_freqs, ModelConfig, RopeLlama3Params, RopeYarnParams, TensorDType,
 };
-use xedeek_hf::{loader_has_nvfp4, loader_has_prequant, CheckpointSource, SafetensorsLoader};
+use xedeek_hf::{
+    inspect_model_path, loader_has_nvfp4, loader_has_prequant, CheckpointSource, HfDirManifest,
+    SafetensorsLoader,
+};
 use xedeek_l0::{
     ComputeSink, DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, L0Context, MlaKernels,
-    PinnedHostBuffer, TypedQ8LinearArgs, TypedResidual, W4a16Kernels,
+    PinnedHostBuffer, TypedResidual,
 };
 
 use crate::arena_upload::{check_packed_shape, WeightPass};
@@ -18,6 +23,31 @@ use crate::linear_dispatch::{
 };
 use crate::lm_head::LmHeadDevice;
 use crate::EngineError;
+
+/// Inspects a checkpoint directory, lowers its config into a validated [`ModelPlan`], verifies
+/// `plan.route() == expected`, and opens [`CheckpointSource`] alongside the display `model_name`.
+pub(crate) fn open_routed_checkpoint(
+    model_path: &Path,
+    expected: EngineRoute,
+    default_name: &str,
+) -> Result<(HfDirManifest, CheckpointSource, ModelPlan, String), EngineError> {
+    let mut manifest = inspect_model_path(model_path)?;
+    manifest.config.normalize_active_vocab();
+    let plan = ModelPlan::from_config(&manifest.config)?;
+    if plan.route() != expected {
+        return Err(EngineError::Runtime(format!(
+            "expected EngineRoute::{expected:?} (got {:?})",
+            plan.route()
+        )));
+    }
+    let source = CheckpointSource::open(model_path)?;
+    let name = model_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(default_name)
+        .to_owned();
+    Ok((manifest, source, plan, name))
+}
 
 /// Builds and uploads FP32 Neox RoPE `(d_rope_cos, d_rope_sin)` standalone device buffers
 /// with optional `YaRN`, Llama-3.1 smooth wavelength scaling, or pre-baked `rope_freqs`.
@@ -297,37 +327,21 @@ impl QkvWeight {
         let qkv_dim = q_dim + 2 * kv_dim;
         let (m_u, qkv_u, h_u) = (m as usize, qkv_dim as usize, hidden as usize);
         if self.bias.addr != 0 {
-            if self.quant != WeightQuant::Q8G128 {
-                return Err(EngineError::Runtime(format!(
-                    "QKV bias requires WeightQuant::Q8G128 (got {:?})",
-                    self.quant
-                )));
-            }
-            let mut scope = ws_arena.disjoint_scope();
-            let x = d_norm.borrow_ref::<u16>(&mut scope, m_u * h_u)?;
-            let out = d_qkv.borrow_mut::<u16>(&mut scope, m_u * qkv_u)?;
-            let qweight = self
-                .w
-                .as_typed_ref::<u32>(weight_arena, qkv_u * (h_u / 4))?;
-            let scales = self
-                .s
-                .as_typed_ref::<u16>(weight_arena, qkv_u * (h_u / 128))?;
-            let bias = self.bias.as_typed_ref::<u16>(weight_arena, qkv_u)?;
-            W4a16Kernels::new(catalog).q8_g128_linear_f16(
+            let lw = LinearWeight {
+                quant: self.quant,
+                w: self.w,
+                s: self.s,
+                global_scale: self.gs[0],
+                out_features: qkv_dim,
+                in_features: hidden,
+            };
+            lw.linear_q8_bias_residual(
+                catalog,
                 sink,
-                TypedQ8LinearArgs {
-                    x,
-                    qweight,
-                    scales,
-                    out,
-                    m,
-                    out_features: qkv_dim,
-                    in_features: hidden,
-                    bias: Some(bias),
-                    residual: TypedResidual::None,
-                },
-                None,
-                &[],
+                weight_arena,
+                ws_arena,
+                (d_norm, d_qkv, self.bias, false),
+                m,
             )?;
         } else if self.quant == WeightQuant::Nvfp4G16 {
             dispatch_qkv_nvfp4_arena(

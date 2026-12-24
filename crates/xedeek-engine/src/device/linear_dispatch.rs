@@ -408,6 +408,48 @@ impl LinearWeight {
         self.borrow(weight_arena)?
             .dispatch(catalog, sink, x_buf, out_buf, res_mode, m)
     }
+
+    /// Launches `Q8G128` linear projection with optional FP16 bias and optional in-place residual.
+    pub(crate) fn linear_q8_bias_residual<S: ComputeSink + ?Sized>(
+        &self,
+        catalog: &KernelCatalog,
+        sink: &mut S,
+        weight_arena: &DeviceArena,
+        ws_arena: &mut DeviceArena,
+        (x, out, bias, in_place): (DevSlice, DevSlice, DevSlice, bool),
+        m: i32,
+    ) -> L0Result<()> {
+        let LinearWeightData::Q8G128 { qweight, scales } = self.borrow(weight_arena)?.data else {
+            return Err(L0Error::InvalidArgument(format!(
+                "linear_q8_bias_residual requires Q8G128 (got {:?})",
+                self.quant
+            )));
+        };
+        let (m_u, n_u, k_u) = (
+            m as usize,
+            self.out_features as usize,
+            self.in_features as usize,
+        );
+        let mut scope = ws_arena.disjoint_scope();
+        let args = TypedQ8LinearArgs {
+            x: x.borrow_ref::<u16>(&mut scope, m_u * k_u)?,
+            qweight,
+            scales,
+            out: out.borrow_mut::<u16>(&mut scope, m_u * n_u)?,
+            m,
+            out_features: self.out_features,
+            in_features: self.in_features,
+            bias: (bias.addr != 0)
+                .then(|| bias.as_typed_ref::<u16>(weight_arena, n_u))
+                .transpose()?,
+            residual: if in_place {
+                TypedResidual::InPlace
+            } else {
+                TypedResidual::None
+            },
+        };
+        xedeek_l0::W4a16Kernels::new(catalog).q8_g128_linear_f16(sink, args, None, &[])
+    }
 }
 
 /// Dispatches fused `W4A16` split linear for GDN `in_proj_qkv` + optional `in_proj_z`,

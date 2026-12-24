@@ -17,17 +17,26 @@ use super::packs::{
 /// Target buffer layout for [`build_prefill_hot_meta_dev`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum MoeMetaTarget {
-    /// Contiguous flat device buffer (`PrefillMoeMeta` / `InklingPrefillMoeMeta`).
+    /// Contiguous flat device buffer (`PrefillMoeMeta` / `InklingPrefillMoeMeta` / `GptOssWsSlices`).
     Flat {
         base: u64,
         max_groups: usize,
         max_m: usize,
     },
-    /// Separately allocated arena slices (`GptOssWorkspace`).
-    Split(MoeMetaAddrs),
 }
 
 impl MoeMetaTarget {
+    /// Returns a flat `PrefillMoeMeta` target using standard prefill chunk bounds.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn flat_prefill(base: u64) -> Self {
+        Self::Flat {
+            base,
+            max_groups: PREFILL_META_MAX_GROUPS,
+            max_m: PREFILL_CHUNK_M,
+        }
+    }
+
     const fn resolve(self) -> MoeMetaAddrs {
         match self {
             Self::Flat {
@@ -35,7 +44,6 @@ impl MoeMetaTarget {
                 max_groups,
                 max_m,
             } => moe_meta_addrs(base, max_groups, max_m),
-            Self::Split(addrs) => addrs,
         }
     }
 }
@@ -177,14 +185,14 @@ pub(crate) fn build_prefill_hot_meta_dev<S: ComputeSink + ?Sized>(
     Ok(meta)
 }
 
-/// Builds device-side resident prefill hot-group metadata in a flat `PrefillMoeMeta` buffer
-/// when `m <= PREFILL_CHUNK_M`, `num_e <= 512`, `top_k <= MAX_ROUTED_EXPERTS_CAP`, and `max_g > 0`.
+/// Builds device-side resident prefill hot-group metadata in `target` when
+/// `m <= PREFILL_CHUNK_M`, `num_e <= 512`, `top_k <= MAX_ROUTED_EXPERTS_CAP`, and `max_g > 0`.
 pub(crate) fn try_build_resident_prefill_meta_dev<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
     routed: (u64, u64, Option<u64>),
     d_slot_row: u64,
-    base: u64,
+    target: MoeMetaTarget,
     (m, num_e, top_k): (usize, usize, usize),
 ) -> Result<Option<GroupedHotMeta>, EngineError> {
     if m > PREFILL_CHUNK_M || num_e > 512 || top_k > MAX_ROUTED_EXPERTS_CAP {
@@ -194,11 +202,6 @@ pub(crate) fn try_build_resident_prefill_meta_dev<S: ComputeSink + ?Sized>(
     if max_g == 0 {
         return Ok(None);
     }
-    let target = MoeMetaTarget::Flat {
-        base,
-        max_groups: PREFILL_META_MAX_GROUPS,
-        max_m: PREFILL_CHUNK_M,
-    };
     Ok(Some(build_prefill_hot_meta_dev(
         catalog,
         sink,

@@ -17,13 +17,12 @@ pub(crate) use cold::{
     PreparedColdPrefill, INDIRECT_SLOT,
 };
 pub(crate) use executor::{
-    alloc_hot_experts, collect_batch_routed_pack, eval_and_upload_cold_dev, record_decode_rows,
-    submit_expert_swap, upload_initial_hot_experts, ColdEvalWork, ColdUploadBufs, ExpertSwapCommit,
-    MoeDeviceScratch, MoeExecConfig, MoeExecMode, MoeExecutor, MoeGpuCtx, MoePass,
-    OwnedLayerExperts, RouteProbe, RoutedStep, SplitMoeScratch, SplitRoutedStep, VerifyRouteBuffer,
+    alloc_hot_experts, collect_batch_routed_pack, dispatch_resident_moe_step,
+    eval_and_upload_cold_dev, init_default_residency, record_decode_rows, submit_expert_swap,
+    upload_initial_hot_experts, ColdEvalWork, ColdUploadBufs, ExpertSwapCommit, MoeDeviceScratch,
+    MoeExecConfig, MoeExecMode, MoeExecutor, MoeGpuCtx, MoePass, OwnedLayerExperts,
+    ResidentMoeBufs, RouteProbe, RoutedStep, SplitMoeScratch, SplitRoutedStep, VerifyRouteBuffer,
 };
-#[cfg(test)]
-pub(crate) use executor::{dispatch_resident_moe_step, ResidentMoeBufs};
 pub(crate) use kernels::{
     dispatch_grouped_moe_pair, dispatch_m1_moe_pair, dispatch_moe_dn_grouped, dispatch_moe_dn_m1,
     dispatch_moe_gu_grouped, dispatch_moe_gu_m1, dispatch_router_512_topk, GroupedMoeDispatch,
@@ -36,7 +35,7 @@ pub(crate) use meta::{
     GroupedHotMeta, MoeMetaTarget,
 };
 pub(crate) use packs::{
-    ChunkHotHit, DispatchPack, GpuColdEntry, MoeMetaAddrs, MoeMetaMut, PrefillMoeScratch,
+    moe_meta_bytes, ChunkHotHit, DispatchPack, GpuColdEntry, MoeMetaMut, PrefillMoeScratch,
     RoutedPack, VerifyRouteEntry, BATCH_ROUTED_KEFF_OFF, BATCH_ROUTED_WTS_OFF,
     DEV_HOT_META_SIZE_BYTES, LBL_META_MAX_GROUPS, LBL_WINDOW_TOKENS, MAX_ROUTED_EXPERTS_CAP,
     PREFILL_META_GROUP_STRIDE, PREFILL_META_MAX_GROUPS, SIZEOF_BATCH_ROUTED_PACK,

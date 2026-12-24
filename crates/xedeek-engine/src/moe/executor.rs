@@ -23,22 +23,22 @@ use crate::causal_target::{
 };
 use crate::policy::eplb::EplbRounds;
 use crate::policy::hot_order::save_persisted_hot_order;
-use crate::policy::{ExpertResidencyTracker, PolicyError, SwapDecision};
+use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker, PolicyError, SwapDecision};
 use crate::EngineError;
 
 use super::cold::{
-    eval_cold_experts_batch, eval_cold_experts_m1, partition_m1_routes, stage_and_copy_expert_swap,
-    ColdBatchRoutes, ColdExpertSource, ColdMoeSpec, ExpertSwapBuffers, ExpertSwapPayload,
-    GroupedHotCsr, GroupedMoeRoutes, HostColdLayerSource, HostLayerColdExperts, HotExpertSlices,
-    PreparedColdPrefill,
+    eval_cold_experts_batch, eval_cold_experts_m1, partition_m1_routes, populate_slot_table,
+    stage_and_copy_expert_swap, ColdBatchRoutes, ColdExpertSource, ColdMoeSpec, ExpertSwapBuffers,
+    ExpertSwapPayload, GroupedHotCsr, GroupedMoeRoutes, HostColdLayerSource, HostLayerColdExperts,
+    HotExpertSlices, PreparedColdPrefill,
 };
 use super::kernels::{
     dispatch_grouped_moe_pair, dispatch_m1_moe_pair, GroupedMoeDispatch, GroupedMoeIo,
-    M1MoeDispatch, MoeActivation,
+    HotExpertBiases, M1MoeDispatch, MoeActivation,
 };
 use super::meta::{
     build_batch_hot_meta_dev, pack_prefill_hot_and_cold_groups,
-    try_build_resident_prefill_meta_dev, GroupedHotMeta,
+    try_build_resident_prefill_meta_dev, GroupedHotMeta, MoeMetaTarget,
 };
 use super::packs::{
     PrefillMoeScratch, VerifyRouteEntry, BATCH_ROUTED_KEFF_OFF, BATCH_ROUTED_WTS_OFF,
@@ -417,8 +417,8 @@ where
     Ok(cold.stats().0)
 }
 
-/// Device scratch slices owned by standard callers (`paged_causal`, `mla_moe`).
-#[derive(Debug, Clone, Copy)]
+/// Device scratch slices owned by standard callers (`paged_causal`, `mla_moe`, `gpt_oss`).
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct MoeDeviceScratch {
     pub(crate) d_moe_mid: DevSlice,
     pub(crate) d_moe_pair_out: DevSlice,
@@ -621,17 +621,38 @@ fn dev_addr(opt: Option<&DeviceBuffer>, name: &str) -> Result<u64, EngineError> 
         .ok_or_else(|| EngineError::Runtime(format!("missing {name}")))
 }
 
+/// Initializes a default [`ExpertResidencyTracker`] with identity hot-order and host slot table.
+pub(crate) fn init_default_residency(
+    num_moe_layers: usize,
+    num_experts: usize,
+    hot_cap: usize,
+) -> Result<(ExpertResidencyTracker, Vec<u32>, Vec<i16>), EngineError> {
+    let mut residency = ExpertResidencyTracker::new(ExpertResidencyConfig {
+        num_layers: num_moe_layers.max(1) as u32,
+        num_experts: num_experts as u32,
+        hot_capacity: hot_cap as u32,
+        ..ExpertResidencyConfig::default()
+    })?;
+    let init_order: Vec<u32> = (0..num_experts as u32).collect();
+    for ml in 0..num_moe_layers {
+        residency.init_hot_order(ml as u32, &init_order)?;
+    }
+    let h_slot_table = populate_slot_table(&residency, num_moe_layers, num_experts)?;
+    Ok((residency, init_order, h_slot_table))
+}
+
 /// Device metadata addresses for fully GPU-resident MoE dispatch (`hot_cap == num_experts`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ResidentMoeBufs {
     pub(crate) d_slot_row: u64,
     pub(crate) d_batch_meta: Option<u64>,
-    pub(crate) d_prefill_meta: u64,
+    pub(crate) prefill_target: MoeMetaTarget,
+    pub(crate) biases: HotExpertBiases,
 }
 
 /// Dispatches a GPU-resident routed MoE step (`m == 1`, `2..=8` batch meta, or `m > 8` device
 /// prefill meta) on any [`ComputeSink`]. Shared by live [`MoeExecutor::exec_routed`] (when
-/// `hot_cap == num_experts`) and offline [`xedeek_l0::RecordingComputeSink`] tests.
+/// `hot_cap == num_experts`), `GptOssTarget`, and offline [`xedeek_l0::RecordingComputeSink`] tests.
 ///
 /// Returns `Ok(false)` only when `m > 1` exceeds device prefill metadata bounds and requires
 /// host CSR fallback.
@@ -647,6 +668,7 @@ pub(crate) fn dispatch_resident_moe_step<S: ComputeSink + ?Sized>(
             quants: (cfg.gu_quant, cfg.dn_quant),
             activation: cfg.activation,
             weights: step.hot.addrs(),
+            biases: bufs.biases,
             x: step.d_norm.addr,
             mid: step.sc.d_moe_mid.addr,
             y: step.d_res.addr,
@@ -657,7 +679,6 @@ pub(crate) fn dispatch_resident_moe_step<S: ComputeSink + ?Sized>(
             inter: cfg.inter as i32,
             residual_add: Some(step.d_res.addr),
             w4_split_k: cfg.dn_split_k,
-            ..Default::default()
         };
         dispatch_m1_moe_pair(catalog, sink, &d, None)?;
         return Ok(true);
@@ -665,7 +686,7 @@ pub(crate) fn dispatch_resident_moe_step<S: ComputeSink + ?Sized>(
     let routed = (
         step.sc.d_router_ids.addr,
         step.sc.d_router_wts.addr,
-        Some(step.sc.d_router_keff.addr),
+        step.sc.d_router_keff.opt_addr(),
     );
     let meta = if let (true, Some(dm)) = (step.m <= MAX_VERIFY_M, bufs.d_batch_meta) {
         build_batch_hot_meta_dev(
@@ -681,7 +702,7 @@ pub(crate) fn dispatch_resident_moe_step<S: ComputeSink + ?Sized>(
         sink,
         routed,
         bufs.d_slot_row,
-        bufs.d_prefill_meta,
+        bufs.prefill_target,
         (step.m, cfg.num_experts, cfg.top_k),
     )? {
         meta
@@ -692,12 +713,12 @@ pub(crate) fn dispatch_resident_moe_step<S: ComputeSink + ?Sized>(
         quants: (cfg.gu_quant, cfg.dn_quant),
         activation: cfg.activation,
         weights: step.hot.addrs(),
+        biases: bufs.biases,
         meta,
         io: step.grouped_io(),
         m: step.m as i32,
         hidden: cfg.hidden as i32,
         inter: cfg.inter as i32,
-        ..Default::default()
     };
     dispatch_grouped_moe_pair(catalog, sink, &d, None)?;
     Ok(true)
@@ -885,7 +906,11 @@ impl MoeExecutor {
                 d_batch_meta: vb
                     .then(|| dev_addr(self.d_dev_hot_batch_meta.as_ref(), "batch_meta"))
                     .transpose()?,
-                d_prefill_meta: dev_addr(self.d_prefill_moe_meta.as_ref(), "prefill_meta")?,
+                prefill_target: MoeMetaTarget::flat_prefill(dev_addr(
+                    self.d_prefill_moe_meta.as_ref(),
+                    "prefill_meta",
+                )?),
+                biases: HotExpertBiases::default(),
             };
             let list = gpu.runtime.compute()?;
             if dispatch_resident_moe_step(gpu.catalog, list, &self.cfg, s, bufs)? {

@@ -8,17 +8,19 @@ use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{AttnGateType, ModelConfig, ModelFamily};
 use xedeek_l0::{
     resolve_kernels_path, resolve_pack_path, ArenaAlloc, ComputeSink, DeviceArena,
-    GdnReplayLayerPtrs, GdnRestoreReplay36lParams, KernelCatalog, RecordingComputeSink, ZebinPack,
+    GdnReplayLayerPtrs, GdnRestoreReplay36lParams, KernelCatalog, RecordingComputeSink,
 };
 
 use crate::arena_upload::{ArenaLayout, ArenaPlanner};
 use crate::causal_target::{DevSlice, ExpertByteLens, ExpertQuant, MAX_VERIFY_M};
 use crate::kv::paged::{KvPageLayout, PagedKvLayer, PagedKvView};
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
+use crate::models::causal::open_offline_catalog_and_sink;
 use crate::models::loader::{DenseMlpWeights, QkvWeight};
 use crate::moe::{
-    dispatch_resident_moe_step, HotExpertSlices, MoeExecConfig, MoeExecMode, MoePass,
-    ResidentMoeBufs, RoutedStep, DEV_HOT_META_SIZE_BYTES, SIZEOF_PREFILL_MOE_META,
+    dispatch_resident_moe_step, HotExpertBiases, HotExpertSlices, MoeExecConfig, MoeExecMode,
+    MoeMetaTarget, MoePass, ResidentMoeBufs, RoutedStep, DEV_HOT_META_SIZE_BYTES,
+    SIZEOF_PREFILL_MOE_META,
 };
 use crate::EngineError;
 
@@ -32,22 +34,6 @@ use super::types::{
 
 const MAX_CTX: usize = 256;
 const MAX_M: usize = 16;
-
-fn open_offline_catalog_and_sink() -> (KernelCatalog, RecordingComputeSink, bool) {
-    if let Some(pack_path) = resolve_pack_path(&resolve_kernels_path()).filter(|p| p.is_file()) {
-        let pack = ZebinPack::from_file(&pack_path).expect("load real .zebin_pack");
-        let cat = KernelCatalog::from_zebin_pack_offline(&pack)
-            .expect("build offline catalog from .zebin_pack");
-        let sink = RecordingComputeSink::strict().with_require_schema(true);
-        (cat, sink, true)
-    } else {
-        (
-            KernelCatalog::mock_all(),
-            RecordingComputeSink::strict(),
-            false,
-        )
-    }
-}
 
 struct ResidentMoeState {
     cfg: MoeExecConfig,
@@ -79,7 +65,8 @@ impl<S: ComputeSink + ?Sized> PagedLayerBackend for ResidentSinkBackend<'_, S> {
         let bufs = ResidentMoeBufs {
             d_slot_row: moe.d_slot_table + (step.moe_idx * moe.cfg.num_experts * 2) as u64,
             d_batch_meta: Some(moe.d_batch_meta),
-            d_prefill_meta: moe.d_prefill_meta,
+            prefill_target: MoeMetaTarget::flat_prefill(moe.d_prefill_meta),
+            biases: HotExpertBiases::default(),
         };
         let dispatched = dispatch_resident_moe_step(ctx.catalog, self.sink, &moe.cfg, step, bufs)?;
         if !dispatched {
