@@ -6,7 +6,7 @@ use xedeek_l0::{
 };
 
 use crate::causal_target::DevSlice;
-use crate::flash_next::model_types::{GdnLayerDeviceWeights, QsaLayerDeviceWeights};
+use crate::flash_next::model_types::QsaLayerDeviceWeights;
 pub use crate::kernels::{
     fused_w4a16_gate_up_silu, gdn_ab_proj_f16, gdn_chunked_prefill, gqa_prefill_256,
     moe_down_grouped_accum, moe_gate_up_swiglu_grouped, moe_router_512_topk_mb_with_batch_meta,
@@ -14,7 +14,7 @@ pub use crate::kernels::{
     moe_w4a16_down_grouped_accum_hc_inject, moe_w4a16_gate_up_swiglu, SharedGuFusedArgs,
 };
 use crate::linear_dispatch::{
-    dispatch_linear_f16, dispatch_qkv_nvfp4, dispatch_qkv_nvfp4_arena, LinearWeight, WeightQuant,
+    dispatch_linear_f16, dispatch_qkv_nvfp4, dispatch_qkv_nvfp4_arena, WeightQuant,
 };
 pub use crate::lm_head::{f16_to_f32, q8_lm_head};
 
@@ -428,43 +428,6 @@ pub fn qsa_indexer_score_topk_batched<S: ComputeSink + ?Sized>(
     )
 }
 
-/// Dispatches Flash-Next GDN input projection (`gdn_qkv` + optional `gdn_z`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors flat Flash-Next GDN input projection operands"
-)]
-pub(crate) fn dispatch_gdn_qkv_z<S: ComputeSink + ?Sized>(
-    cat: &KernelCatalog,
-    sink: &mut S,
-    gdn: &GdnLayerDeviceWeights,
-    x: u64,
-    y_qkv: u64,
-    gdn_qkv_dim: i32,
-    y_z: u64,
-    gdn_v_dim: i32,
-    has_z: bool,
-    m: i32,
-    h: i32,
-) -> L0Result<()> {
-    let lw = |q, w, s, gs, n| LinearWeight {
-        quant: q,
-        w,
-        s,
-        global_scale: gs,
-        out_features: n,
-        in_features: h,
-    };
-    let qkv = lw(
-        gdn.qkv_quant,
-        gdn.qkv_w,
-        gdn.qkv_s,
-        gdn.qkv_gs.0,
-        gdn_qkv_dim,
-    );
-    let z = has_z.then(|| lw(gdn.z_quant, gdn.z_w, gdn.z_s, gdn.z_gs.0, gdn_v_dim));
-    crate::linear_dispatch::dispatch_gdn_qkv_z(cat, sink, &qkv, z.as_ref(), x, y_qkv, y_z, m)
-}
-
 fn dispatch_qsa_tail<S: ComputeSink + ?Sized>(
     cat: &KernelCatalog,
     sink: &mut S,
@@ -674,10 +637,9 @@ mod tests {
         let qsa = QsaLayerDeviceWeights::default();
         let shared = SharedExpertWeights::default();
         let one = 1.0f32.to_bits();
-        assert_eq!(gdn.qkv_quant, WeightQuant::W4A16G128);
-        assert_eq!(gdn.qkv_gs.0.to_bits(), one);
-        assert_eq!(gdn.z_quant, WeightQuant::W4A16G128);
-        assert_eq!(gdn.z_gs.0.to_bits(), one);
+        assert_eq!(gdn.qkv.quant, WeightQuant::W4A16G128);
+        assert_eq!(gdn.qkv.global_scale.to_bits(), one);
+        assert!(gdn.z.is_none());
         assert_eq!(gdn.out.global_scale.to_bits(), one);
         assert_eq!(qsa.qkv_quant, WeightQuant::W4A16G128);
         assert_eq!(qsa.qkv_gs.map(|g| g.0), [1.0, 1.0, 1.0]);

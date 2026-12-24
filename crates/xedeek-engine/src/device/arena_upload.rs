@@ -5,10 +5,7 @@ use std::borrow::Cow;
 
 use bytemuck::Pod;
 use xedeek_core::TensorDType;
-use xedeek_hf::{
-    load_linear, load_norm_f32, probe_linear_dtype, CheckpointSource, PackedLinear,
-    SafetensorsLoader,
-};
+use xedeek_hf::{CheckpointSource, PackedLinear, SafetensorsLoader};
 use xedeek_l0::{
     ArenaAlloc, DeviceArena, ImmediateList, L0Context, L0Error, DEFAULT_ARENA_ALIGNMENT,
 };
@@ -634,102 +631,6 @@ impl<'a> WeightPass<'a> {
         let quant = WeightQuant::from_tensor_dtype(packed.dtype())?;
         self.need_f16_dense |= quant == WeightQuant::F16;
         Ok((quant, packed.global_scale()))
-    }
-}
-
-/// Scoped Pass-2 uploader retained for `eagle3.rs` compatibility.
-pub(crate) struct ArenaUploader<'a> {
-    pub(crate) arena: &'a mut DeviceArena,
-    pub(crate) list: &'a mut ImmediateList,
-    pub(crate) ring: &'a mut UploadStagingRing,
-    pub(crate) loader: &'a SafetensorsLoader,
-    pub(crate) fp8_block: (usize, usize),
-}
-
-impl<'a> ArenaUploader<'a> {
-    pub(crate) fn new(
-        arena: &'a mut DeviceArena,
-        list: &'a mut ImmediateList,
-        ring: &'a mut UploadStagingRing,
-        loader: &'a SafetensorsLoader,
-        fp8_block: (usize, usize),
-    ) -> Self {
-        Self {
-            arena,
-            list,
-            ring,
-            loader,
-            fp8_block,
-        }
-    }
-
-    pub(crate) fn bytes(
-        &mut self,
-        alloc: ArenaAlloc,
-        data: &[u8],
-    ) -> Result<DevSlice, EngineError> {
-        let dst = opt_slice(self.arena, alloc)?;
-        if alloc != ZERO_ALLOC {
-            upload_bytes_arena(self.arena, self.list, self.ring, dst, data)?;
-        }
-        Ok(dst)
-    }
-
-    pub(crate) fn norm(
-        &mut self,
-        key: &str,
-        zero_centered: bool,
-        alloc: ArenaAlloc,
-    ) -> Result<DevSlice, EngineError> {
-        if alloc == ZERO_ALLOC {
-            return Ok(DevSlice::null());
-        }
-        let w = load_norm_f32(self.loader, key, zero_centered)?;
-        self.bytes(alloc, bytemuck::cast_slice(&w))
-    }
-
-    pub(crate) fn linear(
-        &mut self,
-        alloc: LinearAlloc,
-        key: &str,
-        fallback: TensorDType,
-    ) -> Result<LinearWeight, EngineError> {
-        let packed = load_linear(self.loader, key, fallback, self.fp8_block)?;
-        let [w, s] = slices_from(self.arena, [alloc.w, alloc.s])?;
-        upload_packed_linear_arena(self.arena, self.list, self.ring, &packed, w, s)
-    }
-}
-
-/// Pass-1 arena reservation for a quantized [`LinearWeight`] (retained for `eagle3.rs`).
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct LinearAlloc {
-    pub(crate) w: ArenaAlloc,
-    pub(crate) s: ArenaAlloc,
-}
-
-impl LinearAlloc {
-    pub(crate) fn reserve(
-        arena: &mut DeviceArena,
-        quant: WeightQuant,
-        rows: usize,
-        cols: usize,
-    ) -> Result<Self, EngineError> {
-        Ok(Self {
-            w: arena.reserve(quant.qweight_bytes(rows, cols))?,
-            s: arena.reserve(quant.scale_bytes(rows, cols))?,
-        })
-    }
-
-    pub(crate) fn reserve_probed(
-        arena: &mut DeviceArena,
-        loader: &SafetensorsLoader,
-        prefix: &str,
-        fallback: TensorDType,
-        rows: usize,
-        cols: usize,
-    ) -> Result<Self, EngineError> {
-        let quant = WeightQuant::from_tensor_dtype(probe_linear_dtype(loader, prefix, fallback))?;
-        Self::reserve(arena, quant, rows, cols)
     }
 }
 

@@ -11,7 +11,7 @@ use crate::flash_next::moe_exec::{
     stage_and_copy_expert_swap, ExpertSwapBuffers, ExpertSwapPayload, HotExpertSlices,
     INDIRECT_SLOT,
 };
-pub(crate) use crate::flash_next::prep::hot_order::{
+pub(crate) use crate::policy::hot_order::{
     seed_layer_hot_order, try_load_persisted_hot_order, PersistedHotOrder,
 };
 use crate::policy::residency::{prompt_fill_swap_budget, SwapDecision};

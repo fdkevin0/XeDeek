@@ -5,15 +5,14 @@ use xedeek_core::{
     build_rope_cos_sin_f32_with_freqs, ModelConfig, RopeLlama3Params, RopeYarnParams, TensorDType,
 };
 use xedeek_hf::{
-    load_fused_gate_up, load_fused_qkv, loader_has_nvfp4, loader_has_prequant, probe_gate_up_dtype,
-    CheckpointSource, HfDirManifest, SafetensorsLoader,
+    loader_has_nvfp4, loader_has_prequant, CheckpointSource, HfDirManifest, SafetensorsLoader,
 };
 use xedeek_l0::{
-    ArenaAlloc, DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, L0Context, MiscKernels,
-    MlaKernels, PinnedHostBuffer, W4a16Kernels,
+    DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, L0Context, MiscKernels, MlaKernels,
+    PinnedHostBuffer, W4a16Kernels,
 };
 
-use crate::arena_upload::{check_packed_shape, reserve_if, ArenaUploader, LinearAlloc, WeightPass};
+use crate::arena_upload::{check_packed_shape, WeightPass};
 use crate::causal_target::{
     qkv_scales_equal, upload_buf, upload_bytes_arena, with_upload_ring, DenseNvfp4SeqBuf, DevSlice,
 };
@@ -270,37 +269,6 @@ impl QkvWeight {
         })
     }
 
-    /// Loads and uploads fused QKV into `alloc` (retained for `eagle3.rs`).
-    pub(crate) fn upload_from_hf(
-        up: &mut ArenaUploader<'_>,
-        lp: &str,
-        alloc: LinearAlloc,
-    ) -> Result<(Self, bool), EngineError> {
-        let qkv = load_fused_qkv(
-            up.loader,
-            &format!("{lp}.self_attn.q_proj"),
-            &format!("{lp}.self_attn.k_proj"),
-            &format!("{lp}.self_attn.v_proj"),
-            TensorDType::W4A16G128,
-            up.fp8_block,
-        )?;
-        let w = up.bytes(alloc.w, qkv.qweight_bytes())?;
-        let s = up.bytes(alloc.s, qkv.scale_bytes())?;
-        let quant = WeightQuant::from_tensor_dtype(qkv.dtype())?;
-        let gs = qkv.qkv_global_scales();
-        let needs_planar = quant == WeightQuant::Nvfp4G16 && !qkv_scales_equal(gs);
-        Ok((
-            Self {
-                quant,
-                w,
-                s,
-                bias: DevSlice::null(),
-                gs,
-            },
-            needs_planar,
-        ))
-    }
-
     /// Dispatches fused QKV projection (`m >= 1`) with optional fused `Q8_0` FP16 bias or planar NVFP4 scratch.
     #[expect(
         clippy::too_many_arguments,
@@ -377,14 +345,6 @@ impl QkvWeight {
     }
 }
 
-/// Pass-1 arena reservation for a dense SwiGLU MLP (retained for `eagle3.rs`).
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct DenseMlpAlloc {
-    pub(crate) gate_up: LinearAlloc,
-    pub(crate) gate_up_gs: ArenaAlloc,
-    pub(crate) down: LinearAlloc,
-}
-
 /// Device-resident dense SwiGLU MLP weights (`gate_up` + `down`).
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct DenseMlpWeights {
@@ -447,63 +407,6 @@ impl DenseMlpWeights {
             gate_up_s,
             gate_up_gs,
             down,
-        })
-    }
-
-    /// Reserves dense MLP slabs (retained for `eagle3.rs`).
-    pub(crate) fn reserve_probed(
-        arena: &mut DeviceArena,
-        loader: &SafetensorsLoader,
-        lp: &str,
-        inter: usize,
-        hidden: usize,
-    ) -> Result<DenseMlpAlloc, EngineError> {
-        let gu_quant = WeightQuant::from_tensor_dtype(probe_gate_up_dtype(
-            loader,
-            &format!("{lp}.mlp.gate_proj"),
-            &format!("{lp}.mlp.up_proj"),
-            TensorDType::W4A16G128,
-        ))?;
-        Ok(DenseMlpAlloc {
-            gate_up: LinearAlloc::reserve(arena, gu_quant, 2 * inter, hidden)?,
-            gate_up_gs: reserve_if(arena, gu_quant == WeightQuant::Nvfp4G16, 8)?,
-            down: LinearAlloc::reserve_probed(
-                arena,
-                loader,
-                &format!("{lp}.mlp.down_proj"),
-                TensorDType::W4A16G128,
-                hidden,
-                inter,
-            )?,
-        })
-    }
-
-    /// Loads and uploads fused `gate_up` + `down` into `alloc` (retained for `eagle3.rs`).
-    pub(crate) fn upload_from_hf(
-        up: &mut ArenaUploader<'_>,
-        lp: &str,
-        alloc: DenseMlpAlloc,
-    ) -> Result<Self, EngineError> {
-        let gu = load_fused_gate_up(
-            up.loader,
-            &format!("{lp}.mlp.gate_proj"),
-            &format!("{lp}.mlp.up_proj"),
-            TensorDType::W4A16G128,
-            up.fp8_block,
-        )?;
-        Ok(Self {
-            gate_up_quant: WeightQuant::from_tensor_dtype(gu.dtype())?,
-            gate_up_w: up.bytes(alloc.gate_up.w, gu.qweight_bytes())?,
-            gate_up_s: up.bytes(alloc.gate_up.s, gu.scale_bytes())?,
-            gate_up_gs: up.bytes(
-                alloc.gate_up_gs,
-                bytemuck::cast_slice(&gu.gate_up_global_scales()),
-            )?,
-            down: up.linear(
-                alloc.down,
-                &format!("{lp}.mlp.down_proj"),
-                TensorDType::W4A16G128,
-            )?,
         })
     }
 

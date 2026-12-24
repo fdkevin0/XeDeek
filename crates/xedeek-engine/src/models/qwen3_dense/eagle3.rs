@@ -5,15 +5,15 @@ use std::path::Path;
 
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{ModelConfig, TensorDType};
-use xedeek_hf::{inspect_hf_draft_dir, load_linear, HfDraftFamily, SafetensorsLoader};
+use xedeek_hf::{inspect_hf_draft_dir, CheckpointSource, HfDraftFamily, SafetensorsLoader};
 use xedeek_l0::{
     AttnKernels, ComputeSink, DeviceArena, DeviceBuffer, GroupCount, GroupSize, HotKernel,
     ImmediateList, KernelCatalog, L0Context, L0Result, L0Runtime, PinnedHostBuffer, TypedResidual,
     TypedW4a16LinearArgs, W4a16Kernels,
 };
 
-use crate::arena_upload::{reserve_if, ArenaUploader, LinearAlloc};
-use crate::causal_target::{capture_aux_slice, with_upload_ring, DevSlice};
+use crate::arena_upload::run_two_pass;
+use crate::causal_target::{capture_aux_slice, DevSlice};
 use crate::kv::paged::{fused_qknorm_rope_kvwrite, PagedKvConfig, PagedKvDevice};
 use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::lm_head::{LmHeadDevice, LM_VERIFY_TOPK};
@@ -103,7 +103,7 @@ struct Eagle3TensorKeys {
 }
 
 struct Eagle3Meta {
-    loader: SafetensorsLoader,
+    source: CheckpointSource,
     cfg: ModelConfig,
     fp8_block: (usize, usize),
     fingerprint: String,
@@ -843,7 +843,7 @@ fn inspect_eagle3_meta(spec: &Eagle3LoadSpec<'_>) -> Result<Eagle3Meta, EngineEr
         .unwrap_or("lm_head");
 
     Ok(Eagle3Meta {
-        loader,
+        source: CheckpointSource::Safetensors(loader),
         cfg,
         fp8_block: manifest.fp8_block_size,
         fingerprint: manifest.fingerprint,
@@ -862,8 +862,7 @@ fn load_eagle3_lm_head(
     meta: &mut Eagle3Meta,
     target_cfg: &ModelConfig,
 ) -> Result<(LmHeadDevice, Vec<i32>), EngineError> {
-    let lm_packed = load_linear(
-        &meta.loader,
+    let lm_packed = meta.source.load_linear(
         meta.keys.lm_prefix,
         TensorDType::W4A16G128,
         meta.fp8_block,
@@ -889,7 +888,10 @@ fn load_eagle3_lm_head(
     let lm_head = LmHeadDevice::load_from_packed(ctx, list, &lm_packed, 1)?;
     let active_vocab = lm_packed.rows();
     drop(lm_packed);
-    let draft_vocab_map = load_draft_vocab_map(&meta.loader, &meta.cfg, active_vocab)?;
+    let loader = meta.source.as_safetensors().ok_or_else(|| {
+        EngineError::Runtime("EAGLE-3 requires Safetensors checkpoint".into())
+    })?;
+    let draft_vocab_map = load_draft_vocab_map(loader, &meta.cfg, active_vocab)?;
     Ok((lm_head, draft_vocab_map))
 }
 
@@ -943,42 +945,30 @@ fn upload_eagle3_weights(
         cfg.effective_qkv_in_dim() as usize,
         cfg.eagle_fc_in_dim() as usize,
     );
-    let w4 = WeightQuant::W4A16G128;
-
-    let mut weight_arena = DeviceArena::new();
-    let a_fc = LinearAlloc::reserve(&mut weight_arena, w4, h, fc_in)?;
-    let a_fn = weight_arena.reserve(h * 4)?;
-    let a_an = weight_arena.reserve(h * 4)?;
-    let a_hn = weight_arena.reserve(h * 4)?;
-    let a_qkv = LinearAlloc::reserve(&mut weight_arena, w4, qkv_dim, qkv_in)?;
-    let a_qn = reserve_if(&mut weight_arena, cfg.has_qk_norm, 128 * 4)?;
-    let a_kn = reserve_if(&mut weight_arena, cfg.has_qk_norm, 128 * 4)?;
-    let a_o = LinearAlloc::reserve(&mut weight_arena, w4, h, q_dim)?;
-    let a_mn = weight_arena.reserve(h * 4)?;
-    let a_mlp = DenseMlpWeights::reserve_probed(&mut weight_arena, &meta.loader, lp, inter, h)?;
-    weight_arena.materialize(ctx)?;
-
-    let w = with_upload_ring(ctx, list, |ring, list| {
-        let mut up =
-            ArenaUploader::new(&mut weight_arena, list, ring, &meta.loader, meta.fp8_block);
-        let fc = up.linear(a_fc, meta.keys.fc_prefix, TensorDType::W4A16G128)?;
-        let final_norm = up.norm(meta.keys.norm_key, false, a_fn)?;
-        let attn_norm = up.norm(&format!("{lp}.input_layernorm.weight"), false, a_an)?;
-        let hidden_norm = up.norm(&format!("{lp}.hidden_norm.weight"), false, a_hn)?;
-        let (qkv, _) = QkvWeight::upload_from_hf(&mut up, lp, a_qkv)?;
-        let q_norm = up.norm(&format!("{lp}.self_attn.q_norm.weight"), false, a_qn)?;
-        let k_norm = up.norm(&format!("{lp}.self_attn.k_norm.weight"), false, a_kn)?;
-        let o_proj = up.linear(
-            a_o,
+    let w4 = TensorDType::W4A16G128;
+    let res = run_two_pass(
+        ctx,
+        list,
+        DeviceArena::new(),
+        Some(&meta.source),
+        meta.fp8_block,
+        |p| {
+        let fc = p.linear_fixed(meta.keys.fc_prefix, WeightQuant::W4A16G128, w4, h, fc_in)?;
+        let final_norm = p.norm(meta.keys.norm_key, false, h)?;
+        let attn_norm = p.norm(&format!("{lp}.input_layernorm.weight"), false, h)?;
+        let hidden_norm = p.norm(&format!("{lp}.hidden_norm.weight"), false, h)?;
+        let qkv = QkvWeight::load_pass(p, lp, qkv_dim, qkv_in, w4)?;
+        let q_norm = p.norm_if(cfg.has_qk_norm, &format!("{lp}.self_attn.q_norm.weight"), false, 128)?;
+        let k_norm = p.norm_if(cfg.has_qk_norm, &format!("{lp}.self_attn.k_norm.weight"), false, 128)?;
+        let o_proj = p.linear_fixed(
             &format!("{lp}.self_attn.o_proj"),
-            TensorDType::W4A16G128,
+            WeightQuant::W4A16G128,
+            w4,
+            h,
+            q_dim,
         )?;
-        let mlp_norm = up.norm(
-            &format!("{lp}.post_attention_layernorm.weight"),
-            false,
-            a_mn,
-        )?;
-        let mlp = DenseMlpWeights::upload_from_hf(&mut up, lp, a_mlp)?;
+        let mlp_norm = p.norm(&format!("{lp}.post_attention_layernorm.weight"), false, h)?;
+        let mlp = DenseMlpWeights::load_pass(p, lp, inter, h, w4)?;
         Ok(Eagle3Weights {
             fc,
             final_norm,
@@ -992,7 +982,7 @@ fn upload_eagle3_weights(
             mlp,
         })
     })?;
-    Ok((weight_arena, w))
+    Ok((res.arena, res.value))
 }
 
 fn allocate_eagle3_workspace(

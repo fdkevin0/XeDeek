@@ -5,7 +5,6 @@
 //! `HybridMoeExec` engine.
 
 mod forward;
-mod hot_order;
 mod loader;
 pub mod types;
 mod workspace;

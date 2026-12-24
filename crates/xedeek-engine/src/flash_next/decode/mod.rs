@@ -13,7 +13,7 @@ pub(crate) use batch::supports_fused_verify_mb;
 use xedeek_core::AttnGateType;
 
 use crate::flash_next::kernels::{
-    dispatch_gdn_qkv_z, dispatch_qsa_qkv_gate_idx, dispatch_qsa_qkv_gate_idx_arena,
+    dispatch_qsa_qkv_gate_idx, dispatch_qsa_qkv_gate_idx_arena,
     hc_block_inject, hc_input_mix,
 };
 use crate::flash_next::model_config_types::{
@@ -255,18 +255,15 @@ pub(crate) fn run_gdn_qkv_z_proj(
     let has_z = gdn.has_z_proj() && cfg.effective_gdn_gate_type() != AttnGateType::None;
     let list = model.runtime.compute()?;
     list.set_profile_tag(OP_TAG_GDN_QKV_Z);
-    dispatch_gdn_qkv_z(
+    crate::linear_dispatch::dispatch_gdn_qkv_z(
         &model.catalog,
         list,
-        gdn,
+        &gdn.qkv,
+        has_z.then_some(gdn.z.as_ref()).flatten(),
         model.ws.norm.addr,
         qkv_dst,
-        cfg.gdn_qkv_dim() as i32,
         model.ws.gdn_z.addr,
-        cfg.gdn_v_dim() as i32,
-        has_z,
         m,
-        cfg.hidden_size as i32,
     )?;
     Ok(has_z)
 }

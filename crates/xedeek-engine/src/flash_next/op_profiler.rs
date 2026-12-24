@@ -241,7 +241,7 @@ pub fn compute_op_bytes_per_tok(model: &LoadedModel, pos: usize) -> [u64; NUM_OP
         b[HcInject as usize] += (18 + 2 * u64::from(sh.is_some())) * h;
         match &dl.mixer {
             TokenMixerDeviceWeights::Gdn(gdn) => {
-                b[GdnQkvZ as usize] += sbytes(&[gdn.qkv_w, gdn.qkv_s]);
+                b[GdnQkvZ as usize] += lw_bytes(&gdn.qkv);
                 b[GdnAbConv as usize] += sbytes(&[gdn.a_w, gdn.b_w, gdn.conv_w]);
                 b[GdnRecurrent as usize] += sbytes(&[gdn.a_log, gdn.dt_bias, gdn.norm_w]);
                 b[GdnOut as usize] += lw_bytes(&gdn.out);

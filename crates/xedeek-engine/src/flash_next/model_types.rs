@@ -20,7 +20,7 @@ pub use crate::flash_next::model_config_types::{
 };
 use crate::flash_next::moe_exec::{ColdExpertSource, ColdMoeSpec, HotExpertSlices};
 use crate::flash_next::moe_packs::{LblHostWorkspace, PrefillMoeScratch};
-use crate::flash_next::prep::hot_order::save_persisted_hot_order;
+use crate::policy::hot_order::save_persisted_hot_order;
 use crate::flash_next::prep::kv_paged::{KvPageLayout, KvSlotAllocator};
 use crate::flash_next::prep::ple_table::{PleCache, PleMetaBlob, PleTableBacking};
 use crate::flash_next::prep::qsa_cold_pool::QsaColdBlockPool;
@@ -84,14 +84,8 @@ impl HcLayerWeights {
 #[derive(Debug, Clone, Default)]
 pub struct GdnLayerDeviceWeights {
     pub(crate) gdn_idx: usize,
-    pub(crate) qkv_quant: WeightQuant,
-    pub(crate) qkv_w: DevSlice,
-    pub(crate) qkv_s: DevSlice,
-    pub(crate) qkv_gs: GlobalScale,
-    pub(crate) z_quant: WeightQuant,
-    pub(crate) z_w: DevSlice,
-    pub(crate) z_s: DevSlice,
-    pub(crate) z_gs: GlobalScale,
+    pub(crate) qkv: LinearWeight,
+    pub(crate) z: Option<LinearWeight>,
     pub(crate) a_w: DevSlice,
     pub(crate) b_w: DevSlice,
     pub(crate) conv_w: DevSlice,
@@ -108,7 +102,7 @@ impl GdnLayerDeviceWeights {
     #[inline]
     #[must_use]
     pub(crate) const fn has_z_proj(&self) -> bool {
-        self.z_w.addr != 0
+        self.z.is_some()
     }
 }
 
@@ -1621,7 +1615,10 @@ mod tests {
         };
         let gdn_layer = LayerDeviceWeights::new_gdn(GdnLayerDeviceWeights {
             gdn_idx: 3,
-            z_w: fake_slice(0x2000),
+            z: Some(LinearWeight {
+                w: fake_slice(0x2000),
+                ..LinearWeight::default()
+            }),
             out: gdn_out,
             ..GdnLayerDeviceWeights::default()
         });

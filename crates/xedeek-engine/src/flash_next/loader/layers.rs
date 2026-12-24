@@ -25,7 +25,7 @@ use crate::flash_next::model_types::{
 };
 use crate::flash_next::moe_exec::HotExpertSlices;
 use crate::flash_next::prep::dhc::DEFAULT_HC_PARAMS;
-use crate::linear_dispatch::WeightQuant;
+use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::policy::ExpertResidencyTracker;
 use crate::EngineError;
 
@@ -427,21 +427,31 @@ fn load_gdn_branch(
     };
     let qkv_w = p.alloc_slice(qw + zw)?;
     let qkv_s = p.alloc_slice(qs + zs)?;
-    let mut qkv_quant = WeightQuant::default();
-    let mut qkv_gs = GlobalScale::default();
-    let mut z_quant = WeightQuant::default();
-    let mut z_w = DevSlice::null();
-    let mut z_s = DevSlice::null();
-    let mut z_gs = GlobalScale::default();
+    let mut qkv = LinearWeight::default();
+    let mut z = None;
     if p.is_upload() {
         let qp = load_linear(loader, &qkv_k, fallback, p.fp8_block())?;
-        let (q, gs) = p.packed_at(qkv_w, qkv_s, &qp)?;
-        (qkv_quant, qkv_gs) = (q, GlobalScale(gs));
+        let (quant, global_scale) = p.packed_at(qkv_w, qkv_s, &qp)?;
+        qkv = LinearWeight {
+            quant,
+            w: qkv_w,
+            s: qkv_s,
+            global_scale,
+            out_features: qd as i32,
+            in_features: h as i32,
+        };
         if has_z {
             let zp = load_linear(loader, &z_k, fallback, p.fp8_block())?;
-            (z_w, z_s) = (qkv_w.offset_bytes(qw), qkv_s.offset_bytes(qs));
-            let (q, gs) = p.packed_at(z_w, z_s, &zp)?;
-            (z_quant, z_gs) = (q, GlobalScale(gs));
+            let (zw_s, zs_s) = (qkv_w.offset_bytes(qw), qkv_s.offset_bytes(qs));
+            let (quant, global_scale) = p.packed_at(zw_s, zs_s, &zp)?;
+            z = Some(LinearWeight {
+                quant,
+                w: zw_s,
+                s: zs_s,
+                global_scale,
+                out_features: vd as i32,
+                in_features: h as i32,
+            });
         }
     }
     let a_w = p.f16("linear_attn.in_proj_a.weight", vh * h)?;
@@ -458,14 +468,8 @@ fn load_gdn_branch(
     let out = p.linear_probed("linear_attn.out_proj", fallback, h, vd)?;
     Ok(GdnLayerDeviceWeights {
         gdn_idx,
-        qkv_quant,
-        qkv_w,
-        qkv_s,
-        qkv_gs,
-        z_quant,
-        z_w,
-        z_s,
-        z_gs,
+        qkv,
+        z,
         a_w,
         b_w,
         conv_w,
