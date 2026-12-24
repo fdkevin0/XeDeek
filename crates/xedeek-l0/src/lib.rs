@@ -102,6 +102,7 @@ pub use loop_ops::{
     SwaAttnVerifyArgs, INKLING_ATTNRES_MAX_BLOCKS, INKLING_CROSS_PASS_RANK, INKLING_HIDDEN,
     INKLING_SCONV_RING_SLOTS,
 };
+pub use memory::typed_buf;
 pub use memory::{
     ArenaAlloc, DeviceArena, DeviceBuffer, PinnedHostBuffer, PinnedHostPool,
     DEFAULT_ARENA_ALIGNMENT, DEFAULT_MAX_SLAB_BYTES, DEFAULT_USM_ALIGNMENT,
@@ -143,6 +144,7 @@ pub use pack::pod_abi::{
     Eagle3DualRmsnormConcatParams, FusedQknormRopeKvwriteParams, GdnReplayLayerPtrs, QsaStepBuffer,
     RealPleGateConvAddParams, DEVICE_HOT_BATCH_META_BYTES,
 };
+pub use typed_buf::{ArenaId, DevBufMut, DevBufRef, SyntheticDeviceRegion, TypedArenaSlice};
 pub use unit::{
     pack_filename_for_arch, resolve_kernels_path, resolve_kernels_path_for_arch, KernelUnit,
     BMG_G21_PACK_FILENAME, DEFAULT_PACK_FILENAME,
