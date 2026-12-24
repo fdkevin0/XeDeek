@@ -13,13 +13,14 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
-use tokio::process::{ChildStdin, Command};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use xedeek_core::{DaemonConfig, ModelSpec, XdgPaths};
 use xedeek_server::{
     serve_internal_runner_uds, InferenceError, InternalRunnerState, LifecycleProgressEvent,
-    RunnerBackend, RunnerControl, RunnerExit, RunnerSpawnRequest, SpawnedRunner, UdsRunnerClient,
+    RunnerBackend, RunnerControl, RunnerExit, RunnerReadyInfo, RunnerSpawnRequest, SpawnedRunner,
+    UdsRunnerClient,
 };
 
 use crate::cli::RunnerArgs;
@@ -103,50 +104,14 @@ impl RunnerControl for ProcessRunnerControl {
     }
 }
 
-#[async_trait]
-impl RunnerBackend for ProcessRunnerBackend {
-    async fn spawn_runner(
-        &self,
-        req: RunnerSpawnRequest,
-        progress_tx: mpsc::Sender<LifecycleProgressEvent>,
-    ) -> std::result::Result<SpawnedRunner, InferenceError> {
-        ensure_runtime_dir_0700(&self.xdg.runtime_dir).map_err(|e| {
-            InferenceError::Execution(format!(
-                "failed to prepare runtime dir {}: {e}",
-                self.xdg.runtime_dir.display()
-            ))
-        })?;
-
-        let mut effective_spec = req.spec.clone();
-        apply_spec_override(&req.model_id, &mut effective_spec, req.spec.spec_enabled)
-            .map_err(|e| InferenceError::InvalidRequest(e.to_string()))?;
-
-        let socket_path = self.xdg.runner_socket_path(req.generation);
-        let spec_for_tok = effective_spec.clone();
-        let mock_engine = self.mock_engine;
-        let tokenizer = tokio::task::spawn_blocking(move || {
-            load_tokenizer_for_spec(&spec_for_tok, mock_engine)
-        })
-        .await
-        .map_err(|e| InferenceError::Execution(format!("tokenizer load task panicked: {e}")))?
-        .map_err(|e| InferenceError::Execution(format!("tokenizer load failed: {e}")))?;
-
-        let payload = RunnerLaunchPayload {
-            spec: effective_spec,
-            daemon_cfg: req.daemon_cfg.clone(),
-            xdg: self.xdg.clone(),
-        };
-        let mut launch_line = serde_json::to_string(&payload).map_err(|e| {
-            InferenceError::Execution(format!("serialize launch payload failed: {e}"))
-        })?;
-        launch_line.push('\n');
-
+impl ProcessRunnerBackend {
+    fn build_runner_command(&self, socket_path: &Path, model_id: &str) -> Command {
         let mut cmd = Command::new(&self.exe_path);
         cmd.arg("__runner")
             .arg("--socket")
-            .arg(&socket_path)
+            .arg(socket_path)
             .arg("--model-id")
-            .arg(&req.model_id)
+            .arg(model_id)
             .stdin(Stdio::piped())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
@@ -168,17 +133,19 @@ impl RunnerBackend for ProcessRunnerBackend {
                 cmd.env(var, parent);
             }
         }
+        cmd
+    }
 
-        let t0 = Instant::now();
-        let mut child = cmd.spawn().map_err(|e| {
-            InferenceError::Execution(format!(
-                "failed to spawn runner `{}`: {e}",
-                self.exe_path.display()
-            ))
-        })?;
+    async fn await_runner_ready(
+        &self,
+        child: &mut Child,
+        launch_line: &str,
+        uds_client: &UdsRunnerClient,
+        req: &RunnerSpawnRequest,
+        progress_tx: &mpsc::Sender<LifecycleProgressEvent>,
+    ) -> std::result::Result<(RunnerReadyInfo, Option<ChildStdin>), InferenceError> {
         let runner_pid = child.id();
         let mut child_stdin = child.stdin.take();
-        let uds_client = Arc::new(UdsRunnerClient::new(&socket_path));
         let startup =
             async {
                 if let Some(stdin) = &mut child_stdin {
@@ -219,8 +186,8 @@ impl RunnerBackend for ProcessRunnerBackend {
             }),
             ready = startup => ready,
         };
-        let ready_info = match result {
-            Ok(info) => info,
+        match result {
+            Ok(info) => Ok((info, child_stdin)),
             Err(reason) => {
                 let _ = child.start_kill();
                 if let Err(err) = child.wait().await {
@@ -228,38 +195,106 @@ impl RunnerBackend for ProcessRunnerBackend {
                         "{reason}; runner wait failed: {err}"
                     )));
                 }
+                Err(InferenceError::Execution(reason))
+            }
+        }
+    }
+}
+
+fn spawn_runner_exit_watcher(
+    mut child: Child,
+    socket_path: PathBuf,
+    force_stop: CancellationToken,
+) -> oneshot::Receiver<RunnerExit> {
+    let (exit_tx, exit_rx) = oneshot::channel::<RunnerExit>();
+    tokio::spawn(async move {
+        let status = tokio::select! {
+            result = child.wait() => result,
+            () = force_stop.cancelled() => {
+                if let Err(err) = child.start_kill() {
+                    tracing::warn!(error = %err, "failed to signal runner");
+                }
+                child.wait().await
+            }
+        };
+        match status {
+            Ok(status) => {
                 let _ = fs::remove_file(&socket_path);
-                return Err(InferenceError::Execution(reason));
+                let _ = exit_tx.send(RunnerExit {
+                    exit_code: status.code(),
+                    message: format!("runner exited ({status})"),
+                });
+            }
+            Err(err) => tracing::error!(error = %err, "runner exit could not be confirmed"),
+        }
+    });
+    exit_rx
+}
+
+#[async_trait]
+impl RunnerBackend for ProcessRunnerBackend {
+    async fn spawn_runner(
+        &self,
+        req: RunnerSpawnRequest,
+        progress_tx: mpsc::Sender<LifecycleProgressEvent>,
+    ) -> std::result::Result<SpawnedRunner, InferenceError> {
+        ensure_runtime_dir_0700(&self.xdg.runtime_dir).map_err(|e| {
+            InferenceError::Execution(format!(
+                "failed to prepare runtime dir {}: {e}",
+                self.xdg.runtime_dir.display()
+            ))
+        })?;
+
+        let mut effective_spec = req.spec.clone();
+        apply_spec_override(&req.model_id, &mut effective_spec, req.spec.spec_enabled)
+            .map_err(|e| InferenceError::InvalidRequest(e.to_string()))?;
+
+        let socket_path = self.xdg.runner_socket_path(req.generation);
+        let spec_for_tok = effective_spec.clone();
+        let mock_engine = self.mock_engine;
+        let tokenizer = tokio::task::spawn_blocking(move || {
+            load_tokenizer_for_spec(&spec_for_tok, mock_engine)
+        })
+        .await
+        .map_err(|e| InferenceError::Execution(format!("tokenizer load task panicked: {e}")))?
+        .map_err(|e| InferenceError::Execution(format!("tokenizer load failed: {e}")))?;
+
+        let payload = RunnerLaunchPayload {
+            spec: effective_spec,
+            daemon_cfg: req.daemon_cfg.clone(),
+            xdg: self.xdg.clone(),
+        };
+        let mut launch_line = serde_json::to_string(&payload).map_err(|e| {
+            InferenceError::Execution(format!("serialize launch payload failed: {e}"))
+        })?;
+        launch_line.push('\n');
+
+        let t0 = Instant::now();
+        let mut child = self
+            .build_runner_command(&socket_path, &req.model_id)
+            .spawn()
+            .map_err(|e| {
+                InferenceError::Execution(format!(
+                    "failed to spawn runner `{}`: {e}",
+                    self.exe_path.display()
+                ))
+            })?;
+        let runner_pid = child.id();
+        let uds_client = Arc::new(UdsRunnerClient::new(&socket_path));
+        let (ready_info, child_stdin) = match self
+            .await_runner_ready(&mut child, &launch_line, &uds_client, &req, &progress_tx)
+            .await
+        {
+            Ok(ok) => ok,
+            Err(err) => {
+                let _ = fs::remove_file(&socket_path);
+                return Err(err);
             }
         };
 
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let (exit_tx, exit_rx) = oneshot::channel::<RunnerExit>();
         let force_stop = CancellationToken::new();
-        let kill = force_stop.clone();
-
-        tokio::spawn(async move {
-            let status = tokio::select! {
-                result = child.wait() => result,
-                () = kill.cancelled() => {
-                    if let Err(err) = child.start_kill() {
-                        tracing::warn!(error = %err, "failed to signal runner");
-                    }
-                    child.wait().await
-                }
-            };
-            match status {
-                Ok(status) => {
-                    let _ = fs::remove_file(&socket_path);
-                    let _ = exit_tx.send(RunnerExit {
-                        exit_code: status.code(),
-                        message: format!("runner exited ({status})"),
-                    });
-                }
-                Err(err) => tracing::error!(error = %err, "runner exit could not be confirmed"),
-            }
-        });
-
+        let exit_rx = spawn_runner_exit_watcher(child, socket_path, force_stop.clone());
         let control = Arc::new(ProcessRunnerControl {
             uds: Arc::clone(&uds_client),
             force_stop,

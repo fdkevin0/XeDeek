@@ -423,15 +423,12 @@ fn check_daemon_status(socket_path: &Path, status: Option<&DaemonStatusResponse>
     }
 }
 
-#[must_use]
-pub fn build_hardware_profile(
+fn append_bandwidth_checks(
     cpu: &CpuDoctorReport,
     gpu: &GpuDoctorReport,
-    gpu_driver: String,
     zebin_pack_ok: bool,
-    mut env_checks: Vec<EnvDiagnostic>,
-    updated_at_utc: String,
-) -> HardwareProfile {
+    env_checks: &mut Vec<EnvDiagnostic>,
+) -> (BaselineHealth, BaselineHealth) {
     let ok_st = |ok| {
         if ok {
             EnvCheckStatus::Ok
@@ -492,7 +489,15 @@ pub fn build_hardware_profile(
     } else {
         BaselineHealth::Degraded
     };
+    (gpu_base, cpu_base)
+}
 
+fn evaluate_hardware_op_health(
+    cpu: &CpuDoctorReport,
+    gpu: &GpuDoctorReport,
+    gpu_base: BaselineHealth,
+    cpu_base: BaselineHealth,
+) -> Vec<OpDiagnostic> {
     let mut op_health = Vec::with_capacity(gpu.ops.len() + cpu.op_results.len());
     for op in &gpu.ops {
         op_health.push(eval_op_with_correctness(
@@ -535,6 +540,20 @@ pub fn build_hardware_profile(
             s.correctness.as_ref(),
         ));
     }
+    op_health
+}
+
+#[must_use]
+pub fn build_hardware_profile(
+    cpu: &CpuDoctorReport,
+    gpu: &GpuDoctorReport,
+    gpu_driver: String,
+    zebin_pack_ok: bool,
+    mut env_checks: Vec<EnvDiagnostic>,
+    updated_at_utc: String,
+) -> HardwareProfile {
+    let (gpu_base, cpu_base) = append_bandwidth_checks(cpu, gpu, zebin_pack_ok, &mut env_checks);
+    let op_health = evaluate_hardware_op_health(cpu, gpu, gpu_base, cpu_base);
 
     HardwareProfile {
         fingerprint: HardwareFingerprint {
@@ -671,114 +690,94 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
     out
 }
 
-pub async fn run_doctor(args: &DoctorArgs, xdg: &XdgPaths) -> Result<DoctorReport> {
-    let socket_path = DaemonConfig::load_or_default(xdg.daemon_config_path()).map_or_else(
-        |_| xdg.daemon_socket_path(),
-        |cfg| cfg.effective_socket_path(xdg),
-    );
-    let daemon_status = DaemonControlClient::new(socket_path.clone())
-        .status()
-        .await
-        .ok();
-    let daemon_running = daemon_status.is_some();
-    let daemon_state = daemon_status
-        .as_ref()
-        .map(|s| s.lifecycle.state.as_str().to_owned());
-    let daemon_active_model = daemon_status.as_ref().and_then(|s| {
-        s.lifecycle
-            .active_model
-            .clone()
-            .or_else(|| s.lifecycle.target_model.clone())
-    });
+struct DaemonProbeSnapshot {
+    running: bool,
+    state: Option<String>,
+    active_model: Option<String>,
+}
 
-    if args.tune && !args.force {
-        if let Some(ref st) = daemon_status {
-            if st.lifecycle.state != DaemonStateKind::Unloaded {
-                let active = daemon_active_model.as_deref().unwrap_or("<unknown>");
-                bail!("cannot run `xedeek doctor --tune` while daemon has model '{active}' in state `{}` on GPU; run `xedeek unload` first, or pass --force", st.lifecycle.state);
-            }
-        }
-    }
+struct TuneBaseChecks {
+    zebin_check: EnvDiagnostic,
+    zebin_ok: bool,
+    drm_check: EnvDiagnostic,
+    cfg_check: EnvDiagnostic,
+    models_check: EnvDiagnostic,
+    daemon_check: EnvDiagnostic,
+}
 
-    let (zebin_check, zebin_ok) = check_zebin_pack();
-    let std_dirs: Vec<&Path> = STANDARD_ZE_LOADER_DIRS.iter().map(Path::new).collect();
-    let l0_check = check_level_zero_loader_with(
-        std::env::var_os("XEDEEK_ZE_LOADER_PATH").as_deref(),
-        std::env::var_os("LD_LIBRARY_PATH").as_deref(),
-        &std_dirs,
-    );
-    let drm_check = check_drm_render_nodes_in(Path::new("/dev/dri"));
-    let (cfg_check, models_check, cal_check, cached_cal, prof_check, cached_profile) =
-        check_config_files(xdg);
-    let daemon_check = check_daemon_status(&socket_path, daemon_status.as_ref());
-    let (profile_path, cal_path) = (xdg.hardware_profile_path(), xdg.calibration_path());
-
-    if !args.tune {
-        let env_checks = vec![
-            zebin_check,
-            l0_check,
-            drm_check,
-            cfg_check,
-            models_check,
-            cal_check,
-            prof_check,
-            daemon_check,
-        ];
-        let summary = DoctorSummary::from_diagnostics(
-            &env_checks,
-            cached_profile
-                .as_ref()
-                .map_or(&[][..], |p| p.op_health.as_slice()),
+fn run_hardware_tune_probes(
+    cal_path: &Path,
+) -> Result<(
+    CpuDoctorReport,
+    GpuDoctorReport,
+    String,
+    VramCalibrationRecord,
+)> {
+    let cpu = run_cpu_doctor_probe(None);
+    let (gpu, driver) = {
+        let ctx = L0Context::new()
+            .context("failed to initialize Level Zero context for GPU doctor probe")?;
+        let max_alloc = ctx.device_info().max_mem_alloc_size;
+        let mut rt = L0Runtime::new(ctx.clone());
+        let gpu = run_gpu_doctor_probe(&ctx, &mut rt).context("GPU doctor probe failed")?;
+        let (_, driver) = probe_sysfs_vram_and_driver(
+            Path::new("/sys/class/drm"),
+            Path::new("/proc/sys/kernel/osrelease"),
+            gpu.vendor_id,
+            gpu.device_id,
+            max_alloc,
         );
-        return Ok(DoctorReport {
-            mode: "check".into(),
-            hardware_profile_path: profile_path.display().to_string(),
-            daemon_running,
-            daemon_state,
-            daemon_active_model,
-            env_checks,
-            profile: cached_profile,
-            calibration: cached_cal,
-            summary,
-        });
+        (gpu, driver)
+    };
+    let cal = calibrate_vram_limit().context("VRAM calibration probe failed")?;
+    if cal.safe_cap_mb == 0 {
+        bail!(
+            "VRAM calibration failed ({}): peak_no_evict={} MiB, global={} MiB",
+            cal.stop_reason,
+            cal.peak_no_evict_mb,
+            cal.global_mb
+        );
     }
+    let rec = VramCalibrationRecord {
+        device: cal.device,
+        driver: cal.driver,
+        peak_no_evict_mb: cal.peak_no_evict_mb,
+        safe_cap_mb: cal.safe_cap_mb,
+    };
+    let mut store = CalibrationStore::load_or_empty(cal_path)
+        .with_context(|| format!("failed to load calibration store at {}", cal_path.display()))?;
+    store.upsert(rec.clone())?;
+    store.save(cal_path).with_context(|| {
+        format!(
+            "failed to persist calibration store to {}",
+            cal_path.display()
+        )
+    })?;
+    Ok((cpu, gpu, driver, rec))
+}
 
+async fn run_doctor_tune(
+    xdg: &XdgPaths,
+    base: TuneBaseChecks,
+    daemon: DaemonProbeSnapshot,
+) -> Result<DoctorReport> {
+    let (profile_path, cal_path) = (xdg.hardware_profile_path(), xdg.calibration_path());
     let cal_path_bg = cal_path.clone();
-    let (cpu_report, gpu_report, gpu_driver, cal_record) = tokio::task::spawn_blocking(
-        move || -> Result<(CpuDoctorReport, GpuDoctorReport, String, VramCalibrationRecord)> {
-            let cpu = run_cpu_doctor_probe(None);
-            let (gpu, driver) = {
-                let ctx = L0Context::new().context("failed to initialize Level Zero context for GPU doctor probe")?;
-                let max_alloc = ctx.device_info().max_mem_alloc_size;
-                let mut rt = L0Runtime::new(ctx.clone());
-                let gpu = run_gpu_doctor_probe(&ctx, &mut rt).context("GPU doctor probe failed")?;
-                let (_, driver) = probe_sysfs_vram_and_driver(Path::new("/sys/class/drm"), Path::new("/proc/sys/kernel/osrelease"), gpu.vendor_id, gpu.device_id, max_alloc);
-                (gpu, driver)
-            };
-            let cal = calibrate_vram_limit().context("VRAM calibration probe failed")?;
-            if cal.safe_cap_mb == 0 {
-                bail!("VRAM calibration failed ({}): peak_no_evict={} MiB, global={} MiB", cal.stop_reason, cal.peak_no_evict_mb, cal.global_mb);
-            }
-            let rec = VramCalibrationRecord { device: cal.device, driver: cal.driver, peak_no_evict_mb: cal.peak_no_evict_mb, safe_cap_mb: cal.safe_cap_mb };
-            let mut store = CalibrationStore::load_or_empty(&cal_path_bg).with_context(|| format!("failed to load calibration store at {}", cal_path_bg.display()))?;
-            store.upsert(rec.clone())?;
-            store.save(&cal_path_bg).with_context(|| format!("failed to persist calibration store to {}", cal_path_bg.display()))?;
-            Ok((cpu, gpu, driver, rec))
-        },
-    )
-    .await
-    .context("hardware doctor probe task panicked")??;
+    let (cpu_report, gpu_report, gpu_driver, cal_record) =
+        tokio::task::spawn_blocking(move || run_hardware_tune_probes(&cal_path_bg))
+            .await
+            .context("hardware doctor probe task panicked")??;
 
     let ts = timestamp_iso8601_utc();
     let base_checks = vec![
-        zebin_check,
+        base.zebin_check,
         ok_d(
             "level_zero",
             format!("libze_loader.so.1 ready ({})", gpu_report.device_name),
         ),
-        drm_check,
-        cfg_check,
-        models_check,
+        base.drm_check,
+        base.cfg_check,
+        base.models_check,
         ok_d(
             "calibration",
             format!(
@@ -793,14 +792,14 @@ pub async fn run_doctor(args: &DoctorArgs, xdg: &XdgPaths) -> Result<DoctorRepor
             "hardware_profile",
             format!("saved to {} ({ts})", profile_path.display()),
         ),
-        daemon_check,
+        base.daemon_check,
     ];
 
     let profile = build_hardware_profile(
         &cpu_report,
         &gpu_report,
         gpu_driver,
-        zebin_ok,
+        base.zebin_ok,
         base_checks,
         ts,
     );
@@ -824,14 +823,102 @@ pub async fn run_doctor(args: &DoctorArgs, xdg: &XdgPaths) -> Result<DoctorRepor
     Ok(DoctorReport {
         mode: "tune".into(),
         hardware_profile_path: profile_path.display().to_string(),
-        daemon_running,
-        daemon_state,
-        daemon_active_model,
+        daemon_running: daemon.running,
+        daemon_state: daemon.state,
+        daemon_active_model: daemon.active_model,
         env_checks: profile.env_checks.clone(),
         profile: Some(profile),
         calibration: Some(cal_record),
         summary,
     })
+}
+
+pub async fn run_doctor(args: &DoctorArgs, xdg: &XdgPaths) -> Result<DoctorReport> {
+    let socket_path = DaemonConfig::load_or_default(xdg.daemon_config_path()).map_or_else(
+        |_| xdg.daemon_socket_path(),
+        |cfg| cfg.effective_socket_path(xdg),
+    );
+    let daemon_status = DaemonControlClient::new(socket_path.clone())
+        .status()
+        .await
+        .ok();
+    let daemon = DaemonProbeSnapshot {
+        running: daemon_status.is_some(),
+        state: daemon_status
+            .as_ref()
+            .map(|s| s.lifecycle.state.as_str().to_owned()),
+        active_model: daemon_status.as_ref().and_then(|s| {
+            s.lifecycle
+                .active_model
+                .clone()
+                .or_else(|| s.lifecycle.target_model.clone())
+        }),
+    };
+
+    if args.tune && !args.force {
+        if let Some(ref st) = daemon_status {
+            if st.lifecycle.state != DaemonStateKind::Unloaded {
+                let active = daemon.active_model.as_deref().unwrap_or("<unknown>");
+                bail!("cannot run `xedeek doctor --tune` while daemon has model '{active}' in state `{}` on GPU; run `xedeek unload` first, or pass --force", st.lifecycle.state);
+            }
+        }
+    }
+
+    let (zebin_check, zebin_ok) = check_zebin_pack();
+    let std_dirs: Vec<&Path> = STANDARD_ZE_LOADER_DIRS.iter().map(Path::new).collect();
+    let l0_check = check_level_zero_loader_with(
+        std::env::var_os("XEDEEK_ZE_LOADER_PATH").as_deref(),
+        std::env::var_os("LD_LIBRARY_PATH").as_deref(),
+        &std_dirs,
+    );
+    let drm_check = check_drm_render_nodes_in(Path::new("/dev/dri"));
+    let (cfg_check, models_check, cal_check, cached_cal, prof_check, cached_profile) =
+        check_config_files(xdg);
+    let daemon_check = check_daemon_status(&socket_path, daemon_status.as_ref());
+
+    if !args.tune {
+        let env_checks = vec![
+            zebin_check,
+            l0_check,
+            drm_check,
+            cfg_check,
+            models_check,
+            cal_check,
+            prof_check,
+            daemon_check,
+        ];
+        let summary = DoctorSummary::from_diagnostics(
+            &env_checks,
+            cached_profile
+                .as_ref()
+                .map_or(&[][..], |p| p.op_health.as_slice()),
+        );
+        return Ok(DoctorReport {
+            mode: "check".into(),
+            hardware_profile_path: xdg.hardware_profile_path().display().to_string(),
+            daemon_running: daemon.running,
+            daemon_state: daemon.state,
+            daemon_active_model: daemon.active_model,
+            env_checks,
+            profile: cached_profile,
+            calibration: cached_cal,
+            summary,
+        });
+    }
+
+    run_doctor_tune(
+        xdg,
+        TuneBaseChecks {
+            zebin_check,
+            zebin_ok,
+            drm_check,
+            cfg_check,
+            models_check,
+            daemon_check,
+        },
+        daemon,
+    )
+    .await
 }
 
 #[cfg(test)]

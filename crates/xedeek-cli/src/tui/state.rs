@@ -186,6 +186,10 @@ impl InputBuffer {
 }
 
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "TUI state tracks independent UI toggles (auto_scroll, streaming, enable_thinking, show_logs, should_quit)"
+)]
 pub(super) struct AppState {
     pub(super) base_url: String,
     pub(super) model_override: Option<String>,

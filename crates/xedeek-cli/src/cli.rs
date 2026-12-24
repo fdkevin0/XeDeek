@@ -233,6 +233,10 @@ pub struct PullArgs {
 
 /// Arguments for `xedeek use [model] ...`.
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap Args struct with four independent CLI flags (--spec, --no-spec, --force, --save)"
+)]
 pub struct UseArgs {
     /// Registered model ID from `models.json` (omit to modify the currently loaded model in-place).
     pub model: Option<String>,

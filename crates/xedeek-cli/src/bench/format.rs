@@ -64,15 +64,13 @@ fn render_table(
     }
 }
 
-fn format_bench(r: &BenchReport, style: TableStyle) -> String {
-    let mut out = String::with_capacity(1024);
-    let (p, md) = (&r.provenance, style == TableStyle::Markdown);
+fn write_bench_header(out: &mut String, r: &BenchReport, md: bool) {
+    let p = &r.provenance;
     let (gpu, drv, fam) = (
         p.gpu_name.as_deref().unwrap_or("-"),
         p.gpu_driver.as_deref().unwrap_or("-"),
         p.model_family.as_deref().unwrap_or("-"),
     );
-
     let precision = p
         .weight_precision
         .map_or_else(String::new, |q| format!(" | weight_precision={q}"));
@@ -108,116 +106,133 @@ fn format_bench(r: &BenchReport, style: TableStyle) -> String {
             p.host_ram_total_gib, gpu, drv, fam, p.max_ctx,
         );
     }
+}
 
+fn write_bench_prefill_table(out: &mut String, r: &BenchReport, style: TableStyle) {
+    if r.prefill.is_empty() {
+        return;
+    }
+    let md = style == TableStyle::Markdown;
     let pm = if md { " ± " } else { "±" };
     let lbl = |s: &str| if md { format!("`{s}`") } else { s.into() };
+    out.push('\n');
+    let hdrs: &[&str] = if md {
+        &[
+            "Test",
+            "Prompt",
+            "Cached",
+            "Prefill (ms)",
+            "Throughput (tok/s)",
+            "p50 (tok/s)",
+            "p95 (tok/s)",
+        ]
+    } else {
+        &[
+            "PREFILL",
+            "PROMPT",
+            "CACHED",
+            "PREFILL_MS",
+            "TOK/S (MEAN±SD)",
+            "P50",
+            "P95",
+        ]
+    };
+    let rows: Vec<_> = r
+        .prefill
+        .iter()
+        .map(|x| {
+            vec![
+                lbl(&x.label),
+                x.prompt_tokens.to_string(),
+                x.cached_tokens.to_string(),
+                format!(
+                    "{:.2}{pm}{:.2}",
+                    x.prefill_ms_stats.mean, x.prefill_ms_stats.stddev
+                ),
+                format!(
+                    "{:.1}{pm}{:.1}",
+                    x.prefill_tok_s_stats.mean, x.prefill_tok_s_stats.stddev
+                ),
+                format!("{:.1}", x.prefill_tok_s_stats.p50),
+                format!("{:.1}", x.prefill_tok_s_stats.p95),
+            ]
+        })
+        .collect();
+    render_table(out, hdrs, 1, &rows, style);
+}
 
-    if !r.prefill.is_empty() {
-        out.push('\n');
-        let hdrs: &[&str] = if md {
-            &[
-                "Test",
-                "Prompt",
-                "Cached",
-                "Prefill (ms)",
-                "Throughput (tok/s)",
-                "p50 (tok/s)",
-                "p95 (tok/s)",
-            ]
-        } else {
-            &[
-                "PREFILL",
-                "PROMPT",
-                "CACHED",
-                "PREFILL_MS",
-                "TOK/S (MEAN±SD)",
-                "P50",
-                "P95",
-            ]
-        };
-        let rows: Vec<_> = r
-            .prefill
-            .iter()
-            .map(|x| {
-                vec![
-                    lbl(&x.label),
-                    x.prompt_tokens.to_string(),
-                    x.cached_tokens.to_string(),
-                    format!(
-                        "{:.2}{pm}{:.2}",
-                        x.prefill_ms_stats.mean, x.prefill_ms_stats.stddev
-                    ),
-                    format!(
-                        "{:.1}{pm}{:.1}",
-                        x.prefill_tok_s_stats.mean, x.prefill_tok_s_stats.stddev
-                    ),
-                    format!("{:.1}", x.prefill_tok_s_stats.p50),
-                    format!("{:.1}", x.prefill_tok_s_stats.p95),
-                ]
-            })
-            .collect();
-        render_table(&mut out, hdrs, 1, &rows, style);
+fn write_bench_decode_table(out: &mut String, r: &BenchReport, style: TableStyle) {
+    if r.decode.is_empty() {
+        return;
     }
+    let md = style == TableStyle::Markdown;
+    let pm = if md { " ± " } else { "±" };
+    let lbl = |s: &str| if md { format!("`{s}`") } else { s.into() };
+    out.push('\n');
+    let hdrs: &[&str] = if md {
+        &[
+            "Test",
+            "Depth",
+            "Gen",
+            "Cached",
+            "TTFT (ms)",
+            "Decode (tok/s)",
+            "TPOT (ms)",
+            "ITL p50/p95 (ms)",
+            "Spec alpha",
+            "Tok/step",
+        ]
+    } else {
+        &[
+            "DECODE",
+            "DEPTH",
+            "GEN",
+            "CACHE",
+            "TTFT_MS",
+            "TOK/S (MEAN±SD)",
+            "TPOT_MS",
+            "ITL_P50",
+            "ITL_P95",
+            "ALPHA",
+            "T/STP",
+        ]
+    };
+    let rows: Vec<_> = r
+        .decode
+        .iter()
+        .map(|d| {
+            let mut row = vec![
+                lbl(&d.label),
+                d.depth.to_string(),
+                d.generated_tokens.to_string(),
+                d.cached_tokens.to_string(),
+                format!("{:.2}", d.ttft_ms),
+                format!(
+                    "{:.2}{pm}{:.2}",
+                    d.decode_tok_s_stats.mean, d.decode_tok_s_stats.stddev
+                ),
+                format!("{:.2}", d.tpot_ms),
+            ];
+            if md {
+                row.push(format!("{:.2} / {:.2}", d.itl_p50_ms, d.itl_p95_ms));
+            } else {
+                row.push(format!("{:.2}", d.itl_p50_ms));
+                row.push(format!("{:.2}", d.itl_p95_ms));
+            }
+            row.push(format!("{:.2}", d.accept_rate));
+            row.push(format!("{:.2}", d.tokens_per_step));
+            row
+        })
+        .collect();
+    render_table(out, hdrs, 1, &rows, style);
+}
 
-    if !r.decode.is_empty() {
-        out.push('\n');
-        let hdrs: &[&str] = if md {
-            &[
-                "Test",
-                "Depth",
-                "Gen",
-                "Cached",
-                "TTFT (ms)",
-                "Decode (tok/s)",
-                "TPOT (ms)",
-                "ITL p50/p95 (ms)",
-                "Spec alpha",
-                "Tok/step",
-            ]
-        } else {
-            &[
-                "DECODE",
-                "DEPTH",
-                "GEN",
-                "CACHE",
-                "TTFT_MS",
-                "TOK/S (MEAN±SD)",
-                "TPOT_MS",
-                "ITL_P50",
-                "ITL_P95",
-                "ALPHA",
-                "T/STP",
-            ]
-        };
-        let rows: Vec<_> = r
-            .decode
-            .iter()
-            .map(|d| {
-                let mut row = vec![
-                    lbl(&d.label),
-                    d.depth.to_string(),
-                    d.generated_tokens.to_string(),
-                    d.cached_tokens.to_string(),
-                    format!("{:.2}", d.ttft_ms),
-                    format!(
-                        "{:.2}{pm}{:.2}",
-                        d.decode_tok_s_stats.mean, d.decode_tok_s_stats.stddev
-                    ),
-                    format!("{:.2}", d.tpot_ms),
-                ];
-                if md {
-                    row.push(format!("{:.2} / {:.2}", d.itl_p50_ms, d.itl_p95_ms));
-                } else {
-                    row.push(format!("{:.2}", d.itl_p50_ms));
-                    row.push(format!("{:.2}", d.itl_p95_ms));
-                }
-                row.push(format!("{:.2}", d.accept_rate));
-                row.push(format!("{:.2}", d.tokens_per_step));
-                row
-            })
-            .collect();
-        render_table(&mut out, hdrs, 1, &rows, style);
-    }
+fn format_bench(r: &BenchReport, style: TableStyle) -> String {
+    let mut out = String::with_capacity(1024);
+    let md = style == TableStyle::Markdown;
+    write_bench_header(&mut out, r, md);
+    write_bench_prefill_table(&mut out, r, style);
+    write_bench_decode_table(&mut out, r, style);
 
     if let Some(ref m) = r.peak_memory {
         let _ = if md {
@@ -245,10 +260,8 @@ pub fn format_bench_markdown(report: &BenchReport) -> String {
     format_bench(report, TableStyle::Markdown)
 }
 
-fn format_bench_serve(r: &BenchServeReport, style: TableStyle) -> String {
-    let mut out = String::with_capacity(1024);
-    let (c, md) = (&r.config, style == TableStyle::Markdown);
-
+fn write_bench_serve_header(out: &mut String, r: &BenchServeReport, md: bool) {
+    let c = &r.config;
     if md {
         let _ = writeln!(
             out,
@@ -281,7 +294,10 @@ fn format_bench_serve(r: &BenchServeReport, style: TableStyle) -> String {
             r.system_output_tok_s, r.system_input_tok_s, r.per_user_decode_tok_s.mean, r.per_user_decode_tok_s.p50, r.request_throughput_req_s,
         );
     }
+}
 
+fn write_bench_serve_latency_table(out: &mut String, r: &BenchServeReport, style: TableStyle) {
+    let md = style == TableStyle::Markdown;
     out.push('\n');
     let mut metrics = vec![
         ("TTFT (ms)", &r.ttft_ms),
@@ -310,8 +326,10 @@ fn format_bench_serve(r: &BenchServeReport, style: TableStyle) -> String {
             ]
         })
         .collect();
-    render_table(&mut out, m_hdrs, 1, &m_rows, style);
+    render_table(out, m_hdrs, 1, &m_rows, style);
+}
 
+fn write_bench_serve_footer(out: &mut String, r: &BenchServeReport, md: bool) {
     if md {
         out.push('\n');
         let (alpha, tps) = r.speculative.as_ref().map_or_else(
@@ -333,7 +351,7 @@ fn format_bench_serve(r: &BenchServeReport, style: TableStyle) -> String {
             },
         );
         render_table(
-            &mut out,
+            out,
             &[
                 "System Output (tok/s)",
                 "System Input (tok/s)",
@@ -377,6 +395,14 @@ fn format_bench_serve(r: &BenchServeReport, style: TableStyle) -> String {
             }
         }
     }
+}
+
+fn format_bench_serve(r: &BenchServeReport, style: TableStyle) -> String {
+    let mut out = String::with_capacity(1024);
+    let md = style == TableStyle::Markdown;
+    write_bench_serve_header(&mut out, r, md);
+    write_bench_serve_latency_table(&mut out, r, style);
+    write_bench_serve_footer(&mut out, r, md);
     out
 }
 
@@ -478,9 +504,8 @@ mod tests {
     };
     use crate::bench::stats::{CacheMode, MetricSummary, PeakMemoryMetrics};
 
-    #[test]
-    fn markdown_and_table_formatters_render_disclosure_ready_output() {
-        let mem = PeakMemoryMetrics {
+    fn sample_peak_memory() -> PeakMemoryMetrics {
+        PeakMemoryMetrics {
             peak_drm_vram_gib: 14.2,
             peak_drm_gtt_gib: 0.15,
             peak_drm_total_gib: 14.35,
@@ -488,8 +513,11 @@ mod tests {
             peak_total_gib: 36.75,
             samples: 12,
             source: "proc_self".into(),
-        };
-        let report = BenchReport {
+        }
+    }
+
+    fn sample_bench_report(mem: PeakMemoryMetrics) -> BenchReport {
+        BenchReport {
             schema_version: BENCH_SCHEMA_VERSION,
             model: "qwen4-35b-a3b".into(),
             load_ms: 1450.2,
@@ -545,26 +573,13 @@ mod tests {
                 tokens_per_step: 3.16,
                 ..DecodeBenchPoint::default()
             }],
-            peak_memory: Some(mem.clone()),
+            peak_memory: Some(mem),
             ..BenchReport::default()
-        };
+        }
+    }
 
-        let md = format_bench_markdown(&report);
-        assert!(md.contains("| Test | Prompt | Cached | Prefill (ms) | Throughput (tok/s) |"));
-        assert!(
-            md.contains("| `pp512` | 512 | 0 |")
-                && md.contains("| `tg128@d4096` | 4096 | 128 | 0 |")
-        );
-        assert!(md.contains("Intel Arc A770") && md.contains("VRAM `14.20 GiB`"));
-        let tbl = format_bench_table(&report);
-        assert!(
-            tbl.contains("PREFILL")
-                && tbl.contains("DECODE")
-                && tbl.contains("tg128@d4096")
-                && tbl.contains("Peak Memory (proc_self)")
-        );
-
-        let serve = BenchServeReport {
+    fn sample_bench_serve_report(mem: PeakMemoryMetrics) -> BenchServeReport {
+        BenchServeReport {
             schema_version: BENCH_SERVE_SCHEMA_VERSION,
             timestamp_utc: "2026-12-05T15:00:00Z".into(),
             xedeek_version: "0.2.0".into(),
@@ -610,7 +625,30 @@ mod tests {
                 ..ServeProvenance::default()
             }),
             errors: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn markdown_and_table_formatters_render_disclosure_ready_output() {
+        let mem = sample_peak_memory();
+        let report = sample_bench_report(mem.clone());
+
+        let md = format_bench_markdown(&report);
+        assert!(md.contains("| Test | Prompt | Cached | Prefill (ms) | Throughput (tok/s) |"));
+        assert!(
+            md.contains("| `pp512` | 512 | 0 |")
+                && md.contains("| `tg128@d4096` | 4096 | 128 | 0 |")
+        );
+        assert!(md.contains("Intel Arc A770") && md.contains("VRAM `14.20 GiB`"));
+        let tbl = format_bench_table(&report);
+        assert!(
+            tbl.contains("PREFILL")
+                && tbl.contains("DECODE")
+                && tbl.contains("tg128@d4096")
+                && tbl.contains("Peak Memory (proc_self)")
+        );
+
+        let serve = sample_bench_serve_report(mem);
         let serve_md = format_bench_serve_markdown(&serve);
         assert!(
             serve_md.contains("### XeDeek Online Serving Benchmark")

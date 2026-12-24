@@ -88,17 +88,11 @@ fn probe_kernel_pack_summary() -> Option<String> {
     }
 }
 
-#[must_use]
-pub fn collect_bench_provenance(
-    model_id: &str,
-    spec: &ModelSpec,
+fn resolve_gpu_provenance(
     xdg: &XdgPaths,
-    max_ctx: usize,
-    cache_mode: CacheMode,
+    host_vram_total_bytes: Option<u64>,
     mock_engine: bool,
-) -> BenchProvenance {
-    let topo = detect_cpu_topology();
-    let host_snap = HostProber::new(TelemetryProbePaths::default()).sample(true);
+) -> (Option<String>, Option<f64>, Option<String>) {
     let cached_profile = HardwareProfileStore::load_or_empty(xdg.hardware_profile_path())
         .ok()
         .and_then(|s| {
@@ -130,8 +124,7 @@ pub fn collect_bench_provenance(
                 .map(|c| c.driver.clone())
                 .filter(|s| !s.is_empty())
         });
-    let mut gpu_vram_total_gib = host_snap
-        .gpu_vram_total_bytes
+    let mut gpu_vram_total_gib = host_vram_total_bytes
         .filter(|&b| b > 0)
         .map(|b| round_metric(b as f64 / GIB_F64, 2))
         .or_else(|| {
@@ -162,6 +155,22 @@ pub fn collect_bench_provenance(
     if mock_engine && gpu_name.is_none() {
         gpu_name = Some("mock-engine".to_owned());
     }
+    (gpu_name, gpu_vram_total_gib, gpu_driver)
+}
+
+#[must_use]
+pub fn collect_bench_provenance(
+    model_id: &str,
+    spec: &ModelSpec,
+    xdg: &XdgPaths,
+    max_ctx: usize,
+    cache_mode: CacheMode,
+    mock_engine: bool,
+) -> BenchProvenance {
+    let topo = detect_cpu_topology();
+    let host_snap = HostProber::new(TelemetryProbePaths::default()).sample(true);
+    let (gpu_name, gpu_vram_total_gib, gpu_driver) =
+        resolve_gpu_provenance(xdg, host_snap.gpu_vram_total_bytes, mock_engine);
 
     let (model_family, model_layers) = inspect_model_path(&spec.model).map_or((None, None), |m| {
         (

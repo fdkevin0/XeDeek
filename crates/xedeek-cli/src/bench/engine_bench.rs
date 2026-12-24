@@ -368,22 +368,18 @@ async fn run_warmup(
     Ok(())
 }
 
-async fn run_bench_inner(
-    engine: Arc<dyn ManagedEngine>,
+async fn run_prefill_sweep(
+    engine: &Arc<dyn ManagedEngine>,
     cfg: &BenchConfig,
-    cpu_threads: u32,
-    mock_engine: bool,
-    memory_monitor: Option<ProcMemoryMonitor>,
-) -> Result<BenchReport> {
-    let reps = cfg.repetitions.max(1);
+    reps: usize,
+    sweep_salt: &mut u64,
+) -> Result<Vec<PrefillBenchPoint>> {
     let inv_reps = 1.0 / (reps as f64);
-    let mut sweep_salt = 1u64;
-
     let mut prefill = Vec::with_capacity(cfg.prefill_lengths.len());
     for &prompt_len in &cfg.prefill_lengths {
-        let point_salt = sweep_salt;
-        sweep_salt += 1;
-        run_warmup(&engine, cfg, prompt_len, point_salt, 1).await?;
+        let point_salt = *sweep_salt;
+        *sweep_salt += 1;
+        run_warmup(engine, cfg, prompt_len, point_salt, 1).await?;
 
         let (mut ms_s, mut tps_s, mut wall_s, mut wfs, mut ptbs) = (
             Vec::with_capacity(reps),
@@ -396,7 +392,7 @@ async fn run_bench_inner(
 
         for rep in 0..reps {
             let ids = salted_prompt_ids(prompt_len, cfg.seed, point_salt, rep, cfg.cache_mode);
-            let run = run_single_generate(Arc::clone(&engine), ids, 1, -1).await?;
+            let run = run_single_generate(Arc::clone(engine), ids, 1, -1).await?;
             let p_ms = if run.metrics.prefill_ms > 0.0 {
                 run.metrics.prefill_ms
             } else {
@@ -432,7 +428,116 @@ async fn run_bench_inner(
             per_token_bytes: PerTokenBytes::mean_of(&ptbs),
         });
     }
+    Ok(prefill)
+}
 
+async fn run_decode_point(
+    engine: &Arc<dyn ManagedEngine>,
+    cfg: &BenchConfig,
+    point_salt: u64,
+    explicit_depth: Option<usize>,
+    prompt_len: usize,
+    steps: usize,
+) -> Result<DecodeBenchPoint> {
+    let reps = cfg.repetitions.max(1);
+    let inv_reps = 1.0 / (reps as f64);
+    run_warmup(engine, cfg, prompt_len, point_salt, steps).await?;
+
+    let (mut ttfts, mut d_ms_s, mut d_tps_s, mut tpots, mut walls, mut itls) = (
+        Vec::with_capacity(reps),
+        Vec::with_capacity(reps),
+        Vec::with_capacity(reps),
+        Vec::with_capacity(reps),
+        Vec::with_capacity(reps),
+        Vec::new(),
+    );
+    let (mut wfs, mut ptbs) = (Vec::with_capacity(reps), Vec::with_capacity(reps));
+    let (mut gen_sum, mut cached_sum, mut prop_tot, mut acc_tot, mut rounds_tot) =
+        (0usize, 0u64, 0u64, 0u64, 0usize);
+    let (mut ar_sum, mut k_sum, mut tps_sum, mut last_hw) =
+        (0.0, 0.0, 0.0, HardwareCostMetrics::default());
+
+    for rep in 0..reps {
+        let ids = salted_prompt_ids(prompt_len, cfg.seed, point_salt, rep, cfg.cache_mode);
+        let run = run_single_generate(Arc::clone(engine), ids, steps, -1).await?;
+        let gen = run.metrics.generated.len();
+        let d_ms = if run.metrics.decode_ms > 0.0 {
+            run.metrics.decode_ms
+        } else if run.metrics.prefill_ms > 0.0 {
+            (run.wall_ms - run.metrics.prefill_ms).max(0.0)
+        } else {
+            (run.wall_ms - run.ttft_ms).max(0.0)
+        };
+        let (d_tps, tpot) = compute_decode_rate_and_tpot(gen, d_ms, run.metrics.tok_s);
+        ttfts.push(run.ttft_ms);
+        d_ms_s.push(d_ms);
+        d_tps_s.push(d_tps);
+        tpots.push(tpot);
+        walls.push(run.wall_ms);
+        itls.extend_from_slice(&run.itl_ms);
+        gen_sum += gen;
+        cached_sum += run.metrics.cached_tokens.max(0) as u64;
+        ar_sum += run.metrics.accept_rate;
+        k_sum += run.metrics.avg_k;
+        tps_sum += run.metrics.tokens_per_step;
+        prop_tot += run.metrics.spec_proposed_tokens;
+        acc_tot += run.metrics.spec_accepted_tokens;
+        rounds_tot += run.metrics.verify_rounds;
+        wfs.push(WaterfallMs::from_metrics(&run.metrics));
+        ptbs.push(PerTokenBytes::from_hw(&run.metrics.hw, gen));
+        last_hw = run.metrics.hw;
+    }
+
+    let ttft_ms_stats = MetricSummary::from_samples(&ttfts);
+    let decode_ms_stats = MetricSummary::from_samples(&d_ms_s);
+    let decode_tok_s_stats = MetricSummary::from_samples(&d_tps_s);
+    let tpot_ms_stats = MetricSummary::from_samples(&tpots);
+    let itl_ms_stats = MetricSummary::from_samples(&itls);
+    let wall_stats = MetricSummary::from_samples(&walls);
+    let accept_rate = if prop_tot > 0 {
+        round_metric(acc_tot as f64 / prop_tot as f64, 4)
+    } else {
+        round_metric(ar_sum * inv_reps, 4)
+    };
+    Ok(DecodeBenchPoint {
+        label: match explicit_depth {
+            Some(d) => format!("tg{steps}@d{d}"),
+            None => format!("tg{steps}"),
+        },
+        depth: explicit_depth.unwrap_or(prompt_len),
+        prompt_tokens: prompt_len,
+        cached_tokens: (cached_sum as f64 * inv_reps).round() as u64,
+        requested_tokens: steps,
+        generated_tokens: (gen_sum as f64 * inv_reps).round() as usize,
+        repetitions: reps,
+        ttft_ms: ttft_ms_stats.mean,
+        ttft_ms_stats,
+        decode_ms: decode_ms_stats.mean,
+        decode_tok_s: decode_tok_s_stats.mean,
+        decode_tok_s_stats,
+        tpot_ms: tpot_ms_stats.mean,
+        tpot_ms_stats,
+        itl_p50_ms: itl_ms_stats.p50,
+        itl_p95_ms: itl_ms_stats.p95,
+        itl_ms_stats,
+        accept_rate,
+        avg_k: round_metric(k_sum * inv_reps, 3),
+        tokens_per_step: round_metric(tps_sum * inv_reps, 3),
+        spec_proposed_tokens: prop_tot,
+        spec_accepted_tokens: acc_tot,
+        verify_rounds: rounds_tot,
+        wall_ms: wall_stats.mean,
+        waterfall_ms: WaterfallMs::mean_of(&wfs),
+        hw: last_hw,
+        per_token_bytes: PerTokenBytes::mean_of(&ptbs),
+    })
+}
+
+async fn run_decode_sweep(
+    engine: &Arc<dyn ManagedEngine>,
+    cfg: &BenchConfig,
+    sweep_salt: &mut u64,
+) -> Result<Vec<DecodeBenchPoint>> {
     let depth_schedule: Vec<(Option<usize>, usize)> = if cfg.depth_lengths.is_empty() {
         vec![(None, cfg.decode_prompt_len.max(1))]
     } else {
@@ -445,100 +550,28 @@ async fn run_bench_inner(
     let mut decode = Vec::with_capacity(depth_schedule.len() * cfg.decode_steps.len());
     for &(explicit_depth, prompt_len) in &depth_schedule {
         for &steps in &cfg.decode_steps {
-            let point_salt = sweep_salt;
-            sweep_salt += 1;
-            run_warmup(&engine, cfg, prompt_len, point_salt, steps).await?;
-
-            let (mut ttfts, mut d_ms_s, mut d_tps_s, mut tpots, mut walls, mut itls) = (
-                Vec::with_capacity(reps),
-                Vec::with_capacity(reps),
-                Vec::with_capacity(reps),
-                Vec::with_capacity(reps),
-                Vec::with_capacity(reps),
-                Vec::new(),
+            let point_salt = *sweep_salt;
+            *sweep_salt += 1;
+            decode.push(
+                run_decode_point(engine, cfg, point_salt, explicit_depth, prompt_len, steps)
+                    .await?,
             );
-            let (mut wfs, mut ptbs) = (Vec::with_capacity(reps), Vec::with_capacity(reps));
-            let (mut gen_sum, mut cached_sum, mut prop_tot, mut acc_tot, mut rounds_tot) =
-                (0usize, 0u64, 0u64, 0u64, 0usize);
-            let (mut ar_sum, mut k_sum, mut tps_sum, mut last_hw) =
-                (0.0, 0.0, 0.0, HardwareCostMetrics::default());
-
-            for rep in 0..reps {
-                let ids = salted_prompt_ids(prompt_len, cfg.seed, point_salt, rep, cfg.cache_mode);
-                let run = run_single_generate(Arc::clone(&engine), ids, steps, -1).await?;
-                let gen = run.metrics.generated.len();
-                let d_ms = if run.metrics.decode_ms > 0.0 {
-                    run.metrics.decode_ms
-                } else if run.metrics.prefill_ms > 0.0 {
-                    (run.wall_ms - run.metrics.prefill_ms).max(0.0)
-                } else {
-                    (run.wall_ms - run.ttft_ms).max(0.0)
-                };
-                let (d_tps, tpot) = compute_decode_rate_and_tpot(gen, d_ms, run.metrics.tok_s);
-                ttfts.push(run.ttft_ms);
-                d_ms_s.push(d_ms);
-                d_tps_s.push(d_tps);
-                tpots.push(tpot);
-                walls.push(run.wall_ms);
-                itls.extend_from_slice(&run.itl_ms);
-                gen_sum += gen;
-                cached_sum += run.metrics.cached_tokens.max(0) as u64;
-                ar_sum += run.metrics.accept_rate;
-                k_sum += run.metrics.avg_k;
-                tps_sum += run.metrics.tokens_per_step;
-                prop_tot += run.metrics.spec_proposed_tokens;
-                acc_tot += run.metrics.spec_accepted_tokens;
-                rounds_tot += run.metrics.verify_rounds;
-                wfs.push(WaterfallMs::from_metrics(&run.metrics));
-                ptbs.push(PerTokenBytes::from_hw(&run.metrics.hw, gen));
-                last_hw = run.metrics.hw;
-            }
-
-            let ttft_ms_stats = MetricSummary::from_samples(&ttfts);
-            let decode_ms_stats = MetricSummary::from_samples(&d_ms_s);
-            let decode_tok_s_stats = MetricSummary::from_samples(&d_tps_s);
-            let tpot_ms_stats = MetricSummary::from_samples(&tpots);
-            let itl_ms_stats = MetricSummary::from_samples(&itls);
-            let wall_stats = MetricSummary::from_samples(&walls);
-            let accept_rate = if prop_tot > 0 {
-                round_metric(acc_tot as f64 / prop_tot as f64, 4)
-            } else {
-                round_metric(ar_sum * inv_reps, 4)
-            };
-            decode.push(DecodeBenchPoint {
-                label: match explicit_depth {
-                    Some(d) => format!("tg{steps}@d{d}"),
-                    None => format!("tg{steps}"),
-                },
-                depth: explicit_depth.unwrap_or(prompt_len),
-                prompt_tokens: prompt_len,
-                cached_tokens: (cached_sum as f64 * inv_reps).round() as u64,
-                requested_tokens: steps,
-                generated_tokens: (gen_sum as f64 * inv_reps).round() as usize,
-                repetitions: reps,
-                ttft_ms: ttft_ms_stats.mean,
-                ttft_ms_stats,
-                decode_ms: decode_ms_stats.mean,
-                decode_tok_s: decode_tok_s_stats.mean,
-                decode_tok_s_stats,
-                tpot_ms: tpot_ms_stats.mean,
-                tpot_ms_stats,
-                itl_p50_ms: itl_ms_stats.p50,
-                itl_p95_ms: itl_ms_stats.p95,
-                itl_ms_stats,
-                accept_rate,
-                avg_k: round_metric(k_sum * inv_reps, 3),
-                tokens_per_step: round_metric(tps_sum * inv_reps, 3),
-                spec_proposed_tokens: prop_tot,
-                spec_accepted_tokens: acc_tot,
-                verify_rounds: rounds_tot,
-                wall_ms: wall_stats.mean,
-                waterfall_ms: WaterfallMs::mean_of(&wfs),
-                hw: last_hw,
-                per_token_bytes: PerTokenBytes::mean_of(&ptbs),
-            });
         }
     }
+    Ok(decode)
+}
+
+async fn run_bench_inner(
+    engine: Arc<dyn ManagedEngine>,
+    cfg: &BenchConfig,
+    cpu_threads: u32,
+    mock_engine: bool,
+    memory_monitor: Option<ProcMemoryMonitor>,
+) -> Result<BenchReport> {
+    let reps = cfg.repetitions.max(1);
+    let mut sweep_salt = 1u64;
+    let prefill = run_prefill_sweep(&engine, cfg, reps, &mut sweep_salt).await?;
+    let decode = run_decode_sweep(&engine, cfg, &mut sweep_salt).await?;
 
     let golden_tokens = if cfg.verify_golden {
         let ids = salted_prompt_ids(8, cfg.seed, 0, 0, CacheMode::Warm);
@@ -700,18 +733,8 @@ mod tests {
         assert!((tok_s - 100.0).abs() < 1e-9 && (tpot_ms - 10.0).abs() < 1e-9);
     }
 
-    #[tokio::test]
-    async fn run_bench_cold_vs_warm_depth_sweep_and_schema_v2() {
-        let gib = 1024 * 1024 * 1024u64;
-        let probe: MemoryProbeFn = Arc::new(move || ProcMemorySample {
-            drm_resident_bytes: 12 * gib,
-            drm_vram_resident_bytes: 11 * gib,
-            drm_gtt_resident_bytes: gib,
-            drm_system_resident_bytes: 0,
-            rss_bytes: 3 * gib,
-            total_bytes: 15 * gib,
-        });
-        let cfg = BenchConfig {
+    fn sample_cold_bench_config() -> BenchConfig {
+        BenchConfig {
             prefill_lengths: vec![32, 64],
             decode_steps: vec![9],
             depth_lengths: vec![0, 64],
@@ -730,11 +753,27 @@ mod tests {
                 ..BenchProvenance::default()
             },
             ..BenchConfig::default()
-        };
+        }
+    }
 
+    fn sample_memory_probe() -> MemoryProbeFn {
+        let gib = 1024 * 1024 * 1024u64;
+        Arc::new(move || ProcMemorySample {
+            drm_resident_bytes: 12 * gib,
+            drm_vram_resident_bytes: 11 * gib,
+            drm_gtt_resident_bytes: gib,
+            drm_system_resident_bytes: 0,
+            rss_bytes: 3 * gib,
+            total_bytes: 15 * gib,
+        })
+    }
+
+    #[tokio::test]
+    async fn run_bench_cold_vs_warm_depth_sweep_and_schema_v2() {
+        let cfg = sample_cold_bench_config();
         let cold_eng: Arc<dyn ManagedEngine> =
             Arc::new(RecordingPromptEngine(Mutex::new(Vec::new())));
-        let r = run_bench_with_memory_probe(cold_eng, &cfg, 8, true, probe)
+        let r = run_bench_with_memory_probe(cold_eng, &cfg, 8, true, sample_memory_probe())
             .await
             .expect("cold bench");
         assert_eq!(

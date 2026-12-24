@@ -396,11 +396,7 @@ pub async fn run_bench_serve_with_memory_probe(
     run_bench_serve_inner(client, config, monitor).await
 }
 
-async fn run_bench_serve_inner(
-    client: &HttpDaemonClient,
-    config: &BenchServeConfig,
-    memory_monitor: Option<ProcMemoryMonitor>,
-) -> Result<BenchServeReport> {
+fn validate_bench_serve_config(config: &BenchServeConfig) -> Result<()> {
     if config.concurrency == 0 || config.concurrency > 16 {
         bail!("--concurrency must be in 1..=16");
     }
@@ -414,7 +410,13 @@ async fn run_bench_serve_inner(
             bail!("{flag} must be >= 1");
         }
     }
+    Ok(())
+}
 
+async fn run_serve_workers(
+    client: &HttpDaemonClient,
+    config: &BenchServeConfig,
+) -> Result<(Vec<TurnSample>, Vec<String>, f64)> {
     let shared_system = (config.multi_turn > 1).then(|| {
         Arc::new(build_shared_system_prompt(
             config.seed,
@@ -469,7 +471,39 @@ async fn run_bench_serve_inner(
         all_samples.extend(s);
         all_errors.extend(e);
     }
-    let total_wall_s = bench_start.elapsed().as_secs_f64();
+    Ok((all_samples, all_errors, bench_start.elapsed().as_secs_f64()))
+}
+
+fn summarize_speculative(samples: &[TurnSample]) -> Option<SpecSummary> {
+    let spec_ars: Vec<f64> = samples.iter().filter_map(|s| s.spec_accept_rate).collect();
+    let spec_aks: Vec<f64> = samples.iter().filter_map(|s| s.spec_avg_k).collect();
+    let spec_tps: Vec<f64> = samples
+        .iter()
+        .filter_map(|s| s.spec_tokens_per_step)
+        .collect();
+    let spec_n = spec_ars.len().max(spec_aks.len()).max(spec_tps.len());
+    let mean = |v: &[f64]| {
+        if v.is_empty() {
+            0.0
+        } else {
+            v.iter().sum::<f64>() / v.len() as f64
+        }
+    };
+    (spec_n > 0).then(|| SpecSummary {
+        accept_rate_mean: round_metric(mean(&spec_ars), 4),
+        avg_k_mean: round_metric(mean(&spec_aks), 2),
+        tokens_per_step_mean: round_metric(mean(&spec_tps), 2),
+        samples: spec_n,
+    })
+}
+
+async fn run_bench_serve_inner(
+    client: &HttpDaemonClient,
+    config: &BenchServeConfig,
+    memory_monitor: Option<ProcMemoryMonitor>,
+) -> Result<BenchServeReport> {
+    validate_bench_serve_config(config)?;
+    let (all_samples, all_errors, total_wall_s) = run_serve_workers(client, config).await?;
 
     let proc_memory = match memory_monitor {
         Some(m) => Some(m.stop().await.bench_metrics("proc_pid")),
@@ -522,30 +556,6 @@ async fn run_bench_serve_inner(
         0.0
     };
 
-    let spec_ars: Vec<f64> = all_samples
-        .iter()
-        .filter_map(|s| s.spec_accept_rate)
-        .collect();
-    let spec_aks: Vec<f64> = all_samples.iter().filter_map(|s| s.spec_avg_k).collect();
-    let spec_tps: Vec<f64> = all_samples
-        .iter()
-        .filter_map(|s| s.spec_tokens_per_step)
-        .collect();
-    let spec_n = spec_ars.len().max(spec_aks.len()).max(spec_tps.len());
-    let mean = |v: &[f64]| {
-        if v.is_empty() {
-            0.0
-        } else {
-            v.iter().sum::<f64>() / v.len() as f64
-        }
-    };
-    let speculative = (spec_n > 0).then(|| SpecSummary {
-        accept_rate_mean: round_metric(mean(&spec_ars), 4),
-        avg_k_mean: round_metric(mean(&spec_aks), 2),
-        tokens_per_step_mean: round_metric(mean(&spec_tps), 2),
-        samples: spec_n,
-    });
-
     Ok(BenchServeReport {
         schema_version: BENCH_SERVE_SCHEMA_VERSION,
         timestamp_utc: timestamp_iso8601_utc(),
@@ -577,7 +587,7 @@ async fn run_bench_serve_inner(
         system_input_tok_s: round_metric(total_input_tokens as f64 * inv_wall, 2),
         request_throughput_req_s: round_metric(completed_requests as f64 * inv_wall, 3),
         prompt_cache_hit_pct,
-        speculative,
+        speculative: summarize_speculative(&all_samples),
         peak_memory: proc_memory.or(api_memory),
         server_provenance,
         errors: all_errors,
