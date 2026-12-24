@@ -78,6 +78,27 @@ pub(crate) struct MlaMlpWeights {
     pub(crate) down: LinearWeight,
 }
 
+/// Device-resident routed + optional shared MoE FFN weights for an MLA MoE layer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MlaMoeFfnWeights {
+    pub(crate) moe_layer_idx: usize,
+    pub(crate) router_w: DevSlice,
+    pub(crate) router_e_bias: DevSlice,
+    pub(crate) hot: HotExpertSlices,
+    pub(crate) shared_mlp: Option<MlaMlpWeights>,
+}
+
+/// Orthogonal per-layer channel mixer for MLA models (`Dense` leading layers vs `Moe` layers).
+#[derive(Debug, Clone, Copy)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Copy layer descriptor stored once per layer in Vec<MlaLayerWeights>; nearly all layers are Moe"
+)]
+pub(crate) enum MlaChannelMixer {
+    Dense(MlaMlpWeights),
+    Moe(MlaMoeFfnWeights),
+}
+
 /// Device-resident weights and compressed KV slices for one MLA transformer layer.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MlaLayerWeights {
@@ -98,11 +119,7 @@ pub(crate) struct MlaLayerWeights {
     pub(crate) kv_c_i8: DevSlice,
     pub(crate) kv_c_sc: DevSlice,
     pub(crate) kv_k_pe: DevSlice,
-    pub(crate) dense_mlp: Option<MlaMlpWeights>,
-    pub(crate) shared_mlp: Option<MlaMlpWeights>,
-    pub(crate) router_w: DevSlice,
-    pub(crate) router_e_bias: DevSlice,
-    pub(crate) hot: HotExpertSlices,
+    pub(crate) ffn: MlaChannelMixer,
 }
 
 /// Reusable GPU scratch + host embed/L2 staging buffers for [`super::MlaMoeTarget`].

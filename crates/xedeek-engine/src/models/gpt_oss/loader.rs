@@ -21,8 +21,8 @@ use crate::workspace_layout::{define_arena_workspace, ArenaLayout, ArenaPlanner}
 use crate::EngineError;
 
 use super::state::{
-    GptOssLayer, GptOssLoadOptions, GptOssTarget, GptOssWorkspace, GPT_OSS_HEAD_DIM,
-    GPT_OSS_KV_PAGE_TOKENS, GPT_OSS_PREFILL_CHUNK_M,
+    GptOssAttnWindow, GptOssLayer, GptOssLoadOptions, GptOssTarget, GptOssWorkspace,
+    GPT_OSS_HEAD_DIM, GPT_OSS_KV_PAGE_TOKENS, GPT_OSS_PREFILL_CHUNK_M,
 };
 
 define_arena_workspace! {
@@ -315,8 +315,14 @@ impl GptOssTarget {
                         experts_dn_qw,
                         experts_dn_sc,
                         experts_dn_bias,
-                        swa_window: if is_swa { swa_window as i32 } else { 0 },
-                        swa_ring_cap: if is_swa { swa_ring_cap } else { 0 },
+                        window: if is_swa {
+                            GptOssAttnWindow::Sliding {
+                                window: swa_window as i32,
+                                ring_cap: swa_ring_cap,
+                            }
+                        } else {
+                            GptOssAttnWindow::Full
+                        },
                         k_pages: kv.k_pages,
                         k_scales: kv.k_scales,
                         v_pages: kv.v_pages,

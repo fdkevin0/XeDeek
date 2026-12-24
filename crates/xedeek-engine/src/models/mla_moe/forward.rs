@@ -13,7 +13,9 @@ use crate::models::hybrid_moe_exec::MoePass;
 use crate::models::loader::stage_embed_to_dev;
 use crate::EngineError;
 
-use super::state::{MlaMlpWeights, MlaMoeState, MLA_KV_LORA_RANK, MLA_MAX_SPLITS, MLA_ROPE_DIM};
+use super::state::{
+    MlaChannelMixer, MlaMlpWeights, MlaMoeState, MLA_KV_LORA_RANK, MLA_MAX_SPLITS, MLA_ROPE_DIM,
+};
 
 /// Runs chunked prefill across `tokens` starting at `pos_start`.
 pub(crate) fn prefill_tokens(
@@ -105,7 +107,6 @@ pub(crate) fn forward_chunk(
     let eps = st.cfg.rms_norm_eps;
     let rope_interleave = st.cfg.rope_interleave;
     let softmax_scale = st.cfg.mla_softmax_scale();
-    let first_dense = st.cfg.first_k_dense_replace as usize;
     let m_i32 = m as i32;
 
     {
@@ -381,71 +382,79 @@ pub(crate) fn forward_chunk(
             )?;
         }
 
-        if let Some(ref dense) = lw.dense_mlp {
-            let list = st.runtime.compute()?;
-            run_mla_mlp_accum(
-                &st.catalog,
-                list,
-                dense,
-                st.ws.d_norm.addr,
-                st.ws.d_mlp_gate.addr,
-                st.ws.d_mlp_up.addr,
-                st.ws.d_residual.addr,
-                m_i32,
-            )?;
-        } else {
-            let moe_idx = l - first_dense;
-            let sc = st.ws.moe;
-            let router_args = MlaRouterArgs {
-                x: st.ws.d_norm.addr,
-                gate_w: lw.router_w.addr,
-                e_bias: lw.router_e_bias.opt_addr(),
-                out_ids: sc.d_router_ids.addr,
-                out_wts: sc.d_router_wts.addr,
-                out_keff: Some(sc.d_router_keff.addr),
-                m: m_i32,
-                hidden: hidden as i32,
-                num_experts: st.cfg.num_experts as i32,
-                top_k: st.cfg.num_experts_per_tok as i32,
-                n_group: st.cfg.n_group as i32,
-                topk_group: st.cfg.topk_group as i32,
-                norm_topk_prob: st.cfg.norm_topk_prob,
-                routed_scaling_factor: st.cfg.routed_scaling_factor,
-            };
-            {
-                let list = st.runtime.compute()?;
-                let mla = MlaKernels::new(&st.catalog);
-                if m == 1 {
-                    mla.router_noaux_tc_m1(list, &router_args, st.ws.d_proj_tmp.addr, None, &[])?;
-                } else {
-                    mla.router_noaux_tc(list, &router_args, None, &[])?;
-                }
-            }
-            st.moe_exec.exec_routed(
-                moe_idx,
-                m,
-                lw.hot,
-                &sc,
-                &mut st.weight_arena,
-                &mut st.ws_arena,
-                &mut st.runtime,
-                &st.catalog,
-                st.ws.d_norm,
-                st.ws.d_residual.addr,
-                pass,
-            )?;
-            if let Some(ref sh) = lw.shared_mlp {
+        match &lw.ffn {
+            MlaChannelMixer::Dense(dense) => {
                 let list = st.runtime.compute()?;
                 run_mla_mlp_accum(
                     &st.catalog,
                     list,
-                    sh,
+                    dense,
                     st.ws.d_norm.addr,
                     st.ws.d_mlp_gate.addr,
                     st.ws.d_mlp_up.addr,
                     st.ws.d_residual.addr,
                     m_i32,
                 )?;
+            }
+            MlaChannelMixer::Moe(moe) => {
+                let sc = st.ws.moe;
+                let router_args = MlaRouterArgs {
+                    x: st.ws.d_norm.addr,
+                    gate_w: moe.router_w.addr,
+                    e_bias: moe.router_e_bias.opt_addr(),
+                    out_ids: sc.d_router_ids.addr,
+                    out_wts: sc.d_router_wts.addr,
+                    out_keff: Some(sc.d_router_keff.addr),
+                    m: m_i32,
+                    hidden: hidden as i32,
+                    num_experts: st.cfg.num_experts as i32,
+                    top_k: st.cfg.num_experts_per_tok as i32,
+                    n_group: st.cfg.n_group as i32,
+                    topk_group: st.cfg.topk_group as i32,
+                    norm_topk_prob: st.cfg.norm_topk_prob,
+                    routed_scaling_factor: st.cfg.routed_scaling_factor,
+                };
+                {
+                    let list = st.runtime.compute()?;
+                    let mla = MlaKernels::new(&st.catalog);
+                    if m == 1 {
+                        mla.router_noaux_tc_m1(
+                            list,
+                            &router_args,
+                            st.ws.d_proj_tmp.addr,
+                            None,
+                            &[],
+                        )?;
+                    } else {
+                        mla.router_noaux_tc(list, &router_args, None, &[])?;
+                    }
+                }
+                st.moe_exec.exec_routed(
+                    moe.moe_layer_idx,
+                    m,
+                    moe.hot,
+                    &sc,
+                    &mut st.weight_arena,
+                    &mut st.ws_arena,
+                    &mut st.runtime,
+                    &st.catalog,
+                    st.ws.d_norm,
+                    st.ws.d_residual.addr,
+                    pass,
+                )?;
+                if let Some(ref sh) = moe.shared_mlp {
+                    let list = st.runtime.compute()?;
+                    run_mla_mlp_accum(
+                        &st.catalog,
+                        list,
+                        sh,
+                        st.ws.d_norm.addr,
+                        st.ws.d_mlp_gate.addr,
+                        st.ws.d_mlp_up.addr,
+                        st.ws.d_residual.addr,
+                        m_i32,
+                    )?;
+                }
             }
         }
     }

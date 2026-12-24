@@ -30,8 +30,9 @@ use crate::workspace_layout::{define_arena_workspace, ArenaLayout, ArenaPlanner}
 use crate::EngineError;
 
 use super::state::{
-    MlaLayerWeights, MlaLoadOptions, MlaMlpWeights, MlaMoeState, MlaWorkspace,
-    MLA_KV_BYTES_PER_TOK_LAYER, MLA_KV_GROUPS, MLA_KV_LORA_RANK, MLA_MAX_SPLITS, MLA_ROPE_DIM,
+    MlaChannelMixer, MlaLayerWeights, MlaLoadOptions, MlaMlpWeights, MlaMoeFfnWeights, MlaMoeState,
+    MlaWorkspace, MLA_KV_BYTES_PER_TOK_LAYER, MLA_KV_GROUPS, MLA_KV_LORA_RANK, MLA_MAX_SPLITS,
+    MLA_ROPE_DIM,
 };
 
 define_arena_workspace! {
@@ -594,71 +595,80 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
                         false,
                         hidden,
                     )?;
-                    let dense_mlp = dt
-                        .dense
-                        .map(|mdt| load_mlp_pass(p, &format!("{lp}.mlp"), mdt, dense_inter, hidden))
-                        .transpose()?;
-                    let shared_mlp = dt
-                        .shared
-                        .map(|mdt| {
-                            load_mlp_pass(
-                                p,
-                                &format!("{lp}.mlp.shared_experts"),
-                                mdt,
-                                shared_inter,
-                                hidden,
-                            )
-                        })
-                        .transpose()?;
-                    let is_moe = l >= first_dense;
-                    let has_hot = is_moe && hot_cap > 0;
-                    let router_w = p.f16_if(
-                        is_moe,
-                        &format!("{lp}.mlp.gate.weight"),
-                        num_experts * hidden,
-                    )?;
-                    let router_e_bias = p.norm_if(
-                        is_moe && dt.has_ebias,
-                        &format!("{lp}.mlp.gate.e_score_correction_bias"),
-                        false,
-                        num_experts,
-                    )?;
-                    let hot = HotExpertSlices {
-                        gu_qw: p.alloc_slice(if has_hot { hot_cap * lens.gu_qw } else { 0 })?,
-                        gu_sc: p.alloc_slice(if has_hot { hot_cap * lens.gu_sc } else { 0 })?,
-                        dn_qw: p.alloc_slice(if has_hot { hot_cap * lens.dn_qw } else { 0 })?,
-                        dn_sc: p.alloc_slice(if has_hot { hot_cap * lens.dn_sc } else { 0 })?,
-                        ..Default::default()
-                    };
-                    if p.is_upload() && dense_mlp.is_none() {
-                        let (gu_bank, dn_bank) = load_moe_experts_layer(
-                            loader,
-                            layer_prefix,
-                            l,
-                            num_experts,
-                            moe_inter,
+                    let ffn = if let Some(mdt) = dt.dense {
+                        MlaChannelMixer::Dense(load_mlp_pass(
+                            p,
+                            &format!("{lp}.mlp"),
+                            mdt,
+                            dense_inter,
                             hidden,
-                            manifest.moe_quant,
-                            fp8_block,
-                        )?;
-                        if hot_cap > 0 {
-                            p.upload_with(|arena, list, ring| {
-                                upload_initial_hot_experts(
-                                    arena,
-                                    list,
-                                    ring,
-                                    hot,
-                                    &init_order[..hot_cap],
-                                    &gu_bank,
-                                    &dn_bank,
-                                    lens,
+                        )?)
+                    } else {
+                        let shared_mlp = dt
+                            .shared
+                            .map(|mdt| {
+                                load_mlp_pass(
+                                    p,
+                                    &format!("{lp}.mlp.shared_experts"),
+                                    mdt,
+                                    shared_inter,
+                                    hidden,
                                 )
-                            })?;
+                            })
+                            .transpose()?;
+                        let has_hot = hot_cap > 0;
+                        let router_w =
+                            p.f16(&format!("{lp}.mlp.gate.weight"), num_experts * hidden)?;
+                        let router_e_bias = p.norm_if(
+                            dt.has_ebias,
+                            &format!("{lp}.mlp.gate.e_score_correction_bias"),
+                            false,
+                            num_experts,
+                        )?;
+                        let hot = HotExpertSlices {
+                            gu_qw: p.alloc_slice(if has_hot { hot_cap * lens.gu_qw } else { 0 })?,
+                            gu_sc: p.alloc_slice(if has_hot { hot_cap * lens.gu_sc } else { 0 })?,
+                            dn_qw: p.alloc_slice(if has_hot { hot_cap * lens.dn_qw } else { 0 })?,
+                            dn_sc: p.alloc_slice(if has_hot { hot_cap * lens.dn_sc } else { 0 })?,
+                            ..Default::default()
+                        };
+                        if p.is_upload() {
+                            let (gu_bank, dn_bank) = load_moe_experts_layer(
+                                loader,
+                                layer_prefix,
+                                l,
+                                num_experts,
+                                moe_inter,
+                                hidden,
+                                manifest.moe_quant,
+                                fp8_block,
+                            )?;
+                            if hot_cap > 0 {
+                                p.upload_with(|arena, list, ring| {
+                                    upload_initial_hot_experts(
+                                        arena,
+                                        list,
+                                        ring,
+                                        hot,
+                                        &init_order[..hot_cap],
+                                        &gu_bank,
+                                        &dn_bank,
+                                        lens,
+                                    )
+                                })?;
+                            }
+                            if keep_cold_on_host {
+                                host_layers.push(OwnedLayerExperts::from_banks(gu_bank, dn_bank));
+                            }
                         }
-                        if keep_cold_on_host {
-                            host_layers.push(OwnedLayerExperts::from_banks(gu_bank, dn_bank));
-                        }
-                    }
+                        MlaChannelMixer::Moe(MlaMoeFfnWeights {
+                            moe_layer_idx: l - first_dense,
+                            router_w,
+                            router_e_bias,
+                            hot,
+                            shared_mlp,
+                        })
+                    };
                     let qkv_a_fused = q_a_proj.quant == WeightQuant::W4A16G128
                         && kv_a_proj.quant == WeightQuant::W4A16G128
                         && q_a_proj.w.addr + (qa_wb as u64) == kv_a_proj.w.addr
@@ -680,11 +690,7 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
                         kv_c_i8: kv.kv_c_i8,
                         kv_c_sc: kv.kv_c_sc,
                         kv_k_pe: kv.kv_k_pe,
-                        dense_mlp,
-                        shared_mlp,
-                        router_w,
-                        router_e_bias,
-                        hot,
+                        ffn,
                     });
                 }
                 let final_norm = p.norm(&format!("{model_prefix}norm.weight"), false, hidden)?;

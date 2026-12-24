@@ -135,6 +135,7 @@ impl GptOssTarget {
                     v_scales: lw.v_scales.addr,
                     page_table: page_table_addr,
                 };
+                let (swa_window, swa_ring_cap) = lw.window.kernel_args();
                 gqa.qkv_bias_rope_kvwrite_64(
                     list,
                     &xedeek_l0::QkvBiasRopeKvwrite64Args {
@@ -148,7 +149,7 @@ impl GptOssTarget {
                         pos_start: pos_start as i32,
                         n_heads,
                         n_kv,
-                        swa_ring_cap: lw.swa_ring_cap,
+                        swa_ring_cap,
                     },
                     None,
                     &[],
@@ -164,8 +165,8 @@ impl GptOssTarget {
                     pos: pos_start as i32,
                     n_heads,
                     n_kv,
-                    swa_window: lw.swa_window,
-                    swa_ring_cap: lw.swa_ring_cap,
+                    swa_window,
+                    swa_ring_cap,
                 };
                 if m == 1 {
                     gqa.gqa64_sink_decode(list, &gqa_args, None, &[])?;

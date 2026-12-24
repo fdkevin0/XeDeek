@@ -39,6 +39,25 @@ impl Default for GptOssLoadOptions {
     }
 }
 
+/// Orthogonal attention span for a `GptOssMoe` layer (`Full` causal vs `Sliding` ring window).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GptOssAttnWindow {
+    Full,
+    Sliding { window: i32, ring_cap: i32 },
+}
+
+impl GptOssAttnWindow {
+    /// Returns `(swa_window, swa_ring_cap)` in the ESIMD kernel ABI (`(0, 0)` for full attention).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn kernel_args(self) -> (i32, i32) {
+        match self {
+            Self::Full => (0, 0),
+            Self::Sliding { window, ring_cap } => (window, ring_cap),
+        }
+    }
+}
+
 /// Device-resident weights and KV cache slices for one `GptOssMoe` transformer layer.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GptOssLayer {
@@ -57,8 +76,7 @@ pub(crate) struct GptOssLayer {
     pub(crate) experts_dn_qw: DevSlice,
     pub(crate) experts_dn_sc: DevSlice,
     pub(crate) experts_dn_bias: DevSlice,
-    pub(crate) swa_window: i32,
-    pub(crate) swa_ring_cap: i32,
+    pub(crate) window: GptOssAttnWindow,
     pub(crate) k_pages: DevSlice,
     pub(crate) k_scales: DevSlice,
     pub(crate) v_pages: DevSlice,
