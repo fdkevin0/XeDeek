@@ -1,12 +1,11 @@
 //! Shared [`CheckpointSource`] (HuggingFace Safetensors & GGUF) -> Level Zero arena loading,
 //! RoPE table synthesis, embedding staging, and QKV/MLP projection dispatch helpers across runners.
 
+use xedeek_core::arch::TensorNamingSpec;
 use xedeek_core::{
     build_rope_cos_sin_f32_with_freqs, ModelConfig, RopeLlama3Params, RopeYarnParams, TensorDType,
 };
-use xedeek_hf::{
-    loader_has_nvfp4, loader_has_prequant, CheckpointSource, HfDirManifest, SafetensorsLoader,
-};
+use xedeek_hf::{loader_has_nvfp4, loader_has_prequant, CheckpointSource, SafetensorsLoader};
 use xedeek_l0::{
     DeviceArena, DeviceBuffer, ImmediateList, KernelCatalog, L0Context, MiscKernels, MlaKernels,
     PinnedHostBuffer, W4a16Kernels,
@@ -141,23 +140,61 @@ pub(crate) fn embed_and_lm_keys(
     ))
 }
 
-/// Loads FP16 host embeddings (`0 B` VRAM) and GPU `LmHeadDevice` (resolving tied vs untied
-/// `lm_head` across Safetensors and GGUF checkpoints while locking `active_vocab` to `real_vocab`).
+/// Loads FP16 host embeddings (`0 B` VRAM) and GPU `LmHeadDevice` honoring optional custom
+/// [`TensorNamingSpec`] keys, target `head_dtype`, `fp8_block`, and packed shape validation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared embedding + LM head loader across Safetensors, GGUF, and ModelPlan targets"
+)]
 pub(crate) fn load_embed_and_lm_head(
     source: &CheckpointSource,
     ctx: &L0Context,
     list: &mut ImmediateList,
-    manifest: &HfDirManifest,
+    naming: Option<&TensorNamingSpec>,
+    head_dtype: TensorDType,
+    fp8_block: (usize, usize),
     cfg: &ModelConfig,
     max_lm_batch: usize,
 ) -> Result<(Vec<u8>, LmHeadDevice), EngineError> {
-    let (_, embed_tokens_f16) = source.load_embed_tokens_f16()?;
-    let lm_packed = source.load_lm_head(
-        cfg.tie_word_embeddings,
-        manifest.lm_head_dtype,
-        manifest.fp8_block_size,
-        None,
-    )?;
+    let hidden = cfg.hidden_size as usize;
+    let (embed_key, embed_tokens_f16) = match naming {
+        Some(n) if !source.is_gguf() => (
+            n.embed_key.as_str(),
+            source.load_tensor_f16_bytes(&n.embed_key)?.1,
+        ),
+        _ => ("embed_tokens", source.load_embed_tokens_f16()?.1),
+    };
+    if embed_tokens_f16.len() != cfg.vocab_size as usize * hidden * 2 {
+        return Err(EngineError::InvalidInput(format!(
+            "{embed_key} byte len {} does not match [{}, {hidden}] FP16",
+            embed_tokens_f16.len(),
+            cfg.vocab_size
+        )));
+    }
+    let (lm_name, lm_packed, expected_rows) = match naming {
+        Some(n) if !source.is_gguf() => {
+            let prefix = n
+                .lm_head_key
+                .as_deref()
+                .unwrap_or(&n.embed_key)
+                .trim_end_matches(".weight");
+            (
+                prefix,
+                source.load_linear(prefix, head_dtype, fp8_block)?,
+                cfg.vocab_size as usize,
+            )
+        }
+        _ => (
+            "lm_head",
+            source.load_lm_head(cfg.tie_word_embeddings, head_dtype, fp8_block, None)?,
+            if source.is_gguf() {
+                (cfg.vocab_size as usize).next_multiple_of(64)
+            } else {
+                cfg.vocab_size as usize
+            },
+        ),
+    };
+    check_packed_shape(lm_name, &lm_packed, expected_rows, hidden)?;
     let active_vocab = (cfg.active_lm_head_vocab as usize).min(lm_packed.rows());
     let lm_head = LmHeadDevice::load_from_packed_with_active_vocab(
         ctx,

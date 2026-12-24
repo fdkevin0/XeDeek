@@ -2,10 +2,10 @@
 
 use std::collections::BTreeSet;
 
-use crate::config::ModelFamilyCapabilities;
+use crate::config::{ModelConfig, ModelFamily, ModelFamilyCapabilities};
 use crate::error::CoreError;
 use crate::roles::{AttnGateType, TensorDType, WeightQuant};
-use crate::rope::RopeYarnParams;
+use crate::rope::{RopeFreqs, RopeLlama3Params, RopeYarnParams};
 
 /// Canonical runner route derived purely from declarative [`ModelPlan`] features.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -18,7 +18,7 @@ pub enum EngineRoute {
     MlaSpecialized,
     /// Specialized MXFP4 + Sinks GQA-64 runner (`GptOssRunner`).
     GptOssSpecialized,
-    /// Tier-1 composable dense GQA-128 execution (`Qwen3DenseRunner::load_from_plan`).
+    /// Tier-1 composable paged-KV execution (`PagedCausalRunner::load_from_plan`).
     ComposableTier1,
 }
 
@@ -60,6 +60,8 @@ pub struct CoreDims {
     pub rms_norm_eps: f32,
     /// Whether input token embeddings are tied to the LM head weights.
     pub tie_word_embeddings: bool,
+    /// Whether layer, Q/K, and final RMSNorm weights use zero-centered `+1.0` offset (`Qwen3.8`).
+    pub norm_add_one: bool,
 }
 
 impl Default for CoreDims {
@@ -71,6 +73,7 @@ impl Default for CoreDims {
             max_position_embeddings: 40_960,
             rms_norm_eps: 1e-6,
             tie_word_embeddings: false,
+            norm_add_one: false,
         }
     }
 }
@@ -86,6 +89,10 @@ pub struct RopeSpec {
     pub interleave: bool,
     /// Optional YaRN long-context RoPE scaling parameters.
     pub yarn: Option<RopeYarnParams>,
+    /// Optional Llama-3.1 smooth wavelength RoPE scaling parameters.
+    pub llama3: Option<RopeLlama3Params>,
+    /// Optional pre-baked per-dimension RoPE wavelength divisors (`rope_freqs.weight`).
+    pub freqs: Option<RopeFreqs>,
     /// Whether multimodal 3D/mRoPE position indexing is enabled.
     pub mrope: bool,
 }
@@ -97,6 +104,8 @@ impl Default for RopeSpec {
             partial_rotary_dim: 0,
             interleave: false,
             yarn: None,
+            llama3: None,
+            freqs: None,
             mrope: false,
         }
     }
@@ -175,10 +184,14 @@ pub enum TokenMixerSpec {
         head_dim: u32,
         /// Whether per-head RMSNorm is applied to Q and K projections.
         qk_norm: bool,
-        /// Whether Q/K/V/O projections carry additive biases.
+        /// Whether Q/K/V projections carry additive biases.
         attn_bias: bool,
+        /// Whether `o_proj` also carries an additive bias (`false` for QKV-only bias like Qwen2/2.5).
+        has_o_bias: bool,
         /// Optional attention output gate activation.
         output_gate: AttnGateType,
+        /// Whether `q_proj` stores per-head interleaved `[Q, gate]` (`Qwen3.8` full-attn layers).
+        interleaved_q_gate: bool,
         /// Full or sliding-window attention span.
         window: AttnWindow,
         /// Whether learned softmax attention sinks are present (`gpt-oss`).
@@ -240,6 +253,14 @@ pub enum ChannelMixerSpec {
         gu_dtype: TensorDType,
         /// Down projection quantization format.
         dn_dtype: TensorDType,
+        /// Whether top-k routing weights are renormalized to sum to 1.
+        norm_topk_prob: bool,
+        /// MoE routing scale factor (`> 0.0`).
+        route_scale: f32,
+        /// Optional SwiGLU gate softcap (`0.0` = uncapped).
+        swiglu_gate_cap: f32,
+        /// Optional SwiGLU up softcap (`0.0` = uncapped).
+        swiglu_up_cap: f32,
         /// Optional earlier layer index whose routed expert bank is shared (`MiMiMo` expert-tied loop).
         tied_expert_layer: Option<u32>,
     },
@@ -294,6 +315,83 @@ impl Default for TensorNamingSpec {
 }
 
 impl ModelPlan {
+    /// Lowers a validated [`ModelConfig`] into its canonical declarative [`ModelPlan`].
+    pub fn from_config(cfg: &ModelConfig) -> Result<Self, CoreError> {
+        cfg.validate()?;
+        let active_vocab_size = if cfg.active_lm_head_vocab == 0 {
+            cfg.vocab_size
+        } else {
+            cfg.active_lm_head_vocab
+        };
+        let norm_add_one = matches!(
+            cfg.family,
+            ModelFamily::Qwen38Dense | ModelFamily::FlashNextMoe
+        );
+        let residual = if cfg.hc_count > 0 {
+            ResidualSpec::DynamicHc {
+                streams: cfg.hc_count,
+                lowrank: cfg.hc_lowrank.max(1),
+                has_final_mixer: true,
+            }
+        } else if cfg.attnres_block_size > 0 {
+            ResidualSpec::AttnRes {
+                block_size: cfg.attnres_block_size,
+            }
+        } else {
+            ResidualSpec::Standard
+        };
+        let schedule = if cfg.family.is_looped() && cfg.loop_count > 1 {
+            ScheduleSpec::Looped {
+                start: cfg.loop_start_layer,
+                end: cfg.loop_end_layer,
+                repeats: cfg.loop_count,
+            }
+        } else {
+            ScheduleSpec::Linear
+        };
+        let moe_dt = if matches!(cfg.family, ModelFamily::GptOssMoe) {
+            TensorDType::Mxfp4G32
+        } else {
+            TensorDType::W4A16G128
+        };
+        let layers = (0..cfg.num_hidden_layers)
+            .map(|l| layer_plan_from_config(cfg, l, moe_dt))
+            .collect();
+        let plan = Self {
+            dims: CoreDims {
+                hidden_size: cfg.hidden_size,
+                vocab_size: cfg.vocab_size,
+                active_vocab_size,
+                max_position_embeddings: cfg.max_position_embeddings,
+                rms_norm_eps: cfg.rms_norm_eps,
+                tie_word_embeddings: cfg.tie_word_embeddings,
+                norm_add_one,
+            },
+            rope: RopeSpec {
+                theta: cfg.rope_theta,
+                partial_rotary_dim: cfg.partial_rotary_dim,
+                interleave: cfg.rope_interleave,
+                yarn: cfg.rope_yarn,
+                llama3: cfg.rope_llama3,
+                freqs: cfg.rope_freqs,
+                mrope: false,
+            },
+            residual,
+            schedule,
+            layers,
+            ple_layers: if cfg.ple_dim > 0 {
+                vec![cfg.ple_layer]
+            } else {
+                Vec::new()
+            },
+            logit_softcap: (cfg.final_logit_softcap > 0.0).then_some(cfg.final_logit_softcap),
+            quant: ModelQuantSpec::default(),
+            tensor_map: TensorNamingSpec::default(),
+        };
+        plan.validate()?;
+        Ok(plan)
+    }
+
     fn has_mxfp4_moe(&self) -> bool {
         self.layers.iter().any(|l| {
             matches!(
@@ -498,6 +596,14 @@ impl ModelPlan {
                         && self.rope.partial_rotary_dim <= *head_dim,
                     "invalid GQA dimensions",
                 )?;
+                if let Some(ref rf) = self.rope.freqs {
+                    let eff_rot = if self.rope.partial_rotary_dim > 0 {
+                        self.rope.partial_rotary_dim
+                    } else {
+                        *head_dim
+                    } as usize;
+                    ensure_plan(rf.is_valid_for_rot_dim(eff_rot), "invalid rope_freqs")?;
+                }
                 if let AttnWindow::Sliding(w) = window {
                     ensure_plan(*w > 0, "Sliding attention window must be positive")?;
                 }
@@ -570,13 +676,23 @@ impl ModelPlan {
                 moe_intermediate_size,
                 gu_dtype,
                 dn_dtype,
+                route_scale,
+                swiglu_gate_cap,
+                swiglu_up_cap,
                 tied_expert_layer,
+                ..
             } => {
                 ensure_plan(
                     *num_experts > 0
                         && *top_k > 0
                         && *top_k <= *num_experts
-                        && *moe_intermediate_size > 0,
+                        && *moe_intermediate_size > 0
+                        && route_scale.is_finite()
+                        && *route_scale > 0.0
+                        && swiglu_gate_cap.is_finite()
+                        && *swiglu_gate_cap >= 0.0
+                        && swiglu_up_cap.is_finite()
+                        && *swiglu_up_cap >= 0.0,
                     "invalid SparseMoe dimensions",
                 )?;
                 if let Some(src) = *tied_expert_layer {
@@ -602,6 +718,71 @@ impl ModelPlan {
                 Ok(())
             }
         }
+    }
+}
+
+fn layer_plan_from_config(cfg: &ModelConfig, l: u32, moe_dt: TensorDType) -> LayerPlan {
+    let token_mixer = if cfg.family.is_mla() {
+        TokenMixerSpec::Mla {
+            n_heads: cfg.num_attention_heads,
+            q_lora_rank: cfg.q_lora_rank,
+            kv_lora_rank: cfg.kv_lora_rank,
+            qk_nope_head_dim: cfg.qk_nope_head_dim,
+            qk_rope_head_dim: cfg.qk_rope_head_dim,
+            v_head_dim: cfg.v_head_dim,
+        }
+    } else if cfg.is_gdn_layer(l) {
+        TokenMixerSpec::Gdn {
+            n_k_heads: cfg.gdn_num_k_heads,
+            n_v_heads: cfg.gdn_num_v_heads,
+            head_dim: cfg.gdn_head_dim,
+            conv_k: cfg.gdn_conv_k,
+            gate_type: cfg.effective_gdn_gate_type(),
+        }
+    } else {
+        TokenMixerSpec::Gqa {
+            n_heads: cfg.num_attention_heads,
+            n_kv_heads: cfg.num_key_value_heads,
+            head_dim: cfg.head_dim,
+            qk_norm: cfg.has_qk_norm,
+            attn_bias: cfg.has_attention_bias || cfg.has_qkv_bias,
+            has_o_bias: cfg.has_attention_bias,
+            output_gate: cfg.attn_gate_type,
+            interleaved_q_gate: matches!(cfg.family, ModelFamily::Qwen38Dense)
+                || (cfg.attn_gate_type != AttnGateType::None && cfg.head_dim == 256),
+            window: if cfg.is_swa_layer(l) {
+                AttnWindow::Sliding(cfg.swa_window_size)
+            } else {
+                AttnWindow::Full
+            },
+            sinks: matches!(cfg.family, ModelFamily::GptOssMoe),
+            qsa_indexer: cfg.qsa_indexer_heads > 0,
+            kv_source_layer: None,
+        }
+    };
+    let channel_mixer = if cfg.family.is_moe() && !cfg.is_dense_mlp_layer(l) {
+        ChannelMixerSpec::SparseMoe {
+            num_experts: cfg.num_experts,
+            top_k: cfg.num_experts_per_tok,
+            moe_intermediate_size: cfg.moe_intermediate_size,
+            gu_dtype: moe_dt,
+            dn_dtype: moe_dt,
+            norm_topk_prob: cfg.norm_topk_prob,
+            route_scale: cfg.route_scale,
+            swiglu_gate_cap: cfg.swiglu_gate_cap,
+            swiglu_up_cap: cfg.swiglu_up_cap,
+            tied_expert_layer: None,
+        }
+    } else {
+        ChannelMixerSpec::DenseMlp {
+            intermediate_size: cfg.intermediate_size,
+            bias: false,
+        }
+    };
+    LayerPlan {
+        layer_idx: l,
+        token_mixer,
+        channel_mixer,
     }
 }
 

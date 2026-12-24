@@ -10,23 +10,21 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
+use xedeek_core::arch::EngineRoute;
 use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::quant::kv_q4::KvQuantMode;
 use xedeek_core::{
     CalibrationStore, DaemonConfig, DispatchPolicy, HardwareProfileStore, ModelConfig, ModelFamily,
     ModelSpec, VramCalibrationLookupStatus, XdgPaths,
 };
-use xedeek_engine::composable::EngineRoute;
 use xedeek_engine::gpt_oss::{GptOssLoadOptions, GptOssRunner};
-use xedeek_engine::hybrid_moe::{HybridMoeOptions, HybridMoeRunner};
 use xedeek_engine::inkling::{InklingLoadOptions, InklingRunner};
 use xedeek_engine::mla_moe::{MlaLoadOptions, MlaMoeRunner};
 use xedeek_engine::nemochonk::{NemoChonkLoadOptions, NemoChonkRunner};
+use xedeek_engine::paged_causal::{PagedCausalOptions, PagedCausalRunner};
 use xedeek_engine::policy::{
     evaluate_spec_roofline, SpecRooflineInput, SpecRooflineVerdict, SpecStrategy,
 };
-use xedeek_engine::qwen38_dense::{Qwen38DenseOptions, Qwen38DenseRunner};
-use xedeek_engine::qwen3_dense::{Qwen3DenseOptions, Qwen3DenseRunner};
 use xedeek_engine::spec_decode::{parse_adaptive_k_mode, SpecDecodeConfig};
 use xedeek_engine::{
     CausalTarget, ColdExpertBackingOverride, FlashNextLoadOptions, FlashNextRunner,
@@ -463,74 +461,64 @@ impl EngineBuildContext<'_> {
         ))
     }
 
-    fn load_hybrid_moe(self) -> Result<Arc<dyn ManagedEngine>> {
-        let opts = HybridMoeOptions {
-            weight_precision: self.weight_precision,
+    fn load_paged_causal(self, family: ModelFamily) -> Result<Arc<dyn ManagedEngine>> {
+        let prefill_chunk_m = if matches!(family, ModelFamily::Qwen3Dense) {
+            512
+        } else {
+            256
+        };
+        let opts = PagedCausalOptions {
             kernels_dir: self.kernels_dir,
             max_ctx: self.max_ctx,
-            max_chunk_m: 256,
+            prefill_chunk_m,
+            weight_precision: self.weight_precision,
+            kv_quant: self.kv_quant,
+            kv_cache_dir: self.kv_cache_dir,
+            kv_cache_disk_gb: self.daemon_cfg.kv_cache_disk_gb,
+            kv_cache_ttl_hours: self.daemon_cfg.kv_cache_ttl_hours,
+            max_batch_size: self.max_batch_size,
             hot_experts_per_layer: None,
             cpu_threads: self.cpu_threads,
             vram_cap_bytes: self.vram_cap_bytes,
             vram_headroom_bytes: self.spec.vram_headroom_mb.unwrap_or(512) * 1024 * 1024,
             vram_extra_reserve_bytes: self.draft_reserve,
-            kv_quant: self.kv_quant,
             enable_eplb: true,
             moe_top_p: self.spec.moe_top_p.unwrap_or(1.0),
             moe_min_k: self.spec.moe_min_k.unwrap_or(2),
-            kv_cache_dir: self.kv_cache_dir,
-            kv_cache_disk_gb: self.daemon_cfg.kv_cache_disk_gb,
-            kv_cache_ttl_hours: self.daemon_cfg.kv_cache_ttl_hours,
-            max_batch_size: self.max_batch_size,
         };
         Ok(match self.effective_draft {
-            Some(dp) => Arc::new(HybridMoeRunner::load_with_dflash2(
+            Some(dp) if matches!(family, ModelFamily::Qwen3Dense) => {
+                match detect_draft_family(dp).with_context(|| {
+                    format!(
+                        "failed to inspect HuggingFace draft directory at {}",
+                        dp.display()
+                    )
+                })? {
+                    HfDraftFamily::Eagle3 => Arc::new(PagedCausalRunner::load_with_eagle3(
+                        self.model_path,
+                        dp,
+                        &opts,
+                        self.spec_cfg,
+                    )?),
+                    HfDraftFamily::DFlash2 => Arc::new(PagedCausalRunner::load_with_dflash2(
+                        self.model_path,
+                        dp,
+                        &opts,
+                        self.spec_cfg,
+                    )?),
+                    other => bail!(
+                        "unsupported dense draft family {other:?} at {} (expected EAGLE-3 or DFlash2)",
+                        dp.display()
+                    ),
+                }
+            }
+            Some(dp) => Arc::new(PagedCausalRunner::load_with_dflash2(
                 self.model_path,
-                &opts,
                 dp,
+                &opts,
                 self.spec_cfg,
             )?),
-            None => Arc::new(HybridMoeRunner::load(self.model_path, &opts)?),
-        })
-    }
-
-    fn load_qwen3_dense(self) -> Result<Arc<dyn ManagedEngine>> {
-        let opts = Qwen3DenseOptions {
-            kernels_dir: self.kernels_dir,
-            max_ctx: self.max_ctx,
-            prefill_chunk_m: 512,
-            weight_precision: self.weight_precision,
-            kv_quant: self.kv_quant,
-            kv_cache_dir: self.kv_cache_dir,
-            kv_cache_disk_gb: self.daemon_cfg.kv_cache_disk_gb,
-            kv_cache_ttl_hours: self.daemon_cfg.kv_cache_ttl_hours,
-            max_batch_size: self.max_batch_size,
-        };
-        Ok(match self.effective_draft {
-            Some(dp) => match detect_draft_family(dp).with_context(|| {
-                format!(
-                    "failed to inspect HuggingFace draft directory at {}",
-                    dp.display()
-                )
-            })? {
-                HfDraftFamily::Eagle3 => Arc::new(Qwen3DenseRunner::load_with_eagle3(
-                    self.model_path,
-                    dp,
-                    &opts,
-                    self.spec_cfg,
-                )?),
-                HfDraftFamily::DFlash2 => Arc::new(Qwen3DenseRunner::load_with_dflash2(
-                    self.model_path,
-                    dp,
-                    &opts,
-                    self.spec_cfg,
-                )?),
-                other => bail!(
-                    "unsupported dense draft family {other:?} at {} (expected EAGLE-3 or DFlash2)",
-                    dp.display()
-                ),
-            },
-            None => Arc::new(Qwen3DenseRunner::load(self.model_path, &opts)?),
+            None => Arc::new(PagedCausalRunner::load(self.model_path, &opts)?),
         })
     }
 
@@ -561,26 +549,8 @@ impl EngineBuildContext<'_> {
     fn load_family(self, family: ModelFamily) -> Result<Arc<dyn ManagedEngine>> {
         match family {
             ModelFamily::FlashNextMoe => self.load_flash_next(family),
-            ModelFamily::Qwen38Dense => {
-                let opts = Qwen38DenseOptions {
-                    weight_precision: self.weight_precision,
-                    kernels_dir: self.kernels_dir,
-                    max_ctx: self.max_ctx,
-                    prefill_chunk_m: 256,
-                    kv_cache_dir: self.kv_cache_dir,
-                    kv_cache_disk_gb: self.daemon_cfg.kv_cache_disk_gb,
-                    kv_cache_ttl_hours: self.daemon_cfg.kv_cache_ttl_hours,
-                    max_batch_size: self.max_batch_size,
-                };
-                Ok(match self.effective_draft {
-                    Some(dp) => Arc::new(Qwen38DenseRunner::load_with_dflash2(
-                        self.model_path,
-                        dp,
-                        &opts,
-                        self.spec_cfg,
-                    )?),
-                    None => Arc::new(Qwen38DenseRunner::load(self.model_path, &opts)?),
-                })
+            ModelFamily::Qwen3Dense | ModelFamily::Qwen38Dense | ModelFamily::HybridMoe => {
+                self.load_paged_causal(family)
             }
             ModelFamily::InklingLoopedMoe => {
                 let opts = InklingLoadOptions {
@@ -596,8 +566,6 @@ impl EngineBuildContext<'_> {
                     &opts,
                 )?)))
             }
-            ModelFamily::HybridMoe => self.load_hybrid_moe(),
-            ModelFamily::Qwen3Dense => self.load_qwen3_dense(),
             ModelFamily::GptOssMoe => Ok(Arc::new(GptOssRunner::load(
                 self.model_path,
                 &GptOssLoadOptions {
@@ -779,23 +747,20 @@ impl DefaultEngineBuilder {
                 )));
             }
             Err(legacy_err) => {
-                let opts = Qwen3DenseOptions {
-                    kernels_dir,
-                    max_ctx,
-                    prefill_chunk_m: 512,
-                    weight_precision,
-                    kv_quant,
-                    kv_cache_dir,
-                    kv_cache_disk_gb: daemon_cfg.kv_cache_disk_gb,
-                    kv_cache_ttl_hours: daemon_cfg.kv_cache_ttl_hours,
-                    max_batch_size: 1,
-                };
                 let engine = load_sniffed_fallback(
                     model_id,
                     model_path,
                     spec,
                     daemon_cfg,
-                    opts,
+                    xdg,
+                    dispatch_policy,
+                    (
+                        kernels_dir,
+                        max_ctx,
+                        weight_precision,
+                        kv_quant,
+                        kv_cache_dir,
+                    ),
                     &legacy_err,
                 )?;
                 return Ok(finalize_loaded_engine(model_id, model_path, spec, engine));
@@ -851,12 +816,24 @@ impl DefaultEngineBuilder {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "constructs sniffed fallback PagedCausalOptions from resolved daemon/spec/host settings"
+)]
 fn load_sniffed_fallback(
     model_id: &str,
     model_path: &Path,
     spec: &ModelSpec,
     daemon_cfg: &DaemonConfig,
-    mut opts: Qwen3DenseOptions,
+    xdg: &XdgPaths,
+    dispatch_policy: Option<DispatchPolicy>,
+    (kernels_dir, max_ctx, weight_precision, kv_quant, kv_cache_dir): (
+        PathBuf,
+        usize,
+        WeightPrecision,
+        KvQuantMode,
+        Option<PathBuf>,
+    ),
     legacy_err: &xedeek_hf::HfError,
 ) -> Result<Arc<dyn ManagedEngine>> {
     let sniffed = ModelSniffer::sniff_dir(model_path).with_context(|| {
@@ -867,16 +844,35 @@ fn load_sniffed_fallback(
     })?;
     match sniffed.plan.route() {
         EngineRoute::ComposableTier1 => {
-            opts.max_batch_size = spec
-                .max_batch_size
-                .unwrap_or(daemon_cfg.max_batch_size)
-                .clamp(1, sniffed.plan.capabilities().max_batch_size);
+            let opts = PagedCausalOptions {
+                kernels_dir,
+                max_ctx,
+                prefill_chunk_m: 512,
+                weight_precision,
+                kv_quant,
+                kv_cache_dir,
+                kv_cache_disk_gb: daemon_cfg.kv_cache_disk_gb,
+                kv_cache_ttl_hours: daemon_cfg.kv_cache_ttl_hours,
+                max_batch_size: spec
+                    .max_batch_size
+                    .unwrap_or(daemon_cfg.max_batch_size)
+                    .clamp(1, sniffed.plan.capabilities().max_batch_size),
+                cpu_threads: effective_moe_cpu_threads(
+                    daemon_cfg.moe_cpu_threads,
+                    dispatch_policy,
+                ),
+                vram_cap_bytes: resolve_vram_cap_bytes(spec, xdg),
+                vram_headroom_bytes: spec.vram_headroom_mb.unwrap_or(512) * 1024 * 1024,
+                moe_top_p: spec.moe_top_p.unwrap_or(1.0),
+                moe_min_k: spec.moe_min_k.unwrap_or(2),
+                ..PagedCausalOptions::default()
+            };
             tracing::info!(
                 model = %model_id,
                 layers = sniffed.plan.layers.len(),
-                "routing auto-sniffed model to Tier-1 Qwen3DenseRunner::load_from_plan"
+                "routing auto-sniffed model to Tier-1 PagedCausalRunner::load_from_plan"
             );
-            Ok(Arc::new(Qwen3DenseRunner::load_from_plan(
+            Ok(Arc::new(PagedCausalRunner::load_from_plan(
                 model_path,
                 &sniffed.plan,
                 sniffed.fingerprint.as_deref(),

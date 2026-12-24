@@ -1,18 +1,15 @@
 //! Model-family inference runners and shared causal/MoE/NVMe/loader primitives.
 
 pub(crate) mod causal;
-pub mod composable;
 pub mod cpu_ref;
 pub(crate) mod loader;
 pub(crate) mod nvme_cache;
 
 pub mod gpt_oss;
-pub mod hybrid_moe;
 pub mod inkling;
 pub mod mla_moe;
 pub mod nemochonk;
-pub mod qwen38_dense;
-pub mod qwen3_dense;
+pub mod paged_causal;
 
 /// Generates standard [`crate::causal_target::CausalTarget`] forwarding methods inside an `impl` block.
 macro_rules! causal_target_methods {

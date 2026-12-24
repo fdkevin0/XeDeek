@@ -375,6 +375,9 @@ fn sniff_from_catalog(
                 .unwrap_or(40_960),
             rms_norm_eps: tcfg.rms_norm_eps.unwrap_or(1e-6) as f32,
             tie_word_embeddings,
+            norm_add_one: layers
+                .iter()
+                .any(|l| matches!(l.token_mixer, TokenMixerSpec::Gdn { .. })),
         },
         rope: probe_rope(tcfg, &layers),
         residual: probe_residual(catalog, &layer_prefix, &root_prefix, num_layers, tcfg),
@@ -534,7 +537,10 @@ fn probe_token_mixer(
         attn_bias: catalog.has_key(&format!("{lp}self_attn.q_proj.bias"))
             || tcfg.attention_bias.unwrap_or(false)
             || tcfg.qkv_bias.unwrap_or(false),
+        has_o_bias: catalog.has_key(&format!("{lp}self_attn.o_proj.bias"))
+            || tcfg.attention_bias.unwrap_or(false),
         output_gate,
+        interleaved_q_gate: output_gate != AttnGateType::None,
         window: probe_attn_window(layer_idx, tcfg),
         sinks: catalog.has_key(&format!("{lp}self_attn.sinks")),
         qsa_indexer: catalog.has_linear(&format!("{lp}self_attn.indexer.index_qk_proj")),
@@ -637,6 +643,10 @@ fn probe_channel_mixer(
             moe_intermediate_size,
             gu_dtype,
             dn_dtype,
+            norm_topk_prob: tcfg.norm_topk_prob.unwrap_or(true),
+            route_scale: tcfg.route_scale.unwrap_or(1.0),
+            swiglu_gate_cap: tcfg.mlp_gate_softcap.unwrap_or(0.0),
+            swiglu_up_cap: tcfg.mlp_up_softcap.unwrap_or(0.0),
             tied_expert_layer: None,
         });
     }
@@ -745,6 +755,8 @@ fn probe_rope(tcfg: &RawHfConfig, layers: &[LayerPlan]) -> RopeSpec {
                 .and_then(|rp| rp.rope_interleave)
                 .unwrap_or(false),
         yarn: raw_rope_yarn(tcfg, true, 1.0, true),
+        llama3: None,
+        freqs: None,
         mrope: tcfg
             .rope_scaling
             .as_ref()

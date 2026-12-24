@@ -1,5 +1,5 @@
 //! Cross-architecture Level Zero `.zebin` ESIMD and DPAS kernel dispatch wrappers
-//! shared across `flash_next`, `hybrid_moe`, `qwen3_dense`, `qwen38_dense`, `dflash2`, and `inkling`.
+//! shared across `flash_next`, `paged_causal`, `dflash2`, and `inkling`.
 
 use xedeek_l0::{
     clamp_split_k_pow2, dispatch_kernel, ensure_l0_arg, launch_args, AttnGateType, ComputeSink,

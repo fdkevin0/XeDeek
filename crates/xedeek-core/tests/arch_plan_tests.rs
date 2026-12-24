@@ -4,7 +4,9 @@ use xedeek_core::arch::{
     AttnWindow, ChannelMixerSpec, CoreDims, EngineRoute, LayerPlan, ModelPlan, ModelQuantSpec,
     ResidualSpec, RopeSpec, ScheduleSpec, TensorNamingSpec, TokenMixerSpec,
 };
-use xedeek_core::{AttnGateType, ModelFamily, TensorDType};
+use xedeek_core::{
+    AttnGateType, ModelConfig, ModelFamily, RopeFreqs, RopeLlama3Params, TensorDType,
+};
 
 fn gqa(head_dim: u32, sinks: bool, qsa_indexer: bool) -> TokenMixerSpec {
     TokenMixerSpec::Gqa {
@@ -13,7 +15,9 @@ fn gqa(head_dim: u32, sinks: bool, qsa_indexer: bool) -> TokenMixerSpec {
         head_dim,
         qk_norm: true,
         attn_bias: false,
+        has_o_bias: false,
         output_gate: AttnGateType::None,
+        interleaved_q_gate: false,
         window: AttnWindow::Full,
         sinks,
         qsa_indexer,
@@ -56,6 +60,10 @@ fn moe(dt: TensorDType) -> ChannelMixerSpec {
         moe_intermediate_size: 1024,
         gu_dtype: dt,
         dn_dtype: dt,
+        norm_topk_prob: true,
+        route_scale: 1.0,
+        swiglu_gate_cap: 0.0,
+        swiglu_up_cap: 0.0,
         tied_expert_layer: None,
     }
 }
@@ -230,7 +238,9 @@ fn validate_rejects_broken_invariants() {
                     head_dim: 128,
                     qk_norm: true,
                     attn_bias: false,
+                    has_o_bias: false,
                     output_gate: AttnGateType::None,
+                    interleaved_q_gate: false,
                     window: AttnWindow::Full,
                     sinks: false,
                     qsa_indexer: false,
@@ -242,6 +252,10 @@ fn validate_rejects_broken_invariants() {
                     moe_intermediate_size: 1024,
                     gu_dtype: TensorDType::W4A16G128,
                     dn_dtype: TensorDType::W4A16G128,
+                    norm_topk_prob: true,
+                    route_scale: 1.0,
+                    swiglu_gate_cap: 0.0,
+                    swiglu_up_cap: 0.0,
                     tied_expert_layer: Some(0),
                 },
             ),
@@ -278,4 +292,112 @@ fn validate_rejects_broken_invariants() {
         *kv_source_layer = Some(1);
     }
     assert!(mimimo.validate().is_err());
+}
+
+#[test]
+fn from_config_populates_tier1_families_and_extended_fields() {
+    let freqs = RopeFreqs::new(&[1.0; 64], 128).unwrap();
+    let llama3 = RopeLlama3Params {
+        factor: 8.0,
+        low_freq_factor: 1.0,
+        high_freq_factor: 4.0,
+        original_max_position_embeddings: 8192,
+    };
+    let dense_cfg = ModelConfig {
+        family: ModelFamily::Qwen3Dense,
+        num_hidden_layers: 2,
+        hidden_size: 2048,
+        intermediate_size: 4096,
+        num_attention_heads: 16,
+        num_key_value_heads: 4,
+        head_dim: 128,
+        has_qkv_bias: true,
+        rope_llama3: Some(llama3),
+        rope_freqs: Some(freqs),
+        ..ModelConfig::default()
+    };
+    let dense_plan = ModelPlan::from_config(&dense_cfg).unwrap();
+    assert_eq!(dense_plan.route(), EngineRoute::ComposableTier1);
+    assert!(!dense_plan.dims.norm_add_one);
+    assert_eq!(dense_plan.rope.llama3, Some(llama3));
+    assert_eq!(dense_plan.rope.freqs, Some(freqs));
+    assert!(matches!(
+        dense_plan.layers[0].token_mixer,
+        TokenMixerSpec::Gqa {
+            attn_bias: true,
+            has_o_bias: false,
+            interleaved_q_gate: false,
+            ..
+        }
+    ));
+
+    let q38_cfg = ModelConfig {
+        family: ModelFamily::Qwen38Dense,
+        num_hidden_layers: 4,
+        hidden_size: 2048,
+        intermediate_size: 4096,
+        num_attention_heads: 16,
+        num_key_value_heads: 4,
+        head_dim: 256,
+        full_attn_stride: 4,
+        gdn_num_k_heads: 16,
+        gdn_num_v_heads: 32,
+        gdn_head_dim: 128,
+        gdn_conv_k: 4,
+        partial_rotary_dim: 64,
+        attn_gate_type: AttnGateType::Swish,
+        gdn_gate_type: AttnGateType::Swish,
+        ..ModelConfig::default()
+    };
+    let q38_plan = ModelPlan::from_config(&q38_cfg).unwrap();
+    assert_eq!(q38_plan.route(), EngineRoute::ComposableTier1);
+    assert!(q38_plan.dims.norm_add_one);
+    assert!(matches!(
+        q38_plan.layers[0].token_mixer,
+        TokenMixerSpec::Gdn { .. }
+    ));
+    assert!(matches!(
+        q38_plan.layers[3].token_mixer,
+        TokenMixerSpec::Gqa {
+            head_dim: 256,
+            interleaved_q_gate: true,
+            output_gate: AttnGateType::Swish,
+            ..
+        }
+    ));
+
+    let moe_cfg = ModelConfig {
+        family: ModelFamily::HybridMoe,
+        num_hidden_layers: 2,
+        hidden_size: 2048,
+        intermediate_size: 768,
+        moe_intermediate_size: 768,
+        num_attention_heads: 32,
+        num_key_value_heads: 4,
+        head_dim: 128,
+        num_experts: 128,
+        num_experts_per_tok: 8,
+        norm_topk_prob: false,
+        route_scale: 2.0,
+        swiglu_gate_cap: 4.0,
+        swiglu_up_cap: 25.0,
+        ..ModelConfig::default()
+    };
+    let moe_plan = ModelPlan::from_config(&moe_cfg).unwrap();
+    assert_eq!(moe_plan.route(), EngineRoute::ComposableTier1);
+    assert!(!moe_plan.dims.norm_add_one);
+    assert!(matches!(
+        moe_plan.layers[0].channel_mixer,
+        ChannelMixerSpec::SparseMoe {
+            num_experts: 128,
+            top_k: 8,
+            norm_topk_prob: false,
+            route_scale,
+            swiglu_gate_cap,
+            swiglu_up_cap,
+            ..
+        } if (route_scale - 2.0).abs() < 1e-6
+            && (swiglu_gate_cap - 4.0).abs() < 1e-6
+            && (swiglu_up_cap - 25.0).abs() < 1e-6
+    ));
 }

@@ -417,7 +417,7 @@ where
     Ok(cold.stats().0)
 }
 
-/// Device scratch slices owned by standard callers (`hybrid_moe`, `mla_moe`).
+/// Device scratch slices owned by standard callers (`paged_causal`, `mla_moe`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MoeDeviceScratch {
     pub(crate) d_moe_mid: DevSlice,

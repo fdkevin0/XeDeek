@@ -501,22 +501,6 @@ impl PagedKvDevice {
         })
     }
 
-    pub fn from_qwen3_config_with_slots(
-        cfg: &ModelConfig,
-        ctx: &L0Context,
-        max_ctx: usize,
-        kv_quant: KvQuantMode,
-        max_slots: usize,
-    ) -> Result<Self, KvError> {
-        let kv_cfg = PagedKvConfig::from_qwen3_config(cfg, max_ctx, kv_quant)?;
-        let slots = max_slots.max(1);
-        let total = max_ctx
-            .div_ceil(KV_PAGE_TOKENS)
-            .checked_mul(slots)
-            .ok_or(KvError::InvalidPlan("total KV pages overflow"))?;
-        Self::new_with_shared_pool(ctx, kv_cfg, slots, total)
-    }
-
     pub const fn is_q4(&self) -> bool {
         matches!(self.cfg.kv_quant, KvQuantMode::Q4_0)
     }

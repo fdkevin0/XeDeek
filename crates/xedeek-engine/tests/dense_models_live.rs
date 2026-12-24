@@ -8,9 +8,8 @@ use common::{
 };
 use xedeek_core::model_registry::WeightPrecision;
 use xedeek_core::quant::kv_q4::KvQuantMode;
+use xedeek_engine::paged_causal::{PagedCausalOptions, PagedCausalRunner};
 use xedeek_engine::policy::AdaptiveKMode;
-use xedeek_engine::qwen38_dense::{Qwen38DenseOptions, Qwen38DenseRunner};
-use xedeek_engine::qwen3_dense::{Qwen3DenseOptions, Qwen3DenseRunner};
 use xedeek_engine::spec_decode::SpecDecodeConfig;
 use xedeek_runtime::api::PromptCachePlan;
 
@@ -27,13 +26,14 @@ fn qwen3_8b_dflash2_64tok_parity_and_temp07_live() {
     let Some((model_path, draft_path)) = require_hf_pair("qwen3-8b", "qwen3-8b-dflash2") else {
         return;
     };
-    let opts = Qwen3DenseOptions {
+    let opts = PagedCausalOptions {
         weight_precision: WeightPrecision::W4,
         max_ctx: 2048,
+        prefill_chunk_m: 512,
         kv_cache_dir: None,
         ..Default::default()
     };
-    let base_runner = Qwen3DenseRunner::load(&model_path, &opts).expect("load Qwen3-8B baseline");
+    let base_runner = PagedCausalRunner::load(&model_path, &opts).expect("load Qwen3-8B baseline");
     let baseline = base_runner
         .forward_greedy_parity(&QWEN3_PROMPT, 64)
         .expect("8B M=1 parity");
@@ -45,7 +45,7 @@ fn qwen3_8b_dflash2_64tok_parity_and_temp07_live() {
         ..Default::default()
     };
     let spec_runner =
-        Qwen3DenseRunner::load_with_dflash2(&model_path, &draft_path, &opts, spec_cfg)
+        PagedCausalRunner::load_with_dflash2(&model_path, &draft_path, &opts, spec_cfg)
             .expect("load Qwen3-8B + DFlash2");
     assert_eq!(
         run_generate_greedy(&spec_runner, &QWEN3_PROMPT, 64, -1).generated,
@@ -80,14 +80,15 @@ fn verify_14b_eagle3_kv_mode(kv_quant: KvQuantMode, label: &str) {
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&cache_dir);
-    let opts = Qwen3DenseOptions {
+    let opts = PagedCausalOptions {
         weight_precision: WeightPrecision::W4,
         max_ctx: 2048,
+        prefill_chunk_m: 512,
         kv_quant,
         kv_cache_dir: Some(cache_dir.clone()),
         ..Default::default()
     };
-    let base_runner = Qwen3DenseRunner::load(&model_path, &opts).expect("load Qwen3-14B baseline");
+    let base_runner = PagedCausalRunner::load(&model_path, &opts).expect("load Qwen3-14B baseline");
     let baseline = base_runner
         .forward_greedy_parity(&QWEN3_PROMPT, 64)
         .expect("14B M=1 parity");
@@ -99,7 +100,7 @@ fn verify_14b_eagle3_kv_mode(kv_quant: KvQuantMode, label: &str) {
         adaptive_k: AdaptiveKMode::Calibrated,
         ..Default::default()
     };
-    let runner = Qwen3DenseRunner::load_with_eagle3(&model_path, &draft_path, &opts, spec_cfg)
+    let runner = PagedCausalRunner::load_with_eagle3(&model_path, &draft_path, &opts, spec_cfg)
         .expect("load Qwen3-14B + EAGLE-3");
 
     let cold = run_generate_greedy(&runner, &QWEN3_PROMPT, 64, -1);
@@ -176,14 +177,14 @@ fn qwen38_27b_dflash2_64tok_parity_and_pp512_live() {
         return;
     };
     let draft_32k_path = test_model_path("qwen3.8-27b-dflash2-32k");
-    let opts = Qwen38DenseOptions {
+    let opts = PagedCausalOptions {
         weight_precision: WeightPrecision::W4,
         max_ctx: 2048,
         prefill_chunk_m: 256,
         ..Default::default()
     };
     let base_runner =
-        Qwen38DenseRunner::load(&model_path, &opts).expect("load Qwen3.8-27B baseline");
+        PagedCausalRunner::load(&model_path, &opts).expect("load Qwen3.8-27B baseline");
     let baseline = base_runner
         .forward_greedy_parity(&QWEN38_PROMPT, 64)
         .expect("27B M=1 parity");
@@ -201,7 +202,7 @@ fn qwen38_27b_dflash2_64tok_parity_and_pp512_live() {
         ..Default::default()
     };
     let spec_runner =
-        Qwen38DenseRunner::load_with_dflash2(&model_path, &draft_path, &opts, spec_cfg)
+        PagedCausalRunner::load_with_dflash2(&model_path, &draft_path, &opts, spec_cfg)
             .expect("load Qwen3.8-27B + DFlash2");
     assert_eq!(
         run_generate_greedy(&spec_runner, &QWEN38_PROMPT, 64, -1).generated,
@@ -213,7 +214,7 @@ fn qwen38_27b_dflash2_64tok_parity_and_pp512_live() {
 
     if has_hf_dir(&draft_32k_path) {
         let spec32k =
-            Qwen38DenseRunner::load_with_dflash2(&model_path, &draft_32k_path, &opts, spec_cfg)
+            PagedCausalRunner::load_with_dflash2(&model_path, &draft_32k_path, &opts, spec_cfg)
                 .expect("load Qwen3.8-27B + DFlash2-32K");
         let g32k = run_generate_greedy(&spec32k, &QWEN38_PROMPT, 64, -1);
         assert_eq!(g32k.generated, baseline.generated_ids);
@@ -244,12 +245,12 @@ fn qwen3_0_6b_q8_matches_f16_live() {
     // "The capital of France is **Paris**.<|im_end|>"
     let expected = [785, 6722, 315, 9625, 374, 3070, 59604, 334, 13, 151645];
     let run = |weight_precision| {
-        let opts = Qwen3DenseOptions {
+        let opts = PagedCausalOptions {
             weight_precision,
             max_ctx: 128,
             ..Default::default()
         };
-        Qwen3DenseRunner::load(test_model_path("qwen3-0.6b"), &opts)
+        PagedCausalRunner::load(test_model_path("qwen3-0.6b"), &opts)
             .unwrap()
             .forward_greedy_parity(&prompt, expected.len())
             .unwrap()

@@ -174,7 +174,16 @@ pub(crate) fn load_state(hf_dir: &Path, opts: &MlaLoadOptions) -> Result<MlaMoeS
 
     let (embed_tokens_f16, lm_head) = {
         let list = runtime.compute()?;
-        load_embed_and_lm_head(&source, &ctx, list, &manifest, &cfg, 1)?
+        load_embed_and_lm_head(
+            &source,
+            &ctx,
+            list,
+            None,
+            manifest.lm_head_dtype,
+            manifest.fp8_block_size,
+            &cfg,
+            1,
+        )?
     };
     let dev = load_mla_device_state(
         &ctx,

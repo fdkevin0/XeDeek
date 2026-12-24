@@ -12,13 +12,13 @@ use crate::policy::{
 };
 use xedeek_runtime::api::GenerateRequest;
 
-use crate::causal_target::{CustomSpecOutput, SpecDecodeConfig, SpeculativeStats};
-use crate::lm_head::LM_VERIFY_TOPK;
-use crate::qwen3_dense::eagle3::{
+use super::eagle3::{
     DraftTopkOut, Eagle3Drafter, Eagle3Exec, Eagle3LoadSpec, NvmeBoundaryRestore,
     EAGLE_AUX_QUEUE_CAP, EAGLE_CHUNK_M,
 };
-use crate::qwen3_dense::loader::DenseLoaded;
+use super::types::{PagedCausalOptions, PagedCausalState};
+use crate::causal_target::{CustomSpecOutput, SpecDecodeConfig, SpeculativeStats};
+use crate::lm_head::LM_VERIFY_TOPK;
 use crate::spec_driver::{
     copy_recent_window, initial_recent, new_sampler, run_spec_loop, sample_or_argmax,
     CommitAccounting, DraftRoundCtx, DraftedBurst, RoundPolicy, RoundReport, SpecIndexes,
@@ -125,7 +125,7 @@ fn pick_eagle3_draft_token(
     true
 }
 
-impl DenseLoaded {
+impl PagedCausalState {
     fn flush_eagle_queue_if_needed(
         &mut self,
         st: &mut Eagle3SpecState<'_>,
@@ -272,7 +272,7 @@ impl DenseLoaded {
     }
 }
 
-impl SpecSession for (&mut DenseLoaded, Eagle3SpecState<'_>) {
+impl SpecSession for (&mut PagedCausalState, Eagle3SpecState<'_>) {
     #[inline]
     fn max_ctx(&self) -> usize {
         self.1.max_ctx
@@ -334,11 +334,11 @@ impl SpecSession for (&mut DenseLoaded, Eagle3SpecState<'_>) {
     }
 }
 
-impl DenseLoaded {
+impl PagedCausalState {
     pub(crate) fn load_eagle3(
         &mut self,
         draft_path: &Path,
-        opts: &super::Qwen3DenseOptions,
+        opts: &PagedCausalOptions,
     ) -> Result<Eagle3Drafter, EngineError> {
         let ctx = self.runtime.context().clone();
         let list = self.runtime.compute()?;
