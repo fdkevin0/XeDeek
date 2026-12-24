@@ -36,6 +36,10 @@ fn chunk_grid(chunks: i32, local: i32, m: i32) -> ((u32, u32), (u32, u32)) {
 }
 
 /// Dispatches 4-stream Hyper-Connections input aggregation (`hc_count == 4`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors flat HC-4 input-mix kernel launch operands"
+)]
 pub fn hc_input_mix<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
@@ -57,6 +61,10 @@ pub fn hc_input_mix<S: ComputeSink + ?Sized>(
 }
 
 /// Dispatches 4-stream Hyper-Connections block residual injection (`hc_count == 4`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors flat HC-4 block-inject kernel launch operands"
+)]
 pub fn hc_block_inject<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
@@ -79,6 +87,10 @@ pub fn hc_block_inject<S: ComputeSink + ?Sized>(
 }
 
 /// Fused single-pass dual block + optional residual HC-4 injection.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors flat dual-block HC-4 inject kernel launch operands"
+)]
 pub fn hc_dual_block_inject_with_residual<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
@@ -111,6 +123,10 @@ pub fn hc_dual_block_inject_with_residual<S: ComputeSink + ?Sized>(
 }
 
 /// Fused Dynamic HC-4 4-stream RMSNorm + optional FP16 `inject_w` post-scale.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors flat Dynamic HC-4 RMSNorm kernel launch operands"
+)]
 pub fn dhc_4stream_rmsnorm_inject_post<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
@@ -210,6 +226,10 @@ impl Default for QsaIndexerLaunchParams {
 }
 
 /// Real Layer-1 PLE gate + grouped RMSNorm + dilated-3 Conv1D + HC residual add.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors flat RealPleGateConvAddParams device kernel operands"
+)]
 pub fn real_ple_gate_conv_add<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
@@ -256,6 +276,10 @@ pub fn real_ple_gate_conv_add<S: ComputeSink + ?Sized>(
 }
 
 /// Normalizes QSA indexer Q/K and updates compressed key cache (`4Q x 128`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors flat QSA indexer Q/K prep kernel launch operands"
+)]
 pub fn qsa_indexer_prep_qk<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
@@ -283,6 +307,10 @@ pub fn qsa_indexer_prep_qk<S: ComputeSink + ?Sized>(
 }
 
 /// Batched `m`-row QSA indexer Q/K normalization + compressed K-cache update (`4Q x 128`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors flat batched QSA indexer Q/K prep kernel launch operands"
+)]
 pub fn qsa_indexer_prep_qk_batched<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
@@ -327,6 +355,10 @@ fn indexer_blocks(p: QsaIndexerLaunchParams, n_toks: i32) -> L0Result<(i32, i32)
 }
 
 /// Scores compressed indexer blocks and runs 4-pass radix Top-K block selection.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors flat QSA indexer score+topk kernel launch operands"
+)]
 pub fn qsa_indexer_score_topk<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
@@ -357,6 +389,10 @@ pub fn qsa_indexer_score_topk<S: ComputeSink + ?Sized>(
 }
 
 /// Batched `m`-row causal QSA indexer scoring + 4-pass radix Top-K selection.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors flat batched QSA indexer score+topk kernel launch operands"
+)]
 pub fn qsa_indexer_score_topk_batched<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,

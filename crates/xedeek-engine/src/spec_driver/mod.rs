@@ -978,6 +978,150 @@ pub(crate) enum SpecLoopOutcome {
     Yielded,
 }
 
+struct SpecLoopScratch {
+    batch: [i32; MAX_VERIFY_M],
+    ddists: [DraftDist; MAX_VERIFY_M],
+    vvals: [f32; MAX_VERIFY_M * LM_VERIFY_TOPK],
+    vids: [i32; MAX_VERIFY_M * LM_VERIFY_TOPK],
+}
+
+fn execute_spec_burst<S, F>(
+    session: &mut S,
+    idx: &mut SpecIndexes<'_>,
+    state: &mut SpecLoopState<'_>,
+    scratch: &mut SpecLoopScratch,
+    (burst, mut round_draft_ms): (DraftedBurst, f64),
+    roofline_gate: Option<&mut RooflineCostGate>,
+    on_batch: &mut F,
+) -> Result<bool, EngineError>
+where
+    S: SpecSession,
+    F: FnMut(&[i32]) -> bool,
+{
+    debug_assert!((1..MAX_VERIFY_M).contains(&burst.k));
+    state.stats.draft_ms += round_draft_ms;
+    let greedy = state.sampler.is_none();
+    let vm = burst.k + 1;
+    let tv0 = Instant::now();
+    session.verify_batch(
+        &scratch.batch[..vm],
+        state.cur_pos,
+        greedy,
+        &mut scratch.vvals[..vm * LM_VERIFY_TOPK],
+        &mut scratch.vids[..vm * LM_VERIFY_TOPK],
+    )?;
+    let gen_before = state.generated.len();
+    let pos_before = state.cur_pos;
+    let v = verify_round(
+        idx,
+        burst.k,
+        &scratch.batch,
+        &scratch.vvals[..vm * LM_VERIFY_TOPK],
+        &scratch.vids[..vm * LM_VERIFY_TOPK],
+        &scratch.ddists,
+        state.sampler.as_deref_mut(),
+        state.recent,
+        state.generated,
+        state.max_gen,
+        state.stops,
+        state.cur_tok,
+    );
+    let mut round_verify_ms = ms_since(tv0);
+    state.cur_tok = v.cur_tok;
+    let emitted = state.generated.len() - gen_before;
+    state.cur_pos += emitted;
+
+    let tc0 = Instant::now();
+    let accounting = session.commit_or_rollback(&VerifyCommit {
+        pos_before,
+        emitted_tokens: &state.generated[gen_before..],
+        k: burst.k,
+        used_lookup: burst.used_lookup,
+    })?;
+    match accounting {
+        CommitAccounting::VerifyAll => {
+            round_verify_ms += ms_since(tc0);
+        }
+        CommitAccounting::Split {
+            draft_ms,
+            verify_ms,
+        } => {
+            round_draft_ms += draft_ms;
+            state.stats.draft_ms += draft_ms;
+            round_verify_ms += verify_ms;
+        }
+    }
+    state.stats.verify_ms += round_verify_ms;
+    state.stats.verify_rounds += 1;
+    state.stats.total_emitted += emitted;
+
+    let summary = SpecRoundSummary {
+        used_lookup: burst.used_lookup,
+        planned_k: burst.planned_k,
+        k: burst.k,
+        accepted: v.accepted,
+        all_accepted: v.all_accepted,
+        draft_ms: round_draft_ms,
+        verify_ms: round_verify_ms,
+    };
+    session.on_spec_round_complete(&summary, state.stats);
+    if let Some(gate) = roofline_gate {
+        gate.observe_spec_round(round_draft_ms, round_verify_ms, emitted);
+    }
+    if emitted > 0 {
+        if !on_batch(&state.generated[gen_before..]) {
+            state.stats.cancelled = true;
+            return Ok(true);
+        }
+        session.on_batch_emitted(emitted);
+    }
+    Ok(v.hit_eos)
+}
+
+fn execute_target_only_step<S, F>(
+    session: &mut S,
+    idx: &mut SpecIndexes<'_>,
+    state: &mut SpecLoopState<'_>,
+    max_ctx: usize,
+    roofline_gate: Option<&mut RooflineCostGate>,
+    on_batch: &mut F,
+) -> Result<bool, EngineError>
+where
+    S: SpecSession,
+    F: FnMut(&[i32]) -> bool,
+{
+    let greedy = state.sampler.is_none();
+    let tv0 = Instant::now();
+    let next_tok = session.decode_target_only_step(
+        state.cur_tok,
+        state.cur_pos,
+        state.sampler.as_deref_mut(),
+        state.recent,
+    )?;
+    let step_ms = ms_since(tv0);
+    idx.emit(state.generated, state.recent, !greedy, next_tok);
+    state.cur_tok = next_tok;
+    state.cur_pos += 1;
+    state.stats.verify_ms += step_ms;
+    state.stats.verify_rounds += 1;
+    state.stats.total_emitted += 1;
+    session.on_target_only_step(step_ms, next_tok, state.cur_pos, state.stats);
+    if let Some(gate) = roofline_gate {
+        gate.observe_decode_round(step_ms);
+    }
+    let hit_eos = state.stops.contains(next_tok);
+    if !on_batch(&[next_tok]) {
+        state.stats.cancelled = true;
+        return Ok(true);
+    }
+    session.on_batch_emitted(1);
+    if hit_eos || state.generated.len() >= state.max_gen || state.cur_pos >= max_ctx {
+        return Ok(true);
+    }
+    session.on_target_only_continue(next_tok)?;
+    Ok(false)
+}
+
 /// Unified lossless speculative decoding loop shared across runners.
 ///
 /// Consolidates yield checks, optional [`RooflineCostGate`] negative-speedup bypass,
@@ -997,12 +1141,13 @@ where
     F: FnMut(&[i32]) -> bool,
     Y: FnMut() -> bool,
 {
-    let greedy = state.sampler.is_none();
     let max_ctx = session.max_ctx();
-    let mut batch = [0i32; MAX_VERIFY_M];
-    let mut ddists = [DraftDist::default(); MAX_VERIFY_M];
-    let mut vvals = [0.0f32; MAX_VERIFY_M * LM_VERIFY_TOPK];
-    let mut vids = [0i32; MAX_VERIFY_M * LM_VERIFY_TOPK];
+    let mut scratch = SpecLoopScratch {
+        batch: [0i32; MAX_VERIFY_M],
+        ddists: [DraftDist::default(); MAX_VERIFY_M],
+        vvals: [0.0f32; MAX_VERIFY_M * LM_VERIFY_TOPK],
+        vids: [0i32; MAX_VERIFY_M * LM_VERIFY_TOPK],
+    };
 
     while state.generated.len() < state.max_gen && state.cur_pos < max_ctx {
         if should_yield() {
@@ -1025,124 +1170,37 @@ where
                 idx,
                 sampler: state.sampler.as_deref_mut(),
                 recent: state.recent,
-                batch: &mut batch,
-                ddists: &mut ddists,
+                batch: &mut scratch.batch,
+                ddists: &mut scratch.ddists,
             };
             session.draft_round(&mut dctx)?
         } else {
             None
         };
-        let mut round_draft_ms = ms_since(td0);
+        let round_draft_ms = ms_since(td0);
 
-        if let Some(burst) = drafted {
-            debug_assert!((1..MAX_VERIFY_M).contains(&burst.k));
-            state.stats.draft_ms += round_draft_ms;
-            let vm = burst.k + 1;
-            let tv0 = Instant::now();
-            session.verify_batch(
-                &batch[..vm],
-                state.cur_pos,
-                greedy,
-                &mut vvals[..vm * LM_VERIFY_TOPK],
-                &mut vids[..vm * LM_VERIFY_TOPK],
-            )?;
-            let gen_before = state.generated.len();
-            let pos_before = state.cur_pos;
-            let v = verify_round(
+        let should_break = if let Some(burst) = drafted {
+            execute_spec_burst(
+                session,
                 idx,
-                burst.k,
-                &batch,
-                &vvals[..vm * LM_VERIFY_TOPK],
-                &vids[..vm * LM_VERIFY_TOPK],
-                &ddists,
-                state.sampler.as_deref_mut(),
-                state.recent,
-                state.generated,
-                state.max_gen,
-                state.stops,
-                state.cur_tok,
-            );
-            let mut round_verify_ms = ms_since(tv0);
-            state.cur_tok = v.cur_tok;
-            let emitted = state.generated.len() - gen_before;
-            state.cur_pos += emitted;
-
-            let tc0 = Instant::now();
-            let accounting = session.commit_or_rollback(&VerifyCommit {
-                pos_before,
-                emitted_tokens: &state.generated[gen_before..],
-                k: burst.k,
-                used_lookup: burst.used_lookup,
-            })?;
-            match accounting {
-                CommitAccounting::VerifyAll => {
-                    round_verify_ms += ms_since(tc0);
-                }
-                CommitAccounting::Split {
-                    draft_ms,
-                    verify_ms,
-                } => {
-                    round_draft_ms += draft_ms;
-                    state.stats.draft_ms += draft_ms;
-                    round_verify_ms += verify_ms;
-                }
-            }
-            state.stats.verify_ms += round_verify_ms;
-            state.stats.verify_rounds += 1;
-            state.stats.total_emitted += emitted;
-
-            let summary = SpecRoundSummary {
-                used_lookup: burst.used_lookup,
-                planned_k: burst.planned_k,
-                k: burst.k,
-                accepted: v.accepted,
-                all_accepted: v.all_accepted,
-                draft_ms: round_draft_ms,
-                verify_ms: round_verify_ms,
-            };
-            session.on_spec_round_complete(&summary, state.stats);
-            if let Some(gate) = roofline_gate.as_deref_mut() {
-                gate.observe_spec_round(round_draft_ms, round_verify_ms, emitted);
-            }
-            if emitted > 0 {
-                if !on_batch(&state.generated[gen_before..]) {
-                    state.stats.cancelled = true;
-                    break;
-                }
-                session.on_batch_emitted(emitted);
-            }
-            if v.hit_eos {
-                break;
-            }
+                state,
+                &mut scratch,
+                (burst, round_draft_ms),
+                roofline_gate.as_deref_mut(),
+                &mut on_batch,
+            )?
         } else {
-            let tv0 = Instant::now();
-            let next_tok = session.decode_target_only_step(
-                state.cur_tok,
-                state.cur_pos,
-                state.sampler.as_deref_mut(),
-                state.recent,
-            )?;
-            let step_ms = ms_since(tv0);
-            idx.emit(state.generated, state.recent, !greedy, next_tok);
-            state.cur_tok = next_tok;
-            state.cur_pos += 1;
-            state.stats.verify_ms += step_ms;
-            state.stats.verify_rounds += 1;
-            state.stats.total_emitted += 1;
-            session.on_target_only_step(step_ms, next_tok, state.cur_pos, state.stats);
-            if let Some(gate) = roofline_gate.as_deref_mut() {
-                gate.observe_decode_round(step_ms);
-            }
-            let hit_eos = state.stops.contains(next_tok);
-            if !on_batch(&[next_tok]) {
-                state.stats.cancelled = true;
-                break;
-            }
-            session.on_batch_emitted(1);
-            if hit_eos || state.generated.len() >= state.max_gen || state.cur_pos >= max_ctx {
-                break;
-            }
-            session.on_target_only_continue(next_tok)?;
+            execute_target_only_step(
+                session,
+                idx,
+                state,
+                max_ctx,
+                roofline_gate.as_deref_mut(),
+                &mut on_batch,
+            )?
+        };
+        if should_break {
+            break;
         }
     }
 

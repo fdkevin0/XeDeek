@@ -44,8 +44,7 @@ pub(crate) fn prefill_impl(
         "HybridMoeTarget",
         prompt_ids,
         pos_start,
-        max_ctx,
-        chunk_m,
+        (max_ctx, chunk_m),
         compute_last,
         want_logits,
         |chunk, pos, comp_last, logits| {

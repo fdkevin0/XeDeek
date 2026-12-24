@@ -409,8 +409,7 @@ fn emit_swaps(
     st: &LayerState,
     mode: SwapMode,
     max_swaps: usize,
-    cold_buf: &mut Vec<Candidate>,
-    hot_buf: &mut Vec<Candidate>,
+    (cold_buf, hot_buf): (&mut Vec<Candidate>, &mut Vec<Candidate>),
     out_swaps: &mut Vec<SwapDecision>,
 ) {
     cold_buf.clear();
@@ -800,8 +799,7 @@ impl ExpertResidencyTracker {
                 respect_cooldown: true,
             },
             self.cfg.max_swaps_per_rebalance,
-            &mut self.cold_buf,
-            &mut self.hot_buf,
+            (&mut self.cold_buf, &mut self.hot_buf),
             out_swaps,
         );
         Ok(())
@@ -829,8 +827,7 @@ impl ExpertResidencyTracker {
             st,
             SwapMode::for_prompt_hot_fill(st, from_sketch),
             max_swaps.min(st.hot_capacity as usize),
-            &mut self.cold_buf,
-            &mut self.hot_buf,
+            (&mut self.cold_buf, &mut self.hot_buf),
             out_swaps,
         );
         if !out_swaps.is_empty() {

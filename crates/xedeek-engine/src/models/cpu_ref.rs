@@ -115,16 +115,8 @@ impl SplitMix64 {
     }
 }
 
-/// Writes a self-contained miniature HuggingFace checkpoint (`config.json` + `model.safetensors`)
-/// readable by [`xedeek_hf::inspect_hf_dir`] and [`CpuRefCausalTarget::from_hf_dir`].
-pub fn write_synthetic_hf_dir(
-    dir: &Path,
-    cfg: &TinyRefConfig,
-    seed: u64,
-) -> Result<(), EngineError> {
-    fs::create_dir_all(dir)?;
-
-    let config_json = format!(
+fn format_synthetic_config_json(cfg: &TinyRefConfig) -> String {
+    format!(
         concat!(
             "{{\n",
             "  \"architectures\": [\"Qwen3ForCausalLM\"],\n",
@@ -153,8 +145,18 @@ pub fn write_synthetic_hf_dir(
         cfg.rms_norm_eps,
         cfg.rope_theta,
         cfg.tie_word_embeddings,
-    );
-    fs::write(dir.join("config.json"), config_json)?;
+    )
+}
+
+/// Writes a self-contained miniature HuggingFace checkpoint (`config.json` + `model.safetensors`)
+/// readable by [`xedeek_hf::inspect_hf_dir`] and [`CpuRefCausalTarget::from_hf_dir`].
+pub fn write_synthetic_hf_dir(
+    dir: &Path,
+    cfg: &TinyRefConfig,
+    seed: u64,
+) -> Result<(), EngineError> {
+    fs::create_dir_all(dir)?;
+    fs::write(dir.join("config.json"), format_synthetic_config_json(cfg))?;
 
     let mut builder = FixtureBuilder {
         rng: SplitMix64(seed),
@@ -402,6 +404,71 @@ pub struct CpuRefCausalTarget {
     lookup: PromptLookupIndex,
 }
 
+fn load_cpu_layer_weights(
+    loader: &SafetensorsLoader,
+    cfg: &ModelConfig,
+    layer_prefix: &str,
+    l: usize,
+) -> Result<CpuLayerWeights, EngineError> {
+    let hidden = cfg.hidden_size as usize;
+    let q_dim = (cfg.num_attention_heads * cfg.head_dim) as usize;
+    let kv_dim = (cfg.num_key_value_heads * cfg.head_dim) as usize;
+    let inter = cfg.intermediate_size as usize;
+    let head_dim = cfg.head_dim as usize;
+    let p = format!("{layer_prefix}{l}");
+    let q_norm = if cfg.has_qk_norm {
+        Some(load_checked(
+            loader,
+            &format!("{p}.self_attn.q_norm.weight"),
+            head_dim,
+        )?)
+    } else {
+        None
+    };
+    let k_norm = if cfg.has_qk_norm {
+        Some(load_checked(
+            loader,
+            &format!("{p}.self_attn.k_norm.weight"),
+            head_dim,
+        )?)
+    } else {
+        None
+    };
+    Ok(CpuLayerWeights {
+        input_norm: load_checked(loader, &format!("{p}.input_layernorm.weight"), hidden)?,
+        q_proj: load_checked(
+            loader,
+            &format!("{p}.self_attn.q_proj.weight"),
+            q_dim * hidden,
+        )?,
+        k_proj: load_checked(
+            loader,
+            &format!("{p}.self_attn.k_proj.weight"),
+            kv_dim * hidden,
+        )?,
+        v_proj: load_checked(
+            loader,
+            &format!("{p}.self_attn.v_proj.weight"),
+            kv_dim * hidden,
+        )?,
+        o_proj: load_checked(
+            loader,
+            &format!("{p}.self_attn.o_proj.weight"),
+            hidden * q_dim,
+        )?,
+        q_norm,
+        k_norm,
+        post_attn_norm: load_checked(
+            loader,
+            &format!("{p}.post_attention_layernorm.weight"),
+            hidden,
+        )?,
+        gate_proj: load_checked(loader, &format!("{p}.mlp.gate_proj.weight"), inter * hidden)?,
+        up_proj: load_checked(loader, &format!("{p}.mlp.up_proj.weight"), inter * hidden)?,
+        down_proj: load_checked(loader, &format!("{p}.mlp.down_proj.weight"), hidden * inter)?,
+    })
+}
+
 impl CpuRefCausalTarget {
     /// Inspects and loads a miniature dense HuggingFace Safetensors directory into CPU memory.
     pub fn from_hf_dir(dir: &Path, max_ctx: usize, max_batch: usize) -> Result<Self, EngineError> {
@@ -413,74 +480,16 @@ impl CpuRefCausalTarget {
         let hidden = cfg.hidden_size as usize;
         let vocab = cfg.vocab_size as usize;
         let n_layers = cfg.num_hidden_layers as usize;
-        let q_dim = (cfg.num_attention_heads * cfg.head_dim) as usize;
-        let kv_dim = (cfg.num_key_value_heads * cfg.head_dim) as usize;
-        let inter = cfg.intermediate_size as usize;
-        let head_dim = cfg.head_dim as usize;
 
         let embed_tokens = load_checked(&loader, "model.embed_tokens.weight", vocab * hidden)?;
         let mut layers = Vec::with_capacity(n_layers);
         for l in 0..n_layers {
-            let p = format!("{}{l}", manifest.layer_prefix);
-            let q_norm = if cfg.has_qk_norm {
-                Some(load_checked(
-                    &loader,
-                    &format!("{p}.self_attn.q_norm.weight"),
-                    head_dim,
-                )?)
-            } else {
-                None
-            };
-            let k_norm = if cfg.has_qk_norm {
-                Some(load_checked(
-                    &loader,
-                    &format!("{p}.self_attn.k_norm.weight"),
-                    head_dim,
-                )?)
-            } else {
-                None
-            };
-            layers.push(CpuLayerWeights {
-                input_norm: load_checked(&loader, &format!("{p}.input_layernorm.weight"), hidden)?,
-                q_proj: load_checked(
-                    &loader,
-                    &format!("{p}.self_attn.q_proj.weight"),
-                    q_dim * hidden,
-                )?,
-                k_proj: load_checked(
-                    &loader,
-                    &format!("{p}.self_attn.k_proj.weight"),
-                    kv_dim * hidden,
-                )?,
-                v_proj: load_checked(
-                    &loader,
-                    &format!("{p}.self_attn.v_proj.weight"),
-                    kv_dim * hidden,
-                )?,
-                o_proj: load_checked(
-                    &loader,
-                    &format!("{p}.self_attn.o_proj.weight"),
-                    hidden * q_dim,
-                )?,
-                q_norm,
-                k_norm,
-                post_attn_norm: load_checked(
-                    &loader,
-                    &format!("{p}.post_attention_layernorm.weight"),
-                    hidden,
-                )?,
-                gate_proj: load_checked(
-                    &loader,
-                    &format!("{p}.mlp.gate_proj.weight"),
-                    inter * hidden,
-                )?,
-                up_proj: load_checked(&loader, &format!("{p}.mlp.up_proj.weight"), inter * hidden)?,
-                down_proj: load_checked(
-                    &loader,
-                    &format!("{p}.mlp.down_proj.weight"),
-                    hidden * inter,
-                )?,
-            });
+            layers.push(load_cpu_layer_weights(
+                &loader,
+                &cfg,
+                &manifest.layer_prefix,
+                l,
+            )?);
         }
         let final_norm = load_checked(&loader, "model.norm.weight", hidden)?;
         let lm_head = if cfg.tie_word_embeddings || !loader.has("lm_head.weight") {
@@ -704,41 +713,13 @@ impl CpuRefCausalTarget {
             slot_state.k[layer_idx].extend_from_slice(&k);
             slot_state.v[layer_idx].extend_from_slice(&v);
 
-            let k_cache = &slot_state.k[layer_idx];
-            let v_cache = &slot_state.v[layer_idx];
-            let seq_len = pos + 1;
-            let group = (n_heads / n_kv_heads).max(1);
-            let scale = 1.0 / (head_dim as f32).sqrt();
-            let mut scores = vec![0.0f32; seq_len];
-
-            for h in 0..n_heads {
-                let kvh = h / group;
-                let q_head = &q[h * head_dim..(h + 1) * head_dim];
-                let mut max_score = f32::NEG_INFINITY;
-                for (t, slot_score) in scores.iter_mut().enumerate() {
-                    let k_off = t * kv_dim + kvh * head_dim;
-                    let s = dot(q_head, &k_cache[k_off..k_off + head_dim]) * scale;
-                    *slot_score = s;
-                    if s > max_score {
-                        max_score = s;
-                    }
-                }
-                let mut denom = 0.0f32;
-                for s in &mut scores {
-                    *s = (*s - max_score).exp();
-                    denom += *s;
-                }
-                let inv_denom = 1.0 / denom;
-                let out_head = &mut attn_out[h * head_dim..(h + 1) * head_dim];
-                out_head.fill(0.0);
-                for (t, &w) in scores.iter().enumerate() {
-                    let p = w * inv_denom;
-                    let v_off = t * kv_dim + kvh * head_dim;
-                    for d in 0..head_dim {
-                        out_head[d] += p * v_cache[v_off + d];
-                    }
-                }
-            }
+            cpu_gqa_attention(
+                &q,
+                &slot_state.k[layer_idx],
+                &slot_state.v[layer_idx],
+                &mut attn_out,
+                (n_heads, n_kv_heads, head_dim, pos + 1),
+            );
 
             matvec(
                 &layer.o_proj,
@@ -799,6 +780,188 @@ impl CpuRefCausalTarget {
         }
         self.slots[0] = saved_kv;
         Ok(batch)
+    }
+
+    fn prefill_initial_spec_token(
+        &mut self,
+        req: &GenerateRequest,
+        restore: &PrefixRestore,
+        sampler: &mut Option<xedeek_runtime::sampler::TokenSampler>,
+        recent: &mut Vec<i32>,
+    ) -> Result<i32, EngineError> {
+        let prompt_ids = &req.prompt_ids;
+        let greedy = req.sampling.is_pure_greedy();
+        if let Some(exact) = restore.exact_next_token.filter(|_| greedy) {
+            return Ok(exact);
+        }
+        let cps = build_checkpoints(prompt_ids.len(), restore.cached_tokens, 0, &req.cache_plan);
+        let mut off = restore.cached_tokens;
+        for &cp in &cps {
+            if cp > off && cp < prompt_ids.len() {
+                self.prefill(&prompt_ids[off..cp], off, false, false)?;
+                let _ = self.save_prefix_checkpoint(&prompt_ids[..cp]);
+                off = cp;
+            }
+        }
+        let (argmax, logits) = self.prefill(&prompt_ids[off..], off, true, sampler.is_some())?;
+        let _ = self.save_prefix_checkpoint(prompt_ids);
+        Ok(match (sampler.as_mut(), logits) {
+            (Some(smp), Some(mut l)) => {
+                let tok = smp.sample(&mut l, recent);
+                recent.push(tok);
+                tok
+            }
+            _ => argmax,
+        })
+    }
+
+    fn run_shadow_spec_loop(
+        &mut self,
+        ctx: &mut ShadowSpecLoopCtx<'_, '_, '_>,
+        on_batch: &mut dyn FnMut(&[i32]) -> bool,
+    ) -> Result<(), EngineError> {
+        let mut vvals = [0.0f32; MAX_VERIFY_M * LM_VERIFY_TOPK];
+        let mut vids = [0i32; MAX_VERIFY_M * LM_VERIFY_TOPK];
+        let mut ddists = [DraftDist::default(); 8];
+        let mut round = 0usize;
+
+        while ctx.generated.len() < ctx.max_gen && ctx.cur_pos < self.max_ctx {
+            let max_rem = (ctx.max_gen - ctx.generated.len()).min(self.max_ctx - ctx.cur_pos);
+            let k = ctx.draft_k.min(max_rem.saturating_sub(1));
+            if k == 0 {
+                let (argmax, logits) =
+                    self.decode_one(ctx.cur_tok, ctx.cur_pos, ctx.sampler.is_some())?;
+                let next = match (ctx.sampler.as_mut(), logits) {
+                    (Some(smp), Some(mut l)) => smp.sample(&mut l, ctx.recent),
+                    _ => argmax,
+                };
+                ctx.idx
+                    .emit(ctx.generated, ctx.recent, ctx.sampler.is_some(), next);
+                ctx.cur_tok = next;
+                ctx.cur_pos += 1;
+                if !on_batch(&[next]) || ctx.stops.contains(next) {
+                    break;
+                }
+                continue;
+            }
+
+            round += 1;
+            let mut batch = [0i32; 8];
+            let lookup_k =
+                ctx.idx
+                    .lookup_draft(k, max_rem, ctx.cur_tok, &mut batch, &mut ddists, ctx.greedy);
+            let (used_lookup, burst_k) = if lookup_k > 0 {
+                (true, lookup_k)
+            } else {
+                let corrupt = (ctx.corrupt_period > 0 && round.is_multiple_of(ctx.corrupt_period))
+                    .then_some(ctx.corrupt_slot.min(k - 1));
+                batch = self.draft_shadow_tokens(ctx.cur_tok, ctx.cur_pos, k, corrupt)?;
+                if !ctx.greedy {
+                    for (d, &t) in ddists.iter_mut().zip(&batch[1..=k]) {
+                        *d = DraftDist::point_mass(t);
+                    }
+                }
+                (false, k)
+            };
+
+            let verify_len = burst_k + 1;
+            let tv0 = Instant::now();
+            self.verify_batch_topk64(
+                &batch[..verify_len],
+                ctx.cur_pos,
+                &[],
+                false,
+                &mut vvals[..verify_len * LM_VERIFY_TOPK],
+                &mut vids[..verify_len * LM_VERIFY_TOPK],
+            )?;
+            ctx.stats.verify_ms += ms_since(tv0);
+            ctx.stats.verify_rounds += 1;
+
+            let before = ctx.generated.len();
+            let v = verify_round(
+                ctx.idx,
+                burst_k,
+                &batch,
+                &vvals,
+                &vids,
+                &ddists,
+                ctx.sampler.as_mut(),
+                ctx.recent,
+                ctx.generated,
+                ctx.max_gen,
+                ctx.stops,
+                ctx.cur_tok,
+            );
+            let emitted = ctx.generated.len() - before;
+            self.commit_verify(v.accepted + 1)?;
+            record_draft_round_stats(ctx.stats, used_lookup, burst_k, v.accepted);
+            ctx.cur_tok = v.cur_tok;
+            ctx.cur_pos += emitted;
+
+            if !on_batch(&ctx.generated[before..]) || v.hit_eos {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct ShadowSpecLoopCtx<'a, 'b, 'c> {
+    draft_k: usize,
+    corrupt_period: usize,
+    corrupt_slot: usize,
+    greedy: bool,
+    max_gen: usize,
+    stops: xedeek_runtime::api::StopTokens<'a>,
+    cur_tok: i32,
+    cur_pos: usize,
+    idx: &'b mut SpecIndexes<'c>,
+    sampler: &'b mut Option<xedeek_runtime::sampler::TokenSampler>,
+    recent: &'b mut Vec<i32>,
+    generated: &'b mut Vec<i32>,
+    stats: &'b mut SpeculativeStats,
+}
+
+fn cpu_gqa_attention(
+    q: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    attn_out: &mut [f32],
+    dims: (usize, usize, usize, usize),
+) {
+    let (n_heads, n_kv_heads, head_dim, seq_len) = dims;
+    let kv_dim = n_kv_heads * head_dim;
+    let group = (n_heads / n_kv_heads).max(1);
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let mut scores = vec![0.0f32; seq_len];
+
+    for h in 0..n_heads {
+        let kvh = h / group;
+        let q_head = &q[h * head_dim..(h + 1) * head_dim];
+        let mut max_score = f32::NEG_INFINITY;
+        for (t, slot_score) in scores.iter_mut().enumerate() {
+            let k_off = t * kv_dim + kvh * head_dim;
+            let s = dot(q_head, &k_cache[k_off..k_off + head_dim]) * scale;
+            *slot_score = s;
+            if s > max_score {
+                max_score = s;
+            }
+        }
+        let mut denom = 0.0f32;
+        for s in &mut scores {
+            *s = (*s - max_score).exp();
+            denom += *s;
+        }
+        let inv_denom = 1.0 / denom;
+        let out_head = &mut attn_out[h * head_dim..(h + 1) * head_dim];
+        out_head.fill(0.0);
+        for (t, &w) in scores.iter().enumerate() {
+            let p = w * inv_denom;
+            let v_off = t * kv_dim + kvh * head_dim;
+            for d in 0..head_dim {
+                out_head[d] += p * v_cache[v_off + d];
+            }
+        }
     }
 }
 
@@ -954,32 +1117,8 @@ impl CausalTarget for CpuRefCausalTarget {
         let tp0 = Instant::now();
         let mut sampler = new_sampler(req);
         let mut recent = initial_recent(prompt_ids, &req.sampling, max_gen);
-
-        let cur_tok_init = if let Some(exact) = restore.exact_next_token.filter(|_| greedy) {
-            exact
-        } else {
-            let cps =
-                build_checkpoints(prompt_ids.len(), restore.cached_tokens, 0, &req.cache_plan);
-            let mut off = restore.cached_tokens;
-            for &cp in &cps {
-                if cp > off && cp < prompt_ids.len() {
-                    self.prefill(&prompt_ids[off..cp], off, false, false)?;
-                    let _ = self.save_prefix_checkpoint(&prompt_ids[..cp]);
-                    off = cp;
-                }
-            }
-            let (argmax, logits) =
-                self.prefill(&prompt_ids[off..], off, true, sampler.is_some())?;
-            let _ = self.save_prefix_checkpoint(prompt_ids);
-            match (sampler.as_mut(), logits) {
-                (Some(smp), Some(mut l)) => {
-                    let tok = smp.sample(&mut l, &recent);
-                    recent.push(tok);
-                    tok
-                }
-                _ => argmax,
-            }
-        };
+        let cur_tok_init =
+            self.prefill_initial_spec_token(req, &restore, &mut sampler, &mut recent)?;
         let prefill_ms = ms_since(tp0);
 
         let mut lookup = std::mem::take(&mut self.lookup);
@@ -1006,86 +1145,22 @@ impl CausalTarget for CpuRefCausalTarget {
         }
 
         let t_dec = Instant::now();
-        let mut cur_tok = cur_tok_init;
-        let mut cur_pos = prompt_ids.len();
-        let mut vvals = [0.0f32; MAX_VERIFY_M * LM_VERIFY_TOPK];
-        let mut vids = [0i32; MAX_VERIFY_M * LM_VERIFY_TOPK];
-        let mut ddists = [DraftDist::default(); 8];
-        let mut round = 0usize;
-
-        while generated.len() < max_gen && cur_pos < self.max_ctx {
-            let max_rem = (max_gen - generated.len()).min(self.max_ctx - cur_pos);
-            let k = draft_k.min(max_rem.saturating_sub(1));
-            if k == 0 {
-                let (argmax, logits) = self.decode_one(cur_tok, cur_pos, sampler.is_some())?;
-                let next = match (sampler.as_mut(), logits) {
-                    (Some(smp), Some(mut l)) => smp.sample(&mut l, &recent),
-                    _ => argmax,
-                };
-                idx.emit(&mut generated, &mut recent, sampler.is_some(), next);
-                cur_tok = next;
-                cur_pos += 1;
-                if !on_batch(&[next]) || stops.contains(next) {
-                    break;
-                }
-                continue;
-            }
-
-            round += 1;
-            let mut batch = [0i32; 8];
-            let lookup_k = idx.lookup_draft(k, max_rem, cur_tok, &mut batch, &mut ddists, greedy);
-            let (used_lookup, burst_k) = if lookup_k > 0 {
-                (true, lookup_k)
-            } else {
-                let corrupt = (corrupt_period > 0 && round.is_multiple_of(corrupt_period))
-                    .then_some(corrupt_slot.min(k - 1));
-                batch = self.draft_shadow_tokens(cur_tok, cur_pos, k, corrupt)?;
-                if !greedy {
-                    for (d, &t) in ddists.iter_mut().zip(&batch[1..=k]) {
-                        *d = DraftDist::point_mass(t);
-                    }
-                }
-                (false, k)
-            };
-
-            let verify_len = burst_k + 1;
-            let tv0 = Instant::now();
-            self.verify_batch_topk64(
-                &batch[..verify_len],
-                cur_pos,
-                &[],
-                false,
-                &mut vvals[..verify_len * LM_VERIFY_TOPK],
-                &mut vids[..verify_len * LM_VERIFY_TOPK],
-            )?;
-            stats.verify_ms += ms_since(tv0);
-            stats.verify_rounds += 1;
-
-            let before = generated.len();
-            let v = verify_round(
-                &mut idx,
-                burst_k,
-                &batch,
-                &vvals,
-                &vids,
-                &ddists,
-                sampler.as_mut(),
-                &mut recent,
-                &mut generated,
-                max_gen,
-                stops,
-                cur_tok,
-            );
-            let emitted = generated.len() - before;
-            self.commit_verify(v.accepted + 1)?;
-            record_draft_round_stats(&mut stats, used_lookup, burst_k, v.accepted);
-            cur_tok = v.cur_tok;
-            cur_pos += emitted;
-
-            if !on_batch(&generated[before..]) || v.hit_eos {
-                break;
-            }
-        }
+        let mut loop_ctx = ShadowSpecLoopCtx {
+            draft_k,
+            corrupt_period,
+            corrupt_slot,
+            greedy,
+            max_gen,
+            stops,
+            cur_tok: cur_tok_init,
+            cur_pos: prompt_ids.len(),
+            idx: &mut idx,
+            sampler: &mut sampler,
+            recent: &mut recent,
+            generated: &mut generated,
+            stats: &mut stats,
+        };
+        self.run_shadow_spec_loop(&mut loop_ctx, on_batch)?;
 
         stats.decode_ms = ms_since(t_dec);
         stats.total_emitted = generated.len();

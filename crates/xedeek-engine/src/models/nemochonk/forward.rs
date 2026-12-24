@@ -1,11 +1,12 @@
 //! Hybrid GPU-hot + CPU-cold forward pass (decode `M=1`, chunked prefill `M<=128`,
 //! Shortcut MoE overlap with GPU mixer, and embedded Depth-3 MoE MTP) for [`NemoChonkTarget`].
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use bytemuck::{cast_slice, cast_slice_mut};
 use xedeek_core::quant::mxfp4::Mxfp4G32Spec;
-use xedeek_core::{NemoChonkFfnKind, NemoChonkMixerKind};
+use xedeek_core::{ModelConfig, NemoChonkFfnKind, NemoChonkMixerKind};
 use xedeek_cpu_moe::{Mxfp4Relu2ExpertView, Mxfp4Relu2Group};
 use xedeek_l0::event::ROUTE_SPIN_BUDGET_US;
 use xedeek_l0::{
@@ -17,52 +18,52 @@ use xedeek_l0::{
 };
 
 use crate::causal_target::PrefixRestore;
-use crate::flash_next::moe_exec::{partition_m1_routes, GroupedMoeRoutes};
+use crate::flash_next::moe_exec::{
+    partition_m1_routes, GroupedHotCsr, GroupedMoeRoutes, M1RouteSplit,
+};
 use crate::models::causal::{rmsnorm_f16, run_prefill_chunks, update_l1_cached_tokens};
 use crate::models::loader::stage_embed_to_dev;
 use crate::models::nvme_cache::l1_lcp_prefix_len;
 use crate::EngineError;
 
 use super::state::{
-    ColdMxfp4Layer, DsaWeights, GdpWeights, MoeWeights, NemoChonkBlockProbe, NemoChonkProbeOutput,
-    NemoChonkTarget, NEMOCHONK_DSA_MAX_SPLITS,
+    ColdMxfp4Layer, DenseFfnWeights, DsaWeights, GdpWeights, MoeWeights, NemoChonkBlockProbe,
+    NemoChonkBlockWeights, NemoChonkProbeOutput, NemoChonkTarget, NemoChonkWorkspace, WideResConn,
+    NEMOCHONK_DSA_MAX_SPLITS,
 };
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "dispatches GDP conv1d + Householder=3 recurrence + wo projection"
-)]
-fn run_gdp_mixer(
-    catalog: &KernelCatalog,
-    list: &mut ImmediateList,
-    gdp: &GdpWeights,
-    d_in: u64,
-    d_qkv: u64,
-    d_qkv_conv: u64,
-    d_dbg: u64,
-    d_mid: u64,
-    d_out: u64,
-    state_snaps: Option<u64>,
+struct GdpMixerParams {
     m: i32,
     pos_start: i32,
     gdp_heads: i32,
     norm_eps: f32,
+    state_snaps: Option<u64>,
+}
+
+fn run_gdp_mixer(
+    catalog: &KernelCatalog,
+    list: &mut ImmediateList,
+    gdp: &GdpWeights,
+    ws: &NemoChonkWorkspace,
+    p: &GdpMixerParams,
 ) -> Result<(), EngineError> {
     let gdn = GdnKernels::new(catalog);
     let nc = NemoChonkKernels::new(catalog);
-    gdp.wqkv.linear_f16(catalog, list, d_in, d_qkv, m)?;
-    gdp.w_dbg.linear_f16(catalog, list, d_in, d_dbg, m)?;
+    gdp.wqkv
+        .linear_f16(catalog, list, ws.d_attn_in.addr, ws.d_qkv.addr, p.m)?;
+    gdp.w_dbg
+        .linear_f16(catalog, list, ws.d_attn_in.addr, ws.d_dbg.addr, p.m)?;
     gdn.gdn_conv1d_silu(
         list,
         &GdnConv1dArgs {
-            qkv_in: d_qkv,
+            qkv_in: ws.d_qkv.addr,
             conv_w: gdp.qkv_conv_w.addr,
             conv_bias: None,
             conv_state: gdp.conv_state.addr,
-            qkv_out: d_qkv_conv,
-            m,
-            channels: gdp_heads * 704,
-            ring_pos_imm: pos_start,
+            qkv_out: ws.d_qkv_conv.addr,
+            m: p.m,
+            channels: p.gdp_heads * 704,
+            ring_pos_imm: p.pos_start,
             ring_pos_dev: None,
         },
         None,
@@ -71,74 +72,82 @@ fn run_gdp_mixer(
     nc.gdp_step(
         list,
         &NemoChonkGdpStepArgs {
-            qkv_in: d_qkv_conv,
-            dbg_in: d_dbg,
+            qkv_in: ws.d_qkv_conv.addr,
+            dbg_in: ws.d_dbg.addr,
             a_log: gdp.a_log.addr,
             dt_bias: gdp.dt_bias.addr,
             o_norm_w: gdp.o_norm.addr,
             state: gdp.rec_state.addr,
-            out: d_mid,
-            m,
-            n_heads: gdp_heads,
-            norm_eps,
+            out: ws.d_mixer_mid.addr,
+            m: p.m,
+            n_heads: p.gdp_heads,
+            norm_eps: p.norm_eps,
             decay_lb: -1e30,
-            state_snaps,
+            state_snaps: p.state_snaps,
         },
         None,
         &[],
     )?;
-    gdp.wo.linear_f16(catalog, list, d_mid, d_out, m)?;
+    gdp.wo
+        .linear_f16(catalog, list, ws.d_mixer_mid.addr, ws.d_mixer_out.addr, p.m)?;
     Ok(())
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "dispatches DSA MQA-1 + Lightning Indexer KV populate + sparse/dense attention"
-)]
-pub(super) fn run_dsa_mixer(
+#[derive(Clone, Copy)]
+pub(super) struct DsaMixerParams {
+    pub(super) m: i32,
+    pub(super) pos_start: i32,
+    pub(super) dim: i32,
+    pub(super) n_heads: i32,
+    pub(super) head_dim: i32,
+    pub(super) idx_heads: i32,
+    pub(super) idx_dim: i32,
+    pub(super) idx_eps: f32,
+    pub(super) dsa_topk: i32,
+}
+
+impl DsaMixerParams {
+    pub(super) const fn from_config(cfg: &ModelConfig, m: i32, pos_start: i32) -> Self {
+        let nc = cfg.nemochonk;
+        Self {
+            m,
+            pos_start,
+            dim: cfg.hidden_size as i32,
+            n_heads: cfg.num_attention_heads as i32,
+            head_dim: cfg.head_dim as i32,
+            idx_heads: nc.dsa_idx_heads as i32,
+            idx_dim: nc.dsa_idx_head_dim as i32,
+            idx_eps: nc.dsa_idx_norm_eps,
+            dsa_topk: nc.dsa_topk as i32,
+        }
+    }
+}
+
+fn run_dsa_kv_and_indexer_k(
     catalog: &KernelCatalog,
     list: &mut ImmediateList,
     dsa: &DsaWeights,
-    d_in: u64,
-    d_qkv: u64,
-    d_idx_q_norm: u64,
-    d_idx_q: u64,
-    d_idx_k_raw: u64,
-    d_idx_w: u64,
-    d_idx_scores: u64,
-    d_idx_topk: u64,
-    d_part_o: u64,
-    d_part_ml: u64,
-    d_mid: u64,
-    d_out: u64,
-    m: i32,
-    pos_start: i32,
-    dim: i32,
-    n_heads: i32,
-    head_dim: i32,
-    idx_heads: i32,
-    idx_dim: i32,
-    idx_eps: f32,
-    dsa_topk: i32,
+    ws: &NemoChonkWorkspace,
+    p: &DsaMixerParams,
 ) -> Result<(), EngineError> {
     let nc = NemoChonkKernels::new(catalog);
-    let q_dim = n_heads * head_dim;
-    let qkv_stride = q_dim + 2 * head_dim;
-    let total_len = pos_start + m;
+    let q_dim = p.n_heads * p.head_dim;
+    let qkv_stride = q_dim + 2 * p.head_dim;
 
     // 1. QKV projection + scatter K/V into planar FP16 KV caches.
-    dsa.wqkv.linear_f16(catalog, list, d_in, d_qkv, m)?;
+    dsa.wqkv
+        .linear_f16(catalog, list, ws.d_attn_in.addr, ws.d_qkv.addr, p.m)?;
     nc.dsa_kv_scatter(
         list,
         &DsaKvScatterArgs {
-            qkv_in: d_qkv,
+            qkv_in: ws.d_qkv.addr,
             k_cache: dsa.k_cache.addr,
             v_cache: dsa.v_cache.addr,
-            m,
+            m: p.m,
             q_dim,
-            head_dim,
+            head_dim: p.head_dim,
             qkv_stride,
-            start_pos: pos_start,
+            start_pos: p.pos_start,
         },
         None,
         &[],
@@ -146,161 +155,192 @@ pub(super) fn run_dsa_mixer(
 
     // 2. Always populate indexer key cache `ik_cache[pos_start..total_len, idx_dim]` so
     //    future tokens crossing `dsa_topk` have full historical indexer keys.
-    dsa.idx_wk.linear_f16(catalog, list, d_in, d_idx_k_raw, m)?;
+    dsa.idx_wk
+        .linear_f16(catalog, list, ws.d_attn_in.addr, ws.d_idx_k_raw.addr, p.m)?;
     let ik_dst = dsa
         .ik_cache
-        .offset_bytes((pos_start as usize) * (idx_dim as usize) * 2)
+        .offset_bytes((p.pos_start as usize) * (p.idx_dim as usize) * 2)
         .addr;
     nc.layernorm_f16(
         list,
         &LayerNormF16Args {
-            x: d_idx_k_raw,
+            x: ws.d_idx_k_raw.addr,
             w: dsa.idx_k_norm_w.addr,
             b: dsa.idx_k_norm_b.addr,
             out: ik_dst,
-            m,
-            dim: idx_dim,
-            eps: idx_eps,
+            m: p.m,
+            dim: p.idx_dim,
+            eps: p.idx_eps,
         },
         None,
         &[],
     )?;
+    Ok(())
+}
 
-    // 3. Only evaluate indexer queries, scores, and radix top-K when `total_len > dsa_topk`.
-    let topk_ptr = if total_len > dsa_topk {
-        nc.layernorm_f16(
-            list,
-            &LayerNormF16Args {
-                x: d_in,
-                w: dsa.idx_q_norm_w.addr,
-                b: dsa.idx_q_norm_b.addr,
-                out: d_idx_q_norm,
-                m,
-                dim,
-                eps: idx_eps,
-            },
-            None,
-            &[],
-        )?;
-        dsa.idx_wq_b
-            .linear_f16(catalog, list, d_idx_q_norm, d_idx_q, m)?;
-        dsa.idx_weights_proj
-            .linear_f16(catalog, list, d_in, d_idx_w, m)?;
-        let inv_sqrt_hd = ((idx_heads * idx_dim) as f32).sqrt().recip();
-        nc.dsa_indexer_scores(
-            list,
-            &DsaIndexerScoresArgs {
-                iq: d_idx_q,
-                ik_cache: dsa.ik_cache.addr,
-                iw: d_idx_w,
-                scores_out: d_idx_scores,
-                q_len: m,
-                kv_len: total_len,
-                start_pos: pos_start,
-                score_stride: total_len,
-                iw_stride: ((idx_heads as usize).next_multiple_of(16)) as i32,
-                inv_sqrt_hd,
-            },
-            None,
-            &[],
-        )?;
-        nc.dsa_radix_topk(
-            list,
-            d_idx_scores,
-            d_idx_topk,
-            m,
-            pos_start,
-            total_len,
-            dsa_topk,
-            None,
-            &[],
-        )?;
-        Some(d_idx_topk)
-    } else {
-        None
-    };
+fn run_dsa_indexer_topk(
+    catalog: &KernelCatalog,
+    list: &mut ImmediateList,
+    dsa: &DsaWeights,
+    ws: &NemoChonkWorkspace,
+    p: &DsaMixerParams,
+) -> Result<Option<u64>, EngineError> {
+    let total_len = p.pos_start + p.m;
+    if total_len <= p.dsa_topk {
+        return Ok(None);
+    }
+    let nc = NemoChonkKernels::new(catalog);
+    nc.layernorm_f16(
+        list,
+        &LayerNormF16Args {
+            x: ws.d_attn_in.addr,
+            w: dsa.idx_q_norm_w.addr,
+            b: dsa.idx_q_norm_b.addr,
+            out: ws.d_idx_q_norm.addr,
+            m: p.m,
+            dim: p.dim,
+            eps: p.idx_eps,
+        },
+        None,
+        &[],
+    )?;
+    dsa.idx_wq_b
+        .linear_f16(catalog, list, ws.d_idx_q_norm.addr, ws.d_idx_q.addr, p.m)?;
+    dsa.idx_weights_proj
+        .linear_f16(catalog, list, ws.d_attn_in.addr, ws.d_idx_w.addr, p.m)?;
+    let inv_sqrt_hd = ((p.idx_heads * p.idx_dim) as f32).sqrt().recip();
+    nc.dsa_indexer_scores(
+        list,
+        &DsaIndexerScoresArgs {
+            iq: ws.d_idx_q.addr,
+            ik_cache: dsa.ik_cache.addr,
+            iw: ws.d_idx_w.addr,
+            scores_out: ws.d_idx_scores.addr,
+            q_len: p.m,
+            kv_len: total_len,
+            start_pos: p.pos_start,
+            score_stride: total_len,
+            iw_stride: ((p.idx_heads as usize).next_multiple_of(16)) as i32,
+            inv_sqrt_hd,
+        },
+        None,
+        &[],
+    )?;
+    nc.dsa_radix_topk(
+        list,
+        ws.d_idx_scores.addr,
+        ws.d_idx_topk.addr,
+        p.m,
+        p.pos_start,
+        total_len,
+        p.dsa_topk,
+        None,
+        &[],
+    )?;
+    Ok(Some(ws.d_idx_topk.addr))
+}
 
-    // 4. MQA-1 NoPE Attention (split-KV for single-token long-context decode, single-pass otherwise).
-    let eff_len = total_len.min(dsa_topk);
-    let num_splits = if m == 1 && eff_len >= 128 {
+fn run_dsa_attention_and_out(
+    catalog: &KernelCatalog,
+    list: &mut ImmediateList,
+    dsa: &DsaWeights,
+    ws: &NemoChonkWorkspace,
+    p: &DsaMixerParams,
+    topk_ptr: Option<u64>,
+) -> Result<(), EngineError> {
+    let nc = NemoChonkKernels::new(catalog);
+    let qkv_stride = p.n_heads * p.head_dim + 2 * p.head_dim;
+    let eff_len = (p.pos_start + p.m).min(p.dsa_topk);
+    let num_splits = if p.m == 1 && eff_len >= 128 {
         ((eff_len + 63) / 64).clamp(2, NEMOCHONK_DSA_MAX_SPLITS as i32)
     } else {
         1
     };
-    let scale = (head_dim as f32).sqrt().recip();
-    if num_splits == 1 {
-        nc.dsa_mqa256_fwd(
-            list,
-            &DsaMqa256FwdArgs {
-                q_in: d_qkv,
-                k_cache: dsa.k_cache.addr,
-                v_cache: dsa.v_cache.addr,
-                topk_ids: topk_ptr,
-                out: Some(d_mid),
-                partial_o: None,
-                partial_ml: None,
-                q_len: m,
-                start_pos: pos_start,
-                topk: dsa_topk,
-                q_stride: qkv_stride,
-                n_heads,
-                num_splits: 1,
-                scale,
-            },
-            None,
-            &[],
-        )?;
+    let (out, partial_o, partial_ml) = if num_splits == 1 {
+        (Some(ws.d_mixer_mid.addr), None, None)
     } else {
-        nc.dsa_mqa256_fwd(
-            list,
-            &DsaMqa256FwdArgs {
-                q_in: d_qkv,
-                k_cache: dsa.k_cache.addr,
-                v_cache: dsa.v_cache.addr,
-                topk_ids: topk_ptr,
-                out: None,
-                partial_o: Some(d_part_o),
-                partial_ml: Some(d_part_ml),
-                q_len: m,
-                start_pos: pos_start,
-                topk: dsa_topk,
-                q_stride: qkv_stride,
-                n_heads,
-                num_splits,
-                scale,
-            },
+        (
             None,
-            &[],
-        )?;
+            Some(ws.d_dsa_part_o.addr),
+            Some(ws.d_dsa_part_ml.addr),
+        )
+    };
+    nc.dsa_mqa256_fwd(
+        list,
+        &DsaMqa256FwdArgs {
+            q_in: ws.d_qkv.addr,
+            k_cache: dsa.k_cache.addr,
+            v_cache: dsa.v_cache.addr,
+            topk_ids: topk_ptr,
+            out,
+            partial_o,
+            partial_ml,
+            q_len: p.m,
+            start_pos: p.pos_start,
+            topk: p.dsa_topk,
+            q_stride: qkv_stride,
+            n_heads: p.n_heads,
+            num_splits,
+            scale: (p.head_dim as f32).sqrt().recip(),
+        },
+        None,
+        &[],
+    )?;
+    if num_splits > 1 {
         nc.dsa_mqa256_split_reduce(
             list,
-            d_part_o,
-            d_part_ml,
-            d_mid,
-            m,
-            n_heads,
+            ws.d_dsa_part_o.addr,
+            ws.d_dsa_part_ml.addr,
+            ws.d_mixer_mid.addr,
+            p.m,
+            p.n_heads,
             num_splits,
             None,
             &[],
         )?;
     }
-    dsa.wo.linear_f16(catalog, list, d_mid, d_out, m)?;
+    dsa.wo
+        .linear_f16(catalog, list, ws.d_mixer_mid.addr, ws.d_mixer_out.addr, p.m)?;
     Ok(())
 }
 
-fn make_expert_view(
-    cold: &ColdMxfp4Layer,
-    eid: usize,
+pub(super) fn run_dsa_mixer(
+    catalog: &KernelCatalog,
+    list: &mut ImmediateList,
+    dsa: &DsaWeights,
+    ws: &NemoChonkWorkspace,
+    p: &DsaMixerParams,
+) -> Result<(), EngineError> {
+    run_dsa_kv_and_indexer_k(catalog, list, dsa, ws, p)?;
+    let topk_ptr = run_dsa_indexer_topk(catalog, list, dsa, ws, p)?;
+    run_dsa_attention_and_out(catalog, list, dsa, ws, p, topk_ptr)
+}
+
+#[derive(Clone, Copy)]
+struct Mxfp4LayerStrides {
     w1_qw_u32: usize,
     w1_sc_u8: usize,
     w2_qw_u32: usize,
     w2_sc_u8: usize,
-) -> Mxfp4Relu2ExpertView<'_> {
-    Mxfp4Relu2ExpertView {
-        w1_qw: &cold.w1_qw[eid * w1_qw_u32..(eid + 1) * w1_qw_u32],
-        w1_sc: &cold.w1_sc[eid * w1_sc_u8..(eid + 1) * w1_sc_u8],
-        w2_qw: &cold.w2_qw[eid * w2_qw_u32..(eid + 1) * w2_qw_u32],
-        w2_sc: &cold.w2_sc[eid * w2_sc_u8..(eid + 1) * w2_sc_u8],
+}
+
+impl Mxfp4LayerStrides {
+    const fn from_dims(latent: usize, inter: usize) -> Self {
+        Self {
+            w1_qw_u32: Mxfp4G32Spec::qweight_u32_count(inter, latent),
+            w1_sc_u8: Mxfp4G32Spec::scale_u8_count(inter, latent),
+            w2_qw_u32: Mxfp4G32Spec::qweight_u32_count(latent, inter),
+            w2_sc_u8: Mxfp4G32Spec::scale_u8_count(latent, inter),
+        }
+    }
+
+    fn expert_view<'a>(&self, cold: &'a ColdMxfp4Layer, eid: usize) -> Mxfp4Relu2ExpertView<'a> {
+        Mxfp4Relu2ExpertView {
+            w1_qw: &cold.w1_qw[eid * self.w1_qw_u32..(eid + 1) * self.w1_qw_u32],
+            w1_sc: &cold.w1_sc[eid * self.w1_sc_u8..(eid + 1) * self.w1_sc_u8],
+            w2_qw: &cold.w2_qw[eid * self.w2_qw_u32..(eid + 1) * self.w2_qw_u32],
+            w2_sc: &cold.w2_sc[eid * self.w2_sc_u8..(eid + 1) * self.w2_sc_u8],
+        }
     }
 }
 
@@ -511,8 +551,7 @@ impl NemoChonkTarget {
             "NemoChonkTarget",
             tokens,
             pos_start,
-            max_ctx,
-            chunk_m,
+            (max_ctx, chunk_m),
             compute_last,
             want_logits,
             |chunk, pos, comp_last, logits| self.forward_chunk(chunk, pos, comp_last, logits),
@@ -581,18 +620,15 @@ impl NemoChonkTarget {
         };
         let inter = self.cfg.moe_intermediate_size as usize;
         let latent = self.cfg.nemochonk.moe_latent_dim as usize;
-        let w1_qw_u32 = Mxfp4G32Spec::qweight_u32_count(inter, latent);
-        let w1_sc_u8 = Mxfp4G32Spec::scale_u8_count(inter, latent);
-        let w2_qw_u32 = Mxfp4G32Spec::qweight_u32_count(latent, inter);
-        let w2_sc_u8 = Mxfp4G32Spec::scale_u8_count(latent, inter);
+        let s = Mxfp4LayerStrides::from_dims(latent, inter);
         let eid = swap.promote_expert as usize;
         let slot = swap.vram_slot as usize;
 
         let cold = &self.cold_layers[moe_idx];
-        let b0: &[u8] = cast_slice(&cold.w1_qw[eid * w1_qw_u32..(eid + 1) * w1_qw_u32]);
-        let b1: &[u8] = &cold.w1_sc[eid * w1_sc_u8..(eid + 1) * w1_sc_u8];
-        let b2: &[u8] = cast_slice(&cold.w2_qw[eid * w2_qw_u32..(eid + 1) * w2_qw_u32]);
-        let b3: &[u8] = &cold.w2_sc[eid * w2_sc_u8..(eid + 1) * w2_sc_u8];
+        let b0: &[u8] = cast_slice(&cold.w1_qw[eid * s.w1_qw_u32..(eid + 1) * s.w1_qw_u32]);
+        let b1: &[u8] = &cold.w1_sc[eid * s.w1_sc_u8..(eid + 1) * s.w1_sc_u8];
+        let b2: &[u8] = cast_slice(&cold.w2_qw[eid * s.w2_qw_u32..(eid + 1) * s.w2_qw_u32]);
+        let b3: &[u8] = &cold.w2_sc[eid * s.w2_sc_u8..(eid + 1) * s.w2_sc_u8];
 
         let dst = self.ws.h_promo_stage.as_bytes_mut();
         let o0 = 0;
@@ -651,6 +687,469 @@ impl NemoChonkTarget {
         Ok(())
     }
 
+    /// Launches Shortcut MoE router + latent down_proj + async D2H signaling `ev_route` from `ws.d_shortcut_in`.
+    pub(super) fn dispatch_shortcut_moe_route(
+        &mut self,
+        moe: &MoeWeights,
+        m: usize,
+    ) -> Result<(), EngineError> {
+        let nc = self.cfg.nemochonk;
+        let dim = self.cfg.hidden_size as i32;
+        let latent = nc.moe_latent_dim as usize;
+        let top_k = self.cfg.num_experts_per_tok as usize;
+        let m_i32 = m as i32;
+        let nc_k = NemoChonkKernels::new(&self.catalog);
+        let list = self.runtime.compute()?;
+        nc_k.router_topk(
+            list,
+            &NemoChonkRouterArgs {
+                x: self.ws.d_shortcut_in.addr,
+                router_w: moe.router_w.addr,
+                router_bias: moe.router_bias.opt_addr(),
+                out_ids: self.ws.d_router_ids.addr,
+                out_wts: self.ws.d_router_wts.addr,
+                num_experts: self.cfg.num_experts as i32,
+                hidden: dim,
+                top_k: top_k as i32,
+                routed_scale: self.cfg.route_scale,
+                bias_in_score_space: !nc.router_bias_on_logits,
+                m: m_i32,
+            },
+            None,
+            &[],
+        )?;
+        moe.down_proj.linear_f16(
+            &self.catalog,
+            list,
+            self.ws.d_shortcut_in.addr,
+            self.ws.d_latent_in.addr,
+            m_i32,
+        )?;
+        self.ws.d_router_ids.copy_d2h(
+            &self.ws_arena,
+            list,
+            &mut self.ws.h_router_ids,
+            0,
+            m * top_k * 4,
+            None,
+            &[],
+        )?;
+        self.ws.d_router_wts.copy_d2h(
+            &self.ws_arena,
+            list,
+            &mut self.ws.h_router_wts,
+            0,
+            m * top_k * 4,
+            None,
+            &[],
+        )?;
+        self.ws.d_latent_in.copy_d2h(
+            &self.ws_arena,
+            list,
+            &mut self.ws.h_latent_in,
+            0,
+            m * latent * 2,
+            Some(&self.ws.ev_route),
+            &[],
+        )?;
+        Ok(())
+    }
+
+    /// Runs shared expert FFN (`w1 -> clamped_relu2 -> w2`) from `ws.d_ffn_in` -> `ws.d_shared_out`.
+    pub(super) fn dispatch_shared_expert_ffn(
+        &mut self,
+        moe: &MoeWeights,
+        m: usize,
+    ) -> Result<(), EngineError> {
+        let moe_inter = self.cfg.moe_intermediate_size as usize;
+        let clamp_scale = self.cfg.nemochonk.relu2_clamp_scale;
+        let m_i32 = m as i32;
+        let nc_k = NemoChonkKernels::new(&self.catalog);
+        let list = self.runtime.compute()?;
+        moe.shared_w1.linear_f16(
+            &self.catalog,
+            list,
+            self.ws.d_ffn_in.addr,
+            self.ws.d_shared_mid.addr,
+            m_i32,
+        )?;
+        nc_k.clamped_relu2_inplace(
+            list,
+            self.ws.d_shared_mid.addr,
+            (m * moe_inter) as i32,
+            clamp_scale,
+            None,
+            &[],
+        )?;
+        moe.shared_w2.linear_f16(
+            &self.catalog,
+            list,
+            self.ws.d_shared_mid.addr,
+            self.ws.d_shared_out.addr,
+            m_i32,
+        )?;
+        Ok(())
+    }
+
+    fn eval_cold_m1(
+        &mut self,
+        moe_layer_idx: usize,
+        cold_override: Option<&ColdMxfp4Layer>,
+        cold_eids: &[usize],
+        cold_wts: &[f32],
+    ) -> Result<(), EngineError> {
+        let latent = self.cfg.nemochonk.moe_latent_dim as usize;
+        let inter = self.cfg.moe_intermediate_size as usize;
+        let clamp_scale = self.cfg.nemochonk.relu2_clamp_scale;
+        let strides = Mxfp4LayerStrides::from_dims(latent, inter);
+        let cold = cold_override.unwrap_or_else(|| &self.cold_layers[moe_layer_idx]);
+        let views: Vec<Mxfp4Relu2ExpertView<'_>> = cold_eids
+            .iter()
+            .map(|&eid| strides.expert_view(cold, eid))
+            .collect();
+        let x_f16: &[u16] = cast_slice(&self.ws.h_latent_in.as_bytes()[..latent * 2]);
+        let y_f16: &mut [u16] = cast_slice_mut(&mut self.ws.h_y_cpu.as_bytes_mut()[..latent * 2]);
+        self.cpu_engine
+            .eval_mxfp4_relu2_experts_f16(
+                x_f16,
+                &views,
+                cold_wts,
+                latent,
+                inter,
+                clamp_scale,
+                y_f16,
+            )
+            .map_err(|e| EngineError::Runtime(format!("CPU MXFP4 MoE failed: {e}")))?;
+        let list = self.runtime.compute()?;
+        self.ws.d_y_cpu.copy_h2d(
+            &mut self.ws_arena,
+            list,
+            &self.ws.h_y_cpu,
+            0,
+            latent * 2,
+            None,
+            &[],
+        )?;
+        Ok(())
+    }
+
+    fn eval_hot_m1(
+        &mut self,
+        moe: &MoeWeights,
+        split: &M1RouteSplit,
+        signal_hot_for_eplb: bool,
+    ) -> Result<(), EngineError> {
+        let hot_cnt = split.hot_count();
+        let has_cold = split.cold_count() > 0;
+        let latent = self.cfg.nemochonk.moe_latent_dim as usize;
+        let inter = self.cfg.moe_intermediate_size as usize;
+        let clamp_scale = self.cfg.nemochonk.relu2_clamp_scale;
+
+        if signal_hot_for_eplb {
+            self.ws.ev_hot_moe.reset()?;
+        }
+        self.ws.h_hot_ids.as_bytes_mut()[..hot_cnt * 4]
+            .copy_from_slice(cast_slice(split.hot_slots()));
+        self.ws.h_hot_wts.as_bytes_mut()[..hot_cnt * 4]
+            .copy_from_slice(cast_slice(split.hot_wts()));
+        let list = self.runtime.compute()?;
+        self.ws.d_hot_ids.copy_h2d(
+            &mut self.ws_arena,
+            list,
+            &self.ws.h_hot_ids,
+            0,
+            hot_cnt * 4,
+            None,
+            &[],
+        )?;
+        self.ws.d_hot_wts.copy_h2d(
+            &mut self.ws_arena,
+            list,
+            &self.ws.h_hot_wts,
+            0,
+            hot_cnt * 4,
+            None,
+            &[],
+        )?;
+        let mxfp4 = Mxfp4Kernels::new(&self.catalog);
+        mxfp4.moe_mxfp4_up_relu2(
+            list,
+            &MoeMxfp4UpRelu2Args {
+                x: self.ws.d_latent_in.addr,
+                experts_qw: moe.hot_w1_qw.addr,
+                experts_sc: moe.hot_w1_sc.addr,
+                active_expert_ids: self.ws.d_hot_ids.addr,
+                out_mid: self.ws.d_moe_mid.addr,
+                num_active: hot_cnt as i32,
+                inter: inter as i32,
+                hidden: latent as i32,
+                clamp_scale,
+            },
+            None,
+            &[],
+        )?;
+        mxfp4.moe_mxfp4_down_accum(
+            list,
+            &MoeMxfp4DownAccumArgs {
+                x_mid: self.ws.d_moe_mid.addr,
+                experts_qw: moe.hot_w2_qw.addr,
+                experts_sc: moe.hot_w2_sc.addr,
+                experts_bias: None,
+                active_expert_ids: self.ws.d_hot_ids.addr,
+                active_expert_weights: self.ws.d_hot_wts.addr,
+                y: self.ws.d_latent_out.addr,
+                num_active: hot_cnt as i32,
+                hidden: latent as i32,
+                inter: inter as i32,
+                residual_add: has_cold.then_some(self.ws.d_y_cpu.addr),
+            },
+            signal_hot_for_eplb.then_some(&self.ws.ev_hot_moe),
+            &[],
+        )?;
+        Ok(())
+    }
+
+    fn finish_routed_moe_m1(
+        &mut self,
+        moe: &MoeWeights,
+        cold_override: Option<&ColdMxfp4Layer>,
+        has_hot_pool: bool,
+        signal_hot_for_eplb: bool,
+    ) -> Result<u64, EngineError> {
+        let top_k = self.cfg.num_experts_per_tok as usize;
+        let ids_all: &[i32] = cast_slice(&self.ws.h_router_ids.as_bytes()[..top_k * 4]);
+        let wts_all: &[f32] = cast_slice(&self.ws.h_router_wts.as_bytes()[..top_k * 4]);
+        let split = partition_m1_routes(
+            &self.residency,
+            moe.moe_layer_idx,
+            self.cfg.num_experts as usize,
+            has_hot_pool,
+            ids_all,
+            wts_all,
+            false,
+        )?;
+        if split.cold_count() > 0 {
+            self.eval_cold_m1(
+                moe.moe_layer_idx,
+                cold_override,
+                split.cold_eids(),
+                split.cold_wts(),
+            )?;
+        }
+        let latent_src_addr = if split.hot_count() > 0 {
+            self.eval_hot_m1(moe, &split, signal_hot_for_eplb)?;
+            self.ws.d_latent_out.addr
+        } else {
+            self.ws.d_y_cpu.addr
+        };
+        if has_hot_pool {
+            self.maybe_schedule_eplb_swap(
+                moe.moe_layer_idx,
+                signal_hot_for_eplb && split.hot_count() > 0,
+            )?;
+        }
+        Ok(latent_src_addr)
+    }
+
+    fn eval_cold_grouped(
+        &mut self,
+        moe_layer_idx: usize,
+        cold_override: Option<&ColdMxfp4Layer>,
+        m: usize,
+        cold_by_eid: &BTreeMap<usize, (Vec<usize>, Vec<f32>)>,
+    ) -> Result<(), EngineError> {
+        let latent = self.cfg.nemochonk.moe_latent_dim as usize;
+        let inter = self.cfg.moe_intermediate_size as usize;
+        let clamp_scale = self.cfg.nemochonk.relu2_clamp_scale;
+        let strides = Mxfp4LayerStrides::from_dims(latent, inter);
+        let cold = cold_override.unwrap_or_else(|| &self.cold_layers[moe_layer_idx]);
+        let groups: Vec<Mxfp4Relu2Group<'_>> = cold_by_eid
+            .iter()
+            .map(|(&eid, (toks, wts))| Mxfp4Relu2Group {
+                expert: strides.expert_view(cold, eid),
+                token_indices: toks,
+                route_weights: wts,
+            })
+            .collect();
+        let x_f16: &[u16] = cast_slice(&self.ws.h_latent_in.as_bytes()[..m * latent * 2]);
+        let y_f16: &mut [u16] =
+            cast_slice_mut(&mut self.ws.h_y_cpu.as_bytes_mut()[..m * latent * 2]);
+        self.cpu_engine
+            .eval_mxfp4_relu2_grouped_f16(x_f16, m, &groups, latent, inter, clamp_scale, y_f16)
+            .map_err(|e| EngineError::Runtime(format!("CPU grouped MXFP4 MoE failed: {e}")))?;
+        let list = self.runtime.compute()?;
+        self.ws.d_y_cpu.copy_h2d(
+            &mut self.ws_arena,
+            list,
+            &self.ws.h_y_cpu,
+            0,
+            m * latent * 2,
+            None,
+            &[],
+        )?;
+        Ok(())
+    }
+
+    fn upload_grouped_csr_meta(&mut self, csr: &GroupedHotCsr) -> Result<(), EngineError> {
+        let meta_buf = self.ws.h_grp_meta.as_bytes_mut();
+        let mut off = 0usize;
+        let mut push_slice = |bytes: &[u8]| -> (usize, usize) {
+            let start = off;
+            meta_buf[start..start + bytes.len()].copy_from_slice(bytes);
+            off += bytes.len();
+            (start, bytes.len())
+        };
+        let s_slots = push_slice(cast_slice(&csr.slots));
+        let s_cnts = push_slice(cast_slice(&csr.cnts));
+        let s_tids = push_slice(cast_slice(&csr.tids));
+        let s_pids = push_slice(cast_slice(&csr.pids));
+        let s_wts = push_slice(cast_slice(&csr.wts));
+        let s_tcnt = push_slice(cast_slice(&csr.tok_cnt));
+        let s_tpids = push_slice(cast_slice(&csr.tok_pair_ids));
+
+        let list = self.runtime.compute()?;
+        for (dst, (start, len)) in [
+            (self.ws.d_grp_slots, s_slots),
+            (self.ws.d_grp_cnt, s_cnts),
+            (self.ws.d_grp_tok_ids, s_tids),
+            (self.ws.d_grp_pair_ids, s_pids),
+            (self.ws.d_grp_wts, s_wts),
+            (self.ws.d_tok_cnt, s_tcnt),
+            (self.ws.d_tok_pair_ids, s_tpids),
+        ] {
+            dst.copy_h2d(
+                &mut self.ws_arena,
+                list,
+                &self.ws.h_grp_meta,
+                start,
+                len,
+                None,
+                &[],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn eval_hot_grouped(
+        &mut self,
+        moe: &MoeWeights,
+        csr: &GroupedHotCsr,
+        m: usize,
+        has_cold: bool,
+        signal_hot_for_eplb: bool,
+    ) -> Result<(), EngineError> {
+        if signal_hot_for_eplb {
+            self.ws.ev_hot_moe.reset()?;
+        }
+        self.upload_grouped_csr_meta(csr)?;
+
+        let latent = self.cfg.nemochonk.moe_latent_dim as i32;
+        let inter = self.cfg.moe_intermediate_size as i32;
+        let top_k = self.cfg.num_experts_per_tok as i32;
+        let clamp_scale = self.cfg.nemochonk.relu2_clamp_scale;
+        let num_groups = csr.slots.len() as i32;
+        let stride = m as i32;
+        let list = self.runtime.compute()?;
+        let mxfp4 = Mxfp4Kernels::new(&self.catalog);
+        let groups = MoeGroupBufs {
+            slots: self.ws.d_grp_slots.addr,
+            tok_cnt: self.ws.d_grp_cnt.addr,
+            tok_ids: self.ws.d_grp_tok_ids.addr,
+            pair_ids: self.ws.d_grp_pair_ids.addr,
+            tok_wts: self.ws.d_grp_wts.addr,
+        };
+        mxfp4.moe_mxfp4_up_relu2_grouped(
+            list,
+            &MoeMxfp4UpRelu2GroupedArgs {
+                x: self.ws.d_latent_in.addr,
+                experts_qw: moe.hot_w1_qw.addr,
+                experts_sc: moe.hot_w1_sc.addr,
+                groups,
+                out_mid: self.ws.d_moe_mid.addr,
+                num_groups,
+                group_stride: stride,
+                inter,
+                hidden: latent,
+                clamp_scale,
+            },
+            None,
+            &[],
+        )?;
+        mxfp4.moe_mxfp4_down_grouped_stage1(
+            list,
+            &MoeMxfp4DownGroupedStage1Args {
+                x_mid: self.ws.d_moe_mid.addr,
+                experts_qw: moe.hot_w2_qw.addr,
+                experts_sc: moe.hot_w2_sc.addr,
+                experts_bias: None,
+                groups,
+                pair_out_half: self.ws.d_moe_pair_out.addr,
+                num_groups,
+                group_stride: stride,
+                hidden: latent,
+                inter,
+            },
+            signal_hot_for_eplb.then_some(&self.ws.ev_hot_moe),
+            &[],
+        )?;
+        MoeKernels::new(&self.catalog).moe_w4a16_down_reduce_stage2(
+            list,
+            &MoeDownReduceArgs {
+                pair_out_half: self.ws.d_moe_pair_out.addr,
+                tok_hot_cnt: self.ws.d_tok_cnt.addr,
+                tok_hot_pair_ids: self.ws.d_tok_pair_ids.addr,
+                y: self.ws.d_latent_out.addr,
+                m: m as i32,
+                top_k,
+                hidden: latent,
+                residual_add: has_cold.then_some(self.ws.d_y_cpu.addr),
+            },
+            None,
+            &[],
+        )?;
+        Ok(())
+    }
+
+    fn finish_routed_moe_grouped(
+        &mut self,
+        moe: &MoeWeights,
+        cold_override: Option<&ColdMxfp4Layer>,
+        m: usize,
+        has_hot_pool: bool,
+        signal_hot_for_eplb: bool,
+    ) -> Result<u64, EngineError> {
+        let top_k = self.cfg.num_experts_per_tok as usize;
+        let ids_all: &[i32] = cast_slice(&self.ws.h_router_ids.as_bytes()[..m * top_k * 4]);
+        let wts_all: &[f32] = cast_slice(&self.ws.h_router_wts.as_bytes()[..m * top_k * 4]);
+        let grouped = GroupedMoeRoutes::partition(
+            &self.residency,
+            moe.moe_layer_idx,
+            has_hot_pool,
+            m,
+            top_k,
+            ids_all,
+            wts_all,
+        );
+        let has_cold = !grouped.cold_by_eid.is_empty();
+        if has_cold {
+            self.eval_cold_grouped(moe.moe_layer_idx, cold_override, m, &grouped.cold_by_eid)?;
+        }
+        let has_hot_groups = grouped.hot_csr.is_some();
+        let latent_src_addr = if let Some(ref csr) = grouped.hot_csr {
+            self.eval_hot_grouped(moe, csr, m, has_cold, signal_hot_for_eplb)?;
+            self.ws.d_latent_out.addr
+        } else {
+            self.ws.d_y_cpu.addr
+        };
+        if has_hot_pool && m <= 4 {
+            self.maybe_schedule_eplb_swap(
+                moe.moe_layer_idx,
+                signal_hot_for_eplb && has_hot_groups,
+            )?;
+        }
+        Ok(latent_src_addr)
+    }
+
     /// Completes the routed MoE stage after `ev_route` signals, evaluating cold experts on CPU
     /// (overlapped with GPU mixer/shared) and hot experts on GPU, then norm + up_proj -> `d_routed_out`.
     pub(super) fn finish_routed_moe(
@@ -660,18 +1159,10 @@ impl NemoChonkTarget {
         m: usize,
         want_probe: bool,
     ) -> Result<Option<MoeRouteProbe>, EngineError> {
-        let nc = self.cfg.nemochonk;
-        let latent = nc.moe_latent_dim as usize;
-        let inter = self.cfg.moe_intermediate_size as usize;
+        let latent = self.cfg.nemochonk.moe_latent_dim as i32;
         let top_k = self.cfg.num_experts_per_tok as usize;
-        let clamp_scale = nc.relu2_clamp_scale;
         let eps = self.cfg.rms_norm_eps;
         let m_i32 = m as i32;
-
-        let w1_qw_u32 = Mxfp4G32Spec::qweight_u32_count(inter, latent);
-        let w1_sc_u8 = Mxfp4G32Spec::scale_u8_count(inter, latent);
-        let w2_qw_u32 = Mxfp4G32Spec::qweight_u32_count(latent, inter);
-        let w2_sc_u8 = Mxfp4G32Spec::scale_u8_count(latent, inter);
 
         // Wait for router IDs, weights, and latent_in D2H (already running in parallel with GPU mixer!).
         self.ws
@@ -698,7 +1189,6 @@ impl NemoChonkTarget {
                 wts_all[off..off + top_k].to_vec(),
             )
         });
-
         if has_hot_pool && m <= 4 {
             let _ = self
                 .residency
@@ -707,299 +1197,17 @@ impl NemoChonkTarget {
         let signal_hot_for_eplb =
             has_hot_pool && m <= 4 && self.enable_eplb && self.pending_promo.is_none();
 
-        let latent_src_addr: u64;
-
-        if m == 1 {
-            let split = partition_m1_routes(
-                &self.residency,
-                moe.moe_layer_idx,
-                self.cfg.num_experts as usize,
-                has_hot_pool,
-                &ids_all[..top_k],
-                &wts_all[..top_k],
-                false,
-            )?;
-            let (hot_slots, hot_wts, hot_cnt) =
-                (split.hot_slots(), split.hot_wts(), split.hot_count());
-            let (cold_eids, cold_wts, cold_cnt) =
-                (split.cold_eids(), split.cold_wts(), split.cold_count());
-
-            if cold_cnt > 0 {
-                let cold = cold_override.unwrap_or_else(|| &self.cold_layers[moe.moe_layer_idx]);
-                let views: Vec<Mxfp4Relu2ExpertView<'_>> = cold_eids
-                    .iter()
-                    .map(|&eid| {
-                        make_expert_view(cold, eid, w1_qw_u32, w1_sc_u8, w2_qw_u32, w2_sc_u8)
-                    })
-                    .collect();
-                let x_f16: &[u16] = cast_slice(&self.ws.h_latent_in.as_bytes()[..latent * 2]);
-                let y_f16: &mut [u16] =
-                    cast_slice_mut(&mut self.ws.h_y_cpu.as_bytes_mut()[..latent * 2]);
-                self.cpu_engine
-                    .eval_mxfp4_relu2_experts_f16(
-                        x_f16,
-                        &views,
-                        cold_wts,
-                        latent,
-                        inter,
-                        clamp_scale,
-                        y_f16,
-                    )
-                    .map_err(|e| EngineError::Runtime(format!("CPU MXFP4 MoE failed: {e}")))?;
-
-                let list = self.runtime.compute()?;
-                self.ws.d_y_cpu.copy_h2d(
-                    &mut self.ws_arena,
-                    list,
-                    &self.ws.h_y_cpu,
-                    0,
-                    latent * 2,
-                    None,
-                    &[],
-                )?;
-            }
-
-            if hot_cnt > 0 {
-                if signal_hot_for_eplb {
-                    self.ws.ev_hot_moe.reset()?;
-                }
-                self.ws.h_hot_ids.as_bytes_mut()[..hot_cnt * 4]
-                    .copy_from_slice(cast_slice(hot_slots));
-                self.ws.h_hot_wts.as_bytes_mut()[..hot_cnt * 4]
-                    .copy_from_slice(cast_slice(hot_wts));
-                let list = self.runtime.compute()?;
-                self.ws.d_hot_ids.copy_h2d(
-                    &mut self.ws_arena,
-                    list,
-                    &self.ws.h_hot_ids,
-                    0,
-                    hot_cnt * 4,
-                    None,
-                    &[],
-                )?;
-                self.ws.d_hot_wts.copy_h2d(
-                    &mut self.ws_arena,
-                    list,
-                    &self.ws.h_hot_wts,
-                    0,
-                    hot_cnt * 4,
-                    None,
-                    &[],
-                )?;
-                let mxfp4 = Mxfp4Kernels::new(&self.catalog);
-                mxfp4.moe_mxfp4_up_relu2(
-                    list,
-                    &MoeMxfp4UpRelu2Args {
-                        x: self.ws.d_latent_in.addr,
-                        experts_qw: moe.hot_w1_qw.addr,
-                        experts_sc: moe.hot_w1_sc.addr,
-                        active_expert_ids: self.ws.d_hot_ids.addr,
-                        out_mid: self.ws.d_moe_mid.addr,
-                        num_active: hot_cnt as i32,
-                        inter: inter as i32,
-                        hidden: latent as i32,
-                        clamp_scale,
-                    },
-                    None,
-                    &[],
-                )?;
-                mxfp4.moe_mxfp4_down_accum(
-                    list,
-                    &MoeMxfp4DownAccumArgs {
-                        x_mid: self.ws.d_moe_mid.addr,
-                        experts_qw: moe.hot_w2_qw.addr,
-                        experts_sc: moe.hot_w2_sc.addr,
-                        experts_bias: None,
-                        active_expert_ids: self.ws.d_hot_ids.addr,
-                        active_expert_weights: self.ws.d_hot_wts.addr,
-                        y: self.ws.d_latent_out.addr,
-                        num_active: hot_cnt as i32,
-                        hidden: latent as i32,
-                        inter: inter as i32,
-                        residual_add: (cold_cnt > 0).then_some(self.ws.d_y_cpu.addr),
-                    },
-                    signal_hot_for_eplb.then_some(&self.ws.ev_hot_moe),
-                    &[],
-                )?;
-                latent_src_addr = self.ws.d_latent_out.addr;
-            } else {
-                latent_src_addr = self.ws.d_y_cpu.addr;
-            }
-
-            if has_hot_pool {
-                self.maybe_schedule_eplb_swap(
-                    moe.moe_layer_idx,
-                    signal_hot_for_eplb && hot_cnt > 0,
-                )?;
-            }
+        let latent_src_addr = if m == 1 {
+            self.finish_routed_moe_m1(moe, cold_override, has_hot_pool, signal_hot_for_eplb)?
         } else {
-            // Multi-token prefill (M >= 2): group hot & cold experts separately.
-            let grouped = GroupedMoeRoutes::partition(
-                &self.residency,
-                moe.moe_layer_idx,
-                has_hot_pool,
+            self.finish_routed_moe_grouped(
+                moe,
+                cold_override,
                 m,
-                top_k,
-                ids_all,
-                wts_all,
-            );
-
-            let has_cold = !grouped.cold_by_eid.is_empty();
-            if has_cold {
-                let cold = cold_override.unwrap_or_else(|| &self.cold_layers[moe.moe_layer_idx]);
-                let groups: Vec<Mxfp4Relu2Group<'_>> = grouped
-                    .cold_by_eid
-                    .iter()
-                    .map(|(&eid, (toks, wts))| Mxfp4Relu2Group {
-                        expert: make_expert_view(
-                            cold, eid, w1_qw_u32, w1_sc_u8, w2_qw_u32, w2_sc_u8,
-                        ),
-                        token_indices: toks,
-                        route_weights: wts,
-                    })
-                    .collect();
-                let x_f16: &[u16] = cast_slice(&self.ws.h_latent_in.as_bytes()[..m * latent * 2]);
-                let y_f16: &mut [u16] =
-                    cast_slice_mut(&mut self.ws.h_y_cpu.as_bytes_mut()[..m * latent * 2]);
-                self.cpu_engine
-                    .eval_mxfp4_relu2_grouped_f16(
-                        x_f16,
-                        m,
-                        &groups,
-                        latent,
-                        inter,
-                        clamp_scale,
-                        y_f16,
-                    )
-                    .map_err(|e| {
-                        EngineError::Runtime(format!("CPU grouped MXFP4 MoE failed: {e}"))
-                    })?;
-
-                let list = self.runtime.compute()?;
-                self.ws.d_y_cpu.copy_h2d(
-                    &mut self.ws_arena,
-                    list,
-                    &self.ws.h_y_cpu,
-                    0,
-                    m * latent * 2,
-                    None,
-                    &[],
-                )?;
-            }
-
-            let has_hot_groups = grouped.hot_csr.is_some();
-            if let Some(csr) = grouped.hot_csr {
-                if signal_hot_for_eplb {
-                    self.ws.ev_hot_moe.reset()?;
-                }
-                let num_groups = csr.slots.len();
-                let stride = m;
-
-                let meta_buf = self.ws.h_grp_meta.as_bytes_mut();
-                let mut off = 0usize;
-                let mut push_slice = |bytes: &[u8]| -> (usize, usize) {
-                    let start = off;
-                    meta_buf[start..start + bytes.len()].copy_from_slice(bytes);
-                    off += bytes.len();
-                    (start, bytes.len())
-                };
-                let s_slots = push_slice(cast_slice(&csr.slots));
-                let s_cnts = push_slice(cast_slice(&csr.cnts));
-                let s_tids = push_slice(cast_slice(&csr.tids));
-                let s_pids = push_slice(cast_slice(&csr.pids));
-                let s_wts = push_slice(cast_slice(&csr.wts));
-                let s_tcnt = push_slice(cast_slice(&csr.tok_cnt));
-                let s_tpids = push_slice(cast_slice(&csr.tok_pair_ids));
-
-                let list = self.runtime.compute()?;
-                for (dst, (start, len)) in [
-                    (self.ws.d_grp_slots, s_slots),
-                    (self.ws.d_grp_cnt, s_cnts),
-                    (self.ws.d_grp_tok_ids, s_tids),
-                    (self.ws.d_grp_pair_ids, s_pids),
-                    (self.ws.d_grp_wts, s_wts),
-                    (self.ws.d_tok_cnt, s_tcnt),
-                    (self.ws.d_tok_pair_ids, s_tpids),
-                ] {
-                    dst.copy_h2d(
-                        &mut self.ws_arena,
-                        list,
-                        &self.ws.h_grp_meta,
-                        start,
-                        len,
-                        None,
-                        &[],
-                    )?;
-                }
-
-                let mxfp4 = Mxfp4Kernels::new(&self.catalog);
-                let groups = MoeGroupBufs {
-                    slots: self.ws.d_grp_slots.addr,
-                    tok_cnt: self.ws.d_grp_cnt.addr,
-                    tok_ids: self.ws.d_grp_tok_ids.addr,
-                    pair_ids: self.ws.d_grp_pair_ids.addr,
-                    tok_wts: self.ws.d_grp_wts.addr,
-                };
-                mxfp4.moe_mxfp4_up_relu2_grouped(
-                    list,
-                    &MoeMxfp4UpRelu2GroupedArgs {
-                        x: self.ws.d_latent_in.addr,
-                        experts_qw: moe.hot_w1_qw.addr,
-                        experts_sc: moe.hot_w1_sc.addr,
-                        groups,
-                        out_mid: self.ws.d_moe_mid.addr,
-                        num_groups: num_groups as i32,
-                        group_stride: stride as i32,
-                        inter: inter as i32,
-                        hidden: latent as i32,
-                        clamp_scale,
-                    },
-                    None,
-                    &[],
-                )?;
-                mxfp4.moe_mxfp4_down_grouped_stage1(
-                    list,
-                    &MoeMxfp4DownGroupedStage1Args {
-                        x_mid: self.ws.d_moe_mid.addr,
-                        experts_qw: moe.hot_w2_qw.addr,
-                        experts_sc: moe.hot_w2_sc.addr,
-                        experts_bias: None,
-                        groups,
-                        pair_out_half: self.ws.d_moe_pair_out.addr,
-                        num_groups: num_groups as i32,
-                        group_stride: stride as i32,
-                        hidden: latent as i32,
-                        inter: inter as i32,
-                    },
-                    signal_hot_for_eplb.then_some(&self.ws.ev_hot_moe),
-                    &[],
-                )?;
-                MoeKernels::new(&self.catalog).moe_w4a16_down_reduce_stage2(
-                    list,
-                    &MoeDownReduceArgs {
-                        pair_out_half: self.ws.d_moe_pair_out.addr,
-                        tok_hot_cnt: self.ws.d_tok_cnt.addr,
-                        tok_hot_pair_ids: self.ws.d_tok_pair_ids.addr,
-                        y: self.ws.d_latent_out.addr,
-                        m: m_i32,
-                        top_k: top_k as i32,
-                        hidden: latent as i32,
-                        residual_add: has_cold.then_some(self.ws.d_y_cpu.addr),
-                    },
-                    None,
-                    &[],
-                )?;
-                latent_src_addr = self.ws.d_latent_out.addr;
-            } else {
-                latent_src_addr = self.ws.d_y_cpu.addr;
-            }
-            if has_hot_pool && m <= 4 {
-                self.maybe_schedule_eplb_swap(
-                    moe.moe_layer_idx,
-                    signal_hot_for_eplb && has_hot_groups,
-                )?;
-            }
-        }
+                has_hot_pool,
+                signal_hot_for_eplb,
+            )?
+        };
 
         // RMSNorm(latent) -> up_proj [latent -> dim] -> d_routed_out.
         let list = self.runtime.compute()?;
@@ -1010,7 +1218,7 @@ impl NemoChonkTarget {
             moe.expert_norm.addr,
             self.ws.d_latent_norm.addr,
             m_i32,
-            latent as i32,
+            latent,
             eps,
         )?;
         moe.up_proj.linear_f16(
@@ -1021,6 +1229,331 @@ impl NemoChonkTarget {
             m_i32,
         )?;
         Ok(probe_out)
+    }
+
+    fn stage_trunk_embeddings(&mut self, tokens: &[i32]) -> Result<(), EngineError> {
+        let dim = self.cfg.hidden_size as usize;
+        let list = self.runtime.compute()?;
+        stage_embed_to_dev(
+            &self.embed_tokens_f16,
+            self.cfg.vocab_size,
+            dim,
+            tokens,
+            &mut self.ws.h_embed_stage,
+            &mut self.ws_arena,
+            list,
+            self.ws.d_embed,
+        )?;
+        NemoChonkKernels::new(&self.catalog).wide_res_init(
+            list,
+            self.ws.d_embed.addr,
+            self.ws.d_streams.addr,
+            tokens.len() as i32,
+            dim as i32,
+            3,
+            None,
+            &[],
+        )?;
+        Ok(())
+    }
+
+    fn dispatch_block_pre_mixer(
+        &mut self,
+        blk: &NemoChonkBlockWeights,
+        m: usize,
+    ) -> Result<(), EngineError> {
+        let dim = self.cfg.hidden_size as i32;
+        let eps = self.cfg.rms_norm_eps;
+        let m_i32 = m as i32;
+        {
+            let nc_k = NemoChonkKernels::new(&self.catalog);
+            let list = self.runtime.compute()?;
+            nc_k.wide_res_read_rmsnorm(
+                list,
+                &WideResReadRmsNormArgs {
+                    streams: self.ws.d_streams.addr,
+                    read_w: blk.attn_conn.read_w.addr,
+                    norm_w: blk.attn_norm.addr,
+                    out: self.ws.d_attn_in.addr,
+                    m: m_i32,
+                    dim,
+                    eps,
+                },
+                None,
+                &[],
+            )?;
+            if let Some(moe) = blk.moe {
+                // Launch Shortcut MoE router + latent down_proj BEFORE mixer so cold CPU
+                // MXFP4_G32 evaluation overlaps 100% with the GPU GDP/DSA mixer + shared expert!
+                nc_k.wide_res_read_rmsnorm(
+                    list,
+                    &WideResReadRmsNormArgs {
+                        streams: self.ws.d_streams.addr,
+                        read_w: moe.shortcut_read_w.addr,
+                        norm_w: moe.shortcut_norm.addr,
+                        out: self.ws.d_shortcut_in.addr,
+                        m: m_i32,
+                        dim,
+                        eps,
+                    },
+                    None,
+                    &[],
+                )?;
+            }
+        }
+        if let Some(moe) = blk.moe {
+            self.dispatch_shortcut_moe_route(&moe, m)?;
+        }
+        Ok(())
+    }
+
+    fn dispatch_block_mixer(
+        &mut self,
+        bid: usize,
+        blk: &NemoChonkBlockWeights,
+        m: usize,
+        pos_start: usize,
+        gdp_snap: Option<u64>,
+    ) -> Result<(), EngineError> {
+        let m_i32 = m as i32;
+        let dim = self.cfg.hidden_size as i32;
+        let list = self.runtime.compute()?;
+        match blk.mixer_kind {
+            NemoChonkMixerKind::Gdp => {
+                let gdp = blk.gdp.as_ref().ok_or_else(|| {
+                    EngineError::Runtime(format!("missing GDP weights on block {bid}"))
+                })?;
+                let params = GdpMixerParams {
+                    m: m_i32,
+                    pos_start: pos_start as i32,
+                    gdp_heads: self.cfg.nemochonk.gdp_num_heads as i32,
+                    norm_eps: self.cfg.rms_norm_eps,
+                    state_snaps: gdp_snap,
+                };
+                run_gdp_mixer(&self.catalog, list, gdp, &self.ws, &params)?;
+            }
+            NemoChonkMixerKind::Dsa => {
+                let dsa = blk.dsa.as_ref().ok_or_else(|| {
+                    EngineError::Runtime(format!("missing DSA weights on block {bid}"))
+                })?;
+                let params = DsaMixerParams::from_config(&self.cfg, m_i32, pos_start as i32);
+                run_dsa_mixer(&self.catalog, list, dsa, &self.ws, &params)?;
+            }
+        }
+        NemoChonkKernels::new(&self.catalog).wide_res_write(
+            list,
+            &WideResWriteArgs {
+                streams: self.ws.d_streams.addr,
+                u: self.ws.d_mixer_out.addr,
+                extra: None,
+                ret_w: blk.attn_conn.ret_w.addr,
+                write_w: blk.attn_conn.write_w.addr,
+                m: m_i32,
+                dim,
+            },
+            None,
+            &[],
+        )?;
+        Ok(())
+    }
+
+    fn dispatch_dense_ffn(
+        &mut self,
+        fc: WideResConn,
+        ffn_norm: u64,
+        df: &DenseFfnWeights,
+        m: usize,
+    ) -> Result<(), EngineError> {
+        let dim = self.cfg.hidden_size as i32;
+        let dense_inter = self.cfg.intermediate_size as usize;
+        let m_i32 = m as i32;
+        let nc_k = NemoChonkKernels::new(&self.catalog);
+        let list = self.runtime.compute()?;
+        nc_k.wide_res_read_rmsnorm(
+            list,
+            &WideResReadRmsNormArgs {
+                streams: self.ws.d_streams.addr,
+                read_w: fc.read_w.addr,
+                norm_w: ffn_norm,
+                out: self.ws.d_ffn_in.addr,
+                m: m_i32,
+                dim,
+                eps: self.cfg.rms_norm_eps,
+            },
+            None,
+            &[],
+        )?;
+        df.w1.linear_f16(
+            &self.catalog,
+            list,
+            self.ws.d_ffn_in.addr,
+            self.ws.d_dense_mid.addr,
+            m_i32,
+        )?;
+        nc_k.clamped_relu2_inplace(
+            list,
+            self.ws.d_dense_mid.addr,
+            (m * dense_inter) as i32,
+            self.cfg.nemochonk.relu2_clamp_scale,
+            None,
+            &[],
+        )?;
+        df.w2.linear_f16(
+            &self.catalog,
+            list,
+            self.ws.d_dense_mid.addr,
+            self.ws.d_routed_out.addr,
+            m_i32,
+        )?;
+        nc_k.wide_res_write(
+            list,
+            &WideResWriteArgs {
+                streams: self.ws.d_streams.addr,
+                u: self.ws.d_routed_out.addr,
+                extra: None,
+                ret_w: fc.ret_w.addr,
+                write_w: fc.write_w.addr,
+                m: m_i32,
+                dim,
+            },
+            None,
+            &[],
+        )?;
+        Ok(())
+    }
+
+    fn dispatch_block_ffn_gpu(
+        &mut self,
+        bid: usize,
+        blk: &NemoChonkBlockWeights,
+        m: usize,
+    ) -> Result<(), EngineError> {
+        match blk.ffn_kind {
+            NemoChonkFfnKind::None => Ok(()),
+            NemoChonkFfnKind::Dense => {
+                let fc = blk.ffn_conn.ok_or_else(|| {
+                    EngineError::Runtime(format!("missing ffn_conn on block {bid}"))
+                })?;
+                let df = blk.dense_ffn.as_ref().ok_or_else(|| {
+                    EngineError::Runtime(format!("missing dense_ffn on block {bid}"))
+                })?;
+                self.dispatch_dense_ffn(fc, blk.ffn_norm.addr, df, m)
+            }
+            NemoChonkFfnKind::Moe => {
+                let fc = blk.ffn_conn.ok_or_else(|| {
+                    EngineError::Runtime(format!("missing ffn_conn on block {bid}"))
+                })?;
+                let moe = blk
+                    .moe
+                    .as_ref()
+                    .ok_or_else(|| EngineError::Runtime(format!("missing moe on block {bid}")))?;
+                {
+                    let list = self.runtime.compute()?;
+                    NemoChonkKernels::new(&self.catalog).wide_res_read_rmsnorm(
+                        list,
+                        &WideResReadRmsNormArgs {
+                            streams: self.ws.d_streams.addr,
+                            read_w: fc.read_w.addr,
+                            norm_w: blk.ffn_norm.addr,
+                            out: self.ws.d_ffn_in.addr,
+                            m: m as i32,
+                            dim: self.cfg.hidden_size as i32,
+                            eps: self.cfg.rms_norm_eps,
+                        },
+                        None,
+                        &[],
+                    )?;
+                }
+                self.dispatch_shared_expert_ffn(moe, m)
+            }
+        }
+    }
+
+    fn capture_block_probe(
+        &mut self,
+        bid: usize,
+        m: usize,
+        moe_top_ids: Vec<i32>,
+        moe_top_wts: Vec<f32>,
+    ) -> Result<NemoChonkBlockProbe, EngineError> {
+        let dim = self.cfg.hidden_size as usize;
+        let mut streams_l2 = [0.0f32; 3];
+        let last_stream_off = (m - 1) * 3 * dim * 4;
+        let bytes = 3 * dim * 4;
+        let list = self.runtime.compute()?;
+        self.ws.d_streams.offset_bytes(last_stream_off).copy_d2h(
+            &self.ws_arena,
+            list,
+            &mut self.ws.h_embed_stage,
+            0,
+            bytes,
+            None,
+            &[],
+        )?;
+        list.synchronize()?;
+        let s_f32: &[f32] = cast_slice(&self.ws.h_embed_stage.as_bytes()[..bytes]);
+        for s in 0..3 {
+            let sq: f64 = s_f32[s * dim..(s + 1) * dim]
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum();
+            streams_l2[s] = sq.sqrt() as f32;
+        }
+        Ok(NemoChonkBlockProbe {
+            block_idx: bid,
+            moe_top_ids,
+            moe_top_wts,
+            streams_l2,
+        })
+    }
+
+    fn run_trunk_block(
+        &mut self,
+        bid: usize,
+        m: usize,
+        pos_start: usize,
+        gdp_snap: Option<u64>,
+        want_probe: bool,
+    ) -> Result<Option<NemoChonkBlockProbe>, EngineError> {
+        let blk = self.blocks[bid];
+        self.dispatch_block_pre_mixer(&blk, m)?;
+        self.dispatch_block_mixer(bid, &blk, m, pos_start, gdp_snap)?;
+        self.dispatch_block_ffn_gpu(bid, &blk, m)?;
+
+        let mut p_moe_ids = Vec::new();
+        let mut p_moe_wts = Vec::new();
+        if let Some(moe) = blk.moe {
+            let fc = blk
+                .ffn_conn
+                .ok_or_else(|| EngineError::Runtime(format!("missing ffn_conn on block {bid}")))?;
+            if let Some((ids, wts)) = self.finish_routed_moe(&moe, None, m, want_probe)? {
+                p_moe_ids = ids;
+                p_moe_wts = wts;
+            }
+            let list = self.runtime.compute()?;
+            NemoChonkKernels::new(&self.catalog).wide_res_write(
+                list,
+                &WideResWriteArgs {
+                    streams: self.ws.d_streams.addr,
+                    u: self.ws.d_routed_out.addr,
+                    extra: Some(self.ws.d_shared_out.addr),
+                    ret_w: fc.ret_w.addr,
+                    write_w: fc.write_w.addr,
+                    m: m as i32,
+                    dim: self.cfg.hidden_size as i32,
+                },
+                None,
+                &[],
+            )?;
+        }
+
+        if want_probe {
+            Ok(Some(
+                self.capture_block_probe(bid, m, p_moe_ids, p_moe_wts)?,
+            ))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Executes all 40 trunk blocks and optional final Wide Residual readout -> `ws.d_last_h`.
@@ -1047,385 +1580,23 @@ impl NemoChonkTarget {
             )));
         }
 
-        let nc = self.cfg.nemochonk;
-        let dim = self.cfg.hidden_size as usize;
-        let dense_inter = self.cfg.intermediate_size as usize;
-        let moe_inter = self.cfg.moe_intermediate_size as usize;
-        let latent = nc.moe_latent_dim as usize;
-        let n_heads = self.cfg.num_attention_heads as i32;
-        let head_dim = self.cfg.head_dim as i32;
-        let gdp_heads = nc.gdp_num_heads as i32;
-        let idx_heads = nc.dsa_idx_heads as i32;
-        let idx_dim = nc.dsa_idx_head_dim as i32;
-        let num_experts = self.cfg.num_experts as i32;
-        let top_k = self.cfg.num_experts_per_tok as usize;
-        let eps = self.cfg.rms_norm_eps;
-        let clamp_scale = nc.relu2_clamp_scale;
-        let m_i32 = m as i32;
-
-        // 1. Stage embeddings -> broadcast into FP32 3-stream Wide Residual state.
-        {
-            let list = self.runtime.compute()?;
-            stage_embed_to_dev(
-                &self.embed_tokens_f16,
-                self.cfg.vocab_size,
-                dim,
-                tokens,
-                &mut self.ws.h_embed_stage,
-                &mut self.ws_arena,
-                list,
-                self.ws.d_embed,
-            )?;
-            NemoChonkKernels::new(&self.catalog).wide_res_init(
-                list,
-                self.ws.d_embed.addr,
-                self.ws.d_streams.addr,
-                m_i32,
-                dim as i32,
-                3,
-                None,
-                &[],
-            )?;
-        }
+        self.stage_trunk_embeddings(tokens)?;
 
         let mut probes = Vec::new();
         let num_blocks = self.blocks.len();
         let mut gdp_idx = 0usize;
-
-        // 2. Execute all 40 fused decoder blocks.
         for bid in 0..num_blocks {
-            let blk = self.blocks[bid];
-            let want_probe = probe_blocks.contains(&bid);
-
-            // Step A: Read attention input (and shortcut MoE input BEFORE mixer writes!).
+            let gdp_snap = if matches!(self.blocks[bid].mixer_kind, NemoChonkMixerKind::Gdp) {
+                let snap = record_gdp_snaps.then(|| self.ws.d_gdp_rec_snaps[gdp_idx].addr);
+                gdp_idx += 1;
+                snap
+            } else {
+                None
+            };
+            if let Some(probe) =
+                self.run_trunk_block(bid, m, pos_start, gdp_snap, probe_blocks.contains(&bid))?
             {
-                let nc_k = NemoChonkKernels::new(&self.catalog);
-                let list = self.runtime.compute()?;
-                nc_k.wide_res_read_rmsnorm(
-                    list,
-                    &WideResReadRmsNormArgs {
-                        streams: self.ws.d_streams.addr,
-                        read_w: blk.attn_conn.read_w.addr,
-                        norm_w: blk.attn_norm.addr,
-                        out: self.ws.d_attn_in.addr,
-                        m: m_i32,
-                        dim: dim as i32,
-                        eps,
-                    },
-                    None,
-                    &[],
-                )?;
-
-                if let Some(moe) = blk.moe {
-                    // Launch Shortcut MoE router + latent down_proj BEFORE mixer so cold CPU
-                    // MXFP4_G32 evaluation overlaps 100% with the GPU GDP/DSA mixer + shared expert!
-                    nc_k.wide_res_read_rmsnorm(
-                        list,
-                        &WideResReadRmsNormArgs {
-                            streams: self.ws.d_streams.addr,
-                            read_w: moe.shortcut_read_w.addr,
-                            norm_w: moe.shortcut_norm.addr,
-                            out: self.ws.d_shortcut_in.addr,
-                            m: m_i32,
-                            dim: dim as i32,
-                            eps,
-                        },
-                        None,
-                        &[],
-                    )?;
-                    nc_k.router_topk(
-                        list,
-                        &NemoChonkRouterArgs {
-                            x: self.ws.d_shortcut_in.addr,
-                            router_w: moe.router_w.addr,
-                            router_bias: moe.router_bias.opt_addr(),
-                            out_ids: self.ws.d_router_ids.addr,
-                            out_wts: self.ws.d_router_wts.addr,
-                            num_experts,
-                            hidden: dim as i32,
-                            top_k: top_k as i32,
-                            routed_scale: self.cfg.route_scale,
-                            bias_in_score_space: !nc.router_bias_on_logits,
-                            m: m_i32,
-                        },
-                        None,
-                        &[],
-                    )?;
-                    moe.down_proj.linear_f16(
-                        &self.catalog,
-                        list,
-                        self.ws.d_shortcut_in.addr,
-                        self.ws.d_latent_in.addr,
-                        m_i32,
-                    )?;
-                    self.ws.d_router_ids.copy_d2h(
-                        &self.ws_arena,
-                        list,
-                        &mut self.ws.h_router_ids,
-                        0,
-                        m * top_k * 4,
-                        None,
-                        &[],
-                    )?;
-                    self.ws.d_router_wts.copy_d2h(
-                        &self.ws_arena,
-                        list,
-                        &mut self.ws.h_router_wts,
-                        0,
-                        m * top_k * 4,
-                        None,
-                        &[],
-                    )?;
-                    self.ws.d_latent_in.copy_d2h(
-                        &self.ws_arena,
-                        list,
-                        &mut self.ws.h_latent_in,
-                        0,
-                        m * latent * 2,
-                        Some(&self.ws.ev_route),
-                        &[],
-                    )?;
-                }
-
-                // Step B: Run GDP or DSA mixer on GPU (overlapped with CPU route wait/cold MoE!).
-                match blk.mixer_kind {
-                    NemoChonkMixerKind::Gdp => {
-                        let gdp = blk.gdp.as_ref().ok_or_else(|| {
-                            EngineError::Runtime(format!("missing GDP weights on block {bid}"))
-                        })?;
-                        let snaps = record_gdp_snaps.then(|| self.ws.d_gdp_rec_snaps[gdp_idx].addr);
-                        gdp_idx += 1;
-                        run_gdp_mixer(
-                            &self.catalog,
-                            list,
-                            gdp,
-                            self.ws.d_attn_in.addr,
-                            self.ws.d_qkv.addr,
-                            self.ws.d_qkv_conv.addr,
-                            self.ws.d_dbg.addr,
-                            self.ws.d_mixer_mid.addr,
-                            self.ws.d_mixer_out.addr,
-                            snaps,
-                            m_i32,
-                            pos_start as i32,
-                            gdp_heads,
-                            eps,
-                        )?;
-                    }
-                    NemoChonkMixerKind::Dsa => {
-                        let dsa = blk.dsa.as_ref().ok_or_else(|| {
-                            EngineError::Runtime(format!("missing DSA weights on block {bid}"))
-                        })?;
-                        run_dsa_mixer(
-                            &self.catalog,
-                            list,
-                            dsa,
-                            self.ws.d_attn_in.addr,
-                            self.ws.d_qkv.addr,
-                            self.ws.d_idx_q_norm.addr,
-                            self.ws.d_idx_q.addr,
-                            self.ws.d_idx_k_raw.addr,
-                            self.ws.d_idx_w.addr,
-                            self.ws.d_idx_scores.addr,
-                            self.ws.d_idx_topk.addr,
-                            self.ws.d_dsa_part_o.addr,
-                            self.ws.d_dsa_part_ml.addr,
-                            self.ws.d_mixer_mid.addr,
-                            self.ws.d_mixer_out.addr,
-                            m_i32,
-                            pos_start as i32,
-                            dim as i32,
-                            n_heads,
-                            head_dim,
-                            idx_heads,
-                            idx_dim,
-                            nc.dsa_idx_norm_eps,
-                            nc.dsa_topk as i32,
-                        )?;
-                    }
-                }
-
-                // Wide Residual write after mixer.
-                nc_k.wide_res_write(
-                    list,
-                    &WideResWriteArgs {
-                        streams: self.ws.d_streams.addr,
-                        u: self.ws.d_mixer_out.addr,
-                        extra: None,
-                        ret_w: blk.attn_conn.ret_w.addr,
-                        write_w: blk.attn_conn.write_w.addr,
-                        m: m_i32,
-                        dim: dim as i32,
-                    },
-                    None,
-                    &[],
-                )?;
-
-                // Step C: FFN (Dense or Shared Expert submitted immediately while CPU runs cold MoE!).
-                match blk.ffn_kind {
-                    NemoChonkFfnKind::None => {}
-                    NemoChonkFfnKind::Dense => {
-                        let fc = blk.ffn_conn.ok_or_else(|| {
-                            EngineError::Runtime(format!("missing ffn_conn on block {bid}"))
-                        })?;
-                        let df = blk.dense_ffn.as_ref().ok_or_else(|| {
-                            EngineError::Runtime(format!("missing dense_ffn on block {bid}"))
-                        })?;
-                        nc_k.wide_res_read_rmsnorm(
-                            list,
-                            &WideResReadRmsNormArgs {
-                                streams: self.ws.d_streams.addr,
-                                read_w: fc.read_w.addr,
-                                norm_w: blk.ffn_norm.addr,
-                                out: self.ws.d_ffn_in.addr,
-                                m: m_i32,
-                                dim: dim as i32,
-                                eps,
-                            },
-                            None,
-                            &[],
-                        )?;
-                        df.w1.linear_f16(
-                            &self.catalog,
-                            list,
-                            self.ws.d_ffn_in.addr,
-                            self.ws.d_dense_mid.addr,
-                            m_i32,
-                        )?;
-                        nc_k.clamped_relu2_inplace(
-                            list,
-                            self.ws.d_dense_mid.addr,
-                            (m * dense_inter) as i32,
-                            clamp_scale,
-                            None,
-                            &[],
-                        )?;
-                        df.w2.linear_f16(
-                            &self.catalog,
-                            list,
-                            self.ws.d_dense_mid.addr,
-                            self.ws.d_routed_out.addr,
-                            m_i32,
-                        )?;
-                        nc_k.wide_res_write(
-                            list,
-                            &WideResWriteArgs {
-                                streams: self.ws.d_streams.addr,
-                                u: self.ws.d_routed_out.addr,
-                                extra: None,
-                                ret_w: fc.ret_w.addr,
-                                write_w: fc.write_w.addr,
-                                m: m_i32,
-                                dim: dim as i32,
-                            },
-                            None,
-                            &[],
-                        )?;
-                    }
-                    NemoChonkFfnKind::Moe => {
-                        let fc = blk.ffn_conn.ok_or_else(|| {
-                            EngineError::Runtime(format!("missing ffn_conn on block {bid}"))
-                        })?;
-                        let moe = blk.moe.as_ref().ok_or_else(|| {
-                            EngineError::Runtime(format!("missing moe on block {bid}"))
-                        })?;
-                        nc_k.wide_res_read_rmsnorm(
-                            list,
-                            &WideResReadRmsNormArgs {
-                                streams: self.ws.d_streams.addr,
-                                read_w: fc.read_w.addr,
-                                norm_w: blk.ffn_norm.addr,
-                                out: self.ws.d_ffn_in.addr,
-                                m: m_i32,
-                                dim: dim as i32,
-                                eps,
-                            },
-                            None,
-                            &[],
-                        )?;
-                        moe.shared_w1.linear_f16(
-                            &self.catalog,
-                            list,
-                            self.ws.d_ffn_in.addr,
-                            self.ws.d_shared_mid.addr,
-                            m_i32,
-                        )?;
-                        nc_k.clamped_relu2_inplace(
-                            list,
-                            self.ws.d_shared_mid.addr,
-                            (m * moe_inter) as i32,
-                            clamp_scale,
-                            None,
-                            &[],
-                        )?;
-                        moe.shared_w2.linear_f16(
-                            &self.catalog,
-                            list,
-                            self.ws.d_shared_mid.addr,
-                            self.ws.d_shared_out.addr,
-                            m_i32,
-                        )?;
-                    }
-                }
-            }
-
-            // Step D: Complete routed MoE (cold CPU + hot GPU) and fuse `routed_out + shared_out` write.
-            let mut p_moe_ids = Vec::new();
-            let mut p_moe_wts = Vec::new();
-            if let Some(moe) = blk.moe {
-                let fc = blk.ffn_conn.ok_or_else(|| {
-                    EngineError::Runtime(format!("missing ffn_conn on block {bid}"))
-                })?;
-                if let Some((ids, wts)) = self.finish_routed_moe(&moe, None, m, want_probe)? {
-                    p_moe_ids = ids;
-                    p_moe_wts = wts;
-                }
-                let list = self.runtime.compute()?;
-                NemoChonkKernels::new(&self.catalog).wide_res_write(
-                    list,
-                    &WideResWriteArgs {
-                        streams: self.ws.d_streams.addr,
-                        u: self.ws.d_routed_out.addr,
-                        extra: Some(self.ws.d_shared_out.addr),
-                        ret_w: fc.ret_w.addr,
-                        write_w: fc.write_w.addr,
-                        m: m_i32,
-                        dim: dim as i32,
-                    },
-                    None,
-                    &[],
-                )?;
-            }
-
-            if want_probe {
-                let mut streams_l2 = [0.0f32; 3];
-                let last_stream_off = (m - 1) * 3 * dim * 4;
-                let bytes = 3 * dim * 4;
-                let list = self.runtime.compute()?;
-                self.ws.d_streams.offset_bytes(last_stream_off).copy_d2h(
-                    &self.ws_arena,
-                    list,
-                    &mut self.ws.h_embed_stage,
-                    0,
-                    bytes,
-                    None,
-                    &[],
-                )?;
-                list.synchronize()?;
-                let s_f32: &[f32] = cast_slice(&self.ws.h_embed_stage.as_bytes()[..bytes]);
-                for s in 0..3 {
-                    let sq: f64 = s_f32[s * dim..(s + 1) * dim]
-                        .iter()
-                        .map(|&v| f64::from(v) * f64::from(v))
-                        .sum();
-                    streams_l2[s] = sq.sqrt() as f32;
-                }
-                probes.push(NemoChonkBlockProbe {
-                    block_idx: bid,
-                    moe_top_ids: p_moe_ids,
-                    moe_top_wts: p_moe_wts,
-                    streams_l2,
-                });
+                probes.push(probe);
             }
         }
 
@@ -1441,9 +1612,9 @@ impl NemoChonkTarget {
                     read_w: self.readout_w.addr,
                     norm_w: self.final_norm.addr,
                     out: self.ws.d_last_h.addr,
-                    m: m_i32,
-                    dim: dim as i32,
-                    eps,
+                    m: m as i32,
+                    dim: self.cfg.hidden_size as i32,
+                    eps: self.cfg.rms_norm_eps,
                 },
                 None,
                 &[],

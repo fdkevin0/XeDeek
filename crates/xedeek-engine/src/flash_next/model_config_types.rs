@@ -160,6 +160,19 @@ pub struct DynamicHcDeviceWeights {
     pub(crate) inject_w: DevSlice,
 }
 
+/// Dynamic operands for [`DynamicHcDeviceWeights::fused_2k`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DhcFusedLaunchArgs {
+    pub(crate) x_hc: u64,
+    pub(crate) hc_normed_scratch: u64,
+    pub(crate) hc_mid_pad_scratch: u64,
+    pub(crate) out_mixed: u64,
+    pub(crate) out_post: Option<u64>,
+    pub(crate) hidden: i32,
+    pub(crate) eps: f32,
+    pub(crate) m: i32,
+}
+
 impl DynamicHcDeviceWeights {
     /// Returns whether these DHC weights and `(hidden, m)` satisfy the fused 2-kernel pipeline.
     #[inline]
@@ -181,14 +194,7 @@ impl DynamicHcDeviceWeights {
         &self,
         catalog: &KernelCatalog,
         sink: &mut S,
-        x_hc: u64,
-        hc_normed_scratch: u64,
-        hc_mid_pad_scratch: u64,
-        out_mixed: u64,
-        out_post: Option<u64>,
-        hidden: i32,
-        eps: f32,
-        m: i32,
+        args: DhcFusedLaunchArgs,
     ) -> L0Result<()> {
         let format = match self.quant {
             WeightQuant::W4A16G128 => xedeek_l0::DhcWeightFormat::W4A16,
@@ -203,22 +209,22 @@ impl DynamicHcDeviceWeights {
             sink,
             &xedeek_l0::DhcFused2kArgs {
                 format,
-                x_hc,
+                x_hc: args.x_hc,
                 hc_norm_w: self.hc_norm.addr,
                 inject_w_f16: self.inject_w.opt_addr(),
                 down_w: self.down.w.addr,
                 down_s: self.down.s.addr,
                 up_w: self.up.w.addr,
                 up_s: self.up.s.addr,
-                hc_normed_scratch,
-                hc_mid_pad_scratch,
-                out_mixed,
-                out_post,
-                hidden,
+                hc_normed_scratch: args.hc_normed_scratch,
+                hc_mid_pad_scratch: args.hc_mid_pad_scratch,
+                out_mixed: args.out_mixed,
+                out_post: args.out_post,
+                hidden: args.hidden,
                 lowrank: self.lowrank,
                 up_k_pad: self.up_k_pad,
-                eps,
-                m,
+                eps: args.eps,
+                m: args.m,
                 prev_block_out: None,
                 prev_h_post: None,
                 x_hc_injected_out: None,

@@ -656,54 +656,12 @@ impl NvmePrefixStore {
         meta: &DiskCheckpointMeta,
         dst_state: &mut [u8],
         state_bytes: usize,
-        dst_aux: Option<&mut [u16]>,
+        mut dst_aux: Option<&mut [u16]>,
     ) -> Result<(), KvError> {
         let hash = meta
             .hash
             .ok_or_else(|| KvError::NvmeInvalidHash(String::new()))?;
-        // A disk match names exact blocks. A newer queued checkpoint with the
-        // same prefix may carry different state and auxiliary metadata.
-        let pending = if meta.block_hashes.is_empty() {
-            let wq = lock(&self.shared.queue_mutex);
-            let found = wq
-                .iter_pending_newest_first()
-                .find(|j| j.meta == *meta)
-                .map(|j| {
-                    (
-                        j.meta.state_bytes as usize,
-                        j.state_slab.clone(),
-                        j.aux_hidden.clone(),
-                    )
-                });
-            found
-        } else {
-            None
-        };
-        if let Some((p_state_len, slab_opt, aux_opt)) = pending {
-            let sz_err = KvError::NvmeSizeMismatch;
-            if p_state_len > state_bytes || p_state_len > dst_state.len() {
-                return Err(sz_err("state destination slice smaller than checkpoint"));
-            }
-            if let Some(slab) = slab_opt {
-                let copy_len = p_state_len.min(slab.len());
-                dst_state[..copy_len].copy_from_slice(&slab[..copy_len]);
-                if copy_len < p_state_len {
-                    dst_state[copy_len..p_state_len].fill(0);
-                }
-            } else {
-                dst_state[..p_state_len].fill(0);
-            }
-            if let Some(dst_a) = dst_aux {
-                let Some(src_a) = aux_opt.as_deref() else {
-                    return Err(sz_err("aux destination slice length mismatch"));
-                };
-                if src_a.len() != dst_a.len() {
-                    return Err(sz_err("aux destination slice length mismatch"));
-                }
-                dst_a.copy_from_slice(src_a);
-            }
-            self.shared.stats.hits.add(1);
-            lock(&self.shared.index_mutex).record_hit(hash, self.shared.now_s());
+        if self.try_load_pending(hash, meta, dst_state, state_bytes, dst_aux.as_deref_mut())? {
             return Ok(());
         }
 
@@ -728,10 +686,10 @@ impl NvmePrefixStore {
         if file_state > state_bytes || file_state > dst_state.len() {
             return Err(sz_err("state destination slice smaller than checkpoint"));
         }
-        let aux_bad = dst_aux
+        if dst_aux
             .as_ref()
-            .is_some_and(|a| a.len().saturating_mul(2) != aux_b);
-        if aux_bad {
+            .is_some_and(|a| a.len().saturating_mul(2) != aux_b)
+        {
             return Err(sz_err("aux destination slice length mismatch"));
         }
 
@@ -741,10 +699,100 @@ impl NvmePrefixStore {
         } else {
             state_blocks
         };
+        let t0 = Instant::now();
+        let blocks = self.fetch_committed_blocks(hash, meta, &lens, needed)?;
+        scatter_loaded_blocks(
+            &meta.block_hashes,
+            &blocks,
+            &mut dst_state[..file_state],
+            dst_aux,
+            (state_blocks, needed),
+        )?;
+
+        if blocks.pf_hits > 0 {
+            self.shared.stats.prefetch_hits.add(blocks.pf_hits);
+        }
+        self.shared.stats.hits.add(1);
+        lock(&self.shared.index_mutex).record_hit(hash, self.shared.now_s());
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        tracing::info!(
+            tokens = meta.token_count,
+            blocks_read = blocks.fetched.len(),
+            prefetch_hits = blocks.pf_hits,
+            elapsed_ms = format_args!("{ms:.1}"),
+            "L2 NVMe block pool restore complete"
+        );
+        Ok(())
+    }
+
+    fn try_load_pending(
+        &self,
+        hash: PrefixHash,
+        meta: &DiskCheckpointMeta,
+        dst_state: &mut [u8],
+        state_bytes: usize,
+        dst_aux: Option<&mut [u16]>,
+    ) -> Result<bool, KvError> {
+        if !meta.block_hashes.is_empty() {
+            return Ok(false);
+        }
+        // A disk match names exact blocks. A newer queued checkpoint with the
+        // same prefix may carry different state and auxiliary metadata.
+        let pending = {
+            let wq = lock(&self.shared.queue_mutex);
+            let found = wq
+                .iter_pending_newest_first()
+                .find(|j| j.meta == *meta)
+                .map(|j| {
+                    (
+                        j.meta.state_bytes as usize,
+                        j.state_slab.clone(),
+                        j.aux_hidden.clone(),
+                    )
+                });
+            found
+        };
+        let Some((p_state_len, slab_opt, aux_opt)) = pending else {
+            return Ok(false);
+        };
+        let sz_err = KvError::NvmeSizeMismatch;
+        if p_state_len > state_bytes || p_state_len > dst_state.len() {
+            return Err(sz_err("state destination slice smaller than checkpoint"));
+        }
+        if let Some(slab) = slab_opt {
+            let copy_len = p_state_len.min(slab.len());
+            dst_state[..copy_len].copy_from_slice(&slab[..copy_len]);
+            if copy_len < p_state_len {
+                dst_state[copy_len..p_state_len].fill(0);
+            }
+        } else {
+            dst_state[..p_state_len].fill(0);
+        }
+        if let Some(dst_a) = dst_aux {
+            let Some(src_a) = aux_opt.as_deref() else {
+                return Err(sz_err("aux destination slice length mismatch"));
+            };
+            if src_a.len() != dst_a.len() {
+                return Err(sz_err("aux destination slice length mismatch"));
+            }
+            dst_a.copy_from_slice(src_a);
+        }
+        self.shared.stats.hits.add(1);
+        lock(&self.shared.index_mutex).record_hit(hash, self.shared.now_s());
+        Ok(true)
+    }
+
+    fn fetch_committed_blocks(
+        &self,
+        hash: PrefixHash,
+        meta: &DiskCheckpointMeta,
+        lens: &[usize],
+        needed: usize,
+    ) -> Result<FetchedBlocks, KvError> {
         let (mut cached, mut missing, mut pf_hits) = (vec![None; needed], Vec::new(), 0u64);
         {
             let mut pc = lock(&self.shared.prefetch_cache);
-            for (slot, (&bh, &len)) in cached.iter_mut().zip(meta.block_hashes.iter().zip(&lens)) {
+            for (slot, (&bh, &len)) in cached.iter_mut().zip(meta.block_hashes.iter().zip(lens)) {
                 if let Some(buf) = pc.get(bh).filter(|b| b.len() == len) {
                     *slot = Some(buf);
                     pf_hits += 1;
@@ -753,8 +801,6 @@ impl NvmePrefixStore {
                 }
             }
         }
-
-        let t0 = Instant::now();
         let fetched = if missing.is_empty() {
             HashMap::new()
         } else {
@@ -772,48 +818,11 @@ impl NvmePrefixStore {
             let dir = &self.shared.config.cache_dir;
             read_verify_blocks(&mut io, dir, &meta.model_fingerprint, &missing)?
         };
-        let resolve = |i: usize| -> Result<&[u8], KvError> {
-            let opt = cached[i]
-                .as_deref()
-                .or_else(|| fetched.get(&meta.block_hashes[i]));
-            opt.map(Vec::as_slice)
-                .ok_or(KvError::NvmeCorruptBlob("missing fetched block payload"))
-        };
-
-        let mut dst = &mut dst_state[..file_state];
-        for i in 0..state_blocks {
-            let p = resolve(i)?;
-            let (head, rest) = dst.split_at_mut(p.len());
-            head.copy_from_slice(p);
-            dst = rest;
-        }
-        if let Some(mut aux_rem) = dst_aux {
-            for i in state_blocks..needed {
-                let (pairs, rem) = resolve(i)?.as_chunks::<2>();
-                let ok = rem.is_empty() && pairs.len() <= aux_rem.len();
-                check_blk!(ok, "aux block payload alignment mismatch");
-                let (head, rest) = aux_rem.split_at_mut(pairs.len());
-                for (out, &le) in head.iter_mut().zip(pairs) {
-                    *out = u16::from_le_bytes(le);
-                }
-                aux_rem = rest;
-            }
-        }
-
-        if pf_hits > 0 {
-            self.shared.stats.prefetch_hits.add(pf_hits);
-        }
-        self.shared.stats.hits.add(1);
-        lock(&self.shared.index_mutex).record_hit(hash, self.shared.now_s());
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        tracing::info!(
-            tokens = meta.token_count,
-            blocks_read = fetched.len(),
-            prefetch_hits = pf_hits,
-            elapsed_ms = format_args!("{ms:.1}"),
-            "L2 NVMe block pool restore complete"
-        );
-        Ok(())
+        Ok(FetchedBlocks {
+            cached,
+            fetched,
+            pf_hits,
+        })
     }
 
     /// Evicts expired and lowest-utility H-GDSF entries until within `max_disk_bytes`.
@@ -892,6 +901,47 @@ enum WorkerTask {
     Write(Box<WriteJob>),
     Prefetch(PrefetchJob),
     Flush,
+}
+
+struct FetchedBlocks {
+    cached: Vec<Option<Arc<Vec<u8>>>>,
+    fetched: HashMap<PrefixHash, Vec<u8>>,
+    pf_hits: u64,
+}
+
+fn scatter_loaded_blocks(
+    block_hashes: &[PrefixHash],
+    blocks: &FetchedBlocks,
+    mut dst_state: &mut [u8],
+    dst_aux: Option<&mut [u16]>,
+    (state_blocks, needed): (usize, usize),
+) -> Result<(), KvError> {
+    let resolve = |i: usize| -> Result<&[u8], KvError> {
+        let opt = blocks.cached[i]
+            .as_deref()
+            .or_else(|| blocks.fetched.get(&block_hashes[i]));
+        opt.map(Vec::as_slice)
+            .ok_or(KvError::NvmeCorruptBlob("missing fetched block payload"))
+    };
+    for i in 0..state_blocks {
+        let p = resolve(i)?;
+        let (head, rest) = dst_state.split_at_mut(p.len());
+        head.copy_from_slice(p);
+        dst_state = rest;
+    }
+    if let Some(mut aux_rem) = dst_aux {
+        for i in state_blocks..needed {
+            let (pairs, rem) = resolve(i)?.as_chunks::<2>();
+            let ok = rem.is_empty() && pairs.len() <= aux_rem.len();
+            check_blk!(ok, "aux block payload alignment mismatch");
+            let (head, rest) = aux_rem.split_at_mut(pairs.len());
+            for (out, &le) in head.iter_mut().zip(pairs) {
+                *out = u16::from_le_bytes(le);
+            }
+            aux_rem = rest;
+        }
+    }
+    Ok(())
 }
 
 fn writer_loop(shared: &SharedState, mut worker_io: DirectBlockIo) {

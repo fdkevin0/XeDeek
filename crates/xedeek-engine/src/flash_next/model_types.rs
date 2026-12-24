@@ -1306,11 +1306,13 @@ impl LoadedModel {
         let mm = crate::flash_next::multimodal::ActiveMultimodalState::build(
             &ctx,
             list,
-            prompt_len,
-            cap_tokens,
-            half_rot,
-            self.config.rope_theta,
-            self.config.hidden_size as usize,
+            crate::flash_next::multimodal::MropeShape {
+                prompt_len,
+                cap_tokens,
+                half_rot,
+                rope_theta: self.config.rope_theta,
+                hidden_size: self.config.hidden_size as usize,
+            },
             inputs,
         )?;
         self.active_multimodal = Some(mm);

@@ -19,7 +19,7 @@ use super::slot_pool::{
     finish_pending, BatchSlotBackend, DecodeBatchItem, LoneSlot0SpecResume, PendingRequest,
     SlotPool, CB_PREFILL_CHUNK_M,
 };
-use super::{run_dflash2_spec, run_dflash2_spec_interruptible, DFlashSpecState};
+use super::{run_dflash2_spec, run_dflash2_spec_interruptible, DFlashSpecState, SpecReqCtx};
 use crate::causal_target::{
     fill_custom_spec, requires_full_logits, send_stream_event, CausalTarget, ConstrainedSampler,
     ParityOutput, PrefixRestore, SpecDecodeConfig, StructuredOutputCache, MAX_VERIFY_M,
@@ -397,148 +397,222 @@ fn drain_actor_cmds<Ctrl>(
     shutdown
 }
 
-/// Single unified serving event loop for both `ManagedCausalEngine` and `FlashNextRunner`.
-fn run_serving_loop<B: ServingActorBackend>(mut st: B, rx: &std_mpsc::Receiver<ActorCmd<B::Ctrl>>) {
-    if st.max_batch_size() <= 1 {
-        while let Ok(cmd) = rx.recv() {
-            match cmd {
-                ActorCmd::Generate {
-                    req,
-                    tx,
-                    cancel,
-                    reply,
-                    guard,
-                } => {
-                    let res = st.execute_single_generate(&req, &tx, &cancel);
-                    drop(guard);
-                    let _ = reply.send(res);
-                }
-                other => {
-                    if handle_actor_control(&mut st, other, false) {
-                        break;
-                    }
+fn run_single_slot_serving_loop<B: ServingActorBackend>(
+    st: &mut B,
+    rx: &std_mpsc::Receiver<ActorCmd<B::Ctrl>>,
+) {
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            ActorCmd::Generate {
+                req,
+                tx,
+                cancel,
+                reply,
+                guard,
+            } => {
+                let res = st.execute_single_generate(&req, &tx, &cancel);
+                drop(guard);
+                let _ = reply.send(res);
+            }
+            other => {
+                if handle_actor_control(st, other, false) {
+                    break;
                 }
             }
         }
-        return;
     }
+}
 
-    let mut pool: SlotPool<InFlightGuard> =
-        SlotPool::new(st.max_batch_size()).with_idle_prefill_chunk_m(st.idle_prefill_chunk_m());
-    let mut pending: VecDeque<PendingRequest<InFlightGuard>> = VecDeque::new();
-    let mut deferred: VecDeque<ActorCmd<B::Ctrl>> = VecDeque::new();
-    let mut shutdown = false;
+struct MultiSlotLoop<'a, B: ServingActorBackend> {
+    st: B,
+    rx: &'a std_mpsc::Receiver<ActorCmd<B::Ctrl>>,
+    pool: SlotPool<InFlightGuard>,
+    pending: VecDeque<PendingRequest<InFlightGuard>>,
+    deferred: VecDeque<ActorCmd<B::Ctrl>>,
+    shutdown: bool,
+}
 
-    while !shutdown {
-        if pool.active_count() == 0 && pending.is_empty() {
-            while let Some(ctrl) = deferred.pop_front() {
-                if handle_actor_control(&mut st, ctrl, false) {
-                    return;
-                }
+enum IdleWait {
+    Ready,
+    Continue,
+    Stop,
+}
+
+impl<B: ServingActorBackend> MultiSlotLoop<'_, B> {
+    fn wait_when_idle(&mut self) -> IdleWait {
+        while let Some(ctrl) = self.deferred.pop_front() {
+            if handle_actor_control(&mut self.st, ctrl, false) {
+                return IdleWait::Stop;
             }
-            let Ok(cmd) = rx.recv() else {
-                break;
-            };
-            match cmd {
-                ActorCmd::Generate {
-                    req,
-                    tx,
-                    cancel,
-                    reply,
-                    guard,
-                } => pending.push_back(PendingRequest {
+        }
+        let Ok(cmd) = self.rx.recv() else {
+            return IdleWait::Stop;
+        };
+        match cmd {
+            ActorCmd::Generate {
+                req,
+                tx,
+                cancel,
+                reply,
+                guard,
+            } => {
+                self.pending.push_back(PendingRequest {
                     req: *req,
                     tx,
                     cancel,
                     reply,
                     guard,
-                }),
-                other => {
-                    if handle_actor_control(&mut st, other, false) {
-                        break;
-                    }
-                    continue;
+                });
+                IdleWait::Ready
+            }
+            other => {
+                if handle_actor_control(&mut self.st, other, false) {
+                    IdleWait::Stop
+                } else {
+                    IdleWait::Continue
                 }
             }
         }
+    }
 
-        if drain_actor_cmds(rx, &mut pending, &mut deferred) {
+    fn try_b1_spec(&mut self) -> bool {
+        let Some(item) = self.pending.pop_front() else {
+            return true;
+        };
+        let max_gen = item
+            .req
+            .max_tokens
+            .min(self.st.max_ctx().saturating_sub(item.req.prompt_ids.len()));
+        if max_gen == 0 || item.cancel.is_cancelled() || item.tx.is_closed() {
+            let cancelled = item.cancel.is_cancelled() || item.tx.is_closed();
+            finish_pending(
+                item,
+                Ok(GenMetrics {
+                    cancelled,
+                    ..Default::default()
+                }),
+            );
+            return true;
+        }
+        let (rx, pending, deferred, shutdown) = (
+            self.rx,
+            &mut self.pending,
+            &mut self.deferred,
+            &mut self.shutdown,
+        );
+        let res = self.st.run_b1_spec_interruptible(&item, max_gen, &mut || {
+            *shutdown |= drain_actor_cmds(rx, pending, deferred);
+            *shutdown || !pending.is_empty()
+        });
+        match res {
+            Ok(B1SpecOutcome::Finished(metrics)) => {
+                finish_pending(item, Ok(*metrics));
+                true
+            }
+            Ok(B1SpecOutcome::Yielded(cont)) => {
+                self.pool
+                    .adopt_spec_continuation(&mut self.st, 0, item, max_gen, *cont);
+                true
+            }
+            // A declined request must reach admission in this iteration.
+            Ok(B1SpecOutcome::FallbackToPool) => {
+                self.pending.push_front(item);
+                false
+            }
+            Err(err) => {
+                let _ = self.st.reset_slot(0);
+                finish_pending(item, Err(err.into_server_error()));
+                true
+            }
+        }
+    }
+
+    fn try_resume_slot0_spec(&mut self) -> bool {
+        let Some(resume) = self.pool.take_lone_slot0_for_spec(&mut self.st) else {
+            return false;
+        };
+        let (rx, pending, deferred, shutdown) = (
+            self.rx,
+            &mut self.pending,
+            &mut self.deferred,
+            &mut self.shutdown,
+        );
+        let res = self.st.resume_lone_slot0_spec(resume, &mut || {
+            *shutdown |= drain_actor_cmds(rx, pending, deferred);
+            *shutdown || !pending.is_empty()
+        });
+        if let Ok(Some((item, max_gen, cont))) = res {
+            self.pool
+                .adopt_spec_continuation(&mut self.st, 0, item, max_gen, cont);
+        }
+        true
+    }
+}
+
+/// Single unified serving event loop for both `ManagedCausalEngine` and `FlashNextRunner`.
+fn run_serving_loop<B: ServingActorBackend>(mut st: B, rx: &std_mpsc::Receiver<ActorCmd<B::Ctrl>>) {
+    if st.max_batch_size() <= 1 {
+        run_single_slot_serving_loop(&mut st, rx);
+        return;
+    }
+
+    let pool =
+        SlotPool::new(st.max_batch_size()).with_idle_prefill_chunk_m(st.idle_prefill_chunk_m());
+    let mut lp = MultiSlotLoop {
+        st,
+        rx,
+        pool,
+        pending: VecDeque::new(),
+        deferred: VecDeque::new(),
+        shutdown: false,
+    };
+
+    while !lp.shutdown {
+        if lp.pool.active_count() == 0 && lp.pending.is_empty() {
+            match lp.wait_when_idle() {
+                IdleWait::Ready => {}
+                IdleWait::Continue => continue,
+                IdleWait::Stop => break,
+            }
+        }
+
+        if drain_actor_cmds(lp.rx, &mut lp.pending, &mut lp.deferred) {
             break;
         }
 
-        pool.reap_cancelled(&mut st);
-        if pool.active_count() == 0
-            && pending.len() == 1
-            && !pending[0].requires_exclusive_slot()
-            && st.supports_b1_spec()
+        lp.pool.reap_cancelled(&mut lp.st);
+        if lp.pool.active_count() == 0
+            && lp.pending.len() == 1
+            && !lp.pending[0].requires_exclusive_slot()
+            && lp.st.supports_b1_spec()
         {
-            let Some(item) = pending.pop_front() else {
-                continue;
-            };
-            let max_gen = item
-                .req
-                .max_tokens
-                .min(st.max_ctx().saturating_sub(item.req.prompt_ids.len()));
-            if max_gen == 0 || item.cancel.is_cancelled() || item.tx.is_closed() {
-                let cancelled = item.cancel.is_cancelled() || item.tx.is_closed();
-                finish_pending(
-                    item,
-                    Ok(GenMetrics {
-                        cancelled,
-                        ..Default::default()
-                    }),
-                );
+            if lp.try_b1_spec() {
                 continue;
             }
-            let res = st.run_b1_spec_interruptible(&item, max_gen, &mut || {
-                shutdown |= drain_actor_cmds(rx, &mut pending, &mut deferred);
-                shutdown || !pending.is_empty()
-            });
-            match res {
-                Ok(B1SpecOutcome::Finished(metrics)) => {
-                    finish_pending(item, Ok(*metrics));
-                    continue;
-                }
-                Ok(B1SpecOutcome::Yielded(cont)) => {
-                    pool.adopt_spec_continuation(&mut st, 0, item, max_gen, *cont);
-                    continue;
-                }
-                // A declined request must reach admission in this iteration.
-                Ok(B1SpecOutcome::FallbackToPool) => pending.push_front(item),
-                Err(err) => {
-                    let _ = st.reset_slot(0);
-                    finish_pending(item, Err(err.into_server_error()));
-                    continue;
-                }
-            }
-            if shutdown {
+            if lp.shutdown {
                 break;
             }
         }
 
-        pool.admit_from_pending(&mut st, &mut pending);
+        lp.pool.admit_from_pending(&mut lp.st, &mut lp.pending);
 
         // Resume B == 1 speculative decoding when active_slots returns to lone decoding Slot 0.
-        if pool.active_count() == 1 && pending.is_empty() && st.supports_slot0_spec_resume() {
-            if let Some(resume) = pool.take_lone_slot0_for_spec(&mut st) {
-                let res = st.resume_lone_slot0_spec(resume, &mut || {
-                    shutdown |= drain_actor_cmds(rx, &mut pending, &mut deferred);
-                    shutdown || !pending.is_empty()
-                });
-                if let Ok(Some((item, max_gen, cont))) = res {
-                    pool.adopt_spec_continuation(&mut st, 0, item, max_gen, cont);
-                }
-                continue;
-            }
+        if lp.pool.active_count() == 1
+            && lp.pending.is_empty()
+            && lp.st.supports_slot0_spec_resume()
+            && lp.try_resume_slot0_spec()
+        {
+            continue;
         }
 
-        if pool.active_count() > 0 {
-            pool.step_once(&mut st);
-            st.on_batch_step_done();
-        } else if let Some(item) = pending.pop_front() {
+        if lp.pool.active_count() > 0 {
+            lp.pool.step_once(&mut lp.st);
+            lp.st.on_batch_step_done();
+        } else if let Some(item) = lp.pending.pop_front() {
             // Admission may itself drain the pool (cancelled or exact-hit requests).
             let res = if item.requires_exclusive_slot() {
-                st.execute_single_generate(&item.req, &item.tx, &item.cancel)
+                lp.st
+                    .execute_single_generate(&item.req, &item.tx, &item.cancel)
             } else {
                 Err(
                     EngineError::InvalidKvPlan("prompt exceeds shared KV page pool")
@@ -548,8 +622,8 @@ fn run_serving_loop<B: ServingActorBackend>(mut st: B, rx: &std_mpsc::Receiver<A
             finish_pending(item, res);
         }
     }
-    pool.cancel_all(&mut st);
-    for item in pending {
+    lp.pool.cancel_all(&mut lp.st);
+    for item in lp.pending {
         finish_pending(
             item,
             Ok(GenMetrics {
@@ -1019,13 +1093,16 @@ impl<T: CausalTarget> ServingActorBackend for EngineState<T> {
             return Ok(B1SpecOutcome::FallbackToPool);
         };
         let mut metrics = GenMetrics::default();
+        let req_ctx = SpecReqCtx {
+            req: &item.req,
+            max_gen,
+            tx: &item.tx,
+            cancel: &item.cancel,
+        };
         match run_dflash2_spec_interruptible(
             &mut self.target,
             spec,
-            &item.req,
-            max_gen,
-            &item.tx,
-            &item.cancel,
+            &req_ctx,
             &mut metrics,
             should_yield,
         )? {

@@ -155,6 +155,10 @@ impl NvmeIndex {
     }
 
     /// Finds the longest non-expired exact prefix match in RAM.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public prefix index lookup API forwarding query criteria"
+    )]
     pub fn find_longest_prefix(
         &self,
         model_fingerprint: &str,

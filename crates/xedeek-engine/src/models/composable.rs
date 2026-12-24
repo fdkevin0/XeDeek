@@ -166,24 +166,29 @@ pub fn plan_to_hybrid_moe_config(plan: &ModelPlan) -> Result<ModelConfig, Engine
     Ok(cfg)
 }
 
-/// Validates that `plan` is executable on `MlaMoeTarget` (linear standard-residual MLA token
-/// mixers with leading dense MLP layers followed by SparseMoE layers) and lowers it to a
-/// [`ModelConfig`].
-pub fn plan_to_mla_moe_config(plan: &ModelPlan) -> Result<ModelConfig, EngineError> {
-    plan.validate()?;
-    if !matches!(plan.schedule, ScheduleSpec::Linear)
-        || !matches!(plan.residual, ResidualSpec::Standard)
-    {
-        return Err(EngineError::InvalidInput(
-            "MlaMoe execution requires ScheduleSpec::Linear and ResidualSpec::Standard".into(),
-        ));
-    }
+struct MlaMoeLayerSpecs {
+    n_heads: u32,
+    q_lora_rank: u32,
+    kv_lora_rank: u32,
+    qk_nope_head_dim: u32,
+    qk_rope_head_dim: u32,
+    v_head_dim: u32,
+    dense_inter: u32,
+    first_moe_idx: u32,
+    num_experts: u32,
+    num_experts_per_tok: u32,
+    moe_intermediate_size: u32,
+}
+
+fn collect_mla_moe_layer_specs(
+    layers: &[xedeek_core::arch::LayerPlan],
+) -> Result<MlaMoeLayerSpecs, EngineError> {
     let mut first_mla: Option<(u32, u32, u32, u32, u32, u32)> = None;
     let mut first_moe_idx: Option<usize> = None;
     let mut dense_inter = 0u32;
     let mut moe_spec: Option<(u32, u32, u32)> = None;
 
-    for (idx, layer) in plan.layers.iter().enumerate() {
+    for (idx, layer) in layers.iter().enumerate() {
         let TokenMixerSpec::Mla {
             n_heads,
             q_lora_rank,
@@ -248,23 +253,51 @@ pub fn plan_to_mla_moe_config(plan: &ModelPlan) -> Result<ModelConfig, EngineErr
     let (num_experts, num_experts_per_tok, moe_intermediate_size) = moe_spec.ok_or_else(|| {
         EngineError::InvalidInput("MlaMoe execution requires at least one SparseMoe layer".into())
     })?;
-    let mut cfg = ModelConfig {
-        family: ModelFamily::MlaMoe,
-        num_hidden_layers: plan.layers.len() as u32,
-        hidden_size: plan.dims.hidden_size,
-        intermediate_size: dense_inter,
-        num_attention_heads: n_heads,
-        num_key_value_heads: n_heads,
-        head_dim: qk_nope_head_dim + qk_rope_head_dim,
+    Ok(MlaMoeLayerSpecs {
+        n_heads,
         q_lora_rank,
         kv_lora_rank,
         qk_nope_head_dim,
         qk_rope_head_dim,
         v_head_dim,
-        first_k_dense_replace: first_moe_idx.unwrap_or(0) as u32,
+        dense_inter,
+        first_moe_idx: first_moe_idx.unwrap_or(0) as u32,
         num_experts,
         num_experts_per_tok,
         moe_intermediate_size,
+    })
+}
+
+/// Validates that `plan` is executable on `MlaMoeTarget` (linear standard-residual MLA token
+/// mixers with leading dense MLP layers followed by SparseMoE layers) and lowers it to a
+/// [`ModelConfig`].
+pub fn plan_to_mla_moe_config(plan: &ModelPlan) -> Result<ModelConfig, EngineError> {
+    plan.validate()?;
+    if !matches!(plan.schedule, ScheduleSpec::Linear)
+        || !matches!(plan.residual, ResidualSpec::Standard)
+    {
+        return Err(EngineError::InvalidInput(
+            "MlaMoe execution requires ScheduleSpec::Linear and ResidualSpec::Standard".into(),
+        ));
+    }
+    let specs = collect_mla_moe_layer_specs(&plan.layers)?;
+    let mut cfg = ModelConfig {
+        family: ModelFamily::MlaMoe,
+        num_hidden_layers: plan.layers.len() as u32,
+        hidden_size: plan.dims.hidden_size,
+        intermediate_size: specs.dense_inter,
+        num_attention_heads: specs.n_heads,
+        num_key_value_heads: specs.n_heads,
+        head_dim: specs.qk_nope_head_dim + specs.qk_rope_head_dim,
+        q_lora_rank: specs.q_lora_rank,
+        kv_lora_rank: specs.kv_lora_rank,
+        qk_nope_head_dim: specs.qk_nope_head_dim,
+        qk_rope_head_dim: specs.qk_rope_head_dim,
+        v_head_dim: specs.v_head_dim,
+        first_k_dense_replace: specs.first_moe_idx,
+        num_experts: specs.num_experts,
+        num_experts_per_tok: specs.num_experts_per_tok,
+        moe_intermediate_size: specs.moe_intermediate_size,
         vocab_size: plan.dims.vocab_size,
         active_lm_head_vocab: plan.dims.active_vocab_size,
         max_position_embeddings: plan.dims.max_position_embeddings,

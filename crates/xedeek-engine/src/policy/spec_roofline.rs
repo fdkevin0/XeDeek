@@ -176,34 +176,16 @@ pub fn estimate_active_and_total_bytes(cfg: &ModelConfig) -> (u64, u64) {
     (to_bytes(active_params), to_bytes(total_params))
 }
 
-/// Evaluates whether speculative decoding is predicted to achieve net speedup (`>= 1.0x`).
-#[must_use]
-pub fn evaluate_spec_roofline(input: &SpecRooflineInput) -> SpecRooflineVerdict {
-    let bw = input.vram_bandwidth_gb_s.max(1.0);
-    let active_gb = (input.active_weight_bytes as f64) / 1e9;
-    let total_gb = (input.total_weight_bytes.max(input.active_weight_bytes) as f64) / 1e9;
-    let vram_gb = (input.vram_cap_bytes as f64) / 1e9;
-    let draft_vram_gb = (input.draft_vram_reserve_bytes as f64) / 1e9;
+fn estimate_strategy_round(
+    input: &SpecRooflineInput,
+    target_step_ms: f64,
+    vram_gb: f64,
+    draft_vram_gb: f64,
+) -> (f64, f64, &'static str) {
     let k = input.draft_k.clamp(1, 7) as f64;
     let is_moe = input.family.is_moe();
     let is_looped = matches!(input.family, ModelFamily::InklingLoopedMoe);
-
-    // Cold expert fraction spilled to host RAM/CPU when total MoE weights exceed VRAM cap.
-    let effective_vram_gb = (vram_gb - draft_vram_gb).max(1.0);
-    let cold_fraction = if is_moe && vram_gb > 0.0 && total_gb > effective_vram_gb {
-        ((total_gb - effective_vram_gb) / total_gb).clamp(0.0, 0.90)
-    } else {
-        0.0
-    };
-
-    // Pure single-token decode latency: VRAM weight sweep + CPU cold-expert sweep + launch floor.
-    let vram_ms = (active_gb * (1.0 - cold_fraction)) / bw * 1000.0;
-    // Host DDR5 CPU MoE throughput is ~10x slower than Arc A770 GDDR6 per active byte.
-    let cpu_cold_ms = (active_gb * cold_fraction) / (bw * 0.10) * 1000.0;
-    let launch_floor_ms = 0.04 * (input.num_layers as f64);
-    let target_step_ms = (vram_ms + cpu_cold_ms + launch_floor_ms).max(0.5);
-
-    let (expected_tokens, spec_round_ms, skip_reason) = match input.strategy {
+    match input.strategy {
         SpecStrategy::EmbeddedMtp => {
             // Embedded MTP shares hot-expert VRAM (zero eviction) and drafts 1..3 lightweight layers.
             let expected = 1.0 + 0.42 * k.min(3.0);
@@ -213,10 +195,9 @@ pub fn evaluate_spec_roofline(input: &SpecRooflineInput) -> SpecRooflineVerdict 
             } else {
                 1.08
             };
-            let verify_ms = target_step_ms * verify_mult;
             (
                 expected,
-                draft_ms + verify_ms,
+                draft_ms + target_step_ms * verify_mult,
                 "embedded MTP overhead exceeds single-token decode latency",
             )
         }
@@ -231,20 +212,17 @@ pub fn evaluate_spec_roofline(input: &SpecRooflineInput) -> SpecRooflineVerdict 
                 } else {
                     1.15
                 };
-                let expected = 1.90;
                 let verify_mult = (1.0 + 0.45 * k.min(4.0)) * eviction_penalty;
                 (
-                    expected,
+                    1.90,
                     draft_ms + target_step_ms * verify_mult,
                     "external DFlash2 on sparse MoE amplifies unique expert sweeps and evicts hot VRAM",
                 )
             } else {
                 // Dense target amortizes weight loads across the verify burst via XMX DPAS.
-                let expected = 2.35;
-                let verify_ms = target_step_ms * 1.18 + 6.0;
                 (
-                    expected,
-                    draft_ms + verify_ms,
+                    2.35,
+                    draft_ms + target_step_ms * 1.18 + 6.0,
                     "external DFlash2 fixed draft/verify overhead exceeds dense target step savings",
                 )
             }
@@ -253,16 +231,14 @@ pub fn evaluate_spec_roofline(input: &SpecRooflineInput) -> SpecRooflineVerdict 
             // Lightweight 1-layer EAGLE-3 draft head on dense targets.
             let expected = 1.0 + 0.35 * k.min(4.0);
             let draft_ms = 1.1 * k.min(4.0) + 0.8;
-            let verify_ms = target_step_ms * 1.12;
             (
                 expected,
-                draft_ms + verify_ms,
+                draft_ms + target_step_ms * 1.12,
                 "EAGLE-3 draft overhead exceeds single-token target latency",
             )
         }
         SpecStrategy::DSpark => {
             // 3-layer DSpark + Markov top-256 rerank on looped-depth MoE scales verify linearly.
-            let expected = 1.75;
             let draft_ms = 15.0 + 0.5 * k.min(3.0);
             let verify_mult = if is_looped {
                 1.0 + 0.45 * k.min(3.0)
@@ -270,12 +246,40 @@ pub fn evaluate_spec_roofline(input: &SpecRooflineInput) -> SpecRooflineVerdict 
                 1.35
             };
             (
-                expected,
+                1.75,
                 draft_ms + target_step_ms * verify_mult,
                 "DSpark draft + looped verify overhead regresses decode speed (< 1.0x)",
             )
         }
+    }
+}
+
+/// Evaluates whether speculative decoding is predicted to achieve net speedup (`>= 1.0x`).
+#[must_use]
+pub fn evaluate_spec_roofline(input: &SpecRooflineInput) -> SpecRooflineVerdict {
+    let bw = input.vram_bandwidth_gb_s.max(1.0);
+    let active_gb = (input.active_weight_bytes as f64) / 1e9;
+    let total_gb = (input.total_weight_bytes.max(input.active_weight_bytes) as f64) / 1e9;
+    let vram_gb = (input.vram_cap_bytes as f64) / 1e9;
+    let draft_vram_gb = (input.draft_vram_reserve_bytes as f64) / 1e9;
+
+    // Cold expert fraction spilled to host RAM/CPU when total MoE weights exceed VRAM cap.
+    let effective_vram_gb = (vram_gb - draft_vram_gb).max(1.0);
+    let cold_fraction = if input.family.is_moe() && vram_gb > 0.0 && total_gb > effective_vram_gb {
+        ((total_gb - effective_vram_gb) / total_gb).clamp(0.0, 0.90)
+    } else {
+        0.0
     };
+
+    // Pure single-token decode latency: VRAM weight sweep + CPU cold-expert sweep + launch floor.
+    let vram_ms = (active_gb * (1.0 - cold_fraction)) / bw * 1000.0;
+    // Host DDR5 CPU MoE throughput is ~10x slower than Arc A770 GDDR6 per active byte.
+    let cpu_cold_ms = (active_gb * cold_fraction) / (bw * 0.10) * 1000.0;
+    let launch_floor_ms = 0.04 * (input.num_layers as f64);
+    let target_step_ms = (vram_ms + cpu_cold_ms + launch_floor_ms).max(0.5);
+
+    let (expected_tokens, spec_round_ms, skip_reason) =
+        estimate_strategy_round(input, target_step_ms, vram_gb, draft_vram_gb);
 
     let predicted_speedup = (expected_tokens * target_step_ms) / spec_round_ms.max(1e-6);
     if predicted_speedup >= 1.0 {

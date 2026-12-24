@@ -527,6 +527,10 @@ pub(crate) fn dispatch_lm_head_f32<S: ComputeSink + ?Sized>(
 }
 
 /// `Q8_0` (`g128`) SLM Split-K LM head outputting FP32 logits `[m, vocab]`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "thin Level Zero kernel dispatch wrapper mirroring Q8_0 LM head ABI"
+)]
 pub fn q8_lm_head<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,

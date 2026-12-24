@@ -176,6 +176,16 @@ pub(crate) fn overlay_multimodal_embeddings(
     }
 }
 
+/// Geometry required to build interleaved M-RoPE cos/sin tables for a multimodal request.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MropeShape {
+    pub(crate) prompt_len: usize,
+    pub(crate) cap_tokens: usize,
+    pub(crate) half_rot: usize,
+    pub(crate) rope_theta: f32,
+    pub(crate) hidden_size: usize,
+}
+
 impl ActiveMultimodalState {
     #[inline]
     #[must_use]
@@ -186,20 +196,16 @@ impl ActiveMultimodalState {
     pub(crate) fn build(
         ctx: &L0Context,
         list: &mut ImmediateList,
-        prompt_len: usize,
-        cap_tokens: usize,
-        half_rot: usize,
-        rope_theta: f32,
-        hidden_size: usize,
+        shape: MropeShape,
         mut inputs: Vec<MultimodalEmbedding>,
     ) -> Result<Self, EngineError> {
         inputs.sort_by_key(|m| m.token_offset);
         let (cos_bytes, sin_bytes, rope_delta) = build_mrope_cos_sin_tables(
-            prompt_len,
-            cap_tokens,
-            half_rot,
-            rope_theta,
-            hidden_size,
+            shape.prompt_len,
+            shape.cap_tokens,
+            shape.half_rot,
+            shape.rope_theta,
+            shape.hidden_size,
             &inputs,
         )?;
         let (d_rope_cos, d_rope_sin) = (
@@ -212,10 +218,10 @@ impl ActiveMultimodalState {
             d_rope_sin,
             cos_bytes,
             sin_bytes,
-            cap_tokens,
+            cap_tokens: shape.cap_tokens,
             rope_delta,
-            half_rot,
-            rope_theta,
+            half_rot: shape.half_rot,
+            rope_theta: shape.rope_theta,
         })
     }
 

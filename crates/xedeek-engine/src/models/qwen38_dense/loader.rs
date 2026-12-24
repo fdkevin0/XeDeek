@@ -9,13 +9,14 @@ use xedeek_core::{ModelConfig, TensorDType};
 use xedeek_hf::{
     concat_packed_linears, inspect_model_path, load_conv1d_tap_major_f32,
     load_deinterleaved_q_gate, load_linear, probe_linear_dtype, probe_qkv_dtype, CheckpointSource,
+    HfDirManifest, SafetensorsLoader,
 };
 use xedeek_l0::{
     AttnGateType, DeviceArena, DeviceBuffer, GdnReplayLayerPtrs, ImmediateList, KernelCatalog,
     KernelUnit, L0Context, L0Runtime, PinnedHostBuffer,
 };
 
-use crate::arena_upload::{run_two_pass, WeightPass};
+use crate::arena_upload::{run_two_pass, TwoPassResult, WeightPass};
 use crate::causal_target::{
     qkv_scales_equal, upload_buf, AuxCaptureBuf, DenseNvfp4SeqBuf, DevSlice, MAX_VERIFY_M,
 };
@@ -277,65 +278,20 @@ pub struct Qwen38DenseTarget {
 
 impl Qwen38DenseTarget {
     pub(crate) fn load(hf_dir: &Path, opts: &Qwen38DenseOptions) -> Result<Self, EngineError> {
-        xedeek_hf::precision::validate_precision(
-            xedeek_core::ModelFamily::Qwen38Dense,
-            opts.weight_precision,
-        )?;
         let t0 = Instant::now();
-        let mut manifest = inspect_model_path(hf_dir)?;
-        let source = CheckpointSource::open(hf_dir)?;
-        let loader = source.as_safetensors().ok_or_else(|| {
-            EngineError::Runtime(
-                "Qwen38DenseRunner GGUF loading is deferred to Milestone 2 (Safetensors directory required)"
-                    .into(),
-            )
-        })?;
-        let fallback = if opts.weight_precision == xedeek_core::model_registry::WeightPrecision::W4
-        {
-            TensorDType::W4A16G128
-        } else {
-            TensorDType::F16
-        };
-        manifest.lm_head_dtype = fallback;
-        let mut cfg = manifest.config;
-        cfg.validate()?;
-        if cfg.family != xedeek_core::ModelFamily::Qwen38Dense
-            || cfg.head_dim != 256
-            || cfg.gdn_head_dim != 128
-            || cfg.gdn_conv_k != 4
-        {
-            return Err(EngineError::Runtime(
-                "Qwen38DenseRunner requires dense Qwen3.8 HF directory (head_dim=256, gdn_head_dim=128, gdn_conv_k=4)".into(),
-            ));
-        }
-        cfg.normalize_active_vocab();
-        let full_gate_type = cfg.attn_gate_type;
+        let (manifest, cfg, source, fallback) = open_qwen38_checkpoint(hf_dir, opts)?;
         let max_ctx = opts.max_ctx.clamp(1, cfg.max_position_embeddings as usize);
         let prefill_chunk_m = opts.prefill_chunk_m.clamp(1, 512);
-        let layer_prefix = &manifest.layer_prefix;
-        let fp8_block = manifest.fp8_block_size;
+        let max_slots = opts.max_batch_size.clamp(1, MAX_QWEN38_DENSE_BATCH_SIZE);
+        let num_gdn_layers = (0..cfg.num_hidden_layers)
+            .filter(|&l| cfg.is_gdn_layer(l))
+            .count();
 
-        let ctx = L0Context::new()?;
-        let mut runtime = L0Runtime::new(ctx.clone());
-        let catalog = KernelCatalog::load_units_from_dir(
-            &ctx,
-            &opts.kernels_dir,
-            &[
-                KernelUnit::HcQsaPle,
-                KernelUnit::GatedDeltanet,
-                KernelUnit::GqaRope,
-                KernelUnit::W4a16Gemv,
-                KernelUnit::NormsRope,
-                KernelUnit::EmbedSample,
-                KernelUnit::FlashAttn,
-                KernelUnit::Nvfp4,
-            ],
-        )?;
+        let (ctx, mut runtime, catalog) = init_q38_runtime(&opts.kernels_dir)?;
         let list = runtime.compute()?;
 
         let (embed_tokens_f16, lm_head) =
             load_embed_and_lm_head(&source, &ctx, list, &manifest, &cfg, MAX_VERIFY_M)?;
-        let max_slots = opts.max_batch_size.clamp(1, MAX_QWEN38_DENSE_BATCH_SIZE);
         let kv = PagedKvDevice::from_qwen3_config_with_slots(
             &cfg,
             &ctx,
@@ -343,242 +299,45 @@ impl Qwen38DenseTarget {
             KvQuantMode::Q8_0,
             max_slots,
         )?;
-
-        let (n_layers, hidden, inter) = (
-            cfg.num_hidden_layers as usize,
-            cfg.hidden_size as usize,
-            cfg.intermediate_size as usize,
-        );
-        let (n_heads, head_dim, q_dim, qkv_dim) = (
-            cfg.num_attention_heads as usize,
-            cfg.head_dim as usize,
-            cfg.q_dim() as usize,
-            cfg.qkv_dim() as usize,
-        );
-        let (gdn_qkv, gdn_v, gdn_vh, gdn_hd, gdn_conv_k) = (
-            cfg.gdn_qkv_dim() as usize,
-            cfg.gdn_v_dim() as usize,
-            cfg.gdn_num_v_heads as usize,
-            cfg.gdn_head_dim as usize,
-            cfg.gdn_conv_k as usize,
-        );
-
-        let final_norm_key = loader
-            .find_first(&["model.language_model.norm.weight", "model.norm.weight"])
-            .ok_or_else(|| {
-                EngineError::Runtime("missing norm.weight in Qwen3.8 HF directory".into())
-            })?;
-        let num_gdn_layers = (0..n_layers)
-            .filter(|&l| cfg.is_gdn_layer(l as u32))
-            .count();
-
-        // Two-pass declarative reserve + stream (`+1.0` RMSNorm shift on all norms EXCEPT `linear_attn.norm.weight`).
-        let tp = run_two_pass(
-            &ctx,
-            list,
-            DeviceArena::new(),
-            Some(&source),
-            fp8_block,
-            |p| {
-                let final_norm = p.norm(final_norm_key, true, hidden)?;
-                let mut layers = Vec::with_capacity(n_layers);
-                let (mut gdn_seq, mut kv_seq) = (0usize, 0usize);
-                for l in 0..n_layers {
-                    let lp = format!("{layer_prefix}{l}");
-                    let attn_norm =
-                        p.norm(&format!("{lp}.input_layernorm.weight"), true, hidden)?;
-                    let mlp_norm = p.norm(
-                        &format!("{lp}.post_attention_layernorm.weight"),
-                        true,
-                        hidden,
-                    )?;
-                    let mlp = DenseMlpWeights::load_pass(p, &lp, inter, hidden, fallback)?;
-                    let mixer = if cfg.is_gdn_layer(l as u32) {
-                        let gdn_layer_idx = gdn_seq;
-                        gdn_seq += 1;
-                        Q38TokenMixer::Gdn(load_gdn_mixer_pass(
-                            p,
-                            loader,
-                            &lp,
-                            gdn_layer_idx,
-                            hidden,
-                            (gdn_qkv, gdn_v, gdn_vh, gdn_hd, gdn_conv_k),
-                            fallback,
-                            fp8_block,
-                        )?)
-                    } else {
-                        let kv_layer_idx = kv_seq;
-                        kv_seq += 1;
-                        Q38TokenMixer::FullAttn(load_full_attn_mixer_pass(
-                            p,
-                            loader,
-                            &lp,
-                            kv_layer_idx,
-                            hidden,
-                            (n_heads, head_dim, q_dim, qkv_dim),
-                            fallback,
-                            fp8_block,
-                        )?)
-                    };
-                    layers.push(Q38LayerWeights {
-                        attn_norm,
-                        mlp_norm,
-                        mlp,
-                        mixer,
-                    });
-                }
-                Ok((final_norm, layers))
-            },
-        )?;
+        let tp = load_qwen38_weights(&ctx, list, &source, &manifest, &cfg, fallback)?;
         let (weight_arena, (final_norm, layers)) = (tp.arena, tp.value);
         if tp.need_f16_dense || lm_head.dtype() == TensorDType::F16 {
             catalog.hot_kernel(xedeek_l0::HotKernel::DenseF16)?;
         }
 
-        let (conv_slot_bytes, rec_slot_bytes) =
-            gdn_slot_state_bytes(num_gdn_layers, gdn_qkv, gdn_vh, gdn_hd);
-        let mut d_gdn_conv_states = Vec::with_capacity(max_slots);
-        let mut d_gdn_rec_states = Vec::with_capacity(max_slots);
-        for _ in 0..max_slots {
-            let mut conv = DeviceBuffer::alloc_aligned(&ctx, conv_slot_bytes)?;
-            let mut rec = DeviceBuffer::alloc_aligned(&ctx, rec_slot_bytes)?;
-            list.fill_zero_at(&mut conv, 0, conv_slot_bytes, None, &[])?;
-            list.fill_zero_at(&mut rec, 0, rec_slot_bytes, None, &[])?;
-            d_gdn_conv_states.push(conv);
-            d_gdn_rec_states.push(rec);
-        }
-        list.synchronize()?;
-
-        let (
-            ws_arena,
-            Q38WsSlices {
-                d_residual,
-                d_norm,
-                d_gdn_qkv,
-                d_gdn_qkv_conv,
-                d_gdn_z,
-                d_gdn_a,
-                d_gdn_b,
-                d_gdn_out,
-                d_qkv,
-                d_attn_gate,
-                d_q_rot,
-                d_attn_out,
-                d_mlp_mid,
-                d_qkv_planar,
-            },
-        ) = Q38WsSlices::allocate(
-            &ctx,
-            DeviceArena::new(),
-            Q38WsSpec {
-                d_residual: prefill_chunk_m * hidden * 2,
-                d_norm: prefill_chunk_m * hidden * 2,
-                d_gdn_qkv: prefill_chunk_m * gdn_qkv * 2,
-                d_gdn_qkv_conv: prefill_chunk_m * gdn_qkv * 2,
-                d_gdn_z: prefill_chunk_m * gdn_v * 2,
-                d_gdn_a: prefill_chunk_m * gdn_vh * 2,
-                d_gdn_b: prefill_chunk_m * gdn_vh * 2,
-                d_gdn_out: prefill_chunk_m * gdn_v * 2,
-                d_qkv: prefill_chunk_m * qkv_dim * 2,
-                d_attn_gate: prefill_chunk_m * q_dim * 2,
-                d_q_rot: prefill_chunk_m * q_dim * 2,
-                d_attn_out: prefill_chunk_m * q_dim * 2,
-                d_mlp_mid: prefill_chunk_m * inter * 2,
-                d_qkv_planar: if tp.need_qkv_planar {
-                    prefill_chunk_m * qkv_dim * 2
-                } else {
-                    0
-                },
-            },
-        )?;
-
-        let rot_dim = if cfg.partial_rotary_dim > 0 {
-            cfg.partial_rotary_dim as usize
-        } else {
-            64
-        };
-        let (d_rope_cos, d_rope_sin) = upload_rope_tables_buf(
+        let gdn_states = alloc_gdn_slot_states(&ctx, list, &cfg, num_gdn_layers, max_slots)?;
+        let (ws_arena, ws) = alloc_q38_workspace(
             &ctx,
             list,
-            max_ctx,
-            rot_dim,
-            cfg.rope_theta,
-            cfg.rope_yarn,
-            cfg.rope_llama3,
-            cfg.rope_freqs.as_deref(),
+            &cfg,
+            (max_ctx, prefill_chunk_m),
+            tp.need_qkv_planar,
+            tp.need_nvfp4_seq,
         )?;
-        let nvfp4_seq = tp
-            .need_nvfp4_seq
-            .then(|| DenseNvfp4SeqBuf::allocate(&ctx, list, prefill_chunk_m.max(MAX_VERIFY_M)))
-            .transpose()?;
-        let ws = Q38Workspace {
-            d_rope_cos,
-            d_rope_sin,
-            d_residual,
-            d_norm,
-            d_gdn_qkv,
-            d_gdn_qkv_conv,
-            d_gdn_z,
-            d_gdn_a,
-            d_gdn_b,
-            d_gdn_out,
-            d_qkv,
-            d_qkv_planar,
-            d_attn_gate,
-            d_q_rot,
-            d_attn_out,
-            d_mlp_mid,
-            nvfp4_seq,
-            h_embed_stage: PinnedHostBuffer::alloc_aligned(&ctx, prefill_chunk_m * hidden * 2)?,
-        };
-
-        let gdn_vram_bytes: usize = d_gdn_conv_states
-            .iter()
-            .map(DeviceBuffer::len)
-            .sum::<usize>()
-            + d_gdn_rec_states
-                .iter()
-                .map(DeviceBuffer::len)
-                .sum::<usize>();
-        let vram_used_bytes = weight_arena.total_allocated_bytes() as u64
-            + ws_arena.total_allocated_bytes() as u64
-            + (gdn_vram_bytes + ws.d_rope_cos.len() + ws.d_rope_sin.len()) as u64
-            + ws.nvfp4_seq
-                .as_ref()
-                .map_or(0, DenseNvfp4SeqBuf::vram_bytes)
-            + kv.vram_bytes()
-            + lm_head.vram_bytes();
+        let vram_used_bytes = compute_q38_vram_bytes(
+            &weight_arena,
+            &ws_arena,
+            &gdn_states,
+            &ws,
+            kv.vram_bytes() + lm_head.vram_bytes(),
+        );
+        let (nvme_cache, nvme_stage) = open_q38_nvme_cache(
+            opts,
+            &ctx,
+            &cfg,
+            &manifest.fingerprint,
+            (max_ctx, kv.bytes_per_page()),
+            &gdn_states,
+        )?;
         let model_name = hf_dir.file_name().map_or_else(
             || "qwen3.8-dense".into(),
             |s| s.to_string_lossy().into_owned(),
         );
 
-        let fp = format!(
-            "qwen38-dense|weights={}|fp={}|paged-kv-v2={:?}|ctx={max_ctx}|l={}|h={}",
-            opts.weight_precision,
-            manifest.fingerprint,
-            KvQuantMode::Q8_0,
-            cfg.num_hidden_layers,
-            cfg.hidden_size
-        );
-        let (nvme_cache, nvme_stage) = NvmeStateCache::open_staged(
-            (
-                opts.kv_cache_dir.as_deref(),
-                opts.kv_cache_disk_gb,
-                opts.kv_cache_ttl_hours,
-            ),
-            fp,
-            &ctx,
-            kv.bytes_per_page()
-                .max(conv_slot_bytes.min(NVME_STAGE_CAP_BYTES))
-                .max(rec_slot_bytes.min(NVME_STAGE_CAP_BYTES))
-                .max(64 * 1024),
-        )?;
-
         Ok(Self {
             model_name,
+            full_gate_type: cfg.attn_gate_type,
             cfg,
-            full_gate_type,
             runtime,
             catalog,
             embed_tokens_f16,
@@ -593,8 +352,8 @@ impl Qwen38DenseTarget {
             nvme_cache,
             nvme_stage,
             last_slot_argmax: vec![None; max_slots],
-            d_gdn_conv_states,
-            d_gdn_rec_states,
+            d_gdn_conv_states: gdn_states.conv,
+            d_gdn_rec_states: gdn_states.rec,
             aux: AuxCaptureBuf::new(),
             spec_rollback: None,
             layers,
@@ -622,16 +381,338 @@ impl Qwen38DenseTarget {
     }
 }
 
-fn load_gdn_mixer_pass(
-    p: &mut WeightPass<'_>,
-    loader: &xedeek_hf::SafetensorsLoader,
-    lp: &str,
-    gdn_layer_idx: usize,
-    hidden: usize,
-    (gdn_qkv, gdn_v, gdn_vh, gdn_hd, gdn_conv_k): (usize, usize, usize, usize, usize),
+struct Q38LoadCtx<'a> {
+    loader: &'a SafetensorsLoader,
+    cfg: &'a ModelConfig,
     fallback: TensorDType,
     fp8_block: (usize, usize),
+}
+
+fn open_qwen38_checkpoint(
+    hf_dir: &Path,
+    opts: &Qwen38DenseOptions,
+) -> Result<(HfDirManifest, ModelConfig, CheckpointSource, TensorDType), EngineError> {
+    xedeek_hf::precision::validate_precision(
+        xedeek_core::ModelFamily::Qwen38Dense,
+        opts.weight_precision,
+    )?;
+    let mut manifest = inspect_model_path(hf_dir)?;
+    let source = CheckpointSource::open(hf_dir)?;
+    if source.as_safetensors().is_none() {
+        return Err(EngineError::Runtime(
+            "Qwen38DenseRunner GGUF loading is deferred to Milestone 2 (Safetensors directory required)"
+                .into(),
+        ));
+    }
+    let fallback = if opts.weight_precision == xedeek_core::model_registry::WeightPrecision::W4 {
+        TensorDType::W4A16G128
+    } else {
+        TensorDType::F16
+    };
+    manifest.lm_head_dtype = fallback;
+    let mut cfg = manifest.config;
+    cfg.validate()?;
+    if cfg.family != xedeek_core::ModelFamily::Qwen38Dense
+        || cfg.head_dim != 256
+        || cfg.gdn_head_dim != 128
+        || cfg.gdn_conv_k != 4
+    {
+        return Err(EngineError::Runtime(
+            "Qwen38DenseRunner requires dense Qwen3.8 HF directory (head_dim=256, gdn_head_dim=128, gdn_conv_k=4)".into(),
+        ));
+    }
+    cfg.normalize_active_vocab();
+    Ok((manifest, cfg, source, fallback))
+}
+
+fn init_q38_runtime(
+    kernels_dir: &Path,
+) -> Result<(L0Context, L0Runtime, KernelCatalog), EngineError> {
+    let ctx = L0Context::new()?;
+    let runtime = L0Runtime::new(ctx.clone());
+    let catalog = KernelCatalog::load_units_from_dir(
+        &ctx,
+        kernels_dir,
+        &[
+            KernelUnit::HcQsaPle,
+            KernelUnit::GatedDeltanet,
+            KernelUnit::GqaRope,
+            KernelUnit::W4a16Gemv,
+            KernelUnit::NormsRope,
+            KernelUnit::EmbedSample,
+            KernelUnit::FlashAttn,
+            KernelUnit::Nvfp4,
+        ],
+    )?;
+    Ok((ctx, runtime, catalog))
+}
+
+fn load_qwen38_weights(
+    ctx: &L0Context,
+    list: &mut ImmediateList,
+    source: &CheckpointSource,
+    manifest: &HfDirManifest,
+    cfg: &ModelConfig,
+    fallback: TensorDType,
+) -> Result<TwoPassResult<(DevSlice, Vec<Q38LayerWeights>)>, EngineError> {
+    let loader = source.as_safetensors().ok_or_else(|| {
+        EngineError::Runtime(
+            "Qwen38DenseRunner GGUF loading is deferred to Milestone 2 (Safetensors directory required)"
+                .into(),
+        )
+    })?;
+    let final_norm_key = loader
+        .find_first(&["model.language_model.norm.weight", "model.norm.weight"])
+        .ok_or_else(|| {
+            EngineError::Runtime("missing norm.weight in Qwen3.8 HF directory".into())
+        })?;
+    let load_ctx = Q38LoadCtx {
+        loader,
+        cfg,
+        fallback,
+        fp8_block: manifest.fp8_block_size,
+    };
+    let (n_layers, hidden, inter) = (
+        cfg.num_hidden_layers as usize,
+        cfg.hidden_size as usize,
+        cfg.intermediate_size as usize,
+    );
+    let layer_prefix = &manifest.layer_prefix;
+
+    // Two-pass declarative reserve + stream (`+1.0` RMSNorm shift on all norms EXCEPT `linear_attn.norm.weight`).
+    run_two_pass(
+        ctx,
+        list,
+        DeviceArena::new(),
+        Some(source),
+        manifest.fp8_block_size,
+        |p| {
+            let final_norm = p.norm(final_norm_key, true, hidden)?;
+            let mut layers = Vec::with_capacity(n_layers);
+            let (mut gdn_seq, mut kv_seq) = (0usize, 0usize);
+            for l in 0..n_layers {
+                let lp = format!("{layer_prefix}{l}");
+                let attn_norm = p.norm(&format!("{lp}.input_layernorm.weight"), true, hidden)?;
+                let mlp_norm = p.norm(
+                    &format!("{lp}.post_attention_layernorm.weight"),
+                    true,
+                    hidden,
+                )?;
+                let mlp = DenseMlpWeights::load_pass(p, &lp, inter, hidden, fallback)?;
+                let mixer = if cfg.is_gdn_layer(l as u32) {
+                    let gdn_layer_idx = gdn_seq;
+                    gdn_seq += 1;
+                    Q38TokenMixer::Gdn(load_gdn_mixer_pass(p, &load_ctx, &lp, gdn_layer_idx)?)
+                } else {
+                    let kv_layer_idx = kv_seq;
+                    kv_seq += 1;
+                    Q38TokenMixer::FullAttn(load_full_attn_mixer_pass(
+                        p,
+                        &load_ctx,
+                        &lp,
+                        kv_layer_idx,
+                    )?)
+                };
+                layers.push(Q38LayerWeights {
+                    attn_norm,
+                    mlp_norm,
+                    mlp,
+                    mixer,
+                });
+            }
+            Ok((final_norm, layers))
+        },
+    )
+}
+
+struct GdnSlotStates {
+    conv: Vec<DeviceBuffer>,
+    rec: Vec<DeviceBuffer>,
+    conv_slot_bytes: usize,
+    rec_slot_bytes: usize,
+}
+
+fn alloc_gdn_slot_states(
+    ctx: &L0Context,
+    list: &mut ImmediateList,
+    cfg: &ModelConfig,
+    num_gdn_layers: usize,
+    max_slots: usize,
+) -> Result<GdnSlotStates, EngineError> {
+    let (conv_slot_bytes, rec_slot_bytes) = gdn_slot_state_bytes(
+        num_gdn_layers,
+        cfg.gdn_qkv_dim() as usize,
+        cfg.gdn_num_v_heads as usize,
+        cfg.gdn_head_dim as usize,
+    );
+    let mut conv = Vec::with_capacity(max_slots);
+    let mut rec = Vec::with_capacity(max_slots);
+    for _ in 0..max_slots {
+        let mut c = DeviceBuffer::alloc_aligned(ctx, conv_slot_bytes)?;
+        let mut r = DeviceBuffer::alloc_aligned(ctx, rec_slot_bytes)?;
+        list.fill_zero_at(&mut c, 0, conv_slot_bytes, None, &[])?;
+        list.fill_zero_at(&mut r, 0, rec_slot_bytes, None, &[])?;
+        conv.push(c);
+        rec.push(r);
+    }
+    list.synchronize()?;
+    Ok(GdnSlotStates {
+        conv,
+        rec,
+        conv_slot_bytes,
+        rec_slot_bytes,
+    })
+}
+
+fn alloc_q38_workspace(
+    ctx: &L0Context,
+    list: &mut ImmediateList,
+    cfg: &ModelConfig,
+    (max_ctx, prefill_chunk_m): (usize, usize),
+    need_qkv_planar: bool,
+    need_nvfp4_seq: bool,
+) -> Result<(DeviceArena, Q38Workspace), EngineError> {
+    let (hidden, inter, q_dim, qkv_dim) = (
+        cfg.hidden_size as usize,
+        cfg.intermediate_size as usize,
+        cfg.q_dim() as usize,
+        cfg.qkv_dim() as usize,
+    );
+    let (gdn_qkv, gdn_v, gdn_vh) = (
+        cfg.gdn_qkv_dim() as usize,
+        cfg.gdn_v_dim() as usize,
+        cfg.gdn_num_v_heads as usize,
+    );
+    let (ws_arena, s) = Q38WsSlices::allocate(
+        ctx,
+        DeviceArena::new(),
+        Q38WsSpec {
+            d_residual: prefill_chunk_m * hidden * 2,
+            d_norm: prefill_chunk_m * hidden * 2,
+            d_gdn_qkv: prefill_chunk_m * gdn_qkv * 2,
+            d_gdn_qkv_conv: prefill_chunk_m * gdn_qkv * 2,
+            d_gdn_z: prefill_chunk_m * gdn_v * 2,
+            d_gdn_a: prefill_chunk_m * gdn_vh * 2,
+            d_gdn_b: prefill_chunk_m * gdn_vh * 2,
+            d_gdn_out: prefill_chunk_m * gdn_v * 2,
+            d_qkv: prefill_chunk_m * qkv_dim * 2,
+            d_attn_gate: prefill_chunk_m * q_dim * 2,
+            d_q_rot: prefill_chunk_m * q_dim * 2,
+            d_attn_out: prefill_chunk_m * q_dim * 2,
+            d_mlp_mid: prefill_chunk_m * inter * 2,
+            d_qkv_planar: if need_qkv_planar {
+                prefill_chunk_m * qkv_dim * 2
+            } else {
+                0
+            },
+        },
+    )?;
+
+    let rot_dim = if cfg.partial_rotary_dim > 0 {
+        cfg.partial_rotary_dim as usize
+    } else {
+        64
+    };
+    let (d_rope_cos, d_rope_sin) = upload_rope_tables_buf(
+        ctx,
+        list,
+        max_ctx,
+        rot_dim,
+        cfg.rope_theta,
+        cfg.rope_yarn,
+        cfg.rope_llama3,
+        cfg.rope_freqs.as_deref(),
+    )?;
+    let nvfp4_seq = need_nvfp4_seq
+        .then(|| DenseNvfp4SeqBuf::allocate(ctx, list, prefill_chunk_m.max(MAX_VERIFY_M)))
+        .transpose()?;
+    let ws = Q38Workspace {
+        d_rope_cos,
+        d_rope_sin,
+        d_residual: s.d_residual,
+        d_norm: s.d_norm,
+        d_gdn_qkv: s.d_gdn_qkv,
+        d_gdn_qkv_conv: s.d_gdn_qkv_conv,
+        d_gdn_z: s.d_gdn_z,
+        d_gdn_a: s.d_gdn_a,
+        d_gdn_b: s.d_gdn_b,
+        d_gdn_out: s.d_gdn_out,
+        d_qkv: s.d_qkv,
+        d_qkv_planar: s.d_qkv_planar,
+        d_attn_gate: s.d_attn_gate,
+        d_q_rot: s.d_q_rot,
+        d_attn_out: s.d_attn_out,
+        d_mlp_mid: s.d_mlp_mid,
+        nvfp4_seq,
+        h_embed_stage: PinnedHostBuffer::alloc_aligned(ctx, prefill_chunk_m * hidden * 2)?,
+    };
+    Ok((ws_arena, ws))
+}
+
+fn compute_q38_vram_bytes(
+    weight_arena: &DeviceArena,
+    ws_arena: &DeviceArena,
+    gdn_states: &GdnSlotStates,
+    ws: &Q38Workspace,
+    kv_and_lm_head_bytes: u64,
+) -> u64 {
+    let gdn_vram_bytes: usize = gdn_states.conv.iter().map(DeviceBuffer::len).sum::<usize>()
+        + gdn_states.rec.iter().map(DeviceBuffer::len).sum::<usize>();
+    weight_arena.total_allocated_bytes() as u64
+        + ws_arena.total_allocated_bytes() as u64
+        + (gdn_vram_bytes + ws.d_rope_cos.len() + ws.d_rope_sin.len()) as u64
+        + ws.nvfp4_seq
+            .as_ref()
+            .map_or(0, DenseNvfp4SeqBuf::vram_bytes)
+        + kv_and_lm_head_bytes
+}
+
+fn open_q38_nvme_cache(
+    opts: &Qwen38DenseOptions,
+    ctx: &L0Context,
+    cfg: &ModelConfig,
+    fingerprint: &str,
+    (max_ctx, page_bytes): (usize, usize),
+    gdn_states: &GdnSlotStates,
+) -> Result<(NvmeStateCache, Option<PinnedHostBuffer>), EngineError> {
+    let fp = format!(
+        "qwen38-dense|weights={}|fp={}|paged-kv-v2={:?}|ctx={max_ctx}|l={}|h={}",
+        opts.weight_precision,
+        fingerprint,
+        KvQuantMode::Q8_0,
+        cfg.num_hidden_layers,
+        cfg.hidden_size
+    );
+    NvmeStateCache::open_staged(
+        (
+            opts.kv_cache_dir.as_deref(),
+            opts.kv_cache_disk_gb,
+            opts.kv_cache_ttl_hours,
+        ),
+        fp,
+        ctx,
+        page_bytes
+            .max(gdn_states.conv_slot_bytes.min(NVME_STAGE_CAP_BYTES))
+            .max(gdn_states.rec_slot_bytes.min(NVME_STAGE_CAP_BYTES))
+            .max(64 * 1024),
+    )
+}
+
+fn load_gdn_mixer_pass(
+    p: &mut WeightPass<'_>,
+    load_ctx: &Q38LoadCtx<'_>,
+    lp: &str,
+    gdn_layer_idx: usize,
 ) -> Result<Q38GdnLayerWeights, EngineError> {
+    let (loader, fallback, fp8_block) = (load_ctx.loader, load_ctx.fallback, load_ctx.fp8_block);
+    let hidden = load_ctx.cfg.hidden_size as usize;
+    let (gdn_qkv, gdn_v, gdn_vh, gdn_hd, gdn_conv_k) = (
+        load_ctx.cfg.gdn_qkv_dim() as usize,
+        load_ctx.cfg.gdn_v_dim() as usize,
+        load_ctx.cfg.gdn_num_v_heads as usize,
+        load_ctx.cfg.gdn_head_dim as usize,
+        load_ctx.cfg.gdn_conv_k as usize,
+    );
     let qkv_k = format!("{lp}.linear_attn.in_proj_qkv");
     let z_k = format!("{lp}.linear_attn.in_proj_z");
     let qkv_q = WeightQuant::from_tensor_dtype(probe_linear_dtype(loader, &qkv_k, fallback))?;
@@ -706,14 +787,18 @@ fn load_gdn_mixer_pass(
 
 fn load_full_attn_mixer_pass(
     p: &mut WeightPass<'_>,
-    loader: &xedeek_hf::SafetensorsLoader,
+    load_ctx: &Q38LoadCtx<'_>,
     lp: &str,
     kv_layer_idx: usize,
-    hidden: usize,
-    (n_heads, head_dim, q_dim, qkv_dim): (usize, usize, usize, usize),
-    fallback: TensorDType,
-    fp8_block: (usize, usize),
 ) -> Result<Q38FullAttnLayerWeights, EngineError> {
+    let (loader, fallback, fp8_block) = (load_ctx.loader, load_ctx.fallback, load_ctx.fp8_block);
+    let hidden = load_ctx.cfg.hidden_size as usize;
+    let (n_heads, head_dim, q_dim, qkv_dim) = (
+        load_ctx.cfg.num_attention_heads as usize,
+        load_ctx.cfg.head_dim as usize,
+        load_ctx.cfg.q_dim() as usize,
+        load_ctx.cfg.qkv_dim() as usize,
+    );
     let (qp, kp, vp) = (
         format!("{lp}.self_attn.q_proj"),
         format!("{lp}.self_attn.k_proj"),

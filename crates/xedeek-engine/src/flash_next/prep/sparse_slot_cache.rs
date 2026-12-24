@@ -313,6 +313,10 @@ pub(crate) fn gather_kv_byte_pairs(
 /// Gathers `selected_positions` from paged Q8_0 host KV storage into contiguous staging pages.
 ///
 /// Output tokens are packed into destination pages `0..ceil(selected_positions.len() / 64)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public K/V data and scale gather helper re-exported at crate root"
+)]
 pub fn gather_host_kv_tokens(
     src_k_pages: &[u8],
     src_k_scales: &[u16],

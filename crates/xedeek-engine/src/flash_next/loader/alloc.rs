@@ -37,6 +37,101 @@ pub(crate) struct AllocatedKvBuffers {
     pub(crate) batch_scratch: Option<BatchDecodeScratch>,
 }
 
+fn alloc_host_sparse_kv_slot(
+    cfg: &ModelConfig,
+    ctx: &L0Context,
+    list: &mut ImmediateList,
+    plan: &HostSparseKvPlan,
+    (max_ctx, spill_root, opts): (usize, &Path, &FlashNextLoadOptions),
+) -> Result<QsaHostSparseKv, EngineError> {
+    let (Some(hl), Some(sl)) = (plan.host_layout, plan.stage_layout) else {
+        return Err(EngineError::Runtime(
+            "missing host/stage KV layout for sparse mode".into(),
+        ));
+    };
+    let nvme_th = opts
+        .qsa_nvme_threshold_tokens
+        .unwrap_or(DEFAULT_QSA_NVME_THRESHOLD_TOKENS);
+    let qsa_b = (if cfg.qsa_budget > 0 {
+        cfg.qsa_budget as usize
+    } else {
+        2048
+    })
+    .min(plan.vram_cap_tokens)
+    .max(1);
+    let pin = |n| PinnedHostBuffer::alloc_aligned(ctx, n);
+    let up_i32 = |l: &mut ImmediateList, v: &[i32]| upload_buf(ctx, l, bytemuck::cast_slice(v));
+
+    let (cold_pool, d_host_page_table, d_read_page_table) = if max_ctx > nvme_th
+        && hl.num_kv_layers > 0
+    {
+        let (pkb, psb) = (
+            hl.num_kv_heads * KV_PAGE_TOKENS * hl.data_bytes_per_ht,
+            hl.num_kv_heads * KV_PAGE_TOKENS * hl.scale_halves_per_ht * 2,
+        );
+        let window_pages = opts
+            .qsa_cold_window_pages
+            .unwrap_or(DEFAULT_QSA_COLD_WINDOW_PAGES)
+            .max(sl.max_pages);
+        let pool = QsaColdBlockPool::new(&QsaColdPoolConfig {
+            spill_root: spill_root.to_path_buf(),
+            num_kv_layers: hl.num_kv_layers,
+            max_pages: hl.max_pages,
+            page_k_b: pkb,
+            page_s_b: psb,
+            vram_cap_pages: plan.vram_cap_tokens.div_ceil(KV_PAGE_TOKENS),
+            write_ring_pages: DEFAULT_QSA_COLD_WRITE_RING_PAGES,
+            window_pages,
+        })?;
+        let (d_w, d_r) = (
+            up_i32(list, &pool.build_write_page_table())?,
+            up_i32(list, &pool.build_read_page_table())?,
+        );
+        let mib = (pool.window_pages() * hl.num_kv_layers * 2 * (pkb + psb)) as f64 / 1_048_576.0;
+        tracing::info!(
+            max_ctx,
+            nvme_threshold = nvme_th,
+            window_pages = pool.window_pages(),
+            write_ring_pages = pool.write_ring_pages(),
+            host_usm_mib = format_args!("{mib:.1}"),
+            "QSA NVMe cold sparse KV block streaming enabled"
+        );
+        (Some(pool), d_w, Some(d_r))
+    } else {
+        let pt: Vec<i32> = (0..hl.max_pages as i32).collect();
+        (None, up_i32(list, &pt)?, None)
+    };
+    let slot_caches = (0..hl.num_kv_layers)
+        .map(|_| {
+            let mut sc = HostSparseKvSlotCache::default();
+            sc.ensure_initialized(max_ctx, plan.slot_cache_begin, plan.slot_cache_cap);
+            sc
+        })
+        .collect();
+    Ok(QsaHostSparseKv {
+        host_layout: hl,
+        host_cap_tokens: 0,
+        host_k_pages: Vec::new(),
+        host_v_pages: Vec::new(),
+        host_k_scales: Vec::new(),
+        host_v_scales: Vec::new(),
+        d_host_page_table,
+        d_read_page_table,
+        cold_pool,
+        stage_k_pages: pin(sl.data_bytes_per_layer)?,
+        stage_v_pages: pin(sl.data_bytes_per_layer)?,
+        stage_k_scales: pin(sl.scale_elems_per_layer * 2)?,
+        stage_v_scales: pin(sl.scale_elems_per_layer * 2)?,
+        h_qsa_indices: pin(MAX_VERIFY_M * qsa_b * 4)?,
+        h_qsa_count: pin(MAX_VERIFY_M * 4)?,
+        h_qsa_upload_buf: None,
+        qsa_sel_scratch: Vec::with_capacity(qsa_b),
+        slot_caches,
+        slot_cache_begin: plan.slot_cache_begin,
+        migrated: false,
+    })
+}
+
 /// Allocates paged VRAM KV cache and optional host-pinned sparse KV mirror for `num_kv_layers`.
 pub(crate) fn alloc_kv_buffers(
     cfg: &ModelConfig,
@@ -50,11 +145,7 @@ pub(crate) fn alloc_kv_buffers(
     let slots = opts.max_batch_size.clamp(1, MAX_FLASH_NEXT_BATCH_SIZE);
     let host_sparse = max_ctx > host_sparse_kv_vram_cap_for_layers(num_kv_layers);
     let plan = HostSparseKvPlan::plan_with_layers(cfg, num_kv_layers, max_ctx, host_sparse)?;
-    let (vl, dev, pin) = (
-        plan.vram_layout,
-        |n| DeviceBuffer::alloc_aligned(ctx, n),
-        |n| PinnedHostBuffer::alloc_aligned(ctx, n),
-    );
+    let (vl, dev) = (plan.vram_layout, |n| DeviceBuffer::alloc_aligned(ctx, n));
     let (db, sb) = (
         vl.data_bytes_per_layer * slots,
         vl.scale_elems_per_layer * 2 * slots,
@@ -71,7 +162,7 @@ pub(crate) fn alloc_kv_buffers(
 
     let pt_vals: Vec<i32> = (0..vl.max_pages as i32).collect();
     let pt_b: &[u8] = bytemuck::cast_slice(&pt_vals);
-    let mut pt_stage = pin(pt_b.len())?;
+    let mut pt_stage = PinnedHostBuffer::alloc_aligned(ctx, pt_b.len())?;
     pt_stage.write_bytes(pt_b)?;
     let mut pts = Vec::with_capacity(slots);
     for _ in 0..slots {
@@ -87,92 +178,15 @@ pub(crate) fn alloc_kv_buffers(
         .transpose()?;
 
     let (host_sparse_kv, extra_host_sparse_kv) = if plan.host_sparse_kv {
-        let (Some(hl), Some(sl)) = (plan.host_layout, plan.stage_layout) else {
-            return Err(EngineError::Runtime(
-                "missing host/stage KV layout for sparse mode".into(),
-            ));
-        };
-        let nvme_th = opts
-            .qsa_nvme_threshold_tokens
-            .unwrap_or(DEFAULT_QSA_NVME_THRESHOLD_TOKENS);
-        let qsa_b = (if cfg.qsa_budget > 0 {
-            cfg.qsa_budget as usize
-        } else {
-            2048
-        })
-        .min(plan.vram_cap_tokens)
-        .max(1);
-        let up_i32 = |l: &mut ImmediateList, v: &[i32]| upload_buf(ctx, l, bytemuck::cast_slice(v));
         let mut hsks = Vec::with_capacity(slots);
         for _ in 0..slots {
-            let (cold_pool, d_host_page_table, d_read_page_table) =
-                if max_ctx > nvme_th && hl.num_kv_layers > 0 {
-                    let (pkb, psb) = (
-                        hl.num_kv_heads * KV_PAGE_TOKENS * hl.data_bytes_per_ht,
-                        hl.num_kv_heads * KV_PAGE_TOKENS * hl.scale_halves_per_ht * 2,
-                    );
-                    let window_pages = opts
-                        .qsa_cold_window_pages
-                        .unwrap_or(DEFAULT_QSA_COLD_WINDOW_PAGES)
-                        .max(sl.max_pages);
-                    let pool = QsaColdBlockPool::new(&QsaColdPoolConfig {
-                        spill_root: spill_root.to_path_buf(),
-                        num_kv_layers: hl.num_kv_layers,
-                        max_pages: hl.max_pages,
-                        page_k_b: pkb,
-                        page_s_b: psb,
-                        vram_cap_pages: plan.vram_cap_tokens.div_ceil(KV_PAGE_TOKENS),
-                        write_ring_pages: DEFAULT_QSA_COLD_WRITE_RING_PAGES,
-                        window_pages,
-                    })?;
-                    let (d_w, d_r) = (
-                        up_i32(list, &pool.build_write_page_table())?,
-                        up_i32(list, &pool.build_read_page_table())?,
-                    );
-                    let mib = (pool.window_pages() * hl.num_kv_layers * 2 * (pkb + psb)) as f64
-                        / 1_048_576.0;
-                    tracing::info!(
-                        max_ctx,
-                        nvme_threshold = nvme_th,
-                        window_pages = pool.window_pages(),
-                        write_ring_pages = pool.write_ring_pages(),
-                        host_usm_mib = format_args!("{mib:.1}"),
-                        "QSA NVMe cold sparse KV block streaming enabled"
-                    );
-                    (Some(pool), d_w, Some(d_r))
-                } else {
-                    let pt: Vec<i32> = (0..hl.max_pages as i32).collect();
-                    (None, up_i32(list, &pt)?, None)
-                };
-            let slot_caches = (0..hl.num_kv_layers)
-                .map(|_| {
-                    let mut sc = HostSparseKvSlotCache::default();
-                    sc.ensure_initialized(max_ctx, plan.slot_cache_begin, plan.slot_cache_cap);
-                    sc
-                })
-                .collect();
-            hsks.push(Some(QsaHostSparseKv {
-                host_layout: hl,
-                host_cap_tokens: 0,
-                host_k_pages: Vec::new(),
-                host_v_pages: Vec::new(),
-                host_k_scales: Vec::new(),
-                host_v_scales: Vec::new(),
-                d_host_page_table,
-                d_read_page_table,
-                cold_pool,
-                stage_k_pages: pin(sl.data_bytes_per_layer)?,
-                stage_v_pages: pin(sl.data_bytes_per_layer)?,
-                stage_k_scales: pin(sl.scale_elems_per_layer * 2)?,
-                stage_v_scales: pin(sl.scale_elems_per_layer * 2)?,
-                h_qsa_indices: pin(MAX_VERIFY_M * qsa_b * 4)?,
-                h_qsa_count: pin(MAX_VERIFY_M * 4)?,
-                h_qsa_upload_buf: None,
-                qsa_sel_scratch: Vec::with_capacity(qsa_b),
-                slot_caches,
-                slot_cache_begin: plan.slot_cache_begin,
-                migrated: false,
-            }));
+            hsks.push(Some(alloc_host_sparse_kv_slot(
+                cfg,
+                ctx,
+                list,
+                &plan,
+                (max_ctx, spill_root, opts),
+            )?));
         }
         let extra = hsks.split_off(1);
         (hsks.pop().flatten(), extra)
@@ -247,16 +261,29 @@ define_arena_workspace! {
     }
 }
 
-/// Reserves, materializes, and populates `workspace_arena` (including precomputed Partial RoPE).
-pub(crate) fn alloc_workspace(
+struct WorkspacePhaseSizes {
+    half_rot: usize,
+    m: usize,
+    lr: usize,
+    upk: usize,
+    h_b: usize,
+    hc_b: usize,
+    gqkv_b: usize,
+    gv_b: usize,
+    gvh_b: usize,
+    qkv_b: usize,
+    q_b: usize,
+    lf32: usize,
+    phase_b: usize,
+    qsa_b: usize,
+    max_blk: usize,
+    sh_i: usize,
+}
+
+fn compute_workspace_phase_sizes(
     cfg: &ModelConfig,
-    ctx: &L0Context,
-    list: &mut ImmediateList,
-    dims: (usize, usize, usize, usize),
-    ep: [usize; 4],
-    flags: (bool, bool, bool),
-) -> Result<(DeviceArena, WorkspaceSlices), EngineError> {
-    let ((max_ctx, dhc_lr, dhc_upk, cap), (need_planar, gn, dn)) = (dims, flags);
+    (max_ctx, dhc_lr, dhc_upk): (usize, usize, usize),
+) -> WorkspacePhaseSizes {
     let nz = |v: u32, d: usize| if v > 0 { v as usize } else { d };
     let (h, top_k, m, vocab) = (
         cfg.hidden_size as usize,
@@ -298,83 +325,91 @@ pub(crate) fn alloc_workspace(
         .max(align64(h_b) + align64(qkv_b) + 3 * align64(q_b) + align64(m * idx_d * 2))
         .max(align64(m * top_k * h * 4))
         .max(align64(lf32) + align64(MAX_VERIFY_M * vocab * 2));
+    WorkspacePhaseSizes {
+        half_rot,
+        m,
+        lr,
+        upk,
+        h_b,
+        hc_b,
+        gqkv_b,
+        gv_b,
+        gvh_b,
+        qkv_b,
+        q_b,
+        lf32,
+        phase_b,
+        qsa_b,
+        max_blk,
+        sh_i,
+    }
+}
+
+fn build_workspace_spec(
+    cfg: &ModelConfig,
+    dims: (usize, usize, usize, usize),
+    ep: [usize; 4],
+    flags: (bool, bool, bool),
+) -> (FlashNextWsSpec, WorkspacePhaseSizes) {
+    let ((max_ctx, dhc_lr, dhc_upk, cap), (need_planar, gn, dn)) = (dims, flags);
+    let s = compute_workspace_phase_sizes(cfg, (max_ctx, dhc_lr, dhc_upk));
+    let top_k = cfg.num_experts_per_tok as usize;
     let gqa_b = xedeek_l0::AttnKernels::gqa_decode_256_split_scratch_bytes(
         MAX_VERIFY_M,
         cfg.num_attention_heads as usize,
     );
-    let (rp, m16) = (max_ctx * half_rot * 4, m * 16);
-    let (mm, rl, sm) = (
-        m * top_k * (cfg.moe_intermediate_size as usize) * 2,
-        m * (cfg.num_experts as usize) * 4,
-        m * sh_i * 2,
-    );
-    let (iq, ik, isc, ii, ic) = (
-        MAX_VERIFY_M * 2048,
-        MAX_VERIFY_M * 512,
-        MAX_VERIFY_M * max_blk * 4,
-        MAX_VERIFY_M * qsa_b * 4,
-        MAX_VERIFY_M * 4,
-    );
-    let (rpk, hpk, am) = (
-        std::mem::size_of::<RoutedPack>(),
-        std::mem::size_of::<DispatchPack>(),
-        2048,
-    );
+    let (rp, m16) = (max_ctx * s.half_rot * 4, s.m * 16);
     let hp = cap >= 2;
     let opt_sz = |c: bool, n: usize| if c { n } else { 0 };
-    let (mut a, w) = FlashNextWsSlices::allocate(
-        ctx,
-        DeviceArena::for_device(ctx),
-        FlashNextWsSpec {
-            rope_cos: rp,
-            rope_sin: rp,
-            x_hc: hc_b,
-            x_in: h_b,
-            norm: h_b,
-            hc_post: m16,
-            phase: phase_b,
-            gqa_split_scratch: gqa_b,
-            qsa_q_idx: iq,
-            qsa_k_idx_causal: ik,
-            qsa_scores: isc,
-            qsa_indices: ii,
-            qsa_count: ic,
-            shared_mid: sm,
-            shared_out: h_b,
-            shared_hc_post: m16,
-            moe_mid: mm,
-            moe_out: h_b,
-            y_cpu: h_b,
-            router_logits: rl,
-            routed_pack: rpk,
-            hot_pack: hpk,
-            out_token: MAX_VERIFY_M * 4,
-            argmax_vals: am,
-            argmax_idxs: am,
-            pcie_gu_qw: opt_sz(hp, cap * ep[0]),
-            pcie_gu_sc: opt_sz(hp, cap * ep[1]),
-            pcie_gu_gs: opt_sz(hp && gn, cap * 8),
-            pcie_dn_qw: opt_sz(hp, cap * ep[2]),
-            pcie_dn_sc: opt_sz(hp, cap * ep[3]),
-            pcie_dn_gs: opt_sz(hp && dn, cap * 4),
-            qkv_planar: opt_sz(need_planar, qkv_b),
-        },
-    )?;
-    let (cos_b, sin_b) = build_rope_cos_sin_f32(max_ctx, half_rot * 2, cfg.rope_theta, None);
-    with_upload_ring(ctx, list, |ring, list| {
-        upload_bytes_arena(&mut a, list, ring, w.rope_cos, &cos_b)?;
-        upload_bytes_arena(&mut a, list, ring, w.rope_sin, &sin_b)
-    })?;
+    let spec = FlashNextWsSpec {
+        rope_cos: rp,
+        rope_sin: rp,
+        x_hc: s.hc_b,
+        x_in: s.h_b,
+        norm: s.h_b,
+        hc_post: m16,
+        phase: s.phase_b,
+        gqa_split_scratch: gqa_b,
+        qsa_q_idx: MAX_VERIFY_M * 2048,
+        qsa_k_idx_causal: MAX_VERIFY_M * 512,
+        qsa_scores: MAX_VERIFY_M * s.max_blk * 4,
+        qsa_indices: MAX_VERIFY_M * s.qsa_b * 4,
+        qsa_count: MAX_VERIFY_M * 4,
+        shared_mid: s.m * s.sh_i * 2,
+        shared_out: s.h_b,
+        shared_hc_post: m16,
+        moe_mid: s.m * top_k * (cfg.moe_intermediate_size as usize) * 2,
+        moe_out: s.h_b,
+        y_cpu: s.h_b,
+        router_logits: s.m * (cfg.num_experts as usize) * 4,
+        routed_pack: std::mem::size_of::<RoutedPack>(),
+        hot_pack: std::mem::size_of::<DispatchPack>(),
+        out_token: MAX_VERIFY_M * 4,
+        argmax_vals: 2048,
+        argmax_idxs: 2048,
+        pcie_gu_qw: opt_sz(hp, cap * ep[0]),
+        pcie_gu_sc: opt_sz(hp, cap * ep[1]),
+        pcie_gu_gs: opt_sz(hp && gn, cap * 8),
+        pcie_dn_qw: opt_sz(hp, cap * ep[2]),
+        pcie_dn_sc: opt_sz(hp, cap * ep[3]),
+        pcie_dn_gs: opt_sz(hp && dn, cap * 4),
+        qkv_planar: opt_sz(need_planar, s.qkv_b),
+    };
+    (spec, s)
+}
 
-    let [ple_emb, ple_key, ple_val] = phase_slices(w.phase, [h_b, hc_b, 0]);
+fn assemble_workspace_slices(w: &FlashNextWsSlices, s: &WorkspacePhaseSizes) -> WorkspaceSlices {
+    let [ple_emb, ple_key, ple_val] = phase_slices(w.phase, [s.h_b, s.hc_b, 0]);
     let [hc_normed, hc_mid, hc_mid_pad, hc_gate] =
-        phase_slices(w.phase, [hc_b, m * lr * 2, m * upk * 2, 0]);
-    let [attn_proj, gdn_qkv, gdn_qkv_conv, gdn_z, gdn_a, gdn_b, gdn_out] =
-        phase_slices(w.phase, [h_b, gqkv_b, gqkv_b, gv_b, gvh_b, gvh_b, 0]);
+        phase_slices(w.phase, [s.hc_b, s.m * s.lr * 2, s.m * s.upk * 2, 0]);
+    let [attn_proj, gdn_qkv, gdn_qkv_conv, gdn_z, gdn_a, gdn_b, gdn_out] = phase_slices(
+        w.phase,
+        [s.h_b, s.gqkv_b, s.gqkv_b, s.gv_b, s.gvh_b, s.gvh_b, 0],
+    );
     let [_, qkv, q_rot, attn_gate, attn_out, qsa_idx_qk_f16] =
-        phase_slices(w.phase, [h_b, qkv_b, q_b, q_b, q_b, 0]);
-    let [logits_f32, logits_f16] = phase_slices(w.phase, [lf32, 0]);
-    let ws = WorkspaceSlices {
+        phase_slices(w.phase, [s.h_b, s.qkv_b, s.q_b, s.q_b, s.q_b, 0]);
+    let [logits_f32, logits_f16] = phase_slices(w.phase, [s.lf32, 0]);
+    WorkspaceSlices {
         rope_cos: w.rope_cos,
         rope_sin: w.rope_sin,
         x_hc: w.x_hc,
@@ -428,6 +463,25 @@ pub(crate) fn alloc_workspace(
         pcie_dn_sc: w.pcie_dn_sc,
         pcie_dn_gs: w.pcie_dn_gs,
         qkv_planar: w.qkv_planar,
-    };
+    }
+}
+
+/// Reserves, materializes, and populates `workspace_arena` (including precomputed Partial RoPE).
+pub(crate) fn alloc_workspace(
+    cfg: &ModelConfig,
+    ctx: &L0Context,
+    list: &mut ImmediateList,
+    dims: (usize, usize, usize, usize),
+    ep: [usize; 4],
+    flags: (bool, bool, bool),
+) -> Result<(DeviceArena, WorkspaceSlices), EngineError> {
+    let (spec, sizes) = build_workspace_spec(cfg, dims, ep, flags);
+    let (mut a, w) = FlashNextWsSlices::allocate(ctx, DeviceArena::for_device(ctx), spec)?;
+    let (cos_b, sin_b) = build_rope_cos_sin_f32(dims.0, sizes.half_rot * 2, cfg.rope_theta, None);
+    with_upload_ring(ctx, list, |ring, list| {
+        upload_bytes_arena(&mut a, list, ring, w.rope_cos, &cos_b)?;
+        upload_bytes_arena(&mut a, list, ring, w.rope_sin, &sin_b)
+    })?;
+    let ws = assemble_workspace_slices(&w, &sizes);
     Ok((a, ws))
 }

@@ -115,6 +115,10 @@ impl DevSlice {
     }
 
     /// Enqueues a host-to-device copy from `src[src_offset..src_offset + len]` into `self`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Level Zero arena H2D copy operands and event sync"
+    )]
     pub fn copy_h2d(
         self,
         arena: &mut DeviceArena,
@@ -141,6 +145,10 @@ impl DevSlice {
     }
 
     /// Enqueues a device-to-host copy from `self` into `dst[dst_offset..dst_offset + len]`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Level Zero arena D2H copy operands and event sync"
+    )]
     pub fn copy_d2h(
         self,
         arena: &DeviceArena,
@@ -167,6 +175,10 @@ impl DevSlice {
     }
 
     /// Enqueues a device-to-device copy from `self` into `dst[dst_offset..dst_offset + len]`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Level Zero arena-to-buffer D2D copy operands and event sync"
+    )]
     pub fn copy_d2d_to_buf(
         self,
         arena: &DeviceArena,
@@ -190,6 +202,10 @@ impl DevSlice {
     }
 
     /// Enqueues a device-to-device copy from `src[src_offset..src_offset + len]` into `self`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Level Zero buffer-to-arena D2D copy operands and event sync"
+    )]
     pub fn copy_d2d_from_buf(
         self,
         arena: &mut DeviceArena,
@@ -1144,6 +1160,10 @@ pub(crate) fn fill_custom_spec(metrics: &mut GenMetrics, out: CustomSpecOutput) 
 }
 
 /// Captures `residual[m, hidden]` into `aux_hidden[tok, aux_slot, :]` (`hidden % 128 == 0`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "thin Level Zero kernel dispatch wrapper mirroring aux-capture ABI"
+)]
 pub fn capture_aux_slice<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,

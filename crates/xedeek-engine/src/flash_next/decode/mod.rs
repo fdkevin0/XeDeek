@@ -52,6 +52,10 @@ pub struct DecodeSlotInput {
 }
 
 /// Executes a single-token (`M=1`) forward pass on slot `0` at logical sequence position `pos`.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "public M=1 decode API called from flash_next_actor and integration tests"
+)]
 pub fn forward_single_token(
     model: &mut LoadedModel,
     tok_id: i32,
@@ -74,6 +78,11 @@ pub fn forward_single_token(
 }
 
 /// Executes a single-token (`M=1`) forward pass on `slot` at logical sequence position `pos`.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    reason = "public slot-indexed M=1 decode API called from flash_next_actor"
+)]
 pub fn forward_single_token_slot(
     model: &mut LoadedModel,
     slot: usize,

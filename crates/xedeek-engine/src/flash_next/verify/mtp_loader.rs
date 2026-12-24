@@ -238,6 +238,324 @@ fn alloc_mtp_scratch(
     Ok((s, kv_l.max_tokens, vram))
 }
 
+struct MtpHostWeights {
+    norms: Vec<Vec<f32>>,
+    dhc_p: Vec<DynamicHcPacked>,
+    fc_emb: xedeek_hf::PackedLinear,
+    fc_hid: xedeek_hf::PackedLinear,
+    o_p: xedeek_hf::PackedLinear,
+    qkv_p: xedeek_hf::PackedLinear,
+    gate_p: xedeek_hf::PackedLinear,
+    qsa_gate_concat: bool,
+    q_norm_v: Option<Vec<f32>>,
+    k_norm_v: Option<Vec<f32>>,
+    sh_gu_p: Option<xedeek_hf::PackedLinear>,
+    sh_dn_p: Option<xedeek_hf::PackedLinear>,
+    sh_gate_b: Option<Vec<u8>>,
+    router_w_b: Vec<u8>,
+    router_bias_v: Option<Vec<f32>>,
+    gu_bank: xedeek_hf::PackedExpertBank,
+    dn_bank: xedeek_hf::PackedExpertBank,
+    gu_fmt: MoeWeightFormat,
+    dn_fmt: MoeWeightFormat,
+    lm_qw: Vec<u32>,
+    lm_sc: Vec<u16>,
+}
+
+struct MtpSharedAndRouterHost {
+    sh_gu_p: Option<xedeek_hf::PackedLinear>,
+    sh_dn_p: Option<xedeek_hf::PackedLinear>,
+    sh_gate_b: Option<Vec<u8>>,
+    router_w_b: Vec<u8>,
+    router_bias_v: Option<Vec<f32>>,
+}
+
+fn load_mtp_shared_and_router(
+    ld: &SafetensorsLoader,
+    fp8: (usize, usize),
+) -> Result<MtpSharedAndRouterHost, EngineError> {
+    let has_sh = ld.has("mtp.layers.0.mlp.shared_expert.gate_proj.weight");
+    let sh_gu_p = has_sh
+        .then(|| {
+            let g = "mtp.layers.0.mlp.shared_expert.gate_proj";
+            let u = "mtp.layers.0.mlp.shared_expert.up_proj";
+            load_fused_gate_up(ld, g, u, TensorDType::W4A16G128, fp8)
+        })
+        .transpose()?;
+    let sh_dn_p = has_sh
+        .then(|| {
+            load_linear(
+                ld,
+                "mtp.layers.0.mlp.shared_expert.down_proj",
+                TensorDType::W4A16G128,
+                fp8,
+            )
+        })
+        .transpose()?;
+    let shg_k = "mtp.layers.0.mlp.shared_expert_gate.weight";
+    let sh_gate_b = (has_sh && ld.has(shg_k))
+        .then(|| load_tensor_f16_bytes(ld, shg_k))
+        .transpose()?
+        .map(|(_, b)| b);
+    let (_, router_w_b) = load_tensor_f16_bytes(ld, "mtp.layers.0.mlp.gate.weight")?;
+    let rb_k = "mtp.layers.0.mlp.gate.e_score_correction_bias";
+    let router_bias_v = ld
+        .has(rb_k)
+        .then(|| ld.load_f32(rb_k))
+        .transpose()?
+        .map(|(_, v)| v);
+    Ok(MtpSharedAndRouterHost {
+        sh_gu_p,
+        sh_dn_p,
+        sh_gate_b,
+        router_w_b,
+        router_bias_v,
+    })
+}
+
+fn load_mtp_host_weights(
+    ld: &SafetensorsLoader,
+    cfg: &ModelConfig,
+    (mtp_dir, target_dir): (&Path, &Path),
+    fp8: (usize, usize),
+    (active_vocab, vmap_u32): (usize, &[u32]),
+) -> Result<MtpHostWeights, EngineError> {
+    let (h, num_e, moe_i) = (
+        cfg.hidden_size as usize,
+        cfg.num_experts as usize,
+        cfg.moe_intermediate_size as usize,
+    );
+    let w4 = |n| load_linear(ld, n, TensorDType::W4A16G128, fp8);
+    let opt_norm = |n| ld.has(n).then(|| load_norm_f32(ld, n, true)).transpose();
+
+    let norms: Vec<Vec<f32>> = [
+        "mtp.pre_fc_norm_embedding.weight",
+        "mtp.pre_fc_norm_hidden.weight",
+        "mtp.layers.0.attn_hyper_connection.hc_norm.weight",
+        "mtp.layers.0.mlp_hyper_connection.hc_norm.weight",
+        "mtp.hyper_connection_mixer.hc_norm.weight",
+    ]
+    .into_iter()
+    .map(|n| load_norm_f32(ld, n, true))
+    .collect::<Result<_, _>>()?;
+    let dhc_p: Vec<DynamicHcPacked> = [
+        ("mtp.layers.0.attn_hyper_connection", true),
+        ("mtp.layers.0.mlp_hyper_connection", true),
+        ("mtp.hyper_connection_mixer", false),
+    ]
+    .into_iter()
+    .map(|(p, i)| load_dynamic_hc(ld, p, false, i))
+    .collect::<Result<_, _>>()?;
+    let (fc_emb, fc_hid, o_p) = (
+        w4("mtp.fc_embedding")?,
+        w4("mtp.fc_hidden")?,
+        w4("mtp.layers.0.self_attn.o_proj")?,
+    );
+    let (nh, hd) = (cfg.num_attention_heads as usize, cfg.head_dim as usize);
+    let qp = "mtp.layers.0.self_attn.q_proj";
+    let (q_only, gate_p) = load_deinterleaved_q_gate(ld, qp, nh, hd, TensorDType::W4A16G128, fp8)?;
+    let qkv_p = concat_packed_linears(&[
+        q_only,
+        w4("mtp.layers.0.self_attn.k_proj")?,
+        w4("mtp.layers.0.self_attn.v_proj")?,
+    ])?;
+    let qsa_gate_concat = gate_p.dtype() == qkv_p.dtype();
+    let q_norm_v = opt_norm("mtp.layers.0.self_attn.q_norm.weight")?;
+    let k_norm_v = opt_norm("mtp.layers.0.self_attn.k_norm.weight")?;
+    let sr = load_mtp_shared_and_router(ld, fp8)?;
+    let (gu_bank, dn_bank) = load_moe_experts_layer(
+        ld,
+        "mtp.layers.",
+        0,
+        num_e,
+        moe_i,
+        h,
+        MoeQuantMode::W3GuW4Dn,
+        fp8,
+    )?;
+    let (gu_fmt, dn_fmt) = (
+        tensor_dtype_cpu_moe_fmt(gu_bank.dtype())?,
+        tensor_dtype_cpu_moe_fmt(dn_bank.dtype())?,
+    );
+    let has_lm = mtp_dir.join("model.safetensors.index.json").is_file()
+        || ld.has("lm_head.weight")
+        || ld.has("lm_head.qweight");
+    let lm_rows: Vec<u32> = if vmap_u32.is_empty() {
+        (0..active_vocab as u32).collect()
+    } else {
+        vmap_u32.to_vec()
+    };
+    let (lm_qw, lm_sc) =
+        extract_pruned_lm_head_from_hf(if has_lm { mtp_dir } else { target_dir }, &lm_rows, fp8)?;
+    Ok(MtpHostWeights {
+        norms,
+        dhc_p,
+        fc_emb,
+        fc_hid,
+        o_p,
+        qkv_p,
+        gate_p,
+        qsa_gate_concat,
+        q_norm_v,
+        k_norm_v,
+        sh_gu_p: sr.sh_gu_p,
+        sh_dn_p: sr.sh_dn_p,
+        sh_gate_b: sr.sh_gate_b,
+        router_w_b: sr.router_w_b,
+        router_bias_v: sr.router_bias_v,
+        gu_bank,
+        dn_bank,
+        gu_fmt,
+        dn_fmt,
+        lm_qw,
+        lm_sc,
+    })
+}
+
+struct MtpUploadedParts {
+    pre_fc_norm_embed: DevSlice,
+    pre_fc_norm_hidden: DevSlice,
+    attn_dhc: DynamicHcDeviceWeights,
+    mlp_dhc: DynamicHcDeviceWeights,
+    final_dhc: DynamicHcDeviceWeights,
+    fc_embed: LinearWeight,
+    fc_hidden: LinearWeight,
+    o_proj: LinearWeight,
+    shared_gu: LinearWeight,
+    shared_dn: LinearWeight,
+    qkv_w: DevSlice,
+    qkv_s: DevSlice,
+    gate: LinearWeight,
+    q_norm: DevSlice,
+    k_norm: DevSlice,
+    shared_gate_w: DevSlice,
+    router_w: DevSlice,
+    router_bias: DevSlice,
+    gpu_exp: Option<[DevSlice; 5]>,
+    lm_head: LinearWeight,
+    d_ones_post: DevSlice,
+    d_vocab_map: DevSlice,
+}
+
+fn build_mtp_device_weights(
+    u: &MtpUploadedParts,
+    hw: MtpHostWeights,
+    arena: DeviceArena,
+    vmap_u32: &[u32],
+) -> Result<MtpDeviceWeights, EngineError> {
+    let experts = if let Some(slices) = u.gpu_exp {
+        MtpRoutedExperts::GpuResident(slices)
+    } else {
+        let (gu_qw, gu_sc, gq, gs) = take_bank(hw.gu_bank)?;
+        let (dn_qw, dn_sc, dq, ds) = take_bank(hw.dn_bank)?;
+        MtpRoutedExperts::HostCpu {
+            gu_qw,
+            gu_sc,
+            dn_qw,
+            dn_sc,
+            per_e: [gq, gs, dq, ds],
+        }
+    };
+    Ok(MtpDeviceWeights {
+        pre_fc_norm_embed: u.pre_fc_norm_embed,
+        pre_fc_norm_hidden: u.pre_fc_norm_hidden,
+        fc_embed: u.fc_embed,
+        fc_hidden: u.fc_hidden,
+        attn_dhc: u.attn_dhc,
+        mlp_dhc: u.mlp_dhc,
+        final_dhc: u.final_dhc,
+        qkv_w: u.qkv_w,
+        qkv_s: u.qkv_s,
+        gate: u.gate,
+        qsa_gate_concat: hw.qsa_gate_concat,
+        q_norm: u.q_norm,
+        k_norm: u.k_norm,
+        o_proj: u.o_proj,
+        shared_gu: u.shared_gu,
+        shared_dn: u.shared_dn,
+        shared_gate_w: u.shared_gate_w,
+        router_w: u.router_w,
+        router_bias: u.router_bias,
+        experts,
+        gu_fmt: hw.gu_fmt,
+        dn_fmt: hw.dn_fmt,
+        lm_head: u.lm_head,
+        d_vocab_map: u.d_vocab_map,
+        vocab_map: vmap_u32.iter().map(|&id| id as i32).collect(),
+        d_ones_post: u.d_ones_post,
+        _weight_arena: arena,
+    })
+}
+
+fn upload_mtp_device_weights(
+    ctx: &L0Context,
+    list: &mut ImmediateList,
+    cfg: &ModelConfig,
+    hw: MtpHostWeights,
+    (gpu_experts, fp8, active_vocab): (bool, (usize, usize), usize),
+    vmap_u32: &[u32],
+) -> Result<(MtpDeviceWeights, u64), EngineError> {
+    let (h, num_e) = (cfg.hidden_size as usize, cfg.num_experts as usize);
+    let ones_post = [1.0f32; MTP_MAX_M * 4];
+    let slot_bytes: Vec<u8> = (0..num_e as i16).flat_map(i16::to_le_bytes).collect();
+
+    let tp = run_two_pass(ctx, list, DeviceArena::new(), None, fp8, |p| {
+        let pre_fc_norm_embed = p.slice(&hw.norms[0])?;
+        let pre_fc_norm_hidden = p.slice(&hw.norms[1])?;
+        let n_attn = p.slice(&hw.norms[2])?;
+        let n_mlp = p.slice(&hw.norms[3])?;
+        let n_fin = p.slice(&hw.norms[4])?;
+        let attn_dhc = upload_dhc_packed_pass(p, &hw.dhc_p[0], n_attn, h)?;
+        let mlp_dhc = upload_dhc_packed_pass(p, &hw.dhc_p[1], n_mlp, h)?;
+        let final_dhc = upload_dhc_packed_pass(p, &hw.dhc_p[2], n_fin, h)?;
+        let (qkv_w, qkv_s, gate) = p.packed_concat(&hw.qkv_p, &hw.gate_p, hw.qsa_gate_concat)?;
+        let gpu_exp = gpu_experts
+            .then(|| {
+                Ok::<_, EngineError>([
+                    p.bytes(hw.gu_bank.qweight_bytes())?,
+                    p.bytes(hw.gu_bank.scale_bytes())?,
+                    p.bytes(hw.dn_bank.qweight_bytes())?,
+                    p.bytes(hw.dn_bank.scale_bytes())?,
+                    p.bytes(&slot_bytes)?,
+                ])
+            })
+            .transpose()?;
+        Ok(MtpUploadedParts {
+            pre_fc_norm_embed,
+            pre_fc_norm_hidden,
+            attn_dhc,
+            mlp_dhc,
+            final_dhc,
+            fc_embed: p.packed(&hw.fc_emb)?,
+            fc_hidden: p.packed(&hw.fc_hid)?,
+            o_proj: p.packed(&hw.o_p)?,
+            shared_gu: p.opt_packed(hw.sh_gu_p.as_ref())?,
+            shared_dn: p.opt_packed(hw.sh_dn_p.as_ref())?,
+            qkv_w,
+            qkv_s,
+            gate,
+            q_norm: p.opt_slice(hw.q_norm_v.as_deref())?,
+            k_norm: p.opt_slice(hw.k_norm_v.as_deref())?,
+            shared_gate_w: p.opt_slice(hw.sh_gate_b.as_deref())?,
+            router_w: p.slice(&hw.router_w_b)?,
+            router_bias: p.opt_slice(hw.router_bias_v.as_deref())?,
+            gpu_exp,
+            lm_head: p.raw_linear(
+                WeightQuant::W4A16G128,
+                active_vocab,
+                h,
+                cast_slice(&hw.lm_qw),
+                cast_slice(&hw.lm_sc),
+            )?,
+            d_ones_post: p.slice(&ones_post)?,
+            d_vocab_map: p.opt_slice((!vmap_u32.is_empty()).then_some(vmap_u32))?,
+        })
+    })?;
+    let w_vram = tp.arena.total_reserved_bytes() as u64;
+    let weights = build_mtp_device_weights(&tp.value, hw, tp.arena, vmap_u32)?;
+    Ok((weights, w_vram))
+}
+
 /// Loads Qwen4 Native MTP (`mtp.*`) weights directly from `mtp_dir` into `ctx`.
 pub(crate) fn load_mtp_hf_dir(
     ctx: &L0Context,
@@ -276,232 +594,22 @@ pub(crate) fn load_mtp_hf_dir(
     }
 
     let ld = SafetensorsLoader::open(mtp_dir)?;
-    let (h, num_e, moe_i) = (
-        cfg.hidden_size as usize,
-        cfg.num_experts as usize,
-        cfg.moe_intermediate_size as usize,
-    );
-    let w4 = |n| load_linear(&ld, n, TensorDType::W4A16G128, fp8);
-    let opt_norm = |n| ld.has(n).then(|| load_norm_f32(&ld, n, true)).transpose();
-
-    let norms: Vec<Vec<f32>> = [
-        "mtp.pre_fc_norm_embedding.weight",
-        "mtp.pre_fc_norm_hidden.weight",
-        "mtp.layers.0.attn_hyper_connection.hc_norm.weight",
-        "mtp.layers.0.mlp_hyper_connection.hc_norm.weight",
-        "mtp.hyper_connection_mixer.hc_norm.weight",
-    ]
-    .into_iter()
-    .map(|n| load_norm_f32(&ld, n, true))
-    .collect::<Result<_, _>>()?;
-    let dhc_p: Vec<DynamicHcPacked> = [
-        ("mtp.layers.0.attn_hyper_connection", true),
-        ("mtp.layers.0.mlp_hyper_connection", true),
-        ("mtp.hyper_connection_mixer", false),
-    ]
-    .into_iter()
-    .map(|(p, i)| load_dynamic_hc(&ld, p, false, i))
-    .collect::<Result<_, _>>()?;
-    let (fc_emb, fc_hid, o_p) = (
-        w4("mtp.fc_embedding")?,
-        w4("mtp.fc_hidden")?,
-        w4("mtp.layers.0.self_attn.o_proj")?,
-    );
-    let (nh, hd) = (cfg.num_attention_heads as usize, cfg.head_dim as usize);
-    let qp = "mtp.layers.0.self_attn.q_proj";
-    let (q_only, gate_p) = load_deinterleaved_q_gate(&ld, qp, nh, hd, TensorDType::W4A16G128, fp8)?;
-    let qkv_p = concat_packed_linears(&[
-        q_only,
-        w4("mtp.layers.0.self_attn.k_proj")?,
-        w4("mtp.layers.0.self_attn.v_proj")?,
-    ])?;
-    let qsa_gate_concat = gate_p.dtype() == qkv_p.dtype();
-    let q_norm_v = opt_norm("mtp.layers.0.self_attn.q_norm.weight")?;
-    let k_norm_v = opt_norm("mtp.layers.0.self_attn.k_norm.weight")?;
-    let has_sh = ld.has("mtp.layers.0.mlp.shared_expert.gate_proj.weight");
-    let sh_gu_p = has_sh
-        .then(|| {
-            let g = "mtp.layers.0.mlp.shared_expert.gate_proj";
-            let u = "mtp.layers.0.mlp.shared_expert.up_proj";
-            load_fused_gate_up(&ld, g, u, TensorDType::W4A16G128, fp8)
-        })
-        .transpose()?;
-    let sh_dn_p = has_sh
-        .then(|| w4("mtp.layers.0.mlp.shared_expert.down_proj"))
-        .transpose()?;
-    let shg_k = "mtp.layers.0.mlp.shared_expert_gate.weight";
-    let sh_gate_b = (has_sh && ld.has(shg_k))
-        .then(|| load_tensor_f16_bytes(&ld, shg_k))
-        .transpose()?
-        .map(|(_, b)| b);
-    let (_, router_w_b) = load_tensor_f16_bytes(&ld, "mtp.layers.0.mlp.gate.weight")?;
-    let rb_k = "mtp.layers.0.mlp.gate.e_score_correction_bias";
-    let router_bias_v = ld
-        .has(rb_k)
-        .then(|| ld.load_f32(rb_k))
-        .transpose()?
-        .map(|(_, v)| v);
-    let (gu_bank, dn_bank) = load_moe_experts_layer(
+    let hw = load_mtp_host_weights(
         &ld,
-        "mtp.layers.",
-        0,
-        num_e,
-        moe_i,
-        h,
-        MoeQuantMode::W3GuW4Dn,
+        &cfg,
+        (mtp_dir, target_dir),
         fp8,
+        (active_vocab, &vmap_u32),
     )?;
-    let (gu_fmt, dn_fmt) = (
-        tensor_dtype_cpu_moe_fmt(gu_bank.dtype())?,
-        tensor_dtype_cpu_moe_fmt(dn_bank.dtype())?,
-    );
-    let has_lm = mtp_dir.join("model.safetensors.index.json").is_file()
-        || ld.has("lm_head.weight")
-        || ld.has("lm_head.qweight");
-    let lm_rows: Vec<u32> = if vmap_u32.is_empty() {
-        (0..active_vocab as u32).collect()
-    } else {
-        vmap_u32.clone()
-    };
-    let (lm_qw, lm_sc) =
-        extract_pruned_lm_head_from_hf(if has_lm { mtp_dir } else { target_dir }, &lm_rows, fp8)?;
-    let ones_post = [1.0f32; MTP_MAX_M * 4];
-    let slot_bytes: Vec<u8> = (0..num_e as i16).flat_map(i16::to_le_bytes).collect();
-
     let gpu_experts = !should_offload_qwen4_mtp_experts(target_cfg);
-    let tp = run_two_pass(ctx, list, DeviceArena::new(), None, fp8, |p| {
-        let pre_fc_norm_embed = p.slice(&norms[0])?;
-        let pre_fc_norm_hidden = p.slice(&norms[1])?;
-        let n_attn = p.slice(&norms[2])?;
-        let n_mlp = p.slice(&norms[3])?;
-        let n_fin = p.slice(&norms[4])?;
-        let attn_dhc = upload_dhc_packed_pass(p, &dhc_p[0], n_attn, h)?;
-        let mlp_dhc = upload_dhc_packed_pass(p, &dhc_p[1], n_mlp, h)?;
-        let final_dhc = upload_dhc_packed_pass(p, &dhc_p[2], n_fin, h)?;
-        let fc_embed = p.packed(&fc_emb)?;
-        let fc_hidden = p.packed(&fc_hid)?;
-        let o_proj = p.packed(&o_p)?;
-        let shared_gu = p.opt_packed(sh_gu_p.as_ref())?;
-        let shared_dn = p.opt_packed(sh_dn_p.as_ref())?;
-        let (qkv_w, qkv_s, gate) = p.packed_concat(&qkv_p, &gate_p, qsa_gate_concat)?;
-        let q_norm = p.opt_slice(q_norm_v.as_deref())?;
-        let k_norm = p.opt_slice(k_norm_v.as_deref())?;
-        let shared_gate_w = p.opt_slice(sh_gate_b.as_deref())?;
-        let router_w = p.slice(&router_w_b)?;
-        let router_bias = p.opt_slice(router_bias_v.as_deref())?;
-        let gpu_exp = gpu_experts
-            .then(|| {
-                Ok::<_, EngineError>([
-                    p.bytes(gu_bank.qweight_bytes())?,
-                    p.bytes(gu_bank.scale_bytes())?,
-                    p.bytes(dn_bank.qweight_bytes())?,
-                    p.bytes(dn_bank.scale_bytes())?,
-                    p.bytes(&slot_bytes)?,
-                ])
-            })
-            .transpose()?;
-        let lm_head = p.raw_linear(
-            WeightQuant::W4A16G128,
-            active_vocab,
-            h,
-            cast_slice(&lm_qw),
-            cast_slice(&lm_sc),
-        )?;
-        let d_ones_post = p.slice(&ones_post)?;
-        let d_vocab_map = p.opt_slice((!vmap_u32.is_empty()).then_some(vmap_u32.as_slice()))?;
-        Ok((
-            pre_fc_norm_embed,
-            pre_fc_norm_hidden,
-            attn_dhc,
-            mlp_dhc,
-            final_dhc,
-            fc_embed,
-            fc_hidden,
-            o_proj,
-            shared_gu,
-            shared_dn,
-            qkv_w,
-            qkv_s,
-            gate,
-            q_norm,
-            k_norm,
-            shared_gate_w,
-            router_w,
-            router_bias,
-            gpu_exp,
-            lm_head,
-            d_ones_post,
-            d_vocab_map,
-        ))
-    })?;
-    let arena = tp.arena;
-    let w_vram = arena.total_reserved_bytes() as u64;
-    let (
-        pre_fc_norm_embed,
-        pre_fc_norm_hidden,
-        attn_dhc,
-        mlp_dhc,
-        final_dhc,
-        fc_embed,
-        fc_hidden,
-        o_proj,
-        shared_gu,
-        shared_dn,
-        qkv_w,
-        qkv_s,
-        gate,
-        q_norm,
-        k_norm,
-        shared_gate_w,
-        router_w,
-        router_bias,
-        gpu_exp,
-        lm_head,
-        d_ones_post,
-        d_vocab_map,
-    ) = tp.value;
-    let experts = if let Some(slices) = gpu_exp {
-        MtpRoutedExperts::GpuResident(slices)
-    } else {
-        let (gu_qw, gu_sc, gq, gs) = take_bank(gu_bank)?;
-        let (dn_qw, dn_sc, dq, ds) = take_bank(dn_bank)?;
-        MtpRoutedExperts::HostCpu {
-            gu_qw,
-            gu_sc,
-            dn_qw,
-            dn_sc,
-            per_e: [gq, gs, dq, ds],
-        }
-    };
-    let weights = MtpDeviceWeights {
-        pre_fc_norm_embed,
-        pre_fc_norm_hidden,
-        fc_embed,
-        fc_hidden,
-        attn_dhc,
-        mlp_dhc,
-        final_dhc,
-        qkv_w,
-        qkv_s,
-        gate,
-        qsa_gate_concat,
-        q_norm,
-        k_norm,
-        o_proj,
-        shared_gu,
-        shared_dn,
-        shared_gate_w,
-        router_w,
-        router_bias,
-        experts,
-        gu_fmt,
-        dn_fmt,
-        lm_head,
-        d_vocab_map,
-        vocab_map: vmap_u32.iter().map(|&id| id as i32).collect(),
-        d_ones_post,
-        _weight_arena: arena,
-    };
+    let (weights, w_vram) = upload_mtp_device_weights(
+        ctx,
+        list,
+        &cfg,
+        hw,
+        (gpu_experts, fp8, active_vocab),
+        &vmap_u32,
+    )?;
     let (scratch, kv_max, s_vram) = alloc_mtp_scratch(ctx, list, &cfg, active_vocab, max_ctx)?;
     Ok((cfg, weights, scratch, kv_max, w_vram + s_vram))
 }

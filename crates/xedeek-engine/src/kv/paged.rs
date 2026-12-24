@@ -648,6 +648,10 @@ impl PagedKvDevice {
 
 const DENSE_HEAD_DIM: i32 = 128;
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "thin Level Zero kernel dispatch wrapper mirroring fused QK-norm/RoPE/KV-write ABI"
+)]
 pub fn fused_qknorm_rope_kvwrite<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,

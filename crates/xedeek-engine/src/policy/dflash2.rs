@@ -88,11 +88,7 @@ impl<const N: usize> NgramRingIndex<N> {
     fn best_suffix_match(
         &self,
         key: [i32; N],
-        min_ml: u32,
-        max_check: u32,
-        cand_end: u32,
-        min_avail: usize,
-        total_len: u32,
+        bounds: SuffixMatchBounds,
         seq_at: impl Fn(u32) -> i32,
     ) -> Option<u32> {
         let h = hash_ngram(key);
@@ -104,21 +100,21 @@ impl<const N: usize> NgramRingIndex<N> {
         let (mut best_cand, mut best_ml) = (0u32, 0u32);
         for &cand in &self.table_pos[slot] {
             if cand == 0
-                || cand >= cand_end
-                || cand < min_ml
-                || cand - min_ml < win_lo
-                || ((cand_end - cand) as usize) < min_avail
+                || cand >= bounds.cand_end
+                || cand < bounds.min_ml
+                || cand - bounds.min_ml < win_lo
+                || ((bounds.cand_end - cand) as usize) < bounds.min_avail
             {
                 continue;
             }
-            let cap = max_check.min(cand - win_lo);
+            let cap = bounds.max_check.min(cand - win_lo);
             let mut ml = 0u32;
-            while ml < cap && self.at(cand - 1 - ml) == seq_at(total_len - 1 - ml) {
+            while ml < cap && self.at(cand - 1 - ml) == seq_at(bounds.total_len - 1 - ml) {
                 ml += 1;
             }
-            if ml >= min_ml && ml > best_ml {
+            if ml >= bounds.min_ml && ml > best_ml {
                 (best_ml, best_cand) = (ml, cand);
-                if ml >= max_check {
+                if ml >= bounds.max_check {
                     break;
                 }
             }
@@ -132,6 +128,15 @@ impl<const N: usize> NgramRingIndex<N> {
         }
         out.len()
     }
+}
+
+#[derive(Clone, Copy)]
+struct SuffixMatchBounds {
+    min_ml: u32,
+    max_check: u32,
+    cand_end: u32,
+    min_avail: usize,
+    total_len: u32,
 }
 
 #[inline]
@@ -187,10 +192,17 @@ impl PromptLookupIndex {
             self.ring.at(n - 2),
             self.ring.at(n - 1),
         ];
-        let Some(best_cand) = self
-            .ring
-            .best_suffix_match(key, 8, 24, n - 1, min_need, n, |i| self.ring.at(i))
-        else {
+        let Some(best_cand) = self.ring.best_suffix_match(
+            key,
+            SuffixMatchBounds {
+                min_ml: 8,
+                max_check: 24,
+                cand_end: n - 1,
+                min_avail: min_need,
+                total_len: n,
+            },
+            |i| self.ring.at(i),
+        ) else {
             return 0;
         };
         let avail = (n - 1 - best_cand) as usize;
@@ -259,10 +271,17 @@ impl ChainLookupIndex {
             seq_at(total_len - 2),
             seq_at(total_len - 1),
         ];
-        let Some(best_cand) = self
-            .ring
-            .best_suffix_match(key, min_ml, 16, count, 0, total_len, seq_at)
-        else {
+        let Some(best_cand) = self.ring.best_suffix_match(
+            key,
+            SuffixMatchBounds {
+                min_ml,
+                max_check: 16,
+                cand_end: count,
+                min_avail: 0,
+                total_len,
+            },
+            seq_at,
+        ) else {
             return 0;
         };
         let out_n = out_append.len().min((count - best_cand) as usize);
@@ -537,9 +556,7 @@ impl<'a> DFlash2PathSelector<'a> {
         cand_ids: &[i32],
         unary_scores: &[f32],
         hidden_gates: &[f32],
-        num_steps: usize,
-        top_k: usize,
-        candidate_limit: usize,
+        (num_steps, top_k, candidate_limit): (usize, usize, usize),
     ) -> Result<(), PolicyError> {
         if num_steps == 0
             || num_steps > DFLASH2_SELECTOR_MAX_STEPS
@@ -592,9 +609,7 @@ impl<'a> DFlash2PathSelector<'a> {
             cand_ids,
             unary_scores,
             hidden_gates,
-            num_steps,
-            top_k,
-            candidate_limit,
+            (num_steps, top_k, candidate_limit),
         )?;
         let n_cands = top_k.min(candidate_limit);
         let (mut token_ids, mut cand_indices) =

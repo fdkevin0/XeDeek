@@ -44,8 +44,8 @@ use crate::flash_next::step_metrics::{
     EngineStepTracker, StepDelta, StepResourceSnapshot, SLOT_PROC_CACHE_TTL,
 };
 use crate::prefix_cache::spec_runner::{
-    run_speculative_with_cache, run_speculative_with_cache_interruptible, SpecRunOutcome,
-    SpecRunOutput,
+    run_speculative_with_cache, run_speculative_with_cache_interruptible, SpecCacheRunReq,
+    SpecRunOutcome, SpecRunOutput,
 };
 use crate::prefix_cache::{PrefixCacheManager, PrefixCacheStats};
 use crate::spec_driver::SpecContinuation;
@@ -576,19 +576,16 @@ impl ServingActorBackend for RunnerState {
                     metrics.cancelled = cancel.is_cancelled();
                     Ok(())
                 } else {
-                    run_speculative_with_cache(
-                        model,
-                        spec_state,
-                        cache,
-                        &req.prompt_ids,
-                        &req.cache_plan,
-                        max_gen,
-                        req.stop_tokens(),
-                        &req.sampling,
-                        |batch| {
-                            send_stream_event(tx, TokenBatch::from_tokens(batch.to_vec()), cancel)
-                        },
-                    )
+                    let spec_req = SpecCacheRunReq {
+                        prompt_ids: &req.prompt_ids,
+                        cache_plan: &req.cache_plan,
+                        max_new_tokens: max_gen,
+                        stops: req.stop_tokens(),
+                        sampling: &req.sampling,
+                    };
+                    run_speculative_with_cache(model, spec_state, cache, &spec_req, |batch| {
+                        send_stream_event(tx, TokenBatch::from_tokens(batch.to_vec()), cancel)
+                    })
                     .map(|out| fill_spec_metrics(&mut metrics, out))
                     .map_err(EngineError::into_server_error)
                 }
@@ -641,15 +638,18 @@ impl ServingActorBackend for RunnerState {
         let Some(spec_state) = spec.as_mut() else {
             return Ok(B1SpecOutcome::FallbackToPool);
         };
+        let spec_req = SpecCacheRunReq {
+            prompt_ids: &item.req.prompt_ids,
+            cache_plan: &item.req.cache_plan,
+            max_new_tokens: max_gen,
+            stops: item.req.stop_tokens(),
+            sampling: &item.req.sampling,
+        };
         let out = run_speculative_with_cache_interruptible(
             model,
             spec_state,
             cache,
-            &item.req.prompt_ids,
-            &item.req.cache_plan,
-            max_gen,
-            item.req.stop_tokens(),
-            &item.req.sampling,
+            &spec_req,
             |batch| {
                 send_stream_event(
                     &item.tx,

@@ -339,6 +339,10 @@ impl QsaColdBlockPool {
     }
 
     /// Spills contiguous logical pages `[start_page .. start_page + num_pages)` for layer `qi` to NVMe.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "cross-module NVMe spill helper accepting K/V data and scale planes"
+    )]
     pub(crate) fn spill_layer_contiguous_pages(
         &mut self,
         qi: usize,

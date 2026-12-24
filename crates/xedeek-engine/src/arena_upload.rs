@@ -72,6 +72,10 @@ pub(crate) fn check_packed_shape(
 
 /// Output of [`run_two_pass`]: materialized `DeviceArena`, constructed loader output, and
 /// tracked NVFP4 / FP16 / `Q8_0` scratch flags.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent pass-2 workspace allocation requirement flags read by model loaders"
+)]
 pub(crate) struct TwoPassResult<T> {
     pub(crate) arena: DeviceArena,
     pub(crate) value: T,
@@ -159,6 +163,10 @@ pub(crate) fn run_two_pass<T>(
 /// returns zeroed placeholder slices/weights without reading tensor data. In Pass 2
 /// (`is_upload() == true`), the exact same sequence pops each `ArenaAlloc` from the tape and
 /// streams weights to VRAM via [`UploadStagingRing`].
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent pass-1/2 workspace requirement flags set by model loaders"
+)]
 pub(crate) struct WeightPass<'a> {
     arena: &'a mut DeviceArena,
     source: Option<&'a CheckpointSource>,

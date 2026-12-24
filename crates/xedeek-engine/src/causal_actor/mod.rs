@@ -209,6 +209,13 @@ impl<T: CausalTarget> SpecSession for CausalDFlashSession<'_, T> {
     }
 }
 
+pub(crate) struct SpecReqCtx<'a> {
+    pub(crate) req: &'a GenerateRequest,
+    pub(crate) max_gen: usize,
+    pub(crate) tx: &'a mpsc::Sender<TokenBatch>,
+    pub(crate) cancel: &'a CancellationToken,
+}
+
 pub(crate) fn run_dflash2_spec<T: CausalTarget>(
     target: &mut T,
     spec: &mut DFlashSpecState,
@@ -218,29 +225,29 @@ pub(crate) fn run_dflash2_spec<T: CausalTarget>(
     cancel: &CancellationToken,
     metrics: &mut GenMetrics,
 ) -> Result<(), EngineError> {
-    let _ = run_dflash2_spec_interruptible(
-        target,
-        spec,
+    let ctx = SpecReqCtx {
         req,
         max_gen,
         tx,
         cancel,
-        metrics,
-        &mut || false,
-    )?;
+    };
+    let _ = run_dflash2_spec_interruptible(target, spec, &ctx, metrics, &mut || false)?;
     Ok(())
 }
 
-pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
+struct PrefillDFlashOut {
+    cur_tok: i32,
+    last_take: usize,
+    vvals: [f32; MAX_VERIFY_M * LM_VERIFY_TOPK],
+    vids: [i32; MAX_VERIFY_M * LM_VERIFY_TOPK],
+}
+
+fn prefill_dflash2_prompt<T: CausalTarget>(
     target: &mut T,
     spec: &mut DFlashSpecState,
     req: &GenerateRequest,
-    max_gen: usize,
-    tx: &mpsc::Sender<TokenBatch>,
-    cancel: &CancellationToken,
     metrics: &mut GenMetrics,
-    should_yield: &mut dyn FnMut() -> bool,
-) -> Result<Option<SpecContinuation>, EngineError> {
+) -> Result<PrefillDFlashOut, EngineError> {
     let prompt_ids = &req.prompt_ids;
     let restore = target.try_restore_prefix(
         prompt_ids,
@@ -316,14 +323,38 @@ pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
     }
     let _ = target.save_prefix_checkpoint(prompt_ids);
     metrics.prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0;
+    Ok(PrefillDFlashOut {
+        cur_tok,
+        last_take,
+        vvals,
+        vids,
+    })
+}
+
+pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
+    target: &mut T,
+    spec: &mut DFlashSpecState,
+    ctx: &SpecReqCtx<'_>,
+    metrics: &mut GenMetrics,
+    should_yield: &mut dyn FnMut() -> bool,
+) -> Result<Option<SpecContinuation>, EngineError> {
+    let SpecReqCtx {
+        req,
+        max_gen,
+        tx,
+        cancel,
+    } = *ctx;
+    let prompt_ids = &req.prompt_ids;
+    let pf = prefill_dflash2_prompt(target, spec, req, metrics)?;
+    let mut cur_tok = pf.cur_tok;
 
     let mut sampler = new_sampler(req);
     let mut recent = initial_recent(prompt_ids, &req.sampling, 0);
     if let Some(smp) = sampler.as_mut() {
-        let row = last_take.saturating_sub(1) * LM_VERIFY_TOPK;
+        let row = pf.last_take.saturating_sub(1) * LM_VERIFY_TOPK;
         cur_tok = smp.sample_from_topk(
-            &vvals[row..row + LM_VERIFY_TOPK],
-            &vids[row..row + LM_VERIFY_TOPK],
+            &pf.vvals[row..row + LM_VERIFY_TOPK],
+            &pf.vids[row..row + LM_VERIFY_TOPK],
             &recent,
         );
         recent.push(cur_tok);
@@ -387,9 +418,28 @@ pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
         (out, loop_state.cur_tok, loop_state.cur_pos)
     };
 
+    stats.k_choice_counts = *spec.adaptive.k_choice_counts();
+    Ok(finalize_dflash2_spec_run(
+        outcome,
+        (final_tok, final_pos, t_dec),
+        (generated, recent, sampler, stats),
+        metrics,
+    ))
+}
+
+fn finalize_dflash2_spec_run(
+    outcome: SpecLoopOutcome,
+    (final_tok, final_pos, t_dec): (i32, usize, Instant),
+    (generated, recent, sampler, mut stats): (
+        Vec<i32>,
+        Vec<i32>,
+        Option<xedeek_runtime::sampler::TokenSampler>,
+        SpeculativeStats,
+    ),
+    metrics: &mut GenMetrics,
+) -> Option<SpecContinuation> {
     if outcome == SpecLoopOutcome::Yielded {
-        stats.k_choice_counts = *spec.adaptive.k_choice_counts();
-        return Ok(Some(SpecContinuation {
+        return Some(SpecContinuation {
             cur_tok: final_tok,
             cur_pos: final_pos,
             generated,
@@ -400,11 +450,9 @@ pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
             cache_tier: metrics.cache_tier,
             cached_tokens: metrics.cached_tokens.max(0) as usize,
             restore_ms: metrics.prefix_restore_ms,
-        }));
+        });
     }
-
     stats.decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
-    stats.k_choice_counts = *spec.adaptive.k_choice_counts();
     fill_custom_spec(
         metrics,
         CustomSpecOutput {
@@ -415,7 +463,7 @@ pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
             restore_ms: metrics.prefix_restore_ms,
         },
     );
-    Ok(None)
+    None
 }
 
 fn append_dflash_aux<T: CausalTarget>(

@@ -4,7 +4,7 @@ use xedeek_core::quant::kv_q4::KvQ4G32Spec;
 use xedeek_l0::{DeviceBuffer, ImmediateList, PinnedHostBuffer};
 
 use crate::flash_next::kernels::{dhc_4stream_rmsnorm_inject_post, dhc_gated_mix, dhc_silu_pad};
-use crate::flash_next::model_config_types::OP_TAG_DHC;
+use crate::flash_next::model_config_types::{DhcFusedLaunchArgs, OP_TAG_DHC};
 use crate::flash_next::model_types::{
     DevSlice, DynamicHcDeviceWeights, LoadedModel, QsaHostSparseKv, QsaLayerKvBuffers,
 };
@@ -182,6 +182,90 @@ fn copy_kv_quad_d2h(
     Ok(())
 }
 
+/// Copies populated VRAM KV pages `[0..n_tok)` of `slot` to pinned host KV (and NVMe if active),
+/// returning whether the source VRAM page table was an identity prefix.
+fn copy_vram_kv_layers_to_host(
+    model: &mut LoadedModel,
+    slot: usize,
+    n_tok: usize,
+) -> Result<bool, EngineError> {
+    ensure_vram_kv_tokens(model, slot, n_tok)?;
+    let n_pages = n_tok.div_ceil(KV_PAGE_TOKENS);
+    let n_kvh = model.config.num_key_value_heads as usize;
+    let hd = model.config.head_dim as usize;
+    let pk_b = n_kvh * KV_PAGE_TOKENS * KvQ4G32Spec::data_bytes_per_head_token(model.kv_quant, hd);
+    let ps_b =
+        n_kvh * KV_PAGE_TOKENS * KvQ4G32Spec::scale_halves_per_head_token(model.kv_quant, hd) * 2;
+    let pt = model.kv_page_table_host_slot(slot).to_vec();
+    let is_id = model.kv_pool.is_none()
+        && pt.len() >= n_pages
+        && pt[..n_pages]
+            .iter()
+            .enumerate()
+            .all(|(l, &p)| p == l as i32);
+
+    let kv_layers = &model.kv_layers;
+    let hsk = if slot == 0 {
+        model.host_sparse_kv.as_mut()
+    } else {
+        model
+            .extra_host_sparse_kv
+            .get_mut(slot - 1)
+            .and_then(Option::as_mut)
+    }
+    .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?;
+    let is_nvme = hsk.is_nvme_streaming();
+    let win = if is_nvme {
+        hsk.cold_pool
+            .as_ref()
+            .map_or(n_pages, QsaColdBlockPool::window_pages)
+    } else {
+        n_pages
+    };
+    let list = model.runtime.compute()?;
+
+    for (qi, kv) in kv_layers.iter().enumerate() {
+        let mut p_off = 0usize;
+        while p_off < n_pages {
+            let chunk = (n_pages - p_off).min(win);
+            if is_id {
+                let k = [0, p_off * pk_b, chunk * pk_b];
+                let s = [0, p_off * ps_b, chunk * ps_b];
+                copy_kv_quad_d2h(list, hsk, kv, qi, k, s)?;
+            } else {
+                for (c, &phys) in pt[p_off..p_off + chunk].iter().enumerate() {
+                    let p = usize::try_from(phys)
+                        .map_err(|_| EngineError::InvalidKvPlan("negative physical KV page id"))?;
+                    copy_kv_quad_d2h(
+                        list,
+                        hsk,
+                        kv,
+                        qi,
+                        [c * pk_b, p * pk_b, pk_b],
+                        [c * ps_b, p * ps_b, ps_b],
+                    )?;
+                }
+            }
+            if is_nvme {
+                list.synchronize()?;
+                if let Some(ref mut pool) = hsk.cold_pool {
+                    let (kb, sb) = (chunk * pk_b, chunk * ps_b);
+                    let kp = &hsk.host_k_pages[qi].as_bytes()[..kb];
+                    let vp = &hsk.host_v_pages[qi].as_bytes()[..kb];
+                    let ks = &hsk.host_k_scales[qi].as_bytes()[..sb];
+                    let vs = &hsk.host_v_scales[qi].as_bytes()[..sb];
+                    pool.spill_layer_contiguous_pages(qi, p_off, chunk, kp, vp, ks, vs)?;
+                }
+            }
+            p_off += chunk;
+        }
+    }
+    if !is_nvme {
+        list.synchronize()?;
+    }
+    Ok(is_id)
+}
+
 /// Copies all currently populated VRAM KV pages `[0..allocated_pages)` of `slot` to pinned host KV
 /// and marks `hsk.migrated = true`.
 pub(crate) fn migrate_vram_kv_to_host_slot(
@@ -194,7 +278,6 @@ pub(crate) fn migrate_vram_kv_to_host_slot(
         return Ok(());
     }
     let n_tok = existing_tokens.min(model.qsa_vram_cap_tokens);
-    let mut is_id = false;
     let ctx = model.runtime.context().clone();
     model.runtime.synchronize_active()?;
     let hsk = model
@@ -202,86 +285,11 @@ pub(crate) fn migrate_vram_kv_to_host_slot(
         .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?;
     hsk.ensure_host_backing_capacity(&ctx, None, needed_tokens.max(n_tok))?;
 
-    if n_tok > 0 {
-        ensure_vram_kv_tokens(model, slot, n_tok)?;
-        let n_pages = n_tok.div_ceil(KV_PAGE_TOKENS);
-        let n_kvh = model.config.num_key_value_heads as usize;
-        let hd = model.config.head_dim as usize;
-        let pk_b =
-            n_kvh * KV_PAGE_TOKENS * KvQ4G32Spec::data_bytes_per_head_token(model.kv_quant, hd);
-        let ps_b = n_kvh
-            * KV_PAGE_TOKENS
-            * KvQ4G32Spec::scale_halves_per_head_token(model.kv_quant, hd)
-            * 2;
-        let pt = model.kv_page_table_host_slot(slot).to_vec();
-        is_id = model.kv_pool.is_none()
-            && pt.len() >= n_pages
-            && pt[..n_pages]
-                .iter()
-                .enumerate()
-                .all(|(l, &p)| p == l as i32);
-
-        let kv_layers = &model.kv_layers;
-        let hsk = if slot == 0 {
-            model.host_sparse_kv.as_mut()
-        } else {
-            model
-                .extra_host_sparse_kv
-                .get_mut(slot - 1)
-                .and_then(Option::as_mut)
-        }
-        .ok_or_else(|| EngineError::Runtime("missing host_sparse_kv".into()))?;
-        let is_nvme = hsk.is_nvme_streaming();
-        let win = if is_nvme {
-            hsk.cold_pool
-                .as_ref()
-                .map_or(n_pages, QsaColdBlockPool::window_pages)
-        } else {
-            n_pages
-        };
-        let list = model.runtime.compute()?;
-
-        for (qi, kv) in kv_layers.iter().enumerate() {
-            let mut p_off = 0usize;
-            while p_off < n_pages {
-                let chunk = (n_pages - p_off).min(win);
-                if is_id {
-                    let k = [0, p_off * pk_b, chunk * pk_b];
-                    let s = [0, p_off * ps_b, chunk * ps_b];
-                    copy_kv_quad_d2h(list, hsk, kv, qi, k, s)?;
-                } else {
-                    for (c, &phys) in pt[p_off..p_off + chunk].iter().enumerate() {
-                        let p = usize::try_from(phys).map_err(|_| {
-                            EngineError::InvalidKvPlan("negative physical KV page id")
-                        })?;
-                        copy_kv_quad_d2h(
-                            list,
-                            hsk,
-                            kv,
-                            qi,
-                            [c * pk_b, p * pk_b, pk_b],
-                            [c * ps_b, p * ps_b, ps_b],
-                        )?;
-                    }
-                }
-                if is_nvme {
-                    list.synchronize()?;
-                    if let Some(ref mut pool) = hsk.cold_pool {
-                        let (kb, sb) = (chunk * pk_b, chunk * ps_b);
-                        let kp = &hsk.host_k_pages[qi].as_bytes()[..kb];
-                        let vp = &hsk.host_v_pages[qi].as_bytes()[..kb];
-                        let ks = &hsk.host_k_scales[qi].as_bytes()[..sb];
-                        let vs = &hsk.host_v_scales[qi].as_bytes()[..sb];
-                        pool.spill_layer_contiguous_pages(qi, p_off, chunk, kp, vp, ks, vs)?;
-                    }
-                }
-                p_off += chunk;
-            }
-        }
-        if !is_nvme {
-            list.synchronize()?;
-        }
-    }
+    let is_id = if n_tok > 0 {
+        copy_vram_kv_layers_to_host(model, slot, n_tok)?
+    } else {
+        false
+    };
 
     if let Some(hsk) = model.host_sparse_kv_slot_mut(slot) {
         if hsk.is_nvme_streaming() && needed_tokens > n_tok {
@@ -483,10 +491,20 @@ pub fn run_dynamic_hc_input(
         ws.hc_gate.addr,
     );
     if dhc.supports_fused_2k(h, m) {
-        let out = out_mixed.addr;
         return dhc
             .fused_2k(
-                cat, list, x_hc.addr, normed, mid_pad, out, out_post, h, eps, m,
+                cat,
+                list,
+                DhcFusedLaunchArgs {
+                    x_hc: x_hc.addr,
+                    hc_normed_scratch: normed,
+                    hc_mid_pad_scratch: mid_pad,
+                    out_mixed: out_mixed.addr,
+                    out_post,
+                    hidden: h,
+                    eps,
+                    m,
+                },
             )
             .map_err(EngineError::from);
     }

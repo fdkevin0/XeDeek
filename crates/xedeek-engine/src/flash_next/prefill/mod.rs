@@ -313,6 +313,171 @@ pub(super) fn run_layer_pre_moe(
     run_layer_pre_moe_slot(model, 0, l, clamped, pos_start, advance_ple_hist, false)
 }
 
+fn run_prefill_qsa_host_sparse_large_chunk(
+    model: &mut LoadedModel,
+    slot: usize,
+    qsa: &crate::flash_next::model_types::QsaLayerDeviceWeights,
+    (k_idx, vram_kv): (DevSlice, (u64, u64, u64, u64, u64)),
+    (pos_start, m, has_g, has_ix): (usize, usize, bool, bool),
+) -> Result<(), EngineError> {
+    let (ws, q_idx, m_i, pos_i) = (model.ws, qsa.qsa_idx, m as i32, pos_start as i32);
+    let eps = model.config.rms_norm_eps;
+    let pt_b = if slot == 0 {
+        &model.d_kv_page_table
+    } else {
+        &model.extra_kv_page_tables[slot - 1]
+    };
+    let hs = model.host_sparse_kv_slot(slot);
+    let (kp, ks, vp, vs, pt) = kv_backing_addrs(hs, &model.kv_layers, pt_b, q_idx);
+    let (rc, rs) = model.rope_addrs();
+    let (nh, nkv) = (
+        model.config.num_attention_heads as i32,
+        model.config.num_key_value_heads as i32,
+    );
+    let list = model.runtime.compute()?;
+    xedeek_l0::AttnKernels::new(&model.catalog).qknorm_prope_kvwrite(
+        list,
+        &xedeek_l0::QknormPropeKvwriteArgs {
+            qkv: ws.qkv.addr,
+            q_norm: qsa.q_norm.opt_addr(),
+            k_norm: qsa.k_norm.opt_addr(),
+            rope_cos: rc,
+            rope_sin: rs,
+            q_out: ws.q_rot.addr,
+            kv: xedeek_l0::PagedKvBufs {
+                k_pages: kp,
+                k_scales: ks,
+                v_pages: vp,
+                v_scales: vs,
+                page_table: pt,
+            },
+            m: m_i,
+            pos_start_imm: pos_i,
+            pos_start_dev: None,
+            n_heads: nh,
+            n_kv_heads: nkv,
+            eps,
+        },
+        None,
+        NO_WAIT,
+    )?;
+    if has_ix {
+        let (budget, comp) = (
+            sparse_budget_for(model) as i32,
+            model.config.qsa_compress as i32,
+        );
+        let (cat, list) = (&model.catalog, model.runtime.compute()?);
+        let (ix, iqn, ikn) = (
+            ws.qsa_idx_qk_f16.addr,
+            qsa.idx_q_norm.opt_addr(),
+            qsa.idx_k_norm.opt_addr(),
+        );
+        let (qi_o, ki_o) = (Some(ws.qsa_q_idx.addr), k_idx.opt_addr());
+        qsa_indexer_prep_qk(
+            cat, list, ix, iqn, ikn, qi_o, ki_o, m_i, pos_i, None, comp, eps,
+        )?;
+        let lp = QsaIndexerLaunchParams {
+            compress: comp,
+            budget,
+            kv_len: (pos_start + m) as i32,
+            ..Default::default()
+        };
+        let (qi, ki, wt) = (ws.qsa_q_idx.addr, k_idx.addr, qsa.idx_wt.opt_addr());
+        let (sc, id, cnt) = (
+            ws.qsa_scores.addr,
+            ws.qsa_indices.addr,
+            Some(ws.qsa_count.addr),
+        );
+        qsa_indexer_score_topk(cat, list, qi, ki, wt, sc, id, cnt, lp, None)?;
+    }
+    let n_base = stage_host_sparse_kv_layer_slot(model, slot, q_idx, pos_start, m, has_ix)?;
+    launch_gqa(model, vram_kv, has_g, m_i, n_base as i32)
+}
+
+fn run_prefill_qsa_mixer(
+    model: &mut LoadedModel,
+    slot: usize,
+    l: usize,
+    qsa: &crate::flash_next::model_types::QsaLayerDeviceWeights,
+    (pos_start, m): (usize, usize),
+) -> Result<(), EngineError> {
+    let (ws, m_i, pos_i) = (model.ws, m as i32, pos_start as i32);
+    let (has_g, has_ix) = run_qsa_qkv_proj(model, qsa, ws.qsa_idx_qk_f16.addr, m_i, true)?;
+    let cfg = &model.config;
+    let (q_d, kv_d) = (
+        cfg.q_dim() as i32,
+        (cfg.qkv_dim() as i32 - cfg.q_dim() as i32) / 2,
+    );
+    let gt = cfg.attn_gate_type;
+    let idx_d = ((cfg.qsa_indexer_heads + 1) * cfg.qsa_indexer_head_dim) as i32;
+    let (k_idx, pt_vram) = (
+        model.qsa_k_idx_slot(l, qsa, slot),
+        model.kv_page_table_addr(slot),
+    );
+    let kv_l = &model.kv_layers[qsa.qsa_idx];
+    let vram_kv = (
+        kv_l.k_pages.device_addr(),
+        kv_l.k_scales.device_addr(),
+        kv_l.v_pages.device_addr(),
+        kv_l.v_scales.device_addr(),
+        pt_vram,
+    );
+    if model
+        .host_sparse_kv_slot(slot)
+        .is_some_and(|hs| hs.migrated)
+    {
+        if m > MAX_VERIFY_M {
+            run_prefill_qsa_host_sparse_large_chunk(
+                model,
+                slot,
+                qsa,
+                (k_idx, vram_kv),
+                (pos_start, m, has_g, has_ix),
+            )?;
+        } else if slot == 0 && model.kv_pool.is_none() {
+            run_host_sparse_qsa_rows(model, qsa, ws.qsa_idx_qk_f16.addr, pos_start, m, 0)?;
+        } else {
+            let (qkv_u, q_u, ix_u) = (
+                (q_d + 2 * kv_d) as usize * 2,
+                q_d as usize * 2,
+                idx_d as usize * 2,
+            );
+            for ti in 0..m {
+                let g_a = has_g.then_some(ws.attn_gate.offset_bytes(ti * q_u).addr);
+                let (qkv_a, qr_a, ao_a, ix_a, p) = (
+                    ws.qkv.offset_bytes(ti * qkv_u).addr,
+                    ws.q_rot.offset_bytes(ti * q_u).addr,
+                    ws.attn_out.offset_bytes(ti * q_u).addr,
+                    ws.qsa_idx_qk_f16.offset_bytes(ti * ix_u).addr,
+                    pos_start + ti,
+                );
+                run_sparse_qsa_row_slot(
+                    model, slot, qsa, qkv_a, qr_a, g_a, ao_a, ix_a, k_idx, p, gt, true,
+                )?;
+            }
+        }
+    } else {
+        run_dense_qsa_kvwrite(
+            model,
+            qsa,
+            ws.qkv.addr,
+            ws.q_rot.addr,
+            ws.qsa_idx_qk_f16.addr,
+            k_idx,
+            pt_vram,
+            m_i,
+            pos_i,
+            has_ix,
+            sparse_budget_for(model),
+        )?;
+        launch_gqa(model, vram_kv, has_g, m_i, pos_i)?;
+    }
+    let (cat, list) = (&model.catalog, model.runtime.compute()?);
+    qsa.o_proj
+        .linear_f16(cat, list, ws.attn_out.addr, ws.attn_proj.addr, m_i)?;
+    Ok(())
+}
+
 fn run_layer_pre_moe_slot(
     model: &mut LoadedModel,
     slot: usize,
@@ -366,144 +531,7 @@ fn run_layer_pre_moe_slot(
             run_target_qsa(model, qsa, ws.qsa_idx_qk_f16.addr, m, pos_start, 0, fuse_hc)?;
         }
         TokenMixerDeviceWeights::Qsa(qsa) => {
-            let (has_g, has_ix) = run_qsa_qkv_proj(model, qsa, ws.qsa_idx_qk_f16.addr, m_i, true)?;
-            let cfg = &model.config;
-            let (q_d, kv_d) = (
-                cfg.q_dim() as i32,
-                (cfg.qkv_dim() as i32 - cfg.q_dim() as i32) / 2,
-            );
-            let (gt, eps) = (cfg.attn_gate_type, cfg.rms_norm_eps);
-            let idx_d = ((cfg.qsa_indexer_heads + 1) * cfg.qsa_indexer_head_dim) as i32;
-            let (k_idx, pt_vram) = (
-                model.qsa_k_idx_slot(l, qsa, slot),
-                model.kv_page_table_addr(slot),
-            );
-            let q_idx = qsa.qsa_idx;
-            let kv_l = &model.kv_layers[q_idx];
-            let vram_kv = (
-                kv_l.k_pages.device_addr(),
-                kv_l.k_scales.device_addr(),
-                kv_l.v_pages.device_addr(),
-                kv_l.v_scales.device_addr(),
-                pt_vram,
-            );
-            if model
-                .host_sparse_kv_slot(slot)
-                .is_some_and(|hs| hs.migrated)
-            {
-                if m > MAX_VERIFY_M {
-                    let pt_b = if slot == 0 {
-                        &model.d_kv_page_table
-                    } else {
-                        &model.extra_kv_page_tables[slot - 1]
-                    };
-                    let hs = model.host_sparse_kv_slot(slot);
-                    let (kp, ks, vp, vs, pt) = kv_backing_addrs(hs, &model.kv_layers, pt_b, q_idx);
-                    let (rc, rs) = model.rope_addrs();
-                    let (nh, nkv) = (
-                        model.config.num_attention_heads as i32,
-                        model.config.num_key_value_heads as i32,
-                    );
-                    let list = model.runtime.compute()?;
-                    xedeek_l0::AttnKernels::new(&model.catalog).qknorm_prope_kvwrite(
-                        list,
-                        &xedeek_l0::QknormPropeKvwriteArgs {
-                            qkv: ws.qkv.addr,
-                            q_norm: qsa.q_norm.opt_addr(),
-                            k_norm: qsa.k_norm.opt_addr(),
-                            rope_cos: rc,
-                            rope_sin: rs,
-                            q_out: ws.q_rot.addr,
-                            kv: xedeek_l0::PagedKvBufs {
-                                k_pages: kp,
-                                k_scales: ks,
-                                v_pages: vp,
-                                v_scales: vs,
-                                page_table: pt,
-                            },
-                            m: m_i,
-                            pos_start_imm: pos_i,
-                            pos_start_dev: None,
-                            n_heads: nh,
-                            n_kv_heads: nkv,
-                            eps,
-                        },
-                        None,
-                        NO_WAIT,
-                    )?;
-                    if has_ix {
-                        let (budget, comp) = (
-                            sparse_budget_for(model) as i32,
-                            model.config.qsa_compress as i32,
-                        );
-                        let (cat, list) = (&model.catalog, model.runtime.compute()?);
-                        let (ix, iqn, ikn) = (
-                            ws.qsa_idx_qk_f16.addr,
-                            qsa.idx_q_norm.opt_addr(),
-                            qsa.idx_k_norm.opt_addr(),
-                        );
-                        let (qi_o, ki_o) = (Some(ws.qsa_q_idx.addr), k_idx.opt_addr());
-                        qsa_indexer_prep_qk(
-                            cat, list, ix, iqn, ikn, qi_o, ki_o, m_i, pos_i, None, comp, eps,
-                        )?;
-                        let lp = QsaIndexerLaunchParams {
-                            compress: comp,
-                            budget,
-                            kv_len: (pos_start + m) as i32,
-                            ..Default::default()
-                        };
-                        let (qi, ki, wt) = (ws.qsa_q_idx.addr, k_idx.addr, qsa.idx_wt.opt_addr());
-                        let (sc, id, cnt) = (
-                            ws.qsa_scores.addr,
-                            ws.qsa_indices.addr,
-                            Some(ws.qsa_count.addr),
-                        );
-                        qsa_indexer_score_topk(cat, list, qi, ki, wt, sc, id, cnt, lp, None)?;
-                    }
-                    let n_base =
-                        stage_host_sparse_kv_layer_slot(model, slot, q_idx, pos_start, m, has_ix)?;
-                    launch_gqa(model, vram_kv, has_g, m_i, n_base as i32)?;
-                } else if slot == 0 && model.kv_pool.is_none() {
-                    run_host_sparse_qsa_rows(model, qsa, ws.qsa_idx_qk_f16.addr, pos_start, m, 0)?;
-                } else {
-                    let (qkv_u, q_u, ix_u) = (
-                        (q_d + 2 * kv_d) as usize * 2,
-                        q_d as usize * 2,
-                        idx_d as usize * 2,
-                    );
-                    for ti in 0..m {
-                        let g_a = has_g.then_some(ws.attn_gate.offset_bytes(ti * q_u).addr);
-                        let (qkv_a, qr_a, ao_a, ix_a, p) = (
-                            ws.qkv.offset_bytes(ti * qkv_u).addr,
-                            ws.q_rot.offset_bytes(ti * q_u).addr,
-                            ws.attn_out.offset_bytes(ti * q_u).addr,
-                            ws.qsa_idx_qk_f16.offset_bytes(ti * ix_u).addr,
-                            pos_start + ti,
-                        );
-                        run_sparse_qsa_row_slot(
-                            model, slot, qsa, qkv_a, qr_a, g_a, ao_a, ix_a, k_idx, p, gt, true,
-                        )?;
-                    }
-                }
-            } else {
-                run_dense_qsa_kvwrite(
-                    model,
-                    qsa,
-                    ws.qkv.addr,
-                    ws.q_rot.addr,
-                    ws.qsa_idx_qk_f16.addr,
-                    k_idx,
-                    pt_vram,
-                    m_i,
-                    pos_i,
-                    has_ix,
-                    sparse_budget_for(model),
-                )?;
-                launch_gqa(model, vram_kv, has_g, m_i, pos_i)?;
-            }
-            let (cat, list) = (&model.catalog, model.runtime.compute()?);
-            qsa.o_proj
-                .linear_f16(cat, list, ws.attn_out.addr, ws.attn_proj.addr, m_i)?;
+            run_prefill_qsa_mixer(model, slot, l, qsa, (pos_start, m))?;
         }
     }
 

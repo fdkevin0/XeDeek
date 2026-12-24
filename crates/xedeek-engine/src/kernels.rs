@@ -29,6 +29,10 @@ fn check_router_512_dims(
 }
 
 /// Fused `W4A16_G128` shared-expert `SiLU(gate) * up` GEMM/GEMV for arbitrary `m >= 1`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+)]
 pub fn fused_w4a16_gate_up_silu<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
@@ -98,6 +102,10 @@ pub fn fused_w4a16_gate_up_silu<S: ComputeSink + ?Sized>(
 }
 
 /// Chunked WY-form Gated DeltaNet prefill (`m > 8`, `head_dim == 128`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+)]
 pub fn gdn_chunked_prefill<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
@@ -140,6 +148,10 @@ pub fn gdn_chunked_prefill<S: ComputeSink + ?Sized>(
 }
 
 /// Dispatches `head_dim == 256` XMX causal GQA FlashAttention prefill (`m > 8`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+)]
 pub fn gqa_prefill_256<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
@@ -174,6 +186,10 @@ pub fn gqa_prefill_256<S: ComputeSink + ?Sized>(
 }
 
 /// Dispatches fused GDN `a` and `b` FP16 projections across `[M, hidden] -> [M, num_v_heads]`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+)]
 pub fn gdn_ab_proj_f16<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
@@ -211,6 +227,10 @@ pub fn gdn_ab_proj_f16<S: ComputeSink + ?Sized>(
 }
 
 /// Batched active-expert `W4A16_G128` Gate+Up+SwiGLU for decode (`M=1`, pairs with [`xedeek_l0::MoeKernels::moe_w4a16_down_accum`]).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+)]
 pub fn moe_w4a16_gate_up_swiglu<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
@@ -259,6 +279,10 @@ pub fn moe_w4a16_gate_up_swiglu<S: ComputeSink + ?Sized>(
 }
 
 /// Grouped multi-token MoE Gate+Up+SwiGLU for verify/prefill (`W3A16_G64` or `W4A16_G128`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+)]
 pub fn moe_gate_up_swiglu_grouped<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
@@ -427,6 +451,10 @@ fn moe_down_grouped_stage1<S: ComputeSink + ?Sized>(
 }
 
 /// Grouped multi-token MoE Down-projection + deterministic token reduction (`W3A16_G64` or `W4A16_G128`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+)]
 pub fn moe_down_grouped_accum<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
@@ -501,6 +529,10 @@ pub fn moe_down_grouped_accum<S: ComputeSink + ?Sized>(
 
 /// Grouped multi-token `W4A16_G128` MoE Down-projection + fused 4-stream HC post-injection,
 /// with optional folded `W4A16_G128` `shared_dn` GEMV for `M = 1..4`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+)]
 pub fn moe_w4a16_down_grouped_accum_hc_inject<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
@@ -644,6 +676,10 @@ pub struct SharedGuFusedArgs {
 }
 
 /// Heterogeneous-WG fused MoE Router Stage-1 GEMV + Shared-Expert `W4A16_G128` Gate+Up+SiLU (`m in {1..4}`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+)]
 pub fn moe_router_stage1_with_shared_gu<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
@@ -731,6 +767,10 @@ fn launch_router_512_stage1<S: ComputeSink + ?Sized>(
 }
 
 /// 2-stage MoE router GEMV + Top-K + optional fused `hot_pack` slot mapping.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+)]
 pub fn moe_router_512_topk_with_hot_pack<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
@@ -803,6 +843,10 @@ pub fn moe_router_512_topk_with_hot_pack<S: ComputeSink + ?Sized>(
 }
 
 /// 2-stage `M=2..4` MoE router GEMV + fused Top-K + `DeviceHotBatchMeta` builder.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+)]
 pub fn moe_router_512_topk_mb_with_batch_meta<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
@@ -874,6 +918,10 @@ pub fn moe_router_512_topk_mb_with_batch_meta<S: ComputeSink + ?Sized>(
 }
 
 /// 2-launch chunk-batched MoE router GEMM + exact Top-K + optional shared gate for prefill (`1 <= m <= 512`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+)]
 pub fn moe_router_512_topk_prefill<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,
@@ -925,6 +973,10 @@ pub fn moe_router_512_topk_prefill<S: ComputeSink + ?Sized>(
 }
 
 /// Batched active-expert `W3A16_G64` Down+Weighted-Accum for decode (`M=1`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "thin Level Zero kernel dispatch wrapper mirroring device ABI operands"
+)]
 pub fn moe_w3a16_down_accum<S: ComputeSink + ?Sized>(
     catalog: &KernelCatalog,
     sink: &mut S,

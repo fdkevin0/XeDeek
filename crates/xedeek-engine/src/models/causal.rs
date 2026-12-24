@@ -264,6 +264,100 @@ pub(crate) struct Gqa128Layer<'a> {
     pub(crate) o_proj: &'a LinearWeight,
 }
 
+struct Gqa128KvCtx {
+    q_norm: Option<u64>,
+    k_norm: Option<u64>,
+    cos_addr: u64,
+    sin_addr: u64,
+    kp: u64,
+    ks: u64,
+    vp: u64,
+    vs: u64,
+    n_heads: i32,
+    n_kv: i32,
+    eps: f32,
+    is_q4: bool,
+}
+
+fn dispatch_paged_gqa_128_slot(
+    catalog: &KernelCatalog,
+    list: &mut ImmediateList,
+    kv: &PagedKvDevice,
+    ctx: &Gqa128KvCtx,
+    slot_pos_count: (usize, i32, i32),
+    addrs: (u64, u64, u64),
+) -> Result<(), EngineError> {
+    let (slot, pos, count) = slot_pos_count;
+    let (qkv_a, qrot_a, out_a) = addrs;
+    let pt = kv.page_table_addr_slot(slot);
+    fused_qknorm_rope_kvwrite(
+        catalog,
+        list,
+        qkv_a,
+        ctx.q_norm,
+        ctx.k_norm,
+        ctx.cos_addr,
+        ctx.sin_addr,
+        qrot_a,
+        ctx.kp,
+        ctx.ks,
+        ctx.vp,
+        ctx.vs,
+        pt,
+        count,
+        pos,
+        None,
+        ctx.n_heads,
+        ctx.n_kv,
+        ctx.eps,
+        ctx.is_q4,
+    )?;
+    let kv_bufs = xedeek_l0::PagedKvBufs {
+        k_pages: ctx.kp,
+        k_scales: ctx.ks,
+        v_pages: ctx.vp,
+        v_scales: ctx.vs,
+        page_table: pt,
+    };
+    let attn = AttnKernels::new(catalog);
+    if count <= 8 {
+        attn.gqa_flash_decoding(
+            list,
+            &xedeek_l0::GqaFlashDecodeArgs {
+                q_rot: qrot_a,
+                kv: kv_bufs,
+                attn_out: out_a,
+                m: count,
+                pos_start_imm: pos,
+                pos_start_dev: None,
+                n_heads: ctx.n_heads,
+                n_kv_heads: ctx.n_kv,
+                kv_cap: 0,
+                is_q4: ctx.is_q4,
+            },
+            None,
+            &[],
+        )?;
+    } else {
+        attn.gqa_xmx_prefill_128(
+            list,
+            &xedeek_l0::GqaXmxPrefill128Args {
+                q_rot: qrot_a,
+                kv: kv_bufs,
+                attn_out: out_a,
+                m: count,
+                pos_start: pos,
+                n_heads: ctx.n_heads,
+                n_kv_heads: ctx.n_kv,
+                is_q4: ctx.is_q4,
+            },
+            None,
+            &[],
+        )?;
+    }
+    Ok(())
+}
+
 /// Executes a full pre-norm paged-KV GQA-128 attention block with residual accumulation:
 /// `RMSNorm -> QKV -> QK-norm + RoPE + KV-write + GQA-128 -> O-proj + residual`.
 #[expect(
@@ -307,112 +401,43 @@ pub(crate) fn dispatch_paged_gqa_128_block(
         hidden,
     )?;
     let kv_l = kv.layer(layer)?;
-    let (kp, ks, vp, vs) = (
-        kv_l.k_pages_addr(),
-        kv_l.k_scales_addr(),
-        kv_l.v_pages_addr(),
-        kv_l.v_scales_addr(),
-    );
-    let (n_heads, n_kv, eps, is_q4) = (
-        cfg.num_attention_heads as i32,
-        cfg.num_key_value_heads as i32,
-        cfg.rms_norm_eps,
-        kv.is_q4(),
-    );
-    let attn = AttnKernels::new(catalog);
-    let mut run_one = |slot: usize,
-                       pos: i32,
-                       count: i32,
-                       qkv_a: u64,
-                       qrot_a: u64,
-                       out_a: u64|
-     -> Result<(), EngineError> {
-        let pt = kv.page_table_addr_slot(slot);
-        fused_qknorm_rope_kvwrite(
-            catalog,
-            list,
-            qkv_a,
-            lw.q_norm,
-            lw.k_norm,
-            ws.cos_addr,
-            ws.sin_addr,
-            qrot_a,
-            kp,
-            ks,
-            vp,
-            vs,
-            pt,
-            count,
-            pos,
-            None,
-            n_heads,
-            n_kv,
-            eps,
-            is_q4,
-        )?;
-        let kv_bufs = xedeek_l0::PagedKvBufs {
-            k_pages: kp,
-            k_scales: ks,
-            v_pages: vp,
-            v_scales: vs,
-            page_table: pt,
-        };
-        if count <= 8 {
-            attn.gqa_flash_decoding(
-                list,
-                &xedeek_l0::GqaFlashDecodeArgs {
-                    q_rot: qrot_a,
-                    kv: kv_bufs,
-                    attn_out: out_a,
-                    m: count,
-                    pos_start_imm: pos,
-                    pos_start_dev: None,
-                    n_heads,
-                    n_kv_heads: n_kv,
-                    kv_cap: 0,
-                    is_q4,
-                },
-                None,
-                &[],
-            )?;
-        } else {
-            attn.gqa_xmx_prefill_128(
-                list,
-                &xedeek_l0::GqaXmxPrefill128Args {
-                    q_rot: qrot_a,
-                    kv: kv_bufs,
-                    attn_out: out_a,
-                    m: count,
-                    pos_start: pos,
-                    n_heads,
-                    n_kv_heads: n_kv,
-                    is_q4,
-                },
-                None,
-                &[],
-            )?;
-        }
-        Ok(())
+    let ctx = Gqa128KvCtx {
+        q_norm: lw.q_norm,
+        k_norm: lw.k_norm,
+        cos_addr: ws.cos_addr,
+        sin_addr: ws.sin_addr,
+        kp: kv_l.k_pages_addr(),
+        ks: kv_l.k_scales_addr(),
+        vp: kv_l.v_pages_addr(),
+        vs: kv_l.v_scales_addr(),
+        n_heads: cfg.num_attention_heads as i32,
+        n_kv: cfg.num_key_value_heads as i32,
+        eps: cfg.rms_norm_eps,
+        is_q4: kv.is_q4(),
     };
     match slots {
-        PagedAttnSlots::Single { slot, pos_start } => run_one(
-            slot,
-            pos_start as i32,
-            m_i32,
-            ws.d_qkv.addr,
-            ws.d_q_rot.addr,
-            ws.d_attn_out.addr,
+        PagedAttnSlots::Single { slot, pos_start } => dispatch_paged_gqa_128_slot(
+            catalog,
+            list,
+            kv,
+            &ctx,
+            (slot, pos_start as i32, m_i32),
+            (ws.d_qkv.addr, ws.d_q_rot.addr, ws.d_attn_out.addr),
         )?,
         PagedAttnSlots::Multi { slots, positions } => {
             let (qkv_dim, q_dim) = (cfg.qkv_dim() as usize, cfg.q_dim() as usize);
             for i in 0..m {
-                run_one(
-                    slots[i],
-                    positions[i] as i32,
-                    1,
-                    ws.d_qkv.offset_bytes(i * qkv_dim * 2).addr,
-                    ws.d_q_rot.offset_bytes(i * q_dim * 2).addr,
-                    ws.d_attn_out.offset_bytes(i * q_dim * 2).addr,
+                dispatch_paged_gqa_128_slot(
+                    catalog,
+                    list,
+                    kv,
+                    &ctx,
+                    (slots[i], positions[i] as i32, 1),
+                    (
+                        ws.d_qkv.offset_bytes(i * qkv_dim * 2).addr,
+                        ws.d_q_rot.offset_bytes(i * q_dim * 2).addr,
+                        ws.d_attn_out.offset_bytes(i * q_dim * 2).addr,
+                    ),
                 )?;
             }
         }
@@ -448,12 +473,12 @@ pub(crate) fn run_prefill_chunks(
     label: &str,
     tokens: &[i32],
     pos_start: usize,
-    max_ctx: usize,
-    chunk_m: usize,
+    bounds: (usize, usize),
     compute_last: bool,
     want_logits: bool,
     mut run_chunk: impl FnMut(&[i32], usize, bool, bool) -> Result<(i32, Option<Vec<f32>>), EngineError>,
 ) -> Result<(i32, Option<Vec<f32>>), EngineError> {
+    let (max_ctx, chunk_m) = bounds;
     if tokens.is_empty() {
         return Err(EngineError::Runtime(format!(
             "{label}::prefill requires non-empty tokens"

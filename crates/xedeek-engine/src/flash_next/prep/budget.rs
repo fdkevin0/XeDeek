@@ -316,6 +316,208 @@ pub fn estimate_vram_budget(
     estimate_vram_budget_slots(cfg, params, 1, WeightQuant::W4A16G128)
 }
 
+struct BudgetDims {
+    slots: usize,
+    nl: usize,
+    n_qsa: usize,
+    n_gdn: usize,
+    h: usize,
+    hc_h: usize,
+    inter: usize,
+    num_e: usize,
+    gdn_qkv: usize,
+    gdn_v: usize,
+    gdn_vh: usize,
+    gdn_hd: usize,
+    idx_h: usize,
+    idx_hd: usize,
+    idx_qk: usize,
+    q_dim: usize,
+    qkv_dim: usize,
+    hd: usize,
+    top_k: usize,
+    vocab: usize,
+    si: usize,
+    max_ctx: usize,
+    qsa_budget: usize,
+    max_blk: usize,
+}
+
+impl BudgetDims {
+    fn new(cfg: &ModelConfig, params: &VramBudgetParams, max_batch_size: usize) -> Self {
+        let nl = cfg.num_hidden_layers as usize;
+        let n_qsa = (0..nl).filter(|&l| !cfg.is_gdn_layer(l as u32)).count();
+        let h = cfg.hidden_size as usize;
+        let idx_h = cfg.qsa_indexer_heads as usize;
+        let idx_hd = cfg.qsa_indexer_head_dim as usize;
+        let max_ctx = params.max_ctx.max(1);
+        let max_blk = if cfg.qsa_compress > 0 {
+            max_ctx.div_ceil(cfg.qsa_compress as usize)
+        } else {
+            1
+        };
+        Self {
+            slots: max_batch_size.clamp(1, MAX_FLASH_NEXT_BATCH_SIZE),
+            nl,
+            n_qsa,
+            n_gdn: nl - n_qsa,
+            h,
+            hc_h: 4 * h,
+            inter: cfg.moe_intermediate_size as usize,
+            num_e: cfg.num_experts as usize,
+            gdn_qkv: cfg.gdn_qkv_dim() as usize,
+            gdn_v: cfg.gdn_v_dim() as usize,
+            gdn_vh: cfg.gdn_num_v_heads as usize,
+            gdn_hd: cfg.gdn_head_dim as usize,
+            idx_h,
+            idx_hd,
+            idx_qk: usize::from(idx_h > 0) * (idx_h + 1) * idx_hd,
+            q_dim: cfg.q_dim() as usize,
+            qkv_dim: cfg.qkv_dim() as usize,
+            hd: cfg.head_dim as usize,
+            top_k: cfg.num_experts_per_tok as usize,
+            vocab: cfg.active_lm_head_vocab as usize,
+            si: cfg.shared_inter as usize,
+            max_ctx,
+            qsa_budget: nz_or(cfg.qsa_budget, 2048),
+            max_blk,
+        }
+    }
+}
+
+fn estimate_backbone_weights_bytes(
+    d: &BudgetDims,
+    params: &VramBudgetParams,
+    projection: WeightQuant,
+) -> usize {
+    // Conservatively budget native projections at FP16 even when some are packed.
+    let linear = |n, k| projection.total_weight_bytes(n, k);
+    let gdn_w = linear(d.gdn_qkv, d.h)
+        + linear(d.gdn_v, d.h)
+        + linear(d.h, d.gdn_v)
+        + 4 * d.gdn_vh * d.h
+        + (4 * d.gdn_qkv + 2 * d.gdn_vh + d.gdn_hd + 2 * d.h + 48) * 4;
+    let qsa_w = linear(d.qkv_dim, d.h)
+        + linear(d.q_dim, d.h)
+        + linear(d.h, d.q_dim)
+        + usize::from(d.idx_qk > 0) * linear(d.idx_qk, d.h)
+        + (2 * d.hd + 2 * d.h + 300) * 4;
+    let shared_w = if d.si > 0 {
+        linear(2 * d.si, d.h) + linear(d.h, d.si)
+    } else {
+        0
+    };
+    let router_w = d.num_e * (2 * d.h + 4) + 2 * d.h;
+    let dhc_w = if let Some(exact) = params.dhc_weights_bytes_override {
+        exact
+    } else {
+        let dhc_q = params.dhc_quant;
+        usize::from(params.has_dynamic_hc)
+            * (2 * d.nl + 1)
+            * (dhc_q.total_weight_bytes(params.dhc_lowrank, d.hc_h)
+                + dhc_q.total_weight_bytes(d.hc_h, params.dhc_up_k_pad)
+                + 12 * d.hc_h)
+    };
+    let ple_q = params.ple_proj_quant;
+    let ple_w = usize::from(params.ple_mode)
+        * (ple_q.total_weight_bytes(d.hc_h, d.h) + ple_q.total_weight_bytes(d.h, d.h) + 272 * d.h);
+    d.n_gdn * gdn_w
+        + d.n_qsa * qsa_w
+        + d.nl * (shared_w + router_w)
+        + params.lm_head_quant.total_weight_bytes(d.vocab, d.h)
+        + dhc_w
+        + ple_w
+}
+
+fn estimate_kv_bytes(
+    cfg: &ModelConfig,
+    d: &BudgetDims,
+    params: &VramBudgetParams,
+) -> (usize, usize) {
+    let full_p = d.max_ctx.div_ceil(KV_PAGE_TOKENS);
+    let q8_ht = KvQ4G32Spec::data_bytes_per_head_token(KvQuantMode::Q8_0, d.hd)
+        + KvQ4G32Spec::scale_halves_per_head_token(KvQuantMode::Q8_0, d.hd) * 2;
+    let bpp = d.n_qsa * 2 * (cfg.num_key_value_heads as usize) * KV_PAGE_TOKENS * q8_ht;
+    let (kv_v1, kv_h1) = if params.host_sparse_kv {
+        let vcap = d
+            .qsa_budget
+            .max(host_sparse_kv_vram_cap_for_layers(d.n_qsa));
+        let vp = d.max_ctx.min(vcap).div_ceil(KV_PAGE_TOKENS);
+        if d.max_ctx > DEFAULT_QSA_NVME_THRESHOLD_TOKENS {
+            let win = DEFAULT_QSA_COLD_WINDOW_PAGES.min(full_p);
+            (vp * bpp + (vp * 2 + full_p + win) * 4, win * bpp)
+        } else {
+            (vp * bpp + (vp + full_p) * 4, full_p * bpp)
+        }
+    } else {
+        (full_p * bpp + full_p * 4, 0)
+    };
+    (d.slots * kv_v1, d.slots * kv_h1)
+}
+
+fn estimate_workspace_arena_bytes(
+    cfg: &ModelConfig,
+    d: &BudgetDims,
+    params: &VramBudgetParams,
+) -> usize {
+    let (m, vm, half_rot) = (
+        PREFILL_CHUNK_M,
+        MAX_VERIFY_M,
+        nz_or(cfg.partial_rotary_dim, d.hd) / 2,
+    );
+    let (iqk_ws, sh_ws) = (
+        if d.idx_qk > 0 { d.idx_qk } else { 128 },
+        nz_or(cfg.shared_inter, 128),
+    );
+    let (lr_ws, upk_ws) = (params.dhc_lowrank.max(1), params.dhc_up_k_pad.max(128));
+    let (a, a_mh, a_mhc) = (
+        align_arena,
+        align_arena(m * d.h * 2),
+        align_arena(m * d.hc_h * 2),
+    );
+    let phase = [
+        3 * a_mh + 2 * a_mhc,
+        2 * a_mhc + a(m * lr_ws * 2) + a(m * upk_ws * 2),
+        a_mh + 2 * (a(m * d.gdn_qkv * 2) + a(m * d.gdn_v * 2) + a(m * d.gdn_vh * 2)),
+        a_mh + a(m * d.qkv_dim * 2) + 3 * a(m * d.q_dim * 2) + a(m * iqk_ws * 2),
+        a(m * d.top_k * d.h * 4),
+        a(vm * d.vocab * 4) + a(vm * d.vocab * 2),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+    let mut ws = FIXED_WS_ARENA_BYTES
+        + a_mhc
+        + a(phase)
+        + 5 * a_mh
+        + 2 * a(d.max_ctx * half_rot * 4)
+        + align_arena_sum(&[
+            vm * d.max_blk * 4,
+            vm * d.qsa_budget * 4,
+            m * sh_ws * 2,
+            m * d.top_k * d.inter * 2,
+            m * d.num_e * 4,
+            vm * EAGLE3_MAX_AUX_LAYERS * d.h * 2,
+        ]);
+    if d.n_gdn > 0 {
+        ws += align_arena_sum(&[
+            d.n_gdn * 8 * d.gdn_qkv,
+            d.n_gdn * d.gdn_vh * d.gdn_hd * d.gdn_hd * 4,
+            d.n_gdn * vm * d.gdn_qkv * 2,
+        ]) + 2 * a(d.n_gdn * vm * d.gdn_vh * 2);
+    }
+    if params.ple_mode {
+        ws += d.slots * a(40 * d.hc_h);
+    }
+    if d.n_qsa > 0 && d.idx_h > 0 && d.idx_hd > 0 {
+        ws += a(d.n_qsa * vm * d.idx_hd * 4) + a(d.n_qsa * vm * (d.idx_h + 1) * d.idx_hd * 2);
+    }
+    if d.nl >= 16 {
+        ws += 8 * VRAM_MIB;
+    }
+    ws
+}
+
 /// Estimates fixed VRAM and per-layer hot expert capacity for `max_batch_size` (`1..=8`)
 /// continuous-batching slots with `projection` format for attention and shared experts.
 pub(crate) fn estimate_vram_budget_slots(
@@ -325,179 +527,38 @@ pub(crate) fn estimate_vram_budget_slots(
     projection: WeightQuant,
 ) -> Result<VramBudgetEstimate, EngineError> {
     cfg.validate()?;
-    // Conservatively budget native projections at FP16 even when some are packed.
-    let linear = |n, k| projection.total_weight_bytes(n, k);
-    let slots = max_batch_size.clamp(1, MAX_FLASH_NEXT_BATCH_SIZE);
+    let d = BudgetDims::new(cfg, params, max_batch_size);
     let dn_dt = if params.dn_dtype == TensorDType::F16 {
         params.gu_dtype
     } else {
         params.dn_dtype
     };
+    let (gu_qw, gu_sc) = expert_proj_parts_bytes(params.gu_dtype, 2 * d.inter, d.h)?;
+    let (dn_qw, dn_sc) = expert_proj_parts_bytes(dn_dt, d.h, d.inter)?;
 
-    let nl = cfg.num_hidden_layers as usize;
-    let n_qsa = (0..nl).filter(|&l| !cfg.is_gdn_layer(l as u32)).count();
-    let n_gdn = nl - n_qsa;
-    let (h, inter, num_e) = (
-        cfg.hidden_size as usize,
-        cfg.moe_intermediate_size as usize,
-        cfg.num_experts as usize,
-    );
-    let (gu_qw, gu_sc) = expert_proj_parts_bytes(params.gu_dtype, 2 * inter, h)?;
-    let (dn_qw, dn_sc) = expert_proj_parts_bytes(dn_dt, h, inter)?;
-    let (gdn_qkv, gdn_v) = (cfg.gdn_qkv_dim() as usize, cfg.gdn_v_dim() as usize);
-    let (gdn_vh, gdn_hd) = (cfg.gdn_num_v_heads as usize, cfg.gdn_head_dim as usize);
-    let (idx_h, idx_hd) = (
-        cfg.qsa_indexer_heads as usize,
-        cfg.qsa_indexer_head_dim as usize,
-    );
-    let idx_qk = usize::from(idx_h > 0) * (idx_h + 1) * idx_hd;
-    let (q_dim, qkv_dim, hd) = (
-        cfg.q_dim() as usize,
-        cfg.qkv_dim() as usize,
-        cfg.head_dim as usize,
-    );
-    let (top_k, vocab, si) = (
-        cfg.num_experts_per_tok as usize,
-        cfg.active_lm_head_vocab as usize,
-        cfg.shared_inter as usize,
-    );
-    let hc_h = 4 * h;
-
-    let gdn_w = linear(gdn_qkv, h)
-        + linear(gdn_v, h)
-        + linear(h, gdn_v)
-        + 4 * gdn_vh * h
-        + (4 * gdn_qkv + 2 * gdn_vh + gdn_hd + 2 * h + 48) * 4;
-    let qsa_w = linear(qkv_dim, h)
-        + linear(q_dim, h)
-        + linear(h, q_dim)
-        + usize::from(idx_qk > 0) * linear(idx_qk, h)
-        + (2 * hd + 2 * h + 300) * 4;
-    let shared_w = if si > 0 {
-        linear(2 * si, h) + linear(h, si)
-    } else {
-        0
-    };
-    let router_w = num_e * (2 * h + 4) + 2 * h;
-    let dhc_w = if let Some(exact) = params.dhc_weights_bytes_override {
-        exact
-    } else {
-        let dhc_q = params.dhc_quant;
-        usize::from(params.has_dynamic_hc)
-            * (2 * nl + 1)
-            * (dhc_q.total_weight_bytes(params.dhc_lowrank, hc_h)
-                + dhc_q.total_weight_bytes(hc_h, params.dhc_up_k_pad)
-                + 12 * hc_h)
-    };
-    let ple_q = params.ple_proj_quant;
-    let ple_w = usize::from(params.ple_mode)
-        * (ple_q.total_weight_bytes(hc_h, h) + ple_q.total_weight_bytes(h, h) + 272 * h);
-    let backbone_weights_bytes = n_gdn * gdn_w
-        + n_qsa * qsa_w
-        + nl * (shared_w + router_w)
-        + params.lm_head_quant.total_weight_bytes(vocab, h)
-        + dhc_w
-        + ple_w;
-    let gdn_state_bytes = slots * n_gdn * (gdn_vh * gdn_hd * gdn_hd * 4 + 8 * gdn_qkv);
-
-    let (max_ctx, qsa_budget) = (params.max_ctx.max(1), nz_or(cfg.qsa_budget, 2048));
-    let full_p = max_ctx.div_ceil(KV_PAGE_TOKENS);
-    let q8_ht = KvQ4G32Spec::data_bytes_per_head_token(KvQuantMode::Q8_0, hd)
-        + KvQ4G32Spec::scale_halves_per_head_token(KvQuantMode::Q8_0, hd) * 2;
-    let bpp = n_qsa * 2 * (cfg.num_key_value_heads as usize) * KV_PAGE_TOKENS * q8_ht;
-    let (kv_v1, kv_h1) = if params.host_sparse_kv {
-        let vcap = qsa_budget.max(host_sparse_kv_vram_cap_for_layers(n_qsa));
-        let vp = max_ctx.min(vcap).div_ceil(KV_PAGE_TOKENS);
-        if max_ctx > DEFAULT_QSA_NVME_THRESHOLD_TOKENS {
-            let win = DEFAULT_QSA_COLD_WINDOW_PAGES.min(full_p);
-            (vp * bpp + (vp * 2 + full_p + win) * 4, win * bpp)
-        } else {
-            (vp * bpp + (vp + full_p) * 4, full_p * bpp)
-        }
-    } else {
-        (full_p * bpp + full_p * 4, 0)
-    };
-    let (kv_vram_bytes, kv_host_bytes) = (slots * kv_v1, slots * kv_h1);
-    let max_blk = if cfg.qsa_compress > 0 {
-        max_ctx.div_ceil(cfg.qsa_compress as usize)
-    } else {
-        1
-    };
-    let idx_cache_bytes = usize::from(idx_h > 0) * slots * n_qsa * max_blk * idx_hd * 4;
-
-    let (m, vm, half_rot) = (
-        PREFILL_CHUNK_M,
-        MAX_VERIFY_M,
-        nz_or(cfg.partial_rotary_dim, hd) / 2,
-    );
-    let (iqk_ws, sh_ws) = (
-        if idx_qk > 0 { idx_qk } else { 128 },
-        nz_or(cfg.shared_inter, 128),
-    );
-    let (lr_ws, upk_ws) = (params.dhc_lowrank.max(1), params.dhc_up_k_pad.max(128));
-    let (a, a_mh, a_mhc) = (
-        align_arena,
-        align_arena(m * h * 2),
-        align_arena(m * hc_h * 2),
-    );
-    let phase = [
-        3 * a_mh + 2 * a_mhc,
-        2 * a_mhc + a(m * lr_ws * 2) + a(m * upk_ws * 2),
-        a_mh + 2 * (a(m * gdn_qkv * 2) + a(m * gdn_v * 2) + a(m * gdn_vh * 2)),
-        a_mh + a(m * qkv_dim * 2) + 3 * a(m * q_dim * 2) + a(m * iqk_ws * 2),
-        a(m * top_k * h * 4),
-        a(vm * vocab * 4) + a(vm * vocab * 2),
-    ]
-    .into_iter()
-    .max()
-    .unwrap_or(0);
-    let mut ws = FIXED_WS_ARENA_BYTES
-        + a_mhc
-        + a(phase)
-        + 5 * a_mh
-        + 2 * a(max_ctx * half_rot * 4)
-        + align_arena_sum(&[
-            vm * max_blk * 4,
-            vm * qsa_budget * 4,
-            m * sh_ws * 2,
-            m * top_k * inter * 2,
-            m * num_e * 4,
-            vm * EAGLE3_MAX_AUX_LAYERS * h * 2,
-        ]);
-    if n_gdn > 0 {
-        ws += align_arena_sum(&[
-            n_gdn * 8 * gdn_qkv,
-            n_gdn * gdn_vh * gdn_hd * gdn_hd * 4,
-            n_gdn * vm * gdn_qkv * 2,
-        ]) + 2 * a(n_gdn * vm * gdn_vh * 2);
-    }
-    if params.ple_mode {
-        ws += slots * a(40 * hc_h);
-    }
-    if n_qsa > 0 && idx_h > 0 && idx_hd > 0 {
-        ws += a(n_qsa * vm * idx_hd * 4) + a(n_qsa * vm * (idx_h + 1) * idx_hd * 2);
-    }
-    if nl >= 16 {
-        ws += 8 * VRAM_MIB;
-    }
+    let backbone_weights_bytes = estimate_backbone_weights_bytes(&d, params, projection);
+    let gdn_state_bytes = d.slots * d.n_gdn * (d.gdn_vh * d.gdn_hd * d.gdn_hd * 4 + 8 * d.gdn_qkv);
+    let (kv_vram_bytes, kv_host_bytes) = estimate_kv_bytes(cfg, &d, params);
+    let idx_cache_bytes = usize::from(d.idx_h > 0) * d.slots * d.n_qsa * d.max_blk * d.idx_hd * 4;
+    let ws = estimate_workspace_arena_bytes(cfg, &d, params);
 
     let pcie = align_arena_sum(&[gu_qw, gu_sc, dn_qw, dn_sc].map(|p| MAX_PCIE_MISSES * p));
     let fixed_no_pcie =
         backbone_weights_bytes + gdn_state_bytes + kv_vram_bytes + idx_cache_bytes + ws;
-    let expert_slot_bytes_all_layers = nl * (gu_qw + gu_sc + dn_qw + dn_sc);
-    let all_experts = num_e.saturating_mul(expert_slot_bytes_all_layers);
+    let expert_slot_bytes_all_layers = d.nl * (gu_qw + gu_sc + dn_qw + dn_sc);
+    let all_experts = d.num_e.saturating_mul(expert_slot_bytes_all_layers);
 
     // When all experts fit in VRAM, `loader/mod.rs` skips PCIe cold-expert staging buffers.
     let (workspace_bytes, fixed_vram_bytes, recommended_hot_cap) =
         if params.effective_vram_cap_bytes >= fixed_no_pcie.saturating_add(all_experts) {
-            (ws, fixed_no_pcie, num_e)
+            (ws, fixed_no_pcie, d.num_e)
         } else {
             let fixed = fixed_no_pcie + pcie;
             let avail = params.effective_vram_cap_bytes.saturating_sub(fixed);
             (
                 ws + pcie,
                 fixed,
-                (avail / expert_slot_bytes_all_layers.max(1)).min(num_e),
+                (avail / expert_slot_bytes_all_layers.max(1)).min(d.num_e),
             )
         };
 

@@ -43,6 +43,10 @@ pub struct PrecomputedStepBytes {
 impl PrecomputedStepBytes {
     /// Computes exact per-pass byte geometry from loaded model parameters.
     #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public load-time byte-geometry constructor called from flash_next_actor"
+    )]
     pub fn compute(
         cfg: &ModelConfig,
         kv_quant: KvQuantMode,
@@ -458,6 +462,10 @@ impl EngineStepTracker {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "cross-module step telemetry recorder called from flash_next_actor"
+    )]
     pub(crate) fn record_step_delta(
         &mut self,
         delta: &StepDelta,

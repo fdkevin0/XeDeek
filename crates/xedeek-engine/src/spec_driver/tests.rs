@@ -509,12 +509,66 @@ fn unified_loop_truncates_on_primary_and_secondary_stops_and_rolls_back_kv() {
     }
 }
 
+fn init_mock_stochastic_spec(
+    vocab: usize,
+    prompt: &[i32],
+    first_tok: i32,
+    max_gen: usize,
+    sampling: &SamplingParams,
+) -> (SpecPair<MockTarget, MockDrafter>, SpecContinuation) {
+    let pair = SpecPair::new(
+        MockTarget::new(vocab, 64, prompt),
+        MockDrafter::new(
+            vocab,
+            MockDraftMode::PartialMatch {
+                k: 3,
+                match_prefix: 2,
+            },
+        ),
+    );
+    let mut recent = initial_recent(prompt, sampling, max_gen);
+    recent.push(first_tok);
+    let cont = SpecContinuation {
+        cur_tok: first_tok,
+        cur_pos: prompt.len(),
+        generated: Vec::new(),
+        recent,
+        sampler: new_sampler_from_params(sampling),
+        t_dec: Instant::now(),
+        stats: SpeculativeStats::default(),
+        cache_tier: 0,
+        cached_tokens: 0,
+        restore_ms: 0.0,
+    };
+    (pair, cont)
+}
+
+fn drive_mock_cont(
+    pair: &mut SpecPair<MockTarget, MockDrafter>,
+    idx: &mut SpecIndexes<'_>,
+    cont: &mut SpecContinuation,
+    max_gen: usize,
+    on_batch: impl FnMut(&[i32]) -> bool,
+    should_yield: impl FnMut() -> bool,
+) -> SpecLoopOutcome {
+    let mut state = SpecLoopState {
+        cur_tok: cont.cur_tok,
+        cur_pos: cont.cur_pos,
+        max_gen,
+        stops: StopTokens::new(-1, &[]),
+        sampler: cont.sampler.as_mut(),
+        recent: &mut cont.recent,
+        generated: &mut cont.generated,
+        stats: &mut cont.stats,
+    };
+    let out = run_spec_loop(pair, idx, &mut state, None, on_batch, should_yield).unwrap();
+    (cont.cur_tok, cont.cur_pos) = (state.cur_tok, state.cur_pos);
+    out
+}
+
 #[test]
 fn unified_loop_preserves_stochastic_sampler_rng_continuity_across_yield_and_resume() {
-    let vocab = 128;
-    let prompt = [2, 5, 9, 14];
-    let first_tok = 7;
-    let max_gen = 16;
+    let (vocab, prompt, first_tok, max_gen) = (128, [2, 5, 9, 14], 7, 16);
     let sampling = SamplingParams {
         temperature: 0.9,
         top_p: 0.95,
@@ -526,142 +580,65 @@ fn unified_loop_preserves_stochastic_sampler_rng_continuity_across_yield_and_res
     };
 
     // Run 1: uninterrupted stochastic speculative run.
-    let mut full_pair = SpecPair::new(
-        MockTarget::new(vocab, 64, &prompt),
-        MockDrafter::new(
-            vocab,
-            MockDraftMode::PartialMatch {
-                k: 3,
-                match_prefix: 2,
-            },
-        ),
-    );
+    let (mut full_pair, mut full) =
+        init_mock_stochastic_spec(vocab, &prompt, first_tok, max_gen, &sampling);
     let mut full_lookup = PromptLookupIndex::new();
     let mut full_idx = SpecIndexes::prompt_lookup_only(&mut full_lookup, false);
-    let mut full_gen = Vec::new();
-    full_idx.begin(&prompt, &mut full_gen, first_tok);
-    let mut full_recent = initial_recent(&prompt, &sampling, max_gen);
-    full_recent.push(first_tok);
-    let mut full_sampler = new_sampler_from_params(&sampling);
-    let mut full_stats = SpeculativeStats::default();
-    let mut full_state = SpecLoopState {
-        cur_tok: first_tok,
-        cur_pos: prompt.len(),
-        max_gen,
-        stops: StopTokens::new(-1, &[]),
-        sampler: full_sampler.as_mut(),
-        recent: &mut full_recent,
-        generated: &mut full_gen,
-        stats: &mut full_stats,
-    };
+    full_idx.begin(&prompt, &mut full.generated, first_tok);
     assert_eq!(
-        run_spec_loop(
+        drive_mock_cont(
             &mut full_pair,
             &mut full_idx,
-            &mut full_state,
-            None,
+            &mut full,
+            max_gen,
             |_| true,
             || false,
-        )
-        .unwrap(),
+        ),
         SpecLoopOutcome::Finished
     );
 
-    // Run 2: yield after 2 committed rounds into `SpecContinuation`, then resume with the
-    // exact saved sampler RNG cursor and recent window.
-    let mut split_pair = SpecPair::new(
-        MockTarget::new(vocab, 64, &prompt),
-        MockDrafter::new(
-            vocab,
-            MockDraftMode::PartialMatch {
-                k: 3,
-                match_prefix: 2,
-            },
-        ),
-    );
+    // Run 2: yield after 2 committed rounds, then resume from the saved `SpecContinuation`.
+    let (mut split_pair, mut cont) =
+        init_mock_stochastic_spec(vocab, &prompt, first_tok, max_gen, &sampling);
     let mut split_lookup = PromptLookupIndex::new();
     let mut split_idx = SpecIndexes::prompt_lookup_only(&mut split_lookup, false);
-    let mut split_gen = Vec::new();
-    split_idx.begin(&prompt, &mut split_gen, first_tok);
-    let mut split_recent = initial_recent(&prompt, &sampling, max_gen);
-    split_recent.push(first_tok);
-    let mut split_sampler = new_sampler_from_params(&sampling);
-    let mut split_stats = SpeculativeStats::default();
+    split_idx.begin(&prompt, &mut cont.generated, first_tok);
     let rounds_before_yield = std::cell::Cell::new(0usize);
-
-    let outcome = {
-        let mut state = SpecLoopState {
-            cur_tok: first_tok,
-            cur_pos: prompt.len(),
-            max_gen,
-            stops: StopTokens::new(-1, &[]),
-            sampler: split_sampler.as_mut(),
-            recent: &mut split_recent,
-            generated: &mut split_gen,
-            stats: &mut split_stats,
-        };
-        let out = run_spec_loop(
-            &mut split_pair,
-            &mut split_idx,
-            &mut state,
-            None,
-            |_| {
-                rounds_before_yield.set(rounds_before_yield.get() + 1);
-                true
-            },
-            || rounds_before_yield.get() >= 2,
-        )
-        .unwrap();
-        (out, state.cur_tok, state.cur_pos)
-    };
-    assert_eq!(outcome.0, SpecLoopOutcome::Yielded);
-    assert_eq!(split_pair.drafter.yield_count, 1);
-    assert_eq!(split_pair.target.yield_positions, vec![outcome.2]);
-
-    let mut cont = SpecContinuation {
-        cur_tok: outcome.1,
-        cur_pos: outcome.2,
-        generated: split_gen,
-        recent: split_recent,
-        sampler: split_sampler,
-        t_dec: Instant::now(),
-        stats: split_stats,
-        cache_tier: 0,
-        cached_tokens: 0,
-        restore_ms: 0.0,
-    };
-
-    // Resume from `SpecContinuation`.
-    let mut resumed_state = SpecLoopState {
-        cur_tok: cont.cur_tok,
-        cur_pos: cont.cur_pos,
-        max_gen,
-        stops: StopTokens::new(-1, &[]),
-        sampler: cont.sampler.as_mut(),
-        recent: &mut cont.recent,
-        generated: &mut cont.generated,
-        stats: &mut cont.stats,
-    };
-    let outcome2 = run_spec_loop(
+    let out1 = drive_mock_cont(
         &mut split_pair,
         &mut split_idx,
-        &mut resumed_state,
-        None,
+        &mut cont,
+        max_gen,
+        |_| {
+            rounds_before_yield.set(rounds_before_yield.get() + 1);
+            true
+        },
+        || rounds_before_yield.get() >= 2,
+    );
+    assert_eq!(out1, SpecLoopOutcome::Yielded);
+    assert_eq!(split_pair.drafter.yield_count, 1);
+    assert_eq!(split_pair.target.yield_positions, vec![cont.cur_pos]);
+
+    let outcome2 = drive_mock_cont(
+        &mut split_pair,
+        &mut split_idx,
+        &mut cont,
+        max_gen,
         |_| true,
         || false,
-    )
-    .unwrap();
+    );
     assert_eq!(outcome2, SpecLoopOutcome::Finished);
-    assert_eq!(cont.generated, full_gen);
-    assert_eq!(cont.recent, full_recent);
+    assert_eq!(cont.generated, full.generated);
+    assert_eq!(cont.recent, full.recent);
 
     // Verify post-loop RNG cursors remain identical on an extra stochastic sample.
     let mut probe_a = full_pair.target.logits_for(cont.cur_tok, cont.cur_pos);
     let mut probe_b = probe_a.clone();
-    let draw_a = full_sampler
+    let draw_a = full
+        .sampler
         .as_mut()
         .unwrap()
-        .sample(&mut probe_a, &full_recent);
+        .sample(&mut probe_a, &full.recent);
     let draw_b = cont
         .sampler
         .as_mut()

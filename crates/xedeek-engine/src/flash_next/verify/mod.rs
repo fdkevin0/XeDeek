@@ -36,19 +36,26 @@ pub(crate) fn load_dflash2_for_model(
     )
 }
 
+/// Scalar launch parameters for [`draft_step_for_model`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DraftStepArgs {
+    pub(crate) anchor_token: i32,
+    pub(crate) pos_start: usize,
+    pub(crate) num_draft_tokens: usize,
+    pub(crate) run_selector: bool,
+}
+
 /// Runs 1-pass `M=B` parallel block diffusion against `LoadedModel`'s shared embed & LM head.
 pub(crate) fn draft_step_for_model(
     dflash2: &mut DFlash2Runner,
     model: &mut LoadedModel,
-    anchor_token: i32,
-    pos_start: usize,
-    num_draft_tokens: usize,
+    args: DraftStepArgs,
     out_draft_tokens: &mut [i32],
     out_step_probs: Option<&mut [f32]>,
-    run_selector: bool,
 ) -> Result<(), EngineError> {
     let embed_mmap = model.embed_tokens_f16.as_slice();
-    let needed_f32_bytes = num_draft_tokens
+    let needed_f32_bytes = args
+        .num_draft_tokens
         .saturating_mul(model.config.active_lm_head_vocab as usize)
         .saturating_mul(4);
     let logits_f32_scratch = (model.ws.moe_pair_out.inner_off == 0
@@ -68,11 +75,11 @@ pub(crate) fn draft_step_for_model(
     };
     dflash2.draft_step_ref(
         &mut target,
-        anchor_token,
-        pos_start,
-        num_draft_tokens,
+        args.anchor_token,
+        args.pos_start,
+        args.num_draft_tokens,
         out_draft_tokens,
         out_step_probs,
-        run_selector,
+        args.run_selector,
     )
 }

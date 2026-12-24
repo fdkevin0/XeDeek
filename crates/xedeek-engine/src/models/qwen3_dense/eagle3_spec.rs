@@ -14,7 +14,10 @@ use xedeek_runtime::api::GenerateRequest;
 
 use crate::causal_target::{CustomSpecOutput, SpecDecodeConfig, SpeculativeStats};
 use crate::lm_head::LM_VERIFY_TOPK;
-use crate::qwen3_dense::eagle3::{Eagle3Drafter, EAGLE_AUX_QUEUE_CAP, EAGLE_CHUNK_M};
+use crate::qwen3_dense::eagle3::{
+    DraftTopkOut, Eagle3Drafter, Eagle3Exec, Eagle3LoadSpec, NvmeBoundaryRestore,
+    EAGLE_AUX_QUEUE_CAP, EAGLE_CHUNK_M,
+};
 use crate::qwen3_dense::loader::DenseLoaded;
 use crate::spec_driver::{
     copy_recent_window, initial_recent, new_sampler, run_spec_loop, sample_or_argmax,
@@ -75,7 +78,78 @@ impl<'a> Eagle3SpecState<'a> {
     }
 }
 
+struct Eagle3PrefillResult {
+    cur_tok: i32,
+    logits_opt: Option<Vec<f32>>,
+    cached_tokens: usize,
+    restore_ms: f64,
+    prefill_ms: f64,
+}
+
+fn pick_eagle3_draft_token(
+    st: &mut Eagle3SpecState<'_>,
+    ctx: &mut DraftRoundCtx<'_, '_, '_>,
+    step: usize,
+    survival: &mut f32,
+) -> bool {
+    let (win, cutoff) = (st.penalty_window, st.policy.cutoff());
+    if let Some(smp) = ctx.sampler.as_deref_mut() {
+        let dist = smp.build_draft_dist_from_topk(&st.dvals, &st.dids, &st.draft_recent);
+        if step >= 1
+            && cutoff > 0.0
+            && *survival * dflash2_step_concentration(&st.dvals, &st.dids, &dist) < cutoff
+        {
+            return false;
+        }
+        let d_tok = smp.sample_from_draft_dist(&dist);
+        ctx.ddists[step] = dist;
+        ctx.batch[step + 1] = d_tok;
+        if win > 0 {
+            st.draft_recent.push(d_tok);
+        }
+        if cutoff > 0.0 {
+            *survival *= topk_token_unary_prob(&st.dvals, &st.dids, d_tok).clamp(0.0, 1.0);
+        }
+    } else {
+        if step >= 1 && cutoff > 0.0 {
+            let p0 = topk_softmax_prob(&st.dvals, 0);
+            if *survival * p0 < cutoff {
+                return false;
+            }
+            *survival *= p0;
+        } else if cutoff > 0.0 {
+            *survival *= topk_softmax_prob(&st.dvals, 0);
+        }
+        ctx.batch[step + 1] = st.dids[0];
+    }
+    true
+}
+
 impl DenseLoaded {
+    fn flush_eagle_queue_if_needed(
+        &mut self,
+        st: &mut Eagle3SpecState<'_>,
+    ) -> Result<(), EngineError> {
+        if st.aux_in_queue <= 8 {
+            return Ok(());
+        }
+        let flush_n = st.aux_in_queue - 1;
+        let mut exec = Eagle3Exec {
+            embed_mmap: &self.embed_tokens_f16,
+            catalog: &self.catalog,
+            list: self.runtime.compute()?,
+        };
+        st.eagle.flush_aux_queue(
+            &mut exec,
+            &st.history[st.eagle_kv_pos + 1..st.eagle_kv_pos + 1 + flush_n],
+            st.eagle_kv_pos,
+            true,
+        )?;
+        st.eagle_kv_pos += flush_n;
+        st.aux_in_queue = 1;
+        Ok(())
+    }
+
     fn eagle3_draft_round(
         &mut self,
         st: &mut Eagle3SpecState<'_>,
@@ -87,9 +161,8 @@ impl DenseLoaded {
         }
         let greedy = ctx.sampler.is_none();
         let max_rem = ctx.rem_gen.min(max_k);
-        let mut k = 0usize;
         if st.policy.lookup_ready() {
-            k = ctx.idx.lookup_draft(
+            let k = ctx.idx.lookup_draft(
                 st.max_draft_k,
                 max_rem,
                 ctx.cur_tok,
@@ -97,93 +170,52 @@ impl DenseLoaded {
                 ctx.ddists,
                 greedy,
             );
-        }
-        if k > 0 {
-            return Ok(Some(DraftedBurst {
-                k,
-                planned_k: k,
-                used_lookup: true,
-            }));
+            if k > 0 {
+                return Ok(Some(DraftedBurst {
+                    k,
+                    planned_k: k,
+                    used_lookup: true,
+                }));
+            }
         }
 
-        if st.aux_in_queue > 8 {
-            let flush_n = st.aux_in_queue - 1;
-            let embed_mmap = &self.embed_tokens_f16;
-            let list = self.runtime.compute()?;
-            st.eagle.flush_aux_queue(
-                embed_mmap,
-                &self.catalog,
-                list,
-                &st.history[st.eagle_kv_pos + 1..st.eagle_kv_pos + 1 + flush_n],
-                st.eagle_kv_pos,
-                true,
-            )?;
-            st.eagle_kv_pos += flush_n;
-            st.aux_in_queue = 1;
-        }
+        self.flush_eagle_queue_if_needed(st)?;
         let n_pending = ctx.cur_pos - st.eagle_kv_pos;
         let k_plan = st.adaptive.select_k(max_rem);
         ctx.batch[0] = ctx.cur_tok;
-        let (win, cutoff) = (st.penalty_window, st.policy.cutoff());
-        copy_recent_window(&mut st.draft_recent, ctx.recent, win);
+        copy_recent_window(&mut st.draft_recent, ctx.recent, st.penalty_window);
         let (mut survival, mut actual_k) = (1.0f32, 0usize);
         for s in 0..k_plan {
-            let embed_mmap = &self.embed_tokens_f16;
-            let list = self.runtime.compute()?;
+            let mut exec = Eagle3Exec {
+                embed_mmap: &self.embed_tokens_f16,
+                catalog: &self.catalog,
+                list: self.runtime.compute()?,
+            };
+            let mut out = DraftTopkOut {
+                vals: &mut st.dvals,
+                ids: &mut st.dids,
+            };
             if s == 0 {
                 st.eagle.draft_step_from_queue(
-                    embed_mmap,
-                    &self.catalog,
-                    list,
+                    &mut exec,
                     &st.history[st.eagle_kv_pos + 1..st.eagle_kv_pos + 1 + n_pending],
                     st.eagle_kv_pos,
-                    n_pending,
                     k_plan > 1,
-                    &mut st.dvals,
-                    &mut st.dids,
+                    &mut out,
                 )?;
                 st.eagle_kv_pos += n_pending;
                 st.aux_in_queue = 0;
             } else {
                 st.eagle.draft_step_next(
-                    embed_mmap,
-                    &self.catalog,
-                    list,
+                    &mut exec,
                     ctx.batch[s],
                     ctx.cur_pos + s - 1,
                     s + 1 < k_plan,
-                    &mut st.dvals,
-                    &mut st.dids,
+                    &mut out,
                 )?;
             }
-            if let Some(smp) = ctx.sampler.as_deref_mut() {
-                let dist = smp.build_draft_dist_from_topk(&st.dvals, &st.dids, &st.draft_recent);
-                if s >= 1
-                    && cutoff > 0.0
-                    && survival * dflash2_step_concentration(&st.dvals, &st.dids, &dist) < cutoff
-                {
-                    break;
-                }
-                let d_tok = smp.sample_from_draft_dist(&dist);
-                ctx.ddists[s] = dist;
-                ctx.batch[s + 1] = d_tok;
-                if win > 0 {
-                    st.draft_recent.push(d_tok);
-                }
-                if cutoff > 0.0 {
-                    survival *= topk_token_unary_prob(&st.dvals, &st.dids, d_tok).clamp(0.0, 1.0);
-                }
-            } else {
-                if s >= 1 && cutoff > 0.0 {
-                    let p0 = topk_softmax_prob(&st.dvals, 0);
-                    if survival * p0 < cutoff {
-                        break;
-                    }
-                    survival *= p0;
-                } else if cutoff > 0.0 {
-                    survival *= topk_softmax_prob(&st.dvals, 0);
-                }
-                ctx.batch[s + 1] = st.dids[0];
+            if !pick_eagle3_draft_token(st, ctx, s, &mut survival) {
+                break;
             }
             actual_k = s + 1;
         }
@@ -212,12 +244,13 @@ impl DenseLoaded {
                 st.aux_in_queue = 0;
             }
             if st.aux_in_queue + emitted > EAGLE_AUX_QUEUE_CAP {
-                let embed_mmap = &self.embed_tokens_f16;
-                let list = self.runtime.compute()?;
+                let mut exec = Eagle3Exec {
+                    embed_mmap: &self.embed_tokens_f16,
+                    catalog: &self.catalog,
+                    list: self.runtime.compute()?,
+                };
                 st.eagle.flush_aux_queue(
-                    embed_mmap,
-                    &self.catalog,
-                    list,
+                    &mut exec,
                     &st.history[st.eagle_kv_pos + 1..st.eagle_kv_pos + 1 + st.aux_in_queue],
                     st.eagle_kv_pos,
                     false,
@@ -324,12 +357,14 @@ impl DenseLoaded {
         Eagle3Drafter::load(
             &ctx,
             list,
-            draft_path,
-            &self.cfg,
-            &self.hf_fingerprint,
-            self.max_ctx,
-            opts.kv_quant,
-            &self.nvme_cache,
+            &Eagle3LoadSpec {
+                draft_dir: draft_path,
+                target_cfg: &self.cfg,
+                target_fp: &self.hf_fingerprint,
+                max_ctx: self.max_ctx,
+                kv_quant: opts.kv_quant,
+                target_cache: &self.nvme_cache,
+            },
         )
     }
 
@@ -357,16 +392,20 @@ impl DenseLoaded {
         let list = self.runtime.compute()?;
         self.kv
             .restore_slot_pages_h2d(0, list, stage, cached_tokens, segs[0])?;
-        let embed_mmap = &self.embed_tokens_f16;
-        if !eagle.restore_nvme_with_boundary(
-            embed_mmap,
-            &self.catalog,
+        let mut exec = Eagle3Exec {
+            embed_mmap: &self.embed_tokens_f16,
+            catalog: &self.catalog,
             list,
+        };
+        if !eagle.restore_nvme_with_boundary(
+            &mut exec,
             stage,
-            cached_tokens,
-            segs[1],
-            segs[2],
-            prompt_ids[cached_tokens],
+            &NvmeBoundaryRestore {
+                cached_tokens,
+                kv_bytes: segs[1],
+                b_aux: segs[2],
+                next_tok: prompt_ids[cached_tokens],
+            },
         )? {
             self.kv.reset();
             return Ok((0, 0, 0.0));
@@ -392,20 +431,14 @@ impl DenseLoaded {
         eagle.save_nvme_checkpoint(&self.kv, &mut self.runtime, stage, prefix, final_b_aux)
     }
 
-    pub(crate) fn run_eagle3_speculative(
+    fn prefill_eagle3_prompt(
         &mut self,
         eagle: &mut Eagle3Drafter,
-        cfg: SpecDecodeConfig,
-        req: &GenerateRequest,
-        max_gen: usize,
-        on_batch: &mut dyn FnMut(&[i32]) -> bool,
-    ) -> Result<CustomSpecOutput, EngineError> {
-        let prompt_ids = &req.prompt_ids;
-        let greedy = req.sampling.is_pure_greedy();
-        let aux_layers = eagle.aux_layer_ids();
+        prompt_ids: &[i32],
+        aux_layers: &[u32],
+        greedy: bool,
+    ) -> Result<Eagle3PrefillResult, EngineError> {
         let aux_row_bytes = eagle.aux_row_bytes();
-        let max_ctx = self.max_ctx.min(eagle.max_ctx);
-
         let tp0 = Instant::now();
         let (cached_tokens, cached_blocks, restore_ms) =
             self.restore_eagle_nvme(eagle, prompt_ids)?;
@@ -414,7 +447,7 @@ impl DenseLoaded {
         self.aux.ensure_allocated(
             &ctx,
             prefill_cap,
-            &aux_layers,
+            aux_layers,
             self.cfg.hidden_size as usize,
             self.cfg.num_hidden_layers as usize + 1,
         )?;
@@ -442,28 +475,27 @@ impl DenseLoaded {
                 let src_row = aux_addr + ((b_end - off) * aux_row_bytes) as u64;
                 final_b_aux = eagle.capture_boundary_aux(&self.catalog, list, src_row)?;
             }
-            let embed_mmap = &self.embed_tokens_f16;
-            let list = self.runtime.compute()?;
+            let mut exec = Eagle3Exec {
+                embed_mmap: &self.embed_tokens_f16,
+                catalog: &self.catalog,
+                list: self.runtime.compute()?,
+            };
             if is_last {
                 if m > 1 {
                     eagle.prefill_kv_chunk(
-                        embed_mmap,
-                        &self.catalog,
-                        list,
+                        &mut exec,
                         &prompt_ids[off + 1..off + m],
                         aux_addr,
                         off,
                     )?;
                 }
                 let last_aux = aux_addr + ((m - 1) * aux_row_bytes) as u64;
-                eagle.push_aux_to_queue(&self.catalog, list, last_aux, 1, 0)?;
+                eagle.push_aux_to_queue(exec.catalog, exec.list, last_aux, 1, 0)?;
                 cur_tok = tok;
                 logits_opt = lopt;
             } else {
                 eagle.prefill_kv_chunk(
-                    embed_mmap,
-                    &self.catalog,
-                    list,
+                    &mut exec,
                     &prompt_ids[off + 1..off + 1 + m],
                     aux_addr,
                     off,
@@ -472,11 +504,34 @@ impl DenseLoaded {
             off += m;
         }
         self.save_eagle_nvme(eagle, prompt_ids, cached_blocks, full_blocks, &final_b_aux)?;
-        let prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0;
+        Ok(Eagle3PrefillResult {
+            cur_tok,
+            logits_opt,
+            cached_tokens,
+            restore_ms,
+            prefill_ms: tp0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    pub(crate) fn run_eagle3_speculative(
+        &mut self,
+        eagle: &mut Eagle3Drafter,
+        cfg: SpecDecodeConfig,
+        req: &GenerateRequest,
+        max_gen: usize,
+        on_batch: &mut dyn FnMut(&[i32]) -> bool,
+    ) -> Result<CustomSpecOutput, EngineError> {
+        let prompt_ids = &req.prompt_ids;
+        let greedy = req.sampling.is_pure_greedy();
+        let aux_layers = eagle.aux_layer_ids();
+        let max_ctx = self.max_ctx.min(eagle.max_ctx);
+        let prefill = self.prefill_eagle3_prompt(eagle, prompt_ids, &aux_layers, greedy)?;
+        let (mut cur_tok, cached_tokens, restore_ms) =
+            (prefill.cur_tok, prefill.cached_tokens, prefill.restore_ms);
 
         let mut sampler = new_sampler(req);
         let mut recent = initial_recent(prompt_ids, &req.sampling, 0);
-        if let (Some(smp), Some(mut l)) = (sampler.as_mut(), logits_opt) {
+        if let (Some(smp), Some(mut l)) = (sampler.as_mut(), prefill.logits_opt) {
             cur_tok = smp.sample(&mut l, &recent);
             recent.push(cur_tok);
         }
@@ -487,7 +542,7 @@ impl DenseLoaded {
         idx.begin(prompt_ids, &mut generated, cur_tok);
         // Exclude the prefill-emitted token so `fill_custom_spec` computes `(N - 1) / decode_s`.
         let mut stats = SpeculativeStats {
-            prefill_ms,
+            prefill_ms: prefill.prefill_ms,
             total_emitted: 0,
             ..Default::default()
         };

@@ -70,6 +70,15 @@ pub(super) fn map_cold_slots(
     Ok((host, planes))
 }
 
+/// Per-layer hot expert upload parameters for [`HotUploadBufs::upload_layer`].
+pub(super) struct HotLayerUpload<'a> {
+    pub(super) layer: usize,
+    pub(super) owners: &'a [u32],
+    pub(super) cold: &'a HostLayerColdExperts,
+    pub(super) lens: ExpertByteLens,
+    pub(super) hot: [DevSlice; 4],
+}
+
 /// Double-buffered pinned staging + sync events for async per-layer hot expert H2D upload.
 pub(super) struct HotUploadBufs([PinnedHostBuffer; 2], [Event; 2], [bool; 2]);
 
@@ -86,14 +95,17 @@ impl HotUploadBufs {
 
     pub(super) fn upload_layer(
         &mut self,
-        layer: usize,
-        owners: &[u32],
-        cold: &HostLayerColdExperts,
-        lens: ExpertByteLens,
-        hot: [DevSlice; 4],
+        upload: &HotLayerUpload<'_>,
         arena: &mut DeviceArena,
         list: &mut ImmediateList,
     ) -> Result<(), EngineError> {
+        let &HotLayerUpload {
+            layer,
+            owners,
+            cold,
+            lens,
+            hot,
+        } = upload;
         let (b, lcap) = (layer & 1, owners.len());
         if self.2[b] {
             self.1[b].wait()?;

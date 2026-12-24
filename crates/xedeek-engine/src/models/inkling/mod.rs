@@ -85,11 +85,13 @@ impl InklingRunner {
             ds.capture_taps = true;
         }
         let res = self.run_dspark_loop(
-            prompt_ids,
-            max_new_tokens,
-            clamped_k,
-            use_prompt_lookup,
-            stops.into(),
+            DsparkLoopParams {
+                prompt_ids,
+                max_new_tokens,
+                clamped_k,
+                use_prompt_lookup,
+                stops: stops.into(),
+            },
             &mut stats,
             &mut on_batch,
         );
@@ -108,46 +110,56 @@ impl InklingRunner {
 
     fn run_dspark_loop(
         &mut self,
-        prompt_ids: &[i32],
-        max_new_tokens: usize,
-        clamped_k: usize,
-        use_prompt_lookup: bool,
-        stops: StopTokens<'_>,
+        params: DsparkLoopParams<'_, '_>,
         stats: &mut SpeculativeStats,
         on_batch: &mut dyn FnMut(&[i32]) -> bool,
     ) -> Result<Vec<i32>, EngineError> {
         let t_pre0 = Instant::now();
-        let (next_tok, _) = self.prefill_tokens(prompt_ids, 0, true, false)?;
+        let (next_tok, _) = self.prefill_tokens(params.prompt_ids, 0, true, false)?;
         stats.prefill_ms = ms_since(t_pre0);
 
         let mut lookup = PromptLookupIndex::new();
-        let mut idx = SpecIndexes::prompt_lookup_only(&mut lookup, use_prompt_lookup);
-        let mut generated = Vec::with_capacity(max_new_tokens);
-        idx.begin(prompt_ids, &mut generated, next_tok);
+        let mut idx = SpecIndexes::prompt_lookup_only(&mut lookup, params.use_prompt_lookup);
+        let mut generated = Vec::with_capacity(params.max_new_tokens);
+        idx.begin(params.prompt_ids, &mut generated, next_tok);
         if !on_batch(&[next_tok]) {
             stats.cancelled = true;
             return Ok(generated);
         }
 
         let t_dec0 = Instant::now();
-        if !stops.contains(next_tok) {
+        if !params.stops.contains(next_tok) {
             let mut recent = Vec::new();
             let mut state = SpecLoopState {
                 cur_tok: next_tok,
-                cur_pos: prompt_ids.len(),
-                max_gen: max_new_tokens,
-                stops,
+                cur_pos: params.prompt_ids.len(),
+                max_gen: params.max_new_tokens,
+                stops: params.stops,
                 sampler: None,
                 recent: &mut recent,
                 generated: &mut generated,
                 stats,
             };
-            let mut session = (self, DsparkSpecState { clamped_k });
+            let mut session = (
+                self,
+                DsparkSpecState {
+                    clamped_k: params.clamped_k,
+                },
+            );
             let _ = run_spec_loop(&mut session, &mut idx, &mut state, None, on_batch, || false)?;
         }
         stats.decode_ms = ms_since(t_dec0);
         Ok(generated)
     }
+}
+
+#[derive(Clone, Copy)]
+struct DsparkLoopParams<'p, 's> {
+    prompt_ids: &'p [i32],
+    max_new_tokens: usize,
+    clamped_k: usize,
+    use_prompt_lookup: bool,
+    stops: StopTokens<'s>,
 }
 
 struct DsparkSpecState {

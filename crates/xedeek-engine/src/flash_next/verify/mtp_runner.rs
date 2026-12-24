@@ -313,21 +313,13 @@ impl Qwen4MtpRunner {
         self.forward_draft(m, &[prev_tok], hc, readout)
     }
 
-    fn forward_chunk(
+    fn embed_and_fuse_chunk_input(
         &mut self,
         model: &mut LoadedModel,
         toks: &[i32],
         target_hc_addr: u64,
-        readout: Option<MtpReadoutMode>,
-    ) -> Result<Option<MtpDraftOutput>, EngineError> {
+    ) -> Result<(), EngineError> {
         let m = toks.len();
-        debug_assert!((1..=MTP_MAX_M).contains(&m));
-        let pos_local = self.kv_len;
-        if pos_local + m > self.max_ctx {
-            return Err(EngineError::InvalidKvPlan(
-                "MTP KV cache capacity exhausted",
-            ));
-        }
         let mi = m as i32;
         let h = self.cfg.hidden_size as usize;
         let hi = h as i32;
@@ -347,118 +339,173 @@ impl Qwen4MtpRunner {
         let d_emb_n = self.s.d_embed_norm.device_addr();
         let d_fc_e = self.s.d_fc_embed_out.device_addr();
         let d_hc_n = self.s.d_hc_norm8k.device_addr();
-        {
-            let cat = &model.catalog;
-            let list = model.runtime.compute()?;
-            let w = &self.w;
-            let ev = &[];
-            let (de, he) = (&mut self.s.d_embed, &self.s.h_embed_stage);
-            list.copy_h2d(de, he, m * emb_b, None, ev)?;
-            let misc = xedeek_l0::MiscKernels::new(cat);
-            let rms = |l: &mut ImmediateList, x, nw, y, d| {
-                misc.rmsnorm(l, x, nw, y, mi, d, eps, None, ev)
-            };
-            rms(list, d_emb, w.pre_fc_norm_embed.addr, d_emb_n, hi)?;
-            w.fc_embed.linear_f16(cat, list, d_emb_n, d_fc_e, mi)?;
-            let nw = w.pre_fc_norm_hidden.addr;
-            rms(list, target_hc_addr, nw, d_hc_n, 4 * hi)?;
-            w.fc_hidden.linear_f16(cat, list, d_hc_n, x_hc, mi * 4)?;
-            hc_inj(cat, list, x_hc, d_fc_e, w.d_ones_post.addr, hi, mi)?;
-        }
+        let cat = &model.catalog;
+        let list = model.runtime.compute()?;
+        let w = &self.w;
+        let ev = &[];
+        let (de, he) = (&mut self.s.d_embed, &self.s.h_embed_stage);
+        list.copy_h2d(de, he, m * emb_b, None, ev)?;
+        let misc = xedeek_l0::MiscKernels::new(cat);
+        let rms =
+            |l: &mut ImmediateList, x, nw, y, d| misc.rmsnorm(l, x, nw, y, mi, d, eps, None, ev);
+        rms(list, d_emb, w.pre_fc_norm_embed.addr, d_emb_n, hi)?;
+        w.fc_embed.linear_f16(cat, list, d_emb_n, d_fc_e, mi)?;
+        let nw = w.pre_fc_norm_hidden.addr;
+        rms(list, target_hc_addr, nw, d_hc_n, 4 * hi)?;
+        w.fc_hidden.linear_f16(cat, list, d_hc_n, x_hc, mi * 4)?;
+        hc_inj(cat, list, x_hc, d_fc_e, w.d_ones_post.addr, hi, mi)?;
+        Ok(())
+    }
 
+    fn run_mtp_qkv_proj(
+        &self,
+        model: &mut LoadedModel,
+        norm: u64,
+        mi: i32,
+        has_gate: bool,
+    ) -> Result<(), EngineError> {
+        let (hi, q_dim, qkv_dim) = (
+            self.cfg.hidden_size as i32,
+            self.cfg.q_dim() as i32,
+            self.cfg.qkv_dim() as i32,
+        );
+        let (cat, ws, list, w) = (&model.catalog, &model.ws, model.runtime.compute()?, &self.w);
+        let (y1, n1) = if w.qsa_gate_concat && has_gate {
+            (ws.attn_gate.addr, q_dim)
+        } else {
+            (0, 0)
+        };
+        let w4 = xedeek_l0::W4a16Kernels::new(cat);
+        w4.w4a16_linear_split(
+            list,
+            &xedeek_l0::W4a16LinearSplitArgs {
+                x: norm,
+                qweight: w.qkv_w.addr,
+                scales: w.qkv_s.addr,
+                y0: ws.qkv.addr,
+                n0: qkv_dim,
+                y1,
+                n1,
+                y2: 0,
+                n2: 0,
+                m: mi,
+                k: hi,
+            },
+            None,
+            &[],
+        )?;
+        if has_gate && !w.qsa_gate_concat {
+            w.gate.linear_f16(cat, list, norm, ws.attn_gate.addr, mi)?;
+        }
+        Ok(())
+    }
+
+    fn run_mtp_attention_block(
+        &mut self,
+        model: &mut LoadedModel,
+        m: usize,
+        pos_local: usize,
+    ) -> Result<(), EngineError> {
+        let mi = m as i32;
+        let hi = self.cfg.hidden_size as i32;
+        let eps = self.cfg.rms_norm_eps;
+        let x_hc = self.s.d_x_hc.device_addr();
         let norm = model.ws.norm.addr;
-        let post = Some(model.ws.hc_post.addr);
-        dhc_input(model, &self.w.attn_dhc, x_hc, norm, post, mi)?;
+        dhc_input(
+            model,
+            &self.w.attn_dhc,
+            x_hc,
+            norm,
+            Some(model.ws.hc_post.addr),
+            mi,
+        )?;
         let gt = self.cfg.attn_gate_type;
         let has_gate = self.w.gate.w.addr != 0 && gt != AttnGateType::None;
-        let q_dim = self.cfg.q_dim() as i32;
-        let qkv_dim = self.cfg.qkv_dim() as i32;
+        self.run_mtp_qkv_proj(model, norm, mi, has_gate)?;
+
         let nh = self.cfg.num_attention_heads as i32;
         let nkv = self.cfg.num_key_value_heads as i32;
-        {
-            let (cat, ws, list, w) = (&model.catalog, &model.ws, model.runtime.compute()?, &self.w);
-            let (y1, n1) = if w.qsa_gate_concat && has_gate {
-                (ws.attn_gate.addr, q_dim)
-            } else {
-                (0, 0)
-            };
-            let ev = &[];
-            let (qw, qs, qkv, qr) = (w.qkv_w.addr, w.qkv_s.addr, ws.qkv.addr, ws.q_rot.addr);
-            let w4 = xedeek_l0::W4a16Kernels::new(cat);
-            w4.w4a16_linear_split(
-                list,
-                &xedeek_l0::W4a16LinearSplitArgs {
-                    x: norm,
-                    qweight: qw,
-                    scales: qs,
-                    y0: qkv,
-                    n0: qkv_dim,
-                    y1,
-                    n1,
-                    y2: 0,
-                    n2: 0,
-                    m: mi,
-                    k: hi,
-                },
-                None,
-                ev,
-            )?;
-            if has_gate && !w.qsa_gate_concat {
-                w.gate.linear_f16(cat, list, norm, ws.attn_gate.addr, mi)?;
-            }
-            let attn = xedeek_l0::AttnKernels::new(cat);
-            let kv = xedeek_l0::PagedKvBufs {
-                k_pages: self.s.kv.k_pages.device_addr(),
-                k_scales: self.s.kv.k_scales.device_addr(),
-                v_pages: self.s.kv.v_pages.device_addr(),
-                v_scales: self.s.kv.v_scales.device_addr(),
-                page_table: self.s.d_page_table.device_addr(),
-            };
-            let pl = pos_local as i32;
-            attn.qknorm_prope_kvwrite(
-                list,
-                &xedeek_l0::QknormPropeKvwriteArgs {
-                    qkv,
-                    q_norm: w.q_norm.opt_addr(),
-                    k_norm: w.k_norm.opt_addr(),
-                    rope_cos: ws.rope_cos.addr,
-                    rope_sin: ws.rope_sin.addr,
-                    q_out: qr,
-                    kv,
-                    m: mi,
-                    pos_start_imm: pl,
-                    pos_start_dev: None,
-                    n_heads: nh,
-                    n_kv_heads: nkv,
-                    eps,
-                },
-                None,
-                ev,
-            )?;
-            let g = has_gate.then_some(ws.attn_gate.addr);
-            let (sc, ao) = (ws.gqa_split_scratch.addr, ws.attn_out.addr);
-            attn.gqa_decode_256_split(
-                list,
-                &xedeek_l0::GqaDecode256Args {
-                    q_rot: qr,
-                    attn_gate: g,
-                    kv,
-                    attn_out: ao,
-                    m: mi,
-                    pos_start_imm: pl,
-                    pos_start_dev: None,
-                    n_heads: nh,
-                    n_kv_heads: nkv,
-                    gate_type: gt,
-                },
-                sc,
-                None,
-                None,
-                ev,
-            )?;
-            w.o_proj.linear_f16(cat, list, ao, ws.attn_proj.addr, mi)?;
-            hc_inj(cat, list, x_hc, ws.attn_proj.addr, ws.hc_post.addr, hi, mi)?;
+        let (cat, ws, list, w) = (&model.catalog, &model.ws, model.runtime.compute()?, &self.w);
+        let ev = &[];
+        let (qkv, qr) = (ws.qkv.addr, ws.q_rot.addr);
+        let attn = xedeek_l0::AttnKernels::new(cat);
+        let kv = xedeek_l0::PagedKvBufs {
+            k_pages: self.s.kv.k_pages.device_addr(),
+            k_scales: self.s.kv.k_scales.device_addr(),
+            v_pages: self.s.kv.v_pages.device_addr(),
+            v_scales: self.s.kv.v_scales.device_addr(),
+            page_table: self.s.d_page_table.device_addr(),
+        };
+        let pl = pos_local as i32;
+        attn.qknorm_prope_kvwrite(
+            list,
+            &xedeek_l0::QknormPropeKvwriteArgs {
+                qkv,
+                q_norm: w.q_norm.opt_addr(),
+                k_norm: w.k_norm.opt_addr(),
+                rope_cos: ws.rope_cos.addr,
+                rope_sin: ws.rope_sin.addr,
+                q_out: qr,
+                kv,
+                m: mi,
+                pos_start_imm: pl,
+                pos_start_dev: None,
+                n_heads: nh,
+                n_kv_heads: nkv,
+                eps,
+            },
+            None,
+            ev,
+        )?;
+        let g = has_gate.then_some(ws.attn_gate.addr);
+        let (sc, ao) = (ws.gqa_split_scratch.addr, ws.attn_out.addr);
+        attn.gqa_decode_256_split(
+            list,
+            &xedeek_l0::GqaDecode256Args {
+                q_rot: qr,
+                attn_gate: g,
+                kv,
+                attn_out: ao,
+                m: mi,
+                pos_start_imm: pl,
+                pos_start_dev: None,
+                n_heads: nh,
+                n_kv_heads: nkv,
+                gate_type: gt,
+            },
+            sc,
+            None,
+            None,
+            ev,
+        )?;
+        w.o_proj.linear_f16(cat, list, ao, ws.attn_proj.addr, mi)?;
+        hc_inj(cat, list, x_hc, ws.attn_proj.addr, ws.hc_post.addr, hi, mi)?;
+        Ok(())
+    }
+
+    fn forward_chunk(
+        &mut self,
+        model: &mut LoadedModel,
+        toks: &[i32],
+        target_hc_addr: u64,
+        readout: Option<MtpReadoutMode>,
+    ) -> Result<Option<MtpDraftOutput>, EngineError> {
+        let m = toks.len();
+        debug_assert!((1..=MTP_MAX_M).contains(&m));
+        let pos_local = self.kv_len;
+        if pos_local + m > self.max_ctx {
+            return Err(EngineError::InvalidKvPlan(
+                "MTP KV cache capacity exhausted",
+            ));
         }
+        let mi = m as i32;
+        let emb_b = (self.cfg.hidden_size as usize) * 2;
+        let x_hc = self.s.d_x_hc.device_addr();
+        let norm = model.ws.norm.addr;
+        let post = Some(model.ws.hc_post.addr);
+
+        self.embed_and_fuse_chunk_input(model, toks, target_hc_addr)?;
+        self.run_mtp_attention_block(model, m, pos_local)?;
         self.kv_len += m;
 
         dhc_input(model, &self.w.mlp_dhc, x_hc, norm, post, mi)?;
@@ -532,37 +579,7 @@ impl Qwen4MtpRunner {
                 Ok(MtpDraftOutput::Greedy { tok, prob })
             }
             MtpReadoutMode::TopK64 => {
-                let nb = GPU_VERIFY_TOPK * 4;
-                crate::lm_head::dispatch_lm_head_topk64_f16(
-                    cat,
-                    list,
-                    &lm,
-                    ws.norm.addr,
-                    logits,
-                    self.s.d_topk_vals.device_addr(),
-                    self.s.d_topk_ids.device_addr(),
-                    1,
-                    vocab,
-                )?;
-                list.copy_d2h(&mut self.s.h_topk_vals, &self.s.d_topk_vals, nb, None, &[])?;
-                list.copy_d2h(&mut self.s.h_topk_ids, &self.s.d_topk_ids, nb, None, &[])?;
-                list.synchronize()?;
-                let vals_s: &[f32] = cast_slice(&self.s.h_topk_vals.as_bytes()[..nb]);
-                let raw_ids: &[i32] = cast_slice(&self.s.h_topk_ids.as_bytes()[..nb]);
-                let map_id = |r: i32| {
-                    if map_p && r >= 0 {
-                        self.w.vocab_map.get(r as usize).copied().unwrap_or(r)
-                    } else {
-                        r
-                    }
-                };
-                let mut vals = [0.0f32; GPU_VERIFY_TOPK];
-                vals.copy_from_slice(vals_s);
-                let mut ids = [0i32; GPU_VERIFY_TOPK];
-                for (dst, &r) in ids.iter_mut().zip(raw_ids) {
-                    *dst = map_id(r);
-                }
-                Ok(MtpDraftOutput::TopK64(Box::new((vals, ids))))
+                self.readout_mtp_topk64(cat, list, &lm, ws.norm.addr, logits, map_p)
             }
             MtpReadoutMode::GreedyArgmax => {
                 lm.linear_f16(cat, list, ws.norm.addr, logits, 1)?;
@@ -585,6 +602,45 @@ impl Qwen4MtpRunner {
                 Ok(MtpDraftOutput::Greedy { tok, prob: 1.0 })
             }
         }
+    }
+
+    fn readout_mtp_topk64(
+        &mut self,
+        cat: &KernelCatalog,
+        list: &mut ImmediateList,
+        lm: &crate::LinearWeight,
+        norm_addr: u64,
+        logits: u64,
+        map_p: bool,
+    ) -> Result<MtpDraftOutput, EngineError> {
+        let nb = GPU_VERIFY_TOPK * 4;
+        crate::lm_head::dispatch_lm_head_topk64_f16(
+            cat,
+            list,
+            lm,
+            norm_addr,
+            logits,
+            self.s.d_topk_vals.device_addr(),
+            self.s.d_topk_ids.device_addr(),
+            1,
+            lm.out_features,
+        )?;
+        list.copy_d2h(&mut self.s.h_topk_vals, &self.s.d_topk_vals, nb, None, &[])?;
+        list.copy_d2h(&mut self.s.h_topk_ids, &self.s.d_topk_ids, nb, None, &[])?;
+        list.synchronize()?;
+        let vals_s: &[f32] = cast_slice(&self.s.h_topk_vals.as_bytes()[..nb]);
+        let raw_ids: &[i32] = cast_slice(&self.s.h_topk_ids.as_bytes()[..nb]);
+        let mut vals = [0.0f32; GPU_VERIFY_TOPK];
+        vals.copy_from_slice(vals_s);
+        let mut ids = [0i32; GPU_VERIFY_TOPK];
+        for (dst, &r) in ids.iter_mut().zip(raw_ids) {
+            *dst = if map_p && r >= 0 {
+                self.w.vocab_map.get(r as usize).copied().unwrap_or(r)
+            } else {
+                r
+            };
+        }
+        Ok(MtpDraftOutput::TopK64(Box::new((vals, ids))))
     }
 
     fn launch_mtp_router(

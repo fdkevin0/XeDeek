@@ -262,62 +262,8 @@ impl HeterogeneousMakespanPlanner {
             .usable_device_bytes
             .checked_div(bank_bytes)
             .map_or(0, |cap| p.staging_banks.min(cap));
-        let mut baseline = Load {
-            first_gpu_access: f64::INFINITY,
-            ..Load::default()
-        };
-        let (mut groups, mut order) = (
-            Vec::with_capacity(work.len()),
-            Vec::with_capacity(work.len()),
-        );
-
-        for (idx, e) in work.iter().enumerate() {
-            if e.routed_tokens < 0 || (e.routed_tokens > 0 && e.packed_bytes == 0) {
-                return Err(PolicyError::InvalidArgument(
-                    "invalid active expert size or token count",
-                ));
-            }
-            let mapped = e.storage == ExpertStorage::MappedHost;
-            let streamed = mapped || e.storage == ExpertStorage::PinnedHost;
-            let size = (e.packed_bytes as f64) / (StageCalibration::REFERENCE_BYTES as f64);
-            let toks = f64::from(e.routed_tokens);
-            let mut g = Group {
-                cpu: p.costs.cpu_kernel.eval(toks) * size,
-                gpu: p.costs.gpu_kernel.eval(toks) * size,
-                stage: if mapped {
-                    p.costs.mmap_stage.eval(size)
-                } else {
-                    0.0
-                },
-                dma: if streamed {
-                    p.costs.h2d.eval(size)
-                } else {
-                    0.0
-                },
-                density: if size > 0.0 { toks / size } else { 0.0 },
-                streamed,
-                gpu_from: usize::MAX,
-            };
-            if e.routed_tokens > 0 {
-                baseline.traffic += e.packed_bytes as f64;
-                if e.storage == ExpertStorage::GpuResident && !p.resident_host_mirror {
-                    g.gpu_from = 0;
-                    baseline.gpu_count += 1;
-                    baseline.gpu += g.gpu;
-                    baseline.direct_gpu += g.gpu;
-                    baseline.first_gpu_access = ready.gpu;
-                } else {
-                    baseline.cpu_count += 1;
-                    baseline.cpu += g.cpu;
-                    if !streamed
-                        || (banks > 0 && p.experts_per_bank > 0 && e.packed_bytes <= bank_bytes)
-                    {
-                        order.push(idx);
-                    }
-                }
-            }
-            groups.push(g);
-        }
+        let (baseline, mut groups, mut order) =
+            build_expert_groups(p, work, ready, banks, bank_bytes)?;
 
         let mut bank_free = vec![0.0f64; banks.min(work.len())];
         let mut best = f64::INFINITY;
@@ -365,6 +311,71 @@ impl HeterogeneousMakespanPlanner {
         }
         Ok(best)
     }
+}
+
+fn build_expert_groups(
+    p: &DeviceTopologyProfile,
+    work: &[ExpertWork],
+    ready: BranchReadyUs,
+    banks: usize,
+    bank_bytes: usize,
+) -> Result<(Load, Vec<Group>, Vec<usize>), PolicyError> {
+    let mut baseline = Load {
+        first_gpu_access: f64::INFINITY,
+        ..Load::default()
+    };
+    let (mut groups, mut order) = (
+        Vec::with_capacity(work.len()),
+        Vec::with_capacity(work.len()),
+    );
+    for (idx, e) in work.iter().enumerate() {
+        if e.routed_tokens < 0 || (e.routed_tokens > 0 && e.packed_bytes == 0) {
+            return Err(PolicyError::InvalidArgument(
+                "invalid active expert size or token count",
+            ));
+        }
+        let mapped = e.storage == ExpertStorage::MappedHost;
+        let streamed = mapped || e.storage == ExpertStorage::PinnedHost;
+        let size = (e.packed_bytes as f64) / (StageCalibration::REFERENCE_BYTES as f64);
+        let toks = f64::from(e.routed_tokens);
+        let mut g = Group {
+            cpu: p.costs.cpu_kernel.eval(toks) * size,
+            gpu: p.costs.gpu_kernel.eval(toks) * size,
+            stage: if mapped {
+                p.costs.mmap_stage.eval(size)
+            } else {
+                0.0
+            },
+            dma: if streamed {
+                p.costs.h2d.eval(size)
+            } else {
+                0.0
+            },
+            density: if size > 0.0 { toks / size } else { 0.0 },
+            streamed,
+            gpu_from: usize::MAX,
+        };
+        if e.routed_tokens > 0 {
+            baseline.traffic += e.packed_bytes as f64;
+            if e.storage == ExpertStorage::GpuResident && !p.resident_host_mirror {
+                g.gpu_from = 0;
+                baseline.gpu_count += 1;
+                baseline.gpu += g.gpu;
+                baseline.direct_gpu += g.gpu;
+                baseline.first_gpu_access = ready.gpu;
+            } else {
+                baseline.cpu_count += 1;
+                baseline.cpu += g.cpu;
+                if !streamed
+                    || (banks > 0 && p.experts_per_bank > 0 && e.packed_bytes <= bank_bytes)
+                {
+                    order.push(idx);
+                }
+            }
+        }
+        groups.push(g);
+    }
+    Ok((baseline, groups, order))
 }
 
 fn scan_cuts(

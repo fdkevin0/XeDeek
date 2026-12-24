@@ -850,6 +850,10 @@ impl HotExpertBitset {
 }
 
 /// Pushes one token's routes into `cold` (for cold experts) or `hot_seen` (for hot experts).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared cross-module MoE route partition helper called from models/hybrid_moe_exec"
+)]
 pub(crate) fn push_batch_row_routes(
     residency: &ExpertResidencyTracker,
     layer: usize,

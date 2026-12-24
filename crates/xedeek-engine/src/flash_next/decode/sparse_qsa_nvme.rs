@@ -457,14 +457,19 @@ fn gather_cold_positions_chunked(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct StageRemapSpec {
+    qi: usize,
+    vram_cap: usize,
+    dims: (usize, usize),
+}
+
 fn pack_and_remap_decode_row_via_stage(
     pool: &mut QsaColdBlockPool,
-    qi: usize,
+    spec: StageRemapSpec,
     raw_row: &[i32],
-    vram_cap: usize,
     host: &mut [&mut [u8]; 4],
     stage: &mut [&mut [u8]; 4],
-    dims: (usize, usize),
     out: &mut [i32],
 ) -> Result<(), EngineError> {
     if out.len() < raw_row.len() {
@@ -472,7 +477,7 @@ fn pack_and_remap_decode_row_via_stage(
     }
     let (mut cold_to_packed, mut unique_cold) = (HashMap::new(), Vec::new());
     for &p in raw_row {
-        if p >= 0 && (p as usize) >= vram_cap {
+        if p >= 0 && (p as usize) >= spec.vram_cap {
             cold_to_packed.entry(p).or_insert_with(|| {
                 unique_cold.push(p);
                 unique_cold.len() - 1
@@ -482,10 +487,10 @@ fn pack_and_remap_decode_row_via_stage(
     if unique_cold.len().div_ceil(KV_PAGE_TOKENS) > pool.window_pages() {
         return Err(CacheErr("stage-packed cold tokens exceed window_pages"));
     }
-    gather_cold_positions_chunked(pool, qi, &unique_cold, host, stage, dims)?;
+    gather_cold_positions_chunked(pool, spec.qi, &unique_cold, host, stage, spec.dims)?;
     let vram_base = pool.vram_cap_pages() * KV_PAGE_TOKENS;
     for (&p, dst) in raw_row.iter().zip(out.iter_mut()) {
-        *dst = if p < 0 || (p as usize) < vram_cap {
+        *dst = if p < 0 || (p as usize) < spec.vram_cap {
             p
         } else {
             (vram_base + cold_to_packed[&p]) as i32
@@ -717,12 +722,14 @@ fn dispatch_nvme_remapped_rows(
                 let mut st_b = kv4!(stage h);
                 pack_and_remap_decode_row_via_stage(
                     pool,
-                    ctx.qi,
+                    StageRemapSpec {
+                        qi: ctx.qi,
+                        vram_cap: ctx.vram_cap,
+                        dims,
+                    },
                     row,
-                    ctx.vram_cap,
                     &mut host_b,
                     &mut st_b,
-                    dims,
                     &mut h_slots[..row.len()],
                 )?;
                 (KvPlaneAddrs::stage(h)?, true)
@@ -824,12 +831,14 @@ mod tests {
         let (mut h, mut st) = (host.planes_mut(0), st_mut(&mut stage));
         pack_and_remap_decode_row_via_stage(
             &mut pool,
-            0,
+            StageRemapSpec {
+                qi: 0,
+                vram_cap: vtok,
+                dims: (N_KVH, HD),
+            },
             &raw,
-            vtok,
             &mut h,
             &mut st,
-            (N_KVH, HD),
             &mut rem,
         )
         .unwrap();

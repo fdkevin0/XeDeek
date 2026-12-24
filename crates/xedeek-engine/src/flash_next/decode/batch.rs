@@ -4,7 +4,8 @@ use crate::causal_target::ExpertQuant;
 use crate::flash_next::kernels::gdn_ab_proj_f16;
 use crate::flash_next::model_config_types::MAX_FLASH_NEXT_BATCH_SIZE;
 use crate::flash_next::model_types::{
-    BatchDecodeScratch, LoadedModel, MoeLayerMode, TokenMixerDeviceWeights,
+    BatchDecodeScratch, GdnLayerDeviceWeights, LoadedModel, MoeLayerMode, QsaLayerDeviceWeights,
+    TokenMixerDeviceWeights,
 };
 use crate::flash_next::moe_exec::ColdBatchRoutes;
 use crate::flash_next::moe_packs::{VerifyRouteEntry, GPU_VERIFY_TOPK, SIZEOF_BATCH_ROUTED_PACK};
@@ -26,6 +27,237 @@ use super::{
     inject_hc_block, run_gdn_qkv_z_proj, run_hc_input_norm, run_layer_attn_norm,
     run_layer_post_attn, run_layers_m1_slot, run_qsa_qkv_proj, run_qsa_row_slot, DecodeSlotInput,
 };
+
+fn run_batch_gdn_mixer(
+    model: &mut LoadedModel,
+    gdn: &GdnLayerDeviceWeights,
+    slots: &[DecodeSlotInput],
+) -> Result<(), EngineError> {
+    let b_i32 = slots.len() as i32;
+    let hidden_i32 = model.config.hidden_size as i32;
+    let eps = model.config.rms_norm_eps;
+    let gdn_qkv_dim = model.config.gdn_qkv_dim() as usize;
+    let gdn_v_dim = model.config.gdn_v_dim() as usize;
+    let gdn_kh = model.config.gdn_num_k_heads as i32;
+    let gdn_vh = model.config.gdn_num_v_heads as usize;
+    let gdn_q_scale = 1.0f32 / (model.config.gdn_head_dim as f32).sqrt();
+    let gdn_gate_type = model.config.effective_gdn_gate_type();
+
+    let mut conv_states = [0u64; MAX_FLASH_NEXT_BATCH_SIZE];
+    let mut rec_states = [0u64; MAX_FLASH_NEXT_BATCH_SIZE];
+    for (bi, inp) in slots.iter().enumerate() {
+        conv_states[bi] = model.gdn_conv_slot(gdn, inp.slot_id).addr;
+        rec_states[bi] = model.gdn_rec_addr(gdn, inp.slot_id);
+    }
+    let has_z = run_gdn_qkv_z_proj(model, gdn, model.ws.gdn_qkv.addr, b_i32)?;
+    let list = model.runtime.compute()?;
+    gdn_ab_proj_f16(
+        &model.catalog,
+        list,
+        model.ws.norm.addr,
+        gdn.a_w.addr,
+        gdn.b_w.addr,
+        model.ws.gdn_a.addr,
+        model.ws.gdn_b.addr,
+        gdn_vh as i32,
+        hidden_i32,
+        b_i32,
+    )?;
+    for (bi, inp) in slots.iter().enumerate() {
+        let qkv_bi = model.ws.gdn_qkv.offset_bytes(bi * gdn_qkv_dim * 2).addr;
+        let qkv_conv_bi = model
+            .ws
+            .gdn_qkv_conv
+            .offset_bytes(bi * gdn_qkv_dim * 2)
+            .addr;
+        let z_bi = has_z.then_some(model.ws.gdn_z.offset_bytes(bi * gdn_v_dim * 2).addr);
+        let a_bi = model.ws.gdn_a.offset_bytes(bi * gdn_vh * 2).addr;
+        let b_bi = model.ws.gdn_b.offset_bytes(bi * gdn_vh * 2).addr;
+        let out_bi = model.ws.gdn_out.offset_bytes(bi * gdn_v_dim * 2).addr;
+        xedeek_l0::GdnKernels::new(&model.catalog).gdn_conv1d_silu(
+            list,
+            &xedeek_l0::GdnConv1dArgs {
+                qkv_in: qkv_bi,
+                conv_w: gdn.conv_w.addr,
+                conv_bias: None,
+                conv_state: conv_states[bi],
+                qkv_out: qkv_conv_bi,
+                m: 1,
+                channels: gdn_qkv_dim as i32,
+                ring_pos_imm: inp.pos as i32,
+                ring_pos_dev: None,
+            },
+            None,
+            &[],
+        )?;
+        xedeek_l0::GdnKernels::new(&model.catalog).gdn_recurrent_step(
+            list,
+            &xedeek_l0::GdnRecurrentArgs {
+                qkv_conv: qkv_conv_bi,
+                z: z_bi,
+                a: a_bi,
+                b: b_bi,
+                a_log: gdn.a_log.addr,
+                dt_bias: gdn.dt_bias.addr,
+                norm_w: gdn.norm_w.addr,
+                rec_state: rec_states[bi],
+                out: out_bi,
+                m: 1,
+                num_k_heads: gdn_kh,
+                num_v_heads: gdn_vh as i32,
+                eps,
+                q_scale: gdn_q_scale,
+                gate_type: gdn_gate_type,
+            },
+            None,
+            &[],
+        )?;
+    }
+    gdn.out.linear_f16(
+        &model.catalog,
+        list,
+        model.ws.gdn_out.addr,
+        model.ws.attn_proj.addr,
+        b_i32,
+    )?;
+    Ok(())
+}
+
+fn run_batch_qsa_mixer(
+    model: &mut LoadedModel,
+    layer: usize,
+    qsa: &QsaLayerDeviceWeights,
+    slots: &[DecodeSlotInput],
+    sparse_budget: usize,
+) -> Result<(), EngineError> {
+    let b_i32 = slots.len() as i32;
+    let q_dim = model.config.q_dim() as usize;
+    let qkv_dim = model.config.qkv_dim() as usize;
+    let gate_type = model.config.attn_gate_type;
+    let idx_qk_dim =
+        ((model.config.qsa_indexer_heads + 1) * model.config.qsa_indexer_head_dim) as usize;
+    let (has_gate, has_idx) =
+        run_qsa_qkv_proj(model, qsa, model.ws.qsa_idx_qk_f16.addr, b_i32, false)?;
+    for (bi, inp) in slots.iter().enumerate() {
+        run_qsa_row_slot(
+            model,
+            layer,
+            inp.slot_id,
+            qsa,
+            model.ws.qkv.offset_bytes(bi * qkv_dim * 2).addr,
+            model.ws.q_rot.offset_bytes(bi * q_dim * 2).addr,
+            has_gate.then_some(model.ws.attn_gate.offset_bytes(bi * q_dim * 2).addr),
+            model.ws.attn_out.offset_bytes(bi * q_dim * 2).addr,
+            model
+                .ws
+                .qsa_idx_qk_f16
+                .offset_bytes(bi * idx_qk_dim * 2)
+                .addr,
+            inp.pos,
+            has_idx,
+            sparse_budget,
+            gate_type,
+        )?;
+    }
+    let list = model.runtime.compute()?;
+    qsa.o_proj.linear_f16(
+        &model.catalog,
+        list,
+        model.ws.attn_out.addr,
+        model.ws.attn_proj.addr,
+        b_i32,
+    )?;
+    Ok(())
+}
+
+fn run_batch_layers(
+    model: &mut LoadedModel,
+    slots: &[DecodeSlotInput],
+    ple_inputs: &[PleSlotInput],
+) -> Result<(), EngineError> {
+    let b = slots.len();
+    let layers = std::sync::Arc::clone(&model.layers);
+    let ple_layer = model.config.ple_layer as usize;
+    let ple_overlap = model.ple_overlap_active();
+    let sparse_budget = sparse_budget_for(model);
+    let mut promo_ev_pending = false;
+    if ple_overlap {
+        begin_ple_prefetch_batch(model, ple_inputs)?;
+    }
+    for (l, dl) in layers.iter().enumerate() {
+        if model.ple.is_real() && dl.attn_hc.is_dhc_active() && l == ple_layer {
+            if ple_overlap {
+                launch_ple_gpu_batch(model, ple_inputs)?;
+            } else {
+                run_ple_batch_slots(model, ple_inputs)?;
+            }
+        }
+        run_layer_attn_norm(model, dl, b)?;
+        match &dl.mixer {
+            TokenMixerDeviceWeights::Gdn(gdn) => run_batch_gdn_mixer(model, gdn, slots)?,
+            TokenMixerDeviceWeights::Qsa(qsa) => {
+                run_batch_qsa_mixer(model, l, qsa, slots, sparse_budget)?;
+            }
+        }
+        run_layer_post_attn(model, dl, b, false)?;
+        run_moe_batch_slots(model, l, b, &mut promo_ev_pending)?;
+        if l == 0 && ple_overlap {
+            stage_ple_host_batch(model, ple_inputs)?;
+        }
+    }
+    Ok(())
+}
+
+fn readout_batch_topk64(
+    model: &mut LoadedModel,
+    b: usize,
+    out_topk_vals: &mut [f32],
+    out_topk_ids: &mut [i32],
+) -> Result<(), EngineError> {
+    let t_lm = std::time::Instant::now();
+    let final_dhc = model.final_dhc;
+    run_hc_input_norm(
+        model,
+        &final_dhc,
+        model.mean_hc_weights,
+        None,
+        model.final_norm,
+        b,
+        false,
+        true,
+    )?;
+    run_target_lm_head(model, b as i32, TargetReadout::TopK64)?;
+    let n_bytes = b * GPU_VERIFY_TOPK * 4;
+    {
+        let bs = model
+            .batch_scratch
+            .as_mut()
+            .ok_or_else(|| EngineError::Runtime("batch_scratch not initialized".into()))?;
+        let list = model.runtime.compute()?;
+        model.ws.argmax_vals.copy_d2h(
+            &model.workspace_arena,
+            list,
+            &mut bs.h_topk_vals,
+            0,
+            n_bytes,
+            None,
+            &[],
+        )?;
+        model.ws.argmax_idxs.copy_d2h(
+            &model.workspace_arena,
+            list,
+            &mut bs.h_topk_ids,
+            0,
+            n_bytes,
+            None,
+            &[],
+        )?;
+        list.synchronize()?;
+        bs.copy_topk64_slices(b, Some(out_topk_vals), Some(out_topk_ids));
+    }
+    model.step_tracker.record_lm_head(t_lm.elapsed());
+    Ok(())
+}
 
 /// Executes a batched (`M = B, k = 0`) decode step across `1..=max_batch_size` heterogeneous slots,
 /// writing Top-64 logits (`[B, 64]`) into `out_topk_vals` and `out_topk_ids`.
@@ -85,11 +317,6 @@ pub fn forward_batch_decode_slots(
         .record_gpu_pass(&model.step_bytes, max_pos);
     stage_token_embeddings(model, &clamped_toks, usize::MAX)?;
 
-    let b_i32 = b as i32;
-    let hidden = model.config.hidden_size as usize;
-    let hidden_i32 = hidden as i32;
-    let eps = model.config.rms_norm_eps;
-
     if b == 1 {
         // Single active slot in continuous-batching mode: reuse specialized M=1 layer path.
         run_layers_m1_slot(
@@ -101,161 +328,7 @@ pub fn forward_batch_decode_slots(
             false,
         )?;
     } else {
-        let layers = std::sync::Arc::clone(&model.layers);
-        let q_dim = model.config.q_dim() as usize;
-        let qkv_dim = model.config.qkv_dim() as usize;
-        let gdn_qkv_dim = model.config.gdn_qkv_dim() as usize;
-        let gdn_v_dim = model.config.gdn_v_dim() as usize;
-        let gdn_kh = model.config.gdn_num_k_heads as i32;
-        let gdn_vh = model.config.gdn_num_v_heads as usize;
-        let gdn_q_scale = 1.0f32 / (model.config.gdn_head_dim as f32).sqrt();
-        let gate_type = model.config.attn_gate_type;
-        let gdn_gate_type = model.config.effective_gdn_gate_type();
-        let idx_qk_dim =
-            ((model.config.qsa_indexer_heads + 1) * model.config.qsa_indexer_head_dim) as usize;
-        let ple_layer = model.config.ple_layer as usize;
-        let ple_overlap = model.ple_overlap_active();
-        let sparse_budget = sparse_budget_for(model);
-        let mut promo_ev_pending = false;
-        if ple_overlap {
-            begin_ple_prefetch_batch(model, &ple_inputs)?;
-        }
-
-        for (l, dl) in layers.iter().enumerate() {
-            if model.ple.is_real() && dl.attn_hc.is_dhc_active() && l == ple_layer {
-                if ple_overlap {
-                    launch_ple_gpu_batch(model, &ple_inputs)?;
-                } else {
-                    run_ple_batch_slots(model, &ple_inputs)?;
-                }
-            }
-
-            run_layer_attn_norm(model, dl, b)?;
-
-            match &dl.mixer {
-                TokenMixerDeviceWeights::Gdn(gdn) => {
-                    let mut conv_states = [0u64; MAX_FLASH_NEXT_BATCH_SIZE];
-                    let mut rec_states = [0u64; MAX_FLASH_NEXT_BATCH_SIZE];
-                    for (bi, inp) in slots.iter().enumerate() {
-                        conv_states[bi] = model.gdn_conv_slot(gdn, inp.slot_id).addr;
-                        rec_states[bi] = model.gdn_rec_addr(gdn, inp.slot_id);
-                    }
-                    let has_z = run_gdn_qkv_z_proj(model, gdn, model.ws.gdn_qkv.addr, b_i32)?;
-                    let list = model.runtime.compute()?;
-                    gdn_ab_proj_f16(
-                        &model.catalog,
-                        list,
-                        model.ws.norm.addr,
-                        gdn.a_w.addr,
-                        gdn.b_w.addr,
-                        model.ws.gdn_a.addr,
-                        model.ws.gdn_b.addr,
-                        gdn_vh as i32,
-                        hidden_i32,
-                        b_i32,
-                    )?;
-                    for (bi, inp) in slots.iter().enumerate() {
-                        let qkv_bi = model.ws.gdn_qkv.offset_bytes(bi * gdn_qkv_dim * 2).addr;
-                        let qkv_conv_bi = model
-                            .ws
-                            .gdn_qkv_conv
-                            .offset_bytes(bi * gdn_qkv_dim * 2)
-                            .addr;
-                        let z_bi =
-                            has_z.then_some(model.ws.gdn_z.offset_bytes(bi * gdn_v_dim * 2).addr);
-                        let a_bi = model.ws.gdn_a.offset_bytes(bi * gdn_vh * 2).addr;
-                        let b_bi = model.ws.gdn_b.offset_bytes(bi * gdn_vh * 2).addr;
-                        let out_bi = model.ws.gdn_out.offset_bytes(bi * gdn_v_dim * 2).addr;
-                        xedeek_l0::GdnKernels::new(&model.catalog).gdn_conv1d_silu(
-                            list,
-                            &xedeek_l0::GdnConv1dArgs {
-                                qkv_in: qkv_bi,
-                                conv_w: gdn.conv_w.addr,
-                                conv_bias: None,
-                                conv_state: conv_states[bi],
-                                qkv_out: qkv_conv_bi,
-                                m: 1,
-                                channels: gdn_qkv_dim as i32,
-                                ring_pos_imm: inp.pos as i32,
-                                ring_pos_dev: None,
-                            },
-                            None,
-                            &[],
-                        )?;
-                        xedeek_l0::GdnKernels::new(&model.catalog).gdn_recurrent_step(
-                            list,
-                            &xedeek_l0::GdnRecurrentArgs {
-                                qkv_conv: qkv_conv_bi,
-                                z: z_bi,
-                                a: a_bi,
-                                b: b_bi,
-                                a_log: gdn.a_log.addr,
-                                dt_bias: gdn.dt_bias.addr,
-                                norm_w: gdn.norm_w.addr,
-                                rec_state: rec_states[bi],
-                                out: out_bi,
-                                m: 1,
-                                num_k_heads: gdn_kh,
-                                num_v_heads: gdn_vh as i32,
-                                eps,
-                                q_scale: gdn_q_scale,
-                                gate_type: gdn_gate_type,
-                            },
-                            None,
-                            &[],
-                        )?;
-                    }
-                    gdn.out.linear_f16(
-                        &model.catalog,
-                        list,
-                        model.ws.gdn_out.addr,
-                        model.ws.attn_proj.addr,
-                        b_i32,
-                    )?;
-                }
-                TokenMixerDeviceWeights::Qsa(qsa) => {
-                    let (has_gate, has_idx) =
-                        run_qsa_qkv_proj(model, qsa, model.ws.qsa_idx_qk_f16.addr, b_i32, false)?;
-                    for (bi, inp) in slots.iter().enumerate() {
-                        run_qsa_row_slot(
-                            model,
-                            l,
-                            inp.slot_id,
-                            qsa,
-                            model.ws.qkv.offset_bytes(bi * qkv_dim * 2).addr,
-                            model.ws.q_rot.offset_bytes(bi * q_dim * 2).addr,
-                            has_gate
-                                .then_some(model.ws.attn_gate.offset_bytes(bi * q_dim * 2).addr),
-                            model.ws.attn_out.offset_bytes(bi * q_dim * 2).addr,
-                            model
-                                .ws
-                                .qsa_idx_qk_f16
-                                .offset_bytes(bi * idx_qk_dim * 2)
-                                .addr,
-                            inp.pos,
-                            has_idx,
-                            sparse_budget,
-                            gate_type,
-                        )?;
-                    }
-                    let list = model.runtime.compute()?;
-                    qsa.o_proj.linear_f16(
-                        &model.catalog,
-                        list,
-                        model.ws.attn_out.addr,
-                        model.ws.attn_proj.addr,
-                        b_i32,
-                    )?;
-                }
-            }
-
-            run_layer_post_attn(model, dl, b, false)?;
-
-            run_moe_batch_slots(model, l, b, &mut promo_ev_pending)?;
-            if l == 0 && ple_overlap {
-                stage_ple_host_batch(model, &ple_inputs)?;
-            }
-        }
+        run_batch_layers(model, slots, &ple_inputs)?;
     }
 
     for (bi, inp) in slots.iter().enumerate() {
@@ -266,51 +339,7 @@ pub fn forward_batch_decode_slots(
         };
         model.set_tok_hist_slot(inp.slot_id, [prev1, clamped_toks[bi]]);
     }
-
-    let t_lm = std::time::Instant::now();
-    let final_dhc = model.final_dhc;
-    run_hc_input_norm(
-        model,
-        &final_dhc,
-        model.mean_hc_weights,
-        None,
-        model.final_norm,
-        b,
-        false,
-        true,
-    )?;
-
-    run_target_lm_head(model, b_i32, TargetReadout::TopK64)?;
-    let n_bytes = b * GPU_VERIFY_TOPK * 4;
-    {
-        let bs = model
-            .batch_scratch
-            .as_mut()
-            .ok_or_else(|| EngineError::Runtime("batch_scratch not initialized".into()))?;
-        let list = model.runtime.compute()?;
-        model.ws.argmax_vals.copy_d2h(
-            &model.workspace_arena,
-            list,
-            &mut bs.h_topk_vals,
-            0,
-            n_bytes,
-            None,
-            &[],
-        )?;
-        model.ws.argmax_idxs.copy_d2h(
-            &model.workspace_arena,
-            list,
-            &mut bs.h_topk_ids,
-            0,
-            n_bytes,
-            None,
-            &[],
-        )?;
-        list.synchronize()?;
-        bs.copy_topk64_slices(b, Some(out_topk_vals), Some(out_topk_ids));
-    }
-    model.step_tracker.record_lm_head(t_lm.elapsed());
-    Ok(())
+    readout_batch_topk64(model, b, out_topk_vals, out_topk_ids)
 }
 
 /// Returns whether `m` is eligible for `M=2..4` fused verify router-to-meta and 1-stage MoE down paths.
@@ -361,62 +390,59 @@ struct BatchMoeStepOpts {
     record_metrics: bool,
 }
 
-/// Executes one batched (`M=1..8`) MoE layer (resident GPU or hybrid GPU-hot + CPU-cold)
-/// using a caller-owned [`BatchDecodeScratch`].
-fn run_batched_moe_step<F>(
+fn run_batched_moe_resident(
+    model: &mut LoadedModel,
+    opts: BatchMoeStepOpts,
+    (pack_addr, dm): (u64, u64),
+) -> Result<(), EngineError> {
+    let (layer, m) = (opts.layer, opts.m);
+    let num_e = model.config.num_experts as usize;
+    let top_k = model.config.num_experts_per_tok as usize;
+    let fuse_meta = opts.allow_fused_verify && supports_fused_verify_mb(m);
+    let fuse_shared_dn = opts.fuse_hc_inject && can_fuse_shared_dn(model, layer, m);
+    let fused_sh_gu = launch_moe_batch_router(
+        model,
+        layer,
+        m,
+        pack_addr,
+        fuse_meta.then_some(dm),
+        opts.allow_fused_verify,
+    )?;
+    launch_shared_expert(model, layer, m as i32, fused_sh_gu, fuse_shared_dn)?;
+    launch_moe_grouped_hot(
+        model,
+        layer,
+        m,
+        pack_addr,
+        dm,
+        fuse_meta,
+        opts.fuse_hc_inject,
+        fuse_shared_dn,
+    )?;
+    model.step_tracker.record_moe_step(
+        opts.record_metrics,
+        opts.record_metrics,
+        (m * top_k).min(num_e) as u64,
+        0,
+        0,
+        model.step_bytes.expert_bytes,
+    );
+    if !opts.fuse_hc_inject {
+        inject_moe_residual(model, layer, m, true, false)?;
+    }
+    Ok(())
+}
+
+fn launch_batched_moe_hybrid_gpu(
     model: &mut LoadedModel,
     scratch: &mut BatchDecodeScratch,
     opts: BatchMoeStepOpts,
     promo_ev_pending: &mut bool,
-    on_row: F,
-) -> Result<(), EngineError>
-where
-    F: FnMut(usize, &[i32], &mut ExpertResidencyTracker) -> Result<(), EngineError>,
-{
+    (pack_addr, dm): (u64, u64),
+) -> Result<bool, EngineError> {
     let (layer, m) = (opts.layer, opts.m);
     let lcap = model.layer_hot_caps[layer] as usize;
-    let num_e = model.config.num_experts as usize;
-    let top_k = model.config.num_experts_per_tok as usize;
-    let (pack_addr, dm) = scratch.moe_addrs();
-
-    if MoeLayerMode::for_layer(lcap, num_e) == MoeLayerMode::ResidentGpu {
-        let fuse_meta = opts.allow_fused_verify && supports_fused_verify_mb(m);
-        let fuse_shared_dn = opts.fuse_hc_inject && can_fuse_shared_dn(model, layer, m);
-        let fused_sh_gu = launch_moe_batch_router(
-            model,
-            layer,
-            m,
-            pack_addr,
-            fuse_meta.then_some(dm),
-            opts.allow_fused_verify,
-        )?;
-        launch_shared_expert(model, layer, m as i32, fused_sh_gu, fuse_shared_dn)?;
-        launch_moe_grouped_hot(
-            model,
-            layer,
-            m,
-            pack_addr,
-            dm,
-            fuse_meta,
-            opts.fuse_hc_inject,
-            fuse_shared_dn,
-        )?;
-        model.step_tracker.record_moe_step(
-            opts.record_metrics,
-            opts.record_metrics,
-            (m * top_k).min(num_e) as u64,
-            0,
-            0,
-            model.step_bytes.expert_bytes,
-        );
-        if !opts.fuse_hc_inject {
-            inject_moe_residual(model, layer, m, true, false)?;
-        }
-        return Ok(());
-    }
-
     let hidden = model.config.hidden_size as usize;
-    let has_shared = model.layers[layer].shared_expert().is_some();
     let fuse_hc_inject = lcap > 0 && opts.fuse_hc_inject;
     let fuse_meta = opts.allow_fused_verify && supports_fused_verify_mb(m) && lcap > 0;
     // Consume the previous promotion before ev_route lets the host reuse ev_promo.
@@ -473,6 +499,33 @@ where
             .compute()?
             .barrier(Some(&model.ev_hot_moe), &[])?;
     }
+    Ok(fuse_hc_inject)
+}
+
+/// Executes one batched (`M=1..8`) MoE layer (resident GPU or hybrid GPU-hot + CPU-cold)
+/// using a caller-owned [`BatchDecodeScratch`].
+fn run_batched_moe_step<F>(
+    model: &mut LoadedModel,
+    scratch: &mut BatchDecodeScratch,
+    opts: BatchMoeStepOpts,
+    promo_ev_pending: &mut bool,
+    on_row: F,
+) -> Result<(), EngineError>
+where
+    F: FnMut(usize, &[i32], &mut ExpertResidencyTracker) -> Result<(), EngineError>,
+{
+    let (layer, m) = (opts.layer, opts.m);
+    let lcap = model.layer_hot_caps[layer] as usize;
+    let num_e = model.config.num_experts as usize;
+    let addrs = scratch.moe_addrs();
+
+    if MoeLayerMode::for_layer(lcap, num_e) == MoeLayerMode::ResidentGpu {
+        return run_batched_moe_resident(model, opts, addrs);
+    }
+
+    let has_shared = model.layers[layer].shared_expert().is_some();
+    let fuse_hc_inject =
+        launch_batched_moe_hybrid_gpu(model, scratch, opts, promo_ev_pending, addrs)?;
 
     let t_rw = std::time::Instant::now();
     model

@@ -339,6 +339,385 @@ fn resolve_d2t_vocab_map(
         .collect()
 }
 
+struct DFlash2WeightKeys {
+    fc_key: String,
+    fc_dims: (usize, usize),
+    hnorm_key: Option<String>,
+    fnorm_key: String,
+    lm_key: Option<String>,
+    lm_dims: Option<(usize, usize)>,
+    pruned_lm: Option<PrunedDraftLmHead>,
+    d2t_key: Option<String>,
+    t2d_key: Option<String>,
+    sel_a_key: Option<String>,
+    sel_b_key: Option<String>,
+    sel_h_key: Option<String>,
+    sel_h_elems: usize,
+}
+
+fn discover_dflash2_keys(
+    hf_dir: &Path,
+    ld: &SafetensorsLoader,
+    cfg: &mut ModelConfig,
+    ext: &DFlash2Config,
+    target_lm_source: Option<(&Path, TensorDType)>,
+) -> Result<DFlash2WeightKeys, EngineError> {
+    let find_opt = |names: &[&str]| ld.find_first(names).map(str::to_owned);
+    let fc_key = find_pfx(ld, "fc.weight")
+        .ok_or_else(|| EngineError::Runtime("DFlash2 missing fc.weight".into()))?;
+    let hnorm_key = find_pfx(ld, "hidden_norm.weight");
+    let fnorm_key = find_pfx(ld, "norm.weight")
+        .ok_or_else(|| EngineError::Runtime("DFlash2 missing norm.weight".into()))?;
+    let lm_key = find_opt(&["lm_head.weight", "draft_model.lm_head.weight"]);
+    let pruned_lm = match (lm_key.as_ref(), target_lm_source) {
+        (None, Some((tdir, dt))) if should_prune_dflash2_lm_head(dt) => {
+            load_dflash2_pruned_lm_head(
+                hf_dir,
+                tdir,
+                cfg.vocab_size as usize,
+                DFLASH2_PRUNED_DRAFT_VOCAB,
+            )?
+        }
+        _ => None,
+    };
+    let d2t_key = lm_key
+        .as_ref()
+        .and_then(|_| find_opt(&["d2t", "draft_model.d2t"]));
+    let t2d_key = d2t_key
+        .as_ref()
+        .and_then(|_| find_opt(&["t2d", "draft_model.t2d"]));
+    let sel_a_key = find_opt(&[
+        "candidate_selector.predecessor_codebook",
+        "candidate_selector.codebook_a.weight",
+        "candidate_selector.A.weight",
+        "selector.A.weight",
+    ]);
+    let sel_b_key = find_opt(&[
+        "candidate_selector.successor_codebook",
+        "candidate_selector.codebook_b.weight",
+        "candidate_selector.B.weight",
+        "selector.B.weight",
+    ]);
+    let sel_h_key = find_opt(&[
+        "candidate_selector.hidden_projection.weight",
+        "candidate_selector.hidden_proj.weight",
+        "candidate_selector.H.weight",
+        "selector.H.weight",
+    ]);
+
+    let hidden = cfg.hidden_size as usize;
+    let (fc_r, fc_c) = expect_2d(&ld.tensor_info(&fc_key)?.2.shape, &fc_key)?;
+    let exp_fc_c = (cfg.num_aux_layers as usize) * hidden;
+    if fc_r != hidden || fc_c != exp_fc_c {
+        return Err(EngineError::Runtime(format!(
+            "DFlash2 {fc_key} shape [{fc_r}, {fc_c}] mismatches expected [{hidden}, {exp_fc_c}] ({} aux layers)",
+            cfg.num_aux_layers
+        )));
+    }
+    let lm_dims = if let Some(ref lk) = lm_key {
+        let (r, c) = expect_2d(&ld.tensor_info(lk)?.2.shape, lk)?;
+        cfg.active_lm_head_vocab = r as u32;
+        Some((r, c))
+    } else if let Some(ref plm) = pruned_lm {
+        cfg.active_lm_head_vocab = plm.draft_to_target.len() as u32;
+        None
+    } else {
+        None
+    };
+    cfg.normalize_active_vocab();
+
+    let sel_h_elems = match sel_h_key.as_deref().filter(|_| ext.has_selector) {
+        Some(hk) => {
+            let (r, c) = expect_2d(&ld.tensor_info(hk)?.2.shape, hk)?;
+            r * c
+        }
+        None => 0,
+    };
+    Ok(DFlash2WeightKeys {
+        fc_key,
+        fc_dims: (fc_r, fc_c),
+        hnorm_key,
+        fnorm_key,
+        lm_key,
+        lm_dims,
+        pruned_lm,
+        d2t_key,
+        t2d_key,
+        sel_a_key,
+        sel_b_key,
+        sel_h_key,
+        sel_h_elems,
+    })
+}
+
+struct UploadedDFlash2Weights {
+    weight_arena: DeviceArena,
+    d_fc: LinearWeight,
+    d_hidden_norm: DevSlice,
+    d_final_norm: DevSlice,
+    d_lm_head: LinearWeight,
+    d_draft_vocab_map: DevSlice,
+    draft_to_target: Vec<u32>,
+    d_selector_h_proj: DevSlice,
+    layers: Vec<DFlash2LayerWeights>,
+}
+
+fn upload_dflash2_vocab_map(
+    p: &mut WeightPass<'_>,
+    ld: &SafetensorsLoader,
+    keys: &DFlash2WeightKeys,
+    vocab_size: usize,
+) -> Result<(DevSlice, Vec<u32>), EngineError> {
+    if let Some(ref dk) = keys.d2t_key {
+        let a = p.step_alloc(ld.tensor_info(dk)?.2.numel() * 4)?;
+        if p.is_upload() {
+            let (_, raw_d2t) = ld.load_i64(dk)?;
+            let t2d_nz = keys
+                .t2d_key
+                .as_deref()
+                .map(|tk| load_nonzero_indices_i64(ld, tk))
+                .transpose()?;
+            let vmap = resolve_d2t_vocab_map(&raw_d2t, t2d_nz.as_deref(), vocab_size)?;
+            Ok((p.upload_alloc(a, cast_slice(&vmap))?, vmap))
+        } else {
+            Ok((DevSlice::null(), Vec::new()))
+        }
+    } else if let Some(ref plm) = keys.pruned_lm {
+        Ok((
+            p.slice(&plm.draft_to_target)?,
+            if p.is_upload() {
+                plm.draft_to_target.clone()
+            } else {
+                Vec::new()
+            },
+        ))
+    } else {
+        Ok((DevSlice::null(), Vec::new()))
+    }
+}
+
+fn upload_dflash2_weights(
+    ctx: &L0Context,
+    list: &mut ImmediateList,
+    source: &CheckpointSource,
+    fp8_block: (usize, usize),
+    cfg: &ModelConfig,
+    keys: &DFlash2WeightKeys,
+) -> Result<UploadedDFlash2Weights, EngineError> {
+    let ld = source.as_safetensors().ok_or_else(|| {
+        EngineError::Runtime("DFlash2 requires a Safetensors draft directory".into())
+    })?;
+    let (hidden, inter, q_dim, qkv_dim, head_dim) = (
+        cfg.hidden_size as usize,
+        cfg.intermediate_size as usize,
+        cfg.q_dim() as usize,
+        cfg.qkv_dim() as usize,
+        cfg.head_dim as usize,
+    );
+    let n_layers = cfg.num_hidden_layers as usize;
+    let (fc_r, fc_c) = keys.fc_dims;
+
+    // Declarative two-pass reserve + stream upload into `weight_arena`.
+    let tp = run_two_pass(
+        ctx,
+        list,
+        DeviceArena::for_device(ctx),
+        Some(source),
+        fp8_block,
+        |p| {
+            let d_fc = p.linear_fixed(
+                strip_w(&keys.fc_key),
+                W4,
+                TensorDType::W4A16G128,
+                fc_r,
+                fc_c,
+            )?;
+            let d_hidden_norm = match keys.hnorm_key.as_deref() {
+                Some(k) => p.norm(k, false, hidden)?,
+                None => DevSlice::null(),
+            };
+            let d_final_norm = p.norm(&keys.fnorm_key, false, hidden)?;
+            let d_lm_head = if let (Some(lk), Some((r, c))) = (keys.lm_key.as_deref(), keys.lm_dims)
+            {
+                p.linear_fixed(strip_w(lk), W4, TensorDType::W4A16G128, r, c)?
+            } else if let Some(ref plm) = keys.pruned_lm {
+                p.raw_linear(
+                    W4,
+                    plm.draft_to_target.len(),
+                    hidden,
+                    cast_slice(&plm.qw),
+                    cast_slice(&plm.sc),
+                )?
+            } else {
+                LinearWeight::default()
+            };
+            let (d_vmap, d2t) = upload_dflash2_vocab_map(p, ld, keys, cfg.vocab_size as usize)?;
+            let d_sel_h = match keys.sel_h_key.as_deref().filter(|_| keys.sel_h_elems > 0) {
+                Some(k) => p.f16(k, keys.sel_h_elems)?,
+                None => DevSlice::null(),
+            };
+            let layers = (0..n_layers)
+                .map(|l| {
+                    load_dflash2_layer_pass(p, ld, l, (hidden, inter, q_dim, qkv_dim, head_dim))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((
+                d_fc,
+                d_hidden_norm,
+                d_final_norm,
+                d_lm_head,
+                d_vmap,
+                d2t,
+                d_sel_h,
+                layers,
+            ))
+        },
+    )?;
+    let (
+        d_fc,
+        d_hidden_norm,
+        d_final_norm,
+        d_lm_head,
+        d_draft_vocab_map,
+        draft_to_target,
+        d_selector_h_proj,
+        layers,
+    ) = tp.value;
+    Ok(UploadedDFlash2Weights {
+        weight_arena: tp.arena,
+        d_fc,
+        d_hidden_norm,
+        d_final_norm,
+        d_lm_head,
+        d_draft_vocab_map,
+        draft_to_target,
+        d_selector_h_proj,
+        layers,
+    })
+}
+
+fn load_dflash2_selector(
+    ld: &SafetensorsLoader,
+    enabled: bool,
+    sel_a_key: Option<&str>,
+    sel_b_key: Option<&str>,
+) -> Result<(Option<DFlash2PathSelector<'static>>, u64), EngineError> {
+    let (true, Some(ak), Some(bk)) = (enabled, sel_a_key, sel_b_key) else {
+        return Ok((None, 0));
+    };
+    let (a_sh, a_vals) = ld.load_f32(ak)?;
+    let (a_r, a_c) = expect_2d(&a_sh, ak)?;
+    let a_u16 = f32_slice_to_f16_bits(&a_vals);
+    let (b_sh, b_vals) = ld.load_f32(bk)?;
+    let _ = expect_2d(&b_sh, bk)?;
+    let b_u16 = f32_slice_to_f16_bits(&b_vals);
+    let host_bytes = ((a_u16.len() + b_u16.len()) * 2) as u64;
+    Ok((
+        Some(DFlash2PathSelector::new(a_u16, b_u16, a_r, a_c)?),
+        host_bytes,
+    ))
+}
+
+struct DFlash2RuntimeBufs {
+    kv_ring_cap: usize,
+    kv_arena: DeviceArena,
+    d_k_ctx: Vec<DevSlice>,
+    d_v_ctx: Vec<DevSlice>,
+    ws_arena: DeviceArena,
+    ws: DFlash2WsSlices,
+}
+
+fn alloc_dflash2_runtime_bufs(
+    ctx: &L0Context,
+    list: &mut ImmediateList,
+    cfg: &ModelConfig,
+    ext: &DFlash2Config,
+    max_ctx: usize,
+    has_own_lm_head: bool,
+    sel_rank: usize,
+) -> Result<DFlash2RuntimeBufs, EngineError> {
+    let (hidden, inter, q_dim, kv_dim, qkv_dim, head_dim) = (
+        cfg.hidden_size as usize,
+        cfg.intermediate_size as usize,
+        cfg.q_dim() as usize,
+        cfg.kv_dim() as usize,
+        cfg.qkv_dim() as usize,
+        cfg.head_dim as usize,
+    );
+    let n_layers = cfg.num_hidden_layers as usize;
+    let kv_ring_cap = DFlash2RingKvLayout::create(max_ctx, ext.sliding_window)?.kv_ring_cap;
+    let kv_bytes = kv_ring_cap * kv_dim * 2;
+    let mut kv_planner = ArenaPlanner::for_device(ctx);
+    let mut k_slots = Vec::with_capacity(n_layers);
+    for _ in 0..n_layers {
+        k_slots.push(kv_planner.reserve(kv_bytes)?);
+    }
+    let mut v_slots = Vec::with_capacity(n_layers);
+    for _ in 0..n_layers {
+        v_slots.push(kv_planner.reserve(kv_bytes)?);
+    }
+    let kv_mat = kv_planner.materialize(ctx)?;
+    let d_k_ctx = k_slots
+        .into_iter()
+        .map(|s| kv_mat.resolve_slot(s))
+        .collect::<Result<Vec<_>, _>>()?;
+    let d_v_ctx = v_slots
+        .into_iter()
+        .map(|s| kv_mat.resolve_slot(s))
+        .collect::<Result<Vec<_>, _>>()?;
+    let kv_arena = kv_mat.into_arena();
+
+    let vocab = if has_own_lm_head {
+        cfg.active_lm_head_vocab as usize
+    } else {
+        cfg.vocab_size.max(cfg.active_lm_head_vocab) as usize
+    };
+    let b = ext.block_size as usize;
+    let num_groups = if ext.gated_conv_enabled() {
+        hidden / (ext.conv_group_size as usize)
+    } else {
+        0
+    };
+    let (mut ws_arena, ws) = DFlash2WsSlices::allocate(
+        ctx,
+        DeviceArena::for_device(ctx),
+        DFlash2WsSpec {
+            rope_lo: DFlash2FactoredRope::lo_elems(max_ctx, head_dim) * 4,
+            rope_hi: DFlash2FactoredRope::hi_elems(max_ctx, head_dim) * 4,
+            ctrl: 8,
+            residual: b * hidden * 4,
+            norm: b * hidden * 2,
+            conv_tmp: b * hidden * 2,
+            conv_delta: b * 4 * num_groups * 2,
+            qkv: b * qkv_dim * 2,
+            attn_out: b * q_dim * 2,
+            mlp_mid: b * inter * 2,
+            ctx_fc_tmp: DFLASH2_MAX_CTX_CHUNK * hidden * 2,
+            ctx_fc_out: DFLASH2_MAX_CTX_CHUNK * hidden * 2,
+            ctx_kv_tmp: DFLASH2_MAX_CTX_CHUNK * 2 * kv_dim * 2,
+            logits_f16: b * vocab * 2,
+            topk_vals: b * DFLASH2_TOPK * 4,
+            topk_ids: b * DFLASH2_TOPK * 4,
+            topk_svals: b * DFLASH2_TOPK_BLOCKS * DFLASH2_TOPK * 4,
+            topk_sids: b * DFLASH2_TOPK_BLOCKS * DFLASH2_TOPK * 4,
+            sel_gates: b * sel_rank * 4,
+        },
+    )?;
+    let rope = DFlash2FactoredRope::build(max_ctx, cfg.rope_theta, head_dim)?;
+    with_upload_ring(ctx, list, |ring, list| {
+        upload_bytes_arena(&mut ws_arena, list, ring, ws.rope_lo, cast_slice(&rope.lo))?;
+        upload_bytes_arena(&mut ws_arena, list, ring, ws.rope_hi, cast_slice(&rope.hi))
+    })?;
+    Ok(DFlash2RuntimeBufs {
+        kv_ring_cap,
+        kv_arena,
+        d_k_ctx,
+        d_v_ctx,
+        ws_arena,
+        ws,
+    })
+}
+
 pub(crate) fn load_dflash2_state(
     ctx: &L0Context,
     list: &mut ImmediateList,
@@ -377,287 +756,47 @@ pub(crate) fn load_dflash2_state(
     let ld = source.as_safetensors().ok_or_else(|| {
         EngineError::Runtime("DFlash2 requires a Safetensors draft directory".into())
     })?;
-    let find_opt = |names: &[&str]| ld.find_first(names).map(str::to_owned);
-    let fc_key = find_pfx(ld, "fc.weight")
-        .ok_or_else(|| EngineError::Runtime("DFlash2 missing fc.weight".into()))?;
-    let hnorm_key = find_pfx(ld, "hidden_norm.weight");
-    let fnorm_key = find_pfx(ld, "norm.weight")
-        .ok_or_else(|| EngineError::Runtime("DFlash2 missing norm.weight".into()))?;
-    let lm_key = find_opt(&["lm_head.weight", "draft_model.lm_head.weight"]);
-    let pruned_lm = match (lm_key.as_ref(), target_lm_source) {
-        (None, Some((tdir, dt))) if should_prune_dflash2_lm_head(dt) => {
-            load_dflash2_pruned_lm_head(
-                hf_dir,
-                tdir,
-                cfg.vocab_size as usize,
-                DFLASH2_PRUNED_DRAFT_VOCAB,
-            )?
-        }
-        _ => None,
-    };
-    let has_own_lm_head = lm_key.is_some() || pruned_lm.is_some();
-    let d2t_key = lm_key
-        .as_ref()
-        .and_then(|_| find_opt(&["d2t", "draft_model.d2t"]));
-    let t2d_key = d2t_key
-        .as_ref()
-        .and_then(|_| find_opt(&["t2d", "draft_model.t2d"]));
-    let sel_a_key = find_opt(&[
-        "candidate_selector.predecessor_codebook",
-        "candidate_selector.codebook_a.weight",
-        "candidate_selector.A.weight",
-        "selector.A.weight",
-    ]);
-    let sel_b_key = find_opt(&[
-        "candidate_selector.successor_codebook",
-        "candidate_selector.codebook_b.weight",
-        "candidate_selector.B.weight",
-        "selector.B.weight",
-    ]);
-    let sel_h_key = find_opt(&[
-        "candidate_selector.hidden_projection.weight",
-        "candidate_selector.hidden_proj.weight",
-        "candidate_selector.H.weight",
-        "selector.H.weight",
-    ]);
-
-    let (hidden, inter, q_dim, kv_dim, qkv_dim, head_dim) = (
-        cfg.hidden_size as usize,
-        cfg.intermediate_size as usize,
-        cfg.q_dim() as usize,
-        cfg.kv_dim() as usize,
-        cfg.qkv_dim() as usize,
-        cfg.head_dim as usize,
-    );
-    let n_layers = cfg.num_hidden_layers as usize;
-
-    let (fc_r, fc_c) = expect_2d(&ld.tensor_info(&fc_key)?.2.shape, &fc_key)?;
-    let exp_fc_c = (cfg.num_aux_layers as usize) * hidden;
-    if fc_r != hidden || fc_c != exp_fc_c {
-        return Err(EngineError::Runtime(format!(
-            "DFlash2 {fc_key} shape [{fc_r}, {fc_c}] mismatches expected [{hidden}, {exp_fc_c}] ({} aux layers)",
-            cfg.num_aux_layers
-        )));
-    }
-    let lm_dims = if let Some(ref lk) = lm_key {
-        let (r, c) = expect_2d(&ld.tensor_info(lk)?.2.shape, lk)?;
-        cfg.active_lm_head_vocab = r as u32;
-        Some((r, c))
-    } else if let Some(ref plm) = pruned_lm {
-        cfg.active_lm_head_vocab = plm.draft_to_target.len() as u32;
-        None
-    } else {
-        None
-    };
-    cfg.normalize_active_vocab();
-
-    let sel_h_elems = match sel_h_key.as_deref().filter(|_| ext.has_selector) {
-        Some(hk) => {
-            let (r, c) = expect_2d(&ld.tensor_info(hk)?.2.shape, hk)?;
-            r * c
-        }
-        None => 0,
-    };
-
-    // Declarative two-pass reserve + stream upload into `weight_arena`.
-    let tp = run_two_pass(
-        ctx,
-        list,
-        DeviceArena::for_device(ctx),
-        Some(&source),
-        manifest.fp8_block_size,
-        |p| {
-            let d_fc = p.linear_fixed(strip_w(&fc_key), W4, TensorDType::W4A16G128, fc_r, fc_c)?;
-            let d_hidden_norm = match hnorm_key.as_deref() {
-                Some(k) => p.norm(k, false, hidden)?,
-                None => DevSlice::null(),
-            };
-            let d_final_norm = p.norm(&fnorm_key, false, hidden)?;
-            let d_lm_head = if let (Some(lk), Some((r, c))) = (lm_key.as_deref(), lm_dims) {
-                p.linear_fixed(strip_w(lk), W4, TensorDType::W4A16G128, r, c)?
-            } else if let Some(ref plm) = pruned_lm {
-                p.raw_linear(
-                    W4,
-                    plm.draft_to_target.len(),
-                    hidden,
-                    cast_slice(&plm.qw),
-                    cast_slice(&plm.sc),
-                )?
-            } else {
-                LinearWeight::default()
-            };
-            let (d_vmap, d2t) = if let Some(ref dk) = d2t_key {
-                let a = p.step_alloc(ld.tensor_info(dk)?.2.numel() * 4)?;
-                if p.is_upload() {
-                    let (_, raw_d2t) = ld.load_i64(dk)?;
-                    let t2d_nz = t2d_key
-                        .as_deref()
-                        .map(|tk| load_nonzero_indices_i64(ld, tk))
-                        .transpose()?;
-                    let vmap = resolve_d2t_vocab_map(
-                        &raw_d2t,
-                        t2d_nz.as_deref(),
-                        cfg.vocab_size as usize,
-                    )?;
-                    (p.upload_alloc(a, cast_slice(&vmap))?, vmap)
-                } else {
-                    (DevSlice::null(), Vec::new())
-                }
-            } else if let Some(ref plm) = pruned_lm {
-                (
-                    p.slice(&plm.draft_to_target)?,
-                    if p.is_upload() {
-                        plm.draft_to_target.clone()
-                    } else {
-                        Vec::new()
-                    },
-                )
-            } else {
-                (DevSlice::null(), Vec::new())
-            };
-            let d_sel_h = match sel_h_key.as_deref().filter(|_| sel_h_elems > 0) {
-                Some(k) => p.f16(k, sel_h_elems)?,
-                None => DevSlice::null(),
-            };
-            let layers = (0..n_layers)
-                .map(|l| {
-                    load_dflash2_layer_pass(p, ld, l, (hidden, inter, q_dim, qkv_dim, head_dim))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok((
-                d_fc,
-                d_hidden_norm,
-                d_final_norm,
-                d_lm_head,
-                d_vmap,
-                d2t,
-                d_sel_h,
-                layers,
-            ))
-        },
+    let keys = discover_dflash2_keys(hf_dir, ld, &mut cfg, &ext, target_lm_source)?;
+    let has_own_lm_head = keys.lm_key.is_some() || keys.pruned_lm.is_some();
+    let weights = upload_dflash2_weights(ctx, list, &source, manifest.fp8_block_size, &cfg, &keys)?;
+    let (selector, host_selector_bytes) = load_dflash2_selector(
+        ld,
+        ext.has_selector && weights.d_selector_h_proj.addr != 0,
+        keys.sel_a_key.as_deref(),
+        keys.sel_b_key.as_deref(),
     )?;
-    drop(pruned_lm);
-    let weight_arena = tp.arena;
-    let weight_vram = weight_arena.total_allocated_bytes() as u64;
-    let (
-        d_fc,
-        d_hidden_norm,
-        d_final_norm,
-        d_lm_head,
-        d_draft_vocab_map,
-        draft_to_target,
-        d_selector_h_proj,
-        layers,
-    ) = tp.value;
+    drop(keys);
 
-    let mut host_selector_bytes = 0u64;
-    let selector = match (
-        ext.has_selector && d_selector_h_proj.addr != 0,
-        sel_a_key.as_deref(),
-        sel_b_key.as_deref(),
-    ) {
-        (true, Some(ak), Some(bk)) => {
-            let (a_sh, a_vals) = ld.load_f32(ak)?;
-            let (a_r, a_c) = expect_2d(&a_sh, ak)?;
-            let a_u16 = f32_slice_to_f16_bits(&a_vals);
-            let (b_sh, b_vals) = ld.load_f32(bk)?;
-            let _ = expect_2d(&b_sh, bk)?;
-            let b_u16 = f32_slice_to_f16_bits(&b_vals);
-            host_selector_bytes = ((a_u16.len() + b_u16.len()) * 2) as u64;
-            Some(DFlash2PathSelector::new(a_u16, b_u16, a_r, a_c)?)
-        }
-        _ => None,
-    };
-
-    let kv_ring_cap = DFlash2RingKvLayout::create(max_ctx, ext.sliding_window)?.kv_ring_cap;
-    let kv_bytes = kv_ring_cap * kv_dim * 2;
-    let mut kv_planner = ArenaPlanner::for_device(ctx);
-    let mut k_slots = Vec::with_capacity(n_layers);
-    for _ in 0..n_layers {
-        k_slots.push(kv_planner.reserve(kv_bytes)?);
-    }
-    let mut v_slots = Vec::with_capacity(n_layers);
-    for _ in 0..n_layers {
-        v_slots.push(kv_planner.reserve(kv_bytes)?);
-    }
-    let kv_mat = kv_planner.materialize(ctx)?;
-    let d_k_ctx = k_slots
-        .into_iter()
-        .map(|s| kv_mat.resolve_slot(s))
-        .collect::<Result<Vec<_>, _>>()?;
-    let d_v_ctx = v_slots
-        .into_iter()
-        .map(|s| kv_mat.resolve_slot(s))
-        .collect::<Result<Vec<_>, _>>()?;
-    let kv_arena = kv_mat.into_arena();
-    let kv_vram = kv_arena.total_allocated_bytes() as u64;
-
-    let vocab = if has_own_lm_head {
-        cfg.active_lm_head_vocab as usize
-    } else {
-        cfg.vocab_size.max(cfg.active_lm_head_vocab) as usize
-    };
-    let b = ext.block_size as usize;
-    let num_groups = if ext.gated_conv_enabled() {
-        hidden / (ext.conv_group_size as usize)
-    } else {
-        0
-    };
     let sel_rank = selector.as_ref().map_or(1, DFlash2PathSelector::rank);
-    let (mut ws_arena, ws) = DFlash2WsSlices::allocate(
-        ctx,
-        DeviceArena::for_device(ctx),
-        DFlash2WsSpec {
-            rope_lo: DFlash2FactoredRope::lo_elems(max_ctx, head_dim) * 4,
-            rope_hi: DFlash2FactoredRope::hi_elems(max_ctx, head_dim) * 4,
-            ctrl: 8,
-            residual: b * hidden * 4,
-            norm: b * hidden * 2,
-            conv_tmp: b * hidden * 2,
-            conv_delta: b * 4 * num_groups * 2,
-            qkv: b * qkv_dim * 2,
-            attn_out: b * q_dim * 2,
-            mlp_mid: b * inter * 2,
-            ctx_fc_tmp: DFLASH2_MAX_CTX_CHUNK * hidden * 2,
-            ctx_fc_out: DFLASH2_MAX_CTX_CHUNK * hidden * 2,
-            ctx_kv_tmp: DFLASH2_MAX_CTX_CHUNK * 2 * kv_dim * 2,
-            logits_f16: b * vocab * 2,
-            topk_vals: b * DFLASH2_TOPK * 4,
-            topk_ids: b * DFLASH2_TOPK * 4,
-            topk_svals: b * DFLASH2_TOPK_BLOCKS * DFLASH2_TOPK * 4,
-            topk_sids: b * DFLASH2_TOPK_BLOCKS * DFLASH2_TOPK * 4,
-            sel_gates: b * sel_rank * 4,
-        },
-    )?;
-    let ws_vram = ws_arena.total_allocated_bytes() as u64;
-    let rope = DFlash2FactoredRope::build(max_ctx, cfg.rope_theta, head_dim)?;
-    with_upload_ring(ctx, list, |ring, list| {
-        upload_bytes_arena(&mut ws_arena, list, ring, ws.rope_lo, cast_slice(&rope.lo))?;
-        upload_bytes_arena(&mut ws_arena, list, ring, ws.rope_hi, cast_slice(&rope.hi))
-    })?;
+    let bufs =
+        alloc_dflash2_runtime_bufs(ctx, list, &cfg, &ext, max_ctx, has_own_lm_head, sel_rank)?;
+    let weight_vram = weights.weight_arena.total_allocated_bytes() as u64;
+    let kv_vram = bufs.kv_arena.total_allocated_bytes() as u64;
+    let ws_vram = bufs.ws_arena.total_allocated_bytes() as u64;
+    let (b, hidden) = (ext.block_size as usize, cfg.hidden_size as usize);
 
     Ok(DFlash2LoadedState {
         cfg,
         ext,
         max_ctx,
-        kv_ring_cap,
+        kv_ring_cap: bufs.kv_ring_cap,
         has_own_lm_head,
-        weight_arena,
-        kv_arena,
-        workspace_arena: ws_arena,
+        weight_arena: weights.weight_arena,
+        kv_arena: bufs.kv_arena,
+        workspace_arena: bufs.ws_arena,
         vram_bytes: weight_vram + kv_vram + ws_vram,
         host_selector_bytes,
-        d_fc,
-        d_hidden_norm,
-        d_final_norm,
-        d_lm_head,
-        d_draft_vocab_map,
-        draft_to_target,
-        d_selector_h_proj,
-        layers,
-        d_k_ctx,
-        d_v_ctx,
-        ws,
+        d_fc: weights.d_fc,
+        d_hidden_norm: weights.d_hidden_norm,
+        d_final_norm: weights.d_final_norm,
+        d_lm_head: weights.d_lm_head,
+        d_draft_vocab_map: weights.d_draft_vocab_map,
+        draft_to_target: weights.draft_to_target,
+        d_selector_h_proj: weights.d_selector_h_proj,
+        layers: weights.layers,
+        d_k_ctx: bufs.d_k_ctx,
+        d_v_ctx: bufs.d_v_ctx,
+        ws: bufs.ws,
         h_draft_ctrl: PinnedHostBuffer::alloc_aligned(ctx, 8)?,
         h_embed_block: PinnedHostBuffer::alloc_aligned(ctx, b * hidden * 2)?,
         h_topk_vals: PinnedHostBuffer::alloc_aligned(ctx, b * DFLASH2_TOPK * 4)?,
