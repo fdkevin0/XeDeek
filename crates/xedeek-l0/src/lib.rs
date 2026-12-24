@@ -71,7 +71,7 @@ pub use attn_ops::{
     GqaUsmSparseDecode256Args, GqaXmxPrefill128Args, PagedKvBufs, QknormPropeKvwriteArgs,
     QsaIdxPrepArgs,
 };
-pub use catalog::{AsL0Context, ComputeSink, KernelCatalog};
+pub use catalog::{mock, AsL0Context, ComputeSink, KernelCatalog};
 pub use cmdlist::{
     measure_d2d_copy_bandwidth_gb_s, D2dBandwidthReport, ImmediateList, KernelTimestampRecord,
     L0Counters, L0Runtime, QueueKind, StepGpuTimestamps,
@@ -114,7 +114,11 @@ pub use mla_ops::{
     MlaAbsorbedDecodeArgs, MlaFlashPrefillArgs, MlaKernels, MlaRopeKvWriteArgs, MlaRouterArgs,
     MlaUnabsorbedPrefillSlabArgs,
 };
-pub use module::{GroupCount, GroupSize, Kernel, LaunchArgs, Module};
+pub use mock::{
+    MockMemoryRange, RecordedLaunch, RecordingComputeSink, DEFAULT_MOCK_ALLOC_ALIGN,
+    DEFAULT_MOCK_BASE_ADDR,
+};
+pub use module::{GroupCount, GroupSize, Kernel, KernelArg, LaunchArgs, Module};
 pub use moe_ops::{
     MoeBuildPrefillHotMetaArgs, MoeDownAccumHcInjectArgs, MoeDownMbHcInjectArgs, MoeDownReduceArgs,
     MoeDownReduceHcInjectArgs, MoeDownReduceHcInjectSharedDnArgs, MoeGroupBufs, MoeKernels,

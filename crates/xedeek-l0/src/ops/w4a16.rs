@@ -105,6 +105,34 @@ impl PlanarSplit3 {
             pad: 0,
         }
     }
+    /// Deserialize from the 40-byte little-endian C ABI representation produced by [`Self::to_le_bytes`].
+    pub fn from_le_bytes(bytes: &[u8]) -> Option<Self> {
+        let arr: &[u8; 40] = bytes.try_into().ok()?;
+        let u64_at = |off: usize| -> u64 {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&arr[off..off + 8]);
+            u64::from_le_bytes(b)
+        };
+        let i32_at = |off: usize| -> i32 {
+            let mut b = [0u8; 4];
+            b.copy_from_slice(&arr[off..off + 4]);
+            i32::from_le_bytes(b)
+        };
+        let u32_at = |off: usize| -> u32 {
+            let mut b = [0u8; 4];
+            b.copy_from_slice(&arr[off..off + 4]);
+            u32::from_le_bytes(b)
+        };
+        Some(Self {
+            y0_addr: u64_at(0),
+            y1_addr: u64_at(8),
+            y2_addr: u64_at(16),
+            n0: i32_at(24),
+            n1: i32_at(28),
+            n2: i32_at(32),
+            pad: u32_at(36),
+        })
+    }
 }
 
 define_kernel_facade!(
