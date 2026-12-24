@@ -407,7 +407,6 @@ fn unified_loop_matches_target_only_greedy_across_full_partial_and_zero_acceptan
             &mut pair,
             &mut idx,
             &mut state,
-            None,
             |chunk| {
                 streamed.extend_from_slice(chunk);
                 true
@@ -487,7 +486,6 @@ fn unified_loop_truncates_on_primary_and_secondary_stops_and_rolls_back_kv() {
             &mut pair,
             &mut idx,
             &mut state,
-            None,
             |chunk| {
                 streamed.extend_from_slice(chunk);
                 true
@@ -561,7 +559,7 @@ fn drive_mock_cont(
         generated: &mut cont.generated,
         stats: &mut cont.stats,
     };
-    let out = run_spec_loop(pair, idx, &mut state, None, on_batch, should_yield).unwrap();
+    let out = run_spec_loop(pair, idx, &mut state, on_batch, should_yield).unwrap();
     (cont.cur_tok, cont.cur_pos) = (state.cur_tok, state.cur_pos);
     out
 }
@@ -672,7 +670,7 @@ fn unified_loop_rolls_back_rejected_drafts_on_zero_and_partial_acceptance() {
         generated: &mut generated,
         stats: &mut stats,
     };
-    let outcome = run_spec_loop(&mut pair, &mut idx, &mut state, None, |_| true, || false).unwrap();
+    let outcome = run_spec_loop(&mut pair, &mut idx, &mut state, |_| true, || false).unwrap();
     assert_eq!(outcome, SpecLoopOutcome::Finished);
     assert_eq!(stats.total_draft_accepted, 0);
     // 5 rounds with clamped `k = [4, 4, 3, 2, 1]`, each emitting 1 correction token and
@@ -695,108 +693,4 @@ fn unified_loop_rolls_back_rejected_drafts_on_zero_and_partial_acceptance() {
         pair.target.kv_tokens.len(),
         prompt.len() + generated.len() - 1
     );
-}
-
-#[test]
-fn roofline_cost_gate_detects_negative_speedup_bypasses_and_recovers_on_probe() {
-    // Pure single-round inequality `(t_draft + t_verify) / emitted < t_decode`.
-    assert!(RooflineCostGate::is_round_profitable(2.0, 12.0, 3, 10.0)); // 4.67 < 10.0
-    assert!(!RooflineCostGate::is_round_profitable(5.0, 15.0, 2, 10.0)); // 10.0 == 10.0
-    assert!(!RooflineCostGate::is_round_profitable(5.0, 16.0, 2, 10.0)); // 10.5 > 10.0
-    assert!(!RooflineCostGate::is_round_profitable(1.0, 1.0, 0, 10.0));
-    assert!(!RooflineCostGate::is_round_profitable(1.0, 1.0, 2, 0.0));
-    assert!(!RooflineCostGate::is_round_profitable(
-        f64::NAN,
-        1.0,
-        2,
-        10.0
-    ));
-
-    // Stateful EMA gate: engage bypass after 3 unprofitable rounds, stay bypassed for 2
-    // target-only decode steps, probe on the 3rd, and recover when speedup returns.
-    let mut gate = RooflineCostGate::new(RooflineGateConfig {
-        baseline_decode_ms: 10.0,
-        ema_alpha: 0.5,
-        min_rounds: 3,
-        bypass_margin: 1.0,
-        probe_interval: 2,
-    });
-    assert!(gate.should_speculate());
-    assert!(!gate.is_bypassed());
-
-    // 3 slow / 0-accepted rounds: (4 + 12) / 1 = 16 ms/tok > 10 ms/tok.
-    for _ in 0..3 {
-        gate.observe_spec_round(4.0, 12.0, 1);
-    }
-    assert!(gate.is_bypassed());
-    assert!(!gate.should_speculate());
-    assert!(gate.estimated_speedup().unwrap() < 1.0);
-
-    // 2 target-only decode steps reach probe_interval=2.
-    gate.observe_decode_round(10.0);
-    assert!(!gate.should_speculate());
-    gate.observe_decode_round(10.0);
-    assert!(gate.should_speculate());
-
-    // Unprofitable probe keeps bypass active and resets bypass_steps.
-    gate.observe_spec_round(4.0, 10.0, 1);
-    assert!(gate.is_bypassed());
-    assert!(!gate.should_speculate());
-
-    // Advance 2 decode steps again, then run a profitable probe: (2 + 12) / 4 = 3.5 < 10.0.
-    gate.observe_decode_round(10.0);
-    gate.observe_decode_round(10.0);
-    assert!(gate.should_speculate());
-    gate.observe_spec_round(2.0, 12.0, 4);
-    assert!(!gate.is_bypassed());
-    assert!(gate.should_speculate());
-    assert!(gate.estimated_speedup().unwrap() > 1.0);
-
-    // Drive `run_spec_loop` with a pre-bypassed gate (probe_interval=0 -> target-only M=1).
-    let mut bypassed = RooflineCostGate::new(RooflineGateConfig {
-        baseline_decode_ms: 10.0,
-        ema_alpha: 1.0,
-        min_rounds: 1,
-        bypass_margin: 1.0,
-        probe_interval: 0,
-    });
-    bypassed.observe_spec_round(5.0, 15.0, 1);
-    assert!(bypassed.is_bypassed());
-    assert!(!bypassed.should_speculate());
-
-    let prompt = [4, 5, 6];
-    let mut pair = SpecPair::new(
-        MockTarget::new(128, 64, &prompt),
-        MockDrafter::new(128, MockDraftMode::Constant { k: 4, tok: 120 }),
-    );
-    let mut lookup = PromptLookupIndex::new();
-    let mut idx = SpecIndexes::prompt_lookup_only(&mut lookup, false);
-    let mut generated = Vec::new();
-    idx.begin(&prompt, &mut generated, 11);
-    let mut recent = Vec::new();
-    let mut stats = SpeculativeStats::default();
-    let mut state = SpecLoopState {
-        cur_tok: 11,
-        cur_pos: prompt.len(),
-        max_gen: 6,
-        stops: StopTokens::new(-1, &[]),
-        sampler: None,
-        recent: &mut recent,
-        generated: &mut generated,
-        stats: &mut stats,
-    };
-    let outcome = run_spec_loop(
-        &mut pair,
-        &mut idx,
-        &mut state,
-        Some(&mut bypassed),
-        |_| true,
-        || false,
-    )
-    .unwrap();
-    assert_eq!(outcome, SpecLoopOutcome::Finished);
-    assert_eq!(pair.drafter.draft_calls, 0);
-    assert_eq!(pair.target.verify_calls, 0);
-    assert_eq!(pair.target.decode_one_calls, 5);
-    assert_eq!(stats.k_choice_counts[0], 5);
 }

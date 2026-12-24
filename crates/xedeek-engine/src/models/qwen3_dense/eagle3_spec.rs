@@ -569,14 +569,7 @@ impl DenseLoaded {
             generated: &mut generated,
             stats: &mut stats,
         };
-        let _ = run_spec_loop(
-            &mut session,
-            &mut idx,
-            &mut loop_state,
-            None,
-            on_batch,
-            || false,
-        )?;
+        let _ = run_spec_loop(&mut session, &mut idx, &mut loop_state, on_batch, || false)?;
         stats.decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
         stats.k_choice_counts = session.1.k_choice_counts();
         Ok(CustomSpecOutput {

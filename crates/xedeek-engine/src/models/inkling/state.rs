@@ -41,6 +41,8 @@ pub struct InklingLoadOptions {
     pub moe_min_k: usize,
     /// Optional built-in 3L DSpark MTP drafter path (HF directory with `mtp.safetensors` or direct `.safetensors` file).
     pub dspark_mtp_path: Option<PathBuf>,
+    /// Speculative draft burst length `k` for DSpark (`1..=7`, default `7`).
+    pub dspark_draft_k: usize,
 }
 
 impl Default for InklingLoadOptions {
@@ -51,6 +53,7 @@ impl Default for InklingLoadOptions {
             moe_top_p: 1.0,
             moe_min_k: 8,
             dspark_mtp_path: None,
+            dspark_draft_k: 7,
         }
     }
 }
@@ -299,6 +302,7 @@ pub struct InklingRunner {
     pub(crate) moe_top_p: f32,
     pub(crate) moe_min_k: usize,
     pub(crate) moe_k_eff_calls: u64,
+    pub(crate) dspark_draft_k: usize,
     pub(crate) dspark: Option<DsparkState>,
 }
 

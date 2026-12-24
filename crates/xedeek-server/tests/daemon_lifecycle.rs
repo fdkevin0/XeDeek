@@ -889,3 +889,49 @@ async fn lifecycle_handles_gguf_model_spec_without_vision_or_draft_errors() {
     daemon.trigger_shutdown();
     actor.await.unwrap();
 }
+
+#[tokio::test]
+async fn auto_spec_gated_off_by_roofline_does_not_spuriously_reload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("daemon-roofline.sock");
+    let tok = qwen_tokenizer();
+    let tok_cb = Arc::clone(&tok);
+    // Simulate roofline gating auto-mode (`spec_enabled == None`) off while honoring explicit `Some(true)`.
+    let backend = ScriptedBackend::dynamic(tok, SessionConfig::default(), move |req| {
+        let (tx, rx) = oneshot::channel();
+        let dflash = req.spec.spec_enabled == Some(true);
+        SpawnPlan::Succeed {
+            pid: None,
+            engine: StubEngine::text(Arc::clone(&tok_cb), &req.model_id, "ok")
+                .with(|e| e.info.dflash2_enabled = dflash)
+                .build(),
+            control: StubControl::with(None, Some(tx)),
+            exit_rx: rx,
+            gate: None,
+        }
+    });
+
+    let mut reg = ModelRegistry::new();
+    let mut with_draft = ModelSpec::new("/models/qwen3-8b");
+    with_draft.draft_model = Some(PathBuf::from("/models/dflash2"));
+    reg.insert("qwen3-8b", with_draft).unwrap();
+
+    let dyn_be: Arc<dyn RunnerBackend> = Arc::clone(&backend) as _;
+    let (daemon, actor) = start_daemon(DaemonConfig::default(), reg, dyn_be);
+    let uds_task = spawn_uds(&sock, &daemon);
+
+    let s1 = uds_load_ready(&sock, r#"{"model_id":"qwen3-8b"}"#).await;
+    assert_eq!((s1.spec_enabled, s1.generation), (false, 1));
+
+    // Second auto-mode load must reuse generation 1 instead of reloading.
+    let s2 = uds_load_ready(&sock, r#"{"model_id":"qwen3-8b"}"#).await;
+    assert_eq!((s2.spec_enabled, s2.generation), (false, 1));
+
+    // Explicit `spec_enabled: true` must reload to force speculation on.
+    let s3 = uds_load_ready(&sock, r#"{"model_id":"qwen3-8b","spec_enabled":true}"#).await;
+    assert_eq!((s3.spec_enabled, s3.generation), (true, 2));
+
+    daemon.trigger_shutdown();
+    let _ = uds_task.await.unwrap();
+    actor.await.unwrap();
+}

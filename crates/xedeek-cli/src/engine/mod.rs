@@ -251,6 +251,7 @@ fn infer_spec_strategy(family: ModelFamily, model_path: &Path, draft_path: &Path
 fn gate_draft_by_roofline<'a>(
     model_id: &str,
     cfg: &ModelConfig,
+    weight_dtype: Option<xedeek_core::TensorDType>,
     spec: &ModelSpec,
     effective_draft: Option<&'a Path>,
     draft_reserve_bytes: u64,
@@ -263,8 +264,9 @@ fn gate_draft_by_roofline<'a>(
         SpecStrategy::DSpark | SpecStrategy::Eagle3 => 3,
         SpecStrategy::DFlash2 => 4,
     });
-    let verdict = evaluate_spec_roofline(&SpecRooflineInput::from_model_config(
+    let verdict = evaluate_spec_roofline(&SpecRooflineInput::from_model_config_with_dtype(
         cfg,
+        weight_dtype,
         strategy,
         draft_k,
         draft_reserve_bytes,
@@ -548,7 +550,7 @@ impl EngineBuildContext<'_> {
             vram_cap_bytes: self.vram_cap_bytes,
             vram_headroom_bytes: self.spec.vram_headroom_mb.unwrap_or(512) * 1024 * 1024,
             enable_eplb: true,
-            load_mtp: self.spec.speculation_enabled(true),
+            load_mtp: self.effective_draft.is_some(),
             mtp_draft_k: self.spec.draft_k.map_or(3, |k| k.clamp(1, 3)),
             mtp_adaptive_k: self.spec_cfg.adaptive_k,
             kv_cache_dir: self.kv_cache_dir,
@@ -587,6 +589,7 @@ impl EngineBuildContext<'_> {
                     moe_top_p: self.spec.moe_top_p.unwrap_or(1.0),
                     moe_min_k: self.spec.moe_min_k.unwrap_or(2),
                     dspark_mtp_path: self.effective_draft.map(Path::to_path_buf),
+                    dspark_draft_k: self.spec.draft_k.map_or(7, |k| k.clamp(1, 7)),
                 };
                 Ok(Arc::new(ManagedCausalEngine::new(InklingRunner::load(
                     self.model_path,
@@ -633,9 +636,25 @@ impl EngineBuildContext<'_> {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DefaultEngineBuilder;
 
+fn effective_roofline_weight_dtype(
+    spec: &ModelSpec,
+    manifest_gu_dtype: Option<xedeek_core::TensorDType>,
+) -> Option<xedeek_core::TensorDType> {
+    match spec.weight_precision {
+        Some(xedeek_core::model_registry::WeightPrecision::Q8) => {
+            Some(xedeek_core::TensorDType::Q8_0)
+        }
+        Some(xedeek_core::model_registry::WeightPrecision::W4) => {
+            Some(xedeek_core::TensorDType::W4A16G128)
+        }
+        Some(xedeek_core::model_registry::WeightPrecision::Native) | None => manifest_gu_dtype,
+    }
+}
+
 fn resolve_gated_draft<'a>(
     model_id: &str,
     cfg: &ModelConfig,
+    manifest_gu_dtype: Option<xedeek_core::TensorDType>,
     spec: &'a ModelSpec,
     effective_draft: Option<&'a Path>,
     vram_cap_bytes: Option<u64>,
@@ -651,6 +670,7 @@ fn resolve_gated_draft<'a>(
     let effective_draft = gate_draft_by_roofline(
         model_id,
         cfg,
+        effective_roofline_weight_dtype(spec, manifest_gu_dtype),
         spec,
         effective_draft,
         raw_draft_reserve,
@@ -663,6 +683,32 @@ fn resolve_gated_draft<'a>(
     };
     let spec_cfg = spec_decode_config(spec, effective_draft.is_some());
     (effective_draft, draft_reserve, spec_cfg)
+}
+
+/// Resolves whether speculative decoding will actually be active after applying the static
+/// roofline cost gate (used by benchmark provenance reporting).
+#[must_use]
+pub fn effective_spec_enabled(
+    model_id: &str,
+    spec: &ModelSpec,
+    xdg: &XdgPaths,
+    manifest: Option<&xedeek_hf::HfDirManifest>,
+) -> bool {
+    let raw_draft = resolve_effective_draft_path(spec);
+    let Some(m) = manifest else {
+        return raw_draft.is_some();
+    };
+    let vram_cap_bytes = resolve_vram_cap_bytes(spec, xdg);
+    resolve_gated_draft(
+        model_id,
+        &m.config,
+        Some(m.gu_dtype),
+        spec,
+        raw_draft,
+        vram_cap_bytes,
+    )
+    .0
+    .is_some()
 }
 
 fn apply_dispatch_policy(xdg: &XdgPaths) -> Option<DispatchPolicy> {
@@ -767,6 +813,7 @@ impl DefaultEngineBuilder {
         let (effective_draft, draft_reserve, spec_cfg) = resolve_gated_draft(
             model_id,
             &manifest.config,
+            Some(manifest.gu_dtype),
             spec,
             effective_draft,
             vram_cap_bytes,
@@ -1318,6 +1365,7 @@ mod tests {
         let auto_out = gate_draft_by_roofline(
             "qwen3-8b",
             &qwen3_8b,
+            None,
             &auto_spec,
             Some(draft_dir),
             2 * 1024 * 1024 * 1024,
@@ -1330,6 +1378,7 @@ mod tests {
         let forced_out = gate_draft_by_roofline(
             "qwen3-8b",
             &qwen3_8b,
+            None,
             &forced_spec,
             Some(draft_dir),
             2 * 1024 * 1024 * 1024,
@@ -1340,6 +1389,7 @@ mod tests {
         let embedded_out = gate_draft_by_roofline(
             "flash-next",
             &ModelConfig::qwen38_flash_next(),
+            None,
             &ModelSpec::new(model_dir),
             Some(model_dir),
             0,

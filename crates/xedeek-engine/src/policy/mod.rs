@@ -55,8 +55,9 @@ pub use residency::{
     ExpertResidencyTracker, LayerResidencyStats, SwapDecision,
 };
 pub use spec_roofline::{
-    estimate_active_and_total_bytes, evaluate_spec_roofline, SpecRooflineInput,
-    SpecRooflineVerdict, SpecStrategy, DEFAULT_VRAM_BANDWIDTH_GB_S,
+    estimate_active_and_total_bytes, estimate_active_and_total_bytes_for_dtype,
+    evaluate_spec_roofline, SpecRooflineInput, SpecRooflineVerdict, SpecStrategy,
+    DEFAULT_VRAM_BANDWIDTH_GB_S,
 };
 
 /// Errors returned by policy validation, DFlash2 selection, makespan planning,

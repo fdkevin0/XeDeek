@@ -350,6 +350,7 @@ impl LifecycleHandle {
 struct LiveRunner {
     model_id: String,
     resolved_spec: ModelSpec,
+    requested_spec_override: Option<bool>,
     runner_pid: Option<u32>,
     session: Arc<ModelSession>,
     control: Arc<dyn RunnerControl>,
@@ -357,6 +358,40 @@ struct LiveRunner {
     idle_entered_at: Option<TokioInstant>,
     keep_alive_override: Option<u64>,
     effective_keep_alive_secs: u64,
+}
+
+impl LiveRunner {
+    fn matches_load_plan(
+        &self,
+        model_id: &str,
+        canonical_spec: &ModelSpec,
+        desired_spec: bool,
+        desired_ctx: usize,
+        desired_batch: usize,
+        desired_keep_alive: u64,
+    ) -> bool {
+        if self.model_id != model_id
+            || self.session.max_ctx() != desired_ctx
+            || self.session.max_batch_size() != desired_batch
+            || self.effective_keep_alive_secs != desired_keep_alive
+        {
+            return false;
+        }
+        let mut live_cmp = self.resolved_spec.clone();
+        live_cmp.spec_enabled = None;
+        let mut req_cmp = canonical_spec.clone();
+        req_cmp.spec_enabled = None;
+        if live_cmp != req_cmp {
+            return false;
+        }
+        match canonical_spec.spec_enabled {
+            Some(explicit) => self.session.runtime_info.dflash2_enabled == explicit,
+            None => {
+                self.requested_spec_override.is_none()
+                    || self.session.runtime_info.dflash2_enabled == desired_spec
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -853,7 +888,7 @@ impl LifecycleActor {
         let desired_keep_alive = daemon_cfg.effective_keep_alive_secs(req.keep_alive_secs);
 
         let mut canonical_spec = resolved_spec.clone();
-        canonical_spec.spec_enabled = Some(desired_spec);
+        canonical_spec.spec_enabled = effective_spec_override;
         canonical_spec.weight_precision = Some(resolved_spec.weight_precision.unwrap_or_default());
         canonical_spec.max_ctx = Some(desired_ctx);
         canonical_spec.max_batch_size = Some(desired_batch);
@@ -873,11 +908,14 @@ impl LifecycleActor {
         &mut self,
         req: LoadRequest,
         spawned: SpawnedRunner,
-        canonical_spec: ModelSpec,
+        mut canonical_spec: ModelSpec,
         vision_model_path: Option<std::path::PathBuf>,
         desired_keep_alive: u64,
         progress_tx: &mpsc::Sender<LifecycleProgressEvent>,
     ) -> Result<DaemonLifecycleSnapshot, LifecycleError> {
+        let requested_spec_override = canonical_spec.spec_enabled;
+        // Reflect the runner's actual post-roofline-gate speculation state in canonical_spec.
+        canonical_spec.spec_enabled = Some(spawned.runtime_info.dflash2_enabled);
         let session = Arc::new(
             ModelSession::new(
                 self.generation,
@@ -909,6 +947,7 @@ impl LifecycleActor {
         self.runner = RunnerSlot::Live(Box::new(LiveRunner {
             model_id: req.model_id.clone(),
             resolved_spec: canonical_spec,
+            requested_spec_override,
             runner_pid: spawned.runner_pid,
             session,
             control: spawned.control,
@@ -975,13 +1014,14 @@ impl LifecycleActor {
 
         if !req.force {
             if let RunnerSlot::Live(ref live) = self.runner {
-                if live.model_id == req.model_id
-                    && live.resolved_spec == canonical_spec
-                    && live.session.runtime_info.dflash2_enabled == desired_spec
-                    && live.session.max_ctx() == desired_ctx
-                    && live.session.max_batch_size() == desired_batch
-                    && live.effective_keep_alive_secs == desired_keep_alive
-                {
+                if live.matches_load_plan(
+                    &req.model_id,
+                    &canonical_spec,
+                    desired_spec,
+                    desired_ctx,
+                    desired_batch,
+                    desired_keep_alive,
+                ) {
                     let _ = progress_tx
                         .send(LifecycleProgressEvent::ready(
                             live.model_id.clone(),
