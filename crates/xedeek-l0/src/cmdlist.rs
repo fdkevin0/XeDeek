@@ -275,6 +275,10 @@ macro_rules! impl_copy_pair {
         }
 
         #[doc = $doc_at]
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "ergonomic low-level DMA copy with dst/src offsets, len, and event sync"
+        )]
         pub fn $fn_at(
             &mut self,
             dst: &mut $dst_ty,
@@ -425,6 +429,10 @@ impl ImmediateList {
     );
 
     /// Enqueue an asynchronous device-to-device copy between two [`ArenaAlloc`] slices.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "ergonomic low-level arena D2D copy with dst/src offsets, len, and event sync"
+    )]
     pub fn copy_d2d_arena(
         &mut self,
         arena: &mut DeviceArena,

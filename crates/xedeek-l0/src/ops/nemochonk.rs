@@ -149,6 +149,10 @@ impl NemoChonkKernels<'_> {
     }
 
     /// Broadcast FP16 token embeddings `[m, dim]` into FP32 wide residual streams `[m, num_streams, dim]`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "compact 5-param broadcast primitive with event sync"
+    )]
     pub fn wide_res_init<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
@@ -380,6 +384,10 @@ impl NemoChonkKernels<'_> {
     }
 
     /// Select top-K causal indices per query token using 4-pass 8-bit FP32 radix select.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "compact 6-param radix top-k primitive with event sync"
+    )]
     pub fn dsa_radix_topk<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
@@ -441,6 +449,10 @@ impl NemoChonkKernels<'_> {
     }
 
     /// Reduce split-KV partial accumulators from [`Self::dsa_mqa256_fwd`] into FP16 `[q_len, n_heads * 256]`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "compact 6-param split-KV reduce primitive with event sync"
+    )]
     pub fn dsa_mqa256_split_reduce<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,

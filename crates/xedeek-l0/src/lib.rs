@@ -20,6 +20,12 @@
     reason = "Quarantined Level Zero C FFI boundary wrapping ze_* driver calls"
 )]
 #![cfg_attr(not(test), warn(clippy::unwrap_used))]
+#![warn(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::struct_excessive_bools,
+    clippy::fn_params_excessive_bools
+)]
 
 #[path = "ops/attn.rs"]
 pub mod attn_ops;
@@ -77,7 +83,11 @@ pub use cmdlist::{
     L0Counters, L0Runtime, QueueKind, StepGpuTimestamps,
 };
 pub use context::{DeviceInfo, L0Context, QueueOrdinals};
-pub use dflash2_ops::Dflash2Kernels;
+pub use dflash2_ops::{
+    Dflash2FusedConvFinishRmsnormArgs, Dflash2FusedConvProjPrepArgs, Dflash2FusedQkvBidirAttnArgs,
+    Dflash2FusedRmsnormConvPrepArgs, Dflash2Kernels, Dflash2KvAppendArgs,
+    Dflash2RmsnormF32ToF16Args, Dflash2SelectorGatesArgs, Dflash2TopkCandidatesArgs,
+};
 pub use doctor_probe::{
     evaluate_f16_differential, evaluate_f32_differential, f16_bits_to_f32, f32_to_f16_bits,
     run_gpu_doctor_probe, run_gpu_doctor_probe_with_catalog, splitmix64,
@@ -87,20 +97,27 @@ pub use doctor_probe::{
     GPU_DIFF_MAX_ABS_TOL, GPU_DIFF_MIN_COS_SIM, PCIE_PROBE_BYTES,
 };
 pub use dspark_ops::{
-    DSPARK_BLOCK_SIZE, DSPARK_CANDS, DSPARK_MARKOV_RANK, DSPARK_MAX_DRAFTS, DSPARK_RING_SLOTS,
+    DsparkAttnArgs, DsparkBlockQkRopeArgs, DsparkInitBlockArgs, DsparkMarkovPreArgs,
+    DsparkMarkovRerankArgmaxArgs, DsparkMarkovStepArgs, DsparkMixArgs, DsparkStoreCtxKvArgs,
+    DsparkTopk256F16Args, DSPARK_BLOCK_SIZE, DSPARK_CANDS, DSPARK_MARKOV_RANK, DSPARK_MAX_DRAFTS,
+    DSPARK_RING_SLOTS,
 };
 pub use error::{L0Error, L0Result};
 pub use event::{
     ticks_delta, ticks_to_ns, valid_bits_mask, Event, EventPool, TimestampEventPool,
     DEFAULT_SPIN_BUDGET,
 };
-pub use gdn_ops::{GdnAbProjArgs, GdnConv1dArgs, GdnKernels, GdnRecurrentArgs};
+pub use gdn_ops::{
+    GdnAbProjArgs, GdnConv1dArgs, GdnKernels, GdnRecurrentArgs, GdnRestoreReplay36lArgs,
+};
 pub use gqa64_sink_ops::{Gqa64SinkArgs, Gqa64SinkKernels, QkvBiasRopeKvwrite64Args};
 pub use hot_kernels::HotKernel;
 pub use loop_ops::{
-    AttnPrepStoreQ8Args, ControllerV2Args, DepthNormArgs, LoopKernels, SwaAttnBufs, SwaAttnParams,
-    SwaAttnVerifyArgs, INKLING_ATTNRES_MAX_BLOCKS, INKLING_CROSS_PASS_RANK, INKLING_HIDDEN,
-    INKLING_SCONV_RING_SLOTS,
+    AttnPrepStoreQ8Args, ControllerV2Args, DepthNormArgs, InklingF16SoftcapArgmaxArgs,
+    InklingMoeDownSconvResArgs, InklingMoeGateUpSwigluArgs, InklingMoeRouterTopkArgs,
+    InklingOProjSconvResArgs, InklingQrgsKvW4a16Args, InklingSconvResBatchedArgs, LoopKernels,
+    SwaAttnBufs, SwaAttnParams, SwaAttnVerifyArgs, INKLING_ATTNRES_MAX_BLOCKS,
+    INKLING_CROSS_PASS_RANK, INKLING_HIDDEN, INKLING_SCONV_RING_SLOTS,
 };
 pub use memory::typed_buf;
 pub use memory::{

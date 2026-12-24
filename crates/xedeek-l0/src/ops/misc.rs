@@ -215,6 +215,10 @@ impl MiscKernels<'_> {
     }
 
     /// Launch ESIMD RMSNorm (`out[m, hidden] = (x / rms(x)) * weight`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "ergonomic universal primitive launcher with tensors, dims, eps, and event sync"
+    )]
     pub fn rmsnorm<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
@@ -252,6 +256,10 @@ impl MiscKernels<'_> {
     }
 
     /// Launch ESIMD FP16 residual add (`out = a + b`) when `(m * hidden) % 128 == 0`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "ergonomic universal primitive launcher with tensors, dims, and event sync"
+    )]
     pub fn residual_add_f16<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
@@ -278,6 +286,10 @@ impl MiscKernels<'_> {
     }
 
     /// Launch FP16 embedding table lookup (`out_dev[m, hidden] = embed_table[token_ids[tok], :]`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "ergonomic universal primitive launcher with tensors, dims, and event sync"
+    )]
     pub fn embed_lookup<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
@@ -303,6 +315,10 @@ impl MiscKernels<'_> {
     }
 
     /// Launch single-stage ESIMD FP16 argmax (`vocab >= 64 && vocab % 64 == 0`, 64B-aligned `logits`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "ergonomic universal primitive launcher with tensors, dims, and event sync"
+    )]
     pub fn gpu_argmax_f16_single<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
@@ -327,6 +343,10 @@ impl MiscKernels<'_> {
 
     /// Launch 2-stage 32-WG ESIMD FP16 argmax (`1 <= m <= 16`, `vocab >= 32768 && vocab % 64 == 0`,
     /// 64B-aligned `logits`, `scratch_vals` and `scratch_idxs` at least `m * 32 * 4` bytes each).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "ergonomic universal primitive launcher with tensors, scratch, dims, and event sync"
+    )]
     pub fn gpu_argmax_f16_2stage<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
@@ -357,6 +377,10 @@ impl MiscKernels<'_> {
     }
 
     /// Launch single-stage ESIMD FP32 argmax (`vocab >= 1`, 64B-aligned `logits`, `vocab % 16 == 0` when `m > 1`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "ergonomic universal primitive launcher with tensors, dims, and event sync"
+    )]
     pub fn gpu_argmax_f32_single<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
@@ -381,6 +405,10 @@ impl MiscKernels<'_> {
 
     /// Launch 2-stage 32-WG ESIMD FP32 argmax (`1 <= m <= 16`, `vocab >= 32768`, 64B-aligned `logits`,
     /// `vocab % 16 == 0` when `m > 1`, `scratch_vals` and `scratch_idxs` at least `m * 32 * 4` bytes each).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "ergonomic universal primitive launcher with tensors, scratch, dims, and event sync"
+    )]
     pub fn gpu_argmax_f32_2stage<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
@@ -414,6 +442,10 @@ impl MiscKernels<'_> {
     }
 
     /// Launch ESIMD Top-64 FP16 logit extraction (`d_topk_vals[m, 64]`, `d_topk_ids[m, 64]`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "ergonomic universal primitive launcher with tensors, dims, and event sync"
+    )]
     pub fn gpu_topk64_logits_f16<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
@@ -440,6 +472,10 @@ impl MiscKernels<'_> {
     #[expect(
         clippy::needless_pass_by_value,
         reason = "takes non-Copy DevBufMut by value to statically enforce exclusive write access"
+    )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "ergonomic typed primitive wrapper mirroring rmsnorm"
     )]
     pub fn rmsnorm_typed<S: ComputeSink + ?Sized>(
         &self,
@@ -484,6 +520,10 @@ impl MiscKernels<'_> {
         clippy::needless_pass_by_value,
         reason = "takes non-Copy DevBufMut by value to statically enforce exclusive write access"
     )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "ergonomic typed primitive wrapper mirroring residual_add_f16"
+    )]
     pub fn residual_add_f16_typed<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
@@ -523,6 +563,10 @@ impl MiscKernels<'_> {
     #[expect(
         clippy::needless_pass_by_value,
         reason = "takes non-Copy DevBufMut by value to statically enforce exclusive write access"
+    )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "ergonomic typed primitive wrapper mirroring embed_lookup"
     )]
     pub fn embed_lookup_typed<S: ComputeSink + ?Sized>(
         &self,
@@ -564,6 +608,10 @@ impl MiscKernels<'_> {
     #[expect(
         clippy::needless_pass_by_value,
         reason = "takes non-Copy DevBufMut by value to statically enforce exclusive write access"
+    )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "ergonomic typed primitive wrapper mirroring gpu_argmax_f16_single"
     )]
     pub fn gpu_argmax_f16_single_typed<S: ComputeSink + ?Sized>(
         &self,

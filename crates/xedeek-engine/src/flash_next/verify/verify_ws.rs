@@ -2,7 +2,9 @@
 //! speculative verification, device-side hot MoE batch grouping, and GDN/QSA/PLE rollback.
 
 use crate::policy::{eplb::EplbRounds, SwapDecision};
-use xedeek_l0::{DeviceBuffer, Event, EventPool, GdnKernels, PinnedHostBuffer};
+use xedeek_l0::{
+    DeviceBuffer, Event, EventPool, GdnKernels, GdnRestoreReplay36lArgs, PinnedHostBuffer,
+};
 
 use crate::causal_target::capture_aux_slice;
 use crate::dflash2::runner::DFlash2Runner;
@@ -330,21 +332,23 @@ impl VerifyWorkspace {
         let list = model.runtime.compute()?;
         GdnKernels::new(&model.catalog).gdn_restore_and_replay_36l(
             list,
-            gdn.conv_snap.device_addr(),
-            rec_src,
-            model.gdn_conv_all.addr,
-            rec_dst,
-            gdn.replay_qkv.device_addr(),
-            gdn.replay_a.device_addr(),
-            gdn.replay_b.device_addr(),
-            gdn.replay_ptrs.device_addr(),
-            model.num_gdn_layers as i32,
-            n_valid as i32,
-            MAX_VERIFY_M as i32,
-            self.last_verify_pos_start as i32,
-            model.config.gdn_num_k_heads as i32,
-            model.config.gdn_num_v_heads as i32,
-            model.config.rms_norm_eps,
+            &GdnRestoreReplay36lArgs {
+                conv_snap: gdn.conv_snap.device_addr(),
+                rec_snap: rec_src,
+                conv_base: model.gdn_conv_all.addr,
+                rec_base: rec_dst,
+                replay_qkv: gdn.replay_qkv.device_addr(),
+                replay_a: gdn.replay_a.device_addr(),
+                replay_b: gdn.replay_b.device_addr(),
+                d_layer_weights: gdn.replay_ptrs.device_addr(),
+                num_layers: model.num_gdn_layers as i32,
+                n_valid: n_valid as i32,
+                replay_max_m: MAX_VERIFY_M as i32,
+                pos_start: self.last_verify_pos_start as i32,
+                num_k_heads: model.config.gdn_num_k_heads as i32,
+                num_v_heads: model.config.gdn_num_v_heads as i32,
+                eps: model.config.rms_norm_eps,
+            },
             None,
             &[],
         )?;

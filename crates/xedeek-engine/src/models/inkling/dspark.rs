@@ -8,7 +8,9 @@ use xedeek_hf::{
     extract_inkling_pruned_lm_head, load_dspark_mtp_weights, load_split_bpe_pruned_vocab_map,
 };
 use xedeek_l0::{
-    DeviceArena, LoopKernels, PinnedHostBuffer, DSPARK_BLOCK_SIZE, DSPARK_CANDS,
+    DeviceArena, DsparkAttnArgs, DsparkBlockQkRopeArgs, DsparkInitBlockArgs, DsparkMarkovPreArgs,
+    DsparkMarkovRerankArgmaxArgs, DsparkMarkovStepArgs, DsparkMixArgs, DsparkStoreCtxKvArgs,
+    DsparkTopk256F16Args, LoopKernels, PinnedHostBuffer, DSPARK_BLOCK_SIZE, DSPARK_CANDS,
     DSPARK_MARKOV_RANK, DSPARK_MAX_DRAFTS, DSPARK_RING_SLOTS,
 };
 
@@ -339,19 +341,21 @@ impl InklingRunner {
             let pos_sub = (pos_start + off) as i32;
             LoopKernels::new(&self.catalog).inkling_dspark_mix(
                 list,
-                taps_sub,
-                sub as i32,
-                tap_stride as i32,
-                ds.d_fuse_alpha.addr,
-                ds.layers[0].dflare_norm.addr,
-                ds.layers[1].dflare_norm.addr,
-                ds.layers[2].dflare_norm.addr,
-                ds.d_markov_dflare_norm.addr,
-                ds.d_mix.addr,
-                ds.d_f_ring.addr,
-                h,
-                eps,
-                pos_sub,
+                &DsparkMixArgs {
+                    taps: taps_sub,
+                    b_count: sub as i32,
+                    tap_stride: tap_stride as i32,
+                    fuse_alpha: ds.d_fuse_alpha.addr,
+                    n0: ds.layers[0].dflare_norm.addr,
+                    n1: ds.layers[1].dflare_norm.addr,
+                    n2: ds.layers[2].dflare_norm.addr,
+                    n3: ds.d_markov_dflare_norm.addr,
+                    out_mix: ds.d_mix.addr,
+                    f_ring: ds.d_f_ring.addr,
+                    hidden: h,
+                    eps,
+                    pos_start: pos_sub,
+                },
             )?;
             for l in 0..3 {
                 let dl = &ds.layers[l];
@@ -371,18 +375,20 @@ impl InklingRunner {
                 )?;
                 LoopKernels::new(&self.catalog).inkling_dspark_store_ctx_kv(
                     list,
-                    ds.d_kv_tmp.addr,
-                    dl.k_norm_ctx.addr,
-                    ds.d_rope_cos.addr,
-                    ds.d_rope_sin.addr,
-                    dl.k_cache.addr,
-                    dl.v_cache.addr,
-                    sub as i32,
-                    n_kv,
-                    head_d,
-                    dl.kv_cap as i32,
-                    eps,
-                    pos_sub,
+                    &DsparkStoreCtxKvArgs {
+                        kv_in: ds.d_kv_tmp.addr,
+                        k_norm_ctx: dl.k_norm_ctx.addr,
+                        rope_cos: ds.d_rope_cos.addr,
+                        rope_sin: ds.d_rope_sin.addr,
+                        k_cache: dl.k_cache.addr,
+                        v_cache: dl.v_cache.addr,
+                        b_count: sub as i32,
+                        n_kv,
+                        head_dim: head_d,
+                        cap: dl.kv_cap as i32,
+                        eps,
+                        pos_start: pos_sub,
+                    },
                 )?;
             }
             off += sub;
@@ -434,14 +440,16 @@ impl InklingRunner {
             .copy_h2d(&mut ds.ws_arena, list, &ds.h_draft_toks, 0, 4, None, &[])?;
         LoopKernels::new(&self.catalog).inkling_dspark_init_block(
             list,
-            pinned_addr(&self.h_embed_tokens),
-            self.d_embed_norm.addr,
-            ds.d_mask_embed.addr,
-            anchor_tok,
-            ds.d_block_x.addr,
-            b_sz,
-            h,
-            eps,
+            &DsparkInitBlockArgs {
+                h_embed_tokens: pinned_addr(&self.h_embed_tokens),
+                embed_norm: self.d_embed_norm.addr,
+                mask_embed: ds.d_mask_embed.addr,
+                anchor_tok,
+                block_x: ds.d_block_x.addr,
+                block_size: b_sz,
+                hidden: h,
+                eps,
+            },
         )?;
         let misc = xedeek_l0::MiscKernels::new(&self.catalog);
         let w4 = xedeek_l0::W4a16Kernels::new(&self.catalog);
@@ -472,32 +480,36 @@ impl InklingRunner {
             )?;
             LoopKernels::new(&self.catalog).inkling_dspark_block_qk_rope(
                 list,
-                ds.d_qkv.addr,
-                dl.q_norm.addr,
-                dl.k_norm.addr,
-                ds.d_rope_cos.addr,
-                ds.d_rope_sin.addr,
-                b_sz,
-                n_heads,
-                n_kv,
-                head_d,
-                eps,
-                pos_start as i32,
+                &DsparkBlockQkRopeArgs {
+                    qkv: ds.d_qkv.addr,
+                    q_norm: dl.q_norm.addr,
+                    k_norm: dl.k_norm.addr,
+                    rope_cos: ds.d_rope_cos.addr,
+                    rope_sin: ds.d_rope_sin.addr,
+                    block_size: b_sz,
+                    n_heads,
+                    n_kv,
+                    head_dim: head_d,
+                    eps,
+                    pos_start: pos_start as i32,
+                },
             )?;
             let max_win = if dl.is_local { swa } else { dl.kv_cap as i32 };
             LoopKernels::new(&self.catalog).inkling_dspark_attn(
                 list,
-                ds.d_qkv.addr,
-                dl.k_cache.addr,
-                dl.v_cache.addr,
-                ds.d_attn_out.addr,
-                b_sz,
-                n_heads,
-                n_kv,
-                head_d,
-                dl.kv_cap as i32,
-                max_win,
-                pos_start as i32,
+                &DsparkAttnArgs {
+                    qkv: ds.d_qkv.addr,
+                    k_cache: dl.k_cache.addr,
+                    v_cache: dl.v_cache.addr,
+                    attn_out: ds.d_attn_out.addr,
+                    block_size: b_sz,
+                    n_heads,
+                    n_kv,
+                    head_dim: head_d,
+                    cap: dl.kv_cap as i32,
+                    max_win,
+                    pos_start: pos_start as i32,
+                },
             )?;
             lin(
                 list,
@@ -556,17 +568,19 @@ impl InklingRunner {
         )?;
         LoopKernels::new(&self.catalog).inkling_dspark_markov_pre(
             list,
-            ds.d_f_ring.addr,
-            ds.d_normed.addr,
-            ds.d_rnn_w_f.addr,
-            ds.d_rnn_w_h.addr,
-            ds.d_c_f.addr,
-            ds.d_c_h.addr,
-            ds.d_state.addr,
-            n_d,
-            h,
-            DSPARK_MARKOV_RANK as i32,
-            pos_start as i32,
+            &DsparkMarkovPreArgs {
+                f_ring: ds.d_f_ring.addr,
+                normed_h: ds.d_normed.addr,
+                rnn_w_f: ds.d_rnn_w_f.addr,
+                rnn_w_h: ds.d_rnn_w_h.addr,
+                c_f: ds.d_c_f.addr,
+                c_h: ds.d_c_h.addr,
+                state: ds.d_state.addr,
+                num_drafts: n_d,
+                hidden: h,
+                rank: DSPARK_MARKOV_RANK as i32,
+                pos_start: pos_start as i32,
+            },
         )?;
         let (lm_w, lm_s, lm_v, lm_av, cand_dst) = if ds.draft_vocab > 0 {
             let dv = ds.draft_vocab as i32;
@@ -599,12 +613,14 @@ impl InklingRunner {
         )?;
         LoopKernels::new(&self.catalog).inkling_dspark_topk256_f16(
             list,
-            self.ws.d_logits_f16.addr,
-            ds.d_cand_val.addr,
-            cand_dst,
-            n_d,
-            lm_v,
-            lm_av,
+            &DsparkTopk256F16Args {
+                base_logits_f16: self.ws.d_logits_f16.addr,
+                cand_val: ds.d_cand_val.addr,
+                cand_tok: cand_dst,
+                num_drafts: n_d,
+                vocab_stride: lm_v,
+                argmax_vocab: lm_av,
+            },
         )?;
         if ds.draft_vocab > 0 {
             // Remap pruned candidate IDs [0..draft_vocab) -> target token IDs in-place on GPU.
@@ -624,30 +640,34 @@ impl InklingRunner {
         for i in 0..num_drafts {
             LoopKernels::new(&self.catalog).inkling_dspark_markov_step(
                 list,
-                w1_addr,
-                ds.d_rnn_w_sp.addr,
-                ds.d_rnn_bias.addr,
-                ds.d_c_h.offset_bytes(i * 3 * DSPARK_MARKOV_RANK * 4).addr,
-                ds.d_c_f.addr,
-                ds.d_hidden_out_w.addr,
-                ds.d_hidden_out_b.addr,
-                ds.d_draft_toks.offset_bytes(i * 4).addr,
-                ds.d_state.addr,
-                ds.d_raw_rnn.addr,
-                ds.d_delta_h.addr,
-                h,
-                DSPARK_MARKOV_RANK as i32,
+                &DsparkMarkovStepArgs {
+                    h_markov_w1: w1_addr,
+                    rnn_w_sp: ds.d_rnn_w_sp.addr,
+                    rnn_bias: ds.d_rnn_bias.addr,
+                    c_h_i: ds.d_c_h.offset_bytes(i * 3 * DSPARK_MARKOV_RANK * 4).addr,
+                    c_f: ds.d_c_f.addr,
+                    hidden_out_w: ds.d_hidden_out_w.addr,
+                    hidden_out_b: ds.d_hidden_out_b.addr,
+                    prev_tok_dev: ds.d_draft_toks.offset_bytes(i * 4).addr,
+                    state: ds.d_state.addr,
+                    raw_rnn: ds.d_raw_rnn.addr,
+                    delta_h: ds.d_delta_h.addr,
+                    hidden: h,
+                    rank: DSPARK_MARKOV_RANK as i32,
+                },
             )?;
             LoopKernels::new(&self.catalog).inkling_dspark_markov_rerank_argmax(
                 list,
-                self.lm_head.w.addr,
-                self.lm_head.s.addr,
-                ds.d_delta_h.addr,
-                ds.d_cand_val.offset_bytes(i * DSPARK_CANDS * 4).addr,
-                ds.d_cand_tok.offset_bytes(i * DSPARK_CANDS * 4).addr,
-                ds.d_cand_scores.addr,
-                ds.d_draft_toks.offset_bytes((i + 1) * 4).addr,
-                h,
+                &DsparkMarkovRerankArgmaxArgs {
+                    lm_head_w: self.lm_head.w.addr,
+                    lm_head_s: self.lm_head.s.addr,
+                    delta_h: ds.d_delta_h.addr,
+                    cand_val: ds.d_cand_val.offset_bytes(i * DSPARK_CANDS * 4).addr,
+                    cand_tok: ds.d_cand_tok.offset_bytes(i * DSPARK_CANDS * 4).addr,
+                    cand_scores: ds.d_cand_scores.addr,
+                    out_tok: ds.d_draft_toks.offset_bytes((i + 1) * 4).addr,
+                    hidden: h,
+                },
             )?;
         }
         ds.d_draft_toks.offset_bytes(4).copy_d2h(

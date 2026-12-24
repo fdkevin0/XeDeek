@@ -5,7 +5,10 @@ use std::path::Path;
 use bytemuck::{cast_slice, cast_slice_mut};
 use xedeek_core::ModelConfig;
 use xedeek_cpu_moe::MoeWeightFormat;
-use xedeek_l0::{AttnGateType, Dflash2Kernels, ImmediateList, KernelCatalog, MoeKernels};
+use xedeek_l0::{
+    AttnGateType, Dflash2Kernels, Dflash2TopkCandidatesArgs, ImmediateList, KernelCatalog,
+    MoeKernels,
+};
 
 use crate::dflash2::loader::DFLASH2_TOPK;
 use crate::flash_next::kernels::{
@@ -507,15 +510,17 @@ impl Qwen4MtpRunner {
                 let vm = (!full).then(|| self.w.d_vocab_map.opt_addr()).flatten();
                 Dflash2Kernels::new(cat).dflash2_topk_candidates(
                     list,
-                    true,
-                    logits,
-                    self.s.d_topk_vals.device_addr(),
-                    self.s.d_topk_ids.device_addr(),
-                    vm,
-                    self.s.d_topk16_scratch_vals.device_addr(),
-                    self.s.d_topk16_scratch_ids.device_addr(),
-                    1,
-                    vocab,
+                    &Dflash2TopkCandidatesArgs {
+                        is_f16: true,
+                        logits,
+                        out_vals: self.s.d_topk_vals.device_addr(),
+                        out_ids: self.s.d_topk_ids.device_addr(),
+                        draft_vocab_map: vm,
+                        scratch_vals: self.s.d_topk16_scratch_vals.device_addr(),
+                        scratch_ids: self.s.d_topk16_scratch_ids.device_addr(),
+                        block_size: 1,
+                        vocab,
+                    },
                 )?;
                 let nb = DFLASH2_TOPK * 4;
                 list.copy_d2h(&mut self.s.h_topk_vals, &self.s.d_topk_vals, nb, None, &[])?;

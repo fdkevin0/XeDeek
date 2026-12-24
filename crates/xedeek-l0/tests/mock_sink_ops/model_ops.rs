@@ -750,26 +750,42 @@ fn loop_and_dspark_ops_multi_kernel_sequences() {
     loops
         .inkling_moe_router_topk(
             &mut sink,
-            b0,
-            b1,
-            Some(b2),
-            b3,
-            b4,
-            128,
-            2048,
-            8,
-            1.0,
-            b5,
-            2,
-            0.0,
-            8,
-            None,
+            &InklingMoeRouterTopkArgs {
+                x: b0,
+                router_weight: b1,
+                router_bias: Some(b2),
+                out_expert_ids: b3,
+                out_expert_weights: b4,
+                num_experts: 128,
+                hidden: 2048,
+                top_k: 8,
+                route_scale: 1.0,
+                logits_scratch: b5,
+                batch_m: 2,
+                top_p: 0.0,
+                min_k: 8,
+                k_eff_accum: None,
+            },
         )
         .unwrap();
     assert_eq!(sink.launch_count(), 2);
 
     loops
-        .inkling_moe_gate_up_swiglu(&mut sink, b0, b1, b2, b3, b4, 8, 1024, 2048, 7.0, 7.0)
+        .inkling_moe_gate_up_swiglu(
+            &mut sink,
+            &InklingMoeGateUpSwigluArgs {
+                x: b0,
+                experts_qw: b1,
+                experts_sc: b2,
+                active_expert_ids: b3,
+                out_mid: b4,
+                num_active: 8,
+                inter: 1024,
+                hidden: 2048,
+                gate_cap: 7.0,
+                up_cap: 7.0,
+            },
+        )
         .unwrap();
     assert!(matches!(
         sink.last_launch().unwrap().arg(5),
@@ -781,15 +797,17 @@ fn loop_and_dspark_ops_multi_kernel_sequences() {
     loops
         .inkling_f16_softcap_argmax(
             &mut sink,
-            b0,
-            Some(b1),
-            b2,
-            None,
-            b3,
-            b4,
-            65_536,
-            65_536,
-            30.0,
+            &InklingF16SoftcapArgmaxArgs {
+                logits_f16: b0,
+                logits_f32_out: Some(b1),
+                out_token: b2,
+                draft_vocab_map: None,
+                argmax_vals: b3,
+                argmax_idxs: b4,
+                active_vocab: 65_536,
+                argmax_vocab: 65_536,
+                softcap: 30.0,
+            },
         )
         .unwrap();
     assert_eq!(sink.launch_count(), 2);
@@ -799,19 +817,21 @@ fn loop_and_dspark_ops_multi_kernel_sequences() {
     loops
         .inkling_dspark_markov_step(
             &mut sink,
-            b0,
-            b1,
-            b2,
-            b3,
-            b4,
-            b5,
-            b6,
-            b7,
-            b8,
-            b9,
-            b10,
-            2048,
-            DSPARK_MARKOV_RANK as i32,
+            &DsparkMarkovStepArgs {
+                h_markov_w1: b0,
+                rnn_w_sp: b1,
+                rnn_bias: b2,
+                c_h_i: b3,
+                c_f: b4,
+                hidden_out_w: b5,
+                hidden_out_b: b6,
+                prev_tok_dev: b7,
+                state: b8,
+                raw_rnn: b9,
+                delta_h: b10,
+                hidden: 2048,
+                rank: DSPARK_MARKOV_RANK as i32,
+            },
         )
         .unwrap();
     assert_eq!(sink.launch_count(), 3);
@@ -819,7 +839,19 @@ fn loop_and_dspark_ops_multi_kernel_sequences() {
 
     sink.clear_launches();
     loops
-        .inkling_dspark_markov_rerank_argmax(&mut sink, b0, b1, b2, b3, b4, b5, b6, 2048)
+        .inkling_dspark_markov_rerank_argmax(
+            &mut sink,
+            &DsparkMarkovRerankArgmaxArgs {
+                lm_head_w: b0,
+                lm_head_s: b1,
+                delta_h: b2,
+                cand_val: b3,
+                cand_tok: b4,
+                cand_scores: b5,
+                out_tok: b6,
+                hidden: 2048,
+            },
+        )
         .unwrap();
     assert_eq!(sink.launch_count(), 2);
     assert_eq!(
@@ -1051,25 +1083,40 @@ fn mxfp4_nvfp4_gqa64_and_dflash2_ops_coverage() {
 
     // DFlash2 fused vs split rmsnorm+conv prep.
     let df2 = Dflash2Kernels::new(&catalog);
-    df2.dflash2_kv_append(&mut sink, b0, None, None, None, b1, b2, 4, 0, 8, 128, 1e-6)
-        .unwrap();
-
-    sink.clear_launches();
-    df2.dflash2_fused_rmsnorm_conv_prep(
+    df2.dflash2_kv_append(
         &mut sink,
-        b0,
-        b1,
-        Some(b2),
-        Some(b3),
-        Some(b4),
-        b5,
-        b6,
-        4,
-        2048,
-        1e-6,
-        None,
+        &Dflash2KvAppendArgs {
+            kv_in: b0,
+            k_norm: None,
+            rope_lo: None,
+            rope_hi: None,
+            k_ctx: b1,
+            v_ctx: b2,
+            m: 4,
+            pos_start: 0,
+            n_kv_heads: 8,
+            kv_ring_cap: 128,
+            rms_eps: 1e-6,
+        },
     )
     .unwrap();
+
+    sink.clear_launches();
+    let mut prep_args = Dflash2FusedRmsnormConvPrepArgs {
+        residual_f32: b0,
+        norm_w: b1,
+        conv_base: Some(b2),
+        conv_proj_w: Some(b3),
+        conv_proj_s: Some(b4),
+        out_delta_kernels: b5,
+        out_conv_f16: b6,
+        block_size: 4,
+        hidden: 2048,
+        eps: 1e-6,
+        out_norm_f16: None,
+    };
+    df2.dflash2_fused_rmsnorm_conv_prep(&mut sink, &prep_args)
+        .unwrap();
     assert_eq!(sink.launch_count(), 1);
     assert!(sink.launches()[0]
         .kernel_name
@@ -1077,21 +1124,9 @@ fn mxfp4_nvfp4_gqa64_and_dflash2_ops_coverage() {
 
     // Distinct out_norm_f16 != out_conv_f16 splits into 2 kernels (rmsnorm + conv_proj_prep).
     sink.clear_launches();
-    df2.dflash2_fused_rmsnorm_conv_prep(
-        &mut sink,
-        b0,
-        b1,
-        Some(b2),
-        Some(b3),
-        Some(b4),
-        b5,
-        b6,
-        4,
-        2048,
-        1e-6,
-        Some(b7),
-    )
-    .unwrap();
+    prep_args.out_norm_f16 = Some(b7);
+    df2.dflash2_fused_rmsnorm_conv_prep(&mut sink, &prep_args)
+        .unwrap();
     assert_eq!(sink.launch_count(), 2);
     assert!(sink.launches()[0]
         .kernel_name

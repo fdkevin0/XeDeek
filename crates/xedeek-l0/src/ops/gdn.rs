@@ -51,6 +51,25 @@ define_args! {
         "Query scale (`1 / sqrt(128)`)." q_scale: f32,
         "Output gate activation type." gate_type: AttnGateType,
     }
+
+    /// Typed arguments for [`GdnKernels::gdn_restore_and_replay_36l`].
+    pub struct GdnRestoreReplay36lArgs {
+        "Snapshot conv1d ring state across layers." conv_snap: u64,
+        "Snapshot recurrent state across layers." rec_snap: u64,
+        "Live conv1d ring state base across layers." conv_base: u64,
+        "Live recurrent state base across layers." rec_base: u64,
+        "Recorded replay QKV buffer." replay_qkv: u64,
+        "Recorded replay `a` projection buffer." replay_a: u64,
+        "Recorded replay `b` projection buffer." replay_b: u64,
+        "Per-layer weight pointer table (`GdnReplayLayerPtrs`)." d_layer_weights: u64,
+        "Number of GDN layers (`> 0`)." num_layers: i32,
+        "Number of valid tokens to replay (`0..=8`)." n_valid: i32,
+        "Maximum verify batch stride (`>= n_valid` when `n_valid > 0`)." replay_max_m: i32,
+        "Starting sequence position (`>= 0`)." pos_start: i32,
+        "Key head count." num_k_heads: i32,
+        "Value head count." num_v_heads: i32,
+        "RMSNorm epsilon." eps: f32,
+    }
 }
 
 define_kernel_facade!(
@@ -280,64 +299,54 @@ impl GdnKernels<'_> {
     pub fn gdn_restore_and_replay_36l<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        conv_snap: u64,
-        rec_snap: u64,
-        conv_base: u64,
-        rec_base: u64,
-        replay_qkv: u64,
-        replay_a: u64,
-        replay_b: u64,
-        d_layer_weights: u64,
-        num_layers: i32,
-        n_valid: i32,
-        replay_max_m: i32,
-        pos_start: i32,
-        num_k_heads: i32,
-        num_v_heads: i32,
-        eps: f32,
+        p: &GdnRestoreReplay36lArgs,
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
         let (kv_ratio, q_dim, v_dim) = gdn_dims(
             "gdn_restore_and_replay_36l",
-            num_layers,
-            num_v_heads,
-            num_k_heads,
+            p.num_layers,
+            p.num_v_heads,
+            p.num_k_heads,
         )?;
         let channels = 2 * q_dim + v_dim;
         ensure_l0_arg!(
-            (0..=8).contains(&n_valid)
-                && (n_valid == 0 || (replay_max_m >= n_valid && pos_start >= 0
-                    && pos_start.checked_add(n_valid - 1).is_some()))
-                && channels <= i32::MAX as u64 / num_layers as u64,
-            "gdn_restore_and_replay_36l invalid: n_valid={n_valid}, replay_max_m={replay_max_m}, pos={pos_start}, layers={num_layers}, channels={channels}"
+            (0..=8).contains(&p.n_valid)
+                && (p.n_valid == 0 || (p.replay_max_m >= p.n_valid && p.pos_start >= 0
+                    && p.pos_start.checked_add(p.n_valid - 1).is_some()))
+                && channels <= i32::MAX as u64 / p.num_layers as u64,
+            "gdn_restore_and_replay_36l invalid: n_valid={}, replay_max_m={}, pos={}, layers={}, channels={channels}",
+            p.n_valid,
+            p.replay_max_m,
+            p.pos_start,
+            p.num_layers
         );
-        if n_valid == 0 {
+        if p.n_valid == 0 {
             return self.gdn_state_copy(
                 sink,
-                Some(conv_snap),
-                Some(rec_snap),
-                Some(conv_base),
-                Some(rec_base),
-                num_layers * (channels as i32),
-                num_layers * num_v_heads,
+                Some(p.conv_snap),
+                Some(p.rec_snap),
+                Some(p.conv_base),
+                Some(p.rec_base),
+                p.num_layers * (channels as i32),
+                p.num_layers * p.num_v_heads,
                 128,
                 signal,
                 wait,
             );
         }
         let mut slot_src = [-1i32; 4];
-        for tok in (n_valid - 4).max(0)..n_valid {
-            slot_src[((pos_start + tok) & 3) as usize] = tok;
+        for tok in (p.n_valid - 4).max(0)..p.n_valid {
+            slot_src[((p.pos_start + tok) & 3) as usize] = tok;
         }
         dispatch_kernel!(
             self.0, sink, hot: HotKernel::GdnRestoreAndReplay36l,
-            2d((16, 1), (1, (num_layers * num_v_heads) as u32)),
-            [i32: num_v_heads, i32: kv_ratio, u64: channels, i32: replay_max_m,
-             i32: n_valid, ptr: d_layer_weights, ptr: conv_snap, ptr: conv_base, ptr: replay_qkv,
+            2d((16, 1), (1, (p.num_layers * p.num_v_heads) as u32)),
+            [i32: p.num_v_heads, i32: kv_ratio, u64: channels, i32: p.replay_max_m,
+             i32: p.n_valid, ptr: p.d_layer_weights, ptr: p.conv_snap, ptr: p.conv_base, ptr: p.replay_qkv,
              i32: slot_src[0], i32: slot_src[1], i32: slot_src[2], i32: slot_src[3],
-             i32: (channels / 64) as i32, u64: q_dim, i32: pos_start, f32: eps,
-             ptr: replay_a, ptr: replay_b, ptr: rec_snap, ptr: rec_base],
+             i32: (channels / 64) as i32, u64: q_dim, i32: p.pos_start, f32: p.eps,
+             ptr: p.replay_a, ptr: p.replay_b, ptr: p.rec_snap, ptr: p.rec_base],
             signal, wait
         )
     }

@@ -147,6 +147,116 @@ define_args! {
         "Immediate token position (used when `pos_dev` is `None`)." pos_imm: i32,
         "Optional device-side token position override." pos_dev: Option<u64>,
     }
+
+    /// Typed arguments for [`LoopKernels::inkling_qrgs_kv_w4a16`].
+    pub struct InklingQrgsKvW4a16Args {
+        "Query stream input `[hidden]` FP16." in_q: u64,
+        "Key stream input `[hidden]` FP16." in_k: u64,
+        "Value stream input `[hidden]` FP16." in_v: u64,
+        "Combined QRGS `W4A16_G128` weights." qrgs_w: u64,
+        "Combined QRGS FP16 group scales." qrgs_s: u64,
+        "Key projection `W4A16_G128` weights." wk_w: u64,
+        "Key projection FP16 group scales." wk_s: u64,
+        "Value projection `W4A16_G128` weights." wv_w: u64,
+        "Value projection FP16 group scales." wv_s: u64,
+        "Combined QRGS output buffer." qrgs_out: u64,
+        "Projected K output buffer." k_out: u64,
+        "Projected V output buffer." v_out: u64,
+        "QRGS output row count (`% 16 == 0`)." qrgs_rows: i32,
+        "KV projection width (`% 16 == 0`)." kv_dim: i32,
+        "Model hidden dimension (`% 128 == 0`)." hidden: i32,
+    }
+
+    /// Typed arguments for [`LoopKernels::inkling_o_proj_sconv_res`].
+    pub struct InklingOProjSconvResArgs {
+        "Attention output activations `[q_dim]` FP16." x: u64,
+        "O-projection `W4A16_G128` weights." o_w: u64,
+        "O-projection FP16 group scales." o_s: u64,
+        "Static 4-tap sconv weights." w_static: u64,
+        "Static 4-tap sconv 16-slot ring buffer." ring: u64,
+        "Optional residual input `[hidden]` FP16." res_in: Option<u64>,
+        "Output buffer `[hidden]` FP16." out: u64,
+        "Model hidden dimension (`% 16 == 0`)." hidden: i32,
+        "Query projection width (`% 128 == 0`)." q_dim: i32,
+        "Immediate token position (used when `pos_dev` is `None`)." pos_imm: i32,
+        "Optional device-side token position override." pos_dev: Option<u64>,
+    }
+
+    /// Typed arguments for [`LoopKernels::inkling_moe_router_topk`].
+    pub struct InklingMoeRouterTopkArgs {
+        "Input hidden states `[batch_m, hidden]` FP16." x: u64,
+        "Router weight matrix `[num_experts, hidden]`." router_weight: u64,
+        "Optional router bias vector `[num_experts]`." router_bias: Option<u64>,
+        "Output selected expert IDs `[batch_m, top_k]`." out_expert_ids: u64,
+        "Output selected expert weights `[batch_m, top_k]`." out_expert_weights: u64,
+        "Total experts (`128`)." num_experts: i32,
+        "Model hidden dimension (`% 256 == 0`)." hidden: i32,
+        "Top-k experts per token (`8`)." top_k: i32,
+        "Routing weight scale multiplier." route_scale: f32,
+        "Scratch router logits buffer." logits_scratch: u64,
+        "Batch token count (`batch_m > 0`)." batch_m: i32,
+        "Dynamic top-p threshold (`0.0` = disabled)." top_p: f32,
+        "Minimum active experts under top-p truncation." min_k: i32,
+        "Optional effective-k telemetry accumulator." k_eff_accum: Option<u64>,
+    }
+
+    /// Typed arguments for [`LoopKernels::inkling_moe_gate_up_swiglu`].
+    pub struct InklingMoeGateUpSwigluArgs {
+        "Input hidden states `[hidden]` FP16." x: u64,
+        "Packed `W4A16_G128` expert gate+up weights." experts_qw: u64,
+        "Expert FP16 group scales." experts_sc: u64,
+        "Active expert IDs `[num_active]`." active_expert_ids: u64,
+        "Output intermediate activations `[num_active, inter]` FP16." out_mid: u64,
+        "Active expert count." num_active: i32,
+        "Intermediate width (`% 16 == 0`)." inter: i32,
+        "Hidden width (`% 128 == 0`)." hidden: i32,
+        "Gate softcap value." gate_cap: f32,
+        "Up softcap value." up_cap: f32,
+    }
+
+    /// Typed arguments for [`LoopKernels::inkling_moe_down_sconv_res`].
+    pub struct InklingMoeDownSconvResArgs {
+        "Input intermediate activations `[num_active, inter]` FP16." x_mid: u64,
+        "Packed `W4A16_G128` expert down weights." experts_qw: u64,
+        "Expert FP16 group scales." experts_sc: u64,
+        "Active expert IDs `[num_active]`." active_expert_ids: u64,
+        "Active expert routing weights `[num_active]` FP32." active_expert_weights: u64,
+        "Static 4-tap sconv weights." w_static: u64,
+        "Static 4-tap sconv 16-slot ring buffer." ring: u64,
+        "Optional residual input `[hidden]` FP16." res_in: Option<u64>,
+        "Output hidden states `[hidden]` FP16." out: u64,
+        "Active expert count." num_active: i32,
+        "Model hidden dimension (`% 16 == 0`)." hidden: i32,
+        "Intermediate width (`% 128 == 0`)." inter: i32,
+        "Immediate token position (used when `pos_dev` is `None`)." pos_imm: i32,
+        "Optional device-side token position override." pos_dev: Option<u64>,
+    }
+
+    /// Typed arguments for [`LoopKernels::inkling_f16_softcap_argmax`].
+    pub struct InklingF16SoftcapArgmaxArgs {
+        "Input FP16 logits `[active_vocab]`." logits_f16: u64,
+        "Optional FP32 softcapped logits output buffer." logits_f32_out: Option<u64>,
+        "Output argmax token ID pointer." out_token: u64,
+        "Optional draft-to-target vocabulary map." draft_vocab_map: Option<u64>,
+        "Stage-1 argmax scratch values." argmax_vals: u64,
+        "Stage-1 argmax scratch indices." argmax_idxs: u64,
+        "Total active vocabulary size written when `logits_f32_out` is `Some`." active_vocab: i32,
+        "Unpadded vocabulary range considered for argmax." argmax_vocab: i32,
+        "Logit softcap threshold (`<= 0.0` = disabled)." softcap: f32,
+    }
+
+    /// Typed arguments for [`LoopKernels::inkling_sconv_res_batched`].
+    pub struct InklingSconvResBatchedArgs {
+        "Input activations `[batch_m, hidden]` FP16." cur_in: u64,
+        "Static 4-tap sconv weights." w_static: u64,
+        "Static 4-tap sconv 16-slot ring buffer." ring: u64,
+        "Optional residual input `[batch_m, hidden]` FP16." res_in: Option<u64>,
+        "Output activations `[batch_m, hidden]` FP16." out: u64,
+        "Model hidden dimension (`> 0`, `% 16 == 0`)." hidden: i32,
+        "Batch token count (`batch_m > 0`)." batch_m: i32,
+        "Immediate token position (used when `pos_dev` is `None`)." pos_imm: i32,
+        "Optional device-side token position override." pos_dev: Option<u64>,
+    }
 }
 
 fn stream_groups(
@@ -476,30 +586,16 @@ impl LoopKernels<'_> {
     pub fn inkling_qrgs_kv_w4a16<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        in_q: u64,
-        in_k: u64,
-        in_v: u64,
-        qrgs_w: u64,
-        qrgs_s: u64,
-        wk_w: u64,
-        wk_s: u64,
-        wv_w: u64,
-        wv_s: u64,
-        qrgs_out: u64,
-        k_out: u64,
-        v_out: u64,
-        qrgs_rows: i32,
-        kv_dim: i32,
-        hidden: i32,
+        p: &InklingQrgsKvW4a16Args,
     ) -> L0Result<()> {
-        let (qrgs_tiles, kv_tiles) = (qrgs_rows / 16, kv_dim / 16);
+        let (qrgs_tiles, kv_tiles) = (p.qrgs_rows / 16, p.kv_dim / 16);
         let total_tiles = qrgs_tiles + 2 * kv_tiles;
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_qrgs_kv_w4a16"]),
             1d(12, (total_tiles + 3) / 4),
-            [i32: total_tiles, ptr: in_q, ptr: qrgs_w, ptr: qrgs_s, ptr: qrgs_out, i32: qrgs_tiles,
-             i32: kv_tiles, ptr: in_k, ptr: wk_w, ptr: wk_s, ptr: k_out, ptr: in_v, ptr: wv_w,
-             ptr: wv_s, ptr: v_out, i32: hidden / 128]
+            [i32: total_tiles, ptr: p.in_q, ptr: p.qrgs_w, ptr: p.qrgs_s, ptr: p.qrgs_out, i32: qrgs_tiles,
+             i32: kv_tiles, ptr: p.in_k, ptr: p.wk_w, ptr: p.wk_s, ptr: p.k_out, ptr: p.in_v, ptr: p.wv_w,
+             ptr: p.wv_s, ptr: p.v_out, i32: p.hidden / 128]
         )
     }
 
@@ -532,24 +628,14 @@ impl LoopKernels<'_> {
     pub fn inkling_o_proj_sconv_res<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        x: u64,
-        o_w: u64,
-        o_s: u64,
-        w_static: u64,
-        ring: u64,
-        res_in: Option<u64>,
-        out: u64,
-        hidden: i32,
-        q_dim: i32,
-        pos_imm: i32,
-        pos_dev: Option<u64>,
+        p: &InklingOProjSconvResArgs,
     ) -> L0Result<()> {
-        let num_n_tiles = hidden / 16;
+        let num_n_tiles = p.hidden / 16;
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_o_proj_sconv_res"]),
             1d(12, (num_n_tiles + 1) / 2),
-            [i32: q_dim / 128, i32: num_n_tiles, ptr: o_w, ptr: o_s, ptr: x, opt: pos_dev,
-             i32: pos_imm, ptr: ring, i32: hidden, ptr: w_static, opt: res_in, ptr: out]
+            [i32: p.q_dim / 128, i32: num_n_tiles, ptr: p.o_w, ptr: p.o_s, ptr: p.x, opt: p.pos_dev,
+             i32: p.pos_imm, ptr: p.ring, i32: p.hidden, ptr: p.w_static, opt: p.res_in, ptr: p.out]
         )
     }
 
@@ -557,26 +643,17 @@ impl LoopKernels<'_> {
     pub fn inkling_moe_router_topk<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        x: u64,
-        router_weight: u64,
-        router_bias: Option<u64>,
-        out_expert_ids: u64,
-        out_expert_weights: u64,
-        num_experts: i32,
-        hidden: i32,
-        top_k: i32,
-        route_scale: f32,
-        logits_scratch: u64,
-        batch_m: i32,
-        top_p: f32,
-        min_k: i32,
-        k_eff_accum: Option<u64>,
+        p: &InklingMoeRouterTopkArgs,
     ) -> L0Result<()> {
         ensure_l0_arg!(
-            (hidden % 256) == 0 && num_experts == 128 && top_k == 8 && batch_m > 0,
-            "inkling_moe_router_topk invalid dims: E={num_experts}, H={hidden}, top_k={top_k}, m={batch_m}"
+            (p.hidden % 256) == 0 && p.num_experts == 128 && p.top_k == 8 && p.batch_m > 0,
+            "inkling_moe_router_topk invalid dims: E={}, H={}, top_k={}, m={}",
+            p.num_experts,
+            p.hidden,
+            p.top_k,
+            p.batch_m
         );
-        let (num_wgs, batched) = ((num_experts + 3) / 4, batch_m > 1);
+        let (num_wgs, batched) = ((p.num_experts + 3) / 4, p.batch_m > 1);
         let k1_tag = if batched {
             "integral_constantIbLb1EEE"
         } else {
@@ -584,16 +661,16 @@ impl LoopKernels<'_> {
         };
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_moe_router_topk", k1_tag]),
-            1d(16, batch_m * num_wgs),
-            [if batched => { i32: num_wgs }, ptr: x, i32: hidden, i32: num_experts,
-             ptr: router_weight, i32: hidden / 4, ptr: logits_scratch]
+            1d(16, p.batch_m * num_wgs),
+            [if batched => { i32: num_wgs }, ptr: p.x, i32: p.hidden, i32: p.num_experts,
+             ptr: p.router_weight, i32: p.hidden / 4, ptr: p.logits_scratch]
         )?;
         dispatch_kernel!(
             self.0, sink,
             esimd(KernelUnit::LoopOps, &["launch_inkling_moe_router_topk", "nd_itemILi1EEEE0_"]),
-            1d(1, batch_m),
-            [ptr: logits_scratch, opt: router_bias, f32: top_p, i32: min_k, f32: route_scale,
-             ptr: out_expert_ids, ptr: out_expert_weights, opt: k_eff_accum]
+            1d(1, p.batch_m),
+            [ptr: p.logits_scratch, opt: p.router_bias, f32: p.top_p, i32: p.min_k, f32: p.route_scale,
+             ptr: p.out_expert_ids, ptr: p.out_expert_weights, opt: p.k_eff_accum]
         )
     }
 
@@ -601,19 +678,10 @@ impl LoopKernels<'_> {
     pub fn inkling_moe_gate_up_swiglu<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        x: u64,
-        experts_qw: u64,
-        experts_sc: u64,
-        active_expert_ids: u64,
-        out_mid: u64,
-        num_active: i32,
-        inter: i32,
-        hidden: i32,
-        gate_cap: f32,
-        up_cap: f32,
+        p: &InklingMoeGateUpSwigluArgs,
     ) -> L0Result<()> {
-        let (num_tiles, num_k_groups) = (inter / 16, hidden / 128);
-        let total_tiles = num_active * num_tiles;
+        let (num_tiles, num_k_groups) = (p.inter / 16, p.hidden / 128);
+        let total_tiles = p.num_active * num_tiles;
         let split_k = if total_tiles <= 1024 && num_k_groups >= 8 {
             2
         } else {
@@ -623,11 +691,11 @@ impl LoopKernels<'_> {
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &[&sym]), schemas(schemas),
             1d(8 * split_k, (total_tiles + 7) / 8),
-            [i32: num_tiles, i32: total_tiles, ptr: active_expert_ids, i32: num_k_groups, ptr: experts_qw,
-             u64s(schemas): W4A16G128Spec::qweight_u32_count((2 * inter) as usize, hidden as usize) as u64,
-             ptr: experts_sc,
-             u64s(schemas): W4A16G128Spec::scale_f16_count((2 * inter) as usize, hidden as usize) as u64,
-             ptr: x, f32: gate_cap, f32: up_cap, ptr: out_mid, i32: inter]
+            [i32: num_tiles, i32: total_tiles, ptr: p.active_expert_ids, i32: num_k_groups, ptr: p.experts_qw,
+             u64s(schemas): W4A16G128Spec::qweight_u32_count((2 * p.inter) as usize, p.hidden as usize) as u64,
+             ptr: p.experts_sc,
+             u64s(schemas): W4A16G128Spec::scale_f16_count((2 * p.inter) as usize, p.hidden as usize) as u64,
+             ptr: p.x, f32: p.gate_cap, f32: p.up_cap, ptr: p.out_mid, i32: p.inter]
         )
     }
 
@@ -635,31 +703,18 @@ impl LoopKernels<'_> {
     pub fn inkling_moe_down_sconv_res<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        x_mid: u64,
-        experts_qw: u64,
-        experts_sc: u64,
-        active_expert_ids: u64,
-        active_expert_weights: u64,
-        w_static: u64,
-        ring: u64,
-        res_in: Option<u64>,
-        out: u64,
-        num_active: i32,
-        hidden: i32,
-        inter: i32,
-        pos_imm: i32,
-        pos_dev: Option<u64>,
+        p: &InklingMoeDownSconvResArgs,
     ) -> L0Result<()> {
-        let num_n_tiles = hidden / 16;
+        let num_n_tiles = p.hidden / 16;
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_moe_down_sconv_res"]),
             schemas(schemas), 1d(16, (num_n_tiles + 1) / 2),
-            [i32: num_n_tiles, i32: inter / 128, i32: num_active, ptr: active_expert_ids,
-             ptr: active_expert_weights, ptr: x_mid, i32: inter, ptr: experts_qw,
-             u64s(schemas): W4A16G128Spec::qweight_u32_count(hidden as usize, inter as usize) as u64,
-             ptr: experts_sc,
-             u64s(schemas): W4A16G128Spec::scale_f16_count(hidden as usize, inter as usize) as u64,
-             opt: pos_dev, i32: pos_imm, ptr: ring, i32: hidden, ptr: w_static, opt: res_in, ptr: out]
+            [i32: num_n_tiles, i32: p.inter / 128, i32: p.num_active, ptr: p.active_expert_ids,
+             ptr: p.active_expert_weights, ptr: p.x_mid, i32: p.inter, ptr: p.experts_qw,
+             u64s(schemas): W4A16G128Spec::qweight_u32_count(p.hidden as usize, p.inter as usize) as u64,
+             ptr: p.experts_sc,
+             u64s(schemas): W4A16G128Spec::scale_f16_count(p.hidden as usize, p.inter as usize) as u64,
+             opt: p.pos_dev, i32: p.pos_imm, ptr: p.ring, i32: p.hidden, ptr: p.w_static, opt: p.res_in, ptr: p.out]
         )
     }
 
@@ -667,30 +722,22 @@ impl LoopKernels<'_> {
     pub fn inkling_f16_softcap_argmax<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        logits_f16: u64,
-        logits_f32_out: Option<u64>,
-        out_token: u64,
-        draft_vocab_map: Option<u64>,
-        argmax_vals: u64,
-        argmax_idxs: u64,
-        active_vocab: i32,
-        argmax_vocab: i32,
-        softcap: f32,
+        p: &InklingF16SoftcapArgmaxArgs,
     ) -> L0Result<()> {
-        let (do_softcap, write_f32) = (softcap > 0.0, logits_f32_out.is_some());
+        let (do_softcap, write_f32) = (p.softcap > 0.0, p.logits_f32_out.is_some());
         dispatch_kernel!(
             self.0, sink,
             esimd(KernelUnit::LoopOps, &["launch_inkling_f16_softcap_argmax", "nd_itemILi1EEEE_"]),
             1d(16, 64),
-            [i32: if write_f32 { active_vocab } else { argmax_vocab }, ptr: logits_f16, bool: do_softcap,
-             f32: if do_softcap { 1.0f32 / softcap } else { 0.0f32 }, f32: softcap, bool: write_f32,
-             opt: logits_f32_out, i32: argmax_vocab, ptr: argmax_vals, ptr: argmax_idxs]
+            [i32: if write_f32 { p.active_vocab } else { p.argmax_vocab }, ptr: p.logits_f16, bool: do_softcap,
+             f32: if do_softcap { 1.0f32 / p.softcap } else { 0.0f32 }, f32: p.softcap, bool: write_f32,
+             opt: p.logits_f32_out, i32: p.argmax_vocab, ptr: p.argmax_vals, ptr: p.argmax_idxs]
         )?;
         dispatch_kernel!(
             self.0, sink,
             esimd(KernelUnit::LoopOps, &["launch_inkling_f16_softcap_argmax", "nd_itemILi1EEEE0_"]),
             1d(1, 1),
-            [ptr: argmax_vals, ptr: argmax_idxs, ptr: out_token, opt: draft_vocab_map]
+            [ptr: p.argmax_vals, ptr: p.argmax_idxs, ptr: p.out_token, opt: p.draft_vocab_map]
         )
     }
 
@@ -698,26 +745,20 @@ impl LoopKernels<'_> {
     pub fn inkling_sconv_res_batched<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        cur_in: u64,
-        w_static: u64,
-        ring: u64,
-        res_in: Option<u64>,
-        out: u64,
-        hidden: i32,
-        batch_m: i32,
-        pos_imm: i32,
-        pos_dev: Option<u64>,
+        p: &InklingSconvResBatchedArgs,
     ) -> L0Result<()> {
         ensure_l0_arg!(
-            hidden > 0 && (hidden % 16) == 0 && batch_m > 0,
-            "inkling_sconv_res_batched invalid dims: H={hidden}, m={batch_m}"
+            p.hidden > 0 && (p.hidden % 16) == 0 && p.batch_m > 0,
+            "inkling_sconv_res_batched invalid dims: H={}, m={}",
+            p.hidden,
+            p.batch_m
         );
-        let num_tiles = hidden / 16;
+        let num_tiles = p.hidden / 16;
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_sconv_res_batched"]),
             1d(16, (num_tiles + 15) / 16),
-            [i32: num_tiles, opt: pos_dev, i32: pos_imm, ptr: w_static, i32: hidden, ptr: ring,
-             i32: batch_m, ptr: cur_in, opt: res_in, ptr: out]
+            [i32: num_tiles, opt: p.pos_dev, i32: p.pos_imm, ptr: p.w_static, i32: p.hidden, ptr: p.ring,
+             i32: p.batch_m, ptr: p.cur_in, opt: p.res_in, ptr: p.out]
         )
     }
 }

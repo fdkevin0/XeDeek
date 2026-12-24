@@ -518,6 +518,10 @@ impl MoeKernels<'_> {
     }
 
     /// Device-side `M=1..8` hot-expert batch grouping into `DeviceHotBatchMeta`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "compact 7-param batch metadata builder matching moe_build_hot_pack_dev"
+    )]
     pub fn moe_build_batch_hot_meta_dev<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,

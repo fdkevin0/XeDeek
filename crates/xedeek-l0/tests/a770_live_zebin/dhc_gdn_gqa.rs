@@ -3,9 +3,9 @@ use std::rc::Rc;
 use half::f16;
 use xedeek_l0::{
     AttnGateType, AttnKernels, DhcWeightFormat, GdnAbProjArgs, GdnConv1dArgs, GdnKernels,
-    GdnRecurrentArgs, GqaDecode256Args, GqaSparseDecode256Args, GqaUsmSparseDecode256Args,
-    HotKernel, KernelUnit, LaunchArgs, MiscKernels, QknormPropeKvwriteArgs, QsaIdxPrepArgs,
-    W4a16Kernels,
+    GdnRecurrentArgs, GdnRestoreReplay36lArgs, GqaDecode256Args, GqaSparseDecode256Args,
+    GqaUsmSparseDecode256Args, HotKernel, KernelUnit, LaunchArgs, MiscKernels,
+    QknormPropeKvwriteArgs, QsaIdxPrepArgs, W4a16Kernels,
 };
 
 use crate::harness::{
@@ -922,21 +922,23 @@ fn live_a770_gdn_ping_pong_and_replay_match_sequential_state() {
     let mut replay = |n, expected: &[f32]| {
         gdn.gdn_restore_and_replay_36l(
             g.rt.compute().unwrap(),
-            snap.addr,
-            state.addr,
-            ring.addr,
-            temp.addr,
-            inp.addr,
-            a.addr,
-            b.addr,
-            ptrs.addr,
-            1,
-            n,
-            4,
-            2,
-            NK as i32,
-            NV as i32,
-            1e-6,
+            &GdnRestoreReplay36lArgs {
+                conv_snap: snap.addr,
+                rec_snap: state.addr,
+                conv_base: ring.addr,
+                rec_base: temp.addr,
+                replay_qkv: inp.addr,
+                replay_a: a.addr,
+                replay_b: b.addr,
+                d_layer_weights: ptrs.addr,
+                num_layers: 1,
+                n_valid: n,
+                replay_max_m: 4,
+                pos_start: 2,
+                num_k_heads: NK as i32,
+                num_v_heads: NV as i32,
+                eps: 1e-6,
+            },
             None,
             &[],
         )

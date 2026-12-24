@@ -6,7 +6,7 @@ use crate::error::L0Result;
 use crate::loop_ops::LoopKernels;
 use crate::ops_common::check_gqa_dims;
 use crate::unit::KernelUnit;
-use crate::{dispatch_kernel, ensure_l0_arg};
+use crate::{define_args, dispatch_kernel, ensure_l0_arg};
 
 /// Fixed DSpark speculative block size (1 anchor + up to 7 masked positions).
 pub const DSPARK_BLOCK_SIZE: usize = 8;
@@ -21,6 +21,137 @@ pub const DSPARK_CANDS: usize = 256;
 
 // RoPE, cache writes and attention always transfer two 64-lane vectors per head.
 const DSPARK_HEAD_DIM: i32 = 128;
+
+define_args! {
+    /// Typed arguments for [`LoopKernels::inkling_dspark_mix`].
+    pub struct DsparkMixArgs {
+        "Target tap hidden states `[4, tap_stride, hidden]` FP16." taps: u64,
+        "Number of tokens in wave (`1..=16`)." b_count: i32,
+        "Tap token stride (`>= b_count`)." tap_stride: i32,
+        "Mixing weights `[4, 4]`." fuse_alpha: u64,
+        "Layer-0 `dflare_norm` weights." n0: u64,
+        "Layer-1 `dflare_norm` weights." n1: u64,
+        "Layer-2 `dflare_norm` weights." n2: u64,
+        "Markov `dflare_norm` weights." n3: u64,
+        "Output mixed states for layers `0..2`." out_mix: u64,
+        "Output 16-slot feature ring for layer `3`." f_ring: u64,
+        "Hidden dimension (`> 0`, `% 16 == 0`)." hidden: i32,
+        "RMSNorm epsilon." eps: f32,
+        "Starting sequence position (`>= 0`)." pos_start: i32,
+    }
+
+    /// Typed arguments for [`LoopKernels::inkling_dspark_store_ctx_kv`].
+    pub struct DsparkStoreCtxKvArgs {
+        "Projected context K/V input buffer." kv_in: u64,
+        "Per-head context K RMSNorm weights." k_norm_ctx: u64,
+        "NeoX RoPE cosine table." rope_cos: u64,
+        "NeoX RoPE sine table." rope_sin: u64,
+        "Destination DSpark K cache." k_cache: u64,
+        "Destination DSpark V cache." v_cache: u64,
+        "Number of tokens in wave (`1..=cap`)." b_count: i32,
+        "Number of KV heads (`> 0`)." n_kv: i32,
+        "Per-head dimension (`128`)." head_dim: i32,
+        "KV cache slot capacity." cap: i32,
+        "RMSNorm epsilon." eps: f32,
+        "Starting sequence position (`>= 0`)." pos_start: i32,
+    }
+
+    /// Typed arguments for [`LoopKernels::inkling_dspark_init_block`].
+    pub struct DsparkInitBlockArgs {
+        "Pinned host/device token embedding table." h_embed_tokens: u64,
+        "Embedding RMSNorm weights." embed_norm: u64,
+        "Learned mask embedding vector." mask_embed: u64,
+        "Anchor token ID (`>= 0`)." anchor_tok: i32,
+        "Output block activation buffer `[block_size, hidden]` FP16." block_x: u64,
+        "Block size (`1..=8`)." block_size: i32,
+        "Hidden dimension (`> 0`, `% 16 == 0`)." hidden: i32,
+        "RMSNorm epsilon." eps: f32,
+    }
+
+    /// Typed arguments for [`LoopKernels::inkling_dspark_block_qk_rope`].
+    pub struct DsparkBlockQkRopeArgs {
+        "In-place block QKV buffer `[block_size, q_dim + 2 * kv_dim]` FP16." qkv: u64,
+        "Per-head Q RMSNorm weights." q_norm: u64,
+        "Per-head K RMSNorm weights." k_norm: u64,
+        "NeoX RoPE cosine table." rope_cos: u64,
+        "NeoX RoPE sine table." rope_sin: u64,
+        "Block size (`1..=8`)." block_size: i32,
+        "Number of query heads (`> 0`)." n_heads: i32,
+        "Number of KV heads (`> 0`, divides `n_heads`)." n_kv: i32,
+        "Per-head dimension (`128`)." head_dim: i32,
+        "RMSNorm epsilon." eps: f32,
+        "Starting sequence position (`>= 0`)." pos_start: i32,
+    }
+
+    /// Typed arguments for [`LoopKernels::inkling_dspark_attn`].
+    pub struct DsparkAttnArgs {
+        "Prepared block QKV buffer `[block_size, q_dim + 2 * kv_dim]` FP16." qkv: u64,
+        "Cached context K buffer." k_cache: u64,
+        "Cached context V buffer." v_cache: u64,
+        "Output attention buffer `[block_size, q_dim]` FP16." attn_out: u64,
+        "Block size (`1..=8`)." block_size: i32,
+        "Number of query heads (`> 0`)." n_heads: i32,
+        "Number of KV heads (`> 0`, divides `n_heads`)." n_kv: i32,
+        "Per-head dimension (`128`)." head_dim: i32,
+        "KV cache slot capacity (`> 0`)." cap: i32,
+        "Maximum context window (`>= 0`)." max_win: i32,
+        "Starting sequence position (`>= 0`)." pos_start: i32,
+    }
+
+    /// Typed arguments for [`LoopKernels::inkling_dspark_markov_pre`].
+    pub struct DsparkMarkovPreArgs {
+        "16-slot feature ring buffer." f_ring: u64,
+        "Normalized final draft hidden states `[num_drafts, hidden]`." normed_h: u64,
+        "RNN feature projection weights." rnn_w_f: u64,
+        "RNN hidden projection weights." rnn_w_h: u64,
+        "Output projected feature buffer `c_f`." c_f: u64,
+        "Output projected hidden buffer `c_h`." c_h: u64,
+        "RNN state buffer `[rank]` to zero-initialize." state: u64,
+        "Number of draft tokens (`1..=7`)." num_drafts: i32,
+        "Hidden dimension (`> 0`, `% 64 == 0`)." hidden: i32,
+        "Markov RNN rank (`256`)." rank: i32,
+        "Starting sequence position (`>= 0`)." pos_start: i32,
+    }
+
+    /// Typed arguments for [`LoopKernels::inkling_dspark_topk256_f16`].
+    pub struct DsparkTopk256F16Args {
+        "Input FP16 base logits `[num_drafts, vocab_stride]`." base_logits_f16: u64,
+        "Output candidate logit values `[num_drafts, 256]` FP32." cand_val: u64,
+        "Output candidate token IDs `[num_drafts, 256]` i32." cand_tok: u64,
+        "Number of draft tokens (`1..=7`)." num_drafts: i32,
+        "Row stride of `base_logits_f16`." vocab_stride: i32,
+        "Active vocabulary range (`1..=vocab_stride`)." argmax_vocab: i32,
+    }
+
+    /// Typed arguments for [`LoopKernels::inkling_dspark_markov_step`].
+    pub struct DsparkMarkovStepArgs {
+        "Pinned DDR5 `markov_w1` embedding table." h_markov_w1: u64,
+        "RNN recurrent state projection weights." rnn_w_sp: u64,
+        "RNN bias vector." rnn_bias: u64,
+        "Precomputed `c_h` slice for current draft step." c_h_i: u64,
+        "Precomputed `c_f` feature vector." c_f: u64,
+        "Hidden delta output projection weights." hidden_out_w: u64,
+        "Hidden delta output projection bias." hidden_out_b: u64,
+        "Device pointer to previous drafted token ID." prev_tok_dev: u64,
+        "In-place RNN state buffer `[rank]`." state: u64,
+        "Scratch raw RNN gate buffer `[3 * rank]`." raw_rnn: u64,
+        "Output hidden delta `[hidden]` FP16." delta_h: u64,
+        "Hidden dimension (`> 0`, `% 64 == 0`)." hidden: i32,
+        "Markov RNN rank (`256`)." rank: i32,
+    }
+
+    /// Typed arguments for [`LoopKernels::inkling_dspark_markov_rerank_argmax`].
+    pub struct DsparkMarkovRerankArgmaxArgs {
+        "Shared target `W4A16` LM head weights." lm_head_w: u64,
+        "Shared target `W4A16` LM head scales." lm_head_s: u64,
+        "Markov hidden delta `[hidden]` FP16." delta_h: u64,
+        "Base top-256 candidate logit values." cand_val: u64,
+        "Top-256 candidate token IDs." cand_tok: u64,
+        "Scratch reranked candidate scores `[256]`." cand_scores: u64,
+        "Output argmax token ID pointer." out_tok: u64,
+        "Hidden dimension (`> 0`, `% 128 == 0`)." hidden: i32,
+    }
+}
 
 fn block_dims(
     block_size: i32,
@@ -66,32 +197,27 @@ impl LoopKernels<'_> {
     pub fn inkling_dspark_mix<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        taps: u64,
-        b_count: i32,
-        tap_stride: i32,
-        fuse_alpha: u64,
-        n0: u64,
-        n1: u64,
-        n2: u64,
-        n3: u64,
-        out_mix: u64,
-        f_ring: u64,
-        hidden: i32,
-        eps: f32,
-        pos_start: i32,
+        p: &DsparkMixArgs,
     ) -> L0Result<()> {
         ensure_l0_arg!(
-            (1..=DSPARK_RING_SLOTS as i32).contains(&b_count)
-                && tap_stride >= b_count && tap_stride <= (i32::MAX - (b_count - 1)) / 3
-                && hidden > 0 && hidden % 16 == 0
-                && pos_start >= 0 && pos_start.checked_add(b_count - 1).is_some(),
-            "inkling_dspark_mix invalid: B={b_count}, stride={tap_stride}, hidden={hidden}, pos={pos_start}"
+            (1..=DSPARK_RING_SLOTS as i32).contains(&p.b_count)
+                && p.tap_stride >= p.b_count
+                && p.tap_stride <= (i32::MAX - (p.b_count - 1)) / 3
+                && p.hidden > 0
+                && p.hidden % 16 == 0
+                && p.pos_start >= 0
+                && p.pos_start.checked_add(p.b_count - 1).is_some(),
+            "inkling_dspark_mix invalid: B={}, stride={}, hidden={}, pos={}",
+            p.b_count,
+            p.tap_stride,
+            p.hidden,
+            p.pos_start
         );
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_dspark_mix"]),
-            1d(16, b_count * 4),
-            [ptr: fuse_alpha, ptr: n0, ptr: n1, ptr: n2, ptr: n3, ptr: taps, i32: tap_stride,
-             i32: hidden, f32: eps, ptr: f_ring, i32: pos_start, ptr: out_mix, i32: b_count]
+            1d(16, p.b_count * 4),
+            [ptr: p.fuse_alpha, ptr: p.n0, ptr: p.n1, ptr: p.n2, ptr: p.n3, ptr: p.taps, i32: p.tap_stride,
+             i32: p.hidden, f32: p.eps, ptr: p.f_ring, i32: p.pos_start, ptr: p.out_mix, i32: p.b_count]
         )
     }
 
@@ -99,31 +225,29 @@ impl LoopKernels<'_> {
     pub fn inkling_dspark_store_ctx_kv<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        kv_in: u64,
-        k_norm_ctx: u64,
-        rope_cos: u64,
-        rope_sin: u64,
-        k_cache: u64,
-        v_cache: u64,
-        b_count: i32,
-        n_kv: i32,
-        head_dim: i32,
-        cap: i32,
-        eps: f32,
-        pos_start: i32,
+        p: &DsparkStoreCtxKvArgs,
     ) -> L0Result<()> {
         ensure_l0_arg!(
-            head_dim == DSPARK_HEAD_DIM
-                && n_kv > 0 && n_kv <= i32::MAX / (2 * DSPARK_HEAD_DIM)
-                && b_count > 0 && b_count <= cap && b_count.checked_mul(n_kv).is_some()
-                && pos_start >= 0 && pos_start.checked_add(b_count - 1).is_some(),
-            "inkling_dspark_store_ctx_kv invalid: B={b_count}, kv={n_kv}, dim={head_dim}, cap={cap}, pos={pos_start}"
+            p.head_dim == DSPARK_HEAD_DIM
+                && p.n_kv > 0
+                && p.n_kv <= i32::MAX / (2 * DSPARK_HEAD_DIM)
+                && p.b_count > 0
+                && p.b_count <= p.cap
+                && p.b_count.checked_mul(p.n_kv).is_some()
+                && p.pos_start >= 0
+                && p.pos_start.checked_add(p.b_count - 1).is_some(),
+            "inkling_dspark_store_ctx_kv invalid: B={}, kv={}, dim={}, cap={}, pos={}",
+            p.b_count,
+            p.n_kv,
+            p.head_dim,
+            p.cap,
+            p.pos_start
         );
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_dspark_store_ctx_kv"]),
-            1d(1, b_count * n_kv),
-            [i32: n_kv, i32: pos_start, i32: cap, ptr: kv_in, i32: n_kv * head_dim, i32: head_dim,
-             ptr: k_cache, ptr: v_cache, f32: eps, ptr: k_norm_ctx, ptr: rope_cos, i32: head_dim / 2, ptr: rope_sin]
+            1d(1, p.b_count * p.n_kv),
+            [i32: p.n_kv, i32: p.pos_start, i32: p.cap, ptr: p.kv_in, i32: p.n_kv * p.head_dim, i32: p.head_dim,
+             ptr: p.k_cache, ptr: p.v_cache, f32: p.eps, ptr: p.k_norm_ctx, ptr: p.rope_cos, i32: p.head_dim / 2, ptr: p.rope_sin]
         )
     }
 
@@ -131,25 +255,23 @@ impl LoopKernels<'_> {
     pub fn inkling_dspark_init_block<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        h_embed_tokens: u64,
-        embed_norm: u64,
-        mask_embed: u64,
-        anchor_tok: i32,
-        block_x: u64,
-        block_size: i32,
-        hidden: i32,
-        eps: f32,
+        p: &DsparkInitBlockArgs,
     ) -> L0Result<()> {
         ensure_l0_arg!(
-            anchor_tok >= 0 && (1..=DSPARK_BLOCK_SIZE as i32).contains(&block_size)
-                && hidden > 0 && hidden % 16 == 0,
-            "inkling_dspark_init_block invalid: anchor={anchor_tok}, B={block_size}, hidden={hidden}"
+            p.anchor_tok >= 0
+                && (1..=DSPARK_BLOCK_SIZE as i32).contains(&p.block_size)
+                && p.hidden > 0
+                && p.hidden % 16 == 0,
+            "inkling_dspark_init_block invalid: anchor={}, B={}, hidden={}",
+            p.anchor_tok,
+            p.block_size,
+            p.hidden
         );
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_dspark_init_block"]),
-            1d(16, block_size),
-            [ptr: block_x, i32: hidden, ptr: h_embed_tokens, i32: anchor_tok, f32: eps,
-             ptr: embed_norm, ptr: mask_embed]
+            1d(16, p.block_size),
+            [ptr: p.block_x, i32: p.hidden, ptr: p.h_embed_tokens, i32: p.anchor_tok, f32: p.eps,
+             ptr: p.embed_norm, ptr: p.mask_embed]
         )
     }
 
@@ -157,26 +279,16 @@ impl LoopKernels<'_> {
     pub fn inkling_dspark_block_qk_rope<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        qkv: u64,
-        q_norm: u64,
-        k_norm: u64,
-        rope_cos: u64,
-        rope_sin: u64,
-        block_size: i32,
-        n_heads: i32,
-        n_kv: i32,
-        head_dim: i32,
-        eps: f32,
-        pos_start: i32,
+        p: &DsparkBlockQkRopeArgs,
     ) -> L0Result<()> {
-        let (q_dim, kv_dim) = block_dims(block_size, n_heads, n_kv, head_dim, pos_start)?;
-        let total_h = n_heads + n_kv;
+        let (q_dim, kv_dim) = block_dims(p.block_size, p.n_heads, p.n_kv, p.head_dim, p.pos_start)?;
+        let total_h = p.n_heads + p.n_kv;
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_dspark_block_qk_rope"]),
-            1d(1, block_size * total_h),
-            [i32: total_h, i32: pos_start, i32: n_heads, ptr: qkv, i32: q_dim + 2 * kv_dim,
-             i32: head_dim, i32: q_dim, ptr: q_norm, ptr: k_norm, f32: eps, ptr: rope_cos,
-             i32: head_dim / 2, ptr: rope_sin]
+            1d(1, p.block_size * total_h),
+            [i32: total_h, i32: p.pos_start, i32: p.n_heads, ptr: p.qkv, i32: q_dim + 2 * kv_dim,
+             i32: p.head_dim, i32: q_dim, ptr: p.q_norm, ptr: p.k_norm, f32: p.eps, ptr: p.rope_cos,
+             i32: p.head_dim / 2, ptr: p.rope_sin]
         )
     }
 
@@ -184,29 +296,22 @@ impl LoopKernels<'_> {
     pub fn inkling_dspark_attn<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        qkv: u64,
-        k_cache: u64,
-        v_cache: u64,
-        attn_out: u64,
-        block_size: i32,
-        n_heads: i32,
-        n_kv: i32,
-        head_dim: i32,
-        cap: i32,
-        max_win: i32,
-        pos_start: i32,
+        p: &DsparkAttnArgs,
     ) -> L0Result<()> {
-        let (q_dim, kv_dim) = block_dims(block_size, n_heads, n_kv, head_dim, pos_start)?;
+        let (q_dim, kv_dim) = block_dims(p.block_size, p.n_heads, p.n_kv, p.head_dim, p.pos_start)?;
         ensure_l0_arg!(
-            cap > 0 && max_win >= 0 && max_win.min(pos_start) <= cap,
-            "inkling_dspark_attn invalid cache: cap={cap}, max_win={max_win}, pos={pos_start}"
+            p.cap > 0 && p.max_win >= 0 && p.max_win.min(p.pos_start) <= p.cap,
+            "inkling_dspark_attn invalid cache: cap={}, max_win={}, pos={}",
+            p.cap,
+            p.max_win,
+            p.pos_start
         );
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_dspark_attn"]),
-            1d(1, block_size * n_heads),
-            [i32: n_heads, i32: n_heads / n_kv, ptr: qkv, i32: q_dim + 2 * kv_dim, i32: head_dim,
-             i32: pos_start, i32: max_win, i32: cap, i32: n_kv, ptr: k_cache, ptr: v_cache,
-             i32: block_size, i32: q_dim, i32: kv_dim, ptr: attn_out]
+            1d(1, p.block_size * p.n_heads),
+            [i32: p.n_heads, i32: p.n_heads / p.n_kv, ptr: p.qkv, i32: q_dim + 2 * kv_dim, i32: p.head_dim,
+             i32: p.pos_start, i32: p.max_win, i32: p.cap, i32: p.n_kv, ptr: p.k_cache, ptr: p.v_cache,
+             i32: p.block_size, i32: q_dim, i32: kv_dim, ptr: p.attn_out]
         )
     }
 
@@ -231,28 +336,20 @@ impl LoopKernels<'_> {
     pub fn inkling_dspark_markov_pre<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        f_ring: u64,
-        normed_h: u64,
-        rnn_w_f: u64,
-        rnn_w_h: u64,
-        c_f: u64,
-        c_h: u64,
-        state: u64,
-        num_drafts: i32,
-        hidden: i32,
-        rank: i32,
-        pos_start: i32,
+        p: &DsparkMarkovPreArgs,
     ) -> L0Result<()> {
         ensure_l0_arg!(
-            (1..=DSPARK_MAX_DRAFTS as i32).contains(&num_drafts) && pos_start >= 0,
-            "inkling_dspark_markov_pre invalid: drafts={num_drafts}, pos={pos_start}"
+            (1..=DSPARK_MAX_DRAFTS as i32).contains(&p.num_drafts) && p.pos_start >= 0,
+            "inkling_dspark_markov_pre invalid: drafts={}, pos={}",
+            p.num_drafts,
+            p.pos_start
         );
-        let out_dim = markov_output_dim(hidden, rank)?;
+        let out_dim = markov_output_dim(p.hidden, p.rank)?;
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_dspark_markov_pre"]),
             1d(1, out_dim),
-            [i32: rank, ptr: state, i32: pos_start, ptr: f_ring, i32: hidden, ptr: rnn_w_f, ptr: c_f,
-             ptr: rnn_w_h, i32: num_drafts, ptr: normed_h, ptr: c_h, i32: out_dim]
+            [i32: p.rank, ptr: p.state, i32: p.pos_start, ptr: p.f_ring, i32: p.hidden, ptr: p.rnn_w_f, ptr: p.c_f,
+             ptr: p.rnn_w_h, i32: p.num_drafts, ptr: p.normed_h, ptr: p.c_h, i32: out_dim]
         )
     }
 
@@ -260,22 +357,20 @@ impl LoopKernels<'_> {
     pub fn inkling_dspark_topk256_f16<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        base_logits_f16: u64,
-        cand_val: u64,
-        cand_tok: u64,
-        num_drafts: i32,
-        vocab_stride: i32,
-        argmax_vocab: i32,
+        p: &DsparkTopk256F16Args,
     ) -> L0Result<()> {
         ensure_l0_arg!(
-            (1..=DSPARK_MAX_DRAFTS as i32).contains(&num_drafts)
-                && (1..=vocab_stride).contains(&argmax_vocab),
-            "inkling_dspark_topk256 invalid: drafts={num_drafts}, stride={vocab_stride}, vocab={argmax_vocab}"
+            (1..=DSPARK_MAX_DRAFTS as i32).contains(&p.num_drafts)
+                && (1..=p.vocab_stride).contains(&p.argmax_vocab),
+            "inkling_dspark_topk256 invalid: drafts={}, stride={}, vocab={}",
+            p.num_drafts,
+            p.vocab_stride,
+            p.argmax_vocab
         );
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &["launch_inkling_dspark_topk256_f16"]),
-            1d(1, num_drafts * 32),
-            [ptr: base_logits_f16, i32: vocab_stride, i32: argmax_vocab, ptr: cand_val, ptr: cand_tok]
+            1d(1, p.num_drafts * 32),
+            [ptr: p.base_logits_f16, i32: p.vocab_stride, i32: p.argmax_vocab, ptr: p.cand_val, ptr: p.cand_tok]
         )
     }
 
@@ -283,34 +378,22 @@ impl LoopKernels<'_> {
     pub fn inkling_dspark_markov_step<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        h_markov_w1: u64,
-        rnn_w_sp: u64,
-        rnn_bias: u64,
-        c_h_i: u64,
-        c_f: u64,
-        hidden_out_w: u64,
-        hidden_out_b: u64,
-        prev_tok_dev: u64,
-        state: u64,
-        raw_rnn: u64,
-        delta_h: u64,
-        hidden: i32,
-        rank: i32,
+        p: &DsparkMarkovStepArgs,
     ) -> L0Result<()> {
         let pfx = "launch_inkling_dspark_markov_step";
-        let out_dim = markov_output_dim(hidden, rank)?;
+        let out_dim = markov_output_dim(p.hidden, p.rank)?;
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &[pfx, "nd_itemILi1EEEE_"]), 1d(1, out_dim),
-            [ptr: prev_tok_dev, ptr: h_markov_w1, i32: rank, ptr: rnn_w_sp, ptr: state, ptr: raw_rnn,
-             ptr: rnn_bias, ptr: c_h_i, ptr: c_f]
+            [ptr: p.prev_tok_dev, ptr: p.h_markov_w1, i32: p.rank, ptr: p.rnn_w_sp, ptr: p.state, ptr: p.raw_rnn,
+             ptr: p.rnn_bias, ptr: p.c_h_i, ptr: p.c_f]
         )?;
         dispatch_kernel!(
-            self.0, sink, esimd(KernelUnit::LoopOps, &[pfx, "nd_itemILi1EEEE0_"]), 1d(1, rank / 64),
-            [ptr: raw_rnn, i32: rank, ptr: state]
+            self.0, sink, esimd(KernelUnit::LoopOps, &[pfx, "nd_itemILi1EEEE0_"]), 1d(1, p.rank / 64),
+            [ptr: p.raw_rnn, i32: p.rank, ptr: p.state]
         )?;
         dispatch_kernel!(
-            self.0, sink, esimd(KernelUnit::LoopOps, &[pfx, "nd_itemILi1EEEE1_"]), 1d(1, hidden / 4),
-            [ptr: raw_rnn, i32: rank, ptr: hidden_out_w, ptr: delta_h, ptr: hidden_out_b]
+            self.0, sink, esimd(KernelUnit::LoopOps, &[pfx, "nd_itemILi1EEEE1_"]), 1d(1, p.hidden / 4),
+            [ptr: p.raw_rnn, i32: p.rank, ptr: p.hidden_out_w, ptr: p.delta_h, ptr: p.hidden_out_b]
         )
     }
 
@@ -318,28 +401,22 @@ impl LoopKernels<'_> {
     pub fn inkling_dspark_markov_rerank_argmax<S: ComputeSink + ?Sized>(
         &self,
         sink: &mut S,
-        lm_head_w: u64,
-        lm_head_s: u64,
-        delta_h: u64,
-        cand_val: u64,
-        cand_tok: u64,
-        cand_scores: u64,
-        out_tok: u64,
-        hidden: i32,
+        p: &DsparkMarkovRerankArgmaxArgs,
     ) -> L0Result<()> {
         ensure_l0_arg!(
-            hidden > 0 && hidden % 128 == 0,
-            "inkling_dspark_markov_rerank_argmax invalid: hidden={hidden}"
+            p.hidden > 0 && p.hidden % 128 == 0,
+            "inkling_dspark_markov_rerank_argmax invalid: hidden={}",
+            p.hidden
         );
         let pfx = "launch_inkling_dspark_markov_rerank_argmax";
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &[pfx, "nd_itemILi1EEEE_"]), 1d(1, DSPARK_CANDS),
-            [ptr: cand_tok, i32: hidden / 128, ptr: lm_head_s, ptr: lm_head_w, ptr: delta_h,
-             ptr: cand_scores, ptr: cand_val]
+            [ptr: p.cand_tok, i32: p.hidden / 128, ptr: p.lm_head_s, ptr: p.lm_head_w, ptr: p.delta_h,
+             ptr: p.cand_scores, ptr: p.cand_val]
         )?;
         dispatch_kernel!(
             self.0, sink, esimd(KernelUnit::LoopOps, &[pfx, "nd_itemILi1EEEE0_"]), 1d(1, 1),
-            [ptr: cand_scores, ptr: cand_tok, ptr: out_tok]
+            [ptr: p.cand_scores, ptr: p.cand_tok, ptr: p.out_tok]
         )
     }
 }

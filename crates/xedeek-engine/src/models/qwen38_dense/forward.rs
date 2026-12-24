@@ -1,7 +1,7 @@
 //! Unified forward execution (`M=1` decode, `M>8` WY-GDN + XMX-256 prefill, `M<=8` verify,
 //! `B`-slot continuous batching) and single-launch GDN snapshot/replay rollback for `Qwen3.8-27B`.
 
-use xedeek_l0::{AttnGateType, AttnKernels, GdnKernels};
+use xedeek_l0::{AttnGateType, AttnKernels, GdnKernels, GdnRestoreReplay36lArgs};
 
 use crate::causal_target::{PrefixRestore, MAX_VERIFY_M};
 use crate::kernels::{gdn_ab_proj_f16, gdn_chunked_prefill, gqa_prefill_256};
@@ -300,21 +300,23 @@ impl Qwen38DenseTarget {
             let list = self.runtime.compute()?;
             GdnKernels::new(&self.catalog).gdn_restore_and_replay_36l(
                 list,
-                rb.d_conv_snap.device_addr(),
-                rb.d_rec_snap.device_addr(),
-                self.d_gdn_conv_states[0].device_addr(),
-                self.d_gdn_rec_states[0].device_addr(),
-                rb.d_replay_qkv.device_addr(),
-                rb.d_replay_a.device_addr(),
-                rb.d_replay_b.device_addr(),
-                rb.d_layer_ptrs.device_addr(),
-                self.num_gdn_layers as i32,
-                n_valid as i32,
-                MAX_VERIFY_M as i32,
-                self.last_verify_pos_start as i32,
-                self.cfg.gdn_num_k_heads as i32,
-                self.cfg.gdn_num_v_heads as i32,
-                self.cfg.rms_norm_eps,
+                &GdnRestoreReplay36lArgs {
+                    conv_snap: rb.d_conv_snap.device_addr(),
+                    rec_snap: rb.d_rec_snap.device_addr(),
+                    conv_base: self.d_gdn_conv_states[0].device_addr(),
+                    rec_base: self.d_gdn_rec_states[0].device_addr(),
+                    replay_qkv: rb.d_replay_qkv.device_addr(),
+                    replay_a: rb.d_replay_a.device_addr(),
+                    replay_b: rb.d_replay_b.device_addr(),
+                    d_layer_weights: rb.d_layer_ptrs.device_addr(),
+                    num_layers: self.num_gdn_layers as i32,
+                    n_valid: n_valid as i32,
+                    replay_max_m: MAX_VERIFY_M as i32,
+                    pos_start: self.last_verify_pos_start as i32,
+                    num_k_heads: self.cfg.gdn_num_k_heads as i32,
+                    num_v_heads: self.cfg.gdn_num_v_heads as i32,
+                    eps: self.cfg.rms_norm_eps,
+                },
                 None,
                 &[],
             )?;

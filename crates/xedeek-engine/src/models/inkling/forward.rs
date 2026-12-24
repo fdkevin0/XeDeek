@@ -3,8 +3,11 @@
 
 use xedeek_core::TensorDType;
 use xedeek_l0::{
-    AttnPrepStoreQ8Args, ControllerV2Args, DepthNormArgs, DeviceArena, ImmediateList, LoopKernels,
-    MoeKernels, SwaAttnParams, INKLING_CROSS_PASS_RANK, INKLING_SCONV_RING_SLOTS,
+    AttnPrepStoreQ8Args, ControllerV2Args, DepthNormArgs, DeviceArena, ImmediateList,
+    InklingF16SoftcapArgmaxArgs, InklingMoeDownSconvResArgs, InklingMoeGateUpSwigluArgs,
+    InklingMoeRouterTopkArgs, InklingOProjSconvResArgs, InklingQrgsKvW4a16Args,
+    InklingSconvResBatchedArgs, LoopKernels, MoeKernels, SwaAttnParams, INKLING_CROSS_PASS_RANK,
+    INKLING_SCONV_RING_SLOTS,
 };
 
 use crate::causal_target::{DevSlice, ExpertQuant, MAX_VERIFY_M};
@@ -589,21 +592,23 @@ impl InklingRunner {
         {
             LoopKernels::new(&self.catalog).inkling_qrgs_kv_w4a16(
                 list,
-                in_q,
-                in_k,
-                in_v,
-                lw.qkv.w.addr,
-                lw.qkv.s.addr,
-                lw.wk.w.addr,
-                lw.wk.s.addr,
-                lw.wv.w.addr,
-                lw.wv.s.addr,
-                self.ws.d_qrgs.addr,
-                self.ws.d_k_proj.addr,
-                self.ws.d_v_proj.addr,
-                qrgs_rows,
-                kv_dim,
-                h_i32,
+                &InklingQrgsKvW4a16Args {
+                    in_q,
+                    in_k,
+                    in_v,
+                    qrgs_w: lw.qkv.w.addr,
+                    qrgs_s: lw.qkv.s.addr,
+                    wk_w: lw.wk.w.addr,
+                    wk_s: lw.wk.s.addr,
+                    wv_w: lw.wv.w.addr,
+                    wv_s: lw.wv.s.addr,
+                    qrgs_out: self.ws.d_qrgs.addr,
+                    k_out: self.ws.d_k_proj.addr,
+                    v_out: self.ws.d_v_proj.addr,
+                    qrgs_rows,
+                    kv_dim,
+                    hidden: h_i32,
+                },
             )?;
         } else {
             lw.qkv
@@ -723,17 +728,19 @@ impl InklingRunner {
         if m == 1 && lw.o_proj.quant == WeightQuant::W4A16G128 {
             LoopKernels::new(&self.catalog).inkling_o_proj_sconv_res(
                 list,
-                self.ws.d_attn_out.addr,
-                lw.o_proj.w.addr,
-                lw.o_proj.s.addr,
-                lw.sconv_w_static.addr,
-                sconv_ring.addr,
-                res_addr,
-                self.ws.d_res_post_attn.addr,
-                h_i32,
-                q_dim,
-                pos_start as i32,
-                None,
+                &InklingOProjSconvResArgs {
+                    x: self.ws.d_attn_out.addr,
+                    o_w: lw.o_proj.w.addr,
+                    o_s: lw.o_proj.s.addr,
+                    w_static: lw.sconv_w_static.addr,
+                    ring: sconv_ring.addr,
+                    res_in: res_addr,
+                    out: self.ws.d_res_post_attn.addr,
+                    hidden: h_i32,
+                    q_dim,
+                    pos_imm: pos_start as i32,
+                    pos_dev: None,
+                },
             )?;
         } else {
             lw.o_proj.linear_f16(
@@ -745,15 +752,17 @@ impl InklingRunner {
             )?;
             LoopKernels::new(&self.catalog).inkling_sconv_res_batched(
                 list,
-                self.ws.d_conv_out.addr,
-                lw.sconv_w_static.addr,
-                sconv_ring.addr,
-                res_addr,
-                self.ws.d_res_post_attn.addr,
-                h_i32,
-                m_i32,
-                pos_start as i32,
-                None,
+                &InklingSconvResBatchedArgs {
+                    cur_in: self.ws.d_conv_out.addr,
+                    w_static: lw.sconv_w_static.addr,
+                    ring: sconv_ring.addr,
+                    res_in: res_addr,
+                    out: self.ws.d_res_post_attn.addr,
+                    hidden: h_i32,
+                    batch_m: m_i32,
+                    pos_imm: pos_start as i32,
+                    pos_dev: None,
+                },
             )?;
         }
         Ok(use_prior)
@@ -839,20 +848,22 @@ impl InklingRunner {
 
         LoopKernels::new(&self.catalog).inkling_moe_router_topk(
             list,
-            self.ws.d_norm.addr,
-            lw.router_w.addr,
-            lw.router_bias.opt_addr(),
-            self.ws.d_expert_ids.addr,
-            self.ws.d_expert_weights.addr,
-            num_experts,
-            h_i32,
-            top_k,
-            self.cfg.route_scale,
-            self.ws.d_router_logits.addr,
-            m_i32,
-            self.moe_top_p,
-            self.moe_min_k as i32,
-            track_keff.then_some(self.ws.d_moe_k_eff_accum.addr),
+            &InklingMoeRouterTopkArgs {
+                x: self.ws.d_norm.addr,
+                router_weight: lw.router_w.addr,
+                router_bias: lw.router_bias.opt_addr(),
+                out_expert_ids: self.ws.d_expert_ids.addr,
+                out_expert_weights: self.ws.d_expert_weights.addr,
+                num_experts,
+                hidden: h_i32,
+                top_k,
+                route_scale: self.cfg.route_scale,
+                logits_scratch: self.ws.d_router_logits.addr,
+                batch_m: m_i32,
+                top_p: self.moe_top_p,
+                min_k: self.moe_min_k as i32,
+                k_eff_accum: track_keff.then_some(self.ws.d_moe_k_eff_accum.addr),
+            },
         )?;
         if m == 1 {
             if lw.experts_gu_quant == TensorDType::Nvfp4G16 {
@@ -878,16 +889,18 @@ impl InklingRunner {
             } else {
                 LoopKernels::new(&self.catalog).inkling_moe_gate_up_swiglu(
                     list,
-                    self.ws.d_norm.addr,
-                    lw.experts_gate_up_w.addr,
-                    lw.experts_gate_up_s.addr,
-                    self.ws.d_expert_ids.addr,
-                    self.ws.d_moe_mid.addr,
-                    top_k,
-                    moe_inter,
-                    h_i32,
-                    self.cfg.swiglu_gate_cap,
-                    self.cfg.swiglu_up_cap,
+                    &InklingMoeGateUpSwigluArgs {
+                        x: self.ws.d_norm.addr,
+                        experts_qw: lw.experts_gate_up_w.addr,
+                        experts_sc: lw.experts_gate_up_s.addr,
+                        active_expert_ids: self.ws.d_expert_ids.addr,
+                        out_mid: self.ws.d_moe_mid.addr,
+                        num_active: top_k,
+                        inter: moe_inter,
+                        hidden: h_i32,
+                        gate_cap: self.cfg.swiglu_gate_cap,
+                        up_cap: self.cfg.swiglu_up_cap,
+                    },
                 )?;
             }
             if lw.experts_dn_quant == TensorDType::Nvfp4G16 {
@@ -919,20 +932,22 @@ impl InklingRunner {
             } else {
                 LoopKernels::new(&self.catalog).inkling_moe_down_sconv_res(
                     list,
-                    self.ws.d_moe_mid.addr,
-                    lw.experts_down_w.addr,
-                    lw.experts_down_s.addr,
-                    self.ws.d_expert_ids.addr,
-                    self.ws.d_expert_weights.addr,
-                    lw.mlp_sconv_w.addr,
-                    mlp_sconv_ring.addr,
-                    Some(self.ws.d_res_post_attn.addr),
-                    self.ws.d_residual.addr,
-                    top_k,
-                    h_i32,
-                    moe_inter,
-                    pos_start as i32,
-                    None,
+                    &InklingMoeDownSconvResArgs {
+                        x_mid: self.ws.d_moe_mid.addr,
+                        experts_qw: lw.experts_down_w.addr,
+                        experts_sc: lw.experts_down_s.addr,
+                        active_expert_ids: self.ws.d_expert_ids.addr,
+                        active_expert_weights: self.ws.d_expert_weights.addr,
+                        w_static: lw.mlp_sconv_w.addr,
+                        ring: mlp_sconv_ring.addr,
+                        res_in: Some(self.ws.d_res_post_attn.addr),
+                        out: self.ws.d_residual.addr,
+                        num_active: top_k,
+                        hidden: h_i32,
+                        inter: moe_inter,
+                        pos_imm: pos_start as i32,
+                        pos_dev: None,
+                    },
                 )?;
             }
             return Ok(());
@@ -1055,15 +1070,17 @@ impl InklingRunner {
         )?;
         LoopKernels::new(&self.catalog).inkling_sconv_res_batched(
             list,
-            self.ws.d_conv_out.addr,
-            lw.mlp_sconv_w.addr,
-            mlp_sconv_ring.addr,
-            Some(self.ws.d_res_post_attn.addr),
-            self.ws.d_residual.addr,
-            h_i32,
-            m_i32,
-            pos_start as i32,
-            None,
+            &InklingSconvResBatchedArgs {
+                cur_in: self.ws.d_conv_out.addr,
+                w_static: lw.mlp_sconv_w.addr,
+                ring: mlp_sconv_ring.addr,
+                res_in: Some(self.ws.d_res_post_attn.addr),
+                out: self.ws.d_residual.addr,
+                hidden: h_i32,
+                batch_m: m_i32,
+                pos_imm: pos_start as i32,
+                pos_dev: None,
+            },
         )?;
         Ok(())
     }
@@ -1132,18 +1149,21 @@ impl InklingRunner {
         for i in 0..lm_m {
             LoopKernels::new(&self.catalog).inkling_f16_softcap_argmax(
                 list,
-                self.ws
-                    .d_logits_f16
-                    .offset_bytes(i * (active_vocab as usize) * 2)
-                    .addr,
-                write_f32.then_some(self.ws.d_logits.addr),
-                self.ws.d_out_tokens.offset_bytes(i * 4).addr,
-                self.d_draft_vocab_map.opt_addr(),
-                self.ws.d_argmax_vals.addr,
-                self.ws.d_argmax_idxs.addr,
-                active_vocab,
-                argmax_vocab,
-                self.cfg.final_logit_softcap,
+                &InklingF16SoftcapArgmaxArgs {
+                    logits_f16: self
+                        .ws
+                        .d_logits_f16
+                        .offset_bytes(i * (active_vocab as usize) * 2)
+                        .addr,
+                    logits_f32_out: write_f32.then_some(self.ws.d_logits.addr),
+                    out_token: self.ws.d_out_tokens.offset_bytes(i * 4).addr,
+                    draft_vocab_map: self.d_draft_vocab_map.opt_addr(),
+                    argmax_vals: self.ws.d_argmax_vals.addr,
+                    argmax_idxs: self.ws.d_argmax_idxs.addr,
+                    active_vocab,
+                    argmax_vocab,
+                    softcap: self.cfg.final_logit_softcap,
+                },
             )?;
         }
         Ok(())
