@@ -2,8 +2,22 @@
 
 use xedeek_core::AttnGateType;
 
+use crate::catalog::ComputeSink;
 use crate::ensure_l0_arg;
 use crate::error::{L0Error, L0Result};
+
+/// Reject synthetic offline device buffer views when targeting a live hardware [`ComputeSink`].
+#[inline]
+pub(crate) fn check_sink_synthetic<S: ComputeSink + ?Sized>(
+    sink: &S,
+    any_synthetic: bool,
+) -> L0Result<()> {
+    ensure_l0_arg!(
+        !any_synthetic || sink.accepts_synthetic_buffers(),
+        "cannot dispatch synthetic device buffer on a live Level Zero compute sink"
+    );
+    Ok(())
+}
 
 /// Clamps a power-of-two split-K factor down by repeated halving until `sk <= limit` or `sk <= 1`.
 #[inline]

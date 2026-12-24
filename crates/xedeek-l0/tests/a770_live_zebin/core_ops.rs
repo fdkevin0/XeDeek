@@ -228,6 +228,29 @@ fn live_a770_device_arena_pinned_pool_recorded_graph_and_schema_guard() {
         .unwrap()
         .copy_d2d_arena(&mut arena, b_al, 0, c_al, 0, BYTES, None, &[])
         .unwrap();
+    // Same-slab overlapping D2D copy must be rejected before touching Level Zero.
+    assert!(rt
+        .copy()
+        .unwrap()
+        .copy_d2d_arena(&mut arena, b_al, 0, b_al, 0, BYTES, None, &[])
+        .is_err());
+    // Synthetic views must be rejected on a live Level Zero command list.
+    let synth = xedeek_l0::SyntheticDeviceRegion::new(0x1000_0000, BYTES).unwrap();
+    let synth_ref = synth.as_typed_ref::<u16>().unwrap();
+    let mut synth_out = xedeek_l0::SyntheticDeviceRegion::new(0x2000_0000, BYTES).unwrap();
+    let synth_mut = synth_out.as_typed_mut::<u16>().unwrap();
+    assert!(MiscKernels::new(&catalog)
+        .residual_add_f16_typed(
+            rt.compute().unwrap(),
+            synth_ref,
+            synth_ref,
+            synth_mut,
+            1,
+            N as i32,
+            None,
+            &[],
+        )
+        .is_err());
     rt.copy().unwrap().synchronize().unwrap();
 
     let host_slot = pool.slot_mut(0).unwrap();

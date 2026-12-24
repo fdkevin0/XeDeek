@@ -536,6 +536,14 @@ impl W4a16Kernels<'_> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
+        crate::ops_common::check_sink_synthetic(
+            sink,
+            p.x.is_synthetic()
+                || p.qweight.is_synthetic()
+                || p.scales.is_synthetic()
+                || p.y.is_synthetic()
+                || p.residual_add.is_some_and(|r| r.is_synthetic()),
+        )?;
         validate_w4a16_dims(p.m, p.n, p.k)?;
         let (m, n, k) = (p.m as usize, p.n as usize, p.k as usize);
         let (need_x, need_qw, need_sc, need_y) = (m * k, n * (k / 8), n * (k / 128), m * n);
@@ -584,6 +592,15 @@ impl W4a16Kernels<'_> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
+        crate::ops_common::check_sink_synthetic(
+            sink,
+            p.x.is_synthetic()
+                || p.qweight.is_synthetic()
+                || p.scales.is_synthetic()
+                || p.out.is_synthetic()
+                || p.bias.is_some_and(|b| b.is_synthetic())
+                || p.residual_add.is_some_and(|r| r.is_synthetic()),
+        )?;
         ensure_l0_arg!(
             p.m > 0
                 && p.out_features > 0

@@ -45,6 +45,13 @@ impl AsL0Context for L0Runtime {
 
 /// Target command list abstraction for compute kernel launches (implemented by [`ImmediateList`]).
 pub trait ComputeSink {
+    /// Returns `true` only for offline recording/mock sinks that validate synthetic virtual
+    /// addresses without touching a real GPU. Live hardware sinks return `false`.
+    #[inline]
+    fn accepts_synthetic_buffers(&self) -> bool {
+        false
+    }
+
     /// Enqueue a kernel launch on this compute command list.
     fn launch_kernel(
         &mut self,

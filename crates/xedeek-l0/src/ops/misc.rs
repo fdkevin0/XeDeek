@@ -489,6 +489,10 @@ impl MiscKernels<'_> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
+        crate::ops_common::check_sink_synthetic(
+            sink,
+            x.is_synthetic() || weight.is_synthetic() || out.is_synthetic(),
+        )?;
         ensure_l0_arg!(
             m > 0 && hidden > 0,
             "rmsnorm_typed requires m>0, hidden>0 (got m={m}, hidden={hidden})"
@@ -535,6 +539,10 @@ impl MiscKernels<'_> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
+        crate::ops_common::check_sink_synthetic(
+            sink,
+            a.is_synthetic() || b.is_synthetic() || out.is_synthetic(),
+        )?;
         ensure_l0_arg!(
             m > 0 && hidden > 0,
             "residual_add_f16_typed requires m>0, hidden>0 (got m={m}, hidden={hidden})"
@@ -579,6 +587,10 @@ impl MiscKernels<'_> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
+        crate::ops_common::check_sink_synthetic(
+            sink,
+            embed_table.is_synthetic() || token_ids.is_synthetic() || out.is_synthetic(),
+        )?;
         ensure_l0_arg!(
             m > 0 && hidden > 0,
             "embed_lookup_typed requires m>0, hidden>0 (got m={m}, hidden={hidden})"
@@ -624,6 +636,12 @@ impl MiscKernels<'_> {
         signal: Option<&Event>,
         wait: &[&Event],
     ) -> L0Result<()> {
+        crate::ops_common::check_sink_synthetic(
+            sink,
+            logits.is_synthetic()
+                || out_token_ids.is_synthetic()
+                || draft_vocab_map.is_some_and(|v| v.is_synthetic()),
+        )?;
         ensure_l0_arg!(
             m > 0 && vocab > 0,
             "gpu_argmax_f16_single_typed requires m>0, vocab>0 (got m={m}, vocab={vocab})"

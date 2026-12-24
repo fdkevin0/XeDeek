@@ -350,3 +350,28 @@ fn over_aligned_element_type_enforces_alignment_on_resolve() {
     assert_eq!(view.len(), 2);
     assert_eq!(view.byte_len(), 1024);
 }
+
+#[test]
+fn synthetic_views_propagate_synthetic_flag_into_launch_args() {
+    let mut region = SyntheticDeviceRegion::new(0x8000_0000, 128).unwrap();
+    let ro = region.as_typed_ref::<f32>().unwrap();
+    assert!(ro.is_synthetic());
+    assert!(ro.subslice(2, 4).unwrap().is_synthetic());
+    assert!(ro.cast_bytes().is_synthetic());
+
+    let args_ro = xedeek_l0::LaunchArgs::new().buf_ref(ro);
+    assert!(args_ro.has_synthetic());
+
+    let mut rw = region.as_typed_mut::<f32>().unwrap();
+    assert!(rw.is_synthetic());
+    assert!(rw.as_ref().is_synthetic());
+    let (left, right) = rw.split_at_mut(8).unwrap();
+    assert!(left.is_synthetic());
+    assert!(right.is_synthetic());
+
+    let args_rw = xedeek_l0::LaunchArgs::new().opt_buf_mut(Some(right));
+    assert!(args_rw.has_synthetic());
+
+    let args_none = xedeek_l0::LaunchArgs::new().opt_buf_ref::<f32>(None);
+    assert!(!args_none.has_synthetic());
+}

@@ -160,6 +160,7 @@ impl KernelArg {
 #[derive(Debug, Default, Clone)]
 pub struct LaunchArgs {
     args: Vec<KernelArg>,
+    has_synthetic: bool,
 }
 
 macro_rules! impl_scalar_arg {
@@ -179,7 +180,16 @@ impl LaunchArgs {
     /// Create an empty argument list.
     #[inline]
     pub fn new() -> Self {
-        Self { args: Vec::new() }
+        Self {
+            args: Vec::new(),
+            has_synthetic: false,
+        }
+    }
+
+    /// Returns `true` if any typed argument in this list came from a synthetic offline buffer.
+    #[inline]
+    pub const fn has_synthetic(&self) -> bool {
+        self.has_synthetic
     }
 
     /// Append a `DeviceBuffer` base pointer argument.
@@ -197,7 +207,8 @@ impl LaunchArgs {
 
     /// Append a typed read-only device buffer view (`DevBufRef`).
     #[inline]
-    pub fn buf_ref<T>(self, buf: DevBufRef<'_, T>) -> Self {
+    pub fn buf_ref<T>(mut self, buf: DevBufRef<'_, T>) -> Self {
+        self.has_synthetic |= buf.is_synthetic();
         self.device_addr(buf.device_addr())
     }
 
@@ -207,20 +218,31 @@ impl LaunchArgs {
         clippy::needless_pass_by_value,
         reason = "takes non-Copy DevBufMut by value to statically enforce exclusive write access"
     )]
-    pub fn buf_mut<T>(self, buf: DevBufMut<'_, T>) -> Self {
+    pub fn buf_mut<T>(mut self, buf: DevBufMut<'_, T>) -> Self {
+        self.has_synthetic |= buf.is_synthetic();
         self.device_addr(buf.device_addr())
     }
 
     /// Append an optional typed read-only device buffer view (`None` -> `nullptr`).
     #[inline]
-    pub fn opt_buf_ref<T>(self, buf: Option<DevBufRef<'_, T>>) -> Self {
+    pub fn opt_buf_ref<T>(mut self, buf: Option<DevBufRef<'_, T>>) -> Self {
+        if let Some(b) = buf {
+            self.has_synthetic |= b.is_synthetic();
+        }
         self.device_addr(buf.map_or(0, |b| b.device_addr()))
     }
 
     /// Append an optional typed mutable device buffer view (`None` -> `nullptr`).
     #[inline]
-    pub fn opt_buf_mut<T>(self, buf: Option<DevBufMut<'_, T>>) -> Self {
-        self.device_addr(buf.map_or(0, |b| b.device_addr()))
+    pub fn opt_buf_mut<T>(mut self, buf: Option<DevBufMut<'_, T>>) -> Self {
+        let addr = match buf {
+            Some(b) => {
+                self.has_synthetic |= b.is_synthetic();
+                b.device_addr()
+            }
+            None => 0,
+        };
+        self.device_addr(addr)
     }
 
     /// Append a null device pointer (`nullptr`, `0u64`) for optional pointer arguments.

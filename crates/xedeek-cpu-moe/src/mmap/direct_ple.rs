@@ -193,10 +193,12 @@ impl DirectPleReader {
         let meta_iter = self.pending_meta[..count]
             .iter()
             .map(|m| (&files[m.file_idx].file, m.aligned_off, m.aligned_len));
-        match self
-            .backend
-            .submit_async_reads(&mut self.bounce, self.slot_bytes, meta_iter)
-        {
+        // SAFETY: `self.bounce` and `self.files` live on `self` and are drained in
+        // `collect_prefetch`, subsequent `submit_prefetch`, and `Drop::drop` before deallocation.
+        match unsafe {
+            self.backend
+                .submit_async_reads(&mut self.bounce, self.slot_bytes, meta_iter)
+        } {
             Ok(Some(pushed)) => {
                 self.pending_count = pushed;
                 self.pending_submitted = true;
