@@ -15,6 +15,7 @@ use crate::ffi::{
     ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST, ZE_MODULE_FORMAT_NATIVE, ZE_RESULT_SUCCESS,
     ZE_STRUCTURE_TYPE_KERNEL_DESC, ZE_STRUCTURE_TYPE_MODULE_DESC,
 };
+use crate::memory::typed_buf::{DevBufMut, DevBufRef};
 use crate::memory::DeviceBuffer;
 use crate::zebin::{
     parse_ze_info_from_zebin, ZeArgKind, ZeArgSchema, ZeExecutionEnv, ZeInfo, ZeKernelInfo,
@@ -194,6 +195,34 @@ impl LaunchArgs {
         self
     }
 
+    /// Append a typed read-only device buffer view (`DevBufRef`).
+    #[inline]
+    pub fn buf_ref<T>(self, buf: DevBufRef<'_, T>) -> Self {
+        self.device_addr(buf.device_addr())
+    }
+
+    /// Append a typed exclusive mutable device buffer view (`DevBufMut`).
+    #[inline]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "takes non-Copy DevBufMut by value to statically enforce exclusive write access"
+    )]
+    pub fn buf_mut<T>(self, buf: DevBufMut<'_, T>) -> Self {
+        self.device_addr(buf.device_addr())
+    }
+
+    /// Append an optional typed read-only device buffer view (`None` -> `nullptr`).
+    #[inline]
+    pub fn opt_buf_ref<T>(self, buf: Option<DevBufRef<'_, T>>) -> Self {
+        self.device_addr(buf.map_or(0, |b| b.device_addr()))
+    }
+
+    /// Append an optional typed mutable device buffer view (`None` -> `nullptr`).
+    #[inline]
+    pub fn opt_buf_mut<T>(self, buf: Option<DevBufMut<'_, T>>) -> Self {
+        self.device_addr(buf.map_or(0, |b| b.device_addr()))
+    }
+
     /// Append a null device pointer (`nullptr`, `0u64`) for optional pointer arguments.
     #[inline]
     pub fn null_ptr(self) -> Self {
@@ -275,6 +304,10 @@ macro_rules! launch_args {
     (@push $args:ident, f32: $v:expr $(, $($rest:tt)*)?) => { $args = $args.scalar_f32($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, bool: $v:expr $(, $($rest:tt)*)?) => { $args = $args.scalar_bool($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, ptr: $v:expr $(, $($rest:tt)*)?) => { $args = $args.device_addr($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, buf_ref: $v:expr $(, $($rest:tt)*)?) => { $args = $args.buf_ref($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, buf_mut: $v:expr $(, $($rest:tt)*)?) => { $args = $args.buf_mut($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, opt_buf_ref: $v:expr $(, $($rest:tt)*)?) => { $args = $args.opt_buf_ref($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
+    (@push $args:ident, opt_buf_mut: $v:expr $(, $($rest:tt)*)?) => { $args = $args.opt_buf_mut($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, opt: $v:expr $(, $($rest:tt)*)?) => { $args = $args.device_addr($v.unwrap_or(0)); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, pod: $v:expr $(, $($rest:tt)*)?) => { $args = $args.pod_bytes($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };
     (@push $args:ident, slm: $v:expr $(, $($rest:tt)*)?) => { $args = $args.local_mem($v); $crate::launch_args!(@push $args $(, $($rest)*)?); };

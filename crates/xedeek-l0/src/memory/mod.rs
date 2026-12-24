@@ -674,6 +674,32 @@ impl DeviceArena {
         DevBufMut::new_checked(addr, slice.len(), self.arena_id)
     }
 
+    /// Resolve a sub-range `[byte_offset..byte_offset + len_elems * size_of::<T>())` inside
+    /// `alloc` into a bounds-checked read-only [`DevBufRef<'_, T>`].
+    pub fn resolve_alloc_ref<T>(
+        &self,
+        alloc: ArenaAlloc,
+        byte_offset: usize,
+        len_elems: usize,
+    ) -> L0Result<DevBufRef<'_, T>> {
+        let base_addr = self.device_addr(alloc)?;
+        let addr = typed_buf::sub_region_addr::<T>(base_addr, alloc.size, byte_offset, len_elems)?;
+        DevBufRef::new_checked(addr, len_elems, self.arena_id)
+    }
+
+    /// Resolve a sub-range `[byte_offset..byte_offset + len_elems * size_of::<T>())` inside
+    /// `alloc` into an exclusive mutable [`DevBufMut<'_, T>`].
+    pub fn resolve_alloc_mut<T>(
+        &mut self,
+        alloc: ArenaAlloc,
+        byte_offset: usize,
+        len_elems: usize,
+    ) -> L0Result<DevBufMut<'_, T>> {
+        let base_addr = self.device_addr(alloc)?;
+        let addr = typed_buf::sub_region_addr::<T>(base_addr, alloc.size, byte_offset, len_elems)?;
+        DevBufMut::new_checked(addr, len_elems, self.arena_id)
+    }
+
     /// Borrow an allocated slab by index.
     pub fn slab(&self, slab_idx: usize) -> L0Result<&DeviceBuffer> {
         let len = self.slabs.len();

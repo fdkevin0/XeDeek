@@ -9,6 +9,7 @@ use std::fmt;
 use crate::catalog::ComputeSink;
 use crate::error::{L0Error, L0Result};
 use crate::event::Event;
+use crate::memory::typed_buf::SyntheticDeviceRegion;
 use crate::module::{validate_launch_args, GroupCount, GroupSize, Kernel, KernelArg, LaunchArgs};
 
 /// Default base address for synthetic bump allocations made by [`RecordingComputeSink::alloc`].
@@ -371,6 +372,30 @@ impl RecordingComputeSink {
             self.next_alloc_addr = align_up_u64(end, DEFAULT_MOCK_ALLOC_ALIGN).unwrap_or(end);
             return Ok(candidate);
         }
+    }
+
+    /// Allocate a non-overlapping synthetic [`SyntheticDeviceRegion`] of `len` bytes aligned to
+    /// [`DEFAULT_MOCK_ALLOC_ALIGN`] and register it in this sink's bounds table.
+    pub fn alloc_region(
+        &mut self,
+        label: impl Into<String>,
+        len: usize,
+    ) -> L0Result<SyntheticDeviceRegion> {
+        let len_u64 = u64::try_from(len)
+            .map_err(|_| L0Error::InvalidArgument("mock region length exceeds u64".into()))?;
+        let base = self.alloc_aligned(label, len_u64, DEFAULT_MOCK_ALLOC_ALIGN)?;
+        SyntheticDeviceRegion::new(base, len)
+    }
+
+    /// Register an existing [`SyntheticDeviceRegion`] in this sink's bounds table.
+    pub fn register_region(
+        &mut self,
+        label: impl Into<String>,
+        region: &SyntheticDeviceRegion,
+    ) -> L0Result<()> {
+        let len_u64 = u64::try_from(region.len())
+            .map_err(|_| L0Error::InvalidArgument("mock region length exceeds u64".into()))?;
+        self.register_range(label, region.device_addr(), len_u64)
     }
 
     /// All currently registered synthetic memory ranges.

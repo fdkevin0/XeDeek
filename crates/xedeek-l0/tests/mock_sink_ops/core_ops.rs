@@ -1,4 +1,5 @@
 use super::*;
+use xedeek_l0::{TypedQ8LinearArgs, TypedW4a16LinearArgs};
 
 #[test]
 fn mock_catalog_loads_all_units_and_passes_indirect_moe_check() {
@@ -935,4 +936,165 @@ fn attn_ops_prope_gqa256_split_and_flash() {
             &[],
         )
         .is_err());
+}
+
+#[test]
+fn typed_dev_buf_ops_validate_bounds_and_dispatch_through_recording_sink() {
+    let cat = KernelCatalog::mock_all();
+    let mut sink = RecordingComputeSink::strict();
+
+    let reg_x = sink.alloc_region("x", 2 * 256 * 2).unwrap();
+    let reg_w = sink.alloc_region("w", 256 * 4).unwrap();
+    let mut reg_out = sink.alloc_region("out", 2 * 256 * 2).unwrap();
+    let reg_qw = sink.alloc_region("qw", 256 * (256 / 8) * 4).unwrap();
+    let reg_sc = sink.alloc_region("sc", 256 * (256 / 128) * 2).unwrap();
+    let reg_q8_qw = sink.alloc_region("q8_qw", 256 * (256 / 4) * 4).unwrap();
+    let reg_ids = sink.alloc_region("ids", 2 * 4).unwrap();
+    let mut reg_toks = sink.alloc_region("toks", 2 * 4).unwrap();
+    let reg_logits = sink.alloc_region("logits", 2 * 128 * 2).unwrap();
+    let reg_small = sink.alloc_region("small", 16 * 2).unwrap();
+
+    let misc = MiscKernels::new(&cat);
+    misc.rmsnorm_typed(
+        &mut sink,
+        reg_x.as_typed_ref::<u16>().unwrap(),
+        reg_w.as_typed_ref::<f32>().unwrap(),
+        reg_out.as_typed_mut::<u16>().unwrap(),
+        2,
+        256,
+        1e-6,
+        None,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(sink.launch_count(), 1);
+    assert_eq!(
+        sink.last_launch().unwrap().device_ptr(0),
+        Some(reg_x.device_addr())
+    );
+    assert_eq!(
+        sink.last_launch().unwrap().device_ptr(2),
+        Some(reg_out.device_addr())
+    );
+
+    // Under-sized input is rejected before kernel dispatch.
+    assert!(misc
+        .rmsnorm_typed(
+            &mut sink,
+            reg_small.as_typed_ref::<u16>().unwrap(),
+            reg_w.as_typed_ref::<f32>().unwrap(),
+            reg_out.as_typed_mut::<u16>().unwrap(),
+            2,
+            256,
+            1e-6,
+            None,
+            &[],
+        )
+        .is_err());
+    assert_eq!(sink.launch_count(), 1);
+
+    misc.residual_add_f16_typed(
+        &mut sink,
+        reg_x.as_typed_ref::<u16>().unwrap(),
+        reg_x.as_typed_ref::<u16>().unwrap(),
+        reg_out.as_typed_mut::<u16>().unwrap(),
+        2,
+        256,
+        None,
+        &[],
+    )
+    .unwrap();
+    misc.embed_lookup_typed(
+        &mut sink,
+        reg_x.as_typed_ref::<u16>().unwrap(),
+        reg_ids.as_typed_ref::<i32>().unwrap(),
+        reg_out.as_typed_mut::<u16>().unwrap(),
+        2,
+        256,
+        None,
+        &[],
+    )
+    .unwrap();
+    misc.gpu_argmax_f16_single_typed(
+        &mut sink,
+        reg_logits.as_typed_ref::<u16>().unwrap(),
+        reg_toks.as_typed_mut::<i32>().unwrap(),
+        None,
+        2,
+        128,
+        None,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(sink.launch_count(), 4);
+
+    let w4 = W4a16Kernels::new(&cat);
+    w4.w4a16_linear_typed(
+        &mut sink,
+        TypedW4a16LinearArgs {
+            x: reg_x.as_typed_ref::<u16>().unwrap(),
+            qweight: reg_qw.as_typed_ref::<u32>().unwrap(),
+            scales: reg_sc.as_typed_ref::<u16>().unwrap(),
+            y: reg_out.as_typed_mut::<u16>().unwrap(),
+            m: 2,
+            n: 256,
+            k: 256,
+            residual_add: None,
+        },
+        None,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(sink.launch_count(), 5);
+
+    // Under-sized qweight is rejected without launching.
+    assert!(w4
+        .w4a16_linear_typed(
+            &mut sink,
+            TypedW4a16LinearArgs {
+                x: reg_x.as_typed_ref::<u16>().unwrap(),
+                qweight: reg_small.as_typed_ref::<u32>().unwrap(),
+                scales: reg_sc.as_typed_ref::<u16>().unwrap(),
+                y: reg_out.as_typed_mut::<u16>().unwrap(),
+                m: 2,
+                n: 256,
+                k: 256,
+                residual_add: None,
+            },
+            None,
+            &[],
+        )
+        .is_err());
+    assert_eq!(sink.launch_count(), 5);
+
+    w4.q8_g128_linear_f16_typed(
+        &mut sink,
+        TypedQ8LinearArgs {
+            x: reg_x.as_typed_ref::<u16>().unwrap(),
+            qweight: reg_q8_qw.as_typed_ref::<u32>().unwrap(),
+            scales: reg_sc.as_typed_ref::<u16>().unwrap(),
+            out: reg_out.as_typed_mut::<u16>().unwrap(),
+            m: 2,
+            out_features: 256,
+            in_features: 256,
+            bias: None,
+            residual_add: None,
+        },
+        None,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(sink.launch_count(), 6);
+
+    // Verify `launch_args!` typed buffer tags match raw pointers.
+    let args = xedeek_l0::launch_args![
+        buf_ref: reg_x.as_typed_ref::<u16>().unwrap(),
+        buf_mut: reg_out.as_typed_mut::<u16>().unwrap(),
+        opt_buf_ref: Option::<xedeek_l0::DevBufRef<'_, u16>>::None,
+        opt_buf_mut: Some(reg_toks.as_typed_mut::<i32>().unwrap()),
+    ];
+    assert_eq!(args.args()[0].as_device_ptr(), Some(reg_x.device_addr()));
+    assert_eq!(args.args()[1].as_device_ptr(), Some(reg_out.device_addr()));
+    assert_eq!(args.args()[2].as_device_ptr(), Some(0));
+    assert_eq!(args.args()[3].as_device_ptr(), Some(reg_toks.device_addr()));
 }

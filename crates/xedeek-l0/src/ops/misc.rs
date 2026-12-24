@@ -4,6 +4,7 @@ use crate::catalog::ComputeSink;
 use crate::error::L0Result;
 use crate::event::Event;
 use crate::hot_kernels::HotKernel;
+use crate::memory::typed_buf::{DevBufMut, DevBufRef};
 use crate::ops_common::check_grid_u32;
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
@@ -432,6 +433,176 @@ impl MiscKernels<'_> {
             self.0, sink, hot: HotKernel::GpuTopk64LogitsF16, 2d((64, 1), (1, m as u32)),
             [ptr: d_logits_f16, i32: vocab, ptr: d_topk_vals, ptr: d_topk_ids],
             signal, wait
+        )
+    }
+
+    /// Bounds-checked, anti-aliased ESIMD RMSNorm (`out[m, hidden] = (x / rms(x)) * weight`).
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "takes non-Copy DevBufMut by value to statically enforce exclusive write access"
+    )]
+    pub fn rmsnorm_typed<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        x: DevBufRef<'_, u16>,
+        weight: DevBufRef<'_, f32>,
+        out: DevBufMut<'_, u16>,
+        m: i32,
+        hidden: i32,
+        eps: f32,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        ensure_l0_arg!(
+            m > 0 && hidden > 0,
+            "rmsnorm_typed requires m>0, hidden>0 (got m={m}, hidden={hidden})"
+        );
+        let need_elems = (m as usize) * (hidden as usize);
+        let need_w = hidden as usize;
+        ensure_l0_arg!(
+            x.len() >= need_elems && weight.len() >= need_w && out.len() >= need_elems,
+            "rmsnorm_typed buffer too small: x={}, weight={}, out={} (need x/out>={need_elems}, weight>={need_w})",
+            x.len(),
+            weight.len(),
+            out.len()
+        );
+        self.rmsnorm(
+            sink,
+            x.device_addr(),
+            weight.device_addr(),
+            out.device_addr(),
+            m,
+            hidden,
+            eps,
+            signal,
+            wait,
+        )
+    }
+
+    /// Bounds-checked, anti-aliased ESIMD FP16 residual add (`out = a + b`).
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "takes non-Copy DevBufMut by value to statically enforce exclusive write access"
+    )]
+    pub fn residual_add_f16_typed<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        a: DevBufRef<'_, u16>,
+        b: DevBufRef<'_, u16>,
+        out: DevBufMut<'_, u16>,
+        m: i32,
+        hidden: i32,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        ensure_l0_arg!(
+            m > 0 && hidden > 0,
+            "residual_add_f16_typed requires m>0, hidden>0 (got m={m}, hidden={hidden})"
+        );
+        let need_elems = (m as usize) * (hidden as usize);
+        ensure_l0_arg!(
+            a.len() >= need_elems && b.len() >= need_elems && out.len() >= need_elems,
+            "residual_add_f16_typed buffer too small: a={}, b={}, out={} (need >={need_elems})",
+            a.len(),
+            b.len(),
+            out.len()
+        );
+        self.residual_add_f16(
+            sink,
+            a.device_addr(),
+            b.device_addr(),
+            out.device_addr(),
+            m,
+            hidden,
+            signal,
+            wait,
+        )
+    }
+
+    /// Bounds-checked, anti-aliased FP16 embedding table lookup.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "takes non-Copy DevBufMut by value to statically enforce exclusive write access"
+    )]
+    pub fn embed_lookup_typed<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        embed_table: DevBufRef<'_, u16>,
+        token_ids: DevBufRef<'_, i32>,
+        out: DevBufMut<'_, u16>,
+        m: i32,
+        hidden: i32,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        ensure_l0_arg!(
+            m > 0 && hidden > 0,
+            "embed_lookup_typed requires m>0, hidden>0 (got m={m}, hidden={hidden})"
+        );
+        let need_out = (m as usize) * (hidden as usize);
+        let need_ids = m as usize;
+        ensure_l0_arg!(
+            embed_table.len() >= hidden as usize && token_ids.len() >= need_ids && out.len() >= need_out,
+            "embed_lookup_typed buffer too small: embed={}, ids={}, out={} (need embed>={hidden}, ids>={need_ids}, out>={need_out})",
+            embed_table.len(),
+            token_ids.len(),
+            out.len()
+        );
+        self.embed_lookup(
+            sink,
+            embed_table.device_addr(),
+            token_ids.device_addr(),
+            out.device_addr(),
+            m,
+            hidden,
+            signal,
+            wait,
+        )
+    }
+
+    /// Bounds-checked, anti-aliased single-stage ESIMD FP16 argmax.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "takes non-Copy DevBufMut by value to statically enforce exclusive write access"
+    )]
+    pub fn gpu_argmax_f16_single_typed<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        logits: DevBufRef<'_, u16>,
+        out_token_ids: DevBufMut<'_, i32>,
+        draft_vocab_map: Option<DevBufRef<'_, i32>>,
+        m: i32,
+        vocab: i32,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        ensure_l0_arg!(
+            m > 0 && vocab > 0,
+            "gpu_argmax_f16_single_typed requires m>0, vocab>0 (got m={m}, vocab={vocab})"
+        );
+        let need_logits = (m as usize) * (vocab as usize);
+        ensure_l0_arg!(
+            logits.len() >= need_logits && out_token_ids.len() >= m as usize,
+            "gpu_argmax_f16_single_typed buffer too small: logits={}, out={} (need logits>={need_logits}, out>={m})",
+            logits.len(),
+            out_token_ids.len()
+        );
+        if let Some(vmap) = draft_vocab_map {
+            ensure_l0_arg!(
+                vmap.len() >= vocab as usize,
+                "gpu_argmax_f16_single_typed draft_vocab_map len {} < vocab {vocab}",
+                vmap.len()
+            );
+        }
+        self.gpu_argmax_f16_single(
+            sink,
+            logits.device_addr(),
+            out_token_ids.device_addr(),
+            draft_vocab_map.map(|v| v.device_addr()),
+            m,
+            vocab,
+            signal,
+            wait,
         )
     }
 }

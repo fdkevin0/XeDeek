@@ -5,6 +5,7 @@ use crate::error::L0Result;
 use crate::event::Event;
 use crate::hot_kernels::HotKernel;
 use crate::launch_args;
+use crate::memory::typed_buf::{DevBufMut, DevBufRef};
 use crate::ops_common::{ceil_div, wg_tiles_slm, SplitKPolicy};
 use crate::{define_args, define_kernel_facade, dispatch_kernel, ensure_l0_arg};
 
@@ -87,6 +88,48 @@ define_args! {
         "Intermediate width (`> 0`, `% 16 == 0`)." inter_features: i32,
         "Input width (`> 0`, `% 128 == 0`)." in_features: i32,
     }
+}
+
+/// Bounds-checked, anti-aliased launch arguments for [`W4a16Kernels::w4a16_linear_typed`].
+pub struct TypedW4a16LinearArgs<'a> {
+    /// Input activations `[m, k]` (FP16).
+    pub x: DevBufRef<'a, u16>,
+    /// Packed `W4A16_G128` weights (`n * (k / 8)` `u32` words).
+    pub qweight: DevBufRef<'a, u32>,
+    /// FP16 group scales (`n * (k / 128)` `u16` values).
+    pub scales: DevBufRef<'a, u16>,
+    /// Output activations `[m, n]` (FP16, non-aliasing).
+    pub y: DevBufMut<'a, u16>,
+    /// Batch size (`m > 0`).
+    pub m: i32,
+    /// Output width (`n > 0`, `% 16 == 0`).
+    pub n: i32,
+    /// Input width (`k > 0`, `% 128 == 0`).
+    pub k: i32,
+    /// Optional residual add `[m, n]` (FP16).
+    pub residual_add: Option<DevBufRef<'a, u16>>,
+}
+
+/// Bounds-checked, anti-aliased launch arguments for [`W4a16Kernels::q8_g128_linear_f16_typed`].
+pub struct TypedQ8LinearArgs<'a> {
+    /// Input activations `[m, in_features]` (FP16).
+    pub x: DevBufRef<'a, u16>,
+    /// Packed `Q8_0_G128` weights (`out_features * (in_features / 4)` `u32` words).
+    pub qweight: DevBufRef<'a, u32>,
+    /// FP16 group scales (`out_features * (in_features / 128)` `u16` values).
+    pub scales: DevBufRef<'a, u16>,
+    /// Output activations `[m, out_features]` (FP16, non-aliasing).
+    pub out: DevBufMut<'a, u16>,
+    /// Batch size (`m > 0`).
+    pub m: i32,
+    /// Output width (`> 0`, `% 16 == 0`).
+    pub out_features: i32,
+    /// Input width (`> 0`, `% 128 == 0`).
+    pub in_features: i32,
+    /// Optional bias `[out_features]` (FP16).
+    pub bias: Option<DevBufRef<'a, u16>>,
+    /// Optional residual add `[m, out_features]` (FP16).
+    pub residual_add: Option<DevBufRef<'a, u16>>,
 }
 
 pub use crate::pack::pod_abi::PlanarSplit3;
@@ -478,6 +521,126 @@ impl W4a16Kernels<'_> {
                 ptr: p.up_sc, i32: p.inter_features, ptr: p.out,
             ],
             signal, wait
+        )
+    }
+
+    /// Bounds-checked, anti-aliased `W4A16_G128` linear projection (`y = x @ W^T [+ residual]`).
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "takes non-Copy TypedW4a16LinearArgs (owning DevBufMut) by value to statically enforce exclusive write access"
+    )]
+    pub fn w4a16_linear_typed<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        p: TypedW4a16LinearArgs<'_>,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        validate_w4a16_dims(p.m, p.n, p.k)?;
+        let (m, n, k) = (p.m as usize, p.n as usize, p.k as usize);
+        let (need_x, need_qw, need_sc, need_y) = (m * k, n * (k / 8), n * (k / 128), m * n);
+        ensure_l0_arg!(
+            p.x.len() >= need_x
+                && p.qweight.len() >= need_qw
+                && p.scales.len() >= need_sc
+                && p.y.len() >= need_y,
+            "w4a16_linear_typed buffer too small: x={}, qw={}, sc={}, y={} (need x>={need_x}, qw>={need_qw}, sc>={need_sc}, y>={need_y})",
+            p.x.len(),
+            p.qweight.len(),
+            p.scales.len(),
+            p.y.len()
+        );
+        if let Some(res) = p.residual_add {
+            ensure_l0_arg!(
+                res.len() >= need_y,
+                "w4a16_linear_typed residual_add len {} < {need_y}",
+                res.len()
+            );
+        }
+        self.w4a16_linear(
+            sink,
+            p.x.device_addr(),
+            p.qweight.device_addr(),
+            p.scales.device_addr(),
+            p.y.device_addr(),
+            p.m,
+            p.n,
+            p.k,
+            p.residual_add.map(|r| r.device_addr()),
+            signal,
+            wait,
+        )
+    }
+
+    /// Bounds-checked, anti-aliased `Q8_0_G128` linear projection with optional bias & residual add.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "takes non-Copy TypedQ8LinearArgs (owning DevBufMut) by value to statically enforce exclusive write access"
+    )]
+    pub fn q8_g128_linear_f16_typed<S: ComputeSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        p: TypedQ8LinearArgs<'_>,
+        signal: Option<&Event>,
+        wait: &[&Event],
+    ) -> L0Result<()> {
+        ensure_l0_arg!(
+            p.m > 0
+                && p.out_features > 0
+                && (p.out_features % 16) == 0
+                && p.in_features > 0
+                && (p.in_features % 128) == 0,
+            "q8_g128_linear_f16_typed invalid dims: m={}, out={}, in={}",
+            p.m,
+            p.out_features,
+            p.in_features
+        );
+        let (m, n, k) = (
+            p.m as usize,
+            p.out_features as usize,
+            p.in_features as usize,
+        );
+        let (need_x, need_qw, need_sc, need_y) = (m * k, n * (k / 4), n * (k / 128), m * n);
+        ensure_l0_arg!(
+            p.x.len() >= need_x
+                && p.qweight.len() >= need_qw
+                && p.scales.len() >= need_sc
+                && p.out.len() >= need_y,
+            "q8_g128_linear_f16_typed buffer too small: x={}, qw={}, sc={}, out={} (need x>={need_x}, qw>={need_qw}, sc>={need_sc}, out>={need_y})",
+            p.x.len(),
+            p.qweight.len(),
+            p.scales.len(),
+            p.out.len()
+        );
+        if let Some(bias) = p.bias {
+            ensure_l0_arg!(
+                bias.len() >= n,
+                "q8_g128_linear_f16_typed bias len {} < {n}",
+                bias.len()
+            );
+        }
+        if let Some(res) = p.residual_add {
+            ensure_l0_arg!(
+                res.len() >= need_y,
+                "q8_g128_linear_f16_typed residual_add len {} < {need_y}",
+                res.len()
+            );
+        }
+        self.q8_g128_linear_f16_bias_residual(
+            sink,
+            &Q8LinearArgs {
+                x: p.x.device_addr(),
+                qweight: p.qweight.device_addr(),
+                scales: p.scales.device_addr(),
+                out: p.out.device_addr(),
+                m: p.m,
+                out_features: p.out_features,
+                in_features: p.in_features,
+                bias: p.bias.map(|b| b.device_addr()),
+                residual_add: p.residual_add.map(|r| r.device_addr()),
+            },
+            signal,
+            wait,
         )
     }
 }

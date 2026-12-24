@@ -13,8 +13,9 @@ pub(crate) use xedeek_core::ExpertQuant;
 use xedeek_core::TensorDType;
 use xedeek_cpu_moe::MoeWeightFormat;
 use xedeek_l0::{
-    ArenaAlloc, ComputeSink, DeviceArena, DeviceBuffer, Event, EventPool, HotKernel, ImmediateList,
-    KernelCatalog, L0Context, L0Error, L0Result, L0Runtime, PinnedHostBuffer,
+    ArenaAlloc, ComputeSink, DevBufMut, DevBufRef, DeviceArena, DeviceBuffer, Event, EventPool,
+    HotKernel, ImmediateList, KernelCatalog, L0Context, L0Error, L0Result, L0Runtime,
+    PinnedHostBuffer,
 };
 use xedeek_runtime::api::{GenMetrics, GenerateRequest, ResponseFormatMode, TokenBatch};
 use xedeek_runtime::sampler::{
@@ -91,6 +92,26 @@ impl DevSlice {
         } else {
             Some(self.addr)
         }
+    }
+
+    /// Resolves `len_elems` elements of `T` starting at `self` inside `arena` into an unforgeable
+    /// read-only [`DevBufRef`].
+    pub fn as_typed_ref<T>(
+        self,
+        arena: &DeviceArena,
+        len_elems: usize,
+    ) -> L0Result<DevBufRef<'_, T>> {
+        arena.resolve_alloc_ref(self.alloc, self.inner_off, len_elems)
+    }
+
+    /// Resolves `len_elems` elements of `T` starting at `self` inside `arena` into an exclusive
+    /// mutable [`DevBufMut`].
+    pub fn as_typed_mut<T>(
+        self,
+        arena: &mut DeviceArena,
+        len_elems: usize,
+    ) -> L0Result<DevBufMut<'_, T>> {
+        arena.resolve_alloc_mut(self.alloc, self.inner_off, len_elems)
     }
 
     /// Enqueues a host-to-device copy from `src[src_offset..src_offset + len]` into `self`.
@@ -1541,5 +1562,54 @@ mod nvfp4_meta_tests {
             &other
         ));
         assert!(!other.is_cancelled());
+    }
+
+    #[test]
+    fn dev_slice_resolves_typed_views_and_dispatches_offline_kernel() {
+        let mut x_arena = DeviceArena::new();
+        let x_alloc = x_arena.reserve(2 * 256 * 2).unwrap();
+        let w_alloc = x_arena.reserve(256 * 4).unwrap();
+        x_arena.materialize_synthetic(0x2000_0000).unwrap();
+
+        let mut y_arena = DeviceArena::new();
+        let y_alloc = y_arena.reserve(2 * 256 * 2).unwrap();
+        y_arena.materialize_synthetic(0x3000_0000).unwrap();
+
+        let x_slice = DevSlice::from_alloc(&x_arena, x_alloc).unwrap();
+        let w_slice = DevSlice::from_alloc(&x_arena, w_alloc).unwrap();
+        let y_slice = DevSlice::from_alloc(&y_arena, y_alloc).unwrap();
+
+        let cat = KernelCatalog::mock_all();
+        let mut sink = xedeek_l0::RecordingComputeSink::strict();
+        sink.register_range("x_slab", 0x2000_0000, x_arena.total_reserved_bytes() as u64)
+            .unwrap();
+        sink.register_range("y_slab", 0x3000_0000, y_arena.total_reserved_bytes() as u64)
+            .unwrap();
+
+        xedeek_l0::MiscKernels::new(&cat)
+            .rmsnorm_typed(
+                &mut sink,
+                x_slice.as_typed_ref::<u16>(&x_arena, 2 * 256).unwrap(),
+                w_slice.as_typed_ref::<f32>(&x_arena, 256).unwrap(),
+                y_slice.as_typed_mut::<u16>(&mut y_arena, 2 * 256).unwrap(),
+                2,
+                256,
+                1e-6,
+                None,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(sink.launch_count(), 1);
+        assert_eq!(
+            sink.last_launch().unwrap().device_ptr(0),
+            Some(x_slice.addr)
+        );
+        assert_eq!(
+            sink.last_launch().unwrap().device_ptr(2),
+            Some(y_slice.addr)
+        );
+
+        // Out-of-bounds element count fails before any dispatch.
+        assert!(x_slice.as_typed_ref::<u16>(&x_arena, 2 * 256 + 1).is_err());
     }
 }
