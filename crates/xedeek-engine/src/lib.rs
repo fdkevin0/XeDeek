@@ -28,6 +28,7 @@
     clippy::fn_params_excessive_bools
 )]
 
+#[path = "device/arena_upload.rs"]
 pub(crate) mod arena_upload;
 pub(crate) mod causal_actor;
 pub(crate) mod causal_target;
@@ -36,7 +37,9 @@ pub(crate) mod flash_next;
 pub(crate) mod flash_next_actor;
 pub(crate) mod kernels;
 pub mod kv;
+#[path = "device/linear_dispatch.rs"]
 pub(crate) mod linear_dispatch;
+#[path = "device/lm_head.rs"]
 pub(crate) mod lm_head;
 pub(crate) mod models;
 pub mod policy;

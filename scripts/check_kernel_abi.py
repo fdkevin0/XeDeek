@@ -154,7 +154,7 @@ def main() -> int:
     else:
         sh_tus = {tok.strip() for tok in m.group(1).split() if tok.strip()}
         rs_objs = set(
-            re.findall(r'"([a-z0-9_]+\.cpp)\.o"', _read(root, "crates/xedeek-l0/src/unit.rs"))
+            re.findall(r'"([a-z0-9_]+\.cpp)\.o"', _read(root, "crates/xedeek-l0/src/pack/unit.rs"))
         )
         if sh_tus != rs_objs:
             errors.append(

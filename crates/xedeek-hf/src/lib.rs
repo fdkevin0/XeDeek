@@ -21,9 +21,12 @@ pub mod gguf;
 pub mod hf;
 pub mod inkling;
 pub mod load;
+#[path = "quant/mxfp4.rs"]
 pub mod mxfp4;
 pub use config_parse::precision;
+#[path = "quant/prequant.rs"]
 pub mod prequant;
+#[path = "quant/quant_ext.rs"]
 pub mod quant_ext;
 pub mod safetensors;
 pub mod source;

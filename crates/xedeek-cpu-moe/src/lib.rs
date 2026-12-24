@@ -21,16 +21,16 @@ pub mod doctor_probe;
 pub mod engine;
 pub mod error;
 mod grouped;
-mod kernel_skeleton;
+mod kernels;
 pub mod mmap;
-mod mxfp4_relu2;
 mod scratch;
-pub mod simd_util;
 pub mod spin_pool;
 pub mod types;
-mod w3a16_avx512;
-mod w4a16_avx512;
-mod w4a16_g32_asym;
+
+pub use kernels::simd_util;
+pub(crate) use kernels::{
+    kernel_skeleton, mxfp4_relu2, w3a16_avx512, w4a16_avx512, w4a16_g32_asym,
+};
 
 pub use doctor_probe::{
     read_cpu_model, run_cpu_doctor_probe, CpuDoctorReport, CpuHostInfo, CpuIsaFlags,

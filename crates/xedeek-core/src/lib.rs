@@ -11,10 +11,13 @@
 )]
 
 // --- v2 Daemon & XDG Configuration API ---
+#[path = "env/calibration.rs"]
 pub mod calibration;
 pub mod daemon_config;
+#[path = "env/hardware_profile.rs"]
 pub mod hardware_profile;
 pub mod model_registry;
+#[path = "env/xdg.rs"]
 pub mod xdg;
 
 // --- Core Model, Quantization & Utility Modules ---
@@ -22,6 +25,7 @@ pub mod arch;
 pub mod config;
 pub mod error;
 pub mod presets_model;
+#[path = "env/probe.rs"]
 pub mod probe;
 pub mod quant;
 pub mod roles;

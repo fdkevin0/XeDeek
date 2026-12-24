@@ -1,5 +1,6 @@
 //! Core [`KernelCatalog`] storage, `.zebin_pack` / `.o` loading, and dispatch sink traits.
 
+pub mod hot_kernels;
 pub mod mock;
 
 use std::collections::HashMap;

@@ -44,7 +44,6 @@ mod ffi;
 pub mod gdn_ops;
 #[path = "ops/gqa64_sink.rs"]
 pub mod gqa64_sink_ops;
-pub mod hot_kernels;
 #[path = "ops/loop_ops.rs"]
 pub mod loop_ops;
 pub mod memory;
@@ -55,22 +54,22 @@ pub mod mla_ops;
 pub mod module;
 #[path = "ops/moe.rs"]
 pub mod moe_ops;
-#[path = "ops/mxfp4.rs"]
+#[path = "ops/quant/mxfp4.rs"]
 pub mod mxfp4_ops;
 #[path = "ops/nemochonk.rs"]
 pub mod nemochonk_ops;
-#[path = "ops/nvfp4.rs"]
+#[path = "ops/quant/nvfp4.rs"]
 pub mod nvfp4_ops;
 #[path = "ops/common.rs"]
 mod ops_common;
 mod pack;
-pub mod unit;
-#[path = "ops/w4a16_g32_asym.rs"]
+#[path = "ops/quant/w4a16_g32_asym.rs"]
 pub mod w4a16_g32_asym_ops;
-#[path = "ops/w4a16.rs"]
+#[path = "ops/quant/w4a16.rs"]
 pub mod w4a16_ops;
 
-pub use pack::{zebin, zebin_pack};
+pub use catalog::hot_kernels;
+pub use pack::{unit, zebin, zebin_pack};
 
 pub use attn_ops::{
     AttnGateType, AttnKernels, GqaDecode256Args, GqaFlashDecodeArgs, GqaSparseDecode256Args,
