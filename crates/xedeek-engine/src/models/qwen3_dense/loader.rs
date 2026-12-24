@@ -13,7 +13,7 @@ use xedeek_l0::{
     PinnedHostBuffer,
 };
 
-use crate::arena_upload::{alloc_arena_slices, check_packed_shape, run_two_pass};
+use crate::arena_upload::{check_packed_shape, run_two_pass};
 use crate::causal_target::{AuxCaptureBuf, DenseNvfp4SeqBuf, DevSlice, MAX_VERIFY_M};
 use crate::composable::plan_to_dense_config;
 use crate::kv::paged::PagedKvDevice;
@@ -25,9 +25,28 @@ use crate::models::loader::{
 use crate::models::nvme_cache::{
     NvmeStateCache, DEFAULT_NVME_CACHE_DISK_GB, DEFAULT_NVME_CACHE_TTL_HOURS, NVME_STAGE_CAP_BYTES,
 };
+use crate::workspace_layout::{define_arena_workspace, ArenaLayout};
 use crate::EngineError;
 
 const DENSE_HD: usize = 128;
+
+define_arena_workspace! {
+    /// Named GPU scratch slices for [`DenseWorkspace`] (exact reservation order).
+    struct Qwen3DenseWsSlices {
+        spec: Qwen3DenseWsSpec,
+        plan: Qwen3DenseWsPlan,
+        fields: {
+            d_residual,
+            d_norm,
+            d_qkv,
+            d_q_rot,
+            d_attn_out,
+            d_mlp_mid,
+            d_mlp_up,
+            d_qkv_planar,
+        }
+    }
+}
 
 /// Loader and runtime configuration for [`super::Qwen3DenseRunner`].
 #[derive(Debug, Clone)]
@@ -398,28 +417,37 @@ impl DenseLoaded {
 
         let (
             ws_arena,
-            [d_residual, d_norm, d_qkv, d_q_rot, d_attn_out, d_mlp_mid, d_mlp_up, d_qkv_planar],
-        ) = alloc_arena_slices(
+            Qwen3DenseWsSlices {
+                d_residual,
+                d_norm,
+                d_qkv,
+                d_q_rot,
+                d_attn_out,
+                d_mlp_mid,
+                d_mlp_up,
+                d_qkv_planar,
+            },
+        ) = Qwen3DenseWsSlices::allocate(
             &ctx,
             DeviceArena::new(),
-            [
-                prefill_chunk_m * hidden * 2,
-                prefill_chunk_m * hidden * 2,
-                prefill_chunk_m * qkv_dim * 2,
-                prefill_chunk_m * q_dim * 2,
-                prefill_chunk_m * q_dim * 2,
-                prefill_chunk_m * max_inter * 2,
-                if tp.need_mlp_up {
+            Qwen3DenseWsSpec {
+                d_residual: prefill_chunk_m * hidden * 2,
+                d_norm: prefill_chunk_m * hidden * 2,
+                d_qkv: prefill_chunk_m * qkv_dim * 2,
+                d_q_rot: prefill_chunk_m * q_dim * 2,
+                d_attn_out: prefill_chunk_m * q_dim * 2,
+                d_mlp_mid: prefill_chunk_m * max_inter * 2,
+                d_mlp_up: if tp.need_mlp_up {
                     prefill_chunk_m * max_inter * 2
                 } else {
                     0
                 },
-                if tp.need_qkv_planar {
+                d_qkv_planar: if tp.need_qkv_planar {
                     prefill_chunk_m * qkv_dim * 2
                 } else {
                     0
                 },
-            ],
+            },
         )?;
         let (d_rope_cos, d_rope_sin) = upload_rope_tables_buf(
             &ctx,

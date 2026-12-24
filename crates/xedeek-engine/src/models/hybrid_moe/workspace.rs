@@ -3,11 +3,39 @@
 use xedeek_core::ModelConfig;
 use xedeek_l0::{DeviceArena, ImmediateList, L0Context, PinnedHostBuffer};
 
-use crate::arena_upload::{opt_slice, reserve_if};
 use crate::causal_target::DevSlice;
 use crate::models::hybrid_moe_exec::MoeDeviceScratch;
 use crate::models::loader::upload_rope_tables_arena;
+use crate::workspace_layout::{define_arena_workspace, ArenaLayout};
 use crate::EngineError;
+
+define_arena_workspace! {
+    /// Named GPU scratch slices for [`HybridMoeWorkspace`] (exact reservation order).
+    struct HybridMoeWsSlices {
+        spec: HybridMoeWsSpec,
+        plan: HybridMoeWsPlan,
+        fields: {
+            d_rope_cos,
+            d_rope_sin,
+            d_residual,
+            d_norm,
+            d_qkv,
+            d_qkv_planar,
+            d_q_rot,
+            d_attn_out,
+            d_moe_mid,
+            d_moe_pair_out,
+            d_y_cpu,
+            d_router_logits,
+            d_router_ids,
+            d_router_wts,
+            d_router_keff,
+            d_hot_slots,
+            d_hot_wts,
+            d_hot_cnt,
+        }
+    }
+}
 
 pub(crate) struct HybridMoeWorkspace {
     pub(crate) arena: DeviceArena,
@@ -42,35 +70,41 @@ impl HybridMoeWorkspace {
         let num_e = cfg.num_experts as usize;
         let rope_bytes = max_ctx * ((cfg.head_dim as usize) / 2) * 4;
 
-        let mut arena = DeviceArena::for_device(ctx);
-        let a_cos = arena.reserve(rope_bytes)?;
-        let a_sin = arena.reserve(rope_bytes)?;
-        let a_res = arena.reserve(max_chunk_m * hidden * 2)?;
-        let a_norm = arena.reserve(max_chunk_m * hidden * 2)?;
-        let a_qkv = arena.reserve(max_chunk_m * qkv_dim * 2)?;
-        let a_qkv_planar = reserve_if(&mut arena, need_qkv_planar, max_chunk_m * qkv_dim * 2)?;
-        let a_qrot = arena.reserve(max_chunk_m * q_dim * 2)?;
-        let a_attn = arena.reserve(max_chunk_m * q_dim * 2)?;
-        let a_mid = arena.reserve(max_chunk_m * top_k * inter * 2)?;
-        let a_pair = arena.reserve(max_chunk_m * top_k * hidden * 2)?;
-        let a_ycpu = arena.reserve(max_chunk_m * hidden * 2)?;
-        let a_rlog = arena.reserve(max_chunk_m * num_e * 4)?;
-        let a_rids = arena.reserve(max_chunk_m * top_k * 4)?;
-        let a_rwts = arena.reserve(max_chunk_m * top_k * 4)?;
-        let a_rkeff = arena.reserve(max_chunk_m * 4)?;
-        let a_hslots = arena.reserve(top_k * 4)?;
-        let a_hwts = arena.reserve(top_k * 4)?;
-        let a_hcnt = arena.reserve(4)?;
-        arena.materialize(ctx)?;
+        let (mut arena, dev) = HybridMoeWsSlices::allocate(
+            ctx,
+            DeviceArena::for_device(ctx),
+            HybridMoeWsSpec {
+                d_rope_cos: rope_bytes,
+                d_rope_sin: rope_bytes,
+                d_residual: max_chunk_m * hidden * 2,
+                d_norm: max_chunk_m * hidden * 2,
+                d_qkv: max_chunk_m * qkv_dim * 2,
+                d_qkv_planar: if need_qkv_planar {
+                    max_chunk_m * qkv_dim * 2
+                } else {
+                    0
+                },
+                d_q_rot: max_chunk_m * q_dim * 2,
+                d_attn_out: max_chunk_m * q_dim * 2,
+                d_moe_mid: max_chunk_m * top_k * inter * 2,
+                d_moe_pair_out: max_chunk_m * top_k * hidden * 2,
+                d_y_cpu: max_chunk_m * hidden * 2,
+                d_router_logits: max_chunk_m * num_e * 4,
+                d_router_ids: max_chunk_m * top_k * 4,
+                d_router_wts: max_chunk_m * top_k * 4,
+                d_router_keff: max_chunk_m * 4,
+                d_hot_slots: top_k * 4,
+                d_hot_wts: top_k * 4,
+                d_hot_cnt: 4,
+            },
+        )?;
 
-        let d_rope_cos = DevSlice::from_alloc(&arena, a_cos)?;
-        let d_rope_sin = DevSlice::from_alloc(&arena, a_sin)?;
         upload_rope_tables_arena(
             ctx,
             &mut arena,
             list,
-            d_rope_cos,
-            d_rope_sin,
+            dev.d_rope_cos,
+            dev.d_rope_sin,
             max_ctx,
             cfg.head_dim as usize,
             cfg.rope_theta,
@@ -81,26 +115,26 @@ impl HybridMoeWorkspace {
 
         let vram_bytes = arena.total_allocated_bytes() as u64;
         let moe = MoeDeviceScratch {
-            d_moe_mid: DevSlice::from_alloc(&arena, a_mid)?,
-            d_moe_pair_out: DevSlice::from_alloc(&arena, a_pair)?,
-            d_y_cpu: DevSlice::from_alloc(&arena, a_ycpu)?,
-            d_router_ids: DevSlice::from_alloc(&arena, a_rids)?,
-            d_router_wts: DevSlice::from_alloc(&arena, a_rwts)?,
-            d_router_keff: DevSlice::from_alloc(&arena, a_rkeff)?,
-            d_hot_slots: DevSlice::from_alloc(&arena, a_hslots)?,
-            d_hot_wts: DevSlice::from_alloc(&arena, a_hwts)?,
-            d_hot_cnt: DevSlice::from_alloc(&arena, a_hcnt)?,
+            d_moe_mid: dev.d_moe_mid,
+            d_moe_pair_out: dev.d_moe_pair_out,
+            d_y_cpu: dev.d_y_cpu,
+            d_router_ids: dev.d_router_ids,
+            d_router_wts: dev.d_router_wts,
+            d_router_keff: dev.d_router_keff,
+            d_hot_slots: dev.d_hot_slots,
+            d_hot_wts: dev.d_hot_wts,
+            d_hot_cnt: dev.d_hot_cnt,
         };
         Ok(Self {
-            d_rope_cos,
-            d_rope_sin,
-            d_residual: DevSlice::from_alloc(&arena, a_res)?,
-            d_norm: DevSlice::from_alloc(&arena, a_norm)?,
-            d_qkv: DevSlice::from_alloc(&arena, a_qkv)?,
-            d_qkv_planar: opt_slice(&arena, a_qkv_planar)?,
-            d_q_rot: DevSlice::from_alloc(&arena, a_qrot)?,
-            d_attn_out: DevSlice::from_alloc(&arena, a_attn)?,
-            d_router_logits: DevSlice::from_alloc(&arena, a_rlog)?,
+            d_rope_cos: dev.d_rope_cos,
+            d_rope_sin: dev.d_rope_sin,
+            d_residual: dev.d_residual,
+            d_norm: dev.d_norm,
+            d_qkv: dev.d_qkv,
+            d_qkv_planar: dev.d_qkv_planar,
+            d_q_rot: dev.d_q_rot,
+            d_attn_out: dev.d_attn_out,
+            d_router_logits: dev.d_router_logits,
             moe,
             arena,
             vram_bytes,

@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use bytemuck::cast_slice;
 use xedeek_core::quant::mxfp4::Mxfp4G32Spec;
-use xedeek_core::{ModelFamily, NemoChonkFfnKind, NemoChonkMixerKind, TensorDType};
+use xedeek_core::{ModelConfig, ModelFamily, NemoChonkFfnKind, NemoChonkMixerKind, TensorDType};
 use xedeek_cpu_moe::CpuMoeEngine;
 use xedeek_hf::{
     inspect_model_path, load_conv1d_tap_major_f32, load_fused_qkv_q8_padded_k, load_linear,
@@ -18,16 +18,17 @@ use xedeek_l0::{
     DEFAULT_ARENA_ALIGNMENT,
 };
 
-use crate::arena_upload::{alloc_arena_vec, run_two_pass, WeightPass};
+use crate::arena_upload::{run_two_pass, WeightPass};
 use crate::causal_target::DevSlice;
 use crate::flash_next::prep::budget::compute_auto_vram_cap_bytes;
 use crate::flash_next::verify::mtp_k::MtpAdaptiveKController;
-use crate::linear_dispatch::WeightQuant;
+use crate::linear_dispatch::{LinearWeight, WeightQuant};
 use crate::lm_head::LmHeadDevice;
 use crate::policy::hot_order::{
     hot_order_cache_path, seed_layer_hot_order, try_load_persisted_hot_order, PersistedHotOrder,
 };
 use crate::policy::{ExpertResidencyConfig, ExpertResidencyTracker};
+use crate::workspace_layout::{define_arena_workspace, ArenaPlanner};
 use crate::EngineError;
 
 use super::state::{
@@ -418,619 +419,49 @@ fn load_moe_weights(
     })
 }
 
-impl NemoChonkTarget {
-    /// Loads a Mistral 5 (`NemoChonk`) HuggingFace Safetensors directory into hybrid VRAM + host RAM.
-    pub fn load(hf_dir: &Path, opts: &NemoChonkLoadOptions) -> Result<Self, EngineError> {
-        let t0 = Instant::now();
-        let model_name = hf_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("nemochonk-nano")
-            .to_string();
-
-        let manifest = inspect_model_path(hf_dir)?;
-        let source = CheckpointSource::open(hf_dir)?;
-        let loader = source.as_safetensors().ok_or_else(|| {
-            EngineError::Runtime(
-                "NemoChonkRunner does not support GGUF checkpoints (Safetensors directory required)"
-                    .into(),
-            )
-        })?;
-        let mut cfg = manifest.config;
-        cfg.validate()?;
-        if cfg.family != ModelFamily::NemoChonk {
-            return Err(EngineError::Runtime(format!(
-                "NemoChonkRunner requires ModelFamily::NemoChonk (got {:?})",
-                cfg.family
-            )));
+define_arena_workspace! {
+    /// Per-GDP-layer recurrent state slices inside `state_arena`.
+    struct GdpStateSlices {
+        spec: GdpStateSpec,
+        plan: GdpStatePlan,
+        fields: {
+            conv_state,
+            rec_state,
         }
-        cfg.normalize_active_vocab();
+    }
+}
 
-        let nc = cfg.nemochonk;
-        let dim = cfg.hidden_size as usize;
-        let dense_inter = cfg.intermediate_size as usize;
-        let moe_inter = cfg.moe_intermediate_size as usize;
-        let latent = nc.moe_latent_dim as usize;
-        let n_heads = cfg.num_attention_heads as usize;
-        let head_dim = cfg.head_dim as usize;
-        let gdp_heads = nc.gdp_num_heads as usize;
-        let idx_heads = nc.dsa_idx_heads as usize;
-        let idx_dim = nc.dsa_idx_head_dim as usize;
-        let num_experts = cfg.num_experts as usize;
-        let top_k = cfg.num_experts_per_tok as usize;
-        let num_blocks = nc.num_blocks as usize;
-        let active_blocks = &nc.blocks[..num_blocks];
-        let num_dsa = active_blocks
-            .iter()
-            .filter(|b| matches!(b.mixer, NemoChonkMixerKind::Dsa))
-            .count();
-        let num_gdp = num_blocks.saturating_sub(num_dsa);
-        let num_moe = active_blocks
-            .iter()
-            .filter(|b| matches!(b.ffn, NemoChonkFfnKind::Moe))
-            .count();
-        let max_ctx = opts.max_ctx.clamp(16, cfg.max_position_embeddings as usize);
-        let prefill_chunk_m = opts.prefill_chunk_m.clamp(1, NEMOCHONK_PREFILL_CHUNK_M);
-        let has_mtp =
-            opts.load_mtp && manifest.has_embedded_mtp && loader.has("mtp_layers.0.gate.weight");
-        let total_dsa = num_dsa + usize::from(has_mtp);
-
-        let ctx = L0Context::new()?;
-        let mut runtime = L0Runtime::new(ctx.clone());
-        let catalog = KernelCatalog::load_units_from_dir(
-            &ctx,
-            &opts.kernels_dir,
-            &[
-                KernelUnit::GatedDeltanet,
-                KernelUnit::NormsRope,
-                KernelUnit::EmbedSample,
-                KernelUnit::MoeW4a16,
-                KernelUnit::Mxfp4,
-                KernelUnit::NemoChonk,
-            ],
-        )?;
-
-        // 1. Embeddings stay in host RAM (`1.50 GiB`, `0 B` VRAM).
-        let (_, embed_tokens_f16) = load_tensor_f16_bytes(loader, "tok_embeddings.weight")?;
-
-        // 2. LM head (`output.weight` -> Q8_0 with FP32 logits; `max_batch=4` when MTP enabled).
-        let lm_packed = load_linear(loader, "output", TensorDType::Q8_0, (1, 1))?;
-        let lm_max_batch = if has_mtp { NEMOCHONK_MTP_MAX_K + 1 } else { 1 };
-        let lm_head = {
-            let list = runtime.compute()?;
-            LmHeadDevice::load_from_packed(&ctx, list, &lm_packed, lm_max_batch)?
-        };
-        drop(lm_packed);
-
-        // 3. Allocate state arena (32 GDP conv+rec states + (8 + mtp) DSA planar FP16 KV + IK caches).
-        let gdp_conv_bytes = 4 * gdp_heads * 704 * 2;
-        let gdp_rec_bytes = gdp_heads * 64 * 128 * 4;
-        let dsa_kv_bytes = max_ctx * head_dim * 2;
-        let dsa_ik_bytes = max_ctx * idx_dim * 2;
-
-        let mut state_sizes = Vec::with_capacity(num_gdp * 2 + total_dsa * 3);
-        for _ in 0..num_gdp {
-            state_sizes.push(gdp_conv_bytes);
-            state_sizes.push(gdp_rec_bytes);
+define_arena_workspace! {
+    /// Per-DSA-layer KV and Lightning Indexer K cache slices inside `state_arena`.
+    struct DsaStateSlices {
+        spec: DsaStateSpec,
+        plan: DsaStatePlan,
+        fields: {
+            k_cache,
+            v_cache,
+            ik_cache,
         }
-        for _ in 0..total_dsa {
-            state_sizes.push(dsa_kv_bytes);
-            state_sizes.push(dsa_kv_bytes);
-            state_sizes.push(dsa_ik_bytes);
+    }
+}
+
+define_arena_workspace! {
+    /// Per-GDP-layer MTP verify snapshot slices inside `ws_arena`.
+    struct GdpSnapSlices {
+        spec: GdpSnapSpec,
+        plan: GdpSnapPlan,
+        fields: {
+            conv,
+            rec,
         }
-        let (mut state_arena, state_slices) =
-            alloc_arena_vec(&ctx, DeviceArena::new(), &state_sizes)?;
-        {
-            let list = runtime.compute()?;
-            state_arena.for_each_slab_mut(|slab| list.fill_zero(slab, None, &[]))?;
-            list.synchronize()?;
-        }
+    }
+}
 
-        // 4. Allocate workspace arena.
-        let max_qkv_dim = (gdp_heads * 704).max(n_heads * head_dim + 2 * head_dim);
-        let max_mixer_mid = (gdp_heads * 64).max(n_heads * head_dim);
-        let max_groups = (prefill_chunk_m * top_k).min(num_experts);
-        let grp_stride = prefill_chunk_m;
-        let mut ws_sizes = vec![
-            prefill_chunk_m * dim * 2,                            // d_embed
-            prefill_chunk_m * 3 * dim * 4,                        // d_streams (FP32)
-            prefill_chunk_m * dim * 2,                            // d_attn_in
-            prefill_chunk_m * dim * 2,                            // d_shortcut_in
-            prefill_chunk_m * dim * 2,                            // d_ffn_in
-            prefill_chunk_m * max_qkv_dim * 2,                    // d_qkv
-            prefill_chunk_m * (gdp_heads * 704) * 2,              // d_qkv_conv
-            prefill_chunk_m * (gdp_heads * 68) * 2,               // d_dbg
-            prefill_chunk_m * max_mixer_mid * 2,                  // d_mixer_mid
-            prefill_chunk_m * dim * 2,                            // d_mixer_out
-            prefill_chunk_m * dim * 2,                            // d_idx_q_norm
-            prefill_chunk_m * idx_heads * idx_dim * 2,            // d_idx_q
-            prefill_chunk_m * idx_dim * 2,                        // d_idx_k_raw
-            prefill_chunk_m * idx_heads.next_multiple_of(16) * 2, // d_idx_w
-            prefill_chunk_m * max_ctx * 4,                        // d_idx_scores
-            prefill_chunk_m * (nc.dsa_topk as usize) * 4,         // d_idx_topk
-            NEMOCHONK_DSA_MAX_SPLITS * n_heads * head_dim * 4,    // d_dsa_part_o
-            NEMOCHONK_DSA_MAX_SPLITS * n_heads * 2 * 4,           // d_dsa_part_ml
-            prefill_chunk_m * dense_inter * 2,                    // d_dense_mid
-            prefill_chunk_m * moe_inter * 2,                      // d_shared_mid
-            prefill_chunk_m * dim * 2,                            // d_shared_out
-            prefill_chunk_m * latent * 2,                         // d_latent_in
-            prefill_chunk_m * latent * 2,                         // d_latent_out
-            prefill_chunk_m * latent * 2,                         // d_latent_norm
-            prefill_chunk_m * dim * 2,                            // d_routed_out
-            prefill_chunk_m * latent * 2,                         // d_y_cpu
-            prefill_chunk_m * top_k * 4,                          // d_router_ids
-            prefill_chunk_m * top_k * 4,                          // d_router_wts
-            NEMOCHONK_MAX_TOPK * 4,                               // d_hot_ids
-            NEMOCHONK_MAX_TOPK * 4,                               // d_hot_wts
-            prefill_chunk_m * top_k * moe_inter * 2,              // d_moe_mid
-            prefill_chunk_m * top_k * latent * 2,                 // d_moe_pair_out
-            max_groups * 4,                                       // d_grp_slots
-            max_groups * 4,                                       // d_grp_cnt
-            max_groups * grp_stride * 4,                          // d_grp_tok_ids
-            max_groups * grp_stride * 4,                          // d_grp_pair_ids
-            max_groups * grp_stride * 4,                          // d_grp_wts
-            prefill_chunk_m * 4,                                  // d_tok_cnt
-            prefill_chunk_m * top_k * 4,                          // d_tok_pair_ids
-            prefill_chunk_m * dim * 2,                            // d_mtp_x
-            prefill_chunk_m * dim * 2,                            // d_mtp_res
-            prefill_chunk_m * dim * 2,                            // d_mtp_h_a
-            dim * 2,                                              // d_mtp_h_b
-            prefill_chunk_m * dim * 2,                            // d_last_h
-        ];
-        let snap_base = ws_sizes.len();
-        if has_mtp && num_gdp > 0 {
-            for _ in 0..num_gdp {
-                ws_sizes.push(gdp_conv_bytes);
-                ws_sizes.push(NEMOCHONK_MTP_MAX_K * gdp_rec_bytes);
-            }
-        }
-        let (ws_arena, ws_slices) = alloc_arena_vec(&ctx, DeviceArena::new(), &ws_sizes)?;
-        let [d_embed, d_streams, d_attn_in, d_shortcut_in, d_ffn_in, d_qkv, d_qkv_conv, d_dbg, d_mixer_mid, d_mixer_out, d_idx_q_norm, d_idx_q, d_idx_k_raw, d_idx_w, d_idx_scores, d_idx_topk, d_dsa_part_o, d_dsa_part_ml, d_dense_mid, d_shared_mid, d_shared_out, d_latent_in, d_latent_out, d_latent_norm, d_routed_out, d_y_cpu, d_router_ids, d_router_wts, d_hot_ids, d_hot_wts, d_moe_mid, d_moe_pair_out, d_grp_slots, d_grp_cnt, d_grp_tok_ids, d_grp_pair_ids, d_grp_wts, d_tok_cnt, d_tok_pair_ids, d_mtp_x, d_mtp_res, d_mtp_h_a, d_mtp_h_b, d_last_h]: [DevSlice; 44] =
-            ws_slices[..snap_base].try_into().map_err(|_| {
-                EngineError::Runtime("workspace slice count mismatch".into())
-            })?;
-        let (d_gdp_conv_snaps, d_gdp_rec_snaps) = if has_mtp && num_gdp > 0 {
-            let mut conv_snaps = Vec::with_capacity(num_gdp);
-            let mut rec_snaps = Vec::with_capacity(num_gdp);
-            for i in 0..num_gdp {
-                conv_snaps.push(ws_slices[snap_base + i * 2]);
-                rec_snaps.push(ws_slices[snap_base + i * 2 + 1]);
-            }
-            (conv_snaps, rec_snaps)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-
-        // 5. Compute exact dense weight VRAM footprint to auto-size `hot_cap` cleanly.
-        let mut dense_bytes = align_up(12) + align_up(dim * 4);
-        for &blk in nc.blocks.iter().take(num_blocks) {
-            dense_bytes += 3 * align_up(12) + align_up(dim * 4);
-            match blk.mixer {
-                NemoChonkMixerKind::Gdp => {
-                    dense_bytes += q8_linear_bytes(gdp_heads * 704, dim)
-                        + q8_linear_bytes(gdp_heads * 68, dim)
-                        + align_up(4 * gdp_heads * 704 * 4)
-                        + 2 * align_up(gdp_heads * 4)
-                        + align_up(gdp_heads * 64 * 4)
-                        + q8_linear_bytes(dim, gdp_heads * 64);
-                }
-                NemoChonkMixerKind::Dsa => {
-                    let q_dim = n_heads * head_dim;
-                    dense_bytes += q8_linear_bytes(q_dim + 2 * head_dim, dim)
-                        + q8_linear_bytes(dim, q_dim)
-                        + 2 * align_up(dim * 4)
-                        + 2 * align_up(idx_dim * 4)
-                        + q8_linear_bytes(idx_heads * idx_dim, dim)
-                        + q8_linear_bytes(idx_dim, dim)
-                        + q8_linear_bytes(idx_heads.next_multiple_of(16), dim);
-                }
-            }
-            match blk.ffn {
-                NemoChonkFfnKind::None => {}
-                NemoChonkFfnKind::Dense => {
-                    dense_bytes += 3 * align_up(12)
-                        + align_up(dim * 4)
-                        + q8_linear_bytes(dense_inter, dim)
-                        + q8_linear_bytes(dim, dense_inter);
-                }
-                NemoChonkFfnKind::Moe => {
-                    dense_bytes += 4 * align_up(12)
-                        + 2 * align_up(dim * 4)
-                        + align_up(num_experts * dim * 2)
-                        + align_up(num_experts * 4)
-                        + q8_linear_bytes(latent, dim)
-                        + align_up(latent * 4)
-                        + q8_linear_bytes(dim, latent)
-                        + q8_linear_bytes(moe_inter, dim)
-                        + q8_linear_bytes(dim, moe_inter);
-                }
-            }
-        }
-        if has_mtp {
-            let q_dim = n_heads * head_dim;
-            dense_bytes += 6 * align_up(dim * 4)
-                + 2 * q8_linear_bytes(dim, dim)
-                + q8_linear_bytes(q_dim + 2 * head_dim, dim)
-                + q8_linear_bytes(dim, q_dim)
-                + 2 * align_up(dim * 4)
-                + 2 * align_up(idx_dim * 4)
-                + q8_linear_bytes(idx_heads * idx_dim, dim)
-                + q8_linear_bytes(idx_dim, dim)
-                + q8_linear_bytes(idx_heads.next_multiple_of(16), dim)
-                + align_up(num_experts * dim * 2)
-                + align_up(num_experts * 4)
-                + q8_linear_bytes(latent, dim)
-                + align_up(latent * 4)
-                + q8_linear_bytes(dim, latent)
-                + q8_linear_bytes(moe_inter, dim)
-                + q8_linear_bytes(dim, moe_inter);
-        }
-
-        let w1_qw_b = Mxfp4G32Spec::qweight_u32_count(moe_inter, latent) * 4;
-        let w1_sc_b = Mxfp4G32Spec::scale_u8_count(moe_inter, latent);
-        let w2_qw_b = Mxfp4G32Spec::qweight_u32_count(latent, moe_inter) * 4;
-        let w2_sc_b = Mxfp4G32Spec::scale_u8_count(latent, moe_inter);
-        let one_expert_bytes = w1_qw_b + w1_sc_b + w2_qw_b + w2_sc_b;
-
-        let global_mem = usize::try_from(ctx.device_info().total_vram_bytes).unwrap_or(usize::MAX);
-        let vram_cap_bytes = compute_auto_vram_cap_bytes(
-            global_mem,
-            global_mem,
-            opts.vram_headroom_bytes,
-            opts.vram_cap_bytes
-                .map_or(0, |b| usize::try_from(b).unwrap_or(usize::MAX)),
-            0,
-        ) as u64;
-        let fixed_vram = lm_head.vram_bytes()
-            + (state_arena.total_reserved_bytes() + ws_arena.total_reserved_bytes() + dense_bytes)
-                as u64
-            + (128 * 1024 * 1024);
-        let per_slot_all_layers = (num_moe * one_expert_bytes) as u64;
-        let auto_hot_cap = if num_moe == 0 || per_slot_all_layers == 0 {
-            num_experts
-        } else {
-            ((vram_cap_bytes.saturating_sub(fixed_vram)) / per_slot_all_layers) as usize
-        }
-        .min(num_experts);
-        let hot_cap = opts
-            .hot_experts_per_layer
-            .map_or(auto_hot_cap, |req| req.min(num_experts));
-
-        let hot_order_path = opts
-            .kv_cache_dir
-            .as_deref()
-            .filter(|_| num_moe > 0 && hot_cap > 0 && hot_cap < num_experts)
-            .map(|d| hot_order_cache_path(d, &manifest.fingerprint));
-        let persisted = hot_order_path
-            .as_deref()
-            .and_then(|p| try_load_persisted_hot_order(p, num_moe, num_experts));
-        let mut residency = ExpertResidencyTracker::new(ExpertResidencyConfig {
-            num_layers: num_moe.max(1) as u32,
-            num_experts: num_experts as u32,
-            hot_capacity: hot_cap as u32,
-            ..ExpertResidencyConfig::default()
-        })
-        .map_err(|e| EngineError::Runtime(format!("ExpertResidencyTracker::new failed: {e}")))?;
-        if let Some(counts) = persisted.as_ref().and_then(|p| p.counts_by_eid.as_deref()) {
-            residency.seed_lifetime_counts(counts, 10_000_000);
-        }
-
-        tracing::info!(
-            model = %model_name,
-            num_blocks,
-            num_gdp,
-            num_dsa,
-            num_moe,
-            has_mtp,
-            hot_cap,
-            num_experts,
-            persisted_hot_order = persisted.is_some(),
-            vram_cap_gib = format_args!("{:.2}", vram_cap_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
-            "loading NemoChonk-Nano hybrid MXFP4_G32 weights"
-        );
-
-        // 6. Two-pass weight reserve & streaming upload.
-        let mut cold_layers: Vec<Option<ColdMxfp4Layer>> = (0..num_moe).map(|_| None).collect();
-        let mut mtp_cold: Option<ColdMxfp4Layer> = None;
-
-        let tp = {
-            let list = runtime.compute()?;
-            run_two_pass(&ctx, list, DeviceArena::new(), Some(&source), (1, 1), |p| {
-                let readout_w = p.custom_bytes(12, || {
-                    let v = load_static_read_w(loader, "wide_residual_readout.read_logit")?;
-                    Ok(cast_slice(&v).to_vec())
-                })?;
-                let final_norm = p.norm("norm.weight", false, dim)?;
-
-                let mut blocks = Vec::with_capacity(num_blocks);
-                let mut gdp_idx = 0usize;
-                let mut dsa_idx = 0usize;
-                let mut moe_idx = 0usize;
-
-                for b in 0..num_blocks {
-                    let blk = nc.blocks[b];
-                    let mp = format!("layers.{}", blk.mixer_sublayer);
-                    let fp = format!("layers.{}", blk.ffn_sublayer);
-
-                    let attn_conn = load_wide_conn(
-                        p,
-                        loader,
-                        &format!("{mp}.attention_connection"),
-                        nc.wide_residual_max_forget,
-                    )?;
-                    let attn_norm = p.norm(&format!("{mp}.attention_norm.weight"), false, dim)?;
-
-                    let (gdp, dsa) = match blk.mixer {
-                        NemoChonkMixerKind::Gdp => {
-                            let ap = format!("{mp}.attention");
-                            let wqkv =
-                                p.custom_packed(WeightQuant::Q8G128, gdp_heads * 704, dim, || {
-                                    Ok(load_fused_qkv_q8_padded_k(
-                                        loader,
-                                        &format!("{ap}.wq"),
-                                        &format!("{ap}.wk"),
-                                        &format!("{ap}.wv"),
-                                        dim,
-                                    )?)
-                                })?;
-                            let w_dbg =
-                                p.custom_packed(WeightQuant::Q8G128, gdp_heads * 68, dim, || {
-                                    Ok(load_fused_qkv_q8_padded_k(
-                                        loader,
-                                        &format!("{ap}.w_decay"),
-                                        &format!("{ap}.w_beta"),
-                                        &format!("{ap}.wo_gate"),
-                                        dim,
-                                    )?)
-                                })?;
-                            let qkv_conv_w = p.custom_bytes(4 * gdp_heads * 704 * 4, || {
-                                load_fused_gdp_conv_w(loader, &ap)
-                            })?;
-                            let a_log = p.f32(&format!("{ap}.decay.A_log"), gdp_heads)?;
-                            let dt_bias = p.f32(&format!("{ap}.decay.dt_bias"), gdp_heads)?;
-                            let o_norm =
-                                p.norm(&format!("{ap}.o_norm.weight"), false, gdp_heads * 64)?;
-                            let wo = p.linear_fixed(
-                                &format!("{ap}.wo"),
-                                WeightQuant::Q8G128,
-                                TensorDType::Q8_0,
-                                dim,
-                                gdp_heads * 64,
-                            )?;
-                            let conv_state = state_slices[gdp_idx * 2];
-                            let rec_state = state_slices[gdp_idx * 2 + 1];
-                            gdp_idx += 1;
-                            (
-                                Some(GdpWeights {
-                                    wqkv,
-                                    w_dbg,
-                                    qkv_conv_w,
-                                    a_log,
-                                    dt_bias,
-                                    o_norm,
-                                    wo,
-                                    conv_state,
-                                    rec_state,
-                                }),
-                                None,
-                            )
-                        }
-                        NemoChonkMixerKind::Dsa => {
-                            let base = num_gdp * 2 + dsa_idx * 3;
-                            dsa_idx += 1;
-                            let dsa_w = load_dsa_weights(
-                                p,
-                                loader,
-                                &format!("{mp}.attention"),
-                                dim,
-                                n_heads,
-                                head_dim,
-                                idx_heads,
-                                idx_dim,
-                                state_slices[base],
-                                state_slices[base + 1],
-                                state_slices[base + 2],
-                            )?;
-                            (None, Some(dsa_w))
-                        }
-                    };
-
-                    let (ffn_conn, ffn_norm, dense_ffn, moe) = match blk.ffn {
-                        NemoChonkFfnKind::None => (None, DevSlice::null(), None, None),
-                        NemoChonkFfnKind::Dense => {
-                            let fc = load_wide_conn(
-                                p,
-                                loader,
-                                &format!("{fp}.ffn_connection"),
-                                nc.wide_residual_max_forget,
-                            )?;
-                            let fn_w = p.norm(&format!("{fp}.ffn_norm.weight"), false, dim)?;
-                            let w1 = p.linear_fixed(
-                                &format!("{fp}.ffn.ffn.w1"),
-                                WeightQuant::Q8G128,
-                                TensorDType::Q8_0,
-                                dense_inter,
-                                dim,
-                            )?;
-                            let w2 = p.linear_fixed(
-                                &format!("{fp}.ffn.ffn.w2"),
-                                WeightQuant::Q8G128,
-                                TensorDType::Q8_0,
-                                dim,
-                                dense_inter,
-                            )?;
-                            (Some(fc), fn_w, Some(DenseFfnWeights { w1, w2 }), None)
-                        }
-                        NemoChonkFfnKind::Moe => {
-                            let fc = load_wide_conn(
-                                p,
-                                loader,
-                                &format!("{fp}.ffn_connection"),
-                                nc.wide_residual_max_forget,
-                            )?;
-                            let fn_w = p.norm(&format!("{fp}.ffn_norm.weight"), false, dim)?;
-                            let cur_moe = moe_idx;
-                            moe_idx += 1;
-                            let mw = load_moe_weights(
-                                p,
-                                loader,
-                                &fp,
-                                true,
-                                cur_moe,
-                                dim,
-                                latent,
-                                moe_inter,
-                                num_experts,
-                                hot_cap,
-                                Some(&mut residency),
-                                persisted.as_ref(),
-                                &mut cold_layers[cur_moe],
-                            )?;
-                            (Some(fc), fn_w, None, Some(mw))
-                        }
-                    };
-
-                    blocks.push(NemoChonkBlockWeights {
-                        mixer_kind: blk.mixer,
-                        ffn_kind: blk.ffn,
-                        attn_conn,
-                        attn_norm,
-                        gdp,
-                        dsa,
-                        ffn_conn,
-                        ffn_norm,
-                        dense_ffn,
-                        moe,
-                    });
-                }
-
-                // Optional embedded Depth-3 MoE MTP layer (`mtp_layers.0`).
-                let mtp_dev = if has_mtp {
-                    let norm_e = p.norm("mtp_norm_e.weight", false, dim)?;
-                    let norm_h = p.norm("mtp_norm_h.weight", false, dim)?;
-                    let linear_e = p.custom_packed(WeightQuant::Q8G128, dim, dim, || {
-                        let (_, full) = loader.load_f32("mtp_linear.weight")?;
-                        if full.len() != 2 * dim * dim {
-                            return Err(EngineError::Runtime(format!(
-                                "mtp_linear.weight expected {} elements, got {}",
-                                2 * dim * dim,
-                                full.len()
-                            )));
-                        }
-                        let mut we = vec![0.0f32; dim * dim];
-                        for r in 0..dim {
-                            we[r * dim..(r + 1) * dim]
-                                .copy_from_slice(&full[r * 2 * dim..r * 2 * dim + dim]);
-                        }
-                        Ok(pack_f32_linear(&we, dim, dim, TensorDType::Q8_0)?)
-                    })?;
-                    let linear_h = p.custom_packed(WeightQuant::Q8G128, dim, dim, || {
-                        let (_, full) = loader.load_f32("mtp_linear.weight")?;
-                        if full.len() != 2 * dim * dim {
-                            return Err(EngineError::Runtime(format!(
-                                "mtp_linear.weight expected {} elements, got {}",
-                                2 * dim * dim,
-                                full.len()
-                            )));
-                        }
-                        let mut wh = vec![0.0f32; dim * dim];
-                        for r in 0..dim {
-                            wh[r * dim..(r + 1) * dim]
-                                .copy_from_slice(&full[r * 2 * dim + dim..(r + 1) * 2 * dim]);
-                        }
-                        Ok(pack_f32_linear(&wh, dim, dim, TensorDType::Q8_0)?)
-                    })?;
-                    let out_norm = p.norm("mtp_norm.weight", false, dim)?;
-                    let attn_norm = p.norm("mtp_layers.0.attention_norm.weight", false, dim)?;
-                    let base = num_gdp * 2 + num_dsa * 3;
-                    let dsa_w = load_dsa_weights(
-                        p,
-                        loader,
-                        "mtp_layers.0.attention",
-                        dim,
-                        n_heads,
-                        head_dim,
-                        idx_heads,
-                        idx_dim,
-                        state_slices[base],
-                        state_slices[base + 1],
-                        state_slices[base + 2],
-                    )?;
-                    let ffn_norm = p.norm("mtp_layers.0.ffn_norm.weight", false, dim)?;
-                    let moe_w = load_moe_weights(
-                        p,
-                        loader,
-                        "mtp_layers.0",
-                        false,
-                        usize::MAX,
-                        dim,
-                        latent,
-                        moe_inter,
-                        num_experts,
-                        0,
-                        None,
-                        None,
-                        &mut mtp_cold,
-                    )?;
-                    Some((
-                        norm_e, norm_h, linear_e, linear_h, out_norm, attn_norm, dsa_w, ffn_norm,
-                        moe_w,
-                    ))
-                } else {
-                    None
-                };
-
-                Ok((readout_w, final_norm, blocks, mtp_dev))
-            })?
-        };
-
-        let weight_arena = tp.arena;
-        let (readout_w, final_norm, blocks, mtp_parts) = tp.value;
-        let cold_layers: Vec<ColdMxfp4Layer> = cold_layers
-            .into_iter()
-            .enumerate()
-            .map(|(i, c)| {
-                c.ok_or_else(|| {
-                    EngineError::Runtime(format!("missing loaded cold MXFP4 layer {i}"))
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mtp = match mtp_parts {
-            Some((norm_e, norm_h, linear_e, linear_h, out_norm, attn_norm, dsa, ffn_norm, moe)) => {
-                let cold = mtp_cold.ok_or_else(|| {
-                    EngineError::Runtime("missing loaded MTP cold MXFP4 layer".into())
-                })?;
-                Some(MtpLayerDevice {
-                    norm_e,
-                    norm_h,
-                    linear_e,
-                    linear_h,
-                    out_norm,
-                    attn_norm,
-                    dsa,
-                    ffn_norm,
-                    moe,
-                    cold,
-                })
-            }
-            None => None,
-        };
-
-        // 7. CPU MoE engine + pinned host staging buffers.
-        let cpu_engine = CpuMoeEngine::new(opts.cpu_threads);
-
-        let grp_meta_bytes = (max_groups * 2
-            + max_groups * grp_stride * 3
-            + prefill_chunk_m
-            + prefill_chunk_m * top_k)
-            * 4;
-        let ev_pool = EventPool::new(&ctx, 4)?;
-        let ev_route = ev_pool.create_event()?;
-        let ev_hot_moe = ev_pool.create_event()?;
-        let ev_promo = ev_pool.create_event()?;
-
-        let ws = NemoChonkWorkspace {
+define_arena_workspace! {
+    /// Named device scratch slices for [`NemoChonkWorkspace`] (exact reservation order).
+    struct NemoChonkWsSlices {
+        spec: NemoChonkWsSpec,
+        plan: NemoChonkWsPlan,
+        fields: {
             d_embed,
             d_streams,
             d_attn_in,
@@ -1075,27 +506,965 @@ impl NemoChonkTarget {
             d_mtp_h_a,
             d_mtp_h_b,
             d_last_h,
-            d_gdp_conv_snaps,
-            d_gdp_rec_snaps,
-            h_embed_stage: PinnedHostBuffer::alloc_aligned(&ctx, prefill_chunk_m.max(6) * dim * 2)?,
-            h_router_ids: PinnedHostBuffer::alloc_aligned(&ctx, prefill_chunk_m * top_k * 4)?,
-            h_router_wts: PinnedHostBuffer::alloc_aligned(&ctx, prefill_chunk_m * top_k * 4)?,
-            h_latent_in: PinnedHostBuffer::alloc_aligned(&ctx, prefill_chunk_m * latent * 2)?,
-            h_y_cpu: PinnedHostBuffer::alloc_aligned(&ctx, prefill_chunk_m * latent * 2)?,
-            h_hot_ids: PinnedHostBuffer::alloc_aligned(&ctx, NEMOCHONK_MAX_TOPK * 4)?,
-            h_hot_wts: PinnedHostBuffer::alloc_aligned(&ctx, NEMOCHONK_MAX_TOPK * 4)?,
-            h_grp_meta: PinnedHostBuffer::alloc_aligned(&ctx, grp_meta_bytes.max(256))?,
-            h_promo_stage: PinnedHostBuffer::alloc_aligned(&ctx, one_expert_bytes.max(256))?,
-            h_gdp_ckpt_stage: PinnedHostBuffer::alloc_aligned(
-                &ctx,
-                gdp_rec_bytes.max(gdp_conv_bytes).max(256),
-            )?,
-            _ev_pool: ev_pool,
-            ev_route,
-            ev_hot_moe,
-            ev_promo,
+        }
+    }
+}
+
+/// Derived architectural dimensions for NemoChonk loading and arena planning.
+#[derive(Debug, Clone, Copy)]
+struct NemoChonkDims {
+    dim: usize,
+    dense_inter: usize,
+    moe_inter: usize,
+    latent: usize,
+    n_heads: usize,
+    head_dim: usize,
+    gdp_heads: usize,
+    idx_heads: usize,
+    idx_dim: usize,
+    dsa_topk: usize,
+    num_experts: usize,
+    top_k: usize,
+    num_blocks: usize,
+    num_dsa: usize,
+    num_gdp: usize,
+    num_moe: usize,
+    max_ctx: usize,
+    prefill_chunk_m: usize,
+    has_mtp: bool,
+    wide_residual_max_forget: f32,
+}
+
+impl NemoChonkDims {
+    fn from_config(cfg: &ModelConfig, opts: &NemoChonkLoadOptions, has_mtp: bool) -> Self {
+        let nc = cfg.nemochonk;
+        let num_blocks = nc.num_blocks as usize;
+        let active_blocks = &nc.blocks[..num_blocks];
+        let num_dsa = active_blocks
+            .iter()
+            .filter(|b| matches!(b.mixer, NemoChonkMixerKind::Dsa))
+            .count();
+        let num_gdp = num_blocks.saturating_sub(num_dsa);
+        let num_moe = active_blocks
+            .iter()
+            .filter(|b| matches!(b.ffn, NemoChonkFfnKind::Moe))
+            .count();
+        Self {
+            dim: cfg.hidden_size as usize,
+            dense_inter: cfg.intermediate_size as usize,
+            moe_inter: cfg.moe_intermediate_size as usize,
+            latent: nc.moe_latent_dim as usize,
+            n_heads: cfg.num_attention_heads as usize,
+            head_dim: cfg.head_dim as usize,
+            gdp_heads: nc.gdp_num_heads as usize,
+            idx_heads: nc.dsa_idx_heads as usize,
+            idx_dim: nc.dsa_idx_head_dim as usize,
+            dsa_topk: nc.dsa_topk as usize,
+            num_experts: cfg.num_experts as usize,
+            top_k: cfg.num_experts_per_tok as usize,
+            num_blocks,
+            num_dsa,
+            num_gdp,
+            num_moe,
+            max_ctx: opts.max_ctx.clamp(16, cfg.max_position_embeddings as usize),
+            prefill_chunk_m: opts.prefill_chunk_m.clamp(1, NEMOCHONK_PREFILL_CHUNK_M),
+            has_mtp,
+            wide_residual_max_forget: nc.wide_residual_max_forget,
+        }
+    }
+
+    #[inline]
+    const fn gdp_conv_bytes(&self) -> usize {
+        4 * self.gdp_heads * 704 * 2
+    }
+
+    #[inline]
+    const fn gdp_rec_bytes(&self) -> usize {
+        self.gdp_heads * 64 * 128 * 4
+    }
+
+    #[inline]
+    const fn dsa_kv_bytes(&self) -> usize {
+        self.max_ctx * self.head_dim * 2
+    }
+
+    #[inline]
+    const fn dsa_ik_bytes(&self) -> usize {
+        self.max_ctx * self.idx_dim * 2
+    }
+
+    #[inline]
+    const fn max_qkv_dim(&self) -> usize {
+        let gdp = self.gdp_heads * 704;
+        let dsa = self.n_heads * self.head_dim + 2 * self.head_dim;
+        if gdp > dsa {
+            gdp
+        } else {
+            dsa
+        }
+    }
+
+    #[inline]
+    const fn max_mixer_mid(&self) -> usize {
+        let gdp = self.gdp_heads * 64;
+        let dsa = self.n_heads * self.head_dim;
+        if gdp > dsa {
+            gdp
+        } else {
+            dsa
+        }
+    }
+
+    #[inline]
+    const fn max_groups(&self) -> usize {
+        let pairs = self.prefill_chunk_m * self.top_k;
+        if pairs < self.num_experts {
+            pairs
+        } else {
+            self.num_experts
+        }
+    }
+
+    #[inline]
+    const fn grp_stride(&self) -> usize {
+        self.prefill_chunk_m
+    }
+
+    #[inline]
+    const fn one_expert_bytes(&self) -> usize {
+        let w1_qw_b = Mxfp4G32Spec::qweight_u32_count(self.moe_inter, self.latent) * 4;
+        let w1_sc_b = Mxfp4G32Spec::scale_u8_count(self.moe_inter, self.latent);
+        let w2_qw_b = Mxfp4G32Spec::qweight_u32_count(self.latent, self.moe_inter) * 4;
+        let w2_sc_b = Mxfp4G32Spec::scale_u8_count(self.latent, self.moe_inter);
+        w1_qw_b + w1_sc_b + w2_qw_b + w2_sc_b
+    }
+}
+
+struct NemoChonkStatePlan {
+    gdp: Vec<GdpStatePlan>,
+    dsa: Vec<DsaStatePlan>,
+    mtp_dsa: Option<DsaStatePlan>,
+}
+
+struct NemoChonkStateSlices {
+    gdp: Vec<GdpStateSlices>,
+    dsa: Vec<DsaStateSlices>,
+    mtp_dsa: Option<DsaStateSlices>,
+}
+
+struct NemoChonkWsFullPlan {
+    fixed: NemoChonkWsPlan,
+    gdp_snaps: Vec<GdpSnapPlan>,
+}
+
+struct MtpDeviceParts {
+    norm_e: DevSlice,
+    norm_h: DevSlice,
+    linear_e: LinearWeight,
+    linear_h: LinearWeight,
+    out_norm: DevSlice,
+    attn_norm: DevSlice,
+    dsa: DsaWeights,
+    ffn_norm: DevSlice,
+    moe: MoeWeights,
+}
+
+/// Pass-1 offline reservation plan for `state_arena` (GDP recurrent states + DSA KV/IK caches).
+fn plan_state_arena(
+    dims: &NemoChonkDims,
+) -> Result<(ArenaPlanner, NemoChonkStatePlan), EngineError> {
+    let mut planner = ArenaPlanner::default_arena();
+    let gdp_spec = GdpStateSpec {
+        conv_state: dims.gdp_conv_bytes(),
+        rec_state: dims.gdp_rec_bytes(),
+    };
+    let dsa_spec = DsaStateSpec {
+        k_cache: dims.dsa_kv_bytes(),
+        v_cache: dims.dsa_kv_bytes(),
+        ik_cache: dims.dsa_ik_bytes(),
+    };
+
+    let mut gdp = Vec::with_capacity(dims.num_gdp);
+    for _ in 0..dims.num_gdp {
+        gdp.push(planner.reserve_layout::<GdpStateSlices>(gdp_spec)?);
+    }
+    let mut dsa = Vec::with_capacity(dims.num_dsa);
+    for _ in 0..dims.num_dsa {
+        dsa.push(planner.reserve_layout::<DsaStateSlices>(dsa_spec)?);
+    }
+    let mtp_dsa = if dims.has_mtp {
+        Some(planner.reserve_layout::<DsaStateSlices>(dsa_spec)?)
+    } else {
+        None
+    };
+
+    Ok((planner, NemoChonkStatePlan { gdp, dsa, mtp_dsa }))
+}
+
+/// Allocates, materializes, and zero-initializes `state_arena` for all GDP + DSA (+ MTP) layers.
+fn alloc_state_arena(
+    ctx: &L0Context,
+    runtime: &mut L0Runtime,
+    dims: &NemoChonkDims,
+) -> Result<(DeviceArena, NemoChonkStateSlices), EngineError> {
+    let (planner, plan) = plan_state_arena(dims)?;
+    let materialized = planner.materialize(ctx)?;
+    let gdp = materialized.resolve_vec::<GdpStateSlices>(plan.gdp)?;
+    let dsa = materialized.resolve_vec::<DsaStateSlices>(plan.dsa)?;
+    let mtp_dsa = plan
+        .mtp_dsa
+        .map(|p| materialized.resolve_layout::<DsaStateSlices>(p))
+        .transpose()?;
+    let mut state_arena = materialized.into_arena();
+    {
+        let list = runtime.compute()?;
+        state_arena.for_each_slab_mut(|slab| list.fill_zero(slab, None, &[]))?;
+        list.synchronize()?;
+    }
+    Ok((state_arena, NemoChonkStateSlices { gdp, dsa, mtp_dsa }))
+}
+
+/// Pass-1 offline reservation plan for `ws_arena` (44 named scratch buffers + optional GDP snaps).
+fn plan_workspace_arena(
+    dims: &NemoChonkDims,
+) -> Result<(ArenaPlanner, NemoChonkWsFullPlan), EngineError> {
+    let m = dims.prefill_chunk_m;
+    let dim = dims.dim;
+    let max_groups = dims.max_groups();
+    let grp_stride = dims.grp_stride();
+
+    let mut planner = ArenaPlanner::default_arena();
+    let fixed = planner.reserve_layout::<NemoChonkWsSlices>(NemoChonkWsSpec {
+        d_embed: m * dim * 2,
+        d_streams: m * 3 * dim * 4,
+        d_attn_in: m * dim * 2,
+        d_shortcut_in: m * dim * 2,
+        d_ffn_in: m * dim * 2,
+        d_qkv: m * dims.max_qkv_dim() * 2,
+        d_qkv_conv: m * (dims.gdp_heads * 704) * 2,
+        d_dbg: m * (dims.gdp_heads * 68) * 2,
+        d_mixer_mid: m * dims.max_mixer_mid() * 2,
+        d_mixer_out: m * dim * 2,
+        d_idx_q_norm: m * dim * 2,
+        d_idx_q: m * dims.idx_heads * dims.idx_dim * 2,
+        d_idx_k_raw: m * dims.idx_dim * 2,
+        d_idx_w: m * dims.idx_heads.next_multiple_of(16) * 2,
+        d_idx_scores: m * dims.max_ctx * 4,
+        d_idx_topk: m * dims.dsa_topk * 4,
+        d_dsa_part_o: NEMOCHONK_DSA_MAX_SPLITS * dims.n_heads * dims.head_dim * 4,
+        d_dsa_part_ml: NEMOCHONK_DSA_MAX_SPLITS * dims.n_heads * 2 * 4,
+        d_dense_mid: m * dims.dense_inter * 2,
+        d_shared_mid: m * dims.moe_inter * 2,
+        d_shared_out: m * dim * 2,
+        d_latent_in: m * dims.latent * 2,
+        d_latent_out: m * dims.latent * 2,
+        d_latent_norm: m * dims.latent * 2,
+        d_routed_out: m * dim * 2,
+        d_y_cpu: m * dims.latent * 2,
+        d_router_ids: m * dims.top_k * 4,
+        d_router_wts: m * dims.top_k * 4,
+        d_hot_ids: NEMOCHONK_MAX_TOPK * 4,
+        d_hot_wts: NEMOCHONK_MAX_TOPK * 4,
+        d_moe_mid: m * dims.top_k * dims.moe_inter * 2,
+        d_moe_pair_out: m * dims.top_k * dims.latent * 2,
+        d_grp_slots: max_groups * 4,
+        d_grp_cnt: max_groups * 4,
+        d_grp_tok_ids: max_groups * grp_stride * 4,
+        d_grp_pair_ids: max_groups * grp_stride * 4,
+        d_grp_wts: max_groups * grp_stride * 4,
+        d_tok_cnt: m * 4,
+        d_tok_pair_ids: m * dims.top_k * 4,
+        d_mtp_x: m * dim * 2,
+        d_mtp_res: m * dim * 2,
+        d_mtp_h_a: m * dim * 2,
+        d_mtp_h_b: dim * 2,
+        d_last_h: m * dim * 2,
+    })?;
+
+    let mut gdp_snaps = Vec::new();
+    if dims.has_mtp && dims.num_gdp > 0 {
+        let snap_spec = GdpSnapSpec {
+            conv: dims.gdp_conv_bytes(),
+            rec: NEMOCHONK_MTP_MAX_K * dims.gdp_rec_bytes(),
+        };
+        gdp_snaps.reserve(dims.num_gdp);
+        for _ in 0..dims.num_gdp {
+            gdp_snaps.push(planner.reserve_layout::<GdpSnapSlices>(snap_spec)?);
+        }
+    }
+
+    Ok((planner, NemoChonkWsFullPlan { fixed, gdp_snaps }))
+}
+
+/// Allocates and materializes `ws_arena`, pinned host staging buffers, and sync events.
+fn alloc_workspace(
+    ctx: &L0Context,
+    dims: &NemoChonkDims,
+) -> Result<(DeviceArena, NemoChonkWorkspace), EngineError> {
+    let (planner, plan) = plan_workspace_arena(dims)?;
+    let materialized = planner.materialize(ctx)?;
+    let NemoChonkWsSlices {
+        d_embed,
+        d_streams,
+        d_attn_in,
+        d_shortcut_in,
+        d_ffn_in,
+        d_qkv,
+        d_qkv_conv,
+        d_dbg,
+        d_mixer_mid,
+        d_mixer_out,
+        d_idx_q_norm,
+        d_idx_q,
+        d_idx_k_raw,
+        d_idx_w,
+        d_idx_scores,
+        d_idx_topk,
+        d_dsa_part_o,
+        d_dsa_part_ml,
+        d_dense_mid,
+        d_shared_mid,
+        d_shared_out,
+        d_latent_in,
+        d_latent_out,
+        d_latent_norm,
+        d_routed_out,
+        d_y_cpu,
+        d_router_ids,
+        d_router_wts,
+        d_hot_ids,
+        d_hot_wts,
+        d_moe_mid,
+        d_moe_pair_out,
+        d_grp_slots,
+        d_grp_cnt,
+        d_grp_tok_ids,
+        d_grp_pair_ids,
+        d_grp_wts,
+        d_tok_cnt,
+        d_tok_pair_ids,
+        d_mtp_x,
+        d_mtp_res,
+        d_mtp_h_a,
+        d_mtp_h_b,
+        d_last_h,
+    } = materialized.resolve_layout::<NemoChonkWsSlices>(plan.fixed)?;
+    let snaps = materialized.resolve_vec::<GdpSnapSlices>(plan.gdp_snaps)?;
+    let (d_gdp_conv_snaps, d_gdp_rec_snaps) = snaps.into_iter().map(|s| (s.conv, s.rec)).unzip();
+    let ws_arena = materialized.into_arena();
+
+    let m = dims.prefill_chunk_m;
+    let max_groups = dims.max_groups();
+    let grp_stride = dims.grp_stride();
+    let grp_meta_bytes = (max_groups * 2 + max_groups * grp_stride * 3 + m + m * dims.top_k) * 4;
+    let ev_pool = EventPool::new(ctx, 4)?;
+    let ev_route = ev_pool.create_event()?;
+    let ev_hot_moe = ev_pool.create_event()?;
+    let ev_promo = ev_pool.create_event()?;
+
+    let ws = NemoChonkWorkspace {
+        d_embed,
+        d_streams,
+        d_attn_in,
+        d_shortcut_in,
+        d_ffn_in,
+        d_qkv,
+        d_qkv_conv,
+        d_dbg,
+        d_mixer_mid,
+        d_mixer_out,
+        d_idx_q_norm,
+        d_idx_q,
+        d_idx_k_raw,
+        d_idx_w,
+        d_idx_scores,
+        d_idx_topk,
+        d_dsa_part_o,
+        d_dsa_part_ml,
+        d_dense_mid,
+        d_shared_mid,
+        d_shared_out,
+        d_latent_in,
+        d_latent_out,
+        d_latent_norm,
+        d_routed_out,
+        d_y_cpu,
+        d_router_ids,
+        d_router_wts,
+        d_hot_ids,
+        d_hot_wts,
+        d_moe_mid,
+        d_moe_pair_out,
+        d_grp_slots,
+        d_grp_cnt,
+        d_grp_tok_ids,
+        d_grp_pair_ids,
+        d_grp_wts,
+        d_tok_cnt,
+        d_tok_pair_ids,
+        d_mtp_x,
+        d_mtp_res,
+        d_mtp_h_a,
+        d_mtp_h_b,
+        d_last_h,
+        d_gdp_conv_snaps,
+        d_gdp_rec_snaps,
+        h_embed_stage: PinnedHostBuffer::alloc_aligned(ctx, m.max(6) * dims.dim * 2)?,
+        h_router_ids: PinnedHostBuffer::alloc_aligned(ctx, m * dims.top_k * 4)?,
+        h_router_wts: PinnedHostBuffer::alloc_aligned(ctx, m * dims.top_k * 4)?,
+        h_latent_in: PinnedHostBuffer::alloc_aligned(ctx, m * dims.latent * 2)?,
+        h_y_cpu: PinnedHostBuffer::alloc_aligned(ctx, m * dims.latent * 2)?,
+        h_hot_ids: PinnedHostBuffer::alloc_aligned(ctx, NEMOCHONK_MAX_TOPK * 4)?,
+        h_hot_wts: PinnedHostBuffer::alloc_aligned(ctx, NEMOCHONK_MAX_TOPK * 4)?,
+        h_grp_meta: PinnedHostBuffer::alloc_aligned(ctx, grp_meta_bytes.max(256))?,
+        h_promo_stage: PinnedHostBuffer::alloc_aligned(ctx, dims.one_expert_bytes().max(256))?,
+        h_gdp_ckpt_stage: PinnedHostBuffer::alloc_aligned(
+            ctx,
+            dims.gdp_rec_bytes().max(dims.gdp_conv_bytes()).max(256),
+        )?,
+        _ev_pool: ev_pool,
+        ev_route,
+        ev_hot_moe,
+        ev_promo,
+    };
+
+    Ok((ws_arena, ws))
+}
+
+/// Computes the exact dense weight VRAM footprint used to auto-size `hot_cap`.
+fn estimate_dense_bytes(cfg: &ModelConfig, dims: &NemoChonkDims) -> usize {
+    let nc = cfg.nemochonk;
+    let dim = dims.dim;
+    let mut dense_bytes = align_up(12) + align_up(dim * 4);
+    for &blk in nc.blocks.iter().take(dims.num_blocks) {
+        dense_bytes += 3 * align_up(12) + align_up(dim * 4);
+        match blk.mixer {
+            NemoChonkMixerKind::Gdp => {
+                dense_bytes += q8_linear_bytes(dims.gdp_heads * 704, dim)
+                    + q8_linear_bytes(dims.gdp_heads * 68, dim)
+                    + align_up(4 * dims.gdp_heads * 704 * 4)
+                    + 2 * align_up(dims.gdp_heads * 4)
+                    + align_up(dims.gdp_heads * 64 * 4)
+                    + q8_linear_bytes(dim, dims.gdp_heads * 64);
+            }
+            NemoChonkMixerKind::Dsa => {
+                let q_dim = dims.n_heads * dims.head_dim;
+                dense_bytes += q8_linear_bytes(q_dim + 2 * dims.head_dim, dim)
+                    + q8_linear_bytes(dim, q_dim)
+                    + 2 * align_up(dim * 4)
+                    + 2 * align_up(dims.idx_dim * 4)
+                    + q8_linear_bytes(dims.idx_heads * dims.idx_dim, dim)
+                    + q8_linear_bytes(dims.idx_dim, dim)
+                    + q8_linear_bytes(dims.idx_heads.next_multiple_of(16), dim);
+            }
+        }
+        match blk.ffn {
+            NemoChonkFfnKind::None => {}
+            NemoChonkFfnKind::Dense => {
+                dense_bytes += 3 * align_up(12)
+                    + align_up(dim * 4)
+                    + q8_linear_bytes(dims.dense_inter, dim)
+                    + q8_linear_bytes(dim, dims.dense_inter);
+            }
+            NemoChonkFfnKind::Moe => {
+                dense_bytes += 4 * align_up(12)
+                    + 2 * align_up(dim * 4)
+                    + align_up(dims.num_experts * dim * 2)
+                    + align_up(dims.num_experts * 4)
+                    + q8_linear_bytes(dims.latent, dim)
+                    + align_up(dims.latent * 4)
+                    + q8_linear_bytes(dim, dims.latent)
+                    + q8_linear_bytes(dims.moe_inter, dim)
+                    + q8_linear_bytes(dim, dims.moe_inter);
+            }
+        }
+    }
+    if dims.has_mtp {
+        let q_dim = dims.n_heads * dims.head_dim;
+        dense_bytes += 6 * align_up(dim * 4)
+            + 2 * q8_linear_bytes(dim, dim)
+            + q8_linear_bytes(q_dim + 2 * dims.head_dim, dim)
+            + q8_linear_bytes(dim, q_dim)
+            + 2 * align_up(dim * 4)
+            + 2 * align_up(dims.idx_dim * 4)
+            + q8_linear_bytes(dims.idx_heads * dims.idx_dim, dim)
+            + q8_linear_bytes(dims.idx_dim, dim)
+            + q8_linear_bytes(dims.idx_heads.next_multiple_of(16), dim)
+            + align_up(dims.num_experts * dim * 2)
+            + align_up(dims.num_experts * 4)
+            + q8_linear_bytes(dims.latent, dim)
+            + align_up(dims.latent * 4)
+            + q8_linear_bytes(dim, dims.latent)
+            + q8_linear_bytes(dims.moe_inter, dim)
+            + q8_linear_bytes(dim, dims.moe_inter);
+    }
+    dense_bytes
+}
+
+/// Loads all trunk decoder blocks inside a [`WeightPass`].
+#[allow(
+    clippy::too_many_arguments,
+    reason = "streams trunk GDP/DSA mixers and Dense/MoE FFNs inside WeightPass"
+)]
+fn load_layers(
+    p: &mut WeightPass<'_>,
+    loader: &SafetensorsLoader,
+    cfg: &ModelConfig,
+    dims: &NemoChonkDims,
+    state_slices: &NemoChonkStateSlices,
+    hot_cap: usize,
+    residency: &mut ExpertResidencyTracker,
+    persisted: Option<&PersistedHotOrder>,
+    cold_layers: &mut [Option<ColdMxfp4Layer>],
+) -> Result<Vec<NemoChonkBlockWeights>, EngineError> {
+    let nc = cfg.nemochonk;
+    let dim = dims.dim;
+    let mut blocks = Vec::with_capacity(dims.num_blocks);
+    let mut gdp_idx = 0usize;
+    let mut dsa_idx = 0usize;
+    let mut moe_idx = 0usize;
+
+    for &blk in nc.blocks.iter().take(dims.num_blocks) {
+        let mp = format!("layers.{}", blk.mixer_sublayer);
+        let fp = format!("layers.{}", blk.ffn_sublayer);
+
+        let attn_conn = load_wide_conn(
+            p,
+            loader,
+            &format!("{mp}.attention_connection"),
+            dims.wide_residual_max_forget,
+        )?;
+        let attn_norm = p.norm(&format!("{mp}.attention_norm.weight"), false, dim)?;
+
+        let (gdp, dsa) = match blk.mixer {
+            NemoChonkMixerKind::Gdp => {
+                let ap = format!("{mp}.attention");
+                let wqkv =
+                    p.custom_packed(WeightQuant::Q8G128, dims.gdp_heads * 704, dim, || {
+                        Ok(load_fused_qkv_q8_padded_k(
+                            loader,
+                            &format!("{ap}.wq"),
+                            &format!("{ap}.wk"),
+                            &format!("{ap}.wv"),
+                            dim,
+                        )?)
+                    })?;
+                let w_dbg =
+                    p.custom_packed(WeightQuant::Q8G128, dims.gdp_heads * 68, dim, || {
+                        Ok(load_fused_qkv_q8_padded_k(
+                            loader,
+                            &format!("{ap}.w_decay"),
+                            &format!("{ap}.w_beta"),
+                            &format!("{ap}.wo_gate"),
+                            dim,
+                        )?)
+                    })?;
+                let qkv_conv_w = p.custom_bytes(4 * dims.gdp_heads * 704 * 4, || {
+                    load_fused_gdp_conv_w(loader, &ap)
+                })?;
+                let a_log = p.f32(&format!("{ap}.decay.A_log"), dims.gdp_heads)?;
+                let dt_bias = p.f32(&format!("{ap}.decay.dt_bias"), dims.gdp_heads)?;
+                let o_norm = p.norm(&format!("{ap}.o_norm.weight"), false, dims.gdp_heads * 64)?;
+                let wo = p.linear_fixed(
+                    &format!("{ap}.wo"),
+                    WeightQuant::Q8G128,
+                    TensorDType::Q8_0,
+                    dim,
+                    dims.gdp_heads * 64,
+                )?;
+                let st = state_slices.gdp[gdp_idx];
+                gdp_idx += 1;
+                (
+                    Some(GdpWeights {
+                        wqkv,
+                        w_dbg,
+                        qkv_conv_w,
+                        a_log,
+                        dt_bias,
+                        o_norm,
+                        wo,
+                        conv_state: st.conv_state,
+                        rec_state: st.rec_state,
+                    }),
+                    None,
+                )
+            }
+            NemoChonkMixerKind::Dsa => {
+                let st = state_slices.dsa[dsa_idx];
+                dsa_idx += 1;
+                let dsa_w = load_dsa_weights(
+                    p,
+                    loader,
+                    &format!("{mp}.attention"),
+                    dim,
+                    dims.n_heads,
+                    dims.head_dim,
+                    dims.idx_heads,
+                    dims.idx_dim,
+                    st.k_cache,
+                    st.v_cache,
+                    st.ik_cache,
+                )?;
+                (None, Some(dsa_w))
+            }
         };
 
+        let (ffn_conn, ffn_norm, dense_ffn, moe) = match blk.ffn {
+            NemoChonkFfnKind::None => (None, DevSlice::null(), None, None),
+            NemoChonkFfnKind::Dense => {
+                let fc = load_wide_conn(
+                    p,
+                    loader,
+                    &format!("{fp}.ffn_connection"),
+                    dims.wide_residual_max_forget,
+                )?;
+                let fn_w = p.norm(&format!("{fp}.ffn_norm.weight"), false, dim)?;
+                let w1 = p.linear_fixed(
+                    &format!("{fp}.ffn.ffn.w1"),
+                    WeightQuant::Q8G128,
+                    TensorDType::Q8_0,
+                    dims.dense_inter,
+                    dim,
+                )?;
+                let w2 = p.linear_fixed(
+                    &format!("{fp}.ffn.ffn.w2"),
+                    WeightQuant::Q8G128,
+                    TensorDType::Q8_0,
+                    dim,
+                    dims.dense_inter,
+                )?;
+                (Some(fc), fn_w, Some(DenseFfnWeights { w1, w2 }), None)
+            }
+            NemoChonkFfnKind::Moe => {
+                let fc = load_wide_conn(
+                    p,
+                    loader,
+                    &format!("{fp}.ffn_connection"),
+                    dims.wide_residual_max_forget,
+                )?;
+                let fn_w = p.norm(&format!("{fp}.ffn_norm.weight"), false, dim)?;
+                let cur_moe = moe_idx;
+                moe_idx += 1;
+                let mw = load_moe_weights(
+                    p,
+                    loader,
+                    &fp,
+                    true,
+                    cur_moe,
+                    dim,
+                    dims.latent,
+                    dims.moe_inter,
+                    dims.num_experts,
+                    hot_cap,
+                    Some(residency),
+                    persisted,
+                    &mut cold_layers[cur_moe],
+                )?;
+                (Some(fc), fn_w, None, Some(mw))
+            }
+        };
+
+        blocks.push(NemoChonkBlockWeights {
+            mixer_kind: blk.mixer,
+            ffn_kind: blk.ffn,
+            attn_conn,
+            attn_norm,
+            gdp,
+            dsa,
+            ffn_conn,
+            ffn_norm,
+            dense_ffn,
+            moe,
+        });
+    }
+
+    Ok(blocks)
+}
+
+/// Loads the optional embedded Depth-3 MoE MTP layer (`mtp_layers.0`) inside a [`WeightPass`].
+fn load_mtp(
+    p: &mut WeightPass<'_>,
+    loader: &SafetensorsLoader,
+    dims: &NemoChonkDims,
+    state_slices: &NemoChonkStateSlices,
+    mtp_cold: &mut Option<ColdMxfp4Layer>,
+) -> Result<Option<MtpDeviceParts>, EngineError> {
+    if !dims.has_mtp {
+        return Ok(None);
+    }
+    let dim = dims.dim;
+    let norm_e = p.norm("mtp_norm_e.weight", false, dim)?;
+    let norm_h = p.norm("mtp_norm_h.weight", false, dim)?;
+    let linear_e = p.custom_packed(WeightQuant::Q8G128, dim, dim, || {
+        let (_, full) = loader.load_f32("mtp_linear.weight")?;
+        if full.len() != 2 * dim * dim {
+            return Err(EngineError::Runtime(format!(
+                "mtp_linear.weight expected {} elements, got {}",
+                2 * dim * dim,
+                full.len()
+            )));
+        }
+        let mut we = vec![0.0f32; dim * dim];
+        for r in 0..dim {
+            we[r * dim..(r + 1) * dim].copy_from_slice(&full[r * 2 * dim..r * 2 * dim + dim]);
+        }
+        Ok(pack_f32_linear(&we, dim, dim, TensorDType::Q8_0)?)
+    })?;
+    let linear_h = p.custom_packed(WeightQuant::Q8G128, dim, dim, || {
+        let (_, full) = loader.load_f32("mtp_linear.weight")?;
+        if full.len() != 2 * dim * dim {
+            return Err(EngineError::Runtime(format!(
+                "mtp_linear.weight expected {} elements, got {}",
+                2 * dim * dim,
+                full.len()
+            )));
+        }
+        let mut wh = vec![0.0f32; dim * dim];
+        for r in 0..dim {
+            wh[r * dim..(r + 1) * dim].copy_from_slice(&full[r * 2 * dim + dim..(r + 1) * 2 * dim]);
+        }
+        Ok(pack_f32_linear(&wh, dim, dim, TensorDType::Q8_0)?)
+    })?;
+    let out_norm = p.norm("mtp_norm.weight", false, dim)?;
+    let attn_norm = p.norm("mtp_layers.0.attention_norm.weight", false, dim)?;
+    let mtp_state = state_slices.mtp_dsa.ok_or_else(|| {
+        EngineError::Runtime("missing allocated DSA state slices for MTP layer".into())
+    })?;
+    let dsa = load_dsa_weights(
+        p,
+        loader,
+        "mtp_layers.0.attention",
+        dim,
+        dims.n_heads,
+        dims.head_dim,
+        dims.idx_heads,
+        dims.idx_dim,
+        mtp_state.k_cache,
+        mtp_state.v_cache,
+        mtp_state.ik_cache,
+    )?;
+    let ffn_norm = p.norm("mtp_layers.0.ffn_norm.weight", false, dim)?;
+    let moe = load_moe_weights(
+        p,
+        loader,
+        "mtp_layers.0",
+        false,
+        usize::MAX,
+        dim,
+        dims.latent,
+        dims.moe_inter,
+        dims.num_experts,
+        0,
+        None,
+        None,
+        mtp_cold,
+    )?;
+    Ok(Some(MtpDeviceParts {
+        norm_e,
+        norm_h,
+        linear_e,
+        linear_h,
+        out_norm,
+        attn_norm,
+        dsa,
+        ffn_norm,
+        moe,
+    }))
+}
+
+impl NemoChonkTarget {
+    /// Loads a Mistral 5 (`NemoChonk`) HuggingFace Safetensors directory into hybrid VRAM + host RAM.
+    pub fn load(hf_dir: &Path, opts: &NemoChonkLoadOptions) -> Result<Self, EngineError> {
+        let t0 = Instant::now();
+        let model_name = hf_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("nemochonk-nano")
+            .to_string();
+
+        let manifest = inspect_model_path(hf_dir)?;
+        let source = CheckpointSource::open(hf_dir)?;
+        let loader = source.as_safetensors().ok_or_else(|| {
+            EngineError::Runtime(
+                "NemoChonkRunner does not support GGUF checkpoints (Safetensors directory required)"
+                    .into(),
+            )
+        })?;
+        let mut cfg = manifest.config;
+        cfg.validate()?;
+        if cfg.family != ModelFamily::NemoChonk {
+            return Err(EngineError::Runtime(format!(
+                "NemoChonkRunner requires ModelFamily::NemoChonk (got {:?})",
+                cfg.family
+            )));
+        }
+        cfg.normalize_active_vocab();
+
+        let has_mtp =
+            opts.load_mtp && manifest.has_embedded_mtp && loader.has("mtp_layers.0.gate.weight");
+        let dims = NemoChonkDims::from_config(&cfg, opts, has_mtp);
+
+        let ctx = L0Context::new()?;
+        let mut runtime = L0Runtime::new(ctx.clone());
+        let catalog = KernelCatalog::load_units_from_dir(
+            &ctx,
+            &opts.kernels_dir,
+            &[
+                KernelUnit::GatedDeltanet,
+                KernelUnit::NormsRope,
+                KernelUnit::EmbedSample,
+                KernelUnit::MoeW4a16,
+                KernelUnit::Mxfp4,
+                KernelUnit::NemoChonk,
+            ],
+        )?;
+
+        // 1. Embeddings stay in host RAM (`1.50 GiB`, `0 B` VRAM).
+        let (_, embed_tokens_f16) = load_tensor_f16_bytes(loader, "tok_embeddings.weight")?;
+
+        // 2. LM head (`output.weight` -> Q8_0 with FP32 logits; `max_batch=4` when MTP enabled).
+        let lm_packed = load_linear(loader, "output", TensorDType::Q8_0, (1, 1))?;
+        let lm_max_batch = if dims.has_mtp {
+            NEMOCHONK_MTP_MAX_K + 1
+        } else {
+            1
+        };
+        let lm_head = {
+            let list = runtime.compute()?;
+            LmHeadDevice::load_from_packed(&ctx, list, &lm_packed, lm_max_batch)?
+        };
+        drop(lm_packed);
+
+        // 3. Allocate state arena (GDP conv+rec states + DSA + optional MTP planar FP16 KV/IK caches).
+        let (state_arena, state_slices) = alloc_state_arena(&ctx, &mut runtime, &dims)?;
+
+        // 4. Allocate workspace arena, pinned host staging buffers, and sync events.
+        let (ws_arena, ws) = alloc_workspace(&ctx, &dims)?;
+
+        // 5. Compute exact dense weight VRAM footprint to auto-size `hot_cap` cleanly.
+        let dense_bytes = estimate_dense_bytes(&cfg, &dims);
+        let one_expert_bytes = dims.one_expert_bytes();
+        let global_mem = usize::try_from(ctx.device_info().total_vram_bytes).unwrap_or(usize::MAX);
+        let vram_cap_bytes = compute_auto_vram_cap_bytes(
+            global_mem,
+            global_mem,
+            opts.vram_headroom_bytes,
+            opts.vram_cap_bytes
+                .map_or(0, |b| usize::try_from(b).unwrap_or(usize::MAX)),
+            0,
+        ) as u64;
+        let fixed_vram = lm_head.vram_bytes()
+            + (state_arena.total_reserved_bytes() + ws_arena.total_reserved_bytes() + dense_bytes)
+                as u64
+            + (128 * 1024 * 1024);
+        let per_slot_all_layers = (dims.num_moe * one_expert_bytes) as u64;
+        let auto_hot_cap = if dims.num_moe == 0 || per_slot_all_layers == 0 {
+            dims.num_experts
+        } else {
+            ((vram_cap_bytes.saturating_sub(fixed_vram)) / per_slot_all_layers) as usize
+        }
+        .min(dims.num_experts);
+        let hot_cap = opts
+            .hot_experts_per_layer
+            .map_or(auto_hot_cap, |req| req.min(dims.num_experts));
+
+        let hot_order_path = opts
+            .kv_cache_dir
+            .as_deref()
+            .filter(|_| dims.num_moe > 0 && hot_cap > 0 && hot_cap < dims.num_experts)
+            .map(|d| hot_order_cache_path(d, &manifest.fingerprint));
+        let persisted = hot_order_path
+            .as_deref()
+            .and_then(|p| try_load_persisted_hot_order(p, dims.num_moe, dims.num_experts));
+        let mut residency = ExpertResidencyTracker::new(ExpertResidencyConfig {
+            num_layers: dims.num_moe.max(1) as u32,
+            num_experts: dims.num_experts as u32,
+            hot_capacity: hot_cap as u32,
+            ..ExpertResidencyConfig::default()
+        })
+        .map_err(|e| EngineError::Runtime(format!("ExpertResidencyTracker::new failed: {e}")))?;
+        if let Some(counts) = persisted.as_ref().and_then(|p| p.counts_by_eid.as_deref()) {
+            residency.seed_lifetime_counts(counts, 10_000_000);
+        }
+
+        tracing::info!(
+            model = %model_name,
+            num_blocks = dims.num_blocks,
+            num_gdp = dims.num_gdp,
+            num_dsa = dims.num_dsa,
+            num_moe = dims.num_moe,
+            has_mtp = dims.has_mtp,
+            hot_cap,
+            num_experts = dims.num_experts,
+            persisted_hot_order = persisted.is_some(),
+            vram_cap_gib = format_args!("{:.2}", vram_cap_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
+            "loading NemoChonk-Nano hybrid MXFP4_G32 weights"
+        );
+
+        // 6. Two-pass weight reserve & streaming upload.
+        let mut cold_layers: Vec<Option<ColdMxfp4Layer>> =
+            (0..dims.num_moe).map(|_| None).collect();
+        let mut mtp_cold: Option<ColdMxfp4Layer> = None;
+
+        let tp = {
+            let list = runtime.compute()?;
+            run_two_pass(&ctx, list, DeviceArena::new(), Some(&source), (1, 1), |p| {
+                let readout_w = p.custom_bytes(12, || {
+                    let v = load_static_read_w(loader, "wide_residual_readout.read_logit")?;
+                    Ok(cast_slice(&v).to_vec())
+                })?;
+                let final_norm = p.norm("norm.weight", false, dims.dim)?;
+                let blocks = load_layers(
+                    p,
+                    loader,
+                    &cfg,
+                    &dims,
+                    &state_slices,
+                    hot_cap,
+                    &mut residency,
+                    persisted.as_ref(),
+                    &mut cold_layers,
+                )?;
+                let mtp_dev = load_mtp(p, loader, &dims, &state_slices, &mut mtp_cold)?;
+                Ok((readout_w, final_norm, blocks, mtp_dev))
+            })?
+        };
+
+        let weight_arena = tp.arena;
+        let (readout_w, final_norm, blocks, mtp_parts) = tp.value;
+        let cold_layers: Vec<ColdMxfp4Layer> = cold_layers
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| {
+                c.ok_or_else(|| {
+                    EngineError::Runtime(format!("missing loaded cold MXFP4 layer {i}"))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mtp = match mtp_parts {
+            Some(parts) => {
+                let cold = mtp_cold.ok_or_else(|| {
+                    EngineError::Runtime("missing loaded MTP cold MXFP4 layer".into())
+                })?;
+                Some(MtpLayerDevice {
+                    norm_e: parts.norm_e,
+                    norm_h: parts.norm_h,
+                    linear_e: parts.linear_e,
+                    linear_h: parts.linear_h,
+                    out_norm: parts.out_norm,
+                    attn_norm: parts.attn_norm,
+                    dsa: parts.dsa,
+                    ffn_norm: parts.ffn_norm,
+                    moe: parts.moe,
+                    cold,
+                })
+            }
+            None => None,
+        };
+
+        // 7. CPU MoE engine and final runtime state assembly.
+        let cpu_engine = CpuMoeEngine::new(opts.cpu_threads);
         let vram_used_bytes = lm_head.vram_bytes()
             + (weight_arena.total_reserved_bytes()
                 + state_arena.total_reserved_bytes()
@@ -1120,10 +1489,10 @@ impl NemoChonkTarget {
             runtime,
             catalog,
             embed_tokens_f16,
-            max_ctx,
-            prefill_chunk_m,
+            max_ctx: dims.max_ctx,
+            prefill_chunk_m: dims.prefill_chunk_m,
             hot_cap,
-            enable_eplb: opts.enable_eplb && hot_cap > 0 && hot_cap < num_experts,
+            enable_eplb: opts.enable_eplb && hot_cap > 0 && hot_cap < dims.num_experts,
             weight_arena,
             state_arena,
             ws_arena,
@@ -1151,5 +1520,255 @@ impl NemoChonkTarget {
             mtp_checkpoint_len: 0,
             mtp_checkpoint_h_last: Vec::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use xedeek_core::{
+        ModelConfig, ModelFamily, NemoChonkBlock, NemoChonkConfig, NemoChonkFfnKind,
+        NemoChonkMixerKind,
+    };
+    use xedeek_l0::{DeviceArena, DEFAULT_MAX_SLAB_BYTES};
+
+    use super::{
+        estimate_dense_bytes, plan_state_arena, plan_workspace_arena, DsaStateSlices,
+        GdpSnapSlices, GdpStateSlices, NemoChonkDims, NemoChonkLoadOptions, NemoChonkWsSlices,
+        NEMOCHONK_DSA_MAX_SPLITS, NEMOCHONK_MAX_TOPK, NEMOCHONK_MTP_MAX_K,
+    };
+    use crate::arena_upload::reserve_if;
+    use crate::workspace_layout::test_support::{assert_slots_well_formed, SyntheticResolver};
+    use crate::workspace_layout::{ArenaLayout, InspectPlan};
+
+    fn test_dims(has_mtp: bool) -> (ModelConfig, NemoChonkDims) {
+        let mut nc = NemoChonkConfig::DEFAULT;
+        nc.num_blocks = 10;
+        nc.num_sublayers = 18;
+        nc.gdp_num_heads = 24;
+        nc.gdp_qk_head_dim = 128;
+        nc.gdp_v_head_dim = 64;
+        nc.dsa_topk = 2048;
+        nc.dsa_idx_heads = 4;
+        nc.dsa_idx_head_dim = 128;
+        nc.moe_latent_dim = 768;
+        nc.mtp_depth = if has_mtp { 3 } else { 0 };
+        for (i, slot) in nc.blocks.iter_mut().enumerate().take(10) {
+            let mixer = if i == 4 || i == 9 {
+                NemoChonkMixerKind::Dsa
+            } else {
+                NemoChonkMixerKind::Gdp
+            };
+            let ffn = match i {
+                0 => NemoChonkFfnKind::Dense,
+                9 => NemoChonkFfnKind::None,
+                _ => NemoChonkFfnKind::Moe,
+            };
+            *slot = NemoChonkBlock {
+                mixer,
+                ffn,
+                mixer_sublayer: (i * 2) as u8,
+                ffn_sublayer: (i * 2 + 1) as u8,
+            };
+        }
+
+        let mut cfg = ModelConfig::qwen38_flash_next();
+        cfg.family = ModelFamily::NemoChonk;
+        cfg.num_hidden_layers = nc.num_blocks;
+        cfg.hidden_size = 3072;
+        cfg.intermediate_size = 9216;
+        cfg.moe_intermediate_size = 1536;
+        cfg.num_attention_heads = 16;
+        cfg.num_key_value_heads = 1;
+        cfg.head_dim = 256;
+        cfg.num_experts = 128;
+        cfg.num_experts_per_tok = 8;
+        cfg.max_position_embeddings = 32_768;
+        cfg.nemochonk = nc;
+        cfg.validate().unwrap();
+
+        let opts = NemoChonkLoadOptions {
+            max_ctx: 4096,
+            prefill_chunk_m: 64,
+            load_mtp: has_mtp,
+            ..Default::default()
+        };
+        let dims = NemoChonkDims::from_config(&cfg, &opts, has_mtp);
+        (cfg, dims)
+    }
+
+    #[test]
+    fn workspace_plan_matches_legacy_44_slot_layout_and_snapshots() {
+        for has_mtp in [false, true] {
+            let (_cfg, dims) = test_dims(has_mtp);
+            let m = dims.prefill_chunk_m;
+            let dim = dims.dim;
+            let max_groups = dims.max_groups();
+            let grp_stride = dims.grp_stride();
+
+            let mut legacy_sizes = vec![
+                m * dim * 2,
+                m * 3 * dim * 4,
+                m * dim * 2,
+                m * dim * 2,
+                m * dim * 2,
+                m * dims.max_qkv_dim() * 2,
+                m * (dims.gdp_heads * 704) * 2,
+                m * (dims.gdp_heads * 68) * 2,
+                m * dims.max_mixer_mid() * 2,
+                m * dim * 2,
+                m * dim * 2,
+                m * dims.idx_heads * dims.idx_dim * 2,
+                m * dims.idx_dim * 2,
+                m * dims.idx_heads.next_multiple_of(16) * 2,
+                m * dims.max_ctx * 4,
+                m * dims.dsa_topk * 4,
+                NEMOCHONK_DSA_MAX_SPLITS * dims.n_heads * dims.head_dim * 4,
+                NEMOCHONK_DSA_MAX_SPLITS * dims.n_heads * 2 * 4,
+                m * dims.dense_inter * 2,
+                m * dims.moe_inter * 2,
+                m * dim * 2,
+                m * dims.latent * 2,
+                m * dims.latent * 2,
+                m * dims.latent * 2,
+                m * dim * 2,
+                m * dims.latent * 2,
+                m * dims.top_k * 4,
+                m * dims.top_k * 4,
+                NEMOCHONK_MAX_TOPK * 4,
+                NEMOCHONK_MAX_TOPK * 4,
+                m * dims.top_k * dims.moe_inter * 2,
+                m * dims.top_k * dims.latent * 2,
+                max_groups * 4,
+                max_groups * 4,
+                max_groups * grp_stride * 4,
+                max_groups * grp_stride * 4,
+                max_groups * grp_stride * 4,
+                m * 4,
+                m * dims.top_k * 4,
+                m * dim * 2,
+                m * dim * 2,
+                m * dim * 2,
+                dim * 2,
+                m * dim * 2,
+            ];
+            assert_eq!(legacy_sizes.len(), 44);
+            if has_mtp && dims.num_gdp > 0 {
+                for _ in 0..dims.num_gdp {
+                    legacy_sizes.push(dims.gdp_conv_bytes());
+                    legacy_sizes.push(NEMOCHONK_MTP_MAX_K * dims.gdp_rec_bytes());
+                }
+            }
+
+            let mut legacy_arena = DeviceArena::new();
+            let legacy_allocs: Vec<_> = legacy_sizes
+                .iter()
+                .map(|&sz| reserve_if(&mut legacy_arena, sz > 0, sz).unwrap())
+                .collect();
+
+            let (planner, plan) = plan_workspace_arena(&dims).unwrap();
+            assert_eq!(plan.fixed.named_slots().len(), 44);
+            assert_eq!(plan.gdp_snaps.len(), if has_mtp { dims.num_gdp } else { 0 });
+            assert_eq!(
+                planner.total_reserved_bytes(),
+                legacy_arena.total_reserved_bytes()
+            );
+
+            let mut all_slots = plan.fixed.named_slots();
+            for sp in &plan.gdp_snaps {
+                all_slots.extend(sp.named_slots());
+            }
+            assert_slots_well_formed(&all_slots, &legacy_sizes);
+            for ((name, slot), expected) in all_slots.iter().zip(legacy_allocs.iter()) {
+                assert_eq!(
+                    slot.alloc(),
+                    *expected,
+                    "has_mtp={has_mtp}: slot `{name}` alloc diverged from legacy"
+                );
+            }
+
+            // Exercise synthetic Pass-2 resolution for both fixed and snapshot layouts.
+            let resolver = SyntheticResolver::for_planner(&planner, DEFAULT_MAX_SLAB_BYTES);
+            let resolved = NemoChonkWsSlices::resolve(plan.fixed, &resolver).unwrap();
+            assert_ne!(resolved.d_embed.addr, 0);
+            assert_ne!(resolved.d_last_h.addr, 0);
+            assert_ne!(resolved.d_embed.addr, resolved.d_streams.addr);
+            for sp in plan.gdp_snaps {
+                let snap = GdpSnapSlices::resolve(sp, &resolver).unwrap();
+                assert_ne!(snap.conv.addr, 0);
+                assert_ne!(snap.rec.addr, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn state_arena_plan_matches_legacy_order_and_non_overlap() {
+        for has_mtp in [false, true] {
+            let (_cfg, dims) = test_dims(has_mtp);
+            let total_dsa = dims.num_dsa + usize::from(has_mtp);
+            let mut legacy_sizes = Vec::with_capacity(dims.num_gdp * 2 + total_dsa * 3);
+            for _ in 0..dims.num_gdp {
+                legacy_sizes.push(dims.gdp_conv_bytes());
+                legacy_sizes.push(dims.gdp_rec_bytes());
+            }
+            for _ in 0..total_dsa {
+                legacy_sizes.push(dims.dsa_kv_bytes());
+                legacy_sizes.push(dims.dsa_kv_bytes());
+                legacy_sizes.push(dims.dsa_ik_bytes());
+            }
+            let mut legacy_arena = DeviceArena::new();
+            let legacy_allocs: Vec<_> = legacy_sizes
+                .iter()
+                .map(|&sz| reserve_if(&mut legacy_arena, sz > 0, sz).unwrap())
+                .collect();
+
+            let (planner, plan) = plan_state_arena(&dims).unwrap();
+            assert_eq!(plan.gdp.len(), dims.num_gdp);
+            assert_eq!(plan.dsa.len(), dims.num_dsa);
+            assert_eq!(plan.mtp_dsa.is_some(), has_mtp);
+            assert_eq!(
+                planner.total_reserved_bytes(),
+                legacy_arena.total_reserved_bytes()
+            );
+
+            let mut all_slots = Vec::with_capacity(legacy_sizes.len());
+            for g in &plan.gdp {
+                all_slots.extend(g.named_slots());
+            }
+            for d in &plan.dsa {
+                all_slots.extend(d.named_slots());
+            }
+            if let Some(mtp) = &plan.mtp_dsa {
+                all_slots.extend(mtp.named_slots());
+            }
+            assert_slots_well_formed(&all_slots, &legacy_sizes);
+            for ((name, slot), expected) in all_slots.iter().zip(legacy_allocs.iter()) {
+                assert_eq!(slot.alloc(), *expected, "state slot `{name}` diverged");
+            }
+
+            let resolver = SyntheticResolver::for_planner(&planner, DEFAULT_MAX_SLAB_BYTES);
+            for g in plan.gdp {
+                let gs = GdpStateSlices::resolve(g, &resolver).unwrap();
+                assert_ne!(gs.conv_state.addr, gs.rec_state.addr);
+            }
+            for d in plan.dsa {
+                let ds = DsaStateSlices::resolve(d, &resolver).unwrap();
+                assert_ne!(ds.k_cache.addr, ds.v_cache.addr);
+                assert_ne!(ds.v_cache.addr, ds.ik_cache.addr);
+            }
+            if let Some(mtp) = plan.mtp_dsa {
+                let ms = DsaStateSlices::resolve(mtp, &resolver).unwrap();
+                assert_ne!(ms.k_cache.addr, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn estimate_dense_bytes_increases_with_mtp() {
+        let (cfg_no, dims_no) = test_dims(false);
+        let (cfg_yes, dims_yes) = test_dims(true);
+        let b_no = estimate_dense_bytes(&cfg_no, &dims_no);
+        let b_yes = estimate_dense_bytes(&cfg_yes, &dims_yes);
+        assert!(b_no > 0);
+        assert!(b_yes > b_no);
     }
 }

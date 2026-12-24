@@ -22,10 +22,30 @@ use crate::models::loader::{
 use crate::models::nvme_cache::{
     save_device_segments, LoadedSegmentBlob, NvmeStateCache, SegmentSrc,
 };
+use crate::workspace_layout::{define_arena_workspace, ArenaLayout};
 use crate::EngineError;
 
 pub(crate) const EAGLE_CHUNK_M: usize = 256;
 pub(crate) const EAGLE_AUX_QUEUE_CAP: usize = 64;
+
+define_arena_workspace! {
+    /// Named GPU scratch slices for [`Eagle3Drafter`] (exact reservation order).
+    struct Eagle3WsSlices {
+        spec: Eagle3WsSpec,
+        plan: Eagle3WsPlan,
+        fields: {
+            d_eagle_emb,
+            d_eagle_h_state,
+            d_eagle_qkv_in,
+            d_residual,
+            d_norm,
+            d_qkv,
+            d_q_rot,
+            d_attn_out,
+            d_mlp_mid,
+        }
+    }
+}
 
 struct Eagle3Weights {
     fc: LinearWeight,
@@ -245,19 +265,34 @@ impl Eagle3Drafter {
             })
         })?;
 
-        let mut ws_arena = DeviceArena::new();
-        let (r_emb, r_hst, r_qkv_in, r_res, r_nrm, r_qkv, r_qr, r_ao, r_mlp) = (
-            ws_arena.reserve(EAGLE_CHUNK_M * h * 2)?,
-            ws_arena.reserve(EAGLE_CHUNK_M * h * 2)?,
-            ws_arena.reserve(EAGLE_CHUNK_M * qkv_in * 2)?,
-            ws_arena.reserve(EAGLE_CHUNK_M * h * 2)?,
-            ws_arena.reserve(EAGLE_CHUNK_M * h * 2)?,
-            ws_arena.reserve(EAGLE_CHUNK_M * qkv_dim * 2)?,
-            ws_arena.reserve(EAGLE_CHUNK_M * q_dim * 2)?,
-            ws_arena.reserve(EAGLE_CHUNK_M * q_dim * 2)?,
-            ws_arena.reserve(EAGLE_CHUNK_M * inter * 2)?,
-        );
-        ws_arena.materialize(ctx)?;
+        let (
+            ws_arena,
+            Eagle3WsSlices {
+                d_eagle_emb,
+                d_eagle_h_state,
+                d_eagle_qkv_in,
+                d_residual,
+                d_norm,
+                d_qkv,
+                d_q_rot,
+                d_attn_out,
+                d_mlp_mid,
+            },
+        ) = Eagle3WsSlices::allocate(
+            ctx,
+            DeviceArena::new(),
+            Eagle3WsSpec {
+                d_eagle_emb: EAGLE_CHUNK_M * h * 2,
+                d_eagle_h_state: EAGLE_CHUNK_M * h * 2,
+                d_eagle_qkv_in: EAGLE_CHUNK_M * qkv_in * 2,
+                d_residual: EAGLE_CHUNK_M * h * 2,
+                d_norm: EAGLE_CHUNK_M * h * 2,
+                d_qkv: EAGLE_CHUNK_M * qkv_dim * 2,
+                d_q_rot: EAGLE_CHUNK_M * q_dim * 2,
+                d_attn_out: EAGLE_CHUNK_M * q_dim * 2,
+                d_mlp_mid: EAGLE_CHUNK_M * inter * 2,
+            },
+        )?;
 
         let (d_rope_cos, d_rope_sin) = upload_rope_tables_buf(
             ctx,
@@ -284,15 +319,6 @@ impl Eagle3Drafter {
         Ok(Self {
             cfg,
             max_ctx,
-            d_eagle_emb: DevSlice::from_alloc(&ws_arena, r_emb)?,
-            d_eagle_h_state: DevSlice::from_alloc(&ws_arena, r_hst)?,
-            d_eagle_qkv_in: DevSlice::from_alloc(&ws_arena, r_qkv_in)?,
-            d_residual: DevSlice::from_alloc(&ws_arena, r_res)?,
-            d_norm: DevSlice::from_alloc(&ws_arena, r_nrm)?,
-            d_qkv: DevSlice::from_alloc(&ws_arena, r_qkv)?,
-            d_q_rot: DevSlice::from_alloc(&ws_arena, r_qr)?,
-            d_attn_out: DevSlice::from_alloc(&ws_arena, r_ao)?,
-            d_mlp_mid: DevSlice::from_alloc(&ws_arena, r_mlp)?,
             weight_arena,
             ws_arena,
             w,
@@ -302,6 +328,15 @@ impl Eagle3Drafter {
             nvme_cache,
             d_rope_cos,
             d_rope_sin,
+            d_eagle_emb,
+            d_eagle_h_state,
+            d_eagle_qkv_in,
+            d_residual,
+            d_norm,
+            d_qkv,
+            d_q_rot,
+            d_attn_out,
+            d_mlp_mid,
             d_aux_queue,
             d_boundary_aux,
             h_boundary_aux,

@@ -6,6 +6,7 @@ pub mod cpu_ref;
 pub(crate) mod hybrid_moe_exec;
 pub(crate) mod loader;
 pub(crate) mod nvme_cache;
+pub(crate) mod workspace_layout;
 
 pub mod gpt_oss;
 pub mod hybrid_moe;

@@ -35,6 +35,7 @@ pub(crate) mod models;
 pub mod policy;
 pub(crate) mod prefix_cache;
 pub(crate) mod spec_driver;
+pub(crate) use models::workspace_layout;
 
 pub use models::{
     composable, cpu_ref, gpt_oss, hybrid_moe, inkling, mla_moe, nemochonk, qwen38_dense,

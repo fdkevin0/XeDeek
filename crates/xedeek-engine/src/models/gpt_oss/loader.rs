@@ -11,18 +11,60 @@ use xedeek_core::{ModelFamily, TensorDType};
 use xedeek_hf::{inspect_model_path, CheckpointSource};
 use xedeek_l0::{DeviceArena, KernelCatalog, KernelUnit, L0Context, L0Runtime, PinnedHostBuffer};
 
-use crate::arena_upload::{alloc_arena_slices, alloc_arena_vec, run_two_pass};
+use crate::arena_upload::run_two_pass;
 use crate::causal_target::{upload_buf, DevSlice};
 use crate::flash_next::moe_packs::{MAX_ROUTED_EXPERTS_CAP, PREFILL_META_GROUP_STRIDE};
 use crate::flash_next::prefill::moe::resident_prefill_max_groups;
 use crate::linear_dispatch::WeightQuant;
 use crate::lm_head::LmHeadDevice;
+use crate::workspace_layout::{define_arena_workspace, ArenaLayout, ArenaPlanner};
 use crate::EngineError;
 
 use super::state::{
     GptOssLayer, GptOssLoadOptions, GptOssTarget, GptOssWorkspace, GPT_OSS_HEAD_DIM,
     GPT_OSS_KV_PAGE_TOKENS, GPT_OSS_PREFILL_CHUNK_M,
 };
+
+define_arena_workspace! {
+    /// Per-layer paged Q8_0 KV cache slices inside `kv_arena`.
+    struct GptOssKvLayerSlices {
+        spec: GptOssKvLayerSpec,
+        plan: GptOssKvLayerPlan,
+        fields: {
+            k_pages,
+            k_scales,
+            v_pages,
+            v_scales,
+        }
+    }
+}
+
+define_arena_workspace! {
+    /// Named GPU scratch slices for [`GptOssWorkspace`] (exact reservation order).
+    struct GptOssWsSlices {
+        spec: GptOssWsSpec,
+        plan: GptOssWsPlan,
+        fields: {
+            d_residual,
+            d_norm,
+            d_norm_pad,
+            d_qkv,
+            d_q_rot,
+            d_attn_out,
+            d_router_ids,
+            d_router_wts,
+            d_moe_mid,
+            d_pair_out,
+            d_grp_slots,
+            d_grp_cnt,
+            d_grp_tok_ids,
+            d_grp_pair_ids,
+            d_grp_wts,
+            d_tok_cnt,
+            d_tok_pair_ids,
+        }
+    }
+}
 
 impl GptOssTarget {
     /// Loads a `GptOssMoe` (`MXFP4_G32`) HuggingFace Safetensors directory 100% into VRAM.
@@ -112,18 +154,30 @@ impl GptOssTarget {
             .max(1);
         let swa_ring_cap = (swa_pages * GPT_OSS_KV_PAGE_TOKENS) as i32;
 
-        let mut kv_sizes = Vec::with_capacity(n_layers * 4);
-        for l in 0..n_layers {
-            let pages = if cfg.is_swa_layer(l as u32) {
-                swa_pages
-            } else {
-                full_pages
-            };
-            let scale_elems = pages * n_kv * GPT_OSS_KV_PAGE_TOKENS;
-            let (data_b, scale_b) = (scale_elems * GPT_OSS_HEAD_DIM, scale_elems * 2);
-            kv_sizes.extend_from_slice(&[data_b, scale_b, data_b, scale_b]);
-        }
-        let (kv_arena, kv_slices) = alloc_arena_vec(&ctx, DeviceArena::new(), &kv_sizes)?;
+        let (kv_arena, kv_layers) = {
+            let mut planner = ArenaPlanner::default_arena();
+            let mut plans = Vec::with_capacity(n_layers);
+            for l in 0..n_layers {
+                let pages = if cfg.is_swa_layer(l as u32) {
+                    swa_pages
+                } else {
+                    full_pages
+                };
+                let scale_elems = pages * n_kv * GPT_OSS_KV_PAGE_TOKENS;
+                let (data_b, scale_b) = (scale_elems * GPT_OSS_HEAD_DIM, scale_elems * 2);
+                plans.push(
+                    planner.reserve_layout::<GptOssKvLayerSlices>(GptOssKvLayerSpec {
+                        k_pages: data_b,
+                        k_scales: scale_b,
+                        v_pages: data_b,
+                        v_scales: scale_b,
+                    })?,
+                );
+            }
+            let materialized = planner.materialize(&ctx)?;
+            let layers = materialized.resolve_vec::<GptOssKvLayerSlices>(plans)?;
+            (materialized.into_arena(), layers)
+        };
 
         // 4. Two-pass weight reserve & stream upload into `weight_arena`.
         let gu_qw_bytes = num_experts * Mxfp4G32Spec::qweight_u32_count(2 * inter, hidden) * 4;
@@ -138,7 +192,7 @@ impl GptOssTarget {
             run_two_pass(&ctx, list, DeviceArena::new(), Some(&source), (1, 1), |p| {
                 let final_norm = p.norm(&format!("{model_prefix}norm.weight"), false, hidden)?;
                 let mut layers = Vec::with_capacity(n_layers);
-                for l in 0..n_layers {
+                for (l, &kv) in kv_layers.iter().enumerate() {
                     let lp = format!("{layer_prefix}{l}");
                     let input_ln =
                         p.norm(&format!("{lp}.input_layernorm.weight"), false, hidden)?;
@@ -245,7 +299,6 @@ impl GptOssTarget {
                         )
                     };
                     let is_swa = cfg.is_swa_layer(l as u32);
-                    let ks = &kv_slices[l * 4..l * 4 + 4];
                     layers.push(GptOssLayer {
                         input_ln,
                         post_ln,
@@ -264,10 +317,10 @@ impl GptOssTarget {
                         experts_dn_bias,
                         swa_window: if is_swa { swa_window as i32 } else { 0 },
                         swa_ring_cap: if is_swa { swa_ring_cap } else { 0 },
-                        k_pages: ks[0],
-                        k_scales: ks[1],
-                        v_pages: ks[2],
-                        v_scales: ks[3],
+                        k_pages: kv.k_pages,
+                        k_scales: kv.k_scales,
+                        v_pages: kv.v_pages,
+                        v_scales: kv.v_scales,
                     });
                 }
                 Ok((final_norm, layers))
@@ -302,29 +355,47 @@ impl GptOssTarget {
         let max_grp_entries = max_groups * PREFILL_META_GROUP_STRIDE;
         let (
             ws_arena,
-            [d_residual, d_norm, d_norm_pad, d_qkv, d_q_rot, d_attn_out, d_router_ids, d_router_wts, d_moe_mid, d_pair_out, d_grp_slots, d_grp_cnt, d_grp_tok_ids, d_grp_pair_ids, d_grp_wts, d_tok_cnt, d_tok_pair_ids],
-        ) = alloc_arena_slices(
+            GptOssWsSlices {
+                d_residual,
+                d_norm,
+                d_norm_pad,
+                d_qkv,
+                d_q_rot,
+                d_attn_out,
+                d_router_ids,
+                d_router_wts,
+                d_moe_mid,
+                d_pair_out,
+                d_grp_slots,
+                d_grp_cnt,
+                d_grp_tok_ids,
+                d_grp_pair_ids,
+                d_grp_wts,
+                d_tok_cnt,
+                d_tok_pair_ids,
+            },
+        ) = GptOssWsSlices::allocate(
             &ctx,
             DeviceArena::new(),
-            [
-                prefill_chunk_m * hidden * 2,
-                prefill_chunk_m * hidden * 2,
-                prefill_chunk_m * pad_k * 2,
-                prefill_chunk_m * qkv_dim * 2,
-                prefill_chunk_m * q_dim * 2,
-                prefill_chunk_m * q_dim * 2,
-                max_pairs * 4,
-                max_pairs * 4,
-                max_pairs * inter * 2,
-                max_pairs * hidden * 2,
-                max_groups * 4,
-                max_groups * 4,
-                max_grp_entries * 4,
-                max_grp_entries * 4,
-                max_grp_entries * 4,
-                prefill_chunk_m * 4,
-                prefill_chunk_m * MAX_ROUTED_EXPERTS_CAP * 4,
-            ],
+            GptOssWsSpec {
+                d_residual: prefill_chunk_m * hidden * 2,
+                d_norm: prefill_chunk_m * hidden * 2,
+                d_norm_pad: prefill_chunk_m * pad_k * 2,
+                d_qkv: prefill_chunk_m * qkv_dim * 2,
+                d_q_rot: prefill_chunk_m * q_dim * 2,
+                d_attn_out: prefill_chunk_m * q_dim * 2,
+                d_router_ids: max_pairs * 4,
+                d_router_wts: max_pairs * 4,
+                d_moe_mid: max_pairs * inter * 2,
+                d_pair_out: max_pairs * hidden * 2,
+                d_grp_slots: max_groups * 4,
+                d_grp_cnt: max_groups * 4,
+                d_grp_tok_ids: max_grp_entries * 4,
+                d_grp_pair_ids: max_grp_entries * 4,
+                d_grp_wts: max_grp_entries * 4,
+                d_tok_cnt: prefill_chunk_m * 4,
+                d_tok_pair_ids: prefill_chunk_m * MAX_ROUTED_EXPERTS_CAP * 4,
+            },
         )?;
 
         let ws = GptOssWorkspace {
