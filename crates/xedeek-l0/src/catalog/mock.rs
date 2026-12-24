@@ -554,6 +554,11 @@ impl RecordingComputeSink {
 }
 
 impl ComputeSink for RecordingComputeSink {
+    #[inline]
+    fn accepts_synthetic_buffers(&self) -> bool {
+        true
+    }
+
     fn launch_kernel(
         &mut self,
         kernel: &Kernel,

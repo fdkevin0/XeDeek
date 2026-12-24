@@ -253,7 +253,9 @@ macro_rules! define_ze_lib {
         impl ZeLib {
             fn load_table(lib: Library, path: &str) -> L0Result<Self> {
                 Ok(Self {
-                    $($field: load_sym(&lib, path, $sym)?,)*
+                    // SAFETY: Every `$sym` and C function signature in `define_ze_lib!` matches
+                    // Level Zero `ze_api.h` ABI.
+                    $($field: unsafe { load_sym(&lib, path, $sym)? },)*
                     _lib: lib,
                 })
             }
@@ -313,8 +315,10 @@ unsafe impl Send for ZeLib {}
 // SAFETY: Level Zero C API function pointers are immutable and thread-safe to invoke concurrently.
 unsafe impl Sync for ZeLib {}
 
-fn load_sym<T: Copy>(lib: &Library, path: &str, name: &[u8]) -> L0Result<T> {
-    // SAFETY: Caller supplies the exact C ABI function pointer type matching `ze_api.h`.
+/// # Safety
+/// Caller must ensure `T` is the exact C ABI function pointer type exported for `name` in `lib`.
+unsafe fn load_sym<T: Copy>(lib: &Library, path: &str, name: &[u8]) -> L0Result<T> {
+    // SAFETY: Caller guarantees `T` matches the exported C ABI symbol signature.
     unsafe {
         lib.get::<T>(name)
             .map(|sym| *sym)

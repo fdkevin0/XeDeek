@@ -87,26 +87,39 @@ impl AlignedDmaPool {
     }
 
     #[inline]
+    fn checked_slot_offset(&self, slot: usize, slot_bytes: usize) -> usize {
+        let off = slot
+            .checked_mul(slot_bytes)
+            .expect("DMA bounce pool slot offset overflow");
+        let end = off
+            .checked_add(slot_bytes)
+            .expect("DMA bounce pool slot end overflow");
+        assert!(
+            end <= self.layout.size(),
+            "DMA bounce pool slot [{off}..{end}) exceeds allocation size {}",
+            self.layout.size()
+        );
+        off
+    }
+
+    #[inline]
     pub(crate) fn slot_mut(&mut self, slot: usize, slot_bytes: usize) -> &mut [u8] {
-        let off = slot * slot_bytes;
-        debug_assert!(off + slot_bytes <= self.layout.size());
-        // SAFETY: Caller guarantees `off + slot_bytes <= self.layout.size()` and no concurrent I/O.
+        let off = self.checked_slot_offset(slot, slot_bytes);
+        // SAFETY: `checked_slot_offset` verified `[off..off + slot_bytes)` is in bounds; `&mut self` prevents aliasing.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().add(off), slot_bytes) }
     }
 
     #[inline]
     pub(crate) fn slot_slice(&self, slot: usize, slot_bytes: usize) -> &[u8] {
-        let off = slot * slot_bytes;
-        debug_assert!(off + slot_bytes <= self.layout.size());
-        // SAFETY: Caller guarantees `off + slot_bytes <= self.layout.size()` and completed I/O.
+        let off = self.checked_slot_offset(slot, slot_bytes);
+        // SAFETY: `checked_slot_offset` verified `[off..off + slot_bytes)` is in bounds; `&self` prevents mutation.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(off), slot_bytes) }
     }
 
     #[inline]
     pub(crate) fn slot_ptr_mut(&mut self, slot: usize, slot_bytes: usize) -> *mut u8 {
-        let off = slot * slot_bytes;
-        debug_assert!(off + slot_bytes <= self.layout.size());
-        // SAFETY: Caller guarantees `off + slot_bytes <= self.layout.size()`.
+        let off = self.checked_slot_offset(slot, slot_bytes);
+        // SAFETY: `checked_slot_offset` verified `[off..off + slot_bytes)` is in bounds.
         unsafe { self.ptr.as_ptr().add(off) }
     }
 }
@@ -143,7 +156,12 @@ impl DirectIoBackend {
     /// Submits a non-blocking `io_uring` read batch (`(file, aligned_off, aligned_len)`) into
     /// `bounce` slots `0..reqs.len()`. Returns `Ok(Some(pushed))` if submitted via `io_uring`,
     /// or `Ok(None)` when on the synchronous `Fallback` backend.
-    pub(crate) fn submit_async_reads<'a>(
+    ///
+    /// # Safety
+    /// Caller must keep `bounce` (without reallocating, dropping, or reading/writing submitted
+    /// slots) and every submitted `&File` alive until `reap_async_reads` completes for all
+    /// `pushed` operations.
+    pub(crate) unsafe fn submit_async_reads<'a>(
         &mut self,
         bounce: &mut AlignedDmaPool,
         slot_bytes: usize,
@@ -154,9 +172,14 @@ impl DirectIoBackend {
         };
         let mut pushed = 0usize;
         for (slot, (file, aligned_off, aligned_len)) in reqs.enumerate() {
+            if aligned_len > slot_bytes {
+                return Err(CpuMoeError::InvalidArgument(
+                    "io_uring read length exceeds DMA bounce slot capacity",
+                ));
+            }
             let ptr = bounce.slot_ptr_mut(slot, slot_bytes);
-            // SAFETY: `ptr` points into `bounce` with length `aligned_len <= slot_bytes` and
-            // caller keeps both `bounce` and `file` live until `reap_async_reads` completes.
+            // SAFETY: `aligned_len <= slot_bytes`, `slot_ptr_mut` verified slot bounds, and caller
+            // guarantees `bounce` and `file` stay live until `reap_async_reads` completes.
             if unsafe {
                 push_rw_sqe(
                     ring,

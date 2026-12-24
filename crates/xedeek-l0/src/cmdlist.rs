@@ -446,16 +446,20 @@ impl ImmediateList {
     ) -> L0Result<()> {
         let (dst_addr, src_addr) =
             resolve_arena_d2d_addrs(arena, dst, dst_offset, src, src_offset, len)?;
-        append_copy_raw(
-            &self.ctx,
-            self.handle,
-            "zeCommandListAppendMemoryCopy(D2D_arena)",
-            dst_addr as *mut c_void,
-            src_addr as *const c_void,
-            len,
-            signal,
-            wait,
-        )?;
+        // SAFETY: `resolve_arena_d2d_addrs` verified live `DeviceBuffer` slabs, bounds, and
+        // non-overlapping `[dst, dst+len)` vs `[src, src+len)` ranges.
+        unsafe {
+            append_copy_raw(
+                &self.ctx,
+                self.handle,
+                "zeCommandListAppendMemoryCopy(D2D_arena)",
+                dst_addr as *mut c_void,
+                src_addr as *const c_void,
+                len,
+                signal,
+                wait,
+            )?;
+        }
         self.d2d_bytes = self.d2d_bytes.saturating_add(len as u64);
         Ok(())
     }
@@ -487,16 +491,19 @@ impl ImmediateList {
             CopyDir::D2h => ("zeCommandListAppendMemoryCopy(D2H)", &mut self.d2h_bytes),
             CopyDir::D2d => ("zeCommandListAppendMemoryCopy(D2D)", &mut self.d2d_bytes),
         };
-        append_copy_raw(
-            &self.ctx,
-            self.handle,
-            api_name,
-            dst_ptr,
-            src_ptr,
-            len,
-            signal,
-            wait,
-        )?;
+        // SAFETY: `validate_copy_range` verified bounds; distinct `&mut`/`&` borrows prevent aliasing.
+        unsafe {
+            append_copy_raw(
+                &self.ctx,
+                self.handle,
+                api_name,
+                dst_ptr,
+                src_ptr,
+                len,
+                signal,
+                wait,
+            )?;
+        }
         *counter = counter.saturating_add(len as u64);
         Ok(())
     }
@@ -533,7 +540,8 @@ impl ImmediateList {
                 .add(dst_offset)
                 .cast::<c_void>()
         };
-        append_fill_zero_raw(&self.ctx, self.handle, dst_ptr, len, signal, wait)
+        // SAFETY: `validate_fill_range` verified `[dst_offset..dst_offset + len)` inside live `dst`.
+        unsafe { append_fill_zero_raw(&self.ctx, self.handle, dst_ptr, len, signal, wait) }
     }
 
     /// Enqueue an execution/memory barrier on this immediate command list.
@@ -837,8 +845,11 @@ where
     ze_check(api_name, rc)
 }
 
+/// # Safety
+/// Caller must ensure `dst_ptr` and `src_ptr` point to valid, non-overlapping live memory
+/// ranges of at least `len` bytes and that `handle` is live.
 #[expect(clippy::too_many_arguments, reason = "raw Level Zero copy wrapper")]
-fn append_copy_raw(
+unsafe fn append_copy_raw(
     ctx: &L0Context,
     handle: ze_command_list_handle_t,
     api_name: &'static str,
@@ -849,7 +860,7 @@ fn append_copy_raw(
     wait: &[&Event],
 ) -> L0Result<()> {
     with_sync_events(api_name, signal, wait, |sig, n_wait, p_wait| {
-        // SAFETY: Caller validated `dst_ptr`/`src_ptr` ranges for `len` bytes; `handle` and event handles are live.
+        // SAFETY: Caller upheld pointer validity, non-overlap, `len` bounds, and live handles.
         unsafe {
             (ctx.inner.lib.ze_command_list_append_memory_copy)(
                 handle, dst_ptr, src_ptr, len, sig, n_wait, p_wait,
@@ -858,7 +869,10 @@ fn append_copy_raw(
     })
 }
 
-fn append_fill_zero_raw(
+/// # Safety
+/// Caller must ensure `dst_ptr` points to a valid live device buffer range of at least `len`
+/// bytes and that `handle` is live.
+unsafe fn append_fill_zero_raw(
     ctx: &L0Context,
     handle: ze_command_list_handle_t,
     dst_ptr: *mut c_void,
@@ -872,7 +886,7 @@ fn append_fill_zero_raw(
         signal,
         wait,
         |sig, n_wait, p_wait| {
-            // SAFETY: Caller validated `dst_ptr` range for `len` bytes; `zero` pattern and event handles are valid for this call.
+            // SAFETY: Caller upheld `dst_ptr` range validity for `len` bytes and live handles.
             unsafe {
                 (ctx.inner.lib.ze_command_list_append_memory_fill)(
                     handle,
@@ -918,6 +932,11 @@ fn append_launch_raw(
     signal: Option<&Event>,
     wait: &[&Event],
 ) -> L0Result<()> {
+    if args.has_synthetic() {
+        return Err(L0Error::InvalidArgument(
+            "cannot launch synthetic device buffer on a live Level Zero command list".into(),
+        ));
+    }
     if kind != QueueKind::Compute {
         return Err(L0Error::InvalidArgument(
             "cannot launch compute kernel on a Copy-only BCS command list".into(),
@@ -950,6 +969,25 @@ fn append_launch_raw(
     )
 }
 
+fn validate_non_overlapping_same_slab(
+    dst_start: usize,
+    src_start: usize,
+    len: usize,
+) -> L0Result<()> {
+    let dst_end = dst_start
+        .checked_add(len)
+        .ok_or_else(|| L0Error::InvalidArgument("arena D2D dst range overflow".into()))?;
+    let src_end = src_start
+        .checked_add(len)
+        .ok_or_else(|| L0Error::InvalidArgument("arena D2D src range overflow".into()))?;
+    if dst_start < src_end && src_start < dst_end {
+        return Err(L0Error::InvalidArgument(format!(
+            "arena D2D copy ranges overlap on the same slab: dst [{dst_start}..{dst_end}) vs src [{src_start}..{src_end})"
+        )));
+    }
+    Ok(())
+}
+
 fn resolve_arena_d2d_addrs(
     arena: &DeviceArena,
     dst: ArenaAlloc,
@@ -959,10 +997,31 @@ fn resolve_arena_d2d_addrs(
     len: usize,
 ) -> L0Result<(u64, u64)> {
     validate_copy_range(src_offset, dst_offset, len, src.size, dst.size)?;
-    Ok((
-        arena.device_addr(dst)? + dst_offset as u64,
-        arena.device_addr(src)? + src_offset as u64,
-    ))
+    // Use `arena.slab(...)` rather than `device_addr(...)` so synthetic offline arenas cannot
+    // reach live `zeCommandListAppendMemoryCopy`.
+    let dst_slab = arena.slab(dst.slab_idx)?;
+    let src_slab = arena.slab(src.slab_idx)?;
+    let dst_start = dst
+        .offset
+        .checked_add(dst_offset)
+        .ok_or_else(|| L0Error::InvalidArgument("arena D2D dst offset overflow".into()))?;
+    let src_start = src
+        .offset
+        .checked_add(src_offset)
+        .ok_or_else(|| L0Error::InvalidArgument("arena D2D src offset overflow".into()))?;
+    validate_copy_range(src_start, dst_start, len, src_slab.len(), dst_slab.len())?;
+    if dst.slab_idx == src.slab_idx {
+        validate_non_overlapping_same_slab(dst_start, src_start, len)?;
+    }
+    let dst_addr = dst_slab
+        .device_addr()
+        .checked_add(dst_start as u64)
+        .ok_or_else(|| L0Error::InvalidArgument("arena D2D dst address overflow".into()))?;
+    let src_addr = src_slab
+        .device_addr()
+        .checked_add(src_start as u64)
+        .ok_or_else(|| L0Error::InvalidArgument("arena D2D src address overflow".into()))?;
+    Ok((dst_addr, src_addr))
 }
 
 fn validate_range(label: &str, offset: usize, len: usize, bound: usize) -> L0Result<()> {
@@ -1012,6 +1071,21 @@ mod tests {
         assert!(validate_fill_range(0, 0, 64).is_err());
         assert!(validate_fill_range(32, 33, 64).is_err());
         assert!(validate_fill_range(32, 32, 64).is_ok());
+    }
+
+    #[test]
+    fn arena_d2d_rejects_synthetic_arena_and_overlapping_same_slab() {
+        let mut arena = DeviceArena::new();
+        let a = arena.reserve(256).unwrap();
+        let b = arena.reserve(256).unwrap();
+        arena.materialize_synthetic(0x1000_0000).unwrap();
+        assert!(resolve_arena_d2d_addrs(&arena, b, 0, a, 0, 128).is_err());
+
+        assert!(validate_non_overlapping_same_slab(0, 0, 64).is_err());
+        assert!(validate_non_overlapping_same_slab(32, 0, 64).is_err());
+        assert!(validate_non_overlapping_same_slab(0, 32, 64).is_err());
+        assert!(validate_non_overlapping_same_slab(0, 64, 64).is_ok());
+        assert!(validate_non_overlapping_same_slab(64, 0, 64).is_ok());
     }
 
     #[test]

@@ -203,6 +203,7 @@ pub struct DevBufRef<'a, T> {
     addr: u64,
     len_elems: usize,
     arena_id: ArenaId,
+    synthetic: bool,
     _marker: PhantomData<&'a T>,
 }
 
@@ -221,6 +222,7 @@ impl<T> PartialEq for DevBufRef<'_, T> {
         self.addr == other.addr
             && self.len_elems == other.len_elems
             && self.arena_id == other.arena_id
+            && self.synthetic == other.synthetic
     }
 }
 
@@ -238,14 +240,27 @@ impl<T> fmt::Debug for DevBufRef<'_, T> {
 }
 
 impl<'a, T> DevBufRef<'a, T> {
-    pub(crate) fn new_checked(addr: u64, len_elems: usize, arena_id: ArenaId) -> L0Result<Self> {
+    pub(crate) fn new_checked(
+        addr: u64,
+        len_elems: usize,
+        arena_id: ArenaId,
+        synthetic: bool,
+    ) -> L0Result<Self> {
         let _ = validate_typed_view::<T>(addr, len_elems)?;
         Ok(Self {
             addr,
             len_elems,
             arena_id,
+            synthetic,
             _marker: PhantomData,
         })
+    }
+
+    /// Returns `true` if this view originates from an offline synthetic backing rather than live
+    /// GPU USM memory.
+    #[inline]
+    pub const fn is_synthetic(&self) -> bool {
+        self.synthetic
     }
 
     /// Number of `T` elements covered by this view.
@@ -292,6 +307,7 @@ impl<'a, T> DevBufRef<'a, T> {
             addr: new_addr,
             len_elems: len,
             arena_id: self.arena_id,
+            synthetic: self.synthetic,
             _marker: PhantomData,
         })
     }
@@ -327,6 +343,7 @@ impl<'a, T> DevBufRef<'a, T> {
             addr: self.addr,
             len_elems: self.byte_len(),
             arena_id: self.arena_id,
+            synthetic: self.synthetic,
             _marker: PhantomData,
         }
     }
@@ -382,6 +399,7 @@ pub struct DevBufMut<'a, T> {
     addr: u64,
     len_elems: usize,
     arena_id: ArenaId,
+    synthetic: bool,
     _marker: PhantomData<&'a mut T>,
 }
 
@@ -391,6 +409,7 @@ impl<T> PartialEq for DevBufMut<'_, T> {
         self.addr == other.addr
             && self.len_elems == other.len_elems
             && self.arena_id == other.arena_id
+            && self.synthetic == other.synthetic
     }
 }
 
@@ -408,14 +427,27 @@ impl<T> fmt::Debug for DevBufMut<'_, T> {
 }
 
 impl<'a, T> DevBufMut<'a, T> {
-    pub(crate) fn new_checked(addr: u64, len_elems: usize, arena_id: ArenaId) -> L0Result<Self> {
+    pub(crate) fn new_checked(
+        addr: u64,
+        len_elems: usize,
+        arena_id: ArenaId,
+        synthetic: bool,
+    ) -> L0Result<Self> {
         let _ = validate_typed_view::<T>(addr, len_elems)?;
         Ok(Self {
             addr,
             len_elems,
             arena_id,
+            synthetic,
             _marker: PhantomData,
         })
+    }
+
+    /// Returns `true` if this view originates from an offline synthetic backing rather than live
+    /// GPU USM memory.
+    #[inline]
+    pub const fn is_synthetic(&self) -> bool {
+        self.synthetic
     }
 
     /// Number of `T` elements covered by this mutable view.
@@ -462,6 +494,7 @@ impl<'a, T> DevBufMut<'a, T> {
             addr: self.addr,
             len_elems: self.len_elems,
             arena_id: self.arena_id,
+            synthetic: self.synthetic,
             _marker: PhantomData,
         }
     }
@@ -474,6 +507,7 @@ impl<'a, T> DevBufMut<'a, T> {
             addr: self.addr,
             len_elems: self.len_elems,
             arena_id: self.arena_id,
+            synthetic: self.synthetic,
             _marker: PhantomData,
         }
     }
@@ -486,6 +520,7 @@ impl<'a, T> DevBufMut<'a, T> {
             addr: self.addr,
             len_elems: self.len_elems,
             arena_id: self.arena_id,
+            synthetic: self.synthetic,
             _marker: PhantomData,
         }
     }
@@ -497,6 +532,7 @@ impl<'a, T> DevBufMut<'a, T> {
             addr: new_addr,
             len_elems: len,
             arena_id: self.arena_id,
+            synthetic: self.synthetic,
             _marker: PhantomData,
         })
     }
@@ -508,6 +544,7 @@ impl<'a, T> DevBufMut<'a, T> {
             addr: new_addr,
             len_elems: len,
             arena_id: self.arena_id,
+            synthetic: self.synthetic,
             _marker: PhantomData,
         })
     }
@@ -552,12 +589,14 @@ impl<'a, T> DevBufMut<'a, T> {
             addr: self.addr,
             len_elems: mid,
             arena_id: self.arena_id,
+            synthetic: self.synthetic,
             _marker: PhantomData,
         };
         let right = DevBufMut {
             addr: right_addr,
             len_elems: self.len_elems - mid,
             arena_id: self.arena_id,
+            synthetic: self.synthetic,
             _marker: PhantomData,
         };
         Ok((left, right))
@@ -577,12 +616,14 @@ impl<'a, T> DevBufMut<'a, T> {
             addr: self.addr,
             len_elems: mid,
             arena_id: self.arena_id,
+            synthetic: self.synthetic,
             _marker: PhantomData,
         };
         let right = Self {
             addr: right_addr,
             len_elems: self.len_elems - mid,
             arena_id: self.arena_id,
+            synthetic: self.synthetic,
             _marker: PhantomData,
         };
         Ok((left, right))
@@ -787,13 +828,13 @@ impl SyntheticDeviceRegion {
     /// Borrow the entire region as a typed read-only [`DevBufRef`].
     pub fn as_typed_ref<T>(&self) -> L0Result<DevBufRef<'_, T>> {
         let len_elems = full_region_elem_count::<T>(self.base_addr, self.byte_len)?;
-        DevBufRef::new_checked(self.base_addr, len_elems, self.arena_id)
+        DevBufRef::new_checked(self.base_addr, len_elems, self.arena_id, true)
     }
 
     /// Mutably borrow the entire region as an exclusive [`DevBufMut`].
     pub fn as_typed_mut<T>(&mut self) -> L0Result<DevBufMut<'_, T>> {
         let len_elems = full_region_elem_count::<T>(self.base_addr, self.byte_len)?;
-        DevBufMut::new_checked(self.base_addr, len_elems, self.arena_id)
+        DevBufMut::new_checked(self.base_addr, len_elems, self.arena_id, true)
     }
 
     /// Borrow a byte-offset sub-region as a typed read-only [`DevBufRef`].
@@ -803,7 +844,7 @@ impl SyntheticDeviceRegion {
         len_elems: usize,
     ) -> L0Result<DevBufRef<'_, T>> {
         let addr = sub_region_addr::<T>(self.base_addr, self.byte_len, byte_offset, len_elems)?;
-        DevBufRef::new_checked(addr, len_elems, self.arena_id)
+        DevBufRef::new_checked(addr, len_elems, self.arena_id, true)
     }
 
     /// Mutably borrow a byte-offset sub-region as an exclusive [`DevBufMut`].
@@ -813,7 +854,7 @@ impl SyntheticDeviceRegion {
         len_elems: usize,
     ) -> L0Result<DevBufMut<'_, T>> {
         let addr = sub_region_addr::<T>(self.base_addr, self.byte_len, byte_offset, len_elems)?;
-        DevBufMut::new_checked(addr, len_elems, self.arena_id)
+        DevBufMut::new_checked(addr, len_elems, self.arena_id, true)
     }
 }
 
@@ -834,12 +875,12 @@ mod tests {
     #[test]
     fn validate_typed_view_rejects_zst_null_misaligned_and_overflow() {
         let id = ArenaId::next();
-        assert!(DevBufRef::<()>::new_checked(0x1000, 4, id).is_err());
-        assert!(DevBufRef::<f32>::new_checked(0, 4, id).is_err());
-        assert!(DevBufRef::<u64>::new_checked(0x1004, 2, id).is_err());
-        assert!(DevBufRef::<u64>::new_checked(0x1000, usize::MAX, id).is_err());
-        assert!(DevBufRef::<u64>::new_checked(u64::MAX - 7, 2, id).is_err());
-        let ok = DevBufRef::<u64>::new_checked(0x1008, 4, id).unwrap();
+        assert!(DevBufRef::<()>::new_checked(0x1000, 4, id, true).is_err());
+        assert!(DevBufRef::<f32>::new_checked(0, 4, id, true).is_err());
+        assert!(DevBufRef::<u64>::new_checked(0x1004, 2, id, true).is_err());
+        assert!(DevBufRef::<u64>::new_checked(0x1000, usize::MAX, id, true).is_err());
+        assert!(DevBufRef::<u64>::new_checked(u64::MAX - 7, 2, id, true).is_err());
+        let ok = DevBufRef::<u64>::new_checked(0x1008, 4, id, true).unwrap();
         assert_eq!(ok.byte_len(), 32);
         assert_eq!(ok.end_addr(), 0x1028);
     }
@@ -847,7 +888,7 @@ mod tests {
     #[test]
     fn checked_subrange_rejects_overflow_and_oob() {
         let id = ArenaId::next();
-        let v = DevBufRef::<u32>::new_checked(0x2000, 8, id).unwrap();
+        let v = DevBufRef::<u32>::new_checked(0x2000, 8, id, true).unwrap();
         assert!(v.subslice(usize::MAX, 1).is_err());
         assert!(v.subslice(5, 4).is_err());
         assert!(v.offset(9).is_err());

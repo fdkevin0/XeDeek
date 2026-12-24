@@ -168,14 +168,14 @@ impl DeviceBuffer {
     pub fn as_typed_ref<T>(&self) -> L0Result<DevBufRef<'_, T>> {
         let addr = self.device_addr();
         let len_elems = full_region_elem_count::<T>(addr, self.len)?;
-        DevBufRef::new_checked(addr, len_elems, self.arena_id)
+        DevBufRef::new_checked(addr, len_elems, self.arena_id, false)
     }
 
     /// Mutably borrow the entire device buffer as an exclusive [`DevBufMut`].
     pub fn as_typed_mut<T>(&mut self) -> L0Result<DevBufMut<'_, T>> {
         let addr = self.device_addr();
         let len_elems = full_region_elem_count::<T>(addr, self.len)?;
-        DevBufMut::new_checked(addr, len_elems, self.arena_id)
+        DevBufMut::new_checked(addr, len_elems, self.arena_id, false)
     }
 
     /// Borrow a byte-offset sub-region of this device buffer as a read-only [`DevBufRef`].
@@ -185,7 +185,7 @@ impl DeviceBuffer {
         len_elems: usize,
     ) -> L0Result<DevBufRef<'_, T>> {
         let addr = sub_region_addr::<T>(self.device_addr(), self.len, byte_offset, len_elems)?;
-        DevBufRef::new_checked(addr, len_elems, self.arena_id)
+        DevBufRef::new_checked(addr, len_elems, self.arena_id, false)
     }
 
     /// Mutably borrow a byte-offset sub-region of this device buffer as an exclusive [`DevBufMut`].
@@ -195,7 +195,7 @@ impl DeviceBuffer {
         len_elems: usize,
     ) -> L0Result<DevBufMut<'_, T>> {
         let addr = sub_region_addr::<T>(self.device_addr(), self.len, byte_offset, len_elems)?;
-        DevBufMut::new_checked(addr, len_elems, self.arena_id)
+        DevBufMut::new_checked(addr, len_elems, self.arena_id, false)
     }
 
     #[inline]
@@ -589,6 +589,12 @@ impl DeviceArena {
         Ok(())
     }
 
+    /// Returns `true` if this arena was materialized synthetically for offline CPU-only testing.
+    #[inline]
+    pub fn is_synthetic(&self) -> bool {
+        !self.synthetic_slab_bases.is_empty()
+    }
+
     /// Number of slabs reserved (or allocated).
     #[inline]
     pub fn slab_count(&self) -> usize {
@@ -662,7 +668,7 @@ impl DeviceArena {
     /// arenas, and misaligned or out-of-bounds slices.
     pub fn resolve_ref<T>(&self, slice: TypedArenaSlice<T>) -> L0Result<DevBufRef<'_, T>> {
         let addr = self.resolve_slice_addr(slice)?;
-        DevBufRef::new_checked(addr, slice.len(), self.arena_id)
+        DevBufRef::new_checked(addr, slice.len(), self.arena_id, self.is_synthetic())
     }
 
     /// Resolve a [`TypedArenaSlice<T>`] into an exclusive mutable [`DevBufMut<'_, T>`].
@@ -671,7 +677,7 @@ impl DeviceArena {
     /// arenas, and misaligned or out-of-bounds slices.
     pub fn resolve_mut<T>(&mut self, slice: TypedArenaSlice<T>) -> L0Result<DevBufMut<'_, T>> {
         let addr = self.resolve_slice_addr(slice)?;
-        DevBufMut::new_checked(addr, slice.len(), self.arena_id)
+        DevBufMut::new_checked(addr, slice.len(), self.arena_id, self.is_synthetic())
     }
 
     /// Resolve a sub-range `[byte_offset..byte_offset + len_elems * size_of::<T>())` inside
@@ -684,7 +690,7 @@ impl DeviceArena {
     ) -> L0Result<DevBufRef<'_, T>> {
         let base_addr = self.device_addr(alloc)?;
         let addr = typed_buf::sub_region_addr::<T>(base_addr, alloc.size, byte_offset, len_elems)?;
-        DevBufRef::new_checked(addr, len_elems, self.arena_id)
+        DevBufRef::new_checked(addr, len_elems, self.arena_id, self.is_synthetic())
     }
 
     /// Resolve a sub-range `[byte_offset..byte_offset + len_elems * size_of::<T>())` inside
@@ -697,7 +703,7 @@ impl DeviceArena {
     ) -> L0Result<DevBufMut<'_, T>> {
         let base_addr = self.device_addr(alloc)?;
         let addr = typed_buf::sub_region_addr::<T>(base_addr, alloc.size, byte_offset, len_elems)?;
-        DevBufMut::new_checked(addr, len_elems, self.arena_id)
+        DevBufMut::new_checked(addr, len_elems, self.arena_id, self.is_synthetic())
     }
 
     /// Borrow an allocated slab by index.
