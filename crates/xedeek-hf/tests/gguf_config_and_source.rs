@@ -436,9 +436,21 @@ fn qwen3moe_scans_all_layers_for_expert_quant_and_unifies_mixed_experts_to_w4a16
             .zero_tensor("blk.0.attn_output.weight", vec![256, 256], GgmlType::Q4_K)
             .zero_tensor("blk.0.ffn_norm.weight", vec![256], GgmlType::F32)
             .zero_tensor("blk.0.ffn_gate_inp.weight", vec![256, 2], GgmlType::F32)
-            .zero_tensor("blk.0.ffn_gate_exps.weight", vec![256, 256, 2], GgmlType::Q4_K)
-            .zero_tensor("blk.0.ffn_up_exps.weight", vec![256, 256, 2], GgmlType::Q4_K)
-            .zero_tensor("blk.0.ffn_down_exps.weight", vec![256, 256, 2], GgmlType::Q4_K)
+            .zero_tensor(
+                "blk.0.ffn_gate_exps.weight",
+                vec![256, 256, 2],
+                GgmlType::Q4_K,
+            )
+            .zero_tensor(
+                "blk.0.ffn_up_exps.weight",
+                vec![256, 256, 2],
+                GgmlType::Q4_K,
+            )
+            .zero_tensor(
+                "blk.0.ffn_down_exps.weight",
+                vec![256, 256, 2],
+                GgmlType::Q4_K,
+            )
             // Layer 1: IQ4_XS fused gate_up + `layer1_down_type` down
             .zero_tensor("blk.1.attn_norm.weight", vec![256], GgmlType::F32)
             .zero_tensor("blk.1.attn_q.weight", vec![256, 256], GgmlType::Q4_K)
