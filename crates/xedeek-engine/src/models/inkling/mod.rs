@@ -146,7 +146,7 @@ impl InklingRunner {
                     clamped_k: params.clamped_k,
                 },
             );
-            let _ = run_spec_loop(&mut session, &mut idx, &mut state, None, on_batch, || false)?;
+            let _ = run_spec_loop(&mut session, &mut idx, &mut state, on_batch, || false)?;
         }
         stats.decode_ms = ms_since(t_dec0);
         Ok(generated)
@@ -302,7 +302,7 @@ impl CausalTarget for InklingRunner {
         let (generated, stats) = self.generate_spec_dspark(
             &req.prompt_ids,
             max_gen,
-            7,
+            self.dspark_draft_k,
             true,
             req.stop_tokens(),
             on_batch,

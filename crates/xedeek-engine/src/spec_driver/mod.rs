@@ -462,197 +462,6 @@ impl RoundPolicy {
     }
 }
 
-/// Configuration for [`RooflineCostGate`] negative-speedup detection.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct RooflineGateConfig {
-    /// Baseline target-only `M=1` decode latency in milliseconds (`t_decode`).
-    pub(crate) baseline_decode_ms: f64,
-    /// Exponential moving average smoothing factor (`0.0..=1.0`).
-    pub(crate) ema_alpha: f64,
-    /// Minimum speculative rounds observed before bypass may engage.
-    pub(crate) min_rounds: usize,
-    /// Hysteresis multiplier: bypass engages when `spec_ms_per_tok >= t_decode * bypass_margin`.
-    pub(crate) bypass_margin: f64,
-    /// Target-only steps between periodic speculative recovery probes (`0` disables probing).
-    pub(crate) probe_interval: usize,
-}
-
-impl Default for RooflineGateConfig {
-    fn default() -> Self {
-        Self {
-            baseline_decode_ms: 10.0,
-            ema_alpha: 0.25,
-            min_rounds: 4,
-            bypass_margin: 1.0,
-            probe_interval: 8,
-        }
-    }
-}
-
-/// Explicit roofline cost gate detecting negative speculative speedup via
-/// `(t_draft + t_verify) / emitted_tokens < t_decode`.
-///
-/// When smoothed effective ms/token exceeds `t_decode * bypass_margin`, the gate temporarily
-/// bypasses speculation in favor of target-only `M=1` decoding and periodically probes
-/// speculation again every `probe_interval` target-only steps so transient low-acceptance
-/// stretches recover automatically.
-#[derive(Debug, Clone)]
-pub(crate) struct RooflineCostGate {
-    cfg: RooflineGateConfig,
-    t_decode_ms: f64,
-    ema_round_ms: f64,
-    ema_emitted: f64,
-    spec_rounds: usize,
-    bypass_active: bool,
-    bypass_steps: usize,
-}
-
-impl RooflineCostGate {
-    /// Creates a new roofline cost gate from `cfg`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "constructed by roofline-gated speculative loops and offline unit tests"
-        )
-    )]
-    pub(crate) fn new(cfg: RooflineGateConfig) -> Self {
-        let baseline = if cfg.baseline_decode_ms.is_finite() && cfg.baseline_decode_ms > 0.0 {
-            cfg.baseline_decode_ms
-        } else {
-            1.0
-        };
-        let alpha = if cfg.ema_alpha.is_finite() {
-            cfg.ema_alpha.clamp(0.01, 1.0)
-        } else {
-            0.25
-        };
-        let margin = if cfg.bypass_margin.is_finite() && cfg.bypass_margin > 0.0 {
-            cfg.bypass_margin
-        } else {
-            1.0
-        };
-        Self {
-            cfg: RooflineGateConfig {
-                baseline_decode_ms: baseline,
-                ema_alpha: alpha,
-                bypass_margin: margin,
-                ..cfg
-            },
-            t_decode_ms: baseline,
-            ema_round_ms: 0.0,
-            ema_emitted: 0.0,
-            spec_rounds: 0,
-            bypass_active: false,
-            bypass_steps: 0,
-        }
-    }
-
-    /// Pure single-round roofline profitability check:
-    /// returns `true` iff `(draft_ms + verify_ms) / emitted_tokens < decode_ms`.
-    #[inline]
-    pub(crate) fn is_round_profitable(
-        draft_ms: f64,
-        verify_ms: f64,
-        emitted_tokens: usize,
-        decode_ms: f64,
-    ) -> bool {
-        if emitted_tokens == 0
-            || !decode_ms.is_finite()
-            || decode_ms <= 0.0
-            || !draft_ms.is_finite()
-            || !verify_ms.is_finite()
-            || draft_ms < 0.0
-            || verify_ms < 0.0
-        {
-            return false;
-        }
-        ((draft_ms + verify_ms) / (emitted_tokens as f64)) < decode_ms
-    }
-
-    /// Returns `true` when the upcoming round should run speculation (normal mode or recovery probe).
-    #[inline]
-    pub(crate) fn should_speculate(&self) -> bool {
-        !self.bypass_active
-            || (self.cfg.probe_interval > 0 && self.bypass_steps >= self.cfg.probe_interval)
-    }
-
-    /// Returns `true` while negative-speedup bypass is currently engaged.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) const fn is_bypassed(&self) -> bool {
-        self.bypass_active
-    }
-
-    /// Smoothed effective milliseconds per emitted token during speculative rounds.
-    #[inline]
-    pub(crate) fn effective_ms_per_tok(&self) -> Option<f64> {
-        if self.spec_rounds == 0 || self.ema_emitted <= 0.0 {
-            None
-        } else {
-            Some(self.ema_round_ms / self.ema_emitted)
-        }
-    }
-
-    /// Estimated speedup ratio `t_decode / effective_spec_ms_per_tok` (`> 1.0` means profitable).
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn estimated_speedup(&self) -> Option<f64> {
-        self.effective_ms_per_tok()
-            .filter(|&ms| ms > 0.0)
-            .map(|ms| self.t_decode_ms / ms)
-    }
-
-    /// Updates smoothed round latency & emitted-token rate and toggles bypass if needed.
-    pub(crate) fn observe_spec_round(&mut self, draft_ms: f64, verify_ms: f64, emitted: usize) {
-        if !draft_ms.is_finite() || !verify_ms.is_finite() || draft_ms < 0.0 || verify_ms < 0.0 {
-            return;
-        }
-        let round_ms = draft_ms + verify_ms;
-        let emitted_f = emitted.max(1) as f64;
-        if self.spec_rounds == 0 {
-            self.ema_round_ms = round_ms;
-            self.ema_emitted = emitted_f;
-        } else {
-            let a = self.cfg.ema_alpha;
-            self.ema_round_ms = (1.0 - a) * self.ema_round_ms + a * round_ms;
-            self.ema_emitted = (1.0 - a) * self.ema_emitted + a * emitted_f;
-        }
-        self.spec_rounds += 1;
-
-        if self.bypass_active {
-            // Probe round: exit bypass immediately if the probe was profitable.
-            if Self::is_round_profitable(draft_ms, verify_ms, emitted, self.t_decode_ms) {
-                self.bypass_active = false;
-                self.bypass_steps = 0;
-                self.ema_round_ms = round_ms;
-                self.ema_emitted = emitted_f;
-            } else {
-                self.bypass_steps = 0;
-            }
-        } else if self.spec_rounds >= self.cfg.min_rounds {
-            if let Some(ms_per_tok) = self.effective_ms_per_tok() {
-                if ms_per_tok >= self.t_decode_ms * self.cfg.bypass_margin {
-                    self.bypass_active = true;
-                    self.bypass_steps = 0;
-                }
-            }
-        }
-    }
-
-    /// Records a target-only `M=1` decode step, updating the baseline `t_decode` EMA and
-    /// advancing the bypass probe counter.
-    pub(crate) fn observe_decode_round(&mut self, decode_ms: f64) {
-        if decode_ms.is_finite() && decode_ms > 0.0 {
-            let a = self.cfg.ema_alpha;
-            self.t_decode_ms = (1.0 - a) * self.t_decode_ms + a * decode_ms;
-        }
-        if self.bypass_active {
-            self.bypass_steps += 1;
-        }
-    }
-}
-
 /// Metadata returned by [`SpecSession::draft_round`] describing the burst written into
 /// `batch[1..=k]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -789,14 +598,8 @@ pub(crate) trait SpecSession {
     fn on_yield(&mut self, _cur_pos: usize) {}
 }
 
-/// Decoupled target verifier trait for standalone runners and offline mock testing.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "decoupled target seam composed via SpecPair for standalone and offline mock tests"
-    )
-)]
+/// Decoupled target verifier trait for offline mock testing.
+#[cfg(test)]
 pub(crate) trait SpecTarget {
     /// Maximum context length supported by the target.
     fn max_ctx(&self) -> usize;
@@ -832,14 +635,8 @@ pub(crate) trait SpecTarget {
     fn on_yield(&mut self, _cur_pos: usize) {}
 }
 
-/// Decoupled speculative drafter trait for standalone runners and offline mock testing.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "decoupled drafter seam composed via SpecPair for standalone and offline mock tests"
-    )
-)]
+/// Decoupled speculative drafter trait for offline mock testing.
+#[cfg(test)]
 pub(crate) trait SpecDrafter {
     /// Produces `1..=max_k` draft tokens in `ctx.batch[1..=k]` (setting `ctx.batch[0] = cur_tok`)
     /// or `Ok(None)` to fall back to target-only `M=1` decoding.
@@ -861,33 +658,22 @@ pub(crate) trait SpecDrafter {
     fn on_yield(&mut self, _cur_pos: usize) {}
 }
 
-/// Zero-overhead adapter combining any standalone [`SpecTarget`] and [`SpecDrafter`] into a
+/// Zero-overhead adapter combining a mock [`SpecTarget`] and [`SpecDrafter`] into a
 /// [`SpecSession`] runnable by [`run_spec_loop`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "decoupled target/drafter adapter used by offline mock tests and standalone runners"
-    )
-)]
+#[cfg(test)]
 pub(crate) struct SpecPair<T, D> {
     pub(crate) target: T,
     pub(crate) drafter: D,
 }
 
+#[cfg(test)]
 impl<T, D> SpecPair<T, D> {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "decoupled target/drafter constructor used by standalone and offline tests"
-        )
-    )]
     pub(crate) const fn new(target: T, drafter: D) -> Self {
         Self { target, drafter }
     }
 }
 
+#[cfg(test)]
 impl<T: SpecTarget, D: SpecDrafter> SpecSession for SpecPair<T, D> {
     #[inline]
     fn max_ctx(&self) -> usize {
@@ -991,7 +777,6 @@ fn execute_spec_burst<S, F>(
     state: &mut SpecLoopState<'_>,
     scratch: &mut SpecLoopScratch,
     (burst, mut round_draft_ms): (DraftedBurst, f64),
-    roofline_gate: Option<&mut RooflineCostGate>,
     on_batch: &mut F,
 ) -> Result<bool, EngineError>
 where
@@ -1065,9 +850,6 @@ where
         verify_ms: round_verify_ms,
     };
     session.on_spec_round_complete(&summary, state.stats);
-    if let Some(gate) = roofline_gate {
-        gate.observe_spec_round(round_draft_ms, round_verify_ms, emitted);
-    }
     if emitted > 0 {
         if !on_batch(&state.generated[gen_before..]) {
             state.stats.cancelled = true;
@@ -1083,7 +865,6 @@ fn execute_target_only_step<S, F>(
     idx: &mut SpecIndexes<'_>,
     state: &mut SpecLoopState<'_>,
     max_ctx: usize,
-    roofline_gate: Option<&mut RooflineCostGate>,
     on_batch: &mut F,
 ) -> Result<bool, EngineError>
 where
@@ -1106,9 +887,6 @@ where
     state.stats.verify_rounds += 1;
     state.stats.total_emitted += 1;
     session.on_target_only_step(step_ms, next_tok, state.cur_pos, state.stats);
-    if let Some(gate) = roofline_gate {
-        gate.observe_decode_round(step_ms);
-    }
     let hit_eos = state.stops.contains(next_tok);
     if !on_batch(&[next_tok]) {
         state.stats.cancelled = true;
@@ -1124,15 +902,13 @@ where
 
 /// Unified lossless speculative decoding loop shared across runners.
 ///
-/// Consolidates yield checks, optional [`RooflineCostGate`] negative-speedup bypass,
-/// drafting, greedy/stochastic Leviathan verification (`verify_round`), primary + secondary
-/// stop-token truncation, target/draft commit & rollback sequencing, statistics accounting,
-/// and target-only `M=1` fallback.
+/// Consolidates yield checks, drafting, greedy/stochastic Leviathan verification (`verify_round`),
+/// primary + secondary stop-token truncation, target/draft commit & rollback sequencing,
+/// statistics accounting, and target-only `M=1` fallback.
 pub(crate) fn run_spec_loop<S, F, Y>(
     session: &mut S,
     idx: &mut SpecIndexes<'_>,
     state: &mut SpecLoopState<'_>,
-    mut roofline_gate: Option<&mut RooflineCostGate>,
     mut on_batch: F,
     mut should_yield: Y,
 ) -> Result<SpecLoopOutcome, EngineError>
@@ -1156,27 +932,19 @@ where
         }
 
         let rem_gen = state.max_gen - state.generated.len();
-        let allow_spec = roofline_gate
-            .as_deref()
-            .is_none_or(RooflineCostGate::should_speculate);
-
         let td0 = Instant::now();
-        let drafted = if allow_spec {
-            let mut dctx = DraftRoundCtx {
-                cur_tok: state.cur_tok,
-                cur_pos: state.cur_pos,
-                rem_gen,
-                stops: state.stops,
-                idx,
-                sampler: state.sampler.as_deref_mut(),
-                recent: state.recent,
-                batch: &mut scratch.batch,
-                ddists: &mut scratch.ddists,
-            };
-            session.draft_round(&mut dctx)?
-        } else {
-            None
+        let mut dctx = DraftRoundCtx {
+            cur_tok: state.cur_tok,
+            cur_pos: state.cur_pos,
+            rem_gen,
+            stops: state.stops,
+            idx,
+            sampler: state.sampler.as_deref_mut(),
+            recent: state.recent,
+            batch: &mut scratch.batch,
+            ddists: &mut scratch.ddists,
         };
+        let drafted = session.draft_round(&mut dctx)?;
         let round_draft_ms = ms_since(td0);
 
         let should_break = if let Some(burst) = drafted {
@@ -1186,18 +954,10 @@ where
                 state,
                 &mut scratch,
                 (burst, round_draft_ms),
-                roofline_gate.as_deref_mut(),
                 &mut on_batch,
             )?
         } else {
-            execute_target_only_step(
-                session,
-                idx,
-                state,
-                max_ctx,
-                roofline_gate.as_deref_mut(),
-                &mut on_batch,
-            )?
+            execute_target_only_step(session, idx, state, max_ctx, &mut on_batch)?
         };
         if should_break {
             break;

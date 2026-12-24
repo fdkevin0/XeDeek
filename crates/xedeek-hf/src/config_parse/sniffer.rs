@@ -434,12 +434,10 @@ fn probe_gdn_mixer(
             .map(|v| v as u32)
             .or(tcfg.linear_conv_kernel_dim)
             .unwrap_or(4),
-        gate_type: if !has_z {
-            AttnGateType::None
-        } else if tcfg.hc_count.is_some() || tcfg.num_experts.unwrap_or(0) > 0 {
-            AttnGateType::Sigmoid
+        gate_type: if has_z {
+            super::resolve_gdn_gate_type(tcfg.model_type.as_deref(), tcfg)
         } else {
-            AttnGateType::Swish
+            AttnGateType::None
         },
     })
 }

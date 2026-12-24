@@ -49,7 +49,10 @@ pub fn detect_draft_family(hf_dir: &Path) -> Result<HfDraftFamily, HfError> {
     if dir_has_dspark_mtp(hf_dir) {
         return Ok(HfDraftFamily::DsparkMtp);
     }
-    if dir_has_embedded_mtp(hf_dir) {
+    if dir_has_nemochonk_mtp(hf_dir) {
+        return Ok(HfDraftFamily::NemoChonkMtp);
+    }
+    if dir_has_qwen4_mtp(hf_dir) {
         return Ok(HfDraftFamily::Qwen4Mtp);
     }
     let hf_cfg = read_config_json(hf_dir)?;
@@ -107,10 +110,11 @@ fn has_proj_tensor(loader: &SafetensorsLoader, prefix: &str) -> bool {
         .any(|s| loader.has(&format!("{prefix}{s}")))
 }
 
-fn loader_has_embedded_mtp(loader: &SafetensorsLoader) -> bool {
-    if loader.has("mtp_layers.0.gate.weight") {
-        return true;
-    }
+fn loader_has_nemochonk_mtp(loader: &SafetensorsLoader) -> bool {
+    loader.has("mtp_layers.0.gate.weight")
+}
+
+fn loader_has_qwen4_mtp(loader: &SafetensorsLoader) -> bool {
     let core_ok = EXPECTED_MTP_TENSORS
         .iter()
         .filter(|&&n| {
@@ -128,7 +132,21 @@ fn loader_has_embedded_mtp(loader: &SafetensorsLoader) -> bool {
             && has_proj_tensor(loader, "mtp.layers.0.mlp.experts.0.down_proj"))
 }
 
-/// Returns `true` if `hf_dir` contains Qwen4 Native `mtp.*` weights.
+fn loader_has_embedded_mtp(loader: &SafetensorsLoader) -> bool {
+    loader_has_nemochonk_mtp(loader) || loader_has_qwen4_mtp(loader)
+}
+
+fn dir_has_nemochonk_mtp(hf_dir: &Path) -> bool {
+    !crate::gguf::is_gguf_model_path(hf_dir)
+        && SafetensorsLoader::open(hf_dir).is_ok_and(|l| loader_has_nemochonk_mtp(&l))
+}
+
+fn dir_has_qwen4_mtp(hf_dir: &Path) -> bool {
+    !crate::gguf::is_gguf_model_path(hf_dir)
+        && SafetensorsLoader::open(hf_dir).is_ok_and(|l| loader_has_qwen4_mtp(&l))
+}
+
+/// Returns `true` if `hf_dir` contains embedded MTP weights (`Qwen4` `mtp.*` or `NemoChonk` `mtp_layers.*`).
 #[must_use]
 pub fn dir_has_embedded_mtp(hf_dir: &Path) -> bool {
     !crate::gguf::is_gguf_model_path(hf_dir)
@@ -221,8 +239,8 @@ pub fn inspect_hf_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
     let has_vision = loader.tensor_names().iter().any(|k| {
         k.starts_with(VISUAL_PREFIX) || k.starts_with("visual.") || k.starts_with("vision_encoder.")
     });
-    let has_nemochonk_mtp = is_nc && loader.has("mtp_layers.0.gate.weight");
-    let has_embedded_mtp = loader_has_embedded_mtp(&loader) || has_nemochonk_mtp;
+    let has_nemochonk_mtp = is_nc && loader_has_nemochonk_mtp(&loader);
+    let has_embedded_mtp = loader_has_qwen4_mtp(&loader) || has_nemochonk_mtp;
     let has_dspark_mtp = dir_has_dspark_mtp(hf_dir);
 
     let parsed = match family {
@@ -320,6 +338,23 @@ pub fn inspect_hf_draft_dir(hf_dir: &Path) -> Result<HfDirManifest, HfError> {
                 128 * 1024 * 1024,
             )
         }
+    }
+}
+
+/// Resolves GDN output gate activation consistently across legacy manifest parsing and
+/// `ModelSniffer`: Qwen3.5 / Qwen3-Next (including `qwen3_5_moe`) use `Swish`, while
+/// Hyper-Connection (`hc_count`) and other MoE GDN checkpoints use `Sigmoid`.
+pub(crate) fn resolve_gdn_gate_type(model_type: Option<&str>, tcfg: &RawHfConfig) -> AttnGateType {
+    let mtype = model_type
+        .or(tcfg.model_type.as_deref())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if mtype.starts_with("qwen3_5") || mtype.starts_with("qwen3_next") {
+        AttnGateType::Swish
+    } else if tcfg.hc_count.is_some() || tcfg.num_experts.unwrap_or(0) > 0 {
+        AttnGateType::Sigmoid
+    } else {
+        AttnGateType::Swish
     }
 }
 
@@ -548,7 +583,7 @@ fn parse_flash_next_manifest(
             &format!("{layer_prefix}{l}.self_attn.indexer.index_qk_proj"),
         )
     });
-    let mtype_lower = raw_model_type(tcfg, raw).unwrap_or("").to_ascii_lowercase();
+    let mtype = raw_model_type(tcfg, raw);
 
     let moe_inter = req_u32(tcfg.moe_intermediate_size, "moe_intermediate_size")?;
     cfg.intermediate_size = moe_inter;
@@ -560,12 +595,7 @@ fn parse_flash_next_manifest(
     cfg.decoder_sparse_step = 1;
     cfg.num_shared_experts = 1;
     cfg.full_attn_stride = resolve_full_attn_stride(tcfg, cfg.num_hidden_layers)?;
-    cfg.gdn_gate_type =
-        if mtype_lower.starts_with("qwen3_5") || mtype_lower.starts_with("qwen3_next") {
-            AttnGateType::Swish
-        } else {
-            AttnGateType::Sigmoid
-        };
+    cfg.gdn_gate_type = resolve_gdn_gate_type(mtype, tcfg);
     cfg.qsa_indexer_heads = match tcfg.indexer_n_heads {
         Some(h) => h,
         None if has_indexer_tensors => 4,
@@ -574,6 +604,7 @@ fn parse_flash_next_manifest(
     cfg.qsa_indexer_head_dim = tcfg.indexer_head_dim.unwrap_or(128);
     cfg.qsa_compress = tcfg.indexer_compress_ratio.unwrap_or(4);
     cfg.qsa_budget = tcfg.indexer_budget.unwrap_or(2048);
+    // FlashNext runtime embeds 1-stream checkpoints (`raw_hc_count == 1`) into 4-stream static HC.
     cfg.hc_count = 4;
     cfg.hc_lowrank = tcfg.hc_lowrank.unwrap_or(320);
     cfg.shared_inter = tcfg.shared_expert_intermediate_size.unwrap_or(640);
@@ -1218,4 +1249,95 @@ fn parse_nemochonk_manifest(
     (out.gu_dtype, out.dn_dtype) = (TensorDType::Mxfp4G32, TensorDType::Mxfp4G32);
     let _ = loader;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_draft_family_recognizes_nemochonk_mtp_before_qwen4_mtp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let params = serde_json::json!({
+            "dim": 256,
+            "hidden_dim": 512,
+            "n_heads": 4,
+            "n_kv_heads": 1,
+            "head_dim": 256,
+            "vocab_size": 1024,
+            "hybrid_layer_pattern": "ME",
+            "gdp": {
+                "n_qk_heads": 4,
+                "qk_head_dim": 128,
+                "v_head_dim": 64,
+                "num_householder": 3,
+                "conv_kernel_size": 4
+            },
+            "dsa": {
+                "topk": 64,
+                "n_heads": 2,
+                "head_dim": 128,
+                "norm_eps": 1e-6
+            },
+            "residual": {
+                "wide_residual": {
+                    "num_residuals": 3
+                }
+            },
+            "moe": {
+                "num_experts": 4,
+                "num_experts_per_tok": 2,
+                "expert_hidden_dim": 128,
+                "expert_latent_dim": 64
+            },
+            "mtp": { "depth": 3 }
+        });
+        std::fs::write(
+            dir.path().join("params.json"),
+            serde_json::to_vec(&params).expect("serialize params"),
+        )
+        .expect("write params.json");
+
+        let hdr = br#"{"mtp_layers.0.gate.weight":{"dtype":"F16","shape":[4,256],"data_offsets":[0,2048]}}"#;
+        let mut st = Vec::with_capacity(8 + hdr.len() + 2048);
+        st.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        st.extend_from_slice(hdr);
+        st.resize(8 + hdr.len() + 2048, 0);
+        std::fs::write(dir.path().join("model.safetensors"), st).expect("write safetensors");
+
+        assert_eq!(
+            detect_draft_family(dir.path()).expect("detect_draft_family"),
+            HfDraftFamily::NemoChonkMtp
+        );
+        let draft = inspect_hf_draft_dir(dir.path()).expect("inspect_hf_draft_dir");
+        assert_eq!(draft.draft_family, Some(HfDraftFamily::NemoChonkMtp));
+        assert_eq!(
+            estimate_draft_vram_reserve_bytes(dir.path(), None),
+            128 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn resolve_gdn_gate_type_agrees_on_qwen35_moe_and_qwen4() {
+        let q35_moe = RawHfConfig {
+            model_type: Some("qwen3_5_moe".into()),
+            num_experts: Some(256),
+            ..RawHfConfig::default()
+        };
+        assert_eq!(
+            resolve_gdn_gate_type(Some("qwen3_5_moe"), &q35_moe),
+            AttnGateType::Swish
+        );
+
+        let qwen4 = RawHfConfig {
+            model_type: Some("qwen4".into()),
+            hc_count: Some(4),
+            num_experts: Some(256),
+            ..RawHfConfig::default()
+        };
+        assert_eq!(
+            resolve_gdn_gate_type(Some("qwen4"), &qwen4),
+            AttnGateType::Sigmoid
+        );
+    }
 }

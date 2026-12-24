@@ -369,7 +369,6 @@ impl SpeculativeDecoder {
                 &mut session,
                 &mut idx,
                 &mut loop_state,
-                None,
                 on_batch,
                 should_yield,
             )?;

@@ -206,3 +206,32 @@ fn roofline_speedup_is_monotonic_in_active_weight_bytes_and_handles_degenerate_i
     assert!(degenerate.predicted_speedup().is_finite());
     assert!(!degenerate.is_allow());
 }
+
+#[test]
+fn roofline_bytes_reflect_weight_dtype_and_inkling_loop_count() {
+    use xedeek_core::TensorDType;
+    use xedeek_engine::policy::estimate_active_and_total_bytes_for_dtype;
+
+    let dense = qwen3_8b_cfg();
+    let (act_f16, _) = estimate_active_and_total_bytes_for_dtype(&dense, Some(TensorDType::F16));
+    let (act_q8, _) = estimate_active_and_total_bytes_for_dtype(&dense, Some(TensorDType::Q8_0));
+    let (act_w4, _) =
+        estimate_active_and_total_bytes_for_dtype(&dense, Some(TensorDType::W4A16G128));
+    assert!(act_f16 > act_q8);
+    assert!(act_q8 > act_w4);
+
+    let mut inkling_1x = inkling_2_mini_cfg();
+    inkling_1x.num_hidden_layers = 24;
+    inkling_1x.loop_start_layer = 6;
+    inkling_1x.loop_end_layer = 18;
+    inkling_1x.loop_count = 1;
+    let mut inkling_3x = inkling_1x;
+    inkling_3x.loop_count = 3;
+
+    let (act_1x, tot_1x) =
+        estimate_active_and_total_bytes_for_dtype(&inkling_1x, Some(TensorDType::W4A16G128));
+    let (act_3x, tot_3x) =
+        estimate_active_and_total_bytes_for_dtype(&inkling_3x, Some(TensorDType::W4A16G128));
+    assert!(act_3x > act_1x);
+    assert_eq!(tot_3x, tot_1x);
+}

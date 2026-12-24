@@ -5,7 +5,7 @@
 //! eviction overhead, and drafter strategy. Used to gate negative-ROI (`< 1.0x`) speculative
 //! paths in automatic mode while still allowing explicit `--spec` overrides.
 
-use xedeek_core::{ModelConfig, ModelFamily};
+use xedeek_core::{ModelConfig, ModelFamily, TensorDType};
 
 /// Default sustained VRAM bandwidth assumed for Intel Arc A770 (`GB/s`).
 pub const DEFAULT_VRAM_BANDWIDTH_GB_S: f64 = 380.0;
@@ -60,7 +60,8 @@ pub struct SpecRooflineInput {
 }
 
 impl SpecRooflineInput {
-    /// Derives roofline cost inputs directly from a parsed [`ModelConfig`].
+    /// Derives roofline cost inputs directly from a parsed [`ModelConfig`] assuming 4-bit
+    /// effective weight density.
     #[must_use]
     pub fn from_model_config(
         cfg: &ModelConfig,
@@ -69,18 +70,49 @@ impl SpecRooflineInput {
         draft_vram_reserve_bytes: u64,
         vram_cap_bytes: u64,
     ) -> Self {
-        let (active_weight_bytes, total_weight_bytes) = estimate_active_and_total_bytes(cfg);
+        Self::from_model_config_with_dtype(
+            cfg,
+            None,
+            strategy,
+            draft_k,
+            draft_vram_reserve_bytes,
+            vram_cap_bytes,
+        )
+    }
+
+    /// Derives roofline cost inputs from a parsed [`ModelConfig`] and effective weight [`TensorDType`].
+    #[must_use]
+    pub fn from_model_config_with_dtype(
+        cfg: &ModelConfig,
+        weight_dtype: Option<TensorDType>,
+        strategy: SpecStrategy,
+        draft_k: usize,
+        draft_vram_reserve_bytes: u64,
+        vram_cap_bytes: u64,
+    ) -> Self {
+        let (active_weight_bytes, total_weight_bytes) =
+            estimate_active_and_total_bytes_for_dtype(cfg, weight_dtype);
+        let active_layers = effective_active_layer_count(cfg);
         Self {
             family: cfg.family,
             strategy,
             active_weight_bytes,
             total_weight_bytes,
-            num_layers: cfg.num_hidden_layers.max(1) as usize,
+            num_layers: active_layers,
             draft_k: draft_k.clamp(1, 7),
             draft_vram_reserve_bytes,
             vram_cap_bytes,
             vram_bandwidth_gb_s: DEFAULT_VRAM_BANDWIDTH_GB_S,
         }
+    }
+
+    /// Overrides the sustained device memory bandwidth (`GB/s`) when a measured profile is available.
+    #[must_use]
+    pub fn with_bandwidth_gb_s(mut self, bw_gb_s: f64) -> Self {
+        if bw_gb_s.is_finite() && bw_gb_s > 0.0 {
+            self.vram_bandwidth_gb_s = bw_gb_s;
+        }
+        self
     }
 }
 
@@ -135,12 +167,53 @@ impl SpecRooflineVerdict {
     }
 }
 
+fn effective_active_layer_count(cfg: &ModelConfig) -> usize {
+    let phys = cfg.num_hidden_layers.max(1) as usize;
+    if matches!(cfg.family, ModelFamily::InklingLoopedMoe)
+        && cfg.loop_count > 1
+        && cfg.loop_end_layer > cfg.loop_start_layer
+    {
+        let looped = (cfg.loop_end_layer - cfg.loop_start_layer) as usize;
+        phys.saturating_add(looped.saturating_mul((cfg.loop_count - 1) as usize))
+    } else {
+        phys
+    }
+}
+
+/// Rational bytes-per-parameter `(num, den)` including quantization scales.
+const fn bytes_per_param_ratio(dtype: Option<TensorDType>) -> (u64, u64) {
+    match dtype {
+        Some(TensorDType::F32 | TensorDType::U32) => (4, 1),
+        Some(TensorDType::F16) => (2, 1),
+        Some(TensorDType::Q8_0 | TensorDType::Fp8E4M3) => (17, 16),
+        Some(TensorDType::W3A16G64) => (7, 16),
+        Some(
+            TensorDType::W4A16G128
+            | TensorDType::W4A16G32Asym
+            | TensorDType::Nvfp4G16
+            | TensorDType::Mxfp4G32,
+        )
+        | None => (9, 16),
+    }
+}
+
 /// Estimates active per-token bytes and total checkpoint bytes from `cfg` using quantized
 /// W4A16/FP4 (~0.56 B/param) effective density.
 #[must_use]
 pub fn estimate_active_and_total_bytes(cfg: &ModelConfig) -> (u64, u64) {
+    estimate_active_and_total_bytes_for_dtype(cfg, None)
+}
+
+/// Estimates active per-token bytes and total checkpoint bytes from `cfg`, honoring looped-depth
+/// visits (for `InklingLoopedMoe`) and effective weight `dtype`.
+#[must_use]
+pub fn estimate_active_and_total_bytes_for_dtype(
+    cfg: &ModelConfig,
+    weight_dtype: Option<TensorDType>,
+) -> (u64, u64) {
     let h = u64::from(cfg.hidden_size.max(1));
-    let l = u64::from(cfg.num_hidden_layers.max(1));
+    let phys_l = u64::from(cfg.num_hidden_layers.max(1));
+    let active_l = effective_active_layer_count(cfg) as u64;
     let q_dim = u64::from(cfg.num_attention_heads.max(1)) * u64::from(cfg.head_dim.max(1));
     let kv_dim = u64::from(cfg.num_key_value_heads.max(1)) * u64::from(cfg.head_dim.max(1));
     let attn_params_per_layer = h.saturating_mul(q_dim + 2 * kv_dim + q_dim);
@@ -163,13 +236,13 @@ pub fn estimate_active_and_total_bytes(cfg: &ModelConfig) -> (u64, u64) {
     };
 
     let lm_head_params = u64::from(cfg.vocab_size.max(1)).saturating_mul(h);
-    // ~0.5625 bytes/param covers packed 4-bit weights + FP16 group scales.
-    let to_bytes = |params: u64| params.saturating_mul(9) / 16;
+    let (num, den) = bytes_per_param_ratio(weight_dtype);
+    let to_bytes = |params: u64| params.saturating_mul(num) / den;
 
-    let active_params = l
+    let active_params = active_l
         .saturating_mul(attn_params_per_layer.saturating_add(mlp_active_per_layer))
         .saturating_add(lm_head_params);
-    let total_params = l
+    let total_params = phys_l
         .saturating_mul(attn_params_per_layer.saturating_add(mlp_total_per_layer))
         .saturating_add(lm_head_params.saturating_mul(2));
 

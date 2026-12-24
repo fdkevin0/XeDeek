@@ -172,12 +172,21 @@ pub fn collect_bench_provenance(
     let (gpu_name, gpu_vram_total_gib, gpu_driver) =
         resolve_gpu_provenance(xdg, host_snap.gpu_vram_total_bytes, mock_engine);
 
-    let (model_family, model_layers) = inspect_model_path(&spec.model).map_or((None, None), |m| {
+    let manifest = inspect_model_path(&spec.model).ok();
+    let (model_family, model_layers) = manifest.as_ref().map_or((None, None), |m| {
         (
             Some(m.family.as_str().to_owned()),
             Some(m.config.num_hidden_layers),
         )
     });
+    let spec_enabled = if mock_engine {
+        spec.speculation_enabled(has_available_draft(
+            &spec.model,
+            spec.draft_model.as_deref(),
+        ))
+    } else {
+        crate::engine::effective_spec_enabled(model_id, spec, xdg, manifest.as_ref())
+    };
 
     BenchProvenance {
         xedeek_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -204,10 +213,7 @@ pub fn collect_bench_provenance(
             .as_deref()
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| p.display().to_string()),
-        spec_enabled: spec.speculation_enabled(has_available_draft(
-            &spec.model,
-            spec.draft_model.as_deref(),
-        )),
+        spec_enabled,
         spec_k: spec.draft_k,
         cache_mode,
     }

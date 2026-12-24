@@ -753,7 +753,6 @@ impl NemoChonkTarget {
         let mut idx = SpecIndexes::prompt_lookup_only(&mut lookup, false);
         let mut generated = Vec::with_capacity(max_gen);
         idx.begin(prompt_ids, &mut generated, cur_tok);
-        stats.total_emitted = 1;
         let keep_going = on_batch(&[cur_tok]);
         if !keep_going {
             stats.cancelled = true;
@@ -793,14 +792,7 @@ impl NemoChonkTarget {
             generated: &mut generated,
             stats: &mut stats,
         };
-        let _ = run_spec_loop(
-            &mut session,
-            &mut idx,
-            &mut loop_state,
-            None,
-            on_batch,
-            || false,
-        )?;
+        let _ = run_spec_loop(&mut session, &mut idx, &mut loop_state, on_batch, || false)?;
 
         stats.decode_ms = ms_since(t_dec);
         Ok(CustomSpecOutput {

@@ -411,7 +411,6 @@ pub(crate) fn run_dflash2_spec_interruptible<T: CausalTarget>(
             &mut session,
             &mut idx,
             &mut loop_state,
-            None,
             |batch| send_stream_event(tx, TokenBatch::from_tokens(batch.to_vec()), cancel),
             should_yield,
         )?;

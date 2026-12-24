@@ -107,6 +107,7 @@ impl InklingRunner {
             moe_top_p: opts.moe_top_p.clamp(0.01, 1.0),
             moe_min_k: opts.moe_min_k.clamp(1, cfg.num_experts_per_tok as usize),
             moe_k_eff_calls: 0,
+            dspark_draft_k: opts.dspark_draft_k.clamp(1, xedeek_l0::DSPARK_MAX_DRAFTS),
             dspark: None,
         };
         if let Some(dp) = &opts.dspark_mtp_path {
